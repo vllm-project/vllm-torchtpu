@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
@@ -26,23 +25,34 @@ from typing import TYPE_CHECKING, TypedDict, Unpack
 import pytest
 
 from vllm_torchtpu.roofline import (
+    CHIPS,
+    TOPOLOGIES,
+    ChipSpec,
     Dtypes,
     ModelGeometry,
     ModelIdentity,
     Parallel,
+    ParetoPoint,
     PoolMeshPlan,
+    ServingPlan,
     SliceTopology,
+    SolveOptions,
     StepShape,
     TrafficScenario,
     apply_hf_overrides,
     cli,
     dtypes_from_hf_config,
     from_hf_config,
+    load_chip_spec,
     pass_costs,
     resolve_model_identity,
+    solve_serving_plan,
 )
+from vllm_torchtpu.roofline.constants import CHIP_SPEC_SCHEMA
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
     from vllm_torchtpu.roofline.modules import ModuleCost, PassCostOptions
 
 FIXTURES_DIR: Path = Path(__file__).resolve().parent / "fixtures"
@@ -133,7 +143,7 @@ class _ScenarioKwargs(TypedDict, total=False):
     osl: int
     prefix_hit_rate: float
     accept_len: float
-    think_time_s: float
+    think_time_s: float | None
     concurrencies: tuple[int, ...]
     kv_working_set_turns: float
     prefill_chunk: int
@@ -237,3 +247,191 @@ def locked_config_path(tmp_path: Path) -> Callable[[str], Path]:
         return target
 
     return _write
+
+
+def hybrid_layer_config(
+    fixture_name: str,
+    layer_types: Sequence[str],
+) -> dict[str, object]:
+    """Derive a hybrid layer-type config variant from a locked HF checkpoint."""
+    base_cfg = load_locked_config(fixture_name)
+    raw_text = base_cfg["text_config"]
+    assert isinstance(raw_text, dict)
+    text_cfg = {
+        key: val for key, val in raw_text.items() if key != "full_attention_interval"
+    }
+    text_cfg["num_hidden_layers"] = len(layer_types)
+    text_cfg["layer_types"] = list(layer_types)
+    return {**base_cfg, "text_config": text_cfg}
+
+
+def make_custom_chip(
+    name: str,
+    *,
+    base: str = "tpu7x",
+    topologies: tuple[tuple[str, tuple[int, int, int]], ...] = (("2x2x1", (2, 2, 1)),),
+    **chip_fields: object,
+) -> tuple[ChipSpec, dict[str, SliceTopology]]:
+    """Build a public-spec ChipSpec and SliceTopology map via load_chip_spec."""
+    spec_dict: dict[str, object] = {
+        "schema_version": CHIP_SPEC_SCHEMA,
+        "provenance": "public_spec",
+        "name": name,
+        "base": base,
+        "topologies": [
+            {"name": topo_name, "chip_axes": list(axes)}
+            for topo_name, axes in topologies
+        ],
+        **chip_fields,
+    }
+    return load_chip_spec(spec_dict)
+
+
+class _DisaggOptsKwargs(TypedDict, total=False):
+    """Optional keyword fields accepted by :func:`disagg_opts`."""
+
+    include_pairs: bool
+    max_chips: int | None
+    max_instances: int | None
+    pd_ratio: tuple[int, int] | None
+    prefill_topology: str | None
+    decode_topology: str | None
+    hbm_reserve_gb: float
+
+
+class _TinyQwenKwargs(TypedDict, total=False):
+    """Optional geometry fields accepted by :func:`make_tiny_qwen_moe_config`."""
+
+    hidden_size: int
+    num_layers: int
+    num_heads: int
+    num_kv_heads: int
+    num_experts: int
+    moe_inter: int
+    vocab_size: int
+
+
+def disagg_opts(
+    topologies: SliceTopology | Sequence[SliceTopology] | None = None,
+    **overrides: Unpack[_DisaggOptsKwargs],
+) -> SolveOptions:
+    """Build SolveOptions preconfigured for disaggregated solver tests."""
+    resolved_topos: tuple[SliceTopology, ...] | None
+    if topologies is None:
+        resolved_topos = None
+    elif isinstance(topologies, SliceTopology):
+        resolved_topos = (topologies,)
+    else:
+        resolved_topos = tuple(topologies)
+    return SolveOptions(
+        mode="disagg",
+        max_chips=overrides.get("max_chips"),
+        max_instances=overrides.get("max_instances"),
+        hbm_reserve_gb=overrides.get("hbm_reserve_gb", 0.0),
+        topologies=resolved_topos,
+        include_pairs=overrides.get("include_pairs", True),
+        prefill_topology=overrides.get("prefill_topology"),
+        decode_topology=overrides.get("decode_topology"),
+        pd_ratio=overrides.get("pd_ratio"),
+    )
+
+
+def pair_opts(
+    topo: str | SliceTopology = "2x2x1",
+    max_chips: int | None = 8,
+    *,
+    pd_ratio: tuple[int, int] = (1, 1),
+    hbm_reserve_gb: float = 0.0,
+) -> SolveOptions:
+    """Build symmetric 1-topology disagg-pair SolveOptions on one concise line."""
+    resolved_topo = TOPOLOGIES[topo] if isinstance(topo, str) else topo
+    return disagg_opts(
+        resolved_topo,
+        max_chips=max_chips,
+        prefill_topology=resolved_topo.name,
+        decode_topology=resolved_topo.name,
+        pd_ratio=pd_ratio,
+        hbm_reserve_gb=hbm_reserve_gb,
+    )
+
+
+def make_tiny_qwen_moe_config(
+    **overrides: Unpack[_TinyQwenKwargs],
+) -> dict[str, object]:
+    """Return a minimal synthetic qwen3_5_moe HF config for fast solver tests."""
+    moe_inter = overrides.get("moe_inter", 1024)
+    return {
+        "model_type": "qwen3_5_moe",
+        "architectures": ["Qwen3_5MoeForCausalLM"],
+        "hidden_size": overrides.get("hidden_size", 2048),
+        "num_hidden_layers": overrides.get("num_layers", 4),
+        "num_attention_heads": overrides.get("num_heads", 16),
+        "num_key_value_heads": overrides.get("num_kv_heads", 4),
+        "head_dim": 128,
+        "num_experts": overrides.get("num_experts", 16),
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": moe_inter,
+        "shared_expert_intermediate_size": moe_inter,
+        "vocab_size": overrides.get("vocab_size", 32000),
+    }
+
+
+def eval_locked_plan(
+    fixture_name: str,
+    scenario: TrafficScenario,
+    options: SolveOptions | None = None,
+    *,
+    chip: ChipSpec | None = None,
+    topo: str | SliceTopology = "2x2x1",
+) -> tuple[LockedBundle, ServingPlan]:
+    """Load a locked checkpoint bundle and solve its serving plan."""
+    bundle = load_locked_bundle(fixture_name)
+    resolved_chip = CHIPS["tpu7x"] if chip is None else chip
+    resolved_opts = options
+    if resolved_opts is None:
+        resolved_topo = TOPOLOGIES[topo] if isinstance(topo, str) else topo
+        resolved_opts = SolveOptions(mode="mixed", topologies=(resolved_topo,))
+    serving_plan = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        resolved_chip,
+        scenario,
+        resolved_opts,
+    )
+    return bundle, serving_plan
+
+
+def _parallel_pool_shape(pool: PoolMeshPlan) -> tuple[object, ...]:
+    """Return layout-axis shape tuple identifying one PoolMeshPlan."""
+    return (
+        pool.tp,
+        pool.ep,
+        pool.pp,
+        pool.pcp,
+        pool.kv_split,
+        pool.moe_dispatch,
+        pool.residual,
+    )
+
+
+def pair_shape_key(pt: ParetoPoint) -> tuple[object, ...]:
+    """Return layout key matching prefill and decode pools across chip specs."""
+    p_pool = pt.prefill_pool
+    pre_key = _parallel_pool_shape(p_pool) if p_pool is not None else None
+    return (pre_key, _parallel_pool_shape(pt.decode_pool))
+
+
+def pool_shape_key(pool: PoolMeshPlan) -> tuple[object, ...]:
+    """Return topology/instance-aware layout key for PoolFloorRecord comparisons."""
+    return (
+        pool.topology,
+        pool.instances,
+        pool.tp,
+        pool.dp,
+        pool.ep,
+        pool.pp,
+        pool.pcp,
+        pool.kv_split,
+        pool.moe_dispatch,
+        pool.residual,
+    )

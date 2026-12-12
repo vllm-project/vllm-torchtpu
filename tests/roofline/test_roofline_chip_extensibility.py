@@ -218,7 +218,7 @@ def test_emulated_int8_routes_to_bf16_peak() -> None:
 
 
 def test_build_spec_chip_inherits_base_bandwidths_without_overrides() -> None:
-    """Verify _build_spec_chip preserves base d2d_bw, ici_bw, and dcn_bw."""
+    """Verify _build_spec_chip preserves base d2d_bw, ici_bw, pcie_bw, and dcn_bw."""
     base_payload = _make_base_spec_payload(name="custom_base_bw")
     base_payload["d2d_bw"] = _CUSTOM_D2D_BW
     base_payload["ici_bw"] = _CUSTOM_ICI_BW
@@ -234,6 +234,7 @@ def test_build_spec_chip_inherits_base_bandwidths_without_overrides() -> None:
     assert derived.d2d_bw == pytest.approx(_CUSTOM_D2D_BW)
     assert derived.ici_bw == pytest.approx(_CUSTOM_ICI_BW)
     assert derived.dcn_bw == pytest.approx(_CUSTOM_DCN_BW)
+    assert derived.pcie_bw == pytest.approx(base_chip.pcie_bw)
 
     recomputed = _build_spec_chip(
         {**derived_raw, "ici_link_bw": _SYNTH_LINK_BW * _SYNTH_TWO_HOSTS},

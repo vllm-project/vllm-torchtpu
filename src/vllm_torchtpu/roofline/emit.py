@@ -94,6 +94,7 @@ class _BuildSolvePayloadOpts(TypedDict, total=False):
     model: str | None
     top_k: int | None
     topologies: Mapping[str, SliceTopology] | Sequence[SliceTopology] | None
+    cli_dcn_gbit_per_s: float | None
 
 
 def slice_per_concurrency[T: (ParetoPoint, PoolFloorRecord)](
@@ -150,6 +151,7 @@ def _build_provenance_payload(
     plan: ServingPlan,
     *,
     dtypes: Dtypes | None = None,
+    cli_dcn_gbit_per_s: float | None = None,
 ) -> ProvenancePayload:
     """Build provenance block recording active calibrations and supplied overrides."""
     active_calibrations: list[str] = []
@@ -198,6 +200,26 @@ def _build_provenance_payload(
         )
         if is_cal:
             active_calibrations.append("moe_activation")
+    if plan.scenario.kv_offload_gb > 0.0:
+        supplied_values.append(
+            _supplied_entry(
+                "kv_offload_gb",
+                "--kv-offload-gb",
+                "constraint",
+                plan.scenario.kv_offload_gb,
+                "GiB",
+            )
+        )
+    if cli_dcn_gbit_per_s is not None:
+        supplied_values.append(
+            _supplied_entry(
+                "dcn_gbit_per_s",
+                "--dcn-gbit-per-s",
+                "constraint",
+                cli_dcn_gbit_per_s,
+                "Gbit/s",
+            )
+        )
     if dtypes is not None:
         for source, entry_name, flag_name, dtype_value in (
             (
@@ -667,6 +689,7 @@ def build_solve_payload(
     model = opts.get("model")
     top_k = opts.get("top_k")
     topologies = opts.get("topologies")
+    cli_dcn_gbit_per_s = opts.get("cli_dcn_gbit_per_s")
     dc_cache: dict[int, dict[str, object]] = {}
     all_top_pts = top_layouts(plan, None)
     all_top_roles = top_layout_roles(all_top_pts, plan.frontier, sort_by=plan.sort_by)
@@ -721,7 +744,9 @@ def build_solve_payload(
         "top_k_limit": top_k,
         "search": dataclass_to_dict(plan.search) if plan.search is not None else None,
         "schema": SOLVE_SCHEMA,
-        "provenance": _build_provenance_payload(plan, dtypes=dtypes),
+        "provenance": _build_provenance_payload(
+            plan, dtypes=dtypes, cli_dcn_gbit_per_s=cli_dcn_gbit_per_s
+        ),
         "chip_spec": chip_dict,
         "model": model,
         "top_k": top_entries,
@@ -871,6 +896,7 @@ def emit_ceiling_rows(
             ),
             "decode_residual": point.decode_pool.residual,
             "decode_moe_dispatch": point.decode_pool.moe_dispatch,
+            "decode_pp_layer_partition": point.decode_pool.pp_layer_partition,
             "prefill_topology": (
                 point.prefill_pool.topology if point.prefill_pool is not None else None
             ),
@@ -884,6 +910,11 @@ def emit_ceiling_rows(
             ),
             "prefill_moe_dispatch": (
                 point.prefill_pool.moe_dispatch
+                if point.prefill_pool is not None
+                else None
+            ),
+            "prefill_pp_layer_partition": (
+                point.prefill_pool.pp_layer_partition
                 if point.prefill_pool is not None
                 else None
             ),

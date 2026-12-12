@@ -131,6 +131,12 @@ from .occupancy import (
     min_experts_per_ep_shard,
     parse_activation_spec,
 )
+from .partition import (
+    PpStageOptions,
+    pp_stage_breakdowns,
+    pp_stage_kv_parts,
+    scale_pp_stage_floor,
+)
 from .report import render_html, write_html
 from .schema import (
     FloorTimes,
@@ -230,6 +236,7 @@ __all__ = [
     "ParetoPoint",
     "PoolFloorRecord",
     "PoolMeshPlan",
+    "PpStageOptions",
     "ProvenancePayload",
     "ScenarioOverrides",
     "SearchStats",
@@ -303,6 +310,8 @@ __all__ = [
     "pool_capacity_bound",
     "pool_label",
     "pool_slice_summary",
+    "pp_stage_breakdowns",
+    "pp_stage_kv_parts",
     "pp_stage_layer_scale",
     "reference_layout_report",
     "register_chip",
@@ -310,6 +319,7 @@ __all__ = [
     "request_rate_bound",
     "resolve_model_identity",
     "resolve_solve_topologies",
+    "scale_pp_stage_floor",
     "solve_serving_plan",
     "spec_cycle_floor",
     "step_floor",

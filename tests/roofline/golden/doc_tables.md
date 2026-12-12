@@ -17,9 +17,9 @@ TPU serving cache policy: `--kv-dtype fp8` for all checkpoints and `--state-dtyp
 
 | Model | Chip Budget | Legal Candidates | Top Layout | TPOT Floor (ms) | Est. Output (tok/s/chip) | Output Ceiling (tok/s/chip) |
 | :--- | :--- | ---: | :--- | ---: | ---: | ---: |
-| `glm_5_2_fp8` | 4 (`2x2x1`) | 147 | `1x 2x2x1 (TP2 x DP2 x EP4 x PP2 x DCP2)` | 4.28 | 380.2 | 3,673.3 |
-| `glm_5_2_fp8` | 8 (`2x2x2`) | 600 | `1x 2x2x2 (TP2 x DP8 x EP16 x DCP2)` | 3.52 | 459.3 | 2,179.4 |
-| `glm_5_2_fp8` | 16 (`2x2x4`) | 1557 | `1x 2x2x2 (TP2 x DP8 x EP16 x DCP2)` | 3.52 | 459.3 | 2,179.4 |
+| `glm_5_2_fp8` | 4 (`2x2x1`) | 153 | `1x 2x2x1 (TP8 x EP8 x DCP8)` | 2.43 | 371.7 | 2,729.5 |
+| `glm_5_2_fp8` | 8 (`2x2x2`) | 612 | `1x 2x2x2 (TP2 x DP8 x EP16 x DCP2)` | 3.52 | 459.3 | 2,179.4 |
+| `glm_5_2_fp8` | 16 (`2x2x4`) | 1575 | `1x 2x2x2 (TP2 x DP8 x EP16 x DCP2)` | 3.52 | 459.3 | 2,179.4 |
 | `glm_5_2_nvfp4` | 4 (`2x2x1`) | 169 | `1x 2x2x1 (TP2 x DP4 x EP8 x DCP2)` | 6.36 | 563.0 | 2,434.7 |
 | `glm_5_2_nvfp4` | 8 (`2x2x2`) | 648 | `1x 2x2x1 (TP2 x DP4 x EP8 x DCP2)` | 6.36 | 563.0 | 2,434.7 |
 | `glm_5_2_nvfp4` | 16 (`2x2x4`) | 1629 | `1x 2x2x1 (TP2 x DP4 x EP8 x DCP2)` | 6.36 | 563.0 | 2,434.7 |

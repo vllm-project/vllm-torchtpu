@@ -25,6 +25,7 @@ import pytest
 import vllm_torchtpu.roofline as rf
 from tests.roofline.conftest import (
     LOCKED_FIXTURE_FILES,
+    hybrid_layer_config,
     load_locked_bundle,
     load_locked_config,
     modules_by_name,
@@ -53,6 +54,7 @@ from vllm_torchtpu.roofline import (
     unpadded_strict_resource_buckets,
 )
 from vllm_torchtpu.roofline import constants as rf_constants
+from vllm_torchtpu.roofline import memory as rf_memory
 from vllm_torchtpu.roofline.collectives import (
     CollectiveConfig,
     CutPlacementOptions,
@@ -71,6 +73,7 @@ from vllm_torchtpu.roofline.modules import (
     routed_moe_min_unpack_vector_flops,
 )
 from vllm_torchtpu.roofline.occupancy import ep_busiest_experts
+from vllm_torchtpu.roofline.partition import balanced_pp_partition
 from vllm_torchtpu.roofline.step import combine_modules
 
 DOC_DTYPES = Dtypes(kv=2.0, w_aux=1.0)
@@ -2115,3 +2118,178 @@ def test_collective_placement_caps_intra_chip_without_topology() -> None:
         CutPlacementOptions(ranks_per_chip=1, topology=None, mesh_axes=(2, 2, 1, 1)),
     )
     assert cut_submesh == (1, 4, 1, 1)
+
+
+def test_partition_pp_rejects_pp_exceeding_num_layers() -> None:
+    """pp_stage_breakdowns and scale_pp_stage_floor reject invalid stage counts."""
+    config = load_locked_config("qwen3_5_397b_fp8.json")
+    geometry = from_hf_config(config)
+    dtypes = rf.dtypes_from_hf_config(config)
+    too_many_stages = geometry.num_layers + 4
+    parallel = Parallel(tp=1, pp=too_many_stages, moe="tp_slice")
+    part, breakdown, last_tot, ok = rf.pp_stage_breakdowns(
+        geometry, dtypes, parallel, (1024, 1)
+    )
+    assert not ok
+    assert part == ()
+    assert breakdown.total == 0.0
+    assert last_tot == 0.0
+    chip = CHIPS["tpu7x"]
+    shape = StepShape(batch=1, rows_per_seq=1, context=1024)
+    opts = FloorOptions(dtypes=dtypes, topology=TOPOLOGIES["2x2x1"])
+    with pytest.raises(ValueError, match="Invalid pp_part"):
+        rf.scale_pp_stage_floor(
+            geometry,
+            chip,
+            parallel,
+            (shape, opts),
+            (1,) * too_many_stages,
+        )
+    with pytest.raises(ValueError, match="Invalid pp_part"):
+        rf.scale_pp_stage_floor(
+            geometry,
+            chip,
+            Parallel(tp=1, pp=2, moe="tp_slice"),
+            (shape, opts),
+            (0, geometry.num_layers),
+        )
+    with pytest.raises(ValueError, match="cannot pack"):
+        step_floor(geometry, chip, parallel, shape, opts)
+    step_res = step_floor(
+        geometry, chip, parallel, shape, FloorOptions(dtypes=dtypes, topology=None)
+    )
+    assert step_res.hard_floor_s > 0.0
+
+
+def test_uneven_pp_step_floor_evaluates_exact_stage_slices() -> None:
+    """scale_pp_stage_floor evaluates exact contiguous stage slices without ratio."""
+    asym_cfg = hybrid_layer_config(
+        "qwen3_5_397b_fp8.json",
+        ["linear_attention"] * 6 + ["full_attention"] * 2,
+    )
+    geometry, dtypes = from_hf_config(asym_cfg), rf.dtypes_from_hf_config(asym_cfg)
+    chip, topology = CHIPS["tpu7x"], TOPOLOGIES["2x2x1"]
+    parallel = Parallel(
+        tp=1, pp=2, moe="tp_slice", ranks_per_chip=topology.cores_per_chip
+    )
+    shape = StepShape(batch=0, rows_per_seq=0, prefill_tokens=2048, prefix_hit_rate=0.0)
+    opts = FloorOptions(dtypes=dtypes, topology=topology)
+    eps = 1e-12
+    sf_uneven = rf.scale_pp_stage_floor(geometry, chip, parallel, (shape, opts), (7, 1))
+    sf_even = step_floor(geometry, chip, parallel, shape, opts)
+    assert sf_uneven.hard_floor_s <= sf_uneven.envelope_floor_s + eps
+    assert sf_uneven.envelope_floor_s <= sf_uneven.serial_estimate_s + eps
+    assert sf_uneven.serial_estimate_s > sf_even.serial_estimate_s
+    assert any(mod.name == "gdn" for mod in sf_uneven.modules)
+    assert any(mod.name == "embed" for mod in sf_uneven.modules)
+    assert not any(mod.name == "lm_head" for mod in sf_uneven.modules)
+
+
+def test_scale_pp_stage_floor_uniform_preserves_p2p_and_matrix_tile() -> None:
+    """Uniform PP scale_pp_stage_floor preserves P2P and matrix-unit tiling."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip, topology = CHIPS["tpu7x"], TOPOLOGIES["2x2x1"]
+    par3, eps = Parallel(tp=1, pp=3, ep=1), 1e-12
+    shape = StepShape(batch=0, rows_per_seq=1, context=512, prefill_tokens=512)
+    opts = FloorOptions(dtypes=bundle.dtypes, topology=None)
+    sf_uniform = step_floor(bundle.geometry, chip, par3, shape, opts)
+    sf_staged = rf.scale_pp_stage_floor(
+        bundle.geometry, chip, par3, (shape, opts), (20, 20, 20)
+    )
+    assert sf_staged.ici_s > 0.0
+    assert sf_staged.coll_bound_s > 0.0
+    for field_name in (
+        "hbm_s",
+        "matmul_s",
+        "vector_s",
+        "ici_s",
+        "chain_s",
+        "coll_bound_s",
+        "hard_floor_s",
+    ):
+        assert getattr(sf_staged, field_name) == pytest.approx(
+            getattr(sf_uniform, field_name), rel=eps
+        )
+    assert sf_staged.serial_estimate_s <= sf_uniform.serial_estimate_s + eps
+    assert not any(mod.name == "pp_p2p" for mod in sf_staged.modules)
+    par4 = Parallel(tp=1, pp=4, ep=1)
+    opts_topo = FloorOptions(dtypes=bundle.dtypes, topology=topology)
+    sf_u4 = step_floor(bundle.geometry, chip, par4, shape, opts_topo)
+    sf_s4 = rf.scale_pp_stage_floor(
+        bundle.geometry, chip, par4, (shape, opts_topo), (15, 15, 15, 15)
+    )
+    for field_name in ("coll_bound_s", "ici_s", "chain_s"):
+        assert getattr(sf_s4, field_name) == pytest.approx(
+            getattr(sf_u4, field_name), rel=eps
+        )
+
+
+def test_kv_capacity_and_hit_rate_respects_w_base_b_delta() -> None:
+    """Verify kv_capacity_and_hit_rate responds to uneven PP peak-stage w_base_b."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip, parallel = CHIPS["tpu7x"], Parallel(tp=1, pp=4, ep=1)
+    b_kv_phys, fixed_kv_b = rf_memory.kv_bytes_per_core_parts(
+        bundle.geometry, bundle.dtypes, parallel, 4096, chip=chip
+    )
+    base_w, extra_w = 50.0e9, 20.0e9
+    fit_base = rf.KvFitInput(
+        hbm_limit_b=95.0e9,
+        w_base_b=base_w,
+        b_kv_phys_core=b_kv_phys,
+        offload_b_per_core=0.0,
+        working_set_batch=1,
+        kv_working_set_turns=1.0,
+        ctx_full=4096,
+        prefix_hit_rate=0.5,
+        fixed_kv_per_seq_bytes=fixed_kv_b,
+    )
+    cap_base, _ = rf_memory.kv_capacity_and_hit_rate(
+        bundle.geometry, bundle.dtypes, parallel, 1, fit_base, chip=chip
+    )
+    cap_heavy, _ = rf_memory.kv_capacity_and_hit_rate(
+        bundle.geometry,
+        bundle.dtypes,
+        parallel,
+        1,
+        replace(fit_base, w_base_b=base_w + extra_w),
+        chip=chip,
+    )
+    assert cap_base - cap_heavy == pytest.approx(extra_w / b_kv_phys, rel=1e-9)
+
+
+def test_scale_pp_stage_floor_spec_k_normalizes_verify_shape() -> None:
+    """scale_pp_stage_floor with spec_k>0 normalizes rows_per_seq and state_writes."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip, opts = CHIPS["tpu7x"], FloorOptions(dtypes=bundle.dtypes)
+    shape_r1 = StepShape(batch=4, rows_per_seq=1, context=1024)
+    shape_r4 = StepShape(batch=4, rows_per_seq=4, context=1024, state_writes=1)
+    shape_sw4 = StepShape(batch=4, rows_per_seq=1, context=1024, state_writes=4)
+    pp1_part = (bundle.geometry.num_layers,)
+    pp2_part = balanced_pp_partition(bundle.geometry.num_layers, 2)
+    f_pp1_r1 = rf.scale_pp_stage_floor(
+        bundle.geometry,
+        chip,
+        Parallel(tp=8, pp=1),
+        (shape_r1, opts),
+        pp1_part,
+        spec_k=3,
+    )
+    f_pp2_r1, f_pp2_r4, f_pp2_sw4 = [
+        rf.scale_pp_stage_floor(
+            bundle.geometry,
+            chip,
+            Parallel(tp=8, pp=2),
+            (shp, opts),
+            pp2_part,
+            reduce="sum",
+            spec_k=3,
+        )
+        for shp in (shape_r1, shape_r4, shape_sw4)
+    ]
+    assert f_pp2_r1.serial_estimate_s == pytest.approx(
+        f_pp2_r4.serial_estimate_s, rel=1e-12
+    )
+    assert f_pp2_r1.hard_floor_s == pytest.approx(f_pp2_r4.hard_floor_s, rel=1e-12)
+    assert f_pp2_sw4.hbm_s == pytest.approx(f_pp2_r4.hbm_s, rel=1e-12)
+    assert f_pp2_r1.serial_estimate_s >= f_pp1_r1.serial_estimate_s
+    assert f_pp2_r1.hbm_s == pytest.approx(f_pp1_r1.hbm_s, rel=1e-12)
