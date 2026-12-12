@@ -19,6 +19,10 @@ import types
 
 import pytest
 import torch
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding,
+)
 
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import shard_argmax
@@ -84,14 +88,20 @@ def test_positive_control_unmasked_padding_would_differ():
     ).all()  # rows 0-2 overwrite the padding
 
 
-class _Head:
-    def __init__(self, tp, rank, vpad):
+class _Head(VocabParallelEmbedding):
+    """A vocab-parallel head with only the shard fields `_usable` reads."""
+
+    def __init__(self, tp, rank, vpad, added=0):
+        torch.nn.Module.__init__(self)
         self.tp_size, self.tp_rank = tp, rank
-        self.num_embeddings_padded = self.org_vocab_size_padded = vpad
+        self.shard_indices = VocabParallelEmbedding._get_indices(
+            vpad + (tp * 64 if added else 0), vpad, vpad + added, vpad, rank, tp
+        )
 
 
-class _LP:
+class _LP(LogitsProcessor):
     def __init__(self, full, tp, rank, org, soft_cap, scale):
+        torch.nn.Module.__init__(self)
         self.full, self.tp, self.rank = full, tp, rank
         self.org_vocab_size, self.soft_cap, self.scale = org, soft_cap, scale
         self.logits_as_input, self.use_all_gather = False, True
@@ -201,3 +211,32 @@ def test_fp8_head_refuses_quantized_weights(monkeypatch):
     monkeypatch.setattr(shard_argmax, "get_tensor_model_parallel_world_size", lambda: 4)
     set_features(monkeypatch, VLLM_TPU_DRAFT_SHARD_ARGMAX=True)
     assert not shard_argmax.attach_fp8_head(model)
+
+
+def _usable_model(tp=4, rank=1, added=0, **lp_fields):
+    lp = _LP(torch.zeros(1, 1024), tp, rank, 1000, None, 1.0)
+    for name, value in lp_fields.items():
+        setattr(lp, name, value)
+    return types.SimpleNamespace(
+        logits_processor=lp, lm_head=_Head(tp, rank, 1024, added)
+    )
+
+
+def test_usable_needs_a_plain_tp_vocab_head(monkeypatch):
+    monkeypatch.setattr(shard_argmax, "get_tensor_model_parallel_world_size", lambda: 4)
+    assert shard_argmax._usable(_usable_model())
+    # Added vocab interleaves a padded block into every shard.
+    assert not shard_argmax._usable(_usable_model(added=3))
+    assert not shard_argmax._usable(_usable_model(logits_as_input=True))
+    assert not shard_argmax._usable(_usable_model(use_all_gather=False))
+    # The head must be split over the TP group the candidates are gathered on.
+    assert not shard_argmax._usable(_usable_model(tp=2, rank=0))
+    monkeypatch.setattr(shard_argmax, "get_tensor_model_parallel_world_size", lambda: 1)
+    assert not shard_argmax._usable(_usable_model(tp=1, rank=0))
+    # Not a vocab-parallel head / logits processor: the full compute_logits path.
+    model = _usable_model()
+    model.lm_head = torch.nn.Linear(8, 1024)
+    assert not shard_argmax._usable(model)
+    model = _usable_model()
+    model.logits_processor = torch.nn.Identity()
+    assert not shard_argmax._usable(model)

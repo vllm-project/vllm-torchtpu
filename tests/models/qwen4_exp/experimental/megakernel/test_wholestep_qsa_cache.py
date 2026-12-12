@@ -20,35 +20,13 @@ layer, in layer order (selection and attention stubbed: they only read the pool)
 step: `wholestep_qsa_writes` from the same projections. The pool must be byte-identical
 after each of two consecutive verify steps, the second advancing every request by its
 accepted count only, so the first step's rejected drafts are overwritten exactly as
-stock
-overwrites them.
+stock overwrites them.
 """
 
 from __future__ import annotations
 
 import dataclasses
-import logging
 import sys
-import types
-
-try:
-    import vllm.logger  # noqa: F401
-except (
-    ImportError
-):  # CPU venv without vllm: the kernels only need a logger and the KV layout.
-    _vllm = types.ModuleType("vllm")
-    _envs = types.ModuleType("vllm.envs")
-    _envs.VLLM_KV_CACHE_LAYOUT = "NHD"
-    _logger = types.ModuleType("vllm.logger")
-
-    def _init_logger(name):
-        log = logging.getLogger(name)
-        log.warning_once = log.info_once = log.debug_once = log.warning
-        return log
-
-    _logger.init_logger = _init_logger
-    _vllm.envs, _vllm.logger = _envs, _logger
-    sys.modules.update({"vllm": _vllm, "vllm.envs": _envs, "vllm.logger": _logger})
 
 import jax
 import jax.numpy as jnp
