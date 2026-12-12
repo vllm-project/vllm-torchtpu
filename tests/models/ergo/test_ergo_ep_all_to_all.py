@@ -1787,6 +1787,35 @@ def test_combine_fast_env_default_off_prebuild_key_and_parity(monkeypatch):
         tpu_info=fake_v7x_info,
         is_split_3d=True,
     ) == (2048, 1024)
+    # Single-selector 3-D combine keeps (2048, 2048) for n_r=1 (mb=2048) and
+    # t_pad=128, but trims n_r>1 at t_pad=256 (mb=4096) to avoid scoped VMEM OOM.
+    assert a2a_ops._select_combine_fast_tiles(
+        t_pad=256,
+        r_pad=2048,
+        minor_cols=4096,
+        n_sel=1,
+        out_dtype=jnp.dtype(jnp.float32),
+        tpu_info=fake_v7x_info,
+        is_split_3d=True,
+    ) == (2048, 2048)
+    assert a2a_ops._select_combine_fast_tiles(
+        t_pad=256,
+        r_pad=4096,
+        minor_cols=4096,
+        n_sel=1,
+        out_dtype=jnp.dtype(jnp.float32),
+        tpu_info=fake_v7x_info,
+        is_split_3d=True,
+    ) == (2048, 1024)
+    assert a2a_ops._select_combine_fast_tiles(
+        t_pad=128,
+        r_pad=4096,
+        minor_cols=4096,
+        n_sel=1,
+        out_dtype=jnp.dtype(jnp.float32),
+        tpu_info=fake_v7x_info,
+        is_split_3d=True,
+    ) == (2048, 2048)
 
     rng = np.random.default_rng(17)
     for t_shard, topk, hidden, is_3d, w_f32, out_dt in [

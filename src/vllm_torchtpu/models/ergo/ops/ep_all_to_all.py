@@ -1686,16 +1686,23 @@ def _select_combine_fast_tiles(
             if minor_cols % c_cand != 0:
                 continue
             eff_c = c_cand * n_halves
+            # rv_2d lowers to s32[r_cand, 128] (4 B/elem).
             in_bytes = 2 * (
-                n_sel * t_pad * r_cand * 2 + r_cand * 128 + r_cand * eff_c * 2
+                n_sel * t_pad * r_cand * 2 + r_cand * 128 * 4 + r_cand * eff_c * 2
             )
             if n_r == 1 and not is_split_3d:
                 work_bytes = 2 * t_pad * eff_c * out_bytes
             elif n_r == 1:
                 work_bytes = t_pad * eff_c * out_bytes
             else:
-                work_bytes = t_pad * eff_c * (4 + out_bytes)
-            temp_bytes = n_sel * t_pad * r_cand * 2 + n_sel * t_pad * eff_c * 4
+                # Account for acc_refs + acc_refs-addition live range + out_refs.
+                work_bytes = t_pad * eff_c * (8 + out_bytes)
+            # Include jnp.where predicate mask alongside selector & matmul accum.
+            temp_bytes = (
+                n_sel * t_pad * r_cand * 2
+                + n_sel * t_pad * eff_c * 4
+                + r_cand * eff_c // 8
+            )
             if in_bytes + work_bytes + temp_bytes <= vmem_budget:
                 return r_cand, c_cand
     c_default = (
