@@ -27,6 +27,7 @@ from vllm_torchtpu.executors.ray_distributed_executor_v2 import (
     _validate_driver_ray_tpu_device_count,
     get_tpu_bundles_for_indices,
 )
+from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
 
 class MockParallelConfig:
@@ -253,7 +254,8 @@ class TestTpuRayDistributedExecutorV2:
             },
         ]
 
-        host_order, chips_per_host = executor._slice_host_layout("TPU")
+        layout = executor._resolve_slice_host_layout("TPU")
+        host_order, chips_per_host = layout.host_order, layout.chips_per_host
         assert host_order == ["10.0.0.99", "10.0.0.10"]
         assert chips_per_host == {"10.0.0.99": 4, "10.0.0.10": 4}
 
@@ -280,7 +282,8 @@ class TestTpuRayDistributedExecutorV2:
             },
         ]
 
-        host_order, chips_per_host = executor._slice_host_layout("TPU")
+        layout = executor._resolve_slice_host_layout("TPU")
+        host_order, chips_per_host = layout.host_order, layout.chips_per_host
         assert host_order == ["10.0.0.1"]
         assert chips_per_host == {"10.0.0.1": 4}
 
@@ -307,7 +310,8 @@ class TestTpuRayDistributedExecutorV2:
             },
         ]
 
-        host_order, chips_per_host = executor._slice_host_layout("TPU")
+        layout = executor._resolve_slice_host_layout("TPU")
+        host_order, chips_per_host = layout.host_order, layout.chips_per_host
         assert host_order == ["10.0.0.10", "10.0.0.99"]
         assert chips_per_host == {"10.0.0.10": 4, "10.0.0.99": 4}
 
@@ -333,7 +337,8 @@ class TestTpuRayDistributedExecutorV2:
             },
         ]
 
-        host_order, chips_per_host = executor._slice_host_layout("TPU")
+        layout = executor._resolve_slice_host_layout("TPU")
+        host_order, chips_per_host = layout.host_order, layout.chips_per_host
         assert host_order == ["10.0.0.10", "10.0.0.99"]
         assert chips_per_host == {"10.0.0.10": 4, "10.0.0.99": 4}
 
@@ -586,7 +591,8 @@ class TestTpuRayDistributedExecutorV2:
         executor = RayDistributedExecutorV2(self.vllm_config)
         executor.parallel_config = self.parallel_config
 
-        host_order, chips_per_host = executor._slice_host_layout("TPU")
+        layout = executor._resolve_slice_host_layout("TPU")
+        host_order, chips_per_host = layout.host_order, layout.chips_per_host
 
         assert host_order == ["10.0.0.1", "10.0.0.2"]
         assert chips_per_host == {"10.0.0.1": 4, "10.0.0.2": 4}
@@ -1579,3 +1585,974 @@ def test_validate_driver_ray_tpu_device_count(nodes, local_chips, error):
         else:
             with pytest.raises(ValueError, match=error):
                 _validate_driver_ray_tpu_device_count("TPU")
+
+
+def _node(
+    node_id: str,
+    ip: str,
+    chips: int | None = 8,
+    slice_name: str | None = None,
+    worker_id: str | None = None,
+    *,
+    tpu_topology: str | None = None,
+    accelerator_type: str | None = None,
+    alive: bool = True,
+) -> dict:
+    labels = {
+        k: v
+        for k, v in (
+            ("ray.io/tpu-slice-name", slice_name),
+            ("ray.io/tpu-worker-id", worker_id),
+            ("ray.io/tpu-topology", tpu_topology),
+            ("ray.io/accelerator-type", accelerator_type),
+        )
+        if v is not None
+    }
+    node: dict = {
+        "NodeID": node_id,
+        "NodeManagerAddress": ip,
+        "Resources": {} if chips is None else {"TPU": float(chips)},
+        "Alive": alive,
+    }
+    if labels:
+        node["Labels"] = labels
+    return node
+
+
+def _clear_tpu_env(monkeypatch) -> None:
+    for key in (
+        "TORCH_TPU_DP_SIZE",
+        "TORCH_TPU_DP_MASTER_PORT",
+        "TORCH_TPU_BASE_PORT",
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+        "TORCH_TPU_XPROF_SESSION_ID",
+        "TORCH_TPU_TOPOLOGY",
+        "VLLM_RAY_BUNDLE_INDICES",
+        "LWS_LEADER_ADDRESS",
+        "LWS_WORKER_INDEX",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+def _setup_mock_ray_common(
+    monkeypatch,
+    *,
+    nodes: list[dict],
+    current_node_id: str = "cpu_head",
+    current_ip: str = "10.0.0.1",
+    topology: str | None = "2,2,2,2",
+) -> MagicMock:
+    mock_ray, mock_platform = MagicMock(), MagicMock()
+    mock_ray.is_initialized.return_value = True
+    mock_ray.nodes.return_value = nodes
+    mock_ray.get_runtime_context.return_value.get_node_id.return_value = current_node_id
+    mock_platform.ray_device_key = "TPU"
+    mock_platform.device_name = "tpu"
+    monkeypatch.setattr(rde2, "ray", mock_ray)
+    monkeypatch.setattr(rde2, "current_platform", mock_platform)
+    monkeypatch.setattr(rde2, "get_ip", lambda: current_ip)
+    monkeypatch.setattr(rde2, "_wait_until_pg_ready", lambda _pg: None)
+    monkeypatch.setattr(rde2, "get_num_chips", lambda: 0)
+    monkeypatch.setattr(rde2, "get_driver_env_vars", lambda **_kw: {})
+    monkeypatch.setattr(rde2, "get_open_port", lambda: 9000)
+    if topology is not None:
+        monkeypatch.setattr(rde2, "get_tpu_multihost_topology", lambda _ws: topology)
+    monkeypatch.setattr(rde2, "MessageQueue", MagicMock())
+    return mock_ray
+
+
+def _make_executor(
+    *,
+    world_size: int,
+    tp_size: int,
+    pp_size: int = 1,
+    dp_size: int = 1,
+    dp_index: int = 0,
+    dp_master_ip: str = "127.0.0.1",
+    placement_group: object = None,
+) -> RayDistributedExecutorV2:
+    cfg = MockVllmConfig()
+    pc = cfg.parallel_config
+    pc.world_size, pc.tensor_parallel_size = world_size, tp_size
+    pc.pipeline_parallel_size, pc.prefill_context_parallel_size = pp_size, 1
+    pc.data_parallel_size, pc.data_parallel_rank, pc.data_parallel_index = (
+        dp_size,
+        dp_index,
+        dp_index,
+    )
+    pc.data_parallel_master_ip = dp_master_ip
+    pc.local_world_size, pc.placement_group = world_size, placement_group
+    executor = RayDistributedExecutorV2.__new__(RayDistributedExecutorV2)
+    executor.vllm_config, executor.parallel_config = cfg, pc
+    executor.world_size = world_size
+    return executor
+
+
+def _run_init_executor_mocked(
+    monkeypatch,
+    *,
+    executor: RayDistributedExecutorV2,
+    nodes: list[dict],
+    bundles: list[tuple[int, str, str]],
+    worker_tpu_ids: list[tuple[str, list[int]]],
+    current_node_id: str = "cpu_head",
+    current_ip: str = "10.0.0.1",
+    topology: str | None = "2,2,2,2",
+    probe_results: list[tuple[int | None, str | None]] | None = None,
+) -> list[MagicMock]:
+    mock_ray = _setup_mock_ray_common(
+        monkeypatch,
+        nodes=nodes,
+        current_node_id=current_node_id,
+        current_ip=current_ip,
+        topology=topology,
+    )
+    monkeypatch.setattr(rde2, "get_bundles_sorted_by_node", lambda _pg: bundles)
+    world_size = executor.world_size
+    actors = [MagicMock() for _ in range(world_size)]
+    actor_remote, probe_remote = MagicMock(), MagicMock()
+    actor_remote.options.return_value.remote.side_effect = actors
+    probe_remote.options.return_value.remote.side_effect = ["probe_ref"]
+    mock_ray.remote.side_effect = lambda target: (
+        probe_remote if getattr(target, "__name__", "") == "_probe" else actor_remote
+    )
+    effects: list[object] = [probe_results] if probe_results is not None else []
+    effects.extend(
+        [
+            worker_tpu_ids,
+            f"tcp://{current_ip}:9000",
+            [None] * world_size,
+            [{"status": "READY", "handle": f"h_{i}"} for i in range(world_size)],
+        ]
+    )
+    mock_ray.get.side_effect = effects
+    try:
+        executor._init_executor()
+    finally:
+        executor.ray_worker_handles = []
+    return actors
+
+
+@pytest.mark.parametrize(
+    ("cluster_kind", "bundles", "worker_tpu_ids", "expected_hosts", "expected_ranks"),
+    [
+        pytest.param(
+            "het",
+            [(0, "n_small", "10.0.0.50")],
+            [("n_small", [i]) for i in range(8)],
+            ["10.0.0.50"],
+            ["0"] * 8,
+            id="heterogeneous_2x2x1",
+        ),
+        pytest.param(
+            "het",
+            [(0, "n_big_0", "10.0.0.99"), (1, "n_big_1", "10.0.0.10")],
+            [("n_big_0", [i]) for i in range(8)] + [("n_big_1", [i]) for i in range(8)],
+            ["10.0.0.99", "10.0.0.10"],
+            ["0"] * 8 + ["1"] * 8,
+            id="heterogeneous_2x2x2",
+        ),
+        pytest.param(
+            "hom",
+            [(0, "s1_w0", "10.0.0.88"), (1, "s1_w1", "10.0.0.22")],
+            [("s1_w0", [i]) for i in range(8)] + [("s1_w1", [i]) for i in range(8)],
+            ["10.0.0.88", "10.0.0.22"],
+            ["0"] * 8 + ["1"] * 8,
+            id="homogeneous_slice_1",
+        ),
+    ],
+)
+def test_multislice_isolates_heterogeneous_and_homogeneous_slices(
+    monkeypatch, cluster_kind, bundles, worker_tpu_ids, expected_hosts, expected_ranks
+):
+    _clear_tpu_env(monkeypatch)
+    if cluster_kind == "het":
+        nodes = [
+            _node("n_small", "10.0.0.50", 8, "slice-2x2x1", "0"),
+            _node("n_big_1", "10.0.0.10", 8, "slice-2x2x2", "1"),
+            _node("n_big_0", "10.0.0.99", 8, "slice-2x2x2", "0"),
+        ]
+    else:
+        nodes = [
+            _node("s0_w1", "10.0.1.10", 8, "slice-0", "1"),
+            _node("s0_w0", "10.0.1.99", 8, "slice-0", "0"),
+            _node("s1_w1", "10.0.0.22", 8, "slice-1", "1"),
+            _node("s1_w0", "10.0.0.88", 8, "slice-1", "0"),
+        ]
+    ws = len(worker_tpu_ids)
+    actors = _run_init_executor_mocked(
+        monkeypatch,
+        executor=_make_executor(world_size=ws, tp_size=ws, placement_group=MagicMock()),
+        nodes=nodes,
+        bundles=bundles,
+        worker_tpu_ids=worker_tpu_ids,
+        topology="2,2,1,2" if ws == 8 else "2,2,2,2",
+    )
+    expected_sb = ",".join(f"{h}:{8070 + c}" for h in expected_hosts for c in range(8))
+    for rank, actor in enumerate(actors):
+        env = actor.initialize_worker.remote.call_args[0][1]
+        assert env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == expected_sb
+        assert env["MASTER_ADDR"] == expected_hosts[0]
+        assert env["NNODES"] == str(len(expected_hosts))
+        assert env["TPU_NUM_HOSTS"] == str(len(expected_hosts))
+        assert env["NODE_RANK"] == expected_ranks[rank]
+
+
+@pytest.mark.parametrize(
+    (
+        "driver_env",
+        "ws",
+        "hosts",
+        "chips",
+        "label_topo",
+        "accel_type",
+        "driver_id",
+        "dev_name",
+        "expected",
+    ),
+    [
+        ("2,2,1,2", 16, 2, 8, "2x2x2", "TPU-V7X", "s0", None, "2,2,2,2"),
+        ("9,9,9,9", 8, 1, 8, "2x4", "TPU-V6E", "s0", None, "2,4,1"),
+        ("9,9,9,9", 8, 1, 8, "2x4", "TPU-V5LITEPOD", "s0", None, "2,4,1"),
+        ("9,9,9,9", 8, 1, 8, "2x2x1", "TPU-V7X", "s0", None, "2,2,1,2"),
+        ("9,9,9,9", 4, 1, 4, "2x2x1", "TPU-V5P", "s0", None, "9,9,9,9"),
+        ("9,9,9,9", 8, 2, 4, "2x2x2", "TPU-V5P", "s0", None, "2,2,2,2"),
+        ("2,2,2", 8, 2, 4, "2x2x2", "TPU-V5P", "s1_0", None, "2,2,2"),
+        ("9,9,9,9", 32, 4, 8, "2x2x8", "TPU-V7X", "s0", None, "9,9,9,9"),
+        (None, 4, 1, 8, "2x4", "TPU-V6E", "s0", "TPU v6e", "2,2,1"),
+        ("9,9,9,9", 16, 2, 8, "2x2x2", None, "s0", None, "9,9,9,9"),
+        ("9,9,9,9", 8, 1, 8, None, "TPU-V7X", "s0", None, "9,9,9,9"),
+    ],
+    ids=[
+        "2x2x2_v7x_off_slice_overrides_driver",
+        "2x4_v6e_full_slice",
+        "2x4_v5e_full_slice",
+        "2x2x1_v7x_full_slice",
+        "v5p_2x2x1_4chip_falls_back",
+        "v5p_2x2x2_off_slice_full_slice",
+        "v5p_2x2x2_on_slice_preserves_driver_env",
+        "2x2x8_unmatched_falls_back",
+        "2x4_v6e_partial_slice_falls_back",
+        "missing_accel_type_falls_back",
+        "fallback_without_label",
+    ],
+)
+def test_multislice_topology_from_slice_labels(
+    monkeypatch,
+    driver_env,
+    ws,
+    hosts,
+    chips,
+    label_topo,
+    accel_type,
+    driver_id,
+    dev_name,
+    expected,
+):
+    _clear_tpu_env(monkeypatch)
+    if driver_env is not None:
+        monkeypatch.setenv("TORCH_TPU_TOPOLOGY", driver_env)
+    if dev_name is not None:
+        monkeypatch.setattr(TpuPlatform, "get_device_name", lambda: dev_name)
+    nodes = [
+        _node(
+            "s0",
+            "10.0.0.10",
+            8,
+            "slice-0",
+            "0",
+            tpu_topology="2x2x1",
+            accelerator_type="TPU-V7X",
+        )
+    ] + [
+        _node(
+            f"s1_{i}",
+            f"10.0.0.{20 + i}",
+            chips,
+            "slice-1",
+            str(i),
+            tpu_topology=label_topo,
+            accelerator_type=accel_type,
+        )
+        for i in range(hosts)
+    ]
+    bundles = [(i, f"s1_{i}", f"10.0.0.{20 + i}") for i in range(hosts)]
+    actors = _run_init_executor_mocked(
+        monkeypatch,
+        executor=_make_executor(world_size=ws, tp_size=ws, placement_group=MagicMock()),
+        nodes=nodes,
+        bundles=bundles,
+        worker_tpu_ids=[(f"s1_{idx // chips}", [idx % chips]) for idx in range(ws)],
+        current_node_id=driver_id,
+        current_ip="10.0.0.10" if driver_id == "s0" else "10.0.0.20",
+        topology=None,
+    )
+    assert actors
+    for a in actors:
+        assert (
+            a.initialize_worker.remote.call_args[0][1]["TORCH_TPU_TOPOLOGY"] == expected
+        )
+
+
+@pytest.mark.parametrize(
+    ("driver_id", "driver_ip", "expect_warning"),
+    [
+        ("cpu_head", "10.0.0.10", True),
+        ("s1_0", "10.0.0.20", False),
+    ],
+    ids=["off_slice_fallback", "on_slice_fallback"],
+)
+def test_multislice_warns_on_off_slice_topology_fallback(
+    monkeypatch, driver_id, driver_ip, expect_warning
+):
+    _clear_tpu_env(monkeypatch)
+    monkeypatch.setattr(TpuPlatform, "get_device_name", lambda: "")
+    nodes = [
+        _node("cpu_head", "10.0.0.10", None),
+        _node(
+            "s1_0",
+            "10.0.0.20",
+            8,
+            "slice-1",
+            "0",
+            tpu_topology="2x8",
+            accelerator_type="TPU-V6E",
+        ),
+        _node(
+            "s1_1",
+            "10.0.0.21",
+            8,
+            "slice-1",
+            "1",
+            tpu_topology="2x8",
+            accelerator_type="TPU-V6E",
+        ),
+    ]
+    worker_ids = [("s1_0", [c]) for c in range(8)] + [("s1_1", [c]) for c in range(8)]
+    with patch.object(rde2.logger, "warning") as mock_warn:
+        _run_init_executor_mocked(
+            monkeypatch,
+            executor=_make_executor(
+                world_size=16, tp_size=16, placement_group=MagicMock()
+            ),
+            nodes=nodes,
+            bundles=[(0, "s1_0", "10.0.0.20"), (1, "s1_1", "10.0.0.21")],
+            worker_tpu_ids=worker_ids,
+            current_node_id=driver_id,
+            current_ip=driver_ip,
+            topology=None,
+        )
+    formatted = [c.args[0] % c.args[1:] for c in mock_warn.call_args_list]
+    assert len(formatted) == int(expect_warning)
+    assert all(
+        "Off-slice driver" in msg and "'slice-1'" in msg and "2,2,4,2" in msg
+        for msg in formatted
+    )
+
+
+@pytest.mark.parametrize("dp_rank", [0, 1])
+def test_multislice_dp2_tp8_on_slice0_ignores_slice1(monkeypatch, dp_rank):
+    _clear_tpu_env(monkeypatch)
+    nodes = [
+        _node("s1_w1", "10.0.0.10", 8, "slice-1", "1"),
+        _node("s1_w0", "10.0.0.99", 8, "slice-1", "0"),
+        _node("s0_w1", "10.0.2.10", 8, "slice-0", "1"),
+        _node("s0_w0", "10.0.2.99", 8, "slice-0", "0"),
+    ]
+    host_id, host_ip = (
+        ("s0_w0", "10.0.2.99") if dp_rank == 0 else ("s0_w1", "10.0.2.10")
+    )
+    actors = _run_init_executor_mocked(
+        monkeypatch,
+        executor=_make_executor(
+            world_size=8,
+            tp_size=8,
+            dp_size=2,
+            dp_index=dp_rank,
+            dp_master_ip="10.0.2.99",
+            placement_group=MagicMock(),
+        ),
+        nodes=nodes,
+        bundles=[(i, host_id, host_ip) for i in range(8)],
+        worker_tpu_ids=[(host_id, [i]) for i in range(8)],
+    )
+    expected_sb = ",".join(
+        f"{h}:{8070 + c}" for h in ("10.0.2.99", "10.0.2.10") for c in range(8)
+    )
+    for chip, actor in enumerate(actors):
+        env = actor.initialize_worker.remote.call_args[0][1]
+        assert env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == expected_sb
+        assert env["TORCH_TPU_SLICE_WORLD_SIZE"] == "16"
+        assert env["TORCH_TPU_SLICE_LOCAL_WORLD_SIZE"] == "8"
+        assert env["TORCH_TPU_SLICE_RANK"] == str(dp_rank * 8 + chip)
+        assert env["MASTER_ADDR"] == "10.0.2.99"
+        assert env["TORCH_TPU_DP_MASTER_ADDR"] == "10.0.2.99"
+        assert env["NNODES"] == "2"
+        assert env["NODE_RANK"] == str(dp_rank)
+
+
+@pytest.mark.parametrize(
+    ("master_ip", "should_fail"),
+    [("10.0.1.99", True), ("10.0.0.1", False)],
+)
+def test_multislice_dp_master_ip_slice_check(monkeypatch, master_ip, should_fail):
+    _clear_tpu_env(monkeypatch)
+    nodes = [
+        _node("cpu_head", "10.0.0.1", None),
+        _node("s0_w0", "10.0.1.99", 8, "slice-0", "0"),
+        _node("s1_w0", "10.0.2.99", 8, "slice-1", "0"),
+        _node("s1_w1", "10.0.2.10", 8, "slice-1", "1"),
+    ]
+    run_kw = dict(
+        executor=_make_executor(
+            world_size=8,
+            tp_size=8,
+            dp_size=2,
+            dp_index=1,
+            dp_master_ip=master_ip,
+            placement_group=MagicMock(),
+        ),
+        nodes=nodes,
+        bundles=[(i, "s1_w1", "10.0.2.10") for i in range(8)],
+        worker_tpu_ids=[("s1_w1", [i]) for i in range(8)],
+    )
+    if should_fail:
+        with pytest.raises(
+            RuntimeError, match="all DP engines must run on the same TPU slice"
+        ):
+            _run_init_executor_mocked(monkeypatch, **run_kw)
+        rde2.MessageQueue.assert_not_called()
+        rde2.ray.remote.assert_not_called()
+    else:
+        actors = _run_init_executor_mocked(monkeypatch, **run_kw)
+        assert actors[0].initialize_worker.remote.call_args[0][1]["MASTER_ADDR"] == (
+            "10.0.2.99"
+        )
+
+
+@pytest.mark.parametrize(
+    ("labeled", "pp_size", "dp_size", "dp_rank", "expected_specs"),
+    [
+        (True, 1, 1, 0, [{"TPU": 1.0, "node:10.0.1.1": 0.001}] + [{"TPU": 1.0}] * 7),
+        (False, 1, 1, 0, [{"TPU": 1.0, "node:10.0.1.1": 0.001}] + [{"TPU": 1.0}] * 7),
+        (True, 2, 1, 0, [{"TPU": 4, "node:10.0.1.1": 0.001}, {"TPU": 4}]),
+        (False, 2, 1, 0, [{"TPU": 4, "node:10.0.1.1": 0.001}, {"TPU": 4}]),
+        (True, 1, 2, 0, [{"TPU": 1.0, "node:10.0.1.1": 0.001}] * 4),
+        (True, 1, 2, 1, [{"TPU": 1.0, "node:10.0.1.2": 0.001}] * 4),
+        (True, 2, 2, 0, [{"TPU": 2}, {"TPU": 2}]),
+    ],
+    ids=[
+        "dp1_pp1_labeled",
+        "dp1_pp1_unlabeled",
+        "dp1_pp2_labeled",
+        "dp1_pp2_unlabeled",
+        "dp2_pp1_rank0_labeled",
+        "dp2_pp1_rank1_labeled",
+        "dp2_pp2_labeled",
+    ],
+)
+def test_multislice_standalone_pg_scoping(
+    monkeypatch, labeled, pp_size, dp_size, dp_rank, expected_specs
+):
+    _clear_tpu_env(monkeypatch)
+    s0 = "slice-0" if labeled else None
+    nodes = [
+        _node("s0_w0", "10.0.1.1", 4, s0, "0"),
+        _node("s0_w1", "10.0.1.2", 4, s0, "1"),
+    ]
+    if labeled:
+        nodes.extend(
+            [
+                _node("s1_w0", "10.0.2.1", 4, "slice-1", "0"),
+                _node("s1_w1", "10.0.2.2", 4, "slice-1", "1"),
+            ]
+        )
+    mock_ray = _setup_mock_ray_common(
+        monkeypatch, nodes=nodes, current_node_id="s0_w0", current_ip="10.0.1.1"
+    )
+    world_size = 8 // dp_size
+    _make_executor(
+        world_size=world_size,
+        tp_size=world_size // pp_size,
+        pp_size=pp_size,
+        dp_size=dp_size,
+        dp_index=dp_rank,
+    )._initialize_ray_cluster()
+    if labeled:
+        mock_ray.util.placement_group.assert_called_once_with(
+            expected_specs,
+            strategy="PACK",
+            bundle_label_selector=[{"ray.io/tpu-slice-name": "slice-0"}]
+            * len(expected_specs),
+        )
+    else:
+        mock_ray.util.placement_group.assert_called_once_with(
+            expected_specs, strategy="PACK"
+        )
+
+
+@pytest.mark.parametrize(
+    ("second_node", "error_regex"),
+    [
+        (
+            _node("n_b", "10.0.0.2", 8, "slice-1", "0"),
+            r"spans multiple TPU slices.*bundle_label_selector",
+        ),
+        (_node("n_b", "10.0.0.2", 8), r"mixes labeled TPU slice.*unlabeled nodes"),
+        (
+            None,
+            r"Placement group bundle node 'n_b' was not found in ray\.nodes\(\)\.",
+        ),
+    ],
+    ids=["cross_slice", "mixed_labeled_unlabeled", "missing_bundle_node"],
+)
+def test_multislice_rejects_invalid_placement_group(
+    monkeypatch, second_node, error_regex
+):
+    _clear_tpu_env(monkeypatch)
+    nodes = [_node("n_a", "10.0.0.1", 8, "slice-0", "0")]
+    if second_node is not None:
+        nodes.append(second_node)
+    with pytest.raises(RuntimeError, match=error_regex):
+        _run_init_executor_mocked(
+            monkeypatch,
+            executor=_make_executor(
+                world_size=16, tp_size=16, placement_group=MagicMock()
+            ),
+            nodes=nodes,
+            bundles=[(0, "n_a", "10.0.0.1"), (1, "n_b", "10.0.0.2")],
+            worker_tpu_ids=[("n_a", [i]) for i in range(8)]
+            + [("n_b", [i]) for i in range(8)],
+        )
+    rde2.MessageQueue.assert_not_called()
+    rde2.ray.remote.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("slice_name", "expected_regex"),
+    [
+        (
+            "tpu-2x2x2-0",
+            r"Expected 8 chips \(world_size=8, dp_size=1\), but TPU slice "
+            r"'tpu-2x2x2-0' reports 16 across 2 hosts;.*bundle_label_selector"
+            r".*SlicePlacementGroup",
+        ),
+        (
+            None,
+            r"Expected 8 chips \(world_size=8, dp_size=1\), but the cluster "
+            r"reports 16 across 2 hosts\.$",
+        ),
+    ],
+    ids=["named_slice", "unlabeled_cluster"],
+)
+def test_multislice_rejects_partial_slice_on_multihost(
+    monkeypatch, slice_name, expected_regex
+):
+    _clear_tpu_env(monkeypatch)
+    monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "2,2,2,2")
+    topo = "2x2x2" if slice_name else None
+    nodes = [
+        _node("w0", "10.0.0.1", 8, slice_name, "0", tpu_topology=topo),
+        _node("w1", "10.0.0.2", 8, slice_name, "1", tpu_topology=topo),
+    ]
+    with pytest.raises(ValueError, match=expected_regex):
+        _run_init_executor_mocked(
+            monkeypatch,
+            executor=_make_executor(
+                world_size=8, tp_size=8, placement_group=MagicMock()
+            ),
+            nodes=nodes,
+            bundles=[(i, "w0", "10.0.0.1") for i in range(8)],
+            worker_tpu_ids=[("w0", [c]) for c in range(8)],
+            topology=None,
+        )
+    rde2.MessageQueue.assert_not_called()
+    rde2.ray.remote.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "external_pg",
+    [False, True],
+    ids=["standalone_pg_removed", "external_pg_preserved"],
+)
+def test_multislice_pg_cleanup_on_pre_spawn_validation_error(monkeypatch, external_pg):
+    _clear_tpu_env(monkeypatch)
+    nodes = [
+        _node(
+            "w0",
+            "10.0.0.1",
+            8,
+            "tpu-2x2x2-0",
+            "0",
+            tpu_topology="2x2x2",
+            accelerator_type="TPU-V7X",
+        ),
+        _node(
+            "w1",
+            "10.0.0.2",
+            8,
+            "tpu-2x2x2-0",
+            "1",
+            tpu_topology="2x2x2",
+            accelerator_type="TPU-V7X",
+        ),
+    ]
+    provided_pg = MagicMock(name="external_pg") if external_pg else None
+    executor = _make_executor(world_size=8, tp_size=8, placement_group=provided_pg)
+    with pytest.raises(ValueError, match="Expected 8 chips"):
+        _run_init_executor_mocked(
+            monkeypatch,
+            executor=executor,
+            nodes=nodes,
+            bundles=[(i, "w0", "10.0.0.1") for i in range(8)],
+            worker_tpu_ids=[("w0", [c]) for c in range(8)],
+            current_node_id="w0",
+            current_ip="10.0.0.1",
+            topology=None,
+        )
+    if external_pg:
+        rde2.ray.util.remove_placement_group.assert_not_called()
+        assert executor.parallel_config.placement_group is provided_pg
+    else:
+        rde2.ray.util.remove_placement_group.assert_called_once_with(
+            rde2.ray.util.placement_group.return_value
+        )
+        assert executor.parallel_config.placement_group is None
+
+
+def test_multislice_pg_cleanup_error_preserves_validation_error(monkeypatch):
+    _clear_tpu_env(monkeypatch)
+    nodes = [
+        _node(
+            "w0",
+            "10.0.0.1",
+            8,
+            "tpu-2x2x2-0",
+            "0",
+            tpu_topology="2x2x2",
+            accelerator_type="TPU-V7X",
+        ),
+        _node(
+            "w1",
+            "10.0.0.2",
+            8,
+            "tpu-2x2x2-0",
+            "1",
+            tpu_topology="2x2x2",
+            accelerator_type="TPU-V7X",
+        ),
+    ]
+    mock_ray = _setup_mock_ray_common(
+        monkeypatch,
+        nodes=nodes,
+        current_node_id="w0",
+        current_ip="10.0.0.1",
+        topology=None,
+    )
+    mock_ray.util.remove_placement_group.side_effect = RuntimeError("gcs unavailable")
+    monkeypatch.setattr(
+        rde2,
+        "get_bundles_sorted_by_node",
+        lambda _pg: [(i, "w0", "10.0.0.1") for i in range(8)],
+    )
+    executor = _make_executor(world_size=8, tp_size=8, placement_group=None)
+    with (
+        patch.object(rde2.logger, "warning") as mock_warn,
+        pytest.raises(ValueError, match="Expected 8 chips"),
+    ):
+        executor._init_executor()
+    mock_ray.util.remove_placement_group.assert_called_once_with(
+        mock_ray.util.placement_group.return_value
+    )
+    assert executor.parallel_config.placement_group is None
+    mock_warn.assert_called_once()
+    assert mock_warn.call_args.kwargs.get("exc_info") is True
+
+
+@pytest.mark.parametrize(
+    ("driver_id", "pp_size", "second_node", "exc_type", "error_regex"),
+    [
+        (
+            "cpu_head",
+            1,
+            _node("s1_w0", "10.0.0.2", 8, "slice-1", "0"),
+            RuntimeError,
+            r"span multiple slices.*bundle_label_selector",
+        ),
+        (
+            "cpu_head",
+            1,
+            _node("unlabeled", "10.0.0.2", 8),
+            RuntimeError,
+            r"mixes labeled TPU slice.*label all TPU nodes",
+        ),
+        (
+            "cpu_head",
+            2,
+            _node("s1_w0", "10.0.0.2", 8, "slice-1", "0"),
+            RuntimeError,
+            r"span multiple slices.*bundle_label_selector",
+        ),
+        (
+            "s0_w0",
+            1,
+            _node("s1_w0", "10.0.0.2", 8, "slice-1", "0"),
+            ValueError,
+            r"within TPU slice 'slice-0'; all DP ranks must fit within one TPU slice",
+        ),
+    ],
+    ids=[
+        "cpu_head_multi_slice",
+        "cpu_head_mixed_labeled",
+        "cpu_head_pp_dp_multi_slice",
+        "single_slice_dp_cross_slice_capacity",
+    ],
+)
+def test_multislice_standalone_dp_rejections(
+    monkeypatch, driver_id, pp_size, second_node, exc_type, error_regex
+):
+    _clear_tpu_env(monkeypatch)
+    nodes = [
+        _node("cpu_head", "10.0.0.99", None),
+        _node("s0_w0", "10.0.0.1", 8, "slice-0", "0"),
+        second_node,
+    ]
+    mock_ray = _setup_mock_ray_common(
+        monkeypatch,
+        nodes=nodes,
+        current_node_id=driver_id,
+        current_ip="10.0.0.99" if driver_id == "cpu_head" else "10.0.0.1",
+    )
+    with pytest.raises(exc_type, match=error_regex):
+        _make_executor(
+            world_size=8, tp_size=8 // pp_size, pp_size=pp_size, dp_size=2, dp_index=1
+        )._initialize_ray_cluster()
+    mock_ray.util.placement_group.assert_not_called()
+
+
+def test_unlabeled_lws_orders_hosts_by_worker_index(monkeypatch):
+    _clear_tpu_env(monkeypatch)
+    monkeypatch.setenv(
+        "LWS_LEADER_ADDRESS", "vllm-lws-0.vllm-lws.default.svc.cluster.local"
+    )
+    monkeypatch.setenv("LWS_WORKER_INDEX", "0")
+    n_0, n_1 = "0" * 56, "1" * 56
+    nodes = [
+        {"NodeID": n_1, "NodeManagerAddress": "10.0.0.10", "Resources": {"TPU": 4.0}},
+        {"NodeID": n_0, "NodeManagerAddress": "10.0.0.99", "Resources": {"TPU": 4.0}},
+    ]
+    actors = _run_init_executor_mocked(
+        monkeypatch,
+        executor=_make_executor(world_size=8, tp_size=8, placement_group=MagicMock()),
+        nodes=nodes,
+        bundles=[(0, n_0, "10.0.0.99"), (1, n_1, "10.0.0.10")],
+        worker_tpu_ids=[(n_0, [i]) for i in range(4)] + [(n_1, [i]) for i in range(4)],
+        current_node_id=n_0,
+        current_ip="10.0.0.99",
+        topology="2,4,1",
+        probe_results=[(1, "10.0.0.10")],
+    )
+    expected_sb = ",".join(
+        f"{h}:{8070 + c}" for h in ("10.0.0.99", "10.0.0.10") for c in range(4)
+    )
+    for actor in actors:
+        env = actor.initialize_worker.remote.call_args[0][1]
+        assert env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == expected_sb
+        assert env["MASTER_ADDR"] == "10.0.0.99"
+
+
+def test_resolve_slice_host_layout_isolates_cache_per_slice(monkeypatch):
+    _clear_tpu_env(monkeypatch)
+    s0 = _node(
+        "s0",
+        "10.0.1.1",
+        8,
+        "slice-0",
+        "0",
+        tpu_topology="2x2x1",
+        accelerator_type="TPU-V7X",
+    )
+    s1_w0 = _node(
+        "s1_0",
+        "10.0.2.1",
+        8,
+        "slice-1",
+        "0",
+        tpu_topology="2x2x2",
+        accelerator_type="TPU-V7X",
+    )
+    s1_w1 = _node(
+        "s1_1",
+        "10.0.2.2",
+        8,
+        "slice-1",
+        "1",
+        tpu_topology="2x2x2",
+        accelerator_type="TPU-V7X",
+    )
+    mock_ray = _setup_mock_ray_common(monkeypatch, nodes=[s0])
+    executor = _make_executor(world_size=8, tp_size=8)
+
+    unscoped = executor._resolve_slice_host_layout("TPU")
+    assert unscoped.host_order == ["10.0.1.1"]
+    assert unscoped.topology is None
+
+    mock_ray.nodes.return_value = [s0, s1_w1, s1_w0]
+    s0_layout = executor._resolve_slice_host_layout("TPU", target_slice_name="slice-0")
+    s1_layout = executor._resolve_slice_host_layout("TPU", target_slice_name="slice-1")
+    assert (s0_layout.host_order, s0_layout.topology) == (["10.0.1.1"], "2,2,1,2")
+    assert (s1_layout.host_order, s1_layout.topology) == (
+        ["10.0.2.1", "10.0.2.2"],
+        "2,2,2,2",
+    )
+
+    mock_ray.nodes.return_value = []
+    assert (
+        executor._resolve_slice_host_layout("TPU", target_slice_name="slice-0")
+        == s0_layout
+    )
+    assert (
+        executor._resolve_slice_host_layout("TPU", target_slice_name="slice-1")
+        == s1_layout
+    )
+
+
+@pytest.mark.parametrize(
+    ("extra_nodes", "ws", "bundles", "expected_hosts", "expected_topo"),
+    [
+        (
+            [
+                _node(
+                    "s0_1",
+                    "10.0.0.2",
+                    8,
+                    "slice-0",
+                    "1",
+                    tpu_topology="2x2x2",
+                    accelerator_type="TPU-V7X",
+                    alive=False,
+                ),
+            ],
+            8,
+            [(0, "s0_0", "10.0.0.1")],
+            ["10.0.0.1"],
+            "9,9,9,9",
+        ),
+        (
+            [
+                _node(
+                    "s0_1",
+                    "10.0.0.2",
+                    None,
+                    "slice-0",
+                    "1",
+                    tpu_topology="2x2x2",
+                    accelerator_type="TPU-V7X",
+                    alive=True,
+                ),
+            ],
+            8,
+            [(0, "s0_0", "10.0.0.1")],
+            ["10.0.0.1"],
+            "9,9,9,9",
+        ),
+        (
+            [],
+            8,
+            [(0, "s0_0", "10.0.0.1")],
+            ["10.0.0.1"],
+            "9,9,9,9",
+        ),
+        (
+            [
+                _node(
+                    "s0_1_old",
+                    "10.0.0.99",
+                    8,
+                    "slice-0",
+                    "1",
+                    tpu_topology="2x2x2",
+                    accelerator_type="TPU-V7X",
+                    alive=False,
+                ),
+                _node(
+                    "s0_1_new",
+                    "10.0.0.2",
+                    8,
+                    "slice-0",
+                    "1",
+                    tpu_topology="2x2x2",
+                    accelerator_type="TPU-V7X",
+                    alive=True,
+                ),
+            ],
+            16,
+            [(0, "s0_0", "10.0.0.1"), (1, "s0_1_new", "10.0.0.2")],
+            ["10.0.0.1", "10.0.0.2"],
+            "2,2,2,2",
+        ),
+    ],
+    ids=["dead_host", "drained_host", "unregistered_host", "restarted_host"],
+)
+def test_multislice_host_lifecycle_topology(
+    monkeypatch, extra_nodes, ws, bundles, expected_hosts, expected_topo
+):
+    _clear_tpu_env(monkeypatch)
+    monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "9,9,9,9")
+    nodes = [
+        _node("s1_alive", "10.0.0.99", 8, "slice-1", "0", alive=True),
+        _node("s1_dead", "10.0.0.98", 8, "slice-1", "1", alive=False),
+        _node(
+            "s0_0",
+            "10.0.0.1",
+            8,
+            "slice-0",
+            "0",
+            tpu_topology="2x2x2",
+            accelerator_type="TPU-V7X",
+        ),
+        *extra_nodes,
+    ]
+    worker_tpu_ids = [(node_id, [c]) for _, node_id, _ in bundles for c in range(8)]
+    actors = _run_init_executor_mocked(
+        monkeypatch,
+        executor=_make_executor(world_size=ws, tp_size=ws, placement_group=MagicMock()),
+        nodes=nodes,
+        bundles=bundles,
+        worker_tpu_ids=worker_tpu_ids,
+        topology=None,
+    )
+    assert actors
+    expected_sb = ",".join(f"{h}:{8070 + c}" for h in expected_hosts for c in range(8))
+    for a in actors:
+        env = a.initialize_worker.remote.call_args[0][1]
+        assert env["NNODES"] == str(len(expected_hosts))
+        assert env["MASTER_ADDR"] == expected_hosts[0]
+        assert env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == expected_sb
+        assert env["TORCH_TPU_TOPOLOGY"] == expected_topo
+
+
+def test_resolve_slice_host_layout_empty_hosts_fails_without_caching(monkeypatch):
+    _clear_tpu_env(monkeypatch)
+    mock_ray = _setup_mock_ray_common(
+        monkeypatch, nodes=[_node("cpu_head", "10.0.0.99", None)]
+    )
+    executor = _make_executor(world_size=4, tp_size=4)
+    with pytest.raises(
+        RuntimeError,
+        match=r"No alive Ray nodes with 'TPU' resources found in the cluster\.",
+    ):
+        executor._resolve_slice_host_layout("TPU")
+
+    mock_ray.nodes.return_value = [
+        _node("u0", "10.0.0.1", 4),
+        _node("s0_drained", "10.0.0.3", None, "slice-0"),
+    ]
+    assert executor._resolve_slice_host_layout("TPU").host_order == ["10.0.0.1"]
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            r"No alive Ray nodes with 'TPU' resources found in TPU slice 'slice-0'\."
+        ),
+    ):
+        executor._resolve_slice_host_layout("TPU", target_slice_name="slice-0")
