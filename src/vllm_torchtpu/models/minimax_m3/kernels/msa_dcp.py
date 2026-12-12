@@ -472,6 +472,59 @@ class CandidateKeys(NamedTuple):
     exact: jax.Array
 
 
+def _is_pow2(n: int) -> bool:
+    return n > 0 and not n & (n - 1)
+
+
+def _sorting_network(n: int) -> list[tuple[int, int]]:
+    """Batcher's odd-even merge sort comparators for ``n`` (a power of two)
+    values: ``(i, j)``, ``i < j``, each putting the greater value at ``i``
+    sorts them descending (19 comparators for 8 values)."""
+
+    def merge(lo, hi, r):  # `hi` inclusive
+        step = 2 * r
+        if step < hi - lo:
+            yield from merge(lo, hi, step)
+            yield from merge(lo + r, hi, step)
+            yield from ((i, i + r) for i in range(lo + r, hi - r, step))
+        else:
+            yield (lo, lo + r)
+
+    def sort(lo, hi):
+        if hi > lo:
+            mid = (lo + hi) // 2
+            yield from sort(lo, mid)
+            yield from sort(mid + 1, hi)
+            yield from merge(lo, hi, 1)
+
+    return list(sort(0, n - 1))
+
+
+def _merge_top_keys(keys: tuple, xs: list) -> tuple:
+    """The greatest ``len(keys)`` of ``keys`` (sorted descending, a power of
+    two) and the new keys ``xs`` (at most as many, a power of two), sorted
+    descending, by compare-exchanges of native f32 max / min: sort ``xs``,
+    keep the greater of each ``keys[i]`` and its mirror in the reversed
+    ``xs`` (a bitonic sequence holding the greatest), then a bitonic merge.
+    For 16 keys and 8 new ones 110 max / min where inserting them one at a
+    time takes 248; equal keys are equal values, so the result is the same."""
+    xs = list(xs)
+    for i, j in _sorting_network(len(xs)):
+        xs[i], xs[j] = jnp.maximum(xs[i], xs[j]), jnp.minimum(xs[i], xs[j])
+    k, n = len(keys), len(xs)
+    c = list(keys[: k - n]) + [
+        jnp.maximum(keys[i], xs[k - 1 - i]) for i in range(k - n, k)
+    ]
+    d = k // 2
+    while d:
+        for i in range(k):
+            if not i & d:
+                hi, lo = c[i], c[i + d]
+                c[i], c[i + d] = jnp.maximum(hi, lo), jnp.minimum(hi, lo)
+        d //= 2
+    return tuple(c)
+
+
 def _candidates_kernel_dense(
     rank_ref,
     widths_ref,
@@ -537,6 +590,9 @@ def _candidates_kernel_dense(
             new_blocks.append(b)
         return tuple(new_vals), tuple(new_blocks)
 
+    # A group's column keys merge into the lists at once (`_merge_top_keys`).
+    merge_keys = key_bits and _is_pow2(topk) and _is_pow2(sub) and sub <= topk
+
     def insert_key(keys, x, block):
         # Sorted keys (distinct but for the empty ones): a level takes its
         # upper neighbour where x beats it, else x where x beats the level.
@@ -549,6 +605,7 @@ def _candidates_kernel_dense(
     def group(j, lists, masked=True):
         base = pl.multiple_of(j * sub, sub)
         cols = s[pl.ds(base, sub), :].reshape(sub, sub, lanes)
+        xs = []
         for c in range(sub):
             block = (base + c) * dcp + rank
             x = cols[c]
@@ -559,8 +616,11 @@ def _candidates_kernel_dense(
                 x = jnp.where(
                     block < num_visible, x, _NO_SCORE_KEY if key_bits else _NEG_INF
                 )
-            lists = (insert_key if key_bits else insert)(lists, x, block)
-        return lists
+            if merge_keys:
+                xs.append(candidate_keys(x, block, key_bits))
+            else:
+                lists = (insert_key if key_bits else insert)(lists, x, block)
+        return _merge_top_keys(lists, xs) if merge_keys else lists
 
     def clear_pair(j, lists):
         return group(2 * j + 1, group(2 * j, lists, False), False)

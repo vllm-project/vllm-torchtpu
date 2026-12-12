@@ -291,3 +291,30 @@ def test_dense_keys_need_coarse_scores():
     assert msa_dcp.candidate_key_bits(8, 2**14) == 14
     assert msa_dcp.candidate_key_bits(8, 2**14 + 1) == 0
     assert msa_dcp.candidate_key_bits(None, 384) == 0
+
+
+@pytest.mark.parametrize("n", [2, 4, 8, 16])
+def test_sorting_network_sorts_every_zero_one_input(n):
+    """0-1 principle: a comparator network that sorts every 0/1 input sorts
+    every input."""
+    net = msa_dcp._sorting_network(n)
+    for bits in range(2**n):
+        v = [(bits >> i) & 1 for i in range(n)]
+        for i, j in net:
+            v[i], v[j] = max(v[i], v[j]), min(v[i], v[j])
+        assert v == sorted(v, reverse=True), (n, bits)
+
+
+@pytest.mark.parametrize("n", [1, 2, 8, 16])
+def test_merge_top_keys_keeps_the_greatest(n):
+    """`_merge_top_keys` == the top 16 of the union, sorted, with repeated
+    values (the empty keys) on both sides."""
+    rng = np.random.default_rng(n)
+    old = np.sort(rng.integers(0, 40, (TOPK, 8, 128)), axis=0)[::-1].astype(np.float32)
+    old[-3:] = -1.0
+    new = rng.integers(-1, 40, (n, 8, 128)).astype(np.float32)
+    got = msa_dcp._merge_top_keys(
+        tuple(jnp.asarray(old)), [jnp.asarray(x) for x in new]
+    )
+    want = np.sort(np.concatenate([old, new]), axis=0)[::-1][:TOPK]
+    np.testing.assert_array_equal(np.stack([np.asarray(g) for g in got]), want)
