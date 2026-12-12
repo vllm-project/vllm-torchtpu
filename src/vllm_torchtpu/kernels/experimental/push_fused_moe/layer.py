@@ -146,6 +146,11 @@ EXCHANGE_WIDTH_ALIGN = 128
 # takes off the pre-push need visits to arrive in (at DP16 the 9-slot kernel
 # lost ~20 us a call with it while the 25-slot kernel held its time).
 LIGHT_PREPUSH_MIN_SLOTS = 16
+# Rows a shard up to which the routing-exchange kernel picks hot experts'
+# copies (plan_kernel._copy_choice). The choice moves a whole expert, which
+# pays while an expert's visit (its weight stream) is the cost, not its rows:
+# the decode buckets and the CED decoder's 128/144/256-row prompt-tail steps.
+COPY_CHOICE_TOKENS = 256
 
 
 def _exchange_layout(t_local, topk, e_total, quantized):
@@ -532,12 +537,12 @@ def fused_ep_moe_push(
     slots hold its primary experts, the router's (gating's) ids in order,
     its last R primary slots hot experts, and its R spare slots copies of
     other shards' hot experts. Selection runs on the router's ids and every
-    pair goes out on its primary slot; in a decode-sized step (at most
-    kernel.DECODE_PUSH_TOKENS rows a shard) on the exchange-tables path the
+    pair goes out on its primary slot; in a step of at most
+    COPY_CHOICE_TOKENS rows a shard on the exchange-tables path the
     routing-exchange kernel then picks, from the exchanged counts, which copy
     each replicated expert with rows computes on (plan_kernel._copy_choice),
-    the same choice on every shard. In a larger step each shard picks its
-    pairs' copies from its own rows when `copy_split_rows` > 0
+    the same choice on every shard. In a step it does not serve, each shard
+    picks its pairs' copies from its own rows when `copy_split_rows` > 0
     (plan_kernel.large_step_copy_slots): the odd rows of a hot expert it
     routes at least that many rows to go to the copy, and with
     `copy_split_self` all of those rows of a hot expert the shard owns itself.
@@ -770,9 +775,9 @@ def fused_ep_moe_push(
         and not wide_pairs
         and local_route_applies(t_local, topk, layout)
     )
-    # The copy choice runs in the exchange-tables kernel at decode sizes; the
-    # per-pair tables (pair kernel, or routing_pairs_from_tables) read it
-    # back. Larger steps keep every pair on its primary slot.
+    # The copy choice runs in the exchange-tables kernel up to
+    # COPY_CHOICE_TOKENS rows a shard; the per-pair tables (pair kernel, or
+    # routing_pairs_from_tables) read it back.
     copy_replicas = (
         replica_slots
         if exchange_row_gather
@@ -780,7 +785,7 @@ def fused_ep_moe_push(
         and kernel_plan_tables
         and form.quantized_activations
         and not wide_pairs
-        and t_local <= DECODE_PUSH_TOKENS
+        and t_local <= COPY_CHOICE_TOKENS
         else 0
     )
 
@@ -951,7 +956,7 @@ def fused_ep_moe_push(
             topk_weights = topk_weights * jnp.float32(routed_scaling_factor)
         topk_weights = jnp.where(row_routes, topk_weights, 0.0)
         topk_idx = jnp.where(row_routes, topk_idx, jnp.int32(e_total))
-        if replica_slots and copy_split_rows and t_local > DECODE_PUSH_TOKENS:
+        if replica_slots and copy_split_rows and not copy_replicas:
             # After the padding rows route nowhere, so only real rows count.
             topk_idx = large_step_copy_slots(
                 topk_idx,

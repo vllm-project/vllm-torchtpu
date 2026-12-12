@@ -835,7 +835,7 @@ def test_pair_tables_follow_the_copy_choice(replicas, busy):
             np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
 
-@pytest.mark.parametrize("t_local", [32, 64])
+@pytest.mark.parametrize("t_local", [32, 64, 128, 256])
 @pytest.mark.parametrize("busy", [1, 3, 8])
 def test_plan_pairs_follow_the_copy_choice(t_local, busy):
     """Above the pair kernel's 128 pairs, routing_pairs_from_tables fed the

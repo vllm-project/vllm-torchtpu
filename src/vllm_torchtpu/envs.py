@@ -1240,10 +1240,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_PUSH_DECODE_COMBINE": env_bool(
         "MOE_FUSED_EP_PUSH_DECODE_COMBINE", default=True
     ),
-    # MOE_FUSED_EP_KERNEL_IMPL=push with a replica expert layout: in a step of
-    # more than 64 tokens a shard, a hot expert a shard routes at least this
-    # many rows to sends its odd rows to the expert's copy, splitting its
-    # tiles over two owners. 0 keeps every pair of those steps on its primary.
+    # MOE_FUSED_EP_KERNEL_IMPL=push with a replica expert layout: in a step the
+    # routing exchange's copy choice does not serve (on the exchange-tables
+    # path, more than push_fused_moe.layer.COPY_CHOICE_TOKENS tokens a shard),
+    # a hot expert a shard routes at least this many rows to sends its odd
+    # rows to the expert's copy, splitting its tiles over two owners. 0 keeps
+    # every pair of those steps on its primary.
     "MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS": env_int(
         "MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS", 64
     ),

@@ -433,17 +433,20 @@ def _replica_slot_source(primaries, replicas, ep):
     return np.asarray(src, np.int32)
 
 
-@pytest.mark.parametrize("rows", [16, 32], ids=["pair_kernel", "plan_pairs"])
+@pytest.mark.parametrize(
+    "rows", [16, 32, 128], ids=["pair_kernel", "plan_pairs", "prompt_tail"]
+)
 @pytest.mark.parametrize("replicas", [1, 2])
 @pytest.mark.parametrize("split", [False, True], ids=["unsplit", "split"])
 def test_replica_slots_choose_copies_and_serve_the_same_tokens(replicas, split, rows):
     """With replica_slots the routing-exchange kernel moves some hot experts
     to their copies (plan_kernel._copy_choice) and the per-pair tables read
     the choice back (the pair kernel at 16 rows a shard,
-    routing_pairs_from_tables at 32): at a decode size whose routing favours
-    the hot slots the output equals the unreplicated layer's bit for bit, and
-    a control whose copies hold zero weights differs, so copies were computed
-    on."""
+    routing_pairs_from_tables at 32, also at 128 on the non-decode kernel
+    build that the CED decoder's prompt-tail steps take): at a step whose
+    routing favours the hot slots the output equals the unreplicated layer's
+    bit for bit, and a control whose copies hold zero weights differs, so
+    copies were computed on."""
     from vllm_torchtpu.kernels.quantized_matmul.shared_expert import _FP8_MAX
 
     mesh = _mesh()
