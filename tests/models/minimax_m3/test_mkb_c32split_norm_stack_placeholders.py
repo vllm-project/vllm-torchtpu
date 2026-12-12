@@ -40,6 +40,8 @@ from torch import nn
 from tests.utils.placeholder_signature import assert_same_placeholders
 
 mb = pytest.importorskip("vllm_torchtpu.models.minimax_m3.mkb_backbone")
+if not hasattr(mb, "C32_PLAN_OUT"):  # the c32split MKB attn kind is not on this branch
+    pytest.skip("no c32split MKB attn kind", allow_module_level=True)
 
 H, D, L, S, NB = 256, 16, 3, 32, 8
 PREFIX = "model.layers.{}.self_attn.attn"
