@@ -2303,6 +2303,8 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             and wo_b_scale.dtype == torch.float32
             and wo_b_scale.shape == (self.hidden_size,)
         )
+        if self._oproj_pairs_op is not None:
+            self._stage_oproj_head()
 
     def pair_output_projection(self) -> None:
         """Split decode steps' fused output projection with the chip-mate
@@ -2320,6 +2322,17 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         )
         self.register_buffer("_oproj_pair_ids", ids, persistent=False)
         self._oproj_pairs_op = csa2_adapter.build_project_out_pairs()
+        self._stage_oproj_head()
+
+    def _stage_oproj_head(self) -> None:
+        """The paired output projection's ``head``: a copy of this core's
+        half's first wo_a groups, rebuilt whenever wo_a is (re)loaded or
+        paired."""
+        half = csa2_adapter.chip_pair_ids()[1]
+        head = csa2_adapter.pair_output_head(self.wo_a.weight, half)
+        if head.device.type == "tpu":
+            synchronize_tensors([head])
+        self.register_buffer("_wo_a_head", head, persistent=False)
 
     def pair_q_projection(self) -> None:
         """Split decode steps' fused Q-B projection with the chip-mate
@@ -2434,6 +2447,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     self.wo_b.weight,
                     self.wo_b.weight_scale.reshape(1, -1),
                     self._oproj_pair_ids,
+                    self._wo_a_head,
                 )
             if self._fused_wo_b:
                 return csa2_adapter.project_out(

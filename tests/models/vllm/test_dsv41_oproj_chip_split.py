@@ -31,8 +31,9 @@ def _on_tpu7x() -> bool:
 # 128 rows per rank is past PAIR_MAX_ROWS: those steps keep the replicated
 # kernel. 8 and 40 rows (the DSpark draft's) pair in zero-padded 16 and 48-row
 # slots.
+@pytest.mark.parametrize("head", [False, True])
 @pytest.mark.parametrize("rows", [8, 16, 40, 48, output_projection.PAIR_MAX_ROWS, 128])
-def test_pairs_match_replicated(rows):
+def test_pairs_match_replicated(rows, head):
     if not _on_tpu7x():
         pytest.skip("needs the 8 TensorCores of a tpu7x host")
     devices = jax.devices()[:WORLD]
@@ -67,7 +68,30 @@ def test_pairs_match_replicated(rows):
         return csa2_adapter._project_out(x, wa, sa, wb, sb.reshape(-1))
 
     want = run(replicated, x, *weights)
-    got = run(csa2_adapter._project_out_pairs, x, *weights, jnp.asarray(ids))
+    pair_args = (x, *weights, jnp.asarray(ids))
+
+    def heads(halves):
+        return jnp.concatenate(
+            [
+                wa[:, slice(*output_projection.pair_head_columns(8192, h))]
+                for h in halves
+            ]
+        )
+
+    if head:
+        # Each core's own half's first wo_a groups, as the layer stages them.
+        pair_args += (heads(int(half) for _, half in ids),)
+        if rows <= output_projection.PAIR_MAX_ROWS:
+            # The mate's columns in place of the core's own must show.
+            wrong = run(
+                csa2_adapter._project_out_pairs,
+                *pair_args[:-1],
+                heads(1 - int(half) for _, half in ids),
+            )
+            assert np.any(
+                np.asarray(wrong.view(jnp.uint16)) != np.asarray(want.view(jnp.uint16))
+            )
+    got = run(csa2_adapter._project_out_pairs, *pair_args)
     assert got.shape == (WORLD * rows, 5120) and got.dtype == jnp.bfloat16
     assert np.any(np.asarray(want) != 0)
     np.testing.assert_array_equal(

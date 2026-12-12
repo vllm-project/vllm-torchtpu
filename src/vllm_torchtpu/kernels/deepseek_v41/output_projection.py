@@ -613,6 +613,11 @@ PAIR_B_ISSUE = (1, 1, 2, 2, 3)
 PAIR_WINDOW_CHUNKS = 4
 # Barrier semaphore id; distinct from the MoE kernels' (0-2).
 PAIR_COLLECTIVE_ID = 3
+# wo_a groups of a core's half the call reads from ``head``, a VMEM input
+# (``pair_head_columns``), instead of streaming them: XLA copies the head
+# into VMEM ahead of the call, while the attention kernel before it leaves
+# HBM bandwidth unused, so the call's own weight stream is shorter.
+PAIR_HEAD_GROUPS = 2
 
 
 def is_pair_supported(
@@ -622,6 +627,18 @@ def is_pair_supported(
     return x.shape[0] <= PAIR_MAX_ROWS and is_supported(x, wa, sa, wb, sb)
 
 
+def pair_head_columns(
+    features: int, half: int, heads: int = 64, groups: int = PAIR_HEAD_GROUPS
+) -> tuple[int, int]:
+    """(first, last) columns of wo_a [4096, features] that make
+    ``fused_output_projection_pair``'s ``head`` for the core of ``half``:
+    the first ``groups`` wo_a groups of its half (``heads`` query heads)."""
+    half_groups = heads // HEADS_PER_GROUP // 2
+    width = features // (2 * half_groups)
+    first = half * half_groups * width
+    return first, first + groups * width
+
+
 def _pair_kernel(
     ids,  # SMEM [2] i32: the chip-mate's mesh index, this core's half (0, 1)
     x,  # HBM [T, 64, 512] bf16, this core's rows
@@ -629,32 +646,58 @@ def _pair_kernel(
     sa,  # HBM [1, 8192] f32
     wb,  # HBM [8192, 5120] fp8
     sb,  # HBM [5120] f32
-    out,  # HBM [S, 5120] bf16: this core's rows in a slot of S >= T rows
+    # With head_groups H > 0: VMEM [4096, H * 1024] fp8, this half's first H
+    # wo_a groups (``pair_head_columns``), then:
+    # out: HBM [S, 5120] bf16: this core's rows in a slot of S >= T rows
     # VMEM scratch. Rows are both cores' slots (2S, QUANT_ROWS tiles), half
     # h's at rows h * S, in the same place on both cores; rows past T stay
     # zero.
-    xb,  # [G, 2S, 8, 512] bf16: this half's G wo_a groups
-    wab,  # [GROUP_DEPTH, 4096, 1024] fp8
-    qa,  # [2, 2S, 4096] fp8
-    ia,  # [2, 2S, 1] f32
-    y,  # [2S, 8192] bf16: this half's columns computed here, the rest received
-    ya,  # [2S, 1] f32
-    qb,  # [2S, 8192] fp8
-    xs,  # [2S, 1] f32
-    wbb,  # [W, 8192, PAIR_WINDOW] fp8: this half's wo_b columns
-    sav,  # [1, 8192] f32
-    sbv,  # [5120] f32
-    ob,  # [W, 2S, PAIR_WINDOW] bf16
-    xsem,  # DMA [G]
-    wsem,  # DMA [GROUP_DEPTH]
-    bsem,  # DMA [W, PAIR_WINDOW_CHUNKS]
-    osem,  # DMA
-    ssem,  # DMA [2]
-    xrecv,  # DMA [G]: the mate's rows of group g
-    yrecv,  # DMA: the mate's wo_a columns
-    orecv,  # DMA: the mate's wo_b columns of this core's rows
-    send,  # DMA: every copy to the mate
+    # xb [G, 2S, 8, 512] bf16: this half's G wo_a groups
+    # wab [D, 4096, 1024] fp8: the streamed wo_a groups in flight
+    # qa [2, 2S, 4096] fp8
+    # ia [2, 2S, 1] f32
+    # y [2S, 8192] bf16: this half's columns computed here, the rest received
+    # ya [2S, 1] f32
+    # qb [2S, 8192] fp8
+    # xs [2S, 1] f32
+    # wbb [W, 8192, PAIR_WINDOW] fp8: this half's wo_b columns
+    # sav [1, 8192] f32
+    # sbv [5120] f32
+    # ob [W, 2S, PAIR_WINDOW] bf16
+    # xsem DMA [G]; wsem DMA [D]; bsem DMA [W, PAIR_WINDOW_CHUNKS]; osem DMA;
+    # ssem DMA [2]; xrecv DMA [G]: the mate's rows of group g; yrecv DMA: the
+    # mate's wo_a columns; orecv DMA: the mate's wo_b columns of this core's
+    # rows; send DMA: every copy to the mate
+    *refs,
+    head_groups: int,
 ):
+    head = None
+    if head_groups:
+        head, *refs = refs
+    (
+        out,
+        xb,
+        wab,
+        qa,
+        ia,
+        y,
+        ya,
+        qb,
+        xs,
+        wbb,
+        sav,
+        sbv,
+        ob,
+        xsem,
+        wsem,
+        bsem,
+        osem,
+        ssem,
+        xrecv,
+        yrecv,
+        orecv,
+        send,
+    ) = refs
     tokens = x.shape[0]
     rows_p = y.shape[0]
     span = rows_p // 2  # rows per core slot
@@ -689,10 +732,29 @@ def _pair_kernel(
             **peer,
         )
 
-    def wa_copy(j, slot):
+    def wa_slot(j):
+        # Groups past the head rotate through wab.
+        return (j - head_groups) % group_depth
+
+    def wa_copy(j):
+        slot = wa_slot(j)
         return pltpu.make_async_copy(
             wa.at[:, _aligned((first + j) * width, width)], wab.at[slot], wsem.at[slot]
         )
+
+    def wa_wait(j):
+        if j >= head_groups:
+            wa_copy(j).wait()
+
+    def wa_refill(j):
+        # Group j's slot takes the group group_depth streamed groups later.
+        if j >= head_groups and j + group_depth < groups:
+            wa_copy(j + group_depth).start(priority=WEIGHT_PRIORITY)
+
+    def wa_weights(j):
+        if j < head_groups:
+            return lambda k, c: head[k, pl.ds(j * width + c.start, c.size)]
+        return lambda k, c: wab[wa_slot(j), k, c]
 
     chunk_rows = wbb.shape[1] // PAIR_WINDOW_CHUNKS
 
@@ -735,7 +797,7 @@ def _pair_kernel(
 
     accs = _accumulators(chunks)
 
-    def project_a(j, wslot, slot, quant=None):
+    def project_a(j, slot, quant=None):
         # _tile's project_a on global group first + j.
         def epilogue(p, mx, m, r):
             rows = pl.ds(m * QUANT_ROWS, QUANT_ROWS)
@@ -750,7 +812,7 @@ def _pair_kernel(
         _mxu_matmul(
             accs,
             lambda r, k: qa[slot, r, k],
-            lambda k, c: wab[wslot, k, c],
+            wa_weights(j),
             wab.shape[1] // MXU_TILE,
             epilogue,
             quant,
@@ -774,12 +836,13 @@ def _pair_kernel(
         pl.semaphore_signal(barrier, 1, **peer)
         sa_copy.start()
         x_copy(0).start()
-        wa_copy(0, 0).start()
+        streamed = range(head_groups, groups)
+        wa_copy(streamed[0]).start()
         for j in range(1, groups):
             x_copy(j).start()
         sb_copy.start()
-        for j in range(1, group_depth):
-            wa_copy(j, j).start(priority=WEIGHT_PRIORITY)
+        for j in streamed[1:group_depth]:
+            wa_copy(j).start(priority=WEIGHT_PRIORITY)
         ya[...] = jnp.zeros(ya.shape, ya.dtype)
         if span > tokens:
             for h in range(2):
@@ -793,40 +856,37 @@ def _pair_kernel(
         sa_copy.wait()
 
     with jax.named_scope("op_a_first"):
-        wa_copy(0, 0).wait()
-        project_a(0, 0, 0)
+        wa_wait(0)
+        project_a(0, 0)
         y_send(0).start()
         wait_rows(1)
         quantize_a(1, 1)
-    if group_depth < groups:
-        wa_copy(group_depth, 0).start(priority=WEIGHT_PRIORITY)
+    wa_refill(0)
     issue_b(0)
 
     # Step j quantizes group j + 1 between the K-tile pairs of group j's
     # matmul, as _tile's steps do.
     for j in range(1, groups - 1):
-        slot, cur = j % 2, j % group_depth
+        slot = j % 2
         with jax.named_scope("op_a_group"):
             wait_rows(j + 1)
-            wa_copy(j, cur).wait()
+            wa_wait(j)
             project_a(
                 j,
-                cur,
                 slot,
                 lambda c, j=j, slot=slot: quantize_a(
                     j + 1, 1 - slot, _aligned(c * QUANT_ROWS, QUANT_ROWS)
                 ),
             )
             y_send(j).start()
-        if j + group_depth < groups:
-            wa_copy(j + group_depth, cur).start(priority=WEIGHT_PRIORITY)
+        wa_refill(j)
         issue_b(j)
 
     with jax.named_scope("op_a_last"):
         last = groups - 1
         issue_b(last)
-        wa_copy(last, last % group_depth).wait()
-        project_a(last, last % group_depth, last % 2)
+        wa_wait(last)
+        project_a(last, last % 2)
         y_send(last).start()
 
     block_pairs = window // (2 * MXU_TILE)
@@ -904,12 +964,15 @@ def fused_output_projection_pair(
     wb: jax.Array,  # [8192, 5120] fp8
     sb: jax.Array,  # [5120] f32
     ids: jax.Array,  # [2] i32: the chip-mate's mesh index, this core's half
+    head: jax.Array | None = None,  # [4096, H * 1024] fp8 (pair_head_columns)
 ) -> jax.Array:
     """``fused_output_projection(x, ...)``, bit for bit, with the work split
     between this core and its chip-mate, which runs the same call on its own
     rows: each takes half of the wo_a groups and half of wo_b's columns for
     both cores' rows. Call inside ``shard_map`` over the mesh axis ``ids``
-    indexes; the two cores of a pair hold the same weights."""
+    indexes; the two cores of a pair hold the same weights. ``head``, a copy
+    of this core's half's first wo_a group columns, is read from VMEM in
+    place of those columns of ``wa``."""
     if not is_pair_supported(x, wa, sa, wb, sb):
         raise ValueError("Paired output projection requires qualified v7 inputs")
     tokens, heads, head_dim = x.shape
@@ -925,17 +988,28 @@ def fused_output_projection_pair(
     assert len(PAIR_B_ISSUE) == windows and max(PAIR_B_ISSUE) < groups
     assert k % (PAIR_WINDOW_CHUNKS * MXU_TILE) == 0
     assert groups > 1
+    head_groups = 0 if head is None else head.shape[1] // width
+    if head is not None and (
+        head.shape != (reduction, head_groups * width)
+        or head.dtype != wa.dtype
+        or not 0 < head_groups < groups
+    ):
+        raise ValueError("head must be the first wo_a groups of a core's half")
     hbm = pltpu.HBM
     inputs = (x, wa, sa.reshape(1, features), wb, sb)
     inputs = tuple(pltpu.with_memory_space_constraint(a, hbm) for a in inputs)
+    in_specs = [pl.BlockSpec(memory_space=hbm)] * len(inputs)
+    if head is not None:
+        inputs += (head,)
+        in_specs.append(pl.BlockSpec(memory_space=pltpu.VMEM))
     f32, fp8, dma = jnp.float32, wa.dtype, pltpu.SemaphoreType.DMA
-    group_depth = min(GROUP_DEPTH, groups)
+    group_depth = min(GROUP_DEPTH, groups - head_groups)
     return pl.pallas_call(
-        _pair_kernel,
+        functools.partial(_pair_kernel, head_groups=head_groups),
         out_shape=jax.ShapeDtypeStruct((slot, n), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[pl.BlockSpec(memory_space=hbm)] * len(inputs),
+            in_specs=in_specs,
             out_specs=pl.BlockSpec(memory_space=hbm),
             scratch_shapes=(
                 pltpu.VMEM((groups, rows, HEADS_PER_GROUP, head_dim), x.dtype),
@@ -964,7 +1038,11 @@ def fused_output_projection_pair(
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=PAIR_COLLECTIVE_ID,
-            vmem_limit_bytes=DECODE_VMEM_LIMIT_BYTES,
+            # XLA holds the head in VMEM across the call: it comes out of the
+            # call's own limit, so XLA keeps DECODE_VMEM_LIMIT_BYTES' room for
+            # the layer's live values (and without it, kept the head in HBM).
+            vmem_limit_bytes=DECODE_VMEM_LIMIT_BYTES
+            - (0 if head is None else head.nbytes),
         ),
         name="fused_output_projection_pair",
     )(ids.astype(jnp.int32).reshape(2), *inputs)[:tokens]
