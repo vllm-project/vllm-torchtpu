@@ -31,7 +31,10 @@ imported.
 - register architectures with vLLM's `ModelRegistry`, as lazy `"module:Class"`
   paths, so the model code is imported only when vLLM loads that model;
 - register config hooks in `MODELS_CONFIG_MAP` (a `VerifyAndUpdateConfig`
-  subclass with `verify_and_update_config(vllm_config)`).
+  subclass with `verify_and_update_config(vllm_config)`);
+- register a `--kv-cache-dtype` name for its architectures with
+  `vllm_torchtpu.kv_cache_dtypes.register_model_kv_cache_dtype(name,
+  storage_dtype, *architectures)` (see [KV cache dtypes](#kv-cache-dtypes)).
 
 ```python
 def register() -> None:
@@ -60,6 +63,34 @@ replayed across ranks. The registry is per process, like
 runner-side code, before the first compile of such a graph. A rank that has
 not called it fingerprints the graph without the rank, so it could replay a
 peer's program and would skip the compile agreement its peers enter.
+
+### KV cache dtypes
+
+`vllm_torchtpu.kv_cache_dtypes` is standard-library only, so `register()` can
+import and call it. Nothing is registered by default, and a name nobody
+registered stays unsupported.
+
+```python
+from vllm_torchtpu.kv_cache_dtypes import register_model_kv_cache_dtype
+
+register_model_kv_cache_dtype("my_format", "float8_e4m3fn", "MyModelForCausalLM")
+```
+
+- Ownership: the model that registers a name owns the caches it stores in that
+  format; its own kernels write and read them. Every other attention cache of
+  the model, such as a draft model's plain attention layers, is laid out in the
+  storage dtype.
+- `storage_dtype` names a `torch.dtype`. Plain attention layers support
+  `bfloat16`, `float8_e4m3fn` and `float8_e5m2`; with an fp8 storage dtype they
+  quantize K/V as under `--kv-cache-dtype fp8`.
+- The name must be non-empty, lowercase and without surrounding whitespace, and
+  must not be a built-in TPU name (`auto`, `fp8`, `int8`, ...). Registering the
+  same name again with another storage dtype raises.
+- `dtype_utils.merge_model_kv_cache_dtypes()` adds the name to
+  `TPU_STR_DTYPE_TO_TORCH_DTYPE`, and registers a name that vLLM does not list
+  with vLLM's `register_kv_cache_dtype()`, so that vLLM accepts it.
+- `TpuPlatform.check_and_update_config` rejects the name for every architecture
+  it was not registered for.
 
 ## Imports
 
