@@ -1182,6 +1182,67 @@ def test_in_graph_enabled_rejects_non_bool(value: object) -> None:
         rope_in_graph_flag.in_graph_enabled(config)
 
 
+@pytest.mark.parametrize(
+    "additional_config,has_spec,expected,warned",
+    [
+        ({"tpu_rope_in_graph": True}, False, {"tpu_rope_in_graph": False}, True),
+        ({"tpu_rope_in_graph": True}, True, {"tpu_rope_in_graph": True}, False),
+        ({}, False, {}, False),
+    ],
+)
+def test_dsv4_config_hook_turns_the_flag_off_without_a_rotary_spec(
+    monkeypatch: pytest.MonkeyPatch,
+    additional_config: dict,
+    has_spec: bool,
+    expected: dict,
+    warned: bool,
+) -> None:
+    """The Raiden layout fingerprint and offload namespace record the setting
+    that the hook leaves in the config."""
+    import vllm.model_executor.models.config as models_config_mod
+    from vllm.config import AttentionConfig, VllmConfig
+    from vllm.model_executor.layers import rotary_embedding as rope_lib
+
+    import vllm_torchtpu.models.vllm as tpu_models
+
+    monkeypatch.setattr(
+        models_config_mod,
+        "MODELS_CONFIG_MAP",
+        dict(models_config_mod.MODELS_CONFIG_MAP),
+    )
+    tpu_models.register_models()
+    if has_spec:
+        registry = {
+            **rope_in_graph.rope_class_registry(),
+            rope_lib.DeepseekV4ScalingRotaryEmbedding: rope_in_graph.RopeClassEntry(
+                build_spec=lambda module: None
+            ),
+        }
+        monkeypatch.setattr(rope_in_graph, "rope_class_registry", lambda: registry)
+    warning_once = MagicMock()
+    monkeypatch.setattr(tpu_models.logger, "warning_once", warning_once)
+    attention_config = AttentionConfig()
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture="DeepseekV4ForCausalLM",
+            config_updated=False,
+            is_hybrid=False,
+            convert_type="none",
+            hf_text_config=SimpleNamespace(),
+        ),
+        attention_config=attention_config,
+        parallel_config=SimpleNamespace(),
+        additional_config=dict(additional_config),
+    )
+
+    VllmConfig.try_verify_and_update_config(vllm_config)
+
+    assert vllm_config.additional_config == expected
+    assert warning_once.called is warned
+    # The upstream DeepSeek-V4 hook still ran.
+    assert attention_config.indexer_sparse_logits is False
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_tier1_reads_the_flag_from_the_current_vllm_config(enabled: bool) -> None:
     """No monkeypatching: the flag reaches Tier 1 through `set_current_vllm_config`."""

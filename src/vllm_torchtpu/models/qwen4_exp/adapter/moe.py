@@ -23,7 +23,9 @@ from typing import TYPE_CHECKING
 
 import jax.numpy as jnp
 import torch
-from tokamax._src.ops.experimental.routing_moe.layer import config, modular, plan
+from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
+from tokamax._src.ops.experimental.routing_moe.layer import modular, plan
+from tokamax._src.ops.experimental.routing_moe.layer import spec as moe_spec
 from torch.tpu import pallas
 
 from vllm_torchtpu.models.qwen4_exp.adapter.cache_key import hashed_op_name
@@ -34,23 +36,77 @@ if TYPE_CHECKING:
     from jax.sharding import Mesh
 
 
-def _scale_shapes(
-    scale_ndim: int | None, *, has_tp: bool
-) -> tuple[tuple[int, ...] | None, tuple[int, ...] | None]:
-    """Returns representative scale shapes for PartitionSpec resolution."""
+def _representative_spec(
+    *,
+    mesh: Mesh,
+    ep_axis: str | None,
+    tp_axis: str | None,
+    activation: str,
+    sequence_parallel: bool,
+    scale_ndim: int | None,
+    reduce_output: bool,
+) -> moe_spec.RoutingMoESpec:
+    """Returns a representative layer spec for PartitionSpec resolution."""
+    # The sizes here exist only to pass tokamax's spec checks. Remove this once
+    # tokamax registers routing MoE as a torch_tpu op that builds the pspecs.
+    ep_size = 1 if ep_axis is None else mesh.shape[ep_axis]
+    tp_size = 1 if tp_axis is None else mesh.shape[tp_axis]
+    block = 128
+    # Under TP, each rank quantizes its local w2 slice independently, so the
+    # subchannel w2_scale is sharded along tp_axis even when local blocks == 1.
+    w2_blocks = 2 * tp_size if tp_axis is not None else 1
     match scale_ndim:
         case None:
-            return None, None
+            dtype = jnp.dtype(jnp.bfloat16)
+            w1_quant = w2_quant = None
         case 3:
-            return (1, 1, 1), (1, 1, 1)
+            dtype = jnp.dtype(jnp.float8_e4m3fn)
+            w1_quant = w2_quant = tensor_spec.BlockScaledQuantSpec(scale_rows=tp_size)
         case 4:
-            # Under TP, each rank quantizes its local w2 slice independently, so
-            # w2_scale is sharded along tp_axis on dim 1 even when local blocks == 1.
-            return (1, 1, 1, 1), (1, 2 if has_tp else 1, 1, 1)
+            dtype = jnp.dtype(jnp.float8_e4m3fn)
+            w1_quant = w2_quant = tensor_spec.SubchannelQuantSpec(
+                block_size=block, is_replicated_scale=False
+            )
         case _:
             raise ValueError(
                 f"Unsupported scale_ndim={scale_ndim}; expected None, 3, or 4."
             )
+    intermediate = block * w2_blocks
+
+    def weight(
+        in_size: int,
+        out_size: int,
+        quant: tensor_spec.WeightQuantSpec | None,
+        *,
+        fused_gate_up: bool,
+    ) -> tensor_spec.WeightSpec:
+        return tensor_spec.WeightSpec(
+            group_size=ep_size,
+            in_size=in_size,
+            out_size=out_size,
+            dtype=dtype,
+            quant=quant,
+            has_bias=False,
+            fused_gate_up=fused_gate_up,
+        )
+
+    return moe_spec.RoutingMoESpec.create(
+        x=tensor_spec.ActivationSpec(
+            row_size=ep_size * tp_size,
+            col_size=block,
+            dtype=jnp.dtype(jnp.bfloat16),
+            quant=None,
+        ),
+        topk=1,
+        w1=weight(block, 2 * intermediate, w1_quant, fused_gate_up=True),
+        w2=weight(intermediate, block, w2_quant, fused_gate_up=False),
+        activation=activation,
+        mesh=mesh,
+        ep_axis=ep_axis,
+        tp_axis=tp_axis,
+        use_sp=sequence_parallel,
+        reduce_output=reduce_output,
+    )
 
 
 @functools.cache
@@ -93,25 +149,17 @@ def build_moe(
           set.
       Returns [tokens, hidden].
     """
-    # A bit of workaround to fetch sharding information.
-    resolved_plan = plan.ResolvedMoEPlan.create(moe_plan, x_dtype=jnp.bfloat16)
+    remote_scatter = moe_plan is not None and bool(moe_plan.remote_scatter)
     has_reduction = ep_axis is not None or tp_axis is not None
-    reduce_output = (
-        not has_reduction or sequence_parallel or resolved_plan.remote_scatter
-    )
-    w1_scale_shape, w2_scale_shape = _scale_shapes(
-        scale_ndim, has_tp=tp_axis is not None
-    )
-    cfg = config.RoutingMoEConfig.create(
-        tp_axis=tp_axis,
-        ep_axis=ep_axis,
-        use_sp=sequence_parallel,
-        reduce_output=reduce_output,
-        activation=activation,
-        plan=resolved_plan,
+    reduce_output = not has_reduction or sequence_parallel or remote_scatter
+    spec = _representative_spec(
         mesh=mesh,
-        w1_scale_shape=w1_scale_shape,
-        w2_scale_shape=w2_scale_shape,
+        ep_axis=ep_axis,
+        tp_axis=tp_axis,
+        activation=activation,
+        sequence_parallel=sequence_parallel,
+        scale_ndim=scale_ndim,
+        reduce_output=reduce_output,
     )
 
     def routing_moe(
@@ -138,12 +186,12 @@ def build_moe(
             w1_bias=None,
             w2_bias=None,
             mesh=mesh,
-            activation=cfg.activation,
-            tp_axis=cfg.tp_axis,
-            ep_axis=cfg.ep_axis,
-            use_sp=cfg.use_sp,
-            reduce_output=cfg.reduce_output,
-            moe_plan=moe_plan,
+            activation=spec.activation,
+            tp_axis=spec.tp_axis,
+            ep_axis=spec.ep_axis,
+            use_sp=spec.use_sp,
+            reduce_output=spec.reduce_output,
+            plan=moe_plan,
             ep_shard_idx=ep_shard_idx,
         )
 
@@ -160,16 +208,16 @@ def build_moe(
         routing_moe,
         mesh=mesh,
         input_partition_specs=(
-            cfg.act_pspec,  # hidden_states
-            cfg.act_pspec,  # topk_weights
-            cfg.act_pspec,  # topk_indices
-            cfg.w1_pspec,
-            cfg.w2_pspec,
-            cfg.w1_scale_pspec,
-            cfg.w2_scale_pspec,
-            cfg.ep_shard_idx_pspec,
+            spec.act_pspec,  # hidden_states
+            spec.act_pspec,  # topk_weights
+            spec.act_pspec,  # topk_indices
+            spec.w1_pspec,
+            spec.w2_pspec,
+            spec.w1_scale_pspec,
+            spec.w2_scale_pspec,
+            spec.ep_shard_idx_pspec,
         ),
-        output_partition_specs=(cfg.out_pspec,),
+        output_partition_specs=(spec.out_pspec,),
     )
 
     def fake(

@@ -131,7 +131,7 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
     ) and not _torch_tpu_builds_stage_meshes():
         # A stage of several devices builds its meshes, and the hand-off its
         # per-column mesh, over a group smaller than the world.
-        # TODO(yinlin): google-pytorch/torch_tpu#4387 builds those for a group
+        # TODO: google-pytorch/torch_tpu#4387 builds those for a group
         # made standalone; make each stage group standalone and drop this
         # guard once the pinned torch_tpu has it.
         unsupported = (

@@ -216,7 +216,7 @@ def _row_kernel(
         sub = pl.ds(s * num_simd_lanes, num_simd_lanes)
         refs.scratch.dst_indices_vmem[sub] = dst_indices_list[s]
         # Store list of VMEMs into a continuous data to enable dynamic indexing.
-        # TODO(kyuyeunk): Convert DMA destination into a continuous data to avoid
+        # TODO: Convert DMA destination into a continuous data to avoid
         # the performance and memory overhead of ldst.
         refs.scratch.src_indices_vmem[sub] = src_indices_refs[s][...]
         refs.scratch.tw_f32_vmem[sub] = topk_weights_refs[s][...]
