@@ -394,6 +394,7 @@ def calculate_block_sizes(
         max_batch_size: int,
         fixed_bq_sz: int | None = None,
         max_bkv_sz: int | None = None,
+        bkv_cap_override: int | None = None,
     ) -> configs.BlockSizes:
         """Loop through different block sizes to find the most optimal one."""
 
@@ -432,10 +433,11 @@ def calculate_block_sizes(
 
         # Step 2: Increase block sizes until the kernel is unable to fit into VMEM.
         max_seq_len = serve_cfgs.pages_per_seq * serve_cfgs.page_size
+        bkv_cap = bkv_cap_override if bkv_cap_override is not None else 4096
         while (
             calculate_vmem_usage(batch_size, bq_sz, bkv_sz) < capped_vmem_limit_bytes
             and bkv_sz <= max_seq_len
-            and bkv_sz <= 4096  # TEMP PATCH
+            and bkv_sz <= bkv_cap  # TEMP PATCH
         ):
             # Unless bq is a fixed value, we want to ensure bq size is the same as bkv
             # size. When using causal masking, if bq size is larger than bkv size,
@@ -505,10 +507,11 @@ def calculate_block_sizes(
     # bkv_sz past W // 2 mostly adds masked MXU rows. Gated to the measured
     # case: TPU v7x with W=1024 (Gemma 4).
     decode_max_bkv_sz: int | None = None
+    decode_bkv_cap_override: int | None = None
     prefill_fixed_bq_sz: int | None = None
     prefill_max_bkv_sz: int | None = None
+    decode_bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
     if tpu_info.generation == 7 and model_cfgs.sliding_window == 1024:
-        decode_bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
         decode_max_bkv_sz = utils.align_to(
             max(decode_bkv_stride, model_cfgs.sliding_window // 2),
             decode_bkv_stride,
@@ -541,8 +544,40 @@ def calculate_block_sizes(
         ):
             prefill_fixed_bq_sz = target_bq_sz
 
+    # Opt-in R-7 SWA decode tile knobs (W <= 4096) and global decode tile knobs.
+    if (
+        tpu_info.generation == 7
+        and model_cfgs.sliding_window is not None
+        and model_cfgs.sliding_window <= 4096
+    ):
+        swa_bkv = envs.TPU_BATCHED_RPA_SWA_DECODE_BKV_SZ
+        if swa_bkv > 0:
+            decode_max_bkv_sz = utils.align_to(swa_bkv, decode_bkv_stride)
+            decode_bkv_cap_override = decode_max_bkv_sz
+        swa_bs = envs.TPU_BATCHED_RPA_SWA_DECODE_BATCH_SIZE
+        if swa_bs > 0:
+            decode_batch_size = swa_bs
+    elif (
+        tpu_info.generation == 7
+        and model_cfgs.sliding_window is None
+        and not (
+            envs.VLLM_TPU_ERGO_BATCHED_RPA_TUNED
+            and jnp.dtype(serve_cfgs.dtype_kv) == jnp.bfloat16
+        )
+    ):
+        gl_bkv = envs.TPU_BATCHED_RPA_DECODE_BKV_SZ
+        if gl_bkv > 0:
+            decode_max_bkv_sz = utils.align_to(gl_bkv, decode_bkv_stride)
+            decode_bkv_cap_override = decode_max_bkv_sz
+        gl_bs = envs.TPU_BATCHED_RPA_DECODE_BATCH_SIZE
+        if gl_bs > 0:
+            decode_batch_size = gl_bs
+
     decode_block_sizes = find_best_block_sizes(
-        decode_batch_size, decode_query_size, max_bkv_sz=decode_max_bkv_sz
+        decode_batch_size,
+        decode_query_size,
+        max_bkv_sz=decode_max_bkv_sz,
+        bkv_cap_override=decode_bkv_cap_override,
     )
     prefill_block_sizes = find_best_block_sizes(
         prefill_batch_size, prefill_fixed_bq_sz, max_bkv_sz=prefill_max_bkv_sz

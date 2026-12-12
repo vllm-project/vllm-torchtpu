@@ -524,3 +524,128 @@ def test_flush_to_hbm_trim_schedule_flush():
                 cfgs=cfgs,
             )
             assert int(mock_write.call_args.args[3]) == 256
+
+
+@pytest.mark.parametrize(
+    "env_name",
+    [
+        "TPU_BATCHED_RPA_SWA_DECODE_BKV_SZ",
+        "TPU_BATCHED_RPA_SWA_DECODE_BATCH_SIZE",
+        "TPU_BATCHED_RPA_DECODE_BKV_SZ",
+        "TPU_BATCHED_RPA_DECODE_BATCH_SIZE",
+    ],
+)
+def test_batched_rpa_decode_tile_knobs_default_and_compile_hashed(
+    monkeypatch, env_name
+):
+    """R-7 SWA and global decode tile knobs default 0, reject <0, and compile-hash."""
+    assert getattr(envs, env_name) == 0
+    assert env_name not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    monkeypatch.setenv(env_name, "0")
+    factors_off = tpu_compiler._tpu_compile_env_factors()
+    monkeypatch.setenv(env_name, "16")
+    factors_on = tpu_compiler._tpu_compile_env_factors()
+    assert factors_off[env_name] == 0
+    assert factors_on[env_name] == 16
+    assert factors_off != factors_on
+    monkeypatch.setenv(env_name, "-1")
+    with pytest.raises(ValueError, match="must be >= 0"):
+        getattr(envs, env_name)
+
+
+def test_batched_rpa_swa_and_global_decode_tile_overrides():
+    """Verify R-7 SWA and global decode tile knobs isolate cleanly on Ergo v7x."""
+    vmem_limit = 64 * 1024 * 1024
+    v7x = _create_mock_tpu_info(
+        7, chip_version="v7x", mxu_column_size=256, vmem_capacity_bytes=vmem_limit
+    )
+    serve = configs.ServingConfigs(
+        num_seqs=512,
+        page_size=128,
+        total_q_tokens=512,
+        num_page_indices=512 * 80,
+        dtype_q=jnp.dtype(jnp.bfloat16),
+        dtype_kv=jnp.dtype(jnp.float8_e4m3fn),
+        dtype_out=jnp.dtype(jnp.bfloat16),
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+    )
+    serve_bf16 = dataclasses.replace(serve, dtype_kv=jnp.dtype(jnp.bfloat16))
+    swa_cfg = configs.ModelConfigs(
+        num_q_heads=8, num_kv_heads=1, head_dim=128, mask_value=-1e9, sliding_window=512
+    )
+    gl_cfg = configs.ModelConfigs(
+        num_q_heads=8,
+        num_kv_heads=1,
+        head_dim=128,
+        mask_value=-1e9,
+        sliding_window=None,
+    )
+    dspark_cfg = dataclasses.replace(gl_cfg, sliding_window=32768)
+
+    with (
+        patch("jax.experimental.pallas.tpu.get_tpu_info", return_value=v7x),
+        patch.object(envs, "VLLM_TPU_ERGO_BATCHED_RPA_TUNED", True),
+    ):
+        base_swa = wrapper.calculate_block_sizes(swa_cfg, serve, vmem_limit)
+        base_gl = wrapper.calculate_block_sizes(gl_cfg, serve, vmem_limit)
+        base_dsp = wrapper.calculate_block_sizes(
+            dspark_cfg, serve_bf16, vmem_limit, decode_query_size=8
+        )
+        base_gl_bf16 = wrapper.calculate_block_sizes(
+            gl_cfg, serve_bf16, vmem_limit, decode_query_size=8
+        )
+
+        # SWA knobs override SWA-512 only (K=0 and K=7); prefill/GL/DSpark untouched.
+        with (
+            patch.object(envs, "TPU_BATCHED_RPA_SWA_DECODE_BATCH_SIZE", 16),
+            patch.object(envs, "TPU_BATCHED_RPA_SWA_DECODE_BKV_SZ", 600),
+        ):
+            swa_16_1024_dec, swa_16_1024_pre = wrapper.calculate_block_sizes(
+                swa_cfg, serve, vmem_limit, decode_query_size=1
+            )
+            swa_16_k7_dec, _ = wrapper.calculate_block_sizes(
+                swa_cfg, serve, vmem_limit, decode_query_size=8
+            )
+            gl_under_swa = wrapper.calculate_block_sizes(gl_cfg, serve, vmem_limit)
+            dsp_under_swa = wrapper.calculate_block_sizes(
+                dspark_cfg, serve_bf16, vmem_limit, decode_query_size=8
+            )
+
+        with patch.object(envs, "TPU_BATCHED_RPA_SWA_DECODE_BATCH_SIZE", 32):
+            swa_32_dec, _ = wrapper.calculate_block_sizes(swa_cfg, serve, vmem_limit)
+
+        # Global knobs override sliding_window=None FP8 only.
+        with (
+            patch.object(envs, "TPU_BATCHED_RPA_DECODE_BATCH_SIZE", 16),
+            patch.object(envs, "TPU_BATCHED_RPA_DECODE_BKV_SZ", 2048),
+        ):
+            gl_16_2048_dec, gl_16_2048_pre = wrapper.calculate_block_sizes(
+                gl_cfg, serve, vmem_limit
+            )
+            swa_under_gl = wrapper.calculate_block_sizes(swa_cfg, serve, vmem_limit)
+            dsp_under_gl = wrapper.calculate_block_sizes(
+                dspark_cfg, serve_bf16, vmem_limit, decode_query_size=8
+            )
+            gl_bf16_under_gl = wrapper.calculate_block_sizes(
+                gl_cfg, serve_bf16, vmem_limit, decode_query_size=8
+            )
+
+        with (
+            patch.object(envs, "TPU_BATCHED_RPA_DECODE_BATCH_SIZE", 4),
+            patch.object(envs, "TPU_BATCHED_RPA_DECODE_BKV_SZ", 8192),
+        ):
+            gl_4_8192_dec, _ = wrapper.calculate_block_sizes(gl_cfg, serve, vmem_limit)
+
+    assert swa_16_1024_dec == configs.BlockSizes(1, 1, 768, 16)
+    assert swa_16_k7_dec == configs.BlockSizes(8, 4, 768, 16)
+    assert swa_16_1024_pre == base_swa[1]
+    assert swa_32_dec == configs.BlockSizes(1, 1, 512, 32)
+    assert gl_under_swa == base_gl
+    assert dsp_under_swa == base_dsp
+
+    assert gl_16_2048_dec == configs.BlockSizes(1, 1, 2048, 16)
+    assert gl_16_2048_pre == base_gl[1]
+    assert gl_4_8192_dec == configs.BlockSizes(1, 1, 8192, 4)
+    assert swa_under_gl == base_swa
+    assert dsp_under_gl == base_dsp
+    assert gl_bf16_under_gl == base_gl_bf16

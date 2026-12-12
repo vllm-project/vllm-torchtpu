@@ -258,6 +258,10 @@ if TYPE_CHECKING:
     VLLM_TPU_ERGO_BATCHED_RPA_TUNED: bool = False
     TPU_BATCHED_RPA_SKIP_EMPTY_INIT: bool = False
     TPU_BATCHED_RPA_TRIM_SCHEDULE_FLUSH: bool = False
+    TPU_BATCHED_RPA_SWA_DECODE_BKV_SZ: int = 0
+    TPU_BATCHED_RPA_SWA_DECODE_BATCH_SIZE: int = 0
+    TPU_BATCHED_RPA_DECODE_BKV_SZ: int = 0
+    TPU_BATCHED_RPA_DECODE_BATCH_SIZE: int = 0
     VLLM_TPU_ERGO_DECODE_SP: bool = False
     VLLM_TPU_ERGO_SP_EMBED_RS: bool = False
     TPU_SHARDED_SPEC_VERIFY: bool = False
@@ -1675,6 +1679,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of populated steps (clipped to [1, max_steps_ub]) instead of max_steps_ub.
     "TPU_BATCHED_RPA_TRIM_SCHEDULE_FLUSH": env_bool(
         "TPU_BATCHED_RPA_TRIM_SCHEDULE_FLUSH", default=False
+    ),
+    # Opt-in R-7: override TPU v7x sliding-window (<= 4096) batched_rpa decode
+    # bkv_sz and batch_size (0 = disabled, keep default heuristic).
+    "TPU_BATCHED_RPA_SWA_DECODE_BKV_SZ": env_nonnegative_int(
+        "TPU_BATCHED_RPA_SWA_DECODE_BKV_SZ", default=0
+    ),
+    "TPU_BATCHED_RPA_SWA_DECODE_BATCH_SIZE": env_nonnegative_int(
+        "TPU_BATCHED_RPA_SWA_DECODE_BATCH_SIZE", default=0
+    ),
+    # Opt-in: override TPU v7x global-attention (sliding_window=None)
+    # batched_rpa decode bkv_sz and batch_size (0 = disabled).
+    "TPU_BATCHED_RPA_DECODE_BKV_SZ": env_nonnegative_int(
+        "TPU_BATCHED_RPA_DECODE_BKV_SZ", default=0
+    ),
+    "TPU_BATCHED_RPA_DECODE_BATCH_SIZE": env_nonnegative_int(
+        "TPU_BATCHED_RPA_DECODE_BATCH_SIZE", default=0
     ),
     # Opt-in: lower Ergo's sequence-parallel token threshold from
     # dense_sequence_parallel.MIN_TOKENS_PER_RANK (128) to 16 rows/TP-rank

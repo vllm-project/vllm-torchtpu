@@ -170,6 +170,10 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 | `VLLM_TPU_ERGO_BATCHED_RPA_TUNED` | `False` | Opt-in. Tunes `batched_rpa` (`--attention-backend CUSTOM`) block sizes and draft dispatch for Ergo TPU v7x GQA (`head_dim=128`, `page_size in {128, 512}`): caps SWA (`sliding_window <= 1024`) `decode_block_sizes` at `bkv_sz=512` (`batch_size=8`), caps BF16 draft `decode_block_sizes` at `bkv_sz=1024`, tightens `prefill_block_sizes` to `batch_size=1` tiles sized for SWA/BF16 and FP8 global layers, and routes causal `batched_rpa` DFlash/DSpark draft forwards into `RPAd`. |
 | `TPU_BATCHED_RPA_SKIP_EMPTY_INIT` | `False` | Opt-in. Skips the `batched_rpa` VMEM prologue (scratch `-inf`/zero fills and Q/KV buffer zeroing) when a pass has `actual_steps == 0` (empty `MIXED` or `DECODE` pass). |
 | `TPU_BATCHED_RPA_TRIM_SCHEDULE_FLUSH` | `False` | Opt-in. Trims `batched_rpa` `flush_to_hbm` schedule DMAs to the aligned number of populated steps (clipped to `[1, max_steps_ub]`) rather than unconditionally writing `max_steps_ub` steps. |
+| `TPU_BATCHED_RPA_SWA_DECODE_BKV_SZ` | `0` | Opt-in (`> 0`). Overrides the `batched_rpa` decode `bkv_sz` cap (aligned up to the `bkv_stride`) for TPU v7x sliding-window (`<= 4096`) layers. `0` keeps the default heuristic. |
+| `TPU_BATCHED_RPA_SWA_DECODE_BATCH_SIZE` | `0` | Opt-in (`> 0`). Overrides the `batched_rpa` decode `batch_size` (e.g., `16` or `32`) for TPU v7x sliding-window (`<= 4096`) layers. `0` keeps the default (`8`). |
+| `TPU_BATCHED_RPA_DECODE_BKV_SZ` | `0` | Opt-in (`> 0`). Overrides the `batched_rpa` decode `bkv_sz` cap (aligned up to `bkv_stride`, allowing `> 4096` up to `max_seq_len`/VMEM) for TPU v7x global (`sliding_window=None`) layers. `0` keeps the default heuristic. |
+| `TPU_BATCHED_RPA_DECODE_BATCH_SIZE` | `0` | Opt-in (`> 0`). Overrides the `batched_rpa` decode `batch_size` (e.g., `16`) for TPU v7x global (`sliding_window=None`) layers. `0` keeps the default (`8`). |
 
 ### In-graph RoPE
 
