@@ -9,8 +9,6 @@ topology; `ray-multihost-slice.yaml` brings Ray up across a slice and runs
 whatever command the step passes, so it is named for the bring-up rather than
 any one benchmark.
 
-`v7x/` predates this and is not referenced by any pipeline.
-
 ## What a manifest has to say
 
 Only the hardware it wants, and what is genuinely its own:
