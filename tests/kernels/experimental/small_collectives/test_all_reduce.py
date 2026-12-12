@@ -26,8 +26,10 @@ from .oracle import (
     N,
     bf16_ulp,
     blocks,
+    cancelling_blocks,
     exact_sum,
     run_sharded,
+    same_bits_on_every_core,
     sum_tolerance,
     within,
 )
@@ -65,6 +67,16 @@ def test_matches_the_exact_sum(mesh, rows, rank_operand):
 def test_every_form_at_two_sizes(mesh, form, rows):
     per_core = blocks((N, rows, 4096), seed=100 + rows)
     _check(_all_reduce(mesh, per_core, range(N), form=form), per_core)
+
+
+@pytest.mark.parametrize(
+    "form", ["oneshot", "twoshot", "oneshot_xor", "hier_halves", "hier_2stage"]
+)
+def test_every_core_returns_the_same_bits(mesh, form):
+    """TP ranks must round one all-reduce alike, even for blocks whose float32
+    sum depends on the order of the additions."""
+    per_core = cancelling_blocks((N, 8, 4096), seed=13)
+    assert same_bits_on_every_core(_all_reduce(mesh, per_core, range(N), form=form))
 
 
 @pytest.mark.parametrize("hidden", [2048, 6144, 7168])
