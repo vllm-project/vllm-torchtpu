@@ -230,8 +230,10 @@ def _gather_sc_banked_deep(words, scales, records):
 
     The gather for step i + 2 is issued while step i's rows are written, so
     two gathers are in flight instead of one. Each 16-id stream is filled by
-    one masked gather per bank plus a masked gather of a zero row for negative
+    one masked gather per bank plus a masked gather of zero rows for negative
     ids, so every staged row has exactly one writer and no slot is cleared.
+    Each negative id in flight reads its own zero row (per gather in flight,
+    core, stream and lane): reads that all hit one row queue behind each other.
     Copies of one slot and stream share a semaphore; with one semaphore per
     source, kind and slot, three- and four-slot versions hung on v7x.
     """
@@ -243,22 +245,12 @@ def _gather_sc_banked_deep(words, scales, records):
     assert info is not None
     lanes = info.num_lanes
     cores = info.num_cores * info.num_subcores
-    streams, slots = (4 if len(words) == 1 else 2), 3
-    # A smaller per-subcore strip covers the 48-row decode chunk without
-    # scheduling pad-only stripes through the sparse DMA and the HBM stores.
-    strip_rows = 512
-    if records.shape[0] == 48:
-        while (
-            records.size % (cores * strip_rows)
-            and strip_rows // 2 >= 2 * streams * lanes
-        ):
-            strip_rows //= 2
-    subchunks = strip_rows // lanes
+    streams, subchunks, slots = (4 if len(words) == 1 else 2), 512 // lanes, 3
     block = cores * lanes * subchunks
     count = records.size
     padding = -count % block
     indices = jnp.pad(records.reshape(-1), (0, padding), constant_values=-1)
-    zero_rows = cores * streams * lanes
+    zero_rows = 2 * cores * streams * lanes
     zero_words = jnp.zeros((zero_rows, 128), jnp.int32)
     zero_scales = jnp.zeros((zero_rows,), jnp.float32)
     mesh = plsc.VectorSubcoreMesh(
@@ -305,10 +297,9 @@ def _gather_sc_banked_deep(words, scales, records):
                                 jnp.where(own, local, -1),
                             )
                         )
-                    # Distinct zero-source rows avoid routing every masked
-                    # lane through a single physical DMA address.
-                    zero_ids = (core * streams + stream) * lanes + jnp.arange(
-                        lanes, dtype=jnp.int32
+                    first_zero = ((step % 2 * cores + core) * streams + stream) * lanes
+                    zero_ids = first_zero + jax.lax.broadcasted_iota(
+                        jnp.int32, (lanes,), 0
                     )
                     targets.append(
                         (
