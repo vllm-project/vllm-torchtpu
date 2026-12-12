@@ -3006,9 +3006,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # comma-separated `<gather>=<lo>-<hi>` token intervals of the step:
     # `rows` (a Full layer's K/V/index-query rows), `shared` (a Shared layer's
     # K/V rows), `cand` (the DCP attention's candidates), `q` (its query
-    # heads). The default routes every decode-sized step's rows and
-    # candidates, and the query heads up to 48 tokens (where the gathered heads
-    # stay under 1 MiB, libtpu's SparseCore all-gather offload size on the
+    # heads), `kvq` (the query heads ride the K/V rows' Pallas call: one entry
+    # barrier instead of two, on DCP-attention steps whose rows take it). The
+    # default routes every decode-sized step's rows and candidates, and the
+    # query heads up to 48 tokens (where the gathered heads stay under 1 MiB,
+    # libtpu's SparseCore all-gather offload size on the
     # decode leg of a 2x2x1 / DCP 8). Its win is at small steps, where no
     # SparseCore query gather runs beside these gathers (c32 decode twin
     # served_device 1.0439x; c128 0.9996x, j-a16458e6 / j-c9cfb1ac,

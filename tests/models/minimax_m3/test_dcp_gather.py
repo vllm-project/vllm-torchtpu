@@ -13,7 +13,9 @@
 # limitations under the License.
 """`msa_dcp_gather.all_gather` (interpret mode, over 8 CPU devices in a
 subprocess) returns `jax.lax.all_gather`'s bits, and its query-head form
-`jax.lax.all_gather(q, axis=1, tiled=True)`'s (`msa_dcp_heads._dcp_attend`)."""
+`jax.lax.all_gather(q, axis=1, tiled=True)`'s (`msa_dcp_heads._dcp_attend`);
+`all_gather_many` returns each operand's gather from one call (the K/V rows
+and the query heads of TPU_MINIMAX_M3_DCP_PALLAS_GATHER "kvq")."""
 
 import os
 import subprocess
@@ -66,6 +68,65 @@ if len(shape) == 3:  # query heads [R, Hl, D] -> [R, dcp * Hl, D]
 print("OK")
 """
 
+_MANY_WORKER = r"""
+import importlib.util, sys
+import jax, jax.numpy as jnp, numpy as np
+from jax.sharding import Mesh, PartitionSpec as P
+
+spec = importlib.util.spec_from_file_location("msa_dcp_gather", sys.argv[1])
+g = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(g)
+
+dcp = 8
+mesh = Mesh(np.array(jax.devices()[:dcp]), ("dcp",))
+rows = jax.random.normal(jax.random.key(0), (dcp * 4, 256), jnp.float32)
+rows = rows.astype(jnp.bfloat16)
+q = jax.random.normal(jax.random.key(1), (dcp * 16, 8, 128), jnp.float32)
+q = q.astype(jnp.dtype(sys.argv[2]))
+rank = jnp.arange(dcp, dtype=jnp.int32)
+spec = P("dcp")
+
+def run(fn):
+    f = jax.shard_map(
+        fn, mesh=mesh, in_specs=(spec,) * 3, out_specs=(spec, spec), check_vma=False
+    )
+    return [np.asarray(o.astype(jnp.float32)) for o in jax.jit(f)(rows, q, rank)]
+
+ref = run(
+    lambda x, q, r: (
+        jax.lax.all_gather(x, "dcp", axis=0),
+        jax.lax.all_gather(q, "dcp", axis=1, tiled=True),
+    )
+)
+
+def many(x, q, r):
+    parts, q_parts = g.all_gather_many(
+        (x, q), r[0], axis="dcp", dcp=dcp, interpret=True
+    )
+    return parts, q_parts.transpose(1, 0, 2, 3).reshape(q.shape[0], -1, q.shape[2])
+
+got = run(many)
+for a, b in zip(got, ref):
+    assert a.shape == b.shape and np.array_equal(a, b), (a.shape, b.shape)
+print("OK")
+"""
+
+
+def _run_worker(worker, *args):
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        XLA_FLAGS="--xla_force_host_platform_device_count=8",
+    )
+    return subprocess.run(
+        [sys.executable, "-c", worker, KERNEL, *args],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+
 
 @pytest.mark.parametrize(
     "shape,dtype",
@@ -77,19 +138,13 @@ print("OK")
     ],
 )
 def test_dcp_gather_matches_all_gather(shape, dtype):
-    env = dict(
-        os.environ,
-        JAX_PLATFORMS="cpu",
-        XLA_FLAGS="--xla_force_host_platform_device_count=8",
-    )
-    res = subprocess.run(
-        [sys.executable, "-c", _WORKER, KERNEL, shape, dtype],
-        cwd=ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
+    res = _run_worker(_WORKER, shape, dtype)
+    assert res.returncode == 0 and "OK" in res.stdout, res.stderr[-4000:]
+
+
+@pytest.mark.parametrize("q_dtype", ["bfloat16", "float8_e4m3fn"])
+def test_dcp_gather_many_matches_all_gathers(q_dtype):
+    res = _run_worker(_MANY_WORKER, q_dtype)
     assert res.returncode == 0 and "OK" in res.stdout, res.stderr[-4000:]
 
 
@@ -104,6 +159,7 @@ def test_token_ranges():
         "rows": (352, 512),
         "q": (1, 48),
     }
+    assert g.token_ranges("kvq=1-48") == {"kvq": (1, 48)}
     for bad in ("kv=1-2", "rows=352", "rows=a-b", "rows=512-352", "q=1-2,q=3-4"):
         with pytest.raises(ValueError):
             g.token_ranges(bad)

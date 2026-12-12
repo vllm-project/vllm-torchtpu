@@ -35,7 +35,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 _COLLECTIVE_ID = 0
 
-GATHERS = ("rows", "shared", "cand", "q")
+GATHERS = ("rows", "shared", "cand", "q", "kvq")
 
 
 def token_ranges(spec: str) -> dict[str, tuple[int, int]]:
@@ -70,13 +70,24 @@ def routes(gather: str, num_tokens) -> bool:
 
 
 @functools.cache
-def _gather_call(shape: tuple[int, ...], dtype, axis: str, dcp: int, interpret: bool):
+def _gather_call(
+    shapes: tuple[tuple[int, ...], ...],
+    dtypes: tuple,
+    axis: str,
+    dcp: int,
+    interpret: bool,
+):
+    """The gather of ``len(shapes)`` operands behind one entry barrier."""
+    n = len(shapes)
+
     def device(d):
         # The CPU interpreter's discharge of a remote DMA takes a bare index
         # on a 1-D mesh; TPU takes the named axis.
         return d if interpret else {axis: d}
 
-    def kernel(rank_ref, x_ref, out_ref, send_sem, recv_sem, local_sem):
+    def kernel(rank_ref, *refs):
+        x_refs, out_refs = refs[:n], refs[n : 2 * n]
+        send_sem, recv_sem, local_sem = refs[2 * n :]
         me = rank_ref[0]
         barrier = pltpu.get_barrier_semaphore()
         for d in range(dcp):
@@ -86,28 +97,36 @@ def _gather_call(shape: tuple[int, ...], dtype, axis: str, dcp: int, interpret: 
                 device_id=device(jnp.int32(d)),
                 device_id_type=pl.DeviceIdType.MESH,
             )
-        # Every rank has entered the call: its output buffer is live.
+        # Every rank has entered the call: its output buffers are live.
         pl.semaphore_wait(barrier, dcp)
         sends = []
         for step in range(1, dcp):
-            copy = pltpu.make_async_remote_copy(
-                x_ref,
-                out_ref.at[me],
-                send_sem.at[step],
-                recv_sem.at[me],
-                device_id=device(lax.rem(me + step, dcp)),
-                device_id_type=pl.DeviceIdType.MESH,
+            for i in range(n):
+                copy = pltpu.make_async_remote_copy(
+                    x_refs[i],
+                    out_refs[i].at[me],
+                    send_sem.at[i * dcp + step],
+                    recv_sem.at[i * dcp + me],
+                    device_id=device(lax.rem(me + step, dcp)),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+                copy.start()
+                sends.append(copy)
+        locals_ = []
+        for i in range(n):
+            local = pltpu.make_async_copy(
+                x_refs[i], out_refs[i].at[me], local_sem.at[i]
             )
-            copy.start()
-            sends.append(copy)
-        local = pltpu.make_async_copy(x_ref, out_ref.at[me], local_sem)
-        local.start()
-        local.wait()
+            local.start()
+            locals_.append(local)
+        for local in locals_:
+            local.wait()
         for step in range(1, dcp):
             src = lax.rem(me + dcp - step, dcp)
-            pltpu.make_async_copy(
-                out_ref.at[src], out_ref.at[src], recv_sem.at[src]
-            ).wait_recv()
+            for i in range(n):
+                pltpu.make_async_copy(
+                    out_refs[i].at[src], out_refs[i].at[src], recv_sem.at[i * dcp + src]
+                ).wait_recv()
         for copy in sends:
             copy.wait_send()
 
@@ -116,15 +135,18 @@ def _gather_call(shape: tuple[int, ...], dtype, axis: str, dcp: int, interpret: 
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[any_spec],
-            out_specs=any_spec,
+            in_specs=[any_spec] * n,
+            out_specs=[any_spec] * n,
             scratch_shapes=[
-                pltpu.SemaphoreType.DMA((dcp,)),
-                pltpu.SemaphoreType.DMA((dcp,)),
-                pltpu.SemaphoreType.DMA(()),
+                pltpu.SemaphoreType.DMA((n * dcp,)),
+                pltpu.SemaphoreType.DMA((n * dcp,)),
+                pltpu.SemaphoreType.DMA((n,)),
             ],
         ),
-        out_shape=jax.ShapeDtypeStruct((dcp, *shape), dtype),
+        out_shape=[
+            jax.ShapeDtypeStruct((dcp, *shape), dtype)
+            for shape, dtype in zip(shapes, dtypes)
+        ],
         compiler_params=pltpu.CompilerParams(collective_id=_COLLECTIVE_ID),
         interpret=pltpu.InterpretParams() if interpret else False,
         name="minimax_m3_msa_dcp_gather",
@@ -137,5 +159,25 @@ def all_gather(
     """``jax.lax.all_gather(x, axis, axis=0)`` (``[dcp, *x.shape]``, rank
     order) inside a ``shard_map`` over `axis`; ``rank`` is this rank's index
     on `axis` (an int32 scalar or ``[1]``)."""
+    return all_gather_many((x,), rank, axis=axis, dcp=dcp, interpret=interpret)[0]
+
+
+def all_gather_many(
+    xs: tuple[jax.Array, ...],
+    rank: jax.Array,
+    *,
+    axis: str,
+    dcp: int,
+    interpret: bool = False,
+) -> tuple[jax.Array, ...]:
+    """`all_gather` of each of ``xs`` in one call: one entry barrier, every
+    operand's copies in flight together."""
     rank = jnp.asarray(rank, jnp.int32).reshape(1)
-    return _gather_call(tuple(x.shape), x.dtype, axis, dcp, interpret)(rank, x)
+    call = _gather_call(
+        tuple(tuple(x.shape) for x in xs),
+        tuple(x.dtype for x in xs),
+        axis,
+        dcp,
+        interpret,
+    )
+    return tuple(call(rank, *xs))
