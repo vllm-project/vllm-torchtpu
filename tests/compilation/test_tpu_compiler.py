@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ast
 import contextlib
 import importlib
 import importlib.util
@@ -473,7 +474,22 @@ class TestTpuCompilerCache:
             for path in custom_op_boundaries
             if path in excluded_files or path.startswith(excluded_dirs)
         }
-        assert custom_op_boundaries - omni_only <= hashed
+        # Model directories hash their own sources through compile_key.register()
+        # (register_compile_cache_key); read its PATHS without registering.
+        model_registered = tuple(
+            f"{rel_path}/"
+            for compile_key in (source_root / "vllm_torchtpu/models").glob(
+                "*/experimental/compile_key.py"
+            )
+            for node in ast.parse(compile_key.read_text()).body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "PATHS" for t in node.targets)
+            for rel_path in ast.literal_eval(node.value)
+        )
+        model_owned = {
+            path for path in custom_op_boundaries if path.startswith(model_registered)
+        }
+        assert custom_op_boundaries - omni_only - model_owned <= hashed
         assert not {
             path
             for path in hashed
