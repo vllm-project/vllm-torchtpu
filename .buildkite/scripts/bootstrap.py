@@ -1485,9 +1485,10 @@ def _diff_aware_selection(
     not eligible, the mode is off, or selection fails (every step then runs).
     A PR build and a `/ci run` build of the plain PR suite select. Merge-queue
     builds never do (the queue is the merge gate), and neither does a build
-    that tests another vLLM commit or a canary wheel. A `/ci run` build gets no
-    changed files from `_changed_files` (so it never takes the docs-only
-    skip); it diffs here, once it is known to select.
+    that tests another vLLM commit or a canary wheel. In `split` mode (the
+    default) the PR's number picks `on` or `shadow` (select_pr_tests.split_half).
+    A `/ci run` build gets no changed files from `_changed_files` (so it never
+    takes the docs-only skip); it diffs here, once it is known to select.
     """
     if suite is not _PR_SUITES["pr"] or not _may_select(ctx):
         return None
@@ -1496,20 +1497,30 @@ def _diff_aware_selection(
     if raw_mode.strip() and raw_mode.strip().lower() != mode:
         print(
             f"WARNING: CI_DIFF_AWARE_MODE={raw_mode!r} is not a mode "
-            f"(off, shadow, on); using {mode}",
+            f"({', '.join(select_pr_tests.MODES)}); using {mode}",
             file=sys.stderr,
         )
     if mode == "off":
         return None
+    # The 50/50 split: the PR's number picks on or shadow, the same for every
+    # build of the PR.
+    split = mode == "split"
+    if split:
+        mode = select_pr_tests.split_half(ctx.pull_request)
     if ctx.ci_run_tpu:
         changed_files = _pr_changed_files(ctx, env=env)
     if not changed_files:
         return None
     print("--- :mag: Diff-aware test selection")
+    if split:
+        print(
+            f"Diff-aware 50/50 split: PR {ctx.pull_request or '(none)'} is in "
+            f"the {mode} half"
+        )
     try:
         config = select_pr_tests.load_config(repo_root)
         selection = select_pr_tests.select(
-            changed_files, config, mode=mode, repo_root=repo_root
+            changed_files, config, mode=mode, repo_root=repo_root, split=split
         )
     except Exception as exc:  # never fail or narrow a build on a selector bug
         note = f"Diff-aware test selection failed; running every step: {exc}"

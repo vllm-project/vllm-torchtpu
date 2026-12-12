@@ -1806,9 +1806,11 @@ class TestBootstrapUnits(unittest.TestCase):
                         {
                             "files": 1,
                             "full_build_file": "src/vllm_torchtpu/envs.py",
-                            "mode": "shadow",
+                            # split, the default: PR 42 is even, so on.
+                            "mode": "on",
                             "rules": ["full build"],
                             "skipped": [],
+                            "split": True,
                             "would_skip": [],
                         }
                     ),
@@ -2653,10 +2655,13 @@ class TestBootstrapUnits(unittest.TestCase):
                     out[lane] = keys
             return out
 
-        # Shadow (the default): records and annotates, skips nothing.
-        shadow = self._run_bootstrap(pr_env, files=[script])
+        # Shadow: records and annotates, skips nothing.
+        shadow = self._run_bootstrap(
+            {**pr_env, "CI_DIFF_AWARE_MODE": "shadow"}, files=[script]
+        )
         record = json.loads(dict(shadow.meta)["diff-aware"])
         self.assertEqual(record["mode"], "shadow")
+        self.assertFalse(record["split"])
         self.assertEqual(record["skipped"], [])
         self.assertNotIn("integration_qwen35_apc_correctness", record["would_skip"])
         self.assertIn("unit_tests_general_pr", record["would_skip"])
@@ -2669,7 +2674,10 @@ class TestBootstrapUnits(unittest.TestCase):
         # Skips come only from this build's diff-aware record, never from the
         # environment: not the bootstrap job's, nor a variable set on the build
         # that the stage-2 uploader (which uploads the tests lane) inherits.
-        leaked = {"CI_DIFF_AWARE_SKIP": '{"unit_tests_general_pr": "r"}'}
+        leaked = {
+            "CI_DIFF_AWARE_MODE": "shadow",
+            "CI_DIFF_AWARE_SKIP": '{"unit_tests_general_pr": "r"}',
+        }
         from_env = self._run_bootstrap({**pr_env, **leaked}, files=[script])
         stage2 = self._run_next_stage(from_env, extra_env=leaked)
         self.assertIn("tests:v7x", [u[0] for u in stage2.uploads])
@@ -2700,6 +2708,35 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertEqual(skipped_keys(self._run_next_stage(full)), {})
         self.assertNotIn("diff-aware", [a[1] for a in full.annotations])
+
+        # split (the default when unset): an even PR number gets the on half,
+        # an odd one and a build with no PR number the shadow half. The record
+        # says which.
+        for env, half in (
+            (pr_env, "on"),
+            ({**pr_env, "BUILDKITE_PULL_REQUEST": "43"}, "shadow"),
+            ({**pr_env, "CI_DIFF_AWARE_MODE": " Split "}, "on"),
+        ):
+            with self.subTest(env=env):
+                rec = self._run_bootstrap(env, files=[script])
+                record = json.loads(dict(rec.meta)["diff-aware"])
+                self.assertEqual((record["mode"], record["split"]), (half, True))
+                self.assertIn(f"is in the {half} half", rec.stdout)
+                tests_skips = skipped_keys(self._run_next_stage(rec)).get(
+                    "tests", set()
+                )
+                if half == "on":
+                    self.assertIn("unit_tests_general_pr", record["skipped"])
+                    self.assertIn("unit_tests_general_pr", tests_skips)
+                else:
+                    self.assertEqual(record["skipped"], [])
+                    self.assertEqual(tests_skips, set())
+        no_pr = self._run_bootstrap(
+            {"CI_RUN_TPU": "1", "BUILDKITE_BUILD_AUTHOR_EMAIL": "alice@example.com"},
+            files=[script],
+        )
+        record = json.loads(dict(no_pr.meta)["diff-aware"])
+        self.assertEqual((record["mode"], record["split"]), ("shadow", True))
 
         # Off, and builds outside the plain PR suite, never select.
         off = self._run_bootstrap(

@@ -349,13 +349,40 @@ class SelectPrTestsTest(unittest.TestCase):
         self.assertEqual(on.skipped, shadow.would_skip)
         self.assertEqual(self._select(files, "off").skipped, ())
 
-        self.assertEqual(sp.parse_mode(None), "shadow")
-        self.assertEqual(sp.parse_mode(""), "shadow")
+        self.assertEqual(sp.parse_mode(None), "split")
+        self.assertEqual(sp.parse_mode(""), "split")
         self.assertEqual(sp.parse_mode(" On "), "on")
         self.assertEqual(sp.parse_mode("off"), "off")
+        self.assertEqual(sp.parse_mode("shadow"), "shadow")
+        self.assertEqual(sp.parse_mode(" Split "), "split")
         # A value that is not a mode, such as a mistyped kill switch, is off.
         for raw in ("phase1", "false", "of"):
             self.assertEqual(sp.parse_mode(raw), "off", raw)
+
+        # The 50/50 split: even PR numbers skip, odd ones (and builds with no
+        # PR number) only record.
+        for pr, half in (
+            ("42", "on"),
+            ("43", "shadow"),
+            (" 100 ", "on"),
+            (None, "shadow"),
+            ("", "shadow"),
+            ("false", "shadow"),
+        ):
+            self.assertEqual(sp.split_half(pr), half, pr)
+        self.assertFalse(on.split)
+        self.assertFalse(on.record()["split"])
+        split_on = sp.select(
+            files, self.config, mode="on", repo_root=self.repo.root, split=True
+        )
+        self.assertTrue(split_on.record()["split"])
+        self.assertEqual(split_on.skipped, on.skipped)
+        self.assertIn("50/50 split, on half", split_on.summary())
+        split_shadow = sp.select(
+            files, self.config, mode="shadow", repo_root=self.repo.root, split=True
+        )
+        self.assertEqual(split_shadow.skipped, ())
+        self.assertIn("50/50 split, shadow half", split_shadow.summary())
 
     def test_record_summary_and_reasons(self) -> None:
         self.assertLessEqual(len(sp.SKIP_REASON), 70)

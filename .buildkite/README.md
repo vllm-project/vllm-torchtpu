@@ -270,26 +270,29 @@ choice from the PR's changed files, using the rules in `ci_paths.yaml`:
 
 Skipped steps still show in the build, with a "Diff-aware selection" skip
 reason. Each selecting build writes its decision to the `diff-aware` build
-meta-data as JSON: `mode`, `files` (how many changed), `rules` (which rules
-matched), `full_build_file` (the first file that needed every step, if any),
-`would_skip` (the steps the change does not need) and `skipped` (the steps
-this build skips: `would_skip` in `on` mode, none otherwise). Every stage's
-upload reads `skipped` from there. When anything would be skipped, the build
-also gets an info annotation. To see what a branch would skip, run
-`python3 .buildkite/scripts/select_pr_tests.py --base origin/main`.
+meta-data as JSON: `mode` (`on` or `shadow`, the one this build used),
+`split` (whether the 50/50 split picked it), `files` (how many changed),
+`rules` (which rules matched), `full_build_file` (the first file that needed
+every step, if any), `would_skip` (the steps the change does not need) and
+`skipped` (the steps this build skips: `would_skip` in `on` mode, none
+otherwise). Every stage's upload reads `skipped` from there. When anything
+would be skipped, the build also gets an info annotation. To see what a branch
+would skip, run `python3 .buildkite/scripts/select_pr_tests.py --base origin/main`.
 
-The `CI_DIFF_AWARE_MODE` pipeline variable turns it on:
+The `CI_DIFF_AWARE_MODE` pipeline variable picks the mode:
 
 | `CI_DIFF_AWARE_MODE` | What a PR build does |
 |---|---|
-| `shadow` (the default: also when unset or empty) | Records what it would skip, skips nothing |
+| `split` (the default: also when unset or empty) | The 50/50 trial: an even PR number runs as `on`, an odd one (or a build with no PR number) as `shadow` |
+| `shadow` | Records what it would skip, skips nothing |
 | `on` | Skips the steps the change does not need |
 | `off` (also any value that is not a mode, with a warning) | Does not run the selector |
 
 PR builds and `/ci run` builds of the plain PR suite select. Merge-queue,
 post-merge, nightly, release and `run-full-ci` builds, any build with
 `NIGHTLY=1`, and a build that tests another vLLM commit
-(`VLLM_COMMIT_HASH_OVERRIDE`) or a canary wheel always run every step. The
-variable is temporary: once `on` has run with no misses (no skipped step whose
-change then broke Nightly or post-merge), `on` becomes the default and the
-variable is removed.
+(`VLLM_COMMIT_HASH_OVERRIDE`) or a canary wheel always run every step.
+Post-merge and Nightly therefore catch a change whose needed step was
+skipped. The variable is temporary: once the split has run with no misses (no
+skipped step whose change then broke Nightly or post-merge), `on` becomes the
+default and the variable is removed.
