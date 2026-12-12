@@ -29,9 +29,14 @@ from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     DCPGroupColumnParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mla import MLAModules, MultiHeadLatentAttentionWrapper
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.fp8 import Fp8LinearMethod
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    scaled_dequantize,
+)
 from vllm.model_executor.layers.rotary_embedding.common import rotate_gptj, rotate_neox
 from vllm.model_executor.layers.rotary_embedding.deepseek_scaling_rope import (
     DeepseekScalingRotaryEmbedding,
@@ -1200,6 +1205,28 @@ class VllmTPUMLAAttention(MLAAttention):
             self.kv_b_proj.weight = Parameter(
                 kv_b_weight.transpose(0, 1).contiguous(), requires_grad=False
             )
+        # Upstream dequantizes a per-tensor FP8 checkpoint's weight and then
+        # transposes it, assuming the CUDA method's [n_in, n_out] storage. The
+        # TPU method requantizes it per output channel and states the scale
+        # granularity in [n_out, n_in] terms (`weight_block_size`), so hand
+        # upstream the dequantized [n_out, n_in] weight as an unquantized one.
+        kv_b_quant_method = getattr(self.kv_b_proj, "quant_method", None)
+        dequantize = (
+            isinstance(kv_b_quant_method, Fp8LinearMethod)
+            and not cast(Fp8LinearMethod, kv_b_quant_method).block_quant
+        )
+        if dequantize:
+            if kv_b_weight is None:
+                kv_b_weight = cast(Parameter, self.kv_b_proj.weight)
+            self.kv_b_proj.weight = Parameter(
+                scaled_dequantize(
+                    self.kv_b_proj.weight,
+                    self.kv_b_proj.weight_scale,
+                    group_shape=self.kv_b_proj.weight_block_size,
+                ),
+                requires_grad=False,
+            )
+            self.kv_b_proj.quant_method = UnquantizedLinearMethod()
         # Upstream would gather W_UK_T across DCP too; _gather_dcp_qrep_weights
         # does it once, on device.
         dcp_q_replicate, self.dcp_q_replicate = self.dcp_q_replicate, False
@@ -1207,9 +1234,10 @@ class VllmTPUMLAAttention(MLAAttention):
             super().process_weights_after_loading()
         finally:
             self.dcp_q_replicate = dcp_q_replicate
-            if flipped:
-                assert kv_b_weight is not None
+            if kv_b_weight is not None:
                 self.kv_b_proj.weight = kv_b_weight
+            if dequantize:
+                self.kv_b_proj.quant_method = kv_b_quant_method
 
         device = torch.device("tpu")
 

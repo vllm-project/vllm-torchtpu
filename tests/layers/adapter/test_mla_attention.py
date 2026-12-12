@@ -788,6 +788,58 @@ def test_mla_weight_layout_is_restored_on_error(layout):
     torch.testing.assert_close(getattr(attention.kv_b_proj, parameter_name), weight)
 
 
+def test_per_tensor_fp8_kv_b_proj_reaches_upstream_split_dequantized():
+    """A per-tensor FP8 checkpoint's kv_b_proj, requantized per output channel
+    and flipped to (k, n) by the TPU method, splits into the right W_UK / W_UV:
+    upstream's own per-tensor branch would transpose it once more."""
+    from vllm.model_executor.layers.attention.mla_attention import split_kv_b_proj
+    from vllm.model_executor.layers.quantization.fp8 import Fp8LinearMethod
+
+    lora, heads, nope, v = 4, 2, 3, 5
+    n_out = heads * (nope + v)
+    reference = torch.randn(n_out, lora)
+    scale = reference.abs().amax(dim=1) / 448.0
+    quantized = (reference / scale[:, None]).to(torch.float8_e4m3fn)
+    dequantized = quantized.to(torch.float32) * scale[:, None]
+
+    attention = VllmMLAAttention.__new__(VllmMLAAttention)
+    torch.nn.Module.__init__(attention)
+    attention.dcp_q_replicate = False
+    kv_b_proj = attention.kv_b_proj = torch.nn.Module()
+    flipped = torch.nn.Parameter(quantized.T.contiguous(), requires_grad=False)
+    kv_b_proj.weight = flipped
+    kv_b_proj.weight_scale = torch.nn.Parameter(scale, requires_grad=False)
+    kv_b_proj.weight_block_size = (1, lora)
+    quant_method = Fp8LinearMethod.__new__(Fp8LinearMethod)
+    quant_method.block_quant = False
+    quant_method.use_marlin = quant_method.use_deep_gemm = False
+    kv_b_proj.quant_method = quant_method
+    setattr(kv_b_proj, WEIGHT_FLIPPED_ATTR, True)
+    split = {}
+
+    def upstream_process():
+        split["uk"], split["uv"] = split_kv_b_proj(
+            kv_b_proj, torch.float32, lora, heads, nope, v
+        )
+        raise RuntimeError("stop after upstream")
+
+    with (
+        patch(
+            "vllm.model_executor.layers.attention.mla_attention.MLAAttention.process_weights_after_loading",
+            side_effect=upstream_process,
+        ),
+        pytest.raises(RuntimeError, match="stop after upstream"),
+    ):
+        attention.process_weights_after_loading()
+    expected_uk, expected_uv = dequantized.T.reshape(lora, heads, nope + v).split(
+        [nope, v], dim=-1
+    )
+    torch.testing.assert_close(split["uk"], expected_uk)
+    torch.testing.assert_close(split["uv"], expected_uv)
+    assert kv_b_proj.weight is flipped
+    assert kv_b_proj.quant_method is quant_method
+
+
 @pytest.mark.parametrize("with_scale", [False, True])
 def test_qrep_gather_replaces_the_parameter_upstream_registers(with_scale):
     """Under qrep, upstream MLAAttention.process_weights_after_loading leaves
