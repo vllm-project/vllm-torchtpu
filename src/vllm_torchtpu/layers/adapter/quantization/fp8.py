@@ -1281,24 +1281,14 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 is_sequence_parallel=layer.moe_config.is_sequence_parallel,
             )
 
-        from vllm_torchtpu.layers.adapter.fused_moe_decode import (
-            fused_moe_decode,
-            fused_moe_decode_supported,
-        )
-
-        if fused_moe_decode_supported(self):
-            # Armed layer: the runner no longer runs the shared expert or the
-            # all-reduce, so this returns the reduced shared + routed sum.
-            return fused_moe_decode(self, layer, x, topk_weights, topk_ids)
-
         return fused_moe_gmm(**kwargs)
 
 
 def moe_owns_collectives() -> bool:
     """Whether the FP8 MoE takes its collectives from vLLM (the pipelined
-    collective-and-compute path, or the FP8 all-gather). apply_monolithic then
-    returns pipelined_fused_moe_gmm before the fused MoE decode branch, so the
-    decode kernel must not arm such a layer."""
+    collective-and-compute path, or the FP8 all-gather). Layers taking vLLM's
+    collectives stay on pipelined_fused_moe_gmm, so fused_moe_decode stands
+    down on them."""
     return enable_pipelined_collective_and_compute() or envs.TPU_MOE_FP8_ALL_GATHER
 
 

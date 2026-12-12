@@ -166,6 +166,7 @@ class TestSetupDockerEnv(unittest.TestCase):
         for target, expected_key, expected_tag in (
             ("dev", "CI_IMAGE_TAG", f"{_IMAGE_REPO}:deadbeef-vllmsha123"),
             ("omni", "CI_IMAGE_TAG-omni", f"{_IMAGE_REPO}:deadbeef-vllmsha123-omni"),
+            ("prod", "CI_IMAGE_TAG-prod", f"{_IMAGE_REPO}:deadbeef-vllmsha123-prod"),
         ):
             with self.subTest(target=target):
                 proc, calls = self._run(target=target, meta_leg="", manifest_rc=0)
@@ -287,6 +288,37 @@ class TestSetupDockerEnv(unittest.TestCase):
                 "meta_key": "CI_IMAGE_TAG-omni",
                 "ver_key": "TPU_SYNC_TORCH_VERSION",
             },
+            # Prod target publishes CI_IMAGE_TAG-prod without overwriting
+            # CI_IMAGE_TAG for both legs.
+            {
+                "name": "prod_torch_tpu",
+                "target": "prod",
+                "meta_leg": "torch-tpu",
+                "env": {"TORCH_TPU_VERSION_OVERRIDE": "0.2.0.dev1"},
+                "pkg": "torch-tpu",
+                "ver": "0.2.0.dev1",
+                "curl_suffix": None,
+                "pushes": [
+                    f"{_IMAGE_REPO}:deadbeef-vllmsha123-prod-torch-tpu_0.2.0.dev1"
+                ],
+                "meta_key": "CI_IMAGE_TAG-prod",
+                "ver_key": "TORCH_TPU_VERSION",
+            },
+            {
+                "name": "prod_tpu_sync",
+                "target": "prod",
+                "meta_leg": "tpu-sync",
+                "env": {"TPU_SYNC_TORCH_VERSION_OVERRIDE": "0.0.1.dev2"},
+                "pkg": "tpu-sync-torch",
+                "ver": "0.0.1.dev2",
+                "curl_suffix": None,
+                "pushes": [
+                    f"{_IMAGE_REPO}:deadbeef-vllmsha123-prod-tpu-sync_0.0.1.dev2",
+                    f"{_IMAGE_REPO}:deadbeef-vllmsha123-prod-tpu-sync-torch_0.0.1.dev2",
+                ],
+                "meta_key": "CI_IMAGE_TAG-prod",
+                "ver_key": "TPU_SYNC_TORCH_VERSION",
+            },
         ]
 
         for case in cases:
@@ -367,6 +399,15 @@ class TestSetupDockerEnv(unittest.TestCase):
                 self.assertIn(err_substr, proc.stderr)
                 self.assertEqual(_docker_calls(calls, "build"), [])
                 self.assertEqual(_meta_sets(calls), [])
+
+    def test_unsupported_target_fails_fast(self) -> None:
+        proc, calls = self._run(target="ci", meta_leg="", manifest_rc=0)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn(
+            "Unsupported target 'ci'; expected dev, omni, or prod.", proc.stderr
+        )
+        self.assertEqual(_docker_calls(calls, "build"), [])
+        self.assertEqual(_meta_sets(calls), [])
 
 
 if __name__ == "__main__":
