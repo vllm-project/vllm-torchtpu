@@ -432,13 +432,20 @@ def _update_read_offsets_verify_impl(
     return offsets
 
 
-_stack_mamba_groups_compiled = tpu_compile(_stack_mamba_groups_impl)
+_stack_mamba_groups_tuple_compiled = tpu_compile(_stack_mamba_groups_impl)
 _reset_read_offsets_compiled = tpu_compile(_reset_read_offsets_impl)
 _spec_seed_and_rollback_compiled = tpu_compile(_spec_seed_and_rollback_impl)
 _clear_read_offsets_compiled = tpu_compile(_clear_read_offsets_impl)
 _update_read_offsets_verify_compiled = tpu_compile(_update_read_offsets_verify_impl)
 _rollback_offsets_seed_compiled = tpu_compile(_rollback_offsets_seed_impl)
 _rollback_offsets_migrate_compiled = tpu_compile(_rollback_offsets_migrate_impl)
+
+
+def _stack_mamba_groups_compiled(*groups: torch.Tensor) -> torch.Tensor:
+    """`_stack_mamba_groups_tuple_compiled` under its earlier name, with the
+    groups as separate arguments. Later PRs in this stack still call it so;
+    remove it once they call the tuple program."""
+    return _stack_mamba_groups_tuple_compiled(groups)
 
 
 def _stack_or_single_mamba_groups(groups: list[torch.Tensor]) -> torch.Tensor:
@@ -448,7 +455,7 @@ def _stack_or_single_mamba_groups(groups: list[torch.Tensor]) -> torch.Tensor:
     if len(groups) == 1:
         return groups[0]
     fn = (
-        _stack_mamba_groups_compiled
+        _stack_mamba_groups_tuple_compiled
         if groups[0].device.type == "tpu"
         else _stack_mamba_groups_impl
     )
