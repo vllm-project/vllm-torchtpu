@@ -39,9 +39,14 @@ ONE_SHOT_MAX_BYTES = 32 * 1024
 HIER_2STAGE_MIN_ROWS = 24
 # Barrier semaphore group. Every kernel compiled with the same id in one
 # program shares one semaphore, and this kernel can sit in one forward with
-# any MoE kernel, so its id is its own: the MoE kernels hold 0, DeepSeek-V4's
-# attention kernels 3 and 4, fused MoE v2's route plan 5 and the small
-# reduce-scatter 7 (test_collective_ids.py checks them).
+# any MoE kernel, so its id is its own. Elsewhere in the package 0 is held by
+# fused MoE v2 (also DeepSeek-V4's fused MoE id), the adaptive fused MoE, the
+# fused MoE decode kernel, the TP decode MoE's all-reduce
+# (moe_tp_decode/all_reduce.py) and all_gather_matmul's default; 3 and 4 by
+# DeepSeek-V4's attention kernels; 5 by fused MoE v2's route plan; and 7 by
+# the small reduce-scatter. test_collective_ids.py collects the ids outside
+# the small collectives and checks that 6 is not one of them and that the
+# two small collectives' ids differ.
 COLLECTIVE_ID = 6
 
 

@@ -432,3 +432,136 @@ def test_quantized_token_shards_match_fused_fp8_matmul(tp: int) -> None:
     np.testing.assert_allclose(
         np.asarray(out, np.float32), np.asarray(ref, np.float32), rtol=2e-2, atol=2e-2
     )
+
+
+def _bits(a) -> np.ndarray:
+    a = np.asarray(a)
+    return a.view(f"u{a.dtype.itemsize}")
+
+
+def _q_max(q_dtype: jnp.dtype) -> float:
+    floating = jnp.issubdtype(q_dtype, jnp.floating)
+    return float((jnp.finfo if floating else jnp.iinfo)(q_dtype).max)
+
+
+def _reciprocal_reference(
+    x: jax.Array, w_q: jax.Array, w_scale: jax.Array, x_q_dtype: jnp.dtype
+) -> jax.Array:
+    """The kernel's `reciprocal_scale=True` arithmetic in plain JAX: per-row
+    scale abs_max * (1 / max) with an all-zero row's scale set to 1, the row
+    times the scale's reciprocal, clipped for a floating type, then the
+    matmul, the weight scale and the row scale, in the kernel's order."""
+    floating = jnp.issubdtype(x_q_dtype, jnp.floating)
+    q_max = _q_max(x_q_dtype)
+    scale = jnp.max(jnp.abs(x), axis=-1, keepdims=True) * (1.0 / q_max)
+    scale = jnp.where(scale == 0, 1.0, scale)
+    x_s = x * (jnp.float32(1.0) / scale)
+    if floating:
+        x_s = jnp.clip(x_s, -q_max, q_max)
+    acc_dtype = jnp.int32 if jnp.issubdtype(w_q.dtype, jnp.integer) else jnp.float32
+    acc = jax.lax.dot_general(
+        x_s.astype(x_q_dtype),
+        w_q,
+        (((1,), (1,)), ((), ())),
+        preferred_element_type=acc_dtype,
+    )
+    acc = acc * w_scale[None, :].astype(jnp.float32)
+    acc = acc * scale.astype(jnp.float32)
+    return acc.astype(x.dtype)
+
+
+def _exact_rows(dtype, q_dtype, bs, n_in, n_out):
+    """Inputs on which the reciprocal mode is exact: row i is integers in
+    [-8, 8] times a power of two s_i, with its first entry at the quantized
+    type's maximum times s_i, so the row's scale is s_i, its reciprocal
+    1 / s_i and the quantized row the integers; the weights are integers in
+    [-8, 8], so the f32 or int32 accumulation is exact in any order. Row 1 is
+    all zero, the case only the reciprocal mode's guard keeps finite."""
+    rng = np.random.default_rng(bs + n_in + n_out)
+    k = rng.integers(-8, 9, size=(bs, n_in)).astype(np.float32)
+    k[:, 0] = _q_max(q_dtype)
+    x = k * np.exp2(rng.integers(-6, 3, size=(bs, 1))).astype(np.float32)
+    x[1] = 0.0
+    w_q = jnp.asarray(rng.integers(-8, 9, size=(n_out, n_in)), dtype=q_dtype)
+    w_scale = jnp.asarray(rng.uniform(0.01, 0.1, size=(n_out,)), dtype=jnp.float32)
+    return jnp.asarray(x, dtype=dtype), w_q, w_scale
+
+
+# (bs, n_in, n_out, blocks): two batch blocks with the quantized rows cached
+# across two output blocks, and two input blocks accumulated.
+_RECIPROCAL_TILINGS = [
+    pytest.param(256, 256, 512, TunedValue(128, 256, 256, 1), id="cached_x_q"),
+    pytest.param(128, 512, 256, TunedValue(128, 256, 256, 1), id="accumulated"),
+]
+
+
+@pytest.mark.parametrize("bs,n_in,n_out,tuned_value", _RECIPROCAL_TILINGS)
+@pytest.mark.parametrize("q_dtype", [jnp.int8, jnp.float8_e4m3fn])
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
+def test_quantized_matmul_reciprocal_scale_on_exact_rows(
+    dtype, q_dtype, bs, n_in, n_out, tuned_value
+) -> None:
+    """The Pallas kernel with `reciprocal_scale=True` against its arithmetic
+    in plain JAX, on rows where every step is exact: bit for bit with f32
+    activations. With bf16 activations both compute the row scale in bf16,
+    where Mosaic's and XLA's rounding of abs_max * (1 / max) need not agree,
+    so the output is compared within two bf16 steps. The all-zero row must
+    come out as zeros (main's arithmetic gives it a zero scale)."""
+    _require_tpu_v7()
+    x, w_q, w_scale = _exact_rows(dtype, q_dtype, bs, n_in, n_out)
+    output = per_channel_kernel(
+        x,
+        w_q,
+        w_scale,
+        x_q_dtype=q_dtype,
+        tuned_value=tuned_value,
+        reciprocal_scale=True,
+    )
+    expected = _reciprocal_reference(x, w_q, w_scale, q_dtype)
+    assert output.shape == expected.shape and output.dtype == expected.dtype
+    np.testing.assert_array_equal(np.asarray(output[1], np.float32), 0.0)
+    if dtype == jnp.float32:
+        np.testing.assert_array_equal(_bits(output), _bits(expected))
+    else:
+        np.testing.assert_allclose(
+            np.asarray(output, np.float32),
+            np.asarray(expected, np.float32),
+            rtol=2**-7,
+            atol=0,
+        )
+
+
+@pytest.mark.parametrize(
+    ("q_dtype", "bs", "n_input_features", "n_output_features"),
+    itertools.product(
+        [jnp.int8, jnp.float8_e4m3fn],
+        [128, 256],
+        [128, 512],
+        [128, 512],
+    ),
+)
+def test_quantized_matmul_reciprocal_scale_various_input_shapes(
+    q_dtype: jnp.dtype,
+    bs: int,
+    n_input_features: int,
+    n_output_features: int,
+) -> None:
+    """Random bf16 rows with an all-zero row, at the tuned block sizes: the
+    kernel with `reciprocal_scale=True` against the same arithmetic in plain
+    JAX, within this file's tolerance."""
+    _require_tpu_v7()
+    rng = np.random.default_rng(bs * n_input_features + n_output_features)
+    x = rng.standard_normal((bs, n_input_features)).astype(np.float32)
+    x[1] = 0.0
+    x = jnp.asarray(x, dtype=jnp.bfloat16)
+    w = jnp.asarray(
+        rng.uniform(-1, 1, (n_output_features, n_input_features)), dtype=jnp.bfloat16
+    )
+    w_q, w_scale = quantize_tensor(w, q_dtype)
+    w_scale = jnp.squeeze(w_scale)
+    output = per_channel_kernel(
+        x, w_q, w_scale, x_q_dtype=q_dtype, reciprocal_scale=True
+    )
+    expected = _reciprocal_reference(x, w_q, w_scale, q_dtype)
+    assert np.isfinite(np.asarray(output, np.float32)).all()
+    _assert_allclose(output, expected)
