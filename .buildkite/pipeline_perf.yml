@@ -121,6 +121,20 @@ steps:
           - .buildkite/kubernetes/run.sh bash ./scripts/vllm/benchmarking/run_eval_flow.sh --config qwen3-0.6b-tp1 --run-lm-eval
 
       # Nightly runs
+      # Single-chip structured-output gate: no --run-lm-eval so the config's
+      # EVAL_SUITES="json_schema" runs its 100% pass-rule check.
+      - label: "Perf/Eval: Nightly qwen3-0.6b-structured-flat-json"
+        <<: *perf_step
+        if: 'build.env("NIGHTLY") == "1"'
+        env:
+          SHAPE: *shape_single
+          TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
+          BENCHMARK_WARMUP_RUNS: "1"
+        plugins:
+          - *kube_plugin
+        commands:
+          - .buildkite/kubernetes/run.sh bash ./scripts/vllm/benchmarking/run_eval_flow.sh --config qwen3-0.6b-structured-flat-json
+
       - label: "Perf/Eval: Nightly general suite"
         <<: *perf_step
         if: 'build.env("NIGHTLY") == "1"'
