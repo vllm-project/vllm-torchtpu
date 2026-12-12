@@ -11,9 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""A hand-written fake keeps the caller's dynamic batch dimension, and the op
-hands JaxCallable the output partition specs that size a sharded output for
-this rank's shard."""
+"""A hand-written fake keeps the caller's dynamic batch dimension, the op has
+no other fake, and it hands JaxCallable the output partition specs that size
+a sharded output for this rank's shard."""
 
 import types
 
@@ -72,6 +72,19 @@ def test_a_specializing_fake_is_caught():
 
     with pytest.raises(Exception, match="(?i)constraint|specializ|dynamic"):
         _export(_op("halve_specialized", fake))
+
+
+def test_the_op_takes_no_default_fake():
+    """A fake that exported the function at the operands' concrete shapes
+    would pin the caller's dynamic dimension, so the caller must pass one."""
+    with pytest.raises(TypeError, match="fake"):
+        sharded_jax_op(
+            "sharded_jax_op_test::no_fake",
+            _halve,
+            mesh=Mesh(np.array(jax.devices("cpu")[:1]), ("d",)),
+            input_partition_specs=(P("d"),),
+            output_partition_specs=P("d"),
+        )
 
 
 def test_the_callable_gets_the_output_specs(monkeypatch):
