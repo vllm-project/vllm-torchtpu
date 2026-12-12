@@ -143,7 +143,8 @@ def test_fused_rows_head_matches_split_programs(monkeypatch, tp, num_reqs, padde
     for rank in range(tp):
         rank_t = torch.tensor([rank], dtype=torch.int32)
 
-        def rank_rows(h, rows, rank=rank):
+        def rank_rows(h, rows, row_shards=1, rank=rank):
+            assert row_shards == 1
             logits = torch.index_select(h, 0, rows) @ w
             return logits[rank * per_rank : (rank + 1) * per_rank]
 

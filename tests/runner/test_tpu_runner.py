@@ -2904,7 +2904,8 @@ class TestInputStagingFence:
             maybe_select_dummy_loras=lambda *a, **kw: contextlib.nullcontext(),
             _dp_num_tokens_across_dp=lambda n: None,
             forward_model=forward_model,
-            compute_selected_logits=lambda out, idx: out,
+            compute_selected_logits=lambda out, idx, row_shards: out,
+            _final_rows_sharded=False,
         )
         for name in (
             "_build_attention_metadata",
