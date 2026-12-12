@@ -23,6 +23,9 @@ all-gather costs 10-12 us per call there whatever the payload, this gather
 decode step it wins only while no SparseCore all-gather (the layer's query
 gather, from 1 MiB) runs beside it: its 7 DMAs in flight slow down more under
 that traffic than XLA's gather does.
+
+`all_to_all` is the same one-shot call for an all-to-all: each rank's block
+``d`` goes straight to rank ``d``.
 """
 
 import functools
@@ -181,3 +184,77 @@ def all_gather_many(
         interpret,
     )
     return tuple(call(rank, *xs))
+
+
+@functools.cache
+def _all_to_all_call(
+    shape: tuple[int, ...], dtype, axis: str, dcp: int, interpret: bool
+):
+    def device(d):
+        return d if interpret else {axis: d}
+
+    def kernel(rank_ref, x_ref, out_ref, send_sem, recv_sem, local_sem):
+        me = rank_ref[0]
+        barrier = pltpu.get_barrier_semaphore()
+        for d in range(dcp):
+            pl.semaphore_signal(
+                barrier,
+                inc=1,
+                device_id=device(jnp.int32(d)),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+        # Every rank has entered the call: its output buffer is live.
+        pl.semaphore_wait(barrier, dcp)
+        sends = []
+        for step in range(1, dcp):
+            dst = lax.rem(me + step, dcp)
+            copy = pltpu.make_async_remote_copy(
+                x_ref.at[dst],
+                out_ref.at[me],
+                send_sem.at[step],
+                recv_sem.at[me],
+                device_id=device(dst),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            copy.start()
+            sends.append(copy)
+        local = pltpu.make_async_copy(x_ref.at[me], out_ref.at[me], local_sem)
+        local.start()
+        local.wait()
+        for step in range(1, dcp):
+            src = lax.rem(me + dcp - step, dcp)
+            pltpu.make_async_copy(
+                out_ref.at[src], out_ref.at[src], recv_sem.at[src]
+            ).wait_recv()
+        for copy in sends:
+            copy.wait_send()
+
+    any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[any_spec],
+            out_specs=any_spec,
+            scratch_shapes=[
+                pltpu.SemaphoreType.DMA((dcp,)),
+                pltpu.SemaphoreType.DMA((dcp,)),
+                pltpu.SemaphoreType.DMA(()),
+            ],
+        ),
+        out_shape=jax.ShapeDtypeStruct(shape, dtype),
+        compiler_params=pltpu.CompilerParams(collective_id=_COLLECTIVE_ID),
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="minimax_m3_msa_dcp_all_to_all",
+    )
+
+
+def all_to_all(
+    x: jax.Array, rank: jax.Array, *, axis: str, dcp: int, interpret: bool = False
+) -> jax.Array:
+    """``jax.lax.all_to_all(x, axis, 0, 0, tiled=True)`` of ``x [dcp, ...]``
+    (block ``d`` goes to rank ``d``; ``out[s]`` is rank ``s``'s block for
+    this rank) inside a ``shard_map`` over `axis`, as one call: one entry
+    barrier, every block's remote copy in flight together."""
+    rank = jnp.asarray(rank, jnp.int32).reshape(1)
+    return _all_to_all_call(tuple(x.shape), x.dtype, axis, dcp, interpret)(rank, x)

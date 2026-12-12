@@ -588,6 +588,7 @@ def _dcp_attend(
     rh_table=None,
     pallas_gather=False,
     pallas_q_gather=False,
+    cand_exchange=False,
 ):
     """The DCP attention of rows ``q [R, Hl, D]`` (this rank's rotated query
     heads) with this rank's packed ``candidates [R, G * 2 * topk]``.
@@ -595,7 +596,9 @@ def _dcp_attend(
     unrotated unless `q_rotated`. `pallas_gather` / `pallas_q_gather`: the
     candidates / query heads take `msa_dcp_gather` instead of XLA's
     all-gather (the same values). Steps that `q_gather_fp8` gather the query
-    heads cast to e4m3, the cast the attention's fp8 QK dot applies anyway."""
+    heads cast to e4m3, the cast the attention's fp8 QK dot applies anyway.
+    `cand_exchange`: steps that `cand_exchange_applies` merge their candidates
+    by `exchange_selection` (the same selection)."""
     if not q_gathered and q_gather_fp8(q.shape[0]):
         q = q.astype(jnp.float8_e4m3fn)
     if q_gathered:
@@ -608,26 +611,32 @@ def _dcp_attend(
         q_all = parts.transpose(1, 0, 2, 3).reshape(q.shape[0], -1, q.shape[2])
     else:
         q_all = jax.lax.all_gather(q, axis, axis=1, tiled=True)
-    if pallas_gather:
-        cand_all = msa_dcp_gather.all_gather(
-            candidates, rank, axis=axis, dcp=dcp, interpret=interpret
-        )
-    else:
-        cand_all = jax.lax.all_gather(candidates, axis, axis=0)
-    out, lse = msa_dcp.msa_attend_dcp(
-        q_all,
-        kv_cache,
-        cand_all,
-        seq_lens,
-        block_tables,
-        cu,
+    attend = dict(
         sm_scale=sm_scale,
-        topk=topk,
         rank=rank,
         dcp=dcp,
         scale_cache=scale_cache,
         interpret=interpret,
     )
+    if cand_exchange and cand_exchange_applies(
+        candidates, block_tables, seq_lens, topk=topk, dcp=dcp
+    ):
+        selected = exchange_selection(
+            candidates, rank, axis=axis, dcp=dcp, topk=topk, interpret=interpret
+        )
+        out, lse = msa_dcp.msa_attend_selected_dcp(
+            q_all, kv_cache, selected, seq_lens, block_tables, cu, **attend
+        )
+    else:
+        if pallas_gather:
+            cand_all = msa_dcp_gather.all_gather(
+                candidates, rank, axis=axis, dcp=dcp, interpret=interpret
+            )
+        else:
+            cand_all = jax.lax.all_gather(candidates, axis, axis=0)
+        out, lse = msa_dcp.msa_attend_dcp(
+            q_all, kv_cache, cand_all, seq_lens, block_tables, cu, topk=topk, **attend
+        )
     return merge_partials(
         out,
         lse,
@@ -638,6 +647,83 @@ def _dcp_attend(
         fold=fold,
         rank=rank,
         rh_table=rh_table,
+    )
+
+
+CAND_EXCHANGE_ENV = "TPU_MINIMAX_M3_DCP_CAND_EXCHANGE"
+
+
+def cand_exchange_applies(
+    candidates: jax.Array,
+    block_tables: jax.Array,
+    seq_lens: jax.Array,
+    *,
+    topk: int,
+    dcp: int,
+) -> bool:
+    """Whether a DCP-attention step merges its candidates by
+    `exchange_selection` (TPU_MINIMAX_M3_DCP_CAND_EXCHANGE token intervals,
+    read at trace time): its tokens split over each KV head's ranks and its
+    block ids fit candidate words."""
+    from vllm_torchtpu import envs
+
+    num_tokens, width = candidates.shape
+    heads = width // (2 * topk)
+    replicas = dcp // heads if heads and dcp % heads == 0 else 0
+    # A request's logical blocks: its pages on this rank, times the ranks.
+    max_blocks = block_tables.size // seq_lens.shape[0] * dcp
+    spans = _token_intervals(CAND_EXCHANGE_ENV, envs.TPU_MINIMAX_M3_DCP_CAND_EXCHANGE)
+    return (
+        replicas > 0
+        and num_tokens % replicas == 0
+        and topk % 2 == 0
+        and max_blocks <= msa_dcp.CANDIDATE_WORD_MAX_BLOCKS
+        and any(lo <= num_tokens <= hi for lo, hi in spans)
+    )
+
+
+def exchange_selection(
+    candidates: jax.Array,
+    rank: jax.Array,
+    *,
+    axis: str,
+    dcp: int,
+    topk: int,
+    interpret: bool = False,
+) -> jax.Array:
+    """`msa_dcp.merge_head_candidates` of every rank's packed ``candidates
+    [T, G * 2 * topk]`` (``[T, G, topk]``, the same bits) without gathering
+    every rank's lists to every rank: rank ``d = h * replicas + j`` gets
+    share ``j`` of the tokens of KV head ``h`` from every rank, as candidate
+    words (3/4 of the lists' bytes), by one all-to-all, merges them, and the
+    merged selections (1/8 the lists' bytes) are all-gathered. An all-gather
+    of the lists moves every head's to every rank: ``dcp - 1`` blocks of
+    ``T * G * 2 * topk`` f32 into each rank, where this moves ``dcp - 1``
+    blocks of ``T / replicas * 1.5 * topk`` words and then of ``T /
+    replicas * topk`` ids. Inside a ``shard_map`` over `axis`; the
+    `cand_exchange_applies` steps."""
+    num_tokens, width = candidates.shape
+    heads = width // (2 * topk)
+    replicas = dcp // heads
+    part = num_tokens // replicas
+    send = msa_dcp.send_candidate_words(candidates, topk, replicas, interpret)
+    if send is None:  # no token block of the kernel tiles a share
+        lists = candidates.reshape(num_tokens, heads, 2 * topk)
+        words = msa_dcp.candidate_words(lists, topk)  # [T, G, W]
+        send = (
+            words.reshape(replicas, part, heads, -1)
+            .transpose(2, 0, 3, 1)
+            .reshape(dcp, -1, part)
+        )
+    own = msa_dcp_gather.all_to_all(send, rank, axis=axis, dcp=dcp, interpret=interpret)
+    mine = msa_dcp.merge_candidate_words(own, topk, interpret)  # [T / replicas, topk]
+    parts = msa_dcp_gather.all_gather(
+        mine, rank, axis=axis, dcp=dcp, interpret=interpret
+    )  # [dcp, T / replicas, topk]; rank h * replicas + j holds head h, share j
+    return (
+        parts.reshape(heads, replicas, part, topk)
+        .reshape(heads, num_tokens, topk)
+        .transpose(1, 0, 2)
     )
 
 
@@ -2223,6 +2309,7 @@ def attend_and_merge(
             rh_table=rh_table,
             pallas_gather=msa_dcp_gather.routes("cand", num_tokens),
             pallas_q_gather=msa_dcp_gather.routes("q", num_tokens),
+            cand_exchange=True,
             **common,
         )
     # The decode requests' rows, compacted: their own cu_q_lens.

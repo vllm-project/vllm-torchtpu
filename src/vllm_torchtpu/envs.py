@@ -415,6 +415,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_PALLAS_GATHER: str = "rows=1-512,shared=1-512,cand=1-512,q=1-48"
     TPU_MINIMAX_M3_DCP_Q_GATHER_FP8: str = "128-512"
+    TPU_MINIMAX_M3_DCP_CAND_EXCHANGE: str = "128-512"
     TPU_MINIMAX_M3_DCP_Q_AFTER_KV: bool = True
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS: int = 64
@@ -3028,6 +3029,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SparseCore all-gather offload size of the decode leg. "" = off.
     "TPU_MINIMAX_M3_DCP_Q_GATHER_FP8": env_str(
         "TPU_MINIMAX_M3_DCP_Q_GATHER_FP8", "128-512"
+    ),
+    # MiniMax M3 DCP over several KV heads: DCP-attention steps whose token
+    # count falls in one of these comma-separated `<lo>-<hi>` intervals merge
+    # the ranks' candidate lists by an all-to-all of each KV head's lists to
+    # its ranks, a merge there and an all-gather of the merged selections
+    # (`msa_dcp_heads.exchange_selection`), instead of all-gathering every
+    # rank's lists to every rank and merging every head on each: the same
+    # selection, ~1/6 of the bytes, one collective more. "" = off.
+    "TPU_MINIMAX_M3_DCP_CAND_EXCHANGE": env_str(
+        "TPU_MINIMAX_M3_DCP_CAND_EXCHANGE", "128-512"
     ),
     # MiniMax M3 DCP over several KV heads: a Full layer's step that gathers
     # its query heads as e4m3 (TPU_MINIMAX_M3_DCP_Q_GATHER_FP8) issues that

@@ -1,0 +1,109 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""(CPU, interpret, 8 host devices in a subprocess) `msa_dcp_gather.all_to_all`
+returns `jax.lax.all_to_all`'s bits, and `msa_dcp_heads.exchange_selection`
+the selection of all-gathering every rank's candidate lists and merging them
+(`msa_dcp.merge_head_candidates`), with score ties and missing candidates."""
+
+import os
+import subprocess
+import sys
+
+import pytest
+
+ROOT = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+)
+
+_WORKER = r"""
+import sys
+import jax, jax.numpy as jnp, numpy as np
+from jax.sharding import Mesh, PartitionSpec as P
+from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_dcp_gather
+from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads
+
+rows, ties, missing = int(sys.argv[1]), sys.argv[2] == "1", float(sys.argv[3])
+dcp, heads, topk, max_blocks = 8, 4, 16, 8192
+mesh = Mesh(np.array(jax.devices()[:dcp]), ("dcp",))
+spec = P("dcp")
+rank = jnp.arange(dcp, dtype=jnp.int32)
+
+x = jax.random.normal(jax.random.key(0), (dcp * dcp, 3, 256), jnp.float32)
+f = jax.shard_map(
+    lambda x, r: (
+        msa_dcp_gather.all_to_all(x, r[0], axis="dcp", dcp=dcp, interpret=True),
+        jax.lax.all_to_all(x, "dcp", 0, 0, tiled=True),
+    ),
+    mesh=mesh, in_specs=(spec, spec), out_specs=(spec, spec), check_vma=False,
+)
+got, ref = jax.jit(f)(x, rank)
+assert np.array_equal(np.asarray(got), np.asarray(ref))
+
+# Rank r's local top-k per head: blocks r mod dcp, scores with ties / -inf.
+rng = np.random.default_rng(rows + 10 * int(ties) + int(100 * missing))
+scores = rng.standard_normal((dcp, rows, heads, topk)).astype(np.float32)
+if ties:
+    scores = np.round(scores * 2) / 2
+blocks = np.empty((dcp, rows, heads, topk), np.int32)
+for r in range(dcp):
+    for t in range(rows):
+        for h in range(heads):
+            picks = rng.choice(max_blocks // dcp, topk, replace=False)
+            blocks[r, t, h] = picks * dcp + r
+miss = rng.random(scores.shape) < missing
+scores[miss] = -np.inf
+blocks[miss] = -1
+cands = msa_dcp.pack_candidates(jnp.asarray(scores), jnp.asarray(blocks))
+cands = cands.reshape(dcp * rows, heads * 2 * topk)
+
+def run(fn):
+    g = jax.shard_map(
+        fn, mesh=mesh, in_specs=(spec, spec), out_specs=spec, check_vma=False
+    )
+    return np.asarray(jax.jit(g)(cands, rank))
+
+ref = run(
+    lambda c, r: msa_dcp.merge_head_candidates(
+        jax.lax.all_gather(c, "dcp", axis=0), topk, interpret=True
+    )
+)
+got = run(
+    lambda c, r: msa_dcp_heads.exchange_selection(
+        c, r[0], axis="dcp", dcp=dcp, topk=topk, interpret=True
+    )
+)
+assert got.shape == ref.shape == (dcp * rows, heads, topk), (got.shape, ref.shape)
+np.testing.assert_array_equal(got, ref)
+print("OK")
+"""
+
+
+@pytest.mark.parametrize("rows", [128, 136])  # 136: no send-words block tiles a share
+@pytest.mark.parametrize("ties,missing", [(False, 0.0), (True, 0.3), (False, 1.0)])
+def test_exchange_selection_matches_gather_merge(rows, ties, missing):
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        XLA_FLAGS="--xla_force_host_platform_device_count=8",
+        PYTHONPATH=os.path.join(ROOT, "src"),
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", _WORKER, str(rows), str(int(ties)), str(missing)],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=1200,
+    )
+    assert res.returncode == 0 and "OK" in res.stdout, res.stderr[-4000:]
