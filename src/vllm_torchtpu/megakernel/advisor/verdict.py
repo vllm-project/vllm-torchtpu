@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from itertools import groupby
-from math import ceil, gcd, log2
+from math import ceil, gcd
 from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -30,8 +30,6 @@ from .constants import (
     COLLECTIVE_PATH_IN_KERNEL,
     COLLECTIVE_PATH_XLA,
     CORE_LIMITS,
-    DCP_COLLECTIVES_PER_ATTN_LAYER,
-    DCP_ELIGIBLE_PHASES,
     DECODER_COVERAGE_STATEMENT,
     DEFAULT_CHIP,
     FUSED_ELIGIBLE_PHASES,
@@ -92,17 +90,22 @@ from .specs import (
 )
 from .vmem import (
     CoreLegalityContext,
+    active_fusion_break_layers,
     can_group_moe_in_scope,
     effective_dcp,
+    effective_host_table_hbm_resident,
     effective_moe_mode_for_scope,
     effective_pcp,
     effective_tp,
+    equal_layer_partition,
     evaluate_core_legality,
     exceeds_default_buckets,
     format_effective_layout_label,
+    fusion_break_layer_groups,
     max_ici_slice_cores,
     mesh_divisibility_reasons,
     scope_per_token_vmem_bytes,
+    stage_layer_cuts,
     validate_advise_inputs,
 )
 
@@ -119,7 +122,6 @@ ROUND_US_DECIMALS = 2
 ROUND_GB_DECIMALS = 3
 ROUND_RATIO_DECIMALS = 4
 PAIR_COUNT = 2
-A2A_COLLECTIVES_PER_LAYER = 2
 STEP_SETTLE_HINT = "Supply calibrated step trace measurements for this chip and mesh"
 ETA_SETTLE_HINT = "Calibrate achievable unit utilization from XProf"
 SUPPORTED_SCOPE_STATUSES = ("baseline", "within_core_limits")
@@ -288,6 +290,7 @@ class _GainSummary:
     fact_diff_us: float
     assumed_diff_us: float
     per_op_overlap_us: float
+    per_op_overlap_e2e_us: float
     ar_band_extra_us: float
     collectives_measured: bool
     collectives_settled: bool
@@ -443,6 +446,11 @@ ASSUMPTION_META: Mapping[str, tuple[str, str, str]] = MappingProxyType(
         "eta_dense": ("ratio", "gain", ETA_SETTLE_HINT),
         "eta_moe_grouped": ("ratio", "gain", ETA_SETTLE_HINT),
         "eta_ici": ("ratio", "gain", ETA_SETTLE_HINT),
+        "pcie_h2d_bw_bytes_per_s": (
+            "GB/s",
+            "gain",
+            "Measure PCIe Gen5 H2D transfer bandwidth on host-table step traces",
+        ),
         "per_op_collective_overlap": (
             "us",
             "gain",
@@ -1049,7 +1057,10 @@ def _compute_overlap_counterfactual_us(
         return per_op_est.step_bound_us
     overlapped = (
         critical_path_core_time(
-            per_op_est.hbm_us, per_op_est.chain_us, ovl_comm_us, fused=True
+            max(per_op_est.hbm_us, per_op_est.pcie_h2d_us),
+            per_op_est.chain_us,
+            ovl_comm_us,
+            fused=True,
         )
         + sync_stage_us
         + per_op_est.fill_drain_us
@@ -1068,7 +1079,7 @@ def _zero_hop_gain_split(
     pp_zero = (
         inputs.scope_context.token_residual_bytes
         / inputs.chip_spec.ici_link_bw_bytes_per_s
-        if inputs.effective_workload.pp > 1
+        if inputs.effective_workload.pp > 1 and inputs.scope_context.include_pp_handoff
         else 0.0
     )
     zero_hop_context = replace(
@@ -1135,6 +1146,7 @@ def _compute_throughput_band(
     recommended: ScopeEstimate,
     *,
     hbm_fits: bool,
+    pp_totals: dict[FusionScope, PipelineScopeTotals] | None = None,
 ) -> tuple[float, float, float]:
     """Return steady-state `(throughput_low, throughput_high, recommended_upper_us)`."""
     workload = inputs.effective_workload
@@ -1145,7 +1157,14 @@ def _compute_throughput_band(
         * inputs.chip_spec.devices_per_chip
         / max(1, scope_context.eff_tp * workload.pp * eff_pcp)
     )
-    recommended_upper_us = max(recommended.step_bound_us, recommended.step_upper_us)
+    pp_slow = pp_totals.get(recommended.scope) if pp_totals is not None else None
+    rec_bound_us = (
+        pp_slow.slowest_bound_us if pp_slow is not None else recommended.step_bound_us
+    )
+    recommended_upper_us = max(
+        rec_bound_us,
+        pp_slow.slowest_upper_us if pp_slow is not None else recommended.step_upper_us,
+    )
     if not (hbm_fits and recommended.feasible):
         return 0.0, 0.0, recommended_upper_us
     high, low = (
@@ -1153,7 +1172,7 @@ def _compute_throughput_band(
             tokens_per_chip / max(TIME_DENOM_FLOOR_S, t * SECONDS_PER_MICROSECOND),
             ROUND_US_DECIMALS,
         )
-        for t in (recommended.step_bound_us, recommended_upper_us)
+        for t in (rec_bound_us, recommended_upper_us)
     )
     return low, high, recommended_upper_us
 
@@ -1236,9 +1255,7 @@ def _compute_gains_and_throughput(
         priors.xla_all_reduce.tag == "MEASURED"
         and priors.in_kernel_all_reduce.tag == "MEASURED"
     )
-    total_hops, _ = _collective_hop_counts(
-        inputs.scope_context, inputs.effective_workload
-    )
+    total_hops = inputs.scope_context.collective_schedule.total_hops
     ar_hops = inputs.scope_context.num_ar * inputs.scope_context.ar_hops
     coll_settled = total_hops == 0 or (
         (ar_hops == 0 or ar_measured) and max(0, total_hops - ar_hops) == 0
@@ -1267,6 +1284,11 @@ def _compute_gains_and_throughput(
             po_view, f_view, fastest, pure_diff_us
         )
         po_band_in = (po_band[0], po_tag)
+        per_op_ovl_e2e_us = (
+            round(min(per_op_ovl_us * scale, base_gain_us), ROUND_US_DECIMALS)
+            if per_op_ovl_us > 0.0
+            else 0.0
+        )
     else:
         po_view = _ScopeTotalsView.from_estimate(po_est, 1, gap_floor)
         f_view = _ScopeTotalsView.from_estimate(fastest, 1, gap_floor)
@@ -1276,6 +1298,11 @@ def _compute_gains_and_throughput(
             float(lat_mult),
         )
         po_band_in = (per_op_baseline.raw_1stg_us, po_tag)
+        per_op_ovl_e2e_us = (
+            round(per_op_ovl_us * float(max(1, lat_mult)), ROUND_US_DECIMALS)
+            if per_op_ovl_us > 0.0
+            else 0.0
+        )
     hd = po_view.host_head_us - f_view.host_head_us
     bnd_mult = 1.0 if pp_totals is not None else float(lat_mult)
     ar_s = ar_extra_us * scale if pp_totals is not None else ar_extra_us
@@ -1313,7 +1340,7 @@ def _compute_gains_and_throughput(
     )
     mesh_ok = selection.hbm_fits and not selection.divisibility_reasons
     tp_lo, tp_hi, rec_upper_us = _compute_throughput_band(
-        inputs, fastest, hbm_fits=mesh_ok
+        inputs, fastest, hbm_fits=mesh_ok, pp_totals=pp_totals
     )
     return _GainSummary(
         base_po,
@@ -1321,6 +1348,7 @@ def _compute_gains_and_throughput(
         fact_diff_us,
         assumed_diff_us,
         per_op_ovl_us,
+        per_op_ovl_e2e_us,
         ar_extra_us,
         total_hops > 0 and coll_settled,
         coll_settled,
@@ -1680,24 +1708,9 @@ def _build_provenance_metrics(
 def _scope_sync_boundaries(
     estimate: ScopeEstimate,
     scope_context: ScopeContext,
-    workload: WorkloadSpec,
 ) -> int:
     """Return total boundary/tile sync events matching roofline upper fill/drain."""
-    dcp_ranks = effective_dcp(workload)
-    has_any_collectives = (
-        (scope_context.num_ar > 0 and scope_context.eff_tp > 1)
-        or scope_context.a2a_time > 0
-        or scope_context.pcp_ring_time > 0
-        or scope_context.pp_stage_time > 0
-        or scope_context.dcp_hops > 0
-        or (
-            scope_context.local_attn_layers > 0
-            and dcp_ranks > 1
-            and (dcp_ranks & (dcp_ranks - 1)) == 0
-            and workload.phase in DCP_ELIGIBLE_PHASES
-        )
-    )
-    if not has_any_collectives:
+    if not scope_context.collective_schedule.has_any_collectives:
         return 0
     if (
         estimate.scope in MULTI_LAYER_FUSED_SCOPES
@@ -1719,54 +1732,6 @@ def _scope_sync_boundaries(
         else 0
     )
     return max(0, estimate.ops_per_step - 1) + tiled_sync
-
-
-def _collective_hop_counts(
-    scope_context: ScopeContext,
-    workload: WorkloadSpec,
-) -> tuple[int, int]:
-    """Return `(total_hops, factor_hops)` for collective latency and factor."""
-    ar_total_hops = scope_context.num_ar * scope_context.ar_hops
-    ar_intra_hops = scope_context.num_ar * scope_context.ar_intra_hops
-    a2a_hops = (
-        A2A_COLLECTIVES_PER_LAYER * scope_context.local_moe_layers
-        if scope_context.local_moe_layers > 0 and scope_context.ep_dp > 1
-        else 0
-    )
-    a2a_factor_hops = a2a_hops if scope_context.eff_tp > 1 else 0
-    dcp_ranks = effective_dcp(workload)
-    if scope_context.has_dsa and (
-        scope_context.dcp_terms.post_hops > 0 or scope_context.dcp_terms.query_hops > 0
-    ):
-        dcp_total_hops = (
-            scope_context.dcp_terms.post_hops + scope_context.dcp_terms.query_hops
-        )
-        dcp_factor_hops = dcp_total_hops if scope_context.eff_tp > 1 else 0
-    elif (
-        scope_context.local_attn_layers > 0
-        and dcp_ranks > 1
-        and (dcp_ranks & (dcp_ranks - 1)) == 0
-        and workload.phase in DCP_ELIGIBLE_PHASES
-    ):
-        dcp_total_hops = (
-            scope_context.local_attn_layers
-            * DCP_COLLECTIVES_PER_ATTN_LAYER
-            * round(log2(dcp_ranks))
-        )
-        dcp_factor_hops = dcp_total_hops
-    else:
-        dcp_total_hops = 0
-        dcp_factor_hops = 0
-    pcp_total_hops = (
-        (scope_context.eff_pcp - 1) * scope_context.local_attn_layers
-        if scope_context.eff_pcp > 1 and scope_context.local_attn_layers > 0
-        else 0
-    )
-    pcp_factor_hops = pcp_total_hops if scope_context.eff_tp > 1 else 0
-    pp_hops = 1 if workload.pp > 1 else 0
-    total_hops = ar_total_hops + a2a_hops + dcp_total_hops + pcp_total_hops + pp_hops
-    factor_hops = ar_intra_hops + a2a_factor_hops + dcp_factor_hops + pcp_factor_hops
-    return total_hops, factor_hops
 
 
 def _build_scope_assumptions(
@@ -1805,7 +1770,8 @@ def _build_scope_assumptions(
                 launch_sens,
             )
         )
-    total_hops, factor_hops = _collective_hop_counts(scope_context, workload)
+    total_hops = scope_context.collective_schedule.total_hops
+    factor_hops = scope_context.collective_schedule.factor_hops
     unmeasured_hops = max(
         0,
         total_hops
@@ -1854,8 +1820,8 @@ def _build_scope_assumptions(
         )
     bs_factor = float(BOUNDARY_SYNC_HOP_FACTOR)
     sync_delta = abs(
-        _scope_sync_boundaries(compare_est, scope_context, workload)
-        - _scope_sync_boundaries(fastest, scope_context, workload)
+        _scope_sync_boundaries(compare_est, scope_context)
+        - _scope_sync_boundaries(fastest, scope_context)
     )
     entries.append(
         _make_assumption(
@@ -1962,7 +1928,9 @@ def _build_eta_and_context_assumptions(inputs: _EvalInputs) -> list[dict[str, ob
 
 
 def _build_gain_assumptions(
-    inputs: _EvalInputs, gains: _GainSummary
+    inputs: _EvalInputs,
+    gains: _GainSummary,
+    rec_scope: FusionScope = "per_op",
 ) -> list[dict[str, object]]:
     """Build unresolved ASSUMED inputs affecting step gain and host head."""
     workload, step_coverage_prior = (
@@ -1977,8 +1945,8 @@ def _build_gain_assumptions(
         else float(max(1, lat_mult))
     )
     entries: list[dict[str, object]] = []
-    if gains.per_op_overlap_us > 0.0:
-        ovl_e2e = round(gains.per_op_overlap_us * e2e_scale, ROUND_US_DECIMALS)
+    if gains.per_op_overlap_e2e_us > 0.0:
+        ovl_e2e = gains.per_op_overlap_e2e_us
         entries.append(
             _make_assumption(
                 "per_op_collective_overlap", ovl_e2e, [0.0, ovl_e2e], ovl_e2e
@@ -2014,6 +1982,31 @@ def _build_gain_assumptions(
         entries.append(
             _make_assumption("host_head_us", 0.0, [0.0, max(0.0, head_hi)], be_e2e)
         )
+    host_h2d_bytes = (
+        gains.pp_totals[rec_scope].e2e_host_h2d_bytes
+        if gains.pp_totals is not None and rec_scope in gains.pp_totals
+        else inputs.scope_context.host_h2d_bytes * float(max(1, lat_mult))
+    )
+    if host_h2d_bytes > 0.0:
+        c = inputs.chip_spec
+        nom_bps = c.pcie_h2d_bw_bytes_per_s
+        lo_bps, hi_bps = (
+            min(nom_bps, c.pcie_h2d_bw_bracket[0]),
+            max(nom_bps, c.pcie_h2d_bw_bracket[1]),
+        )
+        pcie_sens_us = round(
+            max(0.0, host_h2d_bytes / lo_bps - host_h2d_bytes / nom_bps)
+            * MICROSECONDS_PER_SECOND,
+            ROUND_US_DECIMALS,
+        )
+        entries.append(
+            _make_assumption(
+                "pcie_h2d_bw_bytes_per_s",
+                round(nom_bps / BYTES_PER_GB, 1),
+                [round(lo_bps / BYTES_PER_GB, 1), round(hi_bps / BYTES_PER_GB, 1)],
+                pcie_sens_us,
+            )
+        )
     return entries
 
 
@@ -2024,7 +2017,9 @@ def _build_assumptions(
 ) -> list[dict[str, object]]:
     """Build sorted ASSUMED input table across scope, gain, and support."""
     entries = _build_scope_assumptions(inputs, selection, gains)
-    entries.extend(_build_gain_assumptions(inputs, gains))
+    entries.extend(
+        _build_gain_assumptions(inputs, gains, rec_scope=selection.fastest.scope)
+    )
     entries.extend(_build_eta_and_context_assumptions(inputs))
     lat_mult, _ = _pp_e2e_factors(inputs.effective_workload)
     scope_e2e_mult = (
@@ -2057,8 +2052,8 @@ def _resolve_flags(inputs: _EvalInputs, selection: _ScopeSelection) -> tuple[str
         if selection.fastest.scope in MULTI_LAYER_FUSED_SCOPES and microbatched
         else 1
     )
-    whole_step_ok = any(
-        estimate.scope == "whole_step" and estimate.feasible
+    has_feasible_multi_layer_scope = any(
+        estimate.scope in MULTI_LAYER_FUSED_SCOPES and estimate.feasible
         for estimate in inputs.estimates
     )
     default_fit_mib = max(
@@ -2068,9 +2063,10 @@ def _resolve_flags(inputs: _EvalInputs, selection: _ScopeSelection) -> tuple[str
     effective_or_requested_mib = max(workload.vmem_budget_mib or 0.0, effective_fit_mib)
     candidates = (
         (selection.fastest.num_vmem_splits > summed_calls, "multi_call_unmodeled"),
-        (microbatched and whole_step_ok, "microbatch_rerun"),
+        (microbatched and has_feasible_multi_layer_scope, "microbatch_rerun"),
         (
-            whole_step_ok and exceeds_default_buckets(workload, rows_per_call),
+            has_feasible_multi_layer_scope
+            and exceeds_default_buckets(workload, rows_per_call),
             "above_default_buckets",
         ),
         (
@@ -2251,7 +2247,7 @@ def _apply_saturation_comparison(
     flags = outcome.flags
     rationale = outcome.rationale
     workload = inputs.effective_workload
-    preset = models.DEPLOYMENT_PRESETS.get(inputs.profile.name)
+    preset = models.get_deployment_preset(inputs.profile.name)
     if preset is None or preset.saturation is None or workload.phase != "decode":
         return outcome
     current_layout = ParallelLayout(
@@ -2263,6 +2259,7 @@ def _apply_saturation_comparison(
         pcp=effective_pcp(workload),
         layer_groups=workload.layer_groups,
         execution=workload.effective_execution,
+        host_table_hbm_overrides=workload.effective_host_table_hbm_overrides,
     )
     if current_layout.label() == preset.saturation.label():
         return outcome
@@ -2502,6 +2499,35 @@ def evaluate_scopes(
     )
 
 
+def _build_eval_inputs(
+    profile_obj: ModelProfile,
+    chip_spec: ChipSpec,
+    evaluated: EvaluatedScopes,
+    resolved_opts: ScopeEvalOptions,
+) -> _EvalInputs:
+    """Attach core legality and calibrated priors onto evaluated scopes."""
+    m = resolved_opts.measurements
+    cal = _build_calibrated_priors(evaluated, chip_spec, m, priors=resolved_opts.priors)
+    est = _attach_core_legality(
+        evaluated.estimates,
+        evaluated.scope_context,
+        profile_obj,
+        evaluated.eval_workload,
+        chip_spec,
+    )
+    return _EvalInputs(
+        profile_obj,
+        evaluated.effective_workload,
+        evaluated.eval_workload,
+        chip_spec,
+        evaluated.scope_context,
+        m,
+        cal,
+        est,
+        evaluated.raw_step_map,
+    )
+
+
 def _advise_single_with_totals(
     profile_obj: ModelProfile,
     workload: WorkloadSpec,
@@ -2512,35 +2538,11 @@ def _advise_single_with_totals(
     """Evaluate fusion scopes and assemble one report plus optional PP totals."""
     resolved_opts = options or ScopeEvalOptions()
     evaluated = evaluate_scopes_with_context(
-        profile_obj,
-        workload,
-        chip_spec,
-        options=resolved_opts,
+        profile_obj, workload, chip_spec, options=resolved_opts
     )
-    estimates_with_legality = _attach_core_legality(
-        evaluated.estimates,
-        evaluated.scope_context,
-        profile_obj,
-        evaluated.eval_workload,
-        chip_spec,
+    return _assemble_advisor_report_with_totals(
+        _build_eval_inputs(profile_obj, chip_spec, evaluated, resolved_opts)
     )
-    inputs = _EvalInputs(
-        profile=profile_obj,
-        effective_workload=evaluated.effective_workload,
-        eval_workload=evaluated.eval_workload,
-        chip_spec=chip_spec,
-        scope_context=evaluated.scope_context,
-        measurements_data=resolved_opts.measurements,
-        priors=_build_calibrated_priors(
-            evaluated,
-            chip_spec,
-            resolved_opts.measurements,
-            priors=resolved_opts.priors,
-        ),
-        estimates=estimates_with_legality,
-        raw_step_map=evaluated.raw_step_map,
-    )
-    return _assemble_advisor_report_with_totals(inputs)
 
 
 def _prefers_grouped_moe_tie(
@@ -2640,21 +2642,45 @@ def advise(
     return first
 
 
+def _build_host_table_summary(inputs: _EvalInputs) -> tuple[str, ...]:
+    """Summarize active host/HBM table residency and PCIe bandwidth bounds."""
+    if not inputs.profile.host_tables:
+        return ()
+    c = inputs.chip_spec
+    nom, (b0, b1) = c.pcie_h2d_bw_bytes_per_s, c.pcie_h2d_bw_bracket
+    lo_g, hi_g = (
+        round(min(nom, b0) / BYTES_PER_GB, 1),
+        round(max(nom, b1) / BYTES_PER_GB, 1),
+    )
+    return tuple(
+        f"{t.name}: residency=hbm, layers=[{','.join(map(str, t.layers))}], "
+        f"axis={t.shard_axis}, table={t.table_bytes_total / BYTES_PER_GB:.2f} GB"
+        if effective_host_table_hbm_resident(t, inputs.effective_workload)
+        else f"{t.name}: residency=cpu, layers=[{','.join(map(str, t.layers))}], "
+        f"h2d={t.h2d_bytes_per_token:.0f} B/tok, pcie_bw=[{lo_g}..{hi_g}] GB/s"
+        for t in inputs.profile.host_tables
+    )
+
+
+def _resolve_measured_per_op(
+    inputs: _EvalInputs, pp_totals: dict[FusionScope, PipelineScopeTotals] | None
+) -> tuple[_ResolvedPerOpBaseline, float | None]:
+    """Return resolved `per_op` baseline and measured step time (us) if active."""
+    base = _resolve_per_op_baseline(inputs, pp_totals=pp_totals)
+    measured = (
+        (base.raw_e2e_us if pp_totals is not None else base.raw_1stg_us)
+        if base.tag == "MEASURED"
+        else None
+    )
+    return base, measured
+
+
 def _assemble_advisor_report_with_totals(
     inputs: _EvalInputs,
 ) -> tuple[AdvisorReport, dict[FusionScope, PipelineScopeTotals] | None]:
     """Assemble final `AdvisorReport` plus optional PP totals from scope bounds."""
     pp_totals = _resolve_pp_totals(inputs)
-    per_op_baseline = _resolve_per_op_baseline(inputs, pp_totals=pp_totals)
-    measured_per_op_us = (
-        (
-            per_op_baseline.raw_e2e_us
-            if pp_totals is not None
-            else per_op_baseline.raw_1stg_us
-        )
-        if per_op_baseline.tag == "MEASURED"
-        else None
-    )
+    per_op_baseline, measured_per_op_us = _resolve_measured_per_op(inputs, pp_totals)
     selection = _select_scopes(
         inputs,
         measured_per_op_us=measured_per_op_us,
@@ -2770,6 +2796,11 @@ def _assemble_advisor_report_with_totals(
         core_ready_scope=bundle.core_ready_scope,
         step_floor_kind=step_floor_kind,
         microbatches=inputs.effective_workload.microbatches,
+        execution=inputs.effective_workload.effective_execution,
+        host_table_hbm_overrides=(
+            inputs.effective_workload.effective_host_table_hbm_overrides
+        ),
+        host_table_summary=_build_host_table_summary(inputs),
         measurements_source=format_measurements_source(inputs.measurements_data),
         eval_moe_mode=eval_moe_mode,
         pp=inputs.effective_workload.pp,
@@ -2932,20 +2963,31 @@ def _format_partition_runs(groups: tuple[int, ...]) -> str:
     )
 
 
-def _default_listed_layer_groups(
-    model_name: str, workload: WorkloadSpec
-) -> tuple[int, ...]:
-    """Return preset `layer_groups` matching the model and workload role."""
+def preset_layer_groups(model_name: str, workload: WorkloadSpec) -> tuple[int, ...]:
+    """Return explicit `workload.layer_groups` or matching preset layer partition."""
     if workload.layer_groups:
         return workload.layer_groups
-    preset = models.DEPLOYMENT_PRESETS.get(model_name.lower())
+    preset = models.get_deployment_preset(model_name)
     if preset is None:
         return ()
-    if workload.phase == "prefill":
-        return preset.prefill.layer_groups
-    if workload.dp > 1 and preset.saturation is not None:
-        return preset.saturation.layer_groups
-    return preset.decode.layer_groups
+    return models.preset_layout_for(
+        preset, phase=workload.phase, dp=workload.dp
+    ).layer_groups
+
+
+def _pp_equal_group_candidates(
+    num_layers: int,
+    pp: int,
+    group_counts: tuple[int, ...] = DEFAULT_SEARCH_POLICY.equal_split_group_counts,
+) -> list[tuple[str, tuple[int, ...]]]:
+    """Generate stage-respecting equal layer-group partitions for `pp` stages."""
+    sizes = equal_layer_partition(num_layers, max(1, pp))
+    out: list[tuple[str, tuple[int, ...]]] = []
+    for k in group_counts:
+        if all(sz >= k for sz in sizes):
+            gs = tuple(g for sz in sizes for g in equal_layer_partition(sz, k))
+            out.append((f"{len(gs)} {'group' if len(gs) == 1 else 'groups'}", gs))
+    return out
 
 
 def _candidate_layer_partitions(
@@ -2954,24 +2996,18 @@ def _candidate_layer_partitions(
     workload: WorkloadSpec,
     *,
     policy: SearchPolicy = DEFAULT_SEARCH_POLICY,
+    break_layers: tuple[int, ...] = (),
 ) -> tuple[tuple[int, ...], list[tuple[str, tuple[int, ...], bool]]]:
     """Return `(listed_groups, [(label, groups, is_listed), ...])` for `num_layers`."""
-    listed_groups = _default_listed_layer_groups(model_name, workload)
-    group_counts = policy.equal_split_group_counts
-    candidate_counts = [
-        *group_counts,
-        *((workload.pp * k for k in group_counts) if workload.pp > 1 else ()),
-    ]
-    raw: list[tuple[str, tuple[int, ...]]] = []
-    for c in dict.fromkeys(candidate_counts):
-        if c <= num_layers:
-            b, rem = divmod(num_layers, c)
-            raw.append(
-                (
-                    f"{c} {'group' if c == 1 else 'groups'}",
-                    tuple(b + (i < rem) for i in range(c)),
-                )
-            )
+    listed_groups = preset_layer_groups(model_name, workload)
+    raw = _pp_equal_group_candidates(
+        num_layers, workload.pp, policy.equal_split_group_counts
+    )
+    all_cuts = tuple(
+        sorted({*stage_layer_cuts(num_layers, workload.pp), *break_layers})
+    )
+    if break_groups := fusion_break_layer_groups(num_layers, all_cuts):
+        raw.append((f"fusion-break {len(break_groups)} groups", break_groups))
     if sum(listed_groups) == num_layers:
         raw.append((f"listed {len(listed_groups)} groups", listed_groups))
     raw.append(("1 per layer", (1,) * num_layers))
@@ -3004,9 +3040,7 @@ def _scale_pp_lg_est(
     eval_res: EvaluatedScopes,
     chip_spec: ChipSpec,
     scope: FusionScope,
-    measurements_data: MeasurementsData | None,
-    *,
-    priors: CostModelPriors = DEFAULT_COST_MODEL_PRIORS,
+    opts: ScopeEvalOptions,
 ) -> ScopeEstimate:
     """Return `scope` estimate scaled to StagePlan E2E latency when `pp > 1`."""
     est = next(e for e in eval_res.estimates if e.scope == scope)
@@ -3017,8 +3051,8 @@ def _scale_pp_lg_est(
         eval_res.eval_workload,
         chip_spec,
         eval_res.estimates,
-        (eval_res.scope_context.launch_gap_upper_us, measurements_data),
-        priors=priors,
+        (eval_res.scope_context.launch_gap_upper_us, opts.measurements),
+        priors=opts.priors,
     )[scope]
     return replace(
         est,
@@ -3032,10 +3066,8 @@ def _evaluate_layer_group_partition(
     model_profile: ModelProfile,
     chip_spec: ChipSpec,
     effective_workload: WorkloadSpec,
-    measurements_data: MeasurementsData | None,
+    opts: ScopeEvalOptions,
     part_cfg: tuple[tuple[int, ...], bool, bool],
-    *,
-    priors: CostModelPriors = DEFAULT_COST_MODEL_PRIORS,
 ) -> tuple[ScopeEstimate, bool, MoEMode]:
     """Evaluate one layer partition across admissible MoE modes and break exact ties."""
     groups, mesh_valid, search_modes = part_cfg
@@ -3044,17 +3076,17 @@ def _evaluate_layer_group_partition(
     ep_dp_ranks = max(1, ep_ranks // gcd(ep_ranks, eff_tp_ranks))
     max_ici_cores = max_ici_slice_cores(chip_spec)
     has_moe = model_profile.num_moe_layers > 0 and model_profile.num_experts > 0
-    if not search_modes:
-        modes_to_try: tuple[MoEMode, ...] = (effective_workload.moe_mode,)
-    elif can_group_moe_in_scope(
-        "layer_group", eff_tp_ranks, ep_dp_ranks, max_ici_cores
-    ):
-        modes_to_try = SEARCHED_MOE_MODES
-    else:
-        modes_to_try = ("masked_on_chip",)
+    modes_to_try: tuple[MoEMode, ...] = (
+        (effective_workload.moe_mode,)
+        if not search_modes
+        else SEARCHED_MOE_MODES
+        if can_group_moe_in_scope(
+            "layer_group", eff_tp_ranks, ep_dp_ranks, max_ici_cores
+        )
+        else ("masked_on_chip",)
+    )
     best_choice: tuple[ScopeEstimate, bool, MoEMode] | None = None
     best_rank: tuple[int, float, float] | None = None
-    opts = ScopeEvalOptions(measurements=measurements_data, priors=priors)
     for idx, cand_mode in enumerate(modes_to_try):
         cand_wl = replace(
             effective_workload,
@@ -3066,12 +3098,7 @@ def _evaluate_layer_group_partition(
             model_profile, cand_wl, chip_spec, options=opts
         )
         lg_est = _scale_pp_lg_est(
-            model_profile,
-            cand_eval,
-            chip_spec,
-            "layer_group",
-            measurements_data,
-            priors=priors,
+            model_profile, cand_eval, chip_spec, "layer_group", opts
         )
         cand_mode_out: MoEMode = (
             effective_moe_mode_for_scope(
@@ -3113,6 +3140,27 @@ def _evaluate_layer_group_partition(
     return best_choice
 
 
+def _layer_group_note(
+    best: LayerGroupCandidate | None, po: ScopeEstimate, meas_us: float | None
+) -> str:
+    """Return pricing note, or explain which `per_op` gate rejected `best`."""
+    if best is None:
+        return LAYER_GROUP_PRICING_NOTE
+    checks = (
+        (best.step_bound_us, po.step_bound_us, "per_op", ""),
+        (best.step_achievable_us, po.step_achievable_us, "modeled per_op", "estimate "),
+        (best.step_achievable_us, meas_us, "measured per_op", "estimate "),
+    )
+    for val, ref, lbl, pfx in checks:
+        if ref is not None and val > ref:
+            return (
+                f"{LAYER_GROUP_PRICING_NOTE} Best feasible partition "
+                f"{pfx}({val:.1f} us) is slower than {lbl} ({ref:.1f} us); "
+                "fall back to per_op."
+            )
+    return LAYER_GROUP_PRICING_NOTE
+
+
 def search_layer_groups(
     profile: ModelProfile | str | Mapping[str, object],
     workload: WorkloadSpec,
@@ -3148,25 +3196,27 @@ def search_layer_groups(
     mesh_valid = not mesh_divisibility_reasons(
         model_profile, effective_workload, chip_spec
     )
+    break_layers = active_fusion_break_layers(model_profile, effective_workload)
     listed_groups, partitions = _candidate_layer_partitions(
         model_profile.name,
         model_profile.num_layers,
         effective_workload,
         policy=policy,
+        break_layers=break_layers,
     )
+    base_opts = ScopeEvalOptions(measurements=measurements_data, priors=priors)
     base_eval = evaluate_scopes_with_context(
         model_profile,
         replace(effective_workload, layer_groups=(), objective="step"),
         chip_spec,
-        options=ScopeEvalOptions(measurements=measurements_data, priors=priors),
+        options=base_opts,
+    )
+    base_inputs = _build_eval_inputs(model_profile, chip_spec, base_eval, base_opts)
+    _, measured_per_op_us = _resolve_measured_per_op(
+        base_inputs, _resolve_pp_totals(base_inputs)
     )
     per_op_estimate = _scale_pp_lg_est(
-        model_profile,
-        base_eval,
-        chip_spec,
-        "per_op",
-        measurements_data,
-        priors=priors,
+        model_profile, base_eval, chip_spec, "per_op", base_opts
     )
     layout_label = format_effective_layout_label(effective_workload)
     search_modes = (
@@ -3177,58 +3227,59 @@ def search_layer_groups(
     )
     candidates: list[LayerGroupCandidate] = []
     for label, groups, is_listed in partitions:
-        (
-            layer_group_estimate,
-            cand_feasible,
-            cand_moe_mode,
-        ) = _evaluate_layer_group_partition(
+        lg_est, cand_ok, cand_moe = _evaluate_layer_group_partition(
             model_profile,
             chip_spec,
             effective_workload,
-            measurements_data,
+            base_opts,
             (groups, mesh_valid, search_modes),
-            priors=priors,
         )
         candidates.append(
             LayerGroupCandidate(
-                label=label,
-                layer_groups=groups,
-                num_groups=len(groups),
-                feasible=cand_feasible,
-                max_vmem_tokens=layer_group_estimate.max_vmem_tokens,
-                num_vmem_splits=layer_group_estimate.num_vmem_splits,
-                step_bound_us=layer_group_estimate.step_bound_us,
-                step_achievable_us=layer_group_estimate.step_achievable_us,
-                step_upper_us=layer_group_estimate.step_upper_us,
-                is_listed=is_listed,
-                moe_mode=cand_moe_mode,
+                label,
+                groups,
+                len(groups),
+                cand_ok,
+                lg_est.max_vmem_tokens,
+                lg_est.num_vmem_splits,
+                lg_est.step_bound_us,
+                lg_est.step_achievable_us,
+                lg_est.step_upper_us,
+                is_listed,
+                cand_moe,
             )
         )
     ordered = tuple(
         sorted(
             candidates,
-            key=lambda item: (
-                item.num_groups,
-                item.step_bound_us,
-                0 if item.is_listed else 1,
-                item.label,
-            ),
+            key=lambda c: (c.num_groups, c.step_bound_us, not c.is_listed, c.label),
         )
     )
     feasible = [item for item in ordered if item.feasible]
     best = (
         min(
             feasible,
-            key=lambda item: (
-                item.step_bound_us,
-                item.num_groups,
-                0 if item.is_listed else 1,
-                item.label,
+            key=lambda c: (
+                not (
+                    c.step_bound_us <= per_op_estimate.step_bound_us
+                    and c.step_achievable_us <= per_op_estimate.step_achievable_us
+                    and (
+                        measured_per_op_us is None
+                        or c.step_achievable_us <= measured_per_op_us
+                    )
+                ),
+                c.step_bound_us,
+                c.step_achievable_us,
+                c.num_groups,
+                not c.is_listed,
+                c.label,
             ),
         )
         if feasible
         else None
     )
+    note = _layer_group_note(best, per_op_estimate, measured_per_op_us)
+    beats_per_op = best is not None and note == LAYER_GROUP_PRICING_NOTE
     listed_match = next((item for item in ordered if item.is_listed), None)
     listed_bound = (
         listed_match.step_bound_us
@@ -3260,6 +3311,7 @@ def search_layer_groups(
         if best is not None and listed_bound is not None
         else None,
         candidates=ordered,
-        note=LAYER_GROUP_PRICING_NOTE,
+        note=note,
+        beats_per_op=beats_per_op,
         measurements_source=format_measurements_source(measurements_data),
     )

@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 from dataclasses import asdict, dataclass, fields, replace
 from functools import lru_cache
+from itertools import accumulate
 from math import ceil, gcd
 from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple
@@ -26,6 +27,7 @@ from vllm_torchtpu.megakernel.core import errors
 
 from .chips import ChipSpec, resolve_chip_spec
 from .constants import (
+    A2A_COLLECTIVES_PER_LAYER,
     AR_BYTE_MATCH_MAX_RATIO,
     AR_BYTE_MATCH_MIN_RATIO,
     ATTN_TILE_TOKENS,
@@ -37,6 +39,9 @@ from .constants import (
     DCP_COLLECTIVES_PER_ATTN_LAYER,
     DCP_ELIGIBLE_PHASES,
     DCP_LSE_MERGE_VEC_OPS,
+    DEFAULT_CHIP,
+    DEFAULT_PCIE_H2D_BW_BRACKET,
+    DEFAULT_PCIE_H2D_BW_BYTES_PER_S,
     DENSE_FFN_TILE_CAP,
     DSA_OUTPUT_RESCALE_VEC_OPS,
     DSA_SOFTMAX_VEC_OPS,
@@ -108,14 +113,18 @@ from .specs import (
 )
 from .vmem import (
     ScopeVmemBudget,
+    active_fusion_break_layers,
+    active_layer_groups,
     ced_decoder_rows_for_layer,
     ced_has_potential_row_reduction,
     compute_all_reduce_transfer_cost,
     compute_per_token_vmem_bytes,
     dsa_query_gather_dim,
     effective_dcp,
+    effective_host_table_hbm_resident,
     effective_moe_mode_for_scope,
     effective_residual_streams,
+    equal_layer_partition,
     fit_vmem_budget_bytes,
     local_sparse_index_heads,
     local_sparse_index_scoring_heads,
@@ -132,6 +141,62 @@ if TYPE_CHECKING:
 
     from .constants import SparseCacheReplication
     from .specs import CollectiveCall, SparseAttnSpec, SparseCacheOwner
+
+
+HOST_TABLE_SHARD_DIVISORS: Mapping[str, Callable[[int, int, int], int]] = (
+    MappingProxyType(
+        {
+            "tp": lambda tp, _dp, _host: tp,
+            "dp_local": lambda tp, dp, host: max(1, min(dp, max(1, host // tp))),
+            "tp_dp_local": lambda tp, dp, host: max(1, min(tp * dp, host)),
+        }
+    )
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _BandSpec:
+    """Declarative band properties replacing repeated band-name conditionals."""
+
+    coll_kind: str
+    is_strict: bool = False
+    apply_eff: bool = False
+    is_upper: bool = False
+    subtract_ar_strict: bool = False
+    include_host_head: bool = True
+
+
+BAND_SPECS: Mapping[str, _BandSpec] = MappingProxyType(
+    {
+        "strict": _BandSpec(
+            "floor", is_strict=True, subtract_ar_strict=True, include_host_head=False
+        ),
+        "floor": _BandSpec("floor"),
+        "upper": _BandSpec("upper", is_upper=True),
+        "achievable": _BandSpec("ach", apply_eff=True),
+        "ach_upper": _BandSpec("ach", apply_eff=True, is_upper=True),
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _CollectiveSchedule:
+    """Single-source collective flags and hop counts shared by pricing & verdict."""
+
+    has_any_collectives: bool
+    has_dcp_collectives: bool
+    non_dsa_dcp_gather: bool
+    total_hops: int
+    factor_hops: int
+
+
+@dataclass(frozen=True, slots=True)
+class _StageEvalTarget:
+    """Bundled pipeline stage slice, handoff toggle, and stage plan."""
+
+    stage_slice: StageSlice | None = None
+    include_pp_handoff: bool | None = None
+    stage_plan: StagePlan | None = None
 
 
 @dataclass(frozen=True)
@@ -166,6 +231,7 @@ class _TimingPointResult:
     vec_s: float
     dsa_hbm_s: float
     dsa_dcp_gather_s: float = 0.0
+    pcie_h2d_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -187,6 +253,7 @@ class _RawStepMetrics:
     step_achievable_upper_us: float
     step_weight_strict_bytes: float
     step_floor_strict_us: float
+    pcie_h2d_us: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -235,6 +302,7 @@ class StagePlan:
     pp: int
     stages: tuple[StageSlice, ...]
     slowest_stage: StageSlice
+    peak_hbm_bytes: float | None = None
 
 
 def _stage_slice_owners(
@@ -261,28 +329,79 @@ def _stage_csa_owner_work(stage: StageSlice) -> float:
     )
 
 
-def _stage_slowest_key(
-    stage: StageSlice, profile: ModelProfile, workload: WorkloadSpec
-) -> tuple[object, ...]:
-    """Rank PP stage bottleneck precedence across CED and non-uniform CSA splits."""
+def _microbatch_split_requests(
+    batch_local: int, active_tokens: int, row_cap: int
+) -> tuple[int, int, int] | None:
+    """Return `(per_call, full_calls, rest_reqs)` when request splitting applies."""
+    if row_cap <= 0 or active_tokens <= row_cap or batch_local <= 0:
+        return None
+    tokens_per_req = max(1, active_tokens // batch_local)
+    per_call = row_cap // tokens_per_req
+    if not (0 < per_call < batch_local):
+        return None
+    full_calls, rest_reqs = divmod(batch_local, per_call)
+    return per_call, full_calls, rest_reqs
+
+
+def _stage_per_op_io_rank(
+    target: _StageEvalTarget,
+    profile: ModelProfile,
+    workload: WorkloadSpec,
+    chip_spec: ChipSpec,
+    priors: CostModelPriors = DEFAULT_COST_MODEL_PRIORS,
+) -> tuple[float, float, float]:
+    """Return `(floor_step_us, max_io_s, hbm_used)` for per-stage PP ranking."""
+
+    def _eval(wl: WorkloadSpec) -> tuple[ScopeContext, tuple[float, float, float]]:
+        """Build context and `(floor_step_us, max_io_s, hbm_used)` for `wl`."""
+        ctx = _ScopeContextBuilder(profile, wl, chip_spec, target, priors=priors).build(
+            "", None
+        )
+        return ctx, _ScopePricer("per_op", ctx, profile, wl).floor_io_rank()
+
+    c, full_rank = _eval(workload)
     if (
-        workload.effective_execution == "ced"
-        and workload.phase in ("prefill", "mixed")
-        and ced_has_potential_row_reduction(profile)
+        workload.max_rows_per_call <= 0
+        or (
+            split := _microbatch_split_requests(
+                c.batch_local, c.active_tokens, c.single_call_rows
+            )
+        )
+        is None
     ):
-        return (stage.num_layers, stage.ced_encoder_layers, -stage.stage_index)
-    sp = profile.sparse_attn
-    if sp is not None and (
-        (sp.kind == "csa" and bool(sp.kv_owners or sp.index_owners))
-        or (sp.has_separate_window and bool(sp.window_layers))
-    ):
+        return full_rank
+    per_call, full_calls, rest_reqs = split
+    unsplit = replace(workload, max_rows_per_call=0, host_head_fused_us=0.0)
+    r_full = _eval(replace(unsplit, batch=per_call * workload.dp))[1]
+    r_rest = (
+        _eval(replace(unsplit, batch=rest_reqs * workload.dp))[1]
+        if rest_reqs > 0
+        else (0.0, 0.0, 0.0)
+    )
+    return (
+        full_calls * r_full[0] + r_rest[0],
+        full_calls * r_full[1] + r_rest[1],
+        full_rank[2],
+    )
+
+
+def _stage_slowest_key(
+    stage: StageSlice,
+    io_rank: tuple[float, float, float] | None = None,
+) -> tuple[object, ...]:
+    """Rank PP stage bottleneck precedence from floor step time or layer count."""
+    if io_rank is not None:
+        floor_step_us, max_io_s, _hbm_used = io_rank
         return (
+            round(floor_step_us, 6),
+            round(max_io_s, 12),
             stage.num_layers,
+            stage.ced_encoder_layers,
             _stage_csa_owner_work(stage),
             len(stage.window_layers),
             -stage.stage_index,
         )
-    return (stage.num_layers, -stage.stage_index)
+    return (stage.num_layers, len(stage.window_layers), -stage.stage_index)
 
 
 def _build_stage_slice(
@@ -337,15 +456,19 @@ def _split_residual(rem: int, room: list[int]) -> list[int]:
     return out
 
 
-def build_stage_plan(profile: ModelProfile, workload: WorkloadSpec) -> StagePlan:
+def build_stage_plan(
+    profile: ModelProfile,
+    workload: WorkloadSpec,
+    chip_spec: ChipSpec | None = None,
+    *,
+    priors: CostModelPriors = DEFAULT_COST_MODEL_PRIORS,
+) -> StagePlan:
     """Partition layers across `pp` stages and identify the bottleneck stage."""
     pp, total = max(1, workload.pp), profile.num_layers
     idx_tot = profile.num_indexer_layers if has_dsa_profile(profile) else 0
-    base, rem = divmod(total, pp)
-    caps = [base + (1 if s < rem else 0) for s in range(pp)]
+    caps = list(equal_layer_partition(total, pp))
     n0, rest = caps[0], caps[1:]
     s0_a = min(n0, ceil(profile.num_attention_layers * n0 / total))
-    s0_m = min(n0, ceil(profile.num_moe_layers * n0 / total))
     s0_l = min(n0 - s0_a, ceil(profile.num_linear_layers * n0 / total))
     s0_x = min(s0_a, ceil(idx_tot * n0 / total))
     a_r = _split_residual(profile.num_attention_layers - s0_a, rest)
@@ -353,20 +476,74 @@ def build_stage_plan(profile: ModelProfile, workload: WorkloadSpec) -> StagePlan
         profile.num_linear_layers - s0_l,
         [c - a for c, a in zip(rest, a_r, strict=True)],
     )
-    m_r = _split_residual(profile.num_moe_layers - s0_m, rest)
     x_r = _split_residual(idx_tot - s0_x, a_r)
-    attns, lins, moes, idxs = [s0_a, *a_r], [s0_l, *l_r], [s0_m, *m_r], [s0_x, *x_r]
-    cur, stages = 0, []
-    for i, n in enumerate(caps):
-        stages.append(
-            _build_stage_slice(
-                i, cur, n, (attns[i], lins[i], moes[i], idxs[i]), profile
-            )
+    if "dense_prefix_moe" in profile.layer_families and profile.num_moe_layers < total:
+        dense_n = total - profile.num_moe_layers
+        moes = [
+            n - max(0, min(end, dense_n) - (end - n))
+            for n, end in zip(caps, accumulate(caps), strict=True)
+        ]
+    else:
+        s0_m = min(n0, ceil(profile.num_moe_layers * n0 / total))
+        moes = [s0_m, *_split_residual(profile.num_moe_layers - s0_m, rest)]
+    attns, lins, idxs = [s0_a, *a_r], [s0_l, *l_r], [s0_x, *x_r]
+    st_tuple = tuple(
+        _build_stage_slice(
+            i, end - n, n, (attns[i], lins[i], moes[i], idxs[i]), profile
         )
-        cur += n
-    st_tuple = tuple(stages)
-    slowest = max(st_tuple, key=lambda s: _stage_slowest_key(s, profile, workload))
-    return StagePlan(pp=pp, stages=st_tuple, slowest_stage=slowest)
+        for i, (n, end) in enumerate(zip(caps, accumulate(caps), strict=True))
+    )
+    sa, hc = profile.sparse_attn, profile.hyper_connection
+    has_owners = sa is not None and bool(sa.kv_owners or sa.index_owners)
+    hetero = (
+        len(
+            {
+                (
+                    s.num_layers,
+                    s.attn_layers,
+                    s.linear_layers,
+                    s.moe_layers,
+                    s.indexer_layers,
+                    s.window_layers,
+                )
+                for s in st_tuple
+            }
+        )
+        > 1
+    )
+    need_io = pp > 1 and (
+        hetero
+        or bool(profile.host_tables)
+        or profile.ced_boundary > 0
+        or has_owners
+        or (hc is not None and hc.has_final_mixer)
+    )
+    peak_hbm_bytes: float | None = None
+    if need_io:
+        chip, raw_plan = (
+            chip_spec or resolve_chip_spec(DEFAULT_CHIP),
+            StagePlan(pp, st_tuple, st_tuple[0]),
+        )
+        ranks = [
+            (
+                s,
+                _stage_per_op_io_rank(
+                    _StageEvalTarget(s, s.stage_index < pp - 1, raw_plan),
+                    profile,
+                    workload,
+                    chip,
+                    priors,
+                ),
+            )
+            for s in st_tuple
+        ]
+        slowest = max(ranks, key=lambda item: _stage_slowest_key(item[0], item[1]))[0]
+        peak_hbm_bytes = max(r[2] for _, r in ranks)
+    else:
+        slowest = max(st_tuple, key=_stage_slowest_key)
+    return StagePlan(
+        pp=pp, stages=st_tuple, slowest_stage=slowest, peak_hbm_bytes=peak_hbm_bytes
+    )
 
 
 def stage_layer_groups(
@@ -406,7 +583,7 @@ class _LayerParamParts:
 
 @dataclass(frozen=True, slots=True)
 class _WeightParamTotals:
-    """Static parameter counts and weight byte totals for one scope context."""
+    """Static parameter counts, weight bytes, and host-table totals for one context."""
 
     base_dense_params: float
     w_static: float
@@ -415,6 +592,9 @@ class _WeightParamTotals:
     hc_matmul_flops: float
     hc_sinkhorn_vector_ops: float
     layer_dense_weight_bytes: int
+    host_table_cost: _OpCost
+    local_table_proj_params: int
+    host_table_ar_calls: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -493,6 +673,7 @@ class _VmemAndFusionLayout:
     single_call_rows: int
     per_token_fused_bytes: int
     row_floor: int
+    has_fusion_break: bool
     per_token_fused_bytes_masked: int = 0
     per_token_fused_bytes_grouped: int = 0
 
@@ -507,6 +688,7 @@ class ScopeContext:
     sparse: _SparseAttnTerms
     dcp_terms: _DsaDcpTerms
     vmem_layout: _VmemAndFusionLayout
+    collective_schedule: _CollectiveSchedule
     first_slot_bytes: float
     layers_local: int
     local_moe_layers: int
@@ -557,11 +739,26 @@ class ScopeContext:
     stage_slice: StageSlice | None = None
     include_pp_handoff: bool = True
     priors: CostModelPriors = DEFAULT_COST_MODEL_PRIORS
+    pcie_bw_nominal: float = DEFAULT_PCIE_H2D_BW_BYTES_PER_S
+    pcie_bw_upper_lo: float = DEFAULT_PCIE_H2D_BW_BRACKET[0]
+    host_table_ar_hops: int = 0
+    host_table_ar_transfer_s: float = 0.0
+    host_table_ar_strict_s: float = 0.0
 
     @property
     def base_dense_params(self) -> float:
         """Static local dense parameter count."""
         return self.weights.base_dense_params
+
+    @property
+    def has_fusion_break(self) -> bool:
+        """Whether an active host-table or CED fusion break splits this step."""
+        return self.vmem_layout.has_fusion_break
+
+    @property
+    def host_h2d_bytes(self) -> float:
+        """Per-step PCIe H2D lookup traffic in bytes."""
+        return self.weights.host_table_cost.h2d_bytes
 
     @property
     def w_static(self) -> float:
@@ -581,7 +778,10 @@ class ScopeContext:
     @property
     def kv_cache_read_bytes(self) -> float:
         """KV cache bytes read per step."""
-        return self.kv_state.kv_cache_read_bytes
+        return (
+            self.kv_state.kv_cache_read_bytes
+            + self.weights.host_table_cost.read_strict_bytes
+        )
 
     @property
     def recurrent_state_rw_bytes(self) -> float:
@@ -1649,7 +1849,7 @@ def compute_disagg_wire_payload_bytes(
     kv_wire = sparse_wire if replaces_dense else (kv_wire + sparse_wire)
     state_wire = profile.num_linear_layers * recurrent_state_bytes_per_layer_req(
         profile, profile.linear_value_heads, profile.linear_key_heads, state_bytes
-    )
+    ) + sum(table.state_bytes_per_request for table in profile.host_tables)
     return kv_wire, state_wire
 
 
@@ -1660,7 +1860,7 @@ def compute_dcn_transfer_ms(total_bytes: float, bw_gbps: float) -> float:
 
 @dataclass(frozen=True, slots=True)
 class _OpCost:
-    """Additive cache-traffic, FLOP, and vector-op accumulator across owners."""
+    """Additive cache-traffic, H2D/ICI comm, FLOP, and vector-op accumulator."""
 
     resident_bytes: float = 0.0
     read_strict_bytes: float = 0.0
@@ -1669,6 +1869,8 @@ class _OpCost:
     vec_ops_pre_dsa_extra: float = 0.0
     vec_ops_dsa: float = 0.0
     vec_ops_indexer_radix: float = 0.0
+    h2d_bytes: float = 0.0
+    comm_bytes: float = 0.0
 
     def __add__(self, other: _OpCost) -> _OpCost:
         """Sum two `_OpCost` contributions componentwise."""
@@ -1680,6 +1882,8 @@ class _OpCost:
             self.vec_ops_pre_dsa_extra + other.vec_ops_pre_dsa_extra,
             self.vec_ops_dsa + other.vec_ops_dsa,
             self.vec_ops_indexer_radix + other.vec_ops_indexer_radix,
+            self.h2d_bytes + other.h2d_bytes,
+            self.comm_bytes + other.comm_bytes,
         )
 
 
@@ -1696,6 +1900,24 @@ class _CedScaleFactors:
     hc_final: float = 1.0
 
 
+def _host_table_stage_fractions(
+    layers: tuple[int, ...],
+    stage_slice: StageSlice,
+    pp_stages: int,
+    ced_scale: float,
+    layer_ced_scale_fn: Callable[[int], float],
+) -> tuple[float, float, int]:
+    """Return `(stage_frac, stage_ced_frac, stage_layer_count)` for one table."""
+    if not layers:
+        f = 1.0 / float(max(1, pp_stages))
+        return f, f * ced_scale, 1
+    in_st = [i for i in layers if stage_slice.start_layer <= i < stage_slice.end_layer]
+    if not in_st:
+        return 0.0, 0.0, 0
+    n = float(len(layers))
+    return len(in_st) / n, sum(layer_ced_scale_fn(i) for i in in_st) / n, len(in_st)
+
+
 class _ScopeContextBuilder:
     """Assembles per-core weights, FLOPs, VMEM scratches, and collectives."""
 
@@ -1704,14 +1926,14 @@ class _ScopeContextBuilder:
         profile: ModelProfile,
         workload: WorkloadSpec,
         chip_spec: ChipSpec,
-        stage_slice: StageSlice | None = None,
+        stage_target: _StageEvalTarget | None = None,
         *,
-        include_pp_handoff: bool = True,
         priors: CostModelPriors = DEFAULT_COST_MODEL_PRIORS,
     ) -> None:
         """Initialize workload geometry, sharding counts, and layer parts."""
         self.profile, self.workload, self.chip_spec = profile, workload, chip_spec
         self.priors = priors
+        resolved = _StageEvalTarget() if stage_target is None else stage_target
         mesh = resolve_effective_mesh(workload, chip_spec)
         self.eff_tp, self.kv_split, self.eff_pcp, self.eff_dcp, self.max_ici_cores = (
             mesh.eff_tp,
@@ -1721,9 +1943,16 @@ class _ScopeContextBuilder:
             mesh.max_ici_cores,
         )
         self.kv_seq_split = max(1, self.kv_split, self.eff_pcp)
-        self.include_pp_handoff = include_pp_handoff
-        self.stage_plan = build_stage_plan(profile, workload)
-        st = self.active_stage = stage_slice or self.stage_plan.slowest_stage
+        self.stage_slice_explicit = resolved.stage_slice is not None
+        self.stage_plan = resolved.stage_plan or build_stage_plan(
+            profile, workload, chip_spec, priors=priors
+        )
+        st = self.active_stage = resolved.stage_slice or self.stage_plan.slowest_stage
+        self.include_pp_handoff = (
+            st.stage_index < self.stage_plan.pp - 1
+            if resolved.include_pp_handoff is None
+            else resolved.include_pp_handoff
+        )
         self.uncached_isl = max(
             1, round(workload.isl * (1.0 - workload.prefix_hit_rate))
         )
@@ -2409,6 +2638,15 @@ class _ScopeContextBuilder:
             prof, wl, moe_mode_override="grouped_on_chip"
         )["total_per_token_bytes"]
         pt_fused = pt_g if wl.moe_mode in GROUPED_MOE_MODES else pt_m
+        breaks = active_fusion_break_layers(prof, wl)
+        effective_layer_groups, is_explicit_or_break = active_layer_groups(
+            prof, wl, breaks
+        )
+        num_layer_groups = (
+            len(stage_layer_groups(effective_layer_groups, self.active_stage))
+            if is_explicit_or_break
+            else 0
+        )
         layout = _VmemAndFusionLayout(
             vmem_budget,
             min(bufs * d_bank, bufs * layer_dense_weight_bytes),
@@ -2417,10 +2655,11 @@ class _ScopeContextBuilder:
             gdn_scr,
             ffn_scr,
             num_seg,
-            len(stage_layer_groups(wl.layer_groups, self.active_stage)),
+            num_layer_groups,
             (row_lim // tok_req) * tok_req,
             pt_fused,
             chip.matmul_row_tile(eff_exp_dt),
+            bool(breaks),
             pt_m,
             pt_g,
         )
@@ -2492,6 +2731,49 @@ class _ScopeContextBuilder:
             self.ced_scale, moe_s, non_moe_s, idx_u, idx_o, self.ced_scale, hc_fin
         )
 
+    def _compute_host_table_context_terms(self) -> tuple[_OpCost, int, int]:
+        """Compute host-table `_OpCost`, local proj params, and TP AR call count."""
+        prof, wl = self.profile, self.workload
+        if not prof.host_tables:
+            return _OpCost(), 0, 0
+        pp, tp = max(1, wl.pp), max(1, self.eff_tp)
+        host_cores = max(1, self.chip_spec.cores_per_host)
+        cost, stage_proj, ar_calls = _OpCost(), 0, 0
+        for tbl in prof.host_tables:
+            is_hbm = effective_host_table_hbm_resident(tbl, wl)
+            if not tbl.layers and not is_hbm:
+                msg = f"Host-table offload requires non-empty layers for {tbl.name!r}"
+                raise errors.MegakernelConfigError(msg)
+            s_frac, s_ced_frac, s_layers = _host_table_stage_fractions(
+                tbl.layers, self.active_stage, pp, self.ced_scale, self._layer_ced_scale
+            )
+            if s_frac <= 0.0:
+                continue
+            div = HOST_TABLE_SHARD_DIVISORS[tbl.shard_axis](tp, wl.dp, host_cores)
+            raw_p = tbl.dense_proj_params * s_frac
+            proj = ceil(raw_p if tbl.replicated_projection else raw_p / tp)
+            stage_proj += proj
+            lookup_b = float(self.active_tokens) * tbl.h2d_bytes_per_token * s_ced_frac
+            res_b = float(
+                tbl.state_bytes_per_request * self.batch_local
+            ) * s_frac + proj * float(BF16_BYTES)
+            read_b = h2d_b = ar_b = 0.0
+            if is_hbm:
+                res_b += (float(tbl.table_bytes_total) / div) * s_frac
+                read_b = lookup_b / float(div) if tbl.shard_axis == "tp" else lookup_b
+                if tbl.shard_axis == "tp" and tp > 1 and lookup_b > 0.0:
+                    ar_b, ar_calls = lookup_b * float(BF16_BYTES), ar_calls + s_layers
+            else:
+                h2d_b = lookup_b
+            cost = cost + _OpCost(
+                resident_bytes=res_b,
+                read_strict_bytes=read_b,
+                flops=2.0 * float(self.active_tokens * proj) * (s_ced_frac / s_frac),
+                h2d_bytes=h2d_b,
+                comm_bytes=ar_b,
+            )
+        return cost, stage_proj, ar_calls
+
     def _build_weight_and_param_totals(
         self,
         dtype_bytes: tuple[float, float],
@@ -2516,11 +2798,15 @@ class _ScopeContextBuilder:
             + (self.layers_local - self.local_moe) * parts.dense_ffn_params
             + self.local_moe * (parts.shared_expert_params + parts.latent_proj_params)
         )
-        w_static = (
+        non_table_static = (
             base_dense * w_b
             + self.local_moe * prof.hidden_size * prof.num_experts * float(BF16_BYTES)
             + (idx_k_tot + hc_loc_p) * float(BF16_BYTES)
         )
+        host_cost, table_proj_params, host_ar_calls = (
+            self._compute_host_table_context_terms()
+        )
+        w_static = non_table_static + table_proj_params * float(BF16_BYTES)
         hc_lay_b = (
             ceil(hc_loc_p / max(1, self.layers_local)) * float(BF16_BYTES)
             if hc_loc_p > 0
@@ -2546,6 +2832,9 @@ class _ScopeContextBuilder:
             hc_mm,
             hc_vec,
             lay_dense_b,
+            host_cost,
+            table_proj_params,
+            host_ar_calls,
         )
 
     def _build_kv_and_state_bytes(
@@ -2627,7 +2916,14 @@ class _ScopeContextBuilder:
         )
         moe_r_p = prof.hidden_size * prof.num_experts
         w_dense_tok = (
-            2.0 * (wt.base_dense_params + self.local_moe * moe_r_p + idx_k_tot) + hc_tok
+            2.0
+            * (
+                wt.base_dense_params
+                + self.local_moe * moe_r_p
+                + idx_k_tot
+                + wt.local_table_proj_params
+            )
+            + hc_tok
         )
         w_moe_tok = (
             2.0
@@ -2673,6 +2969,7 @@ class _ScopeContextBuilder:
             2.0 * eff_dense * self.active_tokens
             + max(0.0, wt.hc_matmul_flops - hc_fin) * sc.hc_layer
             + hc_fin * sc.hc_final
+            + wt.host_table_cost.flops
             + flops_kv
             + sparse.flops_indexer_score
         )
@@ -2725,6 +3022,65 @@ class _ScopeContextBuilder:
             )
         return ring_bytes / self.chip_spec.ici_link_bw_bytes_per_s
 
+    def _build_collective_schedule(
+        self,
+        weights: _WeightParamTotals,
+        sparse: _SparseAttnTerms,
+        dsa_dcp: _DsaDcpTerms,
+        hop_counts: tuple[int, int, int, int],
+        stage_times: tuple[float, float, float],
+    ) -> _CollectiveSchedule:
+        """Compute single-source collective flags and hop totals for scope/verdict."""
+        num_ar, ar_hops, ar_intra_hops, host_ar_hops = hop_counts
+        pp_t, pcp_t, a2a_t = stage_times
+        wl, dcp = self.workload, effective_dcp(self.workload)
+        pow2_dcp = (
+            self.local_attn > 0
+            and dcp > 1
+            and (dcp & (dcp - 1)) == 0
+            and wl.phase in DCP_ELIGIBLE_PHASES
+        )
+        non_dsa_dcp = not sparse.has_legacy_dsa and pow2_dcp
+        has_dcp = non_dsa_dcp or (sparse.has_sparse_or_dsa and dsa_dcp.post_hops > 0)
+        has_any = (
+            (num_ar > 0 and self.eff_tp > 1)
+            or weights.host_table_ar_calls > 0
+            or a2a_t > 0
+            or pcp_t > 0
+            or pp_t > 0
+            or dsa_dcp.dcp_hops > 0
+            or has_dcp
+        )
+        a2a_h = (
+            A2A_COLLECTIVES_PER_LAYER * self.local_moe
+            if self.local_moe > 0 and self.parts.ep_dp > 1
+            else 0
+        )
+        dcp_h = dcp_f = 0
+        if sparse.has_sparse_or_dsa and (dsa_dcp.post_hops or dsa_dcp.query_hops):
+            dcp_h = dsa_dcp.post_hops + dsa_dcp.query_hops
+            dcp_f = dcp_h if self.eff_tp > 1 else 0
+        elif pow2_dcp:
+            dcp_h = dcp_f = (
+                self.local_attn * DCP_COLLECTIVES_PER_ATTN_LAYER * round(math.log2(dcp))
+            )
+        pcp_h = (
+            (self.eff_pcp - 1) * self.local_attn
+            if self.eff_pcp > 1 and self.local_attn > 0
+            else 0
+        )
+        host_h = weights.host_table_ar_calls * host_ar_hops
+        total_hops = num_ar * ar_hops + host_h + a2a_h + dcp_h + pcp_h + (wl.pp > 1)
+        factor_hops = (
+            num_ar * ar_intra_hops
+            + host_h
+            + (a2a_h + pcp_h if self.eff_tp > 1 else 0)
+            + dcp_f
+        )
+        return _CollectiveSchedule(
+            has_any, has_dcp, non_dsa_dcp, total_hops, factor_hops
+        )
+
     def build(
         self, plan_error: str = "", meas: MeasurementsData | None = None
     ) -> ScopeContext:
@@ -2746,6 +3102,9 @@ class _ScopeContextBuilder:
             (wb, eb), idx_q, (idx_k_tot, idx_k_lay)
         )
         kv_state = self._build_kv_and_state_bytes(kvb, stb, sparse)
+        host_ar = compute_all_reduce_transfer_cost(
+            weights.host_table_cost.comm_bytes, self.eff_tp, chip
+        )
         step_flops = self._build_step_flops(
             kv_state.kv_dtype, sparse, (idx_q, idx_k_tot), weights
         )
@@ -2764,6 +3123,7 @@ class _ScopeContextBuilder:
             if wl.pp > 1 and self.include_pp_handoff
             else 0.0
         )
+        pcp_t = self._compute_pcp_ring_time(sparse, kv_state)
         a2a_t = (
             2.0
             * (parts.ep_dp - 1)
@@ -2775,16 +3135,33 @@ class _ScopeContextBuilder:
             if parts.ep_dp > 1
             else 0.0
         )
-        hbm_used = (
+        num_ar = prof.ar_slots_per_layer * self.layers_local if self.eff_tp > 1 else 0
+        ar_intra = round(math.log2(self.eff_tp)) if self.eff_tp > 1 else 0
+        coll_sched = self._build_collective_schedule(
+            weights,
+            sparse,
+            dsa_dcp,
+            (num_ar, ar.hop_count, ar_intra, host_ar.hop_count),
+            (pp_t, pcp_t, a2a_t),
+        )
+        stage_hbm_used = (
             weights.w_static
+            - weights.local_table_proj_params * float(BF16_BYTES)
             + self.local_moe * parts.experts_local * weights.exp_bytes
             + kv_state.resident_kv_bytes
             + kv_state.recurrent_state_rw_bytes / RECURRENT_STATE_RW_PASSES
+            + weights.host_table_cost.resident_bytes
+        )
+        hbm_used = (
+            stage_hbm_used
+            if self.stage_slice_explicit or self.stage_plan.peak_hbm_bytes is None
+            else max(stage_hbm_used, self.stage_plan.peak_hbm_bytes)
         )
         no_whole = (
             wl.pp > 1
             or vmem_layout.num_segments > 1
             or len(wl.layer_groups) > 1
+            or vmem_layout.has_fusion_break
             or prof.num_layers == 1
             or bool(plan_error)
         )
@@ -2795,6 +3172,7 @@ class _ScopeContextBuilder:
             sparse,
             dsa_dcp,
             vmem_layout,
+            coll_sched,
             first_slot,
             self.layers_local,
             self.local_moe,
@@ -2816,9 +3194,9 @@ class _ScopeContextBuilder:
             self.eff_pcp,
             self.eff_dcp,
             self.max_ici_cores,
-            prof.ar_slots_per_layer * self.layers_local if self.eff_tp > 1 else 0,
+            num_ar,
             ar.hop_count,
-            round(math.log2(self.eff_tp)) if self.eff_tp > 1 else 0,
+            ar_intra,
             ar.transfer_time_s * cs,
             (ar.nominal_volume_bytes / chip.ici_egress_bw_bytes_per_s) * cs,
             ar.base_latency_s,
@@ -2833,7 +3211,7 @@ class _ScopeContextBuilder:
             * 1e-6,
             gap_hi,
             pp_t,
-            self._compute_pcp_ring_time(sparse, kv_state),
+            pcp_t,
             a2a_t,
             chip.peak_flops(prof.weight_dtype, prof.act_dtype),
             chip.peak_flops(
@@ -2860,6 +3238,15 @@ class _ScopeContextBuilder:
             self.active_stage,
             self.include_pp_handoff,
             self.priors,
+            chip.pcie_h2d_bw_bytes_per_s,
+            min(chip.pcie_h2d_bw_bytes_per_s, chip.pcie_h2d_bw_bracket[0]),
+            host_ar.hop_count,
+            host_ar.transfer_time_s,
+            (
+                host_ar.nominal_volume_bytes / chip.ici_egress_bw_bytes_per_s
+                if weights.host_table_cost.comm_bytes > 0.0
+                else 0.0
+            ),
         )
 
 
@@ -2985,14 +3372,7 @@ class _ScopePricer:
         self.floor_coll = self._collective_summary(
             per_op_call_factor=1, allow_measured_ar=True
         )
-        self.has_any_collectives = (
-            (self.ctx.num_ar > 0 and self.ctx.eff_tp > 1)
-            or self.ctx.a2a_time > 0
-            or self.ctx.pcp_ring_time > 0
-            or self.ctx.pp_stage_time > 0
-            or self.ctx.dcp_hops > 0
-            or self.floor_coll.has_dcp_collectives
-        )
+        self.has_any_collectives = self.ctx.collective_schedule.has_any_collectives
         self.indexer_extra_hops = (
             (INDEXER_RADIX_PASSES - 1)
             * self.ctx.local_indexer_layers
@@ -3193,6 +3573,22 @@ class _ScopePricer:
         xla_ar_factor = (
             per_op_call_factor if self.scope == "per_op" and ctx.eff_tp > 1 else 1
         )
+        host_ar_calls = ctx.weights.host_table_ar_calls
+        host_ar_bytes = ctx.weights.host_table_cost.comm_bytes
+        host_ar_hops = host_ar_calls * n_splits * xla_ar_factor * ctx.host_table_ar_hops
+        host_ar_xla_hbm_s = (
+            (2.0 * host_ar_bytes / ctx.bw_hbm)
+            if self.scope == "per_op" and ctx.eff_tp > 1 and host_ar_bytes > 0.0
+            else 0.0
+        )
+        host_ar_s = (
+            ctx.host_table_ar_transfer_s
+            + host_ar_hops * ctx.lat_coll
+            + host_ar_xla_hbm_s
+        )
+        ar_strict_saving_s += max(
+            0.0, ctx.host_table_ar_transfer_s - ctx.host_table_ar_strict_s
+        )
         xla_hbm_coll_s = (
             (2.0 * eff_num_ar * ctx.token_residual_bytes * ctx.ced_token_scale)
             / ctx.bw_hbm
@@ -3224,6 +3620,7 @@ class _ScopePricer:
                 )
                 + xla_hbm_coll_s
             )
+            + host_ar_s
             + ctx.pcp_ring_time
             + step_coll_s
         )
@@ -3250,17 +3647,10 @@ class _ScopePricer:
 
     def _non_dsa_dcp_gather_terms(self, step_call_mult: int) -> tuple[float, int, bool]:
         """Compute non-DSA cross-DCP gather transfer seconds and hops on egress ICI."""
-        ctx, profile, workload = self.ctx, self.profile, self.workload
-        dcp = effective_dcp(workload)
-        has_non_dsa_dcp = (
-            not ctx.sparse.has_legacy_dsa
-            and ctx.local_attn_layers > 0
-            and dcp > 1
-            and (dcp & (dcp - 1)) == 0
-            and workload.phase in DCP_ELIGIBLE_PHASES
-        )
-        if not has_non_dsa_dcp:
+        ctx, profile = self.ctx, self.profile
+        if not ctx.collective_schedule.non_dsa_dcp_gather:
             return 0.0, 0, False
+        dcp = effective_dcp(self.workload)
         if profile.kv_lora_rank > 0:
             q_head_dim = profile.kv_lora_rank + profile.qk_rope_head_dim
             out_head_dim = profile.kv_lora_rank
@@ -3322,13 +3712,19 @@ class _ScopePricer:
     def _upper_collective_extras(self, coll: _CollectiveSummary) -> tuple[float, float]:
         """Return extra all-reduce, step, and all-to-all seconds at upper latency."""
         extra_lat_s = max(0.0, self.ctx.lat_coll_upper - self.ctx.lat_coll)
-        ar_hops = (
+        base_ar_hops = (
             0
             if coll.has_measured_ar
             else coll.eff_num_ar
             * self.n_splits
             * coll.xla_ar_factor
             * self.ctx.ar_intra_hops
+        )
+        ar_hops = base_ar_hops + (
+            self.ctx.weights.host_table_ar_calls
+            * self.n_splits
+            * coll.xla_ar_factor
+            * self.ctx.host_table_ar_hops
         )
         ar_extra_s = (ar_hops + coll.step_hops) * extra_lat_s
         a2a_extra_s = (
@@ -3340,7 +3736,7 @@ class _ScopePricer:
 
     def _dsa_stage_seconds(
         self,
-        band_name: str,
+        spec: _BandSpec,
         eta_triple: tuple[float, float, float],
         xla_ar_factor: int,
         lat_coll_s: float,
@@ -3349,7 +3745,7 @@ class _ScopePricer:
         if not self.ctx.has_dsa:
             return 0.0, 0.0, 0.0, 0.0, 0.0
         eta_dense, eta_hbm, eta_ici = eta_triple
-        is_strict = band_name == "strict"
+        is_strict = spec.is_strict
         eff_vec_rate = (
             VECTOR_MAX_ELEMENTS_PER_WORD * self.vec_rate if is_strict else self.vec_rate
         )
@@ -3368,8 +3764,7 @@ class _ScopePricer:
             strict=is_strict,
         )
         bf16_attn = self.ctx.attn_is_bf16 or (
-            band_name in ("upper", "ach_upper")
-            and self.workload.phase in ("prefill", "mixed")
+            spec.is_upper and self.workload.phase in ("prefill", "mixed")
         )
         t_matmul_dsa = _dense_attn_matmul_s(
             self.ctx, eta_dense, bf16_attn=bf16_attn, kv_only=True
@@ -3471,14 +3866,17 @@ class _ScopePricer:
         upper_coll: _CollectiveSummary,
         ach_coll: _CollectiveSummary,
     ) -> _TimingPointResult:
-        """Price one named band across HBM, compute chain, collectives, and launch."""
-        is_strict = band_name == "strict"
-        apply_eff = band_name in ("achievable", "ach_upper")
-        is_upper = band_name in ("upper", "ach_upper")
+        """Price one named band across HBM, PCIe H2D, compute chain, collectives."""
+        spec = BAND_SPECS[band_name]
+        is_strict, apply_eff, is_upper = spec.is_strict, spec.apply_eff, spec.is_upper
         eff = self.workload.efficiency
         eta_dense = eff.eta_dense if apply_eff else 1.0
         eta_hbm = eff.eta_hbm if apply_eff else 1.0
         eta_ici = eff.eta_ici if apply_eff else 1.0
+        eta_pcie_prior = (
+            eta_hbm if self.ctx.priors.eta_pcie is None else self.ctx.priors.eta_pcie
+        )
+        eta_pcie = eta_pcie_prior if apply_eff else 1.0
         eta_moe = (
             (eff.eta_moe_grouped if self.ctx.local_moe_layers > 0 else eff.eta_dense)
             if apply_eff
@@ -3504,6 +3902,14 @@ class _ScopePricer:
         hbm_s = (
             (w_used + eff_state + self.act_bytes + extra_routed) / self.ctx.bw_hbm
         ) / eta_hbm
+        eff_pcie_bw = (
+            self.ctx.pcie_bw_upper_lo if is_upper else self.ctx.pcie_bw_nominal
+        )
+        pcie_h2d_s = (
+            ((self.ctx.host_h2d_bytes / eff_pcie_bw) / eta_pcie)
+            if self.ctx.host_h2d_bytes > 0.0
+            else 0.0
+        )
         routed_hbm_s = (routed_bytes / self.ctx.bw_hbm) / eta_hbm
 
         dense_vec_rate = (
@@ -3547,26 +3953,24 @@ class _ScopePricer:
         )
 
         lat_s = self.ctx.lat_coll_upper if is_upper else self.ctx.lat_coll
-        xla_factor = (
-            ach_coll.xla_ar_factor
-            if apply_eff
-            else (
-                upper_coll.xla_ar_factor if is_upper else self.floor_coll.xla_ar_factor
-            )
+        band_coll = (
+            ach_coll
+            if spec.coll_kind == "ach"
+            else (upper_coll if spec.coll_kind == "upper" else self.floor_coll)
         )
         dsa_total_s, dsa_mxu_s, dsa_vec_s, dsa_hbm_s, dsa_dcp_gather_s = (
             self._dsa_stage_seconds(
-                band_name, (eta_dense, eta_hbm, eta_ici), xla_factor, lat_s
+                spec, (eta_dense, eta_hbm, eta_ici), band_coll.xla_ar_factor, lat_s
             )
         )
         chain_s = max(dense_stage_s, dsa_total_s) + max(
             routed_hbm_s, moe_mxu_s, moe_vec_s
         )
         comm_s, fill_drain_s, launch_us, host_us = self._band_collectives_and_launch(
-            band_name, (eta_ici, eta_hbm), scope_cfg, (upper_coll, ach_coll)
+            spec, (eta_ici, eta_hbm), scope_cfg, (upper_coll, ach_coll)
         )
         core_s = critical_path_core_time(
-            hbm_s, chain_s, comm_s, fused=self.overlapped_comm
+            max(hbm_s, pcie_h2d_s), chain_s, comm_s, fused=self.overlapped_comm
         )
         roof_us = (core_s + fill_drain_s) * 1e6
         return _TimingPointResult(
@@ -3583,16 +3987,17 @@ class _ScopePricer:
             vec_s=(dsa_vec_s if self.ctx.has_dsa else dense_vec_s) + moe_vec_s,
             dsa_hbm_s=dsa_hbm_s,
             dsa_dcp_gather_s=dsa_dcp_gather_s,
+            pcie_h2d_s=pcie_h2d_s,
         )
 
     def _band_collectives_and_launch(
         self,
-        band_name: str,
+        spec: _BandSpec,
         eta_pair: tuple[float, float],
         scope_cfg: _ScopeEvalConfig,
         coll_pair: tuple[_CollectiveSummary, _CollectiveSummary],
     ) -> tuple[float, float, float, float]:
-        """Resolve `(comm_s, fill_drain_s, launch_us, host_us)` for one band."""
+        """Resolve `(comm_s, fill_drain_s, launch_us, host_us)` for one band spec."""
         eta_ici, eta_hbm = eta_pair
         upper_coll, ach_coll = coll_pair
         gap_floor = (
@@ -3600,29 +4005,32 @@ class _ScopePricer:
             if self.workload.op_overhead_us is None
             else self.workload.op_overhead_us
         )
-        floor_fill = self._boundary_fill_drain_s(
-            self.floor_coll.sync_stage_s, (1.0, 1.0), 0.0, include_first_slot_hbm=False
-        )
-        if band_name in ("strict", "floor"):
+        if spec.coll_kind == "floor":
+            floor_fill = self._boundary_fill_drain_s(
+                self.floor_coll.sync_stage_s,
+                (1.0, 1.0),
+                0.0,
+                include_first_slot_hbm=False,
+            )
             comm = max(
                 0.0,
                 self.floor_coll.comm_s
                 - (
-                    self.floor_coll.ar_strict_saving_s if band_name == "strict" else 0.0
+                    self.floor_coll.ar_strict_saving_s
+                    if spec.subtract_ar_strict
+                    else 0.0
                 ),
             )
-            host = 0.0 if band_name == "strict" else self.host_head_us
+            host = self.host_head_us if spec.include_host_head else 0.0
             return comm, floor_fill, self.n_ops * gap_floor, host
-        is_upper = band_name in ("upper", "ach_upper")
-        if band_name in ("achievable", "ach_upper"):
+        if spec.coll_kind == "ach":
             ar_ex, a2a_ex = self._upper_collective_extras(ach_coll)
             unmeas = max(0.0, ach_coll.comm_s - ach_coll.measured_ar_total_s)
-            extra_hops_s = self.indexer_extra_hops * (
-                self.ctx.lat_coll_upper if is_upper else self.ctx.lat_coll
-            )
+            lat_s = self.ctx.lat_coll_upper if spec.is_upper else self.ctx.lat_coll
+            extra_hops_s = self.indexer_extra_hops * lat_s
             comm = (
                 ach_coll.measured_ar_total_s
-                + (unmeas + (ar_ex if is_upper else 0.0) + extra_hops_s) / eta_ici
+                + (unmeas + (ar_ex if spec.is_upper else 0.0) + extra_hops_s) / eta_ici
             )
             fill = self._boundary_fill_drain_s(
                 ach_coll.sync_stage_s,
@@ -3630,12 +4038,12 @@ class _ScopePricer:
                 BOUNDARY_SYNC_HOP_FACTOR,
                 include_first_slot_hbm=True,
             )
-            a2a = a2a_ex / eta_ici if is_upper else 0.0
+            a2a = a2a_ex / eta_ici if spec.is_upper else 0.0
             if self.overlapped_comm:
                 fill += ach_coll.sync_stage_s * (1.0 / eta_ici - 1.0) + a2a
             else:
                 comm += a2a
-            gap = self.ctx.launch_gap_upper_us if is_upper else gap_floor
+            gap = self.ctx.launch_gap_upper_us if spec.is_upper else gap_floor
             return comm, fill, self.n_ops * gap, self.host_head_us
         ar_up, a2a_up = self._upper_collective_extras(upper_coll)
         up_fill = (
@@ -3654,8 +4062,9 @@ class _ScopePricer:
 
     def _classify_binding_unit(self, floor_pt: _TimingPointResult) -> str:
         """Classify dominant bottleneck unit from floor component durations."""
+        io_s = max(floor_pt.hbm_s, floor_pt.pcie_h2d_s)
         core_s = critical_path_core_time(
-            floor_pt.hbm_s,
+            io_s,
             floor_pt.chain_s,
             floor_pt.comm_s,
             fused=self.overlapped_comm,
@@ -3669,22 +4078,21 @@ class _ScopePricer:
             return "launch"
         eff_comm_s = floor_pt.comm_s + floor_pt.dsa_dcp_gather_s
         if not self.overlapped_comm and eff_comm_s + floor_pt.fill_drain_s > max(
-            floor_pt.hbm_s, floor_pt.chain_s
+            io_s, floor_pt.chain_s
         ):
             return "comm"
         if self.overlapped_comm and (
-            floor_pt.fill_drain_s
-            > max(floor_pt.hbm_s, floor_pt.chain_s + floor_pt.comm_s)
+            floor_pt.fill_drain_s > max(io_s, floor_pt.chain_s + floor_pt.comm_s)
             or (
-                floor_pt.chain_s + floor_pt.comm_s > floor_pt.hbm_s
+                floor_pt.chain_s + floor_pt.comm_s > io_s
                 and eff_comm_s + floor_pt.fill_drain_s > floor_pt.chain_s
             )
         ):
             return "comm"
-        if floor_pt.hbm_s >= floor_pt.chain_s + (
+        if io_s >= floor_pt.chain_s + (
             floor_pt.comm_s if self.overlapped_comm else 0.0
         ):
-            return "hbm"
+            return "pcie" if floor_pt.pcie_h2d_s > floor_pt.hbm_s else "hbm"
         return max(
             (floor_pt.mxu_s, "matmul"),
             (floor_pt.vec_s, "vector"),
@@ -3692,6 +4100,17 @@ class _ScopePricer:
             (floor_pt.dsa_dcp_gather_s, "comm"),
             key=lambda item: item[0],
         )[1]
+
+    def floor_io_rank(self) -> tuple[float, float, float]:
+        """Return `(floor_step_us, max_io_s, hbm_used)` for per-stage PP ranking."""
+        floor_pt = self._price_band(
+            "floor", _ScopeEvalConfig(), self.floor_coll, self.floor_coll
+        )
+        return (
+            floor_pt.step_us,
+            max(floor_pt.hbm_s, floor_pt.pcie_h2d_s),
+            self.ctx.hbm_used,
+        )
 
     def price(
         self, scope_cfg: _ScopeEvalConfig
@@ -3708,11 +4127,9 @@ class _ScopePricer:
         ach_coll = self._collective_summary(
             per_op_call_factor=PER_OP_COLLECTIVE_CALL_FACTOR, allow_measured_ar=True
         )
-        strict_pt = self._price_band("strict", scope_cfg, upper_coll, ach_coll)
-        floor_pt = self._price_band("floor", scope_cfg, upper_coll, ach_coll)
-        upper_pt = self._price_band("upper", scope_cfg, upper_coll, ach_coll)
-        ach_pt = self._price_band("achievable", scope_cfg, upper_coll, ach_coll)
-        ach_upper_pt = self._price_band("ach_upper", scope_cfg, upper_coll, ach_coll)
+        strict_pt, floor_pt, upper_pt, ach_pt, ach_upper_pt = (
+            self._price_band(b, scope_cfg, upper_coll, ach_coll) for b in BAND_SPECS
+        )
 
         step_upper_us = max(floor_pt.step_us, upper_pt.step_us)
         step_ach_upper_us = max(ach_pt.step_us, step_upper_us, ach_upper_pt.step_us)
@@ -3735,6 +4152,7 @@ class _ScopePricer:
             step_ach_upper_us,
             self.step_weights_strict_bytes,
             strict_pt.step_us,
+            floor_pt.pcie_h2d_s * 1e6,
         )
         estimate = _build_scope_estimate(
             self.scope,
@@ -3846,6 +4264,7 @@ def _build_scope_estimate(
         host_head_us=round(head_us, 2),
         ranking_metric="step_bound_us",
         binding_unit=params.binding_unit,
+        pcie_h2d_us=round(raw.pcie_h2d_us, 2),
         vmem_min_static_mib=round(vmem_budget.min_static_vmem_bytes / (1 << 20), 3),
     )
 
@@ -3876,10 +4295,16 @@ def _evaluate_fused_scope_microbatched(
     scope_cfg: _ScopeEvalConfig,
 ) -> tuple[ScopeEstimate, float, float]:
     """Price a multi-layer fused scope above its single-call row limit."""
-    tokens_per_req = scope_context.active_tokens // scope_context.batch_local
-    per_call = scope_context.single_call_rows // tokens_per_req
-    full_calls = scope_context.batch_local // per_call
-    rest_reqs = scope_context.batch_local % per_call
+    split = _microbatch_split_requests(
+        scope_context.batch_local,
+        scope_context.active_tokens,
+        scope_context.single_call_rows,
+    )
+    if split is None:
+        return _ScopePricer(scope, scope_context, profile, workload).price(scope_cfg)[
+            :3
+        ]
+    per_call, full_calls, rest_reqs = split
     parts: list[tuple[ScopeEstimate, float, float, _RawStepMetrics]] = []
     for requests in (per_call, rest_reqs):
         if requests == 0:
@@ -3889,8 +4314,11 @@ def _evaluate_fused_scope_microbatched(
             profile,
             sub_wl,
             scope_context.chip_spec,
-            stage_slice=scope_context.stage_slice,
-            include_pp_handoff=scope_context.include_pp_handoff,
+            _StageEvalTarget(
+                stage_slice=scope_context.stage_slice,
+                include_pp_handoff=scope_context.include_pp_handoff,
+                stage_plan=scope_context.stage_plan,
+            ),
             priors=scope_context.priors,
         ).build(scope_context.plan_error, scope_cfg.measurements)
         sub_ctx = replace(
@@ -4181,14 +4609,52 @@ class PipelineScopeTotals:
     e2e_achievable_us: float
     e2e_ops: int
     host_head_us: float
+    slowest_stage_index: int = 0
+    slowest_bound_us: float = 0.0
+    slowest_upper_us: float = 0.0
+    e2e_host_h2d_bytes: float = 0.0
 
 
-def _accum_stage_row(row: list[float], est: ScopeEstimate, mult: int = 1) -> None:
-    """Accumulate `mult` copies of one stage's no-head timings and ops into `row`."""
-    row[0] += mult * (est.step_bound_us - est.host_head_us)
-    row[1] += mult * (max(est.step_bound_us, est.step_upper_us) - est.host_head_us)
-    row[2] += mult * (est.step_achievable_us - est.host_head_us)
-    row[3] += mult * est.ops_per_step
+@dataclass(slots=True)
+class _StageAcc:
+    """Additive per-scope pipeline stage timing, op, and PCIe H2D accumulator."""
+
+    bound_us: float = 0.0
+    upper_us: float = 0.0
+    achievable_us: float = 0.0
+    ops: int = 0
+    host_h2d_bytes: float = 0.0
+
+    def add(self, est: ScopeEstimate, h2d_bytes: float, mult: int = 1) -> None:
+        """Accumulate `mult` copies of `est` (without host head) and `h2d_bytes`."""
+        head = est.host_head_us
+        self.bound_us += mult * (est.step_bound_us - head)
+        self.upper_us += mult * (max(est.step_bound_us, est.step_upper_us) - head)
+        self.achievable_us += mult * (est.step_achievable_us - head)
+        self.ops += mult * est.ops_per_step
+        self.host_h2d_bytes += mult * h2d_bytes
+
+
+def _pipeline_scope_total(
+    acc_item: _StageAcc,
+    est0: ScopeEstimate,
+    slow_entry: tuple[tuple[float, int], ScopeEstimate, float] | None,
+) -> PipelineScopeTotals:
+    """Build one `PipelineScopeTotals` entry with slowest-stage metrics."""
+    idx, est = (
+        (-slow_entry[0][1], slow_entry[1]) if slow_entry is not None else (0, est0)
+    )
+    return PipelineScopeTotals(
+        acc_item.bound_us + est0.host_head_us,
+        acc_item.upper_us + est0.host_head_us,
+        acc_item.achievable_us + est0.host_head_us,
+        acc_item.ops,
+        est0.host_head_us,
+        slowest_stage_index=idx,
+        slowest_bound_us=est.step_bound_us,
+        slowest_upper_us=max(est.step_bound_us, est.step_upper_us),
+        e2e_host_h2d_bytes=acc_item.host_h2d_bytes,
+    )
 
 
 def evaluate_pipeline_stage_totals(
@@ -4202,7 +4668,7 @@ def evaluate_pipeline_stage_totals(
 ) -> dict[FusionScope, PipelineScopeTotals]:
     """Sum exact per-stage `ScopeEstimate` timings across `StagePlan` for `pp > 1`."""
     launch_gap_upper_us, measurements = stage_opts
-    stage_plan = build_stage_plan(profile, eval_workload)
+    stage_plan = build_stage_plan(profile, eval_workload, chip_spec, priors=priors)
     concrete_gap = (
         0.0 if eval_workload.op_overhead_us is None else eval_workload.op_overhead_us
     )
@@ -4220,12 +4686,19 @@ def evaluate_pipeline_stage_totals(
         )
         - 1,
     )
-    acc: list[list[float]] = [[0.0, 0.0, 0.0, 0.0] for _ in stage0_estimates]
-    slowest_by_scope: list[tuple[tuple[float, int], ScopeEstimate] | None] = [
+    acc = [_StageAcc() for _ in stage0_estimates]
+    slowest_by_scope: list[tuple[tuple[float, int], ScopeEstimate, float] | None] = [
         None for _ in stage0_estimates
     ]
-    cache: dict[tuple[object, ...], tuple[ScopeEstimate, ...]] = {}
-    has_slice_spec = profile.sparse_attn is not None or profile.ced_boundary > 0
+    eff_groups, _ = active_layer_groups(
+        profile, eval_workload, active_fusion_break_layers(profile, eval_workload)
+    )
+    has_slice_spec = (
+        profile.sparse_attn is not None
+        or profile.ced_boundary > 0
+        or bool(profile.host_tables)
+    )
+    cache: dict[tuple[object, ...], tuple[tuple[ScopeEstimate, ...], float]] = {}
     for idx, stage in enumerate(stage_plan.stages):
         inc = idx < stage_plan.pp - 1
         key = (
@@ -4235,48 +4708,33 @@ def evaluate_pipeline_stage_totals(
             stage.moe_layers,
             stage.indexer_layers,
             (stage.start_layer, stage.end_layer) if has_slice_spec else (),
-            stage_layer_groups(eval_workload.layer_groups, stage),
+            stage_layer_groups(eff_groups, stage),
             inc,
             stage.end_layer >= profile.num_layers,
         )
         if key not in cache:
-            if stage == stage_plan.slowest_stage and inc:
-                cache[key] = stage0_estimates
-            else:
-                sub_ctx = replace(
-                    _ScopeContextBuilder(
-                        profile,
-                        eval_workload,
-                        chip_spec,
-                        stage_slice=stage,
-                        include_pp_handoff=inc,
-                        priors=priors,
-                    ).build("", measurements),
-                    launch_gap_upper_us=gap_hi,
-                )
-                cache[key] = tuple(
-                    evaluate_scopes_for_context(
-                        sub_ctx, profile, eval_workload, measurements=measurements
-                    )[0]
-                )
-        for i, est in enumerate(cache[key]):
-            _accum_stage_row(acc[i], est)
+            tgt = _StageEvalTarget(stage, inc, stage_plan)
+            b = _ScopeContextBuilder(
+                profile, eval_workload, chip_spec, tgt, priors=priors
+            )
+            sub_ctx = replace(b.build("", measurements), launch_gap_upper_us=gap_hi)
+            ests = evaluate_scopes_for_context(
+                sub_ctx, profile, eval_workload, measurements=measurements
+            )[0]
+            cache[key] = (tuple(ests), sub_ctx.host_h2d_bytes)
+        stage_ests, stage_h2d_bytes = cache[key]
+        for i, est in enumerate(stage_ests):
+            acc[i].add(est, stage_h2d_bytes)
             cand_key = (est.step_bound_us - est.host_head_us, -idx)
             prev_slow = slowest_by_scope[i]
             if prev_slow is None or cand_key > prev_slow[0]:
-                slowest_by_scope[i] = (cand_key, est)
+                slowest_by_scope[i] = (cand_key, est, stage_h2d_bytes)
     if mb_extra > 0:
         for i, slow_entry in enumerate(slowest_by_scope):
             if slow_entry is not None:
-                _accum_stage_row(acc[i], slow_entry[1], mb_extra)
+                acc[i].add(slow_entry[1], slow_entry[2], mb_extra)
     return {
-        est0.scope: PipelineScopeTotals(
-            acc[i][0] + est0.host_head_us,
-            acc[i][1] + est0.host_head_us,
-            acc[i][2] + est0.host_head_us,
-            round(acc[i][3]),
-            est0.host_head_us,
-        )
+        est0.scope: _pipeline_scope_total(acc[i], est0, slowest_by_scope[i])
         for i, est0 in enumerate(stage0_estimates)
     }
 
