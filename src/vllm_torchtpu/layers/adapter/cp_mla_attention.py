@@ -703,24 +703,26 @@ def _merge_chunked(
                     c = g * chunks_per_group + j
                     pieces.append(
                         _weighted_reduce_scatter(
-                            output[c * step : (c + 1) * step],
+                            output,
                             lse_f32[c * step : (c + 1) * step],
                             lses_group[:, j * step : (j + 1) * step],
                             group,
                             rs_dtype,
                             vspace=vspace,
+                            row_start=c * step,
                         )
                     )
         else:
             for c in range(chunks):
                 pieces.append(
                     _weighted_reduce_scatter(
-                        output[c * step : (c + 1) * step],
+                        output,
                         lse_f32[c * step : (c + 1) * step],
                         gather_lse(lse_f32[c * step : (c + 1) * step], group),
                         group,
                         rs_dtype,
                         vspace=vspace,
+                        row_start=c * step,
                     )
                 )
         return torch.cat(pieces, dim=0)
@@ -777,14 +779,21 @@ def _weighted_reduce_scatter(
     group: Any,
     rs_dtype: torch.dtype | None = None,
     vspace: tuple[torch.Tensor, torch.Tensor | None] | None = None,
+    *,
+    row_start: int = 0,
 ) -> torch.Tensor:
-    """`cp_lse_ag_out_rs` after its lse gather, op for op: `lses` is
-    `[world, T, H]` for exactly `output`'s `T` rows. `vspace`
-    (TPU_DCP_MERGE_VSPACE_FUSED): the operand is built in V space."""
+    """`cp_lse_ag_out_rs` after its lse gather, op for op, on rows
+    `[row_start, row_start + T)` of `output`: `lse_f32` `[T, H]` and `lses`
+    `[world, T, H]` are those rows'. `vspace` (TPU_DCP_MERGE_VSPACE_FUSED):
+    the operand is built in V space, reading the rows in place (a sliced
+    kernel operand is a copy of the slice)."""
     merged_lse = torch.logsumexp(lses, dim=0)
     if vspace is not None:
         weight = torch.exp(lse_f32 - merged_lse)
-        return _weighted_reduce_scatter_vspace(output, weight, vspace, group, rs_dtype)
+        return _weighted_reduce_scatter_vspace(
+            output, row_start, weight, vspace, group, rs_dtype
+        )
+    output = output[row_start : row_start + lse_f32.shape[0]]
     # The heads-major operand feeds the f32 or the bf16 (RS_BF16=1)
     # reduce-scatter; RS_BF16=2's all-to-all keeps the tokens-major operand.
     if (
@@ -835,13 +844,15 @@ def _scatter_sum(
 
 def _weighted_reduce_scatter_vspace(
     output: torch.Tensor,
+    row_start: int,
     weight: torch.Tensor,
     vspace: tuple[torch.Tensor, torch.Tensor | None],
     group: Any,
     rs_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """`[T, H, C]` partial, f32 `[T, H]` weights, `(W_UV [H, C, V], scale)`
-    -> this rank's `[T, H / world, V]`: the sum over ranks of
+    """`[N, H, C]` partial, f32 `[T, H]` weights of its rows
+    `[row_start, row_start + T)`, `(W_UV [H, C, V], scale)` -> this rank's
+    `[T, H / world, V]`: the sum over ranks of
     `where(w > 0, (o_h @ W_UV_h) * w, 0)`, reduce-scattered over heads, with
     the operand built heads-major in one computation (TPU_DCP_MERGE_VSPACE_FUSED).
     Wire dtype as `_weighted_reduce_scatter_heads_major`'s."""
@@ -851,12 +862,15 @@ def _weighted_reduce_scatter_vspace(
     if output.device.type == "tpu":
         from vllm_torchtpu.layers.adapter.dcp_vspace import vspace_weighted_heads_major
 
-        x = vspace_weighted_heads_major(output, weight, w_uv, w_uv_scale, wire)
+        x = vspace_weighted_heads_major(
+            output, weight, w_uv, w_uv_scale, wire, row_start
+        )
     else:
         # The same arithmetic in torch (host tests): o's dtype operands, f32
         # accumulation, the weight on the f32 product, one rounding.
+        rows = output[row_start : row_start + weight.shape[0]]
         v = torch.bmm(
-            output.transpose(0, 1).to(torch.float32),
+            rows.transpose(0, 1).to(torch.float32),
             w_uv.to(output.dtype).to(torch.float32),
         )
         if w_uv_scale is not None:
@@ -939,12 +953,13 @@ def _merge_chunked_lse_gathered(
     for c in range(chunks):
         pieces.append(
             _weighted_reduce_scatter(
-                output[c * step : (c + 1) * step],
+                output,
                 lse_f32[c * step : (c + 1) * step],
                 rows[c],
                 group,
                 rs_dtype,
                 vspace=vspace,
+                row_start=c * step,
             )
         )
     return torch.cat(pieces, dim=0)

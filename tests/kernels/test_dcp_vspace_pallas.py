@@ -118,6 +118,82 @@ def test_fused_vspace_weighted_hm_race_checked_and_nan_safe(
         np.testing.assert_array_equal(np.asarray(fast).view(view_dt), ref_bits)
 
 
+@pytest.mark.parametrize(("tokens", "row_start"), [(512, 1536), (256, 768), (512, 0)])
+@pytest.mark.parametrize("scaled", [False, True])
+def test_fused_vspace_weighted_hm_reads_its_rows_in_place(tokens, row_start, scaled):
+    """`row_start` reads rows `[row_start, row_start + T)` of a longer partial:
+    bit for bit the kernel on the sliced partial."""
+    rng = np.random.default_rng(900 + tokens + row_start)
+    heads, latent_dim, v_head_dim = 16, 512, 256
+    o = jnp.array(
+        rng.standard_normal((2048, heads, latent_dim)), dtype=jnp.bfloat16
+    )
+    w = jnp.array(np.exp(rng.standard_normal((tokens, heads)) - 1.0), jnp.float32)
+    w = w.at[3].set(0.0)
+    w_uv = jnp.array(
+        rng.standard_normal((heads, latent_dim, v_head_dim)) * 0.05, jnp.bfloat16
+    )
+    w_scale = (
+        jnp.array(rng.random((heads, 1, v_head_dim)) + 0.5, jnp.float32)
+        if scaled
+        else None
+    )
+    got = fused_vspace_weighted_hm(
+        o, w, w_uv, w_scale, row_start=row_start, interpret=True
+    )
+    want = fused_vspace_weighted_hm(
+        o[row_start : row_start + tokens], w, w_uv, w_scale, interpret=True
+    )
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16)
+    )
+
+
+def test_vspace_merge_chunks_read_the_partial_without_a_copy(monkeypatch):
+    """Eight 512-row chunks of a 4096-row partial (the c4k merge) compile to
+    eight kernels over the one partial buffer, with no temporary: a sliced
+    operand compiles to a 256 MiB copy of the partial."""
+    from jax._src import tpu_custom_call
+
+    monkeypatch.setattr(tpu_custom_call, "ir_version_override", lambda: 16)
+    monkeypatch.setattr(
+        dcp_vspace.envs, "TPU_FUSED_VSPACE_WEIGHTED_HM", True, raising=False
+    )
+    topo = topologies.get_topology_desc(
+        platform="tpu",
+        topology_name="tpu7x:2x2x1",
+        chip_config_name="megachip",
+        num_slices=1,
+    )
+    rows, step = 4096, 512
+
+    def merge_operands(o, w, w_uv):
+        return [
+            dcp_vspace.vspace_weighted_heads_major_jax(
+                o,
+                w[c * step : (c + 1) * step],
+                w_uv,
+                None,
+                out_dtype=jnp.bfloat16,
+                row_start=c * step,
+            )
+            for c in range(rows // step)
+        ]
+
+    with jax.default_device(topo.devices[0]):
+        comp = (
+            jax.jit(merge_operands)
+            .lower(
+                jax.ShapeDtypeStruct((rows, 64, 512), jnp.bfloat16),
+                jax.ShapeDtypeStruct((rows, 64), jnp.float32),
+                jax.ShapeDtypeStruct((64, 512, 256), jnp.bfloat16),
+            )
+            .compile()
+        )
+    assert comp.as_text().count("tpu_custom_call") == rows // step
+    assert comp.memory_analysis().temp_size_in_bytes == 0
+
+
 @pytest.mark.parametrize("tokens", [128, 256, 512, 2048])
 @pytest.mark.parametrize("scaled", [False, True])
 def test_vspace_weighted_heads_major_jax_lowers_on_tpu7x(
