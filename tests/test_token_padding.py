@@ -53,6 +53,53 @@ def test_update_skips_the_copy_only_when_counts_repeat():
     assert len(copies) == 4
 
 
+def test_update_writes_the_zero_mask_once_across_unpadded_steps():
+    """An unpadded step after another unpadded one leaves the mask as it is;
+    the padded step after them still writes its own suffix."""
+    state = TokenPaddingState.create(8, device="cpu")
+    copies = []
+    real_copy = state.local_padding_mask.copy_
+
+    def counting_copy(src):
+        copies.append(src.clone())
+        return real_copy(src)
+
+    state.local_padding_mask.copy_ = counting_copy
+    writes = []
+    for valid, padded in [(3, 6), (4, 4), (5, 5), (2, 6), (6, 6)]:
+        before = len(copies)
+        state.update(valid, padded)
+        writes.append(len(copies) - before)
+        expected = torch.zeros(8, dtype=torch.bool)
+        expected[valid:padded] = True
+        assert torch.equal(state.local_padding_mask, expected), (valid, padded)
+    # (5, 5) follows the unpadded (4, 4), so it writes nothing.
+    assert writes == [1, 1, 0, 1, 1]
+
+
+def test_a_full_mask_cache_admits_a_new_pair_by_evicting_the_oldest(monkeypatch):
+    """A count pair seen after the cache filled is cached too, so its next
+    appearance reuses the device mask instead of uploading again."""
+    monkeypatch.setattr(token_padding, "MASK_CACHE_SIZE", 2)
+    monkeypatch.setattr(token_padding, "VALID_CACHE_SIZE", 2)
+    state = TokenPaddingState(
+        local_padding_mask=torch.zeros(8, dtype=torch.bool),
+        local_valid_tokens=torch.zeros(1, dtype=torch.int32),
+    )
+    for counts in ((1, 4), (2, 4), (3, 4)):
+        state.update(*counts)
+    assert list(state._mask_cache) == [(2, 4), (3, 4)]
+    assert list(state._valid_cache) == [2, 3]
+    cached = state._mask_cache.get((3, 4))
+    state.update(1, 2)
+    state.update(3, 4)
+    assert state._mask_cache.get((3, 4)) is cached
+    assert (
+        state.get_local_padding_mask(8).tolist() == [False] * 3 + [True] + [False] * 4
+    )
+    assert state.get_local_valid_tokens().tolist() == [3]
+
+
 def test_the_valid_count_is_kept_for_the_step():
     state = TokenPaddingState.create(8, device="cpu")
     assert token_padding.get_local_valid_tokens() is None

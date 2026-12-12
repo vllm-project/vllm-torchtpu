@@ -22,6 +22,7 @@ import torch
 from vllm_torchtpu import envs
 from vllm_torchtpu.runner.tpu_runner import (
     TPUModelRunner,
+    _substitute_and_extract_draft_token_ids,
     _substitute_placeholder_token,
 )
 
@@ -51,6 +52,8 @@ def test_substitution_disabled_by_default():
         _pre_async_results=SimpleNamespace(
             next_tokens_tpu=torch.tensor([101, 102, 103, 104], dtype=torch.int64)
         ),
+        _registered_h2d_sources=set(),
+        _unfenced_h2d_sources=[],
     )
     input_ids = torch.tensor([-1, -1, -1, -1], dtype=torch.int32)
     cur_indices = np.array([0, 1, 2, 3], dtype=np.int32)
@@ -92,20 +95,53 @@ def test_substitution_enabled_fast_path():
 
 
 def test_substitute_placeholder_token_rejects_mismatched_lengths():
-    """The length check names all three lengths."""
+    """The shape check names the index rows' shape and the input length."""
     with (
         torch.compiler.set_stance("force_eager"),
         pytest.raises(
             AssertionError,
-            match=r"placeholder substitution inputs must share one length: "
-            r"input_ids\.shape\[0\]=4, "
-            r"token_in_tpu_cur_input_indices\.shape\[0\]=3, "
-            r"token_in_tpu_pre_next_tokens_indices\.shape\[0\]=4",
+            match=r"placeholder substitution indices must be \[2, len\(input_ids\)\]: "
+            r"substitution_indices\.shape=\(2, 3\), "
+            r"input_ids\.shape\[0\]=4",
         ),
     ):
         _substitute_placeholder_token(
             torch.zeros(4, dtype=torch.int32),
-            torch.zeros(3, dtype=torch.int32),
-            torch.zeros(4, dtype=torch.int32),
+            torch.zeros((2, 3), dtype=torch.int32),
             torch.zeros(2, dtype=torch.int32),
         )
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_both_compiled_substitutions_run_the_shared_body(fused):
+    """`_substitute_placeholder_token` and the fused substitution plus draft
+    extraction both substitute through `_substitute_placeholder_token_impl`:
+    the same tokens land in the same slots, padding slots keep their values,
+    and a misshaped index tensor fails with the same message."""
+    input_ids = torch.tensor([10, 11, 12, 13, 14, 15], dtype=torch.int32)
+    # Slots 1, 2 and 4 take tokens 2, 0 and 3; the other slots are padding.
+    indices = torch.tensor([[1, 2, 4, 0, 3, 5], [2, 0, 3, -1, -1, -1]])
+    next_tokens = torch.tensor([100, 101, 102, 103], dtype=torch.int64)
+    expected = [10, 102, 100, 13, 103, 15]
+    with torch.compiler.set_stance("force_eager"):
+        if fused:
+            out, drafts = _substitute_and_extract_draft_token_ids(
+                input_ids.clone(),
+                indices,
+                next_tokens,
+                torch.tensor([0, 1, 3, 4]),
+                torch.tensor([0, 2]),
+            )
+            # Drafts read the substituted input at logits_indices[t + 1].
+            assert drafts.tolist() == [102, 103]
+        else:
+            out = _substitute_placeholder_token(input_ids.clone(), indices, next_tokens)
+        assert out.tolist() == expected
+        with pytest.raises(AssertionError, match=r"must be \[2, len\(input_ids\)\]"):
+            args = (input_ids.clone(), indices[:, :5], next_tokens)
+            if fused:
+                _substitute_and_extract_draft_token_ids(
+                    *args, torch.tensor([0]), torch.tensor([0])
+                )
+            else:
+                _substitute_placeholder_token(*args)

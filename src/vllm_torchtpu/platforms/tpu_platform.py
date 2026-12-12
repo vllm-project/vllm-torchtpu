@@ -32,6 +32,7 @@ from torch_tpu._internal.utils import hardware
 from vllm.platforms.interface import Platform, PlatformEnum
 
 from vllm_torchtpu import envs, patch_registry
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
 from vllm_torchtpu.distributed import collectives_options
 from vllm_torchtpu.logger import init_logger
@@ -41,6 +42,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
     unified_kv_layout_enabled,
     update_tpu_block_size_and_slot_config,
 )
+from vllm_torchtpu.runner import runner_options
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -770,6 +772,11 @@ class TpuPlatform(Platform):
     def get_compile_backend(cls) -> str:
         return "vllm_torchtpu.compilation.tpu_compiler.TpuCompilerAdaptor"
 
+    # Device copies of num_tokens_across_dp, keyed on (dtype, counts).
+    _dp_tokens_tpu_cache: BoundedCache[
+        tuple[torch.dtype, tuple[int, ...]], torch.Tensor
+    ] = BoundedCache(512)
+
     @classmethod
     def set_additional_forward_context(cls, *args, **kwargs) -> dict:
         """Move DP metadata onto the TPU for DP+EP.
@@ -781,7 +788,12 @@ class TpuPlatform(Platform):
         if dp_metadata is not None:
             t = dp_metadata.num_tokens_across_dp_cpu
             if t.device.type == "cpu":
-                tpu_t = t.to("tpu")
+                values = (int(t.item()),) if t.numel() == 1 else tuple(t.tolist())
+                key = (t.dtype, values)
+                tpu_t = cls._dp_tokens_tpu_cache.get(key)
+                if tpu_t is None:
+                    tpu_t = t.to("tpu")
+                    cls._dp_tokens_tpu_cache.put(key, tpu_t)
                 try:
                     dp_metadata.num_tokens_across_dp_cpu = tpu_t
                 except Exception:
@@ -847,6 +859,7 @@ class TpuPlatform(Platform):
         _validate_phased_profiling_config(vllm_config)
         _validate_peer_replay_config()
         collectives_options.validate(vllm_config)
+        runner_options.validate(vllm_config)
         if "USE_MOE_EP_KERNEL" in os.environ:
             raise ValueError(
                 "USE_MOE_EP_KERNEL is no longer supported and enables "

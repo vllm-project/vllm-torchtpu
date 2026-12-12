@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import contextlib
+import functools
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -48,6 +49,27 @@ _DEFAULT_DRAFT_SEQUENCE_LAYOUT_PLAN = AllSequenceLayoutPlanner().prepare_dummy(
     num_reqs=0,
     kv_cache_initialized=False,
 )
+
+
+def _static_shape_args(fn):
+    """Pass a view of each tensor arg that `mark_dynamic` stamped (vLLM marks
+    the model's `input_ids`/`positions`), so a static compiled region gets no
+    SymInt, which the TPU backend rejects. A view copies nothing."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        def unmark(a):
+            if isinstance(a, torch.Tensor) and getattr(
+                a, "_dynamo_dynamic_indices", None
+            ):
+                return a[:]
+            return a
+
+        return fn(
+            *[unmark(a) for a in args], **{k: unmark(v) for k, v in kwargs.items()}
+        )
+
+    return wrapper
 
 
 def fit_rows(t: torch.Tensor, rows: int, value: int = 0) -> torch.Tensor:

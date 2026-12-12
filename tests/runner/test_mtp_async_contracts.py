@@ -30,8 +30,9 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.worker import gpu_model_runner
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
+from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.runner.min_tokens import MinTokensTracker
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner import SUBST_INDEX_CACHE_SIZE, TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncPreResults,
     AsyncTPUCopyState,
@@ -194,6 +195,8 @@ def test_mamba_read_offset_follows_storage_owner(
         runner._attn_metadata_builder_ctx = SimpleNamespace(
             mamba_state_indices=indices if layout == "compact" else None,
             unified_mamba_state_indices=[indices] if layout == "unified" else None,
+            _stacked_mamba_groups=None,
+            _stacked_mamba_groups_ids=None,
         )
         runner._collect_mamba_state_seed_copies(output, 0, 1)
         assert not runner._pending_mamba_state_copies  # Away from block boundaries.
@@ -207,7 +210,7 @@ def test_mamba_read_offset_follows_storage_owner(
         dtype=torch.int32,
         device=device,
     )
-    runner._update_mamba_slot_read_offsets([indices], sampled, 1)
+    runner._update_mamba_slot_read_offsets([indices], sampled)
     before = runner.mamba_slot_read_offsets.cpu().tolist()[slot]
     assert before == offset
 
@@ -343,6 +346,10 @@ def substitution_runner(device, k):
     runner._last_sequence_layout_plan = None
     runner.pcp_manager = None
     runner._fast_token_substitution = False
+    runner._async_subst_prep_cache = BoundedCache(SUBST_INDEX_CACHE_SIZE)
+    # Without the flag, each step stages its index upload (stage_h2d_upload).
+    runner._registered_h2d_sources = set()
+    runner._unfenced_h2d_sources = []
     return runner
 
 
