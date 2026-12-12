@@ -86,10 +86,20 @@ _TOP_KEYS = frozenset(
         "stripes",
         "tied_keys",
         "dropped_keys",
+        "default_float_dtype",
         "rules",
     }
 )
 _RULE_KEYS = frozenset({"source_keys", "target_keys", "ops", "sharding"})
+
+
+def _check_key(key: Any, ctx: str, *, allow_tmp: bool = True) -> bool:
+    if not isinstance(key, str) or not key or key == TMP_KEY_PREFIX:
+        raise ValueError(f"{ctx}: invalid manifest key {key!r}")
+    is_tmp = key.startswith(TMP_KEY_PREFIX)
+    if is_tmp and not allow_tmp:
+        raise ValueError(f"{ctx}: reserved {TMP_KEY_PREFIX!r} key not allowed: {key!r}")
+    return is_tmp
 
 
 def _is_int(x: Any) -> bool:
@@ -218,20 +228,30 @@ def _parse_manifest(manifest: RuleSpec) -> dict[str, Any]:
     if not _is_seq(tied_raw):
         raise ValueError("tied_keys must be a sequence")
     tied_keys: list[list[str]] = []
-    for pair in tied_raw:
-        if (
-            not _is_seq(pair)
-            or len(pair) != 2
-            or not all(isinstance(s, str) for s in pair)
-        ):
+    for pair_i, pair in enumerate(tied_raw):
+        if not _is_seq(pair) or len(pair) != 2:
             raise ValueError(
                 f"tied_keys entries must be [src, dst] pairs, got {pair!r}"
             )
+        _check_key(pair[0], f"tied_keys[{pair_i}][0]", allow_tmp=False)
+        _check_key(pair[1], f"tied_keys[{pair_i}][1]", allow_tmp=False)
         tied_keys.append([pair[0], pair[1]])
 
     dropped_raw = data.get("dropped_keys", [])
-    if not _is_seq(dropped_raw) or not all(isinstance(s, str) for s in dropped_raw):
+    if not _is_seq(dropped_raw):
         raise ValueError("dropped_keys must be a sequence of strings")
+    for drop_i, dk in enumerate(dropped_raw):
+        _check_key(dk, f"dropped_keys[{drop_i}]", allow_tmp=False)
+
+    dfd = data.get("default_float_dtype")
+    if dfd is not None and (
+        not isinstance(dfd, str)
+        or dfd not in _DTYPE_MAP
+        or not _DTYPE_MAP[dfd].is_floating_point
+    ):
+        raise ValueError(
+            f"default_float_dtype must be a floating dtype string or None, got {dfd!r}"
+        )
 
     rules_raw = data.get("rules")
     if not _is_seq(rules_raw):
@@ -246,14 +266,23 @@ def _parse_manifest(manifest: RuleSpec) -> dict[str, Any]:
             raise ValueError(f"{ctx}: unknown keys {sorted(extra_r)}")
         for req in ("source_keys", "target_keys"):
             vals = rule.get(req)
-            if (
-                not _is_seq(vals)
-                or not vals
-                or not all(isinstance(s, str) for s in vals)
-            ):
+            if not _is_seq(vals) or not vals:
                 raise ValueError(
                     f"{ctx}.{req}: must be a non-empty sequence of strings"
                 )
+            for key_i, s in enumerate(vals):
+                _check_key(s, f"{ctx}.{req}[{key_i}]", allow_tmp=True)
+        dst_is_tmp = [k.startswith(TMP_KEY_PREFIX) for k in rule["target_keys"]]
+        if any(dst_is_tmp) and not all(dst_is_tmp):
+            raise ValueError(
+                f"{ctx}.target_keys: cannot mix real and {TMP_KEY_PREFIX!r} keys: "
+                f"{list(rule['target_keys'])!r}"
+            )
+        if all(dst_is_tmp) and "sharding" in rule:
+            raise ValueError(
+                f"{ctx}: temporary rule must not declare 'sharding': "
+                f"{list(rule['target_keys'])!r}"
+            )
         if "ops" not in rule or not _is_seq(rule["ops"]):
             raise ValueError(f"{ctx}.ops: is required and must be a sequence")
         for op_i, op in enumerate(rule["ops"]):
@@ -271,26 +300,28 @@ def _parse_manifest(manifest: RuleSpec) -> dict[str, Any]:
         rules.append(entry)
 
     produced: set[str] = set()
-    consumed_tmp: set[str] = set()
+    live_tmp: set[str] = set()
     for idx, entry in enumerate(rules):
         for sk in entry["source_keys"]:
             if sk.startswith(TMP_KEY_PREFIX):
-                if sk not in produced:
-                    raise ValueError(
-                        f"rules[{idx}]: {sk!r} consumed before being produced"
+                if sk not in live_tmp:
+                    why = (
+                        "consumed more than once"
+                        if sk in produced
+                        else "consumed before being produced"
                     )
-                consumed_tmp.add(sk)
+                    raise ValueError(f"rules[{idx}]: {sk!r} {why}")
+                live_tmp.remove(sk)
         for tk in entry["target_keys"]:
             if tk in produced:
                 raise ValueError(f"rules[{idx}]: duplicate target key {tk!r}")
             produced.add(tk)
-    dangling = sorted(
-        k for k in produced if k.startswith(TMP_KEY_PREFIX) and k not in consumed_tmp
-    )
-    if dangling:
-        raise ValueError(f"Unconsumed temporary target key(s): {dangling}")
+            if tk.startswith(TMP_KEY_PREFIX):
+                live_tmp.add(tk)
+    if live_tmp:
+        raise ValueError(f"Unconsumed temporary target key(s): {sorted(live_tmp)}")
 
-    return {
+    normalized: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "expert_axis_grouped": eag,
         "stripes": stripes,
@@ -298,6 +329,9 @@ def _parse_manifest(manifest: RuleSpec) -> dict[str, Any]:
         "dropped_keys": list(dropped_raw),
         "rules": rules,
     }
+    if dfd is not None:
+        normalized["default_float_dtype"] = dfd
+    return normalized
 
 
 def validate_manifest(manifest: RuleSpec) -> dict[str, Any]:
@@ -369,26 +403,47 @@ def _apply_op(
     op_name: str, kw: Mapping[str, Any], tensors: list[torch.Tensor]
 ) -> list[torch.Tensor]:
     if op_name == OpName.CONCAT:
-        axis = _norm_axis(kw["axis"], tensors[0].ndim, op_name)
-        if [int(t.shape[axis]) for t in tensors] != list(kw["sizes"]):
+        if not tensors:
+            raise ValueError("concat: expected at least 1 tensor")
+        sizes = list(kw["sizes"])
+        step = len(sizes)
+        if len(tensors) % step != 0:
             raise ValueError(
-                f"concat: tensor sizes {[int(t.shape[axis]) for t in tensors]} "
-                f"!= {list(kw['sizes'])}"
+                f"concat: tensor count {len(tensors)} is not a multiple of "
+                f"len(sizes)={step}"
             )
-        return [torch.cat(tensors, dim=axis)]
+        if any(t.ndim != tensors[0].ndim for t in tensors):
+            raise ValueError(
+                f"concat: rank mismatch across inputs {[t.ndim for t in tensors]}"
+            )
+        axis = _norm_axis(kw["axis"], tensors[0].ndim, op_name)
+        actual_sizes = [int(t.shape[axis]) for t in tensors]
+        expected_sizes = sizes * (len(tensors) // step)
+        if actual_sizes != expected_sizes:
+            raise ValueError(f"concat: tensor sizes {actual_sizes} != {expected_sizes}")
+        return [
+            torch.cat(tensors[i : i + step], dim=axis)
+            for i in range(0, len(tensors), step)
+        ]
     if op_name == OpName.STACK:
+        if not tensors:
+            raise ValueError("stack: expected at least 1 tensor")
         axis = _norm_axis(kw["axis"], tensors[0].ndim + 1, op_name)
         return [torch.stack(tensors, dim=axis)]
     if op_name == OpName.SPLIT:
-        if len(tensors) != 1:
-            raise ValueError(f"split: expected 1 tensor, got {len(tensors)}")
-        t = tensors[0]
-        axis = _norm_axis(kw["axis"], t.ndim, op_name)
-        if sum(kw["sizes"]) != int(t.shape[axis]):
-            raise ValueError(
-                f"split: sum({kw['sizes']}) != shape[{axis}]={t.shape[axis]}"
-            )
-        return list(torch.split(t, list(kw["sizes"]), dim=axis))
+        if not tensors:
+            raise ValueError("split: expected at least 1 tensor")
+        sizes = list(kw["sizes"])
+        total = sum(sizes)
+        out_tensors: list[torch.Tensor] = []
+        for t in tensors:
+            axis = _norm_axis(kw["axis"], t.ndim, op_name)
+            if int(t.shape[axis]) != total:
+                raise ValueError(
+                    f"split: sum({sizes}) != shape[{axis}]={t.shape[axis]}"
+                )
+            out_tensors.extend(torch.split(t, sizes, dim=axis))
+        return out_tensors
     if op_name == OpName.UNSTACK:
         if len(tensors) != 1:
             raise ValueError(f"unstack: expected 1 tensor, got {len(tensors)}")
@@ -443,7 +498,7 @@ def invert_manifest(manifest: RuleSpec) -> dict[str, Any]:
     inv_dropped: list[str] = []
     inv_dropped_seen: set[str] = set()
     for r in spec["rules"]:
-        if any(k in fwd_dropped for k in r["source_keys"]):
+        if fwd_dropped.intersection((*r["source_keys"], *r["target_keys"])):
             fwd_dropped.update(r["target_keys"])
             for tk in r["target_keys"]:
                 if not tk.startswith(TMP_KEY_PREFIX) and tk not in inv_dropped_seen:
@@ -457,7 +512,14 @@ def invert_manifest(manifest: RuleSpec) -> dict[str, Any]:
         }
         for r in reversed(spec["rules"])
     ]
-    return {
+    inv_rule_sources = {k for r in inv_rules for k in r["source_keys"]}
+    # Drop synthesized tied_keys aliases on the inverse pass so unlisted-key
+    # pass-through does not leak stray alias keys during round-trips.
+    for _, dst_k in spec["tied_keys"]:
+        if dst_k not in inv_rule_sources and dst_k not in inv_dropped_seen:
+            inv_dropped.append(dst_k)
+            inv_dropped_seen.add(dst_k)
+    inv: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "expert_axis_grouped": spec["expert_axis_grouped"],
         "stripes": dict(spec["stripes"]),
@@ -465,6 +527,7 @@ def invert_manifest(manifest: RuleSpec) -> dict[str, Any]:
         "dropped_keys": inv_dropped,
         "rules": inv_rules,
     }
+    return _parse_manifest(inv)
 
 
 def execute_manifest(
@@ -474,25 +537,52 @@ def execute_manifest(
 ) -> dict[str, torch.Tensor]:
     """Execute a ``weight_mapping`` manifest over PyTorch tensors (with chaining).
 
-    When ``mesh`` (``ShardingCoords`` or axis-map ``Mapping``) is provided,
-    slices each output tensor to the local rank's shard.
+    Unlisted keys in ``src_weights`` (not in ``rule_sources | dropped_keys |
+    tied_dst``) pass through unchanged (with optional ``default_float_dtype``
+    casting). When ``mesh`` (``ShardingCoords`` or axis-map ``Mapping``) is
+    provided, slices each output tensor to the local rank's shard.
     """
     spec = _parse_manifest(manifest)
+    bad_src = sorted(k for k in src_weights if k.startswith(TMP_KEY_PREFIX))
+    if bad_src:
+        raise ValueError(
+            f"src_weights uses reserved {TMP_KEY_PREFIX!r} prefix: {bad_src}"
+        )
+
     dropped = set(spec["dropped_keys"])
-    out: dict[str, torch.Tensor] = {}
+    tied_dst = {dst for _, dst in spec["tied_keys"]}
+    rule_sources = {k for r in spec["rules"] for k in r["source_keys"]}
+    dfd_name = spec.get("default_float_dtype")
+    dfd = _DTYPE_MAP[dfd_name] if dfd_name is not None else None
+
+    def _cast_float(t: torch.Tensor) -> torch.Tensor:
+        if dfd is not None and t.is_floating_point():
+            return t.to(dfd)
+        return t
+
+    out: dict[str, torch.Tensor] = {
+        k: _cast_float(t)
+        for k, t in src_weights.items()
+        if k not in rule_sources and k not in dropped and k not in tied_dst
+    }
     tmp: dict[str, torch.Tensor] = {}
 
     for idx, rule in enumerate(spec["rules"]):
-        if any(k in dropped for k in rule["source_keys"]):
+        if dropped.intersection((*rule["source_keys"], *rule["target_keys"])):
+            for k in rule["source_keys"]:
+                if k.startswith(TMP_KEY_PREFIX):
+                    tmp.pop(k, None)
             dropped.update(rule["target_keys"])
             continue
 
         tensors: list[torch.Tensor] = []
         for k in rule["source_keys"]:
-            if k in src_weights:
+            if k.startswith(TMP_KEY_PREFIX):
+                if k not in tmp:
+                    raise KeyError(f"rules[{idx}]: missing temporary source key {k!r}")
+                tensors.append(tmp.pop(k))
+            elif k in src_weights:
                 tensors.append(src_weights[k])
-            elif k.startswith(TMP_KEY_PREFIX) and k in tmp:
-                tensors.append(tmp[k])
             else:
                 raise KeyError(f"rules[{idx}]: missing source weight key {k!r}")
 
@@ -505,14 +595,15 @@ def execute_manifest(
                 f"rules[{idx}]: produced {len(tensors)} tensor(s) for "
                 f"{len(rule['target_keys'])} target key(s)"
             )
+        has_cast = any(OpName.CAST in op for op in rule["ops"])
         for tk, tensor in zip(rule["target_keys"], tensors, strict=True):
             if tk.startswith(TMP_KEY_PREFIX):
                 tmp[tk] = tensor
             else:
-                out[tk] = tensor
+                out[tk] = tensor if has_cast else _cast_float(tensor)
 
     for src_k, dst_k in spec["tied_keys"]:
-        if src_k in out and dst_k not in out and dst_k not in dropped:
+        if src_k in out and dst_k not in dropped:
             out[dst_k] = out[src_k]
 
     if mesh is not None:
