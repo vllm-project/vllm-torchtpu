@@ -1083,6 +1083,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         assert gdn_pooled_pcp_op is not None
         qkvz_weight, qkvz_weight_scale = self._require_pcp_projection_parameters()
         ba, _ = self.in_proj_ba(hidden_states)
+        # The PCP prefill ops keep contiguous b and a halves; the other GDN
+        # ops take split_ba's chunk views.
         b, a = ba.chunk(2, dim=-1)
         b = b.contiguous()
         a = a.contiguous()
@@ -1144,9 +1146,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             ba, _ = self.in_proj_ba(hidden_states)
             z, _ = self.in_proj_z(hidden_states)
             z = z.reshape(z.size(0), -1, self.head_v_dim)
-            b, a = ba.chunk(2, dim=-1)
-            b = b.contiguous()
-            a = a.contiguous()
+            b, a = self.split_ba(ba)
         else:
             mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
             ba, _ = self.in_proj_ba(hidden_states)
@@ -1158,9 +1158,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             z_size = self.value_dim // self.tp_size
             mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
             z = z.reshape(z.size(0), -1, self.head_v_dim)
-            b, a = ba.chunk(2, dim=-1)
-            b = b.contiguous()
-            a = a.contiguous()
+            b, a = self.split_ba(ba)
         return mixed_qkv, z, b, a
 
     def forward_projected(
@@ -1287,10 +1285,12 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                             "GDN PCP prefill op was not initialized during model "
                             "loading."
                         )
+                    # The PCP prefill ops keep contiguous b and a halves; the
+                    # other GDN ops take split_ba's chunk views.
                     core_attn_out = gdn_pcp_op(
                         mixed_qkv,
-                        b,
-                        a,
+                        b.contiguous(),
+                        a.contiguous(),
                         conv_state,
                         recurrent_state,
                         self.conv1d.weight,
