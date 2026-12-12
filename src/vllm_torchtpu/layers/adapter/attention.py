@@ -62,6 +62,7 @@ from vllm_torchtpu.distributed.dcp import get_dcp_group as _get_dcp_group
 from vllm_torchtpu.dtype_utils import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE as TPU_STR_DTYPE_TO_TORCH_DTYPE,
 )
+from vllm_torchtpu.dtype_utils import kv_cache_torch_dtype
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     DCP_AXIS_NAME,
@@ -199,14 +200,6 @@ def _resolve_kv_cache_dtype(cache_dtype: str | torch.dtype) -> torch.dtype:
     return dtype
 
 
-def _config_kv_cache_dtype(vllm_config: VllmConfig) -> torch.dtype:
-    """The KV cache dtype, with "auto" resolved to the model dtype."""
-    cache_dtype = vllm_config.cache_config.cache_dtype
-    if cache_dtype == "auto":
-        cache_dtype = vllm_config.model_config.dtype
-    return _resolve_kv_cache_dtype(cache_dtype)
-
-
 def get_dtype_packing(dtype: torch.dtype, packing_bits: int = 32) -> int:
     """Return number of dtype values packed into a packing_bits lane."""
     bits = torch.empty((), dtype=dtype).element_size() * 8
@@ -289,7 +282,7 @@ def _padded_kv_heads_per_rank(vllm_config: VllmConfig) -> int | None:
 
     # PallasAttentionBackend.get_kv_cache_shape rounds a token's 2 * heads K/V
     # heads up to a multiple of the dtype's packing.
-    packing = get_dtype_packing(_config_kv_cache_dtype(vllm_config))
+    packing = get_dtype_packing(kv_cache_torch_dtype(vllm_config))
     arch_config = model_config.model_arch_config
     layer_heads = (
         model_config.get_num_kv_heads(vllm_config.parallel_config, arch_config[i])

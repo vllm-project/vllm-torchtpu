@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 import torch
 
-from vllm_torchtpu.dtype_utils import to_torch_dtype
+from vllm_torchtpu.dtype_utils import kv_cache_torch_dtype
 from vllm_torchtpu.gdn_pool_layout import (
     QWEN_GDN_ARCHITECTURES,
     PooledGDNStateLayout,
@@ -89,23 +89,11 @@ def _align_block_to_backend(block_size: int, supported) -> int:
     return min(candidates) if candidates else block_size
 
 
-def _resolve_tpu_cache_dtype(vllm_config: VllmConfig) -> torch.dtype:
-    cache_config = vllm_config.cache_config
-    model_config = vllm_config.model_config
-    cache_dtype = cache_config.cache_dtype
-    if cache_dtype == "auto":
-        cache_dtype = model_config.dtype
-    if isinstance(cache_dtype, torch.dtype):
-        return cache_dtype
-
-    return to_torch_dtype(cache_dtype)
-
-
 def _tpu_attention_slot_size_bytes(
     vllm_config: VllmConfig, backend_cls, block_size: int
 ) -> int:
     model_config = vllm_config.model_config
-    cache_dtype = _resolve_tpu_cache_dtype(vllm_config)
+    cache_dtype = kv_cache_torch_dtype(vllm_config)
     page_size = backend_cls.get_kv_cache_page_size_bytes(
         block_size,
         model_config.get_num_kv_heads(vllm_config.parallel_config),
@@ -295,9 +283,7 @@ def _hybrid_mamba_state_layout(
 
 def _tpu_attention_raw_payload_bytes_per_token(vllm_config: VllmConfig) -> int:
     model_config = vllm_config.model_config
-    dtype_size = torch.empty(
-        (), dtype=_resolve_tpu_cache_dtype(vllm_config)
-    ).element_size()
+    dtype_size = torch.empty((), dtype=kv_cache_torch_dtype(vllm_config)).element_size()
     return (
         model_config.get_num_kv_heads(vllm_config.parallel_config)
         * 2
