@@ -1798,14 +1798,18 @@ def multi_shapes_leaf_block_shape(
       the head and lane padding and the KV cache layout; `page_size_bytes`
       carries any `page_size_padded`, which can exceed the backend page (the
       runner pads every attention spec to the largest page).
-    - Sliding-window MLA caches (DSv4) add no shape: they ride on the MLA
-      anchor block.
+    - Sliding-window MLA (DSv4) and circular-buffer compressor state (DSv4.1)
+      caches add no shape: they ride on the MLA anchor block.
 
     Raises NotImplementedError for a leaf the per-array path cannot register.
     """
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
+    from vllm.v1.kv_cache_interface import (
+        CircularBufferSpec,
+        MLAAttentionSpec,
+        SlidingWindowMLASpec,
+    )
 
-    if isinstance(leaf, SlidingWindowMLASpec):
+    if isinstance(leaf, (SlidingWindowMLASpec, CircularBufferSpec)):
         return None
     if isinstance(leaf, MLAAttentionSpec):
         return (leaf.num_states, leaf.num_kv_heads, leaf.head_size)
