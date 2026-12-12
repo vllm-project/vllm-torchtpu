@@ -81,6 +81,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
     is_kimi_architecture,
     raiden_qwen35_admission_topology,
+    raiden_seq_on_lane_layout,
     validate_raiden_pd_config,
 )
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
@@ -540,15 +541,6 @@ def _reshard_store_mode() -> bool:
     """In-engine hosting: the reshard service lives in each engine's rank-0
     worker (an in-process KVCacheStore), not an external controller."""
     return str(tpu_envs.TPU_RAIDEN_RESHARD_IMPL).strip().lower() == "store"
-
-
-def _raiden_seq_on_lane_layout() -> bool:
-    """Decision D1: the batched-RPA seq-along-lane FA pool (either kernel
-    flag) is declared and lowered by the stand-alone ``raiden/seq_on_lane.py``
-    module; the token-major path is untouched."""
-    from vllm import envs as vllm_envs
-
-    return vllm_envs.VLLM_KV_CACHE_LAYOUT == "HND"
 
 
 def _raiden_dst_shards() -> int:
@@ -2204,7 +2196,6 @@ class TPURaidenConnectorWorker:
         admission = validate_raiden_pd_config(
             self.vllm_config,
             tp_size_fallback=self.tp_size,
-            seq_on_lane=_raiden_seq_on_lane_layout(),
         )
         if admission in (
             "TPU_RAIDEN_QWEN35_ADMISSION",
@@ -2305,7 +2296,7 @@ class TPURaidenConnectorWorker:
                 ),
                 conv_kernel_size=self._model_config_int("linear_conv_kernel_dim", 4),
             )
-            if _raiden_seq_on_lane_layout():
+            if raiden_seq_on_lane_layout(self.vllm_config):
                 if runner.bm_pool_layout is not None:
                     raise NotImplementedError(
                         "VLLM_TPU_BLOCK_MAJOR_KV=1: the seq-on-lane pool "
@@ -2867,7 +2858,7 @@ class TPURaidenConnectorWorker:
                 manifest, page_tokens, rope_in_graph=rope_in_graph
             )
             return fingerprint, payload, page_tokens
-        if _raiden_seq_on_lane_layout():
+        if raiden_seq_on_lane_layout(self.vllm_config):
             from vllm_torchtpu.distributed.kv_transfer.raiden.seq_on_lane import (  # noqa: E501
                 measured_sol_layout_fingerprint,
                 sol_fa_page_tokens,
@@ -3306,7 +3297,6 @@ class TPURaidenConnectorWorker:
             self.vllm_config,
             is_producer=self.is_producer,
             tp_size_fallback=self.tp_size,
-            seq_on_lane=_raiden_seq_on_lane_layout(),
         )
 
     def _model_config_int(self, name: str, default: int) -> int:
@@ -3571,7 +3561,7 @@ class TPURaidenConnectorWorker:
             local_ids = scheduler_ids[:owned_blocks]
             fa_pool_spans = []
             dst_shards = _raiden_dst_shards()
-            if _raiden_seq_on_lane_layout():
+            if raiden_seq_on_lane_layout(self.vllm_config):
                 from vllm_torchtpu.distributed.kv_transfer.raiden.seq_on_lane import (  # noqa: E501
                     lower_fa_spans_sol,
                     sol_fa_geometry_from_manifest,
@@ -4405,7 +4395,7 @@ class TPURaidenConnectorWorker:
                 )
 
         physical_granule = 1024
-        if _raiden_seq_on_lane_layout() and not self._stage3_kimi:
+        if raiden_seq_on_lane_layout(self.vllm_config) and not self._stage3_kimi:
             if aliased_raw and payload.get("fa_kv_layout") != SOL_LAYOUT_TOKEN:
                 raise RuntimeError("HND GDN spans require an HND layout fingerprint")
             geometry = sol_fa_geometry_from_manifest(self._raiden_manifest)
@@ -4980,7 +4970,7 @@ class TPURaidenConnectorWorker:
 
     def _stage3_fa_skip_bytes(self, skip_tokens: int) -> int:
         """Use the same destination byte space for inline and queued submits."""
-        if _raiden_seq_on_lane_layout():
+        if raiden_seq_on_lane_layout(self.vllm_config):
             from vllm_torchtpu.distributed.kv_transfer.raiden.seq_on_lane import (  # noqa: E501
                 sol_fa_geometry_from_manifest,
                 sol_fa_skip_bytes,

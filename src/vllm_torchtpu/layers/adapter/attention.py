@@ -218,6 +218,24 @@ KV_LAYOUT_BY_VLLM_LAYOUT: dict[VllmKVCacheLayout, batched_rpa_configs.KVLayout] 
 }
 
 
+def is_seq_along_lane_vllm_layout(layout: VllmKVCacheLayout) -> bool:
+    """Return whether `layout` selects the `SEQ_ALONG_LANE` KV page layout."""
+    return (
+        KV_LAYOUT_BY_VLLM_LAYOUT[layout] is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
+    )
+
+
+def is_seq_along_lane_vllm_config(vllm_config: VllmConfig) -> bool:
+    """Return whether `vllm_config`'s resolved KV layout is `SEQ_ALONG_LANE`.
+
+    `TpuPlatform.check_and_update_config` resolves the layout before any caller
+    runs; reading it unresolved raises rather than guessing from the env.
+    """
+    return is_seq_along_lane_vllm_layout(
+        vllm_config.cache_config.get_resolved_kv_cache_layout()
+    )
+
+
 def get_tpu_min_page_size(vllm_config: VllmConfig) -> int:
     parallel = vllm_config.parallel_config
     if parallel.prefill_context_parallel_size > 1:

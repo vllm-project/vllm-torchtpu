@@ -97,10 +97,14 @@ def is_kimi_architecture(vllm_config: Any) -> bool:
     return getattr(model_config, "architecture", None) in KIMI_ARCHITECTURES
 
 
-def _raiden_seq_on_lane_layout() -> bool:
-    from vllm import envs as vllm_envs
+def raiden_seq_on_lane_layout(vllm_config: Any) -> bool:
+    """Whether the resolved KV layout puts FA pages in `SEQ_ALONG_LANE`."""
+    # Lazy: the platform imports this module while it loads, and importing
+    # vllm_torchtpu.layers then loads the model layers, which need
+    # vllm.platforms while it is still loading (a cycle).
+    from vllm_torchtpu.layers.adapter.attention import is_seq_along_lane_vllm_config
 
-    return vllm_envs.VLLM_KV_CACHE_LAYOUT == "HND"
+    return is_seq_along_lane_vllm_config(vllm_config)
 
 
 def raiden_qwen35_admission_topology(
@@ -108,7 +112,6 @@ def raiden_qwen35_admission_topology(
     *,
     is_producer: bool,
     tp_size_fallback: int = 1,
-    seq_on_lane: bool | None = None,
 ) -> str:
     """Validate and return the Qwen3.5 Raiden Stage-3 admission topology name."""
     parallel_config = vllm_config.parallel_config
@@ -116,9 +119,7 @@ def raiden_qwen35_admission_topology(
     tp_size = int(parallel_config.tensor_parallel_size or tp_size_fallback)
     dp_size = int(parallel_config.data_parallel_size or 1)
     pp_size = int(parallel_config.pipeline_parallel_size or 1)
-    use_seq_on_lane = (
-        _raiden_seq_on_lane_layout() if seq_on_lane is None else seq_on_lane
-    )
+    use_seq_on_lane = raiden_seq_on_lane_layout(vllm_config)
     if use_seq_on_lane and dp_size == pp_size == 1:
         dcp_size = int(parallel_config.decode_context_parallel_size or 1)
         if dcp_size <= 0 or tp_size % dcp_size:
@@ -201,7 +202,6 @@ def validate_raiden_pd_config(
     vllm_config: Any,
     *,
     tp_size_fallback: int = 1,
-    seq_on_lane: bool | None = None,
 ) -> str:
     """Validate Raiden Stage-3 P/D config and return the active admission flag.
 
@@ -269,7 +269,6 @@ def validate_raiden_pd_config(
             vllm_config,
             is_producer=bool(kv_transfer_config.is_kv_producer),
             tp_size_fallback=tp_size_fallback,
-            seq_on_lane=seq_on_lane,
         )
 
     return admission

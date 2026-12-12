@@ -17,15 +17,16 @@ import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
-import vllm.envs as vllm_envs
-from jax.sharding import PartitionSpec
+from jax.sharding import Mesh, PartitionSpec
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout, flat_manager_ids
 from vllm_torchtpu.layers.adapter.custom_ops import gdn_attention_op
@@ -33,6 +34,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
     VllmGatedDeltaNetAttention,
     gdn_attention_core_tpu_pcp_prefill,
 )
+from vllm_torchtpu.layers.core import gdn_attention
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
@@ -59,6 +61,7 @@ def _vllm_config(
     interleave_size: int = 16,
     block_size: int = 16,
     mamba_page_size_padded: int | None = None,
+    kv_cache_layout: KVCacheLayout = KVCacheLayout.LBNHC,
 ):
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
@@ -74,6 +77,8 @@ def _vllm_config(
             mamba_cache_mode=None,
             use_kda_recoverssm=False,
             use_replayssm=False,
+            kv_cache_layout=kv_cache_layout.name,
+            get_resolved_kv_cache_layout=lambda: kv_cache_layout,
         ),
         speculative_config=None,
         num_speculative_tokens=0,
@@ -264,25 +269,43 @@ class TestVllmGatedDeltaNetAttention:
     @patch(
         "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_or_create_pcp_mesh"
     )
-    def test_pooled_pcp_seq_on_lane_uses_native_pool_layout(
-        self, mock_get_pcp_mesh, _mock_get_pcp_world_size, monkeypatch
+    @pytest.mark.parametrize(
+        "kv_cache_layout,seq_along_lane,pool_shape",
+        [
+            # One shard's fp8 pool, one KV head at D=128 in 256-token pages.
+            # SEQ_ALONG_LANE (kernel blocks, Kx2, D // P, P, page).
+            (KVCacheLayout.LBHNC, True, (8, 2, 32, 4, 256)),
+            # HEAD_ALONG_SUBLANE (kernel blocks, page, Kx2 / P, P, D).
+            (KVCacheLayout.LBNHC, False, (8, 256, 1, 4, 128)),
+        ],
+    )
+    def test_pooled_pcp_passes_its_pool_layout_to_the_kernel(
+        self,
+        mock_get_pcp_mesh,
+        _mock_get_pcp_world_size,
+        monkeypatch,
+        kv_cache_layout,
+        seq_along_lane,
+        pool_shape,
     ):
-        vllm_envs.disable_envs_cache()
-        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "HND")
+        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
         attn = _qwen35_397b_gdn_attn("seq_on_lane_test_layer")
         mock_get_pcp_mesh.return_value = SimpleNamespace(shape={"pcp": 8, "tp": 1})
-        vllm_config = _vllm_config(pcp_size=8, block_size=4096)
+        vllm_config = _vllm_config(
+            pcp_size=8, block_size=4096, kv_cache_layout=kv_cache_layout
+        )
         captured = {}
 
         def fake_pcp_jax_op(_name, wrapped_fn, **_kwargs):
             captured["wrapped_fn"] = wrapped_fn
             return MagicMock()
 
-        raw_pool = jnp.zeros((8, 2, 32, 4, 256), dtype=jnp.float8_e4m3fn)
+        raw_pool = jnp.zeros(pool_shape, dtype=jnp.float8_e4m3fn)
 
         def fake_run(*args, **kwargs):
             captured["pooled_state"] = args[5]
             captured["pool_block_tokens"] = kwargs["pool_block_tokens"]
+            captured["seq_along_lane_pool"] = kwargs["seq_along_lane_pool"]
             return args[5], MagicMock(), MagicMock()
 
         with (
@@ -305,6 +328,7 @@ class TestVllmGatedDeltaNetAttention:
 
         assert captured["pooled_state"].shape == raw_pool.shape
         assert captured["pool_block_tokens"] == 4096
+        assert captured["seq_along_lane_pool"] is seq_along_lane
         assert new_pool.shape == raw_pool.shape
 
     def test_get_kv_cache_spec_localizes_gdn_state_for_pcp(self):
@@ -1619,6 +1643,62 @@ def test_pooled_op_block_major_folds_the_pool_and_restores_its_shape(
     assert re.fullmatch(rf"pallas::gdn_attention_pooled{suffix}_\d+", captured["name"])
     assert captured["kernel_pool_shape"] == kernel_pool_shape
     assert tuple(new_pool.shape) == tuple(pool.shape)
+
+
+# Qwen3.5's fp8 attention pool on one TP shard, two 1152-token manager blocks
+# of nine 128-token pages each, in the shape each layout allocates and the
+# shape the V3 kernel must receive after the fold.
+_RESOLVED_LAYOUT_POOLS = [
+    # SEQ_ALONG_LANE (kernel blocks, Kx2, D // P, P, page): `split` folds into dim 1.
+    (KVCacheLayout.LBHNC, (18, 2, 64, 4, 128), (2, 18, 64, 4, 128)),
+    # HEAD_ALONG_SUBLANE (kernel blocks, page, Kx2 / P, P, D): pages fold into dim 1.
+    (KVCacheLayout.LBNHC, (18, 128, 1, 4, 256), (2, 1152, 1, 4, 256)),
+]
+
+
+@pytest.mark.parametrize(
+    "kv_cache_layout,pool_shape,kernel_pool_shape", _RESOLVED_LAYOUT_POOLS
+)
+def test_pooled_op_folds_the_pool_by_the_resolved_layout(
+    monkeypatch, kv_cache_layout, pool_shape, kernel_pool_shape
+):
+    """A KV connector or the platform can resolve the layout with
+    VLLM_KV_CACHE_LAYOUT unset; the fold must follow the pool it allocated."""
+    monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+    attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+    vllm_config = _vllm_config(block_size=1152, kv_cache_layout=kv_cache_layout)
+    captured = {}
+
+    def fake_jax_op(_name, wrapped_fn, **_kwargs):
+        captured["wrapped_fn"] = wrapped_fn
+        return MagicMock()
+
+    def fake_kernel(mixed_qkv, _b, _a, pool, *_args, **_kwargs):
+        captured["kernel_pool_shape"] = pool.shape
+        return pool, jnp.zeros((mixed_qkv.shape[0], 8))
+
+    pool = jnp.zeros(pool_shape, jnp.float8_e4m3fn)
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("model",))
+    with (
+        set_vllm_model_wrapper_context(mesh=mesh, vllm_config=vllm_config),
+        patch(
+            "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.pallas.jax_op",
+            side_effect=fake_jax_op,
+        ),
+        patch.object(gdn_attention.gdn_v3_wrapper, "fused_conv1d_gdn", fake_kernel),
+    ):
+        attn._build_pooled_gdn_op()
+        new_pool, _ = captured["wrapped_fn"](
+            *(jnp.zeros((4, 8)) for _ in range(3)),  # mixed_qkv, b, a
+            pool,
+            jnp.zeros((8, 1, 4)),  # conv_weight
+            None,  # conv_bias
+            *(jnp.zeros(8) for _ in range(2)),  # A_log, dt_bias
+            *(jnp.zeros(4, jnp.int32) for _ in range(4)),  # per-sequence metadata
+        )
+
+    assert captured["kernel_pool_shape"] == kernel_pool_shape
+    assert new_pool.shape == pool.shape
 
 
 # --- internal prefill checkpoints ---------------------------------------------
