@@ -602,7 +602,10 @@ def lowtok_cap_gap(layer, cap: int) -> str | None:
     """The rule ``check_kernel_threshold`` would refuse for the few-token kernel
     at ``cap`` rows and this kernel on ``layer``, or None: when they meet, or
     when this kernel would not take the layer's steps (the checks
-    ``prebuild_fused_moe_ep`` makes before it calls the check)."""
+    ``prebuild_fused_moe_ep`` makes before it calls the check, except its
+    ``build_ep_mesh() is None`` return: that call is a collective, and it
+    returns None only without an EP group, at expert-parallel size 1, where
+    the Qwen3.5 rule sets no cap)."""
     if not (envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_KERNEL_IMPL == "v3"):
         return None
     if _pcp_size(layer) > 1:

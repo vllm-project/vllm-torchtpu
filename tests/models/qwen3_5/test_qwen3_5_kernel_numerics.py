@@ -37,6 +37,8 @@ def _mains_default(monkeypatch):
     monkeypatch.setattr(
         fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
     )
+    monkeypatch.setattr(fused_moe_gmm, "_LOWTOK_ROW_CAPS", {})
+    monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", 0)
 
 
 def _model(arch):
@@ -54,6 +56,7 @@ def test_qwen3_5_takes_the_reciprocal_scale_and_streamed_slabs():
     assert hooks.apply_kernel_numerics(_model(QWEN35)) is True
     assert util.RECIPROCAL_SCALE is True
     assert fused_moe_gmm.gmm_fp8_moe_schedule() == (True, True)
+    assert fused_moe_gmm.lowtok_row_cap(8) == 448
 
 
 @pytest.mark.parametrize("arch", ["DeepseekV3ForCausalLM", "Qwen3MoeForCausalLM"])
@@ -63,6 +66,7 @@ def test_other_models_keep_mains_arithmetic_and_code(arch):
     assert hooks.apply_kernel_numerics(_model(arch)) is False
     assert util.RECIPROCAL_SCALE is False
     assert fused_moe_gmm.gmm_fp8_moe_schedule() == (False, False)
+    assert fused_moe_gmm.lowtok_row_cap(8) == 0
 
 
 def test_qwen3_5_on_another_device_keeps_mains_arithmetic_and_code(monkeypatch):
@@ -70,6 +74,7 @@ def test_qwen3_5_on_another_device_keeps_mains_arithmetic_and_code(monkeypatch):
     assert hooks.apply_kernel_numerics(_model(QWEN35)) is False
     assert util.RECIPROCAL_SCALE is False
     assert fused_moe_gmm.gmm_fp8_moe_schedule() == (False, False)
+    assert fused_moe_gmm.lowtok_row_cap(8) == 0
 
 
 def test_a_config_without_architectures_keeps_mains_arithmetic_and_code():
@@ -80,12 +85,14 @@ def test_a_config_without_architectures_keeps_mains_arithmetic_and_code():
     assert hooks.apply_kernel_numerics(stand_in) is False
     assert util.RECIPROCAL_SCALE is False
     assert fused_moe_gmm.gmm_fp8_moe_schedule() == (False, False)
+    assert fused_moe_gmm.lowtok_row_cap(8) == 0
 
 
 def test_waits_for_a_model_config():
     assert hooks.apply_kernel_numerics(None) is False
     assert util.RECIPROCAL_SCALE is False
     assert fused_moe_gmm.gmm_fp8_moe_schedule() == (False, False)
+    assert fused_moe_gmm.lowtok_row_cap(8) == 0
 
 
 def test_a_later_qwen3_5_load_in_the_process_still_takes_them(monkeypatch):
@@ -104,3 +111,4 @@ def test_a_later_qwen3_5_load_in_the_process_still_takes_them(monkeypatch):
     assert TARGET in patch_registry._applied
     assert util.RECIPROCAL_SCALE is True
     assert fused_moe_gmm.gmm_fp8_moe_schedule() == (True, True)
+    assert fused_moe_gmm.lowtok_row_cap(8) == 448

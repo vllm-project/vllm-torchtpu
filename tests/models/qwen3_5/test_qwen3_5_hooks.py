@@ -481,16 +481,6 @@ def test_pcp4_prefill_leg_hashes_in_whole_scheduler_blocks(shape):
 
 VALIDATION = pathlib.Path(hooks.__file__).parent / "validation"
 POINTS = sorted(VALIDATION.glob("p[0-9][0-9]-*.yaml"))
-# The tables the decode legs' $EXPERT_PLACEMENT_TABLE stands for (README.md):
-# 68 slots per rank (64 experts, 4 copies) on the TP8 points, a permutation of
-# the 512 experts (64 per rank) on the DP4 x TP2 point.
-TP8_TABLE = VALIDATION / "expert_placement_tp8_ep8_agentx_corr_c32.json"
-DP8_TABLE = VALIDATION / "expert_placement_dp8_ep8.json"
-
-
-def placement_table(path: pathlib.Path) -> pathlib.Path:
-    """The table $EXPERT_PLACEMENT_TABLE stands for in this point's decode leg."""
-    return DP8_TABLE if "dp4tp2" in path.stem else TP8_TABLE
 
 
 def _flag(args: list[str], name: str, default: str | None) -> str | None:

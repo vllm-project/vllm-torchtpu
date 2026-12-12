@@ -134,7 +134,8 @@ def armed_lowtok_max_tokens() -> int:
 # a model it was measured on (set_lowtok_row_caps); empty, the default, keeps
 # every model on the grouped path. The FP8 MoE method's few-token prebuild
 # (layers/adapter/quantization/moe_lowtok_scores) arms a layer at its size's
-# cap.
+# cap. Like the rule's other settings, the caps last for the whole process;
+# nothing clears them.
 _LOWTOK_ROW_CAPS: dict[int, int] = {}
 
 

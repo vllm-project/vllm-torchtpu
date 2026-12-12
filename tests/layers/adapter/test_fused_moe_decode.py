@@ -165,7 +165,17 @@ def test_admission_declines_a_layer_with_copy_slots(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "path", ["scores", "v3", "adaptive", "v2", "tp_decode", "collectives", "none"]
+    "path",
+    [
+        "scores",
+        "v3",
+        "adaptive",
+        "v2",
+        "tp_decode",
+        "collectives",
+        "chunk_pipelining",
+        "none",
+    ],
 )
 def test_admission_declines_a_layer_another_path_serves(monkeypatch, path):
     """One MoE decision per layer: apply_monolithic serves these layers by
@@ -197,6 +207,9 @@ def test_admission_declines_a_layer_another_path_serves(monkeypatch, path):
         setattr(qm, moe_tp_decode._OP_ATTR, object())
     elif path == "collectives":
         _setenv(monkeypatch, "TPU_MOE_FP8_ALL_GATHER", "1")
+    elif path == "chunk_pipelining":
+        _setenv(monkeypatch, "TPU_MOE_FP8_ALL_GATHER", "0")
+        _setenv(monkeypatch, "TPU_MOE_COLLECTION_CHUNK_SIZE", "64")
     admitted = bridge._admit(runner, 2)
     assert (admitted is None) is (path != "none")
 
