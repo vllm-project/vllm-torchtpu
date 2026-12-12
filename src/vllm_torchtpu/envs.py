@@ -293,6 +293,7 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS: int = 128
     TPU_SPARSE_MLA_GATHER_RING_BUFFERS: int = 4
     TPU_PREFILL_GATHER_WINDOW_CACHE: bool = False
+    TPU_PREFILL_GATHER_WINDOW_DIRECT: bool = False
     TPU_KV_TRANSFER_PORT: str = "9100"
     TPU_SIDE_CHANNEL_PORT: str = "9600"
     TPU_NODE_ID: int = 0
@@ -1429,6 +1430,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # streams with no live key are not read. Same bytes on every live key.
     "TPU_PREFILL_GATHER_WINDOW_CACHE": env_bool(
         "TPU_PREFILL_GATHER_WINDOW_CACHE", default=False
+    ),
+    # With TPU_PREFILL_GATHER_WINDOW_CACHE on the non-DCP SparseCore path: each
+    # attention call also copies the window into VMEM and takes every token's
+    # run of consecutive newest picks from it, so the gather neither writes
+    # those nope rows to HBM nor does the attention read them back.
+    "TPU_PREFILL_GATHER_WINDOW_DIRECT": env_bool(
+        "TPU_PREFILL_GATHER_WINDOW_DIRECT", default=False
     ),
     # JAX platform selection (e.g., "tpu", "cpu", "proxy")
     "JAX_PLATFORMS": lambda: os.getenv("JAX_PLATFORMS", "").lower(),
