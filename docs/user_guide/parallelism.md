@@ -164,3 +164,5 @@ CPU pin: rank 0 local_rank 0 node 0 cpus [0, 1, ...] (N threads)
 When the node cannot be found or does not overlap the allowed CPUs, the worker logs `CPU pin skipped: ...` and stays unpinned.
 
 With vLLM's `--numa-bind`, the worker logs `CPU pin skipped: --numa-bind is set` and keeps the binding that `numactl` gave it at launch. On TPU, `--numa-bind` also needs `--numa-bind-nodes`, because vLLM cannot detect the node of each TPU device.
+
+With `--additional-config '{"tpu_worker": {"numa_bind": true}}'`, which binds each worker to its chip's node before warmup, the worker logs `CPU pin skipped: tpu_worker.numa_bind is set` and keeps that binding.

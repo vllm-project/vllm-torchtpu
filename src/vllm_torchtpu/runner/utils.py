@@ -38,6 +38,7 @@ from vllm_torchtpu.weight_sync.raiden_worker_sync import (
     RAIDEN_RL_VERIFY_WEIGHTS_KEY,
 )
 from vllm_torchtpu.worker import cpu_pinning
+from vllm_torchtpu.worker.worker_options import SECTION as WORKER_OPTIONS_SECTION
 
 logger = init_logger(__name__)
 
@@ -95,6 +96,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
         FRONTEND_OPTIONS_SECTION,
+        WORKER_OPTIONS_SECTION,
     }
 )
 
