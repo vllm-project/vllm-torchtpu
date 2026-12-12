@@ -66,9 +66,6 @@ def sample_draft_tokens(
     scaled = logits.to(torch.float32) / torch.where(is_greedy, 1.0, temps)
     probs = torch.softmax(scaled, dim=-1)
     # Gumbel-max in logit space: argmax(scaled - log(-log u)) ~ softmax(scaled).
-    # Deliberately not argmax(probs / exp_noise): on TPU a reduction over the
-    # softmax output inside the DSpark draft graph never completes under
-    # EP-DP lockstep (see DSparkProposer), while the logit-space form is fine.
     sampled = torch.argmax(scaled + gumbel_noise_from_uniform(uniform), dim=-1)
     greedy = torch.argmax(logits, dim=-1)
     token_ids = torch.where(is_greedy.squeeze(-1), greedy, sampled)

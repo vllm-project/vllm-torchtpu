@@ -288,12 +288,11 @@ class DSparkProposer(DFlashProposer):
                     draft_tokens, hidden, _ = self._dflash_forward_and_sample(
                         input_ids, positions, block_size, return_logits=True
                     )
+                assert draft_tokens is not None
                 return draft_tokens, hidden
             return super()._draft_forward(
                 forward_context, input_ids, positions, chunk, warmup
             )
-        # Built and materialized before the forward context: inside it they
-        # hang the busy rank under EP-DP lockstep.
         temperatures, uniform = self._draft_sampling_inputs(rows, chunk)
         with forward_context():
             if warmup and not self._dp_lockstep_sharded():
@@ -302,12 +301,16 @@ class DSparkProposer(DFlashProposer):
                 # forward runs the logits variant (above).
                 self._dflash_forward_and_sample(input_ids, positions, block_size)
             # Adaptive verification is off under probabilistic drafting (see
-            # load_model), so `hidden` feeds no confidence computation.
+            # load_model), so `hidden` feeds no confidence computation. Under
+            # EP-DP lockstep it is the program a greedy rank runs (above), so
+            # it keeps the greedy chain; elsewhere it skips it.
             _, hidden, logits = self._dflash_forward_and_sample(
-                input_ids, positions, block_size, return_logits=True
+                input_ids,
+                positions,
+                block_size,
+                return_logits=True,
+                greedy_chain=self._dp_lockstep_sharded(),
             )
-        # Its own program, after the forward context: other splits hang under
-        # EP-DP lockstep or return NaN logits on TPU.
         draft_tokens, draft_probs = self._markov_sample_probs(
             logits, input_ids, block_size, temperatures, uniform
         )
@@ -379,8 +382,8 @@ class DSparkProposer(DFlashProposer):
         self, rows: int, chunk: DraftChunkInputs | None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-row temperatures `[rows, 1]` (0 on padding rows: greedy) and
-        uniform draws `[K, rows, vocab]`. K leads: `[rows, K, vocab]` read as
-        `uniform[:, i]` hangs the TPU draft program under EP-DP lockstep."""
+        uniform draws `[K, rows, vocab]`, K leading so each Markov step reads
+        a contiguous `[rows, vocab]` slice."""
         runner = self.runner
         K = self.speculative_config.num_speculative_tokens
         vocab_size = self.vllm_config.model_config.get_vocab_size()
@@ -539,7 +542,8 @@ class DSparkProposer(DFlashProposer):
         block_size: int,
         *,
         return_logits: Literal[True],
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
+        greedy_chain: bool = True,
+    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]: ...
 
     @tpu_compile
     def _dflash_forward_and_sample(
@@ -549,9 +553,10 @@ class DSparkProposer(DFlashProposer):
         block_size: int,
         *,
         return_logits: bool = False,
+        greedy_chain: bool = True,
     ) -> (
         tuple[torch.Tensor, torch.Tensor]
-        | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]
     ):
         """Backbone forward + sequential greedy Markov sampling, in-graph.
 
@@ -570,8 +575,10 @@ class DSparkProposer(DFlashProposer):
         ``return_logits`` (static; probabilistic drafting) adds a third
         output, the draft logits ``[padded_num_reqs * block_size, vocab]``
         that ``_markov_sample_probs`` samples from, and the second output
-        stays the hidden states.
+        stays the hidden states. With it, ``greedy_chain=False`` (static)
+        skips the Markov chain and returns None for the drafts.
         """
+        assert return_logits or greedy_chain
         assert self.draft_model is not None
         hidden = self.draft_model.model(
             input_ids=input_ids,
@@ -584,6 +591,8 @@ class DSparkProposer(DFlashProposer):
         # Draft-vocab logits for every slot; the Markov bias is added in
         # draft space and ids are remapped to target vocab after argmax.
         logits = self.draft_model.compute_draft_logits(valid_hidden)
+        if not greedy_chain:
+            return None, hidden, logits
         logits_3d = logits.view(padded_num_reqs, block_size, logits.shape[-1])
 
         ids_3d = input_ids[: padded_num_reqs * block_size].view(
@@ -605,15 +614,7 @@ class DSparkProposer(DFlashProposer):
         draft_tokens_chunk = torch.stack(draft_tokens, dim=1)
 
         if return_logits:
-            # TODO: Drop the greedy chain and the `+ 0` from this variant.
-            # They are a workaround: when the program's output is the only
-            # consumer of the logits, a live TPU step returns NaN logits. The
-            # chain consumes them inside the program, and `+ 0` returns them
-            # as their own output buffer. The root cause (torch_tpu or XLA)
-            # is not known. Remove both once a variant that returns the bare
-            # logits passes test_dspark_probabilistic_mixed_batch on TPU;
-            # each probabilistic draft step then skips K greedy Markov steps.
-            return draft_tokens_chunk, hidden, logits + 0
+            return draft_tokens_chunk, hidden, logits
         if not self.use_confidence_head:
             return draft_tokens_chunk, hidden
         sampled_hidden = valid_hidden.view(padded_num_reqs, block_size, -1)[

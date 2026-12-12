@@ -274,12 +274,13 @@ def test_draft_forward_samples_and_records_q_per_chunk():
     calls = []
     events = []
 
-    def fake_logits_graph(input_ids, positions, block_size, *, return_logits=False):
+    def fake_logits_graph(
+        input_ids, positions, block_size, *, return_logits=False, greedy_chain=True
+    ):
         assert return_logits, "a sampled batch runs the logits variant"
+        assert not greedy_chain, "off EP-DP lockstep it skips the greedy chain"
         events.append("forward")
-        rows = input_ids.shape[0] // block_size
-        greedy = torch.zeros((rows, K), dtype=torch.int64)
-        return greedy, None, torch.zeros((input_ids.shape[0], V))
+        return None, None, torch.zeros((input_ids.shape[0], V))
 
     def fake_sample_graph(logits, input_ids, block_size, temperatures, uniform):
         events.append("sample")
@@ -303,8 +304,7 @@ def test_draft_forward_samples_and_records_q_per_chunk():
         out, _ = p._draft_forward(_recording_context(events), ids, ids, chunk)
         assert out.shape == (rows, K)
         # Sampling inputs are built before the forward context, and sampling
-        # runs after it: inside it, both hang a busy rank under EP-DP
-        # lockstep.
+        # runs after it.
         assert events == ["inputs", "enter", "forward", "exit", "sample"]
     # Each chunk's temperature upload, then its q's start row, holds its
     # host source until the runner's next input-staging fence.
@@ -475,12 +475,17 @@ def test_draft_buckets_sample_up_to_the_reserved_rows(monkeypatch, bucket, sampl
     monkeypatch.setattr(dspark_module.logger, "warning", warn)
     calls = []
 
-    def forward(input_ids, positions, block_size, *, return_logits=False):
-        calls.append("logits" if return_logits else "greedy")
+    def forward(
+        input_ids, positions, block_size, *, return_logits=False, greedy_chain=True
+    ):
         tokens = torch.zeros((input_ids.shape[0] // block_size, K), dtype=torch.int64)
-        if return_logits:
-            return tokens, None, torch.zeros((input_ids.shape[0], V))
-        return tokens, None
+        if not return_logits:
+            calls.append("greedy")
+            return tokens, None
+        # "logits-only" skips the greedy chain.
+        calls.append("logits" if greedy_chain else "logits-only")
+        logits = torch.zeros((input_ids.shape[0], V))
+        return (tokens if greedy_chain else None), None, logits
 
     def sample(logits, input_ids, block_size, temperatures, uniform):
         calls.append("sample")
@@ -497,7 +502,7 @@ def test_draft_buckets_sample_up_to_the_reserved_rows(monkeypatch, bucket, sampl
     p._markov_sample_probs = sample
     rows = bucket // p.block_size
     p._dummy_draft_forward(num_tokens=bucket, use_max_model_len=True, sync=True)
-    precompile = ["greedy", "logits", "sample"] if sampled else ["greedy"]
+    precompile = ["greedy", "logits-only", "sample"] if sampled else ["greedy"]
     assert calls == precompile
     assert writes == ([(rows, [0])] if sampled else [])
     # A live chunk at that bucket: rows - 1 requests pad to it.
@@ -505,7 +510,7 @@ def test_draft_buckets_sample_up_to_the_reserved_rows(monkeypatch, bucket, sampl
     ids = torch.zeros(rows * p.block_size, dtype=torch.int32)
     p._draft_forward(contextlib.nullcontext, ids, ids, chunk)
     if sampled:
-        assert calls == precompile + ["logits", "sample"]
+        assert calls == precompile + ["logits-only", "sample"]
         assert writes == [(rows, [0])] * 2
         assert p._draft_probs_rows == {f"r{r}": r for r in range(rows - 1)}
         warn.assert_not_called()
@@ -548,8 +553,9 @@ def test_warmup_draft_probs_runs_the_verify_gather(monkeypatch):
 @pytest.mark.parametrize(
     "sync,lockstep,graphs",
     [
-        (True, False, ["greedy", "logits", "sample"]),
-        # Under lockstep no live forward runs the greedy graph.
+        (True, False, ["greedy", "logits-only", "sample"]),
+        # Under lockstep no live forward runs the greedy graph, and the
+        # sampling forward keeps the greedy chain a padding replay runs.
         (True, True, ["logits", "sample"]),
         (False, False, ["greedy"]),
         (False, True, ["logits"]),
@@ -572,12 +578,17 @@ def test_dummy_draft_forward_precompiles_the_probabilistic_programs(
     monkeypatch.setattr(dflash_module, "synchronize_tensors", lambda *a, **k: None)
     calls = []
 
-    def forward(input_ids, positions, block_size, *, return_logits=False):
-        calls.append("logits" if return_logits else "greedy")
+    def forward(
+        input_ids, positions, block_size, *, return_logits=False, greedy_chain=True
+    ):
         tokens = torch.zeros((input_ids.shape[0] // block_size, K), dtype=torch.int64)
-        if return_logits:
-            return tokens, None, torch.zeros((input_ids.shape[0], V))
-        return tokens, None
+        if not return_logits:
+            calls.append("greedy")
+            return tokens, None
+        # "logits-only" skips the greedy chain.
+        calls.append("logits" if greedy_chain else "logits-only")
+        logits = torch.zeros((input_ids.shape[0], V))
+        return (tokens if greedy_chain else None), None, logits
 
     def sample(logits, input_ids, block_size, temperatures, uniform):
         calls.append("sample")
@@ -1041,9 +1052,16 @@ def test_draft_step_scores_each_slot_from_its_hidden_and_previous_token():
     # The probabilistic variant drafts the same greedy chain and also hands
     # out the draft logits.
     drafts, hidden, logits = forward(p, input_ids, positions, 3, return_logits=True)
+    assert drafts is not None
     assert drafts.tolist() == [[1, 2, 3], [4, 5, 6]]
     assert hidden.shape == (6, 2)
     assert torch.equal(logits, p.draft_model.compute_draft_logits(hidden))
+    # Without the chain it hands out the same logits and no drafts.
+    drafts, _, chainless_logits = forward(
+        p, input_ids, positions, 3, return_logits=True, greedy_chain=False
+    )
+    assert drafts is None
+    assert torch.equal(chainless_logits, logits)
 
     p.use_confidence_head = True
     drafts, confidence = forward(p, input_ids, positions, 3)
