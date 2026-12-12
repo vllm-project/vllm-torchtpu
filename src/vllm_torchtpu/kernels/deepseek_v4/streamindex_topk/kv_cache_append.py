@@ -43,6 +43,11 @@ So the kernel works in *granules*, the smallest DMA-addressable unit: a quad
     in waves of up to `_MAX_WAVE` runs; every wave reads all its partial
     granules, waits for them, blends, writes, and waits for all writes.
 
+A `SEQ_ALONG_LANE` call of more than one tile (prefill) walks runs instead of
+tokens (`_find_runs_jump`): a run that fills the rest of its granule is taken in
+one step and skipped tokens are passed over, and runs are written from where
+they sit in the source instead of being compacted first.
+
 Both steps run in the kernel. Building the run table in XLA instead
 (`searchsorted` + gathers) measured ~120 µs at 1024 tokens on TPU7x; the
 scalar walk costs ~13 µs there and ~1 µs for a 16-token decode step. Writing
@@ -452,6 +457,69 @@ def _find_runs_nomove(
     return num_runs, cur_src_end
 
 
+def _find_runs_jump(
+    ops: _SalTiles,
+    dst_ref: Any,
+    next_valid_ref: Any,
+    run_src_ref: Any,
+    run_dst_ref: Any,
+    run_len_ref: Any,
+    *,
+    num_rows: int,
+) -> tuple[jax.Array, jax.Array]:
+    """`_find_runs_nomove`, but a run that fills the rest of its granule from
+    consecutive tokens is taken in one step, and skipped tokens are passed over
+    to the next writable one (`next_valid_ref`), so the walk costs about one
+    step per run instead of one per token.
+
+    Taking `L` tokens at once is exact under the writer's contract: if token
+    `tok + L - 1` lands on `row + L - 1` in the same granule as token `tok`,
+    the tokens between are writable and consecutive (one run per granule).
+    """
+    num_tokens = dst_ref.shape[0]
+    g = ops.granule
+
+    def _cond(carry):
+        return carry[0] < num_tokens
+
+    def _body(carry):
+        tok, num_runs, cur_src_end, next_row, cur_len = carry
+        row = dst_ref[tok]
+        valid = (row >= 0) & (row < num_rows)
+        starts = valid & ((row != next_row) | (row % g == 0))
+        continues = valid & (~starts)
+        span = jnp.where(valid, jnp.minimum(g - row % g, num_tokens - tok), 1)
+        jump = starts & (dst_ref[tok + span - 1] == row + span - 1)
+        step = jnp.where(jump, span, 1)
+        run_src_ref[num_runs] = tok
+        run_dst_ref[num_runs] = row
+        new_len = jnp.where(starts, step, jnp.where(continues, cur_len + 1, cur_len))
+        len_slot = jnp.where(continues, jnp.maximum(num_runs - 1, 0), num_runs)
+        run_len_ref[len_slot] = new_len
+
+        @pl.when(continues & (tok != cur_src_end))
+        def _():
+            ops.move_token(tok, cur_src_end)
+
+        new_src_end = jnp.where(
+            starts, tok + step, jnp.where(continues, cur_src_end + 1, cur_src_end)
+        )
+        next_tok = jnp.where(valid, tok + step, next_valid_ref[tok])
+        return (
+            next_tok,
+            num_runs + starts.astype(jnp.int32),
+            new_src_end,
+            jnp.where(valid, row + step, next_row),
+            new_len,
+        )
+
+    zero = jnp.int32(0)
+    _, num_runs, cur_src_end, _, _ = lax.while_loop(
+        _cond, _body, (zero, zero, zero, jnp.int32(-1), zero)
+    )
+    return num_runs, cur_src_end
+
+
 def _write_runs(
     ops: _HasQuads | _SalTiles,
     num_runs: jax.Array,
@@ -568,7 +636,6 @@ def _sal_kernel(
     cache_ref,
     run_src_ref,
     run_dst_ref,
-    transposed_ref,
     k_sal_ref,
     rmw_ref,
     sems,
@@ -576,9 +643,8 @@ def _sal_kernel(
     page_size: int,
     transpose_groups: int,
     wave: int,
-    mask_scale_tail: bool = False,
-    short_run_fast_path: bool = True,
 ) -> None:
+    """The compacting writer (`_find_runs`), without the short-run fast path."""
     del cache_in_ref
     sublane_groups = cache_ref.shape[1]
 
@@ -588,42 +654,82 @@ def _sal_kernel(
         blk = jnp.swapaxes(k_ref[b], 0, 1).reshape(
             transpose_groups, _KV_PACKING, _LANES
         )[:sublane_groups]
+        k_sal_ref[:, :, pl.ds(pl.multiple_of(b * _LANES, _LANES), _LANES)] = blk
+        return None
+
+    lax.fori_loop(0, k_ref.shape[0], _transpose, None)
+    ops = _SalTiles(
+        k_sal_ref,
+        cache_ref,
+        rmw_ref,
+        page_size,
+        short_run_fast_path=False,
+    )
+    num_runs = _find_runs(
+        ops,
+        dst_ref,
+        run_src_ref,
+        run_dst_ref,
+        num_rows=cache_ref.shape[0] * page_size,
+    )
+    _write_runs(
+        ops,
+        num_runs,
+        run_src_ref,
+        run_dst_ref,
+        sems.at[0],
+        sems.at[1],
+        wave=wave,
+    )
+
+
+def _sal_kernel_nomove(
+    *refs,
+    page_size: int,
+    transpose_groups: int,
+    wave: int,
+    mask_scale_tail: bool = False,
+    jump: bool = False,
+) -> None:
+    """The short-run writer: runs stay where they are in `src` (`move_token`
+    only for a run whose tokens are not adjacent there). With `jump`, the walk
+    is `_find_runs_jump`, whose `next_valid` table is the second scalar operand.
+    """
+    if jump:
+        dst_ref, next_valid_ref, *refs = refs
+    else:
+        dst_ref, *refs = refs
+    (
+        k_ref,
+        cache_in_ref,
+        cache_ref,
+        run_src_ref,
+        run_dst_ref,
+        run_len_ref,
+        transposed_ref,
+        k_sal_ref,
+        rmw_ref,
+        sems,
+    ) = refs
+    del cache_in_ref
+    sublane_groups = cache_ref.shape[1]
+
+    # Transpose the token-major `(128, W)` blocks into the cache layout
+    # `(sublane_groups, 4, 128)` on demand, so every later step is
+    # lane-indexed by token.
+    def _transpose(b, _):
+        blk = jnp.swapaxes(k_ref[b], 0, 1).reshape(
+            transpose_groups, _KV_PACKING, _LANES
+        )[:sublane_groups]
         if mask_scale_tail:
             grp = lax.broadcasted_iota(jnp.int32, blk.shape, 0)
             sub = lax.broadcasted_iota(jnp.int32, blk.shape, 1)
             blk = jnp.where((grp == sublane_groups - 1) & (sub > 0), 0, blk)
-        if short_run_fast_path and k_sal_ref.shape[2] == _LANES:
+        if k_ref.shape[0] == 1:
             k_sal_ref[...] = blk
         else:
             k_sal_ref[:, :, pl.ds(pl.multiple_of(b * _LANES, _LANES), _LANES)] = blk
         return None
-
-    if not short_run_fast_path:
-        lax.fori_loop(0, k_ref.shape[0], _transpose, None)
-        ops = _SalTiles(
-            k_sal_ref,
-            cache_ref,
-            rmw_ref,
-            page_size,
-            short_run_fast_path=False,
-        )
-        num_runs = _find_runs(
-            ops,
-            dst_ref,
-            run_src_ref,
-            run_dst_ref,
-            num_rows=cache_ref.shape[0] * page_size,
-        )
-        _write_runs(
-            ops,
-            num_runs,
-            run_src_ref,
-            run_dst_ref,
-            sems.at[0],
-            sems.at[1],
-            wave=wave,
-        )
-        return
 
     def _ensure_blocks_transposed(target_blocks):
         done = transposed_ref[0]
@@ -645,85 +751,16 @@ def _sal_kernel(
         ensure_blocks_transposed=_ensure_blocks_transposed,
         short_run_fast_path=True,
     )
-    num_runs = _find_runs(
-        ops,
-        dst_ref,
-        run_src_ref,
-        run_dst_ref,
-        num_rows=cache_ref.shape[0] * page_size,
-    )
-
-    @pl.when(num_runs > 0)
-    def _():
-        num_valid = run_src_ref[num_runs]
-        _ensure_blocks_transposed((num_valid + _LANES - 1) >> 7)
-        _write_runs(
-            ops,
-            num_runs,
-            run_src_ref,
-            run_dst_ref,
-            sems.at[0],
-            sems.at[1],
-            wave=wave,
+    walk_refs = (run_src_ref, run_dst_ref, run_len_ref)
+    num_rows = cache_ref.shape[0] * page_size
+    if jump:
+        num_runs, cur_src_end = _find_runs_jump(
+            ops, dst_ref, next_valid_ref, *walk_refs, num_rows=num_rows
         )
-
-
-def _sal_kernel_nomove(
-    dst_ref,
-    k_ref,
-    cache_in_ref,
-    cache_ref,
-    run_src_ref,
-    run_dst_ref,
-    run_len_ref,
-    transposed_ref,
-    k_sal_ref,
-    rmw_ref,
-    sems,
-    *,
-    page_size: int,
-    transpose_groups: int,
-    wave: int,
-    mask_scale_tail: bool = False,
-) -> None:
-    del cache_in_ref
-    sublane_groups = cache_ref.shape[1]
-
-    def _transpose_block0():
-        blk = jnp.swapaxes(k_ref[0], 0, 1).reshape(
-            transpose_groups, _KV_PACKING, _LANES
-        )[:sublane_groups]
-        if mask_scale_tail:
-            grp = lax.broadcasted_iota(jnp.int32, blk.shape, 0)
-            sub = lax.broadcasted_iota(jnp.int32, blk.shape, 1)
-            blk = jnp.where((grp == sublane_groups - 1) & (sub > 0), 0, blk)
-        k_sal_ref[...] = blk
-
-    def _ensure_blocks_transposed(target_blocks):
-        done = transposed_ref[0]
-
-        @pl.when(done < target_blocks)
-        def _():
-            _transpose_block0()
-            transposed_ref[0] = target_blocks
-
-    transposed_ref[0] = 0
-    ops = _SalTiles(
-        k_sal_ref,
-        cache_ref,
-        rmw_ref,
-        page_size,
-        ensure_blocks_transposed=_ensure_blocks_transposed,
-        short_run_fast_path=True,
-    )
-    num_runs, cur_src_end = _find_runs_nomove(
-        ops,
-        dst_ref,
-        run_src_ref,
-        run_dst_ref,
-        run_len_ref,
-        num_rows=cache_ref.shape[0] * page_size,
-    )
+    else:
+        num_runs, cur_src_end = _find_runs_nomove(
+            ops, dst_ref, *walk_refs, num_rows=num_rows
+        )
 
     @pl.when(num_runs > 0)
     def _():
@@ -760,8 +797,15 @@ def _run_table_shapes(num_tokens: int) -> list[Any]:
     return [pltpu.SMEM((num_tokens + 1,), jnp.int32)] * 2
 
 
-def _has_launch(cache_kv: jax.Array, rows: jax.Array, *, page_size: int, wave: int):
-    """`HEAD_ALONG_SUBLANE`: `(staged source, kernel, scratch shapes)`."""
+def _has_launch(
+    cache_kv: jax.Array,
+    rows: jax.Array,
+    dst_rows: jax.Array,
+    *,
+    page_size: int,
+    wave: int,
+):
+    """`HEAD_ALONG_SUBLANE`: `(staged source, kernel, scratch, scalar operands)`."""
     num_tokens, lkv_dim = rows.shape
     padded_tokens = _align_to(num_tokens, _KV_PACKING)
     rmw_bytes = wave * _KV_PACKING * lkv_dim
@@ -780,18 +824,19 @@ def _has_launch(cache_kv: jax.Array, rows: jax.Array, *, page_size: int, wave: i
         pltpu.SemaphoreType.DMA((2,)),
     ]
     kernel = functools.partial(_has_kernel, page_size=page_size, wave=wave)
-    return k_in, kernel, scratch_shapes
+    return k_in, kernel, scratch_shapes, (dst_rows,)
 
 
 def _sal_launch(
     cache_kv: jax.Array,
     rows: jax.Array,
+    dst_rows: jax.Array,
     *,
     page_size: int,
     wave: int,
     short_run_fast_path: bool = True,
 ):
-    """`SEQ_ALONG_LANE`: `(staged source, kernel, scratch shapes)`."""
+    """`SEQ_ALONG_LANE`: `(staged source, kernel, scratch, scalar operands)`."""
     num_tokens, width = rows.shape
     sublane_groups = cache_kv.shape[1]
     head_dim = (sublane_groups - 1) * _KV_PACKING
@@ -820,16 +865,21 @@ def _sal_launch(
             rows[:, : head_dim + 1],
             ((0, row_pad), (0, transpose_width - (head_dim + 1))),
         )
-    use_nomove = short_run_fast_path and num_tokens <= _LANES
     k_in = k_2d.reshape(padded_tokens // _LANES, _LANES, transpose_width)
     tokens_shape = (sublane_groups, _KV_PACKING, padded_tokens)
-    if use_nomove:
+    scalars = (dst_rows,)
+    if short_run_fast_path:
+        # Past one tile (prefill), a per-token walk dominates the call: walk runs.
+        jump = num_tokens > _LANES
+        if jump:
+            scalars += (_next_writable(dst_rows, cache_kv.shape[0] * page_size),)
         kernel = functools.partial(
             _sal_kernel_nomove,
             page_size=page_size,
             transpose_groups=transpose_width // _KV_PACKING,
             wave=wave,
             mask_scale_tail=mask_scale_tail,
+            jump=jump,
         )
         scratch_shapes = _run_table_shapes(num_tokens) + [
             pltpu.SMEM((num_tokens + 1,), jnp.int32),  # run_len
@@ -844,16 +894,22 @@ def _sal_launch(
             page_size=page_size,
             transpose_groups=transpose_width // _KV_PACKING,
             wave=wave,
-            mask_scale_tail=mask_scale_tail,
-            short_run_fast_path=short_run_fast_path,
         )
         scratch_shapes = _run_table_shapes(num_tokens) + [
-            pltpu.SMEM((1,), jnp.int32),  # transposed block counter
             pltpu.VMEM(tokens_shape, cache_kv.dtype),  # transposed source
             pltpu.VMEM((wave, sublane_groups, _KV_PACKING, _LANES), cache_kv.dtype),
             pltpu.SemaphoreType.DMA((2,)),
         ]
-    return k_in, kernel, scratch_shapes
+    return k_in, kernel, scratch_shapes, scalars
+
+
+def _next_writable(dst_rows: jax.Array, num_rows: int) -> jax.Array:
+    """`[T]`: for each token, the first writable token after it (`T` if none)."""
+    num_tokens = dst_rows.shape[0]
+    valid = (dst_rows >= 0) & (dst_rows < num_rows)
+    idx = jnp.where(valid, jnp.arange(num_tokens, dtype=jnp.int32), num_tokens)
+    after = jnp.concatenate([idx[1:], jnp.full((1,), num_tokens, jnp.int32)])
+    return lax.cummin(after, reverse=True)
 
 
 def check_scatter_rows_supported(
@@ -954,18 +1010,21 @@ def scatter_rows(
         )
 
     wave = min(num_tokens, _MAX_WAVE)
+    dst_rows = dst_rows.astype(jnp.int32)
     if layout == KVLayout.SEQ_ALONG_LANE:
-        k_in, kernel, scratch_shapes = _sal_launch(
+        k_in, kernel, scratch_shapes, scalars = _sal_launch(
             cache_kv,
             src if short_run_fast_path else _format_rows(src, cache_kv, layout),
+            dst_rows,
             page_size=page_size,
             wave=wave,
             short_run_fast_path=short_run_fast_path,
         )
     else:
-        k_in, kernel, scratch_shapes = _has_launch(
+        k_in, kernel, scratch_shapes, scalars = _has_launch(
             cache_kv,
             _format_rows(src, cache_kv, layout),
+            dst_rows,
             page_size=page_size,
             wave=wave,
         )
@@ -976,7 +1035,7 @@ def scatter_rows(
         kernel,
         out_shape=jax.ShapeDtypeStruct(cache_kv.shape, cache_kv.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1,
+            num_scalar_prefetch=len(scalars),
             in_specs=[
                 pl.BlockSpec(
                     k_in.shape,
@@ -993,9 +1052,9 @@ def scatter_rows(
             dimension_semantics=("arbitrary",),
             disable_bounds_checks=True,
         ),
-        input_output_aliases={2: 0},
+        input_output_aliases={len(scalars) + 1: 0},
         name="indexer_k_scatter_rows",
-    )(dst_rows.astype(jnp.int32), k_in, cache_kv)
+    )(*scalars, k_in, cache_kv)
 
 
 def coalesced_kv_append(
