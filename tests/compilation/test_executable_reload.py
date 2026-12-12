@@ -591,6 +591,38 @@ class TestReloadCompiledExecutable:
         else:
             assert not artifact.exists()
 
+    @pytest.mark.parametrize("entry_point", ["compile", "load"])
+    def test_failed_reload_recompiles_with_the_ints_inlined(
+        self, tmp_path, monkeypatch, reload_state, entry_point
+    ):
+        """The recompile after a failed reload compiles a single-size graph with
+        its int inputs inlined, as the first compile did."""
+        from vllm.compilation.piecewise_backend import create_concrete_args
+        from vllm.config.utils import Range
+
+        from tests.compilation.test_tpu_compiler import _sp_chunk_graph
+
+        backend = _FakeTpuBackend(reload_state, 9, fail_wrap=frozenset({0}))
+        s72_uses = []
+
+        def recording_backend(graph, example_inputs):
+            s72 = next(node for node in graph.graph.nodes if node.name == "s72")
+            s72_uses.append(len(s72.users))
+            return backend(graph, example_inputs)
+
+        self._install(monkeypatch, recording_backend)
+        size = 512
+        graph = _sp_chunk_graph(size)
+        args = create_concrete_args(graph, size)
+        if entry_point == "compile":
+            _adaptor().compile(graph, args, {}, Range(size, size))
+        else:
+            handle = ("bucket", str(tmp_path / "missing"), False)
+            _adaptor(tmp_path).load(handle, graph, args, 0, Range(size, size))
+
+        assert backend.calls == 2
+        assert s72_uses == [0, 0]
+
     def test_release_entry_executables_clears_every_leaf_once(self):
         """Shared and cyclic splits are visited once; `NoOpCompiledArtifact`
         and empty results are skipped."""
