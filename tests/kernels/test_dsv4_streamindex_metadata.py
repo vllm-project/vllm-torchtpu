@@ -853,6 +853,112 @@ class ServingShapeSmemTest(parameterized.TestCase):
                     self.assertLess(3 * max_steps * 4 + page_table, self.SMEM_BYTES)
 
 
+class LongContextScheduleTest(parameterized.TestCase):
+    """A 1M-token stage with no context parallelism against TPU7x smem.
+
+    A pipeline stage holds every page of a 1M-token sequence (4096 pages of
+    256 tokens). The passes are the ones `streamindex_topk` runs for the PP8
+    prefill: 16 sequences, TPU_STREAMIDX_CHUNK_TOKENS=1024,
+    TPU_STREAMIDX_MIXED_KV_PAGES=4 and the 4-page DECODE blocks
+    `_streamidx_block_sizes` picks. get_tpu_info is pinned to TPU7x, so the
+    smem check runs on CPU.
+    """
+
+    PAGE = 256
+    PAGES = 4096
+    SEQS = 16
+    T = 4096
+    CHUNK = 1024
+
+    def setUp(self):
+        super().setUp()
+        v7x = metadata.pltpu.get_tpu_info_for_chip(metadata.pltpu.ChipVersion.TPU_7X, 1)
+        patcher = mock.patch.object(metadata.pltpu, "get_tpu_info", return_value=v7x)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.smem = v7x.smem_capacity_bytes
+
+    def _meta(self, bkv_pages, static_q_len=None, seq_batch_size=1, t=None, **lens):
+        t = t or self.T
+        # As `streamindex_topk` chunks: an unchunked bucket is one None start.
+        if t % self.CHUNK or t == self.CHUNK:
+            starts, chunk_tokens = (None,), t
+        else:
+            starts, chunk_tokens = tuple(range(0, t, self.CHUNK)), self.CHUNK
+        return metadata.compute_metadata(
+            seq_lens=lens.get("seq_lens", jnp.zeros((self.SEQS,), jnp.int32)),
+            cu_q_lens=lens.get("cu", jnp.zeros((self.SEQS + 1,), jnp.int32)),
+            start_seq_idx=0,
+            end_seq_idx=self.SEQS,
+            bq_sz=1 if static_q_len == 1 else 128,
+            bkv_sz=bkv_pages * self.PAGE,
+            pages_per_seq=self.PAGES,
+            page_size=self.PAGE,
+            max_num_tokens=t,
+            static_q_len=static_q_len,
+            seq_batch_size=seq_batch_size,
+            chunk_token_start=starts,
+            chunk_tokens=chunk_tokens,
+            branchless=static_q_len is None,
+        )
+
+    def test_half_budget_refused_the_served_schedule(self):
+        """The old check: half of smem holds 20352 steps here, not 52224."""
+        self.assertEqual(metadata.generate_max_steps(self.SEQS, self.PAGES), 20352)
+
+    @parameterized.named_parameters(
+        ("mixed_t4096", 4096, 4, None, 1, 52224),
+        ("mixed_t2048", 2048, 4, None, 1, 33792),
+        ("mixed_t1024", 1024, 4, None, 1, 24576),
+        ("mixed_t512", 512, 4, None, 1, 20480),
+        ("decode_t4096", 4096, 4, 1, 4, 7168),
+        ("decode_rem_t4096", 4096, 4, 1, 1, 19456),
+        ("decode_rem_two_kv_pages", 4096, 2, 1, 1, 38912),
+        # TPU_STREAMIDX_MIXED_KV_PAGES unset: the block sizes widen instead.
+        ("mixed_t4096_sixteen_kv_pages", 4096, 16, None, 1, 13312),
+    )
+    def test_pp8_prefill_passes_fit(
+        self, t, bkv_pages, static_q_len, seq_batch_size, max_steps
+    ):
+        meta_ = self._meta(bkv_pages, static_q_len, seq_batch_size, t=t)
+        self.assertEqual(meta_.bq_idx.shape[0], max_steps)
+        num_chunks = meta_.num_steps.shape[0]
+        need = metadata._schedule_smem_bytes(
+            max_steps, self.SEQS, self.PAGES, num_chunks
+        )
+        self.assertLessEqual(need, self.smem - metadata._SMEM_MARGIN_BYTES)
+
+    def test_1m_context_mixed_pass_at_two_kv_pages_names_the_knob(self):
+        with self.assertRaisesRegex(ValueError, "TPU_STREAMIDX_MIXED_KV_PAGES"):
+            self._meta(2)
+
+    def test_without_a_tpu_the_check_is_skipped(self):
+        with mock.patch.object(
+            metadata.pltpu, "get_tpu_info", side_effect=ValueError("no TPU")
+        ):
+            meta_ = self._meta(2)
+        self.assertEqual(meta_.bq_idx.shape[0], 104448)
+
+    @parameterized.parameters(range(12))
+    def test_whole_schedule_bound_never_outruns_its_arrays(self, seed):
+        """Ragged batches at 1M context: every chunk's steps fit the arrays.
+
+        The kernel runs `num_steps` steps per chunk and never clamps them, so
+        a bound below the real count would index past the schedule arrays.
+        Every sequence is ~1M tokens long, so each bq block pairs with the
+        full 1024 KV blocks and the seam count decides the total.
+        """
+        rng = np.random.default_rng(seed)
+        cuts = np.sort(rng.choice(np.arange(1, self.T), self.SEQS - 1, replace=False))
+        cu = np.concatenate([[0], cuts, [self.T]]).astype(np.int32)
+        kv = self.PAGES * self.PAGE - rng.integers(0, 4 * self.PAGE, size=self.SEQS)
+        seq_lens = np.maximum(kv, np.diff(cu)).astype(np.int32)
+        meta_ = self._meta(4, seq_lens=jnp.array(seq_lens), cu=jnp.array(cu))
+        total = int(np.array(meta_.num_steps).sum())
+        self.assertLessEqual(total, meta_.bq_idx.shape[0])
+        self.assertGreater(total, 0)
+
+
 class SmemBudgetCheckTest(absltest.TestCase):
     """`_check_smem_budget`: raise rather than clamp; skip with no TPU."""
 
@@ -873,21 +979,30 @@ class SmemBudgetCheckTest(absltest.TestCase):
             chunk_tokens=256,
         )
 
+    def _capacity(self, smem_bytes):
+        return mock.patch.object(
+            metadata, "_smem_capacity_bytes", return_value=smem_bytes
+        )
+
+    def _smem_at_budget(self):
+        # `_meta`'s operands: 4 sequences of 64 pages, 1024 steps, 4 chunks.
+        need = metadata._schedule_smem_bytes(1024, 4, 64, 4)
+        return need + metadata._SMEM_MARGIN_BYTES
+
     def test_over_budget_raises_with_the_knob(self):
+        smem = self._smem_at_budget() - 1
         with (
-            mock.patch.object(metadata, "generate_max_steps", return_value=512),
+            self._capacity(smem),
             self.assertRaisesRegex(ValueError, "--block-size"),
         ):
             self._meta()
 
     def test_at_budget_passes(self):
-        with mock.patch.object(metadata, "generate_max_steps", return_value=1024):
+        with self._capacity(self._smem_at_budget()):
             self.assertEqual(self._meta().bq_idx.shape[0], 1024)
 
     def test_no_tpu_skips(self):
-        with mock.patch.object(
-            metadata, "generate_max_steps", side_effect=ValueError("no TPU")
-        ):
+        with self._capacity(None):
             self.assertEqual(self._meta().bq_idx.shape[0], 1024)
 
 

@@ -16,6 +16,7 @@ import os
 import random
 import time
 from collections import Counter, deque
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -26,15 +27,19 @@ from vllm.config import (
     CacheConfig,
     DeviceConfig,
     ModelConfig,
+    ParallelConfig,
     SchedulerConfig,
     VllmConfig,
 )
+from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -559,6 +564,10 @@ def make_scheduler(
     policy: str = "fcfs",
     prefix_caching: bool = True,
     compile_sizes: list[int] | None = None,
+    async_scheduling: bool = True,
+    pipeline_parallel_size: int = 1,
+    scheduler_cls: type = PrefixAwareScheduler,
+    chunk: int = CHUNK,
 ) -> PrefixAwareScheduler:
     model_config = ModelConfig(
         model="facebook/opt-125m",
@@ -572,9 +581,9 @@ def make_scheduler(
         max_num_batched_tokens=budget,
         policy=policy,
         max_model_len=max_model_len,
-        long_prefill_token_threshold=CHUNK,
+        long_prefill_token_threshold=chunk,
         enable_chunked_prefill=True,
-        async_scheduling=True,
+        async_scheduling=async_scheduling,
         is_encoder_decoder=False,
     )
     cache_config = CacheConfig(
@@ -584,12 +593,26 @@ def make_scheduler(
         enable_prefix_caching=prefix_caching,
     )
     cache_config.num_gpu_blocks = num_blocks
-    vllm_config = VllmConfig(
-        model_config=model_config,
-        scheduler_config=scheduler_config,
-        cache_config=cache_config,
-        device_config=DeviceConfig(device="cpu"),
-    )
+    # A pipeline's config check would install its engine-side patches in this
+    # process; the scheduler needs none of them.
+    with (
+        patch.object(
+            type(current_platform),
+            "check_and_update_config",
+            classmethod(lambda cls, vllm_config: None),
+        )
+        if pipeline_parallel_size > 1
+        else nullcontext()
+    ):
+        vllm_config = VllmConfig(
+            model_config=model_config,
+            scheduler_config=scheduler_config,
+            cache_config=cache_config,
+            parallel_config=ParallelConfig(
+                pipeline_parallel_size=pipeline_parallel_size, numa_bind=False
+            ),
+            device_config=DeviceConfig(device="cpu"),
+        )
     if compile_sizes is not None:
         vllm_config.compilation_config.compile_sizes = compile_sizes
     kv_cache_config = KVCacheConfig(
@@ -605,14 +628,15 @@ def make_scheduler(
         ],
     )
     with patch.dict(os.environ, {"VLLM_TPU_FOLLOW_SHARED_PREFIX": str(int(follow))}):
-        scheduler = PrefixAwareScheduler(
+        scheduler = scheduler_cls(
             vllm_config=vllm_config,
             kv_cache_config=kv_cache_config,
             structured_output_manager=StructuredOutputManager(vllm_config),
             block_size=BLOCK,
             log_stats=True,
         )
-    assert scheduler.follow_shared_prefix is follow
+    if scheduler_cls is PrefixAwareScheduler:
+        assert scheduler.follow_shared_prefix is follow
     return scheduler
 
 
@@ -1280,9 +1304,9 @@ def test_a_held_prompt_is_looked_up_once(monkeypatch, short_first):
     parent_and_child(scheduler)
     lookups = []
     look_up = scheduler._look_up_uncached
-    scheduler._look_up_uncached = lambda request: lookups.append(
-        request.request_id
-    ) or look_up(request)
+    scheduler._look_up_uncached = lambda request: (
+        lookups.append(request.request_id) or look_up(request)
+    )
     for _ in range(3):
         assert "child" not in step(scheduler)
     assert lookups == ["child"]
@@ -1464,3 +1488,197 @@ def test_a_short_step_needs_a_compiled_size_below_the_full_step(
 ):
     with pytest.raises(NotImplementedError, match="compile_sizes"):
         short_first_scheduler(monkeypatch, short_step=True, compile_sizes=compile_sizes)
+
+
+# --- Without async scheduling (a pipeline) -----------------------------------
+#
+# A pipeline refuses async scheduling and keeps several steps in flight. The
+# scheduler then sends the first stage the input token of every scheduled
+# position itself, so it must not schedule a decode whose token is still in
+# flight, which AsyncScheduler's output placeholders allow.
+
+
+def _bookkeeping_calls(monkeypatch, async_scheduling: bool) -> list[str]:
+    calls: list[str] = []
+    for cls, name in ((AsyncScheduler, "async"), (Scheduler, "sync")):
+        monkeypatch.setattr(
+            cls,
+            "_update_after_schedule",
+            lambda self, out, name=name: calls.append(f"{name}:schedule"),
+        )
+        monkeypatch.setattr(
+            cls,
+            "_update_request_with_output",
+            lambda self, req, ids, is_stale=False, name=name: (
+                calls.append(f"{name}:output") or (ids, False)
+            ),
+        )
+    s = _make_scheduler([], {})
+    s.scheduler_config = SimpleNamespace(async_scheduling=async_scheduling)
+    s._update_after_schedule(object())
+    s._update_request_with_output(object(), [7])
+    return calls
+
+
+def test_sync_scheduling_skips_async_placeholders(monkeypatch):
+    assert _bookkeeping_calls(monkeypatch, async_scheduling=False) == [
+        "sync:schedule",
+        "sync:output",
+    ]
+
+
+def test_async_scheduling_keeps_async_bookkeeping(monkeypatch):
+    assert _bookkeeping_calls(monkeypatch, async_scheduling=True) == [
+        "async:schedule",
+        "async:output",
+    ]
+
+
+PP_STAGES = 8
+# The buffered hand-off keeps stages + stages // 2 steps in flight
+# (pp_engine.buffered_extra_steps).
+PP_IN_FLIGHT = PP_STAGES + PP_STAGES // 2
+PP_MAX_TOKENS = 4
+
+
+def pp_scheduler(monkeypatch, follow: bool = False, **kwargs) -> PrefixAwareScheduler:
+    """PrefixAwareScheduler as the comparator serves it, scaled to the test's
+    chunk: short prompts first, the shared-prefix hold, one running long
+    prefill with step fill. Follow-shared-prefix is off by default, as on
+    the first pipeline run."""
+    for name, value in {
+        "TPU_PREFIX_AWARE_SHORT_PROMPTS": "first",
+        "TPU_PREFIX_AWARE_SHORT_TOKENS": str(2 * CHUNK),
+        "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX": "1",
+        "TPU_PREFIX_AWARE_MAX_LONG_RUNNING": "1",
+        "TPU_PREFIX_AWARE_LONG_TOKENS": str(4 * CHUNK),
+        "TPU_PREFIX_AWARE_STEP_FILL": "1",
+        "TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK": "0",
+    }.items():
+        monkeypatch.setenv(name, value)
+    return make_scheduler(
+        follow,
+        async_scheduling=False,
+        pipeline_parallel_size=PP_STAGES,
+        **kwargs,
+    )
+
+
+def pp_arrivals(seed: int):
+    """Prompts sharing prefixes, long and short, each ending at least
+    PP_MAX_TOKENS positions before a block boundary so that no decode fills a
+    block (the Worker records prompt blocks only)."""
+    rng = random.Random(seed)
+    arrivals: dict[int, list] = {}
+    roots = [prompt(seed * 100 + i, rng.randrange(8, 80) * BLOCK) for i in range(4)]
+    for n in range(24):
+        tail = prompt(
+            seed * 1000 + n,
+            rng.randrange(1, 12) * BLOCK + rng.randrange(BLOCK - PP_MAX_TOKENS),
+        )
+        if n % 3 == 0:
+            ids = tail
+        else:
+            root = rng.choice(roots)
+            ids = root[: rng.randrange(1, len(root) // BLOCK) * BLOCK] + tail
+        arrivals.setdefault(rng.randrange(0, 60), []).append((f"r{n}", ids))
+    return arrivals
+
+
+def check_pipeline_inputs(out) -> int:
+    """Every scheduled position of a running request comes with its input
+    token, as the first stage needs; returns the decodes checked."""
+    cached = out.scheduled_cached_reqs
+    decodes = 0
+    for i, request_id in enumerate(cached.req_ids):
+        spec = len(out.scheduled_spec_decode_tokens.get(request_id, ()))
+        need = out.num_scheduled_tokens[request_id] - spec
+        got = len(cached.new_token_ids[i])
+        assert got == need, (
+            f"{request_id} is scheduled for {need} positions but the first "
+            f"stage gets {got} input tokens"
+        )
+        decodes += need == 1
+    return decodes
+
+
+def run_pipeline(
+    scheduler, arrivals, depth: int = PP_IN_FLIGHT, max_steps: int = 6000
+) -> tuple[Run, int]:
+    """run_engine with `depth` steps in flight and PP_MAX_TOKENS tokens per
+    request; also returns the decodes check_pipeline_inputs checked."""
+    worker = Worker()
+    requests: dict[str, Request] = {}
+    run = Run()
+    finished: set[str] = set()
+    in_flight = deque()
+    decodes = 0
+    step = 0
+    last_arrival = max(arrivals)
+    while step < max_steps and (
+        step <= last_arrival or scheduler.has_requests() or in_flight
+    ):
+        for request_id, ids in arrivals.get(step, []):
+            requests[request_id] = make_request(request_id, ids, PP_MAX_TOKENS)
+            scheduler.add_request(requests[request_id])
+        out = scheduler.schedule()
+        decodes += check_pipeline_inputs(out)
+        starts = {n.req_id: n.num_computed_tokens for n in out.scheduled_new_reqs}
+        starts.update(
+            zip(
+                out.scheduled_cached_reqs.req_ids,
+                out.scheduled_cached_reqs.num_computed_tokens,
+            )
+        )
+        worker.apply(out, step, requests, run)
+        # A step that schedules nothing lets the oldest step in flight finish,
+        # so the pipeline drains once every request is done.
+        if out.num_scheduled_tokens:
+            in_flight.append((out, starts))
+        if in_flight and (len(in_flight) == depth or not out.num_scheduled_tokens):
+            done, done_starts = in_flight.popleft()
+            engine_outputs = scheduler.update_from_output(
+                done, model_output(done, requests, done_starts)
+            )
+            for outputs in engine_outputs.values():
+                for o in outputs.outputs:
+                    if o.new_token_ids:
+                        run.first_token_step.setdefault(o.request_id, step)
+                    if o.finish_reason is not None:
+                        finished.add(o.request_id)
+        step += 1
+    run.steps = step
+    assert finished == set(requests), "a request never finished"
+    assert step < max_steps, "the pipeline did not drain"
+    return run, decodes
+
+
+@pytest.mark.parametrize("follow", [False, True])
+@pytest.mark.parametrize("seed", range(6))
+def test_a_pipeline_gets_every_input_token_and_every_request_finishes(
+    monkeypatch, seed, follow
+):
+    run, decodes = run_pipeline(pp_scheduler(monkeypatch, follow), pp_arrivals(seed))
+    assert decodes > 0
+    assert run.reads_checked > 0
+    requests = sum(len(v) for v in pp_arrivals(seed).values())
+    assert len(run.first_token_step) == requests
+
+
+def test_async_bookkeeping_starves_a_pipelines_first_stage(monkeypatch):
+    """The check above catches AsyncScheduler's placeholders under a
+    pipeline: without the synchronous bookkeeping a decode is scheduled while
+    its token is in flight."""
+    scheduler = pp_scheduler(monkeypatch)
+    monkeypatch.setattr(
+        type(scheduler),
+        "_update_after_schedule",
+        AsyncScheduler._update_after_schedule,
+    )
+    monkeypatch.setattr(
+        type(scheduler),
+        "_update_request_with_output",
+        AsyncScheduler._update_request_with_output,
+    )
+    with pytest.raises(AssertionError, match="input tokens"):
+        run_pipeline(scheduler, pp_arrivals(0))

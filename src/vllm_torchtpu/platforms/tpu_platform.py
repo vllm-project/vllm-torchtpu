@@ -1299,15 +1299,36 @@ def _configure_short_prefill_first(scheduler_config) -> None:
     )
 
 
-def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
-    """Install the time-budget scheduler for a pipeline and the engine-core
-    hook that times the stages. Off when the env disables it, when the DP
-    scheduler or another scheduler is configured, or when chunked prefill is
-    disabled."""
+def _pipeline_chunk_scheduler_cls(configured):
+    """The time-budget scheduler class a pipeline configured with scheduler
+    ``configured`` runs: TpuPipelineChunkScheduler in place of vLLM's own,
+    PipelinePrefixAwareScheduler in place of PrefixAwareScheduler, and a
+    configured TpuPipelineChunkScheduler subclass as it is. None for any
+    other scheduler."""
     from vllm_torchtpu.core.pp_chunk_scheduler import (
         SCHEDULER_CLS,
-        patch_engine_core_for_pp_chunks,
+        is_chunk_scheduler,
     )
+
+    if configured is None:
+        return SCHEDULER_CLS
+    if is_chunk_scheduler(configured):
+        return configured
+    from vllm_torchtpu.core import pipeline_prefix_aware_scheduler as prefix_aware
+
+    if configured in (prefix_aware.PREFIX_AWARE_CLS, prefix_aware.PrefixAwareScheduler):
+        return prefix_aware.SCHEDULER_CLS
+    return None
+
+
+def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
+    """Install the time-budget scheduler for a pipeline and the engine-core
+    hook that times the stages. A configured PrefixAwareScheduler becomes
+    PipelinePrefixAwareScheduler, which keeps its admission order; a
+    configured TpuPipelineChunkScheduler subclass stays. Off when the env
+    disables it, when the DP scheduler or another scheduler is configured, or
+    when chunked prefill is disabled."""
+    from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
 
     scheduler_config = vllm_config.scheduler_config
     if not envs.TPU_PP_DYNAMIC_CHUNKS:
@@ -1315,7 +1336,8 @@ def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
     if envs.DP_SCHED_ENABLED and vllm_config.parallel_config.data_parallel_size > 1:
         logger.warning("Pipeline chunk sizing is off: the DP scheduler is enabled.")
         return
-    if scheduler_config.scheduler_cls not in (None, SCHEDULER_CLS):
+    scheduler_cls = _pipeline_chunk_scheduler_cls(scheduler_config.scheduler_cls)
+    if scheduler_cls is None:
         logger.warning(
             "Pipeline chunk sizing is off: scheduler %s is configured.",
             scheduler_config.scheduler_cls,
@@ -1328,7 +1350,13 @@ def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
         raise ValueError(
             f"TPU_PP_CHUNK_SLACK must not be negative: {envs.TPU_PP_CHUNK_SLACK}"
         )
-    scheduler_config.scheduler_cls = SCHEDULER_CLS
+    if scheduler_config.scheduler_cls not in (None, scheduler_cls):
+        logger.info(
+            "Pipeline chunk sizing: scheduler %s runs as %s.",
+            scheduler_config.scheduler_cls,
+            scheduler_cls,
+        )
+    scheduler_config.scheduler_cls = scheduler_cls
     patch_engine_core_for_pp_chunks(vllm_config)
 
 

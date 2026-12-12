@@ -22,7 +22,9 @@ then chunks are cut by token count alone.
 import math
 from typing import Any, cast
 
+from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.core.pp_chunks import StepCostModel
@@ -33,13 +35,32 @@ logger = init_logger(__name__)
 SCHEDULER_CLS = "vllm_torchtpu.core.pp_chunk_scheduler.TpuPipelineChunkScheduler"
 
 
+def is_chunk_scheduler(scheduler_cls: Any) -> bool:
+    """Whether ``scheduler_cls``, a class or its qualified name, is
+    TpuPipelineChunkScheduler or a subclass. A name that does not import is
+    not one."""
+    if scheduler_cls is None:
+        return False
+    if scheduler_cls == SCHEDULER_CLS:
+        return True
+    if isinstance(scheduler_cls, str):
+        try:
+            scheduler_cls = resolve_obj_by_qualname(scheduler_cls)
+        except (ImportError, AttributeError, ValueError):
+            return False
+    return isinstance(scheduler_cls, type) and issubclass(
+        scheduler_cls, TpuPipelineChunkScheduler
+    )
+
+
 def uses_dynamic_chunks(vllm_config: Any) -> bool:
-    """Whether this configuration sizes pipeline steps by time; the platform
-    installs the scheduler class only when it does."""
+    """Whether this configuration sizes pipeline steps by time: a pipeline
+    whose scheduler class is TpuPipelineChunkScheduler or a subclass. The
+    platform installs such a class only when it does."""
     return (
         vllm_config is not None
         and vllm_config.parallel_config.pipeline_parallel_size > 1
-        and vllm_config.scheduler_config.scheduler_cls == SCHEDULER_CLS
+        and is_chunk_scheduler(vllm_config.scheduler_config.scheduler_cls)
     )
 
 
@@ -124,8 +145,18 @@ class TpuPipelineChunkScheduler(Scheduler):
         pending = 0
         for request in self.running:
             pending += max(_prefill_end(request) - request.num_computed_tokens, 0)
-        for request in self.waiting:
-            pending += max(_prefill_end(request) - request.num_computed_tokens, 0)
+        # Requests an earlier step skipped wait in a separate queue; count both
+        # queues before the base scheduler scans them. A request still loading
+        # its prefix from a KV connector is left out: its computed tokens are
+        # not known until the load lands, and the loaded part needs no step.
+        for queue in (self.waiting, self.skipped_waiting):
+            for request in queue:
+                if (
+                    getattr(request, "status", None)
+                    == RequestStatus.WAITING_FOR_REMOTE_KVS
+                ):
+                    continue
+                pending += max(_prefill_end(request) - request.num_computed_tokens, 0)
         if pending == 0:
             return None
         granularity = self._cost.granularity

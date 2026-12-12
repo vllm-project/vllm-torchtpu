@@ -36,6 +36,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
 )
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,
@@ -95,6 +96,31 @@ class ShortPromptsFirstScheduler(AsyncScheduler):
             self._connector_tier() if envs.TPU_PREFIX_AWARE_RANK_WITH_TIER else None
         )
         self._tier_prefix_by_request: dict[str, int] = {}
+
+    # Without async scheduling, keep the synchronous scheduler's bookkeeping.
+    # AsyncScheduler adds an output placeholder for every scheduled decode, so
+    # a request is scheduled again before its sampled token comes back. With
+    # several steps in flight (a pipeline, which refuses async scheduling) the
+    # first stage then gets no input token for it and fails in the model
+    # runner's `_update_states`. `super(AsyncScheduler, self)` is the next
+    # class after AsyncScheduler in the method order, vLLM's Scheduler or a
+    # scheduler mixed in before it.
+    def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
+        if self.scheduler_config.async_scheduling:
+            super()._update_after_schedule(scheduler_output)
+        else:
+            super(AsyncScheduler, self)._update_after_schedule(scheduler_output)
+
+    def _update_request_with_output(
+        self, request: Request, new_token_ids: list[int], is_stale: bool = False
+    ) -> tuple[list[int], bool]:
+        if self.scheduler_config.async_scheduling:
+            return super()._update_request_with_output(
+                request, new_token_ids, is_stale=is_stale
+            )
+        return super(AsyncScheduler, self)._update_request_with_output(
+            request, new_token_ids, is_stale=is_stale
+        )
 
     def _connector_tier(self) -> OffloadingConnectorScheduler:
         """The offloading KV connector's scheduler side: the tier admission

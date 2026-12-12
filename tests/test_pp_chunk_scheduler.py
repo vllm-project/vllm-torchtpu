@@ -25,13 +25,19 @@ def _model(attn=1.5e-7, slack=0.1, granularity=4096) -> StepCostModel:
 
 
 def _scheduler(
-    mamba_split=False, cost=None, running=(), waiting=(), step_limit=None
+    mamba_split=False,
+    cost=None,
+    running=(),
+    waiting=(),
+    step_limit=None,
+    skipped_waiting=(),
 ) -> TpuPipelineChunkScheduler:
     scheduler = TpuPipelineChunkScheduler.__new__(TpuPipelineChunkScheduler)
     scheduler._cost = cost
     scheduler._step_limit = step_limit
     scheduler._pp_size = 8
     scheduler.waiting = list(waiting)
+    scheduler.skipped_waiting = list(skipped_waiting)
     scheduler.vllm_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16384),
         parallel_config=SimpleNamespace(pipeline_parallel_size=8),
@@ -232,6 +238,31 @@ def test_the_step_limit_spreads_the_pending_prefill_over_the_stages():
     assert scheduler._step_limit is None
 
 
+def test_skipped_waiting_queue_does_not_shrink_the_pending_work_budget():
+    pending = [_request(0, 65536, f"w{i}") for i in range(4)]
+    scheduler = _scheduler(cost=_model(granularity=2048), waiting=pending)
+    assert scheduler._pending_step_limit() == 16384
+
+    # A request an earlier step skipped sits in skipped_waiting. Queue
+    # placement alone does not consume prompt tokens: it must contribute the
+    # same pending work as any other waiting request.
+    scheduler.waiting = []
+    scheduler.skipped_waiting = pending
+    assert scheduler._pending_step_limit() == 16384
+
+    # Splitting requests across both queues must preserve the same budget.
+    scheduler.waiting = pending[:2]
+    scheduler.skipped_waiting = pending[2:]
+    assert scheduler._pending_step_limit() == 16384
+    scheduler.waiting = []
+
+    # Count only the remaining prompt work, even in the skipped queue.
+    scheduler.skipped_waiting = [_request(24576, 32768)]
+    assert scheduler._pending_step_limit() == 4096
+    scheduler.skipped_waiting = [_decode("done")]
+    assert scheduler._pending_step_limit() is None
+
+
 def test_the_step_limit_keeps_a_prompt_whole_when_halves_are_no_faster():
     # A 4K step costs more than an 8K one: a lone 8K prompt on 4 stages
     # leaves sooner as one step (4 steps of 109 ms) than as two (5 of 118).
@@ -281,6 +312,22 @@ def test_uses_dynamic_chunks_follows_the_installed_scheduler_class():
     assert not uses_dynamic_chunks(_config(cls=None))
     assert not uses_dynamic_chunks(_config(cls="other.Scheduler"))
     assert not uses_dynamic_chunks(None)
+
+
+class _Subclass(TpuPipelineChunkScheduler):
+    pass
+
+
+def test_uses_dynamic_chunks_takes_a_subclass_by_class_or_name():
+    assert uses_dynamic_chunks(_config(cls=TpuPipelineChunkScheduler))
+    assert uses_dynamic_chunks(_config(cls=_Subclass))
+    assert uses_dynamic_chunks(_config(cls=f"{__name__}._Subclass"))
+    assert not uses_dynamic_chunks(_config(pp=1, cls=_Subclass))
+    assert not uses_dynamic_chunks(_config(cls=Scheduler))
+    assert not uses_dynamic_chunks(
+        _config(cls="vllm.v1.core.sched.scheduler.Scheduler")
+    )
+    assert not uses_dynamic_chunks(_config(cls=f"{__name__}.Missing"))
 
 
 class _Executor:
@@ -376,3 +423,19 @@ def test_the_step_estimate_prices_the_step_the_cost_model_sees():
     step.total_num_scheduled_tokens = 20000
     assert scheduler.step_estimate_ms(step) == cost.step_ms(16384, pairs, squares)
     assert _scheduler().step_estimate_ms(step) is None
+
+
+def test_a_request_still_loading_remote_kv_adds_no_pending_work():
+    from vllm.v1.request import RequestStatus
+
+    loading = _request(0, 65536, "loading")
+    loading.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    scheduler = _scheduler(cost=_model(granularity=2048), skipped_waiting=[loading])
+    # Its prefix arrives from the connector; the remaining work is unknown until
+    # the load lands, so it does not size the step.
+    assert scheduler._pending_step_limit() is None
+
+    ready = _request(0, 65536, "ready")
+    scheduler.skipped_waiting = [loading, ready]
+    only_ready = _scheduler(cost=_model(granularity=2048), skipped_waiting=[ready])
+    assert scheduler._pending_step_limit() == only_ready._pending_step_limit()

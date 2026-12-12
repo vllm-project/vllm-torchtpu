@@ -154,26 +154,74 @@ def generate_max_steps(
     return max_steps_ub
 
 
+# Each scalar-prefetch operand takes whole 512-byte units of SMEM, and the
+# compiled program adds spill slots and globals on top (2.7 KiB measured for the
+# StreamIndex top-k program on TPU7x, libtpu 0.0.50; 3200 keeps headroom).
+_SMEM_OPERAND_ALIGN_BYTES = 512
+_SMEM_FIXED_OVERHEAD_BYTES = 3200
+# Headroom kept below SMEM capacity.
+_SMEM_MARGIN_BYTES = 32 * 1024
+
+
+def _schedule_smem_bytes(
+    max_steps: int, num_seqs: int, pages_per_seq: int, num_chunks: int = 1
+) -> int:
+    """SMEM of the scoring kernel's int32 scalar-prefetch operands
+    (`run_scores_kernel` in streamindex_topk.py), plus the compiler's own."""
+    operand_words = (
+        num_seqs,  # seq_lens
+        num_seqs * pages_per_seq,  # page_indices
+        num_seqs + 1,  # cu_q_lens
+        3,  # start_seq_idx, end_seq_idx, chunk_token_start
+        num_chunks,  # num_steps
+        max_steps,  # batch_tile_idx
+        max_steps,  # bq_idx
+        max_steps,  # bkv_idx
+        1,  # cp_rank
+    )
+    align = _SMEM_OPERAND_ALIGN_BYTES
+    return (
+        sum((4 * words + align - 1) // align * align for words in operand_words)
+        + _SMEM_FIXED_OVERHEAD_BYTES
+    )
+
+
+def _smem_capacity_bytes() -> int | None:
+    """SMEM capacity of the TPU in context, or None without one (CPU tests)."""
+    try:
+        return pltpu.get_tpu_info().smem_capacity_bytes
+    except ValueError:
+        return None
+
+
 def _check_smem_budget(
     max_steps: int,
     num_seqs: int,
     pages_per_seq: int,
     page_size: int,
     cp_size: int,
+    num_chunks: int = 1,
 ) -> None:
-    """Fail with the knob to turn, not an opaque XLA smem OOM at compile time."""
-    try:
-        smem_max_steps = generate_max_steps(num_seqs, pages_per_seq)
-    except ValueError:
+    """Fail with the knob to turn, not an opaque XLA smem OOM at compile time.
+
+    The kernel's operands are checked against the full SMEM less a margin.
+    `generate_max_steps` budgets half of it; it only steers the block sizes
+    `_streamidx_block_sizes` picks.
+    """
+    smem_capacity = _smem_capacity_bytes()
+    if smem_capacity is None:
         # No TPU in context, so there is no smem budget to enforce.
         return
-    if max_steps <= smem_max_steps:
+    need = _schedule_smem_bytes(max_steps, num_seqs, pages_per_seq, num_chunks)
+    limit = smem_capacity - _SMEM_MARGIN_BYTES
+    if need <= limit:
         return
     raise ValueError(
-        f"StreamIndex top-k needs max_steps={max_steps} but smem holds "
-        f"{smem_max_steps} at pages_per_seq={pages_per_seq} "
-        f"(page_size={page_size}, cp_size={cp_size}, num_seqs={num_seqs}). "
-        f"Raise --block-size to cut pages_per_seq."
+        f"StreamIndex top-k needs {need} bytes of smem (max_steps={max_steps}, "
+        f"pages_per_seq={pages_per_seq}, page_size={page_size}, "
+        f"cp_size={cp_size}, num_seqs={num_seqs}, chunks={num_chunks}), more "
+        f"than the {limit} available. Raise TPU_STREAMIDX_MIXED_KV_PAGES, or "
+        f"--block-size to cut pages_per_seq."
     )
 
 
@@ -263,7 +311,9 @@ def compute_batched_seq_metadata(
     req_max_steps = pl.cdiv(req_max_steps, 1024) * 1024
 
     max_steps = max(1024, req_max_steps)
-    _check_smem_budget(max_steps, max_num_seqs, pages_per_seq, page_size, cp_size)
+    _check_smem_budget(
+        max_steps, max_num_seqs, pages_per_seq, page_size, cp_size, num_chunks
+    )
 
     is_empty_pass = jnp.greater_equal(start_seq_idx, end_seq_idx)
 
@@ -357,28 +407,31 @@ def compute_batched_seq_metadata(
         seg_num_steps = num_bq.reshape(-1) * seg_num_bkv
         seg_start_step_id = jnp.cumulative_sum(seg_num_steps, include_initial=True)
 
-        # 2D boolean ownership mask [num_chunks * max_seq_tiles, max_steps] where
-        # entry (j, t) is True if flat pipeline step t belongs to segment j.
-        is_step_in_seg = (all_steps[None, :] >= seg_start_step_id[:-1, None]) & (
-            all_steps[None, :] < seg_start_step_id[1:, None]
-        )
+        # Each step takes the value of the segment it falls in. Segments own
+        # contiguous, increasing step ranges, so scatter each segment's change at
+        # its first step and prefix-sum over the steps: O(segments + steps), not
+        # an O(segments * steps) ownership mask. A TPU scatter costs the same at
+        # any size, so one scatter carries (num_bkv, seq_tile, parity) packed
+        # linearly; parity flips at every non-empty segment, marking its first step.
+        seg_parity = jnp.cumulative_sum((seg_num_steps > 0).astype(jnp.int32)) & 1
+        tile_mult = 2 * max_seq_tiles
+        seg_packed = seg_num_bkv * tile_mult + seg_seq_tiles * 2 + seg_parity
+        change = seg_packed - jnp.pad(seg_packed[:-1], (1, 0))
+        packed = jnp.zeros((max_steps,), jnp.int32)
+        packed = packed.at[seg_start_step_id[:-1]].add(change, mode="drop")
+        live_step = all_steps < seg_start_step_id[-1]
+        packed = jnp.where(live_step, jnp.cumsum(packed), 0)
 
-        # Map each flat pipeline step t to its sequence tile index (0, 1, ...) and
-        # convert it to the starting sequence index in the batch (batch_tile_idx).
-        repeat_seq_tiles = jnp.sum(seg_seq_tiles[:, None] * is_step_in_seg, axis=0)
-        batch_tile_idx = repeat_seq_tiles * seq_batch_size
-        # Holds the starting sequence index per flat pipeline step.
-        start_step_id_repeat = jnp.sum(
-            seg_start_step_id[:-1, None] * is_step_in_seg, axis=0
-        )
-        # Holds the local step index within the sequence tile.
-        tile_step_id = all_steps - start_step_id_repeat
-        # Holds the number of KV blocks processed per pipeline step.
-        # Convert local 1D step index (tile_step_id) into 2D grid coordinates [row,
-        # col] where width is nbkv_per_step_id:
-        # row = tile_step_id // width, col = tile_step_id % width.
-        # jnp.maximum(1, ...) prevents division by zero on inactive steps.
-        nbkv_per_step_id = jnp.sum(seg_num_bkv[:, None] * is_step_in_seg, axis=0)
+        parity = packed & 1
+        is_first = (all_steps == 0) | (parity != jnp.pad(parity[:-1], (1, 0)))
+        first_step = jax.lax.cummax(jnp.where(is_first, all_steps, 0))
+        first_step = jnp.where(live_step, first_step, 0)
+        batch_tile_idx = packed // 2 % max_seq_tiles * seq_batch_size
+        # Local step index within the segment's sequence tile.
+        tile_step_id = all_steps - first_step
+        # KV blocks per step for the step's segment; row = tile_step_id // width,
+        # col = tile_step_id % width. jnp.maximum(1, ...) guards inactive steps.
+        nbkv_per_step_id = packed // tile_mult
 
         bq_idx = jnp.maximum(0, tile_step_id // jnp.maximum(1, nbkv_per_step_id))
         bkv_idx = jnp.maximum(0, tile_step_id % jnp.maximum(1, nbkv_per_step_id))

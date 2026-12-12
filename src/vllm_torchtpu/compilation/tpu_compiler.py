@@ -214,6 +214,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_RAIDEN_ENGINE_ID",
     "TPU_RAIDEN_JOB_NAME",
     "TPU_RAIDEN_TRANSFER_PARALLELISM",
+    # Store-mode reshard/dispatch service addresses only. The advertised host
+    # is the per-pod IP, so it must stay out of a key shared across pods.
+    "TPU_RAIDEN_ADVERTISE_HOST",
+    "TPU_RAIDEN_RESHARD_PORT_BASE",
+    "TPU_RAIDEN_STORE_DISPATCH_PORT_BASE",
     # Raiden GLM pool-tag grouping and its stage partition: they only name
     # pools in the KV-transfer manifest.
     "TPU_RAIDEN_POOL_TAGS_PER_STAGE",
@@ -325,6 +330,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_PREFIX_AWARE_RANK_WITH_TIER",
     # Offloading tier LRU order only.
     "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE",
+    # Offloading tier hit length only: whether a tier hit keeps its last chunk
+    # (the offload scheduler's drafter-group flags).
+    "TPU_OFFLOAD_KEEP_EAGLE_TAIL",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",

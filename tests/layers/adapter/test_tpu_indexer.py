@@ -598,6 +598,30 @@ def test_streamidx_block_sizes_decode_pack():
     )
 
 
+def test_streamidx_block_sizes_pp8_1m_prefill():
+    """A PP8 prefill stage at a 1M-token max-model-len (16 sequences of 4096
+    256-token pages, 1024-token chunks) under the TPU7x step cap of 20352: the
+    DECODE passes widen to 4 kv pages; the MIXED pass keeps
+    TPU_STREAMIDX_MIXED_KV_PAGES=4, or widens to fit the cap with it unset.
+    test_dsv4_streamindex_metadata.py checks these schedules against smem."""
+    for num_tokens, widened in ((512, 8), (1024, 8), (2048, 8), (4096, 16)):
+        for mixed_bkvp, mixed in ((4, 4), (None, widened)):
+            sizes = mla_attention_op._streamidx_block_sizes(
+                num_tokens,
+                4,
+                None,
+                256,
+                mixed_bkvp,
+                True,
+                num_seqs=16,
+                pages_per_seq=4096,
+                page_size=256,
+                chunk_tokens=1024,
+                smem_cap=20352,
+            )
+            assert sizes == ((4, 2, mixed), (1, 128, 128)), (num_tokens, mixed_bkvp)
+
+
 @pytest.mark.parametrize(
     "prefix, num_layers, expected",
     [
