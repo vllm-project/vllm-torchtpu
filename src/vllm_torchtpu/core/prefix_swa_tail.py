@@ -19,7 +19,8 @@ They stay cached after the window passes them, like any freed cached block. A
 hit at ``X`` adopts them when every replaying group still holds them, an earlier
 step wrote them, and the prompt extends at least one window past ``X``; it then
 computes from ``X`` with no replay. Any other hit, and every hit of a preempted
-request resuming, takes vLLM's bounded replay.
+request resuming, takes vLLM's bounded replay. While a scheduler pauses them
+(``pause``), tails are neither stored nor adopted, as with the switch off.
 
 What the model computes: the adopted rows are the ones an earlier request
 computed for the same token prefix. Their windows reach back to that request's
@@ -62,6 +63,9 @@ class SwaTails:
         self.page_tokens = page_tokens
         # Hits land on scheduler blocks; tails are kept at those boundaries.
         self.boundary = boundary
+        # Set by the scheduler's load gate (pause): no tail is stored or
+        # adopted meanwhile.
+        self.paused = False
         self.lookups = 0
         self.adopted = 0
         self.stored = 0
@@ -110,11 +114,23 @@ def _state(manager) -> SwaTails | None:
     return getattr(manager, _STATE, None)
 
 
+def pause(kv_cache_manager, paused: bool) -> bool:
+    """Stop (``paused``) or resume storing and adopting tails. Returns whether
+    that changed anything (False for a manager without tails)."""
+    state = _state(kv_cache_manager)
+    if state is None or state.paused == paused:
+        return False
+    state.paused = paused
+    return True
+
+
 def store_tails(manager, request: "Request", num_tokens: int) -> None:
     """Cache the window pages before the prompt's last block boundary once the
     request has scheduled past it, if this request holds them."""
     state: SwaTails | None = getattr(manager, "_tpu_swa_tail_owner", None)
-    if state is None:
+    if state is None or state.paused:
+        # A paused request is not marked done: it stores its tail if a later
+        # step resumes tails while it still holds the pages.
         return
     done = manager._tpu_swa_tail_done
     request_id = request.request_id
@@ -154,6 +170,8 @@ def adopt_tails(kv_cache_manager, request: "Request", blocks, num_hit_tokens: in
 
     state = _state(kv_cache_manager)
     assert state is not None, "adopt_tails runs only with SWA tails on"
+    if state.paused:
+        return None, "paused"
     if request.status == RequestStatus.PREEMPTED:
         # A resumed request reaches the runner without its replay start, and
         # the runner takes its computed-token count for one

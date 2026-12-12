@@ -50,7 +50,8 @@ input budget of a step are capped at a smaller size, so prompts are chunked
 finer while many requests decode. The cap never goes below what the running
 decodes need; with the FCFS policy decodes run before prefill chunks, so it
 delays prompt tokens, never decodes. ``VLLM_TPU_SRPT_LOAD_BUDGET=0`` turns it
-off.
+off. From the smoothed load ``VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD`` on, the same
+load also pauses the kept SWA tails of prefix hits (core/prefix_swa_tail.py).
 
 Select with ``--scheduler-cls``
 ``vllm_torchtpu.core.experimental.srpt_prefill_scheduler.SrptPrefillScheduler``.
@@ -67,7 +68,7 @@ from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.core import dp_load_budget
+from vllm_torchtpu.core import dp_load_budget, prefix_swa_tail
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -118,6 +119,11 @@ class SrptPrefillScheduler(AsyncScheduler):
             self.max_consecutive_holds,
         )
         self._load_budget = self._make_load_budget()
+        self._swa_tail_max_load = (
+            envs.VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD
+            if self._load_budget is not None
+            else 0.0
+        )
         # Steps per token budget since the last log line.
         self._budget_steps: Counter[int] = Counter()
         self._budget_log_at = 0.0
@@ -167,6 +173,29 @@ class SrptPrefillScheduler(AsyncScheduler):
         decodes = sum(1 for r in self.running if not r.is_prefill_chunk)
         return max(budget, decodes * decode_rows(self.vllm_config))
 
+    def _gate_swa_tails(self) -> None:
+        """Pause the kept SWA tails from the smoothed load
+        VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD on, and resume them once it falls
+        below HYSTERESIS times that. Read after this step's budget() call."""
+        limit = self._swa_tail_max_load
+        if not limit:
+            return
+        assert self._load_budget is not None, "the gate reads the load board"
+        load = self._load_budget.smoothed_load
+        if load >= limit:
+            paused = True
+        elif load < dp_load_budget.HYSTERESIS * limit:
+            paused = False
+        else:
+            return
+        if prefix_swa_tail.pause(self.kv_cache_manager, paused):
+            logger.info(
+                "SrptPrefillScheduler: SWA tails %s at server-wide load %.1f "
+                "(smoothed)",
+                "paused" if paused else "resumed",
+                load,
+            )
+
     def _log_budget(self, tokens: int) -> None:
         self._budget_steps[tokens] += 1
         now = time.monotonic()
@@ -198,6 +227,7 @@ class SrptPrefillScheduler(AsyncScheduler):
         tokens = self.max_num_scheduled_tokens
         inputs = self.scheduler_config.max_num_batched_tokens
         budget = self._step_budget()
+        self._gate_swa_tails()
         if budget is not None:
             self.max_num_scheduled_tokens = min(tokens, budget)
             self.scheduler_config.max_num_batched_tokens = min(inputs, budget)

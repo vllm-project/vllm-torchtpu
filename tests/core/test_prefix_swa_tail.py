@@ -356,6 +356,32 @@ def test_scheduler_skips_the_replay_only_for_the_adopted_hit(switch):
     assert Scheduler._mark_prefix_replay(scheduler, request, ALIGNED) == WINDOW
 
 
+def test_paused_tails_are_neither_stored_nor_adopted(switch):
+    """While paused, a manager behaves as with the switch off; a tail stored
+    before the pause waits in the cache and is adopted once tails resume."""
+    switch(True)
+    manager = make_manager()
+    serve(manager, "r0", PROMPT, OUTPUT)
+    state = tail._state(manager)
+    assert tail.pause(manager, True) and not tail.pause(manager, True)
+    turn = serve(manager, "r1", NEXT)
+    assert (turn.hit, turn.adopted, turn.replay) == (ALIGNED, False, WINDOW)
+    assert all(not turn.lists[g] for g in REPLAYING)
+    assert state.replayed == {"paused": 1}
+    other = tokens(9, 3 * BLOCK + 150)
+    serve(manager, "w", other, OUTPUT)
+    assert state.stored == len(REPLAYING)
+    assert tail.pause(manager, False)
+    assert serve(manager, "r2", PROMPT[:ALIGNED] + tokens(4, 500)).adopted
+    # The paused writer kept no tail.
+    assert not serve(manager, "r3", other[: 3 * BLOCK] + tokens(5, 500)).adopted
+
+
+def test_pause_without_tails_changes_nothing(switch):
+    switch(False)
+    assert not tail.pause(make_manager(), True)
+
+
 @pytest.mark.parametrize(
     "specs, reason",
     [

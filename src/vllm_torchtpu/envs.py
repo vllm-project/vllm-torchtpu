@@ -245,6 +245,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE: int = 65536
     VLLM_TPU_DP_PREFIX_AFFINITY_STICKY_LOAD: float = 32.0
     VLLM_TPU_PREFIX_KEEP_SWA_TAIL: bool = True
+    VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD: float = 32.0
     VLLM_TPU_DP_PREFIX_AFFINITY_BACKLOG_GUARD: bool = False
 
 
@@ -1617,6 +1618,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # replaying KV cache groups.
     "VLLM_TPU_PREFIX_KEEP_SWA_TAIL": env_bool(
         "VLLM_TPU_PREFIX_KEEP_SWA_TAIL", default=True
+    ),
+    # SrptPrefillScheduler with its step budget by load: from this smoothed
+    # server-wide request load on (core/dp_load_budget.py, the load
+    # VLLM_TPU_DP_PREFIX_AFFINITY_STICKY_LOAD reads), SWA tails are neither
+    # stored nor adopted, until the load falls below 3/4 of it; 0 keeps them
+    # at every load. Calibrated on one configuration only, like the load
+    # levels: on DeepSeek-V4.1 AgentX, DP8 on one 2x2x1 host, kept tails save
+    # the replay up to client concurrency 64 but lower the prefix-cache hit
+    # rate of the saturated, prefill-bound server above it.
+    "VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD": env_nonnegative_float(
+        "VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD", 32.0
     ),
 }
 

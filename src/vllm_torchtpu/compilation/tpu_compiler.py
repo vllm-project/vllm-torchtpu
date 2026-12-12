@@ -181,6 +181,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Engine-core prefix caching only: an adopted tail changes which tokens a
     # step computes, not the compiled programs.
     "VLLM_TPU_PREFIX_KEEP_SWA_TAIL",
+    "VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

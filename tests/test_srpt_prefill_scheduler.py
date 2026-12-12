@@ -623,3 +623,55 @@ def test_load_budget_never_delays_a_decode(shared_model_config):
     # Eight decodes need eight tokens, above the 4-token level: they all run,
     # and the prompt gets nothing in this step.
     assert out.num_scheduled_tokens == {f"d{i}": 1 for i in range(8)}
+
+
+class _HeldLoad:
+    """A load board whose smoothed load the test sets."""
+
+    smoothed_load = 0.0
+
+    def publish(self, num_running, num_waiting):
+        pass
+
+    def budget(self):
+        return None
+
+
+def test_swa_tails_pause_at_high_load(shared_model_config, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        "vllm_torchtpu.core.prefix_swa_tail.pause",
+        lambda manager, paused: calls.append(paused) or True,
+    )
+    scheduler, _ = _build_real_scheduler(shared_model_config)
+    # Off without a load board.
+    assert scheduler._swa_tail_max_load == 0.0
+    scheduler.schedule()
+    assert calls == []
+    scheduler._load_budget = _HeldLoad()
+    scheduler._swa_tail_max_load = 32.0
+    # Paused from 32, resumed below 24, left alone between.
+    for load in (10.0, 32.0, 40.0, 24.0, 23.9):
+        scheduler._load_budget.smoothed_load = load
+        scheduler.schedule()
+    assert calls == [False, True, True, False]
+
+
+def test_swa_tail_max_load_env_var(shared_model_config, monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "vllm_torchtpu.core.dp_load_budget.block_path",
+        lambda pc: str(tmp_path / "board"),
+    )
+
+    def build():
+        dp = ParallelConfig(
+            data_parallel_size=2, data_parallel_size_local=2, data_parallel_rank_local=0
+        )
+        return _build_real_scheduler(
+            shared_model_config, parallel_config=dp, expert_parallel=True
+        )[0]
+
+    assert build()._swa_tail_max_load == 32.0
+    monkeypatch.setenv("VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD", "0")
+    assert build()._swa_tail_max_load == 0.0
+    assert "VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
