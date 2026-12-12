@@ -17,87 +17,199 @@ limitations under the License.
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>RL logprob parity report</title>
 <style>
-  :root { --bg:#fff; --fg:#1f2328; --muted:#656d76; --card:#f6f8fa; --border:#d0d7de;
-          --pos:37,99,235; --neg:220,38,38; --accent:#0969da; }
-  @media (prefers-color-scheme: dark) {
-    :root { --bg:#0d1117; --fg:#e6edf3; --muted:#8d96a0; --card:#161b22; --border:#30363d;
-            --pos:96,165,250; --neg:248,113,113; --accent:#4493f8; }
+  :root {
+    --bg:#f5f6f8; --surface:#fff; --surface2:#f0f2f5; --fg:#1c2230; --muted:#5b6676; --faint:#8b95a4;
+    --border:#e2e6eb; --grid:rgba(28,34,48,.07); --axis:rgba(28,34,48,.38);
+    --accent:#2f6fde; --accent-soft:rgba(47,111,222,.08);
+    --good:#1d8348; --warn:#b06d12; --bad:#c43a2f;
+    --good-soft:rgba(29,131,72,.11); --warn-soft:rgba(176,109,18,.13); --bad-soft:rgba(196,58,47,.11);
+    --pos:47,111,222; --neg:204,58,47; --ent:124,77,214; --band:rgba(29,131,72,.10);
+    --shadow:0 1px 2px rgba(16,24,40,.04), 0 1px 3px rgba(16,24,40,.06);
+    color-scheme:light;
   }
-  body { font: 13px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--fg); margin:0; }
-  header { padding:12px 20px; border-bottom:1px solid var(--border); }
-  header h1 { font-size:17px; margin:0 0 4px; }
-  header .sub { color:var(--muted); font-size:12px; }
-  nav { display:flex; gap:4px; padding:8px 20px 0; border-bottom:1px solid var(--border); }
-  nav button { background:none; border:none; color:var(--muted); padding:8px 12px; cursor:pointer;
-               font:inherit; border-bottom:2px solid transparent; }
-  nav button.active { color:var(--fg); border-bottom-color:var(--accent); font-weight:600; }
-  main { padding:16px 20px; }
-  section { display:none; } section.active { display:block; }
-  table { border-collapse:collapse; font-variant-numeric: tabular-nums; }
-  th, td { border:1px solid var(--border); padding:3px 7px; text-align:right; white-space:nowrap; }
-  th { background:var(--card); font-weight:600; }
-  td.l, th.l { text-align:left; }
-  .pass { color:#1a7f37; } .fail { color:#cf222e; font-weight:600; }
-  .controls { display:flex; flex-wrap:wrap; gap:12px; align-items:center; margin-bottom:10px; }
-  .controls label { color:var(--muted); }
-  select, input { font:inherit; background:var(--card); color:var(--fg); border:1px solid var(--border);
-                  border-radius:4px; padding:2px 4px; }
-  canvas { background:var(--card); border:1px solid var(--border); border-radius:4px; display:block; }
-  .tokens { white-space:pre-wrap; word-break:break-all; font:12px/1.7 ui-monospace, monospace;
-            background:var(--card); border:1px solid var(--border); border-radius:4px; padding:8px;
-            max-height:60vh; overflow:auto; }
-  .tokens span { border-radius:2px; cursor:default; }
-  .tokens span.nf { outline:1px solid magenta; }
-  .tokens span.hl { outline:2px solid var(--accent); }
-  .tokens span.ctx { opacity:0.45; }
-  .lane-title { font-weight:600; margin:10px 0 4px; }
-  #tip { position:fixed; pointer-events:none; background:var(--card); border:1px solid var(--border);
-         padding:6px 8px; border-radius:4px; font:12px/1.4 ui-monospace, monospace; display:none;
-         z-index:10; max-width:420px; box-shadow:0 2px 8px rgba(0,0,0,.2); }
-  .legend { display:inline-block; width:160px; height:10px; vertical-align:middle;
-            background:linear-gradient(90deg, rgb(var(--neg)), transparent, rgb(var(--pos))); }
-  .muted { color:var(--muted); }
-  .grid2 { display:grid; grid-template-columns: 1fr 1fr; gap:16px; }
-  td.ctxcell { text-align:left; white-space:pre-wrap; max-width:520px; font:12px ui-monospace, monospace; }
-  tr.click { cursor:pointer; } tr.click:hover td { background:var(--card); }
+  :root[data-theme="dark"] {
+    --bg:#0e1117; --surface:#161b22; --surface2:#1e242d; --fg:#e3e7ed; --muted:#9aa4b1; --faint:#6c7684;
+    --border:#2a313b; --grid:rgba(227,231,237,.07); --axis:rgba(227,231,237,.38);
+    --accent:#5b8ff0; --accent-soft:rgba(91,143,240,.12);
+    --good:#43b97a; --warn:#e0a43a; --bad:#ef6a5e;
+    --good-soft:rgba(67,185,122,.14); --warn-soft:rgba(224,164,58,.15); --bad-soft:rgba(239,106,94,.14);
+    --pos:96,145,240; --neg:239,106,94; --ent:170,130,245; --band:rgba(67,185,122,.13);
+    --shadow:none; color-scheme:dark;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:14px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; }
+  table, .num { font-variant-numeric:tabular-nums; }
+  .mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  header.top { position:sticky; top:0; z-index:5; background:var(--surface); border-bottom:1px solid var(--border);
+               padding:14px 28px 0; }
+  .titlebar { display:flex; align-items:baseline; gap:14px; flex-wrap:wrap; }
+  h1 { font-size:18px; margin:0; font-weight:650; letter-spacing:-.01em; }
+  .sub { color:var(--muted); font-size:12.5px; }
+  .toolbar { display:flex; gap:22px; align-items:center; flex-wrap:wrap; margin:10px 0 8px; }
+  .ctl { display:flex; align-items:center; gap:8px; font-size:12.5px; color:var(--muted); }
+  .ctl[hidden] { display:none; }
+  .seg { display:inline-flex; border:1px solid var(--border); border-radius:8px; overflow:hidden; background:var(--surface2); }
+  .seg button { border:0; background:transparent; color:var(--muted); padding:4px 12px; font:inherit; font-size:12.5px; cursor:pointer; }
+  .seg button + button { border-left:1px solid var(--border); }
+  .seg button:hover { color:var(--fg); }
+  .seg button.on { background:var(--accent); color:#fff; font-weight:600; }
+  select, input[type=number] { font:inherit; font-size:12.5px; background:var(--surface); color:var(--fg);
+                               border:1px solid var(--border); border-radius:6px; padding:3px 6px; }
+  button.ghost { font:inherit; font-size:12.5px; background:var(--surface); color:var(--fg); border:1px solid var(--border);
+                 border-radius:6px; padding:3px 10px; cursor:pointer; }
+  button.ghost:hover { background:var(--surface2); }
+  button.ghost:disabled { opacity:.4; cursor:default; }
+  .spacer { flex:1; }
+  nav.tabs { display:flex; gap:2px; overflow-x:auto; margin:0 -6px; }
+  nav.tabs button { background:none; border:0; border-bottom:2px solid transparent; color:var(--muted); padding:8px 12px;
+                    font:inherit; font-size:13.5px; cursor:pointer; white-space:nowrap; }
+  nav.tabs button:hover { color:var(--fg); }
+  nav.tabs button.on { color:var(--fg); border-bottom-color:var(--accent); font-weight:600; }
+  main { padding:18px 28px 64px; max-width:1560px; margin:0 auto; }
+  section.tab { display:none; } section.tab.on { display:block; }
+  .note { background:var(--accent-soft); border:1px solid var(--border); border-left:3px solid var(--accent); border-radius:8px;
+          padding:9px 14px; margin-bottom:16px; font-size:13px; color:var(--fg); }
+  .note:empty { display:none; }
+  .card { background:var(--surface); border:1px solid var(--border); border-radius:10px; box-shadow:var(--shadow);
+          padding:16px 18px; margin-bottom:16px; min-width:0; }
+  .card h2 { font-size:15px; margin:0 0 2px; font-weight:620; }
+  .card h3 { font-size:13.5px; margin:0 0 2px; font-weight:620; }
+  .desc { color:var(--muted); font-size:12.5px; margin:0 0 12px; max-width:980px; }
+  .card-head { display:flex; gap:12px; align-items:flex-start; flex-wrap:wrap; }
+  .card-head > div:first-child { flex:1; min-width:260px; }
+  .grid { display:grid; gap:16px; }
+  .cols2 { grid-template-columns:repeat(auto-fit, minmax(440px, 1fr)); }
+  .cols3 { grid-template-columns:repeat(auto-fit, minmax(360px, 1fr)); }
+  .runcards { grid-template-columns:repeat(auto-fit, minmax(310px, 1fr)); margin-bottom:16px; }
+  .runcard { border-top:3px solid var(--rc); margin:0; }
+  .runcard .name { font-weight:650; font-size:15px; display:flex; align-items:center; gap:8px; }
+  .runcard .meta { color:var(--muted); font-size:12px; margin-top:2px; }
+  .hero { margin:14px 0 12px; padding-bottom:12px; border-bottom:1px solid var(--border); }
+  .hero .lab { font-size:12px; color:var(--muted); }
+  .hero .big { font-size:30px; font-weight:650; letter-spacing:-.02em; line-height:1.15; }
+  .hero .row { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; }
+  .hero .small { font-size:12.5px; color:var(--muted); }
+  .kv { display:grid; grid-template-columns:1fr auto auto; gap:6px 12px; align-items:center; font-size:13px; }
+  .kv .k { color:var(--muted); }
+  .kv .v { text-align:right; font-weight:600; }
+  .kv .sect { grid-column:1 / -1; font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--faint); margin-top:4px; }
+  .chip { display:inline-block; font-size:11px; font-weight:600; padding:1px 8px; border-radius:999px; white-space:nowrap;
+          background:var(--surface2); color:var(--muted); }
+  .chip.good { background:var(--good-soft); color:var(--good); }
+  .chip.warn { background:var(--warn-soft); color:var(--warn); }
+  .chip.bad { background:var(--bad-soft); color:var(--bad); }
+  .chip.base { background:var(--accent-soft); color:var(--accent); }
+  .takeaway { background:var(--surface); border:1px solid var(--border); border-left:4px solid var(--accent); border-radius:10px;
+              padding:14px 18px; margin-bottom:16px; font-size:14px; box-shadow:var(--shadow); }
+  .takeaway .h { font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--accent); font-weight:700; margin-bottom:4px; }
+  .takeaway p { margin:4px 0; }
+  .legend { display:flex; gap:16px; flex-wrap:wrap; font-size:12px; color:var(--muted); margin:2px 0 8px; align-items:center; }
+  .legend .sw { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:6px; vertical-align:-1px; }
+  .legend .dot { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:6px; vertical-align:-1px; }
+  .grad { display:inline-block; width:150px; height:10px; border-radius:2px; vertical-align:-1px; margin:0 6px; }
+  canvas.chart { display:block; width:100%; }
+  table.t { border-collapse:separate; border-spacing:0; width:100%; font-size:12.5px; }
+  table.t th { text-align:right; color:var(--muted); font-weight:600; padding:7px 10px; border-bottom:1px solid var(--border);
+               background:var(--surface); position:sticky; top:0; white-space:nowrap; }
+  table.t td { text-align:right; padding:5px 10px; border-bottom:1px solid var(--border); white-space:nowrap; }
+  table.t .l { text-align:left; }
+  table.t tr.grp td { background:var(--surface2); font-weight:650; font-size:11.5px; text-transform:uppercase;
+                      letter-spacing:.04em; color:var(--muted); text-align:left; }
+  table.t tbody tr:not(.grp):hover td { background:var(--surface2); }
+  table.t tr.click { cursor:pointer; }
+  table.t td.wrap { white-space:pre-wrap; word-break:break-all; text-align:left; font:11.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  table.t td.ctx { max-width:520px; min-width:260px; }
+  table.t td.tops { min-width:150px; }
+  .tscroll { overflow:auto; max-height:72vh; border:1px solid var(--border); border-radius:8px; }
+  .tscroll table.t tr:last-child td { border-bottom:0; }
+  .tscroll.full { max-height:none; }
+  .good-t { color:var(--good); } .bad-t { color:var(--bad); } .warn-t { color:var(--warn); } .muted { color:var(--muted); }
+  .i { display:inline-flex; width:15px; height:15px; border-radius:50%; border:1px solid var(--faint); color:var(--faint);
+       font-size:10px; font-style:normal; font-weight:700; align-items:center; justify-content:center; cursor:help;
+       margin-left:5px; vertical-align:1px; }
+  details.mode { border:1px solid var(--border); border-radius:10px; background:var(--surface); margin-bottom:12px; }
+  details.mode > summary { cursor:pointer; padding:11px 16px; font-weight:620; list-style:none; display:flex; gap:10px; align-items:center; }
+  details.mode > summary::before { content:"▸"; color:var(--muted); }
+  details.mode[open] > summary::before { content:"▾"; }
+  details.mode > div { padding:0 16px 16px; }
+  .xctl { display:flex; flex-wrap:wrap; gap:10px 18px; align-items:center; margin-bottom:12px; font-size:12.5px; color:var(--muted); }
+  .xctl label { display:flex; align-items:center; gap:6px; }
+  .lanes { display:grid; gap:12px; grid-template-columns:1fr; }
+  .lanes.two { grid-template-columns:1fr 1fr; }
+  .lane-title { font-weight:620; font-size:13px; margin:0 0 6px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .tokens { white-space:pre-wrap; word-break:break-all; font:12px/1.75 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+            background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:10px 12px; height:62vh; overflow:auto; }
+  .tokens span { border-radius:2px; }
+  .tokens span.nf { outline:1px dashed #d63aa8; }
+  .tokens span.hl { outline:2px solid var(--accent); outline-offset:1px; }
+  .tokens span.ctx { opacity:.42; }
+  .pager { display:flex; gap:8px; align-items:center; margin:10px 0; font-size:12.5px; color:var(--muted); }
+  #tip { position:fixed; pointer-events:none; background:var(--surface); color:var(--fg); border:1px solid var(--border);
+         padding:8px 10px; border-radius:8px; font-size:12px; line-height:1.45; display:none; z-index:20; max-width:460px;
+         box-shadow:0 6px 20px rgba(0,0,0,.18); }
+  #tip table { border-collapse:collapse; margin-top:4px; }
+  #tip td, #tip th { padding:1px 6px; text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  #tip th { color:var(--muted); font-weight:600; }
+  #tip .l { text-align:left; }
+  dl.gloss { display:grid; grid-template-columns:minmax(180px, 260px) 1fr; gap:10px 22px; margin:0; font-size:13px; }
+  dl.gloss dt { font-weight:620; } dl.gloss dd { margin:0; color:var(--muted); }
+  ol.how { margin:6px 0 0; padding-left:20px; color:var(--muted); font-size:13px; } ol.how li { margin:3px 0; }
+  ol.how b { color:var(--fg); }
+  .empty { color:var(--muted); font-size:13px; padding:20px 0; text-align:center; }
+  #loading { padding:60px; text-align:center; color:var(--muted); }
 </style>
 </head>
 <body>
-<header>
-  <h1>RL logprob parity: sampler vs trainer</h1>
-  <div class="sub" id="sub">Loading…</div>
+<header class="top">
+  <div class="titlebar">
+    <h1>RL logprob parity · sampler vs trainer</h1>
+    <span class="sub" id="sub">Loading…</span>
+  </div>
+  <div class="toolbar">
+    <div class="ctl" id="ctlDist" hidden><span>Distribution<i class="i" data-tip="Rollouts sample with top-k: the sampler only ever draws from each position's k most likely tokens, renormalized. 'Top-k' compares those truncated, renormalized distributions (what the RL importance ratio sees); 'Full softmax' compares the untruncated distributions.">?</i></span><div class="seg" id="segDist"></div></div>
+    <div class="ctl"><span>Tokens<i class="i" data-tip="OUTPUT: tokens the policy generated (trained on, loss_mask = 1). PROMPT / env: prompt, tool and environment tokens (not trained on, but they condition the policy). Sequence metrics and error breakdowns always use OUTPUT tokens.">?</i></span><div class="seg" id="segTokens"></div></div>
+    <div class="ctl" id="ctlBase" hidden><span>Sampler scoring</span><div class="seg" id="segBase"></div></div>
+    <div class="ctl"><span>Baseline<i class="i" data-tip="Reference run for the green / amber / red cues: green ≤ 1.25× the baseline, amber ≤ 2×, red > 2×. Defaults to the bf16 sampler run.">?</i></span><select id="baselineSel"></select></div>
+    <div class="spacer"></div>
+    <button class="ghost" id="themeBtn" title="Toggle light / dark">◐ Theme</button>
+  </div>
+  <nav class="tabs" id="nav"></nav>
 </header>
-<nav id="nav"></nav>
 <main>
-  <section id="summary"></section>
-  <section id="trajectory">
-    <div class="controls">
-      <label>Run A <select id="runA"></select></label>
-      <label>Run B <select id="runB"></select></label>
-      <label>Trajectory <select id="traj"></select></label>
-      <label>Color by <select id="colorBy"><option value="delta">Δlogp</option>
-        <option value="router">router disagreements</option></select></label>
-      <label>Clip ±<input id="clip" type="number" value="0.5" step="0.05" min="0.01" style="width:60px"> nats</label>
-      <label><input id="dimPrompt" type="checkbox" checked> dim prompt/env tokens</label>
+  <div id="loading">Loading report data…</div>
+  <div class="note" id="distNote"></div>
+  <section class="tab" id="overview"></section>
+  <section class="tab" id="tokens"></section>
+  <section class="tab" id="sequences"></section>
+  <section class="tab" id="routing"></section>
+  <section class="tab" id="explorer">
+    <div class="card">
+      <div class="card-head"><div>
+        <h2>Token explorer</h2>
+        <p class="desc">Every token of one trajectory, colored by how much the sampler and trainer disagree on it. Hover a token for its
+          logprobs; click the strip plot to jump. Pick a second run to compare side by side.</p>
+      </div></div>
+      <div class="xctl">
+        <label>Run A <select id="runA"></select></label>
+        <label>Run B <select id="runB"></select></label>
+        <label>Trajectory <select id="traj" style="max-width:460px"></select></label>
+        <label>Color by <select id="colorBy"></select></label>
+        <label id="clipWrap">Clip ± <input id="clip" type="number" value="0.5" step="0.05" min="0.01" style="width:64px"> nats</label>
+        <label><input id="dimPrompt" type="checkbox" checked> Dim prompt / env tokens</label>
+      </div>
+      <div class="legend" id="xLegend"></div>
+      <canvas id="posPlot" class="chart"></canvas>
+      <div class="pager"><button class="ghost" id="prev">◀ Prev</button><span id="pageInfo" class="num"></span><button class="ghost" id="next">Next ▶</button></div>
+      <div id="lanes" class="lanes"></div>
     </div>
-    <div class="muted" style="margin-bottom:6px">
-      Δ = logp<sub>sampler</sub> − logp<sub>trainer</sub>:
-      <span class="legend"></span> (red: sampler lower, blue: sampler higher). Click the plot to jump.
-    </div>
-    <canvas id="posPlot" height="180"></canvas>
-    <div class="controls" style="margin-top:8px">
-      <button id="prev">◀</button><span id="pageInfo"></span><button id="next">▶</button>
-    </div>
-    <div id="lanes"></div>
   </section>
-  <section id="worst">
-    <div class="controls"><label>Run <select id="worstRun"></select></label>
-      <span class="muted">Largest |Δ| over all scored tokens; click a row to open it.</span></div>
-    <div id="worstTable"></div>
-  </section>
-  <section id="router"></section>
+  <section class="tab" id="worst"></section>
+  <section class="tab" id="metrics"></section>
+  <section class="tab" id="glossary"></section>
 </main>
 <div id="tip"></div>
 <script id="payload" type="application/octet-stream" data-src="__PAYLOAD_SRC__">__PAYLOAD__</script>
@@ -105,13 +217,20 @@ limitations under the License.
 "use strict";
 const PAGE = 1500;
 const CTORS = { int32: Int32Array, uint8: Uint8Array, float32: Float32Array, float64: Float64Array };
-let H, A, combos = [], state = { page: 0, highlight: -1 };
+const RUN_COLORS = ["#4C78A8", "#F58518", "#B279A2", "#54A24B", "#E45756", "#72B7B2", "#9D755D", "#79706E"];
+const TABS = [["overview", "Overview"], ["tokens", "Per-token error"], ["sequences", "Sequences"], ["routing", "Expert routing"],
+  ["explorer", "Token explorer"], ["worst", "Worst tokens"], ["metrics", "All metrics"], ["glossary", "Glossary"]];
+const S = { dist: "full", tokens: "output", base: null, baseline: 0, tab: "overview", page: 0, highlight: -1,
+  histView: "ccdf", bucketStat: "abs_mean", routerStat: "per_layer_exact", worstRun: 0, worstKind: "output" };
+let H, A, PROMPT_MASK, BASES = [];
+const dirty = new Set(), cache = new Map();
+const $ = s => document.querySelector(s);
 
 async function decode() {
-  const el = document.getElementById("payload");
+  const el = $("#payload");
   let compressed;
   if (el.dataset.src) {
-    document.getElementById("sub").textContent = `Loading ${el.dataset.src}…`;
+    $("#sub").textContent = `Loading ${el.dataset.src}…`;
     const resp = await fetch(el.dataset.src);
     if (!resp.ok) throw new Error(`fetch ${el.dataset.src}: ${resp.status}; serve this directory over HTTP`);
     compressed = await resp.blob();
@@ -130,344 +249,876 @@ async function decode() {
   return [header, arrays];
 }
 
-const fmt = (x, d = 4) => (x === null || x === undefined || Number.isNaN(x)) ? "–" :
-  (Math.abs(x) >= 1e4 || (Math.abs(x) < 1e-3 && x !== 0)) ? x.toExponential(2) : x.toFixed(d);
-const pct = x => (x === null || x === undefined || Number.isNaN(x)) ? "–" : (100 * x).toFixed(2) + "%";
-const tok = id => H.vocab[id] ?? `<${id}>`;
-const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+// ---------- formatting ----------
+const isNum = x => typeof x === "number" && Number.isFinite(x);
+const fmt = (x, p = 3) => !isNum(x) ? "–" : x === 0 ? "0" :
+  (Math.abs(x) < 1e-3 || Math.abs(x) >= 1e5) ? x.toExponential(p - 1) : String(+x.toPrecision(p));
+const fmtS = x => isNum(x) && x > 0 ? "+" + fmt(x) : fmt(x);
+const pct = x => !isNum(x) ? "–" : fmt(100 * x) + "%";
+const int = x => !isNum(x) ? "–" : Math.round(x).toLocaleString("en-US");
+const fmtF = f => !isNum(f) ? "–" : (f >= 10 ? f.toFixed(0) : f >= 2 ? f.toFixed(1) : f.toFixed(2)) + "×";
+const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const visible = s => esc(s).replace(/\n/g, "↵\n").replace(/\t/g, "→");
+const tok = id => H.vocab[id] ?? `<${id}>`;
 const off = i => A.offsets[i];
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const info = t => `<i class="i" data-tip="${esc(t)}">?</i>`;
 
-function lpS(c) { return A[`r${c.run}.${c.mode}.lp_s`]; }
-function lpT(c) { return A[`r${c.run}.lp_t`]; }
-function routerArr(c) { return A[`r${c.run}.${c.mode}.router`]; }
-function comboName(c) { const r = H.runs[c.run]; return `${r.name} · ${c.mode}`; }
-
-function setupNav() {
-  const tabs = [["summary", "Summary"], ["trajectory", "Trajectory"], ["worst", "Worst tokens"], ["router", "Router"]];
-  const nav = document.getElementById("nav");
-  for (const [id, label] of tabs) {
-    const b = document.createElement("button");
-    b.textContent = label; b.dataset.tab = id;
-    b.onclick = () => showTab(id);
-    nav.appendChild(b);
-  }
-  showTab(tabs.some(([id]) => id === location.hash.slice(1)) ? location.hash.slice(1) : "summary");
+// ---------- data access ----------
+const runK = r => H.runs[r].metrics.top_k || null;
+const anyTopK = () => H.runs.some((_, r) => runK(r));
+const runName = r => H.runs[r].name;
+const runColor = r => RUN_COLORS[r % RUN_COLORS.length];
+const runIdx = () => H.runs.map((_, r) => r);
+function modeOf(r, dist = S.dist) {
+  const k = runK(r), m = `${S.base}_top${k}`;
+  return dist === "topk" && k && H.runs[r].modes[m] ? m : S.base;
 }
-function showTab(id) {
-  history.replaceState(null, "", "#" + id);
-  for (const b of document.querySelectorAll("nav button")) b.classList.toggle("active", b.dataset.tab === id);
-  for (const s of document.querySelectorAll("section")) s.classList.toggle("active", s.id === id);
-  if (id === "trajectory") renderTrajectory();
-}
+const MM = (r, mode = modeOf(r)) => H.runs[r].metrics.modes[mode];
+const isTop = mode => /_top\d+$/.test(mode);
+const modeLabel = mode => { const m = mode.match(/^(.*)_top(\d+)$/); return m ? `top-${m[2]} renormalized · ${m[1]}` : `full softmax · ${mode}`; };
+const distWord = r => isTop(modeOf(r)) ? `top-${runK(r)}` : "full-softmax";
+const lpS = (r, mode = modeOf(r)) => A[`r${r}.${mode}.lp_s`];
+const lpT = (r, mode = modeOf(r)) => A[`r${r}.${H.runs[r].modes[mode].trainer_key}.lp_t`];
+const entT = (r, mode = modeOf(r)) => A[`r${r}.${H.runs[r].modes[mode].trainer_key}.ent_t`];
+const routerArr = (r, mode = modeOf(r)) => A[`r${r}.${mode}.router`];
+const tokenLabel = () => S.tokens === "output" ? "OUTPUT tokens" : "PROMPT / env tokens";
+const BAND = () => H.runs[0].metrics.band;
 
-function renderSummary() {
-  const el = document.getElementById("summary");
-  let h = `<h3>Metrics (OUTPUT = policy-generated tokens; PROMPT = prompt and env tokens)</h3>
-  <table><tr><th class="l">run</th><th class="l">sampler</th><th class="l">trainer</th><th class="l">mode</th>
-  <th>tokens</th><th>per-token oob</th><th>mean Δ</th><th>|Δ| mean</th><th>|Δ| p50</th><th>|Δ| p99</th>
-  <th>|Δ| p99.9</th><th>|Δ| max</th><th>&gt;1 nat</th><th>non-finite</th><th>top-1 flip</th>
-  <th>is_oob_ratio</th><th>below / above</th><th>median seq log-ratio</th><th>PROMPT |Δ| p99.9</th><th>router exact</th></tr>`;
-  for (const c of combos) {
-    const r = H.runs[c.run], m = r.metrics.modes[c.mode], o = m.output, s = m.sequence;
-    h += `<tr><td class="l">${esc(r.name)}</td><td class="l">${esc(r.sampler)}</td><td class="l">${esc(r.trainer)}</td>
-      <td class="l">${c.mode}</td><td>${o.num_tokens}</td><td>${pct(o.per_token_oob)}</td><td>${fmt(o.mean_signed)}</td>
-      <td>${fmt(o.abs_mean)}</td><td>${fmt(o.abs_p50)}</td><td>${fmt(o.abs_p99)}</td><td>${fmt(o.abs_p999)}</td>
-      <td>${fmt(o.abs_max, 2)}</td><td>${pct(o.frac_abs_gt_1)}</td><td>${o.num_nonfinite}</td><td>${pct(o.top1_flip_rate)}</td>
-      <td>${pct(s.is_oob_ratio)}</td><td>${s.num_below} / ${s.num_above}</td><td>${fmt(s.median_log_ratio)}</td>
-      <td>${fmt(m.prompt.abs_p999)}</td><td>${m.router ? pct(m.router.mean_exact) : "–"}</td></tr>`;
-  }
-  h += `</table>`;
-  const band = H.runs[0].metrics.band;
-  h += `<p class="muted">Sequence band: exp(mean(logp<sub>trainer</sub> − logp<sub>sampler</sub>)) ∈ [${band.ratio_min}, ${band.ratio_max}] over OUTPUT tokens (seq-mask-TIS).</p>`;
-  const gates = H.runs.flatMap(r => (r.metrics.gates || []).map(g => [r.name, g]));
-  if (gates.length) {
-    h += `<h3>Gates</h3><table><tr><th class="l">run</th><th class="l">gate</th><th>actual</th><th>threshold</th><th>result</th></tr>`;
-    for (const [name, g] of gates)
-      h += `<tr><td class="l">${esc(name)}</td><td class="l">${esc(g.gate)}</td><td>${fmt(g.actual)}</td>
-        <td>${fmt(g.threshold)}</td><td class="${g.passed ? "pass" : "fail"}">${g.passed ? "PASS" : "FAIL"}</td></tr>`;
-    h += `</table>`;
-  }
-  h += `<div class="grid2"><div><h3>|Δ| distribution (OUTPUT tokens)</h3><canvas id="hist" height="260"></canvas></div>
-        <div><h3>Signed mean Δ by relative OUTPUT position</h3><canvas id="posBuckets" height="260"></canvas></div></div>`;
-  h += `<h3>is_oob_ratio by OUTPUT length</h3><table><tr><th class="l">run · mode</th>`;
-  const edges = H.runs[0].metrics.modes[combos[0].mode].sequence.length_edges;
-  const labels = [`< ${edges[0]}`, ...edges.slice(1).map((e, i) => `${edges[i]}–${e}`), `≥ ${edges[edges.length - 1]}`];
-  for (const l of labels) h += `<th>${l}</th>`;
-  h += `</tr>`;
-  for (const c of combos) {
-    const bl = H.runs[c.run].metrics.modes[c.mode].sequence.by_length;
-    h += `<tr><td class="l">${esc(comboName(c))}</td>` + bl.map(b => `<td>${pct(b.is_oob_ratio)} (${b.count})</td>`).join("") + `</tr>`;
-  }
-  h += `</table>`;
-  h += entropyTable();
-  el.innerHTML = h;
-  drawHistogram(); drawPosBuckets();
+// ---------- cues ----------
+function cue(v, b, higherBetter = false) {
+  if (!isNum(v) || !isNum(b)) return null;
+  const a = higherBetter ? 1 - v : v, c = higherBetter ? 1 - b : b;
+  if (c <= 1e-12) return a <= 1e-12 ? { cls: "good", text: "= baseline" } : { cls: "bad", text: "baseline is 0" };
+  const f = a / c;
+  return { cls: f <= 1.25 ? "good" : f <= 2 ? "warn" : "bad", f, text: `${fmtF(f)} baseline` };
 }
+const chip = c => c ? `<span class="chip ${c.cls}">${esc(c.text)}</span>` : "";
 
-function entropyTable() {
-  const withEnt = combos.filter(c => H.runs[c.run].metrics.modes[c.mode].buckets.entropy);
-  if (!withEnt.length) return "";
-  const e = H.runs[withEnt[0].run].metrics.modes[withEnt[0].mode].buckets.entropy_edges;
-  const labels = [`H < ${e[0]}`, ...e.slice(1).map((x, i) => `${e[i]} ≤ H < ${x}`), `H ≥ ${e[e.length - 1]}`];
-  let h = `<h3>Δ by trainer entropy H (nats, OUTPUT tokens)</h3>
-    <p class="muted">Uncertain positions (high H) are where a sampler/trainer mismatch changes which token gets sampled.</p>
-    <table><tr><th class="l" rowspan="2">run · mode</th>` + labels.map(l => `<th colspan="4">${l}</th>`).join("") + `</tr><tr>` +
-    labels.map(() => `<th>share</th><th>|Δ| mean</th><th>|Δ| p99</th><th>mean Δ</th>`).join("") + `</tr>`;
-  for (const c of withEnt) {
-    const rows = H.runs[c.run].metrics.modes[c.mode].buckets.entropy;
-    const total = rows.reduce((a, r) => a + r.count, 0) || 1;
-    h += `<tr><td class="l">${esc(comboName(c))}</td>` + rows.map(r =>
-      `<td>${pct(r.count / total)}</td><td>${fmt(r.abs_mean)}</td><td>${fmt(r.abs_p99)}</td><td>${fmt(r.signed_mean)}</td>`).join("") + `</tr>`;
-  }
-  return h + `</table>`;
-}
-
-const PALETTE = ["#0969da", "#cf222e", "#1a7f37", "#8250df", "#bf8700", "#0a7ea4", "#d1242f", "#57606a"];
-function prepCanvas(cv) {
-  if (!cv.dataset.h) cv.dataset.h = cv.getAttribute("height");
-  const h = +cv.dataset.h, w = cv.parentElement.clientWidth || 600, dpr = window.devicePixelRatio || 1;
-  cv.style.width = w + "px"; cv.style.height = h + "px";
-  cv.width = w * dpr; cv.height = h * dpr;
+// ---------- canvas chart helpers ----------
+function chartBase(cv, height, pad) {
+  const w = Math.max(320, cv.parentElement.clientWidth || 600), dpr = window.devicePixelRatio || 1;
+  cv.style.height = height + "px"; cv.width = Math.round(w * dpr); cv.height = Math.round(height * dpr);
   const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.font = "11px system-ui"; ctx.fillStyle = getComputedStyle(document.body).color;
-  return [ctx, w, h];
+  ctx.font = "11.5px system-ui, -apple-system, Segoe UI, sans-serif"; ctx.textBaseline = "middle";
+  cv._hits = [];
+  return [ctx, { l: pad.l, r: w - pad.r, t: pad.t, b: height - pad.b, w, h: height }];
 }
-function axes(ctx, w, h, pad, xlab, ylab) {
-  ctx.strokeStyle = "rgba(128,128,128,.6)"; ctx.beginPath();
-  ctx.moveTo(pad.l, pad.t); ctx.lineTo(pad.l, h - pad.b); ctx.lineTo(w - pad.r, h - pad.b); ctx.stroke();
-  ctx.fillText(xlab, w / 2 - 30, h - 4);
-  ctx.save(); ctx.translate(10, h / 2 + 30); ctx.rotate(-Math.PI / 2); ctx.fillText(ylab, 0, 0); ctx.restore();
+function niceTicks(lo, hi, n = 5) {
+  if (!(hi > lo)) hi = lo + 1;
+  const step0 = (hi - lo) / n, mag = 10 ** Math.floor(Math.log10(step0)), q = step0 / mag;
+  const step = (q < 1.5 ? 1 : q < 3 ? 2 : q < 7 ? 5 : 10) * mag, out = [];
+  for (let v = Math.ceil(lo / step - 1e-9) * step; v <= hi + step * 1e-9; v += step) out.push(+v.toPrecision(12));
+  return out;
 }
-function drawHistogram() {
-  const cv = document.getElementById("hist"); const [ctx, w, h] = prepCanvas(cv);
-  const pad = { l: 46, r: 10, t: 10, b: 30 }, lo = -6, hi = 2, nb = 64;
-  const series = combos.map(c => {
-    const s = lpS(c), t = lpT(c), counts = new Float64Array(nb); let n = 0;
-    for (let i = 0; i < s.length; i++) {
-      if (!A.loss_mask[i]) continue;
-      const d = Math.abs(s[i] - t[i]); if (!Number.isFinite(d)) continue;
-      const x = Math.log10(Math.max(d, 1e-9));
-      const b = Math.min(nb - 1, Math.max(0, Math.floor((x - lo) / (hi - lo) * nb)));
-      counts[b]++; n++;
-    }
-    return Array.from(counts, v => n ? v / n : 0);
-  });
-  const ymin = -6, ymax = 0;
-  axes(ctx, w, h, pad, "log10 |Δ| (nats)", "log10 fraction");
-  for (let e = lo; e <= hi; e++) {
-    const x = pad.l + (e - lo) / (hi - lo) * (w - pad.l - pad.r);
-    ctx.fillText(String(e), x - 4, h - pad.b + 12);
+function gridY(ctx, P, ticks, Y, f) {
+  ctx.textAlign = "right";
+  for (const t of ticks) {
+    const y = Math.round(Y(t)) + 0.5;
+    ctx.strokeStyle = css("--grid"); ctx.beginPath(); ctx.moveTo(P.l, y); ctx.lineTo(P.r, y); ctx.stroke();
+    ctx.fillStyle = css("--muted"); ctx.fillText(f(t), P.l - 7, y);
   }
-  for (let e = ymin; e <= ymax; e += 2) ctx.fillText(String(e), 22, pad.t + (ymax - e) / (ymax - ymin) * (h - pad.t - pad.b) + 4);
-  series.forEach((ser, k) => {
-    ctx.strokeStyle = PALETTE[k % PALETTE.length]; ctx.beginPath();
-    ser.forEach((v, b) => {
-      const x = pad.l + (b + 0.5) / nb * (w - pad.l - pad.r);
-      const y = pad.t + (ymax - Math.max(ymin, Math.log10(Math.max(v, 1e-12)))) / (ymax - ymin) * (h - pad.t - pad.b);
-      b ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-    });
-    ctx.stroke();
-    ctx.fillStyle = PALETTE[k % PALETTE.length]; ctx.fillText(comboName(combos[k]), w - 220, pad.t + 12 + 13 * k);
-  });
 }
-function drawPosBuckets() {
-  const cv = document.getElementById("posBuckets"); const [ctx, w, h] = prepCanvas(cv);
-  const pad = { l: 56, r: 10, t: 10, b: 30 };
-  const rows = combos.map(c => H.runs[c.run].metrics.modes[c.mode].buckets.position.map(b => b.signed_mean));
-  const all = rows.flat().filter(Number.isFinite); if (!all.length) return;
-  let m = Math.max(...all.map(Math.abs)) || 1e-6;
-  axes(ctx, w, h, pad, "relative position (8 buckets)", "signed mean Δ");
-  const y = v => pad.t + (m - v) / (2 * m) * (h - pad.t - pad.b);
-  ctx.fillText(fmt(m), 4, y(m) + 4); ctx.fillText("0", 40, y(0) + 4); ctx.fillText(fmt(-m), 4, y(-m));
-  ctx.strokeStyle = "rgba(128,128,128,.4)"; ctx.beginPath(); ctx.moveTo(pad.l, y(0)); ctx.lineTo(w - pad.r, y(0)); ctx.stroke();
-  rows.forEach((r, k) => {
-    ctx.strokeStyle = PALETTE[k % PALETTE.length]; ctx.beginPath();
-    r.forEach((v, b) => { const x = pad.l + (b + 0.5) / r.length * (w - pad.l - pad.r); b ? ctx.lineTo(x, y(v)) : ctx.moveTo(x, y(v)); });
-    ctx.stroke();
+function gridX(ctx, P, ticks, X, f, lines = true) {
+  ctx.textAlign = "center";
+  for (const t of ticks) {
+    const x = Math.round(X(t)) + 0.5;
+    if (lines) { ctx.strokeStyle = css("--grid"); ctx.beginPath(); ctx.moveTo(x, P.t); ctx.lineTo(x, P.b); ctx.stroke(); }
+    ctx.fillStyle = css("--muted"); ctx.fillText(f(t), x, P.b + 13);
+  }
+}
+function axisLabels(ctx, P, xl, yl) {
+  ctx.fillStyle = css("--muted"); ctx.textAlign = "center";
+  if (xl) ctx.fillText(xl, (P.l + P.r) / 2, P.h - 9);
+  if (yl) { ctx.save(); ctx.translate(13, (P.t + P.b) / 2); ctx.rotate(-Math.PI / 2); ctx.fillText(yl, 0, 0); ctx.restore(); }
+  ctx.strokeStyle = css("--axis"); ctx.beginPath(); ctx.moveTo(P.l + 0.5, P.t); ctx.lineTo(P.l + 0.5, P.b + 0.5); ctx.lineTo(P.r, P.b + 0.5); ctx.stroke();
+}
+const legendHTML = items => `<div class="legend">${items.map(([name, color, shape]) =>
+  `<span><span class="${shape || "sw"}" style="background:${color}"></span>${esc(name)}</span>`).join("")}</div>`;
+const runLegend = (rs = runIdx()) => legendHTML(rs.map(r => [r === S.baseline ? `${runName(r)} (baseline)` : runName(r), runColor(r)]));
+
+function barChart(cv, o) {
+  const [ctx, P] = chartBase(cv, o.height || 250, { l: 62, r: 14, t: 14, b: o.sub ? 58 : 44 });
+  const f = o.fmtV || fmt, vals = o.series.flatMap(s => s.values).filter(isNum);
+  if (!vals.length) { ctx.fillStyle = css("--muted"); ctx.textAlign = "center"; ctx.fillText("no data", P.w / 2, P.h / 2); return; }
+  let lo = Math.min(0, ...vals), hi = Math.max(0, ...vals);
+  if (hi === lo) hi = lo + 1;
+  const ticks = niceTicks(lo, hi, 5); lo = Math.min(lo, ticks[0]); hi = Math.max(hi, ticks[ticks.length - 1]);
+  const Y = v => P.b - (v - lo) / (hi - lo) * (P.b - P.t);
+  gridY(ctx, P, ticks, Y, f);
+  const nc = o.cats.length, gw = (P.r - P.l) / nc, ns = o.series.length, bw = Math.min(30, gw * 0.74 / ns);
+  o.cats.forEach((c, i) => {
+    const cx = P.l + gw * (i + 0.5);
+    ctx.fillStyle = css("--fg"); ctx.textAlign = "center"; ctx.fillText(c, cx, P.b + 14);
+    if (o.sub) { ctx.fillStyle = css("--faint"); ctx.fillText(o.sub[i], cx, P.b + 28); }
+    o.series.forEach((s, k) => {
+      const v = s.values[i], x = cx - ns * bw / 2 + k * bw;
+      cv._hits.push({ x0: x, x1: x + bw, y0: P.t, y1: P.b,
+        html: `<b>${esc(s.name)}</b><br>${esc(o.catTip ? o.catTip[i] : c)}<br>${esc(o.yLabel)}: <b>${f(v)}</b>${s.extra ? s.extra[i] : ""}` });
+      if (!isNum(v)) return;
+      const y0 = Y(0), y1 = Y(v);
+      ctx.fillStyle = s.color; ctx.fillRect(x + 1.5, Math.min(y0, y1), bw - 3, Math.max(1, Math.abs(y1 - y0)));
+    });
   });
+  if (lo < 0) { ctx.strokeStyle = css("--axis"); ctx.beginPath(); ctx.moveTo(P.l, Math.round(Y(0)) + .5); ctx.lineTo(P.r, Math.round(Y(0)) + .5); ctx.stroke(); }
+  axisLabels(ctx, P, o.xLabel, o.yLabel);
 }
 
-function fillSelect(sel, items, withNone) {
-  sel.innerHTML = (withNone ? `<option value="-1">(none)</option>` : "") +
-    items.map((t, i) => `<option value="${i}">${esc(t)}</option>`).join("");
+function lineChart(cv, o) {
+  const [ctx, P] = chartBase(cv, o.height || 280, { l: 62, r: 16, t: 14, b: 44 });
+  const X = x => P.l + (x - o.xr[0]) / (o.xr[1] - o.xr[0]) * (P.r - P.l);
+  const Y = y => P.b - (Math.max(o.yr[0], Math.min(o.yr[1], y)) - o.yr[0]) / (o.yr[1] - o.yr[0]) * (P.b - P.t);
+  gridY(ctx, P, o.yTicks, Y, o.yFmt); gridX(ctx, P, o.xTicks, X, o.xFmt);
+  if (o.vlines) for (const [x, color, label] of o.vlines) {
+    ctx.strokeStyle = color; ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.moveTo(X(x), P.t); ctx.lineTo(X(x), P.b); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = color; ctx.textAlign = "left"; ctx.fillText(label, X(x) + 4, P.t + 6);
+  }
+  for (const s of o.series) {
+    ctx.strokeStyle = s.color; ctx.lineWidth = 2; ctx.lineJoin = "round"; ctx.beginPath();
+    let pen = false;
+    s.ys.forEach((y, i) => {
+      if (!isNum(y)) { pen = false; return; }
+      pen ? ctx.lineTo(X(o.xs[i]), Y(y)) : ctx.moveTo(X(o.xs[i]), Y(y)); pen = true;
+    });
+    ctx.stroke(); ctx.lineWidth = 1;
+    if (o.dots) { ctx.fillStyle = s.color; s.ys.forEach((y, i) => { if (isNum(y)) { ctx.beginPath(); ctx.arc(X(o.xs[i]), Y(y), 2.5, 0, 7); ctx.fill(); } }); }
+  }
+  o.xs.forEach((x, i) => {
+    const xa = i ? (X(o.xs[i - 1]) + X(x)) / 2 : P.l, xb = i < o.xs.length - 1 ? (X(x) + X(o.xs[i + 1])) / 2 : P.r;
+    cv._hits.push({ x0: xa, x1: xb, y0: P.t, y1: P.b, html: o.hover(i) });
+  });
+  axisLabels(ctx, P, o.xLabel, o.yLabel);
 }
-function setupTrajectory() {
-  fillSelect(document.getElementById("runA"), combos.map(comboName), false);
-  fillSelect(document.getElementById("runB"), combos.map(comboName), true);
-  fillTrajSelect();
-  for (const id of ["runA", "runB", "colorBy", "clip", "dimPrompt"])
-    document.getElementById(id).onchange = () => { if (id === "runA") fillTrajSelect(); renderTrajectory(); };
-  document.getElementById("traj").onchange = () => { state.page = 0; state.highlight = -1; renderTrajectory(); };
-  document.getElementById("prev").onclick = () => { state.page = Math.max(0, state.page - 1); renderTrajectory(); };
-  document.getElementById("next").onclick = () => { state.page++; renderTrajectory(); };
-  document.getElementById("posPlot").onclick = ev => {
-    const cv = ev.target, rect = cv.getBoundingClientRect(), i = trajIndex();
-    const n = off(i + 1) - off(i), pos = Math.floor((ev.clientX - rect.left - 40) / (rect.width - 50) * n);
-    state.page = Math.max(0, Math.floor(pos / PAGE)); state.highlight = Math.max(0, pos); renderTrajectory();
+
+// ---------- tooltip ----------
+function showTip(ev, html) {
+  const el = $("#tip"); el.innerHTML = html; el.style.display = "block";
+  const w = el.offsetWidth, h = el.offsetHeight;
+  let x = ev.clientX + 14, y = ev.clientY + 14;
+  if (x + w > innerWidth - 8) x = ev.clientX - w - 14;
+  if (y + h > innerHeight - 8) y = ev.clientY - h - 14;
+  el.style.left = Math.max(4, x) + "px"; el.style.top = Math.max(4, y) + "px";
+}
+const hideTip = () => { $("#tip").style.display = "none"; };
+function hitAt(cv, ev) {
+  const rect = cv.getBoundingClientRect(), x = ev.clientX - rect.left, y = ev.clientY - rect.top;
+  return (cv._hits || []).find(h => x >= h.x0 && x <= h.x1 && y >= h.y0 && y <= h.y1);
+}
+document.addEventListener("mousemove", ev => {
+  const cv = ev.target.closest && ev.target.closest("canvas.chart");
+  if (cv) {
+    const h = hitAt(cv, ev);
+    cv.style.cursor = h && h.click ? "pointer" : (cv.id === "posPlot" ? "crosshair" : "default");
+    return h ? showTip(ev, h.html) : hideTip();
+  }
+  const t = ev.target.closest && ev.target.closest("[data-tip]");
+  if (t) return showTip(ev, esc(t.dataset.tip));
+  if (!(ev.target.closest && ev.target.closest(".tokens"))) hideTip();
+});
+document.addEventListener("click", ev => {
+  const cv = ev.target.closest && ev.target.closest("canvas.chart");
+  if (!cv) return;
+  const h = hitAt(cv, ev);
+  if (h && h.click) h.click();
+});
+
+// ---------- global controls ----------
+function makeSeg(el, key, options) {
+  el.innerHTML = options.map(([v, label, tip]) => `<button data-v="${esc(v)}"${tip ? ` title="${esc(tip)}"` : ""}>${esc(label)}</button>`).join("");
+  const sync = () => el.querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.v === String(S[key])));
+  el.onclick = ev => { const b = ev.target.closest("button"); if (!b) return; S[key] = b.dataset.v; sync(); changed(); };
+  sync();
+}
+function setupControls() {
+  BASES = [...new Set(H.runs.flatMap(r => Object.keys(r.metrics.modes)).filter(m => !isTop(m)))];
+  S.base = BASES.includes("prefill") ? "prefill" : BASES[0];
+  if (anyTopK()) {
+    const ks = [...new Set(runIdx().map(runK).filter(Boolean))];
+    S.dist = "topk";
+    $("#ctlDist").hidden = false;
+    makeSeg($("#segDist"), "dist", [["topk", `Top-${ks.join("/")} (as sampled)`, "Truncated to the k most likely tokens and renormalized: what the RL importance ratio sees"], ["full", "Full softmax"]]);
+  }
+  makeSeg($("#segTokens"), "tokens", [["output", "Output (policy)"], ["prompt", "Prompt / env"]]);
+  if (BASES.length > 1) { $("#ctlBase").hidden = false; makeSeg($("#segBase"), "base", BASES.map(b => [b, b])); }
+  const bi = H.runs.findIndex(r => /bf16/i.test(r.name));
+  S.baseline = bi >= 0 ? bi : 0;
+  const sel = $("#baselineSel");
+  sel.innerHTML = runIdx().map(r => `<option value="${r}">${esc(runName(r))}</option>`).join("");
+  sel.value = String(S.baseline);
+  sel.onchange = () => { S.baseline = +sel.value; changed(); };
+  $("#themeBtn").onclick = () => {
+    const root = document.documentElement;
+    root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
+    changed(false);
   };
 }
-function fillTrajSelect() {
-  const c = combos[+document.getElementById("runA").value || 0];
-  const seq = H.runs[c.run].metrics.modes[c.mode].sequence.per_sequence;
-  const byId = Object.fromEntries(seq.map(s => [s.id, s]));
-  const sel = document.getElementById("traj"), prev = sel.value;
-  const order = H.dataset.ids.map((id, i) => i).sort((a, b) =>
-    (byId[H.dataset.ids[a]]?.log_ratio ?? 0) - (byId[H.dataset.ids[b]]?.log_ratio ?? 0));
-  sel.innerHTML = order.map(i => {
-    const s = byId[H.dataset.ids[i]], flag = s ? (s.below ? " ▼ below" : s.above ? " ▲ above" : "") : "";
-    return `<option value="${i}">${esc(H.dataset.ids[i])} · ${off(i + 1) - off(i)} tok · seq log-ratio ${s ? fmt(s.log_ratio) : "–"}${flag}</option>`;
-  }).join("");
-  if (prev) sel.value = prev;
+function changed(resetExplorer = true) {
+  for (const [id] of TABS) dirty.add(id);
+  if (resetExplorer) explorerTrajOptions();
+  renderNote();
+  render(S.tab);
 }
-const trajIndex = () => +document.getElementById("traj").value || 0;
-
-function color(d, clip, mode, router) {
-  if (mode === "router")
-    return router ? `rgba(var(--neg),${Math.min(1, router / 4) * 0.85})` : "transparent";
-  if (!Number.isFinite(d)) return "transparent";
-  const a = Math.min(1, Math.abs(d) / clip) * 0.85;
-  return d >= 0 ? `rgba(var(--pos),${a})` : `rgba(var(--neg),${a})`;
-}
-
-function drawPosPlot(i, cs) {
-  const cv = document.getElementById("posPlot"); const [ctx, w, h] = prepCanvas(cv);
-  const pad = { l: 40, r: 10, t: 8, b: 18 }, s0 = off(i), n = off(i + 1) - s0;
-  const clip = +document.getElementById("clip").value || 0.5, ymax = clip;
-  const y = v => pad.t + (ymax - Math.max(-ymax, Math.min(ymax, v))) / (2 * ymax) * (h - pad.t - pad.b);
-  const x = p => pad.l + p / Math.max(1, n - 1) * (w - pad.l - pad.r);
-  ctx.fillStyle = "rgba(128,128,128,.15)";
-  ctx.fillRect(x(state.page * PAGE), pad.t, Math.max(2, x(Math.min(n, (state.page + 1) * PAGE)) - x(state.page * PAGE)), h - pad.t - pad.b);
-  for (const span of H.dataset.turn_spans[i] || []) {
-    ctx.strokeStyle = "rgba(128,128,128,.35)"; ctx.beginPath(); ctx.moveTo(x(span[0]), pad.t); ctx.lineTo(x(span[0]), h - pad.b); ctx.stroke();
+function renderNote() {
+  const el = $("#distNote");
+  let h = "";
+  if (anyTopK()) {
+    if (S.dist === "topk") {
+      const counts = runIdx().map(r => {
+        const o = MM(r)[S.tokens];
+        return `<b>${esc(runName(r))}</b> ${int(o.num_outside_topk_sampler)} / ${int(o.num_outside_topk_trainer)}`;
+      }).join(" · ");
+      h = `Showing <b>top-${runK(S.baseline) || "k"} renormalized</b> distributions. Rollouts sample from each position's k most likely tokens,
+        so the RL importance ratio compares these truncated, renormalized distributions.
+        ${tokenLabel()} outside top-k (sampler / trainer): ${counts}. Those tokens have an undefined Δ: they are left out of token
+        statistics and count as 0 in sequence ratios.`;
+    } else {
+      h = `Showing <b>full-softmax</b> distributions (no truncation). Rollouts sample with top-k; switch Distribution to
+        <i>Top-k</i> to see what the RL importance ratio sees.`;
+    }
   }
-  ctx.strokeStyle = "rgba(128,128,128,.5)"; ctx.beginPath(); ctx.moveTo(pad.l, y(0)); ctx.lineTo(w - pad.r, y(0)); ctx.stroke();
-  ctx.fillStyle = getComputedStyle(document.body).color;
-  ctx.fillText(`+${fmt(ymax, 2)}`, 2, y(ymax) + 9); ctx.fillText(`−${fmt(ymax, 2)}`, 2, y(-ymax));
-  ctx.fillText(`0 … ${n - 1} (position)`, pad.l, h - 4);
-  cs.forEach((c, k) => {
-    const s = lpS(c), t = lpT(c);
-    ctx.fillStyle = PALETTE[k % PALETTE.length];
+  if (S.tokens === "prompt")
+    h += `${h ? "<br>" : ""}Token metrics now use <b>PROMPT / env</b> tokens (not trained on). Sequence rejection and the error
+      breakdowns are defined over OUTPUT tokens only and do not change.`;
+  el.innerHTML = h;
+}
+
+function setupNav() {
+  const nav = $("#nav");
+  nav.innerHTML = TABS.map(([id, label]) => `<button data-tab="${id}">${label}</button>`).join("");
+  nav.onclick = ev => { const b = ev.target.closest("button"); if (b) showTab(b.dataset.tab); };
+  const want = location.hash.slice(1);
+  showTab(TABS.some(([id]) => id === want) ? want : "overview");
+}
+function showTab(id) {
+  S.tab = id;
+  history.replaceState(null, "", "#" + id);
+  for (const b of document.querySelectorAll("#nav button")) b.classList.toggle("on", b.dataset.tab === id);
+  for (const s of document.querySelectorAll("section.tab")) s.classList.toggle("on", s.id === id);
+  hideTip();
+  render(id);
+}
+const RENDER = {};
+function render(id) {
+  if (!dirty.has(id)) return;
+  dirty.delete(id);
+  RENDER[id]();
+}
+
+// ---------- overview ----------
+function runCard(r) {
+  const b = S.baseline, m = MM(r), mb = MM(b), o = m[S.tokens], ob = mb[S.tokens], s = m.sequence, sb = mb.sequence;
+  const isB = r === b, c = (v, w, hb) => isB ? "" : chip(cue(v, w, hb));
+  const rej = s.num_below + s.num_above;
+  const row = (k, tip, v, cueHTML) => `<span class="k">${k}${info(tip)}</span><span class="v num">${v}</span><span>${cueHTML}</span>`;
+  let kv = `<span class="sect">Per token · ${tokenLabel()}</span>`;
+  kv += row("Mean |Δ|", "Average absolute logprob difference |logp_sampler − logp_trainer| per token (nats).", fmt(o.abs_mean), c(o.abs_mean, ob.abs_mean));
+  kv += row("p99.9 |Δ|", "99.9th percentile of |Δ|: the size of the worst 1-in-1000 token mismatch.", fmt(o.abs_p999), c(o.abs_p999, ob.abs_p999));
+  kv += row("Top-1 flip rate", "Share of positions where sampler and trainer disagree on the most likely next token.", pct(o.top1_flip_rate), c(o.top1_flip_rate, ob.top1_flip_rate));
+  kv += row("Tokens outside band", "Share of tokens whose own ratio exp(−Δ) is outside the TIS band. Much stricter than the sequence test, so usually large.", pct(o.per_token_oob), c(o.per_token_oob, ob.per_token_oob));
+  if (isTop(modeOf(r)))
+    kv += row("Outside top-k (s / t)", "Tokens in the trajectory that are not among the sampler's / trainer's top-k at their position; under top-k sampling they could not have been sampled.",
+      `${int(o.num_outside_topk_sampler)} / ${int(o.num_outside_topk_trainer)}`, "");
+  if (m.router) {
+    kv += `<span class="sect">MoE routing</span>`;
+    kv += row("Expert set agreement", "Share of (token, MoE layer) pairs where sampler and trainer route to exactly the same set of experts.",
+      pct(m.router.mean_exact), c(m.router.mean_exact, mb.router && mb.router.mean_exact, true));
+  }
+  return `<div class="card runcard" style="--rc:${runColor(r)}">
+    <div class="name">${esc(runName(r))}${isB ? `<span class="chip base">baseline</span>` : ""}</div>
+    <div class="meta">sampler <span class="mono">${esc(H.runs[r].sampler)}</span> · trainer <span class="mono">${esc(H.runs[r].trainer)}</span> · ${distWord(r)}</div>
+    <div class="hero">
+      <div class="lab">Sequences rejected by seq-mask-TIS${info("Share of trajectories whose sequence importance ratio g = exp(mean over OUTPUT tokens of logp_trainer − logp_sampler) falls outside the band; the RL loss masks them out. The most direct measure of training impact.")}</div>
+      <div class="row"><span class="big num" style="color:${rej ? (isB ? "var(--fg)" : `var(--${(cue(s.is_oob_ratio, sb.is_oob_ratio) || { cls: "fg" }).cls})`) : "var(--good)"}">${pct(s.is_oob_ratio)}</span>
+        <span class="small num">${rej} of ${s.num_sequences} · ${s.num_below} below, ${s.num_above} above</span>${c(s.is_oob_ratio, sb.is_oob_ratio)}</div>
+    </div>
+    <div class="kv">${kv}</div></div>`;
+}
+function takeaway() {
+  const b = S.baseline, nb = esc(runName(b)), band = BAND(), sb = MM(b).sequence, ob = MM(b).output;
+  const lines = [];
+  const how = S.dist === "topk" && isTop(modeOf(b))
+    ? `top-${runK(b)} renormalized distributions, i.e. what the RL importance ratio sees since rollouts sample with top-k`
+    : "full-softmax distributions";
+  lines.push(`Comparing ${how}. The baseline <b>${nb}</b> has <b>${pct(sb.is_oob_ratio)}</b> of sequences
+    (${sb.num_below + sb.num_above} of ${sb.num_sequences}) outside the seq-mask-TIS band [${band.ratio_min}, ${band.ratio_max}].`);
+  let worst = null;
+  for (const r of runIdx()) {
+    if (r === b) continue;
+    const s = MM(r).sequence, o = MM(r).output, cq = cue(s.is_oob_ratio, sb.is_oob_ratio), ct = cue(o.abs_p999, ob.abs_p999);
+    const rel = cq && isNum(cq.f) ? ` (${fmtF(cq.f)} the baseline)` : "";
+    lines.push(`<b>${esc(runName(r))}</b> rejects <span class="${cq ? cq.cls + "-t" : ""}"><b>${pct(s.is_oob_ratio)}</b>${rel}</span>;
+      its p99.9 |Δ| on OUTPUT tokens is <span class="${ct ? ct.cls + "-t" : ""}"><b>${ct && isNum(ct.f) ? fmtF(ct.f) : fmt(o.abs_p999)}</b></span>${ct && isNum(ct.f) ? " the baseline's" : ""}.`);
+    if (!worst || s.is_oob_ratio > MM(worst).sequence.is_oob_ratio) worst = r;
+  }
+  if (worst !== null) {
+    const cq = cue(MM(worst).sequence.is_oob_ratio, sb.is_oob_ratio);
+    lines.push(cq && cq.cls !== "good"
+      ? `The largest gap to the baseline is <b>${esc(runName(worst))}</b>; open <i>Sequences</i> and <i>Worst tokens</i> to see where it comes from.`
+      : `All runs reject within 1.25× of the baseline's share of sequences.`);
+  }
+  if (anyTopK() && runK(b)) {
+    const other = S.dist === "topk" ? "full" : "topk", so = MM(b, modeOf(b, other)).sequence;
+    lines.push(`<span class="muted">With the ${other === "full" ? "full softmax" : `top-${runK(b)} distributions`} the baseline would reject ${pct(so.is_oob_ratio)}.</span>`);
+  }
+  return `<div class="takeaway"><div class="h">Takeaway</div>${lines.map(l => `<p>${l}</p>`).join("")}</div>`;
+}
+function gatesTable() {
+  const gates = H.runs.flatMap((r, i) => (r.metrics.gates || []).map(g => [i, g]));
+  if (!gates.length) return "";
+  return `<div class="card"><h2>Gates</h2><p class="desc">Pass / fail checks passed to compare (<span class="mono">--gate</span>);
+    an <span class="mono">x</span> threshold is relative to the control run.</p><div class="tscroll"><table class="t"><thead><tr><th class="l">Run</th>
+    <th class="l">Gate</th><th>Actual</th><th>Threshold</th><th>Result</th></tr></thead><tbody>` +
+    gates.map(([r, g]) => `<tr><td class="l">${esc(runName(r))}</td><td class="l mono">${esc(g.gate)}</td><td>${fmt(g.actual)}</td>
+      <td>${fmt(g.threshold)}</td><td><span class="chip ${g.passed ? "good" : "bad"}">${g.passed ? "PASS" : "FAIL"}</span></td></tr>`).join("") +
+    `</tbody></table></div></div>`;
+}
+RENDER.overview = () => {
+  const band = BAND();
+  $("#overview").innerHTML = takeaway() +
+    `<div class="grid runcards">${runIdx().map(runCard).join("")}</div>
+    <div class="card"><h2>Per-sequence importance ratio</h2>
+      <p class="desc">One dot per trajectory: the log of its sequence importance ratio g, averaged over OUTPUT tokens. Dots inside the shaded
+        band [${band.ratio_min}, ${band.ratio_max}] are kept by seq-mask-TIS; red dots are masked out of the loss. Click a dot to open the trajectory.</p>
+      ${legendHTML([["kept (run color)", css("--faint"), "dot"], ["rejected (outside band)", css("--bad"), "dot"], ["TIS band", css("--band")]])}
+      <canvas id="ovStrip" class="chart"></canvas></div>` + gatesTable() +
+    `<div class="card"><h2>How to read this report</h2><ol class="how">
+      <li>Every trajectory is scored twice on exactly the same tokens: by the rollout <b>sampler</b> (inference engine) and by the RL <b>trainer</b> (teacher forcing).</li>
+      <li>For each token, <b>Δ = logp<sub>sampler</sub> − logp<sub>trainer</sub></b>. Perfect parity is Δ = 0; the per-token importance ratio is exp(−Δ).</li>
+      <li>The RL loss weighs a sequence by <b>g = exp(mean(logp<sub>trainer</sub> − logp<sub>sampler</sub>))</b> over its OUTPUT tokens and masks it out when g leaves
+        [${band.ratio_min}, ${band.ratio_max}] (seq-mask-TIS). The share masked, <b>sequences rejected</b>, is the most direct measure of training impact.</li>
+      <li>Colored chips compare each run to the baseline: <span class="chip good">≤ 1.25×</span> <span class="chip warn">≤ 2×</span> <span class="chip bad">&gt; 2×</span>.</li>
+      <li>Use the toolbar to switch between top-k and full-softmax distributions and between OUTPUT and PROMPT / env tokens; every tab follows it. See <i>Glossary</i> for all terms.</li>
+    </ol></div>`;
+  drawStrip($("#ovStrip"));
+};
+
+// ---------- sequences ----------
+function drawStrip(cv) {
+  const rs = runIdx(), band = BAND(), lo = Math.log(band.ratio_min), hi = Math.log(band.ratio_max);
+  const rowH = 44, [ctx, P] = chartBase(cv, rs.length * rowH + 62, { l: 150, r: 110, t: 22, b: 40 });
+  const c = Math.max(1e-6, (hi - lo) / 2), sl = x => Math.sign(x) * Math.log10(1 + Math.abs(x) / c);
+  const vals = rs.flatMap(r => MM(r).sequence.per_sequence.map(p => p.log_ratio)).filter(isNum);
+  const vmax = Math.max(hi * 3, -lo * 3, ...vals.map(Math.abs)) * 1.08;
+  const L = sl(-vmax), R = sl(vmax), X = v => P.l + (sl(v) - L) / (R - L) * (P.r - P.l);
+  ctx.fillStyle = css("--band"); ctx.fillRect(X(lo), P.t, X(hi) - X(lo), P.b - P.t);
+  const ticks = [0];
+  for (let e = Math.floor(Math.log10(c)); 10 ** e <= vmax; e++) for (const m of [1, 2, 5]) { const v = m * 10 ** e; if (v <= vmax && v > c * 1.5) ticks.push(v, -v); }
+  const tks = ticks.length > 14 ? ticks.filter(v => v === 0 || Math.abs(Math.log10(Math.abs(v)) % 1) < 1e-9) : ticks;
+  gridX(ctx, P, tks, X, v => fmt(v, 2));
+  ctx.strokeStyle = css("--good"); ctx.setLineDash([3, 3]);
+  for (const v of [lo, hi]) { ctx.beginPath(); ctx.moveTo(X(v), P.t); ctx.lineTo(X(v), P.b); ctx.stroke(); }
+  ctx.setLineDash([]); ctx.fillStyle = css("--good"); ctx.textAlign = "right"; ctx.fillText(`g = ${band.ratio_min}`, X(lo) - 4, P.t - 9);
+  ctx.textAlign = "left"; ctx.fillText(`${band.ratio_max}`, X(hi) + 4, P.t - 9);
+  rs.forEach((r, k) => {
+    const y0 = P.t + k * rowH, yc = y0 + rowH / 2, seq = MM(r).sequence;
+    if (k) { ctx.strokeStyle = css("--grid"); ctx.beginPath(); ctx.moveTo(P.l - 140, y0 + .5); ctx.lineTo(P.r + 100, y0 + .5); ctx.stroke(); }
+    ctx.fillStyle = runColor(r); ctx.fillRect(P.l - 144, yc - 5, 4, 10);
+    ctx.fillStyle = css("--fg"); ctx.textAlign = "left"; ctx.fillText(runName(r).slice(0, 20), P.l - 134, yc);
+    const rej = seq.num_below + seq.num_above;
+    ctx.fillStyle = rej ? css("--bad") : css("--muted"); ctx.fillText(`${rej} / ${seq.num_sequences} rejected`, P.r + 10, yc);
+    seq.per_sequence.forEach((p, j) => {
+      if (!isNum(p.log_ratio)) return;
+      const jit = (((j * 2654435761) >>> 0) % 1000) / 1000 - 0.5, x = X(p.log_ratio), y = yc + jit * rowH * 0.55;
+      const out = p.below || p.above;
+      ctx.beginPath(); ctx.arc(x, y, 4.5, 0, 7);
+      ctx.fillStyle = out ? css("--bad") : runColor(r); ctx.globalAlpha = out ? 0.95 : 0.7; ctx.fill(); ctx.globalAlpha = 1;
+      ctx.strokeStyle = css("--surface"); ctx.stroke();
+      const ti = H.dataset.ids.indexOf(p.id);
+      cv._hits.push({ x0: x - 6, x1: x + 6, y0: y - 6, y1: y + 6,
+        html: `<b>${esc(p.id)}</b> · ${esc(runName(r))}<br>${int(p.num_output_tokens)} OUTPUT tokens<br>log g = ${fmtS(p.log_ratio)} · g = ${Math.exp(p.log_ratio).toFixed(5)}<br>${out ? `<span class="bad-t">rejected (${p.below ? "below" : "above"} band)</span>` : `<span class="good-t">kept</span>`}<br><span class="muted">click to open in the explorer</span>`,
+        click: () => openTraj(r, ti, -1) });
+    });
+  });
+  axisLabels(ctx, P, "log g = mean(logp_trainer − logp_sampler) over OUTPUT tokens   (symmetric log scale)", "");
+}
+const lengthLabels = edges => [`< ${int(edges[0])}`, ...edges.slice(1).map((e, i) => `${int(edges[i])}–${int(e)}`), `≥ ${int(edges[edges.length - 1])}`];
+RENDER.sequences = () => {
+  const rs = runIdx(), band = BAND(), b = S.baseline;
+  const edges = MM(0).sequence.length_edges, labels = lengthLabels(edges);
+  let h = `<div class="card"><h2>Per-sequence importance ratio</h2>
+    <p class="desc">Each dot is one trajectory's log g (mean of logp<sub>trainer</sub> − logp<sub>sampler</sub> over its OUTPUT tokens; tokens with
+    undefined Δ count as 0). seq-mask-TIS keeps a trajectory when g ∈ [${band.ratio_min}, ${band.ratio_max}] (shaded). Dots left of the band mean
+    the sampler assigned higher probability than the trainer. Click a dot to open it.</p>
+    ${legendHTML([["kept (run color)", css("--faint"), "dot"], ["rejected (outside band)", css("--bad"), "dot"], ["TIS band", css("--band")]])}
+    <canvas id="seqStrip" class="chart"></canvas></div>`;
+  h += `<div><div class="card"><h2>Rejected share by trajectory length</h2>
+    <p class="desc">Share of trajectories outside the band, grouped by number of OUTPUT tokens. Longer sequences average over more tokens, so a
+    small systematic bias weighs more there.</p>${runLegend()}<canvas id="lenBars" class="chart"></canvas>
+    <div class="tscroll" style="margin-top:12px"><table class="t"><thead><tr><th class="l">Run</th>${labels.map(l => `<th>${l}</th>`).join("")}</tr></thead><tbody>` +
+    rs.map(r => `<tr><td class="l">${esc(runName(r))}</td>${MM(r).sequence.by_length.map(x => `<td>${pct(x.is_oob_ratio)} <span class="muted">(${x.count})</span></td>`).join("")}</tr>`).join("") +
+    `</tbody></table></div></div></div>`;
+  const ids = H.dataset.ids, per = rs.map(r => Object.fromEntries(MM(r).sequence.per_sequence.map(p => [p.id, p])));
+  const order = ids.map((id, i) => i).filter(i => per.some(m => m[ids[i]]))
+    .sort((x, y) => Math.max(...per.map(m => Math.abs(m[ids[y]]?.log_ratio ?? 0))) - Math.max(...per.map(m => Math.abs(m[ids[x]]?.log_ratio ?? 0))));
+  h += `<div class="card"><h2>All trajectories</h2><p class="desc">log g per run, sorted by the largest |log g|; red = rejected. Click a row to open it.</p>
+    <div class="tscroll"><table class="t"><thead><tr><th class="l">Trajectory</th><th>OUTPUT tokens</th>${rs.map(r => `<th>${esc(runName(r))}</th>`).join("")}</tr></thead><tbody>` +
+    order.map(i => {
+      const any = per.map(m => m[ids[i]]).find(Boolean);
+      return `<tr class="click" data-traj="${i}"><td class="l mono">${esc(ids[i])}</td><td>${int(any.num_output_tokens)}</td>` +
+        per.map(m => { const p = m[ids[i]]; if (!p) return `<td>–</td>`; const out = p.below || p.above;
+          return `<td class="${out ? "bad-t" : ""}">${fmtS(p.log_ratio)}${out ? (p.below ? " ▼" : " ▲") : ""}</td>`; }).join("") + `</tr>`;
+    }).join("") + `</tbody></table></div></div>`;
+  $("#sequences").innerHTML = h;
+  drawStrip($("#seqStrip"));
+  barChart($("#lenBars"), { cats: labels, sub: MM(b).sequence.by_length.map(x => `n = ${x.count}`), yLabel: "share rejected", fmtV: pct,
+    xLabel: "OUTPUT tokens per trajectory",
+    series: rs.map(r => ({ name: runName(r), color: runColor(r), values: MM(r).sequence.by_length.map(x => x.is_oob_ratio),
+      extra: MM(r).sequence.by_length.map(x => `<br>${x.count} trajectories`) })) });
+  $("#sequences").querySelectorAll("tr.click").forEach(tr => tr.onclick = () => openTraj(S.baseline, +tr.dataset.traj, -1));
+};
+
+// ---------- per-token error ----------
+const HB = { lo: -7, hi: 2, nb: 90 };
+function deltaHist(r, mode, tokens) {
+  const key = `${r}|${mode}|${tokens}`;
+  if (cache.has(key)) return cache.get(key);
+  const s = lpS(r, mode), t = lpT(r, mode), mask = tokens === "output" ? A.loss_mask : PROMPT_MASK;
+  const counts = new Float64Array(HB.nb), scale = HB.nb / (HB.hi - HB.lo);
+  let n = 0, nf = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (!mask[i]) continue;
+    const d = Math.abs(s[i] - t[i]);
+    if (!(d < Infinity)) { nf++; continue; }
+    n++;
+    const b = d > 0 ? Math.floor((Math.log10(d) - HB.lo) * scale) : 0;
+    counts[b < 0 ? 0 : b >= HB.nb ? HB.nb - 1 : b]++;
+  }
+  const frac = Array.from(counts, v => n ? v / n : 0), ccdf = new Array(HB.nb);
+  let acc = 0;
+  for (let b = HB.nb - 1; b >= 0; b--) { acc += frac[b]; ccdf[b] = acc; }
+  const out = { frac, ccdf, n, nf };
+  cache.set(key, out);
+  return out;
+}
+const pow10 = e => e === 0 ? "1" : `1e${e}`;
+function drawHist() {
+  const rs = runIdx(), hs = rs.map(r => deltaHist(r, modeOf(r), S.tokens)), ccdf = S.histView === "ccdf";
+  const n = Math.max(1, ...hs.map(h => h.n)), ymin = Math.min(-1, Math.floor(Math.log10(1 / n)) - 0.3);
+  const xs = Array.from({ length: HB.nb }, (_, b) => HB.lo + (b + (ccdf ? 0 : 0.5)) * (HB.hi - HB.lo) / HB.nb);
+  const ylog = v => v > 0 ? Math.log10(v) : NaN, yt = [];
+  for (let e = Math.ceil(ymin); e <= 0; e++) yt.push(e);
+  const xt = []; for (let e = HB.lo; e <= HB.hi; e++) xt.push(e);
+  lineChart($("#hist"), {
+    xs, xr: [HB.lo, HB.hi], yr: [ymin, 0], xTicks: xt, yTicks: yt, xFmt: pow10, yFmt: e => e === 0 ? "100%" : e >= -2 ? `${10 ** (e + 2)}%` : `1e${e}`,
+    xLabel: ccdf ? "|Δ| threshold x (nats, log scale)" : "|Δ| (nats, log scale)", yLabel: ccdf ? "share of tokens with |Δ| ≥ x" : "share of tokens per bin",
+    vlines: [[0, css("--faint"), "1 nat"]],
+    series: rs.map((r, k) => ({ color: runColor(r), ys: (ccdf ? hs[k].ccdf : hs[k].frac).map(ylog) })),
+    hover: i => {
+      const lo = HB.lo + i * (HB.hi - HB.lo) / HB.nb, hi = lo + (HB.hi - HB.lo) / HB.nb;
+      return `<b>${ccdf ? `|Δ| ≥ ${fmt(10 ** lo)}` : `${fmt(10 ** lo)} ≤ |Δ| < ${fmt(10 ** hi)}`}</b><table>` +
+        rs.map((r, k) => `<tr><td class="l" style="color:${runColor(r)}">${esc(runName(r))}</td><td>${pct((ccdf ? hs[k].ccdf : hs[k].frac)[i])}</td></tr>`).join("") + `</table>`;
+    },
+  });
+}
+function bucketCard(id, title, desc, key, xLabel, catsFn) {
+  return { id, title, desc, key, xLabel, catsFn };
+}
+const BUCKETS = [
+  bucketCard("bEnt", "By trainer entropy", "Entropy H of the trainer's next-token distribution. High H = the policy is uncertain, so a mismatch there changes which token gets sampled.",
+    "entropy", "trainer entropy H (nats)", e => [[`< ${e[0]}`, ...e.slice(1).map((x, i) => `${e[i]}–${x}`), `≥ ${e[e.length - 1]}`], null]),
+  bucketCard("bConf", "By sampler confidence", "logp the sampler assigned to the token. Low-probability tokens (left) usually carry the largest |Δ|.",
+    "confidence", "sampler logp of the token", e => [[`< ${e[0]}`, ...e.slice(1).map((x, i) => `${e[i]} – ${x}`), `≥ ${e[e.length - 1]}`],
+      [`p < ${Math.exp(e[0]).toFixed(2)}`, ...e.slice(1).map((x, i) => `p ${Math.exp(e[i]).toFixed(2)}–${Math.exp(x).toFixed(2)}`), `p ≥ ${Math.exp(e[e.length - 1]).toFixed(2)}`]]),
+  bucketCard("bPos", "By position in the trajectory", "Relative position among each trajectory's OUTPUT tokens, in eighths. A trend means the error accumulates with context length.",
+    "position", "relative position of OUTPUT tokens", () => [Array.from({ length: 8 }, (_, i) => `${i * 12.5 | 0}–${(i + 1) * 12.5 | 0}%`), null]),
+];
+const STAT_LABEL = { abs_mean: "mean |Δ| (nats)", abs_p99: "p99 |Δ| (nats)", signed_mean: "mean signed Δ (nats)" };
+RENDER.tokens = () => {
+  const rs = runIdx();
+  let h = `<div class="card"><div class="card-head"><div><h2>How large are the per-token differences?</h2>
+    <p class="desc">Distribution of |Δ| = |logp<sub>sampler</sub> − logp<sub>trainer</sub>| over ${tokenLabel()}, all trajectories. The tail view reads as
+    "this share of tokens is off by at least x nats"; lower and further left is better.</p></div>
+    <div class="seg" id="segHist"></div></div>${runLegend()}<canvas id="hist" class="chart"></canvas>
+    <div class="tscroll" style="margin-top:14px"><table class="t"><thead><tr><th class="l">Run</th><th>Tokens</th><th>Mean Δ${info("Signed mean of logp_sampler − logp_trainer: a systematic bias. Positive = the sampler is more confident than the trainer.")}</th>
+    <th>Mean |Δ|</th><th>Median |Δ|</th><th>p99 |Δ|</th><th>p99.9 |Δ|</th><th>Max |Δ|</th><th>|Δ| &gt; 1 nat</th><th>Top-1 flip</th><th>Top-k overlap${info("Average share of the stored top-k token ids that appear in both the sampler's and the trainer's top-k.")}</th><th>Undefined Δ${info("Tokens whose Δ is NaN or infinite (e.g. outside top-k); excluded from these statistics.")}</th></tr></thead><tbody>` +
+    rs.map(r => { const o = MM(r)[S.tokens]; return `<tr><td class="l"><span class="legend" style="display:inline"><span class="sw" style="background:${runColor(r)}"></span></span>${esc(runName(r))}</td>
+      <td>${int(o.num_tokens)}</td><td>${fmtS(o.mean_signed)}</td><td>${fmt(o.abs_mean)}</td><td>${fmt(o.abs_p50)}</td><td>${fmt(o.abs_p99)}</td><td>${fmt(o.abs_p999)}</td>
+      <td>${fmt(o.abs_max)}</td><td>${pct(o.frac_abs_gt_1)}</td><td>${pct(o.top1_flip_rate)}</td><td>${pct(o.topk_overlap)}</td><td>${int(o.num_nonfinite)}</td></tr>`; }).join("") +
+    `</tbody></table></div></div>`;
+  h += `<div class="card"><div class="card-head"><div><h2>Where does the error come from?</h2>
+    <p class="desc">The same error split three ways, over OUTPUT tokens (the policy's own tokens). Hover a bar for its token count.</p></div>
+    <div class="seg" id="segStat"></div></div>${runLegend()}<div class="grid cols3">` +
+    BUCKETS.map(bk => `<div><h3>${bk.title}</h3><p class="desc">${bk.desc}</p><canvas id="${bk.id}" class="chart"></canvas></div>`).join("") + `</div></div>`;
+  $("#tokens").innerHTML = h;
+  makeSeg($("#segHist"), "histView", [["ccdf", "Tail (|Δ| ≥ x)"], ["hist", "Histogram"]]);
+  makeSeg($("#segStat"), "bucketStat", Object.entries({ abs_mean: "Mean |Δ|", abs_p99: "p99 |Δ|", signed_mean: "Mean signed Δ" }));
+  drawHist();
+  for (const bk of BUCKETS) {
+    const m0 = MM(0).buckets, rows0 = m0[bk.key];
+    if (!rows0) { const cv = $("#" + bk.id); cv.outerHTML = `<div class="empty">No trainer entropy in these runs.</div>`; continue; }
+    const [cats, sub] = bk.catsFn(m0[`${bk.key}_edges`] || []);
+    barChart($("#" + bk.id), { cats, sub, height: 260, yLabel: STAT_LABEL[S.bucketStat], xLabel: bk.xLabel,
+      fmtV: S.bucketStat === "signed_mean" ? fmtS : fmt,
+      series: rs.map(r => { const rows = MM(r).buckets[bk.key] || [], tot = rows.reduce((a, x) => a + x.count, 0) || 1;
+        return { name: runName(r), color: runColor(r), values: rows.map(x => x[S.bucketStat]),
+          extra: rows.map(x => `<br>${int(x.count)} tokens (${pct(x.count / tot)})`) }; }) });
+  }
+};
+
+// ---------- routing ----------
+RENDER.routing = () => {
+  const rs = runIdx().filter(r => MM(r).router);
+  const el = $("#routing");
+  if (!rs.length) { el.innerHTML = `<div class="card"><h2>Expert routing</h2><div class="empty">No routed-expert data in these runs.</div></div>`; return; }
+  const exact = S.routerStat === "per_layer_exact";
+  el.innerHTML = `<div class="card"><div class="card-head"><div><h2>Do sampler and trainer pick the same experts?</h2>
+    <p class="desc">For every MoE layer: share of token positions where the sampler routes to the same experts as the trainer. <i>Exact</i> counts
+    a position only if the whole top-k expert set matches; <i>overlap</i> is the average share of experts in common. A routing flip sends the token
+    through different weights, so it is a common source of large |Δ|. Routing does not depend on the sampling distribution.</p></div>
+    <div class="seg" id="segRouter"></div></div>${runLegend(rs)}<canvas id="routerPlot" class="chart"></canvas></div>
+    <div class="card"><h2>Summary</h2><div class="tscroll"><table class="t"><thead><tr><th class="l">Run</th><th>Mean exact agreement</th><th>Mean overlap</th>
+    <th>Worst layer (exact)</th><th>Best layer (exact)</th></tr></thead><tbody>` +
+    rs.map(r => { const rt = MM(r).router, pe = rt.per_layer_exact, po = rt.per_layer_overlap, wl = pe.indexOf(Math.min(...pe)), bl = pe.indexOf(Math.max(...pe));
+      return `<tr><td class="l">${esc(runName(r))}</td><td>${pct(rt.mean_exact)}</td><td>${pct(po.reduce((a, x) => a + x, 0) / po.length)}</td>
+        <td>layer ${wl}: ${pct(pe[wl])}</td><td>layer ${bl}: ${pct(pe[bl])}</td></tr>`; }).join("") + `</tbody></table></div></div>`;
+  makeSeg($("#segRouter"), "routerStat", [["per_layer_exact", "Exact set match"], ["per_layer_overlap", "Expert overlap"]]);
+  const series = rs.map(r => MM(r).router[S.routerStat]), nl = series[0].length;
+  const lo = Math.min(...series.flat()), ymin = Math.max(0, Math.floor((lo - 0.02) * 20) / 20);
+  lineChart($("#routerPlot"), {
+    xs: Array.from({ length: nl }, (_, i) => i), xr: [-0.5, nl - 0.5], yr: [ymin, 1], dots: true,
+    xTicks: niceTicks(0, nl - 1, Math.min(nl, 12)).filter(v => Number.isInteger(v)), yTicks: niceTicks(ymin, 1, 5), xFmt: String, yFmt: pct,
+    xLabel: "MoE layer", yLabel: exact ? "exact expert-set agreement" : "expert overlap",
+    series: rs.map((r, k) => ({ color: runColor(r), ys: series[k] })),
+    hover: i => `<b>MoE layer ${i}</b><table>` + rs.map((r, k) => `<tr><td class="l" style="color:${runColor(r)}">${esc(runName(r))}</td><td>${pct(series[k][i])}</td></tr>`).join("") + `</table>`,
+  });
+};
+
+// ---------- token explorer ----------
+const xr = () => ({ a: +$("#runA").value || 0, b: +$("#runB").value });
+function setupExplorer() {
+  const opts = runIdx().map(r => `<option value="${r}">${esc(runName(r))}</option>`).join("");
+  $("#runA").innerHTML = opts;
+  $("#runB").innerHTML = `<option value="-1">(none)</option>` + opts;
+  const others = runIdx().filter(r => r !== S.baseline);
+  const worst = others.length ? others.reduce((x, y) => MM(y).sequence.is_oob_ratio > MM(x).sequence.is_oob_ratio ? y : x) : S.baseline;
+  $("#runA").value = String(worst); $("#runB").value = String(worst === S.baseline ? -1 : S.baseline);
+  const hasEnt = H.runs.some(r => Object.values(r.modes).some(m => m.has_entropy));
+  const hasRouter = H.runs.some(r => Object.values(r.modes).some(m => m.has_router));
+  $("#colorBy").innerHTML = `<option value="delta">Δ logprob</option>` + (hasEnt ? `<option value="entropy">trainer entropy</option>` : "") +
+    (hasRouter ? `<option value="router">router disagreements</option>` : "");
+  explorerTrajOptions();
+  for (const id of ["runA", "runB", "colorBy", "clip", "dimPrompt"])
+    $("#" + id).onchange = () => { if (id === "runA") explorerTrajOptions(); renderExplorer(); };
+  $("#traj").onchange = () => { S.page = 0; S.highlight = -1; renderExplorer(); };
+  $("#prev").onclick = () => { S.page = Math.max(0, S.page - 1); renderExplorer(); };
+  $("#next").onclick = () => { S.page++; renderExplorer(); };
+  $("#posPlot").addEventListener("click", ev => {
+    const cv = ev.currentTarget, rect = cv.getBoundingClientRect(), P = cv._P, i = trajIndex();
+    if (!P) return;
+    const n = off(i + 1) - off(i), pos = Math.round((ev.clientX - rect.left - P.l) / (P.r - P.l) * (n - 1));
+    if (pos < 0 || pos >= n) return;
+    S.page = Math.floor(pos / PAGE); S.highlight = pos; renderExplorer();
+  });
+}
+function explorerTrajOptions() {
+  if (!H) return;
+  const a = xr().a, seq = MM(a).sequence.per_sequence, byId = Object.fromEntries(seq.map(s => [s.id, s]));
+  const sel = $("#traj"), prev = sel.value, ids = H.dataset.ids;
+  const order = ids.map((id, i) => i).sort((x, y) => Math.abs(byId[ids[y]]?.log_ratio ?? 0) - Math.abs(byId[ids[x]]?.log_ratio ?? 0));
+  sel.innerHTML = order.map(i => {
+    const s = byId[ids[i]], flag = s ? (s.below ? " · ▼ rejected" : s.above ? " · ▲ rejected" : "") : "";
+    return `<option value="${i}">${esc(ids[i])} · ${int(off(i + 1) - off(i))} tok · log g ${s ? fmtS(s.log_ratio) : "–"}${flag}</option>`;
+  }).join("");
+  if (prev !== "") sel.value = prev;
+}
+const trajIndex = () => +$("#traj").value || 0;
+function explorerLegend(colorBy, clip) {
+  const el = $("#xLegend");
+  $("#clipWrap").style.display = colorBy === "delta" ? "" : "none";
+  const g = (a, b) => `<span class="grad" style="background:linear-gradient(90deg, ${a}, ${b})"></span>`;
+  const common = `<span><span class="sw" style="background:transparent;outline:1px dashed #d63aa8"></span>undefined Δ${S.dist === "topk" && anyTopK() ? " on an OUTPUT token (prompt / env tokens outside top-k are common and not marked)" : ""}</span>`;
+  if (colorBy === "delta")
+    el.innerHTML = `<span>Δ = logp<sub>sampler</sub> − logp<sub>trainer</sub>: −${clip}${g(`rgb(${css("--neg")})`, "transparent")}0${g("transparent", `rgb(${css("--pos")})`)}+${clip} nats
+      &nbsp;<span class="muted">(red: sampler less likely than trainer; blue: more)</span></span>${common}`;
+  else if (colorBy === "entropy")
+    el.innerHTML = `<span>trainer entropy H: 0${g("transparent", `rgb(${css("--ent")})`)}≥ 3 nats <span class="muted">(dark = policy uncertain)</span></span>${common}`;
+  else el.innerHTML = `<span>MoE layers routed differently: 0${g("transparent", `rgb(${css("--neg")})`)}≥ 4</span>${common}`;
+}
+function drawPosPlot(i, cs, clip) {
+  const cv = $("#posPlot"), [ctx, P] = chartBase(cv, 190, { l: 54, r: 14, t: 10, b: 36 });
+  cv._P = P;
+  const s0 = off(i), n = off(i + 1) - s0, X = p => P.l + p / Math.max(1, n - 1) * (P.r - P.l);
+  const Y = v => P.t + (clip - Math.max(-clip, Math.min(clip, v))) / (2 * clip) * (P.b - 6 - P.t);
+  gridY(ctx, P, [-clip, -clip / 2, 0, clip / 2, clip], Y, v => (v > 0 ? "+" : "") + fmt(v, 2));
+  gridX(ctx, P, niceTicks(0, n - 1, 8).filter(v => v < n), X, v => int(v), false);
+  ctx.fillStyle = css("--accent-soft"); ctx.fillRect(X(S.page * PAGE), P.t, Math.max(2, X(Math.min(n - 1, (S.page + 1) * PAGE)) - X(S.page * PAGE)), P.b - P.t);
+  for (const span of H.dataset.turn_spans[i] || []) {
+    ctx.strokeStyle = css("--grid"); ctx.beginPath(); ctx.moveTo(X(span[0]) + .5, P.t); ctx.lineTo(X(span[0]) + .5, P.b); ctx.stroke();
+  }
+  ctx.fillStyle = css("--accent");
+  for (let p = 0; p < n;) {
+    if (!A.loss_mask[s0 + p]) { p++; continue; }
+    let q = p; while (q < n && A.loss_mask[s0 + q]) q++;
+    ctx.fillRect(X(p), P.b - 3, Math.max(1, X(q) - X(p)), 3); p = q;
+  }
+  cs.forEach(r => {
+    const s = lpS(r), t = lpT(r);
     for (let p = 1; p < n; p++) {
       const d = s[s0 + p] - t[s0 + p];
-      if (!Number.isFinite(d)) { ctx.fillStyle = "magenta"; ctx.fillRect(x(p) - 1, pad.t, 2, 4); ctx.fillStyle = PALETTE[k % PALETTE.length]; continue; }
-      ctx.globalAlpha = A.loss_mask[s0 + p] ? 0.8 : 0.18;
-      ctx.fillRect(x(p), y(d) - 1, 1.5, 1.5);
+      if (!Number.isFinite(d)) { if (!A.loss_mask[s0 + p] && isTop(modeOf(r))) continue; ctx.globalAlpha = 1; ctx.fillStyle = "#d63aa8"; ctx.fillRect(X(p) - 1, P.t, 2, 5); continue; }
+      ctx.globalAlpha = A.loss_mask[s0 + p] ? 0.75 : 0.15; ctx.fillStyle = runColor(r);
+      ctx.fillRect(X(p) - 0.75, Y(d) - 0.75, 1.6, 1.6);
     }
     ctx.globalAlpha = 1;
   });
+  if (S.highlight >= 0) { ctx.strokeStyle = css("--accent"); ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(X(S.highlight), P.t); ctx.lineTo(X(S.highlight), P.b); ctx.stroke(); ctx.lineWidth = 1; }
+  axisLabels(ctx, P, "token position (shaded: current page · blue bar: OUTPUT tokens · grey lines: turns)", "Δ (nats)");
 }
-
-function laneHTML(c, i, from, to, clip, colorBy, dim) {
-  const s = lpS(c), t = lpT(c), r = routerArr(c), s0 = off(i);
-  let h = "";
+function laneHTML(r, i, from, to, o) {
+  const s = lpS(r), t = lpT(r), ro = routerArr(r), en = entT(r), s0 = off(i), parts = [];
+  const neg = `rgba(var(--neg),`, pos = `rgba(var(--pos),`, ent = `rgba(var(--ent),`;
   for (let p = from; p < to; p++) {
     const g = s0 + p, d = p === 0 ? NaN : s[g] - t[g];
-    const cls = [];
-    if (p > 0 && !Number.isFinite(d)) cls.push("nf");
-    if (p === state.highlight) cls.push("hl");
-    if (dim && !A.loss_mask[g]) cls.push("ctx");
-    h += `<span data-g="${g}" data-p="${p}" class="${cls.join(" ")}" style="background:${color(d, clip, colorBy, r ? r[g] : 0)}">${visible(tok(A.token_ids[g]))}</span>`;
+    let a = 0, base = neg;
+    if (o.colorBy === "delta") { if (Number.isFinite(d)) { a = Math.min(1, Math.abs(d) / o.clip) * 0.85; base = d >= 0 ? pos : neg; } }
+    else if (o.colorBy === "entropy") { if (en && Number.isFinite(en[g])) { a = Math.min(1, en[g] / 3) * 0.85; base = ent; } }
+    else if (ro && ro[g]) a = Math.min(1, ro[g] / 4) * 0.85;
+    let cls = "";
+    if (p > 0 && !Number.isFinite(d) && (o.markAll || A.loss_mask[g])) cls += " nf";
+    if (p === S.highlight) cls += " hl";
+    if (o.dim && !A.loss_mask[g]) cls += " ctx";
+    parts.push(`<span data-g="${g}" data-p="${p}"${cls ? ` class="${cls.trim()}"` : ""}${a > 0.02 ? ` style="background:${base}${a.toFixed(3)})"` : ""}>${visible(tok(A.token_ids[g]))}</span>`);
   }
-  return h;
+  return parts.join("");
 }
-function renderTrajectory() {
-  if (!document.getElementById("trajectory").classList.contains("active")) return;
+function renderExplorer() {
+  if (S.tab !== "explorer") { dirty.add("explorer"); return; }
   const i = trajIndex(), n = off(i + 1) - off(i), pages = Math.ceil(n / PAGE);
-  state.page = Math.min(state.page, pages - 1);
-  const a = combos[+document.getElementById("runA").value || 0];
-  const bi = +document.getElementById("runB").value, b = bi >= 0 ? combos[bi] : null;
-  const cs = b ? [a, b] : [a];
-  const clip = +document.getElementById("clip").value || 0.5;
-  const colorBy = document.getElementById("colorBy").value, dim = document.getElementById("dimPrompt").checked;
-  drawPosPlot(i, cs);
-  document.getElementById("pageInfo").textContent = ` tokens ${state.page * PAGE}–${Math.min(n, (state.page + 1) * PAGE) - 1} of ${n} (page ${state.page + 1}/${pages}) `;
-  const from = state.page * PAGE, to = Math.min(n, from + PAGE);
-  let h = cs.map((c, k) => `<div class="lane-title" style="color:${PALETTE[k]}">${esc(comboName(c))}</div>
-    <div class="tokens" data-lane="${k}">${laneHTML(c, i, from, to, clip, colorBy, dim)}</div>`).join("");
-  document.getElementById("lanes").innerHTML = h;
-  const lanes = document.querySelectorAll("#lanes .tokens");
-  lanes.forEach(el => {
-    el.onscroll = () => lanes.forEach(o => { if (o !== el) o.scrollTop = el.scrollTop; });
-    el.onmousemove = ev => tip(ev, cs[+el.dataset.lane], cs);
-    el.onmouseleave = () => { document.getElementById("tip").style.display = "none"; };
+  S.page = Math.max(0, Math.min(S.page, pages - 1));
+  const { a, b } = xr(), cs = b >= 0 && b !== a ? [a, b] : [a];
+  const clip = +$("#clip").value || 0.5, colorBy = $("#colorBy").value, dim = $("#dimPrompt").checked;
+  explorerLegend(colorBy, clip);
+  drawPosPlot(i, cs, clip);
+  const from = S.page * PAGE, to = Math.min(n, from + PAGE);
+  $("#pageInfo").textContent = `tokens ${int(from)}–${int(to - 1)} of ${int(n)} · page ${S.page + 1} / ${pages}`;
+  $("#prev").disabled = S.page === 0; $("#next").disabled = S.page >= pages - 1;
+  const id = H.dataset.ids[i];
+  const lanes = $("#lanes");
+  lanes.className = cs.length > 1 ? "lanes two" : "lanes";
+  lanes.innerHTML = cs.map((r, k) => {
+    const p = MM(r).sequence.per_sequence.find(x => x.id === id), out = p && (p.below || p.above);
+    return `<div><div class="lane-title"><span class="sw" style="display:inline-block;width:10px;height:10px;border-radius:2px;background:${runColor(r)}"></span>${esc(runName(r))}
+      <span class="chip">${distWord(r)}</span>${p ? `<span class="chip ${out ? "bad" : "good"}">log g ${fmtS(p.log_ratio)} · ${out ? "rejected" : "kept"}</span>` : ""}</div>
+      <div class="tokens" data-lane="${k}">${laneHTML(r, i, from, to, { clip, colorBy, dim, markAll: !isTop(modeOf(r)) })}</div></div>`;
+  }).join("");
+  const els = lanes.querySelectorAll(".tokens");
+  let syncing = false;
+  els.forEach(el => {
+    el.onscroll = () => { if (syncing) return; syncing = true; els.forEach(o => { if (o !== el) o.scrollTop = el.scrollTop; }); requestAnimationFrame(() => { syncing = false; }); };
+    el.onmousemove = ev => tokenTip(ev, cs);
+    el.onmouseleave = hideTip;
   });
-  const hl = document.querySelector("#lanes span.hl"); if (hl) hl.scrollIntoView({ block: "center" });
+  const hl = lanes.querySelector("span.hl");
+  if (hl) { const box = hl.closest(".tokens"); box.scrollTop = hl.offsetTop - box.offsetTop - box.clientHeight / 2; els.forEach(o => { o.scrollTop = box.scrollTop; }); }
 }
-function tip(ev, c, cs) {
-  const t = ev.target.closest("span[data-g]"), el = document.getElementById("tip");
-  if (!t) { el.style.display = "none"; return; }
+RENDER.explorer = renderExplorer;
+function tokenTip(ev, cs) {
+  const t = ev.target.closest("span[data-g]");
+  if (!t) return hideTip();
   const g = +t.dataset.g, p = +t.dataset.p;
-  let h = `<b>${visible(tok(A.token_ids[g]))}</b> id ${A.token_ids[g]} · pos ${p} · ${A.loss_mask[g] ? "OUTPUT" : "prompt/env"}<br>`;
-  for (const x of cs) {
-    const s = lpS(x)[g], tr = lpT(x)[g], d = s - tr, r = routerArr(x);
-    h += `<br><b>${esc(comboName(x))}</b><br>logp sampler ${fmt(s)} · trainer ${fmt(tr)}<br>Δ ${fmt(d)} · ratio π<sub>t</sub>/π<sub>s</sub> ${fmt(Math.exp(-d), 5)}`;
-    if (r) h += `<br>router: ${r[g]} layer(s) disagree`;
+  let h = `<div><b class="mono">${visible(tok(A.token_ids[g]))}</b> <span class="muted">id ${A.token_ids[g]} · position ${p} · ${A.loss_mask[g] ? "OUTPUT" : "prompt / env"}</span></div>
+    <table><tr><th class="l">run</th><th>logp sampler</th><th>logp trainer</th><th>Δ</th><th>ratio π<sub>t</sub>/π<sub>s</sub></th><th>H<sub>trainer</sub></th><th>router</th></tr>`;
+  for (const r of cs) {
+    const s = lpS(r)[g], tr = lpT(r)[g], d = s - tr, ro = routerArr(r), en = entT(r);
+    h += `<tr><td class="l" style="color:${runColor(r)}">${esc(runName(r))}</td><td>${lpFmt(s)}</td><td>${lpFmt(tr)}</td>
+      <td class="${Math.abs(d) > 0.1 ? "bad-t" : ""}">${Number.isFinite(d) ? fmtS(d) : "undef."}</td><td>${Number.isFinite(d) ? Math.exp(-d).toFixed(4) : "–"}</td>
+      <td>${en ? fmt(en[g]) : "–"}</td><td>${ro ? `${ro[g]} layer${ro[g] === 1 ? "" : "s"}` : "–"}</td></tr>`;
   }
-  el.innerHTML = h; el.style.display = "block";
-  el.style.left = Math.min(ev.clientX + 14, window.innerWidth - 440) + "px"; el.style.top = (ev.clientY + 14) + "px";
+  showTip(ev, h + `</table>`);
+}
+const lpFmt = v => v === -Infinity ? "outside top-k" : fmt(v);
+function openTraj(r, traj, pos) {
+  if (traj < 0) return;
+  $("#runA").value = String(r);
+  if (+$("#runB").value === r) $("#runB").value = String(r === S.baseline ? -1 : S.baseline);
+  explorerTrajOptions();
+  $("#traj").value = String(traj);
+  S.highlight = pos; S.page = pos >= 0 ? Math.floor(pos / PAGE) : 0;
+  dirty.add("explorer");
+  showTab("explorer");
+  window.scrollTo(0, 0);
 }
 
-function renderWorst() {
-  const sel = document.getElementById("worstRun");
-  fillSelect(sel, combos.map(comboName), false);
-  sel.onchange = drawWorst; drawWorst();
-}
-function drawWorst() {
-  const k = +document.getElementById("worstRun").value || 0, c = combos[k];
-  const rows = H.runs[c.run].modes[c.mode].worst, ctxN = H.worst_context;
-  const topStr = arr => arr.map(([id, lp]) => `${visible(tok(id))} ${fmt(lp, 2)}`).join("<br>");
-  let h = `<table><tr><th>#</th><th class="l">trajectory</th><th>pos</th><th class="l">section</th><th>logp s</th><th>logp t</th><th>Δ</th>
-    <th class="l">context (token in brackets)</th><th class="l">sampler top-5</th><th class="l">trainer top-5</th></tr>`;
+// ---------- worst tokens ----------
+RENDER.worst = () => {
+  const r = S.worstRun, mode = modeOf(r), md = H.runs[r].modes[mode], ctxN = H.worst_context;
+  const kind = md.worst_output ? S.worstKind : "all", rows = kind === "output" ? md.worst_output : md.worst;
+  const topStr = arr => arr.map(([id, lp]) => `${visible(tok(id))} <span class="muted">${fmt(lp, 2)}</span>`).join("\n");
+  let h = `<div class="card"><div class="card-head"><div><h2>Worst tokens</h2>
+    <p class="desc">The ${rows.length} tokens with the largest |Δ| among ${kind === "output" ? "OUTPUT tokens" : "all scored tokens (OUTPUT and prompt / env)"} for the ${modeLabel(mode)} comparison.
+    The context shows the ${ctxN} preceding tokens with the token boxed; the right columns show each side's most likely next tokens. Click a row to open it in the explorer.</p></div>
+    ${md.worst_output ? `<div class="seg" id="segWorst"></div>` : ""}<label class="ctl">Run <select id="worstRun">${runIdx().map(x => `<option value="${x}">${esc(runName(x))}</option>`).join("")}</select></label></div>
+    <div class="tscroll"><table class="t"><thead><tr><th>#</th><th class="l">Trajectory</th><th>Pos</th><th class="l">Kind</th><th>logp sampler</th><th>logp trainer</th><th>Δ</th>
+    <th class="l">Context</th><th class="l">Sampler top-5</th><th class="l">Trainer top-5</th></tr></thead><tbody>`;
   rows.forEach((w, j) => {
     const s0 = off(w.traj), from = Math.max(1, w.pos - ctxN), to = Math.min(off(w.traj + 1) - s0, w.pos + 8);
     let ctx = "";
     for (let p = from; p < to; p++) {
       const s = visible(tok(A.token_ids[s0 + p]));
-      ctx += p === w.pos ? `<b style="outline:2px solid var(--accent)">${s}</b>` : s;
+      ctx += p === w.pos ? `<b style="outline:2px solid var(--accent);border-radius:2px;background:var(--accent-soft)">${s}</b>` : (p > w.pos ? `<span class="muted">${s}</span>` : s);
     }
-    h += `<tr class="click" data-traj="${w.traj}" data-pos="${w.pos}"><td>${j + 1}</td><td class="l">${esc(H.dataset.ids[w.traj])}</td>
-      <td>${w.pos}</td><td class="l">${A.loss_mask[w.flat] ? "OUTPUT" : "prompt"}</td><td>${fmt(w.lp_s)}</td><td>${fmt(w.lp_t)}</td>
-      <td>${w.lp_s === null || w.lp_t === null ? "non-finite" : fmt(w.lp_s - w.lp_t)}</td><td class="ctxcell">${ctx}</td><td class="ctxcell">${topStr(w.top_s)}</td><td class="ctxcell">${topStr(w.top_t)}</td></tr>`;
+    const d = w.lp_s === null || w.lp_t === null ? null : w.lp_s - w.lp_t;
+    h += `<tr class="click" data-traj="${w.traj}" data-pos="${w.pos}"><td>${j + 1}</td><td class="l mono">${esc(H.dataset.ids[w.traj])}</td>
+      <td>${int(w.pos)}</td><td class="l">${A.loss_mask[w.flat] ? `<span class="chip base">OUTPUT</span>` : `<span class="chip">prompt</span>`}</td>
+      <td>${fmt(w.lp_s)}</td><td>${fmt(w.lp_t)}</td><td class="${d === null ? "" : d < 0 ? "bad-t" : ""}"><b>${d === null ? "undef." : fmtS(d)}</b></td>
+      <td class="wrap ctx">${ctx}</td><td class="wrap tops">${topStr(w.top_s)}</td><td class="wrap tops">${topStr(w.top_t)}</td></tr>`;
   });
-  h += `</table>`;
-  const el = document.getElementById("worstTable"); el.innerHTML = h;
-  el.querySelectorAll("tr.click").forEach(tr => tr.onclick = () => {
-    document.getElementById("runA").value = String(k); fillTrajSelect();
-    document.getElementById("traj").value = tr.dataset.traj;
-    state.highlight = +tr.dataset.pos; state.page = Math.floor(state.highlight / PAGE);
-    showTab("trajectory");
-  });
-}
+  $("#worst").innerHTML = h + `</tbody></table></div></div>`;
+  const sel = $("#worstRun"); sel.value = String(r);
+  if (md.worst_output) makeSeg($("#segWorst"), "worstKind", [["output", "OUTPUT tokens"], ["all", "All tokens"]]);
+  sel.onchange = () => { S.worstRun = +sel.value; dirty.add("worst"); render("worst"); };
+  $("#worst").querySelectorAll("tr.click").forEach(tr => tr.onclick = () => openTraj(r, +tr.dataset.traj, +tr.dataset.pos));
+};
 
-function renderRouter() {
-  const el = document.getElementById("router");
-  const cs = combos.filter(c => H.runs[c.run].metrics.modes[c.mode].router);
-  if (!cs.length) { el.innerHTML = `<p class="muted">No routed-expert data in these runs.</p>`; return; }
-  el.innerHTML = `<h3>Per-layer exact agreement of routed expert sets</h3><canvas id="routerPlot" height="300"></canvas>`;
-  const cv = document.getElementById("routerPlot"); const [ctx, w, h] = prepCanvas(cv);
-  const pad = { l: 46, r: 10, t: 10, b: 30 };
-  const series = cs.map(c => H.runs[c.run].metrics.modes[c.mode].router.per_layer_exact);
-  const nl = series[0].length, lo = Math.min(...series.flat()), ymin = Math.max(0, Math.floor(lo * 20) / 20);
-  axes(ctx, w, h, pad, "MoE layer", "exact agreement");
-  ctx.fillText(ymin.toFixed(2), 8, h - pad.b); ctx.fillText("1.00", 8, pad.t + 8);
-  const bw = (w - pad.l - pad.r) / nl / series.length;
-  series.forEach((ser, k) => {
-    ctx.fillStyle = PALETTE[k % PALETTE.length];
-    ser.forEach((v, l) => {
-      const x = pad.l + (l * series.length + k) * bw, y = pad.t + (1 - v) / (1 - ymin + 1e-9) * (h - pad.t - pad.b);
-      ctx.fillRect(x, y, Math.max(1, bw - 1), h - pad.b - y);
-    });
-    ctx.fillText(comboName(cs[k]), w - 220, pad.t + 12 + 13 * k);
-  });
+// ---------- all metrics ----------
+const TOKEN_METRICS = [
+  ["num_tokens", "Tokens", int, "Positions in this token set."],
+  ["num_nonfinite", "Undefined Δ", int, "Tokens whose Δ is NaN or infinite (e.g. outside top-k); excluded from the statistics below."],
+  ["num_outside_topk_sampler", "Outside sampler top-k", int, "Trajectory token not among the sampler's top-k (logp = −∞ after renormalization)."],
+  ["num_outside_topk_trainer", "Outside trainer top-k", int, "Trajectory token not among the trainer's top-k."],
+  ["mean_signed", "Mean Δ (signed)", fmtS, "Mean of logp_sampler − logp_trainer: systematic bias."],
+  ["abs_mean", "Mean |Δ|", fmt, "Mean absolute difference (nats)."],
+  ["abs_p50", "Median |Δ|", fmt, "50th percentile of |Δ|."],
+  ["abs_p99", "p99 |Δ|", fmt, "99th percentile of |Δ|."],
+  ["abs_p999", "p99.9 |Δ|", fmt, "99.9th percentile of |Δ|."],
+  ["abs_max", "Max |Δ|", fmt, "Largest |Δ|."],
+  ["frac_abs_gt_1", "Share |Δ| > 1 nat", pct, "Share of tokens off by more than 1 nat (a factor e in probability)."],
+  ["frac_abs_gt_10", "Share |Δ| > 10 nats", pct, "Share of tokens off by more than 10 nats."],
+  ["per_token_oob", "Share of tokens outside band", pct, "Share of tokens whose own ratio exp(−Δ) is outside the TIS band."],
+  ["top1_flip_rate", "Top-1 flip rate", pct, "Share of positions where the most likely next token differs."],
+  ["topk_overlap", "Top-k overlap", pct, "Average share of top-k ids in common."],
+  ["entropy_diff_mean", "Mean entropy diff (s − t)", fmtS, "Mean of sampler entropy − trainer entropy (nats), where both are known."],
+];
+const SEQ_METRICS = [
+  ["num_sequences", "Sequences", int, "Trajectories with at least one OUTPUT token."],
+  ["is_oob_ratio", "Rejected share (is_oob_ratio)", pct, "Share of sequences with g outside the band."],
+  ["num_below", "Rejected below band", int, "g < ratio_min: sampler more likely than trainer."],
+  ["num_above", "Rejected above band", int, "g > ratio_max: trainer more likely than sampler."],
+  ["median_log_ratio", "Median log g", fmtS, "Median per-sequence log importance ratio."],
+];
+function metricRows(title, defs, get, rs) {
+  let h = `<tr class="grp"><td colspan="${rs.length + 1}">${title}</td></tr>`;
+  const known = new Set(defs.map(d => d[0]));
+  const objs = rs.map(get), extra = [...new Set(objs.flatMap(o => o ? Object.keys(o) : []))]
+    .filter(k => !known.has(k) && objs.some(o => o && typeof o[k] === "number"));
+  for (const [k, label, f, tip] of [...defs, ...extra.map(k => [k, k, fmt, ""])]) {
+    if (!objs.some(o => o && k in o)) continue;
+    h += `<tr><td class="l">${label}${tip ? info(tip) : ""}</td>${objs.map(o => `<td>${o && k in o ? f(o[k]) : "–"}</td>`).join("")}</tr>`;
+  }
+  return h;
 }
+function bucketRows(title, key, labelsFn, rs, mode) {
+  const ms = rs.map(r => H.runs[r].metrics.modes[mode]), first = ms.find(m => m && m.buckets[key]);
+  if (!first) return "";
+  const labels = labelsFn(first.buckets[`${key}_edges`] || []);
+  let h = `<tr class="grp"><td colspan="${rs.length + 1}">${title}</td></tr>`;
+  labels.forEach((lab, i) => {
+    for (const [stat, sl, f] of [["count", "tokens", int], ["abs_mean", "mean |Δ|", fmt], ["abs_p99", "p99 |Δ|", fmt], ["signed_mean", "mean Δ", fmtS]])
+      h += `<tr><td class="l">${lab} · ${sl}</td>${ms.map(m => { const x = m && m.buckets[key] && m.buckets[key][i]; return `<td>${x ? f(x[stat]) : "–"}</td>`; }).join("")}</tr>`;
+  });
+  return h;
+}
+RENDER.metrics = () => {
+  const rs = runIdx(), modes = [...new Set(H.runs.flatMap(r => Object.keys(r.metrics.modes)))];
+  const sorted = [...modes.filter(m => !isTop(m)), ...modes.filter(isTop)];
+  const head = `<thead><tr><th class="l">Metric</th>${rs.map(r => `<th>${esc(runName(r))}</th>`).join("")}</tr></thead>`;
+  const headL = `<thead><tr><th class="l"></th>${rs.map(r => `<th class="l">${esc(runName(r))}</th>`).join("")}</tr></thead>`;
+  const metaRow = (label, f) => `<tr><td class="l">${label}</td>${rs.map(r => `<td class="l">${f(r)}</td>`).join("")}</tr>`;
+  let h = `<div class="card"><h2>Run setup</h2><div class="tscroll full"><table class="t">${headL}<tbody>` +
+    metaRow("Run directory", r => `<span class="mono">${esc(runName(r))}</span>`) +
+    metaRow("Sampler recipe", r => `<span class="mono">${esc(H.runs[r].sampler)}</span>`) +
+    metaRow("Trainer recipe", r => `<span class="mono">${esc(H.runs[r].trainer)}</span>`) +
+    metaRow("Top-k", r => runK(r) ?? "–") +
+    metaRow("TIS band", r => `[${H.runs[r].metrics.band.ratio_min}, ${H.runs[r].metrics.band.ratio_max}]`) +
+    metaRow("Control run", r => esc(H.runs[r].metrics.control_run ?? "–")) +
+    `</tbody></table></div></div>` + gatesTable();
+  const cur = modeOf(S.baseline);
+  for (const mode of sorted) {
+    const get = sec => r => { const m = H.runs[r].metrics.modes[mode]; return m && m[sec]; };
+    const pos = () => Array.from({ length: 8 }, (_, i) => `${i * 12.5 | 0}–${(i + 1) * 12.5 | 0}%`);
+    const rangeLab = (pre, e) => [`${pre} < ${e[0]}`, ...e.slice(1).map((x, i) => `${e[i]} ≤ ${pre} < ${x}`), `${pre} ≥ ${e[e.length - 1]}`];
+    let body = metricRows("OUTPUT tokens", TOKEN_METRICS, get("output"), rs) +
+      metricRows("PROMPT / env tokens", TOKEN_METRICS, get("prompt"), rs) +
+      metricRows("Sequences (seq-mask-TIS, OUTPUT tokens)", SEQ_METRICS, get("sequence"), rs);
+    const lenEdges = (rs.map(get("sequence")).find(Boolean) || {}).length_edges || [];
+    body += `<tr class="grp"><td colspan="${rs.length + 1}">Rejected share by OUTPUT length</td></tr>` +
+      lengthLabels(lenEdges).map((lab, i) => `<tr><td class="l">${lab} tokens</td>${rs.map(r => { const s = get("sequence")(r), x = s && s.by_length[i];
+        return `<td>${x ? `${pct(x.is_oob_ratio)} <span class="muted">(${x.count})</span>` : "–"}</td>`; }).join("")}</tr>`).join("");
+    body += bucketRows("By trainer entropy H (OUTPUT tokens)", "entropy", e => rangeLab("H", e), rs, mode) +
+      bucketRows("By sampler confidence logp (OUTPUT tokens)", "confidence", e => rangeLab("logp", e), rs, mode) +
+      bucketRows("By relative position (OUTPUT tokens)", "position", pos, rs, mode);
+    const routers = rs.map(get("router"));
+    if (routers.some(Boolean)) {
+      body += `<tr class="grp"><td colspan="${rs.length + 1}">Expert routing (per MoE layer: exact / overlap)</td></tr>`;
+      body += `<tr><td class="l">Mean exact agreement</td>${routers.map(x => `<td>${x ? pct(x.mean_exact) : "–"}</td>`).join("")}</tr>`;
+      const nl = Math.max(...routers.filter(Boolean).map(x => x.per_layer_exact.length));
+      for (let l = 0; l < nl; l++)
+        body += `<tr><td class="l">Layer ${l}</td>${routers.map(x => `<td>${x ? `${pct(x.per_layer_exact[l])} <span class="muted">/ ${pct(x.per_layer_overlap[l])}</span>` : "–"}</td>`).join("")}</tr>`;
+    }
+    h += `<details class="mode"${mode === cur ? " open" : ""}><summary>${esc(modeLabel(mode))}${mode === cur ? `<span class="chip base">current view</span>` : ""}</summary>
+      <div><div class="tscroll full"><table class="t">${head}<tbody>${body}</tbody></table></div></div></details>`;
+  }
+  $("#metrics").innerHTML = h;
+};
 
+// ---------- glossary ----------
+RENDER.glossary = () => {
+  const band = BAND(), k = runK(S.baseline) || "k";
+  const items = [
+    ["Sampler", "The inference engine that generated the rollouts (here prefill-scored on the recorded trajectories)."],
+    ["Trainer", "The RL training model, scoring the same trajectories with teacher forcing. Parity means both assign the same probabilities."],
+    ["Δ (delta)", "logp_sampler − logp_trainer for the token that is actually in the trajectory, in nats. 0 = identical. Positive: the sampler finds the token more likely."],
+    ["Importance ratio", "π_trainer / π_sampler = exp(−Δ) per token. RL corrects for sampler/trainer mismatch with this ratio."],
+    ["Sequence ratio g", "exp(mean of logp_trainer − logp_sampler over a trajectory's OUTPUT tokens). log g is shown in the plots."],
+    ["seq-mask-TIS", `Truncated importance sampling with sequence masking: a trajectory is dropped from the loss when g ∉ [${band.ratio_min}, ${band.ratio_max}].`],
+    ["Sequences rejected (is_oob_ratio)", "Share of trajectories that seq-mask-TIS drops; split into below (sampler more likely) and above (trainer more likely)."],
+    ["OUTPUT tokens", "Tokens the policy generated (loss_mask = 1). They are trained on and define the sequence ratio."],
+    ["PROMPT / env tokens", "Prompt, tool output and environment tokens (loss_mask = 0, first token excluded). Not trained on, but they condition the policy, so drift there shows numerics differences in the shared context."],
+    [`Top-${k} renormalized`, `Rollouts sample only from each position's ${k} most likely tokens. Both distributions are truncated to their own top-${k} and renormalized; this is what the RL importance ratio sees under top-k sampling.`],
+    ["Outside top-k", "The trajectory token is not among that side's top-k at its position, so its renormalized logp is −∞ and Δ is undefined. Excluded from token statistics, counted as 0 in g."],
+    ["Full softmax", "The untruncated next-token distributions."],
+    ["Mean / median / p99 / p99.9 / max |Δ|", "Statistics of the absolute per-token difference. p99.9 is the worst 1-in-1000 token."],
+    ["Share |Δ| > 1 nat", "Tokens whose probability differs by more than a factor e ≈ 2.7."],
+    ["Tokens outside band", "Share of tokens whose own ratio exp(−Δ) is outside the TIS band. Much stricter than the sequence test (which averages), so it is usually large."],
+    ["Top-1 flip rate", "Share of positions where the sampler's and trainer's most likely next token differ."],
+    ["Top-k overlap", "Average share of the stored top-k token ids that both sides have in their top-k."],
+    ["Trainer entropy H", "Entropy of the trainer's next-token distribution (nats). High H = the policy is uncertain; mismatches there change what gets sampled."],
+    ["Sampler confidence", "The sampler's logp of the trajectory token; p = exp(logp)."],
+    ["Expert set agreement", "For MoE layers: share of positions where sampler and trainer route the token to exactly the same experts. Overlap = average share of experts in common."],
+    ["Baseline", "The run the colored cues compare against (default: the bf16 sampler). Green ≤ 1.25×, amber ≤ 2×, red > 2× the baseline's value."],
+    ["Gates", "Optional pass / fail thresholds given to compare; an x suffix makes the threshold relative to the control run."],
+  ];
+  $("#glossary").innerHTML = `<div class="card"><h2>Glossary</h2><p class="desc">Every term used in this report.</p>
+    <dl class="gloss">${items.map(([t, d]) => `<dt>${esc(t)}</dt><dd>${esc(d)}</dd>`).join("")}</dl></div>`;
+};
+
+// ---------- boot ----------
+let resizeTimer = 0;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { for (const [id] of TABS) if (id !== "explorer") dirty.add(id); if (S.tab === "explorer") drawPosPlot(trajIndex(), (() => { const { a, b } = xr(); return b >= 0 && b !== a ? [a, b] : [a]; })(), +$("#clip").value || 0.5); else render(S.tab); }, 150);
+});
 (async () => {
-  [H, A] = await decode();
-  H.runs.forEach((r, run) => Object.keys(r.modes).forEach(mode => combos.push({ run, mode })));
-  document.getElementById("sub").textContent =
-    `dataset ${H.dataset.sha256.slice(0, 12)} · ${H.dataset.ids.length} trajectories · ${A.token_ids.length} tokens · tokenizer ${H.dataset.tokenizer}`;
-  renderSummary(); setupTrajectory(); renderWorst(); renderRouter(); setupNav();
+  if (!document.documentElement.dataset.theme)
+    document.documentElement.dataset.theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  try {
+    [H, A] = await decode();
+  } catch (e) {
+    $("#loading").textContent = `Could not load the report data: ${e.message}`;
+    throw e;
+  }
+  $("#loading").remove();
+  const n = A.loss_mask.length;
+  PROMPT_MASK = new Uint8Array(n);
+  for (let i = 0; i < n; i++) PROMPT_MASK[i] = A.loss_mask[i] ? 0 : 1;
+  for (let t = 0; t < H.dataset.ids.length; t++) PROMPT_MASK[off(t)] = 0;
+  let nOut = 0; for (let i = 0; i < n; i++) nOut += A.loss_mask[i];
+  $("#sub").textContent = `${H.runs.length} run${H.runs.length === 1 ? "" : "s"} · ${H.dataset.ids.length} trajectories · ${int(n)} tokens (${int(nOut)} OUTPUT) · tokenizer ${H.dataset.tokenizer} · dataset ${H.dataset.sha256.slice(0, 12)}`;
+  setupControls();
+  setupExplorer();
+  for (const [id] of TABS) dirty.add(id);
+  renderNote();
+  setupNav();
 })();
 </script>
 </body>

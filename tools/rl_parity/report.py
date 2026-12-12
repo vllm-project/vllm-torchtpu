@@ -96,12 +96,15 @@ def _router_disagreement(sampler: ScoreFile, trainer: ScoreFile) -> np.ndarray |
 
 
 def _worst_tokens(
-    dataset: Dataset, sampler: ScoreFile, trainer: ScoreFile
+    dataset: Dataset, sampler: ScoreFile, trainer: ScoreFile, select: np.ndarray
 ) -> list[dict]:
-    delta = sampler.token_logprob - trainer.token_logprob
-    score = np.where(np.isfinite(delta), np.abs(delta), -1.0)
+    """The NUM_WORST largest finite |delta| among the positions in `select`."""
+    with np.errstate(invalid="ignore"):  # -inf - -inf outside both top-ks
+        delta = sampler.token_logprob - trainer.token_logprob
+    score = np.where(np.isfinite(delta) & select, np.abs(delta), -1.0)
     score[dataset.offsets[:-1]] = -1
     order = np.argsort(-score)[:NUM_WORST]
+    order = order[score[order] >= 0]
     traj_of = np.searchsorted(dataset.offsets, order, side="right") - 1
     rows = []
     for flat, traj in zip(order.tolist(), traj_of.tolist(), strict=True):
@@ -150,6 +153,8 @@ def build_payload(
     blob.add("loss_mask", dataset.loss_mask.astype(np.uint8))
     blob.add("offsets", dataset.offsets.astype(np.float64))
     used = set(np.unique(dataset.token_ids).tolist())
+    every = np.ones(dataset.token_ids.shape, dtype=bool)
+    output = dataset.loss_mask.astype(bool)
     runs = []
     for r, run_dir in enumerate(run_dirs):
         samplers, trainer = load_scores(run_dir)
@@ -177,12 +182,14 @@ def build_payload(
             router = _router_disagreement(sampler, ref)
             if router is not None:
                 blob.add(f"r{r}.{mode}.router", router)
-            worst = _worst_tokens(dataset, sampler, ref)
-            for w in worst:
+            worst = _worst_tokens(dataset, sampler, ref, every)
+            worst_output = _worst_tokens(dataset, sampler, ref, output)
+            for w in worst + worst_output:
                 used.update(i for i, _ in w["top_s"])
                 used.update(i for i, _ in w["top_t"])
             modes[mode] = {
                 "worst": worst,
+                "worst_output": worst_output,
                 "has_router": router is not None,
                 "trainer_key": trainer_keys[id(ref)],
                 "has_entropy": ref.entropy is not None,
