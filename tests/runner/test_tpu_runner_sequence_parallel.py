@@ -82,16 +82,45 @@ def _mask(runner, rows):
     return runner._token_padding_state.get_local_padding_mask(rows).tolist()
 
 
-@pytest.mark.parametrize("tp_rank,rank_valid", [(0, 128), (1, 128), (2, 44), (3, 0)])
-def test_a_sliced_step_masks_this_ranks_slice(monkeypatch, tp_rank, rank_valid):
-    """512 rows over TP4: each rank owns 128 of them; the first 300 are real."""
-    monkeypatch.setattr(tpu_runner, "get_tensor_model_parallel_rank", lambda: tp_rank)
+def _rank_view_after_update(tp_rank, **kwargs):
+    """TP rank `tp_rank` of TP4 after a 512-row step with 300 real rows: the
+    runner's whole mask and count, and the 128 rows its sequence-parallel MoE
+    layer reads (`_local_padding_mask`)."""
+    from vllm_torchtpu.layers.adapter.token_padding import _local_padding_mask
+
     runner = _padding_runner(tp=4)
-    TPUModelRunner._token_padding_update(
-        runner, 512, num_valid_tokens=300, rows_sliced=True
+    state = TokenPaddingState.create(
+        1024,
+        device="cpu",
+        track_valid_tokens=True,
+        sequence_parallel_rank=tp_rank,
+        sequence_parallel_size=4,
     )
-    assert _mask(runner, 128) == [i >= rank_valid for i in range(128)]
-    assert runner._token_padding_state.get_local_valid_tokens().item() == rank_valid
+    runner._token_padding_state = state
+    TPUModelRunner._token_padding_update(runner, 512, num_valid_tokens=300, **kwargs)
+    local = _local_padding_mask(state, 128, is_sequence_parallel=True)
+    return _mask(runner, 512), state.get_local_valid_tokens().item(), local.tolist()
+
+
+@pytest.mark.parametrize("tp_rank,rank_valid", [(0, 128), (1, 128), (2, 44), (3, 0)])
+def test_a_sliced_step_masks_this_ranks_slice(tp_rank, rank_valid):
+    """A sliced step's request writes the whole step's mask and count, from
+    which each TP rank's layer reads its own 128 rows: ranks 0 and 1 see no
+    padding, rank 2 its last 84 rows (384 - 300) and rank 3 all 128."""
+    whole, count, local = _rank_view_after_update(tp_rank, rows_sliced=True)
+    assert whole == [i >= 300 for i in range(512)]
+    assert count == 300
+    assert local == [i >= rank_valid for i in range(128)]
+
+
+@pytest.mark.parametrize("tp_rank,rank_valid", [(0, 128), (1, 128), (2, 44), (3, 0)])
+def test_each_tp_rank_reads_its_rows_of_the_whole_step_mask(tp_rank, rank_valid):
+    """The same step without the sliced request: the same mask, count and
+    rank views."""
+    whole, count, local = _rank_view_after_update(tp_rank)
+    assert whole == [i >= 300 for i in range(512)]
+    assert count == 300
+    assert local == [i >= rank_valid for i in range(128)]
 
 
 @pytest.mark.parametrize("rows,valid,tp_rank", [(512, 300, 2), (16, 5, 3)])

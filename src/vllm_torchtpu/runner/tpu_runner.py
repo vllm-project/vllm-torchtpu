@@ -46,7 +46,10 @@ from vllm.config import (
     get_layers_from_vllm_config,
     set_current_vllm_config,
 )
-from vllm.distributed import get_pcp_group, get_tensor_model_parallel_rank
+
+# get_tensor_model_parallel_rank is not called in this module: later PRs in
+# this stack call it from here, and their tests patch it here.
+from vllm.distributed import get_pcp_group, get_tensor_model_parallel_rank  # noqa: F401
 from vllm.distributed.kv_transfer import (
     get_kv_transfer_group,
     has_kv_transfer_group,
@@ -3264,7 +3267,7 @@ class TPUModelRunner(GPUModelRunner):
         ):
             return drafts
         from vllm.distributed import (
-            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_rank,  # noqa: F811
             get_tensor_model_parallel_world_size,
         )
 
@@ -9931,11 +9934,11 @@ class TPUModelRunner(GPUModelRunner):
 
         `num_valid_tokens` is the step's real token count; None takes it from
         the sequence layout plan (the ALL layout only, else no row is
-        padding). `rows_sliced` writes this rank's slice of the mask instead
-        of all `num_tokens_padded` rows.
-
-        TODO: pass rows_sliced=True from the change that makes the model
-        follow each step's form; until then every caller writes the full mask.
+        padding). The whole step's mask and count are written, also for
+        `rows_sliced=True` (a step whose rows are sliced over TP), which is
+        accepted for existing callers: a sequence-parallel MoE layer selects
+        TP rank r's rows [r * n, (r + 1) * n) of the whole step's mask
+        (`token_padding._local_padding_mask`).
         """
         padding_state = getattr(self, "_token_padding_state", None)
         if padding_state is None:
@@ -9949,15 +9952,7 @@ class TPUModelRunner(GPUModelRunner):
             else:
                 # Padding-mask support is currently limited to the ALL layout.
                 valid_tokens = num_tokens_padded
-        # Only a sliced write reads the TP size.
-        tp_size = self.parallel_config.tensor_parallel_size if rows_sliced else 1
-        if tp_size > 1:
-            chunk = num_tokens_padded // tp_size
-            tp_rank = get_tensor_model_parallel_rank()
-            rank_valid = max(0, min(chunk, valid_tokens - tp_rank * chunk))
-            padding_state.update(rank_valid, chunk)
-        else:
-            padding_state.update(valid_tokens, num_tokens_padded)
+        padding_state.update(valid_tokens, num_tokens_padded)
 
     def forward_model(
         self, input_ids, positions, inputs_embeds=None, intermediate_tensors=None
