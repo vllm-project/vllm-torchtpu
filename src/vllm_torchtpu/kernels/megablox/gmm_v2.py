@@ -2529,9 +2529,9 @@ def gmm_v2(
         lhs_row_scale = None
         cfgs = make_gmm_configs(
             lhs,
-            rhs,
-            rhs_scale,
-            rhs_bias,
+            layer_view(rhs) if stacked else rhs,
+            layer_view(rhs_scale) if stacked else rhs_scale,
+            layer_view(rhs_bias) if stacked else rhs_bias,
             group_sizes,
             group_offset,
             tile_info=tile_info,
