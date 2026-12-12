@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
+    TPU_GEMMA4_VISION_FUSED_QK_NORM_ROPE: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
@@ -540,6 +541,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # evals that use prefilled assistant turns (e.g. the DSv4 benchmark configs).
     "TPU_DSV4_HONOR_CONTINUE_FINAL_MESSAGE": env_bool(
         "TPU_DSV4_HONOR_CONTINUE_FINAL_MESSAGE", default=False
+    ),
+    # Fused Pallas Q/K RMSNorm + 2D RoPE in Gemma-4 vision tower attention,
+    # writing Q and K directly in attention's layout. 0 runs HF's unfused ops.
+    "TPU_GEMMA4_VISION_FUSED_QK_NORM_ROPE": env_bool(
+        "TPU_GEMMA4_VISION_FUSED_QK_NORM_ROPE", default=True
     ),
     # NoPE and RoPE KV cache layouts allocated for sparse MLA.
     "TPU_SPARSE_MLA_NOPE_LAYOUT": env_with_choices(
