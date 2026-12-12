@@ -373,7 +373,8 @@ def operands(t, cfg, g: Geom, layer=0):
         xa_i, gate_i = tr
         ops = _operands_plain(t, cfg, g, layer)
         rep = {"xa": xa_i, "residual": C.const(0.0), "gate_w" + sfx: gate_i, "bias" + sfx: C.const(0.0)}
-        return [dataclasses.replace(o, init=rep[o.name]) if o.name in rep else o for o in ops]
+        ops = [dataclasses.replace(o, init=rep[o.name]) if o.name in rep else o for o in ops]
+        return ops + [C.Operand("sink", (t, h), BF16, True, C.const(0.0))]
     return _operands_plain(t, cfg, g, layer)
 
 
@@ -401,8 +402,8 @@ def _operands_plain(t, cfg, g: Geom, layer=0):
 W_NAMES = ("norm_w", "gate_w", "bias", "sh_w1", "sh_s1", "sh_w2", "sh_s2", "ep_w13", "ep_s13", "ep_w2", "ep_s2",
            "ep_rx_moves")
 CARRY = {"moe_out": "xa", "residual": "residual"}
-if os.environ.get("MKB_C16B_TRACE"):  # fixed routing: no carry (harness links through xa + out * 0)
-    CARRY = {}
+if os.environ.get("MKB_C16B_TRACE"):  # fixed routing: moe_out carried into an unused sink operand (whole output
+    CARRY = {"moe_out": "sink"}           # stays live; xa / residual fixed, so every chained call routes the same)
 elif os.environ.get("MKB_C16B_NOCHAIN") == "1":  # xa fixed across chained calls (routing stays as built)
     CARRY = {"residual": "residual"}
 
