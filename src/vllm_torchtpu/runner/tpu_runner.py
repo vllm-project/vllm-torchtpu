@@ -6779,7 +6779,10 @@ class TPUModelRunner(GPUModelRunner):
         # step_eligible keeps grammar and logprobs steps on the full logits.
         assert not (state.top_tokens or state.topk_candidates_packed) or (
             grammar_output is None and not needs_logprobs and not min_toks
-        ), "top_tokens chosen with grammar, logprobs or a request below min_tokens"
+        ), (
+            "top_tokens or packed top-k candidates chosen with grammar, "
+            "logprobs or a request below min_tokens"
+        )
 
         # Per-chunk bucketed (padded) tensors plus their real (unpadded)
         # request counts; kept at bucketed shapes so the async D2H copy hits
