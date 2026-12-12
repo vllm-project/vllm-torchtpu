@@ -1,0 +1,109 @@
+{
+  "schema_version": "1.0",
+  "run_id_contract": "Opaque public run identifier or GitHub Actions run ID; never a username-prefixed internal job name.",
+  "terminal_statuses": ["PASS", "FAIL", "NOT_GATED", "ERROR"],
+  "green_statuses": ["PASS"],
+  "golden_cases": {
+    "pass_verdict_only": {
+      "schema_version": "1.0",
+      "overall_status": "PASS",
+      "accuracy_status": "PASS",
+      "speed_status": "NOT_GATED",
+      "run_id": "gh-run-19482710421-1",
+      "config_id": "qwen3_5_35b_a3b_fp8_eval",
+      "commit_sha": "61fafa7d90ce8383854f16c5b4ca84f61395b160",
+      "image_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "hardware_family": "tpu7x",
+      "redacted_hardware": true,
+      "scores": {},
+      "public_links": [],
+      "error_code": null,
+      "generated_at": "2026-12-10T00:30:00Z"
+    },
+    "fail_accuracy": {
+      "schema_version": "1.0",
+      "overall_status": "FAIL",
+      "accuracy_status": "FAIL",
+      "speed_status": "NOT_GATED",
+      "run_id": "gh-run-19482710422-1",
+      "config_id": "qwen3_5_35b_a3b_fp8_eval",
+      "commit_sha": "61fafa7d90ce8383854f16c5b4ca84f61395b160",
+      "image_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "hardware_family": "tpu7x",
+      "redacted_hardware": true,
+      "scores": {},
+      "public_links": [],
+      "error_code": null,
+      "generated_at": "2026-12-10T00:35:00Z"
+    },
+    "not_gated_speed_only": {
+      "schema_version": "1.0",
+      "overall_status": "NOT_GATED",
+      "accuracy_status": "NOT_GATED",
+      "speed_status": "NOT_GATED",
+      "run_id": "gh-run-19482710423-1",
+      "config_id": "qwen3_5_35b_a3b_fp8_eval",
+      "commit_sha": "61fafa7d90ce8383854f16c5b4ca84f61395b160",
+      "image_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "hardware_family": "tpu7x",
+      "redacted_hardware": true,
+      "scores": {},
+      "public_links": [],
+      "error_code": null,
+      "generated_at": "2026-12-10T00:40:00Z"
+    },
+    "error_fail_closed": {
+      "schema_version": "1.0",
+      "overall_status": "ERROR",
+      "accuracy_status": "ERROR",
+      "speed_status": "NOT_GATED",
+      "run_id": "gh-run-19482710424-1",
+      "config_id": "qwen3_5_35b_a3b_fp8_eval",
+      "commit_sha": null,
+      "image_digest": null,
+      "hardware_family": "redacted",
+      "redacted_hardware": true,
+      "scores": {},
+      "public_links": [],
+      "error_code": "VALIDATION_ERROR",
+      "generated_at": "2026-12-10T00:45:00Z"
+    }
+  },
+  "negative_cases": {
+    "unknown_schema_version": {
+      "schema_version": "99.0",
+      "overall_status": "PASS",
+      "accuracy_status": "PASS",
+      "speed_status": "NOT_GATED",
+      "run_id": "gh-run-19482710425-1",
+      "config_id": "qwen3_5_35b_a3b_fp8_eval",
+      "commit_sha": "61fafa7d90ce8383854f16c5b4ca84f61395b160",
+      "image_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "hardware_family": "tpu7x",
+      "redacted_hardware": true,
+      "scores": {},
+      "public_links": [],
+      "error_code": null,
+      "generated_at": "2026-12-10T00:50:00Z"
+    },
+    "nonempty_scores_must_not_render": {
+      "schema_version": "1.0",
+      "overall_status": "PASS",
+      "accuracy_status": "PASS",
+      "speed_status": "NOT_GATED",
+      "run_id": "gh-run-19482710426-1",
+      "config_id": "qwen3_5_35b_a3b_fp8_eval",
+      "commit_sha": "61fafa7d90ce8383854f16c5b4ca84f61395b160",
+      "image_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "hardware_family": "tpu7x",
+      "redacted_hardware": true,
+      "scores": {
+        "gsm8k": 0.92,
+        "output_tokens_per_sec_per_chip": 1568.38
+      },
+      "public_links": [],
+      "error_code": null,
+      "generated_at": "2026-12-10T00:55:00Z"
+    }
+  }
+}

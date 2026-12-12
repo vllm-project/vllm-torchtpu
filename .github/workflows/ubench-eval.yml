@@ -1,0 +1,187 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+name: uBench Eval
+run-name: "uBench Eval | config=${{ inputs.config_id }} | ref_type=${{ inputs.ref_type }} | target_ref=${{ inputs.target_ref }}"
+
+# Standalone manual evaluation trigger. Separate from `.github/workflows/ci-command.yml`:
+# accepts only allowlisted config/ref inputs, carries read-only permissions with no
+# cloud write credentials, stays inert until `vars.UBENCH_EVAL_LIVE == 'true'`, polls a
+# configured read-only summary URL for `public_eval_summary.json`, and renders a
+# verdict-only Job Summary that exits 0 strictly on PASS.
+
+on:
+  workflow_dispatch:
+    inputs:
+      config_id:
+        description: Allowlisted evaluation config identifier
+        required: true
+        type: choice
+        options:
+          - qwen3_5_35b_a3b_fp8_eval
+      ref_type:
+        description: Target reference type (main commit SHA or nightly date)
+        required: true
+        type: choice
+        default: main
+        options:
+          - main
+          - nightly
+      target_ref:
+        description: Commit SHA (7-40 hex chars) for main, or YYYYMMDD for nightly
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ubench-eval-${{ inputs.config_id }}-${{ inputs.ref_type }}-${{ inputs.target_ref }}
+  cancel-in-progress: false
+
+jobs:
+  ubench-eval:
+    name: Run uBench Eval Verdict Gate
+    if: >-
+      github.repository == 'vllm-project/vllm-torchtpu' &&
+      vars.UBENCH_EVAL_LIVE == 'true'
+    runs-on: ubuntu-latest
+    # Strictly below GitHub's 6-hour runner limit (16,800s poll budget + 20m headroom).
+    timeout-minutes: 300
+    steps:
+      - name: Check out summary formatter
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/vllm/benchmarking/format_ubench_eval_summary.py
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Validate inputs and configuration
+        env:
+          CONFIG_ID: ${{ inputs.config_id }}
+          REF_TYPE: ${{ inputs.ref_type }}
+          TARGET_REF: ${{ inputs.target_ref }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          STATUS_BASE_URL: ${{ vars.UBENCH_EVAL_STATUS_BASE_URL }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "${CONFIG_ID}" =~ ^qwen3_5_35b_a3b_fp8_eval$ ]]; then
+            echo "::error::Unsupported config_id." >&2
+            exit 1
+          fi
+
+          if [[ ! "${RUN_ID}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid GitHub run_id." >&2
+            exit 1
+          fi
+
+          if [[ ! "${RUN_ATTEMPT}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid GitHub run_attempt." >&2
+            exit 1
+          fi
+
+          if [[ "${REF_TYPE}" == "main" ]]; then
+            if [[ ! "${TARGET_REF}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+              echo "::error::For ref_type=main, target_ref must be 7-40 hex characters." >&2
+              exit 1
+            fi
+          elif [[ "${REF_TYPE}" == "nightly" ]]; then
+            if [[ ! "${TARGET_REF}" =~ ^[0-9]{8}$ ]]; then
+              echo "::error::For ref_type=nightly, target_ref must be YYYYMMDD." >&2
+              exit 1
+            fi
+            python3 -I - "${TARGET_REF}" <<'PY'
+          import datetime
+          import sys
+
+          try:
+              datetime.datetime.strptime(sys.argv[1], "%Y%m%d")
+          except ValueError:
+              print(
+                  "::error::For ref_type=nightly, target_ref must be a valid YYYYMMDD calendar date.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
+          else
+            echo "::error::Unsupported ref_type." >&2
+            exit 1
+          fi
+
+          if [[ ! "${STATUS_BASE_URL}" =~ ^https://[^[:space:]]+$ ]]; then
+            echo "::error::Repository variable UBENCH_EVAL_STATUS_BASE_URL must be a valid https:// URL." >&2
+            exit 1
+          fi
+
+          echo "Validated uBench eval request: run_id=${RUN_ID} run_attempt=${RUN_ATTEMPT} config_id=${CONFIG_ID} ref_type=${REF_TYPE} target_ref=${TARGET_REF}"
+
+      - name: Poll evaluation summary and render verdict
+        env:
+          CONFIG_ID: ${{ inputs.config_id }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          STATUS_BASE_URL: ${{ vars.UBENCH_EVAL_STATUS_BASE_URL }}
+          POLL_INTERVAL_SECONDS: "60"
+          # Leave 20m headroom inside timeout-minutes=300 so --timeout always renders a summary.
+          POLL_BUDGET_SECONDS: "16800"
+        run: |
+          set -euo pipefail
+
+          TMP_SUMMARY="$(mktemp)"
+          trap 'rm -f "${TMP_SUMMARY}"' EXIT
+
+          SUMMARY_URL="${STATUS_BASE_URL%/}/${RUN_ID}/${RUN_ATTEMPT}/public_eval_summary.json"
+          FOUND=0
+          SECONDS=0
+
+          while (( SECONDS < POLL_BUDGET_SECONDS )); do
+            HTTP_CODE="$(
+              curl -sS --connect-timeout 15 --max-time 30 \
+                -o "${TMP_SUMMARY}" -w '%{http_code}' "${SUMMARY_URL}" || printf '000'
+            )"
+            if [[ "${HTTP_CODE}" == "200" ]]; then
+              if ! python3 scripts/vllm/benchmarking/format_ubench_eval_summary.py \
+                --summary-json "${TMP_SUMMARY}" \
+                --is-in-progress; then
+                FOUND=1
+                break
+              fi
+            fi
+
+            REMAINING=$(( POLL_BUDGET_SECONDS - SECONDS ))
+            if (( REMAINING <= 0 )); then
+              break
+            fi
+            SLEEP_FOR="${POLL_INTERVAL_SECONDS}"
+            if (( REMAINING < SLEEP_FOR )); then
+              SLEEP_FOR="${REMAINING}"
+            fi
+            sleep "${SLEEP_FOR}"
+          done
+
+          if (( FOUND == 1 )); then
+            python3 scripts/vllm/benchmarking/format_ubench_eval_summary.py \
+              --summary-json "${TMP_SUMMARY}" \
+              --run-id "${RUN_ID}" \
+              --config-id "${CONFIG_ID}"
+          else
+            python3 scripts/vllm/benchmarking/format_ubench_eval_summary.py \
+              --timeout \
+              --timeout-minutes "$(( POLL_BUDGET_SECONDS / 60 ))" \
+              --run-id "${RUN_ID}" \
+              --config-id "${CONFIG_ID}"
+          fi
