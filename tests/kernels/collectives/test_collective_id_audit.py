@@ -122,3 +122,15 @@ def test_current_tree_state():
         assert "kernels.collectives.tp_all_reduce" in c.others
     assert audit.main(["--root", ROOT]) == 1
     assert audit.main(["--root", ROOT, "--allow-known"]) == 0
+
+
+def test_unresolved_only_fails_unless_allowed(monkeypatch):
+    # Only dynamic sites, no clash: default fails; --allow-unresolved and
+    # --allow-known (which implies it) pass.
+    fake = type("S", (), dict(family="x", path="x.py", line=1, expr="collective_id",
+                              note="argument"))()
+    monkeypatch.setattr(audit, "audit", lambda root: ([], {}, [], [fake]))
+    monkeypatch.setattr(audit, "format_table", lambda sites, inferred: "")
+    assert audit.main([]) == 1
+    assert audit.main(["--allow-unresolved"]) == 0
+    assert audit.main(["--allow-known"]) == 0
