@@ -39,6 +39,10 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import torch
+from tokamax._src.ops.experimental.routing_moe.common import spec as tk_spec
+from tokamax._src.ops.experimental.routing_moe.layer import modular as tk_modular
+from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
+from tokamax._src.ops.experimental.routing_moe.layer import spec as tk_moe_spec
 from torch.tpu import pallas
 from vllm.config import get_current_vllm_config_or_none
 
@@ -53,6 +57,7 @@ from vllm_torchtpu.distributed.ep_mesh import (
     ep_mesh_index,
     ep_rank_order,
 )
+from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -102,33 +107,45 @@ def _relabel_table(order: tuple[int, ...], local_experts: int) -> list[int]:
     ]
 
 
-def _moe_config(mesh, activation: str, moe_plan, use_sp: bool):
-    """tokamax's static layer config: the partition specs and kernel options."""
-    # Imported here, where TPU_USE_ROUTING_MOE has asked for the kernel: this
-    # module is imported for every model, and only this path needs tokamax.
-    from tokamax._src.ops.experimental.routing_moe.layer import config as tk_config
-    from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
+def _moe_spec(mesh, activation: str, use_sp: bool):
+    """tokamax's layer spec, which fixes the operands' partition specs."""
 
-    return tk_config.RoutingMoEConfig.create(
-        tp_axis=None,
+    # Workaround until routing moe is exposed as torch-tpu op in tokamax.
+    ep = mesh.shape[EP_AXIS_NAME]
+    size = 128
+
+    def weight(out_size: int, *, fused_gate_up: bool):
+        return tk_spec.WeightSpec(
+            group_size=ep,
+            in_size=size,
+            out_size=out_size,
+            dtype=jnp.dtype(jnp.float8_e4m3fn),
+            quant=tk_spec.SubchannelQuantSpec(
+                block_size=size, is_replicated_scale=False
+            ),
+            has_bias=False,
+            fused_gate_up=fused_gate_up,
+        )
+
+    return tk_moe_spec.RoutingMoESpec.create(
+        x=tk_spec.ActivationSpec(
+            row_size=ep, col_size=size, dtype=jnp.dtype(jnp.bfloat16), quant=None
+        ),
+        topk=1,
+        w1=weight(2 * size, fused_gate_up=True),
+        w2=weight(size, fused_gate_up=False),
+        activation=activation,
+        mesh=mesh,
         ep_axis=EP_AXIS_NAME,
+        tp_axis=None,
         use_sp=use_sp,
         reduce_output=True,
-        activation=activation,
-        plan=tk_plan.ResolvedMoEPlan.create(moe_plan, x_dtype=jnp.bfloat16),
-        mesh=mesh,
-        # The FP8 MoE scales are [E, blocks, 1, N]; without TP their specs
-        # depend only on the rank.
-        w1_scale_shape=(1, 1, 1, 1),
-        w2_scale_shape=(1, 1, 1, 1),
     )
 
 
-def _moe_fn(mesh, cfg, moe_plan, mesh_expert_order: tuple[int, ...] | None):
+def _moe_fn(mesh, spec, moe_plan, mesh_expert_order: tuple[int, ...] | None):
     """The JAX function _build_op exports, on global operands laid out by
-    cfg's partition specs."""
-    from tokamax._src.ops.experimental.routing_moe.layer import modular as tk_modular
-
+    spec's partition specs."""
     ep = mesh.shape[EP_AXIS_NAME]
 
     # Every operand is annotated jax.Array: torch_tpu infers static argnums
@@ -157,12 +174,12 @@ def _moe_fn(mesh, cfg, moe_plan, mesh_expert_order: tuple[int, ...] | None):
             None,
             None,
             mesh=mesh,
-            activation=cfg.activation,
-            tp_axis=cfg.tp_axis,
-            ep_axis=cfg.ep_axis,
-            use_sp=cfg.use_sp,
-            reduce_output=cfg.reduce_output,
-            moe_plan=moe_plan,
+            activation=spec.activation,
+            tp_axis=spec.tp_axis,
+            ep_axis=spec.ep_axis,
+            use_sp=spec.use_sp,
+            reduce_output=spec.reduce_output,
+            plan=moe_plan,
             ep_shard_idx=ep_shard_idx,
         )
 
@@ -177,30 +194,28 @@ def _build_op(
     remote_scatter: bool,
     use_sp: bool,
 ):
-    from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
-
     moe_plan = tk_plan.RoutingMoEPlan(remote_scatter=True) if remote_scatter else None
-    cfg = _moe_config(mesh, activation, moe_plan, use_sp)
+    spec = _moe_spec(mesh, activation, use_sp)
     # A distinct name per configuration (the mesh and the expert order are the
     # process's EP group's): ops registered under one name share a dispatch
     # entry.
-    scatter = "remote" if cfg.plan.remote_scatter else "local"
+    scatter = "remote" if remote_scatter else "local"
     tokens = "sp" if use_sp else "replicated"
     op = pallas.jax_op(
         f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}",
-        _moe_fn(mesh, cfg, moe_plan, mesh_expert_order),
+        _moe_fn(mesh, spec, moe_plan, mesh_expert_order),
         mesh=mesh,
         input_partition_specs=(
-            cfg.act_pspec,  # x
-            cfg.act_pspec,  # topk_weights
-            cfg.act_pspec,  # topk_ids
-            cfg.w1_pspec,
-            cfg.w2_pspec,
-            cfg.w1_scale_pspec,
-            cfg.w2_scale_pspec,
-            cfg.ep_shard_idx_pspec,
+            spec.act_pspec,  # x
+            spec.act_pspec,  # topk_weights
+            spec.act_pspec,  # topk_ids
+            spec.w1_pspec,
+            spec.w2_pspec,
+            spec.w1_scale_pspec,
+            spec.w2_scale_pspec,
+            spec.ep_shard_idx_pspec,
         ),
-        output_partition_specs=cfg.out_pspec,
+        output_partition_specs=spec.out_pspec,
     )
 
     # The op returns the rows it was given, so the output shape is known
@@ -297,6 +312,15 @@ def routing_moe(
     rank's experts, w13 [E, H, 2I] (gate | up) and w2 [E, I, H], and their
     scales [E, blocks, 1, N]. Returns this rank's [tokens, hidden].
     """
+
+    # Zero out the weights of padded tokens so the kernel can skip them.
+    if envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
+            topk_ids,
+            topk_weights,
+            is_local_tensor=True,
+            is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+        )
     op = getattr(owner, ROUTING_MOE_OP_ATTR)
     return op(
         hidden_states,

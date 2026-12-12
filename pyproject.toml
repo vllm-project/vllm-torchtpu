@@ -79,7 +79,7 @@ dependencies = [
     "ray[default]==2.60.1",
     "ray[data]==2.60.1",
     # Pinned latest tokamax version.
-    "tokamax==0.0.19.dev20261205",
+    "tokamax==0.0.19.dev20261210",
 ]
 
 [project.optional-dependencies]

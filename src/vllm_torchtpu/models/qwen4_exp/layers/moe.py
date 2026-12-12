@@ -33,6 +33,10 @@ from vllm.model_executor.models.qwen3_next import (
 from vllm_torchtpu.models.qwen4_exp.adapter.moe import build_moe
 from vllm_torchtpu.models.qwen4_exp.adapter.router import softmax_topk
 from vllm_torchtpu.models.qwen4_exp.distributed.mesh import build_mesh
+from vllm_torchtpu.models.qwen4_exp.distributed.sequence_parallel import (
+    tp_rank_buffer,
+)
+from vllm_torchtpu.models.qwen4_exp.ops.token_padding import zero_padded_rows
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -118,6 +122,11 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         )
         self.ep_shard_idx: torch.Tensor | None
         self.register_buffer("ep_shard_idx", ep_shard_idx, persistent=False)
+        # Under sequence parallelism the rows are this TP rank's token shard.
+        self.tp_rank: torch.Tensor | None
+        self.register_buffer(
+            "tp_rank", tp_rank_buffer() if sequence_parallel else None, persistent=False
+        )
 
         mesh = build_mesh(axis_name)
         if mesh.size != expected_size:
@@ -190,7 +199,10 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         hidden_states: torch.Tensor,
         # Upstream Qwen3NextSparseMoeBlock.forward takes this positionally.
         already_sequence_parallel: bool = False,  # noqa: FBT001, FBT002
+        *,
+        num_valid_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Runs the routed and shared experts on `hidden_states`."""
         if already_sequence_parallel:
             raise NotImplementedError(
                 "qwen4_exp.moe: upstream already_sequence_parallel is not "
@@ -207,6 +219,10 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             k=experts.moe_config.experts_per_token,
             renormalize=experts.renormalize,
         )
+        if num_valid_tokens is not None:
+            topk_weights = zero_padded_rows(
+                topk_weights, num_valid_tokens, shard_index=self.tp_rank
+            )
         if (capture_fn := self.experts_capture_fn) is not None:
             capture_fn(topk_ids)
 

@@ -22,7 +22,7 @@ compute live in ``kernels/qsa.py`` behind ``adapter/qsa.py``. Attached as
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -45,6 +45,10 @@ if TYPE_CHECKING:
     from transformers import Qwen4ExpTextConfig
     from vllm.config import CacheConfig
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+
+    from vllm_torchtpu.models.qwen4_exp.layers.attention.metadata import (
+        StepAttnMetadata,
+    )
 
 
 def dense_max_model_len(config: Qwen4ExpTextConfig) -> int:
@@ -72,12 +76,6 @@ def qsa_output_layouts(
     if kv_layout is KVCacheLayout.LBHNC:
         return ()
     return (unfused_o(dtype),)
-
-
-class _QSAAttnMetadata(Protocol):
-    query_start_loc: torch.Tensor
-    seq_lens: torch.Tensor
-    block_tables: torch.Tensor
 
 
 class Qwen4ExpQSA(nn.Module):
@@ -155,7 +153,7 @@ class Qwen4ExpQSA(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         main_pool: torch.Tensor,
-        metadata: _QSAAttnMetadata | None,
+        metadata: StepAttnMetadata | None,
         kv_scales: torch.Tensor | None,
         cos_sin_cache: torch.Tensor,
         dense_attn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
