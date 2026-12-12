@@ -30,24 +30,7 @@ from vllm_torchtpu.models.vllm.muse_spark.layers import (
 )
 from vllm_torchtpu.models.vllm.muse_spark.weights import dequantize_nvfp4
 
-
-@pytest.fixture(scope="module", autouse=True)
-def _cpu_platform_without_tpu_device():
-    """CPU CI registers no TPU device type with PyTorch, so there the vLLM
-    configs and the Gloo groups from `dist_ctx` must use the CPU device.
-
-    Module-scoped and autouse so it is in place before `dist_ctx`; TPU hosts
-    keep the real platform for the TPU-marked tests.
-    """
-    with pytest.MonkeyPatch.context() as patch:
-        try:
-            torch.device("tpu")
-        except RuntimeError:
-            from vllm.platforms import current_platform
-
-            patch.setattr(current_platform, "device_name", "cpu")
-            patch.setattr(current_platform, "device_type", "cpu")
-        yield
+pytestmark = pytest.mark.usefixtures("_cpu_platform_without_tpu_device")
 
 
 def decode_expert_weight(parts: dict[str, torch.Tensor], name: str) -> torch.Tensor:
