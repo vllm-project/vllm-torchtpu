@@ -1415,8 +1415,14 @@ def _net_merge_applies(num_tokens: int, dcp: int, topk: int) -> bool:
     """Whether `merge_head_candidates` runs `_merge_kernel_net`: decode-
     sized steps (one row block), lists of a power-of-two length from a
     power-of-two number of ranks."""
-    pow2 = lambda n: n > 0 and n & (n - 1) == 0  # noqa: E731
-    return num_tokens <= _MERGE_ONE_BLOCK_MAX_TOKENS and pow2(dcp) and pow2(topk)
+    # topk >= 8: lists of whole sublane tiles, the shapes compiled for TPU.
+    return (
+        num_tokens <= _MERGE_ONE_BLOCK_MAX_TOKENS
+        and dcp > 0
+        and dcp & (dcp - 1) == 0
+        and topk >= 8
+        and topk & (topk - 1) == 0
+    )
 
 
 def _merge_block_tokens(num_tokens: int) -> int:
