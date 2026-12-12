@@ -19,7 +19,14 @@ Recipe keys:
                  hands the sampler bf16 weights).
   engine_args    passed to `vllm.LLM` unchanged.
   env            exported before vLLM is imported.
-  scoring        top_k (<= 20), modes, routed_experts, batch_size.
+  scoring        top_k (<= 20), modes, routed_experts, batch_size,
+                 hidden_states.
+
+`scoring.hidden_states` ({trajectories, positions, max_tokens, sublayers})
+also captures the residual stream at the positions
+`schema.select_hidden_positions` picks (see `vllm_hidden_capture`). The
+selected trajectories are scored one per `generate`, and their scores come
+from that same pass.
 
 Prefill mode scores each trajectory teacher-forced: the whole trajectory is
 the prompt, with `prompt_logprobs`, so position j holds log p(token_j |
@@ -35,12 +42,26 @@ from typing import Any
 
 import numpy as np
 
-from tools.rl_parity.schema import ScoreFile, load_dataset, score_file_name
+from tools.rl_parity.backends import vllm_hidden_capture
+from tools.rl_parity.schema import (
+    HiddenFile,
+    ScoreFile,
+    hidden_file_name,
+    hidden_point_names,
+    load_dataset,
+    score_file_name,
+    select_hidden_positions,
+)
 
 MAX_TOP_K = 20
 
 
-def build_llm(recipe: dict[str, Any], routed_experts: bool, max_logprobs: int):
+def build_llm(
+    recipe: dict[str, Any],
+    routed_experts: bool,
+    max_logprobs: int,
+    hidden: dict | None = None,
+):
     os.environ.update({k: str(v) for k, v in recipe.get("env", {}).items()})
     from vllm import LLM
 
@@ -48,6 +69,14 @@ def build_llm(recipe: dict[str, Any], routed_experts: bool, max_logprobs: int):
     engine_args.setdefault("max_logprobs", max_logprobs)
     if routed_experts:
         engine_args["enable_return_routed_experts"] = True
+    if hidden is not None:
+        # Read by the workers, which inherit this environment.
+        os.environ[vllm_hidden_capture.SUBLAYERS_ENV] = str(
+            int(bool(hidden.get("sublayers", False)))
+        )
+        engine_args["worker_extension_cls"] = (
+            f"{vllm_hidden_capture.__name__}.HiddenCaptureExtension"
+        )
     return LLM(model=recipe["weights"]["path"], **engine_args)
 
 
@@ -89,7 +118,59 @@ def _routed(output, n: int) -> np.ndarray:
     return np.asarray(routed[:n]).astype(np.uint16)
 
 
-def score_prefill(llm, dataset, top_k: int, routed_experts: bool, batch_size: int):
+class _HiddenRows:
+    """Collects the workers' captured rows into one `HiddenFile`."""
+
+    def __init__(self, dataset, positions: dict[int, np.ndarray], spec: dict):
+        self.dataset = dataset
+        self.positions = positions
+        self.spec = spec
+        self.parts: list[tuple[np.ndarray, np.ndarray]] = []
+
+    def capture(self, llm, index: int, generate, part: pathlib.Path):
+        llm.collective_rpc(
+            "rl_parity_hidden_begin", args=(self.positions[index].tolist(),)
+        )
+        outputs = generate()
+        counts = llm.collective_rpc("rl_parity_hidden_end", args=(str(part),))
+        if counts[0] is None:
+            raise RuntimeError("the first worker is not the first TP rank.")
+        with np.load(part) as z:
+            local, vectors = z["positions"], z["vectors"]
+        part.unlink()
+        if not np.array_equal(local, self.positions[index]):
+            raise RuntimeError(
+                f"trajectory {index}: captured positions {local.size} differ "
+                f"from the {self.positions[index].size} wanted; was the prompt "
+                "read from the prefix cache?"
+            )
+        self.parts.append((local + self.dataset.offsets[index], vectors))
+        return outputs
+
+    def result(self) -> HiddenFile:
+        positions = np.concatenate([p for p, _ in self.parts])
+        vectors = np.concatenate([v for _, v in self.parts])
+        order = np.argsort(positions, kind="stable")
+        num_layers = (vectors.shape[1] - 2) // (2 if self.spec.get("sublayers") else 1)
+        return HiddenFile(
+            backend="vllm_torchtpu",
+            dataset_sha256=self.dataset.sha256,
+            points=hidden_point_names(num_layers, bool(self.spec.get("sublayers"))),
+            positions=positions[order],
+            vectors=vectors[order],
+            dtype="bfloat16" if vectors.dtype == np.uint16 else "float32",
+        )
+
+
+def score_prefill(
+    llm,
+    dataset,
+    top_k: int,
+    routed_experts: bool,
+    batch_size: int,
+    hidden: _HiddenRows | None = None,
+    scratch: pathlib.Path | None = None,
+):
     from vllm import SamplingParams
     from vllm.inputs import TokensPrompt
 
@@ -100,15 +181,28 @@ def score_prefill(llm, dataset, top_k: int, routed_experts: bool, batch_size: in
     topk_lp = np.full((total, top_k), np.nan, dtype=np.float32)
     routed = None
     trajectories = dataset.trajectories
-    for start in range(0, len(trajectories), batch_size):
-        batch = trajectories[start : start + batch_size]
-        outputs = llm.generate(
-            [TokensPrompt(prompt_token_ids=t.token_ids) for t in batch],
-            params,
-            use_tqdm=False,
-        )
-        for i, (traj, out) in enumerate(zip(batch, outputs, strict=True)):
-            sl = slice(dataset.offsets[start + i], dataset.offsets[start + i + 1])
+    captured = set(hidden.positions) if hidden is not None else set()
+    batches = [[i] for i in sorted(captured)]
+    rest = [i for i in range(len(trajectories)) if i not in captured]
+    batches += [rest[s : s + batch_size] for s in range(0, len(rest), batch_size)]
+    done = 0
+    for batch in batches:
+        prompts = [
+            TokensPrompt(prompt_token_ids=trajectories[i].token_ids) for i in batch
+        ]
+
+        def generate(prompts=prompts):
+            return llm.generate(prompts, params, use_tqdm=False)
+
+        if batch[0] in captured:
+            outputs = hidden.capture(
+                llm, batch[0], generate, scratch / "hidden_part.npz"
+            )
+        else:
+            outputs = generate()
+        for i, out in zip(batch, outputs, strict=True):
+            traj = trajectories[i]
+            sl = slice(dataset.offsets[i], dataset.offsets[i + 1])
             logprob[sl], topk_ids[sl], topk_lp[sl] = _prompt_scores(
                 out, traj.token_ids, top_k
             )
@@ -119,7 +213,8 @@ def score_prefill(llm, dataset, top_k: int, routed_experts: bool, batch_size: in
                         (total, *r.shape[1:]), np.iinfo(np.uint16).max, np.uint16
                     )
                 routed[sl] = r
-        print(f"sampler prefill: {start + len(batch)}/{len(trajectories)}", flush=True)
+        done += len(batch)
+        print(f"sampler prefill: {done}/{len(trajectories)}", flush=True)
     return ScoreFile(
         backend="vllm_torchtpu",
         mode="prefill",
@@ -158,11 +253,25 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"unknown sampler mode {mode!r}; use prefill.")
     routed_experts = bool(scoring.get("routed_experts", False))
     dataset = load_dataset(args.dataset)
-    llm = build_llm(recipe, routed_experts, top_k)
+    spec = scoring.get("hidden_states")
+    hidden = (
+        _HiddenRows(dataset, select_hidden_positions(dataset, spec), spec)
+        if spec
+        else None
+    )
+    llm = build_llm(recipe, routed_experts, top_k, spec)
     score = score_prefill(
-        llm, dataset, top_k, routed_experts, int(scoring.get("batch_size", 8))
+        llm,
+        dataset,
+        top_k,
+        routed_experts,
+        int(scoring.get("batch_size", 8)),
+        hidden,
+        args.out_dir,
     )
     score.save(args.out_dir / score_file_name("sampler", "prefill"))
+    if hidden is not None:
+        hidden.result().save(args.out_dir / hidden_file_name("sampler"))
     # The engine's worker teardown can crash the interpreter at exit after the
     # scores are on disk; exit here so the stage reports its real result.
     sys.stdout.flush()

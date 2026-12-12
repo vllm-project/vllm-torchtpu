@@ -28,7 +28,9 @@ Recipe keys:
   weights.path    local HF checkpoint dir (loaded through the model's
                   state-dict adapter).
   scoring         top_k, logits_chunk (rows per lm_head call),
-                  routed_experts.
+                  routed_experts, hidden_states ({trajectories, positions,
+                  max_tokens, sublayers}: residual-stream capture at the
+                  positions `schema.select_hidden_positions` picks).
 
 The model is built by the regular TPU trainer (same parallelization, kernels
 and patches as training), the HF weights are loaded, and each data-parallel
@@ -51,7 +53,15 @@ from typing import Any
 
 import numpy as np
 
-from tools.rl_parity.schema import ScoreFile, load_dataset, score_file_name
+from tools.rl_parity.schema import (
+    HiddenFile,
+    ScoreFile,
+    hidden_file_name,
+    hidden_point_names,
+    load_dataset,
+    score_file_name,
+    select_hidden_positions,
+)
 
 PAD_MULTIPLE = 1024  # Splash attention block size of the TPU recipes.
 FUSED_LOSS_OVERRIDE = (
@@ -240,6 +250,72 @@ class _RouterCapture:
         return ids
 
 
+class _HiddenCapture:
+    """Residual stream at fixed rows of every forward, via module hooks.
+
+    Each forward gathers the same number of rows (`rows`, padded with row 0),
+    so the hooks' work does not depend on the trajectory. Points: the
+    embedding output, the input of each block's `ffn_norm` (the stream after
+    the attention residual add) with `sublayers`, and each block's output.
+    """
+
+    def __init__(self, model, num_rows: int, sublayers: bool, device):
+        import re
+
+        import torch
+
+        self._torch = torch
+        self.rows = torch.zeros(num_rows, dtype=torch.int64, device=device)
+        self._out: dict[str, Any] = {}
+        modules = dict(model.named_modules())
+        blocks = {}
+        for name, mod in modules.items():
+            m = re.search(r"(?:^|\.)layers\.(\d+)$", name)
+            if m and int(m.group(1)) not in blocks:
+                blocks[int(m.group(1))] = mod
+        if sorted(blocks) != list(range(len(blocks))) or not blocks:
+            raise NotImplementedError(
+                f"hidden-state capture found decoder blocks {sorted(blocks)}; "
+                "it needs model.layers.<i> modules (no layer stacking/scan)."
+            )
+        self.num_layers = len(blocks)
+        self.sublayers = sublayers
+        self.points = hidden_point_names(self.num_layers, sublayers)
+        if "tok_embeddings" not in modules:
+            raise NotImplementedError(
+                "hidden-state capture needs model.tok_embeddings."
+            )
+        modules["tok_embeddings"].register_forward_hook(self._keep_output("embed"))
+        for i, block in blocks.items():
+            if sublayers:
+                block.ffn_norm.register_forward_pre_hook(
+                    self._keep_input(f"layer{i}.attn")
+                )
+            block.register_forward_hook(self._keep_output(f"layer{i}"))
+
+    def _gather(self, name: str, x) -> None:
+        self._out[name] = x.reshape(-1, x.shape[-1]).index_select(0, self.rows)
+
+    def _keep_output(self, name: str):
+        return lambda module, inputs, output: self._gather(name, output)
+
+    def _keep_input(self, name: str):
+        return lambda module, inputs: self._gather(name, inputs[0])
+
+    def pop(self, final_hidden) -> np.ndarray:
+        """[rows, points, D] of the forward that just ran (bf16 as uint16)."""
+        torch = self._torch
+        self._gather("final_norm", final_hidden)
+        missing = [p for p in self.points if p not in self._out]
+        if missing:
+            raise RuntimeError(f"hidden-state hooks did not run for {missing[:4]}.")
+        stacked = torch.stack([self._out[p] for p in self.points], dim=1).cpu()
+        self._out.clear()
+        if stacked.dtype == torch.bfloat16:
+            return stacked.view(torch.int16).numpy().view(np.uint16)
+        return stacked.float().numpy()
+
+
 def _logprob_stats(hidden, lm_head, labels, top_k: int, chunk: int):
     """Target logprob, top-k and entropy per row of `hidden` [T, D].
 
@@ -288,6 +364,18 @@ def score(cfg, recipe, dataset, out_dir: pathlib.Path) -> None:
     model.eval()
     model._skip_lm_head = True
     routers = _RouterCapture(model) if capture else None
+    hidden_spec = scoring.get("hidden_states")
+    wanted = select_hidden_positions(dataset, hidden_spec) if hidden_spec else {}
+    hidden = (
+        _HiddenCapture(
+            model,
+            max(len(v) for v in wanted.values()),
+            bool(hidden_spec.get("sublayers", False)),
+            trainer.device,
+        )
+        if hidden_spec
+        else None
+    )
 
     seq_len = cfg.training.max_context_length
     pd = trainer.parallel_dims
@@ -311,6 +399,11 @@ def score(cfg, recipe, dataset, out_dir: pathlib.Path) -> None:
         positions = torch.cat([torch.arange(n), torch.arange(seq_len - n) % seq_len])
         padding = torch.ones(seq_len, dtype=torch.bool)
         padding[:n] = False
+        if hidden is not None:
+            rows = torch.zeros(hidden.rows.shape[0], dtype=torch.int64)
+            if idx in wanted:
+                rows[: len(wanted[idx])] = torch.from_numpy(wanted[idx])
+            hidden.rows.copy_(rows.to(trainer.device))
         batch = {
             "input": input_ids.to(trainer.device),
             "labels": labels.to(trainer.device),
@@ -326,11 +419,14 @@ def score(cfg, recipe, dataset, out_dir: pathlib.Path) -> None:
                 max_context_length=seq_len,
             )
             with trainer.train_context():
-                hidden = model(inputs, **extra)
+                hidden_out = model(inputs, **extra)
             _log(f"step {s + 1}: forward issued (n={n}, seq_len={seq_len})")
-            hidden = hidden.reshape(-1, hidden.shape[-1])
-            stats = _logprob_stats(hidden, model.lm_head, batch["labels"], top_k, chunk)
+            hidden_out = hidden_out.reshape(-1, hidden_out.shape[-1])
+            stats = _logprob_stats(
+                hidden_out, model.lm_head, batch["labels"], top_k, chunk
+            )
             lp, tids, tlp, ent = (x[: n - 1] for x in stats)
+            vectors = hidden.pop(hidden_out) if hidden is not None else None
         routed = routers.pop()[:n] if routers else None
         if idx is not None:
             results[idx] = {
@@ -339,6 +435,7 @@ def score(cfg, recipe, dataset, out_dir: pathlib.Path) -> None:
                 "tlp": tlp,
                 "ent": ent,
                 "routed": routed,
+                "hidden": vectors[: len(wanted[idx])] if idx in wanted else None,
             }
         top1 = float((tids[:, 0] == np.asarray(tokens[1:n])).mean())
         _log(
@@ -358,18 +455,31 @@ def score(cfg, recipe, dataset, out_dir: pathlib.Path) -> None:
             top_k,
             capture,
             routers.num_layers if routers else 0,
+            hidden.points if hidden is not None else None,
+            wanted,
         )
     dist.barrier()
     trainer.close()
 
 
-def _merge(dataset, parts, out_dir, dp_size, top_k, capture, num_layers) -> None:
+def _merge(
+    dataset,
+    parts,
+    out_dir,
+    dp_size,
+    top_k,
+    capture,
+    num_layers,
+    hidden_points,
+    wanted,
+) -> None:
     total = int(dataset.offsets[-1])
     lp = np.full(total, np.nan, np.float32)
     ids = np.full((total, top_k), -1, np.int32)
     tlp = np.full((total, top_k), np.nan, np.float32)
     ent = np.full(total, np.nan, np.float32)
     routed = None
+    hidden_parts = []
     for r in range(dp_size):
         part = parts / f"part_{r}.npz"
         results = np.load(part, allow_pickle=True)["payload"].item()
@@ -390,6 +500,8 @@ def _merge(dataset, parts, out_dir, dp_size, top_k, capture, num_layers) -> None
                         np.uint16,
                     )
                 routed[a:b] = res["routed"].astype(np.uint16)
+            if res["hidden"] is not None:
+                hidden_parts.append((i, res["hidden"]))
         part.unlink()
     ScoreFile(
         backend="torchtitan",
@@ -402,6 +514,19 @@ def _merge(dataset, parts, out_dir, dp_size, top_k, capture, num_layers) -> None
         entropy=ent,
         routed_experts=routed,
     ).save(out_dir / score_file_name("trainer", "teacher_forced"))
+    if hidden_points is not None:
+        hidden_parts.sort(key=lambda part: part[0])
+        vectors = np.concatenate([v for _, v in hidden_parts])
+        HiddenFile(
+            backend="torchtitan",
+            dataset_sha256=dataset.sha256,
+            points=hidden_points,
+            positions=np.concatenate(
+                [wanted[i] + dataset.offsets[i] for i, _ in hidden_parts]
+            ),
+            vectors=vectors,
+            dtype="bfloat16" if vectors.dtype == np.uint16 else "float32",
+        ).save(out_dir / hidden_file_name("trainer"))
 
 
 def main(argv: list[str] | None = None) -> int:

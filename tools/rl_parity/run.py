@@ -35,7 +35,7 @@ import sys
 
 from tools.rl_parity import compare, report
 from tools.rl_parity.config import SIDES, apply_overrides, load_recipe, write_manifest
-from tools.rl_parity.schema import load_dataset, score_file_name
+from tools.rl_parity.schema import hidden_file_name, load_dataset, score_file_name
 
 STAGES = ("sampler", "trainer", "compare", "report")
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -164,6 +164,11 @@ def main(argv: list[str] | None = None) -> int:
         target = args.out / name
         target.unlink(missing_ok=True)
         target.symlink_to(source)
+        hidden = args.reference / hidden_file_name("trainer")
+        if hidden.exists():
+            target = args.out / hidden.name
+            target.unlink(missing_ok=True)
+            target.symlink_to(hidden.resolve())
     if "compare" in stages:
         compare_args = ["--dataset", str(args.dataset), "--run-dir", str(args.out)]
         compare_args += ["--control", str(args.control)] if args.control else []

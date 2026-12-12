@@ -32,7 +32,9 @@ import numpy as np
 
 from tools.rl_parity.schema import (
     Dataset,
+    HiddenFile,
     ScoreFile,
+    hidden_file_name,
     load_dataset,
     score_file_name,
 )
@@ -47,6 +49,10 @@ ENTROPY_EDGES = (0.1, 0.5, 1.5)
 # Sequence-length buckets on the number of OUTPUT tokens.
 LENGTH_EDGES = (1024, 4096, 16384)
 ROUTER_ABSENT = np.iinfo(np.uint16).max
+# Hidden-state position buckets on the token position within its trajectory.
+HIDDEN_POSITION_EDGES = (1024, 4096, 8192, 16384, 32768)
+# Relative L2 errors whose first crossing along depth is reported.
+HIDDEN_THRESHOLDS = (0.01, 0.03, 0.1)
 _CHUNK = 1 << 16
 
 
@@ -334,6 +340,101 @@ def compare(
     }
 
 
+def hidden_metrics(dataset: Dataset, sampler: HiddenFile, trainer: HiddenFile) -> dict:
+    """Per capture point: how far the sampler's residual stream is from the
+    trainer's, over the positions both captured.
+
+    Per token, rel_l2 = ||h_s - h_t|| / ||h_t|| and the cosine; `delta_rel_l2`
+    is the rel_l2 of the point's increment over the previous point (what the
+    sublayer or layer added), which separates new error from carried error.
+    """
+    for h in (sampler, trainer):
+        if h.dataset_sha256 != dataset.sha256:
+            raise ValueError(
+                f"{h.backend} hidden states were captured on another dataset."
+            )
+    positions, si, ti = np.intersect1d(
+        sampler.positions, trainer.positions, return_indices=True
+    )
+    if positions.size == 0:
+        raise ValueError("sampler and trainer captured no common position.")
+    points = [p for p in sampler.points if p in trainer.points]
+    traj = np.searchsorted(dataset.offsets, positions, side="right") - 1
+    local = positions - dataset.offsets[traj]
+    bucket = np.searchsorted(HIDDEN_POSITION_EDGES, local, side="right")
+    num_buckets = len(HIDDEN_POSITION_EDGES) + 1
+    trajs = np.unique(traj)
+    rows = []
+    by_bucket = np.full((len(points), num_buckets), np.nan)
+    by_traj = np.full((len(points), trajs.size), np.nan)
+    prev_s = prev_t = None
+    for p, name in enumerate(points):
+        s = sampler.point(sampler.points.index(name))[si]
+        t = trainer.point(trainer.points.index(name))[ti]
+        d = s - t
+        t_norm = np.linalg.norm(t, axis=-1)
+        err = np.linalg.norm(d, axis=-1)
+        rel = err / np.maximum(t_norm, 1e-30)
+        cos = (s * t).sum(-1) / np.maximum(np.linalg.norm(s, axis=-1) * t_norm, 1e-30)
+        row = {
+            "point": name,
+            "rel_l2_median": float(np.median(rel)),
+            "rel_l2_mean": float(rel.mean()),
+            "rel_l2_p90": _quantile(rel, 0.9),
+            "cosine_mean": float(cos.mean()),
+            "cosine_min": float(cos.min()),
+            "max_abs": float(np.abs(d).max()),
+            "err_norm_mean": float(err.mean()),
+            "ref_norm_mean": float(t_norm.mean()),
+            "delta_rel_l2_median": None,
+        }
+        if prev_s is not None and name != "final_norm":
+            dt = t - prev_t
+            derr = np.linalg.norm((s - prev_s) - dt, axis=-1)
+            drel = derr / np.maximum(np.linalg.norm(dt, axis=-1), 1e-30)
+            row["delta_rel_l2_median"] = float(np.median(drel))
+        if name != "final_norm":
+            prev_s, prev_t = s, t
+        for b in range(num_buckets):
+            if (bucket == b).any():
+                by_bucket[p, b] = np.median(rel[bucket == b])
+        for k, j in enumerate(trajs):
+            by_traj[p, k] = np.median(rel[traj == j])
+        rows.append(row)
+    medians = [r["rel_l2_median"] for r in rows]
+    first = {
+        str(th): next((r["point"] for r in rows if r["rel_l2_median"] > th), None)
+        for th in HIDDEN_THRESHOLDS
+    }
+    growth = [
+        (medians[i] - medians[i - 1], points[i])
+        for i in range(1, len(points))
+        if points[i] != "final_norm"
+    ]
+    return {
+        "num_positions": int(positions.size),
+        "dtypes": {"sampler": sampler.dtype, "trainer": trainer.dtype},
+        "points": rows,
+        "first_exceeding": first,
+        "largest_growth": [
+            {"point": name, "rel_l2_increase": float(g)}
+            for g, name in sorted(growth, reverse=True)[:5]
+        ],
+        "position_edges": list(HIDDEN_POSITION_EDGES),
+        "by_position_bucket": by_bucket.tolist(),
+        "bucket_counts": np.bincount(bucket, minlength=num_buckets).tolist(),
+        "trajectories": [dataset.trajectories[j].id for j in trajs],
+        "by_trajectory": by_traj.tolist(),
+    }
+
+
+def load_hidden(run_dir: pathlib.Path) -> tuple[HiddenFile, HiddenFile] | None:
+    paths = [run_dir / hidden_file_name(side) for side in ("sampler", "trainer")]
+    if not all(p.exists() for p in paths):
+        return None
+    return HiddenFile.load(paths[0]), HiddenFile.load(paths[1])
+
+
 _GATE = re.compile(r"^(\w+)\.(\w+)\.(\w+)\s*(<=|>=)\s*([0-9.eE+-]+)(x?)$")
 _OPS = {"<=": operator.le, ">=": operator.ge}
 
@@ -425,6 +526,9 @@ def main(argv: list[str] | None = None) -> int:
             f"control {args.control} was run on another dataset; controls "
             "must share the dataset to be comparable."
         )
+    hidden = load_hidden(args.run_dir)
+    if hidden is not None:
+        metrics["hidden_states"] = hidden_metrics(dataset, *hidden)
     metrics["control_run"] = str(args.control) if args.control else None
     metrics["gates"] = evaluate_gates(metrics, args.gate, control)
     (args.run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))

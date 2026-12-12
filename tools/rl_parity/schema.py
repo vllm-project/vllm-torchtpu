@@ -179,3 +179,135 @@ class ScoreFile:
 
 def score_file_name(side: str, mode: str) -> str:
     return f"{side}_{mode}.npz"
+
+
+def hidden_file_name(side: str) -> str:
+    return f"{side}_hidden.npz"
+
+
+def hidden_point_names(num_layers: int, sublayers: bool) -> list[str]:
+    """Capture points along the residual stream, in forward order.
+
+    `embed` is the token embedding; `layer{i}.attn` the stream after layer i's
+    attention (or GatedDeltaNet) residual add; `layer{i}` the stream after the
+    whole block; `final_norm` the final RMSNorm output (the lm_head input).
+    """
+    names = ["embed"]
+    for i in range(num_layers):
+        names += [f"layer{i}.attn", f"layer{i}"] if sublayers else [f"layer{i}"]
+    return names + ["final_norm"]
+
+
+def select_hidden_positions(dataset: Dataset, spec: dict) -> dict[int, np.ndarray]:
+    """Positions whose hidden states both sides capture, per trajectory index.
+
+    `spec` is the recipe's `scoring.hidden_states`: `trajectories` (ids or
+    indices; default the first), `positions` ("output", "prompt" or "all") and
+    `max_tokens` per trajectory, spread evenly over the candidates.
+    """
+    kinds = ("output", "prompt", "all")
+    kind = spec.get("positions", "output")
+    if kind not in kinds:
+        raise ValueError(f"hidden_states.positions={kind!r}: choose from {kinds}.")
+    ids = {t.id: i for i, t in enumerate(dataset.trajectories)}
+    selected = {}
+    for ref in spec.get("trajectories", [0]):
+        if isinstance(ref, int):
+            if not 0 <= ref < len(dataset.trajectories):
+                raise ValueError(f"hidden_states.trajectories: no trajectory {ref}.")
+            index = ref
+        elif ref in ids:
+            index = ids[ref]
+        else:
+            raise ValueError(f"hidden_states.trajectories: no trajectory {ref!r}.")
+        mask = np.asarray(dataset.trajectories[index].loss_mask, dtype=bool)
+        if kind == "prompt":
+            mask = ~mask
+        elif kind == "all":
+            mask = np.ones_like(mask)
+        candidates = np.flatnonzero(mask)
+        limit = int(spec.get("max_tokens", 1024))
+        if candidates.size > limit:
+            picks = np.linspace(0, candidates.size - 1, limit).round().astype(int)
+            candidates = candidates[np.unique(picks)]
+        selected[index] = candidates.astype(np.int64)
+    return selected
+
+
+def to_bf16_bits(x: np.ndarray) -> np.ndarray:
+    """float32 -> bfloat16 bit patterns (round to nearest even), as uint16."""
+    bits = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
+    rounded = bits + 0x7FFF + ((bits >> 16) & 1)
+    return (rounded >> 16).astype(np.uint16)
+
+
+def from_bf16_bits(bits: np.ndarray) -> np.ndarray:
+    return (bits.astype(np.uint32) << 16).view(np.float32)
+
+
+@dataclasses.dataclass
+class HiddenFile:
+    """Residual-stream vectors of one backend at a subset of positions.
+
+    `vectors[m, p]` is the hidden state of capture point `points[p]` at
+    dataset position `positions[m]` (an index into the concatenated token
+    axis), i.e. after the model has read token `positions[m]`. bf16 sources
+    are stored exactly as bfloat16 bit patterns (`dtype` "bfloat16", uint16
+    array); others as float32.
+    """
+
+    backend: str
+    dataset_sha256: str
+    points: list[str]
+    positions: np.ndarray  # int64 [M], sorted
+    vectors: np.ndarray  # uint16 or float32 [M, P, D]
+    dtype: str  # "bfloat16" | "float32"
+
+    def __post_init__(self):
+        m, p = self.positions.shape[0], len(self.points)
+        if self.vectors.shape[:2] != (m, p):
+            raise ValueError(
+                f"{self.backend}: vectors {self.vectors.shape} do not match "
+                f"{m} positions x {p} points."
+            )
+        if self.dtype not in ("bfloat16", "float32"):
+            raise ValueError(f"{self.backend}: unknown hidden dtype {self.dtype!r}.")
+
+    def point(self, p: int) -> np.ndarray:
+        """float32 [M, D] vectors of point index `p`."""
+        v = self.vectors[:, p]
+        return from_bf16_bits(v) if self.dtype == "bfloat16" else v.astype(np.float32)
+
+    def save(self, path: pathlib.Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "schema_version": SCHEMA_VERSION,
+            "backend": self.backend,
+            "dataset_sha256": self.dataset_sha256,
+            "points": self.points,
+            "dtype": self.dtype,
+        }
+        np.savez(
+            path,
+            meta=np.array(json.dumps(meta)),
+            positions=self.positions.astype(np.int64),
+            vectors=self.vectors,
+        )
+
+    @classmethod
+    def load(cls, path: pathlib.Path) -> "HiddenFile":
+        with np.load(path) as z:
+            meta = json.loads(str(z["meta"]))
+            if meta["schema_version"] != SCHEMA_VERSION:
+                raise ValueError(
+                    f"{path}: schema_version {meta['schema_version']}, this "
+                    f"harness reads {SCHEMA_VERSION}; recapture."
+                )
+            return cls(
+                backend=meta["backend"],
+                dataset_sha256=meta["dataset_sha256"],
+                points=meta["points"],
+                positions=z["positions"],
+                vectors=z["vectors"],
+                dtype=meta["dtype"],
+            )
