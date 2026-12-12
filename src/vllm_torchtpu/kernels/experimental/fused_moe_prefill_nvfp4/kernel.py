@@ -1103,13 +1103,14 @@ def build_expert_kernel_nvfp4(
                         out_chunk.reshape(rows, lb_w, _LANES).astype(BF16)
                     )
 
-            def routed_mid(rows, wslot, inter):
+            def routed_mid(rows, wslot, inter, act=None):
                 # Gate/up over ring slot `wslot` ([h, 2 * inter] FP4, block
                 # scales), through SiLU x up and, in W4A8, the per-row FP8
-                # requant of these `inter` columns.
+                # requant of these `inter` columns. `act`: the tile's LHS as
+                # built, for the chunk step that builds it.
                 if chunked:
-                    # Built once per tile before the chunk loop; reused by all n_steps chunks.
-                    act = lhs_vmem[pl.ds(0, rows)]
+                    if act is None:
+                        act = lhs_vmem[pl.ds(0, rows)]
                     act_scale = (
                         row_scale_vmem[pl.ds(0, rows)] if has_act_scale else None
                     )
@@ -1378,7 +1379,14 @@ def build_expert_kernel_nvfp4(
 
                     @pl.when(jnp.logical_and(live > below, live <= rows))
                     def _(rows=rows):
-                        if gate:
+                        if gate and isinstance(c, int) and c == 0:
+                            # The tile's LHS is built here, in step 0's basic
+                            # block, so its build overlaps chunk 0's matmuls;
+                            # the later steps read it back from lhs_vmem.
+                            act = build_lhs(rows)
+                            lhs_vmem[pl.ds(0, rows)] = act
+                            mid, mid_scale = routed_mid(rows, lax.rem(k, nb), ic, act)
+                        elif gate:
                             mid, mid_scale = routed_mid(rows, lax.rem(k, nb), ic)
                         if down:
                             chunk_down(
@@ -1406,7 +1414,8 @@ def build_expert_kernel_nvfp4(
 
                     @pl.when(jnp.logical_and(live > below, live <= rows))
                     def _(rows=rows):
-                        lhs_vmem[pl.ds(0, rows)] = build_lhs(rows)
+                        if not skew:
+                            lhs_vmem[pl.ds(0, rows)] = build_lhs(rows)
                         if has_act_scale:
                             row_scale_vmem[pl.ds(0, rows)] = _tile_row_scales(
                                 act_scale_vmem[aslot], start, rows
