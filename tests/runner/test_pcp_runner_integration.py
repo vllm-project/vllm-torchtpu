@@ -162,8 +162,8 @@ def test_prepare_inputs_routes_reordered_verify_per_chunk(bucket, chunk_size, hy
 @pytest.mark.parametrize("fast", [False, True])
 def test_request_distribution_views_are_cached_only_with_the_flag(monkeypatch, fast):
     """VLLM_TPU_FAST_TOKEN_SUBSTITUTION alone turns on the cache of the
-    combined RPA + GDN request-distribution upload, as on main: without it a
-    TPU engine uploads the two views again every step."""
+    combined RPA + GDN request-distribution upload: without it a TPU engine
+    uploads the two views again every step."""
     scheduled = [1, 1]
     runner = _make_runner(
         num_computed_tokens=[8, 8],

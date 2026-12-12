@@ -2689,10 +2689,19 @@ class TestMambaSlotReadOffsets:
         next_tokens = torch.tensor(
             [[10, 11, 12], [20, INVALID_TOKEN_ID, INVALID_TOKEN_ID]]
         )
-        runner._update_mamba_slot_read_offsets([state_indices], next_tokens)
+        offsets = runner._update_mamba_slot_read_offsets([state_indices], next_tokens)
         assert int(runner.mamba_slot_read_offsets[1]) == 2
         assert int(runner.mamba_slot_read_offsets[4]) == 0
         assert int(runner.mamba_slot_read_offsets[0]) == 0
+        # The pad gives the two rows past next_tokens offset 0.
+        assert offsets.tolist() == [2, 0, 0, 0]
+
+        # Padded rows that name real slots: the pad writes 0 there too.
+        runner.mamba_slot_read_offsets[6:8] = 9
+        state_indices = torch.tensor([1, 4, 6, 7], dtype=torch.int32)
+        offsets = runner._update_mamba_slot_read_offsets([state_indices], next_tokens)
+        assert offsets.tolist() == [2, 0, 0, 0]
+        assert runner.mamba_slot_read_offsets[[1, 4, 6, 7]].tolist() == [2, 0, 0, 0]
 
 
 class TestReadOffsetsClearedOnReallocation:
@@ -3564,16 +3573,18 @@ class TestInputStagingFence:
 
         runner = _dummy_run_stand_in(monkeypatch, forward_model)
 
+        held = []
         for dp_lockstep in (False, True, False):
             TPUModelRunner._dummy_run(
                 runner, num_tokens=16, num_reqs=4, num_blocks=4, dp_lockstep=dp_lockstep
             )
-            # At most this run's staged table is still held, by its own fence.
-            # A run whose staged table equals the previous upload reuses that
-            # device tensor and stages nothing, so buffers never accumulate.
             assert runner._unfenced_h2d_sources == []
-            assert len(runner._fenced_h2d_sources) <= 1
+            held.append(len(runner._fenced_h2d_sources))
             assert runner._input_staging_fence is _FakeTpuEvent.instances[-1]
+        # The first run stages its table, held by its own fence until the next
+        # run's wait. The later runs' tables equal it, so they reuse its upload
+        # and stage nothing: buffers never accumulate.
+        assert held == [1, 0, 0]
         assert len(_FakeTpuEvent.instances) == 3
         assert all(fence.synchronized == 1 for fence in _FakeTpuEvent.instances[:-1])
 
