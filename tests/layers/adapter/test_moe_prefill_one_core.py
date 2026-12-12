@@ -1301,3 +1301,21 @@ def test_shared_gate_up_stays_off_without_its_flag(kernel, captured_jax_op, v7x_
     runner = _shared_runner(qm, layer)
     assert "is off" in mod._take_shared_expert(runner)
     assert getattr(qm, mod._OP_SHARED_GATE_UP_ATTR, None) is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        mod._op_body_shared,
+        mod._op_body_shared_prequant,
+        mod._op_body_shared_gate_up,
+    ],
+)
+def test_op_bodies_name_every_argument(body):
+    """pallas.jax_op takes named jax.Array / POD parameters only: no *args or
+    **kwargs (it refuses the op at load otherwise)."""
+    import inspect
+
+    kinds = {p.kind for p in inspect.signature(body).parameters.values()}
+    assert inspect.Parameter.VAR_KEYWORD not in kinds
+    assert inspect.Parameter.VAR_POSITIONAL not in kinds
