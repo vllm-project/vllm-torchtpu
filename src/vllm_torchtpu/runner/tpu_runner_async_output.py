@@ -476,6 +476,12 @@ def compiled_extract_draft_token_ids(
     return fn(input_ids, logits_indices, target_logits_indices)
 
 
+# Earlier names of the two helpers above. Later PRs in this stack still import
+# them; remove these once those PRs use the names above.
+_compiled_subtract_num_rejected_tokens = compiled_subtract_num_rejected_tokens
+_compiled_extract_draft_token_ids = compiled_extract_draft_token_ids
+
+
 def compute_num_rejected(
     next_tokens: torch.Tensor, num_draft: torch.Tensor
 ) -> torch.Tensor:
