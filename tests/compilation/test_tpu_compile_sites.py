@@ -404,6 +404,7 @@ DISPATCHED_DIRECTLY = [
     ("runner.tpu_runner", "_rollback_offsets_migrate_compiled"),
     ("runner.tpu_runner", "_clear_read_offsets_compiled"),
     ("runner.tpu_runner", "_update_read_offsets_verify_compiled"),
+    ("runner.tpu_runner", "_stack_mamba_groups_tuple_compiled"),
     ("runner.tpu_runner", "_substitute_and_extract_draft_token_ids"),
     ("runner.tpu_runner", "_fused_greedy_verify_from_logits"),
     ("runner.tpu_runner", "_fused_greedy_verify_from_top_tokens"),

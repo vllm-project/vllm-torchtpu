@@ -5539,3 +5539,26 @@ def test_park_async_spec_source_has_one_length(chunk_reqs):
     assert parked.shape == (bound,) and parked._base is None
     assert torch.equal(parked, full)
     assert parked_rejected.shape == (rows,)
+
+
+def test_the_earlier_stack_signature_calls_the_tuple_program(monkeypatch):
+    """Later PRs still call `_stack_mamba_groups_compiled` with the groups as
+    separate arguments; it hands them to the tuple program as one tuple."""
+    import vllm_torchtpu.runner.tpu_runner as tr_mod
+
+    calls = []
+
+    def tuple_program(groups):
+        calls.append(groups)
+        return tr_mod._stack_mamba_groups_impl(groups)
+
+    monkeypatch.setattr(tr_mod, "_stack_mamba_groups_tuple_compiled", tuple_program)
+    g0 = torch.tensor([5, 6, 7], dtype=torch.int32)
+    g1 = torch.tensor([1, 2, 3], dtype=torch.int32)
+    out = tr_mod._stack_mamba_groups_compiled(g0, g1)
+    assert len(calls) == 1
+    assert isinstance(calls[0], tuple)
+    assert len(calls[0]) == 2
+    assert calls[0][0] is g0 and calls[0][1] is g1
+    assert torch.equal(out, tr_mod._stack_mamba_groups_impl((g0, g1)))
+    assert torch.equal(out, torch.stack([g0, g1], dim=0))
