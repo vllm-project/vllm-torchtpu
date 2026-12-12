@@ -275,6 +275,8 @@ def test_report_packs_every_run_and_mode(tmp_path):
     assert math.isnan(lp[0])
     worst = header["runs"][1]["modes"]["prefill"]["worst"]
     assert worst[0]["lp_s"] - worst[0]["lp_t"] == pytest.approx(0.05, rel=1e-3)
+    worst_output = header["runs"][1]["modes"]["prefill"]["worst_output"]
+    assert worst_output and all(dataset.loss_mask[w["flat"]] for w in worst_output)
 
 
 def test_report_main_writes_html(tmp_path):
