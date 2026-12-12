@@ -44,7 +44,6 @@ from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     MASKED_LOGIT_VALUE,
     apply_top_k_top_p,
-    topp_mask,
 )
 
 SAMPLING_EPS = 1e-5
@@ -79,18 +78,59 @@ def _topk_mask_cutoff(
     return torch.where(logits >= cutoff, logits, replace_tensor)
 
 
+def _topp_mask_pairwise(
+    logits: torch.Tensor,
+    p: torch.Tensor,
+    replace_val: float = MASKED_LOGIT_VALUE,
+) -> torch.Tensor:
+    """``top_k_top_p.topp_mask`` of a short row in one pass instead of a
+    33-step float32 bisection (33 dependent reductions).
+
+    The bisection's predicate at any threshold equals its predicate at the
+    smallest probability of the row at or above it (same masked row, same
+    sum), so its threshold is the largest probability whose mass at or above
+    it is not below ``p``. At its ends: a ``p`` above every mass ends on -inf
+    (keeps the row), and ``p <= 0`` (or NaN) passes the empty mass above every
+    probability (FLT_MAX: keeps nothing; inf here, as probabilities are
+    finite). Every mass is the predicate's masked sum.
+    """
+    p = p.squeeze(-1).unsqueeze(-1)
+    probs = torch.softmax(logits, dim=-1)
+    zero = torch.zeros_like(probs)
+    mass = torch.sum(
+        torch.where(
+            probs.unsqueeze(-2) >= probs.unsqueeze(-1),
+            probs.unsqueeze(-2),
+            zero.unsqueeze(-2),
+        ),
+        dim=-1,
+    )
+    ok = ~(mass < p)
+    threshold = torch.where(ok, probs, torch.full_like(probs, float("-inf"))).amax(
+        dim=-1, keepdim=True
+    )
+    threshold = torch.where(
+        ~(torch.zeros_like(p) < p), torch.full_like(threshold, float("inf")), threshold
+    )
+    return torch.where(
+        probs >= threshold, logits, torch.full_like(logits, replace_val)
+    )
+
+
 def _apply_top_k_top_p_cutoff(
     logits: torch.Tensor,
     top_k: torch.Tensor,
     top_p: torch.Tensor,
 ) -> torch.Tensor:
-    """``apply_top_k_top_p`` with ``_topk_mask_cutoff`` replacing ``topk_mask``."""
+    """``apply_top_k_top_p`` with the one-pass ``_topk_mask_cutoff`` and
+    ``_topp_mask_pairwise`` replacing the bisections of ``topk_mask`` and
+    ``topp_mask`` (for the short candidate rows of VPS verify)."""
     should_apply_topk = (top_k > 0).expand(-1, logits.shape[-1])
     topk_masked = _topk_mask_cutoff(logits, top_k, MASKED_LOGIT_VALUE)
     masked_logits = torch.where(should_apply_topk, topk_masked, logits)
 
     should_apply_topp = (top_p < 1.0).expand(-1, masked_logits.shape[-1])
-    topp_masked = topp_mask(masked_logits, top_p, MASKED_LOGIT_VALUE)
+    topp_masked = _topp_mask_pairwise(masked_logits, top_p, MASKED_LOGIT_VALUE)
     return torch.where(should_apply_topp, topp_masked, masked_logits)
 
 

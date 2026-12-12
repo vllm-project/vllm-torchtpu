@@ -2128,8 +2128,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Compute VPS uniform draws in-graph from a device int32 counter instead of
     # eager torch.rand programs.
     "VLLM_TPU_VPS_INGRAPH_RNG": env_bool("VLLM_TPU_VPS_INGRAPH_RNG", default=False),
-    # Replace the 32-step float32 bisection in VPS candidate top-k masking with
-    # a single descending top-k cutoff (bitwise identical).
+    # Replace the float32 bisections in VPS candidate masking with one-pass
+    # searches: a descending top-k cutoff for top-k, one pairwise masked-sum
+    # pass for top-p (bitwise identical).
     "VLLM_TPU_VPS_TOPK_CUTOFF": env_bool("VLLM_TPU_VPS_TOPK_CUTOFF", default=False),
     # Use tie-free int32 key top-k in VPS local candidate preselection for bf16
     # logits (exact match to stable descending sort).

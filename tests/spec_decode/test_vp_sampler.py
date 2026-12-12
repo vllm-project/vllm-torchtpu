@@ -173,6 +173,22 @@ class TestLocalCandidatesAndTopkCutoff:
         mask = ~ref.isnan()
         assert torch.equal(got[mask], ref[mask])
 
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_topp_mask_pairwise_bitwise_matches_topp_mask(self, dtype):
+        torch.manual_seed(4)
+        logits = torch.randn((8, 32), dtype=dtype)
+        logits[1] = torch.round(logits[1] * 2) / 2
+        logits[2, :] = logits[2, 0]
+        logits[3, 5:] = top_k_top_p.MASKED_LOGIT_VALUE
+        # p above every mass keeps the row; p <= 0 keeps nothing.
+        p = torch.tensor(
+            [[0.9], [0.5], [0.3], [0.95], [0.9999999], [0.0], [0.05], [0.7]],
+            dtype=torch.float32,
+        )
+        ref = top_k_top_p.topp_mask(logits, p)
+        got = vp_sampler._topp_mask_pairwise(logits, p)
+        assert torch.equal(got, ref)
+
     def test_apply_top_k_top_p_cutoff_matches_apply_top_k_top_p(self):
         torch.manual_seed(3)
         logits = torch.randn((6, 16), dtype=torch.float32)
