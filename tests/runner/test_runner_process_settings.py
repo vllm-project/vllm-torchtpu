@@ -11,9 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The process-wide ``tpu_runner`` settings (``runner.host_trims``):
-``switch_interval_us`` and ``gc_gen0_threshold``, their strict parsing and
-their bounds. CPU only.
+"""The process-wide ``tpu_runner`` settings
+(``runner_options.apply_process_settings``): ``switch_interval_us`` and
+``gc_gen0_threshold``, their strict parsing and their bounds. CPU only.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ import types
 
 import pytest
 
-from vllm_torchtpu.runner import host_trims, runner_options
+from vllm_torchtpu.runner import runner_options
 
 
 def _config(runner=None):
@@ -44,7 +44,7 @@ def restore_process_settings():
 
 def test_process_settings_default_to_pythons(restore_process_settings):
     interval, threshold = sys.getswitchinterval(), gc.get_threshold()
-    host_trims.apply_process_settings(_config())
+    runner_options.apply_process_settings(_config())
     assert sys.getswitchinterval() == interval
     assert gc.get_threshold() == threshold
 
@@ -53,7 +53,7 @@ def test_process_settings_come_from_the_tpu_runner_section(
     restore_process_settings,
 ):
     gen1, gen2 = gc.get_threshold()[1:]
-    host_trims.apply_process_settings(
+    runner_options.apply_process_settings(
         _config(runner={"switch_interval_us": 200, "gc_gen0_threshold": 12345})
     )
     assert abs(sys.getswitchinterval() - 200e-6) < 1e-9
@@ -61,17 +61,14 @@ def test_process_settings_come_from_the_tpu_runner_section(
     assert gc.get_threshold() == (12345, gen1, gen2)
 
 
-def test_after_warm_up_applies_the_process_settings(restore_process_settings):
-    host_trims.after_warm_up(_config(runner={"gc_gen0_threshold": 23456}))
-    assert gc.get_threshold()[0] == 23456
-
-
 def test_the_largest_gc_threshold_is_the_one_python_takes(restore_process_settings):
     # The startup check's bound is gc.set_threshold's own: the largest value
     # it allows applies, and one more raises in gc and changes nothing.
     largest = runner_options.GC_THRESHOLD_MAX
     gen1, gen2 = gc.get_threshold()[1:]
-    host_trims.apply_process_settings(_config(runner={"gc_gen0_threshold": largest}))
+    runner_options.apply_process_settings(
+        _config(runner={"gc_gen0_threshold": largest})
+    )
     assert gc.get_threshold() == (largest, gen1, gen2)
     with pytest.raises(OverflowError):
         gc.set_threshold(largest + 1, gen1, gen2)
@@ -88,7 +85,9 @@ def test_the_largest_switch_interval_is_the_one_python_takes(
     # wait end at once (a zero interval). The largest value is stored below
     # 2**63, and one more microsecond is stored as 2**63.
     largest = runner_options.SWITCH_INTERVAL_US_MAX
-    host_trims.apply_process_settings(_config(runner={"switch_interval_us": largest}))
+    runner_options.apply_process_settings(
+        _config(runner={"switch_interval_us": largest})
+    )
     for us, below in ((largest, True), (largest + 1, False)):
         sys.setswitchinterval(us / 1e6)
         stored = int(1e6 * (us / 1e6))

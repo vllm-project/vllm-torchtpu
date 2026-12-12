@@ -54,7 +54,7 @@ from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.runner import host_trims
+from vllm_torchtpu.runner import runner_options
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.worker import worker_options
@@ -937,7 +937,7 @@ class TPUWorker(WorkerBase):
         maybe_attach_gc_debug_callback()
         # After the warmed heap is frozen: the tpu_runner process settings
         # (the GIL switch interval and the gen-0 GC threshold).
-        host_trims.after_warm_up(self.vllm_config)
+        runner_options.apply_process_settings(self.vllm_config)
         _release_free_host_heap()
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 

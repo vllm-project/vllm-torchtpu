@@ -19,12 +19,20 @@ The options only steer the host (telemetry and process-wide interpreter
 settings) and never change a compiled program, so the section stays out of
 the compile-cache key
 (``HASH_IGNORED_ADDITIONAL_CONFIG_KEYS``). Parse once at init with :func:`get`.
+Each worker applies the process-wide settings once, after warm-up, with
+:func:`apply_process_settings`.
 """
 
+import gc
+import os
+import sys
 from dataclasses import dataclass
 from typing import Any
 
 from vllm_torchtpu import config_section
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 SECTION = "tpu_runner"
 
@@ -58,10 +66,10 @@ class RunnerOptions:
     """Python's generation-0 garbage-collection threshold
     (``gc.set_threshold``), set in each worker after warm-up, right after
     vLLM's ``freeze_gc_heap()`` has frozen the warmed heap, so the cyclic GC
-    runs rarely in the decode loop (``runner.host_trims``). 0 keeps Python's
-    default; at most :data:`GC_THRESHOLD_MAX`. A trade-off for small-batch
-    decode, off by default: it applies to every thread of the process, and
-    objects created after warm-up are collected less often."""
+    runs rarely in the decode loop (:func:`apply_process_settings`). 0 keeps
+    Python's default; at most :data:`GC_THRESHOLD_MAX`. A trade-off for
+    small-batch decode, off by default: it applies to every thread of the
+    process, and objects created after warm-up are collected less often."""
 
     switch_interval_us: int = 0
     """Python's thread switch interval (``sys.setswitchinterval``) in
@@ -107,3 +115,30 @@ def parse(raw: Any) -> RunnerOptions:
 def get(vllm_config: Any) -> RunnerOptions:
     """The engine's runner options."""
     return config_section.get(RunnerOptions, SECTION, vllm_config)
+
+
+def apply_process_settings(vllm_config: Any) -> None:
+    """Apply the process-wide settings, ``switch_interval_us`` and
+    ``gc_gen0_threshold``, to this process, and nothing else; each stays at
+    Python's own value when 0.
+
+    The worker calls this once warm-up is done, right after vLLM's
+    ``freeze_gc_heap()`` (``TPUWorker.compile_or_warm_up_model``), so the
+    settings apply in the worker's process only: when the workers run in
+    their own processes (TP > 1), the engine-core process keeps Python's
+    defaults.
+    """
+    options = get(vllm_config)
+    if options.switch_interval_us > 0:
+        sys.setswitchinterval(options.switch_interval_us / 1e6)
+    if options.gc_gen0_threshold > 0:
+        _, gen1, gen2 = gc.get_threshold()
+        gc.set_threshold(options.gc_gen0_threshold, gen1, gen2)
+    if options.switch_interval_us > 0 or options.gc_gen0_threshold > 0:
+        logger.info(
+            "tpu_runner process settings: switch_interval_us=%d "
+            "gc_gen0_threshold=%d (pid %d)",
+            options.switch_interval_us,
+            options.gc_gen0_threshold,
+            os.getpid(),
+        )
