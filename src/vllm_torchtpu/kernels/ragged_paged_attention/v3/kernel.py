@@ -520,6 +520,15 @@ def _ragged_paged_attention_kernel_loop(
 
         if sliding_window is not None:
             mask = mask_and(mask, q_span < k_span + sliding_window)
+            # Zero V rows strictly before the tile's earliest query window
+            # (q_min = processed_q_len_int <= q_i for all queries in the tile).
+            # Evicted or null-mapped pre-window pages can hold FP8 NaN bytes,
+            # which otherwise propagate through 0.0 * NaN in step2_pv.
+            # Subtract sliding_window from processed_q_len_int rather than
+            # adding to v_span to avoid signed int16 overflow when
+            # max_kv_len <= 32767.
+            if sliding_window < max_kv_len:
+                v = jnp.where(processed_q_len_int - sliding_window < v_span, v, 0.0)
 
         if mask is not None:
             s = jnp.where(mask, s, cast(float, mask_value))
