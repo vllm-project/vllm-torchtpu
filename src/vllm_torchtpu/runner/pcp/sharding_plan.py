@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import bisect
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -29,7 +30,6 @@ from vllm_torchtpu.distributed.pcp import all_reduce_sum
 from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
     SequenceLayoutDescriptor,
-    SequenceLayoutPlan,
 )
 from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
 
@@ -71,6 +71,109 @@ def round_up_to_bucket(paddings: list[int] | tuple[int, ...], value: int) -> int
     return int(paddings[index])
 
 
+@dataclass(frozen=True)
+class PcpDraftLayout:
+    """Immutable per-chunk draft token localization and reduction snapshot."""
+
+    local_to_request_major: np.ndarray
+    padded_request_to_packed: np.ndarray
+    local_start: int
+    local_end: int
+
+    @classmethod
+    def from_mappings(
+        cls,
+        *,
+        local_to_request_major: np.ndarray,
+        request_to_packed: np.ndarray,
+        local_start: int,
+        local_end: int,
+        global_padded_num_tokens: int,
+    ) -> PcpDraftLayout:
+        """Build an immutable chunk draft layout with bucketed gather mapping."""
+        num_tokens = request_to_packed.size
+        assert num_tokens <= global_padded_num_tokens, (
+            "Request-major mapping exceeds the PCP global token capacity: "
+            f"{num_tokens=} {global_padded_num_tokens=}"
+        )
+        padded_request_to_packed = np.full(
+            global_padded_num_tokens, -1, dtype=request_to_packed.dtype
+        )
+        padded_request_to_packed[:num_tokens] = request_to_packed
+        return cls(
+            local_to_request_major=local_to_request_major.copy(),
+            padded_request_to_packed=padded_request_to_packed,
+            local_start=int(local_start),
+            local_end=int(local_end),
+        )
+
+    def localize_token_tensor_and_gather_indices(
+        self,
+        request_major_token_tensor: torch.Tensor,
+        request_major_gather_indices: torch.Tensor,
+        *,
+        num_valid_gathers: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Localize request-major tokens and request-aligned gather indices."""
+        num_gathers = request_major_gather_indices.shape[0]
+        request_major_gather_indices = torch.nn.functional.pad(
+            request_major_gather_indices[:num_valid_gathers],
+            (0, num_gathers - num_valid_gathers),
+            value=-1,
+        )
+
+        source_indices = torch.tensor(
+            self.local_to_request_major,
+            dtype=torch.long,
+            device=request_major_token_tensor.device,
+        )
+        source_valid = source_indices.ge(0)
+        safe_source_indices = source_indices.clamp_min(0)
+        local_tokens = torch.index_select(
+            request_major_token_tensor, 0, safe_source_indices
+        )
+        source_mask_shape = (source_valid.shape[0],) + (1,) * (local_tokens.ndim - 1)
+        local_tokens = torch.where(
+            source_valid.reshape(source_mask_shape),
+            local_tokens,
+            torch.zeros_like(local_tokens),
+        )
+
+        request_to_packed_tensor = torch.tensor(
+            self.padded_request_to_packed,
+            dtype=torch.long,
+            device=request_major_gather_indices.device,
+        )
+        request_gathers = request_major_gather_indices.to(torch.long)
+        gather_valid = request_gathers.ge(0)
+        safe_request_gathers = request_gathers.clamp_min(0)
+        packed_gathers = torch.index_select(
+            request_to_packed_tensor, 0, safe_request_gathers.reshape(-1)
+        ).reshape(request_gathers.shape)
+        owner_mask = (
+            gather_valid
+            & packed_gathers.ge(self.local_start)
+            & packed_gathers.lt(self.local_end)
+        )
+        local_gathers = torch.where(
+            owner_mask,
+            packed_gathers - self.local_start,
+            torch.full_like(packed_gathers, -1),
+        )
+        return local_tokens, local_gathers.to(request_major_gather_indices.dtype)
+
+    def aggregate_request_aligned_tensor(
+        self,
+        local_tensor: torch.Tensor,
+        owner_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Zero non-owner rows and sum request-aligned rows across PCP ranks."""
+        masked = torch.where(
+            owner_mask.unsqueeze(-1), local_tensor, torch.zeros_like(local_tensor)
+        )
+        return all_reduce_sum(masked)
+
+
 class PcpShardingPlan(ABC):
     """How a step's tokens are sharded over PCP ranks and restored after.
 
@@ -95,7 +198,6 @@ class PcpShardingPlan(ABC):
         self._reset_step_state()
 
     def _reset_step_state(self) -> None:
-        self.sequence_layout_plan: SequenceLayoutPlan | None = None
         self._keepalive: list[torch.Tensor] = []
         # This rank's rows `token_slice` of the rank-major packed tokens.
         self.token_slice = slice(0, 0)
@@ -105,6 +207,8 @@ class PcpShardingPlan(ABC):
         self.local_padded_num_tokens = 0
         # Requests of the attention metadata.
         self.local_num_reqs = 0
+        # Request-major token index for each local padded row (-1 for padding).
+        self.local_to_request_major_token_indices: np.ndarray | None = None
         # This rank's local row of each request-major token, -1 if another
         # rank holds it (None: `token_slice` maps it).
         self.request_major_to_local: np.ndarray | None = None
@@ -128,14 +232,44 @@ class PcpShardingPlan(ABC):
     def configure_kv_cache(self, kv_cache_config: Any) -> None:
         del kv_cache_config
 
-    @abstractmethod
-    def padded_num_tokens(
+    def step_global_padded_num_tokens(
         self,
         *,
         runner: Any,
         scheduler_output: Any,
     ) -> int:
         """Return the step's global padded token count without staging."""
+        num_reqs = runner.input_batch.num_reqs
+        req_ids = runner.input_batch.req_ids[:num_reqs]
+        q_lens = np.array(
+            [
+                0
+                if req_id is None
+                else int(scheduler_output.num_scheduled_tokens[req_id])
+                for req_id in req_ids
+            ],
+            dtype=np.int32,
+        )
+        if q_lens.size == 0 or int(q_lens.sum()) <= 0:
+            return 0
+        local_padded = self.chunk_local_padded_num_tokens(
+            runner=runner,
+            scheduler_output=scheduler_output,
+            start_index=0,
+            num_scheduled_tokens_per_req=q_lens,
+        )
+        return local_padded * self.pcp_size
+
+    @abstractmethod
+    def chunk_local_padded_num_tokens(
+        self,
+        *,
+        runner: Any,
+        scheduler_output: Any,
+        start_index: int,
+        num_scheduled_tokens_per_req: Any,
+    ) -> int:
+        """Return `local_padded_num_tokens` for one chunk without staging."""
 
     @abstractmethod
     def prepare_real(
@@ -147,7 +281,6 @@ class PcpShardingPlan(ABC):
         num_reqs: int,
         num_scheduled_tokens_per_req: Any,
         total_num_scheduled_tokens: int,
-        use_max_model_len: bool,
         target_num_reqs: int,
         padded_num_reqs: int,
     ) -> None:
@@ -170,6 +303,9 @@ class PcpShardingPlan(ABC):
         target_num_blocks: int,
         split_block_tables: torch.Tensor | None = None,
     ) -> PcpMetadata | None: ...
+
+    def draft_layout(self) -> PcpDraftLayout | None:
+        return None
 
     def split_mask(self, q_lens: Any) -> np.ndarray:
         """Which requests are split over the PCP ranks: those scheduling more
@@ -205,17 +341,16 @@ class PcpShardingPlan(ABC):
     def local_index_for_request_major_token(
         self, request_major_index: int
     ) -> int | None:
-        if self.sequence_layout_plan is not None:
-            return self.sequence_layout_plan.local_index_for_request_major_token(
-                request_major_index
-            )
+        idx = int(request_major_index)
         if self.request_major_to_local is not None:
-            local = int(self.request_major_to_local[int(request_major_index)])
+            if not 0 <= idx < self.request_major_to_local.shape[0]:
+                return None
+            local = int(self.request_major_to_local[idx])
             return None if local < 0 else local
         start, stop = self.token_slice.start, self.token_slice.stop
-        if not start <= request_major_index < stop:
+        if not start <= idx < stop:
             return None
-        return request_major_index - start
+        return idx - start
 
     def _stage_logits_selection(
         self,

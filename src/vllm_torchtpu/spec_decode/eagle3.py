@@ -1382,11 +1382,12 @@ class Eagle3Proposer:
             hidden_carry, positions_carry, last_hidden_carry = self._draft_gather_rows(
                 hidden, positions, last_hidden, safe_gather_indices
             )
-            last_hidden_carry = (
-                chunk.sequence_layout_plan.aggregate_request_aligned_tensor(
-                    last_hidden_carry, owner_mask
+            if chunk.pcp_draft_layout is not None:
+                last_hidden_carry = (
+                    chunk.pcp_draft_layout.aggregate_request_aligned_tensor(
+                        last_hidden_carry, owner_mask
+                    )
                 )
-            )
             hidden_carry_per_chunk.append(hidden_carry)
             positions_carry_per_chunk.append(positions_carry)
             with set_model_tag("eagle_head"):
@@ -1764,13 +1765,14 @@ class Eagle3Proposer:
             else:
                 gather_indices = last_token_indices
 
-        draft_input_ids, gather_indices = (
-            chunk.sequence_layout_plan.localize_token_tensor_and_gather_indices(
-                draft_input_ids,
-                gather_indices,
-                num_valid_gathers=num_reqs,
+        if chunk.pcp_draft_layout is not None:
+            draft_input_ids, gather_indices = (
+                chunk.pcp_draft_layout.localize_token_tensor_and_gather_indices(
+                    draft_input_ids,
+                    gather_indices,
+                    num_valid_gathers=num_reqs,
+                )
             )
-        )
 
         return (draft_input_ids, chunk.position_ids, gather_indices, num_rejected_out)
 
@@ -2295,17 +2297,25 @@ class Eagle3Proposer:
 
     def _precompile_draft_seed(self) -> None:
         runner = self.runner
-        # input_ids length = first-pass token bucket; index length = p =
-        # pad(num_reqs), bounded by the loop bucket pad(max_num_reqs). Mirror the
-        # bucket selection in _precompile_compute_logits so every sync first-pass
-        # (T, p) shape-key is a startup cache hit.
+        # input_ids length = first-pass token bucket (global length under
+        # PcpManager, where _prepare_inputs pads request_major_input_ids to
+        # local_padded * pcp_size); index length = p = pad(num_reqs), bounded
+        # by the loop bucket pad(max_num_reqs). Mirror the bucket selection in
+        # _precompile_compute_logits so every sync first-pass (T, p) shape-key
+        # is a startup cache hit.
         max_loop_bucket = self._max_loop_bucket()
         idx_sizes = sorted(
             set(runner.num_reqs_paddings)
             | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
         )
+        pcp_manager = runner.pcp_manager
+        seed_token_paddings = (
+            [t * pcp_manager.sharding_plan.pcp_size for t in runner.num_tokens_paddings]
+            if pcp_manager is not None
+            else runner.num_tokens_paddings
+        )
         with runner._precompile_timed("drafter seed_input_ids"):
-            for T in runner.num_tokens_paddings:
+            for T in seed_token_paddings:
                 for p in idx_sizes:
                     if p > T:
                         continue
@@ -2399,6 +2409,15 @@ class Eagle3Proposer:
 
         actual_num_reqs = min(bucket, num_reqs)
         qsl_np = np.arange(num_reqs + 1, dtype=np.int32)
+        if runner.pcp_manager is not None:
+            sequence_layout_descriptor = runner.pcp_manager.sequence_layout_descriptor
+        else:
+            assert runner.sequence_layout_planner is not None
+            sequence_layout_descriptor = runner.sequence_layout_planner.prepare_dummy(
+                num_tokens=bucket,
+                num_reqs=num_reqs,
+                kv_cache_initialized=runner.kv_cache_config is not None,
+            ).descriptor
         attn_ctx = AttentionMetadataBuilderContext(
             num_reqs=num_reqs,
             start_index=0,
@@ -2415,6 +2434,7 @@ class Eagle3Proposer:
             # slicing the real block table, which on an idle rank is shorter
             # than num_reqs and would fail to broadcast.
             position_ids_override=token_positions,
+            sequence_layout_descriptor=sequence_layout_descriptor,
         )
         chunk = DraftChunkInputs(
             input_ids=input_ids,

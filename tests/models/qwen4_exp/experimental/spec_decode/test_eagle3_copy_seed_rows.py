@@ -14,6 +14,7 @@
 """Fused async draft seed extras (draft rows, padded rejected counts) and the
 loop-width bootstrap scatter on the model-owned EAGLE/MTP proposer."""
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -22,9 +23,6 @@ import torch
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
     make_proposer,
-)
-from vllm_torchtpu.layers.core.sequence_layout import (
-    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
     _async_draft_seed_impl,
@@ -104,9 +102,55 @@ def test_seed_extras_rows_follows_draft_rows_and_layout(
     proposer = make_proposer(draft_tp=1, method="eagle3")
     proposer._draft_rows = draft_rows
     proposer.runner.num_reqs_max_model_len = 6
-    descriptor = DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR if default_layout else object()
     chunk = SimpleNamespace(
         attn_ctx=SimpleNamespace(use_max_model_len=True),
-        sequence_layout_plan=SimpleNamespace(descriptor=descriptor),
+        pcp_draft_layout=None if default_layout else object(),
     )
     assert proposer._seed_extras_rows(chunk) == expected
+
+
+@pytest.mark.parametrize(
+    "pcp_size,expected",
+    [
+        (
+            None,
+            [(16, 8), (16, 16), (32, 8), (32, 16), (32, 32)],
+        ),
+        (
+            2,
+            [(32, 8), (32, 16), (32, 32), (64, 8), (64, 16), (64, 32)],
+        ),
+    ],
+)
+def test_precompile_draft_seed_uses_global_buckets_under_pcp_manager(
+    pcp_size: int | None, expected: list[tuple[int, int]], monkeypatch
+):
+    monkeypatch.setattr(
+        "vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3.synchronize_tensors",
+        lambda *_args: None,
+    )
+
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        num_tokens_paddings=[16, 32],
+        num_reqs_paddings=[8, 16, 32],
+        max_num_reqs=32,
+        pcp_manager=(
+            SimpleNamespace(sharding_plan=SimpleNamespace(pcp_size=pcp_size))
+            if pcp_size is not None
+            else None
+        ),
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+    )
+    seen: list[tuple[int, int]] = []
+
+    def record_seed(ids, lti, nti):
+        assert lti.shape == nti.shape
+        seen.append((int(ids.shape[0]), int(lti.shape[0])))
+        return ids
+
+    proposer._draft_seed_input_ids = record_seed
+    proposer._precompile_draft_seed()
+
+    assert seen == expected

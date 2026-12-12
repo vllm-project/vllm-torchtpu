@@ -11,11 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for `InterleavedPcpShardingPlan` and `PcpManager` validation."""
+"""Unit tests for `InterleavedPcpShardingPlan` and unified `PcpManager`."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -24,21 +25,32 @@ from tests.runner.runner_input_test_utils import (
     _scheduler_output,
 )
 from vllm_torchtpu import envs
-from vllm_torchtpu.layers.core.pcp_sequence_layout import (
+from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
+    build_pcp_logits_indices,
+    build_pcp_rank_major_token_order,
+    pcp_local_token_counts,
+)
+from vllm_torchtpu.layers.core.sequence_layout import (
+    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
     PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
-    ensure_host_token_buffer_capacity,
 )
 from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
 from vllm_torchtpu.platforms.pcp_validation import (
     PcpStaticSupportValidator,
     interleaved_max_local_tokens,
 )
-from vllm_torchtpu.runner.pcp import PcpManager, validate_pcp_manager_layers
+from vllm_torchtpu.runner.pcp import (
+    PcpManager,
+    validate_pcp_manager_layers,
+)
+from vllm_torchtpu.runner.pcp import manager as manager_mod
 from vllm_torchtpu.runner.pcp.head_tail_sharding_plan import HeadTailPcpShardingPlan
 from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
     InterleavedPcpShardingPlan,
 )
+from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout, round_up_to_bucket
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
 
 
 def _vllm_config(*, pcp_size=4, dcp_size=1, tp_size=2, interleave_size=4, **overrides):
@@ -88,7 +100,6 @@ def _attach_interleaved_manager(
 ):
     runner.parallel_config.prefill_context_parallel_size = pcp_size
     runner.parallel_config.cp_kv_cache_interleave_size = interleave_size
-    runner.sequence_layout_planner = None
     budget = (
         max(runner.num_tokens_paddings) * pcp_size
         if max_num_batched_tokens is None
@@ -102,17 +113,25 @@ def _attach_interleaved_manager(
             max_num_batched_tokens=budget,
         )
     )
-    ensure_host_token_buffer_capacity(
-        runner,
-        max(runner.max_num_tokens, budget, max(runner.num_tokens_paddings) * pcp_size),
+    host_tokens = max(
+        runner.max_num_tokens, budget, max(runner.num_tokens_paddings) * pcp_size
     )
+    if runner.input_ids_cpu.shape[0] < host_tokens:
+        runner.input_ids_cpu = torch.zeros(host_tokens, dtype=torch.int32)
+        runner.positions_cpu = torch.zeros(host_tokens, dtype=torch.int32)
+        runner.positions_np = runner.positions_cpu.numpy()
+        runner.arange_np = np.arange(host_tokens, dtype=np.int64)
+        if runner.uses_mrope:
+            runner.mrope_positions = runner._make_buffer(
+                3, host_tokens + 1, dtype=torch.int32
+            )
 
 
 @pytest.mark.parametrize(
     ("cfg_kw", "kv_layout", "expected_err", "match"),
     [
-        ({"pcp_size": 1}, "NHD", NotImplementedError, "> 1"),
-        ({"dcp_size": 2}, "NHD", NotImplementedError, "decode_context"),
+        ({"dcp_size": 2}, "NHD", NotImplementedError, "DCP"),
+        ({"interleave_size": 0}, "NHD", ValueError, "interleave_size > 0"),
         ({"interleave_size": 3}, "NHD", ValueError, "must divide 512"),
         ({"interleave_size": 4}, "HND", ValueError, "multiple of 128"),
         (
@@ -142,15 +161,24 @@ def _attach_interleaved_manager(
         (
             {
                 "speculative_config": SimpleNamespace(
-                    method="mtp", num_speculative_tokens=1
+                    method="eagle", num_speculative_tokens=1
                 )
             },
             "NHD",
             NotImplementedError,
-            "speculative",
+            "method=mtp",
+        ),
+        (
+            {
+                "speculative_config": SimpleNamespace(
+                    method="mtp", num_speculative_tokens=2
+                )
+            },
+            "NHD",
+            NotImplementedError,
+            "num_speculative_tokens=1",
         ),
         ({"runner_type": "pooling"}, "NHD", NotImplementedError, "pooling"),
-        ({"kv_transfer_config": object()}, "NHD", NotImplementedError, "KV connectors"),
         (
             {"use_mla": True, "hf_text_config": SimpleNamespace()},
             "NHD",
@@ -183,6 +211,60 @@ def _attach_interleaved_manager(
             NotImplementedError,
             "multimodal",
         ),
+        (
+            {
+                "pcp_size": 2,
+                "dcp_size": 8,
+                "tp_size": 4,
+                "use_mla": True,
+                "hf_text_config": SimpleNamespace(index_topk=2048),
+                "kv_transfer_config": object(),
+            },
+            "NHD",
+            NotImplementedError,
+            "KV",
+        ),
+        (
+            {
+                "pcp_size": 2,
+                "dcp_size": 8,
+                "tp_size": 4,
+                "use_mla": True,
+                "hf_text_config": SimpleNamespace(index_topk=2048),
+                "pipeline_parallel_size": 2,
+            },
+            "NHD",
+            NotImplementedError,
+            "pipeline",
+        ),
+        (
+            {
+                "pcp_size": 2,
+                "dcp_size": 8,
+                "tp_size": 4,
+                "use_mla": True,
+                "hf_text_config": SimpleNamespace(index_topk=2048),
+                "data_parallel_size": 2,
+            },
+            "NHD",
+            NotImplementedError,
+            "data parallelism",
+        ),
+        (
+            {
+                "pcp_size": 2,
+                "dcp_size": 8,
+                "tp_size": 4,
+                "use_mla": True,
+                "hf_text_config": SimpleNamespace(index_topk=2048),
+                "speculative_config": SimpleNamespace(
+                    method="mtp", num_speculative_tokens=1
+                ),
+            },
+            "NHD",
+            NotImplementedError,
+            "speculative",
+        ),
     ],
 )
 def test_pcp_manager_static_validation_rejects_invalid_configs(
@@ -195,13 +277,29 @@ def test_pcp_manager_static_validation_rejects_invalid_configs(
         )
 
 
-def test_pcp_manager_accepts_language_model_only_and_selects_plans(monkeypatch):
+def test_pcp_manager_accepts_interleaved_features_and_selects_plans(monkeypatch):
+    monkeypatch.setattr(envs, "USE_TPU_PCP_MANAGER", False)
+    disabled = PcpStaticSupportValidator.validate_platform_config(
+        _vllm_config(pcp_size=1), kv_cache_layout="NHD"
+    )
+    assert disabled.enabled is False
     monkeypatch.setattr(envs, "USE_TPU_PCP_MANAGER", True)
+    with pytest.raises(NotImplementedError, match="> 1"):
+        PcpManager.from_vllm_config(_vllm_config(pcp_size=1))
+
+    kv_transfer_cfg = SimpleNamespace(
+        kv_role="kv_producer",
+        is_kv_producer=True,
+    )
     cfg = _vllm_config(
         architecture="Qwen3_5MoeForConditionalGeneration",
         interleave_size=16,
         is_multimodal_model=True,
         multimodal_config=SimpleNamespace(language_model_only=True),
+        pipeline_parallel_size=2,
+        data_parallel_size=2,
+        speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=1),
+        kv_transfer_config=kv_transfer_cfg,
     )
     PcpStaticSupportValidator.validate_platform_config(None, kv_cache_layout="NHD")
     PcpStaticSupportValidator.validate_platform_config(
@@ -214,6 +312,7 @@ def test_pcp_manager_accepts_language_model_only_and_selects_plans(monkeypatch):
     assert mgr.uses_pcp_metadata is False
     assert mgr.sequence_layout_descriptor == PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
     assert mgr.requires_backend_preinit is True
+    assert mgr.backend_preinit_world_size == 4
 
     # Tighter max_num_scheduled_tokens caps InterleavedPcpShardingPlan's budget.
     tight_cfg = _vllm_config(
@@ -237,6 +336,18 @@ def test_pcp_manager_accepts_language_model_only_and_selects_plans(monkeypatch):
     assert ht_mgr.plan_name is PcpShardingPlanName.HEADTAIL
     assert isinstance(ht_mgr.sharding_plan, HeadTailPcpShardingPlan)
     assert ht_mgr.uses_pcp_metadata is True
+    assert ht_mgr.sequence_layout_descriptor == DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
+    assert ht_mgr.draft_layout() is None
+    ht_runner = SimpleNamespace(num_tokens_paddings=[16, 32])
+    assert (
+        ht_mgr.chunk_local_padded_num_tokens(
+            runner=ht_runner,
+            scheduler_output=None,
+            start_index=0,
+            num_scheduled_tokens_per_req=[1, 1],
+        )
+        == 16
+    )
 
 
 def test_validate_pcp_manager_layers_interleaved():
@@ -281,6 +392,10 @@ def test_interleaved_max_local_tokens_and_host_buffer_assert():
         pcp_size=4,
         block_size=16,
     )
+    undersized.input_ids_cpu = torch.zeros(8, dtype=torch.int32)
+    undersized.positions_cpu = torch.zeros(8, dtype=torch.int32)
+    undersized.positions_np = undersized.positions_cpu.numpy()
+    undersized.arange_np = np.arange(8, dtype=np.int64)
     with pytest.raises(RuntimeError, match="Host token staging buffers"):
         mgr.reserve_host_token_capacity(undersized, 64)
 
@@ -293,41 +408,59 @@ def test_interleaved_max_local_tokens_and_host_buffer_assert():
         pcp_size=4,
         block_size=16,
     )
-    padded_short.sequence_layout_planner = None
+    padded_short.input_ids_cpu = torch.zeros(512, dtype=torch.int32)
+    padded_short.positions_cpu = torch.zeros(512, dtype=torch.int32)
+    padded_short.positions_np = padded_short.positions_cpu.numpy()
+    padded_short.arange_np = np.arange(512, dtype=np.int64)
     padded_short.pcp_manager = mgr
     with pytest.raises(RuntimeError, match="Host token staging buffers"):
         TPUModelRunner._prepare_inputs(padded_short, _scheduler_output([8]), 0, 1)
 
 
 @pytest.mark.parametrize(
-    ("computed", "prompts", "scheduled", "interleave", "uses_mrope"),
+    ("pcp_size", "computed", "prompts", "scheduled", "interleave", "uses_mrope"),
     [
-        ([0], [37], [37], 4, False),
-        ([20, 31, 44, 15, 28, 39], [16] * 6, [1] * 6, 4, False),
-        ([40, 8], [32, 48], [1, 23], 4, True),
-        ([0, 12], [260, 300], [260, 270], 128, False),
+        (4, [0], [37], [37], 4, False),
+        (4, [20, 31, 44, 15, 28, 39], [16] * 6, [1] * 6, 4, False),
+        (4, [40, 8], [32, 48], [1, 23], 4, True),
+        (4, [0, 12], [260, 300], [260, 270], 128, False),
+        (2, [16], [32], [16], 16, False),
+        (4, [0, 0], [1024, 512], [1024, 512], 16, False),
+        (8, [0] * 32, [256] * 32, [256] * 32, 256, False),
     ],
 )
-def test_interleaved_plan_matches_legacy_sequence_layout(
-    computed, prompts, scheduled, interleave, uses_mrope
+def test_interleaved_plan_packs_tokens_positions_and_logits_across_ranks(
+    pcp_size, computed, prompts, scheduled, interleave, uses_mrope
 ):
-    pcp_size = 4
     block_size = max(16, interleave)
-    paddings = [512, 1024]
+    paddings = [16, 32, 256, 512, 1024]
     total_tokens = sum(scheduled)
-    for rank in range(pcp_size):
-        ref = _make_runner(
-            num_computed_tokens=computed,
-            prompt_tokens=prompts,
-            scheduled_tokens=scheduled,
-            token_paddings=paddings,
-            uses_mrope=uses_mrope,
-            pcp_size=pcp_size,
-            block_size=block_size,
-        )
-        ref.parallel_config.cp_kv_cache_interleave_size = interleave
-        ref.sequence_layout_planner.eligibility.interleave_size = interleave
+    owner_starts = np.concatenate(([0], np.cumsum(scheduled[:-1], dtype=np.int64)))
+    local_counts = pcp_local_token_counts(
+        scheduled,
+        pcp_size,
+        interleave,
+        token_owner_start_offsets_per_req=owner_starts,
+    )
+    expected_local_padded = round_up_to_bucket(paddings, int(local_counts.max()))
+    global_padded = expected_local_padded * pcp_size
+    packed_to_req, req_to_packed = build_pcp_rank_major_token_order(
+        scheduled,
+        pcp_size=pcp_size,
+        interleave_size=interleave,
+        padded_num_tokens=global_padded,
+        token_owner_start_offsets_per_req=owner_starts,
+    )
+    expected_logits = build_pcp_logits_indices(
+        scheduled,
+        pcp_size=pcp_size,
+        interleave_size=interleave,
+        padded_num_tokens=global_padded,
+        token_owner_start_offsets_per_req=owner_starts,
+    )
 
+    owner_hits = np.zeros(total_tokens, dtype=np.int32)
+    for rank in range(pcp_size):
         mgr = _make_runner(
             num_computed_tokens=computed,
             prompt_tokens=prompts,
@@ -335,6 +468,7 @@ def test_interleaved_plan_matches_legacy_sequence_layout(
             token_paddings=paddings,
             uses_mrope=uses_mrope,
             pcp_size=pcp_size,
+            max_num_reqs=max(8, len(scheduled)),
             block_size=block_size,
         )
         _attach_interleaved_manager(
@@ -344,44 +478,377 @@ def test_interleaved_plan_matches_legacy_sequence_layout(
             interleave_size=interleave,
             max_num_batched_tokens=total_tokens,
         )
-
-        with (
-            patch(
-                "vllm_torchtpu.layers.core.pcp_sequence_layout._get_native_pcp_rank",
-                return_value=rank,
-            ),
-            patch(
-                "vllm_torchtpu.layers.core.pcp_sequence_layout._get_native_pcp_world_size",
-                return_value=pcp_size,
-            ),
-        ):
-            ref_attn, ref_logits, *_ = TPUModelRunner._prepare_inputs(
-                ref, _scheduler_output(scheduled), 0, len(scheduled)
+        so = _scheduler_output(scheduled)
+        assert (
+            mgr.pcp_manager.chunk_local_padded_num_tokens(
+                runner=mgr,
+                scheduler_output=so,
+                start_index=0,
+                num_scheduled_tokens_per_req=np.asarray(scheduled, dtype=np.int32),
             )
-        mgr_attn, mgr_logits, *_ = TPUModelRunner._prepare_inputs(
-            mgr, _scheduler_output(scheduled), 0, len(scheduled)
+            == expected_local_padded
         )
 
-        assert torch.equal(mgr.input_ids, ref.input_ids)
-        assert torch.equal(mgr.position_ids, ref.position_ids)
-        assert torch.equal(mgr_logits, ref_logits)
-        md_mgr, md_ref = mgr_attn["layer.0"], ref_attn["layer.0"]
-        assert torch.equal(md_mgr.seq_lens, md_ref.seq_lens)
-        assert torch.equal(md_mgr.query_start_loc, md_ref.query_start_loc)
-        assert (
-            md_mgr.sequence_layout_kind,
-            md_mgr.sequence_layout_protocol,
-        ) == ("partial", "pcp_streaming")
+        mgr_attn, mgr_logits, padded_num_reqs, *_ = TPUModelRunner._prepare_inputs(
+            mgr, so, 0, len(scheduled)
+        )
+        md = mgr_attn["layer.0"]
+        assert md.sequence_layout_protocol == "pcp_streaming"
         plan = mgr.pcp_manager.sharding_plan
+        local_start = rank * expected_local_padded
+        local_end = local_start + expected_local_padded
+        assert plan.token_slice == slice(local_start, local_end)
+        assert plan.local_padded_num_tokens == expected_local_padded
+        assert plan.local_num_tokens == int(local_counts[rank])
         assert plan.local_padded_num_tokens <= mgr.pcp_manager.max_local_num_tokens
-        assert mgr._last_sequence_layout_plan is plan.sequence_layout_plan
-        assert plan.sequence_layout_plan is not None
-        ref_plan = ref._last_sequence_layout_plan
-        assert [
-            plan.local_index_for_request_major_token(u) for u in range(total_tokens)
-        ] == [
-            ref_plan.local_index_for_request_major_token(u) for u in range(total_tokens)
-        ]
+
+        local_map = packed_to_req[local_start:local_end]
+        np.testing.assert_array_equal(
+            mgr.pcp_manager.local_to_request_major_token_indices, local_map
+        )
+
+        req_major_ids = np.concatenate(
+            [
+                mgr.input_batch.token_ids_cpu[i, c : c + s]
+                for i, (c, s) in enumerate(zip(computed, scheduled))
+            ]
+        )
+        expected_ids = np.where(
+            local_map >= 0, req_major_ids[np.maximum(local_map, 0)], 0
+        )
+        np.testing.assert_array_equal(mgr.input_ids.numpy(), expected_ids)
+
+        if uses_mrope:
+            base_pos = np.arange(total_tokens, dtype=np.int32)
+            for row_idx, offset in enumerate((0, 1000, 2000)):
+                row_vals = base_pos + offset
+                expected_pos = np.where(
+                    local_map >= 0, row_vals[np.maximum(local_map, 0)], 0
+                )
+                np.testing.assert_array_equal(
+                    mgr.position_ids[row_idx].numpy(), expected_pos
+                )
+        else:
+            req_major_pos = np.concatenate(
+                [
+                    np.arange(c, c + s, dtype=np.int32)
+                    for c, s in zip(computed, scheduled)
+                ]
+            )
+            expected_pos = np.where(
+                local_map >= 0, req_major_pos[np.maximum(local_map, 0)], 0
+            )
+            np.testing.assert_array_equal(mgr.position_ids.numpy(), expected_pos)
+
+        padded_logits = np.full(padded_num_reqs, -1, dtype=np.int32)
+        padded_logits[: len(scheduled)] = expected_logits
+        np.testing.assert_array_equal(mgr_logits.numpy(), padded_logits)
+
+        for u in range(total_tokens):
+            local_idx = plan.local_index_for_request_major_token(u)
+            if local_start <= int(req_to_packed[u]) < local_end:
+                assert local_idx == int(req_to_packed[u]) - local_start
+                owner_hits[u] += 1
+            else:
+                assert local_idx is None
+
+    np.testing.assert_array_equal(owner_hits, np.ones(total_tokens, dtype=np.int32))
+
+
+def test_chunk_local_padded_num_tokens_honors_dp_bucket_and_rejects_overflow():
+    r = _make_runner(
+        num_computed_tokens=[0, 0],
+        prompt_tokens=[20, 5],
+        scheduled_tokens=[20, 5],
+        token_paddings=[16, 32, 64],
+        pcp_size=2,
+        block_size=16,
+    )
+    _attach_interleaved_manager(r, pcp_size=2, pcp_rank=0, interleave_size=16)
+    counts = np.asarray([20, 5], dtype=np.int32)
+    so = _scheduler_output([20, 5])
+
+    assert (
+        r.pcp_manager.chunk_local_padded_num_tokens(
+            runner=r,
+            scheduler_output=so,
+            start_index=0,
+            num_scheduled_tokens_per_req=counts,
+        )
+        == 16
+    )
+    r._dp_target_bucket = 64
+    assert (
+        r.pcp_manager.chunk_local_padded_num_tokens(
+            runner=r,
+            scheduler_output=so,
+            start_index=0,
+            num_scheduled_tokens_per_req=counts,
+        )
+        == 64
+    )
+
+    overflow = _make_runner(
+        num_computed_tokens=[0],
+        prompt_tokens=[1024],
+        scheduled_tokens=[1024],
+        token_paddings=[128],
+        pcp_size=4,
+        block_size=16,
+    )
+    _attach_interleaved_manager(overflow, pcp_size=4, pcp_rank=0, interleave_size=16)
+    with pytest.raises(ValueError, match="compile bucket"):
+        overflow.pcp_manager.chunk_local_padded_num_tokens(
+            runner=overflow,
+            scheduler_output=_scheduler_output([1024]),
+            start_index=0,
+            num_scheduled_tokens_per_req=np.asarray([1024], dtype=np.int32),
+        )
+
+
+@pytest.mark.parametrize(
+    ("q_lens", "pcp_size", "interleave_size", "padded_num_tokens", "owner_starts"),
+    [
+        ([2, 3], 2, 1, 6, [0, 2]),
+        ([3, 3], 2, 2, 8, [0, 3]),
+        ([2, 5, 1], 4, 2, 16, [0, 2, 7]),
+        ([1], 4, 2, 8, [5]),
+    ],
+)
+def test_pcp_draft_layout_localizes_tokens_and_gathers_uniquely(
+    q_lens, pcp_size, interleave_size, padded_num_tokens, owner_starts
+):
+    packed_to_request, request_to_packed = build_pcp_rank_major_token_order(
+        q_lens,
+        pcp_size=pcp_size,
+        interleave_size=interleave_size,
+        padded_num_tokens=padded_num_tokens,
+        token_owner_start_offsets_per_req=owner_starts,
+    )
+    total_num_tokens = sum(q_lens)
+    padded_req_to_packed = np.full(padded_num_tokens, -1, dtype=request_to_packed.dtype)
+    padded_req_to_packed[:total_num_tokens] = request_to_packed
+
+    # Append a padded trailing gather entry to verify num_valid_gathers masking.
+    request_gathers = torch.tensor(
+        list(np.cumsum(q_lens, dtype=np.int64) - 1) + [0],
+        dtype=torch.int64,
+    )
+    request_tokens = torch.arange(total_num_tokens, dtype=torch.int64)
+    local_padded = padded_num_tokens // pcp_size
+    owner_counts = torch.zeros(len(q_lens), dtype=torch.int64)
+
+    for rank in range(pcp_size):
+        local_start = rank * local_padded
+        local_end = local_start + local_padded
+        local_to_req = packed_to_request[local_start:local_end]
+        layout = PcpDraftLayout(
+            local_to_request_major=local_to_req,
+            padded_request_to_packed=padded_req_to_packed,
+            local_start=local_start,
+            local_end=local_end,
+        )
+        local_tokens, local_gathers = layout.localize_token_tensor_and_gather_indices(
+            request_tokens,
+            request_gathers,
+            num_valid_gathers=len(q_lens),
+        )
+        local_to_req_t = torch.tensor(local_to_req, dtype=torch.int64)
+        expected_tokens = torch.where(
+            local_to_req_t >= 0, local_to_req_t, torch.zeros_like(local_to_req_t)
+        )
+        torch.testing.assert_close(local_tokens, expected_tokens)
+        req_to_packed_t = torch.tensor(request_to_packed, dtype=torch.int64)
+        packed_g = req_to_packed_t[request_gathers[:-1]]
+        rank_owns = (packed_g >= local_start) & (packed_g < local_end)
+        expected_gathers = torch.where(
+            rank_owns, packed_g - local_start, torch.full_like(packed_g, -1)
+        )
+        torch.testing.assert_close(local_gathers[:-1], expected_gathers)
+        assert int(local_gathers[-1]) == -1
+        if not np.any(local_to_req >= 0):
+            torch.testing.assert_close(local_tokens, torch.zeros_like(local_tokens))
+            torch.testing.assert_close(
+                local_gathers, torch.full_like(local_gathers, -1)
+            )
+        owner_counts += local_gathers[:-1].ge(0)
+
+    torch.testing.assert_close(owner_counts, torch.ones_like(owner_counts))
+
+
+def test_pcp_draft_layout_from_sequence_layout_plan_matches_interleaved(monkeypatch):
+    from vllm_torchtpu.layers.core.pcp_sequence_layout import (
+        PcpSequenceLayoutEligibility,
+        PcpSequenceLayoutPlanner,
+    )
+    from vllm_torchtpu.layers.core.sequence_layout import AllSequenceLayoutPlanner
+    from vllm_torchtpu.runner.tpu_runner import (
+        _pcp_draft_layout_from_sequence_layout_plan,
+    )
+
+    r_all = _make_runner(
+        num_computed_tokens=[0],
+        prompt_tokens=[4],
+        scheduled_tokens=[4],
+        token_paddings=[8],
+        pcp_size=1,
+        block_size=4,
+    )
+    all_plan = AllSequenceLayoutPlanner().prepare_real(
+        runner=r_all,
+        scheduler_output=_scheduler_output([4]),
+        start_index=0,
+        num_reqs=1,
+        num_scheduled_tokens_per_req=np.asarray([4], dtype=np.int32),
+        total_num_scheduled_tokens=4,
+        use_max_model_len=True,
+        target_num_reqs=8,
+        padded_num_reqs=8,
+    )
+    assert _pcp_draft_layout_from_sequence_layout_plan(all_plan) is None
+
+    scheduled = [5, 7]
+    request_tokens = torch.arange(sum(scheduled), dtype=torch.int64)
+    request_gathers = torch.tensor([4, 11, 0], dtype=torch.int64)
+    q_lens = np.asarray(scheduled, dtype=np.int32)
+    _, req_to_packed = build_pcp_rank_major_token_order(
+        scheduled,
+        pcp_size=2,
+        interleave_size=4,
+        padded_num_tokens=16,
+        token_owner_start_offsets_per_req=[0, scheduled[0]],
+    )
+    req_to_packed_t = torch.tensor(req_to_packed, dtype=torch.int64)
+
+    for rank in (0, 1):
+        r_legacy = _make_runner(
+            num_computed_tokens=[0, 0],
+            prompt_tokens=scheduled,
+            scheduled_tokens=scheduled,
+            token_paddings=[8],
+            pcp_size=2,
+            block_size=4,
+        )
+        r_mgr = _make_runner(
+            num_computed_tokens=[0, 0],
+            prompt_tokens=scheduled,
+            scheduled_tokens=scheduled,
+            token_paddings=[8],
+            pcp_size=2,
+            block_size=4,
+        )
+        _attach_interleaved_manager(r_mgr, pcp_size=2, pcp_rank=rank, interleave_size=4)
+        so = _scheduler_output(scheduled)
+        planner = PcpSequenceLayoutPlanner(
+            PcpSequenceLayoutEligibility(pcp_size=2, interleave_size=4)
+        )
+        monkeypatch.setattr(
+            "vllm_torchtpu.layers.core.pcp_sequence_layout._get_native_pcp_rank",
+            lambda r=rank: r,
+        )
+        monkeypatch.setattr(
+            "vllm_torchtpu.layers.core.pcp_sequence_layout._get_native_pcp_world_size",
+            lambda: 2,
+        )
+        legacy_plan = planner.prepare_real(
+            runner=r_legacy,
+            scheduler_output=so,
+            start_index=0,
+            num_reqs=2,
+            num_scheduled_tokens_per_req=q_lens,
+            total_num_scheduled_tokens=sum(scheduled),
+            use_max_model_len=True,
+            target_num_reqs=8,
+            padded_num_reqs=8,
+        )
+        assert legacy_plan.token_slice.start == rank * 8
+        converted = _pcp_draft_layout_from_sequence_layout_plan(legacy_plan)
+        assert converted is not None
+
+        r_mgr.pcp_manager.prepare_real(
+            runner=r_mgr,
+            scheduler_output=so,
+            start_index=0,
+            num_reqs=2,
+            num_scheduled_tokens_per_req=q_lens,
+            total_num_scheduled_tokens=sum(scheduled),
+            target_num_reqs=8,
+            padded_num_reqs=8,
+        )
+        mgr_layout = r_mgr.pcp_manager.draft_layout()
+        assert mgr_layout is not None
+        assert converted.local_start == mgr_layout.local_start == rank * 8
+        assert converted.local_end == mgr_layout.local_end == (rank + 1) * 8
+        np.testing.assert_array_equal(
+            converted.local_to_request_major, mgr_layout.local_to_request_major
+        )
+        np.testing.assert_array_equal(
+            converted.padded_request_to_packed, mgr_layout.padded_request_to_packed
+        )
+
+        local_tokens, local_gathers = (
+            converted.localize_token_tensor_and_gather_indices(
+                request_tokens, request_gathers, num_valid_gathers=2
+            )
+        )
+        local_to_req_t = torch.tensor(
+            converted.local_to_request_major, dtype=torch.int64
+        )
+        expected_tokens = torch.where(
+            local_to_req_t >= 0, local_to_req_t, torch.zeros_like(local_to_req_t)
+        )
+        torch.testing.assert_close(local_tokens, expected_tokens)
+        packed_g = req_to_packed_t[request_gathers[:2]]
+        owns = (packed_g >= converted.local_start) & (packed_g < converted.local_end)
+        expected_gathers = torch.where(
+            owns, packed_g - converted.local_start, torch.full_like(packed_g, -1)
+        )
+        torch.testing.assert_close(local_gathers[:2], expected_gathers)
+        assert int(local_gathers[2]) == -1
+
+
+def test_pcp_draft_layout_snapshot_and_owner_masked_reduce():
+    r = _make_runner(
+        num_computed_tokens=[0, 0],
+        prompt_tokens=[17, 25],
+        scheduled_tokens=[17, 25],
+        token_paddings=[32],
+        pcp_size=2,
+        block_size=16,
+    )
+    r.num_reqs_max_model_len = 1
+    _attach_interleaved_manager(r, pcp_size=2, pcp_rank=0, interleave_size=16)
+    so = _scheduler_output([17, 25])
+
+    TPUModelRunner._prepare_inputs(r, so, 0, 0)
+    first_draft = r.pcp_manager.draft_layout()
+    assert first_draft is not None
+    assert first_draft.padded_request_to_packed.shape == (64,)
+    first_local_copy = first_draft.local_to_request_major.copy()
+
+    TPUModelRunner._prepare_inputs(r, so, 1, 0)
+    second_draft = r.pcp_manager.draft_layout()
+    assert second_draft is not None
+    assert first_draft is not second_draft
+    np.testing.assert_array_equal(first_draft.local_to_request_major, first_local_copy)
+
+    local_tensor = torch.tensor([[99.0], [20.0], [7.0]])
+    owner_mask = torch.tensor([False, True, False])
+    reduced_inputs: list[torch.Tensor] = []
+
+    def fake_reduce(masked_tensor: torch.Tensor) -> torch.Tensor:
+        reduced_inputs.append(masked_tensor.clone())
+        remote_owner = torch.zeros_like(masked_tensor)
+        remote_owner[0, 0] = 10.0
+        return masked_tensor + remote_owner
+
+    with patch(
+        "vllm_torchtpu.runner.pcp.sharding_plan.all_reduce_sum", side_effect=fake_reduce
+    ):
+        result = first_draft.aggregate_request_aligned_tensor(local_tensor, owner_mask)
+
+    torch.testing.assert_close(reduced_inputs[0], torch.tensor([[0.0], [20.0], [0.0]]))
+    torch.testing.assert_close(result, torch.tensor([[10.0], [20.0], [0.0]]))
 
 
 def test_interleaved_logits_selection_and_dummy_step():
@@ -413,7 +880,12 @@ def test_interleaved_logits_selection_and_dummy_step():
 
     managers[0].prepare_dummy(num_tokens=512, num_reqs=8, max_num_tokens=1024)
     assert managers[0].sharding_plan.global_padded_num_tokens == 2048
-    assert managers[0].sharding_plan.sequence_layout_plan is not None
+    assert managers[0].sharding_plan.local_padded_num_tokens == 512
+    assert managers[0].sharding_plan.token_slice == slice(0, 512)
+    assert (
+        managers[0].sequence_layout_descriptor
+        == PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
+    )
 
 
 def test_interleaved_prepare_real_rejects_boundary_and_encoder_inputs():
@@ -426,7 +898,7 @@ def test_interleaved_prepare_real_rejects_boundary_and_encoder_inputs():
         block_size=16,
     )
     _attach_interleaved_manager(bad_boundary, pcp_size=4, pcp_rank=0, interleave_size=4)
-    with pytest.raises(NotImplementedError, match="boundary"):
+    with pytest.raises(NotImplementedError, match="boundary-crossing"):
         TPUModelRunner._prepare_inputs(bad_boundary, _scheduler_output([4]), 0, 1)
 
     mm_runner = _make_runner(
@@ -469,39 +941,7 @@ def test_backbone_token_paddings_filters_and_rejects_compile_size_hole():
     assert "or lower" not in str(no_mult_exc.value)
 
 
-def test_ensure_host_token_buffer_capacity_grows_all_staging_buffers():
-    r = _make_runner(
-        num_computed_tokens=[0],
-        prompt_tokens=[8],
-        scheduled_tokens=[8],
-        token_paddings=[16],
-        uses_mrope=True,
-        pcp_size=1,
-        block_size=16,
-    )
-    r.supports_mm_inputs = True
-    r.is_mm_embed_cpu = torch.zeros(16, dtype=torch.bool)
-    r.input_ids_cpu[:4] = torch.tensor([11, 22, 33, 44], dtype=torch.int32)
-    r.positions_cpu[:4] = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
-    r.is_mm_embed_cpu[2] = True
-    r.mrope_positions.cpu[:, :4] = 7
-
-    ensure_host_token_buffer_capacity(r, 64)
-    assert r.input_ids_cpu.shape == (64,)
-    assert r.positions_cpu.shape == (64,)
-    assert r.positions_np.shape == (64,)
-    assert r.is_mm_embed_cpu.shape == (64,)
-    assert r.mrope_positions.cpu.shape == (3, 65)
-    assert r.arange_np.shape == (64,)
-    assert r.input_ids_cpu[:4].tolist() == [11, 22, 33, 44]
-    assert r.positions_np[:4].tolist() == [1, 2, 3, 4]
-    assert bool(r.is_mm_embed_cpu[2]) is True
-    assert torch.all(r.mrope_positions.cpu[:, :4] == 7)
-
-
-def test_mrope_second_chunk_shifts_positions_and_reserves_full_step():
-    from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
-
+def test_mrope_second_chunk_shifts_positions_and_asserts_full_step_capacity():
     scheduled = [5, 7]
     r = _make_runner(
         num_computed_tokens=[0, 0],
@@ -511,6 +951,9 @@ def test_mrope_second_chunk_shifts_positions_and_reserves_full_step():
         uses_mrope=True,
         pcp_size=4,
         block_size=16,
+    )
+    _attach_interleaved_manager(
+        r, pcp_size=4, pcp_rank=0, interleave_size=4, max_num_batched_tokens=32
     )
     r.requests = {
         "req0": SimpleNamespace(
@@ -540,21 +983,13 @@ def test_mrope_second_chunk_shifts_positions_and_reserves_full_step():
     }
     r._calc_mrope_positions = GPUModelRunner._calc_mrope_positions.__get__(r)
     r.num_reqs_max_model_len = 1
-    # Legacy PCP: compile bucket (8) < full step (12); chunk 0 must grow
-    # mrope_positions before _calc_mrope_positions writes all 12 columns.
-    assert r.mrope_positions.cpu.shape[1] == 9
-    with (
-        patch(
-            "vllm_torchtpu.layers.core.pcp_sequence_layout._get_native_pcp_rank",
-            return_value=0,
-        ),
-        patch(
-            "vllm_torchtpu.layers.core.pcp_sequence_layout._get_native_pcp_world_size",
-            return_value=4,
-        ),
-    ):
+    # Pre-sized PCP buffer holds full step (12 tokens) + packed 8 * 4 = 32 cols.
+    TPUModelRunner._prepare_inputs(r, _scheduler_output(scheduled), 0, 0)
+    # Undersized mrope buffer fails fast before _calc_mrope_positions writes
+    # all 12 cols.
+    r.mrope_positions = r._make_buffer(3, 9, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="Host mrope_positions buffer"):
         TPUModelRunner._prepare_inputs(r, _scheduler_output(scheduled), 0, 0)
-    assert r.mrope_positions.cpu.shape[1] >= 13
 
     # Non-PCP chunk 1 shifts columns [5:12] to [0:7] using real _calc_mrope_positions.
     r_plain = _make_runner(
@@ -692,7 +1127,7 @@ def test_phased_profiler_computes_padded_tokens_from_pcp_layout():
 
         # Step above the largest local bucket raises instead of silently clamping.
         r.input_batch.num_prompt_tokens[0] = 5000
-        with pytest.raises(ValueError, match="exceeds runner max compile bucket"):
+        with pytest.raises(ValueError, match="compile bucket"):
             TPUModelRunner.execute_model(r, _scheduler_output([5000]))
 
         # HeadTail: decodes replicate on every rank (20 decodes -> local 32 -> 128).
@@ -725,3 +1160,139 @@ def test_phased_profiler_computes_padded_tokens_from_pcp_layout():
         # an uncompiled bucket.
         with pytest.raises(RuntimeError, match="exceeding max_local_num_tokens"):
             TPUModelRunner.execute_model(r_ht, _scheduler_output([100] * 20))
+
+
+def test_pcp_manager_from_vllm_config_rejects_mismatched_group_world_size(monkeypatch):
+    monkeypatch.setattr(
+        manager_mod,
+        "get_pcp_group",
+        lambda: SimpleNamespace(world_size=2, rank_in_group=0),
+    )
+    with pytest.raises(RuntimeError, match="Native PCP group size does not match"):
+        PcpManager.from_vllm_config(_vllm_config(pcp_size=4, interleave_size=128))
+
+
+def test_dp_lockstep_coordinates_rank_local_pcp_tokens_and_clears_prior_bucket():
+    class _Stop(Exception):
+        pass
+
+    seen_tokens: list[int] = []
+    r = _make_runner(
+        num_computed_tokens=[0],
+        prompt_tokens=[8192],
+        scheduled_tokens=[8192],
+        token_paddings=[512, 1024, 2048, 4096],
+        pcp_size=4,
+        dp_size=2,
+        enable_ep=True,
+        block_size=128,
+    )
+    _attach_interleaved_manager(
+        r, pcp_size=4, pcp_rank=0, interleave_size=128, max_num_batched_tokens=16384
+    )
+    r.execute_model_state = None
+    r._update_states = lambda _so: None
+    r._reorder_batch_for_rpa = lambda _so: (0, 0)
+    r._count_input_chunks = lambda _so: (1, 1)
+    r._any_decode = lambda _so: False
+    r._dp_local_prompt_logprob_rows = lambda _so: 0
+    r._readmit_trimmed_drafts = lambda *_a: None
+    r.phase_based_profiler = None
+    r._is_async_drafter = False
+
+    def fake_dp_coord(local_num_tokens, local_num_chunks, **_kw):
+        seen_tokens.append(local_num_tokens)
+        assert local_num_tokens <= r.num_tokens_paddings[-1]
+        return round_up_to_bucket(r.num_tokens_paddings, local_num_tokens), (
+            local_num_chunks
+        )
+
+    r._dp_coordinated_step = fake_dp_coord
+    r._greedy_top_tokens_this_step = MagicMock(side_effect=_Stop)
+
+    with patch("vllm_torchtpu.runner.tpu_runner.has_kv_transfer_group", lambda: False):
+        # 8192 global tokens > max local bucket 4096 -> rank-local 2048.
+        with pytest.raises(_Stop):
+            TPUModelRunner.execute_model(r, _scheduler_output([8192]))
+        assert seen_tokens == [2048]
+        assert r._dp_target_bucket == 2048
+
+        # Follow-up 256-token step must clear the prior 2048 DP bucket first.
+        with pytest.raises(_Stop):
+            TPUModelRunner.execute_model(r, _scheduler_output([256]))
+        assert seen_tokens == [2048, 512]
+        assert r._dp_target_bucket == 512
+
+
+def test_interleaved_prepare_real_uses_passed_counts_and_skips_empty_slots():
+    plan = InterleavedPcpShardingPlan(
+        pcp_size=2, pcp_rank=0, interleave_size=4, max_num_batched_tokens=64
+    )
+    r = _make_runner(
+        num_computed_tokens=[0],
+        prompt_tokens=[16],
+        scheduled_tokens=[8],
+        token_paddings=[512],
+        pcp_size=2,
+        block_size=16,
+    )
+    _attach_interleaved_manager(r, pcp_size=2, pcp_rank=0, interleave_size=4)
+    # Differing scheduler_output count must not override num_scheduled_tokens_per_req.
+    so = SimpleNamespace(num_scheduled_tokens={"req0": 16}, scheduled_encoder_inputs={})
+    plan.prepare_real(
+        runner=r,
+        scheduler_output=so,
+        start_index=0,
+        num_reqs=1,
+        num_scheduled_tokens_per_req=np.asarray([8], dtype=np.int32),
+        total_num_scheduled_tokens=8,
+        target_num_reqs=1,
+        padded_num_reqs=1,
+    )
+    assert plan.global_num_tokens == 8
+    assert plan.request_major_to_local is not None
+    assert plan.request_major_to_local.shape == (8,)
+
+    # Empty (None) trailing slot with 0 tokens keeps local_num_reqs aligned with logits.
+    r.input_batch.req_ids = ["req0", None]
+    r.seq_lens_np = np.asarray([8, 0], dtype=np.int32)
+    plan.prepare_real(
+        runner=r,
+        scheduler_output=so,
+        start_index=0,
+        num_reqs=2,
+        num_scheduled_tokens_per_req=np.asarray([8, 0], dtype=np.int32),
+        total_num_scheduled_tokens=8,
+        target_num_reqs=2,
+        padded_num_reqs=2,
+    )
+    assert plan.local_num_reqs == 1
+    assert plan.logits_indices_cpu is not None
+    assert int((plan.logits_indices_cpu >= 0).sum()) == 1
+
+    # Non-zero tokens assigned to a None request slot fail fast.
+    with pytest.raises(ValueError, match="empty request slot"):
+        plan.prepare_real(
+            runner=r,
+            scheduler_output=so,
+            start_index=0,
+            num_reqs=2,
+            num_scheduled_tokens_per_req=np.asarray([8, 4], dtype=np.int32),
+            total_num_scheduled_tokens=12,
+            target_num_reqs=2,
+            padded_num_reqs=2,
+        )
+
+    # Non-trailing None slot before a live request fails fast.
+    r.input_batch.req_ids = [None, "req0"]
+    with pytest.raises(ValueError, match="Live requests cannot follow empty"):
+        plan.prepare_real(
+            runner=r,
+            scheduler_output=so,
+            start_index=0,
+            num_reqs=2,
+            num_scheduled_tokens_per_req=np.asarray([0, 8], dtype=np.int32),
+            total_num_scheduled_tokens=8,
+            target_num_reqs=2,
+            padded_num_reqs=2,
+        )

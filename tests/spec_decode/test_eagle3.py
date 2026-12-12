@@ -25,11 +25,11 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.layers.core.sequence_layout import (
-    PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
-    SequenceLayoutDescriptor,
-    SequenceLayoutKind,
-    SequenceLayoutPlan,
+    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
+    PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
+    AllSequenceLayoutPlanner,
 )
+from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout
 from vllm_torchtpu.spec_decode import utils as spec_decode_utils
 from vllm_torchtpu.spec_decode.eagle3 import (
     DraftChunkInputs,
@@ -239,7 +239,7 @@ def _make_chunk(
     attn_ctx=None,
     hidden_states=None,
     draft_lengths=None,
-    sequence_layout_plan=None,
+    pcp_draft_layout=None,
 ):
     """Build a DraftChunkInputs for tests. aux/attn_ctx are only needed by
     paths that consume them; _prepare_draft_inputs does not touch attn_ctx, so
@@ -262,28 +262,17 @@ def _make_chunk(
         hidden_states=hidden_states,
         draft_lengths=draft_lengths,
     )
-    if sequence_layout_plan is not None:
-        chunk.sequence_layout_plan = sequence_layout_plan
+    if pcp_draft_layout is not None:
+        chunk.pcp_draft_layout = pcp_draft_layout
     return chunk
 
 
-def _rank0_pcp_plan() -> SequenceLayoutPlan:
-    return SequenceLayoutPlan(
-        descriptor=SequenceLayoutDescriptor(
-            kind=SequenceLayoutKind.PARTIAL,
-            protocol=PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
-        ),
-        token_slice=slice(0, 3),
-        global_num_tokens=5,
-        global_padded_num_tokens=6,
-        local_num_tokens=3,
-        local_padded_num_tokens=3,
-        _packed_to_request_major_token_indices=np.array(
-            [0, 2, 4, 1, 3, -1], dtype=np.int64
-        ),
-        _request_major_to_packed_token_indices=np.array(
-            [0, 3, 1, 4, 2], dtype=np.int64
-        ),
+def _rank0_pcp_draft_layout() -> PcpDraftLayout:
+    return PcpDraftLayout(
+        local_to_request_major=np.array([0, 2, 4], dtype=np.int64),
+        padded_request_to_packed=np.array([0, 3, 1, 4, 2, -1], dtype=np.int64),
+        local_start=0,
+        local_end=3,
     )
 
 
@@ -412,7 +401,7 @@ def test_prepare_draft_inputs_pcp_mtp_seeds_request_major_then_localizes(
         num_tokens_paddings=[16, 32],
         _dp_lockstep_enabled=lambda: False,
     )
-    plan = _rank0_pcp_plan()
+    layout = _rank0_pcp_draft_layout()
     request_major = torch.tensor(
         [10, 11, 20, 21, 22, 0], dtype=torch.int32, device=device
     )
@@ -427,7 +416,7 @@ def test_prepare_draft_inputs_pcp_mtp_seeds_request_major_then_localizes(
         attn_ctx=SimpleNamespace(
             query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32, device=device)
         ),
-        sequence_layout_plan=plan,
+        pcp_draft_layout=layout,
     )
 
     kwargs = {}
@@ -674,7 +663,7 @@ def test_propose_delegates_carry_aggregation_after_gather():
         device=device,
         hidden_states=torch.zeros((3, 1), device=device),
         attn_ctx=SimpleNamespace(use_max_model_len=True),
-        sequence_layout_plan=_CarryAggregationAfterGatherPlan(events),
+        pcp_draft_layout=_CarryAggregationAfterGatherPlan(events),
     )
     proposer.draft_chunks = [chunk]
     proposer.draft_model = SimpleNamespace(
@@ -711,6 +700,155 @@ def test_propose_delegates_carry_aggregation_after_gather():
     )
 
     assert events == ["gather", "aggregate", "propose_token"]
+
+
+def test_propose_multi_chunk_pcp_mtp_localizes_and_aggregates_per_chunk(monkeypatch):
+    device = torch.device("cpu")
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = 1
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=3, req_ids=["r0", "r1", "r2"]),
+        device=device,
+        requests={},
+        num_tokens_paddings=[16],
+        uses_mrope=False,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    # Chunk 0 (2 reqs, 5 tokens): rank 0 owns req 1's last token (row 2), not req 0's.
+    layout0 = _rank0_pcp_draft_layout()
+    chunk0 = _make_chunk(
+        input_ids=torch.tensor([10, 11, 20, 21, 22, 0], dtype=torch.int32),
+        position_ids=torch.tensor([0, 2, 4], dtype=torch.int32),
+        query_start_loc_np=np.array([0, 2, 5], dtype=np.int32),
+        start_index=0,
+        num_reqs=2,
+        hidden=1,
+        device=device,
+        padded_tokens=3,
+        hidden_states=torch.zeros((3, 1), device=device),
+        attn_ctx=SimpleNamespace(
+            use_max_model_len=True,
+            query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32),
+        ),
+        pcp_draft_layout=layout0,
+    )
+    # Chunk 1 (1 req, 2 tokens): rank 0 owns req 2's last token at local row 1.
+    layout1 = PcpDraftLayout(
+        local_to_request_major=np.array([0, 1, -1], dtype=np.int64),
+        padded_request_to_packed=np.array([0, 1, -1, -1, -1, -1], dtype=np.int64),
+        local_start=0,
+        local_end=3,
+    )
+    chunk1 = _make_chunk(
+        input_ids=torch.tensor([30, 31, 0, 0, 0, 0], dtype=torch.int32),
+        position_ids=torch.tensor([0, 1, 0], dtype=torch.int32),
+        query_start_loc_np=np.array([0, 2], dtype=np.int32),
+        start_index=2,
+        num_reqs=1,
+        hidden=1,
+        device=device,
+        padded_tokens=3,
+        hidden_states=torch.zeros((3, 1), device=device),
+        attn_ctx=SimpleNamespace(
+            use_max_model_len=True,
+            query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+        ),
+        pcp_draft_layout=layout1,
+    )
+    proposer.draft_chunks = [chunk0, chunk1]
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(use_aux_hidden_state=False)
+    )
+
+    seen_draft_inputs: list[list[int]] = []
+
+    def fake_forward_draft(*, input_ids, **_kw):
+        seen_draft_inputs.append(input_ids.tolist())
+        return input_ids.to(torch.float32).unsqueeze(-1), torch.zeros((3, 1))
+
+    proposer._draft_seed_input_ids = type(
+        proposer
+    )._draft_seed_input_ids.__wrapped__.__wrapped__.__get__(proposer)
+    proposer._forward_draft = fake_forward_draft
+    proposer._draft_gather_rows = type(
+        proposer
+    )._draft_gather_rows.__wrapped__.__wrapped__.__get__(proposer)
+    proposer._draft_propose_token = lambda last_h: last_h[:, 0].to(torch.int32)
+
+    reduced_masks: list[list[float]] = []
+
+    def fake_reduce(masked: torch.Tensor) -> torch.Tensor:
+        reduced_masks.append(masked[:, 0].tolist())
+        remote = torch.zeros_like(masked)
+        if len(reduced_masks) == 1:
+            remote[0, 0] = 101.0
+        return masked + remote
+
+    monkeypatch.setattr(
+        "vllm_torchtpu.runner.pcp.sharding_plan.all_reduce_sum", fake_reduce
+    )
+    draft_tokens = proposer.propose(
+        sampled_token_ids=[[101], [202], [303]],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(
+            num_scheduled_tokens={}, scheduled_spec_decode_tokens={}
+        ),
+    )
+
+    assert seen_draft_inputs == [[11, 21, 202], [31, 303, 0]]
+    assert reduced_masks == [
+        [0.0, 202.0] + [0.0] * 14,
+        [303.0] + [0.0] * 15,
+    ]
+    assert np.asarray(draft_tokens).tolist() == [[101], [202], [303]]
+
+
+def test_precompile_draft_seed_uses_global_buckets_under_pcp_manager(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_torchtpu.spec_decode.eagle3.synchronize_tensors", lambda *_args: None
+    )
+
+    def run_precompile(pcp_size: int | None) -> list[tuple[int, int]]:
+        proposer = make_proposer(draft_tp=1, method="mtp")
+        proposer.runner = SimpleNamespace(
+            device=torch.device("cpu"),
+            num_tokens_paddings=[16, 32],
+            num_reqs_paddings=[8, 16, 32],
+            max_num_reqs=32,
+            pcp_manager=(
+                SimpleNamespace(sharding_plan=SimpleNamespace(pcp_size=pcp_size))
+                if pcp_size is not None
+                else None
+            ),
+            _precompile_timed=lambda _name: contextlib.nullcontext(),
+        )
+        seen: list[tuple[int, int]] = []
+
+        def record_seed(ids, lti, nti):
+            assert lti.shape == nti.shape
+            seen.append((int(ids.shape[0]), int(lti.shape[0])))
+            return ids
+
+        proposer._draft_seed_input_ids = record_seed
+        proposer._precompile_draft_seed()
+        return seen
+
+    assert run_precompile(pcp_size=None) == [
+        (16, 8),
+        (16, 16),
+        (32, 8),
+        (32, 16),
+        (32, 32),
+    ]
+    assert run_precompile(pcp_size=2) == [
+        (32, 8),
+        (32, 16),
+        (32, 32),
+        (64, 8),
+        (64, 16),
+        (64, 32),
+    ]
 
 
 @pytest.mark.tpu_test
@@ -1119,6 +1257,9 @@ def _lockstep_draft_trace(monkeypatch, method, K, num_chunks, num_real):
         device=torch.device("cpu"),
         _hidden_states_dtype=torch.float32,
         uses_mrope=False,
+        pcp_manager=None,
+        kv_cache_config=None,
+        sequence_layout_planner=AllSequenceLayoutPlanner(),
         _dp_lockstep_enabled=lambda: True,
     )
     proposer.draft_model = SimpleNamespace(
@@ -1248,6 +1389,9 @@ def test_run_dp_dummy_draft_sharded_replays_propose_trace(monkeypatch):
         device=torch.device("cpu"),
         _hidden_states_dtype=torch.float32,
         uses_mrope=False,
+        pcp_manager=None,
+        kv_cache_config=None,
+        sequence_layout_planner=AllSequenceLayoutPlanner(),
         _dp_lockstep_enabled=lambda: True,
     )
     proposer.draft_model = SimpleNamespace(
@@ -1312,6 +1456,9 @@ def test_run_dp_dummy_draft_mtp_replays_no_combine(monkeypatch):
         device=torch.device("cpu"),
         _hidden_states_dtype=torch.float32,
         uses_mrope=False,
+        pcp_manager=None,
+        kv_cache_config=None,
+        sequence_layout_planner=AllSequenceLayoutPlanner(),
         _dp_lockstep_enabled=lambda: True,
     )
     # A real Qwen3_5MoeMTP has no combine_hidden_states attribute at all;
@@ -1362,6 +1509,9 @@ def test_run_dp_dummy_draft_loop_bucket_below_num_reqs_max_model_len(monkeypatch
         device=torch.device("cpu"),
         _hidden_states_dtype=torch.float32,
         uses_mrope=False,
+        pcp_manager=None,
+        kv_cache_config=None,
+        sequence_layout_planner=AllSequenceLayoutPlanner(),
         _dp_lockstep_enabled=lambda: True,
     )
     proposer.draft_model = SimpleNamespace(
@@ -1394,7 +1544,10 @@ def test_run_dp_dummy_draft_loop_bucket_below_num_reqs_max_model_len(monkeypatch
 
 
 @pytest.mark.parametrize("uses_mrope", [False, True])
-def test_run_dp_dummy_draft_positions_match_draft_graph_rank(monkeypatch, uses_mrope):
+@pytest.mark.parametrize("pcp_streaming", [False, True])
+def test_run_dp_dummy_draft_positions_match_draft_graph_rank(
+    monkeypatch, uses_mrope, pcp_streaming
+):
     """Dummy positions must carry the rank the draft graph was compiled for.
 
     The draft's compiled graph marks `positions` dim -1 dynamic, so on an
@@ -1418,6 +1571,15 @@ def test_run_dp_dummy_draft_positions_match_draft_graph_rank(monkeypatch, uses_m
         device=torch.device("cpu"),
         _hidden_states_dtype=torch.float32,
         uses_mrope=uses_mrope,
+        pcp_manager=(
+            SimpleNamespace(
+                sequence_layout_descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
+            )
+            if pcp_streaming
+            else None
+        ),
+        kv_cache_config=None,
+        sequence_layout_planner=AllSequenceLayoutPlanner(),
         _dp_lockstep_enabled=lambda: True,
     )
     proposer.draft_model = SimpleNamespace(
@@ -1445,8 +1607,51 @@ def test_run_dp_dummy_draft_positions_match_draft_graph_rank(monkeypatch, uses_m
     else:
         assert first["positions"].shape == (64,)
         assert loop["positions"].shape == (16,)
-    # The attn-metadata override stays 1-D either way.
+    # The attn-metadata override stays 1-D either way and mirrors PCP streaming.
     assert first["chunk"].attn_ctx.position_ids_override.shape == (64,)
+    expected_desc = (
+        PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
+        if pcp_streaming
+        else DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
+    )
+    assert first["chunk"].attn_ctx.sequence_layout_descriptor == expected_desc
+
+
+@pytest.mark.parametrize("kv_cache_config", [None, object()])
+def test_build_dp_dummy_draft_propagates_legacy_planner_descriptor(kv_cache_config):
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    prepare_calls = []
+
+    def fake_prepare_dummy(*, num_tokens, num_reqs, kv_cache_initialized):
+        prepare_calls.append((num_tokens, num_reqs, kv_cache_initialized))
+        return SimpleNamespace(descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR)
+
+    proposer.runner = SimpleNamespace(
+        _dp_target_bucket=64,
+        _dp_step_max_reqs=16,
+        num_reqs_max_model_len=16,
+        max_num_reqs=16,
+        num_tokens_paddings=[16, 32, 64],
+        device=torch.device("cpu"),
+        _hidden_states_dtype=torch.float32,
+        uses_mrope=False,
+        pcp_manager=None,
+        kv_cache_config=kv_cache_config,
+        sequence_layout_planner=SimpleNamespace(prepare_dummy=fake_prepare_dummy),
+        _dp_lockstep_enabled=lambda: True,
+    )
+    proposer.draft_model = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=8),
+        model=SimpleNamespace(use_aux_hidden_state=False),
+    )
+
+    dummy = proposer._build_dp_dummy_draft()
+
+    assert prepare_calls == [(64, 16, kv_cache_config is not None)]
+    assert (
+        dummy.chunk.attn_ctx.sequence_layout_descriptor
+        == PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
+    )
 
 
 @pytest.mark.tpu_test
@@ -1485,7 +1690,7 @@ def test_build_draft_attn_metadata_loop_cache(device):
             query_start_loc="QSL",
             request_distribution="RD",
             position_ids_override=None,
-            sequence_layout_descriptor=SequenceLayoutDescriptor(),
+            sequence_layout_descriptor=DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
         ),
     )
 
@@ -1539,14 +1744,13 @@ def test_build_draft_attn_metadata_loop_cache(device):
 
 
 @pytest.mark.tpu_test
-def test_build_draft_attn_metadata_propagates_chunk_layout_descriptor(device):
-    """Rebuilding draft metadata must preserve the target chunk's PCP
-    descriptor; defaulting it to ALL selects an incompatible attention path."""
+def test_build_draft_attn_metadata_propagates_chunk_sequence_layout_descriptor(device):
+    """Rebuilding draft metadata must preserve the target chunk's sequence
+    layout descriptor; defaulting it selects an incompatible attention path."""
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
     proposer = make_proposer(draft_tp=1, method="mtp")
     proposer._draft_attn_layer_names = {"draft.attn.0"}
-    descriptor = _rank0_pcp_plan().descriptor
     runner = SimpleNamespace(
         _has_mamba_state=False,
         _unified_kv_layout=False,
@@ -1568,6 +1772,9 @@ def test_build_draft_attn_metadata_propagates_chunk_layout_descriptor(device):
             seq_lens=ctx.seq_lens,
             query_start_loc=ctx.query_start_loc,
             request_distribution=ctx.request_distribution,
+            sequence_layout_kind=ctx.sequence_layout_descriptor.kind.value,
+            sequence_layout_protocol=ctx.sequence_layout_descriptor.protocol,
+            sequence_layout_version=ctx.sequence_layout_descriptor.version,
         )
         return {"draft.attn.0": md}, None
 
@@ -1586,7 +1793,7 @@ def test_build_draft_attn_metadata_propagates_chunk_layout_descriptor(device):
                 [0, 2, 2], dtype=torch.int32, device=device
             ),
             position_ids_override=None,
-            sequence_layout_descriptor=descriptor,
+            sequence_layout_descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
         ),
     )
 
@@ -1598,7 +1805,7 @@ def test_build_draft_attn_metadata_propagates_chunk_layout_descriptor(device):
         num_tokens_padded=3,
     )
 
-    assert captured_descriptors == [descriptor]
+    assert captured_descriptors == [PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR]
 
 
 def _target_md_chunk(device, attn_metadata, position_ids_override=None):
@@ -1619,7 +1826,7 @@ def _target_md_chunk(device, attn_metadata, position_ids_override=None):
                 [0, 2, 2], dtype=torch.int32, device=device
             ),
             position_ids_override=position_ids_override,
-            sequence_layout_descriptor=SequenceLayoutDescriptor(),
+            sequence_layout_descriptor=DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
         ),
         attn_metadata=attn_metadata,
     )
@@ -2285,6 +2492,9 @@ def test_propose_index_share_survives_dp_padding_first_pass(monkeypatch):
         num_reqs_max_model_len=2,
         num_reqs_most_model_len=None,
         _hidden_states_dtype=torch.float32,
+        pcp_manager=None,
+        kv_cache_config=None,
+        sequence_layout_planner=AllSequenceLayoutPlanner(),
         _dp_lockstep_enabled=lambda: True,
         _dp_step_num_chunks=2,
         _dp_target_bucket=2,

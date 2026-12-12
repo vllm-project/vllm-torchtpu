@@ -215,6 +215,7 @@ from vllm_torchtpu.runner.model_adapters import (
     select_model_adapter,
 )
 from vllm_torchtpu.runner.pcp import PcpManager, validate_pcp_manager_layers
+from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpecDecodeMetadata,
     SpeculativeDecodingManager,
@@ -3819,21 +3820,23 @@ class TPUModelRunner(GPUModelRunner):
             num_reqs, self.max_num_reqs
         )
 
-        prepare_kwargs = dict(
-            runner=self,
-            scheduler_output=scheduler_output,
-            start_index=start_index,
-            num_reqs=num_reqs,
-            num_scheduled_tokens_per_req=num_scheduled_tokens_per_req,
-            total_num_scheduled_tokens=int(total_num_scheduled_tokens),
-            use_max_model_len=use_max_model_len,
-            target_num_reqs=target_num_reqs,
-            padded_num_reqs=padded_num_reqs,
-        )
         if self.pcp_manager is not None:
-            self.pcp_manager.prepare_real(**prepare_kwargs)
+            self.pcp_manager.prepare_real(
+                runner=self,
+                scheduler_output=scheduler_output,
+                start_index=start_index,
+                num_reqs=num_reqs,
+                num_scheduled_tokens_per_req=num_scheduled_tokens_per_req,
+                total_num_scheduled_tokens=int(total_num_scheduled_tokens),
+                target_num_reqs=target_num_reqs,
+                padded_num_reqs=padded_num_reqs,
+            )
             pcp_plan = self.pcp_manager.sharding_plan
-            layout_plan = pcp_plan.sequence_layout_plan
+            layout_plan = (
+                self.pcp_manager.draft_layout()
+                if self.speculative_config is not None
+                else None
+            )
             layout_descriptor = self.pcp_manager.sequence_layout_descriptor
             meta_num_reqs = pcp_plan.local_num_reqs
             global_num_tokens = pcp_plan.global_num_tokens
@@ -3844,9 +3847,20 @@ class TPUModelRunner(GPUModelRunner):
             logits_indices_cpu = pcp_plan.logits_indices_cpu
             # Tokens are repacked rank-major, so there is no padding tail.
             zero_pad_tail = False
+            self._last_sequence_layout_plan = None
         else:
             assert self.sequence_layout_planner is not None
-            layout_plan = self.sequence_layout_planner.prepare_real(**prepare_kwargs)
+            layout_plan = self.sequence_layout_planner.prepare_real(
+                runner=self,
+                scheduler_output=scheduler_output,
+                start_index=start_index,
+                num_reqs=num_reqs,
+                num_scheduled_tokens_per_req=num_scheduled_tokens_per_req,
+                total_num_scheduled_tokens=int(total_num_scheduled_tokens),
+                use_max_model_len=use_max_model_len,
+                target_num_reqs=target_num_reqs,
+                padded_num_reqs=padded_num_reqs,
+            )
             pcp_plan = None
             layout_descriptor = layout_plan.descriptor
             meta_num_reqs = num_reqs
@@ -3859,7 +3873,7 @@ class TPUModelRunner(GPUModelRunner):
             local_token_slice = layout_plan.token_slice
             logits_indices_cpu = layout_plan.logits_indices_cpu
             zero_pad_tail = layout_plan.kind is SequenceLayoutKind.ALL
-        self._last_sequence_layout_plan = layout_plan
+            self._last_sequence_layout_plan = layout_plan
         request_major_input_ids = None
         if self._pcp_enabled and self._mtp_enabled:
             assert request_major_input_ids_cpu is not None
@@ -4147,7 +4161,8 @@ class TPUModelRunner(GPUModelRunner):
             )
 
         is_all_layout = (
-            layout_plan is not None and layout_plan.kind is SequenceLayoutKind.ALL
+            self.pcp_manager is None
+            and layout_descriptor.kind is SequenceLayoutKind.ALL
         )
         host_schedule = (
             bounded_replay.build_host_schedule_snapshot(
@@ -4407,9 +4422,7 @@ class TPUModelRunner(GPUModelRunner):
     def _pp_forward_rows(self, scheduler_output: "SchedulerOutput") -> list[int]:
         """The padded token count of each forward this step runs, in order,
         as _prepare_inputs sizes them, without staging any tensors."""
-        # The PCP manager rejects pipeline parallelism.
         planner = self.sequence_layout_planner
-        assert planner is not None
         num_reqs = self.input_batch.num_reqs
         rows: list[int] = []
         all_counts = [
@@ -4425,14 +4438,22 @@ class TPUModelRunner(GPUModelRunner):
                 assert self.num_reqs_most_model_len is not None
                 chunk_reqs = self.num_reqs_most_model_len
             counts = counts[:chunk_reqs]
-            rows.append(
-                planner.padded_num_tokens(
+            if self.pcp_manager is not None:
+                padded = self.pcp_manager.chunk_local_padded_num_tokens(
                     runner=self,
                     scheduler_output=scheduler_output,
                     start_index=start_index,
                     num_scheduled_tokens_per_req=np.array(counts, dtype=np.int32),
                 )
-            )
+            else:
+                assert planner is not None
+                padded = planner.padded_num_tokens(
+                    runner=self,
+                    scheduler_output=scheduler_output,
+                    start_index=start_index,
+                    num_scheduled_tokens_per_req=np.array(counts, dtype=np.int32),
+                )
+            rows.append(padded)
             start_index += len(counts)
         return rows
 
@@ -4670,8 +4691,19 @@ class TPUModelRunner(GPUModelRunner):
         local_num_chunks, local_max_chunk_reqs = self._count_input_chunks(
             scheduler_output
         )
+        dp_local_num_tokens = scheduler_output.total_num_scheduled_tokens
+        if self.pcp_manager is not None and self._dp_lockstep_enabled():
+            # Clear the prior step's DP bucket before sizing this step's
+            # rank-local token count against the narrowed PCP compile buckets.
+            self._dp_target_bucket = None
+            dp_local_num_tokens = (
+                self.pcp_manager.step_global_padded_num_tokens(
+                    runner=self, scheduler_output=scheduler_output
+                )
+                // self.pcp_manager.sharding_plan.pcp_size
+            )
         self._dp_target_bucket, target_num_chunks = self._dp_coordinated_step(
-            scheduler_output.total_num_scheduled_tokens,
+            dp_local_num_tokens,
             local_num_chunks,
             local_num_reqs=local_max_chunk_reqs,
             has_encoder_inputs=bool(scheduler_output.scheduled_encoder_inputs),
@@ -4716,7 +4748,7 @@ class TPUModelRunner(GPUModelRunner):
         if self.phase_based_profiler:
             self.batch_counter += 1
             if self.pcp_manager is not None:
-                padded_total_tokens = self.pcp_manager.padded_num_tokens(
+                padded_total_tokens = self.pcp_manager.step_global_padded_num_tokens(
                     runner=self,
                     scheduler_output=scheduler_output,
                 )
@@ -5007,15 +5039,28 @@ class TPUModelRunner(GPUModelRunner):
                     "KV store NaN checking requires forward hidden states or "
                     "intermediate tensors"
                 )
-                plan = self._last_sequence_layout_plan
-                assert plan is not None, (
-                    "A real forward chunk must have a sequence layout plan"
-                )
+                local_to_request_major: np.ndarray | None = None
+                if self.pcp_manager is not None:
+                    local_to_request_major = (
+                        self.pcp_manager.local_to_request_major_token_indices
+                    )
+                    assert local_to_request_major is not None, (
+                        "KV store NaN checking requires PCP local-to-request-major "
+                        "token indices."
+                    )
+                else:
+                    plan = self._last_sequence_layout_plan
+                    assert plan is not None, (
+                        "A real forward chunk must have a sequence layout plan"
+                    )
+                    packed_to_request = plan._packed_to_request_major_token_indices
+                    if packed_to_request is not None:
+                        local_to_request_major = packed_to_request[plan.token_slice]
                 nan_check.record(
                     hidden_states,
                     tuple(self.input_batch.req_ids[start_index:end_index]),
                     self.query_start_loc_np[: num_reqs + 1],
-                    plan,
+                    local_to_request_major,
                 )
 
             if not self._pp_is_last:
@@ -5137,9 +5182,17 @@ class TPUModelRunner(GPUModelRunner):
             if is_draft_model:
                 assert isinstance(hidden_states, torch.Tensor)
                 # Capture this chunk's draft inputs while they are valid.
-                assert draft_sequence_layout_plan is not None, (
-                    "the PCP manager does not support speculative decoding"
-                )
+                if self.pcp_manager is not None:
+                    if not isinstance(draft_sequence_layout_plan, PcpDraftLayout):
+                        raise NotImplementedError(
+                            "Active PCP sharding plan does not support "
+                            "speculative decoding."
+                        )
+                    pcp_draft_layout: PcpDraftLayout | None = draft_sequence_layout_plan
+                else:
+                    pcp_draft_layout = _pcp_draft_layout_from_sequence_layout_plan(
+                        draft_sequence_layout_plan
+                    )
                 draft_chunk = DraftChunkInputs(
                     input_ids=(
                         request_major_input_ids
@@ -5161,7 +5214,7 @@ class TPUModelRunner(GPUModelRunner):
                         else None
                     ),
                     attn_metadata=attn_metadata,
-                    sequence_layout_plan=draft_sequence_layout_plan,
+                    pcp_draft_layout=pcp_draft_layout,
                 )
                 draft_chunks.append(draft_chunk)
 
@@ -10841,6 +10894,27 @@ def _get_padded_token_len(paddings: list[int], x: int) -> int:
             f"bucket {paddings[-1]} (available paddings: {paddings})"
         )
     return paddings[index]
+
+
+def _pcp_draft_layout_from_sequence_layout_plan(
+    plan: Any,
+) -> PcpDraftLayout | None:
+    """Convert a legacy partial SequenceLayoutPlan to a PcpDraftLayout."""
+    if plan is None or plan.kind is SequenceLayoutKind.ALL:
+        return None
+    packed_to_request = plan._packed_to_request_major_token_indices
+    request_to_packed = plan._request_major_to_packed_token_indices
+    if packed_to_request is None or request_to_packed is None:
+        return None
+    local_start = int(plan.token_slice.start or 0)
+    local_end = int(plan.token_slice.stop)
+    return PcpDraftLayout.from_mappings(
+        local_to_request_major=packed_to_request[local_start:local_end],
+        request_to_packed=request_to_packed,
+        local_start=local_start,
+        local_end=local_end,
+        global_padded_num_tokens=plan.global_padded_num_tokens,
+    )
 
 
 def _get_padded_num_kv_cache_update_slices(

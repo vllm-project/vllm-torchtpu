@@ -18,22 +18,32 @@ import numpy as np
 import pytest
 import torch
 
-import vllm_torchtpu.layers.core.sequence_layout as sequence_layout
+import vllm_torchtpu.runner.pcp.sharding_plan as pcp_sharding_plan
+from tests.runner.runner_input_test_utils import (
+    _make_runner,
+)
+from tests.runner.runner_input_test_utils import (
+    _scheduler_output as _runner_scheduler_output,
+)
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
     build_pcp_logits_indices,
     build_pcp_rank_major_token_order,
 )
 from vllm_torchtpu.layers.core.pcp_sequence_layout import (
-    PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
     PcpSequenceLayoutEligibility,
     PcpSequenceLayoutMode,
     PcpSequenceLayoutPlanner,
+    ensure_host_token_buffer_capacity,
 )
 from vllm_torchtpu.layers.core.sequence_layout import (
+    PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
     AllSequenceLayoutPlanner,
-    SequenceLayoutDescriptor,
     SequenceLayoutKind,
     SequenceLayoutPlan,
+)
+from vllm_torchtpu.runner.tpu_runner import (
+    TPUModelRunner,
+    _pcp_draft_layout_from_sequence_layout_plan,
 )
 
 
@@ -340,10 +350,14 @@ def test_pcp_token_orders_are_inverses_and_each_request_has_one_owner(
             _request_major_to_packed_token_indices=request_to_packed,
         )
 
-        local_tokens, local_gathers = plan.localize_token_tensor_and_gather_indices(
-            request_tokens,
-            request_gathers,
-            num_valid_gathers=len(q_lens),
+        draft_layout = _pcp_draft_layout_from_sequence_layout_plan(plan)
+        assert draft_layout is not None
+        local_tokens, local_gathers = (
+            draft_layout.localize_token_tensor_and_gather_indices(
+                request_tokens,
+                request_gathers,
+                num_valid_gathers=len(q_lens),
+            )
         )
         if plan.local_num_tokens == 0:
             torch.testing.assert_close(local_tokens, torch.zeros_like(local_tokens))
@@ -385,7 +399,7 @@ def test_partial_plan_buckets_mapping_before_device_copy(
         return tensor(data, *args, **kwargs)
 
     # Observe the actual host-to-device boundary while running the real ops.
-    monkeypatch.setattr(sequence_layout.torch, "tensor", record_tensor)
+    monkeypatch.setattr(pcp_sharding_plan.torch, "tensor", record_tensor)
     for rank in range(2):
         local_start = rank * 3
         plan = SequenceLayoutPlan(
@@ -401,7 +415,9 @@ def test_partial_plan_buckets_mapping_before_device_copy(
             _request_major_to_packed_token_indices=request_to_packed,
         )
         host_arrays.clear()
-        _, local_gathers = plan.localize_token_tensor_and_gather_indices(
+        draft_layout = _pcp_draft_layout_from_sequence_layout_plan(plan)
+        assert draft_layout is not None
+        _, local_gathers = draft_layout.localize_token_tensor_and_gather_indices(
             request_tokens, request_gathers, num_valid_gathers=2
         )
         # Both copies use layout capacities, even when the real token count
@@ -441,47 +457,44 @@ def test_partial_plan_ignores_padded_request_aligned_gathers():
             _request_major_to_packed_token_indices=request_to_packed,
         )
 
-        local_tokens, local_gathers = plan.localize_token_tensor_and_gather_indices(
-            request_tokens, request_gathers, num_valid_gathers=2
+        draft_layout = _pcp_draft_layout_from_sequence_layout_plan(plan)
+        assert draft_layout is not None
+        local_tokens, local_gathers = (
+            draft_layout.localize_token_tensor_and_gather_indices(
+                request_tokens, request_gathers, num_valid_gathers=2
+            )
         )
 
         torch.testing.assert_close(local_tokens, expected_tokens)
         torch.testing.assert_close(local_gathers, expected_gathers)
 
 
-def _carry_plan(descriptor: SequenceLayoutDescriptor) -> SequenceLayoutPlan:
+def _carry_plan() -> SequenceLayoutPlan:
     return SequenceLayoutPlan(
-        descriptor=descriptor,
+        descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
         token_slice=slice(0, 3),
         global_num_tokens=3,
         global_padded_num_tokens=3,
         local_num_tokens=3,
         local_padded_num_tokens=3,
+        _packed_to_request_major_token_indices=np.arange(3, dtype=np.int64),
+        _request_major_to_packed_token_indices=np.arange(3, dtype=np.int64),
     )
 
 
-def test_default_plan_skips_pcp_carry_collective(monkeypatch):
+def test_default_plan_returns_no_pcp_draft_layout():
     plan = AllSequenceLayoutPlanner().prepare_dummy(
         num_tokens=3,
         num_reqs=3,
         kv_cache_initialized=False,
     )
-    local_tensor = torch.tensor([[99.0], [20.0], [7.0]])
-    owner_mask = torch.tensor([False, True, False])
-    monkeypatch.setattr(
-        sequence_layout,
-        "_pcp_all_reduce_sum",
-        lambda _tensor: pytest.fail("default layout entered PCP collective"),
-        raising=False,
-    )
-
-    result = plan.aggregate_request_aligned_tensor(local_tensor, owner_mask)
-
-    torch.testing.assert_close(result, local_tensor)
+    assert _pcp_draft_layout_from_sequence_layout_plan(plan) is None
 
 
 def test_pcp_plan_masks_non_owner_before_request_aligned_reduce(monkeypatch):
-    plan = _carry_plan(PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR)
+    plan = _carry_plan()
+    draft_layout = _pcp_draft_layout_from_sequence_layout_plan(plan)
+    assert draft_layout is not None
     local_tensor = torch.tensor([[99.0], [20.0], [7.0]])
     owner_mask = torch.tensor([False, True, False])
     reduced_inputs = []
@@ -492,11 +505,9 @@ def test_pcp_plan_masks_non_owner_before_request_aligned_reduce(monkeypatch):
         remote_owner[0, 0] = 10
         return masked_tensor + remote_owner
 
-    monkeypatch.setattr(
-        sequence_layout, "_pcp_all_reduce_sum", fake_reduce, raising=False
-    )
+    monkeypatch.setattr(pcp_sharding_plan, "all_reduce_sum", fake_reduce, raising=False)
 
-    result = plan.aggregate_request_aligned_tensor(local_tensor, owner_mask)
+    result = draft_layout.aggregate_request_aligned_tensor(local_tensor, owner_mask)
 
     torch.testing.assert_close(reduced_inputs[0], torch.tensor([[0.0], [20.0], [0.0]]))
     torch.testing.assert_close(result, torch.tensor([[10.0], [20.0], [0.0]]))
@@ -705,7 +716,9 @@ def test_pcp_sequence_layout_planner_returns_partial_plan(monkeypatch):
         plan._request_major_to_packed_token_indices,
         np.concatenate((np.arange(16), np.arange(256, 265))),
     )
-    local_tokens, local_gathers = plan.localize_token_tensor_and_gather_indices(
+    draft_layout = _pcp_draft_layout_from_sequence_layout_plan(plan)
+    assert draft_layout is not None
+    local_tokens, local_gathers = draft_layout.localize_token_tensor_and_gather_indices(
         torch.arange(25, dtype=torch.int32),
         torch.tensor([24]),
         num_valid_gathers=1,
@@ -878,3 +891,124 @@ def test_all_planner_padded_num_tokens_follows_the_dp_bucket(
     )
 
     assert padded == plan.local_padded_num_tokens == expected
+
+
+def test_ensure_host_token_buffer_capacity_grows_all_staging_buffers():
+    r = _make_runner(
+        num_computed_tokens=[0],
+        prompt_tokens=[8],
+        scheduled_tokens=[8],
+        token_paddings=[16],
+        uses_mrope=True,
+        pcp_size=1,
+        block_size=16,
+    )
+    r.supports_mm_inputs = True
+    r.is_mm_embed_cpu = torch.zeros(16, dtype=torch.bool)
+    r.input_ids_cpu[:4] = torch.tensor([11, 22, 33, 44], dtype=torch.int32)
+    r.positions_cpu[:4] = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
+    r.is_mm_embed_cpu[2] = True
+    r.mrope_positions.cpu[:, :4] = 7
+
+    ensure_host_token_buffer_capacity(r, 64)
+    assert r.input_ids_cpu.shape == (64,)
+    assert r.positions_cpu.shape == (64,)
+    assert r.positions_np.shape == (64,)
+    assert r.is_mm_embed_cpu.shape == (64,)
+    assert r.mrope_positions.cpu.shape == (3, 65)
+    assert r.arange_np.shape == (64,)
+    assert r.input_ids_cpu[:4].tolist() == [11, 22, 33, 44]
+    assert r.positions_np[:4].tolist() == [1, 2, 3, 4]
+    assert bool(r.is_mm_embed_cpu[2]) is True
+    assert torch.all(r.mrope_positions.cpu[:, :4] == 7)
+
+
+def test_mrope_second_chunk_shifts_positions_and_reserves_full_step(monkeypatch):
+    from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
+
+    scheduled = [5, 7]
+    r = _make_runner(
+        num_computed_tokens=[0, 0],
+        prompt_tokens=[5, 7],
+        scheduled_tokens=scheduled,
+        token_paddings=[8],
+        uses_mrope=True,
+        pcp_size=4,
+        block_size=16,
+    )
+    r.requests = {
+        "req0": SimpleNamespace(
+            prompt_token_ids=list(range(5)),
+            prompt_embeds=None,
+            mrope_positions=torch.stack(
+                [
+                    torch.arange(0, 5, dtype=torch.int32),
+                    torch.arange(1000, 1005, dtype=torch.int32),
+                    torch.arange(2000, 2005, dtype=torch.int32),
+                ]
+            ),
+            mrope_position_delta=0,
+        ),
+        "req1": SimpleNamespace(
+            prompt_token_ids=list(range(7)),
+            prompt_embeds=None,
+            mrope_positions=torch.stack(
+                [
+                    torch.arange(5, 12, dtype=torch.int32),
+                    torch.arange(1005, 1012, dtype=torch.int32),
+                    torch.arange(2005, 2012, dtype=torch.int32),
+                ]
+            ),
+            mrope_position_delta=0,
+        ),
+    }
+    r._calc_mrope_positions = GPUModelRunner._calc_mrope_positions.__get__(r)
+    r.num_reqs_max_model_len = 1
+    # Legacy PCP: compile bucket (8) < full step (12); chunk 0 must grow
+    # mrope_positions before _calc_mrope_positions writes all 12 columns.
+    assert r.mrope_positions.cpu.shape[1] == 9
+    monkeypatch.setattr(
+        "vllm_torchtpu.layers.core.pcp_sequence_layout._get_native_pcp_rank",
+        lambda: 0,
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.layers.core.pcp_sequence_layout._get_native_pcp_world_size",
+        lambda: 4,
+    )
+    TPUModelRunner._prepare_inputs(r, _runner_scheduler_output(scheduled), 0, 0)
+    assert r.mrope_positions.cpu.shape[1] >= 13
+
+    # Non-PCP chunk 1 shifts columns [5:12] to [0:7] using real _calc_mrope_positions.
+    r_plain = _make_runner(
+        num_computed_tokens=[0, 0],
+        prompt_tokens=[5, 7],
+        scheduled_tokens=scheduled,
+        token_paddings=[16],
+        uses_mrope=True,
+        pcp_size=1,
+        block_size=16,
+    )
+    r_plain.requests = r.requests
+    r_plain._calc_mrope_positions = GPUModelRunner._calc_mrope_positions.__get__(
+        r_plain
+    )
+    r_plain.num_reqs_max_model_len = 1
+    TPUModelRunner._prepare_inputs(r_plain, _runner_scheduler_output(scheduled), 1, 0)
+    expected = torch.stack(
+        [
+            torch.arange(5, 12, dtype=torch.int32),
+            torch.arange(1005, 1012, dtype=torch.int32),
+            torch.arange(2005, 2012, dtype=torch.int32),
+        ]
+    )
+    assert torch.equal(r_plain.position_ids[:, :7], expected)
+
+    # Undersized non-growing buffer reaches the runner's shift bounds check.
+    r_plain.mrope_positions = r_plain._make_buffer(3, 8, dtype=torch.int32)
+    r_plain._calc_mrope_positions = lambda _so: None
+    with pytest.raises(
+        ValueError, match="mrope_positions buffer.*smaller than chunk end offset"
+    ):
+        TPUModelRunner._prepare_inputs(
+            r_plain, _runner_scheduler_output(scheduled), 1, 0
+        )

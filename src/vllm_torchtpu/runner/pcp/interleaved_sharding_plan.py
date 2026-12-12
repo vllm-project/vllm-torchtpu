@@ -19,42 +19,229 @@ of `cp_kv_cache_interleave_size` tokens for streamed PCP attention and GDN.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.pcp import all_gather_equal_tokens
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.kernel import (
     PCP_STREAMING_RPA_LOCAL_COMPILE_TOKEN_MULTIPLE,
 )
-from vllm_torchtpu.layers.core.pcp_sequence_layout import (
-    PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
-    PcpSequenceLayoutEligibility,
-    PcpSequenceLayoutPlanner,
+from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
+    apply_pcp_rank_major_token_order as _apply_pcp_rank_major_token_order,
 )
-from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutPlan
+from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
+    build_pcp_logits_indices as _build_pcp_logits_indices,
+)
+from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
+    pcp_local_token_counts,
+)
+from vllm_torchtpu.layers.core.sequence_layout import (
+    PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
+)
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
 from vllm_torchtpu.platforms.pcp_validation import (
     interleaved_max_local_tokens,
     validate_interleaved_pcp_params,
 )
 from vllm_torchtpu.runner.pcp.sharding_plan import (
+    PcpDraftLayout,
     PcpShardingPlan,
     assert_host_token_buffer_capacity,
+    round_up_to_bucket,
 )
 
 if TYPE_CHECKING:
     from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
+
+logger = init_logger(__name__)
+
+
+@dataclass(frozen=True)
+class _ChunkTokenCounts:
+    q_lens: np.ndarray
+    absolute_query_starts: np.ndarray
+    token_owner_starts: np.ndarray
+    local_counts: np.ndarray
+    local_padded_tokens: int
+
+
+@dataclass(frozen=True)
+class _PackedInterleavedPcpChunk:
+    local_token_slice: slice
+    global_padded_tokens: int
+    local_padded_tokens: int
+    local_num_tokens: int
+    local_start: int
+    local_end: int
+    num_chunk_reqs: int
+    request_major_to_packed: np.ndarray
+    packed_to_request_major: np.ndarray
+    logits_indices_cpu: torch.Tensor
+    logits_local_indices_cpu: torch.Tensor
+    logits_owner_mask_cpu: torch.Tensor
+
+
+def _debug_pcp_layout_window(
+    runner: Any,
+    *,
+    pcp_rank: int,
+    local_token_slice: slice,
+    local_padded_tokens: int,
+    logits_indices: np.ndarray,
+) -> dict[str, Any]:
+    local_ids = runner.input_ids_cpu[local_token_slice]
+    local_positions = runner.positions_cpu[local_token_slice]
+    selected_windows = []
+    rank_start = pcp_rank * local_padded_tokens
+    rank_end = rank_start + local_padded_tokens
+    for index in logits_indices.tolist():
+        index = int(index)
+        if rank_start <= index < rank_end:
+            local_offset = index - rank_start
+            start = max(0, local_offset - 8)
+            end = min(local_padded_tokens, local_offset + 9)
+            selected_windows.append(
+                {
+                    "global_index": index,
+                    "local_offset": local_offset,
+                    "ids": local_ids[start:end].tolist(),
+                    "positions": local_positions[start:end].tolist(),
+                }
+            )
+    head = min(40, local_padded_tokens)
+    return {
+        "head_ids": local_ids[:head].tolist(),
+        "head_positions": local_positions[:head].tolist(),
+        "selected_windows": selected_windows,
+    }
+
+
+def pack_interleaved_pcp_chunk(
+    *,
+    runner: Any,
+    q_lens: np.ndarray,
+    pcp_size: int,
+    pcp_rank: int,
+    interleave_size: int,
+    local_padded_tokens: int,
+    token_owner_starts: np.ndarray,
+    absolute_query_starts: np.ndarray,
+    local_counts: np.ndarray,
+    padded_num_reqs: int,
+) -> _PackedInterleavedPcpChunk:
+    """Repack host staging buffers rank-major and compute PCP logits indices."""
+    padded_total_num_scheduled_tokens = local_padded_tokens * pcp_size
+    mrope_slice = None
+    if runner.uses_mrope:
+        mrope_slice = runner.mrope_positions.cpu[
+            :, :padded_total_num_scheduled_tokens
+        ].numpy()
+    request_major_to_packed = _apply_pcp_rank_major_token_order(
+        runner.input_ids_cpu[:padded_total_num_scheduled_tokens].numpy(),
+        runner.positions_np[:padded_total_num_scheduled_tokens],
+        q_lens,
+        pcp_size,
+        interleave_size,
+        padded_total_num_scheduled_tokens,
+        mrope_slice,
+        token_owner_start_offsets_per_req=token_owner_starts,
+    )
+    packed_to_request_major = np.full(
+        padded_total_num_scheduled_tokens, -1, dtype=np.int64
+    )
+    packed_to_request_major[request_major_to_packed] = np.arange(
+        request_major_to_packed.size, dtype=np.int64
+    )
+
+    local_total_tokens = int(local_counts[pcp_rank])
+    local_start = pcp_rank * local_padded_tokens
+    local_end = local_start + local_padded_tokens
+    local_token_slice = slice(local_start, local_end)
+
+    pcp_logits_indices = _build_pcp_logits_indices(
+        q_lens,
+        pcp_size,
+        interleave_size,
+        padded_total_num_scheduled_tokens,
+        token_owner_start_offsets_per_req=token_owner_starts,
+    ).astype(np.int32)
+    num_chunk_reqs = int(q_lens.size)
+    logits_indices_cpu = torch.full(
+        (padded_num_reqs,), -1, dtype=torch.int32, device="cpu"
+    )
+    logits_indices_cpu[:num_chunk_reqs] = torch.from_numpy(pcp_logits_indices)
+    logits_owner_mask_np = (pcp_logits_indices >= local_start) & (
+        pcp_logits_indices < local_end
+    )
+    logits_local_indices_np = np.zeros(num_chunk_reqs, dtype=np.int32)
+    logits_local_indices_np[logits_owner_mask_np] = (
+        pcp_logits_indices[logits_owner_mask_np] - local_start
+    )
+    logits_local_indices_cpu = torch.zeros(
+        (padded_num_reqs,), dtype=torch.int32, device="cpu"
+    )
+    logits_local_indices_cpu[:num_chunk_reqs] = torch.from_numpy(
+        logits_local_indices_np
+    )
+    logits_owner_mask_cpu = torch.zeros(
+        (padded_num_reqs,), dtype=torch.bool, device="cpu"
+    )
+    logits_owner_mask_cpu[:num_chunk_reqs] = torch.from_numpy(logits_owner_mask_np)
+
+    if envs.VLLM_TPU_DEBUG_PCP_LAYOUT:
+        layout_debug = _debug_pcp_layout_window(
+            runner,
+            pcp_rank=pcp_rank,
+            local_token_slice=local_token_slice,
+            local_padded_tokens=local_padded_tokens,
+            logits_indices=pcp_logits_indices,
+        )
+        logger.warning(
+            "PCP_LAYOUT_DEBUG rank=%s scheduled=%s absolute_q_starts=%s "
+            "token_owner_starts=%s "
+            "local_counts=%s local_padded=%s global_padded=%s logits=%s "
+            "query_start=%s seq_lens=%s layout=%s",
+            pcp_rank,
+            q_lens.tolist(),
+            absolute_query_starts.tolist(),
+            token_owner_starts.tolist(),
+            local_counts.tolist(),
+            local_padded_tokens,
+            padded_total_num_scheduled_tokens,
+            pcp_logits_indices.tolist(),
+            np.cumsum(np.concatenate([np.array([0], dtype=np.int32), q_lens])).tolist(),
+            runner.seq_lens_np[:num_chunk_reqs].copy().tolist(),
+            layout_debug,
+        )
+
+    return _PackedInterleavedPcpChunk(
+        local_token_slice=local_token_slice,
+        global_padded_tokens=padded_total_num_scheduled_tokens,
+        local_padded_tokens=local_padded_tokens,
+        local_num_tokens=local_total_tokens,
+        local_start=local_start,
+        local_end=local_end,
+        num_chunk_reqs=num_chunk_reqs,
+        request_major_to_packed=request_major_to_packed,
+        packed_to_request_major=packed_to_request_major,
+        logits_indices_cpu=logits_indices_cpu,
+        logits_local_indices_cpu=logits_local_indices_cpu,
+        logits_owner_mask_cpu=logits_owner_mask_cpu,
+    )
 
 
 class InterleavedPcpShardingPlan(PcpShardingPlan):
     """Interleaved round-robin PCP token sharding plan (`dcp_size == 1`)."""
 
     plan_name = PcpShardingPlanName.INTERLEAVED
-    sequence_layout_descriptor = PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
     requires_backend_preinit = True
     local_compile_token_multiple = PCP_STREAMING_RPA_LOCAL_COMPILE_TOKEN_MULTIPLE
+    sequence_layout_descriptor = PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
 
     def __init__(
         self,
@@ -69,59 +256,141 @@ class InterleavedPcpShardingPlan(PcpShardingPlan):
             raise ValueError(f"pcp_rank must be in [0, {pcp_size}), got {pcp_rank}.")
         super().__init__(pcp_size=pcp_size, pcp_rank=pcp_rank, dcp_size=1)
         self.interleave_size = int(interleave_size)
-        self._planner = PcpSequenceLayoutPlanner(
-            PcpSequenceLayoutEligibility(
-                pcp_size=self.pcp_size,
-                interleave_size=self.interleave_size,
-                dcp_size=1,
-            ),
-            pcp_rank=self.pcp_rank,
-            reserve_host_buffers=assert_host_token_buffer_capacity,
-        )
         self._max_local_num_tokens = interleaved_max_local_tokens(
             max_num_batched_tokens, self.pcp_size, self.interleave_size
         )
+
+    def _reset_step_state(self) -> None:
+        super()._reset_step_state()
+        self._request_major_to_packed: np.ndarray | None = None
 
     @property
     def max_local_num_tokens(self) -> int:
         return self._max_local_num_tokens
 
-    def padded_num_tokens(
+    def _evaluate_chunk(
+        self,
+        *,
+        runner: Any,
+        start_index: int,
+        num_reqs: int,
+        num_scheduled_tokens_per_req: Any,
+    ) -> _ChunkTokenCounts | None:
+        scheduled = np.asarray(num_scheduled_tokens_per_req, dtype=np.int64)
+        if scheduled.ndim != 1:
+            raise ValueError("num_scheduled_tokens_per_req must be a 1D array.")
+        if scheduled.size < num_reqs:
+            raise ValueError(
+                "num_scheduled_tokens_per_req must cover every request in the chunk."
+            )
+
+        input_batch = runner.input_batch
+        req_ids = input_batch.req_ids[start_index : start_index + num_reqs]
+        if len(req_ids) < num_reqs:
+            raise ValueError(
+                "input_batch.req_ids does not cover the requested chunk: "
+                f"start_index={start_index}, num_reqs={num_reqs}, "
+                f"available={len(req_ids)}."
+            )
+        q_lens_list: list[int] = []
+        absolute_query_starts_list: list[int] = []
+        crosses_boundary = False
+        seen_empty_slot = False
+        for chunk_offset, req_id in enumerate(req_ids):
+            scheduled_tokens = int(scheduled[chunk_offset])
+            if req_id is None:
+                if scheduled_tokens != 0:
+                    raise ValueError(
+                        "Scheduled tokens cannot be assigned to an empty request "
+                        f"slot: chunk_offset={chunk_offset}, "
+                        f"scheduled_tokens={scheduled_tokens}."
+                    )
+                seen_empty_slot = True
+                continue
+            if seen_empty_slot:
+                raise ValueError(
+                    "Live requests cannot follow empty request slots in a chunk: "
+                    f"chunk_offset={chunk_offset}, req_id={req_id!r}."
+                )
+            req_index = input_batch.req_id_to_index[req_id]
+            computed_tokens = int(input_batch.num_computed_tokens_cpu[req_index])
+            q_lens_list.append(scheduled_tokens)
+            absolute_query_starts_list.append(computed_tokens)
+            if scheduled_tokens > 0:
+                prompt_tokens = int(input_batch.num_prompt_tokens[req_index])
+                if (
+                    computed_tokens < prompt_tokens
+                    and computed_tokens + scheduled_tokens > prompt_tokens
+                ):
+                    crosses_boundary = True
+
+        if not q_lens_list or not any(n > 0 for n in q_lens_list):
+            return None
+        if crosses_boundary:
+            raise NotImplementedError(
+                "Interleaved PCP does not support prompt/decode "
+                "boundary-crossing schedules yet."
+            )
+
+        if any(n <= 0 for n in q_lens_list):
+            raise NotImplementedError(
+                "PCP streaming requires scheduled query tokens for every "
+                "request in the chunk."
+            )
+
+        q_lens = np.asarray(q_lens_list, dtype=np.int32)
+        absolute_query_starts = np.asarray(absolute_query_starts_list, dtype=np.int64)
+        token_owner_starts = np.zeros(q_lens.shape, dtype=np.int64)
+        if q_lens.size > 1:
+            np.cumsum(q_lens[:-1], dtype=np.int64, out=token_owner_starts[1:])
+        local_counts = pcp_local_token_counts(
+            q_lens,
+            self.pcp_size,
+            self.interleave_size,
+            token_owner_start_offsets_per_req=token_owner_starts,
+        )
+        local_required_tokens = int(local_counts.max(initial=0))
+        local_padded_tokens = round_up_to_bucket(
+            runner.num_tokens_paddings, local_required_tokens
+        )
+        dp_target_bucket = runner._dp_target_bucket
+        if dp_target_bucket is not None and dp_target_bucket > local_padded_tokens:
+            local_padded_tokens = int(dp_target_bucket)
+        if runner.max_num_tokens is not None and local_padded_tokens > int(
+            runner.max_num_tokens
+        ):
+            raise ValueError(
+                "PCP local padded token length exceeds runner max token "
+                f"buffer: {local_padded_tokens=} "
+                f"max_num_tokens={int(runner.max_num_tokens)}."
+            )
+        return _ChunkTokenCounts(
+            q_lens=q_lens,
+            absolute_query_starts=absolute_query_starts,
+            token_owner_starts=token_owner_starts,
+            local_counts=local_counts,
+            local_padded_tokens=local_padded_tokens,
+        )
+
+    def chunk_local_padded_num_tokens(
         self,
         *,
         runner: Any,
         scheduler_output: Any,
+        start_index: int,
+        num_scheduled_tokens_per_req: Any,
     ) -> int:
-        num_reqs = runner.input_batch.num_reqs
-        req_ids = runner.input_batch.req_ids[:num_reqs]
-        q_lens = np.array(
-            [int(scheduler_output.num_scheduled_tokens[req_id]) for req_id in req_ids],
-            dtype=np.int32,
-        )
-        if q_lens.size == 0 or int(q_lens.sum()) <= 0:
-            return 0
-        local_padded = self._planner.padded_num_tokens(
+        del scheduler_output
+        scheduled = np.asarray(num_scheduled_tokens_per_req, dtype=np.int32)
+        chunk = self._evaluate_chunk(
             runner=runner,
-            scheduler_output=scheduler_output,
-            start_index=0,
-            num_scheduled_tokens_per_req=q_lens,
+            start_index=start_index,
+            num_reqs=int(scheduled.shape[0]),
+            num_scheduled_tokens_per_req=scheduled,
         )
-        return local_padded * self.pcp_size
-
-    def _apply_layout_plan(
-        self,
-        plan: SequenceLayoutPlan,
-        *,
-        local_num_reqs: int,
-    ) -> None:
-        self.sequence_layout_plan = plan
-        self.token_slice = plan.token_slice
-        self.global_num_tokens = plan.global_num_tokens
-        self.global_padded_num_tokens = plan.global_padded_num_tokens
-        self.local_num_tokens = plan.local_num_tokens
-        self.local_padded_num_tokens = plan.local_padded_num_tokens
-        self.local_num_reqs = int(local_num_reqs)
-        self.logits_indices_cpu = plan.logits_indices_cpu
+        if chunk is None:
+            return 0
+        return chunk.local_padded_tokens
 
     def prepare_real(
         self,
@@ -132,10 +401,10 @@ class InterleavedPcpShardingPlan(PcpShardingPlan):
         num_reqs: int,
         num_scheduled_tokens_per_req: Any,
         total_num_scheduled_tokens: int,
-        use_max_model_len: bool,
         target_num_reqs: int,
         padded_num_reqs: int,
     ) -> None:
+        del target_num_reqs
         self._reset_step_state()
         if num_reqs <= 0 or total_num_scheduled_tokens <= 0:
             return
@@ -154,40 +423,87 @@ class InterleavedPcpShardingPlan(PcpShardingPlan):
                 for req_id in req_ids
             ):
                 raise NotImplementedError(
-                    "Interleaved PCP manager does not support multimodal "
-                    "encoder inputs."
+                    "Interleaved PCP does not support multimodal encoder inputs."
                 )
-        plan = self._planner.prepare_real(
+
+        chunk = self._evaluate_chunk(
             runner=runner,
-            scheduler_output=scheduler_output,
             start_index=start_index,
             num_reqs=num_reqs,
             num_scheduled_tokens_per_req=q_lens,
-            total_num_scheduled_tokens=total_num_scheduled_tokens,
-            use_max_model_len=use_max_model_len,
-            target_num_reqs=target_num_reqs,
+        )
+        if chunk is None:
+            return
+
+        local_padded_tokens = chunk.local_padded_tokens
+        assert_host_token_buffer_capacity(runner, local_padded_tokens * self.pcp_size)
+        packed = pack_interleaved_pcp_chunk(
+            runner=runner,
+            q_lens=chunk.q_lens,
+            pcp_size=self.pcp_size,
+            pcp_rank=self.pcp_rank,
+            interleave_size=self.interleave_size,
+            local_padded_tokens=local_padded_tokens,
+            token_owner_starts=chunk.token_owner_starts,
+            absolute_query_starts=chunk.absolute_query_starts,
+            local_counts=chunk.local_counts,
             padded_num_reqs=padded_num_reqs,
         )
-        self._apply_layout_plan(plan, local_num_reqs=num_reqs)
+
+        local_to_request_major = packed.packed_to_request_major[
+            packed.local_token_slice
+        ].copy()
+        owned_tokens = (packed.request_major_to_packed >= packed.local_start) & (
+            packed.request_major_to_packed < packed.local_end
+        )
+        request_major_to_local = np.where(
+            owned_tokens, packed.request_major_to_packed - packed.local_start, -1
+        ).astype(np.int32)
+
+        self.token_slice = packed.local_token_slice
+        self.global_num_tokens = int(chunk.q_lens.sum())
+        self.global_padded_num_tokens = packed.global_padded_tokens
+        self.local_num_tokens = packed.local_num_tokens
+        self.local_padded_num_tokens = packed.local_padded_tokens
+        self.local_num_reqs = packed.num_chunk_reqs
+        self.local_to_request_major_token_indices = local_to_request_major
+        self.request_major_to_local = request_major_to_local
+        self._request_major_to_packed = packed.request_major_to_packed
+        self.logits_indices_cpu = packed.logits_indices_cpu
+        self._stage_logits_selection(
+            runner.device,
+            packed.logits_local_indices_cpu,
+            packed.logits_owner_mask_cpu,
+        )
+
+    def draft_layout(self) -> PcpDraftLayout | None:
         if (
-            plan.logits_local_indices_cpu is not None
-            and plan.logits_owner_mask_cpu is not None
+            self.local_to_request_major_token_indices is None
+            or self._request_major_to_packed is None
         ):
-            self._stage_logits_selection(
-                runner.device,
-                plan.logits_local_indices_cpu,
-                plan.logits_owner_mask_cpu,
-            )
+            return None
+        return PcpDraftLayout.from_mappings(
+            local_to_request_major=self.local_to_request_major_token_indices,
+            request_to_packed=self._request_major_to_packed,
+            local_start=int(self.token_slice.start or 0),
+            local_end=int(self.token_slice.stop),
+            global_padded_num_tokens=self.global_padded_num_tokens,
+        )
 
     def prepare_dummy(
         self, *, num_tokens: int, num_reqs: int, max_num_tokens: int
     ) -> None:
         del max_num_tokens
         self._reset_step_state()
-        plan = self._planner.prepare_dummy(
-            num_tokens=num_tokens, num_reqs=num_reqs, kv_cache_initialized=False
-        )
-        self._apply_layout_plan(plan, local_num_reqs=num_reqs)
+        num_tokens = int(num_tokens)
+        num_reqs = int(num_reqs)
+        num_packed = num_tokens * self.pcp_size
+        self.token_slice = slice(0, num_tokens)
+        self.global_num_tokens = num_packed
+        self.global_padded_num_tokens = num_packed
+        self.local_num_tokens = num_tokens
+        self.local_padded_num_tokens = num_tokens
+        self.local_num_reqs = num_reqs
 
     def build_metadata(
         self,
