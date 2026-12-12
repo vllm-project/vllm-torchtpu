@@ -188,9 +188,9 @@ def mkb_ep_block(t, cfg, *, overlap=None, slots=None, name="mkb_ep_block"):
                                   slots=slots, ar=ar, ar_tab=tab, interpret=cfg.interpret, overlap=overlap)
         return {"moe_out": mo, "residual": res}
 
-    return C.Case(name, t, cfg, ops, fn, ("moe_out", "residual"), S.CARRY,
-                  compare=("moe_out", "residual"), family="c32b_ep",
-                  meta=dict(layers=1, ar=ar))
+    return S.link(C.Case(name, t, cfg, ops, fn, ("moe_out", "residual"), S.CARRY,
+                         compare=("moe_out", "residual"), family="c32b_ep",
+                         meta=dict(layers=1, ar=ar)))
 
 
 # A/B arms of the routed region's overlap knobs in one mb job (same bits as mkb_ep_block; ep_routed.overlap_knobs):

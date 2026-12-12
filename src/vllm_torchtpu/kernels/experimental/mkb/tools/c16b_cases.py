@@ -349,8 +349,16 @@ def operands(t, cfg, g: Geom, layer=0):
         ops = _operands_plain(t, cfg, g, layer)
         rep = {"xa": xa_i, "residual": C.const(0.0), "gate_w" + sfx: gate_i, "bias" + sfx: C.const(0.0)}
         ops = [dataclasses.replace(o, init=rep[o.name]) if o.name in rep else o for o in ops]
-        return ops + [C.Operand("sink", (t, h), BF16, True, C.const(0.0))]
+        return ops
     return _operands_plain(t, cfg, g, layer)
+
+
+def _link(case):
+    """MKB_C16B_TRACE: tools.trace_route.link (fixed routing, served path kept in the timing loop)."""
+    if not os.environ.get("MKB_C16B_TRACE"):
+        return case
+    from vllm_torchtpu.kernels.experimental.mkb.tools import trace_route
+    return trace_route.link(case)
 
 
 def _operands_plain(t, cfg, g: Geom, layer=0):
@@ -377,9 +385,7 @@ def _operands_plain(t, cfg, g: Geom, layer=0):
 W_NAMES = ("norm_w", "gate_w", "bias", "sh_w1", "sh_s1", "sh_w2", "sh_s2", "ep_w13", "ep_s13", "ep_w2", "ep_s2",
            "ep_rx_moves")
 CARRY = {"moe_out": "xa", "residual": "residual"}
-if os.environ.get("MKB_C16B_TRACE"):  # fixed routing: moe_out carried into an unused sink operand (whole output
-    CARRY = {"moe_out": "sink"}           # stays live; xa / residual fixed, so every chained call routes the same)
-elif os.environ.get("MKB_C16B_NOCHAIN") == "1":  # xa fixed across chained calls (routing stays as built)
+if os.environ.get("MKB_C16B_NOCHAIN") == "1":  # xa fixed across chained calls (routing stays as built)
     CARRY = {"residual": "residual"}
 
 
@@ -404,8 +410,8 @@ def served_ep_c16(t, cfg, routed_impl=None):
     meta = dict(layers=1, geom=dataclasses.asdict(g), ar=served_ar_form(t, g.h, g.ep), shared=shared_forms(t, g),
                 routed=impl)
     name = "served_ep_c16" + ("_fused" if impl == "fused" else "")
-    return C.Case(name, t, cfg, ops, fn, ("moe_out", "residual"), CARRY, compare=("moe_out", "residual"),
-                  family="c16b_ep", meta=meta)
+    return _link(C.Case(name, t, cfg, ops, fn, ("moe_out", "residual"), CARRY, compare=("moe_out", "residual"),
+                  family="c16b_ep", meta=meta))
 
 
 served_ep_c16_fused = functools.partial(served_ep_c16, routed_impl="fused")  # fused_moe_func itself (TPU only)
@@ -439,9 +445,9 @@ def mkb_ep_block_c16(t, cfg):
                                   interpret=cfg.interpret)
         return {"moe_out": mo, "residual": res}
 
-    return C.Case("mkb_ep_block_c16", t, cfg, ops, fn, ("moe_out", "residual"), CARRY,
+    return _link(C.Case("mkb_ep_block_c16", t, cfg, ops, fn, ("moe_out", "residual"), CARRY,
                   compare=("moe_out", "residual"), family="c16b_ep",
-                  meta=dict(layers=1, ar="flat" if tab is None else form))
+                  meta=dict(layers=1, ar="flat" if tab is None else form)))
 
 
 # ---- EP block + the next layer's front (residual add + RMSNorm + qkv projection): the qkvn x hier trade ---------

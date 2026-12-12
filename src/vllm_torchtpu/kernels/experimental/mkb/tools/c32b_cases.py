@@ -324,7 +324,15 @@ def _scale_pairs(lo, hi):
 
 
 TRACE = os.environ.get("MKB_C32B_TRACE", "")  # <T>_p<q>: real-routing inputs (tools.trace_route)
-CARRY = {"moe_out": "sink"} if TRACE else {"moe_out": "xa", "residual": "residual"}
+CARRY = {"moe_out": "xa", "residual": "residual"}
+
+
+def link(case):
+    """MKB_C32B_TRACE: tools.trace_route.link (fixed routing, served path kept in the timing loop)."""
+    if not TRACE:
+        return case
+    from vllm_torchtpu.kernels.experimental.mkb.tools import trace_route
+    return trace_route.link(case)
 
 
 def operands(t, cfg, g: Geom, layer=0):
@@ -336,7 +344,7 @@ def operands(t, cfg, g: Geom, layer=0):
     sfx = f"_{layer:02d}"
     rep = {"xa": xa_i, "residual": C.const(0.0), "gate_w" + sfx: gate_i, "bias" + sfx: C.const(0.0)}
     ops = [dataclasses.replace(o, init=rep[o.name]) if o.name in rep else o for o in ops]
-    return ops + [C.Operand("sink", (t, g.h), BF16, True, C.const(0.0))]
+    return ops
 
 
 def _operands_plain(t, cfg, g: Geom, layer=0):
@@ -380,8 +388,8 @@ def served_ep_c32(t, cfg, valid=None, routed_impl=None):
     meta = dict(layers=1, geom=dataclasses.asdict(g), valid=t if valid is None else valid,
                 ar=served_ar_form(t, g.h, g.ep), shared=shared_forms(t, g), routed=impl)
     name = "served_ep_c32" + ("_fused" if impl == "fused" else "")
-    return C.Case(name, t, cfg, ops, fn, ("moe_out", "residual"),
-                  CARRY, compare=("moe_out", "residual"), family="c32b_ep", meta=meta)
+    return link(C.Case(name, t, cfg, ops, fn, ("moe_out", "residual"),
+                       CARRY, compare=("moe_out", "residual"), family="c32b_ep", meta=meta))
 
 
 served_ep_c32_fused = functools.partial(served_ep_c32, routed_impl="fused")  # fused_moe_func itself (TPU only)

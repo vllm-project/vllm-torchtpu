@@ -6,8 +6,11 @@ busiest-rank-minus-mean hit count (native placement, 16 experts / rank) with the
 inits(t, key) -> (xa_init, gate_init): token i routes to S[(topk i + k) % |S|], k < topk (every hit expert used);
 gate_w = one-hot rows (expert e reads lane e), xa = +8 on the chosen experts' lanes over N(0, 0.3) noise (0.1 on
 lanes < 128); every rank's xa partial is x / n so the AR sum is x. With residual 0 and bias 0 the router's top-k
-reproduces S exactly (any norm_w near 1). Callers carry moe_out into an unused sink operand so every chained call
-routes the same while the whole output stays live (no XLA dead-code elimination of the served path)."""
+reproduces S exactly (any norm_w near 1). link(case): the chained calls carry xa_link = xa + moe_out * 0 into xa, so
+every call routes the same, the whole moe_out stays live and each call depends on the previous one (an unread carry
+lets XLA hoist the served path out of the timing loop: measured 10-48 us "served" with a sink carry).
+"""
+import dataclasses
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -39,3 +42,15 @@ def inits(t, key, topk=4):
         return jnp.zeros(shape, dtype).at[jnp.arange(e), jnp.arange(e)].set(1.0)
 
     return xa_init, gate_init
+
+
+def link(case):
+    """case with outputs + xa_link (= xa + moe_out * 0, bitwise xa for finite moe_out) carried into xa."""
+    fn0 = case.fn
+
+    def fn(o):
+        r = dict(fn0(o))
+        r["xa_link"] = o["xa"] + (r["moe_out"] * 0).astype(o["xa"].dtype)
+        return r
+
+    return dataclasses.replace(case, fn=fn, outputs=tuple(case.outputs) + ("xa_link",), carry={"xa_link": "xa"})
