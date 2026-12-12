@@ -159,6 +159,84 @@ def test_a_layer_that_runs_neither_kernel_ignores_the_tuned_tiles(
     assert impl.tuned_tiles
 
 
+class _ReadThrough:
+    """Reads every attribute through to ``real``, except ``hidden`` (gone,
+    as if upstream had renamed it) and the ``replaced`` ones."""
+
+    def __init__(self, real, hidden=None, **replaced):
+        self._real, self._hidden, self._replaced = real, hidden, replaced
+
+    def __getattr__(self, name):
+        if name == self._hidden:
+            raise AttributeError(f"no attribute {name!r}")
+        if name in self._replaced:
+            return self._replaced[name]
+        return getattr(self._real, name)
+
+
+@pytest.mark.parametrize(
+    "hidden, cls, kv_cache_dtype, dcp, pcp, refused",
+    [
+        # A default-backend layer under DCP refuses the key on an NHD cache;
+        # a size of 1 would skip the refusal.
+        (
+            "decode_context_parallel_size",
+            attention.PallasAttentionBackendImpl,
+            "fp8",
+            2,
+            1,
+            True,
+        ),
+        # A batched RPA layer under PCP ignores the key on a bf16 NHD cache;
+        # a size of 1 would refuse it.
+        (
+            "prefill_context_parallel_size",
+            attention.PallasBatchedRPAAttentionBackendImpl,
+            "bfloat16",
+            1,
+            2,
+            False,
+        ),
+    ],
+    ids=["dcp", "pcp"],
+)
+def test_the_tuned_tiles_check_reads_the_context_parallel_sizes(
+    monkeypatch, hidden, cls, kv_cache_dtype, dcp, pcp, refused
+):
+    """The check reads both context-parallel sizes from the parallel config
+    directly, as get_tpu_min_page_size does. If upstream renamed one, the
+    layer fails when it is built, naming the attribute, instead of deciding
+    with a size of 1."""
+    real = attention.get_current_vllm_config
+
+    def build(missing):
+        monkeypatch.setattr(
+            attention,
+            "get_current_vllm_config",
+            lambda: _ReadThrough(
+                real(), parallel_config=_ReadThrough(real().parallel_config, missing)
+            ),
+        )
+        return _layer_under(
+            {TUNED: True},
+            layout="LBNHC",
+            kv_cache_dtype=kv_cache_dtype,
+            cls=cls,
+            dcp=dcp,
+            pcp=pcp,
+        )
+
+    # With every attribute read through, the layer decides as on the real
+    # config.
+    if refused:
+        with pytest.raises(ValueError, match=f"{TUNED}=true needs an fp8 KV cache"):
+            build(None)
+    else:
+        assert build(None).tuned_tiles
+    with pytest.raises(AttributeError, match=hidden):
+        build(hidden)
+
+
 def _entry_rpa_func(
     monkeypatch,
     *,
