@@ -59,6 +59,7 @@ GOLDEN_CONCURRENCIES = "1,16,64"
 GOLDEN_KV_DTYPE = "fp8"
 GOLDEN_HYBRID_STATE_DTYPE = "bf16"
 _FLOAT_DIGITS = 4
+_MAX_GRID_WORKERS = 16
 
 
 def _is_hybrid_recurrent_fixture(fixture_path: Path) -> bool:
@@ -281,7 +282,10 @@ def build_golden_grid(workers: int | None = None) -> dict[str, object]:
         for mode in GOLDEN_MODES
         for preset in GOLDEN_PRESETS
     ]
-    max_workers = max(1, min(16, os.cpu_count() or 1) if workers is None else workers)
+    max_workers = max(
+        1,
+        min(_MAX_GRID_WORKERS, os.cpu_count() or 1) if workers is None else workers,
+    )
     if max_workers == 1 or len(tasks) <= 1:
         scenarios = dict(_run_grid_task(task) for task in tasks)
     else:

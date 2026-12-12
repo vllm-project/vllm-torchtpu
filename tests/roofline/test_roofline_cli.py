@@ -2824,3 +2824,34 @@ def test_cli_solve_no_crossover_flag(
     full = run_cli_json(capsys, base)
     assert full["winner_prefix_hit_range"] is not None
     assert full["prefix_hit_crossover_rate"] is not None
+
+
+def test_cli_mxfp8_weight_dtype_alias_boundary(
+    locked_config_path: Callable[[str], Path],
+) -> None:
+    """Verify mxfp8 stays distinct from fp8 when resolving CLI --weight-dtype."""
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+    base_cfg = load_locked_config("qwen3_5_397b_fp8.json")
+    text_cfg = base_cfg["text_config"]
+    assert isinstance(text_cfg, dict)
+    mxfp8_cfg = {
+        **base_cfg,
+        "text_config": {**text_cfg, "quantization_config": {"quant_method": "mxfp8"}},
+    }
+    parser = cli.build_parser()
+    ns_mxfp8 = parser.parse_args(
+        ["solve", "--config", str(cfg_path), "--weight-dtype", "mxfp8"]
+    )
+    dt_noop = cli.resolve_dtypes_from_args(ns_mxfp8, mxfp8_cfg)
+    assert dt_noop.w_dense_dtype == "mxfp8"
+    assert dt_noop.w_dense_source == "quantization_config"
+    assert not any(diff.field == "w_dense_dtype" for diff in dt_noop.hf_config_diffs)
+
+    ns_fp8 = parser.parse_args(
+        ["solve", "--config", str(cfg_path), "--weight-dtype", "fp8"]
+    )
+    dt_override = cli.resolve_dtypes_from_args(ns_fp8, mxfp8_cfg)
+    assert dt_override.w_dense_dtype == "fp8"
+    assert dt_override.w_dense == pytest.approx(FP8_BYTES)
+    assert dt_override.w_dense_source == "flag"
+    assert any(diff.field == "w_dense_dtype" for diff in dt_override.hf_config_diffs)

@@ -18,6 +18,7 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import replace as dc_replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import pytest
@@ -50,6 +51,7 @@ from vllm_torchtpu.roofline import (
     pp_stage_layer_scale,
     spec_cycle_floor,
 )
+from vllm_torchtpu.roofline import geometry as geometry_mod
 from vllm_torchtpu.roofline.constants import (
     BF16_BYTES,
     FP8_BYTES,
@@ -57,9 +59,11 @@ from vllm_torchtpu.roofline.constants import (
     INT8_BYTES,
     NON_GATED_MATMUL_COUNT,
     NVFP4_BYTES,
+    SUPPORTED_MODELS,
     UNIT_GIGA,
 )
 from vllm_torchtpu.roofline.geometry import (
+    _MODEL_TYPE_TO_SPEC,
     UnsupportedArchitectureError,
     _from_hf_config_dry_run,
     resolve_model_identity,
@@ -1112,8 +1116,20 @@ def test_param_counts_excludes_inactive_mtp_experts_when_main_has_zero_moe() -> 
     assert bd.active_params_per_token == pytest.approx(bd.total_params - inactive_mtp)
 
 
-def test_audit_hf_config_checks_sparse_attention_config() -> None:
+def test_audit_hf_config_checks_sparse_attention_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify audit_hf_config audits nested sparse_attention_config keys."""
+    patched_models = {}
+    for canonical_id, spec in SUPPORTED_MODELS.items():
+        updated = dc_replace(spec, allowed_primitives=spec.allowed_primitives | {"msa"})
+        patched_models[canonical_id] = updated
+        for mt in spec.model_types:
+            monkeypatch.setitem(_MODEL_TYPE_TO_SPEC, mt, updated)
+    monkeypatch.setattr(
+        geometry_mod, "SUPPORTED_MODELS", MappingProxyType(patched_models)
+    )
+
     cfg = copy.deepcopy(load_locked_config("qwen3_5_397b_fp8.json"))
     _nested_dict(cfg, "text_config")["sparse_attention_config"] = {
         "novel_attention_factor": 42

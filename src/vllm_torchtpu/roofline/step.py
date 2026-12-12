@@ -97,6 +97,8 @@ class UnpaddedFloorOptions:
     topology: SliceTopology | None = None
     spec_k: int = 0
     zero_weights: bool = False
+    include_embed: bool = True
+    include_lm_head: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -634,12 +636,21 @@ def _best_uniform_option_loads(
 ) -> tuple[LinkCutLoad, ...]:
     """Scale uniform-kind group placement candidates by payloads."""
     indices, base_cands = uplan
+    max_single_load = max(payloads[idx] * cc for idx, cc in indices)
     total_weighted_payload = sum(payloads[idx] * cc for idx, cc in indices)
-    return _best_loads_by_mask(
-        [(mask, unit_l.scaled(total_weighted_payload)) for mask, unit_l in base_cands],
-        chip,
-        topology,
-    )
+    cands: list[tuple[int, LinkCutLoad]] = []
+    for mask, unit_l in base_cands:
+        scaled = unit_l.scaled(total_weighted_payload)
+        cands.append(
+            (
+                mask,
+                replace(
+                    scaled,
+                    isolated_cut_s=unit_l.isolated_cut_s * max_single_load,
+                ),
+            )
+        )
+    return _best_loads_by_mask(cands, chip, topology)
 
 
 def _best_mixed_option_loads(
@@ -1257,6 +1268,9 @@ def _eval_unpadded_modules(
         target_parallel: Parallel,
         target_shape: StepShape,
         target_dtypes: Dtypes,
+        *,
+        include_embed: bool = opts.include_embed,
+        include_lm_head: bool = opts.include_lm_head,
     ) -> tuple[ModuleCost, ...]:
         """Evaluate unpadded module costs for one geometry, parallel, and shape."""
         return pass_costs(
@@ -1269,10 +1283,22 @@ def _eval_unpadded_modules(
             mxu_lhs_rows_fp8=1,
             fp8_to_bf16_ratio=fp8_ratio,
             unpadded_linear=True,
+            include_embed=include_embed,
+            include_lm_head=include_lm_head,
             chip=chip,
         )
 
-    mods: list[ModuleCost] = list(_run(geometry, parallel, shape, opts.dtypes))
+    def _keep_stage_boundary(mod_name: str) -> bool:
+        """Keep embed and lm_head only on PP stages that own them."""
+        return (opts.include_embed or mod_name != "embed") and (
+            opts.include_lm_head or mod_name != "lm_head"
+        )
+
+    mods: list[ModuleCost] = [
+        module
+        for module in _run(geometry, parallel, shape, opts.dtypes)
+        if _keep_stage_boundary(module.name)
+    ]
     has_draft = opts.spec_k > 0 and shape.batch > 0 and shape.prefill_tokens == 0
     draft_dtypes = resolve_mtp_dtypes(opts.dtypes)
     draft_parallel = replace(parallel, pp=1)
@@ -1300,6 +1326,7 @@ def _eval_unpadded_modules(
         zero_map = {
             module.name: module
             for module in _run(geometry, parallel, zero_shape, opts.dtypes)
+            if _keep_stage_boundary(module.name)
         }
         if has_draft:
             zero_map.update(
@@ -1451,6 +1478,7 @@ def _draft_geom_for_spec(geometry: ModelGeometry) -> ModelGeometry:
         mtp_layers=0,
         ple_dim=0,
         ple_layer_ids=(),
+        sparse_attn=None,
     )
 
 
