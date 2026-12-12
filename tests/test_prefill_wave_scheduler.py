@@ -728,3 +728,73 @@ def test_two_wave_straggler_unlock_prefills_next_wave_while_straggler_decodes(
     out6 = _step_and_commit(scheduler)
     assert out6.num_scheduled_tokens == {"w0": 1, "w1": 1}
     assert scheduler._straggler_req_ids == set()
+
+
+def test_long_prefill_token_threshold_approves_multiple_chunked_requests(
+    shared_model_config,
+):
+    """lptt > 0 caps per-request uncached tokens so multiple chunked prompts fit."""
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config,
+        num_blocks=32,
+        max_num_seqs=4,
+        max_num_batched_tokens=32,
+        long_prefill_token_threshold=16,
+    )
+    for i in range(3):
+        scheduler.add_request(
+            _make_real_request(f"r{i}", 48, hasher, max_tokens=16, seed=i + 1)
+        )
+
+    # Without lptt capping uncached tokens from 48 -> 16, the loop would stop
+    # after r0 (48 >= 32) and only admit r0. With lptt=16, r0 + r1 use 16 + 16
+    # = 32 tokens and both are admitted in step 1 while r2 stays waiting.
+    out = _step_and_commit(scheduler)
+    assert out.num_scheduled_tokens == {"r0": 16, "r1": 16}
+    assert [r.request_id for r in scheduler.waiting] == ["r2"]
+
+
+def test_prefix_cache_hit_reduces_wave_kv_and_token_budget(shared_model_config):
+    """Shared prefix cache hits let requests fit both wave KV and token budgets."""
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config,
+        num_blocks=8,
+        max_num_seqs=4,
+        max_num_batched_tokens=32,
+        enable_prefix_caching=True,
+    )
+    # Step 1-2: prefill r0 (48 prompt tokens = 3 blocks, 16 max_tokens = 1
+    # decode block) across two 32/16-token chunks so its 32-token (2-block)
+    # prefix is pinned in the prefix cache while r0 is held in the filling wave.
+    prefix_tokens = list(range(1000, 1032))
+    r0 = Request(
+        request_id="r0",
+        prompt_token_ids=prefix_tokens + list(range(2000, 2016)),
+        sampling_params=SamplingParams(max_tokens=16),
+        pooling_params=None,
+        block_hasher=hasher,
+    )
+    scheduler.add_request(r0)
+    out1 = _step_and_commit(scheduler)
+    assert out1.num_scheduled_tokens == {"r0": 32}
+    out2 = _step_and_commit(scheduler)
+    assert out2.num_scheduled_tokens == {"r0": 16}
+
+    # Now r0 holds 3 blocks (4 free blocks remain, 1 reserved for r0's decode,
+    # leaving 3 blocks of wave headroom). r1 shares r0's 32-token cached prefix
+    # plus 16 uncached prompt tokens and 16 max_tokens:
+    # - With prefix_hit: r1 needs only 2 new blocks (<= 3) and 16 uncached
+    #   tokens (<= 32), so r1 is admitted into the wave.
+    # - Without prefix_hit: r1 would count 4 blocks (> 3) and be rejected.
+    r1 = Request(
+        request_id="r1",
+        prompt_token_ids=prefix_tokens + list(range(2100, 2116)),
+        sampling_params=SamplingParams(max_tokens=16),
+        pooling_params=None,
+        block_hasher=hasher,
+    )
+    scheduler.add_request(r1)
+
+    out3 = _step_and_commit(scheduler)
+    assert out3.num_scheduled_tokens == {"r1": 16}
+    assert list(scheduler.waiting) == []
