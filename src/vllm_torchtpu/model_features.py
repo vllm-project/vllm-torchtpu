@@ -27,19 +27,30 @@ no directory asking, every feature keeps its default (off).
 other process state), and only the fields that every process sees the same (for
 example ``model_config.architectures``), not the ones
 ``TpuPlatform.check_and_update_config`` or a data-parallel rank changes later.
-The fields that differ from their defaults (`non_default`) are part of the TPU
-compile cache key (``compute_tpu_compilation_hash``), so a feature that changes
-a graph never reuses a program compiled without it.
+The fields that differ from their defaults (`compile_key_features`) are part
+of the TPU compile cache key (``compute_tpu_compilation_hash``), so a feature
+that changes a graph never reuses a program compiled without it. A field that
+changes no compiled program (for example one only the API server or the
+engine-core scheduler reads, or a value that only picks between equivalent
+runtime choices) is declared with ``metadata=GRAPH_NEUTRAL`` and stays out of
+the key, so turning it on does not recompile anything.
 """
 
 import dataclasses
 import importlib
+import sys
 from collections.abc import Mapping
 from typing import Any
 
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
+
+# Field metadata for a feature that changes no compiled program: it is left
+# out of the TPU compile cache key (`compile_key_features`). Declare the field
+# as ``dataclasses.field(default=..., metadata=GRAPH_NEUTRAL)`` and say in its
+# comment why no traced program reads it.
+GRAPH_NEUTRAL = {"compile_key": False}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -52,6 +63,20 @@ class SharedFeatures:
     the field is then removed. A value must have the field's type (an ``int``
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
+
+    # Every process that configures (API server, engine core, workers):
+    # sys.setswitchinterval in microseconds; 0 keeps Python's default (5000).
+    # A shorter interval lets a thread waiting for the GIL (the step thread
+    # behind a host-side helper) take it sooner. Host scheduling only;
+    # `configure` applies it. Off by default: the best interval depends on
+    # the process's thread mix, and only the Qwen3.8 served profiles (200 us)
+    # have measured it. TODO(DRZDONG): remove the field and keep Python's
+    # default if the Qwen3.8 same-rig A/B shows no p90 E2EL / TPS gain;
+    # otherwise make 200 us the default once a second model measures it
+    # neutral or better.
+    # Graph-neutral: it sets the host's thread switch interval only, so no
+    # traced program changes.
+    gil_switch_interval_us: int = dataclasses.field(default=0, metadata=GRAPH_NEUTRAL)
 
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
@@ -68,6 +93,8 @@ class SharedFeatures:
                     f"shared feature {field.name!r} must be {expected.__name__}, "
                     f"got {value!r}"
                 )
+        if self.gil_switch_interval_us < 0:
+            raise ValueError("shared feature 'gil_switch_interval_us' must be >= 0")
 
 
 _current = SharedFeatures()
@@ -76,7 +103,8 @@ _configured = False
 
 def configure(vllm_config: Any) -> None:
     """Collect the model directories' features for `vllm_config` (first call
-    with a model in a process wins; later calls are no-ops).
+    with a model in a process wins; later calls are no-ops) and apply the
+    process-wide ones.
 
     A config without a model (``None``, or a bare ``VllmConfig()``) does not
     count: no directory can answer for it, and a later call with the real
@@ -116,6 +144,8 @@ def configure(vllm_config: Any) -> None:
         values.update(asked)
     _current = SharedFeatures(**values)
     _configured = True
+    if _current.gil_switch_interval_us:
+        sys.setswitchinterval(_current.gil_switch_interval_us / 1e6)
     if values:
         logger.info("Model shared features: %s", values)
 
@@ -128,13 +158,25 @@ def current() -> SharedFeatures:
 def non_default() -> dict[str, Any]:
     """This process's features that differ from their defaults, by name
     (``{}`` when no directory turned one on). The TPU compile cache key
-    includes them."""
+    includes the ones that are not graph-neutral (`compile_key_features`)."""
     default = dataclasses.asdict(SharedFeatures())
     return {
         name: value
         for name, value in dataclasses.asdict(_current).items()
         if value != default[name]
     }
+
+
+def compile_key_features() -> dict[str, Any]:
+    """The `non_default` features that can change a compiled program (every
+    field not declared with ``metadata=GRAPH_NEUTRAL``). The TPU compile cache
+    key includes exactly these."""
+    neutral = {
+        field.name
+        for field in dataclasses.fields(SharedFeatures)
+        if not field.metadata.get("compile_key", True)
+    }
+    return {name: value for name, value in non_default().items() if name not in neutral}
 
 
 def reset() -> None:
