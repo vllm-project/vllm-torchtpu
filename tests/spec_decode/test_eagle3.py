@@ -3123,3 +3123,214 @@ def test_max_loop_bucket_is_the_padded_max_num_reqs():
     """The loop bucket p for max_num_reqs requests: the token padding that
     holds them, not max_num_reqs itself."""
     assert _loop_inputs_proposer()._max_loop_bucket() == 32
+
+
+@pytest.mark.parametrize("draft_uses_mrope", [False, True])
+def test_prepare_draft_inputs_slices_mrope_positions_for_non_mrope_draft(
+    draft_uses_mrope,
+):
+    """Non-M-RoPE EAGLE-3 drafts on M-RoPE targets receive 1-D positions[0]."""
+    device = torch.device("cpu")
+    proposer = make_proposer(draft_tp=1, target_tp=1, method="eagle3")
+    proposer.speculative_config.draft_model_config = SimpleNamespace(
+        uses_mrope=draft_uses_mrope
+    )
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
+        device=device,
+        requests={},
+        num_tokens_paddings=[16, 32],
+        uses_mrope=True,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    proposer._draft_seed_input_ids = lambda input_ids, *_: input_ids
+
+    mrope_positions = torch.stack(
+        [
+            torch.arange(16, dtype=torch.int32),
+            torch.arange(16, dtype=torch.int32) + 100,
+            torch.arange(16, dtype=torch.int32) + 200,
+        ],
+        dim=0,
+    )
+    chunk = _make_chunk(
+        input_ids=torch.arange(16, dtype=torch.int32),
+        position_ids=mrope_positions,
+        query_start_loc_np=np.array([0, 3, 7], dtype=np.int32),
+        start_index=0,
+        num_reqs=2,
+        device=device,
+    )
+
+    _, positions, _, _ = proposer._prepare_draft_inputs(
+        chunk,
+        sampled_token_ids=[[101], [202]],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={"r0": 3, "r1": 4}),
+    )
+
+    if draft_uses_mrope:
+        assert positions is mrope_positions
+        assert positions.shape == (3, 16)
+    else:
+        assert positions.shape == (16,)
+        assert torch.equal(positions, mrope_positions[0])
+
+
+@pytest.mark.parametrize("draft_uses_mrope", [False, True])
+def test_run_dp_dummy_draft_non_mrope_draft_on_mrope_target(
+    monkeypatch, draft_uses_mrope
+):
+    """EP-DP dummy draft matches position rank to draft_model_config.uses_mrope."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+
+    monkeypatch.setattr(e3, "synchronize_tensors", lambda *a, **k: None)
+
+    proposer = make_proposer(draft_tp=8, target_tp=8, method="eagle3")
+    proposer.speculative_config.num_speculative_tokens = 3
+    proposer.speculative_config.draft_model_config = SimpleNamespace(
+        uses_mrope=draft_uses_mrope
+    )
+    proposer.runner = SimpleNamespace(
+        _dp_target_bucket=64,
+        _dp_step_max_reqs=16,
+        num_reqs_max_model_len=16,
+        max_num_reqs=16,
+        num_tokens_paddings=[16, 32, 64],
+        device=torch.device("cpu"),
+        _hidden_states_dtype=torch.float32,
+        uses_mrope=True,
+        _dp_lockstep_enabled=lambda: True,
+    )
+    proposer.draft_model = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=8),
+        model=SimpleNamespace(use_aux_hidden_state=False),
+        combine_hidden_states=lambda h: h,
+    )
+    proposer._draft_has_moe_cache = False
+
+    fwd = []
+
+    def fake_forward(**kw):
+        fwd.append(kw)
+        return (torch.zeros((kw["num_tokens_padded"], 8)), None)
+
+    proposer._forward_draft = fake_forward
+    proposer._draft_propose_token = lambda h: torch.zeros(h.shape[0], dtype=torch.int32)
+
+    proposer.run_dp_dummy_draft(1)
+
+    first, loop = fwd[0], fwd[1]
+    assert first["positions"].shape == ((3, 64) if draft_uses_mrope else (64,))
+    assert loop["positions"].shape == ((3, 16) if draft_uses_mrope else (16,))
+    assert first["chunk"].attn_ctx.position_ids_override.shape == (64,)
+
+
+@pytest.mark.parametrize("draft_uses_mrope", [False, True])
+def test_propose_loop_positions_padding_respects_draft_uses_mrope(draft_uses_mrope):
+    """propose() pads loop positions along dim 0 (1-D) or dim 1 (M-RoPE) per draft."""
+    device = torch.device("cpu")
+    proposer = make_proposer(draft_tp=1, target_tp=1, method="eagle3")
+    proposer.speculative_config.num_speculative_tokens = 2
+    proposer.speculative_config.draft_model_config = SimpleNamespace(
+        uses_mrope=draft_uses_mrope
+    )
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=2, req_ids=["r0", "r1"]),
+        device=device,
+        requests={},
+        num_tokens_paddings=[16, 32],
+        max_num_reqs=16,
+        num_reqs_max_model_len=16,
+        num_reqs_most_model_len=None,
+        uses_mrope=True,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    proposer.vllm_config.scheduler_config = SimpleNamespace(max_num_batched_tokens=32)
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(use_aux_hidden_state=False),
+        combine_hidden_states=lambda h: h,
+    )
+    mrope_positions = torch.stack(
+        [
+            torch.arange(16, dtype=torch.int32, device=device),
+            torch.arange(16, dtype=torch.int32, device=device) + 100,
+            torch.arange(16, dtype=torch.int32, device=device) + 200,
+        ],
+        dim=0,
+    )
+    chunk = _make_chunk(
+        input_ids=torch.arange(16, dtype=torch.int32, device=device),
+        position_ids=mrope_positions,
+        query_start_loc_np=np.array([0, 3, 7], dtype=np.int32),
+        start_index=0,
+        num_reqs=2,
+        hidden=8,
+        device=device,
+        hidden_states=torch.zeros((16, 8), device=device),
+        attn_ctx=SimpleNamespace(use_max_model_len=True),
+    )
+    proposer.draft_chunks = [chunk]
+    # Return 2-element last_token_indices (< loop bucket 16) so loop_positions
+    # exercises _maybe_pad_dim0 vs _maybe_pad_dim1 rather than a no-op pad.
+    proposer._prepare_draft_inputs = lambda *_a, **_k: (
+        chunk.input_ids,
+        mrope_positions if draft_uses_mrope else mrope_positions[0],
+        torch.tensor([2, 6], dtype=torch.int64, device=device),
+        np.zeros(2, dtype=np.int32),
+    )
+
+    fwd = []
+
+    def fake_forward(**kw):
+        fwd.append(kw)
+        n = kw["input_ids"].shape[0]
+        return (
+            torch.zeros((n, 8), device=device),
+            torch.zeros((n, 8), device=device),
+        )
+
+    proposer._forward_draft = fake_forward
+    proposer._draft_gather_rows = lambda h, pos, lh, gi: (
+        torch.index_select(h, 0, gi),
+        torch.index_select(pos, 1, gi)
+        if pos.ndim == 2
+        else torch.index_select(pos, 0, gi),
+        torch.index_select(lh, 0, gi),
+    )
+    proposer._draft_propose_token = lambda lh: torch.zeros(
+        lh.shape[0], dtype=torch.int32, device=device
+    )
+
+    proposer.propose(
+        sampled_token_ids=[[101], [202]],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={"r0": 3, "r1": 4}),
+    )
+
+    assert len(fwd) == 2
+    step0, step1 = fwd[0], fwd[1]
+    assert step0["step_idx"] == 0
+    assert step1["step_idx"] == 1
+    assert step1["num_tokens_padded"] == 16
+    if draft_uses_mrope:
+        assert step1["positions"].shape == (3, 16)
+        assert step1["positions"][:, :2].tolist() == [[3, 7], [103, 107], [203, 207]]
+        assert step1["positions"][:, 2:].tolist() == [[1] * 14] * 3
+    else:
+        assert step1["positions"].shape == (16,)
+        assert step1["positions"][:2].tolist() == [3, 7]
+        assert step1["positions"][2:].tolist() == [1] * 14
+
+
+@pytest.mark.parametrize("runner_uses_mrope", [False, True])
+def test_draft_uses_mrope_falls_back_when_stub_config_omits_attr(runner_uses_mrope):
+    """Partial draft_model_config stubs without uses_mrope fall back to runner."""
+    proposer = make_proposer(draft_tp=1, target_tp=1, method="mtp")
+    proposer.speculative_config.draft_model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(index_share_for_mtp_iteration=True)
+    )
+    proposer.runner = SimpleNamespace(uses_mrope=runner_uses_mrope)
+    assert proposer._draft_uses_mrope is runner_uses_mrope
