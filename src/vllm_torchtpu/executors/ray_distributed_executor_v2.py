@@ -339,6 +339,9 @@ class RayDistributedExecutorV2(RayExecutorV2):
         Each DP engine owns a placement group covering only its own chips, so
         the slice-wide view comes from `ray.nodes()` ordered by worker-id label,
         LWS pod DNS, or node IP address so every engine derives the same layout.
+        If `nodes` is supplied, it is read only on a cache miss to avoid a
+        redundant `ray.nodes()` call; cache hits reuse the earlier layout for
+        `(device_str, target_slice_name)`.
         """
         cache: dict[tuple[str, str | None], _SliceHostLayout] | None = getattr(
             self, "_slice_host_layout_cache", None
@@ -644,7 +647,14 @@ class RayDistributedExecutorV2(RayExecutorV2):
             )
         except BaseException:
             if created_pg:
-                ray.util.remove_placement_group(placement_group)
+                try:
+                    ray.util.remove_placement_group(placement_group)
+                except Exception:
+                    logger.warning(
+                        "RayDistributedExecutorV2 | Failed to remove placement "
+                        "group during init cleanup.",
+                        exc_info=True,
+                    )
                 self.parallel_config.placement_group = None
             raise
         host_order = slice_layout.host_order

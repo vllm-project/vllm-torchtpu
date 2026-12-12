@@ -87,6 +87,17 @@ Set `TPU_MULTIHOST_BACKEND=ray` to use the Ray distributed executor across multi
 
 ---
 
+## Multi-Slice Ray Clusters
+
+When a Ray cluster contains more than one TPU slice labeled with `ray.io/tpu-slice-name`, `RayDistributedExecutorV2` scopes host discovery, topology derivation, and standalone placement groups to one target slice:
+
+- Host discovery filters `ray.nodes()` to the target slice resolved from the placed placement group bundles, or from the driver node when creating a standalone placement group. Placement groups that span multiple slices or mix labeled and unlabeled nodes fail before actor spawn.
+- For off-slice drivers such as Ray Serve or Ray Data LLM passing an external placement group pinned with `bundle_label_selector` or `SlicePlacementGroup`, `TORCH_TPU_TOPOLOGY` is derived from the target slice's `ray.io/accelerator-type` and `ray.io/tpu-topology` labels when running across the full slice. On-slice drivers keep their existing `TORCH_TPU_TOPOLOGY` environment setting, and unlabeled clusters keep the LWS and IP-sort fallback.
+- Multi-host slices and data parallel runs with `dp_size > 1` require `world_size * data_parallel_size` to match the target slice's chip count, and all DP engines must run on the same TPU slice.
+- Host discovery reads only TPU hosts currently registered in GCS at launch time; booting slices whose hosts have not all joined fall back to `get_tpu_multihost_topology` rather than guessing from a partial host count.
+
+---
+
 ## Option 3: Kubernetes LeaderWorkerSet (LWS) and Bare-Metal IPv6 Clusters
 
 On bare-metal or on-prem Kubernetes clusters managed by [LeaderWorkerSet (LWS)](https://lws.sigs.k8s.io/), GCE instance metadata is unavailable and pods may communicate over IPv6. Both the `mp` and `ray` multi-host backends support LWS deployments using the orchestrator-injected `LWS_LEADER_ADDRESS` and `LWS_WORKER_INDEX` environment variables:

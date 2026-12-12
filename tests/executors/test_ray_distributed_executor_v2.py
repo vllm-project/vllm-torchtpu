@@ -2220,6 +2220,55 @@ def test_multislice_pg_cleanup_on_pre_spawn_validation_error(monkeypatch, extern
         assert executor.parallel_config.placement_group is None
 
 
+def test_multislice_pg_cleanup_error_preserves_validation_error(monkeypatch):
+    _clear_tpu_env(monkeypatch)
+    nodes = [
+        _node(
+            "w0",
+            "10.0.0.1",
+            8,
+            "tpu-2x2x2-0",
+            "0",
+            tpu_topology="2x2x2",
+            accelerator_type="TPU-V7X",
+        ),
+        _node(
+            "w1",
+            "10.0.0.2",
+            8,
+            "tpu-2x2x2-0",
+            "1",
+            tpu_topology="2x2x2",
+            accelerator_type="TPU-V7X",
+        ),
+    ]
+    mock_ray = _setup_mock_ray_common(
+        monkeypatch,
+        nodes=nodes,
+        current_node_id="w0",
+        current_ip="10.0.0.1",
+        topology=None,
+    )
+    mock_ray.util.remove_placement_group.side_effect = RuntimeError("gcs unavailable")
+    monkeypatch.setattr(
+        rde2,
+        "get_bundles_sorted_by_node",
+        lambda _pg: [(i, "w0", "10.0.0.1") for i in range(8)],
+    )
+    executor = _make_executor(world_size=8, tp_size=8, placement_group=None)
+    with (
+        patch.object(rde2.logger, "warning") as mock_warn,
+        pytest.raises(ValueError, match="Expected 8 chips"),
+    ):
+        executor._init_executor()
+    mock_ray.util.remove_placement_group.assert_called_once_with(
+        mock_ray.util.placement_group.return_value
+    )
+    assert executor.parallel_config.placement_group is None
+    mock_warn.assert_called_once()
+    assert mock_warn.call_args.kwargs.get("exc_info") is True
+
+
 @pytest.mark.parametrize(
     ("driver_id", "pp_size", "second_node", "exc_type", "error_regex"),
     [
@@ -2387,7 +2436,7 @@ def test_resolve_slice_host_layout_isolates_cache_per_slice(monkeypatch):
             8,
             [(0, "s0_0", "10.0.0.1")],
             ["10.0.0.1"],
-            "2,2,1,2",
+            "9,9,9,9",
         ),
         (
             [
@@ -2405,14 +2454,14 @@ def test_resolve_slice_host_layout_isolates_cache_per_slice(monkeypatch):
             8,
             [(0, "s0_0", "10.0.0.1")],
             ["10.0.0.1"],
-            "2,2,1,2",
+            "9,9,9,9",
         ),
         (
             [],
             8,
             [(0, "s0_0", "10.0.0.1")],
             ["10.0.0.1"],
-            "2,2,1,2",
+            "9,9,9,9",
         ),
         (
             [
@@ -2449,7 +2498,7 @@ def test_multislice_host_lifecycle_topology(
     monkeypatch, extra_nodes, ws, bundles, expected_hosts, expected_topo
 ):
     _clear_tpu_env(monkeypatch)
-    monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "2,2,1,2")
+    monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "9,9,9,9")
     nodes = [
         _node("s1_alive", "10.0.0.99", 8, "slice-1", "0", alive=True),
         _node("s1_dead", "10.0.0.98", 8, "slice-1", "1", alive=False),
