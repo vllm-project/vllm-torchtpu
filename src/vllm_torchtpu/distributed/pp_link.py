@@ -15,7 +15,7 @@
 
 ``pp_buffered`` hands a forward's outputs to the next stage through a link
 per direction of each hop; its ``IciLink`` moves them over ICI inside one
-torch.distributed world.
+torch.distributed world, ``pp_dcn_link.DcnLink`` over TCP between slices.
 """
 
 from abc import ABC, abstractmethod
