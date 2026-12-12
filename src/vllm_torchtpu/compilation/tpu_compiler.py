@@ -294,9 +294,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/custom_ops",
     "vllm_torchtpu/layers/adapter/fused_moe.py",
     # The small-collective bridge, whose kernels sit behind torch custom-op
-    # boundaries.
+    # boundaries, and the helper it builds its ops with.
     "vllm_torchtpu/layers/adapter/small_all_reduce_op.py",
-    # And the helper it builds its ops with.
     "vllm_torchtpu/distributed/sharded_jax_op.py",
     # The fused EP MoE op and the helper that registers it. Both sit behind a
     # torch custom-op boundary Dynamo cannot see through, and the kernel they

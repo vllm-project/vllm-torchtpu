@@ -319,7 +319,7 @@ def _twoshot(x, n, axis, rank, collective_id):
     )
 
 
-def _hier_2stage_rs_ag(x, n, axis, rank, collective_id):
+def _hier_2stage(x, n, axis, rank, collective_id):
     """8 cores: reduce-scatter of column halves with ``me ^ 1``, then of eighths
     across ``me ^ {2, 4, 6}``, then the two all-gathers in reverse order."""
     rows, hidden = x.shape
@@ -490,7 +490,7 @@ def small_all_reduce(
         "oneshot_xor": _oneshot_xor,
         "hier_halves": _hier_halves,
         "twoshot": _twoshot,
-        "hier_2stage": _hier_2stage_rs_ag,
+        "hier_2stage": _hier_2stage,
     }
     if form not in builds:
         raise ValueError(f"unknown all-reduce form {form!r}; use one of {list(builds)}")
