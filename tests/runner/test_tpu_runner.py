@@ -4997,6 +4997,9 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
     runner._sampler_draws_in_graph = TPUModelRunner._sampler_draws_in_graph.__get__(
         runner
     )
+    runner._seed_sampling_generators = TPUModelRunner._seed_sampling_generators.__get__(
+        runner
+    )
 
     with pytest.raises(_StopAfterModelLoad):
         TPUModelRunner.load_model(runner)
@@ -5005,6 +5008,132 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
     assert isinstance(runner._sampling_generator, torch.Generator)
     assert runner._sampling_generator.initial_seed() == 42
     assert TPUModelRunner._get_sampling_generator(runner) is runner._sampling_generator
+
+
+class _NoopPrivateStep:
+    """A private runner method the stand-in below does not set: calling it
+    does nothing. It is falsy, so a private flag the stand-in does not set
+    reads as off."""
+
+    def __call__(self, *_args, **_kwargs):
+        return None
+
+    def __bool__(self):
+        return False
+
+
+class _LoadAndCaptureRunner(SimpleNamespace):
+    """A runner for load_model and capture_model whose private methods and
+    flags, unless set, are falsy no-ops."""
+
+    def __getattr__(self, name):
+        if name.startswith("_") and not name.startswith("__"):
+            return _NoopPrivateStep()
+        raise AttributeError(name)
+
+
+def test_capture_model_reseeds_load_models_generators_in_place(monkeypatch):
+    """With the candidate samplers' in-graph draws on, the warmup draws from
+    the dedicated generator and the device's default one, and serving starts
+    from the seeded state again. capture_model re-seeds both in place, after
+    a device sync, so Step 0's sample_tokens, which runs while
+    _prepare_inputs' uploads are in flight, neither allocates a generator
+    (THPGenerator_pynew) nor seeds one: it takes load_model's generator as
+    it is."""
+    from vllm_torchtpu.runner import tpu_runner as tpu_runner_mod
+
+    events: list[str] = []
+    real_device = torch.device
+    real_generator = torch.Generator
+
+    class _DeviceGenerator:
+        """The dedicated generator: records its creation and its seeds."""
+
+        def __init__(self, device=None):
+            events.append("THPGenerator_pynew")
+            self.gen = real_generator()
+
+        def manual_seed(self, seed):
+            events.append(f"manual_seed({seed})")
+            self.gen.manual_seed(seed)
+            return self
+
+    class _DefaultGenerator:
+        def manual_seed(self, seed):
+            events.append(f"default.manual_seed({seed})")
+
+    class _StopAfterModelLoad(RuntimeError):
+        pass
+
+    def stop_after_model_load(_vllm_config):
+        events.append("get_tpu_quantization_config")
+        raise _StopAfterModelLoad
+
+    # CPU-only CI runs without torch_tpu registering the "tpu" device backend.
+    monkeypatch.setattr(
+        torch,
+        "device",
+        lambda dev, *args, **kwargs: (
+            real_device("cpu") if dev == "tpu" else real_device(dev, *args, **kwargs)
+        ),
+    )
+    monkeypatch.setattr(torch, "Generator", _DeviceGenerator)
+    monkeypatch.setattr(
+        torch,
+        "tpu",
+        SimpleNamespace(default_generators=[_DefaultGenerator()]),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        tpu_runner_mod, "get_tpu_quantization_config", stop_after_model_load
+    )
+    monkeypatch.setattr(
+        tpu_runner_mod, "maybe_create_mm_encoder_manager", lambda *_a, **_k: None
+    )
+
+    runner = _LoadAndCaptureRunner(
+        device_config=SimpleNamespace(device=real_device("cpu")),
+        device=real_device("cpu"),
+        vllm_config=SimpleNamespace(device_config=None, quant_config=None),
+        model_config=SimpleNamespace(quantization=None, seed=42),
+        is_pooling_model=False,
+        _sampling_generator=None,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        _pp_handoff=None,
+        enforce_eager=False,
+        lora_config=None,
+        maybe_setup_dummy_loras=lambda _config: contextlib.nullcontext(),
+        _precompile_timed=lambda _label: contextlib.nullcontext(),
+        model=None,
+        _sampler_draws_in_graph=lambda: True,
+        _sync_device=lambda: events.append("sync"),
+    )
+    for name in ("_get_sampling_generator", "_seed_sampling_generators"):
+        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
+
+    with pytest.raises(_StopAfterModelLoad):
+        TPUModelRunner.load_model(runner)
+    assert events == [
+        "THPGenerator_pynew",
+        "manual_seed(42)",
+        "default.manual_seed(42)",
+        "get_tpu_quantization_config",
+    ]
+    gen = runner._sampling_generator
+    seeded_state = real_generator().manual_seed(42).get_state()
+    torch.rand(4, generator=gen.gen)  # the warmup's draws
+    assert not torch.equal(gen.gen.get_state(), seeded_state)
+
+    events.clear()
+    TPUModelRunner.capture_model(runner)
+    assert events == ["sync", "manual_seed(42)", "default.manual_seed(42)"]
+    assert runner._sampling_generator is gen
+    assert torch.equal(gen.gen.get_state(), seeded_state)
+
+    # Step 0's sample_tokens.
+    events.clear()
+    assert TPUModelRunner._get_sampling_generator(runner) is gen
+    assert events == []
 
 
 def test_truncate_rope_caches_suppresses_warning_when_in_graph_enabled(

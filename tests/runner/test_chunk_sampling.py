@@ -809,6 +809,9 @@ def test_in_graph_draws_seed_the_device_generator_or_refuse(monkeypatch) -> None
         device=torch.device("cpu"),
         _sampler_draws_in_graph=lambda: True,
     )
+    runner._seed_sampling_generators = TPUModelRunner._seed_sampling_generators.__get__(
+        runner
+    )
     monkeypatch.setattr(
         torch, "tpu", SimpleNamespace(default_generators=[_Generator()]), raising=False
     )

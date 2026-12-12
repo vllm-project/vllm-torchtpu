@@ -6212,27 +6212,32 @@ class TPUModelRunner(GPUModelRunner):
         request streams, so they decorrelate, which is fine.)
         """
         if self._sampling_generator is None:
-            seed = int(self.model_config.seed or 0)
             gen = torch.Generator(device=self.device)
-            gen.manual_seed(seed)
-            if self._sampler_draws_in_graph():
-                # The candidate samplers draw inside their compiled graphs,
-                # which torch_tpu compiles against the device's default
-                # generator; seed it the same way on every rank.
-                dev_idx = self.device.index or 0
-                # torch_tpu adds torch.tpu at runtime; torch's stubs do not declare it.
-                # pyrefly: ignore[missing-attribute]
-                default_gens = torch.tpu.default_generators
-                if dev_idx >= len(default_gens):
-                    raise RuntimeError(
-                        f"torch.tpu.default_generators has no generator for TPU "
-                        f"device {dev_idx} ({len(default_gens)} generators), so "
-                        "the candidate samplers' in-graph draws cannot be seeded "
-                        "alike on every rank"
-                    )
-                default_gens[dev_idx].manual_seed(seed)
+            self._seed_sampling_generators(gen)
             self._sampling_generator = gen
         return self._sampling_generator
+
+    def _seed_sampling_generators(self, gen: torch.Generator) -> None:
+        """Seed ``gen`` from ``model_config.seed`` and, where the candidate
+        samplers draw in-graph, the device's default generator too."""
+        seed = int(self.model_config.seed or 0)
+        gen.manual_seed(seed)
+        if self._sampler_draws_in_graph():
+            # The candidate samplers draw inside their compiled graphs,
+            # which torch_tpu compiles against the device's default
+            # generator; seed it the same way on every rank.
+            dev_idx = self.device.index or 0
+            # torch_tpu adds torch.tpu at runtime; torch's stubs do not declare it.
+            # pyrefly: ignore[missing-attribute]
+            default_gens = torch.tpu.default_generators
+            if dev_idx >= len(default_gens):
+                raise RuntimeError(
+                    f"torch.tpu.default_generators has no generator for TPU "
+                    f"device {dev_idx} ({len(default_gens)} generators), so "
+                    "the candidate samplers' in-graph draws cannot be seeded "
+                    "alike on every rank"
+                )
+            default_gens[dev_idx].manual_seed(seed)
 
     def _sampler_draws_in_graph(self) -> bool:
         """Whether the candidate samplers draw their uniforms in-graph.
@@ -9937,8 +9942,12 @@ class TPUModelRunner(GPUModelRunner):
                     self._init_adaptive_verification()
         if self._sampler_draws_in_graph():
             # The warmup drew from both generators; serving starts every rank
-            # from the seeded state again.
-            self._sampling_generator = None
+            # from the seeded state again. They are re-seeded in place, here,
+            # once the warmup's device work is done: Step 0's sample_tokens
+            # runs right after execute_model's non_blocking uploads, where a
+            # new generator or a seed can hang (see load_model).
+            self._sync_device()
+            self._seed_sampling_generators(self._get_sampling_generator())
 
     def _check_draft_buckets(self) -> None:
         """Refuses to start a producer whose draft lacks a target bucket.
