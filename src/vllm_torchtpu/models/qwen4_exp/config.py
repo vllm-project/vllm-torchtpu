@@ -172,7 +172,8 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
             )
         # Sparse QSA has no attention plan on LBHNC pages, which the platform
         # may pick for FP8 pages that pad. Left open under
-        # VLLM_TPU_BLOCK_MAJOR_KV, whose FLASH_ATTN layout is BLNHC.
+        # VLLM_TPU_BLOCK_MAJOR_KV, whose FLASH_ATTN layout is BLNHC and under
+        # which the platform never prefers LBHNC.
         if (
             has_sparse_qsa
             and vllm_config.cache_config.kv_cache_layout is None

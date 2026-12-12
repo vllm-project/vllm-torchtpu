@@ -1037,9 +1037,12 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
         # PCP and DCP are unmeasured on SEQ_ALONG_LANE pages, and both legs of
         # a KV connector must agree on the layout. vLLM builds the offloading
         # connector's kv_transfer_config from kv_offloading_size only after
-        # the platform hook runs.
+        # the platform hook runs. The block-major KV bundle allocates
+        # HEAD_ALONG_SUBLANE pages whatever the layout (KVCacheManager sizes
+        # it with PallasAttentionBackend.get_kv_cache_shape).
         if (
-            parallel.prefill_context_parallel_size > 1
+            envs.VLLM_TPU_BLOCK_MAJOR_KV
+            or parallel.prefill_context_parallel_size > 1
             or parallel.decode_context_parallel_size > 1
             or vllm_config.kv_transfer_config is not None
             or vllm_config.cache_config.kv_offloading_size is not None

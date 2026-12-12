@@ -160,7 +160,7 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 The platform keeps `LBNHC` with any of these:
 
 - a chip other than TPU v7x, an MLA model, or a layer with `head_dim` 64
-- PCP or DCP above 1, a KV connector, or `--kv-offloading-size`
+- PCP or DCP above 1, a KV connector, `--kv-offloading-size`, or `VLLM_TPU_BLOCK_MAJOR_KV=1` (its KV bundle allocates `LBNHC`-shaped pages)
 - a `--block-size` that is not a multiple of 128, or a hybrid model off the unified KV pool without `--block-size`
 - a speculative method other than MTP, a draft at another TP, or a draft layer with `head_dim` 64
 - sub-page packing that would pool the attention pages and leave some layer's `LBNHC` page smaller than the largest `LBHNC` page (`LBHNC` turns packing off)

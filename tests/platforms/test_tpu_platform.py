@@ -1266,6 +1266,28 @@ class TestTpuPlatform:
             expected
         )
 
+    @pytest.mark.parametrize("no_spec", [False, True], ids=["verify", "unpadded"])
+    def test_seq_along_lane_reason_none_under_block_major_kv(
+        self, monkeypatch, no_spec
+    ):
+        """The block-major KV bundle allocates HEAD_ALONG_SUBLANE pages, so
+        neither reason applies under VLLM_TPU_BLOCK_MAJOR_KV=1."""
+        from vllm_torchtpu.layers.adapter.attention import (
+            PallasBatchedRPAAttentionBackend,
+        )
+
+        monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: "tpu7x-8")
+        monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+        config = self._spec_layout_config(
+            no_spec=no_spec, cache_dtype="fp8", kv_heads_per_rank=1
+        )
+        expected = "unpadded" if no_spec else "verify"
+        assert PallasBatchedRPAAttentionBackend.seq_along_lane_reason(config) == (
+            expected
+        )
+        monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
+        assert PallasBatchedRPAAttentionBackend.seq_along_lane_reason(config) is None
+
     def test_kv_offloading_size_blocks_subpage_packing(self, monkeypatch):
         """--kv-offloading-size has no kv_transfer_config yet when the
         platform asks, and the runner will not pack under it."""
