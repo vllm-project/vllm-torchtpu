@@ -5330,6 +5330,7 @@ def prepare_gather_indices(
                 f"the sequence count ({max_num_seqs})"
             )
     if linear_chunk_tokens:
+        assert page_indices is not None  # refused above otherwise
         physical_rows = prepare_physical_rows(
             topk_indices,
             live_slots,
