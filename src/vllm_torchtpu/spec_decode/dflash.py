@@ -164,6 +164,16 @@ def _without_layerwise_kv_connector():
 DRAFT_KV_OVER_DCP_KEY = "draft_kv_over_dcp"
 
 
+def _take(table: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """``table[indices]`` for in-range ``indices`` as a masked sum over a
+    ``[len(indices), len(table)]`` one-hot: XLA runs each gather of a few ids
+    as its own ~0.7-1.3 us op, the sums of one index set as small fusions."""
+    sources = torch.arange(table.shape[0], dtype=indices.dtype, device=indices.device)
+    hit = indices.unsqueeze(-1) == sources
+    zero = table.new_zeros(())
+    return torch.where(hit, table.unsqueeze(0), zero).sum(dim=-1, dtype=table.dtype)
+
+
 def _draft_has_moe_layers(draft_model: torch.nn.Module) -> bool:
     """Whether a draft carries MoE layers, i.e. emits EP collectives.
 
@@ -1408,9 +1418,9 @@ class DFlashProposer:
         safe_req_indices = torch.minimum(req_indices, last_live)
         valid_mask = (req_indices < num_reqs).unsqueeze(1).to(torch.int32)
         if target_seq_lens is not None:
-            lengths = target_seq_lens[safe_req_indices].to(torch.int32)
-            starts = query_start_loc[safe_req_indices]
-            ends = query_start_loc[safe_req_indices + 1]
+            lengths = _take(target_seq_lens.to(torch.int32), safe_req_indices)
+            starts = _take(query_start_loc, safe_req_indices)
+            ends = _take(query_start_loc, safe_req_indices + 1)
             start_positions = (lengths - (ends - starts)).unsqueeze(1)
             last_positions = (lengths - 1).unsqueeze(1)
             return safe_req_indices, valid_mask, start_positions, last_positions
@@ -1556,9 +1566,12 @@ class DFlashProposer:
             dim=1, dtype=torch.int32
         )
         last_valid_col = torch.clamp(num_valid, min=1) - 1
-        base_tokens = next_tokens_device_padded.gather(
-            1, last_valid_col.unsqueeze(1)
-        ).squeeze(1)
+        cols = torch.arange(
+            next_tokens_device_padded.shape[1], dtype=torch.int32, device=num_valid.device
+        )
+        base_tokens = torch.where(
+            cols == last_valid_col.unsqueeze(1), next_tokens_device_padded, 0
+        ).sum(dim=1, dtype=torch.int32)
         # Replace invalid_token_id (-1) with mask_token_id for padding rows.
         base_tokens = torch.where(
             base_tokens == invalid_token_id,
@@ -1569,7 +1582,7 @@ class DFlashProposer:
 
         # Anchor verify windows at start + num_accepted;
         # anchor prompt chunks at last_pos + 1.
-        num_draft = draft_lengths[safe_req_indices].unsqueeze(1)
+        num_draft = _take(draft_lengths, safe_req_indices).unsqueeze(1)
         is_verify_window = (num_draft > 0).to(torch.int32)
         verify_base = start_positions_padded + num_accepted
         prompt_base = ((last_positions + 1) * valid_mask).to(torch.int32)
