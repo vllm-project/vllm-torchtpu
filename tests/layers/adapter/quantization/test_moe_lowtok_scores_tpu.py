@@ -89,10 +89,9 @@ def _operands(rows):
     return x, logits, weights
 
 
-def _grouped_path(x, logits, weights):
-    """select_experts on the logits (softmax, top-10, renormalized), then
-    fused_moe_func with the same options the op's fallback passes."""
-    statics = scores.op_statics()
+def _routing(x, logits):
+    """select_experts on the logits (softmax, top-10, renormalized): float32
+    weights and expert ids, [rows, TOPK] numpy arrays."""
     topk_weights, topk_ids = moe_routing.select_experts(
         torch.empty(x.shape, dtype=torch.bfloat16),
         torch.from_numpy(logits),
@@ -100,8 +99,15 @@ def _grouped_path(x, logits, weights):
         renormalize=True,
         scoring_fn="softmax",
     )
+    return topk_weights.float().numpy(), topk_ids.numpy()
+
+
+def _grouped_path(x, weights, topk_weights, topk_ids):
+    """fused_moe_func on that routing with the options the op's fallback
+    passes, as float32 numpy."""
+    statics = scores.op_statics()
     w13, w2, s13, s2 = weights
-    return fused_moe_gmm.fused_moe_func(
+    out = fused_moe_gmm.fused_moe_func(
         x,
         w13,
         w2,
@@ -109,8 +115,8 @@ def _grouped_path(x, logits, weights):
         s2,
         None,
         None,
-        jnp.asarray(topk_weights.float().numpy()),
-        jnp.asarray(topk_ids.numpy()),
+        jnp.asarray(topk_weights),
+        jnp.asarray(topk_ids),
         jnp.int32(START),
         topk=TOPK,
         activation="silu",
@@ -120,38 +126,87 @@ def _grouped_path(x, logits, weights):
         rhs_quant_dtype=None,
         skip_padded_tokens=False,
     )
+    return np.asarray(out, np.float32)
+
+
+def _apart(got, want):
+    """Relative L2 of the whole output and of its worst row (of the rows
+    whose reference is not zero)."""
+    diff = got - want
+    norms = np.linalg.norm(want, axis=1)
+    live = norms > 0
+    whole = np.linalg.norm(diff) / np.linalg.norm(want)
+    return float(whole), float(np.max(np.linalg.norm(diff[live], axis=1) / norms[live]))
+
+
+def _dropped(topk_weights, topk_ids):
+    """Must-fail controls: the routing weights with some of this rank's
+    (row, expert) pairs zeroed, so that fused_moe_func leaves out their
+    contributions. Each row's lightest local expert; the local expert with
+    the least total weight, in every row it serves; and the heaviest local
+    (row, expert) pair, which changes one row."""
+    local = (topk_ids >= START) & (topk_ids < START + EXPERTS)
+    w = np.where(local, topk_weights, np.inf)
+    totals = np.full(GLOBAL, np.inf)
+    totals[np.unique(topk_ids[local])] = 0
+    np.add.at(totals, topk_ids[local], topk_weights[local])
+    heaviest = np.zeros_like(local)
+    pair = np.argmax(np.where(local, topk_weights, -1))
+    heaviest[np.unravel_index(pair, local.shape)] = True
+    masks = {
+        "each_rows_lightest_local_expert": local & (w == w.min(axis=1, keepdims=True)),
+        "least_weight_local_expert": local & (topk_ids == np.argmin(totals)),
+        "heaviest_local_pair": heaviest,
+    }
+    return {
+        name: np.where(mask, 0, topk_weights).astype(np.float32)
+        for name, mask in masks.items()
+    }
 
 
 # At 448 rows the kernel quantizes its activations to FP8 per row and the
 # grouped matmul per 512-column block of each row (gmm_v2's quant_block_size),
 # so the two differ by their FP8 roundings: 0.062 to 0.065 relative L2 at 8 to
 # 448 rows in a TPU7x bench at these layer shapes, and 0.063 in this test's
-# first TPU run. The bound leaves room for that and stays far below a
-# misrouted or missing expert, which moves the output by much more.
+# first TPU run. The whole-output bound leaves room for that. A whole-output
+# L2 averages over rows and experts, so every row has its own bound as well:
+# modeling the two roundings in float32 numpy at this test's operands, the
+# whole output is 0.060 apart and each row 0.046 to 0.077. The controls show
+# that a missing expert breaks one of the two bounds. In the same numpy model,
+# leaving out each row's lightest local expert moves the whole output by 0.20,
+# and the local expert with the least total weight (23 rows) moves it by only
+# 0.087, under the whole-output bound, but moves its worst row by 2.3.
 KERNEL_REL_L2 = 1e-1
+KERNEL_ROW_REL_L2 = 0.25
 
 
 @pytest.mark.parametrize(
-    "rows, kernel, rel_l2",
-    [(CAP, True, KERNEL_REL_L2), (CAP + 64, False, 1e-2)],
+    "rows, kernel, rel_l2, row_rel_l2",
+    [(CAP, True, KERNEL_REL_L2, KERNEL_ROW_REL_L2), (CAP + 64, False, 1e-2, 5e-2)],
     ids=["448-few-token-kernel", "512-grouped-fallback"],
 )
 def test_scores_op_matches_select_experts_then_fused_moe_func(
-    op_fn, rows, kernel, rel_l2
+    op_fn, rows, kernel, rel_l2, row_rel_l2
 ):
     """At 448 rows the kernel's per-row FP8 activations differ from the
-    grouped matmul's per-block ones (KERNEL_REL_L2); at 512 rows the op runs
-    fused_moe_func itself, and only the routing weights' rounding differs."""
+    grouped matmul's per-block ones (KERNEL_REL_L2, KERNEL_ROW_REL_L2); at 512
+    rows the op runs fused_moe_func itself, and only the routing weights'
+    rounding differs. Against a reference that leaves out some of this rank's
+    expert contributions (_dropped), the same comparison must fail."""
     x, logits, weights = _operands(rows)
     w13, w2, s13, s2 = weights
     args = (x, jnp.asarray(logits), w13, w2, s13, s2, jnp.int32(START))
     program = str(jax.make_jaxpr(op_fn)(*args))
     assert ("moe_lowtok" in program) is kernel
     got = np.asarray(jax.block_until_ready(jax.jit(op_fn)(*args)), np.float32)
-    want = np.asarray(_grouped_path(x, logits, weights), np.float32)
+    topk_weights, topk_ids = _routing(x, logits)
+    want = _grouped_path(x, weights, topk_weights, topk_ids)
     assert got.shape == want.shape == (rows, HIDDEN)
     assert np.isfinite(got).all()
     scale = np.max(np.abs(want)) + 1e-6
     np.testing.assert_allclose(got / scale, want / scale, atol=1e-1, rtol=0)
-    err = np.linalg.norm(got - want) / (np.linalg.norm(want) + 1e-9)
-    assert err < rel_l2, err
+    whole, worst_row = _apart(got, want)
+    assert whole < rel_l2 and worst_row < row_rel_l2, (whole, worst_row)
+    for name, dropped in _dropped(topk_weights, topk_ids).items():
+        whole, worst_row = _apart(got, _grouped_path(x, weights, dropped, topk_ids))
+        assert whole >= rel_l2 or worst_row >= row_rel_l2, (name, whole, worst_row)
