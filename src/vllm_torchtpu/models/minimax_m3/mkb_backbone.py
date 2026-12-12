@@ -560,7 +560,11 @@ def _anchor_operands(inner: Any, plan: Plan) -> list[torch.Tensor]:
     add(pallas_all_reduce.armed_rank(get_tp_group().ranks))
     state = token_padding._padding_state
     if isinstance(state, token_padding.TokenPaddingState):
-        add(state.local_padding_mask)
+        # Appended without the id() dedupe (no other operand is this tensor): a
+        # Dynamo-guarded trace (TPU_MINIMAX_M3_WHOLE_STEP) ID-matches what id() reads,
+        # and TPU_HOST_TOKEN_PADDING_REUSE points the mask at another tensor per row
+        # split and frees the least recent, which dropped the region's programs.
+        out.append(state.local_padding_mask)
     return out
 
 
