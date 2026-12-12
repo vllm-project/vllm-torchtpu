@@ -356,7 +356,8 @@ check_role_environment() {
   unset PYTHONPATH
   export HF_HOME=/mnt/disk
   export HUGGINGFACE_HUB_CACHE=/mnt/disk/hub
-  export TPU_PREMAPPED_BUFFER_SIZE="${TPU_PREMAPPED_BUFFER_SIZE:-17179869184}"
+  export TPU_USE_RAIDEN_KV_CACHE_MANAGER=1
+  [[ -n "${TPU_PREMAPPED_BUFFER_SIZE:+${TPU_PREMAPPED_BUFFER_SIZE//[[:space:]]/}}" ]] || unset TPU_PREMAPPED_BUFFER_SIZE
   export TPU_VISIBLE_CHIPS=0,1,2,3,4,5,6,7
 
   if [[ "${model}" == /* ]]; then
@@ -382,11 +383,13 @@ role, role_dir, expected, api_port, controller_port, kv_port, transfer_port, mod
 # TPU/plugin imports emit useful diagnostics. Keep the report on stdout valid
 # JSON by routing those diagnostics to the preflight stderr artifact.
 with contextlib.redirect_stdout(sys.stderr):
+    # Import vllm_torchtpu before torch/torch_tpu so env_override applies the
+    # Raiden TPU_PREMAPPED_BUFFER_SIZE default before torch_tpu pins it to 0.
+    import vllm_torchtpu
     import torch
     import torch_tpu
     import tpu_sync
     import vllm
-    import vllm_torchtpu
     from tpu_sync.api.torch.kv_cache_manager import _torch_impl
     from tpu_sync.rpc.raiden_controller import RaidenController, RaidenControllerServer
     from vllm_torchtpu.distributed.kv_transfer.tpu_connector import TPURaidenConnector
@@ -455,11 +458,7 @@ def package_fingerprint(package, suffixes):
 
 connector_path = pathlib.Path(sys.modules[TPURaidenConnector.__module__].__file__)
 connector_text = connector_path.read_text(encoding="utf-8")
-premapped = int(os.environ.get("TPU_PREMAPPED_BUFFER_SIZE", "0"))
-if premapped < 17179869184:
-    raise SystemExit(
-        "TPU_PREMAPPED_BUFFER_SIZE must be at least 17179869184 for golden "
-        f"transfer performance, got {premapped}")
+premapped = int((os.environ.get("TPU_PREMAPPED_BUFFER_SIZE") or "").strip() or "0")
 
 print(json.dumps({
     "role": role,
@@ -599,7 +598,7 @@ configure_role_environment() {
 
   export XLA_PYTHON_CLIENT_PREALLOCATE=false
   export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
-  export TPU_PREMAPPED_BUFFER_SIZE="${TPU_PREMAPPED_BUFFER_SIZE:-17179869184}"
+  [[ -n "${TPU_PREMAPPED_BUFFER_SIZE:+${TPU_PREMAPPED_BUFFER_SIZE//[[:space:]]/}}" ]] || unset TPU_PREMAPPED_BUFFER_SIZE
 
   export TPU_P2P_WAIT_PULL_TIMEOUT=600
   export TPU_KV_TRANSFER_PORT="${transfer_port}"

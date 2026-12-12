@@ -166,7 +166,7 @@ class TpuDPSharedEngramStorage(upstream.DPSharedEngramStorage):
     # ``get_accelerator_view``, or torch-tpu can register a ``MAP_SHARED``
     # ``/dev/shm`` mapping in place. ``torch-tpu <= 0.2.0`` lacks
     # ``TpuPinnedAllocator``; post-``0.2.0`` ``GetTpuPinnedAllocator()`` only
-    # allocates from the ``16 GiB`` ``TPU_PREMAPPED_BUFFER_SIZE`` pool.
+    # allocates from the ``TPU_PREMAPPED_BUFFER_SIZE`` pool.
     """
 
     def _allocate_shm(self, num_bytes: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -820,7 +820,7 @@ class Engram(upstream.Engram):
         Note: ``torch-tpu <= 0.2.0`` does not register ``TpuPinnedAllocator``
         (``is_pin_memory_available() -> False``, so ``Tensor.pin_memory()``
         raises ``RuntimeError``); post-``0.2.0`` ``GetTpuPinnedAllocator()``
-        allocates from the ``16 GiB`` ``TPU_PREMAPPED_BUFFER_SIZE`` pool, while
+        allocates from the ``TPU_PREMAPPED_BUFFER_SIZE`` pool, while
         PJRT transfers standard CPU buffers directly during synchronous ``copy_``.
         """
         buf = self._host_buf_by_tokens.get(num_tokens)

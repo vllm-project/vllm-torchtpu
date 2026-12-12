@@ -69,7 +69,6 @@ export TPU_RAIDEN_DST_SHARDS="$TENSOR_PARALLELISM"
 # Decode keeps a local prefix hit and pulls the suffix alone.
 export TPU_RAIDEN_PREFIX_AWARE_LOAD=1
 export TPU_KV_TRANSFER_PORT=9100
-export TPU_PREMAPPED_BUFFER_SIZE=17179869184
 export VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-14400}"
 # The rest of what #1271 was validated with.
 export TPU_MOE_HIERARCHICAL_EP=1

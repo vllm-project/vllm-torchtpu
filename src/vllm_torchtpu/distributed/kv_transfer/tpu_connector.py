@@ -6419,10 +6419,10 @@ class TPURaidenConnectorWorker:
         """Registers the manifest's pools, with bounded host staging when the
         installed tpu_sync supports it (TPU_RAIDEN_POOL_STAGING_LEASES > 0).
 
-        The full host shadow of the device KV pool does not fit libtpu's
-        premapped (pinned) pool once the pool is auto-sized, which silently
-        routes every D2H/H2D through the staged-copy slow path; bounded
-        staging leases N transfers' worth of pages instead.
+        Raiden's host staging arenas are allocated and DMA-mapped directly via
+        ``PJRT_Client_DmaMap()``. Mirroring an auto-sized device KV pool in
+        full consumes tens of GiB of pinned host DRAM per rank; bounded staging
+        caps host DRAM usage by leasing N transfers' worth of pages instead.
         """
         pool_dicts = manifest.pool_dicts()
         leases = int(dist_utils.get_raiden_pool_staging_leases())
@@ -6440,7 +6440,7 @@ class TPURaidenConnectorWorker:
                 logger.warning(
                     "Raiden bounded host staging unavailable in the installed "
                     "tpu_sync (%s); falling back to the full host mirror "
-                    "(make sure TPU_PREMAPPED_BUFFER_SIZE covers it)",
+                    "(ensure the host has enough DRAM for the full KV mirror)",
                     exc,
                 )
                 summary = dict(engine.register_pools(pool_dicts))

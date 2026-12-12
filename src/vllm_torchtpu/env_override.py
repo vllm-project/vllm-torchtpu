@@ -71,22 +71,32 @@ os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] = "0"
 os.environ.setdefault("VLLM_USE_MEGA_AOT_ARTIFACT", "0")
 
 
+# 256 MiB per worker (2 GiB on an 8-worker host).
+_RAIDEN_PREMAPPED_BUFFER_DEFAULT_BYTES = 256 << 20
+
+
 def _apply_raiden_premapped_buffer_default() -> None:
     """Size libtpu's premapped (DMA-mapped) host buffer pool for Raiden P/D.
 
-    Raiden's XlaHostMemoryAllocator deliberately skips per-allocation DMA
-    mapping on multi-process v7x workers (host_memory_allocator.cc), and
-    torch_tpu pins TPU_PREMAPPED_BUFFER_SIZE to "0" when unset (discovery.cc,
-    memoized at torch_tpu import). The combination routes every KV-cache
-    D2H/H2D through libtpu's synchronous staged-copy slow path (~0.4 GB/s
-    with per-transfer IOMMU map/unmap). A sized pool restores the pinned fast
-    path; 16 GiB per worker covers the connector's host mirrors with headroom.
-    Raiden P/D always runs with TPU_USE_RAIDEN_KV_CACHE_MANAGER enabled, so
-    key off that flag alone. Must run before torch_tpu is imported;
-    overridable by presetting TPU_PREMAPPED_BUFFER_SIZE.
+    Raiden's host staging arenas are DMA-mapped directly via
+    ``PJRT_Client_DmaMap()``, so this pool only needs to cover regular
+    per-step CPU<->TPU small-tensor transfers (input tokens, slot mappings,
+    block tables, sampled tokens). Leaving ``TPU_PREMAPPED_BUFFER_SIZE``
+    unset on ``torch_tpu==0.2.0`` lets ``torch_tpu``
+    (``csrc/common/discovery.cc``) pin it to ``"0"`` at import time, which
+    routes those small copies through libtpu's slower unmapped path and
+    regresses decode latency and burst KV-transfer tails.
+
+    Scoped to ``TPU_USE_RAIDEN_KV_CACHE_MANAGER`` so non-Raiden engines
+    keep ``torch_tpu``'s default without extra pinned host memory. Must run
+    before ``torch_tpu`` is imported; presetting ``TPU_PREMAPPED_BUFFER_SIZE``
+    (including ``"0"``) overrides this default.
     """
     if envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER:
-        os.environ.setdefault("TPU_PREMAPPED_BUFFER_SIZE", str(16 << 30))
+        os.environ.setdefault(
+            "TPU_PREMAPPED_BUFFER_SIZE",
+            str(_RAIDEN_PREMAPPED_BUFFER_DEFAULT_BYTES),
+        )
 
 
 _apply_raiden_premapped_buffer_default()
