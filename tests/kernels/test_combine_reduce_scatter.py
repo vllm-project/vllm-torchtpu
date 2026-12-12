@@ -229,6 +229,14 @@ def test_supported():
     )
 
 
+def test_send_bufs_fall_back_where_vmem_is_short():
+    """Served steps (4 parts) take 8 send buffers; 8192 tokens at 2 parts
+    holds two units of 512 own rows and falls back to 4."""
+    args = (6144, TOPK, LOCAL, KS, jnp.float8_e4m3fn)
+    assert [crs.send_bufs(t, *args, parts=4) for t in (4096, 6144, 8192)] == [8, 8, 8]
+    assert crs.send_bufs(8192, *args, parts=2) == 4
+
+
 def test_row_parts_fall_back_to_whole_tiles():
     """The default 4 parts: 4096 / 6144 / 8192-token steps run 2 / 3 / 4."""
     assert [crs.row_parts(t // 8, 4) for t in (4096, 6144, 8192)] == [2, 3, 4]

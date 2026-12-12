@@ -63,7 +63,10 @@ _N_CHUNK = 256  # output columns per MXU product / store
 _FUSED_MAX_CHUNKS = 2
 _VMEM_LIMIT_BYTES = 60 * 1024 * 1024
 _FP8_WEIGHTS = (jnp.float8_e4m3fn, jnp.float8_e5m2)
-_NOB = 4  # ring tile send buffers (a tile's send is waited _NOB tiles later)
+# Ring tile send buffers (a tile's send is waited that many tiles later), the
+# first that fits VMEM: 8 keeps the TensorCore from waiting on sends the
+# links have not finished.
+_SEND_BUFS = (8, 4)
 # Ring tile width: a tile costs a fixed ~20 DMA starts and waits on the
 # TensorCore, so wider tiles (fewer per unit) win while VMEM holds them.
 _RING_COLS = 1536
@@ -94,6 +97,7 @@ def _vmem_bytes(
     shared_k: int,
     fp8: bool,
     nh: int,
+    nob: int,
 ) -> int:
     """The call's VMEM scratch; `supported` leaves 4 MiB of the limit for
     the compiler's temporaries (the ring tile body's f32 values)."""
@@ -109,7 +113,7 @@ def _vmem_bytes(
         + 2 * TB * shared_k * 2  # activation blocks
         + 2 * 2 * th * w * 2  # own rows of two ring units
         + 2 * 2 * tile * (2 + 1)  # ring tile inputs: bf16 partials, int8 previous
-        + (_NOB * 2 + 2 * 2 * 2) * tile  # int8 sends, bf16 final rows
+        + (nob * 2 + 2 * 2 * 2) * tile  # int8 sends, bf16 final rows
     )
 
 
@@ -134,12 +138,31 @@ def supported(
     w = hidden // 2
     if w // ring_cols(w) > 4:  # at most one ring tile per grid step (tile_steps)
         return False
+    return (
+        send_bufs(num_tokens, hidden, topk, num_experts, shared_k, weight_dtype, parts)
+        > 0
+    )
+
+
+def send_bufs(
+    num_tokens: int,
+    hidden: int,
+    topk: int,
+    num_experts: int,
+    shared_k: int,
+    weight_dtype,
+    parts: int,
+) -> int:
+    """The ring tile send buffers the call takes (_SEND_BUFS), 0 if none fit."""
     fp8 = weight_dtype in _FP8_WEIGHTS
     nh = row_parts(num_tokens // _N, parts)
-    return (
-        _vmem_bytes(num_tokens, hidden, topk, num_experts, shared_k, fp8, nh)
-        <= _VMEM_LIMIT_BYTES - 4 * 2**20
-    )
+    for nob in _SEND_BUFS:
+        vmem = _vmem_bytes(
+            num_tokens, hidden, topk, num_experts, shared_k, fp8, nh, nob
+        )
+        if vmem <= _VMEM_LIMIT_BYTES - 4 * 2**20:
+            return nob
+    return 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -244,6 +267,7 @@ def _fused_call(
     w_dtype,
     x_rows: int,
     w_dt,
+    nob: int,
     interpret=None,
 ):
     cr = t // _N
@@ -379,7 +403,7 @@ def _fused_call(
         def ring_copies(g, d, i, hf, r, c):
             j = jslot(i, d, hf)
             m = (g * 2 + d) * 2
-            ob = lax.rem(g, _NOB)
+            ob = lax.rem(g, nob)
             qrows = pl.ds(pl.multiple_of(j * th + r * qrs.TILE, qrs.TILE), qrs.TILE)
             srows = pl.ds(pl.multiple_of(j * (th // qrs.QROWS) + r * sr, sr), sr)
             return (
@@ -490,16 +514,16 @@ def _fused_call(
                     a = a + qar._deq_tile(pq[sl, d], qrs._unpack(ps[sl, d]))
                 return a
 
-            @pl.when((g >= _NOB) & (g - _NOB < GS))
+            @pl.when((g >= nob) & (g - nob < GS))
             def _():
-                gq = g - _NOB
+                gq = g - nob
                 i2, hf2, r2, c2 = tile_of(gq)
                 for d in range(2):
                     for cp in ring_copies(gq, d, i2, hf2, r2, c2):
                         cp.wait_send()
 
             def send_body(with_prev):
-                ob = lax.rem(g, _NOB)
+                ob = lax.rem(g, nob)
                 for d in range(2):
                     q, s = qrs._quant_tile(acc_of(d, with_prev))
                     obuf[ob, d] = q
@@ -783,7 +807,7 @@ def _fused_call(
             for gg in range(max(GS, G - 2), G):
                 for dd in range(2):
                     out_copy(jnp.int32(gg), dd).wait()
-            for gs in range(max(0, G - _NOB), GS):
+            for gs in range(max(0, G - nob), GS):
                 i2, hf2, r2, c2 = tile_of(jnp.int32(gs))
                 for dd in range(2):
                     for cp in ring_copies(jnp.int32(gs), dd, i2, hf2, r2, c2):
@@ -830,8 +854,8 @@ def _fused_call(
         pltpu.VMEM((2, 2, qrs.TILE, wb), jnp.int8),  # pq
         pltpu.VMEM((2, 2, sr, sw), jnp.uint32),  # ps
         pltpu.SemaphoreType.DMA((2,)),  # pf_sem
-        pltpu.VMEM((_NOB, 2, qrs.TILE, wb), jnp.int8),  # obuf
-        pltpu.VMEM((_NOB, 2, sr, sw), jnp.uint32),  # osc
+        pltpu.VMEM((nob, 2, qrs.TILE, wb), jnp.int8),  # obuf
+        pltpu.VMEM((nob, 2, sr, sw), jnp.uint32),  # osc
         pltpu.VMEM((2, 2, qrs.TILE, wb), BF16),  # fbuf: final rows
         pltpu.SemaphoreType.DMA((2,)),  # fsem
     ]
@@ -933,6 +957,9 @@ def combine_reduce_scatter(
         ws.dtype,
         x.shape[0],
         w.dtype,
+        send_bufs(
+            num_tokens, h, topk, num_experts, shared_act.shape[1], shared_w.dtype, parts
+        ),
         interpret,
     )
     return call(
