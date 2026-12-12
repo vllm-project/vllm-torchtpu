@@ -148,6 +148,31 @@ def _local_padding_mask(
     return shards.index_select(0, state.sequence_parallel_rank)[0]
 
 
+def valid_tokens_for(
+    num_tokens: int, is_sequence_parallel: bool = False
+) -> torch.Tensor | None:
+    """The valid-row count of this rank's `num_tokens` local rows, as a
+    1-element int32 device tensor, or None when no count is tracked.
+
+    Under sequence-parallel MoE the rows are TP rank r's shard of the step,
+    rows [r * n, (r + 1) * n) (`_local_padding_mask`), so the count is the
+    step's count less r * n, clamped to [0, n]. The rank is a device tensor,
+    so every TP rank traces the same graph.
+    """
+    if _padding_state is None or _padding_state.local_valid_tokens is None:
+        return None
+    valid = _padding_state.local_valid_tokens
+    if not is_sequence_parallel:
+        return valid
+    rank = _padding_state.sequence_parallel_rank
+    if rank is None:
+        raise ValueError(
+            "Sequence-parallel MoE needs a TokenPaddingState created with "
+            "sequence_parallel_rank."
+        )
+    return (valid - rank.to(valid.dtype) * num_tokens).clamp(0, num_tokens)
+
+
 def retain_padding_graph_input(output: torch.Tensor) -> torch.Tensor:
     """Keep the padding-state buffer in every shape-specialized MoE graph."""
     if _padding_state is None:
