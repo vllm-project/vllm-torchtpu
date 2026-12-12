@@ -160,6 +160,7 @@ def test_token_ranges():
         "q": (1, 48),
     }
     assert g.token_ranges("kvq=1-48") == {"kvq": (1, 48)}
+    assert g.token_ranges("kvq=1-48,skvq=1-96") == {"kvq": (1, 48), "skvq": (1, 96)}
     for bad in ("kv=1-2", "rows=352", "rows=a-b", "rows=512-352", "q=1-2,q=3-4"):
         with pytest.raises(ValueError):
             g.token_ranges(bad)

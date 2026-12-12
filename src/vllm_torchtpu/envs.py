@@ -417,7 +417,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER: str = ""
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_PALLAS_GATHER: str = (
-        "rows=1-512,shared=1-512,cand=1-512,q=1-48,kvq=1-48"
+        "rows=1-512,shared=1-512,cand=1-512,q=1-48,kvq=1-48,skvq=1-64"
     )
     TPU_MINIMAX_M3_DCP_Q_GATHER_FP8: str = "1-48,128-512"
     TPU_MINIMAX_M3_DCP_CAND_EXCHANGE: str = "128-512"
@@ -3033,18 +3033,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # `rows` (a Full layer's K/V/index-query rows), `shared` (a Shared layer's
     # K/V rows), `cand` (the DCP attention's candidates), `q` (its query
     # heads), `kvq` (the query heads ride the K/V rows' Pallas call: one entry
-    # barrier instead of two, on DCP-attention steps whose rows take it). The
-    # default routes every decode-sized step's rows and candidates, and the
-    # query heads up to 48 tokens (where the gathered heads stay under 1 MiB,
-    # libtpu's SparseCore all-gather offload size on the
-    # decode leg of a 2x2x1 / DCP 8), in the K/V rows' call. Its win is at
-    # small steps, where no SparseCore query gather runs beside these gathers
+    # barrier instead of two, on DCP-attention steps whose rows take it),
+    # `skvq` (as `kvq`, Shared layers only, their heads as e4m3 wherever the
+    # attention takes e4m3 queries). The default routes every decode-sized
+    # step's rows and candidates, the query heads up to 48 tokens (where the
+    # gathered heads stay under 1 MiB, libtpu's SparseCore all-gather offload
+    # size on the decode leg of a 2x2x1 / DCP 8) in the K/V rows' call, and a
+    # Shared layer's up to 64 tokens (c32 twin, j-3e5ea5a4 vs j-9d92b919: 64-token
+    # steps 0.6-1.4% faster; with 96, 96-token steps 1.3-1.5% slower). Its win is
+    # at small steps, where no SparseCore query gather runs beside these gathers
     # (c32 decode twin served_device 1.0439x; c128 0.9996x, j-a16458e6 /
     # j-c9cfb1ac, j-a074cd42 / j-8941ace0; `kvq` with e4m3 heads up to 48
     # tokens: c32 1.0308x more, j-772ab3a7 / j-33d2d87a). "" = off.
     "TPU_MINIMAX_M3_DCP_PALLAS_GATHER": env_str(
         "TPU_MINIMAX_M3_DCP_PALLAS_GATHER",
-        "rows=1-512,shared=1-512,cand=1-512,q=1-48,kvq=1-48",
+        "rows=1-512,shared=1-512,cand=1-512,q=1-48,kvq=1-48,skvq=1-64",
     ),
     # MiniMax M3 DCP over several KV heads: DCP-attention steps whose token
     # count falls in one of these comma-separated `<lo>-<hi>` intervals, and

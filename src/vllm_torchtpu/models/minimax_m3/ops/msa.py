@@ -29,6 +29,7 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import dcp_pack
 from vllm_torchtpu.models.minimax_m3.kernels import (
     msa,
+    msa_attention_lse,
     msa_dcp,
     msa_dcp_fused,
     msa_dcp_gather,
@@ -1576,12 +1577,13 @@ def _get_msa_dcp_fp4_op(
             scale_row0=scale_row0,
             **qr,
         )
-    # TPU_MINIMAX_M3_DCP_PALLAS_GATHER "kvq": on DCP-attention steps whose
-    # K/V rows take the Pallas gather, the query heads ride the same call
-    # (one entry barrier, not two) and the attention op takes them gathered.
+    # TPU_MINIMAX_M3_DCP_PALLAS_GATHER "kvq" (and "skvq", Shared layers only):
+    # on DCP-attention steps whose K/V rows take the Pallas gather, the query
+    # heads ride the same call (one entry barrier, not two) and the attention
+    # op takes them gathered.
     rows_q_gather_op = None
     gathered_q_op = early_q_op
-    if kv_heads > 1 and "kvq" in pallas_rows:
+    if kv_heads > 1 and ("kvq" in pallas_rows or "skvq" in pallas_rows):
         rows_q_gather_op = _get_dcp_rows_gather_op(dcp, True)
         gathered_q_op = early_q_op or _get_msa_dcp_heads_op(
             sm_scale,
@@ -1871,11 +1873,15 @@ def _get_msa_dcp_fp4_op(
         elif attend_rot_op is not None:
             q_all = gather_query_heads(q, group)
         num_tokens = q.shape[0]
+        # "skvq": a Shared layer's heads ride its K/V call where its whole
+        # prologue would otherwise wait for the SparseCore query gather; a
+        # Full layer's gather has its indexer to hide under.
+        shared_rides = shared and msa_dcp_gather.routes("skvq", num_tokens)
         q_rides_rows = (
             rows_q_gather_op is not None
             and q_all is None
             and q_dec is None
-            and msa_dcp_gather.routes("kvq", num_tokens)
+            and (msa_dcp_gather.routes("kvq", num_tokens) or shared_rides)
             and num_tokens % kv_head_replicas == 0
             and msa_dcp_heads.uses_dcp_attention(
                 num_tokens, metadata.seq_lens.shape[0], decode_rows
@@ -1887,7 +1893,10 @@ def _get_msa_dcp_fp4_op(
         q_wire = (
             q.to(torch.float8_e4m3fn)
             if q_rides_rows
-            and msa_dcp_heads.q_gather_fp8(num_tokens)
+            and (
+                msa_dcp_heads.q_gather_fp8(num_tokens)
+                or (shared_rides and msa_attention_lse.decode_qk8(num_tokens))
+            )
             and msa_fp4.queries_prerotated(queries_prerotated, num_tokens)
             else q
         )
