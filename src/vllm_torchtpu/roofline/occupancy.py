@@ -236,7 +236,11 @@ def active_experts_envelope(
         else activation_model.decode_active_experts
     )
     interpolated = _interpolate_concave_hull(grid, values, effective_tokens)
-    return min(float(dispatch.num_experts), max(min_active, interpolated))
+    return min(
+        float(dispatch.num_experts),
+        float(dispatch.dispatched_tokens * dispatch.experts_per_token),
+        max(min_active, interpolated),
+    )
 
 
 def _binomial_pmf(trials: int, successes: int, prob: float) -> float:

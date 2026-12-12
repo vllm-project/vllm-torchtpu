@@ -91,6 +91,7 @@ from .families import (
     strict_rank,
 )
 from .geometry import (
+    DraftSpec,
     HostTableResidency,
     HostTableSpec,
     KeyTracker,
@@ -100,6 +101,7 @@ from .geometry import (
     SparseAttnSpec,
     UnsupportedArchitectureError,
     count_layer_types,
+    draft_layer_geometry,
     from_hf_config,
     host_table_hbm_fraction,
     layer_ffn_kinds,
@@ -112,6 +114,7 @@ from .hf_loader import (
     apply_hf_overrides,
     audit_hf_config,
     dtypes_from_hf_config,
+    load_draft_hf_config,
     load_hf_config,
     load_hf_config_with_identity,
 )
@@ -235,6 +238,7 @@ __all__ = [
     "ConcurrencyRow",
     "ConfigAudit",
     "CutPlacementOptions",
+    "DraftSpec",
     "Dtypes",
     "ExpertActivationModel",
     "ExpertDispatch",
@@ -293,6 +297,7 @@ __all__ = [
     "collective_cut_bound_s",
     "count_hosts",
     "count_layer_types",
+    "draft_layer_geometry",
     "dsa_indexer_layer_weight_elems",
     "dtypes_from_hf_config",
     "emit_ceiling_rows",
@@ -322,6 +327,7 @@ __all__ = [
     "layer_ffn_kinds",
     "load_activation_hull",
     "load_chip_spec",
+    "load_draft_hf_config",
     "load_hf_config",
     "load_hf_config_with_identity",
     "min_collective_cut_bound_s",

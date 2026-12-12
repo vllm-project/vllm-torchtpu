@@ -371,6 +371,7 @@ BENIGN_HF_METADATA_KEYS: frozenset[str] = frozenset(
         "cls_token_id",
         "compress_rope_theta",
         "context_len",
+        "dspark_noise_token_id",
         "dtype",
         "encoder_only",
         "engram_compressed_vocab_size",

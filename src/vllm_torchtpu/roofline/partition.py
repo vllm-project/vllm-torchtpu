@@ -235,6 +235,7 @@ class PpStageOptions:
     max_stage_layers: int | None = None
     include_mtp_kv: bool = False
     host_table_residency: HostTableResidency = "auto"
+    kv_offload_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,7 +317,9 @@ def _layer_extra_key(
         )
         for spec in geometry.host_tables
     )
-    is_last_draft = geometry.mtp_layers > 0 and layer_idx == geometry.num_layers - 1
+    is_last_draft = (
+        geometry.draft is not None or geometry.mtp_layers > 0
+    ) and layer_idx == geometry.num_layers - 1
     return (is_kv_source, is_index_source, is_ced_post, host_table_mask, is_last_draft)
 
 
@@ -373,7 +376,7 @@ def _pp_layer_prefixes(
     w_hc_mixer = _compute_w_hc_mixer(geometry, dtypes, tp)
     w_head_single = emb_single + lm_single + w_hc_mixer
     last_stage_lm = emb_single if geometry.tie_word_embeddings else lm_single
-    # Final-layer slice_geometry_layers carries mtp_layers directly.
+    # Final-layer slice_geometry_layers carries both draft and mtp_layers directly.
     w_mtp_total = 0.0
     kv_mtp_total = 0.0
     st_mtp_total = 0.0
@@ -603,6 +606,7 @@ def pp_stage_breakdowns(
         context=context,
         include_mtp_kv=opts.include_mtp_kv,
         host_table_residency=opts.host_table_residency,
+        kv_offload_enabled=opts.kv_offload_enabled,
     )
     if pp <= 1 or num_layers <= 0:
         breakdown = hbm_breakdown_per_core_bytes(
@@ -644,6 +648,7 @@ def pp_stage_per_stage_breakdowns(
         context=context,
         include_mtp_kv=opts.include_mtp_kv,
         host_table_residency=opts.host_table_residency,
+        kv_offload_enabled=opts.kv_offload_enabled,
     )
     if pp <= 1 or pp_part is None or len(pp_part) <= 1:
         return (
@@ -674,6 +679,7 @@ class _PpStageKvKwargs(TypedDict, total=False):
 
     chip: ChipSpec | None
     include_mtp_kv: bool
+    kv_offload_enabled: bool
     host_table_residency: HostTableResidency
 
 
@@ -682,10 +688,10 @@ def _stage_slice_kv_parts(
     dtypes: Dtypes,
     par1: Parallel,
     pp_part: tuple[int, ...],
-    stage_ctx: tuple[int, bool, ChipSpec | None],
+    stage_ctx: tuple[int, bool, ChipSpec | None, bool],
 ) -> list[tuple[float, float]]:
     """Compute per-stage (linear_kv_per_token_bytes, fixed_window_kv_bytes)."""
-    ctx_tokens, include_mtp_kv, chip = stage_ctx
+    ctx_tokens, include_mtp_kv, chip, kv_offload_enabled = stage_ctx
     rows: list[tuple[float, float]] = []
     pos = 0
     for layer_count in pp_part:
@@ -699,6 +705,7 @@ def _stage_slice_kv_parts(
                 ctx_tokens,
                 include_mtp_kv=include_mtp_kv,
                 chip=chip,
+                kv_offload_enabled=kv_offload_enabled,
             )
         )
         pos = end_idx
@@ -715,6 +722,7 @@ def pp_stage_kv_parts(
     """Return max-KV-stage (linear_kv_per_token_bytes, fixed_window_kv_bytes)."""
     chip = kwargs.get("chip")
     include_mtp_kv = kwargs.get("include_mtp_kv", False)
+    kv_offload_enabled = kwargs.get("kv_offload_enabled", False)
     pp_part, ctx_tokens = stage_workload
     ctx_scale = float(max(1, ctx_tokens))
     stage_pairs = _stage_slice_kv_parts(
@@ -722,7 +730,7 @@ def pp_stage_kv_parts(
         dtypes,
         replace(parallel, pp=1),
         pp_part,
-        (ctx_tokens, include_mtp_kv, chip),
+        (ctx_tokens, include_mtp_kv, chip, kv_offload_enabled),
     )
     if not stage_pairs:
         return (0.0, 0.0)
@@ -754,7 +762,7 @@ def _pp_stage_memory_parts_cached(
         dtypes,
         replace(parallel, pp=1),
         pp_part,
-        (ctx_tokens, include_mtp_kv, chip),
+        (ctx_tokens, include_mtp_kv, chip, False),
     )
     return tuple(
         (stage_bd.weights, stage_bd.state, lin_b, fix_b)
