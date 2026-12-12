@@ -1236,13 +1236,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Read raw, not through env_str: the check must see the same bytes the
     # raiden library sees, and a whitespace-only key still counts as set.
     "RAIDEN_SHM_KEY": lambda: os.getenv("RAIDEN_SHM_KEY", ""),
-    # Directory for the TPU offloading connector's storage tier, a third
-    # tier behind host DRAM. Every block the connector offloads to DRAM is
-    # also written under this directory. "" (the default) turns the tier off.
-    # The raiden_storage_path key in kv_connector_extra_config wins over it.
+    # Directory (for "posix") or optional root path/URI for the TPU offloading
+    # connector's storage tier, a third tier behind host DRAM. Setting this
+    # (or raiden_storage_path / raiden_storage_type in
+    # kv_connector_extra_config) turns the tier on; leaving all of them unset
+    # turns it off. The raiden_storage_path key in kv_connector_extra_config
+    # wins over it.
     "RAIDEN_STORAGE_PATH": env_str("RAIDEN_STORAGE_PATH", ""),
-    # Storage backend type for RAIDEN_STORAGE_PATH; "" means "posix", the
-    # only type supported today.
+    # Storage backend type for the storage tier (e.g. "posix" or a dynamically
+    # loaded TPU Raiden storage plugin type). Defaults to "posix" when only
+    # RAIDEN_STORAGE_PATH is set. Setting this env var alone without a path
+    # does not turn the tier on; use raiden_storage_type in
+    # kv_connector_extra_config to enable a pathless plugin.
     "RAIDEN_STORAGE_TYPE": env_str("RAIDEN_STORAGE_TYPE", ""),
     # Storage capacity in GiB, reported to the raiden store; "" leaves it
     # unset. Kept as a string here; raiden_store.py parses and validates it.
