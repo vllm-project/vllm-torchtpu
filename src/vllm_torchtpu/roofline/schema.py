@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from .chips import ChipSpec, SliceTopology
-    from .geometry import HostTableResidency, ModelGeometry
+    from .geometry import ExecutionMode, HostTableResidency, ModelGeometry
 
 type SortBy = Literal["throughput", "interactivity"]
 
@@ -61,7 +61,9 @@ class TrafficScenario:
     tpot_slo_ms: float | None = None
     spec_tokens: int | None = None
     kv_offload_gb: float = 0.0
+    execution: ExecutionMode = "full"
     host_table_residency: HostTableResidency = "auto"
+    prefill_draft: bool = False
 
     def __post_init__(self) -> None:
         """Validate input sequence lengths, hit rates, and concurrency parameters."""
@@ -122,7 +124,10 @@ class TrafficScenario:
         self._validate_physical_modes()
 
     def _validate_physical_modes(self) -> None:
-        """Validate optional host-table residency mode."""
+        """Validate optional execution and host-table residency modes."""
+        if self.execution not in ("full", "ced"):
+            msg = f"execution must be 'full' or 'ced', got {self.execution!r}"
+            raise ValueError(msg)
         if self.host_table_residency not in ("auto", "hbm", "host", "first"):
             msg = (
                 "host_table_residency must be one of auto/hbm/host/first, "
@@ -160,7 +165,9 @@ class ScenarioOverrides:
     tpot_slo_ms: float | None = None
     kv_working_set_turns: float | None = None
     kv_offload_gb: float | None = None
+    execution: ExecutionMode | None = None
     host_table_residency: HostTableResidency | None = None
+    prefill_draft: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

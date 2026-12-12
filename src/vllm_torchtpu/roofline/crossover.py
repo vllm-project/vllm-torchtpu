@@ -2059,6 +2059,7 @@ class _CrossoverPlanner:
             context=self.ctx_mid,
             state_writes=1,
             shared_prefix_tokens=shared_tok,
+            execution=self.scenario.execution,
             host_table_residency=self.scenario.host_table_residency,
         )
         verify_serial_s, _ = bridge.eval_pp_step_serial(

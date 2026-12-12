@@ -37,7 +37,7 @@ from .memory import (
     hbm_breakdown_per_core_bytes,
     kv_bytes_per_core_parts,
 )
-from .modules import ModuleCost, pass_costs
+from .modules import ModuleCost, _ced_replay_shape, pass_costs
 from .step import (
     FloorOptions,
     SpecShape,
@@ -45,6 +45,7 @@ from .step import (
     StepShape,
     build_spec_draft_modules,
     combine_modules,
+    prefill_draft_modules,
     spec_cycle_floor,
     step_floor,
 )
@@ -917,6 +918,25 @@ def _merge_stage_floors(
     )
 
 
+def _stage_handoff_shape(
+    stage_geom: ModelGeometry,
+    shape: StepShape,
+) -> StepShape:
+    """Return the post-stage step shape used to size inter-stage P2P transfers."""
+    sparse = stage_geom.sparse_attn
+    if (
+        shape.execution == "ced"
+        and sparse is not None
+        and shape.prefill_tokens > 0
+        and stage_geom.sliding_window > 0
+        and (
+            sparse.ced_post_only or sparse.ced_handoff_at_end or sparse.ced_boundary > 0
+        )
+    ):
+        return _ced_replay_shape(stage_geom, shape)
+    return shape
+
+
 def balanced_pp_partition(num_layers: int, pp: int) -> tuple[int, ...]:
     """Return balanced layer counts across ``min(pp, num_layers)`` pipeline stages."""
     return tuple(end - start for start, end in balanced_pp_stage_ranges(num_layers, pp))
@@ -949,17 +969,7 @@ def scale_pp_stage_floor(
     reduce = kwargs.get("reduce", "max")
     spec_k = max(0, kwargs.get("spec_k", 0))
     shape, options = workload
-    if pp_part is not None and (
-        len(pp_part) != parallel.pp
-        or sum(pp_part) != geometry.num_layers
-        or any(layer_count <= 0 for layer_count in pp_part)
-    ):
-        msg = (
-            f"Invalid pp_part {pp_part} for num_layers={geometry.num_layers}, "
-            f"pp={parallel.pp}"
-        )
-        raise ValueError(msg)
-    if pp_part is None or parallel.pp <= 1:
+    if pp_part is None:
         if spec_k > 0:
             return spec_cycle_floor(
                 geometry,
@@ -970,6 +980,34 @@ def scale_pp_stage_floor(
                     context=shape.context,
                     spec_k=spec_k,
                     shared_prefix_tokens=shape.shared_prefix_tokens,
+                    execution=shape.execution,
+                    host_table_residency=shape.host_table_residency,
+                ),
+                options,
+            )
+        return step_floor(geometry, chip, parallel, shape, options)
+    if (
+        len(pp_part) != parallel.pp
+        or sum(pp_part) != geometry.num_layers
+        or any(layer_count <= 0 for layer_count in pp_part)
+    ):
+        msg = (
+            f"Invalid pp_part {pp_part} for num_layers={geometry.num_layers}, "
+            f"pp={parallel.pp}"
+        )
+        raise ValueError(msg)
+    if parallel.pp <= 1:
+        if spec_k > 0:
+            return spec_cycle_floor(
+                geometry,
+                chip,
+                parallel,
+                SpecShape(
+                    batch=shape.batch,
+                    context=shape.context,
+                    spec_k=spec_k,
+                    shared_prefix_tokens=shape.shared_prefix_tokens,
+                    execution=shape.execution,
                     host_table_residency=shape.host_table_residency,
                 ),
                 options,
@@ -1015,7 +1053,10 @@ def _cached_single_stage(
         and (module.name != "lm_head" or is_last)
     ]
     if not is_last:
-        filtered.extend(_pp_handoff_mods(stage_geom, chip, parallel_for_handoff, shape))
+        handoff_shape = _stage_handoff_shape(stage_geom, shape)
+        filtered.extend(
+            _pp_handoff_mods(stage_geom, chip, parallel_for_handoff, handoff_shape)
+        )
     elif draft_mods_if_last:
         filtered.extend(draft_mods_if_last)
     return combine_modules(
@@ -1051,6 +1092,7 @@ def _scale_pp_stage_floor_cached(
                 context=shape.context,
                 spec_k=spec_k,
                 shared_prefix_tokens=shape.shared_prefix_tokens,
+                execution=shape.execution,
                 host_table_residency=shape.host_table_residency,
             ),
             options,
@@ -1058,15 +1100,27 @@ def _scale_pp_stage_floor_cached(
         if spec_k > 0
         else ()
     )
+    prefill_draft_mods: tuple[ModuleCost, ...] = (
+        tuple(prefill_draft_modules(geometry, chip, parallel, shape, options))
+        if shape.prefill_draft and shape.prefill_tokens > 0
+        else ()
+    )
+    last_stage_extra = (*prefill_draft_mods, *draft_mods)
     stage_floors: list[StepFloor] = []
-    seen_stages: dict[tuple[bool, bool, tuple[object, ...]], StepFloor] = {}
+    seen_stages: dict[tuple[bool, bool, bool, tuple[object, ...]], StepFloor] = {}
     pos = 0
+    sparse = geometry.sparse_attn
     for stage_idx, layer_count in enumerate(pp_part):
         end_idx = pos + layer_count
         is_first = stage_idx == 0
         is_last = stage_idx == n_stages - 1
+        ced_handoff_at_end = (
+            sparse is not None
+            and not sparse.ced_post_only
+            and pos < sparse.ced_boundary <= end_idx
+        )
         layer_sig = _stage_layer_signature(geometry, pos, end_idx)
-        stage_sig = (is_first, is_last, layer_sig)
+        stage_sig = (is_first, is_last, ced_handoff_at_end, layer_sig)
         stage_sf = seen_stages.get(stage_sig)
         if stage_sf is None:
             stage_geom = stage_slice_geometry(geometry, pos, end_idx)
@@ -1074,7 +1128,7 @@ def _scale_pp_stage_floor_cached(
                 (stage_geom, chip, par_stage, parallel),
                 workload,
                 (is_first, is_last, fp8_ratio),
-                draft_mods if is_last else (),
+                last_stage_extra if is_last else (),
             )
             seen_stages[stage_sig] = stage_sf
         stage_floors.append(stage_sf)

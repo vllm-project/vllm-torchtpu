@@ -50,7 +50,11 @@ from .constants import (
     UNKNOWN_THINK_TIME_WARNING,
 )
 from .crossover import prune_sweep_candidates, sweep_prefix_hit_crossovers
-from .geometry import draft_layer_geometry
+from .geometry import (
+    balanced_pp_stage_ranges,
+    draft_layer_geometry,
+    slice_geometry_layers,
+)
 from .memory import (
     HbmBreakdown,
     KvFitInput,
@@ -118,6 +122,7 @@ from .step import (
     SpecShape,
     StepFloor,
     UnpaddedFloorOptions,
+    _min_link_cut_load,
     spec_cycle_floor,
     step_floor,
     unpadded_strict_resource_buckets_with_pcie,
@@ -274,10 +279,20 @@ def build_example_scenario(
             if overrides_val.kv_offload_gb is None
             else overrides_val.kv_offload_gb
         ),
+        execution=(
+            base.execution
+            if overrides_val.execution is None
+            else overrides_val.execution
+        ),
         host_table_residency=(
             base.host_table_residency
             if overrides_val.host_table_residency is None
             else overrides_val.host_table_residency
+        ),
+        prefill_draft=(
+            base.prefill_draft
+            if overrides_val.prefill_draft is None
+            else overrides_val.prefill_draft
         ),
     )
 
@@ -1824,6 +1839,7 @@ def _eval_bound_decode_floor(bound_in: _BoundDecodeInput, batch: int) -> StepFlo
                 context=bound_in.ctx_mid,
                 spec_k=bound_in.spec_k,
                 shared_prefix_tokens=bound_in.shared_prefix_tokens,
+                execution=bound_in.scenario.execution,
                 host_table_residency=bound_in.scenario.host_table_residency,
             ),
             opts,
@@ -1836,6 +1852,7 @@ def _eval_bound_decode_floor(bound_in: _BoundDecodeInput, batch: int) -> StepFlo
             batch=batch,
             context=bound_in.ctx_mid,
             shared_prefix_tokens=bound_in.shared_prefix_tokens,
+            execution=bound_in.scenario.execution,
             host_table_residency=bound_in.scenario.host_table_residency,
         ),
         opts,
@@ -2185,7 +2202,9 @@ def _eval_bound_prefill_floor_cached(
         state_writes=0,
         prefill_tokens=scenario.isl,
         prefix_hit_rate=scenario.prefix_hit_rate,
+        execution=scenario.execution,
         host_table_residency=scenario.host_table_residency,
+        prefill_draft=scenario.prefill_draft and spec_k > 0,
     )
     floor_opts = FloorOptions(
         dtypes=dtypes,
@@ -2349,24 +2368,84 @@ def _eval_unpadded_prefill_buckets_with_pcie(
         if eff_isl_floor < scenario.isl
         else 0.0
     )
+    pre_shape = StepShape(
+        batch=0,
+        rows_per_seq=1,
+        context=0,
+        prefill_tokens=scenario.isl,
+        prefix_hit_rate=eff_hit_rate,
+        execution=scenario.execution,
+        host_table_residency=scenario.host_table_residency,
+        prefill_draft=scenario.prefill_draft and bound_in.spec_k > 0,
+    )
+    unp_opts = UnpaddedFloorOptions(
+        dtypes=bound_in.dtypes,
+        topology=pref_topo,
+        zero_weights=zero_weights,
+    )
     eval_par = replace(pref_par, pp=1) if pref_par.pp > 1 else pref_par
+    if (
+        pref_par.pp > 1
+        and scenario.execution == "ced"
+        and bound_in.geometry.sparse_attn is not None
+        and bound_in.geometry.sliding_window > 0
+        and bound_in.geometry.num_layers > 0
+    ):
+        best_hbm, best_mm, best_vec, best_pcie = 0.0, 0.0, 0.0, 0.0
+        best_load = LinkCutLoad()
+        best_coll = -1.0
+        stage_ranges = balanced_pp_stage_ranges(
+            bound_in.geometry.num_layers, pref_par.pp
+        )
+        last_stage_idx = len(stage_ranges) - 1
+        for stage_idx, (start_layer, end_layer) in enumerate(stage_ranges):
+            stage_geom = slice_geometry_layers(
+                bound_in.geometry, start_layer, end_layer
+            )
+            stage_unp_opts = replace(
+                unp_opts,
+                include_embed=(stage_idx == 0),
+                include_lm_head=(stage_idx == last_stage_idx),
+            )
+            sh_s, sm_s, sv_s, s_load, sp_s = unpadded_strict_resource_buckets_with_pcie(
+                stage_geom,
+                bound_in.chip,
+                eval_par,
+                pre_shape,
+                stage_unp_opts,
+            )
+            best_hbm = max(best_hbm, sh_s)
+            best_mm = max(best_mm, sm_s)
+            best_vec = max(best_vec, sv_s)
+            best_pcie = max(best_pcie, sp_s)
+            s_coll = eval_link_subset_bound_s(s_load, bound_in.chip, pref_topo)
+            if s_coll > best_coll:
+                best_coll = s_coll
+                best_load = s_load
+        inv_pp = 1.0 / float(pref_par.pp)
+        fh_s, fm_s, fv_s, f_load, fp_s = _scale_unpadded_buckets(
+            unpadded_strict_resource_buckets_with_pcie(
+                bound_in.geometry,
+                bound_in.chip,
+                eval_par,
+                replace(pre_shape, execution="full"),
+                unp_opts,
+            ),
+            inv_pp,
+        )
+        return (
+            min(best_hbm, fh_s),
+            min(best_mm, fm_s),
+            min(best_vec, fv_s),
+            _min_link_cut_load(best_load, f_load),
+            min(best_pcie, fp_s),
+        )
     raw_buckets = unpadded_strict_resource_buckets_with_pcie(
         bound_in.geometry,
         bound_in.chip,
         eval_par,
-        StepShape(
-            batch=0,
-            rows_per_seq=1,
-            context=0,
-            prefill_tokens=scenario.isl,
-            prefix_hit_rate=eff_hit_rate,
-            host_table_residency=scenario.host_table_residency,
-        ),
-        UnpaddedFloorOptions(
-            dtypes=bound_in.dtypes,
-            topology=pref_topo,
-            zero_weights=zero_weights,
-        ),
+        pre_shape,
+        unp_opts,
     )
     if pref_par.pp > 1:
         return _scale_unpadded_buckets(raw_buckets, 1.0 / float(pref_par.pp))
@@ -2391,6 +2470,7 @@ def _eval_unpadded_decode_buckets_with_pcie(
                 context=bound_in.ctx_mid,
                 state_writes=1,
                 shared_prefix_tokens=bound_in.shared_prefix_tokens,
+                execution=bound_in.scenario.execution,
                 host_table_residency=bound_in.scenario.host_table_residency,
             ),
             UnpaddedFloorOptions(
@@ -2419,6 +2499,7 @@ def _eval_unpadded_decode_buckets_with_pcie(
                 context=bound_in.ctx_mid,
                 state_writes=1,
                 shared_prefix_tokens=bound_in.shared_prefix_tokens,
+                execution=bound_in.scenario.execution,
                 host_table_residency=bound_in.scenario.host_table_residency,
             ),
             opts,
@@ -2436,6 +2517,7 @@ def _eval_unpadded_decode_buckets_with_pcie(
             context=bound_in.ctx_mid,
             state_writes=1,
             shared_prefix_tokens=bound_in.shared_prefix_tokens,
+            execution=bound_in.scenario.execution,
             host_table_residency=bound_in.scenario.host_table_residency,
         ),
         opts,
@@ -3104,6 +3186,7 @@ def _eval_pp_or_step_floor(
                 context=shape.context,
                 spec_k=spec_k,
                 shared_prefix_tokens=shape.shared_prefix_tokens,
+                execution=shape.execution,
                 host_table_residency=shape.host_table_residency,
             ),
             opts,
@@ -3146,6 +3229,7 @@ def _eval_decode_floor_stage(
             rows_per_seq=rows_per_seq,
             context=eval_context.ctx_mid,
             shared_prefix_tokens=shared_tok,
+            execution=eval_context.scenario.execution,
             host_table_residency=eval_context.scenario.host_table_residency,
         ),
         pp_part=eff_pp_part,
@@ -3505,7 +3589,11 @@ def _prefill_stage_step_floor(
             state_writes=0,
             prefill_tokens=eval_context.scenario.isl,
             prefix_hit_rate=hit_rate,
+            execution=eval_context.scenario.execution,
             host_table_residency=eval_context.scenario.host_table_residency,
+            prefill_draft=(
+                eval_context.scenario.prefill_draft and eval_context.spec_k > 0
+            ),
         ),
         pp_part=pp_part,
     )
@@ -3535,6 +3623,7 @@ def _resolve_prefill_pp_breakdown_cached(
                 isl,
                 include_mtp_kv=pp_opts.include_mtp_kv,
                 host_table_residency=pp_opts.host_table_residency,
+                kv_offload_enabled=pp_opts.kv_offload_enabled,
             ),
             chip=chip,
         )
@@ -3594,6 +3683,7 @@ def _resolve_prefill_pp_breakdown(
         pp_opts=PpStageOptions(
             include_mtp_kv=eval_context.spec_k > 0,
             host_table_residency=eval_context.scenario.host_table_residency,
+            kv_offload_enabled=eval_context.scenario.kv_offload_gb > 0.0,
         ),
     )
 
@@ -3622,6 +3712,7 @@ def _build_prefill_option(
             options=PpStageOptions(
                 include_mtp_kv=eval_context.spec_k > 0,
                 host_table_residency=eval_context.scenario.host_table_residency,
+                kv_offload_enabled=eval_context.scenario.kv_offload_gb > 0.0,
             ),
             chip=eval_context.chip,
         )
@@ -3965,7 +4056,11 @@ def _eval_chunk_step_floor_for_count(
             state_writes=0,
             prefill_tokens=round(mix_span),
             prefix_hit_rate=avg_prior / mix_span if mix_span > 0.0 else 0.0,
+            execution=eval_context.scenario.execution,
             host_table_residency=eval_context.scenario.host_table_residency,
+            prefill_draft=(
+                eval_context.scenario.prefill_draft and eval_context.spec_k > 0
+            ),
         ),
         pp_part=pp_part,
     )
@@ -4030,7 +4125,11 @@ def _pp_chunk_interval_lower_bound(
             state_writes=0,
             prefill_tokens=lb_total,
             prefix_hit_rate=lb_hit,
+            execution=eval_context.scenario.execution,
             host_table_residency=eval_context.scenario.host_table_residency,
+            prefill_draft=(
+                eval_context.scenario.prefill_draft and eval_context.spec_k > 0
+            ),
         ),
         pp_part=pp_part,
     )
@@ -4537,6 +4636,7 @@ def _eval_mixed_step_floors(
                 context=eval_context.ctx_mid,
                 state_writes=1,
                 shared_prefix_tokens=shared_tok,
+                execution=eval_context.scenario.execution,
                 host_table_residency=eval_context.scenario.host_table_residency,
             ),
             decode_rows,
@@ -4559,7 +4659,11 @@ def _eval_mixed_step_floors(
             prefill_tokens=mix_pre_total,
             prefix_hit_rate=mix_hit_rate,
             shared_prefix_tokens=shared_tok,
+            execution=eval_context.scenario.execution,
             host_table_residency=eval_context.scenario.host_table_residency,
+            prefill_draft=(
+                eval_context.scenario.prefill_draft and eval_context.spec_k > 0
+            ),
         ),
         decode_rows,
         pp_part=pp_part,
@@ -7394,6 +7498,7 @@ class _WarningPoolContext:
     disagg_pairs_skipped: bool = False
     disagg_pairs_budget_empty: bool = False
     pair_instances_capped: bool = False
+    spec_k: int = 0
 
 
 def _collect_warnings(
@@ -7415,6 +7520,11 @@ def _collect_warnings(
         warnings.append(
             f"CONTEXT_EXCEEDS_MAX_POSITION_EMBEDDINGS: ctx_full={ctx_full} > "
             f"max_position_embeddings={geometry.max_position_embeddings}"
+        )
+    if scenario.prefill_draft and ctx.spec_k <= 0:
+        warnings.append(
+            "PREFILL_DRAFT_NO_SPEC: --prefill-draft has no effect when speculative "
+            "decoding is disabled (spec_k=0; pass --accept-len > 1)"
         )
     if (
         _tpot_slo_applies(scenario)
@@ -7800,6 +7910,7 @@ def solve_serving_plan(
                 and has_feasible_pools
             ),
             pair_instances_capped=_pair_instance_cap_binds(eff_opts, topos),
+            spec_k=spec_k,
         ),
     )
     meets_cands = [

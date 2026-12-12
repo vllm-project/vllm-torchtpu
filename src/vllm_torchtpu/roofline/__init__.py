@@ -92,6 +92,7 @@ from .families import (
 )
 from .geometry import (
     DraftSpec,
+    ExecutionMode,
     HostTableResidency,
     HostTableSpec,
     KeyTracker,
@@ -240,6 +241,7 @@ __all__ = [
     "CutPlacementOptions",
     "DraftSpec",
     "Dtypes",
+    "ExecutionMode",
     "ExpertActivationModel",
     "ExpertDispatch",
     "FloorOptions",
