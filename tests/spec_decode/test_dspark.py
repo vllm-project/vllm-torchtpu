@@ -17,6 +17,7 @@ from unittest import mock
 import pytest
 import torch
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 
@@ -339,3 +340,133 @@ def test_draft_aux_is_dropped_without_the_confidence_head():
         torch.ones(8, 4), 0, SimpleNamespace(start_index=0, num_reqs=8)
     )
     assert p.take_draft_confidences() is None
+
+
+def _turn_on(monkeypatch, **values):
+    monkeypatch.setattr(
+        model_features, "_current", model_features.SharedFeatures(**values)
+    )
+
+
+@pytest.mark.parametrize(
+    "model_type,layer_fields,on,expected",
+    [
+        ("deepseek_v41", {"dspark_target_layer_ids": [1, 15, 30]}, False, [2, 16, 31]),
+        ("deepseek_v41", {"dspark_target_layer_ids": [1, 15, 30]}, True, [1, 15, 30]),
+        (
+            "deepseek_v41",
+            {
+                "dspark_target_layer_ids": [1, 15, 30],
+                "eagle_aux_hidden_state_layer_ids": [38, 39, 40],
+            },
+            True,
+            [38, 39, 40],
+        ),
+        ("qwen3", {"dspark_target_layer_ids": [1, 15, 30]}, True, [2, 16, 31]),
+    ],
+)
+def test_target_aux_capture_layer_mapping(
+    monkeypatch, model_type, layer_fields, on, expected
+):
+    p = _make_proposer(
+        {"model_type": model_type, "dspark_noise_token_id": 7, **layer_fields}
+    )
+    if on:
+        _turn_on(monkeypatch, dspark_aux_from_layer_inputs=True)
+    assert p._target_aux_layer_ids() == expected
+
+
+@pytest.mark.parametrize("target_buckets", [[2048], [128, 2048], [288, 2048]])
+@pytest.mark.parametrize(
+    "max_reqs,most_reqs,expected",
+    [
+        (1, None, [5]),
+        (8, None, [40]),
+        (48, None, [40, 80, 160, 240]),
+        (20, 48, [40, 80, 160, 240]),
+    ],
+)
+def test_draft_query_buckets_follow_request_buckets(
+    monkeypatch, target_buckets, max_reqs, most_reqs, expected
+):
+    _turn_on(monkeypatch, draft_request_row_buckets=True)
+    proposer = _make_proposer(
+        {"dspark_noise_token_id": 7, **_LAYER_IDS}, num_speculative_tokens=5
+    )
+    capacity = max(max_reqs, most_reqs or 0)
+    proposer.runner = SimpleNamespace(
+        num_tokens_paddings=target_buckets,
+        num_reqs_paddings=[min(n, capacity) for n in (8, 16, 32, 48)],
+        num_reqs_max_model_len=max_reqs,
+        num_reqs_most_model_len=most_reqs,
+    )
+    assert proposer._draft_token_paddings() == expected
+    assert proposer._get_padded_len(5) == expected[0]
+    with pytest.raises(RuntimeError, match="exceeds the largest"):
+        proposer._get_padded_len(capacity * 5 + 1)
+
+
+@pytest.mark.parametrize("has_sampler", [False, True])
+def test_model_sampler_prepared_after_parent_weight_sharing(has_sampler):
+    proposer = _make_proposer({"dspark_noise_token_id": 7, **_LAYER_IDS})
+    proposer.runner.mesh.size = 1
+    model = SimpleNamespace(
+        compute_draft_logits=None,
+        markov_embed=None,
+        markov_bias=None,
+        map_draft_to_target=None,
+        has_own_lm_head=False,
+        has_own_embed_tokens=False,
+    )
+    sampler = mock.Mock()
+    if has_sampler:
+        model.prepare_tpu_draft_sampler = mock.Mock(return_value=sampler)
+    target = object()
+
+    def share_weights(actual_target):
+        assert actual_target is target
+        proposer.draft_model = model
+
+    with mock.patch.object(DFlashProposer, "load_model", side_effect=share_weights):
+        proposer.load_model(target)
+    if has_sampler:
+        model.prepare_tpu_draft_sampler.assert_called_once_with(
+            tp_size=1, block_size=4, sample_from_anchor=True
+        )
+        assert proposer._decode_samples is sampler
+    else:
+        assert proposer._decode_samples is None
+
+
+@pytest.mark.parametrize("sampler_mode", ["absent", "unsupported", "supported"])
+def test_model_sampler_fallback_retains_vocab_remapping_and_hidden(sampler_mode):
+    import inspect
+
+    proposer = _make_proposer({"dspark_noise_token_id": 7, **_LAYER_IDS})
+    hidden = torch.arange(16, dtype=torch.float32).view(8, 2)
+    logits = torch.tensor([[0.0, 1.0, 0.0]]).expand(8, 3)
+    proposer.draft_model = SimpleNamespace(
+        model=lambda **kwargs: hidden,
+        compute_draft_logits=lambda x: logits,
+        markov_embed=lambda ids: ids,
+        markov_bias=lambda ids: torch.zeros((ids.shape[0], 3)),
+        map_draft_to_target=lambda ids: ids + 7,
+    )
+    expected = torch.full((2, 4), 8, dtype=torch.int64)
+    if sampler_mode != "absent":
+        if sampler_mode == "supported":
+            expected = torch.full((2, 4), 9, dtype=torch.int64)
+        proposer._decode_samples = mock.Mock(
+            return_value=expected if sampler_mode == "supported" else None
+        )
+    ids = torch.zeros(8, dtype=torch.int64)
+    tokens, actual_hidden = inspect.unwrap(DSparkProposer._dflash_forward_and_sample)(
+        proposer, ids, ids, 4
+    )
+    torch.testing.assert_close(tokens, expected)
+    assert actual_hidden is hidden
+    if sampler_mode != "absent":
+        proposer._decode_samples.assert_called_once()
+        args = proposer._decode_samples.call_args.args
+        torch.testing.assert_close(args[0], hidden)
+        assert args[1] is ids and args[2] == 4

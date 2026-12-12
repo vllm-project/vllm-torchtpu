@@ -40,6 +40,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.layers.adapter import attention as attention_adapter
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
@@ -1392,3 +1393,65 @@ def test_load_model_sets_the_prefill_stage_before_initialize_kernel(
     assert impl.use_causal_mask is False
     _, rd = proposer._get_static_attn_tensors(3)
     assert rd.tolist() == draft_dist
+
+
+@pytest.mark.parametrize("own_config", [False, True])
+def test_draft_load_uses_own_model_config_and_compile_sizes(monkeypatch, own_config):
+    """With draft_own_model_config (and draft_request_row_buckets), the draft
+    is built under its own model config and compiles the draft row buckets."""
+    if own_config:
+        monkeypatch.setattr(
+            model_features,
+            "_current",
+            model_features.SharedFeatures(
+                draft_own_model_config=True, draft_request_row_buckets=True
+            ),
+        )
+    proposer = _make_proposer()
+    proposer.runner = SimpleNamespace(
+        mesh=object(),
+        num_tokens_paddings=[288, 2048],
+        num_reqs_paddings=[8, 16, 32, 48],
+        num_reqs_max_model_len=48,
+        num_reqs_most_model_len=None,
+    )
+    proposer.vllm_config.load_config = object()
+    target = proposer.vllm_config.compilation_config
+    target.compile_sizes = [288, 2048]
+    target_model_config = proposer.vllm_config.model_config
+    with (
+        mock.patch.object(dflash_module, "get_model_loader") as get_loader,
+        mock.patch.object(dflash_module, "set_model_tag"),
+        mock.patch.object(dflash_module, "set_vllm_model_wrapper_context"),
+        mock.patch.object(dflash_module, "set_current_vllm_config"),
+        mock.patch.object(dflash_module, "_force_draft_tp1"),
+    ):
+        proposer._load_draft_model()
+    kwargs = get_loader.return_value.load_model.call_args.kwargs
+    loaded = kwargs["vllm_config"]
+    assert proposer.vllm_config.model_config is target_model_config
+    assert target.compile_sizes == [288, 2048]
+    if not own_config:
+        assert loaded.model_config is target_model_config
+        assert loaded.compilation_config is target
+        return
+    assert loaded.model_config is kwargs["model_config"]
+    assert loaded.model_config.runner_type == "draft"
+    assert loaded.compilation_config is not target
+    # Five query rows per request (1 anchor + K=4) at each request bucket.
+    assert loaded.compilation_config.compile_sizes == [40, 80, 160, 240]
+    assert (
+        loaded.compilation_config.static_forward_context
+        is target.static_forward_context
+    )
+
+
+def test_dp_lockstep_pairs_a_draft_that_declares_it():
+    """A draft model may declare `requires_dp_collective_pairing`."""
+    proposer = _make_proposer(draft_tp=1, target_tp=1)
+    proposer.draft_model = SimpleNamespace(
+        requires_dp_collective_pairing=True, modules=lambda: iter(())
+    )
+    proposer._draft_has_moe_cache = None
+    proposer.runner = SimpleNamespace(_dp_lockstep_enabled=lambda: True)
+    assert proposer._dp_lockstep_sharded() is True

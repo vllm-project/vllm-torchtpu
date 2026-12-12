@@ -19,7 +19,7 @@ import json
 import os
 from collections.abc import Iterator
 from enum import Enum
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.profiler
@@ -547,6 +547,60 @@ def relayout_rope_caches(model: torch.nn.Module):
     if num_changed:
         _install_entry_layout_pin()
     logger.info("Row-major relayouted %d rope caches", num_changed)
+
+
+def relayout_rope_tables(model: torch.nn.Module, *, paired_rows: bool) -> None:
+    """Re-materialize model-owned RoPE tables (`_tpu_rope_cache`) row-major.
+
+    Some attentions own compact copies of their rotary tables (shared across
+    layers), which `relayout_rope_caches` does not see. Left dim-0-minor, every
+    step transposes each table for the row-major Pallas RoPE kernels. These
+    tables only span max_model_len rows, so the row-major padding stays small.
+    With `paired_rows`, a 64-wide table is also kept two rows per 128-lane row
+    (`_tpu_rope_pairs`), for a full-lane gather.
+    """
+    if not isinstance(model, torch.nn.Module):
+        return
+    # id(original) -> (original, row-major copy); holding the original keeps
+    # its id from being reused while the map is live.
+    relaid: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    # id(original) -> two-row-packed copy (`_tpu_rope_pairs`), shared likewise.
+    paired: dict[int, torch.Tensor] = {}
+    for name, module in model.named_modules():
+        table = _rope_table(module)
+        if table is None:
+            continue
+        if id(table) not in relaid:
+            relaid[id(table)] = (table, _to_row_major(table))
+            logger.info(
+                "Relayouted rope table %s._tpu_rope_cache to {1,0} (shape %s)",
+                name,
+                tuple(table.shape),
+            )
+        module._tpu_rope_cache = relaid[id(table)][1]
+        if paired_rows and 2 * table.shape[1] == 128:
+            if id(table) not in paired:
+                paired[id(table)] = _to_row_major(_pair_rows(table))
+            module._tpu_rope_pairs = paired[id(table)]
+    if relaid:
+        _install_entry_layout_pin()
+
+
+def _rope_table(module: torch.nn.Module) -> torch.Tensor | None:
+    """`module`'s 2-D compact RoPE table, if it owns one."""
+    table = getattr(module, "_tpu_rope_cache", None)
+    if not isinstance(table, torch.Tensor):
+        return None
+    tensor = cast(torch.Tensor, table)
+    return tensor if tensor.ndim == 2 else None
+
+
+def _pair_rows(table: torch.Tensor) -> torch.Tensor:
+    """``[rows, D]`` -> ``[ceil(rows / 2), 2D]``: rows ``2i`` and ``2i + 1``
+    side by side, an odd table padded with a copy of its last row."""
+    if table.shape[0] % 2:
+        table = torch.cat([table, table[-1:]])
+    return table.reshape(table.shape[0] // 2, 2 * table.shape[1])
 
 
 def relayout_hash_tables(model: torch.nn.Module):

@@ -87,7 +87,14 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
-from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, utils
+from vllm_torchtpu import (
+    envs,
+    gc_policy,
+    model_features,
+    rope_in_graph_flag,
+    rope_patch,
+    utils,
+)
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
@@ -595,6 +602,17 @@ def _make_kv_connector_output(
 MIN_NUM_SEQS = 8
 
 
+def _context_only_draft(runner: Any) -> bool:
+    """This step updates the DFlash/DSpark draft's context KV without
+    proposing (shared feature skip_prefill_draft_proposals)."""
+    return bool(
+        model_features.current().skip_prefill_draft_proposals
+        and runner._is_async_drafter
+        and isinstance(runner.drafter, DFlashProposer)
+        and not runner._draft_proposals_needed
+    )
+
+
 def _step_has_min_tokens_or_rep_pen(runner: Any) -> bool:
     """True when any active request needs full logits for min_tokens or penalties."""
     return runner._min_tokens.any_in(
@@ -1057,6 +1075,9 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_step_num_chunks: int = 0
         self._dp_step_max_reqs: int = 0
         self._dp_step_has_encoder_inputs = False
+        # Whether this step's draft proposal is used (shared feature
+        # skip_prefill_draft_proposals; DP-wide under lockstep).
+        self._draft_proposals_needed: bool = True
         # The DP-wide maximum of the prompt rows an engine scores this step.
         self._dp_step_prompt_logprob_rows = 0
         # Whether another DP rank ran a decode this step; SrptPrefillScheduler
@@ -1674,6 +1695,9 @@ class TPUModelRunner(GPUModelRunner):
             self._truncate_rope_caches(model)
         if envs.TPU_ROPE_CACHE_ROW_MAJOR:
             runner_utils.relayout_rope_caches(model)
+        runner_utils.relayout_rope_tables(
+            model, paired_rows=model_features.current().rope_paired_rows
+        )
         if envs.TPU_MOE_HASH_TABLE_ROW_MAJOR:
             runner_utils.relayout_hash_tables(model)
 
@@ -3109,6 +3133,36 @@ class TPUModelRunner(GPUModelRunner):
         # pyrefly: ignore[missing-attribute]
         input_batch._tpu_spec_room_guard = True
 
+    def _prepare_lookback_token_ids(self, num_reqs: int) -> torch.Tensor:
+        """Upstream's lookback gather, widened on a replayed admission step.
+
+        Upstream reads prompt ids only, since generated slots may hold async
+        placeholders. A request resumed at its SWA bounded replay start past
+        its prompt has all of its tokens committed on that step, and the SWA
+        group holding the older history is not prefix-cached.
+        """
+        buf = self.lookback_token_ids
+        assert buf is not None
+        buf.np.fill(-1)
+        if num_reqs > 0:
+            replay_starts = (
+                self._bounded_replay.replay_starts
+                if self._bounded_replay is not None
+                else {}
+            )
+            depth = buf.np.shape[1]
+            starts = self.input_batch.num_computed_tokens_cpu[:num_reqs, None]
+            pos = starts - np.arange(1, depth + 1)
+            limit = self.input_batch.num_prompt_tokens[:num_reqs, None].copy()
+            for row, req_id in enumerate(self.input_batch.req_ids[:num_reqs]):
+                if replay_starts.get(req_id) == starts[row, 0]:
+                    limit[row, 0] = self.input_batch.num_tokens_no_spec[row]
+            valid = (pos >= 0) & (pos < limit)
+            rows = np.arange(num_reqs)[:, None]
+            ids = self.input_batch.token_ids_cpu[rows, np.clip(pos, 0, None)]
+            buf.np[:num_reqs] = np.where(valid, ids, -1)
+        return buf.copy_to_gpu()
+
     def _update_states(self, scheduler_output: "SchedulerOutput") -> Any:
         # A resumed request was reported in preempted_req_ids in an earlier
         # step (vLLM schedules no waiting request in a step that preempts), so
@@ -3467,12 +3521,14 @@ class TPUModelRunner(GPUModelRunner):
         from vllm_torchtpu.runner.tpu_runner_async_output import (
             assemble_spec_next_tokens,
             compute_num_rejected,
+            spec_chunk_next_inputs,
         )
 
         assert drafts is not None, (
             "async spec substitution requires the eagle3 drafts proposed "
             "earlier in sample_tokens"
         )
+        fused = model_features.current().fused_spec_next_inputs
         drafts_per_chunk = self._drafts_per_chunk(drafts, state.num_reqs_list)
         # Bucketed drafters keep the sampler's padded rows (an exact-count slice
         # would compile a program per request count); others keep exact rows.
@@ -3494,17 +3550,30 @@ class TPUModelRunner(GPUModelRunner):
             drafts_per_chunk,
         ):
             chunk_padded_num_reqs = nt_chunk.shape[0] if bucketed else num_reqs
-            drafts_chunk = fit_rows(drafts_chunk, chunk_padded_num_reqs)
-            src = assemble_spec_next_tokens(
-                nt_chunk, drafts_chunk, None if bucketed else num_reqs
-            )
             scheduled = self._scheduled_draft_counts(
                 req_offset, num_reqs, chunk_padded_num_reqs, md
             )
+            if fused and md is not None and scheduled is None:
+                # Source and rejected counts as one program.
+                src, num_rejected = spec_chunk_next_inputs(
+                    nt_chunk,
+                    drafts_chunk,
+                    md.draft_lengths,
+                    chunk_padded_num_reqs,
+                    None if bucketed else num_reqs,
+                )
+            else:
+                drafts_chunk = fit_rows(drafts_chunk, chunk_padded_num_reqs)
+                src = assemble_spec_next_tokens(
+                    nt_chunk, drafts_chunk, None if bucketed else num_reqs
+                )
+                num_rejected = None
             if md is not None:
-                if scheduled is None:
-                    scheduled = fit_rows(md.draft_lengths, chunk_padded_num_reqs)
-                num_rejected_chunks.append(compute_num_rejected(nt_chunk, scheduled))
+                if num_rejected is None:
+                    if scheduled is None:
+                        scheduled = fit_rows(md.draft_lengths, chunk_padded_num_reqs)
+                    num_rejected = compute_num_rejected(nt_chunk, scheduled)
+                num_rejected_chunks.append(num_rejected)
                 for r in range(num_reqs):
                     num_draft_per_req[req_offset + r] = int(md.draft_lengths_cpu[r])
             else:
@@ -3523,9 +3592,12 @@ class TPUModelRunner(GPUModelRunner):
                 next_token_indices[req_offset + r] = padded_req_offset + r
             req_offset += num_reqs
             padded_req_offset += chunk_padded_num_reqs
-        spec_num_rejected = (
-            torch.cat(num_rejected_chunks) if num_rejected_chunks else None
-        )
+        if fused and len(num_rejected_chunks) == 1:
+            spec_num_rejected = num_rejected_chunks[0]
+        else:
+            spec_num_rejected = (
+                torch.cat(num_rejected_chunks) if num_rejected_chunks else None
+            )
         return (
             next_tokens_tpu_chunks,
             next_token_indices,
@@ -3738,6 +3810,25 @@ class TPUModelRunner(GPUModelRunner):
                 0,
                 torch.from_numpy(token_indices),
                 out=self.input_ids_cpu[:num_reqs],
+            )
+        elif (
+            num_reqs == 1 and model_features.current().single_request_prefill_fast_path
+        ):
+            # One-request prefill chunk: copy the contiguous slice directly
+            # instead of np.repeat / np.concatenate / torch.index_select.
+            start_pos = int(self.input_batch.num_computed_tokens_cpu[start_index])
+            positions_np = self.positions_np[:total_num_scheduled_tokens]
+            np.add(
+                start_pos,
+                self.arange_np[:total_num_scheduled_tokens],
+                out=positions_np,
+                casting="unsafe",
+            )
+            self.input_ids_cpu[:total_num_scheduled_tokens].copy_(
+                self.input_batch.token_ids_cpu_tensor[
+                    start_index,
+                    start_pos : start_pos + total_num_scheduled_tokens,
+                ]
             )
         else:
             # General path: mixed prefill + decode.
@@ -4444,10 +4535,15 @@ class TPUModelRunner(GPUModelRunner):
         has_encoder_inputs: bool = False,
         local_any_decode: bool = False,
         local_prompt_logprob_rows: int = 0,
+        needs_draft_proposals: bool = True,
     ) -> "tuple[int | None, int]":
         """Return the DP-wide padded token bucket and forward chunk count."""
         self._dp_step_other_decode = False
         self._dp_step_prompt_logprob_rows = 0
+        self._draft_proposals_needed = needs_draft_proposals
+        # Every rank reaches this point once per step, dummy steps included,
+        # so a step-cadenced collection (gc_policy) lands on all of them at once.
+        gc_policy.on_coordinated_step()
         if not self._dp_lockstep_enabled():
             return None, local_num_chunks
         from vllm.distributed.parallel_state import get_dp_group
@@ -4469,6 +4565,11 @@ class TPUModelRunner(GPUModelRunner):
                 int(local_any_decode) * (dp_rank + 1),
                 int(local_any_decode) * (dp_size - dp_rank),
                 int(local_prompt_logprob_rows),
+                *(
+                    [int(needs_draft_proposals)]
+                    if model_features.current().skip_prefill_draft_proposals
+                    else []
+                ),
             ],
             dtype=torch.int64,
             device="cpu",
@@ -4484,11 +4585,28 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_step_max_reqs = int(t[2].item())
         self._dp_step_has_encoder_inputs = bool(t[3].item())
         self._dp_step_prompt_logprob_rows = int(t[6].item())
+        if model_features.current().skip_prefill_draft_proposals:
+            self._draft_proposals_needed = bool(t[7].item())
         highest, lowest = int(t[4].item()) - 1, dp_size - int(t[5].item())
         self._dp_step_other_decode = highest >= 0 and (
             highest != lowest or highest != dp_rank
         )
         return bucket, int(t[1].item())
+
+    def _needs_draft_proposals(self, scheduler_output: "SchedulerOutput") -> bool:
+        """Whether a DFlash/DSpark proposal of this step is used: only once some
+        request completes its prompt (shared feature
+        skip_prefill_draft_proposals; always True without it)."""
+        if not model_features.current().skip_prefill_draft_proposals:
+            return True
+        if not isinstance(self.drafter, DFlashProposer):
+            return True
+        for req_id, count in scheduler_output.num_scheduled_tokens.items():
+            index = self.input_batch.req_id_to_index[req_id]
+            computed = int(self.input_batch.num_computed_tokens_cpu[index])
+            if computed + count >= int(self.input_batch.num_prompt_tokens[index]):
+                return True
+        return False
 
     def _any_decode(self, scheduler_output: "SchedulerOutput") -> bool:
         """Whether this step schedules a request past its prompt; computed
@@ -4585,6 +4703,9 @@ class TPUModelRunner(GPUModelRunner):
                 # forward here would emit collectives with no busy-rank peer.
                 self.drafter.run_dp_dummy_context(num_chunks)
                 synchronize_tensors()
+            elif _context_only_draft(self):
+                assert isinstance(self.drafter, DFlashProposer)
+                self.drafter.run_dp_dummy_context(num_chunks)
             else:
                 self._async_drafter.run_dp_dummy_draft(num_chunks)
 
@@ -4679,6 +4800,7 @@ class TPUModelRunner(GPUModelRunner):
             local_prompt_logprob_rows=self._dp_local_prompt_logprob_rows(
                 scheduler_output
             ),
+            needs_draft_proposals=self._needs_draft_proposals(scheduler_output),
         )
         self._dp_step_num_chunks = target_num_chunks
         readmitted = self._readmit_trimmed_drafts(
@@ -6383,7 +6505,12 @@ class TPUModelRunner(GPUModelRunner):
 
         next_tokens_tpu = None
         copy_state = None
-        if combined_selected_tokens:
+        # With skip_empty_output_copies, a step whose every request discards
+        # its token (and returns no logprobs) copies nothing to the host.
+        skip_empty = model_features.current().skip_empty_output_copies
+        if combined_selected_tokens and (
+            not skip_empty or request_seq_lens or logprobs_chunks
+        ):
             with self._stage_timing.stage("sampled_token_d2h"):
                 copy_state = AsyncTPUCopyState.from_device_chunks(
                     combined_selected_tokens,
@@ -6416,12 +6543,17 @@ class TPUModelRunner(GPUModelRunner):
         # below.
         is_async = bool(self.scheduler_config.async_scheduling)
         eagle3_drafts = None
+        context_only_draft = _context_only_draft(self)
         if (
             self._is_async_drafter
             and combined_selected_tokens
             and not self._is_dspark_pd_producer
         ):
-            if is_spec_step:
+            if context_only_draft:
+                assert isinstance(self.drafter, DFlashProposer)
+                with self._stage_timing.stage("draft_context_update"):
+                    self.drafter.prepare_prefill_handoff()
+            elif is_spec_step:
                 with self._stage_timing.stage("draft_propose"):
                     eagle3_drafts = self.spec_decode_manager.propose_draft_token_ids(
                         sampled_token_ids=None,
@@ -6542,7 +6674,11 @@ class TPUModelRunner(GPUModelRunner):
                 ) = self._assemble_async_spec_substitution(
                     eagle3_drafts, next_tokens_per_chunk, state
                 )
-            elif self._is_async_drafter and next_tokens_tpu_chunks:
+            elif (
+                self._is_async_drafter
+                and next_tokens_tpu_chunks
+                and not context_only_draft
+            ):
                 # Prefill / pure-non-spec eagle3 bootstrap: the non-spec sampling
                 # branch parked a stride-1 source (sampled token only). Rebuild
                 # it as a stride-(1+K) [bonus, draft_1..K] source carrying real
@@ -6566,7 +6702,9 @@ class TPUModelRunner(GPUModelRunner):
                     next_token_indices,
                     num_draft_per_req,
                 )
-            if next_tokens_tpu_chunks:
+            if next_tokens_tpu_chunks and (
+                not skip_empty or request_seq_lens or spec_num_rejected is not None
+            ):
                 if len(next_tokens_tpu_chunks) == 1:
                     next_tokens_tpu = next_tokens_tpu_chunks[0]
                 else:
@@ -6771,6 +6909,14 @@ class TPUModelRunner(GPUModelRunner):
         if self.is_pooling_model:
             self._resolve_static_pooler()
         self._needs_host_schedule = isinstance(self.model, utils.HostScheduleModel)
+        # [max_num_reqs, depth] token ids preceding each request's chunk start,
+        # for a model exposing `token_lookback_depth`.
+        depth = getattr(self.model, "token_lookback_depth", 0)
+        self.lookback_token_ids = (
+            self._make_buffer(self.max_num_reqs, depth, dtype=torch.int32)
+            if depth
+            else None
+        )
         if self.parallel_config.pipeline_parallel_size > 1:
             # A sparse model's layers share one top-k index table, and under a
             # pipeline the layer that writes it and the layers that reuse it
@@ -6784,6 +6930,10 @@ class TPUModelRunner(GPUModelRunner):
             self._truncate_rope_caches(self.model)
         if envs.TPU_ROPE_CACHE_ROW_MAJOR:
             runner_utils.relayout_rope_caches(self.model)
+        # Model-owned compact RoPE tables (`_tpu_rope_cache`), if any.
+        runner_utils.relayout_rope_tables(
+            self.model, paired_rows=model_features.current().rope_paired_rows
+        )
         if envs.TPU_MOE_HASH_TABLE_ROW_MAJOR:
             runner_utils.relayout_hash_tables(self.model)
         vp_sampling = distributed_sampling.get_vocab_parallel_sampling_config(
@@ -10118,7 +10268,9 @@ class TPUModelRunner(GPUModelRunner):
                 attention_groups.append((gid, spec))
             else:
                 skipped_gids.append(gid)
-        all_opted_out = bool(all_attention_groups) and not attention_groups
+        all_opted_out = model_features.current().uncapped_num_reqs or (
+            bool(all_attention_groups) and not attention_groups
+        )
         # Before the final cache groups exist, `max_num_blocks_per_req` is the
         # placeholder block table's width (synced in `__init__`). Re-derive it
         # only when the block size moved, so an unchanged size keeps the width
@@ -10276,6 +10428,11 @@ class TPUModelRunner(GPUModelRunner):
         kwargs = {} if model_kwargs is None else dict(model_kwargs)
         if intermediate_tensors is not None:
             kwargs["intermediate_tensors"] = intermediate_tensors
+        if getattr(self, "lookback_token_ids", None) is not None:
+            # Request-sized history keeps its fixed shape across token buckets.
+            kwargs["lookback_token_ids"] = self._prepare_lookback_token_ids(
+                self.input_batch.num_reqs
+            )
         out = self.model(
             input_ids=input_ids,
             positions=positions,
