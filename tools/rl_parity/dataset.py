@@ -18,7 +18,8 @@ Prompts JSONL, one record per trajectory:
    "messages": [...] | "text": str | "prompt_token_ids": [int],
    "truncate_to": int (optional; keep the first N prompt tokens),
    "followups": [str] (optional; user turns appended after each EOS),
-   "max_tokens": int (optional; per assistant turn)}
+   "max_tokens": int | [int] (optional; per assistant turn, a list gives
+                 one cap per turn)}
 
 Every assistant turn is sampled at `--temperature`; its tokens get
 loss_mask = 1, the prompt and follow-up turns loss_mask = 0. A turn that hits
@@ -39,15 +40,24 @@ from tools.rl_parity.config import apply_overrides
 from tools.rl_parity.schema import Trajectory, save_dataset
 
 CHATML_FOLLOWUP = "\n<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n"
+# Qwen3 / Qwen3.5 thinking models open every assistant turn with "<think>\n".
+CHATML_THINKING_FOLLOWUP = CHATML_FOLLOWUP + "<think>\n"
+FOLLOWUP_TEMPLATES = {
+    "chatml": CHATML_FOLLOWUP,
+    "chatml-thinking": CHATML_THINKING_FOLLOWUP,
+}
 
 
 def _prompt_ids(record: dict, tokenizer) -> list[int]:
     if "prompt_token_ids" in record:
         ids = list(record["prompt_token_ids"])
     elif "messages" in record:
-        ids = tokenizer.apply_chat_template(
-            record["messages"], tokenize=True, add_generation_prompt=True
+        # Render to text and encode: tokenize=True returns a BatchEncoding in
+        # recent transformers, not a list of ids.
+        text = tokenizer.apply_chat_template(
+            record["messages"], tokenize=False, add_generation_prompt=True
         )
+        ids = tokenizer.encode(text, add_special_tokens=False)
     elif "text" in record:
         ids = tokenizer.encode(record["text"], add_special_tokens=False)
     else:
@@ -58,6 +68,13 @@ def _prompt_ids(record: dict, tokenizer) -> list[int]:
     if "truncate_to" in record:
         ids = ids[: record["truncate_to"]]
     return ids
+
+
+def _turn_cap(state: dict, default: int) -> int:
+    cap = state["record"].get("max_tokens", default)
+    if isinstance(cap, list):
+        return cap[min(len(state["turns"]), len(cap) - 1)]
+    return cap
 
 
 def build(llm, records: list[dict], args) -> list[Trajectory]:
@@ -82,7 +99,7 @@ def build(llm, records: list[dict], args) -> list[Trajectory]:
         params = [
             SamplingParams(
                 temperature=args.temperature,
-                max_tokens=s["record"].get("max_tokens", args.max_tokens),
+                max_tokens=_turn_cap(s, args.max_tokens),
             )
             for s in active
         ]
@@ -99,8 +116,15 @@ def build(llm, records: list[dict], args) -> list[Trajectory]:
             if out.outputs[0].finish_reason == "length" or not s["followups"]:
                 s["done"] = True
                 continue
-            text = args.followup_template.format(text=s["followups"].pop(0))
+            text = FOLLOWUP_TEMPLATES.get(
+                args.followup_template, args.followup_template
+            )
+            text = text.format(text=s["followups"].pop(0))
             follow = tokenizer.encode(text, add_special_tokens=False)
+            if gen[-1:] != [tokenizer.eos_token_id]:
+                # The engine stopped on EOS without emitting it: close the turn
+                # as the chat template would.
+                follow = [tokenizer.eos_token_id, *follow]
             s["ids"] += follow
             s["mask"] += [0] * len(follow)
         print(f"build: {len(active)} trajectories sampled one more turn", flush=True)
@@ -124,7 +148,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=pathlib.Path, required=True)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--max-tokens", type=int, default=8192)
-    parser.add_argument("--followup-template", default=CHATML_FOLLOWUP)
+    parser.add_argument(
+        "--followup-template",
+        default="chatml",
+        help=f"One of {sorted(FOLLOWUP_TEMPLATES)} or a format string with {{text}}.",
+    )
     parser.add_argument("--set", action="append", default=[], dest="overrides")
     args = parser.parse_args(argv)
 
