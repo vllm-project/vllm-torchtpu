@@ -467,12 +467,13 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   `jax/_src/pallas/mosaic/lowering.py`, and errors observable from pinned
   public PyPI `libtpu`), executable calls to public OpenXLA ops, and HLO or
   trace evidence from public hardware and released models that another rule
-  asks for are allowed. Do not post raw timings, slice topologies, traces,
-  HBM logs, or evals from non-public hardware or unreleased models in code
-  comments or PR text. When another rule asks for benchmark, eval, or memory
-  evidence (PR-1, P-1, R-8.10, Q-3, Q-6), state in the PR description which
-  results were verified privately by a reviewer and omitted per R-7.13,
-  adding relative deltas if publishable. Reviewers trust this statement.
+  asks for are allowed. Do not post raw timings, load times, slice
+  topologies, traces, HBM logs, evals, unreleased model names, or repro
+  commands from non-public hardware or unreleased models in code comments or
+  PR text. When another rule asks for benchmark, eval, or memory evidence
+  (PR-1, P-1, R-8.10, Q-3, Q-6), state in the PR description which results
+  were verified privately by a reviewer and omitted per R-7.13, adding
+  relative deltas if publishable. Reviewers trust this statement.
 
 ## 8. Tests
 
@@ -515,9 +516,9 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   change that can affect output, accuracy, or serving behavior ships with
   eval/benchmark results in the PR description — don't wait for a reviewer
   to ask. (Quantization changes follow the stricter Q-3 standard in the
-  optimization doc.) When evals run on non-public hardware or unreleased
-  models (R-7.13), verify them privately with a reviewer and note in the PR
-  description that the eval results are omitted per R-7.13.
+  optimization doc.) When eval or benchmark results come from non-public
+  hardware or unreleased models (R-7.13), verify them privately with a
+  reviewer and note in the PR description that they are omitted per R-7.13.
 
 ---
 
@@ -552,9 +553,10 @@ Background material for the rules above.
 4. **Evidence** — xprof trace for hot-path claims; before/after eval on the
    same rig for numerics; eval results attached for any model-affecting
    change (R-8.10); HLO diff for "no compiler impact" claims; before/after
-   HBM logs for weight-loading changes (or noted as verified privately by a
-   reviewer and omitted per R-7.13 when from non-public hardware or
-   unreleased models). (Optimization doc: P-1–P-4, Q-3, Q-6)
+   HBM logs and load times for weight-loading changes. For non-public
+   hardware or unreleased models, any of these is instead noted as verified
+   privately by a reviewer and omitted per R-7.13. (Optimization doc:
+   P-1–P-4, Q-3, Q-6)
 5. **No new knobs** unless one of R-6.2's three cases applies; tuning values
    are tabled or derived, never knobs.
 6. **Derived values** — nothing hard-coded that `pltpu.get_tpu_info()`,
