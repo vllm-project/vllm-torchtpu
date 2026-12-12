@@ -38,6 +38,37 @@ def test_unrotate_head_major_rows_matches_xla(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("to_hbm", [False, True])
+@pytest.mark.parametrize("tokens", [1024, 4096, 8192])
+@pytest.mark.parametrize("num_decode", [None, 0, 37, 256, "scatter"])
+def test_unrotate_split_rows_matches_relayout(monkeypatch, tokens, num_decode, to_hbm):
+    """The row split's landed outputs [R, Hl, T / 16, 8, D], unrotated in
+    their layout (with the decode-row prefix merged in), equal the head-major
+    relayout + t2d (+ the merge) bit for bit."""
+    monkeypatch.setenv("TPU_MINIMAX_M3_K29_GLUE", "unrot2d")
+    monkeypatch.setattr(msa_fp4, "ROT_INTERPRET", True)
+    rng = np.random.default_rng(2)
+    r, h, d = 2, 8, 128
+    x = jnp.asarray(rng.standard_normal((r, h, tokens // 16, 8, d)) * 3, jnp.bfloat16)
+    head_major = jnp.moveaxis(x, 0, 2).reshape(h, tokens, d)
+    ref = msa_fp4.unrotate_head_major(head_major).reshape(tokens, h * d)
+    decode = None
+    if num_decode is not None:
+        dec = jnp.asarray(rng.standard_normal((256, h * d)), jnp.bfloat16)
+        src = np.arange(256, dtype=np.int32)
+        if num_decode == "scatter":  # decode rows that are not the step's first rows
+            num_decode = 41
+            src[:num_decode] = rng.choice(tokens, num_decode, replace=False)
+        src = jnp.asarray(src)
+        decode = (dec, jnp.int32(num_decode), src)
+        ref = msa_dcp_heads.merge_decode_rows_flat(ref, dec, src, jnp.int32(num_decode))
+    got = msa_fp4.unrotate_split_rows(x, decode, to_hbm=to_hbm)
+    assert got.shape == (tokens, h * d) and got.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint16), np.asarray(ref).view(np.uint16)
+    )
+
+
 def _merge_cond(out, dcp_out, src_row, num_decode):
     """attend_and_merge's lax.cond form."""
     num_tokens, rows = out.shape[0], dcp_out.shape[0]

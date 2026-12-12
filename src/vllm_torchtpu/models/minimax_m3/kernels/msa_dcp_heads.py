@@ -1594,7 +1594,8 @@ def _row_split_run(block_q: int, num_tokens: int, replicas: int) -> int:
 
 
 def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
-                      replicas, block_q, axis, dcp, q_sent=False, keys_split=False):
+                      replicas, block_q, axis, dcp, q_sent=False, keys_split=False,
+                      out_split=False):
     """``attend`` (head-major out ``[Hl, T, D]``) with the rows split across
     the ``replicas`` ranks of this rank's KV head instead of the query
     heads: replica ``j`` takes the query tiles ``i`` with ``i % replicas ==
@@ -1616,7 +1617,11 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
     rotated and exchanged ahead of the step's KV all-gather
     (`rotate_queries_exchange`, runs of `Q_SEND_RUN` rows).
 
-    `keys_split`: ``keys`` holds this replica's rows only (`replica_rows`)."""
+    `keys_split`: ``keys`` holds this replica's rows only (`replica_rows`).
+
+    `out_split`: return the outputs as their all-to-all lands them,
+    ``[replicas, Hl, tiles, block_q, D]`` (`split_head_major` relays them out
+    head-major)."""
     num_tokens, num_q_heads, head_dim = q.shape
     if msa_fp4.k29_glue("rs8"):
         if _row_split_run(block_q, num_tokens, replicas) != block_q:
@@ -1664,8 +1669,23 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
     # out [replicas * Hl, tiles * block_q, D] -> back to the heads' owners.
     send = out.reshape(replicas, num_q_heads, tiles, block_q, head_dim)
     recv = jax.lax.all_to_all(send, axis, 0, 0, axis_index_groups=groups)
-    # recv [src replica (= tile phase), Hl, tiles, block_q, D] -> [Hl, T, D].
-    return jnp.moveaxis(recv, 0, 2).reshape(num_q_heads, num_tokens, head_dim)
+    # recv [src replica (= tile phase), Hl, tiles, block_q, D].
+    return recv if out_split else split_head_major(recv)
+
+
+def split_head_major(x):
+    """`_attend_row_split`'s landed outputs ``[R, Hl, tiles, run, D]`` (token
+    ``(tile * R + r) * run + i`` at ``[r, :, tile, i]``) as head-major ``[Hl,
+    T, D]`` (a relayout copy)."""
+    replicas, heads, tiles, run, head_dim = x.shape
+    return jnp.moveaxis(x, 0, 2).reshape(heads, replicas * tiles * run, head_dim)
+
+
+def split_landed(x, shape):
+    """The inverse of `split_head_major`: head-major ``x [Hl, T, D]`` as
+    landed outputs of ``shape`` ``[R, Hl, tiles, run, D]``."""
+    replicas, heads, tiles, run, head_dim = shape
+    return jnp.moveaxis(x.reshape(heads, tiles, replicas, run, head_dim), 2, 0)
 
 
 Q_SEND_RUN = 8  # rows per run of `rotate_queries_exchange`'s replicas
@@ -1900,6 +1920,7 @@ def _head_parallel_attend(
     between=None,
     indexer=None,
     q_sent=False,
+    landed=False,
 ):
     """Head-major ``[Hl, T, D]`` attention (rotated basis) of the rows of the
     requests in ``hp_req`` over their pages of this rank's KV head; other
@@ -1924,7 +1945,13 @@ def _head_parallel_attend(
 
     `q_sent`: ``q`` is as the row split's exchange delivers it
     (`rotate_queries_exchange`); the first round's call takes it as it is,
-    further rounds (under a cond) exchange it back to token-major rows."""
+    further rounds (under a cond) exchange it back to token-major rows.
+
+    `landed`: when the first round is a row split call, the output comes as
+    its all-to-all lands it, ``[replicas, Hl, tiles, run, D]``
+    (`_attend_row_split`'s `out_split`): further rounds relay it out and
+    back inside their cond, so the common branch passes it through as it
+    is."""
     num_tokens, num_q_heads, head_dim = q.shape
     block_size = msa.page_size(kv_cache)
     max_num_seqs = seq_lens.shape[0]
@@ -1971,7 +1998,7 @@ def _head_parallel_attend(
         return jnp.where(logical < total, block_tables_2d[q_of, j], 0)
 
     def attend_round(plan, acc, merge, selected, future=None, deps=(), part=part,
-                     rows_q=None, words=None):
+                     rows_q=None, words=None, out_split=False):
         # `rows_q`: token-major queries for this round in place of `q` (as
         # the step left it, e.g. after the exchange's barrier).
         # `words` (``(merge, run)``, with ``selected`` None): the row split
@@ -2059,6 +2086,7 @@ def _head_parallel_attend(
                     dcp=dcp,
                     q_sent=sent,
                     keys_split=words is not None,
+                    out_split=out_split,
                 )
             if sent or words is not None:
                 raise ValueError(
@@ -2091,7 +2119,13 @@ def _head_parallel_attend(
         # Further rounds sit under a cond: a while loop that reads the cache
         # makes XLA copy the whole cache ahead of it (0.45 ms per layer at
         # c64). `selection()` gives every token's selection, inside the cond.
+        # Landed outputs (5-D) are relaid out head-major and back inside the
+        # rounds' branch only.
         def more_rounds(state):
+            first, acc = state
+            shape = acc.shape
+            if acc.ndim == 5:
+                acc = split_head_major(acc)
             q_rows = q_exchanged_token_major(q, replicas, axis, dcp) if q_sent else q
             selected = selection()
 
@@ -2101,7 +2135,12 @@ def _head_parallel_attend(
                     plan, s[1], merge=True, selected=selected, rows_q=q_rows
                 )
 
-            return jax.lax.while_loop(lambda s: s[0] < max_num_seqs, body, state)
+            first, acc = jax.lax.while_loop(
+                lambda s: s[0] < max_num_seqs, body, (first, acc)
+            )
+            if len(shape) == 5:
+                acc = split_landed(acc, shape)
+            return first, acc
 
         _, acc = jax.lax.cond(
             first < max_num_seqs, more_rounds, lambda s: s, (first, acc)
@@ -2313,6 +2352,7 @@ def _head_parallel_attend(
         future=future,
         deps=() if future is None or extra is None else (extra,),
         words=words,
+        out_split=landed,
     )
     acc = more_rounds_from(plan[4], acc, selection)
     return acc if between is None else (acc, extra)
@@ -2487,6 +2527,9 @@ def attend_and_merge(
     tokens = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
     hp_args = (q, kv_cache, scale_cache, candidates, seq_lens, block_tables)
     hp_args += (cu_q_lens, hp_req, tokens)
+    # TPU_MINIMAX_M3_K29_GLUE "unrot2d": a row split's outputs are unrotated
+    # where their all-to-all wrote them (no head-major relayout copy).
+    landed = msa_fp4.k29_glue("unrot2d")
     if exchange_async() or indexer is not None:
         # The page exchange overlaps the decode rows' attention (and the
         # indexer).
@@ -2496,13 +2539,26 @@ def attend_and_merge(
             between=decode_rows_attend,
             indexer=indexer,
             q_sent=q_sent,
+            landed=landed,
             **common,
         )
     else:
         dcp_out = decode_rows_attend(q, candidates)
         hp_out = _head_parallel_attend(
-            *hp_args, kv_head_replicas=kv_head_replicas, q_sent=q_sent, **common
+            *hp_args,
+            kv_head_replicas=kv_head_replicas,
+            q_sent=q_sent,
+            landed=landed,
+            **common,
         )
+    num_decode = cu_d[-1]
+    if hp_out.ndim == 5:
+        out = merge_decode_rows_landed(
+            hp_out, dcp_out.reshape(rows, -1), src_row, num_decode
+        )
+        if out is not None:
+            return out.reshape(num_tokens, -1, q.shape[-1])
+        hp_out = split_head_major(hp_out)
     hp_rows = msa_fp4.unrotate_head_major_rows(hp_out)
     if hp_rows is not None:
         # TPU_MINIMAX_M3_K29_GLUE "unrot2d": the decode rows go into
@@ -2511,7 +2567,6 @@ def attend_and_merge(
         out = merge_decode_rows_flat(hp_rows, dcp_out.reshape(rows, -1), src_row, cu_d[-1])
         return out.reshape(hp_out.shape[1], hp_out.shape[0], hp_out.shape[2])
     hp_out = msa_fp4.unrotate_head_major(hp_out)
-    num_decode = cu_d[-1]
 
     def decode_prefix(out):
         # The runner orders decodes ahead of prefills: the decode rows are
@@ -2527,6 +2582,23 @@ def attend_and_merge(
 
     prefix = jnp.all((p >= num_decode) | (src_row == p))
     return jax.lax.cond(prefix, decode_prefix, scatter, hp_out)
+
+
+# Row bytes from which the unrotated rows go straight to HBM (where XLA puts
+# them for the SP o exchange kernel anyway): 8-TC bench, served shapes, a2a
+# end -> exchange kernel start 31.3 -> 30.0 us at 8K tokens (16 MiB), while
+# at 4K XLA keeps them in VMEM and that is 0.6 us faster.
+_ROWS_TO_HBM_BYTES = 16 << 20
+
+
+def merge_decode_rows_landed(landed, dcp_out, src_row, num_decode):
+    """`merge_decode_rows_flat` of the unrotated rows of a row split's landed
+    outputs, in the unrotation kernel (`msa_fp4.unrotate_split_rows`), or
+    None where that kernel does not apply."""
+    to_hbm = landed.size * landed.dtype.itemsize >= _ROWS_TO_HBM_BYTES
+    return msa_fp4.unrotate_split_rows(
+        landed, (dcp_out, num_decode, src_row), to_hbm=to_hbm
+    )
 
 
 def merge_decode_rows_flat(out, dcp_out, src_row, num_decode):
