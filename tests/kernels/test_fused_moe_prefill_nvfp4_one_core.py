@@ -770,9 +770,10 @@ def test_one_core_admission_and_vmem_plan(monkeypatch: pytest.MonkeyPatch):
             )
             is None
         )
-    # The VMEM plan matches the design's model (Ic 512, tile 256).
+    # The VMEM plan matches the design's model (Ic 512, tile 256), plus the
+    # tile's LHS (and, at W4A8, its row scales) built once into scratch.
     info = _tpu7x()
-    for act_mode, mib in (("w4a8", 43.39), ("w4a16", 47.50)):
+    for act_mode, mib in (("w4a8", 45.01), ("w4a16", 50.50)):
         plan = nvfp4_kernel._vmem_plan(
             tile_rows=256,
             h=6144,
