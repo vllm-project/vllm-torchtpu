@@ -235,6 +235,67 @@ def test_gather_write_positive_control_fails(cell, fault):
         assert caught == owning, f"{fault} missed on {owning - caught} ranks"
 
 
+@pytest.mark.parametrize(
+    "packed_rope,packed_out,live",
+    [
+        (True, False, True),
+        (True, True, True),
+        (False, False, True),
+        (True, False, False),
+    ],
+)
+@pytest.mark.parametrize("read_ring", [2, 4, 8])
+@pytest.mark.parametrize("atoms", [4, 16])
+def test_read_ring_bit_identical(atoms, read_ring, packed_rope, packed_out, live):
+    """TPU_MLA_GATHER_READ_RING: the slot-ring read loop gathers and writes
+    the same bytes as the atom pipeline, on the decode form of the call
+    (kv_write, early DMA, the live-group prep's 128-lane linear indices with
+    a live bound, packed ROPE cache, 64-token bucket)."""
+    _require_tpu()
+    if atoms % read_ring:
+        pytest.skip("the ring must divide the atoms per batch")
+    seqs, num_tokens = _CELLS["straddle_chunk_t64"]
+    inp = tcw._inputs(seqs, num_tokens, packed_rope=packed_rope)
+    out_size = num_tokens * 2048
+    num_live = out_size - 3 * 2048 if live else out_size
+    caches = inp["caches"]
+    for rank in range(tcw.DCP_SIZE):
+        dst = tcw._dst_rows(inp, rank)
+        num_rows = caches[0].shape[0] * caches[0].shape[1]
+        rng = np.random.default_rng(rank)
+        flat = rng.integers(0, num_rows, out_size, dtype=np.int32)
+        owned = np.asarray(dst)[np.asarray(dst) >= 0]
+        if owned.size:
+            flat[:: out_size // NUM_OWNERS] = np.resize(owned, NUM_OWNERS)
+        idx = jnp.asarray(flat.reshape(-1, 128))
+
+        def run(ring, idx=idx, dst=dst):
+            return jax.block_until_ready(
+                native_sc_gather.dsa_gather_native_sc(
+                    caches[0],
+                    caches[1],
+                    idx,
+                    out_size=out_size,
+                    atoms_per_batch=atoms,
+                    num_live_indices=jnp.int32(num_live) if live else None,
+                    live_multiple=2048,
+                    kv_write=(dst, *_packed(inp)),
+                    packed_rope=packed_rope,
+                    early_dma=True,
+                    linear_indices=True,
+                    packed_out=packed_out,
+                    read_ring=ring,
+                )
+            )
+
+        got, want = run(read_ring), run(0)
+        if packed_out:  # half the ROPE rows; compare them all below the bound
+            got = (got[0], got[1][: num_live // 8], *got[2:])
+            want = (want[0], want[1][: num_live // 8], *want[2:])
+        ok = _compare(got, want, num_live)
+        assert all(ok), f"rank {rank}: nope/rope/caches {ok}"
+
+
 # --- DCP: sparse_mla_attention_dcp, caches + partials on every rank --------
 
 
