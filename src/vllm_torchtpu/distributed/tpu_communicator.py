@@ -18,6 +18,10 @@ sums those matching-TP partials across DP and returns this DP rank's token
 slice. vLLM's existing ``reduce_results`` TP all-reduce remains responsible for
 the final TP-side reduction. Callers must pass equal token counts on each DP
 rank.
+
+Sequence-parallel MoE layers gather and scatter over the EP group instead; a
+step below ``sequence_parallel.min_rows`` keeps its rows replicated over TP and
+takes the replicated branches below.
 """
 
 from collections.abc import Sequence
@@ -29,12 +33,13 @@ from vllm.distributed.device_communicators.base_device_communicator import (
     All2AllManagerBase,
     DeviceCommunicatorBase,
 )
-from vllm.distributed.parallel_state import get_dp_group, get_ep_group
+from vllm.distributed.parallel_state import get_dp_group, get_ep_group, get_tp_group
 
 from vllm_torchtpu.distributed.hier_reduce_scatter import (
     _agreed_reason,
     moe_combine_reduce_scatter,
 )
+from vllm_torchtpu.layers.adapter import sequence_parallel, small_all_reduce_op
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -150,17 +155,29 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
             self.all2all_manager = TpuNullAll2AllManager(self.cpu_group)
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+        # Every TP all-reduce (row-parallel output projections, GDN out-proj,
+        # vocab embedding, MoE reduce_results) comes through here. A model's
+        # own all-reduce for this group comes first; otherwise the
+        # small-collective bridge, which falls back to vLLM's all-reduce.
         installed = _model_all_reduce
         out = None
         if installed is not None and tuple(self.ranks) == installed.ranks:
             out = installed.impl.all_reduce(self.ranks, input_)
-        return super().all_reduce(input_) if out is None else out
+        if out is not None:
+            return out
+        return small_all_reduce_op.all_reduce_or(input_, self.ranks, super().all_reduce)
 
     def destroy(self) -> None:
         # The installed implementation holds the old engine's setup() state.
         global _model_all_reduce
         _model_all_reduce = None
         super().destroy()
+
+    def _replicated_dp_group(self):
+        """The DP group a replicated sequence-parallel step gathers over, or
+        None with a single DP engine."""
+        group = get_dp_group()
+        return group if group.world_size > 1 else None
 
     def dispatch_router_logits(
         self,
@@ -173,6 +190,13 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
             raise NotImplementedError(
                 "extra_tensors is not supported by TpuDeviceCommunicator"
             )
+        if sequence_parallel.rows_are_replicated(is_sequence_parallel):
+            dp_group = self._replicated_dp_group()
+            if dp_group is None:
+                return hidden_states, router_logits
+            hidden_states = dp_group.all_gather(hidden_states, dim=0)
+            router_logits = dp_group.all_gather(router_logits, dim=0)
+            return hidden_states, router_logits
         group = moe_collective_group(is_sequence_parallel)
         if group is None:
             return hidden_states, router_logits
@@ -192,6 +216,14 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
             raise NotImplementedError(
                 "extra_tensors is not supported by TpuDeviceCommunicator"
             )
+        if sequence_parallel.rows_are_replicated(is_sequence_parallel):
+            dp_group = self._replicated_dp_group()
+            if dp_group is None:
+                return hidden_states, topk_weights, topk_ids
+            hidden_states = dp_group.all_gather(hidden_states, dim=0)
+            topk_weights = dp_group.all_gather(topk_weights, dim=0)
+            topk_ids = dp_group.all_gather(topk_ids, dim=0)
+            return hidden_states, topk_weights, topk_ids
         group = moe_collective_group(is_sequence_parallel)
         if group is None:
             return hidden_states, topk_weights, topk_ids
@@ -206,4 +238,20 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
         group = moe_collective_group(is_sequence_parallel)
         if group is None:
             return hidden_states
-        return moe_combine_reduce_scatter(group, hidden_states)
+        if sequence_parallel.rows_are_replicated(is_sequence_parallel):
+            dp_group = self._replicated_dp_group()
+            if dp_group is None:
+                # Every rank holds every row: sum the expert partials in place.
+                return group.all_reduce(hidden_states)
+            # This DP engine's rows, summed over the DP ranks of this TP rank,
+            # then over TP: the EP-wide sum of the expert partials. (The
+            # small reduce-scatter takes only a DP group that is the whole
+            # mesh, which needs TP = 1; sequence parallelism needs TP > 1.)
+            out = dp_group.reduce_scatter(hidden_states, dim=0)
+            return get_tp_group().all_reduce(out)
+        if is_sequence_parallel:
+            return moe_combine_reduce_scatter(group, hidden_states)
+        # DP-only combine: the Pallas reduce-scatter when armed for the DP mesh.
+        return small_all_reduce_op.dp_combine_or(
+            hidden_states, lambda x: moe_combine_reduce_scatter(group, x)
+        )

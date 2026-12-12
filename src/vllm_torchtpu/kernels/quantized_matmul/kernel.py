@@ -37,14 +37,28 @@ def quantize_array(
     x: jax.Array,  # [bs_block_size, in_block_size]
     x_abs_max: jax.Array,  # [1, bs_block_size]
     quant_dtype: jnp.dtype,
+    *,
+    reciprocal_scale: bool,
 ):
+    """Per-row quantization of `x`: divide by the scale (main's arithmetic),
+    or with `reciprocal_scale` multiply by its reciprocal. Only the
+    `reciprocal_scale` branch also guards an all-zero row's scale (it becomes
+    1) and clips a floating type to its range before the cast."""
     is_float = jnp.issubdtype(quant_dtype, jnp.floating)
     dtype_info = jnp.finfo(quant_dtype) if is_float else jnp.iinfo(quant_dtype)
     dtype_max = float(dtype_info.max)
 
-    # TODO(kyuyeunk): Investigate performance gain from non xlu transpose.
-    scale = jnp.transpose(x_abs_max / dtype_max)
-    return (x / scale).astype(quant_dtype), scale.astype(jnp.float32)
+    if not reciprocal_scale:
+        # TODO(kyuyeunk): Investigate performance gain from non xlu transpose.
+        scale = jnp.transpose(x_abs_max / dtype_max)
+        return (x / scale).astype(quant_dtype), scale.astype(jnp.float32)
+    scale = jnp.transpose(x_abs_max * (1.0 / dtype_max))
+    scale = jnp.where(scale == 0, 1.0, scale)
+    inv_scale = jnp.float32(1.0) / scale
+    x_s = x * inv_scale
+    if is_float:
+        x_s = jnp.clip(x_s, -dtype_max, dtype_max)
+    return x_s.astype(quant_dtype), scale.astype(jnp.float32)
 
 
 def get_vmem_limit(
@@ -148,6 +162,7 @@ def matmul_kernel(
     x_scale_scratch: jax.Array,  # (batch_block_size, 1)
     *,
     x_q_dtype: jnp.dtype,
+    reciprocal_scale: bool,
     save_acc: bool,
     save_x_q: bool,
 ):
@@ -189,6 +204,7 @@ def matmul_kernel(
                     x_ref[...],
                     x_abs_max_ref[...],
                     x_q_dtype,
+                    reciprocal_scale=reciprocal_scale,
                 )
 
                 if save_x_q:
@@ -236,6 +252,7 @@ def matmul_kernel(
     static_argnames=[
         "x_q_dtype",
         "tuned_value",
+        "reciprocal_scale",
     ],
 )
 def quantized_matmul_kernel(
@@ -247,6 +264,7 @@ def quantized_matmul_kernel(
     x_q_dtype: jnp.dtype | None = None,
     *,
     tuned_value: TunedValue | None = None,
+    reciprocal_scale: bool = False,
 ) -> jax.Array:
     """Quantized matmul kernel.
 
@@ -259,6 +277,9 @@ def quantized_matmul_kernel(
       x_q_dtype: Quantization type of the input. If None or if the value is the
         same as x.dtype, then no quantization is applied.
       tuned_value: Kernel tuned values for optimal performance.
+      reciprocal_scale: Quantize the input by multiplying by the reciprocal
+        of its scale instead of dividing by it (`quantize_array`). Static,
+        so each value traces its own program.
 
     Returns:
       Quantized matmul result.
@@ -351,6 +372,7 @@ def quantized_matmul_kernel(
         functools.partial(
             matmul_kernel,
             x_q_dtype=x_q_dtype,
+            reciprocal_scale=reciprocal_scale,
             save_acc=save_acc,
             save_x_q=save_x_q,
         ),

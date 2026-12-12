@@ -46,7 +46,7 @@ from vllm.config import (
     get_layers_from_vllm_config,
     set_current_vllm_config,
 )
-from vllm.distributed import get_pcp_group
+from vllm.distributed import get_pcp_group, get_tensor_model_parallel_rank
 from vllm.distributed.kv_transfer import (
     get_kv_transfer_group,
     has_kv_transfer_group,
@@ -119,6 +119,8 @@ from vllm_torchtpu.layers.adapter import (
     dp_vocab_parallel,
     expert_placement,
     moe_skip_policy,
+    sequence_parallel,
+    small_all_reduce_op,
     token_padding,
 )
 from vllm_torchtpu.layers.adapter.attention import (
@@ -3261,10 +3263,7 @@ class TPUModelRunner(GPUModelRunner):
             or self.speculative_config.draft_tensor_parallel_size != 1
         ):
             return drafts
-        from vllm.distributed import (
-            get_tensor_model_parallel_rank,
-            get_tensor_model_parallel_world_size,
-        )
+        from vllm.distributed import get_tensor_model_parallel_world_size
 
         if get_tensor_model_parallel_world_size() <= 1:
             return drafts
@@ -6802,6 +6801,7 @@ class TPUModelRunner(GPUModelRunner):
     def _initialize_pallas_kernels(self):
         self._initialize_attention_kernels()
         self._initialize_quantization_kernels()
+        small_all_reduce_op.prebuild(self.vllm_config)
 
     def _initialize_quantization_kernels(self):
         from vllm_torchtpu.layers.adapter.linear_common import (
@@ -7191,13 +7191,11 @@ class TPUModelRunner(GPUModelRunner):
                 layer_name: attn_metadata for layer_name in self._attn_layer_names
             }
 
-        padding_state = getattr(self, "_token_padding_state", None)
-        if padding_state is not None:
-            # Every row of a warmup step is padding; a profile step's real
-            # tokens are its requests' query tokens.
-            padding_state.update(
-                sum(profile_query_lens) if profiling else 0, num_tokens
-            )
+        # Every row of a warmup step is padding; a profile step's real
+        # tokens are its requests' query tokens.
+        self._token_padding_update(
+            num_tokens, sum(profile_query_lens) if profiling else 0
+        )
         self._record_input_staging_fence()
         intermediate_tensors = None
         if through_handoff:
@@ -9920,18 +9918,39 @@ class TPUModelRunner(GPUModelRunner):
                 )
         self._refresh_smem_request_caps(kv_cache_config)
 
-    def _token_padding_update(self, num_tokens_padded: int) -> None:
-        """Record which of this step's token rows are padding."""
+    def _token_padding_update(
+        self,
+        num_tokens_padded: int,
+        num_valid_tokens: int | None = None,
+        rows_sliced: bool = False,
+    ) -> None:
+        """Record which of this step's token rows are padding.
+
+        `num_valid_tokens` is the step's real token count; None takes it from
+        the sequence layout plan (the ALL layout only, else no row is
+        padding). Every step writes the whole step's mask and count, on
+        every TP rank: a sequence-parallel MoE layer selects TP rank r's rows
+        [r * n, (r + 1) * n) of the whole mask itself
+        (`token_padding._local_padding_mask`).
+
+        `rows_sliced`, whether the step's rows are sliced over TP, does not
+        change what is written, and neither call in this module passes it.
+        It is accepted for callers that state each step's form, such as the
+        MTP drafter of a later change.
+        """
         padding_state = getattr(self, "_token_padding_state", None)
         if padding_state is None:
             return
-        plan = self._last_sequence_layout_plan
-        if plan is not None and plan.kind is SequenceLayoutKind.ALL:
-            num_valid_tokens = min(plan.local_num_tokens, num_tokens_padded)
+        if num_valid_tokens is not None:
+            valid_tokens = min(num_valid_tokens, num_tokens_padded)
         else:
-            # Padding-mask support is currently limited to the ALL layout.
-            num_valid_tokens = num_tokens_padded
-        padding_state.update(num_valid_tokens, num_tokens_padded)
+            plan = self._last_sequence_layout_plan
+            if plan is not None and plan.kind is SequenceLayoutKind.ALL:
+                valid_tokens = min(plan.local_num_tokens, num_tokens_padded)
+            else:
+                # Padding-mask support is currently limited to the ALL layout.
+                valid_tokens = num_tokens_padded
+        padding_state.update(valid_tokens, num_tokens_padded)
 
     def forward_model(
         self, input_ids, positions, inputs_embeds=None, intermediate_tensors=None
@@ -9939,6 +9958,9 @@ class TPUModelRunner(GPUModelRunner):
         # @support_torch_compile annotations will be put on the vLLM model if it
         # supports torch.compile
         kwargs = {}
+        sequence_parallel.set_active(
+            sequence_parallel.step_is_sequence_parallel(positions.shape[-1])
+        )
         if intermediate_tensors is not None:
             kwargs["intermediate_tensors"] = intermediate_tensors
         out = self.model(

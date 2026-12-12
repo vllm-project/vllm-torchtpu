@@ -40,6 +40,7 @@ from vllm_torchtpu import (
 )
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
+from vllm_torchtpu.distributed import collectives_options
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
     kv_connector_names,
@@ -1118,6 +1119,7 @@ class TpuPlatform(Platform):
 
         _validate_phased_profiling_config(vllm_config)
         _validate_peer_replay_config(vllm_config)
+        collectives_options.validate(vllm_config)
         helper_cache.helper_compile_cache_enabled(vllm_config)
         _validate_artifact_store_config(vllm_config)
         # A malformed tpu_compile section fails here, where the config is first
@@ -1923,10 +1925,13 @@ def _get_token_paddings(
     return paddings
 
 
-def _is_sequence_parallel_bucket(size: int, tp: int) -> bool:
-    # Each rank receives size // tp rows; require 8-token alignment or
+def _is_sequence_parallel_bucket(size: int, tp: int, min_rows: int) -> bool:
+    # A bucket below min_rows runs replicated, so any size serves. From there
+    # each rank receives size // tp rows; require 8-token alignment or
     # validated power-of-two decode sizes (2, 4) with at least 2 rows per rank
     # to avoid single-token shape specialization in Dynamo.
+    if size < min_rows:
+        return True
     rows, rem = divmod(size, tp)
     return rem == 0 and (rows % 8 == 0 or rows in (2, 4))
 
@@ -1934,8 +1939,10 @@ def _is_sequence_parallel_bucket(size: int, tp: int) -> bool:
 def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
     """Validate architecture and filter compile buckets for sequence-parallel MoE.
 
-    Keeps compile sizes where each tensor-parallel rank receives an 8-token aligned
-    shard or a validated power-of-two decode shard (2, 4 rows).
+    Keeps compile sizes below sequence_parallel.min_rows(), which run
+    replicated, and from there on those where each tensor-parallel rank
+    receives an 8-token aligned shard or a validated power-of-two decode shard
+    (2, 4 rows).
     """
     parallel_config = vllm_config.parallel_config
     if not parallel_config.use_sequence_parallel_moe:
@@ -1976,8 +1983,14 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
     cc = vllm_config.compilation_config
     if cc.compile_sizes is None:
         return
+    # Lazy: importing vllm_torchtpu.layers loads the model layers, which need
+    # vllm.platforms while it is still loading (a cycle).
+    from vllm_torchtpu.layers.adapter import sequence_parallel
+
+    # The engine's layout, not this process's groups: none exist yet here.
+    min_rows = sequence_parallel.min_rows(parallel_config)
     original = [int(s) for s in cc.compile_sizes]
-    kept = [s for s in original if _is_sequence_parallel_bucket(s, tp)]
+    kept = [s for s in original if _is_sequence_parallel_bucket(s, tp, min_rows)]
     if not kept:
         raise ValueError(
             f"TPU_MOE_SEQUENCE_PARALLEL=1 left no valid compile sizes "

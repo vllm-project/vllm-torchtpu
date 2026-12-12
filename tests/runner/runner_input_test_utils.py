@@ -216,6 +216,7 @@ def _make_runner(
     runner._collect_mamba_state_seed_copies = (
         TPUModelRunner._collect_mamba_state_seed_copies.__get__(runner)
     )
+    runner._token_padding_update = TPUModelRunner._token_padding_update.__get__(runner)
     runner._bounded_replay = bounded_replay.BoundedReplayTracker()
     runner._needs_host_schedule = False
     runner._prepare_async_token_substitution_indices = lambda *_args, **_kwargs: (
