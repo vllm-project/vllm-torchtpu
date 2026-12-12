@@ -174,6 +174,13 @@ PATCHES = (
     # TODO(https://github.com/vllm-project/vllm/issues/71730): Remove once the
     # pinned vLLM lets a platform allow GQA DCP wider than a KV head's replicas.
     Patch("vllm_torchtpu.distributed.dcp:_patch_vllm_gqa_dcp_limit", ("plugin_load",)),
+    # With VLLM_TPU_EMIT_PLACEMENT set, logs the engine's parallel config from
+    # the API server's lifespan startup. Returns False in processes that have
+    # no launcher module (workers, engine core) so it is retried, not consumed.
+    Patch(
+        "vllm_torchtpu.telemetry.placement_hook:_patch_api_server_placement_hook",
+        _ACTIVE,
+    ),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.

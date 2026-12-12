@@ -164,3 +164,22 @@ CPU pin: rank 0 local_rank 0 node 0 cpus [0, 1, ...] (N threads)
 When the node cannot be found or does not overlap the allowed CPUs, the worker logs `CPU pin skipped: ...` and stays unpinned.
 
 With vLLM's `--numa-bind`, the worker logs `CPU pin skipped: --numa-bind is set` and keeps the binding that `numactl` gave it at launch. On TPU, `--numa-bind` also needs `--numa-bind-nodes`, because vLLM cannot detect the node of each TPU device.
+
+---
+
+## 7. Telemetry: Parallel Configuration at Startup
+
+Set `VLLM_TPU_EMIT_PLACEMENT=1` to record how an engine was parallelised. It is off by default. When set, the Python API server that `vllm serve` starts writes one line to its log at startup, before it accepts requests:
+
+```text
+rank_placement {"parallel": {"data_parallel_size": 2, "decode_context_parallel_size": 1, "enable_expert_parallel": false, "nnodes": 1, "pipeline_parallel_size": 1, "prefill_context_parallel_size": 1, "tensor_parallel_size": 4, "world_size": 4}}
+```
+
+The values are vLLM's `ParallelConfig` fields. `world_size` is the number of workers in one engine (`PP` x `TP` x `PCP`); data-parallel replicas are separate engines counted by `data_parallel_size`, `decode_context_parallel_size` does not change `world_size`, and `nnodes` is the total node count configured for the deployment. With several API server processes, each one writes the line.
+
+The line comes from a hook on vLLM's `build_app`, so an entrypoint that does not build that app around an engine writes nothing.
+
+Tested on TPU v6e:
+
+- Writes the line: `vllm serve` with one or several API servers (`--api-server-count`); `TP`, `PP`, `DP` (with and without `--enable-expert-parallel`), `PCP`, and `DCP`; single-host `--data-parallel-hybrid-lb`, `--data-parallel-rank`, and `--data-parallel-multi-port-external-lb` (the last two on MoE without expert parallelism, with non-overlapping slice-builder ports per replica); and `--nnodes` across four hosts, where the head writes the line and the `--headless` hosts write nothing.
+- Runs unchanged and writes nothing: `vllm run-batch`, `vllm launch render`, `vllm serve --grpc` (Python servicer), the Rust frontend (`VLLM_USE_RUST_FRONTEND=1`), and any server with `VLLM_TPU_EMIT_PLACEMENT` unset or `0`.
