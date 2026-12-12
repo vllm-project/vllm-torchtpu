@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import html
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from . import chips
@@ -392,6 +393,11 @@ def format_advisor_summary(
             if advisor_report.measurements_source
             else ()
         ),
+        *(
+            ("WARNING: Config has no quantization_config block; using default dtype.",)
+            if "unquantized_default_dtype" in advisor_report.flags
+            else ()
+        ),
         _format_hbm_status_line(advisor_report),
         f"Rationale: {advisor_report.rationale}",
         (
@@ -612,26 +618,53 @@ def _format_triage_entry_lines(regime_entry: RegimeEntry) -> list[str]:
 def _format_sweep_layout_lines(sweep: AdvisorSweepReport) -> list[str]:
     """Format decode, prefill, saturation, sublayer, and DCN handoff lines."""
     decode_layout = sweep.parallelism
+    decode_display = (
+        replace(decode_layout, pcp=1) if decode_layout.pcp > 1 else decode_layout
+    )
     mode_tag = decode_layout.source or (
         "auto-recommended" if decode_layout.auto_selected else "user-specified"
     )
     lines = [
-        f"Decode Parallelism: {decode_layout.label()} "
+        f"Decode Parallelism: {decode_display.label()} "
         f"[{decode_layout.topology}] ({mode_tag})"
     ]
     if (prefill := sweep.prefill_parallelism) is not None:
+        prefill_display = replace(prefill, dcp=1) if prefill.dcp > 1 else prefill
         layer_groups_suffix = (
             f", {len(prefill.layer_groups)} layer groups"
             if prefill.layer_groups
             else ""
         )
         lines.append(
-            f"Prefill Parallelism: {prefill.label()} [{prefill.topology}] "
+            f"Prefill Parallelism: {prefill_display.label()} [{prefill.topology}] "
             f"({prefill.source}{layer_groups_suffix})"
         )
-    if (saturation_layout := sweep.saturation_parallelism) is not None:
+    elif decode_layout.pcp > 1:
+        prefill_display = (
+            replace(decode_layout, dcp=1) if decode_layout.dcp > 1 else decode_layout
+        )
+        prefill_cores = (
+            prefill_display.tp
+            * prefill_display.dp
+            * prefill_display.pcp
+            * prefill_display.pp
+        )
+        chip_spec = sweep.chip_spec or chips.resolve_chip_spec(sweep.chip)
+        prefill_topology = chip_spec.topologies.get(
+            prefill_cores, f"{prefill_cores} cores"
+        )
         lines.append(
-            f"Decode Saturation Parallelism: {saturation_layout.label()} "
+            f"Prefill Parallelism: {prefill_display.label()} "
+            f"[{prefill_topology}] ({mode_tag})"
+        )
+    if (saturation_layout := sweep.saturation_parallelism) is not None:
+        sat_display = (
+            replace(saturation_layout, pcp=1)
+            if saturation_layout.pcp > 1
+            else saturation_layout
+        )
+        lines.append(
+            f"Decode Saturation Parallelism: {sat_display.label()} "
             f"[{saturation_layout.topology}] ({saturation_layout.source})"
         )
     roles = [

@@ -35,13 +35,14 @@ from typing import TYPE_CHECKING, Any, cast, get_args
 
 from vllm_torchtpu.megakernel.core import errors
 
+from . import models
 from .calibrate import CalibrateOptions, calibrate_trace
 from .chips import ChipSpec, resolve_chip_spec
 from .constants import DEFAULT_CHIP, DEFAULT_PHASE, MAX_TRACE_BYTES, MEASUREMENTS_SCHEMA
 from .models import (
-    MODEL_PRESETS,
     ModelProfile,
     ParallelLayout,
+    canonicalize_model_name,
     resolve_model_profile,
 )
 from .regimes import RegimeSweepOptions, advise_regimes
@@ -425,6 +426,7 @@ def _load_precalibrated_json_upload(
         chip_name=state.chip_spec.name,
         model_name=state.profile.name,
         phase_name=overrides.phase,
+        model_canonicalizer=canonicalize_model_name,
     )
     _validate_precalibrated_overrides(filename, loaded, overrides)
     typed_doc: dict[str, object] = {str(key): val for key, val in parsed_doc.items()}
@@ -463,7 +465,7 @@ def _calibrate_in_tempdir(
                 overrides=overrides,
             )
     out_json = upload_path.parent / "calibrated.json"
-    is_preset = state.profile.name in MODEL_PRESETS
+    is_preset = state.profile.name in models.MODEL_PRESETS
     if not is_preset and cal_pp > state.profile.num_layers:
         msg = f"pp ({cal_pp}) exceeds model num_layers ({state.profile.num_layers})"
         raise errors.MegakernelConfigError(msg)
@@ -492,6 +494,7 @@ def _calibrate_in_tempdir(
         chip_name=state.chip_spec.name,
         model_name=state.profile.name,
         phase_name=overrides.phase,
+        model_canonicalizer=canonicalize_model_name,
     )
     if not _has_empirical_measurements(loaded):
         msg = f"Calibration trace {filename!r} yielded zero empirical metrics"
@@ -552,6 +555,7 @@ def _apply_base_tuning_defaults(
         "ring_plan",
         "per_op_step_us",
         "step_coverage",
+        "op_overhead_us",
     )
     non_nullable_tuning_fields = (
         "kv_split",
@@ -560,7 +564,6 @@ def _apply_base_tuning_defaults(
         "moe_mode_explicit",
         "vmem_alias",
         "vmem_fit_headroom",
-        "op_overhead_us",
         "dma_buffers",
         "objective",
         "hbm_utilization_cap",
@@ -1016,6 +1019,7 @@ def create_workbench_server(
             server_options.measurements,
             chip_name=chip_spec.name,
             model_name=profile.name,
+            model_canonicalizer=canonicalize_model_name,
         )
         if server_options.measurements is not None
         else None

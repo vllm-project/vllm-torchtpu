@@ -21,10 +21,12 @@ import math
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, get_args
+from types import MappingProxyType
+from typing import TYPE_CHECKING, ClassVar, NamedTuple, get_args
 
 from vllm_torchtpu.megakernel.core import errors
 
+from . import models
 from .calibrate import (
     CalibrateOptions,
     calibrate_trace,
@@ -47,14 +49,13 @@ from .constants import (
     MIN_VMEM_MIB,
     PUBLIC_MEASUREMENT_ALIASES,
     RECOMMEND_DEFAULT_BATCH,
+    TURBOQUANT_DEFAULT_PAGE_SIZE,
+    TURBOQUANT_SUPPORTED_PAGE_SIZES,
     VALID_DMA_BUFFERS,
+    canonical_kv_dtype,
 )
 from .models import (
-    DEPLOYMENT_PRESETS,
     DTYPE_BASIS_PHRASES,
-    MODEL_PRESET_DTYPE_BASIS,
-    MODEL_PRESET_SOURCES,
-    MODEL_PRESETS,
     ModelProfile,
     ParallelLayout,
     match_preset_by_geometry,
@@ -63,9 +64,9 @@ from .models import (
 from .regimes import (
     ParallelismSearchOptions,
     RegimeSweepOptions,
-    _resolve_ep,
     advise_regimes,
     recommend_parallelism,
+    resolve_ep,
 )
 from .report import (
     build_bucket_schedule,
@@ -89,6 +90,8 @@ from .specs import (
     ObjectiveMode,
     Phase,
     WorkloadSpec,
+    align_batch_to_dp,
+    is_invalid_config_verdict,
     load_measurements,
 )
 from .text_format import (
@@ -98,10 +101,10 @@ from .text_format import (
 )
 from .verdict import advise, search_layer_groups
 from .vmem import (
-    _mesh_divisibility_reasons,
     effective_pcp,
     effective_tp,
     format_effective_layout_label,
+    mesh_divisibility_reasons,
 )
 from .workbench import write_workbench_html
 
@@ -261,16 +264,16 @@ def format_model_listing() -> str:
         *_format_chip_budget_lines(),
         "",
     ]
-    for preset_name in MODEL_PRESETS:
+    for preset_name in models.MODEL_PRESETS:
         profile = resolve_model_profile(preset_name)
         families_text = ",".join(profile.layer_families) or "none"
-        basis_phrase = DTYPE_BASIS_PHRASES[MODEL_PRESET_DTYPE_BASIS[preset_name]]
+        basis_phrase = DTYPE_BASIS_PHRASES[models.MODEL_PRESET_DTYPE_BASIS[preset_name]]
         lines.append(
             f"  {preset_name}: families={families_text} | "
             f"dtypes={profile.weight_dtype}/{profile.expert_dtype} ({basis_phrase})"
         )
-        lines.append(f"    source: {MODEL_PRESET_SOURCES.get(preset_name, '')}")
-        if (deployment := DEPLOYMENT_PRESETS.get(preset_name)) is not None:
+        lines.append(f"    source: {models.MODEL_PRESET_SOURCES.get(preset_name, '')}")
+        if (deployment := models.DEPLOYMENT_PRESETS.get(preset_name)) is not None:
             lines.extend(
                 f"    {role}: {layout.label()} ({layout.submodule_label()})"
                 for role, layout in deployment.named_layouts()
@@ -377,16 +380,47 @@ def _add_float_flags(
         )
 
 
+class _SourceArgHelps(NamedTuple):
+    """Help-text bundle for mutually exclusive model-source and chip CLI flags."""
+
+    model: str
+    config: str
+    hf_repo: str
+    chip: str
+
+
+def _add_model_source_and_chip_args(
+    parser: argparse.ArgumentParser,
+    *,
+    required: bool,
+    helps: _SourceArgHelps,
+    include_list_models: bool = False,
+) -> None:
+    """Register mutually-exclusive `--model`/`--config`/`--hf-repo` and `--chip`."""
+    source_group = parser.add_mutually_exclusive_group(required=required)
+    source_group.add_argument("--model", type=str, default=None, help=helps.model)
+    source_group.add_argument("--config", type=str, default=None, help=helps.config)
+    source_group.add_argument("--hf-repo", type=str, default=None, help=helps.hf_repo)
+    if include_list_models:
+        source_group.add_argument(
+            "--list-models", action="store_true", help="List presets."
+        )
+    parser.add_argument("--chip", default=DEFAULT_CHIP, help=helps.chip)
+
+
 def _add_source_args(parser: argparse.ArgumentParser) -> None:
     """Register model and chip selection flags on `parser`."""
-    source_group = parser.add_mutually_exclusive_group(required=True)
-    source_group.add_argument("--model", type=str, help="Preset name, HF repo, or dir.")
-    source_group.add_argument("--config", type=str, help="HF config.json or repo dir.")
-    source_group.add_argument("--hf-repo", type=str, help="HuggingFace repository ID.")
-    source_group.add_argument(
-        "--list-models", action="store_true", help="List presets."
+    _add_model_source_and_chip_args(
+        parser,
+        required=True,
+        helps=_SourceArgHelps(
+            model="Preset name, HF repo, or dir.",
+            config="HF config.json or repo dir.",
+            hf_repo="HuggingFace repository ID.",
+            chip="TPU generation.",
+        ),
+        include_list_models=True,
     )
-    parser.add_argument("--chip", default=DEFAULT_CHIP, help="TPU generation.")
     parser.add_argument("--act-dtype", type=str, default=None, help="Activation dtype.")
     parser.add_argument("--kv-dtype", type=str, default=None, help="KV cache dtype.")
     parser.add_argument("--state-dtype", type=str, default=None, help="State dtype.")
@@ -439,6 +473,7 @@ def _add_mesh_and_tuning_args(parser: argparse.ArgumentParser) -> None:
             ("--ep", "Expert-parallel degree."),
             ("--dcp", "Decode context parallelism degree."),
             ("--kv-split", "KV head split factor."),
+            ("--kv-page-size", "KV cache page size in tokens (TurboQuant 4-bit)."),
         ),
     )
     _add_int_flags(
@@ -452,21 +487,28 @@ def _add_mesh_and_tuning_args(parser: argparse.ArgumentParser) -> None:
         ),
     )
     _add_int_flags(parser, 0, 0, (("--max-rows-per-call", "Max rows per call."),))
-    parser.add_argument(
-        "--dma-buffers",
-        type=_parse_dma_buffers,
-        default=2,
-        help="DMA staging buffer slots (2 or 3).",
-    )
-    parser.add_argument(
-        "--layer-groups",
-        type=_parse_layer_groups,
-        default=None,
-        help="Comma-separated layer-group sizes.",
-    )
-    parser.add_argument(
-        "--moe-mode", choices=get_args(MoEMode), default=None, help="MoE mode."
-    )
+    for flag, type_fn, default, help_text in (
+        ("--dma-buffers", _parse_dma_buffers, 2, "DMA staging buffer slots (2 or 3)."),
+        (
+            "--layer-groups",
+            _parse_layer_groups,
+            None,
+            "Comma-separated layer-group sizes.",
+        ),
+        (
+            "--host-head-us",
+            _parse_host_head_arg,
+            (0.0, 0.0, False),
+            "Per-step host dispatch head per_op=<us>,fused=<us>.",
+        ),
+    ):
+        parser.add_argument(flag, type=type_fn, default=default, help=help_text)
+    for flag, choices, default, help_text in (
+        ("--moe-mode", get_args(MoEMode), None, "MoE mode."),
+        ("--dispatch-regime", get_args(DispatchRegime), "auto", "Dispatch regime."),
+        ("--objective", get_args(ObjectiveMode), "step", "Optimization objective."),
+    ):
+        parser.add_argument(flag, choices=choices, default=default, help=help_text)
     parser.add_argument(
         "--no-vmem-alias",
         action="store_false",
@@ -481,7 +523,7 @@ def _add_mesh_and_tuning_args(parser: argparse.ArgumentParser) -> None:
         (
             ("--vmem-budget-mib", float(MIN_VMEM_MIB), None, "[)", None, "VMEM MiB."),
             ("--hbm-utilization-cap", 0.0, 1.0, "(]", HBM_UTILIZATION_CAP, "HBM cap."),
-            ("--op-overhead-us", 0.0, None, "[)", 0.0, "Per-op overhead (us)."),
+            ("--op-overhead-us", 0.0, None, "[)", None, "Per-op overhead (us)."),
             (
                 "--per-op-step-us",
                 0.0,
@@ -493,72 +535,73 @@ def _add_mesh_and_tuning_args(parser: argparse.ArgumentParser) -> None:
             ("--step-coverage", 0.0, 1.0, "(]", None, "Step coverage in (0, 1]."),
         ),
     )
-    parser.add_argument(
-        "--host-head-us",
-        type=_parse_host_head_arg,
-        default=(0.0, 0.0, False),
-        help="Per-step host dispatch head per_op=<us>,fused=<us>.",
-    )
-    parser.add_argument(
-        "--dispatch-regime",
-        choices=get_args(DispatchRegime),
-        default="auto",
-        help="Dispatch regime.",
-    )
-    parser.add_argument(
-        "--objective",
-        choices=get_args(ObjectiveMode),
-        default="step",
-        help="Optimization objective.",
-    )
 
 
 def _add_output_args(parser: argparse.ArgumentParser) -> None:
     """Register measurement inputs, sweep flags, and plain-text/JSON outputs."""
-    parser.add_argument("--measurements", type=str, help="Measurements JSON/alias.")
-    parser.add_argument("--regime-sweep", action="store_true", help="Regime matrix.")
-    parser.add_argument(
-        "--search-layer-groups", action="store_true", help="Layer-group search."
-    )
-    parser.add_argument(
-        "--html",
-        type=str,
-        default=None,
-        help="Write self-contained zero-JS HTML audit report to disk.",
-    )
-    parser.add_argument(
-        "--workbench-html",
-        type=str,
-        default=None,
-        help="Write a static-snapshot Fusion Workbench HTML file to disk.",
-    )
+    for flag, help_text in (
+        ("--measurements", "Measurements JSON/alias."),
+        ("--html", "Write self-contained zero-JS HTML audit report to disk."),
+        (
+            "--workbench-html",
+            "Write a static-snapshot Fusion Workbench HTML file to disk.",
+        ),
+        (
+            "--bucket-schedule",
+            "Write advisory advisor.bucket_schedule.v1 JSON schedule "
+            "(or '-' for stdout).",
+        ),
+    ):
+        parser.add_argument(flag, type=str, default=None, help=help_text)
+    for flag, help_text in (
+        ("--regime-sweep", "Regime matrix."),
+        ("--search-layer-groups", "Layer-group search."),
+        ("--explain", "Metric provenance."),
+        ("--unresolved", "Assumed inputs."),
+    ):
+        parser.add_argument(flag, action="store_true", help=help_text)
     parser.add_argument("--json", nargs="?", const="-", help="JSON stdout or file.")
-    parser.add_argument("--explain", action="store_true", help="Metric provenance.")
-    parser.add_argument("--unresolved", action="store_true", help="Assumed inputs.")
     parser.add_argument(
         "--no-deployment-preset",
         action="store_false",
         dest="deployment_preset",
         help="Ignore presets.",
     )
-    parser.add_argument(
-        "--bucket-schedule",
-        type=str,
-        default=None,
-        help=(
-            "Write advisory advisor.bucket_schedule.v1 JSON schedule to this path "
-            "(or '-' for stdout)."
-        ),
-    )
 
 
-def build_parser() -> argparse.ArgumentParser:
+class _FlagRecordingParser(argparse.ArgumentParser):
+    """ArgumentParser recording long `--*` flag arity buckets at registration time."""
+
+    def __init__(self, prog: str, description: str, epilog: str | None = None) -> None:
+        """Initialize parser and empty long-flag arity sets."""
+        self.no_value_flags: set[str] = set()
+        self.optional_value_flags: set[str] = set()
+        self.value_flags: set[str] = set()
+        super().__init__(prog=prog, description=description, epilog=epilog)
+
+    def _add_action[ActionT: argparse.Action](self, action: ActionT) -> ActionT:
+        """Register an argument action and classify its long `--*` flags."""
+        if action.dest != "help":
+            target = (
+                self.no_value_flags
+                if action.nargs == 0
+                else (
+                    self.optional_value_flags
+                    if action.nargs == "?"
+                    else self.value_flags
+                )
+            )
+            target.update(opt for opt in action.option_strings if opt.startswith("--"))
+        return super()._add_action(action)
+
+
+def build_parser() -> _FlagRecordingParser:
     """Construct the CLI argument parser for the fusion-scope advisor.
 
     Returns:
-        Configured `argparse.ArgumentParser` instance.
+        Configured `_FlagRecordingParser` instance.
     """
-    parser = argparse.ArgumentParser(
+    parser = _FlagRecordingParser(
         prog="python -m vllm_torchtpu.megakernel.advisor",
         description="Estimate megakernel fit and fusion gain across TPU scopes.",
         epilog=(
@@ -639,183 +682,185 @@ def _is_sweep_mode(args: argparse.Namespace) -> bool:
     )
 
 
-FLAG_EXEMPT_DEFAULTS: dict[str, tuple[object, ...]] = {
-    "--objective": ("step",),
-    "--hbm-utilization-cap": (HBM_UTILIZATION_CAP,),
-}
-CLI_NO_VALUE_FLAGS: frozenset[str] = frozenset(
+def build_calibrate_arg_parser() -> _FlagRecordingParser:
+    """Build the CLI argument parser for `advisor calibrate`."""
+    parser = _FlagRecordingParser(
+        prog="python -m vllm_torchtpu.megakernel.advisor calibrate",
+        description="Calibrate TPU megakernel advisor priors from XPlane/Perfetto.",
+    )
+    valid_scopes = ", ".join(sorted(VALID_SOURCE_SCOPES - {""}))
+    for flag, is_req, default, help_text in (
+        (
+            "--trace",
+            True,
+            None,
+            "Path to .xplane.pb, profile directory, or Perfetto .json/.json.gz",
+        ),
+        ("--out", True, None, "Destination path for advisor.measurements.v1 JSON"),
+        (
+            "--chip",
+            False,
+            DEFAULT_CHIP,
+            "Target TPU chip validated and recorded in source metadata "
+            f"(default: {DEFAULT_CHIP}).",
+        ),
+        (
+            "--model",
+            False,
+            None,
+            "Model preset, config path, or HuggingFace repo recorded in source "
+            "metadata and providing layer count for launch-gap normalization "
+            "(default: None).",
+        ),
+        (
+            "--scope",
+            False,
+            None,
+            f"Execution scope recorded in source metadata ({valid_scopes}; "
+            "default: None).",
+        ),
+    ):
+        if is_req:
+            parser.add_argument(flag, required=True, help=help_text)
+        else:
+            parser.add_argument(flag, type=str, default=default, help=help_text)
+    parser.add_argument(
+        "--phase",
+        choices=get_args(Phase),
+        default=DEFAULT_PHASE,
+        help=(
+            "Serving phase selecting steady-state steps to evaluate and recorded "
+            f"in source metadata (default: {DEFAULT_PHASE})."
+        ),
+    )
+    meta_suf = "recorded in source metadata (default: None)."
+    int_specs: tuple[tuple[str, Callable[[str], int], int | None, str], ...] = (
+        (
+            "--num-layers",
+            _MinIntArg("--num-layers", 1),
+            None,
+            "Per-rank decoder layers for conserved boundary normalization "
+            "(overrides --model / --pp when pp > 1).",
+        ),
+        (
+            "--pp",
+            _MinIntArg("--pp", 1),
+            1,
+            "Pipeline-parallel stage count (>= 1) recorded in source metadata "
+            "(sets source.step_unit='per_stage' whenever pp > 1, even when "
+            "--num-layers is set, and divides --model layer count when "
+            "--num-layers is omitted; default: 1).",
+        ),
+        ("--batch", int, None, f"Active sequence batch size (>= 1) {meta_suf}"),
+        (
+            "--tp",
+            int,
+            None,
+            "Power-of-two tensor-parallel degree recorded in source metadata and "
+            "used as fallback collective group size (default: None).",
+        ),
+        ("--ep", int, None, f"Expert-parallel degree (>= 1) {meta_suf}"),
+        ("--dp", int, None, f"Data-parallel degree (>= 1) {meta_suf}"),
+        (
+            "--dcp",
+            int,
+            None,
+            f"Power-of-two decode context-parallel degree {meta_suf}",
+        ),
+        (
+            "--pcp",
+            int,
+            None,
+            f"Power-of-two prefill context-parallel degree {meta_suf}",
+        ),
+    )
+    for flag, conv, default_val, help_text in int_specs:
+        parser.add_argument(flag, type=conv, default=default_val, help=help_text)
+    return parser
+
+
+def _parser_flag_sets(
+    parser: _FlagRecordingParser,
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Return `(no_value, optional_value, value)` `--*` flag sets from `parser`."""
+    return (
+        frozenset(parser.no_value_flags),
+        frozenset(parser.optional_value_flags),
+        frozenset(parser.value_flags),
+    )
+
+
+def _all_parser_flags(parser: _FlagRecordingParser) -> frozenset[str]:
+    """Return all long `--*` flag names accepted by `parser`."""
+    no_val, opt_val, val = _parser_flag_sets(parser)
+    return no_val | opt_val | val
+
+
+FLAG_EXEMPT_DEFAULTS: Mapping[str, tuple[object, ...]] = MappingProxyType(
     {
-        "--list-models",
-        "--no-vmem-alias",
-        "--vmem-fit-headroom",
-        "--regime-sweep",
-        "--search-layer-groups",
-        "--explain",
-        "--unresolved",
-        "--no-deployment-preset",
+        "--objective": ("step",),
+        "--hbm-utilization-cap": (HBM_UTILIZATION_CAP,),
     }
 )
-CLI_OPTIONAL_VALUE_FLAGS: frozenset[str] = frozenset({"--json"})
-CLI_VALUE_FLAGS: frozenset[str] = frozenset(
-    {
-        "--model",
-        "--config",
-        "--hf-repo",
-        "--chip",
-        "--act-dtype",
-        "--kv-dtype",
-        "--state-dtype",
-        "--phase",
-        "--batch",
-        "--decoding-seqs",
-        "--isl",
-        "--osl",
-        "--context",
-        "--spec-tokens",
-        "--chunk-size",
-        "--microbatches",
-        "--segment-layers",
-        "--output-tok-s",
-        "--mean-tpot-ms",
-        "--prefix-hit-rate",
-        "--tp",
-        "--ep",
-        "--dcp",
-        "--kv-split",
-        "--dp",
-        "--pp",
-        "--pcp",
-        "--max-rows-per-call",
-        "--dma-buffers",
-        "--layer-groups",
-        "--moe-mode",
-        "--vmem-budget-mib",
-        "--hbm-utilization-cap",
-        "--op-overhead-us",
-        "--per-op-step-us",
-        "--step-coverage",
-        "--host-head-us",
-        "--dispatch-regime",
-        "--objective",
-        "--measurements",
-        "--html",
-        "--workbench-html",
-        "--bucket-schedule",
-    }
+CLI_NO_VALUE_FLAGS, CLI_OPTIONAL_VALUE_FLAGS, CLI_VALUE_FLAGS = _parser_flag_sets(
+    build_parser()
 )
 CLI_KNOWN_FLAGS: frozenset[str] = (
     CLI_NO_VALUE_FLAGS | CLI_OPTIONAL_VALUE_FLAGS | CLI_VALUE_FLAGS
 )
-FLAG_APPLICABILITY_TABLE: dict[str, tuple[str, ...]] = {
-    "regime_sweep": (
-        "--search-layer-groups",
-        "--explain",
-        "--phase",
-        "--batch",
-        "--decoding-seqs",
-        "--output-tok-s",
-        "--mean-tpot-ms",
-        "--isl",
-        "--osl",
-        "--context",
-        "--prefix-hit-rate",
-        "--spec-tokens",
-        "--chunk-size",
-        "--microbatches",
-        "--segment-layers",
-        "--kv-split",
-        "--layer-groups",
-        "--moe-mode",
-        "--per-op-step-us",
-        "--step-coverage",
-    ),
-    "search_layer_groups": (
-        "--explain",
-        "--unresolved",
-        "--objective",
-        "--per-op-step-us",
-        "--step-coverage",
-        "--hbm-utilization-cap",
-        "--segment-layers",
-        "--microbatches",
-        "--spec-tokens",
-    ),
-    "single_decode": (
-        "--microbatches",
-        "--chunk-size",
-        "--prefix-hit-rate",
-        "--spec-tokens",
-    ),
-    "single_verify": ("--microbatches", "--chunk-size", "--prefix-hit-rate"),
-    "single_prefill": (
-        "--decoding-seqs",
-        "--output-tok-s",
-        "--mean-tpot-ms",
-        "--spec-tokens",
-        "--max-rows-per-call",
-    ),
-    "single_mixed": ("--microbatches",),
-    "list_models": (),
-    "calibrate": (
-        "--regime-sweep",
-        "--search-layer-groups",
-        "--html",
-        "--workbench-html",
-        "--bucket-schedule",
-        "--explain",
-        "--unresolved",
-        "--isl",
-        "--osl",
-        "--context",
-        "--prefix-hit-rate",
-        "--chunk-size",
-        "--microbatches",
-        "--segment-layers",
-        "--spec-tokens",
-        "--layer-groups",
-        "--kv-split",
-        "--dma-buffers",
-        "--moe-mode",
-        "--measurements",
-        "--op-overhead-us",
-        "--dispatch-regime",
-        "--host-head-us",
-        "--per-op-step-us",
-        "--step-coverage",
-        "--max-rows-per-call",
-        "--objective",
-        "--json",
-        "--list-models",
-        "--no-deployment-preset",
-        "--no-vmem-alias",
-        "--vmem-fit-headroom",
-        "--vmem-budget-mib",
-        "--hbm-utilization-cap",
-        "--act-dtype",
-        "--kv-dtype",
-        "--state-dtype",
-        "--config",
-        "--hf-repo",
-        "--decoding-seqs",
-        "--output-tok-s",
-        "--mean-tpot-ms",
-    ),
-}
-CALIBRATE_SUPPORTED_FLAGS: tuple[str, ...] = (
-    "--trace",
-    "--out",
-    "--chip",
-    "--model",
-    "--num-layers",
-    "--pp",
-    "--phase",
-    "--batch",
-    "--tp",
-    "--ep",
-    "--dp",
-    "--dcp",
-    "--pcp",
-    "--scope",
+FLAG_APPLICABILITY_TABLE: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "regime_sweep": (
+            "--search-layer-groups",
+            "--explain",
+            "--phase",
+            "--batch",
+            "--decoding-seqs",
+            "--output-tok-s",
+            "--mean-tpot-ms",
+            "--isl",
+            "--osl",
+            "--context",
+            "--prefix-hit-rate",
+            "--spec-tokens",
+            "--chunk-size",
+            "--microbatches",
+            "--segment-layers",
+            "--kv-split",
+            "--layer-groups",
+            "--moe-mode",
+            "--per-op-step-us",
+            "--step-coverage",
+        ),
+        "search_layer_groups": (
+            "--explain",
+            "--unresolved",
+            "--objective",
+            "--per-op-step-us",
+            "--step-coverage",
+            "--hbm-utilization-cap",
+            "--segment-layers",
+        ),
+        "single_decode": (
+            "--microbatches",
+            "--chunk-size",
+            "--prefix-hit-rate",
+            "--spec-tokens",
+        ),
+        "single_verify": ("--microbatches", "--chunk-size", "--prefix-hit-rate"),
+        "single_prefill": (
+            "--decoding-seqs",
+            "--output-tok-s",
+            "--mean-tpot-ms",
+            "--spec-tokens",
+            "--max-rows-per-call",
+        ),
+        "single_mixed": ("--microbatches", "--max-rows-per-call"),
+        "list_models": (),
+        "calibrate": tuple(
+            sorted(CLI_KNOWN_FLAGS - _all_parser_flags(build_calibrate_arg_parser()))
+        ),
+    }
 )
 
 
@@ -892,6 +937,59 @@ def _disallowed_flags_for_mode(
     return bad
 
 
+def _validate_single_mode_flags(
+    args: argparse.Namespace,
+    explicit_flags: frozenset[str] | None,
+    parsed_flags: Mapping[str, object],
+) -> None:
+    """Validate single-run and `--search-layer-groups` flag constraints."""
+    if args.search_layer_groups and (
+        bad := _disallowed_flags_for_mode(
+            "search_layer_groups", parsed_flags, explicit_flags
+        )
+    ):
+        msg = f"--search-layer-groups cannot be combined with {', '.join(bad)}"
+        raise errors.MegakernelConfigError(msg)
+    phase = args.phase or DEFAULT_PHASE
+    if bad := _disallowed_flags_for_mode(
+        f"single_{phase}", parsed_flags, explicit_flags
+    ):
+        msg = f"{', '.join(bad)} is not valid with --phase {phase}"
+        raise errors.MegakernelConfigError(msg)
+    if phase == "prefill" and args.dcp is not None and args.dcp > 1:
+        msg = "--dcp > 1 is not valid with --phase prefill"
+        raise errors.MegakernelConfigError(msg)
+    if phase in ("decode", "verify") and args.pcp is not None and args.pcp > 1:
+        msg = f"--pcp > 1 is not valid with --phase {phase}"
+        raise errors.MegakernelConfigError(msg)
+    if (
+        phase != "prefill"
+        and args.dcp is not None
+        and args.dcp > 1
+        and args.kv_split is not None
+        and args.kv_split > 1
+        and args.kv_split != args.dcp
+    ):
+        msg = f"kv_split ({args.kv_split}) must match dcp ({args.dcp}) when both > 1"
+        raise errors.MegakernelConfigError(msg)
+    if (
+        args.segment_layers is not None or "--segment-layers" in (explicit_flags or ())
+    ) and args.layer_groups is not None:
+        msg = "--segment-layers cannot be combined with --layer-groups"
+        raise errors.MegakernelConfigError(msg)
+    eff_isl = DEFAULT_PREFILL_ISL if args.isl is None else args.isl
+    if args.context is not None and 0 < args.context < eff_isl:
+        msg = f"--context ({args.context}) must be >= --isl ({eff_isl}) when nonzero"
+        raise errors.MegakernelConfigError(msg)
+    if (
+        phase == "prefill"
+        and (args.chunk_size or 0) > 0
+        and args.microbatches is not None
+    ):
+        msg = "--microbatches cannot be combined with positive --chunk-size"
+        raise errors.MegakernelConfigError(msg)
+
+
 def _validate_cli_combinations(
     args: argparse.Namespace,
     explicit_flags: frozenset[str] | None = None,
@@ -913,44 +1011,19 @@ def _validate_cli_combinations(
         if bad := _disallowed_flags_for_mode(
             "regime_sweep", parsed_flags, explicit_flags
         ):
-            if args.regime_sweep:
-                mode_flag = "--regime-sweep"
-            elif args.bucket_schedule is not None:
-                mode_flag = "--bucket-schedule"
-            else:
-                mode_flag = "--workbench-html"
+            mode_flag = (
+                "--regime-sweep"
+                if args.regime_sweep
+                else (
+                    "--bucket-schedule"
+                    if args.bucket_schedule is not None
+                    else "--workbench-html"
+                )
+            )
             msg = f"{mode_flag} cannot be combined with {', '.join(bad)}"
             raise errors.MegakernelConfigError(msg)
         return
-    if args.search_layer_groups and (
-        bad := _disallowed_flags_for_mode(
-            "search_layer_groups", parsed_flags, explicit_flags
-        )
-    ):
-        msg = f"--search-layer-groups cannot be combined with {', '.join(bad)}"
-        raise errors.MegakernelConfigError(msg)
-    phase = args.phase or DEFAULT_PHASE
-    if bad := _disallowed_flags_for_mode(
-        f"single_{phase}", parsed_flags, explicit_flags
-    ):
-        msg = f"{', '.join(bad)} is not valid with --phase {phase}"
-        raise errors.MegakernelConfigError(msg)
-    if (
-        args.segment_layers is not None or "--segment-layers" in (explicit_flags or ())
-    ) and args.layer_groups is not None:
-        msg = "--segment-layers cannot be combined with --layer-groups"
-        raise errors.MegakernelConfigError(msg)
-    eff_isl = DEFAULT_PREFILL_ISL if args.isl is None else args.isl
-    if args.context is not None and 0 < args.context < eff_isl:
-        msg = f"--context ({args.context}) must be >= --isl ({eff_isl}) when nonzero"
-        raise errors.MegakernelConfigError(msg)
-    if (
-        phase == "prefill"
-        and (args.chunk_size or 0) > 0
-        and args.microbatches is not None
-    ):
-        msg = "--microbatches cannot be combined with positive --chunk-size"
-        raise errors.MegakernelConfigError(msg)
+    _validate_single_mode_flags(args, explicit_flags, parsed_flags)
 
 
 def _validate_unique_output_paths(args: argparse.Namespace) -> None:
@@ -1033,7 +1106,9 @@ def _resolve_cli_batch(args: argparse.Namespace) -> tuple[int, bool]:
     if args.output_tok_s is not None and args.mean_tpot_ms is not None:
         return derive_decoding_sequences(args.output_tok_s, args.mean_tpot_ms)[1], True
     phase = args.phase or DEFAULT_PHASE
-    return (1 if phase == "prefill" else RECOMMEND_DEFAULT_BATCH), False
+    default_batch = 1 if phase == "prefill" else RECOMMEND_DEFAULT_BATCH
+    dp = 1 if args.dp is None else args.dp
+    return align_batch_to_dp(default_batch, dp), False
 
 
 def _build_base_workload(args: argparse.Namespace) -> WorkloadSpec:
@@ -1054,6 +1129,11 @@ def _build_base_workload(args: argparse.Namespace) -> WorkloadSpec:
         hbm_utilization_cap=args.hbm_utilization_cap,
         dispatch_regime=args.dispatch_regime,
         objective=args.objective,
+        kv_page_size=(
+            TURBOQUANT_DEFAULT_PAGE_SIZE
+            if args.kv_page_size is None
+            else args.kv_page_size
+        ),
     )
 
 
@@ -1135,14 +1215,25 @@ def _resolve_cli_model_and_chip(
         kv_dtype=args.kv_dtype,
         state_dtype=args.state_dtype,
     )
-    if (
-        args.config is not None
-        and (preset := match_preset_by_geometry(profile)) is not None
-    ):
-        sys.stderr.write(
-            f"Config matched validated preset {preset}: "
-            "its 6-axis reference topologies apply.\n"
+    if args.kv_page_size is not None:
+        if canonical_kv_dtype(profile.kv_dtype) != "turboquant_4bit_nc":
+            msg = (
+                "--kv-page-size requires a turboquant_4bit_nc KV dtype, "
+                f"got kv_dtype={profile.kv_dtype!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+        if args.kv_page_size not in TURBOQUANT_SUPPORTED_PAGE_SIZES:
+            msg = (
+                "--kv-page-size must be in "
+                f"{TURBOQUANT_SUPPORTED_PAGE_SIZES}, got {args.kv_page_size}"
+            )
+            raise errors.MegakernelConfigError(msg)
+    if args.state_dtype is not None and profile.num_linear_layers == 0:
+        msg = (
+            "--state-dtype requires a model with linear attention layers, "
+            f"but {profile.name} has num_linear_layers=0"
         )
+        raise errors.MegakernelConfigError(msg)
     return profile, resolve_chip_spec(args.chip)
 
 
@@ -1189,9 +1280,23 @@ def _run_sweep_command(
         measurements=measurements_path,
     )
     sweep = advise_regimes(profile, chip_spec, options=sweep_options)
-    invalid = any(
-        entry.verdict.startswith("invalid_config(") for entry in sweep.regimes
+    explicit_mesh = (
+        any(v is not None for v in (args.tp, args.ep, args.dcp))
+        or args.dp != 1
+        or args.pp != 1
+        or args.pcp != 1
     )
+    if (
+        args.config is not None
+        and sweep_options.deployment_preset
+        and not explicit_mesh
+        and (preset := match_preset_by_geometry(profile)) is not None
+    ):
+        sys.stderr.write(
+            f"Config matched validated preset {preset}: "
+            "its 6-axis reference topologies apply.\n"
+        )
+    invalid = any(is_invalid_config_verdict(entry.verdict) for entry in sweep.regimes)
     exit_code = INVALID_CONFIG_EXIT_CODE if invalid else 0
     if args.html is not None:
         write_advisor_html(sweep, args.html)
@@ -1201,6 +1306,7 @@ def _run_sweep_command(
                 measurements_path,
                 chip_name=chip_spec.name,
                 model_name=profile.name,
+                model_canonicalizer=models.canonicalize_model_name,
             )
             if measurements_path is not None
             else None
@@ -1243,7 +1349,7 @@ def _format_single_layout_source(
         if workload.phase in ("decode", "verify")
         else ("prefill" if workload.phase == "prefill" else "")
     )
-    preset = DEPLOYMENT_PRESETS.get(profile.name) if role else None
+    preset = models.DEPLOYMENT_PRESETS.get(profile.name) if role else None
     if preset is None:
         return "auto-recommended"
     preset_layout = preset.decode if role == "decode" else preset.prefill
@@ -1294,6 +1400,8 @@ def _run_single_command(
             ep=ep_degree,
             phase=phase,
             base_workload=base_workload,
+            kv_page_size=args.kv_page_size,
+            measurements=measurements_path,
         )
         recommendation = recommend_parallelism(profile, chip_spec, options=search_opts)
         tp_degree, dcp_degree, ep_degree = (
@@ -1301,6 +1409,8 @@ def _run_single_command(
             recommendation.dcp,
             recommendation.ep,
         )
+        if phase != "prefill" and dcp_degree > 1:
+            base_workload = replace(base_workload, kv_split=dcp_degree)
     else:
         eff_pcp = effective_pcp(base_workload)
         eff_tp_degree = effective_tp(
@@ -1311,7 +1421,7 @@ def _run_single_command(
                 pcp=args.pcp,
             )
         )
-        ep_degree = _resolve_ep(profile, eff_tp_degree, args.dp, eff_pcp, ep_degree)
+        ep_degree = resolve_ep(profile, eff_tp_degree, args.dp, eff_pcp, ep_degree)
     workload = replace(
         base_workload,
         tp=tp_degree,
@@ -1322,7 +1432,7 @@ def _run_single_command(
         search_report = search_layer_groups(
             profile, workload, chip_spec, measurements=measurements_path
         )
-        invalid = bool(_mesh_divisibility_reasons(profile, workload, chip_spec))
+        invalid = bool(mesh_divisibility_reasons(profile, workload, chip_spec))
         exit_code = _finish_output(
             args,
             search_report.to_dict(),
@@ -1346,7 +1456,7 @@ def _run_single_command(
                 layout_source=layout_source,
             ),
             INVALID_CONFIG_EXIT_CODE
-            if report.verdict.startswith("invalid_config(")
+            if is_invalid_config_verdict(report.verdict)
             else 0,
         )
     if args.json is None and args.ep is None and profile.num_experts > 0:
@@ -1368,131 +1478,6 @@ def _dispatch(
     if _is_sweep_mode(args):
         return _run_sweep_command(args, profile, chip_spec, args.measurements)
     return _run_single_command(args, profile, chip_spec, args.measurements)
-
-
-def build_calibrate_arg_parser() -> argparse.ArgumentParser:
-    """Build the CLI argument parser for `advisor calibrate`."""
-    parser = argparse.ArgumentParser(
-        prog="python -m vllm_torchtpu.megakernel.advisor calibrate",
-        description="Calibrate TPU megakernel advisor priors from XPlane/Perfetto.",
-    )
-    parser.add_argument(
-        "--trace",
-        required=True,
-        help="Path to .xplane.pb, profile directory, or Perfetto .json/.json.gz",
-    )
-    parser.add_argument(
-        "--out",
-        required=True,
-        help="Destination path for advisor.measurements.v1 JSON",
-    )
-    parser.add_argument(
-        "--chip",
-        default=DEFAULT_CHIP,
-        help=(
-            "Target TPU chip validated and recorded in source metadata "
-            f"(default: {DEFAULT_CHIP})."
-        ),
-    )
-    parser.add_argument(
-        "--model",
-        default=None,
-        help=(
-            "Model preset, config path, or HuggingFace repo recorded in source "
-            "metadata and providing layer count for launch-gap normalization "
-            "(default: None)."
-        ),
-    )
-    parser.add_argument(
-        "--num-layers",
-        type=_MinIntArg("--num-layers", 1),
-        default=None,
-        help=(
-            "Per-rank decoder layers for conserved boundary normalization "
-            "(overrides --model / --pp when pp > 1)."
-        ),
-    )
-    parser.add_argument(
-        "--pp",
-        type=_MinIntArg("--pp", 1),
-        default=1,
-        help=(
-            "Pipeline-parallel stage count (>= 1) recorded in source metadata "
-            "(sets source.step_unit='per_stage' whenever pp > 1, even when "
-            "--num-layers is set, and divides --model layer count when "
-            "--num-layers is omitted; default: 1)."
-        ),
-    )
-    parser.add_argument(
-        "--phase",
-        choices=get_args(Phase),
-        default=DEFAULT_PHASE,
-        help=(
-            "Serving phase selecting steady-state steps to evaluate and recorded "
-            f"in source metadata (default: {DEFAULT_PHASE})."
-        ),
-    )
-    parser.add_argument(
-        "--batch",
-        type=int,
-        default=None,
-        help=(
-            "Active sequence batch size (>= 1) recorded in source metadata "
-            "(default: None)."
-        ),
-    )
-    parser.add_argument(
-        "--tp",
-        type=int,
-        default=None,
-        help=(
-            "Power-of-two tensor-parallel degree recorded in source metadata and "
-            "used as fallback collective group size (default: None)."
-        ),
-    )
-    parser.add_argument(
-        "--ep",
-        type=int,
-        default=None,
-        help=(
-            "Expert-parallel degree (>= 1) recorded in source metadata (default: None)."
-        ),
-    )
-    parser.add_argument(
-        "--dp",
-        type=int,
-        default=None,
-        help="Data-parallel degree (>= 1) recorded in source metadata (default: None).",
-    )
-    parser.add_argument(
-        "--dcp",
-        type=int,
-        default=None,
-        help=(
-            "Power-of-two decode context-parallel degree recorded in source metadata "
-            "(default: None)."
-        ),
-    )
-    parser.add_argument(
-        "--pcp",
-        type=int,
-        default=None,
-        help=(
-            "Power-of-two prefill context-parallel degree recorded in source metadata "
-            "(default: None)."
-        ),
-    )
-    valid_scopes = ", ".join(sorted(VALID_SOURCE_SCOPES - {""}))
-    parser.add_argument(
-        "--scope",
-        type=str,
-        default=None,
-        help=(
-            f"Execution scope recorded in source metadata ({valid_scopes}; "
-            "default: None)."
-        ),
-    )
-    return parser
 
 
 def _validate_calibrate_cli_values(
@@ -1541,68 +1526,56 @@ def build_serve_arg_parser() -> argparse.ArgumentParser:
         prog="python -m vllm_torchtpu.megakernel.advisor serve",
         description="Run the loopback Python-backed Fusion Workbench server.",
     )
-    src_group = parser.add_mutually_exclusive_group()
-    src_group.add_argument(
-        "--model",
-        type=str,
-        default=None,
-        help=(
-            "Model preset, HF repo, or local dir "
-            f"(default: {DEFAULT_SERVE_MODEL} when no source flag is set)."
+    _add_model_source_and_chip_args(
+        parser,
+        required=False,
+        helps=_SourceArgHelps(
+            model=(
+                "Model preset, HF repo, or local dir "
+                f"(default: {DEFAULT_SERVE_MODEL} when no source flag is set)."
+            ),
+            config=(
+                "Local HuggingFace config.json file or model directory (default: None)."
+            ),
+            hf_repo=(
+                "HuggingFace repository ID for model geometry resolution "
+                "(default: None)."
+            ),
+            chip=f"Target TPU chip name or alias (default: {DEFAULT_CHIP}).",
         ),
     )
-    src_group.add_argument(
-        "--config",
-        type=str,
-        default=None,
-        help="Local HuggingFace config.json file or model directory (default: None).",
-    )
-    src_group.add_argument(
-        "--hf-repo",
-        type=str,
-        default=None,
-        help="HuggingFace repository ID for model geometry resolution (default: None).",
-    )
-    parser.add_argument(
-        "--chip",
-        default=DEFAULT_CHIP,
-        help=f"Target TPU chip name or alias (default: {DEFAULT_CHIP}).",
-    )
-    parser.add_argument(
-        "--host",
-        default=None,
-        help=(
+    for flag, conv, help_text in (
+        (
+            "--host",
+            str,
             "Loopback bind address for the workbench server "
-            f"(default: {DEFAULT_SERVE_HOST})."
+            f"(default: {DEFAULT_SERVE_HOST}).",
         ),
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=None,
-        help=(
+        (
+            "--port",
+            int,
             f"TCP bind port in [0, {MAX_TCP_PORT}], or 0 for an ephemeral port "
-            f"(default: {DEFAULT_SERVE_PORT})."
+            f"(default: {DEFAULT_SERVE_PORT}).",
         ),
-    )
-    parser.add_argument(
-        "--measurements",
-        type=str,
-        default=None,
-        help=(
+        (
+            "--measurements",
+            str,
             "Path to an advisor.measurements.v1 JSON file or bundled/auto alias "
-            "(default: None)."
+            "(default: None).",
         ),
-    )
-    parser.add_argument(
-        "--pp",
-        type=_MinIntArg("--pp", 1),
-        default=None,
-        help=(
+        (
+            "--pp",
+            _MinIntArg("--pp", 1),
             "Pipeline-parallel stage count (>= 1) dividing --model layer count "
-            "during uploaded trace calibration (default: 1)."
+            "during uploaded trace calibration (default: 1).",
         ),
-    )
+        (
+            "--export-html",
+            str,
+            "Write static-snapshot workbench HTML and exit without serving.",
+        ),
+    ):
+        parser.add_argument(flag, type=conv, default=None, help=help_text)
     parser.add_argument(
         "--no-browser",
         action="store_true",
@@ -1610,12 +1583,6 @@ def build_serve_arg_parser() -> argparse.ArgumentParser:
             "Skip opening the workbench URL in a browser on startup "
             "(default: False, opens browser)."
         ),
-    )
-    parser.add_argument(
-        "--export-html",
-        type=str,
-        default=None,
-        help="Write static-snapshot workbench HTML and exit without serving.",
     )
     return parser
 
@@ -1641,6 +1608,7 @@ def _resolve_serve_targets(
             cleaned_measurements,
             chip_name=chip_specification.name,
             model_name=model_profile.name,
+            model_canonicalizer=models.canonicalize_model_name,
         )
         if cleaned_measurements is not None
         else None
@@ -1691,7 +1659,7 @@ def _run_serve_cli(argv: Sequence[str]) -> int:
         return (
             INVALID_CONFIG_EXIT_CODE
             if any(
-                entry.verdict.startswith("invalid_config(")
+                is_invalid_config_verdict(entry.verdict)
                 for entry in sweep_report.regimes
             )
             else 0

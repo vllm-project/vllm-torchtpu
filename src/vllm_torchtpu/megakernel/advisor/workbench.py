@@ -19,10 +19,12 @@ import json
 import re
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 from vllm_torchtpu.megakernel.core import errors
 
+from . import models
 from .assets import load_report_css, load_workbench_css, load_workbench_js
 from .constants import (
     BYTES_PER_MIB,
@@ -35,7 +37,7 @@ from .constants import (
     RECOMMEND_DEFAULT_BATCH,
     TP_CANDIDATE_DEGREES,
 )
-from .models import DEPLOYMENT_PRESETS
+from .models import canonicalize_model_name
 from .report import (
     HIDDEN_TABLE_FLAGS,
     MEGA_ONLY_FLAGS,
@@ -52,6 +54,7 @@ from .specs import (
     as_scalar_number,
     as_sequence,
     format_measurements_source,
+    is_invalid_config_verdict,
     measurements_for_workload,
     workload_spec_from_mapping,
 )
@@ -97,11 +100,13 @@ __all__ = [
 ]
 
 WorkbenchMode = Literal["live", "static"]
-CONFIDENCE_PROV_TAG: dict[str, str] = {
-    "validated_end_to_end": "MEASURED",
-    "bounded": "DERIVED",
-    "prior_only": "ASSUMED",
-}
+CONFIDENCE_PROV_TAG: Mapping[str, str] = MappingProxyType(
+    {
+        "validated_end_to_end": "MEASURED",
+        "bounded": "DERIVED",
+        "prior_only": "ASSUMED",
+    }
+)
 VMEM_SLIDER_STEP_MIB = 0.5
 MIN_MIXED_PHASE_TOKENS = 2
 PHASE_TOKEN_GRID: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
@@ -309,6 +314,7 @@ def evaluate_workbench_payload(
         require_source_dims=True,
         profile=profile,
         chip_name=chip_spec.name,
+        model_canonicalizer=canonicalize_model_name,
     )
     report = advise(
         profile, resolved_workload, chip_spec, measurements=scoped_measurements
@@ -347,7 +353,7 @@ def sweep_reference_workload(
         if verify_spec_tokens <= 0 and ref_spec.spec_tokens > 0:
             verify_spec_tokens = ref_spec.spec_tokens
         if verify_spec_tokens <= 0 and sweep.parallelism.source == "deployment preset":
-            preset = DEPLOYMENT_PRESETS.get(sweep.model)
+            preset = models.DEPLOYMENT_PRESETS.get(sweep.model)
             if preset is not None and preset.decode.spec_tokens > 0:
                 verify_spec_tokens = preset.decode.spec_tokens
         if verify_spec_tokens <= 0:
@@ -448,6 +454,7 @@ def build_phase_map_payload(
                 require_source_dims=True,
                 profile=profile,
                 chip_name=chip_spec.name,
+                model_canonicalizer=canonicalize_model_name,
             )
             report = advise(
                 profile,
@@ -730,7 +737,7 @@ def _initial_shell_fields(
     verdict_text = str(init_report.get("verdict") or "")
     pill_text = (
         "INVALID CONFIG"
-        if verdict_text.startswith("invalid_config(")
+        if is_invalid_config_verdict(verdict_text)
         else escape_html(rec_scope.upper())
     )
     scope_dicts = [
