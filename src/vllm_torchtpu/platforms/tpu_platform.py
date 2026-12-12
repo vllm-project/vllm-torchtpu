@@ -727,6 +727,11 @@ def _padded_pages_remedy(vllm_config: VllmConfig, backend: type) -> str:
         _subpage_packing_beats_seq_along_lane,
     )
 
+    if envs.VLLM_TPU_BLOCK_MAJOR_KV:
+        return (
+            "VLLM_TPU_BLOCK_MAJOR_KV=1 keeps them; its KV bundle allocates "
+            "HEAD_ALONG_SUBLANE pages whatever the layout."
+        )
     if backend is not PallasBatchedRPAAttentionBackend:
         # Suggest CUSTOM only where CUSTOM would switch.
         if PallasBatchedRPAAttentionBackend.seq_along_lane_reason(vllm_config):

@@ -1278,6 +1278,7 @@ class TestTpuPlatform:
 
         monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: "tpu7x-8")
         monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+        monkeypatch.delenv("VLLM_TPU_BLOCK_MAJOR_KV", raising=False)
         config = self._spec_layout_config(
             no_spec=no_spec, cache_dtype="fp8", kv_heads_per_rank=1
         )
@@ -1287,6 +1288,13 @@ class TestTpuPlatform:
         )
         monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
         assert PallasBatchedRPAAttentionBackend.seq_along_lane_reason(config) is None
+        # The padded-pages log names block-major KV, not an HND layout that
+        # the bundle would not allocate.
+        remedy = tpu_platform._padded_pages_remedy(
+            config, PallasBatchedRPAAttentionBackend
+        )
+        assert "VLLM_TPU_BLOCK_MAJOR_KV" in remedy
+        assert "HND" not in remedy
 
     def test_kv_offloading_size_blocks_subpage_packing(self, monkeypatch):
         """--kv-offloading-size has no kv_transfer_config yet when the
@@ -1488,8 +1496,9 @@ class TestTpuPlatform:
         ) == ["LBHNC", "BLHNC", "LBNHC", "BLNHC"]
 
     def test_move_seq_along_lane_first_adds_nothing(self):
-        # A backend whose own `supported_kv_cache_layouts()` already dropped
-        # LBHNC (e.g. a block-major-KV filter) must not get it back.
+        # A backend whose own `supported_kv_cache_layouts()` offers no LBHNC
+        # (FLASH_ATTN's offers LBNHC, or BLNHC under block-major KV) must not
+        # get it.
         assert tpu_platform._move_seq_along_lane_first(["LBNHC"]) == ["LBNHC"]
 
     @patch.dict("os.environ", {"TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL": "0"})
