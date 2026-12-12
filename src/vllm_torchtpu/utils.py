@@ -26,6 +26,7 @@ from vllm import utils
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.math_utils import align_to as align_to
 from vllm_torchtpu.math_utils import largest_divisor as largest_divisor
 
 GBYTES = 1024 * 1024 * 1024
@@ -34,10 +35,6 @@ TPU_SECOND_LAST_MINOR = 8
 
 _megacore = False
 logger = init_logger(__name__)
-
-
-def align_to(unpadded_dim, pad_multiple):
-    return (unpadded_dim + pad_multiple - 1) // pad_multiple * pad_multiple
 
 
 def enable_megacore() -> None:
