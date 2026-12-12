@@ -102,34 +102,31 @@ def _rank_view_after_update(tp_rank, **kwargs):
     return _mask(runner, 512), state.get_local_valid_tokens().item(), local.tolist()
 
 
+@pytest.mark.parametrize("rows_sliced", [False, True], ids=["replicated", "sliced"])
 @pytest.mark.parametrize("tp_rank,rank_valid", [(0, 128), (1, 128), (2, 44), (3, 0)])
-def test_a_sliced_step_masks_this_ranks_slice(tp_rank, rank_valid):
-    """A sliced step's request writes the whole step's mask and count, from
-    which each TP rank's layer reads its own 128 rows: ranks 0 and 1 see no
-    padding, rank 2 its last 84 rows (384 - 300) and rank 3 all 128."""
-    whole, count, local = _rank_view_after_update(tp_rank, rows_sliced=True)
-    assert whole == [i >= 300 for i in range(512)]
-    assert count == 300
-    assert local == [i >= rank_valid for i in range(128)]
-
-
-@pytest.mark.parametrize("tp_rank,rank_valid", [(0, 128), (1, 128), (2, 44), (3, 0)])
-def test_each_tp_rank_reads_its_rows_of_the_whole_step_mask(tp_rank, rank_valid):
-    """The same step without the sliced request: the same mask, count and
-    rank views."""
-    whole, count, local = _rank_view_after_update(tp_rank)
-    assert whole == [i >= 300 for i in range(512)]
-    assert count == 300
-    assert local == [i >= rank_valid for i in range(128)]
-
-
-@pytest.mark.parametrize("rows,valid,tp_rank", [(512, 300, 2), (16, 5, 3)])
-def test_the_full_mask_is_written_unless_the_rows_are_sliced(
-    monkeypatch, rows, valid, tp_rank
+def test_each_tp_rank_reads_its_rows_of_the_whole_step_mask(
+    tp_rank, rank_valid, rows_sliced
 ):
+    """The runner writes the whole step's mask and count whether or not the
+    caller says the rows are sliced, and each TP rank's layer reads its own
+    128 rows from them: ranks 0 and 1 see no padding, rank 2 its last 84 rows
+    (384 - 300) and rank 3 all 128."""
+    whole, count, local = _rank_view_after_update(tp_rank, rows_sliced=rows_sliced)
+    assert whole == [i >= 300 for i in range(512)]
+    assert count == 300
+    assert local == [i >= rank_valid for i in range(128)]
+
+
+def _no_tp_rank():
+    raise AssertionError("the padding write asked for the TP rank")
+
+
+@pytest.mark.parametrize("rows,valid", [(512, 300), (16, 5)])
+def test_every_rank_gets_the_full_mask(monkeypatch, rows, valid):
     """By default a step gets the full mask on every rank: a path that reads
-    every row must not see other ranks' real rows as padding."""
-    monkeypatch.setattr(tpu_runner, "get_tensor_model_parallel_rank", lambda: tp_rank)
+    every row must not see other ranks' real rows as padding. The write does
+    not depend on the rank that makes it, so it never asks for it."""
+    monkeypatch.setattr(tpu_runner, "get_tensor_model_parallel_rank", _no_tp_rank)
     runner = _padding_runner(tp=4)
     TPUModelRunner._token_padding_update(runner, rows, num_valid_tokens=valid)
     assert _mask(runner, rows) == [i >= valid for i in range(rows)]
