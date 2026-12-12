@@ -463,8 +463,6 @@ class TestTpuCompilerCache:
             assert placed("") == placed("/tmp/placement.json")
 
     def test_runtime_hash_covers_custom_op_boundaries(self):
-        from vllm_torchtpu.compilation import tpu_compiler
-
         source_root, hashed = _runtime_hashed_files()
         custom_op_boundaries = {
             path.relative_to(source_root).as_posix()
