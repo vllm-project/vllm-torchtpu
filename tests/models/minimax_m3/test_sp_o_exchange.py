@@ -1,0 +1,103 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS: (8 host devices, interpret)
+`exchange_o_proj` gives the SP o_proj of the scales' all-to-all + rows'
+all-to-all + `_o_proj_e4m3_rotated` math, for row blocks of one and of
+several row tiles, in the default and another block order, with all sends in
+flight and with a window of 2. Only the f32 accumulation order differs, so
+the outputs agree to a few bf16 roundings."""
+
+import os
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+_E2E = textwrap.dedent(
+    """
+    import os, sys
+    os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    os.environ["JAX_PLATFORMS"] = "cpu"
+    import numpy as np, jax, jax.numpy as jnp
+    from jax.sharding import PartitionSpec as P, NamedSharding
+    from vllm_torchtpu.models.minimax_m3.kernels import sp_o_exchange as X
+    rows, order, window = int(sys.argv[1]), eval(sys.argv[2]), eval(sys.argv[3])
+    E, K, N = 8, 256, 2048
+    mesh = jax.make_mesh((E,), ("x",), devices=jax.devices()[:E])
+    put = lambda a: jax.device_put(jnp.asarray(a), NamedSharding(mesh, P("x")))
+    rng = np.random.default_rng(0)
+    # Rows with scales spread over a few powers of two, as attention outputs.
+    a = rng.standard_normal((E * E * rows, K)) * np.exp(rng.standard_normal((E * E * rows, 1)))
+    attn = put(jnp.asarray(a, jnp.bfloat16))
+    w = np.asarray(jnp.asarray(rng.standard_normal((E, K, N)) * 50, jnp.float8_e4m3fn))
+    # Rank m holds every rank's block, block j rank (m + j) % E's (the
+    # replicated weight `sp_o_proj.prepare` leaves).
+    wrot = put(np.stack([w[[(m + j) % E for j in range(E)]] for m in range(E)]).reshape(-1, K, N))
+    s = put(jnp.asarray(np.tile(rng.uniform(0.5, 2, N), E), jnp.float32))
+    ranks = put(np.arange(E, dtype=np.int32))
+
+    def quant(x):
+        amax = jnp.max(jnp.abs(x.astype(jnp.float32)), axis=-1, keepdims=True)
+        scale = jnp.exp2(jnp.ceil(jnp.log2(jnp.maximum(amax, 1e-30) / 448.0)))
+        return (x.astype(jnp.float32) / scale).astype(jnp.float8_e4m3fn), scale
+
+    def reference(rank, x, w, s):
+        q, r = quant(x)
+        q = jax.lax.all_to_all(q.reshape(E, rows, K), "x", 0, 0)
+        r = jax.lax.all_to_all(r.reshape(E, rows, 1), "x", 0, 0)
+        rot = (jnp.arange(E, dtype=jnp.int32) + rank[0]) % E
+        q, r = q[rot], r[rot]
+        top = jnp.max(r, axis=0)
+        q = (q.astype(jnp.float32) * (r / top)).astype(jnp.float8_e4m3fn)
+        acc = jax.lax.dot_general(
+            q, w, (((0, 2), (0, 1)), ((), ())), preferred_element_type=jnp.float32)
+        return (acc * top * s[None, :]).astype(jnp.bfloat16)
+
+    def exchanged(rank, x, w, s):
+        q, r = quant(x)
+        r = jax.lax.all_to_all(r.reshape(E, rows, 1), "x", 0, 0)
+        return X.exchange_o_proj(q.reshape(E, rows, K), r, rank[0], w, s, axis="x",
+                                 order=order, window=window, interpret=True)
+
+    def sm(f):
+        return jax.jit(jax.shard_map(f, mesh=mesh, in_specs=(P("x"),) * 4,
+                                     out_specs=P("x"), check_vma=False))
+
+    want = np.asarray(sm(reference)(ranks, attn, wrot, s), np.float64)
+    got = np.asarray(sm(exchanged)(ranks, attn, wrot, s), np.float64)
+    err = np.abs(got - want).max() / np.abs(want).max()
+    assert np.abs(want).max() > 0 and err < 2 ** -8, err
+    print("OK", err)
+    """
+)
+
+
+@pytest.mark.parametrize(
+    "rows,order,window",
+    [
+        (128, "None", "None"),
+        (384, "None", "2"),
+        (256, "(0, 1, 2, 3, 4, 5, 6, 7)", "None"),
+    ],
+)
+def test_exchange_o_proj_matches_all_to_all(rows, order, window):
+    r = subprocess.run(
+        [sys.executable, "-c", _E2E, str(rows), order, window],
+        capture_output=True,
+        text=True,
+        env=dict(os.environ),
+        timeout=1800,
+    )
+    assert r.returncode == 0 and "OK" in r.stdout, r.stdout[-2000:] + r.stderr[-4000:]

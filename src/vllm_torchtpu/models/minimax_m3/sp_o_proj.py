@@ -27,6 +27,8 @@ bits, so decode outputs change slightly as well.
 import jax
 import jax.numpy as jnp
 import torch
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec as P
 from torch import nn
 from torch.distributed import _functional_collectives as funcol
 from torch_tpu._internal import pallas
@@ -37,7 +39,11 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4, sp_quant_rows
+from vllm_torchtpu.models.minimax_m3.kernels import (
+    msa_fp4,
+    sp_o_exchange,
+    sp_quant_rows,
+)
 
 logger = init_logger(__name__)
 
@@ -327,6 +333,89 @@ _o_proj_e4m3_rotated_op.register_fake(
 )
 
 
+# TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS: the torch op of
+# `sp_o_exchange.exchange_o_proj` over the armed TP all-reduce's mesh
+# (`arm_exchange`, outside a traced forward), or None.
+_EXCHANGE_OP = None
+
+
+def arm_exchange() -> bool:
+    """Build the exchange op (TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS) over
+    the Pallas TP all-reduce's mesh, after `pallas_all_reduce.arm`; returns
+    whether it did. Its kernel addresses peers by mesh index = TP rank, so it
+    needs the rank-ordered mesh `applies` already requires."""
+    global _EXCHANGE_OP
+    if not (
+        envs.TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS
+        and mode() == "replicate"
+        and envs.TPU_MINIMAX_M3_SP_A2A_E4M3
+    ):
+        return False
+    armed = pallas_all_reduce.armed_for(get_tp_group().ranks)
+    if armed is None or not armed.rank_ordered:
+        logger.info(
+            "TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS not armed: the Pallas TP "
+            "all-reduce is not armed on a rank-ordered mesh"
+        )
+        return False
+    mesh = armed.mesh
+    axis = mesh.axis_names[0]
+    tp = int(mesh.size)
+
+    def body(attn, rank, w, s):
+        rows = attn.shape[0] // tp
+        q, r = _quantize_rows_pow2(attn)
+        r = jax.lax.all_to_all(r.reshape(tp, rows, 1), axis, 0, 0)
+        q = q.reshape(tp, rows, attn.shape[1])
+        return sp_o_exchange.exchange_o_proj(q, r, rank, w, s, axis=axis)
+
+    specs = (P(axis),) * 4
+    sharded = jax.shard_map(
+        body, mesh=mesh, in_specs=specs, out_specs=P(axis), check_vma=False
+    )
+
+    # torch_tpu reads a jax_op's operand types from its annotations.
+    A = jax.Array
+
+    def fn(attn: A, rank: A, w: A, s: A) -> A:
+        args = (attn, rank, w, s)
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, sp)) for a, sp in zip(args, specs))
+        )
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        "pallas::minimax_m3_sp_o_exchange",
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=P(axis),
+    )
+    op.register_fake(
+        lambda attn, rank, w, s: attn.new_empty(
+            (attn.shape[0] // tp, w.shape[-1]), dtype=torch.bfloat16
+        )
+    )
+    _EXCHANGE_OP = op
+    logger.info(
+        "TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS=%d: SP o_proj runs over the "
+        "row exchange kernel",
+        envs.TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS,
+    )
+    return True
+
+
+def _exchange_takes(rows: int, w: torch.Tensor, tp: int) -> bool:
+    """Whether an e4m3 step of ``rows`` tokens with the replicated weight
+    ``w`` ([TP, K/TP, N]) runs the exchange kernel."""
+    return (
+        _EXCHANGE_OP is not None
+        and rows >= envs.TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS
+        and rows % tp == 0
+        and sp_o_exchange.supported(rows // tp, w.shape[1], w.shape[2], tp)
+    )
+
+
 def sp_o_proj(o_proj: nn.Module, attn: torch.Tensor, pieces: int = 1) -> torch.Tensor:
     """o_proj(attn) summed over TP, for this rank's row shard: ``attn`` is
     this rank's heads for all T rows, bf16 [T, K/TP]; returns [T/TP, N].
@@ -341,6 +430,8 @@ def sp_o_proj(o_proj: nn.Module, attn: torch.Tensor, pieces: int = 1) -> torch.T
     # A replicated weight starts at this rank's block: rotate the heads alike.
     order = _rotate_blocks if _replicated(o_proj, tp) else (lambda x: x)
     if envs.TPU_MINIMAX_M3_SP_A2A_E4M3:
+        if pieces == 1 and _replicated(o_proj, tp) and _exchange_takes(rows, w, tp):
+            return _EXCHANGE_OP(attn, _rank(), w, o_proj.weight_scale)
         q, r = _quantize_op(attn)
         if pieces == 1:
             q = all_to_all_rows(q).view(tp, rows // tp, k)

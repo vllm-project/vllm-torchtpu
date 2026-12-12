@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_A2A_OPROJ: str = "off"
     TPU_MINIMAX_M3_SP_A2A_E4M3: bool = False
     TPU_MINIMAX_M3_SP_QUANT_PALLAS: str = "off"
+    TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_SP_QRS: bool = False
     TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS: int = 2048
     TPU_MINIMAX_M3_SP_QRS_PARTS: int = 2
@@ -1252,6 +1253,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # where XLA's log2(amax / 448) is off at amax = 448 * 2^k).
     "TPU_MINIMAX_M3_SP_QUANT_PALLAS": env_with_choices(
         "TPU_MINIMAX_M3_SP_QUANT_PALLAS", "off", ["off", "2k", "2ki", "jnp", "exact"]
+    ),
+    # With TPU_MINIMAX_M3_SP_A2A_OPROJ=replicate and _A2A_E4M3: SP steps of at
+    # least this many tokens send the e4m3 rows and run o_proj in one kernel
+    # (kernels/sp_o_exchange.py): each head block lands in the peer's VMEM by
+    # remote DMA and is multiplied while the rest cross, instead of an
+    # all-to-all followed by o_proj. 0: off. Accumulates the 8 head blocks in
+    # another order (tolerance-level change to o_proj's output).
+    "TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS", 4096
     ),
     # Sequence-parallel row reduce-scatters (TPU_MINIMAX_M3_SP_MODE) of at
     # least TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS rows run qar_reduce_scatter (int8
