@@ -849,6 +849,7 @@ def test_dense_bundle_forward_uses_backend_kernel_and_remaps_block_tables(
         block_tables=torch.tensor([1, 3], dtype=torch.int32),
         query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
         request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
+        use_pcp_streaming=False,
     )
     q = torch.ones((4, 4, 128), dtype=torch.bfloat16)
     k = torch.ones((4, 1, 128), dtype=torch.bfloat16)
@@ -927,6 +928,7 @@ def test_dense_bundle_forward_fails_closed_without_context_bundle(monkeypatch):
         block_tables=torch.tensor([0], dtype=torch.int32),
         query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
         request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
+        use_pcp_streaming=False,
     )
     q = torch.ones((4, 4, 128), dtype=torch.bfloat16)
     k = torch.ones((4, 1, 128), dtype=torch.bfloat16)
@@ -1029,6 +1031,7 @@ def test_dense_bundle_rejects_attention_sinks_and_kv_sharing(monkeypatch, featur
         block_tables=torch.tensor([0], dtype=torch.int32),
         query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
         request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
+        use_pcp_streaming=False,
     )
     q = torch.ones((4, 4, 128), dtype=torch.bfloat16)
     k = (
