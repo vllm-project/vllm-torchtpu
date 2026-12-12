@@ -618,9 +618,21 @@ def _anchor_operands(inner: Any, plan: Plan) -> list[torch.Tensor]:
             out.append(t)
 
 
-    # buffers moved into a norm_hoist stack are no longer read (the stack is, below)
-    stacked = {id(m._buffers[n]) for s in plan.sites for m in s.layer.modules()
-               for n in m.__dict__.get(norm_hoist._ROW, {}) if m._buffers.get(n) is not None}
+    # buffers moved into a norm_hoist stack are no longer read: their stack is, below. Every such stack, not only
+    # plan.norm_keys' (the stacks the MKB op reads; mode attn: just the q/k tables): the served norms around an attn
+    # MKB call read the norm-weight stack, and left to its first read it lands after begin_step's prologue reads
+    # (the step metadata) in the MKB trace but before them in the served trace (layer 0's input norm), so the
+    # subgraph input lists differ and shape_variants refuses the bucket hand-over (NORM_STACK + c32split:
+    # "inputs differ at input 1562 of 1567: int32 (32,) vs float32 (121, 6144)").
+    stacked, stack_keys = set(), set(plan.norm_keys.values())
+    norm = getattr(inner, "norm", None)
+    mods = [m for s in plan.sites for m in s.layer.modules()]
+    mods += list(norm.modules()) if isinstance(norm, torch.nn.Module) else []
+    for m in mods:
+        for n, (key, _) in m.__dict__.get(norm_hoist._ROW, {}).items():
+            stack_keys.add(key)
+            if m._buffers.get(n) is not None:
+                stacked.add(id(m._buffers[n]))
     for s in plan.sites:
         ly, attn = s.layer, s.layer.self_attn
         for _, t in ly.named_parameters():
@@ -633,7 +645,7 @@ def _anchor_operands(inner: Any, plan: Plan) -> list[torch.Tensor]:
         add(attn.scale_cache.kv_cache)
     for g in sorted(mkb_layout._STACKS):
         add(mkb_layout._STACKS[g])
-    for k in sorted(set(plan.norm_keys.values())):
+    for k in sorted(stack_keys):
         add(norm_hoist._STACKS[k])
     # step buffers the served Kernel A / MoE path reads and the MKB path may not (or reads elsewhere)
     from vllm.distributed import get_tp_group
