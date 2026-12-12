@@ -193,6 +193,82 @@ def mkb_ep_block(t, cfg, *, overlap=None, slots=None, name="mkb_ep_block"):
                          meta=dict(layers=1, ar=ar)))
 
 
+# ---- EP block + the next layer's front (residual add + RMSNorm + qkv), c32 (M1(b) of C32_FULL_SCOPE.md) -------
+# Kernel A's qkvn epilogue refuses the hier / RH all-reduce: the multi-layer chain either runs flat + qkvn or the
+# served AR form + the front outside the kernel. Arms: served_ep_c32_front (served block + served front),
+# mkb_ep_c32_flat_qkvn, mkb_ep_c32_form_front (served AR form per T + XLA front). Overlap / slots: MKB_EP_OVERLAP /
+# MKB_C32B_SLOTS (SLOTS), as mkb_ep_block.
+
+NQ32 = (8 + 4) * 128  # per-rank qkv width (HQ 8 + 4 index / kv heads, D 128), as cases.served_layer
+
+
+def front_xla(out, res, nw2, wq, sq, eps=1e-6):
+    """The served next-layer front outside the kernel: bf16 residual add, Gemma RMSNorm in f32 (nw2 = 1 + w),
+    split-e4m3 qkv_proj. Returns (qkv [T, Nq] bf16, new residual [T, H] bf16)."""
+    from vllm_torchtpu.models.minimax_m3.fp8_split import split_e4m3_matmul
+    r = (out.astype(F32) + res.astype(F32)).astype(jnp.bfloat16)
+    rf = r.astype(F32)
+    x = (rf * lax.rsqrt(jnp.mean(rf * rf, axis=-1, keepdims=True) + eps) * nw2[None, :]).astype(jnp.bfloat16)
+    return split_e4m3_matmul(x, wq, sq), r
+
+
+def _front32(name, t, cfg, body):
+    from vllm_torchtpu.kernels.experimental.mkb.tools import c32b_cases as S
+    g = S.geom(cfg)
+    ops = S.operands(t, cfg, g) + [
+        C.Operand("nw2_00", (g.h,), F32, False, C.normal(0.1, 1.0)),
+        C.Operand("wq_00", (g.h, NQ32), C.E4M3, True, C.normal(64.0), weight=True),
+        C.Operand("sq_00", (NQ32,), jnp.bfloat16, True, C.const(2.0 ** -10))]
+
+    def fn(o):
+        qkv, res = body(o, g, S)
+        return {"qkv": qkv, "residual": res}
+
+    case = C.Case(name, t, cfg, ops, fn, ("qkv", "residual"), {"residual": "residual"}, compare=("residual",),
+                  family="c32b_front", meta=dict(layers=1))
+    return S.link(case)
+
+
+def _mkb32(o, g, S, cfg, t, ar_sel, qkvn):
+    from vllm_torchtpu.kernels.experimental.mkb import ep_layer
+    ar, tab = "flat", None
+    if ar_sel == "served" and not cfg.interpret:
+        form = S.served_ar_form(t, g.h, g.ep)
+        if form.startswith("hier_"):
+            ar, tab = form, S._ar_args(g.ep, g.h)[5]
+        elif form.startswith("rh_"):
+            from vllm_torchtpu import envs
+            ar, tab = f"{form}@{max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1)}", S._ar_args(g.ep, g.h)[6]
+        if form.startswith(("hier_", "rh_")) and tab is None:
+            tab = _canonical_tab(form, g.ep)
+    w = {nm: o[f"{nm}_00"] for nm in S.W_NAMES}
+    nxt = (o["nw2_00"], o["wq_00"], o["sq_00"]) if qkvn else None
+    return ep_layer.ep_moe(o["xa"], o["residual"], w["norm_w"], w["gate_w"], w["bias"], w["sh_w1"], w["sh_s1"],
+                           w["sh_w2"], w["sh_s2"], w["ep_w13"][None], w["ep_s13"][None], w["ep_w2"][None],
+                           w["ep_s2"][None], w["ep_rx_moves"], jnp.zeros((), I32), n=cfg.n, rank_axis="x",
+                           num_experts=g.e, local=g.local, groups=g.groups, refine=1, skip_padded=True,
+                           slots=SLOTS.get(t, 3), qkv_next=nxt, ar=ar, ar_tab=tab, interpret=cfg.interpret)
+
+
+def served_ep_c32_front(t, cfg):
+    def body(o, g, S):
+        out, res = S.served_ep_c32_fn(o["xa"], o["residual"], *[o[f"{nm}_00"] for nm in S.W_NAMES], t=t,
+                                      valid=None, g=g, interpret=cfg.interpret)
+        return front_xla(out, res, o["nw2_00"], o["wq_00"], o["sq_00"])
+    return _front32("served_ep_c32_front", t, cfg, body)
+
+
+def mkb_ep_c32_flat_qkvn(t, cfg):
+    return _front32("mkb_ep_c32_flat_qkvn", t, cfg, lambda o, g, S: _mkb32(o, g, S, cfg, t, "flat", True))
+
+
+def mkb_ep_c32_form_front(t, cfg):
+    def body(o, g, S):
+        out, res = _mkb32(o, g, S, cfg, t, "served", False)
+        return front_xla(out, res, o["nw2_00"], o["wq_00"], o["sq_00"])
+    return _front32("mkb_ep_c32_form_front", t, cfg, body)
+
+
 # A/B arms of the routed region's overlap knobs in one mb job (same bits as mkb_ep_block; ep_routed.overlap_knobs):
 #   mkb_ep_block_ovl_<knobs joined by _>[_s<slots>], e.g. mkb_ep_block_ovl_a_b, mkb_ep_block_ovl_a_b2_d_s3,
 #   mkb_ep_block_ovl_none_s3 (no knob, 3 weight slots at every T).

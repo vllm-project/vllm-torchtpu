@@ -50,7 +50,11 @@ def link(case):
 
     def fn(o):
         r = dict(fn0(o))
-        r["xa_link"] = o["xa"] + (r["moe_out"] * 0).astype(o["xa"].dtype)
+        if "moe_out" in r:
+            r["xa_link"] = o["xa"] + (r["moe_out"] * 0).astype(o["xa"].dtype)
+        else:  # e.g. (qkv [T, Nq], residual): every output reduced into a 0 scalar (all of it stays live)
+            z = sum(jnp.sum(v.astype(F32)) for v in r.values()) * 0
+            r["xa_link"] = o["xa"] + z.astype(o["xa"].dtype)
         return r
 
     return dataclasses.replace(case, fn=fn, outputs=tuple(case.outputs) + ("xa_link",), carry={"xa_link": "xa"})
