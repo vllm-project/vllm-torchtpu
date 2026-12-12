@@ -15,6 +15,7 @@
 driven with the client state the stock balancer reads."""
 
 import random
+from array import array
 from collections import Counter
 
 import pytest
@@ -125,6 +126,19 @@ def test_hashes_name_prefixes():
     assert len(ha) == 5 and len(hb) == 5
     assert ha[:3] == hb[:3] and ha[3] != hb[3]
     assert affinity.boundary_hashes(a[: CHUNK - 1], CHUNK) == []
+
+
+def test_packed_hashes_name_prefixes():
+    a = list(range(5 * CHUNK + 7))
+    b = a[: 3 * CHUNK] + [7] * (2 * CHUNK)
+    ha = affinity.boundary_hashes(a, CHUNK, array("i", a))
+    hb = affinity.boundary_hashes(b, CHUNK, array("i", b))
+    assert len(ha) == 5 and len(hb) == 5
+    assert ha[:3] == hb[:3] and ha[3] != hb[3]
+    assert (
+        affinity.boundary_hashes(a[: CHUNK - 1], CHUNK, array("i", a[: CHUNK - 1]))
+        == []
+    )
 
 
 def test_stock_choice_scatters_turns():

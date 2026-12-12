@@ -217,6 +217,7 @@ class TestTpuCompilerCache:
             "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
             "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
             "VLLM_TPU_PREFIX_KEEP_SWA_TAIL",
+            "VLLM_TPU_PACKED_PROMPT_IDS",
         }
 
         assert serving_only <= _TPU_COMPILE_ENV_IGNORED

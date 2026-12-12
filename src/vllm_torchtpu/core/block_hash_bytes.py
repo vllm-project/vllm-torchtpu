@@ -34,7 +34,7 @@ import hashlib
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from vllm_torchtpu.core import packed_prompt
+from vllm_torchtpu.core import packed_prompt, packed_prompt_ids
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -80,7 +80,8 @@ def get_request_block_hasher(
 
     The first call on a request packs its whole prompt, from its own token
     list ``request._all_token_ids`` rather than a copying slice of
-    ``all_token_ids``. While the executor sends packed prompts
+    ``all_token_ids``, or takes the buffer the prompt arrived in
+    (core/packed_prompt_ids.py). While the executor sends packed prompts
     (``packed_prompt.keeping()``) and that list is a copy of
     ``prompt_token_ids`` (not a mixed token/embeds prompt), the packed prompt
     stays on the request as ``packed_prompt.PACKED_PROMPT``. The bytes of an
@@ -120,12 +121,16 @@ def get_request_block_hasher(
                 )
 
         all_token_ids = request._all_token_ids
+        received = None
         if start_token_idx == 0:
             token_ids = all_token_ids
+            received = packed_prompt_ids.received(request.prompt_token_ids)
+            if received is not None and len(received) != len(token_ids):
+                received = None
         else:
             token_ids = all_token_ids[start_token_idx:end_token_idx]
         try:
-            ids = packed_prompt.pack(token_ids)
+            ids = received if received is not None else packed_prompt.pack(token_ids)
         except OverflowError:
             packed = None
         else:

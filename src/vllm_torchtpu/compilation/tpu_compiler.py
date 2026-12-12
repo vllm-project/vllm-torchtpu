@@ -169,6 +169,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Engine-core prefix caching only: an adopted tail changes which tokens a
     # step computes, not the compiled programs.
     "VLLM_TPU_PREFIX_KEEP_SWA_TAIL",
+    # Wire format of prompt ids between the API server and the engine core;
+    # the engine receives the same ids.
+    "VLLM_TPU_PACKED_PROMPT_IDS",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

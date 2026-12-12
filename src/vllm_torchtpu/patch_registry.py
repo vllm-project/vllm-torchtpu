@@ -155,6 +155,10 @@ PATCHES = (
     Patch("vllm_torchtpu.segment_tokenize:patch_renderer_segment_tokenize", _ACTIVE),
     # API-server first-token detokenization (VLLM_TPU_DETOK_PRIME_SUFFIX).
     Patch("vllm_torchtpu.detok_prime_suffix:patch_detokenizer_prime_suffix", _ACTIVE),
+    # Prompt ids as 1 packed array across the engine hand-off: encoded in API
+    # servers (platform activation) when VLLM_TPU_PACKED_PROMPT_IDS is set, and
+    # decoded in every engine core.
+    Patch("vllm_torchtpu.core.packed_prompt_ids:install", _ENGINE),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.

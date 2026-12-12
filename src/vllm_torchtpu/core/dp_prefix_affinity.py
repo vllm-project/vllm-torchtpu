@@ -40,6 +40,7 @@ process has its own client and table, and the stock front end spreads a
 conversation's turns over all of them.
 """
 
+from array import array
 from collections import OrderedDict
 from collections.abc import Sequence
 
@@ -48,15 +49,41 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 
-def boundary_hashes(token_ids: Sequence[int], chunk_tokens: int) -> list[int]:
+def boundary_hashes(
+    token_ids: Sequence[int], chunk_tokens: int, packed: array | None = None
+) -> list[int]:
     """One hash per whole chunk of the prompt; hash k covers tokens
-    [0, (k + 1) * chunk_tokens), chained so equal hashes mean equal prefixes."""
+    [0, (k + 1) * chunk_tokens), chained so equal hashes mean equal prefixes.
+    With ``packed`` (the ids as int32) each chunk is hashed as bytes; one table
+    must always be fed one form."""
     hashes: list[int] = []
     previous = 0
+    if packed is not None:
+        data = memoryview(packed).cast("B")
+        step = chunk_tokens * packed.itemsize
+        for end in range(step, len(data) + 1, step):
+            previous = hash((previous, data[end - step : end].tobytes()))
+            hashes.append(previous)
+        return hashes
     for end in range(chunk_tokens, len(token_ids) + 1, chunk_tokens):
         previous = hash((previous, tuple(token_ids[end - chunk_tokens : end])))
         hashes.append(previous)
     return hashes
+
+
+def _packed_ids(token_ids: list[int]) -> array | None:
+    """The prompt's int32 buffer when prompt ids cross to the engine packed,
+    packed here once if the tokenizer did not, and kept for the encoder."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.core import packed_prompt, packed_prompt_ids
+
+    if not envs.VLLM_TPU_PACKED_PROMPT_IDS or not isinstance(token_ids, list):
+        return None
+    packed = packed_prompt_ids.packed_of(token_ids)
+    if packed is None:
+        packed = packed_prompt.pack(token_ids)
+        packed_prompt_ids.remember(token_ids, packed)
+    return packed
 
 
 class PrefixTable:
@@ -114,7 +141,7 @@ def make_router(stock, chunk_tokens: int, load_margin: int, capacity: int):
         if table is None:
             table = self._prefix_table = PrefixTable(capacity)
 
-        hashes = boundary_hashes(token_ids, chunk_tokens)
+        hashes = boundary_hashes(token_ids, chunk_tokens, _packed_ids(token_ids))
         match = table.deepest(hashes)
         chosen_index = None
         if match is not None and len(match) < len(self.core_engines):

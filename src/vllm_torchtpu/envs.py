@@ -234,6 +234,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN: int = 8
     VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE: int = 65536
     VLLM_TPU_PREFIX_KEEP_SWA_TAIL: bool = True
+    VLLM_TPU_PACKED_PROMPT_IDS: bool = True
 
 
 def env_with_choices(
@@ -1516,6 +1517,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PREFIX_KEEP_SWA_TAIL": env_bool(
         "VLLM_TPU_PREFIX_KEEP_SWA_TAIL", default=True
     ),
+    # API server -> engine core: send prompt ids as 1 packed int32 array, built
+    # by the segment tokenizer and reused by the engine core's block hasher,
+    # instead of a msgpack list of ints (core/packed_prompt_ids.py). Same ids.
+    # The segment tokenizer then also keeps 4 B/token per recent prompt.
+    # Read by the API servers' encoder; every engine core decodes both forms.
+    "VLLM_TPU_PACKED_PROMPT_IDS": env_bool("VLLM_TPU_PACKED_PROMPT_IDS", default=True),
 }
 
 

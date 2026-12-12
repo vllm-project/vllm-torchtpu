@@ -72,11 +72,13 @@ import copy
 import json
 import re
 import threading
+from array import array
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from vllm_torchtpu.core import packed_prompt_ids
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -126,6 +128,9 @@ class TokenizedPrompt:
     token_starts: list[int]
     token_ends: list[int]
     ids_through_token: list[int]
+    # The ids as int32 when prompts cross to the engine core packed
+    # (core/packed_prompt_ids.py), else None.
+    packed: array | None = None
 
 
 @dataclass
@@ -152,6 +157,10 @@ class SharedPrefix:
         prompt = self.prompt
         joined = prompt.ids[:ids]
         joined.extend(rest.ids)
+        packed = None
+        if prompt.packed is not None and rest.packed is not None:
+            packed = prompt.packed[:ids]
+            packed.extend(rest.packed)
         return TokenizedPrompt(
             text=text,
             ids=joined,
@@ -160,6 +169,7 @@ class SharedPrefix:
             token_ends=prompt.token_ends[:tokens] + [e + end for e in rest.token_ends],
             ids_through_token=prompt.ids_through_token[:tokens]
             + [n + ids for n in rest.ids_through_token],
+            packed=packed,
         )
 
 
@@ -377,7 +387,13 @@ def _node_pattern(node: dict[str, dict]) -> str:
 class SegmentTokenizer:
     """Encodes text exactly as ``backend.encode(text, add_special_tokens=False)``."""
 
-    def __init__(self, backend: Any, max_cached_tokens: int, max_prompts: int = 0):
+    def __init__(
+        self,
+        backend: Any,
+        max_cached_tokens: int,
+        max_prompts: int = 0,
+        pack: bool = False,
+    ):
         # Private copy: transformers mutates truncation/padding on the shared
         # backend per call, which must not leak into these encodes.
         self._backend = copy.deepcopy(backend)
@@ -417,6 +433,9 @@ class SegmentTokenizer:
         self._lock = threading.Lock()
         self._recent = RecentPrompts(alts, max_prompts) if max_prompts > 0 else None
         self._cut = _cut if _newline_cuts_are_exact(self._backend) else None
+        # Keep each prompt's ids as int32 too (4 B/token per recent prompt), so
+        # a prompt that extends a recent one packs only its new ids.
+        self._pack = pack
         self.hits = 0
         self.misses = 0
 
@@ -445,8 +464,13 @@ class SegmentTokenizer:
 
     def encode_reusing(self, text: str) -> tuple[list[int], int]:
         """The ids of ``text`` and how many of them came from a recent prompt."""
+        prompt, reused = self.encode_prompt(text)
+        return prompt.ids, reused
+
+    def encode_prompt(self, text: str) -> tuple[TokenizedPrompt, int]:
+        """``text`` tokenized and how many of its ids came from a recent prompt."""
         if self._recent is None:
-            return self.encode_pieces(text).ids, 0
+            return self.encode_pieces(text), 0
         with self._lock:
             prefix = self._recent.longest_prefix(text)
         if prefix is None:
@@ -459,7 +483,7 @@ class SegmentTokenizer:
             self._recent.add(
                 prompt, replaces=prefix.prompt if prefix and prefix.whole else None
             )
-        return prompt.ids, reused
+        return prompt, reused
 
     def encode_pieces(self, text: str) -> TokenizedPrompt:
         pieces: list[tuple[bool, str]] = []  # (is_added_token, text)
@@ -517,7 +541,13 @@ class SegmentTokenizer:
                 ids_through_token.append(len(out))
             else:
                 out.extend(found[piece])
-        return TokenizedPrompt(text, out, token_starts, token_ends, ids_through_token)
+        packed = None
+        if self._pack:
+            packed = array("i")
+            packed.fromlist(out)
+        return TokenizedPrompt(
+            text, out, token_starts, token_ends, ids_through_token, packed
+        )
 
     def _insert(self, piece: str, ids: Sequence[int]) -> None:
         if len(ids) > self._max_cached_tokens:
@@ -546,7 +576,9 @@ _INSTANCES: dict[int, tuple[Any, SegmentTokenizer | None]] = {}
 _INSTANCES_LOCK = threading.Lock()
 
 
-def get_segment_tokenizer(tokenizer: Any, max_cached_tokens: int, max_prompts: int = 0):
+def get_segment_tokenizer(
+    tokenizer: Any, max_cached_tokens: int, max_prompts: int = 0, pack: bool = False
+):
     """One ``SegmentTokenizer`` per vLLM tokenizer object, or None if ineligible."""
     with _INSTANCES_LOCK:
         if id(tokenizer) in _INSTANCES:
@@ -560,7 +592,7 @@ def get_segment_tokenizer(tokenizer: Any, max_cached_tokens: int, max_prompts: i
         else:
             reason = SegmentTokenizer.eligible(backend)
         if reason is None:
-            seg = SegmentTokenizer(backend, max_cached_tokens, max_prompts)
+            seg = SegmentTokenizer(backend, max_cached_tokens, max_prompts, pack)
             logger.info(
                 "VLLM_TPU_SEGMENT_TOKENIZE: piecewise prompt tokenization on "
                 "(%d added tokens, cache %d tokens, ~12 B/token, prefix reuse "
@@ -644,15 +676,17 @@ def patch_renderer_segment_tokenize() -> None:
     orig = cls._tokenize_prompt
     max_cached = envs.VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS
     max_prompts = envs.VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS
+    pack = envs.VLLM_TPU_PACKED_PROMPT_IDS
 
     def _tokenize_prompt(self, prompt, params):
         kwargs = params.get_encode_kwargs()
         if kwargs.get("add_special_tokens") or self._wants_offsets(prompt, params):
             return orig(self, prompt, params)
-        seg = get_segment_tokenizer(self.get_tokenizer(), max_cached, max_prompts)
+        seg = get_segment_tokenizer(self.get_tokenizer(), max_cached, max_prompts, pack)
         if seg is None:
             return orig(self, prompt, params)
-        ids = seg.encode(prompt["prompt"])
+        tokenized, _ = seg.encode_prompt(prompt["prompt"])
+        ids = tokenized.ids
         max_length = kwargs.get("max_length")
         if (
             kwargs.get("truncation")
@@ -663,6 +697,10 @@ def patch_renderer_segment_tokenize() -> None:
             return orig(self, prompt, params)
         tokens_prompt = self._build_tokens_prompt(ids, prompt, offset_mapping=None)
         _tokenized_ids(self).add(tokens_prompt["prompt_token_ids"])
+        if tokenized.packed is not None:
+            packed_prompt_ids.remember(
+                tokens_prompt["prompt_token_ids"], tokenized.packed
+            )
         return tokens_prompt
 
     validate = cls.validate_token_ids

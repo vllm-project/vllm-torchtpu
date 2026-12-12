@@ -262,6 +262,27 @@ def test_normalized_added_tokens_match_full_encode():
         )
 
 
+def test_packed_ids_match_ids_on_cold_and_reused_prompts():
+    """With packing on, each prompt's int32 buffer holds its ids, whether it
+    was encoded whole or extends a recent prompt."""
+    tok = _toy_tokenizer(
+        extra_added=[AddedToken(t, normalized=True) for t in NORMALIZED]
+    )
+    seg = SegmentTokenizer(tok, max_cached_tokens=10_000, max_prompts=8, pack=True)
+    plain = SegmentTokenizer(tok, max_cached_tokens=10_000, max_prompts=8)
+    rng = random.Random(5)
+    reused_any = False
+    for _ in range(500):
+        text = _normalized_atoms_text(rng, rng.randrange(1, 30))
+        for t in (text, text + _normalized_atoms_text(rng, rng.randrange(1, 10))):
+            prompt, reused = seg.encode_prompt(t)
+            reused_any |= reused > 0
+            assert prompt.ids == plain.encode(t), repr(t)
+            assert prompt.packed.tolist() == prompt.ids, repr(t)
+    assert reused_any
+    assert plain.encode_prompt("x <|user|> y")[0].packed is None
+
+
 @pytest.mark.parametrize(
     "token", ["<|user", "|>x", "sop", "q<|user", "<|assistant|><sop>"]
 )
