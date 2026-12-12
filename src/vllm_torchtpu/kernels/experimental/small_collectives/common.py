@@ -30,12 +30,8 @@ def peer(j, axis, dict_ids):
 
 def barrier(num_cores, axis, dict_ids):
     """Every core signals every core once, itself included, and waits for all.
-
-    One barrier per call is enough. A core finishes call k only after every
-    peer's data of call k has landed, and a peer sends that data only after
-    passing its own barrier of call k, so no core can signal call k + 1 while
-    another still waits at the barrier of call k.
-    """
+    One per call suffices: a peer sends call k's data only after its own call-k
+    barrier, and a core ends call k only after all that data has landed."""
     sem = pltpu.get_barrier_semaphore()
     for j in range(num_cores):
         pl.semaphore_signal(

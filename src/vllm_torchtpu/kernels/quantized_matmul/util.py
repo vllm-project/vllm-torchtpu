@@ -22,15 +22,9 @@ from jax._src import dtypes
 
 from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import TunedValue
 
-# How the quantizers that read this flag apply the scale. False divides by it.
-# True multiplies by its reciprocal, and kernel.py's quantize_array then also
-# computes the scale as x_abs_max * (1 / dtype_max) instead of
-# x_abs_max / dtype_max (quantize_block keeps the division), maps an all-zero
-# row's scale to 1 and clips FP8 values to the dtype's range before the cast.
-# This file's quantize_array does not read it: it always multiplies by the
-# reciprocal. The flag is process-wide and read when a kernel is traced, so a
-# model's numerics rule sets it (set_reciprocal_scale) before any trace; the
-# TPU compile hash includes it.
+# Read by kernel.py's quantize_array and this file's quantize_block while they
+# trace (not by this file's quantize_array): True multiplies by the reciprocal
+# scale, False divides. Set before any trace; the compile hash includes it.
 RECIPROCAL_SCALE: bool = False
 
 

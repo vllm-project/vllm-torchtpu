@@ -40,17 +40,12 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-# Largest TP all-reduce, in rows, the kernel takes. Measured on the 8 cores of
-# one TPU7x host, [rows, 4096] bf16, as the marginal time per all-reduce in a
-# chain of them: the 2-stage hierarchical form takes 21.3 us at 128 rows
-# against XLA's 24.8 us, ties XLA at 160 to 192 rows, and loses at 256 (34.0
-# against 33.1 us).
+# Largest TP all-reduce, in rows, the kernel takes: past it XLA's all-reduce was
+# as fast on one TPU7x host at [rows, 4096] bf16 (docs/user_guide/parallelism.md).
 MAX_ROWS = 128
-# Largest DP combine, in rows per engine, the reduce-scatter takes: on one
-# TPU7x host the kernel was faster than XLA's reduce-scatter at 40 rows per
-# engine and slower at 48. The win relies on XLA lowering psum_scatter to a
-# full all-reduce when rows per engine is not a multiple of 16, which depends
-# on libtpu: re-measure on a bump.
+# Largest DP combine, in rows per engine, the reduce-scatter takes. Its win relies
+# on XLA lowering psum_scatter off 16-row multiples to a full all-reduce, which
+# depends on libtpu: re-measure on a bump.
 COMBINE_MAX_ROWS = 40
 
 _AR_OP = None
