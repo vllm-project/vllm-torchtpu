@@ -2804,7 +2804,9 @@ def _get_msa_dcp_heads_op(
             q.shape[0], seq_lens.shape[0], decode_rows
         ):
             heads //= dcp
-        return q.new_empty((q.shape[0], heads, q.shape[2]))
+        # e4m3 queries (decode qk8) attend into bf16 outputs.
+        dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
+        return q.new_empty((q.shape[0], heads, q.shape[2]), dtype=dtype)
 
     op.register_fake(_fake)
     return op
