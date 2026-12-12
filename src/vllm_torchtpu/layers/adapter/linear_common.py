@@ -52,6 +52,13 @@ KEEP_VLLM_LAYOUT_ATTR = "_tpu_keep_vllm_weight_layout"
 # back and silently corrupt the values.
 WEIGHT_FLIPPED_ATTR = "_tpu_weight_flipped"
 
+# Load-time de-interleave markers for gated Qwen3NextAttention qkv_proj layers:
+# `DEINTERLEAVE_QGATE_ATTR` carries `(num_heads, head_dim)` set at attention
+# init; `DEINTERLEAVE_QGATE_APPLIED_ATTR` is set to True by the linear method
+# only after reordering the weight, 1-D per-channel scale, and optional bias.
+DEINTERLEAVE_QGATE_ATTR = "_tpu_deinterleave_qgate"
+DEINTERLEAVE_QGATE_APPLIED_ATTR = "_tpu_deinterleave_qgate_applied"
+
 
 def _get_x_q_dtype(w_q_dtype: jnp.dtype) -> jax.typing.DTypeLike:
     """Return the activation quant dtype paired with a given weight dtype.

@@ -98,6 +98,8 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     prebuild_fused_moe_kernel,
 )
 from vllm_torchtpu.layers.adapter.linear_common import (
+    DEINTERLEAVE_QGATE_APPLIED_ATTR,
+    DEINTERLEAVE_QGATE_ATTR,
     KEEP_VLLM_LAYOUT_ATTR,
     WEIGHT_FLIPPED_ATTR,
     quantized_matmul,
@@ -1434,6 +1436,41 @@ def _wrap_block_scale_weight_loader(weight_loader: Callable) -> Callable:
     return _wrapped
 
 
+def _deinterleave_qgate_tensors(
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    num_heads: int,
+    head_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Reorder [num_heads, 2, head_dim] -> [2, num_heads, head_dim] rows."""
+    n_out, n_in = weight.shape
+    qg_size = 2 * num_heads * head_dim
+    w_qg = (
+        weight[:qg_size]
+        .view(num_heads, 2, head_dim, n_in)
+        .transpose(0, 1)
+        .reshape(qg_size, n_in)
+    )
+    w_new = torch.cat([w_qg, weight[qg_size:]], dim=0) if n_out > qg_size else w_qg
+    s_qg = (
+        weight_scale[:qg_size]
+        .view(num_heads, 2, head_dim)
+        .transpose(0, 1)
+        .reshape(qg_size)
+    )
+    s_new = (
+        torch.cat([s_qg, weight_scale[qg_size:]], dim=0) if n_out > qg_size else s_qg
+    )
+    b_new = None
+    if bias is not None:
+        b_qg = (
+            bias[:qg_size].view(num_heads, 2, head_dim).transpose(0, 1).reshape(qg_size)
+        )
+        b_new = torch.cat([b_qg, bias[qg_size:]], dim=0) if n_out > qg_size else b_qg
+    return w_new, s_new, b_new
+
+
 @register_weight_loader_v2_supported_method
 class VllmFp8LinearMethodTPU(Fp8LinearMethod):
     """
@@ -1702,6 +1739,52 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         # [n_out, n_in] keep that layout; `apply` below contracts accordingly.
         if getattr(layer, WEIGHT_FLIPPED_ATTR, False):
             return  # already flipped; reload paths re-enter this hook
+
+        # Optional load-time de-interleave of Qwen3NextAttention qkv_proj
+        # [num_heads, 2, head_dim] -> [2, num_heads, head_dim] so runtime
+        # can split contiguous [q, gate, k, v] instead of per-head view+chunk.
+        bias_reordered = False
+        deinterleave = getattr(layer, DEINTERLEAVE_QGATE_ATTR, None)
+        if deinterleave is not None and not getattr(
+            layer, DEINTERLEAVE_QGATE_APPLIED_ATTR, False
+        ):
+            num_heads, head_dim = deinterleave
+            qg_size = 2 * num_heads * head_dim
+            raw_bias = getattr(layer, "bias", None)
+            if weight_scale.ndim != 1 or weight_scale.shape[0] != ckpt_n_out:
+                logger.info_once(
+                    "Skipping load-time qkv_proj [q, gate] de-interleave: "
+                    "expected 1-D per-channel weight_scale of length %d, got shape %s.",
+                    ckpt_n_out,
+                    tuple(weight_scale.shape),
+                )
+            elif ckpt_n_out < qg_size:
+                logger.info_once(
+                    "Skipping load-time qkv_proj [q, gate] de-interleave: "
+                    "ckpt_n_out=%d is smaller than 2*num_heads*head_dim=%d.",
+                    ckpt_n_out,
+                    qg_size,
+                )
+            elif raw_bias is not None and raw_bias.shape[0] != ckpt_n_out:
+                logger.info_once(
+                    "Skipping load-time qkv_proj [q, gate] de-interleave: "
+                    "bias length %d does not match ckpt_n_out=%d.",
+                    raw_bias.shape[0],
+                    ckpt_n_out,
+                )
+            else:
+                bias_data = raw_bias.data if raw_bias is not None else None
+                weight, weight_scale, b_new = _deinterleave_qgate_tensors(
+                    weight, weight_scale, bias_data, num_heads, head_dim
+                )
+                if b_new is not None:
+                    replace_parameter(
+                        layer,
+                        "bias",
+                        torch.nn.Parameter(fresh_buffer(b_new), requires_grad=False),
+                    )
+                    bias_reordered = True
+                setattr(layer, DEINTERLEAVE_QGATE_APPLIED_ATTR, True)
         # Prevent transposing for embedding lookup, keep [vocab_size, hidden_size].
         is_embedding = isinstance(layer, VocabParallelEmbedding) and not isinstance(
             layer, ParallelLMHead
@@ -1751,7 +1834,10 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
             layer.weight_block_size = requant_block_size
 
         if layer.weight.device.type == "tpu":
-            synchronize_tensors([layer.weight, layer.weight_scale])
+            tensors_to_sync = [layer.weight, layer.weight_scale]
+            if bias_reordered and getattr(layer, "bias", None) is not None:
+                tensors_to_sync.append(layer.bias)
+            synchronize_tensors(tensors_to_sync)
 
         if self.online_fp8:
             layer._tpu_online_fp8_processed = True

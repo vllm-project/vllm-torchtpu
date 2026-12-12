@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     USE_MOE_SPARSE_CORE: bool = True
     ONEHOT_MOE_PERMUTE_THRESHOLD: int | None = None
     TPU_MOE_SEQUENCE_PARALLEL: bool = False
+    TPU_QWEN3_NEXT_DEINTERLEAVE_QGATE: bool = False
     TPU_MOE_OWNER_OUTPUT_MODE: str = "off"
     TPU_MOE_DENSE_EXPERT_THRESHOLD: int = 0
     FUSED_MOE_DECODE_KERNEL: bool = False
@@ -756,6 +757,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # T/tp tokens, and the next layer all-gathers. Qwen3.5 MoE with
     # EP and TP > 1 only.
     "TPU_MOE_SEQUENCE_PARALLEL": env_bool("TPU_MOE_SEQUENCE_PARALLEL", default=False),
+    # Opt-in load-time de-interleave of gated Qwen3NextAttention qkv_proj
+    # weights (and 1-D per-channel FP8 scale / optional bias) from
+    # [num_heads, 2, head_dim] to [2, num_heads, head_dim] in
+    # VllmFp8LinearMethodTPU, replacing the per-head view+chunk split with a
+    # contiguous split.
+    "TPU_QWEN3_NEXT_DEINTERLEAVE_QGATE": env_bool(
+        "TPU_QWEN3_NEXT_DEINTERLEAVE_QGATE", default=False
+    ),
     # Select the blockwise owner-output kernel after the outer one-hot MoE
     # threshold has selected the TensorCore path. "off" keeps the dense
     # one-hot combine; "on" enables the kernel for every shape that passes

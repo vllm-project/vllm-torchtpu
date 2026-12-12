@@ -28,6 +28,7 @@ from vllm_torchtpu.models.vllm.qwen3_5_mtp import UPSTREAM_PREDICTOR_FORWARD
 from vllm_torchtpu.models.vllm.qwen3_next_patch import (
     UPSTREAM_DECODER_LAYER_FORWARD,
     UPSTREAM_MODEL_FORWARD,
+    UPSTREAM_PROJECT_QKV_GATE,
     _check_tokens_divide_by_tp,
     maybe_patch_qwen3_next,
     patched_decoder_layer_forward,
@@ -40,6 +41,9 @@ PINNED_DECODER_LAYER_HASH = (
 )
 PINNED_MODEL_FORWARD_HASH = (
     "a9c1265f14e88e54138394b9038db621813bb6357a9077ad50d1691db0ac4398"
+)
+PINNED_PROJECT_QKV_GATE_HASH = (
+    "247836978691287d1a3ed00303b4b8b98c52b41ae446e9be473449fe36e9983e"
 )
 # qwen3_5_mtp.py replaces this upstream drafter forward with a copy that
 # keeps its SP chunk before the MTP layer and all-gather after the final
@@ -69,6 +73,14 @@ def test_upstream_qwen3_next_forward_unchanged():
     ).hexdigest()
     assert actual_model_hash == PINNED_MODEL_FORWARD_HASH, (
         "Upstream Qwen3NextModel.forward has drifted. "
+        "Re-sync src/vllm_torchtpu/models/vllm/qwen3_next_patch.py."
+    )
+
+    actual_project_hash = hashlib.sha256(
+        inspect.getsource(UPSTREAM_PROJECT_QKV_GATE).encode("utf-8")
+    ).hexdigest()
+    assert actual_project_hash == PINNED_PROJECT_QKV_GATE_HASH, (
+        "Upstream Qwen3NextAttention._project_qkv_gate has drifted. "
         "Re-sync src/vllm_torchtpu/models/vllm/qwen3_next_patch.py."
     )
 
@@ -218,6 +230,7 @@ def test_check_tokens_divide_by_tp():
 def test_forward_patch_skipped_with_flag_off(monkeypatch):
     """When TPU_MOE_SEQUENCE_PARALLEL=0, methods remain the upstream objects."""
     monkeypatch.setattr(envs, "TPU_MOE_SEQUENCE_PARALLEL", False)
+    monkeypatch.setattr(envs, "TPU_QWEN3_NEXT_DEINTERLEAVE_QGATE", False)
     result = maybe_patch_qwen3_next()
     assert result is None
     assert qwen3_next.Qwen3NextDecoderLayer.forward is UPSTREAM_DECODER_LAYER_FORWARD
@@ -227,6 +240,7 @@ def test_forward_patch_skipped_with_flag_off(monkeypatch):
 def test_forward_patch_applied(monkeypatch):
     """With the flag on, the inherited Qwen3.5 forwards are replaced."""
     monkeypatch.setattr(envs, "TPU_MOE_SEQUENCE_PARALLEL", True)
+    monkeypatch.setattr(envs, "TPU_QWEN3_NEXT_DEINTERLEAVE_QGATE", False)
     monkeypatch.setattr(
         qwen3_next.Qwen3NextDecoderLayer,
         "forward",
