@@ -253,8 +253,12 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_spin_until_readable",
         "patch_mamba_checkpoint_free_order",
         "patch_divergent_hybrid_hits",
+        "patch_packed_state_group_anchor",
+        "patch_kv_page_order",
         "_patch_vllm_merge_multimodal_embeddings",
+        "install_engine_core",
         "patch_mm_host_copies",
+        "install_publisher_if_enabled",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]
