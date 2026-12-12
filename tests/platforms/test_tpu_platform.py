@@ -2209,7 +2209,8 @@ def test_a_bad_peer_wait_fails_at_startup(monkeypatch, wait):
 
 def test_set_additional_forward_context_caches_dp_num_tokens_tpu_tensor(monkeypatch):
     """Repeated calls with the same num_tokens_across_dp tuple reuse the cached
-    device tensor instead of calling .to('tpu') on every forward context."""
+    device tensor instead of calling .to('tpu') on every forward context, for
+    one DP rank's count and for the per-rank counts of DP > 1."""
     monkeypatch.setattr(TpuPlatform, "_dp_tokens_tpu_cache", BoundedCache(512))
     to_calls = []
 
@@ -2223,6 +2224,12 @@ def test_set_additional_forward_context_caches_dp_num_tokens_tpu_tensor(monkeypa
             return len(self._vals)
 
         def item(self):
+            # As torch: only a one-element tensor converts to a number.
+            if len(self._vals) != 1:
+                raise RuntimeError(
+                    f"a Tensor with {len(self._vals)} elements cannot be "
+                    "converted to Scalar"
+                )
             return self._vals[0]
 
         def tolist(self):
@@ -2256,6 +2263,26 @@ def test_set_additional_forward_context_caches_dp_num_tokens_tpu_tensor(monkeypa
         TpuPlatform.set_additional_forward_context(dp_metadata=dp_metadata)
         assert dp_metadata.num_tokens_across_dp_cpu.dtype == torch.int64
     assert to_calls[2:] == [((64,), "tpu", torch.int64)]
+
+    # DP > 1: one count per rank. The same counts reuse one device tensor;
+    # counts that differ in any rank, the first one's included, do not.
+    multi = [
+        SimpleNamespace(num_tokens_across_dp_cpu=FakeCpuTensor(vals))
+        for vals in ([64, 32], [64, 32], [64, 16], [32, 64])
+    ]
+    for dp_metadata in multi:
+        TpuPlatform.set_additional_forward_context(dp_metadata=dp_metadata)
+    assert multi[0].num_tokens_across_dp_cpu.vals == (64, 32)
+    assert multi[1].num_tokens_across_dp_cpu is multi[0].num_tokens_across_dp_cpu
+    assert [d.num_tokens_across_dp_cpu.vals for d in multi[2:]] == [
+        (64, 16),
+        (32, 64),
+    ]
+    assert to_calls[3:] == [
+        ((64, 32), "tpu", torch.int32),
+        ((64, 16), "tpu", torch.int32),
+        ((32, 64), "tpu", torch.int32),
+    ]
 
 
 def test_peer_replay_scheduler_validation(monkeypatch):
