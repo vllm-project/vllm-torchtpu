@@ -699,12 +699,49 @@ def test_fused_moe_ep_hands_the_kernel_its_operands(
     assert kwargs["drop_nan_rows"] is True
 
 
+@pytest.mark.parametrize(
+    "valid,tp_rank,rank_valid", [(10, 0, 10), (10, 1, 0), (80, 0, 64), (80, 1, 16)]
+)
+def test_a_sequence_parallel_rank_gets_its_own_valid_count(
+    built_op, monkeypatch, valid, tp_rank, rank_valid
+):
+    """TP2, 128 padded rows: TP rank r's 64 rows are the step's rows
+    [64 r, 64 (r + 1)), and the kernel counts its own rows from 0. With 10
+    real rows rank 1 has none; with 80, rank 0 has 64 and rank 1 has 16."""
+    monkeypatch.setattr(token_padding, "_padding_state", None)
+    state = token_padding.TokenPaddingState.create(
+        128,
+        "cpu",
+        track_valid_tokens=True,
+        sequence_parallel_rank=tp_rank,
+        sequence_parallel_size=2,
+    )
+    token_padding.set_padding_state(state)
+    token_padding.mark_padding(valid, 128)
+    monkeypatch.setattr(v3, "_TP_SIZE", 2)
+    calls = built_op(True)
+    v3.fused_moe_ep(*_layer_operands(tokens=64))
+    ((_, kwargs),) = calls
+    assert kwargs["valid_tokens"].tolist() == [rank_valid]
+
+
 def test_skipping_padding_without_the_runner_state_raises(built_op, monkeypatch):
     built_op(True)
     monkeypatch.setattr(token_padding, "_padding_state", None)
-    with pytest.raises(RuntimeError, match="did not install padding state"):
+    with pytest.raises(RuntimeError, match="no padding state that tracks valid"):
         v3.fused_moe_ep(*_layer_operands())
-    with pytest.raises(RuntimeError, match="did not install padding state"):
+    with pytest.raises(RuntimeError, match="no padding state that tracks valid"):
+        v3.retain_fused_ep_graph_inputs(torch.zeros(4, 8))
+
+
+def test_skipping_padding_with_an_untracked_valid_count_raises(built_op, monkeypatch):
+    """A padding state created without the valid count fails the same way."""
+    built_op(True)
+    monkeypatch.setattr(token_padding, "_padding_state", None)
+    token_padding.set_padding_state(token_padding.TokenPaddingState.create(8, "cpu"))
+    with pytest.raises(RuntimeError, match="no padding state that tracks valid"):
+        v3.fused_moe_ep(*_layer_operands())
+    with pytest.raises(RuntimeError, match="no padding state that tracks valid"):
         v3.retain_fused_ep_graph_inputs(torch.zeros(4, 8))
 
 

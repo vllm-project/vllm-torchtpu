@@ -291,8 +291,8 @@ def _build_op(
     spec = PartitionSpec(EP_AXIS_NAME)
 
     def _fake(x, *_args, **_kwargs):
-        # Shaped like x without an export: the default fake exports at the
-        # operands' concrete shapes, which would pin the caller's token count.
+        # Shaped like x without an export: a fake that exported at the
+        # operands' concrete shapes would pin the caller's token count.
         return torch.empty_like(x)
 
     # Use shard-local output shapes: the stock bridge sizes outputs from
@@ -338,6 +338,12 @@ def _step_min_tokens() -> int:
     return step_min_tokens()
 
 
+_NO_VALID_COUNT = (
+    "fused EP padding skipping is enabled but the runner installed no padding "
+    "state that tracks valid tokens (TokenPaddingState track_valid_tokens)"
+)
+
+
 def fused_moe_ep(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -364,12 +370,14 @@ def fused_moe_ep(
     if _SKIP_PADDED_TOKENS:
         from vllm_torchtpu.layers.adapter import token_padding
 
-        valid_tokens = token_padding.get_local_valid_tokens()
+        # Under tensor parallelism the kernel takes only sequence-parallel
+        # steps (`prebuild_fused_moe_ep`), whose rows are this TP rank's shard
+        # of the step, so it gets that shard's count, not the step's.
+        valid_tokens = token_padding.valid_tokens_for(
+            hidden_states.shape[0], tensor_parallel_size() > 1
+        )
         if valid_tokens is None:
-            raise RuntimeError(
-                "fused EP padding skipping is enabled but the "
-                "runner did not install padding state"
-            )
+            raise RuntimeError(_NO_VALID_COUNT)
         return _OP(*args, valid_tokens, _RANK_BUFFER)
     return _OP(*args, _RANK_BUFFER)
 
@@ -382,10 +390,7 @@ def retain_fused_ep_graph_inputs(output: torch.Tensor) -> torch.Tensor:
 
         valid_tokens = token_padding.get_local_valid_tokens()
         if valid_tokens is None:
-            raise RuntimeError(
-                "fused EP padding skipping is enabled but the "
-                "runner did not install padding state"
-            )
+            raise RuntimeError(_NO_VALID_COUNT)
         graph_inputs.append(valid_tokens)
 
     marker = None
