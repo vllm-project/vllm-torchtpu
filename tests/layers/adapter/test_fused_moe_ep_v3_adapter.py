@@ -615,9 +615,10 @@ def test_router_logits_keep_their_order_without_a_permutation(monkeypatch):
 
 @pytest.fixture
 def padding(monkeypatch):
-    """The runner's padding state, real: 3 valid rows of 8."""
+    """The runner's padding state, real: 3 valid rows of 8, with the valid
+    count the kernel reads when it skips padding."""
     monkeypatch.setattr(token_padding, "_padding_state", None)
-    state = token_padding.TokenPaddingState.create(8, "cpu")
+    state = token_padding.TokenPaddingState.create(8, "cpu", track_valid_tokens=True)
     token_padding.set_padding_state(state)
     token_padding.mark_padding(3, 8)
     return state

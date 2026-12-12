@@ -171,7 +171,7 @@ def _rope_body(
     rotary_dim: int,
     inverse: bool,
     out_dtype: jnp.dtype,
-    quant_dtype: jnp.dtype | None,
+    quant_dtype: jax.typing.DTypeLike | None,
 ) -> None:
     """Process one ``(tile_n, [num_heads,] LANE)`` chunk.
 
@@ -220,7 +220,7 @@ def _kernel(
     in_dtype: jnp.dtype,
     out_dtype: jnp.dtype,
     cos_sin_dtype: jnp.dtype,
-    quant_dtype: jnp.dtype | None,
+    quant_dtype: jax.typing.DTypeLike | None,
 ) -> None:
     def x_index_map(i):
         if len(x_block_shape) == 3:
@@ -426,7 +426,7 @@ def _rope_call(
     cos_sin_cache: jax.Array,
     *,
     inverse: bool,
-    quant_dtype: jnp.dtype | None,
+    quant_dtype: jax.typing.DTypeLike | None,
     name: str,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Builds the ``pallas_call``; see the public wrappers for the contract."""
@@ -765,7 +765,7 @@ def rope_quant(
     cos_sin_cache: jax.Array,  # [max_position, rotary_dim] float32
     *,
     inverse: bool = False,
-    quant_dtype: jnp.dtype = jnp.float8_e4m3fn,
+    quant_dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
     name: str = "rope_quant",
 ) -> tuple[jax.Array, jax.Array]:
     """RoPE fused with per-row dynamic quantization of the rotated values.

@@ -11,40 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""All-reduce of a small bf16 [rows, hidden] block as one Pallas kernel.
-
-``dispatch_form_for`` picks the form from the block's bytes per core and, on
-8 cores, its row count:
-
-one-shot      Blocks of at most ONE_SHOT_MAX_BYTES. Every core pushes its
-              whole block to every other core and sums the arrivals locally
-              (on 8 cores the XOR form, whose static-slot addressing
-              eliminates @pl.when branches and self-copies).
-hier-halves   8 cores, a block of exactly 8 rows above ONE_SHOT_MAX_BYTES.
-              Intra-chip reduce-scatter of (rows, hidden/2) with twin
-              `me ^ 1`, 4-chip all-reduce of (rows, hidden/2) across
-              `me ^ {2, 4, 6}`, then intra-chip all-gather with `me ^ 1`
-              (5 DMAs total).
-two-shot      The other blocks above ONE_SHOT_MAX_BYTES: on 8 cores those
-              of fewer than HIER_2STAGE_MIN_ROWS rows, other than 8; on any
-              other core count, all of them. Core j owns columns
-              [j * own, (j + 1) * own). Every core pushes each owner its
-              columns; the owner sums them and pushes the sum back to
-              everyone.
-hier-2stage   8 cores, blocks of at least HIER_2STAGE_MIN_ROWS rows above
-              ONE_SHOT_MAX_BYTES. 4-step hierarchical reduce-scatter +
-              all-gather: intra-chip RS (rows, hidden/2) with `me ^ 1` ->
-              4-chip RS (rows, hidden/8) with `me ^ {2, 4, 6}` -> 4-chip AG
-              -> intra-chip AG. Cuts inter-chip DMA count and inter-chip
-              bytes in half compared to flat two-shot.
-
-The hierarchical forms take mesh indices 2k and 2k + 1 to be the two cores of
-one chip, as on a TPU7x host. That placement only makes them fast: on any
-other, every core's block is still summed exactly once. They round the
-intra-chip partial sums to the input dtype before the inter-chip stage, so a
-result is rounded twice (the bound the kernel tests check); the flat forms sum
-in float32 and round once.
-"""
+"""All-reduce of a small bf16 [rows, hidden] block as one Pallas kernel over ICI.
+Its forms and rounding are described in docs/user_guide/parallelism.md; the
+hierarchical forms are fast when mesh indices 2k and 2k + 1 share a chip."""
 
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
@@ -58,6 +27,7 @@ from vllm_torchtpu.kernels.experimental.small_collectives.common import (
     split_rank,
     sum_slots,
     wait_bytes_of,
+    xor_tree_sum,
 )
 
 # One-shot up to this many bytes per core, two-shot above: one-shot transfers
@@ -144,11 +114,8 @@ def _oneshot_xor(x, n, axis, rank, collective_id):
                 axis,
                 dict_ids,
             )
-        acc = x_ref[...].astype(jnp.float32)
         wait_bytes_of(arrivals, recv_sem)
-        for k in range(n - 1):
-            acc = acc + arrivals[k].astype(jnp.float32)
-        o_ref[...] = acc.astype(o_ref.dtype)
+        o_ref[...] = xor_tree_sum(x_ref[...], arrivals, n).astype(o_ref.dtype)
         wait_bytes_of(arrivals, send_sem)
 
     scratch = [
@@ -168,11 +135,8 @@ def _oneshot_xor(x, n, axis, rank, collective_id):
 
 
 def _hier_halves(x, n, axis, rank, collective_id):
-    """3-stage topology-aware column-half (rows, hidden // 2) all-reduce on 8 cores:
-    Stage 1: Intra-chip RS of (rows, half) with `me ^ 1` directly from `x_ref`.
-    Stage 2: Inter-chip 4-way all-reduce of (rows, half) across `me ^ {2, 4, 6}`.
-    Stage 3: Intra-chip AG of (rows, half) with `me ^ 1` directly into `o_ref`.
-    """
+    """8 cores: reduce-scatter of column halves with ``me ^ 1``, all-reduce of the
+    halves across ``me ^ {2, 4, 6}``, all-gather back with ``me ^ 1``."""
     rows, hidden = x.shape
     half = hidden // 2
     dict_ids = rank is not None
@@ -249,11 +213,9 @@ def _hier_halves(x, n, axis, rank, collective_id):
                 axis,
                 dict_ids,
             )
-        acc = s2_send[...].astype(jnp.float32)
         wait_bytes_of(s2_recv, recv2)
-        for s in range(3):
-            acc = acc + s2_recv[s].astype(jnp.float32)
-        final_half = acc.astype(o_ref.dtype)
+        # Slot s - 1 holds chip (me >> 1) ^ s's partial: the same tree per chip.
+        final_half = xor_tree_sum(s2_send[...], s2_recv, 4).astype(o_ref.dtype)
 
         @pl.when(subcore == 0)
         def _():
@@ -355,17 +317,8 @@ def _twoshot(x, n, axis, rank, collective_id):
 
 
 def _hier_2stage_rs_ag(x, n, axis, rank, collective_id):
-    """4-step hierarchical Reduce-Scatter + All-Gather on 8 cores (4 chips x 2
-    cores/chip):
-    Step 1 (Intra-chip RS): exchange (rows, hidden/2) with `me ^ 1` (1 intra-chip
-      DMA) -> sum (rows, hidden/2).
-    Step 2 (4-Chip RS): split (rows, hidden/2) into 4x (rows, hidden/8), exchange
-      3 slices with `me ^ {2, 4, 6}` (3 inter-chip DMAs) -> sum (rows, hidden/8).
-    Step 3 (4-Chip AG): push (rows, hidden/8) to `me ^ {2, 4, 6}` (3 inter-chip
-      DMAs) -> assemble (rows, hidden/2).
-    Step 4 (Intra-chip AG): push (rows, hidden/2) to `me ^ 1` (1 intra-chip DMA)
-      -> write (rows, hidden).
-    """
+    """8 cores: reduce-scatter of column halves with ``me ^ 1``, then of eighths
+    across ``me ^ {2, 4, 6}``, then the two all-gathers in reverse order."""
     rows, hidden = x.shape
     half = hidden // 2
     own = hidden // n
@@ -518,17 +471,9 @@ def _hier_2stage_rs_ag(x, n, axis, rank, collective_id):
 def small_all_reduce(
     x, *, num_cores, axis, rank=None, form=None, collective_id=COLLECTIVE_ID
 ):
-    """The sum of ``x`` over the ``num_cores`` cores of mesh axis ``axis``,
-    inside a shard_map over that axis.
-
-    Args:
-      x: [rows, hidden], this core's block; hidden a multiple of
-        num_cores * LANES.
-      rank: int32 [1], this core's index on the axis as data (the torch
-        bridge), or None to read it from the axis.
-      form: "oneshot", "oneshot_xor", "hier_halves", "twoshot", or
-        "hier_2stage"; by default ``dispatch_form_for`` the block.
-    """
+    """The sum of ``x`` (hidden a multiple of num_cores * LANES) over the cores of
+    mesh axis ``axis``, in a shard_map. ``rank``: this core's index as int32 [1]
+    data, or None to read the axis; ``form``: by default ``dispatch_form_for``."""
     rows, hidden = x.shape
     if hidden % (num_cores * LANES):
         raise ValueError(
