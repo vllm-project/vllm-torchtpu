@@ -113,6 +113,8 @@ def test_owner_output_mode_rejects_invalid_value(monkeypatch):
         (False, True, 0, jnp.bfloat16, 5120, 10, 256, None, 16, "v3"),
         (False, True, 0, jnp.bfloat16, 5120, 10, 300, None, 16, None),
         (False, True, 0, jnp.bfloat16, 7168, 10, 2048, None, 16, "v3"),
+        (False, True, 0, jnp.bfloat16, 4096, 10, 2048, None, "tpu8t", "v3"),
+        (False, True, 0, jnp.bfloat16, 7168, 10, 2048, None, "tpu8t", None),
         (False, True, 0, jnp.bfloat16, 4096, 1, 2048, None, 16, None),
         (False, True, 0, jnp.bfloat16, 4096, 1, 4096, None, 16, None),
         (False, True, 0, jnp.bfloat16, 4096, 2, 2048, None, 16, "v3"),
@@ -157,6 +159,8 @@ def test_owner_output_mode_rejects_invalid_value(monkeypatch):
         "width-5120-tokens-256",
         "width-5120-tokens-300-padded",
         "width-7168",
+        "tpu8t-width-4096",
+        "tpu8t-width-7168-over-sparse-core-vmem",
         "topk-1",
         "topk-1-large",
         "topk-2",
@@ -192,12 +196,19 @@ def test_moe_gmm_uses_selected_ragged_gather_reduce(
     sc_info = (
         None
         if sc_lanes in (None, "no-tpu-info")
-        else types.SimpleNamespace(num_lanes=sc_lanes, num_cores=2, num_subcores=16)
+        else types.SimpleNamespace(
+            num_lanes=sc_lanes,
+            num_cores=2,
+            num_subcores=16,
+            vmem_capacity_bytes=512 << 10,
+        )
     )
 
     def get_tpu_info():
         if sc_lanes == "no-tpu-info":
             raise ValueError("unsupported device kind")
+        if sc_lanes == "tpu8t":
+            return pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_8T, 1)
         return types.SimpleNamespace(
             chip_version=pltpu.ChipVersion.TPU_7X,
             sparse_core=sc_info,

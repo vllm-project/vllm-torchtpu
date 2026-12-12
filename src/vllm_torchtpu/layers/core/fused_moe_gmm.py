@@ -592,17 +592,19 @@ def moe_gmm(
         ):
             # The kernel pads destination tokens to one 64-token block per
             # SparseCore row partition: require at least one full block and
-            # padding of at most half the batch.
+            # padding of at most half the batch. No alignment means no column
+            # split of this width fits a subcore's VMEM.
             alignment = token_block_alignment(gmm2_res.shape[-1], tpu_info)
-            padded_tokens = -(-num_tokens // alignment) * alignment
-            if num_tokens >= alignment and padded_tokens * 2 <= num_tokens * 3:
-                return ragged_gather_reduce_v3(
-                    gmm2_res,
-                    argsort_revert_indices,
-                    topk_weights_flat,
-                    valid_mask_flat,
-                    reduce_group_size=topk,
-                ).astype(x.dtype)
+            if alignment is not None and num_tokens >= alignment:
+                padded_tokens = -(-num_tokens // alignment) * alignment
+                if padded_tokens * 2 <= num_tokens * 3:
+                    return ragged_gather_reduce_v3(
+                        gmm2_res,
+                        argsort_revert_indices,
+                        topk_weights_flat,
+                        valid_mask_flat,
+                        reduce_group_size=topk,
+                    ).astype(x.dtype)
     if use_ep and use_sparse_core:
         if argsort_revert_indices.size <= onehot_moe_permute_threshold:
             # Use onehot + matmul for unpermutation, which can be faster
