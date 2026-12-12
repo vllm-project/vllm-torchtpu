@@ -314,6 +314,13 @@ include = ["vllm_torchtpu*"]
 
 [tool.setuptools_scm]
 
+[tool.uv]
+# vLLM lists ninja for CUDA JIT compilation; on TPU it is never used at
+# runtime.  The deps-builder Dockerfile stage already carries the ninja-build
+# apt package for compiling C extensions.  Excluding the pip package keeps it
+# out of the base/prod Docker images (run_prod_serve_smoke.sh asserts absence).
+override-dependencies = ["ninja ; python_version < '0'"]
+
 # Default PyPI serves Linux x86_64 wheels of torch and torchvision built with
 # CUDA, which pulls gigabytes of unnecessary nvidia-* runtime dependencies onto
 # TPU hosts. Pin them to the official PyTorch CPU index while resolving all
