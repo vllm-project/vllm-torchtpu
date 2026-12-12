@@ -1845,3 +1845,29 @@ class TestPrecompileAndTPU:
         assert torch.equal(tpu_tbl_adv.cpu(), cpu_tbl_adv)
         assert torch.equal(out_p_tpu.cpu(), out_p_cpu)
         assert torch.equal(tpu_tbl.cpu(), cpu_tbl)
+
+
+def test_tracker_accepts_int32_array_prompts():
+    """A prompt sent as an int32 array (compact new-request tokens) gives the
+    same state as the list, with no truth-value test on the array."""
+    tracker = ThinkingBudgetTracker(
+        _reasoning_config(list(QWEN3_START), list(QWEN3_END)),
+        max_num_reqs=4,
+        device=torch.device("cpu"),
+    )
+    prompt = [1, *QWEN3_START, 5]
+    array = np.asarray(prompt, dtype=np.int32)
+    tracker.add("list", SamplingParams(thinking_token_budget=2), prompt)
+    tracker.add("array", SamplingParams(thinking_token_budget=2), array)
+    assert tracker.requests["list"] == tracker.requests["array"] == 2
+    markers = tracker._markers
+    assert compute_sequence_state(array, 2, markers) == compute_sequence_state(
+        prompt, 2, markers
+    )
+    # The cold-reseed / resumed-request path reads CachedRequestState's prompt.
+    from_list = _request_state("list", prompt, None, output_token_ids=[7])
+    from_array = _request_state("array", prompt, None, output_token_ids=[7])
+    from_array.prompt_token_ids = array
+    assert thinking_budget_tracker._compute_request_state(
+        from_array, 2, markers
+    ) == thinking_budget_tracker._compute_request_state(from_list, 2, markers)
