@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import dataclasses
 import math
 import os
 import subprocess
@@ -30,6 +31,7 @@ from vllm.config import (
     LoRAConfig,
     ModelConfig,
     ParallelConfig,
+    PassConfig,
     VllmConfig,
 )
 from vllm.config.aux_output import AuxOutputConfig
@@ -428,6 +430,37 @@ class TestTpuPlatform:
             # deployments alike.
             vllm_config.kv_transfer_config = MagicMock()
             assert unified_kv_layout_enabled(vllm_config)
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_disables_cuda_pass_config_attrs(
+        self, mock_prepare_env, mock_apply_patches, vllm_config
+    ):
+        all_pass_attrs = (
+            "fuse_norm_quant",
+            "fuse_act_quant",
+            "fuse_attn_quant",
+            "eliminate_noops",
+            "fuse_allreduce_rms",
+            "fuse_act_padding",
+            "fuse_rope_kvcache",
+            "fuse_rope_kvcache_cat_mla",
+            "fuse_qk_norm_rope_kvcache",
+            "enable_qk_norm_rope_fusion",
+            "fuse_mla_dual_rms_norm",
+        )
+        pass_config_fields = {f.name for f in dataclasses.fields(PassConfig)}
+        for attr in all_pass_attrs:
+            assert attr in pass_config_fields
+
+        vllm_config.compilation_config.pass_config = PassConfig(
+            **{attr: True for attr in all_pass_attrs}
+        )
+        TpuPlatform.check_and_update_config(vllm_config)
+        for attr in all_pass_attrs:
+            assert getattr(vllm_config.compilation_config.pass_config, attr) is False
 
     @pytest.mark.parametrize("method", ["block", "fly"])
     @patch("vllm_torchtpu.patch_registry.apply")
