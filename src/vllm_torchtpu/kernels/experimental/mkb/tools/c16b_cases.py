@@ -355,6 +355,8 @@ def operands(t, cfg, g: Geom, layer=0):
 W_NAMES = ("norm_w", "gate_w", "bias", "sh_w1", "sh_s1", "sh_w2", "sh_s2", "ep_w13", "ep_s13", "ep_w2", "ep_s2",
            "ep_rx_moves")
 CARRY = {"moe_out": "xa", "residual": "residual"}
+if os.environ.get("MKB_C16B_NOCHAIN") == "1":  # xa fixed across chained calls (routing stays as built)
+    CARRY = {"residual": "residual"}
 
 
 def _geom_check(t, cfg):
@@ -396,8 +398,11 @@ def mkb_ep_block_c16(t, cfg):
     g = _geom_check(t, cfg)
     ops = operands(t, cfg, g)
     form = served_ar_form(t, g.h, g.ep)
+    sel = os.environ.get("MKB_C16B_AR", "served")
+    if sel.startswith("hier_"):  # force a two-level form at every T (T16 localization)
+        form, sel = sel, "served"
     tab = None
-    if os.environ.get("MKB_C16B_AR", "served") == "served" and form.startswith("hier_") and not cfg.interpret:
+    if sel == "served" and form.startswith("hier_") and not cfg.interpret:
         tab = _ar_args(g.ep, g.h)[5]
 
     def fn(o):
