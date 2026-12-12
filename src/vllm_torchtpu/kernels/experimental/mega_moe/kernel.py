@@ -109,10 +109,16 @@ def _ar2l_split(ar2l, cw):
 # TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS); its layout table (tp_all_reduce_rh.layout_table) is the tab_ref lead.
 RH_MODES = ("bf16", "i8", "i8rs")
 RH_DEFAULT_PARTS = 2
+# The `hier` tuple of mega_moe() (and LayerGeom.moe_hier / ep_stage hier) also takes the bare "rh": the served RH
+# kernel's default form, rh_bf16@RH_DEFAULT_PARTS.
+HIER_MODES = ("ag", "full", "rh")
 
 
 def rh_form(form):
-    """'rh_i8@2' -> ('i8', 2); None for any other form (flat None, hier 'ag' / 'full')."""
+    """'rh_i8@2' -> ('i8', 2); 'rh' -> ('bf16', RH_DEFAULT_PARTS); None for any other form (flat None, hier 'ag' /
+    'full')."""
+    if form == "rh":
+        return "bf16", RH_DEFAULT_PARTS
     if not (isinstance(form, str) and form.startswith("rh_")):
         return None
     base, _, p = form.partition("@")
@@ -176,15 +182,21 @@ def _rh_bytes(mode, mp, cw):
     return sum(_nbytes(s.shape, s.dtype) for s in _rh_scratch(mode, mp, cw))
 
 
-def _rh_all_reduce(src, dst, recv, red, xs, sems, tab_ref, me, mode, parts, under=None):
+def _rh_all_reduce(src, dst, recv, red, xs, sems, tab_ref, me, mode, parts, under=None, on_chunk=None):
     """tp_all_reduce_rh's protocol on Kernel A's buffers: src [mp, h] (VMEM) summed over the 8 ranks into dst
     [mp, h]; returns the sends to wait. Mode bf16 = the served `_call` (mode bf16), i8 / i8rs = `_call_q` (q_ag /
     not): the same partners (tab_ref = tp_all_reduce_rh.layout_table), send order, column parts and arithmetic, so
     the served kernel's bits. recv / red: the flat protocol's [8, mp, cw] / [mp, cw] buffers (s1_in = recv[0:4];
     bf16 also s2_src = recv[4:6], s2_in = recv[6:8], red = red); xs: _rh_scratch(mode). No barrier round: the call's
     entry barrier covers all ranks, and the two all-reduces of a call use disjoint buffers and semaphores. under:
-    issued once the stage-1 (d2d) sends are in flight."""
+    issued once the stage-1 (d2d) sends are in flight. on_chunk(k): called once per reduced chunk k of dst as its
+    final bf16 values land (the owned chunk once its all-gather sends are issued, then the stage-3 partner's, the
+    stage-2 partner's two, the sibling's four), so the qkvn epilogue overlaps the remaining receives."""
     T = rh_ar
+
+    def landed(k):
+        if on_chunk is not None:
+            on_chunk(k)
     mp, h = src.shape
     w = h // T._N
     parts = T.parts_for(w, parts)
@@ -269,17 +281,20 @@ def _rh_all_reduce(src, dst, recv, red, xs, sems, tab_ref, me, mode, parts, unde
             for a, dev in enumerate((p3, p2, sib)):
                 sends.append(remote(part(red, p), col(dst, own, p), sem("ag_send", a, p), sem("ag_recv", own, p),
                                     dev))
+        landed(own)
         for p in range(parts):
             got = col(dst, p3own, p)
             wait(got, sem("ag_recv", p3own, p))
             sends.append(remote(got, got, sem("ag_send", 3, p), sem("ag_recv", p3own, p), p2))
             sends.append(remote(got, got, sem("ag_send", 4, p), sem("ag_recv", p3own, p), sib))
+        landed(p3own)
         for i in range(2):
             k = tab_ref[T.ORDER + i, me]
             for p in range(parts):
                 got = col(dst, k, p)
                 wait(got, sem("ag_recv", k, p))
                 sends.append(remote(got, got, sem("ag_send", 5 + i, p), sem("ag_recv", k, p), sib))
+            landed(k)
     else:
         q_ag = mode == "i8"
         (s2_src_q, s2_src_s, s2_keep, s2_in_q, s2_in_s, s3_src_q, s3_src_s, s3_keep, s3_in_q, s3_in_s,
@@ -347,6 +362,7 @@ def _rh_all_reduce(src, dst, recv, red, xs, sems, tab_ref, me, mode, parts, unde
                 for a, dev in enumerate((p3, p2, sib)):
                     sends.append(remote(part(red8, p), col(dst, own, p), sem("ag_send", a, p),
                                         sem("ag_recv", own, p), dev))
+        landed(own)
         if q_ag:
             # p3's chunk (int8): into dst, on to p2 (int8) and the sibling (bf16).
             slot = lax.rem(p3own, 4)
@@ -360,6 +376,7 @@ def _rh_all_reduce(src, dst, recv, red, xs, sems, tab_ref, me, mode, parts, unde
                 sends.append(remote(part(ags.at[slot], p), part(ags.at[slot], p), sem("ag_send", 6, p),
                                     sem("agq_recv", 2 * slot + 1, p), p2))
                 sends.append(remote(got, got, sem("ag_send", 7, p), sem("ag_recv", p3own, p), sib))
+            landed(p3own)
             for i in range(2):  # p2's owned chunk and its p3's (int8)
                 k = tab_ref[T.ORDER + i, me]
                 slot = lax.rem(k, 4)
@@ -369,22 +386,26 @@ def _rh_all_reduce(src, dst, recv, red, xs, sems, tab_ref, me, mode, parts, unde
                     got = col(dst, k, p)
                     got[...] = get_q(agq.at[slot], ags.at[slot], p).astype(BF16)
                     sends.append(remote(got, got, sem("ag_send", 8 + i, p), sem("ag_recv", k, p), sib))
+                landed(k)
         else:
             for p in range(parts):
                 got = col(dst, p3own, p)
                 wait(got, sem("ag_recv", p3own, p))
                 sends.append(remote(got, got, sem("ag_send", 3, p), sem("ag_recv", p3own, p), p2))
                 sends.append(remote(got, got, sem("ag_send", 4, p), sem("ag_recv", p3own, p), sib))
+            landed(p3own)
             for i in range(2):
                 k = tab_ref[T.ORDER + i, me]
                 for p in range(parts):
                     got = col(dst, k, p)
                     wait(got, sem("ag_recv", k, p))
                     sends.append(remote(got, got, sem("ag_send", 5 + i, p), sem("ag_recv", k, p), sib))
+                landed(k)
     for i in range(4):  # the sibling's half (bf16)
         k = tab_ref[T.SIBORDER + i, me]
         for p in range(parts):
             wait(col(dst, k, p), sem("ag_recv", k, p))
+        landed(k)
     return sends
 # kernels/router_topk.NEG / layers/core/rowmax_topk.NEG
 _NEG = -3.0e38
@@ -600,16 +621,18 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         With shot (an [n, mp, h] VMEM ref, flat only): one round instead of two, every rank sends its whole
         partial to every peer and sums the n partials in rank order in f32 (the reduce-scatter's bits). under: vector
         work with no dependence on the reduction, issued once the first round's sends are in flight. on_chunk(t)
-        (flat only): called for each reduced column chunk t of dst as it lands in the all-gather (this rank's own
-        chunk first, right after the reduce-scatter), so vector work on it overlaps the remaining receives."""
-        assert on_chunk is None or (hier is None and shot is None and not local), "on_chunk: flat protocol only"
+        (flat, hier or rh, not shot / local): called once for each reduced column chunk t of dst as it lands in the
+        all-gather (this rank's own chunk first, right after the reduce-scatter; under hier then the 3 chunks from
+        the same-index cores, then the sibling's 4; under rh the stage-3 partner's, the stage-2 partner's two, then
+        the sibling's 4), so vector work on it overlaps the remaining receives."""
+        assert on_chunk is None or (shot is None and not local), "on_chunk: flat, hier or rh protocol, no shot / local"
         if local:  # timing only: no remote transfer, own partial only
             dst[...] = src[...]
             if under is not None:
                 under()
             return []
-        if rh is not None:  # tp_all_reduce_rh's protocol (sems: its flat semaphore array; no shot / on_chunk)
-            return _rh_all_reduce(src, dst, recv, red, sib_in, sems, tab_ref, me, rh[0], rh[1], under)
+        if rh is not None:  # tp_all_reduce_rh's protocol (sems: its flat semaphore array; no shot)
+            return _rh_all_reduce(src, dst, recv, red, sib_in, sems, tab_ref, me, rh[0], rh[1], under, on_chunk)
         if hier is None:  # the flat protocol's 4 semaphore rows only (no hier rows allocated)
             rs_send, rs_recv, ag_send, ag_recv = (sems.at[i] for i in range(4))
         else:
@@ -746,6 +769,8 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         else:
             flat_reduce_scatter(sends)
         mine[...] = red[...]
+        if on_chunk is not None:
+            on_chunk(owner(me))
         # 3. ICI all-gather of the owned chunk to the same-index cores, and its copy to the sibling.
         for mask in _PEERS:
             c = pltpu.make_async_remote_copy(red, mine, ag_send.at[mask], ag_recv.at[pos],
@@ -765,9 +790,13 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
                                              device_id_type=_MESH)
             c.start()
             sends.append(c)
+            if on_chunk is not None:  # after the forward is issued: the sibling's copy is not delayed
+                on_chunk(owner(tab_ref[_AT + q, me]))
         for q in range(_CHIPS):
             got = chunk(dst, owner(tab_ref[_AT + q, sib]))
             pltpu.make_async_copy(got, got, fwd_recv.at[q]).wait_recv()
+            if on_chunk is not None:
+                on_chunk(owner(tab_ref[_AT + q, sib]))
         return sends
 
     # 1. all-reduce of the o_proj partial.
@@ -1156,14 +1185,11 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     qkvn = nq > 0
     rh = rh_form(hier)
     if rh is not None:
-        if qkvn:
-            raise ValueError("rh all-reduce with qkvn: not supported (the qkvn epilogue overlaps the flat protocol's "
-                             "all-gather chunk by chunk); use qkvn=False (nq=0) or the flat form")
         assert ar_shot == 0, "rh all-reduce: no ar_shot"
         assert n == rh_ar._N and rh_ar.supported(mp, h), ("rh all-reduce layout", n, mp, h)
         assert rh[0] not in rh_ar.Q_MODES or rh_ar.q_supported(mp), ("rh int8 mode: rows % 64 (rh_normalize)", mp)
-    assert not qkvn or (layers == 1 and not debug and not hier and not ar_shot & 2 and ar2l is None
-                        and not parse_probe(probe)[0]), "qkvn: one layer, flat second all-reduce, no probe"
+    assert not qkvn or (layers == 1 and not debug and not ar_shot & 2 and ar2l is None
+                        and not parse_probe(probe)[0]), "qkvn: one layer, no one-shot second all-reduce, no probe"
     k = h
     nch = (rows - k) // fs
     assert nch * f2 == h, (rows, k, fs, h)
@@ -1320,13 +1346,15 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     hier = (layout table, mode, min_rows, max_rows) (tp_all_reduce_hier.layout_table, "ag" | "full";
     TPU_TP_PALLAS_ALL_REDUCE_HIER_{MODE,MIN_ROWS,ROWS}) or None: when the padded rows are in [min_rows, max_rows]
     and n == 8, both all-reduces run the two-level protocol in-kernel, with the bits of the served two-level
-    kernel (full: not the flat kernel's); otherwise the flat protocol.
+    kernel (full: not the flat kernel's); otherwise the flat protocol. Mode "rh" (or an "rh_<mode>[@parts]" form;
+    table: tp_all_reduce_rh.layout_table) runs the RH protocol below on those rows instead.
 
     rh = (layout table, mode, parts, min_rows[, max_rows]) (tp_all_reduce_rh.layout_table, "bf16" | "i8" | "i8rs";
     TPU_TP_PALLAS_ALL_REDUCE_RH_{MODE,PARTS,MIN_ROWS,MAX_ROWS}) or None: when the padded rows are in [min_rows,
     max_rows], n == 8 and the RH layout applies, both all-reduces run tp_all_reduce_rh's protocol in-kernel with
     its bits (int8 modes on rows % 64 != 0 run bf16, as served); it takes precedence over hier (served order).
-    Not with qkv_next or ar_shot.
+    Not with ar_shot. qkv_next composes with every all-reduce form (flat, hier, rh): its epilogue consumes the
+    second all-reduce's chunks in the protocol's landing order.
 
     second (timing probe, M1): a second layer's (x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     tw, ts, row_mask) run in the same call after this one (_kernel_x2); returns that layer's two outputs only.
@@ -1398,9 +1426,12 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
             hier_mode, tab = rh_normalize(f"rh_{r_mode}@{int(r_parts)}", mp, h, n), jnp.asarray(r_tab, jnp.int32)
     if hier is not None and hier_mode is None:
         h_tab, h_mode, h_min, h_max = hier
-        if h_mode not in hier_ar.MODES:
+        if rh_form(h_mode) is not None:  # "rh" / "rh_<mode>[@parts]": the RH protocol on these rows
+            if n == rh_ar._N and h_min <= mp <= h_max and rh_ar.supported(mp, h):
+                hier_mode, tab = rh_normalize(h_mode, mp, h, n), jnp.asarray(h_tab, jnp.int32)
+        elif h_mode not in hier_ar.MODES:
             raise ValueError(h_mode)
-        if n == hier_ar._N and h_min <= mp <= h_max and h % (n * 128) == 0:
+        elif n == hier_ar._N and h_min <= mp <= h_max and h % (n * 128) == 0:
             hier_mode, tab = h_mode, jnp.asarray(h_tab, jnp.int32)
     call = _build(n, mp, h, e, topk, int(sh_w1.shape[-1]), rows, int(ts.shape[-2]), f2, slots, float(eps),
                   float(routed_scale), bool(gate_ek), router_prec, bool(bd2), bool(debug), mutate, act,

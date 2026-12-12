@@ -235,6 +235,8 @@ class Plan:
     groups: list = dataclasses.field(default_factory=list)  # full mode: (sites, qkvn) per MKB call
     norm_keys: dict = dataclasses.field(default_factory=dict)  # mkb name -> norm_hoist stack key (NORM_STACK)
     attn_kind: str = "c16"  # mode attn: ATTN_KINDS
+    ar_tab: tuple = ()  # MK_MOE_AR full|ag: the served tp_all_reduce_hier layout table ([7, n] i32 rows), () = flat
+    rh_tab: tuple = ()  # MK_MOE_AR rh*: the served tp_all_reduce_rh layout table ([13, n] i32 rows)
 
 
 def plan_of(model: Any) -> Plan | None:
@@ -390,7 +392,9 @@ def arm(model: Any) -> int:
         sites.append(LayerSite(i, ly, kind, int(attn.scale_row0), l0, nxt, tuple(offs) + noffs))
     plan = Plan(first=first, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=tp.world_size,
                 mode=mode(), stack=stack, aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()),
-                norm_keys=norm_keys)
+                norm_keys=norm_keys,
+                ar_tab=_ar_tab(armed) if any(not mega_moe_kernel_rh(m) for m in moe_ar_map().values()) else (),
+                rh_tab=_ar_tab(armed, 6) if any(mega_moe_kernel_rh(m) for m in moe_ar_map().values()) else ())
     plan.prologue_op = _build_prologue_op(plan)
     plan.groups = _groups(sites, set(plan.aux), max(1, int(envs.TPU_MINIMAX_M3_MK_BACKBONE_NL)))
     for g in plan.groups:
@@ -404,6 +408,58 @@ def arm(model: Any) -> int:
                    len(plan.groups), [f"{g[0][0].idx}-{g[0][-1].idx}{'' if g[1] else '*'}" for g in plan.groups],
                    len(plan.ops), list(stack) or "-", MAX_TOKENS, time.perf_counter() - t0)
     return len(sites)
+
+
+def mega_moe_kernel_rh(mode: str) -> bool:
+    """An rh form ("rh" = "rh_bf16@2", "rh_<bf16|i8|i8rs>[@parts]") of the Kernel A all-reduce."""
+    from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk
+
+    return mk.rh_form(mode) is not None
+
+
+def moe_ar_map() -> dict:
+    """TPU_MINIMAX_M3_MK_MOE_AR "T:mode,..." -> {padded T: mode}, mode full | ag (two-level) | rh (recursive
+    halving bf16, 2 parts: the served RH bits) | rh_<bf16|i8|i8rs>[@parts]; unlisted T: flat (the served Kernel A
+    form)."""
+    out = {}
+    for item in str(envs.TPU_MINIMAX_M3_MK_MOE_AR or "").split(","):
+        if not item.strip():
+            continue
+        t, _, mode = item.strip().partition(":")
+        try:
+            ok = mode in ("full", "ag") or mega_moe_kernel_rh(mode)
+        except ValueError:
+            ok = False
+        if not ok:
+            raise ValueError(f"TPU_MINIMAX_M3_MK_MOE_AR={envs.TPU_MINIMAX_M3_MK_MOE_AR!r}: "
+                             "T:full|ag|rh|rh_<bf16|i8|i8rs>[@parts],...")
+        out[int(t)] = mode
+    return out
+
+
+def moe_ar_at(t: int, c: Any, h: int) -> tuple:
+    """(mode, layout table) of a Kernel A / EP call's all-reduces at padded T, or (None, ()) for flat. rh forms come
+    back normalized (mega_moe kernel rh_normalize: int8 modes on T % 64 != 0 run bf16, as served)."""
+    from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk
+
+    mode = moe_ar_map().get(int(t))
+    if mode is None:
+        return None, ()
+    rh = mega_moe_kernel_rh(mode)
+    tab = c.rh_tab if rh else c.ar_tab
+    if not tab:
+        raise RuntimeError(f"TPU_MINIMAX_M3_MK_MOE_AR {t}:{mode}: the served {'rh' if rh else 'hier'} all-reduce is "
+                           "not armed (no layout table)")
+    if rh:
+        mode = mk.rh_normalize(mode, mk.padded_rows(int(t)), int(h), c.n)
+    return mode, tab
+
+
+def _ar_tab(armed: Any, at: int = 5) -> tuple:
+    """A layout table of the served Pallas all-reduce (op_args 5: the two-level kernel's, 6: the RH kernel's), as
+    nested tuples, or () when that kernel is not armed."""
+    tab = armed.op_args[at] if len(armed.op_args) > at else None
+    return () if tab is None else tuple(tuple(int(x) for x in row) for row in tab)
 
 
 def _attn_refusal(attn: Any) -> str | None:
@@ -528,7 +584,7 @@ def _site_key(plan: Plan, s: LayerSite, moe_offset: int) -> tuple:
     statics = s.layer.__dict__.get("_mega_moe_statics")
     return (s.kind, plan.mode, s.row0, s.offsets, s.layer is s.nxt, float(nxt_norm.variance_epsilon),
             statics if s.kind == "ka" else None, moe_offset if s.kind == "ep" else 0,
-            tuple(mega_moe.options()))
+            tuple(mega_moe.options()), tuple(sorted(moe_ar_map().items())))
 
 
 # --------------------------------------------------------------------------------------------- the anchor op
@@ -751,6 +807,8 @@ class SiteCfg:
     row0s: tuple = ()  # one static scale row0 per layer of the call (nl = len); () = (row0,)
     unstack: tuple = ()  # STACKED / EP_STACKED names passed per layer (RESTACK=0)
     qkvn: bool = True  # False: the call returns (MoE output, residual) for a served front / the final norm
+    ar_tab: tuple = ()  # MK_MOE_AR full|ag: Plan.ar_tab (the served hier all-reduce layout table), () = flat only
+    rh_tab: tuple = ()  # MK_MOE_AR rh*: Plan.rh_tab
 
 
 def _nl(c: SiteCfg) -> int:
@@ -779,7 +837,8 @@ def _site_cfg(plan: Plan, s: LayerSite, moe_offset: int) -> SiteCfg:
         plus_one=bool(statics[0]) if statics else False,
         plus_one2=getattr(s.nxt.input_layernorm, "_hoisted_weight_f32", None) is None,
         moe_offset=int(moe_offset), decode_rows=int(attn.decode_rows),
-        unstack=tuple(x for x in per_names if x in ("tw", "ts") or x.startswith("ep_")))
+        unstack=tuple(x for x in per_names if x in ("tw", "ts") or x.startswith("ep_")),
+        ar_tab=plan.ar_tab if s.kind in ("ka", "ep") else (), rh_tab=plan.rh_tab if s.kind in ("ka", "ep") else ())
 
 
 LAYER_FIXED = SMEM_NAMES + ("l0", "qkv", "res", "cos_sin", "table", "words", "pos", "mask", "sl", "bt", "cu", "dr",
@@ -911,7 +970,11 @@ def layer_body(c: SiteCfg):
 
         def grp(nm):  # a STACKED / EP_STACKED group's one-layer view (stacked: drop the leading L)
             return per[nm] if nm in per else stk[nm][0]
-        moe, kp = None, None
+        moe, kp, extra_smem = None, None, []
+        # Kernel A / EP: both in-kernel all-reduces flat (the served Kernel A form), two-level or RH (MK_MOE_AR)
+        mhier, mtab = (None, ()) if c.moe_kind == ly.ATTN else moe_ar_at(t, c, h)
+        if mhier:
+            extra_smem = [jnp.asarray(mtab, I32)]
         if c.moe_kind == ly.ATTN:
             moe = ly.ATTN
         elif c.moe_kind == "ep":
@@ -921,14 +984,14 @@ def layer_body(c: SiteCfg):
                                     num_moves=grp("ep_rx_moves").shape[-1] // 2, rank_axis=c.axis, nq=nq_out,
                                     qkvn_eps=c.qkvn_eps, topk=c.topk_e, routed_scale=c.routed_scale, eps=c.eps,
                                     gate_dtype=grp("ep_gate").dtype, moe_offset=c.moe_offset,
-                                    interpret=c.interpret)
+                                    interpret=c.interpret, hier=mhier)
         else:
             kp = _ka_parts(n=c.n, t=t, h=h, gate_w=per["gate_w"], w1=w1, tw=grp("tw"), ts=grp("ts"), nq=nq_out,
                            qkvn_eps=c.qkvn_eps, topk=c.topk_e, routed_scale=c.routed_scale, eps=c.eps, opts=c.opts,
-                           axis=c.axis, interpret=c.interpret)
+                           axis=c.axis, interpret=c.interpret, hier=mhier)
         geom = ly.LayerGeom(t=t, h=h, nq_heads=c.hq, d=c.d, rotary=cos_sin.shape[1], nq=nq, q_pad=q_pad.shape[0],
                             max_tiles=max_tiles.shape[0], pages_per_seq=pps, max_runs=max_runs, e=mk_e(per, stk),
-                            is2=int(w1.shape[-1]) if w1 is not None else 0)
+                            is2=int(w1.shape[-1]) if w1 is not None else 0, moe_hier=mhier or "")
         me = jax.lax.axis_index(c.axis).reshape(1).astype(I32) if c.interpret else None
         call = ly.layers_call(geom, nl, write_parts=wps, fused_parts=fps, ka_parts=kp, idx_scratch=isc,
                               interpret=c.interpret, me=me, moe=moe, stack=c.stack,
@@ -936,7 +999,7 @@ def layer_body(c: SiteCfg):
         partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(c.d, cos_sin.shape[1]))
         shared = dict(qkv=qkv, res=res, cos_sin=cos_sin, partner=partner, factors=factors, table=table,
                       words=words, pos=pos, mask=mask, s_table=_s_table(c.interpret))
-        q2, r2 = call(*[smem[nm] for nm in SMEM_NAMES], l0, *[shared[nm] for nm in ly.SHARED],
+        q2, r2 = call(*[smem[nm] for nm in SMEM_NAMES], l0, *extra_smem, *[shared[nm] for nm in ly.SHARED],
                       *[pl_[nm] for pl_ in pers for nm in c.per_names], *[stk[nm] for nm in c.stk_names])
         return q2[:t_real], r2[:t_real]
 
@@ -984,7 +1047,8 @@ def mk_e(per, stk) -> int:
     return 0
 
 
-def _ka_parts(*, n, t, h, gate_w, w1, tw, ts, nq, qkvn_eps, topk, routed_scale, eps, opts, axis, interpret=False):
+def _ka_parts(*, n, t, h, gate_w, w1, tw, ts, nq, qkvn_eps, topk, routed_scale, eps, opts, axis, interpret=False,
+              hier=None):
     """mega_moe._build(parts=True) with the served op's arguments (models/minimax_m3/mega_moe._jax_body ->
     kernels/experimental/mega_moe/kernel.mega_moe), derived from the operands' shapes."""
     from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk
@@ -1001,7 +1065,7 @@ def _ka_parts(*, n, t, h, gate_w, w1, tw, ts, nq, qkvn_eps, topk, routed_scale, 
     copts = frozenset(o for o in ("sdb", "dsc", "dbc") if o in opts)
     return mk._build(n, mp, h, e, topk, int(w1.shape[-1]), int(rows), int(ts.shape[-2]), int(f2), 3, float(eps),
                      float(routed_scale), True, "bf16", bd2, False, None, "swigluoai", jnp.dtype(gate_w.dtype),
-                     jnp.dtype(tw.dtype), jnp.dtype(w1.dtype), bool(interpret), None, None, 1, wdma, ar_shot,
+                     jnp.dtype(tw.dtype), jnp.dtype(w1.dtype), bool(interpret), None, hier, 1, wdma, ar_shot,
                      bool("gate_pre" in opts), None, 1, axis if "norank" in opts else None, copts, False,
                      wdma_at if wdma else "entry", int(nq), float(qkvn_eps), parts=True)
 
