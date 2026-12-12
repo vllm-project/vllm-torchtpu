@@ -55,7 +55,8 @@ def _command(side: str, recipe: dict, python: str) -> list[str]:
             "-m",
             "tools.rl_parity.backends.trainer_torchtitan",
         ]
-    # TODO: MaxText trainer backend (JAX, its own environment).
+    if backend == "maxtext":
+        return [python, "-m", "tools.rl_parity.backends.trainer_maxtext"]
     raise NotImplementedError(f"{side} backend {backend!r} is not implemented yet.")
 
 
