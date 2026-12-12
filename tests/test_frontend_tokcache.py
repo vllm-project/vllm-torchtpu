@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import gc
+import sys
 import unittest
 import weakref
 from types import SimpleNamespace
@@ -316,6 +317,37 @@ def test_first_unexpected_error_turns_the_cache_off(patched_renderer, monkeypatc
         expected = unpatched(renderer, dict(prompt), params)
         assert renderer._tokenize_prompt(dict(prompt), params) == expected
     assert len(calls) == 1
+
+
+def test_a_failed_tokenizer_import_is_logged(patched_renderer, monkeypatch):
+    """A failed tokenizers import in the cache (a broken pin) is not silent:
+    the wrapper logs the ImportError, every prompt gets vLLM's own tokens,
+    and the cache is not built again."""
+    renderer, unpatched = patched_renderer
+    build = tokcache_mod._build_cache_for
+    builds = []
+
+    def build_without_tokenizers(*args, **kwargs):
+        builds.append(args)
+        with monkeypatch.context() as m:
+            # None in sys.modules makes `from tokenizers import ...` raise.
+            m.setitem(sys.modules, "tokenizers", None)
+            return build(*args, **kwargs)
+
+    monkeypatch.setattr(tokcache_mod, "_build_cache_for", build_without_tokenizers)
+    log = Mock()
+    monkeypatch.setattr(tokcache_mod, "logger", log)
+    params = TokenizeParams(max_total_tokens=None)
+    for n in (1, 2):
+        prompt = {"prompt": _turns(n)}
+        expected = unpatched(renderer, dict(prompt), params)
+        assert renderer._tokenize_prompt(dict(prompt), params) == expected
+    assert len(builds) == 1
+    log.warning.assert_called_once()
+    _, prefix, error_type, error = log.warning.call_args.args
+    assert prefix == tokcache_mod._LOG_PREFIX
+    assert error_type == "ModuleNotFoundError"
+    assert "tokenizers" in str(error)
 
 
 class _SilentLogger:
