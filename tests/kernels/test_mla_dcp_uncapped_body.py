@@ -38,8 +38,8 @@ HEADS, NOPE, TOPK, BZ = 64, 512, 2048, 16
 NAN_BYTE = 0x7F
 
 # kv_len per token, one 16-token grid step per row: rungs 256, 512, 1024 and
-# 2048 (the step's longest row picks it), an all-empty step, and a step with
-# empty tokens beside a full one.
+# 2048 (the step's longest row picks it), an all-empty step, a step with
+# empty tokens beside a full one, and steps between the half and full rungs.
 KV_LENS = np.concatenate(
     [
         np.r_[1, 255, 256, 7, 0, 100, np.arange(10) * 23 + 3],
@@ -48,6 +48,8 @@ KV_LENS = np.concatenate(
         np.r_[2048, 1025, 1500, 0, 2047, np.arange(11) * 151 + 9],
         np.zeros(16, np.int64),
         np.r_[0, 0, 2048, np.zeros(13, np.int64)],
+        np.r_[1100, 1025, 1152, np.arange(13) * 61 + 17],
+        np.r_[1400, 1281, 0, np.arange(13) * 97 + 29],
     ]
 ).astype(np.int32)
 
@@ -87,7 +89,7 @@ def packed_rope_rows(rope_words: np.ndarray) -> np.ndarray:
     return packed.reshape(rope_words.shape[0], -1, 128)
 
 
-def attend(chunk, levers, kv_lens=KV_LENS, seed=0, packed=False, rope=None):
+def attend(chunk, levers, kv_lens=KV_LENS, seed=0, packed=False, rope=None, widths=()):
     tokens = kv_lens.shape[0]
     rng = np.random.default_rng(seed + 1)
     q = jnp.asarray(rng.standard_normal((tokens, HEADS, NOPE)) * 0.5, jnp.bfloat16)
@@ -120,6 +122,7 @@ def attend(chunk, levers, kv_lens=KV_LENS, seed=0, packed=False, rope=None):
             row_levers=levers,
             pre_gathered=(nope, rope, None),
             packed_gather=packed,
+            row_widths=widths,
         )
 
     if rope is None:
@@ -156,6 +159,20 @@ def test_uncapped_dcp_levers_attend_bit_identically(interpret_on_cpu, name):
     assert np.isfinite(out0[live]).all() and np.isfinite(lse0[live]).all()
     np.testing.assert_array_equal(out0[~live], 0)
     assert np.all(lse0[~live] == -np.inf)
+    np.testing.assert_array_equal(out1, out0)
+    np.testing.assert_array_equal(lse1, lse0)
+
+
+WIDTHS = (256, 512, 1024, 1152, 1280, 1536, 1792)
+
+
+@pytest.mark.parametrize("name", sorted(LEVER_SETS) + ["plain"])
+def test_uncapped_dcp_row_widths_attend_bit_identically(interpret_on_cpu, name):
+    """Row widths in place of the kv rungs: each step attends the narrowest
+    width covering its longest kv_len, with the same output and lse."""
+    chunk = gathered_chunk(seed=20261214)
+    out0, lse0 = attend(chunk, ())
+    out1, lse1 = attend(chunk, LEVER_SETS.get(name, ()), widths=WIDTHS, packed=True)
     np.testing.assert_array_equal(out1, out0)
     np.testing.assert_array_equal(lse1, lse0)
 

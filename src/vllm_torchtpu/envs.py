@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     TPU_MLA_DECODE_BODY_LEVERS: str = "1"
     TPU_DCP_MLA_UNCAPPED_BODY: str = "1"
     TPU_DCP_MLA_GATHER_RING_BUFFERS: int = 4
+    TPU_DCP_MLA_UNCAPPED_WIDTHS: str = "1280,1536"
     TPU_DCP_MLA_MIXED_KERNEL_V2: bool = True
     JAX_PLATFORMS: str = ""
     TPU_ACCELERATOR_TYPE: str | None = None
@@ -1220,6 +1221,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # pipeline that gathers each live 1024-slot window whole.
     "TPU_DCP_MLA_GATHER_RING_BUFFERS": env_nonnegative_int(
         "TPU_DCP_MLA_GATHER_RING_BUFFERS", 4
+    ),
+    # Uncapped DCP sparse MLA prefill / mixed chunks: ascending row widths
+    # (multiples of 128 below the top-k) the attention body specializes to in
+    # place of its kv rungs (an eighth, quarter and half of the top-k); a grid
+    # step attends the narrowest width covering its longest kv_len, else the
+    # whole top-k. Each width is one more unrolled body (more than two cost
+    # instruction fetch). Empty = the kv rungs.
+    "TPU_DCP_MLA_UNCAPPED_WIDTHS": lambda: os.getenv(
+        "TPU_DCP_MLA_UNCAPPED_WIDTHS", "1280,1536"
     ),
     # With TPU_DCP_MLA_MIXED_LIVE: attention-body rewrites of the live grid
     # steps -- "1" = the bitwise-identical default set (byte-transpose NOPE

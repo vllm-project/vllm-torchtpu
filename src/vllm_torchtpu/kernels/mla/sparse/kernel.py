@@ -4194,6 +4194,7 @@ def prepare_outputs(
         "decode_body_levers",
         "dcp_body_levers",
         "dcp_gather_ring_buffers",
+        "dcp_kv_widths",
         "send_world",
         "send_exchange",
         "out_pieces",
@@ -4264,6 +4265,7 @@ def sparse_ragged_paged_attention(
     decode_body_levers: tuple[str, ...] = (),
     dcp_body_levers: tuple[str, ...] = (),
     dcp_gather_ring_buffers: int = 0,
+    dcp_kv_widths: tuple[int, ...] = (),
     out_pieces_fault: str | None = None,
     out_pieces_gather_first: bool = False,
     send_exchange: tuple | None = None,
@@ -4485,6 +4487,13 @@ def sparse_ragged_paged_attention(
         which also serves calls with `sparsecore_gather_pipelined` off or
         whose gather batches are not whole ring rounds. Same rows on every
         live slot.
+      dcp_kv_widths: TPU_DCP_MLA_UNCAPPED_WIDTHS. On uncapped DCP SparseCore
+        chunks of more than `small_chunk_tokens` tokens: ascending row widths
+        (multiples of 128 below the top-k) in place of the kv rungs (an
+        eighth, quarter and half of the top-k); each grid step fetches and
+        attends only the first w rows of its tokens' tiles, w the smallest
+        width covering the step's longest kv_len (all rows when none does).
+        Same results bit for bit.
       gather_window_cache: TPU_PREFILL_GATHER_WINDOW_CACHE. On live-group
         chunks with the fused prep (`mixed_fused_prep`) and no `kv_write`,
         each chunk's gather copies the request's newest
@@ -4742,6 +4751,14 @@ def sparse_ragged_paged_attention(
         )
     if "zu" in dcp_body_levers and "pv512" not in dcp_body_levers:
         raise ValueError("dcp_body_levers: 'zu' needs 'pv512'")
+    if dcp_kv_widths and (
+        list(dcp_kv_widths) != sorted(set(dcp_kv_widths))
+        or any(w % 128 or not 0 < w < topk_indices.shape[-1] for w in dcp_kv_widths)
+    ):
+        raise ValueError(
+            f"dcp_kv_widths {dcp_kv_widths} must be ascending multiples of 128 "
+            f"below the top-k ({topk_indices.shape[-1]})"
+        )
     if dcp_gather_ring_buffers and (
         dcp_gather_ring_buffers < 2
         or dcp_gather_ring_buffers & (dcp_gather_ring_buffers - 1)
@@ -5103,7 +5120,15 @@ def sparse_ragged_paged_attention(
             group_tab=group_tab,
             group_num_live=None if group_num_live is None else group_num_live[i],
             group_widths=mixed_live_widths if group_tab is not None else (),
-            row_widths=decode_row_widths if group_tab is None else (),
+            row_widths=(
+                ()
+                if group_tab is not None
+                else dcp_kv_widths
+                if uncapped_dcp
+                and sparsecore_layout
+                and uniform_chunk > small_chunk_tokens
+                else decode_row_widths
+            ),
             group_levers=(
                 ()
                 if group_tab is None
@@ -5868,7 +5893,11 @@ def sparse_attention_chunk(
             q_rope=q_rope,
             lse_fill=lse_fill,
             fault=prologue_fault,
-            row_widths=tuple(row_widths) if capped_windows is not None else (),
+            row_widths=(
+                tuple(row_widths)
+                if capped_windows is not None or is_dcp_mode
+                else ()
+            ),
             send_world=send_world,
             out_row_offset=out_offset,
             out_in=out_carried is not None,
