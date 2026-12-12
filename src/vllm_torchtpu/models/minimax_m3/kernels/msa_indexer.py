@@ -844,6 +844,7 @@ def _kernel_v3(
     super_n=0,
     num_seqs=0,
     bsl_probes=(),
+    picks=None,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -1221,6 +1222,22 @@ def _kernel_v3(
             ocnt[0] = 0
             ocnt[1] = 0
 
+    if picks is not None:
+        insert_tile, picks_tail = _fused_picks_steps(
+            picks,
+            work_ref=work_ref,
+            obuf=obuf,
+            step=step,
+            num_steps=num_steps,
+            oslot=oslot,
+            orow=orow,
+            n_sub=n_sub,
+            tile0=tile0,
+            super_n=super_n,
+            block_q=block_q,
+            pages_per_step=pages_per_step,
+        )
+
     def super_body(slot, scored, next_full):
         """BslOpt super-tiles: the group's pages, fetched once, scored against
         each of the step's `n_sub` tiles in turn (the same dots as one tile per
@@ -1231,6 +1248,19 @@ def _kernel_v3(
         def sub_tile(r, carry):
             @pl.when(r < n_sub)
             def _():
+                if picks is not None:
+                    # The previous sub-tile's scores into its slot lists
+                    # (this step's previous tile, or at r = 0 the previous
+                    # group's last one): independent of this tile's dots, so
+                    # the VALU work fills their idle slots. Ahead of the dots
+                    # in program order (they rewrite obuf).
+                    first_group = (work_ref[step] & _GROUP_MASK) == 0
+                    insert_tile(
+                        jnp.where(r > 0, oslot, 1 - oslot),
+                        jnp.where(r > 0, r - 1, n_sub - 1),
+                        jnp.where(r > 0, orow, orow - pages_per_step),
+                        (r > 0) | jnp.logical_not(first_group),
+                    )
                 row = pl.multiple_of(r * block_q, _ROW_ALIGN)
                 q_r = q_ref[pl.ds(row, block_q), :].astype(jnp.bfloat16)
                 for c in range(num_chunks):
@@ -1354,6 +1384,8 @@ def _kernel_v3(
             )
         if defer and mode == "grid":
             pl.when(step == num_steps - 1)(flush_pending)
+        if picks is not None:
+            picks_tail()
         return
     for slot in range(slots):
         for i, n in enumerate(counts):
@@ -1368,6 +1400,217 @@ def _kernel_v3(
             )
     if defer and mode == "grid":
         pl.when(step == num_steps - 1)(flush_pending)
+    if picks is not None:
+        picks_tail()
+
+
+class FusedPicks(NamedTuple):
+    """TPU_MINIMAX_M3_INDEXER_FUSED_PICKS: what `_class_scores` needs to run
+    `msa_dcp.prefill_slot_candidates`' first pass in the large class's super-
+    tile kernel. `pos_fn(tile_seq, tile_row0)` gives each class column's
+    query position ``[max_tiles * block_q]`` (as `msa_dcp._class_candidates`
+    does); the rest are `prefill_slot_candidates`' arguments."""
+
+    pos_fn: Callable
+    rank: jax.Array
+    block_size: int
+    topk: int
+    init_blocks: int
+    local_blocks: int
+    dcp: int
+    depth: int
+
+
+class _PickRefs(NamedTuple):
+    """`_kernel_v3`'s refs for `FusedPicks` (static options alongside)."""
+
+    pos_ref: object  # [1, super_n * Bq] s32 positions of the super-tile's rows
+    rank_ref: object  # SMEM [1]
+    ps_ref: object  # HBM [topk, tiles * Bq] f32 picked scores
+    pb_ref: object  # HBM [2 * topk, tiles * Bq] s32 picked blocks; row topk: done
+    lv: object  # [super_n, depth, 32, Bq] f32 slot lists, scores
+    lc: object  # [super_n, depth, 32, Bq] s32 slot lists, columns
+    qs: object  # [super_n, topk, Bq] f32 picks staged for the copy out
+    qb: object  # [super_n, 2 * topk, Bq] s32
+    psem: object  # DMA [2]
+    pcnt: object  # SMEM [1] pick copies in flight per semaphore
+    block_size: int
+    topk: int
+    init_blocks: int
+    local_blocks: int
+    dcp: int
+    depth: int
+
+
+def _fused_picks_steps(
+    pk, *, work_ref, obuf, step, num_steps, oslot, orow, n_sub, tile0, super_n,
+    block_q, pages_per_step,
+):  # fmt: skip
+    """`_kernel_v3`'s FusedPicks pieces: ``insert_tile(s, t, col0, valid)``
+    (sub-tile `t`'s ``obuf[s, t]`` scores of columns ``col0 + [0,
+    pages_per_step)``, masked as `_prefill_slot_kernel.first_pass` masks
+    them, into its slot lists; a no-op unless `valid`) and `picks_tail` (at
+    a super-tile's last page group: the last sub-tile's insert, then
+    `_prefill_slot_kernel.emit`'s first pass per 128-row block, copied out
+    with a done flag per row; the lists reset for the next super-tile).
+
+    Each column slot (column mod 32) gets its columns in increasing order,
+    as in `_prefill_slot_kernel` (groups in page order, a group's two
+    32-page halves in order), so the lists and picks are the same bits."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    nslots, lanes = msa_dcp._SLOTS, msa_dcp._SLOT_ROWS
+    depth, topk = pk.depth, pk.topk
+    lane_blocks = block_q // lanes
+    halves = pages_per_step // nslots
+    neg = msa_dcp._NEG_INF
+    no_col = msa_dcp._NO_COLUMN
+    rank = pk.rank_ref[0]
+    sub = 8  # slots per vreg
+    iota = jax.lax.broadcasted_iota(jnp.int32, (sub, lanes), 0)
+    mask = functools.partial(
+        msa_dcp.slot_mask,
+        dcp=pk.dcp,
+        init_blocks=pk.init_blocks,
+        local_blocks=pk.local_blocks,
+    )
+
+    def insert_tile(s, t, col0, valid):
+        # One vreg of 8 slots x 128 rows at a time: the lists' 2 x depth
+        # vregs stay in registers across the group's halves.
+        for lb in range(lane_blocks):
+            ln = pl.ds(lb * lanes, lanes)
+            at = pl.multiple_of(t * block_q + lb * lanes, lanes)
+            nv = pk.pos_ref[:, pl.ds(at, lanes)] // pk.block_size + 1
+            for sb in range(nslots // sub):
+                rows = pl.ds(sb * sub, sub)
+                lists = (
+                    tuple(pk.lv[t, lv, rows, ln] for lv in range(depth)),
+                    tuple(pk.lc[t, lv, rows, ln] for lv in range(depth)),
+                )
+                for h in range(halves):
+                    p0 = h * nslots + sb * sub
+                    x = obuf[s, t, pl.ds(p0, sub), ln]
+                    col = iota + (col0 + p0)
+                    x = jnp.where(valid, mask(x, col, nv, rank), neg)
+                    lists = msa_dcp.slot_insert(lists, x, col)
+                for lv in range(depth):
+                    pk.lv[t, lv, rows, ln] = lists[0][lv]
+                    pk.lc[t, lv, rows, ln] = lists[1][lv]
+
+    def reset(t, ln):
+        for lv in range(depth):
+            pk.lv[t, lv, :, ln] = jnp.full((nslots, lanes), neg, jnp.float32)
+            pk.lc[t, lv, :, ln] = jnp.full((nslots, lanes), no_col, jnp.int32)
+
+    @pl.when(step == 0)
+    def _():
+        pk.pcnt[0] = 0
+        for t in range(super_n):
+            for lb in range(lane_blocks):
+                reset(t, pl.ds(lb * lanes, lanes))
+
+    def pick_copy(t, which):
+        src = (pk.qs, pk.qb)[which]
+        dst = (pk.ps_ref, pk.pb_ref)[which]
+        return pltpu.make_async_copy(
+            src.at[t],
+            dst.at[pl.ds(0, dst.shape[0]), pl.ds((tile0 + t) * block_q, block_q)],
+            pk.psem.at[which],
+        )
+
+    def wait_picks():
+        for t in range(super_n):
+            for which in range(2):
+                pl.when(t < pk.pcnt[0])(pick_copy(0, which).wait)
+
+    out_row = jax.lax.broadcasted_iota(jnp.int32, (topk, lanes), 0)
+    pick = functools.partial(
+        msa_dcp.slot_pick, topk=topk, dcp=pk.dcp, rank=rank, out_row=out_row
+    )
+    # Two 128-row blocks' dependent pick chains interleaved, as
+    # `_prefill_slot_kernel` (pair 2).
+    ilp = 2 if lane_blocks % 2 == 0 else 1
+    per_tile = lane_blocks // ilp
+
+    def emit(i, carry):
+        t = i // per_tile
+        blocks = []
+        for h in range(ilp):
+            lb = (i % per_tile) * ilp + h
+            blocks.append(pl.ds(pl.multiple_of(lb * lanes, lanes), lanes))
+        carries = []
+        for ln in blocks:
+            vals = tuple(pk.lv[t, lv, :, ln] for lv in range(depth))
+            cols = tuple(pk.lc[t, lv, :, ln] for lv in range(depth))
+            done = jnp.zeros((1, lanes), jnp.int32) > 0
+            carries.append(
+                (
+                    vals,
+                    cols,
+                    vals[depth - 1] > neg,
+                    jnp.zeros((nslots, lanes), jnp.int32),
+                    jnp.full((topk, lanes), neg, jnp.float32),
+                    jnp.full((topk, lanes), -1, jnp.int32),
+                    jnp.zeros((1, lanes), jnp.int32),
+                    ~done,
+                    done,
+                    jnp.full((1, lanes), neg, jnp.float32),
+                    jnp.zeros((1, lanes), jnp.int32),
+                )
+            )
+        for _ in range(topk):
+            carries = [pick(c) for c in carries]
+        for c, ln in zip(carries, blocks):
+            out_s, out_b, done = c[4], c[5], c[8]
+            pk.qs[t, :, ln] = out_s
+            pk.qb[t, :topk, ln] = out_b
+            pk.qb[t, topk : topk + 1, ln] = done.astype(jnp.int32)
+            reset(t, ln)
+        return carry
+
+    entry = work_ref[step]
+    nxt = work_ref[jnp.minimum(step + 1, num_steps - 1)]
+    last_group = (step == num_steps - 1) | (
+        (nxt >> _TILE_SHIFT) != (entry >> _TILE_SHIFT)
+    )
+
+    def picks_tail():
+        @pl.when(last_group & (n_sub > 0))
+        def _():
+            insert_tile(oslot, n_sub - 1, orow, True)
+            wait_picks()  # the previous super-tile's copies out of qs / qb
+            jax.lax.fori_loop(0, n_sub * per_tile, emit, 0)
+            for t in range(super_n):
+
+                @pl.when(t < n_sub)
+                def _():
+                    pick_copy(t, 0).start()
+                    pick_copy(t, 1).start()
+
+            pk.pcnt[0] = n_sub
+
+        pl.when(step == num_steps - 1)(wait_picks)
+
+    return insert_tile, picks_tail
+
+
+def _kernel_v3_picks(
+    work_ref, tile_seq_ref, block_tables_ref, seq_pages_ref,
+    q_ref, cache_ref, pos_ref, rank_ref,
+    o_ref, ps_ref, pb_ref,
+    buf, sems, obuf, osem, ocnt, lv, lc, qs, qb, psem, pcnt,
+    *, pick_opts, **options,
+):  # fmt: skip
+    """`_kernel_v3` (BslOpt super-tiles) with `FusedPicks`: also the class
+    scores' first slot-list pass and its picks (`_fused_picks_steps`)."""
+    refs = _PickRefs(
+        pos_ref, rank_ref, ps_ref, pb_ref, lv, lc, qs, qb, psem, pcnt, **pick_opts
+    )
+    _kernel_v3(
+        work_ref, tile_seq_ref, block_tables_ref, seq_pages_ref, q_ref, cache_ref,
+        o_ref, buf, sems, obuf, osem, ocnt, picks=refs, **options,
+    )  # fmt: skip
 
 
 # HBM -> SMEM copies of the block table move whole 512-byte rows.
@@ -1528,6 +1771,10 @@ class ClassScores(NamedTuple):
     num_tiles: jax.Array  # tiles in use
     first_tile: jax.Array  # [max_num_seqs] each request's first tile
     tile_start: jax.Array  # [max_num_seqs] query row of its first tile
+    # FusedPicks: (picked scores [topk, tiles * Bq] f32, picked blocks
+    # [2 * topk, tiles * Bq] s32, row topk 1 where the row was done in the
+    # first pass), for `msa_dcp.prefill_fused_fallback`; None if not fused.
+    picks: tuple | None = None
 
 
 class IndexerPlan(NamedTuple):
@@ -1579,6 +1826,7 @@ def _class_scores(
     loop=False,
     plan_only=False,
     layer=None,
+    picks: FusedPicks | None = None,
 ):
     """Transposed scores ``[P, tiles * block_q]`` of one tile class, and the
     column of each token (`ClassScores`); `token_major` (kernel v3) returns
@@ -1857,6 +2105,11 @@ def _class_scores(
             v3_options.update(
                 super_n=super_n, num_seqs=max_num_seqs, bsl_probes=bsl.probes
             )
+        fused = None
+        if picks is not None and fused_picks_fit(
+            picks, super_n, None, block_q, pages_per_step, page_size
+        ):
+            fused = picks
         ring_scratch = [
             pltpu.VMEM(
                 (dopt.slots, pages_per_step, rows_per_page, head_dim), jnp.uint32
@@ -1890,6 +2143,82 @@ def _class_scores(
             kernel_fn = functools.partial(_kernel_v3, **v3_options)
             num_prefetch, in_specs = 4, [pl.BlockSpec(memory_space=pl.ANY)]
             operands = (v3_work, v3_tile_info, table, v3_seq_pages, q_rows, index_stack)
+        call = pl.pallas_call
+        pick_scratch, pick_shapes = [], []
+        if fused is not None:
+            # FusedPicks: each column's position (padded for the last
+            # super-tile's block) and the rank in; picks out (HBM, copied
+            # per sub-tile at its super-tile's last group).
+            from vllm_torchtpu.kernels import tight_vmem
+
+            col_pos = fused.pos_fn(tile_seq, tile_row0).astype(jnp.int32)
+            col_pos = jnp.pad(col_pos, (0, super_n * block_q))[None]
+            topk, depth = fused.topk, fused.depth
+            kernel_fn = functools.partial(
+                _kernel_v3_picks,
+                pick_opts=dict(
+                    block_size=fused.block_size,
+                    topk=topk,
+                    init_blocks=fused.init_blocks,
+                    local_blocks=fused.local_blocks,
+                    dcp=fused.dcp,
+                    depth=depth,
+                ),
+                **v3_options,
+            )
+            in_specs = [
+                *in_specs,
+                pl.BlockSpec(
+                    (pl.Element(1), pl.Element(super_n * block_q)),
+                    lambda w, work, tile_info, table, seq_pages, *_: (
+                        0,
+                        (seq_pages[max_num_seqs + (work[w] >> _TILE_SHIFT)] >> 8)
+                        * block_q,
+                    ),
+                ),
+                pl.BlockSpec(memory_space=pltpu.SMEM),
+            ]
+            operands = (
+                *operands,
+                col_pos,
+                jnp.asarray(fused.rank, jnp.int32).reshape(1),
+            )
+            num_cols = max_tiles * block_q
+            pick_shapes = [
+                jax.ShapeDtypeStruct((topk, num_cols), jnp.float32),
+                jax.ShapeDtypeStruct((2 * topk, num_cols), jnp.int32),
+            ]
+            out_specs = [out_specs, out_specs, out_specs]
+            out_shape = [out_shape, *pick_shapes]
+            pick_scratch = [
+                pltpu.VMEM((super_n, depth, 32, block_q), jnp.float32),
+                pltpu.VMEM((super_n, depth, 32, block_q), jnp.int32),
+                pltpu.VMEM((super_n, topk, block_q), jnp.float32),
+                pltpu.VMEM((super_n, 2 * topk, block_q), jnp.int32),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SMEM((1,), jnp.int32),
+            ]
+            # The slot lists (6 MiB at st4, depth 6, 1024 rows) beside the
+            # ring, obuf and q blocks: past the default scoped limit.
+            # tight_vmem (TPU_TIGHT_VMEM=1) shrinks it where it compiles.
+            params = pltpu.CompilerParams(
+                dimension_semantics=("arbitrary",),
+                disable_bounds_checks=True,
+                vmem_limit_bytes=_FUSED_PICKS_VMEM_BYTES,
+            )
+            call = tight_vmem.pallas_call
+            logger.warning_once(
+                "[fused-picks] on: st%d block_q=%d pages_per_step=%d depth=%d "
+                "topk=%d dcp=%d cols=%d pages=%d",
+                super_n,
+                block_q,
+                pages_per_step,
+                depth,
+                topk,
+                fused.dcp,
+                num_cols,
+                padded_pages,
+            )
         if layer is not None and not loop:
             # refs after the scalar prefetch: q rows, index cache (, table); the layer is the last scalar.
             kernel_fn = stacked_ops.layer_kernel(kernel_fn, num_prefetch, (1,))
@@ -1897,20 +2226,27 @@ def _class_scores(
                 *operands[:num_prefetch], stacked_ops.layer_index(layer), *operands[num_prefetch:]
             )
             num_prefetch += 1
-        scores_t = scores_t if loop else pl.pallas_call(
+        result = scores_t if loop else call(
             kernel_fn,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=num_prefetch,
                 grid=v3_grid,
                 in_specs=[q_spec, *in_specs],
                 out_specs=out_specs,
-                scratch_shapes=[*ring_scratch, *defer_scratch, *super_scratch],
+                scratch_shapes=[
+                    *ring_scratch, *defer_scratch, *super_scratch, *pick_scratch
+                ],
             ),
             out_shape=out_shape,
             compiler_params=params,
             interpret=interpret,
             name="minimax_m3_msa_block_scores",
         )(*operands)
+        if fused is not None:
+            scores_t, *fused_out = result
+            fused_out = tuple(fused_out)
+        else:
+            scores_t, fused_out = result, None
     else:
         if layer is not None:
             raise NotImplementedError(f"layer=: kernel v3 only, got {kernel}")
@@ -1935,7 +2271,32 @@ def _class_scores(
 
     col = _token_cols(cu_q_lens, tile_start, first_tile, num_tokens, block_q, max_tiles)
     return ClassScores(
-        scores_t, col, tile_seq, tile_row0, num_tiles, first_tile, tile_start
+        scores_t, col, tile_seq, tile_row0, num_tiles, first_tile, tile_start,
+        fused_out if kernel == "v3" else None,
+    )  # fmt: skip
+
+
+# FusedPicks: the block-scores kernel's VMEM limit with the slot lists.
+_FUSED_PICKS_VMEM_BYTES = 48 << 20
+
+
+def fused_picks_fit(
+    picks: FusedPicks, super_n, q_heads, block_q, pages_per_step, page_size
+) -> bool:
+    """Whether `_class_scores` fuses `picks` into the large class's kernel:
+    BslOpt super-tiles (transposed, unpaired), 32-page column slots per
+    group half, 128-row lane blocks, a page per block, and the picks
+    `msa_dcp.prefill_slot_candidates` takes."""
+    return (
+        super_n > 0
+        and q_heads is None
+        and picks.depth > 0
+        and 0 < picks.topk <= 128
+        and picks.topk % 8 == 0
+        and block_q % 128 == 0
+        and pages_per_step % 32 == 0
+        and page_size == picks.block_size
+        and not bsl_opt().probes
     )
 
 
