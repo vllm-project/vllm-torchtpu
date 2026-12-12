@@ -121,6 +121,35 @@ def test_all_gather_small_dispatch(armed, monkeypatch):
     assert op.calls == [(16, 1), (16, 1)]
 
 
+class _FakeAllToAll:
+    """Stands in for the armed TP-wide exchange: returns x as it is (the
+    dispatch, not the data movement, is under test)."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, x, rank):
+        self.calls.append(tuple(x.shape))
+        return x.clone()
+
+
+def test_tp_all_to_all_dispatch(armed, monkeypatch):
+    par, _, rec = armed
+    op = _FakeAllToAll()
+    monkeypatch.setattr(par, "_ARMED", par._Armed(**{**rec.__dict__, "a2a_op": op}))
+    x = torch.randn(N, 2, 1000).bfloat16()
+    assert par.tp_all_to_all(x).shape == x.shape
+    assert par.tp_all_to_all(x.float()).shape == x.shape
+    # 8-bit tensors and x over the byte cap: caller's path.
+    assert par.tp_all_to_all(x.to(torch.float8_e4m3fn)) is None
+    assert par.tp_all_to_all(torch.zeros(N, 64, 8192, dtype=torch.bfloat16)) is None
+    with pytest.raises(ValueError):
+        par.tp_all_to_all(torch.zeros(N - 1, 2, 1000))
+    assert op.calls == [(N, 2, 1000), (N, 2, 1000)]
+    monkeypatch.setattr(par, "_ARMED", rec)  # not armed for the all-to-all
+    assert par.tp_all_to_all(x) is None
+
+
 def test_tp_all_gather_matches_concat(armed, monkeypatch):
     """bf16 travels as it is; any dim comes back concatenated in rank order,
     as vLLM's all-gather returns it."""

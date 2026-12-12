@@ -1433,7 +1433,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (kernels/collectives/tp_all_reduce.py `all_gather_small`) instead of
     # XLA's TensorCore all-gather. With 1 < DCP < TP it also arms
     # `group_exchange` over the ranks at one DCP rank (self-tested at arm
-    # time), which the MiniMax M3 index-split decode path uses. Same bits.
+    # time), which the MiniMax M3 index-split decode path uses, and always
+    # the same exchange over the whole TP group, the split verify head's
+    # all-to-all (`tp_all_to_all`). Same bits.
     "TPU_TP_PALLAS_SMALL_ALL_GATHER": env_bool(
         "TPU_TP_PALLAS_SMALL_ALL_GATHER", default=False
     ),

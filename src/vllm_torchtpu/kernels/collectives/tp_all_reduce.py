@@ -289,7 +289,10 @@ def _group_call(n: int, stride: int, m: int, w: int, dtype, gather: bool):
             out_specs=vmem,
             scratch_shapes=[pltpu.SemaphoreType.DMA((g,)) for _ in range(2)],
         ),
-        compiler_params=pltpu.CompilerParams(collective_id=GROUP_COLLECTIVE_ID),
+        # Stride 1 is one group of every rank: a TP-wide kernel, on the TP barrier.
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID if stride == 1 else GROUP_COLLECTIVE_ID
+        ),
         name=f"tp_group_{'gather' if gather else 'all_to_all'}-m_{m}-n_{n}-s_{stride}",
     )
 

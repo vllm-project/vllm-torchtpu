@@ -1217,9 +1217,9 @@ def tp_group_exchange(
     return out.view(x.shape)
 
 
-# Largest block (bytes one rank sends one peer) `tp_all_to_all` takes: the
-# kernel holds the n blocks in and out in VMEM.
-_SMALL_A2A_MAX_BLOCK_BYTES = 512 << 10
+# Most bytes of x `tp_all_to_all` takes: the kernel holds x's n blocks and
+# the n it receives in VMEM, under the default scoped limit.
+_SMALL_A2A_MAX_BYTES = 4 << 20
 
 
 def tp_all_to_all(x: torch.Tensor) -> torch.Tensor | None:
@@ -1237,7 +1237,7 @@ def tp_all_to_all(x: torch.Tensor) -> torch.Tensor | None:
     numel = x.numel() // n
     if (
         kernel.gather_view(numel, x.element_size()) is None
-        or numel * x.element_size() > _SMALL_A2A_MAX_BLOCK_BYTES
+        or x.numel() * x.element_size() > _SMALL_A2A_MAX_BYTES
     ):
         return None
     return armed.a2a_op(x.contiguous(), armed.rank).view(x.shape)
