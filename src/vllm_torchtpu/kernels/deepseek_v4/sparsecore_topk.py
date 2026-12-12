@@ -1971,6 +1971,9 @@ def _sc_topk_direct(
     coop_v2: bool = False,
     one_subcore_capacity: int = 0,
     sampled_bound: bool = False,
+    out_rows: int = 0,
+    row_offset: int = 0,
+    out: jax.Array | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Single-stage SparseCore top-k on 32 subcores.
 
@@ -2000,7 +2003,21 @@ def _sc_topk_direct(
     scores need no padding, and go whole into a ``(b, k)`` output when ``k``
     fills 128-lane tiles. ``one_subcore_capacity`` then puts P = 1 below the
     range (`_runtime_log_p`). Same output.
+
+    ``out_rows`` (> 0): the rows go to rows ``[row_offset, row_offset + b)``
+    of an ``(out_rows, k)`` result, written by the SparseCore in place: into
+    ``out`` (consumed: aliased into the call where XLA can; its other rows
+    are kept), or, without ``out``, into a
+    new array whose other rows are left unwritten. A chunked caller fills one
+    array this way instead of concatenating per-chunk outputs.
     """
+    if out_rows and (
+        return_scores or local_idxs is not None or rank_major_dcp or k % 128
+    ):
+        raise ValueError("out_rows needs plain index rows of whole 128-lane tiles")
+    in_place = out is not None
+    if in_place and out.shape != (out_rows, k):
+        raise ValueError(f"out {out.shape} is not ({out_rows}, {k})")
     if rank_major_dcp:
         if local_idxs is None or p != 1 or scores.ndim != 1:
             raise ValueError("rank_major_dcp needs a flat DCP merge at p = 1")
@@ -2045,6 +2062,11 @@ def _sc_topk_direct(
     padded_b = b if rank_major_dcp else num_waves * groups_per_chip
     pad_b = padded_b - b
     pad_n = slice_len * p - n
+    if out_rows and (pad_b or not 0 <= row_offset <= out_rows - b):
+        raise ValueError(
+            f"{b} rows (padded to {padded_b}) at {row_offset} do not fit"
+            f" {out_rows} output rows"
+        )
     # A range call reads its rows at stride n, just their valid prefix.
     if not (rank_major_dcp or range_call) and (pad_b > 0 or pad_n > 0):
         words = jnp.pad(words, ((0, pad_b), (0, pad_n)))
@@ -2081,8 +2103,10 @@ def _sc_topk_direct(
     )
     # A range call writes whole rows into (b, k) when k fills 128-lane tiles,
     # with no TensorCore relayout after the call.
-    rows_2d = range_call and k % 128 == 0
-    slot_type = jax.ShapeDtypeStruct((b, k) if rows_2d else (padded_b * k,), jnp.int32)
+    rows_2d = out_rows > 0 or (range_call and k % 128 == 0)
+    slot_type = jax.ShapeDtypeStruct(
+        (out_rows or b, k) if rows_2d else (padded_b * k,), jnp.int32
+    )
     out_type = (slot_type, slot_type if return_scores else None)
 
     # TPU_SC_TOPK_COOP_V2's gather (see `_topk_body`): "shared" at p >= 4 needs
@@ -2297,6 +2321,20 @@ def _sc_topk_direct(
         )
         name += f"_p1upto{one_subcore_capacity}"
 
+    operands = (words.reshape(-1), lengths_in, *extra_inputs)
+    if out_rows:
+        if in_place:
+            operands = (*operands, jax.new_ref(out))
+            out_type = ()
+        whole_body = body_fn
+
+        def body_fn(scores, lengths, rows_out, *rest):
+            # The body writes rows 0..b-1 of the (b, k) window it is handed. An
+            # aliased `out` arrives as an input, so no keys output follows it.
+            keys = (None,) if in_place else ()
+            window = rows_out.at[pl.ds(row_offset, b)]
+            return whole_body(scores, lengths, window, *keys, *rest)
+
     # TPU_SC_TOPK_COST_BYTES: a cost hint for XLA's latency-hiding scheduler on
     # decode-sized calls (b <= 32), which otherwise sizes the SparseCore call's
     # window far below its ~10 us and leaves independent TensorCore work (q_b)
@@ -2317,7 +2355,9 @@ def _sc_topk_direct(
         mesh=mesh,
         cost_estimate=cost,
         name=name,
-    )(words.reshape(-1), lengths_in, *extra_inputs)
+    )(*operands)
+    if in_place:
+        out = (jax.freeze(operands[-1]), None)
     if scheduling_group_id is not None:
         out = xla_metadata.set_xla_metadata(
             out, _scheduling_group_id=scheduling_group_id
@@ -2425,6 +2465,8 @@ def _one_subcore_capacity(
         "one_subcore_capacity",
         "runtime_p",
         "sampled_bound",
+        "out_rows",
+        "row_offset",
     ),
 )
 def sparsecore_topk(
@@ -2439,8 +2481,15 @@ def sparsecore_topk(
     one_subcore_capacity: int | None = None,
     runtime_p: bool | None = None,
     sampled_bound: bool | None = None,
+    out_rows: int = 0,
+    row_offset: int = 0,
+    out: jax.Array | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:  # i32[b, k] or (i32[b, k], i32[b, k])
     """Exact top-k indices per row, unsorted, -1 suffix-padded.
+
+    ``out_rows`` / ``row_offset`` / ``out``: write the rows into rows
+    ``[row_offset, row_offset + b)`` of an ``(out_rows, k)`` array instead of
+    returning ``(b, k)`` (`_sc_topk_direct`). Same rows.
 
     ``coop_v2`` (None reads ``TPU_SC_TOPK_COOP_V2``): at ``p > 1``, the level
     loop and the gather described in the module docstring. Bitwise identical.
@@ -2508,6 +2557,9 @@ def sparsecore_topk(
                 coop_v2=coop_v2,
                 one_subcore_capacity=capacity,
                 sampled_bound=sampled_bound,
+                out_rows=out_rows,
+                row_offset=row_offset,
+                out=out,
             )
     return _sc_topk_direct(
         scores,
@@ -2519,6 +2571,9 @@ def sparsecore_topk(
         scheduling_group_id=scheduling_group_id,
         coop_v2=coop_v2,
         one_subcore_capacity=_one_subcore_capacity(b, n, k, one_subcore_capacity),
+        out_rows=out_rows,
+        row_offset=row_offset,
+        out=out,
     )
 
 
