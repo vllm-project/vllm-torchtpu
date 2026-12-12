@@ -461,3 +461,25 @@ class HostScheduleModel:
     ``dp_lockstep`` ALL-layout dummy runs) only when the loaded model
     subclasses ``HostScheduleModel``.
     """
+
+
+class TokenLookbackModel:
+    """Mixin requesting per-step host token lookback windows.
+
+    Set ``token_lookback_depth`` to the number of preceding token IDs per
+    request that ``TPUModelRunner`` stages and passes to ``model.forward`` as
+    ``lookback_token_ids`` (``int32[max_num_reqs, token_lookback_depth]``).
+    ``0`` disables lookback staging and omits the kwarg.
+
+    For each active request row at ``num_computed_tokens`` position ``start``,
+    column ``k`` (``0 <= k < token_lookback_depth``) holds the token ID at
+    position ``start - (k + 1)`` (reverse offset order). Positions outside
+    ``[0, max(num_prompt_tokens, replay_start))`` — including generated tokens
+    during normal decode — are filled with ``-1`` (``LOOKBACK_PAD_TOKEN_ID``);
+    unlike upstream vLLM v0.34.0's stateless path, models using this mixin are
+    expected to resolve generated history from device-side cache and only use
+    host lookback for prompt tokens and pre-``replay_start`` tokens skipped
+    during bounded replay.
+    """
+
+    token_lookback_depth: int = 0

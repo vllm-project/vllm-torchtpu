@@ -19,28 +19,17 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from runner_input_test_utils import _make_runner, _scheduler_output
+from runner_input_test_utils import (
+    _make_runner,
+    _make_update_states_runner,
+    _scheduler_output,
+)
 
 from vllm_torchtpu import utils
 from vllm_torchtpu.layers.core.attention_metadata import HostScheduleSnapshot
-from vllm_torchtpu.runner import min_tokens
 from vllm_torchtpu.runner.bounded_replay import BoundedReplayTracker
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
-
-
-def _make_update_states_runner() -> TPUModelRunner:
-    """Minimal TPUModelRunner shell for exercising `_update_states` directly."""
-    runner = object.__new__(TPUModelRunner)
-    runner._min_tokens = min_tokens.MinTokensTracker()
-    runner._mamba_state_pos = {}
-    runner._mamba_slot_by_req_id = {}
-    runner._free_mamba_slots = []
-    runner._mamba_offset_seeded = set()
-    runner._pre_async_results = None
-    runner.requests = {}
-    runner._install_spec_token_room_guard = lambda: None
-    return runner
 
 
 def test_should_track_and_evict_replay_starts_in_update_states() -> None:

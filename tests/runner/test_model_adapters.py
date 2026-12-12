@@ -216,7 +216,7 @@ def test_forward_model_passes_adapter_kwargs(model_kwargs):
         return torch.zeros(2, 4)
 
     out, aux = TPUModelRunner._forward_model_with_kwargs(
-        NS(model=model),
+        NS(model=model, _token_lookback=None),
         torch.zeros(2, dtype=torch.int32),
         torch.zeros(2, dtype=torch.int32),
         None,

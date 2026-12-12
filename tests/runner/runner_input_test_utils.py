@@ -217,8 +217,12 @@ def _make_runner(
     runner._collect_mamba_state_seed_copies = (
         TPUModelRunner._collect_mamba_state_seed_copies.__get__(runner)
     )
+    runner._stage_seq_lens_positions = TPUModelRunner._stage_seq_lens_positions.__get__(
+        runner
+    )
     runner._bounded_replay = bounded_replay.BoundedReplayTracker()
     runner._needs_host_schedule = False
+    runner._token_lookback = None
     runner._prepare_async_token_substitution_indices = lambda *_args, **_kwargs: (
         np.array([], dtype=np.int32),
         np.array([], dtype=np.int32),
@@ -312,12 +316,44 @@ def _make_runner(
     return runner
 
 
+class _FakeTpuEvent:
+    """Minimal stand-in for `torch.tpu.Event` tracking record/synchronize."""
+
+    instances: list["_FakeTpuEvent"] = []
+
+    def __init__(self) -> None:
+        self.recorded = False
+        self.synchronized = 0
+        _FakeTpuEvent.instances.append(self)
+
+    def record(self) -> None:
+        self.recorded = True
+
+    def synchronize(self) -> None:
+        self.synchronized += 1
+
+
 def _fake_tpu_events(monkeypatch):
     """Stand in for `torch.tpu.Event` so a CPU test can record the staging fence."""
     event = SimpleNamespace(record=lambda: None, synchronize=lambda: None)
     monkeypatch.setattr(
         torch, "tpu", SimpleNamespace(Event=lambda: event), raising=False
     )
+
+
+def _make_update_states_runner() -> TPUModelRunner:
+    """Minimal TPUModelRunner shell for exercising `_update_states` directly."""
+    runner = object.__new__(TPUModelRunner)
+    runner._min_tokens = min_tokens.MinTokensTracker()
+    runner._bounded_replay = bounded_replay.BoundedReplayTracker()
+    runner._mamba_state_pos = {}
+    runner._mamba_slot_by_req_id = {}
+    runner._free_mamba_slots = []
+    runner._mamba_offset_seeded = set()
+    runner._pre_async_results = None
+    runner.requests = {}
+    runner._install_spec_token_room_guard = lambda: None
+    return runner
 
 
 def _scheduler_output(scheduled_tokens):

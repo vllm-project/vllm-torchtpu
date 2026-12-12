@@ -23,7 +23,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
-from runner_input_test_utils import attention_layer_mock
+from runner_input_test_utils import _FakeTpuEvent, attention_layer_mock
 from runner_output_test_utils import (
     _assert_same_logprobs_lists,
     _blocking_logprobs_lists,
@@ -3182,21 +3182,6 @@ class TestBuildAttentionMetadataForLayers:
         group.metadata_builders[0].build.assert_not_called()
 
 
-class _FakeTpuEvent:
-    instances: list["_FakeTpuEvent"] = []
-
-    def __init__(self):
-        self.recorded = False
-        self.synchronized = 0
-        _FakeTpuEvent.instances.append(self)
-
-    def record(self):
-        self.recorded = True
-
-    def synchronize(self):
-        self.synchronized += 1
-
-
 def _dummy_run_stand_in(monkeypatch, forward_model):
     """A runner stand-in that `TPUModelRunner._dummy_run` can drive on CPU:
     attention metadata and input staging run for real, the forward is
@@ -3245,6 +3230,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         _registered_h2d_sources=set(),
         _token_padding_state=None,
         _needs_host_schedule=False,
+        _token_lookback=None,
         pcp_manager=None,
         sequence_layout_planner=SimpleNamespace(
             prepare_dummy=lambda **kw: SimpleNamespace(
@@ -5229,6 +5215,7 @@ def _glue_runner(
         device=torch.device("cpu"),
         _precompile_timed=lambda name: contextlib.nullcontext(),
         _mtp_prefill_only=False,
+        _token_lookback=None,
     )
     # StructuredDecodingManager's verify target rows: max_num_reqs * (1 + K)
     # padded to a token bucket.
