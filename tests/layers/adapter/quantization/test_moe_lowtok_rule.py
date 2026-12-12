@@ -38,6 +38,10 @@ QWEN3_5 = "Qwen3_5MoeForConditionalGeneration"
 # and main's CI checkpoint (Qwen3.5-35B-A3B's).
 QWEN3_5_397B = dict(hooks._CALIBRATED_SHAPE)
 QWEN3_5_35B = {"num_experts": 256, "hidden_size": 2048, "num_hidden_layers": 40}
+# The module's own defaults, read when pytest imports this file to collect it,
+# before any test runs: the fixture below sets the same values for each test.
+DEFAULT_ROW_CAPS = dict(fused_moe_gmm._LOWTOK_ROW_CAPS)
+DEFAULT_MAX_TOKENS = fused_moe_gmm._MOE_LOWTOK_MAX_TOKENS
 
 
 @pytest.fixture(autouse=True)
@@ -66,7 +70,9 @@ NONE = {1: 0, 2: 0, 4: 0, 8: 0, 16: 0}
 
 
 def test_no_model_rule_no_row_cap():
-    """Main's grouped path is unchanged until a model's rule sets a cap."""
+    """Main's grouped path is unchanged until a model's rule sets a cap: the
+    module's defaults hold no cap, and with them every size looks up 0."""
+    assert (DEFAULT_ROW_CAPS, DEFAULT_MAX_TOKENS) == ({}, 0)
     assert _caps() == NONE
     assert fused_moe_gmm._MOE_LOWTOK_MAX_TOKENS == 0
 

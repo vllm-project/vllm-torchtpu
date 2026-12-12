@@ -371,6 +371,21 @@ def _gmm(statics: OpStatics) -> GmmFp8MoeSchedule:
     return GmmFp8MoeSchedule(statics.gmm_rhs_stream, statics.gmm_tuned_fp8_moe)
 
 
+def free_op_name(name: str) -> str:
+    """``name``, or ``name`` with the first suffix ``_1``, ``_2``, ... that no
+    torch op has. ``jax_op`` registers a torch custom op under the name, and a
+    second registration under a taken name replaces the first op's program;
+    an op built under other statics than an earlier op of its name gets the
+    suffix."""
+    ns, base = name.split("::")
+    ops = getattr(torch.ops, ns)
+    taken, n = base, 0
+    while hasattr(ops, taken):
+        n += 1
+        taken = f"{base}_{n}"
+    return f"{ns}::{taken}"
+
+
 def _build_op(topk: int, num_primary_experts: int | None) -> torch.library.CustomOpDef:
     # The statics read at load are bound into the op's body, so they are part
     # of the key, as in the fused MoE op's cache.
@@ -402,7 +417,7 @@ def _build_op(topk: int, num_primary_experts: int | None) -> torch.library.Custo
     name = f"pallas::moe_lowtok_scores_k{topk}"
     if num_primary_experts is not None:
         name += f"_p{num_primary_experts}"
-    op = jax_op(name + gmm_op_name_suffix(_gmm(statics)), moe)
+    op = jax_op(free_op_name(name + gmm_op_name_suffix(_gmm(statics))), moe)
 
     def _fake(x, *_args):
         return torch.empty_like(x)
@@ -455,7 +470,7 @@ def _build_copies_op(topk: int, ranks: int, owned: int) -> torch.library.CustomO
         )
 
     name = f"pallas::moe_lowtok_scores_copies_k{topk}_r{ranks}_o{owned}"
-    op = jax_op(name + gmm_op_name_suffix(_gmm(statics)), moe)
+    op = jax_op(free_op_name(name + gmm_op_name_suffix(_gmm(statics))), moe)
 
     def _fake(x, *_args):
         return torch.empty_like(x)
