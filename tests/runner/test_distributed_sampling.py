@@ -887,6 +887,9 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
     runner._distributed_sampling_owner = owner
     runner.input_batch = ib
     runner.vocab_size = 512
+    runner.device = torch.device("cpu")
+    runner._unfenced_h2d_sources = []
+    runner._registered_h2d_sources = set()
 
     seen: dict[Mode, tuple[torch.Tensor, tuple[int, ...]]] = {}
 

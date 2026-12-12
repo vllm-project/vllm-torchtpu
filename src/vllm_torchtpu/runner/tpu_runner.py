@@ -4859,7 +4859,7 @@ class TPUModelRunner(GPUModelRunner):
             ):
                 # Nothing substituted this chunk, so the host drafts are real.
                 spec_decode_metadata.draft_token_ids = (
-                    spec_decode_metadata.upload_deferred_draft_token_ids(self.device)
+                    spec_decode_metadata.upload_deferred_draft_token_ids(self)
                 )
             draft_input_ids_src = input_ids
 
@@ -10416,10 +10416,13 @@ class TPUModelRunner(GPUModelRunner):
             self.input_batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
         )
 
+        # Host tensors built for this call. Sampling runs after the step's
+        # input-staging fence is recorded, so staging keeps them alive until
+        # the next recorded fence has been waited on.
         return (
-            temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
-            top_k_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
-            top_p_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
+            stage_h2d_upload(self, temps_cpu.unsqueeze(1)),
+            stage_h2d_upload(self, top_k_cpu.unsqueeze(1)),
+            stage_h2d_upload(self, top_p_cpu.unsqueeze(1)),
         )
 
     def _topk_candidate_blocks(self) -> int:
