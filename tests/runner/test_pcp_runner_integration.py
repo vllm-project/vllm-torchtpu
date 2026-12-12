@@ -159,6 +159,53 @@ def test_prepare_inputs_routes_reordered_verify_per_chunk(bucket, chunk_size, hy
         start = end
 
 
+@pytest.mark.parametrize("fast", [False, True])
+def test_request_distribution_views_are_cached_only_with_the_flag(monkeypatch, fast):
+    """VLLM_TPU_FAST_TOKEN_SUBSTITUTION alone turns on the cache of the
+    combined RPA + GDN request-distribution upload, as on main: without it a
+    TPU engine uploads the two views again every step."""
+    scheduled = [1, 1]
+    runner = _make_runner(
+        num_computed_tokens=[8, 8],
+        prompt_tokens=[8, 8],
+        scheduled_tokens=scheduled,
+        token_paddings=[256],
+        pcp_size=1,
+    )
+    runner.mamba_slot_read_offsets = torch.zeros(8, dtype=torch.int32)
+    runner._combined_request_distribution_cpu = torch.zeros(6, dtype=torch.int32)
+    runner._fast_token_substitution = fast
+    # A stand-in TPU device: an upload to it is a CPU copy.
+    tpu = SimpleNamespace(type="tpu")
+    runner.device = tpu
+    to = torch.Tensor.to
+
+    def upload(tensor, *args, **kwargs):
+        if args and args[0] is tpu:
+            return to(tensor, "cpu", *args[1:], copy=True, **kwargs)
+        return to(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", upload)
+    sched = _scheduler_output(scheduled)
+    steps = []
+    for _ in range(2):
+        TPUModelRunner._prepare_inputs(runner, sched, 0, 2)
+        ctx = runner._attn_metadata_builder_ctx
+        steps.append((ctx.request_distribution, ctx.mamba_request_distribution))
+
+    def upload_of(view):
+        return view.untyped_storage().data_ptr()
+
+    (rpa, gdn), (next_rpa, next_gdn) = steps
+    assert [v.tolist() for v in (rpa, gdn, next_rpa, next_gdn)] == [[2, 2, 2]] * 4
+    # Each step's two views come from one upload; the next step reuses it
+    # only with the flag.
+    assert upload_of(rpa) == upload_of(gdn)
+    assert upload_of(next_rpa) == upload_of(next_gdn)
+    assert (upload_of(next_rpa) == upload_of(rpa)) == fast
+    assert len(runner._comb_views_cache) == int(fast)
+
+
 def _run_dummy_run(monkeypatch, runner, *, num_tokens=256):
     _fake_tpu_events(monkeypatch)
 
