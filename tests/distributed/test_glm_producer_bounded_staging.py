@@ -802,18 +802,12 @@ def test_the_flag_refuses_zero_leases_before_registering():
     assert engine.registered_pools == []
 
 
-def test_the_flag_refuses_full_mirror_tags_before_registering():
-    # TPU_RAIDEN_FULL_MIRROR_TAGS keeps the named storages on the full mirror,
-    # which the flag's boot check would refuse after registering.
+def test_the_flag_refuses_full_mirror_tags_before_registering(monkeypatch):
+    # TPU_RAIDEN_FULL_MIRROR_TAGS asks for full-mirror storages, which the
+    # flag's boot check would refuse after registering.
     engine = _BoundedEngine()
-    with (
-        _env(),
-        _leases(),
-        patch(
-            f"{_MOD}.dist_utils.get_raiden_full_mirror_tags",
-            return_value=frozenset({"mla.rope", "dsa.idx"}),
-        ),
-    ):
+    monkeypatch.setenv("TPU_RAIDEN_FULL_MIRROR_TAGS", " mla.rope,dsa.idx ")
+    with _env(), _leases():
         text = _refusal(
             _worker()._register_raiden_pools, engine, _stage_manifest(0), None
         )

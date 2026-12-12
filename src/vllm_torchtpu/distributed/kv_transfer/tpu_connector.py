@@ -7735,12 +7735,18 @@ class TPURaidenConnectorWorker:
         tables_by_storage: dict[int, dict[Any, int]] = {}
         full_mirror: set[int] = set()
         mirror_tags = dist_utils.get_raiden_full_mirror_tags()
+        # Storages TPU_RAIDEN_FULL_MIRROR_TAGS names, and the classes of every
+        # storage, for its log lines.
+        tag_mirror: set[int] = set()
+        classes_by_storage: dict[int, set[str]] = {}
         for pool in manifest.pools:
             tag = str(pool.tag)
             storage = int(pool.storage_index)
+            classes_by_storage.setdefault(storage, set()).add(class_tag(tag))
+            # A named pool still goes through the cases below, so the log can
+            # tell the storages the tags move from those already mirrored.
             if class_tag(tag) in mirror_tags:
-                full_mirror.add(storage)
-                continue
+                tag_mirror.add(storage)
             if tag.startswith(rpm.TAG_FA):
                 blocks = fa_pages
             elif tag.startswith(rpm.TAG_GDN_CONV) or tag.startswith(rpm.TAG_GDN_SSM):
@@ -7757,7 +7763,7 @@ class TPURaidenConnectorWorker:
             tables = tables_by_storage.setdefault(storage, {})
             tables[table] = max(tables.get(table, 0), blocks)
         if mirror_tags:
-            classes = {class_tag(str(pool.tag)) for pool in manifest.pools}
+            classes = set().union(*classes_by_storage.values())
             unknown = sorted(mirror_tags - classes)
             if unknown:
                 logger.warning(
@@ -7766,13 +7772,30 @@ class TPURaidenConnectorWorker:
                     unknown,
                     sorted(classes),
                 )
+            # A storage is mirrored whole: the classes it holds besides the
+            # named ones go onto the full mirror with them.
+            for storage in sorted(tag_mirror - full_mirror):
+                others = sorted(classes_by_storage[storage] - mirror_tags)
+                if others:
+                    logger.warning(
+                        "TPU_RAIDEN_FULL_MIRROR_TAGS also puts %s on the full "
+                        "host mirror: storage %d holds them next to %s",
+                        others,
+                        storage,
+                        sorted(classes_by_storage[storage] & mirror_tags),
+                    )
+            # Count only the storages the tags take off bounded staging; the
+            # others on the full mirror would be there without them.
             logger.info(
-                "TPU_RAIDEN_FULL_MIRROR_TAGS=%s keeps %d of %d storages on the "
-                "full host mirror",
+                "TPU_RAIDEN_FULL_MIRROR_TAGS=%s moves %d of %d storages from "
+                "bounded staging to the full host mirror (%d more are on it "
+                "for other reasons)",
                 sorted(mirror_tags),
+                len(tag_mirror - full_mirror),
+                len(classes_by_storage),
                 len(full_mirror),
-                len({int(pool.storage_index) for pool in manifest.pools}),
             )
+        full_mirror |= tag_mirror
         hints: list[int] = []
         for pool in manifest.pools:
             storage = int(pool.storage_index)
@@ -7867,8 +7890,8 @@ class TPURaidenConnectorWorker:
         if mirror_tags:
             raise ValueError(
                 f"{flag} bounds every GLM storage, but TPU_RAIDEN_FULL_MIRROR_TAGS="
-                f"{','.join(sorted(mirror_tags))} keeps those on the full host "
-                "mirror; set at most one of them"
+                f"{','.join(sorted(mirror_tags))} asks for storages on the full "
+                "host mirror; set at most one of them"
             )
         if leases <= 0:
             raise ValueError(
