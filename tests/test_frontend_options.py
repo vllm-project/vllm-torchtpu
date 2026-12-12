@@ -14,6 +14,7 @@
 """additional_config["tpu_frontend"]: strict parsing, off by default, and each
 option installs exactly its own API-server patch through patch_registry."""
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -138,13 +139,20 @@ def test_each_option_installs_only_its_patch(installed, name):
     assert results == {other: None if other == name else False for other in results}
 
 
-def test_failed_install_does_not_stop_startup(monkeypatch):
+def test_failed_install_does_not_stop_startup(monkeypatch, caplog):
     def broken():
         raise RuntimeError("vLLM moved")
 
     monkeypatch.setattr(frontend_fix, "maybe_install_detok_prompt_tail", broken)
     config = _config({"detok_prompt_tail": True})
-    assert frontend_options.install_detok_prompt_tail(vllm_config=config) is None
+    # The module logs under the vllm logger, whose own level (which vLLM's
+    # logging config sets) decides whether the warning is emitted.
+    with caplog.at_level(logging.WARNING, logger="vllm"):
+        assert frontend_options.install_detok_prompt_tail(vllm_config=config) is None
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warnings == [
+        "tpu_frontend.detok_prompt_tail: install failed (RuntimeError('vLLM moved'))"
+    ]
 
 
 def test_each_callback_is_registered_for_platform_activation_with_the_config():
