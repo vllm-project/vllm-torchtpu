@@ -2532,6 +2532,11 @@ def _load_nvfp4_adapter_for_test(monkeypatch: pytest.MonkeyPatch) -> Any:
         uint8="uint8",
         int32="int32",
         float8_e4m3fn="float8_e4m3fn",
+        # vllm_torchtpu.utils reads every float8 dtype at import.
+        float8_e5m2="float8_e5m2",
+        float8_e8m0fnu="float8_e8m0fnu",
+        float8_e4m3fnuz="float8_e4m3fnuz",
+        float8_e5m2fnuz="float8_e5m2fnuz",
         float4_e2m1fn_x2="float4_e2m1fn_x2",
         empty_like=lambda x: x,
         nn=SimpleNamespace(Module=_FakeModule),

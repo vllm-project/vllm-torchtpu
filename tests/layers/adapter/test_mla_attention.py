@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import re
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -905,6 +905,10 @@ def test_streamidx_qb_op_runs_q_b_under_the_top_k(monkeypatch, hbm_pin):
         topk_tokens=4,
         k_cache=SimpleNamespace(prefix="model.layers.3.self_attn.indexer.k_cache"),
         _shared_meta=False,
+    )
+    # The layer's own choice of q_b function (hbm-pinned or not), checked below.
+    indexer._qb_overlap_fn = MethodType(
+        VllmTPUSparseAttnIndexer._qb_overlap_fn, indexer
     )
     op = VllmTPUSparseAttnIndexer._build_streamidx_op(indexer, qb_overlap=True)
 
