@@ -20,6 +20,7 @@ the sharded routing plan that reuses the dispatch's run tables.
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
@@ -125,6 +126,29 @@ def _sorted_tokens_by_count(
     )
 
 
+# At most this many routed pairs (decode), local_sort_tokens places each pair
+# by one [n, n] comparison against the others: a few vector passes, where the
+# count form costs a matmul and a chain of small ops on top.
+RANK_MAX_PAIRS = 512
+
+
+def _sorted_tokens_by_rank(pid, *, e_total, t_local, topk):
+    """The argsort path's tokens from each pair's sorted row: the number of
+    pairs before it in (expert, pair) order. Rows past the last routed pair
+    take token t_local - 1, as the other paths give."""
+    n = pid.shape[0]
+    p = jnp.arange(n, dtype=jnp.int32)
+    before = (pid[None, :] < pid[:, None]) | (
+        (pid[None, :] == pid[:, None]) & (p[None, :] < p[:, None])
+    )
+    row = jnp.sum(before, axis=1, dtype=jnp.int32)
+    # Row j's routed pair if it has one; at most one pair lands on a row.
+    hit = (row[None, :] == p[:, None]) & (pid[None, :] < e_total)
+    last = jnp.int32(t_local - 1)
+    token = jnp.asarray(np.arange(n, dtype=np.int32) // topk - (t_local - 1))
+    return last + jnp.sum(jnp.where(hit, token[None, :], 0), axis=1, dtype=jnp.int32)
+
+
 def _sorted_tokens_by_argsort(pid, seg_end, *, t_local, topk):
     """The same tokens via a stable argsort of the flat (token-major) pairs:
     sorting by expert keeps tokens ascending within each expert. Rows past
@@ -145,6 +169,13 @@ def local_sort_tokens(my_pairs, my_counts, *, e_total, topk, bf16_counts=False):
     my_counts = my_counts.astype(jnp.int32)
     valid = my_pairs < e_total
     pid = jnp.where(valid, my_pairs, e_total)
+    if n <= RANK_MAX_PAIRS:
+        idx = jnp.arange(my_counts.shape[0], dtype=jnp.int32)
+        seg_start_local = jnp.sum(
+            jnp.where(idx[:, None] < idx[None, :], my_counts[:, None], 0), axis=0
+        )
+        tok_j = _sorted_tokens_by_rank(pid, e_total=e_total, t_local=t_local, topk=topk)
+        return tok_j, seg_start_local
     seg_end = _cumsum_small(my_counts)
     seg_start_local = seg_end - my_counts
     if t_local > ARGSORT_MIN_TOKENS:
