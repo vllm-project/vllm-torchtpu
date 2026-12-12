@@ -1051,6 +1051,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self.skip_empty_mixed = additional_config_flags.additional_config_bool(
             vllm_config, additional_config_flags.BATCHED_RPA_SKIP_EMPTY_MIXED_KEY
         )
+        self._check_tuned_tiles_cache(vllm_config, kv_cache_dtype)
         # Whether kernels consume the merged block-major unified pool via
         # `kernel_view` and block tables remapped by `flat_kernel_ids`.
         self._bm_kernel = unified_block_major_enabled(vllm_config)
@@ -1083,6 +1084,41 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self._bm_region: tuple[int, BlockMajorPoolLayout] | None = None
         # Kernel pages per manager block for this layer in a shared 4D pool.
         self._subpage_split = 1
+
+    def _check_tuned_tiles_cache(
+        self, vllm_config: VllmConfig, kv_cache_dtype: str
+    ) -> None:
+        """Refuse the tuned tiles on a layer whose batched RPA or DCP kernels
+        would get a KV cache they do not take, here where the cache is first
+        known rather than when the kernel is traced, after the weights load.
+        calculate_block_sizes takes them on an fp8 SEQ_ALONG_LANE (HND) cache
+        only. A layer that runs neither kernel ignores the setting: under
+        prefill context parallelism (the streaming kernel), with head size 64
+        (the hd64 kernel), or on another backend without DCP."""
+        if not self.tuned_tiles:
+            return
+        parallel_config = vllm_config.parallel_config
+        dcp = getattr(parallel_config, "decode_context_parallel_size", 1) > 1
+        pcp = getattr(parallel_config, "prefill_context_parallel_size", 1) > 1
+        batched = (
+            self._kernel_entry is _pallas_rpa_kernel_batched and self.head_size != 64
+        )
+        if pcp or not (dcp or batched):
+            return
+        if (
+            self.kv_cache_quantized_dtype is not None
+            and self.kv_layout is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
+        ):
+            return
+        key = additional_config_flags.BATCHED_RPA_TUNED_TILES_KEY
+        kernels = "DCP" if dcp else "batched RPA"
+        raise ValueError(
+            f"--additional-config {key}=true needs an fp8 KV cache "
+            "(--kv-cache-dtype fp8) in the HND layout (VLLM_KV_CACHE_LAYOUT=HND), "
+            f"the only cache the tuned tiles take, but this layer's {kernels} "
+            f"kernels would get a {kv_cache_dtype!r} cache in the "
+            f"{self.kv_layout.name} layout. Use that cache, or set {key} to false."
+        )
 
     def set_subpage_split(self, subpage_split: int) -> None:
         """Set how many kernel pages one of this layer's manager blocks spans."""

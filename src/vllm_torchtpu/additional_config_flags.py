@@ -36,8 +36,9 @@ MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
 # The batched RPA kernel's tuned tile rules and tuned decode lanes
 # (`calculate_block_sizes` in kernels/experimental/batched_rpa/wrapper.py) for
 # every batched RPA attention layer and both DCP passes. They need an fp8
-# SEQ_ALONG_LANE KV cache. Off by default; a model's config hook turns them on
-# with `setdefault`.
+# SEQ_ALONG_LANE KV cache, and a layer whose batched RPA or DCP kernels would
+# get any other cache refuses the key when it is built. Off by default; a
+# model's config hook turns them on with `setdefault`, for such a cache only.
 BATCHED_RPA_TUNED_TILES_KEY = "tpu_batched_rpa_tuned_tiles"
 
 # Skip a batched RPA MIXED call whose schedule is empty (the wrapper's

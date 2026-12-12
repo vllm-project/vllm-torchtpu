@@ -125,10 +125,6 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 
 `--additional-config '{"tpu_moe_remote_scatter": true}'` (default `false`) enables tokamax routing MoE's `remote_scatter` mode under `TPU_USE_ROUTING_MOE=1`, sending each routed expert output row straight to the rank that owns its token. Whether that is faster depends on the TPU generation, so it is opt-in. It requires per-device tokens (`TPU_MOE_SEQUENCE_PARALLEL=1` or `DP > 1`); replicated-token layouts fail at model load. A non-bool value fails at startup. Without `TPU_USE_ROUTING_MOE=1`, startup logs a warning and ignores the setting.
 
-### Batched RPA tile options
-
-`--additional-config '{"tpu_batched_rpa_tuned_tiles": true}'` (default `false`) gives every batched RPA attention layer (`--attention-backend CUSTOM`) and both decode-context-parallel passes the tile rules tuned with the kernel (`calculate_block_sizes` in `kernels/experimental/batched_rpa/wrapper.py`), including its tuned decode lanes. They need an fp8 `SEQ_ALONG_LANE` (HND) KV cache; with any other cache the kernel fails when it is traced. `"tpu_batched_rpa_skip_empty_mixed": true` (default `false`) skips a batched RPA call's MIXED kernel when its schedule is empty. A model's config hook turns them on with `setdefault` (see [Model directories](../developers_guide/model_directories.md#optional-behaviour)). A non-bool value fails at startup.
-
 ### MoE reference parity
 
 RL and distillation workloads that compare TPU rollouts with an unfused `bfloat16` MoE (the GPU vLLM path: `w13` GEMM -> `bfloat16` -> `SiluAndMul` -> `w2` GEMM -> `bfloat16` -> top-k combine) can turn on two independent `--additional-config` settings, each of which changes one rounding point:
@@ -163,6 +159,10 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 `--additional-config '{"tpu_rope_in_graph": true}'` (default `false`) computes rotary `cos`/`sin` in-graph from positions instead of indexing a precomputed `[max_position, rotary_dim]` HBM table. DeepSeek-V4 Pallas rotary kernels keep the precomputed table until migrated. A non-bool value fails at startup.
 
 The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated before the KV cache stores it. Instances that exchange KV pages (disaggregated prefill/decode, KV transfer) must therefore all use the same value; the Raiden layout fingerprint records it so mixed peers fail closed at plan time. The Raiden offload namespace is salted when it is on, so instances that share a global registry or a storage tier never load pages stored in the other mode.
+
+### Batched RPA tile options
+
+`--additional-config '{"tpu_batched_rpa_tuned_tiles": true}'` (default `false`) gives every batched RPA attention layer (`--attention-backend CUSTOM`) and both decode-context-parallel passes the tile rules tuned with the kernel (`calculate_block_sizes` in `kernels/experimental/batched_rpa/wrapper.py`), including its tuned decode lanes. They need an fp8 `SEQ_ALONG_LANE` (HND) KV cache (`--kv-cache-dtype fp8` with `VLLM_KV_CACHE_LAYOUT=HND`): a layer whose batched RPA or DCP kernels would get any other cache refuses the setting when it is built, before the weights load. Layers that run neither kernel ignore it: under prefill context parallelism, with head size 64, or on another backend without DCP. `"tpu_batched_rpa_skip_empty_mixed": true` (default `false`) skips a batched RPA call's MIXED kernel when its schedule is empty. A model's config hook turns them on with `setdefault` (see [Model directories](../developers_guide/model_directories.md#optional-behaviour)), the tuned tiles only for such a cache. A non-bool value fails at startup.
 
 ---
 

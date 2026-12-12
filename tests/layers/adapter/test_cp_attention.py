@@ -65,10 +65,15 @@ def _impl(cls=attention.PallasBatchedRPAAttentionBackendImpl, head_size=256):
 
 def _opted_in_impl(tiles):
     """A layer built the way a model that opts in builds it: its config hook
-    sets the batched RPA options in --additional-config, and the layer reads
-    them when it is built."""
-    additional_config = get_current_vllm_config().additional_config
-    additional_config[additional_config_flags.BATCHED_RPA_TUNED_TILES_KEY] = tiles
+    sets the batched RPA options in --additional-config, the tuned tiles only
+    for the HND cache they take (a layer refuses them on another), and the
+    layer reads them when it is built."""
+    config = get_current_vllm_config()
+    hnd = config.cache_config.kv_cache_layout == "LBHNC"
+    additional_config = config.additional_config
+    additional_config[additional_config_flags.BATCHED_RPA_TUNED_TILES_KEY] = (
+        tiles and hnd
+    )
     additional_config[additional_config_flags.BATCHED_RPA_SKIP_EMPTY_MIXED_KEY] = tiles
     return _impl()
 
@@ -90,10 +95,10 @@ def _config():
 def test_dcp_layout_survives_prebuild_forward_and_registry_reuse(
     monkeypatch, rank, compiled, tiles, cpu_vllm_config_context
 ):
-    """With `tiles`, the layers take tuned_tiles and skip_empty_mixed from
-    --additional-config, as a model's config hook sets them, and both DCP ops
-    carry them. The DCP ops take no decode lanes: calculate_block_sizes gives
-    the tuned lanes to FULL-scope calls only."""
+    """With `tiles`, the layers take skip_empty_mixed, and the HND layer
+    tuned_tiles, from --additional-config, as a model's config hook sets
+    them, and both DCP ops carry them. The DCP ops take no decode lanes:
+    calculate_block_sizes gives the tuned lanes to FULL-scope calls only."""
     # Every case compiles the forward of three layers; start from a clean
     # dynamo cache so the cases do not add up to its recompile limit.
     torch._dynamo.reset()
@@ -127,13 +132,15 @@ def test_dcp_layout_survives_prebuild_forward_and_registry_reuse(
     for layout in ("LBNHC", "LBHNC", "LBNHC"):
         get_current_vllm_config().cache_config.kv_cache_layout = layout
         impl = _opted_in_impl(tiles)
-        assert (impl.tuned_tiles, impl.skip_empty_mixed) == (tiles, tiles)
+        hnd = layout == "LBHNC"
+        assert (impl.tuned_tiles, impl.skip_empty_mixed) == (tiles and hnd, tiles)
         with set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()):
             impl.initialize_kernel(layer)
         implementations.append(impl)
 
     assert len(built) == 4  # Two layouts, two scopes; shared by matching layers.
-    assert all(fn.keywords["tuned_tiles"] is tiles for fn in built)
+    # The NHD layer's two ops, then the HND layer's.
+    assert [fn.keywords["tuned_tiles"] for fn in built] == [False, False, tiles, tiles]
     assert all(fn.keywords["skip_empty_mixed"] is tiles for fn in built)
     assert not any(
         {"decode_lanes", "decode_batch_size"} & set(fn.keywords) for fn in built
