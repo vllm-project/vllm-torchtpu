@@ -49,7 +49,7 @@ blocks when a mamba state cache needs block-aligned chunk ends. Buckets at
 every granule multiple are compiled so a shortened step pads to its own size.
 
 The batched attention kernel schedules one (query block, KV block) pair per
-entry of an SMEM table of fixed capacity, so a step also holds at most that
+entry of a schedule table of fixed capacity, so a step also holds at most that
 many pairs: a chunk of ``c`` tokens behind ``p`` tokens of context needs
 about ``c/bq * (p + c/2)/bkv`` of them, which is what bounds a chunk deep in
 a very long prompt.
@@ -113,12 +113,13 @@ def chunk_pairs(schedule: tuple[int, int, int] | None, chunk: int, prefix: int) 
     return total
 
 
-def schedule_pairs(q_lens, kv_lens, bq: int, bkv: int) -> int:
+def schedule_pairs(q_lens, kv_lens, bq: int, bkv: int, causal: bool = True) -> int:
     """(query block, KV block) pairs the attention kernel schedules for
     sequences with ``q_lens`` new tokens at the end of ``kv_lens`` tokens of
     context, with query tile ``bq`` and KV tile ``bkv``: every query block
-    attends to the KV blocks up to its own last token. The multi-sequence
-    form of `chunk_pairs`."""
+    attends to the KV blocks up to its own last token (the multi-sequence
+    form of `chunk_pairs`), or, with ``causal`` False, to every KV block of
+    its sequence, as the kernel schedules a non-causal layer."""
     q = np.asarray(q_lens, dtype=np.int64)
     kv = np.asarray(kv_lens, dtype=np.int64)
     keep = q > 0
@@ -126,6 +127,8 @@ def schedule_pairs(q_lens, kv_lens, bq: int, bkv: int) -> int:
     if q.size == 0:
         return 0
     blocks = -(-q // bq)
+    if not causal:
+        return int((blocks * -(-kv // bkv)).sum())
     i = np.arange(int(blocks.max()))
     q_end = np.minimum((i[None, :] + 1) * bq, q[:, None])
     k_end = -(-(kv[:, None] - q[:, None] + q_end) // bkv)

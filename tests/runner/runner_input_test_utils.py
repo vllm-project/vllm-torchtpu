@@ -191,12 +191,18 @@ def _make_runner(
     # The real schedule check; the stub registers no attention layer, so no
     # kernel bounds the step.
     runner._attention_capacity = {}
+    runner._draft_attention_capacity = {}
     runner._attention_runs_batched_kernel = None
     runner._attention_schedule_capacity = types.MethodType(
         TPUModelRunner._attention_schedule_capacity, runner
     )
     runner._check_attention_schedule = types.MethodType(
         TPUModelRunner._check_attention_schedule, runner
+    )
+    # No drafter, so the check counts no drafter call.
+    runner.drafter = None
+    runner._draft_attention_calls = types.MethodType(
+        TPUModelRunner._draft_attention_calls, runner
     )
     # Spec-decode mamba rollback is inactive in these PCP layout tests; the
     # runner leaves the read-offset buffer unset (None) unless speculative

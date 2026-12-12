@@ -292,6 +292,7 @@ def _smem_runner(dcp_size=8, kernel_page_size=384, most_model_len=65536):
         ),
         vllm_config=config,
         _attention_capacity={"stale": object()},
+        _draft_attention_capacity={"stale": object()},
         _decode_device_cache_key=("stale",),
         _attention_kernel_block_size=kernel_page_size,
         _attention_kv_cache_group_id=0,
@@ -321,6 +322,8 @@ def test_smem_caps_match_metadata_and_schedule_geometry(
     assert runner.num_reqs_most_model_len == 64
     assert runner.num_blocks_per_most_len_req == most_pages
     assert runner._attention_capacity == {}
+    # The drafter's calls follow the request counts too.
+    assert runner._draft_attention_capacity == {}
     assert runner._decode_device_cache_key is None
 
     builder = AttentionMetadataBuilder(
@@ -503,6 +506,7 @@ def test_smem_caps_refresh_after_backend_block_size_update():
         cache_config=SimpleNamespace(block_size=264),
         kv_cache_config=None,
         _attention_capacity={"stale": object()},
+        _draft_attention_capacity={"stale": object()},
         _decode_device_cache_key=("stale",),
     )
     runner._refresh_smem_request_caps = (
@@ -537,6 +541,7 @@ def test_smem_caps_refresh_keeps_block_table_width_when_block_size_unchanged():
         cache_config=SimpleNamespace(block_size=16),
         kv_cache_config=None,
         _attention_capacity={},
+        _draft_attention_capacity={},
         _decode_device_cache_key=None,
     )
     TPUModelRunner._refresh_smem_request_caps(runner)
@@ -564,6 +569,7 @@ def test_smem_caps_refresh_keeps_block_size_until_platform_finalizes_it():
         cache_config=SimpleNamespace(block_size=None),
         kv_cache_config=None,
         _attention_capacity={},
+        _draft_attention_capacity={},
         _decode_device_cache_key=None,
     )
     TPUModelRunner._refresh_smem_request_caps(runner)

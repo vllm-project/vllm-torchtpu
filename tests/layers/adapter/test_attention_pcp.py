@@ -313,11 +313,64 @@ def test_initialize_kernel_marks_the_batched_layer_as_streaming_under_pcp(
 
 
 @pytest.mark.tpu_test
-def test_no_kernel_reports_a_schedule_bound(vllm_config_context):
-    """The batched kernel streams its schedule from an HBM table and exposes
-    no capacity, so no layer asks the runner to bound its schedule."""
-    assert not _batched_impl().runs_batched_rpa_schedule()
+def test_only_the_batched_kernel_reports_a_schedule_bound(vllm_config_context):
+    """The batched kernel's HBM schedule has a capacity, which the runner
+    checks each step against; the default kernel keeps no such schedule."""
+    assert _batched_impl().runs_batched_rpa_schedule()
     assert not _impl().runs_batched_rpa_schedule()
+
+
+@pytest.mark.parametrize(
+    ("impl_cls", "state", "runs"),
+    [
+        (PallasBatchedRPAAttentionBackendImpl, {}, True),
+        (PallasBatchedRPAAttentionBackendImpl, {"_pcp_streaming": True}, False),
+        (PallasBatchedRPAAttentionBackendImpl, {"dcp_world_size": 4}, False),
+        (PallasBatchedRPAAttentionBackendImpl, {"rpa_kernel_bundled": object()}, False),
+        (PallasBatchedRPAAttentionBackendImpl, {"head_size": 64}, False),
+        (PallasBatchedRPAAttentionBackendImpl, {"sliding_window": 4096}, False),
+        (
+            PallasBatchedRPAAttentionBackendImpl,
+            {"sliding_window": 4096, "use_causal_mask": False},
+            False,
+        ),
+        (
+            PallasBatchedRPAAttentionBackendImpl,
+            {"_kernel_entry": _pallas_rpa_kernel_local},
+            False,
+        ),
+        (PallasAttentionBackendImpl, {}, False),
+    ],
+    ids=[
+        "batched",
+        "pcp",
+        "dcp",
+        "bundled",
+        "head-dim-64",
+        "sliding-window",
+        "non-causal-sliding-window",
+        "local-draft",
+        "default",
+    ],
+)
+def test_only_a_one_pass_batched_layer_reports_its_schedule(impl_cls, state, runs):
+    """Read on the attributes that initialize_kernel, setup_bundled and the
+    runner's draft relocation set, without building a kernel. A layer with a
+    sliding window, causal or not, runs the batched kernel in one pass but is
+    not checked: the window bounds what the kernel schedules, not the
+    runner's count."""
+    impl = object.__new__(impl_cls)
+    defaults = dict(
+        _pcp_streaming=False,
+        dcp_world_size=1,
+        rpa_kernel_bundled=None,
+        head_size=256,
+        sliding_window=None,
+        use_causal_mask=True,
+    )
+    for name, value in {**defaults, **state}.items():
+        setattr(impl, name, value)
+    assert impl.runs_batched_rpa_schedule() is runs
 
 
 def test_streaming_rpa_partition_specs_cover_pcp_and_tp_axes():

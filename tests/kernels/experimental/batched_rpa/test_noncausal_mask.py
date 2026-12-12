@@ -208,7 +208,8 @@ def test_decode_end_k_idx_unchanged_by_noncausal():
 
 @pytest.fixture
 def tpu7x_info(monkeypatch):
-    # `validate_inputs` reads lane counts from the TPU; pin them to a v7x chip.
+    # `validate_inputs` and the schedule's worst-case size read lane counts
+    # from the TPU; pin them to a v7x chip.
     info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(configs.pltpu, "get_tpu_info", lambda: info)
 
@@ -267,7 +268,7 @@ def test_rejects_non_positive_sliding_window(sliding_window, tpu7x_info):
         _validate_inputs(_make_cfgs(causal=False, sliding_window=sliding_window))
 
 
-def test_schedule_multiplier_doubles_only_for_noncausal_mixed():
+def test_schedule_multiplier_doubles_only_for_noncausal_mixed(tpu7x_info):
     base = _make_cfgs(True).max_schedule_size_multiplier
     assert _make_cfgs(False).max_schedule_size_multiplier == base
     mixed = configs.RpaCase.MIXED

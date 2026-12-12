@@ -2810,6 +2810,7 @@ def test_dsv4_csa_allocates_int32_nope_and_rope_arrays():
     # forward; the compressor-state and SWA groups do not.
     assert runner.num_reqs_max_model_len == 128
     runner._attention_capacity.clear.assert_called_once()
+    runner._draft_attention_capacity.clear.assert_called_once()
 
     # T = 1024 / 4 = 256 compressed tokens per page.
     nope, rope = kv_caches["m.layers.0.attn"]
@@ -3001,6 +3002,7 @@ def test_dsv4_request_caps_match_runner_refresh():
                 compilation_config=SimpleNamespace(static_forward_context={}),
             ),
             _attention_capacity={"stale": object()},
+            _draft_attention_capacity={"stale": object()},
             _decode_device_cache_key=("stale",),
         )
         return runner
@@ -3019,6 +3021,7 @@ def test_dsv4_request_caps_match_runner_refresh():
         "num_reqs_most_model_len",
         "num_blocks_per_most_len_req",
         "_attention_capacity",
+        "_draft_attention_capacity",
         "_decode_device_cache_key",
     ):
         assert getattr(dsv4_runner, name) == getattr(reference, name), name
