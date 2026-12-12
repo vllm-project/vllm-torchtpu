@@ -844,6 +844,9 @@ class TPUWorker(WorkerBase):
         )
 
     def execute_model(self, scheduler_output):
+        layered = self.model_runner.layered_prefill
+        if layered is not None:
+            return layered.execute(self.model_runner, scheduler_output)
         return self.model_runner.execute_model(scheduler_output)
 
     def sample_tokens(self, grammar_output):

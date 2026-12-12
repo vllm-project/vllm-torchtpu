@@ -116,12 +116,17 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
 
     unsupported = None
     remedy = ""
-    if parallel_config.tensor_parallel_size > 1:
-        # On torch_tpu (dev20260813) a stage's TP collectives stall on the
-        # first serving step, when the other stages are not launching the
-        # same collectives; warmup, where every stage runs them, passes.
-        unsupported = "tensor parallelism inside a stage"
-        remedy = " Use --tensor-parallel-size 1."
+    if (
+        parallel_config.tensor_parallel_size > 1
+        and parallel_config.prefill_context_parallel_size > 1
+    ):
+        unsupported = "mixed tensor and prefill context parallelism inside a stage"
+    elif (
+        parallel_config.tensor_parallel_size > 1
+        and not _torch_tpu_builds_stage_meshes()
+    ):
+        unsupported = "tensor parallelism inside a stage with this torch_tpu"
+        remedy = " Upgrade to torch_tpu 0.3.0 or later."
     elif (
         parallel_config.prefill_context_parallel_size > 1
         or (

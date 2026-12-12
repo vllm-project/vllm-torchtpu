@@ -196,9 +196,19 @@ def test_linear_attention_stages_are_fine_without_kv_transfer():
     validate_pipeline_parallel_config(_config(pp=8, layer_types=HYBRID_24))
 
 
-def test_rejects_tensor_parallel_stages():
-    with pytest.raises(NotImplementedError, match="tensor-parallel-size 1"):
-        validate_pipeline_parallel_config(_config(pp=2, tp=4))
+def test_accepts_tensor_parallel_stages(stage_meshes):
+    validate_pipeline_parallel_config(_config(pp=2, tp=2))
+
+
+def test_rejects_tensor_parallel_stages_on_world_size_meshes(monkeypatch):
+    monkeypatch.setattr(pp_validation, "_torch_tpu_builds_stage_meshes", lambda: False)
+    with pytest.raises(NotImplementedError, match="Upgrade to torch_tpu"):
+        validate_pipeline_parallel_config(_config(pp=2, tp=2))
+
+
+def test_rejects_mixed_tensor_and_context_parallel_stages(stage_meshes):
+    with pytest.raises(NotImplementedError, match="mixed tensor and prefill context"):
+        validate_pipeline_parallel_config(_config(pp=2, tp=2, pcp=2))
 
 
 @pytest.fixture
