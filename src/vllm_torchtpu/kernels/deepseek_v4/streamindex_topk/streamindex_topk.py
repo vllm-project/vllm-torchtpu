@@ -51,6 +51,12 @@ KVLayout = config.KVLayout
 DEFAULT_BUFFER_COUNT = config.DEFAULT_BUFFER_COUNT
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 DCP_AXIS_NAME = "dcp"
+# Tail-compute omission tiles `step_body` in 8-sublane (1024-key) VREG groups
+# and activates only on blocks of at least 8 groups (8192 keys), where the
+# runtime `pl.when` overhead is amortized over a full block.
+_TAIL_GROUP_SUBLANES = 8
+_TAIL_GROUP_KEYS = _TAIL_GROUP_SUBLANES * 128
+_MIN_TAIL_OMIT_GROUPS = 8
 
 cp_local_to_global = metadata.cp_local_to_global
 cp_local_length = metadata.cp_local_length
@@ -377,9 +383,8 @@ def kernel(
             seq_batch_size, bkv_p, kv_sublane_groups * num_lane_tiles_page, 128
         )
 
-    def seq_along_lane_key_tile(rows, batch_idx, lane_tile_idx):
-        """[head_dim, 128] FP8 keys of lane tile `lane_tile_idx`."""
-        page, tile = divmod(lane_tile_idx, num_lane_tiles_page)
+    def _sal_key_tile(rows, batch_idx, page, tile):
+        """[head_dim, 128] FP8 keys at `(page, tile)` of a SAL block."""
         words = rows[
             batch_idx,
             page,
@@ -388,9 +393,8 @@ def kernel(
         ]
         return pltpu.bitcast(words, jnp.float8_e4m3fn)
 
-    def seq_along_lane_scale_tile(rows, batch_idx, lane_tile_idx):
-        """[1, 128] f32 dequantization scales of lane tile `lane_tile_idx`."""
-        page, tile = divmod(lane_tile_idx, num_lane_tiles_page)
+    def _sal_scale_tile(rows, batch_idx, page, tile):
+        """[1, 128] f32 dequantization scales at `(page, tile)` of a SAL block."""
         row = kv_head_dim_groups * num_lane_tiles_page + tile
         words = rows[batch_idx, page, pl.ds(row, 1), :]
         # UE8M0 holds a bare biased exponent, which is where f32 keeps its own:
@@ -399,6 +403,16 @@ def kernel(
         # 0xFF, decode to 0 and +inf instead of e8m0's 2^-127 and NaN; selecting
         # those out is ~4% of SAL decode at batch 32.
         return pltpu.bitcast((words & 0xFF) << 23, jnp.float32)
+
+    def seq_along_lane_key_tile(rows, batch_idx, lane_tile_idx):
+        """[head_dim, 128] FP8 keys of lane tile `lane_tile_idx`."""
+        page, tile = divmod(lane_tile_idx, num_lane_tiles_page)
+        return _sal_key_tile(rows, batch_idx, page, tile)
+
+    def seq_along_lane_scale_tile(rows, batch_idx, lane_tile_idx):
+        """[1, 128] f32 dequantization scales of lane tile `lane_tile_idx`."""
+        page, tile = divmod(lane_tile_idx, num_lane_tiles_page)
+        return _sal_scale_tile(rows, batch_idx, page, tile)
 
     def transpose_to_head_major(bq_rows, n_tok):
         """[n_tok*H, D] head-minor rows -> [H*n_tok, D] head-major rows."""
@@ -492,8 +506,61 @@ def kernel(
             ret.append(s_summed.reshape(-1, num_sublanes_bkv, 128))
         return jnp.concatenate(ret, axis=0)
 
+    def _load_kv_slice(
+        bkv_vmem, sal_rows, batch_idx, base_page, base_has_group, num_lane_tiles
+    ):
+        """Loads `num_lane_tiles` consecutive 128-key tiles and f32 scales."""
+        if seq_along_lane:
+            assert sal_rows is not None
+            keys = jnp.concatenate(
+                [
+                    _sal_key_tile(
+                        sal_rows,
+                        batch_idx,
+                        base_page + t // num_lane_tiles_page,
+                        t % num_lane_tiles_page,
+                    )
+                    for t in range(num_lane_tiles)
+                ],
+                axis=1,
+            )
+            scales = jnp.concatenate(
+                [
+                    _sal_scale_tile(
+                        sal_rows,
+                        batch_idx,
+                        base_page + t // num_lane_tiles_page,
+                        t % num_lane_tiles_page,
+                    )
+                    for t in range(num_lane_tiles)
+                ],
+                axis=1,
+            )
+            return keys, scales
+        num_keys = num_lane_tiles * 128
+        num_groups_has = num_keys // kv_packing
+        blk = bkv_vmem[batch_idx, pl.ds(base_has_group, num_groups_has)]
+        flat = blk.reshape(num_keys, blk.shape[-1])
+        keys = pltpu.bitcast(flat[:, :head_dim], jnp.float8_e4m3fn)
+        scales = pltpu.bitcast(
+            flat[:, head_dim : head_dim + 1].T, jnp.float8_e8m0fnu
+        ).astype(jnp.float32)
+        return keys, scales
+
     def step_body(q_vmem, weights_vmem, bkv_vmem, scores_vmem, q_hm_ref=None):
-        bkv_idx = bkv_block(pl.program_id(0))
+        """Scores one (q block, kv block) step of decode or small-bq passes.
+
+        For large KV blocks (`bkv_sz >= _MIN_TAIL_OMIT_GROUPS *
+        _TAIL_GROUP_KEYS`, i.e. 8192 keys), full and near-full tiles run the
+        straight-line path while sparse tail tiles loop dynamically over valid
+        `_TAIL_GROUP_SUBLANES`-row (1024-key) groups bounded by
+        `metadata_ref.local_kv_lens`. Omitted score rows keep stale VMEM and
+        are never read because SparseCore top-k bounds each row by
+        `_effective_row_lengths`.
+        """
+        p_id = pl.program_id(0)
+        batch_tile_idx = seq_tile(p_id)
+        bkv_idx = bkv_block(p_id)
 
         if q_hm_ref is not None:
             # The head-major reordering depends only on the q block, but the grid
@@ -507,55 +574,122 @@ def kernel(
                     pad_tokens(q_vmem[...], bq_sz), hm_tok
                 )
 
-            bq_vec = [q_hm_ref[...]]
-        else:
-            q_data = q_vmem[...].reshape(seq_batch_size, -1, head_dim)
-            bq_vec = [q_data[batch_idx] for batch_idx in range(seq_batch_size)]
-        w_data = weights_vmem[...].reshape(seq_batch_size, -1, num_q_heads)
-        bq_weights_vec = [w_data[batch_idx] for batch_idx in range(seq_batch_size)]
+        def _load_q_and_weights():
+            if q_hm_ref is not None:
+                bq_vec = [q_hm_ref[...]]
+            else:
+                q_data = q_vmem[...].reshape(seq_batch_size, -1, head_dim)
+                bq_vec = [q_data[batch_idx] for batch_idx in range(seq_batch_size)]
+            w_data = weights_vmem[...].reshape(seq_batch_size, -1, num_q_heads)
+            bq_weights_vec = [w_data[batch_idx] for batch_idx in range(seq_batch_size)]
+            return bq_vec, bq_weights_vec
 
-        bkvs = []
-        bkv_scales = []
-        for batch_idx in range(seq_batch_size):
-            if seq_along_lane:
-                # Keys and scales come straight out of the packed block in their MXU
-                # and lane layouts respectively; see `seq_along_lane_block_rows`.
-                rows = seq_along_lane_block_rows(bkv_vmem)
-                lane_tiles = range(num_lane_tiles_bkv)
-                fp8_val = jnp.concatenate(
-                    [
-                        seq_along_lane_key_tile(rows, batch_idx, lane_tile_idx)
-                        for lane_tile_idx in lane_tiles
-                    ],
-                    axis=1,
-                )
-                scale_val = jnp.concatenate(
-                    [
-                        seq_along_lane_scale_tile(rows, batch_idx, lane_tile_idx)
-                        for lane_tile_idx in lane_tiles
-                    ],
-                    axis=1,
+        sal_rows = seq_along_lane_block_rows(bkv_vmem) if seq_along_lane else None
+
+        def _score_full_block():
+            bq_vec, bq_weights_vec = _load_q_and_weights()
+            bkvs = []
+            bkv_scales = []
+            for batch_idx in range(seq_batch_size):
+                fp8_val, scale_val = _load_kv_slice(
+                    bkv_vmem, sal_rows, batch_idx, 0, 0, num_lane_tiles_bkv
                 )
                 bkvs.append(fp8_val)
                 bkv_scales.append(scale_val)
-            else:
-                bkv = bkv_vmem[batch_idx, :bkv_sz_per_kv_packing][...]
-                flat_bkv = bkv.reshape(-1, bkv.shape[-1])
-                fp8_val = pltpu.bitcast(flat_bkv[:, :head_dim], jnp.float8_e4m3fn)
-                scale_val = pltpu.bitcast(
-                    flat_bkv[:, head_dim : head_dim + 1].T, jnp.float8_e8m0fnu
-                ).astype(jnp.float32)
-                bkvs.append(fp8_val.reshape(bkv_sz, head_dim))
-                bkv_scales.append(scale_val)
 
-        scores = compute_scores(
-            bq_vec,
-            bkvs,
-            bkv_scales,
-            bq_weights_vec,
-            q_is_head_major=q_hm_ref is not None,
+            scores = compute_scores(
+                bq_vec,
+                bkvs,
+                bkv_scales,
+                bq_weights_vec,
+                q_is_head_major=q_hm_ref is not None,
+            )
+            scores_vmem[...] = pltpu.bitcast(scores, jnp.int32)
+
+        # Keep smaller blocks straight-line so they pay zero `pl.when` overhead.
+        can_omit_tail = (
+            num_sublanes_bkv >= _MIN_TAIL_OMIT_GROUPS * _TAIL_GROUP_SUBLANES
+            and num_sublanes_bkv % _TAIL_GROUP_SUBLANES == 0
+            and (not seq_along_lane or _TAIL_GROUP_SUBLANES % num_lane_tiles_page == 0)
         )
-        scores_vmem[...] = pltpu.bitcast(scores, jnp.int32)
+        if not can_omit_tail:
+            _score_full_block()
+            return
+
+        num_groups = num_sublanes_bkv // _TAIL_GROUP_SUBLANES
+        valid_groups_per_seq = [
+            jnp.clip(
+                pl.cdiv(
+                    metadata_ref.local_kv_lens[batch_tile_idx + batch_idx],
+                    _TAIL_GROUP_KEYS,
+                )
+                - bkv_idx * num_groups,
+                0,
+                num_groups,
+            )
+            for batch_idx in range(seq_batch_size)
+        ]
+        total_valid_groups = valid_groups_per_seq[0]
+        for vg in valid_groups_per_seq[1:]:
+            total_valid_groups = total_valid_groups + vg
+
+        # Each `fori_loop` iteration reloads queries and weights relative to
+        # `_score_full_block`, and `bq_sz == 1` amortizes each key load over
+        # one query token while serializing peer loops across `seq_batch_size`.
+        # Switching conservatively at <= 50% active groups (`bq_sz > 1`) and
+        # <= 25% (`bq_sz == 1`) leaves margin below dynamic-loop break-even so
+        # full and near-full tiles stay on `_score_full_block`.
+        total_block_groups = seq_batch_size * num_groups
+        active_divisor = 4 if bq_sz == 1 else 2
+        omit_tail = total_valid_groups * active_divisor <= total_block_groups
+
+        @pl.when(~omit_tail)
+        def _():
+            _score_full_block()
+
+        @pl.when(omit_tail)
+        def _():
+            bq_vec, bq_weights_vec = _load_q_and_weights()
+            pages_per_group = (
+                _TAIL_GROUP_SUBLANES // num_lane_tiles_page if seq_along_lane else 0
+            )
+            has_groups_per_tail_group = _TAIL_GROUP_KEYS // kv_packing
+
+            for batch_idx in range(seq_batch_size):
+                valid_groups = valid_groups_per_seq[batch_idx]
+                bq = bq_vec[batch_idx].reshape(-1, head_dim)
+                bq_weights = bq_weights_vec[batch_idx]
+
+                def _score_group(
+                    g_sub,
+                    _,
+                    *,
+                    batch_idx=batch_idx,
+                    bq=bq,
+                    bq_weights=bq_weights,
+                ):
+                    bkv, scale_val = _load_kv_slice(
+                        bkv_vmem,
+                        sal_rows,
+                        batch_idx,
+                        g_sub * pages_per_group,
+                        g_sub * has_groups_per_tail_group,
+                        _TAIL_GROUP_SUBLANES,
+                    )
+                    s_summed = (
+                        reduce_heads(
+                            bq, bkv, bq_weights, head_major=q_hm_ref is not None
+                        )
+                        * scale_val
+                    ).reshape(bq_sz, _TAIL_GROUP_SUBLANES, 128)
+                    for t in range(bq_sz):
+                        scores_vmem[
+                            batch_idx * bq_sz + t,
+                            pl.ds(g_sub * _TAIL_GROUP_SUBLANES, _TAIL_GROUP_SUBLANES),
+                            :,
+                        ] = pltpu.bitcast(s_summed[t], jnp.int32)
+
+                lax.fori_loop(0, valid_groups, _score_group, None)
 
     def blocked_prefill_step(
         q_vmem, weights_vmem, bkv_vmem, scores_vmem, q_hm_ref, wb_ref
