@@ -25,10 +25,12 @@ reason, and same shape, as tests/distributed/tpu_test_utils.py.
 """
 
 import dataclasses
+import gc
 import importlib
 import multiprocessing
 import os
 import traceback
+import weakref
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -38,6 +40,8 @@ import sympy
 import torch
 import vllm
 from torch import fx, nn
+from torch._dynamo.source import LocalSource, TensorProperty, TensorPropertySource
+from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
 from torch.utils._sympy.value_ranges import ValueRanges
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import (
@@ -106,6 +110,45 @@ class SplitWaveModel(nn.Module):
 
 
 @support_torch_compile(dynamic_arg_dims={"x": 0})
+class LiftOrderModel(nn.Module):
+    """A weight and a buffer read after a split op, in an order that depends
+    on the token count: the trace of a one-wave bucket lifts the weight first
+    and the trace of a two-wave bucket the buffer first. Their shapes differ,
+    so an executable called with them in the wrong order can tell."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        self.scale = nn.Parameter(torch.full((HIDDEN,), 2.0), requires_grad=False)
+        self.register_buffer("shift", torch.ones(1, HIDDEN))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = SPLIT(x + 1.0)
+        waves = (x.shape[0] + 2047) // 2048
+        # Dynamo lifts a weight or buffer where the trace first reads it.
+        x = (x + self.shift) * self.scale if waves > 1 else x * self.scale + self.shift
+        return torch.cat([WAVE(chunk) for chunk in torch.chunk(x, waves)])
+
+
+@support_torch_compile(dynamic_arg_dims={"x": 0})
+class MovePastModel(nn.Module):
+    """A weight read after a split op, before the split op's output in the
+    trace of a two-wave bucket and after it in the trace of a one-wave bucket.
+    The subgraph after the split takes its inputs in order of first use, so
+    the weight, a graph input, moves past the split op's output, an
+    intermediate. Their shapes differ, so a positional match refuses."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        self.scale = nn.Parameter(torch.full((HIDDEN,), 2.0), requires_grad=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = SPLIT(x + 1.0)
+        waves = (x.shape[0] + 2047) // 2048
+        x = (self.scale + 1.0) * x if waves > 1 else x * self.scale
+        return torch.cat([WAVE(chunk) for chunk in torch.chunk(x, waves)])
+
+
+@support_torch_compile(dynamic_arg_dims={"x": 0})
 class TieredModel(nn.Module):
     """Three structures, so a graph that over-claims its buckets is caught."""
 
@@ -139,9 +182,15 @@ class FakeExecutable:
 
     rows: int
     waves: int
+    # The shapes of the tensor inputs, in the order of the graph this was
+    # compiled from.
+    arg_shapes: tuple = ()
 
     def __call__(self, *args):
         CALLS.append((self.rows, self.waves))
+        ARG_ORDER.append(
+            (self.rows, self.waves, _tensor_shapes(args) == self.arg_shapes)
+        )
         return (torch.zeros(self.rows, HIDDEN),)
 
     def serialize(self):
@@ -156,6 +205,14 @@ class FakeExecutable:
 
 
 CALLS: list[tuple[int, int]] = []
+# (rows, waves, whether the call's tensor shapes came in the compiled order)
+ARG_ORDER: list[tuple[int, int, bool]] = []
+
+
+def _tensor_shapes(values) -> tuple:
+    return tuple(
+        tuple(int(d) for d in v.shape) for v in values if isinstance(v, torch.Tensor)
+    )
 
 
 class FakeTpuBackend:
@@ -175,7 +232,7 @@ class FakeTpuBackend:
         rows = max(t.shape[0] for t in example_inputs if isinstance(t, torch.Tensor))
         waves = sum(1 for node in graph.graph.nodes if "wave" in str(node.target))
         self.compiled.append((rows, waves))
-        return FakeExecutable(rows, waves)
+        return FakeExecutable(rows, waves, _tensor_shapes(example_inputs))
 
 
 @dataclasses.dataclass
@@ -251,12 +308,12 @@ def make_config(splitting_ops=None) -> VllmConfig:
     return config
 
 
-def prepare(cache_root: str, splitting_ops=None):
+def prepare(cache_root: str, splitting_ops=None, aot=True):
     """What the pipeline needs, set up inside the child process."""
     os.environ.update(
         VLLM_CACHE_ROOT=cache_root,
         VLLM_DISABLE_COMPILE_CACHE="0",
-        VLLM_USE_AOT_COMPILE="1",
+        VLLM_USE_AOT_COMPILE="1" if aot else "0",
         VLLM_USE_MEGA_AOT_ARTIFACT="0",
     )
     # The cache keys hash a ModelConfig these tests do not build.
@@ -270,6 +327,7 @@ def prepare(cache_root: str, splitting_ops=None):
     # torch's bundled-entry deserializer either; it is already the runnable.
     tpu_compiler._deserialize_entry = lambda entry: entry
     CALLS.clear()
+    ARG_ORDER.clear()
     return make_config(splitting_ops), backend
 
 
@@ -447,6 +505,186 @@ def _split_graph_is_refused(cache_root):
 
 def test_split_graph_cannot_hand_buckets_between_traces(tmp_path):
     in_child(partial(_split_graph_is_refused, str(tmp_path)))
+
+
+def _real_split_inputs_reorder_by_name(cache_root, aot=True):
+    config, backend = prepare(
+        cache_root, splitting_ops=["tpu_shape_variants_test::split"], aot=aot
+    )
+    starts = count_starts()
+    remembered = []
+    remember = shape_variants.remember
+
+    def recording(cache_dir, key, graph, runnable):
+        remembered.append((key, shape_variants._inputs(graph)))
+        remember(cache_dir, key, graph, runnable)
+
+    shape_variants.remember = recording
+    model = build(LiftOrderModel, config)
+    assert warm(model, config) == 1
+
+    def described(inputs):
+        return [
+            (i.name, shape_variants._meta_entry(i.value), i.graph_input) for i in inputs
+        ]
+
+    tokens = ("torch.float32", ("?", HIDDEN))
+    weight = ("torch.float32", (HIDDEN,))
+    buffer = ("torch.float32", (1, HIDDEN))
+
+    # The subgraph after the split takes the split op's output, an
+    # intermediate, and lifts the weight and the buffer: only the lifted
+    # inputs are recognised as Dynamo's graph inputs on the real subgraph.
+    def lifts_the_weight(inputs):
+        return any(shape_variants._meta_entry(i.value) == weight for i in inputs)
+
+    def check_inputs():
+        after_split = [
+            (key, inputs) for key, inputs in remembered if lifts_the_weight(inputs)
+        ]
+        assert after_split, [described(inputs) for _, inputs in remembered]
+        orders = set()
+        for key, inputs in after_split:
+            by_meta = {shape_variants._meta_entry(i.value): i for i in inputs}
+            assert not by_meta[tokens].graph_input, (key, described(inputs))
+            assert by_meta[weight].graph_input and "scale" in by_meta[weight].name, key
+            assert by_meta[buffer].graph_input and "shift" in by_meta[buffer].name, key
+            # Without AOT compile the lifted inputs keep their GraphArgs; AOT
+            # compile calls the backend after Dynamo has deleted them.
+            lifted = (by_meta[weight], by_meta[buffer])
+            assert all((i.source is None) == aot for i in lifted), (key, aot)
+            size_inputs = [i for i in inputs if isinstance(i.value, torch.SymInt)]
+            assert size_inputs and all(i.graph_input for i in size_inputs), key
+            orders.add(
+                tuple(
+                    shape_variants._meta_entry(i.value)
+                    for i in inputs
+                    if shape_variants._meta_entry(i.value) in (weight, buffer)
+                )
+            )
+        # The two traces really lift the two in opposite orders.
+        assert orders == {(weight, buffer), (buffer, weight)}, orders
+        # Every subgraph before the split takes the model's input as a graph
+        # input.
+        for key, inputs in remembered:
+            if lifts_the_weight(inputs):
+                continue
+            model_input = [
+                i for i in inputs if shape_variants._meta_entry(i.value) == tokens
+            ]
+            assert model_input and all(i.graph_input for i in model_input), (
+                key,
+                described(inputs),
+            )
+
+    def check_calls():
+        for num_tokens in BUCKETS:
+            ARG_ORDER.clear()
+            run(model, config, num_tokens)
+            assert ARG_ORDER and all(in_order for _, _, in_order in ARG_ORDER), (
+                num_tokens,
+                ARG_ORDER,
+            )
+
+    check_inputs()
+    # The one-wave buckets were compiled by the first trace and handed to the
+    # second, which takes the weight and the buffer the other way round: the
+    # handed-over executable still receives them in its own order.
+    assert sorted(backend.compiled) == [
+        (16, 0),
+        (16, 1),
+        (2048, 0),
+        (2048, 1),
+        (4096, 0),
+        (4096, 2),
+    ]
+    check_calls()
+    if not aot:
+        return
+
+    # Second start, same cache dir: both traces come back from their AOT
+    # artifacts and nothing is compiled. The match by name now reads
+    # meta["tensor_dict"] off graphs vLLM rebuilt from those artifacts.
+    assert (starts.traced, starts.loaded) == (2, 0)
+    torch._dynamo.reset()
+    backend.compiled.clear()
+    remembered.clear()
+    starts.traced = starts.loaded = 0
+    model = build(LiftOrderModel, config)
+    assert warm(model, config) == 1
+    assert backend.compiled == []
+    assert (starts.traced, starts.loaded) == (0, 2)
+    check_inputs()
+    check_calls()
+
+
+def test_real_split_graph_inputs_reorder_by_name(tmp_path):
+    """Through vLLM's piecewise split under AOT compile, where Dynamo has
+    already deleted every placeholder's GraphArg: the lifted weight and buffer
+    are recognised as graph inputs on the real subgraph and the split op's
+    output is not, so two traces that lift the weight and the buffer in
+    opposite orders hand a bucket over with the call reordered, on a cold
+    start and on a warm start from the AOT artifacts."""
+    in_child(partial(_real_split_inputs_reorder_by_name, str(tmp_path)))
+
+
+def test_real_split_graph_inputs_reorder_by_name_without_aot_compile(tmp_path):
+    """The same without AOT compile, where each lifted input still carries its
+    GraphArg when vLLM splits the graph, and the GraphArg marks it."""
+    in_child(partial(_real_split_inputs_reorder_by_name, str(tmp_path), aot=False))
+
+
+def _real_split_input_moves_past_an_intermediate(cache_root):
+    config, backend = prepare(
+        cache_root, splitting_ops=["tpu_shape_variants_test::split"]
+    )
+    remembered = []
+    remember = shape_variants.remember
+
+    def recording(cache_dir, key, graph, runnable):
+        remembered.append(shape_variants._inputs(graph))
+        remember(cache_dir, key, graph, runnable)
+
+    shape_variants.remember = recording
+    model = build(MovePastModel, config)
+    assert warm(model, config) == 1
+
+    weight = ("torch.float32", (HIDDEN,))
+    tokens = ("torch.float32", ("?", HIDDEN))
+    # Whether the weight comes before the split op's output, per subgraph
+    # after the split; the two traces put it on opposite sides.
+    weight_first = set()
+    for inputs in remembered:
+        entries = [shape_variants._meta_entry(i.value) for i in inputs]
+        if weight in entries:
+            assert inputs[entries.index(weight)].graph_input
+            assert not inputs[entries.index(tokens)].graph_input
+            weight_first.add(entries.index(weight) < entries.index(tokens))
+    assert weight_first == {True, False}, weight_first
+    # The one-wave buckets were compiled by the first trace only and handed
+    # to the second, and each executable receives its inputs in its order.
+    assert sorted(backend.compiled) == [
+        (16, 0),
+        (16, 1),
+        (2048, 0),
+        (2048, 1),
+        (4096, 0),
+        (4096, 2),
+    ]
+    for num_tokens in BUCKETS:
+        ARG_ORDER.clear()
+        run(model, config, num_tokens)
+        assert ARG_ORDER and all(in_order for _, _, in_order in ARG_ORDER), (
+            num_tokens,
+            ARG_ORDER,
+        )
+
+
+def test_real_split_graph_input_moves_past_an_intermediate(tmp_path):
+    """Through vLLM's piecewise split: a lifted weight that moves past the
+    split op's output between two traces is matched by name, and the
+    handed-over bucket's call is reordered rather than refused."""
+    in_child(partial(_real_split_input_moves_past_an_intermediate, str(tmp_path)))
 
 
 def _warm_start_reuses_the_cache(cache_root):
@@ -718,3 +956,622 @@ def test_precompile_backbone_trace_first_env_guards(
         else:
             assert dummy_runs == [16, 32]
             assert compiled_batches == []
+
+
+# What Dynamo left on a stub graph's placeholder (see _stub_graph).
+GRAPHARG = "grapharg"
+TENSOR_DICT = "tensor_dict"
+
+
+def _stub_graph(order, metas=None, marks=None):
+    """A GraphModule whose placeholders carry the given names and metas.
+
+    ``marks`` says what Dynamo left on each placeholder: ``GRAPHARG``, a
+    GraphArg read from a source of the placeholder's own name, as a lifted
+    buffer or weight has when vLLM compiles without AOT compile; a ``Source``,
+    a GraphArg read from that source; ``TENSOR_DICT``, only the attributes
+    Dynamo records on a lifted tensor, as on an AOT-compiled graph. A
+    placeholder ``marks`` leaves out carries nothing, as a split subgraph's
+    intermediate. Without ``marks``, every placeholder is a ``GRAPHARG``.
+    """
+    if metas is None:
+        metas = {
+            "hidden_states": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+            "gate_weight": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+            "dp_metadata": torch.empty(3, dtype=torch.int32),
+        }
+    if marks is None:
+        marks = dict.fromkeys(order, GRAPHARG)
+    graph = fx.Graph()
+    nodes = []
+    for name in order:
+        node = graph.placeholder(name)
+        node.meta["val"] = metas[name]
+        mark = marks.get(name)
+        if mark == TENSOR_DICT:
+            node.meta["tensor_dict"] = {}
+        elif mark is not None:
+            source = LocalSource(name) if mark == GRAPHARG else mark
+            node.meta["grapharg"] = SimpleNamespace(source=source)
+        nodes.append(node)
+    graph.output(tuple(nodes))
+    return fx.GraphModule(nn.Module(), graph)
+
+
+STORED_ORDER = ["hidden_states", "gate_weight", "dp_metadata"]
+
+
+def test_handover_reorders_a_permuted_input_list():
+    session = shape_variants.BucketExecutables()
+    received = []
+    session.put("dir", "key", _stub_graph(STORED_ORDER), lambda *a: received.append(a))
+
+    runnable = session.get(
+        "dir", "key", _stub_graph(["hidden_states", "dp_metadata", "gate_weight"])
+    )
+    runnable("hidden", "meta", "gate")  # this trace's order
+    assert received == [("hidden", "gate", "meta")]  # the executable's order
+
+
+def test_handover_of_an_identical_input_list_returns_the_runnable():
+    session = shape_variants.BucketExecutables()
+    compiled = lambda *args: args  # noqa: E731
+    session.put("dir", "key", _stub_graph(STORED_ORDER), compiled)
+    assert session.get("dir", "key", _stub_graph(STORED_ORDER)) is compiled
+
+
+def test_handover_reorders_equal_type_inputs_by_name():
+    metas = {
+        "gate_weight": torch.empty(1, dtype=torch.int32),
+        "dp_metadata": torch.empty(1, dtype=torch.int32),
+    }
+    session = shape_variants.BucketExecutables()
+    received = []
+    session.put(
+        "dir", "key", _stub_graph(list(metas), metas), lambda *a: received.append(a)
+    )
+    runnable = session.get(
+        "dir", "key", _stub_graph(["dp_metadata", "gate_weight"], metas)
+    )
+    runnable("metadata", "weight")
+    assert received == [("weight", "metadata")]
+
+
+def test_handover_of_renamed_inputs_matches_by_position():
+    renamed = {
+        "hidden": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "gate": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+        "meta": torch.empty(3, dtype=torch.int32),
+    }
+    session = shape_variants.BucketExecutables()
+    compiled = lambda *args: args  # noqa: E731
+    session.put("dir", "key", _stub_graph(STORED_ORDER), compiled)
+    assert session.get("dir", "key", _stub_graph(list(renamed), renamed)) is compiled
+
+
+def test_handover_of_renamed_inputs_refuses_a_positional_mismatch():
+    renamed = {
+        "hidden": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "meta": torch.empty(3, dtype=torch.int32),
+        "gate": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+    }
+    session = shape_variants.BucketExecutables()
+    session.put("dir", "key", _stub_graph(STORED_ORDER), lambda *a: a)
+    with pytest.raises(shape_variants.ShapeSpecializationError) as info:
+        session.get("dir", "key", _stub_graph(list(renamed), renamed))
+
+    message = str(info.value)
+    assert "TPU_KERNEL_ITER_MODE" in message
+    # Both traces take the same dtypes and shapes, so no input is only in
+    # one of them; the refusal names where the two lists part instead.
+    assert "Only in the earlier trace: nothing. Only in this one: nothing" in message
+    assert (
+        "Same dtypes and shapes, first positions that differ "
+        "(earlier trace vs this one): "
+        f"0: hidden_states ('torch.bfloat16', (4, {HIDDEN})) from L['hidden_states'] "
+        f"vs hidden ('torch.bfloat16', (4, {HIDDEN})) from L['hidden']; "
+        f"1: gate_weight ('torch.bfloat16', ({HIDDEN}, 2)) from L['gate_weight'] "
+        "vs meta ('torch.int32', (3,)) from L['meta']; "
+        "2: dp_metadata ('torch.int32', (3,)) from L['dp_metadata'] "
+        f"vs gate ('torch.bfloat16', ({HIDDEN}, 2)) from L['gate']"
+    ) in message
+
+
+def test_handover_refuses_a_positional_call_once_named_inputs_moved():
+    """One named input was renamed, so the inputs cannot all be matched by
+    name, and two others of equal dtype and shape swapped places. Every
+    dtype and shape still agrees by position, but a call by position would
+    hand each of the two the other's argument, so the bucket is refused."""
+    metas = {
+        "l_self_weight_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+        "l_self_alias_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+        "l_self_gate_": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "l_self_up_": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+    }
+    session = shape_variants.BucketExecutables()
+    stored = _stub_graph(["l_self_weight_", "l_self_gate_", "l_self_up_"], metas)
+    session.put("dir", "key", stored, lambda *a: a)
+    current = _stub_graph(["l_self_alias_", "l_self_up_", "l_self_gate_"], metas)
+    with pytest.raises(shape_variants.ShapeSpecializationError) as info:
+        session.get("dir", "key", current)
+
+    assert (
+        f"1: l_self_gate_ ('torch.bfloat16', (4, {HIDDEN})) from L['l_self_gate_'] "
+        f"vs l_self_up_ ('torch.bfloat16', (4, {HIDDEN})) from L['l_self_up_']"
+    ) in str(info.value)
+
+
+def test_handover_refuses_an_input_whose_shape_changed():
+    session = shape_variants.BucketExecutables()
+    session.put("dir", "key", _stub_graph(STORED_ORDER), lambda *a: a)
+    changed = {
+        "hidden_states": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "gate_weight": torch.empty(HIDDEN, 4, dtype=torch.bfloat16),  # wider
+        "dp_metadata": torch.empty(3, dtype=torch.int32),
+    }
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="gate_weight"):
+        session.get(
+            "dir",
+            "key",
+            _stub_graph(["hidden_states", "dp_metadata", "gate_weight"], changed),
+        )
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        ["hidden_states", "router_bias", "dp_metadata"],  # a different input
+        ["hidden_states", "gate_weight"],  # a missing input
+    ],
+)
+def test_handover_refuses_a_different_input_set(order):
+    session = shape_variants.BucketExecutables()
+    session.put("dir", "key", _stub_graph(STORED_ORDER), lambda *a: a)
+    metas = {
+        "hidden_states": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "gate_weight": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+        "router_bias": torch.empty(2, dtype=torch.bfloat16),
+        "dp_metadata": torch.empty(3, dtype=torch.int32),
+    }
+    with pytest.raises(
+        shape_variants.ShapeSpecializationError, match="TPU_KERNEL_ITER_MODE"
+    ):
+        session.get("dir", "key", _stub_graph(order, metas))
+
+
+def test_handover_matches_intermediates_by_position_not_by_name():
+    """A split subgraph's intermediates are named after the parent graph's node,
+    in creation order. Two traces that create the same two values in opposite
+    order give them each other's names while the subgraph still takes them in
+    the same order, so a match by name would swap them."""
+    metas = {
+        "getitem_7": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "getitem_8": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+    }
+    session = shape_variants.BucketExecutables()
+    compiled = lambda *args: args  # noqa: E731
+    stored = _stub_graph(["getitem_7", "getitem_8"], metas, marks={})
+    session.put("dir", "key", stored, compiled)
+    current = _stub_graph(["getitem_8", "getitem_7"], metas, marks={})
+    assert session.get("dir", "key", current) is compiled
+
+
+def test_handover_serves_renumbered_intermediates_of_different_shapes():
+    """Same renumbering with different shapes: the inputs still match by
+    position, as on main, so the bucket is handed over, not refused."""
+    stored_metas = {
+        "getitem_7": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "getitem_8": torch.empty(3, dtype=torch.int32),
+    }
+    current_metas = {
+        "getitem_8": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "getitem_7": torch.empty(3, dtype=torch.int32),
+    }
+    session = shape_variants.BucketExecutables()
+    compiled = lambda *args: args  # noqa: E731
+    order = ["getitem_7", "getitem_8"]
+    session.put("dir", "key", _stub_graph(order, stored_metas, {}), compiled)
+    renumbered = _stub_graph(["getitem_8", "getitem_7"], current_metas, {})
+    assert session.get("dir", "key", renumbered) is compiled
+
+
+def test_handover_reorders_graph_inputs_around_positional_intermediates():
+    """Named graph inputs move by name; the intermediate keeps its position."""
+    metas = {
+        "l_self_weight_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+        "l_self_bias_": torch.empty(2, dtype=torch.bfloat16),
+        "getitem_3": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+    }
+    named = dict.fromkeys(["l_self_weight_", "l_self_bias_"], GRAPHARG)
+
+    session = shape_variants.BucketExecutables()
+    received = []
+    stored = _stub_graph(["getitem_3", "l_self_weight_", "l_self_bias_"], metas, named)
+    session.put("dir", "key", stored, lambda *a: received.append(a))
+    current = _stub_graph(["getitem_3", "l_self_bias_", "l_self_weight_"], metas, named)
+    runnable = session.get("dir", "key", current)
+    runnable("x", "bias", "weight")
+    assert received == [("x", "weight", "bias")]
+
+
+def test_handover_refuses_named_inputs_moved_beside_a_changed_intermediate():
+    """The named graph inputs swap places while the intermediate keeps its
+    position but changes shape. Matching the named inputs by name alone would
+    hand the stored executable an intermediate it was not compiled for, so
+    the bucket is refused."""
+    stored_metas = {
+        "l_self_weight_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+        "l_self_bias_": torch.empty(2, dtype=torch.bfloat16),
+        "getitem_3": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+    }
+    current_metas = {
+        **stored_metas,
+        "getitem_3": torch.empty(4, 2 * HIDDEN, dtype=torch.bfloat16),
+    }
+
+    named = dict.fromkeys(["l_self_weight_", "l_self_bias_"], GRAPHARG)
+
+    session = shape_variants.BucketExecutables()
+    stored_order = ["getitem_3", "l_self_weight_", "l_self_bias_"]
+    stored = _stub_graph(stored_order, stored_metas, named)
+    session.put("dir", "key", stored, lambda *a: a)
+    current_order = ["getitem_3", "l_self_bias_", "l_self_weight_"]
+    current = _stub_graph(current_order, current_metas, named)
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="getitem_3"):
+        session.get("dir", "key", current)
+
+
+@pytest.mark.parametrize(
+    "weight_shape", [(HIDDEN, 2), (4, HIDDEN)], ids=["own_shape", "its_shape"]
+)
+def test_handover_reorders_a_named_input_moved_past_an_intermediate(weight_shape):
+    """split_module orders a subgraph's placeholders by first use, so in
+    another trace a lifted weight can sit on the other side of an
+    intermediate. The weight is matched by name wherever it sits, whether
+    its dtype and shape differ from the intermediate's (by position, a
+    refusal) or equal them (by position, the two swapped)."""
+    metas = {
+        "getitem_3": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "l_self_weight_": torch.empty(*weight_shape, dtype=torch.bfloat16),
+        "l_self_bias_": torch.empty(2, dtype=torch.bfloat16),
+    }
+    named = dict.fromkeys(["l_self_weight_", "l_self_bias_"], GRAPHARG)
+    session = shape_variants.BucketExecutables()
+    received = []
+    stored = _stub_graph(["getitem_3", "l_self_weight_", "l_self_bias_"], metas, named)
+    session.put("dir", "key", stored, lambda *a: received.append(a))
+    current = _stub_graph(["l_self_weight_", "getitem_3", "l_self_bias_"], metas, named)
+    session.get("dir", "key", current)("weight", "x", "bias")
+    assert received == [("x", "weight", "bias")]
+
+
+def test_handover_pairs_intermediates_in_their_order_around_a_moved_input():
+    """Intermediates are paired in their relative order, by dtype and shape,
+    not by name: the second trace renumbered them, so getitem_7 and getitem_8
+    swapped names, and the weight moved in front of both."""
+    stored_metas = {
+        "getitem_7": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "l_self_weight_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+        "getitem_8": torch.empty(3, dtype=torch.int32),
+    }
+    current_metas = {
+        **stored_metas,
+        "getitem_8": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "getitem_7": torch.empty(3, dtype=torch.int32),
+    }
+    named = {"l_self_weight_": GRAPHARG}
+    session = shape_variants.BucketExecutables()
+    received = []
+    stored_order = ["getitem_7", "l_self_weight_", "getitem_8"]
+    stored = _stub_graph(stored_order, stored_metas, named)
+    session.put("dir", "key", stored, lambda *a: received.append(a))
+    current_order = ["l_self_weight_", "getitem_8", "getitem_7"]
+    current = _stub_graph(current_order, current_metas, named)
+    session.get("dir", "key", current)("weight", "x", "meta")
+    assert received == [("x", "weight", "meta")]
+
+
+def test_handover_refuses_moved_intermediates_that_cannot_be_told_apart():
+    """The weight moved in front of two intermediates of the same dtype and
+    shape. Their names are renumbered per trace, so nothing says whether they
+    kept their order or swapped; pairing them in order would be a guess that
+    serves wrong results when it is wrong, so the bucket is refused."""
+    metas = {
+        "getitem_7": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "getitem_8": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "l_self_weight_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+    }
+    named = {"l_self_weight_": GRAPHARG}
+    session = shape_variants.BucketExecutables()
+    stored = _stub_graph(["getitem_7", "getitem_8", "l_self_weight_"], metas, named)
+    session.put("dir", "key", stored, lambda *a: a)
+    current = _stub_graph(["l_self_weight_", "getitem_7", "getitem_8"], metas, named)
+    with pytest.raises(shape_variants.ShapeSpecializationError) as info:
+        session.get("dir", "key", current)
+
+    assert (
+        "Named inputs moved, and 2 intermediates share dtype and shape "
+        f"('torch.bfloat16', (4, {HIDDEN})), so they cannot be told apart: "
+        "getitem_7, getitem_8 in the earlier trace"
+    ) in str(info.value)
+
+
+def test_handover_refuses_named_inputs_swapped_around_equal_intermediates():
+    """Two named inputs swapped their slots while ten intermediates of the same
+    dtype and shape stayed where they were. Any two of those could have
+    swapped in place as well, and nothing in either trace would show it.
+    Main matches by position and refuses this bucket, so a reordered call
+    would be a guess main never makes: refused too, and the message counts
+    the names it leaves out."""
+    intermediates = [f"getitem_{k}" for k in range(10)]
+    metas = {
+        "l_self_a_": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "l_self_b_": torch.empty(4, 2 * HIDDEN, dtype=torch.bfloat16),
+        **{name: torch.empty(4, HIDDEN, dtype=torch.float32) for name in intermediates},
+    }
+    named = dict.fromkeys(["l_self_a_", "l_self_b_"], GRAPHARG)
+    session = shape_variants.BucketExecutables()
+    stored_order = ["l_self_a_", *intermediates[:5], "l_self_b_", *intermediates[5:]]
+    session.put("dir", "key", _stub_graph(stored_order, metas, named), lambda *a: a)
+    current_order = ["l_self_b_", *intermediates[:5], "l_self_a_", *intermediates[5:]]
+    with pytest.raises(shape_variants.ShapeSpecializationError) as info:
+        session.get("dir", "key", _stub_graph(current_order, metas, named))
+
+    message = str(info.value)
+    assert (
+        "Named inputs moved, and 10 intermediates share dtype and shape "
+        f"('torch.float32', (4, {HIDDEN}))"
+    ) in message
+    assert "getitem_7 ... 2 more in the earlier trace" in message
+
+
+def test_handover_refusal_blames_moved_inputs_only_when_some_moved():
+    """Equal intermediates with every named input in its place, refused because
+    one intermediate changed shape: the refusal names that intermediate and
+    does not claim that named inputs moved."""
+    stored_metas = {
+        "getitem_7": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "getitem_8": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "l_self_weight_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+    }
+    current_metas = {
+        **stored_metas,
+        "getitem_8": torch.empty(4, 2 * HIDDEN, dtype=torch.bfloat16),
+    }
+    named = {"l_self_weight_": GRAPHARG}
+    order = ["getitem_7", "getitem_8", "l_self_weight_"]
+    session = shape_variants.BucketExecutables()
+    session.put("dir", "key", _stub_graph(order, stored_metas, named), lambda *a: a)
+    with pytest.raises(shape_variants.ShapeSpecializationError) as info:
+        session.get("dir", "key", _stub_graph(order, current_metas, named))
+
+    message = str(info.value)
+    assert "Named, earlier trace: getitem_8" in message
+    assert "Named inputs moved" not in message
+
+
+def test_handover_serves_equal_intermediates_when_nothing_moved():
+    """Intermediates of the same dtype and shape with every named input in its
+    place: the call stands as it is, as on main."""
+    metas = {
+        "getitem_7": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "getitem_8": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "l_self_weight_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+    }
+    named = {"l_self_weight_": GRAPHARG}
+    session = shape_variants.BucketExecutables()
+    compiled = lambda *args: args  # noqa: E731
+    order = ["getitem_7", "l_self_weight_", "getitem_8"]
+    session.put("dir", "key", _stub_graph(order, metas, named), compiled)
+    assert session.get("dir", "key", _stub_graph(order, metas, named)) is compiled
+
+
+def test_handover_refuses_a_named_input_where_the_other_trace_has_an_intermediate():
+    """The weight was renamed, so nothing matches it by name, and it moved past
+    an intermediate of its own dtype and shape. By position the dtypes and
+    shapes agree, but a call by position would hand the executable the
+    intermediate for the weight, so the bucket is refused."""
+    metas = {
+        "getitem_3": torch.empty(3, dtype=torch.int32),
+        "l_self_weight_": torch.empty(3, dtype=torch.int32),
+        "l_self_alias_": torch.empty(3, dtype=torch.int32),
+    }
+    session = shape_variants.BucketExecutables()
+    stored = _stub_graph(
+        ["getitem_3", "l_self_weight_"], metas, {"l_self_weight_": GRAPHARG}
+    )
+    session.put("dir", "key", stored, lambda *a: a)
+    current = _stub_graph(
+        ["l_self_alias_", "getitem_3"], metas, {"l_self_alias_": GRAPHARG}
+    )
+    with pytest.raises(shape_variants.ShapeSpecializationError, match="getitem_3"):
+        session.get("dir", "key", current)
+
+
+def test_handover_reorders_graph_inputs_that_carry_no_grapharg():
+    """The graphs vLLM compiles carry no GraphArg: a tensor input is known by
+    the tensor_dict Dynamo records on it, an int input by being the size
+    symbol it is named after."""
+    env = ShapeEnv()
+    size = _token_symint(env, POSITIONS_SIZE)
+    metas = {
+        "l_self_weight_": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+        "l_self_bias_": torch.empty(2, dtype=torch.bfloat16),
+        str(size.node.expr): size,
+    }
+    # The size symbol carries no mark: it is recognised by its own name.
+    lifted = dict.fromkeys(["l_self_weight_", "l_self_bias_"], TENSOR_DICT)
+
+    symbol = str(size.node.expr)
+    session = shape_variants.BucketExecutables()
+    received = []
+    stored = _stub_graph([symbol, "l_self_weight_", "l_self_bias_"], metas, lifted)
+    assert all(i.graph_input for i in shape_variants._inputs(stored))
+    session.put("dir", "key", stored, lambda *a: received.append(a))
+    current = _stub_graph([symbol, "l_self_bias_", "l_self_weight_"], metas, lifted)
+    runnable = session.get("dir", "key", current)
+    runnable(4, "bias", "weight")
+    assert received == [(4, "weight", "bias")]
+
+
+def test_a_stored_bucket_does_not_keep_its_graph_alive():
+    """put() keeps what a handover compares and a refusal names, not the
+    placeholder nodes, which would hold their GraphModule until the warmup
+    ends: one compiler deep copy per subgraph and bucket."""
+    session = shape_variants.BucketExecutables()
+    graph = _stub_graph(STORED_ORDER)
+    graph_ref = weakref.ref(graph)
+    compiled = lambda *args: args  # noqa: E731
+    session.put("dir", "key", graph, compiled)
+    del graph
+    gc.collect()
+    assert graph_ref() is None
+    assert session.get("dir", "key", _stub_graph(STORED_ORDER)) is compiled
+
+
+def test_signature_delta_names_only_the_inputs_that_differ():
+    shared = [("torch.bfloat16", (4096,))] * 1245
+    stored = tuple(shared + [("torch.int32", ())] * 60 + [("torch.bool", (256,))])
+    current = tuple(shared + [("torch.int32", (8,)), ("torch.int32", (1, 1))])
+
+    delta = shape_variants._signature_delta(stored, current)
+
+    assert "1306 inputs vs 1247" in delta
+    assert "60x ('torch.int32', ())" in delta
+    assert "1x ('torch.bool', (256,))" in delta
+    assert "1x ('torch.int32', (8,))" in delta
+    assert "torch.bfloat16" not in delta  # the 1245 both traces take
+
+
+def test_signature_delta_ignores_order():
+    a = (("torch.int32", ()), ("torch.bool", (4,)))
+    assert shape_variants._signature_delta(a, a[::-1]) == (
+        "2 inputs vs 2. Only in the earlier trace: nothing. Only in this one: nothing"
+    )
+
+
+def _token_symint(shape_env, source, hint=4):
+    symbol = shape_env.create_symbol(hint, source, dynamic_dim=DimDynamic.DYNAMIC)
+    return shape_env.create_symintnode(symbol, hint=hint, source=source)
+
+
+POSITIONS_SIZE = TensorPropertySource(LocalSource("positions"), TensorProperty.SIZE, 0)
+HIDDEN_SIZE = TensorPropertySource(LocalSource("hidden"), TensorProperty.SIZE, 0)
+
+
+def _trace_int_metas(specialize_hidden):
+    """One trace's inputs, with a ShapeEnv of its own as each Dynamo trace
+    has; with ``specialize_hidden`` the trace pinned the hidden size to 4,
+    so its graph does not take it."""
+    env = ShapeEnv()
+    metas = {
+        "s_pos": _token_symint(env, POSITIONS_SIZE),
+        "s_hid": _token_symint(env, HIDDEN_SIZE),
+        "hidden": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "weight": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+    }
+    if specialize_hidden:
+        assert metas["s_hid"] == 4  # a guard that replaces the symbol by 4
+    return metas
+
+
+def test_input_delta_reads_an_int_inputs_sources_off_its_symbol():
+    """The graphs vLLM compiles carry no GraphArg, so the refusal finds an int
+    input's sources on its symbol, in its own trace's ShapeEnv, and names
+    what the other trace's ShapeEnv concluded about the same source."""
+    stored_metas, current_metas = _trace_int_metas(False), _trace_int_metas(True)
+    stored = _stub_graph(["s_pos", "s_hid", "hidden", "weight"], stored_metas, {})
+    current = _stub_graph(["s_pos", "hidden", "weight"], current_metas, {})
+    session = shape_variants.BucketExecutables()
+    session.put("dir", "key", stored, lambda *a: a)
+
+    with pytest.raises(shape_variants.ShapeSpecializationError) as info:
+        session.get("dir", "key", current)
+
+    named = str(info.value).split("Named, earlier trace: ")[1]
+    assert named.startswith("s_hid SymInt")
+    assert "from L['hidden'].size()[0]" in named
+    # The current trace's ShapeEnv pinned the symbol that reads that source.
+    assert "= 4 in this trace" in named
+
+
+OTHER_SIZE = TensorPropertySource(LocalSource("other"), TensorProperty.SIZE, 0)
+
+
+@pytest.mark.parametrize("read_by_the_other_trace", [HIDDEN_SIZE, OTHER_SIZE])
+def test_input_delta_matches_each_source_of_an_int_inputs_symbol(
+    read_by_the_other_trace,
+):
+    """Duck sizing gives the earlier trace's hidden size one symbol with two
+    sources; the current trace pinned whichever one it reads. The refusal
+    finds the pinned symbol through either source on its own, not through the
+    joined source text or the first source only."""
+    env = ShapeEnv()
+    symbol = env.create_symbol(4, HIDDEN_SIZE, dynamic_dim=DimDynamic.DUCK)
+    assert env.create_symbol(4, OTHER_SIZE, dynamic_dim=DimDynamic.DUCK) == symbol
+    assert [s.name for s in env.var_to_sources[symbol]] == [
+        HIDDEN_SIZE.name,
+        OTHER_SIZE.name,
+    ]
+    stored_metas = {
+        "s_pos": _token_symint(env, POSITIONS_SIZE, hint=8),
+        "s_hid": env.create_symintnode(symbol, hint=4, source=HIDDEN_SIZE),
+        "hidden": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "weight": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+    }
+    current_env = ShapeEnv()
+    current_metas = {
+        "s_pos": _token_symint(current_env, POSITIONS_SIZE, hint=8),
+        "hidden": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "weight": torch.empty(HIDDEN, 2, dtype=torch.bfloat16),
+    }
+    assert _token_symint(current_env, read_by_the_other_trace) == 4  # pinned
+    stored = _stub_graph(["s_pos", "s_hid", "hidden", "weight"], stored_metas, {})
+    current = _stub_graph(["s_pos", "hidden", "weight"], current_metas, {})
+    session = shape_variants.BucketExecutables()
+    session.put("dir", "key", stored, lambda *a: a)
+
+    with pytest.raises(shape_variants.ShapeSpecializationError) as info:
+        session.get("dir", "key", current)
+
+    named = str(info.value).split("Named, earlier trace: ")[1]
+    assert named.startswith("s_hid SymInt")
+    assert f"from {HIDDEN_SIZE.name}, {OTHER_SIZE.name}" in named
+    assert "= 4 in this trace" in named
+
+
+def test_input_delta_names_the_earlier_trace_for_an_input_only_this_one_takes():
+    metas = _trace_int_metas(False)
+    sources = {"s_pos": POSITIONS_SIZE, "s_hid": HIDDEN_SIZE}
+    stored = _stub_graph(["s_pos", "hidden", "weight"], metas, sources)
+    current = _stub_graph(["s_pos", "s_hid", "hidden", "weight"], metas, sources)
+    session = shape_variants.BucketExecutables()
+    session.put("dir", "key", stored, lambda *a: a)
+
+    with pytest.raises(shape_variants.ShapeSpecializationError) as info:
+        session.get("dir", "key", current)
+
+    named = str(info.value).split("Named, this trace: ")[1]
+    assert named.startswith("s_hid SymInt")
+    # What the earlier trace's ShapeEnv knows of the symbol s_hid reads.
+    assert "in the earlier trace" in named
+    assert "in this trace" not in named
+
+
+def test_input_delta_names_the_int_input_one_trace_dropped():
+    metas = _trace_int_metas(False)
+    sources = {"s_pos": POSITIONS_SIZE, "s_hid": HIDDEN_SIZE}
+    stored = _stub_graph(["s_pos", "s_hid", "hidden", "weight"], metas, sources)
+    current = _stub_graph(["s_pos", "hidden", "weight"], metas, sources)
+    session = shape_variants.BucketExecutables()
+    session.put("dir", "key", stored, lambda *a: a)
+
+    with pytest.raises(shape_variants.ShapeSpecializationError) as info:
+        session.get("dir", "key", current)
+
+    message = str(info.value)
+    assert "4 inputs vs 3" in message
+    assert "Named, earlier trace: s_hid SymInt" in message
+    assert "from L['hidden'].size()[0]" in message
+    assert "in this trace" in message  # what the current ShapeEnv knows of it
+    assert "s_pos" not in message.split("Named")[1]  # both traces take it
