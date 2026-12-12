@@ -14,9 +14,11 @@
 """The quantized-matmul quantize helpers in both of their modes, for FP8 and
 int8.
 
-By default they keep main's arithmetic (divide by the scale); with
-RECIPROCAL_SCALE they multiply by its reciprocal, and quantize_array also
-guards an all-zero row's scale and clips FP8 before the cast. Both modes are
+By default they keep main's arithmetic (divide by the scale); in the
+reciprocal mode they multiply by its reciprocal, and quantize_array also
+guards an all-zero row's scale and clips FP8 before the cast. quantize_block
+reads the mode from RECIPROCAL_SCALE; the Pallas kernel and its
+quantize_array take it as their `reciprocal_scale` argument. Both modes are
 checked bit for bit against the formulas written out here, on rows that
 include an all-zero row and values near the FP8 maximum. For int8,
 quantize_block rounds to the nearest integer and quantize_array's cast
@@ -28,7 +30,7 @@ quantize_array's zero guard shows in them. Its FP8 clip changes no bit here:
 each row's scale comes from the row's own abs max, as in the kernel, so no
 value passes the FP8 maximum by more than a rounding. The traced program is
 what a Pallas kernel lowers, so the tests also check that each mode traces its
-own form there.
+own form there, and that the kernel's jit traces each mode as its own program.
 """
 
 import functools
@@ -39,6 +41,7 @@ import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.quantized_matmul import kernel, util
+from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import TunedValue
 
 pytestmark = pytest.mark.cpu_test
 
@@ -117,11 +120,12 @@ def _array_reciprocal(x, x_abs_max, dtype):
 
 @MODES
 def test_quantize_array_matches_its_mode(mode, reciprocal, dtype):
-    mode(reciprocal)
+    # The argument decides, not the module flag, which is set the other way.
+    mode(not reciprocal)
     x = _rows()
     x_abs_max = jnp.transpose(jnp.max(jnp.abs(x), axis=1, keepdims=True))
     want = (_array_reciprocal if reciprocal else _array_main)(x, x_abs_max, dtype)
-    got = kernel.quantize_array(x, x_abs_max, dtype)
+    got = kernel.quantize_array(x, x_abs_max, dtype, reciprocal_scale=reciprocal)
     for g, w in zip(got, want, strict=True):
         np.testing.assert_array_equal(_bits(g), _bits(w))
 
@@ -156,12 +160,13 @@ def _full_shape_ops(fn, x):
     }
 
 
-def _quantize_array(x, dtype):
+def _quantize_array(x, dtype, reciprocal):
     x_abs_max = jnp.transpose(jnp.max(jnp.abs(x), axis=1, keepdims=True))
-    return kernel.quantize_array(x, x_abs_max, dtype)
+    return kernel.quantize_array(x, x_abs_max, dtype, reciprocal_scale=reciprocal)
 
 
-def _quantize_block(x, dtype):
+def _quantize_block(x, dtype, reciprocal):
+    del reciprocal  # quantize_block reads the module flag the test sets
     return util.quantize_block(x, axis=1, target_dtype=dtype)
 
 
@@ -173,11 +178,62 @@ def test_each_mode_traces_its_own_division(mode, fn, reciprocal, dtype):
     """Main's arithmetic divides the data by the scale; the reciprocal form
     divides only the per-row scale and multiplies the data by it."""
     mode(reciprocal)
-    ops = _full_shape_ops(functools.partial(fn, dtype=dtype), _rows())
+    ops = _full_shape_ops(
+        functools.partial(fn, dtype=dtype, reciprocal=reciprocal), _rows()
+    )
     if reciprocal:
         assert "mul" in ops and "div" not in ops, ops
     else:
         assert "div" in ops and "mul" not in ops, ops
+
+
+def _eqns(jaxpr):
+    """Every equation of ``jaxpr``, those of its inner programs (the Pallas
+    kernel's body, a conditional's branches) included."""
+    for eqn in jaxpr.eqns:
+        yield eqn
+        for param in eqn.params.values():
+            for sub in param if isinstance(param, tuple | list) else (param,):
+                inner = getattr(sub, "jaxpr", sub)
+                if hasattr(inner, "eqns"):
+                    yield from _eqns(inner)
+
+
+def _kernel_ops(reciprocal):
+    """The primitives of the Pallas kernel's traced program whose output has
+    the shape of one input block, for the given mode, at fixed shapes."""
+    rows, n_in, n_out = 16, 256, 256
+    tuned = TunedValue(batch_block_size=rows, out_block_size=128, in_block_size=n_in)
+    x = jnp.zeros((rows, n_in), jnp.bfloat16)
+    w_q = jnp.zeros((n_out, n_in), FP8)
+    w_scale = jnp.ones((n_out,), jnp.float32)
+    jaxpr = jax.make_jaxpr(
+        functools.partial(
+            kernel.quantized_matmul_kernel,
+            x_q_dtype=FP8,
+            tuned_value=tuned,
+            reciprocal_scale=reciprocal,
+        )
+    )(x, w_q, w_scale).jaxpr
+    return {
+        eqn.primitive.name
+        for eqn in _eqns(jaxpr)
+        for out in eqn.outvars
+        if getattr(out.aval, "shape", None) == (rows, n_in)
+    }
+
+
+def test_the_kernel_traces_each_mode_as_its_own_program(mode):
+    """The mode is a static argument of the jitted kernel, so a trace in one
+    mode is not reused for the other at the same shapes, and the module flag
+    (set the other way) does not reach the kernel."""
+    for reciprocal in (False, True, False):
+        mode(not reciprocal)
+        ops = _kernel_ops(reciprocal)
+        if reciprocal:
+            assert "mul" in ops and "div" not in ops, ops
+        else:
+            assert "div" in ops and "mul" not in ops, ops
 
 
 def test_the_default_is_mains_arithmetic():
