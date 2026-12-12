@@ -260,6 +260,12 @@ def pack_tokens(values: jax.Array, token_bytes: int) -> jax.Array:
     assert token_bytes % WORD_BYTES == 0, (
         f"token_bytes ({token_bytes}) must be a multiple of {WORD_BYTES}"
     )
+    if values.dtype == jnp.uint32:
+        # Already the words (`pack_latent`, TPU_MLA_PACK_LATENT).
+        assert values.shape[-1] * WORD_BYTES == token_bytes, (
+            f"{values.shape[-1]} words for a {token_bytes}B token"
+        )
+        return values
     u8 = as_token_bytes(values, token_bytes)
     band = token_bytes // WORD_BYTES
     words = u8[:, :band].astype(jnp.uint32)
@@ -374,12 +380,21 @@ def _check_inputs(
     rope_spec: SparseMLAKVCacheSpec,
 ) -> None:
     """Assert the caches were allocated from the specs they are written with."""
-    # fp8 latents, or TurboQuant's pre-packed uint8 codes (narrow NoPE token).
-    assert kv_c_normed.dtype == jnp.float8_e4m3fn or (
-        kv_c_normed.dtype == jnp.uint8
-        and kv_c_normed.shape[-1]
-        == nope_spec.token_bytes
-        < WORD_BYTES * TILE_LANE_BYTES
+    # fp8 latents, TurboQuant's pre-packed uint8 codes (narrow NoPE token), or
+    # the latents' cache words (`pack_tokens`, TPU_MLA_PACK_LATENT).
+    assert (
+        kv_c_normed.dtype == jnp.float8_e4m3fn
+        or (
+            kv_c_normed.dtype == jnp.uint8
+            and kv_c_normed.shape[-1]
+            == nope_spec.token_bytes
+            < WORD_BYTES * TILE_LANE_BYTES
+        )
+        or (
+            kv_c_normed.dtype == jnp.uint32
+            and nope_spec.layout is KVCacheLayout.SPARSECORE
+            and kv_c_normed.shape[-1] * WORD_BYTES == nope_spec.token_bytes
+        )
     ), (
         "sparse MLA kernel requires --kv-cache-dtype fp8 or turboquant "
         f"(got {kv_c_normed.dtype}{list(kv_c_normed.shape)})"

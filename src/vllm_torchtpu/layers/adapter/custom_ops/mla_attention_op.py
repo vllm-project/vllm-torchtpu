@@ -73,6 +73,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.config import (
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
 )
+from vllm_torchtpu.kernels.mla import pack_latent
 from vllm_torchtpu.kernels.mla.absorb_q import (
     HEAD_TAIL_LANES,
     absorb_q,
@@ -366,6 +367,43 @@ def _fake_uv_quant_oproj(
 ) -> torch.Tensor:
     del w_uv, s_o
     return latent.new_empty((latent.shape[0], w_o.shape[1]))
+
+
+_pack_latent_ops: dict[tuple[int, int, int], Any] = {}
+
+
+def _pack_latent_op(kv_offset: int, kv_rank: int, rope_dim: int) -> Any:
+    """The TPU_MLA_PACK_LATENT torch op for one kv_a projection layout
+    (`pack_latent.pack_latent`), built with the model, outside Dynamo."""
+    key = (kv_offset, kv_rank, rope_dim)
+    op = _pack_latent_ops.get(key)
+    if op is not None:
+        return op
+
+    def fn(qkv, inv_rms, norm_weight, cos_sin):
+        return pack_latent.pack_latent(
+            qkv,
+            inv_rms,
+            norm_weight,
+            cos_sin,
+            kv_offset=kv_offset,
+            kv_rank=kv_rank,
+            rope_dim=rope_dim,
+        )
+
+    def fake(qkv, inv_rms, norm_weight, cos_sin):
+        del inv_rms, norm_weight, cos_sin
+        words = pack_latent.WORD_BYTES
+        tokens = qkv.shape[0]
+        return (
+            qkv.new_empty((tokens, kv_rank // words), dtype=torch.uint32),
+            qkv.new_empty((tokens, rope_dim // words), dtype=torch.uint32),
+        )
+
+    op = pallas.jax_op(f"pallas::mla_pack_latent_{kv_offset}_{kv_rank}_{rope_dim}", fn)
+    op.register_fake(fake)
+    _pack_latent_ops[key] = op
+    return op
 
 
 # TPU_PREFILL_UV_QUANT_OPROJ's smallest bucket.
@@ -3911,6 +3949,11 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         if self.indexer is not None and not self.skip_topk:
             assert hasattr(self.indexer, "topk_tokens")
             self.topk_tokens = self.indexer.topk_tokens
+        self._pack_latent = (
+            _pack_latent_op(q_lora_rank, kv_lora_rank, qk_rope_head_dim)
+            if envs.TPU_MLA_PACK_LATENT and self.is_sparse and q_lora_rank is not None
+            else None
+        )
 
         # DCP query replication: `q_proj` is sharded across DCP *groups*, so it
         # returns the group's whole head set and decode needs no q all-gather.
@@ -4072,6 +4115,55 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         permute_linear_output_channels(q_layer, q_index)
         permute_linear_output_channels(kv_layer, kv_index)
         self._rope_neox_permuted = True
+
+    def _pack_latent_words(
+        self,
+        qkv_lora: torch.Tensor | None,
+        positions: torch.Tensor,
+        llama_4_scaling: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """TPU_MLA_PACK_LATENT: the step's (nope, rope) SparseCore cache words
+        from the q/kv_a projection output, in one kernel, or None where it does
+        not apply. The rms statistic stays XLA's (`rms_norm`'s own ops)."""
+        op = getattr(self, "_pack_latent", None)
+        takes_words = getattr(self.mla_attn.impl, "takes_packed_latent", None)
+        if (
+            op is None
+            or takes_words is None
+            or qkv_lora is None
+            # The MTP drafter is traced once for every bucket: a token-count
+            # gate would pin its graph to the first size.
+            or vllm_compilation_backends.model_tag != "backbone"
+            or getattr(self.kv_a_layernorm, "_pallas_ok", False)
+            or llama_4_scaling is not None
+            or self.gate_is_fused
+            or not getattr(self, "_rope_neox_permuted", False)
+            or not rope_half_split_leading_supported(self.rotary_emb)
+            or self.rotary_emb.rotary_dim != self.qk_rope_head_dim
+            or qkv_lora.device.type != "tpu"
+            or qkv_lora.dtype != torch.bfloat16
+            or qkv_lora.dim() != 2
+            or self.kv_a_layernorm.weight.dtype != torch.bfloat16
+            or getattr(self.kv_a_layernorm, "variance_size_override", None) is not None
+            or not pack_latent.supports(
+                qkv_lora.shape[0],
+                qkv_lora.shape[1],
+                self.q_lora_rank,
+                self.kv_lora_rank,
+                self.qk_rope_head_dim,
+            )
+            or not takes_words(self.mla_attn)
+        ):
+            return None
+        assert self.q_lora_rank is not None
+        kv_c = qkv_lora[:, self.q_lora_rank : self.q_lora_rank + self.kv_lora_rank]
+        x = kv_c.to(torch.float32)
+        variance = x.pow(2).mean(dim=-1, keepdim=True)
+        inv_rms = torch.rsqrt(variance + self.kv_a_layernorm.variance_epsilon)
+        cos_sin = self.rotary_emb._match_cos_sin_cache_dtype(qkv_lora).index_select(
+            0, positions.flatten()
+        )
+        return op(qkv_lora, inv_rms, self.kv_a_layernorm.weight, cos_sin)
 
     def _absorb_q_rope_w_uk(
         self, tokens: int, llama_4_scaling: torch.Tensor | None
@@ -4392,9 +4484,11 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         o_proj sum (a reduce-scatter instead of the all-reduce)."""
         q_c = None
         q = None
+        qkv_lora = None
         kv_lora = None
         kv_c_normed = None
         k_pe = None
+        packed_latent = False
         output_gate = None
         early_topk = None
         ql_nope_absorbed = None
@@ -4661,7 +4755,15 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 kv_lora = self.kv_a_proj_with_mqa(hidden_states)[0]
                 q = self.q_proj(hidden_states)[0]
 
-            if kv_c_normed is None:
+            latent_words = (
+                self._pack_latent_words(qkv_lora, positions, llama_4_scaling)
+                if kv_c_normed is None
+                else None
+            )
+            if latent_words is not None:
+                kv_c_normed, k_pe = latent_words
+                packed_latent = True
+            elif kv_c_normed is None:
                 assert kv_lora is not None
                 kv_c, k_pe = kv_lora.split(
                     [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
@@ -4736,41 +4838,50 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
             )
 
-        # Add head dim of 1 to k_pe
         assert k_pe is not None
-        k_pe = k_pe.unsqueeze(1)
+        # TPU_MLA_PACK_LATENT: k_pe is its roped cache words already.
+        rope_k = not packed_latent
+        if rope_k:
+            # Add head dim of 1 to k_pe
+            k_pe = k_pe.unsqueeze(1)
 
         if fold_q_rope:
             # k_pe exactly as below (the unused q half is dead code to XLA;
             # under TPU_MLA_ABSORB_FULL_Q it is k_pe's own, so q is not read);
             # q_pe is roped in the attention kernel from the raw q head.
-            k_pe_dtype = k_pe.dtype
-            _, k_pe = rope_half_split(
-                self.rotary_emb,
-                positions,
-                k_pe if (absorb_full_q or fused_qb) else q_pe,
-                k_pe,
-            )
-            assert k_pe is not None
-            k_pe = k_pe.to(dtype=k_pe_dtype)
+            if rope_k:
+                k_pe_dtype = k_pe.dtype
+                _, k_pe = rope_half_split(
+                    self.rotary_emb,
+                    positions,
+                    k_pe if (absorb_full_q or fused_qb) else q_pe,
+                    k_pe,
+                )
+                assert k_pe is not None
+                k_pe = k_pe.to(dtype=k_pe_dtype)
             q_rope_table = mla_q_rope_table(self.rotary_emb, positions, q)
         elif q_roped:
             # q_pe is already roped; k_pe exactly as below (its own query).
-            k_pe_dtype = k_pe.dtype
-            _, k_pe = rope_half_split(self.rotary_emb, positions, k_pe, k_pe)
-            k_pe = k_pe.to(dtype=k_pe_dtype)
+            if rope_k:
+                k_pe_dtype = k_pe.dtype
+                _, k_pe = rope_half_split(self.rotary_emb, positions, k_pe, k_pe)
+                k_pe = k_pe.to(dtype=k_pe_dtype)
         elif self.rotary_emb is not None:
             q_pe_dtype = q_pe.dtype
             k_pe_dtype = k_pe.dtype
             if getattr(self, "_rope_neox_permuted", False):
-                q_pe, k_pe = rope_half_split(self.rotary_emb, positions, q_pe, k_pe)
+                q_pe, k_pe_roped = rope_half_split(
+                    self.rotary_emb, positions, q_pe, k_pe if rope_k else None
+                )
             else:
-                q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+                q_pe, k_pe_roped = self.rotary_emb(positions, q_pe, k_pe)
             # RoPE caches/frequencies can be fp32 and promote the rotated
             # tensors.  Dense MLA requires new KV values to exactly match the
             # cache dtype, and queries should remain in the activation dtype.
             q_pe = q_pe.to(dtype=q_pe_dtype)
-            k_pe = k_pe.to(dtype=k_pe_dtype)
+            if rope_k:
+                assert k_pe_roped is not None
+                k_pe = k_pe_roped.to(dtype=k_pe_dtype)
 
         topk_indices = None
         if self.is_sparse:

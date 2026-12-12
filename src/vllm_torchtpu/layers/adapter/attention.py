@@ -2292,6 +2292,28 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             getattr(layer, "kv_cache_dtype", None)
         )
 
+    def takes_packed_latent(self, layer: Any) -> bool:
+        """Whether `forward` takes this step's latent and RoPE key as their
+        SparseCore cache words (TPU_MLA_PACK_LATENT): uint32 `[T, kv_lora_rank
+        // 4]` and `[T, rope_dim // 4]`, written into the caches as they are.
+        Only the unsharded sparse path, an fp8 cache at k_scale 1 and the
+        packed-rope SparseCore layout store exactly those words."""
+        spec = getattr(layer, "mla_kv_spec", None)
+        if spec is None or self.dcp_size != 1 or self._is_turboquant(layer):
+            return False
+        if layer.kv_cache_quantized_dtype != torch.float8_e4m3fn:
+            return False
+        _, k_scale, _ = self._get_kv_scales(layer)
+        nope_spec, rope_spec = spec
+        return (
+            k_scale == 1.0
+            and nope_spec.layout is KVCacheLayout.SPARSECORE
+            and rope_spec.layout is KVCacheLayout.SPARSECORE
+            and rope_spec.packed_rope
+            and nope_spec.token_bytes == layer.kv_lora_rank
+            and rope_spec.token_bytes == layer.qk_rope_head_dim
+        )
+
     def _get_kv_scales(
         self, layer: Any
     ) -> tuple[float | None, float | None, float | None]:
@@ -3123,7 +3145,12 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         q_scale, k_scale, v_scale = self._get_kv_scales(layer)
 
-        if self._is_turboquant(layer):
+        packed_latent = kv_c_normed.dtype == torch.uint32
+        if packed_latent:
+            assert topk_indices is not None and self.takes_packed_latent(layer), (
+                "cache words were passed to a layer that does not take them"
+            )
+        elif self._is_turboquant(layer):
             # The latent is quantized to 4-bit codes inside the sparse op;
             # only the RoPE key keeps the fp8 cache format.
             assert k_scale is not None
@@ -3184,8 +3211,11 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 else (q_pe.shape[-1] if q_rope_table else layer.qk_rope_head_dim)
             )
             q_pe_flat = q_pe.reshape(-1, attn_heads, pe_dim)
-        kv_c_normed_flat = kv_c_normed.view(-1, layer.kv_lora_rank)
-        k_pe_flat = k_pe.view(-1, layer.qk_rope_head_dim)
+        if packed_latent:
+            kv_c_normed_flat, k_pe_flat = kv_c_normed, k_pe
+        else:
+            kv_c_normed_flat = kv_c_normed.view(-1, layer.kv_lora_rank)
+            k_pe_flat = k_pe.view(-1, layer.qk_rope_head_dim)
 
         if topk_indices is not None:
             assert isinstance(kv_cache, (tuple, list)) and len(kv_cache) == 2, (

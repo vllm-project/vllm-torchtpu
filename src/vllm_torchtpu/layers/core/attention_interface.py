@@ -957,8 +957,12 @@ def sparse_mla_attention(
     """
     # Both gather implementations move 512 NoPE bytes (or 256 B of 4-bit codes)
     # and one padded 128-byte RoPE row per token; other head dims do not fit
-    # their address arithmetic.
-    lkv_dim, rope_dim = kv_c_normed.shape[-1], k_pe.shape[-1]
+    # their address arithmetic. TPU_MLA_PACK_LATENT's uint32 cache words check
+    # as the fp8 values they hold.
+    lkv_dim, rope_dim = (
+        x.shape[-1] * (kv_cache_utils.WORD_BYTES if x.dtype == jnp.uint32 else 1)
+        for x in (kv_c_normed, k_pe)
+    )
     word_bytes = kv_cache_utils.WORD_BYTES
     lane_bytes = kv_cache_utils.TILE_LANE_BYTES
     assert lkv_dim == word_bytes * lane_bytes and rope_dim * 2 == lane_bytes, (
