@@ -22,6 +22,7 @@ fallback; `configure` selects the policy once, before the model is traced.
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax.experimental import pallas as pl
 
 from vllm_torchtpu.kernels.experimental.deepseek_v41 import decode_preparation as prep
 
@@ -95,3 +96,28 @@ def compact_records(
         body, (records,), name="decode_compact_records", interpret=interpret
     )(records)
     return pairs.reshape(-1), offsets
+
+
+def unpack_cache_words(words: jax.Array, *, interpret: bool = False) -> jax.Array:
+    """``[chunks, n, w]`` packed BF16-pair words as ``[2 * chunks, n, w]`` BF16:
+    each chunk's low halves, then its high halves, in one Pallas call."""
+    chunks, n, width = words.shape
+    tile = max(v for v in range(128, 4097, 128) if n % v == 0)
+
+    def kernel(wr, out):
+        value = wr[...]
+        lo = lax.bitcast_convert_type(value << 16, jnp.float32).astype(jnp.bfloat16)
+        hi = lax.bitcast_convert_type(value & jnp.int32(-65536), jnp.float32).astype(
+            jnp.bfloat16
+        )
+        out[0, ...], out[1, ...] = lo, hi
+
+    return pl.pallas_call(
+        kernel,
+        grid=(chunks, n // tile),
+        in_specs=[pl.BlockSpec((1, tile, width), lambda c, i: (c, i, 0))],
+        out_specs=pl.BlockSpec((2, 1, tile, width), lambda c, i: (c, 0, i, 0)),
+        out_shape=jax.ShapeDtypeStruct((2 * chunks, 1, n, width), jnp.bfloat16),
+        name="decode_cache_word_unpack",
+        interpret=interpret,
+    )(words).reshape(2 * chunks, n, width)
