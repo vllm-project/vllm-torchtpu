@@ -9031,8 +9031,14 @@ class TPUModelRunner(GPUModelRunner):
                         apply_topk_topp=apply_topk_topp,
                     )
                     synchronize_tensors(out)
+                # The packed sampler, where steps can sample from packed
+                # candidates (`_topk_candidates_this_step`): not where main's
+                # distributed sampling samples them.
                 packed_owner = _packed_candidates_owner(self._greedy_head_owner)
-                if packed_owner is not None:
+                if (
+                    packed_owner is not None
+                    and self._distributed_sampling_owner is None
+                ):
                     num_packed_cand = greedy_top_tokens.num_packed_candidates(
                         packed_owner
                     )
@@ -12002,11 +12008,15 @@ def _get_padded_num_reqs_with_upper_limit(x: int, upper_limit: int) -> int:
 
 def _packed_candidates_owner(owner: torch.nn.Module | None) -> torch.nn.Module | None:
     """`owner` when the engine's steps can sample from packed top-k candidates
-    (the option is on and the head gives them, so not under an lm_head LoRA),
-    else None. The serving gate and the warmups of the candidate programs
-    share it."""
+    (TPU_GREEDY_TOP_TOKENS and the candidate option are on and the head gives
+    them, so not under an lm_head LoRA), else None. The serving gate and the
+    warmups of the candidate programs share it. Main's
+    tpu_vocab_parallel_sampling also sets the greedy head owner, and samples
+    from the full logits there, so without TPU_GREEDY_TOP_TOKENS no step takes
+    the candidates."""
     if (
         owner is None
+        or not envs.TPU_GREEDY_TOP_TOKENS
         or envs.TPU_SAMPLER_TOPK_CANDIDATES <= 0
         or not greedy_top_tokens.topk_candidates_supported(owner)
     ):

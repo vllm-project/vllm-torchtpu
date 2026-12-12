@@ -554,11 +554,20 @@ def test_runner_topk_candidates_step_choice(monkeypatch):
     sampled = SamplingParams(temperature=0.6, top_k=20)
     runner = _runner(torch.zeros(8, 2))
     runner.input_batch, runner.requests = _batch(sampled)
+    monkeypatch.setattr(envs, "TPU_GREEDY_TOP_TOKENS", True)
     # Main's default (no candidate blocks) keeps the full logits.
     monkeypatch.setattr(envs, "TPU_SAMPLER_TOPK_CANDIDATES", 0)
     assert not runner._topk_candidates_this_step()
 
     monkeypatch.setattr(envs, "TPU_SAMPLER_TOPK_CANDIDATES", 40)
+    assert runner._topk_candidates_this_step()
+
+    # A head owner from main's tpu_vocab_parallel_sampling alone: main samples
+    # those steps from the full logits, and so does this step.
+    monkeypatch.setattr(envs, "TPU_GREEDY_TOP_TOKENS", False)
+    assert tpu_runner._packed_candidates_owner(runner._greedy_head_owner) is None
+    assert not runner._topk_candidates_this_step()
+    monkeypatch.setattr(envs, "TPU_GREEDY_TOP_TOKENS", True)
     assert runner._topk_candidates_this_step()
 
     # A request below min_tokens needs the full logits to mask its stops.
@@ -592,11 +601,12 @@ def test_runner_topk_candidates_step_choice(monkeypatch):
 
 def test_candidate_head_warmup_follows_the_serving_gate(monkeypatch):
     """The candidate heads are warmed only where steps can serve from them:
-    with the option on and a head that gives candidates, not under an lm_head
-    LoRA, not with the option off, and not where main's distributed sampling
-    samples the steps."""
+    with TPU_GREEDY_TOP_TOKENS and the option on and a head that gives
+    candidates, not under an lm_head LoRA, not with either option off, and not
+    where main's distributed sampling samples the steps."""
     from vllm_torchtpu import envs
 
+    monkeypatch.setattr(envs, "TPU_GREEDY_TOP_TOKENS", True)
     runner = _runner(torch.zeros(8, 2))
     calls = []
     runner.compute_selected_topk_candidates = lambda *args: calls.append(args)
@@ -622,10 +632,52 @@ def test_candidate_head_warmup_follows_the_serving_gate(monkeypatch):
     TPUModelRunner._precompile_compute_topk_candidates(runner)
     assert len(calls) == 1
     runner._distributed_sampling_owner = None
+    monkeypatch.setattr(envs, "TPU_GREEDY_TOP_TOKENS", False)
+    TPUModelRunner._precompile_compute_topk_candidates(runner)
+    assert len(calls) == 1
+    monkeypatch.setattr(envs, "TPU_GREEDY_TOP_TOKENS", True)
     monkeypatch.setattr(envs, "TPU_SAMPLER_TOPK_CANDIDATES", 40)
     runner._greedy_head_owner = _lora_owner(monkeypatch)
     TPUModelRunner._precompile_compute_topk_candidates(runner)
     assert len(calls) == 1
+
+
+def test_packed_sampler_is_warmed_only_where_steps_can_take_it(monkeypatch):
+    """_precompile_sample_from_logits warms sample_from_packed_candidates under
+    the serving gate's conditions: with TPU_GREEDY_TOP_TOKENS and the candidate
+    option on, and not where main's distributed sampling samples the steps. A
+    head owner set by main's tpu_vocab_parallel_sampling alone warms nothing."""
+    from vllm_torchtpu import envs
+
+    packed = []
+    runner = SimpleNamespace(
+        num_reqs_paddings=[4],
+        _hidden_states_dtype=torch.float32,
+        device=torch.device("cpu"),
+        _dummy_logits=lambda n: torch.zeros((n, 8)),
+        _topk_candidate_blocks=lambda: 0,
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+        sample_from_logits_func=lambda *_a, **_k: torch.zeros(1),
+        sample_from_packed_candidates=lambda *a: packed.append(a[0].shape),
+        speculative_config=None,
+        _greedy_head_owner=_Owner(_shards(torch.zeros(8, 2), 1)[0]),
+        _distributed_sampling_owner=None,
+    )
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *_a: None)
+    monkeypatch.setattr(envs, "TPU_SAMPLER_TOPK_CANDIDATES", 40)
+
+    monkeypatch.setattr(envs, "TPU_GREEDY_TOP_TOKENS", False)
+    TPUModelRunner._precompile_sample_from_logits(runner)
+    assert packed == []
+
+    monkeypatch.setattr(envs, "TPU_GREEDY_TOP_TOKENS", True)
+    runner._distributed_sampling_owner = runner._greedy_head_owner
+    TPUModelRunner._precompile_sample_from_logits(runner)
+    assert packed == []
+
+    runner._distributed_sampling_owner = None
+    TPUModelRunner._precompile_sample_from_logits(runner)
+    assert packed == [(4, 2 * greedy_top_tokens.LOCAL_TOPK_CANDIDATES)]
 
 
 def test_the_candidate_block_verify_takes_some_but_not_all_of_the_vocabulary():
@@ -642,6 +694,7 @@ def test_runner_keeps_thinking_budget_steps_off_the_topk_candidates(monkeypatch)
     from vllm_torchtpu import envs
     from vllm_torchtpu.runner.thinking_budget_tracker import ThinkingBudgetTracker
 
+    monkeypatch.setattr(envs, "TPU_GREEDY_TOP_TOKENS", True)
     monkeypatch.setattr(envs, "TPU_SAMPLER_TOPK_CANDIDATES", 40)
     sampled = SamplingParams(temperature=0.6, top_k=20)
     runner = _runner(torch.zeros(8, 2))
