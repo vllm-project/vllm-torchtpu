@@ -311,7 +311,7 @@ def _ragged_paged_attention_kernel_loop(
     kv_lens_ref,  # [max_num_seqs]
     page_indices_ref,  # [max_num_seqs * pages_per_seq]
     cu_q_lens_ref,  # [max_num_seqs + 1]
-    # TODO(jevinjiang): merge these into one so we can save SMEM.
+    # TODO: merge these into one so we can save SMEM.
     distribution_ref,  # [3] (decode_end, prefill_end, mixed_end)
     sem_ids_ref,  # [3] (bq_sem_idx, bkv_sem_idx, bo_sem_idx)
     # [4] (bo_sem_0_seq_idx, bo_sem_1_seq_idx, bo_sem_0_bo_idx, bo_sem_1_bo_idx)
@@ -417,7 +417,7 @@ def _ragged_paged_attention_kernel_loop(
     next_seq_start_bkv_idx = 0
 
     if sliding_window is not None:
-        # TODO(jevinjiang): can skip by page_size instead of bkv_sz.
+        # TODO: can skip by page_size instead of bkv_sz.
         cur_seq_start_bkv_idx = jnp.maximum(kv_q_gap - sliding_window, 0) // bkv_sz
         next_seq_idx = jnp.minimum(seq_idx + 1, end_seq_idx - 1)
         next_q_start = cu_q_lens_ref[next_seq_idx]
@@ -1214,7 +1214,7 @@ def prepare_inputs(
         # [max_num_tokens, actual_num_kv_heads, ...] and carry axis permutation
         # directly in Pallas strided DMA descriptors.
         q = q_reshaped
-    # TODO(kyuyeunk, chengjiyao): Add kv quantization here.
+    # TODO: Add kv quantization here.
     kv = merge_kv(k, v)
     return q, kv
 
@@ -1720,7 +1720,7 @@ def ragged_paged_attention(
         mask_value = cast(float, jnp.finfo(out_dtype).min)
 
     if vmem_limit_bytes is None:
-        # TODO(jevinjiang, jacobplatin): change this to use
+        # TODO: change this to use
         # `get_vmem_estimate_bytes` when VREG spilling is fixed.
         vmem_limit_bytes = pltpu.get_tpu_info().vmem_capacity_bytes
 
@@ -1842,7 +1842,7 @@ def ragged_paged_attention(
 
         scalar_prefetches = (
             kv_lens,
-            # TODO(jevinjiang): can we use ragged page_indices to save some smem?
+            # TODO: can we use ragged page_indices to save some smem?
             page_indices,
             cu_q_lens,
             distribution,
@@ -1885,7 +1885,7 @@ def ragged_paged_attention(
                 scratch_shapes=scratch_shapes,
             ),
             compiler_params=pltpu.CompilerParams(
-                # TODO(jevinjiang): since each sequence depends on the previous
+                # TODO: since each sequence depends on the previous
                 # one, we need some extra work to support Megacore mode.
                 dimension_semantics=("arbitrary",),
                 vmem_limit_bytes=vmem_limit_bytes,

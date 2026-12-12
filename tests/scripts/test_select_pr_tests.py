@@ -158,11 +158,6 @@ class SelectPrTestsTest(unittest.TestCase):
                 ),
                 "tests/foo/test_base4.py": "TOL = 1e-3\n",
                 "tests/foo/test_user4.py": "import tests.foo.test_base4 as base\n",
-                # Imported only from tests_omni/.
-                "tests/foo/test_base5.py": "TOL = 1e-3\n",
-                "tests_omni/test_omni_user.py": (
-                    "from tests.foo.test_base5 import TOL\n"
-                ),
                 # A file that does not parse is read word by word instead.
                 "tests/foo/test_base6.py": "TOL = 1e-3\n",
                 "tests/foo/test_broken.py": "def (:\n    test_base6\n",
@@ -271,7 +266,6 @@ class SelectPrTestsTest(unittest.TestCase):
             "tests/foo/test_base2.py",
             "tests/foo/test_base3.py",
             "tests/foo/test_base4.py",
-            "tests/foo/test_base5.py",
             "tests/foo/test_base6.py",
             "tests/foo/test_base7.py",
             # Deleted, but another test still runs it by filename.
@@ -289,14 +283,20 @@ class SelectPrTestsTest(unittest.TestCase):
             self.assertTrue(sp.is_docs_file(path), path)
         for path in ("src/a.py", ".pyrefly-baseline-full.json", "docs.py"):
             self.assertFalse(sp.is_docs_file(path), path)
-        # bootstrap.py keeps its own copy until it reads this one; the two must
-        # not drift.
+        # bootstrap.py's docs-only check reads this pattern, not a copy: change
+        # it and the check follows.
         had = "bootstrap" in sys.modules
         with mock.patch.object(sys, "path", [str(_SCRIPTS_DIR), *sys.path]):
             bootstrap = importlib.import_module("bootstrap")
         if not had:
             self.addCleanup(sys.modules.pop, "bootstrap", None)
-        self.assertEqual(bootstrap._DOCS_ONLY_RE.pattern, sp.DOCS_RE.pattern)
+        with mock.patch.object(
+            bootstrap.select_pr_tests, "DOCS_RE", re.compile(r"^only-this$")
+        ):
+            self.assertTrue(bootstrap.only_docs_changed(["only-this"]))
+            self.assertFalse(bootstrap.only_docs_changed(["README.md"]))
+        self.assertTrue(bootstrap.only_docs_changed(["CONTRIBUTING.md", "docs/a.md"]))
+        self.assertFalse(bootstrap.only_docs_changed(["CONTRIBUTING.md", "src/a.py"]))
 
     def test_tests_dir_is_read_once_and_parsed_only_where_named(self) -> None:
         with mock.patch.object(
@@ -576,9 +576,9 @@ class SelectPrTestsTest(unittest.TestCase):
         self,
     ) -> None:
         # classify sends a changed file under tests/ only to the unit-test
-        # steps, so no other selectable step (integration, or a tests-lane
-        # step such as Omni) may run one: not in its commands or test plugin
-        # settings, the manifests they submit, or the scripts they call.
+        # steps, so no other selectable step (integration) may run one: not in
+        # its commands or test plugin settings, the manifests they submit, or
+        # the scripts they call.
         # Scripts are followed by full path (scripts/vllm/integration/...,
         # examples/...) and by name, as helpers in the same directory are
         # called (${script_dir}/<name>, $HERE/<name>). A test file is caught
