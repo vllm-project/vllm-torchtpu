@@ -83,6 +83,8 @@ class _Armed:
     # stride (the DCP size) and the (gather, all-to-all) ops, or None.
     group_stride: int = 0
     group_ops: tuple | None = None
+    # All-to-all over the whole TP group (`tp_all_to_all`), or None.
+    a2a_op: Any = None
     # The op's mesh and byte cap, for kernels that run over the same mesh
     # (`armed_for`).
     mesh: Any = None
@@ -963,7 +965,7 @@ def arm(hidden: int, device: torch.device) -> bool:
             " >= %d B (TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES); self-test at %d rows passed",
             wire, rs_min_bytes, test_rows,
         )
-    gather_op = None
+    gather_op = a2a_op = None
     group_stride, group_ops = 0, None
     if envs.TPU_TP_PALLAS_SMALL_ALL_GATHER:
         if not rank_ordered:
@@ -989,6 +991,13 @@ def arm(hidden: int, device: torch.device) -> bool:
                 group_stride = stride
                 logger.info("tp_group_exchange: armed over groups of stride %d;"
                             " self-test passed", stride)
+            # The whole TP group as one group (stride 1): its all-to-all.
+            ops = (_make_group_op(mesh, 1, True), _make_group_op(mesh, 1, False))
+            if not all(_gather(_group_selftest(ops, rank, mesh_index, n, 1, device))):
+                raise RuntimeError("tp_all_to_all: self-test failed")
+            a2a_op = ops[1]
+            logger.info("tp_all_to_all: armed (TPU_TP_PALLAS_SMALL_ALL_GATHER);"
+                        " self-test passed")
     draft_op = _make_draft_op(op, op_args, rank, mesh_index, n, hidden, device)
     _ARMED = _Armed(
         ranks=tuple(int(r) for r in tp.ranks),
@@ -999,6 +1008,7 @@ def arm(hidden: int, device: torch.device) -> bool:
         gather_op=gather_op,
         group_stride=group_stride,
         group_ops=group_ops,
+        a2a_op=a2a_op,
         mesh=mesh,
         max_bytes=max_bytes,
         op_args=op_args,
@@ -1205,6 +1215,32 @@ def tp_group_exchange(
     if gather:
         return out.view(g, *x.shape)
     return out.view(x.shape)
+
+
+# Largest block (bytes one rank sends one peer) `tp_all_to_all` takes: the
+# kernel holds the n blocks in and out in VMEM.
+_SMALL_A2A_MAX_BLOCK_BYTES = 512 << 10
+
+
+def tp_all_to_all(x: torch.Tensor) -> torch.Tensor | None:
+    """The armed Pallas all-to-all over the TP group (`kernel.group_exchange`
+    with one group of every rank): x [tp, ...] sends block j to TP rank j and
+    returns block j from TP rank j, as `all_to_all_single` over the TP group
+    does. A 32- or 16-bit x, copied as it is. None when it is not armed or a
+    block does not fit (the caller takes its all-to-all)."""
+    armed = _ARMED
+    if armed is None or armed.a2a_op is None:
+        return None
+    n = len(armed.ranks)
+    if x.shape[0] != n:
+        raise ValueError(f"tp_all_to_all: {x.shape[0]} blocks for {n} ranks")
+    numel = x.numel() // n
+    if (
+        kernel.gather_view(numel, x.element_size()) is None
+        or numel * x.element_size() > _SMALL_A2A_MAX_BLOCK_BYTES
+    ):
+        return None
+    return armed.a2a_op(x.contiguous(), armed.rank).view(x.shape)
 
 
 def reduce_body(armed: _Armed):

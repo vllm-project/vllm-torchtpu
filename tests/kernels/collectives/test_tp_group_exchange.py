@@ -60,7 +60,7 @@ def _run(xs, stride, gather):
 
 
 @pytest.mark.parametrize("dtype", [np.float32, jnp.bfloat16])
-@pytest.mark.parametrize("stride", [2, 4])
+@pytest.mark.parametrize("stride", [1, 2, 4])
 @pytest.mark.parametrize("shape", [(16, 1), (5, 3), (96, 64)])
 def test_group_gather(interpret, stride, shape, dtype):
     g = N // stride
@@ -73,11 +73,15 @@ def test_group_gather(interpret, stride, shape, dtype):
         np.testing.assert_array_equal(out[r], np.concatenate([xs[m] for m in members]))
 
 
-@pytest.mark.parametrize("stride", [2, 4])
-@pytest.mark.parametrize("shape", [(16, 1), (3, 5, 2), (96, 32)])
-def test_group_all_to_all(interpret, stride, shape):
+@pytest.mark.parametrize("dtype", [np.int32, jnp.bfloat16])
+@pytest.mark.parametrize("stride", [1, 2, 4])
+@pytest.mark.parametrize("shape", [(16, 1), (3, 5, 2), (96, 32), (2, 1000)])
+def test_group_all_to_all(interpret, stride, shape, dtype):
+    """stride 1: one group of every rank, the TP-wide all-to-all
+    (`tp_all_to_all`, e.g. the verify head's [tp, rows / tp, vocab shard])."""
     g = N // stride
     xs = np.arange(N * g * np.prod(shape), dtype=np.int32).reshape(N, g, *shape)
+    xs = np.asarray(jnp.asarray(xs % 256, dtype))
     out = _run(xs.reshape(N * g, *shape), stride, False).reshape(N, g, *shape)
     for r in range(N):
         a, b = divmod(r, stride)

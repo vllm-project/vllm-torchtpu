@@ -393,6 +393,25 @@ def _pad_lanes_128(x: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.pad(x, (0, pad)) if pad else x
 
 
+def _tp_all_to_all(x: torch.Tensor) -> torch.Tensor:
+    """``all_to_all_single`` of ``x [tp, ...]`` over the TP group: the armed
+    Pallas all-to-all (`pallas_all_reduce.tp_all_to_all`) when it takes x,
+    else torch's functional collective."""
+    from torch.distributed import _functional_collectives as funcol
+    from vllm.distributed import get_tp_group
+
+    from vllm_torchtpu.distributed import pallas_all_reduce
+
+    out = pallas_all_reduce.tp_all_to_all(x)
+    if out is not None:
+        return out
+    group = get_tp_group().device_group
+    out = funcol.all_to_all_single(x.contiguous(), None, None, group)
+    if isinstance(out, funcol.AsyncCollectiveTensor):
+        out = funcol.wait_tensor(out)
+    return out
+
+
 def _verify_rows_uniform(
     md: SpecDecodeMetadata,
     shape: tuple[int, ...],
@@ -10370,23 +10389,14 @@ class TPUModelRunner(GPUModelRunner):
         self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
     ) -> torch.Tensor:
         """`compute_selected_logit_rows`' body, for the programs that hold it."""
-        from torch.distributed import _functional_collectives as funcol
         from vllm.distributed import get_tp_group
 
         selected = torch.index_select(hidden_states, 0, indices_do_sample)
         shard = self.model.compute_logits_shard(selected)  # [rows, vocab / tp]
-        tp_group = get_tp_group()
-        tp = tp_group.world_size
+        tp = get_tp_group().world_size
         num_rows, shard_vocab = shard.shape
         # Row block d goes to rank d; block r of the result is rank r's shard.
-        recv = funcol.all_to_all_single(
-            shard.reshape(tp, num_rows // tp, shard_vocab).contiguous(),
-            None,
-            None,
-            tp_group.device_group,
-        )
-        if isinstance(recv, funcol.AsyncCollectiveTensor):
-            recv = funcol.wait_tensor(recv)
+        recv = _tp_all_to_all(shard.reshape(tp, num_rows // tp, shard_vocab))
         logits = recv.permute(1, 0, 2).reshape(num_rows // tp, tp * shard_vocab)
         return logits[:, : self.model.logits_processor.org_vocab_size]
 
@@ -10412,23 +10422,13 @@ class TPUModelRunner(GPUModelRunner):
         """``compute_selected_logit_rows`` without the relayout
         (TPU_SAMPLER_SHARD_LAYOUT): this rank's row block as the all-to-all
         delivers it, ``[tp, rows / tp, lanes]`` (shards padded to 128 lanes)."""
-        from torch.distributed import _functional_collectives as funcol
         from vllm.distributed import get_tp_group
 
         selected = torch.index_select(hidden_states, 0, indices_do_sample)
         shard = _pad_lanes_128(self.model.compute_logits_shard(selected))
-        tp_group = get_tp_group()
-        tp = tp_group.world_size
+        tp = get_tp_group().world_size
         num_rows, lanes = shard.shape
-        recv = funcol.all_to_all_single(
-            shard.reshape(tp, num_rows // tp, lanes).contiguous(),
-            None,
-            None,
-            tp_group.device_group,
-        )
-        if isinstance(recv, funcol.AsyncCollectiveTensor):
-            recv = funcol.wait_tensor(recv)
-        return recv.view(tp, num_rows // tp, lanes)
+        return _tp_all_to_all(shard.reshape(tp, num_rows // tp, lanes))
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def synthetic_verify_head(
