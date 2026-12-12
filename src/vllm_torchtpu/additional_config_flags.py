@@ -46,6 +46,9 @@ BATCHED_RPA_TUNED_TILES_KEY = "tpu_batched_rpa_tuned_tiles"
 # passes. Off by default; a model's config hook turns it on with `setdefault`.
 BATCHED_RPA_SKIP_EMPTY_MIXED_KEY = "tpu_batched_rpa_skip_empty_mixed"
 
+# Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.
+ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
+
 
 def additional_config_bool(vllm_config: "VllmConfig | None", key: str) -> bool:
     """Returns `additional_config[key]` (default `False`); a non-bool raises."""

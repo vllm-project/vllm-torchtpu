@@ -219,3 +219,48 @@ def dilated_short_conv(
 
     query_lens = query_start_loc[1:] - query_start_loc[:-1]
     return out.to(x.dtype), ragged_tail(x, windows, query_start_loc, query_lens)
+
+
+def ple_spec_read_blocks(
+    state_blocks: torch.Tensor,
+    checkpoint_blocks: torch.Tensor,
+    slot_read_offsets: torch.Tensor,
+) -> torch.Tensor:
+    """Block each request resumes its PLE state from under speculative decoding.
+
+    Under speculative decoding each request owns one checkpoint block per
+    verify-window position and resumes from the slot its last verify step
+    accepted, matching the GDN kernel (``kernels/gdn/v3/metadata.py``).
+    """
+    accepted = (
+        slot_read_offsets[state_blocks]
+        .to(torch.int64)
+        .clamp(0, checkpoint_blocks.shape[1] - 1)
+    )
+    return checkpoint_blocks.gather(1, accepted.unsqueeze(1)).squeeze(1)
+
+
+def ple_checkpoint_plan(
+    checkpoint_blocks: torch.Tensor,
+    query_lens: torch.Tensor,
+    num_windowed: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Speculative PLE checkpoint writes as (blocks, ends), each [slots, num_reqs].
+
+    Slot ``t`` of a request takes its state after ``ends[t]`` query tokens.
+    A decode or verify window checkpoints after each of its tokens; a prefill
+    chunk only after its last one, in slot 0. Any slot the request does not
+    fill writes the pool's null block 0, matching ``StateOutBufferedRef`` in
+    ``kernels/gdn/v3/memory_ref.py``.
+    """
+    num_reqs = query_lens.shape[0]
+    blocks = checkpoint_blocks[:num_reqs].T
+    slots = torch.arange(
+        blocks.shape[0], dtype=query_lens.dtype, device=query_lens.device
+    ).unsqueeze(1)
+    requests = torch.arange(num_reqs, dtype=query_lens.dtype, device=query_lens.device)
+    # Windowed requests (decodes, then verify windows) lead the batch.
+    is_window = requests < num_windowed
+    ends = torch.where(is_window, (slots + 1).minimum(query_lens), query_lens)
+    filled = torch.where(is_window, slots < query_lens, (slots == 0) & (query_lens > 0))
+    return torch.where(filled, blocks, 0), ends

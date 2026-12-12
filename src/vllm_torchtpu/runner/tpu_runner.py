@@ -3624,7 +3624,7 @@ class TPUModelRunner(GPUModelRunner):
             num_draft_per_req,
         )
 
-    # TODO(weiyulin): unify sequence_plan and pcp_manager so that
+    # TODO: unify sequence_plan and pcp_manager so that
     # pcp manager own both pcp sharding plan.
     def get_pcp_planner(self) -> PcpManager | SequenceLayoutPlanner:
         if self.pcp_manager is not None:
@@ -7846,9 +7846,10 @@ class TPUModelRunner(GPUModelRunner):
                 )
         causal = all(impl.use_causal_mask for impl in batched)
         # A chunk holds at most min(bucket_seqs, max_num_tokens) requests,
-        # each ending within the block table; a capped row attends to at
-        # most the whole table, an uncapped one to at most its extra tokens
-        # past it.
+        # each ending within the block table. A row attends to at most its
+        # extra tokens past the table, and a capped row to no more than
+        # max_model_len: the drafter clamps there, not at the table, which in
+        # the most-model-len bucket ends before max_model_len.
         rows = min(bucket_seqs, self.max_num_tokens)
         table = pages_per_seq * page_size
         for what, mode, q, extra, capped, seqs in planned:
@@ -7864,7 +7865,8 @@ class TPUModelRunner(GPUModelRunner):
                 min(c[1] for c in sized),
                 min(c[2] for c in sized),
             )
-            most = rows * cdiv(q, bq) * cdiv(table + (0 if capped else extra), bkv)
+            kv = min(table + extra, self.max_model_len) if capped else table + extra
+            most = rows * cdiv(q, bq) * cdiv(kv, bkv)
             logger.info(
                 "Batched attention schedule capacity of the %s: %s %s "
                 "(pairs, query tile, KV tile) for %d-query rows at %d "

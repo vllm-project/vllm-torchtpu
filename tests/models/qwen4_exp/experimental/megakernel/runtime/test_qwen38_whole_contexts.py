@@ -16,21 +16,6 @@ set the same model tag and vLLM config as `_contexts(runner, "model_mk_whole")`.
 
 from types import SimpleNamespace
 
-import pytest
-
-# TODO(DRZDONG): drop this guard once #2608, #4212 are on main. Until then the shared
-# code this module needs is missing there and the module is skipped.
-try:
-    from vllm_torchtpu.compilation.graph_fingerprint import (
-        mark_rank_dependent,  # noqa: F401
-    )
-    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
-except ImportError:
-    pytest.skip(
-        "needs #2608, #4212 (not on main yet)",
-        allow_module_level=True,
-    )
-
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
     qwen38_driver as drv,
@@ -45,13 +30,17 @@ def _seen(ctx_manager):
         return backends.model_tag, get_current_vllm_config()
 
 
-def test_whole_contexts_match_per_step_contexts(monkeypatch):
-    from vllm.config import VllmConfig
+def _cpu_config():
+    from vllm.config import DeviceConfig, VllmConfig
 
-    whole_cfg, cfg = VllmConfig(), VllmConfig()
+    return VllmConfig(device_config=DeviceConfig(device="cpu"))
+
+
+def test_whole_contexts_match_per_step_contexts(monkeypatch):
+    whole_cfg, cfg = _cpu_config(), _cpu_config()
     d = drv.Qwen38SegmentDriver.__new__(drv.Qwen38SegmentDriver)
     d.whole_cfg, d.cfg = whole_cfg, cfg
-    runner = SimpleNamespace(vllm_config=VllmConfig())
+    runner = SimpleNamespace(vllm_config=_cpu_config())
     ref = _seen(d._contexts(runner, "model_mk_whole"))
     set_features(monkeypatch, VLLM_TPU_PREFLAT_FWD_ARGS=True)
     first = d._whole_contexts(runner)

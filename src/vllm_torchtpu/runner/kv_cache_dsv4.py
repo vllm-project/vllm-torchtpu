@@ -359,7 +359,7 @@ class DsV4KVCacheAllocator:
         `TPUModelRunner._refresh_smem_request_caps` with those groups left
         out, so it must run after the runner's own refresh.
         """
-        # TODO(patemotter): give TPUModelRunner._refresh_smem_request_caps a
+        # TODO: give TPUModelRunner._refresh_smem_request_caps a
         # way to skip groups whose kernels never copy their full block table
         # into SMEM (for example a backend flag), then delete this copy.
         runner = self.runner

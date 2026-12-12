@@ -1500,3 +1500,44 @@ def test_a_drafter_call_is_counted_where_no_target_step_can_overflow(monkeypatch
         TPUModelRunner._check_attention_schedule(runner, rows, q_lens, rows)
     runner.seq_lens_np = runner.seq_lens_np[1:]
     TPUModelRunner._check_attention_schedule(runner, rows - 1, q_lens[1:], rows - 1)
+
+
+def test_a_draft_forward_in_the_most_model_len_bucket_reaches_past_its_table(
+    monkeypatch,
+):
+    """In the most-model-len bucket (65,536 of a 262,144-token max_model_len,
+    a 512-page table) a DFlash draft forward's rows still end a block past
+    the request's tokens: the drafter clamps them at max_model_len, not at
+    the bucket's table. With 64 rows of 4 queries and a schedule of 16,384
+    pairs, the rows of 64 requests at the end of the table reach a 257th KV
+    tile of 256 and need 16,448 pairs, so the draft forward is counted, and
+    the step is refused although the target step fits; 63 rows run."""
+    _attention_layers(monkeypatch, [True, True])
+    _per_seqs_capacity(monkeypatch, lambda num_seqs: 16384)
+    runner = _capacity_runner()
+    runner.most_model_len = 65536
+    runner.num_reqs_most_model_len = 64
+    runner.kv_cache_config = None
+    runner._attention_schedule_capacity = (
+        TPUModelRunner._attention_schedule_capacity.__get__(runner)
+    )
+    runner.drafter = _dflash_drafter("decode", block=4, max_rows=64)
+    assert runner._attention_kernel_shapes(False) == (64, 512, 128)
+    assert runner._draft_attention_calls(False) == [
+        ("draft forward", "decode", 4, 4, True, True, (16384, 8, 256))
+    ]
+    rows = 64
+    q_lens = np.full(rows, 4, dtype=np.int32)
+    runner.seq_lens_np = np.full(rows, runner.most_model_len, dtype=np.int32)
+    assert schedule_pairs(q_lens, runner.seq_lens_np, 8, 256) == 16384
+    with pytest.raises(
+        RuntimeError,
+        match=r"decode attention in its draft forward needs 16448 .* holds 16384 ",
+    ):
+        TPUModelRunner._check_attention_schedule(
+            runner, rows, q_lens, rows, use_max_model_len=False
+        )
+    runner.seq_lens_np = runner.seq_lens_np[1:]
+    TPUModelRunner._check_attention_schedule(
+        runner, rows - 1, q_lens[1:], rows - 1, use_max_model_len=False
+    )
