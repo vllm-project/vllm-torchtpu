@@ -1278,6 +1278,16 @@ def _decode_body_levers(value: str) -> tuple[str, ...]:
     return tuple(v.strip() for v in value.split(",") if v.strip())
 
 
+def _dcp_body_levers(value: str) -> tuple[str, ...]:
+    """TPU_DCP_MLA_UNCAPPED_BODY -> the uncapped DCP body's lever tuple ("1" =
+    `DCP_UNCAPPED_BODY_DEFAULT`, else a comma list; empty / "0" = off)."""
+    if not value or value == "0":
+        return ()
+    if value == "1":
+        return sparse_mla_kernel.DCP_UNCAPPED_BODY_DEFAULT
+    return tuple(v.strip() for v in value.split(",") if v.strip())
+
+
 def _pack_lane_dense(values: jax.Array, token_bytes: int) -> jax.Array:
     """`kv_cache_utils.pack_tokens`, bit for bit, as 128-lane u32 rows.
 
@@ -1877,6 +1887,7 @@ def sparse_mla_attention_dcp(
                 else ()
             ),
             decode_body_levers=_decode_body_levers(envs.TPU_MLA_DECODE_BODY_LEVERS),
+            dcp_body_levers=_dcp_body_levers(envs.TPU_DCP_MLA_UNCAPPED_BODY),
             out_pieces=out_pieces,
             out_pieces_gather_first=envs.TPU_DCP_MLA_MERGE_PIECES >= 3,
             out_vmem=(
