@@ -413,8 +413,10 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR: bool = False
     TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER: str = ""
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
-    TPU_MINIMAX_M3_DCP_PALLAS_GATHER: str = "rows=1-512,shared=1-512,cand=1-512,q=1-48"
-    TPU_MINIMAX_M3_DCP_Q_GATHER_FP8: str = "128-512"
+    TPU_MINIMAX_M3_DCP_PALLAS_GATHER: str = (
+        "rows=1-512,shared=1-512,cand=1-512,q=1-48,kvq=1-48"
+    )
+    TPU_MINIMAX_M3_DCP_Q_GATHER_FP8: str = "1-48,128-512"
     TPU_MINIMAX_M3_DCP_CAND_EXCHANGE: str = "128-512"
     TPU_MINIMAX_M3_DCP_Q_AFTER_KV: bool = True
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
@@ -3012,13 +3014,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # default routes every decode-sized step's rows and candidates, and the
     # query heads up to 48 tokens (where the gathered heads stay under 1 MiB,
     # libtpu's SparseCore all-gather offload size on the
-    # decode leg of a 2x2x1 / DCP 8). Its win is at small steps, where no
-    # SparseCore query gather runs beside these gathers (c32 decode twin
-    # served_device 1.0439x; c128 0.9996x, j-a16458e6 / j-c9cfb1ac,
-    # j-a074cd42 / j-8941ace0). "" = off.
+    # decode leg of a 2x2x1 / DCP 8), in the K/V rows' call. Its win is at
+    # small steps, where no SparseCore query gather runs beside these gathers
+    # (c32 decode twin served_device 1.0439x; c128 0.9996x, j-a16458e6 /
+    # j-c9cfb1ac, j-a074cd42 / j-8941ace0; `kvq` with e4m3 heads up to 48
+    # tokens: c32 1.0308x more, j-772ab3a7 / j-33d2d87a). "" = off.
     "TPU_MINIMAX_M3_DCP_PALLAS_GATHER": env_str(
         "TPU_MINIMAX_M3_DCP_PALLAS_GATHER",
-        "rows=1-512,shared=1-512,cand=1-512,q=1-48",
+        "rows=1-512,shared=1-512,cand=1-512,q=1-48,kvq=1-48",
     ),
     # MiniMax M3 DCP over several KV heads: DCP-attention steps whose token
     # count falls in one of these comma-separated `<lo>-<hi>` intervals, and
@@ -3026,9 +3029,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS), gather their query heads
     # already cast to e4m3: the same bits, half the bytes of the query
     # all-gather. From 128 tokens the e4m3 heads stay at or above 1 MiB, the
-    # SparseCore all-gather offload size of the decode leg. "" = off.
+    # SparseCore all-gather offload size of the decode leg; up to 48 tokens
+    # they ride the K/V rows' Pallas call (TPU_MINIMAX_M3_DCP_PALLAS_GATHER
+    # `kvq`), whose DMAs move half the bytes. "" = off.
     "TPU_MINIMAX_M3_DCP_Q_GATHER_FP8": env_str(
-        "TPU_MINIMAX_M3_DCP_Q_GATHER_FP8", "128-512"
+        "TPU_MINIMAX_M3_DCP_Q_GATHER_FP8", "1-48,128-512"
     ),
     # MiniMax M3 DCP over several KV heads: DCP-attention steps whose token
     # count falls in one of these comma-separated `<lo>-<hi>` intervals merge
