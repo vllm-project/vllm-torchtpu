@@ -270,7 +270,17 @@ def test_accelerator_rate_matches_the_family_and_nothing_else():
 
 
 def test_dotted_get_ignores_bools_and_missing():
+    import agentx_points
+
+    assert summary.dotted_get is agentx_points.dotted_get
+    assert summary.TOTAL_TPUT == agentx_points.AGGREGATE_OUTPUT_TPUT_PATH
+    assert (
+        dict(summary.AGENTX_COLUMNS)["P90 intvty"]
+        == agentx_points.AGGREGATE_P90_INTVTY_PATH
+    )
     assert summary.dotted_get({"a": {"b": 2}}, "a.b") == 2
     assert summary.dotted_get({"a": {"b": True}}, "a.b") is None
+    assert summary.dotted_get({"a": {"b": float("nan")}}, "a.b") is None
+    assert summary.dotted_get({"a": {"b": float("inf")}}, "a.b") is None
     assert summary.dotted_get({"a": 1}, "a.b") is None
     assert summary.dotted_get({}, "a") is None

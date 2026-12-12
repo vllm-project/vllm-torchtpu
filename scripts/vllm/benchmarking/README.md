@@ -86,7 +86,7 @@ python3 scripts/vllm/benchmarking/check_regression.py \
   --baseline scripts/vllm/benchmarking/baselines/perf/<chip>/<config>.baseline.json
 ```
 
-#### Roofline speed gate (`--roofline-targets`)
+#### Roofline and AgentX speed gates
 
 `baselines/perf/<chip>/roofline_targets.json` (for example
 `baselines/perf/v7x/roofline_targets.json`) holds modeled output throughput per
@@ -101,13 +101,14 @@ appear in both maps. The other fields describe the model run and are not read.
 
 Pass `--roofline-targets <file>` and `--config-name <config>` in perf check mode
 to print each measured cell as a percentage of its target. `--baseline` is then
-optional, so one run can check the baseline, check roofline targets, or do both.
-The report stays advisory (`exit 0`) until `--min-roofline-ratio` is passed.
-`run_eval_flow.sh` runs this check as a separate advisory `check_regression.py`
-call with `--roofline-targets baselines/perf/<chip>/roofline_targets.json` and
-`--config-name <config>` whenever that chip's targets file exists, writing its
-report to `$RESULTS_DIR/roofline_check.md`, and skips it under
-`--skip-perf-check` or in runs without `bench_serve`.
+optional, so one run can check the baseline, check speed targets, or do both.
+Speed checks stay advisory (`exit 0`) until a ratio flag is passed.
+`run_eval_flow.sh` runs the roofline check as a separate advisory
+`check_regression.py` call with `--roofline-targets
+baselines/perf/<chip>/roofline_targets.json` and `--config-name <config>`
+whenever that chip's targets file exists, writing its report to
+`$RESULTS_DIR/roofline_check.md`, and skips it under `--skip-perf-check` or in
+runs without `bench_serve`.
 
 - The measured value is the cell's `output_throughput` divided by the physical
   chip count (`--chips <N>`, or else the config's `num_chips`). When an explicit
@@ -138,13 +139,79 @@ report to `$RESULTS_DIR/roofline_check.md`, and skips it under
   not-modeled note instead of a table and keeps the baseline exit code. Such a
   run needs no result files unless `--baseline` is also given.
 
-The run exits `2` when the targets file is malformed, when a chip or ratio flag
-is invalid, when no chip count is known, or when a modeled config's results
-directory has no `isl*_osl*_c*.json` files. `--roofline-targets` needs
-`--config-name`, `--min-roofline-ratio` needs `--roofline-targets`,
-`--enforce-unverified-rooflines` needs `--min-roofline-ratio`, and
-`--config-name` and `--chips` need `--roofline-targets`. All five roofline and
-chip flags are usage errors outside perf check mode.
+For AgentX runs (discovered via `agentx_points.py`:
+`conc_<N>/.../profile_export_aiperf.json` with concurrency taken from the
+`conc_<N>/` folder name, top-level `<label>_c<N>.json`, or a `conc_<N>/`
+directory with no result file; exports outside `conc_<N>/` are skipped), pass
+`--agentx-gpu-reference <json>` with `--chips <N>` to compare each point against
+a GPU Pareto curve at its P90 interactivity.
+
+- The GPU reference JSON holds
+  `[{"p90_interactivity", "out_tok_s_per_gpu"}, ...]` or `{"points": [...]}`
+  extracted from a reference GPU AgentX replay sweep for the same model and
+  trace (for example, published InferenceX GPU results or a GPU run collected
+  with `scripts/vllm/benchmark/inferencex/agentx_client.sh`). `out_tok_s_per_gpu`
+  must not increase as `p90_interactivity` rises.
+- `agentx_gate.py` divides total output throughput by `--chips`, which counts
+  all physical chips across both prefill and decode pools for a disaggregated
+  run (`prefill_chips + decode_chips`). To stay on the same whole-deployment
+  basis, `out_tok_s_per_gpu` in the reference file must also divide total GPU
+  output throughput by total serving GPUs across both pools (not decode GPUs
+  only, unlike `bench_metrics.derived_metrics`).
+- Checked-in GPU reference curve files and CI wiring are tracked as follow-up
+  work under [#4509](https://github.com/vllm-project/vllm-torchtpu/issues/4509).
+- P90 interactivity is read from `request_metrics.latency.intvty.p90`,
+  `p90_interactivity`, `1000.0 / p90_tpot_ms`, or `inter_token_latency.p90` via
+  `bench_metrics.agentx_derived_metrics` (which accepts only `"unit": "ms"`).
+- Linear interpolation applies across the curve. A point whose P90 interactivity
+  falls below the curve's lowest point is compared against that
+  lowest-interactivity point's GPU throughput (`clamped to min`) so an
+  interactivity regression cannot skip the gate. A point above the curve's
+  highest interactivity is listed as `SKIP (above range)`.
+- Add `--min-gpu-ratio <float>` to require each gated point's output throughput
+  per physical chip to reach that fraction of `out_tok_s_per_gpu` and to meet
+  the 95% request completion floor (`COMPLETION_FLOOR_RATIO`: `request_count`
+  against `error_request_count` and optional `completed_request_count` on
+  `profile_export_aiperf.json`, or `num_requests_successful` (or
+  `request_accounting.records_profiled`) against
+  `request_accounting.records_error_dropped` on `<label>_c<N>.json`).
+  Completion is checked before reading throughput and interactivity, so a clean
+  point with zero successful requests and no throughput or interactivity
+  reports `FAIL (incomplete)` instead of exiting `2`. Missing, invalid, or
+  sub-95% completion fails the point in blocking mode (`FAIL (incomplete)`, or
+  `FAIL (throughput, incomplete)` when both fail), even if its P90 interactivity
+  is above the curve's range.
+- Points with a `HARD_TIMEOUT` marker (including truncated JSON or missing or
+  non-`ms` latency units after a timeout), points with `was_cancelled=true`
+  (including missing or non-`ms` latency units in a readable cancelled file),
+  and `conc_<N>/` directories with no export, aggregate, or `HARD_TIMEOUT`
+  marker (`no result file`) fail the gate when `--min-gpu-ratio` is set. The
+  blocking gate also fails when every clean point is above the curve's range.
+
+The run exits `2` when a targets or GPU reference file is malformed (including a
+GPU curve whose `out_tok_s_per_gpu` rises with `p90_interactivity`), when a chip
+or ratio flag is invalid, when no chip count is known, or when a modeled
+config's results directory has no `isl*_osl*_c*.json` files. With
+`--agentx-gpu-reference` it also exits `2`:
+
+- when `--chips` is not given;
+- when the results directory has no AgentX result files or `conc_<N>/`
+  directories;
+- when two `profile_export_aiperf.json` files or two `<label>_c<N>.json`
+  aggregates map to the same `(parent_dir, concurrency)` scope;
+- when a result file is not a readable JSON object and no `HARD_TIMEOUT`
+  marker covers it;
+- when a clean result with successful requests (or without completion
+  accounting) lacks a non-negative output throughput or a positive P90
+  interactivity (including an `inter_token_latency` block whose `unit` is not
+  `"ms"`).
+
+`--roofline-targets` needs `--config-name`;
+`--min-roofline-ratio` needs `--roofline-targets`;
+`--enforce-unverified-rooflines` needs `--min-roofline-ratio`;
+`--min-gpu-ratio` needs `--agentx-gpu-reference`; and `--config-name` and
+`--chips` need `--roofline-targets` or `--agentx-gpu-reference`. All seven
+speed and chip flags are usage errors outside perf check mode.
 
 ```bash
 python3 scripts/vllm/benchmarking/check_regression.py \
