@@ -18,18 +18,27 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable, Mapping
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-_SCRIPT = _REPO_ROOT / ".buildkite" / "scripts" / "setup_docker_env.sh"
+_COPIED_FILES = (
+    ".buildkite/scripts/setup_docker_env.sh",
+    ".buildkite/scripts/cleanup_docker.sh",
+    ".buildkite/release/lib.sh",
+    "docker/build_image.sh",
+)
 _IMAGE_REPO = (
     "us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/"
     "vllm-torchtpu-ci/vllm-torchtpu"
 )
+_FULL_COMMIT = "0123456789abcdef0123456789abcdef01234567"
+_REVISION_LABEL = "org.opencontainers.image.revision"
 
 _STUB_TEMPLATE = """#!{python}
 import json
@@ -51,12 +60,24 @@ elif args[:3] == ["meta-data", "get", "TORCHTPU_NIGHTLY_LEG"]:
     meta_leg = {meta_leg!r}
     if meta_leg:
         print(meta_leg)
+elif args[:3] == ["meta-data", "get", "CI_IMAGE_MARKER_PREFIX"]:
+    meta_marker_prefix = {meta_marker_prefix!r}
+    if meta_marker_prefix:
+        print(meta_marker_prefix)
+elif args[:1] == ["annotate"]:
+    sys.exit({annotate_rc})
 """
 
 _DOCKER_BODY = """
-# Simulate cleanup_docker.sh / manifest inspect / pull / build / push / rmi.
+# Simulate cleanup_docker.sh / manifest inspect / pull / build / push / buildx / rmi.
 if args[:1] == ["manifest"]:
     sys.exit({manifest_rc})
+if args[:1] == ["pull"]:
+    sys.exit({pull_rc})
+if args[:3] == ["buildx", "imagetools", "inspect"]:
+    sys.exit({buildx_inspect_rc})
+if args[:1] == ["buildx"]:
+    sys.exit({buildx_rc})
 sys.exit(0)
 """
 
@@ -96,6 +117,132 @@ def _docker_calls(calls: list[dict[str, object]], subcmd: str) -> list[list[str]
     ]
 
 
+def _build_labels(build_args: list[str]) -> list[str]:
+    return [
+        build_args[i + 1]
+        for i, arg in enumerate(build_args)
+        if arg == "--label" and i + 1 < len(build_args)
+    ]
+
+
+def _expected_marker_inspect_call(marker_prefix: str, base_tag: str) -> list[str]:
+    return [
+        "buildx",
+        "imagetools",
+        "inspect",
+        f"{_IMAGE_REPO}:{marker_prefix}-{base_tag}",
+    ]
+
+
+def _expected_marker_tag_call(marker_prefix: str, base_tag: str) -> list[str]:
+    return [
+        "buildx",
+        "imagetools",
+        "create",
+        "--prefer-index=false",
+        "-t",
+        f"{_IMAGE_REPO}:{marker_prefix}-{base_tag}",
+        f"{_IMAGE_REPO}:{base_tag}",
+    ]
+
+
+def _annotations(calls: list[dict[str, object]]) -> list[list[str]]:
+    return [
+        c["args"]
+        for c in calls
+        if c["cmd"] == "buildkite-agent"
+        and isinstance(c["args"], list)
+        and c["args"][:1] == ["annotate"]
+    ]
+
+
+def _git_env(home_dir: pathlib.Path) -> dict[str, str]:
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(home_dir),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+    }
+
+
+def _run_git(
+    cwd: pathlib.Path,
+    *args: str,
+    home_dir: pathlib.Path | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        env=_git_env(cwd.parent if home_dir is None else home_dir),
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def _init_git_repo_with_origin_main(
+    repo_dir: pathlib.Path,
+    *,
+    extra_main_commits: int = 0,
+) -> tuple[str, str, str]:
+    """Create a hermetic git repo with origin/main, an ancestor, and a side commit."""
+    commit_flags = (
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "--no-verify",
+    )
+    _run_git(repo_dir, "init", "-q")
+    _run_git(repo_dir, "symbolic-ref", "HEAD", "refs/heads/main")
+    _run_git(repo_dir, *commit_flags, "-m", "ancestor")
+    ancestor_sha = _run_git(repo_dir, "rev-parse", "HEAD").stdout.strip()
+    for idx in range(extra_main_commits):
+        _run_git(repo_dir, *commit_flags, "-m", f"main intermediate {idx + 1}")
+    _run_git(repo_dir, *commit_flags, "-m", "main tip")
+    main_tip_sha = _run_git(repo_dir, "rev-parse", "HEAD").stdout.strip()
+    _run_git(repo_dir, "update-ref", "refs/remotes/origin/main", main_tip_sha)
+    _run_git(repo_dir, "checkout", "-q", "-b", "side", ancestor_sha)
+    _run_git(repo_dir, *commit_flags, "-m", "side commit")
+    non_ancestor_sha = _run_git(repo_dir, "rev-parse", "HEAD").stdout.strip()
+    return ancestor_sha, main_tip_sha, non_ancestor_sha
+
+
+def _run_and_assert_main_ancestry_marker(
+    test_case: TestSetupDockerEnv,
+    *,
+    setup_repo: Callable[[pathlib.Path], dict[str, str]],
+    selected_commit: Mapping[str, str],
+    should_publish: bool,
+) -> None:
+    """Run setup_docker_env.sh for a main marker and assert ancestry gating."""
+    proc, calls = test_case._run(
+        manifest_rc=0,
+        meta_marker_prefix="main",
+        setup_repo=setup_repo,
+    )
+    test_case.assertEqual(proc.returncode, 0, msg=proc.stderr)
+    base_tag = f"{selected_commit['sha']}-vllmsha123"
+    base_image = f"{_IMAGE_REPO}:{base_tag}"
+    if should_publish:
+        test_case.assertEqual(
+            _docker_calls(calls, "buildx"),
+            [
+                _expected_marker_inspect_call("main", base_tag),
+                _expected_marker_tag_call("main", base_tag),
+            ],
+        )
+    else:
+        test_case.assertIn("not an ancestor of origin/main", proc.stderr)
+        test_case.assertEqual(_docker_calls(calls, "buildx"), [])
+    test_case.assertEqual(_meta_sets(calls), [("CI_IMAGE_TAG", base_image)])
+
+
 def _meta_sets(calls: list[dict[str, object]]) -> list[tuple[str, str]]:
     return [
         (c["args"][2], c["args"][3])
@@ -122,31 +269,69 @@ class TestSetupDockerEnv(unittest.TestCase):
         *,
         target: str = "dev",
         meta_leg: str = "",
+        meta_marker_prefix: str = "",
         manifest_rc: int = 1,
-        extra_env: dict[str, str] | None = None,
+        pull_rc: int = 0,
+        buildx_inspect_rc: int = 1,
+        buildx_rc: int = 0,
+        annotate_rc: int = 0,
+        extra_env: Mapping[str, str | None] | None = None,
+        setup_repo: Callable[[pathlib.Path], dict[str, str]] | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)
+            # Run against a throwaway copy so docker/build_image.sh stages its
+            # placeholder vllm/ directory without touching the real checkout.
+            repo_dir = tmp_path / "repo"
+            for rel in _COPIED_FILES:
+                dest = repo_dir / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(_REPO_ROOT / rel, dest)
+
+            repo_env = setup_repo(repo_dir) if setup_repo is not None else {}
+
             bin_dir = tmp_path / "bin"
             bin_dir.mkdir()
             _write_stub(
-                bin_dir, "buildkite-agent", _AGENT_BODY.format(meta_leg=meta_leg)
+                bin_dir,
+                "buildkite-agent",
+                _AGENT_BODY.format(
+                    meta_leg=meta_leg,
+                    meta_marker_prefix=meta_marker_prefix,
+                    annotate_rc=annotate_rc,
+                ),
             )
-            _write_stub(bin_dir, "docker", _DOCKER_BODY.format(manifest_rc=manifest_rc))
+            _write_stub(
+                bin_dir,
+                "docker",
+                _DOCKER_BODY.format(
+                    manifest_rc=manifest_rc,
+                    pull_rc=pull_rc,
+                    buildx_inspect_rc=buildx_inspect_rc,
+                    buildx_rc=buildx_rc,
+                ),
+            )
             _write_stub(bin_dir, "curl", _CURL_BODY)
 
             log_path = tmp_path / "calls.jsonl"
-            env = {
+            env: dict[str, str] = {
                 "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
                 "HOME": str(tmp_path),
                 "TEST_CALL_LOG": str(log_path),
                 "BUILDKITE_COMMIT": "deadbeef",
+                "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci",
                 "ACCESS_TOKEN": "fake-token",
-                **(extra_env or {}),
+                **repo_env,
             }
+            for key, value in (extra_env or {}).items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
+            script = repo_dir / ".buildkite" / "scripts" / "setup_docker_env.sh"
             proc = subprocess.run(
-                ["bash", str(_SCRIPT), target],
-                cwd=_REPO_ROOT,
+                ["bash", str(script), target],
+                cwd=repo_dir,
                 env=env,
                 capture_output=True,
                 text=True,
@@ -379,6 +564,557 @@ class TestSetupDockerEnv(unittest.TestCase):
                 )
                 self.assertEqual(_docker_calls(calls, "build"), [])
                 self.assertEqual(_meta_sets(calls), [])
+
+    def test_true_main_fresh_build_labels_and_publishes_main_tags(self) -> None:
+        for target, suffix in (("dev", ""), ("prod", "-prod")):
+            with self.subTest(target=target):
+                base_tag = f"{_FULL_COMMIT}-vllmsha123{suffix}"
+                base_image = f"{_IMAGE_REPO}:{base_tag}"
+                proc, calls = self._run(
+                    target=target,
+                    meta_marker_prefix="main",
+                    manifest_rc=1,
+                    extra_env={"BUILDKITE_COMMIT": _FULL_COMMIT},
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                builds = _docker_calls(calls, "build")
+                self.assertEqual(len(builds), 1)
+                self.assertEqual(
+                    _build_labels(builds[0]), [f"{_REVISION_LABEL}={_FULL_COMMIT}"]
+                )
+                self.assertEqual(
+                    [args[1] for args in _docker_calls(calls, "push")], [base_image]
+                )
+                self.assertEqual(
+                    _docker_calls(calls, "buildx"),
+                    [
+                        _expected_marker_inspect_call("main", base_tag),
+                        _expected_marker_tag_call("main", base_tag),
+                    ],
+                )
+                self.assertEqual(_annotations(calls), [])
+                subcmds = [
+                    c["args"][0]
+                    for c in calls
+                    if c["cmd"] == "docker"
+                    and isinstance(c["args"], list)
+                    and c["args"]
+                ]
+                self.assertLess(subcmds.index("push"), subcmds.index("buildx"))
+                self.assertEqual(
+                    _meta_sets(calls), [(f"CI_IMAGE_TAG{suffix}", base_image)]
+                )
+
+    def test_true_main_reuse_fast_path_publishes_main_tags_without_building(
+        self,
+    ) -> None:
+        for target, suffix in (("dev", ""), ("prod", "-prod")):
+            with self.subTest(target=target):
+                base_tag = f"{_FULL_COMMIT}-vllmsha123{suffix}"
+                base_image = f"{_IMAGE_REPO}:{base_tag}"
+                proc, calls = self._run(
+                    target=target,
+                    meta_marker_prefix="main",
+                    manifest_rc=0,
+                    extra_env={"BUILDKITE_COMMIT": _FULL_COMMIT},
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(
+                    _docker_calls(calls, "manifest"),
+                    [["manifest", "inspect", base_image]],
+                )
+                self.assertEqual(_docker_calls(calls, "build"), [])
+                self.assertEqual(_docker_calls(calls, "push"), [])
+                self.assertEqual(
+                    _docker_calls(calls, "buildx"),
+                    [
+                        _expected_marker_inspect_call("main", base_tag),
+                        _expected_marker_tag_call("main", base_tag),
+                    ],
+                )
+                self.assertEqual(_annotations(calls), [])
+                self.assertEqual(
+                    _meta_sets(calls), [(f"CI_IMAGE_TAG{suffix}", base_image)]
+                )
+
+    def test_pr_marker_prefix_publishes_pr_marker_tag(self) -> None:
+        for target, suffix in (("dev", ""), ("prod", "-prod")):
+            with self.subTest(target=target):
+                base_tag = f"{_FULL_COMMIT}-vllmsha123{suffix}"
+                base_image = f"{_IMAGE_REPO}:{base_tag}"
+                proc, calls = self._run(
+                    target=target,
+                    meta_marker_prefix="pr-4321",
+                    manifest_rc=0,
+                    extra_env={"BUILDKITE_COMMIT": _FULL_COMMIT},
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(
+                    _docker_calls(calls, "buildx"),
+                    [
+                        _expected_marker_inspect_call("pr-4321", base_tag),
+                        _expected_marker_tag_call("pr-4321", base_tag),
+                    ],
+                )
+                self.assertEqual(_annotations(calls), [])
+                self.assertEqual(
+                    _meta_sets(calls), [(f"CI_IMAGE_TAG{suffix}", base_image)]
+                )
+
+    def test_existing_marker_tag_skips_retag(self) -> None:
+        base_tag = f"{_FULL_COMMIT}-vllmsha123"
+        base_image = f"{_IMAGE_REPO}:{base_tag}"
+        for name, prefix in (
+            ("main_marker_exists", "main"),
+            ("pr_marker_exists", "pr-4321"),
+        ):
+            with self.subTest(case=name):
+                proc, calls = self._run(
+                    meta_marker_prefix=prefix,
+                    manifest_rc=0,
+                    buildx_inspect_rc=0,
+                    extra_env={"BUILDKITE_COMMIT": _FULL_COMMIT},
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertIn("already exists; skipping re-tag", proc.stdout)
+                self.assertEqual(
+                    _docker_calls(calls, "buildx"),
+                    [_expected_marker_inspect_call(prefix, base_tag)],
+                )
+                self.assertEqual(_annotations(calls), [])
+                self.assertEqual(_meta_sets(calls), [("CI_IMAGE_TAG", base_image)])
+
+    def test_rebuild_with_existing_marker_updates_marker_tag(self) -> None:
+        for name, target, suffix, prefix in (
+            ("main_rebuild_dev", "dev", "", "main"),
+            ("pr_rebuild_prod", "prod", "-prod", "pr-4321"),
+        ):
+            with self.subTest(case=name):
+                base_tag = f"{_FULL_COMMIT}-vllmsha123{suffix}"
+                base_image = f"{_IMAGE_REPO}:{base_tag}"
+                proc, calls = self._run(
+                    target=target,
+                    meta_marker_prefix=prefix,
+                    manifest_rc=0,
+                    buildx_inspect_rc=0,
+                    extra_env={
+                        "BUILDKITE_COMMIT": _FULL_COMMIT,
+                        "CI_IMAGE_REBUILD": "1",
+                    },
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(len(_docker_calls(calls, "build")), 1)
+                self.assertEqual(
+                    [args[1] for args in _docker_calls(calls, "push")], [base_image]
+                )
+                self.assertEqual(
+                    _docker_calls(calls, "buildx"),
+                    [_expected_marker_tag_call(prefix, base_tag)],
+                )
+                subcmds = [
+                    c["args"][0]
+                    for c in calls
+                    if c["cmd"] == "docker"
+                    and isinstance(c["args"], list)
+                    and c["args"]
+                ]
+                self.assertLess(subcmds.index("push"), subcmds.index("buildx"))
+                self.assertEqual(_annotations(calls), [])
+                self.assertEqual(
+                    _meta_sets(calls), [(f"CI_IMAGE_TAG{suffix}", base_image)]
+                )
+
+    def test_marker_tag_publish_failure_warns_annotates_and_keeps_build_green(
+        self,
+    ) -> None:
+        for target, suffix in (("dev", ""), ("prod", "-prod")):
+            base_tag = f"{_FULL_COMMIT}-vllmsha123{suffix}"
+            base_image = f"{_IMAGE_REPO}:{base_tag}"
+            marker_image = f"{_IMAGE_REPO}:main-{base_tag}"
+            for annotate_rc in (0, 1):
+                with self.subTest(target=target, annotate_rc=annotate_rc):
+                    proc, calls = self._run(
+                        target=target,
+                        meta_marker_prefix="main",
+                        manifest_rc=0,
+                        buildx_inspect_rc=1,
+                        buildx_rc=1,
+                        annotate_rc=annotate_rc,
+                        extra_env={"BUILDKITE_COMMIT": _FULL_COMMIT},
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                    self.assertIn("Failed to publish CI marker tag", proc.stderr)
+                    self.assertEqual(
+                        _docker_calls(calls, "buildx"),
+                        [
+                            _expected_marker_inspect_call("main", base_tag),
+                            _expected_marker_tag_call("main", base_tag),
+                        ],
+                    )
+                    annotations = _annotations(calls)
+                    self.assertEqual(len(annotations), 1)
+                    self.assertEqual(
+                        annotations[0][:5],
+                        [
+                            "annotate",
+                            "--style",
+                            "warning",
+                            "--context",
+                            f"ubench-marker-tag{suffix}",
+                        ],
+                    )
+                    self.assertIn(marker_image, annotations[0][-1])
+                    self.assertEqual(
+                        _meta_sets(calls), [(f"CI_IMAGE_TAG{suffix}", base_image)]
+                    )
+
+    def test_main_marker_tag_checks_origin_main_ancestry(self) -> None:
+        cases = (
+            ("origin_main_tip_publishes", "main_tip", True),
+            ("strict_ancestor_publishes", "ancestor", True),
+            ("non_ancestor_warns_and_skips", "non_ancestor", False),
+            ("unknown_commit_warns_and_skips", "unknown", False),
+        )
+        for name, commit_kind, should_publish in cases:
+            with self.subTest(case=name):
+                selected_commit: dict[str, str] = {}
+
+                def setup_repo(
+                    repo_dir: pathlib.Path,
+                    kind: str = commit_kind,
+                    holder: dict[str, str] = selected_commit,
+                ) -> dict[str, str]:
+                    ancestor_sha, main_tip_sha, non_ancestor_sha = (
+                        _init_git_repo_with_origin_main(repo_dir)
+                    )
+                    commits = {
+                        "ancestor": ancestor_sha,
+                        "main_tip": main_tip_sha,
+                        "non_ancestor": non_ancestor_sha,
+                        "unknown": _FULL_COMMIT,
+                    }
+                    sha = commits[kind]
+                    holder["sha"] = sha
+                    return {"BUILDKITE_COMMIT": sha}
+
+                _run_and_assert_main_ancestry_marker(
+                    self,
+                    setup_repo=setup_repo,
+                    selected_commit=selected_commit,
+                    should_publish=should_publish,
+                )
+
+    def test_main_marker_tag_refreshes_stale_and_shallow_origin_main(self) -> None:
+        cases = (
+            (
+                "stale_origin_main_refreshes_and_publishes",
+                False,
+                0,
+                "main_tip",
+                True,
+            ),
+            (
+                "shallow_ancestor_within_20_refreshes_and_publishes",
+                True,
+                0,
+                "ancestor",
+                True,
+            ),
+            (
+                "shallow_ancestor_beyond_20_deepens_and_publishes",
+                True,
+                24,
+                "ancestor",
+                True,
+            ),
+            (
+                "shallow_non_ancestor_still_skips_after_deepening",
+                True,
+                0,
+                "non_ancestor",
+                False,
+            ),
+            (
+                "non_ancestor_still_skips_after_refresh",
+                False,
+                0,
+                "non_ancestor",
+                False,
+            ),
+        )
+        for name, shallow, extra_commits, commit_kind, should_publish in cases:
+            with self.subTest(case=name):
+                selected_commit: dict[str, str] = {}
+
+                def setup_repo(
+                    repo_dir: pathlib.Path,
+                    is_shallow: bool = shallow,
+                    extra_main_commits: int = extra_commits,
+                    kind: str = commit_kind,
+                    holder: dict[str, str] = selected_commit,
+                ) -> dict[str, str]:
+                    home_dir = repo_dir.parent
+                    bare_origin = home_dir / "origin.git"
+                    seed_repo = home_dir / "seed"
+                    bare_origin.mkdir()
+                    seed_repo.mkdir()
+                    _run_git(bare_origin, "init", "-q", "--bare", home_dir=home_dir)
+                    _run_git(
+                        bare_origin,
+                        "symbolic-ref",
+                        "HEAD",
+                        "refs/heads/main",
+                        home_dir=home_dir,
+                    )
+                    ancestor_sha, main_tip_sha, non_ancestor_sha = (
+                        _init_git_repo_with_origin_main(
+                            seed_repo, extra_main_commits=extra_main_commits
+                        )
+                    )
+                    _run_git(
+                        seed_repo,
+                        "remote",
+                        "add",
+                        "origin",
+                        str(bare_origin),
+                        home_dir=home_dir,
+                    )
+                    _run_git(
+                        seed_repo, "push", "-q", "origin", "main", home_dir=home_dir
+                    )
+                    _run_git(
+                        seed_repo, "push", "-q", "origin", "side", home_dir=home_dir
+                    )
+
+                    clone_args = ["clone", "-q", "-b", "main"]
+                    if is_shallow:
+                        clone_args.extend(["--depth", "1"])
+                    clone_args.extend([f"file://{bare_origin}", str(repo_dir / "git")])
+                    _run_git(home_dir, *clone_args, home_dir=home_dir)
+                    shutil.move(str(repo_dir / "git" / ".git"), str(repo_dir / ".git"))
+                    shutil.rmtree(repo_dir / "git")
+
+                    if is_shallow:
+                        target_fetch = (
+                            non_ancestor_sha if kind == "non_ancestor" else ancestor_sha
+                        )
+                        _run_git(
+                            repo_dir,
+                            "fetch",
+                            "-q",
+                            "--depth",
+                            "1",
+                            "origin",
+                            target_fetch,
+                            home_dir=home_dir,
+                        )
+                    else:
+                        _run_git(
+                            repo_dir,
+                            "update-ref",
+                            "refs/remotes/origin/main",
+                            ancestor_sha,
+                            home_dir=home_dir,
+                        )
+                        _run_git(
+                            repo_dir,
+                            "fetch",
+                            "-q",
+                            "origin",
+                            non_ancestor_sha,
+                            home_dir=home_dir,
+                        )
+
+                    commits = {
+                        "ancestor": ancestor_sha,
+                        "main_tip": main_tip_sha,
+                        "non_ancestor": non_ancestor_sha,
+                    }
+                    sha = commits[kind]
+                    self.assertTrue(
+                        _run_git(
+                            repo_dir,
+                            "rev-parse",
+                            "--verify",
+                            "--quiet",
+                            "refs/remotes/origin/main^{commit}",
+                            home_dir=home_dir,
+                        ).stdout.strip()
+                    )
+                    self.assertEqual(
+                        _run_git(
+                            repo_dir,
+                            "rev-parse",
+                            "--is-shallow-repository",
+                            home_dir=home_dir,
+                        ).stdout.strip(),
+                        "true" if is_shallow else "false",
+                    )
+                    pre_check = _run_git(
+                        repo_dir,
+                        "merge-base",
+                        "--is-ancestor",
+                        "--",
+                        sha,
+                        "refs/remotes/origin/main",
+                        home_dir=home_dir,
+                        check=False,
+                    )
+                    self.assertNotEqual(
+                        pre_check.returncode,
+                        0,
+                        msg=(
+                            "Expected commit not to be an ancestor of "
+                            "origin/main before refresh"
+                        ),
+                    )
+                    holder["sha"] = sha
+                    return {"BUILDKITE_COMMIT": sha}
+
+                _run_and_assert_main_ancestry_marker(
+                    self,
+                    setup_repo=setup_repo,
+                    selected_commit=selected_commit,
+                    should_publish=should_publish,
+                )
+
+    def test_short_commit_fresh_build_omits_revision_label(self) -> None:
+        proc, calls = self._run(
+            manifest_rc=1,
+            extra_env={
+                "BUILDKITE_BRANCH": "feat/local",
+                "BUILDKITE_COMMIT": "deadbeef",
+            },
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        builds = _docker_calls(calls, "build")
+        self.assertEqual(len(builds), 1)
+        self.assertEqual(_build_labels(builds[0]), [])
+        self.assertEqual(_docker_calls(calls, "buildx"), [])
+
+    def test_marker_tag_skips_when_prefix_missing_invalid_or_ineligible(self) -> None:
+        custom_image = f"{_IMAGE_REPO}:prebuilt-image"
+        skip_cases: tuple[tuple[str, str, str, dict[str, str], str | None], ...] = (
+            (
+                "missing_prefix_ignores_main_and_pr_env",
+                "dev",
+                "",
+                {
+                    "BUILDKITE_BRANCH": "main",
+                    "BUILDKITE_COMMIT": _FULL_COMMIT,
+                    "BUILDKITE_PULL_REQUEST": "4321",
+                    "BUILDKITE_PULL_REQUEST_REPO": (
+                        "https://github.com/vllm-project/vllm-torchtpu.git"
+                    ),
+                    "BUILDKITE_PULL_REQUEST_LABELS": "run-ubench-eval",
+                },
+                None,
+            ),
+            (
+                "short_8char_commit_skipped",
+                "dev",
+                "main",
+                {"BUILDKITE_COMMIT": "deadbeef"},
+                None,
+            ),
+            (
+                "short_39char_commit_skipped",
+                "dev",
+                "main",
+                {"BUILDKITE_COMMIT": "a" * 39},
+                None,
+            ),
+            (
+                "long_41char_commit_skipped",
+                "dev",
+                "main",
+                {"BUILDKITE_COMMIT": "a" * 41},
+                None,
+            ),
+            (
+                "uppercase_40char_commit_skipped",
+                "dev",
+                "pr-4321",
+                {"BUILDKITE_COMMIT": "A" * 40},
+                None,
+            ),
+            (
+                "non_hex_commit_skipped",
+                "dev",
+                "main",
+                {"BUILDKITE_COMMIT": "HEAD"},
+                None,
+            ),
+            (
+                "invalid_prefix_warns_and_skips",
+                "dev",
+                "bogus",
+                {"BUILDKITE_COMMIT": _FULL_COMMIT},
+                "Ignoring invalid CI_IMAGE_MARKER_PREFIX 'bogus'",
+            ),
+            (
+                "zero_pr_prefix_warns_and_skips",
+                "dev",
+                "pr-0",
+                {"BUILDKITE_COMMIT": _FULL_COMMIT},
+                "Ignoring invalid CI_IMAGE_MARKER_PREFIX 'pr-0'",
+            ),
+            (
+                "leading_zero_pr_prefix_warns_and_skips",
+                "dev",
+                "pr-04321",
+                {"BUILDKITE_COMMIT": _FULL_COMMIT},
+                "Ignoring invalid CI_IMAGE_MARKER_PREFIX 'pr-04321'",
+            ),
+            (
+                "ci_image_override_dev",
+                "dev",
+                "main",
+                {"BUILDKITE_COMMIT": _FULL_COMMIT, "CI_IMAGE": custom_image},
+                None,
+            ),
+            (
+                "ci_image_override_prod",
+                "prod",
+                "main",
+                {"BUILDKITE_COMMIT": _FULL_COMMIT, "CI_IMAGE": custom_image},
+                None,
+            ),
+        )
+        for name, target, prefix, extra_env, warn_substr in skip_cases:
+            with self.subTest(case=name):
+                proc, calls = self._run(
+                    target=target,
+                    meta_marker_prefix=prefix,
+                    manifest_rc=0,
+                    extra_env=extra_env,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(_docker_calls(calls, "buildx"), [])
+                if warn_substr is not None:
+                    self.assertIn(warn_substr, proc.stderr)
+                if name == "ci_image_override_dev":
+                    self.assertEqual(
+                        _meta_sets(calls), [("CI_IMAGE_TAG", custom_image)]
+                    )
+
+        with self.subTest(case="wheel_canary_labels_base_without_marker_tags"):
+            proc, calls = self._run(
+                meta_leg="torch-tpu",
+                meta_marker_prefix="main",
+                manifest_rc=1,
+                pull_rc=1,
+                extra_env={
+                    "BUILDKITE_COMMIT": _FULL_COMMIT,
+                    "TORCH_TPU_VERSION_OVERRIDE": "0.2.0.dev9",
+                },
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(_docker_calls(calls, "buildx"), [])
+            self.assertEqual(
+                _build_labels(_docker_calls(calls, "build")[0]),
+                [f"{_REVISION_LABEL}={_FULL_COMMIT}"],
+            )
 
 
 if __name__ == "__main__":

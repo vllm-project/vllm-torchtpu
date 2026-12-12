@@ -115,6 +115,16 @@ _PIPELINE_PROFILES: dict[str, PipelineProfile] = {
     ),
 }
 _PR_NUM_RE = re.compile(r"^[0-9]+$")
+_POSITIVE_PR_NUM_RE = re.compile(r"\A[1-9][0-9]*\Z")
+_CANONICAL_CI_PIPELINE_SLUG = "vllm-torchtpu-ci"
+_CANONICAL_GITHUB_REPO = "vllm-project/vllm-torchtpu"
+_UBENCH_EVAL_LABEL = "run-ubench-eval"
+_TRUSTED_PR_REPO_PREFIXES = (
+    "https://github.com/",
+    "git://github.com/",
+    "ssh://git@github.com/",
+    "git@github.com:",
+)
 _MQ_BRANCH_PR_RE = re.compile(r"^gh-readonly-queue/.+/pr-([0-9]+)-[^/]+$")
 _CI_MERGE_MARKER_RE = re.compile(
     r"^<!-- ?ci-merge-extras: ?([^\n>]*?) ?-->$", re.MULTILINE
@@ -138,7 +148,9 @@ def _env_or(env: Mapping[str, str], key: str, default: str) -> str:
 
 
 def _split_labels(raw: str) -> tuple[str, ...]:
-    return tuple(item for item in raw.split(",") if item)
+    return tuple(
+        part for chunk in raw.replace("\n", ",").split(",") if (part := chunk.strip())
+    )
 
 
 def _parse_ci_extras(raw: str) -> tuple[str, ...]:
@@ -250,6 +262,8 @@ class BuildContext:
     ci_pr_push_cpu_only: bool = False
     ci_extras: tuple[str, ...] = ()
     mq_extras: tuple[str, ...] = ()
+    pull_request_repo: str = ""
+    ci_image_override: str = ""
 
     @property
     def is_pr(self) -> bool:
@@ -437,7 +451,52 @@ class BuildContext:
             ci_precheck=ci_precheck,
             ci_pr_push_cpu_only=ci_pr_push_cpu_only,
             ci_extras=ci_extras,
+            pull_request_repo=env.get("BUILDKITE_PULL_REQUEST_REPO", ""),
+            ci_image_override=env.get("CI_IMAGE", ""),
         )
+
+
+def _is_trusted_pr_repo(repo_url: str) -> bool:
+    """Return True only for canonical vllm-project/vllm-torchtpu git URLs."""
+    normalized = repo_url.strip().lower()
+    for prefix in _TRUSTED_PR_REPO_PREFIXES:
+        if normalized.startswith(prefix):
+            slug = (
+                normalized.removeprefix(prefix).removesuffix("/").removesuffix(".git")
+            )
+            return slug == _CANONICAL_GITHUB_REPO
+    return False
+
+
+def resolve_image_marker_prefix(ctx: BuildContext) -> str | None:
+    """Resolve the immutable CI marker tag prefix (`main`, `pr-<num>`, or `None`).
+
+    Published to Buildkite meta-data (`CI_IMAGE_MARKER_PREFIX`) for
+    `setup_docker_env.sh` only on canonical `vllm-torchtpu-ci` builds with no
+    overrides or canaries. `setup_docker_env.sh` validates the resolved
+    40-character lowercase hex commit SHA in the build job that names the tag.
+    """
+    if (
+        ctx.pipeline_slug != _CANONICAL_CI_PIPELINE_SLUG
+        or ctx.is_merge_queue
+        or ctx.tag
+        or ctx.ci_image_override
+        or ctx.is_torchtpu_canary
+        or ctx.is_vllm_canary
+        or ctx.vllm_commit_override
+    ):
+        return None
+    if ctx.pull_request is None and not ctx.is_ci_command and ctx.branch == "main":
+        return "main"
+    if (
+        ctx.is_pr
+        and ctx.pull_request is not None
+        and _POSITIVE_PR_NUM_RE.match(ctx.pull_request)
+        and _is_trusted_pr_repo(ctx.pull_request_repo)
+        and _UBENCH_EVAL_LABEL in ctx.labels
+    ):
+        return f"pr-{ctx.pull_request}"
+    return None
 
 
 @dataclass(frozen=True)
@@ -1652,6 +1711,16 @@ def run_bootstrap(
             "meta-data", "set", "TORCHTPU_NIGHTLY_LEG", ctx.canary_leg, env=child_env
         )
         print(f"Using canary leg: {ctx.canary_leg}")
+    marker_prefix = resolve_image_marker_prefix(ctx)
+    if marker_prefix is not None:
+        _agent(
+            "meta-data",
+            "set",
+            "CI_IMAGE_MARKER_PREFIX",
+            marker_prefix,
+            env=child_env,
+        )
+        print(f"Using CI image marker prefix: {marker_prefix}")
 
     # 4. Suite selection, NIGHTLY policy, and annotation.
     if (

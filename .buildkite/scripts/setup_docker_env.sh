@@ -16,6 +16,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=/dev/null
+source "${SCRIPT_DIR}/../release/lib.sh"
 echo "--- Cleaning up old Docker images and cache"
 bash "${SCRIPT_DIR}/cleanup_docker.sh"
 
@@ -44,6 +46,10 @@ fi
 
 BASE_TAG="${COMMIT_HASH}-${VLLM_COMMIT_HASH}${IMAGE_SUFFIX}"
 BASE_IMAGE_TAG="${IMAGE_REPO}:${BASE_TAG}"
+BUILD_LABEL_ARGS=()
+if [[ "${COMMIT_HASH}" =~ ^[0-9a-f]{40}$ ]]; then
+  BUILD_LABEL_ARGS+=(--label "$(image_revision_label "${COMMIT_HASH}")")
+fi
 
 # CI_IMAGE=<image> (the dev target only): publish that image as this build's
 # and build nothing, as K3_ENGINE_IMAGE does for the Kimi-K3 engine image. The
@@ -76,6 +82,87 @@ if [ -z "${CANARY_LEG}" ]; then
   fi
 fi
 
+# bootstrap.py resolves build eligibility and PR trust once and publishes only
+# 'main' or 'pr-<num>' to CI_IMAGE_MARKER_PREFIX meta-data.
+MARKER_PREFIX="$(buildkite-agent meta-data get "CI_IMAGE_MARKER_PREFIX" --default "")"
+
+# Verify COMMIT_HASH is an ancestor of refs/remotes/origin/main when the
+# checkout has that ref. On shallow checkouts, deepen in the same steps as
+# _PR_FETCH_DEPTHS in .buildkite/scripts/bootstrap.py before skipping.
+is_origin_main_ancestor() {
+  if [[ ! -e .git ]] || ! command -v git >/dev/null 2>&1 \
+      || ! git rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' >/dev/null 2>&1; then
+    return 0
+  fi
+  if git merge-base --is-ancestor -- "${COMMIT_HASH}" refs/remotes/origin/main >/dev/null 2>&1; then
+    return 0
+  fi
+  if git remote get-url origin >/dev/null 2>&1; then
+    if [[ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" == "true" ]]; then
+      local depth
+      for depth in 20 200 1000; do
+        git fetch --quiet "--depth=${depth}" origin +refs/heads/main:refs/remotes/origin/main >/dev/null 2>&1 || true
+        if git merge-base --is-ancestor -- "${COMMIT_HASH}" refs/remotes/origin/main >/dev/null 2>&1; then
+          return 0
+        fi
+        if [[ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" != "true" ]]; then
+          break
+        fi
+      done
+    else
+      git fetch --quiet origin +refs/heads/main:refs/remotes/origin/main >/dev/null 2>&1 || true
+      if git merge-base --is-ancestor -- "${COMMIT_HASH}" refs/remotes/origin/main >/dev/null 2>&1; then
+        return 0
+      fi
+    fi
+  fi
+  echo "WARNING: Commit ${COMMIT_HASH} is not an ancestor of origin/main; skipping main marker tag." >&2
+  return 1
+}
+
+publish_ci_marker_tag() {
+  if [[ -z "${MARKER_PREFIX}" ]]; then
+    return 0
+  fi
+  if [[ -n "${CI_IMAGE:-}" || -n "${CANARY_LEG}" ]]; then
+    return 0
+  fi
+  # Require a full 40-char lowercase hex SHA matching line 50's revision label
+  # so every marker tag names an image whose revision label verifies the commit.
+  if [[ ! "${COMMIT_HASH}" =~ ^[0-9a-f]{40}$ ]]; then
+    return 0
+  fi
+  if [[ "${MARKER_PREFIX}" == "main" ]]; then
+    is_origin_main_ancestor || return 0
+  elif [[ ! "${MARKER_PREFIX}" =~ ^pr-[1-9][0-9]*$ ]]; then
+    echo "WARNING: Ignoring invalid CI_IMAGE_MARKER_PREFIX '${MARKER_PREFIX}'." >&2
+    return 0
+  fi
+
+  local marker_tag="${IMAGE_REPO}:${MARKER_PREFIX}-${BASE_TAG}"
+  if [[ "${CI_IMAGE_REBUILD:-0}" != "1" ]] \
+      && docker buildx imagetools inspect "${marker_tag}" >/dev/null 2>&1; then
+    echo "--- Immutable CI marker tag ${marker_tag} already exists; skipping re-tag"
+    return 0
+  fi
+  echo "--- Publishing immutable CI marker tag: ${marker_tag}"
+  # --prefer-index=false copies the manifest as-is so the marker tag resolves
+  # to the exact same digest as BASE_IMAGE_TAG without wrapping a new index.
+  # Tag publication is advisory so transient registry errors never break CI.
+  if ! docker buildx imagetools create --prefer-index=false \
+      -t "${marker_tag}" \
+      "${BASE_IMAGE_TAG}"; then
+    echo "WARNING: Failed to publish CI marker tag ${marker_tag}; continuing build." >&2
+    if command -v buildkite-agent >/dev/null 2>&1; then
+      buildkite-agent annotate \
+        --style warning \
+        --context "ubench-marker-tag${IMAGE_SUFFIX}" \
+        "Failed to publish CI marker tag \`${marker_tag}\` from \`${BASE_IMAGE_TAG}\`; continuing build." \
+        || true
+    fi
+  fi
+}
+
 # A rerun of a commit - a retried build, or a second build of the same commit -
 # finds its image in the registry already: publish it and skip the build, as
 # build_k3_engine_image.sh does for the engine image. The tag names this commit
@@ -87,6 +174,7 @@ fi
 if [[ -z "${CANARY_LEG}" && "${CI_IMAGE_REBUILD:-0}" != "1" ]] \
     && docker manifest inspect "${BASE_IMAGE_TAG}" >/dev/null 2>&1; then
   echo "--- ${BASE_IMAGE_TAG} is already in the registry; reusing it"
+  publish_ci_marker_tag
   buildkite-agent meta-data set "CI_IMAGE_TAG${IMAGE_SUFFIX}" "${BASE_IMAGE_TAG}"
   echo "--- Done setup_docker_env.sh"
   exit 0
@@ -95,13 +183,15 @@ fi
 if [ -z "${CANARY_LEG}" ]; then
   echo "--- Building Docker Image: ${BASE_IMAGE_TAG} (target: ${TARGET})"
   # Run build_image.sh and pass VLLM_COMMIT_HASH directly as a build argument
-  ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}"
-
-  # Publish image tag metadata for downstream test steps
-  buildkite-agent meta-data set "CI_IMAGE_TAG${IMAGE_SUFFIX}" "${BASE_IMAGE_TAG}"
+  ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}" "${BUILD_LABEL_ARGS[@]}"
 
   echo "--- Pushing Docker Image to Registry"
   docker push "${BASE_IMAGE_TAG}"
+
+  publish_ci_marker_tag
+
+  # Publish image tag metadata for downstream test steps
+  buildkite-agent meta-data set "CI_IMAGE_TAG${IMAGE_SUFFIX}" "${BASE_IMAGE_TAG}"
 
   echo "--- Cleaning up local built image"
   docker rmi "${BASE_IMAGE_TAG}" || true
@@ -147,7 +237,7 @@ esac
 echo "--- Ensuring Base Docker Image is available: ${BASE_IMAGE_TAG}"
 if ! docker pull "${BASE_IMAGE_TAG}" 2>/dev/null; then
   echo "Base image not found in registry. Building base image: ${BASE_IMAGE_TAG}"
-  ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}"
+  ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}" "${BUILD_LABEL_ARGS[@]}"
   echo "Pushing base image to registry..."
   docker push "${BASE_IMAGE_TAG}"
 else
