@@ -61,7 +61,7 @@ DECODE_KV_SLOTS = 3
 # ran 5x slower.
 DECODE_SEQS_PER_STEP = 2
 
-# Most rows the DECODE ring's slot zeroing (zero_stale_rows) stores per loop
+# Most rows the DECODE ring's slot zeroing (zero_slot_rows) stores per loop
 # iteration.
 _DECODE_ZERO_ROWS = 64
 
@@ -587,8 +587,9 @@ def _ragged_paged_attention_kernel_loop(
         effective_kv_len,
         valid_kv_prefix=0,
     ):
-        """`valid_kv_prefix`: the leading rows of v the caller knows are valid or
-        zero; only the rows past it need the invalid-kv mask on v."""
+        """`valid_kv_prefix`: the leading rows of v the caller knows are finite;
+        only the rows past it need the invalid-kv mask on v (p is 0 on the
+        invalid ones, so a finite v there adds nothing to p @ v)."""
         assert len(q.shape) == 2
         assert q.shape[0] % num_q_heads_per_kv_head == 0
         assert q.shape[1] == head_dim
@@ -1361,22 +1362,24 @@ def _ragged_paged_attention_kernel_loop(
             end = jnp.where(kv_len <= csz, csz, end)
         return end
 
-    def zero_stale_rows(slot, kv_len, end):
-        """Zeroes the rows of a DECODE KV slot from its first sequence's last
-        partial chunk to `end`, before that sequence's fetch fills the rows below
-        `kv_len`. Rows past a sequence then hold zeros or an earlier sequence's
-        KV, never VMEM garbage that could be inf or nan, so the attention leaves
-        them out by its mask on s alone (p = 0) instead of masking v too."""
-        rows = bkv_x2_ref.bitcast(jnp.uint32).at[slot].reshape(
-            bkv_sz * bkv_stride, head_dim
-        )
-        # Ladder chunks end on multiples of ladder_align, itself of the u32 tile.
-        chunk = math.gcd(_DECODE_ZERO_ROWS, ladder_align)
+    # Ladder chunks end on multiples of ladder_align, itself of the u32 tile.
+    zero_chunk = math.gcd(_DECODE_ZERO_ROWS, ladder_align)
 
-        @pl.loop(kv_len // chunk * chunk, end, step=chunk)
-        def _(start):
-            at = pl.ds(pl.multiple_of(start * bkv_stride, chunk), chunk * bkv_stride)
-            rows[at] = jnp.zeros((chunk * bkv_stride, head_dim), jnp.uint32)
+    def zero_slot_rows(slot, start, end):
+        """Zeroes rows [start, end) of a DECODE KV slot; both multiples of
+        zero_chunk. See decode_ring_prologue for why."""
+        rows = (
+            bkv_x2_ref.bitcast(jnp.uint32)
+            .at[slot]
+            .reshape(bkv_sz * bkv_stride, head_dim)
+        )
+
+        @pl.loop(start, end, step=zero_chunk)
+        def _(i):
+            at = pl.ds(
+                pl.multiple_of(i * bkv_stride, zero_chunk), zero_chunk * bkv_stride
+            )
+            rows[at] = jnp.zeros((zero_chunk * bkv_stride, head_dim), jnp.uint32)
 
     def process_decode_ring():
         """One step of the DECODE ring: the next `seqs_per_step` sequences, each one
@@ -1458,7 +1461,7 @@ def _ragged_paged_attention_kernel_loop(
 
         # The step's sequences share the smallest ladder chunk that holds the
         # longest of them. Every slot row up to that chunk's end is finite (see
-        # zero_stale_rows), so v needs no mask: p is 0 past each sequence.
+        # decode_ring_prologue), so v needs no mask: p is 0 past each sequence.
         ladder = get_kv_compute_ladder(bkv_csz, ladder_align, actual_num_kv_heads)
         for n in range(1, seqs_per_step + 1):
 
@@ -1523,18 +1526,36 @@ def _ragged_paged_attention_kernel_loop(
                     jnp.int32(0),
                 )
             )
-            # All ring positions but one in flight before the first step. Each
-            # slot is zeroed before its first fetch (the last position's are
-            # issued in step 0).
+
+            # Each slot's rows from its first sequence's last partial chunk to
+            # call_end are zeroed: rows past a sequence then hold zeros or an
+            # earlier sequence's KV, never VMEM garbage that could be inf or nan,
+            # so the attention leaves them out by its mask on s alone (p = 0)
+            # instead of masking v too. The chunk the fetch shares is zeroed
+            # before the fetch is issued, the rest under the fetches.
+            def first_zero_row(slot):
+                return kv_lens_ref[start_seq_idx + slot] // zero_chunk * zero_chunk
+
+            # All ring positions but one in flight before the first step (the
+            # last position's fetches are issued in step 0).
             for slot in range(num_bkv_slots):
 
                 @pl.when(start_seq_idx + slot < end_seq_idx)
                 def _(*, slot=slot):
-                    zero_stale_rows(slot, kv_lens_ref[start_seq_idx + slot], call_end)
+                    first = first_zero_row(slot)
+                    zero_slot_rows(
+                        slot, first, jnp.minimum(first + zero_chunk, call_end)
+                    )
                     if slot < num_bkv_slots - seqs_per_step:
                         start_fetch_bkv(
                             seq_idx=start_seq_idx + slot, bkv_idx=0, bkv_sem_idx=slot
                         )
+
+            for slot in range(num_bkv_slots):
+
+                @pl.when(start_seq_idx + slot < end_seq_idx)
+                def _(*, slot=slot):
+                    zero_slot_rows(slot, first_zero_row(slot) + zero_chunk, call_end)
 
             if dense_out and not debug_mode:
                 # Under the wait for the first step's KV; disjoint from the
