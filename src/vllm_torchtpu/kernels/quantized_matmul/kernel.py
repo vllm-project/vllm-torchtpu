@@ -40,9 +40,10 @@ def quantize_array(
     *,
     reciprocal_scale: bool,
 ):
-    """Per-row quantization of `x`: divide by the scale, or with
-    `reciprocal_scale` multiply by its reciprocal, guard an all-zero row's
-    scale and clip a floating type to its range."""
+    """Per-row quantization of `x`: divide by the scale (main's arithmetic),
+    or with `reciprocal_scale` multiply by its reciprocal. Only the
+    `reciprocal_scale` branch also guards an all-zero row's scale (it becomes
+    1) and clips a floating type to its range before the cast."""
     is_float = jnp.issubdtype(quant_dtype, jnp.floating)
     dtype_info = jnp.finfo(quant_dtype) if is_float else jnp.iinfo(quant_dtype)
     dtype_max = float(dtype_info.max)
