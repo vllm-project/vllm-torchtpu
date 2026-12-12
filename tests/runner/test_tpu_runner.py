@@ -132,6 +132,7 @@ def test_spec_warmup_request_counts_blocks_in_block_table_units(
     captured = []
     runner = SimpleNamespace(
         max_model_len=40960,
+        scheduler_config=SimpleNamespace(async_scheduling=False),
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
         kv_cache_config=SimpleNamespace(
             num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
@@ -165,6 +166,7 @@ def test_spec_warmup_request_verifies_k_drafts_under_dynamic_schedule():
     captured = []
     runner = SimpleNamespace(
         max_model_len=4096,
+        scheduler_config=SimpleNamespace(async_scheduling=False),
         speculative_config=SimpleNamespace(
             method="eagle3",
             num_speculative_tokens=3,
@@ -223,6 +225,7 @@ def test_spec_warmup_request_gives_groups_disjoint_blocks():
     captured = []
     runner = SimpleNamespace(
         max_model_len=262144,
+        scheduler_config=SimpleNamespace(async_scheduling=False),
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
         kv_cache_config=SimpleNamespace(
             num_blocks=122418,
@@ -856,7 +859,7 @@ def test_spec_batch_warmup_holds_at_most_max_num_seqs_requests(R):
         max_model_len=256,
         max_num_tokens=256,
         max_num_reqs=tpu_runner.MIN_NUM_SEQS,
-        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, async_scheduling=False),
         speculative_config=SimpleNamespace(num_speculative_tokens=7),
         kv_cache_config=SimpleNamespace(
             num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
@@ -899,7 +902,7 @@ def test_spec_batch_warmup_gives_groups_and_requests_disjoint_blocks(R):
         max_model_len=256,
         max_num_tokens=256,
         max_num_reqs=tpu_runner.MIN_NUM_SEQS,
-        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, async_scheduling=False),
         speculative_config=SimpleNamespace(num_speculative_tokens=7),
         kv_cache_config=SimpleNamespace(
             num_blocks=4096,
@@ -939,6 +942,7 @@ def test_spec_warmup_keeps_optimistic_output_placeholders():
 
     runner = SimpleNamespace(
         max_model_len=256,
+        scheduler_config=SimpleNamespace(async_scheduling=False),
         speculative_config=SimpleNamespace(num_speculative_tokens=7),
         kv_cache_config=SimpleNamespace(
             num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
@@ -954,6 +958,161 @@ def test_spec_warmup_keeps_optimistic_output_placeholders():
     assert TPUModelRunner._warmup_one_spec_request(runner, 1, idx=0)
 
     assert captured == [[8 * (t + 1)] for t in range(9)]
+
+
+@pytest.mark.parametrize("prefill_len", [1, 4, 32])
+@pytest.mark.parametrize("k", [1, 4, 8])
+def test_spec_warmup_decode_ncts_async_prevents_negative_positions(prefill_len, k):
+    """Under async scheduling, subtracting up to K rejected tokens from every
+    step t >= 1 must keep effective_nct >= prefill_len + t >= 2 and never skip
+    past already-written KV positions."""
+    n_decode = max(5, k + 2)
+    ncts = tpu_runner._spec_warmup_decode_ncts(
+        prefill_len, n_decode, k, async_scheduling=True
+    )
+    assert len(ncts) == n_decode
+    assert ncts[0] == prefill_len
+
+    for rejections in (
+        [k] * n_decode,
+        [0] * n_decode,
+        [k if i % 2 == 0 else 0 for i in range(n_decode)],
+    ):
+        valid_kv_len = prefill_len
+        prev_r = 0
+        for t, nct in enumerate(ncts):
+            eff_nct = nct - prev_r
+            assert eff_nct >= prefill_len + t
+            assert eff_nct >= 1
+            assert eff_nct <= valid_kv_len
+            eff_seq_len = eff_nct + (1 + k)
+            assert eff_seq_len >= (1 + k) + 1
+            valid_kv_len = max(valid_kv_len, eff_nct + (1 + k))
+            prev_r = rejections[t]
+
+    sync_ncts = tpu_runner._spec_warmup_decode_ncts(
+        prefill_len, n_decode, k, async_scheduling=False
+    )
+    assert sync_ncts == [prefill_len + t for t in range(n_decode)]
+    assert (
+        tpu_runner._spec_warmup_decode_ncts(prefill_len, 0, k, async_scheduling=True)
+        == []
+    )
+
+
+def test_spec_warmup_async_scheduling_offsets_decode_ncts():
+    """Both _warmup_one_spec_request and _warmup_spec_batch apply the +K async
+    offset on decode steps t >= 1 when scheduler_config.async_scheduling=True."""
+    spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+
+    def _run_one(async_scheduling: bool) -> list[list[int]]:
+        captured: list[list[int]] = []
+
+        def execute_model(so):
+            if so.scheduled_cached_reqs.req_ids:
+                captured.append(list(so.scheduled_cached_reqs.num_computed_tokens))
+
+        runner = SimpleNamespace(
+            max_model_len=256,
+            scheduler_config=SimpleNamespace(
+                max_num_seqs=4, async_scheduling=async_scheduling
+            ),
+            speculative_config=SimpleNamespace(num_speculative_tokens=7),
+            kv_cache_config=SimpleNamespace(
+                num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+            ),
+            vllm_config=SimpleNamespace(
+                parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+            ),
+            execute_model=execute_model,
+            sample_tokens=lambda _: None,
+            take_draft_token_ids=lambda: None,
+            _warmup_spec_decode_cleanup=lambda rids: True,
+            requests=_warmup_requests(),
+        )
+        assert TPUModelRunner._warmup_one_spec_request(runner, 1, idx=0)
+        return captured
+
+    async_one = _run_one(True)
+    sync_one = _run_one(False)
+    assert len(async_one) == len(sync_one) == 9
+    assert async_one[0] == [1]
+    assert async_one[1:] == [[1 + 7 + t] for t in range(1, len(async_one))]
+    assert sync_one == [[1 + t] for t in range(len(sync_one))]
+
+    # Batch warmup with mixed=True also offsets both decode and mixed steps.
+    batch_captured: list[list[int]] = []
+    batch_runner = SimpleNamespace(
+        max_model_len=256,
+        max_num_tokens=256,
+        max_num_reqs=tpu_runner.MIN_NUM_SEQS,
+        scheduler_config=SimpleNamespace(max_num_seqs=4, async_scheduling=True),
+        speculative_config=SimpleNamespace(num_speculative_tokens=7),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        execute_model=lambda so: (
+            batch_captured.append(list(so.scheduled_cached_reqs.num_computed_tokens))
+            if so.scheduled_cached_reqs.req_ids
+            else None
+        ),
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: True,
+        requests=_warmup_requests(),
+    )
+    TPUModelRunner._warmup_spec_batch(batch_runner, 2, 1, short=True, mixed=True)
+    assert batch_captured[0] == [1, 1]
+    assert batch_captured[1:] == [[1 + 7 + t, 1 + 7 + t] for t in range(1, 5)]
+
+
+def test_spec_batch_warmup_async_tight_max_model_len_bounds_mixed_steps():
+    """When tight max_model_len yields n_decode == 0 under async scheduling,
+    mixed steps whose nct + (1 + K) exceeds max_model_len must be skipped,
+    and decoder block_ids must cover max(mixed_ncts) + (1 + K)."""
+    spec = FullAttentionSpec(
+        block_size=8, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    captured: list[list[int]] = []
+    decoder_block_ids: list[tuple[list[int], ...]] = []
+
+    def execute_model(so):
+        if not so.scheduled_cached_reqs.req_ids:
+            decoder_block_ids.extend(r.block_ids for r in so.scheduled_new_reqs)
+        else:
+            captured.append(list(so.scheduled_cached_reqs.num_computed_tokens))
+
+    runner = SimpleNamespace(
+        max_model_len=16,
+        max_num_tokens=32,
+        max_num_reqs=tpu_runner.MIN_NUM_SEQS,
+        scheduler_config=SimpleNamespace(max_num_seqs=4, async_scheduling=True),
+        speculative_config=SimpleNamespace(num_speculative_tokens=7),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        execute_model=execute_model,
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: True,
+        requests=_warmup_requests(),
+    )
+    TPUModelRunner._warmup_spec_batch(runner, 1, 1, short=True, mixed=True)
+    # Only the first mixed step (nct=1 -> 9 <= 16) fits; nct=9 -> 17 > 16 is skipped.
+    assert captured == [[1]]
+    for step_ncts in captured:
+        assert all(nct + 8 <= 16 for nct in step_ncts)
+    # max_pos = 1 + (1 + 7) = 9 requires 2 blocks at block_size=8 (old formula: 1).
+    assert len(decoder_block_ids) == 1
+    assert len(decoder_block_ids[0][0]) == 2
 
 
 def test_mtp_prefill_warmup_retries_each_bucket_without_a_pipeline():
@@ -1113,7 +1272,7 @@ def _spec_warmup_runner(num_blocks, *, max_model_len, block_sizes, k):
         max_model_len=max_model_len,
         max_num_tokens=256,
         max_num_reqs=tpu_runner.MIN_NUM_SEQS,
-        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, async_scheduling=False),
         speculative_config=SimpleNamespace(num_speculative_tokens=k),
         kv_cache_config=SimpleNamespace(
             num_blocks=num_blocks,

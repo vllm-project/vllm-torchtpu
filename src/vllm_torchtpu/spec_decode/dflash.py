@@ -1310,6 +1310,8 @@ class DFlashProposer:
         )
         input_ids.scatter_(0, scatter_indices, base_tokens)
 
+        # Keep draft positions non-negative and seq_lens >= block_size.
+        base_pos = torch.clamp(base_pos, min=0)
         offsets = torch.arange(
             0, block_size, dtype=torch.int32, device=device
         ).unsqueeze(0)

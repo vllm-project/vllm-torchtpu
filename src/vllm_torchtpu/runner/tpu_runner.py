@@ -543,6 +543,39 @@ def _spec_warmup_block_ids(group_nblks: list[int], first: int) -> tuple[list[int
     return tuple(ids)
 
 
+def _spec_warmup_decode_ncts(
+    prefill_len: int,
+    n_decode: int,
+    num_spec_tokens: int,
+    *,
+    async_scheduling: bool,
+) -> list[int]:
+    """Compute synthetic ``num_computed_tokens`` for spec-decode warmup steps.
+
+    Under async scheduling, ``execute_model`` subtracts the previous step's
+    rejected-token count (up to ``num_spec_tokens``) on-device from
+    ``seq_lens`` and ``positions``, assuming the host scheduler advanced
+    ``num_computed_tokens`` optimistically by ``1 + num_spec_tokens``. Advancing
+    by only ``+1`` drives ``positions < 0`` and ``seq_lens < q_len`` on small
+    ``prefill_len`` (e.g. ``P=1``), which masks all causal draft keys and can
+    skip Pallas RPA v3 semaphore waits (unwaited DMA semaphore hang).
+
+    Offsetting steps ``t >= 1`` by ``+num_spec_tokens`` preserves both
+    invariants for every rejection sequence ``r_t in [0, num_spec_tokens]``:
+      1. ``effective_nct = nct_t - r_{t-1} >= prefill_len + t >= 2``
+         (``positions >= 1`` and ``seq_lens >= q_len + 2``).
+      2. ``effective_nct <= valid_kv_len`` (no uninitialized KV gaps).
+    """
+    if n_decode <= 0:
+        return []
+    if not async_scheduling:
+        return [prefill_len + t for t in range(n_decode)]
+    return [
+        prefill_len if t == 0 else prefill_len + num_spec_tokens + t
+        for t in range(n_decode)
+    ]
+
+
 @contextmanager
 def _suspend_kv_transfer_group() -> Iterator[None]:
     """Hide the process-global connector during worker-local warmup."""
@@ -9634,9 +9667,23 @@ class TPUModelRunner(GPUModelRunner):
         K = self.speculative_config.num_speculative_tokens
         # The most requests one step may hold (see _spec_warmup_bucket_grid).
         max_seqs = int(self.scheduler_config.max_num_seqs)
+        async_sched = bool(self.scheduler_config.async_scheduling)
         room = self.max_model_len - P
         n_decode = min(3 if short else max(5, K + 2), max(0, room // (1 + K) - 1))
-        max_pos = min(self.max_model_len, P + n_decode * (1 + K))
+        run_mixed = (
+            mixed and max_seqs >= R + 1 and int(self.max_num_tokens) - R * (1 + K) >= P
+        )
+        all_ncts = _spec_warmup_decode_ncts(
+            P, n_decode + (2 if run_mixed else 0), K, async_scheduling=async_sched
+        )
+        decode_ncts = all_ncts[:n_decode]
+        mixed_ncts = [
+            nct for nct in all_ncts[n_decode:] if nct + (1 + K) <= self.max_model_len
+        ]
+        max_pos = min(
+            self.max_model_len,
+            max(P + n_decode * (1 + K), max([P] + decode_ncts + mixed_ncts) + (1 + K)),
+        )
         # Per-group block counts in the group's own block-table units (see
         # _warmup_one_spec_request); a request's groups take back-to-back
         # ranges (_spec_warmup_block_ids), so ids stay disjoint across groups
@@ -9692,13 +9739,12 @@ class TPUModelRunner(GPUModelRunner):
                 self.sample_tokens(None)
                 self.take_draft_token_ids()
             # ---- decode all R together: real nr=R propose + verify + sample ---
-            nct = [P] * R
-            for t in range(n_decode):
+            for nct_val in decode_ncts:
                 creq = CachedRequestData(
                     req_ids=list(rids),
                     new_token_ids=[],
                     new_block_ids=[None] * R,
-                    num_computed_tokens=list(nct),
+                    num_computed_tokens=[nct_val] * R,
                     num_output_tokens=_spec_warmup_num_output_tokens(
                         self.requests, rids
                     ),
@@ -9711,12 +9757,7 @@ class TPUModelRunner(GPUModelRunner):
                 assert self.execute_model(so) is None
                 self.sample_tokens(None)
                 self.take_draft_token_ids()
-                nct = [x + 1 for x in nct]
-            if (
-                mixed
-                and max_seqs >= R + 1
-                and int(self.max_num_tokens) - R * (1 + K) >= P
-            ):
+            if run_mixed:
                 # Mixed verify+prefill steps at the full step budget: R verify
                 # windows plus one prefill chunk filling the budget, then two
                 # prefill requests sharing the step while the first finishes.
@@ -9736,6 +9777,8 @@ class TPUModelRunner(GPUModelRunner):
                 prev_ids: list[str] = []
                 base_lo = 1 + R * nblk
                 for vi, plist in enumerate(variants):
+                    if vi >= len(mixed_ncts):
+                        break
                     if top <= base_lo + (vi + 1) * len(plist) * mix_nblk + 1:
                         break
                     extras = []
@@ -9759,7 +9802,7 @@ class TPUModelRunner(GPUModelRunner):
                         req_ids=list(rids),
                         new_token_ids=[],
                         new_block_ids=[None] * R,
-                        num_computed_tokens=list(nct),
+                        num_computed_tokens=[mixed_ncts[vi]] * R,
                         num_output_tokens=_spec_warmup_num_output_tokens(
                             self.requests, rids
                         ),
@@ -9778,7 +9821,6 @@ class TPUModelRunner(GPUModelRunner):
                     assert self.execute_model(so) is None
                     self.sample_tokens(None)
                     self.take_draft_token_ids()
-                    nct = [x + 1 for x in nct]
                     prev_ids = [e.req_id for e in extras]
         except Exception as exc:
             if model_hooks(self).warmup_failure_is_fatal(self, exc):
@@ -9811,9 +9853,12 @@ class TPUModelRunner(GPUModelRunner):
         K = self.speculative_config.num_speculative_tokens
         # The contexts (num_computed_tokens) to run decode steps at: a short walk
         # near the prefill.
+        async_sched = bool(self.scheduler_config.async_scheduling)
         room = self.max_model_len - P
         n_dec = min(max(5, K + 2), max(0, room // (1 + K) - 1))
-        decode_ncts = [P + t for t in range(n_dec)]
+        decode_ncts = _spec_warmup_decode_ncts(
+            P, n_dec, K, async_scheduling=async_sched
+        )
         # Reuse low physical block ids, as in _warmup_spec_batch and vLLM's
         # LIFO reuse of freed blocks, rather than exercising the SC2-sensitive end
         # of the pool. Warmup runs before serving and tears down each request;

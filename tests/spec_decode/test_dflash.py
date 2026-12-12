@@ -1146,6 +1146,30 @@ def test_dp_lockstep_sharded_off_without_lockstep():
     assert proposer._dp_lockstep_sharded() is False
 
 
+def test_layout_draft_block_clamps_negative_base_pos():
+    """Negative base_pos must clamp to 0 so draft positions stay non-negative
+    and seq_lens >= block_size under causal RPA v3."""
+    proposer = _make_proposer()
+    proposer._max_model_len = 8192
+    base_tokens = torch.tensor([11, 22], dtype=torch.int32)
+    base_pos = torch.tensor([[-5], [10]], dtype=torch.int32)
+
+    input_ids, positions, seq_lens = proposer._layout_draft_block(
+        base_tokens=base_tokens,
+        base_pos=base_pos,
+        block_size=8,
+        padded_len=16,
+        mask_token_id=99,
+    )
+
+    assert input_ids[0].item() == 11
+    assert input_ids[8].item() == 22
+    assert positions.min().item() >= 0
+    assert positions[:8].tolist() == list(range(0, 8))
+    assert positions[8:16].tolist() == list(range(10, 18))
+    assert seq_lens.tolist() == [8, 18]
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("builder", ["next_tokens", "seed"])
 def test_compiled_input_builders_compile_no_program_per_request_count(device, builder):
