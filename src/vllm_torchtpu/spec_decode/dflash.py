@@ -27,6 +27,7 @@ from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
@@ -294,10 +295,14 @@ class DFlashProposer:
         """Receives the second output of a chunk's
         `_dflash_forward_and_sample`; `chunk_index` 0 starts a `propose`."""
 
+    def _target_aux_layer_ids(self) -> list[int]:
+        """Target layers whose aux hidden states the draft conditions on."""
+        return [idx + 1 for idx in self._target_layer_ids]
+
     def load_model(self, target_model) -> None:
         """Load the draft model, share embeddings, and tag target layers."""
         # Tag the target model to extract aux hidden states
-        target_layers = [idx + 1 for idx in self._target_layer_ids]
+        target_layers = self._target_aux_layer_ids()
         if hasattr(target_model, "set_aux_hidden_state_layers"):
             target_model.set_aux_hidden_state_layers(tuple(target_layers))
         elif hasattr(target_model, "model") and hasattr(
@@ -380,6 +385,16 @@ class DFlashProposer:
             disable_ep_weight_filter_for_replicated_draft(draft_vllm_config)
         draft_model_config = copy.copy(self.speculative_config.draft_model_config)
         draft_model_config.runner_type = "draft"
+        if model_features.current().draft_own_model_config:
+            # The draft model is built under its own model config, and its
+            # compiled sizes are the draft-forward buckets.
+            draft_vllm_config.model_config = draft_model_config
+            draft_vllm_config.compilation_config = copy.copy(
+                self.vllm_config.compilation_config
+            )
+            draft_vllm_config.compilation_config.compile_sizes = (
+                self._draft_token_paddings()
+            )
         with (
             set_model_tag("dflash_head"),
             set_vllm_model_wrapper_context(mesh=self.runner.mesh),
@@ -411,6 +426,17 @@ class DFlashProposer:
         scheduled fewer than block_size tokens still drafts a full block,
         and a step's draft can outgrow the largest target bucket.
         """
+        if model_features.current().draft_request_row_buckets:
+            # Query blocks follow the request buckets, independently of the
+            # target's token rows.
+            max_reqs = self._max_chunk_reqs()
+            return sorted(
+                {
+                    min(n, max_reqs) * self.block_size
+                    for n in self.runner.num_reqs_paddings
+                }
+                | {max_reqs * self.block_size}
+            )
         paddings = list(self.runner.num_tokens_paddings)
         max_draft_tokens = self._max_chunk_reqs() * self.block_size
         while paddings[-1] < max_draft_tokens:
@@ -1062,7 +1088,10 @@ class DFlashProposer:
         if self._draft_has_moe_cache is None:
             if self.draft_model is None:
                 return False
-            self._draft_has_moe_cache = _draft_has_moe_layers(self.draft_model)
+            self._draft_has_moe_cache = bool(
+                getattr(self.draft_model, "requires_dp_collective_pairing", False)
+                or _draft_has_moe_layers(self.draft_model)
+            )
         return self._draft_has_moe_cache
 
     @torch.no_grad()

@@ -39,6 +39,7 @@ from typing import NamedTuple
 import torch
 from vllm.config import VllmConfig
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
@@ -64,6 +65,8 @@ class DSparkProposer(DFlashProposer):
         hf_dict = hf_config.to_dict() if hasattr(hf_config, "to_dict") else {}
 
         super().__init__(runner, vllm_config)
+        # The draft model's own TPU sampler, if it supplies one (load_model).
+        self._decode_samples = None
 
         # Same key/default as upstream DSparkSpeculator: dense checkpoints
         # omit it (-> True); the speculators converter writes it explicitly.
@@ -118,6 +121,19 @@ class DSparkProposer(DFlashProposer):
         # DFlash 1 + K layout.
         return K if self.sample_from_anchor else K + 1
 
+    def _target_aux_layer_ids(self) -> list[int]:
+        if model_features.current().dspark_aux_from_layer_inputs:
+            hf_config = self.speculative_config.draft_model_config.hf_config
+            hf_dict = hf_config.to_dict()
+            if hf_dict.get("model_type") == "deepseek_v41":
+                aux_ids = hf_dict.get("eagle_aux_hidden_state_layer_ids")
+                if aux_ids:
+                    return list(aux_ids)
+                # The draft conditions on layer inputs, which the target
+                # captures at the same index, rather than layer outputs.
+                return list(self._target_layer_ids)
+        return super()._target_aux_layer_ids()
+
     def load_model(self, target_model) -> None:
         super().load_model(target_model)
         for attr in (
@@ -133,6 +149,15 @@ class DSparkProposer(DFlashProposer):
                     f"DSpark draft model lacks {attr}(); expected a "
                     "Qwen3DSpark/Gemma4DSpark-family model."
                 )
+        # Optional model capability, initialized after target weight sharing;
+        # None keeps the standard DSpark sampling below.
+        prepare = getattr(self.draft_model, "prepare_tpu_draft_sampler", None)
+        if prepare is not None:
+            self._decode_samples = prepare(
+                tp_size=self.runner.mesh.size,
+                block_size=self.block_size,
+                sample_from_anchor=self.sample_from_anchor,
+            )
         if self.speculative_config.enable_adaptive_verification:
             assert self.draft_model is not None
             # Every DSpark backbone declares confidence_head, None when the
@@ -196,6 +221,11 @@ class DSparkProposer(DFlashProposer):
 
         padded_num_reqs = hidden.shape[0] // block_size
         valid_hidden = hidden[: padded_num_reqs * block_size]
+
+        if self._decode_samples is not None:
+            tokens = self._decode_samples(valid_hidden, input_ids, block_size)
+            if tokens is not None:
+                return tokens, hidden
 
         # Draft-vocab logits for every slot; the Markov bias is added in
         # draft space and ids are remapped to target vocab after argmax.

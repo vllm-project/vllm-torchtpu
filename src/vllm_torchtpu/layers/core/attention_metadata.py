@@ -32,7 +32,9 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.layers.core.block_table_delta import BlockTableDeltaStager
 from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
@@ -595,6 +597,37 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
                 )
         return block_table_obj, target_num_blocks
 
+    def _active_block_table_columns(
+        self, ctx: AttentionMetadataBuilderContext, target_num_blocks: int
+    ) -> int:
+        """Columns of this walk's rows that the CPU staging copies.
+
+        The power-of-2 bucket covering the active requests' largest block
+        index; the device tensor keeps its static `target_num_blocks` width.
+        Every column with incremental block-table uploads off.
+        """
+        if not model_features.current().incremental_block_table_upload:
+            return target_num_blocks
+        seq_lens_cpu = (
+            ctx.host_schedule.seq_lens if ctx.host_schedule is not None else None
+        )
+        if (
+            seq_lens_cpu is None
+            and ctx.seq_lens is not None
+            and ctx.seq_lens.device.type == "cpu"
+        ):
+            seq_lens_cpu = ctx.seq_lens
+        if seq_lens_cpu is None or ctx.num_reqs <= 0 or target_num_blocks <= 16:
+            return target_num_blocks
+        max_seq_len = int(max(seq_lens_cpu[: ctx.num_reqs]))
+        if max_seq_len <= 0:
+            return min(16, target_num_blocks)
+        needed_blocks = cdiv(max_seq_len, self.target_block_size)
+        if self.is_mamba_group and ctx.mamba_ckpt_window > 1:
+            needed_blocks += ctx.mamba_ckpt_window - 1
+        bucket_cols = 1 << max(4, (needed_blocks - 1).bit_length())
+        return min(target_num_blocks, bucket_cols)
+
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         runner = self.runner
         ctx = runner._attn_metadata_builder_ctx
@@ -632,9 +665,10 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             # TODO: Evaluate if we want to derive split/replicated block
             # tables for pcpmanager from md.blocktable
             if runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata:
+                active_cols = self._active_block_table_columns(ctx, target_num_blocks)
                 source_block_tables = block_table_obj.get_cpu_tensor()
-                block_tables[: ctx.num_reqs, :target_num_blocks] = source_block_tables[
-                    ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
+                block_tables[: ctx.num_reqs, :active_cols] = source_block_tables[
+                    ctx.start_index : ctx.start_index + ctx.num_reqs, :active_cols
                 ]
             # Flatten on CPU before H2D to avoid device-side
             # as_strided/reshape materialization on every decode step.
@@ -796,30 +830,6 @@ def stage_block_table_uploads(
     if not entries:
         return
 
-    total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
-    # Per-walk buffer: TorchTPU reads the CPU source until the async H2D
-    # drains, so a later chunk or draft walk must not refill a shared scratch
-    # (see `stage_h2d_upload`).
-    flat = zeros_h2d_source(runner, total)
-
-    # Head-tail PCP layers read block tables inside pcp_metadata.
-    if ctx.position_ids_override is None and (
-        runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata
-    ):
-        offset = 0
-        for _, block_table_obj, target_num_blocks in entries:
-            rows = flat[offset : offset + num_reqs_padded * target_num_blocks].view(
-                num_reqs_padded, target_num_blocks
-            )
-            source = block_table_obj.get_cpu_tensor()
-            rows[: ctx.num_reqs] = source[
-                ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
-            ]
-            offset += num_reqs_padded * target_num_blocks
-    # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
-
-    staged_dev = stage_h2d_upload(runner, flat)
-
     # One compiled program splits the staged tensor into per-group tables
     # and derives every unified-pool mamba group's state/checkpoint indices
     # (replaces one micro-program per group per step).
@@ -847,6 +857,10 @@ def stage_block_table_uploads(
                     )
                 )
                 mamba_entry_indices.append(i)
+
+    staged_dev = _stage_packed_tables(
+        runner, ctx, entries, entry_builders, num_reqs_padded, bool(mamba_geom)
+    )
 
     if len(entries) == 1 and not mamba_geom:
         # Exactly one group with no mamba derivation: the flat upload is
@@ -899,3 +913,95 @@ def stage_block_table_uploads(
                 ckpts[j],
                 prefill_ckpt,
             )
+
+
+def _get_stager(runner: Any) -> BlockTableDeltaStager:
+    stager = getattr(runner, "_block_table_delta_stager", None)
+    if not isinstance(stager, BlockTableDeltaStager):
+        stager = BlockTableDeltaStager()
+        runner._block_table_delta_stager = stager
+    return stager
+
+
+def _stage_packed_tables(
+    runner: Any,
+    ctx: AttentionMetadataBuilderContext,
+    entries: list[tuple[int, Any, int]],
+    entry_builders: list[Any],
+    num_reqs_padded: int,
+    has_mamba_products: bool,
+) -> torch.Tensor:
+    """The device copy of every entry's rows, packed in walk order.
+
+    With the shared feature `incremental_block_table_upload`, walks that run
+    the products program (whose outputs are fresh buffers, so the kept copy is
+    never handed to a consumer that could donate it) keep the packed buffer on
+    device and upload only changed entries (`block_table_delta.py`).
+    """
+    total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
+    is_dummy = ctx.position_ids_override is not None
+    fill = not is_dummy and (
+        runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata
+    )
+    stager = None
+    key = None
+    active_cols: list[int] = []
+    if (
+        (len(entries) > 1 or has_mamba_products)
+        and model_features.current().incremental_block_table_upload
+        and (is_dummy or fill)
+    ):
+        stager = _get_stager(runner)
+        if not is_dummy:
+            key = stager.layout_key(entries, num_reqs_padded, ctx.start_index)
+            active_cols = [
+                builder._active_block_table_columns(ctx, tnb)
+                for builder, (_, _, tnb) in zip(entry_builders, entries, strict=True)
+            ]
+            staged = stager.try_stage(
+                key,
+                entries,
+                active_cols,
+                ctx.start_index,
+                ctx.num_reqs,
+                num_reqs_padded,
+            )
+            if staged is not None:
+                return staged
+
+    # Per-walk buffer: TorchTPU reads the CPU source until the async H2D
+    # drains, so a later chunk or draft walk must not refill a shared scratch
+    # (see `stage_h2d_upload`).
+    flat = zeros_h2d_source(runner, total)
+    # Head-tail PCP layers read block tables inside pcp_metadata.
+    if fill:
+        offset = 0
+        for builder, (_, block_table_obj, target_num_blocks) in zip(
+            entry_builders, entries, strict=True
+        ):
+            cols = builder._active_block_table_columns(ctx, target_num_blocks)
+            rows = flat[offset : offset + num_reqs_padded * target_num_blocks].view(
+                num_reqs_padded, target_num_blocks
+            )
+            source = block_table_obj.get_cpu_tensor()
+            rows[: ctx.num_reqs, :cols] = source[
+                ctx.start_index : ctx.start_index + ctx.num_reqs, :cols
+            ]
+            offset += num_reqs_padded * target_num_blocks
+    # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
+
+    staged_dev = stage_h2d_upload(runner, flat)
+    if stager is not None and is_dummy:
+        stager.warm(staged_dev)
+    elif stager is not None and key is not None:
+        stager.record_full(
+            key,
+            entries,
+            active_cols,
+            ctx.start_index,
+            ctx.num_reqs,
+            num_reqs_padded,
+            flat,
+            staged_dev,
+        )
+    return staged_dev

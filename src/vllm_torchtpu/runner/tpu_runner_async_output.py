@@ -24,7 +24,9 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.layers.core import table_lookup
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
@@ -243,8 +245,22 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
         return output
 
     def _get_sampled_output(self) -> ModelRunnerOutput:
+        num_reqs = len(self._model_runner_output.req_ids)
+        # Every request discarded its token (shared feature
+        # skip_empty_output_copies): one empty list per request, without
+        # waiting on a copy.
+        all_discarded = (
+            model_features.current().skip_empty_output_copies
+            and num_reqs > 0
+            and len(self.discard_sampled_tokens_req_indices) == num_reqs
+        )
         if self.copy_state is None:
-            self._model_runner_output.sampled_token_ids = []
+            self._model_runner_output.sampled_token_ids = (
+                [[] for _ in range(num_reqs)] if all_discarded else []
+            )
+            return self._model_runner_output
+        if all_discarded and not self.copy_state.logprobs:
+            self._model_runner_output.sampled_token_ids = [[] for _ in range(num_reqs)]
             return self._model_runner_output
 
         self.copy_state.wait()
@@ -340,14 +356,14 @@ def subtract_num_rejected_tokens(
     zero = num_rejected.new_zeros(())
     seq_subtract = torch.where(
         seq_lens_subtract_indices >= 0,
-        num_rejected[seq_lens_subtract_indices.clamp(min=0)],
+        table_lookup.take(num_rejected, seq_lens_subtract_indices.clamp(min=0)),
         zero,
     )
     seq_lens = seq_lens - seq_subtract
 
     pos_subtract = torch.where(
         positions_subtract_indices >= 0,
-        num_rejected[positions_subtract_indices.clamp(min=0)],
+        table_lookup.take(num_rejected, positions_subtract_indices.clamp(min=0)),
         zero,
     )
     if positions.ndim == 2:  # mrope (out of text-MVP scope; kept for parity)
@@ -472,3 +488,42 @@ def compute_num_rejected(
     num_reqs = num_draft.shape[0]
     num_valid = (next_tokens[:num_reqs] != INVALID_TOKEN_ID).sum(dim=1)
     return (num_draft - num_valid + 1).clamp(min=0).to(torch.int32)
+
+
+def _spec_chunk_next_inputs(
+    next_tokens: torch.Tensor,
+    drafts: torch.Tensor,
+    num_draft: torch.Tensor,
+    rows: int,
+    num_reqs: int | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm_torchtpu.spec_decode.utils import fit_rows
+
+    src = assemble_spec_next_tokens(next_tokens, fit_rows(drafts, rows), num_reqs)
+    num_rejected = compute_num_rejected(next_tokens, fit_rows(num_draft, rows))
+    return src, num_rejected
+
+
+_spec_chunk_next_inputs_tpu = tpu_compile(_spec_chunk_next_inputs)
+
+
+def spec_chunk_next_inputs(
+    next_tokens: torch.Tensor,
+    drafts: torch.Tensor,
+    num_draft: torch.Tensor,
+    rows: int,
+    num_reqs: int | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One chunk's substitution source and rejected counts, as one program on
+    TPU (shared feature fused_spec_next_inputs).
+
+    Equals ``assemble_spec_next_tokens(next_tokens, fit_rows(drafts, rows),
+    num_reqs)`` and ``compute_num_rejected(next_tokens, fit_rows(num_draft,
+    rows))``.
+    """
+    fn = (
+        _spec_chunk_next_inputs_tpu
+        if next_tokens.device.type == "tpu"
+        else _spec_chunk_next_inputs
+    )
+    return fn(next_tokens, drafts, num_draft, rows, num_reqs)
