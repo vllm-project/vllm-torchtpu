@@ -212,10 +212,10 @@ def fused_project_uv(
 # heads x 512 x 256 on tpu7x with 256 instead of 128.
 UV_QUANT_TOKEN_BLOCK = 128
 UV_QUANT_TOKEN_BLOCK_LARGE = 256
-# The [T, H, C] input comes in by hand as [block, UV_QUANT_HEAD_GROUP, C] slices
-# (whole bf16 sublane tiles) through UV_QUANT_SLOTS buffers, two slices ahead:
-# an auto-pipelined [256, 64, 512] block, double-buffered, does not fit VMEM
-# beside W_UV. Two buffers leave the next slice's DMA exposed.
+# The [T, H, C] input comes in by hand, UV_QUANT_HEAD_GROUP heads of a token
+# block at a time, through UV_QUANT_SLOTS buffers, two slices ahead: an
+# auto-pipelined [256, 64, 512] block, double-buffered, does not fit VMEM beside
+# W_UV. Two buffers leave the next slice's DMA exposed.
 UV_QUANT_HEAD_GROUP = 16
 UV_QUANT_SLOTS = 3
 
@@ -241,15 +241,16 @@ def _uv_quant_vmem_bytes(
     v_head_dim: int,
     itemsize: int,
 ) -> int:
-    """The input slice ring and one slice's head-major copy, single-buffered
-    W_UV, the bf16 row scratch and the double-buffered fp8 rows and (lane-padded
-    f32) scales."""
+    """The input slice ring, single-buffered W_UV, two blocks of bf16 rows and
+    the double-buffered fp8 rows and (lane-padded f32) scales, plus the carried
+    scales."""
     width = heads * v_head_dim
     return (
-        (UV_QUANT_SLOTS + 1) * block_t * group * latent_dim * itemsize
+        UV_QUANT_SLOTS * block_t * group * latent_dim * itemsize
         + heads * latent_dim * v_head_dim * itemsize
-        + block_t * width * itemsize
+        + 2 * block_t * width * itemsize
         + 2 * block_t * (width + LANE_ALIGN * 4)
+        + block_t * LANE_ALIGN * 4
     )
 
 
@@ -269,71 +270,125 @@ def can_use_fused_project_uv_quant(
 
 
 def _uv_quant_kernel(
-    p_hbm, w_ref, q_ref, s_ref, p_buf, sems, y_ref, *, block_t, group, q_max
+    p_hbm,
+    w_ref,
+    q_ref,
+    s_ref,
+    p_buf,
+    sems,
+    y_even,
+    y_odd,
+    scale_buf,
+    *,
+    blocks,
+    block_t,
+    group,
+    q_max,
 ):
+    """Grid step t projects token block t (t < blocks) into its bf16 rows and
+    quantizes block t - 1's rows (t > 0), one head of each at a time, so the
+    quant's vector work fills the MXU's gaps."""
     heads, _, v_head_dim = w_ref.shape
     groups = heads // group
-    slices = pl.num_programs(0) * groups
+    pairs = group // 2
+    slices = blocks * groups
     step = pl.program_id(0)
+    # [T, H / 2, C] words: heads 2k and 2k + 1 of a token share a 32-bit word.
+    p_words = p_hbm.bitcast(jnp.uint32)
 
     def fetch(s):
-        """Slice ``s``: heads ``s % groups`` of token block ``s // groups``."""
+        """Slice ``s``: head pairs of group ``s % groups`` of token block
+        ``s // groups``, each pair into its own [block_t, C] buffer."""
         rows = pl.ds((s // groups) * block_t, block_t)
-        cols = pl.ds((s % groups) * group, group)
         slot = s % UV_QUANT_SLOTS
-        return pltpu.make_async_copy(
-            p_hbm.at[rows, cols], p_buf.at[slot], sems.at[slot]
-        )
+        return [
+            pltpu.make_async_copy(
+                p_words.at[rows, (s % groups) * pairs + k],
+                p_buf.at[slot, k],
+                sems.at[slot],
+            )
+            for k in range(pairs)
+        ]
+
+    def body(y_new, y_old):
+        """Rows of block ``step`` into ``y_new`` (when given) and the quant of
+        block ``step - 1``'s rows in ``y_old`` (when given)."""
+        if y_old is not None:
+            scale_old = scale_buf[...]
+            s_ref[...] = scale_old
+        peak = None
+        for g in range(groups):
+            if y_new is not None:
+                s = step * groups + g
+                for c in fetch(s):
+                    c.wait()
+
+                @pl.when(s + UV_QUANT_SLOTS - 1 < slices)
+                def _():
+                    for c in fetch(s + UV_QUANT_SLOTS - 1):
+                        c.start()
+
+            for i in range(group):
+                h = g * group + i
+                cols = slice(h * v_head_dim, (h + 1) * v_head_dim)
+                if y_new is not None:
+                    if i % 2 == 0:
+                        pair = p_buf[s % UV_QUANT_SLOTS, i // 2]
+                        half = pair.astype(jnp.uint16)
+                    else:
+                        half = (pair >> jnp.uint32(16)).astype(jnp.uint16)
+                    x = jax.lax.bitcast_convert_type(half, p_hbm.dtype)
+                    y = jnp.dot(x, w_ref[h], preferred_element_type=jnp.float32)
+                    y = y.astype(y_new.dtype)
+                    y_new[:, cols] = y
+                    # max is exact in bf16: the amax of the bf16 rows.
+                    peak = jnp.abs(y) if peak is None else jnp.maximum(peak, jnp.abs(y))
+                if y_old is not None:
+                    yf = y_old[:, cols].astype(jnp.float32)
+                    q_ref[:, cols] = jnp.clip(yf / scale_old, -q_max, q_max).astype(
+                        q_ref.dtype
+                    )
+        if y_new is not None:
+            amax = jnp.max(peak.astype(jnp.float32), axis=-1, keepdims=True)
+            scale = amax / jnp.float32(q_max)
+            scale_buf[...] = jnp.where(scale == 0, jnp.float32(1.0), scale)
 
     @pl.when(step == 0)
     def _():
-        for s in range(UV_QUANT_SLOTS - 1):
+        for s in range(min(UV_QUANT_SLOTS - 1, slices)):
+            for c in fetch(s):
+                c.start()
+        body(y_even, None)
 
-            @pl.when(s < slices)
-            def _():
-                fetch(s).start()
+    for parity, (y_new, y_old) in enumerate(((y_even, y_odd), (y_odd, y_even))):
 
-    peak = None
-    for g in range(groups):
-        s = step * groups + g
-        fetch(s).wait()
-
-        @pl.when(s + UV_QUANT_SLOTS - 1 < slices)
+        @pl.when((step > 0) & (step < blocks) & (step % 2 == parity))
         def _():
-            fetch(s + UV_QUANT_SLOTS - 1).start()
+            body(y_new, y_old)
 
-        # Head-major in VMEM: the MXU takes one head's [block_t, C] rows at a time.
-        p_htc = pltpu.einshape("thc->htc", p_buf[s % UV_QUANT_SLOTS])
-        for i in range(group):
-            h = g * group + i
-            y = jnp.dot(p_htc[i], w_ref[h], preferred_element_type=jnp.float32)
-            y = y.astype(y_ref.dtype)
-            y_ref[:, h * v_head_dim : (h + 1) * v_head_dim] = y
-            y_abs = jnp.abs(y.astype(jnp.float32))
-            peak = y_abs if peak is None else jnp.maximum(peak, y_abs)
-    assert peak is not None
-    amax = jnp.max(peak, axis=-1, keepdims=True)
-    scale = amax / jnp.float32(q_max)
-    scale = jnp.where(scale == 0, jnp.float32(1.0), scale)
-    s_ref[...] = scale
-    for h in range(heads):
-        cols = slice(h * v_head_dim, (h + 1) * v_head_dim)
-        yf = y_ref[:, cols].astype(jnp.float32)
-        q_ref[:, cols] = jnp.clip(yf / scale, -q_max, q_max).astype(q_ref.dtype)
+    @pl.when(step == blocks)
+    def _():
+        body(None, y_odd if blocks % 2 == 0 else y_even)
 
 
 def fused_project_uv_quant(
     partial: jax.Array,
     w_uv: jax.Array,
     q_dtype: jnp.dtype,
-    *,
-    interpret: bool | pltpu.InterpretParams = False,
 ) -> tuple[jax.Array, jax.Array]:
     """``quantize_tensor(bmm(partial, w_uv) as [T, H * V], q_dtype)`` in one pass,
-    bit for bit: ``partial [T, H, C]`` (the attention output, read in its own
-    layout) by ``w_uv [H, C, V]`` into bf16 token-major rows, then their per-row
-    quant (amax over the bf16 row, ``scale = amax / q_max`` with 0 -> 1). The
-    bf16 rows never leave VMEM.
+    bit for bit: ``partial [T, H, C]`` (the bf16 attention output, read in its
+    own layout) by ``w_uv [H, C, V]`` into bf16 token-major rows, then their
+    per-row quant (amax over the bf16 row, ``scale = amax / q_max`` with 0 -> 1).
+    The bf16 rows never leave VMEM.
+
+    The head-major operand of each head's matmul comes from the DMA: heads 2k
+    and 2k + 1 of a token share a 32-bit word of ``partial``'s tiled layout, so
+    each pair's ``[block, C]`` words copy into their own buffer and split into
+    the two heads' rows with a shift and a narrowing, with no in-VMEM head
+    transpose. Each block's quant runs one grid step later, beside the next
+    block's matmuls. Pallas interpret mode cannot DMA from the bitcast ref, so
+    there is no interpret path.
 
     Returns ``x_q [T, H * V]`` in ``q_dtype`` and ``x_scale [T, 1]`` f32.
     """
@@ -345,6 +400,11 @@ def fused_project_uv_quant(
         raise ValueError(
             f"Unsupported fused_project_uv_quant shape: partial={partial.shape}, "
             f"w_uv={w_uv.shape}"
+        )
+    if partial.dtype.itemsize != 2:
+        raise ValueError(
+            f"fused_project_uv_quant reads head pairs as 32-bit words: partial "
+            f"must be 16-bit, got {partial.dtype}"
         )
     width = heads * v_head_dim
     q_max = float(jnp.finfo(q_dtype).max)
@@ -365,29 +425,37 @@ def fused_project_uv_quant(
             f"need {need} bytes of VMEM at {block_t} tokens, over {vmem}"
         )
     return pl.pallas_call(
-        functools.partial(_uv_quant_kernel, block_t=block_t, group=group, q_max=q_max),
-        grid=(tokens // block_t,),
+        functools.partial(
+            _uv_quant_kernel,
+            blocks=tokens // block_t,
+            block_t=block_t,
+            group=group,
+            q_max=q_max,
+        ),
+        # One step past the last block: step t quantizes block t - 1.
+        grid=(tokens // block_t + 1,),
         in_specs=[
             pl.BlockSpec(memory_space=pl.ANY),
             pl.BlockSpec(w_uv.shape, lambda t: (0, 0, 0), pipeline_mode=pl.Buffered(1)),
         ],
         out_specs=[
-            pl.BlockSpec((block_t, width), lambda t: (t, 0)),
-            pl.BlockSpec((block_t, 1), lambda t: (t, 0)),
+            pl.BlockSpec((block_t, width), lambda t: (jnp.maximum(t - 1, 0), 0)),
+            pl.BlockSpec((block_t, 1), lambda t: (jnp.maximum(t - 1, 0), 0)),
         ],
         out_shape=[
             jax.ShapeDtypeStruct((tokens, width), q_dtype),
             jax.ShapeDtypeStruct((tokens, 1), jnp.float32),
         ],
         scratch_shapes=[
-            pltpu.VMEM((UV_QUANT_SLOTS, block_t, group, latent_dim), partial.dtype),
+            pltpu.VMEM((UV_QUANT_SLOTS, group // 2, block_t, latent_dim), jnp.uint32),
             pltpu.SemaphoreType.DMA((UV_QUANT_SLOTS,)),
             pltpu.VMEM((block_t, width), partial.dtype),
+            pltpu.VMEM((block_t, width), partial.dtype),
+            pltpu.VMEM((block_t, 1), jnp.float32),
         ],
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=vmem,
         ),
-        interpret=interpret,
         name=f"fused_project_uv_quant_t{tokens}_h{heads}_v{v_head_dim}",
     )(partial, w_uv)

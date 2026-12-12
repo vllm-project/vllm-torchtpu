@@ -23,7 +23,6 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.mla.project_uv import (
-    UV_QUANT_TOKEN_BLOCK,
     _uv_quant_blocks,
     can_use_fused_project_uv_quant,
     fused_project_uv_quant,
@@ -63,6 +62,20 @@ def _bits(x: jax.Array) -> np.ndarray:
     return np.asarray(jax.lax.bitcast_convert_type(x, jnp.uint8))
 
 
+def _served_jit(fn, *args):
+    """``fn`` compiled as torch_tpu compiles the served graph: without excess
+    precision, so every bf16 rounding written in it stays."""
+    return (
+        jax.jit(fn)
+        .lower(*args)
+        .compile(compiler_options={"xla_allow_excess_precision": False})(*args)
+    )
+
+
+def _want_quant(attn, w_uv):
+    return _served_jit(lambda a, w: quantize_tensor(_bmm_rows(a, w), F8), attn, w_uv)
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("tokens", [512, 1024, 2048, 4096])
 def test_uv_quant_oproj_matches_bmm_and_o_proj_bit_for_bit(tokens):
@@ -70,7 +83,6 @@ def test_uv_quant_oproj_matches_bmm_and_o_proj_bit_for_bit(tokens):
     o_proj the bucket ran before, bit for bit, at every prefill bucket."""
     attn, w_uv, w_o, w_s = _inputs(tokens)
 
-    @jax.jit
     def both(attn, w_uv, w_o, w_s):
         want = xla_quantized_matmul(_bmm_rows(attn, w_uv), w_o, w_s)
         x_q, x_scale = fused_project_uv_quant(attn, w_uv, w_o.dtype)
@@ -78,25 +90,57 @@ def test_uv_quant_oproj_matches_bmm_and_o_proj_bit_for_bit(tokens):
         # Keep XLA from fusing either side into the other's consumer.
         return jax.lax.optimization_barrier((got, want))
 
-    got, want = both(attn, w_uv, w_o, w_s)
+    got, want = _served_jit(both, attn, w_uv, w_o, w_s)
     np.testing.assert_array_equal(
         np.asarray(got, np.float32), np.asarray(want, np.float32)
     )
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("tokens", [128, 512, 4096])
-def test_uv_quant_matches_quantize_tensor_of_bmm(tokens):
+@pytest.mark.parametrize(
+    ("tokens", "heads", "latent", "v"),
+    [
+        (128, 64, 512, 256),  # one 128-token block: no step with both phases
+        (384, 64, 512, 256),  # three 128-token blocks
+        (512, 64, 512, 256),
+        (1024, 64, 512, 256),
+        (2048, 64, 512, 256),
+        (2560, 64, 512, 256),
+        (3072, 64, 512, 256),
+        (3584, 64, 512, 256),
+        (4096, 64, 512, 256),
+        (768, 48, 128, 128),  # three blocks of three head slices: the ring wraps
+        (256, 8, 128, 128),  # one slice of four head pairs
+    ],
+)
+def test_uv_quant_matches_quantize_tensor_of_bmm(tokens, heads, latent, v):
     """x_q and x_scale equal `quantize_tensor` of the bmm rows, bit for bit."""
-    attn, w_uv, w_o, _ = _inputs(tokens)
+    attn, w_uv, w_o, _ = _inputs(tokens, heads=heads, latent=latent, v=v)
     x_q, x_scale = jax.jit(fused_project_uv_quant, static_argnums=2)(
         attn, w_uv, w_o.dtype
     )
-    want_q, want_scale = jax.jit(lambda a, w: quantize_tensor(_bmm_rows(a, w), F8))(
-        attn, w_uv
-    )
+    want_q, want_scale = _want_quant(attn, w_uv)
+    assert float(x_scale[5, 0]) == 1.0
     np.testing.assert_array_equal(_bits(x_q), _bits(want_q))
     np.testing.assert_array_equal(np.asarray(x_scale), np.asarray(want_scale))
+
+
+@pytest.mark.tpu_test
+def test_served_jit_keeps_bf16_roundings():
+    """Positive control for `_served_jit`: a written bf16 rounding between two
+    f32 multiplies is dropped by a default jit and kept by `_served_jit`."""
+    a = jnp.linspace(1.0, 2.0, 4096, dtype=jnp.float32).astype(jnp.bfloat16)
+    b = jnp.float32(1.0 + 2**-12)
+
+    def f(a, b):
+        return (a.astype(jnp.float32) * b).astype(jnp.bfloat16).astype(jnp.float32) * b
+
+    strict = np.asarray(_served_jit(f, a, b))
+    rounded = np.asarray(
+        (np.asarray(a, np.float32) * np.float32(b)).astype(jnp.bfloat16), np.float32
+    ) * np.float32(b)
+    np.testing.assert_array_equal(strict, rounded)
+    assert not np.array_equal(np.asarray(jax.jit(f)(a, b)), strict)
 
 
 @pytest.mark.tpu_test
@@ -127,24 +171,12 @@ def _on_host(monkeypatch):
     )
 
 
-def test_uv_quant_on_host(monkeypatch):
-    """Interpret mode, f32 (the host's dot takes no bf16 x bf16 = f32): the rows
-    are the per-head matmul and the quant is `quantize_tensor`'s, including the
-    zero row's scale of 1."""
-    _on_host(monkeypatch)
-    attn, w_uv, w_o, _ = _inputs(2 * UV_QUANT_TOKEN_BLOCK, heads=16, latent=128, v=128)
-    attn, w_uv = attn.astype(jnp.float32), w_uv.astype(jnp.float32)
-    x_q, x_scale = fused_project_uv_quant(attn, w_uv, F8)
-    rows = jnp.einsum(
-        "thl,hlv->thv", attn, w_uv, precision=jax.lax.Precision.HIGHEST
-    ).reshape(attn.shape[0], -1)
-    want_q, want_scale = quantize_tensor(rows, F8)
-    assert x_q.shape == want_q.shape and x_q.dtype == F8
-    assert float(x_scale[5, 0]) == 1.0
-    np.testing.assert_allclose(np.asarray(x_scale), np.asarray(want_scale), rtol=1e-5)
-    np.testing.assert_allclose(
-        np.asarray(x_q, np.float32), np.asarray(want_q, np.float32), rtol=0.07, atol=0
-    )
+def test_uv_quant_refuses_a_32_bit_input():
+    """Heads are read in pairs from 32-bit words of the bf16 input."""
+    attn = jax.ShapeDtypeStruct((256, 64, 512), jnp.float32)
+    w_uv = jax.ShapeDtypeStruct((64, 512, 256), jnp.float32)
+    with pytest.raises(ValueError, match="16-bit"):
+        jax.eval_shape(lambda a, w: fused_project_uv_quant(a, w, F8), attn, w_uv)
 
 
 def test_prequantized_matmul_on_host(monkeypatch):
@@ -187,23 +219,6 @@ def test_uv_quant_blocks():
     assert _uv_quant_blocks(512, 8) == (256, 8)
     # A large block whose VMEM does not fit steps down rather than refusing.
     assert _uv_quant_blocks(4096, 56, lambda b, g: b < 256) == (128, 56)
-
-
-def test_uv_quant_on_host_three_blocks_of_slices(monkeypatch):
-    """Interpret mode across token blocks and head slices (the input ring wraps
-    and crosses blocks): the rows are the per-head matmul."""
-    _on_host(monkeypatch)
-    attn, w_uv, _, _ = _inputs(3 * 256, heads=48, latent=128, v=128)
-    attn, w_uv = attn.astype(jnp.float32), w_uv.astype(jnp.float32)
-    x_q, x_scale = fused_project_uv_quant(attn, w_uv, F8)
-    rows = jnp.einsum(
-        "thl,hlv->thv", attn, w_uv, precision=jax.lax.Precision.HIGHEST
-    ).reshape(attn.shape[0], -1)
-    want_q, want_scale = quantize_tensor(rows, F8)
-    np.testing.assert_allclose(np.asarray(x_scale), np.asarray(want_scale), rtol=1e-5)
-    np.testing.assert_allclose(
-        np.asarray(x_q, np.float32), np.asarray(want_q, np.float32), rtol=0.07, atol=0
-    )
 
 
 def test_uv_quant_refuses_what_vmem_cannot_hold(monkeypatch):
