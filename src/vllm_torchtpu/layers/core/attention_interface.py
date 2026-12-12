@@ -54,6 +54,17 @@ from vllm_torchtpu.utils import get_megacore
 
 logger = init_logger(__name__)
 
+
+def _mla_tuning_kv_dtype(dtype: Any) -> str:
+    """The ``kv_dtype`` key for the dense MLA tuning tables
+    (``kernels/mla/v2/tuned_params.py``), which key every 8-bit float cache as
+    ``float8_e4m3fn``: the tiles depend on the packing, the same for e4m3 and
+    e5m2, and the kernel bitcasts to the cache's own dtype."""
+    name = str(dtype).lower()
+    is_fp8 = any(x in name for x in ("fp8", "float8", "e4m3", "e5m2"))
+    return "float8_e4m3fn" if is_fp8 else "bfloat16"
+
+
 # Based on experiments on v5e, 256x1024 results in smem oom but 128x1024 not.
 # TODO: Adjust this based on TPU version.
 MAX_ALLOWED_PAGE_INDICES_N = 128 * 1024
@@ -847,11 +858,7 @@ def mla_attention(
     ):
         max_num_tokens = q.shape[0]  # q is in token-major sequence format (T, N, A)
         actual_r_dim = q_rope.shape[2]
-        kv_dtype_str = (
-            "float8_e4m3fn"
-            if any(x in str(cache.dtype).lower() for x in ("fp8", "e4m3"))
-            else "bfloat16"
-        )
+        kv_dtype_str = _mla_tuning_kv_dtype(cache.dtype)
 
         decode_key = TuningKey(
             case="batched_decode",

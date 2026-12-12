@@ -2651,3 +2651,114 @@ def test_default_runai_streamer_memory_limit_survives_dp_collapse_reentry(
     with _device_left_unset():
         TpuPlatform.check_and_update_config(vllm_config)
     assert vllm_config.additional_config == {TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY: 5 << 30}
+
+
+class TestFp8Dtype:
+    """fp8_dtype() is the chip's fp8 type, and --kv-cache-dtype fp8 resolves to
+    it: fp8_e5m2 on TPU v6e."""
+
+    @pytest.mark.parametrize(
+        "device, expected",
+        [
+            ("TPU v6e", torch.float8_e5m2),
+            ("TPU v5e", torch.float8_e4m3fn),
+            ("TPU v7x", torch.float8_e4m3fn),
+        ],
+    )
+    def test_fp8_dtype_is_the_chip_type_and_does_not_log(self, device, expected):
+        """vLLM reads it at import and in its fp8 quantization, whatever the KV
+        cache dtype."""
+        with (
+            patch.object(TpuPlatform, "get_device_name", return_value=device),
+            patch.object(tpu_platform, "logger") as logger,
+        ):
+            assert TpuPlatform.fp8_dtype() == expected
+        assert logger.mock_calls == []
+
+    @pytest.mark.parametrize(
+        "device, given, expected",
+        [
+            ("TPU v6e", "fp8", "fp8_e5m2"),
+            ("TPU v5e", "fp8", "fp8"),
+            ("TPU v7x", "fp8", "fp8"),
+            ("TPU v6e", "fp8_e4m3", "fp8_e4m3"),
+            ("TPU v6e", "fp8_e5m2", "fp8_e5m2"),
+            ("TPU v6e", "auto", "auto"),
+        ],
+    )
+    def test_kv_cache_dtype_fp8_resolves_to_the_chip_type(
+        self, device, given, expected
+    ):
+        """Logged once, only when it is rewritten; a second pass (EngineCore
+        re-runs check_and_update_config) changes nothing."""
+        cache_config = CacheConfig(cache_dtype=given)
+        with (
+            patch.object(TpuPlatform, "get_device_name", return_value=device),
+            patch.object(tpu_platform, "logger") as logger,
+        ):
+            TpuPlatform._resolve_fp8_kv_cache_dtype(cache_config)
+            TpuPlatform._resolve_fp8_kv_cache_dtype(cache_config)
+        assert cache_config.cache_dtype == expected
+        logged = [name for name, _args, _kwargs in logger.mock_calls]
+        assert logged == (["info_once"] if given != expected else [])
+
+    @pytest.mark.parametrize(
+        "flags", [{"use_mla": True}, {"kv_transfer": True}], ids=["mla", "kv_transfer"]
+    )
+    def test_mla_and_kv_transfer_keep_e4m3_on_v6e(self, flags):
+        """Sparse MLA kernels read e4m3 only, and both sides of a Raiden P/D
+        pair must store the same 8-bit format."""
+        cache_config = CacheConfig(cache_dtype="fp8")
+        with (
+            patch.object(TpuPlatform, "get_device_name", return_value="TPU v6e"),
+            patch.object(tpu_platform, "logger") as logger,
+        ):
+            TpuPlatform._resolve_fp8_kv_cache_dtype(cache_config, **flags)
+        assert cache_config.cache_dtype == "fp8"
+        assert logger.mock_calls == []
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_resolves_it(
+        self, mock_prepare_env, mock_apply_patches
+    ):
+        with (
+            _device_left_unset(),
+            patch.object(TpuPlatform, "get_device_name", return_value="TPU v6e"),
+        ):
+            vllm_config = VllmConfig(cache_config=CacheConfig(cache_dtype="fp8"))
+        assert vllm_config.cache_config.cache_dtype == "fp8_e5m2"
+
+    @pytest.mark.parametrize(
+        "device, expected",
+        [("TPU v6e", torch.float8_e5m2), ("TPU v7x", torch.float8_e4m3fn)],
+    )
+    def test_attention_quantizes_the_kv_cache_to_the_chip_type(self, device, expected):
+        from vllm.config import DeviceConfig, set_current_vllm_config
+
+        from vllm_torchtpu.layers.adapter.attention import (
+            PallasAttentionBackendImpl,
+        )
+
+        cache_config = CacheConfig(cache_dtype="fp8")
+        with patch.object(TpuPlatform, "get_device_name", return_value=device):
+            TpuPlatform._resolve_fp8_kv_cache_dtype(cache_config)
+        # CPU device: CPU CI does not always register torch's TPU device type.
+        with (
+            patch("vllm_torchtpu.patch_registry.apply"),
+            patch.object(TpuPlatform, "_prepare_singlehost_tpu_env"),
+        ):
+            cpu_config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+        with set_current_vllm_config(cpu_config):
+            impl = PallasAttentionBackendImpl(
+                num_heads=4,
+                head_size=128,
+                scale=1.0,
+                num_kv_heads=4,
+                alibi_slopes=None,
+                sliding_window=None,
+                kv_cache_dtype=cache_config.cache_dtype,
+            )
+        assert impl.kv_cache_quantized_dtype == expected

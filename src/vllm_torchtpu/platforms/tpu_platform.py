@@ -70,7 +70,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
 from vllm_torchtpu.worker import cpu_pinning
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, VllmConfig
+    from vllm.config import CacheConfig, ModelConfig, VllmConfig
     from vllm.config.kernel import IrOpPriorityConfig
     from vllm.inputs import EngineInput
     from vllm.pooling_params import PoolingParams
@@ -1054,10 +1054,47 @@ class TpuPlatform(Platform):
 
     @classmethod
     def fp8_dtype(cls) -> torch.dtype:
+        # The chip's fp8 type. TPU v6e's matrix unit takes e5m2 operands but
+        # not e4m3, so it is e5m2 there (as in tpu-inference#1136). vLLM reads
+        # it at import (quant_utils.FP8_DTYPE, input_quant_fp8, mla_attention)
+        # and in its fp8 quantization (online fp8, fp8_utils), whatever the KV
+        # cache dtype, so this must not log. The KV cache takes it through
+        # _resolve_fp8_kv_cache_dtype.
         if cls.get_device_name().lower() == "tpu v6e":
-            logger.info("Automatically using fp8_e5m2 for FP8 KV cache on TPU v6e.")
             return torch.float8_e5m2
         return torch.float8_e4m3fn
+
+    @classmethod
+    def _resolve_fp8_kv_cache_dtype(
+        cls,
+        cache_config: "CacheConfig | None",
+        *,
+        use_mla: bool = False,
+        kv_transfer: bool = False,
+    ) -> None:
+        """Resolves ``--kv-cache-dtype fp8``, which names no format, to
+        ``fp8_dtype()``: ``fp8_e5m2`` on TPU v6e. The KV cache allocation, the
+        attention layers and the block size all read
+        ``cache_config.cache_dtype`` through ``TPU_STR_DTYPE_TO_TORCH_DTYPE``,
+        so it is rewritten once here. An explicit ``fp8_e4m3`` or ``fp8_e5m2``
+        is kept.
+
+        ``fp8`` stays ``float8_e4m3fn`` for MLA models, whose sparse and
+        masked-dense kernels read e4m3 only (``kernels/mla/kv_cache_utils.py``),
+        and with a KV connector, since Raiden P/D fingerprints 8-bit caches by
+        size and its Kimi pools accept e4m3 only, so both sides must agree."""
+        if cache_config is None or cache_config.cache_dtype != "fp8":
+            return
+        if use_mla or kv_transfer:
+            return
+        if cls.fp8_dtype() != torch.float8_e5m2:
+            return
+        cache_config.cache_dtype = "fp8_e5m2"
+        logger.info_once(
+            "--kv-cache-dtype fp8 uses fp8_e5m2 on TPU v6e, whose matrix unit "
+            "takes e5m2 but not e4m3. Pass --kv-cache-dtype fp8_e4m3 to keep "
+            "e4m3."
+        )
 
     @classmethod
     def get_device_total_memory(cls, device_id: int = 0) -> int:
@@ -1466,6 +1503,11 @@ class TpuPlatform(Platform):
 
         scheduler_config = vllm_config.scheduler_config
         cache_config = vllm_config.cache_config
+        cls._resolve_fp8_kv_cache_dtype(
+            cache_config,
+            use_mla=model_config is not None and model_config.use_mla,
+            kv_transfer=vllm_config.kv_transfer_config is not None,
+        )
 
         is_hybrid = model_config.is_hybrid if model_config is not None else False
         speculative_config = vllm_config.speculative_config
