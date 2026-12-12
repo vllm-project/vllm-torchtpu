@@ -1512,12 +1512,15 @@ def _class_scores(
     scale_row=None,
     q_pad=None,
     fp8_q=False,
+    q_rows=None,
 ):
     """Transposed scores ``[P, tiles * block_q]`` of one tile class, and the
     column of each token (`ClassScores`); `token_major` (kernel v3) returns
     them as ``[tiles * block_q, P]`` instead, so a token's scores are one row.
     The query rows are padded by ``q_pad >= block_q`` rows (default
-    `block_q`): classes sharing it share one padded copy."""
+    `block_q`): classes sharing it share one padded copy. `q_rows`: those
+    f32 rows, already built with at least that padding (``index_q`` then
+    gives only its shape)."""
     num_tokens, _, head_dim = index_q.shape
     _, rows_per_page, packing, _ = index_cache.shape
     page_size = _page_tokens(rows_per_page, index_cache.dtype)
@@ -1544,7 +1547,10 @@ def _class_scores(
             f"at most {_SEQ_MASK + 1} requests, got {max_num_seqs}"
         )
     q_pad = block_q if q_pad is None else q_pad
-    q_rows = jnp.pad(index_q[:, 0].astype(jnp.float32), ((0, q_pad), (0, 0)))
+    if q_rows is None:
+        q_rows = jnp.pad(index_q[:, 0].astype(jnp.float32), ((0, q_pad), (0, 0)))
+    elif q_rows.shape[0] < num_tokens + q_pad:
+        q_rows = jnp.pad(q_rows, ((0, num_tokens + q_pad - q_rows.shape[0]), (0, 0)))
     tile_info = (
         jnp.clip(tile_row0, 0, num_tokens // _ROW_ALIGN * _ROW_ALIGN) << _ROW_SHIFT
     ) | tile_seq
@@ -1899,6 +1905,7 @@ def class_plan(
     small_rows_multiple: int = 1,
     shared_q_pad: bool = True,
     one_class: bool = False,
+    small_q_rows: jax.Array | None = None,
 ) -> _ClassPlan:
     """`block_scores`' tile classes, unscored (arguments as `block_scores`).
     The small class's score rows hold at least `small_spare_tiles` tiles past
@@ -1906,7 +1913,9 @@ def class_plan(
     rows (rows nothing writes). `shared_q_pad=False`: each class pads its own
     copy of the queries by its own tile rows, for a caller that scores the
     large class only conditionally. `one_class` (`DecodeOpt.one_class`, a
-    decode-sized step): every request in the small class, ``max_large`` 0."""
+    decode-sized step): every request in the small class, ``max_large`` 0.
+    `small_q_rows`: the small class's padded f32 query rows, already built
+    (`_class_scores`' `q_rows`; with ``shared_q_pad=False``)."""
     num_tokens, num_heads, _ = index_q.shape
     if num_heads != 1:
         raise NotImplementedError(
@@ -1996,9 +2005,12 @@ def class_plan(
         + small_spare_tiles
     )
     tiles_multiple = small_rows_multiple // math.gcd(small_rows_multiple, tile)
+    if small_q_rows is not None and shared_q_pad:
+        raise ValueError("prebuilt small-class query rows need shared_q_pad=False")
     small = functools.partial(
         score,
         active & ~is_large,
+        q_rows=small_q_rows,
         block_q=tile,
         max_tiles=-(-small_tiles // tiles_multiple) * tiles_multiple,
         pages_per_step=small_pages_per_step,

@@ -163,3 +163,12 @@ def test_token_rows_match_gather(ordered):
     at = jnp.asarray(at)
     got = msa_dcp._token_rows(picks, at, jnp.int32(pad_row))
     np.testing.assert_array_equal(np.asarray(got), np.asarray(picks[at]))
+
+
+@pytest.mark.parametrize("tokens", [16, 48, 256])
+def test_token_major_q_rows_match_xla(tokens):
+    rng = np.random.default_rng(tokens)
+    iq = jnp.asarray(rng.standard_normal((tokens, 4, 128)), jnp.bfloat16)
+    got = msa_dcp.token_major_q_rows(iq, 64, interpret=True)
+    ref = jnp.pad(iq.reshape(tokens * 4, 128).astype(jnp.float32), ((0, 64), (0, 0)))
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))

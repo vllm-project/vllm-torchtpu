@@ -617,6 +617,37 @@ def _row_gather(x: jax.Array, idx: jax.Array) -> jax.Array:
     return parts[0] if len(parts) == 1 else jnp.concatenate(parts)
 
 
+def _q_rows_kernel(x_ref, o_ref):
+    heads, num_tokens, head_dim = x_ref.shape
+    # Sublane-aligned stores: the runner's token buckets are multiples of 8.
+    assert num_tokens % 8 == 0 and o_ref.shape[0] > heads * num_tokens, o_ref.shape
+    for h in range(heads):  # 32-bit sublane-strided stores
+        o_ref[pl.ds(h, num_tokens, stride=heads), :] = x_ref[h].astype(jnp.float32)
+    pad = o_ref.shape[0] - heads * num_tokens
+    o_ref[pl.ds(heads * num_tokens, pad), :] = jnp.zeros((pad, head_dim), jnp.float32)
+
+
+def token_major_q_rows(
+    index_q: jax.Array, pad: int, interpret: bool = False
+) -> jax.Array:
+    """``index_q [T, G, D]`` as the indexer's f32 query rows in (token, head)
+    order, ``[T * G + pad, D]`` (`pad` zero rows), as
+    ``jnp.pad(index_q.reshape(T * G, D).astype(f32))``, read from the
+    head-major ``[G, T, D]`` view the queries arrive in: XLA's token-major
+    bf16 copy went to HBM and back each index layer before the f32 pad.
+    One block in VMEM: ~3 MiB at a decode step's most rows (64 requests x
+    8 tokens x 4 heads)."""
+    num_tokens, heads, head_dim = index_q.shape
+    return pl.pallas_call(
+        _q_rows_kernel,
+        out_shape=jax.ShapeDtypeStruct(
+            (num_tokens * heads + pad, head_dim), jnp.float32
+        ),
+        interpret=interpret,
+        name="minimax_m3_msa_index_q_rows",
+    )(jnp.transpose(index_q, (1, 0, 2)))
+
+
 def _token_rows(picks: jax.Array, at: jax.Array, pad_row: jax.Array) -> jax.Array:
     """``picks[at]`` for `_tile_candidates`' one-class rows ``at [T * G]``,
     each a real token's own (token, head) row or `pad_row`. When every
@@ -2139,11 +2170,15 @@ def _tile_candidates(
     if depth <= 0 or not (local_blocks > 0 or init_blocks > 0):
         return None
     one_class = msa_indexer.decode_opt().one_class
+    q_rows = None
     if one_class:
         # Every request scores in the small tiles, which need only its rows
         # to be contiguous: keep index_q's own (token, head) order rather
         # than folding it to (head, token), a row gather every layer.
         folded = index_q.reshape(num_tokens * num_heads, -1)
+        if num_tokens % 8 == 0:  # else `_class_scores` pads the folded rows
+            # Padded by the widest decode tile (`class_plan` pads more if needed).
+            q_rows = token_major_q_rows(index_q, msa_indexer._SMALL_TILE_Q, interpret)
         rows = (
             jnp.arange(num_tokens, dtype=jnp.int32)[None] * num_heads
             + jnp.arange(num_heads, dtype=jnp.int32)[:, None]
@@ -2167,6 +2202,7 @@ def _tile_candidates(
         small_rows_multiple=_SLOT_ROWS,
         shared_q_pad=False,
         one_class=one_class,
+        small_q_rows=q_rows,
     )
     if not plan.token_major:
         return None
