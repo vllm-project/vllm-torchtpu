@@ -2235,8 +2235,23 @@ def _select_blocks(
         )
         if envs.VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND:
             _log_prefill_no_cond(len(query), chunk_tokens, no_cond, indexer_group_base)
+        # VLLM_TPU_QSA_PREFILL_INDEXER_KEY_LANES: DMA only the key lanes of
+        # each carrier row and read them as words (no BF16 sublane repack);
+        # the query is padded to those lanes instead of the row width.
+        prefill_lanes = envs.VLLM_TPU_QSA_PREFILL_INDEXER_KEY_LANES
+        if prefill_lanes and (
+            prefill_lanes % 128 or not query.shape[-1] <= prefill_lanes <= width
+        ):
+            raise ValueError(
+                "VLLM_TPU_QSA_PREFILL_INDEXER_KEY_LANES must be 0 or a multiple of"
+                f" 128 between the index query width ({query.shape[-1]}) and the"
+                f" key row width ({width}), got {prefill_lanes}"
+            )
         return topk(
-            jnp.pad(query, ((0, 0), (0, 0), (0, width - query.shape[-1]))),
+            jnp.pad(
+                query,
+                ((0, 0), (0, 0), (0, (prefill_lanes or width) - query.shape[-1])),
+            ),
             jnp.full(query.shape[:2], query.shape[-1] ** -0.5, jnp.float32),
             cache,
             seq_lens,
@@ -2255,9 +2270,11 @@ def _select_blocks(
                 else {}
             ),
             chunk_tokens=chunk_tokens,
-            # Prefill keeps the BF16-view key read; strided keys are decode-only.
             components=qsa_indexing(
-                ratio - 1, table_expansion=expansion, strided_keys=False
+                ratio - 1,
+                table_expansion=expansion,
+                strided_keys=bool(prefill_lanes),
+                key_lanes=prefill_lanes,
             ),
             # VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY: as the decode flag, for
             # the prefill chunks' rows (short contexts early in a prompt).
