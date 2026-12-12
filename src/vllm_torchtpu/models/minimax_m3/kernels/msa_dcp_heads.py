@@ -798,7 +798,9 @@ def exchange_selection(
     heads = width // (2 * topk)
     replicas = dcp // heads
     part = num_tokens // replicas
-    send = msa_dcp.send_candidate_words(candidates, topk, replicas, interpret)
+    send = msa_dcp.send_candidate_words(
+        candidates, topk, replicas, interpret, pad_lanes=True
+    )
     if send is None:  # no token block of the kernel tiles a share
         lists = candidates.reshape(num_tokens, heads, 2 * topk)
         words = msa_dcp.candidate_words(lists, topk)  # [T, G, W]
@@ -809,7 +811,7 @@ def exchange_selection(
         )
     # Tokens on whole lane tiles; the padded lanes merge to picks sliced off.
     lanes = -(-part // 128) * 128
-    send = jnp.pad(send, ((0, 0), (0, 0), (0, lanes - part)))
+    send = jnp.pad(send, ((0, 0), (0, 0), (0, lanes - send.shape[-1])))
     call = _exchange_merge_call(dcp, send.shape[1], lanes, topk, axis, interpret)
     rank = jnp.asarray(rank, jnp.int32).reshape(1)
     picks = call(rank, send)[0][:, :, :part]  # rank h * replicas + j: head h, share j

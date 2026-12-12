@@ -78,7 +78,8 @@ print("OK")
 """
 
 
-@pytest.mark.parametrize("rows", [128, 136])  # 136: no send-words block tiles a share
+# 192: shares padded to a lane tile; 136: no send-words block tiles a share
+@pytest.mark.parametrize("rows", [128, 192, 136])
 @pytest.mark.parametrize("ties,missing", [(False, 0.0), (True, 0.3), (False, 1.0)])
 @pytest.mark.parametrize("layout", ["8x4", "2x2"])  # DCP ranks x KV heads
 def test_exchange_selection_matches_gather_merge(rows, ties, missing, layout):

@@ -59,19 +59,27 @@ def test_merge_words_matches_lists(rows, ties, missing):
     np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
 
 
-@pytest.mark.parametrize("tokens,split", [(1024, 2), (768, 2), (512, 1), (100, 2)])
-def test_send_words_matches_xla(tokens, split):
+# (384, 2) / (192, 1): shares of 192 tokens, padded to 256 lanes with pad_lanes
+@pytest.mark.parametrize(
+    "tokens,split", [(1024, 2), (768, 2), (512, 1), (384, 2), (192, 1), (100, 2)]
+)
+@pytest.mark.parametrize("pad_lanes", [False, True])
+def test_send_words_matches_xla(tokens, split, pad_lanes):
     heads, topk = 4, 16
     rng = np.random.default_rng(tokens + split)
     lists = _lists(rng, heads, tokens, topk, True, 0.2, 8192)  # [heads, T, 2K]
     cands = lists.transpose(1, 0, 2).reshape(tokens, heads * 2 * topk)
-    got = msa_dcp.send_candidate_words(cands, topk, split, interpret=True)
-    if tokens % (128 * split):
+    got = msa_dcp.send_candidate_words(
+        cands, topk, split, interpret=True, pad_lanes=pad_lanes
+    )
+    part = tokens // split
+    if part % 128 and not (pad_lanes and part % 8 == 0):
         assert got is None
         return
     words = msa_dcp.candidate_words(lists, topk).transpose(0, 2, 1)  # [heads, W, T]
-    part = tokens // split
     ref = words.reshape(heads, -1, split, part).transpose(0, 2, 1, 3)
+    lanes = -(-part // 128) * 128  # padded tokens: zero words
+    ref = jnp.pad(ref, ((0, 0), (0, 0), (0, 0), (0, lanes - part)))
     np.testing.assert_array_equal(np.asarray(got), np.asarray(ref.reshape(got.shape)))
 
 

@@ -1289,9 +1289,14 @@ def candidate_words(candidates: jax.Array, topk: int) -> jax.Array:
 
 def _send_words_kernel(c_ref, o_ref, *, topk: int):
     """`candidate_words` of a block of tokens' lists, every head, slot-major:
-    ``c_ref [Bt, G * 2 * topk]`` f32 -> ``o_ref [G, 1, 3 * topk // 2, Bt]``."""
+    ``c_ref [Bt, G * 2 * topk]`` f32 -> ``o_ref [G, 1, 3 * topk // 2, Bt]``
+    (or ``Bt`` padded to whole lane tiles, the padded tokens' words 0)."""
     half = topk // 2
-    lists = c_ref[...].T  # [G * 2 * topk, Bt]
+    rows = c_ref[...]
+    if rows.shape[0] < o_ref.shape[-1]:  # a share padded to whole lane tiles
+        pad = jnp.zeros((o_ref.shape[-1] - rows.shape[0], rows.shape[1]), rows.dtype)
+        rows = jnp.concatenate([rows, pad], axis=0)
+    lists = rows.T  # [G * 2 * topk, Bt]
     for g in range(o_ref.shape[0]):
         base = g * 2 * topk
         scores = jax.lax.bitcast_convert_type(lists[base : base + topk], jnp.int32)
@@ -1305,35 +1310,47 @@ _SEND_WORDS_TOKENS = (512, 256, 128)
 
 
 def send_candidate_words(
-    candidates: jax.Array, topk: int, split: int, interpret: bool = False
+    candidates: jax.Array,
+    topk: int,
+    split: int,
+    interpret: bool = False,
+    pad_lanes: bool = False,
 ) -> jax.Array | None:
     """Every head's `candidate_words` of the packed lists ``[T, G * 2 * topk]``
     for an all-to-all to the heads' owners: ``[G * split, 3 * topk // 2, T /
     split]`` int32, head ``g``'s share ``j`` of the tokens (consecutive) at
     ``g * split + j``, tokens on lanes. One pass, where XLA transposed the
-    rows and then sliced, converted and regrouped them in five more. None
+    rows and then sliced, converted and regrouped them in five more.
+    `pad_lanes`: each share's tokens padded with zero words to whole lane
+    tiles, so a share of any multiple of 8 tokens takes one block. None
     where no token block tiles a share."""
     num_tokens, lanes = candidates.shape
     num_heads = lanes // (2 * topk)
     part = num_tokens // split
+    if part * split != num_tokens:
+        return None
     block_t = next((b for b in _SEND_WORDS_TOKENS if part % b == 0), None)
-    if block_t is None or part * split != num_tokens:
+    out_part, in_block = part, block_t
+    if block_t is None and pad_lanes and part % 8 == 0:
+        out_part = block_t = -(-part // 128) * 128
+        in_block = part
+    if block_t is None:
         return None
     width = 3 * topk // 2
-    blocks = part // block_t
+    blocks = out_part // block_t
     out = pl.pallas_call(
         functools.partial(_send_words_kernel, topk=topk),
-        grid=(num_tokens // block_t,),
-        in_specs=[pl.BlockSpec((block_t, lanes), lambda i: (i, 0))],
+        grid=(split * blocks,),
+        in_specs=[pl.BlockSpec((in_block, lanes), lambda i: (i, 0))],
         out_specs=pl.BlockSpec(
             (num_heads, 1, width, block_t), lambda i: (0, i // blocks, 0, i % blocks)
         ),
-        out_shape=jax.ShapeDtypeStruct((num_heads, split, width, part), jnp.int32),
+        out_shape=jax.ShapeDtypeStruct((num_heads, split, width, out_part), jnp.int32),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         interpret=interpret,
         name="minimax_m3_msa_dcp_send_words",
     )(candidates)
-    return out.reshape(num_heads * split, width, part)
+    return out.reshape(num_heads * split, width, out_part)
 
 
 def merge_words_t(c_ref, topk: int) -> jax.Array:
