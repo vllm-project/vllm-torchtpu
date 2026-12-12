@@ -18,7 +18,12 @@ Applies to all optimization work — performance (§1) and quantization
 
 - **PR-1** Optimization PRs are tiny and mechanism-described; perf PRs carry
   per-mode speedups (decode/prefill/mixed) in the description. Update CI
-  perf thresholds in the same PR that moves performance.
+  perf thresholds in the same PR that moves performance. When measurements
+  come from non-public hardware or unreleased models (R-7.13), omit raw
+  timings, traces, slice topologies, unreleased model names, and repro
+  commands in the PR and code comments; state that measurements were
+  verified privately by a reviewer and omitted per R-7.13, adding relative
+  deltas if publishable.
 - **PR-2** **Revert fast on numeric issues** — a revert PR is a first-class
   mitigation; root-cause offline.
 - **PR-3** **When copying or porting code from another repo, state where it
@@ -39,7 +44,9 @@ Applies to all optimization work — performance (§1) and quantization
   nothing; a perf claim needs the trace plus a mechanism explanation of where
   the gain comes from. Anything claimed to be a no-op on the hot path must be
   proven with a trace under realistic (large-batch) conditions — padding and
-  repeat overhead is invisible at small batch.
+  repeat overhead is invisible at small batch. Traces from non-public
+  hardware or unreleased models stay private with the reviewer per R-7.13
+  rather than being posted in the PR.
 - **P-2** Prove compiler impact from the compiled artifact (HLO dumps,
   graph viewer) — no guessing about layouts and fusions.
 - **P-3** Quantify tradeoffs before merging: scheduler changes report
@@ -136,7 +143,10 @@ most often in review; for the underlying hardware model, see §3.
   repro commands in the PR, in separate "Numeric validation" and
   "Performance validation" sections. Layer-level standard: build the real
   vLLM layers, run random input through them, confirm the custom path
-  triggers and numerics are within quantization error.
+  triggers and numerics are within quantization error. For non-public
+  hardware or unreleased models, share raw evals, serving benchmarks, and
+  commands privately with the reviewer and note in the PR description that
+  they are omitted per R-7.13.
 - **Q-4** Requantization is allowed when proven quality-neutral —
   checkpoint numerics aren't sacred; requantize for speed *after* verifying
   no quality drop. Deliberate approximations are quantified and exposed as an
@@ -149,7 +159,9 @@ most often in review; for the underlying hardware model, see §3.
   HBM growth directly shrinks the KV cache. Validate on the largest
   checkpoint that fits the rig (a small proxy under-stresses HBM), across
   TP/EP/DP, and on a shape whose sharded last dim is NOT 128-divisible.
-  Report before/after load times.
+  Report before/after load times. For non-public hardware or unreleased
+  models, share the HBM logs and load times privately with the reviewer and
+  note in the PR description that they are omitted per R-7.13.
 - **Q-7** Dtype/scale choices are hardware-driven: state per-generation
   guidance explicitly; use the platform's `fp8_dtype` interface to declare
   hardware preference; emulate missing hardware support at load time; use
