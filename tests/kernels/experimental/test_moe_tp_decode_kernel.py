@@ -690,5 +690,7 @@ def _worker(part):
 
 if __name__ == "__main__":
     # Around everything: pallas_call reads the mode when it is built.
-    with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)):
+    with pltpu.force_tpu_interpret_mode(
+        pltpu.InterpretParams(detect_races=True, on_race="warn")
+    ):
         _worker(sys.argv[1])

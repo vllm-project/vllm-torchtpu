@@ -1,0 +1,439 @@
+{
+  "schema_version": 1,
+  "source": "scripts/vllm/benchmarking/generate_roofline_targets.py (vllm_torchtpu.roofline)",
+  "sol_mode": "hard_floor",
+  "chip_denominator": "physical_chips",
+  "notes": [
+    "Generated deterministically by scripts/vllm/benchmarking/generate_roofline_targets.py from vllm_torchtpu.roofline (serving.plan() for steady-state decode and step.step_floor() for mixed-pass and isolated prefill) against locked HF fixtures in tests/roofline/fixtures/.",
+    "Targets use vllm_torchtpu.roofline hard_floor_s without speculative decoding; speculative-decoding, disaggregated 1P1D, and unsupported architectures are listed in `not_modeled`.",
+    "For each non-OOM cell, `output_token_throughput_per_chip` is the per-cell true hard_floor ceiling max(mixed_pass, serialized): `mixed_pass` co-schedules steady-state chunked prefill (seqs_per_rank * ISL / OSL prefill tokens per step) with seqs_per_rank decode tokens at context ISL + OSL // 2, averaging step_floor() across chunk positions over ISL with each chunk's prior cached prefix, while `serialized` uses C * OSL / (seqs_per_rank * prefill_floor_s + OSL * TPOT) / num_chips. `schedule` records which bound wins, `binding` records its bottleneck resource, `total_token_throughput_per_chip` scales by (ISL + OSL) / OSL, and `steady_state_decode_throughput_per_chip` is directly vllm_torchtpu.roofline.plan().output_tput_ceil_per_chip.",
+    "Per-rank KV cache memory (`kv_cache_gib`) is sized at modeled peak simultaneous ISL + OSL tokens using Pallas KV cache page sizes (get_kv_cache_page_size_bytes() for GQA, dense MLA, and indexer layers, and get_sparse_kv_cache_page_size_bytes() for sparse MLA layers, including head/lane packing padding). Cells whose weights + KV cache + recurrent state exceed the 95.93 GiB (103 GB) TPU7x TensorCore HBM capacity are marked `status: \"oom\"`; continuous batching with RANDOM_RANGE_RATIO can still complete such cells without holding all sequences at simultaneous peak length."
+  ],
+  "targets": {
+    "qwen3.5-397b-fp8-tp1-dp8-ep": {
+      "hf_model": "Qwen/Qwen3.5-397B-A17B-FP8",
+      "hardware": "v7x-2x2x1",
+      "num_chips": 4,
+      "num_devices": 8,
+      "sharding": {
+        "tp": 1,
+        "dp": 8,
+        "ep": 8,
+        "pp": 1,
+        "cp": 1
+      },
+      "dtypes": {
+        "weight": "fp8_block",
+        "activation": "a8",
+        "kv_cache": "fp8"
+      },
+      "assumptions": [
+        {
+          "parameter": "request_length_distribution",
+          "assumed": "nominal ISL and OSL (1.0x)",
+          "reason": "Config sets RANDOM_RANGE_RATIO=\"0.8\" with RANGE_RATIO_STYLE=\"min\", sampling request lengths in [0.8x, 1.0x] (mean 0.9x of nominal ISL/OSL). Modeling at nominal lengths lowers the roofline denominator and biases % of roofline upward.",
+          "source": "scripts/vllm/benchmarking/configs/qwen3.5-397b-fp8-tp1-dp8-ep.sh"
+        }
+      ],
+      "cells": {
+        "isl1024_osl8192_c64": {
+          "input_len": 1024,
+          "output_len": 8192,
+          "concurrency": 64,
+          "output_token_throughput_per_chip": 3890.83,
+          "total_token_throughput_per_chip": 4377.19,
+          "steady_state_decode_throughput_per_chip": 3903.86,
+          "schedule": "serialized",
+          "binding": "hbm",
+          "weights_gib": 56.1741,
+          "kv_cache_gib": 1.0547,
+          "recurrent_state_gib": 1.431,
+          "total_gib": 58.6597,
+          "status": "ok"
+        },
+        "isl1024_osl8192_c256": {
+          "input_len": 1024,
+          "output_len": 8192,
+          "concurrency": 256,
+          "output_token_throughput_per_chip": 8944.64,
+          "total_token_throughput_per_chip": 10062.73,
+          "steady_state_decode_throughput_per_chip": 9013.79,
+          "schedule": "serialized",
+          "binding": "hbm",
+          "weights_gib": 56.1741,
+          "kv_cache_gib": 4.2188,
+          "recurrent_state_gib": 5.7239,
+          "total_gib": 66.1167,
+          "status": "ok"
+        },
+        "isl1024_osl8192_c512": {
+          "input_len": 1024,
+          "output_len": 8192,
+          "concurrency": 512,
+          "output_token_throughput_per_chip": 11420.33,
+          "total_token_throughput_per_chip": 12847.87,
+          "steady_state_decode_throughput_per_chip": 11528.9,
+          "schedule": "mixed_pass",
+          "binding": "hbm",
+          "weights_gib": 56.1741,
+          "kv_cache_gib": 8.4375,
+          "recurrent_state_gib": 11.4478,
+          "total_gib": 76.0593,
+          "status": "ok"
+        },
+        "isl8192_osl1024_c64": {
+          "input_len": 8192,
+          "output_len": 1024,
+          "concurrency": 64,
+          "output_token_throughput_per_chip": 3688.27,
+          "total_token_throughput_per_chip": 33194.39,
+          "steady_state_decode_throughput_per_chip": 3793.69,
+          "schedule": "mixed_pass",
+          "binding": "hbm",
+          "weights_gib": 56.1741,
+          "kv_cache_gib": 1.0547,
+          "recurrent_state_gib": 1.431,
+          "total_gib": 58.6597,
+          "status": "ok"
+        },
+        "isl8192_osl1024_c256": {
+          "input_len": 8192,
+          "output_len": 1024,
+          "concurrency": 256,
+          "output_token_throughput_per_chip": 8315.93,
+          "total_token_throughput_per_chip": 74843.37,
+          "steady_state_decode_throughput_per_chip": 8447.35,
+          "schedule": "mixed_pass",
+          "binding": "hbm",
+          "weights_gib": 56.1741,
+          "kv_cache_gib": 4.2188,
+          "recurrent_state_gib": 5.7239,
+          "total_gib": 66.1167,
+          "status": "ok"
+        },
+        "isl8192_osl1024_c512": {
+          "input_len": 8192,
+          "output_len": 1024,
+          "concurrency": 512,
+          "output_token_throughput_per_chip": 10514.73,
+          "total_token_throughput_per_chip": 94632.61,
+          "steady_state_decode_throughput_per_chip": 10618.22,
+          "schedule": "mixed_pass",
+          "binding": "hbm",
+          "weights_gib": 56.1741,
+          "kv_cache_gib": 8.4375,
+          "recurrent_state_gib": 11.4478,
+          "total_gib": 76.0593,
+          "status": "ok"
+        }
+      }
+    },
+    "qwen3.5-397b-fp8-tp2-dp4-ep": {
+      "hf_model": "Qwen/Qwen3.5-397B-A17B-FP8",
+      "hardware": "v7x-2x2x1",
+      "num_chips": 4,
+      "num_devices": 8,
+      "sharding": {
+        "tp": 2,
+        "dp": 4,
+        "ep": 8,
+        "pp": 1,
+        "cp": 1
+      },
+      "dtypes": {
+        "weight": "fp8_block",
+        "activation": "a8",
+        "kv_cache": "fp8"
+      },
+      "assumptions": [
+        {
+          "parameter": "request_length_distribution",
+          "assumed": "nominal ISL and OSL (1.0x)",
+          "reason": "Config sets RANDOM_RANGE_RATIO=\"0.8\" with RANGE_RATIO_STYLE=\"min\", sampling request lengths in [0.8x, 1.0x] (mean 0.9x of nominal ISL/OSL). Modeling at nominal lengths lowers the roofline denominator and biases % of roofline upward.",
+          "source": "scripts/vllm/benchmarking/configs/qwen3.5-397b-fp8-tp2-dp4-ep.sh"
+        }
+      ],
+      "cells": {
+        "isl1024_osl8192_c64": {
+          "input_len": 1024,
+          "output_len": 8192,
+          "concurrency": 64,
+          "output_token_throughput_per_chip": 5711.05,
+          "total_token_throughput_per_chip": 6424.93,
+          "steady_state_decode_throughput_per_chip": 5739.61,
+          "schedule": "serialized",
+          "binding": "hbm",
+          "weights_gib": 50.7097,
+          "kv_cache_gib": 2.1094,
+          "recurrent_state_gib": 1.431,
+          "total_gib": 54.2501,
+          "status": "ok"
+        },
+        "isl1024_osl8192_c256": {
+          "input_len": 1024,
+          "output_len": 8192,
+          "concurrency": 256,
+          "output_token_throughput_per_chip": 10954.87,
+          "total_token_throughput_per_chip": 12324.23,
+          "steady_state_decode_throughput_per_chip": 11054.74,
+          "schedule": "mixed_pass",
+          "binding": "hbm",
+          "weights_gib": 50.7097,
+          "kv_cache_gib": 8.4375,
+          "recurrent_state_gib": 5.7239,
+          "total_gib": 64.8711,
+          "status": "ok"
+        },
+        "isl1024_osl8192_c512": {
+          "input_len": 1024,
+          "output_len": 8192,
+          "concurrency": 512,
+          "output_token_throughput_per_chip": 13002.51,
+          "total_token_throughput_per_chip": 14627.82,
+          "steady_state_decode_throughput_per_chip": 13072.33,
+          "schedule": "mixed_pass",
+          "binding": "hbm",
+          "weights_gib": 50.7097,
+          "kv_cache_gib": 16.875,
+          "recurrent_state_gib": 11.4478,
+          "total_gib": 79.0325,
+          "status": "ok"
+        },
+        "isl8192_osl1024_c64": {
+          "input_len": 8192,
+          "output_len": 1024,
+          "concurrency": 64,
+          "output_token_throughput_per_chip": 5393.0,
+          "total_token_throughput_per_chip": 48536.97,
+          "steady_state_decode_throughput_per_chip": 5504.57,
+          "schedule": "mixed_pass",
+          "binding": "hbm",
+          "weights_gib": 50.7097,
+          "kv_cache_gib": 2.1094,
+          "recurrent_state_gib": 1.431,
+          "total_gib": 54.2501,
+          "status": "ok"
+        },
+        "isl8192_osl1024_c256": {
+          "input_len": 8192,
+          "output_len": 1024,
+          "concurrency": 256,
+          "output_token_throughput_per_chip": 10118.89,
+          "total_token_throughput_per_chip": 91070.05,
+          "steady_state_decode_throughput_per_chip": 10214.7,
+          "schedule": "mixed_pass",
+          "binding": "hbm",
+          "weights_gib": 50.7097,
+          "kv_cache_gib": 8.4375,
+          "recurrent_state_gib": 5.7239,
+          "total_gib": 64.8711,
+          "status": "ok"
+        },
+        "isl8192_osl1024_c512": {
+          "input_len": 8192,
+          "output_len": 1024,
+          "concurrency": 512,
+          "output_token_throughput_per_chip": 11849.52,
+          "total_token_throughput_per_chip": 106645.71,
+          "steady_state_decode_throughput_per_chip": 11913.74,
+          "schedule": "mixed_pass",
+          "binding": "hbm",
+          "weights_gib": 50.7097,
+          "kv_cache_gib": 16.875,
+          "recurrent_state_gib": 11.4478,
+          "total_gib": 79.0325,
+          "status": "ok"
+        }
+      }
+    },
+    "qwen3.5-397b-fp8-tp8-dp1-ep": {
+      "hf_model": "Qwen/Qwen3.5-397B-A17B-FP8",
+      "hardware": "v7x-2x2x1",
+      "num_chips": 4,
+      "num_devices": 8,
+      "sharding": {
+        "tp": 8,
+        "dp": 1,
+        "ep": 8,
+        "pp": 1,
+        "cp": 1
+      },
+      "dtypes": {
+        "weight": "fp8_block",
+        "activation": "a8",
+        "kv_cache": "fp8"
+      },
+      "assumptions": [
+        {
+          "parameter": "request_length_distribution",
+          "assumed": "nominal ISL and OSL (1.0x)",
+          "reason": "Config sets RANDOM_RANGE_RATIO=\"0.8\" with RANGE_RATIO_STYLE=\"min\", sampling request lengths in [0.8x, 1.0x] (mean 0.9x of nominal ISL/OSL). Modeling at nominal lengths lowers the roofline denominator and biases % of roofline upward.",
+          "source": "scripts/vllm/benchmarking/configs/qwen3.5-397b-fp8-tp8-dp1-ep.sh"
+        }
+      ],
+      "cells": {
+        "isl1024_osl8192_c64": {
+          "input_len": 1024,
+          "output_len": 8192,
+          "concurrency": 64,
+          "output_token_throughput_per_chip": 6852.27,
+          "total_token_throughput_per_chip": 7708.8,
+          "steady_state_decode_throughput_per_chip": 6893.59,
+          "schedule": "mixed_pass",
+          "binding": "hbm",
+          "weights_gib": 46.6334,
+          "kv_cache_gib": 8.4375,
+          "recurrent_state_gib": 1.431,
+          "total_gib": 56.5019,
+          "status": "ok"
+        },
+        "isl1024_osl8192_c256": {
+          "input_len": 1024,
+          "output_len": 8192,
+          "concurrency": 256,
+          "output_token_throughput_per_chip": 9320.01,
+          "total_token_throughput_per_chip": 10485.01,
+          "steady_state_decode_throughput_per_chip": 9338.87,
+          "schedule": "mixed_pass",
+          "binding": "hbm",
+          "weights_gib": 46.6334,
+          "kv_cache_gib": 33.75,
+          "recurrent_state_gib": 5.7239,
+          "total_gib": 86.1073,
+          "status": "ok"
+        },
+        "isl1024_osl8192_c512": {
+          "input_len": 1024,
+          "output_len": 8192,
+          "concurrency": 512,
+          "weights_gib": 46.6334,
+          "kv_cache_gib": 67.5,
+          "recurrent_state_gib": 11.4478,
+          "total_gib": 125.5812,
+          "status": "oom"
+        },
+        "isl8192_osl1024_c64": {
+          "input_len": 8192,
+          "output_len": 1024,
+          "concurrency": 64,
+          "output_token_throughput_per_chip": 3751.96,
+          "total_token_throughput_per_chip": 33767.6,
+          "steady_state_decode_throughput_per_chip": 5720.2,
+          "schedule": "mixed_pass",
+          "binding": "chain",
+          "weights_gib": 46.6334,
+          "kv_cache_gib": 8.4375,
+          "recurrent_state_gib": 1.431,
+          "total_gib": 56.5019,
+          "status": "ok"
+        },
+        "isl8192_osl1024_c256": {
+          "input_len": 8192,
+          "output_len": 1024,
+          "concurrency": 256,
+          "output_token_throughput_per_chip": 3751.96,
+          "total_token_throughput_per_chip": 33767.6,
+          "steady_state_decode_throughput_per_chip": 7308.01,
+          "schedule": "mixed_pass",
+          "binding": "chain",
+          "weights_gib": 46.6334,
+          "kv_cache_gib": 33.75,
+          "recurrent_state_gib": 5.7239,
+          "total_gib": 86.1073,
+          "status": "ok"
+        },
+        "isl8192_osl1024_c512": {
+          "input_len": 8192,
+          "output_len": 1024,
+          "concurrency": 512,
+          "weights_gib": 46.6334,
+          "kv_cache_gib": 67.5,
+          "recurrent_state_gib": 11.4478,
+          "total_gib": 125.5812,
+          "status": "oom"
+        }
+      }
+    },
+    "glm-5.2-fp8-dp16-ep": {
+      "hf_model": "zai-org/GLM-5.2-FP8",
+      "hardware": "v7x-2x2x2",
+      "num_chips": 8,
+      "num_devices": 16,
+      "sharding": {
+        "tp": 1,
+        "dp": 16,
+        "ep": 16,
+        "pp": 1,
+        "cp": 1
+      },
+      "dtypes": {
+        "weight": "fp8_block",
+        "activation": "a8",
+        "kv_cache": "fp8"
+      },
+      "assumptions": [],
+      "cells": {
+        "isl8192_osl1024_c1024": {
+          "input_len": 8192,
+          "output_len": 1024,
+          "concurrency": 1024,
+          "output_token_throughput_per_chip": 5154.05,
+          "total_token_throughput_per_chip": 46386.48,
+          "steady_state_decode_throughput_per_chip": 16364.82,
+          "schedule": "mixed_pass",
+          "binding": "matmul",
+          "weights_gib": 61.4066,
+          "kv_cache_gib": 26.2024,
+          "total_gib": 87.609,
+          "status": "ok"
+        }
+      }
+    }
+  },
+  "not_modeled": {
+    "qwen3.5-397b-fp8-mtp": {
+      "reason": "speculative_decoding_not_modeled",
+      "detail": "Checked-in repo config scripts/vllm/benchmarking/configs/qwen3.5-397b-fp8-mtp.sh enables MTP speculative decoding."
+    },
+    "gemma-4-31b-it-mtp": {
+      "reason": "speculative_decoding_not_modeled",
+      "detail": "Checked-in repo config scripts/vllm/benchmarking/configs/gemma-4-31b-it-mtp.sh enables MTP speculative decoding."
+    },
+    "llama-3.3-70b-eagle3": {
+      "reason": "speculative_decoding_not_modeled",
+      "detail": "Checked-in repo config scripts/vllm/benchmarking/configs/llama-3.3-70b-eagle3.sh enables EAGLE-3 speculative decoding."
+    },
+    "llama-3-8b-ngram": {
+      "reason": "speculative_decoding_not_modeled",
+      "detail": "Checked-in repo config scripts/vllm/benchmarking/configs/llama-3-8b-ngram.sh enables ngram speculative decoding."
+    },
+    "qwen3-0.6b-ngram": {
+      "reason": "speculative_decoding_not_modeled",
+      "detail": "Checked-in repo config scripts/vllm/benchmarking/configs/qwen3-0.6b-ngram.sh enables ngram speculative decoding."
+    },
+    "qwen3-4b-dflash": {
+      "reason": "speculative_decoding_not_modeled",
+      "detail": "Checked-in repo config scripts/vllm/benchmarking/configs/qwen3-4b-dflash.sh enables DFlash speculative decoding."
+    },
+    "qwen3-4b-dspark": {
+      "reason": "speculative_decoding_not_modeled",
+      "detail": "Checked-in repo config scripts/vllm/benchmarking/configs/qwen3-4b-dspark.sh enables DSpark speculative decoding."
+    },
+    "qwen3.5-35b-fp8-dflash": {
+      "reason": "speculative_decoding_not_modeled",
+      "detail": "Checked-in repo config scripts/vllm/benchmarking/configs/qwen3.5-35b-fp8-dflash.sh enables DFlash speculative decoding."
+    },
+    "kimi-k3-tp32-ep": {
+      "reason": "model_not_modeled",
+      "detail": "Checked-in repo config scripts/vllm/benchmarking/configs/kimi-k3-tp32-ep.sh serves moonshotai/Kimi-K3, which is not yet in vllm_torchtpu.roofline.SUPPORTED_MODELS."
+    },
+    "kimi-k3-tp8-dp4-ep-1p1d": {
+      "reason": "disaggregated_pd_kv_transfer_not_modeled",
+      "detail": "Checked-in repo config scripts/vllm/benchmarking/configs/kimi-k3-tp8-dp4-ep-1p1d.sh runs 1P1D disaggregated serving."
+    },
+    "kimi-k3-tp8-dp4-ep-agentx": {
+      "reason": "disaggregated_pd_kv_transfer_not_modeled",
+      "detail": "Checked-in repo config scripts/vllm/benchmarking/configs/kimi-k3-tp8-dp4-ep-agentx.sh runs 1P1D disaggregated AgentX serving."
+    }
+  }
+}

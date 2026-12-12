@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The sampler-side precompile sweeps (sample_from_logits, gather_logprobs,
-structured_decoding's num_reqs sweep, and thinking_budget's num_reqs +
-verify_logits sweeps): shape order with and without TPU_PARALLEL_PRECOMPILE,
-and why rotating them is safe."""
+structured_decoding's num_reqs sweep, repetition_penalty, and
+thinking_budget's num_reqs + verify_logits sweeps): shape order with and
+without TPU_PARALLEL_PRECOMPILE, and why rotating them is safe."""
 
 import contextlib
 import types
@@ -23,11 +23,17 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config.reasoning import ReasoningConfig
+from vllm.utils.math_utils import cdiv
 
 from tests.runner.precompile_sweep_checks import ops_outside_aten as _ops_outside_aten
-from vllm_torchtpu.layers.adapter.sample import scatter_ops, thinking_budget
+from vllm_torchtpu.layers.adapter.sample import (
+    repetition_penalty,
+    scatter_ops,
+    thinking_budget,
+)
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import CANDIDATE_BLOCK
-from vllm_torchtpu.runner import tpu_runner
+from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
+from vllm_torchtpu.runner import tpu_runner, tpu_runner_async_output
 from vllm_torchtpu.runner.thinking_budget_tracker import ThinkingBudgetTracker
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.structured_decoding import StructuredDecodingManager
@@ -64,12 +70,19 @@ def _runner(seen, speculative=False):
         num_reqs_paddings=PADDINGS,
         num_tokens_paddings=VERIFY_PADDINGS,
         device=torch.device("cpu"),
+        model_config=SimpleNamespace(max_logprobs=5),
         _hidden_states_dtype=torch.float32,
         _precompile_timed=lambda name: contextlib.nullcontext(),
         _dummy_logits=logits,
         _topk_candidate_blocks=lambda: 0,
         sample_from_logits_func=lambda logits, *args, **kwargs: logits,
         gather_logprobs=lambda logits, ids: SimpleNamespace(logprobs=logits),
+        gather_logprobs_for_token_ids=lambda logits, *args: SimpleNamespace(
+            logprobs=logits
+        ),
+        gather_logprobs_with_token_ids=lambda logits, *args: SimpleNamespace(
+            logprobs=logits
+        ),
         structured_decoding_manager=manager,
         speculative_config=(
             SimpleNamespace(num_speculative_tokens=3) if speculative else None
@@ -78,6 +91,9 @@ def _runner(seen, speculative=False):
         _greedy_head_owner=None,
         _thinking_budget=ThinkingBudgetTracker(
             _reasoning_config(), max_num_reqs=PADDINGS[-1], device=torch.device("cpu")
+        ),
+        _repetition_penalty=repetition_penalty_tracker.RepetitionPenaltyTracker(
+            4, PADDINGS[-1], async_scheduling=False, speculative_decoding=False
         ),
     )
     # The real helper; without a speculative config it yields no verify rows.
@@ -92,11 +108,15 @@ SWEEPS = [
     TPUModelRunner._precompile_gather_logprobs,
     TPUModelRunner._precompile_structured_decoding,
     TPUModelRunner._precompile_thinking_budget,
+    TPUModelRunner._precompile_repetition_penalty,
 ]
 
 
 def _sweep(monkeypatch, sweep, flag, rank=3, speculative=False):
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.setattr(
+        repetition_penalty, "apply_repetition_penalty", lambda logits, *_args: logits
+    )
     monkeypatch.setenv("LOCAL_RANK", str(rank))
     # Through the environment, as test_rejection_sampler_sweep does: envs reads
     # it lazily, and undoing a setattr on envs would leave a module attribute
@@ -218,6 +238,23 @@ def test_rotated_sweeps_hold_no_collective():
         logits,
         torch.zeros(n, 1, dtype=torch.int64),
     )
+    graphs += _trace(
+        TPUModelRunner.gather_logprobs_for_token_ids,
+        runner,
+        logits,
+        torch.zeros(n, 1, dtype=torch.int64),
+        torch.zeros(n * 32, dtype=torch.int32),
+        torch.ones(n * 33, dtype=torch.bool),
+    )
+    graphs += _trace(
+        TPUModelRunner.gather_logprobs_with_token_ids,
+        runner,
+        logits,
+        torch.zeros(n, 1, dtype=torch.int64),
+        torch.zeros(n * 32, dtype=torch.int32),
+        torch.ones(n * 33, dtype=torch.bool),
+        torch.zeros(n, dtype=torch.bool),
+    )
     manager = SimpleNamespace(vocab_size=vocab)
     manager._structured_decode = lambda *a: (
         StructuredDecodingManager._structured_decode(manager, *a)
@@ -303,5 +340,26 @@ def test_rotated_sweeps_hold_no_collective():
         next_toks,
         3,
         *kernel_args,
+    )
+    graphs += _trace(
+        repetition_penalty.apply_repetition_penalty,
+        logits,
+        torch.zeros(n, cdiv(vocab, 32), dtype=torch.int32),
+        torch.ones(n, 1),
+    )
+    i32 = torch.int32
+    graphs += _trace(
+        tpu_runner_async_output.subtract_num_rejected_tokens,
+        torch.zeros(n, dtype=i32),
+        torch.zeros(16, dtype=i32),
+        torch.zeros(n, dtype=i32),
+        torch.zeros(n, dtype=i32),
+        torch.zeros(16, dtype=i32),
+    )
+    graphs += _trace(
+        tpu_runner_async_output.extract_draft_token_ids,
+        torch.zeros(16, dtype=i32),
+        torch.zeros(n, dtype=i32),
+        torch.zeros(n, dtype=i32),
     )
     assert [op for gm in graphs for op in _ops_outside_aten(gm)] == []

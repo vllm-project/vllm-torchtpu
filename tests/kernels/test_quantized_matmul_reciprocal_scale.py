@@ -11,20 +11,27 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The quantized-matmul quantize helpers in both of their modes.
+"""The quantized-matmul quantize helpers in both of their modes, for FP8 and
+int8.
 
 By default they keep main's arithmetic (divide by the scale); with
 RECIPROCAL_SCALE they multiply by its reciprocal, and quantize_array also
 guards an all-zero row's scale and clips FP8 before the cast. Both modes are
 checked bit for bit against the formulas written out here, on rows that
-include an all-zero row and values near the FP8 maximum.
+include an all-zero row and values near the FP8 maximum. For int8,
+quantize_block rounds to the nearest integer and quantize_array's cast
+truncates, in both modes.
 
 XLA compiles a division by a per-row scale as a multiply by the scale's
 reciprocal, so on CPU the two forms of the division give the same bits; only
-quantize_array's zero guard and clip show in them. The traced program is what
-a Pallas kernel lowers, so the tests also check that each mode traces its own
-form there.
+quantize_array's zero guard shows in them. Its FP8 clip changes no bit here:
+each row's scale comes from the row's own abs max, as in the kernel, so no
+value passes the FP8 maximum by more than a rounding. The traced program is
+what a Pallas kernel lowers, so the tests also check that each mode traces its
+own form there.
 """
+
+import functools
 
 import jax
 import jax.numpy as jnp
@@ -36,6 +43,18 @@ from vllm_torchtpu.kernels.quantized_matmul import kernel, util
 pytestmark = pytest.mark.cpu_test
 
 FP8 = jnp.float8_e4m3fn
+INT8 = jnp.int8
+
+# Each mode, for FP8 and for int8.
+MODES = pytest.mark.parametrize(
+    "reciprocal,dtype",
+    [
+        pytest.param(False, FP8, id="main"),
+        pytest.param(True, FP8, id="reciprocal"),
+        pytest.param(False, INT8, id="main-int8"),
+        pytest.param(True, INT8, id="reciprocal-int8"),
+    ],
+)
 
 
 @pytest.fixture
@@ -69,46 +88,58 @@ def _rows(seed=0):
 
 
 def _bits(a):
-    return np.asarray(a).view(np.uint8 if a.dtype == FP8 else np.uint32)
+    a = np.asarray(a)
+    return a.view(f"u{a.dtype.itemsize}")
+
+
+def _dtype_max(dtype):
+    floating = jnp.issubdtype(dtype, jnp.floating)
+    return float((jnp.finfo if floating else jnp.iinfo)(dtype).max)
 
 
 # ---- quantize_array (per row, inside the quantized-matmul kernel) ----
 
 
-def _array_main(x, x_abs_max, dtype_max):
-    scale = jnp.transpose(x_abs_max / dtype_max)
-    return (x / scale).astype(FP8), scale.astype(jnp.float32)
+def _array_main(x, x_abs_max, dtype):
+    scale = jnp.transpose(x_abs_max / _dtype_max(dtype))
+    return (x / scale).astype(dtype), scale.astype(jnp.float32)
 
 
-def _array_reciprocal(x, x_abs_max, dtype_max):
+def _array_reciprocal(x, x_abs_max, dtype):
+    dtype_max = _dtype_max(dtype)
     scale = jnp.transpose(x_abs_max * (1.0 / dtype_max))
     scale = jnp.where(scale == 0, 1.0, scale)
-    x_s = jnp.clip(x * (jnp.float32(1.0) / scale), -dtype_max, dtype_max)
-    return x_s.astype(FP8), scale.astype(jnp.float32)
+    x_s = x * (jnp.float32(1.0) / scale)
+    if jnp.issubdtype(dtype, jnp.floating):
+        x_s = jnp.clip(x_s, -dtype_max, dtype_max)
+    return x_s.astype(dtype), scale.astype(jnp.float32)
 
 
-@pytest.mark.parametrize("reciprocal", [False, True], ids=["main", "reciprocal"])
-def test_quantize_array_matches_its_mode(mode, reciprocal):
+@MODES
+def test_quantize_array_matches_its_mode(mode, reciprocal, dtype):
     mode(reciprocal)
     x = _rows()
     x_abs_max = jnp.transpose(jnp.max(jnp.abs(x), axis=1, keepdims=True))
-    dtype_max = float(jnp.finfo(FP8).max)
-    want = (_array_reciprocal if reciprocal else _array_main)(x, x_abs_max, dtype_max)
-    got = kernel.quantize_array(x, x_abs_max, FP8)
+    want = (_array_reciprocal if reciprocal else _array_main)(x, x_abs_max, dtype)
+    got = kernel.quantize_array(x, x_abs_max, dtype)
     for g, w in zip(got, want, strict=True):
         np.testing.assert_array_equal(_bits(g), _bits(w))
 
 
 def test_the_array_modes_differ_on_these_rows():
     """Without rows where the formulas disagree, the bit test of each mode
-    could not tell which branch ran (here: the all-zero row, which main's
-    arithmetic turns into NaN)."""
+    could not tell which branch ran (here: the all-zero row, whose scale is 0
+    in main's arithmetic and 1 with the guard, and which main's FP8 cast turns
+    into NaN)."""
     x = _rows()
     x_abs_max = jnp.transpose(jnp.max(jnp.abs(x), axis=1, keepdims=True))
-    dtype_max = float(jnp.finfo(FP8).max)
-    a = _array_main(x, x_abs_max, dtype_max)[0]
-    b = _array_reciprocal(x, x_abs_max, dtype_max)[0]
-    assert not np.array_equal(_bits(a), _bits(b))
+    for dtype in (FP8, INT8):
+        a = _array_main(x, x_abs_max, dtype)
+        b = _array_reciprocal(x, x_abs_max, dtype)
+        differ = [
+            not np.array_equal(_bits(u), _bits(v)) for u, v in zip(a, b, strict=True)
+        ]
+        assert any(differ), dtype
 
 
 def _full_shape_ops(fn, x):
@@ -125,24 +156,24 @@ def _full_shape_ops(fn, x):
     }
 
 
-def _quantize_array(x):
+def _quantize_array(x, dtype):
     x_abs_max = jnp.transpose(jnp.max(jnp.abs(x), axis=1, keepdims=True))
-    return kernel.quantize_array(x, x_abs_max, FP8)
+    return kernel.quantize_array(x, x_abs_max, dtype)
 
 
-def _quantize_block(x):
-    return util.quantize_block(x, axis=1, target_dtype=FP8)
+def _quantize_block(x, dtype):
+    return util.quantize_block(x, axis=1, target_dtype=dtype)
 
 
 @pytest.mark.parametrize(
     "fn", [_quantize_array, _quantize_block], ids=["array", "block"]
 )
-@pytest.mark.parametrize("reciprocal", [False, True], ids=["main", "reciprocal"])
-def test_each_mode_traces_its_own_division(mode, fn, reciprocal):
+@MODES
+def test_each_mode_traces_its_own_division(mode, fn, reciprocal, dtype):
     """Main's arithmetic divides the data by the scale; the reciprocal form
     divides only the per-row scale and multiplies the data by it."""
     mode(reciprocal)
-    ops = _full_shape_ops(fn, _rows())
+    ops = _full_shape_ops(functools.partial(fn, dtype=dtype), _rows())
     if reciprocal:
         assert "mul" in ops and "div" not in ops, ops
     else:
@@ -156,26 +187,31 @@ def test_the_default_is_mains_arithmetic():
 # ---- quantize_block (per block, the activation and weight quantizer) ----
 
 
-def _block_main(x, dtype_max, dtype_min):
+def _block_main(x, dtype):
+    dtype_max, dtype_min = util.get_max_min(dtype)
     scale = jnp.max(jnp.abs(x), axis=1, keepdims=True) / dtype_max
     scale = jnp.where(scale == 0, 1.0, scale)
-    return (x / scale).clip(dtype_min, dtype_max).astype(FP8), scale
+    if jnp.issubdtype(dtype, jnp.floating):
+        return (x / scale).clip(dtype_min, dtype_max).astype(dtype), scale
+    return jnp.round(x / scale).astype(dtype), scale
 
 
-def _block_reciprocal(x, dtype_max, dtype_min):
+def _block_reciprocal(x, dtype):
+    dtype_max, dtype_min = util.get_max_min(dtype)
     scale = jnp.max(jnp.abs(x), axis=1, keepdims=True) / dtype_max
     scale = jnp.where(scale == 0, 1.0, scale)
-    q = jnp.clip(x * (jnp.float32(1.0) / scale), dtype_min, dtype_max)
-    return q.astype(FP8), scale
+    x_s = x * (jnp.float32(1.0) / scale)
+    if jnp.issubdtype(dtype, jnp.floating):
+        return jnp.clip(x_s, dtype_min, dtype_max).astype(dtype), scale
+    return jnp.round(x_s).astype(dtype), scale
 
 
-@pytest.mark.parametrize("reciprocal", [False, True], ids=["main", "reciprocal"])
-def test_quantize_block_matches_its_mode(mode, reciprocal):
+@MODES
+def test_quantize_block_matches_its_mode(mode, reciprocal, dtype):
     mode(reciprocal)
     x = _rows(seed=1)
-    dtype_max, dtype_min = util.get_max_min(FP8)
-    want = (_block_reciprocal if reciprocal else _block_main)(x, dtype_max, dtype_min)
-    got = util.quantize_block(x, axis=1, target_dtype=FP8)
+    want = (_block_reciprocal if reciprocal else _block_main)(x, dtype)
+    got = util.quantize_block(x, axis=1, target_dtype=dtype)
     for g, w in zip(got, want, strict=True):
         np.testing.assert_array_equal(_bits(g), _bits(w))
 

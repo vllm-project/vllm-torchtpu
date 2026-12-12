@@ -27,15 +27,10 @@ import numpy as np
 import pytest
 import torch
 
-from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
 )
-from vllm_torchtpu.runner.tpu_runner import (
-    SUBTRACT_INDEX_CACHE_SIZE,
-    TPUModelRunner,
-    _rejected_count_indices,
-)
+from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 SRC = (
     pathlib.Path(__file__).resolve().parents[2]
@@ -65,33 +60,6 @@ def test_no_non_blocking_upload_of_a_temporary_remains():
         "reshape(-1).to(\n                runner.device, non_blocking=True" not in src
     )
     assert "unsqueeze(1).to(logits.device, non_blocking=True)" not in src
-
-
-def test_rejected_count_indices_mark_each_requests_rows_and_are_cached():
-    """Each request with a previous-step position gets it in its request row
-    and in each of its token rows; the rest, padding included, get -1. A
-    repeated layout returns the cached tensors; a full cache evicts the
-    layout it stored first."""
-    cache = BoundedCache(SUBTRACT_INDEX_CACHE_SIZE)
-    cpu = torch.device("cpu")
-    pairs = ((0, 2), (None, 3), (1, 1))
-    seq_idx, pos_idx, mask = _rejected_count_indices(cache, cpu, pairs, 4, 8)
-    assert seq_idx.tolist() == [0, -1, 1, -1]
-    assert pos_idx.tolist() == [0, 0, -1, -1, -1, 1, -1, -1]
-    assert mask.tolist() == [True, False, True]
-    again = _rejected_count_indices(cache, cpu, pairs, 4, 8)
-    assert again[0] is seq_idx and again[1] is pos_idx and again[2] is mask
-    # Another padded size is another layout.
-    assert _rejected_count_indices(cache, cpu, pairs, 4, 16)[1].tolist() == (
-        [0, 0, -1, -1, -1, 1] + [-1] * 10
-    )
-
-    cache = BoundedCache(SUBTRACT_INDEX_CACHE_SIZE)
-    for k in range(260):
-        _rejected_count_indices(cache, cpu, ((k, 1),), 1, 1)
-    assert len(cache) == SUBTRACT_INDEX_CACHE_SIZE == 256
-    assert (1, 1, ((3, 1),)) not in cache
-    assert (1, 1, ((4, 1),)) in cache and (1, 1, ((259, 1),)) in cache
 
 
 def test_padded_sampling_params_pad_neutrally():

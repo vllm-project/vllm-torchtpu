@@ -71,6 +71,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     fused_moe_gmm,
     prebuild_fused_moe_kernel,
     quantize_native_fp4_kmajor,
+    resolve_activation_name,
 )
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
@@ -127,27 +128,24 @@ class VllmMxfp4Config(Mxfp4Config, VllmQuantConfig):
         """
         if isinstance(layer, LinearBase):
             # MXFP4 only quantizes MoE layers, not linear layers.
-            # For linear layers (attention projections, etc.), use unquantized method.
-            if self.ignored_layers and is_layer_skipped(
-                prefix=prefix,
-                ignored_layers=self.ignored_layers,
-                fused_mapping=self.packed_modules_mapping,
-            ):
-                from vllm_torchtpu.layers.adapter.quantization.unquantized import (
-                    VllmUnquantizedLinearMethod,
-                )
-
-                return VllmUnquantizedLinearMethod()
-            # MXFP4 linear layer is not implemented - use unquantized
-            logger.warning_once(
-                "MXFP4 linear layer is not implemented on TPU - "
-                "using unquantized linear method."
-            )
+            # Delegate to unquantized dispatch (which honors QUANTIZE_ON_LOAD_PREFIXES).
             from vllm_torchtpu.layers.adapter.quantization.unquantized import (
-                VllmUnquantizedLinearMethod,
+                VllmUnquantizedConfig,
             )
 
-            return VllmUnquantizedLinearMethod()
+            if not (
+                self.ignored_layers
+                and is_layer_skipped(
+                    prefix=prefix,
+                    ignored_layers=self.ignored_layers,
+                    fused_mapping=self.packed_modules_mapping,
+                )
+            ):
+                logger.warning_once(
+                    "MXFP4 linear layer is not implemented on TPU - "
+                    "falling back to unquantized linear dispatch."
+                )
+            return VllmUnquantizedConfig.get_quant_method(self, layer, prefix)
 
         elif isinstance(layer, RoutedExperts):
             # RoutedExperts is the main use case for MXFP4 (MoE models like GPT-OSS)
@@ -197,11 +195,6 @@ def _dequantize_mxfp4_packed_on_device(
     return dequantize_tensor(unpacked, scale, axis, out_dtype)
 
 
-def _get_activation_str(activation) -> str:
-    """Convert MoEActivation enum or string to plain string."""
-    return activation.value if hasattr(activation, "value") else str(activation)
-
-
 class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
     """
     TPU-specific implementation of MXFP4 MoE quantization.
@@ -240,7 +233,7 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
     def _resolve_tpu_activation(self, layer) -> str:
         # Deliberately not get_fused_moe_activation: that also encodes the
         # situ beta parameters, which this kernel path does not take.
-        return _get_activation_str(layer.activation)
+        return resolve_activation_name(layer.activation)
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
         assert isinstance(layer, RoutedExperts)
@@ -310,6 +303,7 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
         prebuild_fused_moe_kernel(
+            topk_weights_float32=self._tpu_topk_weights_float32,
             topk=layer.moe_config.experts_per_token,
             activation=activation_str,
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
@@ -338,10 +332,15 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
         # input_ids is forwarded for DeepSeek-V4 hash routing; mxfp4 is the only
         # method that supplies it, matching the pre-consolidation behavior.
         topk_weights, topk_ids = moe_routing.route(
-            layer, x, router_logits, input_ids=input_ids
+            layer,
+            x,
+            router_logits,
+            input_ids=input_ids,
+            topk_weights_float32=self._tpu_topk_weights_float32,
         )
 
         kwargs = {
+            "topk_weights_float32": self._tpu_topk_weights_float32,
             "hidden_states": x,
             "w1": layer.w13_weight,
             "w2": layer.w2_weight,
@@ -357,7 +356,10 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
             "rhs_quant_dtype": self.rhs_quant_dtype,
         }
         if enable_pipelined_collective_and_compute():
-            return pipelined_fused_moe_gmm(**kwargs)
+            return pipelined_fused_moe_gmm(
+                **kwargs,
+                is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+            )
 
         return fused_moe_gmm(**kwargs)
 
@@ -693,6 +695,7 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(layer, device=device)
         prebuild_fused_moe_kernel(
+            topk_weights_float32=self._tpu_topk_weights_float32,
             topk=layer.moe_config.experts_per_token,
             activation=activation_str,
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
@@ -757,5 +760,6 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
                 router_logits,
                 score_bias_operand(layer),
                 hash_topk_ids_operand(layer, input_ids),
+                is_sequence_parallel=layer.moe_config.is_sequence_parallel,
             )
         return super()._forward_monolithic_tpu(layer, x, router_logits, input_ids)

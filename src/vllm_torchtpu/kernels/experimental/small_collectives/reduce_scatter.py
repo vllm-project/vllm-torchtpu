@@ -88,21 +88,9 @@ def small_reduce_scatter(
 
 
 def _hier_reduce_scatter(x, n, axis, rank, collective_id, order):
-    """2-stage topology-aware Reduce-Scatter on 8 cores (4 chips x 2 cores/chip):
-    Stage 1 (Intra-chip): Core `me` pushes the 4 blocks belonging to
-      `partner = me ^ 1`'s subcore parity (the blocks for cores
-      `r = 2*c + (1 - subcore)`, c in 0..3) to `s1_recv` on `partner`, and sums
-      its own 4 parity blocks (cores `r = 2*c + subcore`) with `s1_recv` into
-      `chip_blocks`. The block for core r is block `order[r]` of `x`.
-    Stage 2 (Inter-chip): Core `me` pushes `chip_blocks[c]` for `c != chip` to
-      `(c << 1) | subcore` (3 inter-chip DMAs vs 6 in flat reduce-scatter) and
-      sums the 4 chip blocks into `o_ref`.
-
-    The stage-1 partial sums are rounded to the input dtype before stage 2,
-    which sums in float32 and rounds once more: two roundings in all, the
-    bound the kernel tests check. Which cores share a chip affects only speed:
-    every core's data is summed exactly once for any placement of the cores.
-    """
+    """8 cores: each core sums its chip's blocks of its subcore parity with its
+    partner's (``me ^ 1``), rounds to bf16, then sums the 4 chips' partials; core r
+    gets block ``order[r]``. Placement only affects speed: each block sums once."""
     total, hidden = x.shape
     rows = total // n
     dict_ids = rank is not None

@@ -70,6 +70,7 @@ def _runner(tokens, most_model_len, manager):
             num_computed_tokens_cpu=np.zeros(n, dtype=np.int32),
         ),
         most_model_len=most_model_len,
+        uses_mrope=False,
         pcp_manager=manager,
         num_reqs_max_model_len=MAX_MODEL_LEN_REQS,
         num_reqs_most_model_len=MOST_MODEL_LEN_REQS,

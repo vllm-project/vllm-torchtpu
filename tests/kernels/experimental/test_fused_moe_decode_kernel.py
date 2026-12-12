@@ -11,11 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""8-device parity for the fused MoE decode kernel (routed + shared expert +
-in-kernel all-reduce, or its all-to-all + local sum DP mode), with the experts
-TP-sliced (every rank holds all E) or EP-sharded (rank r holds global experts
-[r*E, (r+1)*E)), whole or streamed in intermediate blocks; the shared expert is
-always a TP slice, gated (Qwen3.5) or ungated with a routed scale (GLM-5.2)."""
+"""1-device (n_ranks=1) and 8-device parity for the fused MoE decode kernel
+(routed + shared expert + in-kernel all-reduce or local-only epilogue, or its
+all-to-all + local sum DP mode), with the experts TP-sliced (every rank holds
+all E) or EP-sharded (rank r holds global experts [r*E, (r+1)*E)), whole or
+streamed in intermediate blocks; the shared expert is always a TP slice, gated
+(Qwen3.5) or ungated with a routed scale (GLM-5.2)."""
 
 import functools
 
@@ -33,20 +34,17 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
 )
 from vllm_torchtpu.layers.adapter import fused_moe_decode as adapter
 
-pytestmark = pytest.mark.multichip
-
 N, H, INTER, INTER_S, E, TOPK = 8, 1024, 256, 128, 64, 10
 F8 = jnp.float8_e4m3fn
 GLM_SCALE = 2.5  # GLM-5.2's routed_scaling_factor
 
 
-@pytest.fixture(scope="module")
-def setup():
-    if jax.default_backend() != "tpu" or jax.device_count() < N:
-        pytest.skip("requires 8 TPU devices")
-    mesh = Mesh(np.asarray(jax.devices()[:N]), ("d",))
+def _make_setup(n_ranks: int):
+    if jax.default_backend() != "tpu" or jax.device_count() < n_ranks:
+        pytest.skip(f"requires {n_ranks} TPU device(s)")
+    mesh = Mesh(np.asarray(jax.devices()[:n_ranks]), ("d",))
     sh = NamedSharding(mesh, P("d"))
-    rank = jax.device_put(np.arange(N, dtype=np.int32).reshape(N, 1), sh)
+    rank = jax.device_put(np.arange(n_ranks, dtype=np.int32).reshape(n_ranks, 1), sh)
 
     def gen(r):
         ks = jax.random.split(jax.random.fold_in(jax.random.key(3), r[0, 0]), 4)
@@ -82,6 +80,22 @@ def setup():
         NamedSharding(mesh, P()),
     )
     return mesh, sh, rank, weights, shared_gate_weight
+
+
+@pytest.fixture(scope="module")
+def setup():
+    return _make_setup(N)
+
+
+@pytest.fixture(
+    scope="module",
+    params=[
+        pytest.param(1, marks=pytest.mark.tpu_test),
+        pytest.param(N, marks=pytest.mark.multichip),
+    ],
+)
+def setup_n(request):
+    return request.param, _make_setup(request.param)
 
 
 def _ffn(x, w1, w1_scale, w2, w2_scale):
@@ -160,6 +174,7 @@ def _fused(
     ep=False,
     glm=False,
     i_block=None,
+    n_ranks=N,
 ):
     return fused_moe_decode(
         rank.reshape(-1),
@@ -175,7 +190,7 @@ def _fused(
         None if glm else shared_gate_weight,
         tw,
         ti,
-        n_ranks=N,
+        n_ranks=n_ranks,
         expert_start=rank.reshape(()) * E if ep else None,
         routed_scale=GLM_SCALE if glm else 1.0,
         i_block=i_block,
@@ -198,6 +213,7 @@ def _fallback(
     ti,
     ep=False,
     glm=False,
+    n_ranks=N,
 ):
     """The adapter's per-rank body with every token count above its cap: the GMM
     MoE + shared expert + psum path that replaces the kernel above it."""
@@ -215,7 +231,7 @@ def _fallback(
         shared_gate_weight,
         tw,
         ti,
-        n_ranks=N,
+        n_ranks=n_ranks,
         topk=TOPK,
         expert_parallel=ep,
         max_tokens=1,
@@ -224,13 +240,13 @@ def _fallback(
     )
 
 
-def _inputs(setup, m, ep, padded, seed):
+def _inputs(setup, m, ep, padded, seed, *, n_ranks=N):
     """(run, ids): random routing for m tokens, replicated on every rank;
-    run(fn) gives each rank's output, [N, m, H]."""
+    run(fn) gives each rank's output, [n_ranks, m, H]."""
     mesh, sh, rank, weights, shared_gate_weight = setup
     rng = np.random.default_rng(seed)
     x = rng.normal(size=(m, H)).astype(np.float32)
-    n_global = N * E if ep else E
+    n_global = n_ranks * E if ep else E
     ids = np.stack(
         [rng.choice(n_global, TOPK, replace=False) for _ in range(m)]
     ).astype(np.int32)
@@ -239,11 +255,11 @@ def _inputs(setup, m, ep, padded, seed):
         tw[m - 3 :] = 0
     args = (
         rank,
-        jax.device_put(jnp.tile(jnp.asarray(x, jnp.bfloat16), (N, 1)), sh),
+        jax.device_put(jnp.tile(jnp.asarray(x, jnp.bfloat16), (n_ranks, 1)), sh),
         *weights,
         shared_gate_weight,
-        jax.device_put(jnp.tile(jnp.asarray(tw, jnp.bfloat16), (N, 1)), sh),
-        jax.device_put(jnp.tile(jnp.asarray(ids), (N, 1)), sh),
+        jax.device_put(jnp.tile(jnp.asarray(tw, jnp.bfloat16), (n_ranks, 1)), sh),
+        jax.device_put(jnp.tile(jnp.asarray(ids), (n_ranks, 1)), sh),
     )
     specs = (P("d"),) * 10 + (P(), P("d"), P("d"))
 
@@ -253,7 +269,7 @@ def _inputs(setup, m, ep, padded, seed):
                 fn, mesh=mesh, in_specs=specs, out_specs=P("d"), check_vma=False
             )
         )(*args)
-        return np.asarray(out.astype(jnp.float32)).reshape(N, m, H)
+        return np.asarray(out.astype(jnp.float32)).reshape(n_ranks, m, H)
 
     return run, ids
 
@@ -277,16 +293,19 @@ def _max_rel(a, ref):
 @pytest.mark.parametrize("padded", [False, True])
 @pytest.mark.parametrize("ep", [False, True])
 @pytest.mark.parametrize("path", ["kernel", "blocked", "gmm_fallback"])
-def test_matches_decomposed_layer(setup, m, padded, ep, path):
+def test_matches_decomposed_layer(setup_n, m, padded, ep, path):
+    n_ranks, setup = setup_n
     if path != "kernel" and padded:
         pytest.skip("one padded case per mode")
     if path == "gmm_fallback" and m != 32:
         pytest.skip("one fallback case per mode")
-    run, ids = _inputs(setup, m, ep, padded, seed=m)
+    if n_ranks == 1 and ep:
+        pytest.skip("EP requires multiple ranks")
+    run, ids = _inputs(setup, m, ep, padded, seed=m, n_ranks=n_ranks)
     fn = _PATHS[path]
-    got = run(functools.partial(fn, ep=ep))
+    got = run(functools.partial(fn, ep=ep, n_ranks=n_ranks))
     ref = run(functools.partial(_reference, ep=ep))
-    assert all(np.array_equal(got[0], got[r]) for r in range(N)), "ranks disagree"
+    assert all(np.array_equal(got[0], got[r]) for r in range(n_ranks)), "ranks disagree"
     assert np.isfinite(got).all()
     # FP8 activations and a BF16 all-reduce against f32 math: a few percent per row.
     assert _max_rel(got[0], ref[0]) < 0.08
@@ -296,6 +315,7 @@ def test_matches_decomposed_layer(setup, m, padded, ep, path):
     assert _max_rel(got[0], broken[0]) > 0.08
 
 
+@pytest.mark.multichip
 @pytest.mark.parametrize("path", ["kernel", "blocked", "gmm_fallback"])
 def test_glm_ungated_shared_expert_routed_scale(setup, path):
     """GLM-5.2 under EP: no shared-expert gate and routed_scaling_factor 2.5 on
@@ -311,12 +331,13 @@ def test_glm_ungated_shared_expert_routed_scale(setup, path):
     assert _max_rel(got[0], wrong[0]) > 0.08
 
 
+@pytest.mark.tpu_test
 def test_vmem_bound_matches_build_limits():
     """The arming gate's estimate against the Qwen3.5-397B-A17B-FP8 sweep at 8
     ranks: TP (512 experts, i 128) builds at 512 tokens and not 1024; EP (64
     experts, i 1024) builds at 256 and not 512, both with whole experts at any
     token count. GLM-5.2 EP16 (16 experts of i 2048) streams blocks and fits the
-    default cap of 256."""
+    default cap of 256. At n_ranks=1, collective scratch buffers are omitted."""
     if jax.default_backend() != "tpu":
         pytest.skip("requires a TPU")
     from jax.experimental.pallas import tpu as pltpu
@@ -331,34 +352,43 @@ def test_vmem_bound_matches_build_limits():
         assert plan_weight_ring(m, 4096, 1024, 128, 64, 8, F8)[0] is None
     assert plan_weight_ring(16, 6144, 2048, 128, 16, 16, F8) == (256, 6)
     assert vmem_bytes(256, 6144, 2048, 128, 16, 16, F8) <= have
+    # TP=1 Qwen3.5-35B-A3B shape fits default cap and omits collective scratch
+    # (acc_bf16 [m, h] + recv [n, m, h/n] + red [m, h/n] in bf16).
+    vmem_1 = vmem_bytes(256, 2048, 512, 512, 256, 1, F8)
+    vmem_8 = vmem_bytes(256, 2048, 512, 512, 256, 8, F8)
+    assert vmem_1 <= have
+    assert vmem_8 - vmem_1 == 256 * (2 * 2048 + 2048 // 8) * 2
 
 
 @pytest.mark.parametrize("m", [8, 32, 128])
 @pytest.mark.parametrize("ep", [False, True])
 @pytest.mark.parametrize("i_block", [None, 128])
-def test_scatter_rows_is_own_slice_of_all_reduce(setup, m, ep, i_block):
+def test_scatter_rows_is_own_slice_of_all_reduce(setup_n, m, ep, i_block):
     """scatter_rows=True (DP attention: all-to-all + local sum, no all-gather)
-    returns on rank r exactly rows [r*m/N, (r+1)*m/N) of the all-reduce mode's
-    output. The BF16 wire (m/N % 16 == 0) is bit-identical; the FP32 wire used
+    returns on rank r exactly rows [r*m/n, (r+1)*m/n) of the all-reduce mode's
+    output. The BF16 wire (m/n % 16 == 0) is bit-identical; the FP32 wire used
     for small row counts differs only by the all-reduce's BF16 rounding.
     i_block: the same in blocked mode."""
+    n_ranks, setup = setup_n
     if i_block and m != 128:
         pytest.skip("one blocked case per mode")
+    if n_ranks == 1 and ep:
+        pytest.skip("EP requires multiple ranks")
     mesh, sh, rank, weights, shared_gate_weight = setup
     rng = np.random.default_rng(100 + m)
     x = rng.normal(size=(m, H)).astype(np.float32)
-    n_global = N * E if ep else E
+    n_global = n_ranks * E if ep else E
     ids = np.stack(
         [rng.choice(n_global, TOPK, replace=False) for _ in range(m)]
     ).astype(np.int32)
     tw = rng.dirichlet(np.ones(TOPK), size=m).astype(np.float32)
     args = (
         rank,
-        jax.device_put(jnp.tile(jnp.asarray(x, jnp.bfloat16), (N, 1)), sh),
+        jax.device_put(jnp.tile(jnp.asarray(x, jnp.bfloat16), (n_ranks, 1)), sh),
         *weights,
         shared_gate_weight,
-        jax.device_put(jnp.tile(jnp.asarray(tw, jnp.bfloat16), (N, 1)), sh),
-        jax.device_put(jnp.tile(jnp.asarray(ids), (N, 1)), sh),
+        jax.device_put(jnp.tile(jnp.asarray(tw, jnp.bfloat16), (n_ranks, 1)), sh),
+        jax.device_put(jnp.tile(jnp.asarray(ids), (n_ranks, 1)), sh),
     )
     specs = (P("d"),) * 10 + (P(), P("d"), P("d"))
 
@@ -367,7 +397,7 @@ def test_scatter_rows_is_own_slice_of_all_reduce(setup, m, ep, i_block):
             rank.reshape(-1),
             x,
             *rest,
-            n_ranks=N,
+            n_ranks=n_ranks,
             expert_start=rank.reshape(()) * E if ep else None,
             scatter_rows=scatter_rows,
             i_block=i_block,
@@ -385,11 +415,11 @@ def test_scatter_rows_is_own_slice_of_all_reduce(setup, m, ep, i_block):
         )(*args)
         return np.asarray(out.astype(jnp.float32))
 
-    full = run(False).reshape(N, m, H)[0]
+    full = run(False).reshape(n_ranks, m, H)[0]
     own = run(True)
     assert own.shape == (m, H)
     assert np.isfinite(own).all()
-    if (m // N) % 16 == 0:
+    if (m // n_ranks) % 16 == 0:
         np.testing.assert_array_equal(own, full)
     else:
         rel = np.linalg.norm(own - full, axis=1) / np.maximum(
