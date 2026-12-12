@@ -84,9 +84,9 @@ class NonepMoEConfig:
             )
         if self.gmm_bucket < 0:
             raise ValueError(f"gmm_bucket={self.gmm_bucket}: must be >= 0")
-        if self.gmm_experts_per_visit not in (1, 2):
+        if self.gmm_experts_per_visit not in (1, 2, 4):
             raise ValueError(
-                f"gmm_experts_per_visit={self.gmm_experts_per_visit}: expected 1 or 2"
+                f"gmm_experts_per_visit={self.gmm_experts_per_visit}: expected 1, 2 or 4"
             )
         if not 0.0 <= self.combine_tc_share < 1.0:
             raise ValueError(

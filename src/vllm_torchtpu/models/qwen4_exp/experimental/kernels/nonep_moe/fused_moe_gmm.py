@@ -286,6 +286,9 @@ def gmm_wrapper(
         jnp.issubdtype(rhs.dtype, jnp.floating)
         and jax.dtypes.itemsize_bits(rhs.dtype) == 4
     )
+    # Four-expert visits are validated only in the fused MLP (gmm_mlp_v2); the
+    # unfused GMMs visit two experts (same output bits).
+    experts_per_visit = min(experts_per_visit, 2)
     return gmm_v2(
         lhs=lhs,
         rhs=rhs,
@@ -1517,7 +1520,9 @@ def fused_moe_func(
                 "MoE sc_fp8 dispatch not applicable here; sc_padded.", scope="process"
             )
 
-    # Expert-range chunked dispatch (SparseCore gather + fused MLP per chunk).
+    # Expert-range chunked dispatch (SparseCore gather + fused MLP per chunk);
+    # chunks hold whole multi-expert visits.
+    visit = max(2, nonep_gmm_experts_per_visit)
     chunks = (
         nonep_dispatch_chunks
         if nonep_dispatch_chunks > 1
@@ -1525,7 +1530,7 @@ def fused_moe_func(
         and not return_rows
         and use_sparse_core
         and nonep_gather in ("sc_padded", "sc_fp8")
-        and w1.shape[0] % (2 * nonep_dispatch_chunks) == 0
+        and w1.shape[0] % (visit * nonep_dispatch_chunks) == 0
         and hidden_states.shape[1] == padded_hidden_size
         else 1
     )
@@ -1542,15 +1547,16 @@ def fused_moe_func(
     if chunks > 1:
         e = w1.shape[0]
         c0 = nonep_chunk0_experts
-        if c0 and (c0 % 2 or c0 >= e):
+        if c0 and (c0 % visit or c0 >= e):
             logger.warning_once(
-                "TPU_MOE_NONEP_CHUNK0_EXPERTS=%d is not an even count below %d "
+                "TPU_MOE_NONEP_CHUNK0_EXPERTS=%d is not a multiple of %d below %d "
                 "experts; the chunks split evenly.",
                 c0,
+                visit,
                 e,
             )
             c0 = 0
-        chunk_bounds = nonep_chunk_bounds(e, chunks, c0, align=2)
+        chunk_bounds = nonep_chunk_bounds(e, chunks, c0, align=visit)
 
     (
         x,

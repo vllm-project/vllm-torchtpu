@@ -737,6 +737,19 @@ def test_nonep_chunk_bounds_and_route_bounds():
         )
 
 
+def test_unfused_gmm_visits_at_most_two_experts(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        fused_moe_gmm, "gmm_v2", lambda **kw: seen.append(kw.get("experts_per_visit"))
+    )
+    w = jax.ShapeDtypeStruct((8, 256, 256), jnp.float8_e4m3fn)
+    for e in (2, 4):
+        fused_moe_gmm.gmm_wrapper(
+            None, w, None, None, None, jnp.zeros((1,), jnp.int32), experts_per_visit=e
+        )
+    assert seen == [2, 2]
+
+
 def test_chunk_bounds_round_inner_bounds_to_whole_visits():
     assert fused_moe_gmm.nonep_chunk_bounds(512, 4, 64, align=2) == (
         0,
@@ -746,6 +759,13 @@ def test_chunk_bounds_round_inner_bounds_to_whole_visits():
         512,
     )
     assert fused_moe_gmm.nonep_chunk_bounds(512, 2, 64, align=2) == (0, 64, 512)
+    assert fused_moe_gmm.nonep_chunk_bounds(512, 4, 64, align=4) == (
+        0,
+        64,
+        212,
+        360,
+        512,
+    )
 
 
 def test_tc_share_tokens_leave_the_sparsecore_an_aligned_tail(monkeypatch):
@@ -1122,12 +1142,14 @@ def test_sub_expert_window_covers_the_rows_inside_the_tile(tile_m, bucket_base):
     )
 
 
-def test_check_experts_per_visit_accepts_only_epv2():
+def test_check_experts_per_visit_accepts_only_epv2_and_epv4():
     ok = dict(size_group=512, size_lhs_group=512, size_k=640, tile_k=640)
     gmm_v2.check_experts_per_visit(2, **ok)
+    gmm_v2.check_experts_per_visit(4, **ok)
     for e, bad in (
         (3, {}),
-        (4, {}),
+        (8, {}),
+        (4, dict(size_group=510, size_lhs_group=510)),
         (2, dict(size_group=511, size_lhs_group=511)),
         (2, dict(size_lhs_group=1024)),
         (2, dict(tile_k=320)),
@@ -1137,7 +1159,7 @@ def test_check_experts_per_visit_accepts_only_epv2():
 
 
 def test_gmm_mlp_v2_rejects_unsupported_inputs(monkeypatch):
-    """gmm_mlp_v2 raises ValueError (triggering fallback) for E=4, compact
+    """gmm_mlp_v2 raises ValueError (triggering fallback) for E=3, compact
     uint8 scales, packed sub-byte weights, padded w1, and mismatched tiles."""
     _pin_tpu_7x(monkeypatch)
     x = jax.ShapeDtypeStruct((640, 256), jnp.bfloat16)
@@ -1150,7 +1172,7 @@ def test_gmm_mlp_v2_rejects_unsupported_inputs(monkeypatch):
     with pytest.raises(ValueError, match="experts_per_visit"):
         jax.eval_shape(
             lambda a, b, c, d, e, f: gmm_v2.gmm_mlp_v2(
-                a, b, c, d, e, f, fuse_act="silu", experts_per_visit=4
+                a, b, c, d, e, f, fuse_act="silu", experts_per_visit=3
             ),
             x,
             w1,
@@ -1706,7 +1728,7 @@ def test_nonep_moe_config_hashable_enabled_and_validation():
         dict(gather="xla_colchunk"),
         dict(dispatch_chunks=0),
         dict(gmm_bucket=-1),
-        dict(gmm_experts_per_visit=4),
+        dict(gmm_experts_per_visit=3),
         dict(sc_combine_dense="addupdate"),
         dict(dense_expert_threshold=-1),
     ):
@@ -1901,6 +1923,20 @@ def test_fused_moe_func_nonep_choices_bitwise_on_tpu(tokens, monkeypatch):
             nonep_fused_mlp=True,
             nonep_gmm_bucket=64,
             nonep_gmm_experts_per_visit=2,
+            nonep_combine_packed=True,
+            combine_presorted=True,
+            sc_combine_dense="reg",
+            nonep_combine_tc_share=0.45,
+            nonep_route_bounds=True,
+            nonep_chunk0_experts=64,
+        ),
+        dict(
+            nonep_permute="packed_onehot",
+            nonep_gather="sc_fp8",
+            nonep_dispatch_chunks=2,
+            nonep_fused_mlp=True,
+            nonep_gmm_bucket=64,
+            nonep_gmm_experts_per_visit=4,
             nonep_combine_packed=True,
             combine_presorted=True,
             sc_combine_dense="reg",

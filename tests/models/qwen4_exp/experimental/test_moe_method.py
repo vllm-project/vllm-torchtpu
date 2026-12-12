@@ -129,6 +129,8 @@ def test_nonep_moe_env_knobs_are_registered_and_validated(monkeypatch):
 
     monkeypatch.setenv("TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT", "2")
     assert int(envs.TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT) == 2
+    monkeypatch.setenv("TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT", "4")
+    assert int(envs.TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT) == 4
     monkeypatch.setenv("TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT", "3")
     with pytest.raises(ValueError):
         _ = envs.TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT

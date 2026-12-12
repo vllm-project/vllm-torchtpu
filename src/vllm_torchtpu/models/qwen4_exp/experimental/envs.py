@@ -382,7 +382,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MOE_NONEP_GMM_CHUNK_EPILOGUE", "0", ["0", "1", "2", "3"]
     ),
     "TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT": env_with_choices(
-        "TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT", "1", ["1", "2"]
+        "TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT", "1", ["1", "2", "4"]
     ),
     # Fused expert MLP: fetch the next expert block's weights as soon as a
     # buffer frees (Pallas pipeline lookahead). Same output bits.

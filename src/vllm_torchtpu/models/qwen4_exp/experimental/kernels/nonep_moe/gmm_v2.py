@@ -504,10 +504,16 @@ def generate_block_specs(
     # One expert per step squeezes the group dim; a multi-expert visit loads a
     # block of E consecutive experts (block index = the visit's block id).
     lead = None if cfgs.experts_per_visit == 1 else cfgs.experts_per_visit
+    # Four-expert weight blocks fit VMEM only double-buffered (fused MLP, fp8),
+    # and two buffers without lookahead leave the weight stream idle.
+    wide = cfgs.experts_per_visit > 2
     rhs_weight_spec = pl.BlockSpec(
         (lead, cfgs.tiles.tile_k, cfgs.tiles.tile_n),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=3, use_lookahead=cfgs.rhs_lookahead),
+        pipeline_mode=pl.Buffered(
+            buffer_count=2 if wide else 3,
+            use_lookahead=cfgs.rhs_lookahead or wide,
+        ),
     )
     rhs_scale_block_spec = rhs_bias_block_spec = rhs_global_scale_spec = None
     if cfgs.rhs_cfgs.has_bias:
@@ -1988,7 +1994,7 @@ def gmm_mlp_v2(
     rhs_lookahead: bool = False,
 ) -> jax.Array:
     """gmm_v2(gmm_v2(lhs, w1, fuse_act), w2) as one fused expert-MLP kernel
-    (experts_per_visit in (1, 2), non-EP group offset 0).
+    (experts_per_visit in (1, 2, 4), non-EP group offset 0).
 
     rhs_lookahead: see GmmConfigs.rhs_lookahead (same output bits).
 
@@ -1996,9 +2002,10 @@ def gmm_mlp_v2(
     aliased out_buffer in place starting at out_row_offset (a multiple of the
     lhs sublane block) while reading lhs from row 0.
     """
-    if experts_per_visit not in (1, 2):
+    if experts_per_visit not in (1, 2, 4):
         raise ValueError(
-            f"gmm_mlp_v2 supports experts_per_visit in (1, 2), got {experts_per_visit}"
+            "gmm_mlp_v2 supports experts_per_visit in (1, 2, 4), "
+            f"got {experts_per_visit}"
         )
     tile_info1 = calculate_tiling if tile_info1 is None else tile_info1
     tile_info2 = calculate_tiling if tile_info2 is None else tile_info2
@@ -2646,17 +2653,17 @@ def check_experts_per_visit(
     size_k: int,
     tile_k: int,
 ) -> None:
-    """Multi-expert visits need E=2 dividing size_group, all groups local, and
-    a single k step."""
+    """Multi-expert visits need E in (2, 4) dividing size_group, all groups
+    local, and a single k step."""
     if not (
-        e == 2
+        e in (2, 4)
         and size_group % e == 0
         and size_lhs_group == size_group
         and tile_k >= size_k
     ):
         raise ValueError(
-            f"experts_per_visit={e} needs E=2, E | size_group, all groups local, "
-            f"and a single k tile ({size_group=}, {size_lhs_group=}, {size_k=}, "
+            f"experts_per_visit={e} needs E in (2, 4), E | size_group, all groups "
+            f"local, and a single k tile ({size_group=}, {size_lhs_group=}, {size_k=}, "
             f"{tile_k=})"
         )
 
@@ -2767,7 +2774,8 @@ def gmm_v2(
             per-output-channel multiplier, applied to the FP32 accumulator once
             per output tile.
         experts_per_visit: Visit E in (1, 2) consecutive experts per pipeline
-            step (all groups local, single k tile).
+            step (all groups local, single k tile); 4 is validated only in the
+            fused MLP (gmm_mlp_v2).
         pack_out: Return uint32 [size_m, size_n / 2] holding bf16 column pairs
             (j, j + size_n / 2) as one word (pack_halves).
         lhs_packed_dtype: Activation dtype of rows packed by ``pack_fp8_rows``;
