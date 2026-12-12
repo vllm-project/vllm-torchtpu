@@ -73,6 +73,23 @@ def region_active():
 TARGET_CONTEXT_SOURCE = "G['__import_vllm_dot_forward_context']._forward_context."
 
 
+_GUARD_VALUE_TYPES = (int, float, bool, str, bytes, type(None))
+
+
+def _guard_value(value) -> str:
+    """A guard's value for the dropped-guards log, never raising: scalars by
+    repr, anything else by type name. A guard can hold the metadata object
+    itself, and AttentionMetadata's dataclass repr raises on its unset
+    init=False fields (query_start_loc_cpu), inside Dynamo's guard build."""
+    if isinstance(value, _GUARD_VALUE_TYPES):
+        return repr(value)
+    if isinstance(value, (tuple, list)) and all(
+        isinstance(v, _GUARD_VALUE_TYPES) for v in value
+    ):
+        return repr(value)
+    return f"<{type(value).__name__}>"
+
+
 def guard_filter(entries) -> list[bool]:
     """Dynamo guard filter of the regions that trace the backbone: drops the
     value guards (Python constants, ids, types) on what the backbone reads
@@ -95,7 +112,7 @@ def guard_filter(entries) -> list[bool]:
     dropped = sorted(
         {
             f"{e.name[len(TARGET_CONTEXT_SOURCE):]} {e.guard_type}"
-            + (f"={e.value!r}" if getattr(e, "has_value", False) else "")
+            + (f"={_guard_value(e.value)}" if getattr(e, "has_value", False) else "")
             for e, k in zip(entries, keep)
             if not k
         }
