@@ -22,6 +22,7 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilder,
@@ -845,6 +846,169 @@ class TestAttentionMetadataBuilderPlumbing:
         assert torch.equal(
             mamba_ht.block_tables, torch.zeros_like(mamba_ht.block_tables)
         )
+
+    def test_active_block_table_columns_buckets_partial_prefill(self, monkeypatch):
+        """With incremental block-table uploads, partial-prefill steps copy only
+        power-of-2 bucketed active columns while preserving full-row strides."""
+        monkeypatch.setattr(
+            model_features,
+            "_current",
+            model_features.SharedFeatures(incremental_block_table_upload=True),
+        )
+        runner = self._make_runner_mock(
+            most_model_len=None,
+            num_groups=1,
+            max_num_blocks_per_req=128,
+            max_num_reqs=4,
+        )
+        builder = self._make_builder(runner, kv_cache_group_id=0)
+        self._make_attn_groups(runner, [builder])
+
+        # max seq_len = 256 -> ceil(256 / 16) = 16 active blocks (power of 2).
+        seq_lens = torch.tensor([256, 0, 0, 0], dtype=torch.int32)
+
+        def ctx():
+            return AttentionMetadataBuilderContext(
+                num_reqs=1,
+                start_index=0,
+                use_max_model_len=True,
+                seq_lens=seq_lens,
+                query_start_loc=torch.tensor(
+                    [0, 256, 256, 256, 256], dtype=torch.int32
+                ),
+                request_distribution=torch.tensor([0, 1, 1], dtype=torch.int32),
+            )
+
+        ctx_staged = ctx()
+        runner._attn_metadata_builder_ctx = ctx_staged
+        assert builder._active_block_table_columns(ctx_staged, 128) == 16
+        stage_block_table_uploads(runner, ctx_staged, 4)
+        meta_staged = builder.build(
+            common_prefix_len=0, common_attn_metadata=self._make_cm(4)
+        )
+        runner._attn_metadata_builder_ctx = ctx()
+        meta_unstaged = builder.build(
+            common_prefix_len=0, common_attn_metadata=self._make_cm(4)
+        )
+
+        source_bt = runner.input_batch.block_table[0].get_cpu_tensor.return_value
+        for meta in (meta_staged, meta_unstaged):
+            reshaped = meta.block_tables.reshape(4, 128)
+            assert torch.equal(reshaped[0, :16], source_bt[0, :16])
+            assert torch.equal(reshaped[0, 16:], torch.zeros(112, dtype=torch.int32))
+            assert torch.equal(reshaped[1:], torch.zeros((3, 128), dtype=torch.int32))
+
+    def test_active_block_table_columns_use_the_group_block_size(self, monkeypatch):
+        """A compressed group (target_block_size > runner.block_size) counts
+        its active columns with its own block size, from the host schedule."""
+        runner = self._make_runner_mock(
+            most_model_len=None,
+            num_groups=2,
+            max_num_blocks_per_req=128,
+            max_num_reqs=4,
+        )
+        builder_uncompressed = self._make_builder(runner, kv_cache_group_id=0)
+        builder_compressed = AttentionMetadataBuilder(
+            kv_cache_spec=FullAttentionSpec(
+                block_size=32,
+                num_kv_heads=2,
+                head_size=128,
+                dtype=torch.bfloat16,
+                page_size_padded=16384,
+            ),
+            layer_names=["attn_compressed.0"],
+            vllm_config=MagicMock(),
+            device=runner.device,
+            runner=runner,
+            kv_cache_group_id=1,
+        )
+        ctx = AttentionMetadataBuilderContext(
+            num_reqs=1,
+            start_index=0,
+            use_max_model_len=True,
+            seq_lens=torch.tensor([512, 0, 0, 0], dtype=torch.int32).to("meta"),
+            host_schedule=HostScheduleSnapshot(
+                query_start_loc=(0, 512, 512, 512, 512),
+                seq_lens=(512, 0, 0, 0),
+                prompt_lens=(512, 0, 0, 0),
+                replay_starts=(0, 0, 0, 0),
+            ),
+            query_start_loc=torch.tensor([0, 512, 512, 512, 512], dtype=torch.int32),
+            request_distribution=torch.tensor([0, 1, 1], dtype=torch.int32),
+        )
+        # Off (the default): every column.
+        assert builder_uncompressed._active_block_table_columns(ctx, 128) == 128
+        monkeypatch.setattr(
+            model_features,
+            "_current",
+            model_features.SharedFeatures(incremental_block_table_upload=True),
+        )
+        assert builder_uncompressed._active_block_table_columns(ctx, 128) == 32
+        assert builder_compressed._active_block_table_columns(ctx, 64) == 16
+
+    def test_incremental_staging_uploads_only_changed_entries(self, monkeypatch):
+        """With incremental_block_table_upload, a two-group walk records its
+        full upload, an unchanged walk reuses the kept device tables without a
+        new upload, a changed entry reaches the tables, and a dummy walk warms
+        the delta program."""
+        from vllm_torchtpu.layers.core.block_table_delta import BlockTableDeltaStager
+        from vllm_torchtpu.runner.vllm_v1.worker.block_table import BlockTable
+
+        monkeypatch.setattr(
+            model_features,
+            "_current",
+            model_features.SharedFeatures(incremental_block_table_upload=True),
+        )
+        warmed = []
+        monkeypatch.setattr(
+            BlockTableDeltaStager, "warm", lambda self, staged: warmed.append(staged)
+        )
+        runner = self._make_runner_mock(num_groups=2, max_num_blocks_per_req=8)
+        runner._block_table_delta_stager = None
+        tables = [BlockTable(16, 4, 8, 64, False, runner.device, 1) for _ in range(2)]
+        for gid, table in enumerate(tables):
+            table.add_row([gid * 100 + 1, gid * 100 + 2], 0)
+            table.add_row([gid * 100 + 3], 1)
+        runner.input_batch.block_table = tables
+        builders = [self._make_builder(runner, kv_cache_group_id=g) for g in range(2)]
+        self._make_attn_groups(runner, builders)
+
+        def walk(position_ids_override=None):
+            ctx = AttentionMetadataBuilderContext(
+                num_reqs=2,
+                start_index=0,
+                use_max_model_len=True,
+                seq_lens=torch.tensor([32, 16, 0, 0], dtype=torch.int32),
+                query_start_loc=torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32),
+                request_distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
+                position_ids_override=position_ids_override,
+            )
+            uploads = len(runner._unfenced_h2d_sources)
+            stage_block_table_uploads(runner, ctx, 4)
+            staged = {
+                gid: view.reshape(4, 8) for gid, view in ctx.staged_block_tables.items()
+            }
+            return staged, len(runner._unfenced_h2d_sources) - uploads
+
+        def expected(gid):
+            return tables[gid].get_cpu_tensor()[:4, :8]
+
+        first, uploads = walk()
+        assert uploads == 1
+        for gid in range(2):
+            assert torch.equal(first[gid][:2], expected(gid)[:2])
+        second, uploads = walk()
+        assert uploads == 0
+        for gid in range(2):
+            assert torch.equal(second[gid], first[gid])
+        tables[1].append_row([105], 1)
+        third, uploads = walk()
+        assert uploads == 0
+        assert int(third[1][1, 1]) == 105
+        for gid in range(2):
+            assert torch.equal(third[gid][:2], expected(gid)[:2])
+        walk(position_ids_override=torch.zeros(8, dtype=torch.int32))
+        assert len(warmed) == 1
 
 
 class TestPrefillCheckpointIds:
