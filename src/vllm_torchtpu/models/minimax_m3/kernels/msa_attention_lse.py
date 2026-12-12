@@ -3471,7 +3471,11 @@ def wide_selection(
 
 
 def union_inflation(
-    selected: jax.Array, block_q: int, threshold: float, max_tiles: int = 64
+    selected: jax.Array,
+    block_q: int,
+    threshold: float,
+    max_tiles: int = 64,
+    interpret: bool = False,
 ) -> jax.Array:
     """Whether the `block_q`-token tiles of ``selected [T, G, K]`` (page
     keys, ``-1`` padded) hold more than `threshold` times as many distinct
@@ -3479,22 +3483,111 @@ def union_inflation(
     threshold * selected pages per token``, a bool scalar. Tiles sampled as
     `wide_selection`. A tile kernel pays per page of a tile's union, a
     page-major one per selected (token, page) pair, so the ratio and not the
-    union alone says which costs less. A tile's pages are counted sorted:
-    2.2 us against 4.6 us comparing each key with the earlier ones, 64
-    16-token tiles of top-16 on TPU v7x."""
+    union alone says which costs less. One kernel (`_union_kernel`), in place
+    of 4.0 us of XLA ops (the sampled tiles' relayout, sort and sums) a call
+    at 4096 tokens on TPU v7x."""
     num_tokens, num_heads, topk = selected.shape
-    pad = -num_tokens % block_q
+    tiles = pl.cdiv(num_tokens, block_q)
+    step = max(1, tiles // max_tiles)
+    # Sampled tiles in whole sublane tiles; padded tiles select nothing.
+    count = pl.cdiv(pl.cdiv(tiles, step), 8) * 8
+    pad = max(tiles, (count - 1) * step + 1) * block_q - num_tokens
     keys = jnp.pad(selected, ((0, pad), (0, 0), (0, 0)), constant_values=-1)
-    keys = keys.transpose(1, 0, 2).reshape(num_heads, -1, block_q * topk)
-    keys = keys[:, :: max(1, keys.shape[1] // max_tiles)]
-    keys = jax.lax.sort(keys, dimension=2, is_stable=False)
-    first = jnp.concatenate(
-        [jnp.ones(keys.shape[:-1] + (1,), bool), keys[..., 1:] != keys[..., :-1]],
-        axis=-1,
-    )
-    distinct = jnp.sum((keys >= 0) & first, dtype=jnp.float32)
-    entries = jnp.sum(keys >= 0, dtype=jnp.float32)
-    return distinct * block_q > threshold * entries
+    wide = pl.pallas_call(
+        functools.partial(
+            _union_kernel,
+            block_q=block_q,
+            step=step,
+            count=count,
+            rows=max(8, 1 << (block_q * topk - 1).bit_length()),
+            topk=topk,
+            threshold=threshold,
+        ),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.SMEM),
+        out_shape=jax.ShapeDtypeStruct((1,), jnp.int32),
+        interpret=interpret,
+        name="minimax_m3_msa_union_inflation",
+    )(keys.reshape(keys.shape[0], num_heads * topk))
+    return wide[0] != 0
+
+
+def _union_kernel(
+    keys_ref, wide_ref, *, block_q, step, count, rows, topk, threshold
+):
+    """`union_inflation` of ``keys_ref [T', G * K]``: for each KV head, column
+    c of a [rows, count] array holds sampled tile c's keys (tile ``c *
+    step``, a row per (token, slot), ``-1`` past them); each column is
+    sorted (`_sort_columns`) and its distinct keys counted."""
+    num_heads = keys_ref.shape[1] // topk
+    distinct = jnp.zeros((1, 1, 1), jnp.float32)
+    entries = jnp.zeros((1, 1, 1), jnp.float32)
+    # Every head's slots in one load and transpose (heads on sublanes): Mosaic
+    # refuses a load at a lane offset.
+    loaded = [
+        keys_ref[pl.ds(r, count, stride=step * block_q), :].T for r in range(block_q)
+    ]
+    for g in range(num_heads):
+        parts = [x[g * topk : (g + 1) * topk] for x in loaded]
+        if rows > block_q * topk:
+            parts.append(jnp.full((rows - block_q * topk, count), -1, jnp.int32))
+        x = _sort_columns(jnp.concatenate(parts, axis=0))
+        # Each key against the one before it in sorted (flat) order: the
+        # vreg before; for vreg 0, the last vreg's sublane before.
+        nv = x.shape[0]
+        before = pltpu.roll(x[nv - 1 :], 1, 1)
+        if nv > 1:
+            before = jnp.concatenate([before, x[: nv - 1]], 0)
+        first = (jax.lax.broadcasted_iota(jnp.int32, x.shape, 0) == 0) & (
+            jax.lax.broadcasted_iota(jnp.int32, x.shape, 1) == 0
+        )
+        valid = x >= 0
+        new = valid & (first | (x != before))
+        distinct += jnp.sum(new.astype(jnp.float32), keepdims=True)
+        entries += jnp.sum(valid.astype(jnp.float32), keepdims=True)
+    wide = distinct * block_q > threshold * entries
+    wide_ref[0] = jnp.max(wide.astype(jnp.int32))
+
+
+def _sort_columns(x: jax.Array) -> jax.Array:
+    """Each column of ``x [R, C]`` (int32, R a power of two of at least 8)
+    sorted ascending, as ``[R / 8, 8, C]`` in flat order ``i = v + s * R /
+    8`` (vreg row v, sublane s): a bitonic sort whose distances below R / 8
+    exchange whole vregs and only the larger ones sublanes. A run that
+    sorts descending is held complemented (``~v``), so every exchange is
+    ascending."""
+    num_rows, cols = x.shape
+    nv = num_rows // 8
+    x = x.reshape(nv, 8, cols)
+    v = jax.lax.broadcasted_iota(jnp.int32, (nv, 8, 1), 0)
+    s = jax.lax.broadcasted_iota(jnp.int32, (nv, 8, 1), 1)
+    index = v + s * nv
+
+    def descending(k):
+        if k == 1 or k >= num_rows:
+            return jnp.zeros(index.shape, bool)
+        return (index & k) != 0
+
+    k = 2
+    while k <= num_rows:
+        x = jnp.where(descending(k // 2) != descending(k), ~x, x)
+        j = k // 2
+        while j >= 1:
+            if j < nv:  # vregs v and v ^ j
+                split = x.reshape(nv // (2 * j), 2, j, 8, cols)
+                lo, hi = split[:, 0], split[:, 1]
+                x = jnp.stack([jnp.minimum(lo, hi), jnp.maximum(lo, hi)], 1)
+                x = x.reshape(nv, 8, cols)
+            else:  # sublanes s and s ^ m of every vreg
+                m = j // nv
+                upper = (s & m) != 0
+                partner = jnp.where(
+                    upper, pltpu.roll(x, m, 1), pltpu.roll(x, 8 - m, 1)
+                )
+                x = jnp.where((x < partner) ^ upper, x, partner)
+            j //= 2
+        k *= 2
+    return x
 
 
 # Decode work list by `_packed_work_kernel` instead of XLA (8-token tiles).

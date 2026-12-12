@@ -1573,7 +1573,7 @@ def pairs_or_tiles(
 
     return jax.lax.cond(
         msa_attention_lse.union_inflation(
-            keys[:, None], msa_prefill_pairs.PAIR_BLOCK, threshold
+            keys[:, None], msa_prefill_pairs.PAIR_BLOCK, threshold, interpret=interpret
         ),
         pairs,
         lambda ops: attend(*ops),

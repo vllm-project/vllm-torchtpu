@@ -2952,7 +2952,7 @@ def _attend_selected(
     # each tile's union: steps whose tokens share most pages keep the tiles.
     return jax.lax.cond(
         msa_attention_lse.union_inflation(
-            keys, msa_prefill_pairs.PAIR_BLOCK, threshold
+            keys, msa_prefill_pairs.PAIR_BLOCK, threshold, interpret=interpret
         ),
         lambda ops: pairs(*ops),
         lambda ops: tiles(*ops),

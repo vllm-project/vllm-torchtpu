@@ -390,3 +390,35 @@ def test_pair_plan_matches_reference(chunks, tokens, topk, key_bound):
         np.testing.assert_array_equal(
             np.asarray(page_keys[at])[: ref_meta[1]], ref_keys
         )
+
+
+def _union_counts(sel, block_q, max_tiles=64):
+    """`union_inflation`'s distinct pages and entries over the sampled tiles."""
+    t, g, k = sel.shape
+    keys = np.pad(sel, ((0, -t % block_q), (0, 0), (0, 0)), constant_values=-1)
+    keys = keys.transpose(1, 0, 2).reshape(g, -1, block_q * k)
+    keys = np.sort(keys[:, :: max(1, keys.shape[1] // max_tiles)], axis=-1)
+    first = np.ones(keys.shape, bool)
+    first[..., 1:] = keys[..., 1:] != keys[..., :-1]
+    return np.float32(((keys >= 0) & first).sum()), np.float32((keys >= 0).sum())
+
+
+@pytest.mark.parametrize("tokens, heads", [(1024, 1), (2048, 4), (3072, 2), (8192, 4)])
+def test_union_inflation_kernel(tokens, heads):
+    """The kernel's decision is the sorted count's (at its float32 compare),
+    at thresholds around the exact ratio, with one and with several KV heads."""
+    rng = np.random.default_rng(tokens + heads)
+    sel = rng.integers(0, 400, size=(tokens, heads, TOPK)).astype(np.int32)
+    # Neighbouring tokens share most pages; some slots select nothing.
+    shared = np.repeat(sel[::8], 8, axis=0)[:tokens]
+    sel = np.where(rng.random(sel.shape) < 0.6, shared, sel)
+    sel = np.where(rng.random(sel.shape) < 0.1, -1, sel).astype(np.int32)
+    block_q = msa_prefill_pairs.PAIR_BLOCK
+    distinct, entries = _union_counts(sel, block_q)
+    ratio = float(distinct) * block_q / float(entries)
+    for threshold in (0.5, 2.1, ratio, ratio * (1 - 1e-6), ratio * (1 + 1e-6), 1000.0):
+        got = lse_mod.union_inflation(
+            jnp.asarray(sel), block_q, float(threshold), interpret=True
+        )
+        want = distinct * np.float32(block_q) > np.float32(threshold) * entries
+        assert bool(got) == bool(want), threshold
