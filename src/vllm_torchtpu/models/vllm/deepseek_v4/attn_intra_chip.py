@@ -64,7 +64,7 @@ import jax
 import torch
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
-from torch_tpu._internal import pallas
+from torch.tpu import pallas
 from vllm.distributed import parallel_state
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 
@@ -231,8 +231,6 @@ class _FusedOFetch:
         op = _pallas_op_cache.get(name)
         if op is None:
             (ax,) = mesh.axis_names
-            # jax_op's stub types partition specs as tuple[tuple[str, ...], ...].
-            # pyrefly: ignore[no-matching-overload]
             op = pallas.jax_op(
                 name,
                 _wo_a_o_fetch_fn(mesh, head_dim),
@@ -357,8 +355,6 @@ class _QSendRope:
         send = _pallas_op_cache.get(name)
         if send is None:
             (ax,) = mesh.axis_names
-            # jax_op's stub types partition specs as tuple[tuple[str, ...], ...].
-            # pyrefly: ignore[no-matching-overload]
             send = pallas.jax_op(
                 name,
                 _q_send_fn(mesh, head_dim),
@@ -383,8 +379,6 @@ class _QSendRope:
         name = f"pallas::deepseek_v4_qnorm_rope_pair_e{_name_float(eps)}"
         rope = _pallas_op_cache.get(name)
         if rope is None:
-            # jax_op's stub types partition specs as tuple[tuple[str, ...], ...].
-            # pyrefly: ignore[no-matching-overload]
             rope = pallas.jax_op(
                 name,
                 functools.partial(_qnorm_rope_pair_jax, eps=eps),
@@ -464,6 +458,9 @@ class VllmDeepseekV4MLAAttentionIntraChip(VllmDeepseekV4MLAAttention):
             tp_rank=rank,
             tp_size=size,
         )
+        # Upstream declares wo_a as its grouped layer; the chip pair shards it
+        # as a plain column-parallel linear instead.
+        # pyrefly: ignore[bad-assignment]
         self.wo_a = ColumnParallelLinear(
             self.n_heads * self.head_dim // self.n_groups,
             self.n_groups * self.o_lora_rank,
@@ -501,14 +498,14 @@ class VllmDeepseekV4MLAAttentionIntraChip(VllmDeepseekV4MLAAttention):
             "ATTN_INTRA_CHIP_TP: wq_b/wo_a/wo_b sharded across the chip pair"
         )
 
-    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+    def process_weights_after_loading(self) -> None:
         # The base reshapes wo_a by the local head and group counts, which are
         # halved for these weights but not for attention, so swap them in here.
         size = self._chip_pair.world_size
         heads, groups = self.n_local_heads, self.n_local_groups
         self.n_local_heads, self.n_local_groups = heads // size, groups // size
         try:
-            super().process_weights_after_loading(act_dtype)
+            super().process_weights_after_loading()
         finally:
             self.n_local_heads, self.n_local_groups = heads, groups
         if self._use_fused_o_fetch:
