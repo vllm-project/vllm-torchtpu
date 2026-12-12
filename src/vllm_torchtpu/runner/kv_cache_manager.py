@@ -1673,11 +1673,9 @@ class KVCacheManager:
         if is_unified_bm:
             self._check_block_major_pool_supported()
         elif is_dense_bm:
-            _is_ds_v4 = any(
-                is_cache_for_ds_v4(module)
-                for module in self.runner.vllm_config.compilation_config.static_forward_context.values()  # noqa: E501
+            self._check_dense_block_major_supported(
+                kv_cache_config, is_ds_v4=self._has_ds_v4_cache()
             )
-            self._check_dense_block_major_supported(kv_cache_config, is_ds_v4=_is_ds_v4)
         with set_current_vllm_config(self.runner.vllm_config):
             materialized = materialize_kv_cache_tensors(
                 kv_cache_config=kv_cache_config,
@@ -1942,6 +1940,13 @@ class KVCacheManager:
             for gid in range(len(kv_cache_config.kv_cache_groups))
         }
 
+    def _has_ds_v4_cache(self) -> bool:
+        """Whether any layer in the static forward context holds a DSv4 cache."""
+        forward_context = (
+            self.runner.vllm_config.compilation_config.static_forward_context
+        )
+        return any(is_cache_for_ds_v4(module) for module in forward_context.values())
+
     def _check_dense_block_major_supported(
         self,
         kv_cache_config: KVCacheConfig,
@@ -2173,10 +2178,7 @@ class KVCacheManager:
         # `_initialize_ds_v4_kv_cache`, so the loop below stays DSv4-free.
         # TODO: replace per-model flags (`_unified_kv_layout`,
         # `_is_ds_v4`) with per-layout allocation dispatch around a shared tail.
-        _is_ds_v4 = any(
-            is_cache_for_ds_v4(module)
-            for module in self.runner.vllm_config.compilation_config.static_forward_context.values()  # noqa: E501
-        )
+        _is_ds_v4 = self._has_ds_v4_cache()
 
         # ---- Block-major KV Cache Initialization (VLLM_TPU_BLOCK_MAJOR_KV) ----
         # Bundles all attention layer fragments into a single contiguous array in HBM:

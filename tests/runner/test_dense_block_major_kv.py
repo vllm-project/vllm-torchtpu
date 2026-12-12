@@ -19,9 +19,10 @@ Covers:
     VLLM_TPU_BLOCK_MAJOR_KV=1, explicit layer-major rejection, and BLHNC hd64
     rejection).
   - Dense block-major materialization for all-attention configs (including
-    TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=1, CUSTOM NHD/HND, and FP8 zero-fill).
+    CUSTOM NHD/HND and FP8 zero-fill).
   - KVCacheManager dense bundle init/binding and single-DMA Raiden registration
-    under both unified=False and unified=True, FLASH_ATTN and CUSTOM.
+    with the manager's `_unified_kv_layout` both off and on (the unified-pool
+    case), FLASH_ATTN and CUSTOM.
   - Forward execution on PallasAttentionBackendImpl and
     PallasBatchedRPAAttentionBackendImpl through the shared block_major=True
     RPA path.
