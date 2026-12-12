@@ -165,7 +165,9 @@ def _union_prologue(code: jax.Array, consts: tuple) -> tuple:
     return E_row, O_row, Pb, codeb, n
 
 
-def _union_pass(pro: tuple, consts: tuple, j0: int) -> tuple[jax.Array, jax.Array]:
+def _union_pass(
+    pro: tuple, consts: tuple, j0: int | jax.Array
+) -> tuple[jax.Array, jax.Array]:
     """`ua.compact_union`'s pass at output slots `[j0, j0 + W)`: `[1, W]` ids and codes,
     MM's arithmetic."""
     U, Us, jcol0, srow, lane = consts

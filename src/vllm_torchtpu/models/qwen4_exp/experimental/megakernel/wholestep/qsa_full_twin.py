@@ -578,29 +578,44 @@ class _TwinSinkMixin:
         i = q - self._run(ctx) * npr
         par = jax.lax.rem(ctx.me, 2)
 
+        # Rolled over the h rows: the body is a large union compaction that runs at one
+        # layer only, so unrolling it bought nothing but whole-step IMEM.
+        def row(j: Any, carry: Any) -> Any:
+            t = par * h + j
+            r = q * T + t
+            nvr = scr["qi_nv"][r][:, :1]
+            b = jnp.where(
+                lid < nvr, pltpu.bitcast(scr["qi_s"][t].reshape(S, 128), I32), -1
+            )
+            th, tm = scr["qi_th"][r][:, :1], scr["qi_tm"][r][:, :1]
+            ov = nvr > K
+            sel = (ov & ((b > th) | ((b == th) & (lid <= tm)))) | (~ov & (b >= 0))
+            pro = _union_prologue(sel.astype(I32), consts)
+
+            def chunk(j0: Any) -> None:
+                ids, _ = _union_pass(pro, consts, j0)
+                scr["qs_row"][0, :, pl.ds(j0, W)] = ids
+
+            def pass_at(c: Any, cc: Any) -> Any:
+                chunk(pl.multiple_of(c * W, W))
+                return cc
+
+            if K == W:  # one pass: keep the static offset
+                chunk(0)
+            else:
+                jax.lax.fori_loop(0, K // W, pass_at, 0)
+            c = pltpu.make_async_copy(
+                scr["qs_row"],
+                ctx.O[SINK_IDS].at[pl.ds(i * h + j, 1)],
+                scr["qs_sem"].at[0],
+            )
+            c.start()
+            c.wait()
+            return carry
+
         @pl.when(ctx._l47_last)
         def _():
-            for j in range(h):
-                t = par * h + j
-                r = q * T + t
-                nvr = scr["qi_nv"][r][:, :1]
-                b = jnp.where(
-                    lid < nvr, pltpu.bitcast(scr["qi_s"][t].reshape(S, 128), I32), -1
-                )
-                th, tm = scr["qi_th"][r][:, :1], scr["qi_tm"][r][:, :1]
-                ov = nvr > K
-                sel = (ov & ((b > th) | ((b == th) & (lid <= tm)))) | (~ov & (b >= 0))
-                pro = _union_prologue(sel.astype(I32), consts)
-                for j0 in range(0, K, W):
-                    ids, _ = _union_pass(pro, consts, j0)
-                    scr["qs_row"][0, :, pl.ds(j0, W)] = ids
-                c = pltpu.make_async_copy(
-                    scr["qs_row"],
-                    ctx.O[SINK_IDS].at[pl.ds(i * h + j, 1)],
-                    scr["qs_sem"].at[0],
-                )
-                c.start()
-                c.wait()
+            jax.lax.fori_loop(0, h, row, 0)
 
 
 class QSAFullStepGroupTwinQxBlock(_QxEarlyMixin, QSAFullStepGroupTwinBlock):
