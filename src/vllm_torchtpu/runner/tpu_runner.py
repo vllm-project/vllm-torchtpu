@@ -46,10 +46,7 @@ from vllm.config import (
     get_layers_from_vllm_config,
     set_current_vllm_config,
 )
-
-# get_tensor_model_parallel_rank is not called in this module: later PRs in
-# this stack call it from here, and their tests patch it here.
-from vllm.distributed import get_pcp_group, get_tensor_model_parallel_rank  # noqa: F401
+from vllm.distributed import get_pcp_group, get_tensor_model_parallel_rank
 from vllm.distributed.kv_transfer import (
     get_kv_transfer_group,
     has_kv_transfer_group,
@@ -3266,10 +3263,7 @@ class TPUModelRunner(GPUModelRunner):
             or self.speculative_config.draft_tensor_parallel_size != 1
         ):
             return drafts
-        from vllm.distributed import (
-            get_tensor_model_parallel_rank,  # noqa: F811
-            get_tensor_model_parallel_world_size,
-        )
+        from vllm.distributed import get_tensor_model_parallel_world_size
 
         if get_tensor_model_parallel_world_size() <= 1:
             return drafts
@@ -9934,11 +9928,15 @@ class TPUModelRunner(GPUModelRunner):
 
         `num_valid_tokens` is the step's real token count; None takes it from
         the sequence layout plan (the ALL layout only, else no row is
-        padding). The whole step's mask and count are written, also for
-        `rows_sliced=True` (a step whose rows are sliced over TP), which is
-        accepted for existing callers: a sequence-parallel MoE layer selects
-        TP rank r's rows [r * n, (r + 1) * n) of the whole step's mask
+        padding). Every step writes the whole step's mask and count, on
+        every TP rank: a sequence-parallel MoE layer selects TP rank r's rows
+        [r * n, (r + 1) * n) of the whole mask itself
         (`token_padding._local_padding_mask`).
+
+        `rows_sliced`, whether the step's rows are sliced over TP, does not
+        change what is written, and neither call in this module passes it.
+        It is accepted for callers that state each step's form, such as the
+        MTP drafter of a later change.
         """
         padding_state = getattr(self, "_token_padding_state", None)
         if padding_state is None:
