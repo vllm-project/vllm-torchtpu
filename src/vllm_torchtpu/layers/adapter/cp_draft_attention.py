@@ -875,7 +875,7 @@ def attend_pages(
             for j in range(group):
                 fetch((g + nbuf - 1) * group + j)
 
-        for req in step_reqs:
+        def wait(req):
             run(copies(req, islot(req)), "wait")
 
         def rows_out(req, src):
@@ -1034,7 +1034,11 @@ def attend_pages(
         live = [is_live(req) for req in step_reqs]
         # With every request of the step live, their attentions share one
         # block, so one request's vector work fills the other's MXU waits.
+        # The first step attends them one by one instead: the later
+        # requests' pages land while the first one computes.
         every = functools.reduce(jnp.logical_and, live)
+        if group > 1:
+            every = every & (g > 0)
 
         def idle(j):
             o_buf[oslot(step_reqs[j])] = jnp.zeros(o_buf.shape[1:], o_buf.dtype)
@@ -1042,12 +1046,15 @@ def attend_pages(
 
         @pl.when(every)
         def _():
+            for req in step_reqs:
+                wait(req)
             for j in range(group):
                 work(j)
 
         @pl.when(jnp.logical_not(every))
         def _():
-            for j in range(group):
+            for j, req in enumerate(step_reqs):
+                wait(req)
                 if group > 1:
                     pl.when(live[j])(functools.partial(work, j))
                 pl.when(jnp.logical_not(live[j]))(functools.partial(idle, j))
