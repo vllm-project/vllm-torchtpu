@@ -58,9 +58,13 @@ def _render_model_table(manifest: Mapping[str, object]) -> list[str]:
 
 def _render_scenario_table(golden: Mapping[str, object]) -> list[str]:
     """Render representative chat-8k1k mixed scenario roofline summary table."""
+    concurrencies = golden.get("concurrencies", "1,16,64")
     lines = [
         "",
-        "## Representative Scenario Summary (`chat-8k1k`, mixed)",
+        (
+            "## Representative Scenario Summary "
+            f"(`chat-8k1k`, mixed, `--concurrency {concurrencies}`)"
+        ),
         "",
         "TPU serving cache policy: `--kv-dtype fp8` for all checkpoints and "
         "`--state-dtype bf16` for hybrid linear-attention models.",
