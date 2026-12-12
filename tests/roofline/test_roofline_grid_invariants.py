@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import argparse
 import itertools
 import math
 import re
@@ -176,14 +175,16 @@ def _resolve(
     Returns:
         The resolved dtypes.
     """
-    arguments = argparse.Namespace(
-        weight_dtype=weight_dtype,
-        expert_weight_dtype=expert_weight_dtype,
-        aux_dtype=aux_dtype,
-        kv_dtype=None,
-        state_dtype=None,
-        act=act,
-    )
+    argv = ["solve", "--config", "unused.json", "--max-chips", "4"]
+    for flag_name, flag_val in (
+        ("--weight-dtype", weight_dtype),
+        ("--expert-weight-dtype", expert_weight_dtype),
+        ("--aux-dtype", aux_dtype),
+        ("--act-dtype", act),
+    ):
+        if flag_val is not None:
+            argv.extend((flag_name, flag_val))
+    arguments = cli.build_parser().parse_args(argv)
     return cli.resolve_dtypes_from_args(arguments, config, chip=_TPU_CHIP)
 
 
@@ -905,13 +906,16 @@ def test_fp8_kv_scheme_label_does_not_depend_on_spelling(kv_scheme: str) -> None
         dtypes = dtypes_from_hf_config(variant, chip=_TPU_CHIP)
         assert dtypes.kv == pytest.approx(FP8_BYTES)
         labels.append(dtypes.kv_dtype)
-        arguments = argparse.Namespace(
-            weight_dtype=None,
-            expert_weight_dtype=None,
-            aux_dtype=None,
-            kv_dtype="fp8",
-            state_dtype=None,
-            act=None,
+        arguments = cli.build_parser().parse_args(
+            [
+                "solve",
+                "--config",
+                "unused.json",
+                "--max-chips",
+                "4",
+                "--kv-dtype",
+                "fp8",
+            ]
         )
         flagged = cli.resolve_dtypes_from_args(arguments, variant, chip=_TPU_CHIP)
         assert not [
@@ -1627,27 +1631,32 @@ def test_mixed_ttft_floor_respects_chunk_cap_and_hit_rate() -> None:
 
 
 @pytest.mark.parametrize(
-    ("extra_flags", "expected_fragment"),
+    ("extra_flags", "expected_fragment", "expected_rc"),
     [
         (
             ("--mode", "disagg", "--max-chips", "8"),
             "# Recommended: none (pairs not evaluated; pass --pairs)",
+            0,
         ),
         (
             ("--mode", "disagg", "--pairs", "--max-chips", "4"),
             "# Recommended: none (no prefill+decode pair fits the budget)",
+            0,
         ),
         (
             ("--mode", "mixed", "--max-chips", "4", "--hbm-utilization", "0.05"),
             "# Recommended: none (no feasible candidate)",
+            1,
         ),
         (
             ("--mode", "mixed", "--max-chips", "4", "--ttft-slo-ms", "0.01"),
             "# Recommended: none (no candidate met the SLO)",
+            0,
         ),
         (
             ("--mode", "mixed", "--max-chips", "4"),
             "# Recommended: mixed ",
+            0,
         ),
     ],
 )
@@ -1655,6 +1664,7 @@ def test_recommended_reason_distinguishes_empty_candidates_from_slo(
     capsys: pytest.CaptureFixture[str],
     extra_flags: tuple[str, ...],
     expected_fragment: str,
+    expected_rc: int,
 ) -> None:
     """Check # Recommended distinguishes pairs skipped, empty budget, OOM, and SLO."""
     argv = [
@@ -1670,7 +1680,7 @@ def test_recommended_reason_distinguishes_empty_candidates_from_slo(
         "1",
         *extra_flags,
     ]
-    assert cli.main(argv) == 0
+    assert cli.main(argv) == expected_rc
     text = capsys.readouterr().out
     assert expected_fragment in text, text
 
@@ -1686,17 +1696,19 @@ def test_mtp_scope_monotonicity_under_weight_flags(fixture_name: str) -> None:
     unsplit_draft = resolve_mtp_dtypes(base_whole)
     assert unsplit_draft.w_ffn_dense == pytest.approx(base_whole.w_mtp)
     assert unsplit_draft.w_ffn_dense_dtype == base_whole.w_mtp_dtype
+    parser = cli.build_parser()
     for w_flag, exp_flag, aux_flag in itertools.product(
         _WEIGHT_FLAG_VALUES, _EXPERT_FLAG_VALUES, (None, "bf16", "fp8")
     ):
-        args = argparse.Namespace(
-            weight_dtype=w_flag,
-            expert_weight_dtype=exp_flag,
-            aux_dtype=aux_flag,
-            kv_dtype=None,
-            state_dtype=None,
-            act=None,
-        )
+        flag_argv = ["solve", "--config", "unused.json", "--max-chips", "4"]
+        for opt_name, opt_val in (
+            ("--weight-dtype", w_flag),
+            ("--expert-weight-dtype", exp_flag),
+            ("--aux-dtype", aux_flag),
+        ):
+            if opt_val is not None:
+                flag_argv.extend((opt_name, opt_val))
+        args = parser.parse_args(flag_argv)
         dt_whole = cli.resolve_dtypes_from_args(args, whole_cfg, chip=_TPU_CHIP)
         dt_mlp = cli.resolve_dtypes_from_args(args, mlp_cfg, chip=_TPU_CHIP)
         dt_experts = cli.resolve_dtypes_from_args(args, experts_cfg, chip=_TPU_CHIP)
@@ -1715,13 +1727,20 @@ def test_mtp_scope_monotonicity_under_weight_flags(fixture_name: str) -> None:
 def test_fp8_flag_overrides_fp8_block_to_one_byte(fixture_name: str) -> None:
     """Check --weight-dtype fp8 and --expert-weight-dtype fp8 override fp8_block."""
     config = load_locked_config(fixture_name)
-    args = argparse.Namespace(
-        weight_dtype="fp8",
-        expert_weight_dtype="fp8",
-        aux_dtype="bf16",
-        kv_dtype=None,
-        state_dtype=None,
-        act=None,
+    args = cli.build_parser().parse_args(
+        [
+            "solve",
+            "--config",
+            "unused.json",
+            "--max-chips",
+            "4",
+            "--weight-dtype",
+            "fp8",
+            "--expert-weight-dtype",
+            "fp8",
+            "--aux-dtype",
+            "bf16",
+        ]
     )
     flagged = cli.resolve_dtypes_from_args(args, config, chip=_TPU_CHIP)
     assert flagged.w_dense == pytest.approx(FP8_BYTES)

@@ -484,24 +484,32 @@ def load_activation_hull(
     )
 
 
-def parse_activation_spec(
-    spec: str,
-    geometry: ModelGeometry,
-) -> ExpertActivationModel:
-    """Parse CLI --moe-activation spec into an ExpertActivationModel."""
+def _validate_activation_spec_syntax(spec: str) -> tuple[str, str | None]:
+    """Validate --moe-activation syntax and return (mode_or_hull, hull_path)."""
     cleaned = spec.strip()
-    if cleaned == "pigeonhole":
-        return ExpertActivationModel(regime="pigeonhole")
-    if cleaned == "bernoulli":
-        return ExpertActivationModel(regime="bernoulli")
+    if cleaned in ("pigeonhole", "bernoulli"):
+        return (cleaned, None)
     if cleaned.startswith(_HULL_SPEC_PREFIX):
         hull_path_str = cleaned[len(_HULL_SPEC_PREFIX) :].strip()
         if not hull_path_str:
             msg = "--moe-activation hull:<path> requires a non-empty file path"
             raise ValueError(msg)
-        return load_activation_hull(hull_path_str, geometry)
+        return ("hull", hull_path_str)
     msg = (
         f"Unsupported --moe-activation spec {spec!r}; "
         "expected 'pigeonhole', 'bernoulli', or 'hull:<path>'"
     )
     raise ValueError(msg)
+
+
+def parse_activation_spec(
+    spec: str,
+    geometry: ModelGeometry,
+) -> ExpertActivationModel:
+    """Parse CLI --moe-activation spec into an ExpertActivationModel."""
+    kind, hull_path_str = _validate_activation_spec_syntax(spec)
+    if hull_path_str is not None:
+        return load_activation_hull(hull_path_str, geometry)
+    if kind == "pigeonhole":
+        return ExpertActivationModel(regime="pigeonhole")
+    return ExpertActivationModel(regime="bernoulli")
