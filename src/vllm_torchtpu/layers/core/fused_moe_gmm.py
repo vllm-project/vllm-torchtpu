@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import functools
+from collections.abc import Callable
+from typing import overload
 
 import jax
 from jax import numpy as jnp
@@ -24,6 +27,12 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
     dense_expert_moe,
 )
 from vllm_torchtpu.kernels.megablox.gmm_v2 import get_packing_factor, gmm_v2
+from vllm_torchtpu.kernels.megablox.gmm_v2_mlp import (
+    MlpOptions,
+    MlpWeights,
+    gmm_v2_mlp,
+    mlp_supported,
+)
 from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     blockwise_onehot_unpermute,
     can_use_blockwise_onehot_unpermute,
@@ -62,6 +71,16 @@ def _select_ragged_gather_reduce(version: str):
 ragged_gather_reduce = _select_ragged_gather_reduce(envs.RAGGED_GATHER_REDUCE_VERSION)
 
 _ONEHOT_AUTO_CAP = 512
+# Upper bound on decode-step routed rows promoted to TensorCore one-hot
+# permute/combine via ``step_routed_rows``; provisional pending per-generation
+# timings.
+_ONEHOT_DECODE_CAP = 3840
+_FP4_BITS = 4
+_SCALE_3D_NDIM = 3
+# Maximum routed rows dispatched to the fused ``gmm_v2_mlp`` kernel; larger
+# inputs use two-call ``gmm_wrapper``. Provisional pending per-generation
+# timings.
+_MLP_KERNEL_MAX_ROWS = 4096
 # Fixed at import, like the other MoE algorithm selectors.
 _DENSE_EXPERT_THRESHOLD = envs.TPU_MOE_DENSE_EXPERT_THRESHOLD
 # Fixed at import: build the MoE permutation from one packed sort.
@@ -87,25 +106,47 @@ _COUNTING_SORT_BLOCK = 512
 _COUNTING_SORT_SCATTER_MAX_ROWS = _COUNTING_SORT_BLOCK
 
 
-def resolve_onehot_permute_threshold() -> int:
-    """Routed-row count at/below which MoE permute+combine run as TensorCore
-    one-hot matmuls instead of the SparseCore gather/reduce kernels.
+def _resolve_sc_block_rows() -> int | None:
+    """Return SparseCore block row capacity for the active TPU, or None."""
+    sc_info = get_sparse_core_info()
+    return (
+        None
+        if sc_info is None
+        else sc_info.num_lanes * sc_info.num_cores * sc_info.num_subcores
+    )
 
-    Auto (env unset/empty/negative) resolves to ``min(SC block rows - 1,
-    _ONEHOT_AUTO_CAP)`` on SparseCore TPUs and 0 elsewhere. An explicit
-    ``ONEHOT_MOE_PERMUTE_THRESHOLD`` wins: 0 disables the one-hot path, a
-    positive value forces that threshold.
-    """
-    explicit = envs.ONEHOT_MOE_PERMUTE_THRESHOLD
+
+def compute_onehot_permute_threshold(
+    *,
+    explicit: int | None,
+    sc_block_rows: int | Callable[[], int | None] | None,
+    step_routed_rows: int = 0,
+) -> int:
+    """Compute the routed-row cutoff for TensorCore one-hot MoE permute."""
     if explicit is not None and explicit >= 0:
         return explicit
-    sc_info = get_sparse_core_info()
-    if sc_info is None:
+    resolved_rows = sc_block_rows() if callable(sc_block_rows) else sc_block_rows
+    if resolved_rows is None or resolved_rows <= 0:
         return 0
-    block_rows = sc_info.num_lanes * sc_info.num_cores * sc_info.num_subcores
-    threshold = min(block_rows - 1, _ONEHOT_AUTO_CAP)
+    threshold = min(resolved_rows - 1, _ONEHOT_AUTO_CAP)
+    clamped_step_rows = max(0, min(step_routed_rows, _ONEHOT_DECODE_CAP))
+    return max(threshold, clamped_step_rows)
 
-    return threshold
+
+def resolve_onehot_permute_threshold(step_routed_rows: int = 0) -> int:
+    """Resolve the routed-row cutoff for TensorCore one-hot MoE permute.
+
+    Auto (env unset/empty/negative) resolves to ``min(SC block rows - 1,
+    _ONEHOT_AUTO_CAP)`` on SparseCore TPUs and 0 elsewhere, raised to
+    ``step_routed_rows`` (at most ``_ONEHOT_DECODE_CAP``). An explicit
+    non-negative ``ONEHOT_MOE_PERMUTE_THRESHOLD`` overrides auto resolution
+    without querying TPU info.
+    """
+    return compute_onehot_permute_threshold(
+        explicit=envs.ONEHOT_MOE_PERMUTE_THRESHOLD,
+        sc_block_rows=_resolve_sc_block_rows,
+        step_routed_rows=step_routed_rows,
+    )
 
 
 def unpack_fp4_to_e2m1(w_packed: jax.Array) -> jax.Array:
@@ -244,6 +285,55 @@ def unpack_packed_fp4_kmajor(w_packed: jax.Array) -> jax.Array:
     )
 
 
+def is_fp4_weight(rhs: jax.Array | jax.ShapeDtypeStruct) -> bool:
+    """Return whether ``rhs`` uses a 4-bit floating-point storage dtype.
+
+    Args:
+        rhs: Weight tensor or shape/dtype spec to inspect.
+
+    Returns:
+        True when ``rhs`` has a 4-bit floating-point dtype.
+    """
+    return (
+        jnp.issubdtype(rhs.dtype, jnp.floating)
+        and jax.dtypes.itemsize_bits(rhs.dtype) == _FP4_BITS
+    )
+
+
+@overload
+def normalize_scale_4d(scale: None) -> None: ...
+
+
+@overload
+def normalize_scale_4d(scale: jax.Array) -> jax.Array: ...
+
+
+@overload
+def normalize_scale_4d(scale: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct: ...
+
+
+def normalize_scale_4d(
+    scale: jax.Array | jax.ShapeDtypeStruct | None,
+) -> jax.Array | jax.ShapeDtypeStruct | None:
+    """Normalize a 3-D ``[E, B, N]`` block scale to 4-D ``[E, B, 1, N]``.
+
+    Args:
+        scale: Block-scale array, shape/dtype spec, or ``None``.
+
+    Returns:
+        4-D block scale (preserving array vs ``ShapeDtypeStruct`` type), or
+        ``scale`` unchanged when already non-3-D or ``None``.
+    """
+    if scale is None or scale.ndim != _SCALE_3D_NDIM:
+        return scale
+    if isinstance(scale, jax.ShapeDtypeStruct):
+        return jax.ShapeDtypeStruct(
+            (scale.shape[0], scale.shape[1], 1, scale.shape[2]),
+            scale.dtype,
+        )
+    return jnp.expand_dims(scale, 2)
+
+
 def gmm_wrapper(
     lhs,
     rhs,
@@ -259,10 +349,7 @@ def gmm_wrapper(
     # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
     # fp4 accuracy (error compounds across MoE layers) with no decode speedup
     # (decode is weight-HBM-bound). fp8/int4 weights keep the default fp8 act.
-    is_fp4_weight = (
-        jnp.issubdtype(rhs.dtype, jnp.floating)
-        and jax.dtypes.itemsize_bits(rhs.dtype) == 4
-    )
+    fp4_weight = is_fp4_weight(rhs)
     return gmm_v2(
         lhs=lhs,
         rhs=rhs,
@@ -273,9 +360,121 @@ def gmm_wrapper(
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
         preferred_element_type=preferred_element_type,
-        maybe_quantize_lhs=not is_fp4_weight,
+        maybe_quantize_lhs=not fp4_weight,
         rhs_quant_dtype=rhs_quant_dtype,
     )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ExpertMlpWeights:
+    """Gate/up and down weights, scales, and biases for an MoE MLP layer.
+
+    Attributes:
+        w1: Gate/up projection weights.
+        w1_scale: Optional gate/up block scales.
+        w1_bias: Optional gate/up biases.
+        w2: Down projection weights.
+        w2_scale: Optional down block scales.
+        w2_bias: Optional down biases.
+    """
+
+    w1: jax.Array
+    w1_scale: jax.Array | None
+    w1_bias: jax.Array | None
+    w2: jax.Array
+    w2_scale: jax.Array | None
+    w2_bias: jax.Array | None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ExpertMlpOptions:
+    """Static dispatch options for ``expert_mlp``.
+
+    Attributes:
+        activation: Name of the fused gate/up activation function.
+        rhs_quant_dtype: Optional logical dtype for packed RHS carriers.
+    """
+
+    activation: str
+    rhs_quant_dtype: jnp.dtype | None = None
+
+
+def _two_call_expert_mlp(
+    x: jax.Array,
+    weights: ExpertMlpWeights,
+    group_sizes: jax.Array,
+    group_offset: jax.Array,
+    options: ExpertMlpOptions,
+) -> jax.Array:
+    """Run gate/up and down projections via two ``gmm_wrapper`` calls."""
+    gmm1_res = gmm_wrapper(
+        x,
+        weights.w1,
+        weights.w1_scale,
+        weights.w1_bias,
+        group_sizes,
+        group_offset,
+        zero_initialize=False,
+        fuse_act=options.activation,
+        rhs_quant_dtype=options.rhs_quant_dtype,
+    )
+    packing_factor = get_packing_factor(weights.w2.dtype, options.rhs_quant_dtype)
+    gmm1_res = gmm1_res[:, : weights.w2.shape[1] * packing_factor]
+    return gmm_wrapper(
+        gmm1_res,
+        weights.w2,
+        weights.w2_scale,
+        weights.w2_bias,
+        group_sizes,
+        group_offset,
+        zero_initialize=False,
+        preferred_element_type=x.dtype,
+        rhs_quant_dtype=options.rhs_quant_dtype,
+    )
+
+
+def expert_mlp(
+    x: jax.Array,
+    weights: ExpertMlpWeights,
+    group_sizes: jax.Array,
+    group_offset: jax.Array,
+    options: ExpertMlpOptions,
+) -> jax.Array:
+    """Run gate/up GMM with fused activation followed by down GMM per routed row.
+
+    Inputs at or below ``_MLP_KERNEL_MAX_ROWS`` with unbiased block-scaled FP4
+    weights run in ``gmm_v2_mlp`` when ``mlp_supported`` accepts them. Other
+    dtypes, biased weights, and larger inputs fall back to two-call
+    ``gmm_wrapper``.
+    """
+    if (
+        x.shape[0] <= _MLP_KERNEL_MAX_ROWS
+        and weights.w1_bias is None
+        and weights.w2_bias is None
+        and is_fp4_weight(weights.w1)
+        and is_fp4_weight(weights.w2)
+        and weights.w1.dtype == weights.w2.dtype
+    ):
+        mlp_weights = MlpWeights(
+            w1=weights.w1,
+            w2=weights.w2,
+            w1_scale=weights.w1_scale,
+            w2_scale=weights.w2_scale,
+        )
+        mlp_options = MlpOptions(
+            fuse_act=options.activation,
+            maybe_quantize_lhs=False,
+            rhs_quant_dtype=options.rhs_quant_dtype,
+        )
+        if mlp_supported(x, mlp_weights, group_sizes, mlp_options):
+            return gmm_v2_mlp(
+                x,
+                mlp_weights,
+                group_sizes,
+                group_offset,
+                options=mlp_options,
+            )
+    return _two_call_expert_mlp(x, weights, group_sizes, group_offset, options)
 
 
 def _counting_sort_positions(
@@ -578,34 +777,15 @@ def moe_gmm(
     """
     group_offset = jnp.array([0], dtype=jnp.int32)
 
-    gmm1_res = gmm_wrapper(
+    gmm2_res = _two_call_expert_mlp(
         x,
-        w1,
-        w1_scale,
-        w1_bias,
+        ExpertMlpWeights(w1, w1_scale, w1_bias, w2, w2_scale, w2_bias),
         group_sizes,
         group_offset,
-        zero_initialize=False,
-        fuse_act=activation,
-        rhs_quant_dtype=rhs_quant_dtype,
+        ExpertMlpOptions(activation=activation, rhs_quant_dtype=rhs_quant_dtype),
     )
-    packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
-    gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
-
     topk_weights = topk_weights_flat.reshape((num_tokens, topk))
     valid_mask = valid_mask_flat.reshape((num_tokens, topk))
-
-    gmm2_res = gmm_wrapper(
-        gmm1_res,
-        w2,
-        w2_scale,
-        w2_bias,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        preferred_element_type=x.dtype,
-        rhs_quant_dtype=rhs_quant_dtype,
-    )
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
     use_local_ragged_combine = (
@@ -835,10 +1015,8 @@ def fused_moe_func(
 
     # Convert 3D scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
     # expected by gmm_v2.
-    if w1_scale is not None and w1_scale.ndim == 3:
-        w1_scale = jnp.expand_dims(w1_scale, 2)
-    if w2_scale is not None and w2_scale.ndim == 3:
-        w2_scale = jnp.expand_dims(w2_scale, 2)
+    w1_scale = normalize_scale_4d(w1_scale)
+    w2_scale = normalize_scale_4d(w2_scale)
 
     num_tokens, hidden_size = hidden_states.shape
 
