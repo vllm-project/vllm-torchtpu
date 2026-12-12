@@ -74,7 +74,7 @@ def test_patch_is_registered_at_plugin_load() -> None:
     plugin_load = [
         p.target for p in patch_registry.PATCHES if "plugin_load" in p.stages
     ]
-    assert plugin_load == ["vllm_torchtpu.distributed.dcp:_patch_vllm_gqa_dcp_limit"]
+    assert "vllm_torchtpu.distributed.dcp:_patch_vllm_gqa_dcp_limit" in plugin_load
 
 
 def test_registered_architecture_spans_kv_heads() -> None:

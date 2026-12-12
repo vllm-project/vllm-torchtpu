@@ -43,7 +43,7 @@ def _patch_vllm_compact_mamba_streaming_input() -> None:
         uses_slots = transfer is None or transfer.kv_connector == "DecodeBenchConnector"
         if (
             uses_slots
-            and config.model_config.is_hybrid
+            and (config.model_config.is_hybrid or config.model_config.is_attention_free)
             and not unified_kv_layout_enabled(config)
             and signature.bind(self, *args, **kwargs).arguments.get("resumable", False)
         ):

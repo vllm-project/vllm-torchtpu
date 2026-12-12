@@ -60,18 +60,28 @@ from vllm_torchtpu.platforms.tpu_platform import (
 
 
 @pytest.mark.parametrize(
-    "hybrid,unified,resumable,blocked",
+    "hybrid,attention_free,unified,resumable,blocked",
     [
-        (True, False, True, True),
-        (True, False, False, False),
-        (True, True, True, False),
-        (False, False, True, False),
+        (True, False, False, True, True),
+        (True, False, False, False, False),
+        (True, False, True, True, False),
+        (False, True, False, True, True),
+        (False, True, False, False, False),
+        (False, True, True, True, False),
+        (False, False, False, True, False),
     ],
 )
 @pytest.mark.parametrize("positional", [False, True])
 @pytest.mark.parametrize("connector", [None, "DecodeBenchConnector", "RaidenConnector"])
 def test_compact_mamba_rejects_resumable_input_before_admission(
-    monkeypatch, hybrid, unified, resumable, blocked, positional, connector
+    monkeypatch,
+    hybrid,
+    attention_free,
+    unified,
+    resumable,
+    blocked,
+    positional,
+    connector,
 ):
     calls = []
 
@@ -90,7 +100,9 @@ def test_compact_mamba_rejects_resumable_input_before_admission(
     assert InputProcessor.process_inputs is wrapped
     processor = object.__new__(InputProcessor)
     processor.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(is_hybrid=hybrid),
+        model_config=SimpleNamespace(
+            is_hybrid=hybrid, is_attention_free=attention_free
+        ),
         kv_transfer_config=(
             SimpleNamespace(kv_connector=connector) if connector is not None else None
         ),
