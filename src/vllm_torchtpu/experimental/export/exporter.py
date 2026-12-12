@@ -1705,6 +1705,7 @@ def export(
     if callable(device_assignment_fn):
         assignment = device_assignment_fn()
         if assignment is not None:
+            _validate_ep_mesh_order_for_export(assignment)
             metadata_doc["compile_options"]["device_assignment"] = [
                 int(d) for d in assignment
             ]
@@ -1713,3 +1714,39 @@ def export(
         json.dump(metadata_doc, f, indent=2)
 
     validator.validate_exported_model_dir(output_dir)
+
+
+def _validate_ep_mesh_order_for_export(
+    device_assignment: Sequence[int] | None,
+    ep_rank_order: Sequence[int] | None = None,
+) -> None:
+    """Fails fast when exported device_assignment conflicts with EP mesh order.
+
+    On TPU7x hosts, PCI enumeration maps local ranks 0..7 to non-identity device
+    IDs ``[0, 1, 4, 5, 6, 7, 2, 3]``. Exported modules with a rank-ordered
+    ``compile_options.device_assignment`` address Pallas ``DeviceIdType.MESH``
+    peers by XLA partition index (0..ep-1). If ``ep_rank_order()`` is permuted
+    (``MOE_FUSED_EP_SORTED_GATHER=0``), ``adaptive_fused_moe`` writes device-id
+    indices into ``_RANK_BUFFER`` and relabels experts for the ascending-id
+    mesh, causing an 8-core ICI semaphore deadlock at runtime.
+    """
+    if device_assignment is None or len(device_assignment) <= 1:
+        return
+    if ep_rank_order is None:
+        try:
+            from vllm_torchtpu.distributed import ep_mesh
+
+            ep_rank_order = ep_mesh.ep_rank_order()
+        except Exception:
+            return
+    if ep_rank_order is None:
+        return
+    expected = tuple(range(len(ep_rank_order)))
+    actual = tuple(int(r) for r in ep_rank_order)
+    if actual != expected:
+        raise RuntimeError(
+            f"Exported module uses device_assignment={list(device_assignment)} "
+            f"but ep_rank_order()={actual} != {expected}. Set "
+            "MOE_FUSED_EP_SORTED_GATHER=1 so fused EP MoE kernels stay on the "
+            "rank-ordered mesh matching compile_options.device_assignment."
+        )
