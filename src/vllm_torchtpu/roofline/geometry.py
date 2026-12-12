@@ -25,12 +25,14 @@ from .constants import (
     BF16_BYTES,
     BLOCK_PARALLEL_ENABLED,
     CSA2_INDEX_RECORD_BYTES,
+    DRAFT_PROJECTION_HIDDEN_VECTORS,
     FP8_BYTES,
     FP8_UE8M0_BYTES,
     FP32_BYTES,
     GLU_MATMUL_COUNT,
     HF_REPO_TO_CANONICAL_ID,
     HYBRID_PATTERN_MAP,
+    KV_DTYPE_BYTES,
     LAYER_TYPE_MAP,
     LINEAR_ATTENTION_LAYER_TOKENS,
     MULTIMODAL_KEYS,
@@ -43,6 +45,7 @@ from .constants import (
 )
 
 __all__ = [
+    "DraftSpec",
     "HOST_TABLE_RESIDENCY_MODES",
     "HostTableResidency",
     "HostTableSpec",
@@ -54,9 +57,11 @@ __all__ = [
     "UnsupportedArchitectureError",
     "balanced_pp_stage_ranges",
     "count_layer_types",
+    "draft_layer_geometry",
     "from_hf_config",
     "host_table_hbm_fraction",
     "host_table_resident_scale",
+    "resolve_draft_kv_dtype",
     "resolve_model_identity",
     "slice_geometry_layers",
     "supports",
@@ -364,6 +369,56 @@ class HostTableSpec:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class DraftSpec:
+    """Pure-physics specification for an MTP or parallel block drafter."""
+
+    kind: Literal["mtp", "dspark"]
+    num_layers: int
+    layer_kind: str
+    num_experts: int = 0
+    top_k: int = 0
+    moe_inter: int = 0
+    shared_inter: int | None = None
+    dense_inter: int = 0
+    sliding_window: int | None = None
+    block_size: int = 1
+    fc_in_mult: int = 1
+    fc_replicated: bool = False
+    markov_rank: int = 0
+    draft_kv_dtype: str = ""
+    skip_draft_kv_on_offload: bool = False
+    single_row_lm_head_verify: bool = False
+    num_heads: int = 0
+    num_kv_heads: int = 0
+    head_dim: int = 0
+    attn_output_gate: bool | None = None
+
+    def __post_init__(self) -> None:
+        """Validate non-negative draft layer counts and block size."""
+        if self.num_layers < 1:
+            msg = f"DraftSpec.num_layers must be >= 1, got {self.num_layers}"
+            raise ValueError(msg)
+        if self.block_size < 1:
+            msg = f"DraftSpec.block_size must be >= 1, got {self.block_size}"
+            raise ValueError(msg)
+        _require_non_negative(
+            "DraftSpec",
+            self.num_layers,
+            self.num_experts,
+            self.top_k,
+            self.moe_inter,
+            0 if self.shared_inter is None else self.shared_inter,
+            self.dense_inter,
+            0 if self.sliding_window is None else self.sliding_window,
+            self.fc_in_mult,
+            self.markov_rank,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+        )
+
+
 def host_table_hbm_fraction(
     spec: HostTableSpec,
     spec_index: int,
@@ -475,6 +530,7 @@ class ModelGeometry:
     max_position_embeddings: int = 0
     sparse_attn: SparseAttnSpec | None = None
     host_tables: tuple[HostTableSpec, ...] = ()
+    draft: DraftSpec | None = None
     _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -550,6 +606,7 @@ class ModelGeometry:
                     self.max_position_embeddings,
                     self.sparse_attn,
                     self.host_tables,
+                    self.draft,
                 )
             ),
         )
@@ -562,6 +619,109 @@ class ModelGeometry:
         """Return (n_moe_ffn, n_dense_ffn) counted from layer_ffn_kinds."""
         kinds = layer_ffn_kinds(self)
         return (kinds.count("moe"), kinds.count("dense"))
+
+
+def draft_layer_geometry(
+    geometry: ModelGeometry, *, single_layer: bool = False
+) -> ModelGeometry:
+    """Build standalone ModelGeometry describing ``geometry.draft`` layers."""
+    draft = geometry.draft
+    if draft is None or draft.num_layers <= 0:
+        msg = "draft_layer_geometry requires geometry.draft with num_layers > 0"
+        raise ValueError(msg)
+    num_draft_layers, use_moe, sparse = (
+        1 if single_layer else draft.num_layers,
+        draft.num_experts > 0,
+        geometry.sparse_attn,
+    )
+    draft_sparse = None
+    if sparse is not None and (draft.layer_kind, sparse.kind) in (
+        ("csa2", "csa2"),
+        ("indexed_attention", "qsa"),
+    ):
+        is_csa2_draft = sparse.kind == "csa2"
+        source_ids = tuple(range(num_draft_layers)) if sparse.kind == "qsa" else ()
+        draft_sparse = replace(
+            sparse,
+            kv_source_layer_ids=source_ids,
+            index_source_layer_ids=source_ids,
+            ced_boundary=0,
+            ced_post_only=False,
+            ced_handoff_at_end=False,
+            swa_only_csa2=is_csa2_draft,
+            candidate_scan_cap=0 if is_csa2_draft else sparse.candidate_scan_cap,
+            index_record_bytes=0.0 if is_csa2_draft else sparse.index_record_bytes,
+        )
+    canonical_kind = LAYER_TYPE_MAP.get(draft.layer_kind, draft.layer_kind)
+    keep_mla_dims = canonical_kind in ("mla", "dsa", "csa2")
+    is_swa_only_csa2 = draft_sparse is not None and draft_sparse.swa_only_csa2
+    keep_indexer_dims = (
+        draft.layer_kind in ("dsa", "csa2", "sparse_gqa", "indexed_attention")
+        or canonical_kind in ("dsa", "csa2")
+    ) and not is_swa_only_csa2
+    indexer_types = (
+        ("shared",) * num_draft_layers
+        if (canonical_kind == "dsa" and geometry.index_share_for_mtp_iteration)
+        else ()
+    )
+    return replace(
+        geometry,
+        num_layers=num_draft_layers,
+        layer_types=(draft.layer_kind,) * num_draft_layers,
+        num_heads=draft.num_heads or geometry.num_heads,
+        num_kv_heads=draft.num_kv_heads or geometry.num_kv_heads,
+        head_dim=draft.head_dim or geometry.head_dim,
+        global_head_dim=0,
+        routed_expert_hidden=0,
+        attn_output_gate=(
+            geometry.attn_output_gate
+            if draft.attn_output_gate is None
+            else draft.attn_output_gate
+        ),
+        linear_k_heads=0,
+        linear_v_heads=0,
+        linear_k_dim=0,
+        linear_v_dim=0,
+        conv_kernel=0,
+        kv_lora_rank=geometry.kv_lora_rank if keep_mla_dims else 0,
+        q_lora_rank=geometry.q_lora_rank if keep_mla_dims else 0,
+        qk_nope_head_dim=geometry.qk_nope_head_dim if keep_mla_dims else 0,
+        qk_rope_head_dim=geometry.qk_rope_head_dim if keep_mla_dims else 0,
+        v_head_dim=geometry.v_head_dim if keep_mla_dims else 0,
+        index_n_heads=geometry.index_n_heads if keep_indexer_dims else 0,
+        index_head_dim=geometry.index_head_dim if keep_indexer_dims else 0,
+        index_topk=geometry.index_topk if keep_indexer_dims else 0,
+        num_experts=draft.num_experts if use_moe else 0,
+        top_k=(draft.top_k or geometry.top_k) if use_moe else 0,
+        moe_inter=(draft.moe_inter or geometry.moe_inter) if use_moe else 0,
+        shared_inter=(
+            (
+                geometry.shared_inter
+                if draft.shared_inter is None
+                else draft.shared_inter
+            )
+            if use_moe
+            else 0
+        ),
+        dense_inter=0 if use_moe else (draft.dense_inter or geometry.dense_inter),
+        sliding_window=(
+            draft.sliding_window
+            if draft.sliding_window is not None
+            else geometry.sliding_window
+        ),
+        first_k_dense_replace=0,
+        ffn_kinds=("moe" if use_moe else "dense",) * num_draft_layers,
+        n_moe_layers=num_draft_layers if use_moe else 0,
+        n_dense_layers=0 if use_moe else num_draft_layers,
+        compress_ratios=(),
+        indexer_types=indexer_types,
+        mtp_layers=0,
+        ple_dim=0,
+        ple_layer_ids=(),
+        sparse_attn=draft_sparse,
+        host_tables=(),
+        draft=None,
+    )
 
 
 def _slice_sparse_spec(
@@ -708,6 +868,7 @@ def slice_geometry_layers(
         host_tables=_slice_host_tables(
             geometry.host_tables, start, end, geometry.num_layers
         ),
+        draft=geometry.draft if end == geometry.num_layers else None,
     )
 
 
@@ -943,6 +1104,21 @@ _PLE_NGRAM_TRIGGER_KEYS: tuple[str, ...] = (
     "heads_per_ngram",
     "ngram_vocab_size_base",
 )
+_INLINE_DSPARK_TRIGGER_KEYS: tuple[str, ...] = (
+    "dspark_block_size",
+    "dspark_n_routed_experts",
+    "dspark_num_experts_per_tok",
+    "dspark_target_layer_ids",
+    "dspark_markov_rank",
+    "dspark_use_dense_ffn",
+    "dspark_ffn_hidden_size",
+)
+_MTP_BLOCK_TRIGGER_KEYS: tuple[str, ...] = (
+    "layer_types",
+    "num_hidden_layers",
+    "hybrid",
+    "mtp_use_hidden_state_from_layer",
+)
 
 
 def _validate_allowed_primitives(
@@ -965,16 +1141,31 @@ def _validate_allowed_primitives(
             f"CSA2 layer token ('csa2') is not allowed for canonical model {fam_name!r}"
         )
         raise UnsupportedArchitectureError(msg)
+    raw_mtp = _first_non_none(scopes, "mtp")
+    mtp_layer_toks: set[str] = set()
+    if isinstance(raw_mtp, Mapping):
+        raw_mtp_lt = _as_sequence(raw_mtp.get("layer_types"))
+        if raw_mtp_lt is not None:
+            mtp_layer_toks = {str(item) for item in raw_mtp_lt}
     has_msa, has_qsa = _has_active_msa_and_qsa(scopes, text_config, layer_toks)
+    has_qsa = has_qsa or ("indexed_attention" in mtp_layer_toks)
     has_engram = any(text_config.get(key) is not None for key in _ENGRAM_TRIGGER_KEYS)
     has_ple_ngram = any(
         _first_non_none(scopes, key) is not None for key in _PLE_NGRAM_TRIGGER_KEYS
+    )
+    has_inline_dspark = any(
+        text_config.get(key) is not None for key in _INLINE_DSPARK_TRIGGER_KEYS
+    )
+    has_mtp_block = isinstance(raw_mtp, Mapping) and any(
+        key in raw_mtp for key in _MTP_BLOCK_TRIGGER_KEYS
     )
     checks: tuple[tuple[str, bool, str], ...] = (
         ("msa", has_msa, "MSA sparse_attention_config"),
         ("qsa", has_qsa, "QSA indexer_budget / indexer_compress_ratio"),
         ("engram", has_engram, "Engram host-table keys"),
         ("ple_ngram", has_ple_ngram, "PLE n-gram host-table keys"),
+        ("inline_dspark", has_inline_dspark, "inline DSpark draft keys"),
+        ("mtp_block", has_mtp_block, "nested mtp block"),
     )
     for prim_name, present, desc in checks:
         if present and prim_name not in allowed:
@@ -1823,6 +2014,802 @@ def _resolve_ple_host_tables(
     )
 
 
+def _parse_dspark_targets(
+    raw_targets: object,
+    num_layers: int,
+) -> tuple[int, ...]:
+    """Parse and validate unique 0-based DSpark target layer IDs."""
+    if raw_targets is None:
+        return ()
+    if _as_sequence(raw_targets) is None:
+        msg = (
+            "dspark_target_layer_ids must be a sequence of layer indices, "
+            f"got {raw_targets!r}"
+        )
+        raise ValueError(msg)
+    target_ids = _parse_layer_id_tuple(
+        raw_targets, "dspark_target_layer_ids", num_layers
+    )
+    if not target_ids:
+        msg = "dspark_target_layer_ids must be non-empty when specified"
+        raise ValueError(msg)
+    return target_ids
+
+
+def _resolve_inline_dspark_spec(
+    text_config: Mapping[str, object],
+    layer_types: tuple[str, ...],
+    dims: tuple[int, int, int, int, int],
+) -> DraftSpec | None:
+    """Parse inline DSpark draft metadata declared directly on text_config."""
+    raw_block = text_config.get("dspark_block_size")
+    raw_experts = text_config.get("dspark_n_routed_experts")
+    raw_top_k = text_config.get("dspark_num_experts_per_tok")
+    raw_targets = text_config.get("dspark_target_layer_ids")
+    raw_markov = text_config.get("dspark_markov_rank")
+    raw_use_dense = text_config.get("dspark_use_dense_ffn")
+    raw_ffn_hidden = text_config.get("dspark_ffn_hidden_size")
+    if all(
+        val is None
+        for val in (
+            raw_block,
+            raw_experts,
+            raw_top_k,
+            raw_targets,
+            raw_markov,
+            raw_use_dense,
+            raw_ffn_hidden,
+        )
+    ):
+        return None
+    mtp_layers, moe_inter, shared_inter, dense_inter, sliding_window = dims
+    if mtp_layers <= 0:
+        msg = (
+            "Inline DSpark draft keys require positive num_nextn_predict_layers "
+            f"or mtp_num_hidden_layers, got {mtp_layers}"
+        )
+        raise ValueError(msg)
+    block_size = (
+        _require_int_field(raw_block, "dspark_block_size", min_value=1)
+        if raw_block is not None
+        else 1
+    )
+    target_ids = _parse_dspark_targets(raw_targets, len(layer_types))
+    use_dense = (
+        _parse_strict_bool(raw_use_dense, "dspark_use_dense_ffn")
+        if raw_use_dense is not None
+        else False
+    )
+    draft_experts = (
+        0
+        if use_dense
+        else (
+            _require_int_field(raw_experts, "dspark_n_routed_experts", min_value=0)
+            if raw_experts is not None
+            else 0
+        )
+    )
+    draft_top_k = (
+        0
+        if use_dense
+        else (
+            _require_int_field(raw_top_k, "dspark_num_experts_per_tok", min_value=0)
+            if raw_top_k is not None
+            else 0
+        )
+    )
+    if draft_top_k > draft_experts:
+        msg = (
+            "Inline DSpark dspark_num_experts_per_tok "
+            f"({draft_top_k}) cannot exceed dspark_n_routed_experts ({draft_experts})"
+        )
+        raise ValueError(msg)
+    if draft_experts > 0 and draft_top_k <= 0:
+        msg = (
+            "Inline DSpark MoE requires positive dspark_num_experts_per_tok "
+            f"when dspark_n_routed_experts={draft_experts}, got {draft_top_k}"
+        )
+        raise ValueError(msg)
+    draft_dense_inter = 0
+    if use_dense:
+        draft_dense_inter = (
+            _require_int_field(raw_ffn_hidden, "dspark_ffn_hidden_size", min_value=1)
+            if raw_ffn_hidden is not None
+            else dense_inter
+        )
+    elif raw_ffn_hidden is not None:
+        draft_dense_inter = _require_int_field(
+            raw_ffn_hidden, "dspark_ffn_hidden_size", min_value=1
+        )
+    if draft_experts == 0 and draft_dense_inter <= 0:
+        msg = (
+            "Inline DSpark draft must configure routed MoE experts "
+            "(dspark_n_routed_experts) or dense FFN "
+            "(dspark_use_dense_ffn / dspark_ffn_hidden_size)"
+        )
+        raise ValueError(msg)
+    markov_rank = (
+        _require_int_field(raw_markov, "dspark_markov_rank", min_value=0)
+        if raw_markov is not None
+        else 0
+    )
+    layer_kind = (
+        "csa2"
+        if _is_csa2_config(text_config)
+        else (layer_types[0] if layer_types else "full_attention")
+    )
+    return DraftSpec(
+        kind="dspark",
+        num_layers=mtp_layers,
+        layer_kind=layer_kind,
+        num_experts=draft_experts,
+        top_k=draft_top_k,
+        moe_inter=moe_inter if draft_experts > 0 else 0,
+        shared_inter=shared_inter if draft_experts > 0 else 0,
+        dense_inter=draft_dense_inter,
+        sliding_window=sliding_window,
+        block_size=block_size,
+        fc_in_mult=len(target_ids) if target_ids else 1,
+        markov_rank=markov_rank,
+    )
+
+
+_VALID_MTP_LAYER_TYPES: frozenset[str] = frozenset(
+    {
+        "full_attention",
+        "indexed_attention",
+        "gqa",
+        "sliding_attention",
+        "swa",
+        "mla",
+        "dsa",
+        "csa2",
+    }
+)
+
+
+def _resolve_mtp_layer_kind(
+    raw_mtp: Mapping[str, object],
+    mtp_layers: int,
+    sparse_attn: SparseAttnSpec | None,
+) -> str:
+    """Resolve and validate the uniform attention layer kind for a nested mtp block."""
+    is_qsa = sparse_attn is not None and sparse_attn.kind == "qsa"
+    raw_lt_val = raw_mtp.get("layer_types")
+    if raw_lt_val is None:
+        return "indexed_attention" if is_qsa else "full_attention"
+    raw_layer_types = _as_sequence(raw_lt_val)
+    if not raw_layer_types:
+        msg = f"mtp.layer_types must be a non-empty sequence, got {raw_lt_val!r}"
+        raise ValueError(msg)
+    resolved_kinds: list[str] = []
+    for entry in raw_layer_types:
+        if not isinstance(entry, str) or entry not in _VALID_MTP_LAYER_TYPES:
+            msg = f"mtp.layer_types contains unsupported entry {entry!r}"
+            raise ValueError(msg)
+        resolved_kinds.append(
+            "indexed_attention"
+            if (is_qsa and entry in ("full_attention", "indexed_attention"))
+            else entry
+        )
+    if len(set(resolved_kinds)) > 1:
+        msg = (
+            "mtp.layer_types must resolve to one uniform attention kind, "
+            f"got {tuple(resolved_kinds)!r}"
+        )
+        raise ValueError(msg)
+    if len(raw_layer_types) != mtp_layers:
+        msg = (
+            f"mtp.layer_types length ({len(raw_layer_types)}) must match "
+            f"mtp_layers ({mtp_layers}), got {raw_lt_val!r}"
+        )
+        raise ValueError(msg)
+    return resolved_kinds[0]
+
+
+def _resolve_mtp_draft_spec(
+    scopes: tuple[Mapping[str, object], ...],
+    mtp_layers: int,
+    sparse_attn: SparseAttnSpec | None,
+    ffn_dims: tuple[int, int, int, int, int],
+) -> DraftSpec | None:
+    """Build DraftSpec(kind='mtp') when config declares a nested ``mtp`` block."""
+    raw_mtp = _as_mapping(_first_non_none(scopes, "mtp"))
+    if not raw_mtp or not any(key in raw_mtp for key in _MTP_BLOCK_TRIGGER_KEYS):
+        return None
+    has_top_level_mtp = (
+        _first_non_none(
+            scopes,
+            "num_nextn_predict_layers",
+            "mtp_num_hidden_layers",
+            "num_mtp_modules",
+        )
+        is not None
+    )
+    raw_nested_layers = raw_mtp.get("num_hidden_layers")
+    if raw_nested_layers is not None:
+        nested_layers = _require_int_field(
+            raw_nested_layers, "mtp.num_hidden_layers", min_value=0
+        )
+        if has_top_level_mtp:
+            if nested_layers != mtp_layers:
+                msg = (
+                    f"Conflicting mtp.num_hidden_layers ({nested_layers}) vs "
+                    f"top-level mtp_layers ({mtp_layers})"
+                )
+                raise ValueError(msg)
+        else:
+            mtp_layers = nested_layers
+    if mtp_layers <= 0:
+        return None
+    num_experts, top_k, moe_inter, shared_inter, dense_inter = ffn_dims
+    layer_kind = _resolve_mtp_layer_kind(raw_mtp, mtp_layers, sparse_attn)
+    use_moe = num_experts > 0
+    return DraftSpec(
+        kind="mtp",
+        num_layers=mtp_layers,
+        layer_kind=layer_kind,
+        num_experts=num_experts if use_moe else 0,
+        top_k=top_k if use_moe else 0,
+        moe_inter=moe_inter if use_moe else 0,
+        shared_inter=shared_inter if use_moe else 0,
+        dense_inter=0 if use_moe else dense_inter,
+        fc_in_mult=int(DRAFT_PROJECTION_HIDDEN_VECTORS),
+        fc_replicated=False,
+    )
+
+
+def _resolve_draft_layer_kind(
+    scopes: tuple[Mapping[str, object], ...],
+    num_layers: int,
+) -> str:
+    """Validate and resolve uniform layer_types token for a companion draft config."""
+    raw_lt_val = _first_non_none(scopes, "layer_types")
+    if raw_lt_val is None:
+        return "full_attention"
+    raw_layer_types = _as_sequence(raw_lt_val)
+    if raw_layer_types is None:
+        msg = (
+            "Draft config 'layer_types' must be a sequence matching draft "
+            f"num_hidden_layers ({num_layers}), got {raw_lt_val!r}"
+        )
+        raise TypeError(msg)
+    layer_toks = [str(item) for item in raw_layer_types]
+    for layer_tok in layer_toks:
+        if layer_tok not in VALID_LAYER_TOKENS:
+            msg = (
+                f"Unknown draft layer_type {layer_tok!r}; "
+                f"supported tokens: {sorted(VALID_LAYER_TOKENS)}"
+            )
+            raise UnsupportedArchitectureError(msg)
+    if len(set(layer_toks)) > 1:
+        msg = "Mixed layer_types in draft config are not modeled"
+        raise UnsupportedArchitectureError(msg)
+    if len(raw_layer_types) != num_layers:
+        msg = (
+            "Draft config 'layer_types' must match draft num_hidden_layers "
+            f"({num_layers}), got {raw_lt_val!r}"
+        )
+        raise ValueError(msg)
+    return layer_toks[0]
+
+
+def _resolve_draft_block_size(
+    top_scopes: tuple[Mapping[str, object], ...],
+) -> int:
+    """Validate optional companion draft block size (>= 1)."""
+    raw_block_size = _first_non_none(top_scopes, "dspark_block_size", "block_size")
+    if raw_block_size is None:
+        return 1
+    if isinstance(raw_block_size, bool) or not isinstance(raw_block_size, int):
+        msg = f"Invalid dspark_block_size: expected int >= 1, got {raw_block_size!r}"
+        raise TypeError(msg)
+    if raw_block_size < 1:
+        msg = f"dspark_block_size must be >= 1, got {raw_block_size}"
+        raise ValueError(msg)
+    return raw_block_size
+
+
+def _resolve_draft_moe_params(
+    all_scopes: tuple[Mapping[str, object], ...],
+    *,
+    use_dense: bool,
+    dspark_config: Mapping[str, object] | None = None,
+) -> tuple[int, int]:
+    """Validate and resolve (num_experts, top_k) for companion draft configs."""
+    raw_experts = _first_non_none(all_scopes, "dspark_n_routed_experts")
+    if raw_experts is None and dspark_config is not None:
+        raw_experts = dspark_config.get("n_routed_experts")
+    raw_top_k = _first_non_none(all_scopes, "dspark_num_experts_per_tok")
+    if raw_top_k is None and dspark_config is not None:
+        raw_top_k = dspark_config.get("num_experts_per_tok")
+    if use_dense:
+        if raw_experts is not None:
+            _require_int_field(raw_experts, "dspark_n_routed_experts", min_value=0)
+        if raw_top_k is not None:
+            _require_int_field(raw_top_k, "dspark_num_experts_per_tok", min_value=0)
+        return (0, 0)
+    num_experts = (
+        _require_int_field(raw_experts, "dspark_n_routed_experts", min_value=0)
+        if raw_experts is not None
+        else 0
+    )
+    top_k = (
+        _require_int_field(raw_top_k, "dspark_num_experts_per_tok", min_value=0)
+        if raw_top_k is not None
+        else 0
+    )
+    if num_experts > 0 and (top_k <= 0 or top_k > num_experts):
+        msg = (
+            f"Draft MoE requires 0 < top_k <= num_experts ({num_experts}), got {top_k}"
+        )
+        raise ValueError(msg)
+    if num_experts == 0 and top_k > 0:
+        msg = f"Draft top_k={top_k} requires positive dspark_n_routed_experts"
+        raise ValueError(msg)
+    return (num_experts, top_k)
+
+
+def _draft_kv_lookup_scopes(
+    draft_config: Mapping[str, object] | None,
+    target_scopes: Sequence[Mapping[str, object]] = (),
+) -> tuple[Mapping[str, object], ...]:
+    """Return ordered deduplicated mappings searched for ``draft_kv_dtype``."""
+    if draft_config is None:
+        return _dedup_mappings(*target_scopes)
+    draft_text = _as_mapping(draft_config.get("text_config")) or draft_config
+    draft_pair = _dedup_mappings(draft_text, draft_config)
+    dspark_cfg = _as_mapping(_first_non_none(draft_pair, "dspark_config"))
+    dflash_cfg = _as_mapping(_first_non_none(draft_pair, "dflash_config"))
+    return _dedup_mappings(*draft_pair, dspark_cfg, dflash_cfg, *target_scopes)
+
+
+def resolve_draft_kv_dtype(
+    kv_scopes: Sequence[Mapping[str, object]],
+    draft_archs: Sequence[str] = (),
+) -> tuple[str | None, Literal["draft_config", "arch_default", "default"]]:
+    """Resolve config-level draft KV cache dtype and provenance over scopes."""
+    raw_draft_kv = _first_non_none(kv_scopes, "draft_kv_dtype")
+    if raw_draft_kv is not None:
+        if not isinstance(raw_draft_kv, str):
+            msg = f"draft_kv_dtype must be a string, got {raw_draft_kv!r}"
+            raise ValueError(msg)
+        norm = raw_draft_kv.strip().lower()
+        if not norm:
+            msg = f"draft_kv_dtype cannot be empty, got {raw_draft_kv!r}"
+            raise ValueError(msg)
+        if norm not in KV_DTYPE_BYTES:
+            supported = sorted(KV_DTYPE_BYTES)
+            msg = f"Unknown draft_kv_dtype {raw_draft_kv!r}; supported: {supported}"
+            raise ValueError(msg)
+        return norm, "draft_config"
+    if "DSparkMiniMaxDraftModel" in draft_archs:
+        return "fp8", "arch_default"
+    return None, "default"
+
+
+def _resolve_draft_kv_flags(
+    all_scopes: tuple[Mapping[str, object], ...],
+    draft_archs: tuple[str, ...],
+    *,
+    kv_scopes: Sequence[Mapping[str, object]] | None = None,
+) -> tuple[str, bool, bool]:
+    """Resolve (draft_kv_dtype, skip_draft_kv_on_offload, single_row_lm_head_verify)."""
+    is_minimax_draft = "DSparkMiniMaxDraftModel" in draft_archs
+    resolved_kv, _ = resolve_draft_kv_dtype(
+        all_scopes if kv_scopes is None else kv_scopes, draft_archs
+    )
+    draft_kv_dtype = resolved_kv or ""
+    raw_skip_offload = _first_non_none(all_scopes, "skip_draft_kv_on_offload")
+    skip_offload = (
+        _parse_strict_bool(raw_skip_offload, "skip_draft_kv_on_offload")
+        if raw_skip_offload is not None
+        else is_minimax_draft
+    )
+    raw_single_row = _first_non_none(all_scopes, "single_row_lm_head_verify")
+    single_row = (
+        _parse_strict_bool(raw_single_row, "single_row_lm_head_verify")
+        if raw_single_row is not None
+        else is_minimax_draft
+    )
+    return draft_kv_dtype, skip_offload, single_row
+
+
+def _resolve_draft_kind(
+    draft_archs: tuple[str, ...],
+    all_scopes: tuple[Mapping[str, object], ...],
+    dflash_cfg: Mapping[str, object] | None,
+    dspark_cfg: Mapping[str, object] | None,
+) -> Literal["dspark", "mtp"]:
+    """Derive draft execution kind from markers, architectures, or model_type."""
+    arch_tokens = tuple(arch.lower() for arch in draft_archs)
+    raw_model_type = _first_non_none(all_scopes[:2], "model_type")
+    model_type = (
+        str(raw_model_type).strip().lower() if raw_model_type is not None else ""
+    )
+    has_dspark_markers = bool(dflash_cfg or dspark_cfg) or any(
+        any(key.startswith("dspark_") for key in scope) for scope in all_scopes if scope
+    )
+    if (
+        has_dspark_markers
+        or any("dspark" in tok or "dflash" in tok for tok in arch_tokens)
+        or "dspark" in model_type
+        or "dflash" in model_type
+    ):
+        return "dspark"
+    if (
+        any("eagle" in tok or "mtp" in tok for tok in arch_tokens)
+        or "eagle" in model_type
+        or "mtp" in model_type
+    ):
+        return "mtp"
+    if arch_tokens or model_type:
+        msg = (
+            "Unsupported draft architecture or model_type "
+            f"(architectures={draft_archs!r}, model_type={model_type!r}); "
+            "expected DSpark/DFlash or EAGLE/MTP"
+        )
+        raise UnsupportedArchitectureError(msg)
+    msg = (
+        "Draft config must declare a supported DSpark/DFlash or EAGLE/MTP "
+        "architecture, model_type, or dspark_*/dflash_config block"
+    )
+    raise UnsupportedArchitectureError(msg)
+
+
+def _read_optional_int(
+    scopes: tuple[Mapping[str, object], ...],
+    key: str,
+    *,
+    min_value: int = 1,
+) -> int | None:
+    """Read and validate an optional integer field across config scopes."""
+    raw_val = _first_non_none(scopes, key)
+    if raw_val is None:
+        return None
+    return _require_int_field(raw_val, key, min_value=min_value)
+
+
+def _validate_draft_markov_head_type(
+    dspark_scopes: tuple[Mapping[str, object], ...],
+) -> None:
+    """Ensure all present markov_head_type aliases match and equal 'vanilla'."""
+    seen: list[tuple[str, object, object]] = []
+    for key, raw_val in _iter_scope_values(
+        dspark_scopes, ("dspark_markov_head_type", "markov_head_type")
+    ):
+        norm: object = (
+            raw_val.strip().lower()
+            if isinstance(raw_val, str)
+            else (type(raw_val).__name__, raw_val)
+        )
+        seen.append((key, norm, raw_val))
+    if not seen:
+        return
+    first_key, first_norm, first_raw = seen[0]
+    if any(norm != first_norm for _, norm, _ in seen[1:]):
+        detail = ", ".join(f"{k}={raw!r}" for k, _, raw in seen)
+        msg = f"Conflicting companion draft markov_head_type aliases: {detail}"
+        raise ValueError(msg)
+    if first_norm != "vanilla":
+        msg = (
+            f"Unsupported companion draft {first_key}={first_raw!r}; "
+            "only 'vanilla' is modeled"
+        )
+        raise UnsupportedArchitectureError(msg)
+
+
+def _validate_dflash_subconfigs(
+    dflash_cfgs: tuple[Mapping[str, object], ...],
+    *,
+    main_num_layers: int,
+) -> None:
+    """Validate dflash_config.context_source and num_target_layers when set."""
+    for dflash_cfg in dflash_cfgs:
+        for _, raw_src in _iter_scope_values((dflash_cfg,), ("context_source",)):
+            if not isinstance(raw_src, str) or raw_src.strip().lower() != (
+                "target_layers"
+            ):
+                msg = (
+                    f"Unsupported dflash_config.context_source={raw_src!r}; "
+                    "only 'target_layers' is modeled"
+                )
+                raise UnsupportedArchitectureError(msg)
+        for _, raw_targets in _iter_scope_values((dflash_cfg,), ("num_target_layers",)):
+            num_targets = _require_int_field(
+                raw_targets, "dflash_config.num_target_layers", min_value=1
+            )
+            if main_num_layers > 0 and num_targets != main_num_layers:
+                msg = (
+                    f"dflash_config.num_target_layers ({num_targets}) != "
+                    f"main num_hidden_layers ({main_num_layers})"
+                )
+                raise ValueError(msg)
+
+
+def _validate_draft_unsupported_flags(
+    draft_scopes: tuple[Mapping[str, object], ...],
+    dspark_scopes: tuple[Mapping[str, object], ...],
+    dflash_cfgs: tuple[Mapping[str, object], ...],
+    *,
+    main_num_layers: int,
+) -> None:
+    """Validate companion draft metadata, inherited keys, and fail-closed flags."""
+    _validate_draft_markov_head_type(dspark_scopes)
+    _validate_false_bool_flags(
+        dspark_scopes,
+        ("dspark_hybrid_context_fusion", "hybrid_context_fusion"),
+        context="companion draft",
+    )
+    _validate_dflash_subconfigs(dflash_cfgs, main_num_layers=main_num_layers)
+    for key, raw_val in _iter_scope_values(
+        draft_scopes,
+        (
+            "enable_confidence_head",
+            "confidence_head_with_markov",
+            "tie_word_embeddings",
+        ),
+    ):
+        _parse_strict_bool(raw_val, key)
+    _validate_false_bool_flags(
+        draft_scopes,
+        (
+            "attn_output_gate",
+            "attention_output_gate",
+            "use_mtp",
+            "is_encoder_decoder",
+            "encoder_only",
+        ),
+        context="companion draft",
+    )
+    for key, raw_val in _iter_scope_values(draft_scopes, ("output_gate_type",)):
+        if _parse_output_gate_type(raw_val):
+            msg = f"Unsupported companion draft {key}={raw_val!r}; expected disabled"
+            raise UnsupportedArchitectureError(msg)
+    for key, raw_val in _iter_scope_values(
+        draft_scopes,
+        ("num_mtp_modules", "num_nextn_predict_layers", "num_reward_heads"),
+    ):
+        if _require_int_field(raw_val, key, min_value=0) != 0:
+            msg = f"Unsupported companion draft {key}={raw_val!r}; expected 0"
+            raise UnsupportedArchitectureError(msg)
+    for key, raw_val in _iter_scope_values(draft_scopes, ("sparse_attention_config",)):
+        msg = f"Unsupported companion draft {key}={raw_val!r}; expected None"
+        raise UnsupportedArchitectureError(msg)
+    for key, raw_val in _iter_scope_values(
+        draft_scopes, ("vocab_size", "max_position_embeddings")
+    ):
+        _require_int_field(raw_val, key, min_value=1)
+
+
+def _resolve_draft_head_dims(dim_scopes: tuple[Mapping[str, object], ...]) -> int:
+    """Resolve draft head_dim (falling back to swa_head_dim) and verify variants."""
+    draft_head_dim = _read_optional_int(dim_scopes, "head_dim", min_value=1) or 0
+    variant_vals: list[tuple[str, int]] = []
+    for dim_name in ("v_head_dim", "swa_head_dim", "swa_v_head_dim"):
+        for _, raw_val in _iter_scope_values(dim_scopes, (dim_name,)):
+            dim_val = _require_int_field(raw_val, dim_name, min_value=1)
+            variant_vals.append((dim_name, dim_val))
+            if draft_head_dim == 0 and dim_name == "swa_head_dim":
+                draft_head_dim = dim_val
+    if draft_head_dim > 0:
+        for dim_name, dim_val in variant_vals:
+            if dim_val != draft_head_dim:
+                msg = (
+                    f"Companion draft {dim_name}={dim_val} must equal "
+                    f"head_dim={draft_head_dim}"
+                )
+                raise UnsupportedArchitectureError(msg)
+    return draft_head_dim
+
+
+def _resolve_draft_attn_dims(
+    all_scopes: tuple[Mapping[str, object], ...],
+    *,
+    main_hidden: int,
+    extra_scopes: tuple[Mapping[str, object], ...] = (),
+) -> tuple[int, int, int]:
+    """Validate companion draft hidden_size and parse optional attention head dims."""
+    draft_hidden = _read_optional_int(all_scopes, "hidden_size", min_value=1) or 0
+    if draft_hidden > 0 and main_hidden > 0 and draft_hidden != main_hidden:
+        msg = (
+            f"Companion draft hidden_size ({draft_hidden}) must match "
+            f"main model hidden_size ({main_hidden})"
+        )
+        raise ValueError(msg)
+    draft_heads = (
+        _read_optional_int(all_scopes, "num_attention_heads", min_value=1) or 0
+    )
+    draft_kv_heads = (
+        _read_optional_int(all_scopes, "num_key_value_heads", min_value=1) or 0
+    )
+    dim_scopes = _dedup_mappings(*all_scopes, *extra_scopes)
+    draft_head_dim = _resolve_draft_head_dims(dim_scopes)
+    if draft_heads > 0 and draft_kv_heads > 0 and draft_heads % draft_kv_heads != 0:
+        msg = (
+            f"Companion draft num_attention_heads ({draft_heads}) must be divisible "
+            f"by num_key_value_heads ({draft_kv_heads})"
+        )
+        raise ValueError(msg)
+    return draft_heads, draft_kv_heads, draft_head_dim
+
+
+def _resolve_draft_spec(
+    draft_config: Mapping[str, object] | None,
+    *,
+    main_num_layers: int = 0,
+    main_hidden: int = 0,
+    target_scopes: Sequence[Mapping[str, object]] = (),
+) -> DraftSpec | None:
+    """Parse an optional companion draft model config JSON into a DraftSpec."""
+    if draft_config is None:
+        return None
+    if not draft_config:
+        msg = "Draft config requires positive 'num_hidden_layers'"
+        raise ValueError(msg)
+    draft_text = (
+        _require_optional_mapping(draft_config.get("text_config"), "draft text_config")
+        or draft_config
+    )
+    dflash_cfg = (
+        _require_optional_mapping(
+            _first_non_none((draft_text, draft_config), "dflash_config"),
+            "dflash_config",
+        )
+        or None
+    )
+    dspark_cfg = (
+        _require_optional_mapping(
+            _first_non_none((draft_text, draft_config), "dspark_config"),
+            "dspark_config",
+        )
+        or None
+    )
+    root_dflash = (
+        _require_optional_mapping(draft_config.get("dflash_config"), "dflash_config")
+        or None
+        if draft_text is not draft_config
+        else None
+    )
+    root_dspark = (
+        _require_optional_mapping(draft_config.get("dspark_config"), "dspark_config")
+        or None
+        if draft_text is not draft_config
+        else None
+    )
+    pair_scopes = _dedup_mappings(draft_text, draft_config)
+    all_scopes = _dedup_mappings(draft_text, draft_config, dspark_cfg)
+    dspark_scopes = _dedup_mappings(draft_text, draft_config, dspark_cfg, root_dspark)
+    dflash_cfgs = _dedup_mappings(dflash_cfg, root_dflash)
+    top_scopes = _dedup_mappings(draft_text, dflash_cfg, draft_config)
+
+    def _get_opt_int(
+        scopes: tuple[Mapping[str, object], ...],
+        key_label: str,
+        *keys: str,
+        min_value: int = 0,
+    ) -> int | None:
+        """Read and type-check first non-None integer value across config scopes."""
+        raw_val = _first_non_none(scopes, *keys)
+        if raw_val is None:
+            return None
+        return _require_int_field(raw_val, key_label, min_value=min_value)
+
+    num_layer_scopes = _dedup_mappings(dflash_cfg, draft_text, draft_config)
+    num_layers = _get_opt_int(
+        num_layer_scopes, "num_hidden_layers", "num_hidden_layers", min_value=1
+    )
+    if num_layers is None:
+        msg = "Draft config requires positive 'num_hidden_layers'"
+        raise ValueError(msg)
+    _validate_draft_unsupported_flags(
+        pair_scopes, dspark_scopes, dflash_cfgs, main_num_layers=main_num_layers
+    )
+    targets = _parse_dspark_targets(
+        _first_non_none(top_scopes, "dspark_target_layer_ids", "target_layer_ids"),
+        main_num_layers,
+    )
+    raw_use_dense = _first_non_none(all_scopes, "dspark_use_dense_ffn", "use_dense_ffn")
+    use_dense = (
+        _parse_strict_bool(raw_use_dense, "dspark_use_dense_ffn")
+        if raw_use_dense is not None
+        else False
+    )
+    layer_scopes = tuple(
+        scope for scope in (draft_text, dflash_cfg, draft_config) if scope is not None
+    )
+    layer_kind = _resolve_draft_layer_kind(layer_scopes, num_layers)
+    block_size = _resolve_draft_block_size(top_scopes)
+    num_experts, top_k = _resolve_draft_moe_params(
+        all_scopes, use_dense=use_dense, dspark_config=dspark_cfg
+    )
+    ffn_keys = (
+        "dspark_ffn_hidden_size",
+        "ffn_hidden_size",
+        "dense_intermediate_size",
+        "intermediate_size",
+    )
+    dense_inter = (
+        _get_opt_int(all_scopes, "dspark_ffn_hidden_size", *ffn_keys, min_value=0) or 0
+    )
+    moe_inter = (
+        _get_opt_int(
+            all_scopes,
+            "moe_intermediate_size",
+            "moe_intermediate_size",
+            "latent_moe_dim",
+            min_value=0,
+        )
+        or 0
+    )
+    shared_inter = _get_opt_int(
+        all_scopes,
+        "shared_expert_intermediate_size",
+        "shared_expert_intermediate_size",
+        "shared_intermediate_size",
+        min_value=0,
+    )
+    num_shared = _get_opt_int(
+        all_scopes,
+        "n_shared_experts",
+        "n_shared_experts",
+        "num_shared_experts",
+        min_value=0,
+    )
+    if shared_inter is None and num_shared is not None:
+        if num_shared == 0:
+            shared_inter = 0
+        elif moe_inter > 0:
+            shared_inter = num_shared * moe_inter
+    markov_rank = (
+        _get_opt_int(
+            all_scopes,
+            "dspark_markov_rank",
+            "dspark_markov_rank",
+            "markov_rank",
+            min_value=0,
+        )
+        or 0
+    )
+    raw_sw = _first_non_none(top_scopes, "sliding_window")
+    draft_sw: int | None = (
+        _require_int_field(raw_sw, "sliding_window", min_value=0)
+        if raw_sw is not None
+        else (0 if layer_kind in ("full_attention", "gqa", "mla", "dsa") else None)
+    )
+    draft_heads, draft_kv_heads, draft_head_dim = _resolve_draft_attn_dims(
+        all_scopes, main_hidden=main_hidden, extra_scopes=dflash_cfgs
+    )
+    draft_archs = _resolve_architectures(draft_config, draft_text)
+    draft_kv_dtype, skip_offload, single_row = _resolve_draft_kv_flags(
+        all_scopes,
+        draft_archs,
+        kv_scopes=_draft_kv_lookup_scopes(draft_config, target_scopes),
+    )
+    draft_kind = _resolve_draft_kind(draft_archs, all_scopes, dflash_cfg, dspark_cfg)
+    return DraftSpec(
+        kind=draft_kind,
+        num_layers=num_layers,
+        layer_kind=layer_kind,
+        num_experts=num_experts,
+        top_k=top_k,
+        moe_inter=moe_inter if num_experts > 0 else 0,
+        shared_inter=shared_inter if num_experts > 0 else None,
+        dense_inter=dense_inter if num_experts == 0 else 0,
+        sliding_window=draft_sw,
+        block_size=block_size,
+        fc_in_mult=len(targets) if targets else 1,
+        markov_rank=markov_rank,
+        draft_kv_dtype=draft_kv_dtype,
+        skip_draft_kv_on_offload=skip_offload,
+        single_row_lm_head_verify=single_row,
+        num_heads=draft_heads,
+        num_kv_heads=draft_kv_heads,
+        head_dim=draft_head_dim,
+        attn_output_gate=False,
+    )
+
+
 def _validate_listed_model_spec(
     spec: ModelSpec,
     model_type: str,
@@ -2216,11 +3203,18 @@ _ROUTED_EXPERTS_PER_TOKEN_KEYS: tuple[str, ...] = (
 )
 
 
-def config_has_routed_experts(config: Mapping[str, object] | None) -> bool:
+def config_has_routed_experts(
+    config: Mapping[str, object] | None,
+    *,
+    is_draft: bool = False,
+) -> bool:
     """Return whether an HF config declares routed experts.
 
     Args:
         config: HuggingFace config dict, or None when no config is loaded.
+        is_draft: True when ``config`` is a companion draft config, enabling
+            ``dspark_n_routed_experts`` inspection without altering dense target
+            configs that only carry inline DSpark keys.
 
     Returns:
         True when the text config (or the top-level config when there is no
@@ -2233,7 +3227,31 @@ def config_has_routed_experts(config: Mapping[str, object] | None) -> bool:
     scope = text_config if isinstance(text_config, Mapping) else config
     num_experts, _, _, _, _ = _resolve_moe_dimensions(scope)
     if num_experts <= 0:
-        return False
+        draft_archs = _resolve_architectures(config, scope)
+        has_dspark = any(
+            "dspark" in arch.lower() or "dflash" in arch.lower() for arch in draft_archs
+        ) or ("dspark_config" in config or "dspark_config" in scope)
+        if not (is_draft or has_dspark):
+            return False
+        dspark_cfg = (
+            _require_optional_mapping(
+                _first_non_none((scope, config), "dspark_config"), "dspark_config"
+            )
+            or None
+        )
+        all_scopes = tuple(s for s in (scope, config, dspark_cfg) if s is not None)
+        raw_use_dense = _first_non_none(
+            all_scopes, "dspark_use_dense_ffn", "use_dense_ffn"
+        )
+        use_dense = (
+            _parse_strict_bool(raw_use_dense, "dspark_use_dense_ffn")
+            if raw_use_dense is not None
+            else False
+        )
+        draft_experts, _ = _resolve_draft_moe_params(
+            all_scopes, use_dense=use_dense, dspark_config=dspark_cfg
+        )
+        return draft_experts > 0
     scopes = (scope, config) if scope is not config else (scope,)
     raw_mlp_layer_types = _as_sequence(_first_non_none(scopes, "mlp_layer_types"))
     moe_freq_seq = _as_sequence(_first_non_none(scopes, "moe_layer_freq"))
@@ -2248,10 +3266,9 @@ def config_has_routed_experts(config: Mapping[str, object] | None) -> bool:
     if raw_mlp_layer_types is not None:
         eff_layers = len(raw_mlp_layer_types) if num_layers is None else num_layers
         return "moe" in _parse_mlp_layer_types(raw_mlp_layer_types, eff_layers)
-    if moe_freq_seq is not None:
-        eff_layers = len(moe_freq_seq) if num_layers is None else num_layers
-        return "moe" in _parse_moe_layer_freq_mask(moe_freq_seq, eff_layers)
-    return True
+    return moe_freq_seq is None or "moe" in _parse_moe_layer_freq_mask(
+        moe_freq_seq, len(moe_freq_seq) if num_layers is None else num_layers
+    )
 
 
 def _resolve_dense_and_moe_inter(
@@ -2738,6 +3755,8 @@ def _select_single_sparse_attn(
 def _extract_geometry_for_identity(
     config: Mapping[str, object],
     identity: ModelIdentity,
+    *,
+    draft_config: Mapping[str, object] | None = None,
 ) -> ModelGeometry:
     """Extract ModelGeometry from cfg after identity and structural checks."""
     subconfig = _as_mapping(config.get("text_config"))
@@ -2825,6 +3844,31 @@ def _extract_geometry_for_identity(
     ) + _resolve_ple_host_tables(
         scopes, extended.ple_layer_ids, (hidden, extended.hc_mult, extended.ple_dim)
     )
+    draft = _resolve_draft_spec(
+        draft_config,
+        main_num_layers=num_layers,
+        main_hidden=hidden,
+        target_scopes=scopes,
+    )
+    if draft is None:
+        draft = _resolve_inline_dspark_spec(
+            text_config,
+            layer_types,
+            (
+                extended.mtp_layers,
+                moe_inter,
+                shared_inter,
+                dense_inter,
+                sliding_window,
+            ),
+        )
+    if draft is None:
+        draft = _resolve_mtp_draft_spec(
+            scopes,
+            extended.mtp_layers,
+            sparse_attn,
+            (num_experts, top_k, moe_inter, shared_inter, dense_inter),
+        )
 
     return ModelGeometry(
         hidden=hidden,
@@ -2844,7 +3888,11 @@ def _extract_geometry_for_identity(
         moe_inter=moe_inter,
         shared_inter=shared_inter,
         vocab=extended.vocab,
-        mtp_layers=extended.mtp_layers,
+        mtp_layers=(
+            draft.num_layers
+            if (extended.mtp_layers == 0 and draft is not None and draft.kind == "mtp")
+            else extended.mtp_layers
+        ),
         dense_inter=dense_inter,
         hc_mult=extended.hc_mult,
         q_lora_rank=q_lora_rank,
@@ -2878,10 +3926,15 @@ def _extract_geometry_for_identity(
         max_position_embeddings=extended.max_position_embeddings,
         sparse_attn=sparse_attn,
         host_tables=host_tables,
+        draft=draft,
     )
 
 
-def _from_hf_config_dry_run(config: Mapping[str, object]) -> ModelGeometry:
+def _from_hf_config_dry_run(
+    config: Mapping[str, object],
+    *,
+    draft_config: Mapping[str, object] | None = None,
+) -> ModelGeometry:
     """Private dry-run extractor for audit_hf_config on blocked unlisted configs."""
     text_cfg = _validate_text_config(config)
     scopes = (text_cfg, config) if text_cfg is not config else (text_cfg,)
@@ -2897,20 +3950,23 @@ def _from_hf_config_dry_run(config: Mapping[str, object]) -> ModelGeometry:
         architectures=_resolve_architectures(config, text_cfg),
         hf_repo=None,
     )
-    return _extract_geometry_for_identity(config, identity)
+    return _extract_geometry_for_identity(config, identity, draft_config=draft_config)
 
 
 def from_hf_config(
     config: Mapping[str, object],
     *,
     model_ref: str | None = None,
+    draft_config: Mapping[str, object] | None = None,
 ) -> ModelGeometry:
     """Build ModelGeometry from a supported HuggingFace config mapping."""
     identity = resolve_model_identity(config, model_ref=model_ref)
     spec = SUPPORTED_MODELS[identity.canonical_id]
     allow_csa2 = _allows_csa2(spec)
     _validate_structural_support(config, allow_csa2=allow_csa2, model_spec=spec)
-    geometry = _extract_geometry_for_identity(config, identity)
+    geometry = _extract_geometry_for_identity(
+        config, identity, draft_config=draft_config
+    )
     _validate_family_layer_kinds(
         identity, geometry.layer_types, geometry.kv_lora_rank, geometry.index_topk
     )

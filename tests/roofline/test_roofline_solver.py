@@ -6628,6 +6628,22 @@ def test_pp_steady_state_batch_cap_includes_last_stage_mtp_kv() -> None:
     assert expected_cap < cap_no_spec
     assert cap_spec == expected_cap
 
+    draft_spec = rf.DraftSpec(
+        kind="dspark",
+        num_layers=1,
+        layer_kind="full_attention",
+    )
+    geom_draft_mtp0 = dc_replace(bundle.geometry, draft=draft_spec, mtp_layers=0)
+    geom_draft_mtp1 = dc_replace(bundle.geometry, draft=draft_spec, mtp_layers=1)
+    cap_draft_mtp0 = _steady_state_batch_cap_phys(
+        dc_replace(eval_ctx_spec, geometry=geom_draft_mtp0), par, pp_part
+    )
+    cap_draft_mtp1 = _steady_state_batch_cap_phys(
+        dc_replace(eval_ctx_spec, geometry=geom_draft_mtp1), par, pp_part
+    )
+    assert cap_draft_mtp1 > 0
+    assert cap_draft_mtp1 == cap_draft_mtp0
+
     disagg_plan = rf.solve_serving_plan(
         bundle.geometry,
         bundle.dtypes,

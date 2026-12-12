@@ -32,14 +32,18 @@ from .geometry import (
     _slice_host_tables,
     balanced_pp_stage_ranges,
     count_layer_types,
+    draft_layer_geometry,
     host_table_hbm_fraction,
     host_table_resident_scale,
+    slice_geometry_layers,
 )
 from .modules import (
     Dtypes,
     Parallel,
     _validate_mla_geom,
     csa2_layer_weight_elems,
+    draft_kv_dtypes,
+    draft_parallel_for_geometry,
     dsa_indexer_layer_weight_elems,
     ffn_dense_weight_bytes,
     host_table_elem_bytes,
@@ -121,7 +125,11 @@ class KvFitInput:
     fixed_kv_per_seq_bytes: float = 0.0
     state_per_seq_bytes: float | None = None
     stage_memory_parts: tuple[tuple[float, float, float, float], ...] | None = None
+    offload_kv_per_tok_bytes: float | None = None
+    offload_fixed_kv_per_seq_bytes: float | None = None
+    include_mtp_kv: bool = False
     host_table_residency: HostTableResidency = "auto"
+    physical_kv_layout: bool = False
 
 
 def pp_stage_layer_scale(num_layers: int, pp: int) -> float:
@@ -413,15 +421,46 @@ def _mtp_uses_moe_ffn(geometry: ModelGeometry, n_moe_ffn: int) -> bool:
     )
 
 
+def _legacy_mtp_draft_geom(geometry: ModelGeometry) -> ModelGeometry:
+    """Build single-layer draft geometry for legacy inline MTP models."""
+    draft_layer_type = (
+        "dsa"
+        if (geometry.kv_lora_rank > 0 and geometry.index_topk > 0)
+        else ("mla" if geometry.kv_lora_rank > 0 else "full_attention")
+    )
+    return replace(
+        geometry,
+        num_layers=1,
+        layer_types=(draft_layer_type,),
+        indexer_types=(
+            ("shared",)
+            if (draft_layer_type == "dsa" and geometry.index_share_for_mtp_iteration)
+            else ()
+        ),
+        mtp_layers=0,
+        ple_layer_ids=(),
+        host_tables=(),
+        sparse_attn=None,
+    )
+
+
 def _compute_mtp_ffn_bytes(
     geometry: ModelGeometry,
     dtypes: Dtypes,
     mtp_dtypes: Dtypes,
     parallel: Parallel,
     w_ffn_terms: tuple[float, float],
+    *,
+    draft_parallel: Parallel | None = None,
 ) -> float:
     """Compute per-core single-layer FFN weight bytes for MTP layers."""
-    tp = max(1, parallel.tp)
+    eff_draft_par = (
+        draft_parallel_for_geometry(_legacy_mtp_draft_geom(geometry), parallel)
+        if draft_parallel is None
+        else draft_parallel
+    )
+    draft_tp = max(1, eff_draft_par.tp)
+    tp_scale = float(max(1, parallel.tp)) / float(draft_tp)
     unscale = 1.0 / pp_stage_layer_scale(geometry.num_layers, max(1, parallel.pp))
     w_ffn, w_dense_ffn = w_ffn_terms
     n_moe_ffn, n_dense_ffn = geometry.ffn_layer_counts()
@@ -429,7 +468,7 @@ def _compute_mtp_ffn_bytes(
         return (
             float(geometry.ffn_num_matrices * geometry.hidden * geometry.mtp_inter)
             * ffn_dense_weight_bytes(mtp_dtypes)
-            / tp
+            / draft_tp
         )
     dense_scale = (
         ffn_dense_weight_bytes(mtp_dtypes) / dtypes.w_dense
@@ -450,15 +489,20 @@ def _compute_mtp_ffn_bytes(
                 host_tables=(),
                 sparse_attn=None,
             )
-            mtp_ffn, _ = compute_w_ffn(
-                draft_moe_geom, mtp_dtypes, replace(parallel, pp=1)
-            )
+            mtp_ffn, _ = compute_w_ffn(draft_moe_geom, mtp_dtypes, eff_draft_par)
         elif n_dense_ffn > 0:
-            mtp_ffn = (w_dense_ffn / float(n_dense_ffn)) * unscale * dense_scale
+            mtp_ffn = (
+                (w_dense_ffn / float(n_dense_ffn)) * unscale * dense_scale * tp_scale
+            )
     elif n_dense_ffn > 0:
-        mtp_ffn = (w_dense_ffn / float(n_dense_ffn)) * unscale * dense_scale
+        mtp_ffn = (w_dense_ffn / float(n_dense_ffn)) * unscale * dense_scale * tp_scale
     else:
-        mtp_ffn = (w_ffn / float(max(1, geometry.num_layers))) * unscale * dense_scale
+        mtp_ffn = (
+            (w_ffn / float(max(1, geometry.num_layers)))
+            * unscale
+            * dense_scale
+            * tp_scale
+        )
     return mtp_ffn
 
 
@@ -468,36 +512,56 @@ def _compute_w_mtp(
     parallel: Parallel,
     w_ffn_terms: tuple[float, float],
 ) -> float:
-    """Compute per-core weight bytes for multi-token prediction layers."""
+    """Compute per-core weight bytes for MTP or DraftSpec layers."""
+    if geometry.draft is not None:
+        draft = geometry.draft
+        draft_geom = draft_layer_geometry(geometry)
+        draft_counts = count_layer_types(draft_geom)
+        draft_parallel = draft_parallel_for_geometry(draft_geom, parallel)
+        tp = max(1, draft_parallel.tp)
+        draft_dtypes = resolve_mtp_dtypes(dtypes)
+        w_ffn_draft, _ = compute_w_ffn(draft_geom, draft_dtypes, draft_parallel)
+        fc_layers = 1 if draft.kind == "dspark" else draft.num_layers
+        fc_div = 1.0 if draft.fc_replicated else float(tp)
+        w_fc = (
+            float(fc_layers * draft.fc_in_mult * geometry.hidden * geometry.hidden)
+            * draft_dtypes.w_aux
+            / fc_div
+        )
+        markov_bytes = (
+            draft_dtypes.w_aux
+            if dtypes.w_mtp_aux is not None or dtypes.w_mtp is not None
+            else dtypes.lm_head
+        )
+        w_markov = (
+            float(2 * geometry.vocab * draft.markov_rank) * markov_bytes / float(tp)
+            if draft.markov_rank > 0
+            else 0.0
+        )
+        return (
+            compute_w_attn(draft_geom, draft_dtypes, draft_parallel, draft_counts)
+            + compute_w_rec(draft_geom, draft_dtypes, draft_parallel, draft_counts)
+            + w_ffn_draft
+            + _compute_w_hc(draft_geom, draft_dtypes, tp, 1)
+            + w_fc
+            + w_markov
+        )
     if geometry.mtp_layers <= 0:
         return 0.0
-    tp = max(1, parallel.tp)
+    draft_attn_geom = _legacy_mtp_draft_geom(geometry)
+    draft_parallel = draft_parallel_for_geometry(draft_attn_geom, parallel)
+    tp = max(1, draft_parallel.tp)
     mtp_dtypes = resolve_mtp_dtypes(dtypes)
     mtp_fc = float(2 * geometry.hidden * geometry.hidden) * mtp_dtypes.w_aux / tp
-    draft_layer_type = (
-        "dsa"
-        if (geometry.kv_lora_rank > 0 and geometry.index_topk > 0)
-        else ("mla" if geometry.kv_lora_rank > 0 else "full_attention")
-    )
-    draft_attn_geom = replace(
-        geometry,
-        num_layers=1,
-        layer_types=(draft_layer_type,),
-        indexer_types=(
-            ("shared",)
-            if (draft_layer_type == "dsa" and geometry.index_share_for_mtp_iteration)
-            else ()
-        ),
-        ple_layer_ids=(),
-        host_tables=(),
-        sparse_attn=None,
-    )
     draft_counts = count_layer_types(draft_attn_geom)
-    mtp_att = compute_w_attn(
-        draft_attn_geom, mtp_dtypes, replace(parallel, pp=1), draft_counts
-    )
+    mtp_att = compute_w_attn(draft_attn_geom, mtp_dtypes, draft_parallel, draft_counts)
     mtp_ffn = _compute_mtp_ffn_bytes(
-        geometry, dtypes, mtp_dtypes, parallel, w_ffn_terms
+        geometry,
+        dtypes,
+        mtp_dtypes,
+        parallel,
+        w_ffn_terms,
+        draft_parallel=draft_parallel,
     )
     mtp_hc_geom = replace(draft_attn_geom, num_layers=geometry.mtp_layers)
     mtp_hc = _compute_w_hc(mtp_hc_geom, mtp_dtypes, tp, 1, include_mixer=False)
@@ -610,7 +674,7 @@ def _compute_kv_and_state(
         geometry,
         dtypes,
         parallel,
-        (layout.context, layout.physical_kv_layout, layout.include_mtp_kv),
+        (layout.context, layout.physical_kv_layout, layout.include_mtp_kv, False),
         chip,
     )
     kv_bytes = (full_kv_per_tok * float(layout.context) + fixed_kv_per_seq) * float(
@@ -650,6 +714,20 @@ def _compute_kv_and_state(
             * _fixed_state_ring_bytes_per_core(geometry, tp)
             * stage_scale
         )
+    if layout.include_mtp_kv and geometry.draft is not None:
+        draft_geom = draft_layer_geometry(geometry)
+        draft_sparse = draft_geom.sparse_attn
+        if (
+            draft_sparse is not None
+            and draft_sparse.fixed_state_page_bytes > 0.0
+            and count_layer_types(draft_geom).gqa > 0
+        ):
+            draft_par = draft_parallel_for_geometry(draft_geom, parallel)
+            st_bytes += (
+                float(layout.seqs_per_dp)
+                * float(len(draft_sparse.kv_source_layer_ids))
+                * _fixed_state_ring_bytes_per_core(draft_geom, draft_par.tp)
+            )
     if geometry.host_tables:
         if pp > 1 and geometry.num_layers > 0:
             peak_table_state = 0.0
@@ -806,7 +884,9 @@ def param_counts(geometry: ModelGeometry) -> ParamBreakdown:
         )
         n_moe_ffn, _ = geometry.ffn_layer_counts()
         mtp_moe_layers = (
-            geometry.mtp_layers if _mtp_uses_moe_ffn(geometry, n_moe_ffn) else 0
+            geometry.mtp_layers
+            if geometry.draft is None and _mtp_uses_moe_ffn(geometry, n_moe_ffn)
+            else 0
         )
         inactive_experts = max(0, geometry.num_experts - geometry.top_k)
         inactive_routed += float(
@@ -816,6 +896,22 @@ def param_counts(geometry: ModelGeometry) -> ParamBreakdown:
             * expert_hidden
             * geometry.moe_inter
         )
+    if geometry.draft is not None:
+        draft_geom = draft_layer_geometry(geometry)
+        if draft_geom.num_experts > 0:
+            draft_moe_layers, _ = draft_geom.ffn_layer_counts()
+            draft_expert_hidden = (
+                draft_geom.routed_expert_hidden
+                if draft_geom.routed_expert_hidden > 0
+                else draft_geom.hidden
+            )
+            inactive_routed += float(
+                draft_moe_layers
+                * max(0, draft_geom.num_experts - draft_geom.top_k)
+                * draft_geom.ffn_num_matrices
+                * draft_expert_hidden
+                * draft_geom.moe_inter
+            )
     return ParamBreakdown(
         attention=attention,
         linear_attention=linear_attention,
@@ -896,6 +992,39 @@ class _KvPartsOptions(TypedDict, total=False):
     physical: bool
     include_mtp_kv: bool
     chip: ChipSpec | None
+    kv_offload_enabled: bool
+
+
+def _legacy_mtp_kv_per_tok(
+    geometry: ModelGeometry,
+    dtypes: Dtypes,
+    parallel: Parallel,
+    *,
+    physical: bool,
+    chip: ChipSpec | None,
+) -> float:
+    """Return per-core per-token KV bytes for legacy inline MTP layers."""
+    sparse = geometry.sparse_attn
+    is_csa2 = sparse is not None and sparse.kind == "csa2"
+    is_sparse_gqa = sparse is not None and sparse.kind in ("msa", "qsa")
+    draft_par = draft_parallel_for_geometry(_legacy_mtp_draft_geom(geometry), parallel)
+    if geometry.kv_lora_rank > 0 and geometry.index_topk > 0:
+        mtp_kind = "mla" if geometry.index_share_for_mtp_iteration else "dsa"
+    elif geometry.kv_lora_rank > 0 or is_csa2:
+        mtp_kind = "mla"
+    else:
+        mtp_kind = "gqa"
+    mtp_geom = (
+        replace(geometry, sparse_attn=replace(sparse, index_source_layer_ids=()))
+        if (mtp_kind == "gqa" and is_sparse_gqa and sparse is not None)
+        else geometry
+    )
+    mtp_layer_kv_b = kv_bytes_per_token_per_layer(
+        mtp_geom, dtypes, draft_par, mtp_kind, physical=physical, chip=chip
+    )
+    return (float(geometry.mtp_layers) * mtp_layer_kv_b) / float(
+        max(1, draft_par.kv_split) * max(1, draft_par.pcp)
+    )
 
 
 @lru_cache(maxsize=STEP_FLOOR_CACHE_MAXSIZE)
@@ -903,11 +1032,11 @@ def _kv_bytes_per_core_parts_cached(
     geometry: ModelGeometry,
     dtypes: Dtypes,
     parallel: Parallel,
-    ctx_spec: tuple[int, bool, bool],
+    ctx_spec: tuple[int, bool, bool, bool],
     chip: ChipSpec | None,
 ) -> tuple[float, float]:
     """Cached implementation of kv_bytes_per_core_parts over frozen value keys."""
-    ctx_tokens, physical, include_mtp_kv = ctx_spec
+    ctx_tokens, physical, include_mtp_kv, kv_offload_enabled = ctx_spec
     counts = count_layer_types(geometry)
     sparse = geometry.sparse_attn
     is_csa2 = sparse is not None and sparse.kind == "csa2"
@@ -946,19 +1075,11 @@ def _kv_bytes_per_core_parts_cached(
         if is_sparse_gqa and sparse is not None
         else gqa_kv_b
     )
-    mtp_kv_per_tok = 0.0
-    if include_mtp_kv and geometry.mtp_layers > 0:
-        if geometry.kv_lora_rank > 0 and geometry.index_topk > 0:
-            mtp_layer_kv_b = (
-                mla_kv_b if geometry.index_share_for_mtp_iteration else dsa_kv_b
-            )
-        elif geometry.kv_lora_rank > 0 or is_csa2:
-            mtp_layer_kv_b = mla_kv_b
-        else:
-            mtp_layer_kv_b = main_only_bytes
-        mtp_kv_per_tok = (float(geometry.mtp_layers) * mtp_layer_kv_b) / float(
-            max(1, parallel.kv_split) * max(1, parallel.pcp)
-        )
+    mtp_kv_per_tok = (
+        _legacy_mtp_kv_per_tok(geometry, dtypes, parallel, physical=physical, chip=chip)
+        if (include_mtp_kv and geometry.draft is None and geometry.mtp_layers > 0)
+        else 0.0
+    )
     eff_swa_ctx = (
         min(max(0, ctx_tokens), geometry.sliding_window)
         if geometry.sliding_window > 0
@@ -1004,11 +1125,25 @@ def _kv_bytes_per_core_parts_cached(
         fixed_kv_per_seq = (
             float(eff_swa_ctx) * counts.eff_swa * swa_kv_b + extra_fixed
         ) / kv_div
-        return full_kv_per_tok, fixed_kv_per_seq
-    full_kv_per_tok = (
-        linear_part + counts.eff_swa * swa_kv_b
-    ) / kv_div + mtp_kv_per_tok
-    return full_kv_per_tok, 0.0
+    else:
+        full_kv_per_tok = (linear_part + counts.eff_swa * swa_kv_b) / kv_div + (
+            mtp_kv_per_tok
+        )
+        fixed_kv_per_seq = 0.0
+    draft = geometry.draft
+    if include_mtp_kv and draft is not None:
+        draft_geom = draft_layer_geometry(geometry)
+        draft_linear_bytes, draft_fixed_bytes = _kv_bytes_per_core_parts_cached(
+            draft_geom,
+            draft_kv_dtypes(geometry, dtypes),
+            draft_parallel_for_geometry(draft_geom, parallel),
+            (ctx_tokens, physical, False, False),
+            chip,
+        )
+        if not (draft.skip_draft_kv_on_offload and kv_offload_enabled):
+            full_kv_per_tok += draft_linear_bytes
+            fixed_kv_per_seq += draft_fixed_bytes
+    return full_kv_per_tok, fixed_kv_per_seq
 
 
 def kv_bytes_per_core_parts(
@@ -1022,8 +1157,13 @@ def kv_bytes_per_core_parts(
     physical = options.get("physical", False)
     include_mtp_kv = options.get("include_mtp_kv", False)
     chip = options.get("chip")
+    kv_offload_enabled = options.get("kv_offload_enabled", False)
     return _kv_bytes_per_core_parts_cached(
-        geometry, dtypes, parallel, (ctx_tokens, physical, include_mtp_kv), chip
+        geometry,
+        dtypes,
+        parallel,
+        (ctx_tokens, physical, include_mtp_kv, kv_offload_enabled),
+        chip,
     )
 
 
@@ -1035,9 +1175,13 @@ class _KvCapacityOptions(TypedDict, total=False):
 
 
 def _stage_kv_capacity_and_hit_rate(
+    geometry: ModelGeometry,
+    dtypes: Dtypes,
+    parallel: Parallel,
     resident_batch: int,
     kv_fit: KvFitInput,
     stage_parts: tuple[tuple[float, float, float, float], ...],
+    chip: ChipSpec | None = None,
 ) -> tuple[float, float]:
     """Compute exact per-stage minimum KV capacity and clamped hit rate for PP > 1."""
     seq_count = float(max(0, resident_batch))
@@ -1045,28 +1189,69 @@ def _stage_kv_capacity_and_hit_rate(
     capacity_seqs = math.inf
     has_linear_kv = False
     has_fixed_kv = False
-    for (
+    draft = geometry.draft
+    skip_draft_on_offload = (
+        kv_fit.include_mtp_kv
+        and kv_fit.offload_b_per_core > 0.0
+        and draft is not None
+        and draft.skip_draft_kv_on_offload
+    )
+    draft_lin_b = 0.0
+    draft_fix_b = 0.0
+    if skip_draft_on_offload and draft is not None:
+        draft_geom = draft_layer_geometry(geometry)
+        draft_lin_b, draft_fix_b = _kv_bytes_per_core_parts_cached(
+            draft_geom,
+            draft_kv_dtypes(geometry, dtypes),
+            draft_parallel_for_geometry(draft_geom, parallel),
+            (kv_fit.ctx_full, kv_fit.physical_kv_layout, False, False),
+            chip,
+        )
+    last_stage_idx = len(stage_parts) - 1
+    for stage_idx, (
         w_stage_b,
         state_stage_b,
         kv_tok_stage_b,
         fixed_stage_b,
-    ) in stage_parts:
+    ) in enumerate(stage_parts):
         stage_state = seq_count * max(0.0, state_stage_b)
         stage_fixed = seq_count * max(0.0, fixed_stage_b)
-        avail_stage = (
-            max(0.0, kv_fit.hbm_limit_b - w_stage_b - stage_state - stage_fixed)
-            + kv_fit.offload_b_per_core
+        avail_hbm_stage = max(
+            0.0, kv_fit.hbm_limit_b - w_stage_b - stage_state - stage_fixed
         )
+        if skip_draft_on_offload and stage_idx == last_stage_idx:
+            off_tok_stage_b = max(0.0, kv_tok_stage_b - draft_lin_b)
+            off_fix_stage_b = max(0.0, fixed_stage_b - draft_fix_b)
+        else:
+            off_tok_stage_b = kv_tok_stage_b
+            off_fix_stage_b = fixed_stage_b
         if kv_tok_stage_b > 0.0:
             has_linear_kv = True
-            capacity_tokens = min(capacity_tokens, avail_stage / kv_tok_stage_b)
+            hbm_tok = avail_hbm_stage / kv_tok_stage_b
+            off_tok = (
+                (
+                    kv_fit.offload_b_per_core / off_tok_stage_b
+                    if off_tok_stage_b > 0.0
+                    else math.inf
+                )
+                if kv_fit.offload_b_per_core > 0.0
+                else 0.0
+            )
+            capacity_tokens = min(capacity_tokens, hbm_tok + off_tok)
         elif fixed_stage_b > 0.0:
             has_fixed_kv = True
-            avail_no_fixed = (
-                max(0.0, kv_fit.hbm_limit_b - w_stage_b - stage_state)
-                + kv_fit.offload_b_per_core
+            avail_no_fixed = max(0.0, kv_fit.hbm_limit_b - w_stage_b - stage_state)
+            hbm_seqs = avail_no_fixed / fixed_stage_b
+            off_seqs = (
+                (
+                    kv_fit.offload_b_per_core / off_fix_stage_b
+                    if off_fix_stage_b > 0.0
+                    else math.inf
+                )
+                if kv_fit.offload_b_per_core > 0.0
+                else 0.0
             )
-            capacity_seqs = min(capacity_seqs, avail_no_fixed / fixed_stage_b)
+            capacity_seqs = min(capacity_seqs, hbm_seqs + off_seqs)
     working_set_tokens = max(0.0, kv_fit.kv_working_set_turns) * float(
         kv_fit.working_set_batch * kv_fit.ctx_full
     )
@@ -1098,12 +1283,18 @@ def kv_capacity_and_hit_rate(
     **options: Unpack[_KvCapacityOptions],
 ) -> tuple[float, float]:
     """Compute KV token capacity and clamped prefix cache hit rate."""
+    chip = options.get("chip")
     if kv_fit.stage_memory_parts:
         return _stage_kv_capacity_and_hit_rate(
-            resident_batch, kv_fit, kv_fit.stage_memory_parts
+            geometry,
+            dtypes,
+            parallel,
+            resident_batch,
+            kv_fit,
+            kv_fit.stage_memory_parts,
+            chip=chip,
         )
     fixed_kv_per_seq_bytes = options.get("fixed_kv_per_seq_bytes")
-    chip = options.get("chip")
     if kv_fit.state_per_seq_bytes is not None:
         state_bytes = float(max(0, resident_batch)) * max(
             0.0, kv_fit.state_per_seq_bytes
@@ -1116,6 +1307,8 @@ def kv_capacity_and_hit_rate(
             SeqKvLayout(
                 resident_batch,
                 0,
+                physical_kv_layout=kv_fit.physical_kv_layout,
+                include_mtp_kv=kv_fit.include_mtp_kv,
                 host_table_residency=kv_fit.host_table_residency,
             ),
             chip=chip,
@@ -1127,17 +1320,99 @@ def kv_capacity_and_hit_rate(
         else fixed_kv_per_seq_bytes,
     )
     fixed_resident_bytes = float(max(0, resident_batch)) * fixed_seq_bytes
-    available_bytes = (
-        max(
-            0.0,
-            kv_fit.hbm_limit_b - kv_fit.w_base_b - state_bytes - fixed_resident_bytes,
-        )
-        + kv_fit.offload_b_per_core
+    available_hbm_bytes = max(
+        0.0,
+        kv_fit.hbm_limit_b - kv_fit.w_base_b - state_bytes - fixed_resident_bytes,
     )
     kv_bytes_per_tok = kv_fit.b_kv_phys_core
-    capacity_tokens = (
-        available_bytes / kv_bytes_per_tok if kv_bytes_per_tok > 0.0 else math.inf
+    draft = geometry.draft
+    skip_draft_on_offload = (
+        kv_fit.include_mtp_kv
+        and kv_fit.offload_b_per_core > 0.0
+        and draft is not None
+        and draft.skip_draft_kv_on_offload
     )
+    offload_tok_explicit = kv_fit.offload_kv_per_tok_bytes
+    offload_fix_explicit = kv_fit.offload_fixed_kv_per_seq_bytes
+    if (
+        skip_draft_on_offload
+        and draft is not None
+        and (offload_tok_explicit is None or offload_fix_explicit is None)
+    ):
+        if parallel.pp > 1 and geometry.num_layers > 0:
+            par1 = replace(parallel, pp=1)
+            best_lin = 0.0
+            best_fix = 0.0
+            best_tot = -1.0
+            ctx_scale = float(max(1, kv_fit.ctx_full))
+            for start_layer, end_layer in balanced_pp_stage_ranges(
+                geometry.num_layers, parallel.pp
+            ):
+                stage_geom = slice_geometry_layers(geometry, start_layer, end_layer)
+                stage_lin, stage_fix = kv_bytes_per_core_parts(
+                    stage_geom,
+                    dtypes,
+                    par1,
+                    kv_fit.ctx_full,
+                    physical=kv_fit.physical_kv_layout,
+                    chip=chip,
+                    include_mtp_kv=kv_fit.include_mtp_kv,
+                    kv_offload_enabled=True,
+                )
+                stage_tot = stage_lin * ctx_scale + stage_fix
+                if stage_tot > best_tot:
+                    best_tot = stage_tot
+                    best_lin = stage_lin
+                    best_fix = stage_fix
+            offload_tok_b = (
+                max(0.0, offload_tok_explicit)
+                if offload_tok_explicit is not None
+                else best_lin
+            )
+            offload_seq_b = (
+                max(0.0, offload_fix_explicit)
+                if offload_fix_explicit is not None
+                else best_fix
+            )
+        else:
+            draft_geom = draft_layer_geometry(geometry)
+            draft_lin_b, draft_fix_b = _kv_bytes_per_core_parts_cached(
+                draft_geom,
+                draft_kv_dtypes(geometry, dtypes),
+                draft_parallel_for_geometry(draft_geom, parallel),
+                (kv_fit.ctx_full, kv_fit.physical_kv_layout, False, False),
+                chip,
+            )
+            offload_tok_b = (
+                max(0.0, offload_tok_explicit)
+                if offload_tok_explicit is not None
+                else max(0.0, kv_bytes_per_tok - draft_lin_b)
+            )
+            offload_seq_b = (
+                max(0.0, offload_fix_explicit)
+                if offload_fix_explicit is not None
+                else max(0.0, fixed_seq_bytes - draft_fix_b)
+            )
+    else:
+        offload_tok_b = (
+            max(0.0, offload_tok_explicit)
+            if offload_tok_explicit is not None
+            else kv_bytes_per_tok
+        )
+        offload_seq_b = (
+            max(0.0, offload_fix_explicit)
+            if offload_fix_explicit is not None
+            else fixed_seq_bytes
+        )
+    if kv_bytes_per_tok > 0.0:
+        offload_tokens = (
+            kv_fit.offload_b_per_core / offload_tok_b
+            if offload_tok_b > 0.0
+            else (math.inf if kv_fit.offload_b_per_core > 0.0 else 0.0)
+        )
+        capacity_tokens = available_hbm_bytes / kv_bytes_per_tok + offload_tokens
+    else:
+        capacity_tokens = math.inf
     working_set_tokens = max(0.0, kv_fit.kv_working_set_turns) * float(
         kv_fit.working_set_batch * kv_fit.ctx_full
     )
@@ -1157,11 +1432,15 @@ def kv_capacity_and_hit_rate(
         working_set_seqs = max(0.0, kv_fit.kv_working_set_turns) * float(
             max(0, kv_fit.working_set_batch)
         )
-        available_no_fixed = (
-            max(0.0, kv_fit.hbm_limit_b - kv_fit.w_base_b - state_bytes)
-            + kv_fit.offload_b_per_core
+        available_no_fixed_hbm = max(
+            0.0, kv_fit.hbm_limit_b - kv_fit.w_base_b - state_bytes
         )
-        capacity_seqs = available_no_fixed / fixed_seq_bytes
+        offload_seqs = (
+            kv_fit.offload_b_per_core / offload_seq_b
+            if offload_seq_b > 0.0
+            else (math.inf if kv_fit.offload_b_per_core > 0.0 else 0.0)
+        )
+        capacity_seqs = available_no_fixed_hbm / fixed_seq_bytes + offload_seqs
         eff_hit_rate = (
             kv_fit.prefix_hit_rate
             * min(1.0, capacity_seqs / max(1.0, working_set_seqs))

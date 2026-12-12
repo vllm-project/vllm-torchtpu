@@ -2985,3 +2985,156 @@ def test_cli_expert_mxfp8_and_kv_int4_per_token_head_bytes(
     resolved = cli.resolve_dtypes_from_args(parsed, base_cfg)
     assert getattr(resolved, bytes_attr) == pytest.approx(expected_bytes)
     assert getattr(resolved, label_attr) == expected_lbl
+
+
+def test_cli_inspect_companion_draft_config_and_fail_closed(
+    tmp_path: Path,
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --draft-config wires into inspect and rejects invalid configs."""
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+    valid_draft = tmp_path / "valid_dspark.json"
+    valid_draft.write_text(
+        json.dumps(
+            {
+                "num_hidden_layers": 2,
+                "dspark_block_size": 4,
+                "dspark_use_dense_ffn": True,
+                "dspark_ffn_hidden_size": 2048,
+                "dspark_target_layer_ids": [10, 30],
+                "layer_types": ["sliding_attention", "sliding_attention"],
+                "sliding_window": 4096,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_ok = cli.main(
+        [
+            "inspect",
+            "--config",
+            str(cfg_path),
+            "--draft-config",
+            str(valid_draft),
+            "--json",
+        ]
+    )
+    assert rc_ok == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["onboarding_tier"] == "tier0_ready"
+    assert payload["geometry"]["draft"]["kind"] == "dspark"
+    expected_draft_layers = 2
+    assert payload["geometry"]["draft"]["num_layers"] == expected_draft_layers
+    assert payload["param_counts"]["mtp"] > 0.0
+
+    missing_draft = tmp_path / "missing_dspark.json"
+    assert (
+        cli.main(
+            [
+                "inspect",
+                "--config",
+                str(cfg_path),
+                "--draft-config",
+                str(missing_draft),
+                "--json",
+            ]
+        )
+        == cli.EXIT_ERROR
+    )
+    capsys.readouterr()
+
+    invalid_draft = tmp_path / "invalid_dspark.json"
+    invalid_draft.write_text(
+        json.dumps(
+            {
+                "num_hidden_layers": 2,
+                "layer_types": ["full_attention"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "inspect",
+                "--config",
+                str(cfg_path),
+                "--draft-config",
+                str(invalid_draft),
+                "--json",
+            ]
+        )
+        == cli.EXIT_ERROR
+    )
+
+
+def test_cli_draft_kv_dtype_flag(
+    tmp_path: Path,
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --draft-kv-dtype across solve/inspect provenance and diffs."""
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+    draft_path = tmp_path / "draft_cfg.json"
+    draft_path.write_text(
+        json.dumps(
+            {
+                "num_hidden_layers": 2,
+                "dspark_block_size": 4,
+                "dspark_use_dense_ffn": True,
+                "dspark_ffn_hidden_size": 2048,
+                "layer_types": ["sliding_attention", "sliding_attention"],
+                "sliding_window": 4096,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_solve = cli.main(
+        [
+            "solve",
+            "--config",
+            str(cfg_path),
+            "--draft-config",
+            str(draft_path),
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "mixed",
+            "--max-chips",
+            "8",
+            "--concurrency",
+            "1",
+            "--kv-dtype",
+            "int4_per_token_head",
+            "--draft-kv-dtype",
+            "fp8",
+            "--no-crossover",
+            "--json",
+        ]
+    )
+    assert rc_solve == 0
+    solve_payload = json.loads(capsys.readouterr().out)
+    supplied = {
+        entry["flag"]: entry for entry in solve_payload["provenance"]["supplied_values"]
+    }
+    assert supplied["--draft-config"]["value"] == str(draft_path)
+    assert supplied["--draft-kv-dtype"]["value"] == "fp8"
+    diffs = {
+        diff["field"]: diff for diff in solve_payload["provenance"]["hf_config_diffs"]
+    }
+    assert "draft_kv_dtype" in diffs
+    assert diffs["draft_kv_dtype"]["effective"] == "fp8"
+
+    rc_inspect_text = cli.main(
+        [
+            "inspect",
+            "--config",
+            str(cfg_path),
+            "--draft-config",
+            str(draft_path),
+            "--draft-kv-dtype",
+            "bf16",
+        ]
+    )
+    assert rc_inspect_text == 0
+    assert "draft_kv=bf16" in capsys.readouterr().out

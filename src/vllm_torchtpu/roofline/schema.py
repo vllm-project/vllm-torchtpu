@@ -320,6 +320,7 @@ class ServingPlan:
     sweep_candidates: tuple[ParetoPoint, ...] = ()
     winner_prefix_hit_range: tuple[float, float] | None = None
     prefix_hit_crossover_rate: float | None = None
+    draft_config_source: str | None = None
 
 
 class HfConfigDiffPayload(TypedDict):
@@ -838,7 +839,12 @@ def resolve_spec_k(
         return scenario.spec_tokens
     effective_accept_len = max(1.0, scenario.accept_len)
     if effective_accept_len > 1.0:
-        return max(geometry.mtp_layers, math.ceil(effective_accept_len) - 1)
+        default_k = (
+            max(geometry.draft.block_size, geometry.draft.num_layers)
+            if geometry.draft is not None
+            else geometry.mtp_layers
+        )
+        return max(default_k, math.ceil(effective_accept_len) - 1)
     return 0
 
 

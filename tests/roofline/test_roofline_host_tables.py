@@ -1943,16 +1943,27 @@ def test_solve_assumptions_does_not_load_model_without_geometry_flags(
         json.dumps({"model_type": "unlisted_demo_arch", "hidden_size": 1024}),
         encoding="utf-8",
     )
+    draft_path = tmp_path / "draft.json"
+    draft_path.write_text(json.dumps({"num_hidden_layers": 1}), encoding="utf-8")
     load_calls = 0
     orig_load = cli._load_cli_geometry
 
     def _counting_load(
-        source: str, *, hf_overrides: dict[str, object] | None
-    ) -> tuple[dict[str, object], rf.ModelGeometry, str | None]:
+        source: str,
+        *,
+        hf_overrides: dict[str, object] | None = None,
+        draft_config_path: str | None = None,
+    ) -> tuple[
+        dict[str, object], rf.ModelGeometry, str | None, dict[str, object] | None
+    ]:
         """Count invocations before delegating to _load_cli_geometry."""
         nonlocal load_calls
         load_calls += 1
-        return orig_load(source, hf_overrides=hf_overrides)
+        return orig_load(
+            source,
+            hf_overrides=hf_overrides,
+            draft_config_path=draft_config_path,
+        )
 
     monkeypatch.setattr(cli, "_load_cli_geometry", _counting_load)
     for extra in ([], ["--host-table-residency", "auto"]):
@@ -1961,26 +1972,33 @@ def test_solve_assumptions_does_not_load_model_without_geometry_flags(
         assert capsys.readouterr().out
     assert load_calls == 0
 
-    rc_hbm = cli.main(
-        [
-            "solve",
-            "--assumptions",
-            "--config",
-            str(cfg_path),
-            "--host-table-residency",
-            "hbm",
-        ]
-    )
-    assert rc_hbm == cli.EXIT_ERROR
-    assert load_calls == 1
-    assert "ERROR:" in capsys.readouterr().err
+    for expected_calls, extra in enumerate(
+        (
+            ["--host-table-residency", "hbm"],
+            ["--draft-config", str(draft_path)],
+            ["--draft-kv-dtype", "fp8"],
+        ),
+        start=1,
+    ):
+        rc_geom = cli.main(
+            ["solve", "--assumptions", "--config", str(cfg_path), *extra]
+        )
+        assert rc_geom == cli.EXIT_ERROR
+        assert load_calls == expected_calls
+        assert "ERROR:" in capsys.readouterr().err
 
     def _failing_load(
-        source: str, *, hf_overrides: dict[str, object] | None
-    ) -> tuple[dict[str, object], rf.ModelGeometry, str | None]:
+        source: str,
+        *,
+        hf_overrides: dict[str, object] | None = None,
+        draft_config_path: str | None = None,
+    ) -> tuple[
+        dict[str, object], rf.ModelGeometry, str | None, dict[str, object] | None
+    ]:
         """Simulate a failed remote HuggingFace config fetch."""
         assert source == "org/repo"
         assert hf_overrides is None
+        assert draft_config_path is None
         msg = "offline fetch failed"
         raise RuntimeError(msg)
 
