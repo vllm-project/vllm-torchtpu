@@ -307,9 +307,10 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         With shot (an [n, mp, h] VMEM ref, flat only): one round instead of two, every rank sends its whole
         partial to every peer and sums the n partials in rank order in f32 (the reduce-scatter's bits). under: vector
         work with no dependence on the reduction, issued once the first round's sends are in flight. on_chunk(t)
-        (flat only): called for each reduced column chunk t of dst as it lands in the all-gather (this rank's own
-        chunk first, right after the reduce-scatter), so vector work on it overlaps the remaining receives."""
-        assert on_chunk is None or (hier is None and shot is None and not local), "on_chunk: flat protocol only"
+        (flat or hier, not shot / local): called once for each reduced column chunk t of dst as it lands in the
+        all-gather (this rank's own chunk first, right after the reduce-scatter; under hier then the 3 chunks from
+        the same-index cores, then the sibling's 4), so vector work on it overlaps the remaining receives."""
+        assert on_chunk is None or (shot is None and not local), "on_chunk: flat or hier protocol, no shot / local"
         if hier is None:  # the flat protocol's 4 semaphore rows only (no hier rows allocated)
             rs_send, rs_recv, ag_send, ag_recv = (sems.at[i] for i in range(4))
         else:
@@ -451,6 +452,8 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         else:
             flat_reduce_scatter(sends)
         mine[...] = red[...]
+        if on_chunk is not None:
+            on_chunk(owner(me))
         # 3. ICI all-gather of the owned chunk to the same-index cores, and its copy to the sibling.
         for mask in _PEERS:
             c = pltpu.make_async_remote_copy(red, mine, ag_send.at[mask], ag_recv.at[pos],
@@ -470,9 +473,13 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
                                              device_id_type=_MESH)
             c.start()
             sends.append(c)
+            if on_chunk is not None:  # after the forward is issued: the sibling's copy is not delayed
+                on_chunk(owner(tab_ref[_AT + q, me]))
         for q in range(_CHIPS):
             got = chunk(dst, owner(tab_ref[_AT + q, sib]))
             pltpu.make_async_copy(got, got, fwd_recv.at[q]).wait_recv()
+            if on_chunk is not None:
+                on_chunk(owner(tab_ref[_AT + q, sib]))
         return sends
 
     # 1. all-reduce of the o_proj partial.
@@ -838,8 +845,8 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     fs = f2 // 2
     assert layers in (1, 2) and not (layers == 2 and (debug or wdma)), (layers, debug, wdma)
     qkvn = nq > 0
-    assert not qkvn or (layers == 1 and not debug and not hier and not ar_shot & 2 and ar2l is None
-                        and not parse_probe(probe)[0]), "qkvn: one layer, flat second all-reduce, no probe"
+    assert not qkvn or (layers == 1 and not debug and not ar_shot & 2 and ar2l is None
+                        and not parse_probe(probe)[0]), "qkvn: one layer, no one-shot second all-reduce, no probe"
     k = h
     nch = (rows - k) // fs
     assert nch * f2 == h, (rows, k, fs, h)

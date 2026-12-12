@@ -18,6 +18,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 
 from vllm_torchtpu.kernels.experimental.mkb import attn_stage, ep_layer, indexer_loop, layer as ly, prologue
@@ -76,6 +77,11 @@ def _seg_jit(cfg, rows, interpret, qkvn, stack, ep):
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
 
     nl = len(rows)
+    hier = str(getattr(cfg, "moe_hier", "") or "") or None
+    tab = None
+    if hier:  # the served two-level all-reduce's layout table of this mesh (TPU device coords)
+        from vllm_torchtpu.kernels.collectives import tp_all_reduce_hier as hier_ar
+        tab = np.asarray(hier_ar.layout_table(jax.devices()[:cfg.n]), np.int32)
 
     def f(smem, shared, pers, stacked, meta):
         idx = pers[0]["idx"]
@@ -99,21 +105,23 @@ def _seg_jit(cfg, rows, interpret, qkvn, stack, ep):
             mv = stacked["ep_rx_moves"]
             moe = ep_layer.ep_stage(n=cfg.n, t=t, h=cfg.h, f=cases.EP_F, e=cfg.e, is2=2 * cfg.is_,
                                     num_experts=cfg.e, local=cases.EP_LOCAL, groups=cases.EP_G,
-                                    num_moves=mv.shape[-1] // 2, rank_axis="x", nq=nq, interpret=interpret)
+                                    num_moves=mv.shape[-1] // 2, rank_axis="x", nq=nq, interpret=interpret,
+                                    hier=hier)
         else:
-            kp = _ka_parts(cfg, t, nq if qkvn else 0, interpret)
+            kp = _ka_parts(cfg, t, nq if qkvn else 0, interpret, hier=hier)
         table = shared["table"]
         isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, table.shape, table.dtype)[0]
         geom = ly.LayerGeom(t=t, h=cfg.h, nq_heads=cases.HQ, d=cases.D, rotary=shared["cos_sin"].shape[1], nq=nq,
                             q_pad=meta["q_pad"].shape[0], max_tiles=meta["max_tiles"].shape[0], pages_per_seq=pps,
-                            max_runs=max_runs, e=cfg.e, is2=2 * cfg.is_, oproj_at=cfg.oproj_at)
+                            max_runs=max_runs, e=cfg.e, is2=2 * cfg.is_, oproj_at=cfg.oproj_at, moe_hier=hier or "")
         me = lax.axis_index("x").reshape(1).astype(I32) if interpret else None
         # stacks over all layers (o_proj / shared / norms): row = l0 (the segment's own row) + its first chain row
         call = ly.layers_call(geom, nl, write_parts=wps, fused_parts=fps, ka_parts=kp, idx_scratch=isc,
                               interpret=interpret, me=me, moe=moe, qkvn=qkvn, stack=stack,
                               stack_offset=_stack_offsets(stack, cfg.layers if ep else 0))
         per_n, stk_n = ly.operand_groups(moe, stack)
-        return call(*[smem[n] for n in SMEM_NAMES], smem["l0"], *[shared[n] for n in ly.SHARED],
+        extra = [jnp.asarray(tab)] if hier else []
+        return call(*[smem[n] for n in SMEM_NAMES], smem["l0"], *extra, *[shared[n] for n in ly.SHARED],
                     *[per[n] for per in pers for n in per_n], *[stacked[n] for n in stk_n])
 
     return jax.jit(f)
@@ -300,3 +308,13 @@ def _mkb_c16_cast(ops, cfg):
         if nm in ops:
             ops[nm] = ops[nm].astype(F32)
     return mkb_c16_fn(ops, cfg)
+
+
+def mkb_c16_hier(t, cfg):
+    """mkb_c16 with the Kernel A / EP all-reduces on the two-level protocol (cfg.moe_hier, default "full") and the
+    qkvn epilogue on its chunk landing order (TPU_MINIMAX_M3_MK_MOE_HIER)."""
+    import dataclasses
+
+    case = mkb_c16(t, dataclasses.replace(cfg, moe_hier=str(getattr(cfg, "moe_hier", "") or "full")))
+    case.name = "mkb_c16_hier"
+    return case

@@ -44,8 +44,9 @@ def unstacked_shapes(shp, unstack):
     return {k: ((v[0][1:], v[1]) if k in unstack else v) for k, v in shp.items()}
 
 
-def body_fn(T, names, max_tiles, MR, interpret=False, nl=1, stack=(), moe=None, unstack=()):
-    geom = ly.LayerGeom(t=T, max_tiles=max_tiles, pages_per_seq=PPS, max_runs=MR)
+def body_fn(T, names, max_tiles, MR, interpret=False, nl=1, stack=(), moe=None, unstack=(), moe_hier=""):
+    """moe_hier ("full" | "ag"): Kernel A's two-level all-reduces; the call then takes v["ar_tab"] after l0."""
+    geom = ly.LayerGeom(t=T, max_tiles=max_tiles, pages_per_seq=PPS, max_runs=MR, moe_hier=moe_hier)
 
     def body(*a):
         v = {k: x[0] for k, x in zip(names, a)}
@@ -60,14 +61,16 @@ def body_fn(T, names, max_tiles, MR, interpret=False, nl=1, stack=(), moe=None, 
             sm_scale=D ** -0.5, topk=16, from_scores=dict(init_blocks=0, local_blocks=1, depth=6), parts=True,
             interpret=interpret)
         kp = mk._build(N, T, H, E, 4, 2 * IS, ROWS, SROWS, F2, 3, 1e-6, 2.0, True, "bf16", False, False, None,
-                       "swigluoai", jnp.dtype(BF16), jnp.dtype(FP4), jnp.dtype(E4M3), interpret, None, None, 1, True,
+                       "swigluoai", jnp.dtype(BF16), jnp.dtype(FP4), jnp.dtype(E4M3), interpret, None,
+                       moe_hier or None, 1, True,
                        0, False, None, 1, "x", frozenset({"dsc"}), False, "entry", NQ, 1e-6, parts=True)
         isc = indexer_loop.scratch_shapes(v["idx"].shape, v["idx"].dtype, v["table"].shape, v["table"].dtype)[0]
         call = ly.layers_call(geom, nl, write_parts=[wp] * nl, fused_parts=[fp] * nl, ka_parts=kp, idx_scratch=isc,
                               interpret=interpret, stack=stack, moe=moe, unstack=unstack)
         pn, sn = ly.operand_groups(moe, stack, unstack)
         per = [v[n] for n in pn] * nl
-        q2, r2 = call(*[v[n] for n in SMEM_NAMES], *[v[n] for n in ly.SHARED], *per, *[v[n] for n in sn])
+        tab = [v["ar_tab"]] if moe_hier else []
+        q2, r2 = call(*[v[n] for n in SMEM_NAMES], *tab, *[v[n] for n in ly.SHARED], *per, *[v[n] for n in sn])
         return q2[None], r2[None]
     return body
 

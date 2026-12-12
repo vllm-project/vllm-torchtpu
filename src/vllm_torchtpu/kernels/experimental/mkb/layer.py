@@ -99,6 +99,10 @@ class LayerGeom:
     dense_tnq: int = 512
     dense_w_at: str = "late"
     dense_wq: str = "own"
+    # Kernel A / EP segments: "" (flat) or the two-level protocol ("full" | "ag") of both in-kernel all-reduces
+    # (mega_moe kernel hier; the qkvn epilogue then consumes the chunks in the hier landing order). Non-empty: the
+    # call takes the SMEM ar_tab operand after l0, as the dense segment does.
+    moe_hier: str = ""
 
 
 @contextlib.contextmanager
@@ -170,6 +174,7 @@ ATTN_PER_LAYER = ("qk_tab", "kv", "idx", "sc", "o_w", "o_s")
 # split-e4m3 gate_up (w1 e4m3 [H, 2I], s1 [1, 2I] f32) -> SwiGLU-OAI -> split-e4m3 down (w2 [I, H], s2 [1, H]) ->
 # all-reduce -> add + RMSNorm (nw2 = the next layer's input norm) -> split-e4m3 qkv (wq [H, nq], sq [1, nq]).
 # Extra SMEM operand after l0: ar_tab i32[16, tp] (tp_all_reduce_hier.layout_table; unused by the flat protocol).
+# Kernel A / EP segments take the same operand when LayerGeom.moe_hier is set.
 DENSE = "dense"
 DENSE_PER_LAYER = ("qk_tab", "kv", "idx", "sc", "o_w", "o_s", "norm_w", "w1", "s1", "w2", "s2", "nw2", "wq", "sq")
 
@@ -351,6 +356,9 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
     off = dict(stack_offset or {})
     attn = moe == ATTN
     dense = moe == DENSE
+    moe_hier = bool(geom.moe_hier) and not attn and not dense
+    assert geom.moe_hier in ("", "full", "ag"), geom.moe_hier
+    has_tab = dense or moe_hier
     assert not dense or (qkvn and ka_parts is None), "dense: qkvn (the next layer's front) and no Kernel A"
     assert not attn or nl == 1, "attention-only: one layer per call (the served MoE runs between calls)"
     # qkvn=False (nl = 1, a segment's last layer before an XLA front; ka_parts / moe built with nq = 0): the call
@@ -398,7 +406,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         (col_s,) = take(1)
         fsp = take(n_fused_sp)
         (l0_s,) = take(1)
-        ar_tab = next(it) if dense else None
+        ar_tab = next(it) if has_tab else None
         (qkv_in, res_in, cos_sin, partner, factors, table, words, pos, mask_hbm, s_table) = take(len(SHARED))
         per = [dict(zip(per_names, take(len(per_names)))) for _ in range(nl)]
         stk = dict(zip(stacked_names, take(len(stacked_names))))
@@ -620,7 +628,8 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                 try:
                   with barrier(mk, bar.at[1]):
                     if "ka" not in probe:
-                      stage.run(kern, ops, [qkv_c if qkvn else mo_v, res_n], ka_scratch, lead=(None, None))
+                      stage.run(kern, ops, [qkv_c if qkvn else mo_v, res_n], ka_scratch,
+                                lead=(None, ar_tab if moe_hier else None))
                     else:
                       res_n[...] = res_v[...]
                       for c in (kcp if pre else ()):
@@ -647,7 +656,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         for src, dst in zip((q_v, k_v, v_v, iq_v, ik_v, qrows_v, scores_v, attn_v, xa_v), dbg_out):
             cp(src, dst)
 
-    n_smem = (me is not None) + n_sp_write + n_sp_idx + 1 + n_fused_sp + 1 + dense
+    n_smem = (me is not None) + n_sp_write + n_sp_idx + 1 + n_fused_sp + 1 + has_tab
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
     n_any = len(SHARED) + nl * len(per_names) + len(stacked_names)
     scratch = [pltpu.VMEM((hl, t, d), BF16)] + [pltpu.VMEM((t, d), BF16)] * 4 + [

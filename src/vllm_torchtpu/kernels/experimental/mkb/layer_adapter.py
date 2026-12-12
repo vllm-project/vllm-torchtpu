@@ -42,7 +42,7 @@ def _s_table(interpret):
     return jnp.asarray(_TABLES[key])
 
 
-def _ka_parts(cfg, t, nq, interpret, wdma_at=None):
+def _ka_parts(cfg, t, nq, interpret, wdma_at=None, hier=None):
     """mega_moe._build(parts=True) with the served wrapper's arguments (cases.ka_served: KA_SERVED opts + qkvn);
     wdma_at overrides KA_SERVED's (entry | bar | ar1: where Kernel A starts its router / shared weight DMAs)."""
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
@@ -53,7 +53,7 @@ def _ka_parts(cfg, t, nq, interpret, wdma_at=None):
     bd2 = bool(mp >= mk.AUTO_BD2_MIN_ROWS and mp % mk.ROW_PACK != 0) and bd2_ok
     return mk._build(cfg.n, mp, cfg.h, cfg.e, 4, 2 * cfg.is_, cfg.rows, cfg.srows, 2 * cfg.fs, 3, 1e-6, 2.0, True,
                      "bf16", bd2, False, None, "swigluoai", jnp.dtype(BF16), jnp.dtype(jnp.float4_e2m1fn),
-                     jnp.dtype(jnp.float8_e4m3fn), bool(interpret), None, None, 1, o["wdma"], o["ar_shot"],
+                     jnp.dtype(jnp.float8_e4m3fn), bool(interpret), None, hier, 1, o["wdma"], o["ar_shot"],
                      bool(o["gate_pre"]), None, 1, "x", frozenset(o["copts"]), False, o["wdma_at"], nq, 1e-6,
                      parts=True)
 

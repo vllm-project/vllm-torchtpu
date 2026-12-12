@@ -82,3 +82,40 @@ def test_layer_caches_pinned_hbm():
     hbm = [v.aval.shape for v in eqn.invars if getattr(v.aval, "memory_space", None) == pltpu.HBM]
     want = [shp[n][0] for n in ("kv", "idx", "sc")]
     assert hbm == want, (hbm, want)
+
+
+@pytest.mark.parametrize("mode", ["full", "ag"])
+def test_ka_layer_moe_hier_traces(mode):
+    """LayerGeom.moe_hier (TPU_MINIMAX_M3_MK_MOE_HIER): the KA layer call takes the layout table as one more SMEM
+    operand, runs Kernel A's two-level all-reduces (8 semaphore rows) with the qkvn epilogue, and keeps the caches
+    HBM-pinned at the shifted operand indices."""
+    from jax._src import core as jcore
+    from jax.experimental.pallas import tpu as pltpu
+
+    def calls(jaxpr):
+        for eqn in jaxpr.eqns:
+            if eqn.primitive.name == "pallas_call":
+                yield eqn
+            for sub in jcore.jaxprs_in_params(eqn.params):
+                yield from calls(sub)
+
+    T = 16
+    shp, max_tiles, mr = b.shapes(T, NB=64)
+    jx = {}
+    for hier in ("", mode):
+        s = dict(shp, ar_tab=((7, b.N), np.int32)) if hier else shp
+        names = list(s)
+        mesh = Mesh(np.array(jax.devices()[:b.N]), ("x",))
+        f = jax.shard_map(b.body_fn(T, names, max_tiles, mr, moe_hier=hier), mesh=mesh,
+                          in_specs=(P("x"),) * len(names), out_specs=(P("x"), P("x")), check_vma=False)
+        args = [jax.ShapeDtypeStruct((b.N,) + sh, d) for sh, d in s.values()]
+        (eqn,) = [e for e in calls(jax.make_jaxpr(f)(*args).jaxpr) if e.params["name"].startswith("mkb_layers_")]
+        hbm = [v.aval.shape for v in eqn.invars if getattr(v.aval, "memory_space", None) == pltpu.HBM]
+        assert hbm == [shp[n][0] for n in ("kv", "idx", "sc")], (hier, hbm)
+        jx[hier] = eqn
+    flat, hier = jx[""], jx[mode]
+    assert len(hier.invars) == len(flat.invars) + 1
+    n_pre = lambda e: e.params["grid_mapping"].num_index_operands  # noqa: E731
+    assert n_pre(hier) == n_pre(flat) + 1
+    # the two-level protocol's 8 semaphore rows (flat: 4) in the Kernel A scratch
+    assert str(flat).count("(8, 8)") < str(hier).count("(8, 8)")

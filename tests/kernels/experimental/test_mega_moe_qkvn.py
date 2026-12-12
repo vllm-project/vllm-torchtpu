@@ -32,11 +32,12 @@ import jax.numpy as jnp  # noqa: E402
 from jax.sharding import Mesh  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
 
+from vllm_torchtpu.kernels.collectives import tp_all_reduce_hier as hier_ar  # noqa: E402
 from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk  # noqa: E402
 from vllm_torchtpu.models.minimax_m3.fp8_split import split_e4m3_matmul  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(__file__))
-from test_mega_moe_kernel import H, N, _weights  # noqa: E402
+from test_mega_moe_kernel import H, N, _Dev, _weights  # noqa: E402
 
 F32, BF16 = jnp.float32, jnp.bfloat16
 NAMES = ("norm_w", "gate_w", "bias", "sh_w1", "sh_s1", "sh_w2", "sh_s2", "tw", "ts")
@@ -64,8 +65,10 @@ def _next(seed=7):
                 sq=jnp.asarray(2.0 ** rng.integers(-12, -9, (N, NQ)), BF16))
 
 
-def _run(t, wts, nxt, seed=1, **kw):
-    """Per rank: (default out, default residual, qkvn qkv, qkvn residual) as f32 numpy [N, t, ...]."""
+def _run(t, wts, nxt, seed=1, both=None, **kw):
+    """Per rank: (default out, default residual, qkvn qkv, qkvn residual) as f32 numpy [N, t, ...]. both: extra
+    mega_moe kwargs of both calls (e.g. hier); kw: of the qkvn call only."""
+    both = both or {}
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
     rng = np.random.default_rng(seed)
     xa = jnp.asarray(rng.standard_normal((N, t, H)) * 0.3, BF16)
@@ -76,9 +79,9 @@ def _run(t, wts, nxt, seed=1, **kw):
     def body(xa, res, rank, *w):
         w = [w[i] if nm in REP else w[i][0] for i, nm in enumerate(names)]
         base, (nw2, wq, sq) = w[:len(NAMES)], w[len(NAMES):]
-        out, rn = mk.mega_moe(xa[0], res[0], *base, rank, n=N, interpret=True, wdma=True)
+        out, rn = mk.mega_moe(xa[0], res[0], *base, rank, n=N, interpret=True, wdma=True, **both)
         qkv, rnext = mk.mega_moe(xa[0], res[0], *base, rank, n=N, interpret=True, wdma=True,
-                                 qkv_next=(nw2, wq, sq, EPS2), **kw)
+                                 qkv_next=(nw2, wq, sq, EPS2), **both, **kw)
         return out[None], rn[None], qkv[None], rnext[None]
 
     specs = [P("x")] * 3 + [P() if nm in REP else P("x") for nm in names]
@@ -120,6 +123,33 @@ def test_qkvn_matches_served_chain(t):
     assert _rel(qkv, served) < 1e-2
 
 
+def _hier_spec(mode, lo=8):
+    devs = [_Dev(i, ((i // 2) % 2, (i // 2) // 2, 0), i % 2) for i in range(N)]
+    return (hier_ar.layout_table(devs), mode, lo, 64)
+
+
+@pytest.mark.parametrize("t,mode", [(8, "full"), (16, "full"), (24, "full"), (32, "full"), (16, "ag")])
+def test_qkvn_hier_matches_served_chain(t, mode):
+    """qkvn over the two-level second all-reduce (hier): the default call with the same hier spec is the served
+    composition's MoE output; the epilogue consumes the 8 chunks in the hier landing order."""
+    wts, nxt = _weights(), _next()
+    out, rn, qkv, rnext = _run(t, wts, nxt, both=dict(hier=_hier_spec(mode)))
+    served, oracle, want_rnext = _served(out, rn, nxt)
+    assert np.array_equal(rnext, want_rnext), "next residual must be the served bf16 add, bitwise"
+    e_got, e_srv = _rel(qkv, oracle), _rel(served, oracle)
+    print({"t": t, "mode": mode, "qkvn_vs_oracle": e_got, "served_vs_oracle": e_srv,
+           "qkvn_vs_served": _rel(qkv, served)})
+    assert e_got <= max(1.5 * e_srv, 2e-3), (e_got, e_srv)
+    assert _rel(qkv, served) < 1e-2
+
+
+def test_qkvn_hier_dropped_norm_weight_is_caught():
+    wts, nxt = _weights(), _next()
+    out, rn, qkv, _ = _run(16, wts, nxt, both=dict(hier=_hier_spec("full")), mutate="qkvn_norm_w")
+    served, oracle, _ = _served(out, rn, nxt)
+    assert _rel(qkv, oracle) > 1.5 * _rel(served, oracle) and _rel(qkv, served) >= 1e-2
+
+
 def test_qkvn_dropped_norm_weight_is_caught():
     """Positive control: the same comparison fails when the kernel skips the next layer's norm weight."""
     wts, nxt = _weights(), _next()
@@ -128,7 +158,7 @@ def test_qkvn_dropped_norm_weight_is_caught():
     assert _rel(qkv, oracle) > 1.5 * _rel(served, oracle) and _rel(qkv, served) >= 1e-2
 
 
-def test_qkvn_requires_flat_second_all_reduce():
+def test_qkvn_refuses_one_shot_second_all_reduce():
     with pytest.raises(AssertionError, match="qkvn"):
         mk._build(N, 8, H, 16, 4, 256, 1, 1, 512, 3, 1e-6, 2.0, True, "bf16", False, False, None, "swigluoai",
                   jnp.dtype(F32), jnp.dtype(jnp.float4_e2m1fn), jnp.dtype(jnp.float8_e4m3fn), True,
