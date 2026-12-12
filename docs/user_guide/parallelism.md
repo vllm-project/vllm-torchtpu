@@ -72,6 +72,34 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
 
 ## 3. Hierarchical Expert Parallelism & MoE Kernel Tuning
 
+### Small ICI collectives (`tpu_collectives.small_all_reduce`)
+
+```bash
+--additional-config '{"tpu_collectives": {"small_all_reduce": true}}'
+```
+
+Off by default. When on, the engine builds two Pallas kernels over ICI on the expert-parallel mesh and uses them for small bf16 blocks in place of XLA's collectives:
+
+- a TP all-reduce (the row-parallel projections' outputs, the MoE layers' `reduce_results`) of at most 128 rows, when the TP group is the expert-parallel group, that is without data or prefill-context parallelism;
+- the reduce-scatter of the DP MoE combine, of at most 40 rows per engine, when the DP group is the expert-parallel group (`TP=1` and no prefill-context parallelism).
+
+Both need a MoE model on more than one rank (the platform refuses the option on a dense model or a single rank at startup), 2-D bf16 blocks whose width is a whole number of 128-lane tiles (on each core, for the all-reduce), and steps compiled inside the token-bucket warmup; a graph compiled outside it (the MTP drafter's) keeps XLA's collectives. On any other layout, for example `DP>1` with `TP>1`, the option changes nothing. The row caps are the largest timed sizes at which the kernels beat XLA on one TPU v7x host: 128 rows for the all-reduce (on its 8 cores, at hidden 4096) and 40 rows per engine for the reduce-scatter.
+
+The all-reduce picks a form from the block's size:
+
+| Form | Blocks | Exchange |
+| :--- | :--- | :--- |
+| one-shot | up to 32 KiB per core | every core sends its block to every other core and adds the arrivals |
+| hier-halves | 8 cores, 8 rows, above 32 KiB | half-width reduce-scatter between a chip's two cores, all-reduce of the halves across the 4 chips, all-gather back within the chip |
+| two-shot | above 32 KiB: fewer than 24 rows (not 8) on 8 cores, or any size on other core counts | core `j` sums column slice `j` from every core and sends the sum back to all |
+| hier-2stage | 8 cores, 24 rows or more, above 32 KiB | reduce-scatter within the chip, then across the 4 chips, then the two all-gathers |
+
+The reduce-scatter is hierarchical on 8 cores (within the chip, then across the 4 chips) and flat on other core counts.
+
+Rounding: the flat forms add in float32 and round to bf16 once; the hierarchical forms also round each chip's partial sum to bf16 before the inter-chip stage. Every core computes each all-reduce sum from the same terms in the same tree, so all TP ranks get the same bits, but a result can differ from XLA's collective in its last bits.
+
+### MoE environment variables
+
 On multi-chip and multi-host slices, `vllm-torchtpu` provides specialized MoE execution paths controlled via environment variables:
 
 | Environment Variable | Default | Description |
@@ -79,10 +107,12 @@ On multi-chip and multi-host slices, `vllm-torchtpu` provides specialized MoE ex
 | `USE_MOE_SPARSE_CORE` | `1` | Offloads MoE token routing/gather-reduce collectives to TPU SparseCores. |
 | `USE_MOE_FUSED_EP_KERNEL` | `0` | Enables the fused Expert-Parallel Pallas kernel (`v1` or `v2` via `MOE_FUSED_EP_KERNEL_IMPL`). |
 | `TPU_MOE_HIERARCHICAL_EP` | `0` | Enables two-level (intra-chip / inter-chip) hierarchical EP token dispatch on dual-core TPU v7x topologies. |
-| `TPU_MOE_EP_HIER_RS` | `off` | `bf16` runs the EP MoE combine's reduce-scatter on the hierrs_tc TensorCore kernels. Off by default until it has an end-to-end evaluation. Needs one tpu7x 2x2x1 host with `DP=8, TP=1 + EP`, no `MOE_FUSED_EP_SORTED_GATHER` and no MTP; anywhere else it warns and keeps the group's reduce-scatter. No effect on layers the fused EP kernel serves. See [Environment Variables](../reference/env_vars.md). |
+| `TPU_MOE_EP_HIER_RS` | `off` | `bf16` or `fp8` runs the EP MoE combine's reduce-scatter on the hierrs_tc TensorCore kernels with that wire dtype between chips (`fp8` needs `TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE`). Off by default until it has an end-to-end evaluation. Needs one tpu7x 2x2x1 host with `DP=8, TP=1 + EP`, no `MOE_FUSED_EP_SORTED_GATHER` and no MTP; anywhere else it warns and keeps the group's reduce-scatter. No effect on layers the fused EP kernel serves. See [Environment Variables](../reference/env_vars.md). |
 | `TPU_EXPERT_PLACEMENT` | `""` | Static expert placement: a JSON table (local path or `gs://` URI) giving, per MoE layer, which experts each EP rank holds, as a permutation that evens out their load. Applied at weight load; works with every MoE kernel. |
 | `TPU_MOE_SEQUENCE_PARALLEL` | `0` | Keeps activations sequence-parallel entering MoE layers to replace all-reduce with reduce-scatter + all-gather. |
 | `TPU_LATENT_PROJ_INTRA_CHIP_TP` | `0` | Shards MLA latent projections across the 2 cores of each physical TPU v7x chip even when `TP=1`. |
+
+For dense tensor-parallel models, pass `--additional-config '{"tpu_dense_sequence_parallel": true}'` (default `false`) to enable sequence parallelism around dense decoder layers (currently wired for dense Gemma 4 with per-channel/per-tensor FP8 linears). On padded buckets with at least `128` tokens per TP rank (`>= 1024` at `TP=8`), row-parallel outputs are reduce-scattered along tokens, RMSNorms and dynamic FP8 quantization run on each rank's token shard, and 1-byte FP8 rows plus `float32` row scales are all-gathered into the next projection. Requires `TP > 1` and dense Gemma 4 without KV sharing, per-layer embeddings, pipeline parallelism, context parallelism (`PCP` / `DCP`), LoRA, or a draft speculative model (`ngram` is supported).
 
 ---
 
@@ -109,13 +139,14 @@ A pipeline stage may also span a prefill context-parallel group (`--prefill-cont
 
 For long-context workloads (32K–256K+ tokens) or Prefill/Decode disaggregated serving:
 
-- **Prefill Context Parallelism (`--prefill-context-parallel-size`)**: Distributes prefill sequence chunks across `PCP` ranks. `TPU_PCP_TOPOLOGY_AWARE_MESH=1` (enabled by default) binds consecutive PCP ranks to adjacent physical chips on the ICI torus to minimize ring-attention hop latency.
+- **Prefill Context Parallelism (`--prefill-context-parallel-size`)**: Distributes prefill sequence chunks across `PCP` ranks. `TPU_PCP_TOPOLOGY_AWARE_MESH=1` (enabled by default) binds consecutive PCP ranks to adjacent physical chips on the ICI torus to minimize ring-attention hop latency. Pooled Qwen GDN hybrid models require `--cp-kv-cache-interleave-size` to be a multiple of `16` (for example, `128` or `256`; vLLM defaults to `1`).
 - **Decode Context Parallelism (`--decode-context-parallel-size`)**: Distributes KV cache pages across `DCP` ranks during decode.
 
 ```bash
 vllm serve Qwen/Qwen3.5-397B-A17B-FP8 \
   --tensor-parallel-size 2 \
   --prefill-context-parallel-size 4 \
+  --cp-kv-cache-interleave-size 128 \
   --enable-expert-parallel \
   --kv-cache-dtype fp8 \
   --max-model-len 65536
@@ -146,3 +177,17 @@ Sizing:
 
 - `TPU_PCP_KV_WORKSPACE_TOKENS` (default `1048576`): if the prefills in a step need more context tokens than this, the runner runs the step as several forwards. Must be at least `--max-model-len`. A prefill forward allocates a temporary workspace of this many tokens, reused across layers: about 0.6 GB for the MLA latents and 0.27 GB for the indexer K at the default. KV cache sizing does not reserve it yet, so leave room for it in `--gpu-memory-utilization`.
 - `TPU_PCP_KV_CHUNK_TOKENS` (default `65536`): context tokens moved by each all-gather.
+
+## 6. Worker CPU Pinning After Warmup
+
+A tpu7x host has two NUMA nodes, each with half of the chips. `--additional-config '{"tpu_cpu_pinning": true}'` turns on CPU pinning (default `false`). Some model directories turn it on by default for their architectures; for those, `{"tpu_cpu_pinning": false}` turns it off. A non-bool value fails at startup.
+
+With pinning on, each worker changes the CPU affinity of its threads after warmup, so warmup compiles still use every CPU of the host. Each thread is limited to the CPUs of its chip's NUMA node that it may already use, so a `taskset`, `numactl` or cgroup CPU set is never widened. Memory placement does not change. Each worker logs one line:
+
+```text
+CPU pin: rank 0 local_rank 0 node 0 cpus [0, 1, ...] (N threads)
+```
+
+When the node cannot be found or does not overlap the allowed CPUs, the worker logs `CPU pin skipped: ...` and stays unpinned.
+
+With vLLM's `--numa-bind`, the worker logs `CPU pin skipped: --numa-bind is set` and keeps the binding that `numactl` gave it at launch. On TPU, `--numa-bind` also needs `--numa-bind-nodes`, because vLLM cannot detect the node of each TPU device.
