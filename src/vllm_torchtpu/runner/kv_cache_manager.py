@@ -87,6 +87,7 @@ from vllm_torchtpu.kv_cache_spec_normalizer import (
     normalize_kv_cache_specs_for_tpu,
     resolve_subpage_packing_block_size,
 )
+from vllm_torchtpu.kv_group_size import kv_cache_group_size
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
     PallasAttentionBackendImpl,
@@ -1214,12 +1215,33 @@ class KVCacheManager:
         # allocator landed.
         num_attn = len(attn_modules)
         num_mamba = len(mamba_modules)
-        min_count = min(num_attn, num_mamba)
-        max_count = max(num_attn, num_mamba)
+        # Share both the group-sizing rule (including model hooks) and layer
+        # bucketing with _patch_vllm_kv_cache_group_size so uniform page
+        # padding and compact-mamba sizing match vLLM's planner groups.
+        from vllm_torchtpu.kv_group_size import (
+            effective_kv_cache_group_size_rule,
+            kv_cache_layer_buckets,
+        )
 
-        # Match vLLM exactly: float comparison, no int() truncation (matters
-        # at e.g. min=3, max=4, where 4 < 4.5 but 4 < int(4.5)==4 differs).
-        group_size = max_count if max_count < min_count * 1.5 else min_count
+        rule = effective_kv_cache_group_size_rule(self.runner.vllm_config)
+        bucket_specs: dict[str, KVCacheSpec] = {}
+        all_real_specs = True
+        for name, mod in layers.items():
+            if not isinstance(mod, (Attention, MLAAttention, MambaBase)):
+                continue
+            spec = mod.get_kv_cache_spec(self.runner.vllm_config)
+            if not isinstance(spec, KVCacheSpec):
+                all_real_specs = False
+                break
+            if isinstance(spec, MambaSpec):
+                spec = dataclasses.replace(spec, page_size_padded=None)
+            bucket_specs[name] = spec
+        bucket_sizes = (
+            [len(b) for b in kv_cache_layer_buckets(bucket_specs)]
+            if all_real_specs and bucket_specs
+            else [num_attn, num_mamba]
+        )
+        group_size = kv_cache_group_size(bucket_sizes, rule)
 
         num_attn_groups = (num_attn + group_size - 1) // group_size
         num_mamba_groups = (num_mamba + group_size - 1) // group_size
