@@ -306,11 +306,17 @@ def test_local_sort_paths_agree(monkeypatch, t_local, e_total, topk, skew):
 
 @pytest.mark.parametrize("n", [1, 7, 384])
 def test_cumsum_small_equals_jnp_cumsum(n):
-    """local_sort_tokens' masked-sum segment ends equal jnp.cumsum."""
+    """local_sort_tokens' masked-sum segment ends (and starts) equal
+    jnp.cumsum (minus the counts)."""
     counts = jnp.asarray(np.random.default_rng(n).integers(0, 97, n), jnp.int32)
     got = push_host._cumsum_small(counts)
     assert got.dtype == jnp.int32
     np.testing.assert_array_equal(np.asarray(got), np.asarray(jnp.cumsum(counts)))
+    starts = push_host._cumsum_small(counts, inclusive=False)
+    assert starts.dtype == jnp.int32
+    np.testing.assert_array_equal(
+        np.asarray(starts), np.asarray(jnp.cumsum(counts) - counts)
+    )
 
 
 @pytest.mark.parametrize("n,repeats", [(4608, 6), (3840, 3), (2304, 6), (200, 6)])

@@ -433,7 +433,8 @@ def fused_ep_moe_push(
     also copy the expert-sorted activation rows, while it waits on its peers,
     instead of a TensorCore gather after it, `bf16_sort_counts` finds the
     expert-sorted token order with two single-pass bf16 matmuls
-    (host._sorted_tokens_by_count), and `slim_prepush_barrier` keeps the run
+    (host._sorted_tokens_by_count; above host.RANK_MAX_PAIRS routed pairs,
+    below which the rank path serves), and `slim_prepush_barrier` keeps the run
     tables out of the pre-push barrier, and `fused_dispatch_meta` builds the
     pre-push counts, this shard's visit list and the kernel's remote-row
     count with the dispatch segments (host.push_dispatch_tables) instead of

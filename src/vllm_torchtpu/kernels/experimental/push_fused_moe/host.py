@@ -64,13 +64,15 @@ def _take_small(table, idx):
     return out.astype(jnp.int32).reshape(idx.shape)
 
 
-def _cumsum_small(x):
+def _cumsum_small(x, *, inclusive=True):
     """jnp.cumsum of a short 1-D int vector as one masked sum: TPU lowers the
     scan to a chain of reduce-windows, slices and a carry add, several small
-    serial ops at a few hundred elements."""
+    serial ops at a few hundred elements. `inclusive=False` gives the
+    exclusive sum (cumsum - x) in the same single pass."""
     n = x.shape[0]
     idx = jnp.arange(n, dtype=jnp.int32)
-    return jnp.sum(jnp.where(idx[:, None] <= idx[None, :], x[:, None], 0), axis=0)
+    before = idx[:, None] <= idx[None, :] if inclusive else idx[:, None] < idx[None, :]
+    return jnp.sum(jnp.where(before, x[:, None], 0), axis=0)
 
 
 # Above this many local tokens (prefill), local_sort_activations finds each
@@ -161,8 +163,11 @@ def _sorted_tokens_by_argsort(pid, seg_end, *, t_local, topk):
 
 def local_sort_tokens(my_pairs, my_counts, *, e_total, topk, bf16_counts=False):
     """`local_sort_activations` without the row gather: `(tok, seg_start)`,
-    tok [t_local * topk] the source row of each expert-sorted row
-    (`bf16_counts`: see _sorted_tokens_by_count)."""
+    tok [t_local * topk] the source row of each expert-sorted row. Up to
+    RANK_MAX_PAIRS pairs (decode) it takes the rank path, which equals the
+    argsort path, and so the count path for distinct per-token experts (as
+    top-k gives); `bf16_counts` (see _sorted_tokens_by_count) applies only
+    above that."""
     n = my_pairs.shape[0]
     t_local = n // topk
     my_pairs = my_pairs.astype(jnp.int32)
@@ -170,10 +175,7 @@ def local_sort_tokens(my_pairs, my_counts, *, e_total, topk, bf16_counts=False):
     valid = my_pairs < e_total
     pid = jnp.where(valid, my_pairs, e_total)
     if n <= RANK_MAX_PAIRS:
-        idx = jnp.arange(my_counts.shape[0], dtype=jnp.int32)
-        seg_start_local = jnp.sum(
-            jnp.where(idx[:, None] < idx[None, :], my_counts[:, None], 0), axis=0
-        )
+        seg_start_local = _cumsum_small(my_counts, inclusive=False)
         tok_j = _sorted_tokens_by_rank(pid, e_total=e_total, t_local=t_local, topk=topk)
         return tok_j, seg_start_local
     seg_end = _cumsum_small(my_counts)
