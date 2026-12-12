@@ -81,10 +81,12 @@ VALID_LAYER_TOKENS: frozenset[str] = frozenset(
     {
         "full_attention",
         "indexed_attention",
+        "sparse_gqa",
         "attention",
         "gqa",
         "mla",
         "mla_attention",
+        "csa2",
         "dsa",
         "dsa_attention",
         "deepseek_sparse_attention",
@@ -123,6 +125,7 @@ LINEAR_ATTENTION_LAYER_TOKENS: frozenset[str] = frozenset(
 LAYER_TYPE_MAP: dict[str, str] = {
     "mla": "mla",
     "mla_attention": "mla",
+    "csa2": "mla",
     "dsa": "dsa",
     "dsa_attention": "dsa",
     "deepseek_sparse_attention": "dsa",
@@ -138,6 +141,7 @@ LAYER_TYPE_MAP: dict[str, str] = {
     "gated_deltanet": "gdn",
     "mamba": "gdn",
     "gqa": "gqa",
+    "sparse_gqa": "gqa",
     "indexed_attention": "gqa",
 }
 
@@ -181,6 +185,19 @@ DEFAULT_SSM_STATE_BYTES: float = 4.0
 FP4_BYTES: float = 0.5
 MXFP4_BYTES: float = 0.5 + 1.0 / 32.0
 NVFP4_BYTES: float = 0.5 + 1.0 / 16.0
+MXFP8_BYTES: float = FP8_BYTES + FP8_BYTES / 32.0
+FP8_UE8M0_BYTES: float = MXFP8_BYTES
+FP8_UE8M0_32X32_BYTES: float = FP8_BYTES + FP8_BYTES / (32.0 * 32.0)
+_INT4_PTH_PARTS: tuple[str, ...] = ("int4", "per", "token", "head")
+INT4_PER_TOKEN_HEAD_KV_DTYPE: str = "_".join(_INT4_PTH_PARTS)
+# Per-token 4-bit KV scale cache stores two FP32 scales per KV head (K + V,
+# 8 B/tok/head) plus one FP32 scale per token for 4-bit sparse index keys.
+INT4_PER_TOKEN_HEAD_SCALE_BYTES_PER_HEAD: float = 2.0 * FP32_BYTES
+INT4_INDEX_SCALE_BYTES: float = FP32_BYTES
+# CSA2 packed indexer key cache: 128 B FP8 key plus 4 B FP32 scale word per token.
+CSA2_INDEX_RECORD_BYTES: float = 128.0 * FP8_BYTES + FP32_BYTES
+# QSA raw key ring aligns to 8-row tiles.
+QSA_RAW_RING_TILE_ROWS: int = 8
 
 BASE_DTYPE_BYTES: dict[str, float] = {
     "float32": FP32_BYTES,
@@ -198,10 +215,15 @@ BASE_DTYPE_BYTES: dict[str, float] = {
     "uint8": INT8_BYTES,
 }
 
-WEIGHT_DTYPE_BYTES: dict[str, float] = {"bf16": BF16_BYTES, "fp8": FP8_BYTES}
+WEIGHT_DTYPE_BYTES: dict[str, float] = {
+    "bf16": BF16_BYTES,
+    "fp8": FP8_BYTES,
+    "mxfp8": MXFP8_BYTES,
+}
 EXPERT_DTYPE_BYTES: dict[str, float] = {
     "bf16": BF16_BYTES,
     "fp8": FP8_BYTES,
+    "mxfp8": MXFP8_BYTES,
     "nvfp4": NVFP4_BYTES,
     "mxfp4": MXFP4_BYTES,
 }
@@ -211,6 +233,7 @@ KV_DTYPE_BYTES: dict[str, float] = {
     "int8": INT8_BYTES,
     "fp4": FP4_BYTES,
     "int4": FP4_BYTES,
+    INT4_PER_TOKEN_HEAD_KV_DTYPE: FP4_BYTES,
 }
 STATE_DTYPE_BYTES: dict[str, float] = {"fp32": FP32_BYTES, "bf16": BF16_BYTES}
 
@@ -271,6 +294,7 @@ class ModelSpec:
     model_types: tuple[str, ...]
     architectures: tuple[str, ...]
     allowed_layer_kinds: frozenset[str]
+    allowed_primitives: frozenset[str] = frozenset()
 
 
 # Closed-world registry of verified public HuggingFace models with authentic fixtures.
@@ -322,9 +346,19 @@ MULTIMODAL_KEYS: tuple[str, ...] = (
     "image_token_index",
     "image_token_id",
     "video_token_id",
+    "video_token_index",
     "vision_start_token_id",
     "vision_end_token_id",
     "language_model_only",
+    "img_token_compression_config",
+    "image_grid_pinpoints",
+    "image_seq_length",
+    "multimodal_projector_bias",
+    "process_image_mode",
+    "projector_hidden_act",
+    "projector_hidden_size",
+    "vision_feature_layer",
+    "vision_feature_select_strategy",
 )
 BENIGN_HF_METADATA_KEYS: frozenset[str] = frozenset(
     {
@@ -333,10 +367,16 @@ BENIGN_HF_METADATA_KEYS: frozenset[str] = frozenset(
         "attention_dropout",
         "auto_map",
         "bos_token_id",
+        "chunk_size_feed_forward",
         "cls_token_id",
+        "compress_rope_theta",
+        "context_len",
         "dtype",
+        "encoder_only",
         "eos_token_id",
         "ep_size",
+        "hc_eps",
+        "hc_sinkhorn_iters",
         "hidden_act",
         "id2label",
         "index_skip_topk_offset",
@@ -344,28 +384,39 @@ BENIGN_HF_METADATA_KEYS: frozenset[str] = frozenset(
         "index_topk_pattern",
         "indexer_rope_interleave",
         "initializer_range",
+        "is_encoder_decoder",
         "label2id",
+        "language_only",
         "layer_norm_eps",
         "mamba_ssm_dtype",
+        "mask_token_id",
         "mlp_bias",
         "model_max_length",
         "moe_router_dtype",
         "n_group",
         "norm_topk_prob",
+        "output_attentions",
+        "output_hidden_states",
         "output_router_logits",
         "pad_token_id",
         "partial_rotary_factor",
         "pretraining_tp",
+        "problem_type",
         "qk_head_dim",
+        "qk_norm_type",
+        "return_dict",
         "rms_norm_eps",
         "rope_interleave",
         "rope_parameters",
         "rope_scaling",
         "rope_theta",
+        "rotary_dim",
         "routed_scaling_factor",
         "router_aux_loss_coef",
         "scoring_func",
         "sep_token_id",
+        "swiglu_alpha",
+        "swiglu_limit",
         "tokenizer_class",
         "topk_group",
         "topk_method",
@@ -373,6 +424,9 @@ BENIGN_HF_METADATA_KEYS: frozenset[str] = frozenset(
         "transformers_version",
         "unk_token_id",
         "use_cache",
+        "use_gemma_norm",
+        "use_qk_norm",
+        "use_routing_bias",
     }
 )
 HYBRID_PATTERN_MAP: dict[str, str] = {
