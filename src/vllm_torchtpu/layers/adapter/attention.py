@@ -229,7 +229,10 @@ def is_seq_along_lane_vllm_layout(layout: VllmKVCacheLayout) -> bool:
 
 def is_seq_along_lane_vllm_config(vllm_config: VllmConfig) -> bool:
     """Return whether `vllm_config`'s resolved KV layout is `SEQ_ALONG_LANE`.
-    Raises if the layout is not resolved yet."""
+
+    `TpuPlatform.check_and_update_config` resolves the layout before any caller
+    runs; reading it unresolved raises rather than guessing from the env.
+    """
     return is_seq_along_lane_vllm_layout(
         vllm_config.cache_config.get_resolved_kv_cache_layout()
     )
@@ -1001,9 +1004,10 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
     `--attention-backend CUSTOM`. The Impl subclass sets `use_batched_rpa=True`,
     which plumbs through `_pallas_rpa_kernel` → `attention()` →
     `sharded_ragged_paged_attention()` to pick the batched kernel function.
-    Any multiple of 128 is a valid page size for this kernel, under
-    `VLLM_KV_CACHE_LAYOUT=HND` (SEQ_ALONG_LANE pages) or the default
-    HEAD_ALONG_SUBLANE pages alike (`page_size % 128 == 0`).
+    The kernel takes any multiple of 128 as its page size, on SEQ_ALONG_LANE
+    (LBHNC) and HEAD_ALONG_SUBLANE (LBNHC) pages alike. Only PCP streaming on
+    LBHNC pages lists the multiples above 256 in
+    `get_supported_kernel_block_sizes`.
     """
 
     @staticmethod
