@@ -90,4 +90,4 @@ def test_front_arms_interpret_reduced():
     assert np.array_equal(r_k, r_x)
     assert np.isfinite(q_k).all() and np.isfinite(q_s).all() and np.abs(q_k).max() > 0
     rel = np.abs(q_k - q_x).max() / np.abs(q_x).max()
-    assert rel < 0.05, rel
+    assert rel < 1e-2, rel  # measured 3.4e-3..6.8e-3 max (bf16 rounding: qkvn rsqrt after the contraction)
