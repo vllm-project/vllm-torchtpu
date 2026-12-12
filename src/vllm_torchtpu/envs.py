@@ -1150,7 +1150,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ring's transfers, with the same bits as the two kernels.
     "TPU_MINIMAX_M3_COMBINE_RS": env_bool("TPU_MINIMAX_M3_COMBINE_RS", default=True),
     # SP steps routed before their gather (TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER)
-    # all-gather their e4m3 rows as int32 words, four rows per word, which the
+    # all-gather their e4m3 rows as int32 words, one row's columns c + j * H / 4
+    # in the bytes of its word c (sp_norm.col_words), which the
     # routed experts' SparseCore permute and the shared expert's fused gate_up
     # read as they land (an 8-bit array costs the permute a relayout). Needs
     # TPU_GMM_FP8_W8A8 (gate_up takes e4m3 rows only there); off without it.

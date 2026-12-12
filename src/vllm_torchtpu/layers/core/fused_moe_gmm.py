@@ -1340,8 +1340,8 @@ def fused_moe_func(
     e4m3 rows and gate_up contracts them with their scales as they are (its
     fp8 x fp8 buckets would requantize the bf16 rows per row); every other
     path takes the bf16 rows. The e4m3 rows may come as int32 words
-    [T / 4, H], four rows per word (`ragged_gather_v2`'s ``rows_dtype``),
-    which the permute reads as they are.
+    [T, H / 4] (`ragged_gather_v2`'s ``rows_dtype``), which the permute
+    reads as they are.
 
     ``reduce_scatter`` (static) with ``rs_rank`` (this rank's mesh index):
     the shared-in-combine TensorCore combine runs fused with the TP row
@@ -1401,7 +1401,7 @@ def fused_moe_func(
     if hidden_states.dtype == jnp.int32:
         assert hidden_scale is not None, "int32 words are e4m3 rows with scales"
         rows_dtype = jnp.float8_e4m3fn
-        num_tokens = hidden_scale.shape[0]
+        hidden_size *= 4
     if hidden_scale is not None and not _e4m3_rows_apply(
         num_tokens,
         topk,

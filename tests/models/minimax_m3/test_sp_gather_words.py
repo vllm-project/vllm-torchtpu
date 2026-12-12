@@ -22,7 +22,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import words_to_rows
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import (
+    _byte_transpose,
+    words_to_rows,
+)
 from vllm_torchtpu.models.minimax_m3.kernels import shared_gate_up, sp_norm
 
 EPS = 1e-6
@@ -30,9 +33,9 @@ LIMIT, ALPHA, BETA = 7.0, 1.702, 1.0
 
 
 def _words(q):
-    """Rows 4i..4i+3 of each column in word i, row 4i in the low byte."""
+    """Columns c + j * H / 4 of a row in its word c, byte j (low first)."""
     b = np.asarray(jax.lax.bitcast_convert_type(q, jnp.uint8)).astype(np.uint32)
-    b = b.reshape(-1, 4, b.shape[1])
+    b = b.reshape(b.shape[0], 4, -1)
     return (b[:, 0] | b[:, 1] << 8 | b[:, 2] << 16 | b[:, 3] << 24).view(np.int32)
 
 
@@ -52,7 +55,7 @@ def test_add_norm_quant_words():
     out = sp_norm.add_norm_quant(
         shard, update, weight, eps=EPS, interpret=True, words=True
     )
-    assert len(out) == 4 and out[3].shape == (rows // 4, hidden)
+    assert len(out) == 4 and out[3].shape == (rows, hidden // 4)
     for a, b in zip(out[:3], (res, q, scale)):
         a, b = np.asarray(a, np.float32), np.asarray(b, np.float32)
         np.testing.assert_array_equal(a, b)
@@ -66,6 +69,18 @@ def test_words_to_rows_round_trip():
         np.asarray(jax.lax.bitcast_convert_type(back, jnp.uint8)),
         np.asarray(jax.lax.bitcast_convert_type(q, jnp.uint8)),
     )
+
+
+def test_byte_transpose():
+    """The SparseCore gather's repack: byte k of output word j is byte j of
+    input word k (four gathered rows' words -> four rows per word)."""
+    rng = np.random.default_rng(3)
+    words = rng.integers(0, 2**32, (4, 64), dtype=np.uint64).astype(np.uint32)
+    out = _byte_transpose(*jnp.asarray(words.view(np.int32)))
+    got = np.stack([np.asarray(o).view(np.uint32) for o in out])
+    b = words.view(np.uint8).reshape(4, 64, 4)  # [input k, column, byte j]
+    want = b.transpose(2, 1, 0).copy().view(np.uint32)[..., 0]  # [j, column]
+    np.testing.assert_array_equal(got, want)
 
 
 def _act_ref(q, rs, w, ws):

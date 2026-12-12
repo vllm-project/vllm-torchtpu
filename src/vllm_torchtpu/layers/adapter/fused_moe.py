@@ -340,10 +340,11 @@ def fused_moe_gmm(
     )
 
 
-def _num_rows(hidden_states: torch.Tensor) -> int:
-    """Token rows of the shared ops' hidden states: e4m3 rows come as int32
-    words [T / 4, H] on SP steps that gather them so (fused_moe_func)."""
-    return hidden_states.shape[0] * (4 if hidden_states.dtype == torch.int32 else 1)
+def _rows_shape(hidden_states: torch.Tensor) -> tuple[int, int]:
+    """[T, H] of the shared ops' hidden states: e4m3 rows come as int32
+    words [T, H / 4] on SP steps that gather them so (fused_moe_func)."""
+    rows, cols = hidden_states.shape
+    return rows, cols * (4 if hidden_states.dtype == torch.int32 else 1)
 
 
 # Shared-expert-in-combine variant (TPU_MINIMAX_M3_SHARED_IN_COMBINE): the op
@@ -395,7 +396,7 @@ def _get_fused_moe_shared_custom_op(
     def _fake(hidden_states, *args, **kwargs):
         if hidden_states.dtype in (torch.float8_e4m3fn, torch.int32):
             return hidden_states.new_empty(
-                (_num_rows(hidden_states), hidden_states.shape[1]), dtype=torch.bfloat16
+                _rows_shape(hidden_states), dtype=torch.bfloat16
             )
         return torch.empty_like(hidden_states)
 
@@ -709,7 +710,8 @@ def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None
             hidden_scale=rest[-2],
             **kw,
         )
-        if out.shape != (rest[-2].shape[0] // n, x.shape[1]):
+        hidden = x.shape[1] * (4 if x.dtype == jnp.int32 else 1)  # col words
+        if out.shape != (rest[-2].shape[0] // n, hidden):
             raise ValueError(
                 f"fused combine reduce-scatter gave {out.shape} for {x.shape}"
             )
@@ -813,7 +815,7 @@ def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None
     )
     op.register_fake(
         lambda x, *args: x.new_empty(
-            (_num_rows(x) // n, x.shape[1]), dtype=torch.bfloat16
+            (_rows_shape(x)[0] // n, _rows_shape(x)[1]), dtype=torch.bfloat16
         )
     )
     _fused_moe_shared_rs_cache[cache_key] = op
@@ -860,7 +862,7 @@ def fused_moe_gmm_shared(
     step: the result is then this rank's reduce-scattered rows of the sum
     over ranks, from one fused combine + reduce-scatter kernel.
     ``hidden_scale``: f32 [T, 1] row scales of e4m3 ``hidden_states`` (or
-    their int32 words [T / 4, H], fused_moe_func); the result is bf16."""
+    their int32 words [T, H / 4], fused_moe_func); the result is bf16."""
     use_ep = experts_start is not None
     if reduce_scatter is not None:
         if not use_ep or hidden_scale is None:

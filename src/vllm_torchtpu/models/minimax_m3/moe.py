@@ -46,7 +46,7 @@ _DEFAULT_SWIGLU_BETA = 1.0
 
 # An SP step's gathered rows: bf16, or e4m3 with per-row f32 scales [T, 1]. The
 # e4m3 rows of a step routed before its gather may come as int32 words
-# [T / 4, H] (`MiniMaxM3MoE.gathers_words`).
+# [T, H / 4] (`MiniMaxM3MoE.gathers_words`).
 Rows = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 
@@ -152,7 +152,7 @@ class MiniMaxM3MLP(nn.Module):
         rows: tuple[torch.Tensor, torch.Tensor],
         gate_up_w: tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
-        """`activation` of e4m3 rows given as int32 words [T / 4, K] with
+        """`activation` of e4m3 rows given as int32 words [T, K / 4] with
         their f32 scales [T, 1] (`MiniMaxM3MoE.gathers_words`), as one kernel
         (`shared_gate_up`); ``gate_up_w``: `e4m3_gate_up`'s views."""
         return self._words_gate_up_act(*rows, *gate_up_w)
@@ -351,8 +351,8 @@ class MiniMaxM3MoE(nn.Module):
 
     def gathers_words(self, num_tokens: int) -> bool:
         """Whether an SP step of ``num_tokens`` that `route_before_gather`
-        routes gathers its e4m3 rows as int32 words [T / 4, H], four rows
-        per word (`sp_norm.add_norm_quant`'s ``words``;
+        routes gathers its e4m3 rows as int32 words [T, H / 4]
+        (`sp_norm.col_words`, `sp_norm.add_norm_quant`'s ``words``;
         TPU_MINIMAX_M3_SP_GATHER_WORDS): the routed experts' SparseCore
         permute and the shared expert's `words_activation` read them as they
         land, where an e4m3 array costs the permute a relayout of every row.
@@ -395,6 +395,8 @@ class MiniMaxM3MoE(nn.Module):
         `combine_reduce_scatter.supported`), so `forward` returns reduced
         rows; else None."""
         num_tokens, hidden = rows[1].shape[0], rows[0].shape[1]
+        if rows[0].dtype == torch.int32:  # `sp_norm.col_words`
+            hidden *= 4
         min_tokens = self._combine_rs_min_tokens
         if min_tokens is None or num_tokens < min_tokens:
             return None

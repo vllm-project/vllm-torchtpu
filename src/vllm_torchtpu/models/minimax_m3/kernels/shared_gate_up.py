@@ -15,9 +15,10 @@
 rows, as one kernel.
 
 ``x`` are e4m3 rows ``[T, K]`` with f32 row scales ``[T, 1]``, or the same
-rows as 32-bit words ``[T / 4, K]`` that each hold four consecutive rows
-(the bytes of an e4m3 array's (32, 128) tiles). The weight is this rank's
-e4m3 ``[K, 2 * I]`` (``[gate | up]``) with per-channel f32 scales. The
+rows as 32-bit words ``[T, K / 4]`` (`sp_norm.col_words`: byte j of word
+(r, c) is column ``c + j * K / 4``), whose byte planes are the K blocks.
+The weight is this rank's e4m3 ``[K, 2 * I]`` (``[gate | up]``) with
+per-channel f32 scales. The
 gate_up rounds to bf16 as `quant._e4m3_rows_matmul` does, then the
 activation runs in f32 and rounds once.
 """
@@ -37,7 +38,9 @@ VMEM_LIMIT = 32 << 20
 def _kernel(x_ref, s_ref, w_ref, ws_ref, o_ref, *, limit, alpha, beta):
     x = x_ref[...]
     if x.dtype != FP8:
-        x = pltpu.bitcast(x, FP8)
+        # Byte plane j (truncating int32 -> int8 keeps the low byte).
+        planes = [(x >> (8 * j)).astype(jnp.int8) for j in range(4)]
+        x = pltpu.bitcast(jnp.concatenate(planes, axis=1), FP8)
     acc = jnp.dot(x, w_ref[...], preferred_element_type=jnp.float32)
     gate_up = (acc * s_ref[...] * ws_ref[...]).astype(jnp.bfloat16)
     half = o_ref.shape[-1]
@@ -78,20 +81,23 @@ def gate_up_act(
     block_rows: int = BLOCK_ROWS,
 ) -> jax.Array:
     """bf16 ``act(bf16(x * row_scale @ w * w_scale))`` ``[T, I]``: e4m3 rows
-    ``x [T, K]`` (or their 32-bit words ``[T / 4, K]``), ``row_scale [T, 1]``,
+    ``x [T, K]`` (or their `sp_norm.col_words` ``[T, K / 4]``),
+    ``row_scale [T, 1]``,
     e4m3 ``w [K, 2 * I]`` and ``w_scale [2 * I]``."""
     pack = 4 if x.dtype in (jnp.int32, jnp.uint32) else 1
     assert pack == 4 or x.dtype == FP8, x.dtype
-    rows, k = row_scale.shape[0], x.shape[1]
+    if x.dtype == jnp.uint32:
+        x = jax.lax.bitcast_convert_type(x, jnp.int32)
+    rows, k = row_scale.shape[0], x.shape[1] * pack
     n = w.shape[1]
-    assert x.shape[0] * pack == rows and w.shape[0] == k, (x.shape, w.shape)
+    assert x.shape[0] == rows and w.shape[0] == k, (x.shape, w.shape)
     assert supported(rows, k, n), (rows, k, n)
     tm = min(block_rows, rows)
     return pl.pallas_call(
         functools.partial(_kernel, limit=limit, alpha=alpha, beta=beta),
         grid=(rows // tm,),
         in_specs=[
-            pl.BlockSpec((tm // pack, k), lambda i: (i, 0)),
+            pl.BlockSpec((tm, k // pack), lambda i: (i, 0)),
             pl.BlockSpec((tm, 1), lambda i: (i, 0)),
             pl.BlockSpec((k, n), lambda i: (0, 0)),
             pl.BlockSpec((1, n), lambda i: (0, 0)),

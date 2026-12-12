@@ -32,7 +32,7 @@ def _fake(shard: torch.Tensor, update: torch.Tensor, weight: torch.Tensor):
 
 
 def _fake_words(shard: torch.Tensor, update: torch.Tensor, weight: torch.Tensor):
-    words = shard.new_empty((shard.shape[0] // 4, shard.shape[1]), dtype=torch.int32)
+    words = shard.new_empty((shard.shape[0], shard.shape[1] // 4), dtype=torch.int32)
     return (*_fake(shard, update, weight), words)
 
 
@@ -49,7 +49,7 @@ def get_add_norm_quant_op(
         return sp_norm.add_norm_quant(shard, update, weight, eps=eps, words=words)
 
     name = f"pallas::minimax_m3_sp_add_norm_quant_e{eps!r}"
-    name += "_words" if words else ""
+    name += "_colwords" if words else ""
     op = pallas.jax_op(name.replace(".", "p").replace("-", "m"), _jax)
     op.register_fake(_fake_words if words else _fake)
     return op

@@ -38,7 +38,8 @@ def get_words_gate_up_act_op(
             words, row_scale, w, w_scale, limit=limit, alpha=alpha, beta=beta
         )
 
-    name = f"pallas::minimax_m3_shared_words_gate_up_act_{limit!r}_{alpha!r}_{beta!r}"
+    name = "pallas::minimax_m3_shared_colwords_gate_up_act_"
+    name += f"{limit!r}_{alpha!r}_{beta!r}"
     op = pallas.jax_op(name.replace(".", "p").replace("-", "m"), _jax)
     op.register_fake(
         lambda words, row_scale, w, w_scale: row_scale.new_empty(

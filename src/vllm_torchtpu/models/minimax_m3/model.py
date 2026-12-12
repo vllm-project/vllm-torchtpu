@@ -259,7 +259,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         ``route`` maps this rank's e4m3 rows and scales to their routing (or
         None), which is gathered with the scales into a `_RoutedRows`.
         ``words`` (with ``route``, `MiniMaxM3MoE.gathers_words`): those rows
-        are gathered as int32 words [T / 4, H], four rows per word."""
+        are gathered as int32 words [T, H / 4] (`sp_norm.col_words`)."""
         fused = envs.TPU_MINIMAX_M3_SP_FUSED_NORM and _fits_sp_norm(shard)
         if words and update is not None and fp8 and fused and e4m3_out:
             weight = norm_hoist.gemma_weight(norm)

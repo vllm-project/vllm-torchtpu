@@ -51,7 +51,21 @@ def _kernel(eps, shard_ref, upd_ref, w_ref, res_ref, normed_ref, scale_ref, *wor
     scale_ref[...] = scale
     if words:
         (words_ref,) = words
-        words_ref[...] = pltpu.bitcast(q, jnp.int32)
+        words_ref[...] = col_words(q)
+
+
+def col_words(q: jax.Array) -> jax.Array:
+    """e4m3 rows ``q [R, H]`` as int32 words ``[R, H / 4]``: byte j (low
+    first) of word (r, c) is ``q[r, c + j * H / 4]``. A row's words are its
+    own bytes, so a gather of rows reads only the rows it moves."""
+    quarter = q.shape[1] // 4
+    b = pltpu.bitcast(q, jnp.int8)
+    words = None
+    for j in range(4):
+        plane = b[:, j * quarter : (j + 1) * quarter].astype(jnp.int32) & 0xFF
+        plane = plane << (8 * j) if j else plane
+        words = plane if words is None else words | plane
+    return words
 
 
 @functools.partial(jax.jit, static_argnames=("eps", "block_rows", "interpret", "words"))
@@ -67,14 +81,14 @@ def add_norm_quant(
 ) -> tuple[jax.Array, ...]:
     """(shard + update, e4m3 rows of rms_norm(shard + update) * weight, their
     f32 scales [S, 1]). ``weight`` is the f32 Gemma weight (1 + w), ``[H]``.
-    ``words`` adds the e4m3 rows as int32 words [S / 4, H], four consecutive
-    rows per word (`ragged_gather_v2`'s ``rows_dtype``): an all-gather of
-    32-bit words hands a SparseCore gather the rows without the relayout an
-    8-bit array takes there."""
+    ``words`` adds the e4m3 rows as int32 words [S, H / 4] (`col_words`,
+    `ragged_gather_v2`'s ``rows_dtype``): an all-gather of 32-bit words
+    hands a SparseCore gather the rows without the relayout an 8-bit array
+    takes there."""
     rows, hidden = shard.shape
     tm = min(block_rows, rows)
     assert rows % tm == 0, (rows, tm)
-    assert not words or tm % 32 == 0, tm
+    assert not words or hidden % 512 == 0, hidden
     row = pl.BlockSpec((tm, hidden), lambda i: (i, 0))
     col = pl.BlockSpec((tm, 1), lambda i: (i, 0))
     w_spec = pl.BlockSpec((1, hidden), lambda i: (0, 0))
@@ -85,8 +99,8 @@ def add_norm_quant(
         jax.ShapeDtypeStruct((rows, 1), jnp.float32),
     ]
     if words:
-        out_specs.append(pl.BlockSpec((tm // 4, hidden), lambda i: (i, 0)))
-        out_shape.append(jax.ShapeDtypeStruct((rows // 4, hidden), jnp.int32))
+        out_specs.append(pl.BlockSpec((tm, hidden // 4), lambda i: (i, 0)))
+        out_shape.append(jax.ShapeDtypeStruct((rows, hidden // 4), jnp.int32))
     return pl.pallas_call(
         functools.partial(_kernel, eps),
         grid=(rows // tm,),
