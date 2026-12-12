@@ -1651,7 +1651,9 @@ def _own_selection(candidates, *, dcp, replicas, topk, axis, interpret, max_bloc
         send = lists.transpose(1, 0, 2).reshape(heads, split, part, 2 * topk)
         send = jnp.repeat(send, replicas // split, axis=1).reshape(dcp, part, 2 * topk)
         own = jax.lax.all_to_all(send, axis, 0, 0, tiled=True)  # [dcp, T / split, 2K]
-        selected = msa_dcp.merge_head_candidates(own, topk, interpret)[:, 0]
+        selected = msa_dcp.merge_head_candidates(
+            own, topk, interpret, in_pick_order=True
+        )[:, 0]
     if split > 1:
         groups = [list(range(h * replicas, (h + 1) * replicas)) for h in range(heads)]
         selected = jax.lax.all_gather(

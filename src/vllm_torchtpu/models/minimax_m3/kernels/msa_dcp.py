@@ -1181,6 +1181,76 @@ def merge_lists_t(s: jax.Array, b: jax.Array, topk: int) -> jax.Array:
     return jnp.concatenate(out, axis=0)
 
 
+def _reverse_rows(x: jax.Array) -> jax.Array:
+    """``x[::-1]`` along the rows (Mosaic lowers no `rev`)."""
+    return jnp.concatenate([x[i : i + 1] for i in range(x.shape[0] - 1, -1, -1)])
+
+
+def _merge_sorted_t(lists, topk: int) -> tuple[jax.Array, jax.Array]:
+    """The first `topk` of the union of sorted candidate lists, sorted: each
+    list ``(s, b)`` is ``[topk, Bt]`` scores and block ids (tokens on lanes)
+    in pick order (score descending, ties to the lower block, -inf entries
+    last), and the lists' real blocks distinct. A tree of bitonic merges:
+    two lists' first `topk` are the better of ``A[i]`` and ``B[topk - 1 -
+    i]``, a bitonic list that half-cleaners of `topk / 2` .. 1 rows sort, so
+    the picks take ``log2(topk) + 1`` dependent compare-exchanges per level
+    where `_merge_lists_t` takes `topk` dependent max / min reductions."""
+    rows = jax.lax.broadcasted_iota(jnp.int32, lists[0][0].shape, 0)
+
+    def ahead(sa, ba, sb, bb):
+        return (sa > sb) | ((sa == sb) & (ba < bb))
+
+    def exchange(a, b):
+        """(the better, the worse) of entries ``a`` and ``b``, row by row."""
+        first = ahead(*a, *b)
+        better = jnp.where(first, a[0], b[0]), jnp.where(first, a[1], b[1])
+        return better, (jnp.where(first, b[0], a[0]), jnp.where(first, b[1], a[1]))
+
+    def merge(a, b):
+        (s, bl), _ = exchange(a, (_reverse_rows(b[0]), _reverse_rows(b[1])))
+        d = topk // 2
+        while d >= 8:
+            # Half-cleaners over whole vregs: rows i and i + d, no rotation.
+            halves = []
+            for lo in range(0, topk, 2 * d):
+                top, rest = slice(lo, lo + d), slice(lo + d, lo + 2 * d)
+                halves += exchange((s[top], bl[top]), (s[rest], bl[rest]))
+            s = jnp.concatenate([h[0] for h in halves])
+            bl = jnp.concatenate([h[1] for h in halves])
+            d //= 2
+        while d:
+            # Row i (bit d clear) keeps the better of rows i and i + d.
+            low = (rows & d) == 0
+            ps = jnp.where(low, pltpu.roll(s, topk - d, 0), pltpu.roll(s, d, 0))
+            pb = jnp.where(low, pltpu.roll(bl, topk - d, 0), pltpu.roll(bl, d, 0))
+            keep = ahead(s, bl, ps, pb) == low
+            s, bl = jnp.where(keep, s, ps), jnp.where(keep, bl, pb)
+            d //= 2
+        return s, bl
+
+    while len(lists) > 1:
+        lists = [merge(lists[i], lists[i + 1]) for i in range(0, len(lists), 2)]
+    return lists[0]
+
+
+def _merge_kernel_net(c_ref, o_ref, *, topk: int):
+    """`_merge_kernel_t` by `_merge_sorted_t` (each rank's list is in pick
+    order: `pack_candidates`, `decode_candidates_packed`); the same picks.
+    ``c_ref [dcp, Bt, G * 2 * topk]``, ``o_ref [Bt, G * topk]``."""
+    dcp, block_t, width = c_ref.shape
+    ranks = [c_ref[r].T for r in range(dcp)]  # [width, Bt] each
+    out = []
+    for g in range(width // (2 * topk)):
+        base = g * 2 * topk
+        lists = [
+            (c[base : base + topk], c[base + topk : base + 2 * topk].astype(jnp.int32))
+            for c in ranks
+        ]
+        s, b = _merge_sorted_t(lists, topk)
+        out.append(jnp.where(s > _NEG_INF, b, -1))
+    o_ref[...] = jnp.concatenate(out, axis=0).T
+
+
 # Candidate words: a list's `topk` scores (their f32 bits), then its block ids
 # two per int32 word (id k in the low half, id k + topk / 2 in the high half):
 # 1.5 * topk words per list where `pack_candidates` sends 2 * topk. Exact for
@@ -1341,6 +1411,14 @@ _MERGE_BLOCK_TOKENS = 256
 _MERGE_ONE_BLOCK_MAX_TOKENS = 512
 
 
+def _net_merge_applies(num_tokens: int, dcp: int, topk: int) -> bool:
+    """Whether `merge_head_candidates` runs `_merge_kernel_net`: decode-
+    sized steps (one row block), lists of a power-of-two length from a
+    power-of-two number of ranks."""
+    pow2 = lambda n: n > 0 and n & (n - 1) == 0  # noqa: E731
+    return num_tokens <= _MERGE_ONE_BLOCK_MAX_TOKENS and pow2(dcp) and pow2(topk)
+
+
 def _merge_block_tokens(num_tokens: int) -> int:
     if num_tokens <= _MERGE_ONE_BLOCK_MAX_TOKENS:
         return -(-num_tokens // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS
@@ -1348,11 +1426,16 @@ def _merge_block_tokens(num_tokens: int) -> int:
 
 
 def merge_head_candidates(
-    candidates: jax.Array, topk: int, interpret: bool = False
+    candidates: jax.Array,
+    topk: int,
+    interpret: bool = False,
+    in_pick_order: bool = False,
 ) -> jax.Array:
     """`merge_candidates` per KV head: ``[dcp, T, G * 2 * topk]`` (each
     rank's `pack_candidates` of its ``G`` heads, head-major) -> selection
-    ``[T, G, topk]``."""
+    ``[T, G, topk]``. `in_pick_order`: every list is in pick order (score
+    descending, ties to the lower block, as `local_candidates` and
+    `decode_candidates_packed` list them), which `_merge_kernel_net` needs."""
     dcp, num_tokens, width = candidates.shape
     num_heads = width // (2 * topk)
     if dcp * topk < _KERNEL_MERGE_MIN_CANDIDATES:
@@ -1362,6 +1445,12 @@ def merge_head_candidates(
     pad = -num_tokens % block_t
     c = jnp.pad(candidates, ((0, 0), (0, pad), (0, 0)))
     kernel = _merge_kernel_t if block_t % _TRANSPOSED_ROWS == 0 else _merge_kernel
+    if (
+        in_pick_order
+        and kernel is _merge_kernel_t
+        and _net_merge_applies(num_tokens, dcp, topk)
+    ):
+        kernel = _merge_kernel_net
     out = pl.pallas_call(
         functools.partial(kernel, topk=topk),
         grid=((num_tokens + pad) // block_t,),
@@ -2284,7 +2373,8 @@ def msa_attend_dcp(
     ``q [T, G * Hg, D]`` holds every query head of the group's ``G`` KV heads
     (KV head ``h`` owns query heads ``[h * Hg, (h + 1) * Hg)``), or ``[G * Hg,
     T, D]`` with `q_head_major`; ``candidates [dcp, T, G * 2 * topk]`` every
-    rank's candidates. Returns
+    rank's candidates, each list in pick order (`candidates_dcp`'s:
+    `merge_head_candidates` with `in_pick_order`). Returns
     the partial head-major, as the kernel writes it, ``(out [G * Hg, T, D],
     lse [G * Hg, T] f32)``: the LSE merge reduce-scatters heads along the
     leading axis (`ops.msa.merge_head_partials`), or the merge's all-to-all
@@ -2299,7 +2389,8 @@ def msa_attend_dcp(
     block_tables_2d = block_tables.reshape(max_num_seqs, -1)
     pages_per_seq = block_tables_2d.shape[1]
     seq_id, pos, valid = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
-    selected = merge_head_candidates(candidates, topk, interpret)  # [T, G, topk]
+    # [T, G, topk]
+    selected = merge_head_candidates(candidates, topk, interpret, in_pick_order=True)
     out = _attend_selected(
         q,
         kv_cache,

@@ -55,6 +55,47 @@ def test_merge_blocks_match_reference(num_tokens):
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
+def _pick_order(c):
+    """Each rank's list sorted as the rank's pick kernels list it: score
+    descending, ties to the lower block, missing (-inf, -1) last."""
+    c = np.array(c)
+    for r in range(DCP):
+        for t in range(c.shape[1]):
+            for g in range(HEADS):
+                s = c[r, t, g * 2 * TOPK : g * 2 * TOPK + TOPK]
+                b = c[r, t, g * 2 * TOPK + TOPK : (g + 1) * 2 * TOPK]
+                order = np.lexsort((np.where(b < 0, np.inf, b), -s))
+                c[r, t, g * 2 * TOPK : (g + 1) * 2 * TOPK] = np.concatenate(
+                    [s[order], b[order]]
+                )
+    return jnp.asarray(c)
+
+
+@pytest.mark.parametrize("num_tokens", [16, 96, 128, 192, 512, 520])
+def test_merge_pick_order_matches_reference(num_tokens):
+    # The bitonic merge (one row block, lists in pick order) and the max /
+    # min kernels above it pick the same blocks, ties and missing included.
+    c = _pick_order(_candidates(num_tokens, 7 + num_tokens))
+    got = msa_dcp.merge_head_candidates(c, TOPK, interpret=True, in_pick_order=True)
+    rows = c.reshape(DCP, num_tokens * HEADS, 2 * TOPK)
+    want = msa_dcp.merge_candidates(rows, TOPK).reshape(num_tokens, HEADS, TOPK)
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    assert msa_dcp._net_merge_applies(num_tokens, DCP, TOPK) == (num_tokens <= 512)
+
+
+def test_merge_pick_order_catches_unsorted_lists():
+    # The net needs sorted lists: one rank's list reversed breaks its picks,
+    # so the test above can fail.
+    c = np.array(_pick_order(_candidates(128, 11)))
+    c[3, :, :TOPK] = c[3, :, :TOPK][:, ::-1]
+    c[3, :, TOPK : 2 * TOPK] = c[3, :, TOPK : 2 * TOPK][:, ::-1]
+    c = jnp.asarray(c)
+    got = msa_dcp.merge_head_candidates(c, TOPK, interpret=True, in_pick_order=True)
+    rows = c.reshape(DCP, 128 * HEADS, 2 * TOPK)
+    want = msa_dcp.merge_candidates(rows, TOPK).reshape(128, HEADS, TOPK)
+    assert not np.array_equal(np.asarray(got), np.asarray(want))
+
+
 def test_merge_block_sizes():
     assert [msa_dcp._merge_block_tokens(t) for t in (16, 96, 128, 192, 300, 512, 520)] == [
         128,
