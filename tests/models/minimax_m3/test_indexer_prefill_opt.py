@@ -119,9 +119,11 @@ def test_fp8_queries_k20_bitwise(dcp, g, monkeypatch):
 def test_fp8_queries_tiles_bitwise(dcp, g, tiles, monkeypatch):
     """Split fp8 queries: several large tiles of a request per grid step
     (`_kernel_v3_tiles`; 5 tiles of 128 rows, so a step's last tiles lie
-    past the request) give the same candidates and caches as one tile per
-    step."""
-    monkeypatch.setattr(t, "Q_LENS", [600, 1, 3])
+    past the request and its last query copy is clamped to the step's last
+    rows) give the same candidates and caches as one tile per step. 608
+    tokens: the multi-tile kernel needs whole packed bf16 row tiles."""
+    monkeypatch.setattr(t, "Q_LENS", [600, 1, 4])
+    monkeypatch.setattr(t, "PAGES", 64)
     monkeypatch.setattr(t, "CTX_LENS", [1300, 40, 300])
     rng, num_tokens, meta = t._setup(60 + g, dcp)
     layer = t._layer(rng, num_tokens, dcp, g, "fp4")
