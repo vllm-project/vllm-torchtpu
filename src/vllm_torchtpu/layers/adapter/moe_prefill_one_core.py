@@ -474,7 +474,17 @@ def _op_body_shared_gate_up(
     topk_weights: jax.Array,
     topk_ids: jax.Array,
     experts_start: jax.Array,
-    **statics: Any,
+    *,
+    gate_edge: int,
+    routed_scale: float,
+    topk: int,
+    activation: str,
+    use_ep: bool,
+    use_sparse_core: bool,
+    onehot_moe_permute_threshold: int,
+    rhs_quant_dtype: jnp.dtype | None,
+    skip_padded_tokens: bool,
+    onehot_sortfree: bool | None,
 ) -> jax.Array:
     """``_op_body_shared_prequant`` that also runs the shared expert's gate/up
     projection on the norm's shared fp8 rows."""
@@ -492,7 +502,16 @@ def _op_body_shared_gate_up(
         topk_ids,
         experts_start,
         gate_up=(shared_x_q, shared_x_scale, w13s, w13s_scale),
-        **statics,
+        gate_edge=gate_edge,
+        routed_scale=routed_scale,
+        topk=topk,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        onehot_sortfree=onehot_sortfree,
     )
 
 
