@@ -20,6 +20,7 @@ module does not redefine -- the expert FFN bodies, the wire epilogue, the
 barrier, the table counts -- is v2's, imported unchanged.
 """
 
+import functools
 import threading
 from typing import cast
 
@@ -48,6 +49,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     COMBINE_LEAD,
     COMBINE_PARITIES,
     COMBINE_TOKENS,
+    FP4_OUTPUT_CHUNK,
     N_PREFETCH,
     N_PUSH_TABLES,
     N_SCALE_TABLES,
@@ -72,6 +74,8 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
+# Columns per streamed weight chunk: whole FFN output chunks (see w1_chunks).
+STREAM_COLS = 2 * FP4_OUTPUT_CHUNK
 # Two more scalar-prefetch tables than v2: the dispatch segment table and its
 # meta row (host.push_dispatch_segments).
 N_DISPATCH_TABLES = 2
@@ -493,6 +497,34 @@ def _build_push_moe_kernel(
     # Where every remote write is a dispatch or a shipped tile, the entry
     # barrier's wait moves to the first of them (see the kernel body).
     defer_barrier = single_barrier and push_from_vmem
+    # The trimmed four-bit slabs stream as column chunks, in the order the
+    # FFN reads its output columns, each on its own semaphore: a visit's
+    # first block waits for its first chunk rather than the whole slab, so
+    # the first expert of a call computes while the rest of it arrives. Only
+    # where nothing else holds that expert back (the deferred barrier):
+    # behind the entry barrier the slabs have landed by the first block, and
+    # the chunk waits only split the FFN's schedule (measured slower there).
+    if trim_gate_up_padding and defer_barrier:
+        # (first column, width): the gate half's first STREAM_COLS, the rest
+        # of it, the up half; the down slab's first STREAM_COLS, the rest.
+        # Each wait splits the FFN's straight-line schedule, so a few chunks
+        # rather than one per output chunk.
+        w1_chunks = (
+            ((0, STREAM_COLS), (STREAM_COLS, effective_inter - STREAM_COLS))
+            if effective_inter > STREAM_COLS
+            else ((0, effective_inter),)
+        ) + ((inter, effective_inter),)
+        w2_chunks = (
+            ((0, STREAM_COLS), (STREAM_COLS, hidden - STREAM_COLS))
+            if hidden > STREAM_COLS
+            else ((0, hidden),)
+        )
+        # The FFN waits a chunk at the output chunk it starts on.
+        assert all(
+            start % FP4_OUTPUT_CHUNK == 0 for start, _ in w1_chunks + w2_chunks
+        ), (w1_chunks, w2_chunks)
+    else:
+        w1_chunks = w2_chunks = None
     ls_window_rows = host.act_scale_window_rows(tile_m)
     # A segment word packs dest << 24 | local expert << 16 | rows.
     if push_tokens >= 1 << 16 or ep > 128 or g_local > 256:
@@ -659,10 +691,14 @@ def _build_push_moe_kernel(
 
         def w1_copy(expert, slot):
             """The gate/up weight slab of `expert`, into weight slot `slot`."""
-            if rhs_packed4 and trim_gate_up_padding:
+            if w1_chunks is not None:
                 # The gate/up contractions never read either half's padded
-                # columns [effective_inter, inter): copy the two live column
-                # ranges only, on the slot's one semaphore.
+                # columns [effective_inter, inter): copy the live columns only.
+                return _CopyGroup(
+                    tuple(w1_chunk_copy(expert, slot, i) for i in range(len(w1_chunks)))
+                )
+            if rhs_packed4 and trim_gate_up_padding:
+                # The same live column ranges, on the slot's one semaphore.
                 return _CopyGroup(
                     tuple(
                         pltpu.make_async_copy(
@@ -675,8 +711,20 @@ def _build_push_moe_kernel(
                 )
             return _slot_copy(w1_hbm.at[expert], w1_vm, w1_sems, slot)
 
+        def w1_chunk_copy(expert, slot, i):
+            start, width = w1_chunks[i]
+            return pltpu.make_async_copy(
+                w1_hbm.at[expert, :, pl.ds(start, width)],
+                w1_vm.at[slot, :, pl.ds(start, width)],
+                w1_sems.at[slot, i],
+            )
+
         def w2_copy(expert, slot):
             """The down weight slab of `expert`, into weight slot `slot`."""
+            if w2_chunks is not None:
+                return _CopyGroup(
+                    tuple(w2_chunk_copy(expert, slot, i) for i in range(len(w2_chunks)))
+                )
             if rhs_packed4 and trim_gate_up_padding:
                 # C03's down contractions never read the padded K tail.
                 # Start and wait use the same shortened descriptor and bytes.
@@ -687,6 +735,16 @@ def _build_push_moe_kernel(
                     w2_sems.at[slot],
                 )
             return _slot_copy(w2_hbm.at[expert], w2_vm, w2_sems, slot)
+
+        def w2_chunk_copy(expert, slot, i):
+            # The down slab's live K rows only, as the unchunked copy below.
+            packed_active = effective_inter // PACK4
+            start, width = w2_chunks[i]
+            return pltpu.make_async_copy(
+                w2_hbm.at[expert, pl.ds(0, packed_active), pl.ds(start, width)],
+                w2_vm.at[slot, pl.ds(0, packed_active), pl.ds(start, width)],
+                w2_sems.at[slot, i],
+            )
 
         def w1s_copy(expert, slot):
             assert w1s_hbm is not None
@@ -703,13 +761,33 @@ def _build_push_moe_kernel(
             single DMA queue will retire them -- WEIGHT_DMA_PRIORITY selects
             a queue, it does not reorder within one. The scale tables go
             first: they are half a megabyte and the first contraction block
-            needs them, so they are all a streamed visit's head waits for.
+            needs them, so they are all a streamed visit's head waits for;
+            then a chunked slab's chunks, in the order the FFN reads them.
             """
-            if has_scales:
-                w1s_copy(expert, slot).start(priority=WEIGHT_DMA_PRIORITY)
-                w2s_copy(expert, slot).start(priority=WEIGHT_DMA_PRIORITY)
-            w1_copy(expert, slot).start(priority=WEIGHT_DMA_PRIORITY)
-            w2_copy(expert, slot).start(priority=WEIGHT_DMA_PRIORITY)
+            if w1_chunks is None:
+                if has_scales:
+                    w1s_copy(expert, slot).start(priority=WEIGHT_DMA_PRIORITY)
+                    w2s_copy(expert, slot).start(priority=WEIGHT_DMA_PRIORITY)
+                w1_copy(expert, slot).start(priority=WEIGHT_DMA_PRIORITY)
+                w2_copy(expert, slot).start(priority=WEIGHT_DMA_PRIORITY)
+                return
+            assert has_scales  # a trimmed slab is FP4/G512, which has scales
+            copies = [w1s_copy(expert, slot), w2s_copy(expert, slot)]
+            copies += [w1_chunk_copy(expert, slot, i) for i in range(len(w1_chunks))]
+            copies += [w2_chunk_copy(expert, slot, i) for i in range(len(w2_chunks))]
+
+            # One start per trip of a loop: the scheduler interleaves the
+            # starts of one straight-line block freely (it put the scale
+            # tables behind the slabs), and the chunks have to go out in the
+            # order the FFN waits for them.
+            def one(k, c):
+                for i, copy in enumerate(copies):
+                    pl.when(k == i)(
+                        functools.partial(copy.start, priority=WEIGHT_DMA_PRIORITY)
+                    )
+                return c
+
+            lax.fori_loop(0, len(copies), one, jnp.int32(0))
 
         def weight_waits(expert, slot):
             """Wait for what the expert's first block needs.
@@ -824,13 +902,30 @@ def _build_push_moe_kernel(
             issued per tile.
             """
 
-            def wait(copy, block):
+            def wait(copy, block, n_start):
                 if block:
                     return
+                if copy is w1_copy:
+                    chunks, chunk_copy = w1_chunks, w1_chunk_copy
+                else:
+                    chunks, chunk_copy = w2_chunks, w2_chunk_copy
+                if chunks is None:
+                    if n_start:
+                        return
+                    land = functools.partial(copy, expert, slot)
+                else:
+                    # A chunked slab is landed chunk by chunk, each at the
+                    # first block reading its first column.
+                    starts = [start for start, _ in chunks]
+                    if n_start not in starts:
+                        return
+                    land = functools.partial(
+                        chunk_copy, expert, slot, starts.index(n_start)
+                    )
 
                 @pl.when(first_tile)
                 def _():
-                    copy(expert, slot).wait()
+                    land().wait()
 
             return wait
 
@@ -853,8 +948,8 @@ def _build_push_moe_kernel(
 
             def w1_block(b, n_start, n_end):
                 # N.B. b is the contraction-block index.
-                if wait_slab is not None and n_start == 0:
-                    wait_slab(w1_copy, b)
+                if wait_slab is not None:
+                    wait_slab(w1_copy, b, n_start)
                 block = pltpu.bitcast(
                     w1_vm[
                         slot,
@@ -878,8 +973,8 @@ def _build_push_moe_kernel(
                 active_rows = rhs_qb if block_rows is None else block_rows
                 if not 0 < active_rows <= rhs_qb or active_rows % PACK4:
                     raise ValueError("FP4 block rows must be positive and pack-aligned")
-                if wait_slab is not None and n_start == 0:
-                    wait_slab(w2_copy, b)
+                if wait_slab is not None:
+                    wait_slab(w2_copy, b, n_start)
                 return pltpu.bitcast(
                     w2_vm[
                         slot,
@@ -1737,8 +1832,9 @@ def _build_push_moe_kernel(
             # lhs_sems. Parity-deep, not nbuf-deep: every index into it, and into
             # the lhs_vm and ls_vm buffers it guards, is an out-parity.
             pltpu.SemaphoreType.DMA((OUT_PARITIES,)),
-            pltpu.SemaphoreType.DMA((nbuf,)),  # w1_sems
-            pltpu.SemaphoreType.DMA((nbuf,)),  # w2_sems
+            # w1_sems, w2_sems: one per slot, or per slot and column chunk
+            pltpu.SemaphoreType.DMA((nbuf,) + ((len(w1_chunks),) if w1_chunks else ())),
+            pltpu.SemaphoreType.DMA((nbuf,) + ((len(w2_chunks),) if w2_chunks else ())),
         ]
         + (
             [
