@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+from typing import cast
 
 import jax
 import jax.numpy as jnp
@@ -208,6 +209,55 @@ def inner_kernel(
         carry_recurrent_scratch_ref[...] = new_recurrent_state[:, -1]
 
 
+def _shared_state_inner_kernel(
+    act_in_refs: tuple[jax.Ref, jax.Ref, jax.Ref],
+    state_refs: tuple[jax.Ref, jax.Ref],
+    out_slot_ref: jax.Ref,
+    scratch_refs: tuple[
+        memory_ref.MetadataRef,
+        memory_ref.WeightRefs,
+        jax.Ref | None,
+        jax.Ref | None,
+    ],
+    *,
+    cfg: config.GDNConfig,
+) -> None:
+    """Invoke `inner_kernel` with shared input/output state VMEM slots.
+
+    Args:
+        act_in_refs: Input activation VMEM slot refs `(qkv, b, a)`.
+        state_refs: Shared input/output state VMEM slot refs
+            `(conv_state, recurrent_state)`.
+        out_slot_ref: Output activation VMEM slot ref.
+        scratch_refs: Pipeline scratch refs
+            `(metadata, weights, carry_conv_scratch, carry_recurrent_scratch)`.
+        cfg: GDN configuration object.
+    """
+    qkv_slot_ref, b_slot_ref, a_slot_ref = act_in_refs
+    conv_state_slot_ref, recurrent_slot_ref = state_refs
+    (
+        metadata_ref,
+        weights_ref,
+        carry_conv_scratch_ref,
+        carry_recurrent_scratch_ref,
+    ) = scratch_refs
+    inner_kernel(
+        qkv_slot_ref,
+        b_slot_ref,
+        a_slot_ref,
+        conv_state_slot_ref,
+        recurrent_slot_ref,
+        out_slot_ref,
+        conv_state_slot_ref,
+        recurrent_slot_ref,
+        metadata_ref,
+        weights_ref,
+        carry_conv_scratch_ref,
+        carry_recurrent_scratch_ref,
+        cfg=cfg,
+    )
+
+
 def outer_kernel(
     # Inputs.
     metadata_ref: memory_ref.MetadataRef,
@@ -260,48 +310,78 @@ def outer_kernel(
         cfg=cfg,
     )
     num_tiles = metadata_ref.num_tiles[...]
-    body = functools.partial(inner_kernel, cfg=cfg)
     scratches = (
         metadata_ref,
         weights_ref,
         carry_conv_scratch_ref,
         carry_recurrent_scratch_ref,
     )
-    state_allocs = (conv_in_alloc, recurrent_in_alloc)
-    out_allocs = (out_alloc, conv_out_alloc, recurrent_out_alloc)
-    state_out_args = (conv_state_out_ref, recurrent_state_out_ref)
-
-    pipeline_func = pltpu.emit_pipeline(
-        body=body,
-        grid=(num_tiles,),
-        in_specs=(
+    if conv_out_alloc is None or recurrent_out_alloc is None:
+        if conv_out_alloc is not None or recurrent_out_alloc is not None:
+            msg = "conv_out_alloc and recurrent_out_alloc must both be None or both set"
+            raise ValueError(msg)
+        body = functools.partial(_shared_state_inner_kernel, cfg=cfg)
+        in_specs: tuple[object, ...] = (
+            (qkv_alloc.spec, b_alloc.spec, a_alloc.spec),
+            (conv_in_alloc.spec, recurrent_in_alloc.spec),
+        )
+        out_specs: tuple[pl.BlockSpec, ...] = (out_alloc.spec,)
+        scoped_allocs: tuple[object, ...] = (
+            (qkv_alloc, b_alloc, a_alloc),
+            (conv_in_alloc, recurrent_in_alloc),
+            out_alloc,
+        )
+        pipeline_args: tuple[object, ...] = (
+            (qkv_ref, b_ref, a_ref),
+            (conv_state_out_ref, recurrent_state_out_ref),
+            out_ref,
+        )
+        pipeline_scratches: tuple[object, ...] = (scratches,)
+    else:
+        body = functools.partial(inner_kernel, cfg=cfg)
+        in_specs = (
             qkv_alloc.spec,
             b_alloc.spec,
             a_alloc.spec,
-            *(alloc.spec for alloc in state_allocs),
-        ),
-        out_specs=tuple(alloc.spec for alloc in out_allocs),
-    )
-
-    @pl.with_scoped(
-        allocations=(
+            conv_in_alloc.spec,
+            recurrent_in_alloc.spec,
+        )
+        out_specs = (out_alloc.spec, conv_out_alloc.spec, recurrent_out_alloc.spec)
+        scoped_allocs = (
             qkv_alloc,
             b_alloc,
             a_alloc,
-            *state_allocs,
-            *out_allocs,
-        ),
-    )
-    def _run(allocations):
-        pipeline_func(
+            conv_in_alloc,
+            recurrent_in_alloc,
+            out_alloc,
+            conv_out_alloc,
+            recurrent_out_alloc,
+        )
+        pipeline_args = (
             qkv_ref,
             b_ref,
             a_ref,
             conv_state_ref,
             recurrent_state_ref,
             out_ref,
-            *state_out_args,
-            scratches=scratches,
+            conv_state_out_ref,
+            recurrent_state_out_ref,
+        )
+        pipeline_scratches = scratches
+
+    pipeline_func = pltpu.emit_pipeline(
+        body=body,
+        grid=(num_tiles,),
+        in_specs=in_specs,
+        out_specs=out_specs,
+    )
+
+    @pl.with_scoped(allocations=scoped_allocs)
+    def _run(allocations: tuple[object, ...]) -> None:
+        """Execute the emitted pipeline with scoped VMEM allocations."""
+        pipeline_func(
+            *pipeline_args,
+            scratches=pipeline_scratches,
             allocations=allocations,
         )
 
@@ -618,27 +698,30 @@ def fused_conv1d_gdn(
         # non-power-of-two token bucket (e.g. TPU_TOKEN_BUCKET_EXTRA or tiny
         # max_num_batched_tokens) stays divisible by triangular_block_size.
         mixed_tile_size = tiling.clip_mixed_tile_size(mixed_tile_size, batch_size)
-        # Each sequence holds 1 input state slot plus `window` output
-        # checkpoint slots per buffer in VMEM, at every window size. Shrink
-        # the tile so the double-buffered windows fit in roughly half the
-        # scoped-VMEM budget.
         window = num_spec_tokens + 1
-        num_buffers = config.GDNConfig.__dataclass_fields__["num_buffers"].default
-        state_positions = 1 + window
-        recurrent_bytes_per_seq = (
-            state_positions * n_v * d_k * d_v * jnp.dtype(recurrent_dtype).itemsize
+        num_buffers = cast(
+            "int", config.GDNConfig.__dataclass_fields__["num_buffers"].default
         )
-        bytes_per_seq = (
-            # Recurrent checkpoints — the dominant term.
-            recurrent_bytes_per_seq
-            # Conv checkpoints (fp32).
-            + state_positions * (kernel_size - 1) * dim * 4
-            # qkv (fp32), b/a (fp32), out (act_out).
-            + window * (dim * 4 + 2 * aligned_num_v_heads * 4 + n_v * d_v * 2)
+        decode_spec = tiling.VmemTileSpec(
+            tile_b=decode_tile_size,
+            chunk_sz=window,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            act_out_bytes=jnp.dtype(act_out_dtype).itemsize,
+            rec_state_bytes=jnp.dtype(recurrent_dtype).itemsize,
+            num_lanes=num_lanes,
+            conv_state_dim_size=dim,
+            is_decode=True,
+            window_size=window,
+            attention_mode=attention_mode,
+            num_sublanes=num_sublanes,
+            num_buffers=num_buffers,
         )
-        spec_tile_budget = (decode_vmem_limit_bytes // 2) // num_buffers
-        decode_tile_size = max(
-            1, min(decode_tile_size, spec_tile_budget // bytes_per_seq)
+        decode_tile_size = tiling.clamp_static_decode_tile_size(
+            decode_spec, decode_vmem_limit_bytes
         )
         if num_spec_tokens > 0 and is_kda:
             # Static fallback keeps one sequence per KDA verify tile when

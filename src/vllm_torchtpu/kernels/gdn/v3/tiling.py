@@ -59,6 +59,7 @@ class VmemTileSpec:
     window_size: int = 1
     attention_mode: config.AttentionMode = config.AttentionMode.GDN
     num_sublanes: int = _DEFAULT_NUM_SUBLANES
+    num_buffers: int = 2
 
     @classmethod
     def from_config(
@@ -85,7 +86,79 @@ class VmemTileSpec:
             window_size=cfg.window_size,
             attention_mode=cfg.attention_mode,
             num_sublanes=num_sublanes,
+            num_buffers=cfg.num_buffers,
         )
+
+
+def total_state_slots_per_seq(window_size: int, num_buffers: int = 2) -> int:
+    """Return total VMEM state slots per sequence across all pipeline buffers.
+
+    At `window_size == 1`, states share one `INPUT_OUTPUT` buffer with
+    `buffer_count=(num_buffers, num_buffers)`, allocating `2 * num_buffers - 1`
+    slots per sequence (3 for double buffering). At `window_size >= 2`, states
+    use separate `INPUT` (1 slot/seq) and `OUTPUT` (`window_size` slots/seq)
+    buffers, totaling `num_buffers * (1 + window_size)` slots/seq.
+
+    Args:
+        window_size: Number of state checkpoints kept per sequence.
+        num_buffers: Pipeline buffer count per direction.
+
+    Returns:
+        Total state slots allocated in VMEM per sequence.
+
+    Raises:
+        ValueError: If `window_size` or `num_buffers` is less than 1.
+    """
+    if window_size < 1:
+        msg = f"window_size must be >= 1, got {window_size}"
+        raise ValueError(msg)
+    if num_buffers < 1:
+        msg = f"num_buffers must be >= 1, got {num_buffers}"
+        raise ValueError(msg)
+    if window_size == 1:
+        return 2 * num_buffers - 1
+    return num_buffers * (1 + window_size)
+
+
+def _aligned_gate_dim(spec: VmemTileSpec) -> int:
+    """Return lane-aligned gate activation width for `spec`."""
+    is_kda = spec.attention_mode == config.AttentionMode.KDA
+    return align_to(spec.n_v * spec.d_k if is_kda else spec.n_v, spec.num_lanes)
+
+
+def clamp_static_decode_tile_size(
+    spec: VmemTileSpec,
+    decode_vmem_limit_bytes: int,
+) -> int:
+    """Clamp static decode tile size to half the scoped-VMEM budget.
+
+    Args:
+        spec: Tile geometry, requested tile cap (`tile_b`), dtypes, window
+            size, attention mode, and buffer count.
+        decode_vmem_limit_bytes: Scoped-VMEM capacity limit in bytes.
+
+    Returns:
+        Clamped decode sequence tile size, at least 1.
+    """
+    total_state_slots = total_state_slots_per_seq(spec.window_size, spec.num_buffers)
+    aligned_num_v_heads = align_to(spec.n_v, spec.num_lanes)
+    aligned_gate_dim = _aligned_gate_dim(spec)
+    bytes_per_seq = (
+        total_state_slots * spec.n_v * spec.d_k * spec.d_v * spec.rec_state_bytes
+        + total_state_slots
+        * max(0, spec.kernel_size - 1)
+        * spec.conv_state_dim_size
+        * spec.carry_scratch_bytes
+        + spec.num_buffers
+        * spec.window_size
+        * (
+            spec.conv_state_dim_size * spec.carry_scratch_bytes
+            + (aligned_num_v_heads + aligned_gate_dim) * spec.carry_scratch_bytes
+            + spec.n_v * spec.d_v * spec.act_out_bytes
+        )
+    )
+    spec_tile_budget = decode_vmem_limit_bytes // 2
+    return max(1, min(spec.tile_b, spec_tile_budget // bytes_per_seq))
 
 
 def get_declared_vmem_bytes(spec: VmemTileSpec) -> int:
@@ -95,34 +168,33 @@ def get_declared_vmem_bytes(spec: VmemTileSpec) -> int:
     dim_size = align_to(2 * spec.n_kq * spec.d_k + spec.n_v * spec.d_v, spec.num_lanes)
     aligned_out_dim = align_to(spec.n_v * spec.d_v, spec.num_lanes)
     is_kda = spec.attention_mode == config.AttentionMode.KDA
-    aligned_gate_dim = align_to(
-        spec.n_v * spec.d_k if is_kda else spec.n_v, spec.num_lanes
-    )
+    aligned_gate_dim = _aligned_gate_dim(spec)
 
-    # 1. Double-buffered input activation buffers (QKV, A, B), upcast to float32.
+    # 1. Buffered input activation buffers (QKV, A, B), upcast to float32.
     inputs_bytes = (
-        2
+        spec.num_buffers
         * spec.tile_b
         * spec.chunk_sz
         * (dim_size + aligned_num_v_heads + aligned_gate_dim)
         * spec.carry_scratch_bytes
     )
 
-    # 2. Double-buffered state cache buffers (convolution and recurrent states).
-    # Input state windows hold 1 state per sequence; output state windows hold
-    # `window_size` checkpoints per sequence (`1 + window_size` slots/buffer).
-    state_slots_per_seq = 1 + spec.window_size
+    # 2. State cache buffers (convolution and recurrent states).
+    # At window_size == 1, a shared INPUT_OUTPUT buffer with
+    # buffer_count=(num_buffers, num_buffers) holds 2 * num_buffers - 1 slots
+    # per sequence (3 for double buffering). At window_size >= 2, separate
+    # input (1 slot/seq) and output (window_size slots/seq) buffers hold
+    # num_buffers * (1 + window_size) slots per sequence.
+    state_slots_per_seq = total_state_slots_per_seq(spec.window_size, spec.num_buffers)
     conv_state_buffer_bytes = (
-        2
-        * spec.tile_b
+        spec.tile_b
         * state_slots_per_seq
         * max(0, spec.kernel_size - 1)
         * spec.conv_state_dim_size
         * spec.carry_scratch_bytes
     )
     recurrent_state_buffer_bytes = (
-        2
-        * spec.tile_b
+        spec.tile_b
         * state_slots_per_seq
         * spec.n_v
         * spec.d_v
@@ -130,8 +202,14 @@ def get_declared_vmem_bytes(spec: VmemTileSpec) -> int:
         * spec.rec_state_bytes
     )
 
-    # 3. Double-buffered output activation buffer.
-    out_bytes = 2 * spec.tile_b * spec.chunk_sz * aligned_out_dim * spec.act_out_bytes
+    # 3. Buffered output activation buffer.
+    out_bytes = (
+        spec.num_buffers
+        * spec.tile_b
+        * spec.chunk_sz
+        * aligned_out_dim
+        * spec.act_out_bytes
+    )
 
     # 4. Working carry scratch. Prefill keeps f32 copies of convolution and
     # recurrent carries for inter-tile chunking; decode mode has no carries.

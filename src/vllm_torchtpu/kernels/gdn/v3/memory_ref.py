@@ -14,7 +14,7 @@
 
 import dataclasses
 import functools
-from typing import Any, cast
+from typing import Any, Self, cast
 
 import jax
 import jax.numpy as jnp
@@ -174,12 +174,12 @@ class BaseBufferedRef(pltpu.BufferedRef):
         spec: pl.BlockSpec,
         dtype_or_type: jax.Array,
         buffer_type: pltpu.BufferType,
-        buffer_count: int,
+        buffer_count: int | tuple[int, int],
         use_lookahead: bool,
         cfg: config.GDNConfig,
         metadata_ref: MetadataRef,
         **fields,
-    ):
+    ) -> Self:
         standard_ref = pltpu.BufferedRef.create(
             spec=spec,
             dtype_or_type=dtype_or_type,
@@ -196,6 +196,50 @@ class BaseBufferedRef(pltpu.BufferedRef):
                 f.name: getattr(standard_ref, f.name)
                 for f in dataclasses.fields(pltpu.BufferedRef)
             },
+        )
+
+    @classmethod
+    def input(
+        cls,
+        spec: object,
+        dtype_or_type: object,
+        buffer_count: int | tuple[int, int] = 2,
+        **kwargs: object,
+    ) -> Self:
+        """Create an input buffered ref of type `cls`."""
+        return cast(
+            "Self",
+            super().input(spec, dtype_or_type, buffer_count=buffer_count, **kwargs),
+        )
+
+    @classmethod
+    def output(
+        cls,
+        spec: object,
+        dtype_or_type: object,
+        buffer_count: int | tuple[int, int] = 2,
+        **kwargs: object,
+    ) -> Self:
+        """Create an output buffered ref of type `cls`."""
+        return cast(
+            "Self",
+            super().output(spec, dtype_or_type, buffer_count=buffer_count, **kwargs),
+        )
+
+    @classmethod
+    def input_output(
+        cls,
+        spec: object,
+        dtype_or_type: object,
+        buffer_count: int | tuple[int, int] = (2, 1),
+        **kwargs: object,
+    ) -> Self:
+        """Create a shared input/output buffered ref of type `cls`."""
+        return cast(
+            "Self",
+            super().input_output(
+                spec, dtype_or_type, buffer_count=buffer_count, **kwargs
+            ),
         )
 
 
@@ -340,9 +384,10 @@ class StateInBufferedRef(_GranuleStateRef):
     [seq_tile_size, 1, *state_shape], read from the checkpoint of the last
     accepted token (`read_offset`) into position 0 of row `idx`.
 
-    Loads have their own double-buffered window, separate from the stores'
-    (`StateOutBufferedRef`), so the load for tile p + 2, issued during step
-    p + 1, cannot overwrite the slot that tile p's store is still reading.
+    At `window_size >= 2`, loads have their own double-buffered window separate
+    from `StateOutBufferedRef`, so tile p + 2's load cannot overwrite the slot
+    that tile p's store is still reading. At `window_size == 1`,
+    `StateBufferedRef` combines both directions with `buffer_count=(2, 2)`.
     """
 
     def copy_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
@@ -495,6 +540,18 @@ class StateOutBufferedRef(_GranuleStateRef):
         pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
 
 
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class StateBufferedRef(StateInBufferedRef, StateOutBufferedRef):
+    """Shared input/output buffered ref for single-checkpoint state.
+
+    Uses `buffer_count=(num_buffers, num_buffers)` (`2 * num_buffers - 1` VMEM
+    slots, 3 for double buffering) at `window_size == 1` so tile p + 2's load
+    never overwrites the slot that tile p's async store is still reading. Async
+    pipelined execution uses `num_buffers >= 2`.
+    """
+
+
 def create_allocs(
     metadata_ref: MetadataRef,
     qkv_ref: jax.Array,
@@ -511,14 +568,17 @@ def create_allocs(
     StateInBufferedRef,
     StateInBufferedRef,
     OutBufferedRef,
-    StateOutBufferedRef,
-    StateOutBufferedRef,
+    StateOutBufferedRef | None,
+    StateOutBufferedRef | None,
 ]:
     """Allocate the pipeline's buffered refs.
 
     Returns `(qkv, b, a, conv_in, recurrent_in, out, conv_out, recurrent_out)`.
-    Each state has separate input and output windows (one initial state per
-    sequence in, one checkpoint per window position out).
+    At `window_size == 1`, `conv_in` and `recurrent_in` are shared
+    `StateBufferedRef` `INPUT_OUTPUT` refs with
+    `buffer_count=(num_buffers, num_buffers)` and `conv_out`/`recurrent_out`
+    are `None`. At `window_size >= 2`, each state uses separate
+    `StateInBufferedRef` and `StateOutBufferedRef` windows.
     """
     del conv_state_ref, recurrent_state_ref
 
@@ -578,44 +638,85 @@ def create_allocs(
         cfg.kq_head_dim // packing,
         cfg.v_head_dim,
     )
-    state_in_partial = functools.partial(
-        StateInBufferedRef.input,
-        buffer_count=pipeline_mode.buffer_count,
-        use_lookahead=pipeline_mode.use_lookahead,
-        cfg=cfg,
-        metadata_ref=metadata_ref,
-    )
-    state_out_partial = functools.partial(
-        StateOutBufferedRef.output,
-        buffer_count=pipeline_mode.buffer_count,
-        use_lookahead=pipeline_mode.use_lookahead,
-        cfg=cfg,
-        metadata_ref=metadata_ref,
-    )
-    conv_in_alloc = state_in_partial(
-        spec=block_spec_partial(block_shape=(cfg.seq_tile_size, 1, *conv_shape)),
-        dtype_or_type=cfg.dtypes.conv_state,
-        offset=cfg.conv_hbm_offset,
-    )
-    recurrent_in_alloc = state_in_partial(
-        spec=block_spec_partial(block_shape=(cfg.seq_tile_size, 1, *recurrent_shape)),
-        dtype_or_type=jnp.uint32,
-        offset=cfg.recurrent_hbm_offset,
-    )
-    conv_out_alloc = state_out_partial(
-        spec=block_spec_partial(
-            block_shape=(cfg.seq_tile_size, cfg.window_size, *conv_shape)
-        ),
-        dtype_or_type=cfg.dtypes.conv_state,
-        offset=cfg.conv_hbm_offset,
-    )
-    recurrent_out_alloc = state_out_partial(
-        spec=block_spec_partial(
-            block_shape=(cfg.seq_tile_size, cfg.window_size, *recurrent_shape)
-        ),
-        dtype_or_type=jnp.uint32,
-        offset=cfg.recurrent_hbm_offset,
-    )
+    conv_in_alloc: StateInBufferedRef
+    recurrent_in_alloc: StateInBufferedRef
+    conv_out_alloc: StateOutBufferedRef | None
+    recurrent_out_alloc: StateOutBufferedRef | None
+    if cfg.window_size == 1:
+        shared_buffer_count = (cfg.num_buffers, cfg.num_buffers)
+        shared_pipeline_mode = pl.Buffered(
+            buffer_count=shared_buffer_count, use_lookahead=False
+        )
+        shared_block_spec_partial = functools.partial(
+            pl.BlockSpec,
+            memory_space=pltpu.VMEM,
+            index_map=lambda i: (i,),
+            pipeline_mode=shared_pipeline_mode,
+        )
+        state_shared_partial = functools.partial(
+            StateBufferedRef.input_output,
+            buffer_count=shared_buffer_count,
+            use_lookahead=shared_pipeline_mode.use_lookahead,
+            cfg=cfg,
+            metadata_ref=metadata_ref,
+        )
+        conv_in_alloc = state_shared_partial(
+            spec=shared_block_spec_partial(
+                block_shape=(cfg.seq_tile_size, 1, *conv_shape)
+            ),
+            dtype_or_type=cfg.dtypes.conv_state,
+            offset=cfg.conv_hbm_offset,
+        )
+        recurrent_in_alloc = state_shared_partial(
+            spec=shared_block_spec_partial(
+                block_shape=(cfg.seq_tile_size, 1, *recurrent_shape)
+            ),
+            dtype_or_type=jnp.uint32,
+            offset=cfg.recurrent_hbm_offset,
+        )
+        conv_out_alloc = None
+        recurrent_out_alloc = None
+    else:
+        state_in_partial = functools.partial(
+            StateInBufferedRef.input,
+            buffer_count=pipeline_mode.buffer_count,
+            use_lookahead=pipeline_mode.use_lookahead,
+            cfg=cfg,
+            metadata_ref=metadata_ref,
+        )
+        state_out_partial = functools.partial(
+            StateOutBufferedRef.output,
+            buffer_count=pipeline_mode.buffer_count,
+            use_lookahead=pipeline_mode.use_lookahead,
+            cfg=cfg,
+            metadata_ref=metadata_ref,
+        )
+        conv_in_alloc = state_in_partial(
+            spec=block_spec_partial(block_shape=(cfg.seq_tile_size, 1, *conv_shape)),
+            dtype_or_type=cfg.dtypes.conv_state,
+            offset=cfg.conv_hbm_offset,
+        )
+        recurrent_in_alloc = state_in_partial(
+            spec=block_spec_partial(
+                block_shape=(cfg.seq_tile_size, 1, *recurrent_shape)
+            ),
+            dtype_or_type=jnp.uint32,
+            offset=cfg.recurrent_hbm_offset,
+        )
+        conv_out_alloc = state_out_partial(
+            spec=block_spec_partial(
+                block_shape=(cfg.seq_tile_size, cfg.window_size, *conv_shape)
+            ),
+            dtype_or_type=cfg.dtypes.conv_state,
+            offset=cfg.conv_hbm_offset,
+        )
+        recurrent_out_alloc = state_out_partial(
+            spec=block_spec_partial(
+                block_shape=(cfg.seq_tile_size, cfg.window_size, *recurrent_shape)
+            ),
+            dtype_or_type=jnp.uint32,
+            offset=cfg.recurrent_hbm_offset,
+        )
 
     return (
         qkv_alloc,
