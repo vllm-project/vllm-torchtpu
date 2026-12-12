@@ -76,6 +76,18 @@ def sum_slots(slots, n):
     return acc
 
 
+def xor_tree_sum(own, arrivals, n):
+    """Float32 sum of ``own`` and ``arrivals[k - 1]`` (core ``me ^ k``'s block) as
+    a balanced tree over k: every node adds the same two sets of cores on every
+    core, so all cores round to the same bits. ``n`` is a power of two."""
+    assert n > 0 and n & (n - 1) == 0, n
+    terms = [own.astype(jnp.float32)]
+    terms += [arrivals[k].astype(jnp.float32) for k in range(n - 1)]
+    while len(terms) > 1:
+        terms = [terms[i] + terms[i + 1] for i in range(0, len(terms), 2)]
+    return terms[0]
+
+
 def call(kernel, x, out_rows, rank, scratch, collective_id, name):
     rank_specs = [pl.BlockSpec(memory_space=pltpu.SMEM)] if rank is not None else []
     args = (() if rank is None else (rank.astype(jnp.int32),)) + (x,)

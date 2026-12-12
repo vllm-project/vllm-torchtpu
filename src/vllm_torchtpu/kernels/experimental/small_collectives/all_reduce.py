@@ -58,6 +58,7 @@ from vllm_torchtpu.kernels.experimental.small_collectives.common import (
     split_rank,
     sum_slots,
     wait_bytes_of,
+    xor_tree_sum,
 )
 
 # One-shot up to this many bytes per core, two-shot above: one-shot transfers
@@ -144,11 +145,8 @@ def _oneshot_xor(x, n, axis, rank, collective_id):
                 axis,
                 dict_ids,
             )
-        acc = x_ref[...].astype(jnp.float32)
         wait_bytes_of(arrivals, recv_sem)
-        for k in range(n - 1):
-            acc = acc + arrivals[k].astype(jnp.float32)
-        o_ref[...] = acc.astype(o_ref.dtype)
+        o_ref[...] = xor_tree_sum(x_ref[...], arrivals, n).astype(o_ref.dtype)
         wait_bytes_of(arrivals, send_sem)
 
     scratch = [
@@ -249,11 +247,9 @@ def _hier_halves(x, n, axis, rank, collective_id):
                 axis,
                 dict_ids,
             )
-        acc = s2_send[...].astype(jnp.float32)
         wait_bytes_of(s2_recv, recv2)
-        for s in range(3):
-            acc = acc + s2_recv[s].astype(jnp.float32)
-        final_half = acc.astype(o_ref.dtype)
+        # Slot s - 1 holds chip (me >> 1) ^ s's partial: the same tree per chip.
+        final_half = xor_tree_sum(s2_send[...], s2_recv, 4).astype(o_ref.dtype)
 
         @pl.when(subcore == 0)
         def _():

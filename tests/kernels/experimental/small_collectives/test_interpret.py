@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Every small-collective form on 8 CPU devices, in TPU interpret mode with the
-race detector.
+race detector, and that every all-reduce form returns the same bits on every
+core.
 
 This file runs itself as a script in a subprocess, because the host device
 count (XLA_FLAGS) must be set before JAX starts. It checks the DMA and
@@ -109,10 +110,17 @@ def _worker():
             )
 
         got, races = interpret(ar_body, per_core)
+        cancelling = oracle.cancelling_blocks((N, 8, HIDDEN), seed=13)
+        same, _ = interpret(ar_body, cancelling)
         result[f"ar:{form}"] = {
             "exact": all(exact(got[c], per_core) for c in range(N)),
             "races": races,
+            "same_bits": oracle.same_bits_on_every_core(same),
         }
+    cancelling = oracle.cancelling_blocks((N, 8, HIDDEN), seed=13)
+    result["inputs_catch_a_per_core_order"] = not oracle.same_bits_on_every_core(
+        oracle.xor_order_sums(cancelling)
+    )
     print("RESULT " + json.dumps(result))
 
 
@@ -146,7 +154,19 @@ def test_reduce_scatter_on_8_devices(on_8_devices, case):
 
 @pytest.mark.parametrize("form", AR_CASES)
 def test_all_reduce_on_8_devices(on_8_devices, form):
-    assert on_8_devices[f"ar:{form}"] == {"exact": True, "races": False}
+    """Exact, race-free, and the same bits on every core for blocks whose sum
+    depends on the order of the additions."""
+    assert on_8_devices[f"ar:{form}"] == {
+        "exact": True,
+        "races": False,
+        "same_bits": True,
+    }
+
+
+def test_the_bit_check_inputs_catch_a_per_core_order(on_8_devices):
+    """Positive control: summed in each core's own ``me ^ k`` order, the
+    order-sensitive blocks give some core other bits."""
+    assert on_8_devices["inputs_catch_a_per_core_order"] is True
 
 
 if __name__ == "__main__":
