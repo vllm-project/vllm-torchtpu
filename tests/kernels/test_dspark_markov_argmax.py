@@ -81,11 +81,12 @@ def _run(lg, w1, w2, p0, vs, perm=tuple(range(N)), lanes=False):
     w2r = jnp.asarray(w2, jnp.bfloat16).reshape(N, vs, RD)[perm]
     lg = lg[perm]
     # Pad rows hold large values: only the kernel's column mask may hide them.
-    w2p = jnp.pad(w2r, ((0, 0), (0, vp - vs), (0, 0)), constant_values=8.0)
+    w2t = jnp.pad(w2r, ((0, 0), (0, vp - vs), (0, 0)), constant_values=8.0)
+    w2t = w2t.transpose(0, 2, 1)
 
-    def body(lg, p0, w1, w2p, rank, start):
+    def body(lg, p0, w1, w2t, rank, start):
         return mk.markov_argmax(
-            lg[0], p0[0], w1, w2p[0], rank[0], start[0], N, vs,
+            lg[0], p0[0], w1, w2t[0], rank[0], start[0], N, vs,
             interpret=pltpu.InterpretParams(), lanes=lanes,
         )[None]
 
@@ -107,7 +108,7 @@ def _run(lg, w1, w2, p0, vs, perm=tuple(range(N)), lanes=False):
         put(jnp.asarray(lg, jnp.bfloat16), P("x")),
         put(jnp.tile(jnp.asarray(p0, jnp.int32)[None], (N, 1)), P("x")),
         put(jnp.asarray(w1, jnp.bfloat16), P()),
-        put(w2p, P("x")),
+        put(w2t, P("x")),
         put(jnp.arange(N, dtype=jnp.int32).reshape(N, 1), P("x")),
         put(jnp.asarray(perm * vs, jnp.int32).reshape(N, 1), P("x")),
     )
@@ -183,9 +184,9 @@ def test_markov_argmax_slots_from_lm_head():
 
     interp = pltpu.InterpretParams()
     head_bf16 = jnp.asarray(head, jnp.bfloat16).reshape(N, vs, hidden)
-    w2p = jnp.pad(
+    w2t = jnp.pad(
         jnp.asarray(w2, jnp.bfloat16).reshape(N, vs, RD), ((0, 0), (0, vp - vs), (0, 0))
-    )
+    ).transpose(0, 2, 1)
     got = []
     for r in range(N):
         slots = lm_head_stream.lm_head_logits_slots(
@@ -199,9 +200,9 @@ def test_markov_argmax_slots_from_lm_head():
     devs = jax.devices()
     mesh = Mesh(np.array(devs[:N]), ("x",))
 
-    def body(slots, p0, w1, w2p, rank, start):
+    def body(slots, p0, w1, w2t, rank, start):
         return mk.markov_argmax_slots(
-            slots[0], p0[0], w1, w2p[0], rank[0], start[0], N, vs,
+            slots[0], p0[0], w1, w2t[0], rank[0], start[0], N, vs,
             interpret=interp, lanes=True,
         )[None]
 
@@ -220,7 +221,7 @@ def test_markov_argmax_slots_from_lm_head():
         put(jnp.stack(got), P("x")),
         put(jnp.tile(jnp.asarray(p0, jnp.int32)[None], (N, 1)), P("x")),
         put(jnp.asarray(w1, jnp.bfloat16), P()),
-        put(w2p, P("x")),
+        put(w2t, P("x")),
         put(jnp.arange(N, dtype=jnp.int32).reshape(N, 1), P("x")),
         put(jnp.asarray(np.arange(N) * vs, jnp.int32).reshape(N, 1), P("x")),
     )

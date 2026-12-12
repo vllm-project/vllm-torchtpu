@@ -52,7 +52,7 @@ class FusedMarkov:
     rank: torch.Tensor  # [1, 1] int32 mesh index
     start: torch.Tensor  # [1, 1] int32 first global id of this rank's shard
     w1: torch.Tensor  # [vocab, r]
-    w2p: torch.Tensor  # [padded_vocab(vs), r] bf16
+    w2t: torch.Tensor  # [r, padded_vocab(vs)] bf16
     vs: int
     k: int
     # The LM head fused in front of the chain (lanes only), or None, and the
@@ -79,7 +79,7 @@ class FusedMarkov:
             head_weight,
             prev0.to(torch.int32),
             self.w1,
-            self.w2p,
+            self.w2t,
             self.rank,
             self.start,
         )
@@ -92,7 +92,7 @@ class FusedMarkov:
             logits.contiguous(),
             prev0.to(torch.int32),
             self.w1,
-            self.w2p,
+            self.w2t,
             self.rank,
             self.start,
         )
@@ -104,9 +104,9 @@ def _make_op(mesh, vs: int, lanes: bool = False):
     n = int(mesh.size)
     specs = (P(axis),) * 6
 
-    def body(logits, prev0, w1, w2p, rank, start):
+    def body(logits, prev0, w1, w2t, rank, start):
         return kernel.markov_argmax(
-            logits, prev0, w1, w2p, rank, start, n, vs, lanes=lanes
+            logits, prev0, w1, w2t, rank, start, n, vs, lanes=lanes
         )
 
     sharded = jax.shard_map(
@@ -118,11 +118,11 @@ def _make_op(mesh, vs: int, lanes: bool = False):
         logits: jax.Array,
         prev0: jax.Array,
         w1: jax.Array,
-        w2p: jax.Array,
+        w2t: jax.Array,
         rank: jax.Array,
         start: jax.Array,
     ) -> jax.Array:
-        args = (logits, prev0, w1, w2p, rank, start)
+        args = (logits, prev0, w1, w2t, rank, start)
         return sharded(
             *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
         )
@@ -136,7 +136,7 @@ def _make_op(mesh, vs: int, lanes: bool = False):
         output_partition_specs=P(axis),
     )
     op.register_fake(
-        lambda logits, prev0, w1, w2p, rank, start: logits.new_empty(
+        lambda logits, prev0, w1, w2t, rank, start: logits.new_empty(
             logits.shape[:2], dtype=torch.int32
         )
     )
@@ -152,16 +152,16 @@ def _make_head_op(mesh, vs: int, k: int, vmem_budget: int):
     n = int(mesh.size)
     specs = (P(axis),) * 7
 
-    def body(hidden, head_w, prev0, w1, w2p, rank, start):
+    def body(hidden, head_w, prev0, w1, w2t, rank, start):
         rows = prev0.shape[0]
         rp = kernel.padded_rows(rows)
         bv = lm_head_stream.block_v(*hidden.shape, vmem_budget, k * rp)
         assert bv is not None, "callers check FusedMarkov.head_block"
         logits = lm_head_stream.lm_head_logits_slots(
-            hidden, head_w, k, rp, w2p.shape[0], bv
+            hidden, head_w, k, rp, w2t.shape[1], bv
         )
         return kernel.markov_argmax_slots(
-            logits, prev0, w1, w2p, rank, start, n, vs, lanes=True
+            logits, prev0, w1, w2t, rank, start, n, vs, lanes=True
         )
 
     sharded = jax.shard_map(
@@ -174,11 +174,11 @@ def _make_head_op(mesh, vs: int, k: int, vmem_budget: int):
         head_w: jax.Array,
         prev0: jax.Array,
         w1: jax.Array,
-        w2p: jax.Array,
+        w2t: jax.Array,
         rank: jax.Array,
         start: jax.Array,
     ) -> jax.Array:
-        args = (hidden, head_w, prev0, w1, w2p, rank, start)
+        args = (hidden, head_w, prev0, w1, w2t, rank, start)
         return sharded(
             *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
         )
@@ -192,7 +192,7 @@ def _make_head_op(mesh, vs: int, k: int, vmem_budget: int):
         output_partition_specs=P(axis),
     )
     op.register_fake(
-        lambda hidden, head_w, prev0, w1, w2p, rank, start: prev0.new_empty(
+        lambda hidden, head_w, prev0, w1, w2t, rank, start: prev0.new_empty(
             (prev0.shape[0], k), dtype=torch.int32
         )
     )
@@ -239,7 +239,7 @@ def _head_selftest(test: FusedMarkov, logits: np.ndarray, prev0, expected) -> bo
     x[np.arange(m), np.arange(m)] = 1.0
     head = np.zeros((vs, hidden), np.float32)
     head[:, :m] = logits.reshape(m, vs).T  # request-major rows, as served
-    device = test.w2p.device
+    device = test.w2t.device
     got = test.draft_from_hidden(
         torch.from_numpy(x).to(torch.bfloat16).to(device),
         torch.from_numpy(head).to(torch.bfloat16).to(device),
@@ -304,7 +304,7 @@ def arm(
     vocab, rank_dim = w1.shape
     vp = kernel.padded_vocab(vs)
     # Lane-accumulated scoring (same ids); pad columns stay -inf because the
-    # w2p pad rows below are zeros.
+    # w2t pad columns below are zeros.
     lanes = bool(envs.TPU_DSPARK_MARKOV_KERNEL_LANES)
     op = _make_op(mesh, vs, lanes)
     rank_t = torch.tensor([[mesh_index]], dtype=torch.int32, device=device)
@@ -315,8 +315,8 @@ def arm(
     lg, tw1, tw2, p0, expected = selftest_inputs(n, vs, vocab, rank_dim, k)
     w1_dtype = torch.float32 if W1_F32 else torch.bfloat16
     t_start = torch.tensor([[tp_rank * vs]], dtype=torch.int32, device=device)
-    t_w2 = torch.zeros((vp, rank_dim), dtype=torch.bfloat16)
-    t_w2[:vs] = torch.from_numpy(tw2[tp_rank * vs : (tp_rank + 1) * vs])
+    t_w2 = torch.zeros((rank_dim, vp), dtype=torch.bfloat16)
+    t_w2[:, :vs] = torch.from_numpy(tw2[tp_rank * vs : (tp_rank + 1) * vs]).T
     test = FusedMarkov(
         op,
         rank_t,
@@ -357,14 +357,14 @@ def arm(
         )
         head_op = None
 
-    w2p = torch.zeros((vp, rank_dim), dtype=torch.bfloat16, device=device)
-    w2p[: min(vs, w2_shard.shape[0])] = w2_shard[:vs].to(torch.bfloat16)
+    w2t = torch.zeros((rank_dim, vp), dtype=torch.bfloat16, device=device)
+    w2t[:, : min(vs, w2_shard.shape[0])] = w2_shard[:vs].to(torch.bfloat16).T
     fused = FusedMarkov(
         op,
         rank_t,
         torch.tensor([[vocab_start]], dtype=torch.int32, device=device),
         w1.detach().to(w1_dtype).contiguous(),
-        w2p,
+        w2t,
         vs,
         k,
         head_op,

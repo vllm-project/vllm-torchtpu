@@ -25,7 +25,7 @@ and the pairs go to the peers by remote DMA (one barrier for the whole call,
 not one per step). Per step and rank:
 
   e      = markov_w1[prev]                 (one DMA per row, from HBM)
-  bias   = bf16(e @ w2_shard.T)            (f32 accumulation, rounded once)
+  bias   = bf16(e @ w2t_shard)             (f32 accumulation, rounded once)
   scores = bf16(logits[i] + bias)          (pad columns masked to -inf)
   pair   = (max score, first global id of the max)
   prev   = id of the largest max over the ranks (the lowest id on ties)
@@ -105,8 +105,7 @@ def _call(
     # `ablate` (timing attribution only; wrong ids): "gather" skips the
     # embedding DMAs, "dot" the bias matmul, "score" the whole tile loop,
     # "exchange" the remote DMAs, "w2load" the Markov row load, "barrier"
-    # the entry barrier (only with "exchange"). "T" (same ids) streams the
-    # Markov rows through the MXU against stationary embeddings.
+    # the entry barrier (only with "exchange").
     # Only the `rows` real rows gather embeddings and hand ids to the scalar
     # core; pad rows up to rp keep zero embeddings and are never read.
     nt = vp // TILE_COLS
@@ -121,7 +120,8 @@ def _call(
         prev0_ref,  # SMEM [rp]
         logits_hbm,  # ANY [k, rp, vp] bf16
         w1_hbm,  # ANY [vocab, rank_dim] bf16
-        w2_hbm,  # ANY [vp, rank_dim] bf16
+        w2_hbm,  # ANY [rank_dim, vp] bf16 (transposed: the bias matmul's
+        # weight operand needs no relayout)
         out_ref,  # SMEM [k, rp] int32
         w2_v,
         lg_v,
@@ -143,8 +143,8 @@ def _call(
         def w2_copy(t):
             c0 = pl.multiple_of(t * TILE_COLS, TILE_COLS)
             return pltpu.make_async_copy(
-                w2_hbm.at[pl.ds(c0, TILE_COLS)],
-                w2_v.at[pl.ds(c0, TILE_COLS)],
+                w2_hbm.at[:, pl.ds(c0, TILE_COLS)],
+                w2_v.at[:, pl.ds(c0, TILE_COLS)],
                 load_sem.at[t],
             )
 
@@ -203,9 +203,6 @@ def _call(
                 )
                 e = jnp.where(erow == r, row, e)
             e = e.astype(BF16)
-            if "T" in ablate:
-                # Markov rows as the streamed operand, embeddings stationary.
-                e = jnp.concatenate([e, jnp.zeros((_LANES - rp, rank_dim), BF16)], 0)
 
             def tile_lanes(t, carry, par=par, e=e, first=(i == 0)):
                 # acc_m [rp, 128]: each lane's running max; acc_q: the
@@ -214,13 +211,11 @@ def _call(
                 if first and "w2load" not in ablate:
                     w2_copy(t).wait()
                 c0 = pl.multiple_of(t * TILE_COLS, TILE_COLS)
-                w = w2_v[pl.ds(c0, TILE_COLS), :]
+                w = w2_v[:, pl.ds(c0, TILE_COLS)]
                 if "dot" in ablate:
                     bias = jnp.zeros((rp, TILE_COLS), BF16) + w[0:1, 0:1]
                 else:
-                    bias = lax.dot_general(
-                        e, w, (((1,), (1,)), ((), ())), preferred_element_type=F32
-                    ).astype(BF16)
+                    bias = jnp.dot(e, w, preferred_element_type=F32).astype(BF16)
                 q0 = jnp.zeros((rp, _LANES), jnp.int32) + t * chunks
                 for c in range(chunks):
                     lg = lg_v[par, :, pl.ds(c0 + c * _LANES, _LANES)]
@@ -236,18 +231,11 @@ def _call(
                 if first and "w2load" not in ablate:
                     w2_copy(t).wait()
                 c0 = pl.multiple_of(t * TILE_COLS, TILE_COLS)
-                w = w2_v[pl.ds(c0, TILE_COLS), :]
+                w = w2_v[:, pl.ds(c0, TILE_COLS)]
                 if "dot" in ablate:
                     bias = jnp.zeros((rp, TILE_COLS), BF16) + w[0:1, 0:1]
-                elif "T" in ablate:
-                    bias_t = lax.dot_general(
-                        w, e, (((1,), (1,)), ((), ())), preferred_element_type=F32
-                    )
-                    bias = bias_t.T[:rp].astype(BF16)
                 else:
-                    bias = lax.dot_general(
-                        e, w, (((1,), (1,)), ((), ())), preferred_element_type=F32
-                    ).astype(BF16)
+                    bias = jnp.dot(e, w, preferred_element_type=F32).astype(BF16)
                 lg = lg_v[par, :, pl.ds(c0, TILE_COLS)]
                 s = (lg.astype(F32) + bias.astype(F32)).astype(BF16).astype(F32)
                 # Column ids in f32 (exact below 2**24): the first max by min.
@@ -342,7 +330,7 @@ def _call(
             in_specs=[hbm, hbm, hbm],
             out_specs=pl.BlockSpec(memory_space=pltpu.SMEM),
             scratch_shapes=[
-                pltpu.VMEM((vp, rank_dim), BF16),
+                pltpu.VMEM((rank_dim, vp), BF16),
                 pltpu.VMEM((2, rp, vp), BF16),
                 pltpu.VMEM((rp, blk, rank_dim), w1_dtype),
                 pltpu.VMEM((2, rp, _LANES), F32),
@@ -369,7 +357,7 @@ def markov_argmax(
     logits: jax.Array,
     prev0: jax.Array,
     w1: jax.Array,
-    w2p: jax.Array,
+    w2t: jax.Array,
     rank: jax.Array,
     start: jax.Array,
     n: int,
@@ -385,14 +373,14 @@ def markov_argmax(
       prev0  [rows] int          each row's first ``prev`` (the anchor id)
       w1     [vocab, r] bf16/f32 markov_w1 (replicated); vocab a multiple of
                                  the row tile (16 for bf16)
-      w2p    [vp, r] bf16        this rank's markov_w2 rows, zero-padded to
-                                 ``padded_vocab(vs)``
+      w2t    [r, vp] bf16        this rank's markov_w2 rows, zero-padded to
+                                 ``padded_vocab(vs)`` rows and transposed
       rank   [1] int32           this rank's mesh index
       start  [1] int32           global id of this rank's first vocab column
     """
     rows, k, width = logits.shape
     assert width == vs, (width, vs)
-    vp = w2p.shape[0]
+    vp = w2t.shape[1]
     assert vp == padded_vocab(vs), (vp, vs)
     rp = padded_rows(rows)
     lg = jnp.transpose(logits, (1, 0, 2))
@@ -403,7 +391,7 @@ def markov_argmax(
     else:
         lg = jnp.pad(lg, ((0, 0), (0, rp - rows), (0, vp - vs)))
     return markov_argmax_slots(
-        lg, prev0, w1, w2p, rank, start, n, vs, interpret, ablate, lanes
+        lg, prev0, w1, w2t, rank, start, n, vs, interpret, ablate, lanes
     )
 
 
@@ -411,7 +399,7 @@ def markov_argmax_slots(
     logits: jax.Array,
     prev0: jax.Array,
     w1: jax.Array,
-    w2p: jax.Array,
+    w2t: jax.Array,
     rank: jax.Array,
     start: jax.Array,
     n: int,
@@ -427,8 +415,8 @@ def markov_argmax_slots(
     rows = prev0.shape[0]
     assert rows <= MAX_ROWS, (rows, MAX_ROWS)
     assert rp == padded_rows(rows), (rp, rows)
-    assert vp == w2p.shape[0] == padded_vocab(vs), (vp, w2p.shape, vs)
-    rank_dim = w2p.shape[1]
+    assert vp == w2t.shape[1] == padded_vocab(vs), (vp, w2t.shape, vs)
+    rank_dim = w2t.shape[0]
     vocab = w1.shape[0]
     p0 = jnp.pad(prev0.astype(jnp.int32), (0, rp - rows))
     out = _call(
@@ -438,11 +426,12 @@ def markov_argmax_slots(
         rank.reshape(1).astype(jnp.int32),
         start.reshape(1).astype(jnp.int32),
         p0,
-        logits,
+        # The kernel DMAs its own logits slots and w2 tiles (ANY operands),
+        # but XLA places an operand by its aval: unpinned, it copied the
+        # whole operand into VMEM right before the call (w2t 12.85 MB, the
+        # draft logits 11.2 MB at MiniMax-M3's TP 8, both exposed).
+        pltpu.with_memory_space_constraint(logits, pltpu.HBM),
         w1,
-        # The kernel DMAs its own w2 tiles (an ANY operand), but XLA places an
-        # operand by its aval: unpinned, it copied all of w2p (12.85 MB at
-        # MiniMax-M3's TP 8) into VMEM right before the call.
-        pltpu.with_memory_space_constraint(w2p, pltpu.HBM),
+        pltpu.with_memory_space_constraint(w2t, pltpu.HBM),
     )
     return jnp.transpose(out)[:rows]
