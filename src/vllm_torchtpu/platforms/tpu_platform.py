@@ -1540,11 +1540,13 @@ class TpuPlatform(Platform):
             # forked. This must be checked before the "not multihost_backend"
             # single-host branch below: an unset TPU_MULTIHOST_BACKEND still
             # means "mp" whenever --nnodes > 1 was actually passed.
+            from vllm_torchtpu.distributed.pp_slices import pipeline_slices
             from vllm_torchtpu.distributed.tpu_mp_multihost import (
                 prepare_mp_multihost_env,
             )
 
-            prepare_mp_multihost_env(parallel_config)
+            # validate_pipeline_parallel_config resolved the slices above.
+            prepare_mp_multihost_env(parallel_config, pipeline_slices(vllm_config))
             logger.info(
                 "Force using TpuMultiprocExecutor for TPU multi-host "
                 "(nnodes=%d, node_rank=%d).",

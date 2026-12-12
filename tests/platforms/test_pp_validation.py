@@ -31,14 +31,19 @@ def _config(
     dp=1,
     ep=False,
     index_topk=None,
+    nnodes=1,
+    slices=None,
 ):
     return SimpleNamespace(
+        additional_config={} if slices is None else {"pp_slices": slices},
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=pp,
             tensor_parallel_size=tp,
             prefill_context_parallel_size=pcp,
             data_parallel_size=dp,
             enable_expert_parallel=ep,
+            nnodes=nnodes,
+            world_size=pp * tp * pcp,
         ),
         scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
         speculative_config=speculative,
@@ -310,3 +315,59 @@ def test_a_removed_pipeline_env_var_that_is_still_set_fails(monkeypatch, name, r
         validate_pipeline_parallel_config(_config(pp=2))
     # Without a pipeline it changes nothing.
     validate_pipeline_parallel_config(_config(pp=1))
+
+
+@pytest.fixture
+def mp_backend(monkeypatch):
+    monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+
+
+def test_accepts_a_pipeline_over_slices(mp_backend):
+    config = _config(pp=4, nnodes=2, slices=2)
+    validate_pipeline_parallel_config(config)
+    # resolved into the stages of each slice
+    assert config.additional_config == {"pp_slices": [2, 2]}
+
+
+@pytest.mark.parametrize(
+    ("pp", "nnodes", "message"),
+    [
+        (3, 2, r"must divide --pipeline-parallel-size \(3\)"),
+        (4, 3, r"must divide --nnodes \(3\)"),
+    ],
+)
+def test_slices_must_split_the_stages_and_hosts_evenly(mp_backend, pp, nnodes, message):
+    with pytest.raises(ValueError, match=message):
+        validate_pipeline_parallel_config(_config(pp=pp, nnodes=nnodes, slices=2))
+
+
+def test_slices_without_a_pipeline_are_refused(mp_backend):
+    with pytest.raises(ValueError, match=r"must divide --pipeline-parallel-size \(1\)"):
+        validate_pipeline_parallel_config(_config(pp=1, nnodes=2, slices=2))
+
+
+@pytest.mark.parametrize("nnodes", [1, 2])
+def test_a_pipeline_over_slices_rejects_data_parallelism(mp_backend, nnodes):
+    # Refused before the slices are fitted to --nnodes, which a multi-host
+    # data-parallel launch does not pass.
+    with pytest.raises(
+        NotImplementedError, match="data parallelism yet. Use --data-parallel-size 1"
+    ):
+        validate_pipeline_parallel_config(_config(pp=4, nnodes=nnodes, dp=2, slices=2))
+
+
+@pytest.mark.parametrize("nnodes", [1, 2])
+def test_a_pipeline_over_slices_rejects_the_ray_backend(monkeypatch, nnodes):
+    # A Ray launch passes no --nnodes.
+    monkeypatch.setenv("TPU_MULTIHOST_BACKEND", "ray")
+    with pytest.raises(NotImplementedError, match="mp backend only"):
+        validate_pipeline_parallel_config(_config(pp=4, nnodes=nnodes, slices=2))
+
+
+def test_a_pipeline_over_slices_rejects_a_kv_connector(mp_backend):
+    with pytest.raises(NotImplementedError, match="KV transfer connectors yet"):
+        validate_pipeline_parallel_config(
+            _config(pp=4, nnodes=2, slices=2, kv_transfer=RAIDEN)
+        )
+    # The same connector on a pipeline in one slice stays admitted.
+    validate_pipeline_parallel_config(_config(pp=4, nnodes=2, kv_transfer=RAIDEN))

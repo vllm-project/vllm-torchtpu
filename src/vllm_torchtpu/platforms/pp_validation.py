@@ -99,15 +99,55 @@ _REMOVED_PIPELINE_ENVS = {
 }
 
 
+def _refuse_what_slices_do_not_run(vllm_config: Any) -> None:
+    """Refuses a pipeline over several slices on what it does not run yet;
+    checked before the slices are fitted to the stages and hosts, so the
+    first error names what to change first."""
+    from vllm_torchtpu import envs
+
+    parallel_config = vllm_config.parallel_config
+    # Each slice is a torch.distributed world of its own, brought up by the
+    # mp backend's --nnodes launch.
+    if parallel_config.data_parallel_size > 1:
+        raise NotImplementedError(
+            "A pipeline over several TPU slices (pp_slices) does not support "
+            "data parallelism yet. Use --data-parallel-size 1."
+        )
+    if envs.TPU_MULTIHOST_BACKEND == "ray":
+        raise NotImplementedError(
+            "A pipeline over several TPU slices (pp_slices) runs on the mp "
+            "backend only. Unset TPU_MULTIHOST_BACKEND and launch every host "
+            "with --nnodes and --node-rank."
+        )
+    if vllm_config.kv_transfer_config is not None:
+        # Every worker of an engine starts a KV connector with a broadcast
+        # over its pipeline group, which a sliced pipeline does not have.
+        raise NotImplementedError(
+            "A pipeline over several TPU slices (pp_slices) does not support "
+            "KV transfer connectors yet. Drop --kv-transfer-config."
+        )
+
+
 def validate_pipeline_parallel_config(vllm_config: Any) -> None:
     """Reject configurations the TPU pipeline-parallel path does not serve.
 
     Raises NotImplementedError naming the unsupported feature, and
-    ValueError for a removed pipeline env var that is still set or a
+    ValueError for a removed pipeline env var that is still set, a
     buffered hand-off depth below one or deeper than a device's receive
-    flags allow.
+    flags allow, or slices (``additional_config["pp_slices"]``) that do not
+    split the stages and hosts into whole slices, which also refuses slices
+    on an engine without a pipeline. Resolves the slices
+    (``pp_slices.resolve_pipeline_slices``).
     """
+    from vllm_torchtpu.distributed.pp_slices import (
+        resolve_pipeline_slices,
+        slices_requested,
+    )
+
     parallel_config = vllm_config.parallel_config
+    if slices_requested(vllm_config):
+        _refuse_what_slices_do_not_run(vllm_config)
+    resolve_pipeline_slices(vllm_config)
     if parallel_config.pipeline_parallel_size <= 1:
         return
     for name, remedy in _REMOVED_PIPELINE_ENVS.items():
