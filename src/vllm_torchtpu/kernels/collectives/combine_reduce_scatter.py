@@ -56,6 +56,8 @@ _N = 8
 _MESH = pl.DeviceIdType.MESH
 _TILE_ROWS = tc.TILE_ROWS
 _CHUNK_ROWS = 256
+# weights_of builds the one-hot in bf16, exact for row offsets up to 256.
+assert _CHUNK_ROWS <= 256
 _TILES_PER_CHUNK = _CHUNK_ROWS // _TILE_ROWS
 _N_CHUNK = 256  # output columns per MXU product / store
 _FUSED_MAX_CHUNKS = 2
@@ -661,14 +663,23 @@ def _fused_call(
             per_group = route_rows[0].shape[0]
 
             def weights_of(c):
+                # bf16 weights build the one-hot in bf16, half the vregs of
+                # f32: row offsets in [0, 256) are exact in bf16, the others
+                # round to values outside it, and the weights are bf16 values.
+                bf = p_dtype == BF16
                 parts = []
                 for gg in range(groups):
-                    p = jnp.zeros((per_group, _CHUNK_ROWS), F32)
+                    p = jnp.zeros((per_group, _CHUNK_ROWS), p_dtype)
                     for j in range(topk):
                         local = route_rows[j][:, gg : gg + 1] - c * _CHUNK_ROWS
-                        p = jnp.where(local == lane, route_w[j][:, gg : gg + 1], p)
+                        wj = route_w[j][:, gg : gg + 1].astype(p_dtype)
+                        if bf:
+                            hit = local.astype(BF16) == lane.astype(BF16)
+                        else:
+                            hit = local == lane
+                        p = jnp.where(hit, wj, p)
                     parts.append(p)
-                return jnp.concatenate(parts, axis=0).astype(p_dtype)
+                return jnp.concatenate(parts, axis=0)
 
             def rows_of(c, cols=slice(None), masked=False):
                 start = pl.multiple_of(c * _CHUNK_ROWS, _CHUNK_ROWS)
