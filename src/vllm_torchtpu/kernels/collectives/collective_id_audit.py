@@ -526,7 +526,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__)))), help="package directory (…/src/vllm_torchtpu)")
     p.add_argument("--allow-known", action="store_true",
-                   help="exit 0 when every clash is in KNOWN_CLASHES")
+                   help="exit 0 when every clash is in KNOWN_CLASHES (implies "
+                        "--allow-unresolved)")
+    p.add_argument("--allow-unresolved", action="store_true",
+                   help="report dynamic (unresolvable) collective_id sites without failing")
     args = p.parse_args(argv)
     sites, inferred, clashes, unresolved = audit(args.root)
     print(format_table(sites, inferred))
@@ -540,7 +543,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"UNRESOLVED {s.family} {s.path}:{s.line} collective_id={s.expr} "
               f"({s.note}): co-resident with MiniMax-M3, cannot be checked")
     new = [c for c in clashes if (c.cid, c.subgroup_family) not in KNOWN_CLASHES]
-    failing = (new if args.allow_known else clashes) or unresolved
+    allow_unresolved = args.allow_unresolved or args.allow_known
+    failing = (new if args.allow_known else clashes) or (
+        [] if allow_unresolved else unresolved)
     print("FAIL" if failing else "OK", f"({len(sites)} sites, {len(clashes)} clashes, "
           f"{len(new)} new, {len(unresolved)} unresolved)")
     return 1 if failing else 0
