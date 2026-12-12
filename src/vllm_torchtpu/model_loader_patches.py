@@ -1433,6 +1433,83 @@ class ExpertParamStager:
         return len(self._staged)
 
 
+class _IndexedExpertMapping(list):
+    """Expert mapping list carrying its prebuilt ``_index_expert_mapping`` dict."""
+
+    __slots__ = ("expert_index",)
+    expert_index: dict[typing.Any, typing.Any]
+
+
+def patch_expert_mapping_cache() -> None:
+    """Build each expert layer's checkpoint mapping once, not once per call.
+
+    ``RoutedExperts.load_weights`` rebuilds ``get_expert_mapping`` (three
+    entries per expert plus the fused-checkpoint entries) and indexes it by
+    expert on every call. Models that hand it one checkpoint tensor per call
+    pay that rebuild per expert tensor, including for other ranks' experts.
+    The mapping is a function of the call's arguments and of the layer's
+    checkpoint names and expert counts, which make up the cache key. The first
+    cache hit of each key is compared with a fresh build.
+
+    TODO: Remove once upstream ``vllm.model_executor.layers.fused_moe.routed_experts``
+    caches the per-layer expert mapping and index across ``load_weights`` calls.
+    """
+    from vllm.model_executor.layers.fused_moe import routed_experts
+
+    cls = routed_experts.RoutedExperts
+    if getattr(cls, "_tpu_expert_mapping_cache_patch", False):
+        return
+    orig_get_expert_mapping = cls.get_expert_mapping
+    orig_index = routed_experts._index_expert_mapping
+
+    @functools.wraps(orig_get_expert_mapping)
+    def get_expert_mapping(self, *args, **kwargs):
+        moe_config = self.moe_config
+        key = (
+            args,
+            tuple(sorted(kwargs.items())),
+            self.ckpt_gate_proj_name,
+            self.ckpt_down_proj_name,
+            self.ckpt_up_proj_name,
+            self.lora_base_layer_prefix,
+            moe_config.num_experts,
+            moe_config.num_logical_experts,
+            moe_config.is_act_and_mul,
+            self.expert_map_manager.num_fused_shared_experts,
+        )
+        cache = self.__dict__.setdefault("_tpu_expert_mapping_cache", {})
+        entry = cache.get(key)
+        if entry is None:
+            indexed = _IndexedExpertMapping(
+                orig_get_expert_mapping(self, *args, **kwargs)
+            )
+            indexed.expert_index = orig_index(indexed)
+            cache[key] = [indexed, False]
+            return indexed
+        mapping, checked = entry
+        if not checked:
+            if orig_get_expert_mapping(self, *args, **kwargs) != mapping:
+                raise RuntimeError(
+                    f"Expert mapping of {self.layer_name} changed between calls "
+                    "with the same layer configuration"
+                )
+            entry[1] = True
+        return mapping
+
+    def _index_expert_mapping(mapping):
+        if isinstance(mapping, _IndexedExpertMapping):
+            return mapping.expert_index
+        return orig_index(mapping)
+
+    cls.get_expert_mapping = get_expert_mapping
+    routed_experts._index_expert_mapping = _index_expert_mapping
+    cls._tpu_expert_mapping_cache_patch = True
+    logger.info(
+        "Applied TPU patch: RoutedExperts builds its checkpoint expert mapping "
+        "once per layer."
+    )
+
+
 def patch_moe_expert_write_staging() -> None:
     """Load expert parameters through host stand-ins written to the device
     once each.
