@@ -323,12 +323,11 @@ def _gather_attend(
     return output, words, scales, counts
 
 
-def _drive_source_tiles(
-    num_tiles, prepare, score, select, write, output, final, resolve, attention
-):
-    """`pipeline_score_topk_bounded` that also gathers and attends each
-    tile's records, which ``resolve(row, selection)`` makes, through the
-    `ChunkedAttention` ``attention``.
+def _drive_source_tiles(tiles, score, select, write, output, final, resolve, attention):
+    """`pipeline_score_topk_bounded` over ``tiles``, (start, rows) score
+    tiles, that also gathers and attends each tile's records, which
+    ``resolve(row, selection)`` makes, through the `ChunkedAttention`
+    ``attention``.
 
     Tile t's records are resolved before tile t + 2 is scored and gathered
     once top-k t + 1 is issued, beside that score. The tiles before the last
@@ -338,21 +337,24 @@ def _drive_source_tiles(
     """
     # One group per top-k: each but the last pairs with the next tile's
     # score, the last with the earlier tiles' attention.
+    num_tiles = len(tiles)
     group_base = indexer_config.reserve_scheduling_group_ids(num_tiles)
     early = max(num_tiles - 2, 0)
-    rows = output.shape[0] // num_tiles
+    early_rows = tiles[early][0]
     buffer = (
-        jax.lax.empty((early * rows, 512, 128), jnp.int32),
-        jax.lax.empty((early * rows, 512), jnp.float32),
+        jax.lax.empty((early_rows, 512, 128), jnp.int32),
+        jax.lax.empty((early_rows, 512), jnp.float32),
     )
     early_counts = []
-    current = score(prepare(jnp.int32(0)), None)
+    current = score(jnp.int32(0), tiles[0][1], None)
     previous = None
     for tile in range(num_tiles):
         resolved = None
-        prepared = prepare(jnp.int32(tile + 1)) if tile + 1 < num_tiles else None
+        following = None
+        prepared = jnp.int32(tiles[tile + 1][0]) if tile + 1 < num_tiles else None
         if previous is not None:
-            output = write(jnp.int32(tile - 1), previous, output)
+            start, rows = tiles[tile - 1]
+            output = write(start, previous, output)
             # Gate current scores and the next preparation on the previous
             # selection, so unrolling does not extend every score buffer's
             # lifetime. Only the next score waits for the previous records, so
@@ -361,27 +363,47 @@ def _drive_source_tiles(
             previous, current, prepared = jax.lax.optimization_barrier(
                 (previous, current, prepared)
             )
-            resolved = resolve(rows * (tile - 1), final(tile - 1, previous))
+            resolved = resolve(start, final(start, rows, previous))
             prepared, resolved = jax.lax.optimization_barrier((prepared, resolved))
         group = group_base + tile
-        following = None if prepared is None else score(prepared, group)
-        selected = select(jnp.int32(tile), current, group)
+        if prepared is not None:
+            following = score(prepared, tiles[tile + 1][1], group)
+        selected = select(*tiles[tile], current, group)
         if resolved is not None and tile - 1 < early:
             records, counts = resolved
-            buffer = attention.gather(records, into=buffer, row=rows * (tile - 1))
+            buffer = attention.gather(records, into=buffer, row=tiles[tile - 1][0])
             early_counts.append(counts)
         elif resolved is not None:
             # Gathered ahead of the last top-k, these would delay it.
             selected, resolved = jax.lax.optimization_barrier((selected, resolved))
             _feed(attention, *resolved)
         if tile == num_tiles - 2 and early:
-            records = jax.lax.empty((early * rows, 512), jnp.int32)
+            records = jax.lax.empty((early_rows, 512), jnp.int32)
             attention.prefetch(records, jnp.concatenate(early_counts), buffer)
             attention.attend(1, (following,), group_base + num_tiles - 1)
         previous, current = selected, following
-    output = write(jnp.int32(num_tiles - 1), previous, output)
-    _feed(attention, *resolve(rows * (num_tiles - 1), final(num_tiles - 1, previous)))
+    start, rows = tiles[-1]
+    output = write(start, previous, output)
+    _feed(attention, *resolve(start, final(start, rows, previous)))
     return output
+
+
+# Index keys (~2 tokens each) past which a last score tile's rows split it in
+# two: its top-k and its records' gathers, left after the last score, halve.
+# Below it the SparseCore paces the block and the extra top-k costs.
+_SPLIT_LAST_TILE_KEYS = 98304
+
+
+def _source_tiles(tokens: int, rows: int, split: bool) -> tuple[tuple[int, int], ...]:
+    """(start, rows) of the source block's score tiles: ``rows`` at a time,
+    with ``split`` the last tile in two where each half is still a whole
+    number of CSA2 gather chunks (elsewhere ``split`` changes nothing)."""
+    tiles = [(start, rows) for start in range(0, tokens, rows)]
+    half = rows // 2
+    if split and len(tiles) > 1 and not half % csa2_gather_chunk_size(tokens):
+        start, _ = tiles.pop()
+        tiles += [(start, half), (start + half, half)]
+    return tuple(tiles)
 
 
 def _feed(attention, records, counts):
@@ -497,7 +519,7 @@ def _source_attention(
         )
         return output, records, words, gathered_scales, counts
 
-    def driver():
+    def driver(long_rows):
         attention = ChunkedAttention(
             q,
             raw if high is None else (raw, high),
@@ -529,10 +551,9 @@ def _source_attention(
             counts.append(valid)
             return records, valid
 
-        def drive(num_tiles, prepare, score, select, write, output, final):
+        def drive(tokens, rows, score, select, write, output, final):
             selected = _drive_source_tiles(
-                num_tiles,
-                prepare,
+                _source_tiles(tokens, rows, split=long_rows),
                 score,
                 select,
                 write,
@@ -546,13 +567,14 @@ def _source_attention(
         return drive
 
     selected, _, (output, words, gathered_scales, counts) = select_fp8_indexer_driven(
-        *selection, driver=driver
+        *selection, driver=driver, long_keys=_SPLIT_LAST_TILE_KEYS
     )
     return output, main_records(0, selected), words, gathered_scales, counts
 
 
-# The overlapped bucket measured: 1,024 rows in four score tiles. More tiles
-# unroll further and hold all but two tiles' gathered KV in one buffer.
+# The overlapped bucket measured: 1,024 rows in four score tiles, the last
+# split in two for long rows. More tiles unroll further and hold all but two
+# tiles' gathered KV in one buffer.
 _SOURCE_MAX_TILES = 4
 
 

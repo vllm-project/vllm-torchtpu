@@ -784,10 +784,8 @@ def _select_fp8_indexer_jax(
             raise ValueError("Selection drivers need the pipelined prefill selection")
         return select_serial()
 
-    def select(tile, scores, group):
-        row_lengths = jax.lax.dynamic_slice_in_dim(
-            inputs[2], tile * chunk_rows, chunk_rows
-        )
+    def select_rows(start, rows, scores, group):
+        row_lengths = jax.lax.dynamic_slice_in_dim(inputs[2], start, rows)
         if folded_select:
             scores, maxima, *published_keys = scores
             selected = block_topk.block_topk(
@@ -856,11 +854,17 @@ def _select_fp8_indexer_jax(
             )
         return selected
 
-    def write(tile, selected, output):
+    def select(tile, scores, group):
+        return select_rows(tile * chunk_rows, chunk_rows, scores, group)
+
+    def write_rows(start, selected, output):
         update = functools.partial(
-            jax.lax.dynamic_update_slice_in_dim, start_index=tile * chunk_rows, axis=0
+            jax.lax.dynamic_update_slice_in_dim, start_index=start, axis=0
         )
         return jax.tree.map(update, output, selected)
+
+    def write(tile, selected, output):
+        return write_rows(tile * chunk_rows, selected, output)
 
     # Grouped requests need neither sorting nor output reordering, so no
     # runtime branch to the serial path: a branch costs an overlay load at its
@@ -898,11 +902,26 @@ def _select_fp8_indexer_jax(
         if prefill_chunk_rows is None or publish_rows:
             raise ValueError("Selection drivers take prefill selections only")
 
-        def final(tile, selected):
-            start = tile * chunk_rows
-            return jnp.where(short, visible[start : start + chunk_rows], selected)
+        def final(start, rows, selected):
+            return jnp.where(short, visible[start : start + rows], selected)
 
-        selected, driven = driver(*tile_args, final)
+        selected, driven = driver(
+            padded,
+            chunk_rows,
+            lambda start, rows, group: score(
+                start,
+                rows,
+                inputs,
+                pipelined=True,
+                group=group,
+                maxima=block_select or folded_select or fused_publish,
+                outputs=tile_outputs,
+            ),
+            select_rows,
+            write_rows,
+            output,
+            final,
+        )
         return jnp.where(short, visible, selected), candidates, driven
     selected = pipeline(*tile_args)
     published = candidates
@@ -1021,16 +1040,23 @@ def select_fp8_indexer_driven(
     sparse_logits: bool,
     unordered: bool,
     score_width: int,
-    driver: Callable[[], Callable[..., tuple[jax.Array, Any]]] | None = None,
+    driver: Callable[[bool], Callable[..., tuple[jax.Array, Any]]] | None = None,
+    long_keys: int | None = None,
 ) -> tuple[jax.Array, ...]:
     """`select_fp8_indexer_jax`, whose overlapped prefill pipeline a driver
     may replace.
 
-    ``driver()`` returns a replacement for `pipeline_score_topk_bounded`: it
-    takes that pipeline's arguments, then ``final(tile, selected)``, which
-    applies the batch-wide short-context bypass to one tile's selection, and
-    returns the selection and a result of its own, which is returned after
-    the selection and candidates. It needs `prefill_selection_tile_rows`.
+    ``driver(long_rows)`` returns a replacement for `pipeline_score_topk_bounded`,
+    which tiles the rows itself: it takes the padded row count, the score
+    tile rows, ``score(start, rows, group)``, ``select(start, rows, scores,
+    group)``, ``write(start, selected, output)``, the initial output and
+    ``final(start, rows, selected)``, which applies the batch-wide
+    short-context bypass to one tile's selection. Tiles may be any multiple
+    of the scorer's query tile. It returns the selection and a result of its
+    own, which is returned after the selection and candidates. It needs
+    `prefill_selection_tile_rows`. ``long_rows`` says whether a row of the
+    last score tile holds more than ``long_keys`` keys (always False
+    without ``long_keys``, and for the streaming scorer).
     """
     arguments = (
         q,
@@ -1064,9 +1090,9 @@ def select_fp8_indexer_driven(
         return _select_fp8_indexer_jax(*arguments, score_width)
     chunk, resident = plan
 
-    def select(width, **kwargs):
+    def select(width, long_rows=False, **kwargs):
         if driver is not None:
-            kwargs["driver"] = driver()
+            kwargs["driver"] = driver(long_rows)
         return _select_fp8_indexer_jax(*arguments, width, **kwargs)
 
     # Preserve score-buffer row boundaries for both widths. Contexts that fit
@@ -1074,16 +1100,29 @@ def select_fp8_indexer_driven(
     # which pays only when requests span several query groups: one-group
     # requests (decode rows) keep the streaming kernel's cross-group prefetch.
     live = (requests >= 0) & (requests < page_table.shape[0])
-    longest = jnp.where(live, lengths, 0).max()
+    live_lengths = jnp.where(live, lengths, 0)
+    longest = live_lengths.max()
     grouped = jnp.all(requests[1:] >= requests[:-1])
     rows = query_start_loc[-1] - query_start_loc[0]
     spans = (query_start_loc[1:] > query_start_loc[:-1]).sum()
     group = paged_mqa_query_tile(PACKED_FP8_PREFILL_QUERY_TILE, q.shape[1])
     shared_keys = rows >= 2 * group * spans
-    return jax.lax.cond(
-        grouped & shared_keys & (longest <= resident),
-        lambda: select(resident, prefill_chunk_rows=chunk, reuse_keys=True),
-        lambda: select(score_width, prefill_chunk_rows=chunk),
+    resident_keys = grouped & shared_keys & (longest <= resident)
+
+    def resident_select(long_rows=False):
+        return select(resident, long_rows, prefill_chunk_rows=chunk, reuse_keys=True)
+
+    def streamed_select():
+        return select(score_width, prefill_chunk_rows=chunk)
+
+    if driver is None or long_keys is None:
+        return jax.lax.cond(resident_keys, resident_select, streamed_select)
+    # One switch rather than a cond in each branch: a branch entry costs an
+    # overlay load.
+    long_rows = live_lengths[-chunk:].max() > long_keys
+    return jax.lax.switch(
+        jnp.where(resident_keys, long_rows.astype(jnp.int32), 2),
+        [resident_select, lambda: resident_select(True), streamed_select],
     )
 
 

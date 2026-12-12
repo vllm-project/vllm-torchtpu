@@ -12,6 +12,7 @@ from vllm_torchtpu.kernels.deepseek_v41.csa2.cache import prepare_swa_metadata
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
     PackedFP8Layout,
 )
+from vllm_torchtpu.models.vllm.deepseek_v41.v2 import csa2_adapter
 from vllm_torchtpu.models.vllm.deepseek_v41.v2.csa2_adapter import (
     _gather_attend,
     _source_attention,
@@ -156,10 +157,19 @@ def _both(arrays, layout_args):
     return (output, records, words, scales, counts), fused
 
 
+# The fused op keeps four score tiles at 48k and splits the last at 213k;
+# "swapped" forces the other tiling at each context.
+@pytest.mark.parametrize("tiles", ["auto", "swapped"])
 @pytest.mark.parametrize("context", [48364, 212992])
-def test_fused_source_attention_matches_separate_ops(context):
+def test_fused_source_attention_matches_separate_ops(context, tiles, monkeypatch):
     if jax.default_backend() != "tpu":
         pytest.skip("The overlapped prefill selection runs on TPU")
+    if tiles == "swapped":
+        split = context // RATIO <= csa2_adapter._SPLIT_LAST_TILE_KEYS
+        threshold = -1 if split else 1 << 30
+        monkeypatch.setattr(csa2_adapter, "_SPLIT_LAST_TILE_KEYS", threshold)
+    # Traces read the split threshold: drop those of other parametrizations.
+    jax.clear_caches()
     arrays, layout_args = _inputs(context)
     assert source_attention_supported(TOKENS, SCORE_WIDTH, layout_args, 512)
     arrays = jax.tree.map(jnp.asarray, arrays)
