@@ -13,8 +13,9 @@
 # limitations under the License.
 """(CPU, interpret) the prefill candidate glue of `msa_dcp._class_candidates`:
 the Pallas pack of the transposed picks, bit for bit against XLA's
-transpose + `pack_candidates`, a whole prefill step's packed candidates
-against the XLA packing, and the small tile class under its cond against the
+transpose + `pack_candidates`, the runs of rows copied to their tokens
+against a gather, a whole prefill step's packed candidates against the XLA
+packing, and the small tile class under its cond against the
 unconditional form."""
 
 import jax.numpy as jnp
@@ -46,6 +47,32 @@ def test_pack_candidates_t_matches_xla(rows, live):
 def test_pack_candidates_t_untiled():
     s = jnp.zeros((16, 1536), jnp.float32)
     assert msa_dcp.pack_candidates_t(s, s.astype(jnp.int32), jnp.int32(1)) is None
+
+
+@pytest.mark.parametrize(
+    "lens,gap",
+    [
+        ([2048], 0),  # one run from row 0: a copy
+        ([700, 0, 301, 0, 1, 517], 37),  # gaps between runs, empty runs
+        ([3, 250, 5, 0], 5),  # short runs, unaligned rows
+    ],
+)
+def test_gather_row_runs_matches_gather(lens, gap):
+    """Runs of rows (with gaps between them, as tile padding leaves) land at
+    their rows, bit for bit a gather."""
+    rng = np.random.default_rng(len(lens))
+    lens = np.array(lens, np.int32)
+    src = (np.cumsum(lens + gap) - lens).astype(np.int32)
+    dst = (np.cumsum(lens) - lens).astype(np.int32)
+    num_x = int(src[-1] + lens[-1]) + 9
+    x = jnp.asarray(rng.standard_normal((num_x, 128)), jnp.float32)
+    got = msa_dcp.gather_row_runs(
+        x, tuple(map(jnp.asarray, (src, lens, dst))), int(lens.sum()), interpret=True
+    )
+    rows = np.concatenate([np.arange(n) + a for a, n in zip(src, lens)])
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint32), np.asarray(x)[rows].view(np.uint32)
+    )
 
 
 def _step(dcp, q_lens, rng):
@@ -99,6 +126,7 @@ def _step(dcp, q_lens, rng):
     [
         (8, [700, 9, 140, 3]),  # small and large requests, packed in Pallas
         (8, [700, 300, 140]),  # large requests only
+        (8, [1, 1500, 3]),  # small requests around a large one
         (4, [300, 9, 140, 3]),  # 64-lane rows: XLA's packing
     ],
 )
@@ -122,12 +150,17 @@ def test_class_candidates_pack_matches_xla(monkeypatch, dcp, q_lens):
     np.testing.assert_array_equal(got.view(np.uint32), ref.view(np.uint32))
 
 
-@pytest.mark.parametrize("q_lens", [[300, 200, 140], [300, 9, 140, 3]])
-def test_small_class_cond_matches_unconditional(monkeypatch, q_lens):
+@pytest.mark.parametrize(
+    "dcp,q_lens",
+    [(4, [300, 200, 140]), (4, [300, 9, 140, 3]), (8, [1, 700, 3, 300])],
+)
+def test_small_class_cond_matches_unconditional(monkeypatch, dcp, q_lens):
     """The small tile class runs under a cond (skipped in a step with no
-    small request); "nocat" scores it unconditionally."""
+    small request) and the tokens' rows come by runs; "nocat" scores it
+    unconditionally and gathers each token's row."""
+    monkeypatch.setenv("TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q", "1024")
     rng = np.random.default_rng(len(q_lens))
-    _, _, run = _step(4, q_lens, rng)
+    _, _, run = _step(dcp, q_lens, rng)
     outs = []
     for spec in ("", "nocat"):
         monkeypatch.setenv("TPU_MINIMAX_M3_K29_GLUE", spec)

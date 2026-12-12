@@ -1403,6 +1403,68 @@ def pack_candidates_t(
     )(scores_t, blocks_t)
 
 
+def _copy_rows(op, src, src0, dst, dst0, sem, n, max_rows):
+    """`op` on the copies of rows ``[src0, src0 + n)`` of `src` to rows
+    ``dst0...`` of `dst` (``0 <= n <= max_rows``, traced): one copy per set
+    bit of `n`, so every copy has a static size."""
+    off = 0
+    for bit in reversed(range(max_rows.bit_length())):
+        size = 1 << bit
+        copy = pltpu.make_async_copy(
+            src.at[pl.ds(src0 + off, size)], dst.at[pl.ds(dst0 + off, size)], sem
+        )
+        pl.when(n & size != 0)(functools.partial(op, copy))
+        off = off + (n & size)
+
+
+def _row_runs_kernel(src_ref, len_ref, dst_ref, x_ref, o_ref, sem):
+    max_rows = min(x_ref.shape[0], o_ref.shape[0])
+
+    def each_run(op):
+        def run(r, carry):
+            n = len_ref[r]
+
+            @pl.when(n > 0)
+            def _():
+                _copy_rows(
+                    op, x_ref, src_ref[r], o_ref, dst_ref[r], sem.at[0], n, max_rows
+                )
+
+            return carry
+
+        jax.lax.fori_loop(0, src_ref.shape[0], run, 0)
+
+    each_run(lambda c: c.start())
+    each_run(lambda c: c.wait())
+
+
+def gather_row_runs(
+    x: jax.Array,
+    runs: tuple[jax.Array, jax.Array, jax.Array],
+    num_rows: int,
+    *,
+    interpret: bool = False,
+) -> jax.Array:
+    """``[num_rows, W]`` rows of ``x [N, W]`` put by runs: ``runs = (src,
+    lengths, dst)`` (int32 ``[R]``) copy rows ``[src[r], src[r] +
+    lengths[r])`` of ``x`` to rows ``dst[r]...``; rows no run writes are
+    unset. A gather of rows that come in a few runs (a step's requests),
+    as DMAs of whole runs: XLA runs a row gather of thousands of rows as a
+    SparseCore offload whose result the TensorCore waits for (f32 [8192,
+    128]: ~6 us, anvil tpu7x)."""
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    anywhere = pl.BlockSpec(memory_space=pl.ANY)
+    return pl.pallas_call(
+        _row_runs_kernel,
+        in_specs=[smem, smem, smem, anywhere],
+        out_specs=anywhere,
+        out_shape=jax.ShapeDtypeStruct((num_rows, x.shape[1]), x.dtype),
+        scratch_shapes=[pltpu.SemaphoreType.DMA((1,))],
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_row_runs",
+    )(*runs, x)
+
+
 def merge_candidates(candidates: jax.Array, topk: int) -> jax.Array:
     """Global selection ``[T, topk]`` (``-1`` padded) from every rank's
     packed candidates ``[dcp, T, 2 * topk]``, in `msa_select.select_blocks`'s
@@ -1953,7 +2015,8 @@ def _class_candidates(
     causal: tuple[int, jax.Array, int] | None = None,
 ) -> tuple[jax.Array, CandidateKeys | None]:
     """Packed candidates ``[T, G * 2 * topk]`` (`pack_candidates` per head,
-    head-major) of a prefill-sized step, and whether they may cross as keys
+    head-major; the rows of padding tokens, past ``cu_q_lens[-1]``, unset)
+    of a prefill-sized step, and whether they may cross as keys
     (`CandidateKeys`: the large class's scores carry few bits and the step
     has no small-class request; None where they never do): each
     `msa_indexer` tile class picks
@@ -2012,7 +2075,8 @@ def _class_candidates(
 
     def class_picks(scored, block_q, transposed, group, in_hbm, tail_rows=0):
         """A class's packed picks ``[R / G (+ tail_rows), G * 2 * topk]``
-        (rows past its live tiles unset) and each token's row in them."""
+        (rows past its live tiles unset), each token's row in them and each
+        request's offset of its tokens' rows (`first_row`)."""
         # A column's query row sits at offset o of its request's folded rows,
         # token o // G of it: position = len - q_len + o // G. Tile rows
         # outside the request (never gathered back) clip to its tokens.
@@ -2072,7 +2136,13 @@ def _class_candidates(
             msa_indexer.lookup(scored.first_tile, seq_of_token) + off // block_q
         ) * block_q
         num_rows = packed.shape[0] - tail_rows
-        return packed, jnp.clip((col + off % block_q) // num_heads, 0, num_rows - 1)
+        # Token t of request q (in this class) is row t + first_row[q].
+        first_row = (scored.first_tile * block_q - scored.tile_start) // num_heads
+        return (
+            packed,
+            jnp.clip((col + off % block_q) // num_heads, 0, num_rows - 1),
+            first_row,
+        )
 
     # The small class's scores (decode-sized requests; a static worst-case
     # table, 20 MiB at 8K tokens) stay in HBM: XLA otherwise copies the whole
@@ -2098,8 +2168,8 @@ def _class_candidates(
         # padded picks, f32 [93184, 32] at 8K tokens: 23 us a layer). The
         # default below has no concatenate either and skips an empty small
         # class; "nocat" scores it unconditionally.
-        small_rows, small_col = small_picks()
-        large_rows, large_col = class_picks(
+        small_rows, small_col, _ = small_picks()
+        large_rows, large_col, _ = class_picks(
             large_scored, plan.large_block_q, True, scheduling_group_id, False
         )
         rows = jnp.where(large[:, None], large_rows[large_col], small_rows[small_col])
@@ -2110,15 +2180,15 @@ def _class_candidates(
     # token reads. The cond's empty branch takes its shapes from a trace of
     # the class (trace time only).
     small_shape = jax.eval_shape(small_picks)
-    small_rows, small_col = jax.lax.cond(
+    small_rows, _, small_first = jax.lax.cond(
         has_small,
         small_picks,
         lambda: tuple(jnp.zeros(x.shape, x.dtype) for x in small_shape),
     )
     # The large class's packed picks, with the small class's rows after them
-    # in place: one table for the gather, no concatenate.
+    # in place: one table to take the tokens' rows from, no concatenate.
     num_small = small_rows.shape[0]
-    table, large_col = class_picks(
+    table, _, large_first = class_picks(
         large_scored,
         plan.large_block_q,
         True,
@@ -2128,8 +2198,12 @@ def _class_candidates(
     )
     num_large = table.shape[0] - num_small
     table = jax.lax.dynamic_update_slice(table, small_rows, (num_large, 0))
-    col = jnp.where(large, large_col, num_large + small_col)
-    return table[col], keys  # [T, G * 2 * topk]
+    # Each request's tokens are one run of rows of its class.
+    first = jnp.where(plan.is_large, large_first, num_large + small_first)
+    run_len = jnp.where(jnp.arange(max_num_seqs) < num_seqs, q_lens, 0)
+    runs = (first + cu_q_lens[:-1], run_len, cu_q_lens[:-1])
+    rows = gather_row_runs(table, runs, num_tokens, interpret=interpret)
+    return rows, keys  # [T, G * 2 * topk]
 
 
 def _write_tokens(
@@ -2345,7 +2419,8 @@ def candidates_dcp(
 ) -> jax.Array | tuple[jax.Array, CandidateKeys | None]:
     """The scoring half of `msa_write_and_candidates_dcp` over caches that
     already hold the step's writes: this rank's packed candidates ``[T, G *
-    2 * topk]`` (``index_q [T, G, D]``, unrotated unless `queries_rotated`:
+    2 * topk]`` (prefill-sized steps leave the rows of padding tokens unset;
+    ``index_q [T, G, D]``, unrotated unless `queries_rotated`:
     `msa_fp4.rotate_queries` already applied, 4-bit caches only). `tokens`: the step's
     `msa.token_positions`, when the caller has them. `block_size`: tokens
     per page of the KV cache (`msa.page_size`). `decode_rows`: the most query
