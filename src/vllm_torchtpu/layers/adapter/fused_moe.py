@@ -25,10 +25,12 @@ from vllm.config import get_current_vllm_config_or_none
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
+    quantize_nmajor_to_packed_fp4_kmajor,
     quantize_to_native_fp4_kmajor,
     requant_unpack_kmajor,
     resolve_onehot_permute_threshold,
     unpack_fp4_to_e2m1,
+    unpack_packed_fp4_kmajor,
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.moe_reference_parity import (
@@ -46,6 +48,8 @@ _fused_moe_kernel_cache: dict[
 _load_kmajor_fp4_op = None
 _requant_kmajor_fp4_ops: dict[int, Callable] = {}
 _quantize_native_fp4_kmajor_ops: dict[tuple[int, bool], Callable] = {}
+_unpack_packed_fp4_kmajor_op = None
+_quantize_nmajor_packed_fp4_ops: dict[int, Callable] = {}
 
 
 def resolve_activation_name(activation: Any) -> str:
@@ -199,6 +203,43 @@ def quantize_native_fp4_kmajor(
         )
         _quantize_native_fp4_kmajor_ops[key] = op
     return op(w)
+
+
+def quantize_nmajor_to_packed_fp4_kmajor_torch(
+    w: torch.Tensor, block: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Float N-major weight ``[..., N, K]`` -> packed uint8 ``[..., K/2, N]``
+    and fp32 scale ``[..., K/block, 1, N]``: the output of
+    ``quantize_native_fp4_kmajor(w.transpose(-1, -2), block)``, but it
+    transposes the packed bytes instead of the float input."""
+    op = _quantize_nmajor_packed_fp4_ops.get(block)
+    if op is None:
+        op = pallas.jax_op(
+            f"pallas::fp4_quantize_nmajor_packed_kmajor_b{block}",
+            functools.partial(quantize_nmajor_to_packed_fp4_kmajor, block=block),
+        )
+        _quantize_nmajor_packed_fp4_ops[block] = op
+    return op(w)
+
+
+def unpack_packed_fp4_kmajor_torch(w_u8: torch.Tensor) -> torch.Tensor:
+    """Packed uint8 ``[..., K/2, N]`` from ``quantize_native_fp4_kmajor`` or
+    ``quantize_nmajor_to_packed_fp4_kmajor_torch`` -> native
+    ``torch.float4_e2m1fn_x2`` (logical ``[..., K, N]``).
+
+    torch_tpu cannot concatenate ``float4_e2m1fn_x2`` tensors, so chunked
+    load-time requantization joins the packed uint8 chunks and unpacks once.
+
+    TODO(https://github.com/google-pytorch/torch_tpu/issues/7592): drop the
+    packed-uint8 join and unpack once torch_tpu supports ``torch.cat`` on
+    ``float4_e2m1fn_x2``; then join the fp4 chunks directly.
+    """
+    global _unpack_packed_fp4_kmajor_op
+    if _unpack_packed_fp4_kmajor_op is None:
+        _unpack_packed_fp4_kmajor_op = pallas.jax_op(
+            "pallas::fp4_unpack_packed_kmajor", unpack_packed_fp4_kmajor
+        )
+    return _unpack_packed_fp4_kmajor_op(w_u8)
 
 
 def _allocate_kernel_instance_id() -> int:

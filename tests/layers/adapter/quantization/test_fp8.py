@@ -1510,7 +1510,15 @@ if __name__ == "__main__":
 @pytest.mark.tpu_test
 class TestMoERequantizationChunks:
     """Requantizing a few experts at a time must give the whole-tensor
-    result."""
+    result, for the fp8 and fp4 MOE_REQUANTIZE_WEIGHT_DTYPE targets (FP4
+    chunks are joined as packed uint8 and unpacked once)."""
+
+    @pytest.fixture(params=["float8_e4m3fn", "fp4"])
+    def target(self, request, monkeypatch):
+        monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", request.param)
+        monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
+        monkeypatch.delenv("TPU_MOE_REQUANT_CHUNK_BYTES", raising=False)
+        return torch.float4_e2m1fn_x2 if request.param == "fp4" else torch.float8_e4m3fn
 
     @staticmethod
     def _layer(device, dtype, num_experts=6, inter=256, hidden=512, block=128):
@@ -1549,12 +1557,16 @@ class TestMoERequantizationChunks:
         return layer, 2 * 2 * inter * hidden * 4
 
     @staticmethod
-    def _same(whole, chunked):
+    def _same(whole, chunked, target):
+        assert whole[0].dtype == whole[2].dtype == target
         for a, b in zip(whole[:4], chunked[:4]):
-            assert a.shape == b.shape
+            assert a.dtype == b.dtype and a.shape == b.shape
+            a, b = a.cpu(), b.cpu()
+            if a.dtype == torch.float4_e2m1fn_x2:
+                a, b = a.view(torch.uint8), b.view(torch.uint8)
             assert torch.equal(a.float(), b.float())
 
-    def test_fp8_checkpoint(self, device, monkeypatch):
+    def test_fp8_checkpoint(self, device, monkeypatch, target):
         from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
 
         torch.manual_seed(0)
@@ -1567,9 +1579,9 @@ class TestMoERequantizationChunks:
         layer, _ = self._layer(device, torch.float8_e4m3fn)
         monkeypatch.setenv("TPU_MOE_REQUANT_CHUNK_BYTES", str(chunk_bytes))
         chunked = fp8_mod._process_fp8_moe_weights(layer, **kwargs)
-        self._same(whole, chunked)
+        self._same(whole, chunked, target)
 
-    def test_bf16_checkpoint(self, device, monkeypatch):
+    def test_bf16_checkpoint(self, device, monkeypatch, target):
         from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
 
         torch.manual_seed(0)
@@ -1577,7 +1589,7 @@ class TestMoERequantizationChunks:
         whole = fp8_mod._quantize_bf16_moe_weights(layer, activation="silu")
         monkeypatch.setenv("TPU_MOE_REQUANT_CHUNK_BYTES", str(chunk_bytes))
         chunked = fp8_mod._quantize_bf16_moe_weights(layer, activation="silu")
-        self._same(whole, chunked)
+        self._same(whole, chunked, target)
 
     def test_chunk_bytes_default(self, monkeypatch):
         from vllm_torchtpu import envs
