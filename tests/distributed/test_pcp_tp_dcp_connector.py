@@ -41,6 +41,9 @@ _make_raiden_worker = functools.partial(
 
 
 def _environment(monkeypatch, pcp=4, tp=2, dtp=8):
+    # Admission reads the resolved layout, not this variable; an exported one
+    # must not hide a regression to reading it.
+    monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", str(pcp * tp))
     monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", str(dtp))
     monkeypatch.setenv("TPU_RAIDEN_CONTROLLER_ADDRESS", "localhost:27000")
@@ -323,15 +326,20 @@ def test_hnd_pd_topology_admission(monkeypatch, producer, pcp, tp, dcp, name):
 
 
 @pytest.mark.parametrize(
-    "layout,dcp", [(KVCacheLayout.LBNHC, 8), (KVCacheLayout.LBHNC, 3)]
+    "layout,dcp,match",
+    [
+        # Off SEQ_ALONG_LANE, a TP8 consumer falls through to the dp{N} rules.
+        (KVCacheLayout.LBNHC, 8, r"dp\{N\}_decode"),
+        (KVCacheLayout.LBHNC, 3, "DCP size must divide TP size"),
+    ],
 )
-def test_pd_topology_rejects_invalid_layout_or_dcp(monkeypatch, layout, dcp):
+def test_pd_topology_rejects_invalid_layout_or_dcp(monkeypatch, layout, dcp, match):
     _environment(monkeypatch)
     worker = _make_raiden_worker(
         is_producer=False, tp_size=8, tp_rank=0, dp_size=1, kv_cache_layout=layout
     )
     worker.vllm_config.parallel_config.decode_context_parallel_size = dcp
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=match):
         worker._raiden_qwen35_admission_topology()
 
 
@@ -445,13 +453,18 @@ def test_pp_pcp_decode_stage_keeps_the_stage_rank(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "pp,pcp,tp,hnd", [(4, 8, 2, True), (4, 8, 1, False), (3, 8, 1, True)]
+    "pp,pcp,tp,layout",
+    [
+        (4, 8, 2, KVCacheLayout.LBHNC),
+        (4, 8, 1, KVCacheLayout.LBNHC),
+        (3, 8, 1, KVCacheLayout.LBHNC),
+    ],
 )
 def test_pp_pcp_producer_topology_rejects_unsupported_shapes(
-    monkeypatch, pp, pcp, tp, hnd
+    monkeypatch, pp, pcp, tp, layout
 ):
     worker = _pp_pcp_worker(monkeypatch, pp=pp, pcp=pcp, tp=tp)
-    worker.vllm_config.cache_config.kv_cache_layout = "LBHNC" if hnd else "LBNHC"
+    worker.vllm_config.cache_config.kv_cache_layout = layout.name
     with pytest.raises(ValueError, match=r"pp\{2,4,8\}pcp\{N\}_prefill"):
         worker._raiden_qwen35_admission_topology()
 
