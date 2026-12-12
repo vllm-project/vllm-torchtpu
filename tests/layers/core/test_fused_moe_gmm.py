@@ -1333,6 +1333,88 @@ def test_prepare_routed_onehot_permute_matches_plain_gather():
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
+@pytest.fixture
+def plain_ragged_gather(monkeypatch):
+    """Swap the SparseCore `ragged_gather_v2` for the plain gather it falls
+    back to on a host without SparseCore, so the EP ragged permute gives the
+    same rows on any host."""
+    monkeypatch.setattr(
+        fused_moe_gmm,
+        "ragged_gather_v2",
+        lambda x, indices, _starts, _counts: x[indices],
+    )
+
+
+@pytest.mark.usefixtures("plain_ragged_gather")
+def test_prepare_routed_ragged_permute_falls_back_past_the_counting_sort_block(
+    monkeypatch,
+):
+    """Every expert local to one rank (EP under a tp=1 pipeline stage) gives
+    513 sort buckets. Past 512 routed rows the counting sort's block is the
+    full `_COUNTING_SORT_BLOCK` (512) rows, fewer than the buckets, so it
+    declines; the ragged permute must then take the comparison sort rather
+    than read bucket counts the counting sort did not produce."""
+    # 514 rows: at or above the bucket count, so the block limit is what
+    # declines, not a block cut to fewer rows than buckets.
+    num_tokens, topk, hidden, experts = 257, 2, 8, 512
+    rows = num_tokens * topk
+    hidden_states = jax.random.normal(
+        jax.random.key(0), (num_tokens, hidden), dtype=jnp.bfloat16
+    )
+    # Unsorted expert ids that wrap and repeat (64 distinct, 8 or 9 rows
+    # each): the stable order is neither the identity nor its own inverse,
+    # so a fallback that skips the sort or its inverse changes the outputs.
+    topk_indices = (jnp.arange(rows, dtype=jnp.int32) * 40 % experts).reshape(
+        num_tokens, topk
+    )
+    topk_weights = jnp.full((num_tokens, topk), 0.5, dtype=jnp.float32)
+    keys = np.asarray(topk_indices).reshape(-1)
+    order = np.argsort(keys, kind="stable")
+    assert not np.array_equal(order, np.arange(rows))
+    assert not np.array_equal(np.argsort(order), order)
+
+    real_counting_sort = fused_moe_gmm._counting_sort_positions
+    calls = []
+
+    def counting_sort_spy(sort_keys, num_buckets):
+        positions, counts = real_counting_sort(sort_keys, num_buckets)
+        declined = positions is None and counts is None
+        calls.append((sort_keys.shape[0], num_buckets, declined))
+        return positions, counts
+
+    monkeypatch.setattr(fused_moe_gmm, "_counting_sort_positions", counting_sort_spy)
+    common = dict(
+        local_num_experts=experts,
+        topk=topk,
+        use_ep=True,
+        onehot_moe_permute_threshold=0,
+    )
+
+    def ragged(h, idx, w):
+        return prepare_routed_gmm_inputs(h, idx, w, use_sparse_core=True, **common)
+
+    ragged_out = ragged(hidden_states, topk_indices, topk_weights)
+    # The fallback ran: the ragged permute asked the counting sort, which
+    # declined, for the block limit.
+    assert calls == [(rows, experts + 1, True)]
+    assert fused_moe_gmm._COUNTING_SORT_BLOCK < experts + 1 <= rows
+    # Its comparison sorts (the order and its inverse) run beside the packed
+    # (expert, token) sort the ragged permute always has.
+    jaxpr = jax.make_jaxpr(ragged)(hidden_states, topk_indices, topk_weights)
+    assert _count_primitive(jaxpr.jaxpr, "sort") == 3
+
+    plain_out = prepare_routed_gmm_inputs(
+        hidden_states, topk_indices, topk_weights, use_sparse_core=False, **common
+    )
+    for got, want in zip(ragged_out, plain_out):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    np.testing.assert_array_equal(np.asarray(ragged_out[2]), np.argsort(order))
+    np.testing.assert_array_equal(np.asarray(ragged_out[5]), order // topk)
+    np.testing.assert_array_equal(
+        np.asarray(ragged_out[1]), np.bincount(keys, minlength=experts)
+    )
+
+
 def test_moe_gmm_onehot_combine_matches_plain_reduce(monkeypatch):
     num_tokens, topk, hidden = 4, 2, 8
     rows = num_tokens * topk
@@ -1503,6 +1585,7 @@ def _count_primitive(jaxpr, name: str) -> int:
         (160, False, False, 0, 3),
     ],
 )
+@pytest.mark.usefixtures("plain_ragged_gather")
 def test_prepare_routed_counting_sort_eliminates_redundant_sorts(
     monkeypatch,
     num_tokens,
@@ -1540,13 +1623,6 @@ def test_prepare_routed_counting_sort_eliminates_redundant_sorts(
     if skip_padded_tokens:
         # The last two tokens are padding: zero routing weight drops them.
         topk_weights = topk_weights.at[-2:].set(0.0)
-
-    # Mock ragged_gather_v2 on non-TPU hosts so EP ragged_permute traces cleanly.
-    monkeypatch.setattr(
-        fused_moe_gmm,
-        "ragged_gather_v2",
-        lambda hs, idx, _off, _cnt: hs[idx],
-    )
 
     common = dict(
         local_num_experts=local_num_experts,
@@ -1608,6 +1684,7 @@ def test_prepare_routed_counting_sort_eliminates_redundant_sorts(
         (32, True, True, 511, 1),
     ],
 )
+@pytest.mark.usefixtures("plain_ragged_gather")
 def test_prepare_routed_counting_sort_env_gate_restores_sorts(
     monkeypatch, num_tokens, use_ep, use_sparse_core, threshold, expected_sorts
 ):
@@ -1622,9 +1699,6 @@ def test_prepare_routed_counting_sort_env_gate_restores_sorts(
     topk_weights = jnp.linspace(
         0.01, 0.2, num_tokens * topk, dtype=jnp.bfloat16
     ).reshape(num_tokens, topk)
-    monkeypatch.setattr(
-        fused_moe_gmm, "ragged_gather_v2", lambda hs, idx, _off, _cnt: hs[idx]
-    )
     common = dict(
         local_num_experts=local_num_experts,
         topk=topk,
