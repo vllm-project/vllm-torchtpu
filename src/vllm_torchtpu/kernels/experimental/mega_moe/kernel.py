@@ -511,7 +511,9 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
     else:
         # routed (EP layers, kernels/experimental/mkb/ep_routed): step 5 is routed(ids [mp * topk, 1] i32,
         # weights [mp * topk, 1] f32, xn_v, part); no TP-dense expert stream, so none of its scratch.
-        assert not bd2 and not probe and not debug, "routed: no bd2 / probe / debug"
+        # probes on the shared path only (timing localization of the EP layers' non-routed part)
+        assert not bd2 and not debug and probe <= {"ar1_local", "ar2_local", "norm_off", "shared_off_t"}, \
+            "routed: no bd2 / debug; probes ar1_local / ar2_local / norm_off / shared_off_t only"
         (recv1, red1, y1, recv2, red2, part, xn_v, g_v, *rest) = rest
     if bd2:
         xbd, hbd, *rest = rest
