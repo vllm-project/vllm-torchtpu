@@ -176,11 +176,6 @@
       "concise_description": "Expected 1 positional argument, got 4"
     },
     {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/rope.py",
-      "name": "bad-override",
-      "concise_description": "Class member `CosSinRef.create` overrides parent class `BufferedRef` in an inconsistent manner"
-    },
-    {
       "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
       "name": "bad-argument-count",
       "concise_description": "Expected 1 positional argument, got 2"

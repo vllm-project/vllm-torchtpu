@@ -191,28 +191,28 @@ def test_matches_unsharded_reference(monkeypatch, use_fused):
         layer.mla_attn = types.SimpleNamespace(
             n_local_heads=NUM_HEADS,
             head_dim=HEAD_DIM,
-            rotary_emb=types.SimpleNamespace(cos_sin_cache=None),
+            rotary_emb=types.SimpleNamespace(cos_sin_cache=pos_scale[:, None]),
         )
         layer.n_local_heads, layer.head_dim = NUM_HEADS, HEAD_DIM
-        layer.rotary_emb = types.SimpleNamespace(cos_sin_cache=None)
-        layer.o_proj_op = lambda o, p, c, w, s: torch.einsum(
+        layer.rotary_emb = types.SimpleNamespace(cos_sin_cache=pos_scale[:, None])
+        layer.o_proj_op = lambda o, cs, w, s: torch.einsum(
             "tgk,gko->tgo",
             o.reshape(-1, NUM_GROUPS // 2, (NUM_HEADS // NUM_GROUPS) * HEAD_DIM)
-            * pos_scale[p][:, None, None],
+            * cs[:, :, None],
             wa[groups],
         ).reshape(-1, NUM_GROUPS // 2 * O_LORA_RANK)
         layer.wo_b = lambda z: z @ wb[rows]
 
-        def fused_o_fetch(o, p, c, w, s):
+        def fused_o_fetch(o, cs, w, s):
             # Stand-in for the kernel: gets this chiplet's unswapped `o` (all
             # heads) and returns wo_a over both chiplets' tokens for its heads.
             o_both = group.all_gather(o, dim=0)[:, heads_half]
-            return layer.o_proj_op(o_both, p, c, w, s)
+            return layer.o_proj_op(o_both, cs, w, s)
 
         heads_half = slice(rank * NUM_HEADS // 2, (rank + 1) * NUM_HEADS // 2)
         object.__setattr__(layer, "_fused_o_fetch", fused_o_fetch)
 
-        def q_send_rope(q_half, p, c):
+        def q_send_rope(q_half, cs):
             # Stand-in for _QSendRope: swap the blocks between the chiplets and
             # assemble all heads for the current chiplet's tokens; the reference
             # has no q-norm + RoPE.
@@ -375,13 +375,41 @@ def test_fused_o_fetch_finds_neighbor_and_chiplet_index(monkeypatch):
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setattr(aic, "fused_reverse_rope_wo_a_projection_o_fetch", lambda: None)
-    op = types.SimpleNamespace(register_fake=lambda fn: None)
-    monkeypatch.setattr(aic, "pallas", types.SimpleNamespace(jax_op=lambda *a, **k: op))
     group = types.SimpleNamespace(rank_in_group=1)
     fetch = aic._FusedOFetch(group, "cpu", HEAD_DIM)
     # Device 1's neighbor is device 0, at index 3 of the mesh.
     assert fetch.neighbor_mesh_index.tolist() == [3]
     assert fetch.chiplet_index.tolist() == [1]
+    assert len(fetch._op.kwargs["input_partition_specs"]) == 6
+
+    o = torch.empty(NUM_TOKENS, NUM_HEADS // 2, HEAD_DIM, dtype=torch.bfloat16)
+    cos_sin_all = torch.empty(2 * NUM_TOKENS, HEAD_DIM, dtype=torch.float32)
+    wo_a = torch.empty(HEAD_DIM, 16, dtype=torch.float8_e4m3fn)
+    wo_a_scale = torch.empty(16, dtype=torch.float32)
+    fake_out = fetch._op.fake(
+        o,
+        cos_sin_all,
+        wo_a,
+        wo_a_scale,
+        fetch.neighbor_mesh_index,
+        fetch.chiplet_index,
+    )
+    assert fake_out.shape == (2 * NUM_TOKENS, wo_a.shape[1])
+    assert fake_out.dtype == o.dtype
+
+    forwarded = []
+    fetch._op = lambda *args: forwarded.append(args) or "z"
+    assert fetch(o, cos_sin_all, wo_a, wo_a_scale) == "z"
+    assert forwarded == [
+        (
+            o,
+            cos_sin_all,
+            wo_a,
+            wo_a_scale,
+            fetch.neighbor_mesh_index,
+            fetch.chiplet_index,
+        )
+    ]
 
 
 def _half_count_layer(aic):
@@ -420,6 +448,7 @@ def test_q_send_rope_ops_and_their_fakes(monkeypatch):
     assert q.neighbor_mesh_index.tolist() == [3]
     assert q.chiplet_index.tolist() == [1]
     assert q._rope.fn.keywords == {"eps": 1e-6}
+    assert len(q._rope.kwargs["input_partition_specs"]) == 4
     half = NUM_HEADS // 2
     q_half = torch.empty(2, NUM_TOKENS, half * HEAD_DIM)
     qh, neighbor = q._send.fake(q_half, q.neighbor_mesh_index, q.chiplet_index)
@@ -448,18 +477,18 @@ def test_q_send_rope_ropes_both_blocks_in_place(monkeypatch):
 
     q._send, q._rope = send, lambda *a: ropes.append(a) or "q"
     q_half = torch.randn(2, NUM_TOKENS, half * HEAD_DIM)
-    pos, cache = torch.arange(NUM_TOKENS), torch.randn(64, HEAD_DIM)
-    assert q(q_half, pos, cache) == "q"
+    cos_sin = torch.randn(NUM_TOKENS, HEAD_DIM)
+    assert q(q_half, cos_sin) == "q"
     ((sent, neighbor_mesh_index, chiplet_index),) = sends
     assert sent.shape == (2, NUM_TOKENS, half * HEAD_DIM)
     assert neighbor_mesh_index is q.neighbor_mesh_index
     assert chiplet_index is q.chiplet_index
-    ((current, neighbor, positions, cos_sin_cache, rope_chiplet_index),) = ropes
+    ((current, neighbor, passed_cos_sin, rope_chiplet_index),) = ropes
     # Both blocks go to q-norm + RoPE as [rows, half the heads, head_dim], in place,
     # with the chiplet index as data (one op for both chiplets).
     assert current.shape == (2 * NUM_TOKENS, half, HEAD_DIM)
     assert neighbor.shape == (NUM_TOKENS, half, HEAD_DIM)
-    assert positions is pos and cos_sin_cache is cache
+    assert passed_cos_sin is cos_sin
     assert rope_chiplet_index is q.chiplet_index
 
 
@@ -487,11 +516,11 @@ def test_project_q_rope_sends_both_chiplets_rows(monkeypatch):
     )
     calls = []
     layer.__dict__["_q_send_rope"] = lambda *a: calls.append(a) or "q"
-    qr, pos = torch.randn(NUM_TOKENS, Q_LORA_RANK), torch.arange(NUM_TOKENS)
+    qr, pos = torch.randn(NUM_TOKENS, Q_LORA_RANK), torch.tensor([5, 0, 17])
     assert layer._project_q_rope(qr, pos) == "q"
-    ((q_half, positions, cos_sin_cache),) = calls
+    ((q_half, cos_sin),) = calls
     # [2, T, W]: chiplet 0's tokens, then chiplet 1's; the current chiplet's heads.
     assert q_half.shape == (2, NUM_TOKENS, width)
     torch.testing.assert_close(q_half[0], qr @ w)
     torch.testing.assert_close(q_half[1], neighbor_qr @ w)
-    assert positions is pos and cache is cos_sin_cache
+    assert torch.equal(cos_sin, cache[pos])
