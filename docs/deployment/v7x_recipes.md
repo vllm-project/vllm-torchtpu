@@ -274,7 +274,6 @@ export TPU_DP_LB_LEAST_PREFILL=1
 export TPU_GREEDY_TOP_TOKENS=1
 
 # KV layout + tuned batched_rpa kernels
-export VLLM_KV_CACHE_LAYOUT=HND
 export VLLM_TPU_ERGO_BATCHED_RPA_TUNED=1
 export VLLM_TPU_ERGO_RPA_TUNED_BLOCKS=1
 export VLLM_TPU_ERGO_RPA_DECODE_BLOCKS=1
@@ -309,6 +308,10 @@ export VLLM_TPU_ERGO_EP_INCOND_SHARED_RS=1
 **1. Peak `8K/1K` Throughput (`K=0`, `c=1,024`):**
 
 ```bash
+export VLLM_KV_CACHE_LAYOUT=HND
+export TPU_BATCHED_RPA_SWA_DECODE_BATCH_SIZE=16
+export TPU_BATCHED_RPA_DECODE_BKV_SZ=2048
+export TPU_BATCHED_RPA_DECODE_BATCH_SIZE=16
 export TPU_DP_LB_LEAST_PREFILL_MAX_LOAD=256
 export VLLM_TPU_ERGO_EP_PLACEMENT_PATH=examples/ergo/placements/ergo_8k_rep_all63_g12_mc4_es2.json
 
@@ -338,6 +341,10 @@ vllm serve Amazon-FMR/Ergo \
 **2. Peak `1K/1K` Throughput (`K=0`, `c=2,048`):**
 
 ```bash
+export VLLM_KV_CACHE_LAYOUT=NHD
+export TPU_BATCHED_RPA_SWA_DECODE_BATCH_SIZE=32
+export TPU_BATCHED_RPA_DECODE_BKV_SZ=2048
+export TPU_BATCHED_RPA_DECODE_BATCH_SIZE=8
 export LIBTPU_INIT_ARGS="${LIBTPU_INIT_ARGS:+${LIBTPU_INIT_ARGS} }--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=4194304"
 export TPU_DP_LB_LEAST_PREFILL_MAX_LOAD=512
 export VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64=1
@@ -369,6 +376,11 @@ vllm serve Amazon-FMR/Ergo \
 **3. Low-Latency `1K/1K` (`K=7` + DSpark, `c=256`):**
 
 ```bash
+export VLLM_KV_CACHE_LAYOUT=NHD
+export TPU_BATCHED_RPA_SWA_DECODE_BATCH_SIZE=32
+export TPU_BATCHED_RPA_DECODE_BKV_SZ=2048
+export TPU_BATCHED_RPA_DECODE_BATCH_SIZE=8
+export TPU_HYBRID_KV_GROUP_SIZE=8
 export LIBTPU_INIT_ARGS="${LIBTPU_INIT_ARGS:+${LIBTPU_INIT_ARGS} }--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=4194304"
 export TPU_DP_LB_LEAST_PREFILL_MAX_LOAD=64
 export VLLM_TPU_ERGO_EP_DYN_REPLICA_MIN_T64=1
@@ -378,6 +390,14 @@ export TPU_DFLASH_TPU_LINEAR=1
 export TPU_DFLASH_KV_WRITE_SW1=1
 export TPU_DSPARK_SHARDED_MARKOV=1
 export VLLM_TPU_DSPARK_DRAFT_BLOCK_SIZE=8
+export TPU_TOPK_TOPP_RADIX_BITS=5
+export TPU_SHARDED_TOPP_FAST_COLL=1
+export TPU_SHARDED_SPEC_VERIFY_FUSED_BONUS=1
+export TPU_DFLASH_SHARDED_FC_ARG=1
+export TPU_DSPARK_BF16_EMBED_AR=1
+export TPU_SCHED_NO_PAD_SPEC_DECODE=1
+export TPU_MOE_ROUTER_FUSED_BIAS_WEIGHTS=1
+export VLLM_TPU_ERGO_SP_EMBED_RS=1
 
 vllm serve Amazon-FMR/Ergo \
   --dtype bfloat16 \
@@ -445,10 +465,11 @@ vllm serve Amazon-FMR/Ergo \
 > - **Streaming weights with megakernel enabled:** If loading from remote storage via `--load-format runai_streamer`, pass `--additional-config '{"megakernel":{"options":{"weights_dir":"/path/to/local/Ergo"}}}'` pointing to a local directory containing the checkpoint safetensors shards so the megakernel loader can read them directly.
 > - **Required megakernel flags:** `--block-size 128` is required for `VLLM_TPU_MEGAKERNEL=ergo` and `ergo_dp4`. Both megakernels support `num_speculative_tokens` in `{3, 4, 5}` (with `ergo_dp4` covering up to `c=32` at `K=3`/`K=4` and `c=24` at `K=5`). Omit `VLLM_TPU_MEGAKERNEL` for `K=7` high-throughput serving or 8-chip `v7x-16` slices.
 > - **Reference high-throughput uncached (`hit=0%`, `v7x-32`, 16 chips, `TP=8, DP=4 + EP=32`):**
->   - `8K/1K` (`K=0`, `c=1,024`, `g12_mc4_es2`, `n=2` verified): `5,063 tok/s` (`316.5 out/chip` raw, `341.8 out/chip` steady, `ITL p50 170.1 ms`)
->   - `1K/1K` (`K=0`, `c=2,048`, `g10_mc3_es2`): `19,360 tok/s` (`1,210.0 out/chip` raw, `1,247.1 out/chip` steady, `30,096 tok/s` peak decode)
->   - `1K/1K` (`K=7`, `c=256`, `g12_mc4_es2`): `16,014 tok/s` (`1,000.9 out/chip` raw, `1,113.1 out/chip` steady, `TPOT p50 12.57 ms`, `TTFT p50 949 ms`)
->   - Quality (`lm_eval`, `temp=0.0`, full Wave 18+19 stack): `GSM8K 93.40%` (`n=1,319`, base `93.63%`), `MMLU-Pro-1K 74.60%` (`n=1,008`, base `74.40%`).
+>   - `8K/1K` (`K=0`, `c=1,024`, `g12_mc4_es2`, `n=2` verified): `5,111 tok/s` (`319.5 out/chip` raw, `ITL p50 168.9 ms`, `MAX_KV 22.3%`)
+>   - `1K/1K` (`K=0`, `c=2,048`, `g10_mc3_es2`, `n=2` verified): `20,086 tok/s` (`1,255.4 out/chip` raw, `32,076 tok/s` peak decode, `ITL p50 67.6 ms`)
+>   - `1K/1K` (`K=7`, `c=256`, `g12_mc4_es2`, `n=2` verified): `16,675 tok/s` (`1,042.2 out/chip` raw, `20,042 tok/s` peak, `TPOT p50 12.4 ms`, `TTFT p50 904–954 ms`)
+>   - `8K/1K` (`K=7`, `c=64`, `g12_mc4_es2`): `2,352 tok/s` (`147.0 out/chip` raw, `TPOT p50 22.2 ms`)
+>   - Quality (`lm_eval`, `temp=0.0`, Wave 19 `R-7` stack): `GSM8K 94.16%` (`HND`) / `93.93%` (`NHD`) vs `93.63%` base; `MMLU-Pro-1K 76.19%` (`HND`) / `74.80%` (`NHD`) vs `74.40%` base.
 > - **Reference megakernel 1K/1K uncached real-text performance (`v7x-32`, 16 chips, earlier revision):**
 >   - `c=1` (`TP=32` megakernel, `K=5`): `607 tok/s` (`674 tok/s/user` mean, `TPOT 1.48 ms`)
 >   - `c=4` (`TP=32` megakernel, `K=5`): `1,154 tok/s` (`323 tok/s/user` mean)
