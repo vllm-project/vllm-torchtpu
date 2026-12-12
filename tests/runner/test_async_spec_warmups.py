@@ -152,6 +152,33 @@ def test_substitution_precompile_runs_under_no_grad(recorded):
     assert not any(recorded["substitute"] + recorded["fused"])
 
 
+def test_fused_substitution_is_warmed_at_every_source_shape(monkeypatch):
+    """The fused substitution and draft extraction is warmed at every token
+    bucket and every source the previous step can park, int32 and int64: the
+    [n, 1] tokens of each request bucket and the async drafter's
+    _async_spec_source_rows windows of 1 + K."""
+    calls = []
+
+    def fused(input_ids, indices, next_tokens, logits_indices, target_indices):
+        calls.append((input_ids.shape[0], tuple(next_tokens.shape), next_tokens.dtype))
+        return input_ids, input_ids[: target_indices.shape[0]]
+
+    monkeypatch.setattr(runner_mod, "_substitute_placeholder_token", lambda i, *_: i)
+    monkeypatch.setattr(runner_mod, "_substitute_and_extract_draft_token_ids", fused)
+    monkeypatch.setattr(runner_mod, "synchronize_tensors", lambda *_a, **_k: None)
+    TPUModelRunner._precompile_substitute_placeholder_token(_runner())
+    sources = [(n, 1) for n in NUM_REQS_PADDINGS] + [(MAX_NUM_REQS * (1 + K),)]
+    assert sorted(calls, key=str) == sorted(
+        (
+            (num_tokens, shape, dtype)
+            for num_tokens in NUM_TOKENS_PADDINGS
+            for shape in sources
+            for dtype in (torch.int32, torch.int64)
+        ),
+        key=str,
+    )
+
+
 def test_non_spec_chunk_padding_is_warmed_at_every_request_bucket(monkeypatch):
     calls = []
 

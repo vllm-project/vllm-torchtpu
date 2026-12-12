@@ -836,3 +836,50 @@ def test_prepare_inputs_pcp_ignores_unmapped_async_spec_results(
         torch.testing.assert_close(
             runner.position_ids[:16].cpu(), torch.arange(16, 32, dtype=torch.int32)
         )
+
+
+def test_prepare_inputs_subtracts_rejected_drafts_by_previous_position():
+    """A step after an async verify step (K = 1): req0 and req1 continue from
+    positions 1 and 0 of the previous step, req2 is new. Each continuing
+    request loses its own rejected count (req1's draft was rejected) from its
+    sequence length and positions; req2 keeps its own. One pass over the batch
+    gives the substitution indices the same (position, tokens) pairs, and the
+    staged-products bound lets only the continuing requests' lengths drop."""
+    scheduled = [2, 2, 1]
+    runner = _make_runner(
+        num_computed_tokens=[8, 8, 4],
+        prompt_tokens=[8, 8, 4],
+        scheduled_tokens=scheduled,
+        token_paddings=[16],
+        pcp_size=1,
+    )
+    runner.scheduler_config.async_scheduling = True
+    runner.speculative_config = SimpleNamespace(num_speculative_tokens=1)
+    runner.spec_decode_manager = SpeculativeDecodingManager(runner)
+    runner._pre_async_results = AsyncPreResults(
+        req_ids=["req1", "req0"],
+        next_tokens_tpu=torch.zeros(4, dtype=torch.int32),
+        request_seq_lens=[],
+        discard_sampled_tokens_req_indices=[],
+        req_id_to_index_copy={"req0": 1, "req1": 0},
+        # By previous position: req1 rejected its draft, req0 kept it.
+        spec_decode_num_rejected_tokens=torch.tensor([1, 0], dtype=torch.int32),
+    )
+    seen = []
+
+    def substitution_indices(*_args, sub_pairs=None):
+        seen.append(sub_pairs)
+        return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
+
+    runner._prepare_async_token_substitution_indices = substitution_indices
+
+    TPUModelRunner._prepare_inputs(runner, _scheduler_output(scheduled), 0, 0)
+
+    ctx = runner._attn_metadata_builder_ctx
+    assert ctx.seq_lens[:3].tolist() == [10, 9, 5]
+    assert runner.position_ids[:5].tolist() == [8, 9, 7, 8, 4]
+    assert seen == [((1, 2), (0, 2), (None, 1))]
+    seq_lens_np, max_rejected, sub_mask = ctx.mamba_seq_lens_bounds
+    assert seq_lens_np.tolist() == [10, 10, 5]
+    assert max_rejected == 1
+    assert sub_mask.tolist() == [True, True, False]
