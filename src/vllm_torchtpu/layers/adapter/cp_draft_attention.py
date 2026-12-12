@@ -915,6 +915,15 @@ def attend_pages(
             for req in step_reqs:
                 run(rows_out(req - 2 * group, oslot(req)), "wait")
 
+        # Per half, a page row's position past its page's first block start
+        # (`page_key_positions`): the same for every page.
+        page_lane = jax.lax.broadcasted_iota(jnp.int32, (1, page_rows), 1)
+        lane_pos = [
+            (page_lane * halves + half) // page_size * head_ranks * page_size
+            + (page_lane * halves + half) % page_size
+            for half in range(halves)
+        ]
+
         def attend(j):
             r = step_reqs[j]
             cache_len = cache_ref[r]
@@ -943,15 +952,11 @@ def attend_pages(
                     )
                 return pos
 
-            def page_key_positions(half):
-                """`key_positions` of ``col``, built one page (``page_rows``
-                lanes) at a time."""
-                local = jax.lax.broadcasted_iota(jnp.int32, (1, page_rows), 1)
-                token_head = local * halves + half
+            def page_key_positions(half, base):
+                """`key_positions` of ``col`` minus ``base``, built one page
+                (``page_rows`` lanes) at a time from `lane_pos`."""
                 parts = [
-                    (blocks_ref[r * num_cols + c] + token_head // page_size * head_ranks)
-                    * page_size
-                    + token_head % page_size
+                    lane_pos[half] + (blocks_ref[r * num_cols + c] * page_size - base)
                     for c in range(num_cols)
                 ]
                 return jnp.concatenate(parts, axis=1) if num_cols > 1 else parts[0]
@@ -973,7 +978,7 @@ def attend_pages(
                 return jnp.concatenate(parts, axis=0) if num_cols > 1 else parts[0]
 
             # Token t sees positions p with cache_len + t - (window - 1) <= p
-            # < cache_len (none past q_len): with d = p - cache_len + window - 1,
+            # < cache_len (none past q_len): with d = p - first_seen,
             # t <= d < window - 1. The column bound folds into d (-1 past it)
             # and the rows that see nothing into t (window - 1), so the
             # [rows, keys] mask is one compare.
@@ -981,15 +986,17 @@ def attend_pages(
             sees = (q_tok < qlen_ref[r]) & (q_tok < sliding_window - 1)
             tok_bound = jnp.where(sees, q_tok, sliding_window - 1)
 
-            def visible_keys(k_pos):
-                d = k_pos - first_seen
+            def visible_keys(d):
                 d = jnp.where(d < sliding_window - 1, d, -1)
                 return d >= tok_bound
 
             scores, values = [], []
             for half in range(halves):
-                k_pos = page_key_positions(half) if "pagemask" in opt else key_positions(col, half)
-                visible = visible_keys(k_pos)
+                if "pagemask" in opt:
+                    d = page_key_positions(half, first_seen)
+                else:
+                    d = key_positions(col, half) - first_seen
+                visible = visible_keys(d)
                 if "x_nobias" in opt:
                     visible = True
                 k = unpack(kv_u32, 2 * half)[:, :head_dim].astype(mxu_dtype)
