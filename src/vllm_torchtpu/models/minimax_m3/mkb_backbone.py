@@ -73,6 +73,33 @@ def skip_tokens(spec: str | None = None) -> frozenset:
 
 
 SKIP_TOKENS = skip_tokens()
+
+
+# The runner's token buckets (arm_route_large records them after arm): the SKIP_TOKENS intervals' bounds.
+PADDINGS: dict = {"p": ()}
+
+
+def skip_windows(skip=None, paddings=None) -> tuple:
+    """Each skipped step size s as an open interval (lo, hi) holding no other compile bucket: lo / hi are the
+    buckets next to s (none known: s -/+ 8, the decode tile). applies() tests lo < T < hi, never s <= T <= s: on
+    the trace at hint T = s the two bounds pin the dynamic token dim to s, a specialization Dynamo refuses
+    ("Constraints violated (L['input_ids'].size()[0])"); the open interval's range [lo + 1, hi - 1] does not
+    collapse and holds the same buckets (s alone), so the trace still serves only that bucket. Plain loops over
+    python ints only: Dynamo runs this inside the trace (no max(..., default=))."""
+    skip = SKIP_TOKENS if skip is None else skip
+    pads = PADDINGS["p"] if paddings is None else paddings
+    out = []
+    for s in sorted(skip):
+        lo, hi = s - 8, s + 8
+        found_lo = found_hi = False
+        for p in pads:
+            if p < s and (not found_lo or p > lo):
+                lo, found_lo = p, True
+            if p > s and (not found_hi or p < hi):
+                hi, found_hi = p, True
+        out.append((lo, hi))
+    return tuple(out)
+
 MODES = ("full", "attn", "layout")
 ATTN_KINDS = ("c16", "c32split", "c32ns")
 C32_KINDS = ("c32split", "c32ns")
@@ -269,8 +296,9 @@ def applies(model: Any, num_tokens: int) -> bool:
     # no T % 8 test: a divisibility guard on the symbolic T would specialize the compile range's trace
     if plan is None or plan.mode == "layout" or not max(MIN_TOKENS, 1) <= num_tokens <= MAX_TOKENS:
         return False
-    # bound comparisons only, as the window's (the same static shape guard; no data-dependent test)
-    if any(s <= num_tokens <= s for s in SKIP_TOKENS):
+    # bound comparisons only, as the window's (the same static shape guard; no data-dependent test); open
+    # intervals between the neighbour buckets: an equality would specialize the dynamic token dim (skip_windows)
+    if any(lo < num_tokens < hi for lo, hi in skip_windows()):
         return False
     attn = plan.sites[0].layer.self_attn
     md = get_forward_context().attn_metadata
@@ -341,6 +369,7 @@ def arm_route_large(model: Any, paddings) -> int | None:
     """Runner, after arm(): whether ROUTE_LARGE routes this model's large-class steps. Returns the large-class
     q_len bound (the runner then routes) or None, logging why not; sets route_large() for the layer traces."""
     _ROUTE["on"] = False
+    PADDINGS["p"] = tuple(sorted({int(p) for p in (paddings or ())}))
     if not getattr(envs, "TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE", False):
         return None
     holder = plan_holder(model)
@@ -1479,6 +1508,24 @@ def c32_prologue_padded(raw, meta_in=C32_META_IN, plan_out=C32_PLAN_OUT):
     return fn
 
 
+def c32_prologue_shapes(raw, shapes, kind: str, meta_in=C32_META_IN):
+    """The c32 / c32ns prologue fake: `raw`'s output shapes at T = MAX_TOKENS (`shapes`: the step's static shapes
+    with positions at MAX_TOKENS). The prologue mirrors the served indexer's table-runs decode tiles only, a property
+    of the block-table geometry (pages per request = max-model-len / page size / DCP, per split part), not of the
+    step: a geometry without them (e.g. --max-model-len 65536 at c32split: 64 pages per part < the 128-page groups)
+    can never run this kind, so the fake names the geometry and the remedy instead of the indexer's message."""
+    try:
+        return jax.eval_shape(raw, *shapes)
+    except NotImplementedError as e:
+        bt = shapes[meta_in.index("block_tables")].shape[0]
+        ns = shapes[meta_in.index("seq_lens")].shape[0]
+        raise RuntimeError(
+            f"TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND={kind}: the block tables ({ns} requests x {bt // max(ns, 1)} "
+            f"pages per rank) do not fit the served indexer's table-runs decode tiles the MKB prologue mirrors "
+            f"({e}). Serve a larger --max-model-len (c32 served: 1048576; c32split needs >= 131072, 262144 for the "
+            f"served pages256 groups; the mkb_ab harness default AB_MAX_MODEL_LEN=65536 is too small)") from e
+
+
 def _c32_statics(attn: Any, n: int) -> dict:
     _, topk, _, _ = attn.msa_config
     return dict(lanes=n // int(attn.dcp_size), dcp=int(attn.dcp_size), topk=int(topk),
@@ -1493,7 +1540,7 @@ def build_c32_prologue_op(mesh, axis: str, *, lanes: int, dcp: int, topk: int, d
         # positions may be T-sized (symbolic): never read its size
         shapes = [jax.ShapeDtypeStruct((MAX_TOKENS,) if i == ipos else tuple(int(d) for d in a.shape), _jdt(a.dtype))
                   for i, a in enumerate(args)]
-        res = jax.eval_shape(raw, *shapes)
+        res = c32_prologue_shapes(raw, shapes, "c32split", C32_META_IN)
         return tuple(torch.empty(r.shape, dtype=_tdt(r.dtype), device=args[0].device) for r in res)
 
     return _jax_op("pallas::minimax_m3_mkb_c32_prologue", mesh, c32_prologue_padded(raw), C32_META_IN,
@@ -1795,7 +1842,7 @@ def build_ns_prologue_op(mesh, axis: str, *, dcp: int, topk: int, decode_rows: i
         # positions may be T-sized (symbolic): never read its size
         shapes = [jax.ShapeDtypeStruct((MAX_TOKENS,) if i == ipos else tuple(int(d) for d in a.shape), _jdt(a.dtype))
                   for i, a in enumerate(args)]
-        res = jax.eval_shape(raw, *shapes)
+        res = c32_prologue_shapes(raw, shapes, "c32ns", NS_META_IN)
         return tuple(torch.empty(r.shape, dtype=_tdt(r.dtype), device=args[0].device) for r in res)
 
     return _jax_op("pallas::minimax_m3_mkb_c32ns_prologue", mesh, ns_prologue_padded(raw), NS_META_IN,

@@ -209,3 +209,20 @@ def test_applies_window_0_224(monkeypatch):
     monkeypatch.setattr(forward_context, "get_forward_context", lambda: types.SimpleNamespace(attn_metadata=md))
     monkeypatch.setattr(msa_indexer, "is_prefill_step", lambda t, s, r: False)
     assert [t for t in (16, 32, 40, 48, 64, 128, 224, 240, 256) if mb.applies(model, t)] == [16, 32, 40, 48, 64, 128, 224]
+
+
+@pytest.mark.parametrize("pps,ok", [(256, False), (512, True), (1024, True), (4096, True)])
+def test_c32_prologue_fake_block_table_geometry(pps, ok):
+    """The prologue op's fake at the per-rank step shapes of --max-model-len = pps * 128 * DCP 2: the mkb_ab
+    harness default 65536 (256 pages per rank, 64 per split part < the indexer's 128-page groups) has no table-runs
+    decode tiles, so c32split cannot run there; the fake names the geometry (RuntimeError) instead of the indexer's
+    NotImplementedError. The served 1048576 (4096) and >= 131072 trace."""
+    meta = dict(_meta(mb.MAX_TOKENS), block_tables=((S * pps,), I32), cos_sin_cache=((pps * 256, 64), BF16))
+    shapes = [jax.ShapeDtypeStruct(*meta[nm]) for nm in mb.C32_META_IN]
+    raw = mb._c32_prologue_fn(**STATICS)
+    if ok:
+        res = mb.c32_prologue_shapes(raw, shapes, "c32split")
+        assert len(res) == len(mb.C32_PLAN_OUT)
+    else:
+        with pytest.raises(RuntimeError, match="max-model-len"):
+            mb.c32_prologue_shapes(raw, shapes, "c32split")
