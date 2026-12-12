@@ -565,6 +565,14 @@ def _split_query(q: jax.Array) -> jax.Array:
     return jnp.concatenate([hi, lo], axis=1)
 
 
+def _fp8_query(q: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """f32 ``[Bq, D]`` -> (`_split_query` of each row scaled to `_FP8_Q_MAX`,
+    the ``[Bq, 1]`` row scales that undo it)."""
+    amax = jnp.max(jnp.abs(q), axis=1, keepdims=True)  # [Bq, 1]
+    amax = jnp.where(amax > 0, amax, 1.0)
+    return _split_query(q * (_FP8_Q_MAX / amax)), amax * (1.0 / _FP8_Q_MAX)
+
+
 def _chunk_maxima_split(q_split, page_keys, num_pages, scale_cols=None) -> jax.Array:
     """`_chunk_maxima` for a query tile given as `_split_query`: one page per
     MXU row, ``[k_j | k_j] @ [hi | lo]^T`` (fp8 keys), a contraction of ``2 D``
@@ -890,6 +898,8 @@ def _kernel_v3(
     issue_chunks=_DMA_ISSUE_CHUNKS,
     pages_per_tile=False,
     max_num_seqs=0,
+    prologue=None,
+    row_scale_ref=None,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -910,6 +920,10 @@ def _kernel_v3(
     `pages_per_tile`: `seq_pages_ref` holds each tile's pages (fewer than its
     request's when its rows see fewer, `_class_scores`' `visible_lens`), and
     `max_num_seqs` sizes the block-table rows.
+
+    `row_scale_ref` (fp8 queries): `q_ref` already holds `_fp8_query`'s split
+    rows ``[Bq, 2 D]`` and this ref their scales ``[1, Bq]``. `prologue` runs
+    in every step after step 0 issues its first page copies.
     """
     slots, pages_per_step, rows, head_dim = buf.shape
     ahead = slots - 1
@@ -1029,6 +1043,8 @@ def _kernel_v3(
             defer_refs[1][1] = (entry0 & _GROUP_MASK) * pages_per_step
             defer_refs[1][2] = 0
 
+    if prologue is not None:
+        prologue()
     base, live = group(step)
     next_base, next_live = ahead_group(step + ahead)
     if defer:
@@ -1045,12 +1061,13 @@ def _kernel_v3(
             (q * (_FP8_Q_MAX / amax)).astype(jnp.float8_e4m3fn), 4
         )
         row_scale = amax * (1.0 / _FP8_Q_MAX)  # [Bq, 1]
+    elif row_scale_ref is not None:
+        # q_ref holds the split query rows, read where each chunk's dot uses
+        # them; row_scale_ref their [1, Bq] scales.
+        assert fp8_q and not transposed, "split query rows: fp8 row-major tiles"
+        q_pair, row_scale = None, None
     elif fp8_q:
-        q = q_ref[...].astype(jnp.float32)
-        amax = jnp.max(jnp.abs(q), axis=1, keepdims=True)  # [Bq, 1]
-        amax = jnp.where(amax > 0, amax, 1.0)
-        q_pair = _split_query(q * (_FP8_Q_MAX / amax))  # [Bq, 2 D]
-        row_scale = amax * (1.0 / _FP8_Q_MAX)  # [Bq, 1]
+        q_pair, row_scale = _fp8_query(q_ref[...].astype(jnp.float32))  # [Bq, 2 D]
     elif unpaired:
         q_pair = q_ref[...].astype(jnp.bfloat16)  # [Bq, D]
         row_scale = None
@@ -1172,12 +1189,14 @@ def _kernel_v3(
         else:
             maxima = _chunk_maxima_unpaired if unpaired else _chunk_maxima
         m = maxima(
-            q_pair,
+            q_ref[...] if row_scale_ref is not None else q_pair,
             page_keys,
             chunk,
             scale_cols if folded and (fp8_q or token_scores) else None,
         )
-        if row_scale is not None:
+        if row_scale_ref is not None:
+            m = m * row_scale_ref[...]
+        elif row_scale is not None:
             m = m * row_scale.T
         if transposed:
             o_ref[:, pl.ds(first, chunk)] = m.T
@@ -1342,6 +1361,8 @@ def _kernel_v3_tiles(
     osems,  # DMA semaphores [2] of the score copies
     q_buf,  # [2, 2 tiles * Bq, D] query rows of the lead tile, double-buffered
     q_sems,  # DMA semaphores [2] of the query copies
+    q_split,  # [tiles * Bq, 2 D] fp8 the lead tile's split query rows
+    q_scale,  # [1, tiles * Bq] f32 their row scales
     *,
     tiles,
     **options,
@@ -1355,7 +1376,9 @@ def _kernel_v3_tiles(
     The lead tile's query rows are copied from HBM while the previous lead
     tile's steps run. A copy that would pass the last row reads the last
     ``tiles * Bq`` rows instead, and the step's rows start inside it; the
-    rows past the last one read the buffers' zero second halves."""
+    rows past the last one read the buffers' zero second halves. The rows
+    are split into fp8 terms once per lead tile, at its first step, for all
+    of its page groups' steps."""
     step, num_steps = pl.program_id(0), pl.num_programs(0)
     pages_per_step = buf.shape[1]
     rows = q_buf.shape[1] // 2
@@ -1385,12 +1408,20 @@ def _kernel_v3_tiles(
 
     slot = q_slot_ref[step]
     prev = q_slot_ref[jnp.maximum(step - 1, 0)]
-    pl.when((step == 0) | (slot != prev))(lambda: q_copy(step).wait())
     nxt = jnp.minimum(step + 1, num_steps - 1)
     pl.when((step + 1 < num_steps) & (q_slot_ref[nxt] != slot))(
         lambda: q_copy(nxt).start()
     )
-    q_ref = q_buf.at[slot, pl.ds(q_rows(step)[1], rows)]
+
+    def split_rows():
+        # At a lead tile's first step, behind step 0's first page copies.
+        @pl.when((step == 0) | (slot != prev))
+        def _():
+            q_copy(step).wait()
+            q = q_buf[slot, pl.ds(q_rows(step)[1], rows)].astype(jnp.float32)
+            split, scale = _fp8_query(q)
+            q_split[...] = split
+            q_scale[...] = scale.T
 
     def copies(s, par):
         entry = work_ref[s]
@@ -1420,11 +1451,13 @@ def _kernel_v3_tiles(
         tile_seq_ref,
         block_tables_ref,
         seq_pages_ref,
-        q_ref,
+        q_split,
         cache_ref,
         obuf.at[parity],
         buf,
         sems,
+        row_scale_ref=q_scale,
+        prologue=split_rows,
         **options,
     )
     count, cps = copies(step, parity)
@@ -1931,6 +1964,8 @@ def _class_scores(
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.VMEM((2, 2 * tiles_per_step * block_q, head_dim), q_tokens.dtype),
                 pltpu.SemaphoreType.DMA((2,)),
+                pltpu.VMEM((tiles_per_step * block_q, 2 * head_dim), jnp.float8_e4m3fn),
+                pltpu.VMEM((1, tiles_per_step * block_q), jnp.float32),
             ]
             pages = tile_pages if pages_per_tile else seq_pages
             operands = (
