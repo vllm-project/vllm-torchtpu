@@ -154,6 +154,8 @@ if TYPE_CHECKING:
     USE_MOE_TP_DECODE_NVFP4_KERNEL: bool = False
     FUSED_MOE_PREFILL_NVFP4_KERNEL: bool = False
     FUSED_MOE_PREFILL_NVFP4_ACT_MODE: str = "w4a16"
+    FUSED_MOE_PREFILL_NVFP4_ONE_CORE: bool = False
+    FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS: int = 2048
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
     USE_PHASED_PROFILER: bool = False
     TPU_KERNEL_ITER_MODE: bool = False
@@ -210,6 +212,7 @@ if TYPE_CHECKING:
     TPU_PP_HANDOFF_DEPTH: int = 2
     TPU_PP_EARLY_LOAD_COMPLETION: bool = False
     TPU_STAGE_TIMING_LOG_INTERVAL: float = 0.0
+    TPU_ENGINE_STEP_TIMING_LOG_INTERVAL: float = 0.0
     TPU_ROPE_CACHE_TRUNCATE: bool = False
     TPU_ROPE_CACHE_ROW_MAJOR: bool = True
     TPU_MLA_ROPE_NEOX_PERMUTE: bool = True
@@ -1738,6 +1741,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "FUSED_MOE_PREFILL_NVFP4_ACT_MODE": env_with_choices(
         "FUSED_MOE_PREFILL_NVFP4_ACT_MODE", "w4a16", ["w4a16", "w4a8"]
     ),
+    # Serve prefill / mixed buckets of at least
+    # FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS tokens on MoE layers that run
+    # TP1 with no EP (e.g. one chip per pipeline stage) and hold unpacked
+    # K-major FP4 routed experts with the one-core W4A8 build of
+    # fused_moe_prefill_nvfp4 (layers/adapter/moe_prefill_one_core.py) instead
+    # of the GMM W4A16 path; smaller buckets keep the GMM path. Each stage logs
+    # its admission ("one-core MoE prefill: armed A/M ..."). Default off.
+    "FUSED_MOE_PREFILL_NVFP4_ONE_CORE": env_bool("FUSED_MOE_PREFILL_NVFP4_ONE_CORE"),
+    # The smallest bucket FUSED_MOE_PREFILL_NVFP4_ONE_CORE serves with the
+    # one-core kernel, as a bucket_gate_edge lower gate: 2048 runs it at 2048
+    # and 4096 on the 512 / 1024 / 2048 / 4096 ladder. 0 or 1 is every bucket.
+    "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS": env_nonnegative_int(
+        "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS", 2048
+    ),
     # SparseCore MoE gather-reduce (combine) kernel version used by
     # fused_moe_gmm. "v2" is the default; "v1" selects the legacy kernel and
     # "v3" selects the destination-major prototype.
@@ -2060,6 +2077,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # every runner logs per-window sums of its stage timings that no TPU KV
     # connector exports (runner/stage_timing_log.py).
     "TPU_STAGE_TIMING_LOG_INTERVAL": env_float("TPU_STAGE_TIMING_LOG_INTERVAL", 0.0),
+    # Seconds; 0 (default) disables. The engine core logs, once per interval,
+    # the host time of its step function, schedule(), the KV connector's
+    # build_connector_meta(), update_from_output() and its waits on device
+    # results, aggregated; nothing per step (core/engine_step_timing.py).
+    "TPU_ENGINE_STEP_TIMING_LOG_INTERVAL": env_float(
+        "TPU_ENGINE_STEP_TIMING_LOG_INTERVAL", 0.0
+    ),
     # Enable pre-compile rotation to speed up the startup time.
     "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
     # Under TPU_PARALLEL_PRECOMPILE, take a subgraph's ranges biggest first,

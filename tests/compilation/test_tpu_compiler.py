@@ -73,6 +73,51 @@ class TestTpuCompilerCache:
 
         assert disabled != enabled
 
+    def test_tpu_hash_covers_the_one_core_moe_prefill_flags(self):
+        """FUSED_MOE_PREFILL_NVFP4_ONE_CORE swaps the routed-expert kernel at
+        the gated buckets, and its MIN_TOKENS moves the gate: both change the
+        compiled programs, so both must change the key."""
+        from vllm_torchtpu.compilation.tpu_compiler import (
+            _TPU_COMPILE_ENV_IGNORED,
+            compute_tpu_compilation_hash,
+        )
+
+        names = {
+            "FUSED_MOE_PREFILL_NVFP4_ONE_CORE",
+            "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS",
+        }
+        assert not names & _TPU_COMPILE_ENV_IGNORED
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            with patch.dict(os.environ, {"FUSED_MOE_PREFILL_NVFP4_ONE_CORE": "0"}):
+                off = compute_tpu_compilation_hash(self._config())
+            with patch.dict(os.environ, {"FUSED_MOE_PREFILL_NVFP4_ONE_CORE": "1"}):
+                on = compute_tpu_compilation_hash(self._config())
+            with patch.dict(
+                os.environ,
+                {
+                    "FUSED_MOE_PREFILL_NVFP4_ONE_CORE": "1",
+                    "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_MIN_TOKENS": "1024",
+                },
+            ):
+                on_1024 = compute_tpu_compilation_hash(self._config())
+
+        assert len({off, on, on_1024}) == 3
+
+    def test_runtime_hash_covers_the_one_core_moe_prefill_op(self):
+        """layers/adapter is listed file by file, so the op's module needs its
+        own entry: its body picks the kernel by token count."""
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        source_root = Path(tpu_compiler.__file__).resolve().parents[2]
+        hashed = {
+            path.relative_to(source_root).as_posix()
+            for path in tpu_compiler._iter_runtime_cache_key_files(source_root)
+        }
+        assert "vllm_torchtpu/layers/adapter/moe_prefill_one_core.py" in hashed
+
     def test_tpu_hash_ignores_the_phased_profiler_switch(self):
         """Selecting a profiler must not bust the compile cache: otherwise a
         profiled run recompiles everything, and so does the next plain one."""

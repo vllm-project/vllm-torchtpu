@@ -26,7 +26,13 @@ from vllm.v1.engine.core import EngineCoreProc
 
 import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, utils
-from vllm_torchtpu.worker.tpu_worker import TPUWorker, _configure_tpu_process_env
+from vllm_torchtpu.worker import tpu_worker as tpu_worker_module
+from vllm_torchtpu.worker.tpu_worker import (
+    TPUWorker,
+    _configure_tpu_process_env,
+    _hbm_stage_label,
+    _log_hbm_after_warm_up,
+)
 
 
 def test_configure_tpu_process_env_sets_world_size_only_for_multiple_ranks(monkeypatch):
@@ -397,6 +403,9 @@ def test_warmup_restores_runtime_threads_without_overriding_user_choice(
     worker = SimpleNamespace(
         model_runner=SimpleNamespace(capture_model=capture_model),
         compilation_config=SimpleNamespace(compilation_time=0.0),
+        devices=[],
+        rank=0,
+        profile_rank=0,
     )
     previous_threads = torch.get_num_threads()
     try:
@@ -435,6 +444,9 @@ def test_warmup_drops_traced_module_refs_before_freezing_heap():
     worker = SimpleNamespace(
         model_runner=SimpleNamespace(capture_model=lambda: None),
         compilation_config=SimpleNamespace(compilation_time=0.0),
+        devices=[],
+        rank=0,
+        profile_rank=0,
     )
     with (
         patch("vllm_torchtpu.worker.tpu_worker.set_torch_threads_for_runtime"),
@@ -611,6 +623,164 @@ def _run_spawn_probes():
             process.join(5)
         for _, connection in connections:
             connection.close()
+
+
+def test_log_hbm_after_warm_up_logs_in_use_free_and_limit_per_device(monkeypatch):
+    gib = utils.GBYTES
+    info = {"tpu:0": (2 * gib, 96 * gib), "tpu:1": (gib // 2, 96 * gib)}
+    monkeypatch.setattr(
+        tpu_worker_module.torch.accelerator,
+        "get_memory_info",
+        lambda device: info[device],
+    )
+    monkeypatch.setattr(tpu_worker_module, "_optional_memory_fields", lambda device: [])
+    log = MagicMock()
+    monkeypatch.setattr(tpu_worker_module, "logger", log)
+
+    _log_hbm_after_warm_up(["tpu:0", "tpu:1"], rank=7, label="pp=7/8 | tpu_rank=7")
+
+    assert log.warning.call_count == 0
+    lines = [c.args[0] % c.args[1:] for c in log.info.call_args_list]
+    assert lines == [
+        (
+            "HBM after warm-up | rank=7 | pp=7/8 | tpu_rank=7 | device=tpu:0 | "
+            "in_use=94.000 GiB | free=2.000 GiB | limit=96.000 GiB"
+        ),
+        (
+            "HBM after warm-up | rank=7 | pp=7/8 | tpu_rank=7 | device=tpu:1 | "
+            "in_use=95.500 GiB | free=0.500 GiB | limit=96.000 GiB"
+        ),
+    ]
+
+
+def test_log_hbm_after_warm_up_adds_the_allocator_fields_the_runtime_reports(
+    monkeypatch,
+):
+    gib = utils.GBYTES
+    monkeypatch.setattr(
+        tpu_worker_module.torch.accelerator,
+        "get_memory_info",
+        lambda device: (gib, 96 * gib),
+    )
+    monkeypatch.setattr(
+        tpu_worker_module,
+        "_optional_memory_fields",
+        lambda device: [
+            ("memory_reserved", 9 * gib),
+            ("max_memory_allocated", 97 * gib // 2),
+        ],
+    )
+    log = MagicMock()
+    monkeypatch.setattr(tpu_worker_module, "logger", log)
+
+    _log_hbm_after_warm_up(["tpu"], rank=0, label="pp=0/8 | tpu_rank=0")
+
+    line = log.info.call_args.args[0] % log.info.call_args.args[1:]
+    assert line.endswith(
+        "| limit=96.000 GiB | memory_reserved=9.000 GiB | "
+        "max_memory_allocated=48.500 GiB"
+    )
+
+
+def test_optional_memory_fields_skips_what_the_runtime_lacks_or_refuses(
+    monkeypatch,
+):
+    gib = utils.GBYTES
+    accel = tpu_worker_module.torch.accelerator
+    for name in tpu_worker_module._HBM_OPTIONAL_FIELDS:
+        monkeypatch.delattr(accel, name, raising=False)
+    monkeypatch.setattr(accel, "memory_reserved", lambda device: 2 * gib, raising=False)
+
+    def refuse(device):
+        raise RuntimeError("not supported on this backend")
+
+    monkeypatch.setattr(accel, "max_memory_reserved", refuse, raising=False)
+
+    assert tpu_worker_module._optional_memory_fields("tpu") == [
+        ("memory_reserved", 2 * gib)
+    ]
+
+
+def test_log_hbm_after_warm_up_warns_and_continues_when_info_is_unavailable(
+    monkeypatch,
+):
+    gib = utils.GBYTES
+
+    def get_memory_info(device):
+        if device == "tpu:0":
+            raise RuntimeError("no memory info")
+        return (gib, 96 * gib)
+
+    monkeypatch.setattr(
+        tpu_worker_module.torch.accelerator, "get_memory_info", get_memory_info
+    )
+    monkeypatch.setattr(tpu_worker_module, "_optional_memory_fields", lambda device: [])
+    log = MagicMock()
+    monkeypatch.setattr(tpu_worker_module, "logger", log)
+
+    _log_hbm_after_warm_up(["tpu:0", "tpu:1"], rank=0, label="pp=?")
+
+    assert log.warning.call_count == 1
+    assert "memory info unavailable" in log.warning.call_args.args[0]
+    assert log.info.call_count == 1
+    assert log.info.call_args.args[3] == "tpu:1"
+
+
+def test_hbm_stage_label_reads_the_pp_group(monkeypatch):
+    monkeypatch.setattr(
+        tpu_worker_module,
+        "get_pp_group",
+        lambda: SimpleNamespace(rank_in_group=7, world_size=8),
+    )
+    assert _hbm_stage_label(23) == "pp=7/8 | tpu_rank=23"
+
+    def no_group():
+        raise AssertionError("pipeline model parallel group is not initialized")
+
+    monkeypatch.setattr(tpu_worker_module, "get_pp_group", no_group)
+    assert _hbm_stage_label(None) == "pp=? | tpu_rank=None"
+
+
+def test_compile_or_warm_up_model_logs_hbm_as_its_last_step(monkeypatch):
+    order = []
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.devices = ["tpu"]
+    worker.rank = 3
+    worker.profile_rank = 11
+    worker.speculative_config = None
+    worker.model_runner = SimpleNamespace(capture_model=lambda: order.append("capture"))
+    worker.compilation_config = SimpleNamespace(compilation_time=0.0)
+    monkeypatch.setattr(
+        tpu_worker_module, "set_torch_threads_for_runtime", lambda: None
+    )
+    monkeypatch.setattr(
+        tpu_worker_module, "maybe_attach_gc_debug_callback", lambda: None
+    )
+    monkeypatch.setattr(
+        tpu_worker_module, "freeze_gc_heap", lambda: order.append("freeze")
+    )
+    monkeypatch.setattr(
+        tpu_worker_module, "_release_free_host_heap", lambda: order.append("release")
+    )
+    monkeypatch.setattr(
+        tpu_worker_module,
+        "get_pp_group",
+        lambda: SimpleNamespace(rank_in_group=3, world_size=8),
+    )
+    monkeypatch.setattr(
+        tpu_worker_module,
+        "_log_hbm_after_warm_up",
+        lambda devices, rank, label: order.append(("hbm", tuple(devices), rank, label)),
+    )
+
+    worker.compile_or_warm_up_model()
+
+    assert order == [
+        "capture",
+        "freeze",
+        "release",
+        ("hbm", ("tpu",), 3, "pp=3/8 | tpu_rank=11"),
+    ]
 
 
 if __name__ == "__main__":
