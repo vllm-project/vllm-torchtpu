@@ -293,6 +293,56 @@ class _GranuleStateRef(BaseBufferedRef):
 
     # Where this state's region starts in a unified-pool row, in granules.
     offset: int = dataclasses.field(default=0, metadata=dict(static=True))
+    # Wide unified-pool fp32 recurrent states (d_v > num_lanes) are stored as
+    # contiguous head-major `(num_v_heads, d_v // num_lanes, k_rows, num_lanes)`
+    # panels so each DMA stays aligned to one 128-lane tile without changing the
+    # `d_v == num_lanes` layout or adding an in-VMEM shuffle.
+    panel_major: bool = dataclasses.field(default=False, metadata=dict(static=True))
+
+    def _start_panel_copies(
+        self,
+        hbm_ref: jax.Ref,
+        vmem_ref: jax.Ref,
+        *,
+        state_idx: jax.Array,
+        dma_size: jax.Array,
+        vmem_idx: int,
+        window_pos: int,
+        sem: Any,
+        to_vmem: bool,
+    ) -> None:
+        num_lanes = self.cfg.num_lanes
+        num_v_heads, k_rows, v_head_dim = vmem_ref.shape[2:]
+        num_panels = v_head_dim // num_lanes
+        hbm_granules = granule_view(hbm_ref, hbm_ref.shape[:1], num_lanes)
+        for h in range(num_v_heads):
+            for p in range(num_panels):
+                granule_offset = self.offset + (h * num_panels + p) * k_rows
+                hbm_slice = hbm_granules.at[
+                    pl.ds(state_idx, dma_size),
+                    pl.ds(granule_offset, k_rows),
+                    0,
+                    :,
+                ]
+                if to_vmem:
+                    vmem_slice = vmem_ref.at[
+                        vmem_idx,
+                        pl.ds(0, dma_size),
+                        h,
+                        :,
+                        pl.ds(p * num_lanes, num_lanes),
+                    ]
+                    src, dst = hbm_slice, vmem_slice
+                else:
+                    vmem_slice = vmem_ref.at[
+                        pl.ds(vmem_idx, dma_size),
+                        window_pos,
+                        h,
+                        :,
+                        pl.ds(p * num_lanes, num_lanes),
+                    ]
+                    src, dst = vmem_slice, hbm_slice
+                pltpu.make_async_copy(src, dst, sem).start()
 
     def _granule_width(self, ref: jax.Ref) -> int:
         """Number of 32-bit words per DMA granule (see `granule_view`).
@@ -301,8 +351,9 @@ class _GranuleStateRef(BaseBufferedRef):
         its last (lane) axis stays intact. That gives three cases:
 
           * Unified pool: 128 words (one lane row). Region offsets are in lane
-            rows, and `ref` is the KV pool, not the state. The wrapper requires
-            d_v == 128 for the unified pool.
+            rows, and `ref` is the KV pool, not the state. Recurrent states with
+            `d_v > num_lanes` set `panel_major=True` and transfer one 128-lane
+            column panel at a time via `_start_panel_copies`.
           * Dense, last axis of exactly 128 words: one row per granule.
           * Dense, last axis > 128 words: the whole row, since one row already
             spans several tiles. This covers an fp32 recurrent state with
@@ -353,10 +404,12 @@ class StateInBufferedRef(_GranuleStateRef):
         vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
         p_id = grid_indices[0]
 
-        width = self._granule_width(src_ref)
-        vmem_ref = granule_view(vmem_ref, vmem_ref.shape[:2], width)
-        src_ref = granule_view(src_ref, src_ref.shape[:1], width)
-        num_granules = vmem_ref.shape[2]
+        num_granules = 0
+        if not self.panel_major:
+            width = self._granule_width(src_ref)
+            vmem_ref = granule_view(vmem_ref, vmem_ref.shape[:2], width)
+            src_ref = granule_view(src_ref, src_ref.shape[:1], width)
+            num_granules = vmem_ref.shape[2]
 
         for idx in range(self.cfg.seq_tile_size):
             is_first_tile = self.metadata_ref.p_id_is_first_tile[p_id, idx]
@@ -369,13 +422,25 @@ class StateInBufferedRef(_GranuleStateRef):
             read_ckpt = self.metadata_ref.s_idx_to_read_offset[s_idx]
             state_idx = self._ckpt_state_idx(s_idx, read_ckpt)
 
-            pltpu.make_async_copy(
-                src_ref.at[
-                    pl.ds(state_idx, dma_size), pl.ds(self.offset, num_granules)
-                ],
-                vmem_ref.at[idx, pl.ds(0, dma_size)],
-                sem,
-            ).start()
+            if self.panel_major:
+                self._start_panel_copies(
+                    src_ref,
+                    vmem_ref,
+                    state_idx=state_idx,
+                    dma_size=dma_size,
+                    vmem_idx=idx,
+                    window_pos=0,
+                    sem=sem,
+                    to_vmem=True,
+                )
+            else:
+                pltpu.make_async_copy(
+                    src_ref.at[
+                        pl.ds(state_idx, dma_size), pl.ds(self.offset, num_granules)
+                    ],
+                    vmem_ref.at[idx, pl.ds(0, dma_size)],
+                    sem,
+                ).start()
 
     def wait_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         assert self.sem_recvs is not None
@@ -426,10 +491,12 @@ class StateOutBufferedRef(_GranuleStateRef):
         vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
         p_id = grid_indices[0]
 
-        width = self._granule_width(dst_ref)
-        vmem_ref = granule_view(vmem_ref, vmem_ref.shape[:2], width)
-        dst_ref = granule_view(dst_ref, dst_ref.shape[:1], width)
-        num_granules = vmem_ref.shape[2]
+        num_granules = 0
+        if not self.panel_major:
+            width = self._granule_width(dst_ref)
+            vmem_ref = granule_view(vmem_ref, vmem_ref.shape[:2], width)
+            dst_ref = granule_view(dst_ref, dst_ref.shape[:1], width)
+            num_granules = vmem_ref.shape[2]
 
         for idx in range(self.cfg.seq_tile_size):
             is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx]
@@ -445,13 +512,25 @@ class StateOutBufferedRef(_GranuleStateRef):
                 should_write = jnp.logical_and(is_last_tile, t < num_ckpts)
                 dma_size = jnp.where(should_write, 1, 0)
                 state_idx = self._ckpt_state_idx(s_idx, t)
-                pltpu.make_async_copy(
-                    vmem_ref.at[pl.ds(idx, dma_size), t],
-                    dst_ref.at[
-                        pl.ds(state_idx, dma_size), pl.ds(self.offset, num_granules)
-                    ],
-                    sem,
-                ).start()
+                if self.panel_major:
+                    self._start_panel_copies(
+                        dst_ref,
+                        vmem_ref,
+                        state_idx=state_idx,
+                        dma_size=dma_size,
+                        vmem_idx=idx,
+                        window_pos=t,
+                        sem=sem,
+                        to_vmem=False,
+                    )
+                else:
+                    pltpu.make_async_copy(
+                        vmem_ref.at[pl.ds(idx, dma_size), t],
+                        dst_ref.at[
+                            pl.ds(state_idx, dma_size), pl.ds(self.offset, num_granules)
+                        ],
+                        sem,
+                    ).start()
 
             if self.metadata_ref.s_idx_to_prefill_ckpt_row is not None:
                 assert self.cfg.mode == config.GDNMode.PER_SEQ
@@ -463,13 +542,25 @@ class StateOutBufferedRef(_GranuleStateRef):
                 ckpt_idx = jnp.maximum(
                     self.metadata_ref.s_idx_to_prefill_ckpt_index[s_idx], 0
                 )
-                pltpu.make_async_copy(
-                    vmem_ref.at[pl.ds(idx, dma_size), 0],
-                    dst_ref.at[
-                        pl.ds(ckpt_idx, dma_size), pl.ds(self.offset, num_granules)
-                    ],
-                    sem,
-                ).start()
+                if self.panel_major:
+                    self._start_panel_copies(
+                        dst_ref,
+                        vmem_ref,
+                        state_idx=ckpt_idx,
+                        dma_size=dma_size,
+                        vmem_idx=idx,
+                        window_pos=0,
+                        sem=sem,
+                        to_vmem=False,
+                    )
+                else:
+                    pltpu.make_async_copy(
+                        vmem_ref.at[pl.ds(idx, dma_size), 0],
+                        dst_ref.at[
+                            pl.ds(ckpt_idx, dma_size), pl.ds(self.offset, num_granules)
+                        ],
+                        sem,
+                    ).start()
 
     def wait_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         assert self.sem_sends is not None
@@ -592,6 +683,7 @@ def create_allocs(
         cfg=cfg,
         metadata_ref=metadata_ref,
     )
+    recurrent_panel_major = cfg.is_shared and cfg.v_head_dim > cfg.num_lanes
     conv_in_alloc = state_in_partial(
         spec=block_spec_partial(block_shape=(cfg.seq_tile_size, 1, *conv_shape)),
         dtype_or_type=cfg.dtypes.conv_state,
@@ -601,6 +693,7 @@ def create_allocs(
         spec=block_spec_partial(block_shape=(cfg.seq_tile_size, 1, *recurrent_shape)),
         dtype_or_type=jnp.uint32,
         offset=cfg.recurrent_hbm_offset,
+        panel_major=recurrent_panel_major,
     )
     conv_out_alloc = state_out_partial(
         spec=block_spec_partial(
@@ -615,6 +708,7 @@ def create_allocs(
         ),
         dtype_or_type=jnp.uint32,
         offset=cfg.recurrent_hbm_offset,
+        panel_major=recurrent_panel_major,
     )
 
     return (

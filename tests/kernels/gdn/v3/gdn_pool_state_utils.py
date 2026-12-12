@@ -22,8 +22,11 @@ kernel's layout:
   `bitcast(uint32)` packs along the pool's second-minor (sublane) axis, so a
   pool row `(..., packing, lanes)` yields one word per lane.
 * The recurrent (SSM) state starts at granule 0. An fp32 state is stored as
-  is; a bf16 state packs row pairs per word (row 2r in the low half, row
-  2r + 1 in the high half of lane l), the way a ref bitcast packs it.
+  is when d_v <= 128; a wider fp32 state (d_v a multiple of 128) is stored
+  head-major and panel-major, `(num_v_heads, d_v // 128, d_k, 128)`, so each
+  DMA moves whole 128-lane panels. A bf16 state packs row pairs per word
+  (row 2r in the low half, row 2r + 1 in the high half of lane l), the way a
+  ref bitcast packs it.
 * The fp32 conv state starts at the granule right after the recurrent
   state; see `GDNConfig.conv_hbm_offset`.
 
@@ -121,7 +124,16 @@ def _recurrent_words(recurrent, recurrent_dtype):
     if jnp.dtype(recurrent_dtype) == jnp.bfloat16:
         return pack_bf16_rows(recurrent)
     assert jnp.dtype(recurrent_dtype) == jnp.float32, recurrent_dtype
-    return jnp.asarray(recurrent, jnp.float32).view(jnp.uint32)
+    arr = jnp.asarray(recurrent, jnp.float32)
+    d_v = arr.shape[-1]
+    if d_v > WORDS_PER_GRANULE:
+        assert d_v % WORDS_PER_GRANULE == 0, arr.shape
+        num_panels = d_v // WORDS_PER_GRANULE
+        # Wide fp32 recurrent states live in head-major, panel-major order:
+        # [..., num_v_heads, num_panels, d_k, WORDS_PER_GRANULE].
+        arr = arr.reshape(*arr.shape[:-1], num_panels, WORDS_PER_GRANULE)
+        arr = jnp.swapaxes(arr, -3, -2)
+    return arr.view(jnp.uint32)
 
 
 def write_states(pool, ssm, conv, idx, *, split, recurrent_dtype=jnp.float32):
@@ -161,6 +173,18 @@ def read_states(
             num_v_heads, d_k, d_v = recurrent_shape
             packed = take_words(words, idx, 0, (num_v_heads, d_k // 2, d_v), jnp.uint32)
             ssm = unpack_bf16_rows(packed)
+        elif recurrent_shape[-1] > WORDS_PER_GRANULE:
+            num_v_heads, d_k, d_v = recurrent_shape
+            assert d_v % WORDS_PER_GRANULE == 0, recurrent_shape
+            num_panels = d_v // WORDS_PER_GRANULE
+            panels = take_words(
+                words,
+                idx,
+                0,
+                (num_v_heads, num_panels, d_k, WORDS_PER_GRANULE),
+                recurrent_dtype,
+            )
+            ssm = jnp.swapaxes(panels, -3, -2).reshape(idx.shape[0], *recurrent_shape)
         else:
             ssm = take_words(words, idx, 0, recurrent_shape, recurrent_dtype)
         conv = take_words(
