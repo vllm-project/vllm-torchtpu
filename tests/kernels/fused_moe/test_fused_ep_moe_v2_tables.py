@@ -460,7 +460,7 @@ def test_slab_scatter_set_builds_the_add_tables(
     "chip,on_tensorcore",
     [
         ("TPU_7X", False),  # SparseCore 2 x 16: XLA offloads the scatter-add
-        ("TPU_8T", False),  # 2 x 16
+        ("TPU_8T", False),
         ("TPU_V6E", False),  # 2 x 16
         ("TPU_V5P", False),  # 4 x 16: four SparseCores, all full
         ("TPU_8I", True),  # <= 4 SparseCore subcores: scatters stay on TensorCore
@@ -493,7 +493,7 @@ def test_scale_slab_budget_follows_the_chips_smem(smem, tokens, fits):
 
 @pytest.mark.parametrize(
     "ep,t_local,g_local,topk",
-    GEOMETRIES + [pytest.param(32, 48, 16, 10, id="qwen38_ep32_g16_t48")],
+    GEOMETRIES + [pytest.param(32, 48, 16, 10, id="ep32_g16_t48")],
 )
 @pytest.mark.parametrize("routing", ["uniform", "skewed", "padded"])
 @pytest.mark.parametrize("seed", [0, 1])
@@ -562,7 +562,7 @@ def _sender_payloads(idx, scale_bits, *, ep, t_local, topk, block):
 
 @pytest.mark.parametrize(
     "ep,t_local,g_local,topk",
-    GEOMETRIES + [pytest.param(32, 48, 16, 10, id="qwen38_ep32_g16_t48")],
+    GEOMETRIES + [pytest.param(32, 48, 16, 10, id="ep32_g16_t48")],
 )
 @pytest.mark.parametrize("routing", ["uniform", "skewed", "padded"])
 def test_slab_runs_copy_out_the_scattered_tables(ep, t_local, g_local, topk, routing):
@@ -631,7 +631,7 @@ def test_slab_runs_copy_out_the_scattered_tables(ep, t_local, g_local, topk, rou
 
 
 def test_token_gather_sort_keys_fit_the_served_shapes():
-    """Qwen3.8's EP32 prefill step is far inside the int32 key range."""
+    """The EP32 16k prefill step is far inside the int32 key range."""
     assert host.token_gather_sort_fits(16384, 10, e_total=512, ep=32)
     assert not host.token_gather_sort_fits(2**24, 10, e_total=512, ep=32)
 
@@ -647,7 +647,7 @@ def test_token_gather_sort_keys_stop_at_the_int32_bound():
 @pytest.mark.parametrize(
     "tokens,pays", [(1536, False), (4096, False), (8192, True), (16384, True)]
 )
-def test_slab_run_copy_pays_at_qwen38s_measured_steps(tokens, pays):
+def test_slab_run_copy_pays_at_large_ep_steps(tokens, pays):
     """At a top-10-of-512 shape, the gate selects steps at or above the cutoff."""
     assert kernel.slab_run_copy_pays(tokens, 10, e_total=512) is pays
 
@@ -896,11 +896,11 @@ def test_build_combine_kernel_rejects_oversized_smem_and_unaligned_tokens(monkey
 @pytest.mark.parametrize(
     "n_tokens,topk,e_total,want",
     [
-        # Qwen3.8 (topk 10 of 512 experts), tokens counted after the replica
-        # split: 16384 tokens fill each expert to 320 rows.
+        # Top-10 of 512 experts, tokens counted after the replica split:
+        # 16384 tokens fill each expert to 320 rows.
         (16384, 10, 512, 256),
         (16376, 10, 512, 128),
-        (8192, 10, 512, 128),  # 160 rows per expert: measured slower at 256
+        (8192, 10, 512, 128),  # 160 rows per expert
         (4096, 10, 512, 128),
         (1488, 10, 512, 128),  # full-batch decode
         # What counts is how full the experts are, not the token count: fewer,
@@ -938,7 +938,7 @@ def test_steps_below_the_cutoff_never_ask_the_gate():
         ("TPU_8I", (48, 4096, 2048), "fp4", False),
         # A format outside the table is refused, not raised on.
         ("TPU_8I", (16, 8192, 2048), "not-a-format", False),
-        # 64 MiB: Qwen3.8's 256-row build does not fit at all.
+        # 64 MiB: the 256-row build does not fit at all.
         ("TPU_7X", (16, 8192, 2048), "fp8", False),
         # Fits at the same schedule, but the chip is not one it is measured on.
         ("TPU_7X", (16, 4096, 1024), "fp8", False),

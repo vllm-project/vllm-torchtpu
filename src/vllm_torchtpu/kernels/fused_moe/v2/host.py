@@ -1040,8 +1040,8 @@ def local_slab_rows(routing, me, *, shard_stride):
 
 # The most SparseCore vector subcores (SparseCores x subcores each) a chip
 # may have and still build the slab tables on the TensorCore. Where the
-# compiler offloads a scatter-add to a full SparseCore (v7x and TPU8t: 2 x 16;
-# v6e 2 x 16; v5p 4 x 16), both slab tables stay scatter-adds: the SparseCore
+# compiler offloads a scatter-add to a full SparseCore (v7x, v6e: 2 x 16;
+# v5p: 4 x 16), both slab tables stay scatter-adds: the SparseCore
 # runs them async, beside the activation all-gather, and they cost the
 # TensorCore almost nothing. Every alternative is TensorCore work there: a
 # scatter-set (about 3x the add's wall), the scale-slab lookup kernel and the
