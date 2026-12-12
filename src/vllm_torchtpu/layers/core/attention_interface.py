@@ -1203,6 +1203,25 @@ def dcp_gather_early_dma(num_tokens: int) -> bool:
     return bool(envs.TPU_MLA_GATHER_EARLY_DMA and 0 < num_tokens <= max_tokens)
 
 
+# Decode token counts whose one-chunk call takes the fused live window prep
+# under TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK. Measured in serving (GLM-5.2, DCP8
+# decode): the 96-token steps got faster, and so did the 48 / 64-token steps
+# (measured together with TPU_DCP_LSE_SMALL_AG, which also acts there); the
+# 80-token step did not, so it keeps the unfused prep.
+FUSED_PREP_SHORT_CHUNK_TOKENS = (48, 64, 96)
+
+
+def fused_prep_short_chunk_applies(num_tokens: int) -> bool:
+    """TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK for a call of `num_tokens` tokens (a
+    static shape: decided at trace time): only the token counts in
+    `FUSED_PREP_SHORT_CHUNK_TOKENS` take the short-chunk fused prep; the
+    kernel's own gate still decides whether the call is a short one-chunk call."""
+    return bool(
+        envs.TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK
+        and num_tokens in FUSED_PREP_SHORT_CHUNK_TOKENS
+    )
+
+
 def _mixed_body_levers(value: str, kernel_v2: bool = False) -> tuple[str, ...]:
     """TPU_DCP_MLA_MIXED_BODY -> the live body's lever tuple ("1" = default set),
     plus the stage-A levers with TPU_DCP_MLA_MIXED_KERNEL_V2."""
@@ -1847,6 +1866,7 @@ def sparse_mla_attention_dcp(
             kv_write=kv_write,
             kv_write_fault=None if kv_write_fault == "wrong_owner" else kv_write_fault,
             mixed_fused_prep=envs.TPU_DCP_MLA_MIXED_FUSED_PREP,
+            fused_prep_short_chunk=fused_prep_short_chunk_applies(topk_idx.shape[0]),
             decode_row_widths=(
                 tuple(int(w) for w in envs.TPU_MLA_DECODE_ROW_WIDTHS.split(",") if w)
                 if topk_cap

@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_MIXED_BODY_SMALL: str = ""
     TPU_DCP_MLA_MIXED_MASK_IN_KERNEL: bool = False
     TPU_DCP_MLA_MIXED_FUSED_PREP: bool = False
+    TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK: bool = False
     TPU_MTP_DCP_MERGE_SMALL_A2A: bool = True
     TPU_MTP_DCP_MERGE_SMALL_A2A_MAX_TOKENS: int = 8
     TPU_VOCAB_EMBED_I32_BOUNDS: bool = True
@@ -1257,6 +1258,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rows, kv_lens and table; decode buckets unaffected.
     "TPU_DCP_MLA_MIXED_FUSED_PREP": env_bool(
         "TPU_DCP_MLA_MIXED_FUSED_PREP", default=False
+    ),
+    # With TPU_DCP_MLA_MIXED_FUSED_PREP: the fused live window prep also serves
+    # the decode calls that are one chunk of 48, 64 or 96 tokens
+    # (attention_interface.FUSED_PREP_SHORT_CHUNK_TOKENS), whose kv_lens is the
+    # leading lanes of one 128-lane row. Off: those calls keep the unfused prep
+    # and its plain gather, as before. Same rows, kv_lens and table either way.
+    # Off by default: its decode gain was measured on one model and topology
+    # only (GLM-5.2, DCP8), together with another decode change. Fold it into
+    # TPU_DCP_MLA_MIXED_FUSED_PREP once it is measured on its own and on other
+    # topologies.
+    "TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK": env_bool(
+        "TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK", default=False
     ),
     # QK pair-blocked pooled GDN conv layout: full-width states interleave
     # Q and K row-pairs per tap so a TP-rank shard's first conv token maps

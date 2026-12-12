@@ -314,6 +314,59 @@ def test_dcp_bucket64_writes_in_the_live_group_gather():
             np.testing.assert_array_equal(b[k], a[k], err_msg=f"step {i} {k}")
 
 
+def test_dcp_bucket64_fused_live_prep_bit_identical():
+    """TPU_DCP_MLA_MIXED_FUSED_PREP on the 64-token bucket, a one-chunk
+    live-group call shorter than 128 tokens, with its rows written in the
+    gather, under three configs: unfused (reference), fused with
+    TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK off (the 64-token call keeps the
+    unfused prep; the 256-token step takes the fused one), and fused with it
+    on (the fused prep serves the 64-token call too). Caches, partials and lse
+    are bit-identical to the reference's in both fused configs."""
+    _require_tpu()
+    dcp = _dcp_size()
+    if dcp < 2:
+        pytest.skip("DCP needs at least 2 devices")
+    from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_kernel
+
+    configs = {"ref": ("0", "0"), "short_off": ("1", "0"), "short_on": ("1", "1")}
+    runs = {}
+    for name, (fused, short) in configs.items():
+        jax.clear_caches()  # retrace each config, so the spy sees every prep call
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "TPU_DCP_MLA_MIXED_FUSED_PREP": fused,
+                    "TPU_DCP_MLA_FUSED_PREP_SHORT_CHUNK": short,
+                },
+            ),
+            mock.patch.object(
+                sparse_kernel,
+                "prepare_capped_window_live_fused",
+                wraps=sparse_kernel.prepare_capped_window_live_fused,
+            ) as prep_spy,
+        ):
+            res, tc, kvw = _dcp(dcp, flag=True, bucket64=True, max_tokens=64)
+            # Chunks the fused prep served (the 256-token step is eligible with
+            # the fused prep alone; the 64-token one needs the short-chunk flag).
+            calls = prep_spy.call_args_list
+            chunks = sorted({c.kwargs["chunk_size"] for c in calls})
+        runs[name] = (res, tc, kvw, chunks)
+    ref, ref_tc, ref_kvw, ref_chunks = runs["ref"]
+    off, off_tc, off_kvw, off_chunks = runs["short_off"]
+    got, got_tc, got_kvw, got_chunks = runs["short_on"]
+    # Wiring: all write in the gather; the fused configs take the fused prep,
+    # and only the short-chunk flag sends the 64-token chunk to it.
+    assert (ref_tc, ref_kvw, ref_chunks) == (0, 3, []), runs["ref"][1:]
+    assert (off_tc, off_kvw) == (0, 3), runs["short_off"][1:]
+    assert 64 not in off_chunks and 256 in off_chunks, runs["short_off"][1:]
+    assert (got_tc, got_kvw) == (0, 3) and 64 in got_chunks, runs["short_on"][1:]
+    for cand in (off, got):
+        for i, (a, b) in enumerate(zip(ref, cand)):
+            for k in ("nope", "rope", "out", "lse"):
+                np.testing.assert_array_equal(b[k], a[k], err_msg=f"step {i} {k}")
+
+
 def _rope_tokens(words, token_words):
     """A SparseCore rope cache -> u8[tokens, 64], each token's real bytes.
 
