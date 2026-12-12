@@ -383,6 +383,8 @@ def _sp_rank_view(layer, rank: int, last: bool) -> SimpleNamespace:
         post_attention_layernorm=layer.post_attention_layernorm,
         _tpu_sp_last=last,
         _tpu_sp_tp_rank=torch.tensor([rank], dtype=torch.int32),
+        # `rope_qkv_rows` is a TPU kernel.
+        _tpu_sp_rope_rows=False,
     )
 
 
@@ -495,6 +497,7 @@ def test_sequence_parallel_trace_lifts_the_upstream_trace_inputs(
     _shard_row_parallel(layer, world)
     layer._tpu_sp = patch_module._ModelSequenceParallel()
     layer._tpu_sp_last = True
+    layer._tpu_sp_rope_rows = False  # `rope_qkv_rows` is a TPU kernel
     layer.register_buffer(
         "_tpu_sp_tp_rank", torch.tensor([0], dtype=torch.int32), persistent=False
     )
@@ -641,6 +644,9 @@ def test_sequence_parallel_decision_starts_with_each_models_first_layer(
     _, _, vllm_config = tiny_text_model
     monkeypatch.setattr(patch_module, "_building", None)
     monkeypatch.setattr(patch_module, "_supports_sequence_parallel", lambda layer: True)
+    monkeypatch.setattr(
+        patch_module, "_ropes_into_attention_inputs", lambda attn: False
+    )
 
     def fake_init(self, layer_idx):
         self.layer_idx = layer_idx
@@ -687,3 +693,68 @@ def test_ordered_after_traces_on_meta_tensors():
     )
     compiled(x, dep)
     assert len(graphs) == 1
+
+
+def test_attention_input_views_give_back_q_k_v():
+    """`rope_qkv_rows`' buffers hold q in RPA v3's packed q layout and k | v
+    as `merge_kv` packs them; the views handed to the attention give back the
+    rotated q, k and v."""
+    tokens, heads, head_dim = 8, 6, 128
+    gen = torch.Generator().manual_seed(0)
+    q = torch.randn(tokens, heads * head_dim, generator=gen).to(BF16)
+    k = torch.randn(tokens, head_dim, generator=gen).to(BF16)
+    v = torch.randn(tokens, head_dim, generator=gen).to(BF16)
+    q_packed = q.view(1, tokens, heads // 2, 2, head_dim).clone()
+    kv_packed = torch.stack([k, v], dim=1).view(tokens, 1, 2, head_dim).clone()
+    got_q, got_k, got_v = patch_module._attention_input_views(q_packed, kv_packed)
+    assert torch.equal(got_q, q)
+    assert torch.equal(got_k.reshape(tokens, head_dim), k)
+    assert torch.equal(got_v.reshape(tokens, head_dim), v)
+    assert got_k.shape == got_v.shape == (tokens, 1, head_dim)
+
+
+def test_rope_qkv_rows_traces_on_meta_tensors():
+    """Like `ordered_after`: Dynamo traces calls to the prebuilt ops, whose
+    fakes give block 0's new buffers and the later blocks' updated ones."""
+    from vllm_torchtpu.layers.adapter.custom_ops import rope_qkv_op
+
+    rope_qkv_op.register_rope_qkv_ops(2)
+    qkv = torch.empty((512, 14 * 128), dtype=BF16, device="meta")
+    cos_sin = torch.empty((512, 128), dtype=BF16, device="meta")
+
+    def both_blocks(qkv, cos_sin):
+        bufs = rope_qkv_op.rope_qkv_rows(qkv, cos_sin, None, 0, 2)
+        return rope_qkv_op.rope_qkv_rows(qkv, cos_sin, bufs, 1, 2)
+
+    q, kv = both_blocks(qkv, cos_sin)
+    assert q.shape == (1, 1024, 6, 2, 128) and kv.shape == (1024, 1, 2, 128)
+    graphs = []
+
+    def backend(gm, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    torch._dynamo.reset()
+    torch.compile(both_blocks, backend=backend, fullgraph=True)(qkv, cos_sin)
+    assert len(graphs) == 1
+
+
+def test_released_rope_ropes_into_attention_inputs(monkeypatch):
+    """The served rotary embedding (TPU YaRN at the released parameters, on
+    its full-width table) takes `rope_qkv_rows`; the env switch turns it off."""
+    from vllm_torchtpu.layers.adapter import rotary_embedding as tpu_rope
+
+    monkeypatch.setattr(rotary_embedding, "_ROPE_DICT", {})
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
+        rope = get_rope(
+            128,
+            262144,
+            rope_parameters=RELEASED_TEXT_CONFIG["rope_parameters"],
+            dtype=torch.float32,
+        )
+    # The class CustomOp's out-of-tree dispatch builds on TPU.
+    rope.__class__ = tpu_rope.TPU_ROPE_CLASSES["YaRNScalingRotaryEmbedding"]
+    attn = SimpleNamespace(rotary_emb=rope, head_dim=128, do_llama_4_scaling=False)
+    assert patch_module._ropes_into_attention_inputs(attn)
+    monkeypatch.setenv("TPU_ROPE_INTO_ATTENTION_INPUTS", "0")
+    assert not patch_module._ropes_into_attention_inputs(attn)

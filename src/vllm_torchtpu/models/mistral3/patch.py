@@ -82,11 +82,17 @@ from vllm_torchtpu import env_override, envs
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed import small_all_reduce
 from vllm_torchtpu.kernels.quantized_matmul import fp8_stream
+from vllm_torchtpu.kernels.ragged_paged_attention.v3 import rope_inputs
 from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+from vllm_torchtpu.layers.adapter import rotary_embedding as tpu_rotary_embedding
 from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
 from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
     ordered_after,
     register_ordered_after_op,
+)
+from vllm_torchtpu.layers.adapter.custom_ops.rope_qkv_op import (
+    register_rope_qkv_ops,
+    rope_qkv_rows,
 )
 from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
@@ -95,6 +101,7 @@ from vllm_torchtpu.layers.adapter.linear_common import (
 )
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.rope_in_graph import RopeInGraphSpec, eval_spec_cos_sin
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -150,13 +157,18 @@ def _use_chunked_overlap(layer: MistralDecoderLayer, hidden: torch.Tensor) -> bo
     )
 
 
-def _row_chunks(x: torch.Tensor, num_chunks: int) -> tuple[torch.Tensor, ...]:
+def _row_chunk(x: torch.Tensor, num_chunks: int, i: int) -> torch.Tensor:
+    if num_chunks == 1:
+        return x
     # The last chunk takes the rest of the rows, so concatenating the chunks
     # gives back x's own symbolic row count.
     size = x.shape[0] // num_chunks
-    starts = [i * size for i in range(num_chunks)]
-    ends = [*starts[1:], x.shape[0]]
-    return tuple(x.narrow(0, a, b - a) for a, b in zip(starts, ends, strict=True))
+    end = x.shape[0] if i == num_chunks - 1 else (i + 1) * size
+    return x.narrow(0, i * size, end - i * size)
+
+
+def _row_chunks(x: torch.Tensor, num_chunks: int) -> tuple[torch.Tensor, ...]:
+    return tuple(_row_chunk(x, num_chunks, i) for i in range(num_chunks))
 
 
 def _attention_output(
@@ -168,6 +180,66 @@ def _attention_output(
         attn_scale = attn._get_llama_4_attn_scale(positions)
         q = (q * attn_scale).to(q.dtype)
     return attn.attn(q, k, v)
+
+
+def _ropes_into_attention_inputs(attn: MistralAttention) -> bool:
+    """Whether sequence-parallel row chunks of this attention can have their
+    q and k rotated by `rope_qkv_rows`, straight into the attention kernel's
+    input layouts: the rotary embedding is the TPU FP32 NeoX rotation of
+    whole heads, whose arithmetic that kernel repeats, on `[cos | sin]` rows
+    evaluated in-graph or read from a full-width table. Decided at layer
+    init; the chunk's rows and heads are checked per trace
+    (`rope_inputs.supports`)."""
+    rope = cast("Any", attn.rotary_emb)
+    if not (
+        envs.TPU_ROPE_INTO_ATTENTION_INPUTS
+        and tpu_rotary_embedding.uses_fp32_rotation(rope)
+        and rope.is_neox_style
+        and rope.rotary_dim == attn.head_dim
+        and not attn.do_llama_4_scaling
+    ):
+        return False
+    spec = getattr(rope, "_in_graph_spec", None)
+    if spec is None:
+        # Not compacted (`_maybe_compact_neox_rope_cache`).
+        return rope.cos_sin_cache.shape[-1] == attn.head_dim
+    return (
+        isinstance(spec, RopeInGraphSpec)
+        and spec.is_neox_style
+        and not spec.is_mrope
+        and spec.rotary_dim == attn.head_dim
+    )
+
+
+def _cos_sin_rows(
+    attn: MistralAttention, positions: torch.Tensor, qkv: torch.Tensor
+) -> torch.Tensor:
+    """`[cos | sin]` rows of `positions` as the rotary embedding's forward
+    gives them for a query of `qkv`'s dtype: evaluated in-graph
+    (`in_graph_spec_forward`) or read from the table (`_rotary_forward_fp32`)."""
+    rope = cast("Any", attn.rotary_emb)
+    spec = getattr(rope, "_in_graph_spec", None)
+    if spec is None:
+        return rope._match_cos_sin_cache_dtype(qkv).index_select(0, positions)
+    return eval_spec_cos_sin(
+        spec, positions, qkv.dtype if spec.match_query_dtype else spec.cache_dtype
+    )
+
+
+def _attention_input_views(
+    q_packed: torch.Tensor, kv_packed: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """q, k and v from `rope_qkv_rows`' buffers, as views: XLA folds the
+    attention kernel's own reshape of q, and its concatenation of k and v along
+    the head, back into the buffers."""
+    num_tokens = kv_packed.shape[0]
+    kv_rows = kv_packed.view(num_tokens, 1, -1)
+    head_dim = kv_packed.shape[-1]
+    return (
+        q_packed.view(num_tokens, -1),
+        kv_rows[..., :head_dim],
+        kv_rows[..., head_dim:],
+    )
 
 
 def _mlp_stream_sites(mlp: MistralMLP) -> bool:
@@ -579,6 +651,7 @@ def _patched_layer_init(self: MistralDecoderLayer, *args: Any, **kwargs: Any) ->
     if _building.enabled and _supports_sequence_parallel(self):
         fp8_linear_op.register_fp8_linear_ops()
         register_ordered_after_op()
+        register_rope_qkv_ops(_SP_NUM_CHUNKS)
     else:
         _building.enabled = False
     if _building.norm_linear and _supports_norm_linear(self):
@@ -587,10 +660,17 @@ def _patched_layer_init(self: MistralDecoderLayer, *args: Any, **kwargs: Any) ->
     else:
         _building.norm_linear = False
     layer._tpu_sp = _building
+    layer._tpu_sp_rope_rows = _building.enabled and _ropes_into_attention_inputs(
+        self.self_attn
+    )
     num_layers = get_current_vllm_config().model_config.hf_text_config.num_hidden_layers
     layer._tpu_sp_last = self.layer_idx == num_layers - 1
     if layer._tpu_sp_last and _building.enabled:
-        logger.info("Mistral 3: sequence-parallel decoder layers on large buckets.")
+        logger.info(
+            "Mistral 3: sequence-parallel decoder layers on large buckets "
+            "(rope into attention inputs: %s).",
+            layer._tpu_sp_rope_rows,
+        )
 
 
 def _sequence_parallel_chunks(layer: MistralDecoderLayer, num_tokens: int) -> int:
@@ -644,7 +724,16 @@ def _sequence_parallel_forward(
         residuals = [r for _, r in normed]
     qkv_chunks: list[torch.Tensor] = []
     rows_prev: torch.Tensor | None = None
-    for h in hidden_chunks:
+    rope_rows = (
+        num_chunks > 1
+        and cast("Any", layer)._tpu_sp_rope_rows
+        and rope_inputs.supports(
+            chunk_tokens, attn.num_heads, attn.num_kv_heads, attn.head_dim
+        )
+    )
+    # (q, kv) in the attention kernel's input layouts, filled chunk by chunk.
+    attn_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
+    for i, h in enumerate(hidden_chunks):
         if rows_prev is not None:
             # Chunk i quantizes after chunk i-1's all-gather, so XLA does not
             # fuse the chunks' quantizations into one op that waits for the
@@ -652,13 +741,23 @@ def _sequence_parallel_forward(
             # earlier chunks' gathers and qkv_proj run while it is in flight.
             h = ordered_after(h, rows_prev)
         rows_prev, scales = dense_sequence_parallel.quantize_all_gather(h, chunk_tokens)
-        qkv_chunks.append(
-            dense_sequence_parallel.apply_prequantized_fp8_linear(
-                attn.qkv_proj, rows_prev, scales
-            )
+        qkv = dense_sequence_parallel.apply_prequantized_fp8_linear(
+            attn.qkv_proj, rows_prev, scales
         )
-    qkv = torch.cat(qkv_chunks)
-    attn_out = _attention_output(attn, positions, qkv)
+        if not rope_rows:
+            qkv_chunks.append(qkv)
+            continue
+        # Each chunk is rotated right after its qkv_proj, so the rotation runs
+        # while the next chunk's all-gather is in flight. `positions` is cut
+        # only here: vLLM's split graph orders its inputs by first use, and
+        # every other trace first uses it after the qkv weights.
+        chunk_positions = _row_chunk(positions, num_chunks, i)
+        cos_sin = _cos_sin_rows(attn, chunk_positions, qkv)
+        attn_inputs = rope_qkv_rows(qkv, cos_sin, attn_inputs, i, num_chunks)
+    if attn_inputs is not None:
+        attn_out = attn.attn(*_attention_input_views(*attn_inputs))
+    else:
+        attn_out = _attention_output(attn, positions, torch.cat(qkv_chunks))
     assert attn.o_proj.quant_method is not None
     assert mlp.down_proj.quant_method is not None
     outputs: list[torch.Tensor] = []

@@ -255,6 +255,15 @@ def _static_tier1_forward(
     return _rotary_forward_fp32(self, positions, query, key)
 
 
+def uses_fp32_rotation(module: torch.nn.Module) -> bool:
+    """Whether `module` is a TPU rotary embedding whose forward is this
+    file's FP32 rotation: `[cos | sin]` rows evaluated in-graph or read from
+    its table, then `rope_in_graph.rotate_fp32`."""
+    cls = type(module)
+    forwards = {cls.forward_native, cls.forward_oot, cls.forward_tpu}
+    return forwards <= {_static_tier1_forward, _rotary_forward_fp32}
+
+
 def _all_subclasses(cls: type) -> set[type]:
     out: set[type] = set()
     for sub in cls.__subclasses__():

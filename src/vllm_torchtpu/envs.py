@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     TPU_ATTN_MOE_OVERLAP: bool = False
     TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER: bool = False
     TPU_K3_SP_PREFILL: bool = False
+    TPU_ROPE_INTO_ATTENTION_INPUTS: bool = True
     TPU_DCP_MLA_TOPK_CAP: int = 0
     TPU_DCP_MLA_TOPK_CAP_CHUNK: int = 256
     TPU_DCP_LSE_MERGE_A2A: bool = False
@@ -473,6 +474,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Opt in to K3 TP32/EP32 sequence-parallel prefill.
     "TPU_K3_SP_PREFILL": env_bool("TPU_K3_SP_PREFILL", default=False),
+    # Mistral 3 sequence-parallel layers: rotate each row chunk's q and k with
+    # a Pallas kernel that writes them straight into the attention kernel's
+    # input layouts (rope_inputs.rope_qkv_rows). 0 = XLA rotation and packing.
+    "TPU_ROPE_INTO_ATTENTION_INPUTS": env_bool(
+        "TPU_ROPE_INTO_ATTENTION_INPUTS", default=True
+    ),
     # DCP sparse MLA (SparseCore cache layout): gather and attend this many
     # top-k slots per token instead of all `topk`; tokens owning more are
     # recomputed exactly in-kernel over all their windows

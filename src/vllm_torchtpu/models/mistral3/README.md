@@ -54,8 +54,13 @@ which Gemma 4 uses too). On buckets of at least 256 tokens per rank a chunk
 optimization barriers (`ordered_after`), a chunk's attention reduce-scatter
 is issued after the previous chunk's MLP all-gather and its MLP
 reduce-scatter after the previous chunk's, so each runs on the SparseCore
-beside another chunk's matmuls. Otherwise it runs its per-token ops (norms,
-projections, MLP, and the residual all-reduces) on row chunks, with attention
+beside another chunk's matmuls. There, a Pallas kernel
+(`kernels/ragged_paged_attention/v3/rope_inputs.py`) rotates each chunk's q
+and k right after its `qkv_proj` and writes them straight into RPA v3's input
+layouts, in place of XLA's rotation, concatenation and packing
+(`TPU_ROPE_INTO_ATTENTION_INPUTS=0` turns it off). Otherwise it runs its
+per-token ops (norms, projections, MLP, and the residual all-reduces) on row
+chunks, with attention
 on all rows: two chunks where each chunk's all-reduce is still offloaded to
 the SparseCore (the 8192-token bucket at TP8 on tpu7x), so one chunk's
 all-reduce overlaps the other chunk's matmuls, and one chunk, the upstream
