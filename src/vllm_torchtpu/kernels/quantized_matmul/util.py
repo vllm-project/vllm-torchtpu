@@ -22,9 +22,10 @@ from jax._src import dtypes
 
 from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import TunedValue
 
-# Read by kernel.py's quantize_array and this file's quantize_block while they
-# trace (not by this file's quantize_array): True multiplies by the reciprocal
-# scale, False divides. Set before any trace; the compile hash includes it.
+# Read by this file's quantize_block while it traces (not by this file's
+# quantize_array): True multiplies by the reciprocal scale, False divides. Set
+# before any trace; the compile hash includes it. kernel.py's Pallas kernel
+# takes the mode as its static `reciprocal_scale` argument instead.
 RECIPROCAL_SCALE: bool = False
 
 

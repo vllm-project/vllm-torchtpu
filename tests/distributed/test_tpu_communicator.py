@@ -191,9 +191,12 @@ def test_replicated_sequence_parallel_rows_under_data_parallelism(
     monkeypatch.setattr(comm, "get_dp_group", lambda: dp_group)
     monkeypatch.setattr(comm, "get_tp_group", lambda: tp_group)
     monkeypatch.setattr(comm.sequence_parallel, "_ACTIVE", False)
-    monkeypatch.setattr(
-        comm.small_all_reduce_op, "dp_combine_or", lambda x, fallback: fallback(x)
-    )
+
+    def dp_combine_or(x, fallback):
+        # It arms only for a DP group that is the whole mesh (TP = 1).
+        raise AssertionError("a replicated sequence-parallel step has TP > 1")
+
+    monkeypatch.setattr(comm.small_all_reduce_op, "dp_combine_or", dp_combine_or)
     tensors = [torch.tensor([[i, i + 1]]) for i in range(count)]
     dp_group.all_gather.side_effect = lambda x, dim: torch.cat([x, x + 10], dim=dim)
     dp_group.reduce_scatter.return_value = torch.tensor([[11, 12]])
