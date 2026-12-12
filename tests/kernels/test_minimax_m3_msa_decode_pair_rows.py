@@ -226,23 +226,26 @@ def test_pair_sorted_widths_same_bits(served, reqs, pool, pps):
     _same(ref, got)
 
 
-@pytest.mark.parametrize("reqs,pool", [(8, 12), (12, 10), (16, 12)])
+@pytest.mark.parametrize("reqs,pool", [(2, 12), (8, 12), (12, 10), (16, 12)])
 def test_pair_ids_lean_starts_same_bits(served, reqs, pool):
     """Paired calls whose work list carries the pages (`token_base`) copy them
     with `_DECODE_LEAN_STARTS` (union words read past a group's pages, only
     the copies predicated): the bits of the call without it and of the
-    unpaired call (64 / 96 / 128 tokens; 96 closes its steps with a set of 4)."""
+    unpaired call (16 / 64 / 96 / 128 tokens; 96 closes its steps with a set
+    of 4; the paired one-call lse comes without its unit axis)."""
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
 
     rows = 512
     args = _inputs(np.random.default_rng(reqs * 11 + pool), 2, 4, reqs, rows, pool)
     base = jnp.asarray((np.arange(reqs * 8) // 8) * rows, jnp.int32)
-    ids = []
+    ids, lse_ranks = [], []
     orig = msa_attention_lse._attention_call
 
     def spy(*a, **k):
         ids.append(k.get("pair_ids", False))
-        return orig(*a, **k)
+        res = orig(*a, **k)
+        lse_ranks.append(res[1].ndim)
+        return res
 
     served.setattr(msa_attention_lse, "_attention_call", spy)
 
@@ -263,8 +266,10 @@ def test_pair_ids_lean_starts_same_bits(served, reqs, pool):
     ref = run("", msa_dcp.DECODE_STEP_WIDTHS, False)
     off = run("pair+rows", msa_dcp.DECODE_PAIR_STEP_WIDTHS_LARGE, False)
     ids.clear()
+    lse_ranks.clear()
     on = run("pair+rows", msa_dcp.DECODE_PAIR_STEP_WIDTHS_LARGE, True)
     assert ids and all(ids), "the paired call must take the work list's pages"
+    assert lse_ranks == [3], "the paired one-call lse has no unit axis"
     _same(ref, on)
     _same(off, on)
 

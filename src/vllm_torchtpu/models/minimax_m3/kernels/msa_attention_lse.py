@@ -2445,11 +2445,11 @@ def _attention_call(
     // tiles_per_head``'s, and `head` and `tile_offset` are unused.
 
     Writes those heads' and tokens' rows of ``(out [G * Hg, T, D], lse
-    [G, T / Bq, 1, Hg * Bq])`` (a tile's lse a lane-dense row, ``h * Bq +
-    t``): into `out` in place when given (an earlier call's
-    result), else into new arrays whose other rows are unset. A 4-bit
-    `kv_cache` takes its `scale_cache` and `scale_rows` (`_kernel`'s
-    `fp4_rows`).
+    [G, T / Bq, (1,) Hg * Bq])`` (a tile's lse a lane-dense row, ``h * Bq +
+    t``; no unit axis in paired one-call calls, `lse_unit`): into `out` in
+    place when given (an earlier call's result), else into new arrays whose
+    other rows are unset. A 4-bit `kv_cache` takes its `scale_cache` and
+    `scale_rows` (`_kernel`'s `fp4_rows`).
 
     `pair_ids` (`pair` calls): the work list's union slots carry their pages
     (`_packed_work_kernel` `table_rows`); the table is not read."""
@@ -2522,8 +2522,8 @@ def _attention_call(
             return (w // steps_per_head, *tile_block(w, *prefetch))
         return (prefetch[-2][1], *tile_block(w, *prefetch))
 
-    def lse_block(w, *prefetch):
-        return (*head_major_block(w, *prefetch), 0)
+    def lse_block(w, *prefetch):  # `lse_unit` is set with the call's `pair` below
+        return head_major_block(w, *prefetch) + (0,) * lse_unit
 
     aliased = out is not None
     in_place = (pl.BlockSpec(memory_space=pl.ANY),) * 2 if aliased else ()
@@ -2593,6 +2593,11 @@ def _attention_call(
     # themselves, the first after the call's first page copies start and the
     # next one a step ahead, instead of the pipeline's copy ahead of the body.
     q_rows = tiles_per_step * block_q
+    # A paired one-call decode call (a KV head's tiles one grid step) writes
+    # its lse as [G, tiles, Hg * Bq]: the block spans the tile axis, so it
+    # needs no unit sublane axis, whose squeeze XLA ran as a reduce after the
+    # call (decode twin: 0.6-0.7 us a layer at 16 / 32 / 64 tokens).
+    lse_unit = not (pair and steps_per_head == 1 and not aliased)
     q_manual = bool(
         _DECODE_Q_MANUAL and pair and q_in_hbm and steps_per_head
         and (steps_per_head == 1 or q_rows % 32 == 0)
@@ -2618,7 +2623,10 @@ def _attention_call(
             pl.BlockSpec(
                 (num_heads, tiles_per_step * block_q, head_dim), head_major_block
             ),
-            pl.BlockSpec((1, tiles_per_step, 1, num_heads * block_q), lse_block),
+            pl.BlockSpec(
+                (1, tiles_per_step) + (1,) * lse_unit + (num_heads * block_q,),
+                lse_block,
+            ),
         ],
         scratch_shapes=[
             # m, l, acc: rows on sublanes for `attend`, lanes for `attend_t`.
@@ -2691,12 +2699,9 @@ def _attention_call(
                 (num_q_heads, num_tokens, head_dim), _out_dtype(q.dtype)
             ),
             jax.ShapeDtypeStruct(
-                (
-                    num_q_heads // num_heads,
-                    num_tokens // block_q,
-                    1,
-                    num_heads * block_q,
-                ),
+                (num_q_heads // num_heads, num_tokens // block_q)
+                + (1,) * lse_unit
+                + (num_heads * block_q,),
                 jnp.float32,
             ),
         ],
@@ -4362,7 +4367,7 @@ def _k27_route(q, kv_cache, selected, local_page, local_limit, page_table,
 def _finish(out, num_tokens, block_q, head_major):
     out, lse = out
     num_q_heads = out.shape[0]
-    # lse [head blocks, tiles, 1, Hg * Bq] -> [T, G * Hg] (or head-major)
+    # lse [head blocks, tiles, (1,) Hg * Bq] -> [T, G * Hg] (or head-major)
     num_blocks, num_tiles = lse.shape[:2]
     if head_major:
         lse = lse.reshape(num_blocks, num_tiles, -1, block_q).transpose(0, 2, 1, 3)
