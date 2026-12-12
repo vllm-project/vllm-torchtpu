@@ -147,7 +147,7 @@ The startup memory profile never drafts, so the server sets HBM aside for probab
 | the q one verify chunk gathers | `[L, V]` | float32 |
 | one draft chunk's draft logits, held until sampling ends | `[rows * B, V]` | model dtype |
 
-For the command above (`Qwen/Qwen3-4B` with `deepseek-ai/dspark_qwen3_4b_block7`, a dense checkpoint: V = 151,936, K = B = 7, R = 512, bfloat16), assuming the default token buckets (powers of two from 16 up to `--max-num-batched-tokens`) and that every chunk holds up to 512 requests at `--max-model-len 2048`:
+For the command above (`Qwen/Qwen3-4B` with `deepseek-ai/dspark_qwen3_4b_block7`, a dense checkpoint: V = 151,936, K = B = 7, R = 512, bfloat16), assuming the default token buckets (powers of two from 16 up to `--max-num-batched-tokens`) and that every chunk holds up to 512 requests at `--max-model-len 10240`:
 
 - A full chunk drafts 512 × 7 = 3,584 tokens, which pads to the 4,096-token bucket, so rows = 4,096 // 7 = 585.
 - The longest verify chunk samples 512 × (K + 1) = 4,096 positions, so L = 4,096.
