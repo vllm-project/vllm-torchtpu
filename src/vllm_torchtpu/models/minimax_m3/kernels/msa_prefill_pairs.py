@@ -687,6 +687,7 @@ def _kernel(
         kt_vmem,
         ring_sems,
         copy_sems,
+        out_sems,
     ) = rest
     chunk_id = pl.program_id(0)
     num_heads, chunk = lse_ref.shape
@@ -700,17 +701,41 @@ def _kernel(
     )
     data_rows = msa_fp4.data_rows(kv_ring.shape[2])
     page_size = data_rows * msa_fp4.TOKENS_PER_WORD
-    num_pairs = meta_ref[_META * chunk_id]
     num_pages = meta_ref[_META * chunk_id + 1]
     full_turns = (meta_ref[_META * chunk_id + 3] + _TURN - 1) // _TURN
     turns = (meta_ref[_META * chunk_id + 4] + _TURN - 1) // _TURN
 
+    has_next = chunk_id + 1 < pl.num_programs(0)
+    # With `direct`, finish tile i's outputs [H, 128, D] take its tokens' query
+    # rows (1024-row piece i: out_tiles[i * H + h] is head h), so the next
+    # chunk's query piece i can be copied in once tile i's outputs are out.
+    piece_rows = 128 * half_heads
+    if direct:
+        out_tiles = q_vmem.bitcast(q_hbm.dtype).reshape(-1, 128, q_vmem.shape[1])
+
     def out_copy(t0):
         """The chunk's output tokens [t0, t0 + 128) (`finish`) to HBM."""
+        if direct:
+            tile = t0 // 128
+            return pltpu.make_async_copy(
+                out_tiles.at[pl.ds(tile * num_heads, num_heads)],
+                out_hbm.at[:, pl.ds(chunk_id * chunk + t0, 128)],
+                out_sems.at[tile],
+            )
         return pltpu.make_async_copy(
             out_vmem.at[:, pl.ds(t0, 128)],
             out_hbm.at[:, pl.ds(chunk_id * chunk + t0, 128)],
             copy_sems.at[2],
+        )
+
+    def q_piece(c, i):
+        """Query piece i (tokens [128 i, 128 i + 128)) of chunk c."""
+        return pltpu.make_async_copy(
+            q_hbm.bitcast(jnp.float32).at[
+                pl.ds((c * chunk + 128 * i) * half_heads, piece_rows)
+            ],
+            q_vmem.at[pl.ds(i * piece_rows, piece_rows)],
+            copy_sems.at[0],
         )
 
     def wait_outputs():
@@ -723,8 +748,7 @@ def _kernel(
         jax.lax.fori_loop(0, chunk // 128, one, 0)
 
     tokens_at = pl.ds(chunk_id * chunk, chunk)
-    if direct:  # into the rows the previous chunk's outputs leave
-        pl.when(chunk_id > 0)(wait_outputs)
+    if direct:  # later chunks' pieces start in the previous chunk's `finish`
         rows = chunk * half_heads
         q_copies = [
             pltpu.make_async_copy(
@@ -741,43 +765,65 @@ def _kernel(
         q_copies = [
             pltpu.make_async_copy(q_hbm.at[tokens_at], q_heads, copy_sems.at[0])
         ]
-    for copy in q_copies:
-        copy.start()
 
-    def list_copy(src, dst, i):
+    def start_q():
+        for copy in q_copies:
+            copy.start()
+
+    if direct:
+        pl.when(chunk_id == 0)(start_q)
+    else:
+        start_q()
+
+    def list_copy(src, dst, i, c=chunk_id):
         if len(src.shape) == 1:  # the plan's lists, chunk after chunk
-            at = pl.ds(chunk_id * dst.shape[0] + i * _COPY_WORDS, _COPY_WORDS)
+            at = pl.ds(c * dst.shape[0] + i * _COPY_WORDS, _COPY_WORDS)
         else:
-            at = (chunk_id, pl.ds(i * _COPY_WORDS, _COPY_WORDS))
+            at = (c, pl.ds(i * _COPY_WORDS, _COPY_WORDS))
         return pltpu.make_async_copy(
             src.at[at], dst.at[pl.ds(i * _COPY_WORDS, _COPY_WORDS)], copy_sems.at[1]
         )
 
-    copies = []
-    for src, dst, words in (
-        (info_hbm, info_smem, num_pairs + PAIR_BLOCK),  # a block reads 16 words
-        (page_keys_hbm, page_keys_smem, num_pages),
-        # block(j) reads word j + 1, the last turn's copies _AHEAD turns on
-        (blocks_hbm, blocks_smem, (turns + _AHEAD) * _TURN + 1),
-        (limit_hbm, limit_smem, (chunk + 1) * word_heads // _HEAD_ALIGN),
-    ):
-        count = (words + _COPY_WORDS - 1) // _COPY_WORDS
+    def list_counts(c):
+        """Chunk c's lists and their copy counts."""
+        pairs, pages = meta_ref[_META * c], meta_ref[_META * c + 1]
+        c_turns = (meta_ref[_META * c + 4] + _TURN - 1) // _TURN
+        out = []
+        for src, dst, words in (
+            (info_hbm, info_smem, pairs + PAIR_BLOCK),  # a block reads 16 words
+            (page_keys_hbm, page_keys_smem, pages),
+            # block(j) reads word j + 1, the last turn's copies _AHEAD turns on
+            (blocks_hbm, blocks_smem, (c_turns + _AHEAD) * _TURN + 1),
+            (limit_hbm, limit_smem, (chunk + 1) * word_heads // _HEAD_ALIGN),
+        ):
+            out.append((src, dst, (words + _COPY_WORDS - 1) // _COPY_WORDS))
+        return out
 
-        def start(i, carry, src=src, dst=dst):
-            list_copy(src, dst, i).start()
-            return carry
+    def start_lists(c):
+        for src, dst, count in list_counts(c):
 
-        jax.lax.fori_loop(0, count, start, 0)
-        copies.append(count)
+            def start(i, carry, src=src, dst=dst):
+                list_copy(src, dst, i, c).start()
+                return carry
 
-    out_ref[...] = jnp.zeros_like(out_ref)
-    sum_ref[...] = jnp.zeros_like(sum_ref)
+            jax.lax.fori_loop(0, count, start, 0)
+
+    def zero_accumulators():
+        out_ref[...] = jnp.zeros_like(out_ref)
+        sum_ref[...] = jnp.zeros_like(sum_ref)
+
+    if direct:  # later chunks': in the previous chunk's `finish`
+        pl.when(chunk_id == 0)(lambda: start_lists(chunk_id))
+        pl.when(chunk_id == 0)(zero_accumulators)
+    else:
+        start_lists(chunk_id)
+        zero_accumulators()
 
     def wait_list(i, carry):
         list_copy(info_hbm, info_smem, 0).wait()  # the source only sizes it
         return carry
 
-    jax.lax.fori_loop(0, sum(copies), wait_list, 0)
+    jax.lax.fori_loop(0, sum(n for *_, n in list_counts(chunk_id)), wait_list, 0)
 
     row_width = kv_ring.shape[-1]
 
@@ -1038,12 +1084,29 @@ def _kernel(
     r = jax.lax.broadcasted_iota(jnp.int32, (128, 128), 1)
     to_heads = (r == (2 * (o % 8) + (o // 8) % 2) * 8 + o // 16).astype(out_vmem.dtype)
     # out_words[h, j]: the bf16 output rows 2j (low half) and 2j + 1 of head h.
-    if direct:
-        out_words = q_vmem.reshape(num_heads, -1, head_dim)
+    if direct:  # [tiles * H, 64, D]: tile i's head h at row i * H + h
+        out_words = q_vmem.reshape(-1, 64, head_dim)
     else:
         out_words = out_vmem.bitcast(jnp.float32)
 
-    def finish(tile, carry):
+    def zero_group(t0):
+        """Tokens [t0, t0 + 16)'s accumulator rows, for the next chunk."""
+        at = pl.multiple_of(t0 * word_heads, 16 * word_heads)
+        zeros = jnp.zeros((16 * half_heads, head_dim), jnp.float32)
+        for ref in (out_ref, sum_ref):
+            for a in (0, second):
+                ref[pl.ds(at + a, 16 * half_heads), :] = zeros
+
+    # Tiles a finished tile's output copy is waited after (direct).
+    lag = 2
+
+    def next_piece(i, next_chunk):
+        """Wait tile i's output copy; then the next chunk's query piece i."""
+        out_copy(pl.multiple_of(i * 128, 128)).wait()
+        if next_chunk:
+            q_piece(chunk_id + 1, i).start()
+
+    def finish(tile, carry, next_chunk=False):
         """128 tokens, 16 at a time."""
         lse = jnp.zeros((num_heads, head_dim), jnp.float32)
         for g in range(8):
@@ -1053,6 +1116,8 @@ def _kernel(
                 (16 * num_heads, head_dim),
             )
             out = group(out_ref, t0) * (1.0 / jnp.maximum(total, tiny))
+            if next_chunk:
+                zero_group(t0)
             out = out.astype(out_vmem.dtype).reshape(16, num_heads // 8, 8, head_dim)
             for part in range(num_heads // 8):
                 # Rows t * 8 + h -> h * 16 + (t % 2) * 8 + t // 2 of 8 heads on
@@ -1068,9 +1133,14 @@ def _kernel(
                 words = (bits[:, 1] & jnp.uint32(0xFFFF0000)) | (
                     jax.lax.shift_right_logical(bits[:, 0], jnp.uint32(16))
                 )
-                out_words[
-                    pl.ds(part * 8, 8), pl.ds(pl.multiple_of(t0 // 2, 8), 8), :
-                ] = pltpu.bitcast(words, jnp.float32)
+                if direct:
+                    out_words[
+                        pl.ds(tile * num_heads + part * 8, 8), pl.ds(g * 8, 8), :
+                    ] = pltpu.bitcast(words, jnp.float32)
+                else:
+                    out_words[
+                        pl.ds(part * 8, 8), pl.ds(pl.multiple_of(t0 // 2, 8), 8), :
+                    ] = pltpu.bitcast(words, jnp.float32)
             # Token g * 16 + t's sum goes to lane g * 16 + t of its head's row:
             # a sum over the tokens' row tiles, no relayout.
             lse = lse + jnp.sum(
@@ -1083,12 +1153,28 @@ def _kernel(
             )
         lse_ref[:, pl.ds(pl.multiple_of(tile * 128, 128), 128)] = jnp.log(lse)
         out_copy(pl.multiple_of(tile * 128, 128)).start()
+        if direct:
+            pl.when(tile >= lag)(lambda: next_piece(tile - lag, next_chunk))
         return carry
 
-    if not direct:  # the previous chunk's output copies ran under its blocks
+    if direct:
+        tiles = chunk // 128
+
+        def finish_all(next_chunk):
+            if next_chunk:  # the turns are done with the lists
+                start_lists(chunk_id + 1)
+            jax.lax.fori_loop(
+                0, tiles, functools.partial(finish, next_chunk=next_chunk), 0
+            )
+            for i in range(max(0, tiles - lag), tiles):
+                next_piece(i, next_chunk)
+
+        pl.when(has_next)(lambda: finish_all(True))
+        pl.when(jnp.logical_not(has_next))(lambda: finish_all(False))
+    else:  # the previous chunk's output copies ran under its blocks
         pl.when(chunk_id > 0)(wait_outputs)
-    jax.lax.fori_loop(0, chunk // 128, finish, 0)
-    pl.when(chunk_id == pl.num_programs(0) - 1)(wait_outputs)
+        jax.lax.fori_loop(0, chunk // 128, finish, 0)
+        pl.when(chunk_id == pl.num_programs(0) - 1)(wait_outputs)
 
 
 @functools.partial(
@@ -1255,6 +1341,7 @@ def msa_sparse_attention_lse_pairs(
             pltpu.VMEM((_TURN, head_dim, head_dim), jnp.bfloat16),
             pltpu.SemaphoreType.DMA((2, _RING)),
             pltpu.SemaphoreType.DMA((3,)),
+            pltpu.SemaphoreType.DMA((chunk // 128,)),
         ],
     )
     out, lse = pl.pallas_call(
