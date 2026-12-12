@@ -56,7 +56,7 @@ jobs:
       github.repository == 'vllm-project/vllm-torchtpu' &&
       vars.UBENCH_EVAL_LIVE == 'true'
     runs-on: ubuntu-latest
-    # Strictly below GitHub's 6-hour runner limit and the 21,600s server timeout.
+    # Strictly below GitHub's 6-hour runner limit (16,800s poll budget + 20m headroom).
     timeout-minutes: 300
     steps:
       - name: Check out summary formatter
