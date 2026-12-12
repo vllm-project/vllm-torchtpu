@@ -78,6 +78,7 @@ def fused_vspace_weighted_hm(
     w_uv: jax.Array,
     w_uv_scale: jax.Array | None = None,
     *,
+    row_start: int = 0,
     out_dtype=jnp.bfloat16,
     interpret: bool | pltpu.InterpretParams = False,
 ) -> jax.Array:
@@ -87,15 +88,22 @@ def fused_vspace_weighted_hm(
     and writes heads-major ``[H, T, V]`` directly with no output transpose.
     Buckets of 512-token multiples with 16-head multiples take
     ``(block_h=16, block_t=512)`` tiles, written per head in 256-token slices.
+
+    ``o`` may hold more rows than ``w``: the kernel reads rows
+    ``[row_start, row_start + T)`` of it in place, ``T = w.shape[0]`` (a
+    sliced operand would be a copy of the slice).
     """
     out_dtype = jnp.dtype(out_dtype)
-    tokens, heads, latent_dim = o.shape
+    _, heads, latent_dim = o.shape
+    tokens = w.shape[0]
     v_head_dim = w_uv.shape[-1]
     block_t = _choose_vspace_token_block(tokens)
-    if not can_use_fused_vspace_weighted_hm(tokens, heads, latent_dim, v_head_dim):
+    if not can_use_fused_vspace_weighted_hm(
+        tokens, heads, latent_dim, v_head_dim
+    ) or not (row_start >= 0 and row_start + tokens <= o.shape[0]):
         raise ValueError(
             f"Unsupported fused_vspace_weighted_hm shape: o={o.shape}, "
-            f"w_uv={w_uv.shape}"
+            f"w={w.shape}, row_start={row_start}, w_uv={w_uv.shape}"
         )
     hb = HEAD_BLOCK
     use_f6 = tokens >= 512 and tokens % 512 == 0 and heads % 16 == 0
@@ -106,6 +114,9 @@ def fused_vspace_weighted_hm(
         block_t = 512
         t_sub = 256
         tag = "_f6"
+    if row_start % block_t:
+        raise ValueError(f"row_start {row_start} is not a multiple of {block_t}")
+    row_block = row_start // block_t
     o_bf16 = o if o.dtype == jnp.bfloat16 else o.astype(jnp.bfloat16)
     w_hm = jnp.swapaxes(w.astype(jnp.float32), 0, 1)
     try:
@@ -160,7 +171,9 @@ def fused_vspace_weighted_hm(
             out_shape=jax.ShapeDtypeStruct((heads, tokens, v_head_dim), out_dtype),
             grid=grid,
             in_specs=[
-                pl.BlockSpec((block_t, hb, latent_dim), lambda h, t: (t, h, 0)),
+                pl.BlockSpec(
+                    (block_t, hb, latent_dim), lambda h, t: (t + row_block, h, 0)
+                ),
                 pl.BlockSpec((hb, block_t), lambda h, t: (h, t)),
                 pl.BlockSpec((hb, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)),
                 pl.BlockSpec((hb, v_head_dim), lambda h, t: (h, 0)),
@@ -208,7 +221,9 @@ def fused_vspace_weighted_hm(
         out_shape=jax.ShapeDtypeStruct((heads, tokens, v_head_dim), out_dtype),
         grid=grid,
         in_specs=[
-            pl.BlockSpec((block_t, hb, latent_dim), lambda h, t: (t, h, 0)),
+            pl.BlockSpec(
+                (block_t, hb, latent_dim), lambda h, t: (t + row_block, h, 0)
+            ),
             pl.BlockSpec((hb, block_t), lambda h, t: (h, t)),
             pl.BlockSpec((hb, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)),
         ],
@@ -222,19 +237,21 @@ def fused_vspace_weighted_hm(
     )(o_bf16, w_hm, w_uv)
 
 
-@functools.partial(jax.jit, static_argnames=("out_dtype",))
+@functools.partial(jax.jit, static_argnames=("out_dtype", "row_start"))
 def vspace_weighted_heads_major_jax(
     o: jax.Array,
     w: jax.Array,
     w_uv: jax.Array,
     w_uv_scale: jax.Array | None = None,
     out_dtype=jnp.bfloat16,
+    row_start: int = 0,
 ) -> jax.Array:
-    """`o` [T, H, C] (this rank's latent partial over every head of the DCP
-    group), `w` f32[T, H] (its merge weights), `w_uv` [H, C, V] (W_UV over
-    the same H heads, in the same order), `w_uv_scale` optional [H, 1, V] ->
-    `[H, T, V]` = `where(w > 0, (o_h @ W_UV_h) * w, 0)`, heads-major, rounded
-    once to `out_dtype`.
+    """`o` [N, H, C] (this rank's latent partial over every head of the DCP
+    group), `w` f32[T, H] (the merge weights of its rows
+    `[row_start, row_start + T)`), `w_uv` [H, C, V] (W_UV over the same H
+    heads, in the same order), `w_uv_scale` optional [H, 1, V] ->
+    `[H, T, V]` = `where(w > 0, (o_h @ W_UV_h) * w, 0)` over those rows,
+    heads-major, rounded once to `out_dtype`.
 
     The projection runs on the MXU with o's dtype operands and f32
     accumulation; the weight multiplies the f32 product, so the only rounding
@@ -242,9 +259,12 @@ def vspace_weighted_heads_major_jax(
     only reaches its own (token, head) row of the product, which the where
     zeroes."""
     out_dtype = jnp.dtype(out_dtype)
-    t, h, c = o.shape
-    if w.shape != (t, h):
-        raise ValueError(f"w {w.shape} must be [{t}, {h}]")
+    _, h, c = o.shape
+    t = w.shape[0]
+    if w.shape != (t, h) or row_start + t > o.shape[0]:
+        raise ValueError(
+            f"w {w.shape} must be [T, {h}] for rows {row_start} + T of {o.shape}"
+        )
     if w_uv.shape[:2] != (h, c):
         raise ValueError(f"w_uv {w_uv.shape} must be [{h}, {c}, V]")
     if (
@@ -259,8 +279,10 @@ def vspace_weighted_heads_major_jax(
             w,
             w_uv,
             w_uv_scale,
+            row_start=row_start,
             out_dtype=out_dtype,
         )
+    o = jax.lax.slice_in_dim(o, row_start, row_start + t)
     v = jax.lax.dot_general(
         o,
         w_uv.astype(o.dtype),
@@ -286,25 +308,31 @@ def _register(out_name: str, scaled: bool) -> None:
     if scaled:
 
         def fn(
-            o: jax.Array, w: jax.Array, w_uv: jax.Array, scale: jax.Array
+            o: jax.Array,
+            w: jax.Array,
+            w_uv: jax.Array,
+            scale: jax.Array,
+            row_start: int,
         ) -> jax.Array:
             return vspace_weighted_heads_major_jax(
-                o, w, w_uv, scale, out_dtype=out_dtype
+                o, w, w_uv, scale, out_dtype=out_dtype, row_start=row_start
             )
 
-        def fake(o, w, w_uv, scale):
-            t, h, _ = o.shape
+        def fake(o, w, w_uv, scale, row_start):
+            t, h = w.shape
             return torch.empty((h, t, w_uv.shape[-1]), dtype=t_dtype, device=o.device)
 
     else:
 
-        def fn(o: jax.Array, w: jax.Array, w_uv: jax.Array) -> jax.Array:
+        def fn(
+            o: jax.Array, w: jax.Array, w_uv: jax.Array, row_start: int
+        ) -> jax.Array:
             return vspace_weighted_heads_major_jax(
-                o, w, w_uv, None, out_dtype=out_dtype
+                o, w, w_uv, None, out_dtype=out_dtype, row_start=row_start
             )
 
-        def fake(o, w, w_uv):
-            t, h, _ = o.shape
+        def fake(o, w, w_uv, row_start):
+            t, h = w.shape
             return torch.empty((h, t, w_uv.shape[-1]), dtype=t_dtype, device=o.device)
 
     name = f"pallas::dcp_vspace_weighted_hm_{out_name}" + ("_scaled" if scaled else "")
@@ -324,10 +352,11 @@ def vspace_weighted_heads_major(
     w_uv: torch.Tensor,
     w_uv_scale: torch.Tensor | None = None,
     out_dtype: torch.dtype = torch.bfloat16,
+    row_start: int = 0,
 ) -> torch.Tensor:
-    """[T, H, C], f32[T, H], W_UV [H, C, V] (+ scale) -> [H, T, V] in
-    `out_dtype` (bf16 or f32): `vspace_weighted_heads_major_jax` as a torch
-    op."""
+    """[N, H, C], f32[T, H], W_UV [H, C, V] (+ scale) -> [H, T, V] in
+    `out_dtype` (bf16 or f32) over rows `[row_start, row_start + T)` of the
+    partial: `vspace_weighted_heads_major_jax` as a torch op."""
     name = str(out_dtype).removeprefix("torch.")
     op = _OPS[(name, w_uv_scale is not None)]
     args = [
@@ -337,4 +366,4 @@ def vspace_weighted_heads_major(
     ]
     if w_uv_scale is not None:
         args.append(w_uv_scale.contiguous())
-    return op(*args)
+    return op(*args, row_start)
