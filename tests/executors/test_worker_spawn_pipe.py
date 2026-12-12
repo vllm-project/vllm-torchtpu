@@ -22,15 +22,18 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 from vllm.v1.executor import multiproc_executor
 
 import vllm_torchtpu
+from vllm_torchtpu import tpu_info
 from vllm_torchtpu.executors import worker_spawn
 from vllm_torchtpu.executors.worker_spawn import (
     _LargePipeOs,
     exclusive_spawn,
     spawn_pipe_size,
 )
+from vllm_torchtpu.worker import tpu_rank_binding
 
 # Several times the ~75 KB Qwen3.8-Flash-FP8 spawn payload, for headroom.
 _PAYLOAD = 500_000
@@ -178,10 +181,13 @@ def test_a_real_spawn_gets_the_large_pipes():
 
 @pytest.fixture
 def patched_spawn(monkeypatch):
-    """Install the worker-spawn wrapper over a fake make_worker_process."""
+    """Install the worker-spawn wrapper over a fake make_worker_process.
+
+    The binding is a fake one that names no chip, unless `real_binding`.
+    """
     calls = []
 
-    def install(make_worker_process):
+    def install(make_worker_process, real_binding=False):
         monkeypatch.setattr(
             multiproc_executor.WorkerProc,
             "make_worker_process",
@@ -205,12 +211,11 @@ def patched_spawn(monkeypatch):
                 dp_size=1,
                 local_rank_offset=0,
                 init_local_rank=local_rank,
+                chip=None,
             )
 
-        monkeypatch.setattr(
-            "vllm_torchtpu.worker.tpu_rank_binding.get_tpu_worker_binding",
-            binding,
-        )
+        if not real_binding:
+            monkeypatch.setattr(tpu_rank_binding, "get_tpu_worker_binding", binding)
         monkeypatch.setenv("VLLM_TPU_DEVICE_ORDER", "")
         vllm_torchtpu._patch_multiproc_worker_global_rank_env()
         return multiproc_executor.WorkerProc.make_worker_process
@@ -325,3 +330,139 @@ def test_the_spawn_env_is_restored_after_the_spawn(
 
     assert seen == ["3"]
     assert os.environ.get("RANK") == before
+
+
+# libtpu's chips in PCI address order on a ct6e-standard-8t (2x4) pod, with the
+# second tray out of index order too so an offset shows.
+_V6E_8T_ORDER = (2, 1, 3, 0, 7, 5, 6, 4)
+_CHIP_ENV = ("TPU_VISIBLE_CHIPS", "TPU_VISIBLE_DEVICES")
+
+
+@pytest.fixture
+def v6e_8_chip_host(monkeypatch):
+    """A v6e host whose chips are not in PCI address order."""
+    for name in _CHIP_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(tpu_info, "get_ordered_chip_ids", lambda: _V6E_8T_ORDER)
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+
+
+# What get_tpu_worker_binding reads from the environment.
+_BINDING_ENV = (
+    "TORCH_TPU_DP_SIZE",
+    "TPU_LOCAL_RANK_OFFSET",
+    "LOCAL_RANK",
+    "LOCAL_WORLD_SIZE",
+    "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+    *tpu_rank_binding._SLICE_BINDING_ENV_VARS,
+)
+
+
+@pytest.fixture
+def real_binding_spawn(patched_spawn, v6e_8_chip_host, monkeypatch):
+    """The spawn wrapper over the real get_tpu_worker_binding, on the v6e host."""
+    for name in _BINDING_ENV:
+        monkeypatch.delenv(name, raising=False)
+    install, _ = patched_spawn
+    return lambda make_worker_process: install(make_worker_process, real_binding=True)
+
+
+def _parallel_config(world_size, dp_index=0):
+    """One engine of `world_size` local chips.
+
+    For a dense DP replica, this is the config after vLLM collapses it to an
+    independent engine (ParallelConfig.reconfigure_for_independent_dp_rank):
+    data_parallel_size 1, with data_parallel_index still the replica's.
+    """
+    return SimpleNamespace(
+        world_size=world_size,
+        local_world_size=world_size,
+        prefill_context_parallel_size=1,
+        enable_expert_parallel=False,
+        data_parallel_size=1,
+        data_parallel_size_local=1,
+        data_parallel_rank=0,
+        data_parallel_rank_local=None,
+        data_parallel_index=dp_index,
+    )
+
+
+def _spawn_chip_env(install, parallel_config):
+    """What each local rank's child sees in the chip env vars."""
+    seen = []
+
+    def make_worker_process(vllm_config, local_rank, rank, *args, **kwargs):
+        seen.append(tuple(os.environ.get(name) for name in _CHIP_ENV))
+        return "handle"
+
+    spawn = install(make_worker_process)
+    config = SimpleNamespace(parallel_config=parallel_config)
+    for local_rank in range(parallel_config.local_world_size):
+        spawn(config, local_rank, local_rank)
+    return seen
+
+
+def test_a_partial_host_spawn_binds_each_rank_in_pci_order(real_binding_spawn):
+    assert _spawn_chip_env(real_binding_spawn, _parallel_config(4)) == [
+        (d, d) for d in ("2", "1", "3", "0")
+    ]
+    assert all(name not in os.environ for name in _CHIP_ENV)
+
+
+def test_a_partial_host_spawn_at_an_offset_binds_the_other_tray(
+    real_binding_spawn, monkeypatch
+):
+    monkeypatch.setenv("TPU_LOCAL_RANK_OFFSET", "4")
+
+    assert _spawn_chip_env(real_binding_spawn, _parallel_config(4)) == [
+        (d, d) for d in ("7", "5", "6", "4")
+    ]
+
+
+def test_a_whole_host_spawn_leaves_the_chip_env_alone(real_binding_spawn):
+    assert (
+        _spawn_chip_env(real_binding_spawn, _parallel_config(8)) == [(None, None)] * 8
+    )
+
+
+def test_a_dense_data_parallel_spawn_leaves_the_chip_env_to_the_worker(
+    real_binding_spawn, monkeypatch
+):
+    """DP2 x TP4 without EP, each replica's config collapsed to one engine.
+
+    TORCH_TPU_DP_SIZE still tells the binding there are two replicas, so the
+    wrapper does not put both on the first tray: it leaves the chip env alone,
+    and each replica's worker sets it from the binding's chip (tpu_worker.py),
+    a tray each in PCI address order.
+    """
+    monkeypatch.setenv("TORCH_TPU_DP_SIZE", "2")
+
+    for dp_index, chips in ((0, [2, 1, 3, 0]), (1, [7, 5, 6, 4])):
+        parallel_config = _parallel_config(4, dp_index=dp_index)
+
+        assert (
+            _spawn_chip_env(real_binding_spawn, parallel_config) == [(None, None)] * 4
+        )
+        assert [
+            tpu_rank_binding.get_tpu_worker_binding(
+                parallel_config, rank, rank, env=os.environ
+            ).chip
+            for rank in range(4)
+        ] == chips
+
+
+def test_a_set_device_order_wins_over_the_pci_order(real_binding_spawn, monkeypatch):
+    seen = []
+
+    def make_worker_process(vllm_config, local_rank, rank, *args, **kwargs):
+        seen.append(tuple(os.environ.get(name) for name in _CHIP_ENV))
+        return "handle"
+
+    spawn = real_binding_spawn(make_worker_process)
+    # After install, which clears the variable.
+    monkeypatch.setenv("VLLM_TPU_DEVICE_ORDER", "3,2,1,0")
+    config = SimpleNamespace(parallel_config=_parallel_config(4))
+    for local_rank in range(4):
+        spawn(config, local_rank, local_rank)
+
+    assert seen == [(d, d) for d in ("3", "2", "1", "0")]

@@ -1287,7 +1287,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Added to every worker's local rank when it binds to a physical chip.
     # worker/tpu_rank_binding.py reads it from the env mapping it is given.
     "TPU_LOCAL_RANK_OFFSET": env_int("TPU_LOCAL_RANK_OFFSET", 0),
-    # Physical device index per local rank ("0,2,1,3,4,6,5,7"); empty = native.
+    # Physical device index per local rank ("0,2,1,3,4,6,5,7"); empty = native,
+    # except that a slice on part of a v6e host (a single engine's, or a dense
+    # DP replica's) takes its chips in PCI address order
+    # (TpuWorkerBinding.chip). Documented in docs/reference/env_vars.md.
     "VLLM_TPU_DEVICE_ORDER": lambda: os.getenv("VLLM_TPU_DEVICE_ORDER", ""),
     # Same offset for the legacy worker init path; debug only.
     "DEBUG_TPU_LOCAL_RANK_OFFSET": env_int("DEBUG_TPU_LOCAL_RANK_OFFSET", 0),

@@ -778,20 +778,30 @@ def _patch_multiproc_worker_global_rank_env() -> None:
             order = envs.VLLM_TPU_DEVICE_ORDER
             if order:
                 device = [int(x) for x in order.split(",")][binding.local_rank]
+                source = f"VLLM_TPU_DEVICE_ORDER={order}"
+            else:
+                # Unset: the chip the binding resolved, which is set when an
+                # engine on part of a v6e host takes its chips in PCI address
+                # order (see tpu_info.py); otherwise chip r. A dense DP
+                # replica's worker sets its own chip, from the same field
+                # (tpu_worker.py).
+                device = binding.chip if binding.dp_size == 1 else None
+                source = "PCI address order"
+            if device is not None:
                 env["TPU_VISIBLE_CHIPS"] = str(device)
                 env["TPU_VISIBLE_DEVICES"] = str(device)
                 logger.info(
                     "Applied TPU patch: worker spawn env local rank %d -> device %d "
-                    "(VLLM_TPU_DEVICE_ORDER=%s)",
+                    "(%s)",
                     binding.local_rank,
                     device,
-                    order,
+                    source,
                 )
             logger.info(
                 "Applied TPU patch: worker spawn env RANK=%d LOCAL_RANK=%d "
                 "WORLD_SIZE=%d LOCAL_WORLD_SIZE=%d "
                 "(rank=%d local_rank=%d dp_rank=%d dp_size=%d offset=%d "
-                "init_local_rank=%d)",
+                "init_local_rank=%d chip=%s)",
                 binding.rank,
                 binding.local_rank,
                 binding.world_size,
@@ -802,6 +812,7 @@ def _patch_multiproc_worker_global_rank_env() -> None:
                 binding.dp_size,
                 binding.local_rank_offset,
                 binding.init_local_rank,
+                binding.chip,
             )
             # The child copies os.environ when it starts; restore the parent's
             # afterwards so this binding does not leak into the next spawn.

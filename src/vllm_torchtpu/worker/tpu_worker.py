@@ -468,9 +468,14 @@ class TPUWorker(WorkerBase):
                 # uses, so independent replicas don't contend for the same
                 # chips. Both TPU_VISIBLE_CHIPS and TPU_VISIBLE_DEVICES must
                 # be set -- TorchTPU only honors the chip pin under the
-                # RANK/WORLD_SIZE distributed bootstrap when both agree.
-                os.environ["TPU_VISIBLE_CHIPS"] = str(binding.native_local_rank)
-                os.environ["TPU_VISIBLE_DEVICES"] = str(binding.native_local_rank)
+                # RANK/WORLD_SIZE distributed bootstrap when both agree. The
+                # binding resolves the chip: this replica's ordinal on the
+                # host, or the chip at that ordinal in PCI address order when
+                # the replica's slice is part of a v6e host.
+                chip = binding.chip
+                assert chip is not None, "a dense DP binding names its chip"
+                os.environ["TPU_VISIBLE_CHIPS"] = str(chip)
+                os.environ["TPU_VISIBLE_DEVICES"] = str(chip)
                 os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] = "1"
                 init_rank = binding.init_rank
                 init_world = binding.init_world_size
@@ -482,7 +487,7 @@ class TPUWorker(WorkerBase):
                 "TPU DP worker: dp_size=%d dp_rank=%d per_engine_world=%d "
                 "self.rank=%d self.local_rank=%d -> tpu_rank=%d "
                 "tpu_local_rank=%d global_world=%d "
-                "init_local_rank=%d "
+                "init_local_rank=%d chip=%s "
                 "(vllm_init_rank=%d vllm_init_world=%d)",
                 dp_size,
                 dp_rank,
@@ -493,6 +498,7 @@ class TPUWorker(WorkerBase):
                 binding.local_rank,
                 binding.world_size,
                 binding.init_local_rank,
+                binding.chip,
                 init_rank,
                 init_world,
             )
@@ -597,10 +603,14 @@ class TPUWorker(WorkerBase):
         # rank order and a permuted group no longer reaches it. What a permuted
         # group would still do is make rank_in_group differ from the rank the
         # kernels index by, while the host splits tokens by rank_in_group --
-        # the mismatch this path exists to avoid. The ring stays good because
-        # the rank -> chip binding is already a Hamiltonian cycle: libtpu opens
-        # devices in ascending PCI order, and consecutive ranks land on
-        # ICI-adjacent chips.
+        # the mismatch this path exists to avoid. The ring is then only as good
+        # as the rank -> chip binding, which has put consecutive ranks on
+        # ICI-adjacent chips on the topologies measured (tpu_rank_binding.py).
+        # That binding is libtpu's chip index order, which need not be the PCI
+        # address order; a slice on part of a v6e host takes its chips in PCI
+        # address order instead (TpuWorkerBinding.chip), where the ring has not
+        # been measured. The spawn wrapper logs the placement ("Applied TPU
+        # patch: worker spawn env ...", _patch_multiproc_worker_global_rank_env).
         with (
             set_current_vllm_config(self.vllm_config),
             pcp_topology_order(

@@ -24,8 +24,10 @@ ring kernel walks.
 from types import SimpleNamespace
 
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 from vllm.config import ParallelConfig
 
+from vllm_torchtpu import tpu_info
 from vllm_torchtpu.worker import tpu_rank_binding as binding
 
 
@@ -286,6 +288,63 @@ def test_dense_dp_binding_keeps_native_local_rank_dp_aware_but_stays_local():
         assert b.dp_rank == dp_rank
         assert b.rank == tp_rank
         assert b.world_size == 2, "non-EP DP must stay replica-local"
+
+
+def _dense_dp_chips(dp_size, tp_size):
+    """The chip each (replica, TP rank) of a dense DP deployment names."""
+    chips = []
+    for dp_rank in range(dp_size):
+        pc = _parallel_config(
+            world_size=tp_size,
+            data_parallel_size=dp_size,
+            data_parallel_index=dp_rank,
+            enable_expert_parallel=False,
+            prefill_context_parallel_size=1,
+        )
+        chips.append(
+            [
+                binding.get_tpu_worker_binding(
+                    pc, rank=tp_rank, local_rank=tp_rank, env={}
+                ).chip
+                for tp_rank in range(tp_size)
+            ]
+        )
+    return chips
+
+
+def test_dense_dp_replicas_on_a_v6e_host_take_their_chips_in_pci_order(monkeypatch):
+    """DP2 x TP4 on the 8-chip v6e host: each replica names a 4-chip slice, so
+    it takes a tray's chips in PCI address order, as a single TP4 engine does."""
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: (2, 1, 3, 0, 7, 5, 6, 4)
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+
+    assert _dense_dp_chips(dp_size=2, tp_size=4) == [[2, 1, 3, 0], [7, 5, 6, 4]]
+
+
+def test_dense_dp_replicas_elsewhere_name_their_native_chip(monkeypatch):
+    monkeypatch.setattr(tpu_info, "get_ordered_chip_ids", lambda: None)
+
+    assert _dense_dp_chips(dp_size=2, tp_size=4) == [[0, 1, 2, 3], [4, 5, 6, 7]]
+
+
+def test_ep_dp_binding_names_no_chip(monkeypatch):
+    """EP across replicas runs one DP*TP slice, bound by LOCAL_RANK alone."""
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: (2, 1, 3, 0, 7, 5, 6, 4)
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    pc = _parallel_config(
+        world_size=2,
+        data_parallel_size=2,
+        data_parallel_index=1,
+        data_parallel_rank_local=1,
+        enable_expert_parallel=True,
+        prefill_context_parallel_size=1,
+    )
+
+    assert binding.get_tpu_worker_binding(pc, rank=1, local_rank=1, env={}).chip is None
 
 
 def test_dp_binding_rejects_unresolved_data_parallel_index():

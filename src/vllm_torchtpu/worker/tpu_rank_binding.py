@@ -38,18 +38,30 @@ Measured on tpu7x (ICI hops between consecutive PCP ranks, lower is better):
 The remap never beat the native binding, and on a single host it made it
 strictly worse. Removing it is both a simplification and a fix.
 
-The native binding is not *guaranteed* optimal -- it follows PCI bus
-enumeration order, which nothing promises will track ICI adjacency. It is used
-because it measures at least as well as every alternative on every topology
-tested. ``RANK_DEVICE_MAP`` in tpu_worker logs the resulting placement so a bad
-ordering is visible rather than silent; if one ever appears, the fix belongs in
+The native binding is not *guaranteed* optimal -- it follows libtpu's chip
+index order, which nothing promises will track ICI adjacency, or even the PCI
+address order. It is used because it measures at least as well as every
+alternative on every topology tested. The multiproc spawn wrapper
+(``_patch_multiproc_worker_global_rank_env``) logs each worker's placement in
+its ``Applied TPU patch: worker spawn env ...`` lines so a bad ordering is
+visible rather than silent; if one ever appears in the ring, the fix belongs in
 the PCP group's rank order, not here.
+
+One case does move chips under the ranks. When a slice has fewer chips than a
+v6e host -- a single engine's, or each replica's under dense data parallel --
+its ranks take the chips in PCI address order; see
+``tpu_info.pci_ordered_device``. ``get_tpu_worker_binding`` resolves that chip
+into ``TpuWorkerBinding.chip``, and the spawn wrapper (single engine) and
+``TPUWorker.init_device`` (dense data parallel) set ``TPU_VISIBLE_CHIPS`` from
+it. That is about which chips form a slice libtpu will start on, not about the
+ring, and ``LOCAL_RANK`` itself is unchanged.
 """
 
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.tpu_info import pci_ordered_device
 
 logger = init_logger(__name__)
 
@@ -92,6 +104,11 @@ class TpuWorkerBinding:
     dp_size: int = 1
     local_rank_offset: int = 0
     slice_local_world_size: int = 0
+    # The physical chip to name in TPU_VISIBLE_CHIPS, by libtpu's index. None
+    # leaves the chip to LOCAL_RANK. Always set for a dense DP replica, whose
+    # worker pins its own chip; for a single engine, set only when its ranks
+    # take the chips in PCI address order (tpu_info.pci_ordered_device).
+    chip: int | None = None
 
     def __post_init__(self) -> None:
         if self.slice_local_world_size <= 0:
@@ -355,6 +372,13 @@ def get_tpu_worker_binding(
     )
     local_world_size = local_rank_offset + local_chip_count
     if dp_size > 1:
+        # A dense DP replica names its own slice of local_chip_count chips, so
+        # it takes its chips in PCI address order as a single engine does.
+        chip = pci_ordered_device(
+            position=native_local_rank, slice_size=local_chip_count
+        )
+        if chip is None:
+            chip = native_local_rank
         host_dp_world = _resolve_dense_dp_host_world(
             parallel_config,
             dp_rank=dp_rank,
@@ -365,6 +389,9 @@ def get_tpu_worker_binding(
             local_world_size, local_rank_offset + host_dp_world
         )
     else:
+        chip = pci_ordered_device(
+            position=local_rank_offset + tpu_local_rank, slice_size=local_chip_count
+        )
         slice_local_world_size = local_world_size
     return TpuWorkerBinding(
         rank=rank,
@@ -379,4 +406,5 @@ def get_tpu_worker_binding(
         dp_size=dp_size,
         local_rank_offset=local_rank_offset,
         slice_local_world_size=slice_local_world_size,
+        chip=chip,
     )
