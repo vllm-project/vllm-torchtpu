@@ -54,3 +54,13 @@ def link(case):
         return r
 
     return dataclasses.replace(case, fn=fn, outputs=tuple(case.outputs) + ("xa_link",), carry={"xa_link": "xa"})
+
+
+# T8 (no T8 steps in the c32 trace): one request ~ half of a two-request T16 step's distinct experts. Derived, not
+# measured: a seeded half of the T16 p50 hit set (16 of 32 experts).
+def _derive_t8():
+    import random
+    TRACE26["8_p50"] = sorted(random.Random(0).sample(TRACE26["16_p50"], len(TRACE26["16_p50"]) // 2))
+
+
+_derive_t8()
