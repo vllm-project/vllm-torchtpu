@@ -627,6 +627,7 @@ def calculate_block_sizes(
         "return_lse",
         "mask_invalid_v",
         "return_raw_output",
+        "native_fp8",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -674,6 +675,7 @@ def ragged_paged_attention(
     mask_invalid_v: bool | None = None,
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
+    native_fp8: configs.NativeFp8 = configs.NATIVE_FP8_OFF,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -759,6 +761,17 @@ def ragged_paged_attention(
             dynamic_v_scale must be None (prepare_inputs applies them).
         return_raw_output: If True, return the kernel's output buffer as is,
             without prepare_outputs, slicing or reshaping.
+        native_fp8: Which DECODE matmuls run natively in the fp8 KV dtype, and
+            how each operand is scaled (`configs.NativeFp8`). Needs an fp8
+            SEQ_ALONG_LANE KV cache with static scales, and a chip with the
+            fp8 matmul of the KV dtype (v6e has e5m2 x e5m2 only). Defaults
+            to every operand off. On TPU7x, at 4 q / 1 KV head of 256 with an
+            e4m3 cache and 4-token verify windows, against an f32 reference
+            (relative L2 error) and in the time of one decode call at
+            64 requests of 33,000 to 39,111 tokens:
+            every operand off (the dequantizing kernel) 0.018, 0.598 ms;
+            ROW PV 0.019, 0.599 ms; ROW QK 0.072, 0.598 ms;
+            ROW QK and PV 0.073, 0.604 ms.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -836,6 +849,7 @@ def ragged_paged_attention(
     v_scale_tensor = dynamic_v_scale
 
     serve_cfgs = configs.ServingConfigs(
+        native_fp8=native_fp8,
         num_seqs=max_num_seqs,
         num_page_indices=num_page_indices,
         total_q_tokens=queries.shape[0],
@@ -856,6 +870,25 @@ def ragged_paged_attention(
         skip_kv_update=skip_kv_update,
         mask_invalid_v=mask_invalid_v,
     )
+    tpu_info = pltpu.get_tpu_info()
+    if serve_cfgs.native_fp8.any() and not tpu_info.fp8_ops_per_second:
+        raise ValueError(
+            f"native_fp8={serve_cfgs.native_fp8} runs matmuls in fp8 on the MXU, "
+            f"which this chip ({tpu_info.chip_version}) does not have; leave "
+            "native_fp8 off."
+        )
+    # A native operand enters its matmul in the KV dtype against KV in that
+    # dtype, so the chip needs that fp8 matmul, not only fp8 compute: v6e
+    # reports fp8 throughput but supports e5m2 x e5m2 and not e4m3 x e4m3.
+    kv_dtype = jnp.dtype(serve_cfgs.dtype_kv)
+    if serve_cfgs.native_fp8.any() and not tpu_info.is_matmul_supported(
+        kv_dtype, kv_dtype
+    ):
+        raise ValueError(
+            f"native_fp8={serve_cfgs.native_fp8} runs {kv_dtype} x {kv_dtype} "
+            f"matmuls in fp8 on the MXU, which this chip "
+            f"({tpu_info.chip_version}) does not support; leave native_fp8 off."
+        )
 
     if prepared_inputs is None:
         q_hbm, new_kv_hbm = prepare_inputs(

@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Pallas FlashAttention inner-loop primitives for Batched Ragged Paged Attention.
+
+Implements tiled QK^T matmul, online softmax rescaling, and PV accumulation
+over the KV cache in VMEM, optionally with the matmuls run natively in the fp8
+KV dtype (no dequantization of K or V).
+"""
+
 import math
 from typing import cast
 
@@ -21,6 +28,14 @@ from jax import lax
 
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, utils
 from vllm_torchtpu.kernels.experimental.batched_rpa.schedule import SmemWrapper
+from vllm_torchtpu.kernels.quantized_matmul.util import quantize_block
+
+
+def _native_fp8(cfgs: configs.RpaConfigs) -> configs.NativeFp8:
+    """The kernel's native fp8 matmuls: the serving modes in DECODE, else none."""
+    if cfgs.mode == configs.RpaCase.DECODE:
+        return cfgs.serve.native_fp8
+    return configs.NATIVE_FP8_OFF
 
 
 def vpu_diet_enabled() -> bool:
@@ -87,11 +102,17 @@ def flash_attention_qk_softmax(
     b, k_heads, tq, h_size = q.shape
 
     diet = vpu_diet_enabled()
-    folded_scale = q_folded_scale(cfgs) if diet else None
+    row_scale = None
+    qk_operand = _native_fp8(cfgs).qk
+    native_qk = qk_operand is not configs.Fp8Operand.OFF
+    folded_scale = q_folded_scale(cfgs) if (diet and not native_qk) else None
     if folded_scale is not None and folded_scale != 1.0:
         q = q * jnp.asarray(folded_scale, dtype=q.dtype)
 
-    if cfgs.serve.scale_q is not None:
+    if native_qk:
+        # One dynamic scale per (token, head) row: q ~= q_fp8 * row_scale.
+        q, row_scale = quantize_block(q, axis=-1, target_dtype=k.dtype)
+    elif cfgs.serve.scale_q is not None:
         q = q / cfgs.serve.scale_q
         if jnp.issubdtype(k.dtype, jnp.floating):
             dtype_info = jnp.finfo(k.dtype)
@@ -118,7 +139,23 @@ def flash_attention_qk_softmax(
         )
     qk = qk.reshape(b, k_heads, tq, s)
 
-    if folded_scale is None:
+    if native_qk:
+        # Native QK: the static factors (and the q row scales) scale the
+        # [TQ, S] f32 tile in one multiply; a per-token k_scale is only
+        # [B, KV, 1, S].
+        scale = float(cfgs.model.sm_scale)
+        if isinstance(k_scale, (int, float)):
+            scale *= float(k_scale)
+        elif k_scale is not None and row_scale is None:
+            k_scale = k_scale * scale
+            scale = 1.0
+        if row_scale is not None:
+            qk *= row_scale.reshape(b, k_heads, tq, 1) * scale
+        elif scale != 1.0:
+            qk *= scale
+        if k_scale is not None and not isinstance(k_scale, (int, float)):
+            qk *= k_scale
+    elif folded_scale is None:
         qk *= cfgs.model.sm_scale
         if cfgs.serve.scale_q is not None:
             qk *= cfgs.serve.scale_q
@@ -201,6 +238,12 @@ def flash_attention_pv(
         # workflows, we scale p to save some time.
         p = p.astype(v_sc.dtype) * v_sc
 
+    p_row_scale = None
+    pv_operand = _native_fp8(cfgs).pv
+    native_pv = pv_operand is not configs.Fp8Operand.OFF
+    if native_pv:
+        p, p_row_scale = quantize_block(p, axis=-1, target_dtype=v.dtype)
+
     if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         h_size = v.shape[-2]
         pv = lax.dot(
@@ -217,6 +260,8 @@ def flash_attention_pv(
             dimension_numbers=(([2], [1]), ([0], [0])),
             preferred_element_type=jnp.float32,
         )
+    if p_row_scale is not None:
+        pv = pv * p_row_scale.reshape(-1, tq, 1)
     pv = pv.astype(cfgs.serve.dtype_out).reshape(b, k_heads, tq, h_size)
 
     if not cfgs.serve.per_token_scale and cfgs.serve.scale_v is not None:

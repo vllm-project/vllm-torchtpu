@@ -61,6 +61,25 @@ def rpa_kernels(fn, *args) -> list:
     return kernels
 
 
+def rpa_kernel_dots(fn, *args, prefix: str) -> list:
+    """The matmuls (dot_general equations) in the bodies of the RPA kernels
+    `fn(*args)` traces whose names start with `prefix` (e.g. "RPAd" for the
+    DECODE kernel)."""
+    dots = []
+
+    def walk(jaxpr):
+        for eqn in jaxpr.eqns:
+            if eqn.primitive.name == "dot_general":
+                dots.append(eqn)
+            for sub in _sub_jaxprs(eqn):
+                walk(sub)
+
+    for kernel in rpa_kernels(fn, *args):
+        if kernel.params["name"].startswith(prefix):
+            walk(kernel.params["jaxpr"])
+    return dots
+
+
 def rpa_kernels_of_a_16_token_bucket(
     kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE, **kwargs
 ) -> list:
