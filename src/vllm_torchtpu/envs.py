@@ -1251,7 +1251,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_DCP_MLA_MIXED_MASK_IN_KERNEL", default=False
     ),
     # With TPU_DCP_MLA_MIXED_LIVE, live-group buckets (mixed / prefill, and the
-    # one-chunk decode buckets above the fused-prep ones, e.g. 48..96): build
+    # one-chunk decode buckets under 128 tokens that the decode fused prep does
+    # not take, up to 96; these keep the plain gather, not the window cache): build
     # kv_lens, the live-group table and the window rows in ONE TensorCore
     # Pallas call (`prepare_capped_window_live_fused`) that reads the top-k as
     # 128-lane rows (a bitcast of the SparseCore top-k output: no [T, 2048]

@@ -1019,13 +1019,14 @@ def mixed_fused_prep_supported(
 ) -> bool:
     """Whether `prepare_capped_window_live_fused` serves a mixed bucket: the
     live-group layout holds, and kv_lens fills whole 128-lane rows per chunk,
-    or the bucket is one chunk of whole sublane tiles (decode buckets 48..96),
-    whose kv_lens row is padded to 128 lanes."""
+    or the bucket is one chunk of whole sublane tiles under 128 tokens (the
+    decode buckets up to 96), whose kv_lens row is padded to 128 lanes."""
     return (
         live_group_supported(chunk_size, kernel_batch_size, topk_cap)
         and num_tokens % chunk_size == 0
         and (
-            chunk_size % 128 == 0 or (num_tokens == chunk_size and chunk_size % 8 == 0)
+            chunk_size % 128 == 0
+            or (num_tokens == chunk_size < 128 and chunk_size % 8 == 0)
         )
         and topk % topk_cap == 0
         and topk % 128 == 0
@@ -4949,8 +4950,11 @@ def sparse_ragged_paged_attention(
         if mixed_fused_prep and mixed_fused_prep_supported(
             q.shape[0], topk, uniform_chunk, prep_batch, topk_cap
         ):
+            # The one-chunk buckets under 128 tokens keep the plain gather:
+            # the window-cache layout is not tested at those sizes.
             window_cache = (
                 gather_window_cache
+                and uniform_chunk % 128 == 0
                 and kv_write is None
                 and gather_window_cache_supported(page_size, sparsecore_atoms_per_batch)
                 and not _chunk_kernel_batch_size(
