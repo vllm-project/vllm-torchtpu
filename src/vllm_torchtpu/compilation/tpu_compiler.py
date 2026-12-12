@@ -217,6 +217,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Store-mode reshard/dispatch service addresses only. The advertised host
     # is the per-pod IP, so it must stay out of a key shared across pods.
     "TPU_RAIDEN_ADVERTISE_HOST",
+    # Host-tier counter log interval: aggregate INFO lines from the offloading
+    # scheduler, never read by the compiled graph or a kernel.
+    "TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S",
     "TPU_RAIDEN_RESHARD_PORT_BASE",
     "TPU_RAIDEN_STORE_DISPATCH_PORT_BASE",
     # Raiden GLM pool-tag grouping and its stage partition: they only name
@@ -330,6 +333,12 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_PREFIX_AWARE_RANK_WITH_TIER",
     # Offloading tier LRU order only.
     "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE",
+    # Which offload keys the lazy scan probes per step only (host-side).
+    "TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN",
+    # Order of the offload tier's host / device block copies only (host-side).
+    "TPU_OFFLOAD_HOST_ORDER_DMA",
+    # Which free blocks the scheduler hands out only (host-side).
+    "TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR",
     # Offloading tier hit length only: whether a tier hit keeps its last chunk
     # (the offload scheduler's drafter-group flags).
     "TPU_OFFLOAD_KEEP_EAGLE_TAIL",

@@ -137,6 +137,9 @@ _DEFAULT_CONTROLLER_PORT = 51515
 # recorded from the per-worker KV cache configs before the offloading spec is
 # built (see ``_patch_vllm_offload_all_ranks_kv_bytes``). None until recorded.
 _all_ranks_kv_bytes_per_block: int | None = None
+# The same, per worker rank in config order (pipeline stages hold different
+# layers, so their shares differ). Empty until recorded.
+_per_rank_kv_bytes_per_block: tuple[int, ...] = ()
 
 
 def _worker_kv_bytes_per_block(kv_cache_config: Any) -> int:
@@ -157,14 +160,20 @@ def record_all_ranks_kv_bytes_per_block(kv_cache_configs: Sequence[Any]) -> int:
     over the per-worker configs is what one worker's figure times the world
     size cannot give.
     """
-    global _all_ranks_kv_bytes_per_block
-    total = sum(_worker_kv_bytes_per_block(cfg) for cfg in kv_cache_configs)
+    global _all_ranks_kv_bytes_per_block, _per_rank_kv_bytes_per_block
+    per_rank = tuple(_worker_kv_bytes_per_block(cfg) for cfg in kv_cache_configs)
+    total = sum(per_rank)
     _all_ranks_kv_bytes_per_block = total
+    _per_rank_kv_bytes_per_block = per_rank
     return total
 
 
 def all_ranks_kv_bytes_per_block() -> int | None:
     return _all_ranks_kv_bytes_per_block
+
+
+def per_rank_kv_bytes_per_block() -> tuple[int, ...]:
+    return _per_rank_kv_bytes_per_block
 
 
 def iter_leaf_kv_cache_specs(kv_cache_spec):
@@ -197,17 +206,63 @@ class RaidenLoadStoreSpec(LoadStoreSpec):
     `pinned` is set to False if `prepare_load` lost the race against eviction
     before acquiring pins. The load job then fails cleanly at submit time,
     allowing vLLM to recompute the blocks.
+
+    `host_block_ids` (loads, with `TPU_OFFLOAD_HOST_ORDER_DMA`): the host block
+    of each sub-hash of `keys` (expanded, in order), -1 for one not in the
+    local host pool; None if unknown.
     """
 
-    def __init__(self, keys: list[OffloadKey], pinned: bool = True):
+    def __init__(
+        self,
+        keys: list[OffloadKey],
+        pinned: bool = True,
+        host_block_ids: list[int] | None = None,
+    ):
         self.keys = keys
         self.pinned = pinned
+        self.host_block_ids = host_block_ids
 
     def __repr__(self) -> str:
         return (
             f"RaidenLoadStoreSpec({len(self.keys)} keys"
             f"{'' if self.pinned else ', unpinned'})"
         )
+
+
+def _dma_order(
+    sub_hashes: list[bytes], device_ids: list[int], host_ids: list[int]
+) -> tuple[list[bytes], list[int], list[int]]:
+    """Order a local load's (sub-hash, device block) pairs by host block.
+
+    Raiden moves a run of pairs consecutive on both host and device as one
+    copy per KV array, and every other pair as a copy of its own; each copy
+    holds the core's in-order DMA / launch queue, so a scattered load parks
+    the kernels behind it longer than a contiguous one. The pairs are
+    independent, so their order within one call is free.
+    """
+    order = sorted(range(len(sub_hashes)), key=host_ids.__getitem__)
+    return (
+        [sub_hashes[i] for i in order],
+        [device_ids[i] for i in order],
+        [host_ids[i] for i in order],
+    )
+
+
+def _copy_runs(host_ids: list[int], device_ids: list[int]) -> int:
+    """How many copies Raiden issues per KV array for these (host, device)
+    pairs, in this order: a new run starts wherever either side is not the
+    previous block plus one."""
+    runs = 0
+    prev: tuple[int, int] | None = None
+    for host, dev in zip(host_ids, device_ids):
+        if prev is None or host != prev[0] + 1 or dev != prev[1] + 1:
+            runs += 1
+        prev = (host, dev)
+    return runs
+
+
+# TPU_OFFLOAD_HOST_ORDER_DMA: seconds between the local-load copy-run lines.
+_LOAD_RUNS_LOG_INTERVAL_S = 30.0
 
 
 class AdmissionOp(enum.Enum):
@@ -276,6 +331,11 @@ class RaidenOffloadingManager(OffloadingManager):
     vLLM's manager contract onto it and owns the failure-aware job finalizer
     (`poll_finished_jobs`).
     """
+
+    # TPU_OFFLOAD_HOST_ORDER_DMA: report host blocks from `prepare_load`, run
+    # local loads in host-block order and stores in device-block order.
+    # Class-level so instances built without __init__ (tests) read it too.
+    _host_order_dma: bool = False
 
     def __init__(
         self,
@@ -423,8 +483,24 @@ class RaidenOffloadingManager(OffloadingManager):
 
         # Eviction tracking and callback registration with host LRU cache.
         self._eviction_lock = threading.Lock()
+        # Totals of host LRU evictions for TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S:
+        # keys that stopped being whole, and every sub-hash dropped.
+        self.host_evicted_keys = 0
+        self.host_evicted_sub_hashes = 0
+        # Totals of directory lookups (KVCacheStore.lookup calls, and the
+        # sub-hashes they asked about) for the same counters line.
+        self.store_lookups = 0
+        self.store_lookup_keys = 0
+        # TPU_OFFLOAD_HOST_ORDER_DMA: local loads, their sub-blocks, and the
+        # copy runs per KV array as submitted and as issued (`_copy_runs`),
+        # logged every _LOAD_RUNS_LOG_INTERVAL_S.
+        self._load_runs = {"loads": 0, "sub_blocks": 0, "runs": 0, "runs_submitted": 0}
+        self._load_runs_t = time.monotonic()
         self._evicted_sub_hashes: dict[OffloadKey, set[int]] = {}
         self._evicted_keys_queue: list[OffloadKey] = []
+        # Keys that lost any sub-hash since the last `take_lost_keys`, kept
+        # only once `track_lost_keys` turned it on (the lazy incremental scan).
+        self._lost_keys: set[OffloadKey] | None = None
         # `set_eviction_callback` landed in a recent Raiden wheel; on older
         # wheels the manager still works, it just never reports removals.
         # Say so rather than silently dropping BlockRemoved events.
@@ -444,6 +520,13 @@ class RaidenOffloadingManager(OffloadingManager):
         # holds nothing for the key. Every other store/skip/touch decision
         # probes the directory itself.
         self._inflight_store_keys: set[OffloadKey] = set()
+        self._host_order_dma = bool(envs.TPU_OFFLOAD_HOST_ORDER_DMA)
+        if self._host_order_dma:
+            logger.info(
+                "TPURaidenOffloadingConnector: TPU_OFFLOAD_HOST_ORDER_DMA: local "
+                "loads run in host-block order, stores in device-block order, and "
+                "a load's fresh blocks follow its host blocks"
+            )
 
         # Peer and storage-tier location slices cached from lookups and
         # consumed during `prepare_load`.
@@ -520,6 +603,8 @@ class RaidenOffloadingManager(OffloadingManager):
         straight back would drop the entry at the Most Recently Used position
         and quietly reorder eviction, which is `touch`'s job to do on purpose.
         """
+        self.store_lookups += 1
+        self.store_lookup_keys += len(sub_hashes)
         return self._store.lookup(
             sub_hashes, enable_global=enable_global, pin_found=False
         )
@@ -807,6 +892,8 @@ class RaidenOffloadingManager(OffloadingManager):
         skip = self._skip_pin_statuses
         for key in reversed(list(keys)):
             sub_hashes = self._sub_hashes(key)
+            self.store_lookups += 1
+            self.store_lookup_keys += len(sub_hashes)
             held = [
                 sub_hash
                 for sub_hash, block in self._store.lookup(sub_hashes)
@@ -844,6 +931,8 @@ class RaidenOffloadingManager(OffloadingManager):
             if key in self._inflight_store_keys:
                 continue
             sub_hashes = self._sub_hashes(key)
+            self.store_lookups += 1
+            self.store_lookup_keys += len(sub_hashes)
             matches = self._store.lookup(sub_hashes)
             held = [sub_hash for sub_hash, block in matches if block.status not in skip]
             if held:
@@ -887,8 +976,11 @@ class RaidenOffloadingManager(OffloadingManager):
         # left the host pool after `lookup` — it is read from storage.
         remote_slices: dict[bytes, object] = {}
         local_hashes: list[bytes] = []
+        host_block_of: dict[bytes, int] = {}
         idx = 0
         while idx < len(sub_hashes):
+            self.store_lookups += 1
+            self.store_lookup_keys += len(sub_hashes) - idx
             matched = self._store.lookup(sub_hashes[idx:])
             local_run = next(
                 (
@@ -899,6 +991,11 @@ class RaidenOffloadingManager(OffloadingManager):
                 len(matched),
             )
             local_hashes.extend(sub_hash for sub_hash, _ in matched[:local_run])
+            if self._host_order_dma:
+                host_block_of.update(
+                    (sub_hash, block.host_block_id)
+                    for sub_hash, block in matched[:local_run]
+                )
             idx += local_run
             if idx == len(sub_hashes):
                 break
@@ -932,7 +1029,14 @@ class RaidenOffloadingManager(OffloadingManager):
                 return RaidenLoadStoreSpec(keys, pinned=False)
             idx = resolved_to
         self._pending_remote_slices.update(remote_slices)
-        return RaidenLoadStoreSpec(keys)
+        return RaidenLoadStoreSpec(
+            keys,
+            host_block_ids=(
+                [host_block_of.get(sub_hash, -1) for sub_hash in sub_hashes]
+                if self._host_order_dma
+                else None
+            ),
+        )
 
     def disable_request_stores(self) -> None:
         """Lazy offload: store blocks only on their way out of HBM.
@@ -954,15 +1058,43 @@ class RaidenOffloadingManager(OffloadingManager):
             )
         return self._admit_store_keys(keys)
 
-    def prepare_evicting_store(self, keys) -> PrepareStoreOutput | None:
+    def prepare_evicting_store(
+        self, keys, host_resident: set[OffloadKey] | None = None
+    ) -> PrepareStoreOutput | None:
         """Admit stores for HBM blocks the allocator is about to evict.
 
         The lazy-offload counterpart of `prepare_store`, answered the same
-        way: a key already resident or in flight is skipped.
+        way: a key already resident or in flight is skipped. `host_resident`,
+        when given, receives the skipped keys whose whole chain the probe found
+        in the host pool (not on a peer), the answers the lazy incremental scan
+        may reuse until `take_lost_keys` reports the key.
         """
-        return self._admit_store_keys(keys)
+        return self._admit_store_keys(keys, host_resident)
 
-    def _admit_store_keys(self, keys) -> PrepareStoreOutput | None:
+    def track_lost_keys(self) -> bool:
+        """Start collecting the keys host LRU evictions take from the pool,
+        for `take_lost_keys`. Returns False (and collects nothing) when the
+        store has no eviction callback, so a loss would go unreported."""
+        if not self._supports_eviction_callback:
+            return False
+        with self._eviction_lock:
+            if self._lost_keys is None:
+                self._lost_keys = set()
+        return True
+
+    def take_lost_keys(self) -> set[OffloadKey]:
+        """The keys that lost any sub-hash to a host LRU eviction since the
+        previous call (empty unless `track_lost_keys` is on)."""
+        with self._eviction_lock:
+            lost = self._lost_keys
+            if not lost:
+                return set()
+            self._lost_keys = set()
+        return lost
+
+    def _admit_store_keys(
+        self, keys, host_resident: set[OffloadKey] | None = None
+    ) -> PrepareStoreOutput | None:
         # The Raiden directory is the sole authority on what is stored: probe
         # it per key, so a key whose entries were displaced from the LRU is
         # re-offered here on its next appearance. A key is skipped only when
@@ -985,6 +1117,10 @@ class RaidenOffloadingManager(OffloadingManager):
             if len(matches) == len(sub_hashes) and all(
                 block.status in resident_statuses for _, block in matches
             ):
+                if host_resident is not None and all(
+                    block.status in self._whole_host_statuses for _, block in matches
+                ):
+                    host_resident.add(key)
                 continue
             keys_to_store.append(key)
         if len(keys_to_store) > self._capacity_keys:
@@ -1021,16 +1157,20 @@ class RaidenOffloadingManager(OffloadingManager):
     def _on_eviction(self, evicted_hashes: list[bytes]) -> None:
         """Callback invoked by Raiden C++ store upon host LRU cache eviction."""
         with self._eviction_lock:
+            self.host_evicted_sub_hashes += len(evicted_hashes)
             for sub_hash in evicted_hashes:
                 parsed = self._sub_hash_to_offload_key(sub_hash)
                 if parsed is None:
                     continue
                 key, sub_idx = parsed
+                if self._lost_keys is not None:
+                    self._lost_keys.add(key)
                 sub_indices = self._evicted_sub_hashes.setdefault(key, set())
                 if not sub_indices:
                     # Report eviction on the first sub-block loss: the logical
                     # block is no longer intact or retrievable from host cache.
                     self._evicted_keys_queue.append(key)
+                    self.host_evicted_keys += 1
                 sub_indices.add(sub_idx)
                 if len(sub_indices) >= self._device_block_size_factor:
                     self._evicted_sub_hashes.pop(key, None)
@@ -1091,6 +1231,33 @@ class RaidenOffloadingManager(OffloadingManager):
 
     # -- job submission bridge (called by the connector scheduler) --------
 
+    def _note_load_runs(self, sub_blocks: int, runs: int, runs_submitted: int) -> None:
+        """Counts one ordered local load; logs and restarts the counts once
+        _LOAD_RUNS_LOG_INTERVAL_S has passed. Every rank issues the same copies:
+        all ranks load the same host and device block ids."""
+        counts = self._load_runs
+        counts["loads"] += 1
+        counts["sub_blocks"] += sub_blocks
+        counts["runs"] += runs
+        counts["runs_submitted"] += runs_submitted
+        now = time.monotonic()
+        if now - self._load_runs_t < _LOAD_RUNS_LOG_INTERVAL_S:
+            return
+        logger.info(
+            "TPURaidenOffloadingConnector: load copy runs | wall=%.1fs | loads=%d "
+            "sub_blocks=%d runs=%d runs_submitted=%d runs_per_sub_block=%.4f "
+            "submitted_per_sub_block=%.4f",
+            now - self._load_runs_t,
+            counts["loads"],
+            counts["sub_blocks"],
+            counts["runs"],
+            counts["runs_submitted"],
+            counts["runs"] / max(counts["sub_blocks"], 1),
+            counts["runs_submitted"] / max(counts["sub_blocks"], 1),
+        )
+        self._load_runs = dict.fromkeys(counts, 0)
+        self._load_runs_t = now
+
     def submit_store_job(
         self, job_id: int, keys: list[OffloadKey], device_block_ids: list[int]
     ) -> None:
@@ -1105,6 +1272,13 @@ class RaidenOffloadingManager(OffloadingManager):
         account for fails the job closed (rollback + recompute).
         """
         assert len(keys) == len(device_block_ids), (len(keys), len(device_block_ids))
+        if self._host_order_dma and keys:
+            # Device-block order: the store hands out host blocks in insert
+            # order, so a run of consecutive device blocks lands on
+            # consecutive host blocks and moves as one copy (`_dma_order`).
+            pairs = sorted(zip(device_block_ids, keys), key=lambda p: p[0])
+            device_block_ids = [dev for dev, _ in pairs]
+            keys = [key for _, key in pairs]
         with self._eviction_lock:
             for key in keys:
                 self._evicted_sub_hashes.pop(key, None)
@@ -1192,8 +1366,13 @@ class RaidenOffloadingManager(OffloadingManager):
         device_block_ids: list[int],
         req_id: str,
         pinned: bool = True,
+        host_block_ids: Sequence[int] | None = None,
     ) -> None:
-        """Launch a load job; entries were pinned in prepare_load."""
+        """Launch a load job; entries were pinned in prepare_load.
+
+        `host_block_ids` (from the spec `prepare_load` returned, with
+        `TPU_OFFLOAD_HOST_ORDER_DMA`) orders the local transfer (`_dma_order`).
+        """
         assert len(keys) == len(device_block_ids), (len(keys), len(device_block_ids))
         if not pinned:
             # prepare_load lost the pin race; nothing is held, so fail the
@@ -1225,7 +1404,8 @@ class RaidenOffloadingManager(OffloadingManager):
         dst_device_ids_for_remote: list[int] = []
         local_hashes: list[bytes] = []
         dst_device_ids_for_local: list[int] = []
-        for sub_hash, dev_id in zip(sub_hashes, device_ids):
+        local_host_ids: list[int] = []
+        for i, (sub_hash, dev_id) in enumerate(zip(sub_hashes, device_ids)):
             block = self._pending_remote_slices.pop(sub_hash, None)
             if block is not None:
                 remote_hashes.append(sub_hash)
@@ -1234,6 +1414,17 @@ class RaidenOffloadingManager(OffloadingManager):
             else:
                 local_hashes.append(sub_hash)
                 dst_device_ids_for_local.append(dev_id)
+                local_host_ids.append(host_block_ids[i] if host_block_ids else -1)
+        if host_block_ids and len(host_block_ids) == len(sub_hashes) and local_hashes:
+            runs_submitted = _copy_runs(local_host_ids, dst_device_ids_for_local)
+            local_hashes, dst_device_ids_for_local, local_host_ids = _dma_order(
+                local_hashes, dst_device_ids_for_local, local_host_ids
+            )
+            self._note_load_runs(
+                len(local_hashes),
+                _copy_runs(local_host_ids, dst_device_ids_for_local),
+                runs_submitted,
+            )
 
         def _fail_launch(
             what: str, failed_hashes: list[bytes], in_flight: list[bytes]

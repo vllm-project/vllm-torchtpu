@@ -61,6 +61,57 @@ def test_host_only_stages_are_kept_and_device_stages_not_double_counted():
     assert "host.main_forward" not in fields
 
 
+def test_cpu_fields_come_last_and_leave_the_rest_of_the_line_as_it_was():
+    log = StageTimingLogger(1.0, 0.0)
+    log.add([("0", "main_forward", 0.01), ("0", "output_assembly", 0.002)], [], 0.2)
+    log.add([("0", "main_forward", 0.01)], [("0", "main_forward", 0.09)], 0.5)
+    line = log.add([("0", "output_assembly", 0.003)], [], 1.0)
+    # Everything before the cpu. field is the line this logger wrote before it
+    # had cpu. fields; cpu.main_forward counts both CPU samples, including the
+    # one added before main_forward's first device timing.
+    assert line == (
+        "TPU stage timing | rank=0 | t=1.000 | window_s=1.000 | steps=0 | "
+        "tokens=0 | dev.main_forward=1:0.090000 | host.output_assembly=2:0.005000"
+        " | cpu.main_forward=2:0.020000"
+    )
+
+
+def test_cpu_fields_count_every_cpu_sample_and_reset_per_window():
+    log = StageTimingLogger(1.0, 0.0)
+    log.add([], [("5", "main_forward", 0.1), ("5", "draft_propose", 0.02)], 0.1)
+    # A step whose device timing could not be queued keeps only its CPU sample,
+    # so cpu. can count more samples than dev.
+    log.add(
+        [
+            ("5", "main_forward", 0.004),
+            ("5", "main_forward", 0.006),
+            ("5", "main_forward", 0.002),
+            ("5", "draft_propose", 0.001),
+        ],
+        [("5", "main_forward", 0.1)],
+        0.6,
+    )
+    fields = _fields(log.add([], [], 1.0))
+    assert fields["dev.main_forward"] == "2:0.200000"
+    assert fields["cpu.main_forward"] == "3:0.012000"
+    assert fields["cpu.draft_propose"] == "1:0.001000"
+    assert list(fields)[-2:] == ["cpu.draft_propose", "cpu.main_forward"]
+
+    fields = _fields(log.add([("5", "main_forward", 0.003)], [], 2.0))
+    assert fields["cpu.main_forward"] == "1:0.003000"
+    assert "cpu.draft_propose" not in fields
+    assert "dev.main_forward" not in fields
+
+
+def test_no_cpu_fields_without_device_timings():
+    log = StageTimingLogger(1.0, 0.0)
+    line = log.add([("1", "output_assembly", 0.002)], [], 1.0)
+    assert line == (
+        "TPU stage timing | rank=1 | t=1.000 | window_s=1.000 | steps=0 | "
+        "tokens=0 | host.output_assembly=1:0.002000"
+    )
+
+
 def test_runner_logs_only_when_enabled(monkeypatch):
     info = MagicMock()
     monkeypatch.setattr(tpu_runner.logger, "info", info)

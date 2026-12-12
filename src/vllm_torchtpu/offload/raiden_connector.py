@@ -43,6 +43,11 @@ Core mechanisms:
 - Memory reuse (jobs_to_flush): Handled entirely scheduler-side. Fence-pending
   stores are cancelled before launching, while active transfers are drained
   synchronously before shipping metadata, preventing torn reads upon block reuse.
+  The flush runs before the step's loads are submitted, so a load into a reused
+  block cannot race its old store's copy. With
+  `TPU_ENGINE_STEP_TIMING_LOG_INTERVAL` > 0 (seconds) the scheduler logs, once
+  per interval, how many steps flushed a store and then submitted loads, and
+  how long the drains held them (`_FlushTiming`).
 
 - Lazy offload (`"lazy_offload": true` in kv_connector_extra_config): blocks
   are stored only on their way out of HBM instead of as they are computed.
@@ -83,6 +88,7 @@ from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
@@ -124,12 +130,15 @@ from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.offload import contiguous_alloc
 from vllm_torchtpu.offload.raiden_store import (
     AdmissionOp,
     FinishedJob,
     RaidenLoadStoreSpec,
     RaidenOffloadingManager,
     TPURaidenStoreOffloadingSpec,
+    all_ranks_kv_bytes_per_block,
+    per_rank_kv_bytes_per_block,
 )
 
 if TYPE_CHECKING:
@@ -138,6 +147,8 @@ if TYPE_CHECKING:
         SchedulerOffloadConfig,
     )
     from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -150,6 +161,11 @@ _DEFAULT_LAZY_WINDOW_BLOCKS = 64
 # Lazy store jobs belong to no request; this stands in for the owner.
 _LAZY_JOB_OWNER = "raiden-lazy-offload"
 _LAZY_STATS_INTERVAL_S = 30.0
+# TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN: smoothing of the blocks allocated per step
+# (exponential, this weight on the newest step), and the largest re-probe
+# period in steps, which binds only while almost nothing is allocated.
+_INCREMENTAL_ALLOC_WEIGHT = 0.1
+_INCREMENTAL_MAX_PERIOD = 64
 
 
 def _as_bool(value: object) -> bool:
@@ -279,6 +295,381 @@ class _LazyOffload:
     stats: Counter = field(default_factory=Counter)
     logged_stats: Counter = field(default_factory=Counter)
     last_log: float = 0.0
+    # Candidate blocks the scan has seen over all steps; read by the
+    # TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S counters.
+    scanned: int = 0
+    # TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN state; None runs the full scan.
+    incremental: _IncrementalScan | None = None
+
+
+@dataclass
+class _IncrementalScan:
+    """TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN: which window keys the tier held at
+    their last probe, so the lazy scan need not ask again every step.
+
+    The full scan probes every window candidate every step, so a key the tier
+    loses while its block waits in the window is offered again at the next
+    step. This scan skips a key whose last probe found its whole chain in the
+    host pool until the store's eviction callback reports the key lost
+    (`RaidenOffloadingManager.take_lost_keys`) or a rolling re-probe reaches
+    it: each step re-probes the longest-unprobed cached keys, at least
+    ceil(cached / period) of them and every one last probed `period` or more
+    steps ago, so every window key is asked again at least every `period`
+    steps. The period is a quarter of the window's runway, runway =
+    min(window, free blocks) / blocks allocated per step: a key lost without a
+    callback is still offered with about three quarters of its runway left.
+    Every other decision (candidates, admission, refresh) is the full scan's.
+    """
+
+    period: int = 1
+    alloc_per_step: float | None = None
+    window_len: int = 0
+    runway: float = 0.0
+    step: int = 0
+    # Cached key -> step of its last probe, oldest probe first.
+    probed_at: dict[OffloadKey, int] = field(default_factory=dict)
+    # Since the last log line.
+    steps: int = 0
+    probes: int = 0
+    skipped: int = 0
+    reprobes: int = 0
+    reprobe_max: int = 0
+    lost: int = 0
+
+    def note_allocations(self, num_blocks: int) -> None:
+        a = self.alloc_per_step
+        self.alloc_per_step = (
+            float(num_blocks)
+            if a is None
+            else a + _INCREMENTAL_ALLOC_WEIGHT * (num_blocks - a)
+        )
+
+    def set_period(self, window_len: int) -> None:
+        """period = floor(runway / 4), runway = window_len / blocks allocated
+        per step; at least 1, at most _INCREMENTAL_MAX_PERIOD."""
+        a = self.alloc_per_step or 0.0
+        self.window_len = window_len
+        runway = window_len / a if a > 0 else float("inf")
+        if runway >= 4 * _INCREMENTAL_MAX_PERIOD:
+            # Nothing allocated lately: no block is leaving the window. The
+            # average only decays toward 0 (x0.9 per idle call), so after a
+            # long lull window_len / a overflows to inf, and inf // 4 is nan.
+            self.runway = runway
+            self.period = _INCREMENTAL_MAX_PERIOD
+            return
+        self.runway = runway
+        self.period = max(1, int(runway // 4))
+
+    def forget(self, lost: set[OffloadKey]) -> None:
+        cached = self.probed_at
+        for key in lost:
+            if cached.pop(key, None) is not None:
+                self.lost += 1
+
+    def select(self, keys: list[OffloadKey]) -> list[OffloadKey]:
+        """The window keys to probe this step, in window order."""
+        self.step += 1
+        cached = self.probed_at
+        window = set(keys)
+        for key in [k for k in cached if k not in window]:
+            del cached[key]
+        due = self.step - self.period
+        quota = -(-len(cached) // self.period)
+        reprobe: set[OffloadKey] = set()
+        for key, probed in cached.items():
+            if len(reprobe) >= quota and probed > due:
+                break
+            reprobe.add(key)
+        probe = [key for key in keys if key not in cached or key in reprobe]
+        self.steps += 1
+        self.probes += len(probe)
+        self.skipped += len(keys) - len(probe)
+        self.reprobes += len(reprobe)
+        self.reprobe_max = max(self.reprobe_max, len(reprobe))
+        return probe
+
+    def update(self, probed: list[OffloadKey], host_resident: set[OffloadKey]) -> None:
+        """Remember the probed keys the host pool holds whole; forget the
+        rest (offered for a store, in flight, or held only on a peer)."""
+        cached = self.probed_at
+        step = self.step
+        for key in probed:
+            cached.pop(key, None)
+            if key in host_resident:
+                cached[key] = step
+
+
+@dataclass
+class _FlushTiming:
+    """Per-interval counts of the memory-reuse flush that build_connector_meta
+    runs before it submits the step's loads, kept only when
+    TPU_ENGINE_STEP_TIMING_LOG_INTERVAL > 0 and logged once per interval.
+
+    A drain before load is a call that cancelled or drained at least one store
+    and then submitted at least one load: those loads waited for the drain. Its
+    wait is the drain's (0 when the call only cancelled). Every drain's wait is
+    also counted, whether or not a load followed."""
+
+    interval_s: float
+    start: float
+    before_load: int = 0
+    before_load_wait_s: float = 0.0
+    before_load_wait_max_s: float = 0.0
+    drains: int = 0
+    drain_wait_s: float = 0.0
+    drain_wait_max_s: float = 0.0
+
+    @classmethod
+    def from_env(cls) -> _FlushTiming | None:
+        interval_s = tpu_envs.TPU_ENGINE_STEP_TIMING_LOG_INTERVAL
+        if interval_s <= 0:
+            return None
+        return cls(interval_s=interval_s, start=time.perf_counter())
+
+    def note(self, flushed: bool, drain_wait_s: float | None, loaded: bool) -> None:
+        """Counts one build_connector_meta call; drain_wait_s is None when it
+        drained nothing. Logs and restarts the counts once the interval is up."""
+        wait_s = 0.0
+        if drain_wait_s is not None:
+            wait_s = drain_wait_s
+            self.drains += 1
+            self.drain_wait_s += wait_s
+            self.drain_wait_max_s = max(self.drain_wait_max_s, wait_s)
+        if flushed and loaded:
+            self.before_load += 1
+            self.before_load_wait_s += wait_s
+            self.before_load_wait_max_s = max(self.before_load_wait_max_s, wait_s)
+        now = time.perf_counter()
+        if now - self.start >= self.interval_s:
+            self._log(now)
+
+    def _log(self, now: float) -> None:
+        logger.info(
+            "TPURaidenOffloadingConnector: drain before load | wall=%.3fs | "
+            "drains_before_load=%d before_load_wait_sum=%.3fms "
+            "before_load_wait_max=%.3fms | drains=%d drain_wait_sum=%.3fms "
+            "drain_wait_max=%.3fms",
+            now - self.start,
+            self.before_load,
+            self.before_load_wait_s * 1e3,
+            self.before_load_wait_max_s * 1e3,
+            self.drains,
+            self.drain_wait_s * 1e3,
+            self.drain_wait_max_s * 1e3,
+        )
+        self.before_load = self.drains = 0
+        self.before_load_wait_s = self.before_load_wait_max_s = 0.0
+        self.drain_wait_s = self.drain_wait_max_s = 0.0
+        self.start = now
+
+
+# First lookups remembered per request id, oldest dropped past this count.
+_TIER_COUNTERS_MAX_SEEN = 65536
+
+
+@dataclass
+class _TierCounters:
+    """Per-interval host-tier counters, kept only when
+    TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S > 0 and logged as one INFO line per
+    interval. Log-only: nothing here changes what is stored, loaded or
+    scheduled.
+
+    Store jobs count from creation (eager per-request stores and lazy scan
+    stores alike): a created job is launched once every rank has fenced, or
+    cancelled before that, or drained when its blocks are reused in flight;
+    completed / failed count its finished poll. Host evictions are the store's
+    LRU sweeps (`RaidenOffloadingManager._on_eviction`): `keys` counts blocks
+    that stopped being whole, `sub_blocks` every sub-hash dropped. A lookup is
+    one `get_num_new_matched_tokens` call; the first per request also adds its
+    HBM-computed and tier-matched tokens and its delay since arrival.
+
+    DMA bytes are derived, not timed: blocks launched (stores, once every rank
+    fenced) and submitted (loads) times the host bytes per block, summed over
+    the ranks (`all`) and for the rank with the largest share (`max_rank`;
+    pipeline stages hold different layers). vLLM's own offload byte metrics
+    stay 0 here: the Raiden workers are passive DMA endpoints, handed no
+    load or store jobs, so its worker-side transfer stats never run.
+
+    Engine-thread cost: `probes` counts the manager's directory lookups
+    (KVCacheStore.lookup calls and the sub-hashes they asked about), in all and
+    inside the lazy scan; `drains` the synchronous drains of launched stores
+    and their wait; `host` the time in build_connector_meta (all of it, and its
+    vLLM base part) and in the scheduler-side completion poll at the start of
+    schedule().
+    """
+
+    interval_s: float
+    start: float
+    counts: Counter = field(default_factory=Counter)
+    first_delay_s: float = 0.0
+    scan_s: float = 0.0
+    scan_max_s: float = 0.0
+    seen: dict = field(default_factory=dict)
+    evicted_keys_base: int = 0
+    evicted_sub_base: int = 0
+    lazy_scanned_base: int = 0
+    lazy_refreshed_base: int = 0
+    lookups_base: int = 0
+    lookup_keys_base: int = 0
+    drain_s: float = 0.0
+    drain_max_s: float = 0.0
+    bcm_s: float = 0.0
+    bcm_max_s: float = 0.0
+    bcm_base_s: float = 0.0
+    poll_s: float = 0.0
+    poll_max_s: float = 0.0
+    # Host cost of the emits so far (perf_counter seconds), for the tests.
+    emit_s: float = 0.0
+    emits: int = 0
+
+    @classmethod
+    def from_env(cls) -> _TierCounters | None:
+        interval_s = tpu_envs.TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S
+        if interval_s <= 0:
+            return None
+        return cls(interval_s=interval_s, start=time.perf_counter())
+
+    def note_lookup(self, request: Any, num_computed_tokens: int, matched: Any) -> None:
+        counts = self.counts
+        counts["lookup_calls"] += 1
+        if matched is None:
+            counts["lookup_deferred"] += 1
+            return
+        req_id = request.request_id
+        if req_id in self.seen:
+            return
+        self.seen[req_id] = None
+        if len(self.seen) > _TIER_COUNTERS_MAX_SEEN:
+            self.seen.pop(next(iter(self.seen)))
+        counts["lookup_first"] += 1
+        counts["hbm_hit_tokens"] += int(num_computed_tokens)
+        counts["tier_hit_tokens"] += int(matched)
+        arrival = getattr(request, "arrival_time", None)
+        if arrival is not None:
+            self.first_delay_s += max(0.0, time.time() - arrival)
+
+    def note_scan(self, seconds: float) -> None:
+        self.counts["scan_steps"] += 1
+        self.scan_s += seconds
+        self.scan_max_s = max(self.scan_max_s, seconds)
+
+    def note_drain(self, seconds: float) -> None:
+        self.counts["drains"] += 1
+        self.drain_s += seconds
+        self.drain_max_s = max(self.drain_max_s, seconds)
+
+    def note_build_meta(self, seconds: float, base_seconds: float) -> None:
+        self.counts["bcm_calls"] += 1
+        self.bcm_s += seconds
+        self.bcm_max_s = max(self.bcm_max_s, seconds)
+        self.bcm_base_s += base_seconds
+
+    def note_poll(self, seconds: float) -> None:
+        self.counts["poll_calls"] += 1
+        self.poll_s += seconds
+        self.poll_max_s = max(self.poll_max_s, seconds)
+
+    def note_finished(self, finished_jobs: Iterable[FinishedJob]) -> None:
+        counts = self.counts
+        for job in finished_jobs:
+            op = "store" if job.op == AdmissionOp.STORE else "load"
+            counts[f"{op}_{'completed' if job.success else 'failed'}"] += 1
+
+    def maybe_emit(
+        self, manager: RaidenOffloadingManager, lazy: _LazyOffload | None
+    ) -> None:
+        now = time.perf_counter()
+        if now - self.start >= self.interval_s:
+            self.emit(now, manager, lazy)
+
+    def emit(
+        self,
+        now: float,
+        manager: RaidenOffloadingManager,
+        lazy: _LazyOffload | None,
+    ) -> None:
+        t0 = time.perf_counter()
+        counts = self.counts
+        evicted_keys = getattr(manager, "host_evicted_keys", 0)
+        evicted_sub = getattr(manager, "host_evicted_sub_hashes", 0)
+        scanned = lazy.scanned if lazy is not None else 0
+        refreshed = lazy.stats["refreshed"] if lazy is not None else 0
+        lookups = getattr(manager, "store_lookups", 0)
+        lookup_keys = getattr(manager, "store_lookup_keys", 0)
+        all_bpb = all_ranks_kv_bytes_per_block() or 0
+        max_bpb = max(per_rank_kv_bytes_per_block(), default=0)
+        store_dma = counts["store_launched_blocks"]
+        load_dma = counts["load_blocks"]
+        logger.info(
+            "TPURaidenOffloadingConnector: tier counters | wall=%.3fs | "
+            "store jobs=%d blocks=%d launched=%d completed=%d failed=%d "
+            "cancelled=%d drained=%d | load jobs=%d blocks=%d completed=%d "
+            "failed=%d | host_evict keys=%d sub_blocks=%d | lookup calls=%d "
+            "deferred=%d first=%d hbm_hit_tokens=%d tier_hit_tokens=%d "
+            "first_delay_sum=%.1fms | scan steps=%d blocks=%d sum=%.3fms "
+            "max=%.3fms refreshed=%d | probes lookups=%d keys=%d "
+            "scan_lookups=%d scan_keys=%d | drains n=%d wait_sum=%.3fms "
+            "wait_max=%.3fms | host build_meta calls=%d sum=%.3fms max=%.3fms "
+            "base_sum=%.3fms poll calls=%d sum=%.3fms max=%.3fms | dma "
+            "store_blocks=%d store_all=%.1fMB store_max_rank=%.1fMB "
+            "load_blocks=%d load_all=%.1fMB load_max_rank=%.1fMB",
+            now - self.start,
+            counts["store_jobs"],
+            counts["store_blocks"],
+            counts["store_launched"],
+            counts["store_completed"],
+            counts["store_failed"],
+            counts["store_cancelled"],
+            counts["store_drained"],
+            counts["load_jobs"],
+            counts["load_blocks"],
+            counts["load_completed"],
+            counts["load_failed"],
+            evicted_keys - self.evicted_keys_base,
+            evicted_sub - self.evicted_sub_base,
+            counts["lookup_calls"],
+            counts["lookup_deferred"],
+            counts["lookup_first"],
+            counts["hbm_hit_tokens"],
+            counts["tier_hit_tokens"],
+            self.first_delay_s * 1e3,
+            counts["scan_steps"],
+            scanned - self.lazy_scanned_base,
+            self.scan_s * 1e3,
+            self.scan_max_s * 1e3,
+            refreshed - self.lazy_refreshed_base,
+            lookups - self.lookups_base,
+            lookup_keys - self.lookup_keys_base,
+            counts["scan_lookups"],
+            counts["scan_lookup_keys"],
+            counts["drains"],
+            self.drain_s * 1e3,
+            self.drain_max_s * 1e3,
+            counts["bcm_calls"],
+            self.bcm_s * 1e3,
+            self.bcm_max_s * 1e3,
+            self.bcm_base_s * 1e3,
+            counts["poll_calls"],
+            self.poll_s * 1e3,
+            self.poll_max_s * 1e3,
+            store_dma,
+            store_dma * all_bpb / 1e6,
+            store_dma * max_bpb / 1e6,
+            load_dma,
+            load_dma * all_bpb / 1e6,
+            load_dma * max_bpb / 1e6,
+        )
+        counts.clear()
+        self.first_delay_s = self.scan_s = self.scan_max_s = 0.0
+        self.drain_s = self.drain_max_s = 0.0
+        self.bcm_s = self.bcm_max_s = self.bcm_base_s = 0.0
+        self.poll_s = self.poll_max_s = 0.0
+        self.evicted_keys_base, self.evicted_sub_base = evicted_keys, evicted_sub
+        self.lazy_scanned_base, self.lazy_refreshed_base = scanned, refreshed
+        self.lookups_base, self.lookup_keys_base = lookups, lookup_keys
+        self.start = now
+        self.emit_s += time.perf_counter() - t0
+        self.emits += 1
 
 
 # TODO(vllm-project/vllm#52735): Remove TPU_OFFLOAD_KEEP_EAGLE_TAIL and
@@ -336,6 +727,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     # from then on finished jobs complete on it instead of through the worker
     # echo. None keeps the echo.
     _scheduler: Any = None
+    # Flush counters; None unless TPU_ENGINE_STEP_TIMING_LOG_INTERVAL > 0.
+    _flush_timing: _FlushTiming | None = None
+    # Host-tier counters; None unless TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S > 0.
+    _tier_counters: _TierCounters | None = None
 
     def __init__(
         self,
@@ -371,6 +766,18 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             self._enable_partial_blocks()
         if tpu_envs.TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE:
             self._enable_refresh_resident()
+        if tpu_envs.TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN:
+            self._enable_incremental_scan()
+        self._flush_timing = _FlushTiming.from_env()
+        self._tier_counters = _TierCounters.from_env()
+        if self._tier_counters is not None:
+            logger.info(
+                "TPURaidenOffloadingConnector: tier counters every %.1f s; host "
+                "bytes per offloaded block by rank %s (all ranks %s)",
+                self._tier_counters.interval_s,
+                list(per_rank_kv_bytes_per_block()),
+                all_ranks_kv_bytes_per_block(),
+            )
 
     def _enable_refresh_resident(self) -> None:
         """Refresh the tier's copy of a block HBM is about to evict.
@@ -394,6 +801,31 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE: blocks nearing HBM eviction "
             "that the tier already holds are moved to the tier's Most Recently "
             "Used end."
+        )
+
+    def _enable_incremental_scan(self) -> None:
+        """Probe the tier directory only for window keys it has not answered
+        for (see `_IncrementalScan`). Needs lazy offload, and a store whose
+        eviction callback reports the keys the host pool loses; without one
+        the full scan runs."""
+        if self._lazy is None:
+            logger.warning(
+                "TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN has no effect without lazy_offload"
+            )
+            return
+        if not self._raiden_manager.track_lost_keys():
+            logger.warning(
+                "TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN: the Raiden store has no "
+                "eviction callback, so a lost key would go unseen; the lazy "
+                "scan keeps probing every window block"
+            )
+            return
+        self._lazy.incremental = _IncrementalScan()
+        logger.info(
+            "TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN: the lazy scan probes only window "
+            "blocks the tier has not answered for; held keys are re-probed at "
+            "least every period = runway / 4 steps (at most %d) and on eviction",
+            _INCREMENTAL_MAX_PERIOD,
         )
 
     def _enable_partial_blocks(self) -> None:
@@ -500,6 +932,20 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         if self._lazy is not None:
             self._lazy.gpu_block_pool = gpu_block_pool
+        # TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR > 1: the pool hands out fresh
+        # blocks as runs of consecutive ids (`contiguous_alloc`), so a load into
+        # them coalesces (TPU_OFFLOAD_HOST_ORDER_DMA). Under lazy offload the
+        # scan looks no deeper than the lazy window, so a block is never handed
+        # out before the lazy scan has seen it.
+        contiguous_alloc.install(
+            gpu_block_pool,
+            scan_factor=tpu_envs.TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR,
+            max_scan=(
+                self._lazy.window_blocks
+                if self._lazy is not None
+                else contiguous_alloc.DEFAULT_MAX_SCAN
+            ),
+        )
 
     def _touch(self, req_status: RequestOffloadState) -> None:
         """Under lazy offload, refresh only the chunks past the HBM hit.
@@ -608,10 +1054,27 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             block_ids.append(block.block_id)
             if is_partial:
                 partial_keys.add(key)
+        lazy.scanned += len(keys)
+        incremental = lazy.incremental
+        if incremental is not None:
+            incremental.forget(self._raiden_manager.take_lost_keys())
         if not keys:
             lazy.refreshed = {}
+            if incremental is not None:
+                incremental.probed_at.clear()
             return set()
-        store_output = self._raiden_manager.prepare_evicting_store(keys)
+        if incremental is None:
+            store_output = self._raiden_manager.prepare_evicting_store(keys)
+        else:
+            incremental.set_period(
+                min(lazy.window_blocks, pool.free_block_queue.num_free_blocks)
+            )
+            probe_keys = incremental.select(keys)
+            host_resident: set[OffloadKey] = set()
+            store_output = self._raiden_manager.prepare_evicting_store(
+                probe_keys, host_resident
+            )
+            incremental.update(probe_keys, host_resident)
         if lazy.refresh_resident:
             self._refresh_resident_keys(keys, block_ids, store_output)
         if store_output is None or not store_output.keys_to_store:
@@ -702,25 +1165,49 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         lazy = self._lazy
         assert lazy is not None
         now = time.monotonic()
+        incremental = lazy.incremental
+        changed = lazy.stats != lazy.logged_stats
         if (
-            lazy.stats == lazy.logged_stats
+            not (changed or (incremental is not None and incremental.steps))
             or now - lazy.last_log < _LAZY_STATS_INTERVAL_S
         ):
             return
         lazy.last_log = now
-        lazy.logged_stats = Counter(lazy.stats)
-        logger.info(
-            "TPURaidenOffloadingConnector: lazy offload totals: stored=%d "
-            "partial=%d cancelled=%d drained=%d failed=%d in_flight=%d "
-            "refreshed=%d",
-            lazy.stats["stored"],
-            lazy.stats["partial"],
-            lazy.stats["cancelled"],
-            lazy.stats["drained"],
-            lazy.stats["failed"],
-            len(lazy.jobs),
-            lazy.stats["refreshed"],
-        )
+        if changed:
+            lazy.logged_stats = Counter(lazy.stats)
+            logger.info(
+                "TPURaidenOffloadingConnector: lazy offload totals: stored=%d "
+                "partial=%d cancelled=%d drained=%d failed=%d in_flight=%d "
+                "refreshed=%d",
+                lazy.stats["stored"],
+                lazy.stats["partial"],
+                lazy.stats["cancelled"],
+                lazy.stats["drained"],
+                lazy.stats["failed"],
+                len(lazy.jobs),
+                lazy.stats["refreshed"],
+            )
+        if incremental is not None and incremental.steps:
+            logger.info(
+                "TPURaidenOffloadingConnector: lazy incremental scan: period=%d "
+                "steps = floor(runway %.1f / 4), runway = window %d / blocks "
+                "allocated per step %.1f | steps=%d probes=%d skipped=%d "
+                "reprobes=%d (%.1f per step, max %d) lost=%d cached=%d",
+                incremental.period,
+                incremental.runway,
+                incremental.window_len,
+                incremental.alloc_per_step or 0.0,
+                incremental.steps,
+                incremental.probes,
+                incremental.skipped,
+                incremental.reprobes,
+                incremental.reprobes / incremental.steps,
+                incremental.reprobe_max,
+                incremental.lost,
+                len(incremental.probed_at),
+            )
+            incremental.steps = incremental.probes = incremental.skipped = 0
+            incremental.reprobes = incremental.reprobe_max = incremental.lost = 0
 
     def _note_lazy_store_failure(self, finished_job: FinishedJob) -> None:
         """Count a failed lazy store and keep its keys out of the next scans.
@@ -804,17 +1291,117 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         scheduled in this step instead of after the worker echo. Attaches
         ``scheduler``: build_connector_meta then completes the jobs it polls
         the same way. Returns the number of requests released."""
+        tier = self._tier_counters
+        if tier is None:
+            return self._poll_and_complete(scheduler)
+        t0 = time.perf_counter()
+        try:
+            return self._poll_and_complete(scheduler)
+        finally:
+            tier.note_poll(time.perf_counter() - t0)
+
+    def _poll_and_complete(self, scheduler: Any) -> int:
         self._scheduler = scheduler
         finished_jobs = self._raiden_manager.poll_finished_jobs()
         if not finished_jobs:
             return 0
+        if self._tier_counters is not None:
+            self._tier_counters.note_finished(finished_jobs)
         return self._complete_jobs_directly(scheduler, finished_jobs)
+
+    def get_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> tuple[int | None, bool]:
+        result = super().get_num_new_matched_tokens(request, num_computed_tokens)
+        if self._tier_counters is not None:
+            self._tier_counters.note_lookup(request, num_computed_tokens, result[0])
+        return result
+
+    def update_state_after_alloc(
+        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
+    ) -> None:
+        super().update_state_after_alloc(request, blocks, num_external_tokens)
+        if num_external_tokens:
+            self._align_load_blocks_to_host_order(request, blocks)
+
+    def _align_load_blocks_to_host_order(
+        self, request: Request, blocks: KVCacheBlocks
+    ) -> None:
+        """Give the load's fresh blocks to its keys in host-block order
+        (`TPU_OFFLOAD_HOST_ORDER_DMA`; a no-op without host blocks).
+
+        A load moves fastest into device blocks that ascend with the host
+        blocks it reads (`raiden_store._dma_order`). The blocks the scheduler
+        just allocated for the load hold nothing yet, so which key lands in
+        which of them is free: sort them, and hand the lowest one to the key
+        with the lowest host block. The request's block list is permuted in
+        place, so its block table and later prefix caching follow: `blocks`
+        must wrap the KV cache manager's own lists, as the scheduler's
+        `get_blocks()` does on the load path. Only a layout with one offloaded
+        KV cache group is aligned; with more the blocks keep allocation order.
+        """
+        req_status = self._req_status.get(request.request_id)
+        if req_status is None or len(req_status.transfer_jobs) != 1:
+            return
+        job = self._current_batch_load_jobs.get(next(iter(req_status.transfer_jobs)))
+        if job is None:
+            return
+        src_spec, dst_spec = job.src_spec, job.dst_spec
+        if not isinstance(src_spec, RaidenLoadStoreSpec):
+            return
+        host_ids = src_spec.host_block_ids
+        if not src_spec.pinned or not host_ids:
+            return
+        if len(self.config.kv_group_configs) != 1:
+            logger.info_once(
+                "TPURaidenOffloadingConnector: TPU_OFFLOAD_HOST_ORDER_DMA keeps "
+                "load blocks in allocation order with %d offloaded KV cache "
+                "groups (it aligns them only with one group)",
+                len(self.config.kv_group_configs),
+            )
+            return
+        # pyrefly: ignore[missing-attribute]
+        num_blocks = len(dst_spec.block_ids)
+        if num_blocks < 2 or len(src_spec.keys) != num_blocks:
+            return
+        if len(host_ids) % num_blocks or min(host_ids) < 0:
+            return  # some bytes come from a peer or the storage tier
+        # Every key expands to the same number of sub-hashes, which travel
+        # together: order keys by their first one. Any assignment of the fresh
+        # blocks is correct; the order only decides how well the copy coalesces.
+        key_host_ids = host_ids[:: len(host_ids) // num_blocks]
+        # pyrefly: ignore[missing-attribute]
+        start = dst_spec.block_indices[0]
+        group_blocks = blocks.blocks[self.config.kv_group_configs[0].group_idx]
+        fresh = group_blocks[start : start + num_blocks]
+        # pyrefly: ignore[missing-attribute]
+        if [b.block_id for b in fresh] != dst_spec.block_ids.tolist() or any(
+            b.block_hash is not None or b.ref_cnt != 1 for b in fresh
+        ):
+            return
+        by_host = sorted(range(num_blocks), key=key_host_ids.__getitem__)
+        block_at = dict(zip(by_host, sorted(fresh, key=lambda b: b.block_id)))
+        aligned = [block_at[pos] for pos in range(num_blocks)]
+        # pyrefly: ignore[unsupported-operation]
+        group_blocks[start : start + num_blocks] = aligned
+        # pyrefly: ignore[missing-attribute]
+        dst_spec.block_ids = np.array(
+            [b.block_id for b in aligned], dtype=dst_spec.block_ids.dtype
+        )
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
+        tier = self._tier_counters
+        t_call = time.perf_counter() if tier is not None else 0.0
+        if self._lazy is not None and self._lazy.incremental is not None:
+            # vLLM clears this set inside build_connector_meta.
+            self._lazy.incremental.note_allocations(
+                len(self._current_batch_allocated_block_ids)
+            )
         meta = super().build_connector_meta(scheduler_output)
         assert isinstance(meta, OffloadingConnectorMetadata)
+        base_s = time.perf_counter() - t_call if tier is not None else 0.0
 
         manager = self._raiden_manager
 
@@ -833,25 +1420,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 keys=dst_spec.keys, device_block_ids=device_block_ids
             )
             new_fence_ids.add(job_id)
-
-        # Submit load jobs immediately: destination HBM blocks are freshly
-        # allocated and safe to write into.
-        for job_id, job in meta.load_jobs.items():
-            src_spec, dst_spec = job.src_spec, job.dst_spec
-            assert isinstance(src_spec, RaidenLoadStoreSpec)
-            assert isinstance(dst_spec, GPULoadStoreSpec)
-            device_block_ids = dst_spec.block_ids.tolist()
-            assert len(device_block_ids) == len(src_spec.keys), (
-                len(device_block_ids),
-                len(src_spec.keys),
-            )
-            manager.submit_load_job(
-                job_id,
-                src_spec.keys,
-                device_block_ids,
-                job.req_id,
-                pinned=src_spec.pinned,
-            )
+            if tier is not None:
+                tier.counts["store_jobs"] += 1
+                tier.counts["store_blocks"] += len(device_block_ids)
 
         # Handle jobs_to_flush (source blocks are about to be recycled):
         # - Cancel fence-pending stores before they start.
@@ -872,6 +1443,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 new_fence_ids.discard(job_id)
                 if lazy is not None and job_id in lazy.jobs:
                     lazy.stats["cancelled"] += 1
+                if tier is not None:
+                    tier.counts["store_cancelled"] += 1
                 logger.debug(
                     "TPURaidenOffloadingConnector: cancelled fence-pending "
                     "store job %d (source blocks reused)",
@@ -881,8 +1454,55 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 launched_flush_ids.add(job_id)
                 if lazy is not None and job_id in lazy.jobs:
                     lazy.stats["drained"] += 1
-        drained = manager.drain_jobs(launched_flush_ids) if launched_flush_ids else []
+        if tier is not None:
+            tier.counts["store_drained"] += len(launched_flush_ids)
+        timing = self._flush_timing
+        drain_wait_s: float | None = None
+        if launched_flush_ids and (timing is not None or tier is not None):
+            t0 = time.perf_counter()
+            drained = manager.drain_jobs(launched_flush_ids)
+            drain_wait_s = time.perf_counter() - t0
+            if tier is not None:
+                tier.note_drain(drain_wait_s)
+        else:
+            drained = (
+                manager.drain_jobs(launched_flush_ids) if launched_flush_ids else []
+            )
+        # Submit load jobs only after the flush above: a destination block may be
+        # one of the reused source blocks, and its store's device-to-host copy
+        # must finish (or be cancelled) before a load writes into it, or the
+        # store could commit a mix of old and loaded bytes under its key.
+        for job_id, job in meta.load_jobs.items():
+            src_spec, dst_spec = job.src_spec, job.dst_spec
+            assert isinstance(src_spec, RaidenLoadStoreSpec)
+            assert isinstance(dst_spec, GPULoadStoreSpec)
+            device_block_ids = dst_spec.block_ids.tolist()
+            assert len(device_block_ids) == len(src_spec.keys), (
+                len(device_block_ids),
+                len(src_spec.keys),
+            )
+            manager.submit_load_job(
+                job_id,
+                src_spec.keys,
+                device_block_ids,
+                job.req_id,
+                pinned=src_spec.pinned,
+                host_block_ids=src_spec.host_block_ids,
+            )
+            if tier is not None:
+                tier.counts["load_jobs"] += 1
+                tier.counts["load_blocks"] += len(device_block_ids)
+        if timing is not None:
+            # finished_store_ids holds only the stores cancelled above so far.
+            timing.note(
+                flushed=bool(finished_store_ids or launched_flush_ids),
+                drain_wait_s=drain_wait_s,
+                loaded=bool(meta.load_jobs),
+            )
+
         finished_jobs = list(drained) + manager.poll_finished_jobs()
+        if tier is not None:
+            tier.note_finished(finished_jobs)
 
         if self._scheduler is not None:
             # Complete on the scheduler; only failed loads ride the echo.
@@ -909,8 +1529,25 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if lazy is not None:
             # After the flush above: every block this step allocated has left
             # the free queue, so the scan sees only blocks still free.
-            new_fence_ids.update(self._schedule_lazy_stores())
+            if tier is not None:
+                lookups0 = manager.store_lookups
+                lookup_keys0 = manager.store_lookup_keys
+                t_scan = time.perf_counter()
+                lazy_ids = self._schedule_lazy_stores()
+                tier.note_scan(time.perf_counter() - t_scan)
+                tier.counts["scan_lookups"] += manager.store_lookups - lookups0
+                tier.counts["scan_lookup_keys"] += (
+                    manager.store_lookup_keys - lookup_keys0
+                )
+                tier.counts["store_jobs"] += len(lazy_ids)
+                tier.counts["store_blocks"] += len(lazy_ids)
+            else:
+                lazy_ids = self._schedule_lazy_stores()
+            new_fence_ids.update(lazy_ids)
             self._maybe_log_lazy_stats()
+        if tier is not None:
+            tier.note_build_meta(time.perf_counter() - t_call, base_s)
+            tier.maybe_emit(manager, lazy)
 
         # Return empty load_jobs/store_jobs: workers act as passive DMA endpoints.
         return RaidenOffloadingConnectorMetadata(
@@ -939,6 +1576,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     self._raiden_manager.submit_store_job(
                         job_id, parked.keys, parked.device_block_ids
                     )
+                    if self._tier_counters is not None:
+                        self._tier_counters.counts["store_launched"] += 1
+                        self._tier_counters.counts["store_launched_blocks"] += len(
+                            parked.device_block_ids
+                        )
         if (
             self._lazy is not None
             and isinstance(meta, OffloadingWorkerMetadata)

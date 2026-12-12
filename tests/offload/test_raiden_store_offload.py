@@ -48,6 +48,7 @@ physical TPU hardware or native C++ wheels:
    - Touch order: a request's keys are released tail first.
 """
 
+import contextlib
 import enum
 import os
 import random
@@ -1091,6 +1092,22 @@ class TestTouchAndMisc(unittest.TestCase):
         self.assertEqual(self.manager.poll_finished_jobs(), [])
 
 
+class _FakeClock:
+    """Stands in for raiden_connector's time module; counts clock reads."""
+
+    def __init__(self, now: float):
+        self.now = now
+        self.calls = 0
+
+    def perf_counter(self) -> float:
+        self.calls += 1
+        return self.now
+
+    def monotonic(self) -> float:
+        self.calls += 1
+        return self.now
+
+
 class TestSchedulerFenceFlow(unittest.TestCase):
     """TPURaidenOffloadingScheduler park/fence/cancel logic, with the stock
     base-class methods patched out."""
@@ -1273,6 +1290,460 @@ class TestSchedulerFenceFlow(unittest.TestCase):
         meta = self._build_meta(sched, self._stock_meta(jobs_to_flush={7}))
         self.assertIn(7, meta.finished_store_job_ids)
         self.assertFalse(manager.is_job_launched(7))
+
+    def _record_order(self, manager, order):
+        """Patch the manager's flush and load entry points to log their order."""
+        drain, cancel, submit = (
+            manager.drain_jobs,
+            manager.on_store_job_cancelled,
+            manager.submit_load_job,
+        )
+
+        def _drain(job_ids):
+            order.append(("drain", frozenset(job_ids)))
+            return drain(job_ids)
+
+        def _cancel(keys):
+            order.append(("cancel", tuple(keys)))
+            return cancel(keys)
+
+        def _submit(job_id, *args, **kwargs):
+            order.append(("load", job_id))
+            return submit(job_id, *args, **kwargs)
+
+        return (
+            patch.object(manager, "drain_jobs", side_effect=_drain),
+            patch.object(manager, "on_store_job_cancelled", side_effect=_cancel),
+            patch.object(manager, "submit_load_job", side_effect=_submit),
+        )
+
+    def test_flush_drains_a_launched_store_before_loading_into_its_block(self):
+        # Block 5 is the source of launched store 7 and, reused in the next
+        # step, the destination of load 3. The store's device-to-host copy must
+        # finish before the load writes block 5.
+        store = FakeKVCacheStore()
+        manager = make_manager(store)
+        manager.prepare_store([_key(0)], _ctx())
+        sched = self._make_scheduler(manager)
+        self._build_meta(
+            sched, self._stock_meta(store_jobs={7: self._store_job([_key(0)], [5])})
+        )
+        self._ack(sched, [7], count=2)
+        self.assertTrue(manager.is_job_launched(7))
+        seed_host_entries(store, _key(1))
+        manager.prepare_load([_key(1)], _ctx("r2"))
+        store.complete_save(sub_hashes(_key(0)))
+
+        order: list[tuple] = []
+        p_drain, p_cancel, p_submit = self._record_order(manager, order)
+        with p_drain, p_cancel, p_submit:
+            meta = self._build_meta(
+                sched,
+                self._stock_meta(
+                    load_jobs={3: self._load_job([_key(1)], [5], req_id="r2")},
+                    jobs_to_flush={7},
+                ),
+            )
+        self.assertEqual(order, [("drain", frozenset({7})), ("load", 3)])
+        self.assertIn(7, meta.finished_store_job_ids)
+        self.assertFalse(manager.is_job_launched(7))
+        (load,) = store.calls_named("load")
+        self.assertEqual(load.args[1], [20, 21, 22, 23])
+
+    def test_flush_cancels_a_parked_store_before_loading_into_its_block(self):
+        store = FakeKVCacheStore()
+        manager = make_manager(store)
+        manager.prepare_store([_key(0)], _ctx())
+        sched = self._make_scheduler(manager)
+        self._build_meta(
+            sched, self._stock_meta(store_jobs={7: self._store_job([_key(0)], [5])})
+        )
+        seed_host_entries(store, _key(1))
+        manager.prepare_load([_key(1)], _ctx("r2"))
+
+        order: list[tuple] = []
+        p_drain, p_cancel, p_submit = self._record_order(manager, order)
+        with p_drain, p_cancel, p_submit:
+            meta = self._build_meta(
+                sched,
+                self._stock_meta(
+                    load_jobs={3: self._load_job([_key(1)], [5], req_id="r2")},
+                    jobs_to_flush={7},
+                ),
+            )
+        self.assertEqual(order, [("cancel", (_key(0),)), ("load", 3)])
+        self.assertIn(7, meta.finished_store_job_ids)
+        self.assertEqual(store.calls_named("save"), [])
+
+    # -- flush counters (TPU_ENGINE_STEP_TIMING_LOG_INTERVAL) --------------
+
+    _RC_LOGGER = "vllm.vllm_torchtpu.offload.raiden_connector"
+
+    def _timed(self, sched, clock, interval_s):
+        """Turns the flush counters on through the env, as __init__ does."""
+        from vllm_torchtpu.offload import raiden_connector as rc
+
+        env = {"TPU_ENGINE_STEP_TIMING_LOG_INTERVAL": str(interval_s)}
+        with patch.object(rc, "time", clock), patch.dict(os.environ, env):
+            sched._flush_timing = rc._FlushTiming.from_env()
+        return sched._flush_timing
+
+    def _launch_store(self, sched, manager, store, job_id, key, block):
+        """A store from `block`, acked by both ranks and launched, whose copy
+        has finished so a drain returns at once."""
+        manager.prepare_store([key], _ctx())
+        store_job = self._store_job([key], [block])
+        self._build_meta(sched, self._stock_meta(store_jobs={job_id: store_job}))
+        self._ack(sched, [job_id], count=2)
+        self.assertTrue(manager.is_job_launched(job_id))
+        store.complete_save(sub_hashes(key))
+
+    def _slow_drains(self, manager, clock, waits):
+        """Each drain advances the clock by the next of `waits` (seconds)."""
+        drain = manager.drain_jobs
+
+        def _drain(job_ids):
+            clock.now += waits.pop(0)
+            return drain(job_ids)
+
+        return patch.object(manager, "drain_jobs", side_effect=_drain)
+
+    def test_flush_timing_counts_drains_before_load(self):
+        from vllm_torchtpu.offload import raiden_connector as rc
+
+        store = FakeKVCacheStore()
+        manager = make_manager(store)
+        sched = self._make_scheduler(manager)
+        clock = _FakeClock(100.0)
+        timing = self._timed(sched, clock, 30.0)
+        self.assertIsNotNone(timing)
+        with (
+            patch.object(rc, "time", clock),
+            self._slow_drains(manager, clock, [0.004, 0.002]),
+            self.assertNoLogs(self._RC_LOGGER, level="INFO"),
+        ):
+            # Drain of launched store 7, then load 3 into its block 5.
+            self._launch_store(sched, manager, store, 7, _key(0), 5)
+            seed_host_entries(store, _key(1))
+            manager.prepare_load([_key(1)], _ctx("r2"))
+            self._build_meta(
+                sched,
+                self._stock_meta(
+                    load_jobs={3: self._load_job([_key(1)], [5], req_id="r2")},
+                    jobs_to_flush={7},
+                ),
+            )
+            self.assertEqual((timing.before_load, timing.drains), (1, 1))
+            self.assertAlmostEqual(timing.before_load_wait_s, 0.004)
+            self.assertAlmostEqual(timing.before_load_wait_max_s, 0.004)
+            self.assertAlmostEqual(timing.drain_wait_s, 0.004)
+
+            # A drain with no load after it counts only as a drain.
+            self._launch_store(sched, manager, store, 8, _key(2), 6)
+            self._build_meta(sched, self._stock_meta(jobs_to_flush={8}))
+            self.assertEqual((timing.before_load, timing.drains), (1, 2))
+            self.assertAlmostEqual(timing.before_load_wait_s, 0.004)
+            self.assertAlmostEqual(timing.drain_wait_s, 0.006)
+            self.assertAlmostEqual(timing.drain_wait_max_s, 0.004)
+
+            # A cancel then a load is a drain before load that waited 0.
+            manager.prepare_store([_key(3)], _ctx())
+            self._build_meta(
+                sched, self._stock_meta(store_jobs={9: self._store_job([_key(3)], [7])})
+            )
+            seed_host_entries(store, _key(4))
+            manager.prepare_load([_key(4)], _ctx("r3"))
+            self._build_meta(
+                sched,
+                self._stock_meta(
+                    load_jobs={4: self._load_job([_key(4)], [7], req_id="r3")},
+                    jobs_to_flush={9},
+                ),
+            )
+            self.assertEqual((timing.before_load, timing.drains), (2, 2))
+            self.assertAlmostEqual(timing.before_load_wait_s, 0.004)
+
+            # A load with no flush before it counts nothing.
+            seed_host_entries(store, _key(5))
+            manager.prepare_load([_key(5)], _ctx("r4"))
+            self._build_meta(
+                sched,
+                self._stock_meta(load_jobs={5: self._load_job([_key(5)], [4], "r4")}),
+            )
+            self.assertEqual((timing.before_load, timing.drains), (2, 2))
+        self.assertEqual(len(store.calls_named("load")), 3)
+
+    def test_flush_timing_off_at_interval_zero(self):
+        from vllm_torchtpu.offload import raiden_connector as rc
+
+        store = FakeKVCacheStore()
+        manager = make_manager(store)
+        sched = self._make_scheduler(manager)
+        clock = _FakeClock(100.0)
+        self.assertIsNone(self._timed(sched, clock, 0))
+        with (
+            patch.object(rc, "time", clock),
+            self.assertNoLogs(self._RC_LOGGER, level="INFO"),
+        ):
+            self._launch_store(sched, manager, store, 7, _key(0), 5)
+            seed_host_entries(store, _key(1))
+            manager.prepare_load([_key(1)], _ctx("r2"))
+            self._build_meta(
+                sched,
+                self._stock_meta(
+                    load_jobs={3: self._load_job([_key(1)], [5], req_id="r2")},
+                    jobs_to_flush={7},
+                ),
+            )
+            clock.now += 1e6
+            self._build_meta(sched, self._stock_meta())
+        # No clock read at all: the drain is not timed and nothing is checked.
+        self.assertEqual(clock.calls, 0)
+        self.assertIsNone(sched._flush_timing)
+        self.assertFalse(manager.is_job_launched(7))
+        self.assertEqual(len(store.calls_named("load")), 1)
+
+    def test_flush_timing_logs_one_line_per_interval(self):
+        from vllm_torchtpu.offload import raiden_connector as rc
+
+        store = FakeKVCacheStore()
+        manager = make_manager(store)
+        sched = self._make_scheduler(manager)
+        clock = _FakeClock(100.0)
+        timing = self._timed(sched, clock, 10.0)
+        with (
+            patch.object(rc, "time", clock),
+            self._slow_drains(manager, clock, [0.004]),
+        ):
+            with self.assertLogs(self._RC_LOGGER, level="INFO") as logs:
+                self._launch_store(sched, manager, store, 7, _key(0), 5)
+                seed_host_entries(store, _key(1))
+                manager.prepare_load([_key(1)], _ctx("r2"))
+                clock.now = 105.0
+                self._build_meta(
+                    sched,
+                    self._stock_meta(
+                        load_jobs={3: self._load_job([_key(1)], [5], req_id="r2")},
+                        jobs_to_flush={7},
+                    ),
+                )
+                clock.now = 110.5
+                self._build_meta(sched, self._stock_meta())
+                clock.now = 111.0
+                self._build_meta(sched, self._stock_meta())
+            self.assertEqual(
+                [r.getMessage() for r in logs.records],
+                [
+                    "TPURaidenOffloadingConnector: drain before load | "
+                    "wall=10.500s | drains_before_load=1 "
+                    "before_load_wait_sum=4.000ms before_load_wait_max=4.000ms "
+                    "| drains=1 drain_wait_sum=4.000ms drain_wait_max=4.000ms"
+                ],
+            )
+            # The counts restart with the interval; an interval with no flush
+            # still logs its line, with zeros.
+            self.assertEqual((timing.before_load, timing.drains), (0, 0))
+            self.assertEqual(timing.start, 110.5)
+            with self.assertLogs(self._RC_LOGGER, level="INFO") as logs:
+                clock.now = 120.5
+                self._build_meta(sched, self._stock_meta())
+            self.assertEqual(
+                [r.getMessage() for r in logs.records],
+                [
+                    "TPURaidenOffloadingConnector: drain before load | "
+                    "wall=10.000s | drains_before_load=0 "
+                    "before_load_wait_sum=0.000ms before_load_wait_max=0.000ms "
+                    "| drains=0 drain_wait_sum=0.000ms drain_wait_max=0.000ms"
+                ],
+            )
+
+
+class _FenceTrace:
+    """Stands in for torch_tpu's sync module and torch.tpu.Event under the
+    worker-side save fence, logging every call in order."""
+
+    def __init__(self):
+        self.calls: list[tuple] = []
+        self.retired = False
+
+    def _synchronize(self, tensors=None, wait=True):
+        ids = None if tensors is None else tuple(id(t) for t in tensors)
+        self.calls.append(("synchronize", ids, wait))
+
+    def _event_class(self):
+        trace = self
+
+        class _Event:
+            def record(self):
+                trace.calls.append(("record",))
+
+            def query(self):
+                trace.calls.append(("query",))
+                return trace.retired
+
+            def synchronize(self):
+                trace.calls.append(("event_synchronize",))
+
+        return _Event
+
+    @contextlib.contextmanager
+    def installed(self):
+        import torch
+
+        internal = types.ModuleType("torch_tpu._internal")
+        internal.sync = SimpleNamespace(synchronize=self._synchronize)
+        with (
+            patch.dict(sys.modules, {"torch_tpu._internal": internal}),
+            patch.object(
+                torch, "tpu", SimpleNamespace(Event=self._event_class()), create=True
+            ),
+        ):
+            yield self
+
+
+class TestWorkerSaveFence(unittest.TestCase):
+    """The worker-side save fence in get_finished: a rank enqueues the
+    deferred writes of every registered KV pool tensor before it records the
+    fence event, and acknowledges a store only once that event has retired.
+    A stage before the last of a pipeline has no drafter and hands its
+    forward's output on, so nothing else there enqueues the pool writes
+    before the fence. Call-order traces over a stubbed sync module and event;
+    no TPU runtime."""
+
+    def _connector(self):
+        import torch
+
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
+
+        conn = object.__new__(TPURaidenOffloadingConnector)
+        conn.connector_scheduler = None
+        conn.connector_worker = MagicMock()
+        conn.connector_worker.kv_cache_config = SimpleNamespace(
+            num_blocks=4, kv_cache_groups=[object()]
+        )
+        conn._connector_metadata = None
+        conn._fenced_jobs = {}
+        conn._completed_jobs = {}
+        conn._load_error_block_ids = set()
+        conn._pool_sync_tensors = []
+        conn._pending_fences = []
+        # Two attention layers share one backing storage; a state layer
+        # registers a list. 64 bytes each: 4 blocks of 16 bytes.
+        kv = torch.zeros(4, 8, dtype=torch.bfloat16)
+        state = torch.zeros(4, 4, dtype=torch.float32)
+        conn.register_kv_caches({"attn.0": kv, "attn.1": kv[1:], "state.0": [state]})
+        pools = conn._pool_sync_tensors
+        self.assertEqual(
+            [p.untyped_storage().data_ptr() for p in pools],
+            [kv.untyped_storage().data_ptr(), state.untyped_storage().data_ptr()],
+        )
+        return conn, tuple(id(p) for p in pools)
+
+    def _meta(self, fence_job_ids=()):
+        from vllm_torchtpu.offload.raiden_connector import (
+            RaidenOffloadingConnectorMetadata,
+        )
+
+        return RaidenOffloadingConnectorMetadata(
+            load_jobs={},  # pyrefly: ignore[unexpected-keyword]
+            store_jobs={},  # pyrefly: ignore[unexpected-keyword]
+            jobs_to_flush=set(),  # pyrefly: ignore[unexpected-keyword]
+            fence_job_ids=set(fence_job_ids),
+        )
+
+    def _get_finished(self, conn, meta):
+        conn.bind_connector_metadata(meta)
+        conn.get_finished(set())
+        conn.clear_connector_metadata()
+
+    def test_pool_writes_are_enqueued_before_the_fence_event(self):
+        conn, pool_ids = self._connector()
+        with _FenceTrace().installed() as trace:
+            self._get_finished(conn, self._meta({7}))
+            self.assertEqual(
+                trace.calls,
+                [("synchronize", pool_ids, False), ("record",), ("query",)],
+            )
+            # The event has not retired: no acknowledgement.
+            self.assertIsNone(conn.build_connector_worker_meta())
+
+            trace.retired = True
+            self._get_finished(conn, self._meta())
+            self.assertEqual(trace.calls[3:], [("query",), ("event_synchronize",)])
+            meta = conn.build_connector_worker_meta()
+            self.assertEqual(meta.fenced_jobs, {7: 1})
+
+            # A step that asks for no fence enqueues nothing.
+            self._get_finished(conn, self._meta())
+            self.assertEqual(len(trace.calls), 5)
+
+    def test_intermediate_pipeline_stage_fences_after_the_pool_sync(self):
+        # A stage before the last: execute_model binds the metadata, runs the
+        # forward and keeps the scheduler output; sample_tokens then reports
+        # the connector's progress through _sample_tokens_pp_intermediate_stage,
+        # which reaches get_finished.
+        from vllm_torchtpu.runner import tpu_runner
+        from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+        conn, pool_ids = self._connector()
+        runner = SimpleNamespace(
+            execute_model_state=None,
+            _pp_is_last=False,
+            _pp_pending_scheduler_output=None,
+            _held_kv_loads=None,
+            _stage_timing=MagicMock(),
+        )
+        runner._stage_timing.take_samples.return_value = ([], [])
+        for name in (
+            "sample_tokens",
+            "_sample_tokens_pp_intermediate_stage",
+            "maybe_setup_kv_connector",
+            "maybe_wait_for_kv_save",
+            "get_finished_kv_transfers",
+            "_submit_held_kv_loads",
+        ):
+            setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
+
+        def step(trace, fence_job_ids=()):
+            scheduler_output = SimpleNamespace(
+                finished_req_ids=set(),
+                kv_connector_metadata=self._meta(fence_job_ids),
+            )
+            runner.maybe_setup_kv_connector(scheduler_output)
+            trace.calls.append(("forward",))
+            runner._pp_pending_scheduler_output = scheduler_output
+            return runner.sample_tokens(None)
+
+        with (
+            _FenceTrace().installed() as trace,
+            patch.object(tpu_runner, "has_kv_transfer_group", return_value=True),
+            patch.object(tpu_runner, "get_kv_transfer_group", return_value=conn),
+            patch.object(
+                tpu_runner.dist_utils,
+                "get_stage3_submit_after_dispatch",
+                return_value=False,
+            ),
+        ):
+            out = step(trace, {7})
+            self.assertEqual(
+                trace.calls,
+                [
+                    ("forward",),
+                    ("synchronize", pool_ids, False),
+                    ("record",),
+                    ("query",),
+                ],
+            )
+            self.assertIsNone(out.kv_connector_output.kv_connector_worker_meta)
+            trace.retired = True
+            out = step(trace)
+        self.assertEqual(
+            trace.calls[4:], [("forward",), ("query",), ("event_synchronize",)]
+        )
+        self.assertEqual(
+            out.kv_connector_output.kv_connector_worker_meta.fenced_jobs, {7: 1}
+        )
+        self.assertIsNone(runner._pp_pending_scheduler_output)
 
 
 class _FakeFinishedRequest:

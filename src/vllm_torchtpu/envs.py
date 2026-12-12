@@ -213,6 +213,7 @@ if TYPE_CHECKING:
     TPU_PP_EARLY_LOAD_COMPLETION: bool = False
     TPU_STAGE_TIMING_LOG_INTERVAL: float = 0.0
     TPU_ENGINE_STEP_TIMING_LOG_INTERVAL: float = 0.0
+    TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S: float = 0.0
     TPU_ROPE_CACHE_TRUNCATE: bool = False
     TPU_ROPE_CACHE_ROW_MAJOR: bool = True
     TPU_MLA_ROPE_NEOX_PERMUTE: bool = True
@@ -336,6 +337,9 @@ if TYPE_CHECKING:
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS: bool = False
     TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE: bool = False
+    TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN: bool = False
+    TPU_OFFLOAD_HOST_ORDER_DMA: bool = False
+    TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR: int = 1
     VLLM_TORCHTPU_IPC_KEY: str = ""
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
@@ -2084,6 +2088,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_ENGINE_STEP_TIMING_LOG_INTERVAL": env_float(
         "TPU_ENGINE_STEP_TIMING_LOG_INTERVAL", 0.0
     ),
+    # Seconds; 0 (default) disables. The Raiden offloading scheduler logs, once
+    # per interval, aggregate host-tier counters: store jobs created / launched /
+    # completed / failed / cancelled / drained, loads, host LRU evictions,
+    # lookups (HBM-computed and tier-matched tokens, delay since arrival) and
+    # the lazy scan's time. Log-only and host-side, so it is listed in
+    # _TPU_COMPILE_ENV_IGNORED (compilation/tpu_compiler.py).
+    "TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S": env_float(
+        "TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S", 0.0
+    ),
     # Enable pre-compile rotation to speed up the startup time.
     "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
     # Under TPU_PARALLEL_PRECOMPILE, take a subgraph's ranges biggest first,
@@ -2597,6 +2610,28 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the block. Host-only.
     "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE": env_bool(
         "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE", default=False
+    ),
+    # Lazy KV offloading: probe the tier directory only for window blocks it
+    # has not answered for yet. A block the tier held at its last probe is
+    # skipped until the store's eviction callback reports its key lost, and
+    # re-probed in a rolling order so every window block is asked again at
+    # least every R steps (R = a quarter of the window's runway in steps).
+    # Needs a store with the eviction callback; otherwise the full scan runs.
+    # Host-only.
+    "TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN": env_bool(
+        "TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN", default=False
+    ),
+    # Raiden offload: run a local load in host-block order and a store in
+    # device-block order, and hand a load's fresh device blocks to its keys in
+    # host-block order (one offloaded KV cache group only), so runs consecutive
+    # on host and device move as one copy. Host-only; default off.
+    "TPU_OFFLOAD_HOST_ORDER_DMA": env_bool("TPU_OFFLOAD_HOST_ORDER_DMA", default=False),
+    # Raiden offload: above 1, the scheduler's block pool hands out fresh blocks
+    # as the longest runs of consecutive ids among the oldest
+    # min(factor x n, max(n, lazy window)) free blocks, so loads and stores
+    # into them coalesce. 1 (default) leaves the pool alone. Host-only.
+    "TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR": env_int(
+        "TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR", 1
     ),
     # Secret for the KV-transfer IPC socket; "" derives one from the host.
     # Read raw, not through env_str: a secret's bytes must not be trimmed.
