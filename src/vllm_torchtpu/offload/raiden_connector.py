@@ -98,6 +98,7 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.offload import lookup_log
 from vllm_torchtpu.offload.metrics import (
     RaidenOffloadingConnectorStats,
     TPURaidenOffloadingPromMetrics,
@@ -233,6 +234,27 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(self.manager, RaidenOffloadingManager)
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
+        lookup_log.install_restore_log(
+            self._raiden_manager,
+            getattr(
+                self.manager,
+                "bytes_of_keys",
+                spec.bytes_per_block_all_ranks,
+            ),
+        )
+
+    def get_num_new_matched_tokens(self, request, num_computed_tokens, *args, **kwargs):
+        out = super().get_num_new_matched_tokens(
+            request, num_computed_tokens, *args, **kwargs
+        )
+        if lookup_log.enabled():
+            try:
+                lookup_log.log_lookup(self, request, num_computed_tokens, out[0])
+            except Exception:  # a diagnostic must never fail a schedule pass
+                logger.exception(
+                    "prefix-lookup: line failed for %s", request.request_id
+                )
+        return out
 
     def _load_spec(self, req_id: str) -> RaidenLoadStoreSpec:
         """The source spec of the load job this step created for `req_id`."""
