@@ -37,8 +37,10 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import config
 
 
 def l2_norm(x: jax.Array, eps: float = 1e-6) -> jax.Array:
-    norm = jnp.sqrt(jnp.sum(x * x, axis=-1, keepdims=True, dtype=x.dtype) + eps)
-    return x / norm
+    # One rsqrt per row and a multiply per element, not a divide per element.
+    return x * jax.lax.rsqrt(
+        jnp.sum(x * x, axis=-1, keepdims=True, dtype=x.dtype) + eps
+    )
 
 
 def get_mask_dtype(dtype: jnp.dtype) -> jnp.dtype:
