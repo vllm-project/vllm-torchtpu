@@ -134,8 +134,9 @@ class Geom:
 
 
 def geom(cfg):
-    if cfg.h == 6144:
-        return Geom(ep=cfg.n, is_=cfg.is_)
+    if cfg.h == 6144:  # MKB_C16B_SLOTS / MKB_C16B_CHUNK: stream knobs for the T16 localization sweep (default served)
+        return Geom(ep=cfg.n, is_=cfg.is_, slots=int(os.environ.get("MKB_C16B_SLOTS", "3")),
+                    chunk=int(os.environ.get("MKB_C16B_CHUNK", "1536")))
     f = cfg.h // 2
     return Geom(h=cfg.h, f=f, ep=cfg.n, is_=cfg.is_, chunk=min(1536, f))
 
