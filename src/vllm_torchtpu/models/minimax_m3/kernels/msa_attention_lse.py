@@ -728,6 +728,7 @@ def _kernel(
     first_copies: str = "",
     packed_ids: bool = False,
     lean: bool = False,
+    q_ready=None,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -788,6 +789,7 @@ def _kernel(
     copies: one window of `pages_per_step` 128-word rows from its first
     page's row when its last page's falls in it (the union is sorted by key;
     ``window_ref`` notes which, and where it starts), else one row a page."""
+    assert q_ready is None or pair, "q_ready: `_pair_loop` waits for the query block"
     fp4 = fp4_rows is not None
     # `bf16_cache`: the last scratch is the cache's pages unpacked to bf16,
     # [cache_size, S, 2D]; filled after the cache, read when it is in use.
@@ -2045,6 +2047,7 @@ def _kernel(
         packed_ids=packed_ids,
         steps_per_head=tiles_per_head // tiles_per_step if tiles_per_head else 0,
         lean=lean,
+        q_ready=q_ready,
         rows=(
             None
             if table_rows is None
@@ -2058,7 +2061,7 @@ def _pair_loop(
     work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
     group_head, o_ref, n_par=2, rows=None, sorted_sets=False, packed_ids=False,
-    steps_per_head=0, lean=False,
+    steps_per_head=0, lean=False, q_ready=None,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them `n_par` at a time (the
@@ -2089,7 +2092,10 @@ def _pair_loop(
     rows come from `b` (`steps_per_head` grid steps a KV head in one-call
     calls), not from divisions of their tiles; without `rows`, a set starts
     the next set's page copies in one straight-line body at that set's width
-    (`start_set`), and waits for its own in each width body."""
+    (`start_set`), and waits for its own in each width body.
+
+    `q_ready()` (`_attention_call` `q_manual`) waits for the grid step's
+    query block, after the call's first page copies start."""
     assert not (packed_ids and rows is not None)
     if not lean:
         steps_per_head = 0
@@ -2202,6 +2208,9 @@ def _pair_loop(
                 pl.when(d < num_groups)(functools.partial(copy_rows, d))
         for d in range(n_par):
             start_if(d)
+
+    if q_ready is not None:
+        q_ready()
 
     def one_by_one(w, carry):
         start_if(w + n_par)
@@ -2438,12 +2447,28 @@ def _attention_call(
     )
 
     def kernel(packed_ref, *refs, **kwargs):
+        if q_manual:
+            *refs, q_buf, q_sem = refs
         if table_rows:
             *refs, rows_ref, sems, window_ref = refs
             kwargs["table_rows"] = (rows_ref, sems, window_ref)
         if table_any:
             head_ref, offset_ref, *ins, table_ref = refs[:7]
             refs = (table_ref, head_ref, offset_ref, *ins, *refs[7:])
+        if q_manual:  # refs: (table, head, offset, q, ...)
+            b, q_hbm = pl.program_id(0), refs[3]
+
+            def q_copy(step):
+                first = pl.multiple_of(step % steps_per_head * q_rows, q_rows)
+                heads = pl.ds(step // steps_per_head * num_heads, num_heads)
+                src = q_hbm.at[heads, pl.ds(first, q_rows)]
+                slot = step % 2
+                return pltpu.make_async_copy(src, q_buf.at[slot], q_sem.at[slot])
+
+            pl.when(b == 0)(lambda: q_copy(0).start())
+            pl.when(b + 1 < pl.num_programs(0))(lambda: q_copy(b + 1).start())
+            refs = (*refs[:3], q_buf.at[b % 2], *refs[4:])
+            kwargs["q_ready"] = lambda: q_copy(b).wait()
         return _kernel(
             packed_ref.at[pl.ds(offsets[0], union_len)],
             packed_ref.at[pl.ds(offsets[1], max_groups)],
@@ -2536,11 +2561,21 @@ def _attention_call(
     )
     if row_split < 1 or num_heads % row_split or (num_heads // row_split * block_q) % 128:
         row_split = 1
+    # `pair` one-call calls with q in HBM copy each grid step's query block
+    # themselves, the first after the call's first page copies start and the
+    # next one a step ahead, instead of the pipeline's copy ahead of the body.
+    q_rows = tiles_per_step * block_q
+    q_manual = bool(
+        _DECODE_Q_MANUAL and pair and q_in_hbm and steps_per_head
+        and (steps_per_head == 1 or q_rows % 32 == 0)
+    )
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=3 if table_any else 4,
         grid=(num_steps,),
         in_specs=[
-            pl.BlockSpec(
+            pl.BlockSpec(memory_space=pl.ANY)
+            if q_manual
+            else pl.BlockSpec(
                 (num_heads, tiles_per_step * block_q, head_dim), head_major_block
             ),
             pl.BlockSpec((None, tiles_per_step * block_q, topk), head_major_block),
@@ -2587,6 +2622,14 @@ def _attention_call(
                     pltpu.SMEM((2 * row_slots,), jnp.int32),
                 )
                 if table_rows
+                else ()
+            ),
+            *(
+                (
+                    pltpu.VMEM((2, num_heads, q_rows, head_dim), q.dtype),
+                    pltpu.SemaphoreType.DMA((2,)),
+                )
+                if q_manual
                 else ()
             ),
         ],
@@ -3876,6 +3919,9 @@ _LEAN_MIN_TOKENS = 64
 # each grid step's one-group tiles by page count (`_sorted_step_groups`), so a
 # set of tiles runs at the width of similar tiles.
 _DECODE_SORT_SETS = True
+# `pair` decode calls with q in HBM (`_Q_IN_HBM_MIN_TOKENS`) copy their query
+# blocks themselves (`_attention_call` `q_manual`).
+_DECODE_Q_MANUAL = True
 # 4-bit max-free decode calls run p @ v one dot a page, added in a chain the
 # MXU accumulates in its result buffer (`k16_levers` "pv1"), instead of
 # popping and adding each page's partial product: kernel bench, the paired

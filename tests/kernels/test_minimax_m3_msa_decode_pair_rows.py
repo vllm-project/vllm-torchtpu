@@ -131,6 +131,16 @@ def test_pair_rows_same_bits(served, heads, hg, reqs, pages_per_seq, pool, pps):
     _same(ref, got)
 
 
+def test_decode_q_manual_same_bits(served):
+    """128+-token paired calls copy their query blocks themselves
+    (`_DECODE_Q_MANUAL`): the same bits as the pipeline's block copies."""
+    args = _inputs(np.random.default_rng(7), 2, 4, 16, 512, 12)
+    served.setattr(msa_attention_lse, "_DECODE_Q_MANUAL", False)
+    ref = _run(args, 16, served, "pair+rows")
+    served.setattr(msa_attention_lse, "_DECODE_Q_MANUAL", True)
+    _same(ref, _run(args, 16, served, "pair+rows"))
+
+
 def test_pair_rows_mutation_detected(served):
     """A wrong page from the row ring changes the output: the paired calls
     really read their pages through `rows` (``row_page``)."""
