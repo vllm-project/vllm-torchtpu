@@ -30,6 +30,7 @@ MODEL_DIRECTORIES: tuple[str, ...] = (
     "mamba",
     "muse_spark",
     "qwen3_5",
+    "deepseek_v41",
 )
 
 
