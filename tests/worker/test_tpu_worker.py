@@ -779,6 +779,33 @@ def test_determine_available_memory_leaves_room_for_lora_slot_write(monkeypatch)
     assert worker.determine_available_memory() == 6 * utils.GBYTES
 
 
+def test_determine_available_memory_applies_the_model_hook_to_the_measured_budget(
+    monkeypatch,
+):
+    """The measured budget goes through `ModelHooks.available_kv_cache_memory`
+    with auto=True, after the reserves."""
+    from vllm_torchtpu.runner.model_adapters import ModelHooks
+
+    class Hooks(ModelHooks):
+        def available_kv_cache_memory(self, runner, available, *, auto):
+            assert auto
+            return available - utils.GBYTES
+
+    worker = _ep_dp_worker(
+        monkeypatch,
+        dp_size=1,
+        expert_parallel=False,
+        local=7 * utils.GBYTES,
+        peer=7 * utils.GBYTES,
+    )
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=0, lora_slot_write=utils.GBYTES, pp_handoff=0, routed_experts=0
+    )
+    worker.model_runner.model_hooks = Hooks()
+
+    assert worker.determine_available_memory() == 5 * utils.GBYTES
+
+
 def test_determine_available_memory_reserves_the_pp_hand_off_buffers(monkeypatch):
     """The buffered hand-off allocates its buffers after profile_run, so the KV
     cache leaves room for them."""
@@ -1167,7 +1194,7 @@ def test_precompile_timed_and_execute_dummy_batch_share_dynamo_trace():
         compiled_add(x)
 
     runner = SimpleNamespace(
-        _dp_coordinated_step=lambda *_args: (16, 1),
+        _dp_coordinated_step=lambda *_args, **_kwargs: (16, 1),
         _run_dp_idle_pairing=_run_dp_idle_pairing,
         _update_num_xla_graphs=lambda _name: None,
     )

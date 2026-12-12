@@ -342,8 +342,23 @@ def tpu_bind_kv_cache(
     forward_context: dict[str, Any],
     runner_kv_caches: list[torch.Tensor],
     num_attn_module: int = 1,
+    native_raw_cache: (
+        torch.Tensor
+        | tuple[torch.Tensor, torch.Tensor]
+        | Mapping[str, torch.Tensor | tuple[torch.Tensor, torch.Tensor]]
+        | None
+    ) = None,
+    native_cache_layouts: Mapping[str, tuple] | None = None,
+    native_scale_pools: (
+        Mapping[str, torch.Tensor | tuple[torch.Tensor, torch.Tensor]] | None
+    ) = None,
 ) -> None:
-    """Bind kv_caches to ModelRunner and forward context."""
+    """Bind kv_caches to ModelRunner and forward context.
+
+    A layer marked ``tpu_native_kv`` binds its cache itself
+    (``bind_kv_cache``), with its raw buffer, byte layout and scale pool from
+    the model's own materialization (`ModelHooks.materialize_kv_cache`).
+    """
     assert len(runner_kv_caches) == 0
 
     from collections import defaultdict
@@ -363,7 +378,28 @@ def tpu_bind_kv_cache(
                 runner_kv_caches.append(cast(torch.Tensor, cache))
 
     for layer_name, kv_cache in kv_caches.items():
-        forward_context[layer_name].kv_cache = kv_cache
+        layer = forward_context[layer_name]
+        if getattr(layer, "tpu_native_kv", False) is True:
+            raw = (
+                native_raw_cache.get(layer_name)
+                if isinstance(native_raw_cache, dict)
+                else native_raw_cache
+            )
+            if native_cache_layouts is None:
+                layer.bind_kv_cache(kv_cache, raw_cache=raw)
+            elif native_scale_pools:
+                layer.bind_kv_cache(
+                    kv_cache,
+                    raw_cache=raw,
+                    layout=native_cache_layouts[layer_name],
+                    scale_pool=native_scale_pools.get(layer_name),
+                )
+            else:
+                layer.bind_kv_cache(
+                    kv_cache, raw_cache=raw, layout=native_cache_layouts[layer_name]
+                )
+        else:
+            layer.kv_cache = kv_cache
 
 
 def synchronize_device() -> None:
