@@ -1171,6 +1171,17 @@ class TestTpuPlatform:
                 "tpu7x-8",
                 True,
             ),
+            # On the unified pool, an FP8 LBHNC page at hd128 and one KV head
+            # per rank holds 256 bytes per token, not whole 512-byte granules.
+            (
+                {
+                    "is_hybrid": True,
+                    "arch": "Qwen3_5MoeForConditionalGeneration",
+                    "head_sizes": (128, 128),
+                },
+                "tpu7x-8",
+                False,
+            ),
             # Only pages HEAD_ALONG_SUBLANE pads on heads qualify. FP8 packs 4
             # values per lane, so an odd count per rank pads; BF16, which
             # "auto" resolves to for this model, packs 2.
@@ -1249,6 +1260,17 @@ class TestTpuPlatform:
                 "tpu7x-8",
                 "unpadded",
             ),
+            # The same model at hd128: 256-byte LBHNC pages per token do not
+            # fill the unified pool's 512-byte granules.
+            (
+                {
+                    "is_hybrid": True,
+                    "arch": "Qwen3_5MoeForConditionalGeneration",
+                    "head_sizes": (128, 128),
+                },
+                "tpu7x-8",
+                None,
+            ),
         ],
     )
     def test_seq_along_lane_reason_unpadded_without_spec(
@@ -1294,6 +1316,30 @@ class TestTpuPlatform:
         for backend in (PallasBatchedRPAAttentionBackend, PallasAttentionBackend):
             remedy = tpu_platform._padded_pages_remedy(config, backend)
             assert "VLLM_TPU_BLOCK_MAJOR_KV" in remedy
+            assert "HND" not in remedy
+
+    def test_padded_pages_remedy_names_the_unified_pool_granule(self, monkeypatch):
+        """Where the unified pool rejects SEQ_ALONG_LANE pages, the log says
+        so instead of suggesting an HND layout that would fail at startup."""
+        from vllm_torchtpu.layers.adapter.attention import (
+            PallasAttentionBackend,
+            PallasBatchedRPAAttentionBackend,
+        )
+
+        monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: "tpu7x-8")
+        monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+        monkeypatch.delenv("VLLM_TPU_BLOCK_MAJOR_KV", raising=False)
+        config = self._spec_layout_config(
+            no_spec=True,
+            cache_dtype="fp8",
+            kv_heads_per_rank=1,
+            is_hybrid=True,
+            arch="Qwen3_5MoeForConditionalGeneration",
+            head_sizes=(128, 128),
+        )
+        for backend in (PallasBatchedRPAAttentionBackend, PallasAttentionBackend):
+            remedy = tpu_platform._padded_pages_remedy(config, backend)
+            assert "512-byte granules" in remedy
             assert "HND" not in remedy
 
     def test_kv_offloading_size_blocks_subpage_packing(self, monkeypatch):

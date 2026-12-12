@@ -339,6 +339,25 @@ def _attention_page_sizes(
     }
 
 
+def _seq_along_lane_breaks_unified_pool(vllm_config: VllmConfig) -> bool:
+    """Whether the unified hybrid KV pool would reject SEQ_ALONG_LANE pages.
+    It measures GDN state in rows of one token's attention page, which must
+    be whole 512-byte granules (`derive_pooled_gdn_state_layout`)."""
+    from vllm_torchtpu.gdn_pool_layout import GRANULE_BYTES
+    from vllm_torchtpu.platforms.tpu_block_size_utils import (
+        unified_kv_layout_enabled,
+    )
+
+    model_config = vllm_config.model_config
+    assert model_config is not None
+    if not (model_config.is_hybrid and unified_kv_layout_enabled(vllm_config)):
+        return False
+    return any(
+        size % GRANULE_BYTES
+        for size in _attention_page_sizes(vllm_config, VllmKVCacheLayout.LBHNC)
+    )
+
+
 def _padded_kv_heads_costing_capacity(vllm_config: VllmConfig) -> int | None:
     """`_padded_kv_heads_per_rank`, or None unless SEQ_ALONG_LANE pages would
     shrink the largest attention page, which every layer pads to without
@@ -1064,6 +1083,10 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
             return None
         # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
         if _has_head_size_64_layer(model_config):
+            return None
+        # An FP8 SEQ_ALONG_LANE page at head_size 128 and one KV head per
+        # rank holds 256 bytes per token, too few for the unified pool.
+        if _seq_along_lane_breaks_unified_pool(vllm_config):
             return None
 
         spec = vllm_config.speculative_config

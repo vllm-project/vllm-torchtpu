@@ -162,6 +162,7 @@ The platform keeps `LBNHC` with any of these:
 - a chip other than TPU v7x, an MLA model, or a layer with `head_dim` 64
 - PCP or DCP above 1, a KV connector, `--kv-offloading-size`, or `VLLM_TPU_BLOCK_MAJOR_KV=1` (its KV bundle allocates `LBNHC`-shaped pages)
 - a `--block-size` that is not a multiple of 128, or a hybrid model off the unified KV pool without `--block-size`
+- a hybrid model on the unified KV pool whose `LBHNC` page would not be a whole number of 512-byte granules per token, such as FP8 at `head_dim` 128 with one KV head per rank
 - a speculative method other than MTP, a draft at another TP, or a draft layer with `head_dim` 64
 - sub-page packing that would pool the attention pages and leave some layer's `LBNHC` page smaller than the largest `LBHNC` page (`LBHNC` turns packing off)
 - Qwen4Exp with sparse QSA, which pins `LBNHC` unless `VLLM_TPU_BLOCK_MAJOR_KV` is set

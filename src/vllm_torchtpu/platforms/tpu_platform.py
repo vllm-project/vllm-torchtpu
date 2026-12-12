@@ -724,6 +724,7 @@ def _padded_pages_remedy(vllm_config: VllmConfig, backend: type) -> str:
     from vllm_torchtpu.layers.adapter.attention import (
         PallasBatchedRPAAttentionBackend,
         _is_tpu7x,
+        _seq_along_lane_breaks_unified_pool,
         _subpage_packing_beats_seq_along_lane,
     )
 
@@ -731,6 +732,12 @@ def _padded_pages_remedy(vllm_config: VllmConfig, backend: type) -> str:
         return (
             "VLLM_TPU_BLOCK_MAJOR_KV=1 keeps them; its KV bundle allocates "
             "HEAD_ALONG_SUBLANE pages whatever the layout."
+        )
+    if _seq_along_lane_breaks_unified_pool(vllm_config):
+        return (
+            "The unified hybrid KV pool keeps them; it needs each token's page "
+            "to be a whole number of 512-byte granules, which SEQ_ALONG_LANE "
+            "pages would not be."
         )
     if backend is not PallasBatchedRPAAttentionBackend:
         # Suggest CUSTOM only where CUSTOM would switch.
