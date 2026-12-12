@@ -1,0 +1,340 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The batched RPA options of an attention layer: the tuned tiles (with the
+tuned decode lanes, which `wrapper.calculate_block_sizes` resolves) and the
+skip of an empty MIXED call. A layer reads both from --additional-config, and
+the batched RPA and DCP entries hand them to the kernel."""
+
+import functools
+from types import SimpleNamespace
+
+import jax.numpy as jnp
+import pytest
+from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
+
+from vllm_torchtpu import additional_config_flags
+from vllm_torchtpu.kernels.experimental.batched_rpa import configs
+from vllm_torchtpu.layers.adapter import attention, cp_attention
+from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+    set_vllm_model_wrapper_context,
+)
+
+TUNED = additional_config_flags.BATCHED_RPA_TUNED_TILES_KEY
+SKIP = additional_config_flags.BATCHED_RPA_SKIP_EMPTY_MIXED_KEY
+
+
+def _layer_under(additional_config):
+    """A batched RPA layer built under a config with this --additional-config."""
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"), additional_config=additional_config
+    )
+    resolve_kv_cache_layout(config, [["LBNHC", "LBHNC"]])
+    with set_current_vllm_config(config):
+        return attention.PallasBatchedRPAAttentionBackendImpl(
+            num_heads=16,
+            head_size=256,
+            scale=1.0,
+            num_kv_heads=1,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype="fp8",
+        )
+
+
+@pytest.mark.parametrize(
+    "additional_config, tuned_tiles, skip_empty_mixed",
+    [
+        ({}, False, False),
+        ({TUNED: True}, True, False),
+        ({SKIP: True}, False, True),
+        ({TUNED: True, SKIP: True}, True, True),
+        ({TUNED: False, SKIP: False}, False, False),
+    ],
+)
+def test_a_layer_reads_its_batched_rpa_options_from_additional_config(
+    additional_config, tuned_tiles, skip_empty_mixed
+):
+    """A model's config hook turns the options on with setdefault, so the layer
+    reads them from the served config when it is built."""
+    impl = _layer_under(additional_config)
+    assert (impl.tuned_tiles, impl.skip_empty_mixed) == (tuned_tiles, skip_empty_mixed)
+
+
+@pytest.mark.parametrize("key", [TUNED, SKIP])
+def test_a_layer_refuses_a_batched_rpa_option_that_is_not_a_bool(key):
+    with pytest.raises(ValueError, match=key):
+        _layer_under({key: "true"})
+
+
+def _entry_rpa_func(
+    monkeypatch,
+    *,
+    decode_query_size,
+    tuned_tiles=False,
+    skip_empty_mixed=False,
+):
+    seen = {}
+
+    def impl(*args, rpa_func, **kwargs):
+        seen["rpa_func"] = rpa_func
+
+    monkeypatch.setattr(attention, "_pallas_rpa_kernel_impl", impl)
+    attention._pallas_rpa_kernel_batched(
+        None,
+        SimpleNamespace(shape=(64, 16, 256)),
+        *([None] * 10),
+        mesh=None,
+        sliding_window=None,
+        skip_kv_update=False,
+        kv_layout=None,
+        decode_query_size=decode_query_size,
+        tuned_tiles=tuned_tiles,
+        skip_empty_mixed=skip_empty_mixed,
+    )
+    return seen["rpa_func"]
+
+
+def test_no_options_keep_the_kernel_default(monkeypatch):
+    rpa_func = _entry_rpa_func(monkeypatch, decode_query_size=1)
+    assert rpa_func is attention.ragged_paged_attention_batched
+    rpa_func = _entry_rpa_func(monkeypatch, decode_query_size=4)
+    assert isinstance(rpa_func, functools.partial)
+    assert rpa_func.func is attention.ragged_paged_attention_batched
+    assert rpa_func.keywords == {"decode_query_size": 4}
+
+
+def test_tuned_tiles_reach_the_kernel(monkeypatch):
+    """The entry hands the kernel the tuned tiles at the default lanes; the
+    kernel's calculate_block_sizes resolves the tuned decode lanes."""
+    rpa_func = _entry_rpa_func(monkeypatch, decode_query_size=4, tuned_tiles=True)
+    assert rpa_func.keywords == {
+        "tile_options": configs.TileOptions(tuned_tiles=True),
+        "decode_query_size": 4,
+    }
+
+
+def test_skip_empty_mixed_reaches_the_kernel_on_its_own(monkeypatch):
+    rpa_func = _entry_rpa_func(monkeypatch, decode_query_size=4, skip_empty_mixed=True)
+    assert rpa_func.keywords == {"decode_query_size": 4, "skip_empty_mixed": True}
+
+
+def test_dcp_kernels_take_the_tuned_tiles(monkeypatch):
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", lambda name, fn: fn)
+    kw = dict(
+        sliding_window=None,
+        sm_scale=1.0,
+        logits_soft_cap=None,
+        q_scale=None,
+        k_scale=None,
+        v_scale=None,
+        cp_group_size=4,
+        cp_rank=0,
+        decode_query_size=4,
+    )
+    default = cp_attention.build_dcp_kernels(**kw)
+    tuned = cp_attention.build_dcp_kernels(tuned_tiles=True, **kw)
+    for off, on in zip(default, tuned, strict=True):
+        assert off is not on
+        assert off.keywords["tuned_tiles"] is False
+        assert on.keywords["tuned_tiles"] is True
+
+    seen = []
+
+    def fake_wrapper(**kwargs):
+        seen.append(kwargs)
+        return None, None, None
+
+    monkeypatch.setattr(
+        cp_attention._batched_rpa_wrapper, "ragged_paged_attention", fake_wrapper
+    )
+    for kernel in tuned:
+        kernel(*([None] * 11))
+    # Both passes, the cache pass and the new-token pass, hand the tuned tiles
+    # (at the default 8 lanes, and not the skip) to the wrapper.
+    scope = cp_attention._batched_rpa_configs.AttentionScope
+    tuned_options = configs.TileOptions(tuned_tiles=True)
+    assert [
+        (c["attention_scope"], c["tile_options"], c["skip_empty_mixed"]) for c in seen
+    ] == [
+        (scope.CACHE_ONLY, tuned_options, False),
+        (scope.NEW_TOKENS_ONLY, tuned_options, False),
+    ]
+
+
+def test_dcp_kernels_take_the_skip_on_its_own(monkeypatch):
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", lambda name, fn: fn)
+    kw = dict(
+        sliding_window=None,
+        sm_scale=1.0,
+        logits_soft_cap=None,
+        q_scale=None,
+        k_scale=None,
+        v_scale=None,
+        cp_group_size=4,
+        cp_rank=0,
+        decode_query_size=4,
+    )
+    default = cp_attention.build_dcp_kernels(**kw)
+    skip = cp_attention.build_dcp_kernels(skip_empty_mixed=True, **kw)
+    for off, on in zip(default, skip, strict=True):
+        assert off is not on
+        assert off.keywords["skip_empty_mixed"] is False
+        assert on.keywords["skip_empty_mixed"] is True
+        assert on.keywords["tuned_tiles"] is False
+
+    seen = []
+
+    def fake_wrapper(**kwargs):
+        seen.append(kwargs)
+        return None, None, None
+
+    monkeypatch.setattr(
+        cp_attention._batched_rpa_wrapper, "ragged_paged_attention", fake_wrapper
+    )
+    for kernel in skip:
+        kernel(*([None] * 11))
+    # Both passes hand the skip, and not the tuned tiles, to the wrapper.
+    assert [(c["skip_empty_mixed"], c["tile_options"]) for c in seen] == [
+        (True, configs.DEFAULT_TILE_OPTIONS),
+        (True, configs.DEFAULT_TILE_OPTIONS),
+    ]
+
+
+# --- the batched RPA kernel builder --------------------------------------------
+
+_MESH = object()
+
+
+@pytest.fixture
+def cpu_vllm_config_context():
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    resolve_kv_cache_layout(config, [["LBNHC", "LBHNC"]])
+    with set_current_vllm_config(config):
+        yield
+
+
+class _FakeOp:
+    def register_fake(self, _fake_impl):
+        pass
+
+
+@pytest.fixture
+def registered(monkeypatch):
+    """A fresh kernel registry; records every (op_name, wrapped_fn) that
+    attention registers through its jax_op."""
+    monkeypatch.setattr(attention.PallasAttentionBackendImpl, "_kernel_registry", {})
+    monkeypatch.setattr(
+        attention.PallasAttentionBackendImpl,
+        "_select_kernel_mesh",
+        staticmethod(lambda _mesh, _pcp: (_MESH, _MESH, None)),
+    )
+    out = []
+
+    def fake_jax_op(name, wrapped_fn, **_kwargs):
+        out.append((name, wrapped_fn))
+        return _FakeOp()
+
+    monkeypatch.setattr(attention, "pallas", SimpleNamespace(jax_op=fake_jax_op))
+    return out
+
+
+def _build(**layer):
+    impl = attention.PallasBatchedRPAAttentionBackendImpl(
+        num_heads=2,
+        head_size=128,
+        scale=1.0,
+        num_kv_heads=1,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="bfloat16",
+    )
+    for name, value in layer.items():
+        setattr(impl, name, value)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=128),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1, cp_kv_cache_interleave_size=1
+        ),
+    )
+    with set_vllm_model_wrapper_context(
+        mesh=SimpleNamespace(shape={"attn_dp": 1, "expert": 1, "model": 1}),
+        vllm_config=vllm_config,
+    ):
+        return impl._build_rpa_kernel(None, None, None)
+
+
+def _wrapper_kwargs(monkeypatch, entry_fn):
+    """The keyword arguments a built entry's rpa_func gives the batched RPA
+    wrapper (with `_pallas_rpa_kernel_impl` stubbed). The builder binds the
+    q/k/v scales as keywords, so the entry takes 9 positional arguments."""
+    seen = {}
+
+    def fake_impl(*_args, rpa_func, **_kwargs):
+        seen["rpa_func"] = rpa_func
+        return None, None
+
+    monkeypatch.setattr(attention, "_pallas_rpa_kernel_impl", fake_impl)
+    args = [None] * 9
+    args[1] = jnp.zeros((4, 2, 128))
+    entry_fn(*args)
+    fn = seen["rpa_func"]
+    if fn is attention.ragged_paged_attention_batched:
+        return {}
+    assert fn.func is attention.ragged_paged_attention_batched
+    return dict(fn.keywords)
+
+
+@pytest.mark.parametrize(
+    "setting, value, wrapper_kwarg",
+    [
+        ("tuned_tiles", True, ("tile_options", configs.TileOptions(tuned_tiles=True))),
+        ("skip_empty_mixed", True, ("skip_empty_mixed", True)),
+    ],
+)
+def test_the_builder_carries_the_layer_setting_to_the_kernel(
+    monkeypatch, registered, cpu_vllm_config_context, setting, value, wrapper_kwarg
+):
+    """_build_rpa_kernel binds the layer's tuned_tiles and skip_empty_mixed
+    into the batched entry it registers, keys the registry on each (a layer
+    with the setting gets its own op), and the entry hands it to the batched
+    RPA wrapper."""
+    default_op = _build()
+    setting_op = _build(**{setting: value})
+    assert setting_op is not default_op
+    rpa = [fn for name, fn in registered if name.startswith("pallas::rpa_kernel")]
+    assert len(rpa) == 2
+    default_fn, setting_fn = rpa
+    assert setting_fn.keywords[setting] == value
+    assert default_fn.keywords[setting] != value
+    name, kernel_value = wrapper_kwarg
+    assert name not in _wrapper_kwargs(monkeypatch, default_fn)
+    assert _wrapper_kwargs(monkeypatch, setting_fn)[name] == kernel_value
+
+
+def test_a_local_entry_takes_none_of_the_batched_settings(
+    registered, cpu_vllm_config_context
+):
+    """A tp=1 draft's local entry has neither argument, so the builder binds
+    neither, whatever the layer carries."""
+    _build(
+        tuned_tiles=True,
+        skip_empty_mixed=True,
+        _kernel_entry=attention._pallas_rpa_kernel_local,
+        _kernel_op_prefix="pallas::rpa_kernel_local",
+    )
+    ((_, fn),) = registered
+    assert not {"tuned_tiles", "skip_empty_mixed"} & set(fn.keywords)

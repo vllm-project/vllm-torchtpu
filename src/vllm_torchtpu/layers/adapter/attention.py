@@ -46,7 +46,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wrapper
-from vllm_torchtpu import envs
+from vllm_torchtpu import additional_config_flags, envs
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolLayout,
     flat_kernel_ids,
@@ -591,11 +591,22 @@ def _pallas_rpa_kernel_batched(
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout,
     decode_query_size: int = 1,
+    tuned_tiles: bool = False,
+    skip_empty_mixed: bool = False,
     block_major: bool = False,
     subpage_split: int = 1,
 ) -> tuple[jax.Array, jax.Array]:
     """Batched-RPA Pallas kernel entry — used by
     `PallasBatchedRPAAttentionBackendImpl`."""
+    kernel_kwargs: dict[str, Any] = {}
+    if tuned_tiles:
+        kernel_kwargs["tile_options"] = batched_rpa_configs.TileOptions(
+            tuned_tiles=True
+        )
+    if decode_query_size > 1:
+        kernel_kwargs["decode_query_size"] = decode_query_size
+    if skip_empty_mixed:
+        kernel_kwargs["skip_empty_mixed"] = True
     return _pallas_rpa_kernel_impl(
         kv_cache,
         query,
@@ -613,10 +624,8 @@ def _pallas_rpa_kernel_batched(
         sliding_window=sliding_window,
         skip_kv_update=skip_kv_update,
         rpa_func=(
-            functools.partial(
-                ragged_paged_attention_batched, decode_query_size=decode_query_size
-            )
-            if decode_query_size > 1
+            functools.partial(ragged_paged_attention_batched, **kernel_kwargs)
+            if kernel_kwargs
             else ragged_paged_attention_batched
         ),
         sm_scale=sm_scale,
@@ -956,6 +965,13 @@ class PallasAttentionBackendImpl(AttentionImpl):
     )
     _kernel_op_prefix: ClassVar[str] = "pallas::rpa_kernel"
     decode_query_size: int = 1
+    # The batched RPA kernel's tuned tiles and decode lanes
+    # (wrapper.calculate_block_sizes) and its skip of an empty MIXED call
+    # (the wrapper's skip_empty_mixed), for this layer's batched and DCP
+    # kernels. __init__ reads both from --additional-config
+    # (additional_config_flags); off by default.
+    tuned_tiles: bool = False
+    skip_empty_mixed: bool = False
     # Query tokens per request in RPA v3's fixed-length PREFILL stage. Set by a
     # speculative drafter whose forward holds exactly this many queries per
     # request (DFlash: one draft block). None leaves the stage out of the
@@ -1028,6 +1044,13 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self.kv_layout = KV_LAYOUT_BY_VLLM_LAYOUT[
             vllm_config.cache_config.get_resolved_kv_cache_layout()
         ]
+        # A model's config hook turns these on with setdefault.
+        self.tuned_tiles = additional_config_flags.additional_config_bool(
+            vllm_config, additional_config_flags.BATCHED_RPA_TUNED_TILES_KEY
+        )
+        self.skip_empty_mixed = additional_config_flags.additional_config_bool(
+            vllm_config, additional_config_flags.BATCHED_RPA_SKIP_EMPTY_MIXED_KEY
+        )
         # Whether kernels consume the merged block-major unified pool via
         # `kernel_view` and block tables remapped by `flat_kernel_ids`.
         self._bm_kernel = unified_block_major_enabled(vllm_config)
@@ -1144,6 +1167,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
             max_model_len,
             pcp_kv_layout,
             self.decode_query_size,
+            self.tuned_tiles,
+            self.skip_empty_mixed,
             block_major,
             self._subpage_split,
             # The requested size: the size the kernel gets follows from it, the
@@ -1195,6 +1220,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.use_causal_mask,
             pcp_kv_layout,
             self.decode_query_size,
+            self.tuned_tiles,
+            self.skip_empty_mixed,
             block_major,
             self._subpage_split,
             chunk_prefill_size,
@@ -1237,6 +1264,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 )
             if "decode_query_size" in entry_params:
                 entry_kwargs["decode_query_size"] = self.decode_query_size
+            if "tuned_tiles" in entry_params:
+                entry_kwargs["tuned_tiles"] = self.tuned_tiles
+            if "skip_empty_mixed" in entry_params:
+                entry_kwargs["skip_empty_mixed"] = self.skip_empty_mixed
             if chunk_prefill_size is not None:
                 entry_kwargs["chunk_prefill_size"] = chunk_prefill_size
             if block_major:
@@ -1365,19 +1396,14 @@ class PallasAttentionBackendImpl(AttentionImpl):
     ) -> torch.Tensor:
         return _forward_with_dcp(
             layer=layer,
+            cache_kernel=self.rpa_dcp_cache_kernel,
+            new_kernel=self.rpa_dcp_new_kernel,
             query=query,
             key=key,
             value=value,
             kv_cache=kv_cache,
             attn_metadata=attn_metadata,
-            sliding_window=self.sliding_window,
-            sm_scale=self.scale,
-            logits_soft_cap=self.logits_soft_cap,
             kv_cache_quantized_dtype=self.kv_cache_quantized_dtype,
-            dcp_world_size=self.dcp_world_size,
-            dcp_rank=self.dcp_rank,
-            kv_layout=self.kv_layout,
-            decode_query_size=self.decode_query_size,
         )
 
     def _validate_pcp_streaming_support(self, skip_kv_update: bool) -> None:
@@ -1624,6 +1650,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     cp_rank=self.dcp_rank,
                     kv_layout=self.kv_layout,
                     decode_query_size=self.decode_query_size,
+                    tuned_tiles=self.tuned_tiles,
+                    skip_empty_mixed=self.skip_empty_mixed,
                 )
             return
 

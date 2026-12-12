@@ -246,7 +246,8 @@ def calculate_block_sizes(
 ) -> tuple[configs.BlockSizes, configs.BlockSizes]:
     """Calculate optimal block size for decode and prefill.
 
-    The decode tiles are for ``tile_options.decode_batch_size`` lanes.
+    The decode tiles are for ``tile_options.decode_batch_size`` lanes, or for
+    the tuned decode lanes (below).
 
     ``tile_options.tuned_tiles``, which callers opt in to, applies the tile
     rules tuned with this kernel:
@@ -260,7 +261,10 @@ def calculate_block_sizes(
       the fp8/bf16 throughput ratio rounded rather than floored;
     - prefill bq is clamped to the token count aligned to the MXU width;
     - prefill/mixed tiles come from `_TUNED_PREFILL_TILES` for the layer
-      shapes it lists.
+      shapes it lists;
+    - decode lanes come from `_TUNED_DECODE_LANES` for the layer shapes and
+      decode query sizes it lists, in place of the default 8
+      (`tuned_decode_lanes`).
     They need an fp8 SEQ_ALONG_LANE KV cache, the only cache a TPU test runs
     them on: the decode VMEM model is not checked for any other (with two KV
     heads in the HEAD_ALONG_SUBLANE layout the tuned decode tiles do not fit
@@ -291,6 +295,15 @@ def calculate_block_sizes(
             "tuned_tiles needs an fp8 SEQ_ALONG_LANE KV cache, the only cache a "
             f"TPU test runs its tiles on; got a {jnp.dtype(serve_cfgs.dtype_kv)} "
             f"{serve_cfgs.kv_layout.name} cache. Leave tuned_tiles off."
+        )
+
+    if (
+        tuned_tiles
+        and decode_batch_size == configs.DEFAULT_TILE_OPTIONS.decode_batch_size
+    ):
+        decode_batch_size = (
+            tuned_decode_lanes(model_cfgs, serve_cfgs, tpu_info, decode_query_size)
+            or decode_batch_size
         )
 
     # Calculate aligned model dimensions.
@@ -732,6 +745,58 @@ def tuned_prefill_block_sizes(
         )
         return default
     return clamped
+
+
+# Decode lanes tuned for one layer shape on one chip, applied with the tuned
+# tiles: (chip, q heads, KV heads, head_dim, KV dtype, decode query size) per
+# device -> lanes. The decode kernel works on that many sequences at once (the
+# default is 8), and fewer lanes leave VMEM for a larger KV block. With 16 q /
+# 1 KV head of 256 (the DP4 x TP2 decode leg of Qwen3.5-397B), an fp8_e4m3fn
+# cache and 4-token verify windows, 4 lanes allow a 4,096-token KV block where
+# 8 lanes get 2,816 tokens, so a ~98K-token sequence takes 25 blocks instead of
+# 36 and pays the fixed per-block cost (masks, stitch, lane-chained softmax)
+# less often: at ~98K-token contexts the attention call ran 15.1% faster at 64
+# rows and 14.6% at 112 rows (standalone kernel benchmark, TPU7x), and the
+# decode step 4.3% / 3.8% faster in the engine. The result is not bit-exact
+# against 8 lanes (max abs 4.3e-4, bf16 rounding scale). Only that measured
+# entry is listed. At 8 q heads or fewer with 4-token windows, and with 1-token
+# windows, the tuned tiles give 8 lanes the 4,096-token block already, so fewer
+# lanes there would only add kernel steps; other shapes were not measured.
+_TUNED_DECODE_LANES: dict[tuple[object, int, int, int, jnp.dtype, int], int] = {
+    (pltpu.ChipVersion.TPU_7X, 16, 1, 256, jnp.dtype(jnp.float8_e4m3fn), 4): 4,
+}
+# The context those lanes were measured at (tokens per sequence). A call whose
+# block table holds fewer tokens per sequence keeps the default lanes.
+TUNED_DECODE_LANES_MIN_CONTEXT = 98304
+
+
+def tuned_decode_lanes(
+    model_cfgs: configs.ModelConfigs,
+    serve_cfgs: configs.ServingConfigs,
+    tpu_info: pltpu.TpuInfo,
+    decode_query_size: int,
+) -> int | None:
+    """The decode lanes `_TUNED_DECODE_LANES` lists for this chip, layer
+    shape, KV dtype and decode query size, or None (the default lanes).
+    Applied with ``tuned_tiles`` only, and only to a FULL-scope call whose
+    block table holds at least `TUNED_DECODE_LANES_MIN_CONTEXT` tokens per
+    sequence: the lanes were measured on the batched decode kernel at that
+    context, and the CACHE_ONLY and NEW_TOKENS_ONLY passes of decode context
+    parallelism keep the default."""
+    if serve_cfgs.attention_scope != configs.AttentionScope.FULL:
+        return None
+    context = serve_cfgs.pages_per_seq * serve_cfgs.page_size
+    if context < TUNED_DECODE_LANES_MIN_CONTEXT:
+        return None
+    key = (
+        tpu_info.chip_version,
+        model_cfgs.num_q_heads,
+        model_cfgs.num_kv_heads,
+        model_cfgs.head_dim,
+        jnp.dtype(serve_cfgs.dtype_kv),
+        decode_query_size,
+    )
+    return _TUNED_DECODE_LANES.get(key)
 
 
 @jax.jit(

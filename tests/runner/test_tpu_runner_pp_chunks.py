@@ -475,7 +475,13 @@ def _capacity_runner():
     runner._attention_kernel_shapes = TPUModelRunner._attention_kernel_shapes.__get__(
         runner
     )
+    runner._attention_call_tokens = TPUModelRunner._attention_call_tokens.__get__(
+        runner
+    )
     runner._draft_attention_calls = TPUModelRunner._draft_attention_calls.__get__(
+        runner
+    )
+    runner._attention_schedule_plans = TPUModelRunner._attention_schedule_plans.__get__(
         runner
     )
     return runner
@@ -498,6 +504,7 @@ def _attention_layers(monkeypatch, batched, capacity=None):
         impl.decode_query_size = 1
         impl.num_heads, impl.num_kv_heads, impl.head_size = 32, 2, 256
         impl.use_causal_mask = True
+        impl.tuned_tiles = False
         layers[f"layer.{i}"] = SimpleNamespace(impl=impl)
     monkeypatch.setattr(
         "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
@@ -586,12 +593,14 @@ def _batched_layer(
     sliding_windows=(None,),
     shape=(32, 2, 256),
     causal=None,
+    tuned_tiles=False,
 ):
     """Attention layers on the batched kernel, one per entry of
     ``sliding_windows`` (None for full attention), with ``shape`` = (q heads,
     KV heads, head size), whose verify window is ``decode_query_size``, and
     TPU7x's chip info for the kernel's own schedule_capacity. ``causal``
-    gives each layer's use_causal_mask (all causal by default)."""
+    gives each layer's use_causal_mask (all causal by default), and every
+    layer takes ``tuned_tiles``."""
     info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
     if causal is None:
@@ -605,6 +614,7 @@ def _batched_layer(
         impl.decode_query_size = decode_query_size
         impl.sliding_window = window
         impl.use_causal_mask = is_causal
+        impl.tuned_tiles = tuned_tiles
         layers[f"layer.{i}"] = SimpleNamespace(impl=impl)
     monkeypatch.setattr(
         "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
@@ -802,6 +812,214 @@ def test_the_decode_capacity_is_sized_for_the_verify_window(monkeypatch):
     assert counted == [(4, bkv, True, 28 * -(-262144 // bkv))]
 
 
+def test_the_check_takes_the_layers_tuned_tiles_and_their_decode_lanes(monkeypatch):
+    """A layer whose kernel runs with the tuned tiles at the shape of the
+    tuned decode lanes' TPU7x entry (16 q / 1 KV head of 256, an fp8 cache,
+    4-token verify windows) gets 4 decode lanes from calculate_block_sizes,
+    and with them another HBM schedule than the defaults' 8 lanes: fewer
+    DECODE pairs, with a larger KV tile. The runner sizes its check with the
+    layer's own options and verify window, as the kernel entry passes them,
+    and refuses a step of 4-token decode rows at the end of full block
+    tables that this schedule cannot hold but the defaults' would; one row
+    fewer runs."""
+    _batched_layer(
+        monkeypatch, decode_query_size=4, shape=(16, 1, 256), tuned_tiles=True
+    )
+    runner = _capacity_runner()
+    runner.num_reqs_max_model_len = 1024
+    runner.max_num_tokens = 4096
+    runner._attention_schedule_capacity = (
+        TPUModelRunner._attention_schedule_capacity.__get__(runner)
+    )
+    capacity = runner._attention_schedule_capacity()
+    shape = dict(
+        num_q_heads=16,
+        num_kv_heads=1,
+        head_dim=256,
+        num_seqs=1024,
+        pages_per_seq=2079,
+        page_size=128,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.float8_e4m3fn,
+        kv_layout=rpa_batched.configs.KVLayout.SEQ_ALONG_LANE,
+        decode_query_size=4,
+    )
+    for mode in ("decode", "mixed"):
+        tuned = dict(mode=rpa_batched.configs.RpaCase[mode.upper()], **shape)
+        assert capacity[mode] == rpa_batched.schedule_capacity(
+            tile_options=rpa_batched.configs.TileOptions(tuned_tiles=True),
+            total_q_tokens=4096,
+            **tuned,
+        )
+        # The tuned tiles at this shape are the tuned tiles with 4 lanes.
+        assert capacity[mode] == rpa_batched.schedule_capacity(
+            tile_options=rpa_batched.configs.TileOptions(
+                decode_batch_size=4, tuned_tiles=True
+            ),
+            total_q_tokens=4096,
+            **tuned,
+        )
+    pairs, bq, bkv = capacity["decode"]
+    default_pairs, _, default_bkv = rpa_batched.schedule_capacity(
+        mode=rpa_batched.configs.RpaCase.DECODE, **shape
+    )
+    assert pairs < default_pairs
+    assert runner._attention_schedule_capacity(binding_only=True) is not None
+    # 4-token decode rows at the end of the longest context the block table
+    # holds, one query block each: one more than the layer's schedule holds.
+    kv = 2079 * 128
+    rows = pairs // -(-kv // bkv) + 1
+    q_lens = np.full(rows, 4, dtype=np.int32)
+    runner.seq_lens_np = np.full(rows, kv, dtype=np.int32)
+    assert bq == 4 and rows <= 1024
+    assert schedule_pairs(q_lens, runner.seq_lens_np, 4, default_bkv) <= default_pairs
+    need = rows * -(-kv // bkv)
+    with pytest.raises(RuntimeError, match=f"needs {need} .* holds {pairs} "):
+        TPUModelRunner._check_attention_schedule(runner, rows, q_lens, rows)
+    TPUModelRunner._check_attention_schedule(runner, rows - 1, q_lens, rows - 1)
+
+
+def test_layers_with_their_own_tiles_are_each_sized(monkeypatch):
+    """Two batched layers of one shape, one with the tuned tiles and a
+    4-token verify window, are each sized with their own options, their own
+    verify window (with which calculate_block_sizes resolves the tuned
+    decode lanes) and the step's token count; the capacity takes the fewest
+    pairs and the smallest tiles of the two, and each layer's own plan is
+    kept."""
+    impls = {}
+    for i, (tuned, window) in enumerate([(False, 1), (True, 4)]):
+        impl = MagicMock(spec=PallasAttentionBackendImpl)
+        impl.runs_batched_rpa_schedule.return_value = True
+        impl.decode_query_size = window
+        impl.num_heads, impl.num_kv_heads, impl.head_size = 16, 1, 256
+        impl.use_causal_mask = True
+        impl.tuned_tiles = tuned
+        impls[f"layer.{i}"] = SimpleNamespace(impl=impl)
+    monkeypatch.setattr(
+        "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
+        lambda _config, _layer_type: impls,
+    )
+    sized = []
+
+    def schedule_capacity(
+        *,
+        mode,
+        tile_options=rpa_batched.configs.DEFAULT_TILE_OPTIONS,
+        total_q_tokens=0,
+        decode_query_size=1,
+        **kwargs,
+    ):
+        assert tile_options.decode_batch_size == 8
+        tuned = tile_options.tuned_tiles
+        sized.append((mode.name, tuned, decode_query_size, total_q_tokens))
+        return (1000, 256, 512) if tuned else (2000, 512, 256)
+
+    monkeypatch.setattr(rpa_batched, "schedule_capacity", schedule_capacity)
+    runner = _capacity_runner()
+    capacity = TPUModelRunner._attention_schedule_capacity(runner)
+    assert sorted(sized) == [
+        ("DECODE", False, 1, 4096),
+        ("DECODE", True, 4, 4096),
+        ("MIXED", False, 1, 4096),
+        ("MIXED", True, 4, 4096),
+    ]
+    assert capacity == {"decode": (1000, 256, 256), "mixed": (1000, 256, 256)}
+    plans = [(1000, 256, 512), (2000, 512, 256)]
+    assert runner._attention_schedule_plans() == {"decode": plans, "mixed": plans}
+
+
+def test_a_step_is_counted_against_each_layers_own_plan(monkeypatch):
+    """A layer with the tuned tiles plans MIXED tiles of 512 x 768 and a
+    layer of the same shape without them 768 x 768. The smallest tiles of
+    the two (512 x 768) count 3 pairs for a row of 1,000 tokens behind 1,
+    where the 768 x 768 layer schedules 4 (2 KV blocks for each of its 2
+    query blocks). Each layer's schedule holds 7 pairs: two such rows fit
+    the smallest tiles' count (6) but not the untuned layer's (8), so the
+    runner counts the step against each layer's own plan and refuses it;
+    one row runs."""
+    impls = {}
+    for i, tuned in enumerate([True, False]):
+        impl = MagicMock(spec=PallasAttentionBackendImpl)
+        impl.runs_batched_rpa_schedule.return_value = True
+        impl.decode_query_size = 1
+        impl.num_heads, impl.num_kv_heads, impl.head_size = 6, 1, 256
+        impl.use_causal_mask = True
+        impl.tuned_tiles = tuned
+        impls[f"layer.{i}"] = SimpleNamespace(impl=impl)
+    monkeypatch.setattr(
+        "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
+        lambda _config, _layer_type: impls,
+    )
+
+    def schedule_capacity(
+        *, mode, tile_options=rpa_batched.configs.DEFAULT_TILE_OPTIONS, **kwargs
+    ):
+        if mode.name == "DECODE":
+            return (100, 1, 768)
+        return (7, 512 if tile_options.tuned_tiles else 768, 768)
+
+    monkeypatch.setattr(rpa_batched, "schedule_capacity", schedule_capacity)
+    runner = _capacity_runner()
+    runner._attention_schedule_capacity = (
+        TPUModelRunner._attention_schedule_capacity.__get__(runner)
+    )
+    assert runner._attention_schedule_capacity()["mixed"] == (7, 512, 768)
+    assert runner._attention_schedule_plans()["mixed"] == [
+        (7, 512, 768),
+        (7, 768, 768),
+    ]
+    q_lens = np.array([1000, 1000], dtype=np.int32)
+    runner.seq_lens_np = np.array([1001, 1001], dtype=np.int32)
+    assert schedule_pairs(q_lens, runner.seq_lens_np, 512, 768) == 6
+    with pytest.raises(
+        RuntimeError, match=r"mixed attention needs 8 .* holds 7 \(tiles 768x768\)"
+    ):
+        TPUModelRunner._check_attention_schedule(runner, 2, q_lens, 0)
+    TPUModelRunner._check_attention_schedule(runner, 1, q_lens[:1], 0)
+
+
+def test_the_mixed_tile_is_planned_for_a_draft_forwards_tokens(monkeypatch):
+    """The tuned tiles clamp the MIXED query tile to schedule_capacity's
+    total_q_tokens, which must bound the tokens of every call it plans
+    for. A DFlash draft forward pads past max_num_tokens: here blocks of 16
+    for up to 1,024 requests, 16,384 tokens against 4,096. The runner plans
+    every layer with the draft's largest bucket, and with max_num_tokens
+    where every draft bucket is smaller (up to 64 requests, 1,024 tokens)
+    and without a drafter."""
+    impl = MagicMock(spec=PallasAttentionBackendImpl)
+    impl.runs_batched_rpa_schedule.return_value = True
+    impl.decode_query_size = 16
+    impl.num_heads, impl.num_kv_heads, impl.head_size = 16, 1, 256
+    impl.use_causal_mask = False
+    impl.tuned_tiles = True
+    monkeypatch.setattr(
+        "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",
+        lambda _config, _layer_type: {"layer.0": SimpleNamespace(impl=impl)},
+    )
+    sized = []
+
+    def schedule_capacity(*, mode, total_q_tokens=0, **kwargs):
+        sized.append((mode.name, total_q_tokens))
+        return (1000, 256, 512)
+
+    monkeypatch.setattr(rpa_batched, "schedule_capacity", schedule_capacity)
+    runner = _capacity_runner()
+    runner.drafter = _dflash_drafter("decode", block=16, max_rows=1024)
+    TPUModelRunner._attention_schedule_capacity(runner)
+    assert sorted(sized) == [("DECODE", 16384), ("MIXED", 16384)]
+    sized.clear()
+    runner._attention_capacity = {}
+    runner.drafter = _dflash_drafter("decode", block=16, max_rows=64)
+    assert max(runner.drafter.draft_forward_buckets()) == 1024
+    TPUModelRunner._attention_schedule_capacity(runner)
+    assert sorted(sized) == [("DECODE", 4096), ("MIXED", 4096)]
+    sized.clear()
+    runner._attention_capacity = {}
+    runner.drafter = None
+    TPUModelRunner._attention_schedule_capacity(runner)
+    assert sorted(sized) == [("DECODE", 4096), ("MIXED", 4096)]
+
+
 def _shaped_layers(monkeypatch, layers):
     """Stub the model's attention layers: ``layers`` = [(runs_batched, (q heads,
     KV heads, head size))]. Returns the shapes the runner asked the kernel
@@ -814,6 +1032,7 @@ def _shaped_layers(monkeypatch, layers):
         impl.decode_query_size = 1
         impl.num_heads, impl.num_kv_heads, impl.head_size = shape
         impl.use_causal_mask = True
+        impl.tuned_tiles = False
         impls[f"layer.{i}"] = SimpleNamespace(impl=impl)
     monkeypatch.setattr(
         "vllm_torchtpu.runner.tpu_runner.get_layers_from_vllm_config",

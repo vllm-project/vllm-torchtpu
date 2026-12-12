@@ -77,10 +77,15 @@ def _tiles(
         mask_value=-1e30,
         sliding_window=sliding_window,
     )
-    fp8 = kv == "fp8"
+    fp8 = kv in ("fp8", "fp8_e5m2")
     fp8_q = q == "fp8"
     # A packed fp4 KV cache is stored as uint8, two fp4 values per byte.
-    dtype_kv = {"bf16": jnp.bfloat16, "fp8": jnp.float8_e4m3fn, "fp4": jnp.uint8}[kv]
+    dtype_kv = {
+        "bf16": jnp.bfloat16,
+        "fp8": jnp.float8_e4m3fn,
+        "fp8_e5m2": jnp.float8_e5m2,
+        "fp4": jnp.uint8,
+    }[kv]
     serve = configs.ServingConfigs(
         num_seqs=num_seqs,
         page_size=128,
@@ -282,13 +287,12 @@ def _qwen3_5(shape, **serve):
             ),
         )
     elif shape == "dp4tp2-decode":
-        # One DP4 x TP2 decode device, with 4 decode lanes.
+        # One DP4 x TP2 decode device: the tuned decode lanes give it 4.
         layer.update(
             args=(16, 1, 256),
             num_seqs=32,
             tokens=128,
             decode_query_size=4,
-            decode_batch_size=4,
         )
     layer.update(serve)
     return layer
@@ -576,3 +580,102 @@ def test_the_tpu_tp8_decode_test_runs_the_tuned_rules_and_lane_counts(
     layer = _tp8_decode_test_shape(**kwargs)
     args = layer.pop("args")
     assert _tiles(*args, **layer) == (decode, prefill)
+
+
+# --- tuned decode lanes ------------------------------------------------------
+
+
+def _tuned_lanes_layer(**changes):
+    """The layer of the one `_TUNED_DECODE_LANES` entry: the DP4 x TP2 decode
+    leg of Qwen3.5-397B (16 q / 1 KV head of 256, an fp8_e4m3fn SEQ_ALONG_LANE
+    cache, 4-token verify windows) with the tuned tiles, and a block table of
+    the entry's context."""
+    layer = dict(
+        args=(16, 1, 256),
+        kv="fp8",
+        layout=_SEQ,
+        num_seqs=32,
+        pages_per_seq=wrapper.TUNED_DECODE_LANES_MIN_CONTEXT // 128,
+        tokens=128,
+        decode_query_size=4,
+        tuned_tiles=True,
+    )
+    layer.update(changes)
+    return layer
+
+
+@pytest.mark.parametrize(
+    "key, lanes", list(wrapper._TUNED_DECODE_LANES.items()), ids=str
+)
+def test_each_tuned_decode_lanes_entry_enlarges_the_decode_kv_block(key, lanes):
+    """An entry's lanes buy a larger decode KV block than the default 8 lanes
+    get at the same shape with the tuned tiles. A block table one page short
+    of the entry's context keeps the 8 lanes, and its KV block is the one 8
+    lanes get at the entry's context: both tables hold far more than one
+    block."""
+    chip, q_heads, kv_heads, head_dim, kv_dtype, decode_query_size = key
+    kv = {jnp.dtype(jnp.float8_e4m3fn): "fp8", jnp.dtype(jnp.float8_e5m2): "fp8_e5m2"}
+    pages = wrapper.TUNED_DECODE_LANES_MIN_CONTEXT // 128
+    layer = dict(
+        kv=kv[kv_dtype],
+        layout=_SEQ,
+        num_seqs=32,
+        tokens=32 * decode_query_size,
+        decode_query_size=decode_query_size,
+        tuned_tiles=True,
+    )
+    with on_chip(_DEVICE_KIND[chip.name]):
+        tuned, _ = _tiles(q_heads, kv_heads, head_dim, pages_per_seq=pages, **layer)
+        default, _ = _tiles(
+            q_heads, kv_heads, head_dim, pages_per_seq=pages - 1, **layer
+        )
+    assert (tuned[3], default[3]) == (lanes, 8)
+    assert tuned[2] > default[2]
+
+
+_CACHE_ONLY = dict(
+    cp_group_size=4, return_lse=True, attention_scope=configs.AttentionScope.CACHE_ONLY
+)
+_NEW_TOKENS_ONLY = dict(
+    cp_group_size=4,
+    return_lse=True,
+    attention_scope=configs.AttentionScope.NEW_TOKENS_ONLY,
+)
+
+
+@pytest.mark.parametrize(
+    "changes, lanes",
+    [
+        pytest.param({}, 4, id="the-entry"),
+        # Anything else keeps the default 8 lanes.
+        pytest.param(dict(kv="fp8_e5m2"), 8, id="fp8-e5m2"),
+        pytest.param(dict(args=(8, 1, 256)), 8, id="8-q-heads"),
+        pytest.param(dict(args=(16, 2, 256)), 8, id="2-kv-heads"),
+        pytest.param(dict(args=(16, 1, 128)), 8, id="head-dim-128"),
+        pytest.param(dict(decode_query_size=1, tokens=32), 8, id="1-token-window"),
+        pytest.param(dict(tuned_tiles=False), 8, id="untuned"),
+        pytest.param(
+            dict(pages_per_seq=wrapper.TUNED_DECODE_LANES_MIN_CONTEXT // 128 - 1),
+            8,
+            id="shorter-block-table",
+        ),
+        # The two passes of decode context parallelism were not measured.
+        pytest.param(dict(serve_extra=_CACHE_ONLY), 8, id="dcp-cache-pass"),
+        pytest.param(dict(serve_extra=_NEW_TOKENS_ONLY), 8, id="dcp-new-pass"),
+        # Lanes a caller asks for are its own.
+        pytest.param(dict(decode_batch_size=2), 2, id="2-lanes-asked"),
+    ],
+)
+def test_the_tuned_decode_lanes_go_only_to_the_listed_layer(changes, lanes):
+    layer = _tuned_lanes_layer(**changes)
+    args = layer.pop("args")
+    assert _tiles(*args, **layer)[0][3] == lanes
+
+
+def test_another_chip_keeps_the_default_decode_lanes():
+    """The entry is TPU7x's, where it was measured, and calculate_block_sizes
+    looks it up for the chip it runs on."""
+    layer = _tuned_lanes_layer()
+    args = layer.pop("args")
+    with on_chip("TPU v6e"):
+        assert _tiles(*args, **layer)[0][3] == 8
