@@ -2026,7 +2026,7 @@ class KVCacheManager:
 
         # DSv4's packed layout and cache overlays are handled entirely in
         # `_initialize_ds_v4_kv_cache`, so the loop below stays DSv4-free.
-        # TODO(patemotter): replace per-model flags (`_unified_kv_layout`,
+        # TODO: replace per-model flags (`_unified_kv_layout`,
         # `_is_ds_v4`) with per-layout allocation dispatch around a shared tail.
         _is_ds_v4 = any(
             is_cache_for_ds_v4(module)
@@ -2405,7 +2405,7 @@ class KVCacheManager:
 
         # Mark KV cache buffers as donation candidates outside torch.compile
         # regions to avoid Dynamo tracing through pybind calls.
-        # TODO(geyuhao): Comment out for now as TorchTPU does not support this right now
+        # TODO: re-enable once TorchTPU supports set_buffer_donor_.
         # for kv_cache in kv_caches.values():
         #     pallas.set_buffer_donor_(kv_cache, True)
 

@@ -394,7 +394,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
              TORCH_TPU_SLICEBUILDER_ADDRESSES, etc.) as part of the worker's
              env_vars.
 
-        TODO(ranlihao): Eventually, we should add a hook in the upstream vLLM
+        TODO: Eventually, we should add a hook in the upstream vLLM
         RayExecutorV2 to customize/extend the placement group creation and
         the worker env_vars. This will allow us to completely delete this
         duplicated _init_executor and reuse the upstream implementation.
