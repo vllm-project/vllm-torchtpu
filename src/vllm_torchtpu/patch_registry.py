@@ -98,6 +98,11 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_sequence_parallel_moe_admission", _ACTIVE),
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),
     Patch("vllm_torchtpu:_patch_moe_explicit_pcp_collectives", _ACTIVE),
+    # API server: first-token detokenization primed with the prompt tail
+    # (model_features detok_prime_suffix, off by default).
+    # TODO(https://github.com/vllm-project/vllm/issues/71728): Remove once the pinned
+    # vLLM FastIncrementalDetokenizer primes with a prompt suffix.
+    Patch("vllm_torchtpu.detok_prime_suffix:patch_detokenizer_prime_suffix", _ACTIVE),
     # KV cache, scheduling, and offloading.
     Patch("vllm_torchtpu:_patch_vllm_compact_mamba_streaming_input", _ACTIVE),
     Patch(
