@@ -19,6 +19,7 @@ import torch
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.adapter.sample import top_k_top_p as sampling
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 
@@ -287,3 +288,48 @@ def test_fused_candidates_greedy_row_recovers_the_first_argmax():
         [[0.5] * 4, [0.5] * 4, [0.99, 0.01, 0.5, 0.5], [0.5] * 4],
     )
     assert out == [[3, -1], [20, 30]]
+
+
+def test_fused_candidates_synthetic_draws_follow_the_acceptance_schedule():
+    """A synthetic sampler accepts or rejects each draft by its draw against
+    the acceptance schedule (0.5) alone. Request 0's draft has no target mass
+    and is accepted (draw 0.1), so its bonus follows. The other two reject
+    (draw 0.9): request 1's target is one-hot at the draft, which leaves no
+    recovery mass, so it recovers the draft itself; request 2 rejects its
+    target's top candidate and recovers the only other one with mass."""
+    sampler = RejectionSampler(
+        SimpleNamespace(
+            rejection_sample_method="synthetic", synthetic_acceptance_rates=[0.5]
+        ),
+        torch.device("cpu"),
+    )
+    rows = [
+        ([10.0, 0.0, 0.0, 0.0], [20, 21, 22, 23]),  # targets
+        ([0.0, 10.0, 0.0, 0.0], [40, 41, 42, 43]),
+        ([10.0, 9.0, 0.0, 0.0], [50, 51, 52, 53]),
+        ([10.0, 0.0, 0.0, 0.0], [30, 31, 32, 33]),  # bonus rows
+        ([10.0, 0.0, 0.0, 0.0], [30, 31, 32, 33]),
+        ([10.0, 0.0, 0.0, 0.0], [30, 31, 32, 33]),
+    ]
+    packed = torch.tensor(
+        [list(logits) + [float(i) for i in ids] for logits, ids in rows]
+    )
+    with torch.compiler.set_stance("force_eager"):
+        out = sampler.fused_verify_and_sample_candidates(
+            logits=packed,
+            draft_token_ids=torch.tensor([22, 41, 50], dtype=torch.int32),
+            num_draft_tokens=torch.ones(3, dtype=torch.int32),
+            bonus_logits_indices=torch.tensor([3, 4, 5], dtype=torch.int32),
+            target_logits_indices=torch.tensor([0, 1, 2], dtype=torch.int32),
+            segment_ids=torch.arange(3, dtype=torch.int64),
+            group_indices=torch.zeros(3, dtype=torch.int32),
+            max_draft_tokens=1,
+            req_temperatures=torch.ones((3, 1)),
+            req_top_k=torch.tensor([[1], [1], [2]], dtype=torch.int32),
+            req_top_p=torch.ones((3, 1)),
+            accept_u=torch.tensor([0.1, 0.9, 0.9]),
+            u_all=torch.full((6, 4), 0.5),
+            topk_candidates=0,
+        )
+    assert sampler.synthetic_mode
+    assert out.tolist() == [[22, 30], [41, -1], [51, -1]]
