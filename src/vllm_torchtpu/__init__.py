@@ -205,7 +205,8 @@ def _patch_vllm_aot_compile_cache_key() -> None:
 
 
 def _patch_vllm_config_hash_ignore_diagnostics() -> None:
-    """Keep diagnostics-only ``additional_config`` keys out of cache keys.
+    """Keep diagnostics-only and host-only ``additional_config`` keys out of
+    cache keys (``runner.utils.HASH_IGNORED_ADDITIONAL_CONFIG_KEYS``).
 
     ``VllmConfig.compile_factors()`` folds a dict ``additional_config`` in
     whole, and the hash of those factors feeds both the AOT compile cache key
@@ -215,7 +216,9 @@ def _patch_vllm_config_hash_ignore_diagnostics() -> None:
     recompile on every server start. Upstream takes the same care in
     ``ProfilerConfig.compile_factors()`` ("This config does not affect the
     compiled graph"); this is the equivalent carve-out for the plugin-owned
-    keys, mirroring ``_TPU_COMPILE_ENV_IGNORED`` for env vars.
+    keys, mirroring ``_TPU_COMPILE_ENV_IGNORED`` for env vars. The host-only
+    sections in that set, each named by the ``SECTION`` of the module that
+    reads it, never reach a compiled program either.
     """
     from vllm.config import VllmConfig
 
@@ -247,8 +250,8 @@ def _patch_vllm_config_hash_ignore_diagnostics() -> None:
     VllmConfig.compile_factors = compile_factors
     VllmConfig._tpu_additional_config_hash_patch = True
     logger.info(
-        "Applied TPU patch: exclude diagnostics-only additional_config keys "
-        "%s from the compile cache key.",
+        "Applied TPU patch: exclude the diagnostics-only and host-only "
+        "additional_config keys %s from the compile cache key.",
         sorted(HASH_IGNORED_ADDITIONAL_CONFIG_KEYS),
     )
 

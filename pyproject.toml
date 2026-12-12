@@ -292,6 +292,7 @@ ignore-missing-imports = [
     "requests", "requests.*",
     "sympy", "sympy.*",
     "tokamax", "tokamax.*",
+    "tokenizers", "tokenizers.*",
     "torch", "torch.*",
     "torch_tpu", "torch_tpu.*",
     "runai_model_streamer", "runai_model_streamer.*",

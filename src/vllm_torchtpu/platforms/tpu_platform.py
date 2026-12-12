@@ -35,6 +35,7 @@ from vllm.platforms.interface import Platform, PlatformEnum
 from vllm_torchtpu import (
     additional_config_flags,
     envs,
+    frontend_options,
     kv_cache_dtypes,
     model_features,
     patch_registry,
@@ -1180,6 +1181,10 @@ class TpuPlatform(Platform):
         # A malformed tpu_compile section fails here, where the config is first
         # known, not in each worker that arms the options.
         compile_options.get(vllm_config)
+        # Reject a bad tpu_frontend section here, where the config is first
+        # known, rather than at a patch's install. Its patches install from
+        # patch_registry below.
+        frontend_options.get(vllm_config)
         if "USE_MOE_EP_KERNEL" in os.environ:
             raise ValueError(
                 "USE_MOE_EP_KERNEL is no longer supported and enables "
