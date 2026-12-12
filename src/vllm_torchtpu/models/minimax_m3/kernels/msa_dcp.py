@@ -1453,6 +1453,7 @@ def _class_candidates(
     layer: jax.Array | int | None = None,
     scale_share: int = 1,
     fused_picks: dict | None = None,
+    causal: msa_indexer.CausalPages | None = None,
 ) -> jax.Array:
     """Packed candidates ``[T, G * 2 * topk]`` (`pack_candidates` per head,
     head-major) of a prefill-sized step: each `msa_indexer` tile class picks
@@ -1504,7 +1505,9 @@ def _class_candidates(
         q_len = jnp.maximum(per_tile(q_lens), 1)[:, None]
         return (per_tile(seq_lens)[:, None] - q_len + offset % q_len).reshape(-1)
 
-    large_kw = {}
+    # TPU_MINIMAX_M3_INDEXER_CAUSAL_CLAMP: the large tiles' page bound
+    # (ignored with the flag off).
+    large_kw = {"causal": causal}
     if fused_picks is not None:
         # TPU_MINIMAX_M3_INDEXER_FUSED_PICKS: the large class's kernel runs
         # the slot lists' first pass and picks as it scores.
@@ -1867,6 +1870,9 @@ def candidates_dcp(
             layer=layer,
             scale_share=scale_share,
             fused_picks=fused_picks,
+            causal=msa_indexer.CausalPages(
+                seq_lens, rank, dcp, block_size, heads=num_heads
+            ),
         )
         return packed
     if num_heads == 1:
