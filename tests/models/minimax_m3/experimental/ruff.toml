@@ -1,0 +1,50 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+extend = "../../../../pyproject.toml"
+
+[lint.isort]
+known-first-party = ["tests", "vllm_torchtpu"]
+
+# The served tier moved here as the served reference config ran it. These
+# files keep findings from that tree; cleanup follow-ups fix them and drop
+# their entries (do not add new ones).
+[lint.extend-per-file-ignores]
+"dcp_fused_spmd.py" = ["E501"]
+"test_cp_draft_pair_merge.py" = ["B023"]
+"test_dcp_exchange_scales.py" = ["E501"]
+"test_dcp_hp_decode_merge_a2a.py" = ["E501"]
+"test_dcp_hp_round_ladder.py" = ["E501"]
+"test_dcp_hp_row_split.py" = ["E501"]
+"test_dcp_lse_planes.py" = ["E741"]
+"test_dcp_pack.py" = ["E741"]
+"test_dspark_markov_argmax.py" = ["B008", "E402", "E501"]
+"test_fp8_split.py" = ["E501"]
+"test_hp_exchange_overlap_indexer.py" = ["E501"]
+"test_kv4_shared_scales_fake_tracing.py" = ["E501"]
+"test_minimax_m3_msa_prefill_adaptive.py" = ["E741"]
+"test_moe_redundant.py" = ["E501"]
+"test_msa_max_free.py" = ["E741"]
+"test_msa_prefill_fp8_opt.py" = ["E731"]
+"test_msa_prefill_k1.py" = ["E741"]
+"test_msa_prefill_k19.py" = ["E741"]
+"test_msa_prefill_precision.py" = ["E741"]
+"test_pair_lse_merge.py" = ["E402", "E501"]
+"test_prefill_spacing_cadence.py" = ["F811"]
+"test_qar_parts.py" = ["E501"]
+"test_qar_reduce_scatter.py" = ["B008", "E402"]
+"test_sp_mode.py" = ["E402", "E501", "E741"]
+"test_tp_all_gather_small.py" = ["E402"]
+"test_tp_all_reduce_hier.py" = ["E402"]
+"test_tp_all_reduce_rh.py" = ["B023", "E402"]
