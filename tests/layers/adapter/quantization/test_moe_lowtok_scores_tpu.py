@@ -57,15 +57,17 @@ def op_fn(monkeypatch):
     built = {}
 
     def jax_op(name, fn):
-        built[name] = fn
-        return Mock()
+        built[name] = Mock(fn=fn)
+        return built[name]
 
     monkeypatch.setattr(scores, "jax_op", jax_op)
     monkeypatch.setattr(scores, "_OPS", {})
-    scores._build_op(TOPK, None)
-    ((name, fn),) = built.items()
-    assert name == f"pallas::moe_lowtok_scores_k{TOPK}"
-    return fn
+    # The plain top-k op, under the default schedule. free_op_name reads the
+    # process's torch op registry, so its name is the free one now.
+    name = scores.free_op_name(f"pallas::moe_lowtok_scores_k{TOPK}")
+    op = scores._build_op(TOPK, None)
+    assert list(built) == [name] and built[name] is op
+    return op.fn
 
 
 def _operands(rows):
