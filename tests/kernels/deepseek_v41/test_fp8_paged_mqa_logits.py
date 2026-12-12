@@ -99,6 +99,126 @@ def test_paged_mqa_logits_matches_reference(page_size, max_model_len):
         )
 
 
+@pytest.mark.parametrize("reuse_keys", [False, True])
+def test_partly_scored_tiles_match_reference(reuse_keys):
+    """Rows ending in each scored step of a 64K tile, and on step edges."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 scoring requires TPU")
+    rng = np.random.default_rng(11)
+    page_size, max_model_len, tile = 128, 262144, 65536
+    ends = (1, 16383, 16385, 32768, 32769, 49153, 65535, tile + 40000)
+    counts = np.full(len(ends), 3)
+    lengths = np.concatenate([e - 2 + np.arange(c) for e, c in zip(ends, counts)])
+    owners = np.repeat(np.arange(len(counts)), counts)
+    per_request = max_model_len // page_size
+    layout = PackedFP8Layout(len(counts) * per_request, page_size=page_size)
+    table = rng.permutation(layout.pages).reshape(len(counts), per_request)
+    keys = jnp.asarray(rng.normal(size=(layout.pages * page_size, 128)), jnp.bfloat16)
+    pool, dequantized = _pack(keys, layout)
+    tokens = len(lengths)
+    q = jnp.asarray(rng.normal(size=(tokens, 32, 128)), jnp.float8_e4m3fn)
+    weights = jnp.asarray(rng.uniform(-0.05, 0.1, (tokens, 32)), jnp.float32)
+
+    scores = np.asarray(
+        fp8_paged_mqa_logits(
+            q,
+            jnp.asarray(pool),
+            weights,
+            jnp.asarray(np.maximum(lengths, 0), jnp.int32),
+            jnp.asarray(table, jnp.int32),
+            query_start_loc=jnp.asarray(
+                np.concatenate(([0], np.cumsum(counts))), jnp.int32
+            ),
+            max_model_len=max_model_len,
+            q_scale=jnp.ones_like(weights),
+            query_size=8,
+            cache_layout=layout,
+            reuse_keys=reuse_keys,
+        )
+    )
+
+    position = np.arange(max_model_len)
+    for request in range(len(counts)):
+        rows = owners == request
+        logical = dequantized[
+            table[request][position // page_size] * page_size + position % page_size
+        ]
+        logits = jnp.einsum(
+            "qhd,kd->qhk",
+            q[rows].astype(jnp.float32),
+            logical,
+            precision=jax.lax.Precision.HIGHEST,
+        )
+        expected = np.asarray(
+            (jnp.maximum(logits, 0) * weights[rows][..., None]).sum(1)
+        )
+        visible = position[None] < np.maximum(lengths[rows], 0)[:, None]
+        actual = scores[rows]
+        np.testing.assert_array_equal(np.isneginf(actual), ~visible)
+        np.testing.assert_allclose(
+            actual[visible],
+            expected[visible],
+            rtol=2e-2,
+            atol=2e-2 * np.abs(expected).max(),
+        )
+
+
+# (output width, row ends, longer row ends whose visible prefix holds them).
+# Ends sit inside early and late steps, and on both sides of a half tile
+# that is not a multiple of the step (20480 keys: 80 fragments, half 40).
+# Each pair must stay on one side of the half tile, or end before its last
+# eight fragments: there a half-tile schedule reduces heads on other units
+# than a whole-tile one, as it always has.
+_STEP_CASES = [
+    (262144, [7500, 15700, 41000, 57000, 73036], [65535] * 4 + [131071]),
+    (20480, [5000, 11800, 17000, 8400], [20479] * 3 + [10200]),
+]
+
+
+@pytest.mark.parametrize("reuse_keys", [False, True])
+@pytest.mark.parametrize("max_model_len,short,full", _STEP_CASES)
+def test_scores_do_not_depend_on_scored_step(reuse_keys, max_model_len, short, full):
+    """A row's visible scores are bit-identical whichever scored step its
+    query tile's tile stops at (see _STEP_CASES for the half-tile limit)."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 scoring requires TPU")
+    rng = np.random.default_rng(13)
+    page_size = 128
+    counts = np.full(len(short), 8)
+    per_request = max_model_len // page_size
+    layout = PackedFP8Layout(len(counts) * per_request, page_size=page_size)
+    table = rng.permutation(layout.pages).reshape(len(counts), per_request)
+    keys = jnp.asarray(rng.normal(size=(layout.pages * page_size, 128)), jnp.bfloat16)
+    pool, _ = _pack(keys, layout)
+    tokens = int(counts.sum())
+    q = jnp.asarray(rng.normal(size=(tokens, 32, 128)), jnp.float8_e4m3fn)
+    weights = jnp.asarray(rng.uniform(-0.05, 0.1, (tokens, 32)), jnp.float32)
+
+    def scores(ends):
+        return np.asarray(
+            fp8_paged_mqa_logits(
+                q,
+                jnp.asarray(pool),
+                weights,
+                jnp.asarray(np.repeat(ends, counts), jnp.int32),
+                jnp.asarray(table, jnp.int32),
+                query_start_loc=jnp.asarray(
+                    np.concatenate(([0], np.cumsum(counts))), jnp.int32
+                ),
+                max_model_len=max_model_len,
+                q_scale=jnp.ones_like(weights),
+                query_size=8,
+                cache_layout=layout,
+                reuse_keys=reuse_keys,
+            )
+        )
+
+    early, late = scores(np.array(short)), scores(np.array(full))
+    for row, length in enumerate(np.repeat(short, counts)):
+        np.testing.assert_array_equal(early[row, :length], late[row, :length])
+        assert np.isneginf(early[row, length:]).all()
+
+
 def _calc_diff(x, y):
     """DeepGEMM's `calc_diff`: one minus the cosine-style similarity."""
     x, y = x.astype(np.float64), y.astype(np.float64)

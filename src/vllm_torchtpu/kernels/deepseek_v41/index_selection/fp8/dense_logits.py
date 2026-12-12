@@ -25,7 +25,12 @@ from .common import (
     _reduce_on_mxu,
     _weighted_selector,
 )
-from .tuned import PACKED_FP8_MQA_CONFIG, paged_mqa_key_tile, paged_mqa_query_tile
+from .tuned import (
+    PACKED_FP8_DENSE_SCORE_STEPS,
+    PACKED_FP8_MQA_CONFIG,
+    paged_mqa_key_tile,
+    paged_mqa_query_tile,
+)
 
 
 def _page_address(pages, layout, first_bank_rows):
@@ -96,15 +101,18 @@ class _DenseKernel:
         self.tile_pages = self.key_tile // layout.page_size
         self.tiles = self.out.shape[1] // self.key_tile
         self.fragments = self.key_tile // self.mxu_size
-        # Partial tiles whose rows all end in the first half score only that
-        # half; four-fragment steps keep the -inf fills lane-aligned.
-        self.half = pl.cdiv(pl.cdiv(self.fragments, 2), 4) * 4
-        # Pages past a half tile's live part issue from a dynamic loop:
-        # unrolling them all costs code size and scalar issue slots.
-        half_pages = pl.cdiv(self.half * self.mxu_size, layout.page_size)
-        self.half_pages = half_pages if self.half < self.fragments else self.tile_pages
-        self.rest_pages = self.tile_pages - self.half_pages
-        self.rest_chunk = next(c for c in (8, 6, 4, 2, 1) if self.rest_pages % c == 0)
+        # A tile scores its fragments in equal steps, and to the half tile,
+        # up to the first that holds its query tile's longest row; the rest
+        # of the tile is -inf. Four-fragment steps keep the -inf fills
+        # lane-aligned.
+        self.half = min(pl.cdiv(pl.cdiv(self.fragments, 2), 4) * 4, self.fragments)
+        steps = PACKED_FP8_DENSE_SCORE_STEPS[reuse_keys]
+        step = pl.cdiv(pl.cdiv(self.fragments, steps), 4) * 4
+        counts = {*range(step, self.fragments, step), self.half, self.fragments}
+        self.scored_counts = tuple(sorted(counts))
+        # Pages past a tile's first half issue from a dynamic loop: unrolling
+        # them all costs code size and scalar issue slots.
+        self.half_pages = pl.cdiv(self.half * self.mxu_size, layout.page_size)
         owners = jnp.repeat(jnp.arange(self.q_tile), self.heads)[:, None]
         owners = _head_order(owners, self.q_tile, self.sublanes)[:, 0]
         selector = jnp.arange(self.q_tile)[:, None] == owners[None, :]
@@ -177,16 +185,18 @@ class _DenseKernel:
         for page in range(first, last):
             self.load_page(page, page_slot, slot)
 
-    def load_rest(self, page_slot, slot):
-        if self.rest_pages:
-            chunks = self.rest_pages // self.rest_chunk
-            body = partial(self._load_chunk, page_slot, slot)
-            lax.fori_loop(0, chunks, body, None)
+    def load_from(self, first, page_slot, slot):
+        """Issue the tile's pages from static `first` to its end in a loop."""
+        rest = self.tile_pages - first
+        if rest <= 0:
+            return
+        chunk = next(c for c in (8, 6, 4, 2, 1) if rest % c == 0)
 
-    def _load_chunk(self, page_slot, slot, chunk, _):
-        first = self.half_pages + chunk * self.rest_chunk
-        for j in range(self.rest_chunk):
-            self.load_page(first + j, page_slot, slot)
+        def body(i, _):
+            for j in range(chunk):
+                self.load_page(first + i * chunk + j, page_slot, slot)
+
+        lax.fori_loop(0, rest // chunk, body, None)
 
     def wait_keys(self, slot):
         src = self.keys.at[slot]
@@ -316,7 +326,7 @@ class _QueryBlock:
         page_slot, key_slot = self.page_slot(i), self.key_slot(i)
         self.load_table(i, wait=True)
         self.k.load_pages(0, self.k.half_pages, page_slot, key_slot)
-        self.k.load_rest(page_slot, key_slot)
+        self.k.load_from(self.k.half_pages, page_slot, key_slot)
 
     def key_rows(self, tile, part, field, count):
         """`count` fields from `field` of 128-record part `part` of the tile.
@@ -367,12 +377,20 @@ class _QueryBlock:
         base = tile * k.key_tile + jnp.arange(PAGE_RECORDS)
         remaining = jnp.maximum(self.lengths_vector, 0)[:, None] - base[None, :]
         pending, depth = {}, k.config.issue_depth
-        # Half tiles interleave only the first half of the next tile's
-        # pages and drop the issue-only stages; the rest follow in a loop.
+        # Partly scored tiles interleave only the next tile's pages their
+        # stages cover and drop the issue-only stages; the rest follow in a loop.
         split = count < k.fragments
-        inline_pages = k.half_pages if split else k.tile_pages
-        stages = count + depth if split else max(count + depth, k.fragments)
         page_size = k.layout.page_size
+        inline_pages = (
+            min(pl.cdiv(count * k.mxu_size, page_size), k.tile_pages)
+            if split
+            else k.tile_pages
+        )
+        stages = count + depth if split else max(count + depth, k.fragments)
+        # Each fragment's head-sum unit follows the half or whole tile its
+        # step lies in, so a fragment's score is the same whichever step
+        # count scores it.
+        reduced = k.half if count <= k.half else k.fragments
         for stage in range(stages):
             first = min(pl.cdiv(stage * k.mxu_size, page_size), inline_pages)
             last = min(pl.cdiv((stage + 1) * k.mxu_size, page_size), inline_pages)
@@ -386,7 +404,7 @@ class _QueryBlock:
                 # Keyed to the tuned depth, so another issue depth keeps each
                 # fragment's head-sum arithmetic.
                 tuned = fragment + PACKED_FP8_MQA_CONFIG.issue_depth
-                mxu = _reduce_on_mxu(fragment, tuned, count, every=4, drain=4)
+                mxu = _reduce_on_mxu(fragment, tuned, reduced, every=4, drain=4)
                 products = pending.pop(fragment)
                 values = _reduce_heads(
                     products, *self.reduction, sublanes=k.sublanes, use_mxu=mxu
@@ -403,18 +421,27 @@ class _QueryBlock:
                 window = pl.ds(start // k.block, blocks)
                 k.maxima[self.output_slot(tile), :, window] = fill[:, :blocks]
             if prefetch:
-                k.load_rest(metadata, following)
+                k.load_from(inline_pages, metadata, following)
 
     def score_tile(self, tile, prefetch):
         # Every tile takes the masked path: the extra selects are free next
         # to the MXU/VPOP bound, and one emit family halves code.
-        k = self.k
-        if k.half >= k.fragments:
-            self.emit_tile(tile, prefetch, k.fragments)
-        else:
-            short = self.maximum_length - tile * k.key_tile <= k.half * k.mxu_size
-            emit = partial(self.emit_tile, tile, prefetch)
-            lax.cond(short, partial(emit, k.half), partial(emit, k.fragments))
+        k, counts = self.k, self.k.scored_counts
+        emit = partial(self.emit_tile, tile, prefetch)
+        if len(counts) == 1:
+            emit(counts[0])
+            return
+        needed = pl.cdiv(self.maximum_length - tile * k.key_tile, k.mxu_size)
+
+        def part():
+            # Steps short of the whole tile; whole tiles take one branch.
+            if len(counts) == 2:
+                emit(counts[0])
+                return
+            step = sum((needed > c).astype(jnp.int32) for c in counts[:-2])
+            lax.switch(step, [partial(emit, c) for c in counts[:-1]])
+
+        lax.cond(needed > counts[-2], partial(emit, counts[-1]), part)
 
     def step_tile(self, tile, _):
         # Four slots retain the current mask while prefetching metadata
