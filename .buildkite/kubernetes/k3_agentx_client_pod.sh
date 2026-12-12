@@ -19,9 +19,12 @@
 # own because aiperf's replay is the measurement, and on an engine host it would
 # be loading the machine it is timing.
 #
-# In order: resolve both heads from WORKLOAD_NAME, wait for both /health, start
-# the proxy, read the cases out of the serve config, run agentx_client.sh against
-# the proxy, upload the results.
+# In order: resolve both heads from WORKLOAD_NAME, read the cases out of the
+# serve config, wait for both /health, start the proxy, run agentx_client.sh
+# against the proxy, run the post-replay evals, run run_eval_flow.sh for the
+# config's EVAL_SUITES, upload the results. K3_PERF_SUITES=bench_serve (or all)
+# replaces the AgentX replay with run_eval_flow.sh's bench_serve cells, so that
+# run has no replay and no replay GSM8K probe.
 #
 # Two jobs, the shape InferenceX gives a Kimi K3 agentic row
 # (infx/evals/EVALS.md). AGENTX_EVAL_JOB=0: the replay ladder, then the
@@ -57,27 +60,66 @@
 #   is then the eval-only job),
 #   AGENTX_EVAL_SMOKE=1 (the evals as a link check, not a result: 20 GSM8K
 #   questions in place of the split, the verifier's two-case suite in place
-#   of the full one), AGENTX_SKIP_POST_EVAL=1 (throughput: replay only).
+#   of the full one, and no run_eval_flow.sh suites), AGENTX_SKIP_POST_EVAL=1
+#   (throughput: replay only, no post-replay evals or run_eval_flow.sh
+#   suites), AGENTX_SKIP_REPLAY=1 (no AgentX replay).
+# run_eval_flow.sh, after the replay and its post-eval:
+#   K3_EVAL_SUITES   its --eval-suites; default the config's EVAL_SUITES
+#   K3_PERF_SUITES   bench_serve, all or none (default); anything but none
+#                    runs run_eval_flow.sh's speed cells in place of the replay
+#   K3_BASELINE_CONFIG  its --baseline-config; default kimi-k3-tp32-ep
+# CLI flags (for tests and local overrides):
+#   --repo-dir=DIR --ix-dir=DIR --prefill-host=HOST --decode-host=HOST
+#   --engine-port=PORT --proxy-port=PORT
 set -uo pipefail
 
-REPO_DIR="${REPO_DIR:-/workspace/vllm-torchtpu}"
-IX_DIR="$REPO_DIR/scripts/vllm/benchmark/inferencex"
+REPO_DIR="/workspace/vllm-torchtpu"
+IX_DIR=""
+PREFILL_HOST=""
+DECODE_HOST=""
+ENGINE_PORT="8000"
+PROXY_PORT="8100"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --repo-dir=*)     REPO_DIR="${1#*=}"; shift ;;
+        --repo-dir)       REPO_DIR="$2"; shift 2 ;;
+        --ix-dir=*)       IX_DIR="${1#*=}"; shift ;;
+        --ix-dir)         IX_DIR="$2"; shift 2 ;;
+        --prefill-host=*) PREFILL_HOST="${1#*=}"; shift ;;
+        --prefill-host)   PREFILL_HOST="$2"; shift 2 ;;
+        --decode-host=*)  DECODE_HOST="${1#*=}"; shift ;;
+        --decode-host)    DECODE_HOST="$2"; shift 2 ;;
+        --engine-port=*)  ENGINE_PORT="${1#*=}"; shift ;;
+        --engine-port)    ENGINE_PORT="$2"; shift 2 ;;
+        --proxy-port=*)   PROXY_PORT="${1#*=}"; shift ;;
+        --proxy-port)     PROXY_PORT="$2"; shift 2 ;;
+        *) echo "ERROR: unknown argument: $1" >&2; exit 1 ;;
+    esac
+done
+
+IX_DIR="${IX_DIR:-$REPO_DIR/scripts/vllm/benchmark/inferencex}"
 CONFIG_DIR="$REPO_DIR/scripts/vllm/benchmarking/configs"
 CONFIG="${K3_PD_CONFIG:-kimi-k3-tp8-dp4-ep-agentx}"
-PORT=8000
-PROXY_PORT=8100
 
 : "${WORKLOAD_NAME:?the JobSet name is how the engines are addressed}"
-PREFILL_HOST="${WORKLOAD_NAME}-prefill-0-0.${WORKLOAD_NAME}"
-DECODE_HOST="${WORKLOAD_NAME}-decode-0-0.${WORKLOAD_NAME}"
+PREFILL_HOST="${PREFILL_HOST:-${WORKLOAD_NAME}-prefill-0-0.${WORKLOAD_NAME}}"
+DECODE_HOST="${DECODE_HOST:-${WORKLOAD_NAME}-decode-0-0.${WORKLOAD_NAME}}"
 
 # For ix_export_topology; the pod keeps its own log tag.
-# shellcheck source=scripts/vllm/benchmark/inferencex/sweep_lib.sh
+# shellcheck source=/dev/null
 source "$IX_DIR/sweep_lib.sh"
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/disagg_proxy_lib.sh"
 log() { echo "[k3-agentx-client-pod] $*"; }
 
+if [ -z "${ARTIFACTS_DIR:-}" ]; then
+    ARTIFACTS_DIR="$REPO_DIR/perf_eval_results"
+fi
+mkdir -p "$ARTIFACTS_DIR"
+ARTIFACTS_DIR="$(cd "$ARTIFACTS_DIR" && pwd)"
+export ARTIFACTS_DIR
 cd "$REPO_DIR" || { log "FATAL: no repo at $REPO_DIR"; exit 1; }
-ARTIFACTS_DIR="${ARTIFACTS_DIR:-perf_eval_results}"
 EVAL_ONLY="${AGENTX_EVAL_JOB:-0}"
 case "$EVAL_ONLY" in 0|1) ;; *) log "FATAL: AGENTX_EVAL_JOB must be 0 or 1, not '$EVAL_ONLY'"; exit 2 ;; esac
 if [ "$EVAL_ONLY" = 1 ]; then
@@ -95,6 +137,7 @@ CONFIG_FILE="$CONFIG_DIR/${CONFIG}.sh"
 # in CFG_<NAME>. The suite list travels comma joined, or as "-" when there is
 # none.
 _cfg=$(
+    unset AGENTX_PROXY
     export K3_1P1D_ROLE=decode
     # shellcheck source=/dev/null
     source "$CONFIG_FILE" >/dev/null || exit 3
@@ -109,7 +152,7 @@ _cfg=$(
         "PRECISION=${AGENTX_PRECISION:-}" \
         "POST_EVAL_SUITES=${_post:--}" \
         "EVAL_JOB_SUITES=${_evaljob}" \
-        "PROXY=${AGENTX_PROXY:-toy}" \
+        "PROXY=${AGENTX_PROXY:-router}" \
         "CONC_LIST=${AGENTX_CONC_LIST:-}" \
         "SPEC_METHOD=${AGENTX_SPEC_METHOD:-none}" \
         "GSM8K_LIMIT=${AGENTX_GSM8K_LIMIT:-}" \
@@ -119,16 +162,18 @@ _cfg=$(
         "DECODE_DP_ATTN=${AGENTX_DECODE_DP_ATTN:-}" \
         "DECODE_NUM_WORKERS=${AGENTX_DECODE_NUM_WORKERS:-}" \
         "DURATION=${AGENTX_DURATION:-}" \
-        "FAST=${AGENTX_FAST:-}"
+        "FAST=${AGENTX_FAST:-}" \
+        "EVAL_SUITES=${EVAL_SUITES:-}"
 ) || { log "FATAL: $CONFIG failed to load; the engines would have failed the same way"; exit 2; }
 while IFS='=' read -r _k _v; do
     printf -v "CFG_${_k}" '%s' "$_v"
 done <<< "$_cfg"
 unset _k _v
-# What fronts the pair: the toy proxy (examples/disagg) or vllm-router in
-# its prefill/decode mode (AGENTX_PROXY=router in the config; the image
-# carries the binary). Same two-hop protocol either way.
-case "$CFG_PROXY" in toy|router) ;; *) log "FATAL: $CONFIG sets AGENTX_PROXY='$CFG_PROXY'; expected toy or router"; exit 2 ;; esac
+# What fronts the pair: vllm-router in its prefill/decode mode (the default;
+# the image carries the binary) or the toy proxy (examples/disagg,
+# AGENTX_PROXY=toy). An env override wins over the config's own AGENTX_PROXY.
+PROXY="${AGENTX_PROXY:-$CFG_PROXY}"
+case "$PROXY" in toy|router) ;; *) log "FATAL: AGENTX_PROXY='$PROXY' (config $CONFIG); expected toy or router"; exit 2 ;; esac
 for _req in CFG_MODEL_PREFIX CFG_PRECISION; do
     [ -n "${!_req}" ] || { log "FATAL: $CONFIG declares no AGENTX_${_req#CFG_}"; exit 2; }
 done
@@ -192,6 +237,27 @@ POST_EVAL_SUITES="$CFG_POST_EVAL_SUITES"
 # verifier's two-case suite.
 SMOKE="${AGENTX_EVAL_SMOKE:-0}"
 case "$SMOKE" in 0|1) ;; *) log "FATAL: AGENTX_EVAL_SMOKE must be 0 or 1, not '$SMOKE'"; exit 2 ;; esac
+# run_eval_flow.sh's accuracy suites. A smoke promises minutes and a replay-only
+# run promises throughput, so neither runs them.
+if [ -n "${K3_EVAL_SUITES+set}" ] && [ -z "${K3_EVAL_SUITES//[[:space:],]/}" ]; then
+    log "FATAL: K3_EVAL_SUITES cannot be empty (use 'none' to run no accuracy suites)"
+    exit 2
+fi
+FLOW_EVAL_SUITES="${K3_EVAL_SUITES:-${CFG_EVAL_SUITES:-}}"
+if [ "$SMOKE" = 1 ] || [ "${AGENTX_SKIP_POST_EVAL:-0}" = 1 ]; then
+    FLOW_EVAL_SUITES=none
+fi
+K3_PERF_SUITES_EFFECTIVE="none"
+K3_RUN_BENCH_SERVE=0
+if [ -n "${K3_PERF_SUITES+set}" ]; then
+    parse_disagg_perf_suites K3_PERF_SUITES "$K3_PERF_SUITES" || exit $?
+    K3_PERF_SUITES_EFFECTIVE="$DISAGG_EFFECTIVE_PERF_SUITES"
+    K3_RUN_BENCH_SERVE="$DISAGG_RUN_BENCH_SERVE"
+fi
+if [ "$EVAL_ONLY" = 1 ] && [ "$K3_RUN_BENCH_SERVE" = 1 ]; then
+    log "FATAL: K3_PERF_SUITES='$K3_PERF_SUITES' is not allowed when AGENTX_EVAL_JOB=1 (eval-only job)"
+    exit 2
+fi
 EVAL_JOB_SUITES="$CFG_EVAL_JOB_SUITES"
 GSM8K_LIMIT_ARG=""
 if [ "$SMOKE" = 1 ]; then
@@ -201,7 +267,7 @@ if [ "$SMOKE" = 1 ]; then
 fi
 
 log "config=$CONFIG concs=${CONCS[*]} max_num_seqs=$CFG_MAX_NUM_SEQS chips=$CHIPS ranks=$RANKS spec=$CFG_SPEC_METHOD" \
-    "prefill=$PREFILL_HOST decode=$DECODE_HOST proxy=$CFG_PROXY eval_only=$EVAL_ONLY smoke=$SMOKE" \
+    "prefill=$PREFILL_HOST decode=$DECODE_HOST proxy=$PROXY eval_only=$EVAL_ONLY smoke=$SMOKE" \
     "post_eval_suites=$POST_EVAL_SUITES"
 
 proxy_pid=""
@@ -214,13 +280,16 @@ cleanup() {
         # whole window. The CSV beside it carries the same series, so drop the
         # JSON rather than upload it every night.
         find "$ARTIFACTS_DIR" -name server_metrics_export.json -delete 2>/dev/null
-        buildkite-agent artifact upload "$ARTIFACTS_DIR/**/*" \
+        (cd "$(dirname "$ARTIFACTS_DIR")" && buildkite-agent artifact upload "$(basename "$ARTIFACTS_DIR")/**/*") \
             || log "ERROR: results were produced but could not be uploaded"
     fi
 }
-# TERM as well as EXIT: a cancelled build does not run an EXIT trap, and the
-# results of the points that did finish are worth having.
-trap cleanup EXIT INT TERM
+# A cancelled build sends TERM, which skips an EXIT trap unless the script exits
+# on it. Exiting runs cleanup once, so the points that did finish are uploaded,
+# and the script does not resume into the evals on a terminating pod.
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # wait_health <url> <what>: the engines stream 1.5 TB and compile, so the bound
 # is hours. 4 h by default; AGENTX_READY_WAIT_MIN overrides it.
@@ -236,49 +305,37 @@ wait_health() {
     done
     log "$what is ready"
 }
-wait_health "http://${PREFILL_HOST}:${PORT}/health" "the prefill head" || exit 1
-wait_health "http://${DECODE_HOST}:${PORT}/health" "the decode head" || exit 1
+wait_health "http://${PREFILL_HOST}:${ENGINE_PORT}/health" "the prefill head" || exit 1
+wait_health "http://${DECODE_HOST}:${ENGINE_PORT}/health" "the decode head" || exit 1
 
 # The block geometry each engine settled on: the pair only transfers KV when the
 # two agree.
-for url in "http://${PREFILL_HOST}:${PORT}" "http://${DECODE_HOST}:${PORT}"; do
+for url in "http://${PREFILL_HOST}:${ENGINE_PORT}" "http://${DECODE_HOST}:${ENGINE_PORT}"; do
     log "cache config at $url:"
     curl -sf --max-time 30 "$url/metrics" | grep -m1 '^vllm:cache_config_info' || true
 done
 
 # Both engines, prefill first, as srt_agentic.sh orders them: the proxy fronting
 # the pair has no /metrics of its own, so aiperf reads each engine's.
-export AIPERF_SERVER_METRICS_URLS="http://${PREFILL_HOST}:${PORT}/metrics,http://${DECODE_HOST}:${PORT}/metrics"
+export AIPERF_SERVER_METRICS_URLS="http://${PREFILL_HOST}:${ENGINE_PORT}/metrics,http://${DECODE_HOST}:${ENGINE_PORT}/metrics"
 
-log "starting the $CFG_PROXY proxy on port $PROXY_PORT"
-if [ "$CFG_PROXY" = router ]; then
-    # The request timeout covers a full decode; retries off so a failed hop
-    # fails the request instead of prefilling it twice.
-    vllm-router --host 0.0.0.0 --port "$PROXY_PORT" \
-        --vllm-pd-disaggregation \
-        --prefill "http://${PREFILL_HOST}:${PORT}" \
-        --decode "http://${DECODE_HOST}:${PORT}" \
-        --policy consistent_hash \
-        --request-timeout-secs 5000 --worker-startup-timeout-secs 300 \
-        --health-check-interval-secs 30 --disable-retries \
-        --prometheus-host 0.0.0.0 --prometheus-port $((PROXY_PORT + 1)) \
-        >"$RESULTS_DIR/proxy.log" 2>&1 &
-    proxy_pid=$!
-    proxy_health="health"
-else
-    python3 examples/disagg/toy_proxy_server.py \
-        --host 0.0.0.0 --port "$PROXY_PORT" \
-        --prefiller-hosts "$PREFILL_HOST" --prefiller-ports "$PORT" \
-        --decoder-hosts "$DECODE_HOST" --decoder-ports "$PORT" \
-        >"$RESULTS_DIR/proxy.log" 2>&1 &
-    proxy_pid=$!
-    proxy_health="healthcheck"
-fi
-if ! timeout 120 bash -c "until curl -sf -o /dev/null http://127.0.0.1:${PROXY_PORT}/${proxy_health}; do sleep 2; done"; then
-    log "FATAL: the proxy did not come up"
-    tail -50 "$RESULTS_DIR/proxy.log" || true
-    exit 1
-fi
+log "starting the $PROXY proxy on port $PROXY_PORT"
+start_disagg_proxy "$PROXY" "$REPO_DIR" "$PREFILL_HOST" "$DECODE_HOST" \
+    "$ENGINE_PORT" "$PROXY_PORT" "$RESULTS_DIR/proxy.log" || exit 1
+
+run_unified_eval_flow() {
+    local eval_suites="$FLOW_EVAL_SUITES"
+    local perf_suites="${1:-none}"
+    local baseline_cfg="${K3_BASELINE_CONFIG:-kimi-k3-tp32-ep}"
+    if { [ -z "$eval_suites" ] || [ "$eval_suites" = "none" ]; } \
+        && { [ -z "$perf_suites" ] || [ "$perf_suites" = "none" ]; }; then
+        return 0
+    fi
+    log "running run_eval_flow.sh (--eval-suites ${eval_suites:-none} --perf-suites ${perf_suites:-none}) against the proxy"
+    K3_1P1D_ROLE=decode AGENTX_CHIPS="$CHIPS" \
+        run_disagg_eval_flow "$REPO_DIR" "$CONFIG" "$baseline_cfg" \
+            "$PROXY_PORT" "${perf_suites:-none}" "${eval_suites:-none}"
+}
 
 # --server-url is the proxy, so every request takes the prefill-then-decode path,
 # and the model card comes from its /v1/models. --engine-url is where /metrics is
@@ -290,7 +347,7 @@ if [ "$EVAL_ONLY" = 1 ]; then
     log "running the AgentX evals ($EVAL_JOB_SUITES) against the proxy"
     bash "$IX_DIR/agentx_eval_client.sh" \
         --server-url "http://127.0.0.1:$PROXY_PORT" \
-        --engine-url "http://${DECODE_HOST}:${PORT}" \
+        --engine-url "http://${DECODE_HOST}:${ENGINE_PORT}" \
         --suites "$EVAL_JOB_SUITES" \
         --eval-conc "$MAX_CONC" \
         --chips "$CHIPS" \
@@ -303,50 +360,81 @@ if [ "$EVAL_ONLY" = 1 ]; then
         ${AGENTX_GCS_ROOT:+--gcs-root "$AGENTX_GCS_ROOT"}
     rc=$?
     log "the AgentX eval client finished with rc=$rc"
+    if [ -n "${K3_EVAL_SUITES:-}" ]; then
+        flow_rc=0
+        run_unified_eval_flow "none" || flow_rc=$?
+        [ "$rc" -ne 0 ] || rc=$flow_rc
+    fi
     exit "$rc"
 fi
 
-log "running the AgentX client against the proxy"
-bash "$IX_DIR/agentx_client.sh" \
-    --server-url "http://127.0.0.1:$PROXY_PORT" \
-    --engine-url "http://${DECODE_HOST}:${PORT}" \
-    --conc-list "$CONC_LIST" \
-    --chips "$CHIPS" \
-    --results-dir "$RESULTS_DIR" \
-    --label "agentx_${CONFIG//\//_}" \
-    --spec-method "$CFG_SPEC_METHOD" \
-    --model-prefix "$CFG_MODEL_PREFIX" \
-    --precision "$CFG_PRECISION" \
-    --gsm8k-conc "${AGENTX_GSM8K_CONC:-$MAX_CONC}" \
-    ${DURATION:+--duration "$DURATION"} \
-    ${FAST:+--fast "$FAST"} \
-    ${AGENTX_IX_REF:+--ix-ref "$AGENTX_IX_REF"} \
-    ${GSM8K_LIMIT:+--gsm8k-limit "$GSM8K_LIMIT"} \
-    ${AGENTX_GCS_ROOT:+--gcs-root "$AGENTX_GCS_ROOT"}
-rc=$?
-log "the AgentX client finished with rc=$rc"
-if [ "$POST_EVAL_SUITES" = "-" ]; then
-    exit "$rc"
+rc=0
+if [ "$K3_RUN_BENCH_SERVE" = 0 ] && [ "${AGENTX_SKIP_REPLAY:-0}" != "1" ]; then
+    _norm_eval_suites=",${FLOW_EVAL_SUITES//[[:space:]]/},"
+    _replay_gsm8k_limit="$GSM8K_LIMIT"
+    if [ -z "${AGENTX_GSM8K_LIMIT+set}" ] \
+        && { [[ "$_norm_eval_suites" == *",gsm8k,"* ]] || [[ "$_norm_eval_suites" == *",all,"* ]]; }; then
+        _replay_gsm8k_limit="0"
+    fi
+    log "running the AgentX client against the proxy"
+    bash "$IX_DIR/agentx_client.sh" \
+        --server-url "http://127.0.0.1:$PROXY_PORT" \
+        --engine-url "http://${DECODE_HOST}:${ENGINE_PORT}" \
+        --conc-list "$CONC_LIST" \
+        --chips "$CHIPS" \
+        --results-dir "$RESULTS_DIR" \
+        --label "agentx_${CONFIG//\//_}" \
+        --spec-method "$CFG_SPEC_METHOD" \
+        --model-prefix "$CFG_MODEL_PREFIX" \
+        --precision "$CFG_PRECISION" \
+        --gsm8k-conc "${AGENTX_GSM8K_CONC:-$MAX_CONC}" \
+        ${DURATION:+--duration "$DURATION"} \
+        ${FAST:+--fast "$FAST"} \
+        ${AGENTX_IX_REF:+--ix-ref "$AGENTX_IX_REF"} \
+        ${_replay_gsm8k_limit:+--gsm8k-limit "$_replay_gsm8k_limit"} \
+        ${AGENTX_GCS_ROOT:+--gcs-root "$AGENTX_GCS_ROOT"}
+    rc=$?
+    log "the AgentX client finished with rc=$rc"
+    # Surface agentx_client.sh's reasoning-patched GSM8K probe as results_gsm8k.json
+    # so GSM8K is recorded once without a second unpatched lm_eval run.
+    python3 -c '
+import pathlib, shutil, sys
+results_dir, eval_dir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+probe_jsons = sorted(
+    results_dir.glob("gsm8k_c*/**/results*.json"),
+    key=lambda p: p.stat().st_mtime,
+)
+if probe_jsons:
+    for dest_dir in (results_dir, eval_dir):
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(probe_jsons[-1], dest_dir / "results_gsm8k.json")
+' "$RESULTS_DIR" "$ARTIFACTS_DIR/$CONFIG"
 fi
 
-# InferenceX's post-eval for a Kimi K3 point: the tool-call schema suite on the
-# pair the ladder just ran on, after the replay so it never shares the window.
-# A dead pair fails here on its own; a failed point does not skip the suite,
-# since the schema verdict is still worth having.
-log "running the post-replay evals ($POST_EVAL_SUITES) against the proxy"
-bash "$IX_DIR/agentx_eval_client.sh" \
-    --server-url "http://127.0.0.1:$PROXY_PORT" \
-    --engine-url "http://${DECODE_HOST}:${PORT}" \
-    --suites "$POST_EVAL_SUITES" \
-    --eval-conc "$MAX_CONC" \
-    --chips "$CHIPS" \
-    --results-dir "$RESULTS_DIR/post-eval" \
-    --spec-method "$CFG_SPEC_METHOD" \
-    --model-prefix "$CFG_MODEL_PREFIX" \
-    --precision "$CFG_PRECISION" \
-    ${AGENTX_IX_REF:+--ix-ref "$AGENTX_IX_REF"} \
-    ${AGENTX_GCS_ROOT:+--gcs-root "$AGENTX_GCS_ROOT"}
-erc=$?
-log "the post-replay evals finished with rc=$erc"
-[ "$rc" -ne 0 ] || rc=$erc
+if [ "$POST_EVAL_SUITES" != "-" ]; then
+    # InferenceX's post-eval for a Kimi K3 point: the tool-call schema suite
+    # on the pair the ladder just ran on, after the replay so it never
+    # shares the window. A dead pair fails here on its own; a failed point
+    # does not skip the suite, since the schema verdict is still worth having.
+    log "running the post-replay evals ($POST_EVAL_SUITES) against the proxy"
+    bash "$IX_DIR/agentx_eval_client.sh" \
+        --server-url "http://127.0.0.1:$PROXY_PORT" \
+        --engine-url "http://${DECODE_HOST}:${ENGINE_PORT}" \
+        --suites "$POST_EVAL_SUITES" \
+        --eval-conc "$MAX_CONC" \
+        --chips "$CHIPS" \
+        --results-dir "$RESULTS_DIR/post-eval" \
+        --spec-method "$CFG_SPEC_METHOD" \
+        --model-prefix "$CFG_MODEL_PREFIX" \
+        --precision "$CFG_PRECISION" \
+        ${AGENTX_IX_REF:+--ix-ref "$AGENTX_IX_REF"} \
+        ${AGENTX_GCS_ROOT:+--gcs-root "$AGENTX_GCS_ROOT"}
+    erc=$?
+    log "the post-replay evals finished with rc=$erc"
+    [ "$rc" -ne 0 ] || rc=$erc
+fi
+
+flow_rc=0
+run_unified_eval_flow "$K3_PERF_SUITES_EFFECTIVE" || flow_rc=$?
+[ "$rc" -ne 0 ] || rc=$flow_rc
 exit "$rc"
