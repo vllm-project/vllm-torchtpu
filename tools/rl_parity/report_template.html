@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<!--
+Copyright 2026 Google LLC
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RL logprob parity report</title>
+<style>
+  :root { --bg:#fff; --fg:#1f2328; --muted:#656d76; --card:#f6f8fa; --border:#d0d7de;
+          --pos:37,99,235; --neg:220,38,38; --accent:#0969da; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0d1117; --fg:#e6edf3; --muted:#8d96a0; --card:#161b22; --border:#30363d;
+            --pos:96,165,250; --neg:248,113,113; --accent:#4493f8; }
+  }
+  body { font: 13px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--fg); margin:0; }
+  header { padding:12px 20px; border-bottom:1px solid var(--border); }
+  header h1 { font-size:17px; margin:0 0 4px; }
+  header .sub { color:var(--muted); font-size:12px; }
+  nav { display:flex; gap:4px; padding:8px 20px 0; border-bottom:1px solid var(--border); }
+  nav button { background:none; border:none; color:var(--muted); padding:8px 12px; cursor:pointer;
+               font:inherit; border-bottom:2px solid transparent; }
+  nav button.active { color:var(--fg); border-bottom-color:var(--accent); font-weight:600; }
+  main { padding:16px 20px; }
+  section { display:none; } section.active { display:block; }
+  table { border-collapse:collapse; font-variant-numeric: tabular-nums; }
+  th, td { border:1px solid var(--border); padding:3px 7px; text-align:right; white-space:nowrap; }
+  th { background:var(--card); font-weight:600; }
+  td.l, th.l { text-align:left; }
+  .pass { color:#1a7f37; } .fail { color:#cf222e; font-weight:600; }
+  .controls { display:flex; flex-wrap:wrap; gap:12px; align-items:center; margin-bottom:10px; }
+  .controls label { color:var(--muted); }
+  select, input { font:inherit; background:var(--card); color:var(--fg); border:1px solid var(--border);
+                  border-radius:4px; padding:2px 4px; }
+  canvas { background:var(--card); border:1px solid var(--border); border-radius:4px; display:block; }
+  .tokens { white-space:pre-wrap; word-break:break-all; font:12px/1.7 ui-monospace, monospace;
+            background:var(--card); border:1px solid var(--border); border-radius:4px; padding:8px;
+            max-height:60vh; overflow:auto; }
+  .tokens span { border-radius:2px; cursor:default; }
+  .tokens span.nf { outline:1px solid magenta; }
+  .tokens span.hl { outline:2px solid var(--accent); }
+  .tokens span.ctx { opacity:0.45; }
+  .lane-title { font-weight:600; margin:10px 0 4px; }
+  #tip { position:fixed; pointer-events:none; background:var(--card); border:1px solid var(--border);
+         padding:6px 8px; border-radius:4px; font:12px/1.4 ui-monospace, monospace; display:none;
+         z-index:10; max-width:420px; box-shadow:0 2px 8px rgba(0,0,0,.2); }
+  .legend { display:inline-block; width:160px; height:10px; vertical-align:middle;
+            background:linear-gradient(90deg, rgb(var(--neg)), transparent, rgb(var(--pos))); }
+  .muted { color:var(--muted); }
+  .grid2 { display:grid; grid-template-columns: 1fr 1fr; gap:16px; }
+  td.ctxcell { text-align:left; white-space:pre-wrap; max-width:520px; font:12px ui-monospace, monospace; }
+  tr.click { cursor:pointer; } tr.click:hover td { background:var(--card); }
+</style>
+</head>
+<body>
+<header>
+  <h1>RL logprob parity: sampler vs trainer</h1>
+  <div class="sub" id="sub">Loading…</div>
+</header>
+<nav id="nav"></nav>
+<main>
+  <section id="summary"></section>
+  <section id="trajectory">
+    <div class="controls">
+      <label>Run A <select id="runA"></select></label>
+      <label>Run B <select id="runB"></select></label>
+      <label>Trajectory <select id="traj"></select></label>
+      <label>Color by <select id="colorBy"><option value="delta">Δlogp</option>
+        <option value="router">router disagreements</option></select></label>
+      <label>Clip ±<input id="clip" type="number" value="0.5" step="0.05" min="0.01" style="width:60px"> nats</label>
+      <label><input id="dimPrompt" type="checkbox" checked> dim prompt/env tokens</label>
+    </div>
+    <div class="muted" style="margin-bottom:6px">
+      Δ = logp<sub>sampler</sub> − logp<sub>trainer</sub>:
+      <span class="legend"></span> (red: sampler lower, blue: sampler higher). Click the plot to jump.
+    </div>
+    <canvas id="posPlot" height="180"></canvas>
+    <div class="controls" style="margin-top:8px">
+      <button id="prev">◀</button><span id="pageInfo"></span><button id="next">▶</button>
+    </div>
+    <div id="lanes"></div>
+  </section>
+  <section id="worst">
+    <div class="controls"><label>Run <select id="worstRun"></select></label>
+      <span class="muted">Largest |Δ| over all scored tokens; click a row to open it.</span></div>
+    <div id="worstTable"></div>
+  </section>
+  <section id="router"></section>
+</main>
+<div id="tip"></div>
+<script id="payload" type="application/octet-stream" data-src="__PAYLOAD_SRC__">__PAYLOAD__</script>
+<script>
+"use strict";
+const PAGE = 1500;
+const CTORS = { int32: Int32Array, uint8: Uint8Array, float32: Float32Array, float64: Float64Array };
+let H, A, combos = [], state = { page: 0, highlight: -1 };
+
+async function decode() {
+  const el = document.getElementById("payload");
+  let compressed;
+  if (el.dataset.src) {
+    document.getElementById("sub").textContent = `Loading ${el.dataset.src}…`;
+    const resp = await fetch(el.dataset.src);
+    if (!resp.ok) throw new Error(`fetch ${el.dataset.src}: ${resp.status}; serve this directory over HTTP`);
+    compressed = await resp.blob();
+  } else {
+    const raw = atob(el.textContent.trim()), bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    compressed = new Blob([bytes]);
+  }
+  const stream = compressed.stream().pipeThrough(new DecompressionStream("gzip"));
+  const buf = await new Response(stream).arrayBuffer();
+  const hlen = new DataView(buf).getUint32(0, true);
+  const header = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, hlen)));
+  const base = 4 + hlen, arrays = {};
+  for (const [name, a] of Object.entries(header.arrays))
+    arrays[name] = new CTORS[a.dtype](buf, base + a.offset, a.length);
+  return [header, arrays];
+}
+
+const fmt = (x, d = 4) => (x === null || x === undefined || Number.isNaN(x)) ? "–" :
+  (Math.abs(x) >= 1e4 || (Math.abs(x) < 1e-3 && x !== 0)) ? x.toExponential(2) : x.toFixed(d);
+const pct = x => (x === null || x === undefined || Number.isNaN(x)) ? "–" : (100 * x).toFixed(2) + "%";
+const tok = id => H.vocab[id] ?? `<${id}>`;
+const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const visible = s => esc(s).replace(/\n/g, "↵\n").replace(/\t/g, "→");
+const off = i => A.offsets[i];
+
+function lpS(c) { return A[`r${c.run}.${c.mode}.lp_s`]; }
+function lpT(c) { return A[`r${c.run}.lp_t`]; }
+function routerArr(c) { return A[`r${c.run}.${c.mode}.router`]; }
+function comboName(c) { const r = H.runs[c.run]; return `${r.name} · ${c.mode}`; }
+
+function setupNav() {
+  const tabs = [["summary", "Summary"], ["trajectory", "Trajectory"], ["worst", "Worst tokens"], ["router", "Router"]];
+  const nav = document.getElementById("nav");
+  for (const [id, label] of tabs) {
+    const b = document.createElement("button");
+    b.textContent = label; b.dataset.tab = id;
+    b.onclick = () => showTab(id);
+    nav.appendChild(b);
+  }
+  showTab(tabs.some(([id]) => id === location.hash.slice(1)) ? location.hash.slice(1) : "summary");
+}
+function showTab(id) {
+  history.replaceState(null, "", "#" + id);
+  for (const b of document.querySelectorAll("nav button")) b.classList.toggle("active", b.dataset.tab === id);
+  for (const s of document.querySelectorAll("section")) s.classList.toggle("active", s.id === id);
+  if (id === "trajectory") renderTrajectory();
+}
+
+function renderSummary() {
+  const el = document.getElementById("summary");
+  let h = `<h3>Metrics (OUTPUT = policy-generated tokens; PROMPT = prompt and env tokens)</h3>
+  <table><tr><th class="l">run</th><th class="l">sampler</th><th class="l">trainer</th><th class="l">mode</th>
+  <th>tokens</th><th>per-token oob</th><th>mean Δ</th><th>|Δ| mean</th><th>|Δ| p50</th><th>|Δ| p99</th>
+  <th>|Δ| p99.9</th><th>|Δ| max</th><th>&gt;1 nat</th><th>non-finite</th><th>top-1 flip</th>
+  <th>is_oob_ratio</th><th>below / above</th><th>median seq log-ratio</th><th>PROMPT |Δ| p99.9</th><th>router exact</th></tr>`;
+  for (const c of combos) {
+    const r = H.runs[c.run], m = r.metrics.modes[c.mode], o = m.output, s = m.sequence;
+    h += `<tr><td class="l">${esc(r.name)}</td><td class="l">${esc(r.sampler)}</td><td class="l">${esc(r.trainer)}</td>
+      <td class="l">${c.mode}</td><td>${o.num_tokens}</td><td>${pct(o.per_token_oob)}</td><td>${fmt(o.mean_signed)}</td>
+      <td>${fmt(o.abs_mean)}</td><td>${fmt(o.abs_p50)}</td><td>${fmt(o.abs_p99)}</td><td>${fmt(o.abs_p999)}</td>
+      <td>${fmt(o.abs_max, 2)}</td><td>${pct(o.frac_abs_gt_1)}</td><td>${o.num_nonfinite}</td><td>${pct(o.top1_flip_rate)}</td>
+      <td>${pct(s.is_oob_ratio)}</td><td>${s.num_below} / ${s.num_above}</td><td>${fmt(s.median_log_ratio)}</td>
+      <td>${fmt(m.prompt.abs_p999)}</td><td>${m.router ? pct(m.router.mean_exact) : "–"}</td></tr>`;
+  }
+  h += `</table>`;
+  const band = H.runs[0].metrics.band;
+  h += `<p class="muted">Sequence band: exp(mean(logp<sub>trainer</sub> − logp<sub>sampler</sub>)) ∈ [${band.ratio_min}, ${band.ratio_max}] over OUTPUT tokens (seq-mask-TIS).</p>`;
+  const gates = H.runs.flatMap(r => (r.metrics.gates || []).map(g => [r.name, g]));
+  if (gates.length) {
+    h += `<h3>Gates</h3><table><tr><th class="l">run</th><th class="l">gate</th><th>actual</th><th>threshold</th><th>result</th></tr>`;
+    for (const [name, g] of gates)
+      h += `<tr><td class="l">${esc(name)}</td><td class="l">${esc(g.gate)}</td><td>${fmt(g.actual)}</td>
+        <td>${fmt(g.threshold)}</td><td class="${g.passed ? "pass" : "fail"}">${g.passed ? "PASS" : "FAIL"}</td></tr>`;
+    h += `</table>`;
+  }
+  h += `<div class="grid2"><div><h3>|Δ| distribution (OUTPUT tokens)</h3><canvas id="hist" height="260"></canvas></div>
+        <div><h3>Signed mean Δ by relative OUTPUT position</h3><canvas id="posBuckets" height="260"></canvas></div></div>`;
+  h += `<h3>is_oob_ratio by OUTPUT length</h3><table><tr><th class="l">run · mode</th>`;
+  const edges = H.runs[0].metrics.modes[combos[0].mode].sequence.length_edges;
+  const labels = [`< ${edges[0]}`, ...edges.slice(1).map((e, i) => `${edges[i]}–${e}`), `≥ ${edges[edges.length - 1]}`];
+  for (const l of labels) h += `<th>${l}</th>`;
+  h += `</tr>`;
+  for (const c of combos) {
+    const bl = H.runs[c.run].metrics.modes[c.mode].sequence.by_length;
+    h += `<tr><td class="l">${esc(comboName(c))}</td>` + bl.map(b => `<td>${pct(b.is_oob_ratio)} (${b.count})</td>`).join("") + `</tr>`;
+  }
+  h += `</table>`;
+  h += entropyTable();
+  el.innerHTML = h;
+  drawHistogram(); drawPosBuckets();
+}
+
+function entropyTable() {
+  const withEnt = combos.filter(c => H.runs[c.run].metrics.modes[c.mode].buckets.entropy);
+  if (!withEnt.length) return "";
+  const e = H.runs[withEnt[0].run].metrics.modes[withEnt[0].mode].buckets.entropy_edges;
+  const labels = [`H < ${e[0]}`, ...e.slice(1).map((x, i) => `${e[i]} ≤ H < ${x}`), `H ≥ ${e[e.length - 1]}`];
+  let h = `<h3>Δ by trainer entropy H (nats, OUTPUT tokens)</h3>
+    <p class="muted">Uncertain positions (high H) are where a sampler/trainer mismatch changes which token gets sampled.</p>
+    <table><tr><th class="l" rowspan="2">run · mode</th>` + labels.map(l => `<th colspan="4">${l}</th>`).join("") + `</tr><tr>` +
+    labels.map(() => `<th>share</th><th>|Δ| mean</th><th>|Δ| p99</th><th>mean Δ</th>`).join("") + `</tr>`;
+  for (const c of withEnt) {
+    const rows = H.runs[c.run].metrics.modes[c.mode].buckets.entropy;
+    const total = rows.reduce((a, r) => a + r.count, 0) || 1;
+    h += `<tr><td class="l">${esc(comboName(c))}</td>` + rows.map(r =>
+      `<td>${pct(r.count / total)}</td><td>${fmt(r.abs_mean)}</td><td>${fmt(r.abs_p99)}</td><td>${fmt(r.signed_mean)}</td>`).join("") + `</tr>`;
+  }
+  return h + `</table>`;
+}
+
+const PALETTE = ["#0969da", "#cf222e", "#1a7f37", "#8250df", "#bf8700", "#0a7ea4", "#d1242f", "#57606a"];
+function prepCanvas(cv) {
+  if (!cv.dataset.h) cv.dataset.h = cv.getAttribute("height");
+  const h = +cv.dataset.h, w = cv.parentElement.clientWidth || 600, dpr = window.devicePixelRatio || 1;
+  cv.style.width = w + "px"; cv.style.height = h + "px";
+  cv.width = w * dpr; cv.height = h * dpr;
+  const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.font = "11px system-ui"; ctx.fillStyle = getComputedStyle(document.body).color;
+  return [ctx, w, h];
+}
+function axes(ctx, w, h, pad, xlab, ylab) {
+  ctx.strokeStyle = "rgba(128,128,128,.6)"; ctx.beginPath();
+  ctx.moveTo(pad.l, pad.t); ctx.lineTo(pad.l, h - pad.b); ctx.lineTo(w - pad.r, h - pad.b); ctx.stroke();
+  ctx.fillText(xlab, w / 2 - 30, h - 4);
+  ctx.save(); ctx.translate(10, h / 2 + 30); ctx.rotate(-Math.PI / 2); ctx.fillText(ylab, 0, 0); ctx.restore();
+}
+function drawHistogram() {
+  const cv = document.getElementById("hist"); const [ctx, w, h] = prepCanvas(cv);
+  const pad = { l: 46, r: 10, t: 10, b: 30 }, lo = -6, hi = 2, nb = 64;
+  const series = combos.map(c => {
+    const s = lpS(c), t = lpT(c), counts = new Float64Array(nb); let n = 0;
+    for (let i = 0; i < s.length; i++) {
+      if (!A.loss_mask[i]) continue;
+      const d = Math.abs(s[i] - t[i]); if (!Number.isFinite(d)) continue;
+      const x = Math.log10(Math.max(d, 1e-9));
+      const b = Math.min(nb - 1, Math.max(0, Math.floor((x - lo) / (hi - lo) * nb)));
+      counts[b]++; n++;
+    }
+    return Array.from(counts, v => n ? v / n : 0);
+  });
+  const ymin = -6, ymax = 0;
+  axes(ctx, w, h, pad, "log10 |Δ| (nats)", "log10 fraction");
+  for (let e = lo; e <= hi; e++) {
+    const x = pad.l + (e - lo) / (hi - lo) * (w - pad.l - pad.r);
+    ctx.fillText(String(e), x - 4, h - pad.b + 12);
+  }
+  for (let e = ymin; e <= ymax; e += 2) ctx.fillText(String(e), 22, pad.t + (ymax - e) / (ymax - ymin) * (h - pad.t - pad.b) + 4);
+  series.forEach((ser, k) => {
+    ctx.strokeStyle = PALETTE[k % PALETTE.length]; ctx.beginPath();
+    ser.forEach((v, b) => {
+      const x = pad.l + (b + 0.5) / nb * (w - pad.l - pad.r);
+      const y = pad.t + (ymax - Math.max(ymin, Math.log10(Math.max(v, 1e-12)))) / (ymax - ymin) * (h - pad.t - pad.b);
+      b ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    });
+    ctx.stroke();
+    ctx.fillStyle = PALETTE[k % PALETTE.length]; ctx.fillText(comboName(combos[k]), w - 220, pad.t + 12 + 13 * k);
+  });
+}
+function drawPosBuckets() {
+  const cv = document.getElementById("posBuckets"); const [ctx, w, h] = prepCanvas(cv);
+  const pad = { l: 56, r: 10, t: 10, b: 30 };
+  const rows = combos.map(c => H.runs[c.run].metrics.modes[c.mode].buckets.position.map(b => b.signed_mean));
+  const all = rows.flat().filter(Number.isFinite); if (!all.length) return;
+  let m = Math.max(...all.map(Math.abs)) || 1e-6;
+  axes(ctx, w, h, pad, "relative position (8 buckets)", "signed mean Δ");
+  const y = v => pad.t + (m - v) / (2 * m) * (h - pad.t - pad.b);
+  ctx.fillText(fmt(m), 4, y(m) + 4); ctx.fillText("0", 40, y(0) + 4); ctx.fillText(fmt(-m), 4, y(-m));
+  ctx.strokeStyle = "rgba(128,128,128,.4)"; ctx.beginPath(); ctx.moveTo(pad.l, y(0)); ctx.lineTo(w - pad.r, y(0)); ctx.stroke();
+  rows.forEach((r, k) => {
+    ctx.strokeStyle = PALETTE[k % PALETTE.length]; ctx.beginPath();
+    r.forEach((v, b) => { const x = pad.l + (b + 0.5) / r.length * (w - pad.l - pad.r); b ? ctx.lineTo(x, y(v)) : ctx.moveTo(x, y(v)); });
+    ctx.stroke();
+  });
+}
+
+function fillSelect(sel, items, withNone) {
+  sel.innerHTML = (withNone ? `<option value="-1">(none)</option>` : "") +
+    items.map((t, i) => `<option value="${i}">${esc(t)}</option>`).join("");
+}
+function setupTrajectory() {
+  fillSelect(document.getElementById("runA"), combos.map(comboName), false);
+  fillSelect(document.getElementById("runB"), combos.map(comboName), true);
+  fillTrajSelect();
+  for (const id of ["runA", "runB", "colorBy", "clip", "dimPrompt"])
+    document.getElementById(id).onchange = () => { if (id === "runA") fillTrajSelect(); renderTrajectory(); };
+  document.getElementById("traj").onchange = () => { state.page = 0; state.highlight = -1; renderTrajectory(); };
+  document.getElementById("prev").onclick = () => { state.page = Math.max(0, state.page - 1); renderTrajectory(); };
+  document.getElementById("next").onclick = () => { state.page++; renderTrajectory(); };
+  document.getElementById("posPlot").onclick = ev => {
+    const cv = ev.target, rect = cv.getBoundingClientRect(), i = trajIndex();
+    const n = off(i + 1) - off(i), pos = Math.floor((ev.clientX - rect.left - 40) / (rect.width - 50) * n);
+    state.page = Math.max(0, Math.floor(pos / PAGE)); state.highlight = Math.max(0, pos); renderTrajectory();
+  };
+}
+function fillTrajSelect() {
+  const c = combos[+document.getElementById("runA").value || 0];
+  const seq = H.runs[c.run].metrics.modes[c.mode].sequence.per_sequence;
+  const byId = Object.fromEntries(seq.map(s => [s.id, s]));
+  const sel = document.getElementById("traj"), prev = sel.value;
+  const order = H.dataset.ids.map((id, i) => i).sort((a, b) =>
+    (byId[H.dataset.ids[a]]?.log_ratio ?? 0) - (byId[H.dataset.ids[b]]?.log_ratio ?? 0));
+  sel.innerHTML = order.map(i => {
+    const s = byId[H.dataset.ids[i]], flag = s ? (s.below ? " ▼ below" : s.above ? " ▲ above" : "") : "";
+    return `<option value="${i}">${esc(H.dataset.ids[i])} · ${off(i + 1) - off(i)} tok · seq log-ratio ${s ? fmt(s.log_ratio) : "–"}${flag}</option>`;
+  }).join("");
+  if (prev) sel.value = prev;
+}
+const trajIndex = () => +document.getElementById("traj").value || 0;
+
+function color(d, clip, mode, router) {
+  if (mode === "router")
+    return router ? `rgba(var(--neg),${Math.min(1, router / 4) * 0.85})` : "transparent";
+  if (!Number.isFinite(d)) return "transparent";
+  const a = Math.min(1, Math.abs(d) / clip) * 0.85;
+  return d >= 0 ? `rgba(var(--pos),${a})` : `rgba(var(--neg),${a})`;
+}
+
+function drawPosPlot(i, cs) {
+  const cv = document.getElementById("posPlot"); const [ctx, w, h] = prepCanvas(cv);
+  const pad = { l: 40, r: 10, t: 8, b: 18 }, s0 = off(i), n = off(i + 1) - s0;
+  const clip = +document.getElementById("clip").value || 0.5, ymax = clip;
+  const y = v => pad.t + (ymax - Math.max(-ymax, Math.min(ymax, v))) / (2 * ymax) * (h - pad.t - pad.b);
+  const x = p => pad.l + p / Math.max(1, n - 1) * (w - pad.l - pad.r);
+  ctx.fillStyle = "rgba(128,128,128,.15)";
+  ctx.fillRect(x(state.page * PAGE), pad.t, Math.max(2, x(Math.min(n, (state.page + 1) * PAGE)) - x(state.page * PAGE)), h - pad.t - pad.b);
+  for (const span of H.dataset.turn_spans[i] || []) {
+    ctx.strokeStyle = "rgba(128,128,128,.35)"; ctx.beginPath(); ctx.moveTo(x(span[0]), pad.t); ctx.lineTo(x(span[0]), h - pad.b); ctx.stroke();
+  }
+  ctx.strokeStyle = "rgba(128,128,128,.5)"; ctx.beginPath(); ctx.moveTo(pad.l, y(0)); ctx.lineTo(w - pad.r, y(0)); ctx.stroke();
+  ctx.fillStyle = getComputedStyle(document.body).color;
+  ctx.fillText(`+${fmt(ymax, 2)}`, 2, y(ymax) + 9); ctx.fillText(`−${fmt(ymax, 2)}`, 2, y(-ymax));
+  ctx.fillText(`0 … ${n - 1} (position)`, pad.l, h - 4);
+  cs.forEach((c, k) => {
+    const s = lpS(c), t = lpT(c);
+    ctx.fillStyle = PALETTE[k % PALETTE.length];
+    for (let p = 1; p < n; p++) {
+      const d = s[s0 + p] - t[s0 + p];
+      if (!Number.isFinite(d)) { ctx.fillStyle = "magenta"; ctx.fillRect(x(p) - 1, pad.t, 2, 4); ctx.fillStyle = PALETTE[k % PALETTE.length]; continue; }
+      ctx.globalAlpha = A.loss_mask[s0 + p] ? 0.8 : 0.18;
+      ctx.fillRect(x(p), y(d) - 1, 1.5, 1.5);
+    }
+    ctx.globalAlpha = 1;
+  });
+}
+
+function laneHTML(c, i, from, to, clip, colorBy, dim) {
+  const s = lpS(c), t = lpT(c), r = routerArr(c), s0 = off(i);
+  let h = "";
+  for (let p = from; p < to; p++) {
+    const g = s0 + p, d = p === 0 ? NaN : s[g] - t[g];
+    const cls = [];
+    if (p > 0 && !Number.isFinite(d)) cls.push("nf");
+    if (p === state.highlight) cls.push("hl");
+    if (dim && !A.loss_mask[g]) cls.push("ctx");
+    h += `<span data-g="${g}" data-p="${p}" class="${cls.join(" ")}" style="background:${color(d, clip, colorBy, r ? r[g] : 0)}">${visible(tok(A.token_ids[g]))}</span>`;
+  }
+  return h;
+}
+function renderTrajectory() {
+  if (!document.getElementById("trajectory").classList.contains("active")) return;
+  const i = trajIndex(), n = off(i + 1) - off(i), pages = Math.ceil(n / PAGE);
+  state.page = Math.min(state.page, pages - 1);
+  const a = combos[+document.getElementById("runA").value || 0];
+  const bi = +document.getElementById("runB").value, b = bi >= 0 ? combos[bi] : null;
+  const cs = b ? [a, b] : [a];
+  const clip = +document.getElementById("clip").value || 0.5;
+  const colorBy = document.getElementById("colorBy").value, dim = document.getElementById("dimPrompt").checked;
+  drawPosPlot(i, cs);
+  document.getElementById("pageInfo").textContent = ` tokens ${state.page * PAGE}–${Math.min(n, (state.page + 1) * PAGE) - 1} of ${n} (page ${state.page + 1}/${pages}) `;
+  const from = state.page * PAGE, to = Math.min(n, from + PAGE);
+  let h = cs.map((c, k) => `<div class="lane-title" style="color:${PALETTE[k]}">${esc(comboName(c))}</div>
+    <div class="tokens" data-lane="${k}">${laneHTML(c, i, from, to, clip, colorBy, dim)}</div>`).join("");
+  document.getElementById("lanes").innerHTML = h;
+  const lanes = document.querySelectorAll("#lanes .tokens");
+  lanes.forEach(el => {
+    el.onscroll = () => lanes.forEach(o => { if (o !== el) o.scrollTop = el.scrollTop; });
+    el.onmousemove = ev => tip(ev, cs[+el.dataset.lane], cs);
+    el.onmouseleave = () => { document.getElementById("tip").style.display = "none"; };
+  });
+  const hl = document.querySelector("#lanes span.hl"); if (hl) hl.scrollIntoView({ block: "center" });
+}
+function tip(ev, c, cs) {
+  const t = ev.target.closest("span[data-g]"), el = document.getElementById("tip");
+  if (!t) { el.style.display = "none"; return; }
+  const g = +t.dataset.g, p = +t.dataset.p;
+  let h = `<b>${visible(tok(A.token_ids[g]))}</b> id ${A.token_ids[g]} · pos ${p} · ${A.loss_mask[g] ? "OUTPUT" : "prompt/env"}<br>`;
+  for (const x of cs) {
+    const s = lpS(x)[g], tr = lpT(x)[g], d = s - tr, r = routerArr(x);
+    h += `<br><b>${esc(comboName(x))}</b><br>logp sampler ${fmt(s)} · trainer ${fmt(tr)}<br>Δ ${fmt(d)} · ratio π<sub>t</sub>/π<sub>s</sub> ${fmt(Math.exp(-d), 5)}`;
+    if (r) h += `<br>router: ${r[g]} layer(s) disagree`;
+  }
+  el.innerHTML = h; el.style.display = "block";
+  el.style.left = Math.min(ev.clientX + 14, window.innerWidth - 440) + "px"; el.style.top = (ev.clientY + 14) + "px";
+}
+
+function renderWorst() {
+  const sel = document.getElementById("worstRun");
+  fillSelect(sel, combos.map(comboName), false);
+  sel.onchange = drawWorst; drawWorst();
+}
+function drawWorst() {
+  const k = +document.getElementById("worstRun").value || 0, c = combos[k];
+  const rows = H.runs[c.run].modes[c.mode].worst, ctxN = H.worst_context;
+  const topStr = arr => arr.map(([id, lp]) => `${visible(tok(id))} ${fmt(lp, 2)}`).join("<br>");
+  let h = `<table><tr><th>#</th><th class="l">trajectory</th><th>pos</th><th class="l">section</th><th>logp s</th><th>logp t</th><th>Δ</th>
+    <th class="l">context (token in brackets)</th><th class="l">sampler top-5</th><th class="l">trainer top-5</th></tr>`;
+  rows.forEach((w, j) => {
+    const s0 = off(w.traj), from = Math.max(1, w.pos - ctxN), to = Math.min(off(w.traj + 1) - s0, w.pos + 8);
+    let ctx = "";
+    for (let p = from; p < to; p++) {
+      const s = visible(tok(A.token_ids[s0 + p]));
+      ctx += p === w.pos ? `<b style="outline:2px solid var(--accent)">${s}</b>` : s;
+    }
+    h += `<tr class="click" data-traj="${w.traj}" data-pos="${w.pos}"><td>${j + 1}</td><td class="l">${esc(H.dataset.ids[w.traj])}</td>
+      <td>${w.pos}</td><td class="l">${A.loss_mask[w.flat] ? "OUTPUT" : "prompt"}</td><td>${fmt(w.lp_s)}</td><td>${fmt(w.lp_t)}</td>
+      <td>${w.lp_s === null || w.lp_t === null ? "non-finite" : fmt(w.lp_s - w.lp_t)}</td><td class="ctxcell">${ctx}</td><td class="ctxcell">${topStr(w.top_s)}</td><td class="ctxcell">${topStr(w.top_t)}</td></tr>`;
+  });
+  h += `</table>`;
+  const el = document.getElementById("worstTable"); el.innerHTML = h;
+  el.querySelectorAll("tr.click").forEach(tr => tr.onclick = () => {
+    document.getElementById("runA").value = String(k); fillTrajSelect();
+    document.getElementById("traj").value = tr.dataset.traj;
+    state.highlight = +tr.dataset.pos; state.page = Math.floor(state.highlight / PAGE);
+    showTab("trajectory");
+  });
+}
+
+function renderRouter() {
+  const el = document.getElementById("router");
+  const cs = combos.filter(c => H.runs[c.run].metrics.modes[c.mode].router);
+  if (!cs.length) { el.innerHTML = `<p class="muted">No routed-expert data in these runs.</p>`; return; }
+  el.innerHTML = `<h3>Per-layer exact agreement of routed expert sets</h3><canvas id="routerPlot" height="300"></canvas>`;
+  const cv = document.getElementById("routerPlot"); const [ctx, w, h] = prepCanvas(cv);
+  const pad = { l: 46, r: 10, t: 10, b: 30 };
+  const series = cs.map(c => H.runs[c.run].metrics.modes[c.mode].router.per_layer_exact);
+  const nl = series[0].length, lo = Math.min(...series.flat()), ymin = Math.max(0, Math.floor(lo * 20) / 20);
+  axes(ctx, w, h, pad, "MoE layer", "exact agreement");
+  ctx.fillText(ymin.toFixed(2), 8, h - pad.b); ctx.fillText("1.00", 8, pad.t + 8);
+  const bw = (w - pad.l - pad.r) / nl / series.length;
+  series.forEach((ser, k) => {
+    ctx.fillStyle = PALETTE[k % PALETTE.length];
+    ser.forEach((v, l) => {
+      const x = pad.l + (l * series.length + k) * bw, y = pad.t + (1 - v) / (1 - ymin + 1e-9) * (h - pad.t - pad.b);
+      ctx.fillRect(x, y, Math.max(1, bw - 1), h - pad.b - y);
+    });
+    ctx.fillText(comboName(cs[k]), w - 220, pad.t + 12 + 13 * k);
+  });
+}
+
+(async () => {
+  [H, A] = await decode();
+  H.runs.forEach((r, run) => Object.keys(r.modes).forEach(mode => combos.push({ run, mode })));
+  document.getElementById("sub").textContent =
+    `dataset ${H.dataset.sha256.slice(0, 12)} · ${H.dataset.ids.length} trajectories · ${A.token_ids.length} tokens · tokenizer ${H.dataset.tokenizer}`;
+  renderSummary(); setupTrajectory(); renderWorst(); renderRouter(); setupNav();
+})();
+</script>
+</body>
+</html>
