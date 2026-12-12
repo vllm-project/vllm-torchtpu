@@ -40,6 +40,8 @@ from jax.experimental.pallas import tpu as pltpu
 TILE_ROWS = 16
 # Rows per MXU contraction chunk.
 _CHUNK_ROWS = 256
+# weights_of builds the one-hot in bf16, exact for row offsets up to 256.
+assert _CHUNK_ROWS <= 256
 _TILES_PER_CHUNK = _CHUNK_ROWS // TILE_ROWS
 TOKEN_BLOCK = 256
 _VMEM_LIMIT_BYTES = 60 * 1024 * 1024
@@ -377,14 +379,22 @@ def _kernel(
 
     def weights_of(c):
         # Token t = per_group * g + m: group g's rows, built from column g.
+        # bf16 weights build the one-hot in bf16, half the vregs of f32: row
+        # offsets in [0, 256) are exact in bf16, the others round to values
+        # outside it, and the weights are bf16 values.
+        bf = p_dtype == jnp.bfloat16
+        cmp_lane = lane.astype(jnp.bfloat16) if bf else lane
         parts = []
         for g in range(groups):
-            p = jnp.zeros((per_group, _CHUNK_ROWS), jnp.float32)
+            p = jnp.zeros((per_group, _CHUNK_ROWS), p_dtype)
             for j in range(topk):
                 local = route_rows[j][:, g : g + 1] - c * _CHUNK_ROWS
-                p = jnp.where(local == lane, route_w[j][:, g : g + 1], p)
+                wj = route_w[j][:, g : g + 1].astype(p_dtype)
+                if bf:
+                    local = local.astype(jnp.bfloat16)
+                p = jnp.where(local == cmp_lane, wj, p)
             parts.append(p)
-        return jnp.concatenate(parts, axis=0).astype(p_dtype)
+        return jnp.concatenate(parts, axis=0)
 
     def rows_of(c, cols=slice(None), masked=False):
         start = pl.multiple_of(c * _CHUNK_ROWS, _CHUNK_ROWS)
