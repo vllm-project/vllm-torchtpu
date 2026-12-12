@@ -579,10 +579,12 @@ def window_run_descriptors(
     slot = jnp.arange(topk, dtype=jnp.int32)
     last = topk_indices[:, -1]
     first_pos = last - (topk - 1)  # position of slot 0 in an all-run row
-    ok = (topk_indices == first_pos[:, None] + slot[None, :]) & (
-        topk_indices >= lo[:, None]
-    )
-    start = jnp.max(jnp.where(ok, 0, slot[None, :] + 1), axis=1)
+    # The consecutive suffix, then its part inside the window: slot s of the
+    # suffix holds first_pos + s. Kept apart so the [tokens, topk] pass does
+    # not wait on `lo` and fuses with the other reductions of the top-k.
+    consecutive = topk_indices == first_pos[:, None] + slot[None, :]
+    start = jnp.max(jnp.where(consecutive, 0, slot[None, :] + 1), axis=1)
+    start = jnp.maximum(start, jnp.minimum(lo - first_pos, topk))
     start = align_to(start, WINDOW_RUN_UNIT)
     usable = (
         (live_slots == topk)
