@@ -116,11 +116,13 @@ def test_tile_picks_match_gathered(
         )
 
 
+@pytest.mark.parametrize("pair", [2, 1])
 @pytest.mark.parametrize("live_rows", [1000, 640])
-def test_live_tail_matches_full(live_rows):
+def test_live_tail_matches_full(live_rows, pair):
     """`decode_candidates_packed(live_rows=, static_rows=)`: blocks past the
-    static ones, picked in the traced loop (whole pairs and a lone block),
-    equal the all-blocks call on every live row."""
+    static ones, picked in the traced loop (whole pairs and a lone block, or
+    one block at a time as `_tile_candidates` runs them), equal the
+    all-blocks call on every live row."""
     rng = np.random.default_rng(live_rows)
     rows, cols, dcp, rank = 1024, 256, 8, 3
     scores = jnp.asarray(
@@ -134,7 +136,8 @@ def test_live_tail_matches_full(live_rows):
     full = np.asarray(msa_dcp.decode_candidates_packed(scores, pos, **kw))
     live = np.asarray(
         msa_dcp.decode_candidates_packed(
-            scores, pos, live_rows=jnp.int32(live_rows), static_rows=128, **kw
+            scores, pos, live_rows=jnp.int32(live_rows), static_rows=128, pair=pair,
+            **kw
         )
     )
     np.testing.assert_array_equal(
