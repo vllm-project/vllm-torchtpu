@@ -31,6 +31,7 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 
 import pytest
 from tpu_release import wait_for_tpu_release
@@ -997,7 +998,13 @@ def test_qwen35_mtp_custom_backend_picks_seq_along_lane(
         **QWEN35_KWARGS,
     }
     speculative_config = _qwen35_mtp_speculative_config(num_speculative_tokens=2)
-    with monkeypatch.context() as mp:
+    # TpuPlatform writes each engine's PjRt bootstrap (TORCH_TPU_TOPOLOGY,
+    # TORCH_TPU_SLICEBUILDER_ADDRESSES, ...) into this process. Start these
+    # TP=4 engines from none, and restore the env after, so neither they nor
+    # a later test's engines boot on another world size's slice.
+    with mock.patch.dict(os.environ), monkeypatch.context() as mp:
+        for name in ("TORCH_TPU_TOPOLOGY", "TORCH_TPU_SLICEBUILDER_ADDRESSES"):
+            os.environ.pop(name, None)
         # collective_rpc ships a Python function to the TPU workers.
         mp.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
         mp.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
