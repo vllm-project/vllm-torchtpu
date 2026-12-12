@@ -810,6 +810,9 @@ class TpuPlatform(Platform):
         # Every EP rank must hold the same placement: a rank that served
         # without it would route to experts its peers no longer hold.
         "TPU_EXPERT_PLACEMENT",
+        # Every TP rank must agree on latent projection sharding so all ranks
+        # emit matching all_gather(dim=-1) collectives.
+        "TPU_LATENT_PROJ_TP",
         "VLLM_TPU_INDEXER_KV_CACHE_MODE",
         "TPU_DCP_INDEXER_A2A_MERGE",
         "TPU_DCP_INDEXER_A2A_MIN_TOKENS",

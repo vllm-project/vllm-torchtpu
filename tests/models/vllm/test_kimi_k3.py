@@ -1918,6 +1918,74 @@ def test_sp_moe_reduces_latent_before_norm_and_up_projection(monkeypatch, gather
     assert all(entry[1][-1] == 2 for entry in calls)
 
 
+@pytest.mark.parametrize("sharded_proj", ["down", "up"])
+def test_sp_moe_rejects_column_sharded_latent_projections(
+    monkeypatch: pytest.MonkeyPatch, sharded_proj: str
+) -> None:
+    import vllm.model_executor.parameter as parameter_module
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter.latent_proj_intra_chip import (
+        IntraChipColumnParallelLinear,
+    )
+
+    monkeypatch.setattr(parameter_module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(
+        parameter_module, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    group = SimpleNamespace(
+        rank_in_group=0,
+        world_size=2,
+        all_gather=lambda t, dim=-1: torch.cat((t, t), dim=dim),
+    )
+    sharded = IntraChipColumnParallelLinear(
+        4, 4, bias=False, quant_config=None, prefix="proj", group=group
+    )
+    replicated = nn.Identity()
+
+    def _fake_latent_moe_init(self, **_kwargs) -> None:
+        nn.Module.__init__(self)
+        self.routed_expert_down_proj = sharded if sharded_proj == "down" else replicated
+        self.routed_expert_up_proj = sharded if sharded_proj == "up" else replicated
+        self.experts = SimpleNamespace(
+            routed_experts=SimpleNamespace(
+                quant_method=SimpleNamespace(apply_with_routing=lambda *_a, **_kw: None)
+            )
+        )
+
+    monkeypatch.setattr(kimi_moe.LatentMoE, "__init__", _fake_latent_moe_init)
+    monkeypatch.setattr(
+        kimi_moe, "FusedPrefillCollectives", lambda prefix: SimpleNamespace()
+    )
+    monkeypatch.setattr(
+        kimi_moe, "get_intra_chip_group", lambda: SimpleNamespace(world_size=2)
+    )
+    config = KimiLinearConfig(
+        hidden_size=4,
+        num_experts=2,
+        num_experts_per_token=1,
+        moe_intermediate_size=4,
+        num_shared_experts=0,
+        routed_expert_hidden_size=4,
+    )
+
+    monkeypatch.setattr(envs, "TPU_K3_SP_PREFILL", True)
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"Column-sharded latent MoE projections "
+            r"\(TPU_LATENT_PROJ_TP / TPU_LATENT_PROJ_INTRA_CHIP_TP\) "
+            r"require replicated token inputs and are incompatible with "
+            r"sequence-parallel MoE \(TPU_K3_SP_PREFILL\)\."
+        ),
+    ):
+        kimi_moe.KimiMoE(config, quant_config=None, prefix="moe")
+
+    monkeypatch.setattr(envs, "TPU_K3_SP_PREFILL", False)
+    model = kimi_moe.KimiMoE(config, quant_config=None, prefix="moe")
+    assert model.prefill_group is None
+
+
 def test_sp_prefill_trace_accepts_dynamic_token_dimension():
     from vllm_torchtpu.models.vllm.kimi_k3.collective_ops import FusedPrefillCollectives
     from vllm_torchtpu.models.vllm.kimi_k3.model import KimiModel
