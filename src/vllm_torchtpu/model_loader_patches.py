@@ -161,6 +161,8 @@ _EXPERT_WEIGHT_SUFFIXES = (
     ".weight_scale",
     ".weight_scale_inv",
     ".weight_scale_2",
+    ".weight_global_scale",
+    ".input_global_scale",
     ".scale",
 )
 

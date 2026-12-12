@@ -163,3 +163,11 @@ def register_models() -> None:
             architecture,
             f"vllm_torchtpu.models.vllm.muse_spark.{module}:{architecture}",
         )
+
+    # MiniMax-M3.1 hybrid MXFP8 linear + NVFP4 MoE quantization config.
+    # Registered here rather than `models/minimax_m3.register()` so the model
+    # directory keeps its framework-import-free plugin load contract.
+    from vllm_torchtpu.layers.adapter.quantization import register_tpu_quant_config
+    from vllm_torchtpu.models.minimax_m3.quant import VllmMxfp8Config
+
+    register_tpu_quant_config("mxfp8", VllmMxfp8Config)

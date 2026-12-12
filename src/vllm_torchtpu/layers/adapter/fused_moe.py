@@ -18,6 +18,7 @@ import functools
 from collections.abc import Callable
 from typing import Any
 
+import jax
 import torch
 from torch.tpu import pallas
 from vllm.config import get_current_vllm_config_or_none
@@ -43,7 +44,7 @@ logger = init_logger(__name__)
 
 _kernel_instance_counter = 0
 _fused_moe_kernel_cache: dict[
-    tuple[int, str, bool, Any, bool, bool, bool, bool], Callable
+    tuple[int, str, bool, Any, bool, bool, bool, bool, bool], Callable
 ] = {}
 _load_kmajor_fp4_op = None
 _requant_kmajor_fp4_ops: dict[int, Callable] = {}
@@ -258,9 +259,13 @@ def _build_fused_moe_custom_op(
     rhs_quant_dtype=None,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    has_global_scale: bool = False,
 ) -> Callable:
     kernel_instance_id = _allocate_kernel_instance_id()
-    op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
+    if has_global_scale:
+        op_name = f"pallas::fused_moe_nvfp4_compact_u8_{kernel_instance_id}"
+    else:
+        op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
 
     # TODO: once the pod's vLLM includes --moe-backend (added upstream in
     # vLLM PR #33807, 2026-03-01; absent in the 0.19.0 we run), register the
@@ -273,18 +278,84 @@ def _build_fused_moe_custom_op(
     # Pass experts_start as a runtime tensor rather than static closure arg so every EP
     # rank compiles an identical program.
     # See fa8faaf5 for background on rank-uniform sharding in compiled Pallas graphs.
-    wrapped_fn = functools.partial(
-        fused_moe_func,
-        topk=topk,
-        activation=activation,
-        use_ep=use_ep,
-        use_sparse_core=use_sparse_core,
-        onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
-        rhs_quant_dtype=rhs_quant_dtype,
-        skip_padded_tokens=skip_padded_tokens,
-        topk_weights_float32=topk_weights_float32,
-        return_rows=return_rows,
-    )
+    if has_global_scale:
+
+        def wrapped_fn(
+            hidden_states: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array | None,
+            w2_scale: jax.Array | None,
+            w1_bias: jax.Array | None,
+            w2_bias: jax.Array | None,
+            topk_weights: jax.Array,
+            topk_ids: jax.Array,
+            experts_start: jax.Array | None,
+            w1_global_scale: jax.Array | None,
+            w2_global_scale: jax.Array | None,
+            row_info: jax.Array | None = None,
+        ) -> jax.Array:
+            return fused_moe_func(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                w1_bias,
+                w2_bias,
+                topk_weights,
+                topk_ids,
+                experts_start,
+                row_info=row_info,
+                w1_global_scale=w1_global_scale,
+                w2_global_scale=w2_global_scale,
+                topk=topk,
+                activation=activation,
+                use_ep=use_ep,
+                use_sparse_core=use_sparse_core,
+                onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
+                rhs_quant_dtype=rhs_quant_dtype,
+                skip_padded_tokens=skip_padded_tokens,
+                topk_weights_float32=topk_weights_float32,
+                return_rows=return_rows,
+            )
+    else:
+
+        def wrapped_fn(
+            hidden_states: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array | None,
+            w2_scale: jax.Array | None,
+            w1_bias: jax.Array | None,
+            w2_bias: jax.Array | None,
+            topk_weights: jax.Array,
+            topk_ids: jax.Array,
+            experts_start: jax.Array | None,
+            row_info: jax.Array | None = None,
+        ) -> jax.Array:
+            return fused_moe_func(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                w1_bias,
+                w2_bias,
+                topk_weights,
+                topk_ids,
+                experts_start,
+                row_info=row_info,
+                topk=topk,
+                activation=activation,
+                use_ep=use_ep,
+                use_sparse_core=use_sparse_core,
+                onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
+                rhs_quant_dtype=rhs_quant_dtype,
+                skip_padded_tokens=skip_padded_tokens,
+                topk_weights_float32=topk_weights_float32,
+                return_rows=return_rows,
+            )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)
 
@@ -310,6 +381,7 @@ def _get_fused_moe_custom_op(
     has_row_info: bool,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    has_global_scale: bool = False,
 ) -> Callable:
     # A custom op is always called with the same operands, so the variant that
     # takes ``row_info`` (the BF16 row-count filter) is a separate op.
@@ -322,6 +394,7 @@ def _get_fused_moe_custom_op(
         topk_weights_float32,
         has_row_info,
         return_rows,
+        has_global_scale,
     )
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is None:
@@ -333,6 +406,7 @@ def _get_fused_moe_custom_op(
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
             return_rows=return_rows,
+            has_global_scale=has_global_scale,
         )
         _fused_moe_kernel_cache[cache_key] = kernel
     return kernel
@@ -348,6 +422,7 @@ def prebuild_fused_moe_kernel(
     topk_weights_float32: bool = False,
     has_row_info: bool = False,
     return_rows: bool = False,
+    has_global_scale: bool = False,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing.
 
@@ -365,6 +440,7 @@ def prebuild_fused_moe_kernel(
         has_row_info=has_row_info,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        has_global_scale=has_global_scale,
     )
 
 
@@ -386,6 +462,8 @@ def fused_moe_gmm(
     topk_weights_float32: bool = False,
     row_info: torch.Tensor | None = None,
     return_rows: bool = False,
+    w1_global_scale: torch.Tensor | None = None,
+    w2_global_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused MoE forward pass with precomputed routing.
 
@@ -409,6 +487,7 @@ def fused_moe_gmm(
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
     use_ep = experts_start is not None
+    has_global_scale = w1_global_scale is not None or w2_global_scale is not None
     fused_moe = _get_fused_moe_custom_op(
         topk=topk,
         activation=activation,
@@ -418,12 +497,29 @@ def fused_moe_gmm(
         has_row_info=row_info is not None,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        has_global_scale=has_global_scale,
     )
     if experts_start is None:
         # The compiled program for use_ep=False never reads this operand
         # (see the `if use_ep:` guard in fused_moe_func), but the custom op
         # still needs a concrete tensor to call with a fixed arity.
         experts_start = torch.zeros((), dtype=torch.int32, device=hidden_states.device)
+    if has_global_scale:
+        return fused_moe(
+            hidden_states,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            w1_bias,
+            w2_bias,
+            topk_weights,
+            topk_ids,
+            experts_start,
+            w1_global_scale,
+            w2_global_scale,
+            *(() if row_info is None else (row_info,)),
+        )
     return fused_moe(
         hidden_states,
         w1,
