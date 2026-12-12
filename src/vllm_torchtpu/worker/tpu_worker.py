@@ -936,8 +936,7 @@ class TPUWorker(WorkerBase):
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
         # After the warmed heap is frozen: the tpu_runner process settings
-        # (the GIL switch interval and the gen-0 GC threshold) and, under the
-        # batch-1 rule, the vllm_torchtpu.envs cache.
+        # (the GIL switch interval and the gen-0 GC threshold).
         host_trims.after_warm_up(self.vllm_config)
         _release_free_host_heap()
         return CompilationTimes(language_model=compilation_time, encoder=0.0)

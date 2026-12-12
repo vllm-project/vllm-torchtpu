@@ -4619,8 +4619,7 @@ def test_init_settles_the_dp_size_right_after_vllms_init(monkeypatch):
     GPUModelRunner.__init__, which sets parallel_config, and before the libtpu
     check. The real __init__ runs, with stand-ins for vLLM's __init__ (it sets
     the config attributes), for _settle_dp and for the libtpu check; either of
-    the last two ends the run, so the order of the calls is what is checked.
-    The batch-1 rule in between runs for real and stays off (max_num_seqs 4)."""
+    the last two ends the run, so the order of the calls is what is checked."""
 
     class _Stop(Exception):
         pass
@@ -4648,8 +4647,7 @@ def test_init_settles_the_dp_size_right_after_vllms_init(monkeypatch):
     monkeypatch.setattr(tpu_runner, "_torch_tpu_wrapper", contextlib.nullcontext)
     vllm_config = SimpleNamespace(
         parallel_config=parallel_config,
-        scheduler_config=SimpleNamespace(async_scheduling=False, max_num_seqs=4),
-        kv_transfer_config=None,
+        scheduler_config=SimpleNamespace(async_scheduling=False),
         speculative_config=None,
         compilation_config=SimpleNamespace(),
     )

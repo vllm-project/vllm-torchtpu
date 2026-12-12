@@ -611,13 +611,9 @@ def test_load_model_patches_loads_then_releases_free_host_heap(monkeypatch):
 
 def _warm_up_config(tpu_runner=None):
     """What compile_or_warm_up_model reads of the engine config: the tpu_runner
-    section and the batch-1 rule's fields (max_num_seqs 8, so the rule is off)."""
+    section."""
     additional = {} if tpu_runner is None else {"tpu_runner": tpu_runner}
-    return SimpleNamespace(
-        additional_config=additional,
-        scheduler_config=SimpleNamespace(max_num_seqs=8),
-        kv_transfer_config=None,
-    )
+    return SimpleNamespace(additional_config=additional)
 
 
 @pytest.mark.parametrize("managed_by_vllm, runtime_threads", [(True, 1), (False, 2)])
