@@ -15,6 +15,7 @@
 chip's node and never widens it."""
 
 import ctypes
+import os
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -274,6 +275,127 @@ def test_bind_counts_the_hosts_workers(dp_size, dp_local, expected_ranks):
     with patch("vllm_torchtpu.worker.tpu_worker.bind_to_chip_numa_node") as bind:
         TPUWorker._maybe_bind_numa(worker, 3, dp_size=dp_size)
     bind.assert_called_once_with(3, expected_ranks)
+
+
+_INIT_DEVICE_ENV_KEYS = (
+    "ALLOW_MULTIPLE_LIBTPU_LOAD",
+    "DEBUG_TPU_LOCAL_RANK_OFFSET",
+    "LOCAL_RANK",
+    "LOCAL_WORLD_SIZE",
+    "MASTER_ADDR",
+    "MASTER_PORT",
+    "RANK",
+    "TORCH_TPU_DP_MASTER_ADDR",
+    "TORCH_TPU_DP_SIZE",
+    "TORCH_TPU_SLICE_LOCAL_RANK",
+    "TORCH_TPU_SLICE_LOCAL_WORLD_SIZE",
+    "TORCH_TPU_SLICE_RANK",
+    "TORCH_TPU_SLICE_WORLD_SIZE",
+    "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+    "TORCH_TPU_TOPOLOGY",
+    "TPU_LOCAL_RANK_OFFSET",
+    "TPU_MULTIHOST_BACKEND",
+    "TPU_VISIBLE_CHIPS",
+    "TPU_VISIBLE_DEVICES",
+    "TPU_VISIBLE_DEVICE_PATHS",
+    "VLLM_TPU_DEVICE_ORDER",
+    "WORLD_SIZE",
+)
+
+
+@pytest.mark.parametrize(
+    "rank_offset, binds", [(None, True), ("4", False)], ids=["no_offset", "offset_4"]
+)
+def test_init_device_binds_before_the_distributed_init(monkeypatch, rank_offset, binds):
+    """init_device on a worker of the second of four EP DP engines (TP2):
+    the bind runs before init_distributed_environment, with this worker's
+    native local rank and the host's 8 workers, and the worker keeps the
+    binding's DP rank and size. With TPU_LOCAL_RANK_OFFSET=4 the engine's
+    ranks run on other devices than their local rank names, so init_device
+    hands the binding's offset to the bind, which leaves placement alone."""
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    import torch
+    from vllm.config import ParallelConfig
+
+    from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
+    from vllm_torchtpu.worker.tpu_worker import TPUWorker
+
+    for key in _INIT_DEVICE_ENV_KEYS:
+        # Registered first, so that teardown restores each of these keys,
+        # including those init_device sets on this path.
+        monkeypatch.setenv(key, os.environ.get(key, ""))
+        monkeypatch.delenv(key)
+    monkeypatch.setenv("TORCH_TPU_DP_MASTER_PORT", "29600")
+    if rank_offset is not None:
+        monkeypatch.setenv("TPU_LOCAL_RANK_OFFSET", rank_offset)
+    pc = ParallelConfig(
+        tensor_parallel_size=2,
+        data_parallel_size=4,
+        data_parallel_size_local=4,
+        enable_expert_parallel=True,
+        numa_bind=False,
+    )
+    pc.data_parallel_index = 1
+    expected = get_tpu_worker_binding(
+        pc, 0, 0, env=dict(os.environ), use_spawned_pcp_local_rank=True
+    )
+    host_workers = pc.local_world_size * pc.data_parallel_size_local
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.vllm_config = MagicMock()
+    worker.vllm_config.additional_config = {"tpu_worker": {"numa_bind": True}}
+    worker.parallel_config = pc
+    worker.rank = 0
+    worker.local_rank = 0
+    worker.distributed_init_method = "tcp://127.0.0.1:29500"
+    worker.devices = [torch.device("cpu")]
+    worker.is_driver_worker = True
+    worker.model_runner_cls = MagicMock()
+    # As TPUWorker.__init__ leaves them.
+    worker._dp_rank = 0
+    worker._dp_size = 1
+    events = []
+    with (
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.bind_to_chip_numa_node",
+            side_effect=lambda *args: events.append(("bind", args)),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.init_distributed_environment",
+            side_effect=lambda *args, **kwargs: events.append(("init", ())),
+        ),
+        patch(
+            "vllm.platforms.current_platform",
+            MagicMock(get_worker_distributed_backend=MagicMock(return_value="gloo")),
+        ),
+        patch(
+            "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._get_tpu_topology",
+            return_value="1,1,1",
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.set_current_vllm_config",
+            side_effect=lambda _: nullcontext(),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.pcp_topology_order",
+            side_effect=lambda *_, **__: nullcontext(),
+        ),
+        patch("vllm_torchtpu.worker.tpu_worker.ensure_model_parallel_initialized"),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.get_pp_group",
+            return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True),
+        ),
+        patch("vllm_torchtpu.worker.tpu_worker.TPUModelRunner"),
+        patch("vllm_torchtpu.worker.tpu_worker.vllm_utils.report_usage_stats"),
+    ):
+        worker.init_device()
+    bind = [("bind", (expected.native_local_rank, host_workers))] if binds else []
+    assert events == [*bind, ("init", ())]
+    assert expected.local_rank_offset == (0 if rank_offset is None else 4)
+    assert host_workers == 8
+    assert (worker._dp_rank, worker._dp_size) == (1, 4)
+    assert (worker._dp_rank, worker._dp_size) == (expected.dp_rank, expected.dp_size)
 
 
 @pytest.mark.parametrize("numa_bind_on, pinned", [(True, []), (False, [(3, 1)])])
