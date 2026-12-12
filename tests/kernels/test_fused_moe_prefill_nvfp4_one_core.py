@@ -964,6 +964,64 @@ def test_skewed_chunk_steps_are_bitwise_the_unskewed_ones(
     )
 
 
+@pytest.mark.parametrize("rungs", [(96, 160, 256), (128, 256), (32, 64, 256)])
+@pytest.mark.parametrize("routing", ["uniform", "zipf", "hot", "same"])
+@pytest.mark.parametrize("tokens", [512, 1000])
+@pytest.mark.parametrize("cfg", [SHAPE_A, SHAPE_B], ids=["A_ic128x4", "B_ic512x2"])
+def test_tall_rungs_are_bitwise_the_default_rungs(
+    replay: _Replay, cfg, tokens: int, routing: str, rungs: tuple[int, ...]
+):
+    """Rows are independent, so the rung a 256-row tile computes at only
+    decides how many dead rows it carries: any rung set gives the slab of the
+    default four rungs, bit for bit."""
+    w1, w2, s1, s2 = _weights(cfg, seed=13)
+    x, tw, ids = _routing(tokens, cfg, routing, seed=14)
+    slabs = {}
+    for tall_rungs in (None, rungs):
+        mod.fused_moe_prefill_nvfp4_one_core(
+            jnp.asarray(x, BF16),
+            jnp.asarray(w1, FP4),
+            jnp.asarray(w2, FP4),
+            jnp.asarray(s1, F32),
+            jnp.asarray(s2, F32),
+            jnp.asarray(tw, F32),
+            jnp.asarray(ids, jnp.int32),
+            i_chunk=cfg["ic"],
+            tile_min=512,
+            w2_n_chunk=512,
+            tall_rungs=tall_rungs,
+        )
+        name = replay.calls[-1]["name"]
+        assert ("-rg" in name) == (tall_rungs is not None), name
+        slabs[tall_rungs] = replay.calls[-1]["slab"].reshape(-1, cfg["h"])
+    np.testing.assert_array_equal(
+        slabs[rungs].view(np.uint16), slabs[None].view(np.uint16)
+    )
+
+
+@pytest.mark.parametrize(
+    "rungs", [(), (96, 160), (64, 48, 256), (96, 100, 256), (0, 256), (256, 256)]
+)
+def test_tall_rungs_validation(replay: _Replay, rungs: tuple[int, ...]):
+    cfg = SHAPE_A
+    w1, w2, s1, s2 = _weights(cfg, seed=13)
+    x, tw, ids = _routing(512, cfg, "uniform", seed=14)
+    with pytest.raises(ValueError, match="rungs"):
+        mod.fused_moe_prefill_nvfp4_one_core(
+            jnp.asarray(x, BF16),
+            jnp.asarray(w1, FP4),
+            jnp.asarray(w2, FP4),
+            jnp.asarray(s1, F32),
+            jnp.asarray(s2, F32),
+            jnp.asarray(tw, F32),
+            jnp.asarray(ids, jnp.int32),
+            i_chunk=cfg["ic"],
+            tile_min=512,
+            w2_n_chunk=512,
+            tall_rungs=rungs,
+        )
+
+
 REF_CASES = [
     # (cfg, act_mode, tokens, routing, tile_min, w2_n_chunk)
     ("A", "w4a8", 128, "uniform", 4096, 512),
@@ -1491,9 +1549,12 @@ def test_tpu_lowering_glm52_tp1_one_core(
     hlo = tr.lower(lowering_platforms=("tpu",)).as_text()
     assert tr.out_info.shape == (tokens, 6144) and tr.out_info.dtype == BF16
     tile = 256 if tokens >= 4096 else 128
+    rungs = mod.ONE_CORE_NVFP4["tall_rungs"] if tile == 256 else None
     tag = (
         f"fused_moe_prefill_nvfp4-t_{tokens}-e_256-i_2048-is_0-m_{tile}"
-        f"-{act_mode}-nb{mod.ONE_CORE_NVFP4['nb']}-nc2048-ic512-skew"
+        f"-{act_mode}-nb{mod.ONE_CORE_NVFP4['nb']}-nc2048"
+        + ("" if rungs is None else "-rg" + "_".join(map(str, rungs)))
+        + "-ic512-skew"
     )
     assert tag in hlo
     # The expert kernel, then the local combine in one call over all the tokens:

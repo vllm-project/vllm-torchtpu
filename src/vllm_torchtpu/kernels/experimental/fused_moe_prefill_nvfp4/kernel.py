@@ -112,11 +112,15 @@ STAGE_A_NVFP4: dict[str, Any] = dict(
 # I-chunks (TP4's per-rank slice), shared expert outside the kernel, local combine.
 # Chunk steps are skewed (see ``build_expert_kernel_nvfp4``): the 4-slot ring then
 # prefetches two chunk steps ahead, measured as fast as three with a fifth slot.
+# 256-row tiles compute on three rungs, not four: in the served program the
+# kernel's code size costs time of its own, and the fourth rung's bodies cost
+# more than the dead rows they save.
 ONE_CORE_NVFP4: dict[str, Any] = dict(
     STAGE_A_NVFP4,
     act_mode="w4a8",
     i_chunk=512,
     skew=True,
+    tall_rungs=(96, 160, 256),
 )
 # Rows of zeros the one-core build writes at slab row ``routes`` (the smallest
 # tile); invalid routes point there, since NaN * 0 == NaN. They take the rows in
@@ -551,6 +555,7 @@ def build_expert_kernel_nvfp4(
     w2_n_chunk: int = _DEFAULT_W2_N_CHUNK,
     i_chunk: int | None = None,
     skew: bool = False,
+    rungs: tuple[int, ...] | None = None,
 ):
     """Build the per-rank NVFP4 routed + online-FP8 shared expert Pallas call.
 
@@ -565,6 +570,10 @@ def build_expert_kernel_nvfp4(
     projection. A step's MXU weight pushes then share their basic block with
     the other chunk's vector work (SiLU, requant, accumulate) instead of
     leaving it serialized after them. The arithmetic is unchanged.
+
+    ``rungs`` (exclusive with ``rung_rows``) are the row heights a tile is
+    computed at, rising in multiples of 32 rows to ``tile_rows``. Rows are
+    independent, so the rung only decides how many dead rows a tile computes.
     """
     if act_mode not in ("w4a16", "w4a8"):
         raise ValueError(f"Unsupported act_mode={act_mode!r}; expected w4a16 or w4a8")
@@ -592,16 +601,33 @@ def build_expert_kernel_nvfp4(
     n_act = _LOOKAHEAD + 1
     window = tile_rows + _LANES
     scale_window = tile_rows // _LANES + 1
-    n_rungs = _TILE_RUNGS if rung_rows is None else tile_rows // rung_rows
-    rungs = [tile_rows * (r + 1) // n_rungs for r in range(n_rungs)]
+    explicit_rungs = rungs
+    if rungs is None:
+        n_rungs = _TILE_RUNGS if rung_rows is None else tile_rows // rung_rows
+        rungs = tuple(tile_rows * (r + 1) // n_rungs for r in range(n_rungs))
+    elif rung_rows is not None:
+        raise ValueError("pass rung_rows or rungs, not both")
+    else:
+        rungs = tuple(rungs)
+        # 32 rows: one FP8 LHS vreg (8 sublanes x 4 packed rows) per MXU matmul.
+        if (
+            not rungs
+            or any(r <= 0 or r % 32 for r in rungs)
+            or list(rungs) != sorted(set(rungs))
+            or rungs[-1] != tile_rows
+        ):
+            raise ValueError(
+                f"rungs={rungs} must rise in multiples of 32 rows to "
+                f"tile_rows={tile_rows}"
+            )
     lane_blocks = h // _LANES
     lhs_from_words = (
         has_act_scale
         and lane_blocks % 4 == 0
-        and tile_rows % (4 * n_rungs * 8) == 0
+        and all(r % (4 * 8) == 0 for r in rungs)
         and math.gcd(lane_blocks, 32) <= 16
     )
-    out_by_pairs = lane_blocks % 2 == 0 and tile_rows % (8 * n_rungs) == 0
+    out_by_pairs = lane_blocks % 2 == 0 and all(r % 8 == 0 for r in rungs)
 
     qb1 = h // b13
     bk2 = i // b2
@@ -1437,6 +1463,7 @@ def build_expert_kernel_nvfp4(
     tag = (
         f"{act_mode}-nb{nb}-nc{n_chunk}"
         + ("" if rung_rows is None else f"-r{rung_rows}")
+        + ("" if explicit_rungs is None else "-rg" + "_".join(map(str, rungs)))
         + ("" if i_chunk is None else f"-ic{i_chunk}")
         + ("-skew" if skew else "")
     )
@@ -1516,6 +1543,7 @@ def fused_moe_prefill_nvfp4(
     tile_min: int = 4096,
     flat: bool = True,
     tall_rung_rows: int | None = None,
+    tall_rungs: tuple[int, ...] | None = None,
     w2_n_chunk: int = _DEFAULT_W2_N_CHUNK,
     x_q=None,
     x_scale=None,
@@ -1634,6 +1662,8 @@ def fused_moe_prefill_nvfp4(
 
     tile_rows = tile_rows_for(tokens, tile_min)
     rung_rows = tall_rung_rows if tile_rows > 128 else None
+    # An explicit tall_rung_rows overrides the build's tall_rungs.
+    rungs = tall_rungs if tile_rows > 128 and tall_rung_rows is None else None
     call, scale_rows, token_rows = build_expert_kernel_nvfp4(
         experts=experts,
         h=h,
@@ -1650,6 +1680,7 @@ def fused_moe_prefill_nvfp4(
         w2_n_chunk=w2_n_chunk,
         **({} if i_chunk is None else {"i_chunk": i_chunk}),
         skew=skew,
+        rungs=rungs,
     )
 
     x_clean = None
