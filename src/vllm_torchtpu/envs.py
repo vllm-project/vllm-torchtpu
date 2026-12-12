@@ -259,6 +259,7 @@ if TYPE_CHECKING:
     TPU_SC_TOPK_ONE_SUBCORE_CAPACITY: int = 0
     TPU_SC_TOPK_SPREAD_PICK: bool = False
     TPU_SC_TOPK_KEYS_FROM_SCORES: bool = True
+    TPU_SC_TOPK_DCP_COMPACT: bool = True
     TPU_DCP_INDEXER_SMALL_AG: bool = True
     TPU_DCP_INDEXER_A2A_SMALL_COLL: bool = False
     TPU_INDEXER_TOPK_SHARED_READ: bool = True
@@ -2378,6 +2379,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SC_TOPK_KEYS_FROM_SCORES": env_bool(
         "TPU_SC_TOPK_KEYS_FROM_SCORES", default=True
     ),
+    # sparsecore_topk_dcp with keys from the scoring kernel: a streamed row
+    # part whose window gets small is compacted once (the entries above the
+    # window's floor, with their columns, to an HBM side buffer) and the later
+    # levels and the emit read those instead of streaming the part again.
+    # Same columns in the same order.
+    "TPU_SC_TOPK_DCP_COMPACT": env_bool("TPU_SC_TOPK_DCP_COMPACT", default=True),
     # With TPU_SC_TOPK_DCP_MERGE_FLAT's flat path, buckets T <= 8
     # (streamindex_topk.SMALL_AG_MAX_TOKENS): the DCP
     # indexer's candidate all-gather (dcp x T * k int32 words) as one Pallas

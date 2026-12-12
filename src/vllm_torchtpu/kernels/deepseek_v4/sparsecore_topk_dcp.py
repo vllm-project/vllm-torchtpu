@@ -29,6 +29,12 @@ ranks before the bucket is picked:
 3. Each rank then emits only its own winners. Ties at the k-th score go to the
    lower ranks first, from the ranks' own counts in the final bucket.
 
+A streamed row part stops being streamed once its window is small: the first
+pass after this rank's count in the picked bucket drops to `CAND_CAP - k`
+writes the part's entries above the window's floor (the winners so far and the
+window, in column order, with their columns) to an HBM side buffer, and the
+later levels and the emit read those few instead of the whole part again.
+
 Each row has an owner rank, which alone receives the row's histograms, sums
 and picks, and sends each rank back the row's state: two short rounds per
 level, and a rank sends each histogram once rather than to every peer. Every
@@ -76,11 +82,32 @@ NUM_CORES = 2
 NUM_SUBCORES = 16
 ROWS_PER_PASS = NUM_CORES * NUM_SUBCORES
 NUM_LEVELS = 1 + len(REFINEMENT_LEVELS)
+# Entries a compacted row part keeps (keys, then their columns): at most k - 1
+# above the window plus the window, so a row part is compacted once its window
+# holds at most CAND_CAP - k entries. Both halves fit a stream segment. 12K
+# lets Gaussian-like 140K-350K word parts compact after the first level
+# (windows of ~3K-8K): 2 streaming passes instead of 4 (a 4K cap compacts a
+# level later).
+CAND_CAP = 12 * 1024
+CAND_WORDS = CAND_CAP + 16
+assert 2 * CAND_WORDS <= SEG_WORDS
 
 # Per-row selection state in SMEM, NF words per row: the row, its part's
-# length on this rank, and the selection.
-(F_ROW, F_LEN, F_PREFIX, F_SHIFT, F_QUOTA, F_DONE, F_KEEP, F_MINE, F_BEFORE) = range(9)
-NF = 9
+# length on this rank, the selection, and the part's compacted entry count
+# (-1 while it is streamed from the scores).
+(
+    F_ROW,
+    F_LEN,
+    F_PREFIX,
+    F_SHIFT,
+    F_QUOTA,
+    F_DONE,
+    F_KEEP,
+    F_MINE,
+    F_BEFORE,
+    F_CAND,
+) = range(10)
+NF = 10
 # The state an owner sends back, one STATE_WORDS vector per row and rank.
 STATE_FIELDS = (F_PREFIX, F_SHIFT, F_QUOTA, F_DONE, F_KEEP, F_MINE, F_BEFORE)
 STATE_WORDS = LANES
@@ -108,6 +135,7 @@ def _vector_body(
     bounds_hbm,  # i32[b + pad], the same on every rank, >= every rank's length
     after_hbm,  # i32[LANES], only orders this call after another
     out_hbm,  # i32[b * k]
+    cand_hbm=None,  # i32[b * 2 * CAND_WORDS], the compacted row parts
     *,
     rows_vmem,
     hist_vmem,
@@ -135,9 +163,11 @@ def _vector_body(
     spread_pick: bool,
     keys_in: bool,
     help_smem: Any = None,
+    cand_vmem: Any = None,
     **_,
 ):
     del after_hbm
+    compact = cand_hbm is not None
     core = lax.axis_index("core")
     sub = lax.axis_index("subcore")
     flat = core * NUM_SUBCORES + sub
@@ -263,20 +293,72 @@ def _vector_body(
     S_HALF, S_NEXT = MAX_ROWS * NF, MAX_ROWS * NF + 1
 
     def num_segments(j):
-        return jnp.right_shift(
+        """Row `j`'s stream segments: one for a compacted part with entries."""
+        segs = jnp.right_shift(
             get(j, F_LEN) + (SEG_WORDS - 1), SEG_WORDS.bit_length() - 1
         )
+        if not compact:
+            return segs
+        cand = get(j, F_CAND)
+        return jnp.where(cand >= 0, (cand > 0).astype(jnp.int32), segs)
 
-    def seg_copy(j, seg, half):
+    def seg_words(j, seg):
         words = _align16(jnp.minimum(get(j, F_LEN) - seg * SEG_WORDS, SEG_WORDS))
-        src = pl.multiple_of(get(j, F_ROW) * n + seg * SEG_WORDS, LANES)
-        return pltpu.make_async_copy(
-            scores_hbm.at[pl.ds(src, words)],
-            rows_vmem.at[pl.ds(pl.multiple_of(half * SEG_WORDS, LANES), words)],
-            seg_sems.at[half],
-        )
+        if compact:
+            # A compacted part's keys, then their columns.
+            cand = get(j, F_CAND)
+            words = jnp.where(cand >= 0, 2 * _align16(cand), words)
+        return words
 
-    def for_segments(j, carry, *, stride, streamed, nrows, keys, body, then, live):
+    def seg_dst(half, words):
+        return rows_vmem.at[pl.ds(pl.multiple_of(half * SEG_WORDS, LANES), words)]
+
+    def seg_start(j, seg, half):
+        words = seg_words(j, seg)
+
+        def stream():
+            src = pl.multiple_of(get(j, F_ROW) * n + seg * SEG_WORDS, LANES)
+            pltpu.make_async_copy(
+                scores_hbm.at[pl.ds(src, words)],
+                seg_dst(half, words),
+                seg_sems.at[half],
+            ).start()
+
+        if not compact:
+            stream()
+            return
+        pl.when(get(j, F_CAND) < 0)(stream)
+
+        @pl.when(get(j, F_CAND) >= 0)
+        def _():
+            src = pl.multiple_of(get(j, F_ROW) * (2 * CAND_WORDS), LANES)
+            pltpu.make_async_copy(
+                cand_hbm.at[pl.ds(src, words)],
+                seg_dst(half, words),
+                seg_sems.at[half],
+            ).start()
+
+    def seg_wait(j, seg, half):
+        words = seg_words(j, seg)
+        pltpu.make_async_copy(
+            scores_hbm.at[pl.ds(0, words)], seg_dst(half, words), seg_sems.at[half]
+        ).wait()
+
+    def for_segments(
+        j,
+        carry,
+        *,
+        stride,
+        streamed,
+        nrows,
+        keys,
+        body,
+        then,
+        live,
+        cand_body=None,
+        compact_body=None,
+        compact_now=None,
+    ):
         """Folds `body(part, length, col0, carry)` over row `j`'s segments.
 
         A pass whose rows fit tile memory fetches each once into its slot, and
@@ -289,8 +371,15 @@ def _vector_body(
         last segment is worked on, the first of row `j + 1` is fetched if
         `live(j + 1)`, or of row `then` after the last row (None: nothing
         follows; the next level may find it done, see `drain`).
+
+        A compacted part is one segment of its entries; `cand_body(part,
+        length, cols, carry)` folds it when given (`cols`: the entries'
+        columns), else `body`. Where `compact_now`, `compact_body` folds the
+        streamed segments instead of `body`.
         """
         length = get(j, F_LEN)
+        is_cand = (get(j, F_CAND) >= 0) if compact else jnp.bool_(False)
+        stream_len = jnp.where(is_cand, get(j, F_CAND), length)
 
         def resident(_, c):
             part = rows_vmem.at[pl.ds(pl.multiple_of(j * stride, LANES), ROW_WORDS)]
@@ -303,7 +392,7 @@ def _vector_body(
 
         @pl.when((segs > 0) & (state_smem[S_NEXT] != j))
         def _():
-            seg_copy(j, 0, base).start()
+            seg_start(j, 0, base)
 
         state_smem[S_NEXT] = jnp.int32(-1)
         within = j + 1 < nrows
@@ -313,25 +402,30 @@ def _vector_body(
             nxt = jnp.where(within, nxt, then)
             has_next = has_next | ~within
         has_next = has_next & (num_segments(nxt) > 0)
+        if compact_now is not None:
+            # A part compacted in this pass is read from its entries next.
+            has_next = has_next & ~(compact_now & (nxt == j))
 
-        def streamed_seg(seg, c):
+        def streamed_seg(seg, c, fold, cand=False):
             half = jnp.bitwise_and(base + seg, 1)
-            seg_copy(j, seg, half).wait()
+            seg_wait(j, seg, half)
 
             @pl.when(seg + 1 < segs)
             def _():
-                seg_copy(j, seg + 1, 1 - half).start()
+                seg_start(j, seg + 1, 1 - half)
 
             @pl.when((seg + 1 == segs) & has_next)
             def _():
-                seg_copy(nxt, 0, 1 - half).start()
+                seg_start(nxt, 0, 1 - half)
                 state_smem[S_NEXT] = nxt
 
-            part = rows_vmem.at[
-                pl.ds(pl.multiple_of(half * SEG_WORDS, LANES), SEG_WORDS)
-            ]
-            seg_len = jnp.minimum(length - seg * SEG_WORDS, SEG_WORDS)
+            at = pl.multiple_of(half * SEG_WORDS, LANES)
+            part = rows_vmem.at[pl.ds(at, SEG_WORDS)]
+            seg_len = jnp.minimum(stream_len - seg * SEG_WORDS, SEG_WORDS)
             mask_tail(part, seg_len)
+            if cand:
+                cols = rows_vmem.at[pl.ds(at + _align16(seg_len), CAND_WORDS)]
+                return fold(part, seg_len, cols, c)
             if keys and not keys_in:
 
                 def to_keys(i):
@@ -342,10 +436,22 @@ def _vector_body(
                 plsc.parallel_loop(
                     0, jnp.right_shift(seg_len + LANES - 1, 4), unroll=8
                 )(to_keys)
-            return body(part, seg_len, seg * SEG_WORDS, c)
+            return fold(part, seg_len, seg * SEG_WORDS, c)
+
+        def segments(n_segs, fold, cand=False):
+            return lambda c: lax.fori_loop(
+                0, n_segs, functools.partial(streamed_seg, fold=fold, cand=cand), c
+            )
 
         carry = lax.fori_loop(0, jnp.where(streamed, 0, 1), resident, carry)
-        carry = lax.fori_loop(0, segs, streamed_seg, carry)
+        if cand_body is not None:
+            carry = segments(jnp.where(is_cand, 0, segs), body)(carry)
+            carry = segments(jnp.where(is_cand, segs, 0), cand_body, cand=True)(carry)
+        elif compact_body is not None:
+            carry = segments(jnp.where(compact_now, 0, segs), body)(carry)
+            carry = segments(jnp.where(compact_now, segs, 0), compact_body)(carry)
+        else:
+            carry = segments(segs, body)(carry)
         state_smem[S_HALF] = jnp.bitwise_and(base + segs, 1)
         return carry
 
@@ -354,7 +460,7 @@ def _vector_body(
 
         @pl.when(state_smem[S_NEXT] == j)
         def _():
-            seg_copy(j, 0, state_smem[S_HALF]).wait()
+            seg_wait(j, 0, state_smem[S_HALF])
             state_smem[S_HALF] = 1 - state_smem[S_HALF]
             state_smem[S_NEXT] = jnp.int32(-1)
 
@@ -397,16 +503,65 @@ def _vector_body(
                 plsc.parallel_loop(0, chunks, unroll=SCAN_UNROLL)(body)
                 return c
 
+            def compact_segment(part, length, col0, woff):
+                """Every entry above the window's floor to cand_vmem: keys,
+                and their columns CAND_WORDS on. The level's histogram is
+                taken from those afterwards (`cand_hist`): a histogram loop
+                over the streamed part as well cost ~80 us per 256-row call of
+                140K-word parts."""
+
+                def body(i, woff):
+                    key = part[pl.ds(i * LANES, LANES)]
+                    above = key > lo_excl
+                    plsc.store_compressed(
+                        cand_vmem.at[pl.ds(woff, LANES)], key, mask=above
+                    )
+                    plsc.store_compressed(
+                        cand_vmem.at[pl.ds(CAND_WORDS + woff, LANES)],
+                        col0 + i * LANES + lane_iota,
+                        mask=above,
+                    )
+                    return woff + plsc.all_reduce_population_count(above)[0]
+
+                chunks = jnp.right_shift(length + (LANES - 1), 4)
+                return plsc.parallel_loop(0, chunks, unroll=SCAN_UNROLL, carry=woff)(
+                    body
+                )  # pytype: disable=bad-argument-type
+
+            def cand_hist(count):
+                """The level's histogram of the `count` entries compacted to
+                cand_vmem, all above the window's floor."""
+
+                def body(i):
+                    key = cand_vmem[pl.ds(i * LANES, LANES)]
+                    match = (key <= hi_incl) & (i * LANES + lane_iota < count)
+                    bucket = jnp.bitwise_and(jnp.right_shift(key, shift), mask)
+                    hist_add(hist, bucket, match)
+
+                chunks = jnp.right_shift(count + (LANES - 1), 4)
+                plsc.parallel_loop(0, chunks, unroll=SCAN_UNROLL)(body)
+
             live = get(j, F_DONE) == 0
 
         def row_live(i):
             return jnp.bool_(True) if level == 0 else get(i, F_DONE) == 0
 
+        # This rank's window entries after the last level, and every entry
+        # above it, fit CAND_CAP (see CAND_CAP): compact the part in this pass.
+        compact_now = None
+        if compact and level > 0:
+            compact_now = (
+                streamed
+                & (get(j, F_CAND) < 0)
+                & (get(j, F_MINE) <= CAND_CAP - k)
+                & (get(j, F_LEN) > 0)
+            )
+
         @pl.when(live)
         def _():
-            for_segments(
+            woff = for_segments(
                 j,
-                0,
+                jnp.asarray(0, jnp.int32),
                 stride=stride,
                 streamed=streamed,
                 nrows=nrows,
@@ -414,7 +569,30 @@ def _vector_body(
                 body=segment,
                 then=0,  # the next level, or the emit, starts at row 0
                 live=row_live,
+                compact_body=None if compact_now is None else compact_segment,
+                compact_now=compact_now,
             )
+            if compact_now is None:
+                return
+
+            @pl.when(compact_now)
+            def _():
+                cand_hist(woff)
+                # Keys, then their columns right after them.
+                words = _align16(woff)
+                dst = pl.multiple_of(get(j, F_ROW) * (2 * CAND_WORDS), LANES)
+
+                @pl.when(words > 0)
+                def _():
+                    copy_all(
+                        (
+                            cand_vmem.at[pl.ds(src, words)],
+                            cand_hbm.at[pl.ds(dst + at, words)],
+                        )
+                        for src, at in ((0, 0), (CAND_WORDS, words))
+                    )
+
+                put(j, F_CAND, woff)
 
         pl.when(~live)(functools.partial(drain, j))
         return carry
@@ -671,13 +849,17 @@ def _vector_body(
         gate = jnp.where(take_all_ties, lo_excl, hi_incl)
         whole_bucket = take_all_ties | (my_take <= 0)
 
-        def segment(part, length, col0, c: tuple[jax.Array, jax.Array]):
+        def segment(part, length, col0, c: tuple[jax.Array, jax.Array], cols=None):
+            """Emits the segment's winners: columns `col0` on, or a compacted
+            part's columns from `cols`."""
             chunks = jnp.right_shift(length + (LANES - 1), 4)
 
             def emit(i, woff, sel):
                 plsc.store_compressed(
                     rowbuf_vmem.at[pl.ds(woff, LANES)],
-                    col0 + i * LANES + lane_iota,
+                    col0 + i * LANES + lane_iota
+                    if cols is None
+                    else cols[pl.ds(i * LANES, LANES)],
                     mask=sel,
                 )
                 return woff + plsc.all_reduce_population_count(sel)[0]
@@ -715,6 +897,11 @@ def _vector_body(
             body=segment,
             then=None,
             live=lambda i: jnp.bool_(True),
+            cand_body=(
+                (lambda part, length, cols, c: segment(part, length, 0, c, cols))
+                if compact
+                else None
+            ),
         )
         row = get(j, F_ROW)
         pl.when(row < b)(functools.partial(write_row, row))
@@ -750,6 +937,7 @@ def _vector_body(
             length = jnp.minimum(vec_at(len_vmem, row), n)
             put(j, F_ROW, row)
             put(j, F_LEN, length)
+            put(j, F_CAND, jnp.int32(-1))
             words = _align16(length)
 
             @pl.when((words > 0) & ~streamed)
@@ -817,6 +1005,7 @@ def _scalar_body(
     bounds_hbm,
     after_hbm,
     out_hbm,
+    cand_hbm=None,
     *,
     hist_shared,
     state_shared,
@@ -836,7 +1025,7 @@ def _scalar_body(
     peer its part, wait for every peer's part to arrive, release the subcores.
     A pass runs NUM_LEVELS levels of two rounds.
     """
-    del scores_hbm, lengths_hbm, bounds_hbm, after_hbm, out_hbm
+    del scores_hbm, lengths_hbm, bounds_hbm, after_hbm, out_hbm, cand_hbm
     rank = lax.axis_index(axis_name)
     core = lax.axis_index("core")
 
@@ -927,6 +1116,7 @@ def sparsecore_topk_dcp(
     after: jax.Array | None = None,
     spread_pick: bool | None = None,
     keys_in: bool = False,
+    compact: bool | None = None,
 ) -> jax.Array:  # i32[b, k]
     """This rank's share of the exact top-k of rows split over `axis_name`.
 
@@ -947,6 +1137,11 @@ def sparsecore_topk_dcp(
     `keys_in`: `scores` holds `score_keys` of the f32 bits, which the kernel
     compares as read instead of converting each streamed row part again at
     every pass; `-inf` is then `KEY_NEG_INF`.
+
+    `compact` (default `TPU_SC_TOPK_DCP_COMPACT`; needs `keys_in`): streamed
+    row parts whose window gets small are compacted to an HBM side buffer
+    (see `CAND_CAP`) and no longer streamed. The same columns in the same
+    order.
     """
     b, n = scores.shape
     if n % LANES:
@@ -1014,6 +1209,17 @@ def sparsecore_topk_dcp(
     )
     if spread_pick is None:
         spread_pick = envs.TPU_SC_TOPK_SPREAD_PICK
+    if compact is None:
+        compact = envs.TPU_SC_TOPK_DCP_COMPACT
+    # Compacted parts hold keys, so the scores must be keys already.
+    compact = compact and keys_in and k <= CAND_CAP - LANES
+    out_type = jax.ShapeDtypeStruct((b * k,), jnp.int32)
+    if compact:
+        scratch_types["cand_vmem"] = vmem((2 * CAND_WORDS,), jnp.int32)
+        out_type = (
+            out_type,
+            jax.ShapeDtypeStruct((b * 2 * CAND_WORDS,), jnp.int32),
+        )
     if spread_pick:
         scratch_types["help_smem"] = pallas_core.CoreMemorySpace(
             pltpu.MemorySpace.SMEM, vmesh
@@ -1032,7 +1238,7 @@ def sparsecore_topk_dcp(
             functools.partial(_vector_body, **params),
             functools.partial(_scalar_body, **params),
         ],
-        out_type=jax.ShapeDtypeStruct((b * k,), jnp.int32),
+        out_type=out_type,
         mesh=[vmesh, smesh],
         scratch_types=scratch_types,
         # No collective_id: XLA compiles it to a barrier semaphore it also
@@ -1042,10 +1248,13 @@ def sparsecore_topk_dcp(
             needs_layout_passes=False,
         ),
         name=(
-            f"sc_topk_dcp{'_spread' if spread_pick else ''}_b{b}_n{n}_k{k}_d{dcp_size}"
+            f"sc_topk_dcp{'_spread' if spread_pick else ''}"
+            f"{'_compact' if compact else ''}_b{b}_n{n}_k{k}_d{dcp_size}"
         ),
         # pyrefly: ignore[bad-argument-count]
     )(words.reshape(-1), lengths, bounds, after)
+    if compact:
+        out = out[0]
     if scheduling_group_id is not None:
         out = xla_metadata.set_xla_metadata(
             out, _scheduling_group_id=scheduling_group_id
