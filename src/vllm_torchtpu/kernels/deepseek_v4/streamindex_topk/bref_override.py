@@ -222,7 +222,6 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
     """
 
     bkv_p: int = dataclasses.field(default=1, metadata=dict(static=True))
-    page_size: int = dataclasses.field(default=128, metadata=dict(static=True))
     pages_per_seq: int = dataclasses.field(default=1, metadata=dict(static=True))
     seq_batch_size: int = dataclasses.field(default=1, metadata=dict(static=True))
     chunk_idx: int = dataclasses.field(default=0, metadata=dict(static=True))
@@ -236,7 +235,6 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
         buffer_count: int,
         use_lookahead: bool,
         bkv_p: int,
-        page_size: int,
         pages_per_seq: int,
         seq_batch_size: int,
         grid_rank: int = 1,
@@ -253,7 +251,6 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
         )
         return cls(
             bkv_p=bkv_p,
-            page_size=page_size,
             pages_per_seq=pages_per_seq,
             seq_batch_size=seq_batch_size,
             chunk_idx=chunk_idx,
@@ -271,7 +268,6 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
         buffer_count: int,
         use_lookahead: bool,
         bkv_p: int,
-        page_size: int,
         pages_per_seq: int,
         seq_batch_size: int,
         grid_rank: int = 1,
@@ -285,7 +281,6 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
             buffer_count=buffer_count,
             use_lookahead=use_lookahead,
             bkv_p=bkv_p,
-            page_size=page_size,
             pages_per_seq=pages_per_seq,
             seq_batch_size=seq_batch_size,
             grid_rank=grid_rank,
