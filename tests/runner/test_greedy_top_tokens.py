@@ -929,13 +929,13 @@ def test_log_step_path_logs_each_path_once():
     ]
 
 
-def _resolved_owners(weight, tp_size, quantize, python_pad):
+def _resolved_owners(weight, tp_size, quantize, python_pad, bias=None):
     """One resolved head owner per TP shard, with vLLM's stock LogitsProcessor
     (each shard quantized to W8A8 FP8 first with `quantize`). With
     `python_pad`, every shard's Python padding count is overwritten after its
     tensor buffers are registered, so only the buffer knows the padding."""
     owners = []
-    for shard in _shards(weight, tp_size):
+    for shard in _shards(weight, tp_size, bias=bias):
         if quantize:
             greedy_top_tokens.quantize_lm_head(shard, "fp8")
         owner = _Owner(shard)
@@ -1041,11 +1041,17 @@ def test_every_rank_masks_its_padding_from_the_head_buffer(monkeypatch, path, qu
 
 
 def _vocab_parallel_topk_candidates_dim0(
-    weight, hidden_states, tp_size, monkeypatch, quantize=False, python_pad=None
+    weight,
+    hidden_states,
+    tp_size,
+    monkeypatch,
+    quantize=False,
+    python_pad=None,
+    bias=None,
 ):
     """Play back tensor_model_parallel_all_gather honoring dim=0 for
     tpu_get_topk_candidates across all TP shards."""
-    owners = _resolved_owners(weight, tp_size, quantize, python_pad)
+    owners = _resolved_owners(weight, tp_size, quantize, python_pad, bias)
 
     recorded = []
     seen_dims = []
@@ -1265,6 +1271,35 @@ def test_tpu_topk_candidates_contain_global_top20(
 
     assert torch.equal(cand_top20_ids, ref_top20_ids)
     assert torch.allclose(cand_top20_vals, ref_top20_vals, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("quantize", [False, True], ids=["bf16", "w8a8"])
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+def test_topk_candidates_forward_head_bias(monkeypatch, tp_size, quantize):
+    """The packed candidates are those of the logits with the head's bias
+    added, as top_tokens' token is: a biased head's global top-20 tokens and
+    logits come out of the candidates exactly. A W8A8 head with a bias takes
+    the full-precision path, since the quantized local top-32 adds no bias."""
+    gen = torch.Generator().manual_seed(40 + tp_size)
+    vocab = 301
+    weight = torch.randn(vocab, 16, generator=gen) * 0.1
+    hidden_states = torch.randn(5, 16, generator=gen)
+    # A bias far larger than the logits decides the top tokens.
+    bias = torch.randn(vocab, generator=gen) * 20.0
+
+    packed = _vocab_parallel_topk_candidates_dim0(
+        weight, hidden_states, tp_size, monkeypatch, quantize=quantize, bias=bias
+    )
+
+    num_cand = greedy_top_tokens.LOCAL_TOPK_CANDIDATES * tp_size
+    cand_logits = packed[:, :num_cand]
+    cand_ids = packed[:, num_cand:].to(torch.int64)
+    ref_vals, ref_ids = torch.topk(hidden_states @ weight.T + bias, k=20, dim=-1)
+    top_vals, top_pos = torch.topk(cand_logits, k=20, dim=-1)
+    assert torch.equal(torch.gather(cand_ids, 1, top_pos), ref_ids)
+    assert torch.allclose(top_vals, ref_vals, atol=1e-4, rtol=1e-4)
+    unbiased_ids = torch.topk(hidden_states @ weight.T, k=20, dim=-1).indices
+    assert not torch.equal(unbiased_ids, ref_ids)
 
 
 def test_topk_candidates_step_eligible():

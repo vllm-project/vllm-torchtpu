@@ -1112,11 +1112,15 @@ def topk_candidates(
     owner: torch.nn.Module, hidden_states: torch.Tensor
 ) -> torch.Tensor:
     """Packed ``[rows, 2 * C]`` ``float32`` vocabulary-parallel top-32
-    candidates per TP rank (``C = 32 * tp_size``)."""
+    candidates per TP rank (``C = 32 * tp_size``), of the logits with the
+    head's bias added, as ``top_tokens``."""
+    head = cast("VocabParallelEmbedding", owner.lm_head)
     # Module.__getattr__ is typed Tensor | Module; patch_logits_processor_heads
     # installs get_topk_candidates on LogitsProcessor.
     # pyrefly: ignore[missing-attribute]
-    return owner.logits_processor.get_topk_candidates(owner.lm_head, hidden_states)
+    return owner.logits_processor.get_topk_candidates(
+        head, hidden_states, getattr(head, "bias", None)
+    )
 
 
 def log_topk_candidates_step_path(
