@@ -33,9 +33,45 @@ def _pre_gates(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Gating / softmax / Sinkhorn on the tiny (T, hc_mult3) mix logits.
 
-    V4.1 keeps Sinkhorn in a compact device loop.
+    On TPU with hc_mult 4 the gates run in the seam kernel's gate pass (one
+    Pallas call in place of the ~90 small ops `_xla_gates`' unrolled Sinkhorn
+    lowers to); otherwise `_xla_gates`.
     Returns (pre_mix (T, M), post_mix (T, M), comb_mix (T, M, M)).
     """
+    gates = (
+        _kernel_gates
+        if hc_mult == 4 and mixes.shape[0] and jax.default_backend() == "tpu"
+        else functools.partial(_xla_gates, hc_mult=hc_mult)
+    )
+    return gates(
+        mixes,
+        sqrsum,
+        hidden_size,
+        hc_scale,
+        hc_base,
+        rms_eps=rms_eps,
+        hc_pre_eps=hc_pre_eps,
+        hc_sinkhorn_eps=hc_sinkhorn_eps,
+        hc_post_mult_value=hc_post_mult_value,
+        sinkhorn_repeat=sinkhorn_repeat,
+    )
+
+
+def _xla_gates(
+    mixes: jax.Array,
+    sqrsum: jax.Array,
+    hidden_size: int,
+    hc_scale: jax.Array,
+    hc_base: jax.Array,
+    *,
+    hc_mult: int,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """`_pre_gates` as XLA ops."""
     num_tokens = mixes.shape[0]
 
     mixes = mixes * jax.lax.rsqrt(sqrsum / (hc_mult * hidden_size) + rms_eps)
@@ -62,6 +98,44 @@ def _pre_gates(
             jnp.sum(comb_mix, axis=-2, keepdims=True) + hc_sinkhorn_eps
         )
     return pre_mix, post_mix, comb_mix
+
+
+def _kernel_gates(
+    mixes: jax.Array,
+    sqrsum: jax.Array,
+    hidden_size: int,
+    hc_scale: jax.Array,
+    hc_base: jax.Array,
+    *,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """`_pre_gates` through the Pallas gate kernel, which takes token columns
+    in whole 128-lane blocks: zero-padded columns are computed and dropped."""
+    from vllm_torchtpu.kernels.deepseek_v41.mhc.shifted_post_pre_rms import (
+        _pre_gates as gate_kernel,
+    )
+
+    tokens = mixes.shape[0]
+    width = -(-tokens // 128) * 128
+    pad = ((0, 0), (0, width - tokens))
+    gates = gate_kernel(
+        jnp.pad(mixes.T, pad),
+        jnp.pad(sqrsum.reshape(1, tokens), pad),
+        hc_scale,
+        hc_base,
+        hidden_size=hidden_size,
+        rms_eps=rms_eps,
+        hc_pre_eps=hc_pre_eps,
+        hc_sinkhorn_eps=hc_sinkhorn_eps,
+        hc_post_mult_value=hc_post_mult_value,
+        sinkhorn_repeat=sinkhorn_repeat,
+        tokens=tokens if width <= 1024 else None,
+    )
+    return gates[0][:tokens], gates[1][:tokens], gates[2][:tokens]
 
 
 _pre_op = None
