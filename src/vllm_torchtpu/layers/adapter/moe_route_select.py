@@ -16,7 +16,11 @@
 
 Stands in for `moe_routing.route` + the padding mask + `moe_redundant.to_physical`
 on the steps where those reduce to one sigmoid router with a choice bias and
-the replica moves walk, with the same output.
+the replica moves walk, with the same output. On steps that take the folded
+decode MoE it also makes that kernel's routing plan
+(TPU_MOE_ROUTE_SELECT_FOLD), and on steps of at most
+TPU_MOE_ROUTE_SELECT_ROUTER_MAX_TOKENS rows the router matmul, on the
+router's gate weight (`attach_gate`).
 """
 
 from __future__ import annotations
@@ -24,7 +28,6 @@ from __future__ import annotations
 from typing import Any
 
 import jax
-import jax.numpy as jnp
 import torch
 from torch_tpu._internal import pallas
 
@@ -42,6 +45,8 @@ from vllm_torchtpu.logger import init_logger
 
 # Read at import, outside the compiled forward (as the other MoE selectors).
 MAX_TOKENS: int = min(envs.TPU_MOE_ROUTE_SELECT_MAX_TOKENS, _kernel.MAX_TOKENS)
+ROUTER_MAX_TOKENS: int = min(envs.TPU_MOE_ROUTE_SELECT_ROUTER_MAX_TOKENS, MAX_TOKENS)
+FOLD: bool = bool(envs.TPU_MOE_ROUTE_SELECT_FOLD)
 _ARMED: bool = (
     MAX_TOKENS > 0
     and moe_routing._ROUTER_TOPK == "rowmax"
@@ -60,52 +65,86 @@ if _ARMED:
     # the line is the flag's proof in run logs (as moe_routing's).
     logger.warning(
         "TPU_MOE_ROUTE_SELECT_MAX_TOKENS=%d on: decode MoE routing to replica"
-        " slots in one kernel (moe_route_select)",
+        " slots in one kernel (moe_route_select); fold plan %s, router matmul"
+        " up to %d rows",
         MAX_TOKENS,
+        "on" if FOLD else "off",
+        ROUTER_MAX_TOKENS,
     )
 
 
 _ops: dict[tuple, Any] = {}
 
 
-def _get_op(topk: int, scale: float, ep: int, local: int, slots: int):
-    """The kernel as a torch op, its statics bound (one op per layer shape)."""
-    key = (topk, scale, ep, local, slots)
+def _get_op(
+    topk: int, scale: float, ep: int, local: int, slots: int, router: bool, groups: int
+):
+    """The kernel as a torch op, its statics bound (one op per layer shape and
+    stage set). Inputs: rows and gate (``router``) or logits, then bias,
+    padding, moves and experts_start. Every variant takes experts_start, also
+    without the fold plan (``groups`` 0) that reads it: each decode bucket's
+    trace then first reads the layer's buffers in the same order, which the
+    warmup's hand-over between bucket traces needs (fused_moe_gmm_shared)."""
+    key = (topk, scale, ep, local, slots, router, groups)
     op = _ops.get(key)
-    if op is None:
+    if op is not None:
+        return op
+    kw = dict(topk=topk, scale=scale, ep=ep, local=local, slots=slots, groups=groups)
+
+    def fold(start: jax.Array) -> dict:
+        return dict(experts_start=start) if groups else {}
+
+    if router:
 
         def body(
-            scores: jax.Array, bias: jax.Array, padding: jax.Array, moves: jax.Array
-        ) -> tuple[jax.Array, jax.Array]:
+            rows: jax.Array,
+            gate: jax.Array,
+            bias: jax.Array,
+            padding: jax.Array,
+            moves: jax.Array,
+            start: jax.Array,
+        ) -> tuple[jax.Array, ...]:
             return _kernel.route_select(
-                scores,
-                bias,
-                padding,
-                moves,
-                topk=topk,
-                scale=scale,
-                ep=ep,
-                local=local,
-                slots=slots,
-                weights_dtype=jnp.bfloat16,
+                rows, bias, padding, moves, gate=gate, **fold(start), **kw
             )
 
-        op = pallas.jax_op(f"pallas::moe_route_select_{len(_ops)}", body)
-        op.register_fake(
-            lambda scores, bias, padding, moves: (
-                torch.empty(
-                    (scores.shape[0], topk), dtype=torch.bfloat16, device=scores.device
-                ),
-                torch.empty(
-                    (scores.shape[0], topk), dtype=torch.int32, device=scores.device
-                ),
+    else:
+
+        def body(
+            logits: jax.Array,
+            bias: jax.Array,
+            padding: jax.Array,
+            moves: jax.Array,
+            start: jax.Array,
+        ) -> tuple[jax.Array, ...]:
+            return _kernel.route_select(
+                logits, bias, padding, moves, **fold(start), **kw
             )
+
+    op = pallas.jax_op(f"pallas::moe_route_select_{len(_ops)}", body)
+
+    def fake(first, *args):
+        t, dev = first.shape[0], first.device
+        out = (
+            torch.empty((t, topk), dtype=torch.bfloat16, device=dev),
+            torch.empty((t, topk), dtype=torch.int32, device=dev),
         )
-        _ops[key] = op
+        if not groups:
+            return out
+        tp = -(-t // 128) * 128
+        return out + (
+            torch.empty((groups,), dtype=torch.int32, device=dev),
+            torch.empty((topk, tp), dtype=torch.int32, device=dev),
+            torch.empty((t, topk), dtype=torch.bfloat16, device=dev),
+            torch.empty((1,), dtype=torch.int32, device=dev),
+        )
+
+    op.register_fake(fake)
+    _ops[key] = op
     return op
 
 
-def _op_key(layer: Any) -> tuple[int, float, int, int, int]:
+def _op_statics(layer: Any) -> tuple[int, float, int, int, int]:
     plan = layer._rx_plan
     return (
         layer.moe_config.experts_per_token,
@@ -116,15 +155,55 @@ def _op_key(layer: Any) -> tuple[int, float, int, int, int]:
     )
 
 
+def _fold_groups(layer: Any) -> int:
+    """This rank's slots when the fold plan can be made for the layer, else 0."""
+    if not FOLD or getattr(layer, "_experts_start", None) is None:
+        return 0
+    from vllm_torchtpu.layers.adapter.dense_fp4_dual import dual_operands
+
+    # The dual layout's op takes no plan (fused_moe_gmm). The runner arms it
+    # after load, so `route` asks again at run time.
+    if dual_operands(layer) is not None:
+        return 0
+    return int(layer.w13_weight.shape[0])
+
+
 def prepare(layer: Any) -> None:
-    """Build the layer's op at load (after `moe_redundant.install`), outside
+    """Build the layer's ops at load (after `moe_redundant.install`), outside
     tracing: Dynamo cannot trace the registration inside the forward."""
-    if (
+    if not (
         _ARMED
         and getattr(layer, "_rx_plan", None) is not None
         and layer.w13_weight.device.type == "tpu"
     ):
-        _get_op(*_op_key(layer))
+        return
+    groups = _fold_groups(layer)
+    for router in (False, True) if ROUTER_MAX_TOKENS else (False,):
+        _get_op(*_op_statics(layer), router, 0)
+        if groups:
+            _get_op(*_op_statics(layer), router, groups)
+
+
+def makes_plan(layer: Any) -> bool:
+    """Whether the layer's routing kernel can hand the fused MoE op a fold
+    plan (its op then needs the plan variant, prebuilt at load)."""
+    return (
+        (_op_statics(layer) + (False, _fold_groups(layer))) in _ops
+        if (
+            _ARMED
+            and getattr(layer, "_rx_plan", None) is not None
+            and _fold_groups(layer)
+        )
+        else False
+    )
+
+
+def attach_gate(layer: Any, weight: torch.Tensor) -> None:
+    """Hand the routed layer its router's gate weight ``[E, H]`` (bf16), so the
+    kernel can compute the router matmul itself. Kept out of the module tree
+    (``__dict__``): the weight stays the router's parameter."""
+    if ROUTER_MAX_TOKENS and weight.dtype == torch.bfloat16:
+        layer.__dict__["_route_gate"] = weight
 
 
 def _single_replica_group() -> bool:
@@ -167,25 +246,60 @@ def applies(layer: Any, x: torch.Tensor, router_logits: torch.Tensor | None) -> 
             and layer.topk_group < layer.num_expert_group
         )
         and getattr(layer, "_rx_plan", None) is not None
+        and getattr(layer, "_experts_start", None) is not None
+        and (_op_statics(layer) + (False, 0)) in _ops
         and (not moe_permute.ENABLED or getattr(layer, "_perm_router", False))
         and not moe_tp_dense.active(layer)
         and _single_replica_group()
     )
 
 
-def route(layer: Any, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """``(weights [T, K], physical slot ids [T, K])``: what `moe_routing.route`,
-    `token_padding.zero_routing_weights_for_padding` and
-    `moe_redundant.to_physical` return for this step (`applies` holds)."""
+def _router_applies(layer: Any, x: torch.Tensor, router_logits: torch.Tensor) -> bool:
+    """The kernel computes the router matmul from ``x``: the gate is attached
+    and ``x`` is the router's input rows."""
+    gate = layer.__dict__.get("_route_gate")
+    return (
+        gate is not None
+        and router_logits.shape[0] <= ROUTER_MAX_TOKENS
+        and x.dim() == 2
+        and x.shape[0] == router_logits.shape[0]
+        and tuple(gate.shape) == (router_logits.shape[1], x.shape[1])
+        and x.shape[1] % 128 == 0
+    )
+
+
+def route(
+    layer: Any, x: torch.Tensor, router_logits: torch.Tensor, want_plan: bool = True
+) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...] | None]:
+    """``(weights [T, K], physical slot ids [T, K], fold plan or None)``: what
+    `moe_routing.route`, `token_padding.zero_routing_weights_for_padding` and
+    `moe_redundant.to_physical` return for this step (`applies` holds), and,
+    when the step may take the route-plan fold and ``want_plan``, the plan
+    `moe_route_plan.fold_plan` would make of them (fused_moe_func's
+    ``fold_plan``)."""
+    from vllm_torchtpu.layers.core.fused_moe_gmm import route_plan_fold_tokens
+
     num_tokens = router_logits.shape[0]
     padding = token_padding.local_padding_mask(num_tokens)
     if padding is None:
         padding = torch.zeros(
             num_tokens, dtype=torch.int32, device=router_logits.device
         )
-    return _ops[_op_key(layer)](
-        router_logits.float().sigmoid(),
+    statics = _op_statics(layer)
+    groups = _fold_groups(layer) if want_plan else 0
+    if groups and not route_plan_fold_tokens(num_tokens, statics[0], groups):
+        groups = 0
+    router = _router_applies(layer, x, router_logits)
+    # Gate first, as the router matmul reads it before the routing reads the
+    # bias and moves (graph input order, fused_moe_gmm_shared).
+    head = (x, layer.__dict__["_route_gate"]) if router else (router_logits.float(),)
+    out = _ops[statics + (router, groups)](
+        *head,
         layer.e_score_correction_bias.float(),
         padding.to(torch.int32),
         layer._rx_moves,
+        layer._experts_start,
     )
+    if not groups:
+        return out[0], out[1], None
+    return out[0], out[1], tuple(out[2:])

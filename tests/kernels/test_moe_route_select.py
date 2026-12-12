@@ -31,10 +31,16 @@ SLOTS = LOCAL + REDUNDANT
 KW = dict(topk=TOPK, scale=SCALE, ep=EP, local=LOCAL, slots=SLOTS)
 
 
-def _chain(scores, bias, padding, moves):
+def _chain(logits, bias, padding, moves):
+    scores = jax.nn.sigmoid(logits)
     w, ids = select_values(scores + bias[None, :], scores, TOPK, interpret=True)
-    w = w / jnp.maximum(jnp.sum(w, axis=-1, keepdims=True), 1e-20)
-    w = (w * SCALE).astype(jnp.bfloat16)
+    # IEEE f32 in numpy, with the row sum in the order XLA's 4-wide reduce
+    # adds on tpu7x (the device checks): XLA on CPU adds left to right and
+    # may rewrite the divide, 1 ulp apart on some rows.
+    w = np.asarray(w, np.float32)
+    total = (w[:, 0:1] + w[:, 2:3]) + (w[:, 1:2] + w[:, 3:4])
+    w = w / np.maximum(total, np.float32(1e-20)) * np.float32(SCALE)
+    w = jnp.asarray(w).astype(jnp.bfloat16)
     w = jnp.where(padding[:, None] != 0, jnp.zeros_like(w), w)
     ids = jnp.where(w != 0, ids, -1)
     phys = mra.replica_moves(
@@ -65,14 +71,14 @@ def _inputs(t, seed, *, hot=0.0, pad_rows=0, ties=False):
     rng = np.random.default_rng(seed)
     logits = rng.normal(0, 1, (t, EP * LOCAL)).astype(np.float32)
     logits[:, rng.choice(EP * LOCAL, 8, replace=False)] += hot
-    scores = jax.nn.sigmoid(jnp.asarray(logits))
+    logits = jnp.asarray(logits)
     if ties:  # equal biased scores: the lowest id must win
-        scores = jnp.round(scores * 8) / 8
+        logits = jnp.round(logits * 2) / 2
     bias = jnp.asarray(rng.normal(0, 0.05, EP * LOCAL).astype(np.float32))
     if ties:
         bias = jnp.zeros_like(bias)
     padding = (jnp.arange(t) >= t - pad_rows).astype(jnp.int32)
-    return scores, bias, padding, _moves(rng)
+    return logits, bias, padding, _moves(rng)
 
 
 def _assert_same(w0, p0, w1, p1):
@@ -106,3 +112,88 @@ def test_supported():
     assert not mrs.supported(1024, 128, 4)
     assert not mrs.supported(12, 128, 4)
     assert not mrs.supported(192, 256, 4)
+
+
+def _fold(w, phys, start):
+    from vllm_torchtpu.kernels.megablox import moe_route_plan as mrp
+
+    return mrp.fold_plan(
+        phys, w, start, num_experts=SLOTS, skip_padded=True, interpret=True
+    )
+
+
+@pytest.mark.parametrize("t", [16, 48, 128, 192, 320, 512])
+@pytest.mark.parametrize("rank", [0, 3, 7])
+def test_fold_plan_matches_chain(t, rank):
+    args = _inputs(t, 100 * t + rank, hot=3.0, pad_rows=min(5, t // 4))
+    start = jnp.int32(rank * SLOTS)
+    w0, p0 = _chain(*args)
+    want = _fold(w0, p0, start)
+    got = mrs.route_select(
+        *args, experts_start=start, groups=SLOTS, interpret=True, **KW
+    )
+    _assert_same(w0, p0, got[0], got[1])
+    for name, a, b in zip(("sizes", "revert_t", "weights", "valid"), want, got[2:]):
+        assert a.shape == b.shape, name
+        np.testing.assert_array_equal(
+            np.asarray(a).view(np.uint16) if a.dtype == jnp.bfloat16 else np.asarray(a),
+            np.asarray(b).view(np.uint16) if b.dtype == jnp.bfloat16 else np.asarray(b),
+            err_msg=name,
+        )
+
+
+def test_fold_plan_with_replica_hits():
+    """A rank whose replica slots take moved experts: the plan's sizes and
+    rows follow the walk, not the native placement."""
+    args = _inputs(192, 11, hot=4.0, pad_rows=3)
+    w0, p0 = _chain(*args)
+    p0 = np.asarray(p0)
+    ranks = sorted({int(x) // SLOTS for x in p0[(p0 >= 0) & (p0 % SLOTS >= LOCAL)]})
+    assert ranks, "no route took a replica copy"
+    start = jnp.int32(ranks[0] * SLOTS)
+    want = _fold(w0, jnp.asarray(p0), start)
+    got = mrs.route_select(
+        *args, experts_start=start, groups=SLOTS, interpret=True, **KW
+    )
+    assert int(np.asarray(want[0])[LOCAL:].sum()) > 0
+    for a, b in zip(want, got[2:]):
+        np.testing.assert_array_equal(
+            np.asarray(a, np.float32), np.asarray(b, np.float32)
+        )
+
+
+def _router_inputs(t, seed, hidden=1024):
+    rng = np.random.default_rng(seed)
+    rows = jnp.asarray(rng.normal(0, 1, (t, hidden)), jnp.bfloat16)
+    gate = jnp.asarray(rng.normal(0, 0.05, (EP * LOCAL, hidden)), jnp.bfloat16)
+    return rows, gate
+
+
+@pytest.mark.parametrize("t", [16, 128, 448])
+def test_router_in_kernel(t):
+    """The gate stage: the chain fed with the same bf16 product the kernel
+    takes (its equality with XLA's widened dot is a device property)."""
+    rows, gate = _router_inputs(t, t)
+    _, bias, padding, moves = _inputs(t, t + 1, pad_rows=min(5, t // 4))
+    logits = jax.lax.dot_general(
+        rows, gate, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+    )
+    start = jnp.int32(2 * SLOTS)
+    w0, p0 = _chain(logits, bias, padding, moves)
+    want = _fold(w0, p0, start)
+    got = mrs.route_select(
+        rows,
+        bias,
+        padding,
+        moves,
+        gate=gate,
+        experts_start=start,
+        groups=SLOTS,
+        interpret=True,
+        **KW,
+    )
+    _assert_same(w0, p0, got[0], got[1])
+    for a, b in zip(want, got[2:]):
+        np.testing.assert_array_equal(
+            np.asarray(a, np.float32), np.asarray(b, np.float32)
+        )

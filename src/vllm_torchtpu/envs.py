@@ -177,6 +177,8 @@ if TYPE_CHECKING:
     TPU_MOE_REPLICA_ASSIGN_FAST: bool = False
     TPU_MOE_REPLICA_ASSIGN_MOVES: bool = False
     TPU_MOE_ROUTE_SELECT_MAX_TOKENS: int = 512
+    TPU_MOE_ROUTE_SELECT_ROUTER_MAX_TOKENS: int = 512
+    TPU_MOE_ROUTE_SELECT_FOLD: bool = True
     TPU_MOE_NVFP4_SKIP_PADDED: bool = False
     TPU_MINIMAX_M3_INDEXER_DECODE_OPT: str = ""
     TPU_MINIMAX_M3_INDEXER_PREFILL_OPT: str = ""
@@ -1767,6 +1769,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_ROUTE_SELECT_MAX_TOKENS": env_nonnegative_int(
         "TPU_MOE_ROUTE_SELECT_MAX_TOKENS", 512
     ),
+    # Steps of at most this many tokens take the router matmul into that
+    # kernel too (the same dot as XLA's, on the bf16 gate MiniMaxM3MoE
+    # attaches). 0 = off: XLA's router matmul feeds the kernel its logits.
+    "TPU_MOE_ROUTE_SELECT_ROUTER_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MOE_ROUTE_SELECT_ROUTER_MAX_TOKENS", 512
+    ),
+    # That kernel also makes the folded decode MoE's routing plan
+    # (moe_route_plan.fold_plan, same output) on the steps that fold.
+    "TPU_MOE_ROUTE_SELECT_FOLD": env_bool("TPU_MOE_ROUTE_SELECT_FOLD", True),
     # Which experts get the redundant slots: a JSON file path, inline JSON
     # ('{"L3": [17, ...]}', hottest first), or "builtin:<name>". Empty = the
     # built-in round-robin fill. Placement reaches the compiled graph as

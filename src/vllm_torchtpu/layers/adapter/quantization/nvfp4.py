@@ -564,6 +564,14 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 use_ep=layer.moe_config.moe_parallel_config.use_ep,
                 native_experts=moe_redundant.native_experts(layer),
             )
+            if moe_route_select.makes_plan(layer):
+                prebuild_fused_moe_kernel(
+                    topk=layer.moe_config.experts_per_token,
+                    activation=activation_str,
+                    use_ep=layer.moe_config.moe_parallel_config.use_ep,
+                    native_experts=moe_redundant.native_experts(layer),
+                    with_plan=True,
+                )
             if envs.TPU_MINIMAX_M3_SHARED_IN_COMBINE:
                 prebuild_fused_moe_shared_kernel(
                     topk=layer.moe_config.experts_per_token,
@@ -626,8 +634,9 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 score_bias_operand(layer),
             )
 
-        topk_weights, topk_ids, logical_ids = self._gmm_route_ids(
-            layer, x, router_logits
+        pipelined = enable_pipelined_collective_and_compute()
+        topk_weights, topk_ids, logical_ids, fold_plan = self._gmm_route_ids(
+            layer, x, router_logits, want_plan=not pipelined
         )
         kwargs = {
             "hidden_states": x,
@@ -643,7 +652,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             "topk": layer.moe_config.experts_per_token,
             "activation": activation_str,
         }
-        if enable_pipelined_collective_and_compute():
+        if pipelined:
             return pipelined_fused_moe_gmm(**kwargs)
         if moe_tp_dense.active(layer):
             return moe_tp_dense.fused_moe(layer, kwargs, logical_ids)
@@ -654,7 +663,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         # TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: the TP-sliced copy, when armed.
         tp_experts = dual_operands(layer)
         if tp_experts is None:
-            return fused_moe_gmm(**kwargs, native_experts=native)
+            return fused_moe_gmm(**kwargs, native_experts=native, fold_plan=fold_plan)
         return fused_moe_gmm(**kwargs, native_experts=native, tp_experts=tp_experts)
 
     def _gmm_route(
@@ -664,7 +673,9 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         router_logits: torch.Tensor | None,
         picks: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        topk_weights, topk_ids, _ = self._gmm_route_ids(layer, x, router_logits, picks)
+        topk_weights, topk_ids, _, _ = self._gmm_route_ids(
+            layer, x, router_logits, picks
+        )
         return topk_weights, topk_ids
 
     def _gmm_route_ids(
@@ -673,10 +684,15 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         x: torch.Tensor,
         router_logits: torch.Tensor | None,
         picks: tuple[torch.Tensor, torch.Tensor] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        """(weights, physical slot ids, logical expert ids); the logical ids
-        feed the TP-dense decode experts (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS),
-        None when the fused routing kernel ran (moe_route_select).
+        want_plan: bool = False,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor | None, tuple[torch.Tensor, ...] | None
+    ]:
+        """(weights, physical slot ids, logical expert ids, fold plan); the
+        logical ids feed the TP-dense decode experts
+        (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS), None when the fused routing kernel
+        ran (moe_route_select), which also makes the fold plan of the ids for
+        fused_moe_gmm (``want_plan``) on the steps that may fold, else None.
         ``picks``: `moe_routing.route`'s (weights, ids), made by the caller
         in place of routing ``router_logits`` here."""
         # Quantization-independent routing decision (simulation override ->
@@ -693,8 +709,10 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         if picks is None and moe_route_select.applies(layer, x, router_logits):
             # Routing, padding mask and replica moves in one kernel; the
             # logical ids feed only the TP-dense experts, which it excludes.
-            topk_weights, topk_ids = moe_route_select.route(layer, router_logits)
-            return topk_weights, topk_ids, None
+            topk_weights, topk_ids, plan = moe_route_select.route(
+                layer, x, router_logits, want_plan
+            )
+            return topk_weights, topk_ids, None, plan
         if picks is None:
             topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
         else:
@@ -715,7 +733,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         if moe_permute.ENABLED:
             # Logical -> permuted physical ids; experts_start stays rank * L.
             topk_ids = moe_permute.to_physical(layer, topk_ids)
-        return topk_weights, topk_ids, logical_ids
+        return topk_weights, topk_ids, logical_ids, None
 
     def shared_in_combine_supported(self) -> bool:
         """Whether apply_monolithic takes the plain GMM path (the one

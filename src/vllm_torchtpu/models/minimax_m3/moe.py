@@ -29,7 +29,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.megablox import tc_combine
-from vllm_torchtpu.layers.adapter import moe_permute, moe_routing
+from vllm_torchtpu.layers.adapter import moe_permute, moe_route_select, moe_routing
 from vllm_torchtpu.models.minimax_m3.quant import MiniMaxM3Mxfp8LinearMethod
 
 # The checkpoint config may omit swiglu_beta; SwiGLU-OAI's up-bias is 1.
@@ -240,6 +240,9 @@ class MiniMaxM3MoE(nn.Module):
         if loader is not None:
             bf16.weight_loader = loader
         self.gate.weight = bf16
+        # The decode routing kernel can then compute the router matmul from
+        # this weight itself (TPU_MOE_ROUTE_SELECT_ROUTER_MAX_TOKENS).
+        moe_route_select.attach_gate(self.experts.routed_experts, bf16)
 
     def forward(
         self, hidden_states: Rows | list[Rows], route: GatherRoute | None = None

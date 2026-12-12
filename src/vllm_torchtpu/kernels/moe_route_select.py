@@ -15,16 +15,26 @@
 
 The sigmoid router with a choice bias (MiniMax M3) and redundant expert copies
 (``layers/adapter/moe_redundant.py``, ``replica_moves``) otherwise run as a
-chain of small dependent ops per MoE layer: the biased top-k kernel, the
-renormalization, the padding mask, the skip-padded id mask, the expert hit
-and per-rank load reductions, and the replica moves kernel. Each costs a near
-fixed launch at decode sizes. This kernel does the same arithmetic in one
-call, on the scores transposed once in VMEM (experts on sublanes, tokens on
-lanes), so each top-k pass reduces across vregs instead of across lanes.
+chain of small dependent ops per MoE layer: the router matmul (its weight
+staged into VMEM by XLA), the biased top-k kernel, the renormalization, the
+padding mask, the skip-padded id mask, the expert hit and per-rank load
+reductions, the replica moves kernel and the folded MoE's routing plan
+(``moe_route_plan.fold_plan``). Each costs a near fixed launch at decode
+sizes. This kernel does the same arithmetic in one call, on the scores
+transposed once in VMEM (experts on sublanes, tokens on lanes), so each top-k
+pass reduces across vregs instead of across lanes.
 
-The result is the chain's, bit for bit on tpu7x: the same selection rule
-(ties to the lowest id), the same move walk, and the renormalization in the
-order XLA's row sum adds the four picks there (measured, see `_kernel`).
+Optional stages, each the chain's result bit for bit on tpu7x:
+
+- ``gate``: the router matmul too, from the bf16 rows and the bf16 gate
+  weight, as one dot: the same single-pass bf16 MXU product with f32
+  accumulation as XLA's default-precision dot of the widened operands (a dot
+  split along the hidden dim would add its partial sums in another order);
+- ``experts_start``: the fold plan of this rank's slots too.
+
+The selection rule (ties to the lowest id), the move walk and the plan are
+the chain's; the renormalization adds the four picks in the order XLA's row
+sum adds them on tpu7x (measured, see `_kernel`).
 """
 
 from __future__ import annotations
@@ -55,6 +65,14 @@ def supported(num_tokens: int, num_experts: int, topk: int) -> bool:
     )
 
 
+def _pad_lanes(v: jax.Array, tp: int, fill) -> jax.Array:
+    """``[R, T]`` padded to ``[R, tp]`` columns with ``fill``."""
+    t = v.shape[1]
+    if tp == t:
+        return v
+    return jnp.concatenate([v, jnp.full((v.shape[0], tp - t), fill, v.dtype)], axis=1)
+
+
 def _to_lanes(rows: jax.Array, tp: int) -> jax.Array:
     """``[T, 128]`` rows as ``[128, tp]`` (tokens on lanes, zero padded)."""
     t = rows.shape[0]
@@ -69,29 +87,40 @@ def _to_rows(cols: jax.Array, t: int) -> jax.Array:
     return cols.T[:t, :8]
 
 
-def _kernel(
-    s_ref,
-    b_ref,
-    pad_ref,
-    mv_ref,
-    w_ref,
-    ids_ref,
-    vec_ref,
-    sm_ref,
-    ld_ref,
-    sem,
-    *,
-    topk,
-    scale,
-    ep,
-    local,
-    slots,
-    k,
-):
-    t, n = s_ref.shape
+def _row_counts(onehot: jax.Array, tp: int) -> jax.Array:
+    """``[8, R]`` (each row the same): the number of set columns of each row
+    of the 0/1 ``onehot`` ``[R, tp]``, as an exact small-integer matmul."""
+    return lax.dot_general(
+        jnp.ones((8, tp), jnp.bfloat16),
+        onehot.astype(jnp.bfloat16),
+        (((1,), (1,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+
+
+def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups):
+    it = iter(refs)
+    a_ref = next(it)  # router: bf16 rows [T, H]; else f32 router logits [T, E]
+    g_ref = next(it) if router else None
+    b_ref, pad_ref, mv_ref = next(it), next(it), next(it)
+    st_ref = next(it) if groups else None
+    w_ref, ids_ref = next(it), next(it)
+    if groups:
+        sz_ref, rev_ref, fw_ref, nv_ref = next(it), next(it), next(it), next(it)
+    ld_ref = next(it)
+
+    t = a_ref.shape[0]
+    n = b_ref.shape[1]
     tp = pl.cdiv(t, _LANES) * _LANES
     f32 = jnp.float32
-    s = _to_lanes(s_ref[...], tp)  # [n, tp] unbiased scores
+    if router:
+        logits = lax.dot_general(
+            a_ref[...], g_ref[...], (((1,), (1,)), ((), ())), preferred_element_type=f32
+        )
+    else:
+        logits = a_ref[...]
+    # Same sigmoid as XLA's logistic on tpu7x (device checks).
+    s = _to_lanes(jax.nn.sigmoid(logits), tp)  # [n, tp] unbiased scores
     bias = jnp.broadcast_to(b_ref[...], (n, n)).T[:, :1]  # [n, 1]
     x = s + bias
     x = jnp.where(x > NEG, x, NEG)
@@ -112,10 +141,7 @@ def _kernel(
     # of rows by 1 ulp.
     total = (ws[0] + ws[2]) + (ws[1] + ws[3])
     total = jnp.maximum(total, 1e-20)
-    pad = pad_ref[...]
-    if tp != t:
-        pad = jnp.concatenate([pad, jnp.ones((1, tp - t), pad.dtype)], axis=1)
-    padded = pad != 0
+    padded = _pad_lanes(pad_ref[...], tp, 1) != 0
     row8 = lax.broadcasted_iota(jnp.int32, (8, tp), 0)
     w8 = jnp.zeros((8, tp), f32)
     ids8 = jnp.full((8, tp), -1, jnp.int32)
@@ -128,34 +154,27 @@ def _kernel(
         ids8 = jnp.where(row8 == j, jnp.where(live, idxs[j], -1), ids8)
         touched = touched | (picks[j] & live)
     # Experts hit (lane e) and each rank's load (lane r), as small exact
-    # integer matmuls, then to SMEM for the move walk on the scalar core.
-    hit_n = lax.dot_general(
-        jnp.ones((8, tp), jnp.bfloat16),
-        touched.astype(jnp.bfloat16),
-        (((1,), (1,)), ((), ())),
-        preferred_element_type=f32,
-    )
-    hit01 = (hit_n > 0).astype(f32)
+    # integer matmuls; the move walk on the scalar core takes the loads and
+    # each move's hit flag as scalars, reduced out of those rows (all
+    # independent, cheaper than staging the rows in SMEM by DMA).
+    hit8 = (_row_counts(touched, tp) > 0).astype(f32)  # [8, E], rows alike
     home = (
         lax.broadcasted_iota(jnp.int32, (n, _LANES), 0) // local
         == lax.broadcasted_iota(jnp.int32, (n, _LANES), 1)
     ).astype(jnp.bfloat16)
-    load = jnp.dot(hit01.astype(jnp.bfloat16), home, preferred_element_type=f32)
-    r8 = lax.broadcasted_iota(jnp.int32, (8, _LANES), 0)
-    vec_ref[...] = jnp.where(r8 == 0, hit01, load).astype(jnp.int32)
-    # Nothing left to overlap: the walk needs the counts in SMEM first.
-    cp = pltpu.make_async_copy(vec_ref, sm_ref, sem)
-    cp.start()
-    cp.wait()
+    load = jnp.dot(hit8.astype(jnp.bfloat16), home, preferred_element_type=f32)[:1]
+    hit01 = hit8[:1]
+    lane = lax.broadcasted_iota(jnp.int32, (1, _LANES), 1)
     for r in range(ep):
-        ld_ref[r] = sm_ref[1, r]
+        ld_ref[r] = jnp.sum(jnp.where(lane == r, load, 0.0)).astype(jnp.int32)
+    hits = [jnp.max(jnp.where(lane == mv_ref[2 * i], hit01, 0.0)) > 0 for i in range(k)]
     phys = jnp.where(ids8 >= 0, ids8 // local * slots + ids8 % local, -1)
     for i in range(k):
         e = mv_ref[2 * i]
         p = mv_ref[2 * i + 1]
         h = e // local
         r = p // slots
-        mv = jnp.logical_and(sm_ref[0, e] > 0, ld_ref[h] > ld_ref[r] + 1)
+        mv = jnp.logical_and(hits[i], ld_ref[h] > ld_ref[r] + 1)
         d = jnp.where(mv, 1, 0)
         ld_ref[h] = ld_ref[h] - d
         ld_ref[r] = ld_ref[r] + d
@@ -163,6 +182,79 @@ def _kernel(
         phys = jnp.where(jnp.logical_and(ids8 == moved, ids8 >= 0), p, phys)
     w_ref[...] = _to_rows(w8, t)[:, :topk].astype(w_ref.dtype)
     ids_ref[...] = _to_rows(phys, t)[:, :topk]
+    if groups:
+        _fold_plan(
+            phys,
+            w8,
+            st_ref[0],
+            sz_ref,
+            rev_ref,
+            fw_ref,
+            nv_ref,
+            t=t,
+            tp=tp,
+            topk=topk,
+            groups=groups,
+        )
+
+
+def _fold_plan(
+    phys, w8, start, sz_ref, rev_ref, fw_ref, nv_ref, *, t, tp, topk, groups
+):
+    """`moe_route_plan.fold_plan` of the routes ``phys`` / ``w8`` ``[8, tp]``
+    (route j in row j, tokens on lanes; padded routes -1 / 0): the stable
+    sort of the routes by local slot, invalid routes in bucket ``groups``
+    last. Every term is a count of 0/1 indicators (exact in f32); slots on
+    sublanes."""
+    f32 = jnp.float32
+    ns = pl.cdiv(groups + 1, 8) * 8  # slots + the invalid bucket, on sublanes
+    lane_t = lax.broadcasted_iota(jnp.int32, (1, tp), 1)
+    sub = lax.broadcasted_iota(jnp.int32, (ns, tp), 0)
+    row8 = lax.broadcasted_iota(jnp.int32, (8, tp), 0)
+    fw8 = jnp.zeros((8, tp), f32)
+    onehot, before = [], []
+    row = jnp.zeros((ns, tp), f32)
+    for j in range(topk):
+        loc = phys[j : j + 1, :] - start
+        # As fold_plan with skip_padded: a non-finite weight counts as 0 (x - x
+        # is NaN exactly for them), and a zero-weight route is no route.
+        wj = w8[j : j + 1, :]
+        wj = jnp.where(wj - wj == 0, wj, 0.0)
+        valid = (loc >= 0) & (loc < groups) & (wj != 0)
+        fw8 = jnp.where(row8 == j, jnp.where(valid, wj, 0.0), fw8)
+        key = jnp.where(lane_t < t, jnp.where(valid, loc, groups), -1)
+        oh = (sub == key).astype(f32)
+        onehot.append(oh)
+        before.append(row)
+        row = row + oh
+    row_b = row.astype(jnp.bfloat16)  # at most topk per entry: exact
+    tri_t = (  # [tp, tp], 1 where row token < column token
+        lax.broadcasted_iota(jnp.int32, (tp, tp), 0)
+        < lax.broadcasted_iota(jnp.int32, (tp, tp), 1)
+    ).astype(jnp.bfloat16)
+    tri_s = (  # [ns, ns], 1 where column slot < row slot
+        lax.broadcasted_iota(jnp.int32, (ns, ns), 1)
+        < lax.broadcasted_iota(jnp.int32, (ns, ns), 0)
+    ).astype(jnp.bfloat16)
+    earlier = jnp.dot(row_b, tri_t, preferred_element_type=f32)  # [ns, tp]
+    lower = jnp.dot(tri_s, row_b, preferred_element_type=f32)  # [ns, tp]
+    first = jnp.sum(lower, axis=1, keepdims=True) + earlier
+    rev8 = jnp.full((8, tp), -1, jnp.int32)
+    for j in range(topk):
+        pos = jnp.sum(onehot[j] * (first + before[j]), axis=0, keepdims=True)
+        rev8 = jnp.where((row8 == j) & (lane_t < t), pos.astype(jnp.int32), rev8)
+    # Routes per slot: row sums of `row` (slot s on lane s).
+    counts = lax.dot_general(
+        jnp.ones((8, tp), jnp.bfloat16),
+        row_b,
+        (((1,), (1,)), ((), ())),
+        preferred_element_type=f32,
+    )[:1]  # [1, ns]
+    sz_ref[...] = counts[:, :groups].astype(jnp.int32)
+    lane_s = lax.broadcasted_iota(jnp.int32, (1, ns), 1)
+    nv_ref[0] = jnp.sum(jnp.where(lane_s < groups, counts, 0.0)).astype(jnp.int32)
+    rev_ref[...] = rev8[:topk]
+    fw_ref[...] = _to_rows(fw8, t)[:, :topk].astype(fw_ref.dtype)
 
 
 @functools.partial(
@@ -174,11 +266,12 @@ def _kernel(
         "local",
         "slots",
         "weights_dtype",
+        "groups",
         "interpret",
     ),
 )
 def route_select(
-    scores: jax.Array,
+    logits: jax.Array,
     bias: jax.Array,
     padding: jax.Array,
     moves: jax.Array,
@@ -189,25 +282,76 @@ def route_select(
     local: int,
     slots: int,
     weights_dtype=jnp.bfloat16,
+    gate: jax.Array | None = None,
+    experts_start: jax.Array | None = None,
+    groups: int = 0,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array]:
+) -> tuple[jax.Array, ...]:
     """``(weights [T, K], physical slots [T, K])`` of a step's sigmoid router.
 
-    ``scores`` ``[T, E]`` f32: the router's sigmoid scores; ``bias`` ``[E]``:
-    the choice bias (picks are the top-k of ``scores + bias``, ties to the
-    lowest id); ``padding`` ``[T]``: nonzero on padded tokens; ``moves``: the
-    layer's `moe_replica_assign.moves_table`. The weights are the picked
-    scores renormalized to sum 1, times ``scale``, in ``weights_dtype``, zero
-    on padded tokens. A route with a zero weight maps to slot -1; the others
-    to their expert's native slot (rank ``e // local``, ``slots`` per rank)
-    unless `replica_moves`' walk moves the expert to its copy.
+    ``logits`` ``[T, E]`` f32: the router's logits, scored as
+    ``sigmoid(logits)``; with ``gate`` ``[E, H]`` bf16, ``logits`` is the
+    bf16 rows ``[T, H]`` instead and the kernel computes them as
+    ``rows @ gate.T`` (f32). ``bias`` ``[E]``: the choice bias (picks are the
+    top-k of ``scores + bias``, ties to the lowest id); ``padding`` ``[T]``:
+    nonzero on padded tokens; ``moves``: the layer's
+    `moe_replica_assign.moves_table`. The weights are
+    the picked scores renormalized to sum 1, times ``scale``, in
+    ``weights_dtype``, zero on padded tokens. A route with a zero weight maps
+    to slot -1; the others to their expert's native slot (rank ``e //
+    local``, ``slots`` per rank) unless `replica_moves`' walk moves the
+    expert to its copy.
+
+    With ``groups`` and ``experts_start`` (this rank's slots are
+    ``experts_start + [0, groups)``), also ``moe_route_plan.fold_plan``'s
+    ``(group_sizes [G], revert_t [K, Tp], weights [T, K], valid_count [1])``
+    of those routes, with ``skip_padded``: a zero or non-finite weight is no
+    route (the same plan without it for finite weights, as no zero-weight
+    route has a slot here).
     """
-    t, n = scores.shape
+    t = logits.shape[0]
+    n = bias.shape[0]
     if not supported(t, n, topk):
         raise ValueError(f"route_select: unsupported shape T={t}, E={n}, topk={topk}")
+    router = gate is not None
+    if router and (
+        logits.shape[1] % _LANES or tuple(gate.shape) != (n, logits.shape[1])
+    ):
+        raise ValueError(f"route_select: gate {gate.shape} for rows {logits.shape}")
+    fold = groups > 0
+    if fold and (experts_start is None or groups >= _LANES):
+        raise ValueError(f"route_select: fold plan over {groups} slots")
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
-    return pl.pallas_call(
+    tp = pl.cdiv(t, _LANES) * _LANES
+    args = [logits.astype(jnp.bfloat16 if router else jnp.float32)]
+    in_specs = [vmem]
+    if router:
+        args.append(gate.astype(jnp.bfloat16))
+        in_specs.append(vmem)
+    args += [
+        bias.astype(jnp.float32).reshape(1, n),
+        padding.astype(jnp.int32).reshape(1, t),
+        moves.astype(jnp.int32),
+    ]
+    in_specs += [vmem, vmem, smem]
+    out_shape = [
+        jax.ShapeDtypeStruct((t, topk), weights_dtype),
+        jax.ShapeDtypeStruct((t, topk), jnp.int32),
+    ]
+    out_specs = [vmem, vmem]
+    if fold:
+        args.append(jnp.reshape(experts_start, (1,)).astype(jnp.int32))
+        in_specs.append(smem)
+        out_shape += [
+            jax.ShapeDtypeStruct((1, groups), jnp.int32),
+            jax.ShapeDtypeStruct((topk, tp), jnp.int32),
+            jax.ShapeDtypeStruct((t, topk), weights_dtype),
+            jax.ShapeDtypeStruct((1,), jnp.int32),
+        ]
+        out_specs += [vmem, vmem, vmem, smem]
+    scratch = [pltpu.SMEM((ep,), jnp.int32)]
+    out = pl.pallas_call(
         functools.partial(
             _kernel,
             topk=topk,
@@ -216,24 +360,17 @@ def route_select(
             local=local,
             slots=slots,
             k=moves.shape[0] // 2,
+            router=router,
+            groups=groups if fold else 0,
         ),
-        out_shape=(
-            jax.ShapeDtypeStruct((t, topk), weights_dtype),
-            jax.ShapeDtypeStruct((t, topk), jnp.int32),
-        ),
-        in_specs=[vmem, vmem, vmem, smem],
-        out_specs=(vmem, vmem),
-        scratch_shapes=[
-            pltpu.VMEM((8, _LANES), jnp.int32),
-            pltpu.SMEM((8, _LANES), jnp.int32),
-            pltpu.SMEM((ep,), jnp.int32),
-            pltpu.SemaphoreType.DMA(()),
-        ],
+        out_shape=tuple(out_shape),
+        in_specs=in_specs,
+        out_specs=tuple(out_specs),
+        scratch_shapes=scratch,
         interpret=interpret,
         name="moe_route_select",
-    )(
-        scores.astype(jnp.float32),
-        bias.astype(jnp.float32).reshape(1, n),
-        padding.astype(jnp.int32).reshape(1, t),
-        moves.astype(jnp.int32),
-    )
+    )(*args)
+    if not fold:
+        return out
+    w, ids, sizes, revert_t, fold_w, valid = out
+    return w, ids, sizes.reshape(groups), revert_t, fold_w, valid
