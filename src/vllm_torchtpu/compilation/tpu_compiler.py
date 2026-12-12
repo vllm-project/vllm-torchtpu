@@ -286,6 +286,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # compiled forwards, which take the same inputs either way.
     "TPU_PP_HANDOFF",
     "TPU_PP_HANDOFF_DEPTH",
+    # How many steps the engine keeps in flight beyond the stages under the
+    # buffered hand-off: host-side queue and message-ring sizes only.
+    "TPU_PP_BUFFERED_EXTRA_STEPS",
     # Which steps the engine core sends to a pipeline's workers and when it
     # reads their results, and an engine-side log interval; the forwards
     # are the same.
