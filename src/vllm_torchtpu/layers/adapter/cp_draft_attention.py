@@ -166,9 +166,44 @@ def write_kv(
 ) -> jax.Array:
     """Write this step's K/V of this rank's KV head (``[T, 1, D]``) at the
     tokens' positions, keeping only the tokens of blocks this rank holds."""
+    return _write_kv_layers(
+        (kv_cache,),
+        key[None],
+        value[None],
+        seq_lens,
+        block_tables,
+        cu_q_lens,
+        dcp=dcp,
+        head_ranks=head_ranks,
+        rank=rank,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        interpret=interpret,
+    )[0]
+
+
+def _write_kv_layers(
+    kv_caches,
+    keys: jax.Array,
+    values: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    cu_q_lens: jax.Array,
+    *,
+    dcp: int,
+    head_ranks: int,
+    rank: jax.Array,
+    k_scale: float | None,
+    v_scale: float | None,
+    interpret: bool,
+) -> tuple[jax.Array, ...]:
+    """`write_kv` of caches of one shape (``keys [L, T, 1, D]``): the token
+    layout once, and with two token-heads a word one `write_pairs` call for
+    every layer."""
     from vllm_torchtpu.models.minimax_m3.kernels.msa_write import max_write_runs
 
-    num_tokens = key.shape[0]
+    kv_cache = kv_caches[0]
+    num_tokens = keys.shape[1]
     num_pages, page_size, words, packing, width = kv_cache.shape
     max_seqs = seq_lens.shape[0]
     tables = block_tables.reshape(max_seqs, -1)
@@ -178,31 +213,48 @@ def write_kv(
     col = pos // page_size // dcp
     page = jnp.where(mine, _token_pages(tables, seq, col), num_pages)
     halves = _halves(kv_cache.shape[1:], dcp // head_ranks)
-    rows = token_head_rows(
-        _quantize(key, kv_cache.dtype, k_scale),
-        _quantize(value, kv_cache.dtype, v_scale),
-        halves,
-        kv_cache.shape[1:],
-    )
+    layer_rows = [
+        token_head_rows(
+            _quantize(keys[i], kv_cache.dtype, k_scale),
+            _quantize(values[i], kv_cache.dtype, v_scale),
+            halves,
+            kv_cache.shape[1:],
+        )
+        for i in range(len(kv_caches))
+    ]
     # A request's tokens on this rank break at each of its blocks, so into at
     # most q // page_size + 2 runs, the bound `max_write_runs` takes.
     max_runs = max_write_runs(num_tokens, max_seqs, page_size)
     if halves == 2:
-        word_rows = kv_cache.reshape(num_pages, page_size * words, packing, width)
         written = write_pairs(
-            word_rows, rows, page, slot, max_runs=max_runs, interpret=interpret
+            tuple(
+                c.reshape(num_pages, page_size * words, packing, width)
+                for c in kv_caches
+            ),
+            tuple(layer_rows),
+            page,
+            slot,
+            max_runs=max_runs,
+            interpret=interpret,
         )
-    else:
-        # One token-head per word row ([.., 1, p, D], the page's own shape
-        # when it holds one block).
-        word_rows = kv_cache.reshape(num_pages, page_size * words, 1, packing, width)
-        write = (
-            write_runs if num_tokens >= _RUN_WRITE_MIN_TOKENS else write_runs_batched
+        return tuple(w.reshape(kv_cache.shape) for w in written)
+    return tuple(
+        _write_word_rows(
+            c, rows, page, slot, max_runs=max_runs, interpret=interpret
         )
-        rows = rows.reshape(num_tokens, 1, packing, width)
-        written = write(
-            word_rows, rows, page, slot, max_runs=max_runs, interpret=interpret
-        )
+        for c, rows in zip(kv_caches, layer_rows, strict=True)
+    )
+
+
+def _write_word_rows(kv_cache, rows, page, slot, *, max_runs, interpret):
+    """One layer's rows at one token-head per word row (`write_runs`)."""
+    num_tokens = rows.shape[0]
+    num_pages, page_size, words, packing, width = kv_cache.shape
+    # [.., 1, p, D], the page's own shape when it holds one block.
+    word_rows = kv_cache.reshape(num_pages, page_size * words, 1, packing, width)
+    write = write_runs if num_tokens >= _RUN_WRITE_MIN_TOKENS else write_runs_batched
+    rows = rows.reshape(num_tokens, 1, packing, width)
+    written = write(word_rows, rows, page, slot, max_runs=max_runs, interpret=interpret)
     return written.reshape(kv_cache.shape)
 
 
@@ -345,19 +397,21 @@ def write_runs(
 
 
 def write_pairs(
-    cache: jax.Array,
-    rows: jax.Array,
+    caches: tuple[jax.Array, ...],
+    layer_rows: tuple[jax.Array, ...],
     pages: jax.Array,
     slots: jax.Array,
     *,
     max_runs: int,
     interpret: bool = False,
-) -> jax.Array:
+) -> tuple[jax.Array, ...]:
     """Write token ``t``'s half-word ``rows[t]`` (``[p / 2, D]``) at half
     ``slots[t]`` of page ``pages[t]`` (dropped out of range) of a cache of
     two-half words (``[pages, W, p, D]`` of 8-bit entries), by DMA from one
     grid step, run by run (consecutive tokens taking consecutive halves of one
-    page) in whole words.
+    page) in whole words. Every layer's ``layer_rows[i]`` goes to its
+    ``caches[i]`` (same shapes, pages and slots) from the one call, each phase
+    issuing every layer's copies before waiting on them.
 
     A run starting at an odd half keeps its first word's first half from the
     cache (read and merged in VMEM); a run ending at an odd half fills its
@@ -367,41 +421,52 @@ def write_pairs(
     """
     from vllm_torchtpu.models.minimax_m3.kernels.msa_write import token_runs
 
+    layers = len(caches)
+    cache, rows = caches[0], layer_rows[0]
     num_pages, page_words, packing, width = cache.shape
     num_tokens = rows.shape[0]
     assert jax.dtypes.itemsize_bits(cache.dtype) == 8 and rows.shape[1] * 2 == packing
+    assert len(layer_rows) == layers
     num_runs, run_page, run_lo, run_hi, run_tok0 = token_runs(
         pages.astype(jnp.int32), slots.astype(jnp.int32), num_pages, max_runs
     )
     # Two word views of the rows: view 0 pairs rows (2w, 2w + 1), view 1 rows
     # (2w - 1, 2w). A run's words start at row tok0 - (lo odd) in one of them.
     view_words = num_tokens // 2 + 1
-    views = jnp.concatenate(
-        [
-            jnp.pad(rows, ((0, 2 * view_words - num_tokens), (0, 0), (0, 0))),
-            jnp.pad(rows, ((1, 2 * view_words - num_tokens - 1), (0, 0), (0, 0))),
-        ]
-    ).reshape(2 * view_words, packing, width)
+    views = [
+        jnp.concatenate(
+            [
+                jnp.pad(rows, ((0, 2 * view_words - num_tokens), (0, 0), (0, 0))),
+                jnp.pad(rows, ((1, 2 * view_words - num_tokens - 1), (0, 0), (0, 0))),
+            ]
+        ).reshape(2 * view_words, packing, width)
+        for rows in layer_rows
+    ]
     first_row = run_tok0 - run_lo % 2
     # A run's words fit a page and a view.
     longest = min(page_words, view_words)
     pieces = [1 << b for b in reversed(range(longest.bit_length()))]
     run_src = (first_row % 2) * view_words + (first_row + 1) // 2
 
-    def kernel(
-        n_ref,
-        page_ref,
-        lo_ref,
-        hi_ref,
-        src_ref,
-        views_hbm,
-        cache_in,
-        cache_out,
-        *scratch,
-    ):
-        old, new, sem = scratch
-        del cache_in
+    def kernel(n_ref, page_ref, lo_ref, hi_ref, src_ref, *refs):
+        views_hbm = refs[:layers]
+        cache_out = refs[2 * layers : 3 * layers]
+        old = refs[3 * layers : 4 * layers]
+        new = refs[4 * layers : 5 * layers]
+        (sem,) = refs[5 * layers :]
+        # One semaphore counts every copy's bytes, so a phase's waits pass
+        # only once all its copies (every layer's) have landed.
+        for phase in ("edge_start", "edge_wait", "merge", "run_start", "run_wait"):
+            for i in range(layers):
+                layer_phase(
+                    phase, n_ref, page_ref, lo_ref, hi_ref, src_ref,
+                    views_hbm[i], cache_out[i], old[i], new[i], sem,
+                )
 
+    def layer_phase(
+        phase, n_ref, page_ref, lo_ref, hi_ref, src_ref, views_hbm, cache_out, old,
+        new, sem,
+    ):
         def edge_copies(r):
             word = (page_ref[r], pl.ds(lo_ref[r] // 2, 1))
             return [
@@ -448,22 +513,6 @@ def write_pairs(
 
             jax.lax.fori_loop(0, n_ref[0], body, 0)
 
-        each_edge("start")
-        each_edge("wait")
-        old_words = old.bitcast(jnp.uint32)
-        new_words = new.bitcast(jnp.uint32)
-
-        def merge(r, carry):
-            # Entries fill a word from its lowest bits: half 0 is bits 0-15.
-            @pl.when(lo_ref[r] % 2 == 1)
-            def _():
-                new_words[r] = (old_words[r] & low) | (new_words[r] & ~low)
-
-            return carry
-
-        low = jnp.uint32(0xFFFF)
-        jax.lax.fori_loop(0, n_ref[0], merge, 0)
-
         def each_run(method):
             def body(r, carry):
                 for todo, copy in run_copies(r):
@@ -472,26 +521,49 @@ def write_pairs(
 
             jax.lax.fori_loop(0, n_ref[0], body, 0)
 
-        each_run("start")
-        each_run("wait")
+        if phase == "edge_start":
+            each_edge("start")
+        elif phase == "edge_wait":
+            each_edge("wait")
+        elif phase == "merge":
+            old_words = old.bitcast(jnp.uint32)
+            new_words = new.bitcast(jnp.uint32)
+            low = jnp.uint32(0xFFFF)
+
+            def merge(r, carry):
+                # Entries fill a word from its lowest bits: half 0 is bits 0-15.
+                @pl.when(lo_ref[r] % 2 == 1)
+                def _():
+                    new_words[r] = (old_words[r] & low) | (new_words[r] & ~low)
+
+                return carry
+
+            jax.lax.fori_loop(0, n_ref[0], merge, 0)
+        elif phase == "run_start":
+            each_run("start")
+        else:
+            each_run("wait")
 
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     edge = pltpu.VMEM((max_runs, packing, width), cache.dtype)
-    return pl.pallas_call(
+    shape = jax.ShapeDtypeStruct(cache.shape, cache.dtype)
+    out = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=5,
             grid=(1,),
-            in_specs=[hbm, hbm],
-            out_specs=hbm,
-            scratch_shapes=[edge, edge, pltpu.SemaphoreType.DMA((1,))],
+            in_specs=[hbm] * (2 * layers),
+            out_specs=[hbm] * layers,
+            scratch_shapes=[edge] * (2 * layers) + [pltpu.SemaphoreType.DMA((1,))],
         ),
-        out_shape=jax.ShapeDtypeStruct(cache.shape, cache.dtype),
-        # Operand 6 = the cache (after 5 scalar-prefetch operands and the rows).
-        input_output_aliases={6: 0},
+        out_shape=[shape] * layers,
+        # Operand 5 + layers + i = cache i (after 5 scalar-prefetch operands
+        # and the layers' row views).
+        input_output_aliases={5 + layers + i: i for i in range(layers)},
         interpret=interpret,
         name="dcp_draft_write_pairs",
-    )(num_runs[None], run_page, run_lo, run_hi, run_src, views, cache)
+    )(num_runs[None], run_page, run_lo, run_hi, run_src, *views, *caches)
+    return tuple(out)
 
 
 def _window_pages(
@@ -1388,24 +1460,22 @@ def write_layers(
     v_scale: float | None,
     interpret: bool = False,
 ) -> tuple[jax.Array, ...]:
-    """`write_kv` of every layer (``keys [L, T, 1, D]``) in one trace, so
-    XLA computes the shared token layout, slots and runs once."""
-    return tuple(
-        write_kv(
-            cache,
-            keys[i],
-            values[i],
-            seq_lens,
-            block_tables,
-            query_start_loc,
-            dcp=dcp,
-            head_ranks=head_ranks,
-            rank=rank,
-            k_scale=k_scale,
-            v_scale=v_scale,
-            interpret=interpret,
-        )
-        for i, cache in enumerate(caches)
+    """`write_kv` of every layer (``keys [L, T, 1, D]``) in one trace: the
+    shared token layout, slots and runs once, and one write call for all
+    layers (`_write_kv_layers`)."""
+    return _write_kv_layers(
+        tuple(caches),
+        keys,
+        values,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        dcp=dcp,
+        head_ranks=head_ranks,
+        rank=rank,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        interpret=interpret,
     )
 
 
