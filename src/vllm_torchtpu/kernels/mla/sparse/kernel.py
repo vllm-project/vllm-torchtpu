@@ -1018,11 +1018,16 @@ def mixed_fused_prep_supported(
     num_tokens: int, topk: int, chunk_size: int, kernel_batch_size: int, topk_cap: int
 ) -> bool:
     """Whether `prepare_capped_window_live_fused` serves a mixed bucket: the
-    live-group layout holds, and kv_lens fits whole 128-lane rows per chunk."""
+    live-group layout holds, and kv_lens fills whole 128-lane rows per chunk,
+    or the bucket is one chunk of whole sublane tiles under 128 tokens (the
+    decode buckets up to 96), whose kv_lens row is padded to 128 lanes."""
     return (
         live_group_supported(chunk_size, kernel_batch_size, topk_cap)
         and num_tokens % chunk_size == 0
-        and chunk_size % 128 == 0
+        and (
+            chunk_size % 128 == 0
+            or (num_tokens == chunk_size < 128 and chunk_size % 8 == 0)
+        )
         and topk % topk_cap == 0
         and topk % 128 == 0
     )
@@ -1124,14 +1129,20 @@ def _capped_window_live_fused_kernel(
             jnp.float32
         )
     kv_col = jnp.sum(acc, axis=1, keepdims=True)  # f32[chunk, 1], exact
-    for h in range(chunk_size // 128):
-        blk = jnp.broadcast_to(kv_col[h * 128 : (h + 1) * 128, :], (128, 128))
+    kv_rows = pl.cdiv(chunk_size, 128)
+    kv_pad = kv_col
+    if chunk_size % 128:
+        kv_pad = jnp.concatenate(
+            [kv_col, jnp.zeros((kv_rows * 128 - chunk_size, 1), jnp.float32)]
+        )
+    for h in range(kv_rows):
+        blk = jnp.broadcast_to(kv_pad[h * 128 : (h + 1) * 128, :], (128, 128))
         kv_row = jnp.transpose(blk)[0:1, :].astype(jnp.int32)
         if fault == "kv":  # test-only positive control
             kv_row = kv_row + (
                 lax.broadcasted_iota(jnp.int32, kv_row.shape, 1) == 5
             ).astype(jnp.int32)
-        kv_ref[pl.ds(c * (chunk_size // 128) + h, 1), :] = kv_row
+        kv_ref[pl.ds(c * kv_rows + h, 1), :] = kv_row
     kv_i = kv_col.astype(jnp.int32)
 
     # 2. Group table and the chunk's gather bound (`live_group_table`).
@@ -1329,6 +1340,7 @@ def prepare_capped_window_live_fused(
     windows = page_table[seq_ids_segment]  # i32[num_tokens, padded_pps]
     region_rows = chunk_size * topk_cap // 128
     row_stride = topk // 128
+    kv_out_rows = num_chunks * pl.cdiv(chunk_size, 128)
     kernel = functools.partial(
         _capped_window_live_fused_kernel,
         bz=bz,
@@ -1357,7 +1369,7 @@ def prepare_capped_window_live_fused(
             ],
             out_specs=[
                 *([hbm] * num_chunks),
-                pl.BlockSpec((num_tokens // 128, 128), lambda c, te: (0, 0)),
+                pl.BlockSpec((kv_out_rows, 128), lambda c, te: (0, 0)),
                 smem,
                 smem,
             ],
@@ -1374,7 +1386,7 @@ def prepare_capped_window_live_fused(
         ),
         out_shape=[
             *([jax.ShapeDtypeStruct((chunk_rows, 128), jnp.int32)] * num_chunks),
-            jax.ShapeDtypeStruct((num_tokens // 128, 128), jnp.int32),
+            jax.ShapeDtypeStruct((kv_out_rows, 128), jnp.int32),
             jax.ShapeDtypeStruct((2 * num_tokens // bz,), jnp.int32),
             jax.ShapeDtypeStruct((num_chunks,), jnp.int32),
         ],
@@ -1391,7 +1403,7 @@ def prepare_capped_window_live_fused(
     )
     rows = tuple(outs[:num_chunks])
     kv_lens, tab, num_live = outs[num_chunks:]
-    return rows, kv_lens.reshape(num_tokens), tab, num_live
+    return rows, kv_lens.reshape(-1)[:num_tokens], tab, num_live
 
 
 # Decode buckets the fused window prep serves (one chunk, whole top-k block in
@@ -4938,8 +4950,11 @@ def sparse_ragged_paged_attention(
         if mixed_fused_prep and mixed_fused_prep_supported(
             q.shape[0], topk, uniform_chunk, prep_batch, topk_cap
         ):
+            # The one-chunk buckets under 128 tokens keep the plain gather:
+            # the window-cache layout is not tested at those sizes.
             window_cache = (
                 gather_window_cache
+                and uniform_chunk % 128 == 0
                 and kv_write is None
                 and gather_window_cache_supported(page_size, sparsecore_atoms_per_batch)
                 and not _chunk_kernel_batch_size(

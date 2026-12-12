@@ -1570,6 +1570,9 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
 
     @parameterized.product(
         shape=(
+            (64, 57),
+            (80, 78),
+            (96, 92),
             (128, 100),
             (256, 200),
             (512, 300),
@@ -1598,7 +1601,10 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
                 self._live_fused_check(1024, 1000, True, fault=fault)
 
     @parameterized.parameters(
+        {"query_tokens": 48, "seq_q": (4, 4, 36)},
         {"query_tokens": 64, "seq_q": (4, 4, 49)},
+        {"query_tokens": 80, "seq_q": (4, 4, 70)},
+        {"query_tokens": 96, "seq_q": (4, 4, 84)},
         {"query_tokens": 512, "seq_q": (4, 4, 300)},
         {"query_tokens": 1024, "seq_q": (4, 4, 1000)},
         {"query_tokens": 2048, "seq_q": (4, 4, 2040)},
@@ -1619,9 +1625,32 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         q_nope = problem["q"][..., :NOPE_DIM]
         q_pe = problem["q"][..., NOPE_DIM:]
         real_tokens = int(sum(seq_q))
+        static = dict(
+            sm_scale=0.125,
+            k_scale=0.75,
+            return_lse=True,
+            cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+            gather_and_attention_chunk_size=256,
+            topk_cap=512,
+            small_chunk_batch_size=4,
+            small_chunk_tokens=32,
+            lse_lane_dense=True,
+            lse_mask_empty=True,
+            mixed_live_gather=True,
+            mixed_live_widths=(256, 384),
+            mixed_body_levers=sparse_mla.MIXED_BODY_DEFAULT,
+        )
 
-        def run(topk_in, **kw):
-            out, lse = sparse_mla.sparse_ragged_paged_attention(
+        def run(topk_in, fresh=False, **kw):
+            if fresh:
+                # Fresh trace, so a patched prep is picked up.
+                impl = sparse_mla.sparse_ragged_paged_attention.__wrapped__
+                fn = jax.jit(functools.partial(impl, **static, **kw))
+            else:
+                fn = functools.partial(
+                    sparse_mla.sparse_ragged_paged_attention, **static, **kw
+                )
+            out, lse = fn(
                 q_nope,
                 problem["sparsecore_nope"],
                 problem["sparsecore_rope"],
@@ -1629,29 +1658,45 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
                 page_table,
                 cu_q_lens,
                 distribution,
-                sm_scale=0.125,
-                k_scale=0.75,
-                return_lse=True,
-                cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
-                gather_and_attention_chunk_size=256,
-                topk_cap=512,
-                small_chunk_batch_size=4,
-                small_chunk_tokens=32,
                 q_pe=q_pe,
-                lse_lane_dense=True,
-                lse_mask_empty=True,
-                mixed_live_gather=True,
-                mixed_live_widths=(256, 384),
-                mixed_body_levers=sparse_mla.MIXED_BODY_DEFAULT,
-                **kw,
             )
             return out[..., :NOPE_DIM], lse
 
         def bits(x):
             return np.asarray(jax.lax.bitcast_convert_type(x, jnp.uint16))
 
+        # Record each fused prep call's window_cache: the test must take the
+        # fused path, not fall back to the unfused one it compares against.
+        real_prep = sparse_mla.prepare_capped_window_live_fused
+        prep_calls = []
+
+        def spy(*args, **kwargs):
+            prep_calls.append(kwargs.get("window_cache", False))
+            return real_prep(*args, **kwargs)
+
         ref, ref_lse = jax.block_until_ready(run(topk_raw))
-        out, lse = jax.block_until_ready(run(topk_raw, mixed_fused_prep=True))
+        with mock.patch.object(sparse_mla, "prepare_capped_window_live_fused", spy):
+            jax.block_until_ready(run(topk_raw, fresh=True))
+            self.assertEqual(prep_calls, [])
+            out, lse = jax.block_until_ready(
+                run(topk_raw, fresh=True, mixed_fused_prep=True)
+            )
+            self.assertEqual(prep_calls, [False])
+            if query_tokens < 128:
+                # One-chunk buckets under 128 tokens keep the plain gather
+                # even with the window cache asked for.
+                wc, _ = jax.block_until_ready(
+                    run(
+                        topk_raw,
+                        fresh=True,
+                        mixed_fused_prep=True,
+                        gather_window_cache=True,
+                    )
+                )
+                self.assertEqual(prep_calls, [False, False])
+                np.testing.assert_array_equal(
+                    bits(wc)[:real_tokens], bits(ref)[:real_tokens]
+                )
         np.testing.assert_array_equal(bits(out)[:real_tokens], bits(ref)[:real_tokens])
         np.testing.assert_array_equal(
             np.asarray(lse)[:real_tokens].view(np.uint32),
@@ -2021,6 +2066,35 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
                 distribution,
                 cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
             )
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "chunk_size", "admitted"),
+    [
+        # One chunk of whole sublane tiles under 128 tokens: kv_lens padded.
+        (48, 48, True),
+        (64, 64, True),
+        (96, 96, True),
+        # Whole 128-lane rows per chunk, one or several chunks.
+        (256, 256, True),
+        (512, 256, True),
+        # Not whole sublane tiles.
+        (52, 52, False),
+        # Several chunks off a multiple of 128.
+        (192, 96, False),
+        # One chunk at or above 128 tokens off a multiple of 128.
+        (144, 144, False),
+    ],
+)
+def test_mixed_fused_prep_supported_shapes(num_tokens, chunk_size, admitted):
+    """The buckets `prepare_capped_window_live_fused` takes (CPU only)."""
+    kernel_batch_size = 16  # 16 x 64-slot atoms: whole (8, 128) tiles
+    assert (
+        sparse_mla.mixed_fused_prep_supported(
+            num_tokens, 2048, chunk_size, kernel_batch_size, 512
+        )
+        is admitted
+    )
 
 
 if __name__ == "__main__":
