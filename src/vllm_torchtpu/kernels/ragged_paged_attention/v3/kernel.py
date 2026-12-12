@@ -51,8 +51,10 @@ KV_COMPUTE_LADDER_STEPS = 8
 # take that many steps' compute to land. With one sequence per step and 2
 # positions, a fetch's DMA latency (~0.4 us) plus transfer about matched one
 # sequence's compute at 12 q heads / 1 KV head and ~5k-token contexts on tpu7x; 3
-# hid it (-5.5% RPAd time), a 4th bought another ~1%.
-DECODE_KV_SLOTS = 3
+# hid it (-5.5% RPAd time), a 4th bought another ~1%, and ~2.5% in the paired
+# ring (-0.4 us of 17.5 at 16 sequences). A ring that does not fit the VMEM cap at
+# this many positions takes one fewer (get_kv_slots).
+DECODE_KV_SLOTS = 4
 
 # Sequences the DECODE ring computes per step, each from its own KV slot, their
 # attention chains in one basic block. One sequence's QK -> softmax -> PV chain is
@@ -68,14 +70,17 @@ _DECODE_ZERO_ROWS = 64
 # A call whose q and new kv rows take at most this many bytes (a decode bucket's:
 # 112 KiB at 32 tokens for 12 q / 1 KV heads of 128) reserves only the VMEM it
 # uses: its scratch plus RPA_VMEM_HEADROOM_BYTES for Mosaic's temporaries and
-# spills (the paired DECODE call uses ~5.6 MiB of them). XLA reserves a call's
+# spills (the paired DECODE call uses ~5.6 MiB of them; 8 MiB was compiled for
+# 12 q / 1 KV heads of 128 only). Every MiB reserved here is one XLA cannot keep
+# resident across the call: at 16 MiB the paired ring's 4th position pushed the
+# new-token KV rows out of VMEM. XLA reserves a call's
 # whole VMEM limit across it, so at the default, all of VMEM, no buffer stays
 # resident across an attention layer and every layer re-reads small step-wide
 # inputs, such as the rotary cos/sin, from HBM. Larger calls keep the default:
 # in Mistral-Medium-3.5 TP8's 8192-token program the VMEM it frees slowed the
 # prefill matmul fusions by 7%.
 RPA_SMALL_CALL_MAX_BYTES = 1024 * 1024
-RPA_VMEM_HEADROOM_BYTES = 16 * 1024 * 1024
+RPA_VMEM_HEADROOM_BYTES = 8 * 1024 * 1024
 
 
 def get_kv_compute_ladder(
@@ -510,9 +515,10 @@ def _ragged_paged_attention_kernel_loop(
     bq_rows = bq_x2_ref.shape[2]
     # Pages, and v's packed sublane tile for the mask slice of a ladder chunk.
     ladder_align = math.lcm(page_size, 8 * kv_packing)
-    # The DECODE ring holds one block per sequence, DECODE_KV_SLOTS steps of
+    # The DECODE ring holds one block per sequence, ring_positions steps of
     # seqs_per_step sequences, each computed as one ladder chunk.
     decode_ring = num_bkv_slots > 2
+    ring_positions = num_bkv_slots // seqs_per_step
     assert not decode_ring or (
         static_q_len == 1
         and bkv_sz >= pages_per_seq * page_size
@@ -520,7 +526,8 @@ def _ragged_paged_attention_kernel_loop(
         and bkv_csz % ladder_align == 0
         and not skip_kv_mask
         and sliding_window is None
-        and num_bkv_slots == DECODE_KV_SLOTS * seqs_per_step
+        and num_bkv_slots == ring_positions * seqs_per_step
+        and ring_positions <= DECODE_KV_SLOTS
         and bq_rows == seqs_per_step
     )
     assert decode_ring or seqs_per_step == 1
@@ -1384,11 +1391,11 @@ def _ragged_paged_attention_kernel_loop(
     def process_decode_ring():
         """One step of the DECODE ring: the next `seqs_per_step` sequences, each one
         q row and one KV block, their attention chains in one basic block. Step s
-        computes from slots of ring position s % DECODE_KV_SLOTS and prefetches the
-        KV of step s + DECODE_KV_SLOTS - 1."""
+        computes from slots of ring position s % ring_positions and prefetches the
+        KV of step s + ring_positions - 1."""
         num_rows = jnp.minimum(end_seq_idx - seq_idx, seqs_per_step)
         step_idx = (seq_idx - start_seq_idx) // seqs_per_step
-        slot_start = step_idx % DECODE_KV_SLOTS * seqs_per_step
+        slot_start = step_idx % ring_positions * seqs_per_step
         bq_sem_idx = step_idx % 2
         # A DECODE sequence has one q token, so the step's q rows are contiguous.
         row_start = cu_q_lens_ref[seq_idx]
@@ -1403,9 +1410,9 @@ def _ragged_paged_attention_kernel_loop(
                 1 - bq_sem_idx,
             )
 
-        ahead_seq_idx = seq_idx + (DECODE_KV_SLOTS - 1) * seqs_per_step
+        ahead_seq_idx = seq_idx + (ring_positions - 1) * seqs_per_step
         ahead_slot_start = (
-            (step_idx + DECODE_KV_SLOTS - 1) % DECODE_KV_SLOTS * seqs_per_step
+            (step_idx + ring_positions - 1) % ring_positions * seqs_per_step
         )
         for r in range(seqs_per_step):
 
@@ -2294,7 +2301,7 @@ def ragged_paged_attention(
         bkv_slot_shape = (bkv_sz, bkv_stride, *kv_cache.shape[3:])
         bkv_slot_bytes = math.prod(bkv_slot_shape) * kv_cache.dtype.itemsize
         # A DECODE block holds a whole sequence, so its fetch can be issued
-        # DECODE_KV_SLOTS - 1 steps ahead of its compute, and a step can compute
+        # up to DECODE_KV_SLOTS - 1 steps ahead of its compute, and a step can compute
         # several sequences. The ring takes at most half the VMEM limit, what the
         # double buffer can already take at its largest default block
         # (min_bkv_sz_to_peak: 2 x 16 MiB of 64 MiB), so the rest of the scratch
@@ -2315,8 +2322,9 @@ def ragged_paged_attention(
             # without shared code functions (TPU_NO_CODE_FUNCTIONS_MAX_TOKENS).
             pair = max_num_tokens <= envs.TPU_NO_CODE_FUNCTIONS_MAX_TOKENS
             for n in (DECODE_SEQS_PER_STEP, 1) if pair else (1,):
-                if DECODE_KV_SLOTS * n * bkv_slot_bytes <= vmem_limit_bytes // 2:
-                    return DECODE_KV_SLOTS * n, n, n
+                for positions in (DECODE_KV_SLOTS, DECODE_KV_SLOTS - 1):
+                    if positions * n * bkv_slot_bytes <= vmem_limit_bytes // 2:
+                        return positions * n, n, n
         return 2, 1, bq_sz
 
     # A small call whose DECODE ring computes two sequences per step (as many as
