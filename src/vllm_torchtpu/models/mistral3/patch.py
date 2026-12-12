@@ -642,14 +642,22 @@ def _sequence_parallel_forward(
         ]
         hidden_chunks = [h for h, _ in normed]
         residuals = [r for _, r in normed]
-    qkv = torch.cat(
-        [
-            dense_sequence_parallel.quantize_all_gather_linear(
-                attn.qkv_proj, h, chunk_tokens
+    qkv_chunks: list[torch.Tensor] = []
+    rows_prev: torch.Tensor | None = None
+    for h in hidden_chunks:
+        if rows_prev is not None:
+            # Chunk i quantizes after chunk i-1's all-gather, so XLA does not
+            # fuse the chunks' quantizations into one op that waits for the
+            # last chunk (the previous layer's last reduce-scatter): the
+            # earlier chunks' gathers and qkv_proj run while it is in flight.
+            h = ordered_after(h, rows_prev)
+        rows_prev, scales = dense_sequence_parallel.quantize_all_gather(h, chunk_tokens)
+        qkv_chunks.append(
+            dense_sequence_parallel.apply_prequantized_fp8_linear(
+                attn.qkv_proj, rows_prev, scales
             )
-            for h in hidden_chunks
-        ]
-    )
+        )
+    qkv = torch.cat(qkv_chunks)
     attn_out = _attention_output(attn, positions, qkv)
     assert attn.o_proj.quant_method is not None
     assert mlp.down_proj.quant_method is not None
