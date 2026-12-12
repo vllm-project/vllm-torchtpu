@@ -1888,6 +1888,7 @@ def sparse_mla_attention_dcp(
             ),
             decode_body_levers=_decode_body_levers(envs.TPU_MLA_DECODE_BODY_LEVERS),
             dcp_body_levers=_dcp_body_levers(envs.TPU_DCP_MLA_UNCAPPED_BODY),
+            dcp_gather_ring_buffers=envs.TPU_DCP_MLA_GATHER_RING_BUFFERS,
             out_pieces=out_pieces,
             out_pieces_gather_first=envs.TPU_DCP_MLA_MERGE_PIECES >= 3,
             out_vmem=(

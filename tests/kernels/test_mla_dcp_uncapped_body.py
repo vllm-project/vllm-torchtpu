@@ -30,7 +30,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_mla
-from vllm_torchtpu.kernels.mla.sparse import native_sc_cache_layout
+from vllm_torchtpu.kernels.mla.sparse import native_sc_cache_layout, native_sc_gather
 
 pytestmark = pytest.mark.tpu_test
 
@@ -76,7 +76,16 @@ def gathered_chunk(seed, kv_lens=KV_LENS):
     )
 
 
-def attend(chunk, levers, kv_lens=KV_LENS, seed=0):
+def packed_rope_rows(rope_words: np.ndarray) -> np.ndarray:
+    """Padded gathered rope rows [tokens, topk / 4, 128] as the gather's
+    `packed_out` writes them: [tokens, topk / 8, 128]."""
+    rows = native_sc_gather.PACKED_OUT_ROWS
+    quads = rope_words.reshape(-1, 2, rows, 128)[..., : native_sc_gather.QUAD_ROPE_WORDS]
+    packed = np.concatenate([quads[:, 0], quads[:, 1]], axis=-1)
+    return packed.reshape(rope_words.shape[0], -1, 128)
+
+
+def attend(chunk, levers, kv_lens=KV_LENS, seed=0, packed=False, rope=None):
     tokens = kv_lens.shape[0]
     rng = np.random.default_rng(seed + 1)
     q = jnp.asarray(rng.standard_normal((tokens, HEADS, NOPE)) * 0.5, jnp.bfloat16)
@@ -108,9 +117,12 @@ def attend(chunk, levers, kv_lens=KV_LENS, seed=0):
             lse_mask_empty=True,
             row_levers=levers,
             pre_gathered=(nope, rope, None),
+            packed_gather=packed,
         )
 
-    out, lse = run(q, q_pe, jnp.asarray(chunk[0]), jnp.asarray(chunk[1]), kv_lens)
+    if rope is None:
+        rope = packed_rope_rows(chunk[1]) if packed else chunk[1]
+    out, lse = run(q, q_pe, jnp.asarray(chunk[0]), jnp.asarray(rope), kv_lens)
     return np.asarray(out.astype(jnp.float32)), np.asarray(lse)
 
 
@@ -154,3 +166,25 @@ def test_a_live_nan_key_changes_the_output(interpret_on_cpu):
     nope[48, 0] = np.uint32(0x7F7F7F7F)  # token 48 (kv_len 2048), key 0
     out1, _ = attend((nope, chunk[1]), LEVER_SETS["default"])
     assert np.isnan(out1[48]).any() and not np.isnan(out0[48]).any()
+
+
+@pytest.mark.parametrize("name", sorted(LEVER_SETS) + ["plain"])
+def test_uncapped_dcp_packed_rope_rows_attend_bit_identically(interpret_on_cpu, name):
+    """TPU_SPARSE_MLA_GATHER_PACKED_ROPE on the uncapped DCP chunk: the kernel
+    restores the padded rope rows in VMEM, so every score is unchanged."""
+    levers = LEVER_SETS.get(name, ())
+    chunk = gathered_chunk(seed=20261213)
+    out0, lse0 = attend(chunk, ())
+    out1, lse1 = attend(chunk, levers, packed=True)
+    np.testing.assert_array_equal(out1, out0)
+    np.testing.assert_array_equal(lse1, lse0)
+
+
+def test_swapped_packed_quads_change_the_output(interpret_on_cpu):
+    """Positive control: keys read from the wrong quad of a packed row."""
+    chunk = gathered_chunk(seed=13)
+    out0, _ = attend(chunk, LEVER_SETS["default"], packed=True)
+    packed = packed_rope_rows(chunk[1])
+    swapped = packed.reshape(-1, 2, 64)[:, ::-1].reshape(packed.shape)
+    out1, _ = attend(chunk, LEVER_SETS["default"], packed=True, rope=swapped)
+    assert not np.array_equal(out0, out1)

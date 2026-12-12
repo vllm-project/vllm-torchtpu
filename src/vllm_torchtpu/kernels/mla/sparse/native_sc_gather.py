@@ -493,6 +493,15 @@ def window_cache_supported(
     )
 
 
+def ring_gather_supported(atoms_per_batch: int, buffers: int) -> bool:
+    """Whether the ring gather (`ring_buffers`) serves `atoms_per_batch` atoms."""
+    return (
+        buffers >= 2
+        and atoms_per_batch % buffers == 0
+        and atoms_per_batch & (atoms_per_batch - 1) == 0
+    )
+
+
 def _window_kernel(
     nope_hbm_ref: Any,
     rope_hbm_ref: Any,
@@ -503,17 +512,18 @@ def _window_kernel(
     *,
     index_vmem_ref: Any,
     index_sem_ref: Any,
-    piece_vmem_ref: Any,
-    spmem_nope_ref: Any,
-    spmem_rope_ref: Any,
     nope_vmem_ref: Any,
     rope_vmem_ref: Any,
     rope_out_vmem_ref: Any,
     hbm_sem_ref: Any,
-    spmem_sem_ref: Any,
     write_sem_ref: Any,
+    piece_vmem_ref: Any = None,
+    spmem_nope_ref: Any = None,
+    spmem_rope_ref: Any = None,
+    spmem_sem_ref: Any = None,
     nope_out_vmem_ref: Any = None,
     live_vmem_ref: Any = None,
+    atom_live_vmem_ref: Any = None,
     core_axis_name: str,
     subcore_axis_name: str,
     num_owners: int,
@@ -525,8 +535,18 @@ def _window_kernel(
     rope_words: int,
     packed_out: bool,
     nope_words: int = 128,
+    window: bool = True,
+    buffers: int = WINDOW_BUFFERS,
+    skip_dead_atoms: bool = False,
 ):
     """The gather with the window cache: same rows on every live slot.
+
+    Without `window` (the ring gather, `dsa_gather_native_sc(ring_buffers=)`)
+    there is no Spmem copy: every stream reads HBM, with `buffers` atoms in
+    flight per subcore instead of the plain kernel's two, and every slot is
+    written, as by the plain kernel. With `skip_dead_atoms` (ring only) an
+    atom whose first index is -1 is neither read nor written: its output rows
+    keep whatever they held (DCP rows past kv_len, which the attention masks).
 
     Every subcore copies its share of the window's 64-row pieces into its
     SparseCore's Spmem (through its fill buffer), then the subcores meet once.
@@ -539,7 +559,7 @@ def _window_kernel(
     """
     subcore = lax.axis_index(subcore_axis_name)
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
-    buffers = WINDOW_BUFFERS
+    assert not (skip_dead_atoms and window)
     streams = OCCURRENCES_PER_ATOM // NUM_LANES
     batch_rows = atoms_per_batch * OCCURRENCES_PER_ATOM
     batch_shift = atoms_per_batch.bit_length() - 1
@@ -589,7 +609,25 @@ def _window_kernel(
             ),
         )
 
+    def atom_first(atom):
+        return stream_rows(atom, 0)[0]
+
     def each_read(atom, slot, act):
+        if not window:
+
+            def reads():
+                for stream in range(streams):
+                    rows = stream_rows(atom, stream)
+                    for cp in row_copies(
+                        rows, slot, stream, nope_hbm_ref, rope_hbm_ref, hbm_sem_ref
+                    ):
+                        act(cp)
+
+            if skip_dead_atoms:
+                pl.when(atom_first(atom) >= 0)(reads)
+            else:
+                reads()
+            return
         for stream in range(streams):
             rows = stream_rows(atom, stream)
             first = rows[0]
@@ -636,8 +674,18 @@ def _window_kernel(
         )
 
     def drain(atom, slot):
-        for cp in writes(atom, slot):
-            cp.wait()
+        def wait():
+            for cp in writes(atom, slot):
+                cp.wait()
+
+        if skip_dead_atoms:
+            # The atom's index block may be gone by now: its liveness was
+            # kept with its slot when its writes started.
+            pl.when(atom_live_vmem_ref[pl.ds(slot * NUM_LANES, NUM_LANES)][0] >= 0)(
+                wait
+            )
+        else:
+            wait()
 
     def pack_nope(slot):
         low_16 = jnp.uint32(0x0000FFFF)
@@ -706,23 +754,27 @@ def _window_kernel(
         nope_vecs_per_row = nope_words // NUM_LANES
         nope_vectors = OCCURRENCES_PER_ATOM * nope_vecs_per_row
 
-        @plsc.parallel_loop(0, buffers * nope_vectors, unroll=8)
-        def _zero_nope(i):
-            slot, rest = i // nope_vectors, i % nope_vectors
-            nope_vmem_ref[
-                slot,
-                rest // nope_vecs_per_row,
-                pl.ds(rest % nope_vecs_per_row * NUM_LANES, NUM_LANES),
-            ] = zero
+        # Skipped window streams keep these finite; the ring reads every
+        # stream of an atom it serves.
+        if window:
 
-        @plsc.parallel_loop(0, buffers * OCCURRENCES_PER_ATOM, unroll=8)
-        def _zero_rope(i):
-            for part in range(rope_words // NUM_LANES):
-                rope_vmem_ref[
-                    i // OCCURRENCES_PER_ATOM,
-                    i % OCCURRENCES_PER_ATOM,
-                    pl.ds(part * NUM_LANES, NUM_LANES),
+            @plsc.parallel_loop(0, buffers * nope_vectors, unroll=8)
+            def _zero_nope(i):
+                slot, rest = i // nope_vectors, i % nope_vectors
+                nope_vmem_ref[
+                    slot,
+                    rest // nope_vecs_per_row,
+                    pl.ds(rest % nope_vecs_per_row * NUM_LANES, NUM_LANES),
                 ] = zero
+
+            @plsc.parallel_loop(0, buffers * OCCURRENCES_PER_ATOM, unroll=8)
+            def _zero_rope(i):
+                for part in range(rope_words // NUM_LANES):
+                    rope_vmem_ref[
+                        i // OCCURRENCES_PER_ATOM,
+                        i % OCCURRENCES_PER_ATOM,
+                        pl.ds(part * NUM_LANES, NUM_LANES),
+                    ] = zero
 
         if not packed_out:
 
@@ -765,11 +817,22 @@ def _window_kernel(
                     start_atom(ahead, ahead_slot)
 
                 wait_atom(atom, slot)
-                if narrow_nope:
-                    pack_nope(slot)
-                pack_rope(slot)
-                for cp in writes(atom, slot):
-                    cp.start()
+
+                def serve_atom(atom=atom, slot=slot):
+                    if narrow_nope:
+                        pack_nope(slot)
+                    pack_rope(slot)
+                    for cp in writes(atom, slot):
+                        cp.start()
+
+                if skip_dead_atoms:
+                    first = atom_first(atom)
+                    atom_live_vmem_ref[pl.ds(slot * NUM_LANES, NUM_LANES)] = (
+                        jnp.full((NUM_LANES,), first, jnp.int32)
+                    )
+                    pl.when(first >= 0)(serve_atom)
+                else:
+                    serve_atom()
             return carry
 
         lax.fori_loop(0, own_batches * (atoms_per_batch // buffers), step, 0)
@@ -779,7 +842,8 @@ def _window_kernel(
     @pl.when(owner_batches > 0)
     def _serve():
         pl.when(own_batches > 0)(lambda: index_copy(0).start())
-        load_window()
+        if window:
+            load_window()
         zero_buffers()
         pl.when(own_batches > 0)(fill)
 
@@ -797,11 +861,22 @@ def _window_gather(
     packed_out: bool,
     live: bool,
     nope_words: int = 128,
+    ring_buffers: int = 0,
+    skip_dead_atoms: bool = False,
 ) -> tuple[jax.Array, ...]:
     """`dsa_gather_native_sc(window_cache=True)`'s kernel call; `operands` are
     the cache views, the flat index list with the window pieces past
-    `out_size`, and the live vector when `live`."""
-    if not window_cache_supported(atoms_per_batch, num_subcores):
+    `out_size`, and the live vector when `live`. With `ring_buffers` it is
+    the ring gather's call instead: no window, `ring_buffers` atoms in flight
+    (`skip_dead_atoms`: see `_window_kernel`)."""
+    window = not ring_buffers
+    if not window:
+        if not ring_gather_supported(atoms_per_batch, ring_buffers):
+            raise ValueError(
+                f"the ring gather needs a power-of-two multiple of {ring_buffers} "
+                f"atoms per batch (got {atoms_per_batch})"
+            )
+    elif not window_cache_supported(atoms_per_batch, num_subcores):
         raise ValueError(
             f"window_cache needs a power-of-two multiple of {WINDOW_BUFFERS} atoms "
             f"per batch (got {atoms_per_batch}) and {WINDOW_PIECES} window pieces "
@@ -810,22 +885,27 @@ def _window_gather(
     rope_rows = PACKED_OUT_ROWS if packed_out else QUADS_PER_ATOM
     narrow_nope = nope_words != 128
     vmem, shared = pltpu.VMEM, pltpu.VMEM_SHARED
-    buffers = WINDOW_BUFFERS
+    buffers = WINDOW_BUFFERS if window else ring_buffers
     scratch_types = {
         "index_vmem_ref": vmem(
             (2 * atoms_per_batch * OCCURRENCES_PER_ATOM,), jnp.int32
         ),
         "index_sem_ref": pltpu.SemaphoreType.DMA((2,)),
-        "piece_vmem_ref": vmem((WINDOW_PIECES + NUM_LANES,), jnp.int32),
-        "spmem_nope_ref": shared((WINDOW_ROWS, nope_words), jnp.uint32),
-        "spmem_rope_ref": shared((WINDOW_ROWS, rope_words), jnp.uint32),
         "nope_vmem_ref": vmem((buffers, OCCURRENCES_PER_ATOM, nope_words), jnp.uint32),
         "rope_vmem_ref": vmem((buffers, OCCURRENCES_PER_ATOM, rope_words), jnp.uint32),
         "rope_out_vmem_ref": vmem((buffers, rope_rows, 128), jnp.uint32),
         "hbm_sem_ref": pltpu.SemaphoreType.DMA((buffers,)),
-        "spmem_sem_ref": pltpu.SemaphoreType.DMA((buffers,)),
         "write_sem_ref": pltpu.SemaphoreType.DMA((buffers,)),
     }
+    if window:
+        scratch_types |= {
+            "piece_vmem_ref": vmem((WINDOW_PIECES + NUM_LANES,), jnp.int32),
+            "spmem_nope_ref": shared((WINDOW_ROWS, nope_words), jnp.uint32),
+            "spmem_rope_ref": shared((WINDOW_ROWS, rope_words), jnp.uint32),
+            "spmem_sem_ref": pltpu.SemaphoreType.DMA((buffers,)),
+        }
+    if skip_dead_atoms:
+        scratch_types["atom_live_vmem_ref"] = vmem((buffers * NUM_LANES,), jnp.int32)
     if narrow_nope:
         scratch_types["nope_out_vmem_ref"] = vmem(
             (buffers, OCCURRENCES_PER_ATOM // 2, 128), jnp.uint32
@@ -851,6 +931,9 @@ def _window_gather(
         rope_words=rope_words,
         packed_out=packed_out,
         nope_words=nope_words,
+        window=window,
+        buffers=buffers,
+        skip_dead_atoms=skip_dead_atoms,
     )
 
     def body(*refs, **scr):
@@ -875,7 +958,13 @@ def _window_gather(
         scratch_types=scratch_types,
         mesh=mesh,
         name=(
-            f"sc_native_sc_gather_window_a{atoms_per_batch}"
+            (
+                "sc_native_sc_gather_window"
+                if window
+                else f"sc_native_sc_gather_ring{buffers}"
+                + ("_skip" if skip_dead_atoms else "")
+            )
+            + f"_a{atoms_per_batch}"
             f"{'' if nope_words == 128 else f'_nw{nope_words}'}"
             f"{'_live' if live else ''}"
             f"{'_packedrope' if rope_words == PACKED_ROPE_WORDS else ''}"
@@ -1147,6 +1236,7 @@ def live_vec_geometry(out_size: int, atoms_per_batch: int) -> tuple[int, ...]:
         "early_dma",
         "packed_out",
         "window_cache",
+        "ring_buffers",
         "nope_words",
     ),
 )
@@ -1173,6 +1263,7 @@ def dsa_gather_native_sc(
     packed_out: bool = False,
     window_cache: bool = False,
     nope_words: int = 128,
+    ring_buffers: int = 0,
 ) -> tuple[jax.Array, ...]:
     """Gather explicit native-SC ``uint32`` NOPE and ROPE cache rows.
 
@@ -1259,6 +1350,14 @@ def dsa_gather_native_sc(
     the window into Spmem once, reads window streams from there and skips
     streams without a live slot. Every live slot gets the same bytes; a
     skipped or window stream's dead slots get other finite rows.
+
+    ``ring_buffers`` (> 0) gathers the same rows into the same outputs with
+    that many atoms' row reads in flight per subcore (a manual ring) instead
+    of the plain kernel's double-buffered pipeline; the index list is taken
+    flat. With ``is_dcp_mode`` an atom whose first index is -1 (a 64-slot
+    atom past the row's live entries) is neither read nor written, so its
+    output rows keep stale bytes the attention masks past kv_len. No window
+    cache, row_live_atoms, kv_write or live_vec_offset.
     """
     if nope_words not in (64, 128):
         raise ValueError(f"nope_words must be 64 or 128, got {nope_words}")
@@ -1388,6 +1487,33 @@ def dsa_gather_native_sc(
             ).reshape(-1)
         )
         row_kwargs = dict(row_atoms=row_atoms, rows_per_batch=rows_per_batch)
+    if ring_buffers:
+        if (
+            window_cache
+            or live_vec_offset is not None
+            or row_kwargs
+            or kv_write is not None
+        ):
+            raise ValueError(
+                "ring_buffers takes no window_cache, live_vec_offset, "
+                "row_live_atoms or kv_write"
+            )
+        operands[2] = indices.reshape(-1)
+        return _window_gather(
+            operands,
+            out_size=out_size,
+            num_cores=num_cores,
+            num_subcores=num_subcores,
+            atoms_per_batch=atoms_per_batch,
+            batches_per_owner=batches_per_owner,
+            guard_tail=guard_tail,
+            rope_words=rope_words,
+            packed_out=packed_out,
+            live=live,
+            nope_words=nope_words,
+            ring_buffers=ring_buffers,
+            skip_dead_atoms=is_dcp_mode,
+        )
     if window_cache:
         if (
             not linear_indices

@@ -86,6 +86,7 @@ if TYPE_CHECKING:
     TPU_DCP_MERGE_WEIGHTED_HM_MIN_TOKENS: int = 2048
     TPU_MLA_DECODE_BODY_LEVERS: str = "1"
     TPU_DCP_MLA_UNCAPPED_BODY: str = "1"
+    TPU_DCP_MLA_GATHER_RING_BUFFERS: int = 4
     TPU_DCP_MLA_MIXED_KERNEL_V2: bool = True
     JAX_PLATFORMS: str = ""
     TPU_ACCELERATOR_TYPE: str | None = None
@@ -1212,6 +1213,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # without TPU_DCP_MLA_TOPK_CAP): "1" = DCP_UNCAPPED_BODY_DEFAULT, else a
     # comma list of DCP_UNCAPPED_BODY_LEVERS; empty / "0" = the plain body.
     "TPU_DCP_MLA_UNCAPPED_BODY": lambda: os.getenv("TPU_DCP_MLA_UNCAPPED_BODY", "1"),
+    # Uncapped DCP sparse MLA prefill / mixed chunks: the native SparseCore
+    # gather keeps this many 64-slot atoms of row reads in flight per subcore
+    # and skips atoms past a row's live entries (2 / 4 / 8 lower: a power of
+    # two dividing the gather's atoms per batch). 0 = the double-buffered
+    # pipeline that gathers each live 1024-slot window whole.
+    "TPU_DCP_MLA_GATHER_RING_BUFFERS": env_nonnegative_int(
+        "TPU_DCP_MLA_GATHER_RING_BUFFERS", 4
+    ),
     # With TPU_DCP_MLA_MIXED_LIVE: attention-body rewrites of the live grid
     # steps -- "1" = the bitwise-identical default set (byte-transpose NOPE
     # unpack, per-row zeroing on the packed words, NOPE-only PV, no forced
