@@ -155,13 +155,16 @@ elif PREFILL_STEP_WIDTHS != _STEP_WIDTHS:
 # One step per group paid a per-step cost worth ~2-3% of the call (pool48
 # selections, 1-2 groups a tile; bench j-caec1354).
 TILES_PER_STEP = 4
-# `pair` decode calls (`_chunked_call`): up to 48 tiles a grid step (one KV
-# head of a 384-token bucket), fewer grid steps (bench: -1.3..-2.7% at 32..512
-# tokens for 24 a step against 4). 48 changes only buckets of more than 24
-# tiles a head (from 200 tokens): steps of 36 / 56-tile heads no longer split
-# into 18 / 14 tiles (sets of 4 and a tail of 2). Kernel bench, DCP 8 one-call
-# region: 288 tokens -5.0%, 384 -1.9%, 448 -7.2%; up to 192 tokens unchanged.
-DECODE_TILES_PER_STEP = 48
+# `pair` decode calls (`_chunked_call`): up to 64 tiles a grid step (one KV
+# head of a 512-token bucket), fewer grid steps (bench: -1.3..-2.7% at 32..512
+# tokens for 24 a step against 4). Past 24 tiles a head (from 200 tokens),
+# steps of 36 / 56-tile heads no longer split into 18 / 14 tiles (sets of 4
+# and a tail of 2): kernel bench, DCP 8 one-call region, 48 a step against 24:
+# 288 tokens -5.0%, 384 -1.9%, 448 -7.2%. 64 against 48 changes only heads of
+# more than 48 tiles (448..512 tokens): one step a head, so a 448-token head
+# runs 7 sets of 8 instead of two 28-tile steps of 3 sets and a tail of 4
+# (-7.5%), and 480 / 512-token heads take eight tiles a body (-9.7 / -9.8%).
+DECODE_TILES_PER_STEP = 64
 _TABLE_ROW = 128  # words per table row copy (the 1D table's tile)
 # Groups whose pages are in flight ahead of the running one: 4-bit groups
 # (a page and a scale page each) gain from 2 (bench j-caec1354: c64 shared
@@ -3854,11 +3857,9 @@ _Q_IN_HBM_MIN_TOKENS = 128
 # (`_pair_loop`): the tiles' dependency chains interleave in one body, whose
 # serial chain a set pays once (kernel bench at DCP 8, against four a body:
 # six at 48 tokens -5.5%, eight at 64..448 -2.8..-8.9%; four against two
-# -2..-8%). Calls of more than `_DECODE_WIDE_BODY_MAX_TOKENS` tokens keep
-# `_DECODE_TILES_PER_BODY_LARGE` (eight a body: +13.3% at 480 tokens).
+# -2..-8%; 480 / 512 tokens -9.7 / -9.8% once their heads run one grid step,
+# `DECODE_TILES_PER_STEP`).
 _DECODE_TILES_PER_BODY = 8
-_DECODE_TILES_PER_BODY_LARGE = 4
-_DECODE_WIDE_BODY_MAX_TOKENS = 448
 # `pair` + `rows` decode calls of at least this many tokens scalar-prefetch
 # the whole table instead of streaming its rows: the prefetch's fixed cost
 # (~4 us for a 256 KiB table) is below the rows' per-group cost from 128
@@ -4033,18 +4034,12 @@ def _chunked_call(
         )
     if decode and decode_pair():
         rows = decode_pair_rows() and num_tokens < _PAIR_TABLE_MIN_TOKENS
-        per_body = (
-            _DECODE_TILES_PER_BODY
-            if num_tokens <= _DECODE_WIDE_BODY_MAX_TOKENS
-            else _DECODE_TILES_PER_BODY_LARGE
-        )
         _proof(
             DECODE_OPT_ENV,
-            f"MSA decode tiles run up to {_DECODE_TILES_PER_BODY} at a time (up to "
-            f"{_DECODE_TILES_PER_BODY_LARGE} past {_DECODE_WIDE_BODY_MAX_TOKENS} tokens)"
+            f"MSA decode tiles run up to {_DECODE_TILES_PER_BODY} at a time"
             + (", table rows streamed" if rows else ""),
         )
-        call = functools.partial(call, pair=per_body, pair_rows=rows)
+        call = functools.partial(call, pair=_DECODE_TILES_PER_BODY, pair_rows=rows)
     if decode and num_heads > 1 and _env_flag(ONE_CALL_ENV):
         _proof(ONE_CALL_ENV, f"{num_heads} KV heads in one MSA decode call")
         table_rows = None

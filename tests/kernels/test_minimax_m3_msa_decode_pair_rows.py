@@ -190,7 +190,8 @@ def test_pair_rows_keeps_table_out_of_smem(served):
         (22, 10, 16),  # 176 tokens: 22-tile steps, 2 sets of 8 + 6
         (36, 12, 16),  # 288 tokens: one 36-tile grid step a head
         (48, 10, 16),  # 384 tokens: one 48-tile grid step a head
-        (60, 8, 16),  # 480 tokens: 30-tile steps, four tiles a body (> 448)
+        (56, 8, 16),  # 448 tokens: one 56-tile grid step a head, 7 sets of 8
+        (60, 8, 16),  # 480 tokens: one 60-tile grid step a head, 7 sets of 8 + 4
     ],
 )
 def test_pair_sorted_widths_same_bits(served, reqs, pool, pps):
