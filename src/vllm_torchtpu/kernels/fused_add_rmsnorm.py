@@ -450,8 +450,13 @@ def _moe_quant_kernel(
             q32[pl.ds(t * wpr + k, rows // 4, stride=lane_blocks)] = b[t]
 
 
+def _shared_row_quant(y, scale, q_max: float, dtype):
+    """``quantize_block``'s convert of bf16 ``y`` at its row ``scale``."""
+    return jnp.clip(y.astype(jnp.float32) / scale, -q_max, q_max).astype(dtype)
+
+
 def _sliced_moe_quant_kernel(
-    *refs, eps: float, q_max: float, slice_rows: int, router: bool
+    *refs, eps: float, q_max: float, slice_rows: int, router: bool, shared: bool
 ):
     """``_moe_quant_kernel`` computed one ``slice_rows`` slice of the tile at
     a time. The quant pass after the row amax reads ``y`` back from its output
@@ -461,17 +466,30 @@ def _sliced_moe_quant_kernel(
     With ``router``, ``y`` goes to a bf16 scratch of the whole tile instead of
     an output, and the tile ends with the router logits ``y @ gate.T`` from
     it: bf16 operands, f32 accumulation, rounded to bf16 as the gate's XLA
-    matmul rounds them."""
+    matmul rounds them.
+
+    With ``shared``, the same pass also writes ``quantize_tensor(y)`` (the
+    per-row quant of ``_sliced_quant_kernel``) to its own ``[rows, hidden]``
+    output, for a second fp8 consumer of ``y`` (the shared expert). Both
+    scales come from the one row amax: ``|y|`` is exact in bf16, so its f32
+    copy is the f32 amax."""
     from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kernel import (  # noqa: E501
         _byte_transpose4,
     )
 
+    n_in = 4 if router else 3
+    n_out = 4 + 2 * shared
+    ins, outs, scratch = refs[:n_in], refs[n_in : n_in + n_out], refs[n_in + n_out :]
+    x_ref, r_ref, w_ref = ins[:3]
+    gate_ref = ins[3] if router else None
     if router:
-        (x_ref, r_ref, w_ref, gate_ref, q_ref, s_ref, ro_ref, logits_ref) = refs[:8]
-        sum_ref, y_ref = refs[8:]
+        q_ref, s_ref, *shared_refs, ro_ref, logits_ref = outs
+        sum_ref, y_ref = scratch
     else:
-        x_ref, r_ref, w_ref, y_ref, q_ref, s_ref, ro_ref, sum_ref = refs
-        gate_ref = logits_ref = None
+        y_ref, q_ref, s_ref, *shared_refs, ro_ref = outs
+        (sum_ref,) = scratch
+        logits_ref = None
+    sq_ref, ss_ref = shared_refs if shared else (None, None)
 
     lanes = 128
     tile_rows, hidden = x_ref.shape
@@ -490,12 +508,17 @@ def _sliced_moe_quant_kernel(
             y_ref[rows, cols] = y
             peak = _row_peak(peak, jnp.abs(y))
         assert peak is not None
-        amax = jnp.max(peak, axis=-1, keepdims=True)
-        scale = amax.astype(jnp.float32) / q_max
+        amax = jnp.max(peak, axis=-1, keepdims=True).astype(jnp.float32)
+        scale = amax / q_max
         usable = jnp.isfinite(scale) & (scale > 0)
-        scale = jnp.where(usable, scale, 0.0)
-        inv = jnp.where(usable, 1.0 / jnp.where(usable, scale, 1.0), 0.0)
-        s_ref[rows, :] = scale
+        moe_scale = jnp.where(usable, scale, 0.0)
+        inv = jnp.where(usable, 1.0 / jnp.where(usable, moe_scale, 1.0), 0.0)
+        s_ref[rows, :] = moe_scale
+        shared_scale = None
+        if shared:
+            assert ss_ref is not None
+            shared_scale = jnp.where(scale == 0, jnp.float32(1.0), scale)
+            ss_ref[rows, :] = shared_scale
         first = start * wpr
         for k, cols in enumerate(groups):
             y = y_ref[rows, cols]
@@ -506,6 +529,11 @@ def _sliced_moe_quant_kernel(
             for t in range(4):
                 q32[pl.ds(first + t * wpr + k, slice_rows // 4, stride=lane_blocks)] = (
                     b[t]
+                )
+            if shared:
+                assert sq_ref is not None
+                sq_ref[rows, cols] = _shared_row_quant(
+                    y, shared_scale, q_max, sq_ref.dtype
                 )
 
     _for_each_slice(tile_rows, slice_rows, body)
@@ -554,7 +582,7 @@ def fused_add_rms_norm_quant_moe(
         raise ValueError(f"{rows=} {hidden=} {block_rows=}")
     _check_slices(block_rows, slice_rows)
     if gate is not None:
-        return _quant_moe_router_call(
+        y, x_q, scale, _, _, new_res, logits = _moe_quant_call(
             x,
             residual,
             weight,
@@ -562,8 +590,10 @@ def fused_add_rms_norm_quant_moe(
             eps=eps,
             block_rows=block_rows,
             slice_rows=slice_rows,
+            shared=False,
             interpret=interpret,
         )
+        return y, x_q, scale, new_res, logits
     q_dtype = jnp.float8_e4m3fn
     q_max = float(jnp.finfo(q_dtype).max)
     lane_blocks = hidden // 128
@@ -579,6 +609,7 @@ def fused_add_rms_norm_quant_moe(
             q_max=q_max,
             slice_rows=slice_rows,
             router=False,
+            shared=False,
         )
     else:
         body = functools.partial(_moe_quant_kernel, eps=eps, q_max=q_max)
@@ -605,13 +636,63 @@ def fused_add_rms_norm_quant_moe(
     return y, x_q, scale.reshape(-1), new_res
 
 
-def _quant_moe_router_call(
-    x, residual, weight, gate, *, eps, block_rows, slice_rows, interpret
+@functools.partial(
+    jax.jit, static_argnames=("eps", "block_rows", "slice_rows", "interpret")
+)
+def fused_add_rms_norm_quant_moe_shared(
+    x: jax.Array,
+    residual: jax.Array,
+    weight: jax.Array,
+    *,
+    eps: float,
+    block_rows: int = DEFAULT_BLOCK_ROWS,
+    slice_rows: int = SLICE_ROWS,
+    interpret: bool = False,
 ):
+    """``fused_add_rms_norm_quant_moe`` that also emits ``quantize_tensor(y)``
+    for a second fp8 consumer of ``y``: the shared expert of a MoE layer whose
+    routed op leaves it to the runner (the one-core MoE prefill op).
+
+    Returns ``(y, x_q fp8 [rows, hidden / 128, 128], x_scale f32 [rows],
+    y_q fp8 [rows, hidden], y_scale f32 [rows, 1], new_residual)``:
+    ``(x_q, x_scale)`` bit for bit ``_quantize_rows(y)``, ``(y_q, y_scale)``
+    bit for bit ``quantize_tensor(y, float8_e4m3fn)``. ``y`` is still written:
+    the router reads it. Needs ``slice_rows``.
+    """
     rows, hidden = x.shape
-    experts = gate.shape[0]
-    if not slice_rows or gate.shape != (experts, hidden) or experts % 128:
-        raise ValueError(f"{slice_rows=} {gate.shape=} {hidden=}")
+    if rows % block_rows or hidden % 512 or not slice_rows:
+        raise ValueError(f"{rows=} {hidden=} {block_rows=} {slice_rows=}")
+    _check_slices(block_rows, slice_rows)
+    y, x_q, scale, y_q, y_scale, new_res, _ = _moe_quant_call(
+        x,
+        residual,
+        weight,
+        None,
+        eps=eps,
+        block_rows=block_rows,
+        slice_rows=slice_rows,
+        shared=True,
+        interpret=interpret,
+    )
+    return y, x_q, scale, y_q, y_scale, new_res
+
+
+def _moe_quant_call(
+    x, residual, weight, gate, *, eps, block_rows, slice_rows, shared, interpret
+):
+    """The sliced MoE-quant kernel's call with the router (``gate``) and the
+    shared-expert quant (``shared``) as asked. Returns ``(y | None, x_q,
+    x_scale [rows], y_q | None, y_scale | None, new_residual, logits |
+    None)``."""
+    rows, hidden = x.shape
+    router = gate is not None
+    if not slice_rows:
+        raise ValueError("the router and shared-expert outputs need slice_rows")
+    experts = 0
+    if router:
+        experts = gate.shape[0]
+        if gate.shape != (experts, hidden) or experts % 128:
+            raise ValueError(f"{gate.shape=} {hidden=}")
     q_dtype = jnp.float8_e4m3fn
     q_max = float(jnp.finfo(q_dtype).max)
     lane_blocks = hidden // 128
@@ -619,41 +700,70 @@ def _quant_moe_router_call(
     q_spec = pl.BlockSpec((block_rows, lane_blocks, 128), lambda i: (i, 0, 0))
     s_spec = pl.BlockSpec((block_rows, 1), lambda i: (i, 0))
     w_spec = pl.BlockSpec((1, hidden), lambda i: (0, 0))
-    gate_spec = pl.BlockSpec(
-        (experts, hidden), lambda i: (0, 0), pipeline_mode=pl.Buffered(1)
-    )
-    logits_spec = pl.BlockSpec((block_rows, experts), lambda i: (i, 0))
+    row_out = jax.ShapeDtypeStruct((rows, hidden), x.dtype)
+    scale_out = jax.ShapeDtypeStruct((rows, 1), jnp.float32)
+    in_specs = [row_spec, row_spec, w_spec]
+    args = [x, residual, weight.reshape(1, hidden)]
+    out_specs, out_shape = [], []
+    if not router:
+        out_specs.append(row_spec)
+        out_shape.append(row_out)
+    out_specs += [q_spec, s_spec]
+    out_shape += [jax.ShapeDtypeStruct((rows, lane_blocks, 128), q_dtype), scale_out]
+    if shared:
+        out_specs += [row_spec, s_spec]
+        out_shape += [jax.ShapeDtypeStruct((rows, hidden), q_dtype), scale_out]
+    out_specs.append(row_spec)
+    out_shape.append(row_out)
+    scratch_shapes = _slice_scratch(slice_rows, hidden)
+    name = "fused_add_rmsnorm_quant_moe"
+    if shared:
+        name += "_shared"
+    if router:
+        in_specs.append(
+            pl.BlockSpec(
+                (experts, hidden), lambda i: (0, 0), pipeline_mode=pl.Buffered(1)
+            )
+        )
+        args.append(gate)
+        out_specs.append(pl.BlockSpec((block_rows, experts), lambda i: (i, 0)))
+        out_shape.append(jax.ShapeDtypeStruct((rows, experts), x.dtype))
+        scratch_shapes.append(pltpu.VMEM((block_rows, hidden), x.dtype))
+        name += f"_router_b{block_rows}_h{hidden}_e{experts}"
+    else:
+        name += f"_b{block_rows}_h{hidden}"
     tile = block_rows * hidden * 4
-    x_q, scale, new_res, logits = pl.pallas_call(
-        functools.partial(
-            _sliced_moe_quant_kernel,
-            eps=eps,
-            q_max=q_max,
-            slice_rows=slice_rows,
-            router=True,
-        ),
-        grid=(rows // block_rows,),
-        in_specs=[row_spec, row_spec, w_spec, gate_spec],
-        out_specs=[q_spec, s_spec, row_spec, logits_spec],
-        out_shape=[
-            jax.ShapeDtypeStruct((rows, lane_blocks, 128), q_dtype),
-            jax.ShapeDtypeStruct((rows, 1), jnp.float32),
-            jax.ShapeDtypeStruct((rows, hidden), x.dtype),
-            jax.ShapeDtypeStruct((rows, experts), x.dtype),
-        ],
-        scratch_shapes=[
-            *_slice_scratch(slice_rows, hidden),
-            pltpu.VMEM((block_rows, hidden), x.dtype),
-        ],
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel",),
-            vmem_limit_bytes=min(100 * 1024 * 1024, max(32 * 1024 * 1024, 14 * tile)),
-        ),
-        name=f"fused_add_rmsnorm_quant_moe_router_b{block_rows}_h{hidden}_e{experts}"
-        f"{_slice_suffix(slice_rows)}",
-        interpret=interpret,
-    )(x, residual, weight.reshape(1, hidden), gate)
-    return None, x_q, scale.reshape(-1), new_res, logits
+    outs = list(
+        pl.pallas_call(
+            functools.partial(
+                _sliced_moe_quant_kernel,
+                eps=eps,
+                q_max=q_max,
+                slice_rows=slice_rows,
+                router=router,
+                shared=shared,
+            ),
+            grid=(rows // block_rows,),
+            in_specs=in_specs,
+            out_specs=out_specs,
+            out_shape=out_shape,
+            scratch_shapes=scratch_shapes,
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel",),
+                vmem_limit_bytes=min(
+                    100 * 1024 * 1024, max(32 * 1024 * 1024, 14 * tile)
+                ),
+            ),
+            name=name + _slice_suffix(slice_rows),
+            interpret=interpret,
+        )(*args)
+    )
+    y = None if router else outs.pop(0)
+    x_q, scale = outs.pop(0), outs.pop(0)
+    y_q, y_scale = (outs.pop(0), outs.pop(0)) if shared else (None, None)
+    new_res = outs.pop(0)
+    logits = outs.pop(0) if router else None
+    return y, x_q, scale.reshape(-1), y_q, y_scale, new_res, logits
 
 
 def reference(x, residual, weight, eps):

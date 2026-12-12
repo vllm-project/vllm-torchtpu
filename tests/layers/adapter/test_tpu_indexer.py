@@ -576,6 +576,24 @@ def test_streamidx_block_sizes_mixed_kv_pages():
     )
 
 
+def test_streamidx_block_sizes_mixed_bq():
+    """TPU_STREAMIDX_MIXED_BQ sets the MIXED q block of non-small buckets only."""
+    from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
+        _streamidx_block_sizes,
+    )
+
+    assert _streamidx_block_sizes(4096, 4, None, 64, 16, mixed_bq=256) == (
+        (2, 2, 16),
+        (1, 128, 256),
+    )
+    assert _streamidx_block_sizes(4096, 4, None, 64, None, mixed_bq=None) == (
+        (2, 2, 2),
+        (1, 128, 128),
+    )
+    # The small-bucket pass keeps its own q block.
+    assert _streamidx_block_sizes(64, 4, None, 64, 16, mixed_bq=256)[1] == (1, 128, 4)
+
+
 def test_streamidx_block_sizes_decode_pack():
     """TPU_STREAMIDX_DECODE_PACK picks the small-bucket kv block by bucket
     (T <= 8: 32)."""

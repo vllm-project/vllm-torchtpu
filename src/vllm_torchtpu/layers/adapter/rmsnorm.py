@@ -276,6 +276,62 @@ def _quant_moe_fake(x, residual):
     )
 
 
+_quant_moe_shared_ops: dict[float, object] = {}
+
+
+def _get_quant_moe_shared_op(eps: float):
+    """``_get_quant_moe_op``'s op that also emits the shared expert's fp8
+    activation, ``quantize_tensor(y)`` (built at arming). Returns ``(y, x_q,
+    x_scale, y_q, y_scale, new_residual)``."""
+    key = float(eps)
+    op = _quant_moe_shared_ops.get(key)
+    if op is not None:
+        return op
+    with _ops_lock:
+        op = _quant_moe_shared_ops.get(key)
+        if op is not None:
+            return op
+        tag = f"{float(eps):.3e}".replace(".", "p").replace("-", "m").replace("+", "")
+
+        def fn(
+            x: jax.Array, residual: jax.Array, weight: jax.Array
+        ) -> tuple[jax.Array, ...]:
+            return kernel.fused_add_rms_norm_quant_moe_shared(
+                x, residual, weight, eps=float(eps), slice_rows=kernel.SLICE_ROWS
+            )
+
+        def fake(x, residual, weight):
+            x_q, x_scale, new_res = _quant_moe_fake(x, residual)
+            return (
+                torch.empty_like(x),
+                x_q,
+                x_scale,
+                torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device),
+                torch.empty((x.shape[0], 1), dtype=torch.float32, device=x.device),
+                new_res,
+            )
+
+        op = pallas.jax_op(f"pallas::fused_add_rmsnorm_quant_moe_shared_{tag}", fn)
+        op.register_fake(fake)
+        _quant_moe_shared_ops[key] = op
+        return op
+
+
+def _shared_expert_linear(mlp):
+    """The shared expert's ``gate_up_proj`` when the runner runs it as the
+    per-channel FP8 XLA linear a norm can feed pre-quantized rows; else None."""
+    shared = getattr(mlp, "shared_experts", None)
+    linear = getattr(shared, "gate_up_proj", None)
+    if (
+        linear is None
+        or not _per_channel_fp8_linear(linear)
+        or getattr(linear, FP8_PALLAS_WEIGHT, None) is not None
+        or getattr(linear, PREQUANT_ATTR, None) is not None
+    ):
+        return None
+    return linear
+
+
 _quant_moe_router_ops: dict[float, object] = {}
 
 
@@ -382,7 +438,10 @@ def arm_prequant_moe(model: torch.nn.Module) -> int:
     Call after moe_tp_decode.arm, on the target model only (the drafter's
     norms stay upstream). Pairs only where every bucket the norm's Pallas
     branch takes (`rows > bucket_gate_edge(_min_rows)`) is above the op's
-    prefill cut-over, so a filled slot always meets the prefill kernel.
+    prefill cut-over, so a filled slot always meets the prefill kernel. A
+    FUSED_MOE_PREFILL_NVFP4_ONE_CORE op is paired on its one-core buckets
+    only (`rows > cut-over`), and there the norm also emits the fp8 rows of
+    the shared expert the runner runs beside it.
 
     TPU_FUSED_ADD_RMSNORM_SLICES=2: where the runner's gate is the plain bf16
     matmul, the norm also takes an alias of the gate weight as its own buffer
@@ -393,13 +452,14 @@ def arm_prequant_moe(model: torch.nn.Module) -> int:
     branch."""
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
-    from vllm_torchtpu.layers.adapter import moe_tp_decode_nvfp4
+    from vllm_torchtpu.layers.adapter import moe_prefill_one_core, moe_tp_decode_nvfp4
+    from vllm_torchtpu.layers.adapter.linear_common import get_prequantized_matmul_op
     from vllm_torchtpu.layers.adapter.moe_tp_decode import (
         PREQUANT_MOE_ATTR,
         arm_prequant_op,
     )
 
-    n = routed = 0
+    n = routed = shared = 0
     for layer in model.modules():
         ln_post = getattr(layer, "post_attention_layernorm", None)
         mlp = getattr(layer, "mlp", None)
@@ -414,7 +474,14 @@ def arm_prequant_moe(model: torch.nn.Module) -> int:
         cut_over = arm_prequant_op(experts)
         if cut_over is None:
             cut_over = moe_tp_decode_nvfp4.arm_prequant_op(experts)
-        if cut_over is None or (
+        one_core = None
+        if cut_over is None:
+            # The one-core op takes the rows on any bucket, so the norm's own
+            # `rows > cut_over` test may split its Pallas buckets.
+            one_core = moe_prefill_one_core.arm_prequant_op(experts)
+        if one_core is not None:
+            cut_over = one_core
+        elif cut_over is None or (
             not envs.TPU_PREFILL_SEQ_PARALLEL
             and envs.bucket_gate_edge(ln_post._min_rows) < cut_over
         ):
@@ -424,6 +491,21 @@ def arm_prequant_moe(model: torch.nn.Module) -> int:
         slot = PrequantSlot()
         ln_post._prequant_moe_slot = slot
         setattr(experts, PREQUANT_MOE_ATTR, slot)
+        n += 1
+        if one_core is not None:
+            # The runner runs the shared expert on y too: the norm also emits
+            # its fp8 rows. The gate stays on y: the kernel's own logits are
+            # not bitwise the XLA gate's (its f32 sum order differs).
+            shared_linear = _shared_expert_linear(mlp)
+            if shared_linear is not None:
+                get_prequantized_matmul_op()
+                ln_post._op_quant_moe = _get_quant_moe_shared_op(
+                    ln_post.variance_epsilon
+                )
+                ln_post._prequant_shared_slot = PrequantSlot()
+                setattr(shared_linear, PREQUANT_ATTR, ln_post._prequant_shared_slot)
+                shared += 1
+            continue
         if envs.TPU_FUSED_ADD_RMSNORM_SLICES >= 2:
             gate = _router_gate(runners[0], ln_post.hidden_size)
             if gate is not None:
@@ -436,12 +518,18 @@ def arm_prequant_moe(model: torch.nn.Module) -> int:
                 ln_post._router_slot = PrequantSlot()
                 _read_router_logits(gate, ln_post._router_slot)
                 routed += 1
-        n += 1
     if envs.TPU_FUSED_ADD_RMSNORM_SLICES >= 2:
         logger.info(
             "TPU_FUSED_ADD_RMSNORM_SLICES=2: %d of %d MoE norms compute their "
             "router logits",
             routed,
+            n,
+        )
+    if shared:
+        logger.info(
+            "TPU_FUSED_ADD_RMSNORM_QUANT_MOE: %d of %d MoE norms also feed their "
+            "shared expert's fp8 rows",
+            shared,
             n,
         )
     return n
@@ -830,6 +918,7 @@ class TpuRMSNorm(RMSNorm):
         self._prequant_moe_cut_over = 0
         self._op_quant_moe = None
         self._router_slot = None
+        self._prequant_shared_slot = None
         # TPU_FUSED_NORM_QKVA: set by arm_norm_qkva.
         self._nq_slot = None
         self._nq_ops: dict[Any, Any] = {}
@@ -955,7 +1044,12 @@ class TpuRMSNorm(RMSNorm):
             # on its stage-A prefill kernel; y still feeds the router, unless
             # the norm computed the router logits for the gate.
             assert self._op_quant_moe is not None
-            if self._router_slot is not None:
+            if self._prequant_shared_slot is not None:
+                y, x_q, x_scale, y_q, y_scale, new_res = self._op_quant_moe(
+                    x, residual, self.weight.data
+                )
+                self._prequant_shared_slot.value = (y_q, y_scale)
+            elif self._router_slot is not None:
                 y, x_q, x_scale, new_res, logits = self._op_quant_moe(
                     x, residual, self.weight.data, self._router_weight
                 )

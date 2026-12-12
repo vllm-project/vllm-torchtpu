@@ -458,6 +458,71 @@ def test_runtime_p_is_bitwise_the_width_p(b, n, longest, p):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
+# Range calls whose rows split over P > 1 subcores, where TPU_SC_TOPK_SAMPLED_BOUND
+# applies: the GLM-5.2 PP8 prefill chunk (256 rows of ~100K keys at P = 2), and
+# larger P with fewer rows.
+SAMPLED_BOUND_ROWS = [
+    pytest.param(256, N_1M, 100352, 2, id="p2-b256-n1M"),
+    pytest.param(64, N_1M, 250000, 4, id="p4-b64-n1M"),
+    pytest.param(16, N_1M, 300000, 8, id="p8-b16-n1M"),
+    pytest.param(4, N_1M, 600000, 16, id="p16-b4-n1M"),
+]
+
+
+def _sampled_bound_case(b, n, longest, p, kind, rng):
+    """`_short_rows_case` rows, plus two kinds aimed at the bound's sample (every
+    FILTER_SAMPLE_STRIDE-th chunk of LANES keys): "sample_low" puts the sample far
+    below the rest, so nearly every key passes the bound (more survivors than a
+    subcore keeps); "sample_high" puts the first tenth of the sample far above
+    everything, so fewer than k keys pass. Both must take the fallback."""
+    base = {"sample_low": "random", "sample_high": "random"}.get(kind, kind)
+    scores, row_lengths = _short_rows_case(b, n, longest, p, base, rng)
+    col = np.arange(longest)
+    sampled = (col // LANES) % sc_module.FILTER_SAMPLE_STRIDE == 0
+    if kind == "sample_low":
+        scores[:, :longest][:, sampled] -= 100.0
+    elif kind == "sample_high":
+        scores[:, :longest][:, sampled & (col < longest // 10)] += 100.0
+    return scores, row_lengths
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("b,n,longest,p", SAMPLED_BOUND_ROWS)
+@pytest.mark.parametrize(
+    "kind", ["random", "heavy_ties", "strict_desc", "sample_low", "sample_high"]
+)
+def test_sampled_bound_is_bitwise_the_whole_row(b, n, longest, p, kind):
+    """Selecting on the keys at or above the sampled bound returns exactly what
+    selecting on the whole row returns: the same indices in the same order and
+    the same keys, through the fallback too.
+
+    The survivors keep their column order and hold every boundary tie, so the
+    lowest-column tie rule picks the same keys.
+    """
+    k = 2048
+    assert _batch_partition(b, n, k) < p
+    scores, row_lengths = _sampled_bound_case(
+        b, n, longest, p, kind, np.random.default_rng(SEED)
+    )
+    s, lens = jnp.asarray(scores), jnp.asarray(row_lengths)
+
+    def run(sampled_bound):
+        return sparsecore_topk(
+            s,
+            k,
+            lens,
+            return_scores=True,
+            one_subcore_capacity=0,
+            runtime_p=True,
+            sampled_bound=sampled_bound,
+        )
+
+    got, want = run(True), run(False)
+    assert _mismatch(scores, np.asarray(got[0]), k, row_lengths) is None
+    for g, w in zip(got, want):
+        np.testing.assert_array_equal(np.asarray(g), np.asarray(w))
+
+
 @pytest.mark.parametrize(
     "b,n,expected",
     [

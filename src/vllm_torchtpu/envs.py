@@ -253,6 +253,7 @@ if TYPE_CHECKING:
     TPU_SC_TOPK_COOP_MERGE: bool = True
     TPU_SC_TOPK_ONE_SUBCORE_CAPACITY: int = 0
     TPU_SC_TOPK_RUNTIME_P: bool = False
+    TPU_SC_TOPK_SAMPLED_BOUND: bool = True
     TPU_SC_TOPK_SPREAD_PICK: bool = False
     TPU_DCP_INDEXER_SMALL_AG: bool = True
     TPU_DCP_INDEXER_A2A_SMALL_COLL: bool = False
@@ -260,6 +261,7 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_CHUNK_TOKENS: int | None = None
     TPU_STREAMIDX_SKIP_EMPTY_DECODE_CHUNKED: bool = False
     TPU_STREAMIDX_MIXED_KV_PAGES: int | None = None
+    TPU_STREAMIDX_MIXED_BQ: int | None = None
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
     TPU_MOE_FP8_ALL_GATHER: bool = False
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
@@ -2282,6 +2284,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_STREAMIDX_MIXED_KV_PAGES": env_positive_int_or_none(
         "TPU_STREAMIDX_MIXED_KV_PAGES"
     ),
+    # Queries per block of that MIXED pass, for the same buckets. Unset keeps
+    # the default 128. 256 halves the KV blocks each query block re-reads and
+    # the grid steps: GLM-5.2 PP8 prefill (DCP1), 4096-token bucket, 97k/123k
+    # keys, with TPU_STREAMIDX_MIXED_KV_PAGES=16: -10.5%/-11.0% per indexer
+    # call (score + SparseCore top-k); scores bit-identical.
+    "TPU_STREAMIDX_MIXED_BQ": env_positive_int_or_none("TPU_STREAMIDX_MIXED_BQ"),
     # DCP indexer top-k, all-gather merge, T <= 32 tokens: all-gather each
     # rank's candidate scores flat ([T * k] -> [dcp * T * k], rank-major) and
     # let the SparseCore merge read each row's dcp pieces in place, instead of
@@ -2322,6 +2330,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_SC_TOPK_COOP_V2's level loop and gather, even on shapes where that
     # path would apply. Bitwise identical. Off by default.
     "TPU_SC_TOPK_RUNTIME_P": env_bool("TPU_SC_TOPK_RUNTIME_P", default=False),
+    # With TPU_SC_TOPK_RUNTIME_P, rows split over P > 1 subcores: select on the
+    # keys at or above a bound sampled from each row, compacted in column order,
+    # instead of on the whole row (`sparsecore_topk` module docstring, 8). GLM-5.2
+    # PP8 prefill, 256 rows of 100K keys: 398 -> 263 us per call. Bitwise
+    # identical.
+    "TPU_SC_TOPK_SAMPLED_BOUND": env_bool("TPU_SC_TOPK_SAMPLED_BOUND", default=True),
     # sparsecore_topk_dcp: after each level's histogram exchange, every vector
     # subcore of the owner rank sums and picks the bucket of its share of the
     # owned rows (row i on subcore i % 16), instead of the owner subcore doing
@@ -3233,7 +3247,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # convert passes (#1935 trial 4). Bit-identical to the kernel's own
     # quantization. Only where the Pallas norm already runs and its rows
     # threshold is at or above the layer's prefill cut-over; buckets where the
-    # stage-A build does not serve (blocked mode) quantize as before.
+    # stage-A build does not serve (blocked mode) quantize as before. A layer
+    # FUSED_MOE_PREFILL_NVFP4_ONE_CORE armed is paired on its one-core buckets
+    # (T above its gate), and the norm also emits its shared expert's
+    # quantize_tensor rows; its gate keeps the XLA matmul on y.
     "TPU_FUSED_ADD_RMSNORM_QUANT_MOE": env_bool("TPU_FUSED_ADD_RMSNORM_QUANT_MOE"),
     # With TPU_FUSED_ADD_RMSNORM: how the Pallas norm bodies walk a 256-row tile.
     # 0 = each step over the whole tile at once (two f32 tile arrays spill to
