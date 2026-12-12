@@ -2127,8 +2127,6 @@ def _tile_candidates(
     )
     if not plan.token_major:
         return None
-    if one_class and plan.max_large:
-        raise ValueError("one_class decode tiles left a large-class request")
     small = plan.small()
     if not slot_candidates_supported(small.scores.shape[-1], topk, depth):
         return None

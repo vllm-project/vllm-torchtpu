@@ -136,8 +136,12 @@ def test_live_tail_matches_full(live_rows, pair):
     full = np.asarray(msa_dcp.decode_candidates_packed(scores, pos, **kw))
     live = np.asarray(
         msa_dcp.decode_candidates_packed(
-            scores, pos, live_rows=jnp.int32(live_rows), static_rows=128, pair=pair,
-            **kw
+            scores,
+            pos,
+            live_rows=jnp.int32(live_rows),
+            static_rows=128,
+            pair=pair,
+            **kw,
         )
     )
     np.testing.assert_array_equal(
