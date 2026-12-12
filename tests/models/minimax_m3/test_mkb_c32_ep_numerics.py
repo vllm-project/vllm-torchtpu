@@ -177,6 +177,15 @@ def test_c32_ep_op_overlap_knobs_same_bits():
     assert np.array_equal(mo2, mo) and np.array_equal(res2, res)
 
 
+def test_c32_ep_op_f32_shared_scales_same_bits():
+    """arm's f32 shared-scale copies (mkb_c32_ep.persist_f32_scales): the same bits as the bf16 scales."""
+    t, valid = 48, 45
+    o, (mo, res), _ = _pair(t, valid, seed=t)
+    o32 = dict(o, sh_s1=o["sh_s1"].astype(F32), sh_s2=o["sh_s2"].astype(F32))
+    mo2, res2 = _run_mkb(o32, t, valid)
+    assert np.array_equal(mo2, mo) and np.array_equal(res2, res)
+
+
 def test_negative_controls():
     t, valid = 48, 45
     o, (mo, _), (smo, _) = _pair(t, valid, seed=t)

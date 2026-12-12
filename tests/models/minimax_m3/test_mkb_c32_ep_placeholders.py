@@ -259,6 +259,9 @@ def _inner(norm_hoist, ep_buckets=EP_BUCKETS):
         plan.ep_buckets = tuple(ep_buckets)
         plan.ep_windows = ep.windows(ep_buckets, NUM_TOKENS)  # arm: the runner's compile buckets
         plan.ep_by_attn = {ly.self_attn.layer_id: ("c32ep", "cfg") for ly in inner.layers if ly.is_moe_layer}
+        for ly in inner.layers:  # arm's per-layer step: f32 shared-scale copies (read via the anchor list)
+            if ly.is_moe_layer:
+                ep.persist_f32_scales(ly)
     inner.__dict__[mb.PLAN_ATTR] = plan
     return inner, plan
 
@@ -329,6 +332,25 @@ def test_c32_ep_op_runs_only_on_its_buckets(env):
         torch._dynamo.mark_dynamic(args[1], 0)
         torch.compile(fn, backend="eager", fullgraph=True)(*args)
         assert len(EP_CALLS) == (n_moe if t in EP_BUCKETS else 0), (t, EP_CALLS)
+
+
+def test_c32_ep_f32_shared_scales(env):
+    """arm registers exact f32 copies of the shared bf16 scales; the op and the anchor-coverage list take them."""
+    inner, plan = _inner(env)
+    n = 0
+    for ly in inner.layers:
+        if not ly.is_moe_layer:
+            continue
+        sh = ly.block_sparse_moe.shared_experts
+        for lin in (sh.gate_up_proj, sh.down_proj):
+            s32 = ep.shared_scale(lin)
+            assert s32 is lin._buffers[ep.SCALE_F32] and s32.dtype == torch.float32
+            assert torch.equal(s32, lin.weight_scale.float())
+            n += 1
+        ops = ep.operands_of(ly)
+        assert ops[4] is ep.shared_scale(sh.gate_up_proj) and ops[6] is ep.shared_scale(sh.down_proj)
+    assert n > 0
+    ep.persist_f32_scales(inner.layers[-1])  # idempotent
 
 
 def test_c32_ep_off_is_unchanged(env):

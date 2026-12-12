@@ -360,6 +360,27 @@ def cfg_for(layer: Any, axis: str, n: int, forms: Mapping[int, EpForm]) -> EpCfg
                  chunk=chunk, forms=tuple(sorted(forms.items())))
 
 
+SCALE_F32 = "_mkb_scale_f32"  # f32 copy of a shared linear's bf16 weight_scale (persist_f32_scales)
+
+
+def persist_f32_scales(layer: Any) -> None:
+    """Register an f32 copy of the shared experts' bf16 weight scales (gate_up / down) on their linears. Kernel A
+    takes f32 scales: passed bf16, ep_moe widens them in the graph, 2 TensorCore converts (+ their VMEM staging) per
+    layer per step; the copy is exact (bf16 -> f32), so the op keeps its bits. A buffer on the layer: the anchor list
+    (mkb_backbone._anchor_operands: every site layer's buffers) reads it in the served trace too."""
+    sh = layer.block_sparse_moe.shared_experts
+    for lin in (sh.gate_up_proj, sh.down_proj):
+        s = lin.weight_scale
+        if s.dtype != torch.float32 and lin._buffers.get(SCALE_F32) is None:
+            lin.register_buffer(SCALE_F32, s.detach().to(torch.float32), persistent=False)
+
+
+def shared_scale(lin: Any) -> torch.Tensor:
+    """The scale operand the op takes for a shared linear: the f32 copy when armed, else weight_scale."""
+    s = lin._buffers.get(SCALE_F32)
+    return lin.weight_scale if s is None else s
+
+
 def arm(plan: Any, layers: list, armed: Any, n: int) -> int:
     """mkb_backbone._arm_attn_c32's C32_EP step: one op for every EP layer (keyed on EpCfg), plan.ep_by_attn =
     {attention layer_id: op key}, plan.ep_buckets. Raises when a listed bucket or any MoE layer cannot be served
@@ -409,6 +430,7 @@ def arm(plan: Any, layers: list, armed: Any, n: int) -> int:
         if start is not None and int(start) != tp_rank * c.groups:
             raise RuntimeError(f"{name}: layer {i} experts_start {int(start)} != rank {tp_rank} x {c.groups} slots (the "
                                "op takes rank x slots from its mesh index)")
+        persist_f32_scales(ly)
         key = ("c32ep", c)
         if key not in plan.ops:
             plan.ops[key] = build_op(plan.mesh, c, tabs, f"pallas::minimax_m3_mkb_c32ep_{len(plan.ops)}")
@@ -497,7 +519,7 @@ def forward(layer: Any, step: dict, xa: torch.Tensor, residual: torch.Tensor) ->
     gu, dn = shared.gate_up_proj, shared.down_proj
     op = plan.ops[plan.ep_by_attn[layer.self_attn.layer_id]]
     return op(xa, residual, norm_hoist.hoisted_weight(layer.post_attention_layernorm), mega_moe.router_weight(moe),
-              moe.e_score_correction_bias, gu.weight, gu.weight_scale, dn.weight, dn.weight_scale,
+              moe.e_score_correction_bias, gu.weight, shared_scale(gu), dn.weight, shared_scale(dn),
               routed.w13_weight, routed.w13_weight_scale, routed.w2_weight, routed.w2_weight_scale,
               moe_redundant.served_table(routed), mega_moe._padding(xa.shape[0], xa.device))
 
@@ -511,8 +533,8 @@ def operands_of(layer: Any) -> list[torch.Tensor]:
     routed = moe.experts.routed_experts
     sh = moe.shared_experts
     out = [norm_hoist.hoisted_weight(layer.post_attention_layernorm), mega_moe.router_weight(moe),
-           moe.e_score_correction_bias, sh.gate_up_proj.weight, sh.gate_up_proj.weight_scale, sh.down_proj.weight,
-           sh.down_proj.weight_scale, routed.w13_weight, routed.w13_weight_scale, routed.w2_weight,
+           moe.e_score_correction_bias, sh.gate_up_proj.weight, shared_scale(sh.gate_up_proj), sh.down_proj.weight,
+           shared_scale(sh.down_proj), routed.w13_weight, routed.w13_weight_scale, routed.w2_weight,
            routed.w2_weight_scale]
     mv = moe_redundant.served_table(routed)
     return out + ([mv] if mv is not None else [])
