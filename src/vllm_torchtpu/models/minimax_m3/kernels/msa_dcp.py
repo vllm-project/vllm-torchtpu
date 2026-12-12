@@ -1195,7 +1195,7 @@ def _merge_sorted_t(lists, topk: int) -> tuple[jax.Array, jax.Array]:
     two lists' first `topk` are the better of ``A[i]`` and ``B[topk - 1 -
     i]``, a bitonic list that half-cleaners of `topk / 2` .. 1 rows sort, so
     the picks take ``log2(topk) + 1`` dependent compare-exchanges per level
-    where `_merge_lists_t` takes `topk` dependent max / min reductions."""
+    where `merge_lists_t` takes `topk` dependent max / min reductions."""
     rows = jax.lax.broadcasted_iota(jnp.int32, lists[0][0].shape, 0)
 
     def ahead(sa, ba, sb, bb):
