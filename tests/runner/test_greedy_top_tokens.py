@@ -585,6 +585,17 @@ def test_runner_topk_candidates_step_choice(monkeypatch):
     runner._repetition_penalty = SimpleNamespace(active=lambda _batch: False)
     assert runner._topk_candidates_this_step()
 
+    # A request with logprob_token_ids and no logprobs: sample_tokens computes
+    # those logprobs from the full logits, and asserts that no packed-candidate
+    # step needs logprobs.
+    runner.input_batch, runner.requests = _batch(
+        sampled, logprob_token_ids={"r0": [1, 2]}
+    )
+    assert runner.input_batch.max_num_logprobs is None
+    assert not runner._topk_candidates_this_step()
+    runner.input_batch, runner.requests = _batch(sampled)
+    assert runner._topk_candidates_this_step()
+
     # An engine that runs main's distributed sampling samples the step there.
     runner._distributed_sampling_owner = runner._greedy_head_owner
     assert not runner._topk_candidates_this_step()
@@ -1269,9 +1280,17 @@ def test_topk_candidates_step_eligible():
 
     # Pure greedy uses greedy_top_tokens.step_eligible instead.
     assert not greedy_top_tokens.topk_candidates_step_eligible(*_batch(greedy, greedy))
-    # Logprobs require full logits.
+    # Logprobs require full logits, the logprobs of named token ids too (a
+    # request with logprob_token_ids and no logprobs leaves max_num_logprobs
+    # None); an empty id list asks for none.
     assert not greedy_top_tokens.topk_candidates_step_eligible(
         *_batch(top20, max_num_logprobs=1)
+    )
+    assert not greedy_top_tokens.topk_candidates_step_eligible(
+        *_batch(top20, logprob_token_ids={"r0": [1, 2]})
+    )
+    assert greedy_top_tokens.topk_candidates_step_eligible(
+        *_batch(top20, logprob_token_ids={"r0": []})
     )
     # Unbounded top_k or top_k > 32 falls back to full logits.
     assert not greedy_top_tokens.topk_candidates_step_eligible(*_batch(top20, top64))

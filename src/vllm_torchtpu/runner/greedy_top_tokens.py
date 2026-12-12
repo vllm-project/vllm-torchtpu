@@ -1151,7 +1151,11 @@ def topk_candidates_step_eligible(
     TP shard's top-32 tokens, so both ``top_k`` and ``top_p`` masking over the
     ``32 * tp_size`` candidates are exact.
     """
-    if input_batch.all_greedy or input_batch.max_num_logprobs is not None:
+    if (
+        input_batch.all_greedy
+        or input_batch.max_num_logprobs is not None
+        or token_id_logprobs.has_active(input_batch.logprob_token_ids)
+    ):
         return False
     has_req = False
     for req_id in input_batch.req_ids:
