@@ -84,6 +84,7 @@ def _make_scheduler(
     raise_on_lookup: bool = False,
     tier_warmth: bool = False,
     connector: object | None = None,
+    max_wait_s: float = 0.0,
 ) -> PrefixAwareScheduler:
     s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
     q = FCFSRequestQueue()
@@ -98,6 +99,7 @@ def _make_scheduler(
     s._paw_prompt_tokens = 0
     s._paw_scoring_broken = False
     s._init_tier_warmth(tier_warmth)
+    s._init_aging(max_wait_s)
     s.connector = connector
     s._tier = None
     s._tier_prefix_by_request = {}
@@ -201,6 +203,67 @@ def _offload_connector(
 
 def test_default_knobs():
     assert PrefixAwareScheduler.WINDOW == 64
+    assert PrefixAwareScheduler.TIER_PROBE_MAX_CHUNKS == 64
+    assert PrefixAwareScheduler.MAX_WAIT_S == 0.0
+
+
+def test_env_knobs(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.delenv("TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS", raising=False)
+    monkeypatch.delenv("TPU_PREFIX_AWARE_MAX_WAIT_S", raising=False)
+    assert envs.TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS == 64
+    assert envs.TPU_PREFIX_AWARE_MAX_WAIT_S == 0.0
+    monkeypatch.setenv("TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS", "256")
+    monkeypatch.setenv("TPU_PREFIX_AWARE_MAX_WAIT_S", "60")
+    assert envs.TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS == 256
+    assert envs.TPU_PREFIX_AWARE_MAX_WAIT_S == 60.0
+
+
+def test_aging_admits_a_long_waiting_cold_request_first():
+    now = time.time()
+    r_old = _make_request("old", num_tokens=600_000, arrival_time=now - 120)
+    r_new = _make_request("new", num_tokens=1000, arrival_time=now - 1)
+    warmth = {"old": 0, "new": 900}
+
+    s = _make_scheduler([r_old, r_new], warmth)
+    assert [r.request_id for r in s._select_waiting_queue_for_scheduling()] == [
+        "new",
+        "old",
+    ]
+    assert s._paw_aged == 0
+
+    s = _make_scheduler([r_old, r_new], warmth, max_wait_s=60.0)
+    assert [r.request_id for r in s._select_waiting_queue_for_scheduling()] == [
+        "old",
+        "new",
+    ]
+    assert s._paw_aged == 1
+
+
+def test_aged_requests_admit_oldest_first():
+    now = time.time()
+    r_warm = _make_request("warm_aged", num_tokens=5000, arrival_time=now - 90)
+    r_cold = _make_request("cold_older", num_tokens=5000, arrival_time=now - 200)
+    r_fresh = _make_request("fresh_warm", num_tokens=5000, arrival_time=now - 1)
+    s = _make_scheduler(
+        [r_warm, r_cold, r_fresh],
+        {"warm_aged": 4000, "cold_older": 0, "fresh_warm": 4999},
+        max_wait_s=60.0,
+    )
+    order = [r.request_id for r in s._select_waiting_queue_for_scheduling()]
+    assert order[0] == "cold_older"
+
+
+def test_preempted_still_outranks_aged():
+    now = time.time()
+    r_aged = _make_request("aged", num_tokens=5000, arrival_time=now - 300)
+    r_pre = _make_request(
+        "preempted", num_tokens=5000, arrival_time=now - 1, num_preemptions=1
+    )
+    s = _make_scheduler([r_aged, r_pre], {"aged": 0, "preempted": 0}, max_wait_s=60.0)
+    order = [r.request_id for r in s._select_waiting_queue_for_scheduling()]
+    assert order == ["preempted", "aged"]
 
 
 def test_promotes_warmest_within_window():
@@ -507,6 +570,19 @@ def test_tier_probe_caps_chunks_in_one_store_probe():
     assert manager.probed == [
         [_chunk_key(r, c) for c in range(s.TIER_PROBE_MAX_CHUNKS)]
     ]
+
+
+def test_tier_probe_cap_follows_the_instance_setting():
+    now = time.time()
+    r = _hashed_request("r", num_tokens=200 * 4096, arrival_time=now)
+    manager = _FakeTierManager(keys=[_chunk_key(r, c) for c in range(200)])
+    s = _make_scheduler(
+        [r], {"r": 0}, tier_warmth=True, connector=_offload_connector(manager)
+    )
+    s.TIER_PROBE_MAX_CHUNKS = 160
+    assert s._prefix_warmth(r) == 160 * 4096
+    assert manager.calls == 1
+    assert len(manager.probed[0]) == 160
 
 
 def test_tier_probe_asks_for_the_chunks_past_the_hbm_hit():
@@ -966,12 +1042,16 @@ def short_first_scheduler(
     short_step: bool = False,
     compile_sizes: tuple[int, ...] = (16, CHUNK, 2 * CHUNK, BUDGET),
     num_blocks: int = 4000,
+    take_oldest: bool = False,
 ) -> PrefixAwareScheduler:
     monkeypatch.setenv(
         "TPU_PREFIX_AWARE_SHORT_PROMPTS",
         ("first-short-step" if short_step else "first") if on else "off",
     )
     monkeypatch.setenv("TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX", "1" if hold else "0")
+    monkeypatch.setenv(
+        "TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK", "1" if take_oldest else "0"
+    )
     return make_scheduler(
         follow,
         budget=budget,
@@ -1060,16 +1140,26 @@ def test_an_unknown_short_prompts_mode_is_refused(monkeypatch):
         make_scheduler(False)
 
 
+@pytest.mark.parametrize("take_oldest", [False, True])
 @pytest.mark.parametrize("short_step", [False, True])
-def test_long_prefills_alone_keep_the_whole_budget(monkeypatch, short_step):
-    scheduler = short_first_scheduler(monkeypatch, short_step=short_step)
+def test_long_prefills_alone_keep_the_whole_budget(
+    monkeypatch, short_step, take_oldest
+):
+    scheduler = short_first_scheduler(
+        monkeypatch, short_step=short_step, take_oldest=take_oldest
+    )
     two_long_prefills(scheduler)
     assert step(scheduler) == {"long1": CHUNK, "long2": CHUNK}
 
 
+@pytest.mark.parametrize("take_oldest", [False, True])
 @pytest.mark.parametrize("short_step", [False, True])
-def test_a_waiting_long_prompt_gets_no_reservation(monkeypatch, short_step):
-    scheduler = short_first_scheduler(monkeypatch, short_step=short_step)
+def test_a_waiting_long_prompt_gets_no_reservation(
+    monkeypatch, short_step, take_oldest
+):
+    scheduler = short_first_scheduler(
+        monkeypatch, short_step=short_step, take_oldest=take_oldest
+    )
     two_long_prefills(scheduler)
     add(scheduler, "other", SHORT + 25, first_token=50_000)
     assert step(scheduler) == {"long1": CHUNK, "long2": CHUNK}
@@ -1110,6 +1200,48 @@ def test_the_oldest_long_prefill_keeps_its_full_chunk(monkeypatch):
     for i in range(3):
         add(scheduler, f"s{i}", 47, first_token=50_000 + 100 * i)
     assert step(scheduler) == {"long1": CHUNK, "long2": CHUNK - 47, "s0": 47}
+
+
+@pytest.mark.parametrize("short_step", [False, True])
+def test_a_short_prompt_behind_a_short_prefill_takes_the_oldest_long_chunk(
+    monkeypatch, short_step
+):
+    off = short_first_scheduler(monkeypatch, short_step=short_step)
+    on = short_first_scheduler(monkeypatch, short_step=short_step, take_oldest=True)
+    for scheduler in (off, on):
+        two_long_prefills(scheduler)
+        add(scheduler, "s1", 2 * CHUNK + 60, first_token=50_000)
+        step(scheduler)
+        add(scheduler, "s2", 31, first_token=60_000)
+    assert step(off) == {"long1": CHUNK, "s1": CHUNK}
+    assert step(on) == {"long1": CHUNK - 31, "s1": CHUNK, "s2": 31}
+
+
+def test_waiting_short_prompts_take_the_oldest_long_chunk(monkeypatch):
+    scheduler = short_first_scheduler(monkeypatch, take_oldest=True)
+    two_long_prefills(scheduler)
+    for i in range(3):
+        add(scheduler, f"s{i}", 47, first_token=50_000 + 100 * i)
+    assert step(scheduler) == {"long1": 2 * CHUNK - 2 * 47, "s0": 47, "s1": 47}
+    assert step(scheduler) == {"long1": CHUNK, "long2": CHUNK - 47, "s2": 47}
+    assert step(scheduler) == {"long1": CHUNK, "long2": CHUNK}
+
+
+def test_short_prompts_take_the_oldest_long_chunk_only_with_short_prompts_first(
+    monkeypatch,
+):
+    with pytest.raises(NotImplementedError, match="short prompts first"):
+        short_first_scheduler(monkeypatch, on=False, take_oldest=True)
+
+
+def test_a_long_prefill_a_prompt_waits_for_keeps_its_chunk_from_short_prompts(
+    monkeypatch,
+):
+    scheduler = short_first_scheduler(monkeypatch, hold=True, take_oldest=True)
+    two_long_prefills(scheduler)
+    add(scheduler, "child", 2000 + 16, first_token=30_000)
+    add(scheduler, "short", 31, first_token=50_000)
+    assert step(scheduler) == {"long1": CHUNK - 31, "long2": CHUNK, "short": 31}
 
 
 def test_fewest_uncached_tokens_go_first(monkeypatch):
@@ -1185,14 +1317,21 @@ def test_no_free_sequence_slot_means_no_reservation(monkeypatch):
     assert step(scheduler) == {"long1": CHUNK, "long2": CHUNK}
 
 
+@pytest.mark.parametrize("take_oldest", [False, True])
 @pytest.mark.parametrize("short_step", [False, True])
 @pytest.mark.parametrize("follow", [False, True])
-def test_every_prompt_token_is_computed_once(monkeypatch, follow, short_step):
+def test_every_prompt_token_is_computed_once(
+    monkeypatch, follow, short_step, take_oldest
+):
     rng = random.Random(0)
     sizes = [2, 22, 59, CHUNK + 1, 156, SHORT, SHORT + 1, 937]
     prompts = {f"r{i}": rng.choice(sizes) for i in range(24)}
     scheduler = short_first_scheduler(
-        monkeypatch, follow=follow, max_num_seqs=6, short_step=short_step
+        monkeypatch,
+        follow=follow,
+        max_num_seqs=6,
+        short_step=short_step,
+        take_oldest=take_oldest,
     )
     computed = dict.fromkeys(prompts, 0)
     pending = list(prompts.items())

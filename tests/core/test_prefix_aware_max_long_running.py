@@ -17,6 +17,7 @@ import random
 import time
 from collections import Counter, deque
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -35,12 +36,14 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
 )
+from vllm.v1.kv_offload.base import make_offload_key
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
+from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
 
 BLOCK = 16
 STEP_BUDGET = 4096
@@ -82,6 +85,9 @@ def _make_scheduler(
     short_prompts: str = "off",
     hold: bool = False,
     follow: bool = False,
+    take_oldest: bool = False,
+    tier_warmth: bool = False,
+    max_wait_s: float = 0.0,
     budget: int = STEP_BUDGET,
     chunk: int = 2048,
     max_num_seqs: int = 16,
@@ -91,11 +97,16 @@ def _make_scheduler(
     compile_sizes: list[int] | None = None,
 ) -> PrefixAwareScheduler:
     monkeypatch.setenv("TPU_PREFIX_AWARE_MAX_LONG_RUNNING", str(max_long_running))
+    monkeypatch.setenv("TPU_PREFIX_AWARE_LONG_TOKENS", str(long_tokens))
     monkeypatch.setenv("TPU_PREFIX_AWARE_STEP_FILL", "1" if step_fill else "0")
     monkeypatch.setenv("TPU_PREFIX_AWARE_SHORT_PROMPTS", short_prompts)
     monkeypatch.setenv("TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX", "1" if hold else "0")
     monkeypatch.setenv("VLLM_TPU_FOLLOW_SHARED_PREFIX", "1" if follow else "0")
-    monkeypatch.setenv("TPU_PREFIX_AWARE_TIER_WARMTH", "0")
+    monkeypatch.setenv(
+        "TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK", "1" if take_oldest else "0"
+    )
+    monkeypatch.setenv("TPU_PREFIX_AWARE_TIER_WARMTH", "1" if tier_warmth else "0")
+    monkeypatch.setenv("TPU_PREFIX_AWARE_MAX_WAIT_S", str(max_wait_s))
 
     model_config = ModelConfig(
         model=model_dir,
@@ -144,15 +155,13 @@ def _make_scheduler(
             )
         ],
     )
-    scheduler = PrefixAwareScheduler(
+    return PrefixAwareScheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=BLOCK,
         log_stats=True,
     )
-    scheduler.long_prefill_tokens = long_tokens
-    return scheduler
 
 
 def _prompt(seed: int, num_tokens: int) -> list[int]:
@@ -325,13 +334,17 @@ def _run_pipelined(
 
 def test_env_defaults_and_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TPU_PREFIX_AWARE_MAX_LONG_RUNNING", raising=False)
+    monkeypatch.delenv("TPU_PREFIX_AWARE_LONG_TOKENS", raising=False)
     monkeypatch.delenv("TPU_PREFIX_AWARE_STEP_FILL", raising=False)
     assert envs.TPU_PREFIX_AWARE_MAX_LONG_RUNNING == 0
+    assert envs.TPU_PREFIX_AWARE_LONG_TOKENS == 8192
     assert envs.TPU_PREFIX_AWARE_STEP_FILL is False
 
     monkeypatch.setenv("TPU_PREFIX_AWARE_MAX_LONG_RUNNING", "1")
+    monkeypatch.setenv("TPU_PREFIX_AWARE_LONG_TOKENS", "4096")
     monkeypatch.setenv("TPU_PREFIX_AWARE_STEP_FILL", "1")
     assert envs.TPU_PREFIX_AWARE_MAX_LONG_RUNNING == 1
+    assert envs.TPU_PREFIX_AWARE_LONG_TOKENS == 4096
     assert envs.TPU_PREFIX_AWARE_STEP_FILL is True
 
 
@@ -451,7 +464,7 @@ def test_max_long_running_bounds_peak_concurrent_prefills_and_hbm_blocks(
 # ---------------------------------------------------------------------------
 
 
-def test_short_and_medium_warm_turns_bypass_queued_long_prefills(
+def test_short_and_medium_warm_turns_bypass_queued_and_aged_long_prefills(
     model_dir: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sched = _make_scheduler(
@@ -459,6 +472,7 @@ def test_short_and_medium_warm_turns_bypass_queued_long_prefills(
         monkeypatch,
         max_long_running=1,
         long_tokens=8192,
+        max_wait_s=30.0,
         chunk=2048,
         budget=STEP_BUDGET,
     )
@@ -469,7 +483,7 @@ def test_short_and_medium_warm_turns_bypass_queued_long_prefills(
         _step_sync(sched)
 
     now = time.time()
-    # Enqueue 4 cold 32K long prefills.
+    # Enqueue 4 cold 32K long prefills, with L1..L3 already aged past MAX_WAIT_S!
     sched.add_request(_make_request("L0", _prompt(301, 32_768), arrival_time=now - 100))
     for i in (1, 2, 3):
         sched.add_request(
@@ -480,7 +494,7 @@ def test_short_and_medium_warm_turns_bypass_queued_long_prefills(
     assert _step_sync(sched) == {"L0": 4096}
 
     # Now enqueue a short warm turn (2048 uncached <= 8192) and an exact-boundary
-    # medium warm turn (8192 uncached <= 8192), arriving much later than L1..L3.
+    # medium warm turn (8192 uncached <= 8192), arriving much later than aged L1..L3.
     sched.add_request(
         _make_request(
             "short_warm",
@@ -508,6 +522,221 @@ def test_short_and_medium_warm_turns_bypass_queued_long_prefills(
         assert set(st) == {"L0", "medium_warm"}
         assert all(f"L{i}" not in st for i in (1, 2, 3))
     assert "medium_warm" not in sched.requests  # finished before L1..L3 even started!
+
+
+@pytest.mark.parametrize("short_mode", ["off", "first", "first-short-step"])
+def test_tier_warmth_admits_offload_warm_turns_and_initiates_async_kv_load(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch, short_mode: str
+) -> None:
+    from vllm.v1.outputs import KVConnectorOutput
+
+    sched = _make_scheduler(
+        model_dir,
+        monkeypatch,
+        max_long_running=1,
+        long_tokens=8192,
+        short_prompts=short_mode,
+        take_oldest=(short_mode == "first"),
+        tier_warmth=True,
+        chunk=2048,
+        budget=STEP_BUDGET,
+        compile_sizes=[16, 2048, STEP_BUDGET],
+    )
+    # Attach a fake Raiden offload connector:
+    # - `tier_short`: 40,960 prompt tokens with 9 chunks (36,864 tokens) warm in CPU
+    #   tier -> 4,096 uncached tokens (<= 8,192: warm short continuation turn!)
+    # - `tier_long`: 40,960 prompt tokens with 6 chunks (24,576 tokens) warm in CPU
+    #   tier -> 16,384 uncached tokens (> 8,192: still long, warmer than 40,960 cold)
+    tier_short = _make_request("tier_short", _prompt(500, 40_960))
+    tier_long = _make_request("tier_long", _prompt(501, 40_960))
+    cold_long = _make_request("cold_long", _prompt(502, 40_960))
+    hashes_per_chunk = 4096 // BLOCK
+    warm_keys = {
+        make_offload_key(tier_short.block_hashes[(c + 1) * hashes_per_chunk - 1], 0)
+        for c in range(9)
+    } | {
+        make_offload_key(tier_long.block_hashes[(c + 1) * hashes_per_chunk - 1], 0)
+        for c in range(6)
+    }
+
+    class _FakeManager:
+        def probe_warm_chunks(self, keys):
+            n = 0
+            for k in keys:
+                if k not in warm_keys:
+                    break
+                n += 1
+            return n
+
+    class _FakeAsyncOffloadConnector:
+        supports_divergent_local_hybrid_hits = False
+        requires_kv_delivery = False
+
+        def __init__(self, offload_sched):
+            self.connector_scheduler = offload_sched
+
+        def on_new_request(self, request: Request) -> None:
+            pass
+
+        def get_num_new_matched_tokens(
+            self, request: Request, num_computed_tokens: int
+        ) -> tuple[int, bool]:
+            if request.request_id == "tier_short":
+                return 36_864 - num_computed_tokens, True
+            if request.request_id == "tier_long":
+                return 24_576 - num_computed_tokens, True
+            return 0, False
+
+        def update_state_after_alloc(
+            self, request: Request, blocks, num_external_tokens: int
+        ) -> None:
+            pass
+
+        def build_connector_meta(self, scheduler_output):
+            return None
+
+        def update_connector_output(self, connector_output) -> None:
+            pass
+
+        def has_pending_push_work(self) -> bool:
+            return False
+
+        def get_kv_connector_stats(self):
+            return None
+
+        def take_events(self):
+            return ()
+
+        def request_finished(self, request: Request, block_ids):
+            return False, None
+
+        def request_finished_all_groups(self, request: Request, block_ids):
+            return False, None
+
+    group = SimpleNamespace(
+        group_idx=0,
+        tokens_per_chunk=4096,
+        hashes_per_chunk=hashes_per_chunk,
+        is_eagle_group=False,
+    )
+    offload_sched = TPURaidenOffloadingScheduler.__new__(TPURaidenOffloadingScheduler)
+    offload_sched._raiden_manager = _FakeManager()
+    offload_sched.config = SimpleNamespace(kv_group_configs=[group])
+    sched.connector = _FakeAsyncOffloadConnector(offload_sched)
+
+    # Step 1: Start L0 (32K cold long prefill).
+    sched.add_request(_make_request("L0", _prompt(503, 32_768)))
+    assert _step_sync(sched) == {"L0": 4096}
+
+    # Enqueue cold_long (40,960 uncached), tier_long (16,384 uncached > 8,192),
+    # and tier_short (4,096 uncached <= 8,192).
+    sched.add_request(cold_long)
+    sched.add_request(tier_long)
+    sched.add_request(tier_short)
+
+    # Step 2: `tier_short` is classified as 4,096 uncached (<= 8,192), NOT withheld!
+    # It immediately initiates its async CPU->HBM KV load (entering `skipped_waiting`
+    # as WAITING_FOR_REMOTE_KVS), while `tier_long` and `cold_long` remain withheld!
+    out2 = sched.schedule()
+    assert tier_short.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert tier_short.num_computed_tokens == 36_864
+    assert [r.request_id for r in sched.skipped_waiting] == ["tier_short"]
+    assert [r.request_id for r in sched.waiting] == ["cold_long", "tier_long"]
+    # Even when `first-short-step` scheduled 0 forward tokens on Step 2 because
+    # `tier_short` initiated an async DMA, `_skip_short_prompts` MUST stay False!
+    assert sched._skip_short_prompts is False
+
+    # Complete Step 2 and signal that `tier_short`'s async CPU->HBM load finished!
+    req_ids_2 = list(out2.num_scheduled_tokens)
+    sched.update_from_output(
+        out2,
+        ModelRunnerOutput(
+            req_ids=req_ids_2,
+            req_id_to_index={r: i for i, r in enumerate(req_ids_2)},
+            sampled_token_ids=[[] for _ in req_ids_2],
+            kv_connector_output=KVConnectorOutput(finished_recving={"tier_short"}),
+        ),
+    )
+    assert "tier_short" in sched.finished_recving_kv_req_ids
+
+    # Steps 3 & 4: `tier_short` in `skipped_waiting` reserves short-prompt budget and
+    # runs its 2 x 2,048 remaining uncached tokens immediately beside L0!
+    s3 = _step_sync(sched)
+    assert s3["tier_short"] == 2048
+    assert "cold_long" not in s3 and "tier_long" not in s3
+    s4 = _step_sync(sched)
+    assert s4["tier_short"] == 2048
+    assert "tier_short" not in sched.requests  # finished in 2 chunks!
+
+    # Once L0 drops to <= 8,192 remaining tokens, `tier_long` (16,384 uncached) ranks
+    # ahead of `cold_long` (40,960 uncached) via tier warmth and starts its DMA first!
+    while tier_long.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
+        st = _step_sync(sched)
+        assert "cold_long" not in st
+    assert cold_long.status == RequestStatus.WAITING
+
+
+def test_tier_warmth_disabled_falls_back_to_hbm_only_and_edge_cases(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sched_off = _make_scheduler(
+        model_dir,
+        monkeypatch,
+        max_long_running=1,
+        long_tokens=8192,
+        tier_warmth=False,
+        chunk=2048,
+        budget=STEP_BUDGET,
+    )
+    req = _make_request("tier_only", _prompt(510, 40_960))
+    hashes_per_chunk = 4096 // BLOCK
+    warm_keys = {
+        make_offload_key(req.block_hashes[(c + 1) * hashes_per_chunk - 1], 0)
+        for c in range(9)
+    }
+    group = SimpleNamespace(
+        group_idx=0,
+        tokens_per_chunk=4096,
+        hashes_per_chunk=hashes_per_chunk,
+        is_eagle_group=False,
+    )
+    offload_sched = TPURaidenOffloadingScheduler.__new__(TPURaidenOffloadingScheduler)
+    offload_sched._raiden_manager = SimpleNamespace(
+        probe_warm_chunks=lambda keys: sum(1 for k in keys if k in warm_keys)
+    )
+    offload_sched.config = SimpleNamespace(kv_group_configs=[group])
+    sched_off._tier_resolved = True
+    sched_off._tier_scheduler = offload_sched
+    assert sched_off._look_up_uncached(req) == 40_960
+
+    # With tier_warmth=True: skip_reading_prefix_cache and preempted output tokens
+    # are handled cleanly.
+    sched_on = _make_scheduler(
+        model_dir,
+        monkeypatch,
+        max_long_running=1,
+        long_tokens=8192,
+        tier_warmth=True,
+        chunk=2048,
+        budget=STEP_BUDGET,
+    )
+    sched_on._tier_resolved = True
+    sched_on._tier_scheduler = offload_sched
+    assert sched_on._look_up_uncached(req) == 4096
+
+    req_skip = _make_request("skip_cache", list(req.prompt_token_ids))
+    req_skip.skip_reading_prefix_cache = True
+    assert sched_on._look_up_uncached(req_skip) == 40_960
+
+    req_preempted = _make_request(
+        "preempted_out", list(req.prompt_token_ids), max_tokens=8
+    )
+    req_preempted.append_output_token_ids([11, 12, 13])
+    req_preempted.status = RequestStatus.PREEMPTED
+    # Prompt has 40,960 tokens; 36,864 warm in tier -> 4,096 uncached prompt tokens,
+    # while total uncached tokens including 3 output tokens is 4,099.
+    assert sched_on._uncached_prompt_waiting_tokens(req_preempted) == 4096
+    assert sched_on._uncached_waiting_tokens(req_preempted) == 4099
 
 
 def test_remaining_token_slot_release_frees_slot_early_without_shrinking_chunk(
@@ -563,6 +792,7 @@ def test_skipped_waiting_completed_remote_kv_load_reserves_short_budget(
         max_long_running=2,
         long_tokens=8192,
         short_prompts="first",
+        tier_warmth=True,
         chunk=2048,
         budget=STEP_BUDGET,
     )
@@ -738,14 +968,15 @@ def test_step_fill_yields_to_short_prompts_and_fills_only_remaining_tail(
     assert s2 == {"L0": 1200, "S0": 2000, "S1": 896}
     assert "L1" not in s2
 
-    # Case B: One small short prompt (500 tokens) + L1 -> S0 gets 500 FIRST,
-    # and L1 fills the remaining tail!
+    # Case B: One small short prompt (500 tokens) + aged L1 -> S0 gets 500 FIRST,
+    # and aged L1 fills the remaining tail!
     now = time.time()
     sched_partial = _make_scheduler(
         model_dir,
         monkeypatch,
         max_long_running=1,
         step_fill=True,
+        max_wait_s=10.0,
         chunk=4096,
         budget=STEP_BUDGET,
     )
@@ -825,11 +1056,59 @@ def test_withheld_requests_preserve_exact_waiting_queue_order(
 
 
 # ---------------------------------------------------------------------------
-# 6. Compatibility with HOLD_SHARED_PREFIX + FOLLOW_SHARED_PREFIX
+# 6. Compatibility with first-short-step + HOLD_SHARED_PREFIX + FOLLOW_SHARED_PREFIX
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("short_mode", ["off", "first"])
+def test_compatibility_with_first_short_step_and_hold_shared_prefix(
+    model_dir: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sched = _make_scheduler(
+        model_dir,
+        monkeypatch,
+        max_long_running=1,
+        step_fill=True,
+        short_prompts="first-short-step",
+        hold=True,
+        follow=True,
+        chunk=2048,
+        budget=STEP_BUDGET,
+        compile_sizes=[16, 2048, STEP_BUDGET],
+    )
+    shared = _prompt(800, 16_384)
+    parent = _make_request("parent", shared + _prompt(801, 16_384))
+    sibling_turn = _make_request("sibling_turn", shared + _prompt(802, 512))
+    other_long = _make_request("other_long", _prompt(803, 40_960))
+    short_indep = _make_request("short_indep", _prompt(804, 600))
+
+    sched.add_request(parent)
+    sched.add_request(other_long)
+    # Step 1: parent starts at full 4096 (other_long withheld by MAX_LONG_RUNNING=1).
+    assert _step_sync(sched) == {"parent": 4096}
+
+    # Add sibling_turn (shares 16K prefix with parent, held until parent caches 16K!)
+    # and short_indep (600 cold tokens -> triggers first-short-step = 2048!).
+    sched.add_request(sibling_turn)
+    sched.add_request(short_indep)
+
+    s2 = _step_sync(sched)
+    # first-short-step shrinks step to 2048: short_indep gets 600, parent gets 1448;
+    # sibling_turn is held behind parent; other_long is withheld by MAX_LONG_RUNNING=1!
+    assert s2 == {"parent": 2048 - 600, "short_indep": 600}
+
+    sibling_first_tokens = None
+    while sched.has_requests():
+        st = _step_sync(sched)
+        if "sibling_turn" in st and sibling_first_tokens is None:
+            sibling_first_tokens = st["sibling_turn"]
+            # sibling_turn must release as a warm short prompt (512 uncached tokens)
+            # BEFORE parent finishes all 32K tokens and BEFORE other_long runs!
+            assert "parent" in sched.requests
+            assert "other_long" not in st
+    assert sibling_first_tokens == 512
+
+
+@pytest.mark.parametrize("short_mode", ["off", "first", "first-short-step"])
 @pytest.mark.parametrize("step_fill", [False, True])
 def test_pipelined_shared_prefix_trees_read_safety_with_max_long_running(
     model_dir: str,

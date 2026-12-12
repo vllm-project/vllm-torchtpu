@@ -130,6 +130,7 @@ def scheduler(
     s._paw_prompt_tokens = 0
     s._paw_scoring_broken = False
     s._init_tier_warmth(False)
+    s._init_aging(0.0)
     s._uncached_by_request = {}
     s._tier = tier
     s._tier_prefix_by_request = {}
@@ -299,6 +300,7 @@ def short_prompts_first(tier: FakeTier | None) -> PrefixAwareScheduler:
     returning = request("returning", 100 * CHUNK, arrival_time=0.0)
     s = scheduler([returning], {}, tier)
     s.short_prompt_tokens = 4 * CHUNK
+    s.shorts_take_oldest_chunk = True
     s.scheduler_config = SimpleNamespace(long_prefill_token_threshold=2 * CHUNK)
     s._pause_state = PauseState.UNPAUSED
     s.running = []
@@ -310,11 +312,13 @@ def short_prompts_first(tier: FakeTier | None) -> PrefixAwareScheduler:
 def test_a_turn_whose_prefix_is_in_the_tier_counts_as_a_short_prompt():
     s = short_prompts_first(FakeTier({"returning": 98}))
     assert s._short_waiting_chunks() == [2 * CHUNK]
+    assert s._has_short_prompts()
 
 
 def test_off_a_turn_whose_prefix_is_in_the_tier_counts_as_a_long_prompt():
     s = short_prompts_first(None)
     assert s._short_waiting_chunks() == []
+    assert not s._has_short_prompts()
 
 
 def test_preempted_request_with_output_tokens_counts_tier_prefix():
@@ -506,7 +510,9 @@ def _build_full_scheduler(
     monkeypatch.setenv("TPU_PREFIX_AWARE_TIER_WARMTH", "1" if tier_warmth else "0")
     monkeypatch.setenv("TPU_PREFIX_AWARE_SHORT_PROMPTS", short_prompts)
     monkeypatch.setenv("TPU_PREFIX_AWARE_SHORT_TOKENS", str(short_tokens))
+    monkeypatch.setenv("TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK", "0")
     monkeypatch.setenv("TPU_PREFIX_AWARE_MAX_LONG_RUNNING", str(max_long_running))
+    monkeypatch.setenv("TPU_PREFIX_AWARE_LONG_TOKENS", str(long_tokens))
     monkeypatch.setenv("TPU_PREFIX_AWARE_STEP_FILL", "1" if step_fill else "0")
     monkeypatch.setenv("TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX", "1")
     monkeypatch.setenv("VLLM_TPU_FOLLOW_SHARED_PREFIX", "1")
@@ -578,7 +584,6 @@ def _build_full_scheduler(
         block_size=BLOCK,
         log_stats=True,
     )
-    s.long_prefill_tokens = long_tokens
     return s
 
 
@@ -596,7 +601,7 @@ def test_rank_with_tier_refuses_tier_warmth_together(
 def test_rank_with_tier_works_with_max_long_running_step_fill_and_abort(
     model_dir: str, monkeypatch: pytest.MonkeyPatch
 ):
-    """With TPU_PREFIX_AWARE_RANK_WITH_TIER=1, MAX_LONG_RUNNING=1,
+    """With TPU_PREFIX_AWARE_RANK_WITH_TIER=1, MAX_LONG_RUNNING=1, LONG_TOKENS=8192,
     SHORT_TOKENS=2048, and STEP_FILL=1:
     - A returning 40,960-token turn with 38,912 tokens in the tier (2,048 uncached)
       counts as short (<= 2,048) and non-long (<= 8,192), bypasses queued long
