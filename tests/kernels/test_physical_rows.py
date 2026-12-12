@@ -111,6 +111,9 @@ CASES = {
     # One 32-token block: sequence 0, then sequence 1 (cut at 26), then the
     # alignment pad tokens, which take sequence 0 again.
     "pad_after_boundary": (28, 256, 2, 64, [10, 20], 512, 16, 28, 0.0, 64),
+    # Chunk 0, three full chunks in one call (its two-slot output buffer
+    # reused past two blocks) and a ragged last chunk.
+    "multi_chunk_ragged": (200, 256, 3, 300, [300, 2, 100], 1536, 64, 190, 0.05, 48),
 }
 
 

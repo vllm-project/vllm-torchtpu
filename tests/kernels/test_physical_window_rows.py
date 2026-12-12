@@ -174,7 +174,7 @@ def test_window_runs_map_to_their_slots_rows(case):
             topk_idx[t, -n:] = np.arange(ctx - n, ctx)
             topk_idx[t] = np.sort(topk_idx[t])
     with cpu_interpret.cpu_interpret_context():
-        _, pieces, runs = sparse_mla.prepare_physical_window_rows(
+        marked, pieces, runs = sparse_mla.prepare_physical_window_rows(
             jnp.asarray(topk_idx),
             jnp.sum(jnp.asarray(topk_idx) != -1, axis=-1),
             jnp.asarray(pages),
@@ -186,6 +186,23 @@ def test_window_runs_map_to_their_slots_rows(case):
             window_runs=True,
         )
     runs = np.asarray(runs)
+    # The run slots' rows are the window rows with WINDOW_NOPE_SKIP, the rest
+    # unchanged.
+    plain, _ = _window_rows(topk_idx, pages, cu, used, chunk, page, total)
+    run_slot = (
+        np.arange(topk)[None, :]
+        >= (
+            (runs & ((1 << sparse_mla.WINDOW_RUN_SHIFT) - 1))
+            * sparse_mla.WINDOW_RUN_UNIT
+        )[:, None]
+    )
+    plain = np.concatenate([r.reshape(-1, topk) for r in plain])
+    np.testing.assert_array_equal(
+        np.concatenate([np.asarray(r).reshape(-1, topk) for r in marked]),
+        np.where(run_slot, plain | native_sc_gather.WINDOW_NOPE_SKIP, plain),
+    )
+    if pad == 0:
+        assert run_slot.any() and not run_slot.all()
     want = _reference(topk_idx, pages, cu, page, total)
     unit = sparse_mla.WINDOW_RUN_UNIT
     start = (runs & ((1 << sparse_mla.WINDOW_RUN_SHIFT) - 1)) * unit
