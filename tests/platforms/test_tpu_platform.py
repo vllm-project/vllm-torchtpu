@@ -1273,6 +1273,7 @@ class TestTpuPlatform:
         """The block-major KV bundle allocates HEAD_ALONG_SUBLANE pages, so
         neither reason applies under VLLM_TPU_BLOCK_MAJOR_KV=1."""
         from vllm_torchtpu.layers.adapter.attention import (
+            PallasAttentionBackend,
             PallasBatchedRPAAttentionBackend,
         )
 
@@ -1289,12 +1290,11 @@ class TestTpuPlatform:
         monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
         assert PallasBatchedRPAAttentionBackend.seq_along_lane_reason(config) is None
         # The padded-pages log names block-major KV, not an HND layout that
-        # the bundle would not allocate.
-        remedy = tpu_platform._padded_pages_remedy(
-            config, PallasBatchedRPAAttentionBackend
-        )
-        assert "VLLM_TPU_BLOCK_MAJOR_KV" in remedy
-        assert "HND" not in remedy
+        # the bundle would not allocate, whichever backend keeps the pages.
+        for backend in (PallasBatchedRPAAttentionBackend, PallasAttentionBackend):
+            remedy = tpu_platform._padded_pages_remedy(config, backend)
+            assert "VLLM_TPU_BLOCK_MAJOR_KV" in remedy
+            assert "HND" not in remedy
 
     def test_kv_offloading_size_blocks_subpage_packing(self, monkeypatch):
         """--kv-offloading-size has no kv_transfer_config yet when the

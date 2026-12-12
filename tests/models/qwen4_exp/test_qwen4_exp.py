@@ -368,6 +368,9 @@ def test_config_pins_lbnhc_for_sparse_qsa(
     if block_major:
         monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")
         monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
+    else:
+        monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+        monkeypatch.delenv("VLLM_TPU_BLOCK_MAJOR_KV", raising=False)
     if env_layout is None:
         monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     else:
