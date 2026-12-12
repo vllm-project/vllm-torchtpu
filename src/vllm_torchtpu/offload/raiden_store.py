@@ -85,7 +85,7 @@ import socket
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -450,6 +450,12 @@ class _ReadBatch:
         self.device_ids.extend(other.device_ids)
 
 
+RemoteLookupHook = Callable[[ReqContext], bool]
+# Second argument is the peer's Raiden `RaidenId` (job_name, job_replica_id,
+# data_name, data_replica_idx).
+PeerReadHook = Callable[[ReqContext, Any], bool]
+
+
 class RaidenOffloadingManager(OffloadingManager):
     """Scheduler-side OffloadingManager backed by raiden's KVCacheStore.
 
@@ -475,6 +481,8 @@ class RaidenOffloadingManager(OffloadingManager):
         # `build_store_storage_backend_config`. Empty keeps the store DRAM-only.
         secondary_backend_configs: Sequence[object] = (),
         dp_rank: int = 0,
+        allow_remote_lookup: RemoteLookupHook | None = None,
+        allow_peer_read: PeerReadHook | None = None,
         # Test overrides: allow injecting mock store instance and type bindings.
         store: Any = None,
         store_types: Any = None,
@@ -493,6 +501,8 @@ class RaidenOffloadingManager(OffloadingManager):
         # Cross-instance sharing: publishing blocks to the global registry
         # requires a peer-reachable store_server_ip.
         self._enable_global = bool(global_registry_address)
+        self._allow_remote_lookup: RemoteLookupHook | None = allow_remote_lookup
+        self._allow_peer_read: PeerReadHook | None = allow_peer_read
         if self._enable_global and not store_server_ip:
             # KVCacheStore requires a dialable store_server_ip to advertise
             # reachable endpoints to the global registry. Falling back to
@@ -743,6 +753,45 @@ class RaidenOffloadingManager(OffloadingManager):
             return None
         return to_save
 
+    def set_peer_read_hooks(
+        self,
+        *,
+        allow_remote_lookup: RemoteLookupHook | None = None,
+        allow_peer_read: PeerReadHook | None = None,
+    ) -> None:
+        """Configure per-request hooks that gate global-registry peer reads.
+
+        Args:
+            allow_remote_lookup: Called before probing the global registry
+                with `(req_context)`. Returning False skips the global lookup
+                for that request while leaving local host DRAM and storage
+                tiers enabled. None allows global lookups whenever enabled.
+            allow_peer_read: Called for each REMOTE sub-block with
+                `(req_context, block.raiden_id)`. Returning False makes
+                `lookup()` return `LookupResult.MISS`. None allows all peers.
+        """
+        self._allow_remote_lookup = allow_remote_lookup
+        self._allow_peer_read = allow_peer_read
+
+    def _remote_lookup_allowed(self, req_context: ReqContext) -> bool:
+        return self._enable_global and (
+            self._allow_remote_lookup is None or self._allow_remote_lookup(req_context)
+        )
+
+    def _peer_read_allowed(
+        self,
+        req_context: ReqContext,
+        owner: Any,
+        cache: dict[Any, bool],
+    ) -> bool:
+        if self._allow_peer_read is None:
+            return True
+        allowed = cache.get(owner)
+        if allowed is None:
+            allowed = bool(self._allow_peer_read(req_context, owner))
+            cache[owner] = allowed
+        return allowed
+
     # -- OffloadingManager contract --------------------------------------
 
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
@@ -765,12 +814,13 @@ class RaidenOffloadingManager(OffloadingManager):
         # With the global registry enabled, local misses query remote peer slices.
         # If the registry is unreachable or times out, the error is swallowed and
         # lookup safely falls back to local-only caching without failing requests.
-        allow_remote = self._enable_global
+        allow_remote = self._remote_lookup_allowed(req_context)
         matches = self._probe(sub_hashes, enable_global=allow_remote)
         if len(matches) < len(sub_hashes):
             return LookupResult.MISS
         all_local = True
         remote_slices: dict[bytes, object] = {}
+        peer_decisions: dict[Any, bool] = {}
         for sub_hash, block in matches:
             status = block.status
             if status in (self._block_status.HOST, self._block_status.HOST_AND_HBM):
@@ -797,18 +847,20 @@ class RaidenOffloadingManager(OffloadingManager):
             # A peer's block (REMOTE) and a storage tier's block
             # (SHARED_STORAGE) are both read with read_remote straight into
             # HBM. The storage tier answers whether or not the global registry
-            # is enabled, so only a peer hit is gated on it.
-            if (
-                status == self._block_status.REMOTE and allow_remote
-            ) or status == self._block_status.SHARED_STORAGE:
-                if sub_hash in self._hash_to_admission:
-                    # A read_remote for this sub-hash is already in flight;
-                    # a second launch on the same hash must not race it.
-                    return LookupResult.HIT_PENDING
-                all_local = False
-                remote_slices[sub_hash] = block
-                continue
-            return LookupResult.MISS
+            # is enabled, so only a peer hit is gated on it and on the hooks.
+            if status == self._block_status.REMOTE:
+                if not allow_remote or not self._peer_read_allowed(
+                    req_context, block.raiden_id, peer_decisions
+                ):
+                    return LookupResult.MISS
+            elif status != self._block_status.SHARED_STORAGE:
+                return LookupResult.MISS
+            if sub_hash in self._hash_to_admission:
+                # A read_remote for this sub-hash is already in flight;
+                # a second launch on the same hash must not race it.
+                return LookupResult.HIT_PENDING
+            all_local = False
+            remote_slices[sub_hash] = block
         if not all_local:
             self._remote_slices.update(remote_slices)
         return LookupResult.HIT
@@ -870,6 +922,8 @@ class RaidenOffloadingManager(OffloadingManager):
         # left the host pool after `lookup` — it is read from storage.
         remote_slices: dict[bytes, object] = {}
         local_hashes: list[bytes] = []
+        allow_remote: bool | None = None
+        peer_decisions: dict[Any, bool] = {}
         idx = 0
         while idx < len(sub_hashes):
             matched = self._store.lookup(sub_hashes[idx:])
@@ -890,12 +944,26 @@ class RaidenOffloadingManager(OffloadingManager):
             run_end = idx + max(len(matched) - local_run, 1)
             resolved_to = idx
             for pos in range(idx, run_end):
-                block = self._remote_slices.pop(sub_hashes[pos], None)
+                sub_hash = sub_hashes[pos]
+                block: Any = self._remote_slices.get(sub_hash)
+                if block is not None and block.status == self._block_status.REMOTE:
+                    if allow_remote is None:
+                        allow_remote = self._remote_lookup_allowed(req_context)
+                    if not allow_remote or not self._peer_read_allowed(
+                        req_context, block.raiden_id, peer_decisions
+                    ):
+                        # Another request's REMOTE slice in the shared stash is
+                        # not permitted for this request; leave it untouched.
+                        block = None
+                    else:
+                        self._remote_slices.pop(sub_hash, None)
+                elif block is not None:
+                    self._remote_slices.pop(sub_hash, None)
                 if block is None and pos == idx and local_run < len(matched):
                     block = matched[local_run][1]
                 if block is None:
                     break
-                remote_slices[sub_hashes[pos]] = block
+                remote_slices[sub_hash] = block
                 resolved_to = pos + 1
             if resolved_to == idx:
                 # Not resident, not a peer's, not in storage: the entry the
