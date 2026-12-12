@@ -94,6 +94,7 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     derive_gdn_head_geometry,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.offload import contiguous_alloc
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -2187,16 +2188,19 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             skip_tokens=skip_tokens,
         )
         params["_remote_kv_processed"] = True
+        # destination_runs: runs of consecutive ascending page ids, which
+        # bounds how many DMAs per pool the receive's H2D is split into.
         logger.info(
             "TPURaidenConnectorScheduler Stage-3 load req_id=%s "
             "source_req_id=%s uuid=%d num_tokens=%d skip_tokens=%d "
-            "destination_pages=%d source_controller=%s",
+            "destination_pages=%d destination_runs=%d source_controller=%s",
             request.request_id,
             source_req_id,
             uuid,
             num_tokens,
             skip_tokens,
             len(local_block_ids),
+            contiguous_alloc.ascending_runs(local_block_ids),
             src_controller_address,
         )
 

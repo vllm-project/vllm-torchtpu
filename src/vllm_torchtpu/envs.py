@@ -351,6 +351,7 @@ if TYPE_CHECKING:
     TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN: bool = False
     TPU_OFFLOAD_HOST_ORDER_DMA: bool = False
     TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR: int = 1
+    VLLM_TPU_KV_ALLOC_ASCENDING: bool = False
     VLLM_TORCHTPU_IPC_KEY: str = ""
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
@@ -2721,6 +2722,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # into them coalesce. 1 (default) leaves the pool alone. Host-only.
     "TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR": env_int(
         "TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR", 1
+    ),
+    # Engine core: every block pool hands a request its new KV blocks in
+    # ascending id order (offload/contiguous_alloc.py), so pages freed together
+    # come back as runs a KV transfer moves in one DMA. Which blocks are taken
+    # is unchanged. Block placement only; host-only; default off.
+    "VLLM_TPU_KV_ALLOC_ASCENDING": env_bool(
+        "VLLM_TPU_KV_ALLOC_ASCENDING", default=False
     ),
     # Secret for the KV-transfer IPC socket; "" derives one from the host.
     # Read raw, not through env_str: a secret's bytes must not be trimmed.
