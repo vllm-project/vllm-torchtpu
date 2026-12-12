@@ -2247,6 +2247,13 @@ def _select_blocks(
                 f" 128 between the index query width ({query.shape[-1]}) and the"
                 f" key row width ({width}), got {prefill_lanes}"
             )
+        # VLLM_TPU_QSA_PREFILL_INDEXER_MIXED_ONLY: score every request in the
+        # mixed pass, dropping the two decode launches a prefill step leaves
+        # empty. Unlike the decode indexer's MIXED_ONLY (per-token scores),
+        # leading one-token requests take the blocked reduction here; their
+        # selection matched the decode pass bit for bit on the prefill bench,
+        # which is evidence, not a structural guarantee.
+        mixed_only = envs.VLLM_TPU_QSA_PREFILL_INDEXER_MIXED_ONLY
         return topk(
             jnp.pad(
                 query,
@@ -2257,7 +2264,10 @@ def _select_blocks(
             seq_lens,
             pages,
             starts,
-            jnp.asarray([num_decodes, num_decodes, num_seqs], dtype=jnp.int32),
+            jnp.asarray(
+                [0 if mixed_only else num_decodes] * 2 + [num_seqs], dtype=jnp.int32
+            ),
+            decode_passes=not mixed_only,
             k=block_topk,
             compression_ratio=ratio,
             num_kv_pages_per_block=(prefill_bkv // rows,) * 3,

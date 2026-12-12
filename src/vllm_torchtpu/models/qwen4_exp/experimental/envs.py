@@ -806,6 +806,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_PREFILL_INDEXER_KEY_LANES": env_nonnegative_int(
         "VLLM_TPU_QSA_PREFILL_INDEXER_KEY_LANES", 0
     ),
+    "VLLM_TPU_QSA_PREFILL_INDEXER_MIXED_ONLY": env_bool(
+        "VLLM_TPU_QSA_PREFILL_INDEXER_MIXED_ONLY", default=False
+    ),
     "VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND": env_bool(
         "VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND", default=False
     ),
