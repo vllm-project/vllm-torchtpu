@@ -174,6 +174,11 @@ PATCHES = (
     # TODO(https://github.com/vllm-project/vllm/issues/71730): Remove once the
     # pinned vLLM lets a platform allow GQA DCP wider than a KV head's replicas.
     Patch("vllm_torchtpu.distributed.dcp:_patch_vllm_gqa_dcp_limit", ("plugin_load",)),
+    # Before create_engine_config resolves --device-ids.
+    Patch(
+        "vllm_torchtpu.distributed.tpu_multiport_dp:install_device_ids_patch",
+        ("plugin_load",),
+    ),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.

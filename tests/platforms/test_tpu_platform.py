@@ -525,6 +525,129 @@ class TestTpuPlatform:
             TpuPlatform.check_and_update_config(vllm_config)
         mock_apply_patches.assert_not_called()
 
+    @pytest.mark.parametrize("multiport", [True, False])
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch("vllm_torchtpu.distributed.tpu_mp_multihost.prepare_mp_multihost_dp_env")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_multiport_dp_child_bootstraps_the_whole_host_slice(
+        self,
+        mock_prepare_env,
+        mock_multihost_dp,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+        multiport,
+    ):
+        """A --data-parallel-multi-port-external-lb child (DP4 x TP2, rank 3)
+        looks like one host of a four-host DP deployment. With
+        additional_config["tpu_multiport_dp"] it skips the cross-host rendezvous, sizes
+        the single-host bootstrap for the whole 8-device slice, and uses the
+        deterministic DP master port every sibling derives."""
+        for key in (
+            "TORCH_TPU_DP_SIZE",
+            "TORCH_TPU_DP_MASTER_ADDR",
+            "TORCH_TPU_DP_MASTER_PORT",
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+            "TORCH_TPU_BASE_PORT",
+            "TORCH_TPU_MP_RENDEZVOUS_PORT",
+        ):
+            monkeypatch.setenv(key, os.environ.get(key, ""))
+            monkeypatch.delenv(key)
+        monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        vllm_config.additional_config = (
+            {"tpu_multiport_dp": {"enabled": True}} if multiport else {}
+        )
+        mock_multihost_dp.return_value = True
+        pc = vllm_config.parallel_config
+        pc.data_parallel_size = 4
+        pc.data_parallel_size_local = 1
+        pc.data_parallel_rank = 3
+        pc.data_parallel_external_lb = True
+        pc.data_parallel_rpc_port = 29550
+        pc.data_parallel_master_ip = ""
+        pc.tensor_parallel_size = 2
+        pc.world_size = 2
+        pc.world_size_across_dp = 8
+
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        if multiport:
+            mock_multihost_dp.assert_not_called()
+            mock_prepare_env.assert_called_once_with(8)
+            assert os.environ["TORCH_TPU_DP_MASTER_PORT"] == "29551"
+            assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == ",".join(
+                f"localhost:{8070 + i}" for i in range(8)
+            )
+            assert pc._data_parallel_master_port_list == [
+                29650,
+                29651,
+                29652,
+                29653,
+                29654,
+            ]
+        else:
+            # Unchanged path: the multi-host DP bootstrap decides.
+            mock_multihost_dp.assert_called_once_with(pc, 8)
+            mock_prepare_env.assert_not_called()
+            assert "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in os.environ
+
+    @pytest.mark.parametrize(
+        "nnodes,backend,external_lb,error,match",
+        [
+            (2, "", True, NotImplementedError, "nnodes > 1"),
+            (2, "mp", True, NotImplementedError, "nnodes > 1"),
+            (1, "ray", True, NotImplementedError, "TPU_MULTIHOST_BACKEND=ray"),
+            (2, "ray", True, NotImplementedError, "nnodes > 1"),
+            (1, "", False, ValueError, "not a rank of"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch("vllm_torchtpu.distributed.tpu_mp_multihost.prepare_mp_multihost_env")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_multiport_dp_outside_one_host_is_refused_at_startup(
+        self,
+        mock_prepare_env,
+        mock_multihost_env,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+        nnodes,
+        backend,
+        external_lb,
+        error,
+        match,
+    ):
+        """The --nnodes and Ray branches never reach the multi-port bootstrap,
+        so the platform refuses the option before it picks a branch."""
+        if backend:
+            monkeypatch.setenv("TPU_MULTIHOST_BACKEND", backend)
+        else:
+            monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        vllm_config.additional_config = {"tpu_multiport_dp": {"enabled": True}}
+        pc = vllm_config.parallel_config
+        pc.nnodes = nnodes
+        pc.data_parallel_size = 4
+        pc.data_parallel_external_lb = external_lb
+        with pytest.raises(error, match=match):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_multihost_env.assert_not_called()
+        mock_prepare_env.assert_not_called()
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch("vllm_torchtpu.distributed.tpu_mp_multihost.prepare_mp_multihost_env")
+    def test_multi_node_without_multiport_dp_is_unchanged(
+        self, mock_multihost_env, mock_apply_patches, vllm_config, monkeypatch
+    ):
+        monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        vllm_config.additional_config = {}
+        vllm_config.parallel_config.nnodes = 2
+        TpuPlatform.check_and_update_config(vllm_config)
+        mock_multihost_env.assert_called_once_with(vllm_config.parallel_config)
+
     @pytest.mark.parametrize("layout", ["HND", "NHD"])
     @pytest.mark.parametrize(
         "swa_head_dim,global_head_dim,refused_under_hnd",
@@ -2626,6 +2749,62 @@ def test_default_runai_streamer_memory_limit_skips_when_unneeded_or_overridden(
     assert TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY not in vllm_config.additional_config
     assert vllm_config.load_config.model_loader_extra_config == extra_config
     assert os.environ.get("RUNAI_STREAMER_MEMORY_LIMIT") == env_limit
+
+
+@pytest.mark.parametrize(
+    "multiport, tp_size, expected_limit",
+    [
+        # The four TP2 ranks of the server run 8 workers on this host.
+        (True, 2, 5 << 30),
+        # Four TP1 ranks: 4 workers, where one rank alone would count 1.
+        (True, 1, 10 << 30),
+        # Without the option the child is one host of a four-host DP
+        # deployment, and its own two workers are the host's only ones.
+        (False, 2, 20 << 30),
+    ],
+)
+@patch(
+    "vllm_torchtpu.distributed.tpu_mp_multihost.prepare_mp_multihost_dp_env",
+    return_value=True,
+)
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_default_runai_streamer_memory_limit_counts_every_multiport_dp_rank(
+    mock_prepare_env,
+    mock_apply_patches,
+    mock_multihost_dp,
+    runai_default_env,
+    monkeypatch,
+    multiport,
+    tp_size,
+    expected_limit,
+):
+    """Rank 3 of a --data-parallel-multi-port-external-lb server with
+    --data-parallel-size 4: its API server still has data_parallel_size_local
+    1 when the platform sets the default, but with
+    additional_config["tpu_multiport_dp"] the workers of all four ranks share
+    this host's 40 GiB budget."""
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", "")
+    monkeypatch.delenv("TORCH_TPU_SLICEBUILDER_ADDRESSES")
+    with _device_left_unset():
+        vllm_config = VllmConfig(
+            load_config=LoadConfig(load_format="runai_streamer"),
+            parallel_config=ParallelConfig(
+                tensor_parallel_size=tp_size,
+                data_parallel_size=4,
+                data_parallel_size_local=1,
+                data_parallel_rank=3,
+                data_parallel_external_lb=True,
+            ),
+            additional_config=(
+                {"tpu_multiport_dp": {"enabled": True}} if multiport else {}
+            ),
+        )
+
+    assert vllm_config.parallel_config.data_parallel_size_local == 1
+    assert (
+        vllm_config.additional_config[TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY] == expected_limit
+    )
 
 
 @patch("vllm_torchtpu.patch_registry.apply")
