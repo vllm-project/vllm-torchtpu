@@ -2095,7 +2095,18 @@ def _tile_candidates(
     # forced (below).
     if depth <= 0 or not (local_blocks > 0 or init_blocks > 0):
         return None
-    folded, rows = msa.fold_index_heads(index_q, local_lens, cu_q_lens)
+    one_class = msa_indexer.decode_opt().one_class
+    if one_class:
+        # Every request scores in the small tiles, which need only its rows
+        # to be contiguous: keep index_q's own (token, head) order rather
+        # than folding it to (head, token), a row gather every layer.
+        folded = index_q.reshape(num_tokens * num_heads, -1)
+        rows = (
+            jnp.arange(num_tokens, dtype=jnp.int32)[None] * num_heads
+            + jnp.arange(num_heads, dtype=jnp.int32)[:, None]
+        )
+    else:
+        folded, rows = msa.fold_index_heads(index_q, local_lens, cu_q_lens)
     folded_cu = num_heads * cu_q_lens
     plan = msa_indexer.class_plan(
         folded[:, None],
@@ -2112,18 +2123,21 @@ def _tile_candidates(
         small_spare_tiles=1,
         small_rows_multiple=_SLOT_ROWS,
         shared_q_pad=False,
-        one_class=msa_indexer.decode_opt().one_class,
+        one_class=one_class,
     )
     if not plan.token_major:
         return None
+    if one_class and plan.max_large:
+        raise ValueError("one_class decode tiles left a large-class request")
     small = plan.small()
     if not slot_candidates_supported(small.scores.shape[-1], topk, depth):
         return None
     lookup = msa_indexer.lookup
     bq = plan.small_block_q
     max_tiles = small.tile_seq.shape[0]
-    # Each tile row's position: the tile's request's folded rows hold its
-    # tokens head by head, from the request's first position.
+    # Each tile row's position: the tile's request's rows hold its tokens
+    # head by head (token by token with `one_class`), from the request's
+    # first position.
     seq = small.tile_seq
     cu0, cu1 = lookup(cu_q_lens, seq), lookup(cu_q_lens, seq + 1)
     q_len = jnp.maximum(cu1 - cu0, 1)
@@ -2138,7 +2152,9 @@ def _tile_candidates(
     # A row of another request (an aligned tile start) or of no tile sees no
     # block.
     row_pos = jnp.where(
-        own, first_pos[:, None] + rel % q_len[:, None], -block_size
+        own,
+        first_pos[:, None] + (rel // num_heads if one_class else rel % q_len[:, None]),
+        -block_size,
     ).reshape(-1)
     # Padding tokens pick as a token at position 0 (`msa.token_positions`)
     # from one spare row past the live tiles, which nothing writes: its one
