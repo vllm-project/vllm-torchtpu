@@ -2014,6 +2014,37 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
                     mixed_body_small_levers=bad,
                 )
 
+    def test_mixed_live_widths_validation(self):
+        common_args = (
+            jnp.zeros((16, 8, HEAD_DIM), jnp.bfloat16),
+            jnp.zeros((4, 256, 128), jnp.uint32),
+            jnp.zeros((4, 64, 128), jnp.uint32),
+            jnp.zeros((16, 2048), jnp.int32),
+            jnp.arange(4, dtype=jnp.int32),
+            jnp.array([0, 16], jnp.int32),
+            jnp.array([0, 0, 1], jnp.int32),
+        )
+        common_kwargs = dict(
+            cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+            topk_cap=512,
+            mixed_live_gather=True,
+        )
+        with self.assertRaisesRegex(ValueError, "multiples of 64"):
+            sparse_mla.sparse_ragged_paged_attention(
+                *common_args,
+                **common_kwargs,
+                mixed_live_widths=(96, 256),
+            )
+        # Valid multiples of 64 (like 192, not a multiple of 128) pass the
+        # mixed_live_widths check and reach subsequent parameter validation.
+        with self.assertRaisesRegex(ValueError, "mixed_body_levers"):
+            sparse_mla.sparse_ragged_paged_attention(
+                *common_args,
+                **common_kwargs,
+                mixed_live_widths=(192, 256),
+                mixed_body_levers=("invalid",),
+            )
+
     def test_sparsecore_layout_validation(self):
         q = jnp.zeros((128, 8, HEAD_DIM), jnp.bfloat16)
         nope = jnp.zeros((16, 256, 128), jnp.uint32)

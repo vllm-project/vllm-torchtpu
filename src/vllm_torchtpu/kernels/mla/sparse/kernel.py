@@ -2271,11 +2271,12 @@ def _attention_kernel(
         live_rope_hbm_ref = refs[1]  # [blocks, bsz, 16, 128]
         refs = refs[2:]
     # Live widths (`live_widths`, live-group mode only): ascending static row
-    # counts (multiples of 128 below bkv_sz). A grid step whose live rows
-    # (A(g) * 64) fit width w runs its whole 16-token body on the first w rows
-    # of each tile -- unpack, zero, QK, mask, softmax and PV -- instead of all
-    # bkv_sz; rows past a token's kv_len are zero / masked either way, so the
-    # result is the same. Steps wider than every width run the full body.
+    # counts (multiples of 64 / `GATHER_ATOM_ROWS` below bkv_sz). A grid step
+    # whose live rows (A(g) * 64) fit width w runs its whole 16-token body on
+    # the first w rows of each tile -- unpack, zero, QK, mask, softmax and PV
+    # -- instead of all bkv_sz; rows past a token's kv_len are zero / masked
+    # either way, so the result is the same. Steps wider than every width run
+    # the full body.
     assert not live_widths or group_tab_ref is not None
     assert not row_widths or group_tab_ref is None
     # Body levers (`body_levers`, live-group mode, the row-widths body and the
@@ -4510,9 +4511,9 @@ def sparse_ragged_paged_attention(
         each grid step's live blocks (cdiv(max kv_len, 64) of them) and fetch
         only those into the kernel. Same outputs; decode buckets unaffected.
       mixed_live_widths: With `mixed_live_gather` taken: ascending row widths
-        (multiples of 128 below `topk_cap`); a grid step whose live atoms fit
-        a width runs its attention body on that many rows of each token's
-        tile instead of `topk_cap`. Same outputs.
+        (multiples of 64 / `GATHER_ATOM_ROWS` below `topk_cap`); a grid step
+        whose live atoms fit a width runs its attention body on that many rows
+        of each token's tile instead of `topk_cap`. Same outputs.
       mixed_body_levers: With `mixed_live_gather` taken: attention-body
         rewrites of the live grid steps (`MIXED_BODY_LEVERS`, documented at
         `_attention_kernel`). `MIXED_BODY_DEFAULT` is bitwise-identical.
