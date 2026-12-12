@@ -259,3 +259,36 @@ def test_aux_mean_preserves_tpu_reduction_order(tokens):
         optimized(flat).cpu(), original(flat).cpu(), rtol=0, atol=0
     )
     torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("tokens", [16, 32, 40, 1100])
+def test_kernel_gates_match_xla_gates(tokens):
+    """TPU `_pre_gates` takes the gate kernel; its Sinkhorn sums associate as
+    Mosaic lowers them, so it agrees with the XLA loop within tolerance."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Pallas TPU kernel needs TPU hardware")
+    rng = np.random.default_rng(tokens)
+    mixes = jnp.asarray(20.0 * rng.standard_normal((tokens, MIXES)), jnp.float32)
+    sqrsum = jnp.asarray(4 * 5120 * rng.uniform(0.5, 2.0, (tokens, 1)), jnp.float32)
+    scale = jnp.asarray(1.0 + 0.1 * rng.standard_normal(3), jnp.float32)
+    base = jnp.asarray(0.5 * rng.standard_normal(MIXES), jnp.float32)
+    args = (mixes, sqrsum, scale, base)
+    kw = dict(
+        hidden_size=5120,
+        rms_eps=CONSTANTS[0],
+        hc_pre_eps=CONSTANTS[1],
+        hc_sinkhorn_eps=CONSTANTS[2],
+        hc_post_mult_value=CONSTANTS[3],
+        sinkhorn_repeat=CONSTANTS[4],
+    )
+    got = jax.jit(
+        lambda m, q, s, b: mhc._kernel_gates(m, q, hc_scale=s, hc_base=b, **kw)
+    )(*args)
+    want = jax.jit(
+        lambda m, q, s, b: mhc._xla_gates(
+            m, q, hc_scale=s, hc_base=b, hc_mult=MULT, **kw
+        )
+    )(*args)
+    for g, w in zip(got, want, strict=True):
+        assert g.shape == w.shape
+        np.testing.assert_allclose(_np(g), _np(w), rtol=1e-5, atol=1e-6)
