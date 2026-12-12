@@ -750,6 +750,50 @@ def test_served_dims_program_knobs_are_bit_exact(shape):
     assert _rel(wrong, want) > CONTROL_BOUND
 
 
+@pytest.mark.parametrize("source", [0, 5])
+def test_served_dims_staged_lone_source_is_bit_exact(source):
+    """One shard holds every real token, as in a mixed step with one
+    prefilling shard: its own experts' rows never leave it. The staged build,
+    which reads those rows from its sorted lhs and commits their results
+    straight to the arrival buffer, matches the unstaged build bit for bit."""
+    g_local, rows, topk = SERVED_SHAPES["g25"]
+    mesh = _mesh()
+    e_total = EP * g_local
+    weights = _served_fp4_weights(mesh, 121, e_total=e_total)
+    x, gating = _inputs(
+        mesh, 122, hidden=SERVED_HIDDEN, e_logical=e_total, tokens=EP * rows
+    )
+    real = np.zeros(EP * rows, bool)
+    real[source * rows : (source + 1) * rows] = True
+    gating = jnp.where(jnp.asarray(real)[:, None], gating, -jnp.inf)
+    bias = np.zeros(e_total, np.float32)
+    bias[np.random.default_rng(123).choice(e_total, EP, replace=False)] = 3.0
+    common = dict(
+        topk=topk,
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP4,
+        rhs_qb=512,
+        sharded_plan=True,
+        scoring_fn="sqrtsoftplus",
+        score_bias=jax.device_put(bias, NamedSharding(mesh, P())),
+        routed_scaling_factor=2.5,
+        act_fn="silu_and_mul_with_clamp",
+        logical_intermediate_size=SERVED_LOGICAL_INTER,
+        sc_prepush=2,
+        tc_exchange=True,
+        height_rungs_override=2,
+    )
+    want = np.asarray(fused_ep_moe_push(x, *weights, gating, **common))
+    assert np.isfinite(want.astype(np.float32)).all()
+    for kw in (dict(hbm_staging=True), dict(hbm_staging=True, dispatch_ahead=g_local)):
+        got = fused_ep_moe_push(x, *weights, gating, **kw, **common)
+        np.testing.assert_array_equal(np.asarray(got), want, err_msg=str(kw))
+    wrong = fused_ep_moe_push(x, *_roll(weights), gating, hbm_staging=True, **common)
+    assert _rel(wrong, want) > CONTROL_BOUND
+
+
 def test_served_dims_decode_ladder_is_bit_exact():
     """A decode-sized step (16 rows a shard) takes the decode ladder and ships
     its tiles from VMEM; every ladder gives the same bits. Hot experts carry

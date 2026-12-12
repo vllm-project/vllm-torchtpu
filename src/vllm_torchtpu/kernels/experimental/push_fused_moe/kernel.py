@@ -218,7 +218,11 @@ def _build_push_moe_kernel(
     waiting at the slot-reuse guard. A staged build commits each tile with
     one copy into a contribution slab shaped like the expert slab, and
     pushes each visit's runs at the end of the NEXT visit, so the commits it
-    waits for there have had a whole visit to land.
+    waits for there have had a whole visit to land. Rows that never leave the
+    shard skip the slabs: its own dispatch segment is read into tiles from the
+    lhs (the TensorCore does not copy it into the expert slab), and each
+    tile's share of its own-destination run is committed straight to the
+    arrival buffer instead of hopping out of the contribution slab.
 
     `single_barrier=True` opens with the first phase of the all-pairs entry
     barrier only. The second phase guards the barrier semaphore against a
@@ -478,6 +482,10 @@ def _build_push_moe_kernel(
         tile_m, ragged_rows_alloc, g_local, ep, occupied_slots, density_rows_alloc
     )
     push_from_vmem = not hbm_staging and dense
+    # A staged build's tiles read the shard's own rows from the sorted lhs
+    # instead of a local copy of them in the slab: on a lone prefilling shard
+    # that HBM->HBM pass held up the whole layer.
+    own_rows_from_lhs = hbm_staging
     ls_window_rows = host.act_scale_window_rows(tile_m)
     # A segment word packs dest << 24 | local expert << 16 | rows.
     if push_tokens >= 1 << 16 or ep > 128 or g_local > 256:
@@ -743,10 +751,15 @@ def _build_push_moe_kernel(
                     dst = dispatch_hbm.at[pl.ds(dpairs_sm[2 * n_segs + p], n)]
 
                     # Local destinations are a local HBM copy on the same
-                    # receive semaphore.
-                    @pl.when(dest == me)
-                    def _():
-                        pltpu.make_async_copy(src, dst, dsems.at[el]).start(priority=0)
+                    # receive semaphore, unless the tiles read own rows from
+                    # the lhs (own_rows_from_lhs).
+                    if not own_rows_from_lhs:
+
+                        @pl.when(dest == me)
+                        def _():
+                            pltpu.make_async_copy(src, dst, dsems.at[el]).start(
+                                priority=0
+                            )
 
                     @pl.when(dest != me)
                     def _():
@@ -894,14 +907,52 @@ def _build_push_moe_kernel(
         # ---- ragged tile machinery ----
         # One-tile lookahead, double-buffered on the global tile parity:
         # a tile's stream rides lhs_sems[parity], waited once at its head.
-        def lhs_issue_tile(row_base, live_blocks, slot):
+        def own_run(visit_i):
+            """(rows, slab row, lhs row) of this shard's own rows for its
+            visit_i-th expert: the segment it dispatches to itself."""
+            p = visit_i * ep + me
+            return (
+                jnp.bitwise_and(dpairs_sm[p], 65535),
+                dpairs_sm[2 * n_segs + p],
+                dpairs_sm[n_segs + p],
+            )
+
+        def lhs_issue_tile(row_base, live_blocks, slot, own=None):
             """Issue one tile's activations: the rows already sit in slab
-            order, so one contiguous copy, plus its row-scale window."""
-            pltpu.make_async_copy(
-                dispatch_hbm.at[pl.ds(row_base, live_blocks * ROWBLK)],
-                lhs_vm.at[slot, pl.ds(0, live_blocks * ROWBLK)],
-                lhs_sems.at[slot],
-            ).start(priority=0)
+            order, so one contiguous copy, plus its row-scale window.
+
+            With `own` (own_run's triple, `own_rows_from_lhs` builds), the
+            tile's share of this shard's own rows is read from the sorted
+            lhs, where they already are, since nothing copied them into the
+            slab: up to three copies, before, inside and after that run.
+            """
+            n_tile = live_blocks * ROWBLK
+            if own is None:
+                pltpu.make_async_copy(
+                    dispatch_hbm.at[pl.ds(row_base, n_tile)],
+                    lhs_vm.at[slot, pl.ds(0, n_tile)],
+                    lhs_sems.at[slot],
+                ).start(priority=0)
+            else:
+                n_own, own_slab, own_lhs = own
+                end = row_base + n_tile
+                lo = jnp.where(n_own > 0, jnp.clip(own_slab, row_base, end), end)
+                hi = jnp.where(
+                    n_own > 0, jnp.clip(own_slab + n_own, row_base, end), end
+                )
+
+                def piece(src_ref, src_row, dst_row, count):
+                    @pl.when(count > 0)
+                    def _():
+                        pltpu.make_async_copy(
+                            src_ref.at[pl.ds(src_row, count)],
+                            lhs_vm.at[slot, pl.ds(dst_row, count)],
+                            lhs_sems.at[slot],
+                        ).start(priority=0)
+
+                piece(dispatch_hbm, row_base, 0, lo - row_base)
+                piece(lhs_hbm, own_lhs + (lo - own_slab), lo - row_base, hi - lo)
+                piece(dispatch_hbm, hi, hi - row_base, end - hi)
             if has_act_scale:
                 # ls rides along on the same sem. The slab is the dense
                 # lane-block view of one f32 per row, so a tile's window is
@@ -995,12 +1046,21 @@ def _build_push_moe_kernel(
                 @pl.when(visit_i >= sc_prepush)
                 def _():
                     n_in = dmeta_sm[g_local + 1 + e]
+                    if own_rows_from_lhs:
+                        # Own rows are read from the lhs; the TensorCore
+                        # positions waited here never copy them.
+                        n_in = n_in - own_run(visit_i)[0]
 
                     @pl.when(n_in > 0)
                     def _():
                         _rows_wait(dsems.at[e], dispatch_hbm, n_in)
 
-            lhs_issue_tile(slab_base, jnp.minimum(rows, tile_m) // ROWBLK, lhs_slot)
+            lhs_issue_tile(
+                slab_base,
+                jnp.minimum(rows, tile_m) // ROWBLK,
+                lhs_slot,
+                own=own_run(visit_i) if own_rows_from_lhs else None,
+            )
 
         def expert_tiles(e, visit_i, carry):
             """One expert step: a fori_loop over its [tile_m, H] tiles."""
@@ -1295,6 +1355,7 @@ def _build_push_moe_kernel(
                         slab_base + next_t * tile_m,
                         next_rows // ROWBLK,
                         other_parity,
+                        own=own_run(visit_i) if own_rows_from_lhs else None,
                     )
 
                 # The alternate activation slot has retired its previous tile.
@@ -1544,7 +1605,8 @@ def _build_push_moe_kernel(
             dispatch_issue(sc_prepush, min(sc_prepush + dispatch_ahead, g_local))
 
         def push_expert(e):
-            """Push expert e's remote regions and hop its own-dest region."""
+            """Push expert e's remote regions and hop its own-dest region
+            (a staged build committed that one in commit_tile)."""
             # Remote pushes go per (expert, dest) at true length; run starts
             # stay aligned, so recv positions are unchanged. Each is predicated
             # on its own length: a zero-length REMOTE DMA must never issue.
