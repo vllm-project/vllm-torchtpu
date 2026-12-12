@@ -214,7 +214,9 @@ def _ep_mesh_order(device_ids: tuple[int, ...]) -> tuple[int, ...]:
 
     With MOE_FUSED_EP_SORTED_GATHER the mesh stays in rank order too, and the
     activation all-gather gets the device-id order on its own instead; see
-    `ep_sorted_gather_group`.
+    `ep_sorted_gather_group`. With TPU_MOE_RAGGED_A2A the mesh also stays in
+    rank order so mixed-quant models share one rank-ordered DeviceAssignment
+    with the `(dp, tp)` Ragged A2A mesh (`adapter/ragged_a2a_moe.py`).
     """
     if len(set(device_ids)) != len(device_ids):
         raise RuntimeError(
@@ -225,6 +227,7 @@ def _ep_mesh_order(device_ids: tuple[int, ...]) -> tuple[int, ...]:
         get_pcp_world_size() > 1
         or get_dcp_world_size() > 1
         or envs.MOE_FUSED_EP_SORTED_GATHER
+        or envs.TPU_MOE_RAGGED_A2A
     ):
         return tuple(ep_ranks)
     return tuple(sorted(ep_ranks, key=device_ids.__getitem__))

@@ -810,6 +810,10 @@ class TpuPlatform(Platform):
         # Every EP rank must hold the same placement: a rank that served
         # without it would route to experts its peers no longer hold.
         "TPU_EXPERT_PLACEMENT",
+        # Ragged A2A and MoE padded-token skipping must match across every
+        # Ray worker so compile keys, padding masks, and MoE dispatch agree.
+        "TPU_MOE_RAGGED_A2A",
+        "TPU_MOE_SKIP_PADDED_TOKENS",
         "VLLM_TPU_INDEXER_KV_CACHE_MODE",
         "TPU_DCP_INDEXER_A2A_MERGE",
         "TPU_DCP_INDEXER_A2A_MIN_TOKENS",

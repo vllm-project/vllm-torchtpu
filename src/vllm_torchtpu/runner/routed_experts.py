@@ -177,7 +177,7 @@ def _gathered_dp_rows(model: torch.nn.Module) -> tuple[int, int]:
             "layers differ in who gathers the DP ranks' rows: vLLM gathers "
             f"them before MoE layers {gathered_by_vllm}, and the other "
             "layers' MoE methods gather them after picking the experts. Unset "
-            "TPU_MOE_FP8_ALL_GATHER."
+            "TPU_MOE_FP8_ALL_GATHER and TPU_MOE_RAGGED_A2A."
         )
     if not gathered_by_vllm:
         return 1, 0

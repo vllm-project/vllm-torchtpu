@@ -6884,7 +6884,11 @@ class TPUModelRunner(GPUModelRunner):
             )
             for module in self.model.modules()
         )
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe:
+        if (
+            envs.TPU_MOE_SKIP_PADDED_TOKENS
+            or envs.ragged_a2a_skip_padded_tokens()
+            or uses_mxfp4_moe
+        ):
             max_padded_tokens = self.max_num_tokens
             if isinstance(self.drafter, DFlashProposer):
                 # A DFlash draft forward can outgrow the largest target
