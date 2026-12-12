@@ -78,6 +78,7 @@ from vllm_torchtpu.kernels.megablox import scale_pairs
 from vllm_torchtpu.layers.adapter import (
     moe_permute,
     moe_redundant,
+    moe_route_select,
     moe_route_trace,
     moe_routing,
     moe_tp_dense,
@@ -550,6 +551,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
         moe_redundant.install(layer)
+        moe_route_select.prepare(layer)
         moe_permute.install(layer)
         moe_tp_dense.finalize(layer, w13_scale_4d, activation_str)
         moe_route_trace.register(layer)
@@ -671,9 +673,10 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         x: torch.Tensor,
         router_logits: torch.Tensor | None,
         picks: tuple[torch.Tensor, torch.Tensor] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """(weights, physical slot ids, logical expert ids); the logical ids
-        feed the TP-dense decode experts (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS).
+        feed the TP-dense decode experts (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS),
+        None when the fused routing kernel ran (moe_route_select).
         ``picks``: `moe_routing.route`'s (weights, ids), made by the caller
         in place of routing ``router_logits`` here."""
         # Quantization-independent routing decision (simulation override ->
@@ -687,6 +690,11 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         # the other three TPU MoE methods already passed it). moe_routing.route
         # passes `layer` uniformly, which fixes that -- flagging separately as
         # it's a behavior change, not just a refactor.
+        if picks is None and moe_route_select.applies(layer, x, router_logits):
+            # Routing, padding mask and replica moves in one kernel; the
+            # logical ids feed only the TP-dense experts, which it excludes.
+            topk_weights, topk_ids = moe_route_select.route(layer, router_logits)
+            return topk_weights, topk_ids, None
         if picks is None:
             topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
         else:

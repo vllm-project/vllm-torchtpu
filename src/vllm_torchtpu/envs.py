@@ -176,6 +176,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: int = 0
     TPU_MOE_REPLICA_ASSIGN_FAST: bool = False
     TPU_MOE_REPLICA_ASSIGN_MOVES: bool = False
+    TPU_MOE_ROUTE_SELECT_MAX_TOKENS: int = 512
     TPU_MOE_NVFP4_SKIP_PADDED: bool = False
     TPU_MINIMAX_M3_INDEXER_DECODE_OPT: str = ""
     TPU_MINIMAX_M3_INDEXER_PREFILL_OPT: str = ""
@@ -1757,6 +1758,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # has at least two experts fewer (kernels/moe_replica_assign.py
     # replica_moves). Per-step cost scales with the experts, not the routes.
     "TPU_MOE_REPLICA_ASSIGN_MOVES": env_bool("TPU_MOE_REPLICA_ASSIGN_MOVES"),
+    # NVFP4 MoE steps of at most this many tokens run the top-k, renorm,
+    # padding mask and replica moves as one kernel (kernels/moe_route_select.py,
+    # same output) when routing is exactly that chain: a sigmoid router with a
+    # choice bias, TPU_MOE_REPLICA_ASSIGN_MOVES, TPU_MOE_NVFP4_SKIP_PADDED and
+    # TPU_MOE_SKIP_PADDED_TOKENS on, bf16 weights, no DP/PCP padding gather and
+    # no TP-dense experts (layers/adapter/moe_route_select.applies). 0 = off.
+    "TPU_MOE_ROUTE_SELECT_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MOE_ROUTE_SELECT_MAX_TOKENS", 512
+    ),
     # Which experts get the redundant slots: a JSON file path, inline JSON
     # ('{"L3": [17, ...]}', hottest first), or "builtin:<name>". Empty = the
     # built-in round-robin fill. Placement reaches the compiled graph as
