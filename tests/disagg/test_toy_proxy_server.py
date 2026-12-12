@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import importlib.util
 import json
 from pathlib import Path
@@ -105,3 +106,45 @@ def test_replace_prompt_with_rendered_token_ids_rejects_bad_response() -> None:
         assert "token_ids" in str(exc)
     else:
         raise AssertionError("malformed render response should fail")
+
+
+def _capture_prefill_request(monkeypatch, req_data: dict) -> dict:
+    captured = {}
+
+    async def fake_post_with_retries(
+        client_info, endpoint, req_data, headers, request_id, phase
+    ):
+        captured["req_data"] = req_data
+        captured["phase"] = phase
+
+    monkeypatch.setattr(_toy_proxy_server, "_post_with_retries", fake_post_with_retries)
+    asyncio.run(
+        _toy_proxy_server.send_request_to_prefill(
+            {}, "/v1/completions", req_data, "req-1"
+        )
+    )
+    assert captured["phase"] == "PREFILL"
+    return captured["req_data"]
+
+
+def test_send_request_to_prefill_drops_min_tokens(monkeypatch) -> None:
+    req_data = {
+        "prompt": "hi",
+        "max_tokens": 64,
+        "min_tokens": 8,
+        "stream": True,
+    }
+
+    sent = _capture_prefill_request(monkeypatch, req_data)
+
+    assert sent["max_tokens"] == 1
+    assert "min_tokens" not in sent
+    # The decode request is built from the caller's dict, which keeps it.
+    assert req_data["min_tokens"] == 8
+    assert req_data["max_tokens"] == 64
+
+
+def test_send_request_to_prefill_without_min_tokens(monkeypatch) -> None:
+    sent = _capture_prefill_request(monkeypatch, {"prompt": "hi", "max_tokens": 64})
+
+    assert sent == {"prompt": "hi", "max_tokens": 1, "stream": False}
