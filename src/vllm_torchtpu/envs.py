@@ -437,6 +437,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX: int = 0
     TPU_SPEC_FULL_VERIFY_KERNEL: bool = False
+    TPU_MINIMAX_M3_MK_HEAD: bool = False
+    TPU_MINIMAX_M3_MK_HEAD_MAX_TOKENS: int = 24
     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG: str = ""
     TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR: int = 1
     TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT: bool = False
@@ -3464,6 +3466,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Same tokens on fixed uniforms; the per-row sums run in another order.
     "TPU_SPEC_FULL_VERIFY_KERNEL": env_bool(
         "TPU_SPEC_FULL_VERIFY_KERNEL", default=False
+    ),
+    # The MKB head stage (mkb/head_stage.py, DESIGN.md "Head stage contract"): with the whole-step region and the
+    # MK backbone, the served final norm then the head + vocab all-gather as one MKB call, the same bits as
+    # compute_selected_logits. Steps of more than TPU_MINIMAX_M3_MK_HEAD_MAX_TOKENS rows keep the served head
+    # (measured: -22/-17/-6% at T8/16/24, +3% at T32).
+    "TPU_MINIMAX_M3_MK_HEAD": env_bool("TPU_MINIMAX_M3_MK_HEAD", default=False),
+    "TPU_MINIMAX_M3_MK_HEAD_MAX_TOKENS": lambda: int(
+        os.getenv("TPU_MINIMAX_M3_MK_HEAD_MAX_TOKENS", "24") or "24"
     ),
 }
 
