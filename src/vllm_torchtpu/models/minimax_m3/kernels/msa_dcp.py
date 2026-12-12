@@ -524,6 +524,14 @@ def _merge_top_keys(keys: tuple, xs: list) -> tuple:
     xs = list(xs)
     for i, j in _sorting_network(len(xs)):
         xs[i], xs[j] = jnp.maximum(xs[i], xs[j]), jnp.minimum(xs[i], xs[j])
+    return _merge_sorted_keys(keys, xs)
+
+
+def _merge_sorted_keys(keys, xs) -> tuple:
+    """The greatest ``len(keys)`` of ``keys`` and ``xs``, both sorted
+    descending (``len(keys)`` a power of two, ``xs`` at most as many):
+    the greater of each ``keys[i]`` and its mirror in the reversed ``xs``
+    (a bitonic sequence holding the greatest), then a bitonic merge."""
     k, n = len(keys), len(xs)
     c = list(keys[: k - n]) + [
         jnp.maximum(keys[i], xs[k - 1 - i]) for i in range(k - n, k)
@@ -1736,17 +1744,34 @@ def buffer_slot(base, block, *, dcp: int, replicas: int, part: int):
     return (j * dcp + block % dcp) * part + logical // replicas
 
 
-def _merge_keys_t(keys: jax.Array, topk: int, key_bits: int) -> jax.Array:
-    """`_merge_lists_t` of `list_keys` ``[n, Bt]``: the real keys are
-    distinct (distinct blocks), so each pick is the greatest key, which is
-    then dropped (set to the empty key)."""
-    empty = candidate_keys(jnp.float32(_NO_SCORE_KEY), (1 << key_bits) - 1, key_bits)
-    out = []
-    for _ in range(topk):
-        best = jnp.max(keys, axis=0, keepdims=True)  # [1, Bt]
-        out.append(best)
-        keys = jnp.where(keys == best, empty, keys)
-    return candidate_key_scores(jnp.concatenate(out, axis=0), key_bits)[1]
+def _merge_keys_t(lists: list, topk: int, key_bits: int) -> jax.Array:
+    """`_merge_lists_t` of every rank's `list_keys` ``[topk, Bt]``, each
+    sorted descending (`local_candidates`' order): the real keys are
+    distinct (distinct blocks), so the picks are the greatest `topk` keys in
+    order, merged pairwise as sorted lists (`_merge_sorted_keys`). A pick
+    compares each token's keys only, so a list's tokens go ``[Bt / 128,
+    128]`` per key, whole vregs: the merge is elementwise. A `topk` that is
+    not a power of two picks one greatest key at a time."""
+    if not _is_pow2(topk):
+        keys = jnp.concatenate(lists, axis=0)
+        empty = candidate_keys(
+            jnp.float32(_NO_SCORE_KEY), (1 << key_bits) - 1, key_bits
+        )
+        out = []
+        for _ in range(topk):
+            best = jnp.max(keys, axis=0, keepdims=True)  # [1, Bt]
+            out.append(best)
+            keys = jnp.where(keys == best, empty, keys)
+        return candidate_key_scores(jnp.concatenate(out, axis=0), key_bits)[1]
+    num_tokens = lists[0].shape[1]
+    tiles = (num_tokens // _TRANSPOSED_ROWS, _TRANSPOSED_ROWS)
+    lists = [tuple(x.reshape(topk, *tiles)) for x in lists]
+    while len(lists) > 1:
+        lists = [
+            _merge_sorted_keys(a, b) for a, b in zip(lists[::2], lists[1::2])
+        ] + lists[len(lists) & ~1 :]
+    keys = jnp.stack(lists[0]).reshape(topk, num_tokens)
+    return candidate_key_scores(keys, key_bits)[1]
 
 
 def _merge_words_kernel(
@@ -1757,14 +1782,14 @@ def _merge_words_kernel(
     own layout, so no block is transposed), ``o_ref [Bt, topk]``. With
     `slots`, ``refs`` is ``(base_ref [1, Bt], o_ref)`` and each pick is
     written as its `buffer_slot` (-1 for no pick or a negative base). With
-    `key_bits`, ``c_ref [dcp, topk, Bt]`` holds `list_keys`' bits."""
+    `key_bits`, ``c_ref [dcp, topk, Bt]`` holds `list_keys`' bits, each
+    rank's sorted descending (`_merge_keys_t`)."""
     dcp = c_ref.shape[0]
     if key_bits:
-        keys = jnp.concatenate(
-            [jax.lax.bitcast_convert_type(c_ref[r], jnp.float32) for r in range(dcp)],
-            axis=0,
-        )
-        picks = _merge_keys_t(keys, topk, key_bits)  # [topk, Bt]
+        lists = [
+            jax.lax.bitcast_convert_type(c_ref[r], jnp.float32) for r in range(dcp)
+        ]
+        picks = _merge_keys_t(lists, topk, key_bits)  # [topk, Bt]
     else:
         s, b = [], []
         for r in range(dcp):

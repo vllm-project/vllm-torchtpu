@@ -144,6 +144,16 @@ def _key_words(lists, topk, key_bits):
     return jax.lax.bitcast_convert_type(keys, jnp.int32)
 
 
+def _key_sorted(lists, topk, key_bits):
+    """Packed lists with each list in descending key order, as
+    `local_candidates` picks them (the key merge's precondition)."""
+    keys = jax.lax.bitcast_convert_type(_key_words(lists, topk, key_bits), jnp.float32)
+    order = jnp.argsort(-keys, axis=-1, stable=True)
+    scores = jnp.take_along_axis(lists[..., :topk], order, axis=-1)
+    blocks = jnp.take_along_axis(lists[..., topk:], order, axis=-1)
+    return jnp.concatenate([scores, blocks], axis=-1)
+
+
 @pytest.mark.parametrize("rows", [128, 300, 1024])
 @pytest.mark.parametrize("missing", [0.0, 0.3, 1.0])
 def test_merge_keys_match_words(rows, missing):
@@ -152,6 +162,7 @@ def test_merge_keys_match_words(rows, missing):
     assert key_bits == 13
     rng = np.random.default_rng(rows + int(10 * missing))
     lists = _bf16_lists(rng, dcp, rows, topk, missing, max_blocks)
+    lists = _key_sorted(lists, topk, key_bits)
     words = msa_dcp.candidate_words(lists, topk).transpose(0, 2, 1)
     ref = msa_dcp.merge_candidate_words(words, topk, interpret=True)
     keys = _key_words(lists, topk, key_bits).transpose(0, 2, 1)
@@ -176,9 +187,27 @@ def test_merge_keys_need_few_score_bits():
     blocks = np.arange(dcp * 128 * topk, dtype=np.int32).reshape(dcp, 128, topk) % 8192
     blocks[0, :, 0] = 8191
     lists = msa_dcp.pack_candidates(jnp.asarray(scores), jnp.asarray(blocks))
+    lists = _key_sorted(lists, topk, key_bits)
     words = msa_dcp.candidate_words(lists, topk).transpose(0, 2, 1)
     ref = msa_dcp.merge_candidate_words(words, topk, interpret=True)
     keys = _key_words(lists, topk, key_bits).transpose(0, 2, 1)
+    got = msa_dcp.merge_candidate_words(keys, topk, interpret=True, key_bits=key_bits)
+    assert not np.array_equal(np.asarray(got), np.asarray(ref))
+
+
+def test_merge_keys_need_sorted_lists():
+    # Control: the key merge merges sorted lists, so a list out of key order
+    # (not `local_candidates`' output) merges wrong.
+    dcp, topk, max_blocks = 8, 16, 8192
+    key_bits = msa_dcp.candidate_key_bits(8, max_blocks)
+    rng = np.random.default_rng(7)
+    lists = _bf16_lists(rng, dcp, 128, topk, 0.0, max_blocks)
+    lists = _key_sorted(lists, topk, key_bits)
+    words = msa_dcp.candidate_words(lists, topk).transpose(0, 2, 1)
+    ref = msa_dcp.merge_candidate_words(words, topk, interpret=True)
+    perm = rng.permutation(topk)
+    shuffled = jnp.concatenate([lists[..., perm], lists[..., topk + perm]], -1)
+    keys = _key_words(shuffled, topk, key_bits).transpose(0, 2, 1)
     got = msa_dcp.merge_candidate_words(keys, topk, interpret=True, key_bits=key_bits)
     assert not np.array_equal(np.asarray(got), np.asarray(ref))
 
@@ -214,12 +243,14 @@ _SPMD_KEYS = textwrap.dedent(
     import functools, numpy as np, jax, jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_dcp_heads as H
-    from tests.models.minimax_m3.test_msa_dcp_candidate_words import _bf16_lists
+    from tests.models.minimax_m3.test_msa_dcp_candidate_words import (
+        _bf16_lists, _key_sorted)
     dcp, replicas, topk, T, run = 8, 2, 16, int(sys.argv[1]), 8
     heads = dcp // replicas
     rng = np.random.default_rng(T)
-    # Every rank's lists of every head; a row's factor is shared by all.
-    lists = _bf16_lists(rng, dcp * heads, T, topk, 0.2, 8192)
+    # Every rank's lists of every head, in pick order; a row's factor is
+    # shared by all.
+    lists = _key_sorted(_bf16_lists(rng, dcp * heads, T, topk, 0.2, 8192), topk, 13)
     lists = lists.reshape(heads, dcp, T, 2 * topk).transpose(1, 2, 0, 3)
     cands = lists.reshape(dcp * T, heads * 2 * topk)
     mesh = jax.make_mesh((dcp,), ("d",), devices=jax.devices()[:dcp])
