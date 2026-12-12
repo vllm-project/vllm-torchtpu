@@ -19,15 +19,9 @@ slice. vLLM's existing ``reduce_results`` TP all-reduce remains responsible for
 the final TP-side reduction. Callers must pass equal token counts on each DP
 rank.
 
-Sequence-parallel MoE layers gather and scatter over the EP group instead. A
-step below the sequence-parallel row threshold (``sequence_parallel.min_rows``)
-keeps its rows replicated over TP. With one DP engine that is every row on
-every rank, so its dispatch is a no-op and its combine is an EP all-reduce.
-Under data parallelism each engine holds only its own rows (replicated over its
-TP ranks), so such a step gathers over DP like a non-sequence-parallel layer,
-and its combine is the DP reduce-scatter followed by a TP all-reduce (the
-sequence-parallel layer replicates its shared expert and skips the layer's own
-TP reduction).
+Sequence-parallel MoE layers gather and scatter over the EP group instead; a
+step below ``sequence_parallel.min_rows`` keeps its rows replicated over TP and
+takes the replicated branches below.
 """
 
 import torch

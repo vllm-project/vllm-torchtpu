@@ -30,12 +30,8 @@ def peer(j, axis, dict_ids):
 
 def barrier(num_cores, axis, dict_ids):
     """Every core signals every core once, itself included, and waits for all.
-
-    One barrier per call is enough. A core finishes call k only after every
-    peer's data of call k has landed, and a peer sends that data only after
-    passing its own barrier of call k, so no core can signal call k + 1 while
-    another still waits at the barrier of call k.
-    """
+    One per call suffices: a peer sends call k's data only after its own call-k
+    barrier, and a core ends call k only after all that data has landed."""
     sem = pltpu.get_barrier_semaphore()
     for j in range(num_cores):
         pl.semaphore_signal(
@@ -74,6 +70,18 @@ def sum_slots(slots, n):
     for j in range(1, n):
         acc = acc + slots[j].astype(jnp.float32)
     return acc
+
+
+def xor_tree_sum(own, arrivals, n):
+    """Float32 sum of ``own`` and ``arrivals[k - 1]`` (core ``me ^ k``'s block) as
+    a balanced tree over k: every node adds the same two sets of cores on every
+    core, so all cores round to the same bits. ``n`` is a power of two."""
+    assert n > 0 and n & (n - 1) == 0, n
+    terms = [own.astype(jnp.float32)]
+    terms += [arrivals[k].astype(jnp.float32) for k in range(n - 1)]
+    while len(terms) > 1:
+        terms = [terms[i] + terms[i + 1] for i in range(0, len(terms), 2)]
+    return terms[0]
 
 
 def call(kernel, x, out_rows, rank, scratch, collective_id, name):
