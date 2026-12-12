@@ -33,7 +33,6 @@ selectable_steps:
     - unit_tests_multichip_pr
     - unit_tests_spec_decode_pr
     - unit_tests_spec_decode_multichip_pr
-    - unit_tests_omni_pr
   integration:
     - integration_qwen35_pcp4_dp4_disagg_correctness
     - integration_qwen35_pcp4_2tp2dp_disagg_correctness
