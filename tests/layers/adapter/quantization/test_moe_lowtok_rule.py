@@ -46,10 +46,11 @@ DEFAULT_MAX_TOKENS = fused_moe_gmm._MOE_LOWTOK_MAX_TOKENS
 
 @pytest.fixture(autouse=True)
 def _unarmed(monkeypatch):
-    """Every setting the rule changes starts at main's default and is restored
-    after each test."""
+    """Every setting the rule changes, and the armed row cap the tests read,
+    starts at main's default and is restored after each test."""
     monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
     monkeypatch.setattr(fused_moe_gmm, "_LOWTOK_ROW_CAPS", {})
+    monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", 0)
     monkeypatch.setattr(
         fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
     )

@@ -13,7 +13,11 @@
 # limitations under the License.
 """Load-time selection and forward wiring of the small-batch MoE scores entry."""
 
+import json
+import os
 import re
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -642,12 +646,17 @@ def test_the_scores_ops_take_the_gmm_schedule_set_when_built(
             return scores._build_copies_op(10, 8, 96)
         return scores._build_op(10, None)
 
+    name = "pallas::moe_lowtok_scores_" + ("copies_k10_r8_o96" if copies else "k10")
     before = build()
     assert build() is before
     fused_moe_gmm.set_gmm_fp8_moe_schedule(rhs_stream=stream, tuned_fp8_moe=tuned)
     after = build()
     assert after is not before and build() is after
-    assert after.name == before.name + f"_gmm{int(stream)}{int(tuned)}"
+    # This jax_op registers nothing, and free_op_name reads the process's
+    # torch op registry: each op gets the free form of its name, whatever
+    # an earlier test registered.
+    assert before.name == scores.free_op_name(name)
+    assert after.name == scores.free_op_name(name + f"_gmm{int(stream)}{int(tuned)}")
     operands = range(11 if copies else 7)
     before.fn(*operands)
     after.fn(*operands)
@@ -655,38 +664,125 @@ def test_the_scores_ops_take_the_gmm_schedule_set_when_built(
     assert seen == [(False, False), (stream, tuned)]
 
 
+def _registration_worker():
+    """Builds scores ops through torch_tpu's real jax_op and prints what the
+    two tests below check, as one ``RESULT <json>`` line. It runs in a child
+    process (registered_in_a_child): torch keeps a custom op for the life of
+    the process and free_op_name reads that registry, so ops registered here
+    would change the names later tests in the same process get."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    registered = {}
+    register = scores.jax_op
+
+    def jax_op(name, fn):
+        registered[name] = fn
+        return register(name, fn)
+
+    scores.jax_op = jax_op
+    result = {}
+    op = scores._build_op(10, None)
+    layer = make_layer()
+    with FakeTensorMode():
+        x = torch.empty(4, 512, dtype=torch.bfloat16)
+        w = [
+            torch.empty(t.shape, dtype=t.dtype)
+            for t in (
+                layer.w13_weight,
+                layer.w2_weight,
+                layer.w13_weight_scale_inv,
+                layer.w2_weight_scale_inv,
+            )
+        ]
+        out = op(x, torch.empty(4, 512), *w, torch.empty((), dtype=torch.int32))
+    result["once"] = {
+        "cached": scores._build_op(10, None) is op,
+        "names": list(registered),
+        "shape": list(out.shape),
+        "dtype": str(out.dtype),
+    }
+    # A cap of 448 and one of 256 make two ops of the same name; at 300 rows
+    # an op's program takes the kernel if its own cap is 448.
+    os.environ["TPU_MOE_ROUTER_TOPK"] = "sort"
+    scores.moe_lowtok = lambda *args, **kwargs: "kernel"
+    scores.fused_moe_func = lambda *args, **kwargs: "grouped"
+    for copies in (False, True):
+        registered.clear()
+        base = (
+            "pallas::moe_lowtok_scores_copies_k7_r4_o61"
+            if copies
+            else "pallas::moe_lowtok_scores_k7_p61"
+        )
+        ops = []
+        names = []
+        for cap in (448, 256):
+            fused_moe_gmm._MOE_LOWTOK_MAX_TOKENS = cap
+            names.append(scores.free_op_name(base))
+            ops.append(
+                scores._build_copies_op(7, 4, 61) if copies else scores._build_op(7, 61)
+            )
+        operands = (jnp.zeros((300, 8), jnp.bfloat16), jnp.zeros((300, 16)))
+        rest = [None] * (9 if copies else 5)
+        # Fakes that tell the two registrations apart.
+        ops[0].register_fake(lambda x, *_: x.new_empty(1))
+        ops[1].register_fake(lambda x, *_: x.new_empty(2))
+        with FakeTensorMode():
+            args = [torch.empty(4, 8) for _ in range(2 + len(rest))]
+            runs = [
+                list(ops[0](*args).shape),
+                *(
+                    list(getattr(torch.ops.pallas, n.split("::")[1])(*args).shape)
+                    for n in names
+                ),
+            ]
+        result["copies" if copies else "plain"] = {
+            "names": names,
+            "registered": list(registered),
+            "distinct": ops[1] is not ops[0],
+            "next_free": scores.free_op_name(base),
+            "paths": [registered[n](*operands, *rest) for n in names],
+            "runs": runs,
+        }
+    print("RESULT " + json.dumps(result))
+
+
+@pytest.fixture(scope="module")
+def registered_in_a_child():
+    """What _registration_worker checks, from this file run as a script."""
+    proc = subprocess.run(
+        [sys.executable, __file__],
+        env=dict(os.environ, JAX_PLATFORMS="cpu"),
+        capture_output=True,
+        text=True,
+        timeout=540,
+    )
+    lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")]
+    assert proc.returncode == 0 and lines, proc.stdout[-3000:] + proc.stderr[-3000:]
+    return json.loads(lines[-1][len("RESULT ") :])
+
+
 @pytest.mark.parametrize("copies", [False, True], ids=["plain", "copies"])
 def test_ops_built_under_other_statics_register_under_their_own_names(
-    monkeypatch, copies
+    registered_in_a_child, copies
 ):
     """Through torch_tpu's real jax_op, which registers a torch custom op per
     name and lets a second registration under a taken name replace the first
     op's program: a second build under other statics (another cap) registers
-    a second op under a new name, so the first keeps its own. The sizes are
-    used by no other test."""
-    monkeypatch.setattr(scores, "_OPS", {})
-
-    def build(cap):
-        monkeypatch.setattr(fused_moe_gmm, "_MOE_LOWTOK_MAX_TOKENS", cap)
-        if copies:
-            return scores._build_copies_op(7, 4, 61)
-        return scores._build_op(7, 61)
-
+    a second op under a new name, so the first keeps its own. The first op's
+    program binds its own cap (at 300 rows the first, 448, takes the kernel
+    and the second, 256, the grouped path), and the first op and its name run
+    the first registration, not the second."""
     base = (
         "pallas::moe_lowtok_scores_copies_k7_r4_o61"
         if copies
         else "pallas::moe_lowtok_scores_k7_p61"
     )
-    first_name = scores.free_op_name(base)
-    first = build(448)
-    second_name = scores.free_op_name(base)
-    second = build(256)
-    assert second is not first
-    assert second_name != first_name
-    ops = torch.ops.pallas
-    assert hasattr(ops, first_name.split("::")[1])
-    assert hasattr(ops, second_name.split("::")[1])
-    assert scores.free_op_name(base) not in (first_name, second_name)
+    got = registered_in_a_child["copies" if copies else "plain"]
+    assert got["names"] == got["registered"] == [base, base + "_1"]
+    assert got["distinct"]
+    assert got["next_free"] == base + "_2"
+    assert got["paths"] == ["kernel", "grouped"]
+    assert got["runs"] == [[1], [1], [2]]
 
 
 @pytest.mark.parametrize("copies", [False, True], ids=["plain", "copies"])
@@ -793,25 +889,14 @@ def test_fp8_forward_takes_the_scores_entry_when_armed(monkeypatch, armed):
     assert out == ("lowtok" if armed else "gmm")
 
 
-def test_op_is_built_once_per_topk_and_fakes_the_row_shape():
-    from torch._subclasses.fake_tensor import FakeTensorMode
-
-    op = scores._build_op(10, None)
-    assert scores._build_op(10, None) is op
-    layer = make_layer()
-    with FakeTensorMode():
-        x = torch.empty(4, 512, dtype=torch.bfloat16)
-        w = [
-            torch.empty(t.shape, dtype=t.dtype)
-            for t in (
-                layer.w13_weight,
-                layer.w2_weight,
-                layer.w13_weight_scale_inv,
-                layer.w2_weight_scale_inv,
-            )
-        ]
-        out = op(x, torch.empty(4, 512), *w, torch.empty((), dtype=torch.int32))
-    assert tuple(out.shape) == (4, 512) and out.dtype == torch.bfloat16
+def test_op_is_built_once_per_topk_and_fakes_the_row_shape(registered_in_a_child):
+    """Through the real jax_op: one op per top-k, whose fake keeps the rows."""
+    assert registered_in_a_child["once"] == {
+        "cached": True,
+        "names": ["pallas::moe_lowtok_scores_k10"],
+        "shape": [4, 512],
+        "dtype": "torch.bfloat16",
+    }
 
 
 def test_copy_enabled_placement_arms_60_backbone_plus_1_mtp_draft_layer(
@@ -1046,3 +1131,7 @@ def test_apply_passes_holder_tables_when_layer_has_copies(monkeypatch):
         layer._lowtok_copy,
         layer._lowtok_hot1h,
     )
+
+
+if __name__ == "__main__":
+    _registration_worker()
