@@ -21,6 +21,7 @@ import pytest
 import torch
 from vllm.distributed import parallel_state
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.distributed import ep_mesh as ep
 from vllm_torchtpu.distributed import mesh_utils
 
@@ -518,3 +519,17 @@ def test_build_single_rank_mesh_declines_non_single_rank(
             parallel_state, "get_tensor_model_parallel_world_size", lambda: tp_size
         )
         assert ep.build_single_rank_mesh() is None
+
+
+@pytest.mark.parametrize("rank_order", [False, True])
+def test_rank_order_feature_keeps_the_mesh_in_rank_order(monkeypatch, rank_order):
+    """With the shared feature ep_mesh_rank_order the mesh stays in EP-rank
+    order; off, it sorts the ranks by device id."""
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(ep_mesh_rank_order=rank_order),
+    )
+    device_ids = (0, 1, 4, 5, 6, 7, 2, 3)
+    expected = tuple(range(8)) if rank_order else (0, 1, 6, 7, 2, 3, 4, 5)
+    assert ep._ep_mesh_order(device_ids) == expected
