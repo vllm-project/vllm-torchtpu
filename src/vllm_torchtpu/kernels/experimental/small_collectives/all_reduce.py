@@ -38,8 +38,11 @@ ONE_SHOT_MAX_BYTES = 32 * 1024
 # two-shot to 4-step topology-aware intra-chip/inter-chip hierarchical RS+AG.
 HIER_2STAGE_MIN_ROWS = 24
 # Barrier semaphore group. Every kernel compiled with the same id in one
-# program shares it; the fused EP MoE kernels use 0.
-COLLECTIVE_ID = 5
+# program shares one semaphore, and this kernel can sit in one forward with
+# any MoE kernel, so its id is its own: the MoE kernels hold 0, DeepSeek-V4's
+# attention kernels 3 and 4, fused MoE v2's route plan 5 and the small
+# reduce-scatter 7 (test_collective_ids.py checks them).
+COLLECTIVE_ID = 6
 
 
 def dispatch_form_for(rows, hidden, itemsize, num_cores=8):
