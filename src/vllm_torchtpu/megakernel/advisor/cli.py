@@ -1,0 +1,1122 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Command-line interface for the TPU megakernel fusion-scope advisor."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING, ClassVar, get_args
+
+from vllm_torchtpu.megakernel.core import errors
+
+from .chips import BUILTIN_CHIP_SPECS, ChipSpec, resolve_chip_spec
+from .constants import (
+    CHIP_KIND_MAP,
+    CORE_LIMITS,
+    DEFAULT_CHIP,
+    DEFAULT_DECODE_OSL,
+    DEFAULT_PHASE,
+    DEFAULT_PREFILL_ISL,
+    DEFAULT_PREFILL_OSL,
+    DEFAULT_SPEC_TOKENS,
+    HBM_UTILIZATION_CAP,
+    INVALID_CONFIG_EXIT_CODE,
+    MIN_VMEM_MIB,
+    PUBLIC_MEASUREMENT_ALIASES,
+    RECOMMEND_DEFAULT_BATCH,
+    VALID_DMA_BUFFERS,
+)
+from .models import (
+    DEPLOYMENT_PRESETS,
+    DTYPE_BASIS_PHRASES,
+    MODEL_PRESET_DTYPE_BASIS,
+    MODEL_PRESET_SOURCES,
+    MODEL_PRESETS,
+    ModelProfile,
+    ParallelLayout,
+    match_preset_by_geometry,
+    resolve_model_profile,
+)
+from .regimes import (
+    ParallelismSearchOptions,
+    RegimeSweepOptions,
+    _resolve_ep,
+    advise_regimes,
+    recommend_parallelism,
+)
+from .specs import DispatchRegime, MoEMode, ObjectiveMode, Phase, WorkloadSpec
+from .text_format import (
+    format_advisor_summary,
+    format_layer_group_search,
+    format_regime_table,
+)
+from .verdict import advise, search_layer_groups
+from .vmem import (
+    _mesh_divisibility_reasons,
+    effective_pcp,
+    effective_tp,
+    format_effective_layout_label,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Collection, Mapping, Sequence
+
+__all__ = [
+    "build_parser",
+    "derive_decoding_sequences",
+    "format_model_listing",
+    "main",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class _MinIntArg:
+    """Argparse type converter enforcing an integer lower bound."""
+
+    flag: str
+    min_value: int
+    __name__: ClassVar[str] = "int"
+
+    def __call__(self, raw: str) -> int:
+        """Parse integer CLI value and enforce minimum bound."""
+        parsed_value = int(raw)
+        if parsed_value < self.min_value:
+            msg = f"{self.flag} must be >= {self.min_value}, got {parsed_value}"
+            raise errors.MegakernelConfigError(msg)
+        return parsed_value
+
+
+@dataclass(frozen=True, slots=True)
+class _FiniteFloatArg:
+    """Argparse type converter enforcing finite bounds on float CLI arguments."""
+
+    flag: str
+    low: float | None = None
+    high: float | None = None
+    closed: str = "[]"
+    __name__: ClassVar[str] = "float"
+
+    def __call__(self, raw: str) -> float:
+        """Parse finite float CLI value within configured interval bounds."""
+        parsed_value = float(raw)
+        if not math.isfinite(parsed_value):
+            msg = f"{self.flag} must be finite, got {raw!r}"
+            raise errors.MegakernelConfigError(msg)
+        low_ok = self.low is None or (
+            parsed_value >= self.low
+            if self.closed[0] == "["
+            else parsed_value > self.low
+        )
+        high_ok = self.high is None or (
+            parsed_value <= self.high
+            if self.closed[1] == "]"
+            else parsed_value < self.high
+        )
+        if not low_ok or not high_ok:
+            low_bound = "-inf" if self.low is None else self.low
+            high_bound = "inf" if self.high is None else self.high
+            interval = f"{self.closed[0]}{low_bound}, {high_bound}{self.closed[1]}"
+            msg = f"{self.flag} out of bounds {interval}, got {parsed_value!r}"
+            raise errors.MegakernelConfigError(msg)
+        return parsed_value
+
+
+def _parse_dma_buffers(raw: str) -> int:
+    """Parse `--dma-buffers` and require an allowed buffer depth."""
+    parsed_value = int(raw)
+    if parsed_value not in VALID_DMA_BUFFERS:
+        msg = f"--dma-buffers must be 2 or 3, got {parsed_value!r}"
+        raise errors.MegakernelConfigError(msg)
+    return parsed_value
+
+
+def _parse_host_head_arg(raw: str) -> tuple[float, float, bool]:
+    """Parse `per_op=<us>,fused=<us>` into `(per_op_us, fused_us, explicit)`."""
+    stripped = raw.strip()
+    if not stripped:
+        msg = "Invalid --host-head-us: expected non-empty per_op=<us>,fused=<us>"
+        raise errors.MegakernelConfigError(msg)
+    parsed: dict[str, float] = {}
+    for segment in stripped.split(","):
+        part = segment.strip()
+        if "=" not in part:
+            msg = f"Invalid --host-head-us {part!r}; expected per_op/fused=<us>"
+            raise errors.MegakernelConfigError(msg)
+        key_raw, raw_value = part.split("=", 1)
+        key = key_raw.strip()
+        if key not in {"per_op", "fused"} or key in parsed:
+            msg = f"Invalid or duplicate --host-head-us key {key!r}"
+            raise errors.MegakernelConfigError(msg)
+        try:
+            parsed_value = float(raw_value.strip())
+        except ValueError as exc:
+            msg = f"Invalid float in --host-head-us {part!r}"
+            raise errors.MegakernelConfigError(msg) from exc
+        if not math.isfinite(parsed_value) or parsed_value < 0.0:
+            msg = f"--host-head-us {key} must be finite >= 0, got {parsed_value!r}"
+            raise errors.MegakernelConfigError(msg)
+        parsed[key] = parsed_value
+    return parsed.get("per_op", 0.0), parsed.get("fused", 0.0), True
+
+
+def _parse_layer_groups(raw: str) -> tuple[int, ...]:
+    """Parse a comma-separated `--layer-groups` string into integer group sizes."""
+    parts = [part.strip() for part in raw.split(",")]
+    if not raw.strip() or any(not part for part in parts):
+        msg = f"Invalid --layer-groups value {raw!r}; expected comma-separated ints"
+        raise errors.MegakernelConfigError(msg)
+    try:
+        return tuple(int(part) for part in parts)
+    except ValueError as exc:
+        msg = f"Invalid --layer-groups value {raw!r}; expected comma-separated ints"
+        raise errors.MegakernelConfigError(msg) from exc
+
+
+def _format_chip_budget_lines() -> list[str]:
+    """Build `--list-models` chip core-budget lines from `CORE_LIMITS`."""
+    budget_chips = [
+        chip_name
+        for chip_name in BUILTIN_CHIP_SPECS
+        if CHIP_KIND_MAP.get(chip_name) in CORE_LIMITS.chip_kinds
+    ]
+    rate_only_chips = [
+        chip_name
+        for chip_name in BUILTIN_CHIP_SPECS
+        if CHIP_KIND_MAP.get(chip_name) not in CORE_LIMITS.chip_kinds
+    ]
+    if budget_chips:
+        verb = "has" if len(budget_chips) == 1 else "have"
+        lines = [f"Chips: {', '.join(budget_chips)} {verb} verified core budgets."]
+    else:
+        lines = [
+            f"Chips with verified core budgets: {', '.join(CORE_LIMITS.chip_kinds)}."
+        ]
+    if rate_only_chips:
+        verb = "is" if len(rate_only_chips) == 1 else "are"
+        lines.append(
+            f"{', '.join(rate_only_chips)} {verb} priced from hardware rates only: "
+            "fused scopes there report outside_core_limits "
+            "(chip_without_core_budget)."
+        )
+    return lines
+
+
+def format_model_listing() -> str:
+    """Format validated physics-only model presets and 6-axis reference layouts.
+
+    Returns:
+        Multi-line plain-text summary for `--list-models`.
+    """
+    lines = [
+        "=== Megakernel Advisor: validated model presets (physics-only) ===",
+        *_format_chip_budget_lines(),
+        "",
+    ]
+    for preset_name in MODEL_PRESETS:
+        profile = resolve_model_profile(preset_name)
+        families_text = ",".join(profile.layer_families) or "none"
+        basis_phrase = DTYPE_BASIS_PHRASES[MODEL_PRESET_DTYPE_BASIS[preset_name]]
+        lines.append(
+            f"  {preset_name}: families={families_text} | "
+            f"dtypes={profile.weight_dtype}/{profile.expert_dtype} ({basis_phrase})"
+        )
+        lines.append(f"    source: {MODEL_PRESET_SOURCES.get(preset_name, '')}")
+        if (deployment := DEPLOYMENT_PRESETS.get(preset_name)) is not None:
+            lines.extend(
+                f"    {role}: {layout.label()} ({layout.submodule_label()})"
+                for role, layout in deployment.named_layouts()
+            )
+    return "\n".join(lines)
+
+
+def _require_positive_finite(name: str, parsed_value: float) -> None:
+    """Validate that a Python float argument is non-bool, finite, and > 0."""
+    if (
+        type(parsed_value) is bool
+        or not math.isfinite(parsed_value)
+        or parsed_value <= 0
+    ):
+        msg = f"{name} must be finite and > 0, got {parsed_value!r}"
+        raise errors.MegakernelConfigError(msg)
+
+
+def derive_decoding_sequences(
+    output_tok_s: float, mean_tpot_ms: float
+) -> tuple[float, int]:
+    """Derive active decoding sequences `B = output_tok_s * (mean_tpot_ms / 1000)`.
+
+    Returns:
+        Tuple `(exact_sequences, rounded_positive_batch)`.
+    """
+    _require_positive_finite("output_tok_s", output_tok_s)
+    _require_positive_finite("mean_tpot_ms", mean_tpot_ms)
+    exact_seqs = round(output_tok_s * (mean_tpot_ms / 1000.0), 6)
+    return exact_seqs, max(1, round(exact_seqs))
+
+
+def _validate_json_dest(dest: str) -> str:
+    """Validate `--json` destination is non-empty and not an existing directory."""
+    cleaned = dest.strip()
+    if not cleaned:
+        msg = "--json path must not be empty"
+        raise errors.MegakernelConfigError(msg)
+    if cleaned != "-" and Path(cleaned).is_dir():
+        msg = f"--json path is a directory: {dest!r}"
+        raise errors.MegakernelConfigError(msg)
+    return cleaned
+
+
+def _emit_json(payload: dict[str, object], dest: str) -> None:
+    """Write formatted JSON to stdout when `dest == '-'`, else to file `dest`."""
+    cleaned = _validate_json_dest(dest)
+    blob = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    if cleaned == "-":
+        sys.stdout.write(blob)
+    else:
+        out_path = Path(cleaned)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(blob, encoding="utf-8")
+
+
+def _add_int_flags(
+    parser: argparse.ArgumentParser,
+    min_value: int,
+    default: int | None,
+    specs: tuple[tuple[str, str], ...],
+) -> None:
+    """Register integer flags sharing `(min_value, default)` onto `parser`."""
+    for flag, help_text in specs:
+        parser.add_argument(
+            flag, type=_MinIntArg(flag, min_value), default=default, help=help_text
+        )
+
+
+def _add_float_flags(
+    parser: argparse.ArgumentParser,
+    specs: tuple[tuple[str, float | None, float | None, str, float | None, str], ...],
+) -> None:
+    """Register finite float flags with interval bounds onto `parser`."""
+    for flag, low, high, closed, default, help_text in specs:
+        parser.add_argument(
+            flag,
+            type=_FiniteFloatArg(flag, low, high, closed),
+            default=default,
+            help=help_text,
+        )
+
+
+def _add_source_args(parser: argparse.ArgumentParser) -> None:
+    """Register model and chip selection flags on `parser`."""
+    source_group = parser.add_mutually_exclusive_group(required=True)
+    source_group.add_argument("--model", type=str, help="Preset name, HF repo, or dir.")
+    source_group.add_argument("--config", type=str, help="HF config.json or repo dir.")
+    source_group.add_argument("--hf-repo", type=str, help="HuggingFace repository ID.")
+    source_group.add_argument(
+        "--list-models", action="store_true", help="List presets."
+    )
+    parser.add_argument("--chip", default=DEFAULT_CHIP, help="TPU generation.")
+    parser.add_argument("--act-dtype", type=str, default=None, help="Activation dtype.")
+    parser.add_argument("--kv-dtype", type=str, default=None, help="KV cache dtype.")
+    parser.add_argument("--state-dtype", type=str, default=None, help="State dtype.")
+
+
+def _add_workload_args(parser: argparse.ArgumentParser) -> None:
+    """Register phase, sequence length, and batch geometry flags on `parser`."""
+    parser.add_argument("--phase", choices=get_args(Phase), default=None, help="Phase.")
+    _add_int_flags(
+        parser,
+        1,
+        None,
+        (
+            ("--batch", "Active sequences per step (1 prefill, 16 decode)."),
+            ("--decoding-seqs", "Active decoding sequences (--batch alias)."),
+            ("--isl", "Input sequence length in tokens."),
+        ),
+    )
+    _add_int_flags(
+        parser,
+        0,
+        None,
+        (
+            ("--osl", "Output sequence length in tokens (0 for prefill)."),
+            ("--context", "Full KV cache context length in tokens."),
+            ("--spec-tokens", "Speculative draft tokens for verify."),
+            ("--chunk-size", "Chunked prefill token budget per step."),
+            ("--microbatches", "Pipeline microbatches per step."),
+            ("--segment-layers", "Layers per pipeline/fused segment."),
+        ),
+    )
+    _add_float_flags(
+        parser,
+        (
+            ("--output-tok-s", 0.0, None, "()", None, "Output throughput (tok/s)."),
+            ("--mean-tpot-ms", 0.0, None, "()", None, "Mean TPOT (ms)."),
+            ("--prefix-hit-rate", 0.0, 1.0, "[)", None, "Prefix hit rate [0, 1)."),
+        ),
+    )
+
+
+def _add_mesh_and_tuning_args(parser: argparse.ArgumentParser) -> None:
+    """Register TPU parallelism, VMEM buffer, and dispatch regime flags."""
+    _add_int_flags(
+        parser,
+        1,
+        None,
+        (
+            ("--tp", "Tensor-parallel degree."),
+            ("--ep", "Expert-parallel degree."),
+            ("--dcp", "Decode context parallelism degree."),
+            ("--kv-split", "KV head split factor."),
+        ),
+    )
+    _add_int_flags(
+        parser,
+        1,
+        1,
+        (
+            ("--dp", "Data-parallel degree."),
+            ("--pp", "Pipeline-parallel degree."),
+            ("--pcp", "Prefill context parallelism degree."),
+        ),
+    )
+    _add_int_flags(parser, 0, 0, (("--max-rows-per-call", "Max rows per call."),))
+    parser.add_argument(
+        "--dma-buffers",
+        type=_parse_dma_buffers,
+        default=2,
+        help="DMA staging buffer slots (2 or 3).",
+    )
+    parser.add_argument(
+        "--layer-groups",
+        type=_parse_layer_groups,
+        default=None,
+        help="Comma-separated layer-group sizes.",
+    )
+    parser.add_argument(
+        "--moe-mode", choices=get_args(MoEMode), default=None, help="MoE mode."
+    )
+    parser.add_argument(
+        "--no-vmem-alias",
+        action="store_false",
+        dest="vmem_alias",
+        help="Disable VMEM aliasing.",
+    )
+    parser.add_argument(
+        "--vmem-fit-headroom", action="store_true", help="Require fit headroom."
+    )
+    _add_float_flags(
+        parser,
+        (
+            ("--vmem-budget-mib", float(MIN_VMEM_MIB), None, "[)", None, "VMEM MiB."),
+            ("--hbm-utilization-cap", 0.0, 1.0, "(]", HBM_UTILIZATION_CAP, "HBM cap."),
+            ("--op-overhead-us", 0.0, None, "[)", 0.0, "Per-op overhead (us)."),
+            (
+                "--per-op-step-us",
+                0.0,
+                None,
+                "()",
+                None,
+                "Baseline per_op E2E pipeline step latency (us).",
+            ),
+            ("--step-coverage", 0.0, 1.0, "(]", None, "Step coverage in (0, 1]."),
+        ),
+    )
+    parser.add_argument(
+        "--host-head-us",
+        type=_parse_host_head_arg,
+        default=(0.0, 0.0, False),
+        help="Per-step host dispatch head per_op=<us>,fused=<us>.",
+    )
+    parser.add_argument(
+        "--dispatch-regime",
+        choices=get_args(DispatchRegime),
+        default="auto",
+        help="Dispatch regime.",
+    )
+    parser.add_argument(
+        "--objective",
+        choices=get_args(ObjectiveMode),
+        default="step",
+        help="Optimization objective.",
+    )
+
+
+def _add_output_args(parser: argparse.ArgumentParser) -> None:
+    """Register measurement inputs, sweep flags, and plain-text/JSON outputs."""
+    parser.add_argument("--measurements", type=str, help="Measurements JSON/alias.")
+    parser.add_argument("--regime-sweep", action="store_true", help="Regime matrix.")
+    parser.add_argument(
+        "--search-layer-groups", action="store_true", help="Layer-group search."
+    )
+    parser.add_argument("--json", nargs="?", const="-", help="JSON stdout or file.")
+    parser.add_argument("--explain", action="store_true", help="Metric provenance.")
+    parser.add_argument("--unresolved", action="store_true", help="Assumed inputs.")
+    parser.add_argument(
+        "--no-deployment-preset",
+        action="store_false",
+        dest="deployment_preset",
+        help="Ignore presets.",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the CLI argument parser for the fusion-scope advisor.
+
+    Returns:
+        Configured `argparse.ArgumentParser` instance.
+    """
+    parser = argparse.ArgumentParser(
+        prog="python -m vllm_torchtpu.megakernel.advisor",
+        description="Estimate megakernel fit and fusion gain across TPU scopes.",
+        epilog="Subcommands: estimate (alias for the default single-run or sweep run).",
+    )
+    for add_fn in (
+        _add_source_args,
+        _add_workload_args,
+        _add_mesh_and_tuning_args,
+        _add_output_args,
+    ):
+        add_fn(parser)
+    return parser
+
+
+def _validate_batch_exclusivity(args: argparse.Namespace) -> None:
+    """Enforce mutual exclusion and completeness on CLI sequence-count flags."""
+    has_batch = args.batch is not None
+    has_dec = args.decoding_seqs is not None
+    has_littles_law_pair = (
+        args.output_tok_s is not None or args.mean_tpot_ms is not None
+    )
+    if sum((has_batch, has_dec, has_littles_law_pair)) > 1:
+        msg = (
+            "Specify at most one of --batch, --decoding-seqs, or "
+            "(--output-tok-s with --mean-tpot-ms)"
+        )
+        raise errors.MegakernelConfigError(msg)
+    if has_littles_law_pair and (
+        args.output_tok_s is None or args.mean_tpot_ms is None
+    ):
+        msg = "--output-tok-s and --mean-tpot-ms must be provided together"
+        raise errors.MegakernelConfigError(msg)
+
+
+def _validate_non_empty_cli_values(args: argparse.Namespace) -> None:
+    """Reject empty/whitespace name or path strings and directory output paths."""
+    if not args.chip.strip():
+        msg = "--chip must not be empty"
+        raise errors.MegakernelConfigError(msg)
+    for flag, raw_val in (
+        ("--act-dtype", args.act_dtype),
+        ("--kv-dtype", args.kv_dtype),
+        ("--state-dtype", args.state_dtype),
+    ):
+        if raw_val is not None and not raw_val.strip():
+            msg = f"{flag} must not be empty"
+            raise errors.MegakernelConfigError(msg)
+    if args.measurements is not None:
+        cleaned_meas = args.measurements.strip()
+        if not cleaned_meas:
+            msg = "--measurements must not be empty"
+            raise errors.MegakernelConfigError(msg)
+        if (
+            cleaned_meas not in PUBLIC_MEASUREMENT_ALIASES
+            and Path(cleaned_meas).is_dir()
+        ):
+            msg = f"--measurements path is a directory: {args.measurements!r}"
+            raise errors.MegakernelConfigError(msg)
+    if args.json is not None:
+        args.json = _validate_json_dest(args.json)
+
+
+def _is_sweep_mode(args: argparse.Namespace) -> bool:
+    """Return whether parsed CLI arguments select a regime sweep run."""
+    return bool(args.regime_sweep)
+
+
+FLAG_EXEMPT_DEFAULTS: dict[str, tuple[object, ...]] = {
+    "--objective": ("step",),
+    "--hbm-utilization-cap": (HBM_UTILIZATION_CAP,),
+}
+CLI_NO_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--list-models",
+        "--no-vmem-alias",
+        "--vmem-fit-headroom",
+        "--regime-sweep",
+        "--search-layer-groups",
+        "--explain",
+        "--unresolved",
+        "--no-deployment-preset",
+    }
+)
+CLI_OPTIONAL_VALUE_FLAGS: frozenset[str] = frozenset({"--json"})
+CLI_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--model",
+        "--config",
+        "--hf-repo",
+        "--chip",
+        "--act-dtype",
+        "--kv-dtype",
+        "--state-dtype",
+        "--phase",
+        "--batch",
+        "--decoding-seqs",
+        "--isl",
+        "--osl",
+        "--context",
+        "--spec-tokens",
+        "--chunk-size",
+        "--microbatches",
+        "--segment-layers",
+        "--output-tok-s",
+        "--mean-tpot-ms",
+        "--prefix-hit-rate",
+        "--tp",
+        "--ep",
+        "--dcp",
+        "--kv-split",
+        "--dp",
+        "--pp",
+        "--pcp",
+        "--max-rows-per-call",
+        "--dma-buffers",
+        "--layer-groups",
+        "--moe-mode",
+        "--vmem-budget-mib",
+        "--hbm-utilization-cap",
+        "--op-overhead-us",
+        "--per-op-step-us",
+        "--step-coverage",
+        "--host-head-us",
+        "--dispatch-regime",
+        "--objective",
+        "--measurements",
+    }
+)
+CLI_KNOWN_FLAGS: frozenset[str] = (
+    CLI_NO_VALUE_FLAGS | CLI_OPTIONAL_VALUE_FLAGS | CLI_VALUE_FLAGS
+)
+FLAG_APPLICABILITY_TABLE: dict[str, tuple[str, ...]] = {
+    "regime_sweep": (
+        "--search-layer-groups",
+        "--explain",
+        "--phase",
+        "--batch",
+        "--decoding-seqs",
+        "--output-tok-s",
+        "--mean-tpot-ms",
+        "--isl",
+        "--osl",
+        "--context",
+        "--prefix-hit-rate",
+        "--spec-tokens",
+        "--chunk-size",
+        "--microbatches",
+        "--segment-layers",
+        "--kv-split",
+        "--layer-groups",
+        "--moe-mode",
+        "--per-op-step-us",
+        "--step-coverage",
+    ),
+    "search_layer_groups": (
+        "--explain",
+        "--unresolved",
+        "--objective",
+        "--per-op-step-us",
+        "--step-coverage",
+        "--hbm-utilization-cap",
+        "--segment-layers",
+        "--microbatches",
+        "--spec-tokens",
+    ),
+    "single_decode": (
+        "--microbatches",
+        "--chunk-size",
+        "--prefix-hit-rate",
+        "--spec-tokens",
+    ),
+    "single_verify": ("--microbatches", "--chunk-size", "--prefix-hit-rate"),
+    "single_prefill": (
+        "--decoding-seqs",
+        "--output-tok-s",
+        "--mean-tpot-ms",
+        "--spec-tokens",
+        "--max-rows-per-call",
+    ),
+    "single_mixed": ("--microbatches",),
+    "list_models": (),
+}
+
+
+def _match_cli_flag(arg: str, known_flags: Collection[str]) -> tuple[str | None, bool]:
+    """Resolve one `--flag` or `--flag=val` token to `(canonical_flag, has_eq)`."""
+    if not arg.startswith("--") or len(arg) <= len("--"):
+        return None, False
+    raw_flag, sep, _ = arg.partition("=")
+    has_eq = bool(sep)
+    if raw_flag in known_flags:
+        return raw_flag, has_eq
+    matches = [flag for flag in known_flags if flag.startswith(raw_flag)]
+    return (matches[0] if len(matches) == 1 else None), has_eq
+
+
+def _explicit_flags_in_argv(
+    argv: Sequence[str],
+    known_flags: Collection[str],
+    no_value_flags: Collection[str],
+) -> frozenset[str]:
+    """Return canonical `--flag` names explicitly provided in `argv`."""
+    explicit: set[str] = set()
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--":
+            break
+        matched, has_eq = _match_cli_flag(arg, known_flags)
+        if matched is not None:
+            explicit.add(matched)
+            if not has_eq and matched not in no_value_flags:
+                is_opt = matched in CLI_OPTIONAL_VALUE_FLAGS
+                has_opt_val = idx + 1 < len(argv) and (
+                    argv[idx + 1] == "-" or not argv[idx + 1].startswith("-")
+                )
+                if not is_opt or has_opt_val:
+                    idx += 1
+        idx += 1
+    return frozenset(explicit)
+
+
+def _is_unset_flag_value(val: object) -> bool:
+    """Return True for `None` or boolean `False` without matching numeric `0`/`0.0`."""
+    return val is None or (type(val) is bool and val is False)
+
+
+def _is_exempt_flag_value(flag: str, val: object) -> bool:
+    """Return True when `val` strictly equals an exempt default for `flag`."""
+    return any(
+        type(val) is type(exempt) and val == exempt
+        for exempt in FLAG_EXEMPT_DEFAULTS.get(flag, ())
+    )
+
+
+def _disallowed_flags_for_mode(
+    mode: str,
+    parsed_flags: Mapping[str, object],
+    explicit_flags: frozenset[str] | None = None,
+) -> list[str]:
+    """Return CLI flags set to values outside `FLAG_APPLICABILITY_TABLE[mode]`."""
+    bad: list[str] = []
+    for flag in FLAG_APPLICABILITY_TABLE[mode]:
+        val = parsed_flags[flag[2:].replace("-", "_")]
+        if explicit_flags is not None:
+            is_disallowed = flag in explicit_flags and not _is_exempt_flag_value(
+                flag, val
+            )
+        else:
+            is_disallowed = not _is_unset_flag_value(val) and (
+                mode == "regime_sweep" or not _is_exempt_flag_value(flag, val)
+            )
+        if is_disallowed:
+            bad.append(f"{flag} {val}" if flag == "--objective" else flag)
+    return bad
+
+
+def _validate_cli_combinations(
+    args: argparse.Namespace,
+    explicit_flags: frozenset[str] | None = None,
+) -> None:
+    """Enforce fail-closed CLI mode and flag combinations."""
+    _validate_batch_exclusivity(args)
+    _validate_non_empty_cli_values(args)
+    parsed_flags = vars(args)
+    is_sweep = _is_sweep_mode(args)
+    if not args.deployment_preset and not is_sweep:
+        msg = "--no-deployment-preset requires a sweep mode (--regime-sweep)"
+        raise errors.MegakernelConfigError(msg)
+    if args.list_models:
+        return
+    if is_sweep:
+        if bad := _disallowed_flags_for_mode(
+            "regime_sweep", parsed_flags, explicit_flags
+        ):
+            msg = f"--regime-sweep cannot be combined with {', '.join(bad)}"
+            raise errors.MegakernelConfigError(msg)
+        return
+    if args.search_layer_groups and (
+        bad := _disallowed_flags_for_mode(
+            "search_layer_groups", parsed_flags, explicit_flags
+        )
+    ):
+        msg = f"--search-layer-groups cannot be combined with {', '.join(bad)}"
+        raise errors.MegakernelConfigError(msg)
+    phase = args.phase or DEFAULT_PHASE
+    if bad := _disallowed_flags_for_mode(
+        f"single_{phase}", parsed_flags, explicit_flags
+    ):
+        msg = f"{', '.join(bad)} is not valid with --phase {phase}"
+        raise errors.MegakernelConfigError(msg)
+    eff_isl = DEFAULT_PREFILL_ISL if args.isl is None else args.isl
+    if args.context is not None and 0 < args.context < eff_isl:
+        msg = f"--context ({args.context}) must be >= --isl ({eff_isl}) when nonzero"
+        raise errors.MegakernelConfigError(msg)
+    if (
+        phase == "prefill"
+        and (args.chunk_size or 0) > 0
+        and args.microbatches is not None
+    ):
+        msg = "--microbatches cannot be combined with positive --chunk-size"
+        raise errors.MegakernelConfigError(msg)
+
+
+def _resolve_cli_batch(args: argparse.Namespace) -> tuple[int, bool]:
+    """Resolve `(batch, batch_explicit)` from CLI sequence-count flags."""
+    if args.batch is not None:
+        return args.batch, True
+    if args.decoding_seqs is not None:
+        return args.decoding_seqs, True
+    if args.output_tok_s is not None and args.mean_tpot_ms is not None:
+        return derive_decoding_sequences(args.output_tok_s, args.mean_tpot_ms)[1], True
+    phase = args.phase or DEFAULT_PHASE
+    return (1 if phase == "prefill" else RECOMMEND_DEFAULT_BATCH), False
+
+
+def _build_base_workload(args: argparse.Namespace) -> WorkloadSpec:
+    """Construct shared `WorkloadSpec` defaults for sweep and single evaluation."""
+    host_per_op_us, host_fused_us, host_explicit = args.host_head_us
+    return WorkloadSpec(
+        vmem_alias=args.vmem_alias,
+        vmem_fit_headroom=args.vmem_fit_headroom,
+        op_overhead_us=args.op_overhead_us,
+        vmem_budget_mib=args.vmem_budget_mib,
+        dma_buffers=args.dma_buffers,
+        max_rows_per_call=args.max_rows_per_call,
+        host_head_per_op_us=host_per_op_us,
+        host_head_fused_us=host_fused_us,
+        host_head_explicit=host_explicit,
+        per_op_step_us=args.per_op_step_us,
+        step_coverage=args.step_coverage,
+        hbm_utilization_cap=args.hbm_utilization_cap,
+        dispatch_regime=args.dispatch_regime,
+        objective=args.objective,
+    )
+
+
+def _build_single_workload(
+    args: argparse.Namespace,
+    *,
+    batch: int,
+    batch_explicit: bool,
+    layout: ParallelLayout,
+) -> WorkloadSpec:
+    """Construct `WorkloadSpec` from parsed CLI arguments and resolved layout."""
+    phase: Phase = args.phase or DEFAULT_PHASE
+    default_osl = DEFAULT_PREFILL_OSL if phase == "prefill" else DEFAULT_DECODE_OSL
+    default_spec_tokens = DEFAULT_SPEC_TOKENS if phase == "verify" else 0
+    return replace(
+        _build_base_workload(args),
+        phase=phase,
+        batch=batch,
+        isl=DEFAULT_PREFILL_ISL if args.isl is None else args.isl,
+        osl=default_osl if args.osl is None else args.osl,
+        context=0 if args.context is None else args.context,
+        prefix_hit_rate=0.0 if args.prefix_hit_rate is None else args.prefix_hit_rate,
+        spec_tokens=(
+            default_spec_tokens if args.spec_tokens is None else args.spec_tokens
+        ),
+        chunk_size=0 if args.chunk_size is None else args.chunk_size,
+        microbatches=0 if args.microbatches is None else args.microbatches,
+        segment_layers=0 if args.segment_layers is None else args.segment_layers,
+        tp=layout.tp,
+        ep=layout.ep,
+        dp=layout.dp,
+        pp=layout.pp,
+        dcp=layout.dcp,
+        pcp=layout.pcp,
+        kv_split=1 if args.kv_split is None else args.kv_split,
+        layer_groups=layout.layer_groups,
+        moe_mode="masked_on_chip" if args.moe_mode is None else args.moe_mode,
+        batch_explicit=batch_explicit,
+        moe_mode_explicit=args.moe_mode is not None,
+    )
+
+
+def _resolve_cli_model_and_chip(
+    args: argparse.Namespace,
+) -> tuple[ModelProfile, ChipSpec]:
+    """Resolve `ModelProfile` and `ChipSpec` from CLI source arguments."""
+    target: str | Path | None = None
+    if args.config is not None:
+        raw_config = args.config.strip()
+        if not raw_config:
+            msg = "--config path must not be empty"
+            raise errors.MegakernelConfigError(msg)
+        config_path = Path(raw_config)
+        cfg_file = config_path / "config.json" if config_path.is_dir() else config_path
+        if not cfg_file.is_file():
+            msg = f"Missing config file: {args.config!r}"
+            raise errors.MegakernelConfigError(msg)
+        target = config_path
+    else:
+        for flag, raw_str in (("--model", args.model), ("--hf-repo", args.hf_repo)):
+            if raw_str is not None:
+                target = raw_str.strip()
+                if not target:
+                    msg = f"{flag} must not be empty"
+                    raise errors.MegakernelConfigError(msg)
+                break
+    if target is None:
+        msg = "One of --model, --config, --hf-repo, or --list-models is required"
+        raise errors.MegakernelConfigError(msg)
+    profile = resolve_model_profile(
+        target,
+        act_dtype=args.act_dtype,
+        kv_dtype=args.kv_dtype,
+        state_dtype=args.state_dtype,
+    )
+    if (
+        args.config is not None
+        and (preset := match_preset_by_geometry(profile)) is not None
+    ):
+        sys.stderr.write(
+            f"Config matched validated preset {preset}: "
+            "its 6-axis reference topologies apply.\n"
+        )
+    return profile, resolve_chip_spec(args.chip)
+
+
+def _finish_output(
+    args: argparse.Namespace,
+    payload: dict[str, object],
+    render_text: Callable[[], str],
+    exit_code: int,
+) -> int:
+    """Write either JSON or rendered plain text and return `exit_code`."""
+    if args.json is not None:
+        _emit_json(payload, args.json)
+    else:
+        sys.stdout.write(render_text() + "\n")
+    return exit_code
+
+
+def _run_sweep_command(
+    args: argparse.Namespace,
+    profile: ModelProfile,
+    chip_spec: ChipSpec,
+    measurements_path: str | None,
+) -> int:
+    """Execute `--regime-sweep` and emit plain-text or JSON outputs."""
+    base_workload = replace(
+        _build_base_workload(args),
+        tp=args.tp or 1,
+        ep=args.ep or 1,
+        dp=args.dp,
+        pp=args.pp,
+        dcp=1 if args.dcp is None else args.dcp,
+        pcp=args.pcp,
+        batch_explicit=True,
+    )
+    sweep_options = RegimeSweepOptions(
+        base_workload=base_workload,
+        tp=args.tp,
+        ep=args.ep,
+        dp=args.dp,
+        pp=args.pp,
+        dcp=args.dcp,
+        pcp=args.pcp,
+        deployment_preset=args.deployment_preset,
+        measurements=measurements_path,
+    )
+    sweep = advise_regimes(profile, chip_spec, options=sweep_options)
+    invalid = any(
+        entry.verdict.startswith("invalid_config(") for entry in sweep.regimes
+    )
+    return _finish_output(
+        args,
+        sweep.to_dict(),
+        lambda: format_regime_table(sweep, unresolved=args.unresolved),
+        INVALID_CONFIG_EXIT_CODE if invalid else 0,
+    )
+
+
+def _format_single_layout_source(
+    args: argparse.Namespace,
+    profile: ModelProfile,
+    workload: WorkloadSpec,
+    layout_label: str,
+) -> str:
+    """Build the parenthetical `Layout:` source note for single-run output."""
+    if args.tp is not None:
+        if args.ep is None and profile.num_experts > 0:
+            return "user-specified, EP derived"
+        return "user-specified"
+    role = (
+        "decode"
+        if workload.phase in ("decode", "verify")
+        else ("prefill" if workload.phase == "prefill" else "")
+    )
+    preset = DEPLOYMENT_PRESETS.get(profile.name) if role else None
+    if preset is None:
+        return "auto-recommended"
+    preset_layout = preset.decode if role == "decode" else preset.prefill
+    preset_label = format_effective_layout_label(
+        WorkloadSpec(
+            phase=workload.phase,
+            tp=preset_layout.tp,
+            ep=preset_layout.ep,
+            dp=preset_layout.dp,
+            pp=preset_layout.pp,
+            dcp=preset_layout.dcp,
+            pcp=preset_layout.pcp,
+        )
+    )
+    if preset_label == layout_label:
+        return "auto-recommended"
+    return f"auto-recommended; {role} preset: {preset_label}"
+
+
+def _run_single_command(
+    args: argparse.Namespace,
+    profile: ModelProfile,
+    chip_spec: ChipSpec,
+    measurements_path: str | None,
+) -> int:
+    """Evaluate a single workload or layer-group search and write output."""
+    phase: Phase = args.phase or DEFAULT_PHASE
+    batch_size, batch_explicit = _resolve_cli_batch(args)
+    tp_degree, ep_degree, dcp_degree = args.tp, args.ep, args.dcp
+    initial_layout = ParallelLayout(
+        tp=1 if tp_degree is None else tp_degree,
+        ep=1 if ep_degree is None else ep_degree,
+        dp=args.dp,
+        pp=args.pp,
+        dcp=1 if dcp_degree is None else dcp_degree,
+        pcp=args.pcp,
+        layer_groups=() if args.layer_groups is None else args.layer_groups,
+    )
+    base_workload = _build_single_workload(
+        args, batch=batch_size, batch_explicit=batch_explicit, layout=initial_layout
+    )
+    if tp_degree is None:
+        search_opts = ParallelismSearchOptions(
+            dp=args.dp,
+            pp=args.pp,
+            dcp=0 if dcp_degree is None else dcp_degree,
+            pcp=args.pcp,
+            ep=ep_degree,
+            phase=phase,
+            base_workload=base_workload,
+        )
+        recommendation = recommend_parallelism(profile, chip_spec, options=search_opts)
+        tp_degree, dcp_degree, ep_degree = (
+            recommendation.tp,
+            recommendation.dcp,
+            recommendation.ep,
+        )
+    else:
+        eff_pcp = effective_pcp(base_workload)
+        eff_tp_degree = effective_tp(
+            replace(
+                base_workload,
+                tp=tp_degree,
+                dcp=1 if dcp_degree is None else dcp_degree,
+                pcp=args.pcp,
+            )
+        )
+        ep_degree = _resolve_ep(profile, eff_tp_degree, args.dp, eff_pcp, ep_degree)
+    workload = replace(
+        base_workload,
+        tp=tp_degree,
+        ep=ep_degree,
+        dcp=1 if dcp_degree is None else dcp_degree,
+    )
+    if args.search_layer_groups:
+        search_report = search_layer_groups(
+            profile, workload, chip_spec, measurements=measurements_path
+        )
+        invalid = bool(_mesh_divisibility_reasons(profile, workload, chip_spec))
+        exit_code = _finish_output(
+            args,
+            search_report.to_dict(),
+            lambda: format_layer_group_search(search_report),
+            INVALID_CONFIG_EXIT_CODE if invalid else 0,
+        )
+    else:
+        report = advise(profile, workload, chip_spec, measurements=measurements_path)
+        layout_source = _format_single_layout_source(
+            args, profile, workload, report.layout
+        )
+        exit_code = _finish_output(
+            args,
+            report.to_dict(),
+            lambda: format_advisor_summary(
+                report,
+                explain=args.explain,
+                unresolved=args.unresolved,
+                layout_source=layout_source,
+            ),
+            INVALID_CONFIG_EXIT_CODE
+            if report.verdict.startswith("invalid_config(")
+            else 0,
+        )
+    if args.json is None and args.ep is None and profile.num_experts > 0:
+        sys.stdout.write(f"Derived EP: ep={workload.ep} (--ep omitted)\n")
+    return exit_code
+
+
+def _dispatch(
+    args: argparse.Namespace,
+    explicit_flags: frozenset[str] | None = None,
+) -> int:
+    """Dispatch parsed CLI arguments to listing, regime sweep, or estimate."""
+    _validate_cli_combinations(args, explicit_flags)
+    if args.list_models:
+        sys.stdout.write(format_model_listing() + "\n")
+        return 0
+    profile, chip_spec = _resolve_cli_model_and_chip(args)
+    if _is_sweep_mode(args):
+        return _run_sweep_command(args, profile, chip_spec, args.measurements)
+    return _run_single_command(args, profile, chip_spec, args.measurements)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the fusion-scope advisor command-line interface.
+
+    Returns:
+        Process exit status code.
+    """
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    if argv_list and argv_list[0] == "estimate":
+        argv_list = argv_list[1:]
+    parsed_args = build_parser().parse_args(argv_list)
+    explicit_flags = _explicit_flags_in_argv(
+        argv_list, CLI_KNOWN_FLAGS, CLI_NO_VALUE_FLAGS
+    )
+    if parsed_args.list_models:
+        min_prefix_len = len("--")
+        extra_tokens = [
+            token
+            for token in argv_list
+            if not (len(token) > min_prefix_len and "--list-models".startswith(token))
+        ]
+        if extra_tokens:
+            msg = f"--list-models cannot be combined with {' '.join(extra_tokens)}"
+            raise errors.MegakernelConfigError(msg)
+    return _dispatch(parsed_args, explicit_flags)

@@ -157,8 +157,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Target TPU generation label ('v6e', '7x'). Detected from "
-            "TPU_ACCELERATOR_TYPE or GCE metadata if omitted; the export fails "
-            "when it cannot be detected."
+            "TPU_ACCELERATOR_TYPE, then local VFIO sysfs, then GCE metadata if "
+            "omitted; the export fails when it cannot be detected."
         ),
     )
     export_group.add_argument(
@@ -549,7 +549,7 @@ def run_export_from_args(
             and cache_cfg.num_gpu_blocks_override is None
         ):
             exportable.fit_num_blocks_to_hbm(
-                cache_cfg.gpu_memory_utilization, kv_cache_memory_bytes
+                cache_cfg.resolved_gpu_memory_utilization, kv_cache_memory_bytes
             )
 
     weights = (

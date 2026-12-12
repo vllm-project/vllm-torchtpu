@@ -60,7 +60,6 @@ EXEMPT_PATHS = {
 #
 #   __init__.py             os.environ["LOCAL_RANK"] must raise when unset;
 #                           a worker silently becoming rank 0 is worse.
-#   model_loader_patches.py chains LOCAL_RANK -> RANK -> "0".
 #   tpu_worker.py           falls back to pc.world_size, a runtime value, and
 #                           os.environ["TORCH_TPU_DP_MASTER_PORT"] must raise.
 #   tpu_platform.py         os.environ.pop("TORCH_TPU_DP_SIZE") consumes the
@@ -81,9 +80,12 @@ EXEMPT_PATHS = {
 # Only names actually read in this package are listed. Adding a new bootstrap
 # read fails this hook with a message pointing here, which is the moment to
 # decide whether it belongs in envs.py instead.
+#   slicebuilder_hosts.py   reads LWS_WORKER_INDEX inside a stdlib-only Ray
+#                           probe closure that must not import vllm_torchtpu.
 BOOTSTRAP_VARS = {
     "LOCAL_RANK",
     "LOCAL_WORLD_SIZE",
+    "LWS_WORKER_INDEX",
     "MASTER_PORT",
     "PYTHONHASHSEED",
     "RANK",
