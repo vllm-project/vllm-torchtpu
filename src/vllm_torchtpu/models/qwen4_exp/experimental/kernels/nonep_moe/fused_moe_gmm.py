@@ -484,20 +484,20 @@ def nonep_chunked_mlp(
 
 
 def nonep_chunk_bounds(
-    num_experts: int, chunks: int, chunk0_experts: int = 0
+    num_experts: int, chunks: int, chunk0_experts: int = 0, align: int = 1
 ) -> tuple[int, ...]:
     """Expert bounds of the dispatch chunks: an even split, or chunk 0 holding
-    chunk0_experts (TPU_MOE_NONEP_CHUNK0_EXPERTS) and the rest split evenly. A
-    smaller first chunk shortens the exposed first gather; each later gather
-    still runs under the previous chunk's GMMs."""
+    chunk0_experts (TPU_MOE_NONEP_CHUNK0_EXPERTS) and the rest split evenly,
+    inner bounds rounded down to `align` (whole multi-expert visits). A smaller
+    first chunk shortens the exposed first gather; each later gather still runs
+    under the previous chunk's GMMs."""
     if not chunk0_experts or chunks < 2:
         return tuple(k * num_experts // chunks for k in range(chunks + 1))
     if not 0 < chunk0_experts < num_experts:
         raise ValueError(f"chunk0_experts={chunk0_experts}: not in (0, {num_experts})")
     rest = num_experts - chunk0_experts
-    return (0,) + tuple(
-        chunk0_experts + k * rest // (chunks - 1) for k in range(chunks)
-    )
+    inner = [chunk0_experts + k * rest // (chunks - 1) for k in range(chunks - 1)]
+    return (0,) + tuple(b // align * align for b in inner) + (num_experts,)
 
 
 def nonep_chunk_route_bounds(
@@ -945,7 +945,7 @@ def tc_share_tokens(num_tokens: int, hidden: int, topk: int, share: float) -> in
     align = token_block_alignment(hidden, pltpu.get_tpu_info(), packed=True)
     sc_tokens = int(num_tokens * (1.0 - share))
     n = num_tokens - -(-sc_tokens // align) * align
-    if n <= 0 or n % tc_combine.TOKEN_BLOCK or n * topk > tc_combine.MAX_ROUTES:
+    if n <= 0 or n % tc_combine.TOKEN_BLOCK or n * topk > tc_combine.max_routes():
         return 0
     return n
 
@@ -1530,6 +1530,19 @@ def fused_moe_func(
             else hidden_states
         )
         chunk_copy_mode = "dma" if lhs_packed_dtype is not None else "vector"
+    chunk_bounds = None
+    if chunks > 1:
+        e = w1.shape[0]
+        c0 = nonep_chunk0_experts
+        if c0 and (c0 % 2 or c0 >= e):
+            logger.warning_once(
+                "TPU_MOE_NONEP_CHUNK0_EXPERTS=%d is not an even count below %d "
+                "experts; the chunks split evenly.",
+                c0,
+                e,
+            )
+            c0 = 0
+        chunk_bounds = nonep_chunk_bounds(e, chunks, c0, align=2)
 
     (
         x,
@@ -1554,18 +1567,11 @@ def fused_moe_func(
     )
     if lhs_packed_dtype is None and x is not None:
         x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
-    chunk_bounds = None
     chunk_route_bounds = None
-    if chunks > 1:
-        e = w1.shape[0]
-        c0 = nonep_chunk0_experts
-        if c0 % 2 or not 0 <= c0 < e:
-            c0 = 0  # chunks hold whole 2-expert visits
-        chunk_bounds = nonep_chunk_bounds(e, chunks, c0)
-        if nonep_route_bounds:
-            chunk_route_bounds = nonep_chunk_route_bounds(
-                topk_ids.reshape(-1), valid_mask, chunk_bounds
-            )
+    if chunk_bounds is not None and nonep_route_bounds:
+        chunk_route_bounds = nonep_chunk_route_bounds(
+            topk_ids.reshape(-1), valid_mask, chunk_bounds
+        )
     if return_rows:
         assert x is not None
         rows = moe_gmm_rows(

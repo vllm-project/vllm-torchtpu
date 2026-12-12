@@ -33,6 +33,11 @@ TOKEN_BLOCK = 32
 MAX_ROUTES = 1 << 16
 
 
+def max_routes() -> int:
+    """MAX_ROUTES, capped so the int32 indices take at most a quarter of SMEM."""
+    return min(MAX_ROUTES, pltpu.get_tpu_info().smem_capacity_bytes // 16)
+
+
 def _kernel(idx_ref, x_hbm, w_ref, valid_ref, out_ref, buf, sem, *, topk):
     i = pl.program_id(0)
     half = x_hbm.shape[1]
@@ -81,7 +86,7 @@ def tc_gather_reduce(
     Returns bf16 [tokens, hidden]."""
     assert x.dtype == jnp.uint32, x.dtype
     tokens = indices.shape[0] // topk
-    assert tokens % TOKEN_BLOCK == 0 and indices.shape[0] <= MAX_ROUTES, (
+    assert tokens % TOKEN_BLOCK == 0 and indices.shape[0] <= max_routes(), (
         tokens,
         indices.shape,
     )

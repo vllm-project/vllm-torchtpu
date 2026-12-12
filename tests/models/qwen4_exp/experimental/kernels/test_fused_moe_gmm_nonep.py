@@ -695,6 +695,17 @@ def test_nonep_chunked_mlp_matches_unchunked_and_falls_back(
     assert mlp_calls == [False] + [True] * (chunks - 1)
     np.testing.assert_array_equal(_bits(got), _bits(ref))
 
+    # Route bounds from the top-k and a smaller first chunk move no output bit.
+    for c0 in (0, 4):
+        got = run(
+            nonep_gather="sc_padded",
+            nonep_fused_mlp=True,
+            nonep_dispatch_chunks=chunks,
+            nonep_route_bounds=True,
+            nonep_chunk0_experts=c0,
+        )
+        np.testing.assert_array_equal(_bits(got), _bits(ref))
+
     # When chunked MLP raises ValueError, moe_gmm falls back cleanly.
     should_fail["flag"] = True
     fallback = run(
@@ -703,6 +714,52 @@ def test_nonep_chunked_mlp_matches_unchunked_and_falls_back(
         nonep_dispatch_chunks=chunks,
     )
     np.testing.assert_array_equal(_bits(fallback), _bits(ref))
+
+
+def test_nonep_chunk_bounds_and_route_bounds():
+    bounds = fused_moe_gmm.nonep_chunk_bounds
+    assert bounds(512, 2) == (0, 256, 512)
+    assert bounds(512, 2, 64) == (0, 64, 512)
+    assert bounds(512, 3, 64) == (0, 64, 288, 512)
+    assert bounds(512, 1, 64) == (0, 512)
+    with pytest.raises(ValueError):
+        bounds(512, 2, 512)
+    rng = np.random.default_rng(5)
+    ids = rng.integers(0, 512, size=4000).astype(np.int32)
+    valid = rng.random(4000) > 0.1
+    gs = np.bincount(ids[valid], minlength=512)
+    for b in (bounds(512, 2), bounds(512, 2, 64), bounds(512, 4, 96)):
+        got = fused_moe_gmm.nonep_chunk_route_bounds(
+            jnp.asarray(ids), jnp.asarray(valid), b
+        )
+        np.testing.assert_array_equal(
+            np.asarray(got), np.cumsum(gs)[[e - 1 for e in b[1:]]]
+        )
+
+
+def test_chunk_bounds_round_inner_bounds_to_whole_visits():
+    assert fused_moe_gmm.nonep_chunk_bounds(512, 4, 64, align=2) == (
+        0,
+        64,
+        212,
+        362,
+        512,
+    )
+    assert fused_moe_gmm.nonep_chunk_bounds(512, 2, 64, align=2) == (0, 64, 512)
+
+
+def test_tc_share_tokens_leave_the_sparsecore_an_aligned_tail(monkeypatch):
+    _pin_tpu_7x(monkeypatch)
+    align = ragged_gather_reduce_v3.token_block_alignment(
+        HIDDEN, fused_moe_gmm.pltpu.get_tpu_info(), packed=True
+    )
+    for tokens in (6400, 8192, 3200):
+        n = fused_moe_gmm.tc_share_tokens(tokens, HIDDEN, TOPK, 0.45)
+        assert n > 0 and n % fused_moe_gmm.tc_combine.TOKEN_BLOCK == 0
+        assert (tokens - n) % align == 0 and tokens - n >= tokens * 0.55
+    assert fused_moe_gmm.tc_share_tokens(6400, HIDDEN, TOPK, 0.0) == 0
+    # Past MAX_ROUTES the SparseCore keeps every token.
+    assert fused_moe_gmm.tc_share_tokens(1 << 16, HIDDEN, TOPK, 0.45) == 0
 
 
 def test_chunk_row_align_and_padded_gather_rows_derive_from_tpu_info(monkeypatch):
@@ -1813,6 +1870,20 @@ def test_fused_moe_func_nonep_choices_bitwise_on_tpu(tokens, monkeypatch):
             nonep_combine_packed=True,
             combine_presorted=True,
             sc_combine_dense="reg",
+        ),
+        dict(
+            nonep_permute="packed_onehot",
+            nonep_gather="sc_fp8",
+            nonep_dispatch_chunks=2,
+            nonep_fused_mlp=True,
+            nonep_gmm_bucket=64,
+            nonep_gmm_experts_per_visit=2,
+            nonep_combine_packed=True,
+            combine_presorted=True,
+            sc_combine_dense="reg",
+            nonep_combine_tc_share=0.45,
+            nonep_route_bounds=True,
+            nonep_chunk0_experts=64,
         ),
     ):
         before = mlp_succeeded
