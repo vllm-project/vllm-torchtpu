@@ -74,6 +74,8 @@ class KvFitInput:
     prefix_hit_rate: float
     kv_working_set_turns: float
     fixed_kv_per_seq_bytes: float = 0.0
+    state_per_seq_bytes: float | None = None
+    stage_memory_parts: tuple[tuple[float, float, float, float], ...] | None = None
 
 
 def pp_stage_layer_scale(num_layers: int, pp: int) -> float:
@@ -671,6 +673,61 @@ class _KvCapacityOptions(TypedDict, total=False):
     chip: ChipSpec | None
 
 
+def _stage_kv_capacity_and_hit_rate(
+    resident_batch: int,
+    kv_fit: KvFitInput,
+    stage_parts: tuple[tuple[float, float, float, float], ...],
+) -> tuple[float, float]:
+    """Compute exact per-stage minimum KV capacity and clamped hit rate for PP > 1."""
+    seq_count = float(max(0, resident_batch))
+    capacity_tokens = math.inf
+    capacity_seqs = math.inf
+    has_linear_kv = False
+    has_fixed_kv = False
+    for (
+        w_stage_b,
+        state_stage_b,
+        kv_tok_stage_b,
+        fixed_stage_b,
+    ) in stage_parts:
+        stage_state = seq_count * max(0.0, state_stage_b)
+        stage_fixed = seq_count * max(0.0, fixed_stage_b)
+        avail_stage = (
+            max(0.0, kv_fit.hbm_limit_b - w_stage_b - stage_state - stage_fixed)
+            + kv_fit.offload_b_per_core
+        )
+        if kv_tok_stage_b > 0.0:
+            has_linear_kv = True
+            capacity_tokens = min(capacity_tokens, avail_stage / kv_tok_stage_b)
+        elif fixed_stage_b > 0.0:
+            has_fixed_kv = True
+            avail_no_fixed = (
+                max(0.0, kv_fit.hbm_limit_b - w_stage_b - stage_state)
+                + kv_fit.offload_b_per_core
+            )
+            capacity_seqs = min(capacity_seqs, avail_no_fixed / fixed_stage_b)
+    working_set_tokens = max(0.0, kv_fit.kv_working_set_turns) * float(
+        kv_fit.working_set_batch * kv_fit.ctx_full
+    )
+    if kv_fit.prefix_hit_rate > 0.0 and working_set_tokens > 0.0 and has_linear_kv:
+        eff_hit_rate = kv_fit.prefix_hit_rate * min(
+            1.0, capacity_tokens / max(1.0, working_set_tokens)
+        )
+    elif kv_fit.prefix_hit_rate > 0.0 and not has_linear_kv and has_fixed_kv:
+        working_set_seqs = max(0.0, kv_fit.kv_working_set_turns) * float(
+            max(0, kv_fit.working_set_batch)
+        )
+        eff_hit_rate = (
+            kv_fit.prefix_hit_rate
+            * min(1.0, capacity_seqs / max(1.0, working_set_seqs))
+            if working_set_seqs > 0.0
+            else kv_fit.prefix_hit_rate
+        )
+    else:
+        eff_hit_rate = kv_fit.prefix_hit_rate
+    return capacity_tokens, eff_hit_rate
+
+
 def kv_capacity_and_hit_rate(
     geometry: ModelGeometry,
     dtypes: Dtypes,
@@ -680,11 +737,20 @@ def kv_capacity_and_hit_rate(
     **options: Unpack[_KvCapacityOptions],
 ) -> tuple[float, float]:
     """Compute KV token capacity and clamped prefix cache hit rate."""
+    if kv_fit.stage_memory_parts:
+        return _stage_kv_capacity_and_hit_rate(
+            resident_batch, kv_fit, kv_fit.stage_memory_parts
+        )
     fixed_kv_per_seq_bytes = options.get("fixed_kv_per_seq_bytes")
     chip = options.get("chip")
-    state_bytes = hbm_breakdown_per_core_bytes(
-        geometry, dtypes, parallel, SeqKvLayout(resident_batch, 0), chip=chip
-    ).state
+    if kv_fit.state_per_seq_bytes is not None:
+        state_bytes = float(max(0, resident_batch)) * max(
+            0.0, kv_fit.state_per_seq_bytes
+        )
+    else:
+        state_bytes = hbm_breakdown_per_core_bytes(
+            geometry, dtypes, parallel, SeqKvLayout(resident_batch, 0), chip=chip
+        ).state
     fixed_seq_bytes = max(
         0.0,
         kv_fit.fixed_kv_per_seq_bytes
