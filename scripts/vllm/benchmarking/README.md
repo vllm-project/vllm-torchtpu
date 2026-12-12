@@ -31,6 +31,7 @@ All configs target TPU v7x-8 (TP=8). KV cache is forced to fp8 in `run_benchmark
 |--------|-------|-----|----|----|----|
 | `qwen3-coder-30b-fp8-tp8-ep` | Qwen3-Coder-30B-A3B-Instruct-FP8 | yes | on | fp8 | guard (scheduled) |
 | `qwen3-coder-30b-tp8-ep` | Qwen3-Coder-30B-A3B-Instruct | yes | on | none | nightly |
+| `qwen3-30b-a3b-fp4-moe-tp8-ep` | Qwen3-30B-A3B | yes | on | fp4 routed experts (on load) | nightly (v7x) |
 | `qwen3.5-35b-fp8-tp4-ep` | Qwen3.5-35B-A3B-FP8 | yes | on | fp8 | nightly |
 | `qwen3.5-35b-fp8-tp8-ep` | Qwen3.5-35B-A3B-FP8 | yes | on | fp8 | nightly |
 | `qwen3.5-35b-fp8-dp4-tp2-ep` | Qwen3.5-35B-A3B-FP8 | yes | on | fp8 | nightly |
@@ -102,6 +103,11 @@ Pass `--roofline-targets <file>` and `--config-name <config>` in perf check mode
 to print each measured cell as a percentage of its target. `--baseline` is then
 optional, so one run can check the baseline, check roofline targets, or do both.
 The report stays advisory (`exit 0`) until `--min-roofline-ratio` is passed.
+`run_eval_flow.sh` runs this check as a separate advisory `check_regression.py`
+call with `--roofline-targets baselines/perf/<chip>/roofline_targets.json` and
+`--config-name <config>` whenever that chip's targets file exists, writing its
+report to `$RESULTS_DIR/roofline_check.md`, and skips it under
+`--skip-perf-check` or in runs without `bench_serve`.
 
 - The measured value is the cell's `output_throughput` divided by the physical
   chip count (`--chips <N>`, or else the config's `num_chips`). When an explicit

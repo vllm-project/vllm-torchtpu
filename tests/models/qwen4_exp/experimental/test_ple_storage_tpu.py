@@ -22,7 +22,7 @@ from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbeddingMet
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
-# TODO(DRZDONG): drop this guard once #2608 is on main. Until then the shared code this
+# TODO: drop this guard once #2608 is on main. Until then the shared code this
 # module needs is missing there and the module is skipped.
 try:
     from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
