@@ -110,13 +110,17 @@ def _rope_qkv_kernel(qkv_ref, cos_sin_ref, *refs, num_q_heads, block_rows):
     jax.lax.fori_loop(0, block_rows // _SLAB_ROWS, slab, 0, unroll=2)
 
 
+def supports_heads(num_q_heads: int, num_kv_heads: int, head_dim: int) -> bool:
+    """Whether the packed layouts `store_rotated_rows` writes take an
+    attention of these heads (per rank)."""
+    return num_kv_heads == 1 and num_q_heads % 2 == 0 and head_dim == HEAD_DIM
+
+
 def supports(num_rows: int, num_q_heads: int, num_kv_heads: int, head_dim: int) -> bool:
     """Whether `rope_qkv_rows` takes row blocks of `num_rows` rows of this
     attention's heads."""
     return (
-        num_kv_heads == 1
-        and num_q_heads % 2 == 0
-        and head_dim == HEAD_DIM
+        supports_heads(num_q_heads, num_kv_heads, head_dim)
         and num_rows % _BLOCK_ROWS == 0
     )
 

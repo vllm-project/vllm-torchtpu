@@ -321,7 +321,7 @@ def supports(
         n3 is not None
         and n3 % rope_inputs.HEAD_DIM == 0
         and _rope_heads(n3) >= 2
-        and _rope_heads(n3) % 2 == 0
+        and rope_inputs.supports_heads(_rope_heads(n3), 1, rope_inputs.HEAD_DIM)
         and mp % _ROPE_ROWS == 0
     ):
         return False

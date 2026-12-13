@@ -769,11 +769,9 @@ def _patched_layer_init(self: MistralDecoderLayer, *args: Any, **kwargs: Any) ->
     rope_inputs_ok = _ropes_into_attention_inputs(self.self_attn)
     layer._tpu_sp_rope_rows = _building.enabled and rope_inputs_ok
     # Read by `_mlp_ropes_next_qkv`, with the geometry the tail call rotates.
-    layer._tpu_tail_rope = (
-        rope_inputs_ok
-        and self.self_attn.num_kv_heads == 1
-        and self.self_attn.num_heads % 2 == 0
-        and self.self_attn.head_dim == rope_inputs.HEAD_DIM
+    attn = self.self_attn
+    layer._tpu_tail_rope = rope_inputs_ok and rope_inputs.supports_heads(
+        attn.num_heads, attn.num_kv_heads, attn.head_dim
     )
     num_layers = get_current_vllm_config().model_config.hf_text_config.num_hidden_layers
     layer._tpu_sp_last = self.layer_idx == num_layers - 1

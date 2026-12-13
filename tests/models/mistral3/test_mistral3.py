@@ -844,3 +844,60 @@ def test_released_rope_ropes_into_attention_inputs(monkeypatch):
     assert patch_module._ropes_into_attention_inputs(attn)
     monkeypatch.setenv("TPU_ROPE_INTO_ATTENTION_INPUTS", "0")
     assert not patch_module._ropes_into_attention_inputs(attn)
+
+
+class _RecordAttention(torch.nn.Module):
+    """Stands in for the attention layer: records its q, k and v."""
+
+    def forward(self, q, k, v):
+        self.seen = (q, k, v)
+        return q.clone()
+
+
+def test_decode_tail_hands_rotated_inputs_to_the_next_attention(
+    tiny_text_model, monkeypatch
+):
+    """A decode layer whose MLP call rotates the next layer's qkv
+    (`_mlp_ropes_next_qkv`) passes that call the next layer's `[cos | sin]`
+    rows and returns its packed q and kv; the next layer hands their views to
+    its attention, with no rotation of its own."""
+    model, config, vllm_config = tiny_text_model
+    layer = model.model.layers[0]
+    tokens, h, d = 8, config.hidden_size, config.head_dim
+    heads = layer.self_attn.num_heads
+    gen = torch.Generator().manual_seed(0)
+    layer.self_attn.attn = _RecordAttention()
+    for proj in (layer.mlp.gate_up_proj, layer.mlp.down_proj, layer.self_attn.qkv_proj):
+        proj.weight_scale = torch.ones(proj.weight.shape[0])
+    layer.__dict__.update(_tpu_sp_next=layer, _tpu_sp_last=False)
+    for name in ("_mlp_output_in_parts", "_mlp_runs_next_qkv", "_mlp_ropes_next_qkv"):
+        monkeypatch.setattr(patch_module, name, lambda layer: True)
+    monkeypatch.setattr(patch_module, "_folds_o_proj", lambda layer: False)
+    cos_sin = torch.randn(tokens, d, generator=gen).to(BF16)
+    monkeypatch.setattr(patch_module, "_cos_sin_rows", lambda attn, pos, x: cos_sin)
+    q_packed = torch.randn(1, tokens, heads // 2, 2, d, generator=gen).to(BF16)
+    kv_packed = torch.randn(tokens, 1, 2, d, generator=gen).to(BF16)
+    calls = []
+
+    def fused(x, residual, *args, parts, tail, cos_sin=None, **kwargs):
+        calls.append((tail, cos_sin))
+        if cos_sin is None:
+            return x, residual
+        return q_packed, kv_packed, residual + 1
+
+    monkeypatch.setattr(patch_module.small_all_reduce, "all_reduce_norm_linear", fused)
+    positions = torch.arange(tokens)
+    qkv = torch.randn(tokens, layer.self_attn.qkv_proj.weight.shape[0], generator=gen)
+    residual = torch.randn(tokens, h, generator=gen).to(BF16)
+    with set_current_vllm_config(vllm_config), torch.no_grad():
+        inputs, res = patch_module._norm_linear_forward(
+            layer, positions, qkv.to(BF16), residual
+        )
+        assert isinstance(inputs, patch_module._AttentionInputs)
+        assert inputs.q is q_packed and inputs.kv is kv_packed
+        assert torch.equal(res, residual + 1)
+        assert calls[-1][0] is not None and calls[-1][1] is cos_sin
+        patch_module._norm_linear_forward(layer, positions, inputs, res)
+    q, k, v = layer.self_attn.attn.seen
+    want_q, want_k, want_v = patch_module._attention_input_views(q_packed, kv_packed)
+    assert torch.equal(q, want_q) and torch.equal(k, want_k) and torch.equal(v, want_v)
