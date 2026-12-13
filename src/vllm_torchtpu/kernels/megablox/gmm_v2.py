@@ -1091,6 +1091,39 @@ def calculate_tiling(
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class SmallGroupTiling:
+    """Tiling for groups of a few rows each, as decode routing produces.
+
+    A grid step serves one group and computes a whole bucket of rows, so with
+    calculate_tiling's FP8 bucket of 128 rows and groups of ~5 rows most of
+    each step's lhs quantization, matmul and output stores work on masked
+    rows. This keeps calculate_tiling's tile_k and tile_n and sets the bucket
+    to `bucket_rows` (rounded up to the lhs sublane tiling, never above the
+    default bucket), with tile_m at four buckets as calculate_tiling allows.
+    A group longer than tile_m takes consecutive grid steps that keep the
+    same rhs block, so its weights are fetched once.
+    """
+
+    bucket_rows: int
+
+    def __call__(
+        self,
+        dims: Dimensions,
+        lhs_cfgs: InputConfigs,
+        rhs_cfgs: InputConfigs,
+        vmem_limit_bytes: int,
+        fuse_act: str | None = None,
+    ) -> TileSizes:
+        tiles = calculate_tiling(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act)
+        base = align_to(self.bucket_rows, dims.size_lhs_sublane)
+        if base >= tiles.bucket_base:
+            return tiles
+        max_num_buckets = 4
+        tile_m = min(max_num_buckets * base, align_to(dims.size_m, base))
+        return dataclasses.replace(tiles, tile_m=tile_m, bucket_base=base)
+
+
 def validate_inputs(
     lhs: jax.Array,
     rhs: jax.Array,
@@ -1312,6 +1345,8 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
         "zero_initialize",
         "fuse_act",
         "rhs_quant_dtype",
+        "lhs_in_vmem",
+        "out_in_vmem",
     ]
 )
 def gmm_v2(
@@ -1331,6 +1366,8 @@ def gmm_v2(
     zero_initialize: bool = True,
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
+    lhs_in_vmem: bool = False,
+    out_in_vmem: bool = False,
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -1356,6 +1393,13 @@ def gmm_v2(
         fuse_act: Activation function to fuse with GMM, None if no fusion.
         rhs_quant_dtype: Quantized dtype encoded by a pre-packed RHS carrier.
             Packed along k-axis
+        lhs_in_vmem: Take the whole lhs as a VMEM operand. Grid steps then
+            work on windows of it in place, so lhs rows that several groups
+            share (a sublane block holds rows of up to size_lhs_sublane
+            groups) are read from HBM once, not once a group. The kernel's
+            scoped VMEM limit shrinks by its size.
+        out_in_vmem: Leave the whole output in VMEM, likewise for the
+            output rows.
 
     Returns:
         Output of shape [size_m, size_n].
@@ -1379,7 +1423,18 @@ def gmm_v2(
             group_offset = group_offset[None]
 
     if vmem_limit_bytes is None:
-        vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
+        limit = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
+        # VMEM operands sit outside the kernel's scoped allocation (with the
+        # tile_m spare rows added below; calculate_tiling's tile_m is at most
+        # 1024).
+        spare = 1024
+        if lhs_in_vmem:
+            limit -= (padded_size_m + spare) * lhs.shape[1] * lhs.dtype.itemsize
+        if out_in_vmem:
+            out_cols = rhs.shape[-1] // (2 if fuse_act is not None else 1)
+            out_itemsize = jnp.dtype(preferred_element_type or lhs.dtype).itemsize
+            limit -= (padded_size_m + spare) * align_to(out_cols, 128) * out_itemsize
+        vmem_limit_bytes = limit
 
     cfgs = make_gmm_configs(
         lhs,
@@ -1456,7 +1511,13 @@ def gmm_v2(
     else:
         scratch_shapes += [None, None]
 
-    out_init = jax.ShapeDtypeStruct((dims.size_m, out_n), cfgs.out_dtype)
+    # A VMEM operand is not copied per step: each step works on a window of it
+    # at the step's first row, tile_m rows long, and stores whole buckets
+    # there. tile_m spare rows keep the last steps' windows inside the arrays.
+    out_rows = dims.size_m + (tiles.tile_m if out_in_vmem else 0)
+    if lhs_in_vmem:
+        lhs = jnp.pad(lhs, ((0, tiles.tile_m), (0, 0)))
+    out_init = jax.ShapeDtypeStruct((out_rows, out_n), cfgs.out_dtype)
     rhs_weights = WeightsRef(weight=rhs, scale=rhs_scale, bias=rhs_bias)
 
     return pl.pallas_call(
@@ -1465,14 +1526,16 @@ def gmm_v2(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             in_specs=[
-                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.VMEM if lhs_in_vmem else pltpu.HBM),
                 WeightsRef(
                     weight=pl.BlockSpec(memory_space=pltpu.HBM),
                     scale=rhs_scale_spec,
                     bias=rhs_bias_spec,
                 ),
             ],
-            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            out_specs=pl.BlockSpec(
+                memory_space=pltpu.VMEM if out_in_vmem else pltpu.HBM
+            ),
             scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
