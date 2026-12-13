@@ -736,6 +736,10 @@ def ragged_paged_attention(
             `lax.cond` on its sequence range. Defaults to False: DECODE and
             MIXED both run on every call. One conditional per attention layer
             changes how XLA schedules and places the whole compiled step.
+            TODO(tracking issue to be filed): make the skip the default and
+            remove this argument once a TPU run shows, for each model, chip
+            and KV layout batched RPA serves, step times no slower and eval
+            scores within noise with it; remove the skip if it does not.
         cp_group_size: Size of the context parallelism (CP) group. KV cache is
             sharded across devices in this group. Defaults to None.
         cp_rank: Rank of the current device within the CP group, which determine
