@@ -3094,8 +3094,21 @@ class TestTPURaidenConnectorWorker:
                 patch(
                     f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True
                 ),
+                patch(f"{_MOD}.logger.info") as info_log,
             ):
                 worker.register_runner(runner)
+
+            (registered,) = [
+                call.args[0] % call.args[1:]
+                for call in info_log.call_args_list
+                if "Raiden work unit registered" in call.args[0]
+            ]
+            assert registered.endswith(
+                'layout_fingerprint_payload={"element_size_in_bits": 8, '
+                '"libtpu": "test-libtpu", "minor_to_major": [4, 3, 2, 1, 0], '
+                '"schema": "qwen35-fa-raw-layout-fingerprint-v1", '
+                '"tiles": [[4, 128], [4, 1]], "torch_tpu": "test-torch-tpu"}'
+            )
 
             assert len(facade.register_work_unit_calls) == 1
             call = facade.register_work_unit_calls[0]
@@ -4642,7 +4655,8 @@ class TestTPURaidenConnectorWorker:
         log.assert_called_once()
         message = log.call_args.args[0] % log.call_args.args[1:]
         assert "before receiver arming" in message
-        assert "compare layout_fingerprint" in message
+        assert "tpu_rope_in_graph" in message
+        assert "compare layout_fingerprint and layout_fingerprint_payload" in message
 
     def test_stage3_missing_registration_then_cancelled_does_not_retry(self):
         worker = _make_raiden_worker(

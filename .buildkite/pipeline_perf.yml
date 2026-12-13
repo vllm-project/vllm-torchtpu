@@ -146,6 +146,17 @@ steps:
         commands:
           - .buildkite/kubernetes/run.sh bash ./scripts/vllm/benchmarking/run_eval_configs.sh qwen3.5-35b-fp8-dp8-ep
 
+      # FP4 (W4A16) routed experts requantized at load: only v7x has native
+      # fp4.
+      - label: "Perf/Eval: Nightly qwen3-30b-a3b-fp4-moe-tp8-ep"
+        <<: *perf_step
+        if: *nightly_v7x_only
+        env: *general_suite_env
+        plugins:
+          - *kube_plugin
+        commands:
+          - .buildkite/kubernetes/run.sh bash ./scripts/vllm/benchmarking/run_eval_configs.sh qwen3-30b-a3b-fp4-moe-tp8-ep
+
       - label: "Perf/Eval: Nightly qwen3-coder-480b-fp8-tp8-ep"
         <<: *perf_step
         if: *nightly_v7x_only

@@ -14,7 +14,7 @@ ARG WITH_EXPERIMENTAL_RVLLM=false
 ARG EXPERIMENTAL_RVLLM_DOWNLOAD_URL=""
 
 # Build toolchain shared by deps-builder (for compiling Python dependencies into
-# base) and ci/dev (for test/benchmarking/omni extras and editable installs).
+# base) and ci/dev (for test/benchmarking extras and editable installs).
 # Declared once before the first FROM so both stages stay in sync.
 ARG BUILD_TOOLCHAIN_PKGS="build-essential cmake git ninja-build"
 
@@ -243,7 +243,7 @@ RUN if [ -e /usr/local/bin/vllm-rs ]; then \
 COPY --from=rvllm /out/ /usr/local/bin/
 
 # Verify that LD_PRELOAD resolves and core third-party runtime modules import
-# cleanly in the minimal base image (before ci/dev/omni install additional
+# cleanly in the minimal base image (before ci/dev install additional
 # system packages), so every build catches missing runtime libraries before
 # prod is published.
 RUN test -e "$LD_PRELOAD" && \
@@ -365,28 +365,7 @@ ENV PYTHONPATH="/workspace/vllm-torchtpu/src:/workspace/vllm-torchtpu"
 CMD ["/bin/bash"]
 
 
-# Variant 4: Omni Image (Omni Variant with dev + omni dependencies)
-FROM dev AS omni
-
-# vllm-omni depends on opencv-python (not -headless), whose cv2 links libGL and
-# glib; without them multi-rank diffusion workers crash at startup.
-RUN apt-get update && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      libgl1 libglib2.0-0t64 && \
-    rm -rf /var/lib/apt/lists/*
-
-# --group vllm keeps vLLM's source pin in this resolution, so vllm-omni cannot
-# replace it with a PyPI vllm. --group omni-git supplies the omni extra's
-# vllm-omni from its git tag until the release is on PyPI (see pyproject.toml).
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --system \
-      -r pyproject.toml \
-      --group vllm \
-      --extra omni \
-      --group omni-git
-
-
-# Variant 5: Production/Full Image (Production/Minimal Variant)
+# Variant 4: Production/Full Image (Production/Minimal Variant)
 # This variant copies all source code and installs the package regularly
 # without extra dev/testing tools, starting directly from the runtime base.
 FROM base AS prod
