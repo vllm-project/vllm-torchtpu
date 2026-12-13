@@ -1441,7 +1441,9 @@ class TestTpuPlatform:
             # SEQ_ALONG_LANE pages would shrink only the global ones.
             ((256, 512), (4, 1), 1, False, False),
             # Pages of 3072 and 2048 bytes per token: 3:2, so they do not
-            # pool. SEQ_ALONG_LANE pages would be 2304 and 1024.
+            # pool. SEQ_ALONG_LANE pages would be 2304 and 1024. Neither
+            # layout's pages divide, so each region takes their sum: 3328
+            # bytes per token on SEQ_ALONG_LANE pages, against 5120.
             ((384, 512), (3, 1), 1, False, True),
         ],
     )
