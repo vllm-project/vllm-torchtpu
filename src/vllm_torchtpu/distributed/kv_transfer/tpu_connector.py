@@ -750,7 +750,8 @@ def _raiden_glm_dcp_identity() -> bool:
 def _glm_indexer_seq_along_lane(vllm_config: VllmConfig) -> bool:
     """Whether the GLM indexer K cache was allocated SEQ_ALONG_LANE. Raiden GLM
     admission ships it only as whole pages: between DCP identity peers, or
-    from a pipeline TP1 prefill to a DCP decode at interleave == block size."""
+    from a pipeline prefill (TP1, or TP == DCP per stage) to a DCP decode at
+    interleave == block size."""
     from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
         KVLayout,
         indexer_kv_layout,
@@ -3421,14 +3422,17 @@ class TPURaidenConnectorWorker:
         raw_tensors = tuple(runner.kv_cache_raw_tensors or ())
 
         # A SEQ_ALONG_LANE page holds no packed rows, so it only ships whole:
-        # between DCP identity peers, or from a pipeline TP1 prefill to a DCP
-        # decode that keeps every page on one rank.
+        # between DCP identity peers, or from a pipeline prefill (TP1, or
+        # TP == DCP per stage) to a DCP decode that keeps every page on one
+        # rank.
         indexer_seq_along_lane = _glm_indexer_seq_along_lane(self.vllm_config)
         if indexer_seq_along_lane and not _raiden_glm_dcp_identity():
             dcp_size = int(
                 self.vllm_config.parallel_config.decode_context_parallel_size
             )
-            if dcp_size == 1:
+            if dcp_size == 1 or (
+                self.is_producer and _engine_is_pipeline(self.vllm_config)
+            ):
                 self._validate_glm_seq_along_lane_producer(topology)
             else:
                 self._validate_glm_seq_along_lane_decode(topology)
@@ -3543,24 +3547,28 @@ class TPURaidenConnectorWorker:
             )
 
     def _validate_glm_seq_along_lane_producer(self, topology: str) -> None:
-        """Admits a SEQ_ALONG_LANE indexer cache on an engine without DCP.
+        """Admits a SEQ_ALONG_LANE indexer cache on a pipeline producer.
 
-        Only a pipeline TP1 producer feeding a DCP decode qualifies, and only
-        when the destination interleave is the block size: then every page
-        belongs to one decode rank and ships whole (one unit per page in the
-        manifest, one span per page in lower_glm_dcp_row_spans). A finer
+        A pipeline TP1 producer, or one whose stage TP ranks are its DCP ranks
+        (`_glm_pp_dcp_producer_topology`), feeding a DCP decode qualifies, and
+        only when the interleave is the block size on both legs: then every
+        page sits on one producer rank and one decode rank and ships whole (one
+        unit per page in the manifest, one span per page in
+        lower_glm_dcp_row_spans / lower_glm_dcp_page_scatter_spans). A finer
         interleave would cut each page into strided lane ranges.
         """
+        stage_dcp = _pipeline_stage_dcp_size(self.vllm_config)
         if (
             not self.is_producer
             or not _engine_is_pipeline(self.vllm_config)
-            or self.tp_size != 1
+            or (self.tp_size != 1 and self.tp_size != stage_dcp)
             or _raiden_dst_dcp_size(self.vllm_config) == 1
         ):
             raise ValueError(
                 "Raiden GLM admission accepts a SEQ_ALONG_LANE indexer cache "
-                f"only on a DCP engine, got topology {topology}; a pipeline TP1 "
-                "producer feeding a DCP decode also qualifies. Otherwise set "
+                f"only on a DCP engine, got topology {topology}; a pipeline "
+                "producer (TP1, or TP == DCP per stage) feeding a DCP decode "
+                "also qualifies. Otherwise set "
                 "VLLM_TPU_INDEXER_KV_CACHE_MODE=has"
             )
         page_tokens = int(self.vllm_config.cache_config.block_size)
@@ -7709,11 +7717,13 @@ class TPURaidenConnectorWorker:
         scope; empty inside it.
 
         The scope is a Raiden GLM kv_producer that is a pipeline stage with
-        TP, PCP and DCP all 1 within the stage: each stage then holds whole
-        pages of its own layers and ships them through the row-span reshard.
-        A stage split by TP or context parallelism would need per-rank hints
-        and checks that do not exist yet, and a kv_both engine would also
-        receive into storages whose arena is sized for its sends only.
+        PCP 1 and either TP and DCP both 1, or TP == DCP (each TP rank one DCP
+        shard of the stage, `_glm_pp_dcp_producer_topology`). Each rank then
+        holds whole pages of its own layers, and a transfer touches at most one
+        page per scheduler block (`_glm_producer_staging_pages`). Any other
+        split by TP or context parallelism would need per-rank hints and checks
+        that do not exist yet, and a kv_both engine would also receive into
+        storages whose arena is sized for its sends only.
         """
         parallel = self.vllm_config.parallel_config
         errors: list[str] = []
@@ -7733,19 +7743,17 @@ class TPURaidenConnectorWorker:
                 "Raiden GLM admission is off (needs "
                 "TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 and TPU_RAIDEN_GLM_ADMISSION=1)"
             )
-        for name, size in (
-            ("tensor_parallel_size", self.tp_size),
-            (
-                "prefill_context_parallel_size",
-                getattr(parallel, "prefill_context_parallel_size", 1),
-            ),
-            (
-                "decode_context_parallel_size",
-                getattr(parallel, "decode_context_parallel_size", 1),
-            ),
-        ):
-            if int(size or 1) > 1:
-                errors.append(f"{name}={int(size)} within the stage")
+        tp_size = int(self.tp_size or 1)
+        dcp_size = int(getattr(parallel, "decode_context_parallel_size", 1) or 1)
+        pcp_size = int(getattr(parallel, "prefill_context_parallel_size", 1) or 1)
+        if pcp_size > 1:
+            errors.append(f"prefill_context_parallel_size={pcp_size} within the stage")
+        if (tp_size > 1 or dcp_size > 1) and tp_size != dcp_size:
+            errors.append(
+                f"tensor_parallel_size={tp_size} and "
+                f"decode_context_parallel_size={dcp_size} within the stage "
+                "(TP > 1 needs TP == DCP)"
+            )
         return errors
 
     def _check_glm_producer_bounded_staging_scope(self) -> None:
@@ -7760,7 +7768,8 @@ class TPURaidenConnectorWorker:
         if errors:
             raise ValueError(
                 "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING=1 covers Raiden GLM "
-                "producers that are TP1 / PCP1 / DCP1 pipeline stages only "
+                "producers that are pipeline stages with PCP1 and TP1 / DCP1 "
+                "or TP == DCP only "
                 "(see docs/reference/env_vars.md), but here "
                 + "; ".join(errors)
                 + ". Unset it on this engine."
@@ -7773,7 +7782,9 @@ class TPURaidenConnectorWorker:
         A TP1 / PCP1 / DCP1 stage holds whole pages, and a registration never
         carries more than ceil(max_model_len / block_size) of them (the block
         table is trimmed to the request's tokens), so one lease of that many
-        pages holds any single transfer, and leases transfers in flight take
+        pages holds any single transfer. A TP == DCP stage rank holds one page
+        per scheduler block of block_size * dcp tokens, so it needs
+        ceil(max_model_len / (block_size * dcp)), and leases transfers in flight take
         leases x that many pages of each GLM storage. Without the flag, and on
         any engine outside its scope (refused at worker init, so only a
         partly built worker gets here), GLM pools keep the full host mirror;
@@ -7792,6 +7803,11 @@ class TPURaidenConnectorWorker:
                     "; ".join(errors),
                 )
             return 0
+        dcp_size = _pipeline_stage_dcp_size(self.vllm_config)
+        if dcp_size > 1:
+            block_tokens = int(self.vllm_config.cache_config.block_size) * dcp_size
+            max_model_len = int(self.vllm_config.model_config.max_model_len)
+            return max(1, (max_model_len + block_tokens - 1) // block_tokens)
         return self._max_request_blocks()
 
     def _raiden_staging_blocks_per_pool(
