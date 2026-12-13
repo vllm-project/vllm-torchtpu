@@ -45,12 +45,55 @@ widest any pipeline in the process asked for.
 """
 
 import contextlib
+import time
+import weakref
+from collections import deque
+from collections.abc import Callable
 from concurrent.futures import Future
 from typing import Any, cast
 
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+# Work for the engine thread right before it blocks on a step's result, while
+# the stages run the wave: each hook takes the wave's start (when the engine
+# read the previous result, a time.monotonic() value) and a short recent wave
+# period (seconds), and runs to completion; it may wait, within that period.
+# Held weakly so a hook never keeps its owner alive.
+_wait_hooks: list[weakref.WeakMethod] = []
+# When the engine read each recent step result: one per wave once the batch
+# queue is full.
+_result_times: deque[float] = deque(maxlen=33)
+# The low quantile of the recent intervals taken as the wave period, so a hook
+# that stays inside it rarely holds up a result that came early.
+_PERIOD_QUANTILE = 0.1
+_results_read = 0
+
+
+def results_read() -> int:
+    """How many step results the engine has read through this module."""
+    return _results_read
+
+
+def add_wait_hook(hook: Callable[[float, float], None]) -> None:
+    """Runs `hook(wave_start, period)` each time the engine is about to block
+    on a pipeline step's result. `hook` must be a bound method."""
+    _wait_hooks.append(weakref.WeakMethod(hook))
+
+
+def _run_wait_hooks() -> None:
+    times = list(_result_times)
+    if len(times) < 2:
+        return
+    periods = sorted(b - a for a, b in zip(times, times[1:]))
+    period = periods[int(_PERIOD_QUANTILE * (len(periods) - 1))]
+    for ref in list(_wait_hooks):
+        hook = ref()
+        if hook is None:
+            _wait_hooks.remove(ref)
+            continue
+        hook(times[-1], period)
 
 
 class _WaveState:
@@ -167,7 +210,16 @@ class _PushFuture(Future):
 
     def result(self, timeout=None):
         self._before_waiting()
-        return self._inner.result(timeout)
+        # vLLM's executor future reads as done only once result() has read
+        # it, so the hooks also run when the reply has already arrived; they
+        # bound their own wait.
+        if timeout is None and _wait_hooks and not self._inner.done():
+            _run_wait_hooks()
+        global _results_read
+        out = self._inner.result(timeout)
+        _result_times.append(time.monotonic())
+        _results_read += 1
+        return out
 
     def exception(self, timeout=None):
         self._before_waiting()

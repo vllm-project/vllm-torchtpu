@@ -820,6 +820,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
+        # vLLM calls this only for steps that carry connector output; the
+        # manager's scheduling poll covers the others.
+        self._raiden_manager.on_step_started()
         meta = connector_output.kv_connector_worker_meta
         if isinstance(meta, RaidenOffloadingWorkerMetadata) and meta.fenced_jobs:
             for job_id, count in meta.fenced_jobs.items():
