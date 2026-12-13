@@ -431,7 +431,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_Q_GATHER_FP8: str = "1-48,128-512"
     TPU_MINIMAX_M3_DCP_GATHER_PARTNERS_MIN_BYTES: int = 524288
     TPU_MINIMAX_M3_DCP_CAND_EXCHANGE: str = "128-512"
-    TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE: str = "1-512"
+    TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE: str = "64-512"
     TPU_MINIMAX_M3_DCP_Q_AFTER_KV: bool = True
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS: int = 64
@@ -3161,9 +3161,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # token's K/V rows only to the rank storing it and write them there in the
     # same call (`msa_dcp_owner_write`), instead of all-gathering every rank's
     # K/V rows and writing them in a separate call; the same cache bytes.
-    # "" = off.
+    # From 64 tokens: below, the query heads ride the K/V gather and the
+    # exchange gains nothing (c32 decode twin j-d8d271c4 vs j-3ae48c03:
+    # 16/32/48-token cells slower, 64/96 faster). "" = off.
     "TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE": env_str(
-        "TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE", "1-512"
+        "TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE", "64-512"
     ),
     # MiniMax M3 DCP over several KV heads: a Full layer's step that gathers
     # its query heads as e4m3 (TPU_MINIMAX_M3_DCP_Q_GATHER_FP8) issues that

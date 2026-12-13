@@ -1701,7 +1701,7 @@ def _get_msa_dcp_fp4_op(
     ) -> tuple[jax.Array, jax.Array]:
         # `_score_jax` over caches the owner write already holds the step's
         # writes in (`_get_dcp_owner_write_op`), whose gathered index queries
-        # ``[dcp, T / replicas, D]`` are the group's head-major [G, T, D].
+        # ``[dcp, T / replicas, D]`` `group_rows` lays out as [T, G, D].
         index_q = msa_dcp_owner_write.group_rows(index_q_parts, kv_heads)
         rotated = msa_fp4.queries_prerotated(queries_prerotated, q.shape[0])
         packed = msa_dcp.candidates_dcp(
