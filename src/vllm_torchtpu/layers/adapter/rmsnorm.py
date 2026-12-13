@@ -822,8 +822,14 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
             ("_nq_qa", cast(torch.Tensor, q_norm.weight)),
             ("_nq_kva", cast(torch.Tensor, kv_norm.weight)),
         ):
+            # Built on the host and moved over, so the device tensor gets a
+            # native [1, n] layout: on torch-tpu 0.3.0 a device-side reshape +
+            # clone keeps a strided view that is re-laid out (an eager
+            # as_strided launch) on every forward.
             ln_in.register_buffer(
-                name, t.detach().reshape(1, -1).clone(), persistent=False
+                name,
+                t.detach().cpu().reshape(1, -1).contiguous().to(t.device),
+                persistent=False,
             )
         emit_y = (
             True

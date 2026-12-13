@@ -649,7 +649,7 @@ def arm_decode_qb_absorb_pairs(model: torch.nn.Module) -> int:
         w.register_buffer("_qb_pairs_rank", rank_t, persistent=False)
         w.register_buffer(
             "_qb_pairs_sqb",
-            qb_s.detach().float().reshape(1, -1).clone(),
+            qb_s.detach().float().cpu().reshape(1, -1).contiguous().to(qb_s.device),
             persistent=False,
         )
         w._qb_pairs_op_pq = op_pq
