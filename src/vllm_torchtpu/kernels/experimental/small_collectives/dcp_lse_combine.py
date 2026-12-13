@@ -2900,6 +2900,13 @@ def _dcp_online_lse_combine_single(
     if sized:
         scalars.append(jnp.reshape(live_tokens, (-1,))[:1].astype(jnp.int32))
 
+    if uv:
+        # The kernel streams W_UV itself. The HBM in_spec alone does not stop XLA's
+        # memory-space assignment staging the whole weight (16.8 MB at TP8) into VMEM
+        # with a blocking copy before the call; a constraint on the operand aval does
+        # (lowered to the custom call's input memory space).
+        w_uv_hbm = pltpu.with_memory_space_constraint(w_uv, pltpu.HBM)
+
     name = (
         f"dcp_online_lse_combine_{mode}_n{num_cores}_t{tokens}_h{num_heads}_d{vdim}"
         + ("_q8" if q8 else "")
@@ -2915,7 +2922,7 @@ def _dcp_online_lse_combine_single(
         out_shape=jax.ShapeDtypeStruct((tokens, local, vdim), jnp.bfloat16),
         in_specs=[smem] * len(scalars)
         + [vmem, vmem]
-        + ([pl.BlockSpec(memory_space=pl.ANY)] if uv else []),
+        + ([hbm] if uv else []),
         out_specs=vmem if out_vmem else hbm,
         scratch_shapes=scratch,
         compiler_params=pltpu.CompilerParams(
@@ -2924,7 +2931,7 @@ def _dcp_online_lse_combine_single(
         ),
         interpret=interpret,
         name=name,
-    )(*scalars, partial, lse, *([w_uv] if uv else []))
+    )(*scalars, partial, lse, *([w_uv_hbm] if uv else []))
 
 
 def dcp_online_lse_combine(
