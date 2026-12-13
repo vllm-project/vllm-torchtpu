@@ -77,9 +77,8 @@ def _rows(rng, rows, hidden):
     return x.astype(np.float32)
 
 
-@pytest.mark.parametrize("rows", [16, 64])
-def test_fp4_rows_round_trip_matches_model(rows):
-    hidden = 2048
+@pytest.mark.parametrize("rows, hidden", [(16, 6144), (64, 2048)])
+def test_fp4_rows_round_trip_matches_model(rows, hidden):
     nf = _rows(np.random.default_rng(rows), rows, hidden)
     packed, s4 = _quantize(jnp.asarray(nf))
     assert packed.shape == (rows // 2, hidden // 4 + 128)

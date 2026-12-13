@@ -196,7 +196,7 @@ def main_kernel_v2(
                 ).wait()
 
 
-def _byte_transpose(a, b, c, d):
+def byte_transpose(a, b, c, d):
     """Words ``(o0, o1, o2, o3)`` with byte k of ``oj`` = byte j of the k-th
     of ``(a, b, c, d)``: two rounds of half swaps (16-bit, then 8-bit)."""
     srl = lax.shift_right_logical
@@ -276,7 +276,7 @@ def col_words_kernel(
         col_slice = pl.ds(col_base, _UNPACK_COL_CHUNK)
         for i in range(lanes // 4):
             rows = [gather_ref[pl.ds(4 * i + k, 1), col_slice] for k in range(4)]
-            for out_ref, word in zip(out_refs, _byte_transpose(*rows)):
+            for out_ref, word in zip(out_refs, byte_transpose(*rows)):
                 out_ref[pl.ds(i, 1), col_slice] = word
 
     def body(gather_ref, *refs):

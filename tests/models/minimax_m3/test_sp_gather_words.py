@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import (
-    _byte_transpose,
+    byte_transpose,
     words_to_rows,
 )
 from vllm_torchtpu.models.minimax_m3.kernels import shared_gate_up, sp_norm
@@ -76,7 +76,7 @@ def test_byte_transpose():
     input word k (four gathered rows' words -> four rows per word)."""
     rng = np.random.default_rng(3)
     words = rng.integers(0, 2**32, (4, 64), dtype=np.uint64).astype(np.uint32)
-    out = _byte_transpose(*jnp.asarray(words.view(np.int32)))
+    out = byte_transpose(*jnp.asarray(words.view(np.int32)))
     got = np.stack([np.asarray(o).view(np.uint32) for o in out])
     b = words.view(np.uint8).reshape(4, 64, 4)  # [input k, column, byte j]
     want = b.transpose(2, 1, 0).copy().view(np.uint32)[..., 0]  # [j, column]

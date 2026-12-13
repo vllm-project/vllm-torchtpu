@@ -100,7 +100,7 @@ def add_norm_quant(
     format and their f32 row scales [S, 1] (TPU_MINIMAX_M3_SP_FP4_GATHER);
     the e4m3 rows and scales stay those of the router."""
     rows, hidden = shard.shape
-    tm = min(block_rows, rows)
+    tm = _block_rows(rows, block_rows)
     assert rows % tm == 0, (rows, tm)
     assert not (words and fp4)
     assert not words or hidden % 512 == 0, hidden
@@ -135,6 +135,16 @@ def add_norm_quant(
         ),
         interpret=interpret,
     )(shard, update, weight.reshape(1, hidden).astype(jnp.float32))
+
+
+def _block_rows(rows: int, block_rows: int = BLOCK_ROWS) -> int:
+    return min(block_rows, rows)
+
+
+def fits_fp4(rows: int, hidden: int) -> bool:
+    """Whether `add_norm_quant`'s ``fp4`` output tiles a ``[rows, hidden]``
+    shard."""
+    return fp4_rows.supported(_block_rows(rows), hidden)
 
 
 def _fp4_words_kernel(packed_ref, words_ref):

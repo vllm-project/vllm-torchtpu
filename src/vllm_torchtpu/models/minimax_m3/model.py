@@ -56,11 +56,7 @@ from vllm_torchtpu.models.minimax_m3 import (
     sp_o_proj,
 )
 from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3SparseAttention
-from vllm_torchtpu.models.minimax_m3.kernels import (
-    fp4_rows,
-    msa_attention_lse,
-    sp_norm,
-)
+from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, sp_norm
 from vllm_torchtpu.models.minimax_m3.moe import GatherRoute, MiniMaxM3MLP, MiniMaxM3MoE
 from vllm_torchtpu.models.minimax_m3.ops.sp_norm import (
     get_add_norm_quant_op,
@@ -277,7 +273,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         fused = envs.TPU_MINIMAX_M3_SP_FUSED_NORM and _fits_sp_norm(shard)
         if words and update is not None and fp8 and fused and e4m3_out:
             weight = norm_hoist.gemma_weight(norm)
-            fp4 = envs.TPU_MINIMAX_M3_SP_FP4_GATHER and _fits_fp4(shard)
+            fp4 = envs.TPU_MINIMAX_M3_SP_FP4_GATHER and sp_norm.fits_fp4(*shard.shape)
             if fp4:
                 shard, q, scale, payload, row_scale = self._add_norm_quant_fp4(
                     shard, update, weight
@@ -567,13 +563,6 @@ def _fits_sp_norm(shard: torch.Tensor) -> bool:
     """Whether `sp_norm.add_norm_quant` tiles this shard's rows."""
     rows = shard.shape[0]
     return rows <= sp_norm.BLOCK_ROWS or rows % sp_norm.BLOCK_ROWS == 0
-
-
-def _fits_fp4(shard: torch.Tensor) -> bool:
-    """Whether `sp_norm.add_norm_quant`'s blocks of this shard pack into
-    `fp4_rows`' format."""
-    rows, hidden = shard.shape
-    return fp4_rows.supported(min(rows, sp_norm.BLOCK_ROWS), hidden)
 
 
 def _quantize_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

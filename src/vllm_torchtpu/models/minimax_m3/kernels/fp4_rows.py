@@ -41,7 +41,7 @@ import jax
 import jax.numpy as jnp
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import _byte_transpose
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import byte_transpose
 
 F4 = jnp.float4_e2m1fn
 LANES = 128
@@ -86,7 +86,7 @@ def _f_words(planes: list[jax.Array]) -> jax.Array:
     4m + b is a byte transpose of the quarters' nibble pairs."""
     lo = [p & 0x0F0F0F0F for p in planes]
     hi = [jax.lax.shift_right_logical(p, 4) & 0x0F0F0F0F for p in planes]
-    out = _byte_transpose(
+    out = byte_transpose(
         lo[0] | (lo[1] << 4),
         lo[2] | (lo[3] << 4),
         hi[0] | (hi[1] << 4),
