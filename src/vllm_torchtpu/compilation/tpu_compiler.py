@@ -387,6 +387,10 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/minimax_m3/kernels",
     "vllm_torchtpu/models/minimax_m3/ops",
     "vllm_torchtpu/models/minimax_m3/sp_o_proj.py",
+    # The RH all-reduce + norm ops' JAX bodies (kernel or fallback by static
+    # rows) and the widening ops' bodies they share.
+    "vllm_torchtpu/models/minimax_m3/ar_norm.py",
+    "vllm_torchtpu/models/minimax_m3/quant.py",
     # The DSpark draft all-reduce + norm + MLP op's routing and XLA body, and
     # the DSpark context fc's RH gather op and its row gate.
     "vllm_torchtpu/models/minimax_m3/dspark_ar_mlp.py",

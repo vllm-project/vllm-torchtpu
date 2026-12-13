@@ -191,6 +191,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         residual add + input norm in one op. Returns this layer's FFN
         partial, the residual, and the reduced residual-stream entry."""
         op_stats, op_norm = self._ar_norm_ops
+        attn_kwargs = {}
         if residual is None:
             entry = residual = partial
             hidden_states = self.input_layernorm(partial)
@@ -199,23 +200,60 @@ class MiniMaxM3DecoderLayer(nn.Module):
             # hands buckets between their traces).
             weight = norm_hoist.gemma_weight(self.input_layernorm)
             rank = self._mesh_rank
-            if quant.widen_norm_applies(self.self_attn.qkv_proj, partial.shape[0]):
+            qkv_proj = self.self_attn.qkv_proj
+            if not quant.widen_norm_applies(qkv_proj, partial.shape[0]):
+                hidden_states, entry = op_norm(partial, residual, weight, rank)
+            elif self._ar_norm_qkv_op is not None:
+                # TPU_MINIMAX_M3_AR_NORM_QKV: qkv_proj's widening kernel runs
+                # in the all-reduce op, inside its call on the rows it takes.
+                qkv, entry = self._ar_norm_qkv_op(
+                    partial,
+                    residual,
+                    weight,
+                    sp_o_proj.local_weight(qkv_proj),
+                    qkv_proj.weight_scale,
+                    rank,
+                )
+                hidden_states, attn_kwargs = None, {"qkv": qkv}
+            else:
                 # TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: qkv_proj's kernel normalizes.
                 entry, inv_rms = op_stats(partial, residual, rank)
                 hidden_states = quant.NormedRows(entry, inv_rms, weight)
-            else:
-                hidden_states, entry = op_norm(partial, residual, weight, rank)
             residual = entry
-        if index_reuse is None:
-            attn = self.self_attn(positions, hidden_states)
+        o_proj = self.self_attn.o_proj
+        # Only the row comparisons o_proj's own `apply` makes (arming checked
+        # the rest, without reading the weight here, before the heads): the
+        # op picks its kernel from the static rows; a guard of its own would
+        # cut a dynamically shaped trace's range (a prefill warmup's).
+        normed = None
+        if self._ar_norm_proj_op is not None and quant.widen_norm_applies(
+            o_proj, partial.shape[0]
+        ):
+            heads = self.self_attn(
+                positions, hidden_states, index_reuse, project=False, **attn_kwargs
+            )
+            if heads.dtype == torch.bfloat16:
+                # TPU_MINIMAX_M3_AR_NORM_O_PROJ: o_proj's widening op runs in
+                # the all-reduce op, inside its call on the rows it takes.
+                normed, residual = self._ar_norm_proj_op(
+                    heads,
+                    sp_o_proj.local_weight(o_proj),
+                    o_proj.weight_scale,
+                    residual,
+                    norm_hoist.gemma_weight(self.post_attention_layernorm),
+                    self._mesh_rank,
+                )
+            else:
+                attn, _ = o_proj(heads)
         else:
-            attn = self.self_attn(positions, hidden_states, index_reuse)
-        normed, residual = op_norm(
-            attn,
-            residual,
-            norm_hoist.gemma_weight(self.post_attention_layernorm),
-            self._mesh_rank,
-        )
+            attn = self.self_attn(positions, hidden_states, index_reuse, **attn_kwargs)
+        if normed is None:
+            normed, residual = op_norm(
+                attn,
+                residual,
+                norm_hoist.gemma_weight(self.post_attention_layernorm),
+                self._mesh_rank,
+            )
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
         return ffn(normed), residual, entry
 

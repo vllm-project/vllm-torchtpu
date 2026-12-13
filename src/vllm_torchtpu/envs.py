@@ -96,6 +96,10 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_AR_NORM_MIN_ROWS: int = 64
     TPU_MINIMAX_M3_AR_NORM_MAX_ROWS: int = 512
     TPU_MINIMAX_M3_AR_NORM_COST_ESTIMATE: bool = True
+    TPU_MINIMAX_M3_AR_NORM_O_PROJ: bool = True
+    TPU_MINIMAX_M3_AR_NORM_QKV: bool = True
+    TPU_MINIMAX_M3_AR_NORM_QKV_MIN_ROWS: int = 256
+    TPU_MINIMAX_M3_AR_NORM_QKV_MAX_ROWS: int = 320
     TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS: str = ""
     TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: str = "qkv_proj@97-448;o_proj@97-448"
@@ -1098,6 +1102,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # under them (0: they look free to XLA, as the target op's calls do).
     "TPU_MINIMAX_M3_AR_NORM_COST_ESTIMATE": env_bool(
         "TPU_MINIMAX_M3_AR_NORM_COST_ESTIMATE", default=True
+    ),
+    # The attention-exit epilogue call also runs o_proj, on the steps whose
+    # o_proj runs TPU_MINIMAX_M3_FP8_WIDEN_LINEARS' widening kernel and whose
+    # call fits a 32 MiB VMEM limit (same bits as that kernel followed by the
+    # all-reduce; the op runs o_proj's own math on the other buckets of the
+    # widening op's rows): the projection runs under the entry barrier's
+    # round trip.
+    "TPU_MINIMAX_M3_AR_NORM_O_PROJ": env_bool(
+        "TPU_MINIMAX_M3_AR_NORM_O_PROJ", default=True
+    ),
+    # The stats epilogue call (the FFN-exit all-reduce, where the next
+    # layer's qkv_proj takes `NormedRows`) also runs that qkv_proj: each
+    # column chunk of the new residual, once final, is contracted with its
+    # weight rows while the rest of the all-gather is in flight, and the rows'
+    # inverse RMS scales the sum at the end (bf16(r * w) rounds before the
+    # inverse RMS instead of after it: tolerance, not bitwise).
+    "TPU_MINIMAX_M3_AR_NORM_QKV": env_bool("TPU_MINIMAX_M3_AR_NORM_QKV", default=True),
+    # The steps that take it (any step of these token counts, decode or
+    # prefill): measured faster at 256..320 rows on decode, slower at 128/192
+    # (a cheap separate qkv call, short all-gather waits) and at 352.
+    "TPU_MINIMAX_M3_AR_NORM_QKV_MIN_ROWS": env_int(
+        "TPU_MINIMAX_M3_AR_NORM_QKV_MIN_ROWS", 256
+    ),
+    "TPU_MINIMAX_M3_AR_NORM_QKV_MAX_ROWS": env_int(
+        "TPU_MINIMAX_M3_AR_NORM_QKV_MAX_ROWS", 320
     ),
     # The split-e4m3 qkv projection's dot as a Pallas kernel that reads the
     # weight from VMEM (models/minimax_m3/kernels/e4m3_dot.py) when operands

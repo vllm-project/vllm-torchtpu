@@ -85,6 +85,10 @@ MODES = ("f32", "bf16", "i8", "i8rs")
 Q_MODES = ("i8", "i8rs")
 # Residual-add epilogues of the int8 modes (`_call_q`).
 EPILOGUES = ("stats", "norm")
+# Column block of the projection prologue (`all_reduce_proj_add_norm`): the
+# block of models/minimax_m3/kernels/e4m3_dot.py `widen_matmul`, so each output
+# element is the same dot.
+PROJ_COLS = 256
 QSCALE_ROWS = 8  # int8 modes: scale rows per [rows, lanes] chunk part
 QSCALE_GROUP_ROWS = 32  # rows per scale row when rows is not a multiple of 64
 # Rows of the layout table (columns = mesh index).
@@ -681,9 +685,16 @@ def dequantize(q: jax.Array, s: jax.Array) -> jax.Array:
     return (qf * s[:, None, :]).reshape(m, n)
 
 
-def q_vmem_bytes(m: int, h: int, q_ag: bool, epi: str | None = None) -> int:
+def q_vmem_bytes(m: int, h: int, q_ag: bool, epi: str | None = None,
+                 k_in: int = 0, q_cols: int = 0) -> int:
     w = h // _N
     total = 2 * m * h * 2  # x, y
+    if q_cols:  # norm weight, e4m3 weight, scales, f32 sum, output, one block's temps
+        total += 8 * h * 4 + h * q_cols + 16 * q_cols * 2 + m * q_cols * (4 + 2)
+        total += m * w * 2 + 2 * (w * PROJ_COLS * 2 + m * PROJ_COLS * 4)
+    if k_in:  # heads, e4m3 weight, column scales, one block's widened weight + dot
+        total += m * k_in * 2 + k_in * h + 16 * h * 2
+        total += 2 * (k_in * PROJ_COLS * 2 + m * PROJ_COLS * 4)
     total += 4 * m * w * 2  # stage-1 receive slots
     qb = m * w + -(-qscale_rows(m) // 8) * 8 * w * 4  # int8 chunk + scale tiles
     total += 4 * qb + 2 * m * w * 4  # s2 src/in, s2 keep (f32)
@@ -696,9 +707,24 @@ def q_vmem_bytes(m: int, h: int, q_ag: bool, epi: str | None = None) -> int:
     return total
 
 
+def _q_estimate(m: int, h: int, k_in: int, q_cols: int = 0) -> pl.CostEstimate:
+    """`tp_all_reduce.cost_estimate` of the all-reduce, plus the projection
+    prologue's matmul flops (the part of it the sends do not hide is unknown
+    here; stating it keeps XLA from treating the call as shorter than the
+    unfused pair)."""
+    est = flat.cost_estimate(m * h * jnp.dtype(BF16).itemsize)
+    if q_cols:
+        return pl.CostEstimate(flops=est.flops + 2 * m * h * q_cols, transcendentals=0,
+                               bytes_accessed=est.bytes_accessed + h * q_cols)
+    if not k_in:
+        return est
+    return pl.CostEstimate(flops=est.flops + 2 * m * k_in * h, transcendentals=0,
+                           bytes_accessed=est.bytes_accessed + m * k_in * 2 + k_in * h)
+
+
 @functools.cache
 def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
-            eps: float = 0.0, estimate: bool = False):
+            eps: float = 0.0, estimate: bool = False, k_in: int = 0, q_cols: int = 0):
     """Modes i8 (q_ag) and i8rs: the same tree and DMA pattern as `_call`,
     with the two chip-to-chip reduce-scatter stages (and with q_ag the
     chip-to-chip all-gather) carrying int8 + f32 scales per (m / qscale_rows(m)
@@ -713,7 +739,25 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
     of the reduced y, once final on this core, gives r = bf16(res + y) and
     its rows' f32 sums of squares, so the add runs under the all-gather of
     the chunks still in flight; "stats" returns (r, inverse RMS [m, 1]),
-    "norm" (normed, r) with normed = bf16(f32(r) * inv * w)."""
+    "norm" (normed, r) with normed = bf16(f32(r) * inv * w).
+
+    ``k_in`` (with "norm"): x is [m, k_in] bf16 rows whose projection
+    bf16(x @ bf16(wo)) * so (e4m3 wo [k_in, h], bf16 column scales so) is
+    the partial sum, computed here, all of it, before the entry barrier's
+    wait (under its round trip), the sibling's chunks first.
+
+    ``q_cols`` (with "stats"): the epilogue also projects the normalized rows,
+    returning (bf16(f32 rows' projection * inv) * sq, r) for g [h] (f32 norm
+    weight), e4m3 wq [h, q_cols] and bf16 column scales sq: each column chunk
+    of bf16(r * g), once final, is contracted with its rows of wq into an f32
+    accumulator (this core's half while the sibling's is in flight), and the
+    rows' inverse RMS scales the sum at the end. The normalize-then-round of
+    a separate norm is replaced by round-then-scale (one bf16 rounding of the
+    same row, before instead of after the inverse RMS): not bitwise with it."""
+    if k_in and epi != "norm":
+        raise ValueError("tp_all_reduce_rh: the projection prologue needs epi='norm'")
+    if q_cols and epi != "stats":
+        raise ValueError("tp_all_reduce_rh: the projection epilogue needs epi='stats'")
     w = h // _N
     parts = parts_for(w, parts)
     wp = w // parts
@@ -723,7 +767,13 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
 
     def kernel(rank_ref, tab_ref, x_ref, *refs):
         res_ref = w_ref = n_out = r_out = inv_out = acc = None
-        if epi == "stats":
+        if k_in:
+            (wo_ref, so_ref, res_ref, w_ref, n_out, r_out, xp_ref, y_ref, acc,
+             *refs) = refs
+        elif q_cols:
+            (res_ref, g_ref, wq_hbm, sq_ref, r_out, q_out, y_ref, acc, qacc, wq_ref,
+             wq_sem, *refs) = refs
+        elif epi == "stats":
             res_ref, r_out, inv_out, y_ref, acc, *refs = refs
         elif epi == "norm":
             res_ref, w_ref, n_out, r_out, y_ref, acc, *refs = refs
@@ -744,10 +794,17 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
         own = tab_ref[OWN, me]
         p3own = tab_ref[P3OWN, me]
 
+        if q_cols:
+            # The projection's weight streams in from HBM under the
+            # reduce-scatter (ICI-bound), as XLA's prefetch for a separate
+            # projection call would.
+            wq_copy = pltpu.make_async_copy(wq_hbm, wq_ref, wq_sem)
+            wq_copy.start()
         barrier = pltpu.get_barrier_semaphore()
         for d in (sib, p2, p3):
             pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
-        pl.semaphore_wait(barrier, 3)
+        if not k_in:
+            pl.semaphore_wait(barrier, 3)
 
         def col(ref, k, p):
             return ref.at[:, pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)]
@@ -763,6 +820,15 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
 
         def wait(ref, sem):
             pltpu.make_async_copy(ref, ref, sem).wait_recv()
+
+        def project(k):
+            """Column chunk k of the partial sum, into xp_ref (`widen_matmul`'s
+            block math: the dot rounds to bf16 before the column scale)."""
+            for b in range(w // PROJ_COLS):
+                c = pl.ds(pl.multiple_of(k * w + b * PROJ_COLS, PROJ_COLS), PROJ_COLS)
+                wb = wo_ref[:, c].astype(BF16)
+                yb = jnp.dot(x_ref[...], wb, preferred_element_type=F32)
+                xp_ref[:, c] = yb.astype(BF16) * so_ref[:, c]
 
         def put_q(v, qref, sref, p):
             q, s = quantize(v)
@@ -789,24 +855,56 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
 
             lax.fori_loop(0, m // rb, block, 0)
 
+        def project_chunk(k):
+            """qacc += bf16(r * g)[:, chunk k] @ bf16(wq[chunk k rows]), in
+            PROJ_COLS output blocks (chunks in the order they are final here,
+            as the row sums of squares are)."""
+            c = pl.ds(pl.multiple_of(k * w, w), w)
+            xg = (r_out[:, c].astype(F32) * g_ref[:, c]).astype(BF16)
+            for b in range(q_cols // PROJ_COLS):
+                cols = pl.ds(b * PROJ_COLS, PROJ_COLS)
+                wb = wq_ref[c, cols].astype(BF16)
+                qacc[:, cols] += jnp.dot(xg, wb, preferred_element_type=F32)
+
+        land_early = bool(q_cols) and q_ag
+
+        def land(k):
+            """With land_early: chunk k of this core's half is final here, so
+            its add and projection run before the next chunk's wait."""
+            for p in range(parts):
+                fin(k, p)
+            project_chunk(k)
+
         def inv_rows(rows):
             ms = jnp.sum(acc[rows, :], axis=-1, keepdims=True) / F32(h)
             return lax.rsqrt(ms + F32(eps))
 
+        xs_ref = xp_ref if k_in else x_ref  # this core's partial sum
+        if k_in:
+            # The whole projection runs under the entry barrier's round trip
+            # (the sibling's chunks first, the order they leave in).
+            for i in range(4):
+                project(tab_ref[SIBORDER + i, me])
+            for i in range(4):
+                project(tab_ref[ORDER + i, me])
+            pl.semaphore_wait(barrier, 3)
         sends = []
         for i in range(4):
             k = tab_ref[SIBORDER + i, me]
             for p in range(parts):
-                sends.append(remote(col(x_ref, k, p), part(s1_in.at[lax.rem(k, 4)], p),
+                sends.append(remote(col(xs_ref, k, p), part(s1_in.at[lax.rem(k, 4)], p),
                                     s1_send.at[i, p], s1_recv.at[lax.rem(k, 4), p], sib))
         if epi is not None:
             acc[...] = jnp.zeros(acc.shape, F32)
+        if q_cols:
+            qacc[...] = jnp.zeros(qacc.shape, F32)
         for i in range(4):
             k = tab_ref[ORDER + i, me]
             j = lax.rem(k, 4)
             for p in range(parts):
                 wait(part(s1_in.at[j], p), s1_recv.at[j, p])
-                v = (x_ref[:, pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)].astype(F32)
+                c = pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)
+                v = (xs_ref[:, c].astype(F32)
                      + s1_in[j, :, pl.ds(p * wp, wp)].astype(F32))
                 if i < 2:
                     put_q(v, s2_src_q.at[i], s2_src_s.at[i], p)
@@ -853,6 +951,9 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                 for a, dev in enumerate((p3, p2, sib)):
                     sends.append(remote(part(red, p), col(y_ref, own, p), ag_send.at[a, p],
                                         ag_recv.at[own, p], dev))
+        if land_early:
+            wq_copy.wait()
+            land(own)
         if q_ag:
             # p3's chunk (int8): into y, on to p2 (int8) and the sibling (bf16).
             slot = lax.rem(p3own, 4)
@@ -866,6 +967,8 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                 sends.append(remote(part(ags.at[slot], p), part(ags.at[slot], p),
                                     ag_send.at[6, p], agq_recv.at[slot, 1, p], p2))
                 sends.append(remote(got, got, ag_send.at[7, p], ag_recv.at[p3own, p], sib))
+            if land_early:
+                land(p3own)
             for i in range(2):  # p2's owned chunk and its p3's (int8)
                 k = tab_ref[ORDER + i, me]
                 slot = lax.rem(k, 4)
@@ -875,6 +978,8 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                     got = col(y_ref, k, p)
                     got[...] = get_q(agq.at[slot], ags.at[slot], p).astype(BF16)
                     sends.append(remote(got, got, ag_send.at[8 + i, p], ag_recv.at[k, p], sib))
+                if land_early:
+                    land(k)
         else:
             for p in range(parts):
                 got = col(y_ref, p3own, p)
@@ -887,20 +992,34 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                     got = col(y_ref, k, p)
                     wait(got, ag_recv.at[k, p])
                     sends.append(remote(got, got, ag_send.at[5 + i, p], ag_recv.at[k, p], sib))
-        if epi is not None:
+        if epi is not None and not land_early:
             # This core's half is final; its add runs while the sibling's
             # half is still in flight.
+            if q_cols:
+                wq_copy.wait()
             for i in range(4):
                 k = tab_ref[ORDER + i, me]
                 for p in range(parts):
                     fin(k, p)
+                if q_cols:
+                    project_chunk(k)
         for i in range(4):  # the sibling's half (bf16)
             k = tab_ref[SIBORDER + i, me]
             for p in range(parts):
                 wait(col(y_ref, k, p), ag_recv.at[k, p])
                 if epi is not None:
                     fin(k, p)
-        if epi == "stats":
+            if q_cols:
+                project_chunk(k)
+        if q_cols:
+            for b in range(m // rb):
+                rows = pl.ds(b * rb, rb)
+                inv = inv_rows(rows)
+                for cb in range(q_cols // PROJ_COLS):
+                    cols = pl.ds(cb * PROJ_COLS, PROJ_COLS)
+                    q_out[rows, cols] = ((qacc[rows, cols] * inv).astype(BF16)
+                                         * sq_ref[:, cols])
+        elif epi == "stats":
             for b in range(m // rb):
                 rows = pl.ds(b * rb, rb)
                 inv_out[rows, :] = inv_rows(rows)
@@ -955,6 +1074,17 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
         in_specs, out_specs, out_shapes = [vmem], vmem, out
     if epi is not None:
         scratch = [pltpu.VMEM((m, h), BF16), pltpu.VMEM((m, _LANES), F32)] + scratch
+    if k_in:
+        in_specs = in_specs[:1] + [vmem, vmem] + in_specs[1:]  # x, wo, so, ...
+        scratch = [pltpu.VMEM((m, h), BF16)] + scratch  # xp
+    if q_cols:  # x, res, g, wq (HBM), sq -> r, q; qacc, wq, its DMA after y, acc
+        in_specs = [vmem, vmem, vmem, pl.BlockSpec(memory_space=pl.ANY), vmem]
+        out_shapes = (out, jax.ShapeDtypeStruct((m, q_cols), BF16))
+        scratch = scratch[:2] + [
+            pltpu.VMEM((m, q_cols), F32),
+            pltpu.VMEM((h, q_cols), jnp.float8_e4m3fn),
+            pltpu.SemaphoreType.DMA(()),
+        ] + scratch[2:]
     return pl.pallas_call(
         kernel,
         out_shape=out_shapes,
@@ -966,13 +1096,14 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
-            vmem_limit_bytes=q_vmem_bytes(m, h, q_ag, epi) + (4 << 20),
+            vmem_limit_bytes=q_vmem_bytes(m, h, q_ag, epi, k_in, q_cols) + (4 << 20),
         ),
         cost_estimate=(
-            flat.cost_estimate(m * h * jnp.dtype(BF16).itemsize) if estimate else None
+            _q_estimate(m, h, k_in, q_cols) if estimate else None
         ),
-        name=(f"tp_all_reduce_rh_{'i8' if q_ag else 'i8rs'}{'_' + epi if epi else ''}"
-              f"-m_{m}-h_{h}-p_{parts}"),
+        name=(f"tp_all_reduce_rh_{'i8' if q_ag else 'i8rs'}"
+              f"{'_proj' if k_in or q_cols else ''}"
+              f"{'_' + epi if epi else ''}-m_{m}-h_{h}-p_{parts}"),
     )
 
 
@@ -1019,6 +1150,72 @@ def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Ar
     return _call(rows, hidden, mode, parts, True, float(eps), estimate)(
         rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16),
         w.reshape(1, hidden).astype(F32))
+
+
+def proj_supported(rows: int, hidden: int, k_in: int, mode: str,
+                   q_group_min_rows: int | None = None) -> bool:
+    """Whether `all_reduce_proj_add_norm` takes [rows, k_in] rows into
+    [rows, hidden]: an int8 mode on rows it takes, whole projection blocks per
+    column chunk."""
+    return (mode in Q_MODES and supported(rows, hidden)
+            and q_supported(rows, q_group_min_rows)
+            and (hidden // _N) % PROJ_COLS == 0 and k_in % _LANES == 0)
+
+
+def all_reduce_proj_add_norm(a: jax.Array, wo: jax.Array, so: jax.Array, res: jax.Array,
+                             w: jax.Array, rank: jax.Array, tab: np.ndarray, eps: float,
+                             mode: str = "i8", parts: int = 1,
+                             q_group_min_rows: int | None = None,
+                             estimate: bool = False) -> tuple[jax.Array, jax.Array]:
+    """`all_reduce_add_norm` of x = bf16(a @ bf16(wo)) * so (a [rows, k_in]
+    bf16, wo e4m3 [k_in, hidden], so [hidden] power-of-two column scales:
+    `widen_matmul`'s product, bit for bit), with the projection in the same
+    Pallas call, under the entry barrier's round trip.
+    Needs proj_supported."""
+    rows, k_in = a.shape
+    hidden = wo.shape[1]
+    if not proj_supported(rows, hidden, k_in, mode, q_group_min_rows):
+        raise ValueError(f"tp_all_reduce_rh proj_add_norm: mode {mode!r}, "
+                         f"rows {rows}, k_in {k_in}, hidden {hidden}")
+    call = _call_q(rows, hidden, parts, mode == "i8", "norm", float(eps), estimate,
+                   k_in)
+    return call(
+        rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), a.astype(BF16), wo,
+        so.reshape(1, hidden).astype(BF16), res.astype(BF16),
+        w.reshape(1, hidden).astype(F32))
+
+
+def stats_proj_supported(rows: int, hidden: int, n_out: int, mode: str,
+                         q_group_min_rows: int | None = None) -> bool:
+    """Whether `all_reduce_add_norm_proj` takes [rows, hidden] into an
+    n_out-column projection: the stats epilogue's rows, whole output blocks."""
+    return (mode in Q_MODES and supported(rows, hidden)
+            and q_supported(rows, q_group_min_rows) and n_out % PROJ_COLS == 0)
+
+
+def all_reduce_add_norm_proj(x: jax.Array, res: jax.Array, g: jax.Array,
+                             wq: jax.Array, sq: jax.Array, rank: jax.Array,
+                             tab: np.ndarray, eps: float,
+                             mode: str = "i8", parts: int = 1,
+                             q_group_min_rows: int | None = None,
+                             estimate: bool = False) -> tuple[jax.Array, jax.Array]:
+    """(q, r): r = bf16(res + all_reduce(x)) and the projection of its
+    RMS-normalized rows (norm weight g [hidden], f32): q =
+    bf16((bf16(f32(r) * g) @ bf16(wq)) * inv_rms) * sq for an e4m3 wq [hidden,
+    n] with bf16 column scales sq [n], in one Pallas call (`_call_q`'s q_cols:
+    rounds bf16(r * g) before the inverse RMS where a separate norm rounds
+    after it). Needs stats_proj_supported."""
+    rows, hidden = x.shape
+    n_out = wq.shape[1]
+    if not stats_proj_supported(rows, hidden, n_out, mode, q_group_min_rows):
+        raise ValueError(f"tp_all_reduce_rh add_norm_proj: mode {mode!r}, "
+                         f"rows {rows}, hidden {hidden}, n {n_out}")
+    call = _call_q(rows, hidden, parts, mode == "i8", "stats", float(eps), estimate,
+                   q_cols=n_out)
+    r, q = call(rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x,
+                res.astype(BF16), g.reshape(1, hidden).astype(F32), wq,
+                sq.reshape(1, n_out).astype(BF16))
+    return q, r
 
 
 def all_reduce_add_stats(x: jax.Array, res: jax.Array, rank: jax.Array, tab: np.ndarray,

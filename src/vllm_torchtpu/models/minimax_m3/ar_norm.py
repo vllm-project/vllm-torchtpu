@@ -24,9 +24,22 @@ layer two torch ops over the armed all-reduce's mesh:
       that normalizes in its own kernel (`quant.add_norm_deferred`);
   norm(x, residual, weight, rank) -> (normed, r): `ir_ops.fused_add_rms_norm`
       with the GemmaRMSNorm's f32 weight (attention exit, other layer inputs,
-      the final norm).
+      the final norm);
+  norm_o(a, w, s, residual, weight, rank) -> (normed, r): norm of the
+      attention heads' o_proj (e4m3 w, column scales s) on the steps whose
+      o_proj takes the widening op (TPU_MINIMAX_M3_AR_NORM_O_PROJ): the
+      projection runs in the epilogue kernel's prologue on the rows armed
+      for it (`proj_kernel_args`), else as that op's own math
+      (`quant.widen_planned_matmul`) before norm's reduction;
+  stats_qkv(x, residual, weight, w, s, rank) -> (qkv, r): stats followed by
+      qkv_proj of the normalized rows (e4m3 w, column scales s) on the steps
+      whose qkv_proj takes `NormedRows` (TPU_MINIMAX_M3_AR_NORM_QKV): the
+      projection runs in the stats epilogue per column chunk of r on the
+      rows armed for it (`stats_qkv_kernel_args`), else stats then
+      qkv_proj's own math (`quant.widen_norm_planned_matmul`).
 
-x is a TP partial sum. Each op decides on its static row count: the kernel
+x is a TP partial sum. Each op decides on its static row count (the model
+branches only where the base graph does): the kernel
 epilogue where the armed op reduces those rows with the RH kernel and they
 are within the armed rows (`kernel_args`), else the armed op's own reduction and the
 same math in XLA, so every bucket traces the same graph. Armed layers stop
@@ -53,7 +66,8 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh as rh
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.minimax_m3 import mega_moe
+from vllm_torchtpu.models.minimax_m3 import mega_moe, quant, sp_o_proj
+from vllm_torchtpu.models.minimax_m3.kernels import e4m3_dot
 from vllm_torchtpu.models.minimax_m3.residual_ar import (
     _ffn_reduces_itself,
     _ffn_reduction_owner,
@@ -65,6 +79,13 @@ SELFTEST_TIMEOUT_S = 300
 # normed: one bf16 rounding of the same f32 value, whose inverse RMS may
 # differ in its last bits (another f32 summation order).
 _SELFTEST_REL_TOL = 2**-7
+# The o_proj prologue's call stays within the VMEM limit the widening kernel
+# it replaces keeps to (a limit above it costs time per call,
+# kernels/tight_vmem.py).
+_PROJ_VMEM_LIMIT = e4m3_dot.MAX_VMEM_LIMIT
+# stats_qkv's projection: bf16(r * w) rounds before the inverse RMS where
+# qkv_proj's kernel rounds after it.
+_SELFTEST_QKV_REL_TOL = 2**-6
 
 A = jax.Array
 BF16, F32 = jnp.bfloat16, jnp.float32
@@ -96,7 +117,55 @@ def kernel_args(
     return args
 
 
-def _op_bodies(armed, hidden: int, eps: float, lo: int, hi: int):
+def proj_kernel_args(
+    armed, rows: int, hidden: int, k_in: int, lo: int, hi: int
+) -> dict | None:
+    """`kernel_args` of the norm epilogue with the o_proj prologue: rows the
+    int8-mode kernel takes (`rh.proj_supported`), within the VMEM cap with
+    the heads and the e4m3 weight."""
+    args = kernel_args(armed, rows, hidden, lo, hi, "norm")
+    if args is None or not rh.proj_supported(
+        rows, hidden, k_in, args["mode"], args["q_group_min_rows"]
+    ):
+        return None
+    vmem = rh.q_vmem_bytes(rows, hidden, args["mode"] == "i8", "norm", k_in)
+    if vmem + (4 << 20) > _PROJ_VMEM_LIMIT:
+        return None
+    return args
+
+
+def stats_qkv_kernel_args(
+    armed, rows: int, hidden: int, n: int, lo: int, hi: int
+) -> dict | None:
+    """`kernel_args` of the stats epilogue with the n-column projection:
+    rows `rh.stats_proj_supported` takes, within the VMEM cap with the
+    weight and the accumulator."""
+    args = kernel_args(armed, rows, hidden, lo, hi, "stats")
+    if args is None or not rh.stats_proj_supported(
+        rows, hidden, n, args["mode"], args["q_group_min_rows"]
+    ):
+        return None
+    vmem = rh.q_vmem_bytes(rows, hidden, args["mode"] == "i8", "stats", q_cols=n)
+    if vmem + (4 << 20) > pallas_all_reduce.RH_EXT_VMEM_BYTES:
+        return None
+    return args
+
+
+def _op_bodies(
+    armed,
+    hidden: int,
+    eps: float,
+    lo: int,
+    hi: int,
+    o_plan=None,
+    qkv_plan=None,
+    proj_rows=(1, 0),
+    qkv_rows=(1, 0),
+):
+    """The ops' per-device bodies. o_plan / qkv_plan: o_proj's and qkv_proj's
+    widening plans (norm_o's and stats_qkv's math outside their kernel rows);
+    proj_rows / qkv_rows: the contiguous rows on which norm_o / stats_qkv run
+    the fused kernel."""
     reduce = pallas_all_reduce.reduce_body(armed)
     estimate = envs.TPU_MINIMAX_M3_AR_NORM_COST_ESTIMATE
 
@@ -126,14 +195,47 @@ def _op_bodies(armed, hidden: int, eps: float, lo: int, hi: int):
         normed = r.astype(F32) * inv_rms(r)[:, None] * weight.astype(F32)
         return normed.astype(BF16), r
 
-    return body_stats, body_norm
+    def body_norm_o(a, w, s, residual, weight, rank):
+        rows, k_in = a.shape
+        args = None
+        # Where o_proj's own op runs its widening kernel (same bits).
+        if proj_rows[0] <= rows <= proj_rows[1] and quant.widen_matmul_kernel(
+            o_plan, rows, k_in, hidden
+        ):
+            args = proj_kernel_args(armed, rows, hidden, k_in, lo, hi)
+        if args is not None:
+            return rh.all_reduce_proj_add_norm(
+                a, w, s, residual, weight, rank, eps=eps, estimate=estimate, **args
+            )
+        return body_norm(
+            quant.widen_planned_matmul(a, w, s, o_plan), residual, weight, rank
+        )
+
+    def body_stats_qkv(x, residual, weight, w, s, rank):
+        rows = x.shape[0]
+        args = None
+        if qkv_rows[0] <= rows <= qkv_rows[1] and quant.widen_norm_matmul_kernel(
+            qkv_plan, rows, *w.shape
+        ):
+            args = stats_qkv_kernel_args(armed, rows, hidden, w.shape[1], lo, hi)
+        if args is not None:
+            return rh.all_reduce_add_norm_proj(
+                x, residual, weight, w, s, rank, eps=eps, estimate=estimate, **args
+            )
+        r, inv = body_stats(x, residual, rank)
+        return quant.widen_norm_planned_matmul(r, inv, weight, w, s, qkv_plan), r
+
+    return body_stats, body_norm, body_norm_o, body_stats_qkv
 
 
-def _make_ops(armed, hidden: int, eps: float, lo: int, hi: int):
-    """(stats, norm) as torch ops over the armed all-reduce's mesh."""
+def _make_ops(armed, hidden: int, eps: float, lo: int, hi: int, **plans):
+    """(stats, norm, norm_o, stats_qkv) as torch ops over the armed
+    all-reduce's mesh; plans: `_op_bodies`' keyword arguments."""
     mesh = armed.mesh
     axis = mesh.axis_names[0]
-    body_stats, body_norm = _op_bodies(armed, hidden, eps, lo, hi)
+    body_stats, body_norm, body_norm_o, body_stats_qkv = _op_bodies(
+        armed, hidden, eps, lo, hi, **plans
+    )
 
     def sharded(body, in_specs, out_specs):
         f = jax.shard_map(
@@ -152,9 +254,13 @@ def _make_ops(armed, hidden: int, eps: float, lo: int, hi: int):
 
     stats_specs = (P(axis), P(axis), P(axis))
     norm_specs = (P(axis), P(axis), P(), P(axis))
+    norm_o_specs = (P(axis), P(axis), P(axis), P(axis), P(), P(axis))
     out_specs = (P(axis), P(axis))
     f_stats = sharded(body_stats, stats_specs, out_specs)
     f_norm = sharded(body_norm, norm_specs, out_specs)
+    f_norm_o = sharded(body_norm_o, norm_o_specs, out_specs)
+    stats_qkv_specs = (P(axis), P(axis), P(), P(axis), P(axis), P(axis))
+    f_stats_qkv = sharded(body_stats_qkv, stats_qkv_specs, out_specs)
 
     # torch_tpu reads a jax_op's operand types from its annotations.
     def fn_stats(x: A, residual: A, rank: A) -> tuple[A, A]:
@@ -163,16 +269,30 @@ def _make_ops(armed, hidden: int, eps: float, lo: int, hi: int):
     def fn_norm(x: A, residual: A, weight: A, rank: A) -> tuple[A, A]:
         return f_norm(x, residual, weight, rank)
 
+    def fn_norm_o(a: A, w: A, s: A, residual: A, weight: A, rank: A) -> tuple[A, A]:
+        return f_norm_o(a, w, s, residual, weight, rank)
+
+    def fn_stats_qkv(x: A, residual: A, weight: A, w: A, s: A, rank: A) -> tuple[A, A]:
+        return f_stats_qkv(x, residual, weight, w, s, rank)
+
     def fake_stats(x, residual, rank):
         return torch.empty_like(x), x.new_empty((x.shape[0],), dtype=torch.float32)
 
     def fake_norm(x, residual, weight, rank):
         return torch.empty_like(x), torch.empty_like(x)
 
+    def fake_norm_o(a, w, s, residual, weight, rank):
+        return torch.empty_like(residual), torch.empty_like(residual)
+
+    def fake_stats_qkv(x, residual, weight, w, s, rank):
+        return x.new_empty((x.shape[0], w.shape[1])), torch.empty_like(residual)
+
     ops = []
     for name, fn, fake, specs in (
         ("stats", fn_stats, fake_stats, stats_specs),
         ("norm", fn_norm, fake_norm, norm_specs),
+        ("norm_o", fn_norm_o, fake_norm_o, norm_o_specs),
+        ("stats_qkv", fn_stats_qkv, fake_stats_qkv, stats_qkv_specs),
     ):
         # pyrefly: ignore[no-matching-overload]
         op = pallas.jax_op(
@@ -199,11 +319,39 @@ def _check(name, rows, got, want, exact):
     return passed, f"{name}@{rows}: {'ok' if passed else 'FAIL'} max_abs={max_abs:.3g}"
 
 
-def _selftest(ops, rank, hidden: int, eps: float, rows_list) -> bool:
-    """Whether the ops give this rank the armed all-reduce plus the torch
-    math (r bitwise, inv_rms and normed within rounding). Collective over the
-    TP group; a wrong rank or mesh hangs, so a timeout dumps and exits."""
-    op_stats, op_norm = ops
+def _check_scaled(name, rows, got, want):
+    """got within _SELFTEST_QKV_REL_TOL of want's largest magnitude (a
+    projection whose input rounds at another step)."""
+    got, want = got.float().cpu(), want.float().cpu()
+    scale = float(want.abs().max()) or 1.0
+    max_abs = float((got - want).abs().max()) if want.numel() else 0.0
+    passed = (
+        bool(torch.isfinite(got).all()) and max_abs <= _SELFTEST_QKV_REL_TOL * scale
+    )
+    return passed, (
+        f"{name}@{rows}: {'ok' if passed else 'FAIL'} max_abs={max_abs:.3g} "
+        f"scale={scale:.3g}"
+    )
+
+
+def _selftest(
+    ops,
+    rank,
+    hidden: int,
+    eps: float,
+    rows_list,
+    o_proj=None,
+    proj_rows=(),
+    qkv_proj=None,
+    qkv_rows=(),
+) -> dict[str, bool]:
+    """Per op group, whether the ops give this rank: (stats, norm) the armed
+    all-reduce plus the torch math (r bitwise, inv_rms and normed within
+    rounding); norm_o at proj_rows the bits of o_proj's own call followed by
+    norm; stats_qkv at qkv_rows stats' r and qkv_proj's own call on its
+    `NormedRows` within rounding. Collective over the TP group; a wrong rank
+    or mesh hangs, so a timeout dumps and exits."""
+    op_stats, op_norm, op_norm_o, op_stats_qkv = ops
     device = rank.device
     mine = torch.Generator().manual_seed(1 + get_tp_group().rank_in_group)
     shared = torch.Generator().manual_seed(0)
@@ -212,7 +360,7 @@ def _selftest(ops, rank, hidden: int, eps: float, rows_list) -> bool:
         return torch.randn(*shape, generator=gen).to(torch.bfloat16).to(device)
 
     weight = (1.0 + 0.1 * torch.randn(hidden, generator=shared)).float().to(device)
-    results = []
+    results = []  # (group, (passed, line))
     faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
     try:
         for rows in rows_list:
@@ -224,16 +372,45 @@ def _selftest(ops, rank, hidden: int, eps: float, rows_list) -> bool:
             want_inv = torch.rsqrt(rf.pow(2).mean(-1) + eps)
             want_n = (rf * want_inv[:, None] * weight).to(torch.bfloat16)
             got_r, got_inv = op_stats(x, res, rank)
-            results.append(_check("stats.r", rows, got_r, want_r, True))
-            results.append(_check("stats.inv", rows, got_inv, want_inv, False))
+            results.append(("base", _check("stats.r", rows, got_r, want_r, True)))
+            results.append(
+                ("base", _check("stats.inv", rows, got_inv, want_inv, False))
+            )
             got_n, got_r = op_norm(x, res, weight, rank)
-            results.append(_check("norm.r", rows, got_r, want_r, True))
-            results.append(_check("norm.out", rows, got_n, want_n, False))
+            results.append(("base", _check("norm.r", rows, got_r, want_r, True)))
+            results.append(("base", _check("norm.out", rows, got_n, want_n, False)))
+        for rows in proj_rows:
+            w8 = sp_o_proj.local_weight(o_proj)
+            a, res = rnd(mine, rows, w8.shape[0]), rnd(shared, rows, hidden)
+            want_n, want_r = op_norm(
+                o_proj.quant_method.apply(o_proj, a), res, weight, rank
+            )
+            got_n, got_r = op_norm_o(a, w8, o_proj.weight_scale, res, weight, rank)
+            results.append(("norm_o", _check("norm_o.r", rows, got_r, want_r, True)))
+            results.append(("norm_o", _check("norm_o.out", rows, got_n, want_n, True)))
+        for rows in qkv_rows:
+            w8 = sp_o_proj.local_weight(qkv_proj)
+            x, res = rnd(mine, rows, hidden), rnd(shared, rows, hidden)
+            want_r, want_inv = op_stats(x, res, rank)
+            want_q = qkv_proj.quant_method.apply_normed_rows(
+                qkv_proj, quant.NormedRows(want_r, want_inv, weight)
+            )
+            got_q, got_r = op_stats_qkv(x, res, weight, w8, qkv_proj.weight_scale, rank)
+            results.append(
+                ("stats_qkv", _check("stats_qkv.r", rows, got_r, want_r, True))
+            )
+            results.append(
+                ("stats_qkv", _check_scaled("stats_qkv.out", rows, got_q, want_q))
+            )
     finally:
         faulthandler.cancel_dump_traceback_later()
-    ok = all(p for p, _ in results)
-    (logger.info if ok else logger.warning)(
-        "MiniMax-M3 all-reduce + norm self-test: %s", "; ".join(r for _, r in results)
+    ok = {
+        group: all(p for g, (p, _) in results if g == group)
+        for group in ("base", "norm_o", "stats_qkv")
+    }
+    (logger.info if all(ok.values()) else logger.warning)(
+        "MiniMax-M3 all-reduce + norm self-test: %s",
+        "; ".join(line for _, (_, line) in results),
     )
     return ok
 
@@ -299,7 +476,6 @@ def arm(model: torch.nn.Module, lo: int, hi: int) -> int:
         logger.warning("MiniMax-M3 all-reduce + norm not armed: %s", seen)
         return 0
     (eps,) = eps
-    ops = _make_ops(armed, hidden, float(eps), lo, hi)
     # The kernel's rows at both ends, the first of each epilogue kind (the
     # stats op's, and the norm op's in mode bf16), one row count below them.
     stats_rows = [
@@ -310,27 +486,125 @@ def arm(model: torch.nn.Module, lo: int, hi: int) -> int:
         {rows_list[0], rows_list[-1], max(8, lo - 32)}
         | set(stats_rows[:1] + bf16_rows[:1])
     )
-    ok = _selftest(ops, armed.rank, hidden, float(eps), test_rows)
+    o_proj = layers[0].self_attn.o_proj
+    o_plan = quant.widen_plan(o_proj)
+    w8 = sp_o_proj.local_weight(o_proj)
+    # A folded DCP step (TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS) has no
+    # per-rank heads to hand the all-reduce. The other conditions are what
+    # `apply` checks before the widening op besides the rows, which the model
+    # compares with `quant.widen_norm_applies`.
+    o_proj_on = bool(
+        envs.TPU_MINIMAX_M3_AR_NORM_O_PROJ
+        and not envs.TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS
+        and o_plan
+        and o_proj.weight.dtype == torch.float8_e4m3fn
+        and getattr(o_proj, "bias", None) is None
+        # The ops carry layer 0's plans: every layer must share them.
+        and all(
+            quant.widen_plan(m.self_attn.o_proj) == o_plan
+            and m.self_attn.o_proj.weight.dtype == o_proj.weight.dtype
+            for m in layers
+        )
+    )
+    k_in = w8.shape[0]
+    proj_rows = [
+        r for r in rows_list if o_proj_on and quant.widen_kernel_applies(o_proj, r)
+    ]
+    # The rows whose call fits the prologue (contiguous: its VMEM grows with
+    # the rows); norm_o runs o_proj's own math on the other buckets.
+    proj_kernel = [
+        r for r in proj_rows if proj_kernel_args(armed, r, hidden, k_in, lo, hi)
+    ]
+    # Each kind of call norm_o makes: the kernel's rows at both ends, and one
+    # row count it leaves to the widening op's own math.
+    proj_test = sorted(
+        set(proj_kernel[:1] + proj_kernel[-1:])
+        | set([r for r in proj_rows if r not in proj_kernel][:1])
+    )
+    qkv_proj = layers[0].self_attn.qkv_proj
+    qkv_plan = quant.widen_plan(qkv_proj)
+    qkv_lo, qkv_hi = (
+        (
+            envs.TPU_MINIMAX_M3_AR_NORM_QKV_MIN_ROWS,
+            envs.TPU_MINIMAX_M3_AR_NORM_QKV_MAX_ROWS,
+        )
+        if envs.TPU_MINIMAX_M3_AR_NORM_QKV
+        and qkv_plan
+        and all(quant.widen_plan(m.self_attn.qkv_proj) == qkv_plan for m in layers)
+        else (1, 0)
+    )
+    qkv_n = sp_o_proj.local_weight(qkv_proj).shape[1]
+    qkv_rows = [
+        r
+        for r in stats_rows
+        if qkv_lo <= r <= qkv_hi and quant.widen_norm_kernel_applies(qkv_proj, r)
+    ]
+    qkv_kernel = [
+        r for r in qkv_rows if stats_qkv_kernel_args(armed, r, hidden, qkv_n, lo, hi)
+    ]
+    qkv_test = sorted(
+        set(qkv_kernel[:1] + qkv_kernel[-1:])
+        | set([r for r in qkv_rows if r not in qkv_kernel][:1])
+    )
+    ops = _make_ops(
+        armed,
+        hidden,
+        float(eps),
+        lo,
+        hi,
+        o_plan=o_plan,
+        qkv_plan=qkv_plan,
+        proj_rows=(proj_kernel[0], proj_kernel[-1]) if proj_kernel else (1, 0),
+        qkv_rows=(qkv_kernel[0], qkv_kernel[-1]) if qkv_kernel else (1, 0),
+    )
+    ok = _selftest(
+        ops,
+        armed.rank,
+        hidden,
+        float(eps),
+        test_rows,
+        o_proj,
+        proj_test,
+        qkv_proj,
+        qkv_test,
+    )
     torch.distributed.all_gather_object(seen, ok, group=tp.cpu_group)
-    if not all(seen):
+    passed = {group: all(s[group] for s in seen) for group in ok}
+    if not passed["base"]:
         logger.warning("MiniMax-M3 all-reduce + norm: self-test failed %s", seen)
         return 0
+    # An op whose own checks failed is left out; the rest stays armed. An op
+    # with no kernel rows would only regroup the base math: left out too.
+    o_proj_on = bool(proj_kernel)
+    if not passed["norm_o"]:
+        logger.warning("MiniMax-M3 all-reduce + norm: o_proj stays out (%s)", seen)
+        proj_kernel, o_proj_on = [], False
+    qkv_on = bool(qkv_kernel)
+    if not passed["stats_qkv"]:
+        logger.warning("MiniMax-M3 all-reduce + norm: qkv_proj stays out (%s)", seen)
+        qkv_kernel, qkv_on = [], False
     for layer in layers:
-        layer._ar_norm_ops = ops
+        layer._ar_norm_ops = ops[:2]
+        layer._ar_norm_proj_op = ops[2] if o_proj_on else None
+        layer._ar_norm_qkv_op = ops[3] if qkv_on else None
         layer.register_buffer("_mesh_rank", armed.rank, persistent=False)
         layer.self_attn.o_proj.reduce_results = False
         owner, attr, value = _ffn_reduction_owner(layer)
         setattr(owner, attr, value)
-    models[0]._ar_norm_ops = ops
+    models[0]._ar_norm_ops = ops[:2]
     models[0].register_buffer("_mesh_rank", armed.rank, persistent=False)
     models[0].ar_norm_armed = True
     logger.info(
         "MiniMax-M3: %d decoder layers run the residual add + RMSNorm in the RH"
         " all-reduce kernel at %s rows (TPU_MINIMAX_M3_AR_NORM_MIN_ROWS..MAX_ROWS"
-        " = %d..%d); self-test passed",
+        " = %d..%d), o_proj in its attention-exit call at %s rows"
+        " (TPU_MINIMAX_M3_AR_NORM_O_PROJ), qkv_proj in its stats call at %s rows"
+        " (TPU_MINIMAX_M3_AR_NORM_QKV); self-test passed",
         len(layers),
         ",".join(str(r) for r in rows_list),
         lo,
         hi,
+        ",".join(str(r) for r in proj_kernel) or "no",
+        ",".join(str(r) for r in qkv_kernel) or "no",
     )
     return len(layers)

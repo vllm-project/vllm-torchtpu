@@ -135,7 +135,7 @@ def test_widen_planned_dispatch(monkeypatch, plan, rows, want):
         lambda x, w, s: took.append("kernel") or jnp.zeros((rows, w.shape[1]), x.dtype),
     )
     x, w, s, _ = _case(rows, 256, 384, 0)
-    quant._widen_planned_matmul(x, w, s, plan)
+    quant.widen_planned_matmul(x, w, s, plan)
     assert took == ([want] if want == "kernel" else [])
 
 

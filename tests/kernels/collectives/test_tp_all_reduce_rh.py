@@ -477,6 +477,129 @@ def test_rh_int8_add_epilogues(interpret, mode, rows, nparts):
         np.testing.assert_array_equal(per_core[i], per_core[0])
 
 
+def _proj_operands(rows, k_in, seed):
+    rng = np.random.default_rng(seed)
+    a = jnp.asarray(rng.standard_normal((N * rows, k_in)), jnp.bfloat16)
+    wo = jnp.asarray(rng.standard_normal((N * k_in, H)) * 4, jnp.float8_e4m3fn)
+    so = jnp.asarray(2.0 ** rng.integers(-8, -4, (N * H,)), jnp.bfloat16)
+    return a, wo, so
+
+
+def _widen_ref(a, wo, so):
+    """models/minimax_m3/kernels/e4m3_dot.py `widen_matmul`'s math, block by block."""
+    cols = rh.PROJ_COLS
+    out = [(jnp.dot(a, wo[:, c:c + cols].astype(jnp.bfloat16),
+                    preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+            * so[c:c + cols].reshape(1, cols)) for c in range(0, wo.shape[1], cols)]
+    return jnp.concatenate(out, axis=1)
+
+
+@pytest.mark.parametrize("mode", rh.Q_MODES)
+@pytest.mark.parametrize("rows,nparts,k_in",
+                         [(128, 2, 1024), (192, 1, 256), (160, 2, 1024)])
+def test_rh_int8_proj_add_norm_is_unfused_bits(interpret, mode, rows, nparts, k_in):
+    """The projection prologue gives the bits of the projection followed by
+    the unfused int8 all-reduce + add + norm, on every core (o_proj per rank:
+    a different weight and scale on each core)."""
+    eps = 1e-6
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    a, wo, so = _proj_operands(rows, k_in, rows + k_in)
+    rng = np.random.default_rng(rows + 1)
+    res = jnp.asarray(4 * rng.standard_normal((rows, H)), jnp.bfloat16)
+    w = jnp.asarray(1 + 0.1 * rng.standard_normal((H,)), jnp.float32)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    qmin = rh.QSCALE_GROUP_ROWS * 4
+    assert rh.proj_supported(rows, H, k_in, mode, qmin)
+
+    def fn(a_, wo_, so_, r, res_, w_):
+        got = rh.all_reduce_proj_add_norm(a_, wo_, so_, res_, w_, r, tab, eps, mode,
+                                          nparts, qmin)
+        want = rh.all_reduce_add_norm(_widen_ref(a_, wo_, so_), res_, w_, r, tab, eps,
+                                      mode, nparts, qmin)
+        return (*got, *want)
+
+    f = jax.jit(jax.shard_map(fn, mesh=mesh,
+                              in_specs=(P("x"), P("x"), P("x"), P("x"), P(), P()),
+                              out_specs=(P("x"),) * 4, check_vma=False))
+    n_got, r_got, n_want, r_want = (np.asarray(v.astype(jnp.float32))
+                                    for v in f(a, wo, so, _ranks(), res, w))
+    np.testing.assert_array_equal(r_got, r_want)
+    np.testing.assert_array_equal(n_got, n_want)
+    assert np.isfinite(n_got).all() and np.abs(r_got - np.asarray(
+        jnp.tile(res, (N, 1)).astype(jnp.float32))).max() > 0
+    for i in range(1, N):
+        np.testing.assert_array_equal(r_got.reshape(N, rows, H)[i],
+                                      r_got.reshape(N, rows, H)[0])
+
+
+def test_rh_int8_proj_scale_mutation_is_caught(interpret):
+    """The bitwise check sees a prologue fed the wrong column scales (every
+    block taking the first block's)."""
+    rows, k_in = 64, 256
+    tab = rh.layout_table(_devices(ORDERS[0]))
+    a, wo, so = _proj_operands(rows, k_in, 5)
+    res = jnp.zeros((rows, H), jnp.bfloat16)
+    w = jnp.ones((H,), jnp.float32)
+    f = _shard(lambda a_, wo_, so_, r: rh.all_reduce_proj_add_norm(
+        a_, wo_, so_, res, w, r, tab, 1e-6, "i8", 2)[1], 4)
+    good = np.asarray(f(a, wo, so, _ranks()).astype(jnp.float32))
+    first = so.reshape(N, H)[:, :rh.PROJ_COLS]
+    bad_so = jnp.tile(first, (1, H // rh.PROJ_COLS)).reshape(-1)
+    bad = np.asarray(f(a, wo, bad_so, _ranks()).astype(jnp.float32))
+    assert not np.array_equal(good, bad)
+
+
+@pytest.mark.parametrize("mode", rh.Q_MODES)
+@pytest.mark.parametrize("rows,nparts,n_out",
+                         [(128, 2, 1536), (160, 2, 256), (192, 1, 512)])
+def test_rh_int8_add_norm_proj(interpret, mode, rows, nparts, n_out):
+    """The stats epilogue's projection: r bitwise as all_reduce_add_stats; q
+    within f32 summation order of its own formula (bf16(r * g) projected,
+    times the inverse RMS), and as close to the exact (f32) projection of
+    the normalized rows as the separate normalize-then-project
+    (`widen_norm_matmul`'s math) is. (The cores' inverse RMS differ in their
+    last bits, as all_reduce_add_stats' do: each sums its own half first.)"""
+    eps = 1e-6
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    parts = _random_parts(rows, H, seed=rows + 11)
+    rng = np.random.default_rng(rows + 2)
+    res = jnp.asarray(4 * rng.standard_normal((rows, H)), jnp.bfloat16)
+    g = jnp.asarray(1 + 0.1 * rng.standard_normal((H,)), jnp.float32)
+    wq = jnp.asarray(rng.standard_normal((H, n_out)) * 4, jnp.float8_e4m3fn)
+    sq = jnp.asarray(2.0 ** rng.integers(-9, -6, (n_out,)), jnp.bfloat16)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    qmin = rh.QSCALE_GROUP_ROWS * 4
+    assert rh.stats_proj_supported(rows, H, n_out, mode, qmin)
+
+    def fn(x, r, res_, g_, wq_, sq_):
+        q, rr = rh.all_reduce_add_norm_proj(x, res_, g_, wq_, sq_, r, tab, eps, mode,
+                                            nparts, qmin)
+        rs, inv = rh.all_reduce_add_stats(x, res_, r, tab, eps, mode, nparts, qmin)
+        w16 = wq_.astype(jnp.bfloat16)
+        xg = (rs.astype(jnp.float32) * g_).astype(jnp.bfloat16)
+        own = (jnp.dot(xg, w16, preferred_element_type=jnp.float32)
+               * inv[:, None]).astype(jnp.bfloat16) * sq_
+        xn = (rs.astype(jnp.float32) * inv[:, None] * g_).astype(jnp.bfloat16)
+        sep = jnp.dot(xn, w16, preferred_element_type=jnp.float32).astype(
+            jnp.bfloat16) * sq_
+        xf = rs.astype(jnp.float32) * inv[:, None] * g_
+        exact = jnp.dot(xf, wq_.astype(jnp.float32), precision="highest") * sq_.astype(
+            jnp.float32)
+        return q, rr, rs, own, sep, exact
+
+    specs = (P("x"), P("x"), P(), P(), P(), P())
+    f = jax.jit(jax.shard_map(fn, mesh=mesh, in_specs=specs, out_specs=(P("x"),) * 6,
+                              check_vma=False))
+    x = jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16)
+    q, rr, rs, own, sep, exact = (np.asarray(a.astype(jnp.float32))
+                                  for a in f(x, _ranks(), res, g, wq, sq))
+    np.testing.assert_array_equal(rr, rs)
+    np.testing.assert_allclose(q, own, rtol=2.0**-6, atol=np.abs(own).max() * 2.0**-12)
+    err_q = np.linalg.norm(q - exact) / np.linalg.norm(exact)
+    err_sep = np.linalg.norm(sep - exact) / np.linalg.norm(exact)
+    assert err_q <= 1.25 * err_sep, (err_q, err_sep)
+
+
 def test_rh_int8_add_stats_refuses_other_rows():
     tab = rh.layout_table(_devices(ORDERS[0]))
     x = jnp.zeros((96, H), jnp.bfloat16)
@@ -485,7 +608,8 @@ def test_rh_int8_add_stats_refuses_other_rows():
 
 
 @pytest.mark.parametrize("kind,rows", [("flat", 96), ("f32", 16), ("bf16", 16), ("i8", 64),
-                                       ("i8rs", 64), ("i8_norm", 64), ("i8_stats", 64)])
+                                       ("i8rs", 64), ("i8_norm", 64), ("i8_stats", 64),
+                                       ("i8_proj", 64), ("i8_stats_proj", 64)])
 def test_no_races(monkeypatch, kind, rows):
     """Interpret-mode race detection over the 8 cores' DMAs and buffers."""
     if len(jax.devices()) < N:
@@ -505,6 +629,24 @@ def test_no_races(monkeypatch, kind, rows):
         parts = _random_parts(rows, H, seed=2)
         if kind == "flat":
             out = _run_flat(parts, 0)
+        elif kind == "i8_stats_proj":
+            tab = rh.layout_table(_devices(ORDERS[1]))
+            res = jnp.ones((rows, H), jnp.bfloat16)
+            g = jnp.ones((H,), jnp.float32)
+            wq = jnp.ones((H, 256), jnp.float8_e4m3fn)
+            sq = jnp.ones((256,), jnp.bfloat16)
+            fn = _shard(lambda x, r: rh.all_reduce_add_norm_proj(
+                x, res, g, wq, sq, r, tab, 1e-6, "i8", 2)[0], 2)
+            out = np.asarray(fn(jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16),
+                                _ranks()).astype(jnp.float32))
+        elif kind == "i8_proj":
+            tab = rh.layout_table(_devices(ORDERS[1]))
+            a, wo, so = _proj_operands(rows, 256, 3)
+            res = jnp.ones((rows, H), jnp.bfloat16)
+            w = jnp.ones((H,), jnp.float32)
+            fn = _shard(lambda a_, wo_, so_, r: rh.all_reduce_proj_add_norm(
+                a_, wo_, so_, res, w, r, tab, 1e-6, "i8", 2)[1], 4)
+            out = np.asarray(fn(a, wo, so, _ranks()).astype(jnp.float32))
         elif kind.startswith("i8_"):
             out = _run_rh_epilogue(parts, ORDERS[1], kind[3:], 2)
         else:

@@ -213,7 +213,7 @@ def _widen_plan(layer: torch.nn.Module) -> tuple[str, int, int] | None:
     """The row ranges in which TPU_MINIMAX_M3_FP8_WIDEN_LINEARS gives this
     linear the VMEM-widening matmul, with their hull, capped below the
     buckets that materialize a bf16 weight copy (`_UPCAST_MIN_ROWS`). Rows
-    are matched inside the op (`_widen_planned_matmul`), as in
+    are matched inside the op (`widen_planned_matmul`), as in
     `_kernel_plan`; `apply` compares the traced row count with the hull."""
     prefix = getattr(layer, "prefix", "")
     spans = [
@@ -227,20 +227,35 @@ def _widen_plan(layer: torch.nn.Module) -> tuple[str, int, int] | None:
     return plan, min(lo for lo, _ in spans), max(hi for _, hi in spans)
 
 
-def _widen_planned_matmul(
+def plan_holds(plan: str, rows: int) -> bool:
+    """Whether a row range (``lo-hi;...``) of a widening plan holds ``rows``."""
+    spans = (span.partition("-") for span in plan.split(";"))
+    return any(int(lo) <= rows <= int(hi) for lo, _, hi in spans)
+
+
+def widen_matmul_kernel(plan: str, rows: int, k: int, n: int) -> bool:
+    """Whether `widen_planned_matmul` runs `e4m3_dot.widen_matmul` on rows x
+    [k, n]: a row range of `plan` holds the bucket and the call fits its VMEM
+    limit."""
+    return plan_holds(plan, rows) and e4m3_dot.widen_matmul_applies(rows, k, n)
+
+
+def widen_norm_matmul_kernel(plan: str, rows: int, k: int, n: int) -> bool:
+    """`widen_matmul_kernel` of `widen_norm_planned_matmul`'s kernel."""
+    return plan_holds(plan, rows) and e4m3_dot.widen_norm_matmul_applies(rows, k, n)
+
+
+def widen_planned_matmul(
     x: jax.Array, w: jax.Array, w_scale: jax.Array, plan: str
 ) -> jax.Array:
     """``apply``'s bf16 path, ``x @ bf16(w) * w_scale``, through
-    `e4m3_dot.widen_matmul` when a row range of `plan` holds this bucket and
-    the call fits its VMEM limit. Same bits either way."""
+    `e4m3_dot.widen_matmul` where `widen_matmul_kernel`. Same bits either way."""
     k, n = w.shape
     rows = math.prod(x.shape[:-1])
     w_scale = w_scale.astype(x.dtype)
-    for span in plan.split(";"):
-        lo, _, hi = span.partition("-")
-        if int(lo) <= rows <= int(hi) and e4m3_dot.widen_matmul_applies(rows, k, n):
-            out = e4m3_dot.widen_matmul(x.reshape(rows, k), w, w_scale)
-            return out.reshape(*x.shape[:-1], n)
+    if widen_matmul_kernel(plan, rows, k, n):
+        out = e4m3_dot.widen_matmul(x.reshape(rows, k), w, w_scale)
+        return out.reshape(*x.shape[:-1], n)
     return jnp.dot(x, w.astype(x.dtype)) * w_scale
 
 
@@ -248,7 +263,7 @@ def _widen_op(plan: str):
     if plan not in _WIDEN_OPS:
 
         def matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
-            return _widen_planned_matmul(x, w, w_scale, plan)
+            return widen_planned_matmul(x, w, w_scale, plan)
 
         op = pallas.jax_op(f"pallas::minimax_m3_widen_e4m3_{len(_WIDEN_OPS)}", matmul)
         op.register_fake(
@@ -307,7 +322,37 @@ def widen_norm_applies(layer: torch.nn.Module, rows: int) -> bool:
     )
 
 
-def _widen_norm_planned_matmul(
+def widen_plan(layer: torch.nn.Module) -> str | None:
+    """``layer``'s TPU_MINIMAX_M3_FP8_WIDEN_LINEARS row plan, if it has one."""
+    widen = layer.__dict__.get(_WIDEN_ATTR)
+    return widen[0] if widen else None
+
+
+def widen_norm_kernel_applies(layer: torch.nn.Module, rows: int) -> bool:
+    """Whether ``apply_normed_rows`` runs ``layer`` (a qkv_proj) on this bucket
+    as `e4m3_dot.widen_norm_matmul` (`widen_norm_planned_matmul`'s kernel
+    branch)."""
+    if not widen_norm_applies(layer, rows):
+        return False
+    k, n = sp_o_proj.local_weight(layer).shape
+    return widen_norm_matmul_kernel(layer.__dict__[_WIDEN_ATTR][0], rows, k, n)
+
+
+def widen_kernel_applies(layer: torch.nn.Module, rows: int) -> bool:
+    """Whether ``apply`` runs ``layer`` (an e4m3 linear without bias) on bf16
+    rows of this bucket as `e4m3_dot.widen_matmul` (`widen_planned_matmul`'s
+    kernel branch)."""
+    if (
+        layer.weight.dtype != torch.float8_e4m3fn
+        or getattr(layer, "bias", None) is not None
+        or not widen_norm_applies(layer, rows)
+    ):
+        return False
+    k, n = sp_o_proj.local_weight(layer).shape
+    return widen_matmul_kernel(layer.__dict__[_WIDEN_ATTR][0], rows, k, n)
+
+
+def widen_norm_planned_matmul(
     r: jax.Array,
     inv_rms: jax.Array,
     weight: jax.Array,
@@ -315,18 +360,14 @@ def _widen_norm_planned_matmul(
     w_scale: jax.Array,
     plan: str,
 ) -> jax.Array:
-    """`_widen_planned_matmul` of `NormedRows`, normalized in
+    """`widen_planned_matmul` of `NormedRows`, normalized in
     `e4m3_dot.widen_norm_matmul` where it fits, else first in XLA."""
     k, n = w.shape
-    rows = r.shape[0]
     w_scale = w_scale.astype(r.dtype)
-    for span in plan.split(";"):
-        lo, _, hi = span.partition("-")
-        fits = e4m3_dot.widen_norm_matmul_applies(rows, k, n)
-        if int(lo) <= rows <= int(hi) and fits:
-            return e4m3_dot.widen_norm_matmul(r, inv_rms, weight, w, w_scale)
+    if widen_norm_matmul_kernel(plan, r.shape[0], k, n):
+        return e4m3_dot.widen_norm_matmul(r, inv_rms, weight, w, w_scale)
     x = (r.astype(jnp.float32) * inv_rms[:, None] * weight).astype(r.dtype)
-    return _widen_planned_matmul(x, w, w_scale, plan)
+    return widen_planned_matmul(x, w, w_scale, plan)
 
 
 def _widen_norm_op(plan: str):
@@ -339,7 +380,7 @@ def _widen_norm_op(plan: str):
             w: jax.Array,
             w_scale: jax.Array,
         ) -> jax.Array:
-            return _widen_norm_planned_matmul(r, inv_rms, weight, w, w_scale, plan)
+            return widen_norm_planned_matmul(r, inv_rms, weight, w, w_scale, plan)
 
         op = pallas.jax_op(
             f"pallas::minimax_m3_widen_norm_e4m3_{len(_WIDEN_NORM_OPS)}", matmul
