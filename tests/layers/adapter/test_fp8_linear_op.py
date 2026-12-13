@@ -160,3 +160,22 @@ def test_fp8_linear_packed_ops_match_unpacked() -> None:
     out = fp8_linear_op.prequantized_fp8_matmul(x_p, p_scale, w, ws)
     ref = fp8_linear_op.prequantized_fp8_matmul(x_q, x_scale, w, ws)
     assert torch.equal(out.cpu(), ref.cpu())
+
+
+@pytest.mark.tpu_test
+def test_fp8_linear_packed_matmul_at_pair_kernel_shape() -> None:
+    """At a shape fp8_pair_prequant takes (the packed matmul's default path),
+    contracting byte pairs matches the unpacked matmul bit for bit."""
+    fp8_linear_op.register_fp8_linear_ops()
+    gen = torch.Generator().manual_seed(13)
+    x = (torch.randn((512, 1024), generator=gen) * 3.0).to(torch.bfloat16).to("tpu")
+    w = torch.randn((1024, 256), generator=gen).to(torch.float8_e4m3fn).to("tpu")
+    ws = (torch.rand((256,), generator=gen, dtype=torch.float32) * 0.09 + 0.01).to(
+        "tpu"
+    )
+
+    x_q, x_scale = fp8_linear_op.quantize_fp8_activations(x)
+    x_p, p_scale = fp8_linear_op.quantize_fp8_activations(x, packed=True)
+    out = fp8_linear_op.prequantized_fp8_matmul(x_p, p_scale, w, ws)
+    ref = fp8_linear_op.prequantized_fp8_matmul(x_q, x_scale, w, ws)
+    assert torch.equal(out.cpu(), ref.cpu())

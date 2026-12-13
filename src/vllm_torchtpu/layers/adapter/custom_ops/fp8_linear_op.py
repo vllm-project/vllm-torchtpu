@@ -37,6 +37,8 @@ import jax.numpy as jnp
 import torch
 from torch.tpu import pallas
 
+from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.quantized_matmul import fp8_pair_prequant
 from vllm_torchtpu.kernels.quantized_matmul.util import (
     quantize_tensor,
     xla_prequantized_matmul,
@@ -98,6 +100,17 @@ def _prequantized_fp8_matmul_packed_jax(
     return _prequantized_fp8_matmul_jax(_unpack_fp8_pairs(x_p), x_scale, w_q, w_scale)
 
 
+def _prequantized_fp8_matmul_pairs_jax(
+    x_p: jax.Array, x_scale: jax.Array, w_q: jax.Array, w_scale: jax.Array
+) -> jax.Array:
+    """`_prequantized_fp8_matmul_packed_jax`, with the unpack inside a Pallas
+    matmul on the shapes `fp8_pair_prequant` takes."""
+    m, k, n = x_p.shape[0], *w_q.shape
+    if w_q.dtype == jnp.float8_e4m3fn and fp8_pair_prequant.supports(m, k, n):
+        return fp8_pair_prequant.pair_prequantized_matmul(x_p, x_scale, w_q, w_scale)
+    return _prequantized_fp8_matmul_packed_jax(x_p, x_scale, w_q, w_scale)
+
+
 # The ops, built once by `register_fp8_linear_ops` outside torch.compile tracing.
 _ops: dict[str, Any] = {}
 
@@ -151,7 +164,10 @@ def register_fp8_linear_ops() -> None:
 
     matmul_op.register_fake(_fake_matmul)
     matmul_packed_op = pallas.jax_op(
-        "pallas::fp8_prequantized_matmul_packed", _prequantized_fp8_matmul_packed_jax
+        "pallas::fp8_prequantized_matmul_packed",
+        _prequantized_fp8_matmul_pairs_jax
+        if envs.TPU_FP8_PAIR_MATMUL_KERNEL
+        else _prequantized_fp8_matmul_packed_jax,
     )
     matmul_packed_op.register_fake(_fake_matmul)
     _ops.update(

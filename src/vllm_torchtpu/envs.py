@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER: bool = False
     TPU_K3_SP_PREFILL: bool = False
     TPU_ROPE_INTO_ATTENTION_INPUTS: bool = True
+    TPU_FP8_PAIR_MATMUL_KERNEL: bool = True
     TPU_DCP_MLA_TOPK_CAP: int = 0
     TPU_DCP_MLA_TOPK_CAP_CHUNK: int = 256
     TPU_DCP_LSE_MERGE_A2A: bool = False
@@ -482,6 +483,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_ROPE_INTO_ATTENTION_INPUTS": env_bool(
         "TPU_ROPE_INTO_ATTENTION_INPUTS", default=True
     ),
+    # Pre-quantized FP8 matmuls on byte-pair activations (the sequence-parallel
+    # all-gathers' FP8 rows): unpack the pairs inside a Pallas matmul
+    # (fp8_pair_prequant) rather than in an XLA fusion before it. 0 = XLA.
+    "TPU_FP8_PAIR_MATMUL_KERNEL": env_bool("TPU_FP8_PAIR_MATMUL_KERNEL", default=True),
     # DCP sparse MLA (SparseCore cache layout): gather and attend this many
     # top-k slots per token instead of all `topk`; tokens owning more are
     # recomputed exactly in-kernel over all their windows
