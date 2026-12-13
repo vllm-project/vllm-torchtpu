@@ -133,9 +133,9 @@ def test_cold_pieces_encode_in_parallel():
     both_inside = threading.Barrier(2, timeout=5)
 
     class Backend:
-        def encode_batch(self, pieces, add_special_tokens):
+        def encode_batch_fast(self, pieces, add_special_tokens):
             both_inside.wait()
-            return tok.encode_batch(pieces, add_special_tokens=add_special_tokens)
+            return tok.encode_batch_fast(pieces, add_special_tokens=add_special_tokens)
 
     seg._backend = Backend()
     texts = ["<|user|>" + "a" * 100, "<|user|>" + "b" * 100]

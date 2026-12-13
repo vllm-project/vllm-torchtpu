@@ -37,14 +37,15 @@ token, since the two passes then split as one. Chat templates put added tokens
 (``<|user|>``, ``<|assistant|>``, ``<tool_response>``, ...) around every
 message, so each message body is one piece. This module performs the same split, serves
 pieces already seen from an LRU cache keyed by the piece text, and encodes
-only new pieces -- in one ``encode_batch`` call, so a cold long prompt is
+only new pieces -- in one ``encode_batch_fast`` call (``encode_batch``
+without character offsets, which nothing here reads), so a cold long prompt is
 also encoded across cores. Tokenizers that do not satisfy the conditions
 above, or requests that need offsets, special-token insertion or tokenizer
 truncation, take vLLM's original path unchanged.
 
 A new piece longer than ``2 * _CUT_CHARS`` is cut, after a newline that a
 non-whitespace character follows, into parts of about ``_CUT_CHARS``, and the
-parts are encoded in the same ``encode_batch`` call, so one long message (a
+parts are encoded in the same ``encode_batch_fast`` call, so one long message (a
 new conversation, a large tool result) is encoded across cores too. That is
 exact when no pre-token can span such a newline: the normalizer keeps the
 text and every pre-tokenizer step is a ``ByteLevel`` step without its own
@@ -88,7 +89,7 @@ logger = init_logger(__name__)
 _MIN_CACHED_CHARS = 64
 
 # A new piece longer than twice this is cut into parts of about this many
-# characters, encoded across cores in one encode_batch call.
+# characters, encoded across cores in one encode_batch_fast call.
 _CUT_CHARS = 1024
 
 # Isolating pre-tokenizer Split patterns none of whose matches spans a newline
@@ -519,7 +520,7 @@ class SegmentTokenizer:
         if todo:
             parts = [self._cut(piece) if self._cut else [piece] for piece in todo]
             encs = iter(
-                self._backend.encode_batch(
+                self._backend.encode_batch_fast(
                     [part for cut in parts for part in cut], add_special_tokens=False
                 )
             )
@@ -565,7 +566,7 @@ def _backend_of(tokenizer: Any) -> Any:
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None:
         backend = getattr(tokenizer, "_tokenizer", None)
-    if backend is None or not hasattr(backend, "encode_batch"):
+    if backend is None or not hasattr(backend, "encode_batch_fast"):
         return None
     return backend
 
