@@ -1730,23 +1730,75 @@ def _w8a8_head_case(num_pad):
     return weight, hidden_states, winners
 
 
-def _assert_host_topk32(head, hidden_states, vals, ids):
-    """`(vals, ids)` are the host path's W8A8 top-32 of `head`, up to FP32
-    rounding: each sum of the 128 exact FP8 products is within
-    127 * 2**-24 of its terms' absolute sum, whatever the order, and the
-    two scales multiply in another order (a few units in the last place)."""
-    want_vals, want_ids = greedy_top_tokens._quantized_head_local_topk(
-        head, hidden_states
-    )
-    got_order, want_order = ids.argsort(dim=-1), want_ids.argsort(dim=-1)
-    got_ids = ids.to(torch.int64).gather(1, got_order)
-    want_ids = want_ids.to(torch.int64).gather(1, want_order)
-    assert torch.equal(got_ids, want_ids)
-    got, want = vals.gather(1, got_order), want_vals.gather(1, want_order)
+def _w8a8_reference(head, hidden_states):
+    """The W8A8 logits of `head` for hidden states whose activation
+    quantization is exact (`_w8a8_head_case`): the hidden states times the
+    dequantized weight, in FP32. Also returns the absolute sum of each
+    logit's terms and the mask of the shard's real (unpadded) ids."""
     weight = head._w8a8_weight_kn.float() * head._w8a8_scale
-    abs_sums = (hidden_states.abs() @ weight.abs()).gather(1, want_ids)
-    tol = 2 * 127 * 2**-24 * abs_sums + 8 * 2**-24 * want.abs()
-    assert bool(((got - want).abs() <= tol).all())
+    logits = hidden_states @ weight
+    abs_sums = hidden_states.abs() @ weight.abs()
+    num_pad = head.shard_indices.num_org_vocab_padding
+    valid = torch.arange(logits.shape[-1]) < logits.shape[-1] - num_pad
+    return logits, abs_sums, valid
+
+
+def _assert_w8a8_topk32(head, hidden_states, vals, ids):
+    """`(vals, ids)` are a top-32 of the W8A8 logits of `head`
+    (`_w8a8_reference`) up to the TPU's rounding: each value is within
+    2**-5 of its terms' absolute sum of its id's logit, and an id stands in
+    for a higher one only when their logits are within their two bounds.
+
+    Every FP8 product is exact, but the TPU7x fp8 dot does not always sum
+    them exactly: main's fused attention-projection test reference
+    (tests/kernels/fused_attn_proj/reference.py) records it as exact or
+    about 4e-3 off (rms relative), depending on the layout XLA picks for its
+    result. The values CI printed for this test's inputs on TPU (190 of
+    512) were up to 2**-7.5 of the absolute sum off. The bound is a chosen
+    margin, not derived from an error model: about 5.6 times that printed
+    maximum, with a dropped activation scale (2**-7) still far outside it."""
+    logits, abs_sums, valid = _w8a8_reference(head, hidden_states)
+    tol = 2**-5 * abs_sums
+    ids = ids.to(torch.int64)
+    assert bool(((vals - logits.gather(1, ids)).abs() <= tol.gather(1, ids)).all())
+    chosen = torch.zeros(logits.shape, dtype=torch.bool).scatter_(1, ids, True)
+    lowest_chosen = (logits + tol).masked_fill(~chosen, float("inf")).amin(dim=-1)
+    highest_other = (
+        (logits - tol).masked_fill(chosen | ~valid, -float("inf")).amax(dim=-1)
+    )
+    assert bool((lowest_chosen >= highest_other).all())
+
+
+def _assert_refuses_wrong_topk32(head, hidden_states, vals, ids):
+    """Must-fail controls for `_assert_w8a8_topk32` on `(vals, ids)`: it
+    refuses them with the activation scale (2**-7) dropped, and with each
+    row's lowest candidate swapped for the row's lowest-logit id, carrying
+    that id's own logit."""
+    with pytest.raises(AssertionError):
+        _assert_w8a8_topk32(head, hidden_states, vals * 128, ids)
+    logits, _, valid = _w8a8_reference(head, hidden_states)
+    far = logits.masked_fill(~valid, float("inf")).argmin(dim=-1, keepdim=True)
+    low = vals.argmin(dim=-1, keepdim=True)
+    swapped_ids = ids.to(torch.int64).scatter(1, low, far)
+    swapped_vals = vals.scatter(1, low, logits.gather(1, far))
+    with pytest.raises(AssertionError):
+        _assert_w8a8_topk32(head, hidden_states, swapped_vals, swapped_ids)
+
+
+@pytest.mark.parametrize("num_pad", [0, 3])
+def test_w8a8_topk32_check_on_the_host_path(num_pad):
+    """The TPU test's top-32 check on the host path's own top-32: it takes
+    it as it is and with every value 2**-7 of its terms' absolute sum low
+    (past the largest error among the TPU values CI printed, 2**-7.5), and
+    refuses the must-fail controls."""
+    weight, hidden_states, _ = _w8a8_head_case(num_pad)
+    head = greedy_top_tokens.quantize_lm_head(_HeadShard(weight, 0, 1, num_pad), "fp8")
+    vals, ids = greedy_top_tokens._quantized_head_local_topk(head, hidden_states)
+    _assert_w8a8_topk32(head, hidden_states, vals, ids)
+    _, abs_sums, _ = _w8a8_reference(head, hidden_states)
+    low = vals - 2**-7 * abs_sums.gather(1, ids.to(torch.int64))
+    _assert_w8a8_topk32(head, hidden_states, low, ids)
+    _assert_refuses_wrong_topk32(head, hidden_states, vals, ids)
 
 
 @pytest.mark.tpu_test
@@ -1754,7 +1806,8 @@ def _assert_host_topk32(head, hidden_states, vals, ids):
 def test_w8a8_head_pallas_ops_on_tpu(num_pad):
     """The registered jax_op bridges of the W8A8 head (fused max and fused
     top-32, each with and without vocab padding) run on TPU, pick each row's
-    clear winner, and give the host path's top-32 values and ids."""
+    clear winner, and give a top-32 of the head's W8A8 logits, values and
+    ids, up to the TPU's rounding (`_w8a8_reference`)."""
     import torch_tpu  # noqa: F401
 
     vocab_shard = 256
@@ -1787,7 +1840,8 @@ def test_w8a8_head_pallas_ops_on_tpu(num_pad):
     assert torch.equal(ids.gather(1, top).squeeze(1), want.to(torch.int64))
     assert bool((ids < vocab_shard - num_pad).all())
     assert all(len(set(r.tolist())) == k for r in ids)
-    _assert_host_topk32(heads["cpu"], hidden_states, vals, ids)
+    _assert_w8a8_topk32(heads["cpu"], hidden_states, vals, ids)
+    _assert_refuses_wrong_topk32(heads["cpu"], hidden_states, vals, ids)
 
 
 def test_quantize_lm_head_is_w8a8_fp8_or_bf16_only():
