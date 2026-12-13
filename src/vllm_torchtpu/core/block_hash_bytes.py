@@ -31,10 +31,12 @@ connector or KV event publisher reads them, and only for vLLM's default
 """
 
 import hashlib
+from array import array
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from vllm_torchtpu.core import packed_prompt, packed_prompt_ids
+from vllm_torchtpu.core.recent_prompts import RecentHashedPrompt, RecentHashedPrompts
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -86,6 +88,10 @@ def get_request_block_hasher(
     ``prompt_token_ids`` (not a mixed token/embeds prompt), the packed prompt
     stays on the request as ``packed_prompt.PACKED_PROMPT``. The bytes of an
     id below 2**31 are the same signed or unsigned.
+
+    A first call on a request without extra keys takes the hashes of the
+    blocks its tokens share with a recently hashed prompt from that prompt
+    (core/recent_prompts.py) and hashes only the rest.
     """
     from vllm.utils.hashing import sha256
     from vllm.v1.core import kv_cache_utils
@@ -101,6 +107,7 @@ def get_request_block_hasher(
 
     block_bytes = hash_block_size * _TOKEN_ID_BYTES
     new_sha256 = hashlib.sha256
+    recent = RecentHashedPrompts()
 
     def request_block_hasher(request: "Request") -> list[BlockHash]:
         start_token_idx = len(request.block_hashes) * hash_block_size
@@ -129,6 +136,7 @@ def get_request_block_hasher(
                 received = None
         else:
             token_ids = all_token_ids[start_token_idx:end_token_idx]
+        ids: array | None = None
         try:
             ids = received if received is not None else packed_prompt.pack(token_ids)
         except OverflowError:
@@ -147,13 +155,29 @@ def get_request_block_hasher(
                 setattr(request, packed_prompt.PACKED_PROMPT, ids)
             packed = memoryview(ids).cast("B")
 
-        parent = (
-            request.block_hashes[-1]
-            if request.block_hashes
-            else kv_cache_utils.NONE_HASH
+        # Without extra keys every block's hash chains on token bytes alone,
+        # so a whole prompt's ids name its hashes.
+        whole_prompt: array | None = (
+            ids
+            if packed is not None
+            and start_token_idx == 0
+            and plain
+            and not request.cache_salt
+            else None
         )
-        new_block_hashes: list[BlockHash] = []
-        for block in range(num_new_blocks):
+        base, shared = (
+            recent.longest(whole_prompt) if whole_prompt is not None else (None, 0)
+        )
+        new_block_hashes: list[BlockHash] = (
+            list(base.hashes[: shared // hash_block_size]) if base else []
+        )
+        if new_block_hashes:
+            parent = new_block_hashes[-1]
+        elif request.block_hashes:
+            parent = request.block_hashes[-1]
+        else:
+            parent = kv_cache_utils.NONE_HASH
+        for block in range(len(new_block_hashes), num_new_blocks):
             block_start = start_token_idx + block * hash_block_size
             if plain and block_start > 0:
                 extra_keys = None
@@ -181,6 +205,12 @@ def get_request_block_hasher(
                     extra_keys,
                 )
             new_block_hashes.append(parent)
+        if whole_prompt is not None:
+            repeated = base if base is not None and shared == len(base.ids) else None
+            recent.add(
+                RecentHashedPrompt(whole_prompt, tuple(new_block_hashes)),
+                replaces=repeated,
+            )
         return new_block_hashes
 
     return request_block_hasher
