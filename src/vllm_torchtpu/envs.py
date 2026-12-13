@@ -263,7 +263,7 @@ def env_choice_list(
 ) -> Callable[[], tuple[str, ...] | None]:
     """Comma-separated subset of `choices`, any case, as a sorted tuple; None
     when unset or when it names nothing (empty, blanks or only commas). An
-    unknown name raises, as in ``env_bool``."""
+    unknown name raises, as in ``env_with_choices``."""
 
     def _get_choice_list_env() -> tuple[str, ...] | None:
         value = os.getenv(env_name)
@@ -1319,7 +1319,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With VLLM_TPU_DEVICE_DECODE: compile the device-decode head only for
     # these sampler graphs and logprob widths (unset: every one this
     # configuration can reach). A batch needing another runs on the stock
-    # path. The names are device_decode.head's SAMPLER_KINDS / LOGPROB_KINDS.
+    # path. The names copy device_decode.head's SAMPLER_KINDS / LOGPROB_KINDS:
+    # this module imports only the standard library, and head imports torch
+    # and vllm_torchtpu.utils, which imports this module.
+    # test_head_selection_values checks that every head kind name parses here.
     "VLLM_TPU_DEVICE_DECODE_SAMPLERS": env_choice_list(
         "VLLM_TPU_DEVICE_DECODE_SAMPLERS", ("greedy", "random", "top_k_top_p")
     ),
