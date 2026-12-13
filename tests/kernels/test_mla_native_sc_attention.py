@@ -1781,7 +1781,8 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         {"query_tokens": 512, "seq_q": (4, 4, 300), "counts": "overflow"},
     )
     def test_gather_skip_dead_bit_identical(self, query_tokens, seq_q, counts):
-        """TPU_SPARSE_MLA_GATHER_SKIP_DEAD on the served config (fused prep,
+        """TPU_SPARSE_MLA_GATHER_SKIP_DEAD (alone and with
+        TPU_SPARSE_MLA_GATHER_ATOM_LIST) on the served config (fused prep,
         4-deep ring, early DMA, live widths, decode body levers): the gather
         skips each stream past its token's kv_len, and every real row's output
         and lse match the full gather bit for bit. "served": a 16-token group
@@ -1847,19 +1848,23 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
             return np.asarray(jax.lax.bitcast_convert_type(x, jnp.uint16))
 
         ref, ref_lse = jax.block_until_ready(run(topk_raw))
-        out, lse = jax.block_until_ready(
-            run(topk_raw, sparsecore_gather_skip_dead=True)
-        )
-        np.testing.assert_array_equal(bits(out)[:real_tokens], bits(ref)[:real_tokens])
-        np.testing.assert_array_equal(
-            np.asarray(lse)[:real_tokens].view(np.uint32),
-            np.asarray(ref_lse)[:real_tokens].view(np.uint32),
-        )
         # Positive control: one moved live entry of the longest row moves it.
         row = int(np.argmax(pool_counts[:real_tokens]))
         moved = topk_raw.at[row, 0].set((topk_raw[row, 0] + 1) % 8192)
-        bad, _ = jax.block_until_ready(run(moved, sparsecore_gather_skip_dead=True))
-        self.assertFalse(np.array_equal(bits(bad)[row], bits(ref)[row]))
+        for kw in (
+            dict(sparsecore_gather_skip_dead=True),
+            dict(sparsecore_gather_skip_dead=True, sparsecore_gather_atom_list=True),
+        ):
+            out, lse = jax.block_until_ready(run(topk_raw, **kw))
+            np.testing.assert_array_equal(
+                bits(out)[:real_tokens], bits(ref)[:real_tokens]
+            )
+            np.testing.assert_array_equal(
+                np.asarray(lse)[:real_tokens].view(np.uint32),
+                np.asarray(ref_lse)[:real_tokens].view(np.uint32),
+            )
+            bad, _ = jax.block_until_ready(run(moved, **kw))
+            self.assertFalse(np.array_equal(bits(bad)[row], bits(ref)[row]))
 
     @parameterized.parameters(False, True)
     def test_capped_window_live_fused_marks_dead_streams(self, overflow):
@@ -1908,6 +1913,68 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         expected = (-(-np.minimum(counts, cap) // 16)).sum()
         expected += (-(-np.maximum(counts - cap, 0) // 16)).sum()
         self.assertEqual(int((~streams.any(1)).sum()), int(expected))
+
+    @parameterized.parameters(False, True)
+    def test_capped_window_live_fused_atom_list(self, overflow):
+        """`atom_list_owners`: owner o's row lists live atoms o, o + 32, ...
+        token-major (token t = 16 g + j owns cdiv(kv_len, 64): atom a of window
+        0 at flat atom (off(g) + a) * 16 + j, or off(g) * 16 + 8 j + a in a
+        group with all 8 blocks live, of overflow window w at (w * tokens + t)
+        * 8 + a), each as flat * 8 + its live streams, then -1; the tail
+        broadcasts the count. Each listed atom's index block holds the token's
+        slots [64 p, 64 p + 64) (the rows' live slots), its streams past
+        the count DEAD_STREAM."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("the window prep is a TPU Pallas kernel")
+        rng = np.random.default_rng(17 + overflow)
+        tokens, topk, cap, page, owners = 96, 2048, 512, 256, 32
+        counts = rng.integers(0, cap + 1, tokens)
+        counts[5:9] = (0, 512, 16, 65)
+        if overflow:
+            counts[9:11] = (700, 2048)
+        live = np.arange(topk)[None, :] < counts[:, None]
+        topk_idx = np.where(live, rng.integers(0, 64 * page, (tokens, topk)), -1)
+        page_indices = np.concatenate([rng.permutation(64) for _ in range(24)])
+        rows, kv, tab, num_live, lst = jax.block_until_ready(
+            sparse_mla.prepare_capped_window_live_fused(
+                jnp.asarray(topk_idx, jnp.int32),
+                jnp.asarray(page_indices, jnp.int32),
+                jnp.asarray(np.arange(25, dtype=np.int32) * 4),
+                jnp.int32(tokens),
+                chunk_size=tokens,
+                kernel_batch_size=16,
+                topk_cap=cap,
+                page_size=page,
+                total_num_pages=64,
+                mark_dead_streams=True,
+                atom_list_owners=owners,
+            )
+        )
+        lst = np.asarray(lst).reshape(owners + 8, 128)
+        live_blocks = np.asarray(tab)[: tokens // 16]
+        off = np.asarray(tab)[tokens // 16 :]
+        flat_rows = np.asarray(rows[0]).reshape(-1)
+        expected = []
+        for t in range(tokens):
+            g, j = divmod(t, 16)
+            for p in range(-(-int(counts[t]) // 64)):
+                w, a = divmod(p, 8)
+                if w:
+                    flat = (w * tokens + t) * 8 + a
+                elif live_blocks[g] == 8:
+                    flat = off[g] * 16 + j * 8 + a
+                else:
+                    flat = (off[g] + a) * 16 + j
+                streams = min(4, -(-(int(counts[t]) - 64 * p) // 16))
+                expected.append(flat * 8 + streams)
+                block = flat_rows[flat * 64 : flat * 64 + 64].reshape(4, 16)
+                self.assertTrue(np.all(block[:streams] >= 0), (t, p))
+                self.assertTrue(np.all(block[streams:, 0] == -1), (t, p))
+        want = np.full((owners, 128), -1)
+        for q, k in enumerate(expected):
+            want[q % owners, q // owners] = k
+        np.testing.assert_array_equal(lst[:owners], want)
+        np.testing.assert_array_equal(lst[owners:], len(expected))
 
     def _merge_pieces_run(self, query_tokens, seq_q):
         """The served mixed config (fused prep, live gather, widths, levers,

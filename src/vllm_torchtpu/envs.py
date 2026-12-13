@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_TOPK_CAP_CHUNK: int = 512
     TPU_SPARSE_MLA_GATHER_BUFFERS: int = 2
     TPU_SPARSE_MLA_GATHER_SKIP_DEAD: bool = False
+    TPU_SPARSE_MLA_GATHER_ATOM_LIST: bool = False
     TPU_SPARSE_MLA_LIVE_GATHER: bool = True
     TPU_DCP_LSE_MERGE_A2A: bool = True
     TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS: int = 32
@@ -736,6 +737,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kv_len are masked).
     "TPU_SPARSE_MLA_GATHER_SKIP_DEAD": env_bool(
         "TPU_SPARSE_MLA_GATHER_SKIP_DEAD", default=False
+    ),
+    # With TPU_SPARSE_MLA_GATHER_SKIP_DEAD, one-chunk calls (the decode
+    # buckets): the fused window prep lists the live atoms, each with its live
+    # stream count, dealt evenly to the SparseCore subcores, and the gather
+    # serves that list. Dealing every atom of the live groups by position
+    # leaves each subcore one token slot's atoms, so the subcore holding the
+    # longest tokens sets the gather's time. Same rows gathered. Needs a
+    # power-of-two TPU_SPARSE_MLA_GATHER_BUFFERS and a bucket whose list row
+    # fits (96 tokens does); otherwise the plain skip-dead gather runs.
+    "TPU_SPARSE_MLA_GATHER_ATOM_LIST": env_bool(
+        "TPU_SPARSE_MLA_GATHER_ATOM_LIST", default=False
     ),
     # Capped path: the native gather skips each window row's atoms past its live
     # top-k count (outputs unchanged). On by default.

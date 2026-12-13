@@ -831,6 +831,94 @@ def mixed_fused_prep_supported(
     )
 
 
+# `atom_list_owners` (one-chunk calls of at most this many tokens): the width
+# of each SparseCore owner's row of the atom list.
+ATOM_LIST_WIDTH = 128
+
+
+def _owner_atom_list(
+    kv_lane: jax.Array,  # i32[1, 128] kv_lens of the chunk's tokens, lanes
+    groups: list[tuple[jax.Array, jax.Array]],  # (A(g), off(g)) per group
+    gridded_tokens: jax.Array,  # i32[] tokens in gridded groups
+    *,
+    bz: int,
+    chunk_size: int,
+    topk_cap: int,
+    num_owners: int,
+) -> jax.Array:
+    """The gather's live atoms dealt to its owners: i32[owners + 8, 128].
+
+    Token t = g * bz + j owns L(t) = cdiv(kv_len, 64) live atoms; its atom
+    p = w * A + a (A = topk_cap / 64) is atom a of window w. In window 0
+    (live-group order) that is flat atom (off(g) + a) * bz + j, or off(g) *
+    bz + j * A + a when the group gathers all A blocks (A(g) = A: its tiles
+    are token-major); in an overflow window (token-major) it is (w * chunk +
+    t) * A + a. It holds min(4, cdiv(kv_len - 64 p, 16)) live streams.
+    Listed token-major, live atom q goes to owner q % owners, column
+    q // owners, as flat * ATOM_LIST_STREAM_SPAN + streams; -1 past the last.
+    The first tail row broadcasts the live atom count.
+    """
+    atom = GATHER_ATOM_ROWS
+    lanes = kv_lane.shape[1]
+    atoms_w = topk_cap // atom
+    lane = lax.broadcasted_iota(jnp.int32, (1, lanes), 1)
+    live = jnp.where(lane < gridded_tokens, (kv_lane + atom - 1) // atom, 0)
+    # Inclusive prefix over tokens on the MXU: small integers, exact.
+    tri = (
+        lax.broadcasted_iota(jnp.int32, (lanes, lanes), 0)
+        <= lax.broadcasted_iota(jnp.int32, (lanes, lanes), 1)
+    ).astype(jnp.float32)
+    rows8 = jnp.broadcast_to(live.astype(jnp.float32), (8, lanes))
+    incl = jnp.dot(rows8, tri, preferred_element_type=jnp.float32)[0:1]
+    incl = incl.astype(jnp.int32)
+    total = jnp.max(incl)
+    off = jnp.zeros_like(lane)
+    whole = jnp.zeros_like(lane)
+    for g, (a_live, o) in enumerate(groups):
+        off = jnp.where(lane // bz == g, o, off)
+        whole = jnp.where(lane // bz == g, (a_live == atoms_w).astype(jnp.int32), whole)
+    shape = (num_owners, lanes)
+    q = lax.broadcasted_iota(jnp.int32, shape, 1) * num_owners + lax.broadcasted_iota(
+        jnp.int32, shape, 0
+    )
+    # t(q): the tokens whose inclusive prefix is <= q (binary search).
+    incl_b = jnp.broadcast_to(incl, shape)
+    t = jnp.zeros(shape, jnp.int32)
+    step = lanes // 2
+    while step:
+        cand = t + step
+        val = jnp.take_along_axis(incl_b, jnp.minimum(cand, lanes) - 1, axis=1)
+        t = jnp.where(val <= q, cand, t)
+        step //= 2
+    t = jnp.minimum(t, lanes - 1)
+
+    def of_token(x):
+        return jnp.take_along_axis(jnp.broadcast_to(x, shape), t, axis=1)
+
+    p = q - of_token(incl - live)
+    w, a = p // atoms_w, p % atoms_w
+    group_base = of_token(off) * bz
+    flat = jnp.where(
+        w == 0,
+        jnp.where(
+            of_token(whole) == 1,
+            group_base + t % bz * atoms_w + a,
+            group_base + a * bz + t % bz,
+        ),
+        (w * chunk_size + t) * atoms_w + a,
+    )
+    lanes_per_stream = native_sc_gather.NUM_LANES
+    streams = jnp.minimum(
+        (of_token(kv_lane) - atom * p + lanes_per_stream - 1) // lanes_per_stream,
+        native_sc_gather.ROPE_PACKING,
+    )
+    entry = jnp.where(
+        q < total, flat * native_sc_gather.ATOM_LIST_STREAM_SPAN + streams, -1
+    )
+    tail = jnp.broadcast_to(total, (native_sc_gather.ATOM_LIST_TAIL_ROWS, lanes))
+    return jnp.concatenate([entry, tail], axis=0)
+
+
 def _capped_window_live_fused_kernel(
     token_end_ref,  # SMEM i32[1] (scalar prefetch) end of real tokens
     windows_ref,  # VMEM i32[chunk, padded_pps] page-table row per token (chunk c)
@@ -847,6 +935,7 @@ def _capped_window_live_fused_kernel(
     fault: str | None,
     window_cache: bool = False,
     mark_dead_streams: bool = False,
+    atom_list_owners: int = 0,
 ):
     """kv_lens + `live_group_table` + `prepare_capped_window_live`, one chunk
     per grid step, reading the top-k in its 128-lane row form.
@@ -871,6 +960,9 @@ def _capped_window_live_fused_kernel(
     its token's kv_len holds `native_sc_gather.DEAD_STREAM` instead of pad
     rows, for `dsa_gather_native_sc(skip_dead=True)`.
 
+    With `atom_list_owners` (one chunk) it also writes the gather's live atoms
+    dealt to that many owners (`_owner_atom_list`).
+
     With `window_cache` every window's rows are in the window cache's
     encoding (`_window_stream_rows`) and each chunk's output ends with the
     gather's meta rows (`native_sc_gather.WINDOW_META_ROWS`). The window ends
@@ -879,7 +971,11 @@ def _capped_window_live_fused_kernel(
     """
     outs = refs[:num_chunks]
     kv_ref, tab_ref, live_ref = refs[num_chunks : num_chunks + 3]
-    stage_ref, phys_ref, cw_ref, ab_ref, sems = refs[num_chunks + 3 :]
+    refs = refs[num_chunks + 3 :]
+    list_ref = None
+    if atom_list_owners:
+        list_ref, *refs = refs
+    stage_ref, phys_ref, cw_ref, ab_ref, sems = refs
     c = pl.program_id(0)
     gpc = chunk_size // bz
     atom = GATHER_ATOM_ROWS
@@ -945,6 +1041,8 @@ def _capped_window_live_fused_kernel(
             kv_row = kv_row + (
                 lax.broadcasted_iota(jnp.int32, kv_row.shape, 1) == 5
             ).astype(jnp.int32)
+        if h == 0:
+            kv_lane = kv_row  # `atom_list_owners`: one chunk of <= 128 tokens
         kv_ref[pl.ds(c * kv_rows + h, 1), :] = kv_row
     kv_i = kv_col.astype(jnp.int32)
 
@@ -978,6 +1076,16 @@ def _capped_window_live_fused_kernel(
         off * (bz * atom),
         (chunk_windows - 1) * chunk_size * topk_cap + grid_rows * topk_cap,
     )
+    if list_ref is not None:
+        list_ref[...] = _owner_atom_list(
+            kv_lane,
+            [(ab_ref[tb], ab_ref[gpc + tb]) for tb in range(gpc)],
+            grid_rows,
+            bz=bz,
+            chunk_size=chunk_size,
+            topk_cap=topk_cap,
+            num_owners=atom_list_owners,
+        )
 
     if window_cache:
         newest = jnp.full((chunk_size, 128), -1, jnp.int32)
@@ -1102,7 +1210,8 @@ def prepare_capped_window_live_fused(
     _fault: str | None = None,
     window_cache: bool = False,
     mark_dead_streams: bool = False,
-) -> tuple[tuple[jax.Array, ...], jax.Array, jax.Array, jax.Array]:
+    atom_list_owners: int = 0,
+) -> tuple[Any, ...]:
     """kv_lens, `live_group_table` and `prepare_capped_window_live` in one call.
 
     Reads the top-k as 128-lane rows (a bitcast of the SparseCore top-k's flat
@@ -1125,6 +1234,11 @@ def prepare_capped_window_live_fused(
     `mark_dead_streams` marks each gather stream with no live slot
     `native_sc_gather.DEAD_STREAM` (`dsa_gather_native_sc(skip_dead=True)`).
 
+    `atom_list_owners` (one chunk of at most ATOM_LIST_WIDTH tokens) appends a
+    fifth output: the gather's live atoms dealt to that many SparseCore owners,
+    i32[(owners + 8) * ATOM_LIST_WIDTH] (`_owner_atom_list`;
+    `dsa_gather_native_sc(atom_list=...)`).
+
     `_fault` is a test-only positive control ("kv", "off", "win1").
     """
     num_tokens, topk = topk_indices.shape
@@ -1132,6 +1246,13 @@ def prepare_capped_window_live_fused(
     if mark_dead_streams and window_cache:
         raise ValueError(
             "mark_dead_streams and window_cache encode streams differently"
+        )
+    if atom_list_owners and not (
+        num_tokens == chunk_size <= ATOM_LIST_WIDTH and mark_dead_streams
+    ):
+        raise ValueError(
+            f"atom_list_owners needs one chunk of at most {ATOM_LIST_WIDTH} tokens "
+            f"and mark_dead_streams (got {num_tokens} tokens, chunk {chunk_size})"
         )
     if not mixed_fused_prep_supported(num_tokens, topk, chunk_size, bz, topk_cap):
         raise ValueError(
@@ -1168,12 +1289,18 @@ def prepare_capped_window_live_fused(
         fault=_fault,
         **({"window_cache": True} if window_cache else {}),
         **({"mark_dead_streams": True} if mark_dead_streams else {}),
+        **({"atom_list_owners": atom_list_owners} if atom_list_owners else {}),
     )
     chunk_rows = num_windows * region_rows + (
         native_sc_gather.WINDOW_META_ROWS if window_cache else 0
     )
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    list_shape = (
+        (atom_list_owners + native_sc_gather.ATOM_LIST_TAIL_ROWS, ATOM_LIST_WIDTH)
+        if atom_list_owners
+        else None
+    )
     outs = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1187,6 +1314,11 @@ def prepare_capped_window_live_fused(
                 pl.BlockSpec((kv_out_rows, 128), lambda c, te: (0, 0)),
                 smem,
                 smem,
+                *(
+                    [pl.BlockSpec(list_shape, lambda c, te: (0, 0))]
+                    if list_shape
+                    else []
+                ),
             ],
             scratch_shapes=[
                 pltpu.VMEM((2, chunk_rows, 128), jnp.int32),
@@ -1204,6 +1336,7 @@ def prepare_capped_window_live_fused(
             jax.ShapeDtypeStruct((kv_out_rows, 128), jnp.int32),
             jax.ShapeDtypeStruct((2 * num_tokens // bz,), jnp.int32),
             jax.ShapeDtypeStruct((num_chunks,), jnp.int32),
+            *([jax.ShapeDtypeStruct(list_shape, jnp.int32)] if list_shape else []),
         ],
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
@@ -1217,8 +1350,12 @@ def prepare_capped_window_live_fused(
         topk_indices.reshape(num_tokens * row_stride, 128),
     )
     rows = tuple(outs[:num_chunks])
-    kv_lens, tab, num_live = outs[num_chunks:]
-    return rows, kv_lens.reshape(-1)[:num_tokens], tab, num_live
+    kv_lens, tab, num_live = outs[num_chunks : num_chunks + 3]
+    result = (rows, kv_lens.reshape(-1)[:num_tokens], tab, num_live)
+    if atom_list_owners:
+        # (owners + tail, 128) i32 in (8, 128) tiles is already row-major.
+        result += (outs[-1].reshape(-1),)
+    return result
 
 
 # Decode buckets the fused window prep serves (one chunk, whole top-k block in
@@ -4229,6 +4366,7 @@ def prepare_outputs(
         "sparsecore_gather_early_dma",
         "sparsecore_gather_buffers",
         "sparsecore_gather_skip_dead",
+        "sparsecore_gather_atom_list",
         "small_chunk_tokens",
         "small_chunk_batch_size",
         "small_chunk_live_gather",
@@ -4294,6 +4432,7 @@ def sparse_ragged_paged_attention(
     sparsecore_gather_early_dma: bool = False,
     sparsecore_gather_buffers: int = 2,
     sparsecore_gather_skip_dead: bool = False,
+    sparsecore_gather_atom_list: bool = False,
     small_chunk_tokens: int = 16,
     small_chunk_batch_size: int | None = 1,
     small_chunk_live_gather: bool = True,
@@ -4383,6 +4522,15 @@ def sparse_ragged_paged_attention(
         past its token's kv_len and the gather skips it, dealing atoms out
         one at a time (`dsa_gather_native_sc(skip_dead=...)`). Needs
         `sparsecore_gather_buffers` > 2. Attention outputs are unchanged.
+      sparsecore_gather_atom_list: With `sparsecore_gather_skip_dead`, a
+        call of one small chunk (the decode buckets): the window prep also
+        lists the live atoms dealt evenly to the gather's subcores
+        (`atom_list_owners`) and the gather serves that list
+        (`dsa_gather_native_sc(atom_list=...)`) instead of every atom of
+        the live groups. Same rows gathered. Taken only when
+        `sparsecore_gather_buffers` is a power of two and each owner's list
+        row fits ATOM_LIST_WIDTH (the 96-token bucket does, 128 does not);
+        otherwise the plain skip-dead gather runs.
       small_chunk_tokens: Chunks of at most this many tokens (the decode
         bucket) take the small-chunk path below; 0 disables it. Full
         `gather_and_attention_chunk_size` prefill chunks are unaffected.
@@ -4818,6 +4966,7 @@ def sparse_ragged_paged_attention(
     window_cache = False
     group_tab = None
     group_num_live = None
+    gather_atom_list = None
     eff_fused_prep_max = fused_prep_max_tokens(small_chunk_tokens)
     fused_prep = (
         fused_window_prep
@@ -4914,7 +5063,25 @@ def sparse_ragged_paged_attention(
                     small_chunk_batch_size,
                 )[0]
             )
-            window_indices_all, kv_lens, group_tab, group_num_live = (
+            skip_dead = sparsecore_gather_skip_dead and not window_cache
+            # One small chunk (the decode buckets): the prep also deals the
+            # gather's live atoms to its owners.
+            atom_list_owners = 0
+            if (
+                skip_dead
+                and sparsecore_gather_atom_list
+                and q.shape[0] == uniform_chunk <= ATOM_LIST_WIDTH
+            ):
+                cores, subcores = native_sc_gather.live_vec_geometry(
+                    uniform_chunk * topk, sparsecore_atoms_per_batch
+                )[:2]
+                reach = native_sc_gather.atom_list_reach(
+                    uniform_chunk * topk, cores * subcores, sparsecore_gather_buffers
+                )
+                buffers = sparsecore_gather_buffers
+                if reach <= ATOM_LIST_WIDTH and buffers & (buffers - 1) == 0:
+                    atom_list_owners = cores * subcores
+            window_indices_all, kv_lens, group_tab, group_num_live, *extra_out = (
                 prepare_capped_window_live_fused(
                     topk_indices,
                     page_indices,
@@ -4926,9 +5093,12 @@ def sparse_ragged_paged_attention(
                     page_size=page_size,
                     total_num_pages=cache_kv_nope.shape[0],
                     window_cache=window_cache,
-                    mark_dead_streams=sparsecore_gather_skip_dead and not window_cache,
+                    mark_dead_streams=skip_dead,
+                    atom_list_owners=atom_list_owners,
                 )
             )
+            if extra_out:
+                (gather_atom_list,) = extra_out
         else:
             live_windows = capped_live_windows(
                 kv_lens,
@@ -5135,6 +5305,7 @@ def sparse_ragged_paged_attention(
             lse_mask_empty=lse_mask_empty,
             group_tab=group_tab,
             group_num_live=None if group_num_live is None else group_num_live[i],
+            gather_atom_list=gather_atom_list,
             group_widths=mixed_live_widths if group_tab is not None else (),
             row_widths=decode_row_widths if group_tab is None else (),
             group_levers=(
@@ -5374,6 +5545,7 @@ def sparse_attention_chunk(
     lse_mask_empty: bool = False,
     group_tab: jax.Array | None = None,
     group_num_live: jax.Array | None = None,
+    gather_atom_list: jax.Array | None = None,
     group_widths: tuple[int, ...] = (),
     group_levers: tuple[str, ...] = (),
     row_levers: tuple[str, ...] = (),
@@ -5423,6 +5595,9 @@ def sparse_attention_chunk(
     `prepare_capped_window_fused`): `window_indices` is its 128-lane form and
     carries the gather's live bound, already computed, in the tile after the
     rows. `lse_mask_empty`: kv_len 0 tokens get lse -inf in-kernel.
+    `gather_atom_list` (with `group_tab`; `prepare_capped_window_live_fused(
+    atom_list_owners=...)`) bounds and deals the skip-dead gather instead of
+    `group_num_live`.
     `group_tab` / `group_num_live` (with `topk_cap`; from `live_group_table`):
     `window_indices` is this chunk's rows of `prepare_capped_window_live`
     (128-lane linear form, window 0 in live-group order); the gather is
@@ -6195,6 +6370,9 @@ def sparse_attention_chunk(
                 # Live-group prep: 128-lane linear rows, bound from the table.
                 assert window_indices is not None and group_num_live is not None
                 live_kwargs = dict(num_live_indices=group_num_live, linear_indices=True)
+                if gather_atom_list is not None:
+                    # The prep's live atoms dealt to the gather's owners.
+                    live_kwargs = dict(atom_list=gather_atom_list, linear_indices=True)
                 if gather_window_cache:
                     live_kwargs["window_cache"] = True
             else:

@@ -246,3 +246,86 @@ def test_skip_dead_rejects_the_pipeline():
             linear_indices=True,
             skip_dead=True,
         )
+
+
+def _atom_list(entries, owners=32, width=64):
+    """i32[(owners + tail) * width]: entry q of `entries` in row q % owners."""
+    lst = np.full((owners + native_sc_gather.ATOM_LIST_TAIL_ROWS, width), -1, np.int32)
+    for q, e in enumerate(entries):
+        lst[q % owners, q // owners] = e
+    lst[owners:] = len(entries)
+    return jnp.asarray(lst.reshape(-1))
+
+
+@pytest.mark.parametrize("buffers", [4, 8])
+@pytest.mark.parametrize("count", [0, 1, 37, 300, 512])
+def test_atom_list_gathers_the_listed_streams(count, buffers):
+    """`atom_list`: each listed atom's first `streams` streams are the ring's
+    rows, byte for byte, in any order and count dealt over the owners, with
+    the KV write (both caches); an unlisted atom and a stream past an entry's
+    count are not gathered (positive controls)."""
+    _require_tpu()
+    nope, rope, _, rng = _caches(True, seed=41 + count + buffers)
+    flat = rng.integers(0, PAGES * PAGE_SIZE, COUNT, dtype=np.int32)
+    atoms = rng.permutation(COUNT // 64)[:count]
+    streams = rng.integers(1, native_sc_gather.ROPE_PACKING + 1, count)
+    t = 96
+    dst = np.unique(flat[::300])[:t].astype(np.int32)
+    kw = dict(
+        linear_indices=True,
+        packed_rope=True,
+        early_dma=True,
+        kv_write=native_sc_gather.pack_write_rows(
+            jnp.asarray(np.pad(dst, (0, t - dst.size), constant_values=-1)),
+            jnp.asarray(rng.integers(0, 2**32, (t, 128), dtype=np.uint32)),
+            jnp.asarray(rng.integers(0, 2**32, (t, 16), dtype=np.uint32)),
+        ),
+    )
+    ref = _gather(nope, rope, flat.reshape(TOKENS, TOPK), buffers, **kw)
+    entries = atoms * native_sc_gather.ATOM_LIST_STREAM_SPAN + streams
+    got = _gather(
+        nope,
+        rope,
+        flat.reshape(TOKENS, TOPK),
+        buffers,
+        skip_dead=True,
+        atom_list=_atom_list(entries),
+        **kw,
+    )
+    lanes = native_sc_gather.NUM_LANES
+    rows = np.concatenate(
+        [a * 64 + np.arange(s * lanes) for a, s in zip(atoms, streams)]
+    ).astype(np.int64)
+    np.testing.assert_array_equal(np.asarray(got[0])[rows], np.asarray(ref[0])[rows])
+    groups = np.unique(rows // native_sc_gather.ROPE_PACKING)
+    np.testing.assert_array_equal(
+        np.asarray(got[1])[groups], np.asarray(ref[1])[groups]
+    )
+    np.testing.assert_array_equal(np.asarray(got[2]), np.asarray(ref[2]))
+    np.testing.assert_array_equal(np.asarray(got[3]), np.asarray(ref[3]))
+    if count < COUNT // 64:
+        unlisted = np.setdiff1d(np.arange(COUNT // 64), atoms)[0] * 64 + np.arange(64)
+        assert not np.array_equal(
+            np.asarray(got[0])[unlisted], np.asarray(ref[0])[unlisted]
+        )
+    short = np.flatnonzero(streams < native_sc_gather.ROPE_PACKING)
+    if short.size:
+        a, s = atoms[short[0]], streams[short[0]]
+        past = a * 64 + s * lanes + np.arange(lanes)
+        assert not np.array_equal(np.asarray(got[0])[past], np.asarray(ref[0])[past])
+
+
+def test_atom_list_rejects_a_short_row():
+    """Each owner reads its row up to its largest count plus the lookahead."""
+    with pytest.raises(ValueError, match="atom_list must be"):
+        native_sc_gather.dsa_gather_native_sc(
+            jnp.zeros((1024, 128), jnp.uint32),
+            jnp.zeros((256, 128), jnp.uint32),
+            jnp.zeros((TOKENS, TOPK), jnp.int32),
+            out_size=COUNT,
+            atoms_per_batch=16,
+            linear_indices=True,
+            in_buffers=4,
+            skip_dead=True,
+            atom_list=_atom_list([], width=32),
+        )
