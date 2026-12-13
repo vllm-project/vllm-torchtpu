@@ -280,6 +280,33 @@ def _layer_operands(tokens, experts=16, hidden=6144, inter=2048, topk=8):
     )
 
 
+@pytest.mark.parametrize("topk", [4, 6, 8])
+def test_one_core_tile_order_tables_for_any_topk(monkeypatch, topk):
+    """return_slab's tile-order tables trace for every top-k: the counting
+    kernel writes them where its tiles take the top-k (multiples of 8), the
+    plan's tables are permuted after it elsewhere."""
+    monkeypatch.setattr(v2_host, "vmem_limit", lambda info=None: V7X_VMEM_BUDGET)
+    tokens, experts, hidden, inter = 1024, 128, 6144, 2048
+    sds = jax.ShapeDtypeStruct
+    _, slab_row, coeff = jax.eval_shape(
+        functools.partial(
+            nvfp4_kernel.fused_moe_prefill_nvfp4_one_core,
+            return_slab=True,
+            tile_order=True,
+        ),
+        sds((tokens, hidden), BF16),
+        sds((experts, hidden, 2 * inter), FP4),
+        sds((experts, inter, hidden), FP4),
+        sds((experts, hidden // 512, 1, 2 * inter), F32),
+        sds((experts, inter // 512, 1, hidden), F32),
+        sds((tokens, topk), BF16),
+        sds((tokens, topk), jnp.int32),
+    )
+    table = (tokens * topk // 128, 128)
+    assert (slab_row.shape, slab_row.dtype) == (table, jnp.int32)
+    assert (coeff.shape, coeff.dtype) == (table, F32)
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("tokens", [2560, 4096])
 def test_tpu_one_core_layer_bit_identical(tpu, tokens):

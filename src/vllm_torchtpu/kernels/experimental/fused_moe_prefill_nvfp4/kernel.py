@@ -1160,9 +1160,7 @@ def build_expert_kernel_nvfp4(
                     act = build_lhs(rows)
                     if has_act_scale:
                         assert act_scale_vmem is not None
-                        act_scale = _tile_row_scales(
-                            act_scale_vmem[aslot], start, rows
-                        )
+                        act_scale = _tile_row_scales(act_scale_vmem[aslot], start, rows)
                     else:
                         act_scale = None
                 # Each column block is summed over every K-block before the next.
@@ -1822,6 +1820,10 @@ def fused_moe_prefill_nvfp4(
         and act_mode == "w4a8"
         and counting.unsupported_reason(tokens, topk_ids.shape[1], experts) is None
     )
+    # And writes the tile order itself where its tiles take the top-k.
+    counted_tiles = (
+        tile_order and counted_rows and counting.writes_tiles(topk_ids.shape[1])
+    )
     if act_mode == "w4a8":
         if x_q is None:
             assert x is not None
@@ -1846,7 +1848,7 @@ def fused_moe_prefill_nvfp4(
                 scale_rows,
                 # The counting kernel writes the tile order and its coefficients
                 # itself.
-                weights=topk_weights if tile_order else None,
+                weights=topk_weights if counted_tiles else None,
             )
         else:
             (
@@ -1921,7 +1923,7 @@ def fused_moe_prefill_nvfp4(
         ]
     slab = call(*args, *weight_args)
 
-    if counted_rows and tile_order:
+    if counted_tiles:
         (coeff,) = tile_coeff
     else:
         coeff = jnp.where(route_valid, topk_weights.astype(F32), 0.0)
@@ -1958,7 +1960,7 @@ def fused_moe_prefill_nvfp4(
             if envs.TPU_MOE_PREFILL_COMBINE_SCATTER_SPARSE and expert_start is not None
             else None
         )
-    if tile_order and not counted_rows:
+    if tile_order and not counted_tiles:
         slab_row, coeff = (
             counting.in_tile_order(slab_row),
             counting.in_tile_order(coeff),

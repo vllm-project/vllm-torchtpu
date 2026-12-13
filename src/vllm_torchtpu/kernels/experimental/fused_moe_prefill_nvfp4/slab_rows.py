@@ -51,6 +51,12 @@ def unsupported_reason(tokens: int, topk: int, experts: int) -> str | None:
     return None
 
 
+def writes_tiles(topk: int) -> bool:
+    """Whether ``routing_tables`` writes the tile order for this top-k: each
+    128-token tile's topk rows must be whole sublane groups."""
+    return topk % 8 == 0
+
+
 def _bytes3(x):
     """Base-256 digits (high first) of integers below 2^24 held in f32."""
     hi = jnp.floor(x / 65536)
@@ -134,6 +140,7 @@ def _kernel(*refs, zero_rows, tile_order):
     lanes = pl.cdiv(slots, _LANES) * _LANES
     slot = lax.broadcasted_iota(jnp.int32, (lanes, experts), 0).astype(f32)
     place = ((slot == sums[2:3]) & (active > 0)).astype(bf16)
+    # Exact in bf16: expert ids below 256 (unsupported_reason) and base-256 digits.
     expert_ids = lax.broadcasted_iota(jnp.int32, (1, experts), 1).astype(f32)
     vals = jnp.concatenate(
         [expert_ids, *_bytes3(first), *_bytes3(counts), jnp.zeros((1, experts), f32)]
@@ -334,7 +341,7 @@ def routing_tables(
     assert token_rows % _LANES == 0 and token_rows >= routes, token_rows
     assert scale_rows * _LANES >= routes, scale_rows
     tile_order = weights is not None
-    if tile_order and (topk % 8 or weights.shape != route_expert.shape):
+    if tile_order and not (writes_tiles(topk) and weights.shape == route_expert.shape):
         raise ValueError(f"tile order needs [T, K] weights, K % 8 == 0 (K={topk})")
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)

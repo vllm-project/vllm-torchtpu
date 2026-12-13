@@ -320,6 +320,7 @@ def get_page_and_slot(
     _, seq_id, pos, valid = _row_positions(num_tokens, seq_lens, query_start_loc)
 
     max_pages_per_seq = block_tables.size // seq_lens.shape[0]
+    assert max_pages_per_seq * seq_lens.shape[0] == block_tables.size
     safe_page_idx = jnp.clip(pos // page_size, 0, max_pages_per_seq - 1)
     # Indexes the flat table: a [num_seqs, max_pages] view is a relayout copy.
     entry = block_tables.reshape(-1)[seq_id * max_pages_per_seq + safe_page_idx]
