@@ -313,6 +313,7 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_TQ_FUSE_QK: bool = False
     TPU_PREFILL_GATHER_WINDOW_CACHE: bool = False
     TPU_PREFILL_GATHER_WINDOW_DIRECT: bool = False
+    TPU_PREFILL_GATHER_WINDOW_FAR_PAGES: int = 0
     TPU_KV_TRANSFER_PORT: str = "9100"
     TPU_SIDE_CHANNEL_PORT: str = "9600"
     TPU_NODE_ID: int = 0
@@ -1472,6 +1473,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # those nope rows to HBM nor does the attention read them back.
     "TPU_PREFILL_GATHER_WINDOW_DIRECT": env_bool(
         "TPU_PREFILL_GATHER_WINDOW_DIRECT", default=False
+    ),
+    # With TPU_PREFILL_GATHER_WINDOW_CACHE on the non-DCP SparseCore path: this
+    # many of each chunk's window pages hold the older pages most of its picks
+    # lie on (ranked on a sample of the picks) instead of the oldest pages of
+    # the newest band. 0 = the window is the newest band alone.
+    "TPU_PREFILL_GATHER_WINDOW_FAR_PAGES": env_int(
+        "TPU_PREFILL_GATHER_WINDOW_FAR_PAGES", 0
     ),
     # JAX platform selection (e.g., "tpu", "cpu", "proxy")
     "JAX_PLATFORMS": lambda: os.getenv("JAX_PLATFORMS", "").lower(),
