@@ -21,7 +21,8 @@ key against the first query row), the lane's valid keys, and the DCP scopes'
 `local_k_start` (NEW_TOKENS_ONLY) and `local_k_end` (CACHE_ONLY); without
 causality, only the valid keys count. It also checks that each static guard
 alone (a sliding window, DECODE, `ServingConfigs.vpu_diet` off) turns the skip
-off for a block every term passes.
+off for a block every term passes, and that the wrapper's `vpu_diet` reaches
+the MIXED kernel.
 """
 
 import itertools
@@ -30,6 +31,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.kernels.experimental.batched_rpa.rpa_test_utils import (
+    _sub_jaxprs,
+    rpa_kernels_of_a_16_token_bucket,
+)
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, kernel
 
 _BQ, _BKV, _NQ = 16, 256, 4
@@ -163,3 +168,22 @@ def test_each_static_guard_keeps_the_mask(guard):
         )
         assert not np.all(np.asarray(mask))
     assert kernel.block_fully_visible(stitch, step, cfgs) is None
+
+
+def _dots(jaxpr):
+    """The dot_generals in `jaxpr` and in every jaxpr below it."""
+    return sum(
+        1
+        if eqn.primitive.name == "dot_general"
+        else sum(_dots(sub) for sub in _sub_jaxprs(eqn))
+        for eqn in jaxpr.eqns
+    )
+
+
+def test_the_wrappers_vpu_diet_reaches_the_mixed_kernel():
+    # With the diet, MIXED traces its step twice, unmasked under
+    # pl.when(block_fully_visible) and masked under its negation; without
+    # it, once, masked. The kernels come in trace order: DECODE, MIXED.
+    _, plain = rpa_kernels_of_a_16_token_bucket(vpu_diet=False)
+    _, diet = rpa_kernels_of_a_16_token_bucket(vpu_diet=True)
+    assert _dots(diet.params["jaxpr"]) > _dots(plain.params["jaxpr"]) > 0
