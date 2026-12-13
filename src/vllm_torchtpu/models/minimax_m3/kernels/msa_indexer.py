@@ -573,7 +573,9 @@ def _fp8_query(q: jax.Array) -> tuple[jax.Array, jax.Array]:
     return _split_query(q * (_FP8_Q_MAX / amax)), amax * (1.0 / _FP8_Q_MAX)
 
 
-def _chunk_maxima_split(q_split, page_keys, num_pages, scale_cols=None) -> jax.Array:
+def _chunk_maxima_split(
+    q_split, page_keys, num_pages, scale_cols=None, scale_bcast=None
+) -> jax.Array:
     """`_chunk_maxima` for a query tile given as `_split_query`: one page per
     MXU row, ``[k_j | k_j] @ [hi | lo]^T`` (fp8 keys), a contraction of ``2 D``
     and ``Bq`` result columns per page, as paired pages have. `scale_cols`
@@ -586,7 +588,9 @@ def _chunk_maxima_split(q_split, page_keys, num_pages, scale_cols=None) -> jax.A
     slot's scale rounded to bf16, so a page maximum carries three bf16
     roundings (2^-8 relative each), well under the 4-bit keys' own
     quantization error. `ClassScores.score_bits` (the candidate picks' f32
-    keys) relies on these maxima being bf16 values.
+    keys) relies on these maxima being bf16 values. `scale_bcast`
+    (``[num_pages, S, 128]`` bf16) holds the scales already broadcast
+    across lanes, in place of `scale_cols`.
     """
     keys = [page_keys(j) for j in range(num_pages)]
     page_size = keys[0].shape[0]
@@ -596,14 +600,24 @@ def _chunk_maxima_split(q_split, page_keys, num_pages, scale_cols=None) -> jax.A
         (((1,), (1,)), ((), ())),
         preferred_element_type=jnp.float32,
     )  # [num_pages * S, Bq]
-    if scale_cols is None:
+    if scale_cols is None and scale_bcast is None:
         return jnp.max(s.reshape(num_pages, page_size, q_split.shape[0]), axis=1)
-    scales = scale_cols.astype(jnp.bfloat16)
-    scaled = [
-        s[j * page_size : (j + 1) * page_size].astype(jnp.bfloat16)
-        * scales[:, j : j + 1]
-        for j in range(num_pages)
-    ]
+    if scale_bcast is not None:
+        # Page j's slot scales already broadcast across 128 lanes in VMEM
+        # ([num_pages, S, 128] bf16), repeated over the lane blocks.
+        reps = q_split.shape[0] // scale_bcast.shape[-1]
+        scaled = [
+            s[j * page_size : (j + 1) * page_size].astype(jnp.bfloat16)
+            * jnp.concatenate([scale_bcast[j]] * reps, axis=1)
+            for j in range(num_pages)
+        ]
+    else:
+        scales = scale_cols.astype(jnp.bfloat16)
+        scaled = [
+            s[j * page_size : (j + 1) * page_size].astype(jnp.bfloat16)
+            * scales[:, j : j + 1]
+            for j in range(num_pages)
+        ]
     if num_pages % _SUBLANES or page_size % _BF16_SUBLANES:
         return jnp.concatenate(
             [jnp.max(x, axis=0, keepdims=True).astype(jnp.float32) for x in scaled],
@@ -902,6 +916,7 @@ def _kernel_v3(
     row_scale_ref=None,
     lead_only=None,
     lead_only_rows=0,
+    scale_bcast_ref=None,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -928,6 +943,13 @@ def _kernel_v3(
     in every step after step 0 issues its first page copies. `lead_only`
     (with `row_scale_ref` and `dyn_slot`, a traced bool): a full group's
     scores are needed for the first `lead_only_rows` query rows only.
+
+    `scale_bcast_ref` (``[2, chunk, S, 128]`` bf16, fp8 queries on folded
+    pages): each step's first chunk scales its scores by its pages' slot
+    scales already broadcast across lanes there. The previous step waits for
+    this step's pages and broadcasts them under its own matmuls; broadcast at
+    the body start, they held up the first chunk's maxima, whose popped
+    scores spilled meanwhile.
     """
     slots, pages_per_step, rows, head_dim = buf.shape
     ahead = slots - 1
@@ -1036,10 +1058,41 @@ def _kernel_v3(
         k_base, k_live = group(jnp.minimum(k, num_steps - 1))
         return k_base, jnp.where(k < num_steps, k_live, 0)
 
+    def chunk_scale_cols(slot, first, live, keep=True):
+        """Pages ``[first, first + chunk)``'s slot scales ``[S, chunk]`` f32;
+        stale VMEM past the request's end and unwritten slots get scale 0."""
+        scale_rows = jnp.concatenate(
+            [
+                pltpu.bitcast(buf[slot, first + j, rows - 1 :], jnp.float32)
+                for j in range(chunk)
+            ],
+            axis=0,
+        )  # [chunk, S]
+        page = first + jax.lax.broadcasted_iota(jnp.int32, scale_rows.shape, 0)
+        keep = jnp.isfinite(scale_rows) & (page < live) & keep
+        return jnp.where(keep, scale_rows, 0.0).T
+
+    def prep_scales(slot, live, par, after=None):
+        """The slot's first chunk's scales broadcast across 128 lanes into
+        `scale_bcast_ref[par]` (its pages waited for). `after` (a chunk's
+        maxima): an always-true mask computed from them orders the
+        broadcasts after that chunk, off the body's first matmuls."""
+        keep = True
+        if after is not None:
+            keep = (pltpu.bitcast(after[:, :128], jnp.int32) | 1) != 0
+        cols = chunk_scale_cols(slot, 0, live, keep).astype(jnp.bfloat16)
+        for j in range(chunk):
+            scale_bcast_ref[par, j] = jnp.broadcast_to(
+                cols[:, j : j + 1], scale_bcast_ref.shape[2:]
+            )
+
     @pl.when(step == 0)
     def _():
         for k in range(ahead):
             start(*ahead_group(k), range(pages_per_step), k)
+        if scale_bcast_ref is not None:
+            wait_pages(group(0)[1], 0)
+            prep_scales(0, group(0)[1], 0)
         if defer:
             entry0 = work_ref[0]
             defer_refs[0][...] = jnp.zeros(defer_refs[0].shape, jnp.float32)
@@ -1096,6 +1149,7 @@ def _kernel_v3(
         deferred=False,
         acc=None,
         lead_rows=0,
+        bcast=None,
     ):
         """Score pages ``[first, first + size)`` (default a chunk), issuing
         the ahead group's descriptors `share` among the first page pairs of
@@ -1156,21 +1210,10 @@ def _kernel_v3(
             return
         assert size == chunk, "split chunks need transposed scores"
 
-        if folded:
+        if folded and bcast is None:
             # Each page's slot scales as a column of one transpose for the
-            # chunk; stale VMEM past the request's end and unwritten slots
-            # get scale 0.
-            scale_rows = jnp.concatenate(
-                [
-                    pltpu.bitcast(buf[slot, first + j, rows - 1 :], jnp.float32)
-                    for j in range(chunk)
-                ],
-                axis=0,
-            )  # [chunk, S]
-            page = first + jax.lax.broadcasted_iota(jnp.int32, scale_rows.shape, 0)
-            scale_cols = jnp.where(
-                jnp.isfinite(scale_rows) & (page < live), scale_rows, 0.0
-            ).T  # [S, chunk]
+            # chunk.
+            scale_cols = chunk_scale_cols(slot, first, live)  # [S, chunk]
             if not fp8_q and not token_scores:
                 scale_cols = scale_cols.astype(jnp.bfloat16)
 
@@ -1195,12 +1238,15 @@ def _kernel_v3(
         else:
             maxima = _chunk_maxima_unpaired if unpaired else _chunk_maxima
         cols = pl.ds(0, lead_rows or block_q)
-        m = maxima(
-            q_ref[cols] if row_scale_ref is not None else q_pair,
-            page_keys,
-            chunk,
-            scale_cols if folded and (fp8_q or token_scores) else None,
-        )
+        if bcast is not None:
+            m = maxima(q_ref[cols], page_keys, chunk, scale_bcast=bcast)
+        else:
+            m = maxima(
+                q_ref[cols] if row_scale_ref is not None else q_pair,
+                page_keys,
+                chunk,
+                scale_cols if folded and (fp8_q or token_scores) else None,
+            )
         if row_scale_ref is not None:
             m = m * row_scale_ref[:, cols]
         elif row_scale is not None:
@@ -1209,6 +1255,7 @@ def _kernel_v3(
             o_ref[:, pl.ds(first, chunk)] = m.T
         else:
             o_ref[pl.ds(first, chunk), cols] = m
+            return m
 
     def flush_pending():
         """Write the pending chunk's maxima into its 128-lane group block
@@ -1250,8 +1297,17 @@ def _kernel_v3(
         request's last page (their scores are never read) and only issue
         their share of the ahead group's descriptors. `lead_rows`: score
         only the first query rows (`score_chunk`)."""
-        wait_pages(live, slot)
+        if scale_bcast_ref is None:
+            wait_pages(live, slot)
+        else:
+            # This step's pages were waited for a step ago; the next step's,
+            # issued a step ago, are waited for here so that its first
+            # chunk's scales are broadcast under this step's matmuls.
+            next1_slot = (step + 1) % slots
+            next1_live = ahead_group(step + 1)[1]
+            wait_pages(next1_live, next1_slot)
         done = []
+        gate_m = None
         acc = jnp.zeros((block_q, pages_per_step), jnp.float32) if lane_maxima else None
         if defer:
             # The previous step's last chunk (a dummy at step 0: chunk 0's
@@ -1265,12 +1321,24 @@ def _kernel_v3(
                 score_chunk(slot, c * chunk, pages, next_full, deferred=True)
             elif c < scored - 1 or (c == scored - 1 and not tail_split):
                 m = score_chunk(
-                    slot, c * chunk, pages, next_full, acc=acc, lead_rows=lead_rows
+                    slot,
+                    c * chunk,
+                    pages,
+                    next_full,
+                    acc=acc,
+                    lead_rows=lead_rows,
+                    bcast=(
+                        scale_bcast_ref.at[step % 2]
+                        if scale_bcast_ref is not None and c == 0
+                        else None
+                    ),
                 )
                 if lane_maxima:
                     acc = m
                 elif defer:
                     done.append(m)
+                if c == min(1, scored - 1):
+                    gate_m = m
             elif c == scored - 1:
                 # The last scored chunk as `tail`-page dots: the maxima
                 # still to do after its last matmul are one small dot's.
@@ -1301,6 +1369,9 @@ def _kernel_v3(
                 axis=1,
             ) if len(done) * chunk < pages_per_step else jnp.concatenate(done, axis=1)
             o_ref[pl.ds(row0, block_q), pl.ds(col0, pages_per_step)] = blk
+        if scale_bcast_ref is not None:
+            # (Past the grid: no pages, the broadcast is never read.)
+            prep_scales(next1_slot, next1_live, (step + 1) % 2, after=gate_m)
 
     # One straight-line body per slot and count of scored chunks, so that a
     # chunk's matmuls overlap the previous chunk's maxima.
@@ -1380,6 +1451,7 @@ def _kernel_v3_tiles(
     q_sems,  # DMA semaphores [2] of the query copies
     q_split,  # [tiles * Bq, 2 D] fp8 the lead tile's split query rows
     q_scale,  # [1, tiles * Bq] f32 their row scales
+    scale_bcast,  # [2, chunk, S, 128] bf16 the first chunk's broadcast slot scales
     *,
     tiles,
     **options,
@@ -1478,6 +1550,7 @@ def _kernel_v3_tiles(
         prologue=split_rows,
         lead_only=tile_count_ref[work_ref[step] >> _TILE_SHIFT] == 1,
         lead_only_rows=tile_q,
+        scale_bcast_ref=scale_bcast,
         **options,
     )
     count, cps = copies(step, parity)
@@ -1986,6 +2059,7 @@ def _class_scores(
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.VMEM((tiles_per_step * block_q, 2 * head_dim), jnp.float8_e4m3fn),
                 pltpu.VMEM((1, tiles_per_step * block_q), jnp.float32),
+                pltpu.VMEM((2, chunk, page_size, 128), jnp.bfloat16),
             ]
             pages = tile_pages if pages_per_tile else seq_pages
             operands = (
