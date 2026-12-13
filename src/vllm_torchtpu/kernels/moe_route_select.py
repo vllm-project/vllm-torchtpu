@@ -71,6 +71,13 @@ EST_US_PER_TOKEN = 0.004
 # on tpu7x); the kernel is 0.04-0.18 us faster at T <= 128 this way, 0.06-0.15
 # us slower at T >= 192 (anvil).
 _GATE_STREAMS_MAX_TOKENS = 128
+# The call's VMEM limit. XLA reserves a kernel's whole limit for the length of
+# the call, and without one a call reserves the default scoped limit (24-32
+# MiB), which memory-space assignment then cannot use to keep or prefetch
+# buffers across it. The kernel's own scratch needs ~0.25 MiB at 128 tokens
+# and ~1.2 MiB at 512 (deviceless tpu7x compiles, router + fold plan); its
+# operands are XLA's buffers, outside the limit.
+_VMEM_LIMIT_BYTES = 4 << 20
 
 
 def supported(num_tokens: int, num_experts: int, topk: int) -> bool:
@@ -420,6 +427,7 @@ def route_select(
         in_specs=in_specs,
         out_specs=tuple(out_specs),
         scratch_shapes=scratch,
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=_VMEM_LIMIT_BYTES),
         cost_estimate=(
             cost_estimate(t, logits.shape[1], router) if t <= EST_MAX_TOKENS else None
         ),
