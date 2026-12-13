@@ -187,7 +187,7 @@ def variants():
         args = inputs(t)
         r8, rsc = K.reference(*args, n_head=H, rope_dim=R)
         fns, ok = {}, {}
-        for v in ("f32", "bf16", "tok"):
+        for v in ("f32", "bf16", "tok", "dmajor"):
             for bt in (128, 256, 512):
                 fn = lambda q, c, s, v=v, bt=bt: K.indexer_q_prep(  # noqa: E731
                     q, c, s, n_head=H, rope_dim=R, variant=v, block_tokens=bt

@@ -103,7 +103,8 @@ DEFAULT_NUMERICS = Numerics()
 #           [tT, H, D] (a quarter of the bytes) and the scales concatenated.
 # j-70160033 (chained, v7x, all bit-exact): T=4096 f32 86.4 / bf16 60.5 / tok
 # 63.4 us; T=1024 f32 26.5 / bf16 18.1 / tok 21.2 us (best block each).
-# Token counts that are not a multiple of DMAJOR_SUB_TOKENS run "bf16".
+# "dmajor" needs 128-token blocks, default numerics and rope_dim < head_dim;
+# anything else runs "bf16".
 DEFAULT_VARIANT = "dmajor"
 DMAJOR_SUB_TOKENS = 128
 
@@ -320,7 +321,9 @@ def indexer_q_prep(
         c = jnp.pad(c, ((0, pad), (0, 0)))
         s = jnp.pad(s, ((0, pad), (0, 0)))
     rows = num_tokens + pad
-    if variant == "dmajor" and rows % DMAJOR_SUB_TOKENS:
+    if variant == "dmajor" and (
+        rows % DMAJOR_SUB_TOKENS or numerics != DEFAULT_NUMERICS or rope_dim == head_dim
+    ):
         variant = "bf16"
     if block_tokens is None and variant == "dmajor":
         # A 128-token grid step costs ~0.5 us of pipeline overhead (removal
@@ -329,8 +332,8 @@ def indexer_q_prep(
     elif block_tokens is None:
         block_tokens = 512 if rows > 1024 else 256
     bt = _block_tokens(rows, block_tokens)
-    if variant == "dmajor":
-        assert bt % DMAJOR_SUB_TOKENS == 0, (bt, rows)
+    if variant == "dmajor" and bt % DMAJOR_SUB_TOKENS:
+        variant = "bf16"
     q_max = float(jnp.finfo(quant_dtype).max)
     q8, scale = pl.pallas_call(
         functools.partial(
