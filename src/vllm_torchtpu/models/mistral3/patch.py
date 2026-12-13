@@ -57,6 +57,7 @@ layer's input norm and its `qkv_proj` then run in the MLP's call too, whose
 
 from __future__ import annotations
 
+import dataclasses
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -67,6 +68,7 @@ from vllm.distributed import (
     tensor_model_parallel_reduce_scatter,
 )
 from vllm.model_executor.layers.activation import SiluAndMul
+from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -90,6 +92,10 @@ from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
     ordered_after,
     register_ordered_after_op,
 )
+from vllm_torchtpu.layers.adapter.custom_ops.query_rows_metadata_op import (
+    query_rows_metadata,
+    register_query_rows_metadata_ops,
+)
 from vllm_torchtpu.layers.adapter.custom_ops.rope_qkv_op import (
     register_rope_qkv_ops,
     rope_qkv_rows,
@@ -101,6 +107,9 @@ from vllm_torchtpu.layers.adapter.linear_common import (
 )
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+    get_vllm_model_wrapper_context,
+)
 from vllm_torchtpu.rope_in_graph import RopeInGraphSpec, eval_spec_cos_sin
 
 if TYPE_CHECKING:
@@ -240,6 +249,55 @@ def _attention_input_views(
         kv_rows[..., :head_dim],
         kv_rows[..., head_dim:],
     )
+
+
+def _chunk_attention(
+    attn: MistralAttention,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    positions: torch.Tensor,
+    block: int,
+) -> torch.Tensor:
+    """Attention of row block `block` of the step, whose queries, keys and
+    values are `q`, `k` and `v` and whose positions are `positions`: the
+    backend's kernel on the step's metadata cut to those rows
+    (`query_rows_metadata`). Run in row order."""
+    metadata, layer, kv_cache, _ = get_attention_context(attn.attn.layer_name)
+    # The other buckets' traces first use these graph inputs in the backend's
+    # kernel call (`PallasAttentionBackendImpl.forward`), in its argument
+    # order; use them so here too, so this trace lifts them in that order:
+    # shape_variants hands buckets only between traces with the same graph
+    # inputs. A block-major pool's kernel takes the bundle and the layer's
+    # index in place of the layer's cache.
+    bundle = get_vllm_model_wrapper_context().kv_cache_bundle
+    caches = (
+        (kv_cache,) if bundle is None else (bundle, layer.impl._bundle_layer_idx_tensor)
+    )
+    for t in (
+        *caches,
+        metadata.seq_lens,
+        metadata.block_tables,
+        metadata.query_start_loc,
+        metadata.request_distribution,
+    ):
+        t.view(t.shape)
+    seq_lens, block_tables, query_start_loc, distribution = query_rows_metadata(
+        metadata.seq_lens,
+        metadata.block_tables,
+        metadata.query_start_loc,
+        metadata.request_distribution,
+        positions,
+        block,
+    )
+    rows_metadata = dataclasses.replace(
+        metadata,
+        seq_lens=seq_lens,
+        block_tables=block_tables,
+        query_start_loc=query_start_loc,
+        request_distribution=distribution,
+    )
+    return layer.impl.forward(layer, q, k, v, kv_cache, rows_metadata)
 
 
 def _mlp_stream_sites(mlp: MistralMLP) -> bool:
@@ -651,7 +709,8 @@ def _patched_layer_init(self: MistralDecoderLayer, *args: Any, **kwargs: Any) ->
     if _building.enabled and _supports_sequence_parallel(self):
         fp8_linear_op.register_fp8_linear_ops()
         register_ordered_after_op()
-        register_rope_qkv_ops(_SP_NUM_CHUNKS)
+        register_rope_qkv_ops(1)
+        register_query_rows_metadata_ops(_SP_NUM_CHUNKS)
     else:
         _building.enabled = False
     if _building.norm_linear and _supports_norm_linear(self):
@@ -731,8 +790,7 @@ def _sequence_parallel_forward(
             chunk_tokens, attn.num_heads, attn.num_kv_heads, attn.head_dim
         )
     )
-    # (q, kv) in the attention kernel's input layouts, filled chunk by chunk.
-    attn_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
+    attn_chunks: list[torch.Tensor] = []
     for i, h in enumerate(hidden_chunks):
         if rows_prev is not None:
             # Chunk i quantizes after chunk i-1's all-gather, so XLA does not
@@ -753,22 +811,38 @@ def _sequence_parallel_forward(
         # every other trace first uses it after the qkv weights.
         chunk_positions = _row_chunk(positions, num_chunks, i)
         cos_sin = _cos_sin_rows(attn, chunk_positions, qkv)
-        attn_inputs = rope_qkv_rows(qkv, cos_sin, attn_inputs, i, num_chunks)
-    if attn_inputs is not None:
-        attn_out = attn.attn(*_attention_input_views(*attn_inputs))
-    else:
-        attn_out = _attention_output(attn, positions, torch.cat(qkv_chunks))
+        # Each chunk's attention runs on its own query rows (its keys follow
+        # the earlier chunks' in the cache), so a chunk's o_proj and
+        # reduce-scatter need only its own rows of the previous layer.
+        attn_inputs = rope_qkv_rows(qkv, cos_sin, None, 0, 1)
+        attn_chunks.append(
+            _chunk_attention(
+                attn, *_attention_input_views(*attn_inputs), chunk_positions, i
+            )
+        )
+    if not rope_rows:
+        attn_chunks = list(
+            _row_chunks(
+                _attention_output(attn, positions, torch.cat(qkv_chunks)), num_chunks
+            )
+        )
     assert attn.o_proj.quant_method is not None
     assert mlp.down_proj.quant_method is not None
     outputs: list[torch.Tensor] = []
     mlp_rows_prev: torch.Tensor | None = None
-    for i, a in enumerate(_row_chunks(attn_out, num_chunks)):
+    for i, a in enumerate(attn_chunks):
         partial = attn.o_proj.quant_method.apply(attn.o_proj, a, None)
         if mlp_rows_prev is not None:
             # Chunk i's reduce-scatter after chunk i-1's MLP all-gather (so
             # after chunk i-1's reduce-scatter, which XLA would otherwise
             # combine it with): it then runs beside chunk i-1's MLP matmuls.
             partial = ordered_after(partial, mlp_rows_prev)
+        elif rope_rows:
+            # Chunk 0's attention ends before the last chunk's qkv all-gather:
+            # its reduce-scatter waits for that gather rather than delaying it
+            # (and the attention of the chunks after it) on the SparseCore.
+            assert rows_prev is not None
+            partial = ordered_after(partial, rows_prev)
         h = tensor_model_parallel_reduce_scatter(partial, 0)
         h, residuals[i] = layer.post_attention_layernorm(h, residuals[i])
         mlp_rows_prev, mlp_scales = dense_sequence_parallel.quantize_all_gather(
