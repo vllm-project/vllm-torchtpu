@@ -424,6 +424,8 @@ def test_prepare_draft_inputs_pcp_mtp_seeds_request_major_then_localizes(
         requests={},
         num_tokens_paddings=[16, 32],
         _dp_lockstep_enabled=lambda: False,
+        _registered_h2d_sources=set(),
+        _unfenced_h2d_sources=[],
     )
     plan = _rank0_pcp_plan()
     request_major = torch.tensor(
@@ -493,6 +495,8 @@ def test_prepare_draft_inputs_all_layout_keeps_device_seed_gathers(device, monke
         requests={},
         num_tokens_paddings=[16, 32],
         _dp_lockstep_enabled=lambda: False,
+        _registered_h2d_sources=set(),
+        _unfenced_h2d_sources=[],
     )
     chunk = _make_chunk(
         input_ids=torch.tensor(

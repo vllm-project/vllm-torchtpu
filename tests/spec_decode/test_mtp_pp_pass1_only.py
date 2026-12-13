@@ -322,6 +322,9 @@ def _prefill_run(
         _unified_kv_layout=False,
         # TPU_H2D_REUSE_STEADY's upload on the two-pass path (a plain copy).
         _upload_unless_unchanged=lambda slot, host, device=None: host.to("cpu"),
+        # stage_h2d_upload's bookkeeping (the device_seed path's uploads).
+        _registered_h2d_sources=set(),
+        _unfenced_h2d_sources=[],
     )
     proposer._draft_attn_layer_names = {DRAFT_LAYER}
     proposer.draft_model = _ToyDraft(world)
@@ -382,8 +385,8 @@ def test_pass1_only_writes_every_row_like_the_single_pass(
     monkeypatch, num_chunks, return_device
 ):
     """Pass 1 alone leaves the draft caches the single full pass leaves,
-    the full layer never runs, the writes are materialized once before
-    propose returns (nothing else roots them), and the drafts are
+    the full layer never runs, the writes are enqueued once, without a wait,
+    before propose returns (nothing else roots them), and the drafts are
     placeholders of the usual shape."""
     opts = dict(num_chunks=num_chunks, return_device=return_device)
     ref = _prefill_run(monkeypatch, pass1_only=False, **opts)
@@ -397,7 +400,7 @@ def test_pass1_only_writes_every_row_like_the_single_pass(
     assert torch.equal(new.world.kv, ref.world.kv)
     assert torch.equal(new.world.idx, ref.world.idx)
     # One full materialization, with no tensors named, after every chunk.
-    assert new.syncs == [((), {}, num_chunks)]
+    assert new.syncs == [((), {"wait": False}, num_chunks)]
     if return_device:
         assert isinstance(new.drafts, torch.Tensor)
         assert new.drafts.dtype == torch.int32
@@ -427,7 +430,7 @@ def test_pass1_only_holds_with_the_two_pass_gate_set(monkeypatch, num_chunks):
     assert new.world.step0_rows_seen == []
     assert torch.equal(new.world.kv, control.world.kv)
     assert torch.equal(new.world.idx, control.world.idx)
-    assert new.syncs == [((), {}, num_chunks)]
+    assert new.syncs == [((), {"wait": False}, num_chunks)]
 
 
 def test_pass1_only_logs_its_serving_evidence_once(monkeypatch):
