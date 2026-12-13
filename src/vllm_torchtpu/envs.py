@@ -128,6 +128,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_DENSE_FFN_PER_PIECE: bool = False
     TPU_MINIMAX_M3_SP_ATTN_PIECES: bool = False
     TPU_MINIMAX_M3_SP_KV_FIRST_MIN_TOKENS: int = 8192
+    TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS: int = 1024
     TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS: int = 1024
     TPU_MINIMAX_M3_FFN_AG_PIECES: int = 1
     TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS: int = 8192
@@ -1214,6 +1215,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # query product (same bits). 0 = off.
     "TPU_MINIMAX_M3_SP_KV_FIRST_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_KV_FIRST_MIN_TOKENS", 8192
+    ),
+    # SP steps of at least this many tokens run the attention input's e4m3
+    # all-gather and the qkv product as one Pallas call
+    # (kernels/collectives/ag_matmul_e4m3.py) that multiplies each row block
+    # as it lands, instead of an all-gather the TensorCore waits for and a
+    # product after it (same bits; 8-TC bench, per layer: T=8192 304 -> 220 us,
+    # 2048 87 -> 66 us, 1024 49 -> 41 us). Needs TPU_MINIMAX_M3_SP_E4M3_QKV,
+    # TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER and qar_reduce_scatter armed
+    # (TPU_MINIMAX_M3_SP_QRS: its ring and table). 0 = off.
+    "TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS", 1024
     ),
     # Head-parallel steps of at least this many tokens (K29 "kvhm" group
     # gather) send their K/V rows across the DCP group KV all-gather as the

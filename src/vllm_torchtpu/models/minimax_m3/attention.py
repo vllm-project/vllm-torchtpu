@@ -42,7 +42,7 @@ from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import index_reuse as msa_index_reuse
-from vllm_torchtpu.models.minimax_m3 import sp_o_proj
+from vllm_torchtpu.models.minimax_m3 import sp_ag_qkv, sp_o_proj
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, msa_fp4
 from vllm_torchtpu.models.minimax_m3.ops.msa import (
     get_msa_dcp_op,
@@ -623,7 +623,21 @@ class MiniMaxM3SparseAttention(nn.Module):
             out = [self._qkv(p, cols) for p in pieces]
             return out[0] if len(out) == 1 else _step_rows(out)
 
-        kv = project(slice(self.q_size, None))
+        return self._kv_first_norm_rope(
+            positions,
+            lambda: project(slice(self.q_size, None)),
+            lambda: project(slice(None, self.q_size)),
+        )
+
+    def _kv_first_norm_rope(
+        self,
+        positions: torch.Tensor,
+        kv_columns: Callable[[], torch.Tensor],
+        q_columns: Callable[[], torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`_kv_first_heads`' norm + rope of qkv_proj's KV columns, then of its
+        query columns, each made by its callable when needed."""
+        kv = kv_columns()
         cos_sin, weight = norm_rope_inputs(
             kv,
             positions,
@@ -635,7 +649,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             getattr(self, norm_hoist.QK_TABLE, None),
         )
         k, v, index_q, index_k = self.norm_rope_kv_op(kv, cos_sin, weight)
-        q = self.norm_rope_q_op(project(slice(None, self.q_size)), cos_sin, weight)
+        q = self.norm_rope_q_op(q_columns(), cos_sin, weight)
         return q, k, v, index_q, index_k
 
     def forward(
@@ -653,12 +667,29 @@ class MiniMaxM3SparseAttention(nn.Module):
 
         ``hidden_states`` may come as e4m3 rows with per-row f32 scales
         (an SP step's e4m3 all-gather), which qkv_proj contracts as e4m3, or
-        as a list of such gathered row pieces (model.py `_norm_gather_pieces`).
+        as a list of such gathered row pieces (model.py `_norm_gather_pieces`),
+        or as this rank's un-gathered e4m3 rows (`sp_ag_qkv.ShardRows`), which
+        qkv_proj gathers itself.
         ``project=False`` returns this rank's heads before o_proj; with
         ``row_amax`` also their rows' max |x| (f32 [T, 1]) where the attention
         op computed it, else None. ``qkv`` (with hidden_states None) is
         qkv_proj's output, already computed (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR)."""
-        if qkv is None and self._kv_first(hidden_states):
+        ag_split = False
+        if isinstance(hidden_states, sp_ag_qkv.ShardRows):
+            # The rows' all-gather runs inside qkv_proj (`sp_ag_qkv`), with the
+            # query and KV columns as two outputs where `_kv_first` would split.
+            tp = get_tensor_model_parallel_world_size()
+            num_tokens = hidden_states.q.shape[0] * tp
+            ag_split = self.dcp_size > 1 and kv_first_step(num_tokens)
+            if ag_split:
+                q_cols, kv_cols = sp_ag_qkv.ag_qkv(self, hidden_states, split=True)
+            else:
+                (qkv,) = sp_ag_qkv.ag_qkv(self, hidden_states, split=False)
+        if ag_split:
+            q, k, v, index_q, index_k = self._kv_first_norm_rope(
+                positions, lambda: kv_cols, lambda: q_cols
+            )
+        elif qkv is None and self._kv_first(hidden_states):
             q, k, v, index_q, index_k = self._kv_first_heads(positions, hidden_states)
         else:
             if qkv is None and isinstance(hidden_states, list):

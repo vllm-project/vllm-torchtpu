@@ -376,9 +376,10 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/vllm/kimi_k3/collective_ops.py",
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
     # MiniMax-M3 MSA kernels and custom-op wrappers (models/minimax_m3/ops:
-    # msa.py, qk_norm_rope.py, sp_norm.py), plus SP o_proj JAX bodies.
+    # msa.py, qk_norm_rope.py, sp_norm.py), plus SP o_proj and qkv JAX bodies.
     "vllm_torchtpu/models/minimax_m3/kernels",
     "vllm_torchtpu/models/minimax_m3/ops",
+    "vllm_torchtpu/models/minimax_m3/sp_ag_qkv.py",
     "vllm_torchtpu/models/minimax_m3/sp_o_proj.py",
 )
 

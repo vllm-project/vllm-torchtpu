@@ -6728,6 +6728,11 @@ class TPUModelRunner(GPUModelRunner):
                 from vllm_torchtpu.models.minimax_m3 import sp_o_proj
 
                 sp_o_proj.arm_exchange()
+            if envs.TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS > 0:
+                # After the Pallas all-reduce: the op runs over its mesh.
+                from vllm_torchtpu.models.minimax_m3 import sp_ag_qkv
+
+                sp_ag_qkv.arm(self.model)
         if envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS > 0:
             # After the Pallas all-reduce: Kernel A runs over its mesh and rank.
             from vllm_torchtpu.models.minimax_m3 import mega_moe

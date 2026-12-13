@@ -53,6 +53,7 @@ from vllm_torchtpu.models.minimax_m3 import (
     norm_hoist,
     quant,
     residual_ar,
+    sp_ag_qkv,
     sp_o_proj,
 )
 from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3SparseAttention
@@ -260,6 +261,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
             None
         ),
         words: bool = False,
+        shard_rows: bool = False,
     ) -> tuple[torch.Tensor, object]:
         """(shard + update, all-gathered norm(shard + update)): one fused pass
         over the shard when it feeds an e4m3 gather and an update is pending.
@@ -269,7 +271,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
         ``words`` (with ``route``, `MiniMaxM3MoE.gathers_words`): those rows
         are gathered as int32 words [T, H / 4] (`sp_norm.col_words`); with
         TPU_MINIMAX_M3_SP_FP4_GATHER they travel in `fp4_rows`' 4-bit format
-        and are unpacked to those words after the gather."""
+        and are unpacked to those words after the gather. ``shard_rows``
+        (with ``fp8``) returns the e4m3 rows and scales un-gathered, as
+        `sp_ag_qkv.ShardRows`, for a consumer that gathers them itself."""
         fused = envs.TPU_MINIMAX_M3_SP_FUSED_NORM and _fits_sp_norm(shard)
         if words and update is not None and fp8 and fused and e4m3_out:
             weight = norm_hoist.gemma_weight(norm)
@@ -303,6 +307,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
             if not fp8:
                 return shard, tensor_model_parallel_all_gather(normed, 0)
             q, scale = _quantize_rows(normed)
+        if shard_rows:
+            return shard, sp_ag_qkv.ShardRows(q, scale)
         local = route(q, scale) if route is not None and e4m3_out else None
         if local is not None:
             q, scale, (weights, ids) = _gather_rows_e4m3_with(
@@ -337,7 +343,16 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 shard = _reduce_scatter_rows(attn + hidden_states / self.tp_size)
         else:
             attn_pieces = envs.TPU_MINIMAX_M3_SP_ATTN_PIECES or _ag_pieces_on()
-            gather = self._norm_gather_pieces if attn_pieces else self._norm_gather
+            if attn_pieces:
+                gather = self._norm_gather_pieces
+            else:
+                # The gather may run inside qkv_proj (`sp_ag_qkv`).
+                gather = functools.partial(
+                    self._norm_gather,
+                    shard_rows=sp_ag_qkv.applies(
+                        self.self_attn, shard.shape[0] * self.tp_size
+                    ),
+                )
             shard, normed = gather(
                 self.input_layernorm,
                 shard,
