@@ -193,7 +193,7 @@ def test_min_tokens_xla_path_bit_exact(vllm_config_context, t):
     assert mm == (0, 0, 0)
 
 
-@pytest.mark.parametrize("variant", ["f32", "bf16", "tok"])
+@pytest.mark.parametrize("variant", ["f32", "bf16", "tok", "dmajor"])
 @pytest.mark.parametrize("t", [1024, 4096])
 def test_variants_bit_exact(vllm_config_context, variant, t):
     """Every kernel body variant reproduces the compiled torch path."""

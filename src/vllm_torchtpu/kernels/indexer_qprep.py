@@ -24,9 +24,9 @@ which XLA runs as four passes over a 32 MB (T = 4096) tensor: a relayout of
 amax pass and a convert pass. Here every ``(token, head)`` row is done in
 VMEM in one read of ``q`` and one write of ``q8``: a ``[tT, H*D]`` block is
 cut into its ``H`` lane tiles (a head is exactly one 128-lane tile, so the
-cut is free), stacked head-major and transposed to ``[tT, H, D]`` in
-registers -- the inverse of what the score kernel's ``transpose_to_head_major``
-does to its q block -- then roped, reduced and cast.
+cut is free), each roped, reduced and cast (see the body variants below),
+and the heads interleaved into ``[tT, H, D]`` -- the inverse of what the
+score kernel's ``transpose_to_head_major`` does to its q block.
 
 Numerics: the step-by-step roundings of the torch path are switches
 (``Numerics``) because XLA may keep a bf16 intermediate in f32 inside a
@@ -87,6 +87,12 @@ class Numerics:
 DEFAULT_NUMERICS = Numerics()
 
 # Kernel body variants (same values; `tests/kernels/bench_indexer_qprep.py`):
+#   "dmajor": per head, the [tT, D] tile is transposed to [D, tT] (tokens on
+#           lanes): the rope's half swap is a choice of sublane rows, the
+#           (token, head) amax a reduction over sublanes with a lane-dense
+#           result, every elementwise op runs on whole bf16 registers; the
+#           clipped tile is transposed back, cast to fp8 and the heads
+#           interleaved into [tT, H, D]. Blocks of 128 tokens.
 #   "f32":  transpose the block to [tT, H, D] in f32, all math in f32 with
 #           explicit bf16 roundings.
 #   "bf16": transpose in bf16, elementwise math in bf16 (each op rounds, which
@@ -96,7 +102,9 @@ DEFAULT_NUMERICS = Numerics()
 #           [tT, H, D] (a quarter of the bytes) and the scales concatenated.
 # j-70160033 (chained, v7x, all bit-exact): T=4096 f32 86.4 / bf16 60.5 / tok
 # 63.4 us; T=1024 f32 26.5 / bf16 18.1 / tok 21.2 us (best block each).
-DEFAULT_VARIANT = "bf16"
+# Token counts that are not a multiple of DMAJOR_BLOCK_TOKENS run "bf16".
+DEFAULT_VARIANT = "dmajor"
+DMAJOR_BLOCK_TOKENS = 128
 
 
 def _bf16(x):
@@ -168,6 +176,31 @@ def _quant_rows_bf16(y, q_max: float, quant_dtype):
     return v.astype(quant_dtype), scale_f
 
 
+def _dmajor_kernel(
+    x_ref, c_ref, s_ref, q_ref, scale_ref, *, n_head, head_dim, rope_dim, q_max
+):
+    """The "dmajor" body: `rope_rows` and `_quant_rows_bf16`'s ops, in the same
+    order on the same bf16 values, on each head's transposed [D, tT] tile."""
+    half = rope_dim // 2
+    recip = jnp.bfloat16(float(ml_dtypes.bfloat16(1.0 / q_max)))
+    c, s = c_ref[...].T, s_ref[...].T
+    qs, scales = [], []
+    for h in range(n_head):
+        x = x_ref[:, h * head_dim : (h + 1) * head_dim].T
+        rot = jnp.concatenate([x[half:rope_dim], x[:half], x[rope_dim:]], axis=0)
+        y = x * c + rot * s
+        amax = jnp.max(jnp.abs(y), axis=0, keepdims=True)
+        scale = amax * recip
+        scale_f = scale.astype(jnp.float32)
+        inv = (jnp.float32(1.0) / scale_f).astype(jnp.bfloat16)
+        inv = jnp.where(scale == 0, jnp.bfloat16(0), inv)
+        v = jnp.clip(y * inv, jnp.bfloat16(-q_max), jnp.bfloat16(q_max))
+        qs.append(v.T.astype(q_ref.dtype))
+        scales.append(scale_f)
+    q_ref[...] = jnp.stack(qs, axis=0).transpose(1, 0, 2)
+    scale_ref[...] = jnp.concatenate(scales, axis=0).T
+
+
 def _kernel(
     x_ref,
     c_ref,
@@ -184,6 +217,20 @@ def _kernel(
 ):
     """One ``[tT, H*D]`` block -> fp8 ``[tT, H, D]`` + f32 scales ``[tT, H]``."""
     t = x_ref.shape[0]
+    if variant == "dmajor":
+        assert numerics == DEFAULT_NUMERICS, numerics
+        _dmajor_kernel(
+            x_ref,
+            c_ref,
+            s_ref,
+            q_ref,
+            scale_ref,
+            n_head=n_head,
+            head_dim=head_dim,
+            rope_dim=rope_dim,
+            q_max=q_max,
+        )
+        return
     if variant in ("bf16", "tok"):
         assert numerics == DEFAULT_NUMERICS or numerics == dataclasses.replace(
             DEFAULT_NUMERICS, y_bf16=False
@@ -269,7 +316,11 @@ def indexer_q_prep(
         c = jnp.pad(c, ((0, pad), (0, 0)))
         s = jnp.pad(s, ((0, pad), (0, 0)))
     rows = num_tokens + pad
-    if block_tokens is None:
+    if variant == "dmajor" and rows % DMAJOR_BLOCK_TOKENS:
+        variant = "bf16"
+    if block_tokens is None and variant == "dmajor":
+        block_tokens = DMAJOR_BLOCK_TOKENS
+    elif block_tokens is None:
         block_tokens = 512 if rows > 1024 else 256
     bt = _block_tokens(rows, block_tokens)
     q_max = float(jnp.finfo(quant_dtype).max)
