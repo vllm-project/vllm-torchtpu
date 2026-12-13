@@ -2435,18 +2435,19 @@ def _head_parallel_attend(
 
 def attend_and_merge(*args, row_amax: bool = False, **kwargs):
     """`_attend_and_merge`. `row_amax`: returns ``(out, amax)``, ``amax`` f32
-    ``[T, 1]`` each row's max |out| (`sp_quant_rows.row_amax` of ``out [T, Hl
-    * D]``; o_proj's e4m3 row scales start from it), from the unrotation
-    kernel where it runs (`merge_decode_rows_landed`)."""
+    each row's max |out| (`sp_quant_rows.row_amax` of ``out [T, Hl * D]``;
+    o_proj's e4m3 row scales start from it) shaped `sp_quant_rows.amax_shape`,
+    from the unrotation kernel where it runs (`merge_decode_rows_landed`)."""
     out = _attend_and_merge(*args, row_amax=row_amax, **kwargs)
     if isinstance(out, tuple):  # (out, amax) from the unrotation kernel
         rows, amax = out
-        if not row_amax or amax.shape != (rows.shape[0], 1):
+        if not row_amax or amax.shape != sp_quant_rows.amax_shape(rows.shape[0]):
             raise ValueError(f"row amax {amax.shape} of {rows.shape} rows")
         return out
     if not row_amax:
         return out
-    return out, sp_quant_rows.row_amax(out.reshape(out.shape[0], -1))
+    amax = sp_quant_rows.row_amax(out.reshape(out.shape[0], -1))
+    return out, amax.reshape(sp_quant_rows.amax_shape(out.shape[0]))
 
 
 def _attend_and_merge(

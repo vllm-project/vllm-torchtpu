@@ -35,6 +35,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_fp4,
     msa_indexer,
     msa_write,
+    sp_quant_rows,
 )
 
 _KV_CACHE_ARG = 5
@@ -2867,7 +2868,7 @@ def _get_msa_dcp_heads_indexed_op(
     op.register_fake(
         lambda dcp_rank, q, *args: (
             torch.empty_like(q),
-            q.new_empty((q.shape[0], 1), dtype=torch.float32),
+            q.new_empty(sp_quant_rows.amax_shape(q.shape[0]), dtype=torch.float32),
         )
     )
     return op

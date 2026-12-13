@@ -19,7 +19,8 @@ flight and with a window of 2. Only the f32 accumulation order differs, so
 the outputs agree to a few bf16 roundings. Given the bf16 rows and their
 scales (TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_QUANT), the kernel's own
 quantization gives the bits of the "2k" pass followed by the kernel, also
-when the kernel exchanges the scales itself."""
+when the kernel exchanges the scales itself and when it looks the scales of
+the rows' amax up (`sp_quant_rows.scale_table`)."""
 
 import os
 import subprocess
@@ -150,9 +151,16 @@ _QUANT = textwrap.dedent(
         return X.exchange_o_proj(x.reshape(E, rows, K), None, rank[0], w, s,
                                  q_scale=scale.reshape(E, rows, 1), **kw)
 
+    table = Q.scale_table(Q.scale_table_input())
+
+    def scales_looked_up(rank, x, w, s):
+        amax = Q.row_amax(x, interpret=True).reshape(Q.amax_shape(x.shape[0]))
+        return X.exchange_o_proj(x.reshape(E, rows, K), None, rank[0], w, s,
+                                 q_scale=amax.reshape(E, rows), scale_table=table, **kw)
+
     want = np.asarray(sm(two_pass)(ranks, attn, wrot, s))
     assert np.abs(want.astype(np.float32)).max() > 0
-    for f in (in_kernel, scales_in_kernel):
+    for f in (in_kernel, scales_in_kernel, scales_looked_up):
         got = np.asarray(sm(f)(ranks, attn, wrot, s))
         bad = int((want.view(np.uint16) != got.view(np.uint16)).sum())
         assert bad == 0, (f.__name__, bad)

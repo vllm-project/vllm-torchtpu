@@ -49,6 +49,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.models.minimax_m3.kernels import sp_quant_rows
+
 TOKENS_PER_WORD = 8
 INT4_MAX = 7
 SCALE_ROWS = 8
@@ -320,9 +322,20 @@ def _scatter_rows(o_ref, parts, src_ref, count, base):
     jax.lax.fori_loop(0, count, body, 0)
 
 
-def _row_amax(o):
-    """max |o| along the rows' lanes, f32 ``[rows, 1]``."""
-    return jnp.max(jnp.abs(o.astype(jnp.float32)), axis=-1, keepdims=True)
+def _lanes_max(top):
+    """Each row's max of ``top [rows, 128]``, f32 ``[1, rows]`` (rows on
+    lanes, `sp_quant_rows.amax_shape`'s layout)."""
+    return jnp.max(jnp.transpose(top.astype(jnp.float32)), axis=0, keepdims=True)
+
+
+def _row_amax(o, heads: int, n: int):
+    """`_lanes_max` of max |o| over the ``heads`` column blocks of ``o [rows,
+    heads * n]``."""
+    top = None
+    for i in range(heads):
+        m = jnp.abs(o[:, i * n : (i + 1) * n])
+        top = m if top is None else jnp.maximum(top, m)
+    return _lanes_max(top)
 
 
 def _hadamard_split_rows_kernel(
@@ -339,7 +352,8 @@ def _hadamard_split_rows_kernel(
     rows where ``row < n[0]``; else rows ``src[p]`` for ``p < n[1]`` (a
     scatter, `merge_decode_rows_flat`'s other branch). ``to_hbm``: ``o`` is
     the whole output in HBM, each block written from a VMEM slot by its own
-    DMA. ``amax``: also each row's max |o| (``a [rows, 1]`` f32)."""
+    DMA. ``amax``: also each row's max |o|, row ``step`` of ``a [steps,
+    rows]`` f32 (resident)."""
     refs = list(refs)
     d_ref = refs.pop(0) if merge else None
     a_ref = refs.pop(1) if amax else None
@@ -383,10 +397,10 @@ def _hadamard_split_rows_kernel(
             # |x| and max are exact in the rows' own dtype (and cheaper there).
             m = jnp.abs(v)
             top = m if top is None else jnp.maximum(top, m)
+    step0 = pl.program_id(0)
     if amax:
-        a_ref[...] = jnp.max(top.astype(jnp.float32), axis=-1, keepdims=True)
+        a_ref[pl.ds(step0, 1), :] = _lanes_max(top)
     if merge:
-        step0 = pl.program_id(0)
         head_major = len(d_ref.shape) == 3
 
         @pl.when((step0 == 0) & (n_ref[0] > 0))
@@ -400,7 +414,7 @@ def _hadamard_split_rows_kernel(
             else:
                 o_ref[:d, :] = jnp.where(live, d_ref[...], o_ref[:d, :])
             if amax:
-                a_ref[:d, :] = _row_amax(o_ref[:d, :])
+                a_ref[pl.ds(0, 1), :] = _row_amax(o_ref[...], heads, n)
 
         @pl.when(n_ref[1] > 0)
         def _():
@@ -410,7 +424,7 @@ def _hadamard_split_rows_kernel(
                 parts = [(d_ref, slice(None))]
             _scatter_rows(o_ref, parts, src_ref, n_ref[1], step0 * rows)
             if amax:
-                a_ref[...] = _row_amax(o_ref[...])
+                a_ref[pl.ds(step0, 1), :] = _row_amax(o_ref[...], heads, n)
 
     if to_hbm:
         copy(step, slot).start()
@@ -481,9 +495,10 @@ def unrotate_split_rows(
     ``decode`` ``(d [D, Hl * D], n, src [D])``: rows ``src[p]``, ``p < n``,
     are ``d[p]`` instead (`merge_decode_rows_flat`); ``d`` may come
     head-major, ``[Hl, D, 128]``. ``to_hbm``: the rows are written to HBM
-    (their consumer's memory). ``amax``: returns ``(rows, max |rows| f32
-    [T, 1])`` (`sp_quant_rows.row_amax`). ``counts``: `decode_merge_counts`
-    of ``decode``, computed by the caller."""
+    (their consumer's memory). ``amax``: returns ``(rows, max |rows| f32)``
+    (`sp_quant_rows.row_amax`, lane-dense: `sp_quant_rows.amax_shape`).
+    ``counts``: `decode_merge_counts` of ``decode``, computed by the
+    caller."""
     replicas, heads, tiles, run, n = x.shape
     rows = replicas * tiles * run
     decode_rows = None
@@ -530,8 +545,11 @@ def unrotate_split_rows(
             pltpu.SemaphoreType.DMA((2,)),
         ]
     if amax:
-        out_specs.append(pl.BlockSpec((_ROT_BLOCK, 1), lambda i, *_: (i, 0)))
-        out_shape.append(jax.ShapeDtypeStruct((rows, 1), jnp.float32))
+        shape = sp_quant_rows.amax_shape(rows)
+        assert shape == (rows // _ROT_BLOCK, _ROT_BLOCK), shape
+        # Resident: grid step i writes its row.
+        out_specs.append(pl.BlockSpec(shape, lambda i, *_: (0, 0)))
+        out_shape.append(jax.ShapeDtypeStruct(shape, jnp.float32))
     out = pl.pallas_call(
         functools.partial(
             _hadamard_split_rows_kernel,

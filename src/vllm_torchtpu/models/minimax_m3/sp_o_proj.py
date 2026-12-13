@@ -257,8 +257,9 @@ def _quantize_rows_pow2(x: jax.Array) -> tuple[jax.Array, jax.Array]:
 def _quantize_rows_pow2_amax(
     x: jax.Array, amax: jax.Array
 ) -> tuple[jax.Array, jax.Array]:
-    """`_quantize_rows_pow2` of rows whose max |x| is ``amax`` (f32 [T, 1]):
-    the Pallas forms take it in place of their amax pass."""
+    """`_quantize_rows_pow2` of rows whose max |x| is ``amax`` (f32,
+    `sp_quant_rows.amax_shape`): the Pallas forms take it in place of their
+    amax pass."""
     return _quantize_rows(x, amax)
 
 
@@ -360,6 +361,16 @@ _o_proj_e4m3_rotated_op.register_fake(
 )
 
 
+def _scale_table(reps: jax.Array) -> jax.Array:
+    return sp_quant_rows.scale_table(reps)
+
+
+_scale_table_op = pallas.jax_op("pallas::minimax_m3_sp_scale_table", _scale_table)
+_scale_table_op.register_fake(
+    lambda reps: reps.new_empty(sp_quant_rows.SCALE_TABLE_SHAPE, dtype=torch.float32)
+)
+
+
 # TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS: the torch op of
 # `sp_o_exchange.exchange_o_proj` over the armed TP all-reduce's mesh
 # (`arm_exchange`, outside a traced forward), or None; and its form that takes
@@ -390,17 +401,23 @@ def arm_exchange() -> bool:
     mesh = armed.mesh
     axis = mesh.axis_names[0]
     tp = int(mesh.size)
+    # XLA's scales as this device computes them, which the kernel looks a
+    # given amax's up in.
+    reps = torch.from_numpy(sp_quant_rows.scale_table_input()).to(_rank().device)
+    table = _scale_table_op(reps).cpu().numpy()
 
     def body(attn, rank, w, s, amax=None):
         rows = attn.shape[0] // tp
+        scale_table = None
         if _exchange_quantizes(attn.shape[0], w.shape[1], w.shape[2], tp):
             # The kernel quantizes the rows as it sends them ("2k" bits).
             msa_fp4.k29_route("sp_quant_in_exchange", True, attn.shape)
             if amax is None:
-                q_scale = sp_quant_rows.row_scales_pow2(attn)
+                q_scale = sp_quant_rows.row_scales_pow2(attn).reshape(tp, rows, 1)
             else:
-                q_scale = sp_quant_rows.pow2_scales(amax)
-            q_scale = q_scale.reshape(tp, rows, 1)
+                # The rows' (bf16-valued) amax: the kernel looks the scales up.
+                q_scale = amax.reshape(tp, rows)
+                scale_table = jnp.asarray(table)
             q = attn.reshape(tp, rows, attn.shape[1])
             # The kernel also exchanges the scales (no all-to-all of them).
             r = None
@@ -410,7 +427,7 @@ def arm_exchange() -> bool:
             q = q.reshape(tp, rows, attn.shape[1])
             r = jax.lax.all_to_all(r.reshape(tp, rows, 1), axis, 0, 0)
         return sp_o_exchange.exchange_o_proj(
-            q, r, rank, w, s, axis=axis, q_scale=q_scale
+            q, r, rank, w, s, axis=axis, q_scale=q_scale, scale_table=scale_table
         )
 
     def over_mesh(fn, n):
@@ -502,8 +519,9 @@ def sp_o_proj(
 ) -> torch.Tensor:
     """o_proj(attn) summed over TP, for this rank's row shard: ``attn`` is
     this rank's heads for all T rows, bf16 [T, K/TP]; returns [T/TP, N].
-    ``row_amax`` (f32 [T, 1], or None): each row's max |attn|, computed with
-    the attention output (the exchange kernel's row scales start from it).
+    ``row_amax`` (f32 `sp_quant_rows.amax_shape`, or None): each row's max
+    |attn|, computed with the attention output (the exchange kernel's row
+    scales start from it).
     TPU_MINIMAX_M3_SP_A2A_E4M3 sends the heads as e4m3 rows (power-of-two
     row scales) and contracts e4m3 x e4m3, one all-to-all and o_proj per
     row piece of the shard (``pieces``, TPU_MINIMAX_M3_SP_ATTN_PIECES), so a

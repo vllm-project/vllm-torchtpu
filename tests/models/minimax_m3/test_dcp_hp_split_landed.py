@@ -96,7 +96,7 @@ _E2E = textwrap.dedent(
             if new == "epilogue":
                 assert isinstance(out, tuple), type(out)
                 out, amax = out
-                ref = sp_quant_rows.row_amax(out, interpret=True)
+                ref = sp_quant_rows.row_amax(out, interpret=True).reshape(amax.shape)
                 out = jnp.where(jnp.all(amax == ref), out, jnp.nan)
             elif new:
                 assert out.ndim == 5, out.shape

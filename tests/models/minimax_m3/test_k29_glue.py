@@ -77,8 +77,9 @@ def test_unrotate_split_rows_matches_relayout(
     got = msa_fp4.unrotate_split_rows(x, decode, to_hbm=to_hbm, amax=amax)
     if amax:
         got, got_amax = got
-        ref_amax = sp_quant_rows.row_amax(ref, interpret=True)
-        assert got_amax.shape == (tokens, 1) and got_amax.dtype == jnp.float32
+        shape = sp_quant_rows.amax_shape(tokens)
+        ref_amax = sp_quant_rows.row_amax(ref, interpret=True).reshape(shape)
+        assert got_amax.shape == shape and got_amax.dtype == jnp.float32
         np.testing.assert_array_equal(np.asarray(got_amax), np.asarray(ref_amax))
     assert got.shape == (tokens, h * d) and got.dtype == jnp.bfloat16
     np.testing.assert_array_equal(
@@ -169,6 +170,20 @@ def test_class_candidates_nocat_matches(monkeypatch, dcp):
         outs.append(np.asarray(out[-1]))
     assert outs[0].shape == (t, g * 2 * topk)
     np.testing.assert_array_equal(outs[1].view(np.uint32), outs[0].view(np.uint32))
+
+
+def test_lookup_scales_match_xla():
+    """`sp_quant_rows.lookup_scales` gives XLA's scale of every finite bf16
+    amax >= 0 (on the backend that computed the table), in the lane-dense
+    and in the [T, 1] layout of the scale expression."""
+    bits = np.arange(0x7F80, dtype=np.uint32) << 16
+    a = jnp.asarray(bits.view(np.float32).reshape(-1, 128))
+    table = sp_quant_rows.scale_table(sp_quant_rows.scale_table_input())
+    got = np.asarray(jax.jit(sp_quant_rows.lookup_scales)(a, table))
+    for shape in (a.shape, (a.size, 1)):
+        want = jax.jit(sp_quant_rows.pow2_scales)(a.reshape(shape))
+        want = np.asarray(want).reshape(got.shape)
+        np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
 
 
 @pytest.mark.parametrize("mode", ["2k", "2ki"])

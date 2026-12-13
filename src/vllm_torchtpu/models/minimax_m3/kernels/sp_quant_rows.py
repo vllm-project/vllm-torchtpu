@@ -34,6 +34,7 @@ import math
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
@@ -42,6 +43,18 @@ FP8_MAX = 448.0
 MAX_BLOCK_ROWS = 512
 # Mantissa bits of 1.75 (448 = 1.75 * 2**8).
 _M175 = 0x600000
+# Rows per lane row of a row amax handed from one op to another: row t at
+# [t // AMAX_ROW, t % AMAX_ROW]. A [T, 1] column pads each value to its own
+# 128-lane tile row (128x the bytes to write and read). The unrotation
+# kernel writes one such row per grid step: msa_fp4._ROT_BLOCK rows.
+AMAX_ROW = 1024
+
+
+def amax_shape(rows: int) -> tuple[int, int]:
+    """The shape of the row amax of ``rows`` rows handed between ops: lane-
+    dense ``[rows / AMAX_ROW, AMAX_ROW]``, or ``[rows, 1]`` where that does
+    not tile."""
+    return (rows // AMAX_ROW, AMAX_ROW) if rows % AMAX_ROW == 0 else (rows, 1)
 
 
 def _pow2_exponent(amax: jax.Array) -> jax.Array:
@@ -84,6 +97,47 @@ def _kernel_heads(x_ref, q_ref, s_ref):
 def _xla_scale(amax: jax.Array) -> jax.Array:
     """sp_o_proj._quantize_rows_pow2's scale expression."""
     return jnp.exp2(jnp.ceil(jnp.log2(jnp.maximum(amax, 1e-30) / FP8_MAX)))
+
+
+# `_xla_scale` of a bf16-valued amax depends only on its exponent and on how
+# its mantissa compares with 1.75's (below, equal, above: the class): XLA's
+# log2 and exp2 are not exact at every such value (see the module doc), so
+# the scales are looked up from XLA's own values, one per (class, exponent).
+_CLASS_MANTISSAS = (0, _M175, _M175 + (1 << 16))
+SCALE_TABLE_SHAPE = (8, 128)
+
+
+def scale_table_input() -> np.ndarray:
+    """f32 [3, 256]: one bf16 amax per (class, exponent), the input of
+    `scale_table`."""
+    e = np.arange(256, dtype=np.uint32) << 23
+    return np.stack([e | m for m in _CLASS_MANTISSAS]).view(np.float32)
+
+
+@jax.jit
+def scale_table(reps: jax.Array) -> jax.Array:
+    """`_xla_scale` of ``reps`` (`scale_table_input`), laid out for
+    `lookup_scales`: f32 [8, 128], row ``2 * class + h`` the scales of
+    exponents ``128 h .. 128 h + 127``. Run it on the device whose XLA
+    computes the scales (an argument, so XLA cannot fold it on the host)."""
+    t = _xla_scale(reps).reshape(6, 128)
+    return jnp.concatenate([t, jnp.zeros((2, 128), jnp.float32)])
+
+
+def lookup_scales(amax: jax.Array, table: jax.Array) -> jax.Array:
+    """`_xla_scale(amax)` of finite, bf16-valued ``amax >= 0`` f32 ``[...,
+    128]`` from `scale_table` (also inside a kernel: lane gathers)."""
+    bits = jax.lax.bitcast_convert_type(amax, jnp.int32)
+    e = jnp.right_shift(bits, 23)
+    mant = jnp.bitwise_and(bits, 0x7FFFFF)
+    cls = (mant >= _M175).astype(jnp.int32) + (mant > _M175).astype(jnp.int32)
+    row = 2 * cls + jnp.right_shift(e, 7)
+    lane = jnp.bitwise_and(e, 127)
+    out = jnp.zeros(amax.shape, jnp.float32)
+    for r in range(6):
+        t = jnp.broadcast_to(table[r : r + 1, :], amax.shape)
+        out = jnp.where(row == r, jnp.take_along_axis(t, lane, axis=-1), out)
+    return out
 
 
 def _kernel_jnp(x_ref, q_ref, s_ref):
@@ -143,7 +197,8 @@ def row_amax(x: jax.Array, *, interpret: bool = False) -> jax.Array:
 
 
 def pow2_scales(amax: jax.Array) -> jax.Array:
-    """`row_scales_pow2` of rows whose `row_amax` is ``amax``."""
+    """`row_scales_pow2` of rows whose `row_amax` is ``amax`` (elementwise:
+    ``amax``'s shape)."""
     return _xla_scale(amax)
 
 
@@ -169,7 +224,8 @@ def quantize_rows_pow2(
     amax pass, XLA's scale expression on [T, 1], then a pass dividing by
     the scale ("2ki": multiplying by XLA's reciprocal); "jnp" one pass with
     the expression in the kernel; "exact" one pass, scale from amax's bits.
-    ``amax`` ("2k" / "2ki"): x's `row_amax`, given (no amax pass)."""
+    ``amax`` ("2k" / "2ki"): x's `row_amax`, given (no amax pass), in any
+    row-major shape (`amax_shape`)."""
     rows, k = x.shape[0], math.prod(x.shape[1:])
     tm = block_rows(rows)
     assert tm is not None, rows
@@ -181,7 +237,7 @@ def quantize_rows_pow2(
     if mode in ("2k", "2ki"):
         if amax is None:
             amax = row_amax(x, interpret=interpret)
-        scale = _xla_scale(amax)
+        scale = _xla_scale(amax.reshape(rows, 1))
         q = pl.pallas_call(
             _div_kernel if mode == "2k" else _mul_kernel,
             grid=(rows // tm,),

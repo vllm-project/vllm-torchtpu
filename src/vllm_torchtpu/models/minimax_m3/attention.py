@@ -671,9 +671,10 @@ class MiniMaxM3SparseAttention(nn.Module):
         or as this rank's un-gathered e4m3 rows (`sp_ag_qkv.ShardRows`), which
         qkv_proj gathers itself.
         ``project=False`` returns this rank's heads before o_proj; with
-        ``row_amax`` also their rows' max |x| (f32 [T, 1]) where the attention
-        op computed it, else None. ``qkv`` (with hidden_states None) is
-        qkv_proj's output, already computed (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR)."""
+        ``row_amax`` also their rows' max |x| (f32, `sp_quant_rows.amax_shape`)
+        where the attention op computed it, else None. ``qkv`` (with
+        hidden_states None) is qkv_proj's output, already computed
+        (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR)."""
         ag_split = False
         if isinstance(hidden_states, sp_ag_qkv.ShardRows):
             # The rows' all-gather runs inside qkv_proj (`sp_ag_qkv`), with the

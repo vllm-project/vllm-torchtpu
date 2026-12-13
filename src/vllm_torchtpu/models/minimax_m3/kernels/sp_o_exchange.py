@@ -38,6 +38,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.models.minimax_m3.kernels import sp_quant_rows
+
 FP8 = jnp.float8_e4m3fn
 # Barrier group: each call signals every rank once and waits for all of them.
 _COLLECTIVE_ID = 0
@@ -77,14 +79,16 @@ def vmem_limit_bytes(
     """Received blocks (e4m3), f32 accumulator, two scale columns, the
     double-buffered weight / output / scale tiles, and one partial product;
     when the kernel quantizes, also the e4m3 send blocks, the staged bf16
-    chunks and the rows' scales."""
+    chunks, the rows' scales and (`scale_table`) their looked-up copy and
+    the table."""
     tm = _row_tile(rows) or _TMS[0]
     quant = 0
     if quantize:
         quant = (
             (blocks - 1) * rows * k
             + 2 * _quant_chunk(rows) * k * 2
-            + 2 * max(blocks, 8) * max(rows, 128) * 4
+            + 3 * max(blocks, 8) * max(rows, 128) * 4
+            + 2 * 8 * 128 * 4
         )
     need = quant + (
         blocks * rows * k
@@ -119,6 +123,7 @@ def _kernel(
     window,
     quantize,
     exchange_scales,
+    lookup,
 ):
     """Grid (block step j, column tile c). Step j multiplies slot ``order[j]``
     of ``recv`` (the rows source ``(rank + slot) % E`` sent; slot 0 is this
@@ -135,8 +140,15 @@ def _kernel(
     ``exchange_scales`` (with ``quantize``): no ``r`` operand; each rank
     copies row ``d`` of ``qs_ref`` into row ``rank`` of rank ``d``'s ``r_ref``
     scratch once every rank is in the call, while it quantizes its blocks
-    (the scales' all-to-all, under the quantization)."""
+    (the scales' all-to-all, under the quantization).
+
+    ``lookup`` (with ``quantize``): ``qs_ref`` holds the rows' amax and
+    ``t_ref`` `sp_quant_rows.scale_table`; the scales are looked up into a
+    scratch first."""
     scale_sems = ()
+    refs = list(refs)
+    t_ref = refs.pop(2) if lookup else None
+    qs_lookup = refs.pop() if lookup else None
     if quantize and exchange_scales:
         (q_ref, qs_ref, w_ref, s_ref, out_ref, recv, acc, col, top,
          send_sem, recv_sem, qbuf, stage, stage_sem, r_ref,
@@ -147,6 +159,8 @@ def _kernel(
     else:
         (q_ref, r_ref, w_ref, s_ref, out_ref, recv, acc, col, top,
          send_sem, recv_sem) = refs  # fmt: skip
+    if lookup:
+        amax_ref, qs_ref = qs_ref, qs_lookup
     j, c = pl.program_id(0), pl.program_id(1)
     steps, tiles = pl.num_programs(0), pl.num_programs(1)
     blocks, rows, k = recv.shape
@@ -290,6 +304,12 @@ def _kernel(
 
     @pl.when((j == 0) & (c == 0))
     def _():
+        if lookup:
+            for lane in range(0, rows, 128):
+                lanes = pl.ds(lane, 128)
+                qs_ref[:, lanes] = sp_quant_rows.lookup_scales(
+                    amax_ref[:, lanes], t_ref[...]
+                )
         if quantize:
             quantize_blocks()
             if exchange_scales:
@@ -373,6 +393,7 @@ def exchange_o_proj(
     q_scale: jax.Array | None = None,
     order: tuple[int, ...] | None = None,
     window: int | None = None,
+    scale_table: jax.Array | None = None,
     interpret: bool = False,
 ) -> jax.Array:
     """Inside a ``shard_map`` over `axis` (E ranks, mesh index = rank): this
@@ -386,12 +407,16 @@ def exchange_o_proj(
     ``sum_e (q_e @ w_e) * r_e * s``: `_o_proj_e4m3_rotated`'s math without
     the e4m3 rescale onto ``max_e r_e``. ``q_scale`` f32 ``[E, R, 1]``: ``q``
     is bf16 and the kernel sends ``e4m3(q / q_scale)`` (the bits of
-    `sp_quant_rows.quantize_rows_pow2`'s "2k" mode). ``order``: the slots (0
-    first) in the order they are sent and multiplied; ``window``: sends in
-    flight (default all)."""
+    `sp_quant_rows.quantize_rows_pow2`'s "2k" mode). ``scale_table``
+    (`sp_quant_rows.scale_table`, with ``q_scale``): ``q_scale`` is the
+    rows' amax (bf16 values, ``E * R`` of them, lane-dense) and the kernel
+    looks their scales up. ``order``: the slots (0 first) in the order they
+    are sent and multiplied; ``window``: sends in flight (default all)."""
     blocks, rows, k = q.shape
     n = w.shape[2]
     quantize = q_scale is not None
+    lookup = scale_table is not None
+    assert quantize or not lookup, "amax to look scales up for: q_scale"
     exchange_scales = r is None
     assert quantize or not exchange_scales, "scales to exchange: q_scale"
     assert w.shape == (blocks, k, n), (q.shape, w.shape)
@@ -410,6 +435,11 @@ def exchange_o_proj(
     if quantize:
         in_specs.append(lane_dense)
         operands.append(q_scale.reshape(blocks, rows))
+    if lookup:
+        table_shape = sp_quant_rows.SCALE_TABLE_SHAPE
+        assert scale_table.shape == table_shape and rows % 128 == 0, rows
+        in_specs.append(pl.BlockSpec(table_shape, lambda j, c, o, rk: (0, 0)))
+        operands.append(scale_table)
     if not exchange_scales:
         in_specs.append(lane_dense)
         operands.append(r.reshape(blocks, rows))
@@ -438,6 +468,8 @@ def exchange_o_proj(
             pltpu.SemaphoreType.DMA((blocks,)),
             pltpu.SemaphoreType.DMA((blocks,)),
         ]
+    if lookup:
+        scratch.append(pltpu.VMEM((blocks, rows), jnp.float32))
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=2,
         grid=(blocks, n // tn),
@@ -455,6 +487,7 @@ def exchange_o_proj(
             window=window,
             quantize=quantize,
             exchange_scales=exchange_scales,
+            lookup=lookup,
         ),
         grid_spec=grid_spec,
         out_shape=jax.ShapeDtypeStruct((rows, n), jnp.bfloat16),
