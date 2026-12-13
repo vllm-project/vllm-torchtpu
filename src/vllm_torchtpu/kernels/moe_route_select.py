@@ -56,6 +56,12 @@ from vllm_torchtpu.kernels.router_topk import NEG
 _LANES = 128
 # Tokens per call: the [experts, tokens] working arrays stay a few vregs.
 MAX_TOKENS = 512
+# Up to this many tokens the router matmul streams the gate through the MXU
+# against the rows (scores come out [E, T], no transpose); above it the rows
+# stream against the gate. The same products and sums either way (bitwise
+# on tpu7x); the kernel is 0.04-0.18 us faster at T <= 128 this way, 0.06-0.15
+# us slower at T >= 192 (anvil).
+_GATE_STREAMS_MAX_TOKENS = 128
 
 
 def supported(num_tokens: int, num_experts: int, topk: int) -> bool:
@@ -91,6 +97,13 @@ def _to_rows(cols: jax.Array, t: int) -> jax.Array:
     return cols.T[:t, :8]
 
 
+def _dot_nt(u: jax.Array, v: jax.Array) -> jax.Array:
+    """``u @ v.T`` with f32 accumulation."""
+    return lax.dot_general(
+        u, v, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+    )
+
+
 def _row_counts(onehot: jax.Array, tp: int) -> jax.Array:
     """``[8, R]`` (each row the same): the number of set columns of each row
     of the 0/1 ``onehot`` ``[R, tp]``, as an exact small-integer matmul."""
@@ -106,26 +119,30 @@ def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups):
     it = iter(refs)
     a_ref = next(it)  # router: bf16 rows [T, H]; else f32 router logits [T, E]
     g_ref = next(it) if router else None
-    b_ref, pad_ref, mv_ref = next(it), next(it), next(it)
+    b_ref, pad_ref, mv_hbm = next(it), next(it), next(it)
     st_ref = next(it) if groups else None
     # Outputs: the fold plan (group sizes, revert rows, weights, valid count)
     # with ``groups``, else the [T, K] weights and slots.
     plan_refs = tuple(next(it) for _ in range(4)) if groups else ()
     w_ref, ids_ref = (None, None) if groups else (next(it), next(it))
-    ld_ref = next(it)
+    ld_ref, mv_ref, mv_sem = next(it), next(it), next(it)
+    # The moves table reaches SMEM while the router runs (an SMEM operand is
+    # copied in before the body starts).
+    mv_copy = pltpu.make_async_copy(mv_hbm, mv_ref, mv_sem)
+    mv_copy.start()
 
     t = a_ref.shape[0]
     n = b_ref.shape[1]
     tp = pl.cdiv(t, _LANES) * _LANES
     f32 = jnp.float32
-    if g_ref is not None:
-        logits = lax.dot_general(
-            a_ref[...], g_ref[...], (((1,), (1,)), ((), ())), preferred_element_type=f32
-        )
+    # [n, tp] unbiased scores, experts on sublanes. Same sigmoid as XLA's
+    # logistic on tpu7x (device checks).
+    if g_ref is None:
+        s = _to_lanes(jax.nn.sigmoid(a_ref[...]), tp)
+    elif t <= _GATE_STREAMS_MAX_TOKENS:
+        s = _pad_lanes(jax.nn.sigmoid(_dot_nt(g_ref[...], a_ref[...])), tp, 0.0)
     else:
-        logits = a_ref[...]
-    # Same sigmoid as XLA's logistic on tpu7x (device checks).
-    s = _to_lanes(jax.nn.sigmoid(logits), tp)  # [n, tp] unbiased scores
+        s = _to_lanes(jax.nn.sigmoid(_dot_nt(a_ref[...], g_ref[...])), tp)
     bias = jnp.broadcast_to(b_ref[...], (n, n)).T[:, :1]  # [n, 1]
     x = s + bias
     x = jnp.where(x > NEG, x, NEG)
@@ -159,21 +176,30 @@ def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups):
         w8 = jnp.where(row8 == j, wq, w8)
         ids8 = jnp.where(row8 == j, jnp.where(live, idxs[j], -1), ids8)
         touched = touched | (picks[j] & live)
-    # Experts hit (lane e) and each rank's load (lane r), as small exact
-    # integer matmuls; the move walk on the scalar core takes the loads and
-    # each move's hit flag as scalars, reduced out of those rows (all
-    # independent, cheaper than staging the rows in SMEM by DMA).
-    hit8 = (_row_counts(touched, tp) > 0).astype(f32)  # [8, E], rows alike
-    home = (
-        lax.broadcasted_iota(jnp.int32, (n, _LANES), 0) // local
-        == lax.broadcasted_iota(jnp.int32, (n, _LANES), 1)
-    ).astype(jnp.bfloat16)
-    load = jnp.dot(hit8.astype(jnp.bfloat16), home, preferred_element_type=f32)[:1]
-    hit01 = hit8[:1]
+    # Experts hit (lane e), as an exact small integer matmul. The move walk
+    # on the scalar core takes each rank's load (hit experts) and each move's
+    # hit flag, packed into a few lane sums: loads in `bits`-bit fields, the
+    # flags as bits, each sum an integer below 2**24 (exact in f32).
+    hit01 = (_row_counts(touched, tp)[:1] > 0).astype(f32)  # [1, E]
     lane = lax.broadcasted_iota(jnp.int32, (1, _LANES), 1)
+    bits = local.bit_length()  # a load is at most `local`
+    per = 24 // bits
+    fields = []
+    for r0 in range(0, ep, per):
+        place = jnp.zeros((1, _LANES), f32)
+        for r in range(r0, min(ep, r0 + per)):
+            place = jnp.where(lane // local == r, float(1 << bits * (r - r0)), place)
+        fields.append(jnp.sum(hit01 * place).astype(jnp.int32))
+    mv_copy.wait()
+    flags = []
+    for i0 in range(0, k, 24):
+        place = jnp.zeros((1, _LANES), f32)
+        for i in range(i0, min(k, i0 + 24)):
+            place = place + jnp.where(lane == mv_ref[2 * i], float(1 << i - i0), 0.0)
+        flags.append(jnp.sum(hit01 * place).astype(jnp.int32))
     for r in range(ep):
-        ld_ref[r] = jnp.sum(jnp.where(lane == r, load, 0.0)).astype(jnp.int32)
-    hits = [jnp.max(jnp.where(lane == mv_ref[2 * i], hit01, 0.0)) > 0 for i in range(k)]
+        ld_ref[r] = fields[r // per] >> bits * (r % per) & (1 << bits) - 1
+    hits = [(flags[i // 24] >> i % 24 & 1) > 0 for i in range(k)]
     phys = jnp.where(ids8 >= 0, ids8 // local * slots + ids8 % local, -1)
     for i in range(k):
         e = mv_ref[2 * i]
@@ -334,7 +360,7 @@ def route_select(
         padding.astype(jnp.int32).reshape(1, t),
         moves.astype(jnp.int32),
     ]
-    in_specs += [vmem, vmem, smem]
+    in_specs += [vmem, vmem, pl.BlockSpec(memory_space=pl.ANY)]
     if fold:
         assert experts_start is not None
         args.append(jnp.reshape(experts_start, (1,)).astype(jnp.int32))
@@ -351,7 +377,11 @@ def route_select(
             jax.ShapeDtypeStruct((t, topk), jnp.int32),
         ]
     out_specs = [vmem] * len(out_shape)
-    scratch = [pltpu.SMEM((ep,), jnp.int32)]
+    scratch = [
+        pltpu.SMEM((ep,), jnp.int32),
+        pltpu.SMEM(moves.shape, jnp.int32),
+        pltpu.SemaphoreType.DMA(()),
+    ]
     out = pl.pallas_call(
         functools.partial(
             _kernel,
