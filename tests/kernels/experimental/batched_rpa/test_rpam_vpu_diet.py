@@ -33,11 +33,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.kernels.experimental.batched_rpa import (
-    configs,
-    flash_attention,
-    wrapper,
-)
+from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
 
 pytestmark = pytest.mark.tpu_test
 
@@ -48,15 +44,6 @@ def _require_tpu():
     # starts a JAX backend during collection (see tests/conftest.py).
     if jax.devices()[0].platform != "tpu":
         pytest.skip("Mosaic kernel needs a TPU")
-
-
-@pytest.fixture(autouse=True)
-def _clear_jax_caches():
-    # `_run` patches `vpu_diet_enabled`, which is read at trace time, and
-    # clears the caches before each compile. Clear them after the test too, so
-    # a later test does not reuse an executable traced under the patch.
-    yield
-    jax.clear_caches()
 
 
 _LAYOUT = configs.KVLayout.SEQ_ALONG_LANE
@@ -141,9 +128,7 @@ def _setup(kv_dtype, seqs, seed=0, cp=1, rank=0):
     return inputs, logical, np.asarray(page_table)
 
 
-def _run(monkeypatch, inputs, diet, k_scale=None, prefill_blocks=None, **kw):
-    monkeypatch.setattr(flash_attention, "vpu_diet_enabled", lambda: diet)
-    jax.clear_caches()
+def _run(inputs, diet, k_scale=None, prefill_blocks=None, **kw):
     if inputs["cp"] > 1:
         kw.update(
             cp_group_size=inputs["cp"],
@@ -170,6 +155,7 @@ def _run(monkeypatch, inputs, diet, k_scale=None, prefill_blocks=None, **kw):
             tuned_tiles=jnp.dtype(inputs["cache"].dtype) == jnp.float8_e4m3fn
         ),
         skip_empty_mixed=True,
+        vpu_diet=diet,
         **kw,
     )
     out = jax.block_until_ready(out)
@@ -236,17 +222,17 @@ _TOL = dict(atol=1.5e-2, rtol=2e-2)
 
 @pytest.mark.parametrize("seqs", [_SHORT, _LONG], ids=["short", "160k"])
 @pytest.mark.parametrize("kv_dtype", [jnp.float8_e4m3fn, jnp.bfloat16])
-def test_bq1024_prefill_matches_reference(monkeypatch, kv_dtype, seqs):
+def test_bq1024_prefill_matches_reference(kv_dtype, seqs):
     inputs, logical, page_table = _setup(kv_dtype, seqs)
     total = int(inputs["cu_q_lens"][-1])
     ref, _, _ = _reference(inputs, logical, seqs)
-    out, cache = _run(monkeypatch, inputs, diet=False)
+    out, cache = _run(inputs, diet=False)
     assert np.isfinite(out[:total]).all()
     np.testing.assert_allclose(out[:total], ref, **_TOL)
     _check_writeback(cache, inputs, logical, seqs, page_table)
 
 
-def test_bq1024_matches_bq128_bkv128(monkeypatch):
+def test_bq1024_matches_bq128_bkv128():
     # bq_sz capped at num_lanes takes the O(1) per-vreg stitch. That stitch
     # covers at most two lane columns of new tokens, so bkv_sz must be capped
     # too for a MIXED block to be correct: bq_sz=128 with bkv_sz > 128 can
@@ -254,8 +240,8 @@ def test_bq1024_matches_bq128_bkv128(monkeypatch):
     inputs, logical, page_table = _setup(jnp.float8_e4m3fn, _SHORT)
     total = int(inputs["cu_q_lens"][-1])
     blocks = configs.BlockSizes(bq_sz=128, bq_c_sz=64, bkv_sz=128, batch_size=2)
-    out_1024, _ = _run(monkeypatch, inputs, diet=False)
-    out_128, cache_128 = _run(monkeypatch, inputs, diet=False, prefill_blocks=blocks)
+    out_1024, _ = _run(inputs, diet=False)
+    out_128, cache_128 = _run(inputs, diet=False, prefill_blocks=blocks)
     np.testing.assert_allclose(
         out_128[:total], _reference(inputs, logical, _SHORT)[0], **_TOL
     )
@@ -266,7 +252,7 @@ def test_bq1024_matches_bq128_bkv128(monkeypatch):
 @pytest.mark.parametrize("cp", [1, 4], ids=["nocp", "dcp4"])
 @pytest.mark.parametrize("scope", [_CACHE, _NEW], ids=["cache_only", "new_only"])
 @pytest.mark.parametrize("seqs", [_SHORT, _LONG], ids=["short", "160k"])
-def test_dcp_scopes_match_reference(monkeypatch, seqs, scope, cp):
+def test_dcp_scopes_match_reference(seqs, scope, cp):
     inputs, logical, page_table = _setup(
         jnp.float8_e4m3fn, seqs, seed=5, cp=cp, rank=1 if cp > 1 else 0
     )
@@ -282,9 +268,7 @@ def test_dcp_scopes_match_reference(monkeypatch, seqs, scope, cp):
         lse_tol = dict(atol=1e-3, rtol=0)
     total = int(inputs["cu_q_lens"][-1])
     ref_o, ref_lse, valid = _reference(inputs, logical, seqs, scope=scope)
-    out, cache, lse = _run(
-        monkeypatch, inputs, diet=True, attention_scope=scope, return_lse=True
-    )
+    out, cache, lse = _run(inputs, diet=True, attention_scope=scope, return_lse=True)
     rows = valid  # Rows with at least one visible key.
     assert np.isfinite(out[:total][rows]).all()
     np.testing.assert_allclose(out[:total][rows], ref_o[rows], **_TOL)
@@ -307,7 +291,7 @@ def test_dcp_scopes_match_reference(monkeypatch, seqs, scope, cp):
     ],
 )
 @pytest.mark.parametrize("kv_dtype", [jnp.float8_e4m3fn, jnp.bfloat16])
-def test_vpu_diet_bit_exact(monkeypatch, kv_dtype, seqs, bkv, bq_c, batch):
+def test_vpu_diet_bit_exact(kv_dtype, seqs, bkv, bq_c, batch):
     inputs, logical, _ = _setup(kv_dtype, seqs, seed=1)
     total = int(inputs["cu_q_lens"][-1])
     blocks = None
@@ -315,8 +299,8 @@ def test_vpu_diet_bit_exact(monkeypatch, kv_dtype, seqs, bkv, bq_c, batch):
         blocks = configs.BlockSizes(
             bq_sz=1024, bq_c_sz=bq_c, bkv_sz=bkv, batch_size=batch
         )
-    old, old_cache = _run(monkeypatch, inputs, diet=False, prefill_blocks=blocks)
-    new, new_cache = _run(monkeypatch, inputs, diet=True, prefill_blocks=blocks)
+    old, old_cache = _run(inputs, diet=False, prefill_blocks=blocks)
+    new, new_cache = _run(inputs, diet=True, prefill_blocks=blocks)
     np.testing.assert_array_equal(new[:total], old[:total])
     np.testing.assert_array_equal(new_cache, old_cache)
     np.testing.assert_allclose(
@@ -326,26 +310,26 @@ def test_vpu_diet_bit_exact(monkeypatch, kv_dtype, seqs, bkv, bq_c, batch):
 
 @pytest.mark.parametrize("cp", [1, 4], ids=["nocp", "dcp4"])
 @pytest.mark.parametrize("scope", [_CACHE, _NEW], ids=["cache_only", "new_only"])
-def test_vpu_diet_bit_exact_scoped(monkeypatch, scope, cp):
+def test_vpu_diet_bit_exact_scoped(scope, cp):
     inputs, _, _ = _setup(
         jnp.float8_e4m3fn, _LONG, seed=3, cp=cp, rank=2 if cp > 1 else 0
     )
     total = int(inputs["cu_q_lens"][-1])
-    old = _run(monkeypatch, inputs, diet=False, attention_scope=scope, return_lse=True)
-    new = _run(monkeypatch, inputs, diet=True, attention_scope=scope, return_lse=True)
+    old = _run(inputs, diet=False, attention_scope=scope, return_lse=True)
+    new = _run(inputs, diet=True, attention_scope=scope, return_lse=True)
     np.testing.assert_array_equal(new[0][:total], old[0][:total])
     np.testing.assert_array_equal(new[2][:total], old[2][:total])
     np.testing.assert_array_equal(new[1], old[1])
 
 
-def test_vpu_diet_non_pow2_k_scale(monkeypatch):
+def test_vpu_diet_non_pow2_k_scale():
     # The fold needs each factor to be a power of two: sm_scale (1/16 at
     # head_dim 256) is one, k_scale 0.37 is not. So the diet keeps the
     # original path's multiplies and only skips masks.
     inputs, logical, _ = _setup(jnp.float8_e4m3fn, _SHORT, seed=2)
     total = int(inputs["cu_q_lens"][-1])
-    old, _ = _run(monkeypatch, inputs, diet=False, k_scale=0.37)
-    new, _ = _run(monkeypatch, inputs, diet=True, k_scale=0.37)
+    old, _ = _run(inputs, diet=False, k_scale=0.37)
+    new, _ = _run(inputs, diet=True, k_scale=0.37)
     np.testing.assert_array_equal(new[:total], old[:total])
     np.testing.assert_allclose(
         new[:total], _reference(inputs, logical, _SHORT, k_scale=0.37)[0], **_TOL
