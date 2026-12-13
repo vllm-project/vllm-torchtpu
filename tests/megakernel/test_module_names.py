@@ -71,10 +71,8 @@ def _find_prepend_name_collisions(
     """Find pytest prepend-mode module-name collisions involving `mk_roots`."""
     resolved_repo = repo_root.resolve()
     by_mod: dict[str, list[Path]] = defaultdict(list)
-    for top in ("tests", "tests_omni"):
-        tree = resolved_repo / top
-        if not tree.is_dir():
-            continue
+    tree = resolved_repo / "tests"
+    if tree.is_dir():
         for path in sorted(tree.rglob("*.py")):
             if _is_test_module(path):
                 by_mod[_pytest_prepend_module_name(path)].append(path.resolve())
@@ -114,10 +112,10 @@ def test_prepend_collision_guard_catches_unpackaged_duplicates_and_allows_packag
     opted = tmp_path / "tests" / "models" / "opted" / "megakernel"
     other = tmp_path / "tests" / "models" / "other" / "megakernel"
     packaged = tmp_path / "tests" / "pkg"
-    omni = tmp_path / "tests_omni" / "suite"
+    suite = tmp_path / "tests" / "suite"
     unrelated_a = tmp_path / "tests" / "a"
     unrelated_b = tmp_path / "tests" / "b"
-    for d in (mk_core, opted, other, packaged, omni, unrelated_a, unrelated_b):
+    for d in (mk_core, opted, other, packaged, suite, unrelated_a, unrelated_b):
         d.mkdir(parents=True)
 
     (opted / "conftest.py").write_text(
@@ -135,11 +133,11 @@ def test_prepend_collision_guard_catches_unpackaged_duplicates_and_allows_packag
     # Unpackaged collisions involving core and opted-in model roots.
     (mk_core / "test_dup_core.py").write_text("", encoding="utf-8")
     (other / "test_dup_core.py").write_text("", encoding="utf-8")
-    (opted / "test_dup_omni.py").write_text("", encoding="utf-8")
-    (omni / "test_dup_omni.py").write_text("", encoding="utf-8")
+    (opted / "test_dup_opted.py").write_text("", encoding="utf-8")
+    (suite / "test_dup_opted.py").write_text("", encoding="utf-8")
 
     mk_roots = _opted_in_mk_roots(tmp_path)
     assert opted.resolve() in mk_roots
     assert other.resolve() not in mk_roots
     collisions = _find_prepend_name_collisions(tmp_path, mk_roots)
-    assert set(collisions) == {"test_dup_core", "test_dup_omni"}
+    assert set(collisions) == {"test_dup_core", "test_dup_opted"}
