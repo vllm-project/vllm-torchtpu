@@ -1820,6 +1820,9 @@ PROLOGUE_FAULTS = (
     "skip_lse_fill",
     # `row_widths`: attend one width below what the batch needs (test-only).
     "row_width_undersize",
+    # `dcp_live_rows`: gather one 64-slot atom fewer than each token's
+    # live count (test-only; must change every token with kv_len > 0).
+    "row_live_atoms_under",
 )
 
 
@@ -4314,6 +4317,7 @@ def prepare_outputs(
         "topk_cap",
         "is_dcp_mode",
         "capped_live_rows",
+        "dcp_live_rows",
         "lse_lane_dense",
         "lse_mask_empty",
         "fused_window_prep",
@@ -4375,6 +4379,7 @@ def sparse_ragged_paged_attention(
     topk_cap: int | None = None,
     is_dcp_mode: bool = False,
     capped_live_rows: bool = False,
+    dcp_live_rows: bool = False,
     q_pe: jax.Array | None = None,
     lse_lane_dense: bool = False,
     lse_mask_empty: bool = False,
@@ -4484,6 +4489,12 @@ def sparse_ragged_paged_attention(
         Plain capped window-prep path only: `fused_window_prep` (decode) and
         `mixed_live_gather` (live-group) calls already bound their gathers and
         ignore it.
+      dcp_live_rows: TPU_DCP_MLA_ROW_LIVE_ATOMS. Uncapped (`topk_cap=None`)
+        SparseCore DCP calls only: the native gather also skips each token's
+        64-slot atoms past ceil(kv_len / 64). Rows are prefix-packed and the
+        kernel zeroes and masks every slot at or past `kv_len`, so the
+        unwritten slots are never read as keys and outputs are unchanged.
+        Ignored elsewhere.
       q_pe: Split-q mode. `q` is then q_nope only, `[max_num_tokens,
         num_q_heads, nope]` with `nope` a multiple of 128 and `num_q_heads` a
         multiple of the dtype packing, and `q_pe` `[max_num_tokens,
@@ -5176,6 +5187,7 @@ def sparse_ragged_paged_attention(
             live_gather_all_chunks=live_gather_all_chunks,
             topk_cap=topk_cap,
             capped_live_rows=capped_live_rows,
+            dcp_live_rows=dcp_live_rows,
             topk_override=topk,
             linear_indices=linear_rows,
             window_indices=(
@@ -5430,6 +5442,7 @@ def sparse_attention_chunk(
     live_gather_all_chunks: bool = False,
     topk_cap: int | None = None,
     capped_live_rows: bool = False,
+    dcp_live_rows: bool = False,
     topk_override: int | None = None,
     linear_indices: bool = False,
     is_dcp_mode: bool = False,
@@ -6154,6 +6167,7 @@ def sparse_attention_chunk(
 
     tc_num_row_subchunks = 32
     dcp_gather_atoms = sparsecore_atoms_per_batch
+    dcp_windowed = False
     gather_step = native_sc_gather.OCCURRENCES_PER_ATOM
     if (
         is_dcp_mode
@@ -6165,6 +6179,7 @@ def sparse_attention_chunk(
         # them instead of reading the scattered pad rows. Capped mode packs
         # rows window-major and bounds the gather with `num_live_capped`
         # instead, so this rewrite would contradict it.
+        dcp_windowed = True
         tc_steps_per_window = _largest_divisor(topk // gather_step, 4)
         tc_num_row_subchunks = tc_steps_per_window * 4
         dcp_gather_atoms = _largest_divisor(
@@ -6358,6 +6373,25 @@ def sparse_attention_chunk(
                 )
             ):
                 live_kwargs["ring_buffers"] = sparsecore_gather_ring_buffers
+            if dcp_live_rows and dcp_windowed:
+                # TPU_DCP_MLA_ROW_LIVE_ATOMS: a DCP row is prefix-packed (the
+                # rank's winners first, then `-1`), so its live slots are
+                # [0, kv_len). Gather only the first ceil(kv_len / 64) atoms;
+                # the gather splits that count over the row's batches (a
+                # window with one live slot costs one atom, not
+                # `dcp_gather_atoms`). The slots left unwritten are at or past
+                # kv_len, which the kernel zeroes and masks (`load_bkv`), the
+                # same as the dead windows the SKIP_INDEX rewrite drops.
+                row_live = (
+                    kv_lens[start_pos:end_pos] + GATHER_ATOM_ROWS - 1
+                ) // GATHER_ATOM_ROWS
+                if prologue_fault == "row_live_atoms_under":
+                    row_live = row_live - 1
+                live_kwargs["row_live_atoms"] = jnp.where(
+                    jnp.arange(chunk_size) < valid_rows,
+                    jnp.clip(row_live, 0, topk // GATHER_ATOM_ROWS),
+                    0,
+                ).astype(jnp.int32)
             gathered_nope_buffer, gathered_rope_buffer = (
                 native_sc_gather.dsa_gather_native_sc(
                     cache_kv_nope,

@@ -1757,7 +1757,12 @@ def sparse_mla_attention_dcp(
                 "capped_live_rows": envs.TPU_SPARSE_MLA_LIVE_GATHER,
             }
             if topk_cap
-            else sparse_mla_chunk_kwargs()
+            else {
+                **sparse_mla_chunk_kwargs(),
+                # TPU_DCP_MLA_ROW_LIVE_ATOMS: gather only each token's live
+                # 64-slot atoms (static; the key is absent when off).
+                **({"dcp_live_rows": True} if envs.TPU_DCP_MLA_ROW_LIVE_ATOMS else {}),
+            }
         )
         # Virtual page ordinal -> physical block in this rank's own shard, the
         # same resolution the scatter above and `streamindex_topk_dcp` use.

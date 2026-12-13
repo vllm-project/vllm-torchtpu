@@ -265,6 +265,7 @@ if TYPE_CHECKING:
     TPU_STREAMIDX_MIXED_KV_PAGES: int | None = None
     TPU_STREAMIDX_MIXED_BQ: int | None = None
     TPU_SC_GATHER_OWNER_SWIZZLE: bool = False
+    TPU_DCP_MLA_ROW_LIVE_ATOMS: bool = False
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
     TPU_MOE_FP8_ALL_GATHER: bool = False
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
@@ -2350,6 +2351,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SC_GATHER_OWNER_SWIZZLE": env_bool(
         "TPU_SC_GATHER_OWNER_SWIZZLE", default=False
     ),
+    # Uncapped DCP sparse MLA (topk_cap off, SparseCore layout): hand the
+    # native gather each token's live 64-slot atom count, ceil(kv_len / 64),
+    # so a 1024-slot window holding a few live entries gathers only those
+    # atoms instead of all 16. Rows are prefix-packed and the attention kernel
+    # zeroes and masks every slot past kv_len, so the skipped (unwritten)
+    # slots are never read as keys: same output. Off by default.
+    "TPU_DCP_MLA_ROW_LIVE_ATOMS": env_bool("TPU_DCP_MLA_ROW_LIVE_ATOMS", default=False),
     # DCP indexer top-k, all-gather merge, T <= 32 tokens: all-gather each
     # rank's candidate scores flat ([T * k] -> [dcp * T * k], rank-major) and
     # let the SparseCore merge read each row's dcp pieces in place, instead of
