@@ -118,14 +118,16 @@ STAGE_A_NVFP4: dict[str, Any] = dict(
 
 # One-core (TP1, whole experts) settings: Stage-A tiling at W4A8 over 512-column
 # I-chunks (TP4's per-rank slice), shared expert outside the kernel, local combine.
-# Chunk steps are skewed (see ``build_expert_kernel_nvfp4``): the 4-slot ring then
-# prefetches two chunk steps ahead, measured as fast as three with a fifth slot.
+# Chunk steps are skewed (see ``build_expert_kernel_nvfp4``): a 5-slot ring
+# prefetches three chunk steps ahead, so step 0 can also wait for step 1's chunk
+# with the slack a 4-slot ring gives one chunk (measured: 4 slots lose at T4096).
 # 256-row tiles compute on three rungs, not four: in the served program the
 # kernel's code size costs time of its own, and the fourth rung's bodies cost
 # more than the dead rows they save.
 ONE_CORE_NVFP4: dict[str, Any] = dict(
     STAGE_A_NVFP4,
     act_mode="w4a8",
+    nb=5,
     i_chunk=512,
     skew=True,
     tall_rungs=(96, 160, 256),
@@ -616,10 +618,13 @@ def build_expert_kernel_nvfp4(
     leaving it serialized after them. The arithmetic is unchanged.
 
     Skewed, a tile always gathers at least ``rungs[0]`` activation rows (rows
-    past its live rows are dead rows, as for any rung), and skew step 1 issues
-    those copies for the tile ``_LOOKAHEAD`` ahead inside its basic block, where
-    the scalar issue work shares bundles with the step's matmuls; only the rows
-    beyond them are issued by the scalar loop before the tile.
+    past its live rows are dead rows, as for any rung), and each step with a
+    down projection issues an equal share of those copies for the tile
+    ``_LOOKAHEAD`` ahead inside its basic block, where the scalar issue work
+    shares bundles with the step's matmuls; only the rows beyond them are
+    issued by the scalar loop before the tile. A tile dispatches on its rung
+    once, and its step 0 waits for chunks 0 and 1, so steps 0 and 1 share one
+    region between DMA waits.
 
     ``rungs`` (exclusive with ``rung_rows``) are the row heights a tile is
     computed at, rising in multiples of 32 rows to ``tile_rows``. Rows are
@@ -694,12 +699,15 @@ def build_expert_kernel_nvfp4(
     # Chunk steps the weight prefetch runs ahead. Skewed, step k still reads
     # chunk k - 1's w2 slot, so the prefetch fills the slot of step k - 2.
     ahead = nb - 2 if skew else nb - 1
-    # Rows of every tile's gather that skew step 1 issues (see above).
+    # Rows of every tile's gather that the skewed down steps issue (see above).
     step_rows = rungs[0] if skew else 0
     if step_rows % _GATHER_UNROLL:
         raise ValueError(
             f"skew needs rungs[0]={step_rows} in whole {_GATHER_UNROLL}-row blocks"
         )
+    # Each of the n_steps down steps issues step_part of them; the last, peeled
+    # one also issues the remainder.
+    step_part = step_rows // n_steps if skew else 0
 
     # A visit whose last tile holds at most split_rem rows is split into two
     # visits that share its last two tiles' rows evenly: two tiles at a lower
@@ -993,8 +1001,9 @@ def build_expert_kernel_nvfp4(
             return jnp.maximum(n, step_rows) if step_rows else n
 
         def issue_tile(v, t, slot, wslot, defer_head=False):
-            # defer_head: skew step 1 issues the first step_rows rows and the
-            # scale copy (after them, so each wait takes its own copies).
+            # defer_head: the skewed down steps issue the first step_rows rows
+            # and the last one the scale copy (after them, so each wait takes
+            # its own copies).
             start = tile_start(v, t)
             r_lo = step_rows if defer_head else 0
 
@@ -1131,8 +1140,8 @@ def build_expert_kernel_nvfp4(
                 start_window(vw, tw, lax.rem(gi + 1, 2))
 
             # Tile gi's first slab row and its first token in its window slot.
-            # Past the last tile, step 1 gathers rows anyway (the slot still
-            # holds tile gi - 2's tokens); the epilogue waits for them.
+            # Past the last tile, the down steps gather rows anyway (the slot
+            # still holds tile gi - 2's tokens); the epilogue waits for them.
             start_i = jnp.where(vi < n_visit, tile_start(vi, ti), 0)
             ptr_i = lax.rem(gi, 2) * window + lax.rem(start_i, _LANES)
 
@@ -1440,72 +1449,79 @@ def build_expert_kernel_nvfp4(
                     jnp.where(more, cq, cp),
                 )
 
-            def skew_step(c, cur, gate, down, down_first, down_last):
-                # Skewed chunk step c (static ``gate`` / ``down``): wait for chunk
-                # c's ring slot and prefetch the step ``ahead`` on, then at the
-                # tile's rung run chunk c's gate/up and chunk c - 1's down
+            def skew_cursor(cur):
+                # The prefetch cursor one gate step on.
+                vp, tp, cp = cur
+                more = vp < n_visit
+                vq, tq, cq = next_chunk(vp, tp, cp)
+                return (
+                    jnp.where(more, vq, vp),
+                    jnp.where(more, tq, tp),
+                    jnp.where(more, cq, cp),
+                )
+
+            def skew_step(c, cur, rows, gate, down, down_first, down_last):
+                # Skewed chunk step c (static ``gate`` / ``down``) at ``rows``:
+                # wait for chunk c's ring slot and prefetch the step ``ahead``
+                # on, then run chunk c's gate/up and chunk c - 1's down
                 # projection from the rows it parked in mid_vmem[(c - 1) % 2].
                 k = g * n_steps + c
-                if gate:
+                # Step 0 also waits for step 1's chunk and issues step 1's
+                # prefetch, so steps 0 and 1 share one region between waits.
+                waits = (0,)
+                if isinstance(c, int) and c < 2:
+                    waits = (0, 1) if c == 0 else ()
+                for j in waits if gate else ():
                     vp, tp, cp = cur
-                    wait_chunk(lax.rem(k, nb))
+                    wait_chunk(lax.rem(k + j, nb))
 
                     @pl.when(vp < n_visit)
-                    def _():
-                        start_chunk(vp, cp, lax.rem(k + ahead, nb))
+                    def _(vp=vp, cp=cp, j=j):
+                        start_chunk(vp, cp, lax.rem(k + j + ahead, nb))
 
-                    more = vp < n_visit
-                    vq, tq, cq = next_chunk(vp, tp, cp)
-                    cur = (
-                        jnp.where(more, vq, vp),
-                        jnp.where(more, tq, tp),
-                        jnp.where(more, cq, cp),
-                    )
+                    cur = skew_cursor(cur)
                 park, parked = lax.rem(c, 2), lax.rem(c + 1, 2)
-                for r, rows in enumerate(rungs):
-                    below = rungs[r - 1] if r else 0
-
-                    @pl.when(jnp.logical_and(live > below, live <= rows))
-                    def _(rows=rows):
-                        if isinstance(c, int) and c == 1:
-                            for u in range(step_rows):
-                                row_copy(token_window[ptr_i + u], islot, u).start()
-                            if has_act_scale:
-                                scale_copy(start_i, islot).start()
-                        if gate and isinstance(c, int) and c == 0:
-                            # The tile's LHS and row scales are built here, in
-                            # step 0's basic block, so their build overlaps
-                            # chunk 0's matmuls; the later steps read them back.
-                            act = build_lhs(rows)
-                            lhs_vmem[pl.ds(0, rows)] = act
-                            row_scale = None
-                            if has_act_scale:
-                                row_scale = _tile_row_scales(
-                                    act_scale_vmem[aslot], start, rows
-                                )
-                                row_scale_vmem[pl.ds(0, rows)] = row_scale
-                            mid, mid_scale = routed_mid(
-                                rows, lax.rem(k, nb), ic, act, row_scale
-                            )
-                        elif gate:
-                            mid, mid_scale = routed_mid(rows, lax.rem(k, nb), ic)
-                        if down:
-                            chunk_down(
-                                rows,
-                                lax.rem(k + nb - 1, nb),
-                                mid_vmem[parked, pl.ds(0, rows)],
-                                (
-                                    mid_scale_vmem[parked, pl.ds(0, rows)]
-                                    if has_act_scale
-                                    else None
-                                ),
-                                down_first,
-                                down_last,
-                            )
-                        if gate:
-                            mid_vmem[park, pl.ds(0, rows)] = mid
-                            if has_act_scale:
-                                mid_scale_vmem[park, pl.ds(0, rows)] = mid_scale
+                if down:
+                    # Each down step issues its share of the step rows.
+                    r0 = (c - 1) * step_part
+                    n_rows = step_rows - r0 if down_last else step_part
+                    for u in range(n_rows):
+                        row_copy(token_window[ptr_i + r0 + u], islot, r0 + u).start()
+                if has_act_scale and not gate:
+                    # After the rows, so each wait takes its own copies.
+                    scale_copy(start_i, islot).start()
+                if gate and isinstance(c, int) and c == 0:
+                    # The tile's LHS and row scales are built here, in
+                    # step 0's basic block, so their build overlaps
+                    # chunk 0's matmuls; the later steps read them back.
+                    act = build_lhs(rows)
+                    lhs_vmem[pl.ds(0, rows)] = act
+                    row_scale = None
+                    if has_act_scale:
+                        row_scale = _tile_row_scales(act_scale_vmem[aslot], start, rows)
+                        row_scale_vmem[pl.ds(0, rows)] = row_scale
+                    mid, mid_scale = routed_mid(
+                        rows, lax.rem(k, nb), ic, act, row_scale
+                    )
+                elif gate:
+                    mid, mid_scale = routed_mid(rows, lax.rem(k, nb), ic)
+                if down:
+                    chunk_down(
+                        rows,
+                        lax.rem(k + nb - 1, nb),
+                        mid_vmem[parked, pl.ds(0, rows)],
+                        (
+                            mid_scale_vmem[parked, pl.ds(0, rows)]
+                            if has_act_scale
+                            else None
+                        ),
+                        down_first,
+                        down_last,
+                    )
+                if gate:
+                    mid_vmem[park, pl.ds(0, rows)] = mid
+                    if has_act_scale:
+                        mid_scale_vmem[park, pl.ds(0, rows)] = mid_scale
 
                 return cur
 
@@ -1522,18 +1538,34 @@ def build_expert_kernel_nvfp4(
                             )
 
                 if skew:
-                    # Steps 0, 1 and the last are peeled (static first / last
-                    # down projection); the ones between run as a loop.
-                    cursor = skew_step(0, tuple(cursor), True, False, False, False)
-                    cursor = skew_step(1, cursor, True, True, True, False)
-                    if n_steps > 2:
-                        cursor = lax.fori_loop(
-                            2,
-                            n_steps,
-                            lambda c, cur: skew_step(c, cur, True, True, False, False),
-                            cursor,
+                    # One rung dispatch per tile, so a tile's peeled steps share
+                    # a basic block. Steps 0, 1 and the last are peeled (static
+                    # first / last down projection); the ones between run as a
+                    # loop.
+                    def skew_tile(rows):
+                        cur = skew_step(
+                            0, tuple(cursor), rows, True, False, False, False
                         )
-                    cursor = skew_step(n_steps, cursor, False, True, False, True)
+                        cur = skew_step(1, cur, rows, True, True, True, False)
+                        if n_steps > 2:
+                            cur = lax.fori_loop(
+                                2,
+                                n_steps,
+                                lambda c, cur: skew_step(
+                                    c, cur, rows, True, True, False, False
+                                ),
+                                cur,
+                            )
+                        skew_step(n_steps, cur, rows, False, True, False, True)
+
+                    for r, rows in enumerate(rungs):
+                        below = rungs[r - 1] if r else 0
+                        pl.when(jnp.logical_and(live > below, live <= rows))(
+                            functools.partial(skew_tile, rows)
+                        )
+                    cursor = tuple(cursor)
+                    for _ in range(n_steps):
+                        cursor = skew_cursor(cursor)
                 else:
                     # The first and last chunk steps are peeled (static first /
                     # last); the ones between run as a loop.
@@ -1570,7 +1602,7 @@ def build_expert_kernel_nvfp4(
         )
 
         if step_rows:
-            # The last _LOOKAHEAD tiles' step 1 gathered for tiles past the end.
+            # The last _LOOKAHEAD tiles' down steps gathered for tiles past the end.
             for j in range(_LOOKAHEAD):
                 gx = g_end - _LOOKAHEAD + j
 
