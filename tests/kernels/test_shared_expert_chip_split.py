@@ -42,8 +42,11 @@ def test_envelope(tokens, expected):
     assert se.is_pair_supported(*_abstract(tokens)) is expected
 
 
+@pytest.mark.parametrize("by_rank", [False, True], ids=["ids", "rank"])
 @pytest.mark.parametrize("rows", [16, 32, se.PAIR_MAX_ROWS])
-def test_pairs_match_unfused(rows):
+def test_pairs_match_unfused(rows, by_rank):
+    """Given [mate, half], or (by_rank) only the core's mesh index and the
+    chip pairs, the kernel finds its mate."""
     if not (
         jax.default_backend() == "tpu"
         and len(jax.devices()) >= WORLD
@@ -53,7 +56,8 @@ def test_pairs_match_unfused(rows):
     devices = jax.devices()[:WORLD]
     mesh = Mesh(np.array(devices), ("d",))
     ids = np.zeros((WORLD, 2), np.int32)
-    for group in chip_groups(devices):
+    groups = chip_groups(devices)
+    for group in groups:
         for half, rank in enumerate(group):
             ids[rank] = (group[1 - half], half)
     keys = jax.random.split(jax.random.PRNGKey(rows), 5)
@@ -85,10 +89,14 @@ def test_pairs_match_unfused(rows):
         return se.fp8_swiglu_down(h, w2, s2[0])
 
     def paired(x, w13, s13, w2, s2, ids):
-        return se.fp8_swiglu_mlp_pair(x, w13, s13[0], w2, s2[0], ids[0], limit=LIMIT)
+        kw = dict(chip_pairs=tuple(map(tuple, groups))) if by_rank else {}
+        return se.fp8_swiglu_mlp_pair(
+            x, w13, s13[0], w2, s2[0], ids[0], limit=LIMIT, **kw
+        )
 
     want = run(unfused, x, *weights)
-    got = run(paired, x, *weights, jnp.asarray(ids))
+    rank = np.arange(WORLD, dtype=np.int32).reshape(WORLD, 1)
+    got = run(paired, x, *weights, jnp.asarray(rank if by_rank else ids))
     assert got.shape == (WORLD * rows, HIDDEN) and got.dtype == jnp.bfloat16
     assert np.any(np.asarray(want) != 0)
     np.testing.assert_array_equal(

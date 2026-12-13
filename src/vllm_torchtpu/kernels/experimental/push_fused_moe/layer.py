@@ -606,7 +606,6 @@ def fused_ep_moe_push(
                 f"mesh_ep_ranks must be a permutation of range({ep}); got "
                 f"{mesh_ep_ranks}"
             )
-    chip_pair_ids = None
     if shared_chip_pairs is not None:
         shared_chip_pairs = tuple(tuple(int(r) for r in g) for g in shared_chip_pairs)
         if any(len(g) != 2 for g in shared_chip_pairs) or sorted(
@@ -615,9 +614,6 @@ def fused_ep_moe_push(
             raise ValueError(
                 f"shared_chip_pairs must pair up the {ep} shards: {shared_chip_pairs}"
             )
-        # [the mate's index, this shard's half] per shard.
-        mates = {r: (g[1 - h], h) for g in shared_chip_pairs for h, r in enumerate(g)}
-        chip_pair_ids = tuple(mates[r] for r in range(ep))
     g_local = e_total // ep
     # Router ids per shard: a replica layout's primaries lead each shard's
     # slots, so router id p is slot p + (p // p_local) * (g_local - p_local).
@@ -1326,9 +1322,11 @@ def fused_ep_moe_push(
         )
         gate_up, mlp = fp8_swiglu_gate_up, fp8_swiglu_mlp
         if pair_shared:
-            ids = jnp.asarray(chip_pair_ids, jnp.int32)[rank_l[0, 0]]
-            gate_up = functools.partial(fp8_swiglu_gate_up_pair, ids=ids)
-            mlp = functools.partial(fp8_swiglu_mlp_pair, ids=ids)
+            # The kernel finds its mate from this shard's index: slicing a
+            # table with it here is an XLA op ahead of every shared expert.
+            pair_kw = dict(ids=rank_l.reshape(1), chip_pairs=shared_chip_pairs)
+            gate_up = functools.partial(fp8_swiglu_gate_up_pair, **pair_kw)
+            mlp = functools.partial(fp8_swiglu_mlp_pair, **pair_kw)
         if shared_l is not None:
             assert shared_limit is not None
             w13, s13, w2, s2 = shared_l

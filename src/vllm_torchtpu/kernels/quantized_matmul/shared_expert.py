@@ -422,8 +422,19 @@ def is_pair_supported(
     )
 
 
+def _mate_and_half(rank, chip_pairs):
+    """(chip-mate's mesh index, this core's half) of mesh index `rank`, by
+    scalar selects over the static `chip_pairs`."""
+    mate, half = jnp.int32(0), jnp.int32(0)
+    for first, second in chip_pairs:
+        mate = jnp.where(rank == first, second, jnp.where(rank == second, first, mate))
+        half = jnp.where(rank == second, 1, half)
+    return mate, half
+
+
 def _matmul_pair_kernel(
-    ids,  # SMEM [2] i32: the chip-mate's mesh index, this core's half (0, 1)
+    ids,  # SMEM i32: [the chip-mate's mesh index, this core's half (0, 1)],
+    # or with `chip_pairs` [this core's mesh index]
     q,  # [T, k] fp8: this core's quantized rows
     xs,  # [T, 1] f32: their row scales
     w,  # HBM [k, n] fp8
@@ -444,12 +455,16 @@ def _matmul_pair_kernel(
     *,
     priority,
     k_split,
+    chip_pairs,
 ):
     tokens = q.shape[0]
     half_n = sb.shape[1]
     depth, width = wb.shape[0], wb.shape[2]
     windows = half_n // width
-    mate, half = ids[0], ids[1]
+    if chip_pairs is None:
+        mate, half = ids[0], ids[1]
+    else:
+        mate, half = _mate_and_half(ids[0], chip_pairs)
     peer = dict(device_id=(mate,), device_id_type=pl.DeviceIdType.MESH)
     mine = pl.multiple_of(half * tokens, _PAIR_ROW_TILE)
     theirs = pl.multiple_of(tokens - mine, _PAIR_ROW_TILE)
@@ -543,10 +558,11 @@ def _matmul_pair_kernel(
             out_send(i).wait_send()
 
 
-def _quantized_matmul_pair(x, w, s, ids):
+def _quantized_matmul_pair(x, w, s, ids, chip_pairs=None):
     """``xla_quantized_matmul(x, w, s)`` of this core's rows, bit for bit:
     XLA quantizes the rows, then each core of the pair multiplies both cores'
     rows by half of the columns and sends the mate its rows of them."""
+    n_ids = 2 if chip_pairs is None else 1
     tokens, k = x.shape
     n = w.shape[1]
     rows = 2 * tokens
@@ -562,7 +578,10 @@ def _quantized_matmul_pair(x, w, s, ids):
     dma = pltpu.SemaphoreType.DMA
     return pl.pallas_call(
         functools.partial(
-            _matmul_pair_kernel, priority=PAIR_WEIGHT_PRIORITY, k_split=PAIR_K_SPLIT
+            _matmul_pair_kernel,
+            priority=PAIR_WEIGHT_PRIORITY,
+            k_split=PAIR_K_SPLIT,
+            chip_pairs=chip_pairs,
         ),
         out_shape=jax.ShapeDtypeStruct((tokens, n), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -595,7 +614,7 @@ def _quantized_matmul_pair(x, w, s, ids):
             vmem_limit_bytes=32 * 1024 * 1024,
         ),
         name="fp8_matmul_pair",
-    )(ids.astype(jnp.int32).reshape(2), x_q, x_scale, w, s)
+    )(ids.astype(jnp.int32).reshape(n_ids), x_q, x_scale, w, s)
 
 
 def fp8_swiglu_gate_up_pair(
@@ -605,13 +624,19 @@ def fp8_swiglu_gate_up_pair(
     ids: jax.Array,
     *,
     limit: float,
+    chip_pairs: tuple[tuple[int, int], ...] | None = None,
 ) -> jax.Array:
     """``fp8_swiglu_gate_up``, bit for bit, with the projection split between
     this core and its chip-mate, which runs the same call on its own rows:
     each multiplies both cores' rows by half of w13's columns. ``ids`` is
-    [the mate's mesh index, this core's half]; call inside ``shard_map`` over
-    the mesh axis ``ids`` indexes (is_pair_supported)."""
-    gate, up = jnp.split(_quantized_matmul_pair(x, w13, s13, ids), 2, axis=-1)
+    [the mate's mesh index, this core's half], or with ``chip_pairs`` (the
+    mesh indices of each chip's two cores) this core's mesh index alone, the
+    kernel looking up the rest: a caller holding only its index then needs
+    no XLA op to slice a table with it. Call inside ``shard_map`` over the
+    mesh axis ``ids`` indexes (is_pair_supported)."""
+    gate, up = jnp.split(
+        _quantized_matmul_pair(x, w13, s13, ids, chip_pairs), 2, axis=-1
+    )
     return silu_and_mul_with_clamp(gate, up, limit)
 
 
@@ -624,9 +649,12 @@ def fp8_swiglu_mlp_pair(
     ids: jax.Array,
     *,
     limit: float,
+    chip_pairs: tuple[tuple[int, int], ...] | None = None,
 ) -> jax.Array:
     """``fp8_swiglu_mlp`` with the gate_up projection split with the
     chip-mate (``fp8_swiglu_gate_up_pair``)."""
     return fp8_swiglu_down(
-        fp8_swiglu_gate_up_pair(x, w13, s13, ids, limit=limit), w2, s2
+        fp8_swiglu_gate_up_pair(x, w13, s13, ids, limit=limit, chip_pairs=chip_pairs),
+        w2,
+        s2,
     )
