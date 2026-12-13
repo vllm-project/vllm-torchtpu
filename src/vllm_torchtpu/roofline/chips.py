@@ -481,19 +481,27 @@ def chip_catalog(chip: ChipSpec) -> dict[str, dict[str, object]]:
             scope="chip",
             kind="derived",
             source=(
-                f"{src_prefix}: dedicated bridge modeled as "
-                f"{DEFAULT_D2D_TO_ICI_LINK_MULT:g} * ici_link_bw"
-                + (
-                    " (https://docs.cloud.google.com/tpu/docs/tpu7x)"
-                    if is_tpu7x
-                    else ""
+                (
+                    f"{src_prefix}: dedicated bridge modeled as "
+                    f"{DEFAULT_D2D_TO_ICI_LINK_MULT:g} * ici_link_bw"
+                    + (
+                        " (https://docs.cloud.google.com/tpu/docs/tpu7x)"
+                        if is_tpu7x
+                        else ""
+                    )
                 )
+                if chip.d2d_bw > 0.0
+                else f"{src_prefix}: no intra-chip D2D bridge (single-core chip)"
             ),
             bracket=D2D_BW_BRACKET if is_tpu7x else None,
             display=format_constant_display(chip.d2d_bw, "B/s"),
             description=(
-                "Dedicated on-chip die-to-die bridge bandwidth (modeled as "
-                f"{DEFAULT_D2D_TO_ICI_LINK_MULT:g} * ici_link_bw)"
+                (
+                    "Dedicated on-chip die-to-die bridge bandwidth (modeled as "
+                    f"{DEFAULT_D2D_TO_ICI_LINK_MULT:g} * ici_link_bw)"
+                )
+                if chip.d2d_bw > 0.0
+                else "No intra-chip die-to-die bridge (single-core chip)"
             ),
         ),
         "ici_bw": ConstantSpec(
@@ -997,6 +1005,10 @@ CHIPS: dict[str, ChipSpec] = {
             # 4 links x 100 GB/s per link = 400 GB/s egress per chip/core.
             ici_bw=400.0e9,
             ici_hop_latency_s=1.0e-6,
+            # Full Cloud TPU v6e host (v6e-8, 2x4): 8 chips with 4 x 200 Gbit/s
+            # NICs (800 Gbit/s host egress -> 100 Gbit/s = 12.5 GB/s per chip).
+            chips_per_host=8,
+            dcn_host_gbit_per_s=800.0,
         ),
     ),
 }

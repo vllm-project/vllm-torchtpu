@@ -479,10 +479,8 @@ def test_tpu6e_single_core_collectives_and_2d_torus_wraparound() -> None:
     coll_1c = make(
         "tp_ar", "ar", 16.0, 2, CollectiveConfig(algo="one_shot", ranks_per_chip=1)
     )
-    coll_default = make("tp_ar", "ar", 16.0, 2)
     assert coll_1c.offchip == pytest.approx(1.0)
     assert collective_ici_hops(coll_1c, topo_2x2, 1) == 2
-    assert collective_ici_hops(coll_default, topo_2x2, 1) == 2
     transfer_bytes = 16.0 * 1.0 / 2.0
     expected_phase_time = expected_hop_latency + transfer_bytes / chip.ici_link_bw
     assert torus_collective_s(

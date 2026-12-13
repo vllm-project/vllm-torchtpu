@@ -34,6 +34,7 @@ from vllm_torchtpu.roofline import (
     ChipOverrides,
     SliceTopology,
     chips,
+    count_hosts,
     count_layer_types,
     topologies_for_chip,
 )
@@ -609,6 +610,15 @@ def test_tpu6e_chip_table_and_topologies() -> None:
         400.0e9,
         1.0e-6,
     )
+    assert (c.chips_per_host, c.dcn_host_gbit_per_s, c.dcn_bw) == (
+        8,
+        800.0,
+        12.5e9,
+    )
+    assert count_hosts(8, c) == 1
+    assert count_hosts(256, c) == 32
+    cat = chips.chip_catalog(c)
+    assert "no intra-chip d2d bridge" in str(cat["d2d_bw"]["source"]).lower()
     assert topologies_for_chip("tpu7x") == TOPOLOGIES
     assert topologies_for_chip(c) == TPU6E_TOPOLOGIES
     assert CHIP_TOPOLOGIES["tpu6e"] is TPU6E_TOPOLOGIES
