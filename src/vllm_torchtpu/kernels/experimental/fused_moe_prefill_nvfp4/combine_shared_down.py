@@ -39,7 +39,11 @@ _LANES = 128
 # Tokens one reduction body sums before its rows are relaid out token-major
 # (one bf16 output tile of sublanes).
 _CHUNK = 16
-TILE_ROWS = 512
+# The last tile's down projection runs after the gather with nothing to hide
+# under, so a short tile shortens the call; each step's share of a 128-row tile
+# still hides under the gather (512 -> 128 rows: 166.6 -> 160.7 us at 4096
+# tokens on a v7x).
+TILE_ROWS = 128
 STEP_TOKENS = 64
 # Row buffers in the gather ring, and how many steps ahead rows are issued.
 PARITIES = 4
@@ -88,6 +92,9 @@ def unsupported_reason(
         return f"tokens {tokens} is not a multiple (>= 2) of the {tile_rows}-row tile"
     if tile_rows % step_tokens or step_tokens % _CHUNK:
         return f"tile {tile_rows} / step {step_tokens} / chunk {_CHUNK} do not nest"
+    if (tile_rows // step_tokens) % 2:
+        # The two output buffers alternate by chunk across tile boundaries.
+        return f"tile {tile_rows} is an odd number of {step_tokens}-token steps"
     if (tokens // step_tokens) % PARITIES:
         return f"tokens {tokens} is not a multiple of {step_tokens * PARITIES}"
     per_tile = tile_rows // step_tokens
