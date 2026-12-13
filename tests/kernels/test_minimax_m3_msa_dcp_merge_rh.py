@@ -83,11 +83,11 @@ def _reference(o, lse):
 
 
 @pytest.mark.parametrize(
-    "num_tokens,wire,order",
-    [(32, "i8", ORDERS[0]), (16, "bf16", ORDERS[1]), (64, "bf16", ORDERS[0]),
-     (96, "i8", ORDERS[1])],
+    "num_tokens,wire,order,parts",
+    [(32, "i8", ORDERS[0], 1), (16, "bf16", ORDERS[1], 2), (64, "bf16", ORDERS[0], 4),
+     (96, "i8", ORDERS[1], 2)],
 )
-def test_merge_matches_reference(num_tokens, wire, order):
+def test_merge_matches_reference(num_tokens, wire, order, parts):
     if len(jax.devices()) < N:
         pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
     rhm._call.cache_clear()
@@ -95,7 +95,8 @@ def test_merge_matches_reference(num_tokens, wire, order):
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
 
     def body(o, lse, rank):
-        return rhm.merge(o[0], lse[0], rank, tab, "x", wire=wire, interpret=True)[None]
+        return rhm.merge(o[0], lse[0], rank, tab, "x", wire=wire, parts=parts,
+                         interpret=True)[None]
 
     f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=(P("x"),) * 3, out_specs=P("x"),
                               check_vma=False))
@@ -113,6 +114,32 @@ def test_merge_matches_reference(num_tokens, wire, order):
     tol = 2e-2 if wire == "i8" else 8e-3
     assert np.median(err[live]) < tol / 3, np.median(err[live])
     assert err[live].max() < tol, err[live].max()
+
+
+@pytest.mark.parametrize("num_tokens,wire", [(16, "bf16"), (32, "i8"), (128, "i8")])
+def test_merge_parts_same_bits(num_tokens, wire):
+    """Head parts change when a part goes on to the next hop, not its values:
+    the default parts and four parts give the bits of one part."""
+    if len(jax.devices()) < N:
+        pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    tab = rhm.layout_table(_devices(ORDERS[0]))
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    o, lse = _inputs(num_tokens)
+    outs = []
+    for parts in (1, None, 4):
+        rhm._call.cache_clear()
+
+        def body(o, lse, rank, parts=parts):
+            return rhm.merge(o[0], lse[0], rank, tab, "x", wire=wire, parts=parts,
+                             interpret=True)[None]
+
+        f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=(P("x"),) * 3,
+                                  out_specs=P("x"), check_vma=False))
+        outs.append(np.asarray(f(jnp.asarray(o, jnp.bfloat16), jnp.asarray(lse),
+                                 jnp.arange(N, dtype=jnp.int32)).astype(jnp.float32)))
+    assert rhm.default_parts(wire, num_tokens) == 2
+    np.testing.assert_array_equal(outs[0], outs[1])
+    np.testing.assert_array_equal(outs[0], outs[2])
 
 
 @pytest.mark.parametrize(

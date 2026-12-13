@@ -71,6 +71,12 @@ _LSE, _SCALE = 0, 1
 # rows, 16.8 us at 192 (median of each). A scheduling hint, not a model.
 EST_FIXED_US = 7.7
 EST_US_PER_MIB = 3.0
+# Rows up to which the bf16 wire still splits its heads in two parts
+# (`default_parts`). 8-TC tpu7x bench (64 heads x 128 dims, 3 reps), per call,
+# one part -> two: i8 T32 10.72 -> 10.15 us, T64 12.35 -> 11.41, T128 13.92 ->
+# 12.36, T192 16.98 -> 15.34, T256 18.27 -> 17.22, T512 29.06 -> 29.07; bf16 T16
+# 9.80 -> 9.68, T48 11.86 -> 11.19, T128 15.89 -> 15.75, T192 21.50 -> 22.06.
+_BF16_PARTS_MAX_TOKENS = 128
 
 
 def layout_table(devices) -> np.ndarray:
@@ -155,9 +161,10 @@ def cost_estimate(num_heads: int, num_tokens: int, head_dim: int) -> pl.CostEsti
 
 
 @functools.cache
-def _call(num_heads: int, num_tokens: int, head_dim: int, wire: str, axis: str,
-          interpret: bool, estimate: bool = False):
+def _call(num_heads: int, num_tokens: int, head_dim: int, wire: str, parts: int,
+          axis: str, interpret: bool, estimate: bool = False):
     local = num_heads // DCP
+    hp = local // parts  # heads per part: a part moves on as soon as it is merged
     T, D = num_tokens, head_dim
     tp = _padded(T)
     wdt = I8 if wire == "i8" else BF16
@@ -215,12 +222,13 @@ def _call(num_heads: int, num_tokens: int, head_dim: int, wire: str, axis: str,
 
         lane = jax.lax.broadcasted_iota(jnp.int32, (T, _LANES), 1)
 
-        def merge(a, b, emit):
-            """The LSE merge of partials a and b: ``emit(h, o)`` per head with
-            ``o [T, D]`` f32 normalized; returns the merged LSE rows ``[local,
-            T]``. A partial is ``(values(h) -> [T, D], lse [local, T], scale
-            [local, T] or None)``. The per-row weights are computed on rows
-            (tokens on lanes) and turned into columns by one transpose."""
+        def merge(a, b, h0, emit):
+            """The LSE merge of partials a and b over heads ``h0 .. h0 + hp``:
+            ``emit(h, o)`` per head with ``o [T, D]`` f32 normalized; returns
+            the merged LSE rows ``[hp, T]``. A partial is ``(values(h) -> [T,
+            D], lse [hp, T], scale [hp, T] or None)``. The per-row weights are
+            computed on rows (tokens on lanes) and turned into columns by one
+            transpose."""
             (va, la, sa), (vb, lb, sb) = a, b
             m = jnp.maximum(la, lb)
             m = jnp.where(m == -jnp.inf, 0.0, m)
@@ -228,47 +236,61 @@ def _call(num_heads: int, num_tokens: int, head_dim: int, wire: str, axis: str,
             s = wa + wb
             inv = jnp.where(s > 0, 1.0 / jnp.where(s > 0, s, 1.0), 0.0)
             fa, fb = wa * inv, wb * inv
-            fac_ref[:local, :T] = fa if sa is None else fa * sa
-            fac_ref[local:, :T] = fb if sb is None else fb * sb
-            fac = fac_ref[...].T  # [tp, 2 * local]
-            for h in range(local):
+            fac_ref[:hp, :T] = fa if sa is None else fa * sa
+            fac_ref[hp:, :T] = fb if sb is None else fb * sb
+            fac = fac_ref[...].T  # [tp, 2 * hp]
+            for h in range(hp):
                 # A zero weight meets a zero partial (a rank that attended
                 # nothing for a token writes zeros), never NaN.
-                emit(h, va(h) * fac[:T, h:h + 1] + vb(h) * fac[:T, local + h:local + h + 1])
+                emit(h0 + h, va(h0 + h) * fac[:T, h:h + 1]
+                     + vb(h0 + h) * fac[:T, hp + h:hp + h + 1])
             return m + jnp.log(s)
 
-        def raw(o_ref, l_ref, j):
-            return (lambda h: o_ref[j, h].astype(F32), l_ref[j], None)
+        def raw(o_ref, l_ref, j, p):
+            lse = l_ref[j, p * hp:(p + 1) * hp]
+            return (lambda h: o_ref[j, h].astype(F32), lse, None)
 
-        def wired(q_ref, side_ref, s):
-            scale = side_ref[s, _SCALE, :, :T] if wire == "i8" else None
-            return (lambda h: q_ref[s, h].astype(F32), side_ref[s, _LSE, :, :T], scale)
+        def wired(q_ref, side_ref, s, p):
+            scale = side_ref[s, p, _SCALE, :, :T] if wire == "i8" else None
+            lse = side_ref[s, p, _LSE, :, :T]
+            return (lambda h: q_ref[s, h].astype(F32), lse, scale)
 
-        def kept(s):
-            return (lambda h: keep_o[s, h], keep_l[s], None)
+        def kept(s, p):
+            return (lambda h: keep_o[s, h], keep_l[s, p], None)
 
-        def to_wire(src, dst, side_dst, s):
-            """Merge into wire chunk ``dst[s]`` and its side rows."""
+        def to_wire(src, dst, side_dst, s, p):
+            """Merge part p into wire chunk ``dst[s]`` and its side rows."""
             acc = [jnp.zeros((T, _LANES), F32)]
 
             def emit(h, o):
                 if wire == "i8":
                     q, scale = _quantize(o)
                     dst[s, h] = q
-                    acc[0] = jnp.where(lane == h, scale, acc[0])
+                    acc[0] = jnp.where(lane == h - p * hp, scale, acc[0])
                 else:
                     dst[s, h] = o.astype(BF16)
 
-            side_dst[s, _LSE, :, :T] = merge(*src, emit)
+            side_dst[s, p, _LSE, :, :T] = merge(*src, p * hp, emit)
             if wire == "i8":
                 cols_ref[:T] = acc[0]
-                side_dst[s, _SCALE] = cols_ref[...].T[:local]
+                side_dst[s, p, _SCALE] = cols_ref[...].T[:hp]
 
-        def to_keep(src, s):
+        def to_keep(src, s, p):
             def emit(h, o):
                 keep_o[s, h] = o
 
-            keep_l[s] = merge(*src, emit)
+            keep_l[s, p] = merge(*src, p * hp, emit)
+
+        def send(src, side, dst, dst_side, ssem, rsem, p, dev):
+            rows = pl.ds(p * hp, hp)
+            sends.append(
+                remote(src.at[rows], dst.at[rows], ssem.at[p, 0], rsem.at[p, 0], dev))
+            sends.append(
+                remote(side.at[p], dst_side.at[p], ssem.at[p, 1], rsem.at[p, 1], dev))
+
+        def wait_part(dst, dst_side, rsem, p):
+            wait(dst.at[pl.ds(p * hp, hp)], rsem.at[p, 0])
+            wait(dst_side.at[p], rsem.at[p, 1])
 
         # Stage 1 merges (own + sibling); the first two go on to p2.
         for i in range(4):
@@ -278,64 +300,62 @@ def _call(num_heads: int, num_tokens: int, head_dim: int, wire: str, axis: str,
             wait(own_l.at[j], load_sem.at[j, 1])
             wait(s1_o.at[j], s1_recv.at[j, 0])
             wait(s1_l.at[j], s1_recv.at[j, 1])
-            src = (raw(own_o, own_l, j), raw(s1_o, s1_l, j))
-            if i < 2:
-                s = jax.lax.rem(k, 2)
-                to_wire(src, s2_src, s2_side, i)
-                sends.append(remote(s2_src.at[i], s2_in.at[s], s2_send.at[i, 0],
-                                    s2_recv.at[s, 0], p2))
-                sends.append(remote(s2_side.at[i], s2_in_side.at[s], s2_send.at[i, 1],
-                                    s2_recv.at[s, 1], p2))
-            else:
-                to_keep(src, jax.lax.rem(k, 2))
+            s = jax.lax.rem(k, 2)
+            for p in range(parts):
+                src = (raw(own_o, own_l, j, p), raw(s1_o, s1_l, j, p))
+                if i < 2:
+                    to_wire(src, s2_src, s2_side, i, p)
+                    send(s2_src.at[i], s2_side.at[i], s2_in.at[s], s2_in_side.at[s],
+                         s2_send.at[i], s2_recv.at[s], p, p2)
+                else:
+                    to_keep(src, s, p)
 
         # Stage 2: p2's merges of the two kept blocks; p3's block goes on.
         for idx, k in enumerate((p3own, own)):
             s = jax.lax.rem(k, 2)
-            wait(s2_in.at[s], s2_recv.at[s, 0])
-            wait(s2_in_side.at[s], s2_recv.at[s, 1])
-            src = (kept(s), wired(s2_in, s2_in_side, s))
-            if idx == 0:
-                to_wire(src, s3_src, s3_side, 0)
-                sends.append(remote(s3_src.at[0], s3_in.at[0], s3_send.at[0],
-                                    s3_recv.at[0], p3))
-                sends.append(remote(s3_side.at[0], s3_in_side.at[0], s3_send.at[1],
-                                    s3_recv.at[1], p3))
-            else:
-                to_keep(src, s)
+            for p in range(parts):
+                wait_part(s2_in.at[s], s2_in_side.at[s], s2_recv.at[s], p)
+                src = (kept(s, p), wired(s2_in, s2_in_side, s, p))
+                if idx == 0:
+                    to_wire(src, s3_src, s3_side, 0, p)
+                    send(s3_src.at[0], s3_side.at[0], s3_in.at[0], s3_in_side.at[0],
+                         s3_send, s3_recv, p, p3)
+                else:
+                    to_keep(src, s, p)
 
         # Stage 3: the owner's last merge, unrotated, token-major.
-        wait(s3_in.at[0], s3_recv.at[0])
-        wait(s3_in_side.at[0], s3_recv.at[1])
         hadamard = had_ref[...]
 
         def emit_out(h, o):
             o = jnp.dot(o.astype(BF16), hadamard, preferred_element_type=F32)
             y_ref[:, h * D:(h + 1) * D] = (o * (1.0 / D)).astype(BF16)
 
-        merge(kept(jax.lax.rem(own, 2)), wired(s3_in, s3_in_side, 0), emit_out)
+        s = jax.lax.rem(own, 2)
+        for p in range(parts):
+            wait_part(s3_in.at[0], s3_in_side.at[0], s3_recv, p)
+            merge(kept(s, p), wired(s3_in, s3_in_side, 0, p), p * hp, emit_out)
         for c in sends:
             c.wait_send()
 
     block = (local, T, D)
-    side = (2, local, tp)
+    side = (parts, 2, hp, tp)
     scratch = [
         pltpu.VMEM((4, *block), BF16), pltpu.VMEM((4, local, T), F32),  # own
         pltpu.VMEM((4, *block), BF16), pltpu.VMEM((4, local, T), F32),  # sibling's
-        pltpu.VMEM((2, *block), F32), pltpu.VMEM((2, local, T), F32),  # kept
+        pltpu.VMEM((2, *block), F32), pltpu.VMEM((2, parts, hp, T), F32),  # kept
         pltpu.VMEM((2, *block), wdt), pltpu.VMEM((2, *side), F32),  # s2 out
         pltpu.VMEM((2, *block), wdt), pltpu.VMEM((2, *side), F32),  # s2 in
         pltpu.VMEM((1, *block), wdt), pltpu.VMEM((1, *side), F32),  # s3 out
         pltpu.VMEM((1, *block), wdt), pltpu.VMEM((1, *side), F32),  # s3 in
         pltpu.VMEM((tp, _LANES), F32),  # cols_ref: scale columns
-        pltpu.VMEM((2 * local, tp), F32),  # fac_ref: merge weight rows
+        pltpu.VMEM((2 * hp, tp), F32),  # fac_ref: merge weight rows
         pltpu.SemaphoreType.DMA((4, 2)),  # load
         pltpu.SemaphoreType.DMA((4, 2)),  # s1_send
         pltpu.SemaphoreType.DMA((4, 2)),  # s1_recv
-        pltpu.SemaphoreType.DMA((2, 2)),  # s2_send
-        pltpu.SemaphoreType.DMA((2, 2)),  # s2_recv
-        pltpu.SemaphoreType.DMA((2,)),  # s3_send
-        pltpu.SemaphoreType.DMA((2,)),  # s3_recv
+        pltpu.SemaphoreType.DMA((2, parts, 2)),  # s2_send
+        pltpu.SemaphoreType.DMA((2, parts, 2)),  # s2_recv
+        pltpu.SemaphoreType.DMA((parts, 2)),  # s3_send
+        pltpu.SemaphoreType.DMA((parts, 2)),  # s3_recv
     ]
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
@@ -358,20 +378,35 @@ def _call(num_heads: int, num_tokens: int, head_dim: int, wire: str, axis: str,
     )
 
 
+def default_parts(wire: str, num_tokens: int) -> int:
+    """`merge`'s head parts: the two halves of a rank's head block, so one
+    half's hop overlaps the other's merge, except on the bf16 wire past
+    `_BF16_PARTS_MAX_TOKENS` rows (its larger chunks gain nothing from it)."""
+    return 2 if wire == "i8" or num_tokens <= _BF16_PARTS_MAX_TOKENS else 1
+
+
 def merge(out: jax.Array, lse: jax.Array, rank: jax.Array, table: np.ndarray, axis: str,
-          *, wire: str, interpret: bool = False, estimate: bool = False) -> jax.Array:
+          *, wire: str, parts: int | None = None, interpret: bool = False,
+          estimate: bool = False) -> jax.Array:
     """Inside a ``shard_map`` over the DCP axis `axis` (mesh order
     `layout_table` ``table``; ``rank``: this rank's index on it): this
     rank's heads of the LSE merge of every rank's head-major partials ``out
     [H, T, D]`` bf16 (rotated values; zero where ``lse [H, T]`` is -inf, as
-    `msa_sparse_attention_lse` writes them), unrotated, ``[T, H / 8, D]`` bf16. Needs `supported`."""
+    `msa_sparse_attention_lse` writes them), unrotated, ``[T, H / 8, D]`` bf16. Needs `supported`.
+    `parts` (dividing H / 8; `default_parts` when None): head groups that go
+    on to the next hop one at a time, so a group's transfer overlaps the next
+    group's merge (same values)."""
     num_heads, num_tokens, head_dim = out.shape
+    if parts is None:
+        parts = default_parts(wire, num_tokens)
     if not supported(num_heads, num_tokens, head_dim, DCP, wire):
         raise ValueError(f"msa_dcp_merge_rh: unsupported {out.shape} wire {wire}")
+    if (num_heads // DCP) % parts:
+        raise ValueError(f"msa_dcp_merge_rh: {parts} parts of {num_heads // DCP} heads")
     from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
 
     hadamard = jnp.asarray(msa_fp4.hadamard(head_dim).T, BF16)
-    y = _call(num_heads, num_tokens, head_dim, wire, axis, interpret, estimate)(
+    y = _call(num_heads, num_tokens, head_dim, wire, parts, axis, interpret, estimate)(
         jnp.asarray(rank, jnp.int32).reshape(1), jnp.asarray(table, jnp.int32),
         out.astype(BF16), lse.astype(F32), hadamard)
     return y.reshape(num_tokens, num_heads // DCP, head_dim)
