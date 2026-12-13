@@ -26,7 +26,9 @@ This kernel does all three in one call. It starts the weight stream first
 (K-slabs through a VMEM ring, as ``fp8_skinny``'s ``k`` split) and
 computes the add + RMSNorm and the activation quant while the first slabs are
 in flight; the latent norms run on the f32 accumulators after the last slab.
-The norm output and the new residual go back to HBM by DMA under the stream.
+Everything but the weight is a VMEM operand, where XLA keeps these small
+activations at decode anyway: the kernel reads and writes them in place, with
+no copy in or out of its own.
 
 The weight's HBM layout follows from its width: XLA stores a ``[hidden, n]``
 fp8 array N-major (layout ``{0,1}``) when ``n`` is not a lane multiple (2624),
@@ -125,14 +127,14 @@ def _kernel(
     qs_cols=1,
     k_major=False,
 ):
-    x_hbm, r_hbm, lnw_ref, ws_ref, qaw_ref, kvaw_ref, w_hbm = all_refs[:7]
+    x_ref, r_ref, lnw_ref, ws_ref, qaw_ref, kvaw_ref, w_hbm = all_refs[:7]
     idx = 7
     if emit_y:
-        y_hbm = all_refs[idx]
+        y_ref = all_refs[idx]
         idx += 1
     else:
-        y_hbm = None
-    ro_hbm = all_refs[idx]
+        y_ref = None
+    ro_ref = all_refs[idx]
     idx += 1
     if emit_qc:
         qc_ref = all_refs[idx]
@@ -146,17 +148,10 @@ def _kernel(
         idx += 2
     else:
         q8_ref, qs_ref = None, None
-    (x_v, r_v, xq_v, xs_v, wbuf, acc_q, acc_kv, acc_pe, io_sem, w_sem) = all_refs[idx:]
-    rows, hidden = x_v.shape
+    (xq_v, xs_v, wbuf, acc_q, acc_kv, acc_pe, w_sem, fence) = all_refs[idx:]
+    rows, hidden = x_ref.shape
     n_tiles = hidden // t
-    dtype = x_v.dtype
-
-    # The activations first (small), then the weight ring: both in flight
-    # before any compute.
-    x_in = pltpu.make_async_copy(x_hbm, x_v, io_sem.at[0])
-    r_in = pltpu.make_async_copy(r_hbm, r_v, io_sem.at[1])
-    x_in.start()
-    r_in.start()
+    dtype = x_ref.dtype
 
     # A K-slab is a row block of a K-major weight, a column block of an N-major
     # one (`[n, hidden]` row-major).
@@ -171,35 +166,27 @@ def _kernel(
 
     for j in range(min(nbuf, n_tiles)):
         w_copy(j).start()
-
-    x_in.wait()
-    r_in.wait()
+    # A semaphore round trip: nothing below depends on the starts, and without
+    # it the scheduler sinks them under the prologue, which then runs before
+    # the stream instead of under it.
+    pl.semaphore_signal(fence, 1)
+    pl.semaphore_wait(fence, 1)
 
     # Add + RMSNorm + per-row fp8 quant, one row slice at a time, under the
-    # first weight slabs. y and the new residual overwrite x and r in place
-    # (each slice reads its rows before it writes them).
+    # first weight slabs.
     slice_rows = min(rows, NORM_ROWS)
     lnw = lnw_ref[...]
     for start in range(0, rows, slice_rows):
         n = min(slice_rows, rows - start)
         sl = pl.ds(start, n)
-        s = x_v[sl, :].astype(jnp.float32) + r_v[sl, :].astype(jnp.float32)
-        r_v[sl, :] = s.astype(dtype)
+        s = x_ref[sl, :].astype(jnp.float32) + r_ref[sl, :].astype(jnp.float32)
+        ro_ref[sl, :] = s.astype(dtype)
         y = _rms(s, lnw, eps, dtype)
-        if emit_y:
-            x_v[sl, :] = y
+        if y_ref is not None:
+            y_ref[sl, :] = y
         x_q, scale = _quant_rows(y.astype(jnp.float32), q_max, wbuf.dtype)
         xs_v[sl, :] = scale
         xq_v[sl, :] = x_q.astype(xq_v.dtype)
-
-    if emit_y:
-        assert y_hbm is not None
-        y_out = pltpu.make_async_copy(x_v, y_hbm, io_sem.at[0])
-        y_out.start()
-    else:
-        y_out = None
-    r_out = pltpu.make_async_copy(r_v, ro_hbm, io_sem.at[1])
-    r_out.start()
 
     # The weight stream: each slab's three column blocks (q, kv, rope) into
     # their own f32 accumulators, so every later slice is lane-aligned.
@@ -269,10 +256,6 @@ def _kernel(
         kvc_ref[sl, :] = _rms(kv.astype(jnp.float32), kvaw, kv_eps, dtype)
         kpe_ref[sl, :] = pe
 
-    if y_out is not None:
-        y_out.wait()
-    r_out.wait()
-
 
 @functools.cache
 def _build(
@@ -304,17 +287,11 @@ def _build(
         raise ValueError(f"slab rows {t} must divide hidden {hidden} in lane multiples")
     nbuf = max(1, min(nbuf, hidden // t))
     q_max = float(jnp.finfo(w_dtype).max)
-    any_spec = pl.BlockSpec(memory_space=pl.ANY)
-
-    def row_block(width):
-        return pl.BlockSpec((1, width), lambda i: (0, 0))
-
-    def out_block(width):
-        return pl.BlockSpec((rows, width), lambda i: (0, 0))
+    vmem_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
 
     act_bytes = rows * hidden * jnp.dtype(dtype).itemsize
     ring_bytes = nbuf * t * (-(-n_out // 128) * 128)
-    vmem = 3 * act_bytes + ring_bytes + rows * (n_out + 384) * 4 * 2
+    vmem = act_bytes + ring_bytes + rows * (n_out + 384) * 4 * 2
     vmem_limit = min(64 * 1024 * 1024, max(32 * 1024 * 1024, 2 * vmem))
     kern = functools.partial(
         _kernel,
@@ -333,11 +310,9 @@ def _build(
         qs_cols=qs_cols,
         k_major=k_major,
     )
-    y_spec = [any_spec] if emit_y else []
+    n_outs = 3 + int(emit_y) + int(emit_qc) + 2 * int(emit_q8)
     y_shape = [jax.ShapeDtypeStruct((rows, hidden), dtype)] if emit_y else []
-    qc_spec = [out_block(q_rank)] if emit_qc else []
     qc_shape = [jax.ShapeDtypeStruct((rows, q_rank), dtype)] if emit_qc else []
-    q8_specs = [out_block(q_rank), out_block(qs_cols)] if emit_q8 else []
     q8_shapes = (
         [
             jax.ShapeDtypeStruct((rows, q_rank), w_dtype),
@@ -349,23 +324,11 @@ def _build(
     return pl.pallas_call(
         kern,
         grid=(1,),
-        in_specs=[
-            any_spec,  # x
-            any_spec,  # residual
-            row_block(hidden),  # input_layernorm weight
-            row_block(w_cols),  # per-channel weight scale
-            row_block(q_rank),  # q_a_layernorm weight
-            row_block(kv_rank),  # kv_a_layernorm weight
-            any_spec,  # fp8 weight [hidden, n_out], streamed
-        ],
-        out_specs=[
-            *y_spec,  # y (when emit_y)
-            any_spec,  # new residual
-            *qc_spec,  # q_c (when emit_qc)
-            out_block(kv_rank),
-            out_block(rope),
-            *q8_specs,
-        ],
+        # x, residual, the input_layernorm weight, the per-channel weight
+        # scale and the two latent norm weights in VMEM; the fp8 weight
+        # [hidden, n_out] stays where it is and is streamed.
+        in_specs=[vmem_spec] * 6 + [pl.BlockSpec(memory_space=pl.ANY)],
+        out_specs=[vmem_spec] * n_outs,
         out_shape=[
             *y_shape,
             jax.ShapeDtypeStruct((rows, hidden), dtype),
@@ -375,8 +338,6 @@ def _build(
             *q8_shapes,
         ],
         scratch_shapes=[
-            pltpu.VMEM((rows, hidden), dtype),  # x, then y
-            pltpu.VMEM((rows, hidden), dtype),  # residual, then the new one
             pltpu.VMEM((rows, hidden), jnp.bfloat16),  # x_q held as bf16
             pltpu.VMEM((rows, 1), jnp.float32),  # x scale
             pltpu.VMEM(
@@ -385,8 +346,8 @@ def _build(
             pltpu.VMEM((rows, q_rank), jnp.float32),
             pltpu.VMEM((rows, kv_rank), jnp.float32),
             pltpu.VMEM((rows, rope), jnp.float32),
-            pltpu.SemaphoreType.DMA((2,)),
             pltpu.SemaphoreType.DMA((nbuf,)),
+            pltpu.SemaphoreType.REGULAR,  # the DMA-start fence
         ],
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
@@ -445,7 +406,7 @@ def fused_norm_qkva(
     Returns ``(y, new_residual, q_c, kv_c_normed, k_pe)``, then with
     ``emit_q8`` ``(q_c_fp8 [rows, q_rank], q_c_scale f32 [rows, 1|128])``, bit for
     bit ``quantize_tensor(q_c, fp8)`` (q_b_proj's prequantized input). When
-    ``emit_qc=False``, ``q_c`` is ``None`` in the returned tuple (no HBM write).
+    ``emit_qc=False``, ``q_c`` is ``None`` in the returned tuple (no output).
     """
     rows, hidden = x.shape
     w_cols = w_q.shape[1]
