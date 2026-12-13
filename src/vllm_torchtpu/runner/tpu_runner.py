@@ -2726,31 +2726,37 @@ class TPUModelRunner(GPUModelRunner):
         else:
             return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
 
-    def _identity_substitution_source(
+    def _prefix_substitution_source(
         self,
         input_ids: torch.Tensor,
         token_in_tpu_cur_input_indices: np.ndarray,
         token_in_tpu_pre_next_tokens_indices: np.ndarray,
-    ) -> torch.Tensor | None:
-        """The parked source when `_apply_async_token_substitution` would take
-        its first fast path (every input row substituted, in order, from the
-        source's first rows), else None."""
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """(parked source, prefix length as a 0-d device tensor) when the
+        substitution writes input rows ``[0, m)`` in order from the source's
+        first ``m`` rows (``m`` up to every row), else None."""
         n = len(input_ids)
+        m = len(token_in_tpu_cur_input_indices)
         if (
             not getattr(self, "_fast_token_substitution", False)
             or self._pre_async_results is None
             or self._pre_async_results.next_tokens_tpu is None
-            or len(token_in_tpu_cur_input_indices) != n
+            or m > n
         ):
             return None
-        arange = np.arange(n, dtype=np.int32)
+        arange = np.arange(m, dtype=np.int32)
         if not (
             np.array_equal(token_in_tpu_cur_input_indices, arange)
             and np.array_equal(token_in_tpu_pre_next_tokens_indices, arange)
         ):
             return None
         src = self._pre_async_results.next_tokens_tpu
-        return src if src.numel() >= n else None
+        if src.numel() < n:
+            return None
+        prefix_len = self._upload_unless_unchanged(
+            "subst_prefix_len", torch.tensor(m, dtype=torch.int32)
+        )
+        return src, prefix_len
 
     def _drafts_from_async_source(
         self,
@@ -4530,7 +4536,7 @@ class TPUModelRunner(GPUModelRunner):
                 and spec_decode_metadata is not None
                 and len(cur_input_indices) > 0
             ):
-                fused_src = self._identity_substitution_source(
+                fused_src = self._prefix_substitution_source(
                     self.input_ids, cur_input_indices, pre_next_tokens_indices
                 )
             if fused_src is not None:
@@ -4540,10 +4546,12 @@ class TPUModelRunner(GPUModelRunner):
 
                 assert spec_decode_metadata is not None
                 self._log_spec_glue_once("TPU_SPEC_SUBST_EXTRACT_FUSION")
+                src, prefix_len = fused_src
                 input_ids, spec_decode_metadata.draft_token_ids = (
                     substitute_and_extract_drafts(
-                        fused_src,
+                        src,
                         self.input_ids,
+                        prefix_len,
                         spec_decode_metadata.final_logits_indices,
                         spec_decode_metadata.target_logits_indices,
                     )
@@ -8551,7 +8559,12 @@ class TPUModelRunner(GPUModelRunner):
                     substitute_and_extract_drafts,
                 )
 
-                src = torch.zeros(src_len, dtype=torch.int32).to(self.device)
+                # Sources of int64 drafts (the DSpark Markov kernel's) and int32.
+                srcs = [
+                    torch.zeros(src_len, dtype=dtype).to(self.device)
+                    for dtype in (torch.int64, torch.int32)
+                ]
+                prefix_len = torch.zeros((), dtype=torch.int32).to(self.device)
                 verify_pads = verify_logits_paddings(self)
                 for num_tokens in self.num_tokens_paddings:
                     if num_tokens > src_len:
@@ -8574,8 +8587,11 @@ class TPUModelRunner(GPUModelRunner):
                         )
                     for length in sorted(lengths):
                         idx = torch.zeros(length, dtype=torch.int32).to(self.device)
-                        out = substitute_and_extract_drafts(src, ids, idx, idx)
-                        synchronize_tensors(out)
+                        for src in srcs:
+                            out = substitute_and_extract_drafts(
+                                src, ids, prefix_len, idx, idx
+                            )
+                            synchronize_tensors(out)
             num_rejected = torch.zeros(rejected_len, dtype=torch.int32).to(self.device)
             for num_tokens in self.num_tokens_paddings:
                 positions = torch.zeros(num_tokens, dtype=self.positions_cpu.dtype).to(
