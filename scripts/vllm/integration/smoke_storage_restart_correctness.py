@@ -17,26 +17,27 @@
 Two subcommands run across two separate vLLM server boots sharing one
 ``raiden_storage_path`` directory:
 
-  record   Runs cold passes over the prefix ladder against Boot 1, waits for
-           storage writes to settle, and writes a versioned JSON snapshot with
-           the exact prompts, token counts, and greedy reference outputs.
-           Gate: HTTP 200 and zero cache hits on every cold pass.
+  record   Runs cold and immediate HBM repeat passes over the prefix ladder
+           against Boot 1, waits for storage writes to settle, and writes a
+           versioned JSON snapshot with the exact prompts, token counts, and
+           greedy reference outputs.
+           Gate: HTTP 200 and zero cache hits on every cold pass; whole-prefix
+           local HBM hit and identical greedy tokens on the immediate repeat.
 
   verify   Replays the exact snapshot prompts against Boot 2 (where both HBM
            and host DRAM start empty, so any hit must come from storage).
            Gate: HTTP 200, identical tokenization, 0 local HBM hits, whole-
-           prefix external hit (and ``source="disk"`` hit when required), and
-           exact greedy token equality against Boot 1.
+           prefix external and ``source="disk"`` hit, and exact greedy token
+           equality against Boot 1.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import re
+import math
 import sys
 import time
-import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -48,10 +49,6 @@ if _SCRIPT_DIR not in sys.path:
 import smoke_basic_offload_correctness as basic  # noqa: E402
 
 SCHEMA_VERSION = 1
-_DISK_SOURCE_RE = re.compile(
-    r"^vllm:prompt_tokens_cached_by_source(?:_total)?"
-    r'\{[^}]*\bsource="disk"[^}]*\}\s+([0-9.eE+-]+)$'
-)
 
 
 @dataclass(frozen=True)
@@ -135,20 +132,6 @@ class RestartSnapshot:
         )
 
 
-def _disk_hits_total(base: str) -> int | None:
-    """Returns summed disk-tier cached prompt tokens, or None if absent."""
-    with urllib.request.urlopen(base + "/metrics", timeout=60) as resp:
-        text = resp.read().decode()
-    found = False
-    total = 0.0
-    for line in text.splitlines():
-        match = _DISK_SOURCE_RE.match(line)
-        if match:
-            found = True
-            total += float(match.group(1))
-    return int(round(total)) if found else None
-
-
 def record_snapshot(
     client: basic.Client,
     *,
@@ -159,7 +142,7 @@ def record_snapshot(
     settle_s: float,
     snapshot_path: Path,
 ) -> list[str]:
-    """Runs cold passes on Boot 1 and writes ``RestartSnapshot`` on success."""
+    """Runs cold and HBM repeat passes on Boot 1 and writes ``RestartSnapshot``."""
     ladder = basic.select_prefix_ladder(client, hit_block_size, max_tokens)
     failures: list[str] = []
     rungs: list[RungRecord] = []
@@ -171,33 +154,26 @@ def record_snapshot(
         prompt, _ = basic.size_prompt(client, namespace, code, aim, hit_block_size)
         cold = client.ask("cold", prompt)
         print("  " + json.dumps({k: cold.get(k) for k in basic.SHOW}), flush=True)
-        if cold["status"] != 200:
-            failures.append(f"blocks={blocks}: cold pass failed: {cold.get('error')}")
+        length, expected_hit, cold_failures = basic.check_cold_arm(
+            cold, blocks, hit_block_size
+        )
+        if cold_failures or length is None or expected_hit is None:
+            failures.extend(cold_failures)
             continue
-        if cold["cached_tokens"] is None or not cold["token_ids"]:
-            raise SystemExit(
-                "server must report usage.prompt_tokens_details and non-empty "
-                "choices[0].token_ids for restart verification"
-            )
-        length = basic.prompt_len(cold)
-        if length is None:
-            raise SystemExit(
-                "server reported neither prompt_token_ids nor usage.prompt_tokens"
-            )
-        expected_hit = ((length - 1) // hit_block_size) * hit_block_size
-        if expected_hit != blocks * hit_block_size:
-            failures.append(
-                f"blocks={blocks}: cold prompt tokenized to {length} tokens "
-                f"(expected_hit={expected_hit}, want {blocks * hit_block_size})"
-            )
+
+        hbm = client.ask("hbm", prompt)
+        floor = basic.compare(cold, hbm)
+        print(
+            "  " + json.dumps({**{k: hbm.get(k) for k in basic.SHOW}, **floor}),
+            flush=True,
+        )
+        hbm_failures, _ = basic.check_hbm_arm(
+            cold, hbm, length, expected_hit, hit_block_size, floor=floor
+        )
+        if hbm_failures:
+            failures.extend(hbm_failures)
             continue
-        if cold["local_hits"] > 0 or cold["ext_hits"] > 0 or cold["cached_tokens"]:
-            failures.append(
-                f"blocks={blocks}: cold pass already hit "
-                f"(local={cold['local_hits']} ext={cold['ext_hits']} "
-                f"cached_tokens={cold['cached_tokens']})"
-            )
-            continue
+
         rungs.append(
             RungRecord(
                 prefix_blocks=blocks,
@@ -205,7 +181,7 @@ def record_snapshot(
                 prompt_tokens=length,
                 prompt_token_ids=cold.get("prompt_token_ids"),
                 expected_hit_tokens=expected_hit,
-                cold_token_ids=cold.get("token_ids"),
+                cold_token_ids=cold["token_ids"],
                 cold_text=cold.get("text"),
                 cold_finish_reason=cold.get("finish_reason"),
             )
@@ -237,16 +213,10 @@ def verify_snapshot(
     *,
     model: str,
     snapshot: RestartSnapshot,
-    require_disk_source: bool,
 ) -> list[str]:
     """Replays ``RestartSnapshot`` on Boot 2 and validates storage recall."""
     if snapshot.model != model:
         return [f"snapshot model {snapshot.model!r} does not match --model {model!r}"]
-    if client.max_tokens != snapshot.max_tokens:
-        return [
-            f"verify max_tokens={client.max_tokens} does not match "
-            f"snapshot max_tokens={snapshot.max_tokens}"
-        ]
     print(
         f"=== storage restart verify, model={snapshot.model}, "
         f"salt={snapshot.salt}, hit block={snapshot.hit_block_size}, "
@@ -256,12 +226,7 @@ def verify_snapshot(
 
     failures: list[str] = []
     for rung in snapshot.rungs:
-        disk_before = _disk_hits_total(client.base)
         recalled = client.ask("storage", rung.prompt)
-        disk_after = _disk_hits_total(client.base)
-        # Prometheus registers labeled series lazily on first inc(), so a fresh
-        # boot can omit source="disk" before rung 1 and emit it immediately after.
-        disk_delta = None if disk_after is None else disk_after - (disk_before or 0)
         cold_ref: dict[str, Any] = {
             "prompt_tokens": rung.prompt_tokens,
             "prompt_token_ids": rung.prompt_token_ids,
@@ -271,43 +236,24 @@ def verify_snapshot(
         gate = basic.compare(cold_ref, recalled)
         summary = {
             **{k: recalled.get(k) for k in basic.SHOW},
-            "disk_hits": disk_delta,
+            "disk_hits": recalled["disk_hits"],
             **gate,
         }
         print("  " + json.dumps(summary), flush=True)
 
         tag = f"blocks={rung.prefix_blocks} L={rung.prompt_tokens}"
-        if recalled["status"] != 200:
-            failures.append(f"{tag}: verify pass failed: {recalled.get('error')}")
-            continue
-        if not basic.same_prompt(cold_ref, recalled):
-            failures.append(
-                f"{tag}: restarted server tokenized prompt differently "
-                f"(got {basic.prompt_len(recalled)} tokens)"
+        failures.extend(
+            basic.check_store_arm(
+                cold_ref,
+                recalled,
+                rung.prompt_tokens,
+                rung.expected_hit_tokens,
+                arm_name="storage",
+                label=tag,
+                gate=gate,
+                require_disk_source=True,
             )
-            continue
-        if recalled["local_hits"]:
-            failures.append(
-                f"{tag}: {recalled['local_hits']} local HBM hits after restart"
-            )
-        want = rung.expected_hit_tokens
-        if recalled["ext_hits"] <= 0:
-            failures.append(
-                f"{tag}: no external hits after restart (storage recall missed)"
-            )
-        elif recalled["ext_hits"] != want or recalled["cached_tokens"] != want:
-            failures.append(
-                f"{tag}: partial storage recall cached_tokens="
-                f"{recalled['cached_tokens']} ext_hits={recalled['ext_hits']} "
-                f"(want {want})"
-            )
-        if require_disk_source and disk_delta != want:
-            failures.append(f"{tag}: disk source hit delta={disk_delta} (want {want})")
-        if not gate["tokens_equal"]:
-            failures.append(
-                f"{tag}: storage recall diverged from cold output "
-                f"(cold={rung.cold_text!r} storage={recalled.get('text')!r})"
-            )
+        )
     return failures
 
 
@@ -330,26 +276,13 @@ def _build_parser() -> argparse.ArgumentParser:
                 "--salt",
                 default=None,
                 help="prompt namespace; defaults to a fresh per-run salt "
-                "(restart-<ns>) so repeated runs against a persistent storage "
-                "directory stay cold. Passing a fixed --salt requires wiping "
-                "the storage directory first",
+                "(restart-<time_ns>) so repeated runs against a persistent "
+                "storage directory stay cold. Each run with a fresh salt "
+                "writes blocks that nothing deletes; passing a fixed --salt "
+                "requires wiping the storage directory first",
             )
             sp.add_argument("--settle-s", type=float, default=15.0)
             sp.add_argument("--hit-block-size", type=int, default=basic.HIT_BLOCK_SIZE)
-        else:
-            sp.add_argument(
-                "--max-tokens",
-                type=int,
-                default=None,
-                help="optional cross-check against snapshot max_tokens; defaults to "
-                "the value recorded in --snapshot",
-            )
-            sp.add_argument(
-                "--require-disk-source",
-                action="store_true",
-                help='require source="disk" hits on '
-                "vllm:prompt_tokens_cached_by_source_total",
-            )
     return parser
 
 
@@ -362,6 +295,8 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--hit-block-size must be positive")
         if args.max_tokens <= 0:
             raise SystemExit("--max-tokens must be positive")
+        if not math.isfinite(args.settle_s) or args.settle_s < 0:
+            raise SystemExit("--settle-s must be a finite non-negative number")
         salt = f"restart-{time.time_ns()}" if args.salt is None else args.salt
         if not salt:
             raise SystemExit("--salt must be non-empty")
@@ -387,17 +322,13 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, KeyError, TypeError) as err:
             failures = [f"invalid snapshot {args.snapshot}: {err}"]
         else:
-            max_tokens = (
-                snapshot.max_tokens if args.max_tokens is None else args.max_tokens
-            )
             client = basic.Client(
-                args.base, args.model, args.timeout, max_tokens, dp_rank
+                args.base, args.model, args.timeout, snapshot.max_tokens, dp_rank
             )
             failures = verify_snapshot(
                 client,
                 model=args.model,
                 snapshot=snapshot,
-                require_disk_source=args.require_disk_source,
             )
 
     if failures:
