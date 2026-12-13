@@ -5244,6 +5244,10 @@ class TPUModelRunner(GPUModelRunner):
         assert md.draft_token_ids is not None
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
+        logger.info_once(
+            "Speculative verify samples on %d candidate blocks in one program.",
+            num_blocks,
+        )
         num_rows = md.bonus_logits_indices.shape[0]
         temperatures, top_k, top_p = self._build_padded_sampling_params(
             cur_start_idx, cur_end_idx, logits, num_rows=num_rows

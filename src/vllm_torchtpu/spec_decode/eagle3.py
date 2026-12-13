@@ -387,6 +387,8 @@ class Eagle3Proposer:
             self._build_mtp_loop_model()
         self._build_mtp_fused_loop()
         self._resolve_draft_head_owner()
+        if envs.TPU_DRAFT_ASYNC_UPLOADS:
+            logger.info("Speculative propose uploads its constants without blocking.")
 
         # IndexShare assumes the draft owns its KV cache and advances
         # positions once per step; cross-model KV sharing freezes them and
