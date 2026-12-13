@@ -51,6 +51,13 @@ def unsupported_reason(tokens: int, topk: int, experts: int) -> str | None:
     return None
 
 
+def _bytes3(x):
+    """Base-256 digits (high first) of integers below 2^24 held in f32."""
+    hi = jnp.floor(x / 65536)
+    mid = jnp.floor((x - 65536 * hi) / 256)
+    return hi, mid, x - 65536 * hi - 256 * mid
+
+
 def _kernel(
     e_ref,
     key_ref,
@@ -64,9 +71,11 @@ def _kernel(
     n_vis_ref,
     inc_ref,
     hist_ref,
-    table_ref,
-    table_smem,
-    sem,
+    vis_expert_buf,
+    vis_start_buf,
+    vis_rows_buf,
+    n_vis_buf,
+    sems,
     *,
     zero_rows,
 ):
@@ -82,7 +91,7 @@ def _kernel(
     ones = jnp.ones((8, TOKEN_BLOCK), bf16)
     one, zero_ = jnp.bfloat16(1), jnp.bfloat16(0)
 
-    def incidence(b, dup):
+    def incidence(b, peak):
         rows = pl.ds(pl.multiple_of(b * TOKEN_BLOCK, TOKEN_BLOCK), TOKEN_BLOCK)
         e = e_ref[rows, :].astype(f32).astype(bf16)
         inc = jnp.zeros((TOKEN_BLOCK, experts), bf16)
@@ -91,11 +100,14 @@ def _kernel(
             inc = inc + jnp.where(e[:, k : k + 1] == expert_iota, one, zero_)
         inc_ref[rows, :] = inc
         hist_ref[pl.ds(b, 1), :] = jnp.dot(ones, inc, preferred_element_type=f32)[:1]
-        return jnp.maximum(dup, jnp.max(inc.astype(f32)))
+        # Elementwise over whole bf16 tiles; reduced once, after the loop.
+        tiles = inc.reshape(TOKEN_BLOCK // 16, 16, experts)
+        return jnp.maximum(peak, jnp.max(tiles, axis=0))
 
     # Unrolled by two (every bucket has an even block count) so the scheduler
     # overlaps one block's compares with the other's matmul and stores.
-    dup = lax.fori_loop(0, blocks, incidence, jnp.float32(0), unroll=2) > 1
+    peak = lax.fori_loop(0, blocks, incidence, jnp.zeros((16, experts), bf16), unroll=2)
+    dup = jnp.max(peak.astype(f32)) > 1
 
     hist = hist_ref[...]
     counts = jnp.sum(hist[:blocks], axis=0, keepdims=True)
@@ -114,20 +126,37 @@ def _kernel(
         preferred_element_type=f32,
     )
     first = 256 * sums[0:1] + sums[1:2]
-    expert_ids = lax.broadcasted_iota(jnp.int32, (1, experts), 1)
-    table_ref[...] = jnp.concatenate(
-        [
-            jnp.where(active > 0, expert_ids, experts),
-            jnp.where(active > 0, first.astype(jnp.int32), 0),
-            counts.astype(jnp.int32),
-            sums[2:3].astype(jnp.int32),
-            jnp.broadcast_to(jnp.sum(active).astype(jnp.int32), (1, experts)),
-            jnp.zeros((3, experts), jnp.int32),
-        ]
+    # Visit tables: each active expert's id, first slab row and row count at
+    # its slot (the active experts before it), by a one-hot [slot, expert]
+    # matmul (bf16 bytes times 0/1: exact); slots past the active count get
+    # expert E, row 0, 0 rows. To the SMEM outputs by DMA, behind the slab
+    # rows' vector work.
+    slots = visit_expert_ref.shape[0]
+    lanes = pl.cdiv(slots, _LANES) * _LANES
+    slot = lax.broadcasted_iota(jnp.int32, (lanes, experts), 0).astype(f32)
+    place = ((slot == sums[2:3]) & (active > 0)).astype(bf16)
+    expert_ids = lax.broadcasted_iota(jnp.int32, (1, experts), 1).astype(f32)
+    vals = jnp.concatenate(
+        [expert_ids, *_bytes3(first), *_bytes3(counts), jnp.zeros((1, experts), f32)]
+    ).astype(bf16)
+    vis = lax.dot_general(
+        vals, place, (((1,), (1,)), ((), ())), preferred_element_type=f32
     )
-    # To SMEM for the visit tables, behind the slab rows' vector work.
-    to_smem = pltpu.make_async_copy(table_ref, table_smem, sem)
-    to_smem.start()
+    n = jnp.sum(active)
+    live = lax.broadcasted_iota(jnp.int32, (1, lanes), 1).astype(f32) < n
+    tables = (
+        jnp.where(live, vis[0:1], experts),
+        jnp.where(live, (vis[1:2] * 256 + vis[2:3]) * 256 + vis[3:4], 0),
+        jnp.where(live, (vis[4:5] * 256 + vis[5:6]) * 256 + vis[6:7], 0),
+        jnp.broadcast_to(n, (1, lanes)),
+    )
+    outs = (visit_expert_ref, visit_start_ref, visit_rows_ref, n_vis_ref)
+    copies = []
+    bufs = (vis_expert_buf, vis_start_buf, vis_rows_buf, n_vis_buf)
+    for i, (table, buf, out) in enumerate(zip(tables, bufs, outs)):
+        buf[...] = table.astype(jnp.int32).reshape(-1)[: out.shape[0]]
+        copies.append(pltpu.make_async_copy(buf, out, sems.at[i]))
+        copies[-1].start()
 
     lower = (
         lax.broadcasted_iota(jnp.int32, (TOKEN_BLOCK, TOKEN_BLOCK), 1)
@@ -136,6 +165,10 @@ def _kernel(
     halves = experts // _LANES
     route_lane = lax.broadcasted_iota(jnp.int32, (_SUB, topk), 1)
     route_tok = lax.broadcasted_iota(jnp.int32, (_SUB, topk), 0)
+    # Every gather step starts at a multiple of _SUB * topk routes; when the
+    # zero rows divide that, each step's zero rows are the same.
+    steady_zero = _SUB * topk % zero_rows == 0
+    zero_step = routes + (route_tok * topk + route_lane) % zero_rows
 
     def rows_of(b, base):
         start = pl.multiple_of(b * TOKEN_BLOCK, TOKEN_BLOCK)
@@ -160,8 +193,11 @@ def _kernel(
                     mode="promise_in_bounds",
                 )
                 row = jnp.where((idx >> 7) == h, got, row)
-            route = (start + s * _SUB + route_tok) * topk + route_lane
-            zero = routes + route % zero_rows
+            if steady_zero:
+                zero = zero_step
+            else:
+                route = (start + s * _SUB + route_tok) * topk + route_lane
+                zero = routes + route % zero_rows
             slab_ref[rows, :] = jnp.where(e == experts, zero, row[:, :topk])
         return base + hist_ref[pl.ds(b, 1), :]
 
@@ -214,27 +250,8 @@ def _kernel(
         tail = ref.shape[0] - route_rows
         ref[pl.ds(route_rows, tail), :] = jnp.zeros((tail, _LANES), ref.dtype)
 
-    # Visit tables: each active expert, in order, at its slot. An inactive
-    # expert writes an unused entry at the slot of the next active one, which
-    # overwrites it, or at slot n; entries past n are unused.
-    to_smem.wait()
-
-    def visit(e, carry):
-        slot = table_smem[3, e]
-        visit_expert_ref[slot] = table_smem[0, e]
-        visit_start_ref[slot] = table_smem[1, e]
-        visit_rows_ref[slot] = table_smem[2, e]
-        return carry
-
-    lax.fori_loop(0, experts, visit, 0, unroll=8)
-    n = table_smem[4, 0]
-    n_vis_ref[0] = n
-
-    @pl.loop(n, visit_expert_ref.shape[0])
-    def _(j):
-        visit_expert_ref[j] = jnp.int32(experts)
-        visit_start_ref[j] = jnp.int32(0)
-        visit_rows_ref[j] = jnp.int32(0)
+    for copy in copies:
+        copy.wait()
 
 
 @functools.partial(
@@ -293,9 +310,9 @@ def routing_tables(
         scratch_shapes=[
             pltpu.VMEM((tokens, experts), jnp.bfloat16),
             pltpu.VMEM((pl.cdiv(tokens // TOKEN_BLOCK, 8) * 8, experts), jnp.float32),
-            pltpu.VMEM((8, experts), jnp.int32),
-            pltpu.SMEM((8, experts), jnp.int32),
-            pltpu.SemaphoreType.DMA(()),
+            *[pltpu.VMEM((experts + visit_slack,), jnp.int32)] * 3,
+            pltpu.VMEM((1,), jnp.int32),
+            pltpu.SemaphoreType.DMA((4,)),
         ],
         name="moe_slab_rows",
     )(route_expert, sorted_key.reshape(-1, _LANES), x_scale.reshape(-1, _LANES))
