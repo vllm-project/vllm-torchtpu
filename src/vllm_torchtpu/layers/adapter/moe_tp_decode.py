@@ -2131,8 +2131,11 @@ def _make_op_body(
     can_use_fn: Callable[..., bool],
     decode_fn: Callable[..., jax.Array],
     above_fn: Callable[..., jax.Array] | None = None,
+    carry: bool = False,
 ):
-    """Per-rank body under ``shard_map`` over ``axis``."""
+    """Per-rank body under ``shard_map`` over ``axis``. ``carry``: the last
+    operand is passed through and returned beside the output; ``decode_fn``
+    takes it as ``carry=`` and returns ``(out, carry)``."""
 
     def body(
         x,
@@ -2149,8 +2152,10 @@ def _make_op_body(
         ss2,
         rank,
         e0,
-        *prequant,
+        *extra,
     ):
+        prequant, carried = (extra[:-1], extra[-1]) if carry else (extra, None)
+        kw = {"carry": carried} if carry else {}
         n = x.shape[0]
         is_pad = pad_mask[:n]
         n_valid = n - jnp.sum(is_pad.astype(jnp.int32))
@@ -2160,19 +2165,34 @@ def _make_op_body(
             xp = jnp.pad(x, ((0, m - n), (0, 0)))
             sp = jnp.pad(scores, ((0, m - n), (0, 0)))
             if _kernel_row_ok(m) and can_use_fn(xp, sp, bias, *weights):
-                return decode_fn(
-                    xp, sp, bias, n_valid, rank.reshape(()), *weights, e0.reshape(())
-                )[:n]
+                out = decode_fn(
+                    xp,
+                    sp,
+                    bias,
+                    n_valid,
+                    rank.reshape(()),
+                    *weights,
+                    e0.reshape(()),
+                    **kw,
+                )
+                return (out[0][:n], out[1]) if carry else out[:n]
         if _kernel_row_ok(n) and can_use_fn(x, scores, bias, *weights):
             return decode_fn(
-                x, scores, bias, n_valid, rank.reshape(()), *weights, e0.reshape(())
+                x,
+                scores,
+                bias,
+                n_valid,
+                rank.reshape(()),
+                *weights,
+                e0.reshape(()),
+                **kw,
             )
         if (
             above_fn is not None
             and statics.prefill_above is not None
             and n > statics.prefill_above
         ):
-            return above_fn(
+            out = above_fn(
                 x,
                 scores,
                 bias,
@@ -2183,8 +2203,12 @@ def _make_op_body(
                 e0=e0,
                 prequant=prequant,
             ).astype(x.dtype)
-        partial = _tp_chain(x, scores, bias, is_pad, *weights, statics, e0.reshape(()))
-        return lax.psum(partial, axis)
+        else:
+            partial = _tp_chain(
+                x, scores, bias, is_pad, *weights, statics, e0.reshape(())
+            )
+            out = lax.psum(partial, axis)
+        return (out, carried) if carry else out
 
     return body
 
@@ -2200,19 +2224,31 @@ def _build_jax_op(
     split: bool = False,
     sharded_pad_mask: bool = False,
     extra_key: tuple[Any, ...] = (),
+    carry: bool = False,
 ):
+    """``carry``: the op takes one more, replicated operand and returns it
+    beside the output (``make_body`` takes ``carry=True``); not with
+    ``prequant``."""
+    if carry and prequant:
+        raise ValueError("carry is not built for the prequant op")
     use_sharded_pad = sharded_pad_mask or getattr(statics, "dp_size", 1) > 1
-    key = (mesh, statics, prequant, split, extra_key)
+    key = (mesh, statics, prequant, split, extra_key, carry)
     op = cache.get(key)
     if op is not None:
         return op
     axis = mesh.axis_names[0]
     pad_spec = P(axis) if use_sharded_pad else P()
     specs = (P(axis), P(axis), P(), pad_spec) + (P(axis),) * (12 if prequant else 10)
-    body = make_body(statics, int(mesh.size), axis)
+    out_specs: Any = P(axis)
+    if carry:
+        specs += (P(),)
+        out_specs = (P(axis), P())
+        body = make_body(statics, int(mesh.size), axis, carry=True)
+    else:
+        body = make_body(statics, int(mesh.size), axis)
 
     sharded = jax.shard_map(
-        body, mesh=mesh, in_specs=specs, out_specs=P(axis), check_vma=False
+        body, mesh=mesh, in_specs=specs, out_specs=out_specs, check_vma=False
     )
 
     def run(*args):
@@ -2277,16 +2313,56 @@ def _build_jax_op(
             x_scale,
         )
 
+    def fn_carry(
+        x: jax.Array,
+        scores: jax.Array,
+        bias: jax.Array,
+        pad_mask: jax.Array,
+        w13: jax.Array,
+        w2: jax.Array,
+        s13: jax.Array,
+        s2: jax.Array,
+        sw13: jax.Array,
+        ss13: jax.Array,
+        sw2: jax.Array,
+        ss2: jax.Array,
+        rank: jax.Array,
+        e0: jax.Array,
+        carried: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return run(
+            x,
+            scores,
+            bias,
+            pad_mask,
+            w13,
+            w2,
+            s13,
+            s2,
+            sw13,
+            ss13,
+            sw2,
+            ss2,
+            rank,
+            e0,
+            carried,
+        )
+
     name = op_prefix + (f"_{len(cache)}" if cache else "")
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         name,
-        fn_prequant if prequant else fn,
+        fn_carry if carry else fn_prequant if prequant else fn,
         mesh=mesh,
         input_partition_specs=specs,
-        output_partition_specs=P(axis),
+        output_partition_specs=out_specs,
     )
-    op.register_fake(lambda x, *args, **kwargs: torch.empty_like(x))
+    if carry:
+        op.register_fake(
+            lambda x, *args, **kwargs: (torch.empty_like(x), torch.empty_like(args[-1]))
+        )
+    else:
+        op.register_fake(lambda x, *args, **kwargs: torch.empty_like(x))
     cache[key] = op
     return op
 
@@ -2495,7 +2571,11 @@ def _forward_armed(
     op_prequant_attr: str | None = None,
     op_split_attr: str | None = None,
     op_split_prequant_attr: str | None = None,
+    carry: tuple[Any, torch.Tensor, Any] | None = None,
 ) -> torch.Tensor:
+    """``carry``: ``(op, tensor, slot)``. Where no split or prequant op is
+    taken, ``op`` (the layer's op built with ``carry``) runs instead and the
+    carried tensor it returns goes to ``slot.value``."""
     padding = token_padding._padding_state
     assert padding is not None, f"{log_tag} needs the token-padding mask"
     sw13, ss13, sw2, ss2, bias, rank, e0 = (getattr(layer, n) for n in buffers)
@@ -2522,7 +2602,11 @@ def _forward_armed(
             op = getattr(quant_method, target_attr)
             extra = tuple(prequant)
     s13_attr, s2_attr = scale_attrs
-    return op(
+    slot = None
+    if carry is not None and not split and not extra:
+        op, carried, slot = carry
+        extra = (carried,)
+    out = op(
         x,
         scores,
         bias,
@@ -2539,3 +2623,7 @@ def _forward_armed(
         e0,
         *extra,
     )
+    if slot is None:
+        return out
+    out, slot.value = out
+    return out

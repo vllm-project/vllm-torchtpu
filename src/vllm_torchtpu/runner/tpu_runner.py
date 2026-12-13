@@ -6440,6 +6440,17 @@ class TPUModelRunner(GPUModelRunner):
                     "MoE prefill (stage A) pairs",
                     n_moe_pairs,
                 )
+            if (
+                envs.TPU_MOE_CARRY_QKVA_HEAD
+                and envs.TPU_FUSED_ADD_RMSNORM
+                and envs.TPU_FUSED_NORM_QKVA
+            ):
+                n_carry = moe_tp_decode_nvfp4.arm_qkva_head_carry(self.model)
+                logger.info(
+                    "TPU_MOE_CARRY_QKVA_HEAD: %d MoE layers copy the next "
+                    "layer's fused_norm_qkva weight head into VMEM",
+                    n_carry,
+                )
 
         # After moe_tp_decode and its prequant pairing: the split reuses their ops.
         if envs.TPU_PREFILL_SEQ_PARALLEL:

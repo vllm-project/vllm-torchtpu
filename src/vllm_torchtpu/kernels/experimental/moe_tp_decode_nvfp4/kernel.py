@@ -172,6 +172,20 @@ def _split_entry(n_valid_ref, rank_ref, e0_ref, *refs, **kwargs):
     return _kernel(_Meta((n_valid_ref, rank_ref, e0_ref)), *refs, **kwargs)
 
 
+def _carry_entry(*refs, entry, n_lead):
+    """``entry`` with ``carry`` copied from HBM into its VMEM output under it.
+
+    refs: the ``n_lead`` scalar-prefetch and input refs, carry (HBM), out,
+    carry_out (VMEM), the scratch refs, the copy's DMA semaphore.
+    """
+    carry_hbm, out_ref, carry_vmem = refs[n_lead : n_lead + 3]
+    sem = refs[-1]
+    copy = pltpu.make_async_copy(carry_hbm, carry_vmem, sem.at[0])
+    copy.start()
+    entry(*refs[:n_lead], out_ref, *refs[n_lead + 3 : -1])
+    copy.wait()
+
+
 def _shared_scratch_dtype(m: int):
     """Above 128 rows, stage the shared-expert output in bf16 (which _combine
     immediately rounds to anyway)."""
@@ -2606,8 +2620,13 @@ def moe_tp_decode_nvfp4(
     fast_tail: bool = False,
     fused_x_quant: bool = False,
     compact_xq_u32: bool = False,
+    carry=None,
 ):
     """The layer's bf16 [N, D] output, summed over the n_ranks TP/EPxTP mesh.
+
+    carry: an array the kernel copies from HBM into VMEM while it runs (the
+    next layer's VMEM weight operand, which XLA would otherwise prefetch only
+    after this call). Returns ``(out, carry in VMEM)`` when given.
 
     row_gather: the row-gathered schedule (module docstring;
     TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER), the same output bits for finite
@@ -2845,39 +2864,54 @@ def moe_tp_decode_nvfp4(
         tags.append("fxq")
     if use_compact_xq_u32:
         tags.append("xqu")
+    if carry is not None:
+        tags.append("cy")
     tag_extra = ("-" + "_".join(tags)) if tags else ""
     shared_scr_shape = (8, lanes) if use_fuse_shared else (m, h)
     shared_scr_dt = jnp.bfloat16 if use_fuse_shared else _shared_scratch_dtype(m)
+    entry = functools.partial(
+        _split_entry if split_meta else _kernel,
+        local_experts=experts,
+        group=g,
+        bk2=bk2,
+        topk=topk,
+        routed_scale=float(routed_scale),
+        ar_spec=ar_spec,
+        fast=fast,
+        w2_n_chunk=w2_n_chunk,
+        row_gather=row_gather,
+        compact=compact,
+        local_wtab=use_local_wtab,
+        early_prime=early_prime,
+        fast_route_prime=fast_route_prime,
+        vpu_opt=vpu_opt,
+        dense_staged=dense_staged,
+        wslot_opt=wslot_opt,
+        fuse_shared_owner=use_fuse_shared,
+        hoist_wtab=hoist_wtab,
+        fast_tail=fast_tail,
+        fused_x_quant=use_fused_x_quant,
+        compact_xq_u32=use_compact_xq_u32,
+    )
+    out_shape = jax.ShapeDtypeStruct((m, h), x.dtype)
+    in_specs = [vmem, vmem, vmem, *[hbm] * 8]
+    out_specs, carry_scratch, carry_args = vmem, [], ()
+    if carry is not None:
+        entry = functools.partial(
+            _carry_entry, entry=entry, n_lead=len(metas) + len(in_specs)
+        )
+        out_shape = (out_shape, jax.ShapeDtypeStruct(carry.shape, carry.dtype))
+        in_specs = [*in_specs, hbm]
+        out_specs = [vmem, vmem]
+        carry_scratch = [pltpu.SemaphoreType.DMA((1,))]
+        carry_args = (pltpu.with_memory_space_constraint(carry, pltpu.HBM),)
     return pl.pallas_call(
-        functools.partial(
-            _split_entry if split_meta else _kernel,
-            local_experts=experts,
-            group=g,
-            bk2=bk2,
-            topk=topk,
-            routed_scale=float(routed_scale),
-            ar_spec=ar_spec,
-            fast=fast,
-            w2_n_chunk=w2_n_chunk,
-            row_gather=row_gather,
-            compact=compact,
-            local_wtab=use_local_wtab,
-            early_prime=early_prime,
-            fast_route_prime=fast_route_prime,
-            vpu_opt=vpu_opt,
-            dense_staged=dense_staged,
-            wslot_opt=wslot_opt,
-            fuse_shared_owner=use_fuse_shared,
-            hoist_wtab=hoist_wtab,
-            fast_tail=fast_tail,
-            fused_x_quant=use_fused_x_quant,
-            compact_xq_u32=use_compact_xq_u32,
-        ),
-        out_shape=jax.ShapeDtypeStruct((m, h), x.dtype),
+        entry,
+        out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=len(metas),
-            in_specs=[vmem, vmem, vmem, *[hbm] * 8],
-            out_specs=vmem,
+            in_specs=in_specs,
+            out_specs=out_specs,
             scratch_shapes=[
                 pltpu.VMEM((nb, h // _PACK4, g * 2 * i), jnp.uint32),
                 pltpu.VMEM((nb, g, i // _PACK4, h), jnp.uint32),
@@ -2900,6 +2934,7 @@ def moe_tp_decode_nvfp4(
                 pltpu.SemaphoreType.DMA((1,)),
                 *sched_scratch,
                 *all_reduce.scratch_shapes(ar_spec),
+                *carry_scratch,
             ],
         ),
         compiler_params=pltpu.CompilerParams(
@@ -2933,4 +2968,5 @@ def moe_tp_decode_nvfp4(
         scores,
         bias.reshape(1, e_pad),
         *weights,
+        *carry_args,
     )

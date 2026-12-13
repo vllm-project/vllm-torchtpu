@@ -907,6 +907,9 @@ class TpuRMSNorm(RMSNorm):
         self._nq_max_rows = 0
         self._nq_skip_qc_ok = False
         self._nq_head: tuple[str, ...] = ()
+        # A slot the previous layer's MoE fills with the head in VMEM
+        # (moe_tp_decode_nvfp4.arm_qkva_head_carry).
+        self._nq_head_carry: Any = None
         if self._pallas_ok:
             self._op_res = _get_op(self.variance_epsilon, True)
             self._op_nores = _get_op(self.variance_epsilon, False)
@@ -971,8 +974,23 @@ class TpuRMSNorm(RMSNorm):
             ),
         )
 
+    def nq_head_carry_args(self) -> tuple[torch.Tensor, Any]:
+        """The weight head and the slot its VMEM copy goes to, for the MoE
+        layer before this norm (moe_tp_decode_nvfp4.arm_qkva_head_carry)."""
+        (name,) = self._nq_head
+        return getattr(self, name), self._nq_head_carry
+
     def _forward(self, x: torch.Tensor, residual: torch.Tensor | None):
         if self._nq_slot is not None:
+            head: tuple[torch.Tensor, ...] = tuple(
+                getattr(self, name) for name in self._nq_head
+            )
+            if (
+                self._nq_head_carry is not None
+                and self._nq_head_carry.value is not None
+            ):
+                head = (self._nq_head_carry.value,)
+                self._nq_head_carry.value = None
             if self._norm_qkva_applies(x, residual):
                 assert residual is not None
                 # q_c's fp8 quant only where q_b_proj runs its XLA matmul.
@@ -997,7 +1015,7 @@ class TpuRMSNorm(RMSNorm):
                     self._nq_ws,
                     self._nq_qa,
                     self._nq_kva,
-                    *(getattr(self, name) for name in self._nq_head),
+                    *head,
                 )
                 self._nq_slot.value = (None, *outs[2:]) if skip_qc else tuple(outs[2:])
                 # The unfused side reads the norm's own weight; lift it here too.

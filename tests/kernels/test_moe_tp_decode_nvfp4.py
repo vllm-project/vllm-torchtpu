@@ -1488,12 +1488,17 @@ def _run_kernel_case(
     hbm_operands: bool = False,
     split_meta: bool = True,
     w2_n_chunk: int = 2048,
-) -> np.ndarray:
+    carry: jax.Array | None = None,
+) -> Any:
+    """The kernel's output; ``(output, carry output)`` with ``carry``."""
     specs = (P("d"), P("d"), P(), P(), P("d"), P("d")) + (P("d"),) * 8
+    if carry is not None:
+        specs += (P(),)
     ranks = jnp.arange(N_RANKS, dtype=jnp.int32).reshape(N_RANKS, 1)
     e0s = jnp.asarray(_experts_start_per_rank(cfg))
 
-    def body(x_s, s_s, b, nv, r, e0, *ws):
+    def body(x_s, s_s, b, nv, r, e0, *ws_and_carry):
+        ws = ws_and_carry[:8]
         assert kernel.can_use_moe_tp_decode_nvfp4(
             x_s,
             s_s,
@@ -1518,11 +1523,13 @@ def _run_kernel_case(
             hbm_operands=hbm_operands,
             split_meta=split_meta,
             w2_n_chunk=w2_n_chunk,
+            carry=ws_and_carry[8] if carry is not None else None,
         )
 
+    out_specs: Any = P("d") if carry is None else (P("d"), P())
     fn = jax.jit(
         jax.shard_map(
-            body, mesh=mesh, in_specs=specs, out_specs=P("d"), check_vma=False
+            body, mesh=mesh, in_specs=specs, out_specs=out_specs, check_vma=False
         )
     )
     args = [
@@ -1539,7 +1546,10 @@ def _run_kernel_case(
             specs[:6],
         )
     ] + list(sharded_weights)
-    return np.asarray(fn(*args))
+    if carry is None:
+        return np.asarray(fn(*args))
+    out, carried = fn(*args, jax.device_put(carry, NamedSharding(mesh, P())))
+    return np.asarray(out), np.asarray(carried)
 
 
 def _eval_oracles(mesh: Mesh, cfg: dict, sharded_weights, x, scores, bias, n_valid):
@@ -1825,6 +1835,107 @@ def test_fast_hbm_operands_and_split_meta_are_bitwise(mode: str):
     assert np.array_equal(got_nosm.view(np.uint16), b_slow)
     assert np.array_equal(got_nc512.view(np.uint16), b_slow)
     assert np.array_equal(got_nc6144.view(np.uint16), b_slow)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+def test_carry_is_copied_and_output_bitwise():
+    """``carry`` comes back bit for bit in VMEM, the MoE output unchanged."""
+    mesh = _require_tpu_mesh()
+    ws = _build_sharded_weights(mesh, SMALL_TP8, seed=11)
+    x, scores, bias = _make_routing_inputs(16, SMALL_TP8, mode="uniform", seed=606)
+    carry = jax.random.normal(jax.random.key(3), (2048, 2688), F32).astype(FP8)
+    ref = _run_kernel_case(mesh, SMALL_TP8, ws, x, scores, bias, 12, fast=True)
+    got, carried = _run_kernel_case(
+        mesh, SMALL_TP8, ws, x, scores, bias, 12, fast=True, carry=carry
+    )
+    assert np.array_equal(got.view(np.uint16), ref.view(np.uint16))
+    assert np.array_equal(carried.view(np.uint8), np.asarray(carry).view(np.uint8))
+
+
+def test_carry_tpu7x_lowering(monkeypatch):
+    """With ``carry`` the call takes it as an HBM operand and returns it as a
+    second (VMEM) result; the kernel name carries ``-cy``."""
+    info = _tpu7x()
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("d",))
+    sds = jax.ShapeDtypeStruct
+    cfg = GLM52_EP2TP4
+    shps = _shapes(96, cfg)
+    head = sds((2048, 2688), FP8)
+
+    def body(x_s, s_s, b_s, nv_s, r_s, e0_s, *ws_s):
+        return kernel.moe_tp_decode_nvfp4(
+            x_s,
+            s_s,
+            b_s,
+            nv_s[0],
+            r_s.reshape(()),
+            *ws_s[:8],
+            e0_s.reshape(()),
+            routed_scale=ROUTED_SCALE,
+            topk=cfg["topk"],
+            n_ranks=N_RANKS,
+            fast=True,
+            hbm_operands=True,
+            compact=True,
+            compact_rows=16,
+            carry=ws_s[8],
+        )
+
+    specs = (P("d"), P("d"), P(), P(), P("d"), P("d")) + (P("d"),) * 8 + (P(),)
+    fn = jax.jit(
+        jax.shard_map(
+            body, mesh=mesh, in_specs=specs, out_specs=(P("d"), P()), check_vma=False
+        )
+    )
+    args = (
+        shps[0],
+        shps[1],
+        shps[2],
+        sds((1,), jnp.int32),
+        sds((1, 1), jnp.int32),
+        sds((1, 1), jnp.int32),
+        *shps[3:],
+        head,
+    )
+    traced = fn.trace(*args)
+    out, carried = traced.out_info
+    assert out.shape == (96, cfg["h"]) and carried.shape == head.shape
+    hlo = traced.lower(lowering_platforms=("tpu",)).as_text()
+    assert hlo.count("tpu_custom_call") == 1
+    assert "-cy" in hlo
+
+
+def test_op_body_carry_reaches_the_decode_kernel(monkeypatch):
+    """``_make_op_body(carry=True)`` hands the last operand to the decode
+    kernel as ``carry`` and returns the kernel's ``(out, carry)``."""
+    fp8_decode = _load_precedence_modules(monkeypatch).fp8_decode
+    statics = SimpleNamespace(pad_rows=False, prefill_above=None)
+    seen: list[Any] = []
+
+    def decode(x, *_args, carry):
+        seen.append(carry)
+        return x * 2, carry + 1
+
+    body = fp8_decode._make_op_body(
+        statics,
+        1,
+        "d",
+        row_buckets=(16,),
+        can_use_fn=lambda *a: True,
+        decode_fn=decode,
+        carry=True,
+    )
+
+    x = jnp.ones((16, 8), F32)
+    pad = jnp.zeros((16,), jnp.bool_)
+    w = jnp.zeros((1,), F32)
+    carry = jnp.arange(4, dtype=F32)
+    out, carried = body(x, x, w, pad, *(w,) * 8, jnp.zeros((1,), jnp.int32), w, carry)
+    assert np.array_equal(np.asarray(out), 2 * np.asarray(x))
+    assert np.array_equal(np.asarray(carried), np.asarray(carry) + 1)
+    assert seen and seen[0] is carry
 
 
 # ---------------------------------------------------------------------------

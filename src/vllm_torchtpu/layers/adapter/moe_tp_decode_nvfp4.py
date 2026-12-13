@@ -56,6 +56,9 @@ _OP_ATTR = "_moe_tp_decode_nvfp4_op"
 _OP_PREQUANT_ATTR = "_moe_tp_decode_nvfp4_op_prequant"
 _OP_SPLIT_ATTR = "_moe_tp_decode_nvfp4_op_split"
 _OP_SPLIT_PREQUANT_ATTR = "_moe_tp_decode_nvfp4_op_split_prequant"
+# (the op built with ``carry``, the next layer's input norm) on a FusedMoE layer
+# whose output feeds a fused_norm_qkva with a VMEM weight head.
+_HEAD_CARRY_ATTR = "_moe_tp_decode_nvfp4_head_carry"
 _DP_OWNED_ATTR = "_moe_tp_decode_nvfp4_owns_dp"
 _DP_PACK_ALIGN = 128
 _PREFILL_PROBE_ROWS = 128
@@ -776,8 +779,9 @@ def _dp_gather_inputs(
     return x_all, sc_all, is_pad_all, nv_tot
 
 
-def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
-    """Per-rank body under ``shard_map`` over ``axis``."""
+def _op_body(statics: _OpStatics, n_ranks: int, axis: str, carry: bool = False):
+    """Per-rank body under ``shard_map`` over ``axis``. ``carry``: the decode
+    kernel also copies one more operand into VMEM (fp8_decode._make_op_body)."""
     row_buckets = _row_buckets(
         statics.rows_above_64,
         dp_size=statics.dp_size,
@@ -934,7 +938,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             x, scores, bias, *weights
         )
 
-    def _decode(x, scores, bias, n_valid, rank, *weights_and_e0):
+    def _decode(x, scores, bias, n_valid, rank, *weights_and_e0, carry=None):
         # TPU_MOE_TP_DECODE_NVFP4_COMPACT / _ROW_GATHER: a static choice per
         # traced row count (compact first); the dense schedule where neither is
         # enabled at this row count or admitted (one expert per slot, VMEM).
@@ -991,6 +995,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             w2_n_chunk=w2_nc,
             ag_pairs=statics.ag_pairs,
             exchange_pieces=statics.exchange_pieces,
+            carry=carry,
             **schedule,
         )
 
@@ -1003,7 +1008,10 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             can_use_fn=_admissible,
             decode_fn=_decode,
             above_fn=_above,
+            carry=carry,
         )
+    if carry:
+        raise ValueError("carry is not built for the DP > 1 op")
 
     dp_size = statics.dp_size
     tp_size = n_ranks // dp_size
@@ -1305,6 +1313,7 @@ def _get_op(
     statics: _OpStatics,
     prequant: bool = False,
     split: bool = False,
+    carry: bool = False,
 ):
     """One ``pallas.jax_op`` per distinct closure, built at arming."""
     if split:
@@ -1329,6 +1338,7 @@ def _get_op(
         prequant=prequant,
         split=split,
         extra_key=extra_key,
+        carry=carry,
     )
 
 
@@ -1392,6 +1402,44 @@ def arm_prequant_op(layer: Any) -> int | None:
     return statics.prefill_above
 
 
+def arm_qkva_head_carry(model: torch.nn.Module) -> int:
+    """``TPU_MOE_CARRY_QKVA_HEAD``: where an armed MoE layer's output feeds the
+    next decoder layer's fused_norm_qkva and that norm keeps a VMEM weight head
+    (``_nq_w_head``), the MoE decode kernel copies the head into VMEM while it
+    runs and hands it to the norm, instead of XLA prefetching it after the MoE
+    call. Call after ``arm`` and ``rmsnorm.arm_norm_qkva``. Returns the number
+    of layers armed."""
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+
+    from vllm_torchtpu.layers.adapter.linear_common import PrequantSlot
+
+    decoders = [
+        m
+        for m in model.modules()
+        if hasattr(m, "input_layernorm") and hasattr(m, "mlp")
+    ]
+    n = 0
+    for prev, nxt in zip(decoders, decoders[1:]):
+        norm = nxt.input_layernorm
+        if not getattr(norm, "_nq_head", ()):
+            continue
+        runners = [m for m in prev.mlp.modules() if isinstance(m, MoERunner)]
+        if len(runners) != 1:
+            continue
+        layer = runners[0].routed_experts
+        op = getattr(layer.quant_method, _OP_ATTR, None)
+        entry = next(((k, v) for k, v in _OPS.items() if v is op), None)
+        if entry is None:
+            continue
+        (mesh, statics, prequant, split, *_), _ = entry
+        if prequant or split or statics.dp_size > 1:
+            continue
+        norm._nq_head_carry = PrequantSlot()
+        setattr(layer, _HEAD_CARRY_ATTR, (_get_op(mesh, statics, carry=True), norm))
+        n += 1
+    return n
+
+
 def arm_token_split_op(layer: Any, slot: Any) -> tuple[Any, int, torch.Tensor] | None:
     """``TPU_PREFILL_SEQ_PARALLEL``: build (at load, outside Dynamo) the split
     variant of an armed NVFP4/FP4 layer's op when ``FUSED_MOE_PREFILL_NVFP4_KERNEL``
@@ -1426,6 +1474,11 @@ def moe_tp_decode_nvfp4_forward(
         if hasattr(layer, "w13_weight_scale")
         else ("w13_weight_scale_inv", "w2_weight_scale_inv")
     )
+    head_carry = getattr(layer, _HEAD_CARRY_ATTR, None)
+    carry = None
+    if head_carry is not None:
+        op, norm = head_carry
+        carry = (op, *norm.nq_head_carry_args())
     return fp8_decode._forward_armed(
         quant_method,
         layer,
@@ -1438,4 +1491,5 @@ def moe_tp_decode_nvfp4_forward(
         op_prequant_attr=_OP_PREQUANT_ATTR,
         op_split_attr=_OP_SPLIT_ATTR,
         op_split_prequant_attr=_OP_SPLIT_PREQUANT_ATTR,
+        carry=carry,
     )

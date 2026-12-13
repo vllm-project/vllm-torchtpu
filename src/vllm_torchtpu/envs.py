@@ -423,6 +423,7 @@ if TYPE_CHECKING:
     TPU_FUSED_NORM_QKVA: bool = False
     TPU_FUSED_NORM_QKVA_TILE_K: int = 0
     TPU_FUSED_NORM_QKVA_HEAD: bool = True
+    TPU_MOE_CARRY_QKVA_HEAD: bool = True
     TPU_PREFILL_SEQ_PARALLEL: bool = False
     TPU_PREFILL_SEQ_PARALLEL_MIN_TOKENS: int = 256
     TPU_PREFILL_SEQ_PARALLEL_EP: bool = False
@@ -3476,6 +3477,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the KV budget) that XLA prefetches into VMEM before each call. 0 streams
     # the whole weight inside the kernel instead.
     "TPU_FUSED_NORM_QKVA_HEAD": env_bool("TPU_FUSED_NORM_QKVA_HEAD", True),
+    # With that head and USE_MOE_TP_DECODE_NVFP4_KERNEL: the MoE decode kernel
+    # before each such norm copies the head into VMEM while it runs (XLA's own
+    # prefetch can land after the MoE call and then runs serially).
+    "TPU_MOE_CARRY_QKVA_HEAD": env_bool("TPU_MOE_CARRY_QKVA_HEAD", True),
     # Skip O(prompt_len) host copies of already-computed prompt tokens in
     # InputBatch.add_request / swap_states / condense when no penalties, prompt
     # logprobs, prompt embeddings, or host-context draft proposers are active,
