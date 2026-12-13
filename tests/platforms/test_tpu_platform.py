@@ -832,6 +832,10 @@ class TestTpuPlatform:
             # one is (2 heads: 1024 bytes either way).
             ({"layer_kv_heads": (3, 1)}, "tpu7x-8", True),
             ({"layer_kv_heads": (2, 1)}, "tpu7x-8", False),
+            # Gemma-like: the padded 1-head hd512 layer holds the largest page
+            # (2048 bytes per token, 1024 on SEQ_ALONG_LANE pages), though the
+            # whole-model head count (2) does not pad.
+            ({"head_sizes": (256, 512), "layer_kv_heads": (2, 1)}, "tpu7x-8", True),
         ],
     )
     def test_prefers_seq_along_lane_for_spec(
