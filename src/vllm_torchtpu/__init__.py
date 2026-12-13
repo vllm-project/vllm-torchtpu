@@ -1078,14 +1078,62 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
         )
         return scheduler_block_size, hash_block_size
 
+    original_resolve_alignment = getattr(
+        kv_cache_utils,
+        "_tpu_original_resolve_cache_hit_alignment_tokens",
+        kv_cache_utils.resolve_cache_hit_alignment_tokens,
+    )
+
+    def resolve_cache_hit_alignment_tokens(
+        kv_cache_config, vllm_config, scheduler_block_size, hash_block_size
+    ):
+        # Judge partial hits on the logical specs the coordinator runs on. The
+        # rank-local Mamba block equals a page-sized hash unit, which would
+        # report scheduler-block hits while the coordinator lands them on the
+        # hash unit, and the worker would place its prefill checkpoints at the
+        # wrong position.
+        parallel_config = vllm_config.parallel_config
+        pcp = parallel_config.prefill_context_parallel_size
+        groups = kv_cache_config.kv_cache_groups
+        if (
+            pcp > 1
+            and parallel_config.decode_context_parallel_size == 1
+            and len(groups) > 1
+            and _is_attention_mamba_hybrid(groups)
+        ):
+            kv_cache_config = replace(
+                kv_cache_config,
+                kv_cache_groups=[
+                    replace(
+                        group,
+                        kv_cache_spec=_with_effective_block_size(
+                            group.kv_cache_spec, pcp
+                        ),
+                    )
+                    for group in groups
+                ],
+            )
+        return original_resolve_alignment(
+            kv_cache_config, vllm_config, scheduler_block_size, hash_block_size
+        )
+
     patched_resolve = (
         kv_cache_utils.resolve_kv_cache_block_sizes
         if already_patched
         else resolve_kv_cache_block_sizes
     )
+    patched_resolve_alignment = (
+        kv_cache_utils.resolve_cache_hit_alignment_tokens
+        if already_patched
+        else resolve_cache_hit_alignment_tokens
+    )
     if not already_patched:
         kv_cache_utils._tpu_original_resolve_kv_cache_block_sizes = original_resolve
         kv_cache_utils.resolve_kv_cache_block_sizes = patched_resolve
+        kv_cache_utils._tpu_original_resolve_cache_hit_alignment_tokens = (
+            original_resolve_alignment
+        )
+        kv_cache_utils.resolve_cache_hit_alignment_tokens = patched_resolve_alignment
         kv_cache_utils._tpu_hybrid_pcp_block_sizes_patch = True
 
     coordinator_factory = kv_cache_coordinator.get_kv_cache_coordinator
@@ -1208,6 +1256,9 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
         module = sys.modules.get(module_name)
         if module is not None:
             module.resolve_kv_cache_block_sizes = patched_resolve
+            if hasattr(module, "resolve_cache_hit_alignment_tokens"):
+                # pyrefly: ignore[missing-attribute]
+                module.resolve_cache_hit_alignment_tokens = patched_resolve_alignment
 
     # Upstream _promote_local_kv_cache_specs asserts that all workers share a
     # uniform KV cache spec across groups, raising ValueError when encountering
