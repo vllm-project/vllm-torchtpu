@@ -26,6 +26,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from vllm_torchtpu import math_utils
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, utils
 from vllm_torchtpu.kernels.experimental.batched_rpa.schedule import SmemWrapper
 from vllm_torchtpu.kernels.quantized_matmul.util import quantize_block
@@ -85,32 +86,10 @@ def p_prescaled(cfgs: configs.RpaConfigs) -> bool:
     return decode_exp2(cfgs) and static_pv(cfgs)
 
 
-def vpu_diet_enabled() -> bool:
-    """Whether to take the score-tile VPU savings (scale folding, mask skip).
-
-    Always on; a function so tests can compare it with the plain path. Both
-    paths give the same bits: the mask skip is exact, and the scale is folded
-    into q only when `q_folded_scale` finds sm_scale and k_scale each a power
-    of two (sm_scale=1/16, k_scale=1 for head_dim 256). Any other scale takes
-    the plain path's multiplies, one factor at a time.
-    """
-    return True
-
-
-def _is_power_of_two(x: float) -> bool:
-    return x > 0.0 and math.isfinite(x) and math.frexp(x)[0] == 0.5
-
-
 def q_folded_scale(cfgs: configs.RpaConfigs) -> float | None:
-    """Returns the static qk scale if it can be folded into q exactly.
-
-    Scaling a bf16/f32 q by a power of two only changes its exponent, so
-    dot(q * s, k) is bit-identical to dot(q, k) * s while touching a
-    [TQ, head_dim] tile instead of the [TQ, bkv] f32 score tile. The plain
-    path multiplies the score tile by sm_scale and then by k_scale, rounding
-    after each, so the fold equals it only when each factor is a power of two
-    (a power-of-two product of two other factors does not round the same).
-    """
+    """The static qk scale if folding it into q keeps the plain path's bits:
+    q is bf16 or f32 and each factor (sm_scale, the static k_scale) is a power
+    of two, so the fold changes only exponents. Otherwise None."""
     serve = cfgs.serve
     if serve.scale_q is not None or serve.per_token_scale:
         return None
@@ -122,7 +101,7 @@ def q_folded_scale(cfgs: configs.RpaConfigs) -> float | None:
     factors = [float(cfgs.model.sm_scale)]
     if serve.scale_k is not None:
         factors.append(float(serve.scale_k))
-    if not all(_is_power_of_two(f) for f in factors):
+    if not all(math_utils.is_power_of_two(f) for f in factors):
         return None
     return math.prod(factors)
 
@@ -149,7 +128,7 @@ def flash_attention_qk_softmax(
     """
     b, k_heads, tq, h_size = q.shape
 
-    diet = vpu_diet_enabled()
+    diet = cfgs.serve.vpu_diet
     row_scale = None
     qk_operand = _native_fp8(cfgs).qk
     native_qk = qk_operand is not configs.Fp8Operand.OFF
@@ -215,6 +194,9 @@ def flash_attention_qk_softmax(
             qk *= cfgs.serve.scale_q
         if k_scale is not None:
             qk *= k_scale
+    else:
+        # q carries the config's k scale (`q_folded_scale`), not this argument.
+        assert k_scale == cfgs.serve.scale_k, (k_scale, cfgs.serve.scale_k)
 
     # We convert to the output dtype after scaling, because especially for very
     # low precision, we want to have 32-bit scale factors and do scaling in fp32.
