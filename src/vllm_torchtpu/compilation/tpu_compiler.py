@@ -321,6 +321,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # The small all-reduce ops (`pallas::small_all_reduce*`), whose shard_map
     # wrappers this module builds with `jax_op`.
     "vllm_torchtpu/distributed/small_all_reduce.py",
+    # Picks the LM head all-gather op (`pallas::lm_head_all_gather`) for a
+    # TP-sharded lm_head.
+    "vllm_torchtpu/layers/adapter/dp_vocab_parallel.py",
     # Inlined only in Trace 2 of Qwen3.5 overlap warmup while Trace 1 pins cache_dir.
     "vllm_torchtpu/distributed/collectives.py",
     "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",

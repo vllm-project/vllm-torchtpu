@@ -237,8 +237,45 @@ def get_logits(
     return logits[:, : processor.org_vocab_size]
 
 
+def _uses_lm_head_all_gather(
+    processor: "LogitsProcessor",
+    hidden_states: torch.Tensor,
+    lm_head: "VocabParallelEmbedding",
+    embedding_bias: torch.Tensor | None,
+) -> bool:
+    """Whether the TP-sharded lm_head's logits and their all-gather run as one
+    call (TPU_SMALL_ALL_REDUCE_LM_HEAD): a plain bf16 weight with no bias,
+    projected in its own dtype."""
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
+
+    from vllm_torchtpu.distributed import small_all_reduce
+
+    if lm_head.tp_size <= 1 or embedding_bias is not None:
+        return False
+    weight = lm_head.weight
+    if not (
+        type(lm_head.quant_method) is UnquantizedEmbeddingMethod
+        and processor.head_dtype in (None, hidden_states.dtype)
+        and hidden_states.dtype == weight.dtype == torch.bfloat16
+        and hidden_states.dim() == 2
+        and weight.dim() == 2
+        and hidden_states.shape[-1] == weight.shape[1]
+    ):
+        return False
+    from vllm.distributed import get_tp_group
+
+    ranks = tuple(int(r) for r in get_tp_group().ranks)
+    return small_all_reduce.lm_head_supported(
+        ranks, int(weight.shape[0]), int(weight.shape[1])
+    )
+
+
 class TpuLogitsProcessor(LogitsProcessor):
-    """LogitsProcessor whose lm_head may be sharded over every DP x TP rank.
+    """LogitsProcessor whose lm_head may be sharded over every DP x TP rank,
+    or whose TP-sharded lm_head may run with its logits' all-gather as one
+    call (TPU_SMALL_ALL_REDUCE_LM_HEAD).
 
     register_logits_processor makes it the class every model's LogitsProcessor
     is built as, through vLLM's out-of-tree PluggableLayer replacement.
@@ -252,6 +289,13 @@ class TpuLogitsProcessor(LogitsProcessor):
         skip_gather: bool = False,
     ) -> torch.Tensor | None:
         if not getattr(lm_head, DP_VOCAB_ATTR, False):
+            if not skip_gather and _uses_lm_head_all_gather(
+                self, hidden_states, lm_head, embedding_bias
+            ):
+                from vllm_torchtpu.distributed import small_all_reduce
+
+                logits = small_all_reduce.lm_head_logits(hidden_states, lm_head.weight)
+                return logits[..., : self.org_vocab_size]
             return super()._get_logits(
                 hidden_states, lm_head, embedding_bias, skip_gather
             )
@@ -264,11 +308,15 @@ class TpuLogitsProcessor(LogitsProcessor):
 
 
 def register_logits_processor() -> None:
-    """Under TPU_DP_VOCAB_PARALLEL, build every LogitsProcessor as a
+    """Under TPU_DP_VOCAB_PARALLEL, or TPU_SMALL_ALL_REDUCE_LM_HEAD with the
+    small all-reduce on, build every LogitsProcessor as a
     TpuLogitsProcessor."""
     from vllm.model_executor import custom_op
 
-    if not envs.TPU_DP_VOCAB_PARALLEL:
+    lm_head_all_gather = (
+        envs.TPU_SMALL_ALL_REDUCE_MAX_BYTES > 0 and envs.TPU_SMALL_ALL_REDUCE_LM_HEAD
+    )
+    if not (envs.TPU_DP_VOCAB_PARALLEL or lm_head_all_gather):
         return
     if custom_op.op_registry_oot.get(LogitsProcessor.__name__) is TpuLogitsProcessor:
         return

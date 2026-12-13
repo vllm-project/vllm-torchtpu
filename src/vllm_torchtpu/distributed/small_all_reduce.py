@@ -37,6 +37,11 @@ a model asked for while it was built (`request_norm_linear`); a decoder layer
 calls them through `all_reduce_norm_linear`. A gated MLP call can return its
 output as the all-reduce's first round (`parts`), reduced by the next call,
 or (`tail`) finish that all-reduce and run the next layer's first call itself.
+
+With TPU_SMALL_ALL_REDUCE_LM_HEAD, arming also builds the op
+of kernels/collectives/lm_head_all_gather (a TP-sharded bf16 LM head and the
+all-gather of its logits in one call), which `TpuLogitsProcessor` hands every
+LM head `lm_head_supported` accepts.
 """
 
 import faulthandler
@@ -53,6 +58,7 @@ logger = init_logger(__name__)
 
 OP_NAME = "pallas::small_all_reduce"
 NORM_LINEAR_OP_NAME = "pallas::small_all_reduce_norm_linear"
+LM_HEAD_OP_NAME = "pallas::lm_head_all_gather"
 # A wrong rank or mesh hangs the self-test in the barrier: dump every stack and
 # exit instead.
 SELFTEST_TIMEOUT_S = 300
@@ -66,6 +72,12 @@ class _Armed(NamedTuple):
     # (epsilon, gated MLP, front linear, parts, tail linear) -> op, for
     # TPU_SMALL_ALL_REDUCE_NORM_LINEAR.
     norm_linear: dict[tuple[float, bool, bool, bool, bool], Any] | None = None
+    # (x [m, k], this rank's LM head shard [v, k], lm_head_ranks) -> [m, n * v]
+    # logits, for TPU_SMALL_ALL_REDUCE_LM_HEAD.
+    lm_head: Any = None
+    # int32 [1 + n]: this process's mesh index, then the TP rank (the vocab
+    # block of the LM head shard) at each mesh index.
+    lm_head_ranks: torch.Tensor | None = None
 
 
 _ARMED: _Armed | None = None
@@ -327,6 +339,71 @@ def _build_norm_linear_op(
     return op
 
 
+def _build_lm_head_op(mesh: Any, axis_name: str) -> Any:
+    import functools
+
+    import jax
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal import pallas
+
+    from vllm_torchtpu.kernels.collectives import lm_head_all_gather as kernel
+
+    n = int(mesh.shape[axis_name])
+    body = functools.partial(kernel.lm_head_all_gather, axis_name=axis_name, n=n)
+    spec = P(axis_name)
+    sharded = jax.shard_map(
+        body, mesh=mesh, in_specs=(spec,) * 3, out_specs=spec, check_vma=False
+    )
+
+    # torch_tpu reads the operand types from these annotations.
+    def fn(x: jax.Array, w: jax.Array, ranks: jax.Array) -> jax.Array:
+        return sharded(x, w, ranks)
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        LM_HEAD_OP_NAME,
+        fn,
+        mesh=mesh,
+        input_partition_specs=(spec,) * 3,
+        output_partition_specs=spec,
+    )
+    op.register_fake(lambda x, w, ranks: x.new_empty((x.shape[0], n * w.shape[0])))
+    return op
+
+
+@torch.compiler.assume_constant_result
+def lm_head_supported(ranks: tuple[int, ...], v: int, k: int) -> bool:
+    """Whether `lm_head_logits` takes a bf16 LM head shard [v, k] over `ranks`
+    (the op then serves every row count, on the kernel up to its MAX_ROWS).
+    Evaluated eagerly under Dynamo: the kernel's checks read static shapes."""
+    from vllm_torchtpu.kernels.collectives import lm_head_all_gather as kernel
+
+    armed = _ARMED
+    return (
+        armed is not None
+        and armed.lm_head is not None
+        and ranks == armed.ranks
+        and kernel.supported(armed.n, kernel.MAX_ROWS, v, k)
+    )
+
+
+@torch.compiler.assume_constant_result
+def _log_lm_head_dispatch(v: int, k: int) -> None:
+    """Trace-time log; takes no symbolic values."""
+    logger.info_once(
+        "LM head shard [%d, %d] dispatched to the LM head all-gather op.", v, k
+    )
+
+
+def lm_head_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """x @ weight.T all-gathered over the TP group ([m, n * v] for this rank's
+    [v, k] shard), for an LM head `lm_head_supported` accepted."""
+    armed = _ARMED
+    assert armed is not None and armed.lm_head is not None
+    _log_lm_head_dispatch(int(weight.shape[0]), int(weight.shape[1]))
+    return armed.lm_head(x.contiguous(), weight, armed.lm_head_ranks)
+
+
 def request_norm_linear(eps: float) -> None:
     """Asks `prebuild_small_all_reduce` to build the all-reduce + residual add
     + RMSNorm + FP8 linear ops for this RMSNorm epsilon, when
@@ -464,6 +541,99 @@ def _selftest(
     return failures
 
 
+def _lm_head_selftest_geometry(n: int, k: int) -> tuple[int, ...] | None:
+    """The smallest vocab shard the kernel takes at hidden size k, or None."""
+    from vllm_torchtpu.kernels.collectives import lm_head_all_gather as kernel
+
+    for i in range(8):
+        v = 8 * 128 << i
+        if kernel.supported(n, kernel.MAX_ROWS, v, k):
+            return (v,)
+    return None
+
+
+def _lm_head_selftest(
+    armed: _Armed, tp_rank: int, device: torch.device, hidden_sizes: tuple[int, ...]
+) -> list:
+    """Run the LM head op on one-hot rows (row r reads column 3 r of the shard,
+    so its logits are that weight column, exact in bf16) for each hidden size
+    and row count, each rank's shard filled by its TP rank and the expected
+    logits laid out in TP-rank order, as vLLM's all-gather lays them out;
+    returns this rank's failing (rows, v, hidden). Collective: every rank
+    makes the same calls."""
+    import numpy as np
+
+    from vllm_torchtpu.kernels.collectives import lm_head_all_gather as kernel
+
+    def values(d, v, m):
+        c = np.arange(v)[:, None]
+        r = np.arange(m)[None, :]
+        return ((d * 3 + c * 5 + r * 7) % 17 - 8).astype(np.float32)
+
+    failures = []
+    faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
+    try:
+        for k in hidden_sizes:
+            for v in _lm_head_selftest_geometry(armed.n, k) or ():
+                for m in (8, kernel.MAX_ROWS):
+                    cols = torch.arange(m) * 3
+                    x = torch.zeros(m, k, dtype=torch.bfloat16)
+                    x[torch.arange(m), cols] = 1
+                    w = torch.zeros(v, k, dtype=torch.bfloat16)
+                    w[:, cols] = torch.from_numpy(values(tp_rank, v, m)).to(w.dtype)
+                    out = armed.lm_head(x.to(device), w.to(device), armed.lm_head_ranks)
+                    want = np.concatenate(
+                        [values(d, v, m).T for d in range(armed.n)], axis=1
+                    )
+                    if not np.array_equal(out.to(torch.float32).cpu().numpy(), want):
+                        failures.append((m, v, k))
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    return failures
+
+
+def _arm_lm_head(
+    armed: _Armed, mesh_index: int, device: torch.device, hidden_sizes: tuple[int, ...]
+) -> _Armed:
+    """`armed` with its LM head op if every rank's self-test passed, else
+    without it (vLLM's matmul and all-gather then stay). Collective."""
+    from vllm.distributed import parallel_state
+
+    tp_rank = int(parallel_state.get_tp_group().rank_in_group)
+    # The mesh is in device-id order, which on a tpu7x host is not the TP
+    # group's order (ep_mesh.ep_rank_order): each sender's logits go to the
+    # columns of its TP rank's vocab shard.
+    block = [0] * armed.n
+    for index, rank in _gather((mesh_index, tp_rank)):
+        block[index] = rank
+    armed = armed._replace(
+        lm_head_ranks=torch.tensor(
+            [mesh_index, *block], dtype=torch.int32, device=device
+        )
+    )
+    try:
+        mine: Any = _lm_head_selftest(armed, tp_rank, device, hidden_sizes)
+    except Exception as exc:  # noqa: BLE001 - refuse rather than crash the load
+        mine = f"{type(exc).__name__}: {str(exc)[:300]}"
+    bad = {r: f for r, f in enumerate(_gather(mine)) if f}
+    if bad:
+        logger.error(
+            "TPU_SMALL_ALL_REDUCE_LM_HEAD: the LM head kernel's self-test failed "
+            "on (rank: [(rows, vocab shard, hidden)]) %s; the LM head keeps "
+            "vLLM's matmul and all-gather.",
+            bad,
+        )
+        return armed._replace(lm_head=None, lm_head_ranks=None)
+    logger.info(
+        "TPU_SMALL_ALL_REDUCE_LM_HEAD: a TP-sharded bf16 LM head runs with the "
+        "all-gather of its logits in one call (self-test passed for hidden "
+        "sizes %s; TP rank at each mesh index %s).",
+        hidden_sizes,
+        block,
+    )
+    return armed
+
+
 def prebuild_small_all_reduce(
     device: torch.device, hidden_sizes: tuple[int, ...]
 ) -> bool:
@@ -518,6 +688,11 @@ def prebuild_small_all_reduce(
             for parts in (False, True)
             for tail in ((False, True) if gated and parts else (False,))
         },
+        lm_head=(
+            _build_lm_head_op(mesh, EP_AXIS_NAME)
+            if envs.TPU_SMALL_ALL_REDUCE_LM_HEAD
+            else None
+        ),
     )
     n = armed.n
     tested = tuple(sorted({int(h) for h in hidden_sizes if int(h) % (n * 128) == 0}))
@@ -538,6 +713,8 @@ def prebuild_small_all_reduce(
             bad,
         )
         return False
+    if armed.lm_head is not None:
+        armed = _arm_lm_head(armed, mesh_index, device, tested)
     _ARMED = armed
     logger.info(
         "TP all-reduce of at most %d bytes per device runs on the small "
