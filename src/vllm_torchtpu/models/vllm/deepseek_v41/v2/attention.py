@@ -2315,12 +2315,6 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 f"{self.prefix}: TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT=1 needs the "
                 "fused TP1 FP8 output projection (CSA2 FP8 KV)"
             )
-        ids = torch.tensor(
-            [csa2_adapter.chip_pair_ids()],
-            dtype=torch.int32,
-            device=self.wo_a.weight.device,
-        )
-        self.register_buffer("_oproj_pair_ids", ids, persistent=False)
         self._oproj_pairs_op = csa2_adapter.build_project_out_pairs()
         self._stage_oproj_head()
 
@@ -2446,7 +2440,6 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     self.wo_a.weight_scale.reshape(1, -1),
                     self.wo_b.weight,
                     self.wo_b.weight_scale.reshape(1, -1),
-                    self._oproj_pair_ids,
                     self._wo_a_head,
                 )
             if self._fused_wo_b:

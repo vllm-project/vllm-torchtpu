@@ -6,6 +6,8 @@ The paired kernel runs on the two TensorCores of each tpu7x chip, so the check
 needs a tpu7x host's 8 devices and is skipped elsewhere.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -38,11 +40,7 @@ def test_pairs_match_replicated(rows, head):
         pytest.skip("needs the 8 TensorCores of a tpu7x host")
     devices = jax.devices()[:WORLD]
     mesh = Mesh(np.array(devices), ("d",))
-    groups = chip_groups(devices)
-    ids = np.zeros((WORLD, 2), np.int32)
-    for group in groups:
-        for half, rank in enumerate(group):
-            ids[rank] = (group[1 - half], half)
+    pairs = csa2_adapter.chip_pair_table(chip_groups(devices))
     keys = jax.random.split(jax.random.PRNGKey(rows), 5)
     x = jax.random.normal(keys[0], (WORLD * rows, 64, 512)).astype(jnp.bfloat16)
     x = x.at[3].set(0)  # a padded row
@@ -68,7 +66,10 @@ def test_pairs_match_replicated(rows, head):
         return csa2_adapter._project_out(x, wa, sa, wb, sb.reshape(-1))
 
     want = run(replicated, x, *weights)
-    pair_args = (x, *weights, jnp.asarray(ids))
+    pair_args = (x, *weights)
+    project_pairs = functools.partial(
+        csa2_adapter._project_out_pairs, pairs=pairs, axis_name="d"
+    )
 
     def heads(halves):
         return jnp.concatenate(
@@ -80,18 +81,18 @@ def test_pairs_match_replicated(rows, head):
 
     if head:
         # Each core's own half's first wo_a groups, as the layer stages them.
-        pair_args += (heads(int(half) for _, half in ids),)
+        pair_args += (heads(half for _, half in pairs),)
         if rows <= output_projection.PAIR_MAX_ROWS:
             # The mate's columns in place of the core's own must show.
             wrong = run(
-                csa2_adapter._project_out_pairs,
+                project_pairs,
                 *pair_args[:-1],
-                heads(1 - int(half) for _, half in ids),
+                heads(1 - half for _, half in pairs),
             )
             assert np.any(
                 np.asarray(wrong.view(jnp.uint16)) != np.asarray(want.view(jnp.uint16))
             )
-    got = run(csa2_adapter._project_out_pairs, *pair_args)
+    got = run(project_pairs, *pair_args)
     assert got.shape == (WORLD * rows, 5120) and got.dtype == jnp.bfloat16
     assert np.any(np.asarray(want) != 0)
     np.testing.assert_array_equal(

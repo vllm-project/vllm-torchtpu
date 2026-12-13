@@ -738,18 +738,21 @@ def _project_out_pairs(
     sa: jax.Array,
     wb: jax.Array,
     sb: jax.Array,
-    ids: jax.Array,
     head: jax.Array | None = None,
+    *,
+    pairs: tuple[tuple[int, int], ...],
+    axis_name: str,
 ) -> jax.Array:
     # One EP rank's ``_project_out``; in decode-sized steps the work is split
-    # with the chip-mate ``ids`` names. Every rank runs the same token bucket
-    # under DP+EP lockstep, so both cores of a pair take the same branch.
-    # ``head`` is this core's half's ``pair_output_head``, which the
-    # single-core kernel does not read.
+    # with the chip-mate ``pairs`` names for this rank's index on
+    # ``axis_name``. Every rank runs the same token bucket under DP+EP
+    # lockstep, so both cores of a pair take the same branch. ``head`` is this
+    # core's half's ``pair_output_head``, which the single-core kernel does
+    # not read.
     sa, sb = sa.reshape(-1), sb.reshape(-1)
     if output_projection.is_pair_supported(output, wa, sa, wb, sb):
         return output_projection.fused_output_projection_pair(
-            output, wa, sa, wb, sb, ids.reshape(-1), head
+            output, wa, sa, wb, sb, head, pairs=pairs, axis_name=axis_name
         )
     return _project_out(output, wa, sa, wb, sb)
 
@@ -1234,21 +1237,28 @@ def project_out(
     return _ops["project_out"](output, wa, sa, wb, sb)
 
 
+def chip_pair_table(groups) -> tuple[tuple[int, int], ...]:
+    """(the chip-mate's mesh index, the core's half) of every mesh index, from
+    the mesh's ``chip_groups``."""
+    table = {}
+    for group in groups:
+        if len(group) != 2:
+            raise ValueError(f"a split over a chip's cores needs chip pairs: {groups}")
+        for half, rank in enumerate(group):
+            table[rank] = (group[1 - half], half)
+    return tuple(table[rank] for rank in range(len(table)))
+
+
 def chip_pair_ids() -> tuple[int, int]:
     """(the chip-mate's EP mesh index, this rank's half) for the ops that
-    split work over a chip's two cores (``build_project_out_pairs``,
-    ``preprocess_ops.build_qb_rope_pairs``)."""
+    split work over a chip's two cores (``preprocess_ops.build_qb_rope_pairs``,
+    ``pair_output_head``)."""
     from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index
 
     from ..common.engram_columns import ep_mesh_and_chip_groups
 
     _, groups = ep_mesh_and_chip_groups()
-    rank = ep_mesh_index()
-    group = next(group for group in groups if rank in group)
-    if len(group) != 2:
-        raise ValueError(f"a split over a chip's cores needs chip pairs: {groups}")
-    half = group.index(rank)
-    return group[1 - half], half
+    return chip_pair_table(groups)[ep_mesh_index()]
 
 
 def pair_output_head(wa: torch.Tensor, half: int) -> torch.Tensor:
@@ -1262,12 +1272,11 @@ def pair_output_head(wa: torch.Tensor, half: int) -> torch.Tensor:
 # would re-register the same op name while serving.
 @functools.cache
 def build_project_out_pairs():
-    """Torch op ``(output, wa, sa [1, n], wb, sb [1, n], ids [1, 2], head) ->
+    """Torch op ``(output, wa, sa [1, n], wb, sb [1, n], head) ->
     project_out(output, wa, sa, wb, sb)``, with each chip's two ranks
     splitting the work in decode steps (TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT).
-    ``ids`` is the rank's ``chip_pair_ids`` and ``head`` its
-    ``pair_output_head``. Every EP rank calls it in the same order. Build it
-    outside a trace: it builds the EP mesh."""
+    ``head`` is the rank's ``pair_output_head``. Every EP rank calls it in the
+    same order. Build it outside a trace: it builds the EP mesh."""
     from jax.sharding import PartitionSpec as P
     from torch_tpu._internal.pallas import jax_op
 
@@ -1276,7 +1285,10 @@ def build_project_out_pairs():
     mesh, groups = ep_mesh_and_chip_groups()
     axis = mesh.axis_names[0]
     rows, rows3 = P(axis, None), P(axis, None, None)
-    specs = (rows3,) + (rows,) * 6
+    specs = (rows3,) + (rows,) * 5
+    local = functools.partial(
+        _project_out_pairs, pairs=chip_pair_table(groups), axis_name=axis
+    )
 
     # jax_op reads the annotations.
     def project(
@@ -1285,16 +1297,15 @@ def build_project_out_pairs():
         sa: jax.Array,
         wb: jax.Array,
         sb: jax.Array,
-        ids: jax.Array,
         head: jax.Array,
     ) -> jax.Array:
         return jax.shard_map(
-            _project_out_pairs,
+            local,
             mesh=mesh,
             in_specs=specs,
             out_specs=rows,
             check_vma=False,
-        )(output, wa, sa, wb, sb, ids, head)
+        )(output, wa, sa, wb, sb, head)
 
     op = jax_op(
         "pallas::dsv41v2_csa2_project_out_pairs",
@@ -1304,7 +1315,7 @@ def build_project_out_pairs():
         output_partition_specs=rows,
     )
     op.register_fake(
-        lambda x, wa, sa, wb, sb, ids, head: x.new_empty((x.shape[0], wb.shape[1]))
+        lambda x, wa, sa, wb, sb, head: x.new_empty((x.shape[0], wb.shape[1]))
     )
     logger.info("[DSV41] Output projection split over chip pairs %s", groups)
     return op

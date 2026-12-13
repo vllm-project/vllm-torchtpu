@@ -642,7 +642,6 @@ def pair_head_columns(
 
 
 def _pair_kernel(
-    ids,  # SMEM [2] i32: the chip-mate's mesh index, this core's half (0, 1)
     x,  # HBM [T, 64, 512] bf16, this core's rows
     wa,  # HBM [4096, 8192] fp8
     sa,  # HBM [1, 8192] f32
@@ -672,6 +671,8 @@ def _pair_kernel(
     # rows; send DMA: every copy to the mate
     *refs,
     head_groups: int,
+    pairs: tuple[tuple[int, int], ...],
+    axis_name: str,
 ):
     head = None
     if head_groups:
@@ -707,7 +708,13 @@ def _pair_kernel(
     groups, group_depth = xb.shape[0], wab.shape[0]
     width = wab.shape[2]
     windows, window = wbb.shape[0], wbb.shape[2]
-    mate, half = ids[0], ids[1]
+    # The table lookup replaces a scalar-prefetch operand, whose copy into
+    # SMEM blocks the call's entry (v7 T16 12.1 -> 11.6 us per call).
+    me = jax.lax.axis_index(axis_name)
+    mate = half = jnp.int32(0)
+    for index, (index_mate, index_half) in enumerate(pairs):
+        mate = jnp.where(me == index, index_mate, mate)
+        half = jnp.where(me == index, index_half, half)
     mine = pl.multiple_of(half * span, STORE_ROWS)
     theirs = pl.multiple_of(span - mine, STORE_ROWS)
     first = half * groups  # this half's first wo_a group
@@ -967,23 +974,26 @@ def _pair_kernel(
             out_send(i).wait_send()
 
 
-@jax.jit
+@functools.partial(jax.jit, static_argnames=("pairs", "axis_name"))
 def fused_output_projection_pair(
     x: jax.Array,  # [T, 64, 512] bf16, this core's rows (is_pair_supported)
     wa: jax.Array,  # [4096, 8192] fp8
     sa: jax.Array,  # [8192] f32
     wb: jax.Array,  # [8192, 5120] fp8
     sb: jax.Array,  # [5120] f32
-    ids: jax.Array,  # [2] i32: the chip-mate's mesh index, this core's half
     head: jax.Array | None = None,  # [4096, H * 1024] fp8 (pair_head_columns)
+    *,
+    pairs: tuple[tuple[int, int], ...],
+    axis_name: str,
 ) -> jax.Array:
     """``fused_output_projection(x, ...)``, bit for bit, with the work split
     between this core and its chip-mate, which runs the same call on its own
     rows: each takes half of the wo_a groups and half of wo_b's columns for
-    both cores' rows. Call inside ``shard_map`` over the mesh axis ``ids``
-    indexes; the two cores of a pair hold the same weights. ``head``, a copy
-    of this core's half's first wo_a group columns, is read from VMEM in
-    place of those columns of ``wa``."""
+    both cores' rows. Call inside ``shard_map`` over the mesh axis
+    ``axis_name``; ``pairs[i]`` is (the chip-mate's index, the core's half)
+    of the core at index i, and the two cores of a pair hold the same
+    weights. ``head``, a copy of this core's half's first wo_a group columns,
+    is read from VMEM in place of those columns of ``wa``."""
     if not is_pair_supported(x, wa, sa, wb, sb):
         raise ValueError("Paired output projection requires qualified v7 inputs")
     tokens, heads, head_dim = x.shape
@@ -1016,36 +1026,34 @@ def fused_output_projection_pair(
     f32, fp8, dma = jnp.float32, wa.dtype, pltpu.SemaphoreType.DMA
     group_depth = min(GROUP_DEPTH, groups - head_groups)
     return pl.pallas_call(
-        functools.partial(_pair_kernel, head_groups=head_groups),
+        functools.partial(
+            _pair_kernel, head_groups=head_groups, pairs=pairs, axis_name=axis_name
+        ),
         out_shape=jax.ShapeDtypeStruct((slot, n), x.dtype),
-        grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1,
-            in_specs=in_specs,
-            out_specs=pl.BlockSpec(memory_space=hbm),
-            scratch_shapes=(
-                pltpu.VMEM((groups, rows, HEADS_PER_GROUP, head_dim), x.dtype),
-                pltpu.VMEM((group_depth, reduction, width), fp8),
-                pltpu.VMEM((2, rows, reduction), fp8),
-                pltpu.VMEM((2, rows, 1), f32),
-                pltpu.VMEM((rows, features), x.dtype),
-                pltpu.VMEM((rows, 1), f32),
-                pltpu.VMEM((rows, k), fp8),
-                pltpu.VMEM((rows, 1), f32),
-                pltpu.VMEM((windows, k, PAIR_WINDOW), fp8),
-                pltpu.VMEM((1, features), f32),
-                pltpu.VMEM((n,), f32),
-                pltpu.VMEM((windows, rows, PAIR_WINDOW), x.dtype),
-                dma((groups,)),
-                dma((group_depth,)),
-                dma((windows, PAIR_WINDOW_CHUNKS)),
-                dma,
-                dma((2,)),
-                dma((groups,)),
-                dma,
-                dma,
-                dma,
-            ),
-            grid=(),
+        in_specs=in_specs,
+        out_specs=pl.BlockSpec(memory_space=hbm),
+        scratch_shapes=(
+            pltpu.VMEM((groups, rows, HEADS_PER_GROUP, head_dim), x.dtype),
+            pltpu.VMEM((group_depth, reduction, width), fp8),
+            pltpu.VMEM((2, rows, reduction), fp8),
+            pltpu.VMEM((2, rows, 1), f32),
+            pltpu.VMEM((rows, features), x.dtype),
+            pltpu.VMEM((rows, 1), f32),
+            pltpu.VMEM((rows, k), fp8),
+            pltpu.VMEM((rows, 1), f32),
+            pltpu.VMEM((windows, k, PAIR_WINDOW), fp8),
+            pltpu.VMEM((1, features), f32),
+            pltpu.VMEM((n,), f32),
+            pltpu.VMEM((windows, rows, PAIR_WINDOW), x.dtype),
+            dma((groups,)),
+            dma((group_depth,)),
+            dma((windows, PAIR_WINDOW_CHUNKS)),
+            dma,
+            dma((2,)),
+            dma((groups,)),
+            dma,
+            dma,
+            dma,
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=PAIR_COLLECTIVE_ID,
@@ -1056,4 +1064,4 @@ def fused_output_projection_pair(
             - (0 if head is None else head.nbytes),
         ),
         name="fused_output_projection_pair",
-    )(ids.astype(jnp.int32).reshape(2), *inputs)[:tokens]
+    )(*inputs)[:tokens]
