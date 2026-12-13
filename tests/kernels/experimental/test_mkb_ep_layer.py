@@ -84,7 +84,7 @@ def _run(t, layer, seed=0, ref_layer=None, overlap=""):
     def ka_body(xa, res, tw, ts, *cw):
         c = {k: (v if k in REP else v[0]) for k, v in zip(cn, cw)}
         outs = mk.mega_moe(xa[0], res[0], c["norm_w"], c["gate_w"], c["bias"], c["sh_w1"], c["sh_s1"], c["sh_w2"],
-                           c["sh_s2"], tw[0], ts[0], None, None, n=N, rank_axis="x", router_prec="bf16", wdma=True,
+                           c["sh_s2"], tw[0], ts[0], None, None, n=N, rank_axis="x", router_prec="f32", wdma=True,
                            debug=True, interpret=True)
         return tuple(o[None] for o in jax.tree.leaves(outs))
 

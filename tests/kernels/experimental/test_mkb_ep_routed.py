@@ -10,6 +10,13 @@ import pytest
 from vllm_torchtpu.kernels import moe_replica_assign as rxa
 from vllm_torchtpu.kernels.experimental.mkb import ep_routed as epr
 
+try:  # bf16-pair expert scales (MOE_REQUANTIZE_SCALE_DTYPE) are not in the c16 lean lineage
+    from vllm_torchtpu.kernels.megablox import scale_pairs as _sp  # noqa: F401
+    _HAS_PAIRS = True
+except ImportError:
+    _HAS_PAIRS = False
+_NEEDS_PAIRS = pytest.mark.skipif(not _HAS_PAIRS, reason="no megablox.scale_pairs in this tree")
+
 EP, LOCAL, RED = 8, 2, 1
 E = EP * LOCAL
 G = LOCAL + RED
@@ -53,6 +60,7 @@ def test_ep_routed_matches_served(t, rank, skew):
     assert np.abs(ref.astype(np.float32)).sum() > 0  # this rank computed something
 
 
+@_NEEDS_PAIRS
 @pytest.mark.parametrize("t,rank,skew", [(32, 3, True), (48, 0, True), (16, 6, False)])
 def test_ep_routed_c32_matches_served(t, rank, skew):
     """c32 deltas: bf16-pair expert scales, moves refine 1, skip padded (weight-0 routes take no slot)."""
@@ -67,6 +75,8 @@ def test_ep_routed_c32_matches_served(t, rank, skew):
 @pytest.mark.parametrize("ovl", ["a", "d", "a,d"])
 @pytest.mark.parametrize("t,rank,skew,c32", [(16, 0, True, False), (32, 3, True, True)])
 def test_ep_routed_overlap_knobs_bitwise(ovl, t, rank, skew, c32):
+    if c32 and not _HAS_PAIRS:
+        pytest.skip("no megablox.scale_pairs in this tree")
     """MKB_EP_OVERLAP schedules (weight DMAs ahead of the gather, no row-mask pass) keep the served bits."""
     g, args = _case(t, rank, seed=200 + t + rank, skew=skew, c32=c32)
     ref = np.asarray(epr.served_reference(*args, g=g, interpret=True))
