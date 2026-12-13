@@ -258,7 +258,7 @@ def test_ext_linear_takes_qkv_forms():
     qkv.__dict__[quant._WIDEN_ATTR] = ("128-224", 128, 224)
     qkv.__dict__["_tpu_weight_flipped"] = True
     qkv.__dict__[liq.MARK_ATTR] = (4, 2, D, 10 * D)
-    ext = liq.ExtLinear(qkv, torch.zeros(16, 3 * D), torch.ones(3 * D))
+    ext = liq.ExtLinear(qkv, torch.zeros(16, 4 * D), torch.ones(4 * D), 3)
     assert ext.prefix == qkv.prefix
     assert ext.__dict__[quant._PLAN_ATTR] == "16-96"
     assert ext.__dict__[quant._WIDEN_ATTR] == ("128-224", 128, 224)
@@ -269,3 +269,31 @@ def test_ext_linear_takes_qkv_forms():
     assert liq.ext_linear(qkv) is ext
     names = [n for n, _ in qkv.named_parameters()]
     assert names == ["iq_ext.weight", "iq_ext.weight_scale"]
+
+
+def test_pad_tiles_applies_touch(monkeypatch):
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3 import local_index_q as liq
+
+    w = torch.randn(16, 3 * D).to(torch.float8_e4m3fn)
+    s = torch.full((3 * D,), 0.25, dtype=torch.bfloat16)
+    pw, ps = liq.pad_tiles(w, s)
+    assert pw.shape == (16, 4 * D) and ps.shape == (4 * D,)
+    assert torch.equal(pw[:, : 3 * D].view(torch.uint8), w.view(torch.uint8))
+    assert not pw[:, 3 * D :].float().any() and bool((ps[3 * D :] == 1).all())
+    w2, s2 = liq.pad_tiles(pw, ps)  # already whole tiles: unchanged
+    assert w2 is pw and s2 is ps
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS", 96, raising=False)
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS", 0, raising=False)
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS", 0, raising=False)
+    rows = lambda t: torch.zeros(t, 8, dtype=torch.bfloat16)  # noqa: E731
+    assert liq.applies(rows(8)) and liq.applies(rows(96))
+    assert not liq.applies(rows(128))  # the bf16 widen form
+    assert not liq.applies(rows(8).float())
+    assert not liq.applies((rows(8), torch.ones(8, 1)))  # e4m3 rows (SP)
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS", 16, raising=False)
+    assert not liq.applies(rows(8)) and liq.applies(rows(32))
+    from types import SimpleNamespace
+
+    t = liq.touch(SimpleNamespace(weight=pw, weight_scale=ps))
+    assert t.dtype == torch.int32 and t.shape == (1,) and int(t) == 0

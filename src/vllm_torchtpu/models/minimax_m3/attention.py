@@ -648,18 +648,23 @@ class MiniMaxM3SparseAttention(nn.Module):
         norm_rope_op = self.norm_rope_op
         rot_op = getattr(self, "norm_rope_rot_op", None)
         # TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: the other lanes' index_q
-        # columns from qkv_proj's companion, on every served step (every trace
-        # reads the same parameters).
+        # columns from qkv_proj's companion on the buckets whose qkv form keeps
+        # a column's bits whatever the GEMM's width (`local_index_q.applies`);
+        # other steps read its parameters here too (`touch`, every trace takes
+        # the same inputs in the same order) and keep the group exchange.
         xq_ops = getattr(self, "norm_rope_xq_ops", None)
         ext = None if xq_ops is None else local_index_q.ext_linear(self.qkv_proj)
-        xq_in = None
+        xq_in = lane_touch = None
         if ext is not None:
             if hidden_states is None:
                 raise RuntimeError(
                     "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q needs the qkv input rows"
                 )
-            xq_in = self._iq_ext(ext, hidden_states)
-            norm_rope_op, rot_op = xq_ops
+            if local_index_q.applies(hidden_states):
+                xq_in = self._iq_ext(ext, hidden_states)[:, : ext.heads * self.head_dim]
+                norm_rope_op, rot_op = xq_ops
+            else:
+                lane_touch = local_index_q.touch(ext)
         if rot_op is not None and self.takes_rotated_q(qkv.shape[0]):
             norm_rope_op = rot_op
         q, k, v, index_q, index_k, *xq = norm_rope_heads(
@@ -697,7 +702,11 @@ class MiniMaxM3SparseAttention(nn.Module):
                 if self.dcp_size > 1:
                     extra["hadamard"] = self.hadamard
                     if self.dcp_lane is not None:
-                        extra["dcp_lane"] = self.dcp_lane
+                        extra["dcp_lane"] = (
+                            self.dcp_lane
+                            if lane_touch is None
+                            else self.dcp_lane + lane_touch
+                        )
             if (
                 index_reuse is not None
                 and self.index_reuse_full is not None

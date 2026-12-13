@@ -14,8 +14,12 @@ per-channel scales, gathered once after loading (`prepare`). The served path
 contracts the decoder's input rows with it by the same quant method and form
 as qkv_proj (same rows, same split-e4m3 terms on every TP rank), so each column
 has its owner's bits: a column's result does not depend on the GEMM's other
-columns (checked on TPU for the c32 decode forms at N = 384 / 1536 / 1920,
-levers/megakernel/c32a/dcpx). qkv_proj's own weight is unchanged, so the MKB
+columns as long as it sits in a whole 256-lane tile, in the split-e4m3 forms
+(TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS buckets; TPU check at N = 512 / 1536 / 1920,
+levers/megakernel/c32a/dcpx: a column of a half tile, or any column of the bf16
+"widen" form above those rows, may round differently). So the companion is
+padded to whole tiles, and only steps in the split rows take it (`applies`);
+larger steps keep the group exchange. qkv_proj's own weight is unchanged, so the MKB
 paths (which read it and its output's width) are untouched. The qk norm + rope
 kernel norms and rotates the extra heads with the index_q row
 (`qk_norm_rope(extra=...)`), the same per-head steps as the owner's index head.
@@ -36,6 +40,8 @@ logger = init_logger(__name__)
 
 MARK_ATTR = "_minimax_m3_local_index_q"
 EXT = "iq_ext"
+# The companion's width is padded to whole MXU lane tiles (see the module doc).
+TILE = 256
 
 
 def refusals() -> list[str]:
@@ -118,10 +124,14 @@ class ExtLinear(nn.Module):
     qkv_proj's quant method with qkv_proj's prefix and kernel plans (so every
     bucket takes qkv_proj's form)."""
 
-    def __init__(self, qkv_proj: nn.Module, w: torch.Tensor, s: torch.Tensor):
+    def __init__(
+        self, qkv_proj: nn.Module, w: torch.Tensor, s: torch.Tensor, heads: int
+    ):
         super().__init__()
         self.weight = nn.Parameter(w, requires_grad=False)
         self.weight_scale = nn.Parameter(s, requires_grad=False)
+        # Real heads; the columns past them are zero padding.
+        self.heads = heads
         self.prefix = getattr(qkv_proj, "prefix", "")
         for k, v in qkv_proj.__dict__.items():
             # The flipped-layout marker and quant's kernel plans (_PLAN_ATTR,
@@ -146,8 +156,8 @@ def prepare(layer: nn.Module) -> None:
     gw = _all_gather_cpu(mine.view(torch.int32)).view(torch.float8_e4m3fn)
     gs = _all_gather_cpu(s[off : off + d].float())
     rank = get_tp_group().rank_in_group
-    ew, es = ext_columns(gw, gs, rank, lanes, dcp)
-    ext = ExtLinear(layer, ew.to(w.device), es.to(s.device, s.dtype))
+    ew, es = pad_tiles(*ext_columns(gw, gs, rank, lanes, dcp))
+    ext = ExtLinear(layer, ew.to(w.device), es.to(s.device, s.dtype), lanes - 1)
     layer.add_module(EXT, ext)
     logger.info_once(
         "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q=1: qkv_proj %s + iq_ext %s "
@@ -156,6 +166,48 @@ def prepare(layer: nn.Module) -> None:
         tuple(ew.shape),
         lanes - 1,
     )
+
+
+def pad_tiles(w: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """w [K, n] / s [n] padded to whole `TILE`-lane tiles: zero columns, scale 1."""
+    n = w.shape[1]
+    pad = -n % TILE
+    if not pad:
+        return w, s
+    zw = torch.zeros(w.shape[0], pad, dtype=torch.float32).to(w.dtype)
+    return torch.cat([w, zw], dim=1), torch.cat([s, s.new_ones(pad)])
+
+
+def applies(hidden_states) -> bool:
+    """Whether this step's rows take the companion: plain bf16 rows in the
+    split-e4m3 buckets of qkv_proj (outside the W8A8 rows). Static per trace:
+    the same split as quant.apply's own form choice."""
+    if (
+        not isinstance(hidden_states, torch.Tensor)
+        or hidden_states.dtype != torch.bfloat16
+    ):
+        return False
+    rows = hidden_states.shape[0]
+    w8a8 = (
+        max(1, envs.TPU_MINIMAX_M3_FP8_W8A8_MIN_ROWS)
+        <= rows
+        <= envs.TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS
+    )
+    split = (
+        max(1, envs.TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS)
+        <= rows
+        <= envs.TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS
+    )
+    return split and not w8a8
+
+
+def touch(ext: nn.Module) -> torch.Tensor:
+    """An int32 zero [1] that reads the companion's weight and scale (in
+    quant.apply's order), for steps that do not take it: every trace keeps the
+    same inputs in the same order (shape_variants' bucket hand-over)."""
+    w = ext.weight[:1, :1].reshape(1).view(torch.uint8).to(torch.int32)
+    s = ext.weight_scale[:1].to(torch.int32)
+    return (w + s) * 0
 
 
 def ext_linear(qkv_proj: nn.Module) -> nn.Module | None:
