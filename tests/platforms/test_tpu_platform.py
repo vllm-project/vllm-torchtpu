@@ -839,6 +839,15 @@ class TestTpuPlatform:
             # The same holds on HEAD_ALONG_SUBLANE pages: 3072 + 2048 there,
             # against 2304 + 1024 on SEQ_ALONG_LANE pages.
             ({"head_sizes": (384, 512), "layer_kv_heads": (3, 1)}, "tpu7x-8", True),
+            # Equal sizes from different shapes are summed twice: 1 head at
+            # hd256 and 2 at hd128 give two 512-byte SEQ_ALONG_LANE pages
+            # beside a 2304-byte one, 3328 bytes per token in all, against
+            # 3072 on HEAD_ALONG_SUBLANE pages, where both small pages divide.
+            (
+                {"head_sizes": (384, 256, 128), "layer_kv_heads": (3, 1, 2)},
+                "tpu7x-8",
+                False,
+            ),
             # Gemma-like: the padded 1-head hd512 layer holds the largest page
             # (2048 bytes per token, 1024 on SEQ_ALONG_LANE pages), though the
             # whole-model head count (2) does not pad.
