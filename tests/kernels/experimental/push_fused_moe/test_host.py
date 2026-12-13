@@ -536,7 +536,9 @@ def test_plan_from_kernel_tables_matches_the_sharded_plan(skew):
 
 
 @pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
-@pytest.mark.parametrize("t_local,topk", [(16, 6), (16, 8), (8, 6)])
+@pytest.mark.parametrize(
+    "t_local,topk", [(16, 6), (16, 8), (8, 6), (32, 6), (32, 8), (64, 6)]
+)
 def test_pair_tables_kernel_matches_the_xla_plan(t_local, topk, skew):
     """plan_kernel.build_pair_tables (interpret mode), fed the exchanged
     payload and the table kernel's plan tables, gives routing_pairs_from_tables'
@@ -763,9 +765,10 @@ def test_copy_choice_moves_whole_experts(replicas, busy):
         assert moved.any(), "the skewed one-requester step should move a copy"
 
 
+@pytest.mark.parametrize("t_local", [16, 32, 64])
 @pytest.mark.parametrize("replicas", [2, 4])
 @pytest.mark.parametrize("busy", [1, 3, 8])
-def test_pair_tables_follow_the_copy_choice(replicas, busy):
+def test_pair_tables_follow_the_copy_choice(replicas, busy, t_local):
     """build_pair_tables fed the primary-slot payload, the moved flags and the
     per-primary plan bases gives exactly what it gives fed a payload already
     on the chosen slots with the table kernel's plan tables of the moved
@@ -779,7 +782,7 @@ def test_pair_tables_follow_the_copy_choice(replicas, busy):
         build_push_tables,
     )
 
-    ep, primaries, t_local, topk = 8, 48, 16, 6
+    ep, primaries, topk = 8, 48, 6
     g = primaries + replicas
     idx, e_total = _replica_routing(
         ep, primaries, replicas, t_local, topk, busy, seed=11 * busy + replicas

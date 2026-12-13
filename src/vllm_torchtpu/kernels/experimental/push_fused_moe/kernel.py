@@ -233,8 +233,8 @@ def _build_push_moe_kernel(
     barrier, into a dispatch slab and onto receive semaphores the caller
     allocated before the routing exchange's barrier (plan_kernel's
     `dispatch_slab`), so every peer they reach already holds them. It
-    returns (arrivals, arrival scales, packed combine tables [8, 128]: rows
-    0-2 the arrival row, mirror sublane and lane of each routed pair).
+    returns (arrivals, arrival scales, packed combine table: the arrival row,
+    mirror sublane and lane of each routed pair, see combine_table_words).
 
     `single_barrier=True` opens with the first phase of the all-pairs entry
     barrier only. The second phase guards the barrier semaphore against a
@@ -521,6 +521,9 @@ def _build_push_moe_kernel(
         pt_replicas = int(pair_tables.get("replicas", 0))
         pt_scale_rows = int(pair_tables["scale_rows"])
         pt_rb_rows = -(-int(pair_tables["e_total"]) // 128)
+        pt_t, pt_k = int(pair_tables["t_local"]), int(pair_tables["topk"])
+        pt_pay_rows = plan_kernel.pair_payload_rows(pt_t, pt_k) + 1
+        ctab_words = combine_table_words(pt_t, pt_k)
     # The dispatch slab is an operand where someone else allocated it: the
     # SparseCore pre-push, or (pair_tables) the routing exchange's start.
     slab_operand = sc_prepush > 0 or fused_tables
@@ -792,8 +795,8 @@ def _build_push_moe_kernel(
         prologue()
 
         def pt_copies():
-            # Only the payload's first two rows (pairs, row-scale bits).
-            srcs = [pt_hbm[0].at[:, pl.ds(0, 2), :]] + pt_hbm[1:]
+            # Only the payload's pair rows and its row-scale bits.
+            srcs = [pt_hbm[0].at[:, pl.ds(0, pt_pay_rows), :]] + pt_hbm[1:]
             return [
                 pltpu.make_async_copy(src, dst, pt_sem) for src, dst in zip(srcs, pt_vm)
             ]
@@ -1792,14 +1795,14 @@ def _build_push_moe_kernel(
             # Clamped as layer._combine_arrivals_fs clamps them: a DMA does
             # not clamp an out-of-range index the way a gather does.
             scl = jnp.minimum(mir, rscl_hbm.shape[0] * rscl_hbm.shape[1] - 1)
-            row8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
-            ctab_vm[...] = jnp.where(
-                row8 == 0,
+            fields = (
                 jnp.minimum(pos, recv_hbm.shape[0] - 1),
-                jnp.where(
-                    row8 == 1, scl // tile_m, jnp.where(row8 == 2, scl % tile_m, 0)
-                ),
+                scl // tile_m,
+                scl % tile_m,
             )
+            for f, field in enumerate(fields):
+                for c in range(field.shape[0]):
+                    ctab_vm[pl.ds((f * field.shape[0] + c) * 128, 128)] = field[c, :]
             # Straight to HBM, where the combine's scalar prefetch reads it
             # (a VMEM output is staged by XLA in a synchronous copy instead).
             ctab_copy = pltpu.make_async_copy(ctab_vm, ctab_o, pt_sem)
@@ -1879,12 +1882,14 @@ def _build_push_moe_kernel(
     pt_shapes = []
     if fused_tables:
         # payload rows, arrival bases, mirror bases, run bases, moved flags
-        pt_shapes = [(ep, 2, 128), (pt_rb_rows, 128), (pt_rb_rows, 128), (ep, 128)]
+        pt_shapes = [
+            (ep, pt_pay_rows, 128), (pt_rb_rows, 128), (pt_rb_rows, 128), (ep, 128)
+        ]  # fmt: skip
         pt_shapes += [(1, 128)] * bool(pt_replicas)
         scratch += [pltpu.VMEM(shape, jnp.int32) for shape in pt_shapes]
         scratch += [
             pltpu.VMEM((pt_scale_rows, HIDDEN_LANE_BLOCK), jnp.float32),  # slab_vm
-            pltpu.VMEM((8, 128), jnp.int32),  # ctab_vm
+            pltpu.VMEM((ctab_words,), jnp.int32),  # ctab_vm
             pltpu.SemaphoreType.DMA,  # pt_sem
         ]
     # The sorted rows, the two weight slabs and the dispatch slab are always
@@ -1933,7 +1938,7 @@ def _build_push_moe_kernel(
         ]
         out_specs = [hbm] * len(out_shape)
         if fused_tables:
-            out_shape += [jax.ShapeDtypeStruct((8, 128), jnp.int32)]
+            out_shape += [jax.ShapeDtypeStruct((ctab_words,), jnp.int32)]
             out_specs += [hbm]
         # Each suffix appears only when its feature is on, so a kernel that
         # fuses silu on eight-bit float weights with no biases keeps the name
@@ -2462,14 +2467,21 @@ def decode_combine_applies(t_local):
     )
 
 
-class _TableRow:
-    """Row `r` of a 2-D SMEM table, indexed like a 1-D one."""
+class _TableSlice:
+    """Words [off, ...) of a 1-D SMEM table, indexed from 0."""
 
-    def __init__(self, ref, r):
-        self.ref, self.r = ref, r
+    def __init__(self, ref, off):
+        self.ref, self.off = ref, off
 
     def __getitem__(self, j):
-        return self.ref[self.r, j]
+        return self.ref[self.off + j]
+
+
+def combine_table_words(t_local, topk):
+    """Words of the decode combine's packed table: the arrival row, then the
+    mirror sublane, then the lane of each routed pair, each field
+    pair_payload_rows * 128 words long."""
+    return 3 * plan_kernel.pair_payload_rows(t_local, topk) * 128
 
 
 def _build_combine_decode_kernel(
@@ -2501,10 +2513,11 @@ def _build_combine_decode_kernel(
     returns `fold_scaled_add(combine, addend, out_scale)` as the fs combine
     does, the unrouted tokens' combine being zero.
 
-    `packed`: pos, sub and lane arrive as rows 0-2 of one [8, 128] table
-    (the fused push kernel's), one scalar prefetch for the three.
+    `packed`: pos, sub and lane arrive as one table (the fused push kernel's,
+    combine_table_words), one scalar prefetch for the three.
     """
     n = t_local * topk
+    field_words = combine_table_words(t_local, topk) // 3
     gt = COMBINE_GROUP
     hidden = lane_blocks * HIDDEN_LANE_BLOCK
     fold = out_scale is not None
@@ -2512,7 +2525,9 @@ def _build_combine_decode_kernel(
     def kernel(*refs):
         if packed:
             tab_sm, tw_sm, keep_sm, scales_hbm, arr_hbm, *refs = refs
-            pos_sm, sub_sm, lane_sm = (_TableRow(tab_sm, r) for r in range(3))
+            pos_sm, sub_sm, lane_sm = (
+                _TableSlice(tab_sm, f * field_words) for f in range(3)
+            )
         else:
             pos_sm, sub_sm, lane_sm, tw_sm, keep_sm, scales_hbm, arr_hbm, *refs = refs
         if fold:
@@ -2646,7 +2661,7 @@ def _build_combine_decode_kernel(
     def fn(
         arrivals, arrival_scales, scl, topk_weights, pos, keep, addend=None, tables=None
     ):
-        """`tables`: a packed build's [8, 128] table in place of `pos` and `scl`."""
+        """`tables`: a packed build's table in place of `pos` and `scl`."""
         if fold != (addend is not None):
             raise ValueError("the addend goes with out_scale, and only with it")
         if packed != (tables is not None):

@@ -514,15 +514,22 @@ def test_replica_slots_choose_copies_and_serve_the_same_tokens(replicas, split, 
     assert not np.array_equal(control.view(np.uint16), want.view(np.uint16))
 
 
+@pytest.mark.parametrize(
+    "rows,routed,topk",
+    [(16, 6, TOPK), (32, 30, TOPK), (32, 30, 6), (64, 60, TOPK), (64, 60, 6)],
+)
 @pytest.mark.parametrize("busy", [3, EP], ids=["three_busy", "all_busy"])
 @pytest.mark.parametrize("replicas", [0, 2])
-def test_fused_pair_tables_are_bit_exact(replicas, busy):
+def test_fused_pair_tables_are_bit_exact(replicas, busy, rows, routed, topk):
     """With fused_pair_tables the expert kernel builds the per-pair tables and
     the scale slab itself and pushes every visit position (no SparseCore
-    pre-push), its first window before its head barrier: at a decode size
-    (16 tokens a shard, split exchange, in-op shared expert, with and
-    without replica slots) the output equals the layer that builds them in
-    the pair kernel, bit for bit."""
+    pre-push), its first window before its head barrier: at the decode sizes
+    (16, 32 and 64 tokens a shard, `routed` of them routing; split exchange,
+    in-op shared expert, with and without replica slots) the output equals
+    the layer that builds them in XLA, bit for bit, and so does the pair
+    kernel's. Up to 256 pairs the expert kernel builds them (32 rows at
+    top-6: two pair rows, the last partly filled); 64 rows at top-6 (384
+    pairs) take the pair kernel either way."""
     from vllm_torchtpu.kernels.quantized_matmul.shared_expert import _FP8_MAX
 
     mesh = _mesh()
@@ -535,7 +542,7 @@ def test_fused_pair_tables_are_bit_exact(replicas, busy):
         weights = tuple(
             jax.device_put(jnp.take(w, src, axis=0), shard) for w in weights
         )
-    hidden, n, rows = FP4_SHAPE["hidden"], 256, 16
+    hidden, n = FP4_SHAPE["hidden"], 256
     tokens = EP * rows
     rng = np.random.default_rng(63)
 
@@ -552,35 +559,39 @@ def test_fused_pair_tables_are_bit_exact(replicas, busy):
     x, _ = _inputs(
         mesh, 65, hidden=hidden, e_logical=FP4_SHAPE["e_total"], tokens=tokens
     )
-    # `busy` ranks route 6 rows each (the rest of every bucket routes
+    # `busy` ranks route `routed` rows each (the rest of every bucket routes
     # nowhere), half of them onto rank 0's experts so its hot slots move.
     g = np.full((tokens, FP4_SHAPE["e_total"]), -np.inf, np.float32)
     for r in range(EP - busy, EP):
-        for i in range(6):
+        for i in range(routed):
             row = r * rows + i
             g[row] = rng.normal(0, 1, FP4_SHAPE["e_total"])
             if i % 2:
                 g[row, :primaries] += 8.0
     gating = jax.device_put(g, shard)
     common = dict(
-        topk=TOPK, renormalize=True, mesh=mesh, capacity=CAPACITY,
+        topk=topk, renormalize=True, mesh=mesh, capacity=CAPACITY,
         weight_format=WeightFormat.FP4, rhs_qb=512, sharded_plan=True,
         scoring_fn="sqrtsoftplus", routed_scaling_factor=2.5,
         act_fn="silu_and_mul_with_clamp", sc_prepush=2, tc_exchange=True,
         exchange_row_gather=True, table_kernel=True, exchange_tables=True,
-        kernel_plan_tables=True, pair_kernel=True, onehot_scale_slab=True,
+        kernel_plan_tables=True, onehot_scale_slab=True,
         split_exchange=True, shared_expert=shared, shared_limit=10.0,
         shared_output_scale=1.5, replica_slots=replicas,
     )  # fmt: skip
 
-    def layer(x, gating, fused):
-        return fused_ep_moe_push(x, *weights, gating, fused_pair_tables=fused, **common)
+    def layer(x, gating, fused, pair):
+        return fused_ep_moe_push(
+            x, *weights, gating, fused_pair_tables=fused, **common, pair_kernel=pair
+        )
 
-    run = jax.jit(layer, static_argnums=2, compiler_options=_AS_SERVED)
-    want = np.asarray(run(x, gating, False))
-    got = np.asarray(run(x, gating, True))
-    assert np.isfinite(got.astype(np.float32)).all()
-    np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+    run = jax.jit(layer, static_argnums=(2, 3), compiler_options=_AS_SERVED)
+    # The reference builds the per-pair tables in XLA (no pair kernel).
+    want = np.asarray(run(x, gating, False, False))
+    for fused in (False, True):
+        got = np.asarray(run(x, gating, fused, True))
+        assert np.isfinite(got.astype(np.float32)).all()
+        np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
 
 
 @pytest.mark.parametrize("width", [384, 1029])

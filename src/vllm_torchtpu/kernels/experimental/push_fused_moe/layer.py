@@ -71,6 +71,7 @@ from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
     chosen_slots,
     large_step_copy_slots,
     local_route_applies,
+    pair_payload_rows,
     pair_tables_apply,
     wide_pair_tables_apply,
 )
@@ -151,6 +152,12 @@ LIGHT_PREPUSH_MIN_SLOTS = 16
 # pays while an expert's visit (its weight stream) is the cost, not its rows:
 # the decode buckets and the CED decoder's 128/144/256-row prompt-tail steps.
 COPY_CHOICE_TOKENS = 256
+# Most routed pairs a shard whose pair tables the expert kernel builds
+# itself (`fused_pair_tables`); a larger step runs the pair kernel. The
+# in-kernel build grows with the square of the pair rows, and at three rows
+# (the 64-token bucket) it costs the kernel more than the pair kernel's
+# separate call does.
+FUSED_PAIR_TABLES_MAX_PAIRS = 2 * 128
 
 
 def _exchange_layout(t_local, topk, e_total, quantized):
@@ -199,7 +206,7 @@ def _combine_arrivals_fs(
     decode combine skips the rest and returns zero rows for them; the other
     paths still read them, and their rows are left for the caller to zero.
     With `fold`, the decode combine takes fold's keep as `routes`.
-    `tables`: the decode combine's packed [8, 128] table (the fused push
+    `tables`: the decode combine's packed table (the fused push
     kernel's: arrival rows, sublanes, lanes), in place of `pos` and
     `mirror_pos`."""
     t_local, topk = topk_weights.shape
@@ -795,16 +802,23 @@ def fused_ep_moe_push(
     # TensorCore pushing every visit position. Nothing then runs between the
     # exchange tables and the expert kernel but the shared expert.
     scale_rows = act_scale_slab_rows(ragged_stride)
+    # Whether build_pair_tables' arithmetic (in the pair kernel or the expert
+    # kernel) serves this step, from the exchanged payload's pair rows: the
+    # split exchange then hands on exactly those rows.
+    pair_kernel_tables = bool(
+        kernel_plan_tables
+        and pair_kernel
+        and form.quantized_activations
+        and pair_tables_apply(t_local, topk, layout[0], scale_rows)
+    )
     fused_pairs = bool(
         fused_pair_tables
+        and pair_kernel_tables
         and split_exchange
-        and kernel_plan_tables
-        and pair_kernel
         and exchange_row_gather
         and exchange_tables
-        and form.quantized_activations
         and not wide_pairs
-        and pair_tables_apply(t_local, topk, layout[0], scale_rows)
+        and t_local * topk <= FUSED_PAIR_TABLES_MAX_PAIRS
         and decode_combine
         and decode_combine_applies(t_local)
     )
@@ -1222,13 +1236,7 @@ def fused_ep_moe_push(
                 + (dispatch[1],)
             )
             slab_row = None
-        elif (
-            kernel_plan_tables
-            and pair_kernel
-            and exchange_slab is not None
-            and form.quantized_activations
-            and pair_tables_apply(t_local, topk, layout[0], scale_rows)
-        ):
+        elif pair_kernel_tables and exchange_slab is not None:
             # The per-pair lookups and the scale slab, from the payload.
             assert shard_tables is not None
             pos_k, mirror_k, pair_slab = build_pair_tables(
@@ -1549,6 +1557,10 @@ def fused_ep_moe_push(
             if split_shared:
                 start, done = build_exchange_rows_tables_split(
                     **table_kw,
+                    # The payload rows the pair tables read, where they apply.
+                    payload_pair_rows=(
+                        pair_payload_rows(t_local, topk) if pair_kernel_tables else 1
+                    ),
                     dispatch_slab=(
                         (
                             (
