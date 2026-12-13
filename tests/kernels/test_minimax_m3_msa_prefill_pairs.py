@@ -180,6 +180,17 @@ def test_narrow_steps_keep_the_tiles(prefill_config):
     np.testing.assert_array_equal(lse, tile_lse)
 
 
+def test_pairs_take_a_step_that_selects_nothing(prefill_config):
+    # Under a threshold below 1 there is no dispatch: the kernel runs.
+    x = _inputs(1, 128, seed=6)
+    x["sel"] = jnp.full_like(x["sel"], -1)
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "0.5")
+    jax.clear_caches()
+    out, lse = _attend(x)
+    np.testing.assert_array_equal(out, 0.0)
+    np.testing.assert_array_equal(lse, -np.inf)
+
+
 @pytest.mark.parametrize("threshold", ["0.5", "1", "1000"])
 def test_head_parallel_pairs_or_tiles(prefill_config, threshold):
     """The head-parallel calls' dispatch: page-major past the threshold, the
