@@ -101,6 +101,8 @@ if TYPE_CHECKING:
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_UNPADDED_TP_SHARD: bool = False
+    TPU_TP_PALLAS_ALL_REDUCE: str = ""
+    TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS: int = 32
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_TOPK_WEIGHTS_FLOAT32: bool = False
@@ -833,6 +835,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # intermediate of 2048 at MoE TP32). Off pads every shard to a multiple of
     # 128, as at every other width.
     "TPU_MOE_UNPADDED_TP_SHARD": env_bool("TPU_MOE_UNPADDED_TP_SHARD"),
+    # Run the TP group's all-reduce of bf16 activations (the reduction after
+    # a row-parallel linear, the MoE output, the vocab-parallel embedding) as
+    # one Pallas kernel per call instead of XLA's collectives
+    # (distributed/tp_all_reduce.py). "direct" exchanges with every peer in
+    # one level; "grouped" first within each row of the chip grid, then
+    # across rows, which keeps most bytes off the links between rows;
+    # "nested" first between the cores of a chip, then the chips of a row,
+    # then across rows; "auto" runs direct up to
+    # TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS rows, grouped above. Needs the TP
+    # group to be the whole world. Empty: off.
+    "TPU_TP_PALLAS_ALL_REDUCE": env_with_choices(
+        "TPU_TP_PALLAS_ALL_REDUCE", "", ["", "direct", "grouped", "nested", "auto"]
+    ),
+    "TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS": env_int(
+        "TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS", 32
+    ),
     # Hierarchical MoE parallelism: expert-parallel between chips,
     # tensor-parallel between the two chiplets of a chip. Off by
     # default; it helps only at low concurrency, where the MoE is

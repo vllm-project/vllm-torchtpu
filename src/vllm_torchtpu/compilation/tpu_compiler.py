@@ -292,6 +292,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/pcp.py",
     # Same reason: dcp.py owns the DCP kernels' mesh shape and device order.
     "vllm_torchtpu/distributed/dcp.py",
+    # The TP all-reduce op's body and the levels it picks per row count.
+    "vllm_torchtpu/distributed/tp_all_reduce.py",
     "vllm_torchtpu/distributed/pallas_shapes.py",
     # `prefill_checkpoint_enabled` decides whether the GDN op traces with
     # prefill checkpoint operands or with constant None inputs.
