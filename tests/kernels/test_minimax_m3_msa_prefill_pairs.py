@@ -334,6 +334,38 @@ def test_pairs_few_query_heads(prefill_config, heads):
     np.testing.assert_array_equal(np.asarray(lse), np.asarray(full_lse)[:heads])
 
 
+def test_pairs_kv_heads_in_one_call(prefill_config):
+    """Every KV head in one call (``selected [T, G, K]``): each head's rows
+    are its own call's, bit for bit."""
+    x = _inputs(2, 200, seed=7)
+    pos = x["pos"]
+    args = (
+        jnp.asarray(pos // S, jnp.int32),
+        jnp.asarray(pos % S + 1, jnp.int32),
+        x["block_tables"][0],
+    )
+    attend = functools.partial(
+        msa_prefill_pairs.msa_sparse_attention_lse_pairs,
+        sm_scale=D**-0.5,
+        scale_cache=x["sc"],
+        interpret=True,
+    )
+    out, lse = attend(x["q"], x["kv"], x["sel"], *args)
+    for h in range(2):
+        rows = slice(h * HG, (h + 1) * HG)
+        out_h, lse_h = attend(
+            x["q"][:, rows],
+            x["kv"],
+            x["sel"][:, h],
+            *args,
+            head=h,
+            k_scale_row=2 * h,
+            v_scale_row=2 * h + 1,
+        )
+        np.testing.assert_array_equal(np.asarray(out)[rows], np.asarray(out_h))
+        np.testing.assert_array_equal(np.asarray(lse)[rows], np.asarray(lse_h))
+
+
 def _plan_reference(keys, local_page, key_bound, heads):
     """`msa_prefill_pairs._plan`'s lists and meta of one chunk, in numpy."""
     c, k = keys.shape

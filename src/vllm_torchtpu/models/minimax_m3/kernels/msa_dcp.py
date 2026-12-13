@@ -3917,8 +3917,20 @@ def _attend_pairs(
     q, kv_cache, keys, scale_cache, args, *, num_heads, sm_scale, q_head_major,
     interpret,
 ):
-    """`_attend_selected` page-major (`msa_prefill_pairs`), KV head by KV head."""
+    """`_attend_selected` page-major (`msa_prefill_pairs`): every KV head in
+    one call when the kernel takes them together (token-major queries, 16
+    query heads a KV head), else KV head by KV head."""
     q_per_head = q.shape[0 if q_head_major else 1] // num_heads
+    if num_heads > 1 and not q_head_major and q_per_head % 16 == 0:
+        return msa_prefill_pairs.msa_sparse_attention_lse_pairs(
+            q,
+            kv_cache,
+            keys,
+            *args,
+            sm_scale=sm_scale,
+            scale_cache=scale_cache,
+            interpret=interpret,
+        )
     outs = []
     for h in range(num_heads):  # KV head h owns query heads [h * Hg, (h + 1) * Hg)
         heads = slice(h * q_per_head, (h + 1) * q_per_head)

@@ -935,6 +935,8 @@ def _kernel(
     v_row: int,
     q_head_major: bool,
     direct: bool,
+    kv_heads: int,
+    num_chunks: int,
     interpret: bool,
 ):
     """A pair word (`_plan`) is its token t times the rows a token's queries
@@ -975,7 +977,14 @@ def _kernel(
         out_sems,
         window_sems,
     ) = rest
+    # Grid step chunk_id runs list chunk_id: KV head g's token chunk c (lists
+    # head after head; `kv_heads` 1: the chunk itself).
     chunk_id = pl.program_id(0)
+
+    def split(p):
+        return (p // num_chunks, p % num_chunks) if kv_heads > 1 else (0, p)
+
+    kv_head, token_chunk = split(chunk_id)
     num_heads, chunk = lse_ref.shape
     head_dim = out_vmem.shape[2]
     q_dtype = out_vmem.dtype
@@ -995,7 +1004,6 @@ def _kernel(
     # With `direct`, finish tile i's outputs [H, 128, D] take its tokens' query
     # rows (1024-row piece i: out_tiles[i * H + h] is head h), so the next
     # chunk's query piece i can be copied in once tile i's outputs are out.
-    piece_rows = 128 * half_heads
     if direct:
         out_tiles = q_vmem.bitcast(q_hbm.dtype).reshape(-1, 128, q_vmem.shape[1])
 
@@ -1005,7 +1013,7 @@ def _kernel(
             tile = t0 // 128
             return pltpu.make_async_copy(
                 out_tiles.at[pl.ds(tile * num_heads, num_heads)],
-                out_hbm.at[:, pl.ds(chunk_id * chunk + t0, 128)],
+                out_hbm.at[out_heads, pl.ds(token_chunk * chunk + t0, 128)],
                 out_sems.at[tile],
             )
         return pltpu.make_async_copy(
@@ -1014,15 +1022,25 @@ def _kernel(
             copy_sems.at[2],
         )
 
+    out_heads = pl.ds(kv_head * num_heads, num_heads) if kv_heads > 1 else slice(None)
+
+    def q_copy(p, t0, n):
+        """List p's queries of tokens [t0, t0 + n) of its chunk (direct)."""
+        g, c = split(p)
+        q_rows = q_hbm.bitcast(jnp.float32)
+        dst = q_vmem.at[pl.ds(t0 * half_heads, n * half_heads)]
+        if kv_heads == 1:
+            src = q_rows.at[pl.ds((c * chunk + t0) * half_heads, n * half_heads)]
+        else:  # KV head g's query heads of each token: a strided copy
+            src = q_rows.reshape(-1, kv_heads, half_heads, head_dim).at[
+                pl.ds(c * chunk + t0, n), g
+            ]
+            dst = dst.reshape(n, half_heads, head_dim)
+        return pltpu.make_async_copy(src, dst, copy_sems.at[0])
+
     def q_piece(c, i):
-        """Query piece i (tokens [128 i, 128 i + 128)) of chunk c."""
-        return pltpu.make_async_copy(
-            q_hbm.bitcast(jnp.float32).at[
-                pl.ds((c * chunk + 128 * i) * half_heads, piece_rows)
-            ],
-            q_vmem.at[pl.ds(i * piece_rows, piece_rows)],
-            copy_sems.at[0],
-        )
+        """Query piece i (tokens [128 i, 128 i + 128)) of list c."""
+        return q_copy(c, 128 * i, 128)
 
     def wait_outputs():
         """The previous (or this) chunk's output copies."""
@@ -1035,14 +1053,7 @@ def _kernel(
 
     tokens_at = pl.ds(chunk_id * chunk, chunk)
     if direct:  # later chunks' pieces start in the previous chunk's `finish`
-        rows = chunk * half_heads
-        q_copies = [
-            pltpu.make_async_copy(
-                q_hbm.bitcast(jnp.float32).at[pl.ds(chunk_id * rows, rows)],
-                q_vmem.at[pl.ds(0, rows)],
-                copy_sems.at[0],
-            )
-        ]
+        q_copies = [q_copy(chunk_id, 0, chunk)]
     elif q_head_major:  # head by head; `transpose_queries` makes them token-major
         q_copies = [
             pltpu.make_async_copy(q_hbm.at[:, tokens_at], q_heads, copy_sems.at[0])
@@ -1089,7 +1100,7 @@ def _kernel(
         """Chunk c's visible slots by row; the dummy token's word past them
         stays 0."""
         return pltpu.make_async_copy(
-            limit_hbm.at[pl.ds(c * limit_words, limit_words)],
+            limit_hbm.at[pl.ds(split(c)[1] * limit_words, limit_words)],
             limit_smem.at[pl.ds(0, limit_words)],
             copy_sems.at[3],
         )
@@ -1147,7 +1158,12 @@ def _kernel(
         sem = slot if sem is None else sem
         return (
             pltpu.make_async_copy(
-                kv_hbm.at[pl.ds(phys, pages), :, :, pl.ds(head * row_width, row_width)],
+                kv_hbm.at[
+                    pl.ds(phys, pages),
+                    :,
+                    :,
+                    pl.ds((head + kv_head) * row_width, row_width),
+                ],
                 kv_ring.at[pl.ds(slot, pages), 0],
                 ring_sems.at[0, sem],
             ),
@@ -1249,8 +1265,8 @@ def _kernel(
         return pltpu.bitcast(words, jnp.int4).astype(jnp.bfloat16)
 
     def scales(slot):
-        sk = scale_ring[slot, 0, k_row : k_row + 1, :]
-        sv = scale_ring[slot, 0, v_row : v_row + 1, :]
+        sk = scale_ring[slot, 0, pl.ds(k_row + 2 * kv_head, 1), :]
+        sv = scale_ring[slot, 0, pl.ds(v_row + 2 * kv_head, 1), :]
         return jnp.where(jnp.isfinite(sk), sk, 0.0), jnp.where(
             jnp.isfinite(sv), sv, 0.0
         )
@@ -1513,6 +1529,16 @@ def _layout(q_shape, topk: int, num_keys: int, q_head_major: bool):
     return num_heads, num_tokens, direct, word_heads, num_chunks, chunk
 
 
+def _kv_heads(selected) -> int:
+    """KV heads of ``selected`` (``[T, K]``: 1; ``[T, G, K]``: G)."""
+    return selected.shape[1] if selected.ndim == 3 else 1
+
+
+def _head_shape(q_shape, kv_heads: int):
+    """Token-major ``q_shape`` of one of `kv_heads` KV heads' query heads."""
+    return (q_shape[0], q_shape[1] // kv_heads) + tuple(q_shape[2:])
+
+
 @functools.partial(jax.jit, static_argnames=("q_head_major", "interpret"))
 def plan_pairs(
     q: jax.Array,
@@ -1528,17 +1554,20 @@ def plan_pairs(
     (`_plan` and `_limit_rows`), for its ``plan``: a caller that picks the
     kernel in a conditional plans before it, so only the kernel waits for
     the branch."""
-    topk = selected.shape[1]
+    kv_heads, topk = _kv_heads(selected), selected.shape[-1]
     _, num_tokens, _, word_heads, num_chunks, chunk = _layout(
-        q.shape, topk, page_table_lib.num_keys(page_table), q_head_major
-    )
+        _head_shape(q.shape, kv_heads), topk, page_table_lib.num_keys(page_table),
+        q_head_major,
+    )  # fmt: skip
     pad = num_chunks * chunk - num_tokens
-    selected = jnp.pad(selected, ((0, pad), (0, 0)), constant_values=-1)
+    # [G, T, K]: KV head g's lists are lists [g * chunks, (g + 1) * chunks).
+    selected = selected.reshape(num_tokens, kv_heads, topk).transpose(1, 0, 2)
+    selected = jnp.pad(selected, ((0, 0), (0, pad), (0, 0)), constant_values=-1)
     local_page = jnp.pad(local_page, (0, pad), constant_values=-1)
     local_limit = jnp.pad(local_limit, (0, pad))
     tokens, page_keys, blocks, meta = _plan(
-        selected.reshape(num_chunks, chunk, topk),
-        local_page.reshape(num_chunks, chunk),
+        selected.reshape(kv_heads * num_chunks, chunk, topk),
+        jnp.tile(local_page, kv_heads).reshape(kv_heads * num_chunks, chunk),
         page_table_lib.num_keys(page_table),
         word_heads,
         interpret=interpret,
@@ -1579,8 +1608,13 @@ def msa_sparse_attention_lse_pairs(
     head-major results, page-major: ``q [T, H, D]`` (``[H, T, D]`` with
     `q_head_major`) attending cache-row KV head `head`, ``selected [T, K]``
     page keys (``-1`` padded), ``local_page`` / ``local_limit [T]`` ->
-    ``(out [H, T, D], lse [H, T] f32)``. ``plan``: `plan_pairs` of the same
-    arguments (default: planned here). Needs the max-free softmax
+    ``(out [H, T, D], lse [H, T] f32)``. ``selected [T, G, K]`` attends G KV
+    heads in one call (token-major ``q [T, G * Hg, D]``, Hg a multiple of 16):
+    KV head g reads cache head ``head + g`` and scale rows ``k_scale_row + 2 g``
+    / ``v_scale_row + 2 g``, its queries heads ``[g Hg, (g + 1) Hg)``, its
+    outputs those rows of ``out [G * Hg, T, D]``, as G calls concatenated
+    would. ``plan``: `plan_pairs` of the same arguments (default: planned
+    here). Needs the max-free softmax
     (`msa_attention_lse.MAX_FREE_BF16_QUERIES`)."""
     if not msa_attention_lse.MAX_FREE_BF16_QUERIES:
         raise ValueError(
@@ -1593,8 +1627,22 @@ def msa_sparse_attention_lse_pairs(
         raise ValueError(f"page-major MSA prefill attention: {q.dtype} queries")
     scale_cache, row0 = msa_fp4.split_scales(scale_cache)
     msa_attention.check_cache(kv_cache, scale_cache)
+    kv_heads = _kv_heads(selected)
+    if kv_heads > 1 and (
+        q_head_major or q.shape[1] % (16 * kv_heads) or k_scale_row + 1 != v_scale_row
+    ):
+        raise ValueError(
+            f"{kv_heads} KV heads in one call: want token-major queries, 16 query "
+            f"heads a KV head (not {q.shape[1]} / {kv_heads}) and scale rows (K, V) "
+            "of a KV head adjacent"
+        )
+    if kv_heads > 1 and (head + kv_heads) * 2 * q.shape[-1] > kv_cache.shape[-1]:
+        raise ValueError(
+            f"KV heads [{head}, {head + kv_heads}) of a cache {kv_cache.shape[-1]} "
+            f"bytes wide ({2 * q.shape[-1]} a head)"
+        )
     num_heads, num_tokens, head_dim = (
-        q.shape if q_head_major else q.shape[1::-1] + q.shape[2:]
+        q.shape if q_head_major else _head_shape(q.shape, kv_heads)[1::-1] + q.shape[2:]
     )
     if num_heads % _HEAD_ALIGN:  # zero query heads, dropped from the outputs
         extra = -num_heads % _HEAD_ALIGN
@@ -1620,11 +1668,13 @@ def msa_sparse_attention_lse_pairs(
             plan=plan,
         )
         return out[:num_heads], lse[:num_heads]
-    topk = selected.shape[1]
+    topk = selected.shape[-1]
     tile_rows = 32 // q.dtype.itemsize
     _, _, direct, word_heads, num_chunks, chunk = _layout(
-        q.shape, topk, page_table_lib.num_keys(page_table), q_head_major
-    )
+        _head_shape(q.shape, kv_heads) if not q_head_major else q.shape, topk,
+        page_table_lib.num_keys(page_table), q_head_major,
+    )  # fmt: skip
+    lists = kv_heads * num_chunks
     if plan is None:
         plan = plan_pairs(
             q,
@@ -1637,12 +1687,10 @@ def msa_sparse_attention_lse_pairs(
         )
     tokens, page_keys, blocks, meta, limits = plan
     padded_words = _padded_words(chunk, topk, page_table_lib.num_keys(page_table))
-    if tokens.shape != (num_chunks * padded_words,) or meta.shape != (
-        num_chunks * _META,
-    ):
+    if tokens.shape != (lists * padded_words,) or meta.shape != (lists * _META,):
         raise ValueError(
-            f"a plan of {tokens.shape} words, {meta.shape} meta: not {num_chunks} "
-            f"chunks of {chunk} tokens x top-{topk}"
+            f"a plan of {tokens.shape} words, {meta.shape} meta: not {lists} "
+            f"lists of {chunk} tokens x top-{topk}"
         )
     pad = num_chunks * chunk - num_tokens
     q = jnp.pad(
@@ -1686,11 +1734,14 @@ def msa_sparse_attention_lse_pairs(
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=2,
-        grid=(num_chunks,),
+        grid=(lists,),
         in_specs=[any_spec] * 7,
         out_specs=[
             any_spec,
-            pl.BlockSpec((num_heads, chunk), lambda c, *_: (0, c)),
+            pl.BlockSpec(
+                (num_heads, chunk),
+                lambda p, *_: (p // num_chunks, p % num_chunks),
+            ),
         ],
         scratch_shapes=q_scratch
         + [
@@ -1718,12 +1769,18 @@ def msa_sparse_attention_lse_pairs(
             v_row=v_scale_row + row0,
             q_head_major=q_head_major,
             direct=direct,
+            kv_heads=kv_heads,
+            num_chunks=num_chunks,
             interpret=interpret,
         ),
         grid_spec=grid_spec,
         out_shape=[
-            jax.ShapeDtypeStruct((num_heads, num_chunks * chunk, head_dim), q.dtype),
-            jax.ShapeDtypeStruct((num_heads, num_chunks * chunk), jnp.float32),
+            jax.ShapeDtypeStruct(
+                (kv_heads * num_heads, num_chunks * chunk, head_dim), q.dtype
+            ),
+            jax.ShapeDtypeStruct(
+                (kv_heads * num_heads, num_chunks * chunk), jnp.float32
+            ),
         ],
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
