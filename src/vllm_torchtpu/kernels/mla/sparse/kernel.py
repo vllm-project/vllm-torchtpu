@@ -1823,6 +1823,9 @@ PROLOGUE_FAULTS = (
     # `dcp_live_rows`: gather one 64-slot atom fewer than each token's
     # live count (test-only; must change every token with kv_len > 0).
     "row_live_atoms_under",
+    # Body lever "zu": zero one key more than kv_len allows (test-only; must
+    # change every token with kv_len > 0).
+    "zu_one_short",
 )
 
 
@@ -1946,6 +1949,13 @@ MIXED_BODY_MAX_SKIP_TOKENS = 64
 # per-row zeroing on the NOPE words, the byte-transpose unpack, a NOPE-only
 # PV, no forced MXU/VPU dependency and the fix-up only on overflowing steps.
 MIXED_BODY_SMALL_DEFAULT = ("tr", "zu", "pv512", "noinf", "fxskip")
+# `prefill_row_body_levers` (TPU_MLA_PREFILL_ROW_BODY_LEVERS): the levers of
+# the uncapped row-widths body (TPU_SPARSE_MLA_PREFILL_ROW_WIDTHS, no
+# topk_cap), documented at `_attention_kernel`. "pbf16" and "xqk" are not
+# bit-exact; "pair" and "xqk" are alternatives; "zu" needs "pv512".
+PREFILL_ROW_BODY_LEVERS = ("tr", "zu", "pv512", "noinf", "pbf16", "pair", "xqk")
+# The bitwise set ("1").
+PREFILL_ROW_BODY_DEFAULT = ("tr", "zu", "pv512", "noinf")
 
 # TPU_DCP_MLA_SEND_LAYOUT: the decode kernel writes the DCP merge's packed
 # real-rows all-to-all send buffer itself. Each of the `world` destination
@@ -3504,6 +3514,8 @@ def _attention_kernel(
         rope_ref = rope_ref.at[pl.ds(0, rows * rope_ref.shape[0] // bkv_sz)]
         kv_len = kv_lens_ref[batch_start_seq_idx + batch_idx]
         zu = "zu" in levers
+        # Test-only positive control: "zu" zeroes key kv_len - 1 too.
+        zu_len = kv_len - 1 if zu and fault == "zu_one_short" else kv_len
         if "tr" in levers:
             # Row r of the NOPE tile holds key r's 512 bytes as 128 words;
             # the fp8 tile wants each word to hold one byte column of four
@@ -3513,7 +3525,7 @@ def _attention_kernel(
             if zu:
                 key4 = lax.broadcasted_iota(jnp.int32, xs[0].shape, 0) * 4
                 xs = [
-                    jnp.where(key4 < kv_len - j, x, jnp.uint32(0))
+                    jnp.where(key4 < zu_len - j, x, jnp.uint32(0))
                     for j, x in enumerate(xs)
                 ]
             lo16, hi16 = jnp.uint32(0x0000FFFF), jnp.uint32(0xFFFF0000)
@@ -3535,7 +3547,7 @@ def _attention_kernel(
             words = nope_ref[pl.ds(0, rows)]
             if zu:
                 key = lax.broadcasted_iota(jnp.int32, words.shape, 0)
-                words = jnp.where(key < kv_len, words, jnp.uint32(0))
+                words = jnp.where(key < zu_len, words, jnp.uint32(0))
             bkv_nope = pltpu.bitcast(words, jnp.uint8).reshape(rows, nope_dim)
             bkv_nope = pltpu.bitcast(bkv_nope, jnp.float8_e4m3fn)
         bkv_rope = rope_keys(rope_ref[...], rows)
@@ -4333,6 +4345,7 @@ def prepare_outputs(
         "decode_row_widths",
         "decode_body_levers",
         "plain_body_levers",
+        "prefill_row_body_levers",
         "send_world",
         "send_exchange",
         "out_pieces",
@@ -4400,6 +4413,7 @@ def sparse_ragged_paged_attention(
     out_pieces: int = 0,
     decode_body_levers: tuple[str, ...] = (),
     plain_body_levers: tuple[str, ...] = (),
+    prefill_row_body_levers: tuple[str, ...] = (),
     out_pieces_fault: str | None = None,
     out_pieces_gather_first: bool = False,
     send_exchange: tuple | None = None,
@@ -4422,6 +4436,11 @@ def sparse_ragged_paged_attention(
     `topk_cap`; each grid step fetches and attends only the first w rows of
     its tokens' window-0 tiles, w the smallest width covering the batch's
     largest kv_len (all rows when none does). Same results bit for bit.
+
+    `prefill_row_body_levers` (TPU_MLA_PREFILL_ROW_BODY_LEVERS): with
+    `decode_row_widths` and no `topk_cap` (the uncapped row-widths path of
+    TPU_SPARSE_MLA_PREFILL_ROW_WIDTHS), the body levers of chunks that do not
+    take the live-group prep (`PREFILL_ROW_BODY_LEVERS`). Ignored otherwise.
 
     Args:
       q: concatenated all sequences' queries.
@@ -4856,6 +4875,15 @@ def sparse_ragged_paged_attention(
         # "zu" leaves ROPE rows past kv_len as gathered; only a NOPE-only PV
         # keeps them out of the output.
         raise ValueError("decode_body_levers: 'zu' needs 'pv512'")
+    if not set(prefill_row_body_levers) <= set(PREFILL_ROW_BODY_LEVERS):
+        raise ValueError(
+            f"prefill_row_body_levers {prefill_row_body_levers} not in "
+            f"{PREFILL_ROW_BODY_LEVERS}"
+        )
+    if "pair" in prefill_row_body_levers and "xqk" in prefill_row_body_levers:
+        raise ValueError("prefill_row_body_levers: 'pair' and 'xqk' are alternatives")
+    if "zu" in prefill_row_body_levers and "pv512" not in prefill_row_body_levers:
+        raise ValueError("prefill_row_body_levers: 'zu' needs 'pv512'")
     if q_rope_table is None:
         # "q128" narrows the in-kernel q rope's raw-head DMA; without it
         # there is nothing to narrow.
@@ -5220,6 +5248,8 @@ def sparse_ragged_paged_attention(
                 and fused_prep
                 and decode_row_widths
                 and topk_cap is not None
+                else prefill_row_body_levers
+                if group_tab is None and decode_row_widths and topk_cap is None
                 else plain_body_levers
                 if plain_body and q.shape[0] > small_chunk_tokens
                 else ()
@@ -5948,8 +5978,14 @@ def sparse_attention_chunk(
             send_exchange=send_exchange,
             recv_in=send_recv_in is not None,
         )
-        if live_views is None and row_levers and row_widths and capped_windows:
-            # Decode body levers on the row-widths body.
+        if (
+            live_views is None
+            and row_levers
+            and row_widths
+            and (capped_windows or topk_cap is None)
+        ):
+            # Decode body levers (capped) or prefill row body levers
+            # (uncapped, `prefill_row_body_levers`) on the row-widths body.
             kernel_body = functools.partial(kernel_body, body_levers=tuple(row_levers))
         elif (
             live_views is None
@@ -6217,6 +6253,10 @@ def sparse_attention_chunk(
     # step (the prep and the gather above keep `kernel_batch_size`).
     attn_batch_size, attn_batch_end = kernel_batch_size, batch_end
     step_tokens = decode_step_tokens(tuple(row_levers))
+    if topk_cap is None and "pair" in row_levers and kernel_batch_size % 2:
+        # Prefill row body levers: "pair" needs an even grid step (an odd
+        # small-chunk batch runs the per-token loop).
+        row_levers = tuple(v for v in row_levers if v != "pair")
     if step_tokens and small_chunk:
         attn_batch_size = _largest_divisor(chunk_size, step_tokens)
         attn_batch_end = start_pos + cdiv(valid_rows, attn_batch_size) * attn_batch_size

@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_MIXED_LIVE_WIDTHS: str = ""
     TPU_MLA_DECODE_ROW_WIDTHS: str = ""
     TPU_SPARSE_MLA_PREFILL_ROW_WIDTHS: str = ""
+    TPU_MLA_PREFILL_ROW_BODY_LEVERS: str = ""
     TPU_DCP_MLA_MIXED_BODY: str = ""
     TPU_DCP_MLA_MIXED_BODY_SMALL: str = ""
     TPU_DCP_MLA_MIXED_MASK_IN_KERNEL: bool = False
@@ -1214,6 +1215,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # unrolled body, and 4+ widths measured 2.4x slower. "" = off.
     "TPU_SPARSE_MLA_PREFILL_ROW_WIDTHS": lambda: os.getenv(
         "TPU_SPARSE_MLA_PREFILL_ROW_WIDTHS", ""
+    ),
+    # With TPU_SPARSE_MLA_PREFILL_ROW_WIDTHS on the uncapped path
+    # (TPU_DCP_MLA_TOPK_CAP=0): attention-body levers on the row-widths body --
+    # "1" = the bitwise set (byte-transpose NOPE unpack, per-row zeroing on the
+    # packed words, NOPE-only PV, no forced MXU/VPU dependency), or a comma
+    # list of lever names (kernels/mla/sparse/kernel.py
+    # PREFILL_ROW_BODY_LEVERS; "pbf16" and "xqk" are not bit-exact, "pair" and
+    # "xqk" are alternatives, "zu" needs "pv512"). Empty = off.
+    "TPU_MLA_PREFILL_ROW_BODY_LEVERS": lambda: os.getenv(
+        "TPU_MLA_PREFILL_ROW_BODY_LEVERS", ""
     ),
     # With TPU_MLA_DECODE_ROW_WIDTHS (fused-prep decode buckets): attention-body
     # levers on the decode body -- "1" = the bitwise default set (byte-transpose

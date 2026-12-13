@@ -1249,6 +1249,17 @@ def _plain_body_levers(value: str) -> tuple[str, ...]:
     return tuple(v.strip() for v in value.split(",") if v.strip())
 
 
+def _prefill_row_body_levers(value: str) -> tuple[str, ...]:
+    """TPU_MLA_PREFILL_ROW_BODY_LEVERS -> the uncapped row-widths body's lever
+    tuple ("1" = `PREFILL_ROW_BODY_DEFAULT`, else a comma list; empty / "0" =
+    off). The kernel validates the set."""
+    if not value or value == "0":
+        return ()
+    if value == "1":
+        return sparse_mla_kernel.PREFILL_ROW_BODY_DEFAULT
+    return tuple(v.strip() for v in value.split(",") if v.strip())
+
+
 def _pack_lane_dense(values: jax.Array, token_bytes: int) -> jax.Array:
     """`kv_cache_utils.pack_tokens`, bit for bit, as 128-lane u32 rows.
 
@@ -1862,6 +1873,9 @@ def sparse_mla_attention_dcp(
                 if w
             ),
             decode_body_levers=_decode_body_levers(envs.TPU_MLA_DECODE_BODY_LEVERS),
+            prefill_row_body_levers=_prefill_row_body_levers(
+                envs.TPU_MLA_PREFILL_ROW_BODY_LEVERS
+            ),
             out_pieces=out_pieces,
             out_pieces_gather_first=envs.TPU_DCP_MLA_MERGE_PIECES >= 3,
             out_vmem=(
