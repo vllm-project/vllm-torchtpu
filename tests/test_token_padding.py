@@ -101,9 +101,10 @@ class _DeviceOps(RecordOps):
 def test_update_only_uploads_and_copies_on_the_device():
     """update builds each mask and count on the host, uploads it and copies
     it into the state's tensors, and runs no other op on the device. On TPU
-    any other device op runs as a program of its own: the zero mask, built
-    with zeros_like on the device, was compiled at the first unpadded step
-    after a padded one, after warmup. A meta device stands in for the TPU."""
+    any other device op runs as a program of its own, compiled the first time
+    it runs, so an op that only some steps reach (such as the first unpadded
+    step after a padded one) would compile after warmup. A meta device
+    stands in for the TPU."""
     state = TokenPaddingState.create(8, device="meta", track_valid_tokens=True)
     with _DeviceOps("meta") as recorded:
         for valid, padded in [(0, 8), (3, 8), (8, 8), (5, 8), (6, 6), (2, 8)]:
