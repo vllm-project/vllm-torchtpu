@@ -110,6 +110,10 @@ _TP_MATMUL_COMBINE_MAX_TOKENS = 1024
 # Fixed at import: GMM bucket rows for decode-sized groups (0 keeps the
 # default tiling).
 _GMM_BUCKET_ROWS = envs.TPU_MOE_GMM_BUCKET_ROWS
+# Fixed at import: non-EP GMM lhs / output as VMEM operands when they fit
+# (TPU_MOE_GMM_VMEM_IO), up to this many bytes each.
+_GMM_VMEM_IO = envs.TPU_MOE_GMM_VMEM_IO
+_GMM_VMEM_IO_MAX_BYTES = 48 * 1024 * 1024
 
 
 def resolve_onehot_permute_threshold() -> int:
@@ -234,6 +238,8 @@ def gmm_wrapper(
     preferred_element_type=None,
     rhs_quant_dtype=None,
     tile_info=calculate_tiling,
+    lhs_in_vmem=False,
+    out_in_vmem=False,
 ):
     # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
     # fp4 accuracy (error compounds across MoE layers) with no decode speedup
@@ -255,7 +261,14 @@ def gmm_wrapper(
         maybe_quantize_lhs=not is_fp4_weight,
         rhs_quant_dtype=rhs_quant_dtype,
         tile_info=tile_info,
+        lhs_in_vmem=lhs_in_vmem,
+        out_in_vmem=out_in_vmem,
     )
+
+
+def gmm_vmem_io(num_rows: int, hidden: int, itemsize: int) -> bool:
+    """Whether a routed GMM's [num_rows, hidden] lhs or output goes in VMEM."""
+    return _GMM_VMEM_IO and num_rows * hidden * itemsize <= _GMM_VMEM_IO_MAX_BYTES
 
 
 def gmm_tile_info(num_rows: int, num_groups: int):
@@ -554,6 +567,12 @@ def moe_gmm(
     EP uses SparseCore ragged_gather + ragged_gather_reduce for token movement.
     """
     group_offset = jnp.array([0], dtype=jnp.int32)
+    # The SparseCore combines read the down GMM's output from HBM.
+    vmem_io = (
+        not use_ep
+        and not use_sparse_core
+        and gmm_vmem_io(x.shape[0], x.shape[1], x.dtype.itemsize)
+    )
 
     gmm1_res = gmm_wrapper(
         x,
@@ -566,6 +585,7 @@ def moe_gmm(
         fuse_act=activation,
         rhs_quant_dtype=rhs_quant_dtype,
         tile_info=tile_info,
+        lhs_in_vmem=vmem_io,
     )
     packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
     gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
@@ -584,6 +604,7 @@ def moe_gmm(
         preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
         tile_info=tile_info,
+        out_in_vmem=vmem_io,
     )
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
@@ -783,6 +804,7 @@ def tp_moe_matmul_combine(
     x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
     tile_info = gmm_tile_info(x.shape[0], num_experts)
     group_offset = jnp.array([0], dtype=jnp.int32)
+    vmem_io = gmm_vmem_io(x.shape[0], padded_hidden_size, x.dtype.itemsize)
     h = gmm_wrapper(
         x,
         w1,
@@ -794,6 +816,7 @@ def tp_moe_matmul_combine(
         fuse_act=activation,
         rhs_quant_dtype=rhs_quant_dtype,
         tile_info=tile_info,
+        lhs_in_vmem=vmem_io,
     )
     h = h[:, : w2.shape[1] * get_packing_factor(w2.dtype, rhs_quant_dtype)]
     # Skipped rows sort last and no grid step writes them; zero_initialize
@@ -809,6 +832,7 @@ def tp_moe_matmul_combine(
         preferred_element_type=hidden_states.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
         tile_info=tile_info,
+        out_in_vmem=vmem_io,
     )
     if weights_sorted.dtype == y.dtype:
         combine_dtype, precision = y.dtype, None

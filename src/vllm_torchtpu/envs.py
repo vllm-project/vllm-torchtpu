@@ -103,6 +103,7 @@ if TYPE_CHECKING:
     TPU_MOE_UNPADDED_TP_SHARD: bool = False
     TPU_MOE_TP_MATMUL_COMBINE: bool = False
     TPU_MOE_GMM_BUCKET_ROWS: int = 0
+    TPU_MOE_GMM_VMEM_IO: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_TOPK_WEIGHTS_FLOAT32: bool = False
@@ -849,6 +850,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # bucket (128 at FP8). A multiple of the lhs sublane tiling (16 for bf16);
     # 0 keeps the default tiling everywhere.
     "TPU_MOE_GMM_BUCKET_ROWS": env_nonnegative_int("TPU_MOE_GMM_BUCKET_ROWS", 0),
+    # Non-EP routed MoE: hand the up GMM its gathered rows and take the down
+    # GMM's output as whole VMEM operands when each is at most 48 MiB
+    # (decode token counts). Grid steps then work on those rows in VMEM, so
+    # the sublane blocks that several small groups share are read from (and
+    # written to) HBM once instead of once a group.
+    "TPU_MOE_GMM_VMEM_IO": env_bool("TPU_MOE_GMM_VMEM_IO"),
     # Hierarchical MoE parallelism: expert-parallel between chips,
     # tensor-parallel between the two chiplets of a chip. Off by
     # default; it helps only at low concurrency, where the MoE is
