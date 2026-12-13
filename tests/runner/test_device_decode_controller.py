@@ -1448,15 +1448,15 @@ def _logprob_lists(ids, values, ranks):
     )
 
 
-def _greedy_logprob_case():
+def _greedy_logprob_case(top=5):
     """One greedy row of logits with ties at 8 and at 6, its stock logprobs
-    (the sampled token 1, then the top 5) and the scores over it."""
+    (the sampled token 1, then the top `top`) and the scores over it."""
     logits = torch.zeros((8, 16), dtype=torch.bfloat16)
     logits[0, 1:8] = torch.tensor([9, 8, 8, 7, 6, 6, 6], dtype=torch.bfloat16)
     logprobs = torch.log_softmax(logits[0].float(), dim=-1).numpy()
-    ids = [1, 1, 2, 3, 4, 5]
+    ids = [1, *range(1, top + 1)]
     stock = _logprob_lists([ids], [logprobs[ids]], [1])
-    scores = controller_mod._StockScores(logits, SamplerVariant(True, 0, True, 5))
+    scores = controller_mod._StockScores(logits, SamplerVariant(True, 0, True, top))
     return logprobs, stock, scores
 
 
@@ -1469,10 +1469,14 @@ def _greedy_logprob_case():
         ([1, 1, 2, 3, 4, 0], "top logprob ids"),  # token 0's logit is 0
         ([1, 1, 2, 3, 4, 99], "top logprob ids"),  # outside the vocabulary
         ([2, 1, 2, 3, 4, 5], "the sampled token's id"),
+        ([1, 1, 2, 2, 4, 5], "top logprob ids"),  # 2 twice in the tie at 8
+        # The top 6: 5 and 6 tie at 6, at the cut.
+        ([1, 1, 2, 3, 4, 5, 7], None),  # 7 ties with 6
+        ([1, 1, 2, 3, 4, 5, 5], "top logprob ids"),  # 5 twice at the cut
     ],
 )
 def test_logprob_ids_may_move_only_among_equal_logits(ids, reason):
-    logprobs, stock, scores = _greedy_logprob_case()
+    logprobs, stock, scores = _greedy_logprob_case(len(ids) - 1)
     values = [logprobs[i] if i < 16 else 0.0 for i in ids]
     dev = _logprob_lists([ids], [values], [1])
     mismatch, differs = controller_mod._head_mismatch(
