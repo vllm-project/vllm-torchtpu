@@ -1880,6 +1880,7 @@ def sparse_mla_attention_dcp(
             mixed_live_widths=tuple(
                 int(w) for w in envs.TPU_DCP_MLA_MIXED_LIVE_WIDTHS.split(",") if w
             ),
+            sort_live_groups=envs.TPU_DCP_MLA_SORT_LIVE_GROUPS,
             mixed_body_levers=_mixed_body_levers(
                 envs.TPU_DCP_MLA_MIXED_BODY, envs.TPU_DCP_MLA_MIXED_KERNEL_V2
             ),

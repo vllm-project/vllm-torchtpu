@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_FUSED_PREP: bool = False
     TPU_DCP_MLA_MIXED_LIVE: bool = False
     TPU_DCP_MLA_MIXED_LIVE_WIDTHS: str = ""
+    TPU_DCP_MLA_SORT_LIVE_GROUPS: bool = False
     TPU_MLA_DECODE_ROW_WIDTHS: str = ""
     TPU_DCP_MLA_MIXED_BODY: str = ""
     TPU_DCP_MLA_MIXED_BODY_SMALL: str = ""
@@ -1250,6 +1251,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # token instead of the full 512. Same outputs. Empty = off.
     "TPU_DCP_MLA_MIXED_LIVE_WIDTHS": lambda: os.getenv(
         "TPU_DCP_MLA_MIXED_LIVE_WIDTHS", ""
+    ),
+    # Live-group decode calls (TPU_DCP_MLA_MIXED_LIVE with
+    # TPU_DCP_MLA_MIXED_LIVE_WIDTHS and TPU_DCP_MLA_MIXED_FUSED_PREP) of one
+    # chunk of at most 128 tokens whose q, q_pe and output live in VMEM
+    # (TPU_DCP_MLA_Q_VMEM_MAX_TOKENS, TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS) with the
+    # in-kernel lse mask and the caller's lse sentinel: form the 16-token grid
+    # steps from the tokens sorted by this rank's live count instead of in
+    # batch order, so tokens of similar counts share a step and fewer steps
+    # run a wide body. Every token is still attended on its own rows: same
+    # outputs. Other calls ignore it.
+    "TPU_DCP_MLA_SORT_LIVE_GROUPS": env_bool(
+        "TPU_DCP_MLA_SORT_LIVE_GROUPS", default=False
     ),
     # DCP sparse MLA, capped path outside the live-group prep (decode): comma
     # list of ascending row widths (multiples of 128 below TPU_DCP_MLA_TOPK_CAP);

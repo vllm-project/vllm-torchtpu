@@ -919,6 +919,53 @@ def _owner_atom_list(
     return jnp.concatenate([entry, tail], axis=0)
 
 
+def _lane_row(col: jax.Array) -> jax.Array:
+    """[128, 1] -> [1, 128], exactly (a broadcast tile's transpose)."""
+    return jnp.transpose(jnp.broadcast_to(col, (128, 128)))[0:1, :]
+
+
+def _sort_slots(
+    kv_pad: jax.Array, valid_rows: jax.Array, chunk_size: int, topk: int
+) -> tuple[jax.Array, jax.Array]:
+    """`live_group_order` of one chunk in VMEM: the slot of each token.
+
+    `kv_pad` is f32[128, 1], token t's kv_len in row t (rows >= chunk_size
+    pad). Real tokens sort by kv_len (stable), then the padding tokens, then
+    the pad rows. Returns (`one_hot` f32[128, 128] with one_hot[s, t] = 1 iff
+    token t has slot s, kv_len by slot as f32[128, 1]).
+    """
+    tok = lax.broadcasted_iota(jnp.int32, (128, 1), 0)
+    key = jnp.where(tok < valid_rows, kv_pad, float(topk + 1))
+    key = jnp.where(tok < chunk_size, key, float(2 * topk + 2))
+    key_row = _lane_row(key)
+    other = lax.broadcasted_iota(jnp.int32, (128, 128), 1)
+    before = (key_row < key) | ((key_row == key) & (other < tok))
+    slot_row = _lane_row(jnp.sum(before.astype(jnp.float32), axis=1, keepdims=True))
+    slot = lax.broadcasted_iota(jnp.int32, (128, 128), 0).astype(jnp.float32)
+    one_hot = (slot_row == slot).astype(jnp.float32)
+    kv_slots = jnp.sum(one_hot * _lane_row(kv_pad), axis=1, keepdims=True)
+    return one_hot, kv_slots
+
+
+def _slot_tokens(one_hot: jax.Array) -> jax.Array:
+    """Slot -> token as i32[1, 128] (`_sort_slots`'s one-hot, transposed)."""
+    tok = lax.broadcasted_iota(jnp.int32, one_hot.shape, 1).astype(jnp.float32)
+    return _lane_row(jnp.sum(one_hot * tok, axis=1, keepdims=True)).astype(jnp.int32)
+
+
+def _to_slots(one_hot: jax.Array, rows: jax.Array) -> jax.Array:
+    """Token-order rows i32[tokens, 128] -> slot order, exactly: a one-hot f32
+    matmul at full precision moves each value (< 2**24) with one nonzero term."""
+    n = rows.shape[0]
+    moved = jnp.dot(
+        one_hot[:n, :n],
+        rows.astype(jnp.float32),
+        precision=lax.Precision.HIGHEST,
+        preferred_element_type=jnp.float32,
+    )
+    return moved.astype(jnp.int32)
+
+
 def _capped_window_live_fused_kernel(
     token_end_ref,  # SMEM i32[1] (scalar prefetch) end of real tokens
     windows_ref,  # VMEM i32[chunk, padded_pps] page-table row per token (chunk c)
@@ -936,6 +983,7 @@ def _capped_window_live_fused_kernel(
     window_cache: bool = False,
     mark_dead_streams: bool = False,
     atom_list_owners: int = 0,
+    sort_tokens: bool = False,
 ):
     """kv_lens + `live_group_table` + `prepare_capped_window_live`, one chunk
     per grid step, reading the top-k in its 128-lane row form.
@@ -968,13 +1016,20 @@ def _capped_window_live_fused_kernel(
     gather's meta rows (`native_sc_gather.WINDOW_META_ROWS`). The window ends
     at the page of the chunk's newest pick, in the page table of the chunk's
     last real token.
+
+    With `sort_tokens` (one chunk) the slots are the tokens sorted by kv_len,
+    real tokens first (`live_group_order`): kv_lens, the group table and every
+    window row are in slot order, built from the token-order rows by an exact
+    one-hot matmul, and `order_ref` (i32[1, 128]) gets slot -> token.
     """
     outs = refs[:num_chunks]
     kv_ref, tab_ref, live_ref = refs[num_chunks : num_chunks + 3]
     refs = refs[num_chunks + 3 :]
-    list_ref = None
+    list_ref = order_ref = None
     if atom_list_owners:
         list_ref, *refs = refs
+    if sort_tokens:
+        order_ref, *refs = refs
     stage_ref, phys_ref, cw_ref, ab_ref, sems = refs
     c = pl.program_id(0)
     gpc = chunk_size // bz
@@ -1034,6 +1089,14 @@ def _capped_window_live_fused_kernel(
         kv_pad = jnp.concatenate(
             [kv_col, jnp.zeros((kv_rows * 128 - chunk_size, 1), jnp.float32)]
         )
+    chunk_start = c * chunk_size
+    valid_rows = jnp.clip(token_end - chunk_start, 0, chunk_size)
+    slot_of = None
+    kv_tok = kv_col.astype(jnp.int32)  # token order, as `translate`'s rows
+    if sort_tokens:
+        assert num_chunks == 1 and kv_rows == 1
+        slot_of, kv_pad = _sort_slots(kv_pad, valid_rows, chunk_size, topk)
+        kv_col = kv_pad[:chunk_size]
     for h in range(kv_rows):
         blk = jnp.broadcast_to(kv_pad[h * 128 : (h + 1) * 128, :], (128, 128))
         kv_row = jnp.transpose(blk)[0:1, :].astype(jnp.int32)
@@ -1045,10 +1108,11 @@ def _capped_window_live_fused_kernel(
             kv_lane = kv_row  # `atom_list_owners`: one chunk of <= 128 tokens
         kv_ref[pl.ds(c * kv_rows + h, 1), :] = kv_row
     kv_i = kv_col.astype(jnp.int32)
+    if sort_tokens:
+        assert order_ref is not None
+        order_ref[...] = _slot_tokens(slot_of)
 
     # 2. Group table and the chunk's gather bound (`live_group_table`).
-    chunk_start = c * chunk_size
-    valid_rows = jnp.clip(token_end - chunk_start, 0, chunk_size)
     grid_rows = (valid_rows + bz - 1) // bz * bz
     local = lax.broadcasted_iota(jnp.int32, (chunk_size, 1), 0)
     token_windows = jnp.where(
@@ -1122,7 +1186,9 @@ def _capped_window_live_fused_kernel(
             )
         if mark_dead_streams:
             stream_start = col & -native_sc_gather.NUM_LANES
-            rows = jnp.where(stream_start >= kv_i, native_sc_gather.DEAD_STREAM, rows)
+            rows = jnp.where(stream_start >= kv_tok, native_sc_gather.DEAD_STREAM, rows)
+        if sort_tokens:
+            return _to_slots(slot_of, rows)
         return rows
 
     # 3a. Window 0 in live-group order (`_capped_window_live_kernel`); phys
@@ -1196,6 +1262,18 @@ def _capped_window_live_fused_kernel(
             wait_chunk(c - 1, 1 - slot)
 
 
+def live_group_order(topk_indices: jax.Array, token_end: jax.Array) -> jax.Array:
+    """The tokens sorted by live top-k count (stable), padding tokens (at or
+    past `token_end`) last: consecutive slots, and so each live group, hold
+    tokens of similar counts. i32[num_tokens], slot -> token."""
+    num_tokens, topk = topk_indices.shape
+    kv_lens = jnp.sum(topk_indices != -1, axis=-1)
+    real = jnp.arange(num_tokens, dtype=jnp.int32) < token_end
+    return jnp.argsort(jnp.where(real, kv_lens, topk + 1), stable=True).astype(
+        jnp.int32
+    )
+
+
 def prepare_capped_window_live_fused(
     topk_indices: jax.Array,  # i32[num_tokens, topk], -1 = empty slot
     page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
@@ -1211,6 +1289,7 @@ def prepare_capped_window_live_fused(
     window_cache: bool = False,
     mark_dead_streams: bool = False,
     atom_list_owners: int = 0,
+    sort_tokens: bool = False,
 ) -> tuple[Any, ...]:
     """kv_lens, `live_group_table` and `prepare_capped_window_live` in one call.
 
@@ -1238,6 +1317,11 @@ def prepare_capped_window_live_fused(
     fifth output: the gather's live atoms dealt to that many SparseCore owners,
     i32[(owners + 8) * ATOM_LIST_WIDTH] (`_owner_atom_list`;
     `dsa_gather_native_sc(atom_list=...)`).
+
+    `sort_tokens` (one chunk, no window cache): slot s holds token
+    `order[s]` of `live_group_order` (the tokens by live count, padding last),
+    so the groups, the window rows and kv_lens above are in slot order; a
+    fifth output is `order`, i32[num_tokens].
 
     `_fault` is a test-only positive control ("kv", "off", "win1").
     """
@@ -1272,6 +1356,8 @@ def prepare_capped_window_live_fused(
     seq_ids_segment = jnp.repeat(
         jnp.arange(max_num_seqs), tokens_per_seq, total_repeat_length=num_tokens
     )
+    if sort_tokens and (num_chunks != 1 or window_cache):
+        raise ValueError("sort_tokens needs one chunk and no window cache")
     windows = page_table[seq_ids_segment]  # i32[num_tokens, padded_pps]
     region_rows = chunk_size * topk_cap // 128
     row_stride = topk // 128
@@ -1290,6 +1376,7 @@ def prepare_capped_window_live_fused(
         **({"window_cache": True} if window_cache else {}),
         **({"mark_dead_streams": True} if mark_dead_streams else {}),
         **({"atom_list_owners": atom_list_owners} if atom_list_owners else {}),
+        **({"sort_tokens": True} if sort_tokens else {}),
     )
     chunk_rows = num_windows * region_rows + (
         native_sc_gather.WINDOW_META_ROWS if window_cache else 0
@@ -1319,6 +1406,11 @@ def prepare_capped_window_live_fused(
                     if list_shape
                     else []
                 ),
+                *(
+                    [pl.BlockSpec((1, 128), lambda c, te: (0, 0))]
+                    if sort_tokens
+                    else []
+                ),
             ],
             scratch_shapes=[
                 pltpu.VMEM((2, chunk_rows, 128), jnp.int32),
@@ -1337,6 +1429,7 @@ def prepare_capped_window_live_fused(
             jax.ShapeDtypeStruct((2 * num_tokens // bz,), jnp.int32),
             jax.ShapeDtypeStruct((num_chunks,), jnp.int32),
             *([jax.ShapeDtypeStruct(list_shape, jnp.int32)] if list_shape else []),
+            *([jax.ShapeDtypeStruct((1, 128), jnp.int32)] if sort_tokens else []),
         ],
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
@@ -1354,7 +1447,9 @@ def prepare_capped_window_live_fused(
     result = (rows, kv_lens.reshape(-1)[:num_tokens], tab, num_live)
     if atom_list_owners:
         # (owners + tail, 128) i32 in (8, 128) tiles is already row-major.
-        result += (outs[-1].reshape(-1),)
+        result += (outs[num_chunks + 3].reshape(-1),)
+    if sort_tokens:
+        result += (outs[-1].reshape(-1)[:num_tokens],)
     return result
 
 
@@ -2102,6 +2197,7 @@ def _attention_kernel(
     turboquant_pipeline: bool = False,
     turboquant_fuse_qk: bool = False,
     vmem_io: bool = False,
+    token_perm_ref=None,
 ):
     rope_scale = k_scale
     _, nope_tokens_per_row = _nope_words_and_packing(
@@ -2483,6 +2579,27 @@ def _attention_kernel(
             return q_pe_hbm_ref.at[pl.ds(row, batch_size)]
         return bq_pe_x2_ref.at[bq_sem_idx]
 
+    # Sorted live groups (`token_perm_ref`, SMEM i32[tokens], slot -> token;
+    # TPU_DCP_MLA_SORT_LIVE_GROUPS): grid step g attends slots [g * bsz,
+    # (g + 1) * bsz) -- their kv_lens and gathered KV are in slot order -- and
+    # slot s is token `token_perm_ref[s]`: its q, q_pe and rope table rows are
+    # read, and its output and lse rows written, there (all VMEM operands).
+    sorted_groups = token_perm_ref is not None
+    assert not sorted_groups or (
+        vmem_io
+        and return_lse
+        and lse_lane_dense
+        and not send
+        and out_row_offset == 0
+        and bq_stage_ref is None
+        and bq_pe_stage_ref is None
+    )
+
+    def q_row(batch_idx):
+        """Token row of the step's slot `batch_idx` (q, q_pe, table, out, lse)."""
+        slot = batch_start_seq_idx + batch_idx
+        return token_perm_ref[slot] if sorted_groups else slot
+
     def get_batch_max_kv_len(seq_idx_start):
         max_kv = jnp.int32(0)
         for b in range(batch_size):
@@ -2813,7 +2930,7 @@ def _attention_kernel(
         bq_vmem_ref = bq_x2_ref.at[bq_sem_idx, :]
 
         if not wait:
-            q_row = (
+            first_row = (
                 pl.multiple_of(seq_idx_start, 8 * get_dtype_packing(bq_stage_ref.dtype))
                 if bq_stage_ref is not None
                 else seq_idx_start
@@ -2821,7 +2938,7 @@ def _attention_kernel(
             # `vmem_io`: q and q_pe are read in place (`bq_rows`, `bq_pe_rows`).
             if not vmem_io:
                 _async_copy(
-                    q_hbm_ref.at[pl.ds(q_row, batch_size)],
+                    q_hbm_ref.at[pl.ds(first_row, batch_size)],
                     bq_vmem_ref,
                     sem,
                     wait,
@@ -2854,7 +2971,7 @@ def _attention_kernel(
                         sem,
                         wait,
                     )
-            if q_rope:
+            if q_rope and not sorted_groups:
                 _async_copy(
                     tab_hbm_ref.at[pl.ds(seq_idx_start, batch_size)],
                     bq_tab_x2_ref.at[bq_sem_idx, :],
@@ -2867,7 +2984,7 @@ def _attention_kernel(
             if split_q and not vmem_io:
                 bq_pe_vmem_ref = bq_pe_x2_ref.at[bq_sem_idx, :]
                 _async_copy(src=bq_pe_vmem_ref, dst=bq_pe_vmem_ref, sem=sem, wait=True)
-            if q_rope:
+            if q_rope and not sorted_groups:
                 bq_tab_vmem_ref = bq_tab_x2_ref.at[bq_sem_idx, :]
                 _async_copy(
                     src=bq_tab_vmem_ref, dst=bq_tab_vmem_ref, sem=sem, wait=True
@@ -2929,6 +3046,8 @@ def _attention_kernel(
             _async_copy(src=vmem_ref, dst=vmem_ref, sem=sem, wait=True)
 
     def _send_blse_batch(seq_idx_start, bo_sem_idx, *, wait=False):
+        if sorted_groups:
+            return  # `store_blse` writes each row in place.
         sem = sems.at[4, bo_sem_idx]
         vmem_ref = blse_x2_ref.at[bo_sem_idx, :]
 
@@ -2999,10 +3118,9 @@ def _attention_kernel(
     def load_q_pe_128(bq_sem_idx, batch_idx):
         assert split_q and bq_pe_x2_ref is not None
         if q_rope:
-            raw = raw_q_pe(bq_sem_idx).at[batch_idx][...]
-            tab = bq_tab_x2_ref.at[bq_sem_idx, batch_idx][...]
-            return rope_q_block(raw, tab, fault)
-        q_pe_raw = bq_pe_rows(bq_sem_idx).at[batch_idx][...]
+            raw = raw_q_pe_token(bq_sem_idx, batch_idx)
+            return rope_q_block(raw, tab_token(bq_sem_idx, batch_idx), fault)
+        q_pe_raw = q_pe_token(bq_sem_idx, batch_idx)
         if q_pe_raw.shape[-1] < 128:
             return jnp.pad(q_pe_raw, ((0, 0), (0, 128 - q_pe_raw.shape[-1])))
         return q_pe_raw[:, :128]
@@ -3015,33 +3133,60 @@ def _attention_kernel(
             return bq_pe_rows(bq_sem_idx)
         return bq_pe_rows(bq_sem_idx).at[:, :, 128:Q_ROPE_HEAD_DIM]
 
+    def q_pe_token(bq_sem_idx, batch_idx):
+        """Slot `batch_idx`'s q_pe rows as `bq_pe_rows` holds them."""
+        if sorted_groups:
+            return q_pe_hbm_ref.at[q_row(batch_idx)][...]
+        return bq_pe_rows(bq_sem_idx).at[batch_idx][...]
+
+    def raw_q_pe_token(bq_sem_idx, batch_idx):
+        """Slot `batch_idx`'s raw q head lanes 128:256 (q_rope): [heads, 128]."""
+        if sorted_groups and not (q128 or pe_narrow):
+            return q_pe_hbm_ref.at[q_row(batch_idx)][:, 128:Q_ROPE_HEAD_DIM]
+        if sorted_groups:
+            return q_pe_token(bq_sem_idx, batch_idx)
+        return raw_q_pe(bq_sem_idx).at[batch_idx][...]
+
+    def tab_token(bq_sem_idx, batch_idx):
+        """Slot `batch_idx`'s q rope table rows: f32[2, 128]."""
+        if sorted_groups:
+            return tab_hbm_ref.at[q_row(batch_idx)][...]
+        return bq_tab_x2_ref.at[bq_sem_idx, batch_idx][...]
+
     def rope_step_q_pe(bq_sem_idx):
         """Every token's roped `[q_pe | 0]` block of the step (q_rope):
         [bsz, heads, 128], as `load_bq` builds them one by one."""
         h = num_q_heads
-        raw = raw_q_pe(bq_sem_idx)[...].reshape(batch_size * h, 128)
-        tab = bq_tab_x2_ref.at[bq_sem_idx][...]
+        if sorted_groups:
+            raw = jnp.concatenate(
+                [raw_q_pe_token(bq_sem_idx, t) for t in range(batch_size)]
+            )
+            tab = jnp.stack([tab_token(bq_sem_idx, t) for t in range(batch_size)])
+        else:
+            raw = raw_q_pe(bq_sem_idx)[...].reshape(batch_size * h, 128)
+            tab = bq_tab_x2_ref.at[bq_sem_idx][...]
         return rope_q_rows(raw, tab, h, fault).reshape(batch_size, h, 128)
 
     def load_bq(bq_sem_idx, batch_idx, q_pe_roped=None):
         """Token `batch_idx`'s q; `q_pe_roped` its rope block when the caller
         built the step's at once (`rope_step_q_pe`)."""
-        q = (
-            bq_stage_ref.at[batch_idx][...]
-            if bq_stage_ref is not None
-            else bq_rows(bq_sem_idx).at[batch_idx][...]
-        )
+        if sorted_groups:
+            q = q_hbm_ref.at[q_row(batch_idx)][...]
+        elif bq_stage_ref is not None:
+            q = bq_stage_ref.at[batch_idx][...]
+        else:
+            q = bq_rows(bq_sem_idx).at[batch_idx][...]
         if q_pe_roped is not None:
             q = jnp.concatenate([q, q_pe_roped], -1)
         elif q_rope:
             # The caller's rope + concat + zero pad, rebuilt in VMEM: lanes
             # 128:256 of the raw head are one aligned vreg column.
-            raw = raw_q_pe(bq_sem_idx).at[batch_idx][...]
-            tab = bq_tab_x2_ref.at[bq_sem_idx, batch_idx][...]
+            raw = raw_q_pe_token(bq_sem_idx, batch_idx)
+            tab = tab_token(bq_sem_idx, batch_idx)
             q = jnp.concatenate([q, rope_q_block(raw, tab, fault)], -1)
         elif split_q:
             # The caller's concat + zero pad, rebuilt in VMEM.
-            q = jnp.concatenate([q, bq_pe_rows(bq_sem_idx).at[batch_idx][...]], -1)
+            q = jnp.concatenate([q, q_pe_token(bq_sem_idx, batch_idx)], -1)
             if q.shape[-1] < head_dim:
                 q = jnp.pad(q, ((0, 0), (0, head_dim - q.shape[-1])))
         return q
@@ -3049,7 +3194,7 @@ def _attention_kernel(
     def store_out(bo_sem_idx, batch_idx, out):
         """Stores one token's [num_q_heads, >= o_dim] output into the bo tile."""
         if vmem_io:
-            row = batch_start_seq_idx - out_row_offset + batch_idx
+            row = q_row(batch_idx) - out_row_offset
             o_hbm_ref.at[row][...] = out[:, :o_dim]
             return
         if not send:
@@ -3550,6 +3695,9 @@ def _attention_kernel(
             axis=0,
             keepdims=True,
         )
+        if sorted_groups:
+            lse_hbm_ref[pl.ds(q_row(batch_idx), 1), :] = row
+            return
         tile_ref = blse_x2_ref.at[bo_sem_idx]  # [bsz, num_q_heads]
         if isinstance(batch_idx, int):
             tile_ref[pl.ds(batch_idx, 1), :] = row
@@ -4041,7 +4189,9 @@ def _attention_kernel(
                 # As `write_blse`: a token this rank owns none of weighs 0.
                 kv_len = kv_lens_ref[batch_start_seq_idx + batch_idx]
                 lse_row = jnp.where(kv_len > 0, lse_row, -jnp.inf)
-            if lse_lane_dense and not send:
+            if sorted_groups:
+                lse_hbm_ref[pl.ds(q_row(batch_idx), 1), :] = lse_row
+            elif lse_lane_dense and not send:
                 blse_x2_ref.at[bo_sem_idx][pl.ds(batch_idx, 1), :] = lse_row
             else:
                 store_blse(bo_sem_idx, batch_idx, xqk_row_to_col(lse_row))
@@ -4475,6 +4625,7 @@ def prepare_outputs(
         "turboquant",
         "turboquant_pipeline",
         "turboquant_fuse_qk",
+        "sort_live_groups",
     ),
 )
 def sparse_ragged_paged_attention(
@@ -4546,6 +4697,7 @@ def sparse_ragged_paged_attention(
     turboquant: bool = False,
     turboquant_pipeline: bool = False,
     turboquant_fuse_qk: bool = False,
+    sort_live_groups: bool = False,
 ) -> jax.Array | tuple[jax.Array, ...]:
     """MLA Ragged paged attention that supports mixed prefill and decode.
 
@@ -4749,6 +4901,13 @@ def sparse_ragged_paged_attention(
         (`SparseMLAKVCacheSpec.packed_rope`); the gather expands it to the
         padded rows the attention body reads, so the scores are unchanged.
         `kv_write` then writes 16-word rope tokens.
+      sort_live_groups: TPU_DCP_MLA_SORT_LIVE_GROUPS. On a one-chunk
+        live-group call with the fused prep, q / q_pe / output in VMEM
+        (`out_vmem` + `q_vmem`) and a lane-dense lse, the grid steps take
+        the tokens in `live_group_order` (sorted by live count): the prep and
+        the gather work in that slot order and the kernel reads q and writes
+        each token's output and lse at its own row. Same outputs; fewer steps
+        need a wide body (`mixed_live_widths`). Ignored elsewhere.
       packed_gather: TPU_SPARSE_MLA_GATHER_PACKED_ROPE. On live-group chunks
         (`mixed_live_gather`) the gather writes each key's 64 rope bytes
         without the 64-byte zero tail, eight keys per row, and the attention
@@ -5039,6 +5198,7 @@ def sparse_ragged_paged_attention(
     group_tab = None
     group_num_live = None
     gather_atom_list = None
+    token_order = None  # slot -> token (`sort_live_groups`)
     eff_fused_prep_max = fused_prep_max_tokens(small_chunk_tokens)
     fused_prep = (
         fused_window_prep
@@ -5153,6 +5313,36 @@ def sparse_ragged_paged_attention(
                 buffers = sparsecore_gather_buffers
                 if reach <= ATOM_LIST_WIDTH and buffers & (buffers - 1) == 0:
                     atom_list_owners = cores * subcores
+            # The slot order needs q, q_pe and the output in VMEM: the terms
+            # under which `out_vmem_applies` keeps out_vmem and
+            # `sparse_attention_chunk` reads them in place (`vmem_io`).
+            levers_here = (
+                mixed_body_levers
+                if q.shape[0] > mixed_body_small_max_tokens
+                else mixed_body_small_levers
+            )
+            sort_groups = (
+                sort_live_groups
+                and num_chunks == 1
+                and not window_cache
+                and bool(out_vmem and q_vmem)
+                and return_lse
+                and lse_lane_dense
+                and lse_mask_empty
+                and not lse_in_kernel
+                and q.ndim == 3
+                and (q_pe is None or q_pe.ndim == 3)
+                and not (
+                    "q128" in levers_here and q_pe is not None and q_pe.shape[-1] != 128
+                )
+                and not send_world
+                and send_exchange is None
+                and not out_pieces
+                and not turboquant
+                and uniform_chunk <= 128
+                # Slot moves are exact f32 one-hot matmuls of cache rows.
+                and cache_kv_nope.shape[0] * page_size < 2**24
+            )
             window_indices_all, kv_lens, group_tab, group_num_live, *extra_out = (
                 prepare_capped_window_live_fused(
                     topk_indices,
@@ -5167,10 +5357,13 @@ def sparse_ragged_paged_attention(
                     window_cache=window_cache,
                     mark_dead_streams=skip_dead,
                     atom_list_owners=atom_list_owners,
+                    sort_tokens=sort_groups,
                 )
             )
-            if extra_out:
-                (gather_atom_list,) = extra_out
+            if atom_list_owners:
+                gather_atom_list = extra_out.pop(0)
+            if sort_groups:
+                (token_order,) = extra_out
         else:
             live_windows = capped_live_windows(
                 kv_lens,
@@ -5409,6 +5602,7 @@ def sparse_ragged_paged_attention(
             turboquant=turboquant,
             turboquant_pipeline=turboquant and turboquant_pipeline,
             turboquant_fuse_qk=turboquant and turboquant_fuse_qk,
+            token_order=token_order,
             **extra,
         )
 
@@ -5643,6 +5837,7 @@ def sparse_attention_chunk(
     turboquant: bool = False,
     turboquant_pipeline: bool = False,
     turboquant_fuse_qk: bool = False,
+    token_order: jax.Array | None = None,
 ):
     """Gathers and attends query rows `[start_pos, min(end_pos, token_end))`.
 
@@ -5704,6 +5899,10 @@ def sparse_attention_chunk(
     `sparse_ragged_paged_attention`).
     `order_dep`: int32 zeros (scalar or [2]) added to the kernel's semaphore
     index prefetch, so the call waits for whatever computed them.
+    `token_order` (live-group, q / q_pe / output in VMEM, lane-dense lse): slot ->
+    token of `live_group_order`; `kv_lens` and the gather list are in slot
+    order, and the kernel reads q and stores each output and lse row at
+    `token_order[slot]`.
     """
     if out_vmem and (lse is None or send_world or out_piece is not None):
         raise ValueError("out_vmem needs an lse input and no send layout or piece")
@@ -6022,6 +6221,18 @@ def sparse_attention_chunk(
                 and q_pe_arg.shape[-1] != 128
             )
         )
+        if token_order is not None and not (
+            vmem_io
+            and live_views is not None
+            and return_lse
+            and lse_lane_dense
+            and not lse_fill
+            and send_recv_in is None
+        ):
+            raise ValueError(
+                "token_order needs a live-group call with q, q_pe and the output "
+                "in VMEM and a lane-dense lse"
+            )
         if vmem_io:
             in_specs[0] = pl.BlockSpec(memory_space=pltpu.VMEM)  # q
             if split_q:
@@ -6030,6 +6241,17 @@ def sparse_attention_chunk(
                 out_specs[0] = pl.BlockSpec(memory_space=pltpu.VMEM)  # o
             else:
                 out_specs = pl.BlockSpec(memory_space=pltpu.VMEM)
+            if token_order is not None:
+                # Read and written row by row in token order.
+                if q_rope:
+                    in_specs[3 + int(split_q)] = pl.BlockSpec(
+                        memory_space=pltpu.VMEM
+                    )  # rope table
+                out_specs[1] = pl.BlockSpec(memory_space=pltpu.VMEM)  # lse
+                # The aliased lse input: rows no step writes keep it.
+                in_specs[
+                    3 + int(split_q) + int(q_rope) + 2 * int(live_views is not None)
+                ] = pl.BlockSpec(memory_space=pltpu.VMEM)
         if split_q:
             # q_pe double buffer; the last scratch ref (but for bq_stage_ref / "pair").
             # "q128": only the 128 lanes `load_bq` reads.
@@ -6118,6 +6340,8 @@ def sparse_attention_chunk(
         )
         if live_views is not None:
             scalar_prefetches += (group_tab,)
+        if token_order is not None:
+            scalar_prefetches += (token_order,)
         kernel_body = functools.partial(
             _attention_kernel,
             sm_scale=sm_scale,
@@ -6155,10 +6379,30 @@ def sparse_attention_chunk(
                 body_levers=tuple(group_levers),
             )
 
-            def kernel_body(kv_lens_ref, bounds_ref, sem_ids_ref, tab_ref, *rest):
-                return group_body(
-                    kv_lens_ref, bounds_ref, sem_ids_ref, *rest, group_tab_ref=tab_ref
-                )
+            if token_order is not None:
+
+                def kernel_body(
+                    kv_lens_ref, bounds_ref, sem_ids_ref, tab_ref, perm_ref, *rest
+                ):
+                    return group_body(
+                        kv_lens_ref,
+                        bounds_ref,
+                        sem_ids_ref,
+                        *rest,
+                        group_tab_ref=tab_ref,
+                        token_perm_ref=perm_ref,
+                    )
+
+            else:
+
+                def kernel_body(kv_lens_ref, bounds_ref, sem_ids_ref, tab_ref, *rest):
+                    return group_body(
+                        kv_lens_ref,
+                        bounds_ref,
+                        sem_ids_ref,
+                        *rest,
+                        group_tab_ref=tab_ref,
+                    )
 
         scope_name = (
             f"MLA-{cache_layout}-p_{cache_kv_rope.shape[1]}-"
@@ -6340,6 +6584,8 @@ def sparse_attention_chunk(
             ]
         if out_vmem:
             unpinned = ("lse", "q", "q_pe") if q_vmem else ("lse",)
+            if token_order is not None:
+                unpinned += ("tab",)
             operands = [
                 x if r in unpinned else pltpu.with_memory_space_constraint(x, pltpu.HBM)
                 for x, r in zip(operands, roles)
