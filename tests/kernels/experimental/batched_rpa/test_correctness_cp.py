@@ -197,6 +197,29 @@ ref_attention = ref_ragged_paged_attention
 
 jax.config.parse_flags_with_absl()
 
+# Decode, chunked-prefill and prefill sequences, (q_len, kv_len), for the
+# two-phase DCP tests.
+_MIXED_ENGINE_SEQ_LENS = [
+    # Decode cases (q=1)
+    (1, 51),  # prefix < local_page (50 < 128, rank 1 has 0 tokens)
+    (1, 181),  # local_page < prefix < super_page (180, asymmetric tokens)
+    (1, 257),  # prefix = super_page (256, exact page alignment)
+    (1, 258),  # prefix = super_page + 1 (257, super_page boundary cross)
+    (1, 1025),  # large prefix (1024)
+    # Chunked prefill (1 < q < kv)
+    (3, 1024),  # q < bq_sz (3 < 128) with large prefix
+    (63, 200),  # partial Q tile and partial KV pages
+    (128, 512),  # exact 1 Q tile (128)
+    (129, 641),  # Q tile boundary cross (128 + 1)
+    (250, 750),  # multiple unaligned Q tiles
+    # Pure prefill (q = kv, prefix = 0)
+    (1, 1),  # single token
+    (127, 127),  # q < bq_sz
+    (128, 128),  # exact 1 Q tile
+    (129, 129),  # Q tile boundary cross (128 + 1)
+    (513, 513),  # multiple Q tiles with unaligned tail
+]
+
 
 @jtu.with_config(jax_numpy_dtype_promotion="standard")
 class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
@@ -208,15 +231,18 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
         kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
         rtol: float = 1e-1,
         atol: float = 1e-1,
+        skip_empty_mixed: bool = False,
     ):
         use_seq_on_lane = kv_layout == configs.KVLayout.SEQ_ALONG_LANE
         _new_tokens_only_kwargs = {
             "attention_scope": configs.AttentionScope.NEW_TOKENS_ONLY,
             "kv_layout": kv_layout,
+            "skip_empty_mixed": skip_empty_mixed,
         }
         _cache_only_kwargs = {
             "attention_scope": configs.AttentionScope.CACHE_ONLY,
             "kv_layout": kv_layout,
+            "skip_empty_mixed": skip_empty_mixed,
         }
 
         # Init data
@@ -528,31 +554,31 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
         num_heads: tuple[int, int],
         kv_layout: configs.KVLayout,
     ):
-        seq_lens = [
-            # Decode cases (q=1)
-            (1, 51),  # prefix < local_page (50 < 128, rank 1 has 0 tokens)
-            (1, 181),  # local_page < prefix < super_page (180, asymmetric tokens)
-            (1, 257),  # prefix = super_page (256, exact page alignment)
-            (1, 258),  # prefix = super_page + 1 (257, super_page boundary cross)
-            (1, 1025),  # large prefix (1024)
-            # Chunked prefill (1 < q < kv)
-            (3, 1024),  # q < bq_sz (3 < 128) with large prefix
-            (63, 200),  # partial Q tile and partial KV pages
-            (128, 512),  # exact 1 Q tile (128)
-            (129, 641),  # Q tile boundary cross (128 + 1)
-            (250, 750),  # multiple unaligned Q tiles
-            # Pure prefill (q = kv, prefix = 0)
-            (1, 1),  # single token
-            (127, 127),  # q < bq_sz
-            (128, 128),  # exact 1 Q tile
-            (129, 129),  # Q tile boundary cross (128 + 1)
-            (513, 513),  # multiple Q tiles with unaligned tail
-        ]
+        seq_lens = _MIXED_ENGINE_SEQ_LENS
         self._test_two_phase_attention_mixed_engine(
             seq_lens=seq_lens,
             cp_group_size=cp_group_size,
             num_heads=num_heads,
             kv_layout=kv_layout,
+        )
+
+    @parameterized.product(
+        kv_layout=[
+            configs.KVLayout.HEAD_ALONG_SUBLANE,
+            configs.KVLayout.SEQ_ALONG_LANE,
+        ],
+    )
+    def test_two_phase_attention_mixed_engine_skip_empty_mixed(
+        self, kv_layout: configs.KVLayout
+    ):
+        """Both DCP passes with skip_empty_mixed: MIXED runs under its cond."""
+        seq_lens = _MIXED_ENGINE_SEQ_LENS
+        self._test_two_phase_attention_mixed_engine(
+            seq_lens=seq_lens,
+            cp_group_size=2,
+            num_heads=(4, 2),
+            kv_layout=kv_layout,
+            skip_empty_mixed=True,
         )
 
     @parameterized.product(
