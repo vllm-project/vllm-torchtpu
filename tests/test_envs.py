@@ -49,6 +49,8 @@ def vllm_config():
     config.parallel_config.prefill_context_parallel_size = 1
     config.parallel_config.pipeline_parallel_size = 1
     config.kv_transfer_config = None
+    config.ec_transfer_config = None
+    config.is_mm_encoder_only = False
     return config
 
 
