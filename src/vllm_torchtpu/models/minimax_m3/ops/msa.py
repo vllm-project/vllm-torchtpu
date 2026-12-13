@@ -35,6 +35,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_dcp_fused,
     msa_dcp_gather,
     msa_dcp_heads,
+    msa_dcp_owner_write,
     msa_fp4,
     msa_indexer,
 )
@@ -719,6 +720,180 @@ def _get_dcp_rows_gather_op(
         )
     else:
         op.register_fake(lambda dcp_rank, x: x.new_empty((dcp, *x.shape)))
+    return op
+
+
+def owner_write_takes(
+    num_tokens: int,
+    k: torch.Tensor,
+    index_k: torch.Tensor,
+    kv_cache: torch.Tensor,
+    scale_cache: torch.Tensor,
+    *,
+    kv_heads: int,
+    kv_head_replicas: int,
+    scale_row0: int,
+    queries_prerotated: bool,
+) -> bool:
+    """Whether a DCP-attention decode step writes its K/V by
+    `_get_dcp_owner_write_op` (`msa_dcp_owner_write.routes`) instead of
+    all-gathering them for the write; the shape checks of
+    `msa_dcp_owner_write.fits`, on the torch operands. Pre-rotated queries
+    only: neither replaced op then rotates them."""
+    head_dim = k.shape[-1]
+    return (
+        kv_heads > 1
+        and msa_dcp_owner_write.routes(num_tokens)
+        and msa_fp4.queries_prerotated(queries_prerotated, num_tokens)
+        and num_tokens % (kv_head_replicas * msa_dcp_owner_write.CHUNK) == 0
+        and k.dtype == torch.bfloat16
+        and kv_cache.dtype == torch.uint8
+        and head_dim == index_k.shape[-1] == 128
+        and scale_row0 + 2 * kv_heads <= min(scale_cache.shape[1], 128)
+    )
+
+
+def _owner_rows(
+    tensors: tuple[torch.Tensor, ...], kv_head_replicas: int, dcp_rank: torch.Tensor
+) -> torch.Tensor:
+    """This rank's part of its KV head's lane-dense rows ``[T / replicas, n *
+    D]`` of ``n`` tensors ``[T, 1, D]``: the block `_gather_group_rows` sends."""
+    num_tokens, _, head_dim = tensors[0].shape
+    rows = torch.cat(tensors, dim=-1)
+    part = num_tokens // kv_head_replicas
+    rows = rows.view(kv_head_replicas, part, len(tensors) * head_dim)
+    return torch.index_select(rows, 0, dcp_rank % kv_head_replicas)[0].contiguous()
+
+
+@functools.cache
+def _get_dcp_owner_write_op(
+    dcp: int, kv_head_replicas: int, scale_row0: int, full: bool, with_q: bool
+) -> Callable[..., Any]:
+    """`msa_dcp_owner_write.owner_write` as an SPMD op over the DCP mesh:
+    ``(dcp_rank, rows, index_k[, q], kv_cache, index_cache, scale_cache,
+    seq_lens, block_tables, query_start_loc)`` -> the caches (donated), then
+    the gathered index queries ``[dcp, T / replicas, D]`` when `full` (rows
+    ``[k | v | index_q]``, else ``[k | v]``), then the gathered query heads
+    ``[dcp, *q.shape]`` when `with_q`."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh
+
+    mesh = get_or_create_dcp_mesh()
+    sharded, replicated = PartitionSpec(DCP_AXIS_NAME), PartitionSpec()
+    peers = _dcp_chip_peers(mesh, dcp)
+    min_bytes = envs.TPU_MINIMAX_M3_DCP_GATHER_PARTNERS_MIN_BYTES
+    nq = int(with_q)
+    specs = (sharded,) * (6 + nq) + (replicated,) * 3
+    num_out = 3 + int(full) + nq
+
+    def body(rank, rows, index_k, *rest):
+        q, (kv_cache, index_cache, scale_cache, seq_lens, tables, qsl) = (
+            rest[:nq],
+            rest[nq:],
+        )
+        head_dim = index_k.shape[-1]
+        extras = ((rows[:, 2 * head_dim :],) if full else ()) + tuple(q)
+        out_bytes = dcp * sum(x.size * x.dtype.itemsize for x in extras)
+        return msa_dcp_owner_write.owner_write(
+            rows[:, : 2 * head_dim],
+            index_k,
+            extras,
+            kv_cache,
+            index_cache,
+            msa_fp4.with_row0(scale_cache, scale_row0),
+            seq_lens,
+            tables,
+            qsl,
+            rank,
+            axis=DCP_AXIS_NAME,
+            dcp=dcp,
+            reps=kv_head_replicas,
+            peers=peers if extras and 0 < min_bytes <= out_bytes else None,
+        )
+
+    sm = jax.shard_map(
+        body,
+        mesh=mesh,
+        in_specs=specs,
+        out_specs=(sharded,) * num_out,
+        check_vma=False,
+    )
+
+    def put(*args):
+        return (jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+
+    # torch_tpu types the op's schema from these annotations.
+    if with_q:
+
+        def _jax(
+            dcp_rank: jax.Array,
+            rows: jax.Array,
+            index_k: jax.Array,
+            q: jax.Array,
+            kv_cache: jax.Array,
+            index_cache: jax.Array,
+            scale_cache: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+        ) -> tuple[jax.Array, ...]:
+            return sm(
+                *put(
+                    dcp_rank, rows, index_k, q, kv_cache, index_cache, scale_cache,
+                    seq_lens, block_tables, query_start_loc,
+                )
+            )  # fmt: skip
+
+    else:
+
+        def _jax(
+            dcp_rank: jax.Array,
+            rows: jax.Array,
+            index_k: jax.Array,
+            kv_cache: jax.Array,
+            index_cache: jax.Array,
+            scale_cache: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+        ) -> tuple[jax.Array, ...]:
+            return sm(
+                *put(
+                    dcp_rank, rows, index_k, kv_cache, index_cache, scale_cache,
+                    seq_lens, block_tables, query_start_loc,
+                )
+            )  # fmt: skip
+
+    _jax.__annotations__["return"] = tuple[(jax.Array,) * num_out]
+    name = "pallas::minimax_m3_msa_dcp_owner_write_dcp{}_r{}{}{}{}".format(
+        dcp,
+        kv_head_replicas,
+        "_full" if full else "",
+        "_q" if with_q else "",
+        f"_sr{scale_row0}" if scale_row0 else "",
+    )
+    first_cache = 3 + nq
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        name,
+        _jax,
+        mesh=mesh,
+        donate_argnums=(first_cache, first_cache + 1, first_cache + 2),
+        input_partition_specs=specs,
+        output_partition_specs=(sharded,) * num_out,
+    )
+
+    def _fake(dcp_rank, rows, index_k, *args):
+        q, caches = args[:nq], args[nq : nq + 3]
+        out = [torch.empty_like(c) for c in caches]
+        if full:
+            head_dim = index_k.shape[-1]
+            out.append(rows.new_empty((dcp, rows.shape[0], head_dim)))
+        out += [x.new_empty((dcp, *x.shape)) for x in q]
+        return tuple(out)
+
+    op.register_fake(_fake)
     return op
 
 
@@ -1511,6 +1686,58 @@ def _get_msa_dcp_fp4_op(
         )
 
     score_op.register_fake(_score_fake)
+
+    def _score_owned_jax(
+        index_q_parts: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        dcp_rank: jax.Array,
+        q: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        # `_score_jax` over caches the owner write already holds the step's
+        # writes in (`_get_dcp_owner_write_op`), whose gathered index queries
+        # ``[dcp, T / replicas, D]`` are the group's head-major [G, T, D].
+        head_dim = index_q_parts.shape[-1]
+        index_q = index_q_parts.reshape(kv_heads, -1, head_dim).transpose(1, 0, 2)
+        rotated = msa_fp4.queries_prerotated(queries_prerotated, q.shape[0])
+        packed = msa_dcp.candidates_dcp(
+            index_q,
+            index_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            block_size=msa.page_size(index_cache),
+            topk=topk,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+            rank=dcp_rank,
+            dcp=dcp,
+            scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
+            decode_rows=decode_rows,
+            index_q_rotated=rotated,
+        )
+        return packed, msa_fp4.rotate_queries_unless(q, rotated)
+
+    score_owned_op = None
+    if kv_heads > 1:
+        score_owned_op = pallas.jax_op(
+            f"pallas::minimax_m3_msa_dcp_fp4_score_owned_{suffix}", _score_owned_jax
+        )
+        score_owned_op.register_fake(
+            lambda parts, *args: (
+                torch.empty(
+                    (parts.shape[0] * parts.shape[1] // kv_heads, kv_heads * 2 * topk),
+                    dtype=torch.float32,
+                    device=parts.device,
+                ),
+                torch.empty_like(args[-1]),
+            )
+        )
     score_hm_op = None
     if kv_heads > 1 and envs.TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR:
         score_hm_op = pallas.jax_op(
@@ -1575,6 +1802,17 @@ def _get_msa_dcp_fp4_op(
         else None
     )
     pallas_rows = msa_dcp_gather.token_ranges(envs.TPU_MINIMAX_M3_DCP_PALLAS_GATHER)
+    # TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE: (Full layer, query heads riding) ->
+    # the owner write op (`owner_write_takes` picks the steps).
+    owner_ops = {}
+    if kv_heads > 1 and envs.TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE:
+        owner_ops = {
+            (full, with_q): _get_dcp_owner_write_op(
+                dcp, kv_head_replicas, scale_row0, full, with_q
+            )
+            for full in (False, True)
+            for with_q in (False, True)
+        }
     rows_gather_op = (
         _get_dcp_rows_gather_op(dcp)
         if kv_heads > 1 and ("rows" in pallas_rows or "shared" in pallas_rows)
@@ -1927,7 +2165,45 @@ def _get_msa_dcp_fp4_op(
             and msa_fp4.queries_prerotated(queries_prerotated, num_tokens)
             else q
         )
-        if shared:
+        owner_write = bool(owner_ops) and owner_write_takes(
+            num_tokens,
+            k,
+            index_k,
+            kv_cache,
+            scale_cache,
+            kv_heads=kv_heads,
+            kv_head_replicas=kv_head_replicas,
+            scale_row0=scale_row0,
+            queries_prerotated=queries_prerotated,
+        )
+        if shared and owner_write:
+            # Shared layer, several KV heads: each token's K/V rows to the
+            # rank storing them, written there (the riding query heads
+            # gathered in the same call), and the Full layer's candidates.
+            with_q = q_rides_rows and msa_dcp_gather.routes("shared", num_tokens)
+            rows = _owner_rows((k, v), kv_head_replicas, dcp_rank)
+            q_in = (q_wire.transpose(0, 1).contiguous(),) if with_q else ()
+            new_kv_cache, new_index_cache, new_scale_cache, *gathered = (
+                owner_ops[False, with_q](
+                    dcp_rank,
+                    rows,
+                    index_k,
+                    *q_in,
+                    kv_cache,
+                    index_cache,
+                    scale_cache,
+                    metadata.seq_lens,
+                    metadata.block_tables,
+                    metadata.query_start_loc,
+                )
+            )
+            if gathered:
+                q_all = gathered[0].reshape(-1, num_tokens, q.shape[2])
+                q_all = q_all.transpose(0, 1)
+            # The layout the replaced write op handed on (its q, pre-rotated).
+            q = q.contiguous()
+            candidates = index_reuse["candidates"]
+        elif shared:
             # Shared layer, several KV heads: the group's K/V only (no index
             # queries), the writes, and the Full layer's local candidates.
             with_q = q_rides_rows and msa_dcp_gather.routes("shared", num_tokens)
@@ -2144,6 +2420,33 @@ def _get_msa_dcp_fp4_op(
                 )
             if kvq is not None:
                 score, score_in = score_hm_op, (kvq,)
+            elif owner_write:
+                # Each token's K/V rows to the rank storing them, written
+                # there; the index queries (and riding query heads) gathered
+                # in the same call; the scoring op then only scores.
+                with_q = q_rides_rows and msa_dcp_gather.routes("rows", num_tokens)
+                rows = _owner_rows((k, v, index_q), kv_head_replicas, dcp_rank)
+                q_in = (q_wire.transpose(0, 1).contiguous(),) if with_q else ()
+                owner_op = owner_ops[True, with_q]
+                new_kv_cache, new_index_cache, new_scale_cache, *gathered = (
+                    owner_op(
+                        dcp_rank,
+                        rows,
+                        index_k,
+                        *q_in,
+                        kv_cache,
+                        index_cache,
+                        scale_cache,
+                        metadata.seq_lens,
+                        metadata.block_tables,
+                        metadata.query_start_loc,
+                    )
+                )
+                index_parts, *gathered = gathered
+                if gathered:
+                    q_all = gathered[0].reshape(-1, num_tokens, q.shape[2])
+                    q_all = q_all.transpose(0, 1)
+                score, score_in = score_owned_op, (index_parts,)
             else:
                 if kv_heads > 1:
                     with_q = q_rides_rows and msa_dcp_gather.routes(
@@ -2171,19 +2474,32 @@ def _get_msa_dcp_fp4_op(
                 # do not share the links.
                 q, gathered = q_fence(q.contiguous(), score_in[0])
                 score_in = (gathered, *score_in[1:])
-            new_kv_cache, new_index_cache, new_scale_cache, candidates, q = score(
-                *score_in,
-                index_k,
-                kv_cache,
-                index_cache,
-                scale_cache,
-                metadata.seq_lens,
-                metadata.block_tables,
-                metadata.query_start_loc,
-                metadata.request_distribution,
-                dcp_rank,
-                q.contiguous(),
-            )
+            if score is score_owned_op:
+                candidates, q = score(
+                    *score_in,
+                    new_index_cache,
+                    new_scale_cache,
+                    metadata.seq_lens,
+                    metadata.block_tables,
+                    metadata.query_start_loc,
+                    metadata.request_distribution,
+                    dcp_rank,
+                    q.contiguous(),
+                )
+            else:
+                new_kv_cache, new_index_cache, new_scale_cache, candidates, q = score(
+                    *score_in,
+                    index_k,
+                    kv_cache,
+                    index_cache,
+                    scale_cache,
+                    metadata.seq_lens,
+                    metadata.block_tables,
+                    metadata.query_start_loc,
+                    metadata.request_distribution,
+                    dcp_rank,
+                    q.contiguous(),
+                )
         if index_reuse is not None and not shared and kv_heads > 1:
             index_reuse["candidates"] = candidates
         kv_cache.copy_(new_kv_cache)
