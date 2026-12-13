@@ -81,7 +81,7 @@ def deinterleave_lane(val: jax.Array) -> tuple[jax.Array, jax.Array]:
     return lhs, rhs
 
 
-def apply_act_fn(acc: jax.Array, fuse_act: str | None):
+def apply_act_fn(acc: jax.Array, fuse_act: str | None, packed: bool = False):
     """Applies a fused activation function to the accumulator.
 
     This function is used when an activation function is fused with the matrix
@@ -91,6 +91,9 @@ def apply_act_fn(acc: jax.Array, fuse_act: str | None):
     Args:
         acc: The accumulator array, with the last dimension being 2 * tile_n.
         fuse_act: The name of the activation function to apply.
+        packed: Gate and up share one lane tile: gate in the low half of the
+            last dimension, up in the high half. Otherwise they alternate in
+            whole lane tiles (`interleave_lane`).
 
     Returns:
         The result of applying the activation function.
@@ -102,7 +105,11 @@ def apply_act_fn(acc: jax.Array, fuse_act: str | None):
     if fuse_act is None:
         return acc
 
-    acc_gate, acc_up = deinterleave_lane(acc)
+    if packed:
+        half = acc.shape[-1] // 2
+        acc_gate, acc_up = acc[..., :half], acc[..., half:]
+    else:
+        acc_gate, acc_up = deinterleave_lane(acc)
     match fuse_act:
         case "silu":
             return jax.nn.silu(acc_gate) * acc_up
@@ -294,6 +301,24 @@ class GmmConfigs:
         else:
             return self.dims.size_n // 2
 
+    @property
+    def packs_gate_up(self) -> bool:
+        """Whether the fused gate and up halves share one lane tile.
+
+        A half narrower than a lane tile is not padded to one: the rhs holds
+        [gate | up] in a single tile, which one block reads whole, and the
+        activation splits it in the middle.
+        """
+        return (
+            self.fuse_act is not None
+            and self.out_size_n % pltpu.get_tpu_info().num_lanes != 0
+        )
+
+    @property
+    def rhs_tile_n(self) -> int:
+        """Columns of one rhs block: both halves when they share a lane tile."""
+        return 2 * self.tiles.tile_n if self.packs_gate_up else self.tiles.tile_n
+
 
 TileFn = Callable[[Dimensions, InputConfigs, InputConfigs, int, str | None], TileSizes]
 
@@ -360,19 +385,19 @@ def generate_block_specs(
     )
 
     rhs_weight_spec = pl.BlockSpec(
-        (None, cfgs.tiles.tile_k, cfgs.tiles.tile_n),
+        (None, cfgs.tiles.tile_k, cfgs.rhs_tile_n),
         index_map.rhs_weight_index_map,
         pipeline_mode=pl.Buffered(buffer_count=3),
     )
     rhs_scale_block_spec = rhs_bias_block_spec = None
     if cfgs.rhs_cfgs.has_bias:
         rhs_bias_block_spec = pl.BlockSpec(
-            (None, 1, cfgs.tiles.tile_n),
+            (None, 1, cfgs.rhs_tile_n),
             index_map.rhs_bias_index_map,
         )
     if cfgs.rhs_cfgs.has_scale:
         rhs_scale_block_spec = pl.BlockSpec(
-            (None, cfgs.num_quant_blocks_per_tile_k, 1, cfgs.tiles.tile_n),
+            (None, cfgs.num_quant_blocks_per_tile_k, 1, cfgs.rhs_tile_n),
             index_map.rhs_scale_index_map,
         )
 
@@ -572,7 +597,7 @@ def inner_kernel(
                 tiled_rhs_bias = tiled_rhs_ref.get_bias()
                 acc += tiled_rhs_bias.astype(acc.dtype)
 
-            acc = apply_act_fn(acc, cfgs.fuse_act)
+            acc = apply_act_fn(acc, cfgs.fuse_act, packed=cfgs.packs_gate_up)
 
             # Mask out rows that does not belong to the current group.
             iota = lax.broadcasted_iota(jnp.int32, acc.shape, 0)
@@ -745,7 +770,7 @@ def fill_metadata(
 
 def zero_out_start(
     out_ref: jax.Array,  # [size_m, size_n]
-    zero_ref: jax.Array,  # [tile_zero_m, num_lanes]
+    zero_ref: jax.Array,  # [tile_zero_m, min(num_lanes, size_n)]
     semaphore_ref: jax.Array,  # [1]
     metadata_ref: MetadataRef,
     num_gm: jax.Array,
@@ -755,10 +780,11 @@ def zero_out_start(
     """Zero out output rows that are not used in the computation."""
 
     num_lanes = pltpu.get_tpu_info().num_lanes
-    assert num_lanes == zero_ref.shape[-1]
+    zero_cols = zero_ref.shape[-1]
+    assert zero_cols == min(num_lanes, out_ref.shape[-1])
     zero_ref[...] = jnp.zeros_like(zero_ref)
 
-    zero_dma = zero_ref.reshape(-1, dims.size_lhs_sublane, num_lanes)
+    zero_dma = zero_ref.reshape(-1, dims.size_lhs_sublane, zero_cols)
     out_dma = out_ref.reshape(-1, dims.size_lhs_sublane, out_ref.shape[-1])
     row_size = zero_dma.shape[0]
 
@@ -781,8 +807,8 @@ def zero_out_start(
         dma_size = dma_end - dma_start
 
         # Static loop. Will be unrolled during compile time.
-        for n_start in range(0, out_dma.shape[-1], num_lanes):
-            n_end = n_start + num_lanes
+        for n_start in range(0, out_dma.shape[-1], zero_cols):
+            n_end = n_start + zero_cols
             pltpu.make_async_copy(
                 src_ref=zero_dma.at[pl.ds(0, dma_size)],
                 dst_ref=out_dma.at[pl.ds(dma_start, dma_size), :, n_start:n_end],
@@ -832,7 +858,7 @@ def kernel_main(
     partial_out_ref: jax.Array,  # [size_lhs_sublane, tile_n]
     acc_ref: jax.Array,  # [tile_m, tile_n]
     metadata_ref: MetadataRef,
-    zero_ref: jax.Array | None,  # [tile_zero_m, num_lanes]
+    zero_ref: jax.Array | None,  # [tile_zero_m, min(num_lanes, size_n)]
     semaphore_ref: jax.Array | None,  # [1]
     *,
     cfgs: GmmConfigs,
@@ -891,7 +917,7 @@ def kernel_main(
 
     (lhs_spec, rhs_spec), out_spec = generate_block_specs(metadata_ref, cfgs)
 
-    if cfgs.fuse_act is not None:
+    if cfgs.fuse_act is not None and not cfgs.packs_gate_up:
         rhs_up_ref = jax.tree.map(lambda x: x.at[..., cfgs.out_size_n :], rhs_ref)
         rhs_ref = FusedWeightsRef(gate=rhs_ref, up=rhs_up_ref)
 
@@ -966,8 +992,18 @@ def calculate_tiling(
     # Initialize tile_k and tile_n to their maximum valid values.
     num_k_tiles = num_n_tiles = 1
     num_lanes = pltpu.get_tpu_info().num_lanes
-    tile_k = align_to(dims.size_k, num_lanes)
-    tile_n = align_to(size_n_per_rhs, num_lanes)
+    # A contracting dimension narrower than a lane tile is one whole block,
+    # so the lhs and rhs blocks never overhang their arrays.
+    if dims.size_k < num_lanes:
+        tile_k = dims.size_k
+    else:
+        tile_k = align_to(dims.size_k, num_lanes)
+    if fuse_act is not None and size_n_per_rhs % num_lanes != 0:
+        # Gate and up share one lane tile (GmmConfigs.packs_gate_up); the
+        # block spans both halves, so n is not split.
+        tile_n = size_n_per_rhs
+    else:
+        tile_n = align_to(size_n_per_rhs, num_lanes)
 
     def _gmm_vmem_estimate(tm: int, tn: int, tk: int) -> int:
         # 1. LHS tile (double-buffered HBM load)
@@ -1087,10 +1123,11 @@ def validate_inputs(
     size_lhs_sublane = _get_lhs_sublane_size(lhs.dtype, size_m)
     if fuse_act is not None:
         num_lanes = pltpu.get_tpu_info().num_lanes
-        if size_n % (2 * num_lanes) != 0:
+        if size_n % (2 * num_lanes) != 0 and size_n != num_lanes:
             raise ValueError(
                 f"{size_n=} should be divisible by 2 * num_lanes when fuse_act is "
-                "enabled since we need to split n dimension for gate and up."
+                "enabled since we need to split n dimension for gate and up, "
+                "or equal num_lanes when gate and up share one lane tile."
             )
 
     return Dimensions(
@@ -1388,6 +1425,12 @@ def gmm_v2(
     ]
 
     num_lanes = pltpu.get_tpu_info().num_lanes
+    # A packed gate/up output is narrower than a lane tile. It is allocated at
+    # its own width, so every output block spans whole rows.
+    if cfgs.packs_gate_up:
+        out_n = cfgs.out_size_n
+    else:
+        out_n = align_to(cfgs.out_size_n, num_lanes)
     if cfgs.zero_init:
         # TODO(kyuyeunk): Create better heuristics for determining this value.
         target_zero_ref_bytes = 2 * 1024 * 1024
@@ -1407,14 +1450,13 @@ def gmm_v2(
         tile_zero_m = min(tile_zero_m, dims.size_m)
 
         scratch_shapes += [
-            pltpu.VMEM((tile_zero_m, num_lanes), cfgs.out_dtype),
+            pltpu.VMEM((tile_zero_m, min(num_lanes, out_n)), cfgs.out_dtype),
             pltpu.SemaphoreType.DMA((1,)),
         ]
     else:
         scratch_shapes += [None, None]
 
-    aligned_n = align_to(cfgs.out_size_n, num_lanes)
-    out_init = jax.ShapeDtypeStruct((dims.size_m, aligned_n), cfgs.out_dtype)
+    out_init = jax.ShapeDtypeStruct((dims.size_m, out_n), cfgs.out_dtype)
     rhs_weights = WeightsRef(weight=rhs, scale=rhs_scale, bias=rhs_bias)
 
     return pl.pallas_call(
