@@ -1656,7 +1656,9 @@ def _setup_mock_ray_common(
     monkeypatch.setattr(rde2, "get_driver_env_vars", lambda **_kw: {})
     monkeypatch.setattr(rde2, "get_open_port", lambda: 9000)
     if topology is not None:
-        monkeypatch.setattr(rde2, "get_tpu_multihost_topology", lambda _ws: topology)
+        monkeypatch.setattr(
+            rde2, "get_tpu_multihost_topology", lambda _ws, **_kw: topology
+        )
     monkeypatch.setattr(rde2, "MessageQueue", MagicMock())
     return mock_ray
 
@@ -1819,7 +1821,7 @@ def test_multislice_isolates_heterogeneous_and_homogeneous_slices(
         ("9,9,9,9", 8, 2, 4, "2x2x2", "TPU-V5P", "s0", None, "2,2,2,2"),
         ("2,2,2", 8, 2, 4, "2x2x2", "TPU-V5P", "s1_0", None, "2,2,2"),
         ("9,9,9,9", 32, 4, 8, "2x2x8", "TPU-V7X", "s0", None, "9,9,9,9"),
-        (None, 4, 1, 8, "2x4", "TPU-V6E", "s0", "TPU v6e", "2,2,1"),
+        (None, 4, 1, 8, "2x4", "TPU-V6E", "s0", "TPU v7", "2,2,1"),
         ("9,9,9,9", 16, 2, 8, "2x2x2", None, "s0", None, "9,9,9,9"),
         ("9,9,9,9", 8, 1, 8, None, "TPU-V7X", "s0", None, "9,9,9,9"),
     ],
@@ -1930,7 +1932,7 @@ def test_multislice_warns_on_off_slice_topology_fallback(
     ]
     worker_ids = [("s1_0", [c]) for c in range(8)] + [("s1_1", [c]) for c in range(8)]
     with patch.object(rde2.logger, "warning") as mock_warn:
-        _run_init_executor_mocked(
+        actors = _run_init_executor_mocked(
             monkeypatch,
             executor=_make_executor(
                 world_size=16, tp_size=16, placement_group=MagicMock()
@@ -1942,12 +1944,216 @@ def test_multislice_warns_on_off_slice_topology_fallback(
             current_ip=driver_ip,
             topology=None,
         )
+    for actor in actors:
+        assert (
+            actor.initialize_worker.remote.call_args[0][1]["TORCH_TPU_TOPOLOGY"]
+            == "4,4,1"
+        )
     formatted = [c.args[0] % c.args[1:] for c in mock_warn.call_args_list]
     assert len(formatted) == int(expect_warning)
     assert all(
-        "Off-slice driver" in msg and "'slice-1'" in msg and "2,2,4,2" in msg
+        "Off-slice driver" in msg and "'slice-1'" in msg and "4,4,1" in msg
         for msg in formatted
     )
+
+
+@pytest.mark.parametrize(
+    (
+        "slice_name",
+        "ws",
+        "hosts",
+        "chips",
+        "label_topo",
+        "accel_types",
+        "driver_id",
+        "driver_device",
+        "expected",
+    ),
+    [
+        (
+            "slice-1",
+            4,
+            1,
+            8,
+            "2x4",
+            ["TPU-V6E"],
+            "cpu_head",
+            RuntimeError("no local TPU"),
+            "2,2,1",
+        ),
+        (
+            "slice-1",
+            4,
+            1,
+            8,
+            "2x4",
+            ["TPU-V5LITEPOD"],
+            "cpu_head",
+            "",
+            "2,2,1",
+        ),
+        (
+            "slice-1",
+            8,
+            1,
+            8,
+            None,
+            ["TPU-V5LITEPOD"],
+            "s0",
+            "TPU v7",
+            "2,4,1",
+        ),
+        (
+            "slice-1",
+            8,
+            1,
+            8,
+            None,
+            ["TPU-V7X"],
+            "cpu_head",
+            "",
+            "2,2,1,2",
+        ),
+        (
+            "slice-1",
+            8,
+            2,
+            4,
+            None,
+            ["TPU-V5P", "TPU-V5P"],
+            "s0",
+            "TPU v7",
+            "2,2,2,2",
+        ),
+        (
+            "slice-1",
+            8,
+            2,
+            4,
+            None,
+            ["TPU-V4", "TPU-V4"],
+            "s0",
+            "TPU v6e",
+            "2,2,2,2",
+        ),
+        (
+            None,
+            8,
+            1,
+            8,
+            None,
+            ["TPU-V7X"],
+            "cpu_head",
+            "",
+            "2,2,1,2",
+        ),
+        (
+            None,
+            4,
+            1,
+            8,
+            None,
+            [None],
+            "s1_0",
+            "TPU v6e",
+            "2,2,1",
+        ),
+        (
+            None,
+            16,
+            2,
+            8,
+            None,
+            ["TPU-V7X", "TPU-V6E"],
+            "s1_0",
+            "TPU v6e",
+            "4,4,1",
+        ),
+    ],
+    ids=[
+        "v6e_partial_slice_cpu_driver",
+        "v5e_partial_slice_cpu_driver",
+        "v5e_missing_topo_v7x_driver",
+        "v7x_missing_topo_cpu_driver",
+        "v5p_missing_topo_v7x_driver",
+        "v4_missing_topo_v6e_driver",
+        "unlabeled_v7x_cpu_driver",
+        "no_accel_label_uses_driver_device_name",
+        "conflicting_accel_labels_falls_back_to_driver",
+    ],
+)
+def test_multislice_topology_fallback_uses_slice_device_name(
+    monkeypatch,
+    slice_name,
+    ws,
+    hosts,
+    chips,
+    label_topo,
+    accel_types,
+    driver_id,
+    driver_device,
+    expected,
+):
+    _clear_tpu_env(monkeypatch)
+    if isinstance(driver_device, Exception):
+        monkeypatch.setattr(
+            TpuPlatform,
+            "get_device_name",
+            lambda: (_ for _ in ()).throw(driver_device),
+        )
+    else:
+        monkeypatch.setattr(TpuPlatform, "get_device_name", lambda: driver_device)
+    nodes = [
+        _node("cpu_head", "10.0.0.1", None),
+        *(
+            [
+                _node(
+                    "s0",
+                    "10.0.0.10",
+                    8,
+                    "slice-0",
+                    "0",
+                    tpu_topology="2x2x1",
+                    accelerator_type="TPU-V7X",
+                )
+            ]
+            if slice_name is not None
+            else []
+        ),
+        *[
+            _node(
+                f"s1_{i}",
+                f"10.0.0.{20 + i}",
+                chips,
+                slice_name,
+                str(i),
+                tpu_topology=label_topo,
+                accelerator_type=accel_types[i],
+            )
+            for i in range(hosts)
+        ],
+    ]
+    bundles = [(i, f"s1_{i}", f"10.0.0.{20 + i}") for i in range(hosts)]
+    driver_ip = {
+        "cpu_head": "10.0.0.1",
+        "s0": "10.0.0.10",
+        "s1_0": "10.0.0.20",
+    }[driver_id]
+    actors = _run_init_executor_mocked(
+        monkeypatch,
+        executor=_make_executor(world_size=ws, tp_size=ws, placement_group=MagicMock()),
+        nodes=nodes,
+        bundles=bundles,
+        worker_tpu_ids=[(f"s1_{idx // chips}", [idx % chips]) for idx in range(ws)],
+        current_node_id=driver_id,
+        current_ip=driver_ip,
+        topology=None,
+    )
+    assert actors
+    for a in actors:
+        assert (
+            a.initialize_worker.remote.call_args[0][1]["TORCH_TPU_TOPOLOGY"] == expected
+        )
 
 
 @pytest.mark.parametrize("dp_rank", [0, 1])
@@ -2129,41 +2335,59 @@ def test_multislice_rejects_invalid_placement_group(
 
 
 @pytest.mark.parametrize(
-    ("slice_name", "expected_regex"),
+    ("slice_name", "num_hosts", "world_size", "dp_size", "expected_regex"),
     [
         (
             "tpu-2x2x2-0",
+            2,
+            8,
+            1,
             r"Expected 8 chips \(world_size=8, dp_size=1\), but TPU slice "
             r"'tpu-2x2x2-0' reports 16 across 2 hosts;.*bundle_label_selector"
             r".*SlicePlacementGroup",
         ),
         (
             None,
+            2,
+            8,
+            1,
             r"Expected 8 chips \(world_size=8, dp_size=1\), but the cluster "
-            r"reports 16 across 2 hosts\.$",
+            r"reports 16 across 2 hosts; label each slice with "
+            r"'ray\.io/tpu-slice-name' to scope to one slice\.$",
+        ),
+        (
+            None,
+            1,
+            2,
+            2,
+            r"Expected 4 chips \(world_size=2, dp_size=2\), but the cluster "
+            r"reports 8 across 1 hosts\.$",
         ),
     ],
-    ids=["named_slice", "unlabeled_cluster"],
+    ids=["named_slice", "unlabeled_multihost_cluster", "unlabeled_single_host_dp"],
 )
 def test_multislice_rejects_partial_slice_on_multihost(
-    monkeypatch, slice_name, expected_regex
+    monkeypatch, slice_name, num_hosts, world_size, dp_size, expected_regex
 ):
     _clear_tpu_env(monkeypatch)
     monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "2,2,2,2")
     topo = "2x2x2" if slice_name else None
     nodes = [
-        _node("w0", "10.0.0.1", 8, slice_name, "0", tpu_topology=topo),
-        _node("w1", "10.0.0.2", 8, slice_name, "1", tpu_topology=topo),
+        _node(f"w{i}", f"10.0.0.{i + 1}", 8, slice_name, str(i), tpu_topology=topo)
+        for i in range(num_hosts)
     ]
     with pytest.raises(ValueError, match=expected_regex):
         _run_init_executor_mocked(
             monkeypatch,
             executor=_make_executor(
-                world_size=8, tp_size=8, placement_group=MagicMock()
+                world_size=world_size,
+                tp_size=world_size,
+                dp_size=dp_size,
+                placement_group=MagicMock(),
             ),
             nodes=nodes,
-            bundles=[(i, "w0", "10.0.0.1") for i in range(8)],
-            worker_tpu_ids=[("w0", [c]) for c in range(8)],
+            bundles=[(i, "w0", "10.0.0.1") for i in range(world_size)],
+            worker_tpu_ids=[("w0", [c]) for c in range(world_size)],
             topology=None,
         )
     rde2.MessageQueue.assert_not_called()
@@ -2277,7 +2501,7 @@ def test_multislice_pg_cleanup_error_preserves_validation_error(monkeypatch):
             1,
             _node("s1_w0", "10.0.0.2", 8, "slice-1", "0"),
             RuntimeError,
-            r"span multiple slices.*bundle_label_selector",
+            r"spans multiple TPU slices.*bundle_label_selector",
         ),
         (
             "cpu_head",
@@ -2291,7 +2515,7 @@ def test_multislice_pg_cleanup_error_preserves_validation_error(monkeypatch):
             2,
             _node("s1_w0", "10.0.0.2", 8, "slice-1", "0"),
             RuntimeError,
-            r"span multiple slices.*bundle_label_selector",
+            r"spans multiple TPU slices.*bundle_label_selector",
         ),
         (
             "s0_w0",

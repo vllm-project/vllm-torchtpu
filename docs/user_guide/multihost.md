@@ -89,10 +89,11 @@ Set `TPU_MULTIHOST_BACKEND=ray` to use the Ray distributed executor across multi
 
 ## Multi-Slice Ray Clusters
 
-When a Ray cluster contains more than one TPU slice labeled with `ray.io/tpu-slice-name`, `RayDistributedExecutorV2` scopes host discovery, topology derivation, and standalone placement groups to one target slice:
+When a Ray cluster contains more than one TPU slice, including multiple single-host TPU nodes, every slice must carry the `ray.io/tpu-slice-name` node label. Without `ray.io/tpu-slice-name`, `RayDistributedExecutorV2` treats all alive TPU nodes as one slice and rejects engines whose `world_size * data_parallel_size` does not match the cluster total. When slices are labeled, `RayDistributedExecutorV2` scopes host discovery, topology derivation, and standalone placement groups to one target slice:
 
 - Host discovery filters `ray.nodes()` to the target slice resolved from the placed placement group bundles, or from the driver node when creating a standalone placement group. Placement groups that span multiple slices or mix labeled and unlabeled nodes fail before actor spawn.
 - For off-slice drivers such as Ray Serve or Ray Data LLM passing an external placement group pinned with `bundle_label_selector` or `SlicePlacementGroup`, `TORCH_TPU_TOPOLOGY` is derived from the target slice's `ray.io/accelerator-type` and `ray.io/tpu-topology` labels when running across the full slice. On-slice drivers keep their existing `TORCH_TPU_TOPOLOGY` environment setting, and unlabeled clusters keep the LWS and IP-sort fallback.
+- When topology resolution falls back to `get_tpu_multihost_topology`, such as for a partial single-host slice or a missing `ray.io/tpu-topology` label, the executor derives the TPU generation from `ray.io/accelerator-type` so CPU-only or heterogeneous TPU drivers select the target slice's map when `TORCH_TPU_TOPOLOGY` is unset.
 - Multi-host slices and data parallel runs with `dp_size > 1` require `world_size * data_parallel_size` to match the target slice's chip count, and all DP engines must run on the same TPU slice.
 - Host discovery reads only TPU hosts currently registered in GCS at launch time; booting slices whose hosts have not all joined fall back to `get_tpu_multihost_topology` rather than guessing from a partial host count.
 
