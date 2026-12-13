@@ -73,6 +73,7 @@ from vllm_torchtpu.core.runner_slot_mamba import (
     check_runner_slot_groups,
     maybe_runner_slot_mamba_spec,
 )
+from vllm_torchtpu.gdn_pool_layout import tpu_physical_block_size
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.kv_cache_materializer import (
     LayerKVCache,
@@ -1673,6 +1674,9 @@ class KVCacheManager:
             device=self.runner.device,
             cache_dtype=self.runner.kv_cache_dtype,
             block_major=block_major,
+            allow_tail_padded_slots=(
+                tpu_physical_block_size(self.runner.vllm_config) is not None
+            ),
         )
         kv_caches = materialized.kv_caches
         self.runner.kv_cache_raw_tensors = materialized.raw_tensors

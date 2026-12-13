@@ -24,6 +24,10 @@ vLLM 0.32 removed it (https://github.com/vllm-project/vllm/pull/57169):
 attention group while it builds metadata. The TPU runner builds its own
 metadata, so ``KernelBlockTable`` keeps the 0.31 behavior for the groups that
 split.
+
+With tail-padded unified-pool slots (TPU_ALLOW_PADDED_FA_SLOTS), a manager
+block spans ``stride > split`` kernel pages: attention uses the first
+``split`` and the rest pad the slot out to one recurrent state.
 """
 
 from __future__ import annotations
@@ -41,24 +45,37 @@ from vllm_torchtpu.runner.vllm_v1.worker.block_table import (
 class KernelBlockTable(BlockTable):
     """A ``BlockTable`` whose rows hold kernel block ids.
 
-    Manager block ``b`` becomes kernel blocks ``b * split .. b * split +
-    split - 1``. ``block_size`` and ``max_num_blocks_per_req`` are in kernel
-    blocks; ``kv_cache_block_size`` is the manager block size.
+    Manager block ``b`` becomes kernel blocks ``b * stride .. b * stride +
+    split - 1``, where ``stride`` (the kernel pages one manager block spans in
+    the pool) is ``split`` unless the slot is tail-padded. ``block_size`` and
+    ``max_num_blocks_per_req`` are in kernel blocks; ``kv_cache_block_size``
+    is the manager block size.
     """
 
     kv_cache_block_size: int
     blocks_per_kv_block: int
+    kernel_blocks_per_slot: int
 
     @classmethod
     def from_block_table(
-        cls, table: BlockTable, kernel_block_size: int
+        cls,
+        table: BlockTable,
+        kernel_block_size: int,
+        kernel_blocks_per_slot: int | None = None,
     ) -> KernelBlockTable:
-        """An empty kernel-block copy of ``table``."""
+        """An empty kernel-block copy of ``table``.
+
+        ``kernel_blocks_per_slot`` defaults to the split; a larger value maps
+        each manager block into a tail-padded slot.
+        """
         split, remainder = divmod(table.block_size, kernel_block_size)
-        if remainder or split < 2:
+        stride = split if kernel_blocks_per_slot is None else kernel_blocks_per_slot
+        if remainder or stride < split or stride < 2:
             raise ValueError(
                 f"kernel_block_size {kernel_block_size} must divide the "
-                f"manager block size {table.block_size} into 2 or more blocks"
+                f"manager block size {table.block_size}, and the slot of "
+                f"{stride} kernel blocks must hold its {split} blocks and "
+                "span 2 or more"
             )
         if table.num_blocks_per_row.any():
             raise RuntimeError("Cannot replace a block table that holds requests.")
@@ -74,25 +91,32 @@ class KernelBlockTable(BlockTable):
         )
         kernel_table.kv_cache_block_size = table.block_size
         kernel_table.blocks_per_kv_block = split
+        kernel_table.kernel_blocks_per_slot = stride
         return kernel_table
 
     def append_row(self, block_ids: list[int], row_idx: int) -> None:
         if not block_ids:
             return
         split = self.blocks_per_kv_block
-        kernel_ids = np.asarray(block_ids, dtype=np.int64)[:, None] * split
+        stride = self.kernel_blocks_per_slot
+        kernel_ids = np.asarray(block_ids, dtype=np.int64)[:, None] * stride
         kernel_ids = kernel_ids + np.arange(split, dtype=np.int64)
         super().append_row(kernel_ids.reshape(-1).tolist(), row_idx)
 
 
 def install_kernel_block_tables(
-    block_tables: MultiGroupBlockTable, kernel_block_sizes: Sequence[int]
+    block_tables: MultiGroupBlockTable,
+    kernel_block_sizes: Sequence[int],
+    slot_block_sizes: Sequence[int | None] | None = None,
 ) -> None:
-    """Give each group whose kernel block is smaller than its manager block a
+    """Give each group whose kernel block is smaller than its manager block,
+    or whose manager block sits in a larger tail-padded slot, a
     ``KernelBlockTable``.
 
     ``kernel_block_sizes`` is ``prepare_kernel_block_sizes`` output, one entry
-    per block table. Call this before any request is added.
+    per block table. ``slot_block_sizes`` optionally gives, per block table,
+    the tokens of pool one manager block spans (None: the manager block
+    size). Call this before any request is added.
     """
     tables = block_tables.block_tables
     if len(kernel_block_sizes) != len(tables):
@@ -100,13 +124,37 @@ def install_kernel_block_tables(
             f"Got {len(kernel_block_sizes)} kernel block sizes for "
             f"{len(tables)} block tables."
         )
-    for gid, (table, kernel_block_size) in enumerate(zip(tables, kernel_block_sizes)):
+    if slot_block_sizes is None:
+        slot_block_sizes = [None] * len(tables)
+    elif len(slot_block_sizes) != len(tables):
+        raise ValueError(
+            f"Got {len(slot_block_sizes)} slot block sizes for "
+            f"{len(tables)} block tables."
+        )
+    for gid, (table, kernel_block_size, slot_block_size) in enumerate(
+        zip(tables, kernel_block_sizes, slot_block_sizes)
+    ):
+        stride = None
+        if slot_block_size is not None and slot_block_size != table.block_size:
+            stride, remainder = divmod(slot_block_size, kernel_block_size)
+            if remainder or slot_block_size < table.block_size:
+                raise ValueError(
+                    f"Block table {gid}: slot of {slot_block_size} tokens is "
+                    f"not whole {kernel_block_size}-token kernel blocks "
+                    f"covering the {table.block_size}-token manager block."
+                )
         if isinstance(table, KernelBlockTable):
-            if table.block_size != kernel_block_size:
+            if table.block_size != kernel_block_size or (
+                stride is not None and table.kernel_blocks_per_slot != stride
+            ):
                 raise ValueError(
                     f"Block table {gid} already splits into "
-                    f"{table.block_size}-token blocks, not {kernel_block_size}."
+                    f"{table.block_size}-token blocks with "
+                    f"{table.kernel_blocks_per_slot} per slot, not "
+                    f"{kernel_block_size} with {stride}."
                 )
             continue
-        if kernel_block_size != table.block_size:
-            tables[gid] = KernelBlockTable.from_block_table(table, kernel_block_size)
+        if kernel_block_size != table.block_size or stride is not None:
+            tables[gid] = KernelBlockTable.from_block_table(
+                table, kernel_block_size, kernel_blocks_per_slot=stride
+            )
