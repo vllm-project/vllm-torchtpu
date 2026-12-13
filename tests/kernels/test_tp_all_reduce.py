@@ -117,6 +117,10 @@ def test_grouped_levels_refuses_a_bad_partition():
         (16, H + 128, k.direct_levels(N_RANKS), False),
         (16, 2048, k.direct_levels(N_RANKS), False),
         (16, H, k.direct_levels(1), False),
+        (512, H, k.grouped_levels(_groups()), True),
+        (1024, H, k.grouped_levels(_groups()), False),
+        (4096, H, k.direct_levels(N_RANKS), False),
+        (4096, H, k.grouped_levels(_groups()), False),
     ],
 )
 def test_supported(m, h, levels, ok):

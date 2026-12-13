@@ -63,6 +63,9 @@ SUM_ROWS = 32
 _MESH = pl.DeviceIdType.MESH
 _VMEM_HEADROOM = 1.5
 _VMEM_SLACK = 4 << 20
+# Scratch the kernel may take; larger row counts (prefill chunks) run the
+# psum instead.
+VMEM_BUDGET = 12 << 20
 
 
 @dataclasses.dataclass(frozen=True)
@@ -139,7 +142,8 @@ class Plan:
 
 
 def supported(m: int, h: int, levels: Levels) -> bool:
-    """Whether every level's blocks are lane aligned and rows whole tiles."""
+    """Whether every level's blocks are lane aligned, rows whole tiles and
+    the scratch within VMEM_BUDGET."""
     if levels.n < 2 or m < TILE_ROWS or m % TILE_ROWS:
         return False
     w = h
@@ -147,7 +151,7 @@ def supported(m: int, h: int, levels: Levels) -> bool:
         if w % g or (w // g) % LANES:
             return False
         w //= g
-    return True
+    return vmem_bytes(Plan(m, h, levels)) <= VMEM_BUDGET
 
 
 def make_plan(m: int, h: int, levels: Levels) -> Plan:
