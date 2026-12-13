@@ -145,7 +145,7 @@ def test_class_candidates_pack_matches_xla(monkeypatch, dcp, q_lens):
     got = run()
     assert got.shape == (t, g * 2 * 16)
     assert (dcp == 8) == any(p is not None for p in packs)
-    monkeypatch.setattr(msa_dcp, "pack_candidates_t", lambda *a, **kw: None)
+    monkeypatch.setattr(msa_dcp, "_pack_t_rows", lambda num_rows: None)
     ref = run()
     np.testing.assert_array_equal(got.view(np.uint32), ref.view(np.uint32))
 

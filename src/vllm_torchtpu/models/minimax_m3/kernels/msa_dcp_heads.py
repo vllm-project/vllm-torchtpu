@@ -1331,6 +1331,7 @@ def _own_selection(candidates, *, dcp, replicas, topk, axis, interpret, max_bloc
     of that share) and the replicas all-gather the merged selections, which
     are 1/8 the candidates' bytes. `max_blocks`: a bound on the block ids
     (a max-length request's blocks)."""
+    candidates = msa_dcp.candidate_rows(candidates)
     num_tokens = candidates.shape[0]
     heads = dcp // replicas
     split = replicas if num_tokens % replicas == 0 else 1
@@ -1375,8 +1376,9 @@ def _run_split_words(candidates, *, replicas, topk, axis, interpret, run, key_bi
     the shares dealt in runs (`key_bits`: as keys, ``[dcp, topk, T /
     replicas]``). None where the send kernel does not tile."""
     send = msa_dcp.send_candidate_words(
-        candidates, topk, replicas, interpret, run=run, key_bits=key_bits
-    )
+        msa_dcp.candidate_rows(candidates), topk, replicas, interpret, run=run,
+        key_bits=key_bits,
+    )  # fmt: skip
     if send is None:
         return None
     return jax.lax.all_to_all(send, axis, 0, 0, tiled=True)
@@ -1384,22 +1386,35 @@ def _run_split_words(candidates, *, replicas, topk, axis, interpret, run, key_bi
 
 def _run_split_keys(
     candidates, exact, *, key_bits, replicas, topk, axis, interpret, run,
-    slot_base, slots,
+    slot_base, slots, rank=None,
 ):  # fmt: skip
     """`merge_candidate_words` with slots of `_run_split_words`' exchange,
     which carries the lists as `msa_dcp.list_keys` where `exact` (a traced
     bool the same on every rank: 2/3 of the words to move and a one-max
-    pick), else as candidate words: the same keys either way."""
+    pick), else as candidate words: the same keys either way. Keys of
+    `msa_dcp.ClassPicks` go straight from the picks (`ClassPicks.send_keys`),
+    rotated per destination: this rank (``rank``, the all-to-all's
+    destination index) undoes its rotation after the merge."""
 
     def exchange(bits):
         def run_exchange(candidates, slot_base):
-            own = _run_split_words(
-                candidates, replicas=replicas, topk=topk, axis=axis,
-                interpret=interpret, run=run, key_bits=bits,
-            )  # fmt: skip
+            send = rotation = None
+            if bits and isinstance(candidates, msa_dcp.ClassPicks):
+                if rank is None:
+                    raise ValueError("keys sent from the picks need the rank")
+                send = candidates.send_keys(replicas, run, bits)
+            if send is None:
+                own = _run_split_words(
+                    candidates, replicas=replicas, topk=topk, axis=axis,
+                    interpret=interpret, run=run, key_bits=bits,
+                )  # fmt: skip
+            else:
+                own = jax.lax.all_to_all(send, axis, 0, 0, tiled=True)
+                rotation = rank * (128 // send.shape[0])
             return msa_dcp.merge_candidate_words(
-                own, topk, interpret, slot_base=slot_base, slots=slots, key_bits=bits
-            )
+                own, topk, interpret, slot_base=slot_base, slots=slots,
+                key_bits=bits, rotation=rotation,
+            )  # fmt: skip
 
         return run_exchange
 
@@ -2325,7 +2340,7 @@ def _head_parallel_attend(
                 functools.partial(
                     _run_split_keys, candidates, cand_keys.exact, key_bits=key_bits,
                     replicas=replicas, topk=topk, axis=axis, interpret=interpret,
-                    run=run,
+                    run=run, rank=rank,
                 ),
                 run,
             )  # fmt: skip
@@ -2461,6 +2476,7 @@ def _attend_and_merge(
         raise ValueError(f"exchanged queries on a {num_tokens}-token DCP step")
     if indexer is not None and small:
         candidates, _ = indexer[0](*indexer[1], scheduling_group_id=None)
+        candidates = msa_dcp.candidate_rows(candidates)
         indexer = None
     fold = small and heads_fold_applies(
         num_tokens, max_num_seqs, decode_rows, head_parallel_min_tokens
@@ -2530,7 +2546,7 @@ def _attend_and_merge(
                     rows_q,
                     kv_cache,
                     scale_cache,
-                    candidates[src_row[:n]],
+                    msa_dcp.candidate_rows(candidates)[src_row[:n]],
                     seq_lens,
                     block_tables,
                     cu_d,

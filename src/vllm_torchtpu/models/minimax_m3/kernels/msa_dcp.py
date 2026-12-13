@@ -42,6 +42,7 @@ queries of the group's heads along with the query heads.
 """
 
 import contextlib
+import dataclasses
 import functools
 from typing import NamedTuple
 
@@ -424,6 +425,12 @@ def candidate_key_bits(score_bits: int | None, num_ids: int) -> int:
     return bits
 
 
+def dense_key_bits(score_bits: int | None, num_cols: int, dcp: int) -> int:
+    """`local_candidates`' key bits for ``num_cols`` columns of a rank's
+    blocks (every block id below ``num_cols * dcp``)."""
+    return candidate_key_bits(score_bits, num_cols * dcp)
+
+
 # `candidate_keys`' stand-in for a -inf score (a finite key: a -inf pattern
 # with id bits would be a NaN), below every real score.
 _NO_SCORE_KEY = -1e38
@@ -551,11 +558,7 @@ def _candidates_kernel_dense(
     widths_ref,
     scores_ref,
     pos_ref,
-    score_out_ref,
-    block_out_ref,
-    s_ref,
-    sem,
-    *,
+    *refs,
     block_size,
     topk,
     init_blocks,
@@ -565,6 +568,7 @@ def _candidates_kernel_dense(
     step,
     num_blocks,
     key_bits=0,
+    keys_out=False,
 ):
     """`_candidates_kernel_t`'s streamed picks of a `_DENSE_ROWS`-row block
     in one pass over its columns instead of `topk`.
@@ -586,10 +590,17 @@ def _candidates_kernel_dense(
     `key_bits` (`candidate_key_bits` of the blocks): each row keeps its
     top-k as `topk` `candidate_keys` of (score, block), so an insertion is
     a max and a min per level instead of a compare and four selects; the
-    scores come out with their low `key_bits` truncated."""
+    scores come out with their low `key_bits` truncated. `keys_out`: the
+    keys themselves come out, in one ``[topk, rows]`` f32 output (``refs``
+    then hold one output ref before the scratch)."""
+    if keys_out:
+        key_out_ref, s_ref, sem = refs
+        rows = key_out_ref.shape[1]
+    else:
+        score_out_ref, block_out_ref, s_ref, sem = refs
+        rows = score_out_ref.shape[1]
     rank = rank_ref[0]
     i = pl.program_id(0)
-    rows = score_out_ref.shape[1]
     sub, lanes = pos_ref.shape
     s = _stream_block(
         widths_ref, scores_ref, s_ref, sem, rows=rows, chunk=chunk, step=step,
@@ -663,6 +674,9 @@ def _candidates_kernel_dense(
         )
     lists = jax.lax.fori_loop(0, clear_pairs, clear_pair, empty)
     lists = jax.lax.fori_loop(2 * clear_pairs, num_groups, group, lists)
+    if keys_out:
+        key_out_ref[...] = jnp.stack(lists).reshape(topk, rows)
+        return
     if key_bits:
         vals, blocks = candidate_key_scores(jnp.stack(lists), key_bits)
     else:
@@ -692,6 +706,7 @@ def _pick_chunk(num_cols: int, pretransposed: bool) -> int:
         "scores_in_hbm",
         "transposed_out",
         "score_bits",
+        "keys_out",
         "interpret",
     ),
 )
@@ -710,8 +725,9 @@ def local_candidates(
     scores_in_hbm: bool = False,
     transposed_out: bool = False,
     score_bits: int | None = None,
+    keys_out: bool = False,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array | None]:
     """This rank's top-k ``(scores [T, topk] f32, blocks [T, topk] i32)``.
 
     With `live_rows` (a traced count), only the row blocks holding rows
@@ -724,6 +740,9 @@ def local_candidates(
     up to a positive factor of the row (`candidate_key_bits`); the streamed
     `_DENSE_ROWS`-row picks then insert keys, and their scores come out with
     the key's low bits truncated, in the same order with the same ties.
+    `keys_out` (with `transposed_out`): where the picks insert keys, they
+    come out as ``(keys [topk, T] f32, None)``, `candidate_keys` with
+    `dense_key_bits` (`candidate_key_scores` gives the scores and blocks).
 
     ``scores [T, 1, P]`` are this rank's block scores (column ``c`` is global
     block ``c * dcp + rank``), or ``[P, T]`` transposed (the large tiles'
@@ -830,12 +849,15 @@ def local_candidates(
             clear_pairs = clear_cols // (2 * _DENSE_SUBLANES)
             if init_blocks:
                 clear_pairs = jnp.zeros_like(clear_pairs)
+            key_bits = dense_key_bits(score_bits, num_cols, dcp)
+            keys_out = keys_out and key_bits > 0
             kernel = functools.partial(
                 _candidates_kernel_dense,
                 chunk=chunk,
                 step=step,
                 num_blocks=num_blocks,
-                key_bits=candidate_key_bits(score_bits, num_cols * dcp),
+                key_bits=key_bits,
+                keys_out=keys_out,
                 **params,
             )
             # As many blocks in flight as fit the budget `_pick_rows` keeps.
@@ -868,6 +890,7 @@ def local_candidates(
             pos_spec = pl.BlockSpec((1, block_rows), lambda i: (0, i))
     else:
         stream = False
+        keys_out = False
         kernel = functools.partial(_candidates_kernel, **params)
         operands = (rank_array(rank), s, p)
         widths_spec = []
@@ -875,7 +898,10 @@ def local_candidates(
         out_spec = pl.BlockSpec((block_rows, topk), lambda i: (i, 0))
         out_dims = (num_tokens + pad, topk)
         scratch = []
-    picked_scores, picked_blocks = tight_vmem.pallas_call(
+    if not (transposed and stream and block_rows == _DENSE_ROWS):
+        keys_out = False
+    out_dtypes = (jnp.float32,) if keys_out else (jnp.float32, jnp.int32)
+    picked = tight_vmem.pallas_call(
         kernel,
         grid=grid,
         in_specs=[
@@ -890,11 +916,8 @@ def local_candidates(
             ),
             pos_spec,
         ],
-        out_specs=[out_spec, out_spec],
-        out_shape=[
-            jax.ShapeDtypeStruct(out_dims, jnp.float32),
-            jax.ShapeDtypeStruct(out_dims, jnp.int32),
-        ],
+        out_specs=[out_spec] * len(out_dtypes),
+        out_shape=[jax.ShapeDtypeStruct(out_dims, d) for d in out_dtypes],
         scratch_shapes=scratch,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",) if live_rows is None else ("arbitrary",),
@@ -903,6 +926,11 @@ def local_candidates(
         interpret=interpret,
         name="minimax_m3_msa_dcp_candidates",
     )(*operands)
+    if keys_out:
+        if not transposed_out:
+            raise ValueError("keys come out transposed")
+        return picked[0][:, :num_tokens], None
+    picked_scores, picked_blocks = picked
     if transposed_out:
         if not transposed:
             raise ValueError(f"{block_rows}-row blocks pick row-major")
@@ -1371,6 +1399,10 @@ def _pack_rows_t_kernel(s_ref, b_ref, o_ref, y_ref):
 _PACK_T_ROWS = (4096, 2048, 1024)
 
 
+def _pack_t_rows(num_rows: int) -> int | None:
+    return next((r for r in _PACK_T_ROWS if num_rows % r == 0), None)
+
+
 def pack_candidates_t(
     scores_t: jax.Array,
     blocks_t: jax.Array,
@@ -1391,7 +1423,7 @@ def pack_candidates_t(
     if 128 % width:
         return None
     g = 128 // width
-    rows = next((r for r in _PACK_T_ROWS if num_rows % r == 0), None)
+    rows = _pack_t_rows(num_rows)
     if rows is None:
         return None
     blocks = num_rows // rows
@@ -1471,6 +1503,337 @@ def gather_row_runs(
         interpret=interpret,
         name="minimax_m3_msa_dcp_row_runs",
     )(*runs, x)
+
+
+def _clamp(i, ref):
+    return jnp.clip(i, 0, ref.shape[0] - 1)
+
+
+def _send_keys_t_kernel(
+    src_ref,
+    len_ref,
+    dst_ref,
+    num_ref,
+    k_hbm,
+    o_ref,
+    q_ref,
+    k_buf,
+    sem,
+    *,
+    key_bits: int,
+    key_bits_in: int,
+    heads: int,
+    split: int,
+    run: int,
+    rotated: bool,
+):
+    """`send_candidate_keys_t` of ``o_ref.shape[2] / 128`` blocks of ``128 *
+    split`` tokens: ``o_ref [heads * split, topk, 128 * blocks]``.
+
+    A share of a block's tokens takes ``group = 128 / (heads * split)``
+    lanes from each of the ``n = heads * split`` source vregs the block
+    spans, so a block is an ``n x n`` exchange of lane groups: one lane
+    gather per source vreg puts its group for output ``k`` at group ``(k +
+    m) % n``, then output ``k`` selects group ``(k + m) % n`` of source
+    ``m`` (distinct groups, no move) and, unless `rotated`, rotates by
+    ``k`` groups. Every (block, 8 keys) of a request is an independent chain
+    of lane moves, all in one basic block, so their latencies overlap.
+
+    A step's first request's source window (``k_buf`` slot ``step % 2``) is
+    copied in during the step before; a request it does not hold (a block
+    shared by requests) copies its own window into slot 2 when it comes."""
+    n = heads * split
+    group = 128 // n
+    topk, width = k_hbm.shape
+    win = k_buf.shape[-1]
+    tokens = 128 * split
+    blocks = o_ref.shape[2] // 128
+    span = blocks * tokens * heads  # source lanes of a step's tokens
+    c = pl.program_id(0)
+    num = num_ref[0]
+
+    def first_request(step, q):
+        # The first request from q that ends past the step's first token.
+        t = step * blocks * tokens
+
+        def before(q):
+            q = _clamp(q, dst_ref)
+            return dst_ref[q] + len_ref[q] <= t
+
+        return jax.lax.while_loop(lambda q: (q < num) & before(q), lambda q: q + 1, q)
+
+    def source(step, q):
+        # Request q's source lane of the step's first token (it may fall
+        # outside the picks for tokens outside the request) and the start of
+        # a window copied from there.
+        q = _clamp(q, dst_ref)
+        start = step * span + heads * (src_ref[q] - dst_ref[q])
+        return start, pl.multiple_of(jnp.clip(start - (start & 127), 0, width - win), 128)
+
+    def copy(slot, base):
+        src = k_hbm.at[:, pl.ds(base, win)]
+        return pltpu.make_async_copy(src, k_buf.at[slot], sem.at[slot])
+
+    @pl.when(c == 0)
+    def _():
+        q_ref[0] = first_request(0, 0)
+        copy(0, source(0, q_ref[0])[1]).start()
+
+    q0 = q_ref[0]
+    slot = c % 2
+
+    @pl.when(c + 1 < pl.num_programs(0))
+    def _():
+        q_ref[0] = first_request(c + 1, q0)
+        copy(1 - slot, source(c + 1, q_ref[0])[1]).start()
+
+    copy(slot, source(c, q0)[1]).wait()
+
+    shape = (8, 128)
+    lane = jax.lax.broadcasted_iota(jnp.int32, shape, 1)
+    gid, slot_lane = lane // group, lane % group
+
+    def token(j, s):
+        # Block token at position s of share j's lanes (runs of `run`).
+        return split * run * (s // run) + run * j + s % run
+
+    # Source m's lane for output k's slot s, placed at group (k + m) % n.
+    gather = []
+    for m in range(n):
+        k = (gid - m) % n
+        gather.append(heads * token(k % split, slot_lane) + k // split)
+    # Output k's block token at each lane (as its lanes come out).
+    out_tok = [
+        token(k % split, (lane - group * k) % 128 if rotated else lane)
+        for k in range(n)
+    ]
+    empty = candidate_keys(jnp.float32(_NO_SCORE_KEY), (1 << key_bits) - 1, key_bits)
+    o_ref[...] = jnp.full(o_ref.shape, jax.lax.bitcast_convert_type(empty, jnp.int32))
+    t0 = c * blocks * tokens
+
+    window = source(c, q0)[1]
+
+    def request(q):
+        start, base = source(c, q)
+        r = start & 127
+        # The lanes of the step's tokens (whole vregs from the one of its
+        # first token), those inside the picks, in the step's window?
+        lo_lane = jnp.maximum(start - r, 0)
+        hi_lane = jnp.minimum(start - r + span + 128, width)
+        inside = (lo_lane >= window) & (hi_lane <= window + win)
+
+        @pl.when(jnp.logical_not(inside))
+        def _():
+            cp = copy(2, base)
+            cp.start()
+            cp.wait()
+
+        at_slot = jnp.where(inside, slot, 2)
+        off = start - r - jnp.where(inside, window, base)  # window lane of token t0
+        lo = dst_ref[q] - t0
+        hi = lo + len_ref[q]
+
+        def chains(aligned):
+            for blk in range(blocks):
+                for sg in range(topk // 8):
+                    keys = []
+                    for v in range(n + (not aligned)):
+                        at = off + 128 * (blk * n + v)
+                        at = pl.multiple_of(jnp.clip(at, 0, win - 128), 128)
+                        rows = (pl.ds(8 * sg, 8), pl.ds(at, 128))
+                        k = k_buf[(at_slot, *rows)]
+                        if key_bits_in != key_bits:
+                            k = list_keys(*candidate_key_scores(k, key_bits_in), key_bits)
+                        k = jax.lax.bitcast_convert_type(k, jnp.int32)
+                        if not aligned:
+                            k = pltpu.roll(k, (128 - r) & 127, 1)
+                        keys.append(k)
+                    if not aligned:
+                        keys = [
+                            jnp.where(lane < 128 - r, keys[m], keys[m + 1])
+                            for m in range(n)
+                        ]
+                    src = [
+                        jnp.take_along_axis(
+                            keys[m], gather[m], axis=1, mode="promise_in_bounds"
+                        )
+                        for m in range(n)
+                    ]
+                    for k in range(n):
+                        x = src[0]
+                        for m in range(1, n):
+                            x = jnp.where(gid == (k + m) % n, src[m], x)
+                        if not rotated:
+                            x = pltpu.roll(x, (128 - group * k) % 128, 1)
+                        tok = out_tok[k] + blk * tokens
+                        at = (k, pl.ds(8 * sg, 8), pl.ds(128 * blk, 128))
+                        o_ref[at] = jnp.where((tok >= lo) & (tok < hi), x, o_ref[at])
+
+        pl.when(r == 0)(lambda: chains(True))
+        pl.when(r != 0)(lambda: chains(False))
+        return q + 1
+
+    jax.lax.while_loop(
+        lambda q: (q < num) & (dst_ref[_clamp(q, dst_ref)] < t0 + blocks * tokens),
+        request,
+        q0,
+    )
+
+
+# Blocks of `128 * split` tokens per `send_candidate_keys_t` grid step: each
+# is independent work that hides the lane moves' latency.
+_SEND_KEYS_T_BLOCKS = (4, 2, 1)
+
+
+def send_candidate_keys_t(
+    keys_t: jax.Array,
+    runs: tuple[jax.Array, jax.Array, jax.Array],
+    num_seqs: jax.Array,
+    num_tokens: int,
+    heads: int,
+    split: int,
+    run: int,
+    key_bits: int,
+    *,
+    key_bits_in: int | None = None,
+    rotated: bool = False,
+    interpret: bool = False,
+) -> jax.Array | None:
+    """`send_candidate_words(rows, topk, split, run=run, key_bits=key_bits)`
+    of the rows that ``gather_row_runs(pack_candidates_t(scores_t,
+    blocks_t), runs, num_tokens)`` would give, straight from the transposed
+    picks' keys ``keys_t [topk, R]`` (`local_candidates`' `keys_out` with
+    `key_bits_in` bits, default `key_bits`; ``heads`` consecutive rows per
+    token): ``[heads * split, topk, num_tokens / split]`` int32 keys. The
+    pack and the row copies transposed the picks to token rows only for the
+    send kernel to transpose them back: here each block of tokens is a lane
+    exchange between vregs. A missing pick's key may carry its block in its
+    id bits (`local_candidates`' keys): it decodes, and merges, as the empty
+    key does.
+
+    ``runs = (src, lengths, dst)``: request ``q``'s tokens ``dst[q] + i``,
+    ``i < lengths[q]``, are packed rows ``src[q] + i`` (`gather_row_runs`),
+    in token order, the first `num_seqs` with rows. Tokens of no run get
+    the empty key. None where the shapes do not tile.
+
+    `rotated`: output ``k``'s lanes come rotated by ``k * 128 / (heads *
+    split)`` (as `jnp.roll`) in every 128-lane tile, which
+    `merge_candidate_words`' `rotation` undoes once the ranks' lists are
+    merged: one rotate per merged vreg instead of one per sent vreg."""
+    topk, width = keys_t.shape
+    n = heads * split
+    part = num_tokens // split
+    if (
+        topk % 8
+        or width % 128
+        or width < 128
+        or 128 % n
+        or (128 // heads) % (split * run)
+        or part * split != num_tokens
+        or part % 128
+    ):
+        return None
+    blocks = next(b for b in _SEND_KEYS_T_BLOCKS if part % (128 * b) == 0)
+    src, lengths, dst = runs
+    win = min(128 * (blocks * split * heads + 1), width)  # a vreg more, off a vreg
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    anywhere = pl.BlockSpec(memory_space=pl.ANY)
+    return pl.pallas_call(
+        functools.partial(
+            _send_keys_t_kernel,
+            key_bits=key_bits,
+            key_bits_in=key_bits if key_bits_in is None else key_bits_in,
+            heads=heads,
+            split=split,
+            run=run,
+            rotated=rotated,
+        ),
+        grid=(part // (128 * blocks),),
+        in_specs=[smem, smem, smem, smem, anywhere],
+        out_specs=pl.BlockSpec((n, topk, 128 * blocks), lambda c: (0, 0, c)),
+        out_shape=jax.ShapeDtypeStruct((n, topk, part), jnp.int32),
+        scratch_shapes=[
+            pltpu.SMEM((1,), jnp.int32),
+            pltpu.VMEM((3, topk, win), jnp.float32),
+            pltpu.SemaphoreType.DMA((3,)),
+        ],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_send_keys_t",
+    )(
+        src,
+        lengths,
+        dst,
+        jnp.reshape(num_seqs, (1,)).astype(jnp.int32),
+        keys_t,
+    )
+
+
+@functools.partial(
+    jax.tree_util.register_dataclass,
+    data_fields=["keys_t", "live", "small_rows", "runs", "num_seqs"],
+    meta_fields=["num_tokens", "heads", "key_bits", "interpret"],
+)
+@dataclasses.dataclass(frozen=True)
+class ClassPicks:
+    """`_class_candidates`' packed candidates before the rows are put together
+    (a pytree: it rides through conds as their operand): the large class's
+    transposed picks as keys ``[topk, R]`` (`local_candidates`' `keys_out`,
+    `key_bits` bits; ``heads`` rows per token, rows below `live` set), the
+    small class's packed rows and every request's run of rows
+    (`gather_row_runs`' ``(src, lengths, dst)``). The candidates exchange of
+    an all-large step sends keys straight from the picks (`send_keys`);
+    everything else takes the rows (`candidate_rows`), which are then built
+    where they are used."""
+
+    keys_t: jax.Array
+    live: jax.Array
+    small_rows: jax.Array
+    runs: tuple[jax.Array, jax.Array, jax.Array]
+    num_seqs: jax.Array
+    num_tokens: int
+    heads: int
+    key_bits: int
+    interpret: bool
+
+    def rows(self) -> jax.Array:
+        """The packed candidates ``[T, G * 2 * topk]`` (padding tokens' rows
+        unset): the large class's packed picks with the small class's rows
+        after them in place, one table to take each request's run from."""
+        num_small = self.small_rows.shape[0]
+        table = pack_candidates_t(
+            *candidate_key_scores(self.keys_t, self.key_bits),
+            self.live,
+            tail_rows=num_small,
+            interpret=self.interpret,
+        )
+        num_large = table.shape[0] - num_small
+        table = jax.lax.dynamic_update_slice(table, self.small_rows, (num_large, 0))
+        return gather_row_runs(table, self.runs, self.num_tokens, interpret=self.interpret)
+
+    def send_keys(self, split: int, run: int, key_bits: int) -> jax.Array | None:
+        """`send_candidate_keys_t` of the picks, `rotated` (valid only where no
+        request is small: the small class's rows are not in the picks)."""
+        return send_candidate_keys_t(
+            self.keys_t,
+            self.runs,
+            self.num_seqs,
+            self.num_tokens,
+            self.heads,
+            split,
+            run,
+            key_bits,
+            key_bits_in=self.key_bits,
+            rotated=True,
+            interpret=self.interpret,
+        )
+
+
+def candidate_rows(candidates: "jax.Array | ClassPicks") -> jax.Array:
+    """Packed candidates ``[T, G * 2 * topk]``, built from `ClassPicks`."""
+    if isinstance(candidates, ClassPicks):
+        return candidates.rows()
+    return candidates
 
 
 def merge_candidates(candidates: jax.Array, topk: int) -> jax.Array:
@@ -1744,14 +2107,27 @@ def buffer_slot(base, block, *, dcp: int, replicas: int, part: int):
     return (j * dcp + block % dcp) * part + logical // replicas
 
 
-def _merge_keys_t(lists: list, topk: int, key_bits: int) -> jax.Array:
+def _merge_keys_t(lists: list, topk: int, key_bits: int, rotation=None) -> jax.Array:
     """`_merge_lists_t` of every rank's `list_keys` ``[topk, Bt]``, each
     sorted descending (`local_candidates`' order): the real keys are
     distinct (distinct blocks), so the picks are the greatest `topk` keys in
     order, merged pairwise as sorted lists (`_merge_sorted_keys`). A pick
     compares each token's keys only, so a list's tokens go ``[Bt / 128,
     128]`` per key, whole vregs: the merge is elementwise. A `topk` that is
-    not a power of two picks one greatest key at a time."""
+    not a power of two picks one greatest key at a time.
+
+    `rotation` (traced lanes, with `send_candidate_keys_t`'s `rotated`): every
+    list's tokens come rotated by it in each 128-lane tile (as `jnp.roll`);
+    the merged keys are rotated back."""
+    num_tokens = lists[0].shape[1]
+    tiles = (num_tokens // _TRANSPOSED_ROWS, _TRANSPOSED_ROWS)
+
+    def unrotate(keys):  # [topk, Bt]
+        if rotation is None:
+            return keys
+        keys = pltpu.roll(keys.reshape(topk, *tiles), -rotation & 127, 2)
+        return keys.reshape(topk, num_tokens)
+
     if not _is_pow2(topk):
         keys = jnp.concatenate(lists, axis=0)
         empty = candidate_keys(
@@ -1762,20 +2138,24 @@ def _merge_keys_t(lists: list, topk: int, key_bits: int) -> jax.Array:
             best = jnp.max(keys, axis=0, keepdims=True)  # [1, Bt]
             out.append(best)
             keys = jnp.where(keys == best, empty, keys)
-        return candidate_key_scores(jnp.concatenate(out, axis=0), key_bits)[1]
-    num_tokens = lists[0].shape[1]
-    tiles = (num_tokens // _TRANSPOSED_ROWS, _TRANSPOSED_ROWS)
+        keys = unrotate(jnp.concatenate(out, axis=0))
+        return candidate_key_scores(keys, key_bits)[1]
     lists = [tuple(x.reshape(topk, *tiles)) for x in lists]
     while len(lists) > 1:
         lists = [
             _merge_sorted_keys(a, b) for a, b in zip(lists[::2], lists[1::2])
         ] + lists[len(lists) & ~1 :]
-    keys = jnp.stack(lists[0]).reshape(topk, num_tokens)
+    keys = unrotate(jnp.stack(lists[0]).reshape(topk, num_tokens))
     return candidate_key_scores(keys, key_bits)[1]
 
 
 def _merge_words_kernel(
-    c_ref, *refs, topk: int, slots: dict | None = None, key_bits: int = 0
+    c_ref,
+    *refs,
+    topk: int,
+    slots: dict | None = None,
+    key_bits: int = 0,
+    rotated: bool = False,
 ):
     """`_merge_kernel_t` of one head's candidate words, slot-major: ``c_ref
     [dcp, 3 * topk // 2, Bt]`` (tokens on lanes, the candidates all-to-all's
@@ -1783,13 +2163,18 @@ def _merge_words_kernel(
     `slots`, ``refs`` is ``(base_ref [1, Bt], o_ref)`` and each pick is
     written as its `buffer_slot` (-1 for no pick or a negative base). With
     `key_bits`, ``c_ref [dcp, topk, Bt]`` holds `list_keys`' bits, each
-    rank's sorted descending (`_merge_keys_t`)."""
+    rank's sorted descending (`_merge_keys_t`); `rotated`: ``refs`` starts
+    with ``rot_ref [1]`` (SMEM), `_merge_keys_t`'s `rotation`."""
     dcp = c_ref.shape[0]
+    rotation = None
+    if rotated:
+        rot_ref, *refs = refs
+        rotation = rot_ref[0]
     if key_bits:
         lists = [
             jax.lax.bitcast_convert_type(c_ref[r], jnp.float32) for r in range(dcp)
         ]
-        picks = _merge_keys_t(lists, topk, key_bits)  # [topk, Bt]
+        picks = _merge_keys_t(lists, topk, key_bits, rotation)  # [topk, Bt]
     else:
         s, b = [], []
         for r in range(dcp):
@@ -1815,6 +2200,7 @@ def merge_candidate_words(
     slot_base: jax.Array | None = None,
     slots: dict | None = None,
     key_bits: int = 0,
+    rotation: jax.Array | None = None,
 ) -> jax.Array:
     """`merge_candidates` of one head's `candidate_words` from every rank,
     slot-major ``[dcp, 3 * topk // 2, T]`` -> selection ``[T, topk]``.
@@ -1823,7 +2209,11 @@ def merge_candidate_words(
     replicas, part``): each pick as its `buffer_slot` from the token's
     base, -1 for no pick or a negative base, computed on the picks while
     they are lane-dense. `key_bits`: the words are `send_candidate_words`'
-    keys ``[dcp, topk, T]``."""
+    keys ``[dcp, topk, T]``. `rotation` (int32, with `key_bits`): the keys
+    come rotated by that many lanes in each 128-lane tile, as `jnp.roll`
+    (`send_candidate_keys_t`'s `rotated`)."""
+    if rotation is not None and not key_bits:
+        raise ValueError("rotated lists are keys")
     dcp, width, num_tokens = words.shape
     # Even blocks of at most `_MERGE_WORDS_BLOCK_TOKENS`, in whole lane tiles.
     blocks = -(-num_tokens // _MERGE_WORDS_BLOCK_TOKENS)
@@ -1831,12 +2221,19 @@ def merge_candidate_words(
     pad = blocks * block_t - num_tokens
     operands = [jnp.pad(words, ((0, 0), (0, 0), (0, pad)))]
     in_specs = [pl.BlockSpec((dcp, width, block_t), lambda i: (0, 0, i))]
+    if rotation is not None:
+        operands.append(jnp.reshape(rotation, (1,)).astype(jnp.int32))
+        in_specs.append(pl.BlockSpec(memory_space=pltpu.SMEM))
     if slot_base is not None:
         operands.append(jnp.pad(slot_base, (0, pad), constant_values=-1)[None])
         in_specs.append(pl.BlockSpec((1, block_t), lambda i: (0, i)))
     out = pl.pallas_call(
         functools.partial(
-            _merge_words_kernel, topk=topk, slots=slots, key_bits=key_bits
+            _merge_words_kernel,
+            topk=topk,
+            slots=slots,
+            key_bits=key_bits,
+            rotated=rotation is not None,
         ),
         grid=((num_tokens + pad) // block_t,),
         in_specs=in_specs,
@@ -2038,10 +2435,11 @@ def _class_candidates(
     scale_row: int | None,
     scheduling_group_id: int | None = None,
     causal: tuple[int, jax.Array, int] | None = None,
-) -> tuple[jax.Array, CandidateKeys | None]:
+) -> tuple["jax.Array | ClassPicks", CandidateKeys | None]:
     """Packed candidates ``[T, G * 2 * topk]`` (`pack_candidates` per head,
-    head-major; the rows of padding tokens, past ``cu_q_lens[-1]``, unset)
-    of a prefill-sized step, and whether they may cross as keys
+    head-major; the rows of padding tokens, past ``cu_q_lens[-1]``, unset;
+    as `ClassPicks` where the large class packs transposed) of a
+    prefill-sized step, and whether they may cross as keys
     (`CandidateKeys`: the large class's scores carry few bits and the step
     has no small-class request; None where they never do): each
     `msa_indexer` tile class picks
@@ -2098,10 +2496,12 @@ def _class_candidates(
     max_num_seqs = q_lens.shape[0]
     seq_of_token = jnp.minimum(seq_id, max_num_seqs - 1)
 
-    def class_picks(scored, block_q, transposed, group, in_hbm, tail_rows=0):
+    def class_picks(scored, block_q, transposed, group, in_hbm, tail_rows=0, unpacked=False):
         """A class's packed picks ``[R / G (+ tail_rows), G * 2 * topk]``
         (rows past its live tiles unset), each token's row in them and each
-        request's offset of its tokens' rows (`first_row`)."""
+        request's offset of its tokens' rows (`first_row`). `unpacked`: where
+        `pack_candidates_t` would pack keyed picks, ``(keys_t, live_rows,
+        key_bits)`` (`local_candidates`' `keys_out`) in their place."""
         # A column's query row sits at offset o of its request's folded rows,
         # token o // G of it: position = len - q_len + o // G. Tile rows
         # outside the request (never gathered back) clip to its tokens.
@@ -2122,6 +2522,13 @@ def _class_candidates(
             scores = xla_metadata.set_xla_metadata(scores, _scheduling_group_id=group)
             in_group = xla_metadata.set_xla_metadata(_scheduling_group_id=group)
         live = scored.num_tiles * block_q
+        # Keys (`ClassPicks`) where the transposed picks would pack in Pallas.
+        keys_out = (
+            unpacked
+            and transposed
+            and num_heads * 2 * candidates.keywords["topk"] == 128
+            and _pack_t_rows(scores.shape[1]) is not None
+        )
         with in_group:
             s, b = candidates(
                 scores if transposed else scores[:, None, :],
@@ -2130,6 +2537,7 @@ def _class_candidates(
                 scores_in_hbm=in_hbm,
                 transposed_out=transposed,
                 score_bits=scored.score_bits,
+                keys_out=keys_out,
                 **_pick_rows(block_q, transposed, scores.shape[0], num_tokens),
             )
         # A token's G rows are consecutive in every tile (tiles start at
@@ -2143,7 +2551,12 @@ def _class_candidates(
             # The transposed picks go straight to the grouped rows (one
             # Pallas pass over the live tiles; XLA's transpose, concatenate
             # and regroup wrote and reread 4x lane-padded [R, 2 * topk]).
-            if num_heads * 2 * s.shape[0] == 128:
+            if b is None:  # `keys_out`
+                key_bits = dense_key_bits(
+                    scored.score_bits, scores.shape[0], candidates.keywords["dcp"]
+                )
+                packed = (s, live, key_bits)
+            elif num_heads * 2 * s.shape[0] == 128 and _pack_t_rows(s.shape[1]):
                 packed = pack_candidates_t(
                     s, b, live, tail_rows=tail_rows, interpret=interpret
                 )
@@ -2160,7 +2573,10 @@ def _class_candidates(
         col = (
             msa_indexer.lookup(scored.first_tile, seq_of_token) + off // block_q
         ) * block_q
-        num_rows = packed.shape[0] - tail_rows
+        if isinstance(packed, tuple):
+            num_rows = s.shape[1] // num_heads
+        else:
+            num_rows = packed.shape[0] - tail_rows
         # Token t of request q (in this class) is row t + first_row[q].
         first_row = (scored.first_tile * block_q - scored.tile_start) // num_heads
         return (
@@ -2220,13 +2636,25 @@ def _class_candidates(
         scheduling_group_id,
         False,
         tail_rows=num_small,
+        unpacked=True,
     )
-    num_large = table.shape[0] - num_small
-    table = jax.lax.dynamic_update_slice(table, small_rows, (num_large, 0))
+    if isinstance(table, tuple):
+        num_large = table[0].shape[1] // num_heads
+    else:
+        num_large = table.shape[0] - num_small
     # Each request's tokens are one run of rows of its class.
     first = jnp.where(plan.is_large, large_first, num_large + small_first)
     run_len = jnp.where(jnp.arange(max_num_seqs) < num_seqs, q_lens, 0)
     runs = (first + cu_q_lens[:-1], run_len, cu_q_lens[:-1])
+    if isinstance(table, tuple):
+        # The rows are put together where they are used (`ClassPicks`).
+        keys_t, live, key_bits = table
+        picks = ClassPicks(
+            keys_t, live, small_rows, runs, num_seqs, num_tokens, num_heads, key_bits,
+            interpret,
+        )  # fmt: skip
+        return picks, keys
+    table = jax.lax.dynamic_update_slice(table, small_rows, (num_large, 0))
     rows = gather_row_runs(table, runs, num_tokens, interpret=interpret)
     return rows, keys  # [T, G * 2 * topk]
 
@@ -2456,7 +2884,8 @@ def candidates_dcp(
     (`_class_candidates`); prefill-sized steps only. `index_q_rotated` /
     `queries_rotated`: a 4-bit cache's ``index_q`` is already rotated.
     `with_keys`: returns ``(candidates, keys)``, `keys` the step's
-    `CandidateKeys` (None for steps whose candidates never cross as keys)."""
+    `CandidateKeys` (None for steps whose candidates never cross as keys),
+    `candidates` possibly `ClassPicks` (`candidate_rows` gives the rows)."""
     num_tokens, num_heads, _ = index_q.shape
     rank = rank_array(rank)[0]
     max_num_seqs = seq_lens.shape[0]
@@ -2507,7 +2936,7 @@ def candidates_dcp(
             scheduling_group_id=scheduling_group_id,
             causal=(block_size, rank, dcp),
         )
-        return (packed, keys) if with_keys else packed
+        return (packed, keys) if with_keys else candidate_rows(packed)
     if num_heads == 1:
         scores = msa._block_scores(
             index_q,
