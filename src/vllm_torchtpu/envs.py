@@ -1423,10 +1423,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Prefill buckets on the live-group fused prep (TPU_DCP_MLA_MIXED_FUSED_PREP)
     # and on the non-DCP SparseCore path's ring gather: each chunk's SparseCore
-    # gather copies the request's newest 4096 cache rows into Spmem once and
-    # serves every 16-key stream that lies there from that copy, so the keys
-    # most tokens pick are read from HBM once per call; streams with no live key
-    # are not read. Same bytes on every live key.
+    # gather copies the request's newest `native_sc_gather.WINDOW_ROWS` cache
+    # rows into Spmem once and serves every 16-key stream that lies there from
+    # that copy, so the keys most tokens pick are read from HBM once per call;
+    # streams with no live key are not read. Same bytes on every live key.
     "TPU_PREFILL_GATHER_WINDOW_CACHE": env_bool(
         "TPU_PREFILL_GATHER_WINDOW_CACHE", default=False
     ),
@@ -1848,6 +1848,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # reads its output back. Bit for bit the runner's sum. Default off.
     "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_DOWN": env_bool(
         "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_DOWN"
+    ),
+    # FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_DOWN: where the paired norm left
+    # the shared expert's fp8 rows, the op also runs the shared gate/up
+    # projection, SiLU * up and the intermediate's fp8 quant as one kernel
+    # (fused_moe_prefill_nvfp4/shared_gate_up.py) on the one-kernel buckets,
+    # instead of three XLA fusions. Bit for bit the same rows. Default off.
+    "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_GATE_UP": env_bool(
+        "FUSED_MOE_PREFILL_NVFP4_ONE_CORE_SHARED_GATE_UP"
     ),
     # SparseCore MoE gather-reduce (combine) kernel version used by
     # fused_moe_gmm. "v2" is the default; "v1" selects the legacy kernel and

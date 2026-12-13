@@ -24,6 +24,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.mla.project_uv import (
     UV_QUANT_TOKEN_BLOCK,
+    _uv_quant_blocks,
     can_use_fused_project_uv_quant,
     fused_project_uv_quant,
 )
@@ -158,10 +159,8 @@ def test_prequantized_matmul_on_host(monkeypatch):
     w_s = jax.random.uniform(k4, (n,), minval=1e-3, maxval=1e-2)
     got = prequantized_matmul_pallas(x_q, x_s, w_q, w_s, jnp.float32)
     want = (
-        (np.asarray(x_q, np.float64) @ np.asarray(w_q, np.float64))
-        * np.asarray(x_s)
-        * np.asarray(w_s)[None]
-    )
+        np.asarray(x_q, np.float64) @ np.asarray(w_q, np.float64)
+    ) * np.asarray(x_s) * np.asarray(w_s)[None]
     np.testing.assert_allclose(np.asarray(got), want, rtol=1e-5, atol=1e-3)
 
 
@@ -180,6 +179,33 @@ def test_uv_quant_gate(shape, ok):
     assert can_use_fused_project_uv_quant(*shape) is ok
 
 
+def test_uv_quant_blocks():
+    """256-token blocks where the bucket divides them, else 128; 16-head input
+    slices (whole bf16 tiles), else all heads in one."""
+    assert _uv_quant_blocks(4096, 64) == (256, 16)
+    assert _uv_quant_blocks(384, 64) == (128, 16)
+    assert _uv_quant_blocks(512, 8) == (256, 8)
+    # A large block whose VMEM does not fit steps down rather than refusing.
+    assert _uv_quant_blocks(4096, 56, lambda b, g: b < 256) == (128, 56)
+
+
+def test_uv_quant_on_host_three_blocks_of_slices(monkeypatch):
+    """Interpret mode across token blocks and head slices (the input ring wraps
+    and crosses blocks): the rows are the per-head matmul."""
+    _on_host(monkeypatch)
+    attn, w_uv, _, _ = _inputs(3 * 256, heads=48, latent=128, v=128)
+    attn, w_uv = attn.astype(jnp.float32), w_uv.astype(jnp.float32)
+    x_q, x_scale = fused_project_uv_quant(attn, w_uv, F8)
+    rows = jnp.einsum(
+        "thl,hlv->thv", attn, w_uv, precision=jax.lax.Precision.HIGHEST
+    ).reshape(attn.shape[0], -1)
+    want_q, want_scale = quantize_tensor(rows, F8)
+    np.testing.assert_allclose(np.asarray(x_scale), np.asarray(want_scale), rtol=1e-5)
+    np.testing.assert_allclose(
+        np.asarray(x_q, np.float32), np.asarray(want_q, np.float32), rtol=0.07, atol=0
+    )
+
+
 def test_uv_quant_refuses_what_vmem_cannot_hold(monkeypatch):
     """128 heads x 512 x 256 (W_UV alone 32 MiB) does not fit beside the
     blocks: a clear error, not a Mosaic one."""
@@ -195,11 +221,13 @@ def test_uv_quant_refuses_what_vmem_cannot_hold(monkeypatch):
 
 
 def test_prequantized_matmul_blocks():
-    """o_proj at 64 x 256 heads into 6144 takes the measured 512 x 768 blocks;
+    """o_proj at 64 x 256 heads into 6144 takes the measured 512 x 1024 blocks;
     a bucket of 128 rows takes 128-row blocks; a weight no block fits refuses."""
     vmem = 56 * 1024 * 1024
-    assert _blocks(4096, 16384, 6144, 1, vmem) == (512, 768)
-    assert _blocks(128, 16384, 6144, 1, vmem) == (128, 768)
+    assert _blocks(4096, 16384, 6144, 1, vmem) == (512, 1024)
+    assert _blocks(128, 16384, 6144, 1, vmem) == (128, 1024)
+    # Half the VMEM: the column block steps down to one that fits.
+    assert _blocks(4096, 16384, 6144, 1, vmem // 2) == (512, 256)
     assert can_use_prequantized_matmul_pallas(4096, 16384, 6144)
     assert not can_use_prequantized_matmul_pallas(4100, 16384, 6144)
     with pytest.raises(ValueError, match="fits"):
