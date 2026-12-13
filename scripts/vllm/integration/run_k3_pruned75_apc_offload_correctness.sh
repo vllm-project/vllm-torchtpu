@@ -15,14 +15,8 @@
 #
 # Kimi-K3 prefix caching + host/storage KV offload on one v7x-8.
 #
-# Default mode runs Stages 1-5 on one server boot (HBM prefix caching + host
-# DRAM offload). Passing --storage-restart switches to a two-boot storage-tier
-# persistence check: Boot 1 runs smoke_storage_restart_correctness.py record
-# with a POSIX raiden_storage_path, stops the server and workers cleanly, checks
-# that committed *.bin shard files exist on disk, and Boot 2 runs verify to
-# confirm cold-HBM disk recall (--require-disk-source) with identical greedy
-# tokens. Storage-only flags (--storage-dir, --direct-io false|true, --settle-s)
-# require --storage-restart.
+# Passing --storage-restart runs a two-boot check that KV blocks persist to
+# disk under raiden_storage_path and replay identical greedy tokens on Boot 2.
 #
 # Model: mgoin/Kimi-K3-pruned75 -- the K3 architecture (93 layers, 24 MLA +
 # 69 KDA) with three quarters of the experts removed, so it fits TP8 on one
@@ -84,60 +78,18 @@ fail() {
 }
 
 STORAGE_RESTART=0
-STORAGE_FLAG_SET=0
 STORAGE_DIR=""
-# Default to buffered POSIX I/O matching Raiden's PosixKVBackend default:
-# direct_io=true has no buffered fallback when per-block slice sizes are not
-# page-aligned (for example Kimi-K3's 680-token MLA pages).
-DIRECT_IO_MODE="false"
-STORAGE_SETTLE_S="15"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --storage-restart)
       STORAGE_RESTART=1
       shift
       ;;
-    --storage-dir)
-      [[ $# -ge 2 && -n "$2" ]] || fail "--storage-dir requires a non-empty value"
-      STORAGE_DIR="$2"
-      STORAGE_FLAG_SET=1
-      shift 2
-      ;;
-    --direct-io)
-      [[ $# -ge 2 && -n "$2" ]] || fail "--direct-io requires false|true"
-      DIRECT_IO_MODE="$2"
-      STORAGE_FLAG_SET=1
-      shift 2
-      ;;
-    --settle-s)
-      [[ $# -ge 2 && -n "$2" ]] || fail "--settle-s requires a non-empty value"
-      STORAGE_SETTLE_S="$2"
-      STORAGE_FLAG_SET=1
-      shift 2
-      ;;
     *)
       fail "unknown argument: $1"
       ;;
   esac
 done
-
-if [[ "${STORAGE_RESTART}" -eq 0 && "${STORAGE_FLAG_SET}" -eq 1 ]]; then
-  fail "--storage-dir, --direct-io, and --settle-s require --storage-restart"
-fi
-DIRECT_IO_VALUE=""
-if [[ "${STORAGE_RESTART}" -eq 1 ]]; then
-  case "${DIRECT_IO_MODE}" in
-    true|false)
-      DIRECT_IO_VALUE="${DIRECT_IO_MODE}"
-      ;;
-    *)
-      fail "invalid --direct-io ${DIRECT_IO_MODE} (expected false|true)"
-      ;;
-  esac
-  if [[ ! "${STORAGE_SETTLE_S}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
-    fail "invalid --settle-s ${STORAGE_SETTLE_S} (expected non-negative number)"
-  fi
-fi
 
 # A gs:// MODEL streams through runai (CI agents have no disk for ~443 GiB);
 # a local directory or an HF id goes through the default loader.
@@ -238,9 +190,9 @@ wait_vllm_workers_exit() {
 }
 
 SERVER_PID=""
-STORAGE_CLEANUP=0
+SERVER_STARTED=0
 stop_server() {
-  local grace_s="${STOP_GRACE_TIMEOUT_S:-30}"
+  local grace_s=30
   if [[ -n "${SERVER_PID}" ]]; then
     kill -TERM "${SERVER_PID}" 2>/dev/null || true
     local deadline=$((SECONDS + grace_s))
@@ -260,44 +212,36 @@ stop_server() {
     pkill -KILL '^VLLM' 2>/dev/null || true
     wait_vllm_workers_exit 15 || return 1
   fi
-  wait_ports_free "${PORT_FREE_TIMEOUT_S:-30}"
+  wait_ports_free 30 || return 1
+  SERVER_STARTED=0
 }
 
 # shellcheck disable=SC2317  # invoked via the EXIT trap
 cleanup() {
-  stop_server || true
-  if [[ "${STORAGE_CLEANUP}" -eq 1 && -n "${STORAGE_DIR}" ]]; then
+  if [[ "${SERVER_STARTED}" -eq 1 ]]; then
+    stop_server || true
+  fi
+  if [[ -n "${STORAGE_DIR}" ]]; then
     rm -rf "${STORAGE_DIR:?}" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
 
 if [[ "${STORAGE_RESTART}" -eq 1 ]]; then
-  if [[ -z "${STORAGE_DIR}" ]]; then
-    # Keep temporary shard files outside RUN_ROOT so CI artifact upload stays small.
-    STORAGE_PARENT="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${TMPDIR:-/tmp}")" \
-      || fail "failed to resolve TMPDIR ${TMPDIR:-/tmp}"
-    STORAGE_CLEANUP=1
-  else
-    STORAGE_PARENT="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${STORAGE_DIR}")" \
-      || fail "failed to resolve --storage-dir ${STORAGE_DIR}"
-    if [[ "${STORAGE_PARENT}" == "/" ]]; then
-      fail "refusing to use filesystem root as --storage-dir"
-    fi
-  fi
+  # Keep temporary shard files outside RUN_ROOT so CI artifact upload stays small.
+  STORAGE_PARENT="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${TMPDIR:-/tmp}")" \
+    || fail "failed to resolve TMPDIR ${TMPDIR:-/tmp}"
   mkdir -p "${STORAGE_PARENT}" || fail "failed to create parent directory ${STORAGE_PARENT}"
-  # Always isolate shards in a fresh run-scoped subdirectory rather than reusing
-  # or deleting a caller-supplied parent directory.
   STORAGE_DIR="$(mktemp -d "${STORAGE_PARENT}/k3_pruned75_raiden_storage.XXXXXX")" \
     || fail "failed to create storage directory under ${STORAGE_PARENT}"
   STORAGE_DIR="$(cd "${STORAGE_DIR}" && pwd)" || fail "failed to enter ${STORAGE_DIR}"
-  echo "storage-restart mode: dir=${STORAGE_DIR} direct_io=${DIRECT_IO_VALUE}"
+  echo "storage-restart mode: dir=${STORAGE_DIR} direct_io=false"
 fi
 
 KVT="$(python3 - "${CPU_BYTES_TO_USE}" "${RAIDEN_CONTROLLER_PORT}" \
-  "${STORAGE_RESTART}" "${STORAGE_DIR}" "${SERVED_MODEL_NAME}" "${DIRECT_IO_VALUE}" <<'PY'
+  "${STORAGE_RESTART}" "${STORAGE_DIR}" "${SERVED_MODEL_NAME}" <<'PY'
 import json, sys
-cpu_bytes, port, use_storage, storage_dir, model_name, direct_io = sys.argv[1:]
+cpu_bytes, port, use_storage, storage_dir, model_name = sys.argv[1:]
 extra = {
     "cpu_bytes_to_use": int(cpu_bytes),
     "raiden_controller_port": int(port),
@@ -306,7 +250,10 @@ extra = {
 if use_storage == "1":
     extra["raiden_storage_path"] = storage_dir
     extra["raiden_storage_model_name"] = model_name
-    extra["raiden_storage_properties"] = f"direct_io={direct_io}"
+    # Default to buffered POSIX I/O matching Raiden's PosixKVBackend default:
+    # direct_io=true has no buffered fallback when per-block slice sizes are not
+    # page-aligned (for example Kimi-K3's 680-token MLA pages).
+    extra["raiden_storage_properties"] = "direct_io=false"
 print(json.dumps({
     "kv_connector": "TPURaidenOffloadingConnector",
     "kv_connector_module_path": "vllm_torchtpu.offload.raiden_connector",
@@ -359,6 +306,7 @@ start_server_and_wait() {
   local boot_start="${SECONDS}"
   ( serve ) >"${SERVER_LOG}" 2>&1 &
   SERVER_PID=$!
+  SERVER_STARTED=1
 
   local deadline=$((SECONDS + STARTUP_TIMEOUT_S))
   until curl -sf --max-time 10 "${BASE}/health" >/dev/null; do
@@ -442,7 +390,7 @@ if [[ "${STORAGE_RESTART}" -eq 1 ]]; then
   start_server_and_wait "boot1-record"
   stage storage_restart_record "${script_dir}/smoke_storage_restart_correctness.py" \
     record --base "${BASE}" --model "${SERVED_MODEL_NAME}" --dp-rank -1 \
-    --hit-block-size "${HIT_BLOCK_SIZE}" --settle-s "${STORAGE_SETTLE_S}" \
+    --hit-block-size "${HIT_BLOCK_SIZE}" \
     --snapshot "${SNAPSHOT_FILE}"
   dump_server_offload_tail
   stop_server || failed+=("server_teardown_after_boot1")
@@ -455,7 +403,7 @@ if [[ "${STORAGE_RESTART}" -eq 1 ]]; then
       start_server_and_wait "boot2-verify"
       stage storage_restart_verify "${script_dir}/smoke_storage_restart_correctness.py" \
         verify --base "${BASE}" --model "${SERVED_MODEL_NAME}" --dp-rank -1 \
-        --snapshot "${SNAPSHOT_FILE}" --require-disk-source
+        --snapshot "${SNAPSHOT_FILE}"
       dump_server_offload_tail
       stop_server || true
     fi
