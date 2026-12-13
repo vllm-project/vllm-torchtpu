@@ -54,6 +54,9 @@ logger = init_logger(__name__)
 # text config) on TPU7x devices.
 _CALIBRATED_SHAPE = {"num_experts": 512, "hidden_size": 4096, "num_hidden_layers": 60}
 _CALIBRATED_CHIP = pltpu.ChipVersion.TPU_7X.value
+# The few-token MoE kernel's row cap, in rows per MoE call across the node,
+# per expert-parallel size it was measured at: EP8, the decode legs' size.
+_MOE_LOWTOK_MAX_TOKENS_BY_EP = {8: 448}
 
 
 def _chip_family() -> str | None:
@@ -104,6 +107,40 @@ def _apply_prefix_match_unit(vllm_config: VllmConfig, calibrated: bool) -> None:
         )
         return
     cache_config.prefix_match_unit = 128
+
+
+def is_measured_target(model_config) -> bool:
+    """Whether this engine is a Qwen3.5 architecture with Qwen3.5-397B-A17B's
+    checkpoint shape on TPU7x (``_is_calibrated``), where the kernel settings
+    below were measured; any other checkpoint or device keeps main's."""
+    if not settings.is_qwen3_5(model_config):
+        return False
+    if _is_calibrated(model_config):
+        return True
+    logger.info_once(
+        "Qwen3.5 kernel levers (reciprocal-scale quantize, tuned and streamed "
+        "FP8 MoE grouped matmul, few-token MoE kernel) left at main's "
+        "arithmetic: they were measured for Qwen3.5-397B-A17B on TPU7x only."
+    )
+    return False
+
+
+def apply_kernel_numerics(model_config) -> bool:
+    """Turns on the measured kernel settings (docs/user_guide/parallelism.md)
+    where they were measured (``is_measured_target``), before the model's
+    kernels are traced and its MoE ops built. Returns False, leaving the patch
+    pending, without a model config or for another model: the patch registry
+    marks a patch done by its target, so a later load of the measured target
+    in the process still takes them."""
+    if not is_measured_target(model_config):
+        return False
+    from vllm_torchtpu.kernels.quantized_matmul import util
+    from vllm_torchtpu.layers.core import fused_moe_gmm
+
+    util.set_reciprocal_scale(True)
+    fused_moe_gmm.set_gmm_fp8_moe_schedule(rhs_stream=True, tuned_fp8_moe=True)
+    fused_moe_gmm.set_lowtok_row_caps(_MOE_LOWTOK_MAX_TOKENS_BY_EP)
+    return True
 
 
 def apply_serving_defaults(vllm_config: VllmConfig) -> None:

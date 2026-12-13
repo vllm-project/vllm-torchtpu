@@ -158,6 +158,39 @@ def maybe_simulate_routing(
     )
 
 
+def plain_softmax_topk_unsupported(layer, *, renormalize: bool) -> str | None:
+    """Why a router that scores with a plain softmax and keeps each row's top k
+    with renormalized weights, and nothing else, would not reproduce
+    ``layer``'s routing, or None. The few-token MoE kernel's in-kernel router
+    and fused EP v3's are such routers; ``renormalize`` is the layer's
+    option."""
+    if layer.custom_routing_function is not None:
+        return "the layer supplies a custom_routing_function"
+    if layer.scoring_func != "softmax":
+        return f"scoring_func {layer.scoring_func!r} is not softmax"
+    if not renormalize:
+        return "renormalize=False"
+    if layer.e_score_correction_bias is not None:
+        return "e_score_correction_bias is not applied in the kernel"
+    # vLLM's router requires both group sizes when grouped top-k is on.
+    if (
+        layer.use_grouped_topk
+        and layer.num_expert_group > 1
+        and layer.topk_group < layer.num_expert_group
+    ):
+        return "grouped top-k is not implemented in the kernel"
+    # Only hash-routed layers carry the table.
+    if getattr(layer, "hash_indices_table", None) is not None:
+        return "hash routing is not implemented in the kernel"
+    if layer.routed_scaling_factor != 1.0:
+        return f"routed_scaling_factor {layer.routed_scaling_factor}"
+    if layer.apply_router_weight_on_input:
+        return "apply_router_weight_on_input"
+    if _SIMULATION_STRATEGY is not None:
+        return "VLLM_MOE_ROUTING_SIMULATION_STRATEGY is set"
+    return None
+
+
 def route(
     layer,
     hidden_states: torch.Tensor,

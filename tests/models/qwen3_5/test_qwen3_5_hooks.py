@@ -27,7 +27,7 @@ from vllm.model_executor.models.config import (
     Qwen3_5ForConditionalGenerationConfig,
 )
 
-from vllm_torchtpu import additional_config_sections, tpu_info
+from vllm_torchtpu import additional_config_sections, envs, tpu_info
 from vllm_torchtpu.models.qwen3_5 import hooks, settings
 from vllm_torchtpu.models.qwen3_5.hooks import TPUQwen35MoeConfig
 from vllm_torchtpu.models.vllm import register_models
@@ -131,9 +131,40 @@ def _tpu7x(monkeypatch):
     monkeypatch.setattr(hooks, "_chip_family", lambda: TPU7X)
 
 
+def _set_moe_env(monkeypatch, env: dict) -> None:
+    """Sets the fused EP MoE variables as ``env`` has them (unset if absent),
+    so code under test reads them through envs.py's own readers.
+
+    envs.py reads these names lazily, so monkeypatch.setattr on one of them in
+    another test restores a plain module attribute holding the value it read,
+    and that attribute hides the reader from every later test in the process.
+    Such an attribute is dropped for this test."""
+    for name in ("USE_MOE_FUSED_EP_KERNEL", "MOE_FUSED_EP_KERNEL_IMPL"):
+        if name in vars(envs):
+            monkeypatch.delattr(envs, name)
+        if name in env:
+            monkeypatch.setenv(name, str(env[name]))
+        else:
+            monkeypatch.delenv(name, raising=False)
+
+
 def _run_hook(cfg) -> SimpleNamespace:
     TPUQwen35MoeConfig.verify_and_update_config(cfg)
     return cfg
+
+
+def test_the_hook_sets_no_kv_cache_size(monkeypatch):
+    """The record tree's hook set a KV cache size on its TP8 + DCP4 decode
+    legs (expert parallelism, fused EP MoE v3, TPU7x); this one sets none, so
+    such a leg sizes its KV cache by --gpu-memory-utilization unless it passes
+    --kv-cache-memory-bytes, as the entries' decode legs do. This hook reads
+    neither fused EP variable: they are set as on those legs, where the old
+    size applied, only so that a size keyed on them again would show here."""
+    _set_moe_env(
+        monkeypatch, {"USE_MOE_FUSED_EP_KERNEL": "1", "MOE_FUSED_EP_KERNEL_IMPL": "v3"}
+    )
+    cfg = _run_hook(_vllm_config(kv_role="kv_consumer", tp=8, dcp=4, ep=True))
+    assert cfg.cache_config.kv_cache_memory_bytes is None
 
 
 # Main's nightly Qwen3.5-397B-A17B configs (models/qwen3_5/README.md): C1, a
@@ -479,9 +510,9 @@ def _leg_config(leg: dict) -> SimpleNamespace:
 @pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
 def test_validation_points_keep_their_defaults(path):
     """Every point's prefill leg gets the 128-token unit; every decode leg
-    keeps the default unit. The KV cache size stays what each leg passes: p01's
-    decode leg its --kv-cache-memory-bytes, every other leg none (its
-    --gpu-memory-utilization)."""
+    keeps the default unit. The KV cache size stays what each leg passes: the
+    prefill legs none (their --gpu-memory-utilization), and each decode leg
+    the --kv-cache-memory-bytes its record run used (RECORDED_DECODE_KV_BYTES)."""
     with path.open() as f:
         legs = yaml.safe_load(f)["legs"]
     prefill = _run_hook(_leg_config(legs["prefill"]))
@@ -495,3 +526,19 @@ def test_validation_points_keep_their_defaults(path):
     assert decode.cache_config.kv_cache_memory_bytes == (
         None if explicit is None else int(explicit)
     )
+    point = path.name.split("-")[0]
+    assert decode.cache_config.kv_cache_memory_bytes == RECORDED_DECODE_KV_BYTES[point]
+
+
+# The KV cache size each point's decode leg ran with, as its record run logged
+# it: p01's DP4 x TP2 leg passed 39.5e9 B; every TP8 + DCP4 leg took
+# 42,509,364,992 B from the record tree's config hook (fused EP MoE v3 and the
+# 68-slot copies table: 33.5e9 B + (12 x 60 - 4) x 3 x 4096 x 1024 B), which
+# its serve_args now pass.
+RECORDED_DECODE_KV_BYTES = {
+    "p01": 39_500_000_000,
+    "p05": 42_509_364_992,
+    "p08": 42_509_364_992,
+    "p10": 42_509_364_992,
+    "p12": 42_509_364_992,
+}
