@@ -2071,15 +2071,16 @@ def get_default_block_sizes(
             else:
                 # q rows (tokens x q heads per KV head) per fetched q block. One
                 # KV head of 12 (padded to 16) q heads of head_dim 128 per device
-                # (Mistral-Medium-3.5 at TP8) ran its 8192-token MIXED call
-                # fastest at 4x the rows (bq 128 -> 512); other geometries are
-                # unmeasured and keep 2048.
+                # (Mistral-Medium-3.5 at TP8) ran its MIXED calls of 8192 tokens,
+                # and of each 2048-token sequence-parallel chunk, fastest at 4x
+                # the rows (bq 128 -> 512); other geometries are unmeasured and
+                # keep 2048.
                 measured_geometry = (
                     actual_num_kv_heads == 1
                     and num_q_heads_per_kv_head == 16
                     and head_dim == 128
                 )
-                big_mixed = case == RpaCase.MIXED and max_q >= 8192
+                big_mixed = case == RpaCase.MIXED and max_q >= 2048
                 bq_rows = 8192 if measured_geometry and big_mixed else 2048
                 bq_sz = min(bq_rows // num_q_heads_per_kv_head, max_q // 2)
                 bkv_sz = min(2048, max_kv)
