@@ -58,6 +58,7 @@ _VMEM_BYTES = 64 * 1024 * 1024
         # Mistral 3 sequence-parallel chunks at TP8: qkv_proj, gate_up_proj.
         (2048, 12288, 1792, fp8_pair_prequant.Plan(512, 1792, False)),
         (2048, 12288, 7168, fp8_pair_prequant.Plan(1024, 512, True)),
+        (2048, 5376, 5376, fp8_pair_prequant.Plan(512, 5376, False)),
         (512, 1024, 256, fp8_pair_prequant.Plan(512, 256, False)),
         # Not aligned to the lanes or to a row block, or too large for VMEM.
         (2048, 12288, 1800, None),
