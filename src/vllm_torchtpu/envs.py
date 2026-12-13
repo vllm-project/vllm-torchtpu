@@ -1754,6 +1754,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DECODE_STREAM_FOLD_COMBINE_COLS": env_nonnegative_int(
         "TPU_MOE_DECODE_STREAM_FOLD_COMBINE_COLS", 0
     ),
+    # Let the folded decode MoE kernel serve buckets whose T * topk routes are
+    # not a whole number of 128-slot blocks (T=48 at topk 4: 192 routes) by
+    # rounding its routed-row cap up to the next block (256). The rows past
+    # the valid prefix are masked as at any cap; same values. Default off.
+    "TPU_MOE_DECODE_STREAM_FOLD_PAD_CAP": env_bool(
+        "TPU_MOE_DECODE_STREAM_FOLD_PAD_CAP", default=False
+    ),
     # MSA indexer decode (transposed block_q class, folded 4-bit pages)
     # options, comma-separated: "issue" = a full page group starts its page
     # copies without a per-page live check or block-table clamp; "slots<N>" =

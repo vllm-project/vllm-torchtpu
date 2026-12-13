@@ -935,7 +935,7 @@ def fold_vmem_bytes(
 
 def fold_rcap(
     num_tokens, topk, k1, f, n, chunk, slots, max_rcap=0, ragged=False,
-    combine_cols=0,
+    combine_cols=0, pad_caps=False,
 ) -> int | None:
     """Routed rows the folded kernel keeps in VMEM: all T * topk if they fit,
     else the largest power-of-two multiple of 128 that does (one of the
@@ -951,6 +951,11 @@ def fold_rcap(
     buckets, _ = plan(size_m, num_tokens)
     mcap = buckets[-1]
     tile = _SUB if ragged else mcap
+    if pad_caps:
+        # TPU_MOE_DECODE_STREAM_FOLD_PAD_CAP: T * topk not a whole number of
+        # 128-slot blocks (e.g. T=48: 192 routes) keeps a cap of the next
+        # whole block (256); the slots past T * topk are never valid rows.
+        size_m = _gmm.align_to(size_m, _SLOT_BLOCK)
     if num_tokens % tile or size_m % _SLOT_BLOCK or n != k1:
         return None
     try:
@@ -1017,7 +1022,11 @@ def gmm_decode_stream_fold(
     f = rhs2.shape[1]
     buckets, bf16_from = plan(size_m, num_tokens)
     mcap = buckets[-1]
-    assert num_tokens % _SUB == 0 and rcap % _SLOT_BLOCK == 0 and rcap <= size_m
+    assert (
+        num_tokens % _SUB == 0
+        and rcap % _SLOT_BLOCK == 0
+        and rcap <= _gmm.align_to(size_m, _SLOT_BLOCK)
+    )
     max_ent = g + pl.cdiv(size_m, _SUB)
     dtype = hidden.dtype
     cols = fold_combine_cols(chunk_rows, combine_cols)
