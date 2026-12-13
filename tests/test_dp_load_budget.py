@@ -50,8 +50,9 @@ def test_select_level(level, load, expected):
 @pytest.mark.parametrize(
     ("loads", "tokens"),
     [
-        # c32/c64-class loads keep the 256 chunk; 128-class load drops to 128.
-        ((20.0,), 256),
+        # Busy c64-class load takes the 256 chunk; 128-class load drops to 128.
+        ((28.0,), 256),
+        ((30.0, 18.5), 256),
         ((40.0,), 128),
         # A growing queue returns to 256, never to a larger chunk.
         ((40.0, 150.0), 256),
@@ -69,6 +70,14 @@ def test_shipped_levels(loads, tokens):
     assert levels[level].tokens == tokens
     assert all(a.load < b.load for a, b in zip(levels, levels[1:]))
     assert max(lv.tokens for lv in levels) < dp_load_budget.BASE_TOKENS
+
+
+@pytest.mark.parametrize("loads", [(8.0,), (23.9,), (30.0, 17.9)])
+def test_shipped_levels_keep_the_base_budget_below_24(loads):
+    level = -1
+    for load in loads:
+        level = select_level(dp_load_budget.LEVELS, level, load)
+    assert level == -1
 
 
 def test_budget_follows_the_smoothed_load():
