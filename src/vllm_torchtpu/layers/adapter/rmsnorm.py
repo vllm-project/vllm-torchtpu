@@ -486,10 +486,12 @@ def _get_norm_qkva_op(
     emit_qc: bool = True,
     q_scale_lanes: bool = False,
     out_cols: int | None = None,
+    head: bool = False,
 ):
     """The TPU_FUSED_NORM_QKVA torch op (built at arming): returns
     ``(y, new_residual, [q_c,] kv_c_normed, k_pe)`` and with ``emit_q8``
-    ``(q_c_fp8, q_c_scale)``."""
+    ``(q_c_fp8, q_c_scale)``. ``head``: the op takes the weight's head copy
+    (``_nq_w_head``) as an eighth argument."""
     from vllm_torchtpu.kernels import fused_norm_qkva
 
     key = (
@@ -503,6 +505,7 @@ def _get_norm_qkva_op(
         emit_qc,
         q_scale_lanes,
         out_cols,
+        head,
     )
     op = _norm_qkva_ops.get(key)
     if op is not None:
@@ -517,15 +520,7 @@ def _get_norm_qkva_op(
         )
         qs_cols = fused_norm_qkva.Q_SCALE_LANES if (emit_q8 and q_scale_lanes) else 1
 
-        def fn(
-            x: jax.Array,
-            residual: jax.Array,
-            ln_w: jax.Array,
-            w_q: jax.Array,
-            w_s: jax.Array,
-            qa_w: jax.Array,
-            kva_w: jax.Array,
-        ):
+        def run(x, residual, ln_w, w_q, w_s, qa_w, kva_w, w_head):
             outs = fused_norm_qkva.fused_norm_qkva(
                 x,
                 residual,
@@ -544,10 +539,41 @@ def _get_norm_qkva_op(
                 emit_qc=emit_qc,
                 q_scale_lanes=q_scale_lanes,
                 out_cols=out_cols,
+                w_head=w_head,
             )
             y_slot = outs[0] if emit_y else outs[1]
             tail = outs[3:] if not emit_qc else outs[2:]
             return (y_slot, outs[1], *tail)
+
+        # A K-major (lane-padded) weight comes with a VMEM copy of its first
+        # fused_norm_qkva.HEAD_ROWS rows (`_nq_w_head`). jax_op takes a fixed,
+        # annotated signature, hence two functions rather than `*w_head`.
+        if head:
+
+            def fn(
+                x: jax.Array,
+                residual: jax.Array,
+                ln_w: jax.Array,
+                w_q: jax.Array,
+                w_s: jax.Array,
+                qa_w: jax.Array,
+                kva_w: jax.Array,
+                w_head: jax.Array,
+            ):
+                return run(x, residual, ln_w, w_q, w_s, qa_w, kva_w, w_head)
+
+        else:
+
+            def fn(
+                x: jax.Array,
+                residual: jax.Array,
+                ln_w: jax.Array,
+                w_q: jax.Array,
+                w_s: jax.Array,
+                qa_w: jax.Array,
+                kva_w: jax.Array,
+            ):
+                return run(x, residual, ln_w, w_q, w_s, qa_w, kva_w, None)
 
         # jax_op takes a fixed-length tuple return, not tuple[jax.Array, ...].
         n_ret = 2 + (1 if emit_qc else 0) + 2 + (2 if emit_q8 else 0)
@@ -572,7 +598,7 @@ def _get_norm_qkva_op(
             ],
         }[n_ret]
 
-        def fake(x, residual, ln_w, w_q, w_s, qa_w, kva_w):
+        def fake(x, residual, ln_w, w_q, w_s, qa_w, kva_w, *w_head):
             rows = x.shape[0]
             rope = (w_q.shape[1] if out_cols is None else out_cols) - q_rank - kv_rank
             outs = [
@@ -595,7 +621,7 @@ def _get_norm_qkva_op(
         y_tag = "" if emit_y else "_noy"
         qc_tag = "" if emit_qc else "_noqc"
         qs_tag = f"_qs{qs_cols}" if qs_cols > 1 else ""
-        pad_tag = "" if out_cols is None else f"_n{out_cols}"
+        pad_tag = ("" if out_cols is None else f"_n{out_cols}") + ("_h" if head else "")
         op = pallas.jax_op(
             f"pallas::fused_norm_qkva_r{q_rank}_{kv_rank}_q{int(emit_q8)}{y_tag}{qc_tag}{qs_tag}{pad_tag}_{tag}",
             fn,
@@ -749,6 +775,19 @@ def arm_norm_qkva(model: torch.nn.Module, max_tokens: int) -> int:
             qb_slot = PrequantSlot()
             setattr(w.q_b_proj, PREQUANT_ATTR, qb_slot)
         ln_in.register_buffer("_nq_w", weight.detach(), persistent=False)
+        ln_in._nq_head = ()
+        if (
+            out_cols is not None
+            and envs.TPU_FUSED_NORM_QKVA_HEAD
+            and fused_norm_qkva.head_fits(hidden)
+        ):
+            # A copy: rebuild it if the weight is ever reloaded in place.
+            ln_in.register_buffer(
+                "_nq_w_head",
+                weight.detach()[: fused_norm_qkva.HEAD_ROWS].clone(),
+                persistent=False,
+            )
+            ln_in._nq_head = ("_nq_w_head",)
         # The kernel reads the vectors as [1, n] rows. A 1-D vector's layout is
         # tiled by 1024, so reshaping it per call is a real relayout: 0.6 us
         # each where XLA puts the result in HBM (16- and 32-row programs).
@@ -784,6 +823,7 @@ def arm_norm_qkva(model: torch.nn.Module, max_tokens: int) -> int:
                 False,
                 emit_y=emit_y,
                 out_cols=out_cols,
+                head=bool(ln_in._nq_head),
             )
         }
         if qb_slot is not None:
@@ -796,6 +836,7 @@ def arm_norm_qkva(model: torch.nn.Module, max_tokens: int) -> int:
                 True,
                 emit_y=emit_y,
                 out_cols=out_cols,
+                head=bool(ln_in._nq_head),
             )
             if skip_qc_ok:
                 ops_map[(True, True)] = _get_norm_qkva_op(
@@ -809,6 +850,7 @@ def arm_norm_qkva(model: torch.nn.Module, max_tokens: int) -> int:
                     emit_qc=False,
                     q_scale_lanes=True,
                     out_cols=out_cols,
+                    head=bool(ln_in._nq_head),
                 )
         ln_in._nq_ops = ops_map
         ln_in._nq_max_rows = max_rows
@@ -864,6 +906,7 @@ class TpuRMSNorm(RMSNorm):
         self._nq_ops: dict[Any, Any] = {}
         self._nq_max_rows = 0
         self._nq_skip_qc_ok = False
+        self._nq_head: tuple[str, ...] = ()
         if self._pallas_ok:
             self._op_res = _get_op(self.variance_epsilon, True)
             self._op_nores = _get_op(self.variance_epsilon, False)
@@ -918,7 +961,14 @@ class TpuRMSNorm(RMSNorm):
     def _nq_buffers(self) -> tuple[torch.Tensor, ...]:
         return cast(
             tuple[torch.Tensor, ...],
-            (self._nq_lnw, self._nq_w, self._nq_ws, self._nq_qa, self._nq_kva),
+            (
+                self._nq_lnw,
+                self._nq_w,
+                self._nq_ws,
+                self._nq_qa,
+                self._nq_kva,
+                *(getattr(self, name) for name in self._nq_head),
+            ),
         )
 
     def _forward(self, x: torch.Tensor, residual: torch.Tensor | None):
@@ -947,6 +997,7 @@ class TpuRMSNorm(RMSNorm):
                     self._nq_ws,
                     self._nq_qa,
                     self._nq_kva,
+                    *(getattr(self, name) for name in self._nq_head),
                 )
                 self._nq_slot.value = (None, *outs[2:]) if skip_qc else tuple(outs[2:])
                 # The unfused side reads the norm's own weight; lift it here too.

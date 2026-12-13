@@ -78,6 +78,24 @@ NORM_ROWS = 16
 # sublanes (shorter live ranges than NORM_ROWS; measured faster at 32-96 rows).
 EPILOGUE_ROWS = 8
 Q_SCALE_LANES = 128
+# Leading weight rows a K-major caller copies once and hands over in VMEM
+# (``w_head``): XLA prefetches them before the call, so the dots start on them
+# as soon as the prologue is done and only the rest of the weight streams.
+HEAD_ROWS = 2048
+
+
+def tile_rows(hidden: int) -> int:
+    """K-slab rows: TPU_FUSED_NORM_QKVA_TILE_K when it divides ``hidden`` in
+    lane multiples, else TILE_K."""
+    from vllm_torchtpu import envs
+
+    env_t = int(envs.TPU_FUSED_NORM_QKVA_TILE_K)
+    return env_t if env_t > 0 and hidden % env_t == 0 and env_t % 128 == 0 else TILE_K
+
+
+def head_fits(hidden: int) -> bool:
+    """Whether HEAD_ROWS are whole slabs with slabs left to stream."""
+    return hidden > HEAD_ROWS and HEAD_ROWS % tile_rows(hidden) == 0
 
 
 def supports(
@@ -126,9 +144,14 @@ def _kernel(
     emit_qc=True,
     qs_cols=1,
     k_major=False,
+    head_tiles=0,
 ):
     x_ref, r_ref, lnw_ref, ws_ref, qaw_ref, kvaw_ref, w_hbm = all_refs[:7]
     idx = 7
+    w_head = None
+    if head_tiles:
+        w_head = all_refs[idx]
+        idx += 1
     if emit_y:
         y_ref = all_refs[idx]
         idx += 1
@@ -154,17 +177,22 @@ def _kernel(
     dtype = x_ref.dtype
 
     # A K-slab is a row block of a K-major weight, a column block of an N-major
-    # one (`[n, hidden]` row-major).
+    # one (`[n, hidden]` row-major). The first `head_tiles` slabs are already
+    # in VMEM (`w_head`); the rest stream through the ring.
     def w_copy(j):
+        slot = (j - head_tiles) % nbuf
         src = w_hbm.at[pl.ds(j * t, t), :] if k_major else w_hbm.at[:, pl.ds(j * t, t)]
-        return pltpu.make_async_copy(src, wbuf.at[j % nbuf], w_sem.at[j % nbuf])
+        return pltpu.make_async_copy(src, wbuf.at[slot], w_sem.at[slot])
 
-    def w_cols(slot, start, size):
+    def w_cols(j, start, size):
+        if j < head_tiles:
+            return w_head[pl.ds(j * t, t), pl.ds(start, size)]
+        slot = (j - head_tiles) % nbuf
         if k_major:
             return wbuf[slot, :, pl.ds(start, size)]
         return wbuf[slot, pl.ds(start, size), :]
 
-    for j in range(min(nbuf, n_tiles)):
+    for j in range(head_tiles, min(head_tiles + nbuf, n_tiles)):
         w_copy(j).start()
     # A semaphore round trip: nothing below depends on the starts, and without
     # it the scheduler sinks them under the prologue, which then runs before
@@ -193,14 +221,14 @@ def _kernel(
     dn = (((1,), (0,) if k_major else (1,)), ((), ()))
     kv_end = q_rank + kv_rank
     for j in range(n_tiles):
-        w_copy(j).wait()
-        slot = j % nbuf
+        if j >= head_tiles:
+            w_copy(j).wait()
         xt = xq_v[:, pl.ds(j * t, t)]
         if t != TILE_K and q_rank > 512 and q_rank % 512 == 0:
             for q0 in range(0, q_rank, 512):
                 p = jax.lax.dot_general(
                     xt,
-                    w_cols(slot, q0, 512),
+                    w_cols(j, q0, 512),
                     dn,
                     preferred_element_type=jnp.float32,
                 )
@@ -210,14 +238,14 @@ def _kernel(
                 else:
                     acc_q[:, sl_q] += p
             parts = (
-                (acc_kv, w_cols(slot, q_rank, kv_rank)),
-                (acc_pe, w_cols(slot, kv_end, rope)),
+                (acc_kv, w_cols(j, q_rank, kv_rank)),
+                (acc_pe, w_cols(j, kv_end, rope)),
             )
         else:
             parts = (
-                (acc_q, w_cols(slot, 0, q_rank)),
-                (acc_kv, w_cols(slot, q_rank, kv_rank)),
-                (acc_pe, w_cols(slot, kv_end, rope)),
+                (acc_q, w_cols(j, 0, q_rank)),
+                (acc_kv, w_cols(j, q_rank, kv_rank)),
+                (acc_pe, w_cols(j, kv_end, rope)),
             )
         for acc, w in parts:
             p = jax.lax.dot_general(xt, w, dn, preferred_element_type=jnp.float32)
@@ -225,7 +253,7 @@ def _kernel(
                 acc[...] = p
             else:
                 acc[...] += p
-        if j + nbuf < n_tiles:
+        if j >= head_tiles and j + nbuf < n_tiles:
             w_copy(j + nbuf).start()
 
     # Dequant + latent norms in row slices (bit-for-bit identical per row,
@@ -278,14 +306,19 @@ def _build(
     qs_cols=1,
     interpret=False,
     w_cols=None,
+    head_tiles=0,
 ):
     """``w_cols``: the stored weight's width when it is lane-padded past
-    ``n_out`` (K-major)."""
+    ``n_out`` (K-major). ``head_tiles``: leading K-slabs passed in VMEM."""
     w_cols = n_out if w_cols is None else w_cols
     k_major = w_cols % 128 == 0
     if hidden % t or t % 128:
         raise ValueError(f"slab rows {t} must divide hidden {hidden} in lane multiples")
-    nbuf = max(1, min(nbuf, hidden // t))
+    if head_tiles and (not k_major or head_tiles >= hidden // t):
+        raise ValueError(
+            f"{head_tiles=} needs a K-major weight with slabs left to stream"
+        )
+    nbuf = max(1, min(nbuf, hidden // t - head_tiles))
     q_max = float(jnp.finfo(w_dtype).max)
     vmem_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
 
@@ -309,6 +342,7 @@ def _build(
         emit_qc=emit_qc,
         qs_cols=qs_cols,
         k_major=k_major,
+        head_tiles=head_tiles,
     )
     n_outs = 3 + int(emit_y) + int(emit_qc) + 2 * int(emit_q8)
     y_shape = [jax.ShapeDtypeStruct((rows, hidden), dtype)] if emit_y else []
@@ -327,7 +361,9 @@ def _build(
         # x, residual, the input_layernorm weight, the per-channel weight
         # scale and the two latent norm weights in VMEM; the fp8 weight
         # [hidden, n_out] stays where it is and is streamed.
-        in_specs=[vmem_spec] * 6 + [pl.BlockSpec(memory_space=pl.ANY)],
+        in_specs=[vmem_spec] * 6
+        + [pl.BlockSpec(memory_space=pl.ANY)]
+        + [vmem_spec] * int(head_tiles > 0),
         out_specs=[vmem_spec] * n_outs,
         out_shape=[
             *y_shape,
@@ -362,12 +398,18 @@ def _build(
 
 
 @functools.partial(jax.jit, static_argnums=(0,))
-def _call_hbm_pinned(call, x, residual, ln_w, w_s, qa_w, kva_w, w_q):
+def _call_hbm_pinned(call, x, residual, ln_w, w_s, qa_w, kva_w, w_q, w_head):
     # As fp8_skinny `hbm_pin`: the in_spec's ANY only types the ref; XLA's
     # memory-space assignment reads the operand's aval, and without this it may
-    # stage the 16 MB weight into VMEM with a copy ahead of the call.
+    # stage the 16 MB weight into VMEM with a copy ahead of the call. The head
+    # is the opposite: VMEM, so XLA prefetches it under the ops before the call.
+    head = (
+        ()
+        if w_head is None
+        else (pltpu.with_memory_space_constraint(w_head, pltpu.VMEM),)
+    )
     w_q = pltpu.with_memory_space_constraint(w_q, pltpu.HBM)
-    return call(x, residual, ln_w, w_s, qa_w, kva_w, w_q)
+    return call(x, residual, ln_w, w_s, qa_w, kva_w, w_q, *head)
 
 
 def _n_major(w_q: jax.Array) -> jax.Array:
@@ -399,9 +441,15 @@ def fused_norm_qkva(
     hbm_pin: bool = True,
     interpret: bool = False,
     out_cols: int | None = None,
+    w_head: jax.Array | None = None,
 ):
     """``out_cols``: the projection's width when ``w_q`` (and ``w_s``) carry
     zero lane padding past it, stored K-major (see the module docstring).
+
+    ``w_head``: a copy of a K-major ``w_q``'s first whole slabs (a separate
+    buffer: a slice taken here runs as a synchronous copy before the call). It
+    goes to the kernel as a VMEM operand, which XLA prefetches under the ops
+    before the call, and only the rest of the weight streams.
 
     Returns ``(y, new_residual, q_c, kv_c_normed, k_pe)``, then with
     ``emit_q8`` ``(q_c_fp8 [rows, q_rank], q_c_scale f32 [rows, 1|128])``, bit for
@@ -420,20 +468,18 @@ def fused_norm_qkva(
         raise ValueError(f"{x.shape=} {w_q.shape=} {q_rank=} {kv_rank=}")
     if w_q.shape[0] != hidden or residual.shape != x.shape:
         raise ValueError(f"{x.shape=} {residual.shape=} {w_q.shape=}")
-    from vllm_torchtpu import envs
-
-    env_t = int(envs.TPU_FUSED_NORM_QKVA_TILE_K)
-    tile_k = (
-        env_t
-        if env_t > 0 and hidden % env_t == 0 and env_t % 128 == 0
-        else TILE_K
-    )
+    tile_k = tile_rows(hidden)
     if tile_k >= 2048:
         nbuf = 2
     elif rows <= 128:
         nbuf = min(NBUF_FULL, hidden // tile_k)
     else:
         nbuf = NBUF
+    head = 0 if w_head is None else w_head.shape[0]
+    if head % tile_k or (w_head is not None and w_head.shape != (head, w_cols)):
+        raise ValueError(
+            f"{w_head.shape=} is not whole {tile_k}-row slabs of {w_q.shape=}"
+        )
     qs_cols = Q_SCALE_LANES if (emit_q8 and q_scale_lanes) else 1
     call = _build(
         rows,
@@ -455,6 +501,7 @@ def fused_norm_qkva(
         qs_cols,
         bool(interpret),
         w_cols,
+        head // tile_k,
     )
     args = (
         x,
@@ -465,7 +512,10 @@ def fused_norm_qkva(
         kva_w.reshape(1, kv_rank),
         w_q if w_cols % 128 == 0 else _n_major(w_q),
     )
-    raw = tuple(_call_hbm_pinned(call, *args) if hbm_pin else call(*args))
+    if hbm_pin:
+        raw = tuple(_call_hbm_pinned(call, *args, w_head))
+    else:
+        raw = tuple(call(*args, *(() if w_head is None else (w_head,))))
     pos = 0
     y_val = raw[pos] if emit_y else None
     if emit_y:

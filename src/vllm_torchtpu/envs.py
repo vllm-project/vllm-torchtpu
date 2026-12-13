@@ -422,6 +422,7 @@ if TYPE_CHECKING:
     TPU_FUSED_ADD_RMSNORM_SLICES: int = 0
     TPU_FUSED_NORM_QKVA: bool = False
     TPU_FUSED_NORM_QKVA_TILE_K: int = 0
+    TPU_FUSED_NORM_QKVA_HEAD: bool = True
     TPU_PREFILL_SEQ_PARALLEL: bool = False
     TPU_PREFILL_SEQ_PARALLEL_MIN_TOKENS: int = 256
     TPU_PREFILL_SEQ_PARALLEL_EP: bool = False
@@ -3470,6 +3471,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # bursts and slices the epilogue norm/quant by NORM_ROWS to avoid VREG
     # spills). Must divide hidden and be a multiple of 128.
     "TPU_FUSED_NORM_QKVA_TILE_K": env_nonnegative_int("TPU_FUSED_NORM_QKVA_TILE_K", 0),
+    # With TPU_FUSED_NORM_QKVA on a lane-padded (K-major) weight: keep a copy of
+    # its first fused_norm_qkva.HEAD_ROWS rows (5.5 MB per GLM-5.2 layer, out of
+    # the KV budget) that XLA prefetches into VMEM before each call. 0 streams
+    # the whole weight inside the kernel instead.
+    "TPU_FUSED_NORM_QKVA_HEAD": env_bool("TPU_FUSED_NORM_QKVA_HEAD", True),
     # Skip O(prompt_len) host copies of already-computed prompt tokens in
     # InputBatch.add_request / swap_states / condense when no penalties, prompt
     # logprobs, prompt embeddings, or host-context draft proposers are active,

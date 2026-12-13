@@ -133,3 +133,38 @@ def test_lane_padded_weight_matches(rows, skip_qc):
         x, r, ln_w, w_pad, s_pad, qa_w, kva_w, kv_eps=1e-2, out_cols=Q + KV + ROPE, **kw
     )
     assert _bits(bad[3]) != _bits(want[3])
+
+
+@pytest.mark.parametrize("rows", [16, 96, 256])
+def test_weight_head_in_vmem_matches(rows):
+    """The K-major weight's first HEAD_ROWS rows handed over as a separate VMEM
+    operand (`w_head`) give the streamed-only outputs bit for bit; a head that
+    is not a copy of those rows must differ."""
+    on_tpu = jax.devices()[0].platform == "tpu"
+    x, r, ln_w, w_q, w_s, qa_w, kva_w = _inputs(rows)
+    n_pad = 2688
+    raw = np.zeros((H, n_pad), np.uint8)
+    raw[:, : w_q.shape[1]] = np.asarray(w_q).view(np.uint8)
+    w_pad = jnp.asarray(raw.view(jnp.float8_e4m3fn))
+    s_pad = jnp.concatenate([w_s, jnp.ones(n_pad - w_s.shape[0], jnp.float32)])
+    kw = dict(
+        eps=EPS,
+        q_eps=Q_EPS,
+        kv_eps=KV_EPS,
+        q_rank=Q,
+        kv_rank=KV,
+        emit_q8=True,
+        out_cols=Q + KV + ROPE,
+        hbm_pin=on_tpu,
+        interpret=not on_tpu,
+    )
+    want = K.fused_norm_qkva(x, r, ln_w, w_pad, s_pad, qa_w, kva_w, **kw)
+    head = w_pad[: K.HEAD_ROWS]
+    got = K.fused_norm_qkva(x, r, ln_w, w_pad, s_pad, qa_w, kva_w, w_head=head, **kw)
+    for g, w in zip(got, want):
+        assert (g is None) == (w is None)
+        if g is not None:
+            assert _bits(g) == _bits(w)
+    stale = jnp.roll(head, 1, axis=0)
+    bad = K.fused_norm_qkva(x, r, ln_w, w_pad, s_pad, qa_w, kva_w, w_head=stale, **kw)
+    assert _bits(bad[3]) != _bits(want[3])
