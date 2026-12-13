@@ -604,8 +604,10 @@ def token_tiles(total: int) -> tuple[int, int, int]:
 PAIR_MAX_ROWS = 64
 # wo_b output columns per weight window; a core's 2560 columns are 5 of them.
 PAIR_WINDOW = 512
-# wo_a step (the group's index in this core's half) at which each wo_b window
-# starts; the last index means just before the final group's matmul.
+# Without a head (every wo_a group streams), the wo_a step (the group's index
+# in this core's half) at which each wo_b window starts; the last index means
+# just before the final group's matmul. With a head, every window starts once
+# the x exchange is queued (_pair_kernel).
 PAIR_B_ISSUE = (1, 1, 2, 2, 3)
 # Each wo_b window streams as this many row (K) chunks, and its matmul waits
 # for each chunk just before pushing that chunk's K tiles, so the last
@@ -822,8 +824,16 @@ def _pair_kernel(
         x_copy(j).wait()
         x_send(j).wait_recv()
 
+    # Every wo_b window has its own buffer. With a head, its groups need no
+    # HBM, so the whole wo_b stream starts once the x exchange is queued (-1):
+    # the windows' matmuls would otherwise wait on it, and queued ahead of the
+    # sends it delays the exchange (v7 T16 13.1 us at PAIR_B_ISSUE, 16.6 us
+    # ahead of the sends, 12.0 us after them). Without one it would starve the
+    # streamed wo_a groups (T16 14.7 -> 19.3 us).
+    b_issue = (-1,) * windows if head_groups else PAIR_B_ISSUE
+
     def issue_b(j):
-        for i, at in enumerate(PAIR_B_ISSUE):
+        for i, at in enumerate(b_issue):
             if at == j:
                 for c in range(PAIR_WINDOW_CHUNKS):
                     wb_chunk(i, c).start(priority=WEIGHT_PRIORITY)
@@ -851,6 +861,7 @@ def _pair_kernel(
         pl.semaphore_wait(barrier, 1)
         for j in range(groups):
             x_send(j).start()
+        issue_b(-1)
         wait_rows(0)
         quantize_a(0, 0)
         sa_copy.wait()
