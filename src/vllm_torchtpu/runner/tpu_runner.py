@@ -2240,8 +2240,8 @@ class TPUModelRunner(GPUModelRunner):
             assert req_id is not None
             if seed_no_wait:
                 pending = self._mamba_pending_cols.pop(req_id, None)
-                # Set at an earlier step, whose tokens have arrived by now. An
-                # invalidated request has lost its column and starts afresh.
+                # Set at an earlier step, whose sampled tokens have arrived.
+                # An invalidated request has lost its column and starts afresh.
                 if pending is not None and req_id in self._mamba_state_pos:
                     self._mamba_state_pos[req_id] = pending.resolve()
             computed = int(num_computed[row])
@@ -2481,8 +2481,8 @@ class TPUModelRunner(GPUModelRunner):
         ):
             return False
         logger.info_once(
-            "Mamba state seed copies at a column edge are predicated on device "
-            "instead of waiting for the sampled tokens."
+            "Mamba state seed copies at a column edge are predicated on device; "
+            "the host does not wait for the sampled tokens."
         )
         return True
 

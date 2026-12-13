@@ -867,9 +867,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the next forward is dispatched only after the device has drained.
     "TPU_PADDING_MASK_ASYNC": env_bool("TPU_PADDING_MASK_ASYNC"),
     # Async speculative decoding with mamba align mode: when a request's
-    # optimistic positions span a state-block edge, predicate its state seed
-    # copy on the previous step's device-resident rejected count instead of
-    # waiting for that step's sampled tokens before the next forward.
+    # optimistic positions span a state-block edge, its state seed copy is
+    # predicated on the previous step's device-resident rejected count, so the
+    # host does not wait for that step's sampled tokens before the next forward.
     "TPU_MAMBA_SEED_NO_WAIT": env_bool("TPU_MAMBA_SEED_NO_WAIT"),
     # Keep a 64-wide MoE expert TP shard unpadded in HBM: w13's gate and up
     # halves share one 128-lane tile and w2 contracts over 64 instead of a
