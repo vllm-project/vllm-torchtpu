@@ -2950,6 +2950,147 @@ def _sorted_unions_t(x):
     return jnp.transpose(x)[:rows, :n]
 
 
+def _bitonic_sort_cols_v2(x):
+    """`_bitonic_sort_cols` with the low bits of the sort index on the vreg
+    rows of ``x [n, m]``: row ``8 v + s`` ends with the ``v + (n / 8) s``-th
+    smallest. Compare-exchanges at index distances below ``n / 8`` pair whole
+    vregs (a min / max per vreg, the direction a constant per pair or per
+    sublane), so only the 6 stages over the top 3 bits (of 28 at n = 128)
+    rotate sublanes, against 18 for `_bitonic_sort_cols`."""
+    n, m = x.shape
+    rows = n // 8  # vregs per column
+    sub = jax.lax.broadcasted_iota(jnp.int32, (1, 8, m), 1)
+    k = 2
+    while k <= n:
+        j = k // 2
+        while j >= 1:
+            if j < rows:
+                y = x.reshape(rows // (2 * j), 2, 8 * j, m)
+                lo, hi = y[:, 0], y[:, 1]
+                low, high = jnp.minimum(lo, hi), jnp.maximum(lo, hi)
+                if k >= n:
+                    pass
+                elif k < rows:  # the direction is a vreg bit: constant per pair
+                    asc = [(b * 2 * j) & k == 0 for b in range(rows // (2 * j))]
+                    low, high = (
+                        jnp.stack([u if a else v for u, v, a in zip(low, high, asc)]),
+                        jnp.stack([v if a else u for u, v, a in zip(low, high, asc)]),
+                    )
+                else:  # a sublane bit
+                    asc = jnp.tile(((sub * rows) & k) == 0, (1, j, 1))
+                    low, high = jnp.where(asc, low, high), jnp.where(asc, high, low)
+                x = jnp.stack([low, high], axis=1).reshape(n, m)
+            else:
+                d = j // rows  # sublanes apart
+                y = x.reshape(rows, 8, m)
+                lower = (sub & d) == 0
+                partner = jnp.where(
+                    lower, pltpu.roll(y, 8 - d, axis=1), pltpu.roll(y, d, axis=1)
+                )
+                keep_min = lower == (((sub * rows) & k) == 0)
+                y = jnp.where(
+                    keep_min, jnp.minimum(y, partner), jnp.maximum(y, partner)
+                )
+                x = y.reshape(n, m)
+            j //= 2
+        k *= 2
+    return x
+
+
+def _shift_compact(x, shift, distance, no_page):
+    """One step of a compaction: keys whose ``shift`` holds bit `distance`
+    move down by it; `distance(y)` brings y's key `distance` places up down
+    to each place."""
+    x_in, s_in = distance(x), distance(shift)
+    arrive = (s_in & distance.step) != 0
+    leave = (shift & distance.step) != 0
+    return (
+        jnp.where(arrive, x_in, jnp.where(leave, no_page, x)),
+        jnp.where(arrive, s_in, jnp.where(leave, 0, shift)),
+    )
+
+
+def _unique_cols(x, no_page):
+    """Each column of ``x [n, m]``, ascending in `_bitonic_sort_cols_v2`'s
+    order (row ``8 v + s`` holds index ``v + (n / 8) s``): its distinct keys
+    first, `no_page` after. Each kept key moves down by the keys dropped
+    before it in log2(n) power-of-two steps (a step never lands two keys on
+    one place and keeps their order). Moves of index distances below
+    ``n / 8`` take whole vregs (rotating the sublanes of those that wrap),
+    longer ones rotate sublanes: no lane rolls (on rows, the compaction's
+    lane rolls set the critical path, 2795 vs 1762 cycles at 224 tiles)."""
+    i32 = jnp.int32
+    n, m = x.shape
+    rows = n // 8
+    y = x.reshape(rows, 8, m)
+    vreg = jax.lax.broadcasted_iota(i32, y.shape, 0)
+    index = vreg + rows * jax.lax.broadcasted_iota(i32, y.shape, 1)
+    prev = jnp.concatenate([pltpu.roll(y[rows - 1 :], 1, axis=1), y[: rows - 1]], 0)
+    keep = (y != no_page) & ((index == 0) | (y != prev))
+    # Kept keys before each: a running sum over the vregs, then over the
+    # sublanes of the last.
+    kept = jnp.where(keep, 1, 0)
+    d = 1
+    while d < rows:
+        kept = jnp.concatenate([kept[:d], kept[d:] + kept[:-d]], 0)
+        d *= 2
+    sub = jax.lax.broadcasted_iota(i32, (1, 8, m), 1)
+    total = kept[rows - 1 :]  # [1, 8, m]
+    d = 1
+    while d < 8:
+        total = total + jnp.where(sub >= d, pltpu.roll(total, d, axis=1), 0)
+        d *= 2
+    above = pltpu.roll(total, 1, axis=1)
+    above = jnp.where(sub == 0, 0, above)
+    kept_before = kept - jnp.where(keep, 1, 0) + above
+    y = jnp.where(keep, y, no_page)
+    shift = jnp.where(keep, index - kept_before, 0)
+
+    def down(z, d):
+        if d < rows:
+            return jnp.concatenate([z[d:], pltpu.roll(z[:d], 7, axis=1)], 0)
+        return pltpu.roll(z, 8 - d // rows, axis=1)
+
+    step = 1
+    while step < n:
+        f = functools.partial(down, d=step)
+        f.step = step
+        y, shift = _shift_compact(y, shift, f, no_page)
+        step *= 2
+    return y.reshape(n, m)
+
+
+def _sorted_unions_v2(x):
+    """`_sorted_unions_t` by one `_bitonic_sort_cols_v2` and `_unique_cols`
+    in place of the second sort, back on rows with the sort's lane order
+    undone by a lane gather."""
+    rows, n = x.shape
+    no_page = msa_attention._NO_PAGE
+    i32 = jnp.int32
+    width = max(128, 1 << (n - 1).bit_length())
+    if width > n:
+        x = jnp.concatenate([x, jnp.full((rows, width - n), no_page, x.dtype)], 1)
+    lanes = _round_up(rows, 128)
+    if lanes > rows:
+        x = jnp.concatenate([x, jnp.full((lanes - rows, width), no_page, x.dtype)], 0)
+    x = _unique_cols(_bitonic_sort_cols_v2(jnp.transpose(x)), no_page)
+    x = jnp.transpose(x)[:rows]  # [rows, width]
+    lane = jax.lax.broadcasted_iota(i32, x.shape, 1)
+    vregs = width // 8
+    x = jnp.take_along_axis(
+        x, (lane % vregs) * 8 + lane // vregs, axis=1, mode="promise_in_bounds"
+    )
+    return x[:, :n]
+
+
+# `_work_list_kernel` v2: unions by one sort and a compaction
+# (`_sorted_unions_v2`), group words a 128-group block at a time
+# (`_group_words_by_owner`), page ids from head 0's windows and one gather
+# pattern per 8 rows (`_packed_work_ids`). The same words, bit for bit;
+# False keeps the v1 code.
+_WORK_LIST_V2 = True
+
+
 # Unfused decode calls of at most this many tiles build their work list by
 # `_packed_work_kernel`, more by XLA (bench j-2ab6fa8c / j-10aec1e9, when the
 # kernel's unions were [n, n] compares up to 6 tiles and lane bitonic sorts
@@ -2995,7 +3136,12 @@ def _work_list_kernel(
         x = jnp.concatenate([x, jnp.full((tiles_p - num_tiles, n), -1, i32)], axis=0)
     if packed_ids is not None:
         x = packed_ids(x)
-    union = _sorted_unions_t(jnp.where(x < 0, no_page, x))
+    # v2 undoes its sort's lane order with one lane gather: within one vreg
+    # of lanes (the decode tiles' 8 x 16 keys) only.
+    v2_unions = _WORK_LIST_V2 and n <= 128
+    union = (_sorted_unions_v2 if v2_unions else _sorted_unions_t)(
+        jnp.where(x < 0, no_page, x)
+    )
     pages_col = jnp.sum((union != no_page).astype(i32), axis=1, keepdims=True)
     union = jnp.where(union == no_page, -1, union)
     for t in range(num_tiles):
@@ -3026,6 +3172,17 @@ def _work_list_kernel(
 
     max_groups = num_tiles * groups_per_tile
     width = _round_up(max_groups, 128)
+    if _WORK_LIST_V2 and _owner_word_bits(num_tiles, n, max_groups) <= 31:
+        _group_words_by_owner(
+            o_ref, offsets, pages_col, starts_col, groups_col, total, tile_sub, real,
+            num_tiles=num_tiles, n=n, groups_per_tile=groups_per_tile,
+            pages_per_step=pages_per_step, tiles_per_step=tiles_per_step,
+            sort_steps=sort_steps,
+        )  # fmt: skip
+        _write_step_starts(
+            o_ref, offsets, groups_col, tile_sub, num_tiles, tiles_per_step
+        )
+        return
     w = jax.lax.broadcasted_iota(i32, (tiles_p, width), 1)
     in_start = (starts_col <= w) & real
     tile = jnp.sum(
@@ -3054,11 +3211,111 @@ def _work_list_kernel(
         )  # fmt: skip
     o_ref[:, offsets[1] : offsets[1] + width] = meta
     o_ref[:, offsets[2] : offsets[2] + width] = count
-    # Step b's first group: the groups of the tiles before b * tiles_per_step.
+    _write_step_starts(o_ref, offsets, groups_col, tile_sub, num_tiles, tiles_per_step)
+
+
+def _write_step_starts(o_ref, offsets, groups_col, tile_sub, num_tiles, tiles_per_step):
+    """Step b's first group: the groups of the tiles before b * tiles_per_step."""
     steps = _round_up(num_tiles // tiles_per_step + 1, 128)  # `_work_offsets`
-    bound = jax.lax.broadcasted_iota(i32, (tiles_p, steps), 1) * tiles_per_step
+    bound = jax.lax.broadcasted_iota(jnp.int32, (groups_col.shape[0], steps), 1)
     o_ref[:, offsets[3] : offsets[3] + steps] = jnp.sum(
-        jnp.where(tile_sub < bound, groups_col, 0), axis=0, keepdims=True
+        jnp.where(tile_sub < bound * tiles_per_step, groups_col, 0), axis=0,
+        keepdims=True,
+    )
+
+
+def _owner_word_bits(num_tiles, n, max_groups):
+    """Bits of `_group_words_by_owner`'s tile words: tile, pages, start."""
+    return sum(max(v, 1).bit_length() for v in (num_tiles - 1, n, max_groups - 1))
+
+
+def _group_words_by_owner(
+    o_ref, offsets, pages_col, starts_col, groups_col, total, tile_sub, real, *,
+    num_tiles, n, groups_per_tile, pages_per_step, tiles_per_step, sort_steps,
+):  # fmt: skip
+    """`_work_list_kernel`'s meta and count words (and `_sorted_step_groups`'),
+    a 128-group block at a time: every group's words follow from its tile's
+    tile, page count and first group, packed into one word ordered by the
+    first group, so a group's tile word is the largest among the tiles that
+    start at or before it. A block's tiles start past ``G * t`` and at or
+    before it, so only tiles ``[128 b / G, 128 b + 128)`` are compared: the
+    [tiles, groups] arrays of `_work_list_kernel` held ~400 vregs at 224
+    tiles. The same words, bit for bit."""
+    i32 = jnp.int32
+    tiles_p = pages_col.shape[0]
+    tile_col, word_pages = tile_sub, pages_col
+    if sort_steps:
+        tile_col, word_pages = _sorted_step_tiles(
+            pages_col, starts_col, groups_col, tile_sub, real,
+            num_tiles=num_tiles, tiles_per_step=tiles_per_step,
+        )  # fmt: skip
+    tile_bits = max(num_tiles - 1, 1).bit_length()
+    page_bits = max(n, 1).bit_length()
+    word = (
+        tile_col | (word_pages << tile_bits) | (starts_col << (tile_bits + page_bits))
+    )
+    # Padding tiles (no groups) start at `total`: never a group's tile.
+    first = jnp.where(real, starts_col, jnp.iinfo(i32).max)
+    width = _round_up(num_tiles * groups_per_tile, 128)
+    lane = jax.lax.broadcasted_iota(i32, (1, 128), 1)
+    for b in range(width // 128):
+        lo = (128 * b // groups_per_tile) // 8 * 8
+        hi = min(tiles_p, 128 * b + 128)
+        w = lane + 128 * b
+        own = jnp.max(
+            jnp.where(first[lo:hi] <= w, word[lo:hi], 0), axis=0, keepdims=True
+        )
+        live = w < total
+        # Past `total`, `_work_list_kernel`'s words take the last tile, no pages.
+        tile = jnp.where(live, own & ((1 << tile_bits) - 1), num_tiles - 1)
+        pages = jnp.where(live, (own >> tile_bits) & ((1 << page_bits) - 1), 0)
+        start = own >> (tile_bits + page_bits)
+        end = jnp.where(
+            live, start + jnp.maximum(-(-pages // pages_per_step), 1), total
+        )
+        group = jnp.clip(w - start, 0, groups_per_tile - 1)
+        count = jnp.clip(pages - group * pages_per_step, 0, pages_per_step)
+        meta = (
+            ((tile * groups_per_tile + group) << msa_attention._ROW_SHIFT)
+            | jnp.where(w == start, msa_attention._FIRST_BIT, 0)
+            | jnp.where(w + 1 == end, msa_attention._LAST_BIT, 0)
+        )
+        at = offsets[1] + 128 * b
+        o_ref[:, at : at + 128] = meta
+        at = offsets[2] + 128 * b
+        o_ref[:, at : at + 128] = count
+
+
+def _sorted_step_tiles(
+    pages_col, starts_col, groups_col, tile_sub, real, *, num_tiles, tiles_per_step,
+):
+    """`_sorted_step_groups` as each tile's (tile, pages) columns: the tile
+    whose one group lands on this tile's group, where the step sorts."""
+    i32 = jnp.int32
+    tiles_p = pages_col.shape[0]
+    lane = jax.lax.broadcasted_iota(i32, (tiles_p, tiles_p), 1)
+    sub = jax.lax.broadcasted_iota(i32, (tiles_p, tiles_p), 0)
+    tile_row = lane[0:1]
+    pages_row = jnp.sum(jnp.where(sub == lane, pages_col, 0), axis=0, keepdims=True)
+    same = sub // tiles_per_step == lane // tiles_per_step
+    single = (groups_col == 1) | jnp.logical_not(real)  # [tiles_p, 1]
+    # A step sorts when every tile of it holds one group.
+    whole = jnp.sum(jnp.where(same & ~single, 1, 0), axis=0, keepdims=True) == 0
+    before = (pages_col > pages_row) | ((pages_col == pages_row) & (sub < lane))
+    rank = jnp.sum(jnp.where(same & before, 1, 0), axis=0, keepdims=True)
+    starts_row = jnp.sum(jnp.where(sub == lane, starts_col, 0), axis=0, keepdims=True)
+    moved = whole & (tile_row < num_tiles)  # [1, tiles_p]
+    dest = starts_row - tile_row % tiles_per_step + rank
+    tile_bits = max(tiles_p - 1, 1).bit_length()
+    word = 1 | (tile_row << 1) | (pages_row << (1 + tile_bits))
+    # Tile u's group lands on tile t's: dest[u] == starts[t].
+    hit = jnp.sum(
+        jnp.where(moved & (dest == starts_col), word, 0), axis=1, keepdims=True
+    )
+    taken = hit > 0
+    return (
+        jnp.where(taken, (hit >> 1) & ((1 << tile_bits) - 1), tile_sub),
+        jnp.where(taken, hit >> (1 + tile_bits), pages_col),
     )
 
 
@@ -3277,6 +3534,8 @@ def _packed_work_ids(
     # XLA computes it once per step for every layer).
     table = page_table.reshape(-1, row_words)
     i32 = jnp.int32
+    # Whole sublane tiles a head: every head's tiles read head 0's windows.
+    shared = _WORK_LIST_V2 and tiles_per_head % 8 == 0
 
     def kernel(
         base_s, rows_ref, table_hbm, o_ref, table_ref, windows_ref, base_ref, words_ref,
@@ -3300,29 +3559,53 @@ def _packed_work_ids(
                 return carry
 
             jax.lax.fori_loop(0, tiles_per_head, one, 0, unroll=min(tiles_per_head, 8))
+            if shared:
+                return
             first = pl.ds(0, tiles_per_head)
             for h in range(1, num_tiles // tiles_per_head):
                 rows = pl.ds(h * tiles_per_head, tiles_per_head)
                 windows_ref[rows, :] = windows_ref[first, :]
                 base_ref[rows, :] = base_ref[first, :]
 
-        def lookup(x, lanes=None):
-            """`_pack_id` words of the keys of x in their tile's window (and
-            `lanes`), else -1."""
-            at = x - base_ref[...]
+        def lookup_rows(x, rows, lanes):
+            at = x - base_ref[rows, :]
             hit = (x >= 0) & (at >= 0) & (at < row_words)
             if lanes is not None:
                 hit = hit & lanes
             at = jnp.where(hit, at, 0)
             lane, chunk = at & 127, at >> 7
-            page = jnp.zeros_like(x)
-            for c in range(row_words // 128):
-                found = jnp.take_along_axis(
-                    windows_ref[:, c * 128 : (c + 1) * 128], lane, axis=1,
-                    mode="promise_in_bounds",
-                )
-                page = jnp.where(chunk == c, found, page)
+            pages = []
+            for r in range(0, x.shape[0], 8):
+                page = jnp.zeros_like(x[r : r + 8])
+                for c in range(row_words // 128):
+                    found = jnp.take_along_axis(
+                        windows_ref[pl.ds(rows.start + r, 8), c * 128 : (c + 1) * 128],
+                        lane[r : r + 8], axis=1, mode="promise_in_bounds",
+                    )
+                    page = jnp.where(chunk[r : r + 8] == c, found, page)
+                pages.append(page)
+            page = jnp.concatenate(pages, 0)
             return jnp.where(hit, _pack_id(x, page), -1)
+
+        def lookup(x, lanes=None):
+            """`_pack_id` words of the keys of x in their tile's window (and
+            `lanes`), else -1."""
+            if not shared:
+                return lookup_rows(x, pl.ds(0, tiles_p), lanes)
+
+            def head(a, h):
+                return a[h * tiles_per_head : (h + 1) * tiles_per_head]
+
+            return jnp.concatenate(
+                [
+                    lookup_rows(
+                        head(x, h), pl.ds(0, tiles_per_head),
+                        None if lanes is None else head(lanes, h),
+                    )
+                    for h in range(num_tiles // tiles_per_head)
+                ],
+                axis=0,
+            )
 
         base_ref[...] = jnp.zeros(base_ref.shape, i32)  # padding tiles' rows
 

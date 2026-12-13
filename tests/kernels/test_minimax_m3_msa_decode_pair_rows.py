@@ -236,13 +236,15 @@ def test_pair_sorted_widths_same_bits(served, reqs, pool, pps):
     args = _inputs(np.random.default_rng(reqs * 7 + pool), 2, 4, reqs, 512, pool)
     ref = _run(args, pps, served, "", msa_dcp.DECODE_STEP_WIDTHS)
     calls = []
-    orig = msa_attention_lse._sorted_step_groups
+    # v1 or v2 work lists (`_WORK_LIST_V2`): either sorts the sets.
+    for name in ("_sorted_step_tiles", "_sorted_step_groups"):
+        orig = getattr(msa_attention_lse, name)
 
-    def spy(*a, **k):
-        calls.append(1)
-        return orig(*a, **k)
+        def spy(*a, _orig=orig, **k):
+            calls.append(1)
+            return _orig(*a, **k)
 
-    served.setattr(msa_attention_lse, "_sorted_step_groups", spy)
+        served.setattr(msa_attention_lse, name, spy)
     got = _run(args, pps, served, "pair+rows", msa_dcp.DECODE_PAIR_STEP_WIDTHS)
     assert calls, "the paired work list must sort its sets"
     _same(ref, got)
