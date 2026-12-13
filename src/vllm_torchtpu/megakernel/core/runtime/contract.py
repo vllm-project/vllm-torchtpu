@@ -284,7 +284,9 @@ class TpuMonoSpec:
     only, no collective): `chips` (device_kind prefixes; `()` = any),
     `tp_sizes` (`()` = any), `parallelism` (kinds served; "tp" is required),
     `features` (framework features served) and `requires` (server settings,
-    keys from `REQUIRES_KEYS`; stored read-only, values lowercase). The
+    keys from `REQUIRES_KEYS`; stored read-only, values lowercase), except
+    the `requires` keys in `BIND_REQUIRES` (e.g. `block_size`, which vLLM
+    finalizes only after the model loads), which are checked at bind. The
     tuple / set fields take a sequence of items; a bare string is an error.
     `numerics` ("exact" | "approx", of the default profile) is logged and part
     of the fingerprint, not a gate.
