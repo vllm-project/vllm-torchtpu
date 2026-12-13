@@ -452,28 +452,21 @@ def block_fully_visible(
     step_meta: ComputeMetadata,
     cfgs: configs.RpaConfigs,
 ) -> jax.Array | None:
-    """Scalar: True iff `generate_mask` would be all-True for every batch entry.
-
-    Returns None when the fast path is statically unavailable. The causal test
-    `q_kv_diff >= causal_offset - bq_start` holds for the whole tile iff it
-    holds at the smallest `q_kv_diff` (1 - bkv_sz) of the first q chunk
-    (bq_start=0), i.e. the block's last key is at or before the first query row.
-    The block must also hold `bkv_sz` valid keys, since `generate_mask` masks
-    keys past the lane's KV end.
-    """
-    if not flash_attention.vpu_diet_enabled():
+    """Scalar: True iff `generate_mask` keeps every score of the block, on every
+    lane and in every q chunk. None where the mask is never skipped: DECODE, a
+    sliding window, or `ServingConfigs.vpu_diet` off."""
+    if not cfgs.serve.vpu_diet:
         return None
     if cfgs.mode != configs.RpaCase.MIXED or cfgs.model.sliding_window is not None:
         return None
     full = None
     for b_idx in range(cfgs.batch_size):
-        n_valid = (
-            stitch_meta.bkv_sz_frm_cache[b_idx] + stitch_meta.bkv_sz_frm_new[b_idx]
-        )
-        full_b = jnp.logical_and(
-            step_meta.causal_offset[b_idx] <= 1 - cfgs.bkv_sz,
-            n_valid >= cfgs.bkv_sz,
-        )
+        full_b = _tile_kv_len(stitch_meta, b_idx) >= cfgs.bkv_sz
+        if cfgs.model.causal:
+            # The block's last key is at or before the first query row.
+            full_b = jnp.logical_and(
+                full_b, step_meta.causal_offset[b_idx] <= 1 - cfgs.bkv_sz
+            )
         if step_meta.local_k_start is not None:
             full_b = jnp.logical_and(full_b, step_meta.local_k_start[b_idx] <= 0)
         if step_meta.local_k_end is not None:

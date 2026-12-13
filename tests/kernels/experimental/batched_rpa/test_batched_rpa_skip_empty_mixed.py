@@ -11,27 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Which kernel calls the batched RPA wrapper traces, with and without
-``skip_empty_mixed``.
-
-By default every call runs the DECODE and the MIXED kernel, each after its
-schedule kernel, and nothing is conditional: a conditional around MIXED in
-every attention layer changes how XLA compiles the whole step. With
-``skip_empty_mixed`` a call of at most ``decode_query_size`` tokens runs
-DECODE alone, and any other call puts the MIXED schedule and kernel inside a
-``lax.cond`` whose other branch passes the output and the KV cache through.
-The cond's own predicate, evaluated without running a kernel, runs MIXED
-whenever the distribution gives it a sequence. The tuned tiles only pick
-tiles; they leave the call structure alone.
+"""The kernel calls the batched RPA wrapper traces: DECODE and MIXED, nothing
+conditional, by default; with ``skip_empty_mixed``, DECODE alone for a call of
+decode size and otherwise MIXED under a ``lax.cond`` on its sequence range.
 """
 
 import jax
-import jax.experimental.pallas.tpu as pltpu
 import jax.extend.core
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.kernels.experimental.batched_rpa.rpa_test_utils import _sub_jaxprs, on_chip
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
 
 # Qwen2.5-1.5B-shaped layer: 12 q heads, 2 KV heads, head_dim 128; 8
@@ -39,20 +30,6 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
 _Q_HEADS, _KV_HEADS, _HEAD_DIM = 12, 2, 128
 _SEQS, _PAGES_PER_SEQ, _PAGE = 8, 16, 128
 _LAYOUT = configs.KVLayout.HEAD_ALONG_SUBLANE
-
-
-@pytest.fixture(autouse=True)
-def tpu7x(monkeypatch):
-    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
-    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
-
-
-def _sub_jaxprs(params):
-    for value in params.values():
-        for sub in value if isinstance(value, (list, tuple)) else [value]:
-            sub = getattr(sub, "jaxpr", sub)  # a ClosedJaxpr's Jaxpr
-            if hasattr(sub, "eqns"):
-                yield sub
 
 
 def _kernel_calls(jaxpr):
@@ -67,7 +44,7 @@ def _kernel_calls(jaxpr):
             if eqn.primitive.name == "pallas_call":
                 n += 1
             else:
-                for sub in _sub_jaxprs(eqn.params):
+                for sub in _sub_jaxprs(eqn):
                     n += count(sub)
         return n
 
@@ -80,7 +57,7 @@ def _kernel_calls(jaxpr):
             elif name == "cond":
                 conds.append([count(b.jaxpr) for b in eqn.params["branches"]])
             else:
-                for sub in _sub_jaxprs(eqn.params):
+                for sub in _sub_jaxprs(eqn):
                     walk(sub)
 
     walk(jaxpr)
@@ -102,7 +79,7 @@ def _traced(
     distribution=(0, 1, 1),
     **kwargs,
 ):
-    """(The wrapper's closed jaxpr, the arguments it was traced with) for
+    """(The wrapper's closed jaxpr, traced on TPU7x, and the arguments) for
     _trace's call, whose sequence `distribution` places."""
     rng = np.random.default_rng(0)
     q = jnp.asarray(rng.standard_normal((tokens, _Q_HEADS, _HEAD_DIM)), jnp.bfloat16)
@@ -145,7 +122,9 @@ def _traced(
         jnp.asarray(cu_q_lens),
         jnp.asarray(distribution),
     )
-    return jax.make_jaxpr(call)(*args), args
+    with on_chip():
+        specs = [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in args]
+        return jax.make_jaxpr(call)(*specs), args
 
 
 # (tokens, decode_query_size): a 16-token prefill bucket, and a call no larger
@@ -186,9 +165,50 @@ def test_skip_empty_mixed_puts_mixed_under_a_cond(return_lse):
     assert _kernel_calls(jaxpr) == (2, [[0, 2]])
 
 
-def test_skip_empty_mixed_runs_decode_alone_on_a_call_of_decode_size():
-    jaxpr = _trace(4, decode_query_size=4, skip_empty_mixed=True)
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_skip_empty_mixed_runs_decode_alone_on_a_call_of_decode_size(return_lse):
+    jaxpr = _trace(4, decode_query_size=4, skip_empty_mixed=True, return_lse=return_lse)
     assert _kernel_calls(jaxpr) == (2, [])
+
+
+@pytest.mark.parametrize("return_lse", [False, True])
+@pytest.mark.parametrize("guard", ["decode-bq-below-tokens", "context-parallel"])
+def test_a_call_of_decode_size_past_a_guard_runs_mixed_under_the_cond(
+    guard, return_lse
+):
+    if guard == "decode-bq-below-tokens":
+        # More tokens than the DECODE bq_sz,
+        past_the_guard = dict(
+            decode_block_sizes=configs.BlockSizes(
+                bq_sz=2, bq_c_sz=2, bkv_sz=256, batch_size=8
+            )
+        )
+    else:
+        # or context parallelism (a DCP pass). The rank is built here, not at
+        # import: an array at collection would start a JAX backend.
+        past_the_guard = dict(
+            cp_group_size=2,
+            cp_rank=jnp.array([0], jnp.int32),
+            attention_scope=configs.AttentionScope.NEW_TOKENS_ONLY,
+        )
+    jaxpr = _trace(
+        4,
+        decode_query_size=4,
+        skip_empty_mixed=True,
+        return_lse=return_lse,
+        **past_the_guard,
+    )
+    assert _kernel_calls(jaxpr) == (2, [[0, 2]])
+
+
+@pytest.mark.parametrize(
+    "distribution", [(0, 0, 1, 1), ((0,), (0,), (1,))], ids=["shape-4", "shape-3x1"]
+)
+def test_decode_alone_checks_the_callers_distribution(distribution):
+    # DECODE alone schedules over a relabelled (3,) distribution; the caller's
+    # own distribution must still be (3,).
+    with pytest.raises(ValueError, match="distribution.shape"):
+        _trace(4, decode_query_size=4, skip_empty_mixed=True, distribution=distribution)
 
 
 def _has_cond(jaxpr):
@@ -197,7 +217,7 @@ def _has_cond(jaxpr):
         eqn.primitive.name == "cond"
         or (
             eqn.primitive.name != "pallas_call"
-            and any(_has_cond(sub) for sub in _sub_jaxprs(eqn.params))
+            and any(_has_cond(sub) for sub in _sub_jaxprs(eqn))
         )
         for eqn in jaxpr.eqns
     )
