@@ -335,6 +335,70 @@ def test_fused_candidates_synthetic_draws_follow_the_acceptance_schedule():
     assert out.tolist() == [[22, 30], [41, -1], [51, -1]]
 
 
+def _fused_candidates_without_draws(rows, draft_ids, top_k):
+    """Run `fused_verify_and_sample_candidates` eagerly on packed candidates
+    with no draws (`accept_u` and `u_all` None), as serving and warm-up call
+    it: request i's draft row is `rows[i]` and its bonus row
+    `rows[batch + i]`, at T = 1 and the given top_k."""
+    batch = len(draft_ids)
+    packed = torch.tensor(
+        [list(logits) + [float(i) for i in ids] for logits, ids in rows]
+    )
+    with torch.compiler.set_stance("force_eager"):
+        out = RejectionSampler().fused_verify_and_sample_candidates(
+            logits=packed,
+            draft_token_ids=torch.tensor(draft_ids, dtype=torch.int32),
+            num_draft_tokens=torch.ones(batch, dtype=torch.int32),
+            bonus_logits_indices=torch.arange(batch, 2 * batch, dtype=torch.int32),
+            target_logits_indices=torch.arange(batch, dtype=torch.int32),
+            segment_ids=torch.arange(batch, dtype=torch.int64),
+            group_indices=torch.zeros(batch, dtype=torch.int32),
+            max_draft_tokens=1,
+            req_temperatures=torch.ones((batch, 1)),
+            req_top_k=torch.full((batch, 1), top_k, dtype=torch.int32),
+            req_top_p=torch.ones((batch, 1)),
+            accept_u=None,
+            u_all=None,
+            topk_candidates=0,
+        )
+    return out.tolist()
+
+
+def test_fused_candidates_without_draws_on_dominant_rows():
+    """With no draws given, the program draws its own; at top_k = 1 the
+    tokens do not depend on them. Request 0's draft is its target's token
+    and is accepted; request 1's is not a candidate and recovers it."""
+    out = _fused_candidates_without_draws(
+        [_SAMPLED_DRAFT, _SAMPLED_DRAFT, _SAMPLED_BONUS, _SAMPLED_BONUS],
+        [20, 99],
+        top_k=1,
+    )
+    assert out == [[20, 30], [20, -1]]
+
+
+def test_fused_candidates_without_draws_draw_uniforms():
+    """The program's own draws are uniform: one accept draw per draft, apart
+    from the candidates' noise. Each target row has two candidates at 1/2
+    and the draft is the first, so a draw accepts it half the time and the
+    request otherwise recovers the second. Each bonus row has two candidates
+    at 1/2 too, and an accepted request gets either half the time."""
+    n = 4096
+    halves = [0.0, 0.0, -50.0, -50.0]
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        out = torch.tensor(
+            _fused_candidates_without_draws(
+                [(halves, [20, 21, 22, 23])] * n + [(halves, [30, 31, 32, 33])] * n,
+                [20] * n,
+                top_k=2,
+            )
+        )
+    assert set(map(tuple, out.tolist())) <= {(20, 30), (20, 31), (21, -1)}
+    accepted = out[:, 0] == 20
+    assert abs(accepted.float().mean().item() - 0.5) < 0.05
+    assert abs((out[accepted, 1] == 30).float().mean().item() - 0.5) < 0.05
+
+
 def test_gumbel_noise_from_uniform_stays_finite_at_endpoints():
     u = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float32)
     g = sampling.gumbel_noise_from_uniform(u)

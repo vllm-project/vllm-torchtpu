@@ -1216,7 +1216,8 @@ def test_rejection_sampler_greedy_path_ignores_draft_probs(device):
 
 def test_fused_verify_and_sample_candidates(device):
     """Fused candidate-space bonus sampling + rejection sampling gives the
-    expected tokens, and the same tokens as the packed-candidate run."""
+    expected tokens, and the same tokens as the packed-candidate run, with
+    the uniform draws given and with the draws made inside the program."""
     vocab_size = 512
     num_blocks = 2  # 2 * 128 = 256 candidates
     num_cand = num_blocks * 128
@@ -1300,3 +1301,28 @@ def test_fused_verify_and_sample_candidates(device):
         topk_candidates=0,
     )
     assert torch.equal(out_packed.cpu(), expected.cpu())
+
+    # Serving and warm-up pass no draws (accept_u and u_all None), so the
+    # program draws them itself. With top_k = 1 on these dominant logits the
+    # tokens do not depend on the draws.
+    for cand_input, temperatures, topk_candidates in (
+        (logits, req_temperatures, num_blocks),
+        (packed_candidates, req_temperatures.to(torch.float32), 0),
+    ):
+        out_drawn = sampler.fused_verify_and_sample_candidates(
+            logits=cand_input,
+            draft_token_ids=draft_token_ids,
+            num_draft_tokens=num_draft_tokens,
+            bonus_logits_indices=bonus_logits_indices,
+            target_logits_indices=target_logits_indices,
+            segment_ids=segment_ids,
+            group_indices=group_indices,
+            max_draft_tokens=max_draft_tokens,
+            req_temperatures=temperatures,
+            req_top_k=req_top_k,
+            req_top_p=req_top_p,
+            accept_u=None,
+            u_all=None,
+            topk_candidates=topk_candidates,
+        )
+        assert torch.equal(out_drawn.cpu(), expected.cpu())

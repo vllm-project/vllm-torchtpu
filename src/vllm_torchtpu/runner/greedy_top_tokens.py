@@ -469,8 +469,7 @@ def tpu_get_top_tokens(
         top_tokens = gathered[:, :, 1].gather(dim=-1, index=max_rank_idx)
         return top_tokens.squeeze(-1).to(torch.int64)
 
-    fallback_head = getattr(lm_head, "_fallback_head", lm_head)
-    logits = self._apply_head(fallback_head, hidden_states, embedding_bias)
+    logits = self._apply_head(lm_head, hidden_states, embedding_bias)
     if self.soft_cap is not None:
         logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
     if self.scale != 1.0:
@@ -655,8 +654,7 @@ def tpu_get_topk_candidates(
         if self.scale != 1.0:
             local_vals = local_vals * self.scale
     else:
-        fallback_head = getattr(lm_head, "_fallback_head", lm_head)
-        logits = self._apply_head(fallback_head, hidden_states, embedding_bias)
+        logits = self._apply_head(lm_head, hidden_states, embedding_bias)
         if self.soft_cap is not None:
             logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
         if self.scale != 1.0:

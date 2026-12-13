@@ -1746,17 +1746,17 @@ def _w8a8_reference(head, hidden_states):
 def _assert_w8a8_topk32(head, hidden_states, vals, ids):
     """`(vals, ids)` are a top-32 of the W8A8 logits of `head`
     (`_w8a8_reference`) up to the TPU's rounding: each value is within
-    2**-5 of its terms' absolute sum of its id's logit, and an id stands in
-    for a higher one only when their logits are within their two bounds.
+    2**-5 of the absolute sum of the terms of its id's logit, and an id
+    stands in for a higher one only when their logits are within their two
+    bounds.
 
-    Every FP8 product is exact, but the TPU7x fp8 dot does not always sum
-    them exactly: main's fused attention-projection test reference
-    (tests/kernels/fused_attn_proj/reference.py) records it as exact or
-    about 4e-3 off (rms relative), depending on the layout XLA picks for its
-    result. The values CI printed for this test's inputs on TPU (190 of
-    512) were up to 2**-7.5 of the absolute sum off. The bound is a chosen
-    margin, not derived from an error model: about 5.6 times that printed
-    maximum, with a dropped activation scale (2**-7) still far outside it."""
+    Every FP8 product is exact, but on TPU7x an fp8 dot does not always sum
+    them exactly: depending on the layout XLA picks for its result, it can
+    be a few 2**-8 of the absolute sum off. `project` in
+    tests/kernels/fused_attn_proj/reference.py pins that layout to get the
+    exact sum, and notes the error otherwise as about 4e-3 (rms relative).
+    The bound, 2**-5, is a chosen margin above that, not derived from an
+    error model; a dropped activation scale (2**-7) stays far outside it."""
     logits, abs_sums, valid = _w8a8_reference(head, hidden_states)
     tol = 2**-5 * abs_sums
     ids = ids.to(torch.int64)
@@ -1788,9 +1788,9 @@ def _assert_refuses_wrong_topk32(head, hidden_states, vals, ids):
 @pytest.mark.parametrize("num_pad", [0, 3])
 def test_w8a8_topk32_check_on_the_host_path(num_pad):
     """The TPU test's top-32 check on the host path's own top-32: it takes
-    it as it is and with every value 2**-7 of its terms' absolute sum low
-    (past the largest error among the TPU values CI printed, 2**-7.5), and
-    refuses the must-fail controls."""
+    it as it is and with every value 2**-7 of the absolute sum of its terms
+    low (twice 2**-8: an error of the size a TPU7x fp8 dot can make, and
+    far past FP32 rounding), and refuses the must-fail controls."""
     weight, hidden_states, _ = _w8a8_head_case(num_pad)
     head = greedy_top_tokens.quantize_lm_head(_HeadShard(weight, 0, 1, num_pad), "fp8")
     vals, ids = greedy_top_tokens._quantized_head_local_topk(head, hidden_states)
