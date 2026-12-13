@@ -231,6 +231,9 @@ def _plan(
         ],
         scratch_shapes=[
             pltpu.VMEM((n, tiles, _TILE, _TILE), jnp.int32),
+            pltpu.VMEM((3, n, tiles, _TILE, _TILE), jnp.int32),
+            pltpu.VMEM((_long_rows(tiles), _TILE), jnp.int32),
+            pltpu.VMEM((_long_rows(tiles), _TILE), jnp.int32),
             pltpu.VMEM((flat_rows, _TILE), jnp.int32),
             pltpu.VMEM((flat_rows, _TILE), jnp.int32),
             pltpu.VMEM((2, _TILE, _TILE), jnp.int32),
@@ -251,6 +254,9 @@ def _plan_kernel(
     blocks_ref,
     meta_ref,  # [N * _META]
     scratch,  # [N, G, 128, 128]
+    chunk_ref,  # [3, N, G, 128, 128]
+    long_key_ref,  # [_long_rows(G), 128] (`_plan_moves_long`)
+    long_dist_ref,
     *expand_scratch,  # `_plan_expand`'s
     chunk: int,
     width: int,
@@ -334,15 +340,24 @@ def _plan_kernel(
     info = jnp.where(valid != 0, (pair & ((1 << bits) - 1)) * heads, chunk * heads)
     out_rows = width // _TILE
     tail = (page_keys_ref.shape[1] - out_rows, _TILE)
-    for i in range(n):
-        num_pairs = jnp.sum(valid[i])
-        num_pages = jnp.sum(new[i].astype(jnp.int32))
-        num_local = jnp.sum(local_new[i].astype(jnp.int32))
-        meta_ref[_META * i] = num_pairs
-        meta_ref[_META * i + 1] = num_pages
-        meta_ref[_META * i + 2] = num_local
+    for i in range(n):  # counts first: the loop below reads them from SMEM
+        meta_ref[_META * i] = jnp.sum(valid[i])
+        meta_ref[_META * i + 1] = jnp.sum(new[i].astype(jnp.int32))
+        meta_ref[_META * i + 2] = jnp.sum(local_new[i].astype(jnp.int32))
+    # Each chunk's lists in a loop over the chunks, its inputs from VMEM: one
+    # copy of their code whatever the chunk count. A token word (< 2^_WORD_BITS)
+    # carries its segment start and local bits above it.
+    chunk_ref[0] = shift & (_MOVES - 1)
+    chunk_ref[1] = page_key
+    local = jax.lax.shift_right_logical(pair, bits + key_bits) & valid
+    chunk_ref[2] = info | (starts & valid) << _WORD_BITS | local << (_WORD_BITS + 1)
+
+    def one(i, carry):
+        num_pairs = meta_ref[_META * i]
+        num_pages = meta_ref[_META * i + 1]
+        num_local = meta_ref[_META * i + 2]
         page = index[0] < num_pages
-        seg_first = jnp.where(page, index[0] + (shift[i] & (_MOVES - 1)), num_pairs)
+        seg_first = jnp.where(page, index[0] + chunk_ref[0, i], num_pairs)
         block_list = functools.partial(
             _plan_block_list,
             blocks_ref.at[i],
@@ -359,22 +374,30 @@ def _plan_kernel(
         bound = num_pairs // PAIR_BLOCK + num_pages + (_AHEAD + 2) * _TURN + 1
         small = bound <= _LIST_ROWS * _TILE
         pl.when(small)(functools.partial(block_list, seg_first[:1, :_LIST_ROWS]))
-        pl.when(jnp.logical_not(small))(functools.partial(block_list, seg_first))
-        keys_out = jnp.where(page, page_key[i], (1 << key_bits) - 1)
+        pl.when(jnp.logical_not(small))(
+            functools.partial(
+                block_list, seg_first, long_refs=(long_key_ref, long_dist_ref)
+            )
+        )
+        keys_out = jnp.where(page, chunk_ref[1, i], (1 << key_bits) - 1)
         page_keys_ref[i, :out_rows] = keys_out.reshape(flat_rows, _TILE)[:out_rows]
         page_keys_ref[i, out_rows:] = jnp.zeros(tail, jnp.int32)
+        word = chunk_ref[2, i]
         _plan_expand(
             tokens_hbm,
             meta_ref,
             *expand_scratch,
             chunk_index=i,
-            tokens=info[i],
-            starts=starts[i] & valid[i],
-            local=jax.lax.shift_right_logical(pair[i], bits + key_bits) & valid[i],
+            tokens=word & ((1 << _WORD_BITS) - 1),
+            starts=jax.lax.shift_right_logical(word, _WORD_BITS) & 1,
+            local=jax.lax.shift_right_logical(word, _WORD_BITS + 1),
             index=index[0],
             dummy=chunk * heads,
             padded_words=padded_words,
         )
+        return carry
+
+    jax.lax.fori_loop(0, n, one, 0)
 
 
 # Rows past a chunk's pairs in `_plan_expand`'s flat lists: a window of a tile
@@ -476,13 +499,13 @@ _LIST_ROWS = 64
 
 
 def _plan_block_list(
-    blocks_ref, meta_ref, at, first, *, num_pairs, num_pages, full_pages
+    blocks_ref, meta_ref, at, first, *, num_pairs, num_pages, full_pages, long_refs=None
 ):
-    """`_plan_blocks` of ``first`` (a chunk's tiles, or the rows that hold its
-    list) into ``blocks_ref [rows, 128]``, its full blocks and end to
-    ``meta_ref[at]`` and ``meta_ref[at + 1]``."""
+    """`_plan_blocks` of ``first`` (a chunk's tiles with `long_refs`, else the
+    rows that hold its list) into ``blocks_ref [rows, 128]``, its full blocks
+    and end to ``meta_ref[at]`` and ``meta_ref[at + 1]``."""
     words, full_blocks, end = _plan_blocks(
-        first, num_pairs, num_pages, full_pages, room=first.shape[1] == _TILE
+        first, num_pairs, num_pages, full_pages, long_refs
     )
     meta_ref[at] = full_blocks
     meta_ref[at + 1] = end
@@ -490,18 +513,20 @@ def _plan_block_list(
     blocks_ref[:rows] = words.reshape(-1, _TILE)[:rows]
 
 
-def _plan_blocks(first, num_pairs, num_pages, full_pages, room=True):
+def _plan_blocks(first, num_pairs, num_pages, full_pages, long_refs=None):
     """The kernel's block list from each page segment's first pair ``first
     [G, 128, 128]`` (layout B, ``num_pairs`` past the segments): a block
     word (its first pair | its segment << _PAIR_BITS) for each PAIR_BLOCK
     pairs of a segment, the full segments' blocks, padding to a whole number
     of turns, the local ones', padding to _AHEAD turns past the last and its
     next word. Padding words name the segment before them (pair: the next
-    list's first, or ``num_pairs``). -> (words [G + 1, 128, 128], full
+    list's first, or ``num_pairs``). -> (words [G (+ 1), 128, 128], full
     blocks, padded end of the local blocks). Each segment's first block word
     moves to its place (the blocks before it), then fills the places up to
-    the next one's (a running maximum)."""
-    if room:  # for the padding past every pair
+    the next one's (a running maximum). With `long_refs` (`_plan_moves_long`'s
+    buffers) ``first`` is a chunk's tiles, given a tile of room for the
+    padding past every pair."""
+    if long_refs is not None:
         first = jnp.concatenate(
             [first, jnp.full((1,) + first.shape[1:], num_pairs, jnp.int32)], axis=0
         )
@@ -531,17 +556,20 @@ def _plan_blocks(first, num_pairs, num_pages, full_pages, room=True):
     none = jnp.iinfo(jnp.int32).min
     key = jnp.where(real, (first | index << _PAIR_BITS) - PAIR_BLOCK * place, none)
     dist = jnp.where(real, place - index, 0)
-    size = tiles * list_rows * _TILE
-    for b in reversed(range((size - 1).bit_length())):
-        d = 1 << b
-        k_in = _plan_b_down(key, d, none)
-        d_in = _plan_b_down(dist, d, 0)
-        come = (d_in & d) != 0
-        stay = (dist & d) == 0
-        key = jnp.where(come, k_in, jnp.where(stay, key, none))
-        dist = jnp.where(come, d_in, jnp.where(stay, dist, 0))
-    for b in range((size - 1).bit_length()):
-        key = jnp.maximum(key, _plan_b_down(key, 1 << b, none))
+    if long_refs is not None:
+        key = _plan_moves_long(key, dist, *long_refs)
+    else:
+        size = tiles * list_rows * _TILE
+        for b in reversed(range((size - 1).bit_length())):
+            d = 1 << b
+            k_in = _plan_b_down(key, d, none)
+            d_in = _plan_b_down(dist, d, 0)
+            come = (d_in & d) != 0
+            stay = (dist & d) == 0
+            key = jnp.where(come, k_in, jnp.where(stay, key, none))
+            dist = jnp.where(come, d_in, jnp.where(stay, dist, 0))
+        for b in range((size - 1).bit_length()):
+            key = jnp.maximum(key, _plan_b_down(key, 1 << b, none))
     words = key + PAIR_BLOCK * index
     pad_full = (
         jnp.sum(jnp.where(index == full_pages, first, 0))
@@ -555,6 +583,58 @@ def _plan_blocks(first, num_pairs, num_pages, full_pages, room=True):
         jnp.where(index < local_start, pad_full, jnp.where(in_local, words, pad_local)),
     )
     return words, full_blocks, end
+
+
+def _long_rows(tiles: int) -> int:
+    """Rows of `_plan_moves_long`'s buffers for a chunk of `tiles` tiles: its
+    list (the tiles and the room tile) after fill rows for the farthest move
+    (half the list, rounded up to a power of two) and the row before it."""
+    rows = (tiles + 1) * _TILE
+    farthest = 1 << ((rows * _TILE - 1).bit_length() - 1)
+    return farthest // _TILE + 8 + rows
+
+
+def _plan_moves_long(key, dist, key_ref, dist_ref):
+    """`_plan_blocks`' moves and running maximum of ``key [G, 128, 128]``
+    (G: a chunk's tiles and the room tile) as loops over the distance bits,
+    through ``key_ref`` / ``dist_ref`` (`_long_rows`: fill rows, then the
+    words). Lists this long are rare: their code stays small rather than
+    fast."""
+    rows = key.shape[0] * key.shape[1]
+    bits = (rows * _TILE - 1).bit_length()
+    pad = key_ref.shape[0] - rows
+    none = jnp.iinfo(jnp.int32).min
+    words = slice(pad, pad + rows)
+    key_ref[:pad] = jnp.full((pad, _TILE), none, jnp.int32)
+    dist_ref[:pad] = jnp.zeros((pad, _TILE), jnp.int32)
+    key_ref[words] = key.reshape(rows, _TILE)
+    dist_ref[words] = dist.reshape(rows, _TILE)
+    lanes = jax.lax.broadcasted_iota(jnp.int32, (rows, _TILE), 1)
+
+    def down(ref, d):  # the words at flat index i - d
+        m, lane = jax.lax.shift_right_logical(d, 7), d & (_TILE - 1)
+        here = pltpu.roll(ref[pl.ds(pad - m, rows)], lane, 1)
+        before = pltpu.roll(ref[pl.ds(pad - 1 - m, rows)], lane, 1)
+        return jnp.where(lanes < lane, before, here)
+
+    def move(i, carry):
+        d = jax.lax.shift_left(1, bits - 1 - i)
+        k_in, d_in = down(key_ref, d), down(dist_ref, d)
+        key, dist = key_ref[words], dist_ref[words]
+        come = (d_in & d) != 0
+        stay = (dist & d) == 0
+        key_ref[words] = jnp.where(come, k_in, jnp.where(stay, key, none))
+        dist_ref[words] = jnp.where(come, d_in, jnp.where(stay, dist, 0))
+        return carry
+
+    def scan(i, carry):
+        d = jax.lax.shift_left(1, i)
+        key_ref[words] = jnp.maximum(key_ref[words], down(key_ref, d))
+        return carry
+
+    jax.lax.fori_loop(0, bits, move, 0)
+    jax.lax.fori_loop(0, bits, scan, 0)
+    return key_ref[words].reshape(key.shape)
 
 
 def _plan_b_rows_down(x, m, fill):
