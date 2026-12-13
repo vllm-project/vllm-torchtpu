@@ -35,10 +35,7 @@ from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import (
     SHARED_EXPERT_TUNING,
     get_tpu_version,
 )
-from vllm_torchtpu.kernels.quantized_matmul.util import (
-    quantize_tensor,
-    xla_quantized_matmul,
-)
+from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
 
 _FP8_MAX = 448.0
 
@@ -434,11 +431,13 @@ def _pair_stride(tokens):
 
 def _matmul_pair_kernel(
     rank,  # SMEM [1] i32: this core's mesh index
-    q,  # [T, k] fp8: this core's quantized rows
-    xs,  # [T, 1] f32: their row scales
+    x,  # [T, k] bf16: this core's rows
     w,  # HBM [k, n] fp8
     s,  # HBM [n] f32
     out,  # HBM [T, n] bf16: this core's rows
+    xb,  # [T, k] bf16
+    q,  # [T, k] fp8: this core's quantized rows
+    xs,  # [T, 1] f32: their row scales
     qb,  # [2S, k] fp8: half h's rows at rows h * S (S = _pair_stride(T))
     xsb,  # [2S, 1] f32
     wb,  # [depth, k, width] fp8
@@ -451,6 +450,7 @@ def _matmul_pair_kernel(
     rrecv,  # DMA [2]: the mate's rows
     orecv,  # DMA: the mate's columns of this core's rows
     send,  # DMA: every copy to the mate
+    xsem,  # DMA: the rows' copy in
     *,
     pairs,
     priority,
@@ -524,11 +524,16 @@ def _matmul_pair_kernel(
         # copies are queued.
         barrier = pltpu.get_barrier_semaphore()
         pl.semaphore_signal(barrier, 1, **peer)
-        for c in row_copies:
-            c.start()
+        x_copy = pltpu.make_async_copy(x, xb, xsem)
+        x_copy.start()
         for i in range(min(depth, windows)):
             start(i)
         s_copy.start()
+        x_copy.wait()
+        # quantize_tensor's rows, bit for bit (as fused_shared_expert's).
+        _quantize_rows(xb, q, xs, rows=min(tokens, _FP8_ROW_TILE))
+        for c in row_copies:
+            c.start()
         pl.semaphore_wait(barrier, 1)
         for c in row_sends:
             c.start()
@@ -565,15 +570,14 @@ def _matmul_pair_kernel(
 
 def _quantized_matmul_pair(x, w, s, rank, pairs):
     """``xla_quantized_matmul(x, w, s)`` of this core's rows, bit for bit:
-    XLA quantizes the rows, then each core of the pair multiplies both cores'
-    rows by half of the columns and sends the mate its rows of them."""
+    each core quantizes its rows, then multiplies both cores' rows by half of
+    the columns and sends the mate its rows of them."""
     tokens, k = x.shape
     n = w.shape[1]
     rows = 2 * _pair_stride(tokens)
     half_n = n // 2
     width, depth = PAIR_WIDTH, min(PAIR_DEPTH, half_n // PAIR_WIDTH)
     windows = half_n // width
-    x_q, x_scale = quantize_tensor(x, w.dtype)
     hbm = pltpu.HBM
     w, s = (pltpu.with_memory_space_constraint(a, hbm) for a in (w, s))
     dma = pltpu.SemaphoreType.DMA
@@ -589,12 +593,14 @@ def _quantized_matmul_pair(x, w, s, rank, pairs):
             num_scalar_prefetch=1,
             in_specs=[
                 pl.BlockSpec(memory_space=pl.ANY),
-                pl.BlockSpec(memory_space=pl.ANY),
                 pl.BlockSpec(memory_space=hbm),
                 pl.BlockSpec(memory_space=hbm),
             ],
             out_specs=pl.BlockSpec(memory_space=hbm),
             scratch_shapes=(
+                pltpu.VMEM((tokens, k), x.dtype),  # xb
+                pltpu.VMEM((tokens, k), w.dtype),  # q
+                pltpu.VMEM((tokens, 1), jnp.float32),  # xs
                 pltpu.VMEM((rows, k), w.dtype),  # qb
                 pltpu.VMEM((rows, 1), jnp.float32),  # xsb
                 pltpu.VMEM((depth, k, width), w.dtype),  # wb
@@ -607,6 +613,7 @@ def _quantized_matmul_pair(x, w, s, rank, pairs):
                 dma((2,)),
                 dma,
                 dma,
+                dma,
             ),
             grid=(),
         ),
@@ -616,7 +623,7 @@ def _quantized_matmul_pair(x, w, s, rank, pairs):
             disable_semaphore_checks=True,
         ),
         name="fp8_matmul_pair",
-    )(jnp.asarray(rank, jnp.int32).reshape(1), x_q, x_scale, w, s)
+    )(jnp.asarray(rank, jnp.int32).reshape(1), x, w, s)
 
 
 def fp8_swiglu_gate_up_pair(
