@@ -357,14 +357,26 @@ def _seq_along_lane_breaks_unified_pool(vllm_config: VllmConfig) -> bool:
     )
 
 
+def _region_bytes_per_token(page_sizes: set[int]) -> int:
+    """What one layer region takes per token for these attention pages without
+    sub-page packing: the largest page, which every layer pads to, unless a
+    page does not divide it. The pages then cannot share one region, and
+    `_pad_native_attention_regions` budgets their sum."""
+    largest = max(page_sizes)
+    if any(largest % size for size in page_sizes):
+        return sum(page_sizes)
+    return largest
+
+
 def _padded_kv_heads_costing_capacity(vllm_config: VllmConfig) -> int | None:
     """`_padded_kv_heads_per_rank`, or None unless SEQ_ALONG_LANE pages would
-    shrink the largest attention page, which every layer pads to without
-    sub-page packing."""
+    shrink what a layer region takes per token."""
     heads = _padded_kv_heads_per_rank(vllm_config)
     if heads is None:
         return None
-    if max(_attention_page_sizes(vllm_config, VllmKVCacheLayout.LBHNC)) >= max(
+    if _region_bytes_per_token(
+        _attention_page_sizes(vllm_config, VllmKVCacheLayout.LBHNC)
+    ) >= _region_bytes_per_token(
         _attention_page_sizes(vllm_config, VllmKVCacheLayout.LBNHC)
     ):
         return None
