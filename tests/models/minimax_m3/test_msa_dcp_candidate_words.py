@@ -94,6 +94,19 @@ def test_send_words_runs_match_xla(tokens):
     np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
 
 
+@pytest.mark.parametrize(
+    "tokens,split,run", [(4096, 2, 8), (8192, 2, 16), (2048, 4, 32)]
+)
+def test_replica_tokens_are_replica_rows(tokens, split, run):
+    """`replica_tokens` names the tokens of `replica_rows`' rows."""
+    tok = jnp.arange(tokens, dtype=jnp.int32)
+    for j in range(split):
+        np.testing.assert_array_equal(
+            np.asarray(msa_dcp.replica_tokens(tokens, j, split, run)),
+            np.asarray(msa_dcp.replica_rows(tok, j, split, run)),
+        )
+
+
 @pytest.mark.parametrize("rows", [256, 300])
 def test_merge_words_slots_match_xla(rows):
     dcp, topk = 8, 16

@@ -30,7 +30,12 @@ def _gather(kvq, replicas):
     packs part ``j`` of head ``h``."""
     return jnp.stack(
         [
-            msa_write.pack_kv4_rows(kvq[r // replicas], r, replicas, interpret=True)
+            msa_write.pack_kv4_rows(
+                *(kvq[r // replicas, :, i * D : (i + 1) * D] for i in range(3)),
+                r,
+                replicas,
+                interpret=True,
+            )
             for r in range(kvq.shape[0] * replicas)
         ]
     )
