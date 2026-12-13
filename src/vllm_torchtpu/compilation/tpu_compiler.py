@@ -258,6 +258,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # directory usually names the run, which would split every run's cache.
     "TPU_STEP_SHAPE_LOG",
     "TPU_STEP_SHAPE_LOG_RANK",
+    # How speculative propose uploads its small constants; the programs that
+    # read them are the same either way.
+    "TPU_DRAFT_ASYNC_UPLOADS",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

@@ -207,6 +207,9 @@ if TYPE_CHECKING:
     VLLM_TPU_FAST_TOKEN_SUBSTITUTION: bool = False
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
+    TPU_DRAFT_ASYNC_UPLOADS: bool = False
+    TPU_DRAFT_TOP_TOKENS: bool = False
+    TPU_SAMPLER_CANDIDATE_VERIFY: bool = False
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
@@ -1268,6 +1271,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SAMPLER_TOPK_CANDIDATES": env_nonnegative_int(
         "TPU_SAMPLER_TOPK_CANDIDATES", 0
     ),
+    # Speculative propose uploads its small per-chunk constants (loop-step
+    # query_start_loc and request_distribution, the seed padding scalars)
+    # without a blocking host-to-device copy: reused while unchanged, staged
+    # non-blocking otherwise. A blocking copy waits for the target forward
+    # already queued, which keeps the host from running ahead of the device.
+    "TPU_DRAFT_ASYNC_UPLOADS": env_bool("TPU_DRAFT_ASYNC_UPLOADS"),
+    # Greedy draft heads take the vocabulary-parallel argmax
+    # (LogitsProcessor.get_top_tokens) instead of gathering the full logits.
+    "TPU_DRAFT_TOP_TOKENS": env_bool("TPU_DRAFT_TOP_TOKENS"),
+    # Non-greedy speculative verify runs bonus sampling, the accept test and
+    # recovery on the top-k candidate blocks (layers/adapter/sample/
+    # candidate_verify.py) when TPU_SAMPLER_TOPK_CANDIDATES applies.
+    "TPU_SAMPLER_CANDIDATE_VERIFY": env_bool("TPU_SAMPLER_CANDIDATE_VERIFY"),
     # Chunk the vision encoder over video frames to bound peak VMEM: encode at
     # most this many patches (t*h*w) per vision forward, then concatenate the
     # per-chunk outputs. 0 disables (encode the whole video in one batch).
