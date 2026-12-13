@@ -292,18 +292,20 @@ def _row_positions(
     """
     num_seqs = seq_lens.shape[0]
     tok = jnp.arange(num_tokens, dtype=jnp.int32)
-    # `compare_all` is a [num_tokens, num_seqs] compare-and-sum, a few vector
-    # ops. The default `scan` method lowers to a while loop of small gathers;
-    # on a GLM-5.2 DCP16 prefill profile that loop was ~1.8K fusions and
-    # ~6.8 ms per 4096-token step across the backbone. Same result either way.
-    seq_id = jnp.searchsorted(
-        query_start_loc[1:], tok, side="right", method="compare_all"
-    ).astype(jnp.int32)
+    ends = query_start_loc[1:]
+    # Sequences on sublanes, tokens on lanes: `seq_id` is the
+    # `searchsorted(ends, tok, side="right")` count, and each per-sequence term
+    # is picked by a one-hot sum rather than an XLA gather of a tiny table,
+    # which lowers to lane-sparse [num_tokens, 1] select chains (~30 us per
+    # 4096-token step on GLM-5.2 prefill).
+    seq_id = jnp.sum(ends[:, None] <= tok[None, :], axis=0, dtype=jnp.int32)
     valid = tok < query_start_loc[-1]
 
     seq_id = jnp.minimum(seq_id, num_seqs - 1)
-    q_len = query_start_loc[seq_id + 1] - query_start_loc[seq_id]
-    pos = seq_lens[seq_id] - q_len + (tok - query_start_loc[seq_id])
+    own = seq_id[None, :] == jnp.arange(num_seqs, dtype=jnp.int32)[:, None]
+    # seq_lens[s] - q_len[s] + (tok - query_start_loc[s]) == tok + this.
+    offset = (seq_lens - ends).astype(jnp.int32)
+    pos = tok + jnp.sum(jnp.where(own, offset[:, None], 0), axis=0, dtype=jnp.int32)
     return tok, seq_id, pos, valid
 
 
@@ -317,10 +319,11 @@ def get_page_and_slot(
     """Computes target (page, slot) in the paged KV cache for each token."""
     _, seq_id, pos, valid = _row_positions(num_tokens, seq_lens, query_start_loc)
 
-    block_tables_2d = block_tables.reshape(seq_lens.shape[0], -1)
-    max_pages_per_seq = block_tables_2d.shape[1]
+    max_pages_per_seq = block_tables.size // seq_lens.shape[0]
     safe_page_idx = jnp.clip(pos // page_size, 0, max_pages_per_seq - 1)
-    page = jnp.where(valid, block_tables_2d[seq_id, safe_page_idx], jnp.int32(OOB_PAGE))
+    # Indexes the flat table: a [num_seqs, max_pages] view is a relayout copy.
+    entry = block_tables.reshape(-1)[seq_id * max_pages_per_seq + safe_page_idx]
+    page = jnp.where(valid, entry, jnp.int32(OOB_PAGE))
     slot = jnp.where(valid, pos % page_size, 0)
     return page, slot
 

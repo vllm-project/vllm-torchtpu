@@ -859,3 +859,54 @@ class RowPositionsTest(parameterized.TestCase):
             .as_text()
         )
         self.assertNotIn("while", hlo)
+
+    @parameterized.named_parameters(
+        ("decode_padded", (1, 1, 1, 1), 8),
+        ("empty_before_and_between", (0, 5, 0, 3, 0, 7), 16),
+        ("prefill_bucket", (1500, 2000, 596), 4096),
+        ("past_the_table", (40, 30), 72),
+    )
+    def test_page_and_slot_match_a_numpy_reference(self, q_lens, num_tokens):
+        rng = np.random.default_rng(len(q_lens) * 7 + num_tokens)
+        q_lens = np.asarray(q_lens, np.int32)
+        cu = np.concatenate([[0], np.cumsum(q_lens)]).astype(np.int32)
+        seq_lens = (q_lens + rng.integers(0, 300, q_lens.shape)).astype(np.int32)
+        # Few enough pages that long sequences index past the table (clamped).
+        pages_per_seq = 6
+        tables = rng.integers(0, 1000, (len(q_lens), pages_per_seq)).astype(np.int32)
+
+        page, slot = kv_cache_utils.get_page_and_slot(
+            num_tokens,
+            jnp.asarray(seq_lens),
+            jnp.asarray(tables.reshape(-1)),
+            jnp.asarray(cu),
+            PAGE_SIZE,
+        )
+
+        tok = np.arange(num_tokens)
+        seq = np.minimum(np.searchsorted(cu[1:], tok, side="right"), len(q_lens) - 1)
+        pos = seq_lens[seq] - q_lens[seq] + (tok - cu[seq])
+        valid = tok < cu[-1]
+        want_page = tables[seq, np.clip(pos // PAGE_SIZE, 0, pages_per_seq - 1)]
+        np.testing.assert_array_equal(
+            page, np.where(valid, want_page, kv_cache_utils.OOB_PAGE)
+        )
+        np.testing.assert_array_equal(slot, np.where(valid, pos % PAGE_SIZE, 0))
+
+    def test_only_the_block_table_is_gathered(self):
+        # A gather from the per-sequence tables lowers to lane-sparse select
+        # chains on TPU; `_row_positions` picks those terms by one-hot sums.
+        hlo = (
+            jax.jit(
+                lambda seq_lens, tables, cu: kv_cache_utils.get_dst_rows(
+                    4096, seq_lens, tables, cu, PAGE_SIZE
+                )
+            )
+            .lower(
+                jnp.zeros((16,), jnp.int32),
+                jnp.zeros((16 * 64,), jnp.int32),
+                jnp.zeros((17,), jnp.int32),
+            )
+            .as_text()
+        )
+        self.assertEqual(hlo.count('"stablehlo.gather"('), 1, hlo)
