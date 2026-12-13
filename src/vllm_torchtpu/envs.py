@@ -443,6 +443,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS: int = 0
+    TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: bool = False
     TPU_MINIMAX_M3_MSA_PREFILL_ADAPTIVE: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS: float = 0.0
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK: int = 0
@@ -3216,6 +3217,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (default) = no lower bound.
     "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS", 0
+    ),
+    # With TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS (DCP over one KV head,
+    # 4-bit caches, e4m3 qkv_proj): every rank computes the index queries of
+    # all lanes itself instead of gathering them over the TP group before the
+    # split scoring (the first of the split's two group exchanges, ~4-5 us per
+    # layer at c32). qkv_proj also holds the other lanes' index_q columns
+    # (gathered once after loading, `local_index_q.prepare`), and the qk norm
+    # + rope kernel norms and rotates them like this rank's own index head:
+    # the same bits as their owners'. Off (default) keeps the exchange.
+    "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q": env_bool(
+        "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q", default=False
     ),
     # MiniMax M3 4-bit MSA prefill attention with a page cache:
     # "<threshold>:<block_q>:<tile_pages>" runs a call whose selections hold

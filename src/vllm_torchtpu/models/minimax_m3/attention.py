@@ -42,7 +42,7 @@ from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import index_reuse as msa_index_reuse
-from vllm_torchtpu.models.minimax_m3 import quant, sp_o_proj
+from vllm_torchtpu.models.minimax_m3 import local_index_q, quant, sp_o_proj
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, msa_fp4
 from vllm_torchtpu.models.minimax_m3.ops.msa import (
     get_msa_dcp_op,
@@ -237,7 +237,7 @@ def norm_rope_heads(
     rotary_emb: nn.Module,
     op: Callable[..., tuple[torch.Tensor, ...]],
     weight_table: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, ...]:
     """Split ``[q | k | v | index_q | index_k]`` and norm + rotate all but v
     in one kernel, `op` (`ops.qk_norm_rope.get_qk_norm_rope_op` for these
     head counts; it also fixes q's layout).
@@ -511,6 +511,27 @@ class MiniMaxM3SparseAttention(nn.Module):
                 self.q_head_major,
                 rotate_q=True,
             )
+        # TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: qkv_proj carries the other
+        # lanes' index_q heads after index_k (once `local_index_q.prepare`
+        # ran); kernel variants that norm + rotate them too.
+        self.norm_rope_xq_ops = None
+        if self.dcp_size > 1:
+            extra = local_index_q.mark(self, self.fp4, tp_size)
+            if extra:
+                xq_op = functools.partial(
+                    get_qk_norm_rope_op,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    eps,
+                    self.q_head_major,
+                    extra_index_heads=extra,
+                )
+                # (plain, rotating q): as norm_rope_op / norm_rope_rot_op.
+                self.norm_rope_xq_ops = (
+                    xq_op(rotate_q=False),
+                    xq_op(rotate_q=True) if self.norm_rope_rot_op is not None else None,
+                )
 
     def _scale_page_share(self, layer_id: int | None) -> int:
         """Layers per scale page: `msa_fp4.layers_per_scale_page` with
@@ -600,9 +621,14 @@ class MiniMaxM3SparseAttention(nn.Module):
             qkv = self._qkv(hidden_states)
         norm_rope_op = self.norm_rope_op
         rot_op = getattr(self, "norm_rope_rot_op", None)
+        # TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: qkv carries the other lanes'
+        # index heads once qkv_proj is prepared.
+        xq_ops = getattr(self, "norm_rope_xq_ops", None)
+        if xq_ops is not None and local_index_q.extra_heads(self.qkv_proj):
+            norm_rope_op, rot_op = xq_ops
         if rot_op is not None and self.takes_rotated_q(qkv.shape[0]):
             norm_rope_op = rot_op
-        q, k, v, index_q, index_k = norm_rope_heads(
+        q, k, v, index_q, index_k, *xq = norm_rope_heads(
             qkv,
             positions,
             self.num_heads,
@@ -646,6 +672,15 @@ class MiniMaxM3SparseAttention(nn.Module):
             ):
                 extra["index_reuse"] = index_reuse
                 extra["full"] = self.index_reuse_full
+            if xq:
+                # Every lane's index query, lane order ([T, lanes, D]): the
+                # split scoring takes them instead of the group exchange.
+                extra["index_q_lanes"] = local_index_q.lane_heads(
+                    index_q.reshape(num_tokens, self.index_head_dim),
+                    xq[0],
+                    self.dcp_lane,
+                    xq[0].shape[1] // self.index_head_dim + 1,
+                )
             attn_output = self.msa_op(
                 q,
                 k.view(num_tokens, self.num_kv_heads, self.head_dim),

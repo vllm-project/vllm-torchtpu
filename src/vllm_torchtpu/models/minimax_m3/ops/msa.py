@@ -1677,6 +1677,7 @@ def _get_msa_dcp_fp4_op(
         index_reuse: dict | None = None,
         full: bool = True,
         dcp_lane: torch.Tensor | None = None,
+        index_q_lanes: torch.Tensor | None = None,
     ) -> torch.Tensor:
         group = get_dcp_group()
         assert group is not None, "DCP group is not initialized"
@@ -1797,10 +1798,18 @@ def _get_msa_dcp_fp4_op(
             tp_size = get_tp_group().world_size
             heads_total = index_q.shape[1] * tp_size // kv_head_replicas
             stride = kv_head_replicas if index_q.shape[1] == 1 else 0
-            heads = pallas_all_reduce.tp_group_exchange(
-                index_q.contiguous(), stride, gather=True
-            )
-            if heads is not None:
+            if index_q_lanes is not None:
+                # TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: computed on this
+                # rank ([T, lanes, D], the exchange's bits); the parts still
+                # take the group exchange below.
+                heads = index_q_lanes
+            else:
+                heads = pallas_all_reduce.tp_group_exchange(
+                    index_q.contiguous(), stride, gather=True
+                )
+            if index_q_lanes is not None:
+                index_q = index_q_lanes.contiguous()
+            elif heads is not None:
                 index_q = heads.squeeze(2).transpose(0, 1).contiguous()
             else:
                 index_q = pallas_all_reduce.tp_all_gather(index_q.contiguous(), dim=1)[

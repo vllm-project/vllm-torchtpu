@@ -34,14 +34,17 @@ def get_qk_norm_rope_op(
     eps: float,
     q_head_major: bool,
     rotate_q: bool = False,
+    extra_index_heads: int = 0,
 ) -> Callable[..., tuple[torch.Tensor, ...]]:
     """`qk_norm_rope.qk_norm_rope` as a torch op, built once per config from
     module ``__init__`` (as `ops.msa.get_msa_op`). `rotate_q`: q comes out
-    rotated (`msa_fp4.rotate_queries`, TPU_MINIMAX_M3_QK_NORM_ROPE_ROTATE_Q)."""
+    rotated (`msa_fp4.rotate_queries`, TPU_MINIMAX_M3_QK_NORM_ROPE_ROTATE_Q).
+    `extra_index_heads`: a sixth output with the other lanes' index heads
+    (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q, `qk_norm_rope.qk_norm_rope`)."""
 
     def _norm_rope_jax(
         qkv: jax.Array, cos_sin: jax.Array, weight: jax.Array
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, ...]:
         from vllm_torchtpu import envs
 
         block = int(envs.TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS)
@@ -67,12 +70,14 @@ def get_qk_norm_rope_op(
             eps=eps,
             q_head_major=q_head_major,
             rotate_q=rotate_q,
+            extra_index_heads=extra_index_heads,
             **kw,
         )
 
     op = pallas.jax_op(
         f"pallas::minimax_m3_qk_norm_rope_q{num_heads}_kv{num_kv_heads}_d{head_dim}"
-        f"_e{eps!r}_hm{int(q_head_major)}{'_rq' if rotate_q else ''}".replace(
+        f"_e{eps!r}_hm{int(q_head_major)}{'_rq' if rotate_q else ''}"
+        f"{f'_xq{extra_index_heads}' if extra_index_heads else ''}".replace(
             ".", "p"
         ).replace("-", "m"),
         _norm_rope_jax,
@@ -86,13 +91,16 @@ def get_qk_norm_rope_op(
             else (num_tokens, num_heads * head_dim)
         )
         kv = qkv.new_empty((num_tokens, num_kv_heads * head_dim))
-        return (
+        out = (
             qkv.new_empty(q_shape),
             kv,
             torch.empty_like(kv),
             torch.empty_like(kv),
             qkv.new_empty((num_tokens, head_dim)),
         )
+        if extra_index_heads:
+            out += (qkv.new_empty((num_tokens, extra_index_heads * head_dim)),)
+        return out
 
     op.register_fake(_fake)
     return op

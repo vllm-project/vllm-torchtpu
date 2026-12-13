@@ -76,11 +76,11 @@ def _kernel(
     eps,
     q_head_major,
     rotate_q,
+    extra_index_heads=0,
 ):
     if rotate_q:
-        hadamard_ref, q_ref, k_ref, v_ref, iq_ref, ik_ref = refs
-    else:
-        q_ref, k_ref, v_ref, iq_ref, ik_ref = refs
+        hadamard_ref, *refs = refs
+    q_ref, k_ref, v_ref, iq_ref, ik_ref, *xq_refs = refs
     dtype = qkv_ref.dtype
     dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
     cos_sin = cos_sin_ref[...].astype(jnp.bfloat16)
@@ -119,6 +119,10 @@ def _kernel(
         ]
         iq_ref[:, h * d : (h + 1) * d] = norm_rope(nq + 2 * nkv + h, nq + nkv + h)
     ik_ref[...] = norm_rope(nq + 3 * nkv, nq + 2 * nkv)
+    # The other lanes' index heads (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q),
+    # after index_k: the index_q norm row, the same per-head steps as iq_ref's.
+    for e in range(extra_index_heads):
+        xq_refs[0][:, e * d : (e + 1) * d] = norm_rope(nq + 3 * nkv + 1 + e, nq + nkv)
 
 
 @functools.partial(
@@ -132,6 +136,7 @@ def _kernel(
         "rotate_q",
         "block_tokens",
         "interpret",
+        "extra_index_heads",
     ),
 )
 def qk_norm_rope(
@@ -147,7 +152,8 @@ def qk_norm_rope(
     rotate_q: bool = False,
     block_tokens: int = DEFAULT_BLOCK_TOKENS,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    extra_index_heads: int = 0,
+) -> tuple[jax.Array, ...]:
     """``(q, k, v, index_q, index_k)`` of ``qkv [T, (nq + 3 * nkv + 1) * D]``.
 
     ``cos_sin [T, rotary_dim]`` holds each token's ``cos | sin`` (the rotary
@@ -156,10 +162,19 @@ def qk_norm_rope(
     heads. q is ``[nq, T, D]`` with `q_head_major`, else ``[T, nq * D]``;
     k, v and index_q ``[T, nkv * D]``, index_k ``[T, D]``. With `rotate_q`
     q holds `msa_fp4.rotate_queries` of those values (same layout).
+
+    `extra_index_heads` = E > 0: qkv carries E more index_q heads after
+    index_k (``[T, (nq + 3 * nkv + 1 + E) * D]``), normed with the index_q
+    row (one KV head) and rotated like index_q; a sixth output ``[T, E * D]``
+    holds them. The first five outputs are unchanged.
     """
     num_tokens = qkv.shape[0]
     nq, nkv, d = num_heads, num_kv_heads, head_dim
-    if qkv.shape[1] != (nq + 3 * nkv + 1) * d or weight.shape != (nq + 2 * nkv + 1, d):
+    ne = extra_index_heads
+    if ne and nkv != 1:
+        raise NotImplementedError("extra index heads need one KV head per rank.")
+    width = (nq + 3 * nkv + 1 + ne) * d
+    if qkv.shape[1] != width or weight.shape != (nq + 2 * nkv + 1, d):
         raise ValueError(
             f"qkv {qkv.shape} / weight {weight.shape} do not hold {nq} query and "
             f"{nkv} KV heads of {d}."
@@ -206,6 +221,7 @@ def qk_norm_rope(
             eps=eps,
             q_head_major=q_head_major,
             rotate_q=rotate_q,
+            extra_index_heads=ne,
         ),
         grid=(pl.cdiv(num_tokens, block_t),),
         in_specs=in_specs,
@@ -215,14 +231,16 @@ def qk_norm_rope(
             kv_spec,
             kv_spec,
             pl.BlockSpec((block_t, d), rows),
-        ],
+        ]
+        + ([pl.BlockSpec((block_t, ne * d), rows)] if ne else []),
         out_shape=[
             q_shape,
             kv_shape,
             kv_shape,
             kv_shape,
             jax.ShapeDtypeStruct((num_tokens, d), qkv.dtype),
-        ],
+        ]
+        + ([jax.ShapeDtypeStruct((num_tokens, ne * d), qkv.dtype)] if ne else []),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         interpret=interpret,
         name="minimax_m3_qk_norm_rope",

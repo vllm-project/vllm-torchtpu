@@ -63,7 +63,7 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import (
 )
 from vllm_torchtpu.layers.core.quant_methods import get_tpu_quant_method
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.minimax_m3 import norm_hoist, sp_o_proj
+from vllm_torchtpu.models.minimax_m3 import local_index_q, norm_hoist, sp_o_proj
 from vllm_torchtpu.models.minimax_m3.kernels import e4m3_dot
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -587,6 +587,9 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
         if getattr(layer, sp_o_proj.PREPARE_ATTR, False):
             # Only o_proj modules marked by TPU_MINIMAX_M3_SP_A2A_OPROJ.
             sp_o_proj.prepare(layer)
+        if local_index_q.MARK_ATTR in layer.__dict__:
+            # qkv_proj of a layer under TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q.
+            local_index_q.prepare(layer)
         plan = _kernel_plan(layer)
         if plan:
             _planned_op(plan)
