@@ -264,6 +264,7 @@ if TYPE_CHECKING:
     TPU_STREAMIDX_SKIP_EMPTY_DECODE_CHUNKED: bool = False
     TPU_STREAMIDX_MIXED_KV_PAGES: int | None = None
     TPU_STREAMIDX_MIXED_BQ: int | None = None
+    TPU_SC_GATHER_OWNER_SWIZZLE: bool = False
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
     TPU_MOE_FP8_ALL_GATHER: bool = False
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
@@ -2341,6 +2342,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keys, with TPU_STREAMIDX_MIXED_KV_PAGES=16: -10.5%/-11.0% per indexer
     # call (score + SparseCore top-k); scores bit-identical.
     "TPU_STREAMIDX_MIXED_BQ": env_positive_int_or_none("TPU_STREAMIDX_MIXED_BQ"),
+    # Native SparseCore KV gather (sparse MLA): rotate the owning subcore by
+    # the round index within each round of logical batches. A DCP top-k row is
+    # two consecutive batches whose second half is skipped when kv_len <= 1024,
+    # so the plain map loads every live half onto the even subcores. A
+    # permutation per round: bit-identical output. Off by default.
+    "TPU_SC_GATHER_OWNER_SWIZZLE": env_bool(
+        "TPU_SC_GATHER_OWNER_SWIZZLE", default=False
+    ),
     # DCP indexer top-k, all-gather merge, T <= 32 tokens: all-gather each
     # rank's candidate scores flat ([T * k] -> [dcp * T * k], rank-major) and
     # let the SparseCore merge read each row's dcp pieces in place, instead of

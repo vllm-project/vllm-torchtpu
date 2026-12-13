@@ -38,6 +38,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.sparse_core import core_map_helper
 
 NUM_CORES = 2
@@ -189,12 +190,26 @@ def _kernel(
     packed_out: bool = False,
 ):
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
+    # TPU_SC_GATHER_OWNER_SWIZZLE: within each round of `num_owners` logical
+    # batches, rotate the owner by the round index. A DCP row is two
+    # consecutive logical batches (always-live first half, often-dead second
+    # half), so the plain `owner + round * num_owners` map gives every live
+    # first half to the even owners. The rotation is a permutation of each
+    # round, so every logical batch is still served exactly once.
+    swizzle = envs.TPU_SC_GATHER_OWNER_SWIZZLE
+    if swizzle:
+        assert num_owners & (num_owners - 1) == 0, num_owners
+
+    def logical_of(owner_batch):
+        if not swizzle:
+            return owner + owner_batch * num_owners
+        return owner_batch * num_owners + ((owner + owner_batch) & (num_owners - 1))
 
     def index_copy(owner_batch, slot):
         block = index_vmem_ref.shape[1]
         return pltpu.make_async_copy(
             indices_hbm_ref.at[
-                pl.ds((owner + owner_batch * num_owners) * block, block)
+                pl.ds(logical_of(owner_batch) * block, block)
             ],
             index_vmem_ref.at[slot],
             index_sem_ref.at[slot],
@@ -239,7 +254,7 @@ def _kernel(
         index_copy(0, 0).wait()
 
     def serve(owner_batch, indices_ref, row_atoms_ref=None):
-        logical_batch = owner + owner_batch * num_owners
+        logical_batch = logical_of(owner_batch)
         occurrence_base = logical_batch * atoms_per_batch * OCCURRENCES_PER_ATOM
 
         num_atoms = atoms_per_batch
@@ -383,12 +398,12 @@ def _kernel(
     if linear_indices:
         indices_spec = pl.BlockSpec(
             (atoms_per_batch * OCCURRENCES_PER_ATOM,),
-            lambda batch: (owner + batch * num_owners,),
+            lambda batch: (logical_of(batch),),
         )
     else:
         indices_spec = pl.BlockSpec(
             (1, atoms_per_batch, ROPE_PACKING, NUM_LANES),
-            lambda batch: (owner + batch * num_owners, 0, 0, 0),
+            lambda batch: (logical_of(batch), 0, 0, 0),
         )
     in_specs = (indices_spec,)
     in_refs = (indices_hbm_ref,)
@@ -396,7 +411,7 @@ def _kernel(
         in_specs += (
             pl.BlockSpec(
                 (rows_per_batch * NUM_LANES,),
-                lambda batch: (owner + batch * num_owners,),
+                lambda batch: (logical_of(batch),),
             ),
         )
         in_refs += (row_atoms_hbm_ref,)
