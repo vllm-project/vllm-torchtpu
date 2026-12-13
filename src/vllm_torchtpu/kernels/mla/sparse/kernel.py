@@ -245,12 +245,34 @@ _PHYS_BLOCK_TOKENS = (128, 64, 32, 16, 8)
 _PHYS_BLOCK_BYTES = 1 << 20
 
 
+def _window_offsets(
+    idx: jax.Array,  # i32[n, k] logical top-k positions
+    lo: jax.Array,  # i32[n, k] each token's window start
+    far: tuple[jax.Array, ...],  # i32 scalars: the window's far pages
+    band: int,
+    page_size: int,
+) -> jax.Array:
+    """Each slot's row in its window copy (the newest `band` rows from `lo`,
+    then the `far` pages), or -1 outside it."""
+    offset = idx - lo
+    offset = jnp.where((offset >= 0) & (offset < band), offset, -1)
+    if not far:
+        return offset
+    page, in_page = _floor_divmod_const(idx, page_size)
+    # Tokens outside the window's sequence match no far page.
+    page = jnp.where(lo != _WINDOW_NONE, page, _FAR_PAGE_NONE - 1)
+    for k, far_page in enumerate(far):
+        offset = jnp.where(page == far_page, in_page + (band + k * page_size), offset)
+    return offset
+
+
 def _window_stream_sources(
     idx: jax.Array,  # i32[n, topk] logical top-k positions, -1 = empty
     phys: jax.Array,  # i32[n, topk] their cache rows
     lo: jax.Array,  # i32[n, 128] each token's window start (`_plain_windows`)
     far: tuple[jax.Array, ...] = (),  # i32 scalars: the block's far pages
     page_size: int = 0,
+    older_offset: jax.Array | None = None,  # i32[n, topk // 2]
 ) -> list[jax.Array]:
     """`phys` in the window cache's gather-list encoding, one i32[n, 128]
     tile per 128-slot column.
@@ -267,25 +289,24 @@ def _window_stream_sources(
     per-stream counts are one MXU product with a block-diagonal ones matrix:
     each slot contributes 1 (in the window) or 33 (outside), so a stream's
     sum is live + 32 * outside, exact in f32.
+
+    With `older_offset` (`native_sc_gather.WINDOW_SPLIT_LANES`), the older
+    half of each token's slots is served by the other SparseCore from a
+    window of its own: those slots' rows in it, or -1 outside it.
     """
     rows, groups = idx.shape[0], idx.shape[1] // 128
     lanes = native_sc_gather.NUM_LANES
     live = idx != -1
-    offset = idx - jnp.tile(lo, (1, groups))
     band = native_sc_gather.WINDOW_ROWS - len(far) * page_size
-    in_band = (offset >= 0) & (offset < band)
-    if far:
-        page, in_page = _floor_divmod_const(idx, page_size)
-        # Tokens outside the window's sequence match no far page.
-        mine = jnp.tile(lo != _WINDOW_NONE, (1, groups))
-        page = jnp.where(mine, page, _FAR_PAGE_NONE - 1)
-        offset = jnp.where(in_band, offset, -1)
-        for k, far_page in enumerate(far):
-            offset = jnp.where(
-                page == far_page, in_page + (band + k * page_size), offset
-            )
-        in_band = offset >= 0
-    in_window = live & in_band
+    if older_offset is not None:
+        half = idx.shape[1] // 2
+        newer = _window_offsets(
+            idx[:, half:], jnp.tile(lo, (1, groups // 2)), far, band, page_size
+        )
+        offset = jnp.concatenate([older_offset, newer], axis=1)
+    else:
+        offset = _window_offsets(idx, jnp.tile(lo, (1, groups)), far, band, page_size)
+    in_window = live & (offset >= 0)
     weight = jnp.where(live, jnp.where(in_window, 1.0, 33.0), 0.0)
     tiles = jnp.concatenate(
         [weight[:, j * 128 : (j + 1) * 128] for j in range(groups)], axis=0
@@ -332,6 +353,7 @@ def _physical_rows_kernel(
     outputs: int = 1,
     far_pages: int = 0,
     chunk_tokens: int = 0,
+    split: bool = False,
 ):
     """`prepare_gather_indices`' physical rows for one token block.
 
@@ -343,7 +365,10 @@ def _physical_rows_kernel(
     then the page table, VMEM
     i32[max_num_seqs * num_chunks, 1, 128] (one 128-word chunk per row, a
     leading index loads it whole); the block's logical top-k positions, VMEM
-    i32[block_tokens, topk]; the block's rows, VMEM
+    i32[block_tokens, topk]; with `split`, the block's chunk's older-half
+    window map, VMEM i32[num_chunks, 1, 128] in the table's layout, each page's
+    slot in that window plus one (0: not in it; `_split_window_map`); the
+    block's rows, VMEM
     i32[block_tokens * topk // 128, 128]; and a VMEM i32[block_tokens, 128]
     scratch holding one table chunk per token. With `outputs` > 1 the call
     covers that many chunks of equal size, one output each (HBM, written by
@@ -363,11 +388,14 @@ def _physical_rows_kernel(
     (from its descriptor's start on) also carry `WINDOW_NOPE_SKIP`.
     """
     assert window or not runs, "window runs need the window encoding"
+    assert not split or (window and topk % 256 == 0), "split halves are 128-slot tiles"
     lo_ref = refs[0] if window else None
     runs_ref = refs[1] if runs else None
     far_ref = refs[int(window) + int(runs)] if far_pages else None
     refs = refs[int(window) + int(runs) + int(bool(far_pages)) :]
     table_ref, topk_ref = refs[:2]
+    map_ref = refs[2] if split else None
+    refs = refs[int(split) :]
     out_refs = refs[2 : 2 + outputs]
     win_ref = refs[2 + outputs]
     b = pl.program_id(0)
@@ -387,6 +415,7 @@ def _physical_rows_kernel(
     logical = jnp.clip(seq_page, 0, pages_per_seq - 1)
     chunk = lax.shift_right_logical(logical, 6 + pack)
     lane = logical & 127
+    half = topk // 2
     # Every token compared: the alignment-pad tokens are sequence 0.
     one_sequence = functools.reduce(
         jnp.logical_and, [seq == seqs[0] for seq in seqs[1:]], jnp.bool_(True)
@@ -405,12 +434,21 @@ def _physical_rows_kernel(
                 win_ref[pl.ds(i, 1), :] = table_ref[seqs[i] * num_chunks + c]
 
         gathered = jnp.take_along_axis(win_ref[...], lane, axis=1)
-        return jnp.where(chunk == c, gathered, acc)
+        page = jnp.where(chunk == c, gathered, acc[0])
+        if not split:
+            return (page,)
+        # The older half's slots in the chunk's split window, from its map.
+        older = jnp.take_along_axis(
+            jnp.broadcast_to(map_ref[c], (block_tokens, 128)), lane[:, :half], axis=1
+        )
+        return page, jnp.where(chunk[:, :half] == c, older, acc[1])
 
-    page = lax.fori_loop(0, walk, body, jnp.zeros_like(idx))
+    init = (jnp.zeros_like(idx),) + ((jnp.zeros_like(idx[:, :half]),) if split else ())
+    walked = lax.fori_loop(0, walk, body, init)
+    page = walked[0]
     if pack == 2:
-        half = lax.shift_right_logical(logical, 7) & 1
-        page = lax.shift_right_logical(page, half * 16) & 0xFFFF
+        high = lax.shift_right_logical(logical, 7) & 1
+        page = lax.shift_right_logical(page, high * 16) & 0xFFFF
     phys = page * page_size + offset
 
     def per_token(ref):
@@ -426,6 +464,16 @@ def _physical_rows_kernel(
     if far_pages:
         chunk_first = ((first_token + t) // chunk_tokens) * far_pages
         far = tuple(far_ref[chunk_first + k] for k in range(far_pages))
+    older_offset = None
+    if split:
+        slot = walked[1]
+        if pack == 2:
+            slot = lax.shift_right_logical(slot, high[:, :half] * 16) & 0xFFFF
+        # Tokens outside the window's sequence have no slot in its window.
+        slot = jnp.where(jnp.tile(lo != _WINDOW_NONE, (1, half // 128)), slot, 0)
+        older_offset = jnp.where(
+            slot > 0, (slot - 1) * page_size + offset[:, :half], -1
+        )
     run_start = None
     if runs:
         run_start = (per_token(runs_ref) & ((1 << WINDOW_RUN_SHIFT) - 1)) * (
@@ -434,7 +482,7 @@ def _physical_rows_kernel(
 
     def store(values):
         tiles = (
-            _window_stream_sources(idx, values, lo, far, page_size)
+            _window_stream_sources(idx, values, lo, far, page_size, older_offset)
             if window
             else [values[:, j * 128 : (j + 1) * 128] for j in range(groups)]
         )
@@ -563,6 +611,7 @@ def prepare_physical_window_rows(
     total_num_pages: int,
     window_runs: bool = False,
     window_far_pages: int = 0,
+    window_split: bool = False,
 ) -> (
     tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]
     | tuple[tuple[jax.Array, ...], tuple[jax.Array, ...], jax.Array]
@@ -581,7 +630,10 @@ def prepare_physical_window_rows(
     the rows of its run slots carry `WINDOW_NOPE_SKIP` (the window direct
     gather moves only their rope). With `window_far_pages`, that many of the
     window's pages are the chunk's most-picked pages below its newest band
-    (`_plain_windows`).
+    (`_plain_windows`). With `window_split`, the meta rows are i32[256]: each
+    SparseCore's window (`dsa_gather_native_sc(window_split=True)`), the newer
+    half of each token's slots encoded against the first, the older half
+    against the second (`_plain_windows(split=True)`).
     """
     rows, pieces, runs = _physical_rows(
         topk_indices,
@@ -594,6 +646,7 @@ def prepare_physical_window_rows(
         window_valid_tokens=num_valid_tokens,
         window_runs=window_runs,
         window_far_pages=window_far_pages,
+        window_split=window_split,
     )
     assert pieces is not None
     if not window_runs:
@@ -614,6 +667,7 @@ def window_run_descriptors(
     lo: jax.Array,  # i32[>= num_tokens]: each token's window start
     num_valid_tokens: jax.Array,  # i32
     band_rows: int = native_sc_gather.WINDOW_ROWS,
+    min_start: int = 0,
 ) -> jax.Array:
     """Per token, the slots `[r, topk)` the sparse MLA kernel copies from its
     VMEM copy of the chunk's window (`window_direct`) instead of the gathered
@@ -623,7 +677,9 @@ def window_run_descriptors(
     `w << WINDOW_RUN_SHIFT | r // WINDOW_RUN_UNIT`, w the window row of slot
     r; r == topk (nothing copied) for a token with a dead slot, outside the
     window's sequence or past `num_valid_tokens`. Run slots hold their own
-    positions' rows either way, so the copy moves the gathered bytes."""
+    positions' rows either way, so the copy moves the gathered bytes. Runs
+    start at slot `min_start` or later (the newer half under
+    `_plain_windows(split=True)`, whose window the attention kernel copies)."""
     num_tokens, topk = topk_indices.shape
     if topk // WINDOW_RUN_UNIT >= 1 << WINDOW_RUN_SHIFT:
         raise ValueError(
@@ -640,7 +696,7 @@ def window_run_descriptors(
     consecutive = topk_indices == first_pos[:, None] + slot[None, :]
     start = jnp.max(jnp.where(consecutive, 0, slot[None, :] + 1), axis=1)
     start = jnp.maximum(start, jnp.minimum(lo - first_pos, topk))
-    start = align_to(start, WINDOW_RUN_UNIT)
+    start = align_to(jnp.maximum(start, min_start), WINDOW_RUN_UNIT)
     usable = (
         (live_slots == topk)
         & (last - lo < band_rows)
@@ -673,15 +729,17 @@ def _far_pages(
     first_page: jax.Array,  # i32[num_chunks]: the window band's first page
     far_pages: int,
     page_size: int,
+    sample_stride: int = _FAR_SAMPLE_STRIDE,
 ) -> jax.Array:
     """Per chunk, the `far_pages` logical pages below its window band that
-    most of a sample of its picks lie on, i32[num_chunks, far_pages]
+    most of a sample of its picks lie on (every `sample_stride`-th slot of
+    `_FAR_SAMPLE_TOKENS` tokens), i32[num_chunks, far_pages]
     (`_FAR_PAGE_NONE` past the pages any sampled pick lies on). Ranking
     pages by sorting the sampled pages and counting each run keeps the prep
     free of scatters and gathers."""
     num_chunks, chunk_tokens, _ = topk.shape
     step = max(chunk_tokens // _FAR_SAMPLE_TOKENS, 1)
-    picks = topk[:, ::step, ::_FAR_SAMPLE_STRIDE]
+    picks = topk[:, ::step, ::sample_stride]
     page = jnp.where(picks >= 0, picks, 0) // page_size
     none = jnp.iinfo(jnp.int32).max
     valid = (picks >= 0) & mine[:, ::step, None] & (page < first_page[:, None, None])
@@ -715,7 +773,8 @@ def _plain_windows(
     page_size: int,
     topk_indices: jax.Array | None = None,  # i32[>= num_tokens, topk]
     far_pages: int = 0,
-) -> tuple[jax.Array, tuple[jax.Array, ...], jax.Array | None]:
+    split: bool = False,
+) -> tuple[jax.Array, tuple[jax.Array, ...], jax.Array | None, jax.Array | None]:
     """Per chunk, the window of `prepare_physical_window_rows`: each token's
     window start (its chunk window's first logical row when it belongs to the
     window's sequence, else `_WINDOW_NONE`), i32[num_chunks * chunk_tokens],
@@ -726,7 +785,15 @@ def _plain_windows(
     With `far_pages`, the window's band of newest pages is that many pages
     shorter and the window's last `far_pages` pages are the chunk's
     `_far_pages` (third result, i32[num_chunks * far_pages]; None without):
-    far page k is the copy's rows from `band + k * page_size`."""
+    far page k is the copy's rows from `band + k * page_size`.
+
+    With `split` (`native_sc_gather.WINDOW_SPLIT_LANES`) the window above
+    serves the newer half of each token's slots (its far pages ranked on that
+    half's picks) and is lanes [0, 128) of the meta row; the older half gets
+    a second window of the whole window's worth of pages that half's picks
+    lie on most (fourth result, i32[num_chunks * window pages], page k at
+    rows `k * page_size`), lanes [128, 256). Without `split` the fourth
+    result is None."""
     pages_per_seq = table.shape[1]
     window_pages = native_sc_gather.WINDOW_ROWS // page_size
     band_pages = window_pages - far_pages
@@ -759,24 +826,45 @@ def _plain_windows(
     first_page = jnp.maximum(jnp.maximum(newest, 0) // page_size - (band_pages - 1), 0)
     logical = first_page[:, None] + jnp.arange(band_pages, dtype=jnp.int32)[None, :]
     far = None
-    if far_pages:
+    split_far = None
+    topk = None
+    if far_pages or split:
         assert topk_indices is not None
         topk = jnp.pad(
             topk_indices[:num_tokens],
             ((0, padded - num_tokens), (0, 0)),
             constant_values=-1,
         ).reshape(num_chunks, chunk_tokens, -1)
-        far = _far_pages(topk, mine, first_page, far_pages, page_size)
+    half = topk.shape[2] // 2 if split else 0
+    if far_pages:
+        far = _far_pages(topk[:, :, half:], mine, first_page, far_pages, page_size)
         logical = jnp.concatenate(
             [logical, jnp.where(far == _FAR_PAGE_NONE, 0, far)], axis=1
         )
         far = far.reshape(-1)
-    logical = jnp.clip(logical, 0, pages_per_seq - 1)
-    page_rows = table[window_seq[:, None], logical] * page_size
+    windows = [logical]
+    if split:
+        # No band: any page of the sequence; twice as many sampled slots of
+        # the half as `_far_pages` takes of a whole row.
+        split_far = _far_pages(
+            topk[:, :, :half],
+            mine,
+            jnp.full((num_chunks,), pages_per_seq, jnp.int32),
+            window_pages,
+            page_size,
+            sample_stride=_FAR_SAMPLE_STRIDE // 2,
+        )
+        windows.append(jnp.where(split_far == _FAR_PAGE_NONE, 0, split_far))
+        split_far = split_far.reshape(-1)
     piece = jnp.arange(native_sc_gather.WINDOW_PIECES, dtype=jnp.int32)
     piece_row = piece * native_sc_gather.WINDOW_PIECE_ROWS
-    pieces = page_rows[:, piece_row // page_size] + piece_row % page_size
-    pieces = jnp.pad(pieces, ((0, 0), (0, 128 - native_sc_gather.WINDOW_PIECES)))
+    meta = []
+    for pages in windows:
+        pages = jnp.clip(pages, 0, pages_per_seq - 1)
+        page_rows = table[window_seq[:, None], pages] * page_size
+        rows = page_rows[:, piece_row // page_size] + piece_row % page_size
+        meta.append(jnp.pad(rows, ((0, 0), (0, 128 - native_sc_gather.WINDOW_PIECES))))
+    pieces = jnp.concatenate(meta, axis=1)
     in_window_seq = (
         seq.reshape(num_chunks, chunk_tokens) == window_seq[:, None]
     ).reshape(-1)
@@ -785,7 +873,26 @@ def _plain_windows(
         jnp.repeat(first_page * page_size, chunk_tokens),
         _WINDOW_NONE,
     ).astype(jnp.int32)
-    return lo, tuple(pieces[i] for i in range(num_chunks)), far
+    return lo, tuple(pieces[i] for i in range(num_chunks)), far, split_far
+
+
+def _split_window_map(
+    split_far: jax.Array,  # i32[token_chunks, window pages]: `_plain_windows`
+    num_chunks: int,  # page-table chunks of 128 words
+    pack: int,
+) -> jax.Array:
+    """Each token chunk's split window as a map in the physical rows' page
+    table layout, i32[token_chunks * num_chunks, 1, 128]: page p's slot in the
+    window plus one, 0 for a page outside it (two 16-bit entries a word when
+    `pack == 2`, as the table packs page ids)."""
+    page = jnp.arange(num_chunks * pack * 128, dtype=jnp.int32)
+    slot = jnp.arange(1, split_far.shape[1] + 1, dtype=jnp.int32)
+    entry = jnp.sum(
+        jnp.where(page[None, :, None] == split_far[:, None, :], slot, 0), axis=2
+    ).reshape(split_far.shape[0], num_chunks, pack, 128)
+    if pack == 2:
+        entry = entry[:, :, :1] | lax.shift_left(entry[:, :, 1:], 16)
+    return entry.reshape(-1, 1, 128).astype(jnp.int32)
 
 
 def _physical_rows(
@@ -800,6 +907,7 @@ def _physical_rows(
     window_valid_tokens: jax.Array | None = None,
     window_runs: bool = False,
     window_far_pages: int = 0,
+    window_split: bool = False,
 ) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...] | None, jax.Array | None]:
     """`prepare_physical_rows`, and with `window_valid_tokens` the window
     encoding and meta rows of `prepare_physical_window_rows`; with
@@ -847,11 +955,13 @@ def _physical_rows(
 
     window = window_valid_tokens is not None
     assert window or not window_far_pages, "far window pages need the window"
+    assert window or not window_split, "a split window needs the window"
     pieces = None
     window_lo = None
     far = None
+    split_far = None
     if window:
-        window_lo, pieces, far = _plain_windows(
+        window_lo, pieces, far, split_far = _plain_windows(
             tok_max,
             seq_ids,
             page_indices.reshape(max_num_seqs, pages_per_seq),
@@ -861,8 +971,16 @@ def _physical_rows(
             page_size=page_size,
             topk_indices=real_topk,
             far_pages=window_far_pages,
+            split=window_split,
         )
         window_lo = jnp.pad(window_lo, (0, max(0, padded_tokens - window_lo.shape[0])))
+    split_map = None
+    if window_split:
+        split_map = _split_window_map(
+            split_far.reshape(-1, native_sc_gather.WINDOW_ROWS // page_size),
+            num_chunks,
+            pack,
+        )
     runs = None
     if window_runs:
         assert window_lo is not None and window_valid_tokens is not None
@@ -872,6 +990,7 @@ def _physical_rows(
             window_lo,
             window_valid_tokens,
             band_rows=native_sc_gather.WINDOW_ROWS - window_far_pages * page_size,
+            min_start=topk // 2 if window_split else 0,
         )
         # Pad tokens hold no run (start == topk).
         padded_runs = jnp.pad(
@@ -927,6 +1046,7 @@ def _physical_rows(
                 outputs=outputs,
                 far_pages=window_far_pages,
                 chunk_tokens=chunk_tokens,
+                split=window_split,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=2
@@ -942,6 +1062,20 @@ def _physical_rows(
                     pl.BlockSpec(
                         (block_tokens, topk),
                         lambda t, *_, first=start // block_tokens: (first + t, 0),
+                    ),
+                    *(
+                        [
+                            pl.BlockSpec(
+                                (num_chunks, 1, 128),
+                                lambda t, *_, first=start, b=block_tokens: (
+                                    (first + t * b) // chunk_tokens,
+                                    0,
+                                    0,
+                                ),
+                            )
+                        ]
+                        if window_split
+                        else []
                     ),
                 ],
                 out_specs=out_specs,
@@ -966,6 +1100,7 @@ def _physical_rows(
             *((far,) if window_far_pages else ()),
             table,
             topk_indices,
+            *((split_map,) if window_split else ()),
         )
         if outputs == 1:
             rows.append(out if span == tokens else out[: tokens * groups])
@@ -5057,6 +5192,7 @@ def prepare_outputs(
         "gather_window_cache",
         "gather_window_direct",
         "gather_window_far_pages",
+        "gather_window_split",
         "out_pieces_order",
         "turboquant",
         "turboquant_pipeline",
@@ -5129,6 +5265,7 @@ def sparse_ragged_paged_attention(
     gather_window_cache: bool = False,
     gather_window_direct: bool = False,
     gather_window_far_pages: int = 0,
+    gather_window_split: bool = False,
     out_pieces_order: str = "barrier",
     turboquant: bool = False,
     turboquant_pipeline: bool = False,
@@ -5351,6 +5488,11 @@ def sparse_ragged_paged_attention(
         window cache on the uncapped non-DCP path, that many of each chunk's
         window pages hold its most-picked older pages instead of the oldest
         pages of its newest band (`_plain_windows`). Same bytes per slot.
+      gather_window_split: TPU_PREFILL_GATHER_WINDOW_SPLIT. With the window
+        cache on the uncapped non-DCP path, each SparseCore serves one half of
+        every token's slots from a window of its own: the newer half from the
+        window above, the older half from the pages its picks lie on most
+        (`_plain_windows(split=True)`). Same bytes per slot.
       out_vmem: TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS. The attention call's scoped
         VMEM in bytes (0 = off). With `return_lse`, `lse_lane_dense` and
         `lse_mask_empty` on a single chunk, and without `lse_in_kernel`
@@ -5850,6 +5992,17 @@ def sparse_ragged_paged_attention(
                 for start in range(0, q.shape[0], gather_and_attention_chunk_size)
             )
         )
+        if plain_window and gather_window_split:
+            for start in range(0, q.shape[0], gather_and_attention_chunk_size):
+                tokens = min(gather_and_attention_chunk_size, q.shape[0] - start)
+                atoms = native_sc_gather.live_vec_geometry(
+                    tokens * topk, sparsecore_atoms_per_batch
+                )[2]
+                if 2 * atoms * native_sc_gather.OCCURRENCES_PER_ATOM != topk:
+                    raise ValueError(
+                        f"gather_window_split needs batches of half a token's top-k "
+                        f"({topk}), got {atoms} atoms for a {tokens}-token chunk"
+                    )
         if plain_window:
             kv_lens = jnp.sum(topk_indices != -1, axis=-1)
             prepared = prepare_physical_window_rows(
@@ -5863,6 +6016,7 @@ def sparse_ragged_paged_attention(
                 total_num_pages=cache_kv_nope.shape[0],
                 window_runs=gather_window_direct,
                 window_far_pages=gather_window_far_pages,
+                window_split=gather_window_split,
             )
             physical_indices, window_pieces = prepared[:2]
             if gather_window_direct:
@@ -6364,7 +6518,9 @@ def sparse_attention_chunk(
     `window_pieces` (uncapped non-DCP SparseCore path, linear indices): this
     chunk's meta row from `prepare_physical_window_rows`, whose window-encoded
     rows `indices` holds; the window cache gather then takes the place of the
-    ring gather.
+    ring gather. An i32[`native_sc_gather.WINDOW_SPLIT_LANES`] meta row
+    (`prepare_physical_window_rows(window_split=True)`) gives each SparseCore
+    its own window; the attention kernel's window copy is the first.
     `window_runs` (with `window_pieces`; i32[max_num_tokens] from
     `window_run_descriptors`): the attention kernel copies the window into
     VMEM and fills each token's run slots from it (`window_direct`). The
@@ -7281,6 +7437,8 @@ def sparse_attention_chunk(
                     )
                 live_kwargs["window_cache"] = True
                 live_kwargs["window_pieces"] = window_pieces
+                if window_pieces.shape[-1] == native_sc_gather.WINDOW_SPLIT_LANES:
+                    live_kwargs["window_split"] = True
                 if window_runs is not None:
                     live_kwargs["window_nope_skip"] = True
             elif (

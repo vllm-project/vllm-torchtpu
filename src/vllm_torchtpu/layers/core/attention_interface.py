@@ -1118,6 +1118,13 @@ def sparse_mla_attention(
                 and topk_idx.shape[0] > sparse_mla_kernel.FUSED_PREP_MAX_TOKENS
                 else {}
             ),
+            **(
+                {"gather_window_split": True}
+                if envs.TPU_PREFILL_GATHER_WINDOW_CACHE
+                and envs.TPU_PREFILL_GATHER_WINDOW_SPLIT
+                and topk_idx.shape[0] > sparse_mla_kernel.FUSED_PREP_MAX_TOKENS
+                else {}
+            ),
             **chunk_kwargs,
             **split_kwargs,
             **packed_rope_kwargs,

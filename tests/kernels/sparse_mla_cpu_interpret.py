@@ -49,6 +49,7 @@ def dsa_gather_cpu_interpret(
     window_cache=False,
     window_pieces=None,
     window_nope_skip=False,
+    window_split=False,
     **_unused,
 ):
     """CPU stand-in for `native_sc_gather.dsa_gather_native_sc`.
@@ -61,7 +62,8 @@ def dsa_gather_cpu_interpret(
     window streams read the window's rows, skipped streams the pool's last
     row (the SparseCore leaves other finite rows there). With
     `window_nope_skip` the nope rows of streams flagged `WINDOW_NOPE_SKIP`
-    are poisoned (the SparseCore writes nothing there).
+    are poisoned (the SparseCore writes nothing there). With `window_split`
+    each batch decodes against its core's meta row.
     """
     if out_size is None:
         out_size = indices.size
@@ -137,6 +139,7 @@ def dsa_gather_cpu_interpret(
             flat_idx,
             indices.reshape(-1)[out_size:] if window_pieces is None else window_pieces,
             nope_flat.shape[0],
+            batch_slots=occ if window_split else 0,
         )
     safe = jnp.clip(flat_idx, 0, nope_flat.shape[0] - 1)
     if nope_words == 64:
@@ -204,22 +207,30 @@ def dsa_gather_cpu_interpret(
     return nope_out, rope_out
 
 
-def _decode_window_list(flat_idx, pieces, num_rows):
+def _decode_window_list(flat_idx, pieces, num_rows, batch_slots=0):
     """Cache rows of a window-cache gather list (`dsa_gather_native_sc`'s
-    `window_cache` encoding) given the window's meta row."""
+    `window_cache` encoding) given the window's meta row. With `batch_slots`
+    (`window_split`), the meta rows of both cores: odd batches of that many
+    slots decode against core 0's (lanes [0, 128)), even ones core 1's."""
     piece_rows = native_sc_gather.WINDOW_PIECE_ROWS
+    num_windows = 2 if batch_slots else 1
     window_rows = (
-        pieces[: native_sc_gather.WINDOW_PIECES, None]
-        + jnp.arange(piece_rows, dtype=jnp.int32)[None, :]
-    ).reshape(-1)
+        pieces.reshape(num_windows, 128)[:, : native_sc_gather.WINDOW_PIECES, None]
+        + jnp.arange(piece_rows, dtype=jnp.int32)[None, None, :]
+    ).reshape(num_windows, -1)
     streams = flat_idx.reshape(-1, native_sc_gather.NUM_LANES)
     first = streams[:, :1]
     offsets = jnp.clip(
-        streams & (native_sc_gather.WINDOW_NOPE_SKIP - 1), 0, window_rows.shape[0] - 1
+        streams & (native_sc_gather.WINDOW_NOPE_SKIP - 1), 0, window_rows.shape[1] - 1
     )
+    core = jnp.zeros((streams.shape[0], 1), jnp.int32)
+    if batch_slots:
+        stream = jnp.arange(streams.shape[0], dtype=jnp.int32)[:, None]
+        batch = stream * native_sc_gather.NUM_LANES // batch_slots
+        core = 1 - batch % 2
     rows = jnp.where(
         first >= native_sc_gather.WINDOW_SPMEM,
-        window_rows[offsets],
+        window_rows[core, offsets],
         jnp.where(first == native_sc_gather.WINDOW_SKIP, num_rows - 1, streams),
     )
     return rows.reshape(-1)

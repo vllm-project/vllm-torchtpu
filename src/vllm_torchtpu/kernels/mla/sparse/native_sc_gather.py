@@ -82,6 +82,12 @@ WINDOW_NOPE_SKIP = 1 << 29
 # [0, WINDOW_PIECES) of the first hold each window piece's first cache row.
 WINDOW_META_ROWS = 8
 WINDOW_BUFFERS = 4
+# With `window_split` each SparseCore copies a window of its own: core c's
+# pieces are lanes [c * 128, c * 128 + WINDOW_PIECES) of the meta operand.
+# Batches alternate between a token's older and newer half of its slots (a
+# batch is half a token's top-k), and core 0 serves every newer half, core 1
+# every older half, so each window holds what its own half picks.
+WINDOW_SPLIT_LANES = NUM_CORES * 128
 
 
 def _delta_swap(x, y, shift, mask):
@@ -545,6 +551,7 @@ def _window_kernel(
     window: bool = True,
     buffers: int = WINDOW_BUFFERS,
     nope_skip: bool = False,
+    split: bool = False,
 ):
     """The gather with the window cache: same rows on every live slot.
 
@@ -568,10 +575,21 @@ def _window_kernel(
     `WINDOW_NOPE_SKIP` moves only its rope rows; an atom whose first stream
     does skips its nope write. `skip_vmem_ref` remembers that per buffer slot
     for the drain, by which time the atom's index rows may be overwritten.
+
+    With `split` (`WINDOW_SPLIT_LANES`), owner o of the batch order runs on
+    core `1 - o % 2`: the odd batches (newer halves) on core 0, the even ones
+    on core 1, and each core loads its own row of the meta operand.
     """
     assert not nope_skip or (window and nope_words == 128)
+    assert not split or (window and pieces_hbm_ref is not None)
     subcore = lax.axis_index(subcore_axis_name)
-    owner = lax.axis_index((core_axis_name, subcore_axis_name))
+    if split:
+        num_cores = num_owners // num_subcores
+        assert num_cores == NUM_CORES, num_cores
+        core = lax.axis_index(core_axis_name)
+        owner = subcore * num_cores + (num_cores - 1 - core)
+    else:
+        owner = lax.axis_index((core_axis_name, subcore_axis_name))
     streams = OCCURRENCES_PER_ATOM // NUM_LANES
     batch_rows = atoms_per_batch * OCCURRENCES_PER_ATOM
     batch_shift = atoms_per_batch.bit_length() - 1
@@ -743,6 +761,9 @@ def _window_kernel(
     def load_window():
         if pieces_hbm_ref is None:
             pieces_src = indices_hbm_ref.at[pl.ds(window_offset, WINDOW_PIECES)]
+        elif split:
+            first = pl.multiple_of(lax.axis_index(core_axis_name) * 128, 128)
+            pieces_src = pieces_hbm_ref.at[pl.ds(first, WINDOW_PIECES)]
         else:
             pieces_src = pieces_hbm_ref.at[pl.ds(0, WINDOW_PIECES)]
         pltpu.sync_copy(pieces_src, piece_vmem_ref.at[pl.ds(0, WINDOW_PIECES)])
@@ -878,6 +899,7 @@ def _window_gather(
     ring_buffers: int = 0,
     separate_pieces: bool = False,
     nope_skip: bool = False,
+    split: bool = False,
 ) -> tuple[jax.Array, ...]:
     """`dsa_gather_native_sc(window_cache=True)`'s kernel call; `operands` are
     the cache views, the flat index list with the window pieces past
@@ -949,6 +971,7 @@ def _window_gather(
         window=window,
         buffers=buffers,
         nope_skip=nope_skip,
+        split=split,
     )
 
     def body(*refs, **scr):
@@ -985,6 +1008,7 @@ def _window_gather(
             f"{'_packedrope' if rope_words == PACKED_ROPE_WORDS else ''}"
             f"{'_packedout' if packed_out else ''}"
             f"{'_nopeskip' if nope_skip else ''}"
+            f"{'_split' if split else ''}"
         ),
     )(*operands)
 
@@ -1255,6 +1279,7 @@ def live_vec_geometry(out_size: int, atoms_per_batch: int) -> tuple[int, ...]:
         "nope_words",
         "ring_buffers",
         "window_nope_skip",
+        "window_split",
     ),
 )
 def dsa_gather_native_sc(
@@ -1283,6 +1308,7 @@ def dsa_gather_native_sc(
     ring_buffers: int = 0,
     window_pieces: jax.Array | None = None,
     window_nope_skip: bool = False,
+    window_split: bool = False,
 ) -> tuple[jax.Array, ...]:
     """Gather explicit native-SC ``uint32`` NOPE and ROPE cache rows.
 
@@ -1378,6 +1404,11 @@ def dsa_gather_native_sc(
     first stream does writes no nope rows; those output rows are left as they
     were (the attention kernel fills them from its own window copy).
 
+    ``window_split`` (with ``window_pieces``, i32[`WINDOW_SPLIT_LANES`]):
+    each SparseCore copies its own window, core 0 the meta row in lanes
+    [0, 128) and serving the odd batches, core 1 lanes [128, 256) and the
+    even ones; window entries of a batch are offsets into its core's window.
+
     ``ring_buffers`` (> 0) gathers the same rows into the same outputs with
     that many atoms' row reads in flight per subcore (a manual ring) instead
     of the plain kernel's double-buffered pipeline. Takes the index list
@@ -1399,12 +1430,17 @@ def dsa_gather_native_sc(
         raise ValueError("native-SC ROPE must be quarter-major uint32[...,128]")
     if indices.dtype != jnp.int32 or indices.ndim != 2:
         raise ValueError("indices must be int32[query, topk]")
+    pieces_lanes = WINDOW_SPLIT_LANES if window_split else 128
     if window_pieces is not None and (
         not window_cache
-        or window_pieces.shape != (128,)
+        or window_pieces.shape != (pieces_lanes,)
         or window_pieces.dtype != jnp.int32
     ):
-        raise ValueError("window_pieces must be i32[128], with window_cache")
+        raise ValueError(
+            f"window_pieces must be i32[{pieces_lanes}], with window_cache"
+        )
+    if window_split and window_pieces is None:
+        raise ValueError("window_split takes its meta rows as window_pieces")
     if live_vec_offset is None:
         meta = window_cache and window_pieces is None
         expected_size = out_size + (WINDOW_META_ROWS * 128 if meta else 0)
@@ -1574,6 +1610,7 @@ def dsa_gather_native_sc(
             nope_words=nope_words,
             separate_pieces=window_pieces is not None,
             nope_skip=window_nope_skip,
+            split=window_split,
         )
     mesh = plsc.VectorSubcoreMesh(
         num_cores=num_cores,

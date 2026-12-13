@@ -315,6 +315,7 @@ if TYPE_CHECKING:
     TPU_PREFILL_GATHER_WINDOW_CACHE: bool = False
     TPU_PREFILL_GATHER_WINDOW_DIRECT: bool = False
     TPU_PREFILL_GATHER_WINDOW_FAR_PAGES: int = 0
+    TPU_PREFILL_GATHER_WINDOW_SPLIT: bool = False
     TPU_KV_TRANSFER_PORT: str = "9100"
     TPU_SIDE_CHANNEL_PORT: str = "9600"
     TPU_NODE_ID: int = 0
@@ -1483,6 +1484,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the newest band. 0 = the window is the newest band alone.
     "TPU_PREFILL_GATHER_WINDOW_FAR_PAGES": env_int(
         "TPU_PREFILL_GATHER_WINDOW_FAR_PAGES", 0
+    ),
+    # With TPU_PREFILL_GATHER_WINDOW_CACHE on the non-DCP SparseCore path: each
+    # SparseCore serves one half of every token's top-k slots from a window of
+    # its own (the older half: the pages its picks lie on most).
+    "TPU_PREFILL_GATHER_WINDOW_SPLIT": env_bool(
+        "TPU_PREFILL_GATHER_WINDOW_SPLIT", default=False
     ),
     # JAX platform selection (e.g., "tpu", "cpu", "proxy")
     "JAX_PLATFORMS": lambda: os.getenv("JAX_PLATFORMS", "").lower(),

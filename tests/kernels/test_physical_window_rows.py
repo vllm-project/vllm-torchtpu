@@ -74,7 +74,9 @@ def _recent_inputs(
     )
 
 
-def _window_rows(topk, pages, cu, used, chunk, page_size, total_pages, far_pages=0):
+def _window_rows(
+    topk, pages, cu, used, chunk, page_size, total_pages, far_pages=0, split=False
+):
     with cpu_interpret.cpu_interpret_context():
         rows, pieces = sparse_mla.prepare_physical_window_rows(
             jnp.asarray(topk),
@@ -86,16 +88,17 @@ def _window_rows(topk, pages, cu, used, chunk, page_size, total_pages, far_pages
             page_size=page_size,
             total_num_pages=total_pages,
             window_far_pages=far_pages,
+            window_split=split,
         )
         return [np.asarray(r) for r in rows], [np.asarray(p) for p in pieces]
 
 
-def _decode(rows, pieces, num_rows):
+def _decode(rows, pieces, num_rows, batch_slots=0):
     return np.concatenate(
         [
             np.asarray(
                 cpu_interpret._decode_window_list(
-                    jnp.asarray(r.reshape(-1)), jnp.asarray(p), num_rows
+                    jnp.asarray(r.reshape(-1)), jnp.asarray(p), num_rows, batch_slots
                 )
             )
             for r, p in zip(rows, pieces, strict=True)
@@ -283,6 +286,97 @@ def test_far_window_pages_runs_stay_in_the_band():
         np.testing.assert_array_equal(rows, want[t, start[t] :])
 
 
+@pytest.mark.parametrize("far", [0, 8])
+@pytest.mark.parametrize("case", list(FAR_CASES))
+def test_split_windows_decode_to_the_physical_rows(case, far):
+    """With one window per SparseCore (`window_split`) every live slot decodes
+    to its physical row through its batch's core's meta row, and more streams
+    read a window than with the one shared window."""
+    (num_tokens, topk, seqs, pps, prefix, total, page, used, recent, pad, chunk) = (
+        FAR_CASES[case][:-1]
+    )
+    topk_idx, pages, cu = _far_inputs(case)
+    want = _reference(topk_idx, pages, cu, page, total).reshape(-1)
+    live = topk_idx.reshape(-1) != -1
+    rows, pieces = _window_rows(
+        topk_idx, pages, cu, used, chunk, page, total, far, True
+    )
+    assert all(p.shape == (native_sc_gather.WINDOW_SPLIT_LANES,) for p in pieces)
+    got = _decode(rows, pieces, total * page, batch_slots=topk // 2)
+    np.testing.assert_array_equal(got[live], want[live])
+    if seqs <= 2:  # the windows hold one request's pages per chunk
+        shared, _ = _window_rows(topk_idx, pages, cu, used, chunk, page, total, far)
+        # Far pages already hold this case's 8 hot pages: less left to gain.
+        margin = 0.0 if far else 0.05
+        assert _window_share(rows) > _window_share(shared) + margin, (
+            _window_share(rows),
+            _window_share(shared),
+        )
+
+
+@pytest.mark.parametrize("fault", ["shift_older", "swap_cores"])
+def test_split_windows_catch_a_wrong_window(fault):
+    """Positive controls: the older half's window moved by one row, or the
+    halves decoded against each other's core, must show up."""
+    (num_tokens, topk, seqs, pps, prefix, total, page, used, recent, pad, chunk) = (
+        FAR_CASES["served"][:-1]
+    )
+    topk_idx, pages, cu = _far_inputs("served")
+    rows, pieces = _window_rows(topk_idx, pages, cu, used, chunk, page, total, 0, True)
+    if fault == "shift_older":
+        lane = np.arange(native_sc_gather.WINDOW_SPLIT_LANES)
+        pieces = [np.where(lane >= 128, p + 1, p) for p in pieces]
+    else:
+        pieces = [np.roll(p, 128) for p in pieces]
+    want = _reference(topk_idx, pages, cu, page, total).reshape(-1)
+    live = topk_idx.reshape(-1) != -1
+    got = _decode(rows, pieces, total * page, batch_slots=topk // 2)
+    assert (got[live] != want[live]).sum() > 0
+
+
+def test_split_window_runs_stay_in_the_newer_half():
+    """Window direct's runs come from the newer half's window: with split
+    windows every run starts at or past the middle slot and maps to its rows
+    through the first meta row."""
+    (num_tokens, topk, seqs, pps, prefix, total, page, used, recent, pad, chunk) = (
+        FAR_CASES["served"][:-1]
+    )
+    topk_idx, pages, cu = _far_inputs("served")
+    rng = np.random.default_rng(13)
+    for t in range(used):  # dense newest 5/8: runs reach into the older half
+        ctx = int(topk_idx[t].max()) + 1
+        n = topk * 5 // 8
+        older = np.sort(rng.choice(ctx - n, topk - n, replace=False))
+        topk_idx[t] = np.concatenate([older, np.arange(ctx - n, ctx)])
+    with cpu_interpret.cpu_interpret_context():
+        _, pieces, runs = sparse_mla.prepare_physical_window_rows(
+            jnp.asarray(topk_idx),
+            jnp.sum(jnp.asarray(topk_idx) != -1, axis=-1),
+            jnp.asarray(pages),
+            jnp.asarray(cu),
+            jnp.int32(used),
+            chunk_tokens=chunk,
+            page_size=page,
+            total_num_pages=total,
+            window_runs=True,
+            window_split=True,
+        )
+    runs = np.asarray(runs)
+    start = (runs & ((1 << sparse_mla.WINDOW_RUN_SHIFT) - 1)) * (
+        sparse_mla.WINDOW_RUN_UNIT
+    )
+    row = runs >> sparse_mla.WINDOW_RUN_SHIFT
+    want = _reference(topk_idx, pages, cu, page, total)
+    piece_rows = native_sc_gather.WINDOW_PIECE_ROWS
+    assert (start == topk // 2).any()
+    assert (start >= topk // 2).all()
+    for t in np.nonzero(start < topk)[0]:
+        window_row = row[t] + np.arange(topk - start[t])
+        meta = np.asarray(pieces[t // chunk])[:128]
+        rows = meta[window_row // piece_rows] + window_row % piece_rows
+        np.testing.assert_array_equal(rows, want[t, start[t] :])
+
+
 @pytest.mark.parametrize("case", ["served", "mixed"])
 def test_window_runs_map_to_their_slots_rows(case):
     """Each token's run `[r, topk)` holds consecutive positions whose rows are
@@ -410,13 +504,16 @@ def _window_attention_inputs(
     return topk_idx, pages, cu, q, q_pe, cache_nope, cache_rope
 
 
-@pytest.mark.parametrize("far_pages", [0, 100])
+@pytest.mark.parametrize("far_pages,split", [(0, False), (100, False), (100, True)])
 @pytest.mark.parametrize("num_tokens,used", [(256, 256), (256, 201)])
-def test_sparse_attention_with_window_direct_is_bitwise(num_tokens, used, far_pages):
+def test_sparse_attention_with_window_direct_is_bitwise(
+    num_tokens, used, far_pages, split
+):
     """`gather_window_direct` (run slots from the kernel's VMEM window copy;
     the gather skips their nope rows, poisoned by the CPU stand-in) attends
     exactly as the window cache gather alone, with or without far window
-    pages; a window shifted by one row (positive control) does not."""
+    pages and split windows; a window shifted by one row (positive control)
+    does not."""
     heads, nope, rope, topk, page_size, pps, total = 16, 512, 64, 512, 64, 128, 400
     topk_idx, pages, cu, q, q_pe, cache_nope, cache_rope = _window_attention_inputs(
         num_tokens, used, heads, nope, rope, topk, page_size, pps, total
@@ -459,6 +556,9 @@ def test_sparse_attention_with_window_direct_is_bitwise(num_tokens, used, far_pa
                 gather_window_cache=True,
                 gather_window_direct=direct,
                 gather_window_far_pages=far_pages,
+                gather_window_split=split,
+                # Batches of half a token's 512 slots (`gather_window_split`).
+                **({"sparsecore_atoms_per_batch": 4} if split else {}),
             )
             return np.asarray(jax.lax.bitcast_convert_type(out, jnp.uint16))
 
@@ -468,12 +568,14 @@ def test_sparse_attention_with_window_direct_is_bitwise(num_tokens, used, far_pa
     assert (run(True, shift=1)[:rows] != want).any()
 
 
-@pytest.mark.parametrize("far_pages", [0, 100])
+@pytest.mark.parametrize("far_pages,split", [(0, False), (100, False), (0, True)])
 @pytest.mark.parametrize("num_tokens,used", [(256, 256), (256, 201)])
-def test_sparse_attention_with_the_window_cache_is_bitwise(num_tokens, used, far_pages):
+def test_sparse_attention_with_the_window_cache_is_bitwise(
+    num_tokens, used, far_pages, split
+):
     """The uncapped SparseCore call with `gather_window_cache` (and far window
-    pages) attends exactly as with the ring gather on the plain physical
-    rows."""
+    pages, or split windows) attends exactly as with the ring gather on the
+    plain physical rows."""
     heads, nope, rope, topk, page_size, pps, total = 16, 512, 64, 512, 64, 128, 400
     rng = np.random.default_rng(1)
     topk_idx, pages, cu = _recent_inputs(
@@ -521,6 +623,9 @@ def test_sparse_attention_with_the_window_cache_is_bitwise(num_tokens, used, far
                 packed_gather=True,
                 gather_window_cache=window,
                 gather_window_far_pages=far_pages if window else 0,
+                gather_window_split=split and window,
+                # Batches of half a token's 512 slots (`gather_window_split`).
+                **({"sparsecore_atoms_per_batch": 4} if split else {}),
             )
             return np.asarray(jax.lax.bitcast_convert_type(out, jnp.uint16))
 
