@@ -422,10 +422,13 @@ def _best_hybrid_group_size(
     pads the O(seq_len) FullAttention group to 37 layers instead of keeping it
     unpadded at 26 layers and splitting O(1) Mamba into two groups.
 
-    QSA layers read main and index caches through one block table, so any
-    FullAttention bucket must stay unsplit (``group_size >= len(layers)``).
-    Watchpoint: if PLEStateCache ever stops sharing GDN's MambaSpec (for
-    example via ``tp_replicated=True``), PLE becomes a 1-layer bucket.
+    Each FullAttention bucket stays unsplit (``group_size >= len(layers)``) so
+    layers sharing a spec (such as QSA's main and index caches) stay on one
+    block table, while distinct FullAttention specs with equal padded page size
+    (such as a future separate compact index cache) still group independently as
+    in vLLM's default planner. Watchpoint: if PLEStateCache ever stops sharing
+    GDN's MambaSpec (for example via ``tp_replicated=True``), PLE becomes a
+    1-layer bucket.
     """
     bucket_costs = [
         (
