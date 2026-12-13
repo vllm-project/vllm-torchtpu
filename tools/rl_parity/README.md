@@ -1,7 +1,7 @@
 # RL logprob parity harness
 
-Measures how far the RL **sampler** (vLLM-TorchTPU) and **trainer** (TorchTitan;
-MaxText planned) disagree on the log-probabilities of the same tokens. Both
+Measures how far the RL **sampler** (vLLM-TorchTPU) and **trainer** (TorchTitan or
+MaxText) disagree on the log-probabilities of the same tokens. Both
 sides score a fixed dataset of token-id trajectories, teacher-forced; the
 harness reports per-token and per-sequence metrics against a control run and
 writes a self-contained HTML report that shows which token is off by how much.
@@ -70,6 +70,7 @@ framework's own config mechanism:
 |---|---|
 | `vllm_torchtpu` | `weights.path`; `engine_args` (passed to `vllm.LLM` unchanged); `env` (exported before vLLM is imported); `scoring` (`modes`, `top_k` ≤ 20, `routed_experts`, `batch_size`) |
 | `torchtitan` | `weights.path` (local HF dir); `module`, `config` (config registry entry); `overrides` (TorchTitan CLI flags, parsed by its `ConfigManager`); `nproc_per_node`; `scoring` (`top_k`, `logits_dtype`, `logits_chunk`, `routed_experts`) |
+| `maxtext` | `weights.path` (MaxText checkpoint); `config` (base yml); `overrides` (`key=value`, parsed by MaxText's `pyconfig`); `row_length`, `rows_per_step`; `env`; `scoring` (`top_k`, `logits_chunk`, `routed_experts`) |
 
 To add a precision recipe, copy the closest file under `recipes/` and change
 one thing. FP8 recipes quantize on load from the bf16 checkpoint with
@@ -124,7 +125,11 @@ both sides capture them.
   implemented yet.
 - Trainer: TorchTitan, run with `torchrun --nproc_per_node=<cores>`; one
   trajectory per FSDP rank and step, logits from the model's own `lm_head`.
-  MaxText is planned.
+- Trainer: MaxText, one JAX process per host (`--trainer-python` of a JAX
+  environment with MaxText); one trajectory per packed row, scored as
+  Tunix's RL trainer does (`TunixMaxTextAdapter`, hidden states, then the
+  fp32 head in `logits_chunk`-token chunks). Routed experts are the top-k of
+  each MoE gate's fp32 softmax.
 
 ## Tests
 
