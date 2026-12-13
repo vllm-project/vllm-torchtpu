@@ -7481,6 +7481,13 @@ class TPUModelRunner(GPUModelRunner):
                 envs.TPU_LM_HEAD_TARGET_FP8,
             )
 
+        # After the drafter and the e4m3 heads: only heads still bf16 and
+        # unquantized (with TARGET_FP8, the draft's) take the Pallas call.
+        if envs.TPU_LM_HEAD_PALLAS_MAX_ROWS:
+            from vllm_torchtpu.layers.adapter import lm_head_pallas
+
+            lm_head_pallas.arm(self.model, getattr(self.drafter, "draft_model", None))
+
         # After the drafter, so its MTP layer is armed too.
         if envs.FUSED_MOE_DECODE_KERNEL:
             from vllm_torchtpu.layers.adapter.fused_moe_decode import arm_runner_models
