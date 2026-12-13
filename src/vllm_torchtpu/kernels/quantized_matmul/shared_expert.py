@@ -37,10 +37,7 @@ from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import (
     SHARED_EXPERT_TUNING,
     get_tpu_version,
 )
-from vllm_torchtpu.kernels.quantized_matmul.util import (
-    quantize_tensor,
-    xla_quantized_matmul,
-)
+from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
 
 _FP8_MAX = 448.0
 # A kernel that asks for more scoped VMEM than this issues its local
@@ -560,22 +557,24 @@ class PairSideWork(NamedTuple):
 def _matmul_pair_kernel(rank, *refs, pairs, priority, k_split, side=None, side_at=0):
     """`refs`, in pallas_call order (inputs, outputs, scratch), each group
     followed by the side work's own:
+    x [T, k] bf16 (this core's rows, in either memory), w HBM [k, n] fp8,
+    s HBM [n] f32; out HBM [T, n] bf16 (this core's rows); xb [T, k] bf16,
     q [T, k] fp8 (this core's quantized rows), xs [T, 1] f32 (their row
-    scales), w HBM [k, n] fp8, s HBM [n] f32; out HBM [T, n] bf16 (this
-    core's rows); qb [2T, k] fp8 (half h's rows at rows h * T), xsb [2T, 1]
+    scales), qb [2T, k] fp8 (half h's rows at rows h * T), xsb [2T, 1]
     f32, wb [depth, k, width] fp8, sb [n / 2] f32 (this half's column
     scales), ob [windows, 2T, width] bf16, rsem DMA [2] (local row copies),
     ssem DMA, wsem DMA [depth], osem DMA, rrecv DMA [2] (the mate's rows),
     orecv DMA (the mate's columns of this core's rows), send DMA (every copy
-    to the mate). `rank` is SMEM [1] i32, this core's mesh index."""
+    to the mate), xsem DMA (the rows' copy in). `rank` is SMEM [1] i32, this
+    core's mesh index."""
     n_in, n_out = (0, 0) if side is None else (len(side.operands), len(side.out_shape))
     it = iter(refs)
-    q, xs, w, s = (next(it) for _ in range(4))
+    x, w, s = (next(it) for _ in range(3))
     side_in = [next(it) for _ in range(n_in)]
     out = next(it)
     side_out = [next(it) for _ in range(n_out)]
-    qb, xsb, wb, sb, ob = (next(it) for _ in range(5))
-    rsem, ssem, wsem, osem, rrecv, orecv, send = (next(it) for _ in range(7))
+    xb, q, xs, qb, xsb, wb, sb, ob = (next(it) for _ in range(8))
+    rsem, ssem, wsem, osem, rrecv, orecv, send, xsem = (next(it) for _ in range(8))
     side_scratch = list(it)
     tokens = q.shape[0]
     half_n = sb.shape[0]
@@ -653,11 +652,16 @@ def _matmul_pair_kernel(rank, *refs, pairs, priority, k_split, side=None, side_a
         # copies are queued.
         barrier = pltpu.get_barrier_semaphore()
         pl.semaphore_signal(barrier, 1, **peer)
-        for c in row_copies:
-            c.start()
+        x_copy = pltpu.make_async_copy(x, xb, xsem)
+        x_copy.start()
         for i in range(min(depth, windows)):
             start(i)
         s_copy.start()
+        x_copy.wait()
+        # quantize_tensor's rows, bit for bit (as fused_shared_expert's).
+        _quantize_rows(xb, q, xs, rows=min(tokens, _FP8_ROW_TILE))
+        for c in row_copies:
+            c.start()
         pl.semaphore_wait(barrier, 1)
         for c in row_sends:
             c.start()
@@ -698,16 +702,15 @@ def _matmul_pair_kernel(rank, *refs, pairs, priority, k_split, side=None, side_a
 
 def _quantized_matmul_pair(x, w, s, rank, pairs, side=None):
     """``xla_quantized_matmul(x, w, s)`` of this core's rows, bit for bit:
-    XLA quantizes the rows, then each core of the pair multiplies both cores'
-    rows by half of the columns and sends the mate its rows of them. With
-    `side` (PairSideWork) returns (that, the side work's outputs)."""
+    each core quantizes its rows, then multiplies both cores' rows by half of
+    the columns and sends the mate its rows of them. With `side`
+    (PairSideWork) returns (that, the side work's outputs)."""
     tokens, k = x.shape
     n = w.shape[1]
     rows = 2 * tokens
     half_n = n // 2
     width, depth = PAIR_WIDTH, min(PAIR_DEPTH, half_n // PAIR_WIDTH)
     windows = half_n // width
-    x_q, x_scale = quantize_tensor(x, w.dtype)
     hbm = pltpu.HBM
     w, s = (pltpu.with_memory_space_constraint(a, hbm) for a in (w, s))
     dma = pltpu.SemaphoreType.DMA
@@ -728,13 +731,15 @@ def _quantized_matmul_pair(x, w, s, rank, pairs, side=None):
             num_scalar_prefetch=1,
             in_specs=[
                 pl.BlockSpec(memory_space=pl.ANY),
-                pl.BlockSpec(memory_space=pl.ANY),
                 pl.BlockSpec(memory_space=hbm),
                 pl.BlockSpec(memory_space=hbm),
                 *side_in,
             ],
             out_specs=(pl.BlockSpec(memory_space=hbm), *side_out),
             scratch_shapes=(
+                pltpu.VMEM((tokens, k), x.dtype),  # xb
+                pltpu.VMEM((tokens, k), w.dtype),  # q
+                pltpu.VMEM((tokens, 1), jnp.float32),  # xs
                 pltpu.VMEM((rows, k), w.dtype),  # qb
                 pltpu.VMEM((rows, 1), jnp.float32),  # xsb
                 pltpu.VMEM((depth, k, width), w.dtype),  # wb
@@ -747,14 +752,15 @@ def _quantized_matmul_pair(x, w, s, rank, pairs, side=None):
                 dma((2,)),
                 dma,
                 dma,
+                dma,
             )
             + (() if side is None else tuple(side.scratch)),
             grid=(),
         ),
-        # The side work's aliases, past the scalar prefetch and the 4 operands
+        # The side work's aliases, past the scalar prefetch and the 3 operands
         # (inputs) and the projection (outputs).
         input_output_aliases=(
-            {} if side is None else {5 + i: 1 + o for i, o in side.aliases.items()}
+            {} if side is None else {4 + i: 1 + o for i, o in side.aliases.items()}
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=PAIR_COLLECTIVE_ID,
@@ -764,8 +770,7 @@ def _quantized_matmul_pair(x, w, s, rank, pairs, side=None):
         name="fp8_matmul_pair" + ("" if side is None else "_side"),
     )(
         jnp.asarray(rank, jnp.int32).reshape(1),
-        x_q,
-        x_scale,
+        x,
         w,
         s,
         *(() if side is None else side.operands),
