@@ -139,17 +139,48 @@ def test_widen_planned_dispatch(monkeypatch, plan, rows, want):
     assert took == ([want] if want == "kernel" else [])
 
 
-def test_widen_norm_applies_outside_split_buckets(monkeypatch):
+@pytest.mark.parametrize(
+    "plan,rows,want",
+    [
+        (("16-512", 16, 512), 96, True),  # a hull reaching into the split takes it
+        (("97-512", 97, 512), 96, False),  # one above the split leaves it there
+        (("16-512", 16, 512), 128, True),
+        (("16-512", 16, 512), 1024, False),
+        (None, 128, False),
+    ],
+)
+def test_widen_norm_applies_split_buckets(monkeypatch, plan, rows, want):
     from vllm_torchtpu import envs
     from vllm_torchtpu.models.minimax_m3 import quant
 
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS", 96)
     layer = _Linear("model.layers.3.self_attn.qkv_proj")
-    layer.__dict__[quant._WIDEN_ATTR] = ("16-512", 16, 512)
-    assert not quant.widen_norm_applies(layer, 96)
-    assert quant.widen_norm_applies(layer, 128)
-    assert not quant.widen_norm_applies(layer, 1024)
-    assert not quant.widen_norm_applies(_Linear("x.qkv_proj"), 128)
+    if plan is not None:
+        layer.__dict__[quant._WIDEN_ATTR] = plan
+    assert quant.widen_norm_applies(layer, rows) == want
+
+
+@pytest.mark.parametrize(
+    "plan,rows,want",
+    [
+        (None, 64, True),
+        (("97-512", 97, 512), 64, True),
+        (("64-512", 64, 512), 64, False),
+        # a bucket in a gap of the plan still leaves the split (the widening
+        # op runs it as the XLA bf16 dot, `test_widen_planned_dispatch`)
+        (("16-32;64-512", 16, 512), 48, False),
+        (("64-512", 64, 512), 128, False),  # above the split: not a split bucket
+    ],
+)
+def test_split_takes(monkeypatch, plan, rows, want):
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3 import quant
+
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS", 96)
+    layer = _Linear("model.layers.3.block_sparse_moe.shared_experts.gate_up_proj")
+    if plan is not None:
+        layer.__dict__[quant._WIDEN_ATTR] = plan
+    assert quant._split_takes(layer, rows) == want
 
 
 def _tpu7x_topology():
@@ -180,3 +211,43 @@ def test_widen_kernels_compile_for_tpu7x(rows):
     with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
         e4m3_dot.widen_matmul.lower(x, w, s).compile()
         e4m3_dot.widen_norm_matmul.lower(x, inv, g, w, s).compile()
+
+
+@pytest.mark.parametrize(
+    "rows,k,n",
+    [
+        # TP8 shared expert gate_up / down, dense gate_up / down, o_proj, qkv
+        (r, k, n)
+        for k, n in (
+            (6144, 768),
+            (384, 6144),
+            (6144, 3072),
+            (1536, 6144),
+            (1024, 6144),
+            (6144, 1536),
+        )
+        for r in (16, 64, 96, 128, 192, 448, 512)
+    ],
+)
+def test_scoped_limits_compile_for_tpu7x(rows, k, n):
+    """Every call the applicability gates admit at these TP8 shapes compiles
+    within its scratch-only VMEM limit (`*_scoped_bytes`)."""
+    from jax.sharding import NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    topo = _tpu7x_topology()
+    mesh = jax.sharding.Mesh(np.array(topo.devices[:1]), ("x",))
+    sh = NamedSharding(mesh, P())
+    x = jax.ShapeDtypeStruct((rows, k), jnp.bfloat16, sharding=sh)
+    w = jax.ShapeDtypeStruct((k, n), jnp.float8_e4m3fn, sharding=sh)
+    s = jax.ShapeDtypeStruct((n,), jnp.bfloat16, sharding=sh)
+    with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+        if e4m3_dot.widen_matmul_applies(rows, k, n):
+            e4m3_dot.widen_matmul.lower(x, w, s).compile()
+        if e4m3_dot.widen_norm_matmul_applies(rows, k, n):
+            inv = jax.ShapeDtypeStruct((rows,), jnp.float32, sharding=sh)
+            g = jax.ShapeDtypeStruct((k,), jnp.float32, sharding=sh)
+            e4m3_dot.widen_norm_matmul.lower(x, inv, g, w, s).compile()
+        if e4m3_dot.vmem_limit_bytes(rows, k, n) <= e4m3_dot.MAX_VMEM_LIMIT:
+            sc = jax.ShapeDtypeStruct((rows, 1), jnp.float32, sharding=sh)
+            e4m3_dot.split_dot.lower(x, sc, w).compile()

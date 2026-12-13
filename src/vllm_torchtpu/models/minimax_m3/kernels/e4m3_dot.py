@@ -40,7 +40,9 @@ MAX_VMEM_LIMIT = 32 << 20
 # across the call. So the kernels ask for their own scratch only, with this
 # head room: on tpu7x (deviceless compiles of the decode shapes) Mosaic needs
 # about the f32 product (`split_dot`) or the bf16 result (`widen_matmul`)
-# plus the stated terms, 0.2-5.5 MiB, where the footprints run 11-30 MiB.
+# plus the stated terms, 0.2-6.7 MiB, where the footprints run 11-32 MiB.
+# The formulas below are fitted to that observed need, not derived from the
+# kernel bodies (tests: test_scoped_limits_compile_for_tpu7x).
 _SCOPED_MARGIN = 2 << 20
 # The low term's scale; must equal `fp8_split._SPLIT_LO` (kernels/ stays JAX-only).
 _SPLIT_LO = 16.0
