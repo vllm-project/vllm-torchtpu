@@ -70,6 +70,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     streamindex_topk_dcp,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.config import (
+    layer_index_of,
     register_indexer_layer,
 )
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
@@ -1591,6 +1592,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 enable_early_exit=STREAMIDX_ENABLE_EARLY_EXIT,
                 kv_layout=kv_layout,
                 chunk_tokens=chunk_tokens,
+                scheduling_group_slot=layer_index_of(self.k_cache.prefix),
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
@@ -1886,6 +1888,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 a2a_merge=large and a2a_merge and not hist_merge,
                 hist_merge=large and hist_merge,
                 global_scheduling_group_id=global_group,
+                scheduling_group_slot=layer_index_of(self.k_cache.prefix),
                 dcp_rank_ids=rank_ids_arg,
                 dcp_lane_ids=lane_ids_arg,
                 small_all_gather=small_ag,
@@ -2342,6 +2345,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 a2a_merge=large and a2a_merge and not hist_merge,
                 hist_merge=large and hist_merge,
                 global_scheduling_group_id=global_group,
+                scheduling_group_slot=layer_index_of(self.k_cache.prefix),
                 dcp_rank_ids=rank_ids_arg,
                 dcp_lane_ids=lane_ids_arg,
                 small_all_gather=small_ag,

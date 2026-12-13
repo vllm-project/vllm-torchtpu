@@ -135,6 +135,39 @@ def reset_scheduling_group_ids() -> None:
 # two layers share a group.
 INDEXER_LAYER_GROUP_BASE = 1 << 16
 
+# Chunked-pipeline groups keyed by a static slot (`scheduling_group_slot`, the
+# caller's layer index) instead of the counter above: slot s owns
+# `[CHUNK_GROUP_BASE + s * CHUNK_GROUP_SLOT_STRIDE, ... + CHUNK_GROUP_SLOT_STRIDE)`.
+# The kernels are module-level `jax.jit`s, so every layer with the same static
+# arguments reuses the first layer's cached trace -- and with it the ids the
+# counter handed out while tracing. Two layers then share a group with a whole
+# un-annotated layer between them, which libtpu 0.0.50's legalizer rejects
+# ("support for annotation groups with gaps doesn't exist yet"). A static slot is
+# part of the jit key, so each layer traces its own ids. The range sits above the
+# counter (< 2**16) and the indexer-layer groups ([2**16, 2**17)).
+CHUNK_GROUP_BASE = 1 << 17
+CHUNK_GROUP_SLOT_STRIDE = 1 << 10
+
+
+def chunk_scheduling_group_base(slot: int, count: int) -> int:
+    """First id of slot `slot`'s chunked-pipeline groups; it owns `count` of them.
+
+    Args:
+      slot: the caller's static slot, e.g. its layer index.
+      count: ids wanted; a pipeline over `n` chunks uses `n - 1`.
+
+    Returns:
+      The first id; the caller owns `[first, first + count)`.
+    """
+    if slot < 0:
+        raise ValueError(f"slot ({slot}) must be non-negative.")
+    if not 1 <= count <= CHUNK_GROUP_SLOT_STRIDE:
+        raise ValueError(
+            f"count ({count}) must be in [1, {CHUNK_GROUP_SLOT_STRIDE}]."
+        )
+    return CHUNK_GROUP_BASE + slot * CHUNK_GROUP_SLOT_STRIDE
+
+
 _LAYER_INDEX = re.compile(r"(?:^|[._])layers[._](\d+)(?=[._]|$)")
 _indexer_layers: set[int] = set()
 _indexer_layers_lock = threading.Lock()
