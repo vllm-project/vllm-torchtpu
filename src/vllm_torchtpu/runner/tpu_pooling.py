@@ -37,10 +37,13 @@ from vllm.model_executor.layers.pooler.seqwise.methods import (
 from vllm.model_executor.layers.pooler.seqwise.poolers import SequencePooler
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.kv_cache_compat import (
+    is_exact_full_attention_entry,
+    unwrap_layer_spec,
+)
 
 
 class PromptTokenIdsTensor(torch.Tensor):
@@ -799,14 +802,10 @@ def compute_pooling_kv_cache_cap_bytes(
     """
     if not kv_cache_spec:
         return None
-    specs = list(kv_cache_spec.values())
-    if not all(
-        type(s) is FullAttentionSpec
-        and getattr(s, "sliding_window", None) is None
-        and getattr(s, "attention_chunk_size", None) is None
-        for s in specs
-    ):
+    entries = list(kv_cache_spec.values())
+    if not all(is_exact_full_attention_entry(entry) for entry in entries):
         return None
+    specs = [unwrap_layer_spec(entry) for entry in entries]
     page_sizes = {s.page_size_bytes for s in specs}
     block_sizes = {s.block_size for s in specs}
     if len(page_sizes) != 1 or len(block_sizes) != 1:

@@ -30,10 +30,11 @@ from vllm.distributed import (
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.models.deepseek_v4 import attention as dsv4_attention
-from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_torchtpu import rope_in_graph
+from vllm_torchtpu.kv_cache_compat import KVCacheLayerEntry, make_mla_entry
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 
 if TYPE_CHECKING:
@@ -187,10 +188,12 @@ class VllmDeepseekV4MLAAttention(
             for module in self.modules():
                 if (
                     module is not self
-                    and hasattr(module, "get_kv_cache_spec")
                     and module.__class__.__name__ == "DeepseekV4Attention"
                 ):
-                    module.get_kv_cache_spec = self.get_kv_cache_spec
+                    if hasattr(module, "get_kv_cache_spec"):
+                        module.get_kv_cache_spec = self.get_kv_cache_spec
+                    if hasattr(module, "get_kv_cache_config"):
+                        module.get_kv_cache_config = self.get_kv_cache_config
         finally:
             dsv4_attention.DeepseekV4Indexer = orig_indexer
             dsv4_attention.DeepseekCompressor = orig_compressor
@@ -256,7 +259,7 @@ class VllmDeepseekV4MLAAttention(
     def get_attn_backend(self) -> type[AttentionBackend]:
         return DeepseekV4TPUAttentionBackend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MLAAttentionSpec | None:
         """Derive the main compressed-KV cache spec, or None for SWA-only layers."""
         if self.compress_ratio <= 1:
             return None
@@ -280,6 +283,20 @@ class VllmDeepseekV4MLAAttention(
             head_size=head_size,
             dtype=torch.uint8,
             tokens_per_state=min(comp_ratio, block_size),
+            alignment=None,
+        )
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerEntry | None:
+        """Derive the main compressed-KV layer config, or None for SWA-only layers."""
+        spec = self.get_kv_cache_spec(vllm_config)
+        if spec is None:
+            return None
+        return make_mla_entry(
+            block_size=spec.block_size,
+            num_kv_heads=spec.num_kv_heads,
+            head_size=spec.head_size,
+            dtype=spec.dtype,
+            tokens_per_state=spec.tokens_per_state,
             alignment=None,
         )
 

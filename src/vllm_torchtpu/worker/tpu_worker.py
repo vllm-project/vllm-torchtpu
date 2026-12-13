@@ -57,6 +57,7 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm_torchtpu import envs, profiler_trace, utils
 from vllm_torchtpu.compilation import compile_options, helper_cache
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
+from vllm_torchtpu.kv_cache_compat import get_runner_kv_cache_entries
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
@@ -834,7 +835,7 @@ class TPUWorker(WorkerBase):
             return None
         sc = self.scheduler_config
         return compute_pooling_kv_cache_cap_bytes(
-            runner.get_kv_cache_spec(),
+            get_runner_kv_cache_entries(runner),
             max_model_len=self.model_config.max_model_len,
             max_num_batched_tokens=sc.max_num_batched_tokens,
             max_num_seqs=sc.max_num_seqs,
@@ -1094,6 +1095,9 @@ class TPUWorker(WorkerBase):
 
     def get_kv_cache_spec(self):
         return self.model_runner.get_kv_cache_spec()
+
+    def get_kv_cache_layer_configs(self):
+        return self.model_runner.get_kv_cache_layer_configs()
 
     def reset_encoder_cache(self) -> None:
         self.model_runner.reset_encoder_cache()

@@ -11,15 +11,35 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from typing import Protocol, runtime_checkable
+
+from vllm.config import VllmConfig
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+
+from vllm_torchtpu.kv_cache_compat import (
+    HAS_KV_CACHE_LAYER_CONFIG,
+    KVCacheLayerEntry,
+    is_layer_config,
+    wrap_full_attention_entry,
+)
+
+
+@runtime_checkable
+class _LegacyKVCacheSpecLayer(Protocol):
+    """Subclass still implementing vLLM's pre-RFC #42449 `get_kv_cache_spec`."""
+
+    def get_kv_cache_spec(
+        self, vllm_config: VllmConfig
+    ) -> KVCacheLayerEntry | None: ...
 
 
 class TpuOwnedKVCache(AttentionLayerBase):
     """A layer that declares its own KV cache spec to the TPU runner.
 
     The runner collects specs by layer type. Layers outside vLLM's attention
-    types subclass this so the runner takes the spec from `get_kv_cache_spec`,
-    which lets a model add side caches without editing the runner. Rules:
+    types subclass this so the runner takes the spec from `get_kv_cache_spec`
+    (or `get_kv_cache_config` on newer vLLM), which lets a model add side
+    caches without editing the runner. Rules:
 
     - Without `kv_cache_shape`, the spec is normalized like any attention
       spec: the runner may set its dtype to the runner KV cache dtype and pad
@@ -34,6 +54,19 @@ class TpuOwnedKVCache(AttentionLayerBase):
       must all return the same shape.
     - Models with Mamba layers are not supported.
     """
+
+    if HAS_KV_CACHE_LAYER_CONFIG:
+
+        def get_kv_cache_config(
+            self, vllm_config: VllmConfig
+        ) -> KVCacheLayerEntry | None:
+            """Wrap legacy `get_kv_cache_spec` for subclasses not yet migrated."""
+            if not isinstance(self, _LegacyKVCacheSpecLayer):
+                raise NotImplementedError
+            spec = self.get_kv_cache_spec(vllm_config)
+            if spec is None or is_layer_config(spec):
+                return spec
+            return wrap_full_attention_entry(spec)
 
     def kv_cache_shape(self, num_blocks: int) -> tuple[int, ...] | None:
         """The exact shape of this layer's cache tensor for `num_blocks`
