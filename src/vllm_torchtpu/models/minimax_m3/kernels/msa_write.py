@@ -999,10 +999,10 @@ class _PackedRunSource:
     the staging at its merge (index keys rotated and quantized there as
     `_stage_fp4` does)."""
 
-    kv_hbm: Any  # [dcp, kv4_packed_rows(part), 128] bf16
+    kv_hbm: Any  # [G, replicas, kv4_packed_rows(part), 128] bf16
     ik_hbm: Any
-    words_buf: Any  # [_DEPTH, G, 2, _PACK_RECORD_ROWS, 128] bf16
-    scales_buf: Any  # [_DEPTH, G, 2, 16, 128] bf16
+    words_buf: Any  # [_DEPTH, 2, G, _PACK_RECORD_ROWS, 128] bf16
+    scales_buf: Any  # [_DEPTH, 2, G, 16, 128] bf16
     ik_buf: Any  # [_DEPTH, window, D]
     part: int
     replicas: int
@@ -1017,30 +1017,29 @@ class _PackedRunSource:
         return m, g - m * groups
 
     def copies(self, start, slot, sem):
-        heads = self.words_buf.shape[1]
         groups = self.part // _PACK_GROUP
         scales0 = self.part + groups * _PACK_RECORD_ROWS
         copies = []
         for i in range(2):
+            # Every head's rows of the group in one copy (a run's copies,
+            # not their bytes, bound the kernel: its scalar issue slots).
             m, g = self._group(start, i)
             words = pl.multiple_of(self.part + g * _PACK_RECORD_ROWS, 16)
             scales = pl.multiple_of(scales0 + g // _PACK_SCALE_GROUPS * 16, 16)
-            for h in range(heads):
-                block = h * self.replicas + m
-                copies.append(
-                    pltpu.make_async_copy(
-                        self.kv_hbm.at[block, pl.ds(words, _PACK_RECORD_ROWS)],
-                        self.words_buf.at[slot, h, i],
-                        sem,
-                    )
+            copies.append(
+                pltpu.make_async_copy(
+                    self.kv_hbm.at[:, m, pl.ds(words, _PACK_RECORD_ROWS)],
+                    self.words_buf.at[slot, i],
+                    sem,
                 )
-                copies.append(
-                    pltpu.make_async_copy(
-                        self.kv_hbm.at[block, pl.ds(scales, 16)],
-                        self.scales_buf.at[slot, h, i],
-                        sem,
-                    )
+            )
+            copies.append(
+                pltpu.make_async_copy(
+                    self.kv_hbm.at[:, m, pl.ds(scales, 16)],
+                    self.scales_buf.at[slot, i],
+                    sem,
                 )
+            )
         rows = pl.ds(start, self.ik_buf.shape[1])
         copies.append(
             pltpu.make_async_copy(self.ik_hbm.at[rows], self.ik_buf.at[slot], sem)
@@ -1048,7 +1047,7 @@ class _PackedRunSource:
         return copies
 
     def fill(self, slot, staging, lane_rows, start):
-        heads = self.words_buf.shape[1]
+        heads = self.words_buf.shape[2]
         window = self.ik_buf.shape[1]
         # Staging row of the window's first group's token 0 (the window
         # starts at row `page_size`).
@@ -1062,8 +1061,8 @@ class _PackedRunSource:
             # zeros picks a row exactly), transposed into the lane rows.
             by_value = jnp.zeros((_LANES, _LANES), jnp.float32)
             for h in range(heads):
-                words = pltpu.bitcast(self.words_buf[slot, h, i], jnp.uint32)
-                scales = pltpu.bitcast(self.scales_buf[slot, h, i], jnp.float32)
+                words = pltpu.bitcast(self.words_buf[slot, i, h], jnp.uint32)
+                scales = pltpu.bitcast(self.scales_buf[slot, i, h], jnp.float32)
                 for item in range(2):
                     item_words = words[item * _PACK_WORDS : (item + 1) * _PACK_WORDS]
                     for j in range(msa_fp4.TOKENS_PER_WORD):
@@ -1176,8 +1175,8 @@ def write_fp4_packed_runs(
     buffer_rows = 2 * page_size + window + 8
     pages_scratch = [pltpu.VMEM((_DEPTH,) + c.shape[1:], c.dtype) for c in caches]
     source_bufs = [
-        pltpu.VMEM((_DEPTH, num_heads, 2, _PACK_RECORD_ROWS, _LANES), jnp.bfloat16),
-        pltpu.VMEM((_DEPTH, num_heads, 2, 16, _LANES), jnp.bfloat16),
+        pltpu.VMEM((_DEPTH, 2, num_heads, _PACK_RECORD_ROWS, _LANES), jnp.bfloat16),
+        pltpu.VMEM((_DEPTH, 2, num_heads, 16, _LANES), jnp.bfloat16),
         pltpu.VMEM((_DEPTH, window, width), index_k.dtype),
     ]
     scratch = source_bufs + [
@@ -1206,7 +1205,13 @@ def write_fp4_packed_runs(
         pages, slots, num_pages, max_runs
     )
     scalars = (num_runs[None], run_page, run_lo, run_hi, run_tok0)
-    inputs = [kv_packed, index_k]
+    # Rank h * replicas + j's block at [h, j].
+    kv_heads = kv_packed.reshape(num_heads, replicas, *kv_packed.shape[1:])
+    if not interpret:
+        # Runs read a few rows of it: in VMEM XLA copies the whole gather
+        # in ahead of the kernel.
+        kv_heads = pltpu.with_memory_space_constraint(kv_heads, pltpu.HBM)
+    inputs = [kv_heads, index_k]
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     first_cache = len(scalars) + len(inputs)
     return tight_vmem.pallas_call(
