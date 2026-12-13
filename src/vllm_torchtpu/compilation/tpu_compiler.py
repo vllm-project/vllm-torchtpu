@@ -213,6 +213,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     # the compiled forwards, which take the same inputs either way.
     "TPU_PP_HANDOFF",
     "TPU_PP_RING_DEPTH",
+    # Which hosts a pipeline stage takes, and the start-up stage probe; the
+    # compiled forwards are the same either way.
+    "TPU_PP_HOST_GROUP_LABEL",
+    "TPU_PP_STAGE_PROBE",
+    "TPU_PP_STAGE_PROBE_TIMEOUT_S",
     # Startup and host-side knobs: ports, an IPC secret, two raiden startup
     # checks, the raiden offload storage tier, offload retry and drain
     # limits, a weight-load sync cadence, a debug log switch, and the

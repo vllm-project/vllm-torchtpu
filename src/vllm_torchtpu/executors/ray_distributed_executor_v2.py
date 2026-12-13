@@ -42,6 +42,7 @@ from vllm_torchtpu.distributed.utils import set_node_kv_ip_port
 from vllm_torchtpu.executors.kv_block_override import (
     adopt_worker_num_gpu_blocks_override,
 )
+from vllm_torchtpu.executors.pp_placement import StageHosts, plan_stage_hosts
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.platforms.tpu_platform import get_tpu_multihost_topology
 from vllm_torchtpu.utils import get_dp_size
@@ -183,6 +184,73 @@ class RayDistributedExecutorV2(RayExecutorV2):
 
         return [ip for _, ip, _ in hosts], {ip: count for _, ip, count in hosts}
 
+    def _host_labels(self, device_str: str, label: str) -> dict[str, str]:
+        """Each device host's value of the Ray node label `label`, if set."""
+        values: dict[str, str] = {}
+        for node in ray.nodes():
+            if not node.get("Alive", True):
+                continue
+            if device_str not in node.get("Resources", {}):
+                continue
+            labels = node.get("labels") or node.get("Labels") or {}
+            value = labels.get(label)
+            node_ip = node.get("NodeManagerAddress")
+            if value and node_ip:
+                values[node_ip] = str(value)
+        return values
+
+    def _plan_multi_host_stages(
+        self, device_str: str, pp_size: int, devices_per_stage: int, first_host: str
+    ) -> list[StageHosts] | None:
+        """Hosts of each pipeline stage when a stage is wider than a host.
+
+        None when every stage fits on one host, which keeps one bundle per
+        stage.
+        """
+        widest_host = max(
+            (
+                int(node.get("Resources", {}).get(device_str, 0))
+                for node in ray.nodes()
+                if node.get("Alive", True)
+            ),
+            default=0,
+        )
+        if devices_per_stage <= widest_host:
+            return None
+        host_order, devices_per_host = self._slice_host_layout(device_str)
+        label = tpu_envs.TPU_PP_HOST_GROUP_LABEL
+        host_groups = self._host_labels(device_str, label)
+        stages = plan_stage_hosts(
+            pp_size=pp_size,
+            devices_per_stage=devices_per_stage,
+            host_order=host_order,
+            devices_per_host=devices_per_host,
+            host_groups=host_groups,
+            first_host=first_host,
+        )
+        logger.info(
+            "RayDistributedExecutorV2 | pipeline stages of %d devices span "
+            "whole hosts: %s (host groups from Ray label %r: %s)",
+            devices_per_stage,
+            [list(stage.hosts) for stage in stages],
+            label,
+            host_groups or "none",
+        )
+        split = [s for s, stage in enumerate(stages) if not stage.one_group]
+        if split:
+            logger.warning(
+                "RayDistributedExecutorV2 | pipeline stages %s take hosts of "
+                "different groups (or hosts without the Ray label %r), so their "
+                "devices may fill no box of chips; torch_tpu then compiles their "
+                "programs for the whole slice. Label each host with the box it "
+                "belongs to (ray start --labels=%s=<group>) to keep a stage in "
+                "one box.",
+                split,
+                label,
+                label,
+            )
+        return stages
+
     def _get_actor_resource_kwargs(self) -> dict[str, Any]:
         """Return Ray actor resource kwargs for the TPU platform.
 
@@ -233,6 +301,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
                 "multihost data parallelism."
             )
 
+        self._stage_host_bundles: list[str] | None = None
         self._initialize_ray_cluster()
         placement_group = self.parallel_config.placement_group
         # _initialize_ray_cluster sets the placement group or raises.
@@ -251,6 +320,18 @@ class RayDistributedExecutorV2(RayExecutorV2):
             if len(indices) == self.world_size:
                 bundle_to_node_id = get_tpu_bundles_for_indices(
                     placement_group, indices
+                )
+        if bundle_to_node_id is None and self._stage_host_bundles is not None:
+            # Stages that span hosts: bundle i is pinned to the i-th planned
+            # host, and the ranks fill the bundles in that order.
+            bundle_to_node_id = get_tpu_bundles_for_indices(
+                placement_group, list(range(len(self._stage_host_bundles)))
+            )
+            placed = [node_ip for _, _, node_ip in bundle_to_node_id]
+            if placed != self._stage_host_bundles:
+                raise RuntimeError(
+                    "Pipeline stage bundles landed on hosts "
+                    f"{placed}, not the planned {self._stage_host_bundles}."
                 )
         if bundle_to_node_id is None:
             bundle_to_node_id = get_bundles_sorted_by_node(placement_group)
@@ -689,13 +770,30 @@ class RayDistributedExecutorV2(RayExecutorV2):
                 {device_str: 1.0} for _ in range(self.parallel_config.world_size)
             ]
         else:
-            # One bundle per pipeline stage, sized to the stage's devices.
-            # PACK fills a host before moving to the next, so consecutive
-            # stages share a host whenever the stage size allows it.
             num_devices_per_pp_rank = self.parallel_config.world_size // pp_size
-            placement_group_specs = [
-                {device_str: num_devices_per_pp_rank} for _ in range(pp_size)
-            ]
+            stages = None
+            if dp_size == 1:
+                stages = self._plan_multi_host_stages(
+                    device_str, pp_size, num_devices_per_pp_rank, get_ip()
+                )
+            if stages is None:
+                # One bundle per pipeline stage, sized to the stage's devices.
+                # PACK fills a host before moving to the next, so consecutive
+                # stages share a host whenever the stage size allows it.
+                placement_group_specs = [
+                    {device_str: num_devices_per_pp_rank} for _ in range(pp_size)
+                ]
+            else:
+                # One bundle per host of each stage, pinned to that host. The
+                # first is the engine's host, as below.
+                _, devices_per_host = self._slice_host_layout(device_str)
+                self._stage_host_bundles = [
+                    ip for stage in stages for ip in stage.hosts
+                ]
+                placement_group_specs = [
+                    {device_str: float(devices_per_host[ip]), f"node:{ip}": 0.001}
+                    for ip in self._stage_host_bundles
+                ]
 
         if dp_size == 1:
             # Bind the first bundle to the current node (vLLM engine node).

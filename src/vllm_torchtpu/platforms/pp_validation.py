@@ -24,6 +24,28 @@ def _torch_tpu_builds_stage_meshes() -> bool:
     return not hasattr(pallas, "_validate_pallas_mesh_world_size")
 
 
+def _torch_tpu_compiles_group_programs() -> bool:
+    """Whether the installed torch_tpu compiles a process group's collectives
+    for the group's own devices, so one pipeline stage launches them while the
+    other stages launch theirs.
+
+    google-pytorch/torch_tpu 5d584e745 added this together with the subslice
+    origin of a compiled executable, the parameter checked here.
+    """
+    import inspect
+
+    try:
+        from torch_tpu._internal.compile import torch_tpu_compiled_executable
+    except ImportError:
+        return False
+    unpickle = getattr(
+        torch_tpu_compiled_executable, "_unpickle_compiled_executable", None
+    )
+    if unpickle is None:
+        return False
+    return "subslice_origin" in inspect.signature(unpickle).parameters
+
+
 # The `layer_types` spellings vLLM counts as full-attention layers
 # (`_ATTENTION_LAYER_TYPES`,
 # https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/config/model.py#L112).
@@ -98,12 +120,21 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
 
     unsupported = None
     remedy = ""
-    if parallel_config.tensor_parallel_size > 1:
-        # On torch_tpu (dev20260813) a stage's TP collectives stall on the
-        # first serving step, when the other stages are not launching the
-        # same collectives; warmup, where every stage runs them, passes.
-        unsupported = "tensor parallelism inside a stage"
-        remedy = " Use --tensor-parallel-size 1."
+    if (
+        parallel_config.tensor_parallel_size > 1
+        and not _torch_tpu_compiles_group_programs()
+    ):
+        # Such a torch_tpu compiles a subgroup's collectives over the whole
+        # world, so a stage's TP collectives wait at XLA's start-of-program
+        # barrier for the devices of stages that are not launching them: the
+        # first serving step stalls, while warmup, where every stage runs
+        # them, passes. distributed/pp_stage_check.py probes for that stall.
+        unsupported = "tensor parallelism inside a stage with this torch_tpu"
+        remedy = (
+            " It needs a torch_tpu that compiles a process group's collectives"
+            " for the group's own devices (google-pytorch/torch_tpu 5d584e745);"
+            " otherwise use --tensor-parallel-size 1."
+        )
     elif (
         parallel_config.prefill_context_parallel_size > 1
         or (
