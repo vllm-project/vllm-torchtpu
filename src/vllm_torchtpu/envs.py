@@ -102,7 +102,7 @@ if TYPE_CHECKING:
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_UNPADDED_TP_SHARD: bool = False
     TPU_TP_PALLAS_ALL_REDUCE: str = ""
-    TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS: int = 32
+    TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS: int = 16
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_TOPK_WEIGHTS_FLOAT32: bool = False
@@ -849,7 +849,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_TP_PALLAS_ALL_REDUCE", "", ["", "direct", "grouped", "nested", "auto"]
     ),
     "TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS": env_int(
-        "TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS", 32
+        "TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS", 16
     ),
     # Hierarchical MoE parallelism: expert-parallel between chips,
     # tensor-parallel between the two chiplets of a chip. Off by
