@@ -49,12 +49,23 @@ def _reference(
     k_scale=None,
     v_scale=None,
     attention_sink=None,
+    kv_lengths=None,
 ):
+    if kv_lengths is None:
+        kv_lengths = lengths
     outputs = []
-    start = 0
-    for length in lengths:
-        stop = start + length
-        qs, ks, vs = (x[start:stop].astype(jnp.float32) for x in (q, k, v))
+    q_start = 0
+    kv_start = 0
+    for q_length, kv_length in zip(lengths, kv_lengths, strict=True):
+        q_stop = q_start + q_length
+        kv_stop = kv_start + kv_length
+        if q_length == 0 or kv_length == 0:
+            outputs.append(jnp.zeros((q_length, q.shape[1], q.shape[2]), jnp.float32))
+            q_start, kv_start = q_stop, kv_stop
+            continue
+        qs = q[q_start:q_stop].astype(jnp.float32)
+        ks = k[kv_start:kv_stop].astype(jnp.float32)
+        vs = v[kv_start:kv_stop].astype(jnp.float32)
         repeats = q.shape[1] // k.shape[1]
         ks, vs = (jnp.repeat(x, repeats, axis=1) for x in (ks, vs))
         scores = jnp.einsum("qhd,khd->hqk", qs, ks, precision=jax.lax.Precision.HIGHEST)
@@ -66,14 +77,15 @@ def _reference(
         scores = scores * scale
         if logits_soft_cap:
             scores = logits_soft_cap * jnp.tanh(scores / logits_soft_cap)
-        qi, ki = jnp.arange(length)[:, None], jnp.arange(length)[None, :]
-        valid = jnp.ones((length, length), dtype=jnp.bool_)
+        qi, ki = jnp.arange(q_length)[:, None], jnp.arange(kv_length)[None, :]
+        center = qi + kv_length - q_length
+        valid = jnp.ones((q_length, kv_length), dtype=jnp.bool_)
         if causal:
-            valid &= ki <= qi
+            valid &= ki <= center
         if window_size[0] >= 0:
-            valid &= ki >= qi - window_size[0]
+            valid &= ki >= center - window_size[0]
         if window_size[1] >= 0:
-            valid &= ki <= qi + window_size[1]
+            valid &= ki <= center + window_size[1]
         scores = jnp.where(valid, scores, mask_value)
         if attention_sink is not None:
             sink = jnp.full((*scores.shape[:-1], 1), attention_sink, jnp.float32)
@@ -81,14 +93,18 @@ def _reference(
                 jnp.concatenate((scores, sink), axis=-1), axis=-1
             )[..., :-1]
         else:
-            probabilities = jax.nn.softmax(scores, axis=-1)
+            has_valid = jnp.any(jnp.isfinite(scores), axis=-1, keepdims=True)
+            safe_scores = jnp.where(has_valid, scores, 0.0)
+            probabilities = jnp.where(
+                has_valid, jax.nn.softmax(safe_scores, axis=-1), 0.0
+            )
         out = jnp.einsum(
             "hqk,khd->qhd", probabilities, vs, precision=jax.lax.Precision.HIGHEST
         )
         if v_scale is not None:
             out = out * v_scale
         outputs.append(out)
-        start = stop
+        q_start, kv_start = q_stop, kv_stop
     return jnp.concatenate(outputs)
 
 
@@ -104,6 +120,8 @@ def _require_tpu_v7x() -> None:
     [
         # DeepSeek-V4.1 ViT (16 heads, head_dim=64, non-causal, packed multi-image)
         (64, 16, 16, (1521, 1600, 3025), "normal", {"causal": False}),
+        # Native IO + KV ring-buffer recovery replay (12 max KV tiles > 5 cached)
+        (64, 16, 16, (1521, 1600, 3025), "forced", {"causal": False}),
         # Qwen3-VL ViT (16 heads, head_dim=72, non-causal)
         (72, 16, 16, (63, 257, 1728), "normal", {"causal": False}),
         # Qwen2.5-VL ViT (16 heads, head_dim=80, non-causal)
@@ -174,27 +192,42 @@ def _require_tpu_v7x() -> None:
                 "attention_sink": 0.3,
             },
         ),
+        # Unequal Q/KV boundaries (q < kv, q > kv hitting tiles == 0, empty KV)
+        (
+            128,
+            16,
+            16,
+            (128, 700, 128),
+            "normal",
+            {"causal": True, "kv_lengths": (384, 150, 0)},
+        ),
     ],
 )
 def test_full_output(dim, heads, kv_heads, lengths, mode, options):
     _require_tpu_v7x()
     keys = jax.random.split(jax.random.key(42), 3)
-    tokens = sum(lengths)
-    q = jax.random.normal(keys[0], (tokens, heads, dim), jnp.bfloat16)
-    k = jax.random.normal(keys[1], (tokens, kv_heads, dim), jnp.bfloat16)
-    v = jax.random.normal(keys[2], (tokens, kv_heads, dim), jnp.bfloat16)
-    boundaries = np.array([0, *np.cumsum(lengths)], np.int32)
+    kv_lengths = options.get("kv_lengths", lengths)
+    kernel_options = {key: val for key, val in options.items() if key != "kv_lengths"}
+    q_tokens = sum(lengths)
+    kv_tokens = sum(kv_lengths)
+    q = jax.random.normal(keys[0], (q_tokens, heads, dim), jnp.bfloat16)
+    k = jax.random.normal(keys[1], (kv_tokens, kv_heads, dim), jnp.bfloat16)
+    v = jax.random.normal(keys[2], (kv_tokens, kv_heads, dim), jnp.bfloat16)
+    q_boundaries = np.array([0, *np.cumsum(lengths)], np.int32)
+    kv_boundaries = np.array([0, *np.cumsum(kv_lengths)], np.int32)
     if dim in (64, 72):
-        boundaries = np.pad(boundaries, (0, 10 - len(boundaries)), mode="edge")
-    cu = jnp.asarray(boundaries)
+        q_boundaries = np.pad(q_boundaries, (0, 10 - len(q_boundaries)), mode="edge")
+        kv_boundaries = np.pad(kv_boundaries, (0, 10 - len(kv_boundaries)), mode="edge")
+    cu_q = jnp.asarray(q_boundaries)
+    cu_kv = jnp.asarray(kv_boundaries)
     force = jnp.arange(heads) % 2 if mode == "mixed" else mode == "forced"
     actual = jax.jit(
-        lambda q, k, v, cu: flash_attention(
-            q, k, v, cu, cu, force_recovery=force, **options
+        lambda q, k, v, cu_q, cu_kv: flash_attention(
+            q, k, v, cu_q, cu_kv, force_recovery=force, **kernel_options
         )
-    )(q, k, v, cu)
-    ref_options = {key: val for key, val in options.items() if key != "tuning"}
-    expected = _reference(q, k, v, lengths, **ref_options)
+    )(q, k, v, cu_q, cu_kv)
+    ref_options = {key: val for key, val in kernel_options.items() if key != "tuning"}
+    expected = _reference(q, k, v, lengths, kv_lengths=kv_lengths, **ref_options)
     np.testing.assert_allclose(
         np.asarray(actual, np.float32),
         np.asarray(expected, np.float32),
