@@ -249,7 +249,7 @@ def _window_stream_sources(
     idx: jax.Array,  # i32[n, topk] logical top-k positions, -1 = empty
     phys: jax.Array,  # i32[n, topk] their cache rows
     lo: jax.Array,  # i32[n, 128] each token's window start (`_plain_windows`)
-    far: tuple[tuple[jax.Array, jax.Array], ...] = (),
+    far: tuple[jax.Array, ...] = (),  # i32 scalars: the block's far pages
     page_size: int = 0,
 ) -> list[jax.Array]:
     """`phys` in the window cache's gather-list encoding, one i32[n, 128]
@@ -258,10 +258,11 @@ def _window_stream_sources(
     A slot is in the window when it is live and `0 <= idx - lo < band`
     (band = WINDOW_ROWS less one page per `far` entry); its row is then the
     window copy's row at that offset (the caller's `lo` promises it). With
-    `far`, (page, window row) pairs of i32[n, 128]: a live slot on that
-    logical page of the token's sequence is in the window too, at that row
-    plus its offset in the page. A 16-slot stream whose live slots are all in
-    the window reads `WINDOW_SPMEM | offset` (dead slots offset 0), one
+    `far`, the block's far pages (`_plain_windows`): a live slot of a token of
+    the window's sequence on far page k is in the window too, at row
+    `band + k * page_size` plus its offset in the page. A 16-slot stream whose
+    live slots are all in the window reads `WINDOW_SPMEM | offset` (dead slots
+    offset 0), one
     without a live slot is `WINDOW_SKIP`, any other keeps its rows. The
     per-stream counts are one MXU product with a block-diagonal ones matrix:
     each slot contributes 1 (in the window) or 33 (outside), so a stream's
@@ -275,12 +276,13 @@ def _window_stream_sources(
     in_band = (offset >= 0) & (offset < band)
     if far:
         page, in_page = _floor_divmod_const(idx, page_size)
+        # Tokens outside the window's sequence match no far page.
+        mine = jnp.tile(lo != _WINDOW_NONE, (1, groups))
+        page = jnp.where(mine, page, _FAR_PAGE_NONE - 1)
         offset = jnp.where(in_band, offset, -1)
-        for far_page, far_row in far:
+        for k, far_page in enumerate(far):
             offset = jnp.where(
-                page == jnp.tile(far_page, (1, groups)),
-                jnp.tile(far_row, (1, groups)) + in_page,
-                offset,
+                page == far_page, in_page + (band + k * page_size), offset
             )
         in_band = offset >= 0
     in_window = live & in_band
@@ -422,18 +424,8 @@ def _physical_rows_kernel(
     lo = per_token(lo_ref) if window else None
     far = ()
     if far_pages:
-        # Tokens outside the window's sequence (lo == _WINDOW_NONE) match no
-        # far page.
-        mine = lo != _WINDOW_NONE
         chunk_first = ((first_token + t) // chunk_tokens) * far_pages
-        band = native_sc_gather.WINDOW_ROWS - far_pages * page_size
-        far = tuple(
-            (
-                jnp.where(mine, far_ref[chunk_first + k], _FAR_PAGE_NONE),
-                jnp.full_like(lo, band + k * page_size),
-            )
-            for k in range(far_pages)
-        )
+        far = tuple(far_ref[chunk_first + k] for k in range(far_pages))
     run_start = None
     if runs:
         run_start = (per_token(runs_ref) & ((1 << WINDOW_RUN_SHIFT) - 1)) * (
@@ -667,9 +659,10 @@ _WINDOW_NONE = native_sc_gather.WINDOW_SPMEM
 # A far window page no slot lies on (a dead slot's page is -1).
 _FAR_PAGE_NONE = -2
 # `_far_pages` ranks a chunk's pages on every `_FAR_SAMPLE_STRIDE`-th slot of
-# `_FAR_SAMPLE_TOKENS` evenly spaced tokens: 2048 picks of a 2048-key top-k,
-# where a page worth a window slot holds ~1000+ of the chunk's picks (a page
-# no sampled pick lies on is never taken).
+# `_FAR_SAMPLE_TOKENS` evenly spaced tokens: 16 x topk / 16 picks (2048 at a
+# 2048-key top-k, where a page worth a window slot holds ~1000+ of a 256-token
+# chunk's picks; 512 at topk 512). A page no sampled pick lies on is never
+# taken.
 _FAR_SAMPLE_TOKENS = 16
 _FAR_SAMPLE_STRIDE = 16
 
