@@ -746,23 +746,42 @@ def _sequence_parallel_chunks(layer: MistralDecoderLayer, num_tokens: int) -> in
     return _SP_NUM_CHUNKS
 
 
+# The next layer's chunk 0, gathered by the layer before it: the gathered FP8
+# rows and scales of its input norm, and its residual.
+_NextChunk = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+_Residual = torch.Tensor | tuple[torch.Tensor, _NextChunk]
+
+
 def _sequence_parallel_forward(
     layer: MistralDecoderLayer,
     positions: torch.Tensor,
     hidden_states: torch.Tensor,
-    residual: torch.Tensor | None,
+    residual: _Residual | None,
     num_chunks: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, _Residual]:
     """The upstream layer on this rank's token shard, in `num_chunks` row
     chunks. A shard holds this rank's rows of each chunk, in chunk order, so
     the all-gather of chunk i gives chunk i's rows in order. `hidden_states`
     and `residual` are shards, except the first layer's replicated
-    embedding."""
+    embedding.
+
+    With chunks, every layer but the last also runs the next layer's input
+    norm, quantization and all-gather of chunk 0 (once its own chunk 0 is
+    reduce-scattered), before its last chunk's reduce-scatter, and returns
+    them with its residual: the SparseCore runs collectives one at a time, in
+    issue order, so that gather fills the SparseCore's wait for the last
+    chunk's MLP, and the next layer's first `qkv_proj` no longer waits behind
+    the last reduce-scatter."""
     attn = layer.self_attn
     mlp = layer.mlp
     tp_size = attn.o_proj.tp_size
     num_tokens = positions.shape[0]
     chunk_tokens = num_tokens // num_chunks
+    carried: _NextChunk | None = None
+    if isinstance(residual, tuple):
+        residual, carried = residual
+    gathers_next = num_chunks > 1 and not cast("Any", layer)._tpu_sp_last
+    hidden_chunks: list[torch.Tensor | None]
     if residual is None:
         rank = cast("torch.Tensor", layer._tpu_sp_tp_rank)
         residuals = [
@@ -771,16 +790,21 @@ def _sequence_parallel_forward(
         ]
         hidden_chunks = [layer.input_layernorm(r) for r in residuals]
     else:
-        normed = [
-            layer.input_layernorm(h, r)
-            for h, r in zip(
+        hidden_chunks, residuals = [], []
+        for i, (h, r) in enumerate(
+            zip(
                 _row_chunks(hidden_states, num_chunks),
                 _row_chunks(residual, num_chunks),
                 strict=True,
             )
-        ]
-        hidden_chunks = [h for h, _ in normed]
-        residuals = [r for _, r in normed]
+        ):
+            if i == 0 and carried is not None:
+                hidden_chunks.append(None)
+                residuals.append(carried[2])
+                continue
+            h, r = layer.input_layernorm(h, r)
+            hidden_chunks.append(h)
+            residuals.append(r)
     qkv_chunks: list[torch.Tensor] = []
     rows_prev: torch.Tensor | None = None
     rope_rows = (
@@ -792,13 +816,20 @@ def _sequence_parallel_forward(
     )
     attn_chunks: list[torch.Tensor] = []
     for i, h in enumerate(hidden_chunks):
-        if rows_prev is not None:
-            # Chunk i quantizes after chunk i-1's all-gather, so XLA does not
-            # fuse the chunks' quantizations into one op that waits for the
-            # last chunk (the previous layer's last reduce-scatter): the
-            # earlier chunks' gathers and qkv_proj run while it is in flight.
-            h = ordered_after(h, rows_prev)
-        rows_prev, scales = dense_sequence_parallel.quantize_all_gather(h, chunk_tokens)
+        if h is None:
+            assert carried is not None
+            rows_prev, scales = carried[0], carried[1]
+        else:
+            if rows_prev is not None:
+                # Chunk i quantizes after chunk i-1's all-gather, so XLA does
+                # not fuse the chunks' quantizations into one op that waits for
+                # the last chunk (the previous layer's last reduce-scatter):
+                # the earlier chunks' gathers and qkv_proj run while it is in
+                # flight.
+                h = ordered_after(h, rows_prev)
+            rows_prev, scales = dense_sequence_parallel.quantize_all_gather(
+                h, chunk_tokens
+            )
         qkv = dense_sequence_parallel.apply_prequantized_fp8_linear(
             attn.qkv_proj, rows_prev, scales
         )
@@ -830,7 +861,9 @@ def _sequence_parallel_forward(
     assert mlp.down_proj.quant_method is not None
     outputs: list[torch.Tensor] = []
     mlp_rows_prev: torch.Tensor | None = None
+    next_chunk: _NextChunk | None = None
     for i, a in enumerate(attn_chunks):
+        last_chunk = i == num_chunks - 1
         partial = attn.o_proj.quant_method.apply(attn.o_proj, a, None)
         if mlp_rows_prev is not None:
             # Chunk i's reduce-scatter after chunk i-1's MLP all-gather (so
@@ -848,6 +881,10 @@ def _sequence_parallel_forward(
         mlp_rows_prev, mlp_scales = dense_sequence_parallel.quantize_all_gather(
             h, chunk_tokens
         )
+        if last_chunk and next_chunk is not None:
+            # The next layer's chunk 0 is quantized before this chunk's MLP, so
+            # its gather can be issued while the MLP runs.
+            mlp_rows_prev = ordered_after(mlp_rows_prev, next_chunk[1])
         gate_up = dense_sequence_parallel.apply_prequantized_fp8_linear(
             mlp.gate_up_proj, mlp_rows_prev, mlp_scales
         )
@@ -856,9 +893,22 @@ def _sequence_parallel_forward(
         )
         if outputs:
             partial = ordered_after(partial, outputs[-1])
+        if last_chunk and next_chunk is not None:
+            # ... and that gather goes to the SparseCore before this
+            # reduce-scatter.
+            partial = ordered_after(partial, next_chunk[0])
         outputs.append(tensor_model_parallel_reduce_scatter(partial, 0))
+        if i == 0 and gathers_next:
+            nxt = cast("Any", layer)._tpu_sp_next
+            next_h, next_residual = nxt.input_layernorm(outputs[0], residuals[0])
+            next_chunk = (
+                *dense_sequence_parallel.quantize_all_gather(next_h, chunk_tokens),
+                next_residual,
+            )
     if not cast("Any", layer)._tpu_sp_last:
-        return torch.cat(outputs), torch.cat(residuals)
+        if next_chunk is None:
+            return torch.cat(outputs), torch.cat(residuals)
+        return torch.cat(outputs), (torch.cat(residuals), next_chunk)
     # One all-gather a chunk for both: the final norm adds them itself. With
     # chunks, each starts after the last chunk's reduce-scatter, rather than
     # sharing the SparseCore with it.
@@ -878,21 +928,24 @@ def _forward(
     self: MistralDecoderLayer,
     positions: torch.Tensor,
     hidden_states: torch.Tensor,
-    residual: torch.Tensor | None,
+    residual: _Residual | None,
     t_cond: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, _Residual]:
+    layer = cast("Any", self)
+    num_tokens = positions.shape[0]
+    tp_size = self.self_attn.o_proj.tp_size
+    if layer._tpu_sp.enabled and dense_sequence_parallel.use_sequence_parallel(
+        num_tokens, tp_size
+    ):
+        num_chunks = _sequence_parallel_chunks(self, num_tokens)
+        return _sequence_parallel_forward(
+            self, positions, hidden_states, residual, num_chunks
+        )
+    # Only a sequence-parallel layer hands the next one its chunk 0.
+    assert not isinstance(residual, tuple)
     if self.ada_rms_norm_t_cond is not None:
         return _orig_layer_forward(self, positions, hidden_states, residual, t_cond)
-    layer = cast("Any", self)
     if layer._tpu_sp.enabled:
-        num_tokens = positions.shape[0]
-        if dense_sequence_parallel.use_sequence_parallel(
-            num_tokens, self.self_attn.o_proj.tp_size
-        ):
-            num_chunks = _sequence_parallel_chunks(self, num_tokens)
-            return _sequence_parallel_forward(
-                self, positions, hidden_states, residual, num_chunks
-            )
         if residual is None:
             # Lifts the rank buffer where the sequence-parallel trace slices
             # with it: shape_variants hands buckets only between traces with
@@ -903,7 +956,7 @@ def _forward(
         if _uses_norm_linear(self, num_tokens):
             return _norm_linear_forward(self, positions, hidden_states, residual)
         return _chunked_forward(self, positions, hidden_states, residual, 1)
-    if _uses_norm_linear(self, positions.shape[0]):
+    if _uses_norm_linear(self, num_tokens):
         return _norm_linear_forward(self, positions, hidden_states, residual)
     num_chunks = _NUM_CHUNKS if _use_chunked_overlap(self, hidden_states) else 1
     return _chunked_forward(self, positions, hidden_states, residual, num_chunks)

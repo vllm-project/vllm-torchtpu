@@ -374,14 +374,18 @@ def _shard_row_parallel(layer, world: int) -> None:
         layer.mlp.down_proj.weight.div_(world)
 
 
-def _sp_rank_view(layer, rank: int, last: bool) -> SimpleNamespace:
-    """What `_sequence_parallel_forward` reads of rank `rank`'s layer."""
+def _sp_rank_view(
+    layer, rank: int, last: bool, nxt: SimpleNamespace | None = None
+) -> SimpleNamespace:
+    """What `_sequence_parallel_forward` reads of rank `rank`'s layer, whose
+    next layer's view is `nxt`."""
     return SimpleNamespace(
         self_attn=layer.self_attn,
         mlp=layer.mlp,
         input_layernorm=layer.input_layernorm,
         post_attention_layernorm=layer.post_attention_layernorm,
         _tpu_sp_last=last,
+        _tpu_sp_next=nxt,
         _tpu_sp_tp_rank=torch.tensor([rank], dtype=torch.int32),
         # `rope_qkv_rows` is a TPU kernel.
         _tpu_sp_rope_rows=False,
@@ -408,13 +412,57 @@ def _bf16_stand_ins(monkeypatch) -> None:
     )
 
 
-def _seeded_layer(model):
-    layer = model.model.layers[0].float()
+def _seeded_layer(model, index: int = 0, seed: int = 0):
+    layer = model.model.layers[index].float()
     layer.self_attn.attn = _MixTokens()
-    gen = torch.Generator().manual_seed(0)
+    gen = torch.Generator().manual_seed(seed)
     for param in layer.parameters():  # the fixture loads no weights
         param.data.copy_(torch.randn(param.shape, generator=gen) / 8)
     return layer, gen
+
+
+def _sp_test_group(monkeypatch, world: int) -> "_FakeTpGroup":
+    """`world` thread ranks for the collectives, and the bf16 stand-ins."""
+    group = _FakeTpGroup(world)
+    monkeypatch.setattr(
+        patch_module, "tensor_model_parallel_reduce_scatter", group.reduce_scatter
+    )
+    monkeypatch.setattr(
+        dense_sequence_parallel, "tensor_model_parallel_all_gather", group.all_gather
+    )
+    monkeypatch.setattr(patch_module, "ordered_after", lambda x, dep: x)
+    _bf16_stand_ins(monkeypatch)
+    return group
+
+
+def _rank_shards(tokens: int, num_chunks: int, world: int) -> list[torch.Tensor]:
+    """A rank's shard: its rows of each chunk, in chunk order."""
+    piece = tokens // (num_chunks * world)
+    return [
+        torch.cat(
+            [
+                torch.arange(piece) + c * (tokens // num_chunks) + rank * piece
+                for c in range(num_chunks)
+            ]
+        )
+        for rank in range(world)
+    ]
+
+
+def _run_ranks(group: "_FakeTpGroup", world: int, run) -> dict:
+    results: dict = {}
+
+    def target(rank: int) -> None:
+        group.local.rank = rank
+        results[rank] = run(rank)
+
+    threads = [threading.Thread(target=target, args=(r,)) for r in range(world)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(results) == list(range(world))
+    return results
 
 
 @pytest.mark.parametrize("first_layer", [True, False])
@@ -433,46 +481,26 @@ def test_sequence_parallel_forward_matches_upstream(
     with set_current_vllm_config(vllm_config), torch.no_grad():
         want = patch_module._orig_layer_forward(layer, positions, hidden, residual)
 
-    group = _FakeTpGroup(world)
-    monkeypatch.setattr(
-        patch_module, "tensor_model_parallel_reduce_scatter", group.reduce_scatter
-    )
-    monkeypatch.setattr(
-        dense_sequence_parallel, "tensor_model_parallel_all_gather", group.all_gather
-    )
-    monkeypatch.setattr(patch_module, "ordered_after", lambda x, dep: x)
-    _bf16_stand_ins(monkeypatch)
+    group = _sp_test_group(monkeypatch, world)
     _shard_row_parallel(layer, world)
-    # A rank's shard: its rows of each chunk, in chunk order.
-    piece = tokens // (num_chunks * world)
-    shards = [
-        torch.cat(
-            [
-                torch.arange(piece) + c * (tokens // num_chunks) + rank * piece
-                for c in range(num_chunks)
-            ]
-        )
-        for rank in range(world)
-    ]
-    results: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    shards = _rank_shards(tokens, num_chunks, world)
 
-    def run(rank: int) -> None:
-        group.local.rank = rank
-        rank_layer = _sp_rank_view(layer, rank, last_layer)
+    def run(rank: int) -> tuple[torch.Tensor, torch.Tensor]:
+        nxt = None if last_layer else _sp_rank_view(layer, rank, True)
+        rank_layer = _sp_rank_view(layer, rank, last_layer, nxt)
         rows = shards[rank]
         h_in = hidden if first_layer else hidden[rows]
         r_in = None if first_layer else residual[rows]
         with set_current_vllm_config(vllm_config), torch.no_grad():
-            results[rank] = patch_module._sequence_parallel_forward(
+            h_out, r_out = patch_module._sequence_parallel_forward(
                 rank_layer, positions, h_in, r_in, num_chunks
             )
+        # With chunks, a layer but the last hands the next one its chunk 0
+        # with the residual (test_sequence_parallel_next_chunk_matches_upstream).
+        assert isinstance(r_out, tuple) == (num_chunks > 1 and not last_layer)
+        return h_out, r_out[0] if isinstance(r_out, tuple) else r_out
 
-    threads = [threading.Thread(target=run, args=(r,)) for r in range(world)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert sorted(results) == list(range(world))
+    results = _run_ranks(group, world, run)
     for i, w in enumerate(want):
         if last_layer:
             got = [results[r][i] for r in range(world)]
@@ -483,6 +511,52 @@ def test_sequence_parallel_forward_matches_upstream(
             for r in range(world):
                 got[shards[r]] = results[r][i]
         torch.testing.assert_close(got, w, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("first_layer", [True, False])
+@pytest.mark.parametrize("num_chunks", [2, 4])
+def test_sequence_parallel_next_chunk_matches_upstream(
+    tiny_text_model, monkeypatch, first_layer, num_chunks
+):
+    """A layer's chunk-0 hand-over: the next layer, last in the model, gives
+    the upstream pair of layers' result."""
+    model, config, vllm_config = tiny_text_model
+    world = 2
+    first, gen = _seeded_layer(model, 0, seed=0)
+    second, _ = _seeded_layer(model, 1, seed=1)
+    tokens, h = 16, config.hidden_size
+    positions = torch.arange(tokens)
+    hidden = torch.randn(tokens, h, generator=gen)
+    residual = None if first_layer else torch.randn(tokens, h, generator=gen)
+    with set_current_vllm_config(vllm_config), torch.no_grad():
+        mid = patch_module._orig_layer_forward(first, positions, hidden, residual)
+        want = patch_module._orig_layer_forward(second, positions, *mid)
+
+    group = _sp_test_group(monkeypatch, world)
+    for layer in (first, second):
+        _shard_row_parallel(layer, world)
+    shards = _rank_shards(tokens, num_chunks, world)
+
+    def run(rank: int) -> tuple[torch.Tensor, torch.Tensor]:
+        nxt = _sp_rank_view(second, rank, True)
+        rows = shards[rank]
+        h_in = hidden if first_layer else hidden[rows]
+        r_in = None if first_layer else residual[rows]
+        with set_current_vllm_config(vllm_config), torch.no_grad():
+            h_mid, r_mid = patch_module._sequence_parallel_forward(
+                _sp_rank_view(first, rank, False, nxt), positions, h_in, r_in,
+                num_chunks,
+            )  # fmt: skip
+            assert isinstance(r_mid, tuple)
+            return patch_module._sequence_parallel_forward(
+                nxt, positions, h_mid, r_mid, num_chunks
+            )
+
+    results = _run_ranks(group, world, run)
+    for i, w in enumerate(want):
+        got = [results[r][i] for r in range(world)]
+        assert all(torch.equal(g, got[0]) for g in got)
+        torch.testing.assert_close(got[0], w, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize("num_chunks", [1, 2, 4])
