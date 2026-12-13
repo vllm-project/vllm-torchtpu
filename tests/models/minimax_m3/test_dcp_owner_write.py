@@ -74,6 +74,11 @@ cu[1 : num_seqs + 1] = 8 * np.arange(1, num_seqs + 1)
 cu[num_seqs + 1 :] = cu[num_seqs]
 blocks = 200000 // (dcp * PAGE) + 2
 tables = rng.integers(0, pages, (max_seqs, blocks)).astype(np.int32)
+# Requests never share a page: each new token's page is its request's own.
+fresh = iter(rng.permutation(pages))
+for i, n in enumerate(lens):
+    for b in sorted({(n - 8) // (dcp * PAGE), (n - 1) // (dcp * PAGE)}):
+        tables[i, b] = next(fresh)
 k_heads = rng.standard_normal((G, num_tokens, D))
 k_heads *= rng.uniform(0.1, 4.0, (G, num_tokens, 1))
 v_heads = rng.standard_normal((G, num_tokens, D))
@@ -133,6 +138,11 @@ assert written >= num_seqs, written  # every request wrote a page somewhere
 for r in range(dcp):
     assert np.array_equal(got[3][r].astype(np.float32), np.asarray(iq, np.float32)), r
     assert np.array_equal(got[4][r].astype(np.float32), np.asarray(q, np.float32)), r
+# The gathered index-query parts as the group's [T, G, D], the layout
+# `ops.msa._gather_group_rows` builds for the scoring op.
+parts = got[3][0].astype(np.float32)  # [dcp, part, D]
+ref = parts.reshape(G, reps, part, D).transpose(1, 2, 0, 3).reshape(num_tokens, G, D)
+assert np.array_equal(np.asarray(ow.group_rows(jnp.asarray(parts), G)), ref)
 print("OK", written)
 """
 
@@ -164,6 +174,7 @@ def _run(*args):
         (16, 8, 0, 0),  # c32 T=16, a layer's rows of a shared scale page
         (64, 0, 1, 0),  # extras through chip partners
         (48, 0, 0, 1),  # every request's tokens on one rank
+        (128, 0, 0, 1),  # 15 runs on one rank
     ],
 )
 def test_owner_write_matches_gather_then_write(num_tokens, row0, partners, single):

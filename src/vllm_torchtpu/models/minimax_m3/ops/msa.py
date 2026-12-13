@@ -746,6 +746,7 @@ def owner_write_takes(
         and msa_dcp_owner_write.routes(num_tokens)
         and msa_fp4.queries_prerotated(queries_prerotated, num_tokens)
         and num_tokens % (kv_head_replicas * msa_dcp_owner_write.CHUNK) == 0
+        and num_tokens % msa_dcp_owner_write.TOKEN_ALIGN == 0
         and k.dtype == torch.bfloat16
         and kv_cache.dtype == torch.uint8
         and head_dim == index_k.shape[-1] == 128
@@ -1701,8 +1702,7 @@ def _get_msa_dcp_fp4_op(
         # `_score_jax` over caches the owner write already holds the step's
         # writes in (`_get_dcp_owner_write_op`), whose gathered index queries
         # ``[dcp, T / replicas, D]`` are the group's head-major [G, T, D].
-        head_dim = index_q_parts.shape[-1]
-        index_q = index_q_parts.reshape(kv_heads, -1, head_dim).transpose(1, 0, 2)
+        index_q = msa_dcp_owner_write.group_rows(index_q_parts, kv_heads)
         rotated = msa_fp4.queries_prerotated(queries_prerotated, q.shape[0])
         packed = msa_dcp.candidates_dcp(
             index_q,

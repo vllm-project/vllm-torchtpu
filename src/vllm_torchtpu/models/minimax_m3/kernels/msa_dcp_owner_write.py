@@ -46,6 +46,8 @@ from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_gather, msa_fp4, msa
 
 # Tokens per routed chunk: a u32 sublane tile (one decode request's rows).
 CHUNK = 8
+# The write's whole bf16 tiles of tokens (`msa_write.fp4_fits`).
+TOKEN_ALIGN = 16
 
 
 def kv_words(k: jax.Array, v: jax.Array) -> jax.Array:
@@ -63,6 +65,12 @@ def _high(w: jax.Array) -> jax.Array:
 
 def _low(w: jax.Array) -> jax.Array:
     return lax.bitcast_convert_type(w << 16, jnp.float32).astype(jnp.bfloat16)
+
+
+def group_rows(parts: jax.Array, heads: int) -> jax.Array:
+    """The gathered parts ``[dcp, T / reps, D]`` (rank ``h * reps + j``: part
+    ``j`` of head ``h``) as the group's ``[T, heads, D]``."""
+    return parts.reshape(heads, -1, parts.shape[-1]).transpose(1, 0, 2)
 
 
 def chunk_owners(owner: jax.Array, reps: int) -> jax.Array:
@@ -373,7 +381,7 @@ def _write_call(
             vmem_limit_bytes=max(32 << 20, vmem_bytes + (16 << 20)),
         ),
         interpret=interpret,
-        name="minimax_m3_msa_write_runs",
+        name="minimax_m3_msa_dcp_owner_write_runs",
     )
 
 
