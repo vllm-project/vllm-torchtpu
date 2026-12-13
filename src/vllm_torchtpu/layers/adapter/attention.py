@@ -28,6 +28,7 @@ from torch_tpu._internal.pallas import pallas as pallas_impl
 from vllm.compilation import backends as vllm_compilation_backends
 from vllm.config import (
     ModelConfig,
+    ParallelConfig,
     VllmConfig,
     get_current_vllm_config,
     get_current_vllm_config_or_none,
@@ -267,6 +268,19 @@ def _has_head_size_64_layer(model_config: ModelConfig) -> bool:
     )
 
 
+def _attention_layer_geometries(
+    model_config: ModelConfig, parallel_config: ParallelConfig
+) -> set[tuple[int, int]]:
+    """Distinct `(KV heads per rank, head size)` pairs, read per layer since
+    the whole-model values are the max over layers."""
+    arch_config = model_config.model_arch_config
+    layers = (arch_config[i] for i in range(arch_config.total_num_hidden_layers))
+    return {
+        (model_config.get_num_kv_heads(parallel_config, layer), layer.head_size)
+        for layer in layers
+    }
+
+
 def _padded_kv_heads_per_rank(vllm_config: VllmConfig) -> int | None:
     """The fewest KV heads per rank among layers whose HEAD_ALONG_SUBLANE pages
     pad on heads at the KV cache dtype, or None. MLA, hd64 and
@@ -283,13 +297,60 @@ def _padded_kv_heads_per_rank(vllm_config: VllmConfig) -> int | None:
     # PallasAttentionBackend.get_kv_cache_shape rounds a token's 2 * heads K/V
     # heads up to a multiple of the dtype's packing.
     packing = get_dtype_packing(kv_cache_torch_dtype(vllm_config))
-    arch_config = model_config.model_arch_config
-    layer_heads = (
-        model_config.get_num_kv_heads(vllm_config.parallel_config, arch_config[i])
-        for i in range(arch_config.total_num_hidden_layers)
-    )
-    padded = [heads for heads in layer_heads if (2 * heads) % packing]
+    padded = [
+        heads
+        for heads, _ in _attention_layer_geometries(
+            model_config, vllm_config.parallel_config
+        )
+        if (2 * heads) % packing
+    ]
     return min(padded) if padded else None
+
+
+def _attention_page_sizes(
+    vllm_config: VllmConfig, layout: VllmKVCacheLayout
+) -> set[int]:
+    """Bytes per token of each attention layer geometry's CUSTOM page under
+    `layout`, at the resolved KV cache dtype."""
+    model_config = vllm_config.model_config
+    assert model_config is not None
+    cache_dtype = kv_cache_torch_dtype(vllm_config)
+    kv_layout = KV_LAYOUT_BY_VLLM_LAYOUT[layout]
+    itemsize = torch.empty((), dtype=cache_dtype).element_size()
+    sizes = set()
+    for heads, head_size in _attention_layer_geometries(
+        model_config, vllm_config.parallel_config
+    ):
+        if uses_seq_along_lane_kv_page(kv_layout, head_size):
+            shape = rpa_batched_wrapper.get_kv_cache_shape(
+                total_num_pages=1,
+                page_size=1,
+                actual_num_kv_heads=heads,
+                actual_head_dim=head_size,
+                kv_dtype=pallas_impl.TORCH_TO_JAX_DTYPE_MAP[cache_dtype],
+                kv_layout=kv_layout,
+                chip_version=get_chip_version(),
+            )
+        else:
+            shape = PallasAttentionBackend.get_kv_cache_shape(
+                1, 1, heads, head_size, cache_dtype
+            )
+        sizes.add(math.prod(shape) * itemsize)
+    return sizes
+
+
+def _padded_kv_heads_costing_capacity(vllm_config: VllmConfig) -> int | None:
+    """`_padded_kv_heads_per_rank`, or None unless SEQ_ALONG_LANE pages would
+    shrink the largest attention page, which every layer pads to without
+    sub-page packing."""
+    heads = _padded_kv_heads_per_rank(vllm_config)
+    if heads is None:
+        return None
+    if max(_attention_page_sizes(vllm_config, VllmKVCacheLayout.LBHNC)) >= max(
+        _attention_page_sizes(vllm_config, VllmKVCacheLayout.LBNHC)
+    ):
+        return None
+    return heads
 
 
 # TODO(#2953): add EAGLE and EAGLE3, also chain drafters on the target's
@@ -975,8 +1036,10 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
         ):
             return False
         # Most of the measured gain is the KV capacity that padded
-        # HEAD_ALONG_SUBLANE pages lose. BF16 pages never pad.
-        return _padded_kv_heads_per_rank(vllm_config) is not None
+        # HEAD_ALONG_SUBLANE pages lose. BF16 pages never pad. Speculative
+        # decoding turns sub-page packing off, so every layer's page pads to
+        # the largest one, and only a smaller largest page adds capacity.
+        return _padded_kv_heads_costing_capacity(vllm_config) is not None
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[VllmKVCacheLayout, ...]:
