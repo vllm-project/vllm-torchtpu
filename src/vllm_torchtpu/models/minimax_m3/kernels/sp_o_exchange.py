@@ -364,7 +364,7 @@ def _kernel(
 @functools.partial(jax.jit, static_argnames=("axis", "order", "window", "interpret"))
 def exchange_o_proj(
     q: jax.Array,
-    r: jax.Array,
+    r: jax.Array | None,
     rank: jax.Array,
     w: jax.Array,
     s: jax.Array,

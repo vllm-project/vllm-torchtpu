@@ -380,10 +380,11 @@ def _hadamard_split_rows_kernel(
         v = (y * (1.0 / n)).astype(o_ref.dtype)
         o_ref[:, i * n : (i + 1) * n] = v
         if amax:
-            m = jnp.abs(v.astype(jnp.float32))
+            # |x| and max are exact in the rows' own dtype (and cheaper there).
+            m = jnp.abs(v)
             top = m if top is None else jnp.maximum(top, m)
     if amax:
-        a_ref[...] = jnp.max(top, axis=-1, keepdims=True)
+        a_ref[...] = jnp.max(top.astype(jnp.float32), axis=-1, keepdims=True)
     if merge:
         step0 = pl.program_id(0)
         head_major = len(d_ref.shape) == 3
