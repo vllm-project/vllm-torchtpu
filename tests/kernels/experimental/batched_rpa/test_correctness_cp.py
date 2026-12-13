@@ -208,16 +208,25 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
         kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
         rtol: float = 1e-1,
         atol: float = 1e-1,
+        decode_only: bool = False,
+        decode_query_size: int = 1,
+        new_tokens_extra: dict | None = None,
+        cache_only_extra: dict | None = None,
     ):
         use_seq_on_lane = kv_layout == configs.KVLayout.SEQ_ALONG_LANE
         _new_tokens_only_kwargs = {
             "attention_scope": configs.AttentionScope.NEW_TOKENS_ONLY,
             "kv_layout": kv_layout,
+            **(new_tokens_extra or {}),
         }
         _cache_only_kwargs = {
             "attention_scope": configs.AttentionScope.CACHE_ONLY,
             "kv_layout": kv_layout,
+            **(cache_only_extra or {}),
         }
+        if decode_query_size != 1:
+            _new_tokens_only_kwargs["decode_query_size"] = decode_query_size
+            _cache_only_kwargs["decode_query_size"] = decode_query_size
 
         # Init data
         max_num_batched_tokens = 512
@@ -290,7 +299,11 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
         cu_q_lens = jnp.pad(cu_q_lens, (0, max_num_seq + 1 - cu_q_lens.shape[0]))
         kv_lens = jnp.array(kv_lens_list, dtype=jnp.int32)
         kv_lens = jnp.pad(kv_lens, (0, max_num_seq - kv_lens.shape[0]))
-        distribution = jnp.array([0, 0, len(seq_lens)], dtype=jnp.int32)
+        if decode_only:
+            assert all(q_len <= decode_query_size for q_len, _ in seq_lens)
+            distribution = jnp.array([len(seq_lens)] * 3, dtype=jnp.int32)
+        else:
+            distribution = jnp.array([0, 0, len(seq_lens)], dtype=jnp.int32)
         q_lens = np.array([q_len for q_len, _ in seq_lens], dtype=np.int32)
         q_lens = np.pad(q_lens, (0, max_num_seq - q_lens.shape[0]))
         # Pre-populate the prefix (context) in the kv_cache.
@@ -553,6 +566,54 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
             cp_group_size=cp_group_size,
             num_heads=num_heads,
             kv_layout=kv_layout,
+        )
+
+    @parameterized.product(
+        variant=["base", "skip_empty", "new_bkv256", "cache_bkv2048", "mask_no_fill"],
+        num_heads=[(8, 1), (2, 1)],
+        decode_only=[True, False],
+    )
+    def test_two_phase_attention_dcp_decode_variants(
+        self,
+        variant: str,
+        num_heads: tuple[int, int],
+        decode_only: bool,
+    ):
+        # Speculative verify windows (K + 1 = 4) at DCP4: the DECODE kernel
+        # serves every sequence and MIXED is empty when decode_only, and both
+        # run otherwise. Each variant must match the reference as the default
+        # kernel does.
+        both = {}
+        new_extra = {}
+        cache_extra = {}
+        if variant == "skip_empty":
+            both = {"skip_empty_prologue": True}
+        elif variant == "new_bkv256":
+            new_extra = {"decode_bkv_cap": 256}
+        elif variant == "cache_bkv2048":
+            cache_extra = {"decode_bkv_cap": 2048}
+        elif variant == "mask_no_fill":
+            both = {"mask_invalid_v": True, "zero_fill_kv_vmem": False}
+        seq_lens = [
+            (4, 5),
+            (4, 131),  # new tokens straddle a local page
+            (4, 258),  # straddle a 256-token KV block
+            (4, 2050),
+            (4, 9000),
+            (4, 16391),  # several 4096-token blocks on every rank
+            (3, 515),
+        ]
+        if not decode_only:
+            seq_lens += [(37, 300), (129, 641)]
+        self._test_two_phase_attention_mixed_engine(
+            seq_lens=seq_lens,
+            cp_group_size=4,
+            num_heads=num_heads,
+            kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+            decode_only=decode_only,
+            decode_query_size=4,
+            new_tokens_extra={**both, **new_extra},
+            cache_only_extra={**both, **cache_extra},
         )
 
     @parameterized.product(
