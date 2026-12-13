@@ -331,3 +331,37 @@ def test_publication_keys_need_sparsecore_shapes(blocks, count, unordered, expec
     assert (
         indexer_select.publication_keys_supported(blocks, count, unordered) is expected
     )
+
+
+@pytest.mark.parametrize("tokens", [16, 32])
+def test_one_tile_decode_publication_waits_for_the_selection(tokens):
+    """A one-tile decode candidate source holds its publication's row lengths
+    (not its keys, which a barrier relayouts) behind a barrier with its
+    selection, so the publication's SparseCore top-k is not issued at the
+    scorer's end, ahead of the attention's KV gather. The base lowering of this
+    selection has no barrier."""
+    width, count, block = 1 << 20, 2048, 8
+    layout = PackedFP8Layout(64, page_size=PAGE)
+    q = jax.ShapeDtypeStruct((tokens, 32, 128), jnp.float8_e4m3fn)
+    pool = jax.ShapeDtypeStruct((layout.pages * layout.page_stride, 128), jnp.int32)
+    lowered = jax.jit(select_fp8_indexer_jax, static_argnums=range(9, 16)).lower(
+        q,
+        (pool,),
+        jax.ShapeDtypeStruct((2, width // PAGE), jnp.int32),
+        jax.ShapeDtypeStruct((tokens, 32), jnp.float32),
+        jax.ShapeDtypeStruct((tokens,), jnp.int32),
+        jax.ShapeDtypeStruct((tokens, count), jnp.int32),
+        jax.ShapeDtypeStruct((tokens,), jnp.int32),
+        jax.ShapeDtypeStruct((1,), jnp.int32),
+        jax.ShapeDtypeStruct((3,), jnp.int32),
+        (layout.pages, layout.page_stride, layout.page_offset, PAGE),
+        TOPK,
+        block,
+        True,
+        False,
+        True,
+        width,
+    )
+    text = lowered.as_text()
+    assert "sc_topk_direct" in text  # The publication is ranked here.
+    assert "optimization_barrier" in text

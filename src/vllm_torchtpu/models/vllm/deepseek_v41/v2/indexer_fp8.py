@@ -783,6 +783,16 @@ def _select_fp8_indexer_jax(
             raise ValueError("Selection drivers need the pipelined prefill selection")
         return select_serial()
 
+    def after_selection(row_lengths, selected):
+        """Hold a one-tile decode publication's lengths until its selection
+        exists: issued at the scorer's end, the publication's SparseCore top-k
+        ran before the attention's KV gather, which the SparseCore then queued
+        behind it. (The lengths, not the keys: a barrier on the [rows, blocks]
+        keys relayouts them twice.)"""
+        if prefill_chunk_rows is not None or padded != chunk_rows:
+            return row_lengths, selected
+        return jax.lax.optimization_barrier((row_lengths, selected))
+
     def select_rows(start, rows, scores, group):
         row_lengths = jax.lax.dynamic_slice_in_dim(inputs[2], start, rows)
         if folded_select:
@@ -796,19 +806,21 @@ def _select_fp8_indexer_jax(
                 maxima_block=select_block,
                 scheduling_group_id=group,
             )
+            block_scores = (
+                published_keys[0]
+                if publication_keys
+                else publication.visible_block_scores(
+                    maxima, row_lengths, block_size=block_size
+                )
+            )
+            publish_lengths, selected = after_selection(row_lengths, selected)
             return selected, _publish_candidate_blocks(
                 scores,
-                row_lengths,
+                publish_lengths,
                 candidates.shape[1],
                 block_size,
                 unordered,
-                block_scores=(
-                    published_keys[0]
-                    if publication_keys
-                    else publication.visible_block_scores(
-                        maxima, row_lengths, block_size=block_size
-                    )
-                ),
+                block_scores=block_scores,
                 scheduling_group_id=group,
             )
         if block_select:
@@ -830,25 +842,29 @@ def _select_fp8_indexer_jax(
             scores, valid_lengths=row_lengths, scheduling_group_id=group
         )
         if publish_rows:
+            block_scores = (
+                # pyrefly: ignore[unbound-name]
+                maxima
+                if publication_keys
+                else publication.visible_block_scores(
+                    # pyrefly: ignore[unbound-name]
+                    maxima,
+                    row_lengths,
+                    block_size=block_size,
+                )
+                if fused_publish
+                else None
+            )
+            publish_lengths = row_lengths
+            if block_scores is not None:
+                publish_lengths, selected = after_selection(row_lengths, selected)
             return selected, _publish_candidate_blocks(
                 scores,
-                row_lengths,
+                publish_lengths,
                 candidates.shape[1],
                 block_size,
                 unordered,
-                block_scores=(
-                    # pyrefly: ignore[unbound-name]
-                    maxima
-                    if publication_keys
-                    else publication.visible_block_scores(
-                        # pyrefly: ignore[unbound-name]
-                        maxima,
-                        row_lengths,
-                        block_size=block_size,
-                    )
-                    if fused_publish
-                    else None
-                ),
+                block_scores=block_scores,
                 scheduling_group_id=group,
             )
         return selected
