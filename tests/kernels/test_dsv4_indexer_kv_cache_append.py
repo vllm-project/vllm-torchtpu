@@ -1257,6 +1257,46 @@ class CoalescedKvAppendTest(parameterized.TestCase):
                     np.asarray(out), np.asarray(cache), err_msg=f"{layout} {num_tokens}"
                 )
 
+    def test_scatter_rows_run_ends_at_every_granule_offset(self):
+        """Runs whose last row lands on every offset of their granule.
+
+        The walk steps over a whole run at once (one probe at the granule's end,
+        or a binary search when the run stops short of it) until a skipped token
+        forces compaction. Per layout granule (4-row quad, 128-lane tile): runs
+        from offset 0 ending at every offset, misaligned runs, each in its own
+        granule; a skip halfway, so the second half is compacted token by token;
+        and a last run that crosses into the next granule and ends the batch.
+        """
+        page_size, num_pages = 256, 96
+        rng = np.random.default_rng(31)
+        cache_has = _random_cache(rng, num_pages, page_size)
+        for layout, granule in ((_HAS, _KV_PACKING), (_SAL, 128)):
+            runs = [(0, n) for n in range(1, granule + 1)]
+            runs += [(s, n) for s in (1, granule // 2) for n in (1, 2, granule - s)]
+            per_page = page_size // granule
+            pages = rng.permutation(num_pages)
+            granules = rng.permutation((num_pages - 1) * per_page)[: len(runs)]
+            dst = []
+            for g, (start, n) in zip(granules, runs):
+                first = pages[g // per_page] * page_size + g % per_page * granule
+                dst.extend(first + start + np.arange(n))
+            dst.insert(len(dst) // 2, kv_cache_utils.SKIP_ROW)
+            dst.extend(pages[-1] * page_size + np.arange(granule + 3))
+            dst = jnp.asarray(dst, jnp.int32)
+            src = _random_rows(rng, dst.shape[0])
+            cache = _in_layout(cache_has, layout)
+            actual = jax.jit(
+                functools.partial(kv_cache_append.scatter_rows, kv_layout=layout),
+                donate_argnums=0,
+            )(jnp.copy(cache), src, dst)
+            np.testing.assert_array_equal(
+                np.asarray(actual),
+                np.asarray(
+                    kv_cache_append.scatter_rows_reference(cache, src, dst, layout)
+                ),
+                err_msg=layout,
+            )
+
     @parameterized.parameters(1, 2, 3, 4)
     def test_sal_short_run_fast_path_slot_mod_128_boundaries(self, run_len):
         """SAL short-run fast path at `run_len` 1..4 across `slot % 128` boundaries.

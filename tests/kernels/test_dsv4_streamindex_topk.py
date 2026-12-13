@@ -31,6 +31,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     streamindex_topk,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import (
+    _effective_row_lengths,
     convert_cache_to_seq_along_lane,
 )
 
@@ -1809,6 +1810,81 @@ def test_shared_meta_is_bitwise(T_list, S_list, cp_size, cp_rank, bkv_p, chunk):
         err_msg="shared_meta changed scores")
 
 
+# fmt: off
+@pytest.mark.parametrize(
+    "flags",
+    [
+        pytest.param(dict(chunk_tables=True), id="chunk_tables"),
+        pytest.param(dict(causal_blocks=True), id="causal_blocks"),
+        pytest.param(dict(chunk_tables=True, causal_blocks=True), id="both"),
+    ],
+)
+@pytest.mark.parametrize(
+    "T_list,S_list,cp_size,cp_rank,bkv_p,chunk,kv_layout",
+    [
+        # Prefill at the served block sizes: requests cut by chunks, 16-page
+        # KV blocks past a sequence's last page.
+        pytest.param((300, 600, 124), (9001, 7000, 3021), 1, 0, 16, 256, _SAL,
+                     id="prefill"),
+        # Block boundaries (4096 keys) inside requests: early chunks see fewer
+        # blocks than the sequence holds.
+        pytest.param((300, 600, 124), (8300, 4500, 3021), 1, 0, 16, 64, _SAL,
+                     id="causal_cuts"),
+        # Four sequences in every chunk, short and long.
+        pytest.param((16,) * 16, tuple(260 + 613 * i for i in range(16)), 1, 0, 16,
+                     64, _SAL, id="many_seqs_per_chunk"),
+        # q_len-1 rows: the DECODE remainder pass is chunked too.
+        pytest.param((1, 1, 4, 250), (5000, 777, 9001, 3021), 1, 0, 16, 64, _SAL,
+                     id="decode_rows"),
+        pytest.param((4, 4, 120), (8 * 1200 + 3, 9, 8 * 1100), 8, 3, 2, 32, _SAL,
+                     id="dcp8_rank3"),
+        pytest.param((300, 600, 124), (8300, 4500, 3021), 1, 0, 16, 64,
+                     _HAS, id="causal_cuts_head_along_sublane"),
+    ],
+)
+# fmt: on
+def test_chunk_tables_and_causal_blocks_are_bitwise(
+    T_list, S_list, cp_size, cp_rank, bkv_p, chunk, flags, kv_layout
+):
+    """TPU_STREAMIDX_CHUNK_TABLES (per-chunk page table and schedule rows
+    copied into SMEM in the kernel) and TPU_STREAMIDX_CAUSAL_BLOCKS (segments
+    score only the KV blocks their last row sees) are exact.
+
+    Indices and scores bitwise against the same call with the flags off. The
+    lowered programs must differ, or the comparison is vacuous.
+    """
+    B = len(T_list)
+    page_size, H_I, D = 256, 32, 128
+    # Chunk tables copy 128-word pieces: the page table must be a multiple.
+    pages_per_seq = 128
+    inputs = _chunk_inputs(
+        T_list, _fragmented_pages(B, pages_per_seq), page_size, H_I, D
+    )
+    kwargs = _chunk_call_kwargs(
+        inputs, T_list, S_list, 2048, 1, (1, 128, 256), (8, 2, bkv_p), kv_layout,
+        chunk, return_scores=True,
+    )
+    kwargs["q"] = kwargs["q"].astype(jnp.float8_e4m3fn)
+    kwargs["distribution"] = jnp.array(kwargs["distribution"], jnp.int32)
+    kwargs.update(skip_empty_decode=True, skip_empty_decode_chunked=True,
+                  decode_pack=True, shared_meta=True)
+    if cp_size > 1:
+        kwargs.update(cp_size=cp_size, cp_rank=cp_rank, interleave_size=4)
+    off_hlo = streamindex_topk.lower(**kwargs).as_text()
+    on_hlo = streamindex_topk.lower(**kwargs, **flags).as_text()
+    assert on_hlo != off_hlo, f"{flags} built the same program"
+
+    off_idx, off_scores = streamindex_topk(**kwargs)
+    on_idx, on_scores = streamindex_topk(**kwargs, **flags)
+    n_tok = sum(T_list)
+    assert (np.array(off_idx)[:n_tok] >= 0).any(), "vacuous: no index selected"
+    np.testing.assert_array_equal(
+        np.array(on_idx), np.array(off_idx), err_msg=f"{flags} changed indices")
+    np.testing.assert_array_equal(
+        np.array(on_scores).view(np.int32), np.array(off_scores).view(np.int32),
+        err_msg=f"{flags} changed scores")
+
+
 # =====================================================================
 # overlap_fn (TPU_INDEXER_QB_OVERLAP without DCP): the MLA q_b projection
 # under the last chunk's SparseCore top-k, exact.
@@ -1920,6 +1996,69 @@ def test_overlap_fn_is_scheduled_under_the_last_sparsecore_call():
     ]
     assert qb_ops, f"no {q_shape} fusion in the SparseCore computation"
     assert starts[-1] < qb_ops[0] and qb_ops[-1] < dones[-1], (sc, qb_ops)
+
+
+def _row_lengths_by_definition(
+    seq_lens, cu_q_lens, num_seqs, num_tokens, num_positions, cr, cp_rank, cp_size, ic
+):
+    """Per token: its sequence's visible compressed positions this rank owns."""
+    out = np.zeros(num_tokens, np.int64)
+    for s in range(num_seqs):
+        for t in range(cu_q_lens[s], cu_q_lens[s + 1]):
+            pos = seq_lens[s] - (cu_q_lens[s + 1] - cu_q_lens[s]) + t - cu_q_lens[s]
+            visible = min(seq_lens[s] // cr, pos // cr + 1)
+            if cp_size > 1:
+                full, rem = divmod(visible, cp_size * ic)
+                visible = full * ic + min(max(rem - cp_rank * ic, 0), ic)
+            out[t] = min(visible, num_positions)
+    return out
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_effective_row_lengths_match_their_definition(seed):
+    """Row lengths of real, padding and empty-sequence tokens, with the unused
+    sequence slots holding junk, for plain and context-parallel ranks."""
+    rng = np.random.default_rng(seed)
+    max_num_seqs, num_tokens = 16, 512
+    num_seqs = int(rng.integers(1, max_num_seqs + 1))
+    q_lens = rng.integers(0, 2 * num_tokens // num_seqs, num_seqs)
+    q_lens[rng.integers(num_seqs)] = 0
+    q_lens = np.minimum(np.cumsum(q_lens), num_tokens - 3)
+    cu_q_lens = np.zeros(max_num_seqs + 1, np.int32)
+    cu_q_lens[1 : num_seqs + 1] = q_lens
+    cu_q_lens[num_seqs + 1 :] = rng.integers(0, 4 * num_tokens, max_num_seqs - num_seqs)
+    seq_lens = rng.integers(0, 300_000, max_num_seqs).astype(np.int32)
+    seq_lens[:num_seqs] += np.diff(cu_q_lens[: num_seqs + 1])
+    for cr, num_positions, cp_size, cp_rank, ic in (
+        (1, 1 << 20, 1, 0, 1),
+        (4, 2048, 1, 0, 1),
+        (4, 1 << 20, 8, int(rng.integers(8)), 4),
+    ):
+        got = _effective_row_lengths(
+            jnp.asarray(seq_lens),
+            jnp.asarray(cu_q_lens),
+            jnp.asarray([0, 0, num_seqs], jnp.int32),
+            num_tokens,
+            num_positions,
+            cr,
+            cp_rank=cp_rank,
+            cp_size=cp_size,
+            interleave_c=ic,
+        )
+        want = _row_lengths_by_definition(
+            seq_lens,
+            cu_q_lens,
+            num_seqs,
+            num_tokens,
+            num_positions,
+            cr,
+            cp_rank,
+            cp_size,
+            ic,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(got), want, err_msg=f"{cr=} {cp_size=}"
+        )
 
 
 def main(argv):

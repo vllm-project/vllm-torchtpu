@@ -1225,6 +1225,160 @@ def kernel(
     ### ------- Kernel end ------- ###
 
 
+# Words per HBM -> SMEM copy of a table piece (`chunk_tables_kernel`): a DMA's
+# contiguous run must be a multiple of 512 bytes, so the tables it copies from
+# must be too (`_chunk_tables_fit`).
+_TABLE_PIECE_WORDS = 128
+
+
+def _chunk_tables_fit(*tables) -> bool:
+    return all(t.shape[0] % _TABLE_PIECE_WORDS == 0 for t in tables)
+
+
+def _copy_table_rows(src_hbm, dst_smem, lo, hi, sem):
+    """Starts copies of words [lo, hi) of `src_hbm` into `dst_smem`, in whole
+    pieces; returns how many it started (`_wait_table_rows` takes that)."""
+    piece = _TABLE_PIECE_WORDS
+    assert src_hbm.shape[0] % piece == 0, src_hbm.shape
+    first = lo // piece
+    last = jnp.maximum(first, (hi + piece - 1) // piece)
+
+    def start(i, carry):
+        rows = pl.ds(pl.multiple_of(i * piece, piece), piece)
+        pltpu.make_async_copy(src_hbm.at[rows], dst_smem.at[rows], sem).start()
+        return carry
+
+    lax.fori_loop(first, last, start, 0)
+    return last - first
+
+
+def _wait_table_rows(src_hbm, dst_smem, count, sem):
+    rows = pl.ds(0, _TABLE_PIECE_WORDS)
+
+    def wait(_, carry):
+        pltpu.make_async_copy(src_hbm.at[rows], dst_smem.at[rows], sem).wait()
+        return carry
+
+    lax.fori_loop(0, count, wait, 0)
+
+
+def chunk_tables_kernel(
+    # Prefetch
+    seq_lens_ref,  # [max_num_seqs]
+    cu_q_lens_ref,  # [max_num_seqs + 1]
+    start_end_seq_idx_ref,  # [3] (start_seq, end_seq, chunk_token_start)
+    num_steps_ref,  # [num_chunks]
+    cp_rank_ref,  # [1]
+    # Input
+    q_hbm_ref,
+    indexer_weights_hbm_ref,
+    cache_kv_hbm_ref,
+    page_indices_hbm_ref,  # [max_num_seqs * pages_per_seq], HBM
+    batch_tile_idx_hbm_ref,  # [max_steps], HBM
+    bq_idx_hbm_ref,  # [max_steps], HBM
+    bkv_idx_hbm_ref,  # [max_steps], HBM
+    *score_refs,
+    chunk_tokens: int,
+    **kernel_kw,
+):
+    """`kernel` for one chunk of a single-sequence-tile pass, with only that
+    chunk's rows of the page table and schedule in SMEM.
+
+    As scalar prefetch the whole page table (max_num_seqs * pages_per_seq
+    words) and every chunk's schedule are copied into SMEM before each call,
+    though a chunk reads only its own schedule rows and the pages of the
+    sequences it holds. Here those rows are copied in a few pieces at the
+    start of the call; the scoring itself is `kernel`, unchanged.
+    """
+    assert kernel_kw["seq_batch_size"] == 1
+    chunk_idx = kernel_kw["chunk_idx"]
+    compression_ratio = kernel_kw["compression_ratio"]
+    cp_size = kernel_kw.get("cp_size", 1)
+    interleave_c = kernel_kw.get("interleave_c", 1)
+    if kernel_kw.get("kv_layout") == KVLayout.SEQ_ALONG_LANE:
+        page_size = cache_kv_hbm_ref.shape[-1]
+    else:
+        page_size = cache_kv_hbm_ref.shape[1] * cache_kv_hbm_ref.shape[2]
+    bkv_p = kernel_kw["bkv_p"]
+    bkv_sz = bkv_p * page_size
+    max_num_seqs = seq_lens_ref.shape[0]
+    num_page_indices = page_indices_hbm_ref.shape[0]
+    pages_per_seq = num_page_indices // max_num_seqs
+    max_steps = batch_tile_idx_hbm_ref.shape[0]
+
+    def body(page_indices_ref, batch_tile_idx_ref, bq_idx_ref, bkv_idx_ref, sems):
+        # The pipeline evaluates block indices at most one step past the
+        # chunk's last, so one more row is copied.
+        step_offset = sum(num_steps_ref[m] for m in range(chunk_idx))
+        num_steps = num_steps_ref[chunk_idx]
+        sched_hi = jnp.minimum(step_offset + num_steps + 1, max_steps)
+        sched = (
+            (batch_tile_idx_hbm_ref, batch_tile_idx_ref),
+            (bq_idx_hbm_ref, bq_idx_ref),
+            (bkv_idx_hbm_ref, bkv_idx_ref),
+        )
+        sched_counts = [
+            _copy_table_rows(src, dst, step_offset, sched_hi, sems.at[0])
+            for src, dst in sched
+        ]
+
+        # The sequences of [start, end) with a token in this chunk: the only
+        # ones the chunk's schedule names. Each reads its first num_bkv KV
+        # blocks' pages, num_bkv as `compute_batched_seq_metadata` counts it.
+        chunk_lo = start_end_seq_idx_ref[2]
+        chunk_hi = chunk_lo + chunk_tokens
+
+        def copy_seq_pages(s, count):
+            in_chunk = (cu_q_lens_ref[s] < chunk_hi) & (cu_q_lens_ref[s + 1] > chunk_lo)
+            kv_len = seq_lens_ref[s] // compression_ratio
+            if cp_size > 1:
+                kv_len = metadata.cp_local_length(
+                    kv_len, cp_rank_ref[0], cp_size, interleave_c
+                )
+            num_bkv = jnp.maximum(1, (kv_len + bkv_sz - 1) // bkv_sz)
+            lo = s * pages_per_seq
+            hi = jnp.minimum(lo + num_bkv * bkv_p, num_page_indices)
+            hi = jnp.where(in_chunk, hi, lo)
+            return count + _copy_table_rows(
+                page_indices_hbm_ref, page_indices_ref, lo, hi, sems.at[1]
+            )
+
+        page_count = lax.fori_loop(
+            start_end_seq_idx_ref[0],
+            jnp.minimum(start_end_seq_idx_ref[1], max_num_seqs),
+            copy_seq_pages,
+            0,
+        )
+        for (src, dst), count in zip(sched, sched_counts):
+            _wait_table_rows(src, dst, count, sems.at[0])
+        _wait_table_rows(page_indices_hbm_ref, page_indices_ref, page_count, sems.at[1])
+
+        kernel(
+            seq_lens_ref,
+            page_indices_ref,
+            cu_q_lens_ref,
+            start_end_seq_idx_ref,
+            metadata.MetadataRef.create(
+                num_steps_ref, batch_tile_idx_ref, bq_idx_ref, bkv_idx_ref
+            ),
+            cp_rank_ref,
+            q_hbm_ref,
+            indexer_weights_hbm_ref,
+            cache_kv_hbm_ref,
+            *score_refs,
+            **kernel_kw,
+        )
+
+    pl.run_scoped(
+        body,
+        pltpu.SMEM((num_page_indices,), jnp.int32),
+        pltpu.SMEM((max_steps,), jnp.int32),
+        pltpu.SMEM((max_steps,), jnp.int32),
+        pltpu.SMEM((max_steps,), jnp.int32),
+        pltpu.SemaphoreType.DMA((2,)),
+    )
+
+
 def prepare_q_inputs(
     q: jax.Array,  # [max_num_tokens, actual_num_q_heads, actual_head_dim],
 ):
@@ -1454,22 +1608,29 @@ def _effective_row_lengths(
 
     Under context parallelism the score matrix is rank-local, so the row length
     is the number of globally-visible positions that *this* rank owns.
+
+    Each token's sequence is picked by a `[max_num_seqs, num_tokens]` membership
+    mask (tokens on lanes) rather than gathering per-sequence values by a
+    per-token sequence id: XLA lowers those `[num_tokens]` gathers to select
+    chains over `[num_tokens, 1]` arrays, ~30 us at 4096 tokens on TPU7x. Both
+    pick the same sequence because `cu_q_lens` counts up from 0.
     """
     max_num_seqs = seq_lens.shape[0]
     num_seqs = distribution[2]
-    token_ids = jnp.arange(num_tokens, dtype=jnp.int32)
-    seq_mask = token_ids[:, None] >= cu_q_lens[None, 1 : max_num_seqs + 1]
-    seq_mask = jnp.where(jnp.arange(max_num_seqs)[None, :] < num_seqs, seq_mask, False)
-    seq_ids = jnp.sum(seq_mask, axis=1)
-
-    q_start = cu_q_lens[seq_ids]
-    q_len = cu_q_lens[seq_ids + 1] - q_start
-    seq_len = seq_lens[seq_ids]
-    token_pos = seq_len - q_len + (token_ids - q_start)
-    kv_len = seq_len // compression_ratio
+    token_ids = jnp.arange(num_tokens, dtype=jnp.int32)[None, :]
+    seq_ids = jnp.arange(max_num_seqs, dtype=jnp.int32)[:, None]
+    member = (
+        (token_ids >= cu_q_lens[:-1, None])
+        & (token_ids < cu_q_lens[1:, None])
+        & (seq_ids < num_seqs)
+    )
+    # token_pos = seq_len - q_len + (token - q_start) = token + seq_len - q_end.
+    token_pos = token_ids + (seq_lens - cu_q_lens[1:])[:, None]
+    kv_len = (seq_lens // compression_ratio)[:, None]
     visible = jnp.minimum(kv_len, token_pos // compression_ratio + 1)
+    visible = jnp.sum(jnp.where(member, visible, 0), axis=0)
     visible = cp_local_length(visible, cp_rank, cp_size, interleave_c)
-    valid = token_ids < cu_q_lens[num_seqs]
+    valid = token_ids[0] < cu_q_lens[num_seqs]
     return jnp.where(valid, jnp.minimum(visible, num_positions), 0)
 
 
@@ -1496,6 +1657,8 @@ def _effective_row_lengths(
         "decode_page_major",
         "decode_ring",
         "shared_meta",
+        "chunk_tables",
+        "causal_blocks",
         "dcp_axis_name",
         "overlap_fn",
     ),
@@ -1534,6 +1697,8 @@ def streamindex_topk(
     decode_page_major: bool | None = None,
     decode_ring: int = 0,
     shared_meta: bool = False,
+    chunk_tables: bool = False,
+    causal_blocks: bool = False,
     dcp_axis_name: str | None = None,
     overlap_fn=None,
     overlap_args: tuple = (),
@@ -1641,6 +1806,16 @@ def streamindex_topk(
         built inside the branch that runs them, so a step with no q_len-1
         sequence (every step under MTP) builds none. Same operands bit for
         bit, so the same result.
+      chunk_tables: with `chunk_tokens`, each chunk's single-sequence-tile
+        scoring call copies only its own rows of the page table and schedule
+        into SMEM (`chunk_tables_kernel`) instead of taking both whole as
+        scalar prefetch, when the page table's length is a multiple of 128
+        words (the schedule's always is). Same scores bit for bit.
+      causal_blocks: with `chunk_tokens`, each (chunk, sequence) segment of a
+        single-sequence-tile pass scores only the KV blocks its last row can
+        see, instead of every block of the sequence: a chunk before the
+        sequence's last skips the blocks past its causal limit. The top-k
+        reads each row only up to that limit, so the same indices and scores.
       dcp_axis_name: with `cp_size > 1`, inside a `shard_map` over this axis:
         each chunk's top-k is the exact top-k over every rank's shard
         (`sparsecore_topk_dcp`, which sums the radix histograms over the
@@ -1889,23 +2064,55 @@ def streamindex_topk(
 
         if start_end is None:
             start_end = _start_end(start_seq_idx, end_seq_idx, chunk_token_start)
-        scalar_prefetches = (
-            seq_lens,
-            page_indices,
-            cu_q_lens,
-            start_end,
-            pass_meta,
-            jnp.asarray([cp_rank], jnp.int32),
-        )
-
-        num_scalar_prefetch = len(scalar_prefetches)
-        num_flat_prefetches = len(jax.tree_util.tree_leaves(scalar_prefetches))
-        # The aliased `scores_init` is the 4th operand after the flat prefetches.
-        input_output_aliases = {num_flat_prefetches + 3: 0} if aliased else {}
-
         layout_tag = "" if kv_layout == KVLayout.HEAD_ALONG_SUBLANE else "-sal"
         pack, pack_page_major = _pack_flags(case, seq_batch_size, bq_sz)
         ring = decode_ring if pack and pack_page_major else 0
+
+        cp_rank_arr = jnp.asarray([cp_rank], jnp.int32)
+        use_chunk_tables = (
+            chunk_tables
+            and chunked
+            and seq_batch_size == 1
+            and not ring
+            and _chunk_tables_fit(page_indices, pass_meta.batch_tile_idx)
+        )
+        if use_chunk_tables:
+            scalar_prefetches = (
+                seq_lens,
+                cu_q_lens,
+                start_end,
+                pass_meta.num_steps,
+                cp_rank_arr,
+            )
+            tables = (
+                page_indices,
+                pass_meta.batch_tile_idx,
+                pass_meta.bq_idx,
+                pass_meta.bkv_idx,
+            )
+            in_specs[3:3] = [hbm_spec] * len(tables)
+            kernel_fn = functools.partial(
+                chunk_tables_kernel, chunk_tokens=chunk_tokens
+            )
+        else:
+            scalar_prefetches = (
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                start_end,
+                pass_meta,
+                cp_rank_arr,
+            )
+            tables = ()
+            kernel_fn = kernel
+
+        num_scalar_prefetch = len(scalar_prefetches)
+        num_flat_prefetches = len(jax.tree_util.tree_leaves(scalar_prefetches))
+        # The aliased `scores_init` follows q, the weights, the cache and the
+        # tables passed in HBM.
+        input_output_aliases = (
+            {num_flat_prefetches + 3 + len(tables): 0} if aliased else {}
+        )
         if pack:
             buffer_count = max(buffer_count, _DECODE_PACK_OPTS["buffer_count"])
         if pack:
@@ -1922,7 +2129,7 @@ def streamindex_topk(
         pallas_kernel = jax.named_scope(scope_name)(
             pl.pallas_call(
                 functools.partial(
-                    kernel,
+                    kernel_fn,
                     compression_ratio=compression_ratio,
                     static_q_len=static_q_len,
                     bq_sz=bq_sz,
@@ -1963,6 +2170,7 @@ def streamindex_topk(
             q,
             prepared_indexer_weights,
             cache_kv,
+            *tables,
             *((scores_init,) if aliased else ()),
         )
         if scheduling_group_id is not None:
@@ -2039,6 +2247,7 @@ def streamindex_topk(
             cp_size=cp_size,
             interleave_c=interleave_c,
             branchless=shared_meta and spec["case"] == MlaCase.MIXED,
+            causal_blocks=causal_blocks,
         )
 
     def _scores_for_chunk(
