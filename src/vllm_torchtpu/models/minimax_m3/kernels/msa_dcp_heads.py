@@ -2073,9 +2073,15 @@ def _head_parallel_attend(
         else:
             merge_words, run = words
             j = jnp.reshape(rank, (-1,))[0] % replicas
-            slot_base = jnp.where(mine, tok_base, -1)
+            # The row split's rows' `mine` / `tok_base`, computed at their
+            # tokens: `replica_rows` of the [T] slot bases costs the merge a
+            # relayout of them in every layer (s32[512, 1, 8] -> [1, 4096],
+            # 3.8 us at t8192).
+            tok = msa_dcp.replica_tokens(num_tokens, j, replicas, run)
+            row_seq, row_valid = msa.token_seq_ids(tok, max_num_seqs, cu)
+            row_mine = row_valid & (_per_token(row_seq, in_round) > 0)
             keys = merge_words(
-                slot_base=msa_dcp.replica_rows(slot_base, j, replicas, run),
+                slot_base=jnp.where(row_mine, _per_token(row_seq, base), -1),
                 slots=slots,
             )
         local = jnp.where(mine, msa_dcp.buffer_slot(tok_base, own_block, **slots), -1)

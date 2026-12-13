@@ -2447,6 +2447,15 @@ def replica_rows(x: jax.Array, j, replicas: int, run: int) -> jax.Array:
     return x.reshape(-1, *x.shape[2:])
 
 
+def replica_tokens(num_tokens: int, j, replicas: int, run: int) -> jax.Array:
+    """The token of each of `replica_rows`' rows ``[num_tokens / replicas]``,
+    lane-dense: per-token values computed at these tokens are those rows
+    without `replica_rows`' ``[T / (replicas * run), replicas, run]`` view,
+    whose `run`-wide minor dim pads every run to a vreg row."""
+    i = jnp.arange(num_tokens // replicas, dtype=jnp.int32)
+    return i // run * (replicas * run) + j * run + i % run
+
+
 def buffer_slot(base, block, *, dcp: int, replicas: int, part: int):
     """Slot in a head-parallel round's page buffer of block ``block`` (a
     global block id, >= 0) of a request whose blocks start at logical block

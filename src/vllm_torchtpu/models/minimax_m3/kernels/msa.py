@@ -44,15 +44,22 @@ def token_positions(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Per-token ``(sequence id, absolute position, is-real-token)``."""
     tok = jnp.arange(num_tokens, dtype=jnp.int32)
-    seq_id = jnp.searchsorted(
-        cu_q_lens[1:], tok, side="right", method="compare_all"
-    ).astype(jnp.int32)
-    seq_id = jnp.minimum(seq_id, seq_lens.shape[0] - 1)
+    seq_id, valid = token_seq_ids(tok, seq_lens.shape[0], cu_q_lens)
     start = msa_indexer.lookup(cu_q_lens, seq_id)
     q_len = msa_indexer.lookup(cu_q_lens, seq_id + 1) - start
     pos = msa_indexer.lookup(seq_lens, seq_id) - q_len + (tok - start)
-    valid = tok < cu_q_lens[-1]
     return seq_id, jnp.where(valid, pos, 0), valid
+
+
+def token_seq_ids(
+    tok: jax.Array, max_num_seqs: int, cu_q_lens: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """`token_positions`' ``(sequence id, is-real-token)`` of the tokens
+    ``tok`` (any int32 array of token indices)."""
+    seq_id = jnp.searchsorted(
+        cu_q_lens[1:], tok, side="right", method="compare_all"
+    ).astype(jnp.int32)
+    return jnp.minimum(seq_id, max_num_seqs - 1), tok < cu_q_lens[-1]
 
 
 def _token_pages(
