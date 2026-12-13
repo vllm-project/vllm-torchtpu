@@ -23,6 +23,7 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
     can_use_dense_expert,
     dense_expert_moe,
 )
+from vllm_torchtpu.kernels.megablox import fused_expert_moe as fused_expert
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     SmallGroupTiling,
     calculate_tiling,
@@ -114,6 +115,10 @@ _GMM_BUCKET_ROWS = envs.TPU_MOE_GMM_BUCKET_ROWS
 # (TPU_MOE_GMM_VMEM_IO), up to this many bytes each.
 _GMM_VMEM_IO = envs.TPU_MOE_GMM_VMEM_IO
 _GMM_VMEM_IO_MAX_BYTES = 48 * 1024 * 1024
+# Fixed at import: both non-EP routed matmuls in one kernel step per touched
+# expert (TPU_MOE_FUSED_EXPERT_KERNEL), at up to this many tokens.
+_FUSED_EXPERT = envs.TPU_MOE_FUSED_EXPERT_KERNEL
+_FUSED_EXPERT_MAX_TOKENS = 512
 
 
 def resolve_onehot_permute_threshold() -> int:
@@ -280,6 +285,31 @@ def gmm_tile_info(num_rows: int, num_groups: int):
     if _GMM_BUCKET_ROWS and num_rows <= _GMM_BUCKET_ROWS * num_groups:
         return SmallGroupTiling(_GMM_BUCKET_ROWS)
     return calculate_tiling
+
+
+def fused_expert_applies(
+    x,
+    w1,
+    w1_scale,
+    w1_bias,
+    w2,
+    w2_scale,
+    w2_bias,
+    *,
+    activation,
+    num_tokens,
+    rhs_quant_dtype,
+) -> bool:
+    """Whether fused_expert_moe replaces the two GMMs for these sorted rows."""
+    return (
+        _FUSED_EXPERT
+        and num_tokens <= _FUSED_EXPERT_MAX_TOKENS
+        and w1_bias is None
+        and w2_bias is None
+        and rhs_quant_dtype is None
+        and fused_expert.supports(x, w1, w1_scale, w2, w2_scale, activation)
+        and fused_expert.fits(x.shape[0], x.shape[1], w2.shape[1])
+    )
 
 
 def _counting_sort_positions(
@@ -573,39 +603,63 @@ def moe_gmm(
         and not use_sparse_core
         and gmm_vmem_io(x.shape[0], x.shape[1], x.dtype.itemsize)
     )
-
-    gmm1_res = gmm_wrapper(
-        x,
-        w1,
-        w1_scale,
-        w1_bias,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        fuse_act=activation,
-        rhs_quant_dtype=rhs_quant_dtype,
-        tile_info=tile_info,
-        lhs_in_vmem=vmem_io,
+    fused = (
+        not use_ep
+        and not use_sparse_core
+        and fused_expert_applies(
+            x,
+            w1,
+            w1_scale,
+            w1_bias,
+            w2,
+            w2_scale,
+            w2_bias,
+            activation=activation,
+            num_tokens=num_tokens,
+            rhs_quant_dtype=rhs_quant_dtype,
+        )
     )
-    packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
-    gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
 
-    topk_weights = topk_weights_flat.reshape((num_tokens, topk))
-    valid_mask = valid_mask_flat.reshape((num_tokens, topk))
+    if fused:
+        topk_weights = topk_weights_flat.reshape((num_tokens, topk))
+        valid_mask = valid_mask_flat.reshape((num_tokens, topk))
+        logger.info_once("Routed experts run as one fused kernel step per expert.")
+        gmm2_res = fused_expert.fused_expert_moe(
+            x, w1, w1_scale, w2, w2_scale, group_sizes
+        )
+    else:
+        gmm1_res = gmm_wrapper(
+            x,
+            w1,
+            w1_scale,
+            w1_bias,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            fuse_act=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+            tile_info=tile_info,
+            lhs_in_vmem=vmem_io,
+        )
+        packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
+        gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
 
-    gmm2_res = gmm_wrapper(
-        gmm1_res,
-        w2,
-        w2_scale,
-        w2_bias,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        preferred_element_type=x.dtype,
-        rhs_quant_dtype=rhs_quant_dtype,
-        tile_info=tile_info,
-        out_in_vmem=vmem_io,
-    )
+        topk_weights = topk_weights_flat.reshape((num_tokens, topk))
+        valid_mask = valid_mask_flat.reshape((num_tokens, topk))
+
+        gmm2_res = gmm_wrapper(
+            gmm1_res,
+            w2,
+            w2_scale,
+            w2_bias,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            preferred_element_type=x.dtype,
+            rhs_quant_dtype=rhs_quant_dtype,
+            tile_info=tile_info,
+            out_in_vmem=vmem_io,
+        )
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
     use_local_ragged_combine = (
@@ -802,38 +856,54 @@ def tp_moe_matmul_combine(
     )
     x = hidden_states[token_sorted]
     x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
-    tile_info = gmm_tile_info(x.shape[0], num_experts)
-    group_offset = jnp.array([0], dtype=jnp.int32)
-    vmem_io = gmm_vmem_io(x.shape[0], padded_hidden_size, x.dtype.itemsize)
-    h = gmm_wrapper(
+    if fused_expert_applies(
         x,
         w1,
         w1_scale,
         w1_bias,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        fuse_act=activation,
-        rhs_quant_dtype=rhs_quant_dtype,
-        tile_info=tile_info,
-        lhs_in_vmem=vmem_io,
-    )
-    h = h[:, : w2.shape[1] * get_packing_factor(w2.dtype, rhs_quant_dtype)]
-    # Skipped rows sort last and no grid step writes them; zero_initialize
-    # fills them so the combine reads zeros there, not stale memory.
-    y = gmm_wrapper(
-        h,
         w2,
         w2_scale,
         w2_bias,
-        group_sizes,
-        group_offset,
-        zero_initialize=skip_padded_tokens,
-        preferred_element_type=hidden_states.dtype,
+        activation=activation,
+        num_tokens=num_tokens,
         rhs_quant_dtype=rhs_quant_dtype,
-        tile_info=tile_info,
-        out_in_vmem=vmem_io,
-    )
+    ):
+        logger.info_once("Routed experts run as one fused kernel step per expert.")
+        # Rows past the experts' rows (skipped padded tokens) come back zero.
+        y = fused_expert.fused_expert_moe(x, w1, w1_scale, w2, w2_scale, group_sizes)
+    else:
+        tile_info = gmm_tile_info(x.shape[0], num_experts)
+        group_offset = jnp.array([0], dtype=jnp.int32)
+        vmem_io = gmm_vmem_io(x.shape[0], padded_hidden_size, x.dtype.itemsize)
+        h = gmm_wrapper(
+            x,
+            w1,
+            w1_scale,
+            w1_bias,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            fuse_act=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+            tile_info=tile_info,
+            lhs_in_vmem=vmem_io,
+        )
+        h = h[:, : w2.shape[1] * get_packing_factor(w2.dtype, rhs_quant_dtype)]
+        # Skipped rows sort last and no grid step writes them; zero_initialize
+        # fills them so the combine reads zeros there, not stale memory.
+        y = gmm_wrapper(
+            h,
+            w2,
+            w2_scale,
+            w2_bias,
+            group_sizes,
+            group_offset,
+            zero_initialize=skip_padded_tokens,
+            preferred_element_type=hidden_states.dtype,
+            rhs_quant_dtype=rhs_quant_dtype,
+            tile_info=tile_info,
+            out_in_vmem=vmem_io,
+        )
     if weights_sorted.dtype == y.dtype:
         combine_dtype, precision = y.dtype, None
     else:
