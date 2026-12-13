@@ -277,9 +277,10 @@ def _stream(
 
     def chunk_copies(t, w1_side: bool):
         """The weight and scale copies of chunk t from rhs1 or rhs2."""
-        slot = t % slots
-        c = t % ce
-        e = ent_ref[0, t // ce]
+        return slot_copies(t % slots, t % ce, w1_side, ent_ref[0, t // ce])
+
+    def slot_copies(slot, c, w1_side: bool, e):
+        """The copies of group e's chunk c (of its ce) into ring slot `slot`."""
         if w1_side:
             w_hbm, s_hbm, r = w1_hbm, s1_hbm, jnp.where(c < c1, c, 0)
         else:
@@ -492,9 +493,25 @@ def _stream(
             lax.switch(bidx, branches, t)
         return carry
 
-    def run_stream(num_ent, prologue=None):
+    def run_stream(num_ent, prologue=None, lead=None):
+        """``lead``: (live, group, copies) of a chunk 0 already in flight
+        (fold), used when that group is this stream's first entry."""
         num_chunks = num_ent * ce
-        for i in range(slots - 1):
+        if lead is not None:
+            live, group, copies = lead
+            hit = jnp.logical_and(live, ent_ref[0, 0] == group)
+
+            # A miss needs a group offset whose groups fill window 0's first rows.
+            @pl.when(jnp.logical_and(live, jnp.logical_not(hit)))
+            def _():
+                for cp in copies():
+                    cp.wait()
+
+            @pl.when(jnp.logical_not(hit))
+            def _():
+                start_chunk(0)
+
+        for i in range(0 if lead is None else 1, slots - 1):
 
             @pl.when(i < num_chunks)
             def _():
@@ -522,6 +539,32 @@ def _stream(
 
     windowed = fold.rcap < fold.rev_ref.shape[0] * fold.ost_ref.shape[1]
 
+    # The first hit group's first gate_up chunk goes out before the scalar
+    # entry scan: it is window 0's chunk 0, whose DMA the stream would
+    # otherwise start only after the scan and wait for in full.
+    def first_hit(g, best):
+        return jnp.where(
+            jnp.logical_and(best == num_groups, gs_ref[group_offset + g] > 0), g, best
+        )
+
+    # Straight-line scalar code for the decode-sized expert counts.
+    lead_group = lax.fori_loop(
+        0, num_groups, first_hit, jnp.int32(num_groups), unroll=num_groups <= 32
+    )
+    lead_on = lead_group < num_groups
+
+    def lead_copies():
+        return slot_copies(0, 0, True, jnp.minimum(lead_group, num_groups - 1))
+
+    @pl.when(lead_on)
+    def _():
+        for cp in lead_copies():
+            cp.start()
+
+    def drain_lead():
+        for cp in lead_copies():
+            cp.wait()
+
     def fold_window(w):
         """Routed rows [w * rcap, (w + 1) * rcap): gather, stream, combine
         (added to the earlier windows' output from window 1 on). ``w`` is 0
@@ -530,8 +573,9 @@ def _stream(
         w_lo = pl.multiple_of(w * fold.rcap, _SLOT_BLOCK) if windowed else 0
         later = w > 0 if windowed else False
         num_ent = scan_entries(w_lo, w_lo + fold.rcap) if windowed else scan_entries()
-        ahead = jnp.logical_not(later) if windowed else True
-        ahead = ahead if "hid" in fold.overlap else False
+        first = jnp.logical_not(later) if windowed else True
+        ahead = first if "hid" in fold.overlap else False
+        lead_live = jnp.logical_and(first, lead_on)
 
         @pl.when(num_ent > 0)
         def _():
@@ -548,10 +592,11 @@ def _stream(
                 _fold_prep(fold, gathered=True, w_lo=w_lo)
                 _fold_gather(fold, x_ref.at[h_slot], xsem.at[0], chunk, w_lo, ahead)
 
-            run_stream(num_ent, prologue)
+            run_stream(num_ent, prologue, (lead_live, lead_group, lead_copies))
 
         @pl.when(num_ent == 0)
         def _():
+            _when(lead_live, drain_lead)
             _fold_prep(fold, gathered=False, w_lo=w_lo)
 
         cols = math.gcd(chunk, _ACT_COLS)
@@ -1026,6 +1071,7 @@ def gmm_decode_stream_fold(
     buckets, bf16_from = plan(size_m, num_tokens)
     mcap = buckets[-1]
     assert num_tokens % _SUB == 0 and rcap % _SLOT_BLOCK == 0
+    assert slots >= 2  # the early first chunk is taken up in the ring prologue
     assert rcap <= _gmm.align_to(size_m, _SLOT_BLOCK)
     # The combine matrix is built [Tp, rcap] from rev / weights on Tp lanes
     # (whole lane tiles for its transpose); tokens past T match no row.

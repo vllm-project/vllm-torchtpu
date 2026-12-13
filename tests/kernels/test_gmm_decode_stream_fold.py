@@ -33,15 +33,15 @@ def _weights():
     return w1, w2, s1, s2
 
 
-def _routing(num_tokens, topk, seed, local_share, hot=None):
-    """EP routing of one rank: local expert ids in [0, G) or -1, the
+def _routing(num_tokens, topk, seed, local_share, hot=None, lo=0):
+    """EP routing of one rank: local expert ids in [lo, G) or -1, the
     expert-sorted routed row of each (token, k), group sizes, valid rows."""
     rng = np.random.default_rng(seed)
     ids = np.full((num_tokens, topk), -1, np.int32)
     for t in range(num_tokens):
         for k in range(topk):
             if rng.random() < local_share:
-                ids[t, k] = hot if hot is not None else rng.integers(0, G)
+                ids[t, k] = hot if hot is not None else rng.integers(lo, G)
         loc = [e for e in ids[t] if e >= 0]
         if len(set(loc)) != len(loc):  # an expert at most once per token
             seen = set()
@@ -129,6 +129,42 @@ def test_fold_matches_unfolded(
     np.testing.assert_array_equal(out, ref)
     if share == 0:
         assert not out.any()
+
+
+@pytest.mark.parametrize(
+    "num_tokens,rcap,lo",
+    [
+        (128, 512, 3),  # groups 0-2 empty: the chunk issued ahead is group 3's
+        (128, 128, 4),  # the same, over windows of 128 rows
+        (32, 128, G - 1),  # only the last group is hit
+    ],
+)
+@pytest.mark.parametrize("overlap", ["", "comb+hid+mask"])
+def test_fold_first_hit_group_past_zero(num_tokens, rcap, lo, overlap):
+    wts = _weights()
+    revert, gs, valid, w, order = _routing(num_tokens, 4, 11, 0.5, lo=lo)
+    assert gs[:lo].sum() == 0 and gs[lo] > 0
+    hidden = jax.random.uniform(
+        jax.random.key(5), (num_tokens, K), jnp.float32, -1, 1
+    ).astype(jnp.bfloat16)
+    ref = _unfolded(hidden, revert, w, gs, valid, order, wts, 3)
+    w1, w2, s1, s2 = wts
+    out = S.gmm_decode_stream_fold(
+        hidden, jnp.asarray(revert), jnp.asarray(w), jnp.asarray([valid], jnp.int32),
+        w1, w2, jnp.asarray(gs), s1, s2, jnp.zeros((1,), jnp.int32),
+        fuse_act="swigluoai", chunk_rows=CHUNK, slots=3, rcap=rcap, interpret=True,
+        overlap=overlap,
+    )
+    out = np.asarray(out.astype(jnp.float32))
+    if valid <= rcap:
+        np.testing.assert_array_equal(out, ref)
+        return
+    # Windowed: rounded once per window (test_fold_windows_past_rcap).
+    np.testing.assert_allclose(out, ref, rtol=0, atol=2e-2 * np.abs(ref).max())
+    local = np.asarray(w, np.float32) != 0
+    first = np.all(~local | (revert.reshape(num_tokens, 4) < rcap), axis=1)
+    assert first.any()
+    np.testing.assert_array_equal(out[first], ref[first])
 
 
 @pytest.mark.parametrize(
