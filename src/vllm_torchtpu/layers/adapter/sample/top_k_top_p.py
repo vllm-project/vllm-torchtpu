@@ -339,7 +339,10 @@ def vocab_parallel_topp_threshold(
     0 (e.g. 15 keeps 8 mantissa bits, 2x finer than bf16, and halves 3-bit
     radix rounds from 10 to 5 while guaranteeing ``mass(probs >= t) >= top_p``).
     ``use_small_coll`` routes the tiny f32 all-reduce through the one-shot
-    VMEM Pallas collective in ``small_all_reduce_op``.
+    VMEM Pallas collective in ``small_all_reduce_op``, and the whole search,
+    when its schedule fits, through one kernel that holds the shard in VMEM
+    and exchanges each round's masses itself (`topp_threshold_search`): the
+    same sums in the same order, so the same threshold.
     """
     from vllm.distributed import tensor_model_parallel_all_reduce
 
@@ -349,6 +352,7 @@ def vocab_parallel_topp_threshold(
         from vllm_torchtpu.layers.adapter.small_all_reduce_op import (
             MAX_F32_SMALL_ELEMS,
             small_all_reduce_f32_or,
+            topp_threshold_search,
         )
 
         def reduce_fn(x: torch.Tensor) -> torch.Tensor:
@@ -371,6 +375,9 @@ def vocab_parallel_topp_threshold(
                 probs_256 = (
                     torch.nn.functional.pad(probs, (0, 256 - rem)) if rem else probs
                 )
+            fused = topp_threshold_search(probs_256, top_p, radix_bits, low_skip_bits)
+            if fused is not None:
+                return fused
             if 0 < probs_256.shape[-1] <= MAX_N_PAD:
                 cand_mass_op = get_vp_topp_cand_mass_op()
     else:

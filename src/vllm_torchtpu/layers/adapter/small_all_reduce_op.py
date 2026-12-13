@@ -165,6 +165,10 @@ _UV_SCALED_MM_AR_OP = None
 MAX_F32_SMALL_ELEMS = 4096
 _AR_F32_OP = None
 _AG_F32_OP = None
+# The fused vocab-parallel top-p threshold search, one op per radix schedule
+# (radix bits, low skip bits), over this mesh (TP == mesh only).
+_TOPP_SEARCH_MESH = None
+_TOPP_SEARCH_OPS: dict[tuple[int, int], object] = {}
 # Symbolic-row-safe small all-gathers for MTP drafter graphs (compiled once
 # with dynamic dim 0 and specialized per bucket in JAX):
 # - _AG_PAIR_F32_OP: [rows, 2] f32 -> [tp, rows, 2] f32 via VMEM one-shot AG.
@@ -246,6 +250,45 @@ def _build_f32_all_reduce(mesh, lane_axis: str | None = None):
         input_partition_specs=(spec, spec),
         output_partition_specs=spec,
         fake=lambda x, rank: torch.empty_like(x),
+    )
+
+
+def _build_f32_topp_search(mesh, radix_bits: int, low_skip_bits: int):
+    """`vp_topp_threshold_search` over ``mesh``: each core's f32 [rows, n_pad]
+    probability shard and f32 [rows] top_p to the f32 [rows] threshold."""
+    from vllm_torchtpu.kernels.vp_spec_verify_pallas import vp_topp_threshold_search
+
+    n = mesh.shape[EP_AXIS_NAME]
+    spec = PartitionSpec(EP_AXIS_NAME)
+
+    def body(probs, top_p, rank):
+        return vp_topp_threshold_search(
+            probs,
+            top_p,
+            rank,
+            num_cores=n,
+            axis=EP_AXIS_NAME,
+            collective_id=all_reduce.COLLECTIVE_ID,
+            radix_bits=radix_bits,
+            low_skip_bits=low_skip_bits,
+        )
+
+    def fn(probs: jax.Array, top_p: jax.Array, rank: jax.Array) -> jax.Array:
+        return jax.shard_map(
+            body,
+            mesh=mesh,
+            in_specs=(spec, spec, spec),
+            out_specs=spec,
+            check_vma=False,
+        )(probs, top_p, rank)
+
+    return sharded_jax_op(
+        f"pallas::vp_topp_search_r{radix_bits}_s{low_skip_bits}",
+        fn,
+        mesh=mesh,
+        input_partition_specs=(spec, spec, spec),
+        output_partition_specs=spec,
+        fake=lambda probs, top_p, rank: torch.empty_like(top_p),
     )
 
 
@@ -1248,6 +1291,7 @@ def prebuild(hidden_size: int = 0) -> None:
     global _AR_VALID_OP, _VALID_TILE_ROWS, _MM_AR_OP, _UV_MM_AR_OP
     global _UV_SCALED_MM_AR_OP, _PAIR_ROWS
     global _AR_F32_OP, _AG_F32_OP, _AG_PAIR_F32_OP, _AG_BF16_COLS_OP, _TP_ALL_REDUCE
+    global _TOPP_SEARCH_MESH
     if not envs.TPU_SMALL_ALL_REDUCE or _AR_OP is not None:
         return
     mesh = build_ep_mesh()
@@ -1319,6 +1363,8 @@ def prebuild(hidden_size: int = 0) -> None:
     if tp_all_reduce and type(ar_mesh).__name__ == "Mesh":
         _AR_F32_OP = _build_f32_all_reduce(ar_mesh, **lane_kw)
         _AG_F32_OP = _build_f32_all_gather(ar_mesh, **lane_kw)
+        if lane_axis is None:
+            _TOPP_SEARCH_MESH = ar_mesh
         _AG_PAIR_F32_OP = _build_f32_pair_all_gather(ar_mesh, **lane_kw)
         _AG_BF16_COLS_OP = _build_bf16_cols_all_gather(
             ar_mesh, pair_rows=_PAIR_ROWS, **lane_kw
@@ -1523,6 +1569,36 @@ def small_all_reduce_f32_or(x: torch.Tensor, fallback) -> torch.Tensor:
         flat = torch.nn.functional.pad(flat, (0, padded - numel))
     out = _AR_F32_OP(flat.view(rows, LANES), *_rank_args())
     return out.reshape(-1)[:numel].view(x.shape)
+
+
+def prebuild_topp_search(radix_bits: int, low_skip_bits: int) -> None:
+    """Register the fused top-p search op of a radix schedule, outside any
+    traced region; a no-op unless the f32 TP collectives are armed."""
+    key = (radix_bits, low_skip_bits)
+    if _TOPP_SEARCH_MESH is None or key in _TOPP_SEARCH_OPS:
+        return
+    _TOPP_SEARCH_OPS[key] = _build_f32_topp_search(_TOPP_SEARCH_MESH, *key)
+
+
+def topp_threshold_search(
+    probs: torch.Tensor, top_p: torch.Tensor, radix_bits: int, low_skip_bits: int
+) -> torch.Tensor | None:
+    """The fused top-p threshold search of this TP group (one kernel for every
+    radix round), or None when its op is not registered or the search does
+    not fit it (`vp_spec_verify_pallas.topp_search_fits`)."""
+    from vllm_torchtpu.kernels.vp_spec_verify_pallas import topp_search_fits
+
+    op = _TOPP_SEARCH_OPS.get((radix_bits, low_skip_bits))
+    if (
+        op is None
+        or not torch.compiler.is_compiling()
+        or probs.dtype != torch.float32
+        or not topp_search_fits(
+            probs.shape[0], probs.shape[1], radix_bits, low_skip_bits
+        )
+    ):
+        return None
+    return op(probs, top_p.to(torch.float32), *_rank_args())
 
 
 def small_all_gather_f32_or(x: torch.Tensor, tp_size: int, fallback) -> torch.Tensor:

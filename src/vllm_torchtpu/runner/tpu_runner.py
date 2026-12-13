@@ -5532,6 +5532,7 @@ class TPUModelRunner(GPUModelRunner):
             )
 
             prebuild_vp_spec_verify_ops()
+            self._prebuild_vp_topp_search()
         num_reqs = md.bonus_logits_indices.shape[0]
         temperatures, _, top_p = self._build_padded_sampling_params(
             cur_start_idx, cur_end_idx, tensor_ref, padded_num_reqs=num_reqs
@@ -5607,6 +5608,18 @@ class TPUModelRunner(GPUModelRunner):
             **self._spec_verify_on_shard_kwargs(),
             verify_rows=verify_rows,
         )
+
+    def _prebuild_vp_topp_search(self) -> None:
+        """Register the fused top-p search ops this engine's verify can trace:
+        its radix schedule, and the 4-bit one `vocab_parallel_topp_threshold`
+        switches a 3-bit search to when it skips 15 or more low bits (only
+        when 4-bit digits cover the searched bits, as the fused search needs)."""
+        low_skip = getattr(self, "_vp_topp_low_skip_bits", 0)
+        radixes = {self._vp_radix_bits}
+        if self._vp_radix_bits == 3 and low_skip >= 15 and (30 - low_skip) % 4 == 0:
+            radixes.add(4)
+        for radix in radixes:
+            small_all_reduce_op.prebuild_topp_search(radix, low_skip)
 
     def _spec_verify_on_shard_kwargs(self) -> dict[str, Any]:
         """Static kwargs of spec_verify_on_shard fixed for the engine, apart
@@ -7856,6 +7869,7 @@ class TPUModelRunner(GPUModelRunner):
             )
 
             prebuild_vp_spec_verify_ops()
+            self._prebuild_vp_topp_search()
         kwargs = self._spec_verify_on_shard_kwargs()
         with self._precompile_timed("vocab-parallel target verify"):
             token_inputs: tuple[torch.Tensor, ...] = ()

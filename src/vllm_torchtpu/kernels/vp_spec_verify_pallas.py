@@ -23,6 +23,13 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.experimental.small_collectives.common import (
+    barrier,
+    push,
+    sum_slots,
+    wait_bytes_of,
+)
+
 LANE = 128
 SUBLANE_F32 = 8
 MAX_N_PAD = 32768
@@ -126,6 +133,254 @@ def vp_topp_cand_mass(probs_pad: jax.Array, thresholds: jax.Array) -> jax.Array:
         .reshape(num_cand, m_pad)
     )
     return masses[:, :m]
+
+
+def _row_sums_in_xla_order(rows: jax.Array) -> jax.Array:
+    """Sums of each row of a (128, 128) f32 block, in lanes of row 0, added in
+    the order XLA's TPU reduce over the minor dimension adds them (transpose,
+    16 sublane groups left to right, then a 4-2-1 sublane tree), so they are
+    bitwise `jnp.sum(rows, axis=-1)`. That order is XLA's choice and a
+    compiler update may change it: test_vp_topp_search.py is what catches
+    it."""
+    t = rows.T
+    acc = t[0:SUBLANE_F32]
+    for g in range(SUBLANE_F32, LANE, SUBLANE_F32):
+        acc = acc + t[g : g + SUBLANE_F32]
+    for shift in (4, 2, 1):
+        acc = acc + pltpu.roll(acc, shift, 0)
+    return acc[0:1]
+
+
+def _topp_search_halves(m_pad: int) -> tuple[tuple[int, int], ...]:
+    """The row-block ranges the fused search alternates between: two when
+    there are two row blocks or more."""
+    num_row_blocks = m_pad // SUBLANE_F32
+    split = (num_row_blocks + 1) // 2
+    return ((0, split), (split, num_row_blocks))[: 2 if num_row_blocks > 1 else 1]
+
+
+def _kernel_topp_search(
+    rank_ref,
+    p_hbm,
+    topp_ref,
+    out_ref,
+    p_vmem,
+    cur_ref,
+    mass_ref,
+    send_ref,
+    arrivals,
+    load_sem,
+    send_sem,
+    recv_sem,
+    *,
+    num_cores: int,
+    axis: str,
+    num_cand: int,
+    rounds: int,
+    first_shift: int,
+    width: int,
+):
+    # Every round is `vp_topp_cand_mass` on the resident shard (the same
+    # per-lane sums, each (row block, candidate, row) reduced over lanes as
+    # XLA reduces that kernel's output) plus the one-shot all-reduce of
+    # `small_all_reduce_f32_or` (the cores' masses added in core order), so
+    # the threshold is the unfused search's bit for bit.
+    # The rows are searched in two halves, a round apart: while one half's
+    # masses cross the cores, the other half's are computed. Half h of round
+    # r goes into slot (r % 2, h) of every core: a core sends half h of round
+    # r + 2 only after it holds every core's half h of round r + 1, which a
+    # core sends only after it has read that slot for round r, so one barrier
+    # at entry is enough.
+    m_pad, n_pad = p_vmem.shape
+    halves = _topp_search_halves(m_pad)
+    group = num_cand * SUBLANE_F32
+    me = rank_ref[0]
+    load = pltpu.make_async_copy(p_hbm, p_vmem, load_sem)
+    load.start()
+    barrier(num_cores, axis, True)
+    z = jnp.zeros((SUBLANE_F32, LANE), dtype=jnp.float32)
+    sublane_iota = jax.lax.broadcasted_iota(jnp.int32, (SUBLANE_F32, LANE), 0)
+    cur_ref[...] = jnp.zeros(cur_ref.shape, dtype=jnp.int32)
+    mass_ref[...] = jnp.zeros(mass_ref.shape, dtype=jnp.float32)
+    load.wait()
+
+    def masses(h, rb, shift):
+        row = pl.multiple_of(rb * SUBLANE_F32, SUBLANE_F32)
+        cur = cur_ref[pl.ds(row, SUBLANE_F32), :]
+        thr = [
+            pltpu.bitcast(cur | jnp.left_shift(jnp.int32(k + 1), shift), jnp.float32)
+            for k in range(num_cand)
+        ]
+        acc = [z] * num_cand
+        for c in range(0, n_pad, LANE):
+            pc = p_vmem[pl.ds(row, SUBLANE_F32), c : c + LANE]
+            for k in range(num_cand):
+                acc[k] = acc[k] + jnp.where(pc >= thr[k], pc, z)
+        base = pl.multiple_of((rb - halves[h][0]) * group, SUBLANE_F32)
+        for k in range(num_cand):
+            mass_ref[h, pl.ds(base + k * SUBLANE_F32, SUBLANE_F32), :] = acc[k]
+
+    def compute_and_send(h, r):
+        lo, hi = halves[h]
+        slot = r % 2
+        shift = first_shift - r * width
+        jax.lax.fori_loop(lo, hi, lambda rb, c: (masses(h, rb, shift), c)[1], 0)
+        block = z
+        for b in range(-(-(hi - lo) * group // LANE)):
+            sums = _row_sums_in_xla_order(mass_ref[h, b * LANE : (b + 1) * LANE, :])
+            block = jnp.where(sublane_iota == b, sums, block)
+        send_ref[slot, h] = block
+        arrivals[slot, h, pl.ds(me, 1)] = block[None]
+        for j in range(num_cores):
+
+            @pl.when(jnp.int32(j) != me)
+            def _(j=j):
+                push(
+                    send_ref.at[slot, h],
+                    arrivals.at[slot, h, me],
+                    send_sem.at[slot, h],
+                    recv_sem.at[slot, h],
+                    j,
+                    axis,
+                    True,
+                )
+
+    def receive_and_digit(h, r):
+        lo, hi = halves[h]
+        slot = r % 2
+        shift = first_shift - r * width
+        mine = arrivals.at[slot, h]
+        wait_bytes_of(mine.at[pl.ds(0, num_cores - 1)], recv_sem.at[slot, h])
+        # by_row[q % 128, q // 128]: the mass of row q of this half's layout.
+        by_row = sum_slots(mine, num_cores).T
+        for rb in range(lo, hi):
+            rows = slice(rb * SUBLANE_F32, (rb + 1) * SUBLANE_F32)
+            top_p = topp_ref[rows, :]
+            digit = jnp.zeros((SUBLANE_F32, LANE), dtype=jnp.int32)
+            for k in range(num_cand):
+                b, q = divmod((rb - lo) * group + k * SUBLANE_F32, LANE)
+                mass = by_row[q : q + SUBLANE_F32, b : b + 1]
+                digit = digit + jnp.where(mass < top_p, 0, 1)
+            cur_ref[rows, :] = cur_ref[rows, :] | jnp.left_shift(digit, shift)
+        wait_bytes_of(mine.at[pl.ds(0, num_cores - 1)], send_sem.at[slot, h])
+
+    def one_round(r, carry):
+        if len(halves) == 2:
+            compute_and_send(1, r)
+        receive_and_digit(0, r)
+
+        @pl.when(r + 1 < rounds)
+        def _():
+            compute_and_send(0, r + 1)
+
+        if len(halves) == 2:
+            receive_and_digit(1, r)
+        return carry
+
+    compute_and_send(0, 0)
+    jax.lax.fori_loop(0, rounds, one_round, 0)
+    out_ref[...] = pltpu.bitcast(cur_ref[...], jnp.float32)
+
+
+# The largest shard the fused top-p search keeps resident in VMEM.
+TOPP_SEARCH_MAX_SHARD_BYTES = 32 * 1024 * 1024
+
+
+def topp_search_fits(m: int, n_pad: int, radix_bits: int, low_skip_bits: int) -> bool:
+    """Whether `vp_topp_threshold_search` takes this search: the schedules
+    whose per-round path sums with the `vp_topp_cand_mass` kernel (2 to
+    MAX_CAND candidates; a 1-bit round sums with XLA's row reduce instead,
+    and so does the kernel's fallback above MAX_CAND), whole radix digits
+    over bits 29..low_skip_bits, every row's candidate masses in one
+    exchanged block, and the shard within TOPP_SEARCH_MAX_SHARD_BYTES."""
+    m_pad = _pad_rows_8(m)
+    return (
+        radix_bits > 1
+        and (1 << radix_bits) - 1 <= MAX_CAND
+        and 0 <= low_skip_bits < 30
+        and (30 - low_skip_bits) % radix_bits == 0
+        and (m_pad // SUBLANE_F32) * ((1 << radix_bits) - 1) <= LANE
+        and 0 < n_pad <= MAX_N_PAD
+        and n_pad % 256 == 0
+        and m_pad * n_pad * 4 <= TOPP_SEARCH_MAX_SHARD_BYTES
+    )
+
+
+def vp_topp_threshold_search(
+    probs_pad: jax.Array,
+    top_p: jax.Array,
+    rank: jax.Array,
+    *,
+    num_cores: int,
+    axis: str,
+    collective_id: int,
+    radix_bits: int,
+    low_skip_bits: int,
+) -> jax.Array:
+    """The top-p threshold of each row, f32 [m], inside a shard_map over
+    ``axis``: `top_k_top_p.vocab_parallel_topp_threshold` with the Pallas
+    candidate masses and the one-shot f32 all-reduce, as one kernel.
+
+    ``probs_pad`` is this core's f32 [m, n_pad] shard, ``top_p`` f32 [m],
+    ``rank`` int32 [1] this core's index on ``axis``. Needs
+    `topp_search_fits`."""
+    m, n_pad = probs_pad.shape
+    m_pad = _pad_rows_8(m)
+    num_cand = (1 << radix_bits) - 1
+    group_rows = num_cand * SUBLANE_F32
+    rounds = (30 - low_skip_bits) // radix_bits
+    p_in = (
+        probs_pad
+        if m_pad == m
+        else jnp.pad(probs_pad, ((0, m_pad - m), (0, 0)), constant_values=0.0)
+    )
+    topp_in = jnp.broadcast_to(
+        jnp.pad(top_p.astype(jnp.float32), (0, m_pad - m), constant_values=1.0)[
+            :, None
+        ],
+        (m_pad, LANE),
+    )
+    kern = functools.partial(
+        _kernel_topp_search,
+        num_cores=num_cores,
+        axis=axis,
+        num_cand=num_cand,
+        rounds=rounds,
+        first_shift=30 - radix_bits,
+        width=radix_bits,
+    )
+    p_bytes = m_pad * n_pad * 4
+    # Each half's [row block, candidate, row] masses, in whole 128-row lane
+    # reduction blocks (topp_search_fits keeps them within the 8 rows of an
+    # exchanged block).
+    halves = _topp_search_halves(m_pad)
+    num_halves = len(halves)
+    mass_rows = -(-(halves[0][1] - halves[0][0]) * group_rows // LANE) * LANE
+    out = pl.pallas_call(
+        kern,
+        out_shape=jax.ShapeDtypeStruct((m_pad, LANE), jnp.float32),
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pl.ANY),
+            pl.BlockSpec((m_pad, LANE), lambda: (0, 0)),
+        ],
+        out_specs=pl.BlockSpec((m_pad, LANE), lambda: (0, 0)),
+        scratch_shapes=[
+            pltpu.VMEM((m_pad, n_pad), jnp.float32),
+            pltpu.VMEM((m_pad, LANE), jnp.int32),
+            pltpu.VMEM((num_halves, mass_rows, LANE), jnp.float32),
+            pltpu.VMEM((2, num_halves, SUBLANE_F32, LANE), jnp.float32),
+            pltpu.VMEM((2, num_halves, num_cores, SUBLANE_F32, LANE), jnp.float32),
+            pltpu.SemaphoreType.DMA,
+            pltpu.SemaphoreType.DMA((2, num_halves)),
+            pltpu.SemaphoreType.DMA((2, num_halves)),
+        ],
+        compiler_params=pltpu.CompilerParams(
+            collective_id=collective_id, vmem_limit_bytes=p_bytes + (16 << 20)
+        ),
+        name=f"vp_topp_search_m{m_pad}_n{n_pad}_c{num_cand}_r{rounds}",
+    )(rank.astype(jnp.int32), p_in, topp_in)
+    return out[:m, 0]
 
 
 def _threefry2x32_20_pair_i32(
