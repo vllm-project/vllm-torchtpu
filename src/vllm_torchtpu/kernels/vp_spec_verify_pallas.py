@@ -40,14 +40,6 @@ def _pad_rows_8(m: int) -> int:
     return max(SUBLANE_F32, ((m + SUBLANE_F32 - 1) // SUBLANE_F32) * SUBLANE_F32)
 
 
-def _pick_block_n(n_pad: int) -> int:
-    if n_pad % 1024 == 0:
-        return 1024
-    if n_pad % 512 == 0:
-        return 512
-    return 256
-
-
 def _kernel_topp_cand_mass(p_ref, thr_ref, out_ref, *, num_cand: int, n_pad: int):
     # The whole row block in one grid step, the accumulators in vregs, columns
     # added in order. The unroll is at most MAX_N_PAD / LANE x MAX_CAND = 4096
@@ -247,7 +239,10 @@ def _kernel_post_topp_race_and_mass(
 
 @functools.cache
 def _build_post_topp_race_and_mass(m_pad: int, n_pad: int):
-    block_n = _pick_block_n(n_pad)
+    # The whole row in one grid step: the column groups' Threefry chains are
+    # independent, and more of them per step keep the VALU slots full. The
+    # same columns, counters and order, so the same outputs.
+    block_n = n_pad
     num_row_blocks = m_pad // SUBLANE_F32
     num_col_blocks = n_pad // block_n
     kern = functools.partial(_kernel_post_topp_race_and_mass, block_n=block_n)
