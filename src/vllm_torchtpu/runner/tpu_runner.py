@@ -2326,7 +2326,7 @@ class TPUModelRunner(GPUModelRunner):
         # the request's new state block.
         offset_pairs: list[tuple[int, int]] = []
         spec_dsts: list[int] = []
-        spec_dsts_dev: list[torch.Tensor] = []
+        spec_pair_crossings: list[int] = []
         for gid, raws in self._mamba_copy_plan:
             bt = self.input_batch.block_table[gid].get_cpu_tensor()
             row_width = bt.shape[1]
@@ -2363,6 +2363,7 @@ class TPUModelRunner(GPUModelRunner):
                 dsts_g = [d for _, d in pairs]
                 src_t = self._spec_seed_sources(state_srcs, ckpt_rows, new_owners)
                 dst_t = stage_h2d_upload(self, torch.tensor(dsts_g, dtype=torch.int32))
+                spec_dsts.extend(dsts_g)
                 if predicated:
                     # A request that did not cross gets the null-block (0, 0)
                     # pair, as bucket padding does: no state moves.
@@ -2370,9 +2371,7 @@ class TPUModelRunner(GPUModelRunner):
                     keep = self._seed_keep_mask(pair_crossings, predicated, previous)
                     src_t = torch.where(keep, src_t, 0)
                     dst_t = torch.where(keep, dst_t, 0)
-                    spec_dsts_dev.append(dst_t)
-                else:
-                    spec_dsts.extend(dsts_g)
+                    spec_pair_crossings.extend(pair_crossings)
                 src_t, dst_t = self._expand_pool_split(src_t, dst_t)
                 key = tuple(id(raw) for raw in raws)
                 entry = per_raw_dev.setdefault(key, (raws, [], []))
@@ -2393,16 +2392,17 @@ class TPUModelRunner(GPUModelRunner):
             entry[1].extend(p[0] for p in pairs)
             entry[2].extend(p[1] for p in pairs)
 
-        if spec_seed and spec_dsts_dev:
-            # The seeded checkpoint is checkpoint 0 of the new group.
-            dst_t = self._pad_dev_to_bucket(torch.cat(spec_dsts_dev).long())
-            assert self.mamba_slot_read_offsets is not None
-            _rollback_offsets_seed(self.mamba_slot_read_offsets, dst_t)
-        elif spec_seed and spec_dsts:
+        if spec_seed and spec_dsts:
             # The seeded checkpoint is checkpoint 0 of the new group.
             dst_t = stage_h2d_upload(
                 self, torch.tensor(self._pad_to_bucket(spec_dsts), dtype=torch.long)
             )
+            if predicated:
+                assert previous is not None
+                keep = self._seed_keep_mask(
+                    spec_pair_crossings, predicated, previous, int(dst_t.shape[0])
+                )
+                dst_t = torch.where(keep, dst_t, 0)
             assert self.mamba_slot_read_offsets is not None
             _rollback_offsets_seed(self.mamba_slot_read_offsets, dst_t)
         elif self.mamba_slot_read_offsets is not None and offset_pairs:
@@ -2491,20 +2491,25 @@ class TPUModelRunner(GPUModelRunner):
         pair_crossings: list[int],
         predicated: dict[int, tuple[int, int]],
         previous: AsyncPreResults,
+        length: int | None = None,
     ) -> torch.Tensor:
         """Per seed pair, whether its request reached the new state column.
 
         A predicated pair's request crossed iff the previous step rejected at
         most `room` of its drafts, read from the device-resident counts the
-        forward's seq_lens are corrected with. Other pairs always copy.
+        forward's seq_lens are corrected with. Other pairs, and the padding up
+        to `length`, always copy: their room exceeds any rejected count.
         """
         assert previous.spec_decode_num_rejected_tokens is not None
-        rows = [predicated.get(ci, (-1, 0))[0] for ci in pair_crossings]
-        rooms = [predicated.get(ci, (-1, 0))[1] for ci in pair_crossings]
+        n = len(pair_crossings) if length is None else length
+        rows = [0] * n
+        rooms = [torch.iinfo(torch.int32).max] * n
+        for i, ci in enumerate(pair_crossings):
+            if ci in predicated:
+                rows[i], rooms[i] = predicated[ci]
         rows_t = stage_h2d_upload(self, torch.tensor(rows, dtype=torch.long))
         rooms_t = stage_h2d_upload(self, torch.tensor(rooms, dtype=torch.int32))
-        rejected = previous.spec_decode_num_rejected_tokens[rows_t.clamp(min=0)]
-        return (rows_t < 0) | (rejected <= rooms_t)
+        return previous.spec_decode_num_rejected_tokens[rows_t] <= rooms_t
 
     def _expand_pool_split(
         self, src: torch.Tensor, dst: torch.Tensor
