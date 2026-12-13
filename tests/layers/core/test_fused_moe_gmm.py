@@ -521,7 +521,8 @@ def test_copy_slots_stay_outside_the_local_interval(
 
 @pytest.mark.parametrize("num_primary_experts", [0, 7])
 def test_a_primary_count_outside_the_weight_slots_is_refused(num_primary_experts):
-    with pytest.raises(ValueError, match="num_primary_experts"):
+    message = rf"num_primary_experts={num_primary_experts} .* the 6 local weight slots"
+    with pytest.raises(ValueError, match=message):
         jax.eval_shape(
             lambda: fused_moe_func(
                 jnp.zeros((2, 128), jnp.bfloat16),

@@ -68,6 +68,21 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
   --async-scheduling
 ```
 
+### Expert placement tables (`TPU_EXPERT_PLACEMENT`)
+
+`TPU_EXPERT_PLACEMENT` names a JSON table, a local path or a `gs://` URI. For each MoE layer it lists, it gives the experts every EP rank holds, in slot order; layers it does not list keep the checkpoint's contiguous blocks.
+
+```json
+{"experts": 512, "shards": 8, "copies_per_rank": 4,
+ "layers": {"0": [[...64 primaries..., ...4 copies...], ...8 ranks...]},
+ "copy_order": {"0": [463, 367, ...the layer's 32 copied experts...]}}
+```
+
+- **Primaries.** The first `experts / shards` ids of each rank are a permutation: every expert appears exactly once over the ranks. A table without `copies_per_rank` only moves experts between ranks, keeping every rank's expert count and memory. It is applied at weight load to the experts and the router, so every MoE kernel serves it and no compiled program changes.
+- **Copy slots.** `copies_per_rank` (default 0) adds that many slots to each rank after its primaries, each holding a copy of an expert that another rank holds as a primary; a copied expert has exactly one copy. `copy_order` (optional) lists each layer's copied experts, hottest first; without it, the copies are taken in rank order. The router and the slot numbering see only the primaries.
+- **HBM cost.** Each copy slot holds one more expert's weights, so a placed layer's expert weights grow by `copies_per_rank / (experts / shards)` on every rank. The Qwen3.5-397B-A17B TP8 table in `src/vllm_torchtpu/models/qwen3_5/validation/` (4 copies on 64 primaries in each of 60 layers, 12 MiB of FP8 weights per expert) adds about 2.8 GiB per device.
+- **MoE paths.** A table with copy slots changes the placed layers' weight shapes and compiled programs, and only the FP8 MoE method takes it: its grouped-matmul path serves each rank's primaries and never its copy slots. On those layers the fused EP kernel v2 is not engaged, the adaptive fused MoE kernel refuses them at weight load, and the fused MoE decode kernel does not arm; other MoE methods refuse the table under expert parallelism. A layer gets its copy slots only when vLLM builds it as `RoutedExperts`; a model that passes its own `routed_experts_cls` is refused when it is built.
+
 ---
 
 ## 3. Hierarchical Expert Parallelism & MoE Kernel Tuning
@@ -81,7 +96,7 @@ On multi-chip and multi-host slices, `vllm-torchtpu` provides specialized MoE ex
 | `MOE_FUSED_EP_KERNEL_IMPL` | unset | Selects the fused EP implementation and also enables fused EP: `v2`, `adaptive` (owns its admission, supports FP4, never falls back to the grouped matmul) or `v3` (FP8 MoE layers; other MoE methods that would build the W4A8 fused EP kernel refuse it at weight load). See [Environment Variables](../reference/env_vars.md). |
 | `TPU_MOE_HIERARCHICAL_EP` | `0` | Enables two-level (intra-chip / inter-chip) hierarchical EP token dispatch on dual-core TPU v7x topologies. |
 | `TPU_MOE_EP_HIER_RS` | `off` | `bf16` runs the EP MoE combine's reduce-scatter on the hierrs_tc TensorCore kernels. Off by default until it has an end-to-end evaluation. Needs one tpu7x 2x2x1 host with `DP=8, TP=1 + EP`, no `MOE_FUSED_EP_SORTED_GATHER` and no MTP; anywhere else it warns and keeps the group's reduce-scatter. No effect on layers the fused EP kernel serves. See [Environment Variables](../reference/env_vars.md). |
-| `TPU_EXPERT_PLACEMENT` | `""` | Static expert placement: a JSON table (local path or `gs://` URI) giving, per MoE layer, which experts each EP rank holds, as a permutation that evens out their load. Applied at weight load; works with every MoE kernel. |
+| `TPU_EXPERT_PLACEMENT` | `""` | Static expert placement: a JSON table (local path or `gs://` URI) giving, per MoE layer, which experts each EP rank holds, as a permutation that evens out their load, optionally with copy slots (table format in section 2). A permutation is applied at weight load and works with every MoE kernel. |
 | `TPU_MOE_SEQUENCE_PARALLEL` | `0` | Keeps activations sequence-parallel entering MoE layers to replace all-reduce with reduce-scatter + all-gather. |
 | `TPU_LATENT_PROJ_INTRA_CHIP_TP` | `0` | Shards MLA latent projections across the 2 cores of each physical TPU v7x chip even when `TP=1`. |
 
