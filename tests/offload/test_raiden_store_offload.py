@@ -54,6 +54,7 @@ import os
 import random
 import sys
 import tempfile
+import time
 import types
 import unittest
 from dataclasses import dataclass
@@ -941,6 +942,208 @@ class TestLoadJobLifecycle(unittest.TestCase):
         (finished_job,) = self.manager.poll_finished_jobs()
         self.assertFalse(finished_job.success)
         self.assertEqual(finished_job.failed_device_block_ids, [10])
+
+
+@patch("vllm_torchtpu.offload.raiden_store._LOAD_INFLIGHT_BLOCKS", 4)
+class TestPacedLoads(unittest.TestCase):
+    """TPU_OFFLOAD_LOAD_INFLIGHT_BLOCKS: at most 4 local load sub-blocks in
+    flight. An engine iteration is a step output arriving (on_step_started,
+    which launches pieces) and then a scheduling pass (submit, poll)."""
+
+    def setUp(self):
+        self.store = FakeKVCacheStore()
+        self.manager = make_manager(self.store)
+        for n in range(3):
+            seed_host_entries(self.store, _key(n))
+        self.manager.on_step_started()
+
+    def _loads(self):
+        return [call.args for call in self.store.calls_named("load")]
+
+    def _iteration(self):
+        self.manager.on_step_started()
+        return self.manager.poll_finished_jobs()
+
+    def test_pieces_launch_at_step_start_not_in_scheduling(self):
+        self.manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
+        self.manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
+        self.assertEqual(self.manager.poll_finished_jobs(), [])
+        self.assertEqual(self._loads(), [])
+        self.assertEqual(self._iteration(), [])
+        first, second = sub_hashes(_key(0)), sub_hashes(_key(1))
+        self.assertEqual(self._loads(), [(first, [40, 41, 42, 43])])
+
+        # Lands under the forward; the poll counts it, the next step start
+        # launches the next piece.
+        self.store.complete_load(first)
+        self.assertEqual(self._iteration(), [])
+        self.assertEqual(len(self._loads()), 1)
+        self.assertEqual(self._iteration(), [])
+        self.assertEqual(self._loads()[1], (second, [44, 45, 46, 47]))
+
+        self.store.complete_load(second)
+        (finished_job,) = self._iteration()
+        self.assertTrue(finished_job.success)
+        self.assertEqual(finished_job.req_id, "r1")
+        self.assertEqual(self.store.pinned_hashes(), {})
+        self.assertFalse(self.manager.has_pending_work())
+
+    def test_poll_launches_when_no_step_started_since_the_last_poll(self):
+        self.manager.prepare_load([_key(0)], _ctx("r1"))
+        self.manager.submit_load_job(3, [_key(0)], [10], "r1")
+        self.manager.poll_finished_jobs()
+        self.assertEqual(self._loads(), [])
+        # A pass with no step output in between launches, so loads move.
+        self.manager.poll_finished_jobs()
+        self.assertEqual(self._loads(), [(sub_hashes(_key(0)), [40, 41, 42, 43])])
+
+    def test_jobs_launch_in_submission_order(self):
+        self.manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
+        self.manager.prepare_load([_key(2)], _ctx("r2"))
+        self.manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
+        self.manager.submit_load_job(4, [_key(2)], [12], "r2")
+        self._iteration()
+        self.assertEqual(self._loads()[0][0], sub_hashes(_key(0)))
+        self.store.complete_load(sub_hashes(_key(0)))
+        self._iteration()
+        self._iteration()
+        self.assertEqual(self._loads()[1][0], sub_hashes(_key(1)))
+        self.store.complete_load(sub_hashes(_key(1)))
+        (finished_job,) = self._iteration()
+        self.assertEqual(finished_job.job_id, 3)
+        self._iteration()
+        self.assertEqual(self._loads()[2], (sub_hashes(_key(2)), [48, 49, 50, 51]))
+        self.store.complete_load(sub_hashes(_key(2)))
+        (finished_job,) = self._iteration()
+        self.assertEqual(finished_job.job_id, 4)
+        self.assertTrue(finished_job.success)
+        self.assertEqual(self.store.pinned_hashes(), {})
+
+    def test_later_launch_failure_fails_job_once_in_flight_part_lands(self):
+        self.manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
+        self.manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
+        self._iteration()
+        self.store.fail_load = True
+        self.store.complete_load(sub_hashes(_key(0)))
+        self.assertEqual(self._iteration(), [])
+        self.manager.on_step_started()
+        (finished_job,) = self.manager.poll_finished_jobs()
+        self.assertFalse(finished_job.success)
+        self.assertEqual(finished_job.failed_device_block_ids, [10, 11])
+        # The landed part spent its pins; the unlaunched part gives its back.
+        self.assertEqual(self.store.pinned_hashes(), {})
+        self.assertFalse(self.manager.has_pending_work())
+
+    def test_failed_piece_drops_the_unlaunched_rest(self):
+        self.manager.prepare_load([_key(0), _key(1), _key(2)], _ctx("r1"))
+        self.manager.submit_load_job(3, [_key(0), _key(1), _key(2)], [10, 11, 12], "r1")
+        self._iteration()
+        self.store.complete_load(sub_hashes(_key(0)), success=False)
+        self._iteration()
+        self.manager.on_step_started()
+        (finished_job,) = self.manager.poll_finished_jobs()
+        self.assertFalse(finished_job.success)
+        self.assertEqual(len(self._loads()), 1)
+        self.assertEqual(self.store.pinned_hashes(), {})
+        self.assertFalse(self.manager.has_pending_work())
+
+    def test_drain_fails_unlaunched_part_and_never_launches_it(self):
+        self.manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
+        self.manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
+        self._iteration()
+        self.store.complete_load(sub_hashes(_key(0)))
+        (finished_job,) = self.manager.drain_jobs({3})
+        self.assertFalse(finished_job.success)
+        self._iteration()
+        self.assertEqual(len(self._loads()), 1)
+        self.assertEqual(self.store.pinned_hashes(), {})
+        self.assertFalse(self.manager.has_pending_work())
+
+    def test_unlaunched_part_waits_for_in_flight_part_after_launch_failure(self):
+        self.manager.prepare_load([_key(0)], _ctx("r1"))
+        self.manager.prepare_load([_key(1), _key(2)], _ctx("r2"))
+        self.manager.submit_load_job(3, [_key(0)], [10], "r1")
+        self.manager.submit_load_job(4, [_key(1), _key(2)], [11, 12], "r2")
+        self._iteration()
+        self.store.fail_load = True
+        self.store.complete_load(sub_hashes(_key(0)))
+        finished = {}
+        for _ in range(3):
+            finished.update({job.job_id: job for job in self._iteration()})
+        self.assertTrue(finished[3].success)
+        self.assertFalse(finished[4].success)
+        self.assertEqual(self.store.pinned_hashes(), {})
+
+
+@patch("vllm_torchtpu.offload.raiden_store._LOAD_INFLIGHT_BLOCKS", 4)
+class TestStreamedLoads(unittest.TestCase):
+    """With an in-flight limit, the engine's wait for the step in flight
+    (stream_loads) launches the next piece as soon as the last one lands, unless
+    it could not land before the step's deadline."""
+
+    def setUp(self):
+        self.store = FakeKVCacheStore()
+        self.manager = make_manager(self.store)
+        for n in range(3):
+            seed_host_entries(self.store, _key(n))
+        self.manager.on_step_started()
+
+    def _loads(self):
+        return [call.args for call in self.store.calls_named("load")]
+
+    def test_nothing_queued_or_in_flight_asks_for_no_polls(self):
+        self.assertIsNone(self.manager.stream_loads(time.monotonic() + 1.0))
+
+    def test_next_piece_launches_once_the_last_has_landed(self):
+        self.manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
+        self.manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
+        self.manager.on_step_started()
+        first, second = sub_hashes(_key(0)), sub_hashes(_key(1))
+        deadline = time.monotonic() + 1.0
+        self.assertIsNotNone(self.manager.stream_loads(deadline))
+        self.assertEqual(self._loads(), [(first, [40, 41, 42, 43])])
+        self.store.complete_load(first)
+        self.assertIsNotNone(self.manager.stream_loads(deadline))
+        self.assertEqual(self._loads()[1], (second, [44, 45, 46, 47]))
+        self.store.complete_load(second)
+        self.manager.stream_loads(deadline)
+        self.assertIsNone(self.manager.stream_loads(deadline))
+        (finished_job,) = self.manager.poll_finished_jobs()
+        self.assertTrue(finished_job.success)
+        self.assertEqual(self.store.pinned_hashes(), {})
+        self.assertFalse(self.manager.has_pending_work())
+
+    def test_piece_that_cannot_land_before_the_deadline_waits(self):
+        self.manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
+        self.manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
+        self.manager.on_step_started()
+        self.store.complete_load(sub_hashes(_key(0)))
+        self.manager._poll_once()
+        self.manager._piece_s_per_block = 1.0
+        self.manager.stream_loads(time.monotonic() + 2.0)
+        self.assertEqual(len(self._loads()), 1)
+        # The next step start launches it.
+        self.manager.on_step_started()
+        self.assertEqual(len(self._loads()), 2)
+
+    def test_only_a_landing_seen_by_the_wait_sets_the_estimate(self):
+        self.manager.prepare_load([_key(0)], _ctx("r1"))
+        self.manager.prepare_load([_key(1)], _ctx("r2"))
+        self.manager.submit_load_job(3, [_key(0)], [10], "r1")
+        self.manager.on_step_started()
+        self.manager._piece_launch = (time.monotonic() - 4.0, 4)
+        self.store.complete_load(sub_hashes(_key(0)))
+        self.manager.stream_loads(time.monotonic() + 1.0)
+        self.assertGreater(self.manager._piece_s_per_block, 0.9)
+        self.assertIsNone(self.manager._piece_launch)
+        # A landing first seen by the scheduling poll leaves it alone.
+        self.manager.submit_load_job(4, [_key(1)], [11], "r2")
+        self.manager.on_step_started()
+        self.manager._piece_s_per_block = 0.5
+        self.store.complete_load(sub_hashes(_key(1)))
+        self.manager.poll_finished_jobs()
+        self.assertEqual(self.manager._piece_s_per_block, 0.5)
+        self.assertIsNone(self.manager._piece_launch)
 
 
 class TestTouchAndMisc(unittest.TestCase):
@@ -2457,6 +2660,25 @@ class TestRemoteReadFlow(unittest.TestCase):
             self.assertEqual(self.store.entries[h].status, FakeBlockStatus.HOST)
             self.assertEqual(self.store.entries[h].pin_count, 0)
         self.assertEqual(self.manager.lookup(local_key, _ctx()), LookupResult.HIT)
+
+    @patch("vllm_torchtpu.offload.raiden_store._LOAD_INFLIGHT_BLOCKS", 4)
+    def test_paced_read_remote_launch_failure_launches_no_local_load(self):
+        local_key, remote_key = _key(1), _key(2)
+        seed_host_entries(self.store, local_key)
+        seed_global_entries(self.store, remote_key)
+        self.manager.lookup(local_key, _ctx())
+        self.manager.lookup(remote_key, _ctx())
+        self.manager.prepare_load([local_key, remote_key], _ctx())
+        self.store.fail_read_remote = True
+        self.manager.submit_load_job(7, [local_key, remote_key], [5, 6], "req")
+        # Paced loads launch the remote read first: its failure ends the job
+        # before any local transfer, and the local pins are given back.
+        self.assertEqual(self.store.calls_named("load"), [])
+        (finished_job,) = self.manager.poll_finished_jobs()
+        self.assertFalse(finished_job.success)
+        self.assertEqual(finished_job.failed_device_block_ids, [5, 6])
+        self.assertEqual(self.store.pinned_hashes(), {})
+        self.assertFalse(self.manager.has_pending_work())
 
     def test_read_remote_launch_failure_cleans_up(self):
         key = _key(1)

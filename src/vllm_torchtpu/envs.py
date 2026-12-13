@@ -347,6 +347,7 @@ if TYPE_CHECKING:
     EXPERIMENTAL_RAIDEN_STORAGE_SKIP_PARALLELISM_CHECK: bool = False
     VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S: float = 30.0
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
+    TPU_OFFLOAD_LOAD_INFLIGHT_BLOCKS: int = 0
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS: bool = False
     TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE: bool = False
@@ -2696,6 +2697,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # How many times an offload save whose transfer failed is retried.
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES": env_int("VLLM_TPU_OFFLOAD_SAVE_RETRIES", 1),
+    # Most host-tier load sub-blocks (HBM blocks) in flight at once; the rest
+    # of a load job launches as they land. 0 launches each job whole. Pieces
+    # follow each other within a step only in TPU_DEFER_STEP's wait; without
+    # it a job moves N sub-blocks per step.
+    "TPU_OFFLOAD_LOAD_INFLIGHT_BLOCKS": env_int("TPU_OFFLOAD_LOAD_INFLIGHT_BLOCKS", 0),
     # Scheduler: keep the trailing prefix-cache block that EAGLE/MTP normally
     # drops (controls vLLM's disable_eagle_block_drop). Host-only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(

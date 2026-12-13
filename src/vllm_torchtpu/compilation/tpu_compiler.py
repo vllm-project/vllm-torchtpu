@@ -328,6 +328,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_DEBUG_PCP_LAYOUT",
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
+    # When host-tier load transfers launch; the same bytes land.
+    "TPU_OFFLOAD_LOAD_INFLIGHT_BLOCKS",
     # Scheduler prefix-cache hit length only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
     # Load-time MoE requantization timing only; weights and graphs are identical.
