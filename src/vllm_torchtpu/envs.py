@@ -1747,6 +1747,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DECODE_STREAM_FOLD_OVERLAP_MIN_TOKENS": env_int(
         "TPU_MOE_DECODE_STREAM_FOLD_OVERLAP_MIN_TOKENS", 384
     ),
+    # Output columns per step of the folded kernel's combine epilogue
+    # (gmm_decode_stream_fold): 0 = gcd(chunk, 512) (today), else a multiple
+    # of 128 dividing the stream chunk (e.g. 1536: 4 steps instead of 12 at
+    # hidden 6144). Fewer, larger output DMAs; same bits.
+    "TPU_MOE_DECODE_STREAM_FOLD_COMBINE_COLS": env_nonnegative_int(
+        "TPU_MOE_DECODE_STREAM_FOLD_COMBINE_COLS", 0
+    ),
     # MSA indexer decode (transposed block_q class, folded 4-bit pages)
     # options, comma-separated: "issue" = a full page group starts its page
     # copies without a per-page live check or block-table clamp; "slots<N>" =

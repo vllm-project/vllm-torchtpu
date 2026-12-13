@@ -1847,6 +1847,7 @@ def _stream_fold_plan(
     rcap = gmm_decode_stream.fold_rcap(
         num_tokens, topk, hidden_size, w2.shape[1], w2.shape[2], chunk, slots,
         max_rcap, ragged=ragged,
+        combine_cols=envs.TPU_MOE_DECODE_STREAM_FOLD_COMBINE_COLS,
     )
     if rcap is None:
         return None
@@ -1908,6 +1909,7 @@ def _stream_fold_moe(
             w1, w2, group_sizes, w1_scale, w2_scale, group_offset,
             fuse_act=activation, chunk_rows=chunk, slots=slots, rcap=rcap,
             overlap=_fold_overlap(num_tokens),
+            combine_cols=envs.TPU_MOE_DECODE_STREAM_FOLD_COMBINE_COLS,
         )
 
     def unfolded():
