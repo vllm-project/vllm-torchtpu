@@ -40,26 +40,31 @@ BLOCK_ROWS = 128
 FP4_WORDS_BLOCK_ROWS = 1024
 
 
-def _kernel(
-    eps, out, shard_ref, upd_ref, w_ref, res_ref, normed_ref, scale_ref, *extra
-):
+def _kernel(eps, res, rows, out, shard_ref, upd_ref, w_ref, *refs):
+    refs = list(refs)
     r = shard_ref[...].astype(jnp.float32) + upd_ref[...].astype(jnp.float32)
     r = r.astype(jnp.bfloat16)
-    res_ref[...] = r
+    if res:
+        refs.pop(0)[...] = r
+    if not (rows or out):
+        return
     rf = r.astype(jnp.float32)
     var = jnp.mean(rf * rf, axis=-1, keepdims=True)
     normed = (rf * jax.lax.rsqrt(var + eps) * w_ref[...]).astype(jnp.bfloat16)
     nf = normed.astype(jnp.float32)
-    amax = jnp.max(jnp.abs(nf), axis=-1, keepdims=True)
+    # The max of the bf16 rows: the same value as over their f32 copies.
+    amax = jnp.max(jnp.abs(normed), axis=-1, keepdims=True).astype(jnp.float32)
     scale = jnp.maximum(amax, 1e-12) / FP8_MAX
     q = (nf * (1.0 / scale)).astype(FP8)
-    normed_ref[...] = q
-    scale_ref[...] = scale
+    if rows:
+        normed_ref, scale_ref = refs.pop(0), refs.pop(0)
+        normed_ref[...] = q
+        scale_ref[...] = scale
     if out == "words":
-        (words_ref,) = extra
+        (words_ref,) = refs
         words_ref[...] = col_words(q)
     elif out == "fp4":
-        packed_ref, s4_ref, scratch_ref = extra
+        packed_ref, s4_ref, scratch_ref = refs
         s4_ref[...] = fp4_rows.pack(nf, amax, packed_ref, scratch_ref)
 
 
@@ -78,7 +83,8 @@ def col_words(q: jax.Array) -> jax.Array:
 
 
 @functools.partial(
-    jax.jit, static_argnames=("eps", "block_rows", "interpret", "words", "fp4")
+    jax.jit,
+    static_argnames=("eps", "block_rows", "interpret", "words", "fp4", "res", "rows"),
 )
 def add_norm_quant(
     shard: jax.Array,
@@ -90,6 +96,8 @@ def add_norm_quant(
     interpret: bool = False,
     words: bool = False,
     fp4: bool = False,
+    res: bool = True,
+    rows: bool = True,
 ) -> tuple[jax.Array, ...]:
     """(shard + update, e4m3 rows of rms_norm(shard + update) * weight, their
     f32 scales [S, 1]). ``weight`` is the f32 Gemma weight (1 + w), ``[H]``.
@@ -98,36 +106,45 @@ def add_norm_quant(
     hands a SparseCore gather the rows without the relayout an 8-bit array
     takes there. ``fp4`` adds instead the rows in `fp4_rows`' packed 4-bit
     format and their f32 row scales [S, 1] (TPU_MINIMAX_M3_SP_FP4_GATHER);
-    the e4m3 rows and scales stay those of the router."""
-    rows, hidden = shard.shape
-    tm = _block_rows(rows, block_rows)
-    assert rows % tm == 0, (rows, tm)
+    the e4m3 rows and scales stay those of the router.
+    ``res`` / ``rows`` False leave out the sum / the e4m3 rows and scales: a
+    call that writes only what an all-gather sends ends sooner, and the rest
+    can come from a second call while the gather runs (same bits)."""
+    n, hidden = shard.shape
+    tm = _block_rows(n, block_rows)
+    assert n % tm == 0, (n, tm)
     assert not (words and fp4)
     assert not words or hidden % 512 == 0, hidden
     assert not fp4 or fp4_rows.supported(tm, hidden), (tm, hidden)
+    assert res or rows or words or fp4
     row = pl.BlockSpec((tm, hidden), lambda i: (i, 0))
     col = pl.BlockSpec((tm, 1), lambda i: (i, 0))
     w_spec = pl.BlockSpec((1, hidden), lambda i: (0, 0))
-    out_specs = [row, row, col]
-    out_shape = [
-        jax.ShapeDtypeStruct((rows, hidden), jnp.bfloat16),
-        jax.ShapeDtypeStruct((rows, hidden), FP8),
-        jax.ShapeDtypeStruct((rows, 1), jnp.float32),
-    ]
+    out_specs, out_shape = [], []
+    if res:
+        out_specs.append(row)
+        out_shape.append(jax.ShapeDtypeStruct((n, hidden), jnp.bfloat16))
+    if rows:
+        out_specs += [row, col]
+        out_shape += [
+            jax.ShapeDtypeStruct((n, hidden), FP8),
+            jax.ShapeDtypeStruct((n, 1), jnp.float32),
+        ]
     if words:
         out_specs.append(pl.BlockSpec((tm, hidden // 4), lambda i: (i, 0)))
-        out_shape.append(jax.ShapeDtypeStruct((rows, hidden // 4), jnp.int32))
+        out_shape.append(jax.ShapeDtypeStruct((n, hidden // 4), jnp.int32))
     if fp4:
         lanes = fp4_rows.packed_lanes(hidden)
         out_specs += [pl.BlockSpec((tm // 2, lanes), lambda i: (i, 0)), col]
         out_shape += [
-            jax.ShapeDtypeStruct((rows // 2, lanes), jnp.int32),
-            jax.ShapeDtypeStruct((rows, 1), jnp.float32),
+            jax.ShapeDtypeStruct((n // 2, lanes), jnp.int32),
+            jax.ShapeDtypeStruct((n, 1), jnp.float32),
         ]
         scratch = [pltpu.VMEM(fp4_rows.scratch_shape(tm, hidden), jnp.int32)]
+    out = "words" if words else "fp4" if fp4 else None
     return pl.pallas_call(
-        functools.partial(_kernel, eps, "words" if words else "fp4" if fp4 else None),
-        grid=(rows // tm,),
+        functools.partial(_kernel, eps, res, rows, out),
+        grid=(n // tm,),
         in_specs=[row, row, w_spec],
         out_specs=out_specs,
         out_shape=out_shape,

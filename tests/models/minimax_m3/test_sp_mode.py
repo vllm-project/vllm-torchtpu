@@ -329,6 +329,10 @@ def _layer(idx, rank, tp, fused):
     layer.post_attention_layernorm = _Norm((idx, "post"))
     if fused:
         layer._add_norm_quant = _fused_norm_op
+        # model.py's split calls (``res`` / ``rows`` off): subsets of the full
+        # call's outputs, looked up at call time so a patched op counts them.
+        layer._add_norm_rows = lambda s, u, w: _fused_norm_op(s, u, w)[1:]
+        layer._add_res = lambda s, u, w: _fused_norm_op(s, u, w)[:1]
     if envs.TPU_MINIMAX_M3_SP_A2A_OPROJ != "off":
         setattr(layer.self_attn.o_proj, sp_o_proj.PREPARED_ATTR, True)
     return layer
@@ -488,8 +492,9 @@ def test_target_takes_every_switch(tp, monkeypatch):
     # 4 layers; layer 0's attention input is the full embedding (no gather).
     assert calls["o_proj_e4m3"] == 4
     # Fused passes: before every gather with a pending update; layer 0's two
-    # norms have none (its attention output is added into the shard).
-    assert calls["fused"] == 6
+    # norms have none (its attention output is added into the shard). Each
+    # pass is two calls: the gathered rows, then the residual.
+    assert calls["fused"] == 12
     # e4m3 x e4m3 qkv... only via apply_e4m3_rows: the dense MLPs' gate_up
     # (layers 0 and 2); the stand-in attention dequantizes.
     assert calls["e4m3_mm"] == 2

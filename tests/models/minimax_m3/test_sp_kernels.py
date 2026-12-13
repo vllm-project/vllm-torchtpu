@@ -16,6 +16,9 @@ shard add + norm + e4m3 quantize kernel (interpret mode) against the unfused
 chain model.py runs without TPU_MINIMAX_M3_SP_FUSED_NORM, and the e4m3 matmuls
 (TPU_MINIMAX_M3_SP_E4M3_QKV, TPU_MINIMAX_M3_SP_A2A_E4M3) against f64."""
 
+import functools
+
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -61,6 +64,31 @@ def test_add_norm_quant_matches_unfused_chain(rows):
     # x * (1 / scale) against x / scale: a rare element lands one e4m3 step off.
     assert np.mean(qf != qr) < 2e-3
     np.testing.assert_allclose(qf, qr, rtol=0.13, atol=2**-9)
+
+
+@pytest.mark.parametrize("fp4", [False, True])
+def test_add_norm_quant_output_subsets(fp4):
+    """A call that leaves outputs out writes the full call's others, bit for
+    bit (model.py splits the gathered rows from the residual)."""
+    rng = np.random.default_rng(3)
+    rows, hidden = 256, 2048
+    shard = jnp.asarray(rng.standard_normal((rows, hidden)) * 3, jnp.bfloat16)
+    update = jnp.asarray(rng.standard_normal((rows, hidden)), jnp.bfloat16)
+    weight = jnp.asarray(1.0 + 0.1 * rng.standard_normal(hidden), jnp.float32)
+    call = functools.partial(
+        sp_norm.add_norm_quant, shard, update, weight, eps=EPS, interpret=True
+    )
+    full = call(fp4=fp4)
+    flat = [*call(rows=False), *call(res=False)]
+    if fp4:
+        flat += call(res=False, rows=False, fp4=True)
+    assert len(flat) == len(full)
+    for a, b in zip(flat, full):
+        assert a.dtype == b.dtype and a.shape == b.shape
+        np.testing.assert_array_equal(
+            np.asarray(jax.lax.bitcast_convert_type(a, jnp.uint8)),
+            np.asarray(jax.lax.bitcast_convert_type(b, jnp.uint8)),
+        )
 
 
 def test_add_norm_quant_rejects_ragged_rows():

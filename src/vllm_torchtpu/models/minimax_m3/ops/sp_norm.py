@@ -23,47 +23,60 @@ from torch_tpu._internal import pallas
 from vllm_torchtpu.models.minimax_m3.kernels import fp4_rows, sp_norm
 
 
-def _fake(shard: torch.Tensor, update: torch.Tensor, weight: torch.Tensor):
-    return (
-        torch.empty_like(shard),
-        shard.new_empty(shard.shape, dtype=torch.float8_e4m3fn),
-        shard.new_empty((shard.shape[0], 1), dtype=torch.float32),
-    )
-
-
-def _fake_words(shard: torch.Tensor, update: torch.Tensor, weight: torch.Tensor):
-    words = shard.new_empty((shard.shape[0], shard.shape[1] // 4), dtype=torch.int32)
-    return (*_fake(shard, update, weight), words)
-
-
-def _fake_fp4(shard: torch.Tensor, update: torch.Tensor, weight: torch.Tensor):
-    rows, hidden = shard.shape
-    packed = shard.new_empty(
-        (rows // 2, fp4_rows.packed_lanes(hidden)), dtype=torch.int32
-    )
-    s4 = shard.new_empty((rows, 1), dtype=torch.float32)
-    return (*_fake(shard, update, weight), packed, s4)
+def _fake(
+    shard: torch.Tensor,
+    update: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    words: bool,
+    fp4: bool,
+    res: bool,
+    rows: bool,
+) -> tuple[torch.Tensor, ...]:
+    n, hidden = shard.shape
+    out = []
+    if res:
+        out.append(torch.empty_like(shard))
+    if rows:
+        out.append(shard.new_empty(shard.shape, dtype=torch.float8_e4m3fn))
+        out.append(shard.new_empty((n, 1), dtype=torch.float32))
+    if words:
+        out.append(shard.new_empty((n, hidden // 4), dtype=torch.int32))
+    if fp4:
+        out.append(
+            shard.new_empty((n // 2, fp4_rows.packed_lanes(hidden)), dtype=torch.int32)
+        )
+        out.append(shard.new_empty((n, 1), dtype=torch.float32))
+    return tuple(out)
 
 
 @functools.cache
 def get_add_norm_quant_op(
-    eps: float, words: bool = False, fp4: bool = False
+    eps: float,
+    words: bool = False,
+    fp4: bool = False,
+    res: bool = True,
+    rows: bool = True,
 ) -> Callable[..., tuple[torch.Tensor, ...]]:
-    """`sp_norm.add_norm_quant` as a torch op, built once per (eps, words,
-    fp4) from module ``__init__`` (as `ops.msa.get_msa_op`)."""
+    """`sp_norm.add_norm_quant` as a torch op, built once per (eps, outputs)
+    from module ``__init__`` (as `ops.msa.get_msa_op`); its outputs come as
+    a tuple, a single one too (the op's schema returns a tensor list)."""
+    outputs = dict(words=words, fp4=fp4, res=res, rows=rows)
 
     def _jax(
         shard: jax.Array, update: jax.Array, weight: jax.Array
     ) -> tuple[jax.Array, ...]:
-        return sp_norm.add_norm_quant(
-            shard, update, weight, eps=eps, words=words, fp4=fp4
-        )
+        return tuple(sp_norm.add_norm_quant(shard, update, weight, eps=eps, **outputs))
 
     name = f"pallas::minimax_m3_sp_add_norm_quant_e{eps!r}"
     name += "_colwords" if words else ""
     name += "_fp4" if fp4 else ""
+    name += "" if res else "_nores"
+    name += "" if rows else "_norows"
     op = pallas.jax_op(name.replace(".", "p").replace("-", "m"), _jax)
-    op.register_fake(_fake_words if words else _fake_fp4 if fp4 else _fake)
+    op.register_fake(
+        lambda shard, update, weight: _fake(shard, update, weight, **outputs)
+    )
     return op
 
 

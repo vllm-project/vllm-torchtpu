@@ -107,14 +107,18 @@ class MiniMaxM3DecoderLayer(nn.Module):
         )
         self.tp_size = get_tensor_model_parallel_world_size()
         if self.tp_size > 1 and envs.TPU_MINIMAX_M3_SP_FUSED_NORM:
-            self._add_norm_quant = get_add_norm_quant_op(config.rms_norm_eps)
+            eps = config.rms_norm_eps
+            # The gathered rows' call writes only what the all-gather sends, so
+            # the gather starts sooner; a second call writes the residual (and
+            # the router's rows) while it runs: nothing reads them before.
+            self._add_norm_quant = get_add_norm_quant_op(eps)
+            self._add_norm_rows = get_add_norm_quant_op(eps, res=False)
+            self._add_res = get_add_norm_quant_op(eps, rows=False)
             if self.is_moe_layer:
-                self._add_norm_quant_words = get_add_norm_quant_op(
-                    config.rms_norm_eps, words=True
-                )
+                self._add_norm_quant_words = get_add_norm_quant_op(eps, words=True)
                 if envs.TPU_MINIMAX_M3_SP_FP4_GATHER:
-                    self._add_norm_quant_fp4 = get_add_norm_quant_op(
-                        config.rms_norm_eps, fp4=True
+                    self._add_norm_fp4 = get_add_norm_quant_op(
+                        eps, fp4=True, res=False, rows=False
                     )
                     self._fp4_words = get_fp4_words_op()
 
@@ -263,8 +267,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
         words: bool = False,
         shard_rows: bool = False,
     ) -> tuple[torch.Tensor, object]:
-        """(shard + update, all-gathered norm(shard + update)): one fused pass
-        over the shard when it feeds an e4m3 gather and an update is pending.
+        """(shard + update, all-gathered norm(shard + update)): fused passes
+        over the shard when it feeds an e4m3 gather and an update is pending,
+        the first writing only what the gather sends (`__init__`).
         ``e4m3_out`` returns the gathered e4m3 rows and their scales;
         ``route`` maps this rank's e4m3 rows and scales to their routing (or
         None), which is gathered with the scales into a `_RoutedRows`.
@@ -279,9 +284,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
             weight = norm_hoist.gemma_weight(norm)
             fp4 = envs.TPU_MINIMAX_M3_SP_FP4_GATHER and sp_norm.fits_fp4(*shard.shape)
             if fp4:
-                shard, q, scale, payload, row_scale = self._add_norm_quant_fp4(
-                    shard, update, weight
-                )
+                # The gather's rows first; the residual and the router's rows
+                # (a second pass) run while it lands.
+                payload, row_scale = self._add_norm_fp4(shard, update, weight)
+                shard, q, scale = self._add_norm_quant(shard, update, weight)
             else:
                 shard, q, scale, payload = self._add_norm_quant_words(
                     shard, update, weight
@@ -299,7 +305,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
             return shard, _RoutedRows((payload, row_scale), gathered)
         if update is not None and fp8 and fused:
             weight = norm_hoist.gemma_weight(norm)
-            shard, q, scale = self._add_norm_quant(shard, update, weight)
+            q, scale = self._add_norm_rows(shard, update, weight)
+            (shard,) = self._add_res(shard, update, weight)
         else:
             if update is not None:
                 shard = shard + update
