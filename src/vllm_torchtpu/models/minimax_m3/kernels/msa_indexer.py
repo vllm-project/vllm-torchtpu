@@ -2054,7 +2054,14 @@ def _class_scores(
             unpaired=popt.unpair,
             max_chunk=popt.chunk,
             dyn_slot="ds" in k20 or dopt.dyn_slot,
-            issue_chunks=pages_per_step // chunk if dopt.spread else _DMA_ISSUE_CHUNKS,
+            # The fp8 prefill tiles' first chunks are short of scalar slots
+            # for both their matmuls and all of the ahead group's descriptors
+            # (AOT, 4-chunk body: 9555 -> 9377 bundles spread over all chunks).
+            issue_chunks=(
+                pages_per_step // chunk
+                if dopt.spread or v3_fp8_q
+                else _DMA_ISSUE_CHUNKS
+            ),
             pages_per_tile=pages_per_tile,
             max_num_seqs=max_num_seqs,
         )
