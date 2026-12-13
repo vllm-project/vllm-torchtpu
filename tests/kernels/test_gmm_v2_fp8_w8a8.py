@@ -371,6 +371,44 @@ def test_lowering_packed_down_scales(monkeypatch, size_m, unpack_pass):
     assert ("unpack_bf16_scale_pairs" in txt) is unpack_pass
 
 
+@pytest.mark.parametrize(
+    "size_m,fuse_act,pinned",
+    [(4096, "swigluoai", True), (2048, "swigluoai", False), (4096, None, False)],
+)
+def test_prefill_scale_pinned_to_hbm(monkeypatch, size_m, fuse_act, pinned):
+    # Prefill fp8 x fp8 gate_up calls pin the rhs scale array (operand 4:
+    # after the 2 scalar prefetch operands, lhs and the weight) to HBM, so
+    # XLA does not prefetch all of it into VMEM ahead of the call; decode-sized
+    # and unfused (down) calls leave the placement to XLA.
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    for name in (G._PREFILL_TILES_ENV, G._DECODE_W13_ENV, G._K1_BODY_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(ENV, "1")
+    G._tile_env.cache_clear()
+    G._k1_body_env.cache_clear()
+    k, n, e = 1024, 1024, 4
+    args = (
+        jax.ShapeDtypeStruct((size_m, k), jnp.bfloat16),
+        jax.ShapeDtypeStruct((e, k, n), F4),
+        jax.ShapeDtypeStruct((e,), jnp.int32),
+        jax.ShapeDtypeStruct((e, k // 128, 1, n // 2), jnp.int32),
+    )
+
+    def f(lhs, w, gs, s):
+        return G.gmm_v2(
+            lhs, w, gs, rhs_scale=s, rhs_quant_dtype=F4, fuse_act=fuse_act
+        )
+
+    jax.clear_caches()
+    mesh = AbstractMesh((), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu"))
+    with use_abstract_mesh(mesh):
+        txt = jax.jit(f).trace(*args).lower(lowering_platforms=("tpu",)).as_text()
+    colors = re.findall(r"input_memory_space_colors[^\]]*\]", txt.replace("\\22", '"'))
+    expected = ['input_memory_space_colors": [{"operand_index":4,"color":0}]']
+    assert colors == (expected if pinned else [])
+
+
 # --- e4m3 lhs with row scales (gmm_v2's lhs_scale) ------------------------
 
 

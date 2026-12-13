@@ -2590,6 +2590,13 @@ def gmm_v2(
     if rhs_scale is not None:
         if not cfgs.rhs_cfgs.packed_scale:
             rhs_scale = rhs_scale.astype(jnp.float32)
+        if _w8a8_buckets(cfgs) and cfgs.fuse_act is not None:
+            # Otherwise XLA prefetches the whole scale array into VMEM right
+            # before the call, a copy the TensorCore waits on; the pipeline
+            # fetches each step's block itself. The unfused (down) call's
+            # prefetch overlaps the gate_up call before it, and its per-step
+            # blocks come faster from that VMEM copy than from HBM.
+            rhs_scale = pltpu.with_memory_space_constraint(rhs_scale, pltpu.HBM)
         rhs_scale_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     if rhs_bias is not None:
         rhs_bias = rhs_bias.astype(jnp.float32)
