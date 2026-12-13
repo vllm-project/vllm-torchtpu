@@ -217,12 +217,7 @@ def _plan(
             padded_words=padded_words,
         ),
         in_specs=[vmem, vmem],
-        out_specs=[
-            pl.BlockSpec(memory_space=pl.ANY),
-            vmem,
-            vmem,
-            pl.BlockSpec(memory_space=pltpu.SMEM),
-        ],
+        out_specs=[vmem, vmem, vmem, pl.BlockSpec(memory_space=pltpu.SMEM)],
         out_shape=[
             jax.ShapeDtypeStruct((n * padded_words // _TILE, _TILE), jnp.int32),
             out,
@@ -236,8 +231,6 @@ def _plan(
             pltpu.VMEM((_long_rows(tiles), _TILE), jnp.int32),
             pltpu.VMEM((flat_rows, _TILE), jnp.int32),
             pltpu.VMEM((flat_rows, _TILE), jnp.int32),
-            pltpu.VMEM((2, _TILE, _TILE), jnp.int32),
-            pltpu.SemaphoreType.DMA((2,)),
         ],
         interpret=interpret,
         name="minimax_m3_msa_prefill_plan",
@@ -249,7 +242,7 @@ def _plan(
 def _plan_kernel(
     keys_ref,  # [N, C, K] page keys (-1 none), K a multiple of 8, C of 128
     local_ref,  # [N, 1, C] each token's own page
-    tokens_hbm,  # [N * padded_words / 128, 128] (`_plan`)
+    tokens_ref,  # [N * padded_words / 128, 128] (`_plan`)
     page_keys_ref,  # [N, C * K / 128 + 8, 128]
     blocks_ref,
     meta_ref,  # [N * _META]
@@ -384,8 +377,9 @@ def _plan_kernel(
         page_keys_ref[i, out_rows:] = jnp.zeros(tail, jnp.int32)
         word = chunk_ref[2, i]
         _plan_expand(
-            tokens_hbm,
+            tokens_ref,
             meta_ref,
+            blocks_ref.at[i],
             *expand_scratch,
             chunk_index=i,
             tokens=word & ((1 << _WORD_BITS) - 1),
@@ -406,12 +400,11 @@ _WINDOW_ROWS = _TILE + 8
 
 
 def _plan_expand(
-    tokens_hbm,
+    tokens_ref,  # [N * padded_words / 128, 128] (VMEM: stores, no DMA)
     meta_ref,
+    blocks_ref,  # [rows, 128] the chunk's block list (`_plan_blocks`)
     at_ref,  # [G * 128 + _WINDOW_ROWS, 128] flat
     word_ref,  # the same
-    stage,  # [2, 128, 128]
-    sems,  # DMA (2,)
     *,
     chunk_index,
     tokens,  # [G, 128, 128] layout B: each sorted pair's token word, then dummies
@@ -421,14 +414,15 @@ def _plan_expand(
     dummy,
     padded_words,
 ):
-    """The chunk's block-major token list (`_plan`) into ``tokens_hbm``, up
+    """The chunk's block-major token list (`_plan`) into ``tokens_ref``, up
     to its last turn. Pair i goes to word ``PAIR_BLOCK * block + i % ...``
     of its block (the block list's order: a segment's pairs from its first
     block, the local blocks from the padded end of the full ones). Its
     distance up never falls along the pairs, so tile by tile (from the first
     pair the tile takes) each pair moves its distance bit by bit from the
     highest, no two colliding (the reverse of a compaction), and the words
-    no pair reaches keep the dummy token."""
+    no pair reaches keep the dummy token. Tiles are independent: two run a
+    loop step, so that their serial move chains interleave."""
     flat_rows = tokens.size // _TILE
     valid = tokens != dummy
     first = jnp.where(starts != 0, index, -1)
@@ -452,14 +446,14 @@ def _plan_expand(
     flat = jax.lax.broadcasted_iota(jnp.int32, shape, 0) * _TILE + lanes
     row0 = chunk_index * padded_words // _TILE
 
-    def copy(slot, row):
-        return pltpu.make_async_copy(
-            stage.at[slot], tokens_hbm.at[pl.ds(row, _TILE)], sems.at[slot]
-        )
-
-    def tile(t, carry):
+    def words(t):
+        """Tile t's words: each pair moved to its place, its token word."""
         base = t * _PAD_TILE
-        lo = jnp.sum((at_ref[...] < base).astype(jnp.int32))
+        # The tile's first pair: its first block's (a padding block names the
+        # pair after the blocks before it), so every pair before it lands
+        # below the tile.
+        first_row = pl.multiple_of(t * (_PAD_TILE // PAIR_BLOCK // _TILE), 8)
+        lo = blocks_ref[pl.ds(first_row, 8), :][0, 0] & ((1 << _PAIR_BITS) - 1)
         row, lane = lo // _TILE, lo % _TILE
 
         def window(ref):  # flat words [lo, lo + _PAD_TILE) of ref
@@ -482,16 +476,27 @@ def _plan_expand(
             word = jnp.where(
                 down & bit != 0, down, jnp.where(word & bit == 0, word, empty)
             )
-        slot = t % 2
-        pl.when(t >= 2)(lambda: copy(slot, row0).wait())  # the source only sizes it
-        stage[slot] = jnp.where(word >= 0, word & ((1 << _WORD_BITS) - 1), dummy)
-        copy(slot, row0 + base // _TILE).start()
+        return jnp.where(word >= 0, word & ((1 << _WORD_BITS) - 1), dummy)
+
+    def two(u, carry):
+        tiles = (2 * u, 2 * u + 1)
+        # Past the last tile (odd steps) the second recomputes the last, so
+        # that every read stays in its lists; its result is not stored.
+        out = [words(jnp.minimum(t, steps - 1)) for t in tiles]
+        for k, (t, w) in enumerate(zip(tiles, out)):
+
+            def store(t=t, w=w):
+                row = pl.multiple_of(row0 + t * (_PAD_TILE // _TILE), _TILE)
+                tokens_ref[pl.ds(row, _TILE)] = w
+
+            if k == 0:
+                store()
+            else:  # past the last tile: no store (the chunk's list may end there)
+                pl.when(t < steps)(store)
         return carry
 
     steps = pl.cdiv((end + _TURN - 1) // _TURN * _TURN_WORDS, _PAD_TILE)
-    jax.lax.fori_loop(0, steps, tile, 0)
-    for slot in range(2):
-        pl.when(steps > slot)(lambda slot=slot: copy(slot, row0).wait())
+    jax.lax.fori_loop(0, (steps + 1) // 2, two, 0)
 
 
 # Rows of a block list built on its own rows when they hold it (`_plan_kernel`).

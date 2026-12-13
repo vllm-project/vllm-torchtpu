@@ -379,6 +379,8 @@ def _plan_reference(keys, local_page, key_bound, heads):
         (1, 384, 16, 1 << 12),  # a padded tile
         (2, 1024, 16, 1 << 17),  # as served: a full tile, 17-bit keys
         (1, 1024, 24, 1 << 17),  # two tiles
+        (3, 1024, 16, 1 << 17),  # chunks in the plan's loop, long block lists
+        (1, 1024, 40, 1 << 17),  # four tiles: the long block list's farthest moves
     ],
 )
 def test_pair_plan_matches_reference(chunks, tokens, topk, key_bound):
