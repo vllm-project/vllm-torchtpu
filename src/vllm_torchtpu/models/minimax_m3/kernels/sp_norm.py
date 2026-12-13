@@ -37,7 +37,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import fp4_rows
 FP8 = jnp.float8_e4m3fn
 FP8_MAX = 448.0
 BLOCK_ROWS = 128
-FP4_WORDS_BLOCK_ROWS = 256
+FP4_WORDS_BLOCK_ROWS = 1024
 
 
 def _kernel(
