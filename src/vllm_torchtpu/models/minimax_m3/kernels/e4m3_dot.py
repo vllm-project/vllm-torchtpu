@@ -31,18 +31,32 @@ from jax.experimental.pallas import tpu as pltpu
 
 # Head room over the operands for Mosaic's internal scratch.
 _VMEM_MARGIN = 8 << 20
-# Largest VMEM limit `split_dot` asks for: above 32 MiB a pallas_call's limit
-# costs time per call (`kernels/tight_vmem.py`).
+# Largest VMEM footprint the kernels take on: above 32 MiB a pallas_call's
+# limit costs time per call (`kernels/tight_vmem.py`).
 MAX_VMEM_LIMIT = 32 << 20
+# A call's vmem_limit_bytes is VMEM that XLA reserves for the whole call
+# (scoped memory), on top of the operand buffers it places in VMEM itself, and
+# that memory-space assignment then cannot use to keep or prefetch buffers
+# across the call. So the kernels ask for their own scratch only, with this
+# head room: on tpu7x (deviceless compiles of the decode shapes) Mosaic needs
+# about the f32 product (`split_dot`) or the bf16 result (`widen_matmul`)
+# plus the stated terms, 0.2-5.5 MiB, where the footprints run 11-30 MiB.
+_SCOPED_MARGIN = 2 << 20
 # The low term's scale; must equal `fp8_split._SPLIT_LO` (kernels/ stays JAX-only).
 _SPLIT_LO = 16.0
 
 
 def vmem_limit_bytes(rows: int, k: int, n: int) -> int:
-    """VMEM limit of `split_dot` for ``rows`` bf16 rows of ``k`` and an e4m3
-    ``[k, n]`` weight: the rows, the stacked f32 ``x / s`` and low term, the
-    e4m3 terms, the weight and the f32 ``[2 * rows, n]`` result."""
+    """VMEM footprint of `split_dot` for ``rows`` bf16 rows of ``k`` and an
+    e4m3 ``[k, n]`` weight: the rows, the stacked f32 ``x / s`` and low term,
+    the e4m3 terms, the weight and the f32 ``[2 * rows, n]`` result."""
     return rows * k * (2 + 8 + 8 + 2) + k * n + 2 * rows * n * 4 + _VMEM_MARGIN
+
+
+def split_dot_scoped_bytes(rows: int, k: int, n: int) -> int:
+    """`split_dot`'s vmem_limit_bytes: a copy of the rows and the f32 ``[2 *
+    rows, n]`` product (`_SCOPED_MARGIN`)."""
+    return rows * k * 2 + 2 * rows * n * 4 + _SCOPED_MARGIN
 
 
 def _kernel(x_ref, s_ref, w_ref, y_ref):
@@ -69,7 +83,7 @@ def split_dot(x: jax.Array, s: jax.Array, w: jax.Array) -> jax.Array:
         out_specs=vmem,
         out_shape=jax.ShapeDtypeStruct((2 * rows, n), jnp.float32),
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=vmem_limit_bytes(rows, k, n)
+            vmem_limit_bytes=split_dot_scoped_bytes(rows, k, n)
         ),
         name="minimax_m3_split_e4m3_dot",
     )(x, s.reshape(rows), w)
@@ -96,7 +110,7 @@ def _widen_est_flops(rows: int, k: int, n: int) -> int:
 
 
 def widen_matmul_vmem_bytes(rows: int, k: int, n: int) -> int:
-    """VMEM limit of `widen_matmul`: the bf16 rows, the weight, the column
+    """VMEM footprint of `widen_matmul`: the bf16 rows, the weight, the column
     scales, the bf16 result, and two column blocks' widened weight and f32
     result."""
     cols = min(_WIDEN_COLS, n)
@@ -108,6 +122,12 @@ def widen_matmul_vmem_bytes(rows: int, k: int, n: int) -> int:
         + 2 * (k * cols * 2 + rows * cols * 4)
         + _WIDEN_MARGIN
     )
+
+
+def widen_matmul_scoped_bytes(rows: int, k: int, n: int) -> int:
+    """`widen_matmul`'s vmem_limit_bytes: the bf16 result and two column
+    blocks' f32 result (`_SCOPED_MARGIN`)."""
+    return rows * n * 2 + 2 * rows * min(_WIDEN_COLS, n) * 4 + _SCOPED_MARGIN
 
 
 def widen_matmul_applies(rows: int, k: int, n: int) -> bool:
@@ -147,7 +167,7 @@ def widen_matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
         out_specs=vmem,
         out_shape=jax.ShapeDtypeStruct((rows, n), x.dtype),
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=widen_matmul_vmem_bytes(rows, k, n)
+            vmem_limit_bytes=widen_matmul_scoped_bytes(rows, k, n)
         ),
         cost_estimate=pl.CostEstimate(
             flops=_widen_est_flops(rows, k, n),
@@ -159,7 +179,7 @@ def widen_matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
 
 
 def widen_norm_matmul_vmem_bytes(rows: int, k: int, n: int) -> int:
-    """VMEM limit of `widen_norm_matmul`: `widen_matmul`'s, plus the
+    """VMEM footprint of `widen_norm_matmul`: `widen_matmul`'s, plus the
     residual rows, their (lane-padded) inverse RMS, the norm weight and one
     normalization step's f32 temporaries."""
     return (
@@ -169,6 +189,13 @@ def widen_norm_matmul_vmem_bytes(rows: int, k: int, n: int) -> int:
         + 8 * k * 4
         + _NORM_ROWS * k * 4 * 2
     )
+
+
+def widen_norm_matmul_scoped_bytes(rows: int, k: int, n: int) -> int:
+    """`widen_norm_matmul`'s vmem_limit_bytes: `widen_matmul`'s, plus the
+    normalized rows (its scratch) and one normalization step's f32
+    temporaries."""
+    return widen_matmul_scoped_bytes(rows, k, n) + rows * k * 2 + _NORM_ROWS * k * 4 * 2
 
 
 def widen_norm_matmul_applies(rows: int, k: int, n: int) -> bool:
@@ -216,7 +243,7 @@ def widen_norm_matmul(
         out_shape=jax.ShapeDtypeStruct((rows, n), r.dtype),
         scratch_shapes=[pltpu.VMEM((rows, k), r.dtype)],
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=widen_norm_matmul_vmem_bytes(rows, k, n)
+            vmem_limit_bytes=widen_norm_matmul_scoped_bytes(rows, k, n)
         ),
         cost_estimate=pl.CostEstimate(
             flops=_widen_est_flops(rows, k, n),
