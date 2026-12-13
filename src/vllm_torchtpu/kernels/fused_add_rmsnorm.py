@@ -812,6 +812,189 @@ def _moe_quant_call(
     return y, x_q, scale.reshape(-1), y_q, y_scale, new_res, logits
 
 
+# Rows per transpose of XLA's row reduction (see ``_xla_order_inv_rms``).
+XLA_SUM_ROWS = 128
+
+
+def _xla_order_inv_rms(x_ref, inv_ref, eps: float, slice_rows: int) -> None:
+    """``rsqrt(mean(x^2) + eps)`` of every row of the tile into ``inv_ref``
+    ``[rows, 1]``, the squares summed in the order XLA's TPU reduce of a
+    row-major ``[rows, hidden]`` operand adds them (read off its LLO, checked
+    bit for bit on device): per row the lane blocks left to right; then, per
+    128 rows, a transpose, the 16 groups of 8 lanes left to right and a
+    sublane butterfly over the last 8. The mean is the sum times
+    ``f32(1 / hidden)``, as XLA rewrites the divide. The order is the
+    compiler's (checked at libtpu 0.0.50), not a contract: re-run
+    ``tests/kernels/test_rms_norm_quant.py`` on a TPU after a libtpu bump."""
+    rows, hidden = x_ref.shape
+    for r0 in range(0, rows, XLA_SUM_ROWS):
+        accs = []
+        for s0 in range(r0, r0 + XLA_SUM_ROWS, slice_rows):
+            acc = None
+            for cols in _column_groups(hidden):
+                f = x_ref[pl.ds(s0, slice_rows), cols].astype(jnp.float32)
+                for block in _lane_blocks(f * f):
+                    acc = block if acc is None else acc + block
+            accs.append(acc)
+        t = jnp.concatenate(accs, axis=0).T  # [128 lanes, 128 rows]
+        g = t[0:8]
+        for j in range(8, 128, 8):
+            g = g + t[j : j + 8]
+        for shift in (4, 2, 1):
+            g = g + pltpu.roll(g, shift, 0)
+        inv = jax.lax.rsqrt(g * jnp.float32(1.0 / hidden) + eps)
+        inv_ref[pl.ds(r0, XLA_SUM_ROWS), :] = inv.T[:, 0:1]
+
+
+def _sliced_norm_quant_kernel(
+    *refs, eps: float, emit_y: bool, q_max: float, slice_rows: int, has_inv: bool
+):
+    """``_sliced_quant_kernel`` without a residual: ``rms_norm`` of the row
+    block, then ``quantize_block`` of its bf16 ``y``. With ``has_inv`` the
+    row's ``rsqrt(mean(x^2) + eps)`` is an input, else ``_xla_order_inv_rms``.
+    The scale is written to every lane of its row (``s_ref`` is ``[rows, 1]``
+    or lane-dense)."""
+    x_ref, w_ref = refs[:2]
+    n_in = 3 if has_inv else 2
+    if emit_y:
+        y_ref, q_ref, s_ref, *scratch = refs[n_in:]
+    else:
+        q_ref, s_ref, y_ref, *scratch = refs[n_in:]
+    if has_inv:
+        inv_ref = refs[2]
+    else:
+        (inv_ref,) = scratch
+        _xla_order_inv_rms(x_ref, inv_ref, eps, slice_rows)
+    groups = _column_groups(x_ref.shape[1])
+    lanes = s_ref.shape[1]
+
+    def body(start):
+        rows = pl.ds(start, slice_rows)
+        y_rows = rows if emit_y else slice(None)
+        inv_rms = inv_ref[rows, :]
+        peak = None
+        for cols in groups:
+            # The weight product and the row max in bf16: one rounding of the
+            # exact product, as `_slice_norm`'s f32 product rounded to bf16.
+            normed = (x_ref[rows, cols].astype(jnp.float32) * inv_rms).astype(
+                y_ref.dtype
+            )
+            y = normed * w_ref[:, cols]
+            y_ref[y_rows, cols] = y
+            peak = _row_peak(peak, jnp.abs(y))
+        assert peak is not None
+        amax = jnp.max(peak, axis=-1, keepdims=True).astype(jnp.float32)
+        scale = _shared_row_scale(amax, q_max)
+        s_ref[rows, :] = jnp.broadcast_to(scale, (slice_rows, lanes))
+        for cols in groups:
+            q_ref[rows, cols] = _shared_row_quant(
+                y_ref[y_rows, cols], scale, q_max, q_ref.dtype
+            )
+
+    _for_each_slice(x_ref.shape[0], slice_rows, body)
+
+
+def supports_norm_quant(
+    num_rows: int, num_cols: int, hidden: int, block_rows: int = DEFAULT_BLOCK_ROWS
+) -> bool:
+    return (
+        supports(num_rows, hidden, block_rows)
+        and block_rows % XLA_SUM_ROWS == 0
+        and num_cols >= hidden
+        and hidden % GROUP_COLS == 0
+        and hidden // 128 <= XLA_SUM_ROWS
+    )
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "eps",
+        "quant_dtype",
+        "emit_y",
+        "scale_lanes",
+        "block_rows",
+        "slice_rows",
+        "interpret",
+    ),
+)
+def rms_norm_quant(
+    x: jax.Array,
+    weight: jax.Array,
+    inv_rms: jax.Array | None = None,
+    *,
+    eps: float,
+    quant_dtype=jnp.float8_e4m3fn,
+    emit_y: bool = False,
+    scale_lanes: int = 1,
+    block_rows: int = DEFAULT_BLOCK_ROWS,
+    slice_rows: int = SLICE_ROWS,
+    interpret: bool = False,
+):
+    """RMSNorm (no residual) of the leading ``hidden = weight.size`` columns
+    of ``x`` and the per-row quant of the result, in one pass: ``x`` may be a
+    wider projection output (e.g. ``fused_qkv_a_proj``'s), of which only
+    those columns are read, so its column slice is never materialized.
+
+    Returns ``(y | None, y_q [rows, hidden], scale f32 [rows, scale_lanes])``,
+    bit for bit ``quantize_tensor(reference(x[:, :hidden], None, weight,
+    eps), quant_dtype)`` with the scale repeated across ``scale_lanes``.
+    """
+    rows, cols = x.shape
+    hidden = weight.shape[0]
+    if not supports_norm_quant(rows, cols, hidden, block_rows):
+        raise ValueError(f"{x.shape=} {hidden=} {block_rows=}")
+    if not slice_rows:
+        raise ValueError("rms_norm_quant computes slices: slice_rows must be > 0")
+    _check_slices(block_rows, slice_rows)
+    q_max = float(jnp.finfo(quant_dtype).max)
+    row_spec = pl.BlockSpec((block_rows, hidden), lambda i: (i, 0))
+    out_shape = [
+        jax.ShapeDtypeStruct((rows, hidden), quant_dtype),
+        jax.ShapeDtypeStruct((rows, scale_lanes), jnp.float32),
+    ]
+    out_specs = [row_spec, pl.BlockSpec((block_rows, scale_lanes), lambda i: (i, 0))]
+    scratch_shapes = []
+    if emit_y:
+        out_shape.insert(0, jax.ShapeDtypeStruct((rows, hidden), x.dtype))
+        out_specs.insert(0, row_spec)
+    else:
+        scratch_shapes.append(pltpu.VMEM((slice_rows, hidden), x.dtype))
+    if inv_rms is None:
+        scratch_shapes.append(pltpu.VMEM((block_rows, 1), jnp.float32))
+    in_specs = [row_spec, pl.BlockSpec((1, hidden), lambda i: (0, 0))]
+    args = [x, weight.reshape(1, hidden)]
+    if inv_rms is not None:
+        in_specs.append(pl.BlockSpec((block_rows, 1), lambda i: (i, 0)))
+        args.append(inv_rms.reshape(rows, 1).astype(jnp.float32))
+    tile = block_rows * hidden * 4
+    vmem_limit = min(100 * 1024 * 1024, max(32 * 1024 * 1024, 8 * tile))
+    outs = pl.pallas_call(
+        functools.partial(
+            _sliced_norm_quant_kernel,
+            eps=eps,
+            emit_y=emit_y,
+            q_max=q_max,
+            slice_rows=slice_rows,
+            has_inv=inv_rms is not None,
+        ),
+        grid=(rows // block_rows,),
+        in_specs=in_specs,
+        out_specs=out_specs,
+        out_shape=out_shape,
+        scratch_shapes=scratch_shapes,
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=vmem_limit,
+        ),
+        name=f"rmsnorm_quant_y{int(emit_y)}_b{block_rows}_h{hidden}_l{scale_lanes}",
+        interpret=interpret,
+    )(*args)
+    if emit_y:
+        return outs[0], outs[1], outs[2]
+    return None, outs[0], outs[1]
+
+
 def reference(x, residual, weight, eps):
     """``vllm.ir.ops`` numerics in JAX (XLA)."""
     orig = x.dtype

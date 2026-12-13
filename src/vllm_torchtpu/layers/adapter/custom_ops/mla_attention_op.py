@@ -54,6 +54,7 @@ from vllm_torchtpu.distributed.dcp import (
     get_dcp_group,
     get_or_create_dcp_mesh,
 )
+from vllm_torchtpu.kernels import fused_add_rmsnorm
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     DCP_AXIS_NAME,
     KVLayout,
@@ -405,6 +406,40 @@ def _pack_latent_op(kv_offset: int, kv_rank: int, rope_dim: int) -> Any:
     op = pallas.jax_op(f"pallas::mla_pack_latent_{kv_offset}_{kv_rank}_{rope_dim}", fn)
     op.register_fake(fake)
     _pack_latent_ops[key] = op
+    return op
+
+
+# TPU_PREFILL_QA_NORM_QUANT's smallest bucket: at 1024 tokens XLA prefetches
+# the qkv_a output around the kernel and the bucket is slower.
+QA_NORM_QUANT_MIN_TOKENS = 2048
+_qa_norm_quant_ops: dict[float, Any] = {}
+
+
+def _qa_norm_quant_op(eps: float) -> Any:
+    """The TPU_PREFILL_QA_NORM_QUANT torch op: `(q_c, q_c_fp8, scale)` of the
+    q latent columns of a qkv_a output (`fused_add_rmsnorm.rms_norm_quant`),
+    built with the model, outside Dynamo."""
+    op = _qa_norm_quant_ops.get(eps)
+    if op is not None:
+        return op
+
+    def fn(
+        qkv: jax.Array, weight: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return fused_add_rmsnorm.rms_norm_quant(qkv, weight, eps=eps, emit_y=True)
+
+    def fake(qkv, weight):
+        tokens, hidden = qkv.shape[0], weight.shape[0]
+        return (
+            qkv.new_empty((tokens, hidden)),
+            qkv.new_empty((tokens, hidden), dtype=torch.float8_e4m3fn),
+            qkv.new_empty((tokens, 1), dtype=torch.float32),
+        )
+
+    tag = f"{float(eps):.3e}".replace(".", "p").replace("-", "m").replace("+", "")
+    op = pallas.jax_op(f"pallas::mla_qa_norm_quant_{tag}", fn)
+    op.register_fake(fake)
+    _qa_norm_quant_ops[eps] = op
     return op
 
 
@@ -3975,6 +4010,17 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             if envs.TPU_MLA_PACK_LATENT and self.is_sparse and q_lora_rank is not None
             else None
         )
+        # Layers that run their own indexer: its wq_b reads q_c.
+        self._qa_norm_quant = (
+            _qa_norm_quant_op(self.q_a_layernorm.variance_epsilon)
+            if envs.TPU_PREFILL_QA_NORM_QUANT
+            and self.q_a_layernorm is not None
+            and self.indexer is not None
+            and not self.skip_topk
+            else None
+        )
+        if self._qa_norm_quant is not None:
+            get_prequantized_matmul_op()
 
         # DCP query replication: `q_proj` is sharded across DCP *groups*, so it
         # returns the group's whole head set and decode needs no q all-gather.
@@ -4185,6 +4231,43 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             0, positions.flatten()
         )
         return op(qkv_lora, inv_rms, self.kv_a_layernorm.weight, cos_sin)
+
+    def _qa_norm_quant_q(
+        self, qkv_lora: torch.Tensor, index_kw: dict[str, torch.Tensor]
+    ) -> torch.Tensor | None:
+        """TPU_PREFILL_QA_NORM_QUANT: q_c from the q/kv_a projection output,
+        normed and fp8-quantized in one kernel; the indexer's wq_b then takes
+        the quantized rows (`index_kw["q_index"]`) instead of quantizing q_c
+        again. None where it does not apply."""
+        op = getattr(self, "_qa_norm_quant", None)
+        wq_b = getattr(self.indexer, "wq_b", None)
+        norm = self.q_a_layernorm
+        if (
+            op is None
+            or wq_b is None
+            or "q_index" in index_kw
+            # One graph for every bucket: see `_pack_latent_words`.
+            or vllm_compilation_backends.model_tag != "backbone"
+            or qkv_lora.device.type != "tpu"
+            or qkv_lora.dtype != torch.bfloat16
+            or qkv_lora.dim() != 2
+            or qkv_lora.shape[0] <= envs.bucket_gate_edge(QA_NORM_QUANT_MIN_TOKENS)
+            or norm is None
+            or norm.weight.dtype != torch.bfloat16
+            or getattr(norm, "variance_size_override", None) is not None
+            or not fused_add_rmsnorm.supports_norm_quant(
+                qkv_lora.shape[0], qkv_lora.shape[1], norm.weight.shape[0]
+            )
+            or not is_xla_fp8_projection(wq_b)
+            or getattr(wq_b, FP8_PALLAS_N_ATTR, None) is not None
+            or getattr(wq_b, PREQUANT_ATTR, None) is not None
+        ):
+            return None
+        q_c, q_fp8, q_scale = op(qkv_lora, norm.weight)
+        index_kw["q_index"] = prequantized_matmul(
+            q_fp8, q_scale, cast(torch.Tensor, wq_b.weight), wq_b.weight_scale
+        )
+        return q_c
 
     def _absorb_q_rope_w_uk(
         self, tokens: int, llama_4_scaling: torch.Tensor | None
@@ -4623,7 +4706,8 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                             ],
                             dim=-1,
                         )
-                    q_c = self.q_a_layernorm(q_c)
+                    q_c_normed = self._qa_norm_quant_q(qkv_lora, index_kw)
+                    q_c = self.q_a_layernorm(q_c) if q_c_normed is None else q_c_normed
                 w_uk_t_ov = None
                 if (
                     q is None

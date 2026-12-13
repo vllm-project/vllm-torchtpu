@@ -291,6 +291,7 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_ROPE_LAYOUT: str = "sparsecore"
     TPU_MLA_TC_KV_WRITER: bool = False
     TPU_MLA_PACK_LATENT: bool = True
+    TPU_PREFILL_QA_NORM_QUANT: bool = True
     TPU_MLA_DECODE_PROLOGUE: bool = False
     TPU_MLA_ABSORB_Q_FROM_HEAD: bool = False
     TPU_PREFILL_UV_QUANT_OPROJ: bool = False
@@ -1317,6 +1318,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the q/kv_a projection output in one kernel (kernels/mla/pack_latent.py)
     # instead of XLA's norm, rope, fp8 and byte-pack fusions. Bit-identical.
     "TPU_MLA_PACK_LATENT": env_bool("TPU_MLA_PACK_LATENT", default=True),
+    # Layers that run their own sparse-attention indexer: the q latent RMSNorm
+    # and the per-row fp8 quant the indexer's wq_b applies to it, in one Pallas
+    # pass over the q columns of the qkv_a output (rms_norm_quant), on buckets
+    # from QA_NORM_QUANT_MIN_TOKENS (mla_attention_op.py). Bit-identical.
+    "TPU_PREFILL_QA_NORM_QUANT": env_bool("TPU_PREFILL_QA_NORM_QUANT", default=True),
     # DCP sparse MLA with query replication: rope q_pe inside the attention
     # kernel from the raw q head (no torch-side q rope / q_pe concat), and on
     # decode buckets let the kernel lay down the lse sentinel itself (no
