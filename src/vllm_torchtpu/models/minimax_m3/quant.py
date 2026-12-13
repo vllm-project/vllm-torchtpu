@@ -300,6 +300,22 @@ def add_norm_deferred(
     return NormedRows(residual, inv_rms, norm_hoist.gemma_weight(norm)), residual
 
 
+def _split_takes(layer: torch.nn.Module, rows: int) -> bool:
+    """Whether `apply` runs ``layer``'s bf16 rows of this bucket split-e4m3:
+    the TPU_MINIMAX_M3_FP8_SPLIT_* buckets, except those inside the hull of
+    the linear's TPU_MINIMAX_M3_FP8_WIDEN_LINEARS plan, which take the bf16
+    path's math (the widening op, as above the split). Only the hull is
+    compared with the traced row count (`_widen_plan`)."""
+    if not (
+        max(1, envs.TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS)
+        <= rows
+        <= envs.TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS
+    ):
+        return False
+    widen = layer.__dict__.get(_WIDEN_ATTR)
+    return widen is None or not widen[1] <= rows <= widen[2]
+
+
 def widen_norm_applies(layer: torch.nn.Module, rows: int) -> bool:
     """Whether ``layer`` (a qkv_proj) takes `NormedRows` at this bucket: an
     e4m3 linear whose TPU_MINIMAX_M3_FP8_WIDEN_LINEARS plan holds the bucket,
@@ -307,11 +323,7 @@ def widen_norm_applies(layer: torch.nn.Module, rows: int) -> bool:
     widen = layer.__dict__.get(_WIDEN_ATTR)
     return (
         widen is not None
-        and not (
-            max(1, envs.TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS)
-            <= rows
-            <= envs.TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS
-        )
+        and not _split_takes(layer, rows)
         and not (
             max(1, envs.TPU_MINIMAX_M3_FP8_W8A8_MIN_ROWS)
             <= rows
@@ -702,12 +714,7 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
         ):
             # Rows are static at trace time, so each bucket picks one path.
             return quantized_matmul(x, w8, layer.weight_scale)
-        if (
-            max(1, envs.TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS)
-            <= rows
-            <= envs.TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS
-            and x.dtype == torch.bfloat16
-        ):
+        if x.dtype == torch.bfloat16 and _split_takes(layer, rows):
             plan = layer.__dict__.get(_PLAN_ATTR) if w8.dim() == 2 else None
             if plan:
                 return _PLANNED_OPS[plan](x, w8, layer.weight_scale)
