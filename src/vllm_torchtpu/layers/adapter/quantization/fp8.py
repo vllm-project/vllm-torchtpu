@@ -348,6 +348,23 @@ def _process_fp8_linear_weights(
     return weight.contiguous(), weight_scale, desired_quant_dtype, requant_block_size
 
 
+# The GMM kernel's lane tile: one w13 half or w2's contracting dimension fills
+# whole tiles of this width.
+_GMM_LANE_TILE = 128
+
+
+def _moe_gmm_width(width: int) -> int:
+    """Returns the width the GMM kernel takes for a w13 half or w2's contracting dim.
+
+    Each is padded with zeros to whole lane tiles, except a half-tile shard
+    under TPU_MOE_UNPADDED_TP_SHARD: gmm_v2 then keeps gate and up in one tile
+    and contracts w2 over the shard as it is.
+    """
+    if envs.TPU_MOE_UNPADDED_TP_SHARD and 2 * width == _GMM_LANE_TILE:
+        return width
+    return (width + _GMM_LANE_TILE - 1) // _GMM_LANE_TILE * _GMM_LANE_TILE
+
+
 def _quantize_and_format_single_moe_weight(
     w: torch.Tensor,
     *,
@@ -358,8 +375,9 @@ def _quantize_and_format_single_moe_weight(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a float32 MoE weight tensor to FP8 and format for the GMM kernel.
 
-    Handles swigluoai deinterleaving (for w13), 128-alignment padding,
-    block alignment validation, quantization, transpose, and scale reshaping.
+    Handles swigluoai deinterleaving (for w13), lane-tile padding
+    (`_moe_gmm_width`), block alignment validation, quantization, transpose,
+    and scale reshaping.
     """
     if activation == "swigluoai" and name == "w13":
         w1 = w[:, ::2, :]
@@ -368,7 +386,7 @@ def _quantize_and_format_single_moe_weight(
 
     if name == "w13":
         half = w.shape[1] // 2
-        aligned_half = (half + 127) // 128 * 128
+        aligned_half = _moe_gmm_width(half)
         if aligned_half != half:
             pad_w = w.new_zeros(w.shape[0], aligned_half - half, w.shape[2])
             w = torch.cat(
@@ -376,7 +394,7 @@ def _quantize_and_format_single_moe_weight(
             ).contiguous()
     elif name == "w2":
         inter = w.shape[2]
-        aligned_inter = (inter + 127) // 128 * 128
+        aligned_inter = _moe_gmm_width(inter)
         if aligned_inter != inter:
             pad_w = w.new_zeros(w.shape[0], w.shape[1], aligned_inter - inter)
             w = torch.cat([w, pad_w], dim=2).contiguous()
@@ -889,7 +907,8 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 # slicing. The CUDA oracle requires blocks >=32; here these
                 # blocks only serve load-time dequantization, so smaller grids
                 # are valid too. Runtime formatting pads each logical shard
-                # to 128 after dequantization, never before checkpoint slicing.
+                # to 128 after dequantization (`_moe_gmm_width`), never before
+                # checkpoint slicing.
                 block = gcd(block_n, block_k, intermediate_size_per_partition)
                 self.moe_block_shape = [block, block]
                 self.weight_scale_refine = (block_n // block, block_k // block)

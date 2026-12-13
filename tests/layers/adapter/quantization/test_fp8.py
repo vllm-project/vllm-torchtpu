@@ -794,6 +794,135 @@ def test_fp8_tp_shards_reconstruct_checkpoint(
     torch.testing.assert_close(torch.cat(downs, dim=1), expected.t(), rtol=0, atol=0)
 
 
+def _format_moe_pair(w13: torch.Tensor, w2: torch.Tensor):
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+        _quantize_and_format_single_moe_weight,
+    )
+
+    kwargs = dict(quant_dtype=torch.float8_e4m3fn, block_size=None)
+    q13, s13 = _quantize_and_format_single_moe_weight(w13, name="w13", **kwargs)
+    q2, s2 = _quantize_and_format_single_moe_weight(w2, name="w2", **kwargs)
+    return q13, s13, q2, s2
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "unpadded,shard,width",
+    [
+        (False, 64, 128),
+        (True, 64, 64),
+        (True, 32, 128),
+        (True, 96, 128),
+        (True, 128, 128),
+        (True, 192, 256),
+    ],
+)
+def test_moe_gmm_format_pads_shards_to_lane_tiles(monkeypatch, unpadded, shard, width):
+    """Only a 64-wide shard under TPU_MOE_UNPADDED_TP_SHARD keeps its width."""
+    if unpadded:
+        monkeypatch.setenv("TPU_MOE_UNPADDED_TP_SHARD", "1")
+    else:
+        monkeypatch.delenv("TPU_MOE_UNPADDED_TP_SHARD", raising=False)
+    experts, hidden = 2, 256
+    gen = torch.Generator().manual_seed(shard)
+    w13 = torch.randn(experts, 2 * shard, hidden, generator=gen)
+    w2 = torch.randn(experts, hidden, shard, generator=gen)
+
+    q13, s13, q2, s2 = _format_moe_pair(w13, w2)
+
+    assert q13.shape == (experts, hidden, 2 * width)
+    assert s13.shape == (experts, 1, 1, 2 * width)
+    assert q2.shape == (experts, width, hidden)
+    assert s2.shape == (experts, 1, 1, hidden)
+    got13 = (q13.float() * s13[:, 0]).transpose(1, 2)
+    got2 = (q2.float() * s2[:, 0]).transpose(1, 2)
+    for got, ref in (
+        (got13[:, :shard], w13[:, :shard]),
+        (got13[:, width : width + shard], w13[:, shard:]),
+        (got2[..., :shard], w2),
+    ):
+        torch.testing.assert_close(got, ref, rtol=0.07, atol=0.02)
+    assert not got13[:, shard:width].any()
+    assert not got13[:, width + shard :].any()
+    assert not got2[..., shard:].any()
+
+
+@pytest.mark.cpu_test
+def test_moe_tp32_shard_unpadded_equals_padded_columns(make_fp8_experts, monkeypatch):
+    """An intermediate of 2048 at TP32 loads, refines and formats to 64 wide.
+
+    The unpadded tensors are the padded ones with their zero columns removed:
+    padding never changes a real channel's FP8 scale.
+    """
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import _process_fp8_moe_weights
+
+    tp_size, shard, hidden = 32, 64, 256
+    intermediate = tp_size * shard
+    gate = (
+        torch.arange(intermediate * hidden).reshape(intermediate, hidden) % 7 - 3
+    ).to(torch.float8_e4m3fn)
+    up = (torch.arange(intermediate * hidden).reshape(intermediate, hidden) % 5 - 2).to(
+        torch.float8_e4m3fn
+    )
+    blocks = (intermediate // 128, hidden // 128)
+    scales = 2.0 ** (torch.arange(blocks[0] * blocks[1]).reshape(blocks) % 5 - 6)
+    rank = tp_size - 1
+    layer = make_fp8_experts(
+        _fp8_config([128, 128]), shard, tp_size=tp_size, tp_rank=rank
+    )
+    assert list(layer.quant_method.moe_block_shape) == [64, 64]
+    for name, weight, scale in (
+        ("gate", gate, scales),
+        ("up", up, scales),
+        ("down", gate.t().contiguous(), scales.t().contiguous()),
+    ):
+        list(
+            layer.load_weights(
+                iter(
+                    [
+                        (f"0.{name}_proj.weight", weight),
+                        (f"0.{name}_proj.weight_scale_inv", scale),
+                    ]
+                )
+            )
+        )
+
+    def process():
+        return _process_fp8_moe_weights(
+            layer,
+            weight_block_size=tuple(layer.quant_method.moe_block_shape),
+            activation="silu",
+        )[:4]
+
+    monkeypatch.delenv("TPU_MOE_UNPADDED_TP_SHARD", raising=False)
+    p13, ps13, p2, ps2 = process()
+    monkeypatch.setenv("TPU_MOE_UNPADDED_TP_SHARD", "1")
+    q13, s13, q2, s2 = process()
+
+    assert (p13.shape, p2.shape) == ((2, hidden, 256), (2, 128, hidden))
+    assert (q13.shape, q2.shape) == ((2, hidden, 2 * shard), (2, shard, hidden))
+    real = torch.cat([torch.arange(shard), 128 + torch.arange(shard)])
+    assert torch.equal(q13.view(torch.uint8), p13[..., real].view(torch.uint8))
+    assert torch.equal(s13, ps13[..., real])
+    assert torch.equal(q2.view(torch.uint8), p2[:, :shard].view(torch.uint8))
+    assert torch.equal(s2, ps2)
+
+    # Per-channel FP8 requantization rounds each value to within 1/16.
+    rows = slice(rank * shard, (rank + 1) * shard)
+    dense = scales.repeat_interleave(128, 0).repeat_interleave(128, 1)
+    got13 = (q13.float() * s13[:, 0]).transpose(1, 2)[0]
+    got2 = (q2.float() * s2[:, 0]).transpose(1, 2)[0]
+    torch.testing.assert_close(
+        got13[:shard], (gate.float() * dense)[rows], rtol=0.07, atol=0
+    )
+    torch.testing.assert_close(
+        got13[shard:], (up.float() * dense)[rows], rtol=0.07, atol=0
+    )
+    torch.testing.assert_close(
+        got2, (gate.float() * dense).t()[:, rows], rtol=0.07, atol=0
+    )
+
+
 class FakeQuant:
     """Minimal quant config for testing."""
 

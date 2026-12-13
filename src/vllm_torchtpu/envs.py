@@ -100,6 +100,7 @@ if TYPE_CHECKING:
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
+    TPU_MOE_UNPADDED_TP_SHARD: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_TOPK_WEIGHTS_FLOAT32: bool = False
@@ -826,6 +827,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Skip padded tokens from MoE, otherwise they will route like
     # real tokens and activate experts whose output is thrown away.
     "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
+    # Keep a 64-wide MoE expert TP shard unpadded in HBM: w13's gate and up
+    # halves share one 128-lane tile and w2 contracts over 64 instead of a
+    # zero-padded 128. Halves the routed experts' bytes at that width (an
+    # intermediate of 2048 at MoE TP32). Off pads every shard to a multiple of
+    # 128, as at every other width.
+    "TPU_MOE_UNPADDED_TP_SHARD": env_bool("TPU_MOE_UNPADDED_TP_SHARD"),
     # Hierarchical MoE parallelism: expert-parallel between chips,
     # tensor-parallel between the two chiplets of a chip. Off by
     # default; it helps only at low concurrency, where the MoE is
