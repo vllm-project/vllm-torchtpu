@@ -66,6 +66,7 @@ from vllm_torchtpu.tracing.annotation import TraceAnnotation
 
 if TYPE_CHECKING:
     from tpu_sync.api.torch.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.request import Request
 
@@ -95,6 +96,7 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     derive_gdn_head_geometry,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.offload import contiguous_alloc
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -178,6 +180,15 @@ _KV_PARAMS_REJECTED = "_tpu_kv_params_rejected"
 _STAGE3_LEGACY_ROUTING_FIELDS = frozenset(
     {"remote_block_ids", "remote_host", "remote_port"}
 )
+
+
+def _ascending_runs(block_ids: Sequence[int]) -> int:
+    """Runs of consecutive ascending ids in ``block_ids``."""
+    return sum(
+        1
+        for i, block_id in enumerate(block_ids)
+        if i == 0 or block_id != block_ids[i - 1] + 1
+    )
 
 
 def _select_committed_mamba_blocks(
@@ -907,14 +918,17 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
     force_raiden_connector = False
 
     @property
-    def supports_divergent_local_hybrid_hits(self) -> bool:
-        """Stage-3 suffix loads also restore the committed Mamba state."""
+    def _is_stage3_consumer(self) -> bool:
         return (
             self.use_raiden
             and not self._kv_transfer_config.is_kv_producer
             and _use_raiden_stage3_transport()
-            and _prefix_aware_load_enabled()
         )
+
+    @property
+    def supports_divergent_local_hybrid_hits(self) -> bool:
+        """Stage-3 suffix loads also restore the committed Mamba state."""
+        return self._is_stage3_consumer and _prefix_aware_load_enabled()
 
     @property
     def pp_empty_steps_droppable(self) -> bool:
@@ -1005,6 +1019,16 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_worker = worker_cls(vllm_config)
 
     # ---- Scheduler-side methods -----------------------------------------
+    def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
+        # A Stage-3 consumer with TPU_RAIDEN_CONTIGUOUS_ALLOC_SCAN_FACTOR > 1
+        # hands out fresh blocks as runs of consecutive ids, so a receive's
+        # destination pages form few long runs, whose copies coalesce.
+        if self._is_stage3_consumer:
+            contiguous_alloc.install(
+                gpu_block_pool,
+                scan_factor=tpu_envs.TPU_RAIDEN_CONTIGUOUS_ALLOC_SCAN_FACTOR,
+            )
+
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
@@ -2221,13 +2245,14 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         logger.info(
             "TPURaidenConnectorScheduler Stage-3 load req_id=%s "
             "source_req_id=%s uuid=%d num_tokens=%d skip_tokens=%d "
-            "destination_pages=%d source_controller=%s",
+            "destination_pages=%d destination_runs=%d source_controller=%s",
             request.request_id,
             source_req_id,
             uuid,
             num_tokens,
             skip_tokens,
             len(local_block_ids),
+            _ascending_runs(local_block_ids),
             src_controller_address,
         )
 

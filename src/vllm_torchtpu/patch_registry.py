@@ -93,10 +93,11 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_block_pool_lifo_free", _ACTIVE),
     Patch("vllm_torchtpu:_patch_raiden_identity_keeps_cp_interleave", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
-    # TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR: hand out a bound pool's fresh
+    # TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR and
+    # TPU_RAIDEN_CONTIGUOUS_ALLOC_SCAN_FACTOR: hand out a bound pool's fresh
     # blocks as consecutive runs (contiguous_alloc.oldest_runs). Changes only
-    # the pools the Raiden scheduler binds with contiguous_alloc.install (off
-    # by default).
+    # the pools the Raiden offload scheduler or a Raiden Stage-3 consumer binds
+    # with contiguous_alloc.install (off by default).
     # TODO(https://github.com/vllm-project/vllm/issues/71729): Remove once the
     # pinned vLLM has a BlockPool allocation-order hook (which free blocks
     # get_new_blocks hands out); pass contiguous_alloc.oldest_runs through it.

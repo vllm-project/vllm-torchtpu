@@ -339,6 +339,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_OFFLOAD_HOST_ORDER_DMA",
     # Which free blocks the scheduler hands out only (host-side).
     "TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR",
+    "TPU_RAIDEN_CONTIGUOUS_ALLOC_SCAN_FACTOR",
     # Offloading tier hit length only: whether a tier hit keeps its last chunk
     # (the offload scheduler's drafter-group flags).
     "TPU_OFFLOAD_KEEP_EAGLE_TAIL",

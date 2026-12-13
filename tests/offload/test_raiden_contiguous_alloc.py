@@ -19,17 +19,25 @@ from tests.offload.test_raiden_store_offload import (
 )
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import tpu_compiler
+from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+    TPUConnector,
+    _ascending_runs,
+)
 from vllm_torchtpu.offload import contiguous_alloc, raiden_store
 from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
 from vllm_torchtpu.offload.raiden_store import _copy_runs
 
 
-def test_flag_is_off_by_default_and_compile_ignored():
-    assert envs.TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR == 1
-    assert (
-        "TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR"
-        in tpu_compiler._TPU_COMPILE_ENV_IGNORED
-    )
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR",
+        "TPU_RAIDEN_CONTIGUOUS_ALLOC_SCAN_FACTOR",
+    ],
+)
+def test_flag_is_off_by_default_and_compile_ignored(flag):
+    assert getattr(envs, flag) == 1
+    assert flag in tpu_compiler._TPU_COMPILE_ENV_IGNORED
 
 
 def _pool():
@@ -131,6 +139,45 @@ def test_lazy_scheduler_caps_the_scan_at_the_lazy_window(monkeypatch):
     s.bind_gpu_block_pool(pool)
     assert s._lazy.gpu_block_pool is pool
     assert contiguous_alloc._bound_pools[pool] == (3, 8)
+
+
+def _bare_stage3_connector(is_kv_producer=False):
+    c = TPUConnector.__new__(TPUConnector)
+    c.use_raiden = True
+    c._kv_transfer_config = SimpleNamespace(is_kv_producer=is_kv_producer)
+    return c
+
+
+@pytest.mark.parametrize(
+    "transport, producer, factor, installed",
+    [
+        ("raiden", False, "3", True),
+        ("raiden", False, "1", False),
+        ("raiden", True, "3", False),
+        ("zmq", False, "3", False),
+    ],
+)
+def test_stage3_consumer_installs_contiguous_alloc_only_when_asked(
+    monkeypatch, transport, producer, factor, installed
+):
+    monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", transport)
+    monkeypatch.setenv("TPU_RAIDEN_CONTIGUOUS_ALLOC_SCAN_FACTOR", factor)
+    pool = _pool()
+    _bare_stage3_connector(is_kv_producer=producer).bind_gpu_block_pool(pool)
+    assert contiguous_alloc.is_installed(pool) is installed
+    if installed:
+        assert contiguous_alloc._bound_pools[pool] == (
+            3,
+            contiguous_alloc.DEFAULT_MAX_SCAN,
+        )
+
+
+@pytest.mark.parametrize(
+    "block_ids, runs",
+    [([], 0), ([7], 1), ([3, 4, 5], 1), ([3, 4, 6, 7, 2], 3), ([5, 4, 3], 3)],
+)
+def test_ascending_runs(block_ids, runs):
+    assert _ascending_runs(block_ids) == runs
 
 
 @pytest.mark.parametrize(

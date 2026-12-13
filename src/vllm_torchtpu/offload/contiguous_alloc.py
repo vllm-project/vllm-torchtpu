@@ -22,9 +22,11 @@ oldest few multiples of the request, the longest runs of consecutive ids:
 eviction stays among the oldest free blocks, only their order changes.
 `patch_block_pool` (a `patch_registry` entry) wraps vLLM's
 `BlockPool.get_new_blocks` once per process; the wrapper changes only pools
-that the Raiden offload scheduler binds with `install`, which it does when
-`TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR` is above 1 (off by default). Any
-other pool goes straight to vLLM's method.
+bound with `install`: by the Raiden offload scheduler when
+`TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR` is above 1, and by a Raiden
+Stage-3 consumer (P/D decode) when `TPU_RAIDEN_CONTIGUOUS_ALLOC_SCAN_FACTOR`
+is above 1 (both off by default). Any other pool goes straight to vLLM's
+method.
 """
 
 from __future__ import annotations

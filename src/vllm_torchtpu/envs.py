@@ -368,6 +368,7 @@ if TYPE_CHECKING:
     TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN: bool = False
     TPU_OFFLOAD_HOST_ORDER_DMA: bool = False
     TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR: int = 1
+    TPU_RAIDEN_CONTIGUOUS_ALLOC_SCAN_FACTOR: int = 1
     VLLM_TORCHTPU_IPC_KEY: str = ""
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
@@ -2852,6 +2853,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # into them coalesce. 1 (default) leaves the pool alone. Host-only.
     "TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR": env_int(
         "TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR", 1
+    ),
+    # Raiden P/D consumer: above 1, the scheduler's block pool hands out fresh
+    # blocks as the longest runs of consecutive ids among the oldest
+    # min(factor x n, max(n, 1024)) free blocks (offload/contiguous_alloc.py),
+    # so a Stage-3 receive's host-to-device copies coalesce across pages.
+    # 1 (default) leaves the pool alone. Host-only. Not with lazy offload on
+    # the same engine: this binding scans past the lazy window, whichever
+    # connector binds the pool first.
+    "TPU_RAIDEN_CONTIGUOUS_ALLOC_SCAN_FACTOR": env_int(
+        "TPU_RAIDEN_CONTIGUOUS_ALLOC_SCAN_FACTOR", 1
     ),
     # Secret for the KV-transfer IPC socket; "" derives one from the host.
     # Read raw, not through env_str: a secret's bytes must not be trimmed.
