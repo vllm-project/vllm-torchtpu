@@ -284,11 +284,16 @@ def test_sample_tokens_finishes_the_step_in_order(method, is_async, verify):
         events.append("pin")
         return drafts
 
-    source = ([torch.tensor([7, 8])], {0: 0}, None, {0: 1})
+    # Both real assemblers return a rejected count (the bootstrap's is
+    # zeros), so the source is padded to max_num_reqs * (1 + K) tokens.
+    rejected = torch.zeros(1, dtype=torch.int32)
 
-    def assemble(*_args):
-        events.append("source")
-        return source
+    def assembler(event):
+        def assemble(*_args):
+            events.append(event)
+            return [torch.tensor([7, 8])], {0: 0}, rejected, {0: 1}
+
+        return assemble
 
     def placeholders(discard, seq_lens, indices, num_drafts=None):
         rows = [(row, req_id, seq_len) for row, _state, seq_len, req_id in seq_lens]
@@ -298,8 +303,9 @@ def test_sample_tokens_finishes_the_step_in_order(method, is_async, verify):
     runner = _fake_runner(method, is_async, verify, propose)
     runner._modify_prev_results = lambda: events.append("apply")
     runner._sync_replicated_drafts_across_tp = pin
-    runner._assemble_async_spec_substitution = assemble
-    runner._assemble_async_prefill_bootstrap = assemble
+    runner.max_num_reqs = 2
+    runner._assemble_async_spec_substitution = assembler("spec source")
+    runner._assemble_async_prefill_bootstrap = assembler("bootstrap source")
     runner._update_placeholder = placeholders
     connector = _recording_connector(events)
     with (
@@ -328,8 +334,10 @@ def test_sample_tokens_finishes_the_step_in_order(method, is_async, verify):
     parked = runner._pre_async_results
     expected = ["apply", *drafter, "save", "poll", "clear", "pin"]
     if method:
-        expected += ["source", ("placeholders", [], rows, {0: 0}, {0: 1})]
-        assert parked.next_tokens_tpu.tolist() == [7, 8]
+        source = "spec source" if verify else "bootstrap source"
+        expected += [source, ("placeholders", [], rows, {0: 0}, {0: 1})]
+        assert parked.next_tokens_tpu.tolist() == [7, 8, 0, 0]
+        assert parked.spec_decode_num_rejected_tokens is rejected
     else:
         expected += [("placeholders", [], rows, {0: 0}, None)]
     assert events == expected
