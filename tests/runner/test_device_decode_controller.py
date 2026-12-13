@@ -486,6 +486,7 @@ def test_stock_steps_write_their_outcome_into_the_slots(monkeypatch, async_sched
         ({"prompt_logprobs": 1}, "prompt_logprobs"),
         ({"min_tokens": 3, "stop_token_ids": [5]}, "min_tokens"),
         ({"allowed_token_ids": [1, 2, 3]}, "unsupported_sampling"),
+        ({"logprob_token_ids": [1, 2]}, "unsupported_sampling"),
     ],
     ids=[
         "min_p",
@@ -495,6 +496,7 @@ def test_stock_steps_write_their_outcome_into_the_slots(monkeypatch, async_sched
         "prompt_logprobs",
         "min_tokens",
         "allowed_token_ids",
+        "logprob_token_ids",
     ],
 )
 def test_sampling_the_head_cannot_apply_runs_on_the_stock_path(
@@ -696,6 +698,20 @@ def test_a_row_with_tokens_left_to_compute_runs_on_the_stock_path(monkeypatch):
     assert controller._plan_step(output, 1) == SLOT_NOT_READY
 
 
+def test_a_full_logprobs_batch_runs_on_the_stock_path(monkeypatch):
+    """A step that asks for full logprobs (logprobs=-1) runs on the stock
+    path, as with the flag off. The input batch stores such a request's
+    width as the vocab size, so the test sets -1, the value the stock
+    path checks for, on the batch."""
+    engine, output = _decode_ready_step(monkeypatch)
+    runner, controller = engine.runner, engine.controller
+    runner._update_states(output)
+    controller.on_states_updated(output)
+    assert not isinstance(controller._plan_step(output, 1), str)
+    runner.input_batch.num_logprobs["a"] = -1
+    assert controller._plan_step(output, 1) == controller_mod.UNSUPPORTED_SAMPLING
+
+
 @pytest.mark.parametrize(
     ("field", "value", "reason"),
     [
@@ -715,6 +731,8 @@ def test_structured_output_encoder_and_kv_steps_run_on_the_stock_path(
     assert not isinstance(controller._plan_step(output, 1), str)
     setattr(output, field, value)
     assert controller._plan_step(output, 1) == reason
+    # Only the KV connector step also turns device steps off.
+    assert controller.enabled == (field != "kv_connector_metadata")
 
 
 @pytest.mark.parametrize("tensor_parallel_size", [1, 2])

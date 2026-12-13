@@ -88,6 +88,8 @@ def test_device_steps_sample_what_the_stock_path_samples(monkeypatch, async_sche
     device = SimEngine(monkeypatch, async_scheduling=async_scheduling, device=True)
     stock = SimEngine(monkeypatch, async_scheduling=async_scheduling, device=True)
     # The reference takes the stock path every step, with the keyed noise.
+    # Both engines draw that same noise, so a wrong draw would not show
+    # here; test_device_decode_rng.py checks the draws against vLLM MRV2's.
     monkeypatch.setattr(stock.controller, "try_execute", lambda *_args: False)
     engines = Lockstep(device, stock)
     # Prefill, decode; a request joins (a mixed step); a request is aborted
