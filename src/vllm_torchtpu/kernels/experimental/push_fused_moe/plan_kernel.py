@@ -36,6 +36,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     off_shard_slab_row,
     pow2_shift,
 )
+from vllm_torchtpu.kernels.quantized_matmul import shared_expert
 
 LANES = 128
 
@@ -524,6 +525,48 @@ def _store_flat(o, flat, n):
         o[pl.ds(r * LANES, w)] = part[0, :w]
 
 
+def kernel_table_shapes(ep, g):
+    """Shapes of the tables an expert kernel built with `tables_in_hbm` copies
+    into SMEM (store_kernel_tables): (visit, counts) -- all its weight
+    prefetch reads -- then (the five [ep, g] kernel tables, expert rows, slab
+    base, segment table, dispatch meta). Every [ep, g] or [8, ep] table is
+    a whole [ep, 128] / [8, 128] tile and every vector a whole number of
+    lanes, so each is one DMA and reads as its scalar-prefetched form did."""
+    i32 = jnp.int32
+    flat = lambda n: jax.ShapeDtypeStruct((_align(n, LANES),), i32)  # noqa: E731
+    tile = jax.ShapeDtypeStruct((ep, LANES), i32)
+    first = (flat(g), jax.ShapeDtypeStruct((8, LANES), i32))
+    rest = (tile,) * 5 + (flat(g), flat(g), flat(3 * g * ep), flat(2 * g + 3))
+    return first, rest
+
+
+def store_kernel_tables(t, first, rest, plan_refs, moved_ref=None, flags=None,
+                        *, ep, g):  # fmt: skip
+    """Store `_tables`' outputs where an expert kernel built with
+    `tables_in_hbm` reads them: `first` and `rest` refs of
+    kernel_table_shapes' shapes, the plan's bases lane-tiled into plan_refs
+    (`_table_out_shapes`' padded_plan) and the copy-choice flags into
+    moved_ref."""
+    visit_o, counts_o = first
+    visit_o[...] = t["small"][1][0]
+    counts_o[...] = t["counts"][:8]
+    *kt_o, rows_o, base_o, seg_o, meta_o = rest
+    for o, part in zip(kt_o, t["kernel_tables"]):
+        o[...] = part[:ep]
+    rows_o[...] = t["small"][3][0]
+    base_o[...] = t["small"][4][0]
+    rows = [part[e : e + 1] for part in t["seg"] for e in range(g)]
+    _store_flat(seg_o, _flatten_row_list(rows, ep, 3 * g * ep), 3 * g * ep)
+    meta_o[...] = t["small"][0][0]
+    pos_o, mir_o, run_o = plan_refs
+    for o, tile in ((pos_o, t["plan"][0]), (mir_o, t["plan"][1])):
+        for r, part in enumerate(_flatten_rows(tile, g, ep * g)):
+            o[pl.ds(r, 1), :] = part
+    run_o[...] = t["plan"][2][:ep]
+    if moved_ref is not None:
+        moved_ref[...] = flags
+
+
 def _table_out_shapes(ep, g, padded_plan=False):
     """`padded_plan`: the plan's bases lane-tiled, as pair_tables_values
     reads them ([ceil(ep * g / 128), 128] and [ep, 128])."""
@@ -584,7 +627,7 @@ def _relane_counts(cnt, r3_ref, *, count_at, g):
         r3_ref[:, d, :] = jnp.where(lane < g, lo, 0)
 
 
-def _count_rows(count_at, ep, g):
+def count_rows(count_at, ep, g):
     """(first row, rows) of the payload slab holding the e_total count words."""
     r_lo = count_at // LANES
     return r_lo, (count_at + ep * g - 1) // LANES - r_lo + 1
@@ -646,24 +689,20 @@ def _issue_row_copies(src_hbm, dst_hbm, idx_sm, gsem, n_rows, scatter=False):
     lax.fori_loop(0, n_rows, one, jnp.int32(0), unroll=8)
 
 
-def _tables_after_exchange(
-    me, out_hbm, dst_hbm, seg3_vm, outs, csem, gsem, cnt_vm, r3_vm, *, g,
-    replicas=0, moved_o=None, padded_plan=False, **kw
+def exchange_tables_values(
+    me, cnt, seg3_vm, r3_vm, *, count_at, ep, g, n_pre, tile_m, light_prepush=0,
+    replicas=0,
 ):  # fmt: skip
-    """Every peer's row has landed in out_hbm; the row copies may still be in
-    flight, and the tables are built meanwhile from the exchanged counts.
-    `kw`: count_at and _tables' ep, n_pre, tile_m, light_prepush. With
-    `replicas`, `_copy_choice` first moves the chosen copies' runs; the plan's
-    arrival and mirror bases are then given per primary slot (the payload's
-    ids, `_pull_moved`) and moved_o [1, 128] gets `_moved_flags`."""
-    count_at = kw.pop("count_at")
-    ep = kw["ep"]
-    r_lo, n_cnt = _count_rows(count_at, ep, g)
-    cp = pltpu.make_async_copy(out_hbm.at[:, pl.ds(r_lo, n_cnt), :], cnt_vm, csem)
-    cp.start()
-    cp.wait()
-    _relane_counts(cnt_vm[...], r3_vm, count_at=count_at - r_lo * LANES, g=g)
-    seg3 = seg3_vm[...]
+    """`_tables` from the exchanged count words, for any kernel to run: cnt
+    [ep, rows, 128] holds every source's count section from word count_at,
+    seg3_vm [ep, 128] this shard's run starts (None: `_run_starts` of its
+    own count section), r3_vm an [ep, ep, 128] VMEM scratch. With
+    `replicas`, `_copy_choice` first moves the chosen copies' runs; the
+    plan's arrival and mirror bases are then given per primary slot (the
+    payload's ids, `_pull_moved`). Returns (tables, `_moved_flags` [1, 128]
+    or None)."""
+    _relane_counts(cnt, r3_vm, count_at=count_at, g=g)
+    seg3 = _run_starts(r3_vm, me, ep=ep, g=g) if seg3_vm is None else seg3_vm[...]
     moved = None
     if replicas:
         rows, seg3, moved = _copy_choice(
@@ -671,14 +710,51 @@ def _tables_after_exchange(
         )
         for s, x in enumerate(rows):
             r3_vm[s] = x
-    t = _tables(r3_vm[...], seg3, me, g=g, **kw)
+    t = _tables(r3_vm[...], seg3, me, ep=ep, g=g, n_pre=n_pre, tile_m=tile_m,
+                light_prepush=light_prepush)  # fmt: skip
+    if not replicas:
+        return t, None
+    rb, mb, run = t["plan"]
+    pull = functools.partial(_pull_moved, moved=moved, ep=ep, g=g, replicas=replicas)
+    t["plan"] = (pull(rb), pull(mb), run)
+    return t, _moved_flags(moved, ep=ep, replicas=replicas)
+
+
+def _run_starts(r3_vm, me, *, ep, g):
+    """Shard me's segment starts [d, 128] (lane e of row d: its pairs on
+    experts before d * g + e, the expert-sorted local order's run starts),
+    from its own count section r3_vm[me]."""
+    lane = lax.broadcasted_iota(jnp.int32, (ep, LANES), 1)
+    row = lax.broadcasted_iota(jnp.int32, (ep, LANES), 0)
+    mine = _sel(lane < g, r3_vm[me])
+    totals = jnp.sum(mine, 1, keepdims=True)  # [d, 1]
+    above = jnp.zeros((ep, 1), jnp.int32)
+    for d in range(ep - 1):
+        above = above + _sel(row[:, :1] > d, totals[d : d + 1])
+    return _sel(lane < g, above + _lane_excl_cumsum(mine))
+
+
+def _tables_after_exchange(
+    me, out_hbm, dst_hbm, seg3_vm, outs, csem, gsem, cnt_vm, r3_vm, *, g,
+    replicas=0, moved_o=None, padded_plan=False, **kw
+):  # fmt: skip
+    """Every peer's row has landed in out_hbm; the row copies may still be in
+    flight, and the tables are built meanwhile from the exchanged counts.
+    `kw`: count_at and _tables' ep, n_pre, tile_m, light_prepush. With
+    `replicas` moved_o [1, 128] gets the copy choice's flags (see
+    exchange_tables_values)."""
+    count_at = kw.pop("count_at")
+    ep = kw["ep"]
+    r_lo, n_cnt = count_rows(count_at, ep, g)
+    cp = pltpu.make_async_copy(out_hbm.at[:, pl.ds(r_lo, n_cnt), :], cnt_vm, csem)
+    cp.start()
+    cp.wait()
+    t, flags = exchange_tables_values(
+        me, cnt_vm[...], seg3_vm, r3_vm, count_at=count_at - r_lo * LANES,
+        g=g, replicas=replicas, **kw,
+    )  # fmt: skip
     if replicas:
-        rb, mb, run = t["plan"]
-        pull = functools.partial(
-            _pull_moved, moved=moved, ep=ep, g=g, replicas=replicas
-        )
-        t["plan"] = (pull(rb), pull(mb), run)
-        moved_o[...] = _moved_flags(moved, ep=ep, replicas=replicas)
+        moved_o[...] = flags
     _store_tables(t, outs, ep=ep, g=g, padded_plan=padded_plan)
     if dst_hbm is not None:
         pltpu.make_async_copy(dst_hbm, dst_hbm, gsem).wait()
@@ -708,7 +784,7 @@ def _build_exchange_rows_tables(
     copy_rows=True,
 ):
     slab_rows = tx._slab_rows(width)
-    n_cnt = _count_rows(count_at, ep, g)[1]
+    n_cnt = count_rows(count_at, ep, g)[1]
     table_kw = dict(
         g=g,
         count_at=count_at,
@@ -872,7 +948,7 @@ def _build_exchange_rows_tables_split(
     payload_pair_rows=1,
 ):
     slab_rows = tx._slab_rows(width)
-    n_cnt = _count_rows(count_at, ep, g)[1]
+    n_cnt = count_rows(count_at, ep, g)[1]
     table_kw = dict(
         g=g,
         count_at=count_at,
@@ -1097,6 +1173,106 @@ def build_exchange_rows_tables_split(
         None if dispatch_slab is None else tuple(dispatch_slab),
         int(payload_pair_rows),
     )
+
+
+def exchange_done_side(
+    handle, rows, *, ep, count_at, e_total, tile_m, light_prepush=0, replicas=0
+):  # fmt: skip
+    """build_exchange_rows_tables_split's done call (with `dispatch_slab`) as
+    work for the chip-pair shared gate_up kernel to run while it waits on its
+    weight windows (shared_expert.PairSideWork): it waits the exchange,
+    builds the tables and copies each into an HBM output, in the layout an
+    expert kernel built with `tables_in_hbm` copies into SMEM itself
+    (kernel_table_shapes). The done call's tables were VMEM outputs, which XLA
+    evicts to HBM by a copy each for the expert kernel's scalar prefetch.
+    Takes start's `handle` once, like done. Returns (the side work, unpack):
+    unpack(its outputs) -> (the copied rows, the eleven tables, the pair
+    tables' operands: the exchanged payload, the plan's arrival / mirror /
+    run bases and, with `replicas`, the copy choice's flags)."""
+    g = e_total // ep
+    if g > LANES or ep > LANES or 2 * g + 3 > LANES:
+        raise ValueError(f"the table kernel takes g_local, ep <= {LANES}")
+    replicas = _replicas(replicas, ep, g)
+    (_, x_slab, out, gathered, sems), _ = handle
+    r_lo, n_cnt = count_rows(count_at, ep, g)
+    first, rest = kernel_table_shapes(ep, g)
+    plan = _table_out_shapes(ep, g, padded_plan=True)[-3:]
+    tables = first + rest + plan + _moved_out_shapes(replicas)
+    hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
+    kw = dict(
+        count_at=count_at - r_lo * LANES,
+        ep=ep,
+        g=g,
+        n_pre=0,
+        tile_m=tile_m,
+        light_prepush=light_prepush,
+        replicas=replicas,
+    )
+
+    def body(me, ins, outs, scratch):
+        """A generator (PairSideWork): the counts' copy is left in flight
+        across a weight window, the tables' copies to HBM across another."""
+        x_hbm = ins[0]
+        out_hbm, dst_hbm, *tabs = outs  # ins[2:4], aliased
+        cnt_vm, r3_vm, *stage, csem, tsem = scratch
+        send_sem, recv_sem, lsem, gsem = (ins[4].at[i] for i in range(_N_SPLIT_SEMS))
+        tx._exchange_wait(ep, me, x_hbm, out_hbm, send_sem, recv_sem, lsem)
+        cp = pltpu.make_async_copy(out_hbm.at[:, pl.ds(r_lo, n_cnt), :], cnt_vm, csem)
+        cp.start()
+        yield
+        cp.wait()
+        t, flags = exchange_tables_values(me, cnt_vm[...], None, r3_vm, **kw)
+        n_first = len(first)
+        store_kernel_tables(
+            t,
+            stage[:n_first],
+            stage[n_first : n_first + len(rest)],
+            stage[n_first + len(rest) : n_first + len(rest) + 3],
+            stage[-1] if replicas else None,
+            flags,
+            ep=ep,
+            g=g,
+        )
+        copies = [pltpu.make_async_copy(a, b, tsem) for a, b in zip(stage, tabs)]
+        for c in copies:
+            c.start()
+        yield
+        for c in copies:
+            c.wait()
+        pltpu.make_async_copy(dst_hbm, dst_hbm, gsem).wait()
+
+    # Pinned in HBM, where start left them: XLA would stage an operand that
+    # fits into VMEM by a copy of its own. The two buffers peers and copies
+    # are still writing are aliased to outputs, which keeps them in place.
+    pin = functools.partial(pltpu.with_memory_space_constraint, memory_space=pltpu.HBM)
+    side = shared_expert.PairSideWork(
+        operands=(pin(x_slab), pin(rows), out, gathered, sems),
+        in_specs=(hbm,) * 4 + (_SEM,),
+        # The tables in HBM, where the expert kernel copies them from: XLA
+        # places a plain output in VMEM and evicts it by a copy.
+        out_shape=(
+            jax.ShapeDtypeStruct(out.shape, out.dtype),
+            jax.ShapeDtypeStruct(gathered.shape, gathered.dtype),
+        )
+        + tuple(pltpu.HBM(t.shape, t.dtype) for t in tables),
+        out_specs=(hbm,) * (2 + len(tables)),
+        scratch=(
+            pltpu.VMEM((ep, n_cnt, LANES), jnp.int32),
+            pltpu.VMEM((ep, ep, LANES), jnp.int32),
+            *(pltpu.VMEM(t.shape, t.dtype) for t in tables),
+            pltpu.SemaphoreType.DMA,
+            pltpu.SemaphoreType.DMA,
+        ),
+        aliases={2: 0, 3: 1},
+        body=body,
+    )
+
+    def unpack(side_out):
+        out_o, gathered_o, *tabs = side_out
+        n = len(first) + len(rest)
+        return gathered_o, tuple(tabs[:n]), (out_o, *tabs[n:])
+
+    return side, unpack
 
 
 def _local_route_kernel(

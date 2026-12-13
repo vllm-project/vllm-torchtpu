@@ -594,6 +594,81 @@ def test_fused_pair_tables_are_bit_exact(replicas, busy, rows, routed, topk):
         np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
 
 
+@pytest.mark.parametrize("rows,routed", [(16, 6), (32, 30)])
+@pytest.mark.parametrize("busy", [3, EP], ids=["three_busy", "all_busy"])
+@pytest.mark.parametrize("replicas", [0, 2])
+def test_exchange_done_in_the_shared_gate_up_is_bit_exact(replicas, busy, rows, routed):
+    """With exchange_done_in_shared the chip-pair shared gate_up kernel is the
+    split exchange's done call too (plan_kernel.exchange_done_side) and the
+    expert kernel copies the tables it left in HBM: the output equals the
+    layer whose done call is a kernel of its own, and the XLA-tables
+    layer's, bit for bit, at the decode sizes whose pair tables the expert
+    kernel builds."""
+    from vllm_torchtpu.distributed.ep_mesh import mesh_chip_groups
+    from vllm_torchtpu.kernels.quantized_matmul.shared_expert import _FP8_MAX
+
+    mesh = _mesh()
+    primaries = FP4_SHAPE["e_total"] // EP
+    weights = _fp4_weights(mesh, 71, rhs_qb=512, **FP4_SHAPE)
+    shard = NamedSharding(mesh, P(AXIS))
+    repl = NamedSharding(mesh, P())
+    if replicas:
+        src = jnp.asarray(_replica_slot_source(primaries, replicas, EP))
+        weights = tuple(
+            jax.device_put(jnp.take(w, src, axis=0), shard) for w in weights
+        )
+    # 768: the chip-pair gate_up's window (shared_expert.PAIR_WIDTH).
+    hidden, n = FP4_SHAPE["hidden"], 768
+    tokens = EP * rows
+    rng = np.random.default_rng(73)
+
+    def w(shape):
+        raw = np.clip(rng.normal(0, 64, shape), -_FP8_MAX, _FP8_MAX)
+        return jax.device_put(jnp.asarray(raw, jnp.float32).astype(FP8), repl)
+
+    def scl(size):
+        return jax.device_put(
+            rng.uniform(0.5, 1.5, size).astype(np.float32) * 1e-3, repl
+        )
+
+    shared = (w((hidden, 2 * n)), scl(2 * n), w((n, hidden)), scl(hidden))
+    x, _ = _inputs(
+        mesh, 75, hidden=hidden, e_logical=FP4_SHAPE["e_total"], tokens=tokens
+    )
+    g = np.full((tokens, FP4_SHAPE["e_total"]), -np.inf, np.float32)
+    for r in range(EP - busy, EP):
+        for i in range(routed):
+            row = r * rows + i
+            g[row] = rng.normal(0, 1, FP4_SHAPE["e_total"])
+            if i % 2:
+                g[row, :primaries] += 8.0
+    gating = jax.device_put(g, shard)
+    common = dict(
+        topk=TOPK, renormalize=True, mesh=mesh, capacity=CAPACITY,
+        weight_format=WeightFormat.FP4, rhs_qb=512, sharded_plan=True,
+        scoring_fn="sqrtsoftplus", routed_scaling_factor=2.5,
+        act_fn="silu_and_mul_with_clamp", sc_prepush=2, tc_exchange=True,
+        exchange_row_gather=True, table_kernel=True, exchange_tables=True,
+        kernel_plan_tables=True, onehot_scale_slab=True,
+        split_exchange=True, shared_expert=shared, shared_limit=10.0,
+        shared_output_scale=1.5, replica_slots=replicas,
+        shared_chip_pairs=mesh_chip_groups(mesh),
+    )  # fmt: skip
+
+    def layer(x, gating, fused, done):
+        return fused_ep_moe_push(
+            x, *weights, gating, fused_pair_tables=fused, pair_kernel=fused,
+            exchange_done_in_shared=done, **common,
+        )  # fmt: skip
+
+    run = jax.jit(layer, static_argnums=(2, 3), compiler_options=_AS_SERVED)
+    want = np.asarray(run(x, gating, False, False))
+    for fused, done in ((True, False), (True, True)):
+        got = np.asarray(run(x, gating, fused, done))
+        assert np.isfinite(got.astype(np.float32)).all()
+        np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+
+
 @pytest.mark.parametrize("width", [384, 1029])
 def test_tc_exchange_all_gather_equals_lax_all_gather(width):
     mesh = _mesh()

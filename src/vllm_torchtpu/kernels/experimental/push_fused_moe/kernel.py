@@ -170,6 +170,7 @@ def _build_push_moe_kernel(
     occupied_slots=None,
     density_rows_alloc=None,
     pair_tables=None,
+    tables_in_hbm=False,
 ):
     """Build the pallas_call and the function that invokes it.
 
@@ -235,6 +236,13 @@ def _build_push_moe_kernel(
     `dispatch_slab`), so every peer they reach already holds them. It
     returns (arrivals, arrival scales, packed combine table: the arrival row,
     mirror sublane and lane of each routed pair, see combine_table_words).
+
+    `tables_in_hbm`, with `pair_tables`: the dispatch and shard tables are HBM
+    operands in plan_kernel.kernel_table_shapes' layout (as
+    plan_kernel.exchange_done_side writes them) that the kernel copies into
+    SMEM itself, the visit list and counts first, rather than scalar
+    prefetch, which waits for every table before the body: the weight stream
+    starts once those two have landed, the rest landing under it.
 
     `single_barrier=True` opens with the first phase of the all-pairs entry
     barrier only. The second phase guards the barrier semaphore against a
@@ -527,6 +535,10 @@ def _build_push_moe_kernel(
     # The dispatch slab is an operand where someone else allocated it: the
     # SparseCore pre-push, or (pair_tables) the routing exchange's start.
     slab_operand = sc_prepush > 0 or fused_tables
+    if tables_in_hbm:
+        if not fused_tables:
+            raise ValueError("HBM tables come with the in-kernel pair tables")
+        tab_first, tab_rest = plan_kernel.kernel_table_shapes(ep, g_local)
 
     def kernel(*refs):
         it = iter(refs)
@@ -549,28 +561,33 @@ def _build_push_moe_kernel(
         # scalar-prefetched table pads every row to a full lane tile in SMEM,
         # so the long axis goes on the lanes (20 KB of entry DMA for the five
         # in place of 143 KB at g_local 52).
-        (commit_start_sm, commit_len_sm, contrib_off_sm, push_dst_sm) = (
-            next(it) for _ in range(N_TRANSPORT_TABLES)
-        )
-        # Row-unit push table, from shard_push_tables_in_rows (transposed).
-        (true_rows_sm,) = (next(it) for _ in range(N_PUSH_TABLES))
-        # (rows, base) i32 [G] row-unit tables from shard_expert_slabs.
-        (expert_rows_sm, expert_base_sm) = (next(it) for _ in range(N_SLAB_TABLES))
-        # visit_sm[visit_i] is the real expert at compacted step visit_i.
-        visit_sm = next(it)
-        # The five counts, each still spread over the expert-parallel axis.
-        counts_sm = next(it)
-        # This shard's expert-parallel index, as data rather than
-        # `lax.axis_index` -- see N_RANK_TABLES.
-        rank_sm = next(it)
-        # Segment table, entry v * ep + d = destination d's v-th visited
-        # expert: [dest << 24 | local expert << 16 | rows (S), source row in
-        # lhs (S), destination slab row (S)], S = ep * g_local.
-        dpairs_sm = next(it)
-        # [visit positions (1), unused (g_local), receive rows by local
-        #  expert (g_local), remote rows this TensorCore pushes (1), rows
-        #  sent (1)].
-        dmeta_sm = next(it)
+        if tables_in_hbm:
+            # Only the rank is prefetched: the tables are HBM operands copied
+            # into SMEM scratch (unpacked with the scratch) at entry.
+            rank_sm = next(it)
+        else:
+            (commit_start_sm, commit_len_sm, contrib_off_sm, push_dst_sm) = (
+                next(it) for _ in range(N_TRANSPORT_TABLES)
+            )
+            # Row-unit push table, from shard_push_tables_in_rows (transposed).
+            (true_rows_sm,) = (next(it) for _ in range(N_PUSH_TABLES))
+            # (rows, base) i32 [G] row-unit tables from shard_expert_slabs.
+            (expert_rows_sm, expert_base_sm) = (next(it) for _ in range(N_SLAB_TABLES))
+            # visit_sm[visit_i] is the real expert at compacted step visit_i.
+            visit_sm = next(it)
+            # The five counts, each still spread over the expert-parallel axis.
+            counts_sm = next(it)
+            # This shard's expert-parallel index, as data rather than
+            # `lax.axis_index` -- see N_RANK_TABLES.
+            rank_sm = next(it)
+            # Segment table, entry v * ep + d = destination d's v-th visited
+            # expert: [dest << 24 | local expert << 16 | rows (S), source row in
+            # lhs (S), destination slab row (S)], S = ep * g_local.
+            dpairs_sm = next(it)
+            # [visit positions (1), unused (g_local), receive rows by local
+            #  expert (g_local), remote rows this TensorCore pushes (1), rows
+            #  sent (1)].
+            dmeta_sm = next(it)
 
         def count(row):
             """Close one count's reduction on the scalar core.
@@ -585,14 +602,15 @@ def _build_push_moe_kernel(
                 total = total + counts_sm[row, d]
             return total
 
-        # Consumed at the head and all through the visit loop, so it is
-        # closed once here. The transport totals are closed in the drain
-        # instead, where they are read, because that is the end of the
-        # kernel and their arithmetic has everything before it to hide in.
-        n_visit = count(host.COUNT_VISITS)
-        # No destination visits an expert at or past this position, so every
-        # segment there is empty and the dispatch loops stop at it.
-        n_pos = dmeta_sm[0]
+        if not tables_in_hbm:
+            # Consumed at the head and all through the visit loop, so it is
+            # closed once here. The transport totals are closed in the drain
+            # instead, where they are read, because that is the end of the
+            # kernel and their arithmetic has everything before it to hide in.
+            n_visit = count(host.COUNT_VISITS)
+            # No destination visits an expert at or past this position, so every
+            # segment there is empty and the dispatch loops stop at it.
+            n_pos = dmeta_sm[0]
         # lhs_hbm is this shard's own rows sorted by global expert, the
         # source of every dispatch push. The wire never ships the topk
         # weight, so it is not an operand.
@@ -629,6 +647,8 @@ def _build_push_moe_kernel(
             w2_hbm = w2_hbm.bitcast(jnp.uint32)
         if slab_operand:
             next(it)  # slab_in, aliased to dispatch_hbm (output 4)
+        if tables_in_hbm:
+            tab_hbm = [next(it) for _ in tab_first + tab_rest]
         if fused_tables:
             # The pair tables' inputs: the exchanged payload, the plan's
             # arrival / mirror / run bases and the copy-choice flags.
@@ -694,6 +714,15 @@ def _build_push_moe_kernel(
             slab_vm = next(it)
             ctab_vm = next(it)
             pt_sem = next(it)
+        if tables_in_hbm:
+            visit_sm, counts_sm = (next(it) for _ in tab_first)
+            (commit_start_sm, commit_len_sm, contrib_off_sm, push_dst_sm,
+             true_rows_sm, expert_rows_sm, expert_base_sm, dpairs_sm,
+             dmeta_sm) = (next(it) for _ in tab_rest)  # fmt: skip
+            tab_sm = (visit_sm, counts_sm, commit_start_sm, commit_len_sm,
+                      contrib_off_sm, push_dst_sm, true_rows_sm, expert_rows_sm,
+                      expert_base_sm, dpairs_sm, dmeta_sm)  # fmt: skip
+            tab_sems = next(it)  # the first tables, the rest
         ls_src = slab_vm if fused_tables else ls_hbm
 
         me = rank_sm[0, 0]
@@ -791,6 +820,29 @@ def _build_push_moe_kernel(
                 @pl.when(jnp.int32(b) < n_visit)
                 def _(b=b):
                     weight_starts(visit_sm[b], b)
+
+        if tables_in_hbm:
+            # Only says this shard is inside the call, so it goes out before
+            # anything is waited for: the peers' barrier waits end sooner.
+            barrier_sem = pltpu.get_barrier_semaphore()
+            for i in range(ep):
+                pl.semaphore_signal(
+                    barrier_sem,
+                    inc=1,
+                    device_id=(jnp.int32(i),),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+            # Each group on its own semaphore, which counts bytes: every copy
+            # of a group has landed once all its waits return.
+            tab_copies = [
+                pltpu.make_async_copy(src, dst, tab_sems.at[int(k >= len(tab_first))])
+                for k, (src, dst) in enumerate(zip(tab_hbm, tab_sm))
+            ]
+            for c in tab_copies:
+                c.start()
+            for c in tab_copies[: len(tab_first)]:
+                c.wait()
+            n_visit = count(host.COUNT_VISITS)
 
         prologue()
 
@@ -1593,13 +1645,19 @@ def _build_push_moe_kernel(
             # waits for that barrier: its signals go out first, and the
             # first window and the scale slab are built while they travel.
             barrier_sem = pltpu.get_barrier_semaphore()
-            for i in range(ep):
-                pl.semaphore_signal(
-                    barrier_sem,
-                    inc=1,
-                    device_id=(jnp.int32(i),),
-                    device_id_type=pl.DeviceIdType.MESH,
-                )
+            if tables_in_hbm:
+                # Signalled at entry; the dispatch reads the rest of the tables.
+                for c in tab_copies[len(tab_first) :]:
+                    c.wait()
+                n_pos = dmeta_sm[0]
+            else:
+                for i in range(ep):
+                    pl.semaphore_signal(
+                        barrier_sem,
+                        inc=1,
+                        device_id=(jnp.int32(i),),
+                        device_id_type=pl.DeviceIdType.MESH,
+                    )
             dispatch_issue(0, jnp.minimum(min(dispatch_ahead, g_local), n_pos))
             for c in pt_copies():
                 c.wait()
@@ -1892,6 +1950,12 @@ def _build_push_moe_kernel(
             pltpu.VMEM((ctab_words,), jnp.int32),  # ctab_vm
             pltpu.SemaphoreType.DMA,  # pt_sem
         ]
+    n_tab_inputs = 0
+    if tables_in_hbm:
+        tab_shapes = tab_first + tab_rest
+        n_tab_inputs = len(tab_shapes)
+        scratch += [pltpu.SMEM(t.shape, t.dtype) for t in tab_shapes]
+        scratch += [pltpu.SemaphoreType.DMA((2,))]  # tab_sems
     # The sorted rows, the two weight slabs and the dispatch slab are always
     # operands; the activation row scale, the two weight scale tables and the
     # two bias tables are there only where the build has them.
@@ -1901,6 +1965,7 @@ def _build_push_moe_kernel(
         + N_WEIGHT_SLABS
         + int(has_act_scale and not fused_tables)
         + len(pt_shapes)
+        + n_tab_inputs
         + N_SCALE_TABLES * int(has_scales)
         + int(has_w1_bias)
         + int(has_w2_bias)
@@ -1964,11 +2029,13 @@ def _build_push_moe_kernel(
             f"{'' if dispatch_ahead == 1 else f'_da{dispatch_ahead}'}"
             f"{'_1b' if single_barrier else ''}"
             f"{'_pt' if fused_tables else ''}"
+            f"{'_ht' if tables_in_hbm else ''}"
         )
+        n_prefetch_call = 1 if tables_in_hbm else n_prefetch
         return pl.pallas_call(
             kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=n_prefetch,
+                num_scalar_prefetch=n_prefetch_call,
                 in_specs=[hbm] * n_inputs
                 + [pl.BlockSpec(memory_space=pltpu.MemorySpace.SEMAPHORE)]
                 * fused_tables,
@@ -1980,7 +2047,9 @@ def _build_push_moe_kernel(
             # The slab operand (last but the pair tables' inputs) is the
             # dispatch slab (output 4): rows pushed before the call stay put.
             input_output_aliases=(
-                {n_prefetch + n_inputs - 1 - len(pt_shapes): 4} if slab_operand else {}
+                {n_prefetch_call + n_inputs - 1 - len(pt_shapes) - n_tab_inputs: 4}
+                if slab_operand
+                else {}
             ),
             compiler_params=pltpu.CompilerParams(
                 collective_id=COLLECTIVE_ID,
@@ -2024,6 +2093,9 @@ def _build_push_moe_kernel(
         plan_kernel.build_pair_tables takes them, then the dispatch receive
         semaphores; `act_scales` is then None and `slab` the caller's
         dispatch slab.
+        A `tables_in_hbm` build takes its eleven tables (kernel_table_shapes'
+        order) as `tables`, and None for expert_rows, expert_base, visit,
+        counts and dispatch.
         """
         # tables = the block-unit transport tuple and the row-unit push
         # tuple, (rows, base) from shard_expert_slabs, act_scales the
@@ -2077,14 +2149,20 @@ def _build_push_moe_kernel(
         )
         biases = tuple(b.astype(jnp.float32) for b in (w1b, w2b) if b is not None)
         call = make_call(recv_rows)
+        if tables_in_hbm:
+            prefetched = (rank.astype(jnp.int32),)
+        else:
+            prefetched = (
+                *tables,
+                expert_rows.astype(jnp.int32),
+                expert_base.astype(jnp.int32),
+                visit.astype(jnp.int32),
+                counts.astype(jnp.int32),
+                rank.astype(jnp.int32),
+                *(d.astype(jnp.int32) for d in dispatch),
+            )
         res = call(
-            *tables,
-            expert_rows.astype(jnp.int32),
-            expert_base.astype(jnp.int32),
-            visit.astype(jnp.int32),
-            counts.astype(jnp.int32),
-            rank.astype(jnp.int32),
-            *(d.astype(jnp.int32) for d in dispatch),
+            *prefetched,
             act_q_sorted.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),
             *act_scale_arg,
             w1,
@@ -2096,6 +2174,7 @@ def _build_push_moe_kernel(
                 if slab_operand
                 else ()
             ),
+            *(tables if tables_in_hbm else ()),
             *(() if pair_inputs is None else _pair_operands(*pair_inputs[:-1])),
             *(() if pair_inputs is None else (pair_inputs[-1],)),
         )

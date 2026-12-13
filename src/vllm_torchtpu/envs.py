@@ -150,6 +150,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL: bool = True
     MOE_FUSED_EP_PUSH_DECODE_COMBINE: bool = True
     MOE_FUSED_EP_PUSH_FUSED_PAIR_TABLES: bool = True
+    MOE_FUSED_EP_PUSH_EXCHANGE_DONE_IN_SHARED: bool = True
     MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS: int = 64
     MOE_FUSED_EP_PUSH_COPY_SPLIT_SELF: bool = True
     TPU_EXPERT_PLACEMENT: str = ""
@@ -1202,6 +1203,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # its head barrier into a slab the exchange start allocates. Same outputs.
     "MOE_FUSED_EP_PUSH_FUSED_PAIR_TABLES": env_bool(
         "MOE_FUSED_EP_PUSH_FUSED_PAIR_TABLES", default=True
+    ),
+    # MOE_FUSED_EP_PUSH_FUSED_PAIR_TABLES on the steps it serves, with the
+    # chip-pair shared gate_up (MOE_FUSED_EP_PUSH_SHARED_CHIP_SPLIT): that
+    # kernel runs the routing exchange's done call under its weight windows
+    # and leaves the dispatch tables in HBM, which the expert kernel copies
+    # into SMEM itself, its visit list first. Same outputs. Not with an expert
+    # load accumulator (dynamic EPLB), which sums the exchanged counts in XLA.
+    "MOE_FUSED_EP_PUSH_EXCHANGE_DONE_IN_SHARED": env_bool(
+        "MOE_FUSED_EP_PUSH_EXCHANGE_DONE_IN_SHARED", default=True
     ),
     # MOE_FUSED_EP_KERNEL_IMPL=push with the in-op FP8 shared expert, on a host
     # whose chips have two cores in the EP mesh: in steps of 16, 32 or 64

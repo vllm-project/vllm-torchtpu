@@ -765,6 +765,104 @@ def test_copy_choice_moves_whole_experts(replicas, busy):
         assert moved.any(), "the skewed one-requester step should move a copy"
 
 
+@pytest.mark.parametrize("replicas", [0, 4])
+@pytest.mark.parametrize("busy", [1, 3, 8])
+def test_kernel_tables_equal_the_exchange_tables(replicas, busy):
+    """plan_kernel.store_kernel_tables (interpret mode), the tables an expert
+    kernel that is the exchange's done call builds for itself, holds exactly
+    what the done call outputs (`_store_tables`, the layout the expert kernel
+    scalar-prefetched): the same words, the lanes past each table's length
+    aside, from one exchanged payload, with and without the copy choice, with
+    the run starts taken from the shard's own counts rather than the local
+    sort's."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
+        LANES,
+        _seg3,
+        _store_tables,
+        _table_out_shapes,
+        count_rows,
+        exchange_tables_values,
+        kernel_table_shapes,
+        store_kernel_tables,
+    )
+
+    ep, primaries, t_local, topk = 8, 48, 16, 6
+    g = primaries + replicas
+    idx, e_total = _replica_routing(
+        ep, primaries, replicas or 4, t_local, topk, busy, seed=5 * busy + replicas
+    )
+    if not replicas:  # the same picks on a layout with no spare slots
+        idx = np.where(
+            idx < e_total, idx // (primaries + 4) * g + idx % (primaries + 4), ep * g
+        )
+        e_total = ep * g
+    counts = _counts(idx, ep, t_local, e_total)
+    count_at = 2 * LANES
+    r_lo, n_cnt = count_rows(count_at, ep, g)
+    payload = np.zeros((ep, r_lo + n_cnt, LANES), np.int32)
+    payload.reshape(ep, -1)[:, count_at : count_at + e_total] = counts
+    me = 5
+    seg3 = _seg3(jnp.asarray(np.cumsum(counts[me]) - counts[me]), ep, g)
+    first, rest = kernel_table_shapes(ep, g)
+    done_shapes = _table_out_shapes(ep, g, padded_plan=True)
+    flag_shape = (jax.ShapeDtypeStruct((1, LANES), jnp.int32),) * bool(replicas)
+    kw = dict(count_at=count_at - r_lo * LANES, ep=ep, g=g, n_pre=0, tile_m=128,
+              replicas=replicas)  # fmt: skip
+
+    def kernel(pay_ref, seg_ref, *refs):
+        r3_vm = refs[-1]
+        cnt = pay_ref[:, pl.ds(r_lo, n_cnt), :]
+        done_o = refs[: len(done_shapes)]
+        refs = refs[len(done_shapes) :]
+        done_flags = refs[0] if replicas else None
+        refs = refs[bool(replicas) :]
+        first_o, rest_o = refs[: len(first)], refs[len(first) : len(first) + len(rest)]
+        refs = refs[len(first) + len(rest) :]
+        plan_o, flags_o = refs[:3], (refs[3] if replicas else None)
+        t, flags = exchange_tables_values(me, cnt, seg_ref, r3_vm, **kw)
+        _store_tables(t, done_o, ep=ep, g=g, padded_plan=True)
+        if replicas:
+            done_flags[...] = flags
+        # The kernel's own run starts, from this shard's count section.
+        t, flags = exchange_tables_values(me, cnt, None, r3_vm, **kw)
+        store_kernel_tables(t, first_o, rest_o, plan_o, flags_o, flags, ep=ep, g=g)
+
+    outs = pl.pallas_call(
+        kernel,
+        out_shape=done_shapes
+        + flag_shape
+        + first
+        + rest
+        + done_shapes[-3:]
+        + flag_shape,
+        scratch_shapes=(pltpu.VMEM((ep, ep, LANES), jnp.int32),),
+        interpret=True,
+    )(jnp.asarray(payload), seg3)
+    outs = [np.asarray(o) for o in outs]
+    n_done = len(done_shapes) + bool(replicas)
+    done, mine = outs[:n_done], outs[n_done:]
+    seg, meta, visit, _, rows, base, *kt = done[:11]
+    cnt, plan = done[11], done[12:15]
+    got_visit, got_cnt, *got_kt = mine[:7]
+    got_rows, got_base, got_seg, got_meta = mine[7:11]
+    np.testing.assert_array_equal(got_visit[:g], visit)
+    np.testing.assert_array_equal(got_cnt[:, :ep], cnt)
+    for k, want in enumerate(kt):
+        np.testing.assert_array_equal(got_kt[k][:, :g], want, err_msg=str(k))
+    np.testing.assert_array_equal(got_rows[:g], rows)
+    np.testing.assert_array_equal(got_base[:g], base)
+    np.testing.assert_array_equal(got_seg[: seg.size], seg)
+    np.testing.assert_array_equal(got_meta[: meta.size], meta)
+    for k, want in enumerate(plan):
+        np.testing.assert_array_equal(mine[11 + k], want, err_msg=f"plan {k}")
+    if replicas:
+        np.testing.assert_array_equal(mine[14], done[15])
+    assert visit[0] >= 0 and meta[0] > 0, "the step should visit experts here"
+
+
 @pytest.mark.parametrize("t_local", [16, 32, 64])
 @pytest.mark.parametrize("replicas", [2, 4])
 @pytest.mark.parametrize("busy", [1, 3, 8])

@@ -69,6 +69,7 @@ from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
     build_pair_tables,
     build_push_tables,
     chosen_slots,
+    exchange_done_side,
     large_step_copy_slots,
     local_route_applies,
     pair_payload_rows,
@@ -446,6 +447,7 @@ def fused_ep_moe_push(
     copy_split_self=False,
     shared_row_copies=False,
     fused_pair_tables=False,
+    exchange_done_in_shared=False,
 ):
     """Run one MoE layer through the push-dispatch fused EP kernel.
 
@@ -499,6 +501,11 @@ def fused_ep_moe_push(
     larger step's per-pair tables (plan_kernel.build_pair_rows) and its local
     sort (plan_kernel.build_local_ranks, the exchange kernel copying rows by
     its row map) in two kernels instead of ~60 XLA ops and an argsort, and
+    `exchange_done_in_shared`, on a step whose pair tables the expert kernel
+    builds (`fused_pair_tables`) with the chip-pair shared gate_up, runs the
+    split exchange's done call inside that kernel, under its weight windows
+    (plan_kernel.exchange_done_side), and the expert kernel copies the tables
+    from HBM itself (kernel.build_push_moe_kernel's `tables_in_hbm`), and
     `decode_combine` combines a step of at most kernel.COMBINE_TOKENS tokens a
     shard with the one-pass decode kernel instead of v2's XLA epilogue (on by
     default here, unlike the others: it was the only combine at those
@@ -825,7 +832,7 @@ def fused_ep_moe_push(
     # Every window past the last visit position issues the same program.
     dispatch_ahead = min(int(dispatch_ahead), g_local)
 
-    def expert_kernel(fused):
+    def expert_kernel(fused, tables_in_hbm=False):
         return build_push_moe_kernel(
             g_local=g_local,
             capacity=capacity,
@@ -859,6 +866,7 @@ def fused_ep_moe_push(
                 if fused
                 else None
             ),
+            tables_in_hbm=tables_in_hbm,
             **density_build_kwargs(e_total, e_logical, ep, T, topk, capacity),
         )
 
@@ -1419,6 +1427,32 @@ def fused_ep_moe_push(
                 (me * t_local, 0),
                 (t_local, topk),
             )
+        return combine_out(
+            arrivals,
+            arrival_scales,
+            combine_tables,
+            pos,
+            mirror_pos,
+            topk_weights,
+            row_routes,
+            out_dtype,
+            shared_out,
+            updated_load,
+        )
+
+    def combine_out(
+        arrivals,
+        arrival_scales,
+        combine_tables,
+        pos,
+        mirror_pos,
+        topk_weights,
+        row_routes,
+        out_dtype,
+        shared_out,
+        updated_load,
+    ):
+        """The combine (with the folded shared add) and the layer's outputs."""
         # A row that routed nowhere read arrival rows nobody wrote; its weight is
         # zero, but zero times an unwritten NaN is not: such rows are zeroed.
         fold = None
@@ -1452,6 +1486,69 @@ def fused_ep_moe_push(
         outs = (out,) + (() if updated_load is None else (updated_load,))
         outs += tuple(shared_out)
         return outs if len(outs) > 1 else out
+
+    def compute_local_hbm_tables(
+        tables,
+        pair_operands,
+        q_sorted,
+        dispatch,
+        topk_weights,
+        row_routes,
+        w1_l,
+        w2_l,
+        w1s_l,
+        w2s_l,
+        bias_it,
+        out_dtype,
+        rank_l,
+        x_l,
+        shared_fn,
+    ):
+        """compute_local after the shared gate_up kernel ran the exchange's done
+        call (`exchange_done_in_shared`): the shared expert's down projection,
+        the expert kernel on the tables that call left in HBM, the combine."""
+        with jax.named_scope("moe_shared_expert"):
+            shared_out = (shared_fn(x_l),)
+        # The shared expert stays ahead of the expert kernel (it reads the
+        # weights XLA stages behind the shared gate_up).
+        tables, pair_operands, q_sorted, slab, *shared_out = lax.optimization_barrier(
+            (tables, pair_operands, q_sorted, dispatch[0]) + shared_out
+        )
+        recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
+        w1b_k = next(bias_it).reshape(g_local, 2 * inter) if has_w1_bias else None
+        w2b_k = next(bias_it).reshape(g_local, hidden) if has_w2_bias else None
+        arrivals, arrival_scales, *combine_tables = expert_kernel(True, True)(
+            tables,
+            None,
+            None,
+            q_sorted,
+            None,
+            w1_l,
+            w2_l,
+            w1s_l,
+            w2s_l,
+            w1b_k,
+            w2b_k,
+            recv_rows=recv_rows,
+            visit=None,
+            counts=None,
+            rank=rank_l,
+            dispatch=None,
+            slab=slab,
+            pair_inputs=pair_operands + (dispatch[1],),
+        )
+        return combine_out(
+            arrivals,
+            arrival_scales,
+            combine_tables,
+            None,
+            None,
+            topk_weights,
+            row_routes,
+            out_dtype,
+            shared_out,
+            None,
+        )
 
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """One shard's half of the layer: route, dispatch, kernel, combine."""
@@ -1524,6 +1621,11 @@ def fused_ep_moe_push(
         # The expert kernel builds the pair tables itself on the split
         # exchange, whose start then also allocates its dispatch slab.
         fused = fused_pairs and split_shared
+        # The chip-pair shared gate_up kernel is the exchange's done call too;
+        # expert_load (summed from the exchanged counts in XLA) needs done's.
+        done_in_shared = (
+            fused and pair_shared and exchange_done_in_shared and expert_load_l is None
+        )
         dispatch = None
         if exchange_row_gather:
             # The sorted rows are copied by the exchange kernel itself.
@@ -1579,9 +1681,51 @@ def fused_ep_moe_push(
                 dispatch = handle[1] if fused else None
                 # The shared expert's gate_up runs while the rows are in flight.
                 shared_in, handle = lax.optimization_barrier((shared_in, handle))
+                side_out = None
                 with jax.named_scope("moe_shared_expert"):
-                    shared_in = gate_up(shared_in, w13, s13, limit=shared_limit)
-                shared_in, handle = lax.optimization_barrier((shared_in, handle))
+                    if done_in_shared:
+                        side, unpack_done = exchange_done_side(
+                            handle,
+                            q_l,
+                            ep=ep,
+                            count_at=layout[1],
+                            e_total=e_total,
+                            tile_m=capacity,
+                            light_prepush=light_prepush,
+                            replicas=copy_replicas,
+                        )
+                        shared_in, side_out = gate_up(
+                            shared_in, w13, s13, limit=shared_limit, side=side
+                        )
+                    else:
+                        shared_in = gate_up(shared_in, w13, s13, limit=shared_limit)
+                if done_in_shared:
+                    # The handle is spent: its buffers are the kernel's
+                    # aliased outputs now, and a later use would copy them.
+                    shared_in, side_out = lax.optimization_barrier(
+                        (shared_in, side_out)
+                    )
+                else:
+                    shared_in, handle = lax.optimization_barrier((shared_in, handle))
+                if done_in_shared:
+                    q_sorted, tables, pair_operands = unpack_done(side_out)
+                    return compute_local_hbm_tables(
+                        tables,
+                        pair_operands,
+                        q_sorted,
+                        dispatch,
+                        topk_weights,
+                        row_routes,
+                        w1_l,
+                        w2_l,
+                        w1s_l,
+                        w2s_l,
+                        bias_it,
+                        x_l.dtype,
+                        rank_l,
+                        shared_in,
+                        shared_fn,
+                    )
                 outs = done(handle, q_l, seg_start)
             elif exchange_tables:
                 outs = build_exchange_rows_tables(
@@ -1754,6 +1898,7 @@ def fused_ep_moe_push(
         bool(copy_split_self),
         bool(shared_row_copies),
         fused_pairs,
+        bool(exchange_done_in_shared),
     )
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (

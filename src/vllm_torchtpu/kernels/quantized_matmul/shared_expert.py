@@ -25,6 +25,8 @@ GEMMs accumulate in another order, so it agrees within FP8 quantization noise.
 """
 
 import functools
+from collections.abc import Callable, Iterator
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -507,6 +509,9 @@ PAIR_WIDTH = 768
 PAIR_DEPTH = 3  # windows in flight
 PAIR_WEIGHT_PRIORITY = 1
 PAIR_K_SPLIT = 4
+# The window whose dot the side work (PairSideWork) starts after: the routing
+# exchange's rows have landed by then.
+PAIR_SIDE_AT = 0
 # Barrier semaphore id; distinct from the MoE kernels' (0-2), the paired
 # output projection's (3) and the paired Q-B projection's (4).
 PAIR_COLLECTIVE_ID = 5
@@ -533,30 +538,45 @@ def is_pair_supported(
     )
 
 
-def _matmul_pair_kernel(
-    rank,  # SMEM [1] i32: this core's mesh index
-    q,  # [T, k] fp8: this core's quantized rows
-    xs,  # [T, 1] f32: their row scales
-    w,  # HBM [k, n] fp8
-    s,  # HBM [1, n] f32
-    out,  # HBM [T, n] bf16: this core's rows
-    qb,  # [2T, k] fp8: half h's rows at rows h * T
-    xsb,  # [2T, 1] f32
-    wb,  # [depth, k, width] fp8
-    sb,  # [1, n / 2] f32: this half's column scales
-    ob,  # [windows, 2T, width] bf16
-    rsem,  # DMA [2]: local row copies
-    ssem,  # DMA
-    wsem,  # DMA [depth]
-    osem,  # DMA
-    rrecv,  # DMA [2]: the mate's rows
-    orecv,  # DMA: the mate's columns of this core's rows
-    send,  # DMA: every copy to the mate
-    *,
-    pairs,
-    priority,
-    k_split,
-):
+class PairSideWork(NamedTuple):
+    """Work another op runs inside the pair kernel while its weight windows
+    stream (the kernel's TensorCore mostly waits on them there): its own
+    operands, outputs and scratch, and `body(me, operands, outputs, scratch)`,
+    a generator: its first part runs after window PAIR_SIDE_AT's dot, each
+    `yield` hands the core back to the windows until the next one's dot, and
+    what is left after the next to last window's dot runs in the drain.
+    `aliases` maps an operand to the output that is the same buffer (indices
+    into operands / outputs)."""
+
+    operands: tuple
+    in_specs: tuple
+    out_shape: tuple
+    out_specs: tuple
+    scratch: tuple
+    aliases: dict
+    body: Callable[..., Iterator[None]]
+
+
+def _matmul_pair_kernel(rank, *refs, pairs, priority, k_split, side=None, side_at=0):
+    """`refs`, in pallas_call order (inputs, outputs, scratch), each group
+    followed by the side work's own:
+    q [T, k] fp8 (this core's quantized rows), xs [T, 1] f32 (their row
+    scales), w HBM [k, n] fp8, s HBM [1, n] f32; out HBM [T, n] bf16 (this
+    core's rows); qb [2T, k] fp8 (half h's rows at rows h * T), xsb [2T, 1]
+    f32, wb [depth, k, width] fp8, sb [1, n / 2] f32 (this half's column
+    scales), ob [windows, 2T, width] bf16, rsem DMA [2] (local row copies),
+    ssem DMA, wsem DMA [depth], osem DMA, rrecv DMA [2] (the mate's rows),
+    orecv DMA (the mate's columns of this core's rows), send DMA (every copy
+    to the mate). `rank` is SMEM [1] i32, this core's mesh index."""
+    n_in, n_out = (0, 0) if side is None else (len(side.operands), len(side.out_shape))
+    it = iter(refs)
+    q, xs, w, s = (next(it) for _ in range(4))
+    side_in = [next(it) for _ in range(n_in)]
+    out = next(it)
+    side_out = [next(it) for _ in range(n_out)]
+    qb, xsb, wb, sb, ob = (next(it) for _ in range(5))
+    rsem, ssem, wsem, osem, rrecv, orecv, send = (next(it) for _ in range(7))
+    side_scratch = list(it)
     tokens = q.shape[0]
     half_n = sb.shape[1]
     depth, width = wb.shape[0], wb.shape[2]
@@ -616,6 +636,17 @@ def _matmul_pair_kernel(
             ob.at[i, pl.ds(theirs, tokens)], out_cols(i), send, orecv, **peer
         )
 
+    side_steps = (
+        None if side is None else side.body(me, side_in, side_out, side_scratch)
+    )
+
+    def side_step(exhaust=False):
+        """Run the side work to its next yield, or to its end."""
+        with jax.named_scope("se_pair_side"):
+            for _ in side_steps:
+                if not exhaust:
+                    return
+
     with jax.named_scope("se_pair_start"):
         # Both cores must be inside this call before either writes to the
         # other's scratch or output; signal first, wait once the local
@@ -651,6 +682,8 @@ def _matmul_pair_kernel(
             ob[i] = z.astype(out.dtype)
             out_copy(i).start()
             out_send(i).start()
+            if side is not None and side_at <= i < windows - 1:
+                side_step()
     with jax.named_scope("se_pair_drain"):
         for i in range(windows):
             out_copy(i).wait()
@@ -659,12 +692,15 @@ def _matmul_pair_kernel(
             c.wait_send()
         for i in range(windows):
             out_send(i).wait_send()
+        if side is not None:
+            side_step(exhaust=True)
 
 
-def _quantized_matmul_pair(x, w, s, rank, pairs):
+def _quantized_matmul_pair(x, w, s, rank, pairs, side=None):
     """``xla_quantized_matmul(x, w, s)`` of this core's rows, bit for bit:
     XLA quantizes the rows, then each core of the pair multiplies both cores'
-    rows by half of the columns and sends the mate its rows of them."""
+    rows by half of the columns and sends the mate its rows of them. With
+    `side` (PairSideWork) returns (that, the side work's outputs)."""
     tokens, k = x.shape
     n = w.shape[1]
     rows = 2 * tokens
@@ -675,14 +711,19 @@ def _quantized_matmul_pair(x, w, s, rank, pairs):
     hbm = pltpu.HBM
     w, s = (pltpu.with_memory_space_constraint(a, hbm) for a in (w, s.reshape(1, n)))
     dma = pltpu.SemaphoreType.DMA
-    return pl.pallas_call(
+    side_in = () if side is None else tuple(side.in_specs)
+    side_out = () if side is None else tuple(side.out_specs)
+    res = pl.pallas_call(
         functools.partial(
             _matmul_pair_kernel,
             pairs=pairs,
             priority=PAIR_WEIGHT_PRIORITY,
             k_split=PAIR_K_SPLIT,
+            side=side,
+            side_at=PAIR_SIDE_AT,
         ),
-        out_shape=jax.ShapeDtypeStruct((tokens, n), x.dtype),
+        out_shape=(jax.ShapeDtypeStruct((tokens, n), x.dtype),)
+        + (() if side is None else tuple(side.out_shape)),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=[
@@ -690,8 +731,9 @@ def _quantized_matmul_pair(x, w, s, rank, pairs):
                 pl.BlockSpec(memory_space=pl.ANY),
                 pl.BlockSpec(memory_space=hbm),
                 pl.BlockSpec(memory_space=hbm),
+                *side_in,
             ],
-            out_specs=pl.BlockSpec(memory_space=hbm),
+            out_specs=(pl.BlockSpec(memory_space=hbm), *side_out),
             scratch_shapes=(
                 pltpu.VMEM((rows, k), w.dtype),  # qb
                 pltpu.VMEM((rows, 1), jnp.float32),  # xsb
@@ -705,16 +747,32 @@ def _quantized_matmul_pair(x, w, s, rank, pairs):
                 dma((2,)),
                 dma,
                 dma,
-            ),
+            )
+            + (() if side is None else tuple(side.scratch)),
             grid=(),
+        ),
+        # The side work's aliases, past the scalar prefetch and the 4 operands
+        # (inputs) and the projection (outputs).
+        input_output_aliases=(
+            {} if side is None else {5 + i: 1 + o for i, o in side.aliases.items()}
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=PAIR_COLLECTIVE_ID,
             vmem_limit_bytes=32 * 1024 * 1024,
             disable_semaphore_checks=True,
         ),
-        name="fp8_matmul_pair",
-    )(jnp.asarray(rank, jnp.int32).reshape(1), x_q, x_scale, w, s)
+        name="fp8_matmul_pair" + ("" if side is None else "_side"),
+    )(
+        jnp.asarray(rank, jnp.int32).reshape(1),
+        x_q,
+        x_scale,
+        w,
+        s,
+        *(() if side is None else side.operands),
+    )
+    if side is None:
+        return res[0]
+    return res[0], tuple(res[1:])
 
 
 def fp8_swiglu_gate_up_pair(
@@ -725,17 +783,20 @@ def fp8_swiglu_gate_up_pair(
     *,
     pairs: tuple[tuple[int, int], ...],
     limit: float,
-) -> jax.Array:
+    side: PairSideWork | None = None,
+):
     """``fp8_swiglu_gate_up``, bit for bit, with the projection split between
     this core and its chip-mate, which runs the same call on its own rows:
     each multiplies both cores' rows by half of w13's columns. ``rank`` is
     this core's mesh index (a scalar) and ``pairs[r]`` = (mesh index r's
     mate, r's half); call inside ``shard_map`` over that mesh axis
-    (is_pair_supported)."""
-    gate, up = jnp.split(
-        _quantized_matmul_pair(x, w13, s13, rank, tuple(pairs)), 2, axis=-1
-    )
-    return silu_and_mul_with_clamp(gate, up, limit)
+    (is_pair_supported). With ``side`` the kernel also runs that work
+    (PairSideWork) and this returns (the projection, its outputs)."""
+    res = _quantized_matmul_pair(x, w13, s13, rank, tuple(pairs), side)
+    proj, side_out = (res, None) if side is None else res
+    gate, up = jnp.split(proj, 2, axis=-1)
+    h = silu_and_mul_with_clamp(gate, up, limit)
+    return h if side is None else (h, side_out)
 
 
 def fp8_swiglu_mlp_pair(
