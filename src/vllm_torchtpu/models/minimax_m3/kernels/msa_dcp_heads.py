@@ -1403,10 +1403,19 @@ def _run_split_keys(
             if bits and isinstance(candidates, msa_dcp.ClassPicks):
                 if rank is None:
                     raise ValueError("keys sent from the picks need the rank")
-                # The send kernel copies each rank's keys to it itself.
-                own = candidates.send_keys(
-                    replicas, run, bits, exchange=(axis, rank, _EXCHANGE_COLLECTIVE_ID)
-                )
+                if candidates.sent is not None:
+                    # The picks sent them (`msa_dcp.KeysTo`).
+                    if candidates.sent_bits != bits:
+                        raise ValueError(
+                            f"picks sent {candidates.sent_bits}-bit keys, not {bits}"
+                        )
+                    own = candidates.sent
+                else:
+                    # The send kernel copies each rank's keys to it itself.
+                    own = candidates.send_keys(
+                        replicas, run, bits,
+                        exchange=(axis, rank, _EXCHANGE_COLLECTIVE_ID),
+                    )  # fmt: skip
             if own is None:
                 own = _run_split_words(
                     candidates, replicas=replicas, topk=topk, axis=axis,
@@ -1961,7 +1970,8 @@ def _head_parallel_attend(
 
     `indexer` (``(fn, args, group)``, with ``candidates`` None): the
     candidates and their `msa_dcp.CandidateKeys` (or None) are
-    ``fn(*args, scheduling_group_id=...)``, computed here
+    ``fn(*args, scheduling_group_id=..., keys_to=...)`` (`keys_to`: the
+    first round's keys exchange, `msa_dcp.KeysTo`, or None), computed here
     after the first round's page copies have started (the asynchronous
     exchange) and before they are retired. `group` (an XLA scheduling group
     id, unique in the program, or None): under the SparseCore exchange, the
@@ -2242,6 +2252,23 @@ def _head_parallel_attend(
     future, extra = None, None
     # The indexer's `msa_dcp.CandidateKeys` (None for given candidates).
     cand_keys = None
+    block_q = hp_prefill_kernel_kwargs()["block_q"]
+    row_split_keys = (
+        replicas > 1
+        and hp_row_split()
+        and num_tokens % (replicas * block_q) == 0
+        and topk % 2 == 0
+        and width * dcp <= msa_dcp.CANDIDATE_WORD_MAX_BLOCKS
+    )
+    run = _row_split_run(block_q, num_tokens, replicas) if row_split_keys else None
+    # The first round's keys exchange, sent by the indexer's picks themselves
+    # where it takes them (`_run_split_keys`).
+    keys_to = None
+    if row_split_keys and indexer is not None:
+        keys_to = msa_dcp.KeysTo(
+            axis, jnp.reshape(rank, (-1,))[0], replicas, run, width * dcp,
+            _EXCHANGE_COLLECTIVE_ID,
+        )  # fmt: skip
     # A cache small enough for XLA to prefetch into alternate memory for the
     # start alone is freed under the start's in-flight copies (the HBM
     # specs below are not honoured for it): such caches exchange
@@ -2292,7 +2319,9 @@ def _head_parallel_attend(
                 future = xla_metadata.set_xla_metadata(
                     future, _scheduling_group_id=group
                 )
-            candidates, cand_keys = fn(*args, scheduling_group_id=group)
+            candidates, cand_keys = fn(
+                *args, scheduling_group_id=group, keys_to=keys_to
+            )
         if between is not None:
             extra = between(q, candidates)
     elif asynchronous:
@@ -2320,7 +2349,9 @@ def _head_parallel_attend(
         # The overlapped work starts after the copies.
         if indexer is not None:
             future, q, args = jax.lax.optimization_barrier((future, q, indexer[1]))
-            candidates, cand_keys = indexer[0](*args, scheduling_group_id=None)
+            candidates, cand_keys = indexer[0](
+                *args, scheduling_group_id=None, keys_to=keys_to
+            )
         else:
             future, q, candidates = jax.lax.optimization_barrier(
                 (future, q, candidates)
@@ -2329,23 +2360,17 @@ def _head_parallel_attend(
             extra = between(q, candidates)
     else:
         if indexer is not None:
-            candidates, cand_keys = indexer[0](*indexer[1], scheduling_group_id=None)
+            candidates, cand_keys = indexer[0](
+                *indexer[1], scheduling_group_id=None, keys_to=keys_to
+            )
         if between is not None:
             extra = between(q, candidates)
     words = own = None
-    block_q = hp_prefill_kernel_kwargs()["block_q"]
-    if (
-        replicas > 1
-        and hp_row_split()
-        and num_tokens % (replicas * block_q) == 0
-        and topk % 2 == 0
-        and width * dcp <= msa_dcp.CANDIDATE_WORD_MAX_BLOCKS
-    ):
+    if row_split_keys:
         # The first round's row split attends runs of tokens per replica:
         # each replica merges the candidates of its own runs, so its keys
         # need no all-gather of the selections (only further rounds, which
         # attend every row, gather them).
-        run = _row_split_run(block_q, num_tokens, replicas)
         key_bits = 0
         if cand_keys is not None:
             key_bits = msa_dcp.candidate_key_bits(cand_keys.score_bits, width * dcp)
@@ -2750,7 +2775,7 @@ def attend_and_merge_indexed(
     (one per layer) for the SparseCore exchange and the indexer work it
     overlaps (`_head_parallel_attend`)."""
 
-    def fn(index_q, index_cache, scheduling_group_id):
+    def fn(index_q, index_cache, scheduling_group_id, keys_to=None):
         return msa_dcp.candidates_dcp(
             index_q,
             index_cache,
@@ -2773,6 +2798,7 @@ def attend_and_merge_indexed(
                 kwargs.get("queries_prerotated", False), index_q.shape[0]
             ),
             with_keys=True,
+            keys_to=keys_to,
         )
 
     return attend_and_merge(

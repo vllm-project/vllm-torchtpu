@@ -20,6 +20,7 @@ merges (`merge_candidate_words`' `rotation`) to the same selection; and
 (host devices) `_run_split_keys` of `ClassPicks`, whose send kernel copies the
 keys to the ranks itself, gives the bits of the rows path."""
 
+import json
 import os
 import subprocess
 import sys
@@ -180,8 +181,9 @@ _SPMD = textwrap.dedent(
     from tests.models.minimax_m3 import test_msa_dcp_send_keys_t as t
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_dcp_heads as H
 
+    import json
     dcp = 8
-    q_lens, num_tokens, rows = eval(sys.argv[1])
+    q_lens, num_tokens, rows = json.loads(sys.argv[1])
     rng = np.random.default_rng(5)
     cu, src, live = t._layout(q_lens, rows)
     runs = t._runs(q_lens, cu, src)
@@ -234,19 +236,107 @@ _SPMD = textwrap.dedent(
 @pytest.mark.parametrize(
     "layout",
     [
-        "([700, 330, 1018], 2048, 16 * t.BQ)",
+        ([700, 330, 1018], 2048, 16 * BQ),
         # Four steps of the exchange: both copy slots retire under later steps.
-        "([1500, 900, 1100, 596], 4096, 32 * t.BQ)",
+        ([1500, 900, 1100, 596], 4096, 32 * BQ),
     ],
 )
 def test_run_split_keys_of_class_picks_same_bits(layout):
     """The keys exchange (each rank's send kernel copying to the ranks) merges
     to the bits of the rows path and of the words exchange."""
     r = subprocess.run(
-        [sys.executable, "-c", _SPMD, layout],
+        [sys.executable, "-c", _SPMD, json.dumps(layout)],
         capture_output=True,
         text=True,
         env=dict(os.environ),
         timeout=1800,
     )
     assert r.returncode == 0 and "OK" in r.stdout, r.stdout[-2000:] + r.stderr[-4000:]
+
+
+_PICKS_SEND = textwrap.dedent(
+    """
+    import json, os, sys
+    os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    os.environ["JAX_PLATFORMS"] = "cpu"
+    sys.path[:0] = [os.getcwd(), os.path.join(os.getcwd(), "src")]
+    import functools, numpy as np, jax, jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from tests.models.minimax_m3 import test_msa_dcp_send_keys_t as t
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    dcp, block_size = 8, 128
+    q_lens, prefix, num_tokens, rows, cols, fault = json.loads(sys.argv[1])
+    cu, src, live = t._layout(q_lens, rows)
+    runs = t._runs(q_lens, cu, src)
+    # Each row's positions: its request's prefix and its token (tile rows
+    # past the request clip to its last token).
+    first = (src - cu[:-1] + (t.G * cu[:-1] // 8) * 8 // t.G) * t.G // t.BQ
+    pos = np.zeros(rows, np.int32)
+    for q, (n, p0) in enumerate(zip(q_lens, prefix)):
+        start = (t.G * cu[q] // 8) * 8
+        tiles = -(-(t.G * cu[q + 1] - start) // t.BQ)
+        f = start + np.arange(tiles * t.BQ)
+        tok = np.clip((f - t.G * cu[q]) // t.G, 0, n - 1)
+        pos[first[q] * t.BQ : (first[q] + tiles) * t.BQ] = p0 + tok
+    rng = np.random.default_rng(1)
+    # bf16 scores up to a row factor (the large class's fp8 tiles).
+    z = rng.standard_normal((dcp, cols, rows)).astype(np.float32)
+    z = (z.view(np.uint32) & np.uint32(0xFFFF0000)).view(np.float32)
+    scores = z * rng.uniform(0.05, 2.0, (dcp, 1, rows)).astype(np.float32)
+    mesh = jax.make_mesh((dcp,), ("d",), devices=jax.devices()[:dcp])
+    put = lambda a: jax.device_put(a, NamedSharding(mesh, P("d")))
+    key_bits = msa_dcp.candidate_key_bits(8, cols * dcp)
+    picks = dict(block_size=block_size, topk=t.TOPK, init_blocks=0, local_blocks=1,
+                 dcp=dcp, block_rows=t.BQ, transposed_out=True, score_bits=8,
+                 keys_out=True, interpret=True)
+
+    @jax.jit
+    @functools.partial(jax.shard_map, mesh=mesh, in_specs=(P("d"),) * 2,
+                       out_specs=(P("d"),) * 2, check_vma=False)
+    def f(rank, s):
+        r = rank[0]
+        num = jnp.int32(len(q_lens))
+        exchange = msa_dcp.KeysExchange(r, runs, num, "d", num_tokens, t.G, t.SPLIT,
+                                        t.RUN, key_bits, 0)
+        keys, _, sent = msa_dcp.local_candidates(
+            s[0], jnp.asarray(pos), rank=r, live_rows=jnp.int32(live),
+            exchange=exchange, **picks)
+        if fault:  # the reference sends rows 4 lanes off
+            keys = jnp.roll(keys, 4, axis=1)
+        ref = msa_dcp.send_candidate_keys_t(
+            keys, runs, num, num_tokens, t.G, t.SPLIT, t.RUN, key_bits,
+            key_bits_in=msa_dcp.dense_key_bits(8, cols, dcp), rotated=True,
+            exchange=("d", r, 0), interpret=True)
+        return sent[None], ref[None]
+
+    sent, ref = f(put(jnp.arange(dcp, dtype=jnp.int32)[:, None]), put(scores))
+    print("DIFF", int((np.asarray(sent) != np.asarray(ref)).sum()))
+    """
+)
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        # Three requests, the last block's requests sent at the last pick.
+        ([700, 330, 1018], [3000, 900, 0], 2048, 16 * BQ, 64),
+        # Four send steps, sent as the picks pass their rows.
+        ([1500, 900, 1100, 596], [100, 5000, 20000, 0], 4096, 32 * BQ, 64),
+    ],
+)
+@pytest.mark.parametrize("fault", [False, True])
+def test_picks_send_the_keys_exchange(layout, fault):
+    """`local_candidates`' `exchange` (host devices): every rank's dense picks
+    send the keys exchange the send kernel sends of their keys, bit for bit;
+    a reference sent from keys 4 lanes off differs."""
+    r = subprocess.run(
+        [sys.executable, "-c", _PICKS_SEND, json.dumps([*layout, fault])],
+        capture_output=True,
+        text=True,
+        env=dict(os.environ),
+        timeout=1800,
+    )
+    assert r.returncode == 0 and "DIFF" in r.stdout, r.stdout[-2000:] + r.stderr[-4000:]
+    diff = int(r.stdout.split("DIFF")[-1])
+    assert (diff > 0) if fault else (diff == 0), diff
