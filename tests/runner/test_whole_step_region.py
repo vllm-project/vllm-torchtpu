@@ -1368,7 +1368,7 @@ def test_warmup_end_marks_the_whole_step_warm():
 
 @pytest.mark.parametrize(
     "tokens,taken",
-    [("", True), ("16", True), (" 16 , 24 ", True), ("8,24", False), ("8", False)],
+    [("", True), ("16", True), (" 16 , 24 ", True), ("8,24", False), ("8", False), ("16/24", True), ("8/24", False)],
 )
 def test_gate_tokens_keeps_unlisted_buckets_on_todays_path(env, tokens, taken):
     """TPU_MINIMAX_M3_WHOLE_STEP_TOKENS: only listed token buckets take the

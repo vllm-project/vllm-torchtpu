@@ -48,14 +48,15 @@ def enabled() -> bool:
 
 @functools.lru_cache(maxsize=8)
 def _parse_tokens(setting: str) -> frozenset[int] | None:
-    values = [v.strip() for v in setting.split(",") if v.strip()]
+    # "/" also separates (EXTRA_SERVER_ENV is itself a comma list).
+    values = [v.strip() for v in setting.replace("/", ",").split(",") if v.strip()]
     if not values:
         return None
     try:
         return frozenset(int(v) for v in values)
     except ValueError:
         raise ValueError(
-            "TPU_MINIMAX_M3_WHOLE_STEP_TOKENS: expected a comma list of token "
+            "TPU_MINIMAX_M3_WHOLE_STEP_TOKENS: expected a comma or / list of token "
             f"buckets, got {setting!r}"
         ) from None
 
