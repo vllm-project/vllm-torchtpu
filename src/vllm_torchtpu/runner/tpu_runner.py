@@ -1229,6 +1229,16 @@ class TPUModelRunner(GPUModelRunner):
         # ragged paged attention (in-window query rows never attend).
         self._combined_request_distribution_cpu = torch.zeros(6, dtype=torch.int32)
         self._decode_device_cache_key: tuple | None = None
+        # (dtype, device) -> (the staged CPU sampling params, their device
+        # copies): `_build_padded_sampling_params` reuses the device copies
+        # while a chunk's params repeat, as on every step of a steady batch.
+        self._sampling_params_cache: dict[
+            tuple[torch.dtype, str],
+            tuple[
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+            ],
+        ] = {}
         # Snapshot of the in-flight uploads from the host staging tensors
         # (input_ids_cpu, positions_cpu, seq_lens_cpu, ...); the next chunk
         # waits on it before rewriting them.
@@ -10367,7 +10377,9 @@ class TPUModelRunner(GPUModelRunner):
         temp_dtype: torch.dtype | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Stage [padded_num_reqs] on CPU with neutral padding, then use one
-        # fixed-shape H2D copy per tensor to keep decode shape-stable.
+        # fixed-shape H2D copy per tensor to keep decode shape-stable, or the
+        # previous copies when the staged values are the same. Callers only
+        # read the returned tensors.
         padded_num_reqs = logits.shape[0]
         num_active_reqs = cur_end_idx - cur_start_idx
         temps_cpu = torch.ones(padded_num_reqs, dtype=temp_dtype or logits.dtype)
@@ -10389,11 +10401,20 @@ class TPUModelRunner(GPUModelRunner):
             self.input_batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
         )
 
-        return (
+        staged = (temps_cpu, top_k_cpu, top_p_cpu)
+        key = (temps_cpu.dtype, str(logits.device))
+        cached = self._sampling_params_cache.get(key)
+        if cached is not None and all(
+            torch.equal(old, new) for old, new in zip(cached[0], staged)
+        ):
+            return cached[1]
+        on_device = (
             temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
             top_k_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
             top_p_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
         )
+        self._sampling_params_cache[key] = (staged, on_device)
+        return on_device
 
     def _topk_candidate_blocks(self) -> int:
         """`topk_candidate_blocks` for TPU_SAMPLER_TOPK_CANDIDATES and this

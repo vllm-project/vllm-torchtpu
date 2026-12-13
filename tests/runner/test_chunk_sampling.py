@@ -506,3 +506,43 @@ def test_spec_verify_chunk_processors_run_after_grammar_and_min_tokens(
 
     assert seen == [(NEG_INF, NEG_INF)]
     assert out[0].tolist() == [30, 31, 35]
+
+
+def _params_runner(temperature: list[float]) -> SimpleNamespace:
+    runner = SimpleNamespace(
+        vocab_size=100,
+        input_batch=SimpleNamespace(
+            temperature_cpu_tensor=torch.tensor(temperature),
+            top_k_cpu_tensor=torch.tensor([100] * len(temperature), dtype=torch.int32),
+            top_p_cpu_tensor=torch.ones(len(temperature)),
+        ),
+        _sampling_params_cache={},
+    )
+    runner._build_padded_sampling_params = (
+        TPUModelRunner._build_padded_sampling_params.__get__(runner)
+    )
+    return runner
+
+
+def test_padded_sampling_params_reuse_device_copies_while_unchanged():
+    runner = _params_runner([0.7, 1.0])
+    logits = torch.zeros(4, 8)
+    first = runner._build_padded_sampling_params(0, 2, logits)
+    assert runner._build_padded_sampling_params(0, 2, logits) is first
+    temps, top_k, top_p = first
+    torch.testing.assert_close(temps, torch.tensor([[0.7], [1.0], [1.0], [1.0]]))
+    assert top_k.flatten().tolist() == [0, 0, 0, 0]
+    assert top_p.flatten().tolist() == [1.0] * 4
+
+    runner.input_batch.temperature_cpu_tensor[1] = 0.5
+    changed = runner._build_padded_sampling_params(0, 2, logits)
+    assert changed is not first
+    torch.testing.assert_close(changed[0], torch.tensor([[0.7], [0.5], [1.0], [1.0]]))
+    # The earlier copies are not written over.
+    torch.testing.assert_close(temps, torch.tensor([[0.7], [1.0], [1.0], [1.0]]))
+
+    as_f32 = runner._build_padded_sampling_params(
+        0, 2, logits.to(torch.bfloat16), temp_dtype=torch.float32
+    )
+    assert as_f32[0].dtype == torch.float32
+    assert runner._build_padded_sampling_params(0, 2, logits) is changed
