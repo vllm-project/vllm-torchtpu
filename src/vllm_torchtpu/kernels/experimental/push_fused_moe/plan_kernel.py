@@ -492,7 +492,7 @@ def _issue_row_copies(src_hbm, dst_hbm, idx_sm, gsem, n_rows, scatter=False):
     lax.fori_loop(0, n_rows, one, jnp.int32(0), unroll=8)
 
 
-def _late_bind(r3, seg3, rep_sm, n_rep, *, ep, g):
+def _late_bind(r3_ref, seg3_ref, lb_vm, lb_sm, lb_sem, rep_sm, n_rep, *, ep, g):
     """Bind each replicated expert to one of its two copies for this step.
 
     rep_sm holds n_rep (primary slot, replica slot) pairs as global slot ids
@@ -501,59 +501,70 @@ def _late_bind(r3, seg3, rep_sm, n_rep, *, ep, g):
     to moves to its replica when the replica's shard visits fewer experts so
     far than the primary's: the decode kernel waits for the shard visiting
     the most. A moved expert's rows, counts and segment start move from the
-    primary's (d, e) to the replica's; both copies hold the same weights, so
-    only where its matmuls run changes. Every shard computes this from the
-    same exchanged counts and binds alike. Returns (r3, seg3, moved) with
-    moved [1, 128] lane i = 1 when pair i moved."""
+    primary's (d, e) to the replica's, in r3_ref [s, d, 128] and seg3_ref
+    [d, 128]; both copies hold the same weights, so only where its matmuls
+    run changes. Every shard computes this from the same exchanged counts and
+    binds alike. Returns moved [1, 128], lane i = 1 when pair i moved.
+
+    The greedy runs on the scalar core, over the visited flags and loads
+    copied into lb_sm [2 * ep, 128] (through lb_vm, on lb_sem): on vectors
+    each of its steps is a chain of cross-lane reductions. A moved pair then
+    rotates its two rows' lanes; the others cost nothing."""
     i32 = jnp.int32
     row = lax.broadcasted_iota(i32, (ep, LANES), 0)
     lane = lax.broadcasted_iota(i32, (ep, LANES), 1)
-    row1 = lax.broadcasted_iota(i32, (ep, 1), 0)
     lane1 = lax.broadcasted_iota(i32, (1, LANES), 1)
-
-    def total(x):
-        return jnp.sum(jnp.sum(x, axis=1, keepdims=True), axis=0, keepdims=True)
+    lane3 = lax.broadcasted_iota(i32, (ep, 1, LANES), 2)
 
     pairs = []
     for i in range(n_rep):
         a, b = rep_sm[2 * i], rep_sm[2 * i + 1]
         pairs.append((a // g, a % g, b // g, b % g))
-    # Integer 0/1 flags throughout: Mosaic does not lay out every select or
-    # widening of small boolean vectors.
+    r3 = r3_ref[...]
     vis = jnp.minimum(
         functools.reduce(lambda x, y: x + y, [r3[s] for s in range(ep)]), 1
     )
     prim = jnp.zeros((ep, LANES), jnp.bool_)
     for a_d, a_e, _, _ in pairs:
         prim = prim | ((row == a_d) & (lane == a_e))
-    load = jnp.sum(jnp.where(prim, 0, vis), axis=1, keepdims=True)  # [d, 1]
+    lb_vm[pl.ds(0, ep), :] = vis
+    # Each destination's visits outside the replicated primaries, on lane 0.
+    lb_vm[pl.ds(ep, ep), :] = jnp.broadcast_to(
+        jnp.sum(jnp.where(prim, 0, vis), axis=1, keepdims=True), (ep, LANES)
+    )
+    cp = pltpu.make_async_copy(lb_vm, lb_sm, lb_sem)
+    cp.start()
+    cp.wait()
     moved = jnp.zeros((1, LANES), i32)
-    moves = []
-    for i, (a_d, a_e, b_d, _) in enumerate(pairs):
-        hit = total(jnp.where((row == a_d) & (lane == a_e), vis, 0))  # [1, 1]
-        la = jnp.sum(jnp.where(row1 == a_d, load, 0), axis=0, keepdims=True)
-        lb = jnp.sum(jnp.where(row1 == b_d, load, 0), axis=0, keepdims=True)
-        mv = hit * jnp.clip(la - lb, 0, 1)
-        dest = a_d + mv * (b_d - a_d)
-        load = load + jnp.where(row1 == dest, hit, 0)
+    for i, (a_d, a_e, b_d, b_e) in enumerate(pairs):
+        hit = lb_sm[a_d, a_e]
+        la, lb = lb_sm[ep + a_d, 0], lb_sm[ep + b_d, 0]
+        mv = jnp.where((hit > 0) & (lb < la), 1, 0).astype(i32)
+        lb_sm[ep + a_d, 0] = la + hit - mv
+        lb_sm[ep + b_d, 0] = lb + mv
         moved = jnp.where(lane1 == i, mv, moved)
-        moves.append(jnp.broadcast_to(mv, (ep, LANES)) > 0)
-    rows = [r3[s] for s in range(ep)]
-    for mv, (a_d, a_e, b_d, b_e) in zip(moves, pairs):
-        at_a = (row == a_d) & (lane == a_e)
-        at_b = mv & (row == b_d) & (lane == b_e)
-        at_a_mv = mv & at_a
-        for s in range(ep):
-            rows[s] = jnp.where(
-                at_b, total(_sel(at_a, rows[s])), jnp.where(at_a_mv, 0, rows[s])
+
+        @pl.when(mv > 0)
+        def _(a_d=a_d, a_e=a_e, b_d=b_d, b_e=b_e):
+            # Lane a_e of row a_d lands on lane b_e of row b_d.
+            shift = lax.rem(b_e - a_e + LANES, LANES)
+            col = r3_ref[:, pl.ds(a_d, 1), :]
+            r3_ref[:, pl.ds(b_d, 1), :] = jnp.where(
+                lane3 == b_e, pltpu.roll(col, shift, 2), r3_ref[:, pl.ds(b_d, 1), :]
             )
-        seg3 = jnp.where(at_b, total(_sel(at_a, seg3)), seg3)
-    return jnp.stack(rows), seg3, moved
+            r3_ref[:, pl.ds(a_d, 1), :] = jnp.where(lane3 == a_e, 0, col)
+            seg3_ref[pl.ds(b_d, 1), :] = jnp.where(
+                lane1 == b_e,
+                pltpu.roll(seg3_ref[pl.ds(a_d, 1), :], shift, 1),
+                seg3_ref[pl.ds(b_d, 1), :],
+            )
+
+    return moved
 
 
 def _tables_after_exchange(
     me, out_hbm, dst_hbm, seg3_vm, outs, csem, gsem, cnt_vm, r3_vm, *, g,
-    rep_sm=None, n_rep=0, moved_o=None, **kw
+    rep_sm=None, n_rep=0, moved_o=None, lb_scratch=(), **kw
 ):  # fmt: skip
     """Every peer's row has landed in out_hbm; the row copies may still be in
     flight, and the tables are built meanwhile from the exchanged counts.
@@ -566,19 +577,29 @@ def _tables_after_exchange(
     cp.start()
     cp.wait()
     _relane_counts(cnt_vm[...], r3_vm, count_at=count_at - r_lo * LANES, g=g)
-    r3, seg3 = r3_vm[...], seg3_vm[...]
     if n_rep:
-        r3, seg3, moved = _late_bind(r3, seg3, rep_sm, n_rep, ep=kw["ep"], g=g)
-        moved_o[...] = moved
+        moved_o[...] = _late_bind(
+            r3_vm, seg3_vm, *lb_scratch, rep_sm, n_rep, ep=kw["ep"], g=g
+        )
+    r3, seg3 = r3_vm[...], seg3_vm[...]
     _store_tables(_tables(r3, seg3, me, g=g, **kw), outs, ep=kw["ep"], g=g)
     pltpu.make_async_copy(dst_hbm, dst_hbm, gsem).wait()
 
 
-def _table_scratch(ep, n_cnt):
-    """The count words and their re-laned [s, d, 128] form."""
+def _table_scratch(ep, n_cnt, n_rep=0):
+    """The count words and their re-laned [s, d, 128] form; with replicas,
+    _late_bind's scratch."""
     return (
         pltpu.VMEM((ep, n_cnt, LANES), jnp.int32),
         pltpu.VMEM((ep, ep, LANES), jnp.int32),
+    ) + (
+        (
+            pltpu.VMEM((2 * ep, LANES), jnp.int32),
+            pltpu.SMEM((2 * ep, LANES), jnp.int32),
+            pltpu.SemaphoreType.DMA,
+        )
+        if n_rep
+        else ()
     )
 
 
@@ -613,7 +634,7 @@ def _build_exchange_rows_tables(
         outs = rest[:N_TABLE_OUTS]
         rest = rest[N_TABLE_OUTS:]
         moved_o, rest = (rest[0], rest[1:]) if n_rep else (None, rest)
-        send_sem, recv_sem, lsem, gsem, csem, cnt_vm, r3_vm = rest
+        send_sem, recv_sem, lsem, gsem, csem, cnt_vm, r3_vm, *lb = rest
         me = rank_sm[0]
         tx._exchange(
             ep,
@@ -630,7 +651,7 @@ def _build_exchange_rows_tables(
         )
         _tables_after_exchange(
             me, out_hbm, dst_hbm, seg3_vm, outs, csem, gsem, cnt_vm, r3_vm,
-            rep_sm=rep_sm, n_rep=n_rep, moved_o=moved_o, **table_kw
+            rep_sm=rep_sm, n_rep=n_rep, moved_o=moved_o, lb_scratch=lb, **table_kw
         )  # fmt: skip
 
     def fn(packed, rank, rows, idx, seg_start_local, replicas=None):
@@ -645,7 +666,7 @@ def _build_exchange_rows_tables(
                 in_specs=[tx._HBM, tx._HBM, vmem],
                 out_specs=(tx._HBM, tx._HBM) + (vmem,) * (N_TABLE_OUTS + len(rep)),
                 scratch_shapes=(pltpu.SemaphoreType.DMA,) * 5
-                + _table_scratch(ep, n_cnt),
+                + _table_scratch(ep, n_cnt, n_rep),
                 grid=(),
             ),
             out_shape=(
@@ -791,7 +812,7 @@ def _build_exchange_rows_tables_split(
         moved_o, rest = (rest[0], rest[1:]) if n_rep else (None, rest)
         if pair_rows:
             psem, *rest = rest
-        csem, cnt_vm, r3_vm = rest
+        csem, cnt_vm, r3_vm, *lb = rest
         send_sem, recv_sem, lsem, gsem = (sems.at[i] for i in range(_N_SPLIT_SEMS))
         me = rank_sm[0]
         tx._exchange_wait(ep, me, x_hbm, out_hbm, send_sem, recv_sem, lsem)
@@ -800,7 +821,7 @@ def _build_exchange_rows_tables_split(
             pay.start()
         _tables_after_exchange(
             me, out_hbm, dst_hbm, seg3_vm, outs, csem, gsem, cnt_vm, r3_vm,
-            rep_sm=rep_sm, n_rep=n_rep, moved_o=moved_o, **table_kw
+            rep_sm=rep_sm, n_rep=n_rep, moved_o=moved_o, lb_scratch=lb, **table_kw
         )  # fmt: skip
         if pair_rows:
             pay.wait()
@@ -846,7 +867,7 @@ def _build_exchange_rows_tables_split(
                 out_specs=(tx._HBM, tx._HBM)
                 + (vmem,) * (N_TABLE_OUTS + pair_rows + len(rep)),
                 scratch_shapes=(pltpu.SemaphoreType.DMA,) * (1 + pair_rows)
-                + _table_scratch(ep, n_cnt),
+                + _table_scratch(ep, n_cnt, n_rep),
                 grid=(),
             ),
             out_shape=(

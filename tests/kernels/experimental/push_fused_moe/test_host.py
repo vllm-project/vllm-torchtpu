@@ -27,6 +27,8 @@ import pytest
 
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
+from jax.experimental import pallas as pl  # noqa: E402
+from jax.experimental.pallas import tpu as pltpu  # noqa: E402
 
 from vllm_torchtpu.kernels.experimental.push_fused_moe import (  # noqa: E402
     host as push_host,
@@ -868,6 +870,7 @@ def test_late_bind_moves_counts_and_segments_like_the_host(seed):
     from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
         LANES,
         _late_bind,
+        _table_scratch,
     )
 
     ep, t_local, primaries, extra, topk = 8, 16, 48, 2, 6
@@ -880,9 +883,31 @@ def test_late_bind_moves_counts_and_segments_like_the_host(seed):
     pad = ((0, 0), (0, 0), (0, LANES - g))
     r3 = jnp.asarray(np.pad(counts.reshape(ep, ep, g), pad))
     seg3 = jnp.asarray(np.pad(seg.reshape(ep, g), ((0, 0), (0, LANES - g))))
-    got_r3, got_seg3, got_moved = _late_bind(
-        r3, seg3, jnp.asarray(pairs.reshape(-1)), len(pairs), ep=ep, g=g
-    )
+
+    def kernel(rep_sm, r3_in, seg3_in, r3_o, seg3_o, moved_o, *scratch):
+        r3_o[...] = r3_in[...]
+        seg3_o[...] = seg3_in[...]
+        moved_o[...] = _late_bind(
+            r3_o, seg3_o, *scratch, rep_sm, len(pairs), ep=ep, g=g
+        )
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    got_r3, got_seg3, got_moved = pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[vmem, vmem],
+            out_specs=(vmem, vmem, vmem),
+            scratch_shapes=_table_scratch(ep, 1, len(pairs))[2:],
+            grid=(),
+        ),
+        out_shape=(
+            jax.ShapeDtypeStruct(r3.shape, jnp.int32),
+            jax.ShapeDtypeStruct(seg3.shape, jnp.int32),
+            jax.ShapeDtypeStruct((1, LANES), jnp.int32),
+        ),
+        interpret=True,
+    )(jnp.asarray(pairs.reshape(-1)), r3, seg3)
     want_r3 = _counts(remapped, ep, t_local, e_total).reshape(ep, ep, g)
     np.testing.assert_array_equal(np.asarray(got_r3)[:, :, :g], want_r3)
     want_seg = seg.copy()
