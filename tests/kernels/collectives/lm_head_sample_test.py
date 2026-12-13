@@ -125,7 +125,7 @@ def test_seeds_draw_independently_and_rows_follow_their_softmax():
     # Every row the same logits, at temperature 1: the tokens of many seeds
     # and rows are draws of one softmax.
     sharding = jax.sharding.NamedSharding(mesh, P("d"))
-    xs = np.asarray(x).reshape(n, m, k)
+    xs = np.array(x).reshape(n, m, k)
     xs[:] = xs[:, :1]
     x = jax.device_put(jnp.asarray(xs.reshape(n * m, k)), sharding)
     logits = _logits(mesh, n, x, w, ranks, m, v)[0].astype(np.float64)

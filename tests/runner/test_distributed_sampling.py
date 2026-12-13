@@ -887,6 +887,7 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
     runner._distributed_sampling_owner = owner
     runner.input_batch = ib
     runner.vocab_size = 512
+    runner._sampling_params_cache = {}
 
     seen: dict[Mode, tuple[torch.Tensor, tuple[int, ...]]] = {}
 
@@ -1006,6 +1007,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _is_async_drafter=False,
         _greedy_head_owner=None,
         _distributed_sampling_owner=owner,
+        _lm_head_sample_owner=None,
         vocab_size=128,
         _min_tokens=SimpleNamespace(any_in=lambda _idx: False),
         _min_tokens_batch_state=lambda: {},
@@ -1081,6 +1083,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "_any_decode",
         "_readmit_trimmed_drafts",
         "_greedy_top_tokens_this_step",
+        "_lm_head_sample_this_step",
         "_distributed_sampling_step_eligible",
         "_finalize_hidden_states",
         "_maybe_select_logits_hidden_states",
