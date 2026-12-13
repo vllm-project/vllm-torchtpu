@@ -757,7 +757,10 @@ def fused_ep_moe_push(
         **density_build_kwargs(e_total, e_logical, ep, T, topk, capacity),
     )
 
-    layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
+    # A replica layout's replica slots carry no rows until late binding: the
+    # payload counts only the primaries (the exchange stays its width).
+    e_count = e_logical if has_replicas else e_total
+    layout = _exchange_layout(t_local, topk, e_count, form.quantized_activations)
     # Late binding rewrites the pair-table path's tables and payload ids
     # (plan_kernel._late_bind); any other step routes to the primaries.
     late_replicas = bool(
@@ -893,6 +896,8 @@ def fused_ep_moe_push(
             local_ranks = None
             block_hist = pair_block_hist(local_blocks, e_total)
             counts = block_hist.sum(axis=0)
+        if has_replicas:
+            counts = counts.reshape(ep, g_local)[:, :p_local].reshape(-1)
         scale_bits_l = (
             None
             if row_scale_l is None
@@ -935,8 +940,13 @@ def fused_ep_moe_push(
         what is left of it), computed between the pre-push and the kernel."""
         me = rank_l[0, 0]
         pairs_g, scale_bits_g, rows_by_dest = _unpack_routing_exchange(
-            exchange, layout, t_local, topk, e_total
+            exchange, layout, t_local, topk, e_count
         )
+        if has_replicas:
+            rows_by_dest = jnp.pad(
+                rows_by_dest.reshape(ep, ep, p_local),
+                ((0, 0), (0, 0), (0, g_local - p_local)),
+            ).reshape(ep, e_total)
         # The step's rows per physical slot, summed over every source rank:
         # identical on every shard, so the accumulator stays replicated.
         updated_load = (
@@ -1370,6 +1380,7 @@ def fused_ep_moe_push(
                 width=layout[-1],
                 n_rows=tok.shape[0],
                 count_at=layout[1],
+                count_g=p_local if has_replicas else None,
                 e_total=e_total,
                 n_pre=n_pre,
                 tile_m=capacity,

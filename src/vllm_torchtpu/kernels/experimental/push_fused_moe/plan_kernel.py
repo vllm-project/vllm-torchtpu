@@ -568,15 +568,17 @@ def _tables_after_exchange(
 ):  # fmt: skip
     """Every peer's row has landed in out_hbm; the row copies may still be in
     flight, and the tables are built meanwhile from the exchanged counts.
-    `kw`: count_at and _tables' ep, n_pre, tile_m, light_prepush. With
+    `kw`: count_at, count_g (count words per destination, the first
+    count_g of its g slots; the rest start empty) and _tables' ep, n_pre,
+    tile_m, light_prepush. With
     `n_rep` replica pairs in `rep_sm`, the counts are late-bound first
     (_late_bind) and moved_o receives which pairs moved."""
-    count_at = kw.pop("count_at")
-    r_lo, n_cnt = _count_rows(count_at, kw["ep"], g)
+    count_at, count_g = kw.pop("count_at"), kw.pop("count_g")
+    r_lo, n_cnt = _count_rows(count_at, kw["ep"], count_g)
     cp = pltpu.make_async_copy(out_hbm.at[:, pl.ds(r_lo, n_cnt), :], cnt_vm, csem)
     cp.start()
     cp.wait()
-    _relane_counts(cnt_vm[...], r3_vm, count_at=count_at - r_lo * LANES, g=g)
+    _relane_counts(cnt_vm[...], r3_vm, count_at=count_at - r_lo * LANES, g=count_g)
     if n_rep:
         moved_o[...] = _late_bind(
             r3_vm, seg3_vm, *lb_scratch, rep_sm, n_rep, ep=kw["ep"], g=g
@@ -616,12 +618,15 @@ def _build_exchange_rows_tables(
     single_barrier=False,
     scatter_rows=False,
     n_rep=0,
+    count_g=None,
 ):
     slab_rows = tx._slab_rows(width)
-    n_cnt = _count_rows(count_at, ep, g)[1]
+    count_g = g if count_g is None else count_g
+    n_cnt = _count_rows(count_at, ep, count_g)[1]
     table_kw = dict(
         g=g,
         count_at=count_at,
+        count_g=count_g,
         ep=ep,
         n_pre=n_pre,
         tile_m=tile_m,
@@ -712,6 +717,7 @@ def build_exchange_rows_tables(
     single_barrier=False,
     scatter_rows=False,
     n_rep=0,
+    count_g=None,
 ):
     """tc_exchange.build_tc_exchange_all_gather_rows' kernel that also builds
     build_push_tables' tables from the exchanged counts (words
@@ -722,7 +728,9 @@ def build_exchange_rows_tables(
     ones it maps. With `n_rep` replica pairs, fn also takes `replicas`
     [n_rep, 2] (primary, replica) slot ids, late-binds the counts before the
     tables (_late_bind), and returns which pairs moved last, for
-    build_pair_tables."""
+    build_pair_tables. `count_g`: count words per destination in the
+    payload, when fewer than its e_total / ep slots (a replica layout's
+    primaries; its replica slots carry no rows before late binding)."""
     g = e_total // ep
     _check_table_sizes(ep, g, n_rep, scatter_rows)
     return _build_exchange_rows_tables(
@@ -737,6 +745,7 @@ def build_exchange_rows_tables(
         bool(single_barrier),
         bool(scatter_rows),
         int(n_rep),
+        None if count_g is None else int(count_g),
     )
 
 
@@ -769,12 +778,15 @@ def _build_exchange_rows_tables_split(
     single_barrier=False,
     scatter_rows=False,
     n_rep=0,
+    count_g=None,
 ):
     slab_rows = tx._slab_rows(width)
-    n_cnt = _count_rows(count_at, ep, g)[1]
+    count_g = g if count_g is None else count_g
+    n_cnt = _count_rows(count_at, ep, count_g)[1]
     table_kw = dict(
         g=g,
         count_at=count_at,
+        count_g=count_g,
         ep=ep,
         n_pre=n_pre,
         tile_m=tile_m,
@@ -919,6 +931,7 @@ def build_exchange_rows_tables_split(
     single_barrier=False,
     scatter_rows=False,
     n_rep=0,
+    count_g=None,
 ):
     """build_exchange_rows_tables' kernel as two calls, so independent work
     can run while its rows are in flight: start(packed, rank, rows, idx) ->
@@ -945,6 +958,7 @@ def build_exchange_rows_tables_split(
         bool(single_barrier),
         bool(scatter_rows),
         int(n_rep),
+        None if count_g is None else int(count_g),
     )
 
 
