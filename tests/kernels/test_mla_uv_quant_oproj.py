@@ -222,15 +222,15 @@ def test_uv_quant_blocks():
 
 
 def test_uv_quant_refuses_what_vmem_cannot_hold(monkeypatch):
-    """128 heads x 512 x 256 (W_UV alone 32 MiB) does not fit beside the
+    """160 heads x 512 x 256 (W_UV alone 40 MiB) does not fit beside the
     blocks: a clear error, not a Mosaic one."""
     monkeypatch.setattr(
         pltpu,
         "get_tpu_info",
         lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
     )
-    attn = jax.ShapeDtypeStruct((512, 128, 512), jnp.bfloat16)
-    w_uv = jax.ShapeDtypeStruct((128, 512, 256), jnp.bfloat16)
+    attn = jax.ShapeDtypeStruct((512, 160, 512), jnp.bfloat16)
+    w_uv = jax.ShapeDtypeStruct((160, 512, 256), jnp.bfloat16)
     with pytest.raises(ValueError, match="VMEM"):
         jax.eval_shape(lambda a, w: fused_project_uv_quant(a, w, F8), attn, w_uv)
 

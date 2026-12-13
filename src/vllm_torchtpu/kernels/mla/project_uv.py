@@ -241,14 +241,14 @@ def _uv_quant_vmem_bytes(
     v_head_dim: int,
     itemsize: int,
 ) -> int:
-    """The input slice ring, single-buffered W_UV, two blocks of bf16 rows and
+    """The input slice ring, single-buffered W_UV, one block of bf16 rows and
     the double-buffered fp8 rows and (lane-padded f32) scales, plus the carried
     scales."""
     width = heads * v_head_dim
     return (
         UV_QUANT_SLOTS * block_t * group * latent_dim * itemsize
         + heads * latent_dim * v_head_dim * itemsize
-        + 2 * block_t * width * itemsize
+        + block_t * width * itemsize
         + 2 * block_t * (width + LANE_ALIGN * 4)
         + block_t * LANE_ALIGN * 4
     )
@@ -276,8 +276,7 @@ def _uv_quant_kernel(
     s_ref,
     p_buf,
     sems,
-    y_even,
-    y_odd,
+    y_buf,
     scale_buf,
     *,
     blocks,
@@ -287,7 +286,9 @@ def _uv_quant_kernel(
 ):
     """Grid step t projects token block t (t < blocks) into its bf16 rows and
     quantizes block t - 1's rows (t > 0), one head of each at a time, so the
-    quant's vector work fills the MXU's gaps."""
+    quant's vector work fills the MXU's gaps. Both blocks share ``y_buf``: a
+    head's columns of block t - 1 are quantized before block t's overwrite
+    them."""
     heads, _, v_head_dim = w_ref.shape
     groups = heads // group
     pairs = group // 2
@@ -331,6 +332,12 @@ def _uv_quant_kernel(
             for i in range(group):
                 h = g * group + i
                 cols = slice(h * v_head_dim, (h + 1) * v_head_dim)
+                # Before the matmul below: y_new and y_old are one buffer.
+                if y_old is not None:
+                    yf = y_old[:, cols].astype(jnp.float32)
+                    q_ref[:, cols] = jnp.clip(yf / scale_old, -q_max, q_max).astype(
+                        q_ref.dtype
+                    )
                 if y_new is not None:
                     if i % 2 == 0:
                         pair = p_buf[s % UV_QUANT_SLOTS, i // 2]
@@ -343,11 +350,6 @@ def _uv_quant_kernel(
                     y_new[:, cols] = y
                     # max is exact in bf16: the amax of the bf16 rows.
                     peak = jnp.abs(y) if peak is None else jnp.maximum(peak, jnp.abs(y))
-                if y_old is not None:
-                    yf = y_old[:, cols].astype(jnp.float32)
-                    q_ref[:, cols] = jnp.clip(yf / scale_old, -q_max, q_max).astype(
-                        q_ref.dtype
-                    )
         if y_new is not None:
             amax = jnp.max(peak.astype(jnp.float32), axis=-1, keepdims=True)
             scale = amax / jnp.float32(q_max)
@@ -358,17 +360,15 @@ def _uv_quant_kernel(
         for s in range(min(UV_QUANT_SLOTS - 1, slices)):
             for c in fetch(s):
                 c.start()
-        body(y_even, None)
+        body(y_buf, None)
 
-    for parity, (y_new, y_old) in enumerate(((y_even, y_odd), (y_odd, y_even))):
-
-        @pl.when((step > 0) & (step < blocks) & (step % 2 == parity))
-        def _():
-            body(y_new, y_old)
+    @pl.when((step > 0) & (step < blocks))
+    def _():
+        body(y_buf, y_buf)
 
     @pl.when(step == blocks)
     def _():
-        body(None, y_odd if blocks % 2 == 0 else y_even)
+        body(None, y_buf)
 
 
 def fused_project_uv_quant(
@@ -449,7 +449,6 @@ def fused_project_uv_quant(
         scratch_shapes=[
             pltpu.VMEM((UV_QUANT_SLOTS, group // 2, block_t, latent_dim), jnp.uint32),
             pltpu.SemaphoreType.DMA((UV_QUANT_SLOTS,)),
-            pltpu.VMEM((block_t, width), partial.dtype),
             pltpu.VMEM((block_t, width), partial.dtype),
             pltpu.VMEM((block_t, 1), jnp.float32),
         ],
