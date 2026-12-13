@@ -69,3 +69,19 @@ def test_flag_off_arms_nothing(monkeypatch):
     assert bridge.arm(8192, torch.device("cpu")) is False
     assert bridge._STATE == {}
     assert bridge._maybe_all_reduce(torch.zeros(16, 8192, dtype=torch.bfloat16)) is None
+
+
+def test_rank_coords_fall_back_to_the_device_id(monkeypatch):
+    from vllm_torchtpu.distributed import mesh_utils
+
+    def no_module(name):
+        raise RuntimeError("no tpu device module")
+
+    monkeypatch.setattr(torch, "get_device_module", no_module)
+    monkeypatch.setattr(torch, "tpu", None, raising=False)
+    monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "4,4,1,2")
+    monkeypatch.setattr(mesh_utils, "_get_tpu_global_device_id", lambda: 13)
+    # Device 13: chip 6 (x 2, y 1), core 1.
+    assert bridge._rank_coords() == ((2, 1, 0), 1, "device id")
+    monkeypatch.delenv("TORCH_TPU_TOPOLOGY")
+    assert bridge._rank_coords() is None

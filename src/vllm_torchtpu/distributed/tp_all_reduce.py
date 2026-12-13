@@ -37,6 +37,7 @@ uses, so one compiled module keeps one DeviceAssignment.
 
 import collections
 import faulthandler
+import os
 from typing import Any
 
 import jax
@@ -62,20 +63,43 @@ SELFTEST_ROWS = (16, 128, 256)
 _STATE: dict[str, Any] = {}
 
 
-def _rank_coords() -> tuple[tuple[int, ...], int] | None:
-    """This rank's chip coordinates and core on the chip, or None."""
+def _rank_coords() -> tuple[tuple[int, ...], int, str] | None:
+    """This rank's chip coordinates, core on the chip and where they came
+    from, or None: the PJRT device's attributes, else the device properties,
+    else the global device id under TORCH_TPU_TOPOLOGY ("x,y,z,cores"), with
+    ids chip-major and a chip's cores adjacent."""
+    sources = []
+    try:
+        attrs = torch.get_device_module("tpu")._get_local_device_attributes()
+        sources.append(("attributes", attrs.get("coords"), attrs.get("core_on_chip")))
+    except Exception as error:  # noqa: BLE001 - optional capability probe
+        logger.debug("tp_all_reduce: no device attributes (%s)", error)
     try:
         props = torch.tpu.get_device_properties()
+        coords = getattr(props, "coords", None)
+        core = getattr(props, "core_on_chip", None)
+        sources.append(
+            (
+                "properties",
+                coords() if callable(coords) else coords,
+                core() if callable(core) else core,
+            )
+        )
     except Exception as error:  # noqa: BLE001 - optional capability probe
-        logger.warning("tp_all_reduce: no device properties (%s)", error)
+        logger.debug("tp_all_reduce: no device properties (%s)", error)
+    for name, coords, core in sources:
+        if coords is not None and core is not None:
+            return tuple(int(c) for c in coords), int(core), name
+    dims = os.environ.get("TORCH_TPU_TOPOLOGY", "")
+    try:
+        x, y, z, cores = (int(v) for v in dims.split(","))
+    except ValueError:
         return None
-    coords = getattr(props, "coords", None)
-    core = getattr(props, "core_on_chip", None)
-    coords = coords() if callable(coords) else coords
-    core = core() if callable(core) else core
-    if coords is None or core is None:
-        return None
-    return tuple(int(c) for c in coords), int(core)
+    from vllm_torchtpu.distributed.mesh_utils import _get_tpu_global_device_id
+
+    device = _get_tpu_global_device_id()
+    chip, core = divmod(device, cores)
+    return (chip % x, chip // x % y, chip // (x * y)), core, "device id"
 
 
 def row_groups(seen: list) -> list[list[int]] | None:
@@ -85,7 +109,7 @@ def row_groups(seen: list) -> list[list[int]] | None:
     if any(s is None for s in seen):
         return None
     rows: dict[tuple, list] = collections.defaultdict(list)
-    for rank, (coords, core) in enumerate(seen):
+    for rank, (coords, core, *_) in enumerate(seen):
         rows[coords[1:]].append((coords[0], core, rank))
     groups = [[r for *_, r in sorted(rows[key])] for key in sorted(rows)]
     if len(groups) < 2 or len({len(g) for g in groups}) != 1 or len(groups[0]) < 2:
@@ -103,7 +127,7 @@ def nested_index(seen: list) -> tuple[list[tuple[int, int, int]], tuple] | None:
     chips = sorted({seen[r][0][0] for r in groups[0]})
     cores = sorted({seen[r][1] for r in groups[0]})
     index = []
-    for rank, (coords, core) in enumerate(seen):
+    for rank, (coords, core, *_) in enumerate(seen):
         row = next(i for i, g in enumerate(groups) if rank in g)
         if coords[0] not in chips or core not in cores:
             return None
@@ -257,11 +281,12 @@ def arm(hidden_size: int, device: torch.device) -> bool:
     tp.all_reduce = all_reduce
     logger.info(
         "tp_all_reduce: armed (%s; direct up to %d rows under auto; row groups %s; "
-        "nested sizes %s)",
+        "nested sizes %s; coordinates from %s)",
         mode,
         envs.TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS,
         groups,
         nested[1] if nested is not None else None,
+        sorted({s[2] for s in seen if s is not None}),
     )
     return True
 
