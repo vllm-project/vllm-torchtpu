@@ -146,18 +146,13 @@ class Placement:
         n = self.per_rank
         return tuple(e for held in self.layers[layer] for e in held[:n])
 
-    def virtual_ids(self, layer: int) -> dict[int, int]:
-        """Global expert -> its primary slot r * (experts / shards) + j, the id
-        the renumbered router gives it."""
-        return {e: s for s, e in enumerate(self.slot_order(layer))}
-
     def holder_tables(
         self, layer: int, rank: int
     ) -> tuple[list[int], list[int], list[int]]:
         """For the few-token kernel, in primary (router) ids: rank `rank`'s slot
         -> id table (primaries, then its copies), and per id the rank of its
         primary and of its copy (-1 without one)."""
-        vid = self.virtual_ids(layer)
+        vid = self.slot_table(layer)
         n = self.per_rank
         prim = [v // n for v in range(self.experts)]
         copy = [-1] * self.experts
@@ -170,14 +165,15 @@ class Placement:
     def hot_order(self, layer: int) -> list[int]:
         """The layer's copied experts in primary ids, hottest first: the
         table's copy_order, else the copy slots in rank order."""
-        vid = self.virtual_ids(layer)
+        vid = self.slot_table(layer)
         if layer in self.copy_order:
             return [vid[e] for e in self.copy_order[layer]]
         n = self.per_rank
         return [vid[e] for held in self.layers[layer] for e in held[n:]]
 
     def slot_table(self, layer: int) -> list[int]:
-        """Entry e: the slot holding expert e."""
+        """Entry e: the primary slot of expert e, the id the renumbered router
+        gives it."""
         slot = [0] * self.experts
         for s, e in enumerate(self.slot_order(layer)):
             slot[e] = s
