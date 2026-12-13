@@ -713,6 +713,81 @@ def _validate_routed_experts_config(vllm_config: "VllmConfig") -> None:
         )
 
 
+def _validate_ec_transfer_config(vllm_config: "VllmConfig") -> None:
+    """Rejects the encoder-cache (EC) transfer settings TPU does not support
+    yet. An EC producer publishes encoder outputs through the EC connector and
+    an EC consumer loads them instead of running the encoder."""
+    ec_transfer_config = vllm_config.ec_transfer_config
+    if ec_transfer_config is None:
+        return
+    connector = ec_transfer_config.ec_connector
+    if connector is None:
+        # vLLM's scheduler builds the connector whenever the config is set.
+        raise ValueError(
+            "--ec-transfer-config has no ec_connector. Set ec_connector and "
+            "ec_role, or remove --ec-transfer-config."
+        )
+    model_config = vllm_config.model_config
+    parallel_config = vllm_config.parallel_config
+    unsupported = {
+        # Copies with platform streams and raw device pointers.
+        "ECCPUConnector": connector == "ECCPUConnector",
+        # Untested: it hands device memory to the Mooncake transfer engine.
+        "ECMooncakeConnector": connector == "ECMooncakeConnector",
+        # safetensors cannot load a file onto the 'tpu' device. A consumer
+        # needs a connector that stages encoder outputs in host memory.
+        "ECExampleConnector on an EC consumer": (
+            connector == "ECExampleConnector" and ec_transfer_config.is_ec_consumer
+        ),
+        # Untested with EC transfer.
+        "tensor parallelism": parallel_config.tensor_parallel_size > 1,
+        "data parallelism": parallel_config.data_parallel_size > 1,
+        "prefill context parallelism": (
+            parallel_config.prefill_context_parallel_size > 1
+        ),
+        "decode context parallelism": (
+            parallel_config.decode_context_parallel_size > 1
+        ),
+        "speculative decoding": vllm_config.speculative_config is not None,
+        "--kv-transfer-config": vllm_config.kv_transfer_config is not None,
+        # Untested: only the first stage holds the encoder cache.
+        "pipeline parallelism": parallel_config.pipeline_parallel_size > 1,
+        # Untested: EP-coupled DP engines encode in lockstep.
+        "--enable-expert-parallel": parallel_config.enable_expert_parallel,
+        # vLLM builds no EC connector for their encoder cache.
+        "encoder-decoder models": (
+            model_config is not None and model_config.is_encoder_decoder
+        ),
+        # The runner drives the connector around the multimodal encoder.
+        "text-only models": (
+            model_config is not None and not model_config.is_multimodal_model
+        ),
+    }
+    rejected = [setting for setting, hit in unsupported.items() if hit]
+    # TODO: Lift per EC role as TPUModelRunner learns to drive the connector.
+    rejected.append(
+        f"ec_role={ec_transfer_config.ec_role!r} (TPUModelRunner does not load "
+        "or publish encoder outputs)"
+    )
+    raise NotImplementedError(
+        "Encoder-cache transfer (--ec-transfer-config) on TPU does not support "
+        f"yet: {'; '.join(rejected)}. Remove --ec-transfer-config."
+    )
+
+
+def _validate_mm_encoder_only_config(vllm_config: "VllmConfig") -> None:
+    """Rejects an encoder-only instance. `--mm-encoder-only`, or an EC producer
+    that is not also a consumer, makes vLLM build the model without the
+    language model."""
+    if vllm_config.is_mm_encoder_only:
+        # TODO: Lift once an encoder-only model runner exists.
+        raise NotImplementedError(
+            "An encoder-only instance (--mm-encoder-only) is not supported on "
+            "TPU yet: TPUModelRunner needs the language model. Remove "
+            "--mm-encoder-only."
+        )
+
+
 def _register_tpu_kv_connectors() -> None:
     """Register TPU-specific KV connectors in vLLM's factory name registry.
 
@@ -1503,6 +1578,8 @@ class TpuPlatform(Platform):
         # dtype the model runs in.
         _validate_lora_config(vllm_config)
         _validate_routed_experts_config(vllm_config)
+        _validate_ec_transfer_config(vllm_config)
+        _validate_mm_encoder_only_config(vllm_config)
 
         scheduler_config = vllm_config.scheduler_config
         cache_config = vllm_config.cache_config

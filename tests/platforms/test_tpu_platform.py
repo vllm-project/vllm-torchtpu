@@ -34,6 +34,7 @@ from vllm.config import (
 )
 from vllm.config.aux_output import AuxOutputConfig
 from vllm.config.compilation import DynamicShapesType
+from vllm.config.ec_transfer import ECTransferConfig
 from vllm.model_executor.layers.attention import Attention
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.core import EngineCoreProc
@@ -53,8 +54,10 @@ from vllm_torchtpu.platforms.tpu_platform import (
     TPU_8I_MULTIHOST_TOPOLOGY_MAP,
     TpuPlatform,
     _validate_artifact_store_config,
+    _validate_ec_transfer_config,
     _validate_executable_reload_config,
     _validate_lora_config,
+    _validate_mm_encoder_only_config,
     _validate_peer_replay_config,
     _validate_phased_profiling_config,
     _validate_routed_experts_config,
@@ -351,6 +354,8 @@ class TestTpuPlatform:
         vllm_config.parallel_config.cp_kv_cache_interleave_size = 1
         vllm_config.parallel_config.decode_context_parallel_size = 1
         vllm_config.kv_transfer_config = None
+        vllm_config.ec_transfer_config = None
+        vllm_config.is_mm_encoder_only = False
         vllm_config.additional_config = {}
         return vllm_config
 
@@ -386,6 +391,34 @@ class TestTpuPlatform:
         mock_prepare_mp_env.assert_called_once_with(
             parallel_config, PipelineSlices(ranks=(2, 2), stages=4, nnodes=2)
         )
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_validates_ec_transfer(
+        self, mock_prepare_env, mock_apply_patches, vllm_config
+    ):
+        vllm_config.model_config.is_encoder_decoder = False
+        vllm_config.model_config.is_multimodal_model = True
+        vllm_config.ec_transfer_config = ECTransferConfig(
+            ec_connector="ECCPUConnector", ec_role="ec_consumer"
+        )
+
+        with pytest.raises(NotImplementedError, match="ECCPUConnector"):
+            TpuPlatform.check_and_update_config(vllm_config)
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_validates_an_encoder_only_instance(
+        self, mock_prepare_env, mock_apply_patches, vllm_config
+    ):
+        vllm_config.is_mm_encoder_only = True
+
+        with pytest.raises(NotImplementedError, match="encoder-only instance"):
+            TpuPlatform.check_and_update_config(vllm_config)
 
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch(
@@ -1586,6 +1619,8 @@ class TestTpuPlatform:
         vllm_config.speculative_config = None
         vllm_config.lora_config = None
         vllm_config.kv_transfer_config = None
+        vllm_config.ec_transfer_config = None
+        vllm_config.is_mm_encoder_only = False
 
         TpuPlatform.check_and_update_config(vllm_config)
         assert 512 in vllm_config.compilation_config.compile_sizes
@@ -2040,6 +2075,126 @@ class TestRoutedExpertsConfigValidation:
         monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", "v2")
 
         _validate_routed_experts_config(self._config())
+
+
+class TestEcTransferConfigValidation:
+    """Startup rejects each encoder-cache transfer setting TPU does not
+    support yet, and names it in the error."""
+
+    @staticmethod
+    def _config(
+        *,
+        ec_connector="OutOfTreeConnector",
+        ec_role="ec_consumer",
+        is_encoder_decoder=False,
+        is_multimodal_model=True,
+        speculative_config=None,
+        kv_transfer_config=None,
+        **parallel,
+    ):
+        return SimpleNamespace(
+            ec_transfer_config=ECTransferConfig(
+                ec_connector=ec_connector, ec_role=ec_role
+            ),
+            parallel_config=ParallelConfig(**parallel),
+            model_config=SimpleNamespace(
+                is_encoder_decoder=is_encoder_decoder,
+                is_multimodal_model=is_multimodal_model,
+            ),
+            speculative_config=speculative_config,
+            kv_transfer_config=kv_transfer_config,
+        )
+
+    def test_without_ec_transfer_nothing_is_checked(self):
+        _validate_ec_transfer_config(SimpleNamespace(ec_transfer_config=None))
+
+    @pytest.mark.parametrize("ec_role", [None, "ec_producer"])
+    def test_a_config_without_a_connector_is_rejected(self, ec_role):
+        """vLLM's scheduler would fail on it later, without naming the flag."""
+        config = SimpleNamespace(ec_transfer_config=ECTransferConfig(ec_role=ec_role))
+
+        with pytest.raises(ValueError, match="has no ec_connector"):
+            _validate_ec_transfer_config(config)
+
+    def test_without_a_model_config_the_model_is_not_checked(self):
+        config = self._config(ec_connector="ECCPUConnector")
+        config.model_config = None
+
+        with pytest.raises(NotImplementedError) as error:
+            _validate_ec_transfer_config(config)
+
+        assert "ECCPUConnector" in str(error.value)
+        assert "models" not in str(error.value)
+
+    @pytest.mark.parametrize(
+        "kwargs,setting",
+        [
+            ({"ec_connector": "ECCPUConnector"}, "ECCPUConnector"),
+            ({"ec_connector": "ECMooncakeConnector"}, "ECMooncakeConnector"),
+            (
+                {"ec_connector": "ECExampleConnector", "ec_role": "ec_consumer"},
+                "ECExampleConnector on an EC consumer",
+            ),
+            (
+                {"ec_connector": "ECExampleConnector", "ec_role": "ec_both"},
+                "ECExampleConnector on an EC consumer",
+            ),
+            ({"tensor_parallel_size": 2}, "tensor parallelism"),
+            ({"data_parallel_size": 2}, "data parallelism"),
+            ({"prefill_context_parallel_size": 2}, "prefill context parallelism"),
+            (
+                # vLLM requires TP to be a multiple of DCP.
+                {"tensor_parallel_size": 2, "decode_context_parallel_size": 2},
+                "decode context parallelism",
+            ),
+            ({"speculative_config": object()}, "speculative decoding"),
+            ({"kv_transfer_config": object()}, "--kv-transfer-config"),
+            ({"pipeline_parallel_size": 2}, "pipeline parallelism"),
+            ({"enable_expert_parallel": True}, "--enable-expert-parallel"),
+            ({"is_encoder_decoder": True}, "encoder-decoder models"),
+            ({"is_multimodal_model": False}, "text-only models"),
+        ],
+    )
+    def test_unsupported_setting_is_named(self, kwargs, setting):
+        with pytest.raises(NotImplementedError, match=f"support yet: .*{setting}; "):
+            _validate_ec_transfer_config(self._config(**kwargs))
+
+    def test_every_unsupported_setting_is_named_in_one_error(self):
+        config = self._config(ec_connector="ECCPUConnector", pipeline_parallel_size=2)
+
+        with pytest.raises(
+            NotImplementedError,
+            match="support yet: ECCPUConnector; pipeline parallelism; ec_role=",
+        ):
+            _validate_ec_transfer_config(config)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"ec_role": "ec_consumer"},
+            {"ec_role": "ec_both"},
+            {"ec_role": "ec_producer"},
+            {"ec_connector": "ECExampleConnector", "ec_role": "ec_producer"},
+        ],
+    )
+    def test_every_role_is_rejected_until_the_runner_drives_the_connector(self, kwargs):
+        role = kwargs["ec_role"]
+        with pytest.raises(
+            NotImplementedError,
+            match=rf"support yet: ec_role='{role}' .*Remove --ec-transfer-config",
+        ):
+            _validate_ec_transfer_config(self._config(**kwargs))
+
+
+class TestMmEncoderOnlyConfigValidation:
+    """Startup rejects an encoder-only instance."""
+
+    def test_with_a_language_model_nothing_is_checked(self):
+        _validate_mm_encoder_only_config(SimpleNamespace(is_mm_encoder_only=False))
+
+    def test_an_encoder_only_instance_is_rejected(self):
+        with pytest.raises(NotImplementedError, match="Remove --mm-encoder-only"):
+            _validate_mm_encoder_only_config(SimpleNamespace(is_mm_encoder_only=True))
 
 
 def test_config_hook_registers_tpu_kv_connectors_by_name():

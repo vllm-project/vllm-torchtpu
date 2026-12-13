@@ -406,6 +406,7 @@ def test_should_enable_blhnc_and_multi_shape_raiden_offload_when_arch_is_dsv41(
     model_cfg.get_head_size.return_value = 512
     model_cfg.max_model_len = 2048
     model_cfg.is_multimodal_model = False
+    model_cfg.multimodal_config = None
     model_cfg.is_hybrid = False
     model_cfg.is_attention_free = False
     model_cfg.use_mla = True

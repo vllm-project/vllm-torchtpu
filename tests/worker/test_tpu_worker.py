@@ -30,6 +30,17 @@ from jax.experimental.pallas import tpu as pltpu
 from torch._dynamo.backends.common import aot_autograd
 from torch._dynamo.utils import counters as dynamo_counters
 from vllm.config import ParallelConfig
+from vllm.config.ec_transfer import ECTransferConfig
+from vllm.distributed.ec_transfer import (
+    ensure_ec_transfer_initialized,
+    ensure_ec_transfer_shutdown,
+    get_ec_transfer,
+    has_ec_transfer,
+)
+from vllm.distributed.ec_transfer.ec_connector.base import (
+    ECConnectorBase,
+    ECConnectorRole,
+)
 from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 
@@ -137,6 +148,51 @@ def test_reconcile_tpu_visible_device_paths_clears_when_override_set(
     assert "TPU_VISIBLE_DEVICE_PATHS" not in os.environ
 
 
+class _StubECConnector(ECConnectorBase):
+    """The smallest EC connector vLLM's factory builds. It records the calls
+    the worker makes."""
+
+    def __init__(self, vllm_config, role):
+        super().__init__(vllm_config, role)
+        self.vllm_config = vllm_config
+        self.events: list[str] = []
+
+    def start_worker_services(self):
+        self.events.append("start")
+
+    def shutdown(self):
+        self.events.append("shutdown")
+
+    def start_load_caches(self, encoder_cache, **kwargs):
+        raise NotImplementedError
+
+    def save_caches(self, encoder_cache, mm_hash, **kwargs):
+        raise NotImplementedError
+
+    def has_cache_item(self, identifier):
+        raise NotImplementedError
+
+    def update_state_after_alloc(self, request, index):
+        raise NotImplementedError
+
+    def build_connector_meta(self, scheduler_output):
+        raise NotImplementedError
+
+
+@pytest.fixture
+def ec_vllm_config():
+    """A config for which vLLM's EC helpers build a `_StubECConnector`. The
+    connector is released after the test."""
+    config = MagicMock()
+    config.ec_transfer_config = ECTransferConfig(
+        ec_connector=_StubECConnector.__name__,
+        ec_role="ec_consumer",
+        ec_connector_module_path=__name__,
+    )
+    yield config
+    ensure_ec_transfer_shutdown()
+
+
 def _unset_init_device_env(monkeypatch):
     """Unset what init_device reads and writes in os.environ, and have
     monkeypatch restore each variable after the test."""
@@ -180,11 +236,11 @@ def _init_device_patches():
         yield init_distributed_environment
 
 
-def _init_device(pc, *, rank=0, local_rank=0):
+def _init_device(pc, *, rank=0, local_rank=0, vllm_config=None, model_runner_cls=None):
     """Run TPUWorker.init_device for `pc` with the distributed setup and the
     model runner stubbed out."""
     worker = TPUWorker.__new__(TPUWorker)
-    worker.vllm_config = MagicMock()
+    worker.vllm_config = vllm_config or MagicMock(ec_transfer_config=None)
     worker.parallel_config = pc
     worker.rank = rank
     worker.local_rank = local_rank
@@ -192,7 +248,7 @@ def _init_device(pc, *, rank=0, local_rank=0):
     worker.devices = [torch.device("cpu")]
     worker.is_driver_worker = True
     # Newer vLLM-TorchTPU builds the runner via `model_runner_cls`; stub both.
-    worker.model_runner_cls = MagicMock()
+    worker.model_runner_cls = model_runner_cls or MagicMock()
 
     with _init_device_patches():
         worker.init_device()
@@ -296,7 +352,9 @@ def test_init_device_brings_a_worker_of_a_later_slice_up_in_its_slices_world(
     )
     worker = TPUWorker.__new__(TPUWorker)
     worker.vllm_config = MagicMock(
-        parallel_config=pc, additional_config={"pp_slices": [2, 2]}
+        parallel_config=pc,
+        additional_config={"pp_slices": [2, 2]},
+        ec_transfer_config=None,
     )
     worker.parallel_config = pc
     worker.rank = 6
@@ -497,6 +555,30 @@ def test_init_device_preserves_ray_subhost_tpu_visible_chips(monkeypatch):
     assert os.environ["LOCAL_WORLD_SIZE"] == "8"
     assert os.environ["TPU_VISIBLE_CHIPS"] == "5"
     assert os.environ["TPU_VISIBLE_DEVICES"] == "5"
+
+
+def test_init_device_builds_the_ec_connector_before_the_model_runner(
+    monkeypatch, ec_vllm_config
+):
+    """vLLM's own helper builds the connector, from the worker's config."""
+    _unset_init_device_env(monkeypatch)
+    connector_was_built: list[bool] = []
+
+    def model_runner_cls(*_args, **_kwargs):
+        connector_was_built.append(has_ec_transfer())
+        return MagicMock()
+
+    _init_device(
+        ParallelConfig(tensor_parallel_size=1, numa_bind=False),
+        vllm_config=ec_vllm_config,
+        model_runner_cls=model_runner_cls,
+    )
+
+    connector = get_ec_transfer()
+    assert connector_was_built == [True]
+    assert isinstance(connector, _StubECConnector)
+    assert connector.vllm_config is ec_vllm_config
+    assert connector.role is ECConnectorRole.WORKER
 
 
 def test_configure_tpu_process_env_sets_world_size_only_for_multiple_ranks(monkeypatch):
@@ -1344,6 +1426,43 @@ def test_shutdown_stops_the_routed_experts_connector():
     capture.close.assert_called_once_with()
 
 
+def test_shutdown_releases_the_ec_connector(ec_vllm_config):
+    """Also for a worker without a model runner, as after a failed
+    init_device."""
+    ensure_ec_transfer_initialized(ec_vllm_config)
+    connector = get_ec_transfer()
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = cast(Any, None)
+
+    worker.shutdown()
+
+    assert connector.events == ["shutdown"]
+    assert not has_ec_transfer()
+
+
+@pytest.mark.parametrize("failing_step", ["routed_experts", "ec"])
+def test_shutdown_runs_the_later_cleanup_steps_when_one_fails(failing_step):
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = MagicMock()
+
+    with (
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.ensure_ec_transfer_shutdown"
+        ) as ec_shutdown,
+        patch("vllm.v1.worker.worker_base.WorkerBase.shutdown") as base_shutdown,
+    ):
+        failing = {
+            "routed_experts": worker.model_runner.close_routed_experts,
+            "ec": ec_shutdown,
+        }[failing_step]
+        failing.side_effect = RuntimeError(f"{failing_step} shutdown failed")
+        with pytest.raises(RuntimeError, match=f"{failing_step} shutdown failed"):
+            worker.shutdown()
+
+    ec_shutdown.assert_called_once_with()
+    base_shutdown.assert_called_once_with()
+
+
 def test_determine_available_memory_profiles_an_unpinned_kv_cache(monkeypatch):
     worker = _ep_dp_worker(
         monkeypatch, dp_size=1, expert_parallel=False, local=utils.GBYTES, peer=0
@@ -1584,6 +1703,31 @@ def test_load_model_patches_loads_releases_then_sets_runtime_threads(
         assert torch.get_num_threads() == runtime_threads
     finally:
         torch.set_num_threads(previous_threads)
+
+
+def test_load_model_starts_ec_worker_services_after_the_host_heap_release(
+    ec_vllm_config,
+):
+    ensure_ec_transfer_initialized(ec_vllm_config)
+    events = get_ec_transfer().events
+    worker = SimpleNamespace(
+        model_config=MagicMock(),
+        vllm_config=SimpleNamespace(weight_transfer_config=None),
+        model_runner=MagicMock(),
+    )
+
+    with (
+        patch("vllm_torchtpu.patch_registry.apply"),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker._release_free_host_heap",
+            side_effect=lambda: events.append("release"),
+        ),
+        patch("vllm_torchtpu.worker.tpu_worker.set_torch_threads_for_runtime"),
+    ):
+        TPUWorker.load_model(worker)
+
+    # After the staged weights are returned to the OS.
+    assert events == ["release", "start"]
 
 
 def test_warmup_freezes_heap_and_reports_compilation_time():
