@@ -14,6 +14,9 @@ import pytest
 
 from vllm_torchtpu.kernels.mla.sparse.kernel import gather_page_ids
 
+# The kernel is a Pallas TPU kernel with no interpret mode, so it runs on a TPU only.
+pytestmark = pytest.mark.tpu_test
+
 
 def _reference(page_indices, seq_page_ids, seq_ids_segment, max_num_seqs):
     pages_per_seq = page_indices.shape[0] // max_num_seqs

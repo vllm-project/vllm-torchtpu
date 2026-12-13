@@ -21,6 +21,7 @@ stubbed, which is enough to pin what the bridge decides:
 import collections
 import functools
 import gc
+import inspect
 import re
 import weakref
 from types import SimpleNamespace
@@ -460,7 +461,11 @@ def monolithic(monkeypatch):
     )
 
     def run(armed: bool):
-        qm = SimpleNamespace(_tpu_activation_str="silu", _use_adaptive_fused_moe=False)
+        qm = SimpleNamespace(
+            _tpu_activation_str="silu",
+            _use_adaptive_fused_moe=False,
+            _rhs_quant_dtype=None,  # the class default
+        )
         setattr(qm, mod._OP_ATTR, object() if armed else None)
         layer = SimpleNamespace(
             w13_weight="w13",
@@ -593,7 +598,11 @@ def test_flag_on_call_site_traces_in_one_graph_with_a_dynamic_token_count(
             torch.topk(logits.float(), TOPK, dim=-1).indices.to(torch.int32),
         ),
     )
-    qm = SimpleNamespace(_tpu_activation_str="silu", _use_adaptive_fused_moe=False)
+    qm = SimpleNamespace(
+        _tpu_activation_str="silu",
+        _use_adaptive_fused_moe=False,
+        _rhs_quant_dtype=None,  # the class default
+    )
     layer = _layer()
     fused_moe_mod.prebuild_fused_moe_kernel(
         topk=TOPK, activation="silu", use_ep=False, rhs_quant_dtype=None
@@ -661,6 +670,29 @@ def _served_meta_operands(tokens: int):
     )
 
 
+def _skip_without_pallas_call_internals(*, cpu_placeholders: bool = False):
+    """The two tests below take the steps of torch_tpu's pallas call by hand,
+    through its private helpers. Not every torch_tpu build has them; skip
+    where one is missing, so the tests still run where they exist."""
+    from torch_tpu._internal.pallas import pallas as tt
+
+    missing = [
+        f"JaxCallable.{name}"
+        for name in ("_normalize_invocation_args", "_get_jax_placeholders")
+        if not hasattr(tt.JaxCallable, name)
+    ]
+    if cpu_placeholders:
+        missing += [
+            name
+            for name in ("_normalize_mlir_module", "_fingerprint_normalized_mlir")
+            if not hasattr(tt, name)
+        ]
+        if "device" not in inspect.signature(tt.torch_placeholder).parameters:
+            missing.append("torch_placeholder(device=...)")
+    if missing:
+        pytest.skip(f"torch_tpu has no {', '.join(missing)}")
+
+
 @needs_fp4
 @pytest.mark.parametrize(
     "tokens,kernels,absent,combines",
@@ -698,6 +730,7 @@ def test_the_armed_op_exports_as_torch_tpu_does_on_the_device(
     follows, which then overflows its scoped VMEM at 4096 and compiles in a
     smaller fallback window. There is no TPU: an abstract mesh names the chip,
     as JAX asks for an export without one."""
+    _skip_without_pallas_call_internals()
     from torch_tpu._internal.pallas.pallas import JaxCallable
 
     for name, value in (
@@ -769,6 +802,7 @@ def test_the_armed_op_runs_torch_tpus_pallas_call_on_cpu(monkeypatch, tokens):
     it. This calls the op that arming builds twice per bucket on CPU tensors,
     through all of that and the real registry. Only the TPU parts are replaced:
     the output placeholders are made on CPU and the kernel call is recorded."""
+    _skip_without_pallas_call_internals(cpu_placeholders=True)
     from torch_tpu._internal.pallas import pallas as tt
 
     for name, value in (

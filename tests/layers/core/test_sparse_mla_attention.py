@@ -1145,6 +1145,17 @@ class SparseMlaLayerBranchTest(parameterized.TestCase):
                     side_effect=kv_cache_utils.update_sparse_mla_kv_cache_jax,
                 )
             )
+        # The sparse kernel call passes these two settings; pin them so the
+        # exact kwargs below hold whatever the environment sets.
+        self.enter_context(
+            mock.patch.dict(
+                os.environ,
+                {
+                    "TPU_SPARSE_MLA_GATHER_RING_BUFFERS": "4",
+                    "TPU_SPARSE_MLA_PLAIN_BODY_LEVERS": "1",
+                },
+            )
+        )
 
     def _run_layer(self, flag, applies):
         """One layer step with both kernels stubbed.
@@ -1222,6 +1233,8 @@ class SparseMlaLayerBranchTest(parameterized.TestCase):
                     sm_scale=self.SM_SCALE,
                     k_scale=self.K_SCALE,
                     cache_layout=NOPE_SPEC.layout.value,
+                    sparsecore_gather_ring_buffers=4,
+                    plain_body_levers=("tr", "zu", "pv512", "noinf"),
                 ),
             )
             # The rope tail is cropped from the sparse output.
