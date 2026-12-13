@@ -264,6 +264,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # How the padded-token mask reaches the device; the compiled forward reads
     # the same mask tensor either way.
     "TPU_PADDING_MASK_ASYNC",
+    # Where a mamba seed copy's crossing is decided; the seed copy and the
+    # forward programs are the same either way.
+    "TPU_MAMBA_SEED_NO_WAIT",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

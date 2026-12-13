@@ -248,6 +248,29 @@ class ExecuteModelState:
 # once; the compiled variant is derived from it, and the dispatchers pick
 # eager on CPU (unit tests, pre-init paths) since the tpu backend cannot
 # trace CPU tensors.
+@dataclass
+class _PendingStateColumn:
+    """A request's mamba state column while its seed copy is decided on device.
+
+    The request ends the step in column `lo + 1` when the previous step
+    rejected at most `room` of its drafts, else in column `lo`. The host reads
+    which once that step's sampled tokens have arrived.
+    """
+
+    lo: int
+    copy_state: AsyncTPUCopyState
+    row: int
+    drafts: int
+    room: int
+
+    def resolve(self) -> int:
+        self.copy_state.wait()
+        sampled = self.copy_state.sampled_token_ids_cpu
+        accepted = int((sampled[self.row] != INVALID_TOKEN_ID).sum().item())
+        rejected = max(0, self.drafts + 1 - accepted)
+        return self.lo + 1 if rejected <= self.room else self.lo
+
+
 def _reset_read_offsets_impl(
     read_offsets: torch.Tensor,
     keep_dev: torch.Tensor,
@@ -1020,6 +1043,9 @@ class TPUModelRunner(GPUModelRunner):
         # mapping (built in initialize_kv_cache), and the block-seed copies
         # staged by _prepare_inputs and flushed before the forward.
         self._mamba_state_pos: dict[str, int] = {}
+        # Requests whose last state-column advance was decided on device
+        # (TPU_MAMBA_SEED_NO_WAIT); _mamba_state_pos holds the column before it.
+        self._mamba_pending_cols: dict[str, _PendingStateColumn] = {}
         self._mamba_copy_plan: list[tuple[int, list[torch.Tensor]]] = []
         # Manager-block -> pool-block split: >1 when the pool is born at a
         # smaller attention-kernel granularity (batched RPA).
@@ -2158,6 +2184,11 @@ class TPUModelRunner(GPUModelRunner):
         for req_id in list(self._mamba_state_pos.keys()):
             if req_id not in live_req_ids:
                 del self._mamba_state_pos[req_id]
+        seed_no_wait = envs.TPU_MAMBA_SEED_NO_WAIT
+        if seed_no_wait:
+            for req_id in list(self._mamba_pending_cols.keys()):
+                if req_id not in live_req_ids:
+                    del self._mamba_pending_cols[req_id]
 
         # Column stride of the mamba block tables, in logical (whole-sequence)
         # tokens. Three block sizes meet here and only one is correct:
@@ -2199,10 +2230,20 @@ class TPUModelRunner(GPUModelRunner):
             else None
         )
         sampled_cpu: torch.Tensor | None = None
+        # Crossings decided on device: crossing index -> (row of the previous
+        # step's rejected counts, most rejected drafts that still cross).
+        predicated: dict[int, tuple[int, int]] = {}
+        seed_on_device = seed_no_wait and self._seed_crossings_on_device(previous)
         for i in range(num_reqs):
             row = start_index + i
             req_id = req_ids[row]
             assert req_id is not None
+            if seed_no_wait:
+                pending = self._mamba_pending_cols.pop(req_id, None)
+                # Set at an earlier step, whose tokens have arrived by now. An
+                # invalidated request has lost its column and starts afresh.
+                if pending is not None and req_id in self._mamba_state_pos:
+                    self._mamba_state_pos[req_id] = pending.resolve()
             computed = int(num_computed[row])
             scheduled = scheduler_output.num_scheduled_tokens[req_id]
             end_position = computed + scheduled - 1
@@ -2217,6 +2258,28 @@ class TPUModelRunner(GPUModelRunner):
                 # Only near a block edge can the correction change the seed
                 # destination; reuse the pending sampling copy in that case.
                 if end_position // col_stride != (end_position - drafts) // col_stride:
+                    edge_col = end_position // col_stride
+                    if (
+                        seed_on_device
+                        and previous_row is not None
+                        and self._mamba_state_pos.get(req_id) == edge_col - 1
+                    ):
+                        # Crossed iff at most `room` drafts were rejected. The
+                        # seed copy is predicated on that on device, as the
+                        # forward's seq_lens correction is, so the host does
+                        # not wait for the previous step's tokens here.
+                        room = end_position - edge_col * col_stride
+                        predicated[len(crossings)] = (previous_row, room)
+                        crossings.append((row, edge_col - 1, edge_col))
+                        assert previous is not None and previous.copy_state is not None
+                        self._mamba_pending_cols[req_id] = _PendingStateColumn(
+                            edge_col - 1,
+                            previous.copy_state,
+                            previous_row,
+                            drafts,
+                            room,
+                        )
+                        continue
                     if sampled_cpu is None:
                         sampled_cpu = previous.wait_for_copy()
                         assert sampled_cpu is not None
@@ -2263,19 +2326,22 @@ class TPUModelRunner(GPUModelRunner):
         # the request's new state block.
         offset_pairs: list[tuple[int, int]] = []
         spec_dsts: list[int] = []
+        spec_dsts_dev: list[torch.Tensor] = []
         for gid, raws in self._mamba_copy_plan:
             bt = self.input_batch.block_table[gid].get_cpu_tensor()
             row_width = bt.shape[1]
             pairs: list[tuple[int, int]] = []
+            pair_crossings: list[int] = []
             state_srcs: list[int] = []
             new_owners: list[bool] = []
             ckpt_rows: list[list[int]] = []
-            for row, prev, curr in crossings:
+            for ci, (row, prev, curr) in enumerate(crossings):
                 src = int(bt[row, prev])
                 dst = int(bt[row, curr])
                 if src == dst or src == 0 or dst == 0:
                     continue
                 pairs.append((src, dst))
+                pair_crossings.append(ci)
                 if spec_seed:
                     state_srcs.append(src)
                     new_owners.append(req_ids[row] not in self._mamba_offset_seeded)
@@ -2295,9 +2361,18 @@ class TPUModelRunner(GPUModelRunner):
                 continue
             if spec_seed:
                 dsts_g = [d for _, d in pairs]
-                spec_dsts.extend(dsts_g)
                 src_t = self._spec_seed_sources(state_srcs, ckpt_rows, new_owners)
                 dst_t = stage_h2d_upload(self, torch.tensor(dsts_g, dtype=torch.int32))
+                if predicated:
+                    # A request that did not cross gets the null-block (0, 0)
+                    # pair, as bucket padding does: no state moves.
+                    assert previous is not None
+                    keep = self._seed_keep_mask(pair_crossings, predicated, previous)
+                    src_t = torch.where(keep, src_t, 0)
+                    dst_t = torch.where(keep, dst_t, 0)
+                    spec_dsts_dev.append(dst_t)
+                else:
+                    spec_dsts.extend(dsts_g)
                 src_t, dst_t = self._expand_pool_split(src_t, dst_t)
                 key = tuple(id(raw) for raw in raws)
                 entry = per_raw_dev.setdefault(key, (raws, [], []))
@@ -2318,7 +2393,12 @@ class TPUModelRunner(GPUModelRunner):
             entry[1].extend(p[0] for p in pairs)
             entry[2].extend(p[1] for p in pairs)
 
-        if spec_seed and spec_dsts:
+        if spec_seed and spec_dsts_dev:
+            # The seeded checkpoint is checkpoint 0 of the new group.
+            dst_t = self._pad_dev_to_bucket(torch.cat(spec_dsts_dev).long())
+            assert self.mamba_slot_read_offsets is not None
+            _rollback_offsets_seed(self.mamba_slot_read_offsets, dst_t)
+        elif spec_seed and spec_dsts:
             # The seeded checkpoint is checkpoint 0 of the new group.
             dst_t = stage_h2d_upload(
                 self, torch.tensor(self._pad_to_bucket(spec_dsts), dtype=torch.long)
@@ -2382,6 +2462,49 @@ class TPUModelRunner(GPUModelRunner):
                 torch.zeros(padded - n, dtype=ids.dtype, device=ids.device),
             ]
         )
+
+    def _seed_crossings_on_device(self, previous: AsyncPreResults | None) -> bool:
+        """Whether a crossing that hinges on the previous step's acceptance is
+        decided on device rather than by waiting for its sampled tokens.
+
+        The host and device rejected counts agree, and share one row index,
+        when the previous step ran as one chunk without adaptive verification.
+        """
+        if not (
+            previous is not None
+            and previous.spec_decode_num_rejected_tokens is not None
+            and previous.copy_state is not None
+            and len(previous.copy_state.chunk_real_lens) == 1
+            and self._adaptive_verification is None
+            and self.mamba_slot_read_offsets is not None
+            and self._mamba_ckpt_window > 1
+        ):
+            return False
+        logger.info_once(
+            "Mamba state seed copies at a column edge are predicated on device "
+            "instead of waiting for the sampled tokens."
+        )
+        return True
+
+    def _seed_keep_mask(
+        self,
+        pair_crossings: list[int],
+        predicated: dict[int, tuple[int, int]],
+        previous: AsyncPreResults,
+    ) -> torch.Tensor:
+        """Per seed pair, whether its request reached the new state column.
+
+        A predicated pair's request crossed iff the previous step rejected at
+        most `room` of its drafts, read from the device-resident counts the
+        forward's seq_lens are corrected with. Other pairs always copy.
+        """
+        assert previous.spec_decode_num_rejected_tokens is not None
+        rows = [predicated.get(ci, (-1, 0))[0] for ci in pair_crossings]
+        rooms = [predicated.get(ci, (-1, 0))[1] for ci in pair_crossings]
+        rows_t = stage_h2d_upload(self, torch.tensor(rows, dtype=torch.long))
+        rooms_t = stage_h2d_upload(self, torch.tensor(rooms, dtype=torch.int32))
+        rejected = previous.spec_decode_num_rejected_tokens[rows_t.clamp(min=0)]
+        return (rows_t < 0) | (rejected <= rooms_t)
 
     def _expand_pool_split(
         self, src: torch.Tensor, dst: torch.Tensor
