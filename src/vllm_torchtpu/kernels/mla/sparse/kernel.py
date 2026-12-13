@@ -223,7 +223,10 @@ _PHYS_PAD_FLAG = 1 << 16  # `bounds` bit: the sub-block holds a -1 slot
 # Token blocks `_physical_rows` tries, largest first: the kernel translates a
 # whole block in one pass, so a larger block gives each serial step (the
 # table-chunk loop, the window counts) more independent work.
-_PHYS_BLOCK_TOKENS = (32, 16, 8)
+_PHYS_BLOCK_TOKENS = (128, 64, 32, 16, 8)
+# Bytes of one [block_tokens, topk] i32 value a block may take: the kernel
+# keeps a dozen such values live beside the double-buffered top-k block.
+_PHYS_BLOCK_BYTES = 1 << 20
 
 
 def _window_stream_sources(
@@ -290,16 +293,22 @@ def _physical_rows_kernel(
     pack: int,
     num_chunks: int,
     window: bool = False,
+    runs: bool = False,
+    outputs: int = 1,
 ):
     """`prepare_gather_indices`' physical rows for one token block.
 
     refs: with `window`, SMEM i32[call_tokens] each token's window start
-    (`_plain_windows`) first; then the page table, VMEM
+    (`_plain_windows`) first, and with `runs` next its
+    `window_run_descriptors`; then the page table, VMEM
     i32[max_num_seqs * num_chunks, 1, 128] (one 128-word chunk per row, a
     leading index loads it whole); the block's logical top-k positions, VMEM
     i32[block_tokens, topk]; the block's rows, VMEM
     i32[block_tokens * topk // 128, 128]; and a VMEM i32[block_tokens, 128]
-    scratch holding one table chunk per token.
+    scratch holding one table chunk per token. With `outputs` > 1 the call
+    covers that many chunks of equal size, one output each (HBM, written by
+    DMA from a two-slot VMEM staging buffer, the last two refs with its DMA
+    semaphores) in place of the rows block.
 
     The page lookup walks the 128-word table chunks up to the one holding the
     block's highest logical page (`bounds`, per 8 tokens), filling each
@@ -310,10 +319,16 @@ def _physical_rows_kernel(
     `scatter_padding_slots`' rows, hashed only in blocks that hold one. Token
     t's slots [128 j, 128 j + 128) go to row `t * topk // 128 + j`: the native
     gather's flat index list. With `window` the rows are in the window cache's
-    encoding (`_window_stream_sources`).
+    encoding (`_window_stream_sources`), and with `runs` each token's run slots
+    (from its descriptor's start on) also carry `WINDOW_NOPE_SKIP`.
     """
+    assert window or not runs, "window runs need the window encoding"
     lo_ref = refs[0] if window else None
-    table_ref, topk_ref, out_ref, win_ref = refs[1:] if window else refs
+    runs_ref = refs[1] if runs else None
+    refs = refs[int(window) + int(runs) :]
+    table_ref, topk_ref = refs[:2]
+    out_refs = refs[2 : 2 + outputs]
+    win_ref = refs[2 + outputs]
     b = pl.program_id(0)
     groups = topk // 128
     subs = block_tokens // _PHYS_SUB_TOKENS
@@ -357,12 +372,20 @@ def _physical_rows_kernel(
         page = lax.shift_right_logical(page, half * 16) & 0xFFFF
     phys = page * page_size + offset
 
-    lo = None
-    if window:
+    def per_token(ref):
+        # i32[block_tokens, 128]: row i holds ref[t + i] in every lane.
         sub = lax.broadcasted_iota(jnp.int32, (block_tokens, 128), 0)
-        lo = jnp.zeros((block_tokens, 128), jnp.int32)
+        vec = jnp.zeros((block_tokens, 128), jnp.int32)
         for i in range(block_tokens):
-            lo = jnp.where(sub == i, lo_ref[t + i], lo)
+            vec = jnp.where(sub == i, ref[t + i], vec)
+        return vec
+
+    lo = per_token(lo_ref) if window else None
+    run_start = None
+    if runs:
+        run_start = (per_token(runs_ref) & ((1 << WINDOW_RUN_SHIFT) - 1)) * (
+            WINDOW_RUN_UNIT
+        )
 
     def store(values):
         tiles = (
@@ -370,8 +393,41 @@ def _physical_rows_kernel(
             if window
             else [values[:, j * 128 : (j + 1) * 128] for j in range(groups)]
         )
+        if runs:
+            slot = lax.broadcasted_iota(jnp.int32, (block_tokens, 128), 1)
+            tiles = [
+                jnp.where(
+                    slot + 128 * j >= run_start,
+                    tile | native_sc_gather.WINDOW_NOPE_SKIP,
+                    tile,
+                )
+                for j, tile in enumerate(tiles)
+            ]
+        if outputs == 1:
+            for j in range(groups):
+                out_refs[0][pl.ds(j, block_tokens, stride=groups), :] = tiles[j]
+            return
+        buf_ref, sem_ref = refs[3 + outputs :]
+        slot = b % 2
         for j in range(groups):
-            out_ref[pl.ds(j, block_tokens, stride=groups), :] = tiles[j]
+            buf_ref[slot, pl.ds(j, block_tokens, stride=groups), :] = tiles[j]
+
+    if outputs > 1:
+        buf_ref, sem_ref = refs[3 + outputs :]
+        rows = block_tokens * groups
+        blocks = pl.num_programs(0) // outputs  # token blocks per output
+
+        def copy(slot, k, block):
+            return pltpu.make_async_copy(
+                buf_ref.at[slot],
+                out_refs[k].at[pl.ds(pl.multiple_of(block * rows, rows), rows)],
+                sem_ref.at[slot],
+            )
+
+        # The slot's previous copy (two blocks back) must land before reuse.
+        @pl.when(b >= 2)
+        def _wait_slot():
+            copy(b % 2, 0, 0).wait()
 
     @pl.when(jnp.logical_not(padded))
     def _valid():
@@ -385,6 +441,19 @@ def _physical_rows_kernel(
             row * topk + col, total_num_pages, page_size
         )
         store(jnp.where(idx == -1, pad_page * page_size + pad_offset, phys))
+
+    if outputs > 1:
+        for k in range(outputs):
+
+            @pl.when(b // blocks == k)
+            def _send(k=k):
+                copy(b % 2, k, b % blocks).start()
+
+        # The last two blocks' copies (outputs > 1: at least two blocks).
+        @pl.when(b == pl.num_programs(0) - 1)
+        def _drain():
+            copy(b % 2, 0, 0).wait()
+            copy((b + 1) % 2, 0, 0).wait()
 
 
 def linear_physical_rows_supported(
@@ -461,9 +530,11 @@ def prepare_physical_window_rows(
     window encoding (`_window_stream_sources`) and its window's meta row,
     i32[128]: lanes [0, WINDOW_PIECES) hold the 64-row pieces' first cache
     rows. Every live slot gathers the bytes of its `prepare_physical_rows`
-    row. With `window_runs`, also each token's `window_run_descriptors`.
+    row. With `window_runs`, also each token's `window_run_descriptors`, and
+    the rows of its run slots carry `WINDOW_NOPE_SKIP` (the window direct
+    gather moves only their rope).
     """
-    rows, pieces, lo = _physical_rows(
+    rows, pieces, runs = _physical_rows(
         topk_indices,
         live_slots,
         page_indices,
@@ -472,11 +543,12 @@ def prepare_physical_window_rows(
         page_size=page_size,
         total_num_pages=total_num_pages,
         window_valid_tokens=num_valid_tokens,
+        window_runs=window_runs,
     )
-    assert pieces is not None and lo is not None
+    assert pieces is not None
     if not window_runs:
         return rows, pieces
-    runs = window_run_descriptors(topk_indices, live_slots, lo, num_valid_tokens)
+    assert runs is not None
     return rows, pieces, runs
 
 
@@ -510,10 +582,12 @@ def window_run_descriptors(
     slot = jnp.arange(topk, dtype=jnp.int32)
     last = topk_indices[:, -1]
     first_pos = last - (topk - 1)  # position of slot 0 in an all-run row
-    ok = (topk_indices == first_pos[:, None] + slot[None, :]) & (
-        topk_indices >= lo[:, None]
-    )
-    start = jnp.max(jnp.where(ok, 0, slot[None, :] + 1), axis=1)
+    # The consecutive suffix, then its part inside the window: slot s of the
+    # suffix holds first_pos + s. Kept apart so the [tokens, topk] pass does
+    # not wait on `lo` and fuses with the other reductions of the top-k.
+    consecutive = topk_indices == first_pos[:, None] + slot[None, :]
+    start = jnp.max(jnp.where(consecutive, 0, slot[None, :] + 1), axis=1)
+    start = jnp.maximum(start, jnp.minimum(lo - first_pos, topk))
     start = align_to(start, WINDOW_RUN_UNIT)
     usable = (
         (live_slots == topk)
@@ -605,10 +679,12 @@ def _physical_rows(
     page_size: int,
     total_num_pages: int,
     window_valid_tokens: jax.Array | None = None,
+    window_runs: bool = False,
 ) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...] | None, jax.Array | None]:
     """`prepare_physical_rows`, and with `window_valid_tokens` the window
-    encoding, meta rows and per-token window starts of
-    `prepare_physical_window_rows`."""
+    encoding and meta rows of `prepare_physical_window_rows`; with
+    `window_runs` also its run descriptors (third result), marked in the
+    rows."""
     num_tokens, topk = topk_indices.shape
     if topk % 128:
         raise ValueError(f"topk ({topk}) must be a multiple of 128")
@@ -628,6 +704,7 @@ def _physical_rows(
     padded_tokens = align_to(num_tokens, _PHYS_SUB_TOKENS)
     pad = padded_tokens - num_tokens
     # Pad tokens are slot 0 of sequence 0 with every slot live; sliced off.
+    real_topk, real_live = topk_indices, live_slots
     topk_indices = jnp.pad(topk_indices, ((0, pad), (0, 0)))
     live_slots = jnp.pad(live_slots, (0, pad), constant_values=topk)
     # Token -> sequence, as `jnp.repeat` of the sequence ids by their token
@@ -662,15 +739,53 @@ def _physical_rows(
             page_size=page_size,
         )
         window_lo = jnp.pad(window_lo, (0, max(0, padded_tokens - window_lo.shape[0])))
+    runs = None
+    if window_runs:
+        assert window_lo is not None and window_valid_tokens is not None
+        runs = window_run_descriptors(
+            real_topk,
+            real_live,
+            window_lo,
+            window_valid_tokens,
+        )
+        # Pad tokens hold no run (start == topk).
+        padded_runs = jnp.pad(
+            runs,
+            (0, padded_tokens - num_tokens),
+            constant_values=topk // WINDOW_RUN_UNIT,
+        )
 
     groups = topk // 128
+    # Chunk 0 alone, so the first gather waits on its rows only; the full
+    # chunks after it in one call (one output each: a call per chunk costs a
+    # launch, its pipeline fill and drain and its operand slices); a ragged
+    # last chunk alone.
+    starts = list(range(0, num_tokens, chunk_tokens))
+    full = [st for st in starts[1:] if st + chunk_tokens <= num_tokens]
+    calls = [(0, 1)] + ([(full[0], len(full))] if full else [])
+    calls += [(st, 1) for st in starts[1 + len(full) :]]
     rows = []
-    for start in range(0, num_tokens, chunk_tokens):
+    for start, outputs in calls:
         tokens = min(chunk_tokens, num_tokens - start)
         span = align_to(tokens, _PHYS_SUB_TOKENS)
         block_tokens = next(
-            b for b in _PHYS_BLOCK_TOKENS if span % b == 0 and start % b == 0
+            b
+            for b in _PHYS_BLOCK_TOKENS
+            if span % b == 0
+            and start % b == 0
+            and (b * topk * 4 <= _PHYS_BLOCK_BYTES or b == _PHYS_SUB_TOKENS)
         )
+        out_rows = span * groups
+        stop = start + outputs * span
+        if outputs == 1:
+            out_specs = pl.BlockSpec((block_tokens * groups, 128), lambda t, *_: (t, 0))
+            staging = []
+        else:
+            out_specs = [pl.BlockSpec(memory_space=pl.ANY)] * outputs
+            staging = [
+                pltpu.VMEM((2, block_tokens * groups, 128), jnp.int32),
+                pltpu.SemaphoreType.DMA((2,)),
+            ]
         out = pl.pallas_call(
             functools.partial(
                 _physical_rows_kernel,
@@ -683,9 +798,11 @@ def _physical_rows(
                 pack=pack,
                 num_chunks=num_chunks,
                 window=window,
+                runs=window_runs,
+                outputs=outputs,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=3 if window else 2,
+                num_scalar_prefetch=2 + int(window) + int(window_runs),
                 in_specs=[
                     pl.BlockSpec(
                         table.shape,
@@ -697,27 +814,33 @@ def _physical_rows(
                         lambda t, *_, first=start // block_tokens: (first + t, 0),
                     ),
                 ],
-                out_specs=pl.BlockSpec(
-                    (block_tokens * groups, 128), lambda t, *_: (t, 0)
-                ),
-                scratch_shapes=[pltpu.VMEM((block_tokens, 128), jnp.int32)],
-                grid=(span // block_tokens,),
+                out_specs=out_specs,
+                scratch_shapes=[pltpu.VMEM((block_tokens, 128), jnp.int32), *staging],
+                grid=(outputs * span // block_tokens,),
             ),
-            out_shape=jax.ShapeDtypeStruct((span * groups, 128), jnp.int32),
+            out_shape=(
+                jax.ShapeDtypeStruct((out_rows, 128), jnp.int32)
+                if outputs == 1
+                else [jax.ShapeDtypeStruct((out_rows, 128), jnp.int32)] * outputs
+            ),
             compiler_params=pltpu.CompilerParams(
                 dimension_semantics=("arbitrary",),
                 disable_bounds_checks=True,
             ),
             name="physical_rows",
         )(
-            bounds[start // _PHYS_SUB_TOKENS : (start + span) // _PHYS_SUB_TOKENS],
-            seq_ids[start : start + span],
-            *((window_lo[start : start + span],) if window else ()),
+            bounds[start // _PHYS_SUB_TOKENS : stop // _PHYS_SUB_TOKENS],
+            seq_ids[start:stop],
+            *((window_lo[start:stop],) if window else ()),
+            *((padded_runs[start:stop],) if window_runs else ()),
             table,
             topk_indices,
         )
-        rows.append(out if span == tokens else out[: tokens * groups])
-    return tuple(rows), pieces, window_lo
+        if outputs == 1:
+            rows.append(out if span == tokens else out[: tokens * groups])
+        else:
+            rows.extend(out)
+    return tuple(rows), pieces, runs
 
 
 def _capped_window_indices_kernel(
@@ -6042,7 +6165,11 @@ def sparse_attention_chunk(
     ring gather.
     `window_runs` (with `window_pieces`; i32[max_num_tokens] from
     `window_run_descriptors`): the attention kernel copies the window into
-    VMEM and fills each token's run slots from it (`window_direct`).
+    VMEM and fills each token's run slots from it (`window_direct`). The
+    rows of run slots should carry `WINDOW_NOPE_SKIP`, as
+    `prepare_physical_window_rows(window_runs=True)` marks them, so the gather
+    leaves their nope rows off HBM (unmarked run slots are gathered and then
+    overwritten with the same bytes).
     `out_vmem` (with `lse`; scoped VMEM bytes): the output and lse are VMEM
     arrays and the output does not alias `q` (see
     `sparse_ragged_paged_attention`).
@@ -6745,18 +6872,6 @@ def sparse_attention_chunk(
                 "linear_indices serves the uncapped non-DCP SparseCore gather"
             )
         indices = physical_indices
-        if window_runs is not None:
-            # Run slots are window streams: their nope rows stay off HBM.
-            run_start = (
-                window_runs[start_pos:end_pos] & ((1 << WINDOW_RUN_SHIFT) - 1)
-            ) * WINDOW_RUN_UNIT
-            by_token = indices.reshape(chunk_size, topk)
-            slot = jnp.arange(topk, dtype=jnp.int32)
-            indices = jnp.where(
-                slot[None, :] >= run_start[:, None],
-                by_token | native_sc_gather.WINDOW_NOPE_SKIP,
-                by_token,
-            ).reshape(indices.shape)
     else:
         indices = (
             None if physical_indices is None else physical_indices[start_pos:end_pos]

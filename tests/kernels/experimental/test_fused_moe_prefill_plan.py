@@ -296,3 +296,94 @@ def test_single_scale_plans_match_two_sorts(
     np.testing.assert_array_equal(
         np.asarray(got_v2[2]).view(np.int32), np.asarray(want[2])[0]
     )
+
+
+@pytest.mark.parametrize(
+    "tokens,topk,experts,skew,padded",
+    [
+        (4096, 8, 256, 0.0, 3),  # GLM-5.2 one-core, every expert active
+        (2560, 8, 256, 3.0, 3),  # skewed: cold experts have no route
+        (512, 10, 128, 0.0, 3),  # top-10 of one lane half of experts
+        (512, 8, 128, 1.0, 512),  # no valid route
+    ],
+)
+def test_one_core_plan_counts_the_sorted_tables(tokens, topk, experts, skew, padded):
+    """The one-core plan's counted slab rows, padded token and scale rows and
+    visit tables are the sorted plan's, invalid routes pointing at their zero
+    rows, bit for bit."""
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill import (
+        fused_moe_prefill_kernel_v2 as v2,
+    )
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
+        kernel as nvfp4,
+    )
+
+    topk_ids, route_valid, row_scale = _routing(
+        tokens, topk, experts, tokens + 7, h=1024, skew=skew, padded=padded
+    )
+    scale = jax.lax.bitcast_convert_type(row_scale[:, 0], jnp.float32)
+    routes = tokens * topk
+    token_rows, scale_rows = routes + 384, routes // 128 + 3
+    want = list(
+        jax.jit(v2._routing_plan, static_argnums=2)(
+            topk_ids, route_valid, experts, scale
+        )[:7]
+    )
+    zero_row = routes + jnp.arange(routes, dtype=jnp.int32) % nvfp4._ZERO_ROWS
+    want[0] = jnp.pad(want[0], (0, token_rows - routes))
+    want[1] = jnp.where(route_valid, want[1], zero_row.reshape(tokens, topk))
+    want[2] = jnp.pad(want[2], (0, scale_rows * 128 - routes)).reshape(-1, 128)
+    got = jax.jit(nvfp4._one_core_plan, static_argnums=(2, 4, 5))(
+        topk_ids, route_valid, experts, scale, token_rows, scale_rows
+    )
+    for name, g, w in zip(_TABLES, got, want, strict=True):
+        g, w = np.asarray(g), np.asarray(w)
+        assert (g.dtype, g.shape) == (w.dtype, w.shape), name
+        np.testing.assert_array_equal(
+            g.reshape(-1).view(np.uint8), w.reshape(-1).view(np.uint8), err_msg=name
+        )
+
+
+@pytest.mark.parametrize("dups", [False, True])
+def test_counted_slab_rows_with_repeated_experts(dups):
+    """A token that routes twice to one expert (top-k never does, other
+    routings may) gets its routes in route order, as the stable sort does."""
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
+        slab_rows,
+    )
+
+    tokens, topk, experts = 512, 8, 128
+    rng = np.random.default_rng(5)
+    if dups:
+        ids = rng.integers(0, 4, (tokens, topk)) * 32 + rng.integers(0, 2, (1, topk))
+    else:
+        ids = np.argsort(rng.random((tokens, experts)), axis=1)[:, :topk]
+    ids = np.where(rng.random((tokens, topk)) < 0.05, experts, ids).astype(np.int32)
+    x_scale = rng.random(tokens, dtype=np.float32)
+    routes = tokens * topk
+    flat = ids.reshape(-1)
+    order = np.argsort(flat, kind="stable")
+    want = np.empty(routes, np.int64)
+    want[order] = np.arange(routes)
+    want = np.where(flat == experts, routes + np.arange(routes) % 128, want)
+    route_expert = jnp.asarray(ids)
+    key = jax.lax.sort(slab_rows.sort_keys(route_expert), is_stable=False)
+    got, row_token, row_scale, _, _, rows, n = slab_rows.routing_tables(
+        route_expert,
+        key,
+        jnp.asarray(x_scale),
+        experts=experts,
+        zero_rows=128,
+        token_rows=routes + 256,
+        scale_rows=routes // 128 + 1,
+        visit_slack=8,
+    )
+    np.testing.assert_array_equal(np.asarray(got), want.reshape(tokens, topk))
+    counts = np.bincount(flat[flat < experts], minlength=experts)
+    np.testing.assert_array_equal(np.asarray(rows)[: n[0]], counts[counts > 0])
+    np.testing.assert_array_equal(
+        np.asarray(row_token), np.pad(order // topk, (0, 256))
+    )
+    np.testing.assert_array_equal(
+        np.asarray(row_scale).reshape(-1), np.pad(x_scale[order // topk], (0, 128))
+    )

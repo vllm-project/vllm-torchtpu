@@ -60,6 +60,7 @@ from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kern
     _LANES,
     _LOOKAHEAD,
     _TILE_RUNGS,
+    _VISIT_SLACK,
     _WEIGHT_DMA_PRIORITY,
     _byte_transpose4,
     _cdiv,
@@ -70,6 +71,9 @@ from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kern
     _quantize_rows,
     _routing_plan,
     tile_rows_for,
+)
+from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
+    slab_rows as counting,
 )
 from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce
 from vllm_torchtpu.kernels.fused_moe.v2 import host as v2_host
@@ -91,6 +95,9 @@ _PACK4 = 8
 _H_ALIGN = 512
 _PAIR_COLS = 2 * _LANES
 _DEFAULT_W2_N_CHUNK = 2048
+# Gate/up columns the one-core build sums over the K-blocks at a time: one
+# MXU-wide block, so one block's F32 accumulator is live, not all 2 * i_chunk.
+_GATE_UP_N_BLOCK = 256
 _STATIC_MAX_TILE_ROWS = 256
 _VMEM_ADMISSION_FRACTION = 0.875
 _REF_BITCAST_JAX_VERSION = "0.9.1"
@@ -155,6 +162,32 @@ def _routing_plan_ids(topk_ids, route_valid, experts: int):
         slab_row.reshape(tokens, topk),
         *_visit_tables(_expert_counts(route_expert, experts)),
     )
+
+
+def _one_core_plan(
+    topk_ids, route_valid, experts: int, x_scale, token_rows: int, scale_rows: int
+):
+    """``_routing_plan``'s tables for the one-core build, as the expert kernel
+    takes them: each invalid route's slab row already points at its zero row,
+    and the slab rows' tokens and scales come padded to ``token_rows`` and
+    ``scale_rows`` x 128. One unstable sort of the packed keys gives the slab
+    order; ``counting.routing_tables`` counts the slab rows and per-expert
+    routes and the visit tables, and reads the tokens and scales off the
+    sorted keys (no second sort, no counting fusion, no scale payload in the
+    sort, no separate visit-table call)."""
+    route_expert = jnp.where(route_valid, topk_ids.astype(jnp.int32), experts)
+    sorted_key = lax.sort(counting.sort_keys(route_expert), is_stable=False)
+    slab_row, row_token, row_scale, *visits, n_vis = counting.routing_tables(
+        route_expert,
+        sorted_key,
+        x_scale,
+        experts=experts,
+        zero_rows=_ZERO_ROWS,
+        token_rows=token_rows,
+        scale_rows=scale_rows,
+        visit_slack=_VISIT_SLACK,
+    )
+    return (row_token, slab_row, row_scale, *visits, n_vis[0])
 
 
 def _scale_blocks(scale, experts: int, n_cols: int) -> int | None:
@@ -1089,21 +1122,32 @@ def build_expert_kernel_nvfp4(
                         act_scale = _tile_row_scales(act_scale_vmem[aslot], start, rows)
                     else:
                         act_scale = None
-                acc1 = None
-                for b in range(b13):
-                    wb1 = pltpu.bitcast(
-                        w1_ring[wslot, pl.ds(b * rows1_u32, rows1_u32), :], FP4
-                    ).astype(act_dtype)
-                    part = lax.dot_general(
-                        # pyrefly: ignore[bad-argument-type]
-                        act[:, b * qb1 : (b + 1) * qb1],
-                        wb1,
-                        DN,
-                        preferred_element_type=F32,
-                    )
-                    scaled = part * w1_scale_ring[wslot, b, :, :]
-                    acc1 = scaled if acc1 is None else acc1 + scaled
-                assert acc1 is not None
+                # Each column block is summed over every K-block before the next.
+                n_blk = _GATE_UP_N_BLOCK if chunked else 2 * inter
+                assert (2 * inter) % n_blk == 0, (inter, n_blk)
+                blocks = []
+                for n0 in range(0, 2 * inter, n_blk):
+                    acc_n = None
+                    for b in range(b13):
+                        wb1 = pltpu.bitcast(
+                            w1_ring[
+                                wslot,
+                                pl.ds(b * rows1_u32, rows1_u32),
+                                pl.ds(n0, n_blk),
+                            ],
+                            FP4,
+                        ).astype(act_dtype)
+                        part = lax.dot_general(
+                            # pyrefly: ignore[bad-argument-type]
+                            act[:, b * qb1 : (b + 1) * qb1],
+                            wb1,
+                            DN,
+                            preferred_element_type=F32,
+                        )
+                        scaled = part * w1_scale_ring[wslot, b, :, n0 : n0 + n_blk]
+                        acc_n = scaled if acc_n is None else acc_n + scaled
+                    blocks.append(acc_n)
+                acc1 = blocks[0] if len(blocks) == 1 else jnp.concatenate(blocks, 1)
                 return _intermediate_rows(
                     acc1,
                     act_scale,
@@ -1707,28 +1751,50 @@ def fused_moe_prefill_nvfp4(
         route_valid = route_valid & local
         topk_ids = jnp.where(local, topk_ids, 0)
 
+    # The one-core W4A8 plan counts the slab rows (zero rows included) instead
+    # of sorting the slab order back, and pads its own token and scale rows.
+    counted_rows = (
+        one_core
+        and act_mode == "w4a8"
+        and counting.unsupported_reason(tokens, topk_ids.shape[1], experts) is None
+    )
     if act_mode == "w4a8":
         if x_q is None:
             assert x is not None
             x_q, x_scale = _quantize_rows(x, FP8)
         assert x_scale is not None
-        (
-            row_token,
-            slab_row,
-            sorted_scale,
-            visit_expert,
-            visit_start,
-            visit_rows,
-            routed_visits,
-            _,  # per-row routing weight; only returned with route_coeff
-        ) = _routing_plan(topk_ids, route_valid, experts, x_scale)
-        if one_core:
-            # No shared visit, so no shared rows' scales after the routed ones.
-            row_scale = sorted_scale
+        if counted_rows:
+            (
+                row_token,
+                slab_row,
+                row_scale,
+                visit_expert,
+                visit_start,
+                visit_rows,
+                routed_visits,
+            ) = _one_core_plan(
+                topk_ids, route_valid, experts, x_scale, token_rows, scale_rows
+            )
         else:
-            # pyrefly: ignore[bad-argument-type]
-            row_scale = jnp.concatenate([sorted_scale, x_scale])
-        row_scale = jnp.pad(row_scale, (0, scale_rows * _LANES - row_scale.shape[0]))
+            (
+                row_token,
+                slab_row,
+                sorted_scale,
+                visit_expert,
+                visit_start,
+                visit_rows,
+                routed_visits,
+                *_,
+            ) = _routing_plan(topk_ids, route_valid, experts, x_scale)
+            if one_core:
+                # No shared visit, so no shared rows' scales after the routed ones.
+                row_scale = sorted_scale
+            else:
+                # pyrefly: ignore[bad-argument-type]
+                row_scale = jnp.concatenate([sorted_scale, x_scale])
+            row_scale = jnp.pad(
+                row_scale, (0, scale_rows * _LANES - row_scale.shape[0])
+            )
         x_in = x_q
     else:
         assert x_clean is not None
@@ -1752,7 +1818,8 @@ def fused_moe_prefill_nvfp4(
         visit_start = visit_start.at[routed_visits].set(routes)
         visit_rows = visit_rows.at[routed_visits].set(tokens)
         n_vis = (routed_visits + 1).reshape(1)
-    row_token = jnp.pad(row_token, (0, token_rows - routes))
+    if not counted_rows:
+        row_token = jnp.pad(row_token, (0, token_rows - routes))
 
     args: list[Any] = [
         visit_expert,
@@ -1788,8 +1855,11 @@ def fused_moe_prefill_nvfp4(
     if one_core:
         # No shared slot. Invalid routes read the zero rows the kernel wrote at
         # slab row `routes` (their own slab rows are never written), in turn.
-        zero_row = routes + jnp.arange(routes, dtype=jnp.int32) % _ZERO_ROWS
-        slab_row = jnp.where(route_valid, slab_row, zero_row.reshape(slab_row.shape))
+        if not counted_rows:
+            zero_row = routes + jnp.arange(routes, dtype=jnp.int32) % _ZERO_ROWS
+            slab_row = jnp.where(
+                route_valid, slab_row, zero_row.reshape(slab_row.shape)
+            )
     else:
         if shared_gate_weight is None:
             gate = jnp.ones((tokens, 1), F32)
