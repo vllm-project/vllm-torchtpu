@@ -686,7 +686,10 @@ def build_expert_kernel_nvfp4(
     ahead = nb - 2 if skew else nb - 1
     # Rows of every tile's gather that skew step 1 issues (see above).
     step_rows = rungs[0] if skew else 0
-    assert step_rows % _GATHER_UNROLL == 0, step_rows
+    if step_rows % _GATHER_UNROLL:
+        raise ValueError(
+            f"skew needs rungs[0]={step_rows} in whole {_GATHER_UNROLL}-row blocks"
+        )
 
     shared = experts
     slab_rows = routes + tile_rows if chunked else routes + tokens + tile_rows
@@ -931,11 +934,11 @@ def build_expert_kernel_nvfp4(
             n = _cdiv(tile_live(v, t), _GATHER_UNROLL) * _GATHER_UNROLL
             return jnp.maximum(n, step_rows) if step_rows else n
 
-        def issue_tile(v, t, slot, wslot, in_step=False):
-            # in_step: skew step 1 issues the first step_rows rows and the
+        def issue_tile(v, t, slot, wslot, defer_head=False):
+            # defer_head: skew step 1 issues the first step_rows rows and the
             # scale copy (after them, so each wait takes its own copies).
             start = tile_start(v, t)
-            r_lo = step_rows if in_step else 0
+            r_lo = step_rows if defer_head else 0
 
             def gather_routed():
                 def block(b, ptr):
@@ -965,7 +968,7 @@ def build_expert_kernel_nvfp4(
             def _():
                 gather_routed()
 
-            if has_act_scale and not in_step:
+            if has_act_scale and not defer_head:
                 scale_copy(start, slot).start()
 
         def wait_rows(slot, n, start):
@@ -1065,7 +1068,7 @@ def build_expert_kernel_nvfp4(
             @pl.when(vi < n_visit)
             def _():
                 wait_window(vi, ti, lax.rem(gi, 2))
-                issue_tile(vi, ti, islot, lax.rem(gi, 2), in_step=skew)
+                issue_tile(vi, ti, islot, lax.rem(gi, 2), defer_head=skew)
                 vw, tw = next_tile(vi, ti)
                 start_window(vw, tw, lax.rem(gi + 1, 2))
 

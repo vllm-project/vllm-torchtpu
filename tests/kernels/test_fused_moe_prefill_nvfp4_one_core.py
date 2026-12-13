@@ -963,6 +963,39 @@ def test_skewed_chunk_steps_are_bitwise_the_unskewed_ones(
     )
 
 
+@pytest.mark.parametrize("topk", [1, 2])
+def test_skewed_calls_of_one_or_two_tiles_are_bitwise_the_unskewed_ones(
+    replay: _Replay, topk: int
+):
+    """With one or two tiles in the call, the step-1 row copies issued for
+    tiles past the end are waited in the epilogue (the replay refuses copies
+    left in flight) and the slab still equals the unskewed one."""
+    cfg = dict(SHAPE_A, topk=topk)
+    w1, w2, s1, s2 = _weights(cfg, seed=17)
+    x, tw, ids = _routing(100, cfg, "same", seed=18)
+    slabs = {}
+    for skew in (False, True):
+        mod.fused_moe_prefill_nvfp4_one_core(
+            jnp.asarray(x, BF16),
+            jnp.asarray(w1, FP4),
+            jnp.asarray(w2, FP4),
+            jnp.asarray(s1, F32),
+            jnp.asarray(s2, F32),
+            jnp.asarray(tw, F32),
+            jnp.asarray(ids, jnp.int32),
+            i_chunk=cfg["ic"],
+            act_mode="w4a8",
+            tile_min=512,
+            w2_n_chunk=512,
+            skew=skew,
+        )
+        assert replay.calls[-1]["name"].endswith("-skew") == skew
+        slabs[skew] = replay.calls[-1]["slab"].reshape(-1, cfg["h"])
+    np.testing.assert_array_equal(
+        slabs[True].view(np.uint16), slabs[False].view(np.uint16)
+    )
+
+
 @pytest.mark.parametrize("rungs", [(96, 160, 256), (128, 256), (32, 64, 256)])
 @pytest.mark.parametrize("routing", ["uniform", "zipf", "hot", "same"])
 @pytest.mark.parametrize("tokens", [512, 1000])
