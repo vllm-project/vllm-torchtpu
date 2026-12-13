@@ -260,6 +260,7 @@ class DeviceDecodeController:
         samplers = envs.VLLM_TPU_DEVICE_DECODE_SAMPLERS
         logprobs = envs.VLLM_TPU_DEVICE_DECODE_LOGPROBS
         if samplers is not None or logprobs is not None:
+            reachable = SamplerVariant.all_variants(r)
             logger.info_once(
                 "VLLM_TPU_DEVICE_DECODE_SAMPLERS=%s, "
                 "VLLM_TPU_DEVICE_DECODE_LOGPROBS=%s: the device-decode head "
@@ -269,7 +270,7 @@ class DeviceDecodeController:
                 ",".join(samplers) if samplers is not None else "unset",
                 ",".join(logprobs) if logprobs is not None else "unset",
                 len(variants),
-                len(SamplerVariant.all_variants(r)),
+                len(reachable),
                 ", ".join(
                     sorted({f"{v.sampler_kind}/{v.logprob_kind}" for v in variants})
                 ),

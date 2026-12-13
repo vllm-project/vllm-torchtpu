@@ -1214,7 +1214,8 @@ def test_idx_mapping_pads_with_the_null_slot(monkeypatch):
     req_ids = runner.input_batch.req_ids[:2]
     idx = slots.idx_mapping_host(req_ids)
     assert idx.dtype == np.int32 and idx.shape == (8,)
-    assert idx.tolist() == [slots.slot_of(r) for r in req_ids] + [8] * 6
+    null = slots.config.null_slot
+    assert idx.tolist() == [slots.slot_of(r) for r in req_ids] + [null] * 6
     with pytest.raises(KeyError, match="'z'"):
         slots.idx_mapping_host(["a", "z"])
 
