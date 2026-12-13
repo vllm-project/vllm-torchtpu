@@ -3021,7 +3021,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # its rows see, and the kernel writes the packed candidates). Same
     # candidates bit for bit. 0 (default): `local_candidates` (16 passes over
     # the full width). 6 was fastest at c48/c64 decode shapes (j-c7551a68:
-    # -17..-34% per call).
+    # -17..-34% per call). N sets the slot-list depth only where the slot
+    # kernel picks (a top-k that is not a power of 2; `msa_dcp.STREAM_CANDIDATES`).
     "TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", 0
     ),

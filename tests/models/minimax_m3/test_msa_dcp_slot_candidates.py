@@ -71,7 +71,7 @@ def _inputs(num_rows, num_cols, *, dcp, seed, crowd=False):
     return scores, pos
 
 
-def _both(scores, pos, depth, pair=2, **kw):
+def _both(scores, pos, depth, pair=2, stream=False, **kw):
     s = jnp.asarray(scores[:, None, :])
     p = jnp.asarray(pos)
     got = msa_dcp.decode_candidates_packed(
@@ -82,6 +82,7 @@ def _both(scores, pos, depth, pair=2, **kw):
         depth=depth,
         pair=pair,
         interpret=True,
+        stream=stream,
         **kw,
     )
     base = msa_dcp.pack_candidates(
@@ -142,3 +143,67 @@ def test_reference_catches_a_wrong_order():
     kw = dict(init_blocks=1, local_blocks=2, rank=0, dcp=4)
     got, base = _both(scores, pos, 4, **kw)
     assert not np.array_equal(got[:, TOPK - 1 :: -1], base[:, :TOPK])
+
+
+@pytest.mark.parametrize(
+    "num_rows,num_cols,crowd",
+    [
+        (96, 256, False),  # one partial block
+        (256, 384, False),  # two full blocks
+        (136, 128, True),  # best scores crowded into one column slot
+        (300, 256, True),  # three blocks, the last partial
+    ],
+)
+@pytest.mark.parametrize("rank,dcp", [(0, 4), (3, 4), (5, 8)])
+def test_stream_candidates_bitwise(num_rows, num_cols, crowd, rank, dcp):
+    """`_stream_candidates_kernel`: the slot kernel's picks bit for bit."""
+    scores, pos = _inputs(
+        num_rows, num_cols, dcp=dcp, seed=num_rows + num_cols + rank, crowd=crowd
+    )
+    kw = dict(init_blocks=1, local_blocks=2, rank=rank, dcp=dcp)
+    got, base = _both(scores, pos, 6, stream=True, **kw)
+    np.testing.assert_array_equal(got.view(np.uint32), base.view(np.uint32))
+    np.testing.assert_array_equal(got, _reference(scores, pos, **kw))
+
+
+def test_stream_candidates_live_rows():
+    """Live row blocks of a padded decode tile (the served `_tile_candidates`
+    call): the picked blocks' rows equal the slot kernel's."""
+    scores, pos = _inputs(512, 1024, dcp=8, seed=21)
+    s, p = jnp.asarray(scores[:, None, :]), jnp.asarray(pos)
+    kw = dict(block_size=BLOCK_SIZE, topk=TOPK, init_blocks=0, local_blocks=1,
+              rank=3, dcp=8, depth=6, live_rows=jnp.int32(300), static_rows=256,
+              step_rows=512, interpret=True)  # fmt: skip
+    got = msa_dcp.decode_candidates_packed(s, p, stream=True, **kw)
+    base = msa_dcp.decode_candidates_packed(s, p, stream=False, **kw)
+    rows = 384  # the 3 blocks holding rows [0, 300)
+    np.testing.assert_array_equal(
+        np.asarray(got)[:rows].view(np.uint32), np.asarray(base)[:rows].view(np.uint32)
+    )
+
+
+def test_stream_candidates_all_equal_scores():
+    """All-equal scores: the lowest blocks, ties merged across the streams."""
+    scores = np.zeros((40, 256), np.float32)
+    pos = np.full((40,), 256 * 4 * BLOCK_SIZE - 1, np.int32)
+    pos[1::2] = 9 * 4 * BLOCK_SIZE
+    kw = dict(init_blocks=0, local_blocks=0, rank=2, dcp=4)
+    got, base = _both(scores, pos, 3, stream=True, **kw)
+    np.testing.assert_array_equal(got.view(np.uint32), base.view(np.uint32))
+
+
+@pytest.mark.parametrize("group", [1, 2, 3])
+def test_stream_candidates_groups(group, monkeypatch):
+    """Row blocks picking alone or together, the last group short of blocks."""
+    import jax
+
+    scores, pos = _inputs(300, 256, dcp=4, seed=13, crowd=True)
+    kw = dict(init_blocks=1, local_blocks=2, rank=1, dcp=4)
+    monkeypatch.setattr(msa_dcp, "_STREAM_GROUP", group)
+    monkeypatch.setattr(msa_dcp, "_STREAM_GROUP_MIN_BLOCKS", 1)
+    jax.clear_caches()
+    try:
+        got, base = _both(scores, pos, 6, stream=True, **kw)
+    finally:
+        jax.clear_caches()
+    np.testing.assert_array_equal(got.view(np.uint32), base.view(np.uint32))
