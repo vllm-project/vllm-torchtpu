@@ -387,3 +387,46 @@ def test_counted_slab_rows_with_repeated_experts(dups):
     np.testing.assert_array_equal(
         np.asarray(row_scale).reshape(-1), np.pad(x_scale[order // topk], (0, 128))
     )
+
+
+@pytest.mark.parametrize("dups", [False, True])
+def test_counted_tables_in_tile_order(dups):
+    """With the routes' weights the counting kernel writes the slab rows in
+    the tile order, and each valid route's weight (0 for an invalid one) in
+    the same order; every other table is unchanged."""
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
+        slab_rows,
+    )
+
+    tokens, topk, experts = 1024, 8, 256
+    rng = np.random.default_rng(11 + dups)
+    if dups:
+        ids = rng.integers(0, 4, (tokens, topk)) * 64 + rng.integers(0, 2, (1, topk))
+    else:
+        ids = np.argsort(rng.random((tokens, experts)), axis=1)[:, :topk]
+    ids = np.where(rng.random((tokens, topk)) < 0.05, experts, ids).astype(np.int32)
+    weights = jnp.asarray(rng.random((tokens, topk), dtype=np.float32), jnp.bfloat16)
+    route_expert = jnp.asarray(ids)
+    key = jax.lax.sort(slab_rows.sort_keys(route_expert), is_stable=False)
+    kw = dict(
+        experts=experts,
+        zero_rows=128,
+        token_rows=tokens * topk + 256,
+        scale_rows=tokens * topk // 128 + 1,
+        visit_slack=8,
+    )
+    x_scale = jnp.asarray(rng.random(tokens, dtype=np.float32))
+    want = slab_rows.routing_tables(route_expert, key, x_scale, **kw)
+    got = slab_rows.routing_tables(route_expert, key, x_scale, weights=weights, **kw)
+    assert len(got) == len(want) + 1
+    np.testing.assert_array_equal(got[0], slab_rows.in_tile_order(want[0]))
+    for g, w in zip(got[1:-1], want[1:], strict=True):
+        np.testing.assert_array_equal(g, w)
+    coef = jnp.where(route_expert != experts, weights.astype(jnp.float32), 0.0)
+    np.testing.assert_array_equal(
+        np.asarray(got[-1]).view(np.uint32),
+        np.asarray(slab_rows.in_tile_order(coef)).view(np.uint32),
+    )
+    flat = np.asarray(got[0]).reshape(-1)
+    for t, k in ((0, 0), (300, 5), (tokens - 1, topk - 1)):
+        assert flat[slab_rows.tile_index(t, k, topk)] == np.asarray(want[0])[t, k]

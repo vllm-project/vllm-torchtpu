@@ -166,7 +166,13 @@ def _routing_plan_ids(topk_ids, route_valid, experts: int):
 
 
 def _one_core_plan(
-    topk_ids, route_valid, experts: int, x_scale, token_rows: int, scale_rows: int
+    topk_ids,
+    route_valid,
+    experts: int,
+    x_scale,
+    token_rows: int,
+    scale_rows: int,
+    weights=None,
 ):
     """``_routing_plan``'s tables for the one-core build, as the expert kernel
     takes them: each invalid route's slab row already points at its zero row,
@@ -175,10 +181,12 @@ def _one_core_plan(
     order; ``counting.routing_tables`` counts the slab rows and per-expert
     routes and the visit tables, and reads the tokens and scales off the
     sorted keys (no second sort, no counting fusion, no scale payload in the
-    sort, no separate visit-table call)."""
+    sort, no separate visit-table call). With ``weights`` the slab rows come
+    in ``counting.in_tile_order`` and each route's coefficient follows the
+    visit count, in the same order."""
     route_expert = jnp.where(route_valid, topk_ids.astype(jnp.int32), experts)
     sorted_key = lax.sort(counting.sort_keys(route_expert), is_stable=False)
-    slab_row, row_token, row_scale, *visits, n_vis = counting.routing_tables(
+    tables = counting.routing_tables(
         route_expert,
         sorted_key,
         x_scale,
@@ -187,8 +195,10 @@ def _one_core_plan(
         token_rows=token_rows,
         scale_rows=scale_rows,
         visit_slack=_VISIT_SLACK,
+        weights=weights,
     )
-    return (row_token, slab_row, row_scale, *visits, n_vis[0])
+    slab_row, row_token, row_scale, *visits = tables[:6]
+    return (row_token, slab_row, row_scale, *visits, tables[6][0], *tables[7:])
 
 
 def _scale_blocks(scale, experts: int, n_cols: int) -> int | None:
@@ -1659,6 +1669,7 @@ def fused_moe_prefill_nvfp4(
     i_chunk: int | None = None,
     skew: bool = False,
     return_slab: bool = False,
+    tile_order: bool = False,
 ):
     """Per-rank NVFP4 fused MoE prefill op (routed + shared + combine + AR/RS).
 
@@ -1676,11 +1687,14 @@ def fused_moe_prefill_nvfp4(
     stays with the caller) and the routed experts' full ``[E, H, 2I]`` /
     ``[E, I, H]`` weights; the result is the routed sum only, or with
     ``return_slab`` what that sum is made of: ``(slab, slab_row, coeff)``, the
-    expert rows and each route's row and weight, for a caller that combines.
+    expert rows and each route's row and weight, for a caller that combines;
+    ``tile_order`` returns those two in ``counting.in_tile_order``.
     """
     one_core = i_chunk is not None
     if return_slab and not one_core:
         raise ValueError("return_slab is the one-core build's (i_chunk) local sum")
+    if tile_order and not return_slab:
+        raise ValueError("tile_order is an order of return_slab's tables")
     if axis_name is None and (
         scatter
         or core_major
@@ -1822,8 +1836,17 @@ def fused_moe_prefill_nvfp4(
                 visit_start,
                 visit_rows,
                 routed_visits,
+                *tile_coeff,
             ) = _one_core_plan(
-                topk_ids, route_valid, experts, x_scale, token_rows, scale_rows
+                topk_ids,
+                route_valid,
+                experts,
+                x_scale,
+                token_rows,
+                scale_rows,
+                # The counting kernel writes the tile order and its coefficients
+                # itself.
+                weights=topk_weights if tile_order else None,
             )
         else:
             (
@@ -1898,7 +1921,10 @@ def fused_moe_prefill_nvfp4(
         ]
     slab = call(*args, *weight_args)
 
-    coeff = jnp.where(route_valid, topk_weights.astype(F32), 0.0)
+    if counted_rows and tile_order:
+        (coeff,) = tile_coeff
+    else:
+        coeff = jnp.where(route_valid, topk_weights.astype(F32), 0.0)
     if routed_scale != 1.0:
         coeff = coeff * routed_scale
 
@@ -1931,6 +1957,11 @@ def fused_moe_prefill_nvfp4(
             jnp.concatenate([route_valid, jnp.ones((tokens, 1), dtype=jnp.bool_)], 1)
             if envs.TPU_MOE_PREFILL_COMBINE_SCATTER_SPARSE and expert_start is not None
             else None
+        )
+    if tile_order and not counted_rows:
+        slab_row, coeff = (
+            counting.in_tile_order(slab_row),
+            counting.in_tile_order(coeff),
         )
     if return_slab:
         return slab, slab_row, coeff

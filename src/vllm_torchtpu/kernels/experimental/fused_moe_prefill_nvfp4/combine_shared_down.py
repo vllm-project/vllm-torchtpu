@@ -124,17 +124,21 @@ def build(
     routed_scale,
     tile_rows=TILE_ROWS,
     step_tokens=STEP_TOKENS,
+    tile_order=False,
 ):
     """``fn(slab, coef, pos, mid_q, mid_scale, w2, w2_scale) -> bf16 [T, H]``:
     slab bf16 [R, H/128, 128] (the routed experts' rows), coef f32 [T, topk]
     and pos int32 [T, topk] (each route's weight and slab row), mid_q fp8
     [T, I] and mid_scale f32 [T, 1] (the shared expert's quantized
-    intermediate), w2 fp8 [I, H] and w2_scale f32 [H]."""
+    intermediate), w2 fp8 [I, H] and w2_scale f32 [H]. With ``tile_order``
+    coef and pos come in ``slab_rows.in_tile_order``, [T * topk / 128, 128]."""
     reason = unsupported_reason(
         tokens, topk, hidden, inter, tile_rows=tile_rows, step_tokens=step_tokens
     )
     if reason is not None:
         raise ValueError(reason)
+    if tile_order and (_LANES % step_tokens or tokens % _LANES):
+        raise ValueError(f"tile order needs {step_tokens}-token steps within a tile")
     bf16, f32 = jnp.bfloat16, jnp.float32
     if float(np.asarray(routed_scale, bf16)) != float(routed_scale):
         raise ValueError(f"routed_scale {routed_scale} is not exact in bf16")
@@ -143,6 +147,23 @@ def build(
     # One output column chunk of the previous tile per gather step.
     n_chunk = hidden // per_tile
     piece = math.gcd(n_chunk, _PIECE)
+    # Flat table index of route k of token r of a step: the step's base plus a
+    # static offset.
+    if tile_order:
+        q = _LANES // tb
+
+        def step_base(step):
+            return step // q * (topk * _LANES) + step % q * tb
+
+        def route_off(r, k):
+            return k * _LANES + r
+    else:
+
+        def step_base(step):
+            return step * tb * topk
+
+        def route_off(r, k):
+            return r * topk + k
 
     def kernel(
         pos_sm,
@@ -220,12 +241,12 @@ def build(
             same tokens' rows of the step `lead` ahead (flat table offset pn)."""
             for t in range(_CHUNK):
                 for k in range(topk):
-                    start_row(pn + (t * topk + k), next_parity, r0 + t, k)
+                    start_row(pn + route_off(t, k), next_parity, r0 + t, k)
                 acc = None
                 for k in range(topk):
                     term = (
                         rows_vm[parity, k * tb + r0 + t].astype(f32)
-                        * coef_sm[pb + (t * topk + k)]
+                        * coef_sm[pb + route_off(t, k)]
                     )
                     acc = term if acc is None else acc + term
                 assert acc is not None
@@ -234,8 +255,8 @@ def build(
         def one_step(step, carry):
             parity = step % PARITIES
             tile, u = step // per_tile, step % per_tile
-            pn = jnp.minimum(step + LEAD, steps - 1) * tb * topk
-            pb = step * tb * topk
+            pn = step_base(jnp.minimum(step + LEAD, steps - 1))
+            pb = step_base(step)
             rows_wait(parity)
 
             @pl.when(u == 0)
@@ -256,7 +277,7 @@ def build(
             # the previous tile's chunk are scheduled together. In tile 0 the
             # chunk reads unwritten buffers and is never copied out.
             for j in range(tb // _CHUNK):
-                step_off = j * _CHUNK * topk
+                step_off = route_off(j * _CHUNK, 0)
                 reduce_chunk(
                     parity,
                     (step + LEAD) % PARITIES,
@@ -285,7 +306,7 @@ def build(
         for p in range(LEAD):
             for i in range(tb):
                 for k in range(topk):
-                    start_row((p * tb + i) * topk + k, p, i, k)
+                    start_row(step_base(p) + route_off(i, k), p, i, k)
         pltpu.make_async_copy(w2_vm, w2_vm, w_sems.at[0]).wait()
         pltpu.make_async_copy(ws_vm, ws_vm, w_sems.at[1]).wait()
         lax.fori_loop(0, steps, one_step, jnp.int32(0))
@@ -332,7 +353,8 @@ def build(
     )
 
     def fn(slab, coef, pos, mid_q, mid_scale, w2, w2_scale):
-        assert pos.shape == (tokens, topk) and coef.shape == (tokens, topk)
+        table = (tokens * topk // _LANES, _LANES) if tile_order else (tokens, topk)
+        assert pos.shape == table and coef.shape == table, (pos.shape, coef.shape)
         assert mid_q.shape == (tokens, inter) and mid_scale.shape == (tokens, 1)
         assert w2.shape == (inter, hidden) and w2_scale.shape == (hidden,)
         return call(

@@ -58,27 +58,26 @@ def _bytes3(x):
     return hi, mid, x - 65536 * hi - 256 * mid
 
 
-def _kernel(
-    e_ref,
-    key_ref,
-    xs_ref,
-    slab_ref,
-    token_ref,
-    scale_ref,
-    visit_expert_ref,
-    visit_start_ref,
-    visit_rows_ref,
-    n_vis_ref,
-    inc_ref,
-    hist_ref,
-    vis_expert_buf,
-    vis_start_buf,
-    vis_rows_buf,
-    n_vis_buf,
-    sems,
-    *,
-    zero_rows,
-):
+def _kernel(*refs, zero_rows, tile_order):
+    if tile_order:
+        e_ref, w_ref, key_ref, xs_ref, slab_ref, coef_ref, *refs = refs
+    else:
+        e_ref, key_ref, xs_ref, slab_ref, *refs = refs
+    (
+        token_ref,
+        scale_ref,
+        visit_expert_ref,
+        visit_start_ref,
+        visit_rows_ref,
+        n_vis_ref,
+        inc_ref,
+        hist_ref,
+        vis_expert_buf,
+        vis_start_buf,
+        vis_rows_buf,
+        n_vis_buf,
+        sems,
+    ) = refs
     tokens, topk = e_ref.shape
     experts = inc_ref.shape[1]
     blocks = tokens // TOKEN_BLOCK
@@ -163,8 +162,11 @@ def _kernel(
         < lax.broadcasted_iota(jnp.int32, (TOKEN_BLOCK, TOKEN_BLOCK), 0)
     ).astype(bf16)
     halves = experts // _LANES
-    route_lane = lax.broadcasted_iota(jnp.int32, (_SUB, topk), 1)
-    route_tok = lax.broadcasted_iota(jnp.int32, (_SUB, topk), 0)
+    # The tile order computes on whole [_SUB, 128] rows (lanes past topk are
+    # dropped by the transpose), the route order on [_SUB, topk].
+    width = _LANES if tile_order else topk
+    route_lane = lax.broadcasted_iota(jnp.int32, (_SUB, width), 1)
+    route_tok = lax.broadcasted_iota(jnp.int32, (_SUB, width), 0)
     # Every gather step starts at a multiple of _SUB * topk routes; when the
     # zero rows divide that, each step's zero rows are the same.
     steady_zero = _SUB * topk % zero_rows == 0
@@ -173,6 +175,7 @@ def _kernel(
     def rows_of(b, base):
         start = pl.multiple_of(b * TOKEN_BLOCK, TOKEN_BLOCK)
         inc = inc_ref[pl.ds(start, TOKEN_BLOCK), :]
+        pending = []
         for s in range(TOKEN_BLOCK // _SUB):
             rows = pl.ds(start + s * _SUB, _SUB)
             prefix = jnp.dot(
@@ -198,7 +201,22 @@ def _kernel(
             else:
                 route = (start + s * _SUB + route_tok) * topk + route_lane
                 zero = routes + route % zero_rows
-            slab_ref[rows, :] = jnp.where(e == experts, zero, row[:, :topk])
+            if not tile_order:
+                slab_ref[rows, :] = jnp.where(e == experts, zero, row[:, :topk])
+                continue
+            pending.append(jnp.where(idx == experts, zero, row))
+            if len(pending) * _SUB < _LANES:
+                continue
+            # A 128-token tile's routes: its topk rows of 128 lanes.
+            t0 = start + (s + 1) * _SUB - _LANES
+            tile = pl.ds(pl.multiple_of(t0 // _LANES * topk, 8), topk)
+            slab_ref[tile, :] = jnp.concatenate(pending).T[:topk]
+            pending = []
+            toks = pl.ds(t0, _LANES)
+            pad = ((0, 0), (0, _LANES - topk))
+            invalid = jnp.pad(e_ref[toks, :], pad) == experts
+            w = jnp.pad(w_ref[toks, :].astype(f32), pad)
+            coef_ref[tile, :] = jnp.where(invalid, 0.0, w).T[:topk]
         return base + hist_ref[pl.ds(b, 1), :]
 
     # Unrolled by four where the block count allows, two for the rest: the
@@ -222,7 +240,24 @@ def _kernel(
             slab_ref[rows, :] = slab_ref[rows, :] + jnp.where(e == experts, 0, extra)
             return carry
 
-        lax.fori_loop(0, tokens // _SUB, block, 0)
+        def tile_block(c, carry):
+            rows = pl.ds(pl.multiple_of(c * _LANES, _LANES), _LANES)
+            e = e_ref[rows, :]
+            lane = lax.broadcasted_iota(jnp.int32, (_LANES, topk), 1)
+            extra = jnp.zeros((_LANES, topk), jnp.int32)
+            for k in range(topk - 1):
+                same = (e[:, k : k + 1] == e) & (lane > k)
+                extra = extra + same.astype(jnp.int32)
+            extra = jnp.where(e == experts, 0, extra)
+            tile = pl.ds(pl.multiple_of(c * topk, 8), topk)
+            extra = jnp.pad(extra, ((0, 0), (0, _LANES - topk))).T[:topk]
+            slab_ref[tile, :] = slab_ref[tile, :] + extra
+            return carry
+
+        if tile_order:
+            lax.fori_loop(0, tokens // _LANES, tile_block, 0)
+        else:
+            lax.fori_loop(0, tokens // _SUB, block, 0)
 
     # Token and activation scale of each slab row, from the sorted keys: the
     # scale by lane gathers from each 128-token row of x_scale in turn.
@@ -268,6 +303,7 @@ def routing_tables(
     token_rows: int,
     scale_rows: int,
     visit_slack: int,
+    weights=None,
 ):
     """The one-core expert kernel's routing tables, by counting.
 
@@ -283,6 +319,12 @@ def routing_tables(
     and the visit tables of ``_visit_tables`` (each active expert in order,
     its first slab row and its rows, ``E + visit_slack`` entries each, unused
     entries expert E, row 0, 0 rows; the visit count ``[1]``).
+
+    With ``weights [T, K]`` (each route's weight) the slab rows come in the
+    tile order of ``in_tile_order`` instead of ``[T, K]``, followed by each
+    route's coefficient in the same order: its weight as f32 where the route
+    is valid, else 0. Lane-dense, so a consumer that takes the routes flat
+    needs no relayout.
     """
     tokens, topk = route_expert.shape
     routes = tokens * topk
@@ -291,15 +333,25 @@ def routing_tables(
         raise ValueError(reason)
     assert token_rows % _LANES == 0 and token_rows >= routes, token_rows
     assert scale_rows * _LANES >= routes, scale_rows
+    tile_order = weights is not None
+    if tile_order and (topk % 8 or weights.shape != route_expert.shape):
+        raise ValueError(f"tile order needs [T, K] weights, K % 8 == 0 (K={topk})")
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     table = jax.ShapeDtypeStruct((experts + visit_slack,), jnp.int32)
-    slab, row_token, row_scale, *visits = pl.pallas_call(
-        functools.partial(_kernel, zero_rows=zero_rows),
-        in_specs=[vmem] * 3,
-        out_specs=[vmem] * 3 + [smem] * 4,
+    route_table = jax.ShapeDtypeStruct((routes // _LANES, _LANES), jnp.int32)
+    if tile_order:
+        slab_shapes = [route_table, route_table.update(dtype=jnp.float32)]
+        operands = (route_expert, weights)
+    else:
+        slab_shapes = [jax.ShapeDtypeStruct((tokens, topk), jnp.int32)]
+        operands = (route_expert,)
+    *slab, row_token, row_scale, ve, vs, vr, n_vis = pl.pallas_call(
+        functools.partial(_kernel, zero_rows=zero_rows, tile_order=tile_order),
+        in_specs=[vmem] * (len(operands) + 2),
+        out_specs=[vmem] * (len(slab_shapes) + 2) + [smem] * 4,
         out_shape=[
-            jax.ShapeDtypeStruct((tokens, topk), jnp.int32),
+            *slab_shapes,
             jax.ShapeDtypeStruct((token_rows // _LANES, _LANES), jnp.int32),
             jax.ShapeDtypeStruct((scale_rows, _LANES), jnp.float32),
             table,
@@ -315,8 +367,21 @@ def routing_tables(
             pltpu.SemaphoreType.DMA((4,)),
         ],
         name="moe_slab_rows",
-    )(route_expert, sorted_key.reshape(-1, _LANES), x_scale.reshape(-1, _LANES))
-    return (slab, row_token.reshape(-1), row_scale, *visits)
+    )(*operands, sorted_key.reshape(-1, _LANES), x_scale.reshape(-1, _LANES))
+    return (slab[0], row_token.reshape(-1), row_scale, ve, vs, vr, n_vis, *slab[1:])
+
+
+def in_tile_order(x):
+    """A ``[T, K]`` per-route table in the tile order: per 128 tokens, K rows
+    of 128 lanes (route ``(t, k)`` at ``(t // 128 * K + k, t % 128)``)."""
+    tokens, topk = x.shape
+    tiles = x.reshape(tokens // _LANES, _LANES, topk).transpose(0, 2, 1)
+    return tiles.reshape(-1, _LANES)
+
+
+def tile_index(token, k, topk):
+    """Flat index of route ``(token, k)`` in an ``in_tile_order`` table."""
+    return token // _LANES * (topk * _LANES) + k * _LANES + token % _LANES
 
 
 def sort_keys(route_expert):

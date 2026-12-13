@@ -199,6 +199,36 @@ def test_interpret_output_matches_the_reference(interpret):
     assert np.mean(got != want) < 1e-3
 
 
+def test_interpret_tile_order_reads_the_same_routes(interpret):
+    """coef and pos in the counting kernel's tile order give the route order's
+    output bit for bit: only where each route's entry sits changes."""
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill_nvfp4 import (
+        slab_rows,
+    )
+
+    slab, coef, pos, mid, w2, w2_scale = _operands(**SMALL)
+    want = _fused(slab, coef, pos, mid, w2, w2_scale)
+    tokens, topk = pos.shape
+    mid_q, mid_scale = quantize_tensor(mid, w2.dtype)
+    got = csd.build(
+        tokens=tokens,
+        topk=topk,
+        hidden=w2.shape[1],
+        inter=w2.shape[0],
+        routed_scale=SCALE,
+        tile_order=True,
+    )(
+        slab,
+        slab_rows.in_tile_order(coef),
+        slab_rows.in_tile_order(pos),
+        mid_q,
+        mid_scale,
+        w2,
+        w2_scale,
+    )
+    assert np.array_equal(_bits(got), _bits(want))
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("tokens", [2048, 2560, 3072, 3584, 4096])
 def test_tpu_bit_identical_to_combine_then_shared_down(tpu, tokens):

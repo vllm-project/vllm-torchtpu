@@ -322,6 +322,7 @@ def _shared_body(
             topk_weights,
             topk_ids,
             return_slab=True,
+            tile_order=True,
             **rows,
         )
         if gate_up is None:
@@ -338,6 +339,7 @@ def _shared_body(
             hidden=hidden,
             inter=inter,
             routed_scale=routed_scale,
+            tile_order=True,
         )(slab, coeff, slab_row, mid_q, mid_scale, w2s, w2s_scale)
     if mid is None:
         assert gate_up is not None
