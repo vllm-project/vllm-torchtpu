@@ -1250,6 +1250,15 @@ def reduce_body(armed: _Armed):
     return _op_body(*armed.op_args)
 
 
+def draft_reduce_body(armed: _Armed):
+    """`reduce_body` of the draft op (`_make_draft_op`): no int8 payload
+    modes, the RH kernel in `draft_rh_mode`, cost estimates as the draft op
+    states them. The target op's body when the target has no int8 mode."""
+    return _op_body(*draft_op_args(armed.op_args),
+                    rh_mode=draft_rh_mode(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE),
+                    estimate=envs.TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE)
+
+
 def rh_args(armed: _Armed, rows: int, hidden: int) -> dict | None:
     """The RH kernel's arguments (tab, mode, parts, q_group_min_rows) when the
     armed op's body reduces [rows, hidden] with it (`_body`'s routing: not

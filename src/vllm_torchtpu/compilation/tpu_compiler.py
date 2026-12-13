@@ -387,6 +387,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/minimax_m3/kernels",
     "vllm_torchtpu/models/minimax_m3/ops",
     "vllm_torchtpu/models/minimax_m3/sp_o_proj.py",
+    # The DSpark draft all-reduce + norm + MLP op's routing and XLA body.
+    "vllm_torchtpu/models/minimax_m3/dspark_ar_mlp.py",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion

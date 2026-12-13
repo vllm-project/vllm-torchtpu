@@ -151,12 +151,132 @@ def vmem_bytes(m: int, h: int, mode: str, fused: bool) -> int:
     return total
 
 
+# Send points of `_rh_stages` (its ``after_sends`` hook runs after each).
+RH_SEND_POINTS = 6
+
+
+def _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep, s2_in,
+               s3_src, s3_keep, s3_in, red, sems, *, w: int, parts: int, acc_t,
+               after_sends=None):
+    """Stages 1-6 of the all-reduce of x_ref into y_ref (both [m, 8 w]), inside a
+    kernel; returns the started sends, which the kernel waits on before it ends.
+    ``after_sends(i)``, when given, runs after the sends of each of its
+    RH_SEND_POINTS send points (i = 0, 1, ...), before the waits that follow."""
+    def sent(i):
+        assert i < RH_SEND_POINTS
+        if after_sends is not None:
+            after_sends(i)
+
+    wp = w // parts
+    (s1_send, s1_recv, s2_send, s2_recv, s3_send, s3_recv, ag_send,
+     ag_recv) = sems
+    me = rank_ref[0]
+    sib = tab_ref[SIB, me]
+    p2 = tab_ref[P2, me]
+    p3 = tab_ref[P3, me]
+    own = tab_ref[OWN, me]
+    p3own = tab_ref[P3OWN, me]
+
+    # Every core writes only to its 3 partners (a symmetric relation).
+    barrier = pltpu.get_barrier_semaphore()
+    for d in (sib, p2, p3):
+        pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
+    pl.semaphore_wait(barrier, 3)
+
+    def col(ref, k, p):  # chunk k, column part p of an [m, h] ref
+        return ref.at[:, pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)]
+
+    def part(ref, p):  # column part p of an [m, w] ref
+        return ref.at[:, pl.ds(p * wp, wp)]
+
+    def remote(src, dst, ssem, rsem, dev):
+        c = pltpu.make_async_remote_copy(src, dst, ssem, rsem, device_id=(dev,),
+                                         device_id_type=_MESH)
+        c.start()
+        return c
+
+    def wait(ref, sem):
+        pltpu.make_async_copy(ref, ref, sem).wait_recv()
+
+    sends = []
+    # 1. d2d reduce-scatter: the sibling's 4 chunks in its order.
+    for i in range(4):
+        k = tab_ref[SIBORDER + i, me]
+        for p in range(parts):
+            sends.append(remote(col(x_ref, k, p), part(s1_in.at[lax.rem(k, 4)], p),
+                                s1_send.at[i, p], s1_recv.at[lax.rem(k, 4), p], sib))
+    sent(0)
+    # Stage-1 sums in this core's order: the first 2 go to p2, the other 2
+    # stay (the one p3 owns, then the owned one).
+    for i in range(4):
+        k = tab_ref[ORDER + i, me]
+        j = lax.rem(k, 4)
+        for p in range(parts):
+            wait(part(s1_in.at[j], p), s1_recv.at[j, p])
+            v = (x_ref[:, pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)].astype(F32)
+                 + s1_in[j, :, pl.ds(p * wp, wp)].astype(F32)).astype(acc_t)
+            if i < 2:
+                part(s2_src.at[i], p)[...] = v
+                sends.append(remote(part(s2_src.at[i], p),
+                                    part(s2_in.at[lax.rem(k, 2)], p),
+                                    s2_send.at[i, p], s2_recv.at[lax.rem(k, 2), p], p2))
+            else:
+                part(s2_keep.at[lax.rem(k, 2)], p)[...] = v
+    sent(1)
+    # 2. Second level: add p2's partials of the 2 kept chunks; p3's goes on.
+    for idx, k in enumerate((p3own, own)):
+        s = lax.rem(k, 2)
+        for p in range(parts):
+            wait(part(s2_in.at[s], p), s2_recv.at[s, p])
+            v = (s2_keep[s, :, pl.ds(p * wp, wp)].astype(F32)
+                 + s2_in[s, :, pl.ds(p * wp, wp)].astype(F32)).astype(acc_t)
+            if idx == 0:
+                part(s3_src, p)[...] = v
+                sends.append(remote(part(s3_src, p), part(s3_in, p), s3_send.at[p],
+                                    s3_recv.at[p], p3))
+            else:
+                part(s3_keep, p)[...] = v
+    sent(2)
+    # 3. Third level: the owned chunk's total, rounded once; the
+    # all-gather starts per part.
+    for p in range(parts):
+        wait(part(s3_in, p), s3_recv.at[p])
+        v = (s3_keep[:, pl.ds(p * wp, wp)].astype(F32)
+             + s3_in[:, pl.ds(p * wp, wp)].astype(F32)).astype(BF16)
+        part(red, p)[...] = v
+        col(y_ref, own, p)[...] = v
+        for a, dev in enumerate((p3, p2, sib)):
+            sends.append(remote(part(red, p), col(y_ref, own, p), ag_send.at[a, p],
+                                ag_recv.at[own, p], dev))
+    sent(3)
+    # 4-6. Forward what arrives: p3's chunk to p2 and the sibling, p2's two
+    # to the sibling.
+    for p in range(parts):
+        got = col(y_ref, p3own, p)
+        wait(got, ag_recv.at[p3own, p])
+        sends.append(remote(got, got, ag_send.at[3, p], ag_recv.at[p3own, p], p2))
+        sends.append(remote(got, got, ag_send.at[4, p], ag_recv.at[p3own, p], sib))
+    sent(4)
+    for i in range(2):  # p2's half-mates: its owned chunk and its p3's
+        k = tab_ref[ORDER + i, me]
+        for p in range(parts):
+            got = col(y_ref, k, p)
+            wait(got, ag_recv.at[k, p])
+            sends.append(remote(got, got, ag_send.at[5 + i, p], ag_recv.at[k, p], sib))
+    sent(5)
+    for i in range(4):  # the sibling's half
+        k = tab_ref[SIBORDER + i, me]
+        for p in range(parts):
+            got = col(y_ref, k, p)
+            wait(got, ag_recv.at[k, p])
+    return sends
+
+
 @functools.cache
 def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
           estimate: bool = False):
     w = h // _N
     parts = parts_for(w, parts)
-    wp = w // parts
     acc_t = F32 if mode == "f32" else BF16
     rb = 16 if m % 16 == 0 else 8  # epilogue row block
 
@@ -167,101 +287,9 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
         else:
             (y_ref, s1_in, s2_src, s2_keep, s2_in, s3_src, s3_keep, s3_in, red,
              *sems) = refs
-        (s1_send, s1_recv, s2_send, s2_recv, s3_send, s3_recv, ag_send,
-         ag_recv) = sems
-        me = rank_ref[0]
-        sib = tab_ref[SIB, me]
-        p2 = tab_ref[P2, me]
-        p3 = tab_ref[P3, me]
-        own = tab_ref[OWN, me]
-        p3own = tab_ref[P3OWN, me]
-
-        # Every core writes only to its 3 partners (a symmetric relation).
-        barrier = pltpu.get_barrier_semaphore()
-        for d in (sib, p2, p3):
-            pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
-        pl.semaphore_wait(barrier, 3)
-
-        def col(ref, k, p):  # chunk k, column part p of an [m, h] ref
-            return ref.at[:, pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)]
-
-        def part(ref, p):  # column part p of an [m, w] ref
-            return ref.at[:, pl.ds(p * wp, wp)]
-
-        def remote(src, dst, ssem, rsem, dev):
-            c = pltpu.make_async_remote_copy(src, dst, ssem, rsem, device_id=(dev,),
-                                             device_id_type=_MESH)
-            c.start()
-            return c
-
-        def wait(ref, sem):
-            pltpu.make_async_copy(ref, ref, sem).wait_recv()
-
-        sends = []
-        # 1. d2d reduce-scatter: the sibling's 4 chunks in its order.
-        for i in range(4):
-            k = tab_ref[SIBORDER + i, me]
-            for p in range(parts):
-                sends.append(remote(col(x_ref, k, p), part(s1_in.at[lax.rem(k, 4)], p),
-                                    s1_send.at[i, p], s1_recv.at[lax.rem(k, 4), p], sib))
-        # Stage-1 sums in this core's order: the first 2 go to p2, the other 2
-        # stay (the one p3 owns, then the owned one).
-        for i in range(4):
-            k = tab_ref[ORDER + i, me]
-            j = lax.rem(k, 4)
-            for p in range(parts):
-                wait(part(s1_in.at[j], p), s1_recv.at[j, p])
-                v = (x_ref[:, pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)].astype(F32)
-                     + s1_in[j, :, pl.ds(p * wp, wp)].astype(F32)).astype(acc_t)
-                if i < 2:
-                    part(s2_src.at[i], p)[...] = v
-                    sends.append(remote(part(s2_src.at[i], p),
-                                        part(s2_in.at[lax.rem(k, 2)], p),
-                                        s2_send.at[i, p], s2_recv.at[lax.rem(k, 2), p], p2))
-                else:
-                    part(s2_keep.at[lax.rem(k, 2)], p)[...] = v
-        # 2. Second level: add p2's partials of the 2 kept chunks; p3's goes on.
-        for idx, k in enumerate((p3own, own)):
-            s = lax.rem(k, 2)
-            for p in range(parts):
-                wait(part(s2_in.at[s], p), s2_recv.at[s, p])
-                v = (s2_keep[s, :, pl.ds(p * wp, wp)].astype(F32)
-                     + s2_in[s, :, pl.ds(p * wp, wp)].astype(F32)).astype(acc_t)
-                if idx == 0:
-                    part(s3_src, p)[...] = v
-                    sends.append(remote(part(s3_src, p), part(s3_in, p), s3_send.at[p],
-                                        s3_recv.at[p], p3))
-                else:
-                    part(s3_keep, p)[...] = v
-        # 3. Third level: the owned chunk's total, rounded once; the
-        # all-gather starts per part.
-        for p in range(parts):
-            wait(part(s3_in, p), s3_recv.at[p])
-            v = (s3_keep[:, pl.ds(p * wp, wp)].astype(F32)
-                 + s3_in[:, pl.ds(p * wp, wp)].astype(F32)).astype(BF16)
-            part(red, p)[...] = v
-            col(y_ref, own, p)[...] = v
-            for a, dev in enumerate((p3, p2, sib)):
-                sends.append(remote(part(red, p), col(y_ref, own, p), ag_send.at[a, p],
-                                    ag_recv.at[own, p], dev))
-        # 4-6. Forward what arrives: p3's chunk to p2 and the sibling, p2's two
-        # to the sibling.
-        for p in range(parts):
-            got = col(y_ref, p3own, p)
-            wait(got, ag_recv.at[p3own, p])
-            sends.append(remote(got, got, ag_send.at[3, p], ag_recv.at[p3own, p], p2))
-            sends.append(remote(got, got, ag_send.at[4, p], ag_recv.at[p3own, p], sib))
-        for i in range(2):  # p2's half-mates: its owned chunk and its p3's
-            k = tab_ref[ORDER + i, me]
-            for p in range(parts):
-                got = col(y_ref, k, p)
-                wait(got, ag_recv.at[k, p])
-                sends.append(remote(got, got, ag_send.at[5 + i, p], ag_recv.at[k, p], sib))
-        for i in range(4):  # the sibling's half
-            k = tab_ref[SIBORDER + i, me]
-            for p in range(parts):
-                got = col(y_ref, k, p)
-                wait(got, ag_recv.at[k, p])
+        sends = _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep,
+                           s2_in, s3_src, s3_keep, s3_in, red, sems, w=w, parts=parts,
+                           acc_t=acc_t)
         if fused:
             wv = w_ref[...]
 
@@ -324,6 +352,204 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
             flat.cost_estimate(m * h * jnp.dtype(BF16).itemsize) if estimate else None
         ),
         name=f"tp_all_reduce_rh_{mode}{'_norm' if fused else ''}-m_{m}-h_{h}-p_{parts}",
+    )
+
+
+# `all_reduce_add_norm_mlp`: the dense MLP's weights stream in tiles, its
+# gate_up in K tiles of MLP_KT rows ([MLP_KT, 2 I], contiguous) and its down
+# projection in N tiles of MLP_NT columns ([I, MLP_NT]); the first ones are in
+# flight while the all-reduce runs.
+MLP_KT = 512
+MLP_NT = 512
+# Its VMEM limit (a tpu7x TensorCore has 64 MiB).
+MLP_VMEM_BYTES = 48 << 20
+# Down tiles in flight it keeps room for (one-TensorCore probe kw/armlp, 128
+# rows, after a 22.7 us spin: 2 tiles 33.0 us, 4 tiles 28.5, 6 tiles 28.7).
+MLP_DN_SLOTS = 5
+
+
+def mlp_vmem_bytes(m: int, h: int, i2: int, slots_gu: int, slots_dn: int,
+                   mode: str = "bf16") -> int:
+    """`all_reduce_add_norm_mlp`'s VMEM: operands, stage buffers, the gate_up
+    accumulator, the activation and the weight tiles in flight (deviceless
+    tpu7x compiles at 16..320 rows fit 4 MiB above it)."""
+    w, i = h // _N, i2 // 2
+    total = 6 * m * h * 2  # x, res, all-reduce, r, y, normed
+    total += 8 * h * 4  # norm weight (8 sublanes)
+    total += 5 * m * w * 2 + 9 * m * w * (4 if mode == "f32" else 2)  # stage buffers
+    total += m * i2 * 4 + m * i * 2  # f32 accumulator, activation
+    total += slots_gu * MLP_KT * i2 * 2 + slots_dn * i * MLP_NT * 2
+    return total
+
+
+def mlp_slots(m: int, h: int, i2: int, mode: str = "bf16") -> tuple[int, int] | None:
+    """(gate_up tiles, down tiles) in flight for [m, h] rows within
+    MLP_VMEM_BYTES (4 MiB headroom); None when two down tiles and one gate_up
+    tile do not fit or the shape does not tile."""
+    if not supported(m, h) or m % 8 or h % MLP_KT or h % MLP_NT or i2 % 256:
+        return None
+    room = MLP_VMEM_BYTES - (4 << 20) - mlp_vmem_bytes(m, h, i2, 0, 0, mode)
+    gu_tile, dn_tile = MLP_KT * i2 * 2, (i2 // 2) * MLP_NT * 2
+    # gate_up first (consumption order), keeping MLP_DN_SLOTS down tiles in
+    # flight where they fit: with two, the down phase waits on each tile.
+    dn = min(MLP_DN_SLOTS, max(room - 2 * gu_tile, 0) // dn_tile)
+    g = min(h // MLP_KT, (room - dn * dn_tile) // gu_tile)
+    d = min(h // MLP_NT, (room - g * gu_tile) // dn_tile) if g > 0 else 0
+    return (g, d) if g > 0 and d > 1 else None
+
+
+# Weight tiles started at kernel entry (before the all-reduce's barrier), then
+# after each of its RH_SEND_POINTS send points.
+MLP_ENTRY_TILES = 2
+
+
+def _start_plan(tiles: int) -> list[int]:
+    """How many of the first ``tiles`` weight tiles start at entry, then after
+    each of the all-reduce's send points (`_rh_stages` ``after_sends``)."""
+    entry = min(MLP_ENTRY_TILES, tiles)
+    rest, n = tiles - entry, RH_SEND_POINTS
+    return [entry] + [rest // n + (1 if i < rest % n else 0) for i in range(n)]
+
+
+@functools.cache
+def _call_mlp(m: int, h: int, i2: int, mode: str, parts: int, eps: float, slots_gu: int,
+              slots_dn: int, act: tuple[float, float, float], estimate: bool = False):
+    w, i = h // _N, i2 // 2
+    acc_t = F32 if mode == "f32" else BF16
+    parts = parts_for(w, parts)
+    rb = 16 if m % 16 == 0 else 8
+    n_gu, n_dn = h // MLP_KT, h // MLP_NT
+    limit, alpha, beta = act
+
+    def kernel(rank_ref, tab_ref, x_ref, res_ref, w_ref, wgu_hbm, wdn_hbm, y_out,
+               r_out, ar_ref, normed, acc, act_ref, gu_ring, dn_ring, gu_sem, dn_sem,
+               s1_in, s2_src, s2_keep, s2_in, s3_src, s3_keep, s3_in, red, *sems):
+        def gu_copy(k):
+            s = k % slots_gu
+            return pltpu.make_async_copy(wgu_hbm.at[pl.ds(k * MLP_KT, MLP_KT), :],
+                                         gu_ring.at[s], gu_sem.at[s])
+
+        def dn_copy(n):
+            s = n % slots_dn
+            return pltpu.make_async_copy(wdn_hbm.at[:, pl.ds(n * MLP_NT, MLP_NT)],
+                                         dn_ring.at[s], dn_sem.at[s])
+
+        # The first weight tiles stream in while the all-reduce runs on ICI,
+        # started a few at a time behind its sends (`_start_plan`), so no
+        # send waits behind a burst of weight copies.
+        first = [gu_copy(k) for k in range(slots_gu)] + [
+            dn_copy(n) for n in range(slots_dn)]
+        plan = _start_plan(len(first))
+        for c in first[:plan[0]]:
+            c.start()
+
+        def after_sends(i):
+            for c in first[sum(plan[:i + 1]):sum(plan[:i + 2])]:
+                c.start()
+
+        # ar_ref is read by sends still in flight during the epilogue.
+        sends = _rh_stages(rank_ref, tab_ref, x_ref, ar_ref, s1_in, s2_src, s2_keep,
+                           s2_in, s3_src, s3_keep, s3_in, red, sems, w=w, parts=parts,
+                           acc_t=acc_t, after_sends=after_sends)
+        wv = w_ref[...]
+
+        def norm_block(b, carry):
+            rows = pl.ds(pl.multiple_of(b * rb, rb), rb)
+            r = res_ref[rows, :].astype(F32) + ar_ref[rows, :].astype(F32)
+            r = r.astype(BF16)
+            r_out[rows, :] = r
+            rf = r.astype(F32)
+            inv = lax.rsqrt(jnp.mean(rf * rf, axis=-1, keepdims=True) + eps)
+            normed[rows, :] = (rf * inv * wv).astype(BF16)
+            return carry
+
+        lax.fori_loop(0, m // rb, norm_block, 0)
+        # gate_up, K tile by K tile; a slot refills after its last read.
+        for k in range(n_gu):
+            gu_copy(k).wait()
+            prod = jnp.dot(normed[:, pl.ds(k * MLP_KT, MLP_KT)], gu_ring[k % slots_gu],
+                           preferred_element_type=F32)
+            if k == 0:
+                acc[...] = prod
+            else:
+                acc[...] += prod
+            if k + slots_gu < n_gu:
+                gu_copy(k + slots_gu).start()
+
+        # SwiGLU-OAI on the gate_up rounded to bf16 (as unfused), in f32 math
+        # rounded once (unfused rounds op by op: within the self-test's tolerance).
+        def act_block(b, carry):
+            rows = pl.ds(pl.multiple_of(b * rb, rb), rb)
+            gu = acc[rows, :].astype(BF16).astype(F32)
+            g = jnp.minimum(gu[:, :i], limit)
+            u = jnp.clip(gu[:, i:], -limit, limit)
+            act_ref[rows, :] = (g * jax.nn.sigmoid(alpha * g) * (u + beta)).astype(BF16)
+            return carry
+
+        lax.fori_loop(0, m // rb, act_block, 0)
+        # down, N tile by N tile: each writes its columns of y.
+        for n in range(n_dn):
+            dn_copy(n).wait()
+            y_out[:, pl.ds(n * MLP_NT, MLP_NT)] = jnp.dot(
+                act_ref[...], dn_ring[n % slots_dn], preferred_element_type=F32
+            ).astype(BF16)
+            if n + slots_dn < n_dn:
+                dn_copy(n + slots_dn).start()
+        for c in sends:
+            c.wait_send()
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    hbm = pl.BlockSpec(memory_space=pl.ANY)
+    out_shape = jax.ShapeDtypeStruct((m, h), BF16)
+    scratch = [
+        pltpu.VMEM((m, h), BF16),  # all-reduce
+        pltpu.VMEM((m, h), BF16),  # normed
+        pltpu.VMEM((m, i2), F32),  # gate_up accumulator
+        pltpu.VMEM((m, i), BF16),  # activation
+        pltpu.VMEM((slots_gu, MLP_KT, i2), BF16),
+        pltpu.VMEM((slots_dn, i, MLP_NT), BF16),
+        pltpu.SemaphoreType.DMA((slots_gu,)),
+        pltpu.SemaphoreType.DMA((slots_dn,)),
+        pltpu.VMEM((4, m, w), BF16),  # s1_in
+        pltpu.VMEM((2, m, w), acc_t),  # s2_src
+        pltpu.VMEM((2, m, w), acc_t),  # s2_keep
+        pltpu.VMEM((2, m, w), acc_t),  # s2_in
+        pltpu.VMEM((m, w), acc_t),  # s3_src
+        pltpu.VMEM((m, w), acc_t),  # s3_keep
+        pltpu.VMEM((m, w), acc_t),  # s3_in
+        pltpu.VMEM((m, w), BF16),  # red
+        pltpu.SemaphoreType.DMA((4, parts)),
+        pltpu.SemaphoreType.DMA((4, parts)),
+        pltpu.SemaphoreType.DMA((2, parts)),
+        pltpu.SemaphoreType.DMA((2, parts)),
+        pltpu.SemaphoreType.DMA((parts,)),
+        pltpu.SemaphoreType.DMA((parts,)),
+        pltpu.SemaphoreType.DMA((7, parts)),
+        pltpu.SemaphoreType.DMA((_N, parts)),
+    ]
+    # Stated duration: the all-reduce's, plus the weight bytes left to stream
+    # after it at ~2.5 TB/s (XLA times a custom call by its flops).
+    left = (n_gu - slots_gu) * MLP_KT * i2 * 2 + (n_dn - slots_dn) * i * MLP_NT * 2
+    us = flat.EST_FIXED_US + flat.EST_US_PER_MIB * m * h * 2 / (1 << 20) + left / 2.5e6
+    cost = pl.CostEstimate(flops=int(us * flat.PEAK_FLOPS_PER_US), transcendentals=0,
+                           bytes_accessed=4 * m * h * 2 + h * i2 * 2 + i * h * 2)
+    return pl.pallas_call(
+        kernel,
+        out_shape=(out_shape, out_shape),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            in_specs=[vmem, vmem, vmem, hbm, hbm],
+            out_specs=(vmem, vmem),
+            scratch_shapes=scratch,
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=(
+                mlp_vmem_bytes(m, h, i2, slots_gu, slots_dn, mode) + (4 << 20)),
+        ),
+        cost_estimate=cost if estimate else None,
+        name=f"tp_all_reduce_rh_{mode}_mlp-m_{m}-h_{h}-i_{i2}-p_{parts}-g_{slots_gu}"
+             f"-d_{slots_dn}",
     )
 
 
@@ -722,3 +948,29 @@ def all_reduce_add_stats(x: jax.Array, res: jax.Array, rank: jax.Array, tab: np.
     r, inv = _call_q(rows, hidden, parts, mode == "i8", "stats", float(eps), estimate)(
         rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16))
     return r, inv.reshape(rows)
+
+
+def all_reduce_add_norm_mlp(x: jax.Array, res: jax.Array, w: jax.Array,
+                            w_gu: jax.Array, w_dn: jax.Array, rank: jax.Array,
+                            tab: np.ndarray, eps: float, act: tuple[float, float, float],
+                            mode: str = "bf16", parts: int = 1, estimate: bool = False
+                            ) -> tuple[jax.Array, jax.Array]:
+    """(y, r) in one Pallas call: r = bf16(res + all_reduce(x)) (mode f32 or bf16),
+    normed = RMSNorm(r) * w as in `all_reduce_add_norm`, and y = the dense
+    SwiGLU-OAI MLP of normed with this rank's weights, a TP partial: w_gu
+    [h, 2 I] (gate columns, then up), w_dn [I, h], act = (limit, alpha,
+    beta): g = min(gu[:, :I], limit), u = clip(gu[:, I:], -limit, limit), y =
+    (g * sigmoid(alpha g) * (u + beta)) @ w_dn, gu and the activation rounded
+    to bf16. The weights stay in HBM and stream in tiles, the first while the
+    all-reduce runs. Needs mlp_slots(rows, hidden, 2 I)."""
+    rows, hidden = x.shape
+    i2 = w_gu.shape[1]
+    slots = mlp_slots(rows, hidden, i2, mode)
+    if (mode not in ("f32", "bf16") or slots is None or w_gu.shape[0] != hidden
+            or w_dn.shape != (i2 // 2, hidden)):
+        raise ValueError(f"tp_all_reduce_rh add_norm_mlp: unsupported shapes {x.shape}, "
+                         f"{w_gu.shape}, {w_dn.shape}")
+    return _call_mlp(rows, hidden, i2, mode, parts, float(eps), *slots,
+                     tuple(float(a) for a in act), estimate)(
+        rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16),
+        w.reshape(1, hidden).astype(F32), w_gu, w_dn)

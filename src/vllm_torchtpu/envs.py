@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DSPARK_CONTEXT_KV_CAT: bool = False
     TPU_DRAFT_DCP_PAIR_MERGE: bool = False
     TPU_DRAFT_DCP_PAIR_MERGE_BLOCK: bool = False
+    TPU_DSPARK_DRAFT_AR_MLP: bool = True
     TPU_DRAFT_ATTEND_OPT: str = ""
     TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS: int = 0
@@ -1011,6 +1012,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DRAFT_DCP_PAIR_MERGE_BLOCK": env_bool(
         "TPU_DRAFT_DCP_PAIR_MERGE_BLOCK", default=False
     ),
+    # MiniMax DSpark draft layers: the attention all-reduce, residual add,
+    # post-attention RMSNorm and dense MLP in one Pallas call whose MLP
+    # weights stream in during the all-reduce (models/minimax_m3/
+    # dspark_ar_mlp.py). Armed after a self-test, all layers or none.
+    "TPU_DSPARK_DRAFT_AR_MLP": env_bool("TPU_DSPARK_DRAFT_AR_MLP", default=True),
     # Sharded DCP draft attention kernel options (`cp_draft_attention.
     # attend_pages`), "+"-separated, bit-identical outputs; "" = today's
     # kernel. "pagemask": key positions and the value mask built per page

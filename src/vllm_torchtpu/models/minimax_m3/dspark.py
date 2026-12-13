@@ -37,6 +37,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -205,6 +206,35 @@ class MiniMaxM3DSparkDecoderLayer(DFlashQwen3DecoderLayer):
         hidden_size, eps = config.hidden_size, config.rms_norm_eps
         self.input_layernorm = GemmaRMSNorm(hidden_size, eps=eps)
         self.post_attention_layernorm = GemmaRMSNorm(hidden_size, eps=eps)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        op = getattr(self, "_ar_mlp_op", None)
+        if op is None:
+            return super().forward(positions, hidden_states, residual)
+        # TPU_DSPARK_DRAFT_AR_MLP (`dspark_ar_mlp.arm`): o_proj leaves its TP
+        # partial; one op reduces it and runs the residual add, the
+        # post-attention norm and the MLP, whose partial is reduced here.
+        if residual is not None:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        else:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        partial = self.self_attn(positions=positions, hidden_states=hidden_states)
+        # The MLP's flipped bf16 [in, out] weights (checked at arm).
+        y, residual = op(
+            partial,
+            residual,
+            self._ar_mlp_norm_w,
+            self.mlp.gate_up_proj.weight,
+            self.mlp.down_proj.weight,
+            self._mesh_rank,
+        )
+        return tensor_model_parallel_all_reduce(y), residual
 
 
 def _flipped_weight(linear: nn.Module, dtype: torch.dtype) -> torch.Tensor | None:

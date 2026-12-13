@@ -6741,6 +6741,16 @@ class TPUModelRunner(GPUModelRunner):
             )
 
             arm_pair_merge(self._async_drafter.draft_model)
+        if (
+            envs.TPU_DSPARK_DRAFT_AR_MLP
+            and envs.TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES > 0
+            and self._is_async_drafter
+        ):
+            # After the Pallas all-reduce: the kernel runs its RH stages over
+            # its mesh.
+            from vllm_torchtpu.models.minimax_m3 import dspark_ar_mlp
+
+            dspark_ar_mlp.arm(self._async_drafter.draft_model)
 
     def load_lora_model(
         self,
