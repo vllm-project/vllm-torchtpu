@@ -372,6 +372,7 @@ if TYPE_CHECKING:
     TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS: int = 0
     TPU_LM_HEAD_E4M3_DUMP: int = 0
     TPU_LM_HEAD_STREAM: bool = True
+    TPU_LM_HEAD_STREAM_A2A: bool = True
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
@@ -2701,6 +2702,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (decode verify and DSpark draft logits): logits rounded once from an f32
     # sum instead of XLA's matmul. 0 = the XLA matmul everywhere.
     "TPU_LM_HEAD_STREAM": env_bool("TPU_LM_HEAD_STREAM", default=True),
+    # With TPU_LM_HEAD_STREAM and the Pallas TP all-to-all armed
+    # (TPU_TP_PALLAS_SMALL_ALL_GATHER): the split verify head's streamed LM
+    # head sends each vocab tile's row blocks to their ranks while the next
+    # tiles' weight streams in (`kernels.lm_head_stream.
+    # lm_head_logits_all_to_all`), instead of an all-to-all of the whole
+    # output after it. Same logits; self-tested bitwise at arm time, and a
+    # failed self-test stops the server.
+    "TPU_LM_HEAD_STREAM_A2A": env_bool("TPU_LM_HEAD_STREAM_A2A", default=True),
     # Chunk the vision encoder over video frames to bound peak VMEM: encode at
     # most this many patches (t*h*w) per vision forward, then concatenate the
     # per-chunk outputs. 0 disables (encode the whole video in one batch).

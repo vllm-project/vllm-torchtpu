@@ -6712,6 +6712,11 @@ class TPUModelRunner(GPUModelRunner):
             from vllm_torchtpu.distributed import pallas_all_reduce
 
             pallas_all_reduce.arm(self.model_config.get_hidden_size(), self.device)
+        if envs.TPU_LM_HEAD_STREAM_A2A and envs.TPU_LM_HEAD_STREAM and self._pp_is_last:
+            # After the Pallas all-reduce: the fused head runs over its mesh.
+            from vllm_torchtpu.layers.adapter import lm_head_stream
+
+            lm_head_stream.arm_all_to_all(self.model, self.device)
         if envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS > 0:
             # After the Pallas all-reduce: Kernel A runs over its mesh and rank.
             from vllm_torchtpu.models.minimax_m3 import mega_moe
@@ -10411,13 +10416,32 @@ class TPUModelRunner(GPUModelRunner):
         from vllm.distributed import get_tp_group
 
         selected = torch.index_select(hidden_states, 0, indices_do_sample)
-        shard = self.model.compute_logits_shard(selected)  # [rows, vocab / tp]
         tp = get_tp_group().world_size
-        num_rows, shard_vocab = shard.shape
+        num_rows = selected.shape[0]
         # Row block d goes to rank d; block r of the result is rank r's shard.
-        recv = _tp_all_to_all(shard.reshape(tp, num_rows // tp, shard_vocab))
+        recv = self._fused_logit_rows_all_to_all(selected, pad_lanes=False)
+        if recv is None:
+            shard = self.model.compute_logits_shard(selected)  # [rows, vocab / tp]
+            recv = _tp_all_to_all(shard.reshape(tp, num_rows // tp, shard.shape[1]))
+        shard_vocab = recv.shape[2]
         logits = recv.permute(1, 0, 2).reshape(num_rows // tp, tp * shard_vocab)
         return logits[:, : self.model.logits_processor.org_vocab_size]
+
+    def _fused_logit_rows_all_to_all(
+        self, selected: torch.Tensor, pad_lanes: bool
+    ) -> torch.Tensor | None:
+        """The LM head shard of ``selected`` and the all-to-all of its row
+        blocks as one kernel (TPU_LM_HEAD_STREAM_A2A,
+        `lm_head_stream.logit_rows_all_to_all`), or None when it does not
+        apply."""
+        head = getattr(self.model, "lm_head", None)
+        # Checked first: an armed head means the module is already imported
+        # (its import registers ops, which a traced program must not do).
+        if getattr(getattr(head, "quant_method", None), "a2a", None) is None:
+            return None
+        from vllm_torchtpu.layers.adapter import lm_head_stream
+
+        return lm_head_stream.logit_rows_all_to_all(head, selected, pad_lanes)
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def compute_selected_logits_shards(
@@ -10444,6 +10468,9 @@ class TPUModelRunner(GPUModelRunner):
         from vllm.distributed import get_tp_group
 
         selected = torch.index_select(hidden_states, 0, indices_do_sample)
+        recv = self._fused_logit_rows_all_to_all(selected, pad_lanes=True)
+        if recv is not None:
+            return recv
         shard = _pad_lanes_128(self.model.compute_logits_shard(selected))
         tp = get_tp_group().world_size
         num_rows, lanes = shard.shape

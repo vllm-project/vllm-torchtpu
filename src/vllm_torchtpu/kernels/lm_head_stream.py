@@ -30,6 +30,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
@@ -162,3 +163,153 @@ def lm_head_logits_slots(
         name="lm_head_stream_slots",
         interpret=interpret,
     )(x, w)
+
+
+# Staging slots: a slot's sends get two tiles' weight streams to finish.
+_A2A_SLOTS = 2
+
+
+def a2a_out_rows(rows: int) -> int:
+    """The output rows `block_v` should size a fused call's tiles for: its
+    staging holds `_A2A_SLOTS` tiles of every row, where `_vmem_bytes`
+    counts two output tiles of ``out_rows``."""
+    return _A2A_SLOTS * rows // 2
+
+
+def a2a_padded_vocab(vocab: int, bv: int) -> int:
+    """Output columns of `lm_head_logits_all_to_all`: whole weight tiles."""
+    bv = min(bv, pl.cdiv(vocab, 128) * 128)
+    return pl.cdiv(vocab, bv) * bv
+
+
+def lm_head_logits_all_to_all(
+    x: jax.Array,
+    w: jax.Array,
+    rank: jax.Array,
+    bv: int,
+    *,
+    n: int,
+    collective_id: int,
+    interpret=False,
+) -> jax.Array:
+    """`lm_head_logits` of ``x [rows, hidden]`` on this rank's vocab shard
+    ``w [vocab, hidden]`` with the all-to-all of its row blocks fused in: row
+    block ``d`` (rows ``[d * rows / n, (d + 1) * rows / n)``) goes to mesh
+    index ``d`` as each vocab tile comes off the MXU, while the next tiles'
+    weight streams in. Call inside a ``shard_map`` over a 1-D mesh of ``n``
+    ranks; ``rank`` (``int32[1]``) is this device's mesh index.
+
+    Returns ``[n, rows / n, vp]``: ``[s, :, :vocab]`` is rank ``s``'s logits
+    of this rank's row block, bit for bit what `lm_head_logits` then an
+    all-to-all of ``[n, rows / n, vocab]`` deliver (the same dot, moved);
+    ``vp`` (`a2a_padded_vocab`) pads the columns to whole weight tiles with 0.
+    Each copy moves one block's rows of one tile, in the sublane tiling
+    Mosaic gives a ``rows / n``-row buffer, so no padded rows cross the ICI."""
+    rows, hidden = x.shape
+    vocab = w.shape[0]
+    rpr = rows // n
+    if rpr * n != rows:
+        raise ValueError(f"{rows} rows do not split over {n} ranks")
+    bv = min(bv, pl.cdiv(vocab, 128) * 128)
+    tiles = pl.cdiv(vocab, bv)
+
+    def kernel(rank_ref, x_ref, w_ref, out_ref, stage, send_sem, own_sem, recv_sem):
+        j = pl.program_id(0)
+        me = rank_ref[0]
+        slot = lax.rem(j, _A2A_SLOTS)
+
+        def copies(t, s):
+            cols = out_ref.at[me, :, pl.ds(pl.multiple_of(t * bv, bv), bv)]
+            own = pltpu.make_async_copy(stage.at[s, me], cols, own_sem.at[s])
+            sends = []
+            # Rank me's i-th send goes to me + i: no two ranks' i-th sends
+            # share a target.
+            for step in range(1, n):
+                d = lax.rem(me + step, n)
+                sends.append(
+                    pltpu.make_async_remote_copy(
+                        stage.at[s, d],
+                        cols,
+                        send_sem.at[s],
+                        recv_sem.at[me],
+                        device_id=(d,),
+                        device_id_type=pl.DeviceIdType.MESH,
+                    )
+                )
+            return own, sends
+
+        def wait_sends(t, s):
+            own, sends = copies(t, s)
+            own.wait()
+            for c in sends:
+                c.wait_send()
+
+        @pl.when(j == 0)
+        def _():
+            # Every peer is in the call, so its output may be written.
+            barrier = pltpu.get_barrier_semaphore()
+            for d in range(n):
+                pl.semaphore_signal(
+                    barrier, inc=1, device_id=(d,), device_id_type=pl.DeviceIdType.MESH
+                )
+            pl.semaphore_wait(barrier, n)
+
+        @pl.when(j >= _A2A_SLOTS)
+        def _():
+            wait_sends(j - _A2A_SLOTS, slot)
+
+        logits = _dot(x_ref[...], w_ref[...]).astype(stage.dtype)
+        if vocab % bv:
+            # The last tile's rows past the shard are unspecified weight reads.
+            col = j * bv + lax.broadcasted_iota(jnp.int32, logits.shape, 1)
+            logits = jnp.where(col < vocab, logits, jnp.zeros_like(logits))
+        for d in range(n):
+            stage[slot, d] = logits[d * rpr : (d + 1) * rpr]
+        own, sends = copies(j, slot)
+        own.start()
+        for c in sends:
+            c.start()
+
+        @pl.when(j == tiles - 1)
+        def _():
+            for back in range(min(_A2A_SLOTS, tiles) - 1, -1, -1):
+                t = j - back
+                wait_sends(t, lax.rem(t, _A2A_SLOTS))
+            # Each peer sends one [rows / n, bv] block per tile.
+            for step in range(1, n):
+                src = lax.rem(me + n - step, n)
+                block = out_ref.at[src, :, pl.ds(0, bv)]
+
+                def recv(i, carry, src=src, block=block):
+                    pltpu.make_async_copy(block, block, recv_sem.at[src]).wait()
+                    return carry
+
+                lax.fori_loop(0, tiles, recv, 0)
+
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(tiles,),
+            in_specs=[
+                pl.BlockSpec((rows, hidden), lambda j, *_: (0, 0)),
+                pl.BlockSpec((bv, hidden), lambda j, *_: (j, 0)),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pl.ANY),
+            scratch_shapes=[
+                pltpu.VMEM((_A2A_SLOTS, n, rpr, bv), x.dtype),
+                pltpu.SemaphoreType.DMA((_A2A_SLOTS,)),
+                pltpu.SemaphoreType.DMA((_A2A_SLOTS,)),
+                pltpu.SemaphoreType.DMA((n,)),
+            ],
+        ),
+        out_shape=jax.ShapeDtypeStruct((n, rpr, tiles * bv), x.dtype),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            collective_id=collective_id,
+            vmem_limit_bytes=_vmem_bytes(rows, hidden, bv, a2a_out_rows(rows))
+            + VMEM_HEADROOM,
+        ),
+        name="lm_head_stream_a2a",
+        interpret=interpret,
+    )(rank, x, w)
