@@ -14,8 +14,11 @@
 """`rope_q_block` (the in-kernel MLA q rope) vs the XLA bf16 expression it
 replaces, bit for bit.
 
-``interpret=True`` runs the kernel body on the host, so the lane bookkeeping
-is gated without a TPU. It does not gate Mosaic lowering.
+``interpret=True`` runs the kernel body as plain XLA ops, so the lane
+bookkeeping is gated without a TPU. It does not gate Mosaic lowering. Both
+sides run on the CPU backend: on a TPU host the default device is the TPU,
+where XLA's excess-precision simplification may drop the bf16 round trips the
+comparison is about (measured: ~15 % of elements differ by an ulp or two).
 """
 
 import jax
@@ -70,6 +73,12 @@ def _reference(x, cos, sin):
 
 def _bits(a):
     return np.asarray(jax.lax.bitcast_convert_type(a, jnp.uint16))
+
+
+@pytest.fixture(autouse=True)
+def _on_cpu():
+    with jax.default_device(jax.devices("cpu")[0]):
+        yield
 
 
 @pytest.mark.parametrize("rows", [8, 64, 1024])
