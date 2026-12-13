@@ -461,13 +461,86 @@ def _moe_quant_kernel(
             q32[pl.ds(t * wpr + k, rows // 4, stride=lane_blocks)] = b[t]
 
 
+def _moe_quant_slice(
+    start: int,
+    *,
+    x_ref,
+    r_ref,
+    w_ref,
+    y_ref,
+    q32,
+    q_dtype,
+    s_ref,
+    ro_ref,
+    sum_ref,
+    sq_ref,
+    ss_ref,
+    eps: float,
+    q_max: float,
+    slice_rows: int,
+) -> None:
+    """One ``slice_rows`` slice (from row ``start`` of the refs) of
+    ``_sliced_moe_quant_kernel``: add, RMSNorm and the MoE (and, with
+    ``sq_ref``, the shared-expert) quant. ``q32`` is the u32 view of the
+    per-row x_q tile, ``[tile_rows * hidden / 512, 128]``. ``y_ref`` may be
+    ``x_ref`` and ``ro_ref`` may be ``r_ref``: each slice reads its rows of
+    ``x`` and ``residual`` before it writes them."""
+    from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kernel import (  # noqa: E501
+        _byte_transpose4,
+    )
+
+    hidden = x_ref.shape[1]
+    lane_blocks = hidden // 128
+    wpr = lane_blocks // 4
+    groups = _column_groups(hidden)
+    rows = pl.ds(start, slice_rows)
+    var = _slice_mean_square(x_ref, r_ref, ro_ref, sum_ref, rows)
+    inv_rms = jax.lax.rsqrt(var + eps)
+    peak = None
+    for cols in groups:
+        y = _slice_norm(x_ref, sum_ref, w_ref, rows, cols, inv_rms, x_ref.dtype)
+        y_ref[rows, cols] = y
+        peak = _row_peak(peak, jnp.abs(y))
+    assert peak is not None
+    amax = jnp.max(peak, axis=-1, keepdims=True).astype(jnp.float32)
+    scale = amax / q_max
+    usable = jnp.isfinite(scale) & (scale > 0)
+    moe_scale = jnp.where(usable, scale, 0.0)
+    inv = jnp.where(usable, 1.0 / jnp.where(usable, moe_scale, 1.0), 0.0)
+    s_ref[rows, :] = moe_scale
+    if sq_ref is not None:
+        shared_scale = _shared_row_scale(amax, q_max)
+        ss_ref[rows, :] = shared_scale
+    first = start * wpr
+    for k, cols in enumerate(groups):
+        y = y_ref[rows, cols]
+        q = jnp.where(usable, y * inv.astype(y.dtype), jnp.zeros_like(y)).astype(
+            q_dtype
+        )
+        b = _byte_transpose4(_lane_blocks(pltpu.bitcast(q, jnp.uint32)))
+        for t in range(4):
+            q32[pl.ds(first + t * wpr + k, slice_rows // 4, stride=lane_blocks)] = b[
+                t
+            ]
+        if sq_ref is not None:
+            sq_ref[rows, cols] = _shared_row_quant(y, shared_scale, q_max, sq_ref.dtype)
+
+
+def _moe_q32(q_ref):
+    """The u32 view of a per-row x_q tile ``[rows, hidden / 128, 128]`` that
+    ``_moe_quant_slice`` stores to."""
+    rows, lane_blocks, lanes = q_ref.shape
+    return q_ref.bitcast(jnp.uint32).reshape(rows * (lane_blocks // 4), lanes)
+
+
 def _sliced_moe_quant_kernel(
     *refs, eps: float, q_max: float, slice_rows: int, router: bool, shared: bool
 ):
     """``_moe_quant_kernel`` computed one ``slice_rows`` slice of the tile at
-    a time. The quant pass after the row amax reads ``y`` back from its output
-    block, one byte-transpose group of columns at a time, and stores the same
-    u32 words to the same rows of the per-row layout as the whole-tile body.
+    a time (``_moe_quant_slice``). The quant pass after the row amax reads
+    ``y`` back from its output block, one byte-transpose group of columns at
+    a time, and stores the same u32 words to the same rows of the per-row
+    layout as the whole-tile body.
 
     With ``router``, ``y`` goes to a bf16 scratch of the whole tile instead of
     an output, and the tile ends with the router logits ``y @ gate.T`` from
@@ -479,10 +552,6 @@ def _sliced_moe_quant_kernel(
     output, for a second fp8 consumer of ``y`` (the shared expert). Both
     scales come from the one row amax: ``|y|`` is exact in bf16, so its f32
     copy is the f32 amax."""
-    from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kernel import (  # noqa: E501
-        _byte_transpose4,
-    )
-
     n_in = 4 if router else 3
     n_out = 4 + 2 * shared
     ins, outs, scratch = refs[:n_in], refs[n_in : n_in + n_out], refs[n_in + n_out :]
@@ -497,49 +566,24 @@ def _sliced_moe_quant_kernel(
         logits_ref = None
     sq_ref, ss_ref = shared_refs if shared else (None, None)
 
-    lanes = 128
-    tile_rows, hidden = x_ref.shape
-    lane_blocks = hidden // lanes
-    wpr = lane_blocks // 4
-    q32 = q_ref.bitcast(jnp.uint32).reshape(tile_rows * wpr, lanes)
-    groups = _column_groups(hidden)
-
-    def body(start):
-        rows = pl.ds(start, slice_rows)
-        var = _slice_mean_square(x_ref, r_ref, ro_ref, sum_ref, rows)
-        inv_rms = jax.lax.rsqrt(var + eps)
-        peak = None
-        for cols in groups:
-            y = _slice_norm(x_ref, sum_ref, w_ref, rows, cols, inv_rms, x_ref.dtype)
-            y_ref[rows, cols] = y
-            peak = _row_peak(peak, jnp.abs(y))
-        assert peak is not None
-        amax = jnp.max(peak, axis=-1, keepdims=True).astype(jnp.float32)
-        scale = amax / q_max
-        usable = jnp.isfinite(scale) & (scale > 0)
-        moe_scale = jnp.where(usable, scale, 0.0)
-        inv = jnp.where(usable, 1.0 / jnp.where(usable, moe_scale, 1.0), 0.0)
-        s_ref[rows, :] = moe_scale
-        if shared:
-            shared_scale = _shared_row_scale(amax, q_max)
-            ss_ref[rows, :] = shared_scale
-        first = start * wpr
-        for k, cols in enumerate(groups):
-            y = y_ref[rows, cols]
-            q = jnp.where(usable, y * inv.astype(y.dtype), jnp.zeros_like(y)).astype(
-                q_ref.dtype
-            )
-            b = _byte_transpose4(_lane_blocks(pltpu.bitcast(q, jnp.uint32)))
-            for t in range(4):
-                q32[pl.ds(first + t * wpr + k, slice_rows // 4, stride=lane_blocks)] = (
-                    b[t]
-                )
-            if shared:
-                sq_ref[rows, cols] = _shared_row_quant(
-                    y, shared_scale, q_max, sq_ref.dtype
-                )
-
-    _for_each_slice(tile_rows, slice_rows, body)
+    body = functools.partial(
+        _moe_quant_slice,
+        x_ref=x_ref,
+        r_ref=r_ref,
+        w_ref=w_ref,
+        y_ref=y_ref,
+        q32=_moe_q32(q_ref),
+        q_dtype=q_ref.dtype,
+        s_ref=s_ref,
+        ro_ref=ro_ref,
+        sum_ref=sum_ref,
+        sq_ref=sq_ref,
+        ss_ref=ss_ref,
+        eps=eps,
+        q_max=q_max,
+        slice_rows=slice_rows,
+    )
+    _for_each_slice(x_ref.shape[0], slice_rows, body)
     if router:
         assert gate_ref is not None and logits_ref is not None
         logits_ref[...] = jax.lax.dot_general(
