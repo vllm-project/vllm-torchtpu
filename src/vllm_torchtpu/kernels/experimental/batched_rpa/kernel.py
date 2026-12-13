@@ -796,17 +796,27 @@ def create_allocs(
     return q_alloc, kv_cache_alloc, o_alloc, lse_alloc
 
 
-def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
+def get_kernel_name(
+    cfgs: configs.RpaConfigs,
+    skip_empty_prologue: bool = False,
+    zero_fill_kv_vmem: bool = True,
+) -> str:
     serve = cfgs.serve
     name = f"RPA{cfgs.mode.symbol}-{serve.kv_layout.symbol}-p{serve.page_size}"
     name += f"-b{cfgs.batch_size}-q{cfgs.bq_sz}-k{cfgs.bkv_sz}"
     if cfgs.model.sliding_window:
         name += f"-sw{cfgs.model.sliding_window}"
+    if skip_empty_prologue:
+        name += "-se"
+    if not zero_fill_kv_vmem:
+        name += "-nf"
     return name
 
 
 def get_kernel_metadata(
     cfgs: configs.RpaConfigs,
+    skip_empty_prologue: bool = False,
+    zero_fill_kv_vmem: bool = True,
 ) -> dict[str, str | int | float]:
     cfgs_dict = dataclasses.asdict(cfgs)
     ret = {}
@@ -815,6 +825,11 @@ def get_kernel_metadata(
         if not isinstance(val, str | int | float):
             val = str(val)
         ret[key] = val
+    # Keys appear only when set, so the default kernel's metadata is unchanged.
+    if skip_empty_prologue:
+        ret["skip_empty_prologue"] = 1
+    if not zero_fill_kv_vmem:
+        ret["zero_fill_kv_vmem"] = 0
     return ret
 
 
@@ -831,6 +846,8 @@ def rpa_kernel(
     *,
     cfgs: configs.RpaConfigs,
     computer_cls: type[schedule.BaseMetadataComputer] = schedule.BaseMetadataComputer,
+    skip_empty_prologue: bool = False,
+    zero_fill_kv_vmem: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
     """Perform batched ragged paged attention with scheduler data.
 
@@ -854,6 +871,14 @@ def rpa_kernel(
             concatenated along num kv heads dim.
         lse_hbm: pre-allocated buffer for LSE output. None when return_lse=False.
         cfgs: Configuration of the kernel.
+        computer_cls: Metadata computer class the schedule was built with.
+        skip_empty_prologue: Skip the VMEM initialization when the schedule has
+            no steps. Such a call writes nothing, so its outputs are its aliased
+            inputs either way; the initialization is a fixed cost of tens of MiB
+            of VMEM stores for the larger tiles.
+        zero_fill_kv_vmem: Zero the KV VMEM window at kernel start. Only
+            HEAD_ALONG_SUBLANE with `mask_invalid_v` may turn it off: the
+            per-step mask then keeps stale VMEM rows out of the PV matmul.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -862,6 +887,15 @@ def rpa_kernel(
         lse_out: [max_num_tokens, num_q_heads] LSE values, or None.
     """
     return_lse = cfgs.serve.return_lse
+    if not zero_fill_kv_vmem and not (
+        cfgs.serve.kv_layout == configs.KVLayout.HEAD_ALONG_SUBLANE
+        and cfgs.serve.mask_invalid_v
+    ):
+        raise ValueError(
+            "zero_fill_kv_vmem=False needs HEAD_ALONG_SUBLANE with mask_invalid_v; "
+            f"got kv_layout={cfgs.serve.kv_layout}, "
+            f"mask_invalid_v={cfgs.serve.mask_invalid_v}."
+        )
 
     def ragged_paged_attention_pipeline(
         # Scalar prefetch.
@@ -928,20 +962,33 @@ def rpa_kernel(
             # we initiallize scratch memory with non-zero values. Even if the scratch
             # memory is storing kv cache from previous step, as long as the data is
             # not NaNs, there will be no numeric concerns.
-
-            scratches[0][...] = jnp.full_like(scratches[0], -jnp.inf)
+            # With zero_fill_kv_vmem=False the KV window is left as is and
+            # mask_invalid_v zeroes every token slice outside this step's fetch.
 
             q_alloc, kv_cache_alloc, o_alloc, lse_alloc = final_allocs
 
-            num_lanes = pltpu.get_tpu_info().num_lanes
-            q_ref_flat = q_alloc.window_ref.bitcast(jnp.uint32).reshape(-1, num_lanes)
-            kv_ref_flat = kv_cache_alloc.window_ref.bitcast(jnp.uint32).reshape(
-                -1, num_lanes
-            )
+            def init_vmem():
+                scratches[0][...] = jnp.full_like(scratches[0], -jnp.inf)
 
-            # Explicitly zero out scratches and Q/KV buffers.
-            for ref in (scratches[1], scratches[2], q_ref_flat, kv_ref_flat):
-                ref[...] = jnp.zeros_like(ref)
+                num_lanes = pltpu.get_tpu_info().num_lanes
+                q_ref_flat = q_alloc.window_ref.bitcast(jnp.uint32).reshape(
+                    -1, num_lanes
+                )
+                kv_ref_flat = kv_cache_alloc.window_ref.bitcast(jnp.uint32).reshape(
+                    -1, num_lanes
+                )
+
+                # Explicitly zero out scratches and Q/KV buffers.
+                refs = (scratches[1], scratches[2], q_ref_flat)
+                if zero_fill_kv_vmem:
+                    refs += (kv_ref_flat,)
+                for ref in refs:
+                    ref[...] = jnp.zeros_like(ref)
+
+            if skip_empty_prologue:
+                pl.when(actual_steps > 0)(init_vmem)
+            else:
+                init_vmem()
 
             def execute_schedule_chunk(start_step, num_steps):
                 # All reads are aligned to 128 and some extra steps are copied in the
@@ -1081,8 +1128,8 @@ def rpa_kernel(
             },
         ),
         input_output_aliases=input_output_aliases,
-        name=get_kernel_name(cfgs),
-        metadata=get_kernel_metadata(cfgs),
+        name=get_kernel_name(cfgs, skip_empty_prologue, zero_fill_kv_vmem),
+        metadata=get_kernel_metadata(cfgs, skip_empty_prologue, zero_fill_kv_vmem),
     )(
         cu_q_lens,
         q_offsets,

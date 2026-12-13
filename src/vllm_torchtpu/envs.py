@@ -27,6 +27,11 @@ if TYPE_CHECKING:
     TPU_DCP_LSE_MERGE_A2A: bool = False
     TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS: int = 64
     TPU_DCP_RS_OUT_PRECISION: bool = True
+    TPU_RPA_SKIP_EMPTY_PROLOGUE: bool = False
+    TPU_RPA_MASK_KV_NO_FILL: bool = False
+    TPU_RPA_DCP_CACHE_BKV: int = 0
+    TPU_RPA_DCP_NEW_BKV: int = 0
+    TPU_GDN_SKIP_EMPTY_CALL: bool = False
     TPU_MLA_SPARSE_SPLIT_Q: bool = False
     JAX_PLATFORMS: str = ""
     TPU_ACCELERATOR_TYPE: str | None = None
@@ -472,6 +477,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Backbone MLA merge: reduce-scatter the weighted outputs in the output's
     # precision (bf16), half f32's bytes. MTP drafter stays f32; 0 = f32.
     "TPU_DCP_RS_OUT_PRECISION": env_bool("TPU_DCP_RS_OUT_PRECISION", default=True),
+    # DCP batched RPA (layers/adapter/cp_attention.py). Each kernel call
+    # zero-fills its Q and KV VMEM windows before its first step: 96 MiB for
+    # the b8/k4096 decode kernel with one fp8 KV head, 45-48 MiB for the
+    # mixed kernel. Skip that fill in a call whose schedule is empty, such as
+    # the mixed kernel of a decode-only batch.
+    "TPU_RPA_SKIP_EMPTY_PROLOGUE": env_bool("TPU_RPA_SKIP_EMPTY_PROLOGUE"),
+    # HEAD_ALONG_SUBLANE DCP RPA: mask stale KV rows per step
+    # (mask_invalid_v) instead of zero-filling the KV VMEM window per call.
+    # No effect under VLLM_KV_CACHE_LAYOUT=HND, which already masks.
+    "TPU_RPA_MASK_KV_NO_FILL": env_bool("TPU_RPA_MASK_KV_NO_FILL"),
+    # KV block bound (tokens) of the DCP decode kernel for the CACHE_ONLY and
+    # NEW_TOKENS_ONLY passes; 0 keeps the default bound of 4096. The
+    # NEW_TOKENS_ONLY pass reads only the step's new tokens (MTP K+1 a
+    # sequence), so 256 covers it.
+    "TPU_RPA_DCP_CACHE_BKV": env_int("TPU_RPA_DCP_CACHE_BKV", 0),
+    "TPU_RPA_DCP_NEW_BKV": env_int("TPU_RPA_DCP_NEW_BKV", 0),
+    # GDN v3 fused conv1d kernel: skip the pipeline of a call with no tiles,
+    # such as the per-sequence (prefill) call of a decode-only batch.
+    "TPU_GDN_SKIP_EMPTY_CALL": env_bool("TPU_GDN_SKIP_EMPTY_CALL"),
     # Sparse MLA split q (`sparse_ragged_paged_attention(q_pe=...)`): hand
     # q_nope and q_pe to the kernel as separate operands. The kernel joins
     # them in VMEM and its output aliases q_nope (512 wide), instead of the

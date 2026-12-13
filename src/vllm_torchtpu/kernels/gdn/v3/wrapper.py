@@ -225,8 +225,14 @@ def outer_kernel(
     carry_recurrent_scratch_ref: jax.Array | None,
     *,
     cfg: config.GDNConfig,
+    skip_empty: bool = False,
 ):
-    """Setup memory allocations and emit pipeline for running inner_kernel."""
+    """Setup memory allocations and emit pipeline for running inner_kernel.
+
+    With skip_empty, a call with no tiles (the per-sequence call of a
+    decode-only batch, or the batched call of a prefill-only one) runs no
+    pipeline. Its outputs alias its inputs, which it would not write anyway.
+    """
     if cfg.is_shared:
         # One pool row holds both regions; they are told apart by their
         # granule offset, which `create_allocs` derives from this ref.
@@ -305,7 +311,10 @@ def outer_kernel(
             allocations=allocations,
         )
 
-    _run()
+    if skip_empty:
+        pl.when(num_tiles > 0)(_run)
+    else:
+        _run()
 
 
 @jax.jit(
@@ -734,8 +743,16 @@ def fused_conv1d_gdn(
 
         vmem_limit_bytes = config.GDNConfig.get_vmem_limit_bytes(window_size)
 
+        kernel_body = functools.partial(outer_kernel, cfg=cfg)
+        kernel_name = cfg.get_kernel_name()
+        kernel_metadata = cfg.get_metadata()
+        if envs.TPU_GDN_SKIP_EMPTY_CALL:
+            kernel_body = functools.partial(outer_kernel, cfg=cfg, skip_empty=True)
+            kernel_name += "_se"
+            kernel_metadata["skip_empty"] = 1
+
         return pl.pallas_call(
-            functools.partial(outer_kernel, cfg=cfg),
+            kernel_body,
             out_shape=(out_shape, in_states),
             in_specs=(
                 metadata_spec,
@@ -753,8 +770,8 @@ def fused_conv1d_gdn(
                 disable_bounds_checks=True,
                 vmem_limit_bytes=vmem_limit_bytes,
             ),
-            name=cfg.get_kernel_name(),
-            metadata=cfg.get_metadata(),
+            name=kernel_name,
+            metadata=kernel_metadata,
         )(
             metadata_obj,
             qkv,

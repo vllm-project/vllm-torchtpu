@@ -223,6 +223,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         nan_kv_seq_idx: int | None = None,
         nan_new_seq_idx: int | None = None,
         mask_invalid_v: bool | None = None,
+        rpa_extra: dict | None = None,
     ):
         if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
             # Tokens live on the lane dim, so page_size must be a multiple of 128.
@@ -416,6 +417,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             kv_layout=kv_layout,
             decode_query_size=decode_query_size,
             mask_invalid_v=mask_invalid_v,
+            **(rpa_extra or {}),
         )
         output = output[: cu_q_lens[distribution[-1]]]
 
@@ -756,6 +758,39 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             decode_query_size=q_len,
             nan_kv_seq_idx=1,
             mask_invalid_v=True,
+        )
+
+    @parameterized.product(
+        kv_dtype=[jnp.bfloat16, jnp.float8_e4m3fn],
+        q_len=[1, 4],
+        skip_empty_prologue=[False, True],
+    )
+    def test_nan_cached_kv_without_kv_vmem_fill(
+        self, kv_dtype, q_len, skip_empty_prologue
+    ):
+        # The KV VMEM window keeps whatever the previous kernel left there;
+        # mask_invalid_v alone must keep it and the NaN pages out of the output.
+        seq_lens = [(q_len, length) for length in (129, 2048, 8, 7, 257, 259, 8, 511)]
+        self._test_ragged_paged_attention(
+            seq_lens,
+            (8, 1),
+            256,
+            128,
+            jnp.bfloat16,
+            kv_dtype,
+            64,
+            bq_sz=q_len,
+            bq_csz=q_len,
+            bkv_sz=1024,
+            kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+            distribution=jnp.array([len(seq_lens)] * 3, dtype=jnp.int32),
+            decode_query_size=q_len,
+            nan_kv_seq_idx=1,
+            mask_invalid_v=True,
+            rpa_extra={
+                "zero_fill_kv_vmem": False,
+                "skip_empty_prologue": skip_empty_prologue,
+            },
         )
 
     @parameterized.product(
