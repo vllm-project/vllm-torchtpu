@@ -196,12 +196,11 @@ def scatter_rows_multi(
     Returns:
       The updated caches, same shapes and dtypes as `caches`.
     """
-    assert len(caches) == len(srcs) > 0, (
-        f"{len(caches)} caches for {len(srcs)} sources"
-    )
+    assert len(caches) == len(srcs) > 0, f"{len(caches)} caches for {len(srcs)} sources"
     tc_tiled = caches[0].dtype == jnp.uint8
     assert tc_tiled or caches[0].dtype == jnp.uint32, (
-        f"cache must be uint8 (TensorCore) or uint32 (SparseCore), got {caches[0].dtype}"
+        "cache must be uint8 (TensorCore) or uint32 (SparseCore), "
+        f"got {caches[0].dtype}"
     )
     tc_row_bytes = kv_cache_utils.WORD_BYTES * kv_cache_utils.TILE_LANE_BYTES
     # A TC-tiled token is WORD_BYTES uint8 rows the kernel folds back into one.
@@ -237,7 +236,8 @@ def scatter_rows_multi(
         srcs = tuple(jnp.pad(src, ((0, pad_tokens), (0, 0))) for src in srcs)
 
     cache_refs = [
-        jax.new_ref(cache.reshape(-1, width)) for cache, width in zip(caches, row_widths)
+        jax.new_ref(cache.reshape(-1, width))
+        for cache, width in zip(caches, row_widths)
     ]
 
     vector_mesh = plsc.VectorSubcoreMesh(
@@ -255,9 +255,7 @@ def scatter_rows_multi(
             tc_tiled=tc_tiled,
         ),
         out_type=(),
-        scratch_types=(
-            pltpu.SemaphoreType.DMA((len(caches) * plan.lanes_per_block,)),
-        ),
+        scratch_types=(pltpu.SemaphoreType.DMA((len(caches) * plan.lanes_per_block,)),),
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=tc_tiled,
             needs_layout_passes=True,

@@ -511,7 +511,9 @@ def _mixed_dst_rows(num_tokens: int, num_rows: int, seed: int) -> np.ndarray:
         t += n
     # Keep live rows distinct (the last write of a duplicate is unordered).
     live = (dst >= 0) & (dst < num_rows)
-    _, first = np.unique(np.where(live, dst, -1 - np.arange(num_tokens)), return_index=True)
+    _, first = np.unique(
+        np.where(live, dst, -1 - np.arange(num_tokens)), return_index=True
+    )
     keep = np.zeros(num_tokens, bool)
     keep[first] = True
     return np.where(keep, dst, SKIP_ROW).astype(np.int32)
