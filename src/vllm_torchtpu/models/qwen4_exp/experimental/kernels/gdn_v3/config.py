@@ -353,6 +353,16 @@ class GDNConfig:
     # PER_SEQ chunked tile variants (`ChunkedOpts`); None is the served
     # kernel. Left out of the kernel metadata while None.
     chunked_opts: ChunkedOpts | None = None
+    # Coalesce contiguous conv/log/log_conv regions in block kb0=3 into one
+    # DMA stream. Left out of kernel metadata while False.
+    pack_kb3_dma: bool = False
+    # PER_SEQ chunked GDN V-head group size (0 = all heads in one pass).
+    # Left out of kernel metadata while 0.
+    vhead_tile: int = 0
+    # Internal sub-group helpers so head-grouped passes keep identical solver
+    # blocking and lane addressing. Left out of kernel metadata while 0.
+    head_offset: int = 0
+    triangular_block_override: int = 0
 
     # Output rows zeroed per DMA by the in-kernel zero-fill.
     ZERO_OUT_ROWS: ClassVar[int] = ZERO_FILL_ROWS
@@ -456,6 +466,8 @@ class GDNConfig:
         #   B inversely with head_groups (head_groups * B <= 16).
         # - KDA also tiles Aqk and L into O(1 / B^2) sub-block matmuls per token,
         #   so scale B^2 inversely with head_groups (head_groups * B**2 <= 16**2).
+        if self.triangular_block_override > 0:
+            return self.triangular_block_override
         head_groups = pl.cdiv(self.num_v_heads, 8)
         if self.is_kda:
             for b in (16, 8, 4):
@@ -572,6 +584,14 @@ class GDNConfig:
             cfgs_dict.pop("direct_solve", None)
         if self.chunked_opts is None:
             cfgs_dict.pop("chunked_opts", None)
+        if not self.pack_kb3_dma:
+            cfgs_dict.pop("pack_kb3_dma", None)
+        if not self.vhead_tile:
+            cfgs_dict.pop("vhead_tile", None)
+        if not self.head_offset:
+            cfgs_dict.pop("head_offset", None)
+        if not self.triangular_block_override:
+            cfgs_dict.pop("triangular_block_override", None)
         ret = {}
         for path, val in jax.tree_util.tree_leaves_with_path(cfgs_dict):
             key = jax.tree_util.keystr(path, simple=True, separator=".")
