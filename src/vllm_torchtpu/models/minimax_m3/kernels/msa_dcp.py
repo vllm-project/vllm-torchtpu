@@ -1514,21 +1514,24 @@ def _send_keys_t_kernel(
     len_ref,
     dst_ref,
     num_ref,
-    k_hbm,
-    o_ref,
-    q_ref,
-    k_buf,
-    sem,
-    *,
+    *refs,
     key_bits: int,
     key_bits_in: int,
     heads: int,
     split: int,
     run: int,
     rotated: bool,
+    axis: str | None = None,
 ):
     """`send_candidate_keys_t` of ``o_ref.shape[2] / 128`` blocks of ``128 *
     split`` tokens: ``o_ref [heads * split, topk, 128 * blocks]``.
+
+    With `axis` (`send_candidate_keys_t`'s `exchange`), ``o_ref`` is slot
+    ``step % 2`` of a VMEM buffer whose output ``k`` is copied by DMA into
+    rank ``k``'s ``out_hbm [heads * split, topk, T / split]`` at this rank's
+    row ``rank_ref[0]``, as the all-to-all of the outputs would leave it.
+    The copies run under the next steps and retire two steps later; the
+    received ones are waited for at the last step.
 
     A share of a block's tokens takes ``group = 128 / (heads * split)``
     lanes from each of the ``n = heads * split`` source vregs the block
@@ -1542,6 +1545,16 @@ def _send_keys_t_kernel(
     A step's first request's source window (``k_buf`` slot ``step % 2``) is
     copied in during the step before; a request it does not hold (a block
     shared by requests) copies its own window into slot 2 when it comes."""
+    c = pl.program_id(0)
+    if axis is None:
+        k_hbm, o_ref, q_ref, k_buf, sem = refs
+    else:
+        rank_ref, k_hbm, out_hbm, q_ref, k_buf, sem, o_buf, *exchange_sems = refs
+        o_ref = o_buf.at[c % 2]
+        exchange = _SendKeysExchange(
+            rank_ref[0], o_buf, out_hbm, *exchange_sems, axis=axis
+        )
+        exchange.enter(c)
     n = heads * split
     group = 128 // n
     topk, width = k_hbm.shape
@@ -1549,7 +1562,6 @@ def _send_keys_t_kernel(
     tokens = 128 * split
     blocks = o_ref.shape[2] // 128
     span = blocks * tokens * heads  # source lanes of a step's tokens
-    c = pl.program_id(0)
     num = num_ref[0]
 
     def first_request(step, q):
@@ -1678,6 +1690,95 @@ def _send_keys_t_kernel(
         request,
         q0,
     )
+    if axis is not None:
+        exchange.send(c)
+
+
+class _SendKeysExchange(NamedTuple):
+    """`_send_keys_t_kernel`'s copies of each step's outputs ``o_buf [2, n,
+    topk, lanes]`` (slot ``step % 2``) into the ranks' ``out_hbm [n, topk,
+    steps * lanes]`` (row ``me`` of rank ``k``'s from output ``k``)."""
+
+    me: jax.Array
+    o_buf: jax.Array
+    out_hbm: jax.Array
+    local_sem: jax.Array
+    send_sem: jax.Array
+    recv_sem: jax.Array
+    axis: str
+
+    def _remote(self, slot, step, peer):
+        lanes = self.o_buf.shape[-1]
+        return pltpu.make_async_remote_copy(
+            self.o_buf.at[slot, peer],
+            self.out_hbm.at[self.me, :, pl.ds(step * lanes, lanes)],
+            self.send_sem.at[slot],
+            self.recv_sem,
+            device_id={self.axis: peer},
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    def _copies(self, slot, step):
+        n, lanes = self.o_buf.shape[1], self.o_buf.shape[-1]
+        local = pltpu.make_async_copy(
+            self.o_buf.at[slot, self.me],
+            self.out_hbm.at[self.me, :, pl.ds(step * lanes, lanes)],
+            self.local_sem.at[slot],
+        )
+        peers = [(self.me + k) % n for k in range(1, n)]
+        return local, [self._remote(slot, step, p) for p in peers]
+
+    def _retire(self, slot, step):
+        local, sends = self._copies(slot, step)
+        local.wait()
+        for cp in sends:
+            cp.wait_send()
+
+    def enter(self, step):
+        """At every step's start: slot ``step % 2`` is free again once the
+        copies of two steps back are out; step 0 signals every rank."""
+        n = self.o_buf.shape[1]
+
+        @pl.when(step == 0)
+        def _():
+            barrier = pltpu.get_barrier_semaphore()
+            for d in range(n):
+                pl.semaphore_signal(
+                    barrier,
+                    inc=1,
+                    device_id={self.axis: jnp.int32(d)},
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+
+        pl.when(step >= 2)(lambda: self._retire(step % 2, step - 2))
+
+    def send(self, step):
+        """After a step's outputs are built: start their copies (step 0 first
+        waits until every rank has entered the call, so every output is
+        live); the last step retires every copy and waits for the received
+        ones (all equal-sized)."""
+        n = self.o_buf.shape[1]
+        steps = pl.num_programs(0)
+        slot = step % 2
+        pl.when(step == 0)(
+            lambda: pl.semaphore_wait(pltpu.get_barrier_semaphore(), n)
+        )
+        local, sends = self._copies(slot, step)
+        local.start()
+        for cp in sends:
+            cp.start()
+
+        @pl.when(step == steps - 1)
+        def _():
+            pl.when(step >= 1)(lambda: self._retire(1 - slot, step - 1))
+            self._retire(slot, step)
+            one = self._remote(slot, step, (self.me + 1) % n)
+
+            def wait(_, carry):
+                one.wait_recv()
+                return carry
+
+            jax.lax.fori_loop(0, steps * (n - 1), wait, 0)
 
 
 # Blocks of `128 * split` tokens per `send_candidate_keys_t` grid step: each
@@ -1697,6 +1798,7 @@ def send_candidate_keys_t(
     *,
     key_bits_in: int | None = None,
     rotated: bool = False,
+    exchange: "tuple[str, jax.Array, int] | None" = None,
     interpret: bool = False,
 ) -> jax.Array | None:
     """`send_candidate_words(rows, topk, split, run=run, key_bits=key_bits)`
@@ -1719,7 +1821,15 @@ def send_candidate_keys_t(
     `rotated`: output ``k``'s lanes come rotated by ``k * 128 / (heads *
     split)`` (as `jnp.roll`) in every 128-lane tile, which
     `merge_candidate_words`' `rotation` undoes once the ranks' lists are
-    merged: one rotate per merged vreg instead of one per sent vreg."""
+    merged: one rotate per merged vreg instead of one per sent vreg.
+
+    `exchange` (``(axis, rank, collective_id)``, inside a ``shard_map`` over
+    `axis` of ``heads * split`` ranks, ``rank`` this rank's index): returns
+    what ``jax.lax.all_to_all(out, axis, 0, 0, tiled=True)`` of the output
+    would, each step's outputs copied straight to their ranks by DMA under
+    the next steps' lane moves (`collective_id`: the barrier semaphore's).
+    The all-to-all after the send kernel ran ~4 us over its link time
+    on top of the whole send kernel, serially."""
     topk, width = keys_t.shape
     n = heads * split
     part = num_tokens // split
@@ -1738,35 +1848,53 @@ def send_candidate_keys_t(
     win = min(128 * (blocks * split * heads + 1), width)  # a vreg more, off a vreg
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     anywhere = pl.BlockSpec(memory_space=pl.ANY)
-    return pl.pallas_call(
-        functools.partial(
-            _send_keys_t_kernel,
-            key_bits=key_bits,
-            key_bits_in=key_bits if key_bits_in is None else key_bits_in,
-            heads=heads,
-            split=split,
-            run=run,
-            rotated=rotated,
-        ),
-        grid=(part // (128 * blocks),),
-        in_specs=[smem, smem, smem, smem, anywhere],
-        out_specs=pl.BlockSpec((n, topk, 128 * blocks), lambda c: (0, 0, c)),
-        out_shape=jax.ShapeDtypeStruct((n, topk, part), jnp.int32),
-        scratch_shapes=[
-            pltpu.SMEM((1,), jnp.int32),
-            pltpu.VMEM((3, topk, win), jnp.float32),
-            pltpu.SemaphoreType.DMA((3,)),
-        ],
-        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
-        interpret=interpret,
-        name="minimax_m3_msa_dcp_send_keys_t",
-    )(
-        src,
-        lengths,
-        dst,
-        jnp.reshape(num_seqs, (1,)).astype(jnp.int32),
-        keys_t,
+    kernel = functools.partial(
+        _send_keys_t_kernel,
+        key_bits=key_bits,
+        key_bits_in=key_bits if key_bits_in is None else key_bits_in,
+        heads=heads,
+        split=split,
+        run=run,
+        rotated=rotated,
     )
+    scalars = (src, lengths, dst, jnp.reshape(num_seqs, (1,)).astype(jnp.int32))
+    scratch = [
+        pltpu.SMEM((1,), jnp.int32),
+        pltpu.VMEM((3, topk, win), jnp.float32),
+        pltpu.SemaphoreType.DMA((3,)),
+    ]
+    out_shape = jax.ShapeDtypeStruct((n, topk, part), jnp.int32)
+    if exchange is None:
+        return pl.pallas_call(
+            kernel,
+            grid=(part // (128 * blocks),),
+            in_specs=[smem] * 4 + [anywhere],
+            out_specs=pl.BlockSpec((n, topk, 128 * blocks), lambda c: (0, 0, c)),
+            out_shape=out_shape,
+            scratch_shapes=scratch,
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
+            interpret=interpret,
+            name="minimax_m3_msa_dcp_send_keys_t",
+        )(*scalars, keys_t)
+    axis, rank, collective_id = exchange
+    if jax.lax.axis_size(axis) != n:
+        raise ValueError(f"{n} outputs exchanged over {jax.lax.axis_size(axis)} ranks")
+    return pl.pallas_call(
+        functools.partial(kernel, axis=axis),
+        grid=(part // (128 * blocks),),
+        in_specs=[smem] * 5 + [anywhere],
+        out_specs=anywhere,
+        out_shape=out_shape,
+        scratch_shapes=scratch
+        + [pltpu.VMEM((2, n, topk, 128 * blocks), jnp.int32)]
+        + [pltpu.SemaphoreType.DMA((2,))] * 2
+        + [pltpu.SemaphoreType.DMA(())],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",), collective_id=collective_id
+        ),
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="minimax_m3_msa_dcp_send_keys_exchange",
+    )(*scalars, jnp.reshape(rank, (1,)).astype(jnp.int32), keys_t)
 
 
 @functools.partial(
@@ -1811,9 +1939,12 @@ class ClassPicks:
         table = jax.lax.dynamic_update_slice(table, self.small_rows, (num_large, 0))
         return gather_row_runs(table, self.runs, self.num_tokens, interpret=self.interpret)
 
-    def send_keys(self, split: int, run: int, key_bits: int) -> jax.Array | None:
+    def send_keys(
+        self, split: int, run: int, key_bits: int, exchange=None
+    ) -> jax.Array | None:
         """`send_candidate_keys_t` of the picks, `rotated` (valid only where no
-        request is small: the small class's rows are not in the picks)."""
+        request is small: the small class's rows are not in the picks), with
+        its `exchange`."""
         return send_candidate_keys_t(
             self.keys_t,
             self.runs,
@@ -1825,6 +1956,7 @@ class ClassPicks:
             key_bits,
             key_bits_in=self.key_bits,
             rotated=True,
+            exchange=exchange,
             interpret=self.interpret,
         )
 

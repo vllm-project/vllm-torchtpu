@@ -17,8 +17,8 @@ rows the pack and the row runs put together, for one request, several (blocks
 shared by requests, windows that start off a vreg), padding tokens and a
 window clamped at the picks' end; a shifted run is caught; the rotated form
 merges (`merge_candidate_words`' `rotation`) to the same selection; and
-(host devices) `_run_split_keys` of `ClassPicks` gives the bits of the rows
-path."""
+(host devices) `_run_split_keys` of `ClassPicks`, whose send kernel copies the
+keys to the ranks itself, gives the bits of the rows path."""
 
 import os
 import subprocess
@@ -180,7 +180,8 @@ _SPMD = textwrap.dedent(
     from tests.models.minimax_m3 import test_msa_dcp_send_keys_t as t
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_dcp_heads as H
 
-    dcp, q_lens, num_tokens, rows = 8, [700, 330, 1018], 2048, 16 * t.BQ
+    dcp = 8
+    q_lens, num_tokens, rows = eval(sys.argv[1])
     rng = np.random.default_rng(5)
     cu, src, live = t._layout(q_lens, rows)
     runs = t._runs(q_lens, cu, src)
@@ -213,11 +214,15 @@ _SPMD = textwrap.dedent(
 
     sent = []
     send = msa_dcp.send_candidate_keys_t
-    msa_dcp.send_candidate_keys_t = lambda *a, **kw: sent.append(kw["rotated"]) or send(*a, **kw)
+    def spy(*a, **kw):
+        sent.append((kw["rotated"], kw["exchange"][0]))
+        return send(*a, **kw)
+
+    msa_dcp.send_candidate_keys_t = spy
     ref = run(True, True)
     assert not sent, sent
     got = run(False, True)
-    assert sent == [True], sent
+    assert sent == [(True, "d")], sent
     assert np.array_equal(got, ref), int((got != ref).sum())
     words = run(False, False)
     assert np.array_equal(words, ref), int((words != ref).sum())
@@ -226,9 +231,19 @@ _SPMD = textwrap.dedent(
 )
 
 
-def test_run_split_keys_of_class_picks_same_bits():
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "([700, 330, 1018], 2048, 16 * t.BQ)",
+        # Four steps of the exchange: both copy slots retire under later steps.
+        "([1500, 900, 1100, 596], 4096, 32 * t.BQ)",
+    ],
+)
+def test_run_split_keys_of_class_picks_same_bits(layout):
+    """The keys exchange (each rank's send kernel copying to the ranks) merges
+    to the bits of the rows path and of the words exchange."""
     r = subprocess.run(
-        [sys.executable, "-c", _SPMD],
+        [sys.executable, "-c", _SPMD, layout],
         capture_output=True,
         text=True,
         env=dict(os.environ),

@@ -1392,25 +1392,28 @@ def _run_split_keys(
     which carries the lists as `msa_dcp.list_keys` where `exact` (a traced
     bool the same on every rank: 2/3 of the words to move and a one-max
     pick), else as candidate words: the same keys either way. Keys of
-    `msa_dcp.ClassPicks` go straight from the picks (`ClassPicks.send_keys`),
-    rotated per destination: this rank (``rank``, the all-to-all's
-    destination index) undoes its rotation after the merge."""
+    `msa_dcp.ClassPicks` go straight from the picks to their ranks
+    (`ClassPicks.send_keys`' exchange), rotated per destination: this rank
+    (``rank``, the exchange's destination index) undoes its rotation after
+    the merge."""
 
     def exchange(bits):
         def run_exchange(candidates, slot_base):
-            send = rotation = None
+            own = rotation = None
             if bits and isinstance(candidates, msa_dcp.ClassPicks):
                 if rank is None:
                     raise ValueError("keys sent from the picks need the rank")
-                send = candidates.send_keys(replicas, run, bits)
-            if send is None:
+                # The send kernel copies each rank's keys to it itself.
+                own = candidates.send_keys(
+                    replicas, run, bits, exchange=(axis, rank, _EXCHANGE_COLLECTIVE_ID)
+                )
+            if own is None:
                 own = _run_split_words(
                     candidates, replicas=replicas, topk=topk, axis=axis,
                     interpret=interpret, run=run, key_bits=bits,
                 )  # fmt: skip
             else:
-                own = jax.lax.all_to_all(send, axis, 0, 0, tiled=True)
-                rotation = rank * (128 // send.shape[0])
+                rotation = rank * (128 // own.shape[0])
             return msa_dcp.merge_candidate_words(
                 own, topk, interpret, slot_base=slot_base, slots=slots,
                 key_bits=bits, rotation=rotation,
