@@ -36,6 +36,7 @@ temporary copy and never reach the cache (the scale pages at T16 / T32, 2 / 4 Mi
 """
 
 import dataclasses
+import os
 import functools
 from math import prod
 
@@ -58,6 +59,9 @@ F32, BF16, I32, E4M3 = jnp.float32, jnp.bfloat16, jnp.int32, jnp.float8_e4m3fn
 # debug=True extra outputs (bitwise localization): indexer q rows f32 [H T + q_pad, D], the exchanged candidate
 # parts f32 [lanes, T, 2 topk], the fused attention output bf16 [T, Hl D].
 DEBUG_OUTPUTS = ("qrows", "cand", "attn")
+# Timing probe (microbench only, wrong numerics): TPU_MINIMAX_M3_MK_C32_PROBE="nogather" / "noa2a" (or both) replaces
+# the index q group gather / the parts all-to-all by local copies, to size what each exchange costs in the parent.
+_PROBE = os.environ.get("TPU_MINIMAX_M3_MK_C32_PROBE", "")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -217,13 +221,18 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
             c.wait()
         stage.run(rope, [qkv_v, cs_v, qt_v, pa_v, fa_v], [q_v, k_v, v_v, iq_v, ik_v], ())
         # 2. index q gather over the lane's group (copies in flight under the write)
-        with barrier(tar, bar.at[0]):
-            gsends = gpart.start(me_s, iq_v, gat_v, gsend, grecv)
+        if "nogather" in _PROBE:  # timing probe only: every lane slab = this rank's iq (wrong numerics)
+            for a in range(lanes):
+                gat_v[a] = iq_v[...]
+        else:
+            with barrier(tar, bar.at[0]):
+                gsends = gpart.start(me_s, iq_v, gat_v, gsend, grecv)
         # 3. fp4 KV / index write (write-through: the indexer and the fused stage read these refs after it)
         stage.run(wp["kern"], [k_v, v_v, ik_v, kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r], wp["scratch"],
                   lead=tuple(runs_s))
         # 4.
-        gpart.finish(me_s, gat_v, grecv, gsends)
+        if "nogather" not in _PROBE:
+            gpart.finish(me_s, gat_v, grecv, gsends)
         # 5. indexer q rows: lane slab a = index head a; rotate (bf16, as msa_fp4.rotate_queries), fold by the
         # served K25 one-hot (one product per row: exact), f32, zero padding rows.
         rot = jnp.concatenate([rotate_stage.rotate_rows(gat_v[a], hmat) for a in range(lanes)], axis=0)
@@ -251,13 +260,17 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         # 9. parts all-to-all: block a (index head a) to lane a
         for a in range(lanes):
             a2a_in[a] = cand_v[pl.ds(a * t, t), :]
-        with barrier(tar, bar.at[1]):
-            asends = apart.start(me_s, a2a_in, a2a_out, asend, arecv)
+        if "noa2a" in _PROBE:  # timing probe only: keep this rank's own parts (wrong numerics)
+            a2a_out[...] = a2a_in[...]
+        else:
+            with barrier(tar, bar.at[1]):
+                asends = apart.start(me_s, a2a_in, a2a_out, asend, arecv)
         # 10. q rotation under the exchange
         for i in range(hl):
             qrot_v[i] = rotate_stage.rotate_rows(q_v[i], hmat)
         # 11.
-        apart.finish(me_s, a2a_out, arecv, asends)
+        if "noa2a" not in _PROBE:
+            apart.finish(me_s, a2a_out, arecv, asends)
         # 12. fused DCP attention (the lanes' lists merged in the body)
         for c in (w_lp, w_ll, w_base, w_had):
             c.wait()
