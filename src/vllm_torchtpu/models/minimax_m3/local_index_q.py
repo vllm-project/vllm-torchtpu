@@ -31,6 +31,9 @@ from torch import nn
 from vllm.distributed import get_tp_group
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 MARK_ATTR = "_minimax_m3_local_index_q"
 PREPARED_ATTR = "_minimax_m3_local_index_q_prepared"
@@ -145,6 +148,12 @@ def prepare(layer: nn.Module) -> None:
     replace_parameter(layer, "weight", nn.Parameter(w2, requires_grad=False))
     replace_parameter(layer, "weight_scale", nn.Parameter(s2, requires_grad=False))
     layer.__dict__[PREPARED_ATTR] = lanes - 1
+    logger.info_once(
+        "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q=1: qkv_proj %s -> %s (+%d index heads)",
+        tuple(w.shape),
+        tuple(w2.shape),
+        lanes - 1,
+    )
 
 
 def extra_heads(qkv_proj: nn.Module) -> int:
