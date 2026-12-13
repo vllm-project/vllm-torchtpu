@@ -196,6 +196,15 @@ def test_topk_mask_max_k_parity_with_ties():
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
+def _pack_candidates(rows):
+    """Packed candidates, one float32 row per `(candidate logits, candidate
+    ids)` pair: the logits, then the ids."""
+    return torch.tensor(
+        [list(logits) + [float(i) for i in ids] for logits, ids in rows],
+        dtype=torch.float32,
+    )
+
+
 def _fused_candidates_cpu(rows, draft_ids, temps, accept_u, u_all):
     """Run the fused candidate verify-and-sample program eagerly on packed
     candidates: request i's draft row is `rows[i]`, its bonus row
@@ -203,10 +212,7 @@ def _fused_candidates_cpu(rows, draft_ids, temps, accept_u, u_all):
     from vllm_torchtpu.layers.adapter.sample import rejection_sampler as rs
 
     batch = len(draft_ids)
-    packed = torch.tensor(
-        [list(logits) + [float(i) for i in ids] for logits, ids in rows],
-        dtype=torch.float32,
-    )
+    packed = _pack_candidates(rows)
     num_cand = packed.shape[1] // 2
     return rs._fused_spec_verify_and_sample_candidates._torchdynamo_orig_callable(
         packed,
@@ -311,12 +317,9 @@ def test_fused_candidates_synthetic_draws_follow_the_acceptance_schedule():
         ([10.0, 0.0, 0.0, 0.0], [30, 31, 32, 33]),
         ([10.0, 0.0, 0.0, 0.0], [30, 31, 32, 33]),
     ]
-    packed = torch.tensor(
-        [list(logits) + [float(i) for i in ids] for logits, ids in rows]
-    )
     with torch.compiler.set_stance("force_eager"):
         out = sampler.fused_verify_and_sample_candidates(
-            logits=packed,
+            logits=_pack_candidates(rows),
             draft_token_ids=torch.tensor([22, 41, 50], dtype=torch.int32),
             num_draft_tokens=torch.ones(3, dtype=torch.int32),
             bonus_logits_indices=torch.tensor([3, 4, 5], dtype=torch.int32),
@@ -341,12 +344,9 @@ def _fused_candidates_without_draws(rows, draft_ids, top_k):
     it: request i's draft row is `rows[i]` and its bonus row
     `rows[batch + i]`, at T = 1 and the given top_k."""
     batch = len(draft_ids)
-    packed = torch.tensor(
-        [list(logits) + [float(i) for i in ids] for logits, ids in rows]
-    )
     with torch.compiler.set_stance("force_eager"):
         out = RejectionSampler().fused_verify_and_sample_candidates(
-            logits=packed,
+            logits=_pack_candidates(rows),
             draft_token_ids=torch.tensor(draft_ids, dtype=torch.int32),
             num_draft_tokens=torch.ones(batch, dtype=torch.int32),
             bonus_logits_indices=torch.arange(batch, 2 * batch, dtype=torch.int32),

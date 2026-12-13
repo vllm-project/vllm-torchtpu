@@ -14,6 +14,7 @@
 """TPU_GREEDY_TOP_TOKENS: the vocabulary-parallel argmax against the
 full-logits argmax, and when a step may take it."""
 
+import ast
 import contextlib
 import inspect
 import logging
@@ -28,7 +29,7 @@ import torch
 from runner_input_test_utils import _make_sample_runner
 from vllm import SamplingParams
 from vllm import logger as vllm_logger
-from vllm.config import LoRAConfig
+from vllm.config import DeviceConfig, LoRAConfig, VllmConfig, set_current_vllm_config
 from vllm.config.reasoning import ReasoningConfig
 from vllm.lora.layers import (
     BaseLayerWithLoRA,
@@ -37,9 +38,11 @@ from vllm.lora.layers import (
 )
 from vllm.lora.layers import logits_processor as lora_lp_module
 from vllm.model_executor.layers import logits_processor as lp_module
+from vllm.model_executor.layers import vocab_parallel_embedding as vpe
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.sampling_params import StructuredOutputsParams
 
+import vllm_torchtpu
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.lora.torch_punica_tpu import PunicaWrapperTPU
 from vllm_torchtpu.runner import greedy_top_tokens, min_tokens, tpu_runner
@@ -1570,11 +1573,50 @@ def test_sample_tokens_samples_plain_chunks_from_packed_candidates(spec_step):
     assert out.sampled_token_ids == expected
 
 
-def test_head_and_vocab_shard_buffers_are_int32():
-    from vllm.model_executor.layers import vocab_parallel_embedding as vpe
+# Rank 1 of 2 of a vocabulary of 250 base ids and 40 added ids (250-289),
+# padded to 64: its shard holds base ids 128-249, 6 rows of base padding, and
+# added ids 282-289 (rank 0 holds added ids 250-281).
+_VOCAB_SHARD_BOUNDS = {
+    "org_vocab_start_index": 128,
+    "org_vocab_end_index": 250,
+    "num_org_vocab_padding": 6,
+    "added_vocab_start_index": 282,
+    "added_vocab_end_index": 290,
+}
 
-    import vllm_torchtpu
 
+def _vocab_shard(monkeypatch):
+    """That shard's VocabParallelEmbedding, built through the TPU vocab
+    patch."""
+    vllm_torchtpu._patch_vllm_vocab_parallel_embedding()
+    monkeypatch.delenv("TPU_DP_VOCAB_PARALLEL", raising=False)
+    with (
+        patch.object(vpe, "get_tensor_model_parallel_rank", return_value=1),
+        patch.object(vpe, "get_tensor_model_parallel_world_size", return_value=2),
+        set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))),
+    ):
+        return vpe.VocabParallelEmbedding(
+            290, 8, params_dtype=torch.float32, org_num_embeddings=250, padding_size=64
+        )
+
+
+def _vllm_get_masked_input_and_mask():
+    """vLLM's own get_masked_input_and_mask, which the TPU vocab patch
+    replaces on its module: compiled from vLLM's source without its
+    torch.compile decorator, so it runs eagerly and is never the patch."""
+    (fn,) = (
+        node
+        for node in ast.parse(inspect.getsource(vpe)).body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "get_masked_input_and_mask"
+    )
+    fn.decorator_list = []
+    scope = {"torch": torch}
+    exec(compile(ast.Module([fn], type_ignores=[]), vpe.__name__, "exec"), scope)
+    return scope[fn.name]
+
+
+def test_head_and_vocab_shard_buffers_are_int32(monkeypatch):
     vllm_torchtpu._patch_vllm_vocab_parallel_embedding()
 
     head = _HeadShard(torch.zeros((16, 8)), start=16, tp_size=4, num_pad=2)
@@ -1601,6 +1643,49 @@ def test_head_and_vocab_shard_buffers_are_int32():
     assert masked.dtype == torch.int32
     assert masked.tolist() == [0, 0, 1, 0, 0]
     assert mask.tolist() == [True, False, False, True, True]
+
+    # A VocabParallelEmbedding holds its shard's bounds as int32 buffers.
+    layer = _vocab_shard(monkeypatch)
+    assert {
+        name: getattr(layer.shard_indices, name) for name in _VOCAB_SHARD_BOUNDS
+    } == _VOCAB_SHARD_BOUNDS
+    buffers = {name: getattr(layer, name) for name in _VOCAB_SHARD_BOUNDS}
+    assert {name: b.dtype for name, b in buffers.items()} == dict.fromkeys(
+        _VOCAB_SHARD_BOUNDS, torch.int32
+    )
+    assert {name: b.item() for name, b in buffers.items()} == _VOCAB_SHARD_BOUNDS
+
+
+@pytest.mark.parametrize("bounds", ["layer_buffers", "python_ints", "int64_tensors"])
+def test_masked_vocab_ids_are_int32_and_match_vllm(monkeypatch, bounds):
+    """The patched get_masked_input_and_mask takes int64 ids, as an embedding
+    gets them, with the shard's bounds as the layer's buffers, as Python ints
+    or as int64 tensors. It returns int32 ids with the values and the mask of
+    vLLM's own function, for ids below, inside and past the shard's base ids,
+    rank 0's added ids, this shard's added ids and an id past the vocabulary."""
+    layer = _vocab_shard(monkeypatch)
+    # Each id and its row in the shard; None: not an id of this shard.
+    rows = {0: None, 127: None, 128: 0, 200: 72, 249: 121, 250: None}
+    rows |= {281: None, 282: 128, 285: 131, 289: 135, 290: None}
+    ids = torch.tensor(list(rows))
+    args = {
+        "layer_buffers": [getattr(layer, name) for name in _VOCAB_SHARD_BOUNDS],
+        "python_ints": list(_VOCAB_SHARD_BOUNDS.values()),
+        "int64_tensors": [torch.tensor(v) for v in _VOCAB_SHARD_BOUNDS.values()],
+    }[bounds]
+
+    masked, mask = vpe.get_masked_input_and_mask(ids, *args)
+    vllm_masked, vllm_mask = _vllm_get_masked_input_and_mask()(
+        ids, *_VOCAB_SHARD_BOUNDS.values()
+    )
+
+    # vLLM's function keeps the ids' int64; the patched one returns int32.
+    assert ids.dtype == vllm_masked.dtype == torch.int64
+    assert masked.dtype == torch.int32
+    assert masked.tolist() == vllm_masked.tolist()
+    assert mask.tolist() == vllm_mask.tolist()
+    assert masked.tolist() == [0 if row is None else row for row in rows.values()]
+    assert mask.tolist() == [row is None for row in rows.values()]
 
 
 def _fused_candidate_block_inputs(blocks: int):
