@@ -177,6 +177,93 @@ def _patch_vllm_mamba_split_scheduler_block_size() -> None:
     logger.info("Applied TPU patch: align Mamba prefill splits to scheduler blocks.")
 
 
+def _patch_vllm_mamba_passed_state_keys() -> None:
+    """Keeps a Mamba block a chunk ran past out of the prefix cache.
+
+    In mamba "align" mode a chunk that starts mid-block reads its initial state
+    from that block's column, and the worker writes state only at the internal
+    prefill checkpoint and at the chunk's last token. When an internal
+    checkpoint lets the chunk run past that block's boundary (the scheduler
+    then drops the boundary stop), the column keeps the initial state, yet
+    `MambaManager.cache_blocks` publishes it under the full-block hash, and a
+    later request hitting there resumes from the wrong state. This happens
+    whenever the prefix-cache hash unit is finer than the Mamba block, which
+    is how page-sized hits under PCP work. The patch moves the cached-block
+    count past that column before caching, as the upstream fix does.
+
+    TODO(https://github.com/vllm-project/vllm/pull/60888): remove once the
+    pin has it (vllm-project/vllm#65264).
+    """
+    import functools
+    import inspect
+
+    from vllm.utils.math_utils import cdiv
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+
+    if getattr(MambaManager.cache_blocks, "_tpu_passed_state_keys_patch", False):
+        return
+    if "_passed_initial_state_idx" in MambaManager.cache_blocks.__code__.co_names:
+        return
+
+    original_get_num_blocks = MambaManager.get_num_blocks_to_allocate
+    original_cache_blocks = MambaManager.cache_blocks
+    original_pop_blocks = MambaManager.pop_blocks_for_free
+    get_num_blocks_signature = inspect.signature(original_get_num_blocks)
+
+    def passed_columns(manager) -> dict[str, int]:
+        return manager.__dict__.setdefault("_tpu_passed_initial_state_idx", {})
+
+    @functools.wraps(original_get_num_blocks)
+    def get_num_blocks_to_allocate(self, *args, **kwargs):
+        num_blocks = original_get_num_blocks(self, *args, **kwargs)
+        if self.mamba_cache_mode != "align":
+            return num_blocks
+        bound = get_num_blocks_signature.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        arguments = bound.arguments
+        if arguments["apply_admission_cap"]:
+            return num_blocks
+        request_id = arguments["request_id"]
+        start = arguments["total_computed_tokens"]
+        # Align mode schedules Mamba blocks for the main model's tokens only.
+        end = arguments["num_tokens_main_model"]
+        initial_state_idx = (start - 1) // self.block_size
+        if start % self.block_size and cdiv(end, self.block_size) - 1 > (
+            initial_state_idx
+        ):
+            passed_columns(self)[request_id] = initial_state_idx
+        else:
+            passed_columns(self).pop(request_id, None)
+        return num_blocks
+
+    @functools.wraps(original_cache_blocks)
+    def cache_blocks(self, request, num_tokens, *args, **kwargs):
+        if self.mamba_cache_mode == "align":
+            request_id = request.request_id
+            passed_idx = passed_columns(self).pop(request_id, None)
+            if (
+                passed_idx is not None
+                and self.num_cached_block.get(request_id, 0) == passed_idx
+                and num_tokens // self.block_size > passed_idx
+            ):
+                self.num_cached_block[request_id] = passed_idx + 1
+        return original_cache_blocks(self, request, num_tokens, *args, **kwargs)
+
+    @functools.wraps(original_pop_blocks)
+    def pop_blocks_for_free(self, request_id):
+        passed_columns(self).pop(request_id, None)
+        return original_pop_blocks(self, request_id)
+
+    # pyrefly: ignore[missing-attribute]
+    cache_blocks._tpu_passed_state_keys_patch = True
+    MambaManager.get_num_blocks_to_allocate = get_num_blocks_to_allocate
+    MambaManager.cache_blocks = cache_blocks
+    MambaManager.pop_blocks_for_free = pop_blocks_for_free
+    logger.info(
+        "Applied TPU patch: no prefix-cache key on a Mamba block a chunk ran past."
+    )
+
+
 def _patch_vllm_aot_compile_cache_key() -> None:
     """Include the TPU compiler hash, and the trace ordinal, in vLLM's outer
     AOT cache key."""

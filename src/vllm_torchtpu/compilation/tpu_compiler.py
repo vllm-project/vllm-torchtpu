@@ -434,10 +434,10 @@ def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
             "num_gpu_blocks": cache_config.num_gpu_blocks,
         },
         # The GDN op traces with prefill checkpoint operands or with constant
-        # None inputs depending on this gate. Its inputs (prefix_match_unit,
-        # mamba_cache_mode, the PCP and DCP sizes, TPU_GDN_PREFILL_CHECKPOINT)
-        # are hashed only through the outcome, so changing one of them without
-        # flipping the gate keeps the cache.
+        # None inputs depending on this gate. Its inputs (mamba_cache_mode, the
+        # DCP size, TPU_GDN_PREFILL_CHECKPOINT) are hashed only through the
+        # outcome, so changing one of them without flipping the gate keeps the
+        # cache.
         "gdn_prefill_checkpoint": prefill_checkpoint_enabled(vllm_config),
         "scheduler": {
             "max_model_len": vllm_config.model_config.max_model_len,

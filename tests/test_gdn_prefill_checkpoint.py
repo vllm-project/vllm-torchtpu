@@ -13,6 +13,7 @@
 # limitations under the License.
 """Verifies that worker GDN prefill checkpoints match MambaManager reservations."""
 
+import inspect
 from types import SimpleNamespace
 
 import numpy as np
@@ -25,8 +26,12 @@ from mamba_manager_test_utils import (
     run_scenario,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
-from vllm_torchtpu import _patch_vllm_mamba_split_scheduler_block_size
+from vllm_torchtpu import (
+    _patch_vllm_mamba_passed_state_keys,
+    _patch_vllm_mamba_split_scheduler_block_size,
+)
 from vllm_torchtpu.gdn_pool_layout import (
     PrefillCheckpointUnits,
     prefill_checkpoint_enabled,
@@ -137,24 +142,27 @@ def test_checkpoints_need_align_mode_the_unified_pool_and_no_dcp(default_pool, c
 
 
 @pytest.mark.parametrize(
-    ("prefix_match_unit", "mamba_block_size", "pcp", "enabled"),
+    ("prefix_match_unit", "mamba_block_size", "pcp"),
     [
-        (None, 384, 8, True),
-        (3072, 384, 8, True),
-        (1536, 384, 8, False),
-        (128, 1024, 1, False),
-        (1024, 1024, 1, True),
+        (None, 384, 8),
+        (3072, 384, 8),
+        # Page-sized hits inside the logical block of 384 x PCP.
+        (384, 384, 2),
+        (384, 384, 8),
+        (1536, 384, 8),
+        (128, 1024, 1),
+        (1024, 1024, 1),
     ],
 )
-def test_checkpoints_need_a_hash_block_covering_the_mamba_block(
-    default_pool, prefix_match_unit, mamba_block_size, pcp, enabled
+def test_checkpoints_stay_on_for_any_hash_unit(
+    default_pool, prefix_match_unit, mamba_block_size, pcp
 ):
     config = _vllm_config(
         prefix_match_unit=prefix_match_unit,
         mamba_block_size=mamba_block_size,
         prefill_context_parallel_size=pcp,
     )
-    assert prefill_checkpoint_enabled(config) is enabled
+    assert prefill_checkpoint_enabled(config)
 
 
 def test_checkpoints_follow_the_unified_pool_override(default_pool):
@@ -186,6 +194,16 @@ def scheduler_split(monkeypatch):
 @pytest.fixture
 def upstream_block_pool(monkeypatch):
     pin_upstream_block_pool(monkeypatch)
+
+
+@pytest.fixture
+def passed_state_keys(monkeypatch):
+    """Installs `_patch_vllm_mamba_passed_state_keys` on the upstream methods."""
+    for name in ("get_num_blocks_to_allocate", "cache_blocks", "pop_blocks_for_free"):
+        monkeypatch.setattr(
+            MambaManager, name, inspect.unwrap(getattr(MambaManager, name))
+        )
+    _patch_vllm_mamba_passed_state_keys()
 
 
 def _geometry(drop_eagle_block: bool, num_speculative_blocks: int) -> Geometry:
@@ -250,6 +268,7 @@ def _reservations(lockstep: Lockstep, request) -> tuple[list, list]:
 def test_worker_offsets_match_manager_reservations(
     scheduler_split,
     upstream_block_pool,
+    passed_state_keys,
     num_tokens,
     drop_eagle_block,
     num_speculative_blocks,
@@ -275,6 +294,7 @@ def test_worker_offsets_match_manager_reservations(
 def test_worker_table_matches_manager_after_a_prefix_hit(
     scheduler_split,
     upstream_block_pool,
+    passed_state_keys,
     drop_eagle_block,
     num_speculative_blocks,
     hit_tokens,
@@ -297,7 +317,7 @@ def test_worker_table_matches_manager_after_a_prefix_hit(
 
 @pytest.mark.parametrize("num_speculative_blocks", [1, 2])
 def test_worker_skips_chunks_the_manager_did_not_reserve(
-    scheduler_split, upstream_block_pool, num_speculative_blocks
+    scheduler_split, upstream_block_pool, passed_state_keys, num_speculative_blocks
 ):
     """Under vLLM #59175 with retention=0, MambaManager only reserves a
     checkpoint on the final prefill chunk. From the second chunk on, the
@@ -322,7 +342,14 @@ def test_worker_skips_chunks_the_manager_did_not_reserve(
 
 GEOMETRIES = [
     Geometry(block, hash_block, spec_blocks, eagle, budget, retention)
-    for block, hash_block in [(3072, 3072), (1024, 128), (2048, 1024)]
+    # (768, 384) and (3072, 384): 384-token pages under PCP2 and PCP8.
+    for block, hash_block in [
+        (3072, 3072),
+        (1024, 128),
+        (2048, 1024),
+        (768, 384),
+        (3072, 384),
+    ]
     for spec_blocks in (0, 1, 2)
     for eagle in (True, False)
     for budget in (16384, 8192, 4096)
@@ -332,7 +359,7 @@ GEOMETRIES = [
 
 @pytest.mark.parametrize("geometry", GEOMETRIES, ids=str)
 def test_worker_and_manager_agree_in_random_prefills(
-    scheduler_split, upstream_block_pool, geometry
+    scheduler_split, upstream_block_pool, passed_state_keys, geometry
 ):
     """Fuzzes prompts, two copies at once, decode steps and prefix-hit
     resends (same prompt, a prefix, an extension, another prompt). Every step
@@ -341,3 +368,72 @@ def test_worker_and_manager_agree_in_random_prefills(
     boundary-state offload offer names a block holding its key's state."""
     for seed in range(2):
         run_scenario(Lockstep(geometry, scheduler_split), seed)
+
+
+# Page-sized hits under PCP: the hash unit is the 384-token rank-local block,
+# the Mamba block is the logical block of 384 x PCP.
+
+
+@pytest.mark.parametrize("pcp", [1, 2, 4, 8])
+@pytest.mark.parametrize("eagle", [False, True])
+def test_prefix_hits_land_on_pages_at_every_pcp(
+    scheduler_split, upstream_block_pool, passed_state_keys, pcp, eagle
+):
+    block = RANK_BLOCK * pcp
+    hits = {}
+    for hash_block in (block, RANK_BLOCK):
+        geometry = Geometry(block, hash_block, int(eagle), eagle, BUDGET, 0)
+        lockstep = Lockstep(geometry, scheduler_split)
+        first = make_request("first", _token_ids(5000), hash_block)
+        lockstep.prefill(first)
+        lockstep.free(first)
+        # The same prompt extended past its end.
+        resend = make_request("resend", _token_ids(7000), hash_block)
+        hits[hash_block] = lockstep.admit(resend)
+        lockstep.prefill(resend)
+    # The prompt end's checkpoint: the last unit below token 4999, one unit
+    # lower when EAGLE drops the trailing unit.
+    page_hit = 4992 - RANK_BLOCK * eagle
+    assert hits[RANK_BLOCK] == page_hit
+    assert hits[RANK_BLOCK] % RANK_BLOCK == 0
+    block_hit = 4999 // block * block - block * eagle
+    assert hits[block] == max(block_hit, 0)
+
+
+def test_page_hit_mid_block_keeps_the_passed_block_out_of_the_cache(
+    scheduler_split, upstream_block_pool, passed_state_keys
+):
+    """vllm-project/vllm#65264 at PCP2: a 768-token logical block, 384 pages."""
+    geometry = Geometry(768, RANK_BLOCK, 0, False, BUDGET, None)
+    lockstep = Lockstep(geometry, scheduler_split)
+    first = make_request("first", _token_ids(1200), RANK_BLOCK)
+    assert lockstep.prefill(first) == [(0, 1200)]
+    lockstep.free(first)
+    # 1152 is inside logical block 1 (768..1536). The checkpoint at 2688 lets
+    # the chunk run past 1536, so the block holding the 1152 state must not be
+    # keyed at 1536 (the harness asserts every Mamba key after each step).
+    second = make_request("second", _token_ids(3000), RANK_BLOCK)
+    assert lockstep.admit(second) == 1152
+    ((_, start, end),) = lockstep.step([second])
+    assert (start, end) == (1152, 3000)
+    lockstep.free(second)
+    third = make_request("third", _token_ids(1700), RANK_BLOCK)
+    assert lockstep.admit(third) == 1152
+
+
+def test_page_hit_mid_block_without_the_patch_keys_a_wrong_state(
+    scheduler_split, upstream_block_pool, monkeypatch
+):
+    for name in ("get_num_blocks_to_allocate", "cache_blocks", "pop_blocks_for_free"):
+        monkeypatch.setattr(
+            MambaManager, name, inspect.unwrap(getattr(MambaManager, name))
+        )
+    geometry = Geometry(768, RANK_BLOCK, 0, False, BUDGET, None)
+    lockstep = Lockstep(geometry, scheduler_split)
+    first = make_request("first", _token_ids(1200), RANK_BLOCK)
+    lockstep.prefill(first)
+    lockstep.free(first)
+    second = make_request("second", _token_ids(3000), RANK_BLOCK)
+    assert lockstep.admit(second) == 1152
+    with pytest.raises(AssertionError, match="over the wrong state"):
+        lockstep.step([second])
