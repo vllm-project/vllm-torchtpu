@@ -60,9 +60,10 @@ def dsa_gather_cpu_interpret(
     last row (the SparseCore leaves other finite rows there). With
     `window_nope_skip` the nope rows of streams flagged `WINDOW_NOPE_SKIP`
     are poisoned (the SparseCore writes nothing there). It re-derives the live
-    bound and occupancy math of the SparseCore gather. It only needs to be self-consistent: tests
-    compare two kernel paths that both read through this stand-in, so drift in
-    its live-bound math cannot hide a word-layout or merge bug.
+    bound and occupancy math of the SparseCore gather. It only needs to be
+    self-consistent: tests compare two kernel paths that both read through this
+    stand-in, so drift in its live-bound math cannot hide a word-layout or
+    merge bug.
     """
     if out_size is None:
         out_size = indices.size
