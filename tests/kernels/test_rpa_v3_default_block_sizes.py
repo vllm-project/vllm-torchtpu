@@ -26,6 +26,9 @@ from vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel import (
     get_default_block_sizes,
     validate_block_sizes,
 )
+from vllm_torchtpu.layers.core.attention_interface import (
+    sharded_ragged_paged_attention,
+)
 
 
 def test_validate_block_sizes_valid():
@@ -87,12 +90,16 @@ def _build_tpu_v3_test_inputs(
     hist_v = (
         rng.standard_normal((kv_len - q_len, num_kv_heads, head_dim)) * 0.5
     ).astype(np.float32)
+    # Give V O(1) contrast across the 2240-row v7x boundary so both an all-zero
+    # output and out-of-bounds reads in the unfixed (2240, 896) loop fail atol=2e-2.
+    hist_v[:2240] += 1.0
+    hist_v[2240:] -= 1.0
     new_k = (rng.standard_normal((q_len, num_kv_heads, head_dim)) * 0.5).astype(
         np.float32
     )
     new_v = (rng.standard_normal((q_len, num_kv_heads, head_dim)) * 0.5).astype(
         np.float32
-    )
+    ) - 1.0
 
     cache_shape = rpa_v3_kernel.get_kv_cache_shape(
         total_pages, page_size, num_kv_heads, head_dim, dtype
@@ -293,11 +300,6 @@ def test_get_default_block_sizes_v7_small_max_kv_alignment():
 @pytest.mark.parametrize("kv_block_cap", [256, 512, 1024, 1176, 1200, 1500, 2048])
 def test_speculative_decoding_draft_cap_divisibility(page_size, kv_block_cap):
     """Verify sharded_ragged_paged_attention draft capping preserves validity."""
-    pytest.importorskip("torch_tpu")
-    from vllm_torchtpu.layers.core.attention_interface import (
-        sharded_ragged_paged_attention,
-    )
-
     captured: dict[str, tuple[int, int, int, int]] = {}
 
     def stub_rpa(q, k, v, kv_cache, *args, **kwargs):
@@ -334,13 +336,17 @@ def test_speculative_decoding_draft_cap_divisibility(page_size, kv_block_cap):
             attention_chunk_size=128,
             rpa_func=stub_rpa,
             shard=False,
+            chunk_prefill_size=2048,
             kv_block_cap=kv_block_cap,
         )
 
+    cap_tokens = max(page_size, (kv_block_cap // page_size) * page_size)
     for key in ("d_block_sizes", "m_block_sizes", "p_block_sizes"):
         bs = captured[key]
         validate_block_sizes(bs, page_size=page_size, prefix=key)
         _, bkv_sz, _, bkv_csz = bs
+        assert bkv_sz <= cap_tokens
+        assert bkv_csz <= cap_tokens
         assert bkv_sz % bkv_csz == 0
         assert bkv_sz % page_size == 0
         assert bkv_csz % page_size == 0
