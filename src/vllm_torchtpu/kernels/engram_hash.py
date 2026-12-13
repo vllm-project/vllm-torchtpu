@@ -224,16 +224,53 @@ def engram_prep(
     dead_id: int,
     sentinel: int,
     tiles: bool,
+    kernel: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """The decode Engram preparation as one program.
 
     Derives the slot-cache slots (v2 ``_cache_slots`` in int32), writes the
     mapped token ids there, then hashes (``engram_hash`` with the dead masks
     derived from ``sentinel``). Returns the written cache, the hash ids and
-    the keep mask ``input_ids != sentinel``.
+    the keep mask ``input_ids != sentinel``. With ``kernel`` and ``tiles``,
+    shapes the Pallas kernel supports run as that one kernel.
     """
+    from vllm_torchtpu.kernels.deepseek_v41 import engram_prep as prep_kernel
     from vllm_torchtpu.kernels.deepseek_v41.tile_scatter import tile_scatter
 
+    if (
+        kernel
+        and tiles
+        and prep_kernel.supported(
+            token_map,
+            limbs,
+            primes,
+            cache,
+            input_ids,
+            query_start_loc,
+            lookback_token_ids,
+            block_tables,
+            num_reqs,
+            lookback_depth,
+        )
+    ):
+        return prep_kernel.engram_prep_kernel(
+            token_map,
+            limbs,
+            primes,
+            offsets,
+            cache,
+            input_ids,
+            positions,
+            query_start_loc,
+            lookback_token_ids,
+            block_tables,
+            num_reqs=num_reqs,
+            lookback_depth=lookback_depth,
+            block_size=block_size,
+            pad_id=pad_id,
+            dead_id=dead_id,
+            sentinel=sentinel,
+        )
     count = input_ids.shape[0]
     input_ids = input_ids.astype(jnp.int32)
     positions = positions.astype(jnp.int32)

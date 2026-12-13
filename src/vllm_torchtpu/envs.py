@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_ENGRAM_TILE_SCATTER: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_FUSED_PREP: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_PREP_EMBEDS: bool = True
+    TPU_DEEPSEEK_V41_ENGRAM_PREP_KERNEL: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_PALLAS_GATE: bool = True
     TPU_DEEPSEEK_V41_IMPL: str = "v2"
     TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD: bool = False
@@ -523,6 +524,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # device program fewer per decode step. Same embedding rows.
     "TPU_DEEPSEEK_V41_ENGRAM_PREP_EMBEDS": env_bool(
         "TPU_DEEPSEEK_V41_ENGRAM_PREP_EMBEDS", default=True
+    ),
+    # With the fused prep and the tile scatter: run a decode step's fused prep
+    # (up to 32 tokens) as one Pallas kernel (kernels/deepseek_v41/
+    # engram_prep.py) instead of ~70 XLA ops. Same hashes and cache contents.
+    "TPU_DEEPSEEK_V41_ENGRAM_PREP_KERNEL": env_bool(
+        "TPU_DEEPSEEK_V41_ENGRAM_PREP_KERNEL", default=True
     ),
     # Gate the Engram value into the hc streams with one Pallas pass
     # (kernels/deepseek_v41/engram_gate.py) instead of XLA's FP32 [T, M, D]
