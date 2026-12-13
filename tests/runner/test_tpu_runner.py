@@ -2883,6 +2883,13 @@ class TestReadOffsetsClearedOnReallocation:
                 torch.stack(groups, dim=0),
             )[1],
         )
+        resets = []
+        real_reset = tr_mod._reset_read_offsets
+        monkeypatch.setattr(
+            tr_mod,
+            "_reset_read_offsets",
+            lambda *args: (resets.append(args), real_reset(*args))[1],
+        )
         runner = self._make_runner()
         g0 = torch.tensor([5, 6], dtype=torch.int32)
         g1 = torch.tensor([1, 2], dtype=torch.int32)
@@ -2897,8 +2904,13 @@ class TestReadOffsetsClearedOnReallocation:
             _stacked_mamba_groups_ids=(id(g0), id(g1)),
         )
         runner._attn_metadata_builder_ctx = ctx
+        runner.mamba_slot_read_offsets[[1, 2, 5, 6]] = 3
         runner._reset_read_offsets_for_new_requests(0, 2)
         assert stack_calls == []
+        # The reset still ran, on the cached stack, and cleared both groups.
+        assert len(resets) == 1
+        assert resets[0][2] is pre_stacked
+        assert runner.mamba_slot_read_offsets[[1, 2, 5, 6]].tolist() == [0] * 4
 
 
 class TestUnifiedReadOffsetMigration:
