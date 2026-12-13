@@ -108,21 +108,45 @@ def test_prepare_gather_indices_pads_use_hash(use_page_table):
     assert ok, f"pad page chi2={chi2:.1f}"
 
 
+def _physical_rows_oracle(page_indices, topk_idx, seq_ids, num_seqs, page_size, pages):
+    """Page-table lookup per valid slot, `scatter_padding_slots` per -1 slot."""
+    table = page_indices.reshape(num_seqs, -1)
+    pps = table.shape[1]
+    logical = np.clip(np.floor_divide(topk_idx, page_size), 0, pps - 1)
+    rows = table[seq_ids[:, None], logical] * page_size + np.mod(topk_idx, page_size)
+    flat = np.arange(topk_idx.size, dtype=np.int32).reshape(topk_idx.shape)
+    pad_page, pad_offset = sparse_mla.scatter_padding_slots(
+        jnp.asarray(flat), pages, page_size
+    )
+    pad_rows = np.asarray(pad_page) * page_size + np.asarray(pad_offset)
+    return np.where(topk_idx == -1, pad_rows, rows)
+
+
 @pytest.mark.parametrize(
-    "lens, pages_per_seq, max_context",
+    "lens, pages_per_seq, max_context, page_size, topk, live_prefix",
     [
         # Subtiles that straddle requests, and a ragged token tail.
-        ((100, 3, 120, 33, 0), 300, 300 * 256),
+        ((100, 3, 120, 33, 0), 300, 300 * 256, 256, 256, False),
         # Long contexts: every page-table chunk of the row is reachable.
-        ((40, 24), 4096, 4096 * 256),
-        ((7, 30, 3), 64, 64 * 256),
+        ((40, 24), 4096, 4096 * 256, 256, 256, False),
+        ((7, 30, 3), 64, 64 * 256, 256, 256, False),
+        # DCP-style rows: live slots first, a -1 tail (whole columns of padding).
+        ((3, 1, 250), 1024, 1024 * 512, 512, 2048, True),
+        # A page size that is not a power of two; top-k not a multiple of 128.
+        ((50, 13), 200, 200 * 100, 100, 200, False),
+        # A decode batch smaller than one subtile.
+        ((1, 1, 1), 512, 512 * 256, 256, 512, True),
     ],
 )
-def test_gather_page_ids_matches_page_table_lookup(lens, pages_per_seq, max_context):
+def test_physical_rows_matches_page_table_lookup(
+    lens, pages_per_seq, max_context, page_size, topk, live_prefix
+):
     rng = np.random.default_rng(0)
-    num_seqs, topk = len(lens), 256
+    num_seqs, total_num_pages = len(lens), 22843
     num_tokens = sum(lens) + 5  # padding tokens past the last request
-    page_indices = rng.integers(0, 22843, num_seqs * pages_per_seq).astype(np.int32)
+    page_indices = rng.integers(0, total_num_pages, num_seqs * pages_per_seq).astype(
+        np.int32
+    )
     seq_ids = np.asarray(
         jnp.repeat(
             jnp.arange(num_seqs), jnp.asarray(lens), total_repeat_length=num_tokens
@@ -130,14 +154,19 @@ def test_gather_page_ids_matches_page_table_lookup(lens, pages_per_seq, max_cont
     )
     context = rng.integers(1, max_context + 1, num_seqs)
     topk_idx = rng.integers(-1, context[seq_ids][:, None], (num_tokens, topk))
-    seq_page_ids = (topk_idx // 256).astype(np.int32)
+    if live_prefix:
+        live = rng.integers(0, topk + 1, num_tokens)
+        topk_idx = np.where(np.arange(topk) < live[:, None], np.abs(topk_idx), -1)
+    topk_idx = topk_idx.astype(np.int32)
 
     def run():
-        return sparse_mla.gather_page_ids(
+        return sparse_mla.physical_rows(
             jnp.asarray(page_indices),
-            jnp.asarray(seq_page_ids),
+            jnp.asarray(topk_idx),
             jnp.asarray(seq_ids),
             num_seqs,
+            page_size=page_size,
+            total_num_pages=total_num_pages,
             block_tokens=64,
         )
 
@@ -146,6 +175,7 @@ def test_gather_page_ids_matches_page_table_lookup(lens, pages_per_seq, max_cont
     else:
         with pltpu.force_tpu_interpret_mode():
             got = run()
-    table = page_indices.reshape(num_seqs, pages_per_seq)
-    want = table[seq_ids[:, None], np.clip(seq_page_ids, 0, pages_per_seq - 1)]
+    want = _physical_rows_oracle(
+        page_indices, topk_idx, seq_ids, num_seqs, page_size, total_num_pages
+    )
     np.testing.assert_array_equal(np.asarray(got), want)
