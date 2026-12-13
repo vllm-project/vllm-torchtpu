@@ -36,6 +36,9 @@ MAX_N_PAD = 32768
 MAX_CAND = 16
 
 _THREEFRY_C240 = 0x1BD11BDA
+# vp_post_topp_race_and_mass's per-call inputs as vregs: the four raw key
+# words, then num_org, vocab_start and the shard width.
+_RACE_META = 7
 _THREEFRY_ROTS = (13, 15, 26, 6, 17, 29, 16, 24)
 _INV_2POW24 = 1.0 / 16777216.0
 
@@ -415,13 +418,14 @@ def _kernel_post_topp_race_and_mass(
     p_ref,
     thr_ref,
     excl_ref,
-    smem_ref,
+    meta_ref,
     draft_ref,
     mass_ref,
     rval_ref,
     ridx_ref,
     *,
     block_n: int,
+    n_half: int,
 ):
     i = pl.program_id(0)
     j = pl.program_id(1)
@@ -437,12 +441,19 @@ def _kernel_post_topp_race_and_mass(
         rval_ref[...] = neg_inf
         ridx_ref[...] = z_i32
 
-    num_org_vec = jnp.full((SUBLANE_F32, LANE), smem_ref[0], dtype=jnp.int32)
-    k0_vec = jnp.full((SUBLANE_F32, LANE), smem_ref[2], dtype=jnp.int32)
-    k1_vec = jnp.full((SUBLANE_F32, LANE), smem_ref[3], dtype=jnp.int32)
-    k2_vec = jnp.full((SUBLANE_F32, LANE), smem_ref[4], dtype=jnp.int32)
-    ctr_base_scalar = smem_ref[5] + j * (block_n // 2)
-    ctr_base_vec = jnp.full((SUBLANE_F32, LANE), ctr_base_scalar, dtype=jnp.int32)
+    def meta(k):  # input value k as a full vreg
+        return meta_ref[k * SUBLANE_F32 : (k + 1) * SUBLANE_F32, :]
+
+    # The key words and the first counter, derived in vregs: the same int32
+    # ops the wrapper's fallback path runs on scalars.
+    k0_vec = jnp.bitwise_xor(jnp.left_shift(meta(0), jnp.int32(9)), meta(1))
+    k1_vec = jnp.bitwise_xor(jnp.left_shift(meta(2), jnp.int32(9)), meta(3))
+    k2_vec = jnp.bitwise_xor(jnp.bitwise_xor(k0_vec, k1_vec), jnp.int32(_THREEFRY_C240))
+    num_org_vec = meta(4)
+    # vocab_start // max(width, 1); both are non-negative, so lax.div's
+    # truncation is the floor division the wrapper's fallback path does.
+    shard_index = jax.lax.div(meta(5), jnp.maximum(meta(6), jnp.int32(1)))
+    ctr_base_vec = shard_index * jnp.int32(n_half) + j * (block_n // 2)
     col_base_vec = jnp.full((SUBLANE_F32, LANE), j * block_n, dtype=jnp.int32)
     row_base_vec = jnp.full((SUBLANE_F32, LANE), i * SUBLANE_F32, dtype=jnp.int32)
 
@@ -500,7 +511,9 @@ def _build_post_topp_race_and_mass(m_pad: int, n_pad: int):
     block_n = n_pad
     num_row_blocks = m_pad // SUBLANE_F32
     num_col_blocks = n_pad // block_n
-    kern = functools.partial(_kernel_post_topp_race_and_mass, block_n=block_n)
+    kern = functools.partial(
+        _kernel_post_topp_race_and_mass, block_n=block_n, n_half=n_pad // 2
+    )
     return pl.pallas_call(
         kern,
         out_shape=(
@@ -514,7 +527,7 @@ def _build_post_topp_race_and_mass(m_pad: int, n_pad: int):
             pl.BlockSpec((SUBLANE_F32, block_n), lambda i, j: (i, j)),
             pl.BlockSpec((SUBLANE_F32, LANE), lambda i, j: (i, 0)),
             pl.BlockSpec((SUBLANE_F32, LANE), lambda i, j: (i, 0)),
-            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec((_RACE_META * SUBLANE_F32, LANE), lambda i, j: (0, 0)),
         ],
         out_specs=(
             pl.BlockSpec((SUBLANE_F32, LANE), lambda i, j: (i, 0)),
@@ -540,16 +553,15 @@ def vp_post_topp_race_and_mass(
     m, n_pad = probs_pad.shape
     half_pad = n_pad // 2
     kb = rng_key.astype(jnp.int32)
-    k0 = jnp.bitwise_xor(jnp.left_shift(kb[0], jnp.int32(9)), kb[1])
-    k1 = jnp.bitwise_xor(jnp.left_shift(kb[2], jnp.int32(9)), kb[3])
-    k2 = jnp.bitwise_xor(jnp.bitwise_xor(k0, k1), jnp.int32(_THREEFRY_C240))
-
-    num_org = meta[0].astype(jnp.int32)
-    vocab_start = meta[1].astype(jnp.int32)
-    shard_width = jnp.maximum(meta[2].astype(jnp.int32), jnp.int32(1))
-    counter_start = (vocab_start // shard_width) * jnp.int32(half_pad)
 
     if m == 0 or n_pad == 0 or n_pad % 256 != 0 or n_pad > MAX_N_PAD:
+        k0 = jnp.bitwise_xor(jnp.left_shift(kb[0], jnp.int32(9)), kb[1])
+        k1 = jnp.bitwise_xor(jnp.left_shift(kb[2], jnp.int32(9)), kb[3])
+        k2 = jnp.bitwise_xor(jnp.bitwise_xor(k0, k1), jnp.int32(_THREEFRY_C240))
+        num_org = meta[0].astype(jnp.int32)
+        vocab_start = meta[1].astype(jnp.int32)
+        shard_width = jnp.maximum(meta[2].astype(jnp.int32), jnp.int32(1))
+        counter_start = (vocab_start // shard_width) * jnp.int32(half_pad)
         row_ids_i32 = jnp.arange(m, dtype=jnp.int32)[:, None]
         col_ctr_i32 = counter_start + jnp.arange(
             max(1, (n_pad + 1) // 2), dtype=jnp.int32
@@ -599,18 +611,15 @@ def vp_post_topp_race_and_mass(
     )
     thr_in = jnp.broadcast_to(thr_pad, (m_pad, LANE))
     excl_in = jnp.broadcast_to(excl_pad, (m_pad, LANE))
-    smem_i32 = jnp.stack(
-        [
-            num_org,
-            vocab_start,
-            k0,
-            k1,
-            k2,
-            counter_start,
-        ]
-    )
+    # The raw key words and meta as full vregs, by vector ops alone: the key
+    # words come out of the in-graph RNG as a vector, and deriving the scalars
+    # here put a vector-to-scalar round trip ahead of the kernel.
+    raw = jnp.concatenate([kb, meta[:3].astype(jnp.int32)])
+    meta_in = jnp.broadcast_to(
+        raw[:, None, None], (_RACE_META, SUBLANE_F32, LANE)
+    ).reshape(_RACE_META * SUBLANE_F32, LANE)
     draft_2d, mass_2d, rval_2d, ridx_2d = _build_post_topp_race_and_mass(m_pad, n_pad)(
-        p_in, thr_in, excl_in, smem_i32
+        p_in, thr_in, excl_in, meta_in
     )
     draft_prob = jnp.sum(draft_2d[:m], axis=-1, keepdims=True)
     kept_mass = jnp.sum(mass_2d[:m], axis=-1, keepdims=True)
@@ -623,7 +632,7 @@ def vp_post_topp_race_and_mass(
         keepdims=True,
     )
     win_idx = jnp.where(race_max == -jnp.inf, jnp.int32(0), win_idx)
-    race_gid = (win_idx + vocab_start).astype(jnp.float32)
+    race_gid = (win_idx + meta[1:2].astype(jnp.int32)).astype(jnp.float32)
     return jnp.concatenate([draft_prob, kept_mass, race_max, race_gid], axis=-1)
 
 
