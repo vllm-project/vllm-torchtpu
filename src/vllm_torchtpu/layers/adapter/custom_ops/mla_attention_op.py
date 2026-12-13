@@ -1509,6 +1509,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
         qb_overlap_fn = self._qb_overlap_fn() if qb_overlap else None
+        # Chunked layers repeat group ids if they share one kernel, so the
+        # base is part of the shared-op key; unchunked layers still share.
+        group_base = self._chunk_group_base if chunk_tokens else None
 
         def _streamidx_topk_impl(
             q_bytes: jax.Array,  # uint8 view of fp8 q [num_tokens, H, D]
@@ -1601,7 +1604,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
-                scheduling_group_base=self._chunk_group_base,
+                scheduling_group_base=group_base,
                 **overlap,
             )
             if qb_args:
@@ -1697,6 +1700,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 envs.TPU_SC_TOPK_COOP_V2,
                 envs.TPU_SC_TOPK_ONE_SUBCORE_CAPACITY,
                 qb_overlap_fn,
+                group_base,
             ),
             build_op,
         )

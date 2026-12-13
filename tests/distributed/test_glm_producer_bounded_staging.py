@@ -78,7 +78,7 @@ PAGE_BYTES = {0: 1_462_272, 1: 1_575_936, 2: 1_542_144}
 ARENA_BYTES = {0: 11_978_932_224, 1: 12_910_067_712, 2: 12_633_243_648}
 SCOPE = (
     "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING=1 covers Raiden GLM producers "
-    "that are TP1 / PCP1 / DCP1 pipeline stages only"
+    "that are pipeline stages with PCP1 and TP1 / DCP1 or TP == DCP only"
 )
 
 # The run's log check for a flagged PP8 producer at leases=2. Counted
@@ -432,16 +432,20 @@ OUT_OF_SCOPE = {
         "not a pipeline stage",
     ),
     "glm_admission_off": ({}, {"glm": False}, "Raiden GLM admission is off"),
-    "tp2_stage": ({"tp_size": 2}, {}, "tensor_parallel_size=2 within the stage"),
+    "tp2_stage": (
+        {"tp_size": 2},
+        {},
+        "tensor_parallel_size=2 and decode_context_parallel_size=1 within the stage",
+    ),
+    "tp4_dcp2_stage": (
+        {"tp_size": 4, "dcp_size": 2},
+        {},
+        "tensor_parallel_size=4 and decode_context_parallel_size=2 within the stage",
+    ),
     "pcp2_stage": (
         {"pcp_size": 2},
         {},
         "prefill_context_parallel_size=2 within the stage",
-    ),
-    "dcp2_stage": (
-        {"tp_size": 2, "dcp_size": 2},
-        {},
-        "decode_context_parallel_size=2 within the stage",
     ),
     "qwen": ({}, {"glm": False, "qwen": True}, "Raiden GLM admission is off"),
     "kimi": (
@@ -480,6 +484,24 @@ def test_a_tp1_glm_pipeline_producer_starts_with_the_flag():
         assert worker._glm_producer_bounded_staging_scope_errors() == []
         assert worker._max_request_blocks() == HINT
         assert worker._glm_producer_staging_pages() == HINT
+
+
+@pytest.mark.parametrize("dcp", [2, 4])
+def test_a_tp_eq_dcp_glm_pipeline_producer_starts_with_the_flag(dcp):
+    # Each TP rank is one DCP shard of the stage and holds one page per
+    # scheduler block of PAGE * dcp tokens, so a max-length request touches
+    # HINT / dcp pages of each GLM pool on it.
+    with _env():
+        worker = _worker(pp_size=4, tp_size=dcp, dcp_size=dcp)
+        assert worker._glm_producer_bounded_staging_scope_errors() == []
+        assert worker._glm_producer_staging_pages() == HINT // dcp
+
+
+def test_a_tp_eq_dcp_stage_rounds_its_hint_up():
+    with _env():
+        worker = _worker(pp_size=4, tp_size=2, dcp_size=2, max_model_len=5000)
+        # ceil(5000 / (256 * 2)) = 10
+        assert worker._glm_producer_staging_pages() == 10
 
 
 def test_off_its_scope_the_hint_is_zero_and_says_so_once():

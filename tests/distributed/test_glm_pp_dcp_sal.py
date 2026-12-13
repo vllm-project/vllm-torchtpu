@@ -159,6 +159,19 @@ def _pp_producer(*, dst_dcp=DCP, dst_interleave=PAGE):
     return worker
 
 
+def _pp_dcp_producer(*, interleave=PAGE, dst_interleave=PAGE):
+    """A PP4 x TP2 x DCP2 stage rank (TP rank == DCP rank) feeding the DCP decode."""
+    worker = _make_raiden_worker(tp_rank=1, tp_size=2, pp_size=4, block_size=PAGE)
+    parallel = worker.vllm_config.parallel_config
+    parallel.decode_context_parallel_size = 2
+    parallel.cp_kv_cache_interleave_size = interleave
+    worker.vllm_config.kv_transfer_config.kv_connector_extra_config = {
+        "destination_decode_context_parallel_size": DCP,
+        "destination_cp_kv_cache_interleave_size": dst_interleave,
+    }
+    return worker
+
+
 def _dcp_decode(*, interleave=PAGE):
     worker = _make_raiden_worker(
         tp_rank=0,
@@ -461,6 +474,9 @@ class _ManifestBuilt(Exception):
         ("tp1_decode", "only on a DCP engine, got topology dp1_decode"),
         # Its DCP destination keeps every page on one rank.
         ("pp_producer", None),
+        # A PP x DCP stage at interleave == block holds and ships whole pages.
+        ("pp_dcp_producer", None),
+        ("pp_dcp_producer_interleave_128", "below whole-page interleave"),
     ],
 )
 def test_glm_worker_admits_sal_only_on_a_dcp_decode_and_its_pp_producer(
@@ -473,6 +489,10 @@ def test_glm_worker_admits_sal_only_on_a_dcp_decode_and_its_pp_producer(
             tp_rank=0, tp_size=1, is_producer=False, block_size=PAGE
         ),
         "pp_producer": _pp_producer,
+        "pp_dcp_producer": lambda: _pp_dcp_producer(),
+        "pp_dcp_producer_interleave_128": lambda: _pp_dcp_producer(
+            interleave=128, dst_interleave=128
+        ),
     }[engine]()
     worker.named_kv_caches = _stage_caches(STAGE_LAYERS[0])
     with (
@@ -482,7 +502,10 @@ def test_glm_worker_admits_sal_only_on_a_dcp_decode_and_its_pp_producer(
         patch(f"{_MOD}._glm_indexer_seq_along_lane", return_value=True),
         patch(f"{_MOD}._raiden_dst_shards", return_value=DCP),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER", True, create=True),
-        patch("vllm_torchtpu.distributed.dcp.get_dcp_rank", return_value=0),
+        patch(
+            "vllm_torchtpu.distributed.dcp.get_dcp_rank",
+            return_value=worker.tp_rank if engine.startswith("pp_dcp") else 0,
+        ),
         patch.object(
             rpm, "verify_storage_binding", side_effect=_ManifestBuilt
         ) as verify,

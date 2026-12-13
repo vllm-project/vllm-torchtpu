@@ -823,6 +823,9 @@ def _build_streamidx_ops(monkeypatch, configs, kernels=None):
             topk_tokens=topk,
             k_cache=SimpleNamespace(prefix=prefix),
             _shared_meta=mla_attention_op._streamidx_shared_meta_for(prefix),
+            _chunk_group_base=mla_attention_op.chunk_scheduling_group_base(
+                mla_attention_op.layer_index_of(prefix)
+            ),
         )
         VllmTPUSparseAttnIndexer._build_streamidx_op(indexer)
     return names
@@ -859,7 +862,22 @@ def test_streamidx_op_is_shared_by_layers_with_one_kernel_config(monkeypatch):
         "decode_ring",
         "shared_meta",
         "topk",
+        "group_base",
     }
+
+
+def test_chunked_streamidx_layers_get_their_own_op(monkeypatch):
+    """Chunked layers must not share a kernel: libtpu rejects repeated
+    scheduling-group ids, so each layer's group base keys its own op."""
+    names = _build_streamidx_ops(
+        monkeypatch,
+        [
+            (f"model.layers.{i}.self_attn.indexer.k_cache", 2048, 4096, None, None)
+            for i in range(3)
+        ],
+    )
+
+    assert len(names) == 3
 
 
 @pytest.mark.parametrize("hbm_pin", [False, True])
@@ -905,6 +923,7 @@ def test_streamidx_qb_op_runs_q_b_under_the_top_k(monkeypatch, hbm_pin):
         topk_tokens=4,
         k_cache=SimpleNamespace(prefix="model.layers.3.self_attn.indexer.k_cache"),
         _shared_meta=False,
+        _chunk_group_base=None,
     )
     # The layer's own choice of q_b function (hbm-pinned or not), checked below.
     indexer._qb_overlap_fn = MethodType(
@@ -1835,6 +1854,7 @@ def test_sparse_attn_indexer_streamidx_op_xla_has_sal_equivalence(monkeypatch):
         indexer.topk_tokens = topk
         indexer.k_cache = SimpleNamespace(prefix="model.layers.0.indexer")
         indexer._shared_meta = False
+        indexer._chunk_group_base = None
         indexer._build_streamidx_op()
         assert captured["donate_argnums"] == (2,)
         new_cache, topk_out = captured["fn"](
