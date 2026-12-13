@@ -101,6 +101,12 @@ _COUNTING_SORT_SCATTER_MAX_ROWS = _COUNTING_SORT_BLOCK
 # Fixed at import: the non-EP combine as one matmul against the weighted
 # one-hot of the sorted rows (TPU_MOE_TP_MATMUL_COMBINE).
 _TP_MATMUL_COMBINE = envs.TPU_MOE_TP_MATMUL_COMBINE
+# Token cap of the matmul combine. Its MXU work is tokens x routed rows x
+# hidden, which grows with tokens squared; at 1,024 tokens and top-10 it is
+# 172 GFLOP (~0.3 ms at TPU8i's bf16 rate) against the gather form's
+# ~0.8 ms, and near 2,048 tokens the two meet. Prefill chunks above the cap
+# keep the gather form.
+_TP_MATMUL_COMBINE_MAX_TOKENS = 1024
 # Fixed at import: GMM bucket rows for decode-sized groups (0 keeps the
 # default tiling).
 _GMM_BUCKET_ROWS = envs.TPU_MOE_GMM_BUCKET_ROWS
@@ -929,7 +935,11 @@ def fused_moe_func(
             hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids
         )
 
-    if _TP_MATMUL_COMBINE and not use_ep:
+    if (
+        _TP_MATMUL_COMBINE
+        and not use_ep
+        and num_tokens <= _TP_MATMUL_COMBINE_MAX_TOKENS
+    ):
         logger.info_once("Non-EP MoE combine runs as one matmul.")
         return tp_moe_matmul_combine(
             hidden_states,

@@ -840,7 +840,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # to tokens with one MXU matmul against the routing-weighted one-hot of
     # the sorted rows, instead of the inverse-permutation gather, reshape and
     # weighted reduce. Non-finite hidden states and routing weights are zeroed
-    # first, so a bad row stays with its own token. Off keeps the gather form.
+    # first, so a bad row stays with its own token. Steps above 1,024 tokens
+    # (prefill chunks) keep the gather form. Off keeps it everywhere.
     "TPU_MOE_TP_MATMUL_COMBINE": env_bool("TPU_MOE_TP_MATMUL_COMBINE"),
     # Rows per bucket of the routed GMMs when the average expert holds no more
     # than this many routed rows (decode token counts): each grid step then
