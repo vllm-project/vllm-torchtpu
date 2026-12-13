@@ -928,11 +928,14 @@ def kernel_main(
         zero_out_end(out_ref, semaphore_ref, zero_size, dims=cfgs.dims)
 
 
-# The largest step body (tile_k x tile_n weights, gate and up counted) the finer
-# buckets were measured on: GLM-5.2's routed gate+up at TP2 (6144 x 2 x 1024),
-# fp4 weights with bf16 rows. A measured bound, not a modelled one: its 8 bucket
-# bodies compile to ~50K bundles and run at speed; 16 (~93K) were 5-9x slower.
-_FINE_BUCKET_MAX_STEP_WEIGHTS = 6144 * 2048
+# The largest step body (tile_k x tile_n weights, gate and up counted) that keeps
+# the finer buckets: GLM-5.2's routed down at TP2 (1024 x 6144), fp4 weights with
+# bf16 rows. A measured bound, not a modelled one. Bodies twice that size (gate+up
+# at TP2, 6144 x 2 x 1024; down at EP, 2048 x 6144) with 8 bucket bodies run at
+# their standalone speed alone but 1.2-1.5x slower inside the full model, where
+# 4 coarser bodies of the same kernel lose only 6-9%; 16 bodies were 5-9x slower
+# even alone.
+_FINE_BUCKET_MAX_STEP_WEIGHTS = 1024 * 6144
 
 
 def calculate_tiling(
