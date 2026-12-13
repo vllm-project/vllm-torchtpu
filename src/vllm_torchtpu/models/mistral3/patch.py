@@ -691,8 +691,9 @@ def _patched_layer_init(self: MistralDecoderLayer, *args: Any, **kwargs: Any) ->
     if _building is None or prev is None or self.layer_idx <= prev.layer_idx:
         _building = _ModelSequenceParallel()
     elif self.layer_idx == prev.layer_idx + 1:
-        # Read by `_norm_linear_forward` for the next layer's weights; kept
-        # out of the module tree (the previous layer does not own this one).
+        # Read by `_norm_linear_forward` and `_sequence_parallel_forward` for
+        # the next layer's weights; kept out of the module tree (the previous
+        # layer does not own this one).
         prev.__dict__["_tpu_sp_next"] = self
     _building_last_layer = self
     if self.layer_idx == 0:

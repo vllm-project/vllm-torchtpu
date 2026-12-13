@@ -518,19 +518,21 @@ def test_sequence_parallel_forward_matches_upstream(
 def test_sequence_parallel_next_chunk_matches_upstream(
     tiny_text_model, monkeypatch, first_layer, num_chunks
 ):
-    """A layer's chunk-0 hand-over: the next layer, last in the model, gives
-    the upstream pair of layers' result."""
+    """Chunk-0 hand-overs through a middle layer, which takes one and gives
+    one, into the last layer: the upstream layers' result."""
     model, config, vllm_config = tiny_text_model
     world = 2
     first, gen = _seeded_layer(model, 0, seed=0)
     second, _ = _seeded_layer(model, 1, seed=1)
+    layers = (first, second, first)
     tokens, h = 16, config.hidden_size
     positions = torch.arange(tokens)
     hidden = torch.randn(tokens, h, generator=gen)
     residual = None if first_layer else torch.randn(tokens, h, generator=gen)
+    want = (hidden, residual)
     with set_current_vllm_config(vllm_config), torch.no_grad():
-        mid = patch_module._orig_layer_forward(first, positions, hidden, residual)
-        want = patch_module._orig_layer_forward(second, positions, *mid)
+        for layer in layers:
+            want = patch_module._orig_layer_forward(layer, positions, *want)
 
     group = _sp_test_group(monkeypatch, world)
     for layer in (first, second):
@@ -538,19 +540,21 @@ def test_sequence_parallel_next_chunk_matches_upstream(
     shards = _rank_shards(tokens, num_chunks, world)
 
     def run(rank: int) -> tuple[torch.Tensor, torch.Tensor]:
-        nxt = _sp_rank_view(second, rank, True)
-        rows = shards[rank]
-        h_in = hidden if first_layer else hidden[rows]
-        r_in = None if first_layer else residual[rows]
-        with set_current_vllm_config(vllm_config), torch.no_grad():
-            h_mid, r_mid = patch_module._sequence_parallel_forward(
-                _sp_rank_view(first, rank, False, nxt), positions, h_in, r_in,
-                num_chunks,
-            )  # fmt: skip
-            assert isinstance(r_mid, tuple)
-            return patch_module._sequence_parallel_forward(
-                nxt, positions, h_mid, r_mid, num_chunks
+        views: list[SimpleNamespace] = []
+        for k, layer in reversed(list(enumerate(layers))):
+            last = k == len(layers) - 1
+            views.insert(
+                0, _sp_rank_view(layer, rank, last, None if last else views[0])
             )
+        rows = shards[rank]
+        x = (hidden, None) if first_layer else (hidden[rows], residual[rows])
+        with set_current_vllm_config(vllm_config), torch.no_grad():
+            for k, view in enumerate(views):
+                x = patch_module._sequence_parallel_forward(
+                    view, positions, *x, num_chunks
+                )
+                assert isinstance(x[1], tuple) == (k < len(views) - 1)
+        return x
 
     results = _run_ranks(group, world, run)
     for i, w in enumerate(want):
@@ -564,15 +568,21 @@ def test_sequence_parallel_trace_lifts_the_upstream_trace_inputs(
     tiny_text_model, monkeypatch, num_chunks
 ):
     """The sequence-parallel bucket's trace and the other buckets' traces must
-    lift the same graph inputs in the same order (see shape_variants)."""
+    lift the same graph inputs in the same order (see shape_variants), the
+    first layer's read of the second's input norm for its chunk-0 hand-over
+    included."""
     model, config, vllm_config = tiny_text_model
     world = 2
-    layer, _ = _seeded_layer(model)
-    _shard_row_parallel(layer, world)
-    layer._tpu_sp = patch_module._ModelSequenceParallel()
-    layer._tpu_sp_last = True
-    layer._tpu_sp_rope_rows = False  # `rope_qkv_rows` is a TPU kernel
-    layer.register_buffer(
+    first, _ = _seeded_layer(model, 0, seed=0)
+    second, _ = _seeded_layer(model, 1, seed=1)
+    model_sp = patch_module._ModelSequenceParallel()
+    for layer in (first, second):
+        _shard_row_parallel(layer, world)
+        layer._tpu_sp = model_sp
+        layer._tpu_sp_last = layer is second
+        layer._tpu_sp_rope_rows = False  # `rope_qkv_rows` is a TPU kernel
+    first.__dict__["_tpu_sp_next"] = second
+    first.register_buffer(
         "_tpu_sp_tp_rank", torch.tensor([0], dtype=torch.int32), persistent=False
     )
     monkeypatch.setattr(patch_module, "ordered_after", lambda x, dep: x)
@@ -614,7 +624,9 @@ def test_sequence_parallel_trace_lifts_the_upstream_trace_inputs(
         for t in (positions, hidden):
             torch._dynamo.mark_dynamic(t, 0)
         compiled = torch.compile(
-            lambda p, x: patch_module._forward(layer, p, x, None),
+            lambda p, x: patch_module._forward(
+                second, p, *patch_module._forward(first, p, x, None)
+            ),
             backend=capture(sp),
             fullgraph=True,
         )
