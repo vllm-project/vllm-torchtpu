@@ -1034,6 +1034,7 @@ class TPUModelRunner(GPUModelRunner):
             )
         with _torch_tpu_wrapper():
             super().__init__(vllm_config, device)
+        self._settle_dp()
         self.pcp_manager = pcp_manager
         self.sequence_layout_planner = sequence_layout_planner
         _validate_libtpu_version()
@@ -4856,8 +4857,19 @@ class TPUModelRunner(GPUModelRunner):
             # then the embedding layer is not included in the CUDA graph.
             return input_ids, None
 
+    def _settle_dp(self) -> None:
+        """Read the DP size and whether EP couples the DP engines, once.
+
+        The worker settles the DP size in init_device, before the runner is
+        built, so ``__init__`` calls this right after the parent's
+        ``__init__`` (which sets ``parallel_config``), and the per-step DP
+        checks read the two values instead of asking ``utils`` each step.
+        """
+        self._dp_size = utils.get_dp_size(self.parallel_config)
+        self._dp_lockstep = utils.dp_engines_in_lockstep(self.parallel_config)
+
     def _dp_lockstep_enabled(self) -> bool:
-        return utils.dp_engines_in_lockstep(self.parallel_config)
+        return self._dp_lockstep
 
     def _count_input_chunks(
         self, scheduler_output: "SchedulerOutput"
@@ -5109,7 +5121,7 @@ class TPUModelRunner(GPUModelRunner):
                 return None
             dp_size = 1
         else:
-            dp_size = utils.get_dp_size(self.parallel_config)
+            dp_size = self._dp_size
         cache = self._dp_tokens_cpu_cache
         key = (dp_size, int(num_tokens))
         t = cache.get(key)

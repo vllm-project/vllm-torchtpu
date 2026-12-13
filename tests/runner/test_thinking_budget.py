@@ -235,6 +235,7 @@ def _make_lifecycle_runner(
     runner.parallel_config = SimpleNamespace(
         data_parallel_size=1, enable_expert_parallel=False
     )
+    runner._dp_size, runner._dp_lockstep = 1, False
     runner.use_async_scheduling = True
     runner.use_async_spec_decode = False
     runner.requests, runner.num_prompt_logprobs = {}, {}

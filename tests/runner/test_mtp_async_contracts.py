@@ -72,10 +72,11 @@ def make_runner(device, monkeypatch, k):
         else None
     )
     runner.scheduler_config = SimpleNamespace(async_scheduling=True)
-    # One engine, so no DP lockstep (_dp_lockstep_enabled reads this).
+    # One engine, so no DP lockstep (__init__ sets these two from it).
     runner.parallel_config = SimpleNamespace(
         data_parallel_size=1, enable_expert_parallel=False
     )
+    runner._dp_size, runner._dp_lockstep = 1, False
     runner.use_async_scheduling = True
     runner.use_async_spec_decode = k > 0
     runner.prev_num_draft_tokens = SimpleNamespace(np=np.zeros(4, dtype=np.int32))
