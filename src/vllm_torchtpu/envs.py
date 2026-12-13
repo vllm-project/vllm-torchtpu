@@ -253,6 +253,7 @@ if TYPE_CHECKING:
     TPU_STREAMIDX_DECODE_RING: bool = False
     TPU_STREAMIDX_SHARED_META: bool = True
     TPU_STREAMIDX_CHUNK_TABLES: bool = False
+    TPU_SC_TOPK_IN_PLACE_ROWS: bool = False
     TPU_STREAMIDX_CAUSAL_BLOCKS: bool = False
     TPU_SC_TOPK_DCP_MERGE_FLAT: bool = True
     TPU_DCP_INDEXER_BITMASK_TC: bool = False
@@ -2380,6 +2381,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # multiple of 128 words (a whole number of 512-byte copies); other passes
     # keep the scalar prefetch.
     "TPU_STREAMIDX_CHUNK_TABLES": env_bool("TPU_STREAMIDX_CHUNK_TABLES", default=False),
+    # Chunked StreamIndex top-k: each chunk's SparseCore top-k writes its rows of
+    # one shared (tokens, k) output in place (`_sc_topk_direct(out_rows=...)`)
+    # instead of a concatenation of per-chunk outputs. Same rows. Default off:
+    # with the nightly glm-agentx toolchain (libtpu 0.0.50) the per-row DMA into
+    # the 2-D output fails to lower ("DMA source is untiled, but target cannot
+    # be reinterpreted as untiled", pd-fp4 j-56ec9bad).
+    "TPU_SC_TOPK_IN_PLACE_ROWS": env_bool("TPU_SC_TOPK_IN_PLACE_ROWS", default=False),
     # Chunked StreamIndex scoring: each (chunk, sequence) segment scores only
     # the KV blocks its last row can see; a chunk before a sequence's last one
     # skips the blocks past its causal limit. The SparseCore top-k reads every

@@ -2411,8 +2411,11 @@ def streamindex_topk(
         # Each chunk's top-k writes its rows of one shared output in place (the
         # first chunk's call allocates it) instead of a concatenation copying
         # every chunk's rows; the rows must not be padded (`_sc_topk_direct`).
+        from vllm_torchtpu import envs
+
         in_place = (
-            num_chunks > 1
+            envs.TPU_SC_TOPK_IN_PLACE_ROWS
+            and num_chunks > 1
             and dcp_axis_name is None
             # The lane gather reads each chunk's own rows (`lane_parts`).
             and lane_gather_axis is None
