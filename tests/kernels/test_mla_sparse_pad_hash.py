@@ -179,3 +179,48 @@ def test_physical_rows_matches_page_table_lookup(
         page_indices, topk_idx, seq_ids, num_seqs, page_size, total_num_pages
     )
     np.testing.assert_array_equal(np.asarray(got), want)
+
+
+@pytest.mark.parametrize("tail_rows", [128, 256])
+def test_prepare_gather_indices_tail_rows_match_whole_table(tail_rows):
+    """Preparing the last rows apart gives the whole table's counts and rows,
+    padding hash included (it reads each slot's row in the whole table)."""
+    rng = np.random.default_rng(1)
+    lens, pages_per_seq, page_size, topk = (3, 400, 600), 1024, 512, 2048
+    num_seqs, total_num_pages, num_tokens = len(lens), 5455, 1024
+    page_indices = rng.integers(0, total_num_pages, num_seqs * pages_per_seq).astype(
+        np.int32
+    )
+    cu_q_lens = np.concatenate([[0], np.cumsum(lens)]).astype(np.int32)
+    seq_ids = np.asarray(
+        jnp.repeat(
+            jnp.arange(num_seqs), jnp.asarray(lens), total_repeat_length=num_tokens
+        )
+    )
+    live = rng.integers(0, topk + 1, num_tokens)
+    topk_idx = rng.integers(0, pages_per_seq * page_size, (num_tokens, topk))
+    topk_idx = np.where(np.arange(topk) < live[:, None], topk_idx, -1).astype(np.int32)
+
+    def run(tail):
+        return sparse_mla.prepare_gather_indices(
+            jnp.asarray(topk_idx),
+            jnp.asarray(page_indices),
+            jnp.asarray(cu_q_lens),
+            page_size=page_size,
+            total_num_pages=total_num_pages,
+            is_dcp_mode=True,
+            num_valid_tokens=jnp.int32(sum(lens)),
+            tail_rows=tail,
+        )
+
+    if jax.devices()[0].platform == "tpu":
+        whole, split = run(None), run(tail_rows)
+    else:
+        with pltpu.force_tpu_interpret_mode():
+            whole, split = run(None), run(tail_rows)
+    want = _physical_rows_oracle(
+        page_indices, topk_idx, seq_ids, num_seqs, page_size, total_num_pages
+    )
+    np.testing.assert_array_equal(np.asarray(whole[1]), want)
+    np.testing.assert_array_equal(np.asarray(split[1]), want)
+    np.testing.assert_array_equal(np.asarray(split[0]), np.asarray(whole[0]))

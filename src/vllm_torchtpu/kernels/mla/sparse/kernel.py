@@ -100,6 +100,7 @@ def _physical_rows_kernel(
     page_size: int,
     total_num_pages: int,
     row_stride: int,
+    row_offset: int,
 ):
     """`prepare_gather_indices`' physical rows for one block of tokens.
 
@@ -113,6 +114,7 @@ def _physical_rows_kernel(
     num_subtiles = block_tokens // sub
     num_cols = topk_ref.shape[1] // chunk
     t_base = pl.program_id(0) * block_tokens
+    flat_base = row_offset + t_base
     num_chunks = num_chunks_ref[pl.program_id(0)]
     live_cols = live_cols_ref[pl.program_id(0)]
     row_iota = lax.broadcasted_iota(jnp.int32, (sub, chunk), 0)
@@ -152,7 +154,7 @@ def _physical_rows_kernel(
     def emit(v, s, lookup):
         rows = pl.ds(pl.multiple_of(s * sub, sub), sub)
         cols = pl.ds(pl.multiple_of(v * chunk, chunk), chunk)
-        flat = (t_base + s * sub + row_iota) * row_stride + v * chunk + lane_iota
+        flat = (flat_base + s * sub + row_iota) * row_stride + v * chunk + lane_iota
         pad_page, pad_offset = scatter_padding_slots(flat, total_num_pages, page_size)
         pad_rows = pad_page * page_size + pad_offset
         if lookup is None:
@@ -229,9 +231,13 @@ def physical_rows(
     page_size: int,
     total_num_pages: int,
     block_tokens: int = 128,
+    row_offset: int = 0,
 ) -> jax.Array:
     """Physical cache rows of the CSA top-k slots: `page * page_size + offset`
-    through the page table, `scatter_padding_slots` for -1 padding."""
+    through the page table, `scatter_padding_slots` for -1 padding.
+
+    `row_offset`: the first row's index in the whole top-k table, which the
+    padding hash reads, so a table translated in row pieces matches it whole."""
     sub, chunk = _GATHER_PAGE_SUBTILE, _GATHER_PAGE_CHUNK
     num_tokens, topk = topk_indices.shape
     pages_per_seq = page_indices.shape[0] // max_num_seqs
@@ -285,6 +291,7 @@ def physical_rows(
             page_size=page_size,
             total_num_pages=total_num_pages,
             row_stride=topk,
+            row_offset=row_offset,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=3,
@@ -5195,6 +5202,7 @@ def sparse_ragged_paged_attention(
             total_num_pages=cache_kv_nope.shape[0],
             is_dcp_mode=is_dcp_mode,
             num_valid_tokens=cu_q_lens[distribution[2]],
+            tail_rows=uniform_chunk if uncapped_dcp and num_chunks > 1 else None,
         )
 
     # Rows the grid never reaches (padding past `batch_end`) keep this
@@ -5500,20 +5508,39 @@ def prepare_gather_indices(
     total_num_pages: int,
     is_dcp_mode: bool = False,
     num_valid_tokens: jax.Array | None = None,  # i32
+    tail_rows: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Per-token valid top-k counts and flat cache row indices to gather.
 
     Depends only on the indexer output and the page table, not on the query.
+
+    `tail_rows` (paged tables, 128-row multiples): the last `tail_rows` rows
+    are prepared apart from the rest, so a consumer of earlier rows (the
+    gather of an earlier chunk) does not wait on the top-k's last rows, which
+    a chunked indexer produces last. Same values.
     """
     max_num_seqs = cu_q_lens.shape[0] - 1
     num_tokens, topk = topk_indices.shape
+    head = num_tokens - (tail_rows or 0)
+    if (
+        page_indices is not None
+        and tail_rows
+        and head > 0
+        and head % 128 == 0
+        and tail_rows % 128 == 0
+    ):
+        pieces = ((0, head), (head, num_tokens))
+    else:
+        pieces = ((0, num_tokens),)
     # TODO: skip gather for padding tokens in topk_indices.
-    kv_lens = jnp.sum(topk_indices != -1, axis=-1)
-    if is_dcp_mode and num_valid_tokens is not None:
-        # Padding tokens own no rows, so the kernel can skip them outright.
-        kv_lens = jnp.where(
-            jnp.arange(num_tokens, dtype=jnp.int32) < num_valid_tokens, kv_lens, 0
-        )
+    kv_lens = []
+    for start, end in pieces:
+        lens = jnp.sum(topk_indices[start:end] != -1, axis=-1)
+        if is_dcp_mode and num_valid_tokens is not None:
+            # Padding tokens own no rows, so the kernel can skip them outright.
+            rows = jnp.arange(start, end, dtype=jnp.int32)
+            lens = jnp.where(rows < num_valid_tokens, lens, 0)
+        kv_lens.append(lens)
     if page_indices is not None:
         num_page_indices = page_indices.shape[0]
         if num_page_indices % max_num_seqs != 0:
@@ -5526,13 +5553,20 @@ def prepare_gather_indices(
             jnp.arange(max_num_seqs), tokens_per_seq, total_repeat_length=num_tokens
         )
         # "-1" padding is scattered across the cache to avoid read hot spots.
-        physical_indices = physical_rows(
-            page_indices,
-            topk_indices,
-            seq_ids_segment,
-            max_num_seqs,
-            page_size=page_size,
-            total_num_pages=total_num_pages,
+        physical = [
+            physical_rows(
+                page_indices,
+                topk_indices[start:end],
+                seq_ids_segment[start:end],
+                max_num_seqs,
+                page_size=page_size,
+                total_num_pages=total_num_pages,
+                row_offset=start,
+            )
+            for start, end in pieces
+        ]
+        physical_indices = (
+            physical[0] if len(physical) == 1 else jnp.concatenate(physical)
         )
     else:
         is_padding = topk_indices == -1
@@ -5545,6 +5579,7 @@ def prepare_gather_indices(
         scattered_physical = scattered_page_ids * page_size + scattered_token_offset
         physical_indices = jnp.where(is_padding, scattered_physical, topk_indices)
 
+    kv_lens = kv_lens[0] if len(kv_lens) == 1 else jnp.concatenate(kv_lens)
     physical_indices = physical_indices.astype(jnp.int32)
     return kv_lens, physical_indices
 
