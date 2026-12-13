@@ -286,3 +286,111 @@ def test_mlp_output_in_parts_matches_the_whole_output(m):
     out, res = _run(mesh, tail_call, args)
     np.testing.assert_array_equal(res, want_res)
     np.testing.assert_array_equal(out, want_out)
+
+
+def _rotate(x, cos, sin):
+    """`rope_in_graph._rotate_neox_full_fp32` on x [tokens, heads, 128]."""
+    d = x.shape[-1]
+    xf = x.astype(jnp.float32)
+    cos2 = jnp.concatenate([cos, cos], -1).astype(jnp.float32)[:, None, :]
+    sin2 = jnp.concatenate([-sin, sin], -1).astype(jnp.float32)[:, None, :]
+    swapped = jnp.concatenate([xf[..., d // 2 :], xf[..., : d // 2]], -1)
+    return (xf * cos2 + swapped * sin2).astype(x.dtype)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+@pytest.mark.parametrize("m,num_q_heads", [(16, 12), (32, 12), (16, 4)])
+def test_tail_rotates_qkv_into_attention_inputs(m, num_q_heads):
+    # The tail qkv projection rotated in the call (given cos_sin): the bits
+    # of the plain tail call's output rotated by XLA and packed by RPA v3's
+    # prepare_inputs, and the same residual.
+    from vllm_torchtpu.kernels.ragged_paged_attention.v3 import kernel as rpa
+
+    _needs_tpus()
+    mesh = _mesh()
+    n = mesh.devices.size
+    d = 128
+    h, n1, nqkv = n * 256, 1024, (num_q_heads + 2) * d
+    rng = np.random.default_rng(m + num_q_heads)
+    sharding = jax.sharding.NamedSharding(mesh, P("d"))
+
+    def put(a, dtype):
+        return jax.device_put(jnp.asarray(a, dtype), sharding)
+
+    def fp8(rows, cols):
+        w = np.clip(rng.standard_normal((n * rows, cols)) * 64.0, -448.0, 448.0)
+        return put(w, jnp.float8_e4m3fn)
+
+    def scale(cols):
+        return put(rng.uniform(0.5, 1.5, n * cols) * 1e-3, jnp.float32)
+
+    def norm_w():
+        return put(np.tile(rng.uniform(0.5, 1.5, h), n), jnp.bfloat16)
+
+    angles = rng.integers(0, 8192, (m, 1)) / (1e4 ** (np.arange(d // 2) / (d // 2)))
+    cos_sin = 1.4 * np.concatenate([np.cos(angles), np.sin(angles)], -1)
+    args = [
+        put(rng.standard_normal((n * m, h)), jnp.bfloat16),
+        put(np.tile(rng.standard_normal((m, h)), (n, 1)), jnp.bfloat16),
+        norm_w(),
+        put(np.arange(n), jnp.int32),
+        fp8(h, n1),
+        scale(n1),
+        fp8(n1 // 2, h),
+        scale(h),
+        norm_w(),
+        fp8(h, nqkv),
+        scale(nqkv),
+        put(np.tile(cos_sin, (n, 1)), jnp.bfloat16),
+    ]
+    chips = sar.device_chips(list(mesh.devices.flat))
+
+    def call(rope):
+        def body(x, res, nw2, rank, w1, s1, w2, s2, nw1, wq, sq, cs):
+            return arf.all_reduce_norm_linear(
+                x,
+                res,
+                nw2,
+                rank,
+                w1,
+                s1,
+                w2,
+                s2,
+                n=n,
+                eps=EPS,
+                out_parts=True,
+                tail=(nw1, wq, sq),
+                chips=chips,
+                cos_sin=cs if rope else None,
+            )
+
+        return jax.jit(
+            jax.shard_map(
+                body,
+                mesh=mesh,
+                in_specs=(P("d"),) * len(args),
+                out_specs=(P("d"),) * (3 if rope else 2),
+                check_vma=False,
+            )
+        )
+
+    out, want_res = call(False)(*args)
+    q, kv, res = call(True)(*args)
+    np.testing.assert_array_equal(np.asarray(res), np.asarray(want_res))
+    cs = jnp.asarray(cos_sin, jnp.bfloat16)
+    cos, sin = cs[:, : d // 2], cs[:, d // 2 :]
+    for r in range(n):
+        o = out[r * m : (r + 1) * m]
+        want_q, want_kv = rpa.prepare_inputs(
+            _rotate(o[:, : num_q_heads * d].reshape(m, num_q_heads, d), cos, sin),
+            _rotate(o[:, num_q_heads * d : -d].reshape(m, 1, d), cos, sin),
+            o[:, -d:].reshape(m, 1, d),
+            fuse_non_tiling_axis_swap=False,
+        )
+        for got, want in ((q[r : r + 1], want_q), (kv[r * m : (r + 1) * m], want_kv)):
+            assert got.shape == want.shape
+            np.testing.assert_array_equal(
+                np.asarray(jax.lax.bitcast_convert_type(got, jnp.uint16)),
+                np.asarray(jax.lax.bitcast_convert_type(want, jnp.uint16)),
+            )

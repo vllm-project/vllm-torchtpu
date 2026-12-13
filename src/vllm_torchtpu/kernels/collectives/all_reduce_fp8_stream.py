@@ -44,6 +44,11 @@ receive slot. The all-reduce's first round so runs under the front weight's
 stream, and the prefix copies start once that stream has landed. Each chunk
 is `fp8_stream_matmul`'s arithmetic for its columns (the same K tiles, in
 the same order), so the sum is the unfused ops' bit for bit.
+
+Given the `[cos | sin]` rows of its tokens, a tail linear that is a qkv
+projection (q heads, one k head, one v head of 128) rotates q and k as
+`rope_inputs.rope_qkv_rows` does and returns them, with v, in RPA v3's packed
+inputs: the next attention then takes them with no XLA op in between.
 """
 
 import functools
@@ -57,6 +62,7 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.kernels.collectives import small_all_reduce as sar
 from vllm_torchtpu.kernels.megablox.gmm_v2 import silu_and_mul_bf16
 from vllm_torchtpu.kernels.quantized_matmul import fp8_stream
+from vllm_torchtpu.kernels.ragged_paged_attention.v3 import rope_inputs
 
 BF16, F32, FP8 = jnp.bfloat16, jnp.float32, fp8_stream.FP8
 _NBUF = fp8_stream._NBUF
@@ -75,6 +81,8 @@ _MAX_VMEM_BYTES = 48 * 1024 * 1024
 _MAX_VMEM_BYTES_WIDE = 60 * 1024 * 1024
 # Mosaic's runtime semaphore and bounds checks; tests turn them on.
 _CHECKS = False
+# Rows a rotating tail rotates at a time (`rope_inputs.store_rotated_rows`).
+_ROPE_ROWS = 16
 
 
 def _max_vmem_bytes(m: int) -> int:
@@ -98,7 +106,14 @@ def _part_rows(k: int, w: int, rows: int) -> int:
     return piece
 
 
-def _scratch(n, m, h, n1, n2, kx, slots1, norm_dtype, out_parts=False, n3=None) -> list:
+def _rope_heads(n3: int) -> int:
+    """q heads of a qkv tail linear of n3 columns (one k and one v head)."""
+    return n3 // rope_inputs.HEAD_DIM - 2
+
+
+def _scratch(
+    n, m, h, n1, n2, kx, slots1, norm_dtype, out_parts=False, n3=None, rope=False
+) -> list:
     """The call's scratch, in the order `_kernel` takes it, with `slots1`
     slots for the first weight's prefix and ring; given n3 (a tail linear),
     without them: `_scoped` holds them."""
@@ -164,6 +179,15 @@ def _scratch(n, m, h, n1, n2, kx, slots1, norm_dtype, out_parts=False, n3=None) 
             pltpu.SemaphoreType.DMA((2,)),
             pltpu.SemaphoreType.DMA((h // fp8_stream._tile_rows(h, n3),)),
         ]
+    if rope:
+        assert n3 is not None, "only a tail linear's output is rotated"
+        d = rope_inputs.HEAD_DIM
+        scratch += [
+            pltpu.VMEM((m, d), F32),  # [cos | sin] rows
+            pltpu.VMEM((1, m, _rope_heads(n3) // 2, 2, d), BF16),  # packed q
+            pltpu.VMEM((m, 1, 2, d), BF16),  # packed k and v
+            pltpu.SemaphoreType.DMA((3,)),
+        ]
     return scratch
 
 
@@ -208,6 +232,7 @@ def _plan(
     out_parts: bool = False,
     n3: int | None = None,
     max_vmem: int | None = None,
+    rope: bool = False,
 ):
     """(rows1, tiles1, rows2, tiles2, prefix, vmem_bytes) of one call, its
     prefix sized to max_vmem (default `_max_vmem_bytes(m)`); with
@@ -223,7 +248,7 @@ def _plan(
     tiles1 = h // rows1
     tile1 = _vmem_bytes([pltpu.VMEM((1, rows1, n1), FP8)])
     # The norm weight's dtype is the caller's: count it as F32.
-    scratch = _scratch(n, m, h, n1, n2, kx, 0, F32, out_parts, n3)
+    scratch = _scratch(n, m, h, n1, n2, kx, 0, F32, out_parts, n3, rope)
     fixed = _vmem_bytes(scratch) + _vmem_headroom(m, h)
     if n2 is None:
         return rows1, tiles1, 0, 0, tiles1, fixed + tiles1 * tile1
@@ -264,6 +289,7 @@ def supports(
     kx: int | None = None,
     out_parts: bool = False,
     n3: int | None = None,
+    rope: bool = False,
 ) -> bool:
     """Whether one call takes m rows of hidden size h over n ranks, into an
     FP8 [h, n1] matmul or, given n2, a gated MLP with a [h, n1] gate|up and a
@@ -271,7 +297,9 @@ def supports(
     front [kx, h] FP8 linear and followed (given n3, with out_parts) by a
     tail [h, n3] FP8 linear: the all-reduce's geometry at m padded to whole
     bf16 row tiles, at most fp8_stream.MAX_ROWS rows, lane-aligned weights
-    and a VMEM plan under _MAX_VMEM_BYTES."""
+    and a VMEM plan under _MAX_VMEM_BYTES; given rope, the tail is a qkv
+    projection of an even number of q heads, one k and one v head of 128
+    whose rows the call rotates into RPA v3's packed inputs."""
     mp = -(-m // sar.tile_rows()) * sar.tile_rows()
     lanes = fp8_stream._LANES
     if not (
@@ -289,13 +317,32 @@ def supports(
         return False
     if n3 is not None and not (out_parts and n3 % lanes == 0):
         return False
+    if rope and not (
+        n3 is not None
+        and n3 % rope_inputs.HEAD_DIM == 0
+        and _rope_heads(n3) >= 2
+        and _rope_heads(n3) % 2 == 0
+        and mp % _ROPE_ROWS == 0
+    ):
+        return False
     plan = _plan(
-        mp, h, n1, n2, kx=kx, n=n, out_parts=out_parts, n3=n3, max_vmem=_MAX_VMEM_BYTES
+        mp,
+        h,
+        n1,
+        n2,
+        kx=kx,
+        n=n,
+        out_parts=out_parts,
+        n3=n3,
+        max_vmem=_MAX_VMEM_BYTES,
+        rope=rope,
     )
     return plan[-1] <= _MAX_VMEM_BYTES
 
 
-def _operands_supported(n, x, norm_w, w1, s1, w2, s2, wx, sx, out_parts, tail) -> bool:
+def _operands_supported(
+    n, x, norm_w, w1, s1, w2, s2, wx, sx, out_parts, tail, cos_sin
+) -> bool:
     m = x.shape[0]
     h = norm_w.shape[0]
     n1 = w1.shape[1]
@@ -312,13 +359,19 @@ def _operands_supported(n, x, norm_w, w1, s1, w2, s2, wx, sx, out_parts, tail) -
         weights.append((h, w3, s3))
         if norm_w3.shape != (h,) or norm_w3.dtype != norm_w.dtype or w2 is None:
             return False
+    rope = cos_sin is not None
+    if rope and not (
+        cos_sin.shape == (m, rope_inputs.HEAD_DIM)
+        and jnp.issubdtype(cos_sin.dtype, jnp.floating)
+    ):
+        return False
     return (
         x.dtype == BF16
         and norm_w.shape == (h,)
         and (wx is None or wx.shape[1] == h)
         and (wx is not None or x.shape[1] == h)
         and all(fp8_stream._weight_supported(k, w, s) for k, w, s in weights)
-        and supports(n, m, h, n1, n2, kx, out_parts, n3)
+        and supports(n, m, h, n1, n2, kx, out_parts, n3, rope)
     )
 
 
@@ -476,6 +529,7 @@ def _kernel(
     tiles3,
     scoped,
     chips,
+    rope,
 ):
     gated = tiles2 > 0
     tail = tiles3 > 0
@@ -490,8 +544,14 @@ def _kernel(
     if tail:
         nw3_hbm, s3_hbm, w3_hbm = refs[n_in : n_in + 3]
         n_in += 3
-    out_hbm, res_out_hbm = refs[n_in : n_in + 2]
-    scratch = refs[n_in + 2 :]
+    cs_hbm = q_hbm = kv_hbm = out_hbm = None
+    if rope:
+        cs_hbm = refs[n_in]
+        q_hbm, kv_hbm, res_out_hbm = refs[n_in + 1 : n_in + 4]
+        scratch = refs[n_in + 4 :]
+    else:
+        out_hbm, res_out_hbm = refs[n_in : n_in + 2]
+        scratch = refs[n_in + 2 :]
     ar, scratch = scratch[:7], scratch[7:]
     total_v, res_v, nw_v, s1_v, o_v, io_sem, xq_v, xs_v = scratch[:8]
     scratch = scratch[8:]
@@ -510,6 +570,10 @@ def _kernel(
         front_scratch, scratch = scratch[:9], scratch[9:]
     if tail:
         nw3_v, s3_v, tail_sem, sem3 = scratch[:4]
+        scratch = scratch[4:]
+    cs_v = q_v = kv_v = rope_sem = None
+    if rope:
+        cs_v, q_v, kv_v, rope_sem = scratch[:4]
     tiles = tiles1 + tiles2 + tiles3
     # This rank and the owners of the down weight's rank column chunks, the
     # next rank's first, the own last; read again in each `pl.run_scoped`
@@ -564,6 +628,8 @@ def _kernel(
             pltpu.make_async_copy(nw3_hbm, nw3_v, tail_sem.at[0]),
             pltpu.make_async_copy(s3_hbm, s3_v, tail_sem.at[1]),
         ]
+        if rope:
+            tail_small.append(pltpu.make_async_copy(cs_hbm, cs_v, rope_sem.at[0]))
         small += tail_small
     for c in small:
         c.start()
@@ -631,7 +697,7 @@ def _kernel(
                 read_ahead(g)
 
     # What the phases leave to wait before the kernel exits.
-    sends, res_copy, out_copy = [], None, None
+    sends, res_copy, out_copy = [], None, []
 
     def head(w1buf):
         """The all-reduce, the residual add and RMSNorm, and the first weight's
@@ -704,10 +770,10 @@ def _kernel(
         next call's all-reduce starts from those, `x_parts`), or, given
         to_recv, into receive slot `me` of the owner's all-reduce. Each chunk
         accumulates the K tiles of the whole-width stream in order. Returns
-        the copy of the own chunk out, if any."""
+        the copies of the own chunk out (none given to_recv)."""
         recv, _, _, rs_recv, _, _, _ = ar
         me, owners = ids["me"], ids["owners"]
-        out_copy = None
+        out_copy = []
         for i in range(n):
             for p in range(pieces2):
                 q = i * pieces2 + p
@@ -732,10 +798,10 @@ def _kernel(
                     recv[me] = part
                 else:
                     o_v[...] = part
-                    out_copy = pltpu.make_async_copy(
-                        o_v, _cols(out_hbm, me, w), io_sem.at[5]
-                    )
-                    out_copy.start()
+                    out_copy = [
+                        pltpu.make_async_copy(o_v, _cols(out_hbm, me, w), io_sem.at[5])
+                    ]
+                    out_copy[0].start()
                 continue
             send2[i] = part
             dst, dst_sem = (
@@ -798,15 +864,45 @@ def _kernel(
                 acc3[...] += y
         tail_small[1].wait()
         o_v[...] = (acc3[...] * xs_v[...] * _row(s3_v)).astype(BF16)
-        out_copy = pltpu.make_async_copy(o_v, out_hbm, io_sem.at[5])
-        out_copy.start()
+        if rope:
+            tail_small[2].wait()
+            rotate_into_attention_inputs()
+            out_copy = [
+                pltpu.make_async_copy(q_v, q_hbm, rope_sem.at[1]),
+                pltpu.make_async_copy(kv_v, kv_hbm, rope_sem.at[2]),
+            ]
+        else:
+            out_copy = [pltpu.make_async_copy(o_v, out_hbm, io_sem.at[5])]
+        for c in out_copy:
+            c.start()
         finish()
+
+    def rotate_into_attention_inputs():
+        """The tail's qkv rows (in o_v) rotated by their [cos | sin] (cs_v)
+        into the packed q and kv buffers, as rope_inputs.rope_qkv_rows."""
+        d = rope_inputs.HEAD_DIM
+        heads = o_v.shape[1] // d - 2
+        q_words, kv_words = rope_inputs.word_views(q_v, kv_v, o_v.shape[0], heads)
+        first_half = lax.broadcasted_iota(jnp.int32, (_ROPE_ROWS, d), 1) < d // 2
+        for r0 in range(0, o_v.shape[0], _ROPE_ROWS):
+            rows = pl.ds(r0, _ROPE_ROWS)
+            rope_inputs.store_rotated_rows(
+                lambda h, rows=rows: o_v[rows, pl.ds(h * d, d)].astype(F32),
+                cs_v[rows, :],
+                first_half,
+                q_words,
+                kv_words,
+                row0=r0,
+                num_rows=_ROPE_ROWS,
+                num_q_heads=heads,
+            )
 
     def finish():
         for c in sends:
             c.wait_send()
         res_copy.wait()
-        out_copy.wait()
+        for c in out_copy:
+            c.wait()
 
     if tail:
         pl.run_scoped(head, *scoped[0])
@@ -820,8 +916,8 @@ def _kernel(
                 stream(tiles1, tiles2, rows2, hq_v, w2buf, acc2)
                 small[3].wait()
                 o_v[...] = (acc2[...] * hs_v[...] * _row(s2_v)).astype(BF16)
-            out_copy = pltpu.make_async_copy(o_v, out_hbm, io_sem.at[5])
-            out_copy.start()
+            out_copy = [pltpu.make_async_copy(o_v, out_hbm, io_sem.at[5])]
+            out_copy[0].start()
         finish()
 
 
@@ -840,9 +936,10 @@ def _build(
     x_parts=False,
     n3=None,
     chips=None,
+    rope=False,
 ):
     rows1, tiles1, rows2, tiles2, prefix, vmem = _plan(
-        m, h, n1, n2, max_prefix, kx, n, out_parts, n3
+        m, h, n1, n2, max_prefix, kx, n, out_parts, n3, rope=rope
     )
     w = h // n
     gated = n2 is not None
@@ -850,7 +947,7 @@ def _build(
     # Peers write their chunks of out_parts' output: kept in HBM.
     parts_out = out_parts and n3 is None
     slots1 = tiles1 if not gated else max(prefix, _NBUF)
-    scratch = _scratch(n, m, h, n1, n2, kx, slots1, norm_dtype, out_parts, n3)
+    scratch = _scratch(n, m, h, n1, n2, kx, slots1, norm_dtype, out_parts, n3, rope)
     rows3 = 0 if n3 is None else fp8_stream._tile_rows(h, n3)
     rows_x = None if kx is None else fp8_stream._tile_rows(kx, h)
     any_space = pl.BlockSpec(memory_space=pl.ANY)
@@ -861,11 +958,25 @@ def _build(
     in_specs += [hbm, hbm] if gated else []
     in_specs += [hbm, hbm] if kx is not None else []
     in_specs += [hbm, hbm, hbm] if n3 is not None else []
+    in_specs += [hbm] if rope else []
     kind = f"gated_mlp_i{n1 // 2}_n{n2}_p{prefix}" if gated else f"matmul_n{n1}"
     kind += "_scatter" if out_parts else ""
     kind += "" if n3 is None else f"_all_reduce_matmul_n{n3}"
+    kind += "_rope" if rope else ""
     front = "" if kx is None else f"matmul_k{kx}_"
     front += "parts_" if x_parts else ""
+    if rope:
+        assert n3 is not None, "only a tail linear's output is rotated"
+        d = rope_inputs.HEAD_DIM
+        out_shape = (
+            jax.ShapeDtypeStruct((1, m, _rope_heads(n3) // 2, 2, d), BF16),
+            jax.ShapeDtypeStruct((m, 1, 2, d), BF16),
+        )
+        out_specs = (any_space, any_space)
+    elif parts_out:
+        out_shape, out_specs = (pltpu.MemorySpace.HBM((m, nout), BF16),), (hbm,)
+    else:
+        out_shape, out_specs = (jax.ShapeDtypeStruct((m, nout), BF16),), (any_space,)
     return pl.pallas_call(
         functools.partial(
             _kernel,
@@ -886,17 +997,13 @@ def _build(
             tiles3=0 if n3 is None else h // rows3,
             scoped=None if n3 is None else _scoped(m, h, n1, n3, slots1),
             chips=chips,
+            rope=rope,
         ),
-        out_shape=(
-            pltpu.MemorySpace.HBM((m, nout), BF16)
-            if parts_out
-            else jax.ShapeDtypeStruct((m, nout), BF16),
-            pltpu.MemorySpace.HBM((m, h), BF16),
-        ),
+        out_shape=out_shape + (pltpu.MemorySpace.HBM((m, h), BF16),),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=in_specs,
-            out_specs=(hbm if parts_out else any_space, hbm),
+            out_specs=out_specs + (hbm,),
             scratch_shapes=scratch,
         ),
         compiler_params=pltpu.CompilerParams(
@@ -931,6 +1038,7 @@ def all_reduce_norm_linear(
     x_parts=False,
     tail=None,
     chips=None,
+    cos_sin=None,
 ):
     """Per-rank body (inside shard_map over the n ranks of the all-reduce):
     with t the sum over the ranks of x or, given the front weight wx [kx, h],
@@ -952,11 +1060,20 @@ def all_reduce_norm_linear(
     linear3 the per-channel FP8 matmul by w3: the next layer's first call,
     whose weight streams once the down weight has.
 
+    Given cos_sin ([m, 128], the `[cos | sin]` rows of the tokens) with a
+    tail qkv projection (q heads, one k head, one v head of 128), returns
+    (q, kv, r + u) in place of linear3's output: q and k rotated as
+    `rope_inputs.rope_qkv_rows` rotates them, in its packed layouts.
+
     chips[r] is the chip of rank r (mesh index), if known: with two ranks
     per chip, the all-reduces gather by chip (`sar.finish`)."""
     if x_parts and wx is not None:
         raise ValueError("x_parts takes no front weight")
-    if not _operands_supported(n, x, norm_w, w1, s1, w2, s2, wx, sx, out_parts, tail):
+    if cos_sin is not None and tail is None:
+        raise ValueError("cos_sin rotates a tail linear's output")
+    if not _operands_supported(
+        n, x, norm_w, w1, s1, w2, s2, wx, sx, out_parts, tail, cos_sin
+    ):
         raise ValueError(
             f"all_reduce_fp8_stream does not take x {x.shape} {x.dtype}, "
             f"norm_w {norm_w.shape}, w1 {w1.shape} {w1.dtype}, "
@@ -967,9 +1084,12 @@ def all_reduce_norm_linear(
     h = norm_w.shape[0]
     tr = sar.tile_rows()
     mp = -(-m // tr) * tr
+    rope = cos_sin is not None
     if mp != m:
         pad = ((0, mp - m), (0, 0))
         x, residual = jnp.pad(x, pad), jnp.pad(residual, pad)
+        if rope:
+            cos_sin = jnp.pad(cos_sin, pad)
     # Every weight and parameter stays in HBM in its stored shape, where the
     # kernel copies it from: XLA would otherwise stage or relayout it with
     # ops around the call.
@@ -990,6 +1110,8 @@ def all_reduce_norm_linear(
         norm_w3, w3, s3 = tail
         n3 = w3.shape[1]
         weights += [pin(norm_w3), pin(s3.astype(F32)), pin(w3)]
+    if rope:
+        weights.append(pin(cos_sin.astype(F32)))
     call = _build(
         n,
         mp,
@@ -1004,12 +1126,17 @@ def all_reduce_norm_linear(
         x_parts,
         n3,
         chips,
+        rope,
     )
-    out, res = call(
+    *outs, res = call(
         rank.reshape((1,)).astype(jnp.int32),
         pin(x) if x_parts else x,
         pin(residual),
         pin(norm_w),
         *weights,
     )
+    if rope:
+        q, kv = outs
+        return (q, kv, res) if mp == m else (q[:, :m], kv[:m], res[:m])
+    (out,) = outs
     return (out, res) if mp == m else (out[:m], res[:m])

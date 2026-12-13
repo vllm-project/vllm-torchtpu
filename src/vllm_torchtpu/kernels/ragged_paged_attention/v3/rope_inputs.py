@@ -51,31 +51,59 @@ def _pack_pair(row0: jax.Array, row1: jax.Array) -> jax.Array:
     return pltpu.pack_elementwise([row0, row1], packed_dtype=jnp.bfloat16)
 
 
+def word_views(q_ref, kv_ref, num_rows: int, num_q_heads: int):
+    """u32 views of a block of `num_rows` rows of the packed q
+    (`[1, num_rows, num_q_heads // 2, 2, 128]`) and kv (`[num_rows, 1, 2, 128]`)
+    refs: a word holds one head pair's element (q) or a row's k and v
+    elements."""
+    pairs = num_q_heads // 2
+    return (
+        q_ref.bitcast(jnp.uint32).reshape(num_rows * pairs, HEAD_DIM),
+        kv_ref.bitcast(jnp.uint32).reshape(num_rows, HEAD_DIM),
+    )
+
+
+def store_rotated_rows(
+    head, cos_sin, first_half, q_words, kv_words, *, row0, num_rows, num_q_heads
+):
+    """Rotates rows `[row0, row0 + num_rows)` of a qkv block by their float32
+    `[cos | sin]` (`cos_sin`) and stores them into `word_views`: `head(h)` is
+    head h's float32 rows (q heads, then one k head, then one v head) and
+    `first_half` a [num_rows, 128] mask of the lanes below 64."""
+    pairs = num_q_heads // 2
+    sin_cos = pltpu.roll(cos_sin, _HALF, 1)
+    cos2 = jnp.where(first_half, cos_sin, sin_cos)
+    sin2 = jnp.where(first_half, -sin_cos, cos_sin)
+    for p in range(pairs):
+        q_words[pl.ds(row0 * pairs + p, num_rows, stride=pairs), :] = _pack_pair(
+            _rotate(head(2 * p), cos2, sin2), _rotate(head(2 * p + 1), cos2, sin2)
+        )
+    kv_words[pl.ds(row0, num_rows), :] = _pack_pair(
+        _rotate(head(num_q_heads), cos2, sin2), head(num_q_heads + 1)
+    )
+
+
 def _rope_qkv_kernel(qkv_ref, cos_sin_ref, *refs, num_q_heads, block_rows):
     q_ref, kv_ref = refs[-2:]
-    pairs = num_q_heads // 2
-    # A word holds one head pair's element (q) or a row's k and v elements.
-    q_words = q_ref.bitcast(jnp.uint32).reshape(block_rows * pairs, HEAD_DIM)
-    kv_words = kv_ref.bitcast(jnp.uint32).reshape(block_rows, HEAD_DIM)
+    q_words, kv_words = word_views(q_ref, kv_ref, block_rows, num_q_heads)
     first_half = jax.lax.broadcasted_iota(jnp.int32, (_SLAB_ROWS, HEAD_DIM), 1) < _HALF
 
     def slab(s, carry):
         r0 = pl.multiple_of(s * _SLAB_ROWS, _SLAB_ROWS)
         rows = pl.ds(r0, _SLAB_ROWS)
-        cos_sin = cos_sin_ref[rows, :].astype(jnp.float32)
-        sin_cos = pltpu.roll(cos_sin, _HALF, 1)
-        cos2 = jnp.where(first_half, cos_sin, sin_cos)
-        sin2 = jnp.where(first_half, -sin_cos, cos_sin)
 
         def head(h):
             return qkv_ref[rows, pl.ds(h * HEAD_DIM, HEAD_DIM)].astype(jnp.float32)
 
-        for p in range(pairs):
-            q_words[pl.ds(r0 * pairs + p, _SLAB_ROWS, stride=pairs), :] = _pack_pair(
-                _rotate(head(2 * p), cos2, sin2), _rotate(head(2 * p + 1), cos2, sin2)
-            )
-        kv_words[rows, :] = _pack_pair(
-            _rotate(head(num_q_heads), cos2, sin2), head(num_q_heads + 1)
+        store_rotated_rows(
+            head,
+            cos_sin_ref[rows, :].astype(jnp.float32),
+            first_half,
+            q_words,
+            kv_words,
+            row0=r0,
+            num_rows=_SLAB_ROWS,
+            num_q_heads=num_q_heads,
         )
         return carry
 

@@ -48,7 +48,10 @@ first round runs under the `o_proj` weight stream. The down projection's
 column chunks go to their ranks the same way, so the next layer's call
 starts from the all-reduce's second round; that second round, the next
 layer's input norm and its `qkv_proj` then run in the MLP's call too, whose
-`qkv_proj` weight streams right after the down weight.
+`qkv_proj` weight streams right after the down weight. Where the sequence-
+parallel path rotates q and k with `rope_qkv_rows`, that call also rotates
+them and returns them in the attention kernel's packed inputs, so no XLA op
+runs between it and the attention.
 
 `_attention_output` is adapted from upstream vLLM
 `vllm/model_executor/models/mistral.py` (`MistralAttention.forward` at
@@ -58,7 +61,7 @@ layer's input norm and its `qkv_proj` then run in the MLP's call too, whose
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
 from vllm.config import get_current_vllm_config
@@ -481,6 +484,26 @@ def _mlp_output_in_parts(layer: MistralDecoderLayer) -> bool:
     )
 
 
+def _mlp_ropes_next_qkv(layer: MistralDecoderLayer) -> bool:
+    """Whether a layer's MLP call that runs the next layer's `qkv_proj`
+    (`_mlp_runs_next_qkv`) also rotates its q and k as `rope_qkv_rows` does,
+    into the attention kernel's packed inputs (TPU_ROPE_INTO_ATTENTION_INPUTS):
+    one k head and an even number of q heads of 128 per rank. Every layer
+    decides alike: it reads only what all layers of a model share."""
+    attn = layer.self_attn
+    return cast("Any", layer)._tpu_tail_rope and small_all_reduce.norm_linear_supported(
+        tuple(int(r) for r in get_tp_group().ranks),
+        layer.post_attention_layernorm.variance_epsilon,
+        layer.post_attention_layernorm.weight.shape[0],
+        layer.mlp.gate_up_proj.weight.shape[1],
+        layer.mlp.down_proj.weight.shape[1],
+        attn.o_proj.weight.shape[0] if _folds_o_proj(layer) else None,
+        parts=True,
+        n3=attn.qkv_proj.weight.shape[1],
+        rope=True,
+    )
+
+
 def _mlp_runs_next_qkv(layer: MistralDecoderLayer) -> bool:
     """Whether a layer's MLP call (all but the last layer's) also finishes
     its all-reduce and runs the next layer's input norm and `qkv_proj`, so
@@ -506,29 +529,41 @@ def _mlp_runs_next_qkv(layer: MistralDecoderLayer) -> bool:
     )
 
 
+class _AttentionInputs(NamedTuple):
+    """A layer's rotated q and k, with v, in the attention kernel's packed
+    inputs (`rope_qkv_rows`' layouts), as the previous layer's MLP call
+    returns them (`_mlp_ropes_next_qkv`)."""
+
+    q: torch.Tensor
+    kv: torch.Tensor
+
+
 def _norm_linear_forward(
     layer: MistralDecoderLayer,
     positions: torch.Tensor,
-    hidden_states: torch.Tensor,
+    hidden_states: torch.Tensor | _AttentionInputs,
     residual: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor | _AttentionInputs, torch.Tensor]:
     """The upstream layer with each all-reduce, the residual add, RMSNorm and
     linear after it in one call. `hidden_states` is the previous layer's MLP
     output before its all-reduce (as its first round, given
     `_mlp_output_in_parts`), except the first layer's embedding; every layer
     but the last returns its own that way. Given `_mlp_runs_next_qkv`, it is
     instead this layer's `qkv_proj` output, and every layer but the last
-    returns the next one's."""
+    returns the next one's, rotated into `_AttentionInputs` given
+    `_mlp_ropes_next_qkv`."""
     attn, mlp = layer.self_attn, layer.mlp
     norm = layer.input_layernorm
     parts = _mlp_output_in_parts(layer)
     runs_next_qkv = _mlp_runs_next_qkv(layer)
     if residual is None:
+        assert isinstance(hidden_states, torch.Tensor)
         residual = hidden_states
         qkv = attn.qkv_proj(norm(hidden_states))[0]
     elif runs_next_qkv:
         qkv = hidden_states
     else:
+        assert isinstance(hidden_states, torch.Tensor)
         qkv, residual = small_all_reduce.all_reduce_norm_linear(
             hidden_states,
             residual,
@@ -538,7 +573,10 @@ def _norm_linear_forward(
             attn.qkv_proj.weight_scale,
             parts=parts,
         )
-    attn_out = _attention_output(attn, positions, qkv)
+    if isinstance(qkv, _AttentionInputs):
+        attn_out = attn.attn(*_attention_input_views(qkv.q, qkv.kv))
+    else:
+        attn_out = _attention_output(attn, positions, qkv)
     o_proj = attn.o_proj
     front: tuple[torch.Tensor, torch.Tensor] | tuple[()] = ()
     if _folds_o_proj(layer):
@@ -560,18 +598,26 @@ def _norm_linear_forward(
         down.weight_scale,
     )
     tail = None
+    cos_sin = None
     if runs_next_qkv and not last:
         nxt = cast("Any", layer)._tpu_sp_next
         qkv_proj = nxt.self_attn.qkv_proj
         tail = (nxt.input_layernorm.weight, qkv_proj.weight, qkv_proj.weight_scale)
-    out, residual = small_all_reduce.all_reduce_norm_linear(
+        if _mlp_ropes_next_qkv(layer):
+            cos_sin = _cos_sin_rows(nxt.self_attn, positions, attn_out)
+    outs = small_all_reduce.all_reduce_norm_linear(
         attn_out,
         residual,
         *mlp_args,
         *front,
         parts=parts and not last,
         tail=tail,
+        cos_sin=cos_sin,
     )
+    if cos_sin is not None:
+        q, kv, residual = outs
+        return _AttentionInputs(q, kv), residual
+    out, residual = outs
     if last:
         out = tensor_model_parallel_all_reduce(out)
     return out, residual
@@ -720,8 +766,14 @@ def _patched_layer_init(self: MistralDecoderLayer, *args: Any, **kwargs: Any) ->
     else:
         _building.norm_linear = False
     layer._tpu_sp = _building
-    layer._tpu_sp_rope_rows = _building.enabled and _ropes_into_attention_inputs(
-        self.self_attn
+    rope_inputs_ok = _ropes_into_attention_inputs(self.self_attn)
+    layer._tpu_sp_rope_rows = _building.enabled and rope_inputs_ok
+    # Read by `_mlp_ropes_next_qkv`, with the geometry the tail call rotates.
+    layer._tpu_tail_rope = (
+        rope_inputs_ok
+        and self.self_attn.num_kv_heads == 1
+        and self.self_attn.num_heads % 2 == 0
+        and self.self_attn.head_dim == rope_inputs.HEAD_DIM
     )
     num_layers = get_current_vllm_config().model_config.hf_text_config.num_hidden_layers
     layer._tpu_sp_last = self.layer_idx == num_layers - 1

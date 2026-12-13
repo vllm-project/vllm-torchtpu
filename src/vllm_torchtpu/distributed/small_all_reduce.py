@@ -36,7 +36,9 @@ row-parallel FP8 linear whose output is all-reduced) for each RMSNorm epsilon
 a model asked for while it was built (`request_norm_linear`); a decoder layer
 calls them through `all_reduce_norm_linear`. A gated MLP call can return its
 output as the all-reduce's first round (`parts`), reduced by the next call,
-or (`tail`) finish that all-reduce and run the next layer's first call itself.
+or (`tail`) finish that all-reduce and run the next layer's first call itself,
+which, given its tokens' rotary `[cos | sin]` rows (`rope`), returns that qkv
+projection rotated in the attention kernel's packed inputs.
 
 With TPU_SMALL_ALL_REDUCE_LM_HEAD, arming also builds the op
 of kernels/collectives/lm_head_all_gather (a TP-sharded bf16 LM head and the
@@ -74,9 +76,9 @@ class _Armed(NamedTuple):
     ranks: tuple[int, ...]
     n: int
     rank: torch.Tensor  # int32 [1]: this process's mesh index
-    # (epsilon, gated MLP, front linear, parts, tail linear) -> op, for
+    # (epsilon, gated MLP, front linear, parts, tail linear, rope) -> op, for
     # TPU_SMALL_ALL_REDUCE_NORM_LINEAR.
-    norm_linear: dict[tuple[float, bool, bool, bool, bool], Any] | None = None
+    norm_linear: dict[tuple[float, bool, bool, bool, bool, bool], Any] | None = None
     # (x [m, k], this rank's LM head shard [v, k], lm_head_ranks) -> [m, n * v]
     # logits, for TPU_SMALL_ALL_REDUCE_LM_HEAD.
     lm_head: Any = None
@@ -204,6 +206,7 @@ def _build_norm_linear_op(
     front: bool,
     parts: bool,
     tail: bool,
+    rope: bool,
     index: int,
     chips: tuple[int, ...] | None,
 ) -> Any:
@@ -217,7 +220,10 @@ def _build_norm_linear_op(
 
     n = int(mesh.shape[axis_name])
     spec = P(axis_name)
-    num_inputs = (8 if gated else 6) + (2 if front else 0) + (3 if tail else 0)
+    num_inputs = (
+        (8 if gated else 6) + (2 if front else 0) + (3 if tail else 0) + int(rope)
+    )
+    num_outputs = 3 if rope else 2
     call = functools.partial(
         kernel.all_reduce_norm_linear,
         n=n,
@@ -228,6 +234,9 @@ def _build_norm_linear_op(
     )
 
     def body(*args):
+        if rope:
+            *args, cos_sin = args
+            return call(*args[:-3], tail=tuple(args[-3:]), cos_sin=cos_sin)
         if tail:
             return call(*args[:-3], tail=args[-3:])
         return call(*args)
@@ -236,7 +245,7 @@ def _build_norm_linear_op(
         body,
         mesh=mesh,
         in_specs=(spec,) * num_inputs,
-        out_specs=(spec, spec),
+        out_specs=(spec,) * num_outputs,
         check_vma=False,
     )
 
@@ -315,31 +324,84 @@ def _build_norm_linear_op(
     ) -> tuple[jax.Array, jax.Array]:
         return sharded(x, residual, norm_w, rank, w1, s1, w2, s2, norm_w3, w3, s3)
 
+    # The rotary rows come after the tail's weights, where the next layer's
+    # rotation reads them.
+    def front_gated_mlp_tail_rope(
+        x: jax.Array,
+        wx: jax.Array,
+        sx: jax.Array,
+        residual: jax.Array,
+        norm_w: jax.Array,
+        rank: jax.Array,
+        w1: jax.Array,
+        s1: jax.Array,
+        w2: jax.Array,
+        s2: jax.Array,
+        norm_w3: jax.Array,
+        w3: jax.Array,
+        s3: jax.Array,
+        cos_sin: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return sharded(
+            x, residual, norm_w, rank, w1, s1, w2, s2, wx, sx, norm_w3, w3, s3, cos_sin
+        )
+
+    def gated_mlp_tail_rope(
+        x: jax.Array,
+        residual: jax.Array,
+        norm_w: jax.Array,
+        rank: jax.Array,
+        w1: jax.Array,
+        s1: jax.Array,
+        w2: jax.Array,
+        s2: jax.Array,
+        norm_w3: jax.Array,
+        w3: jax.Array,
+        s3: jax.Array,
+        cos_sin: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return sharded(
+            x, residual, norm_w, rank, w1, s1, w2, s2, norm_w3, w3, s3, cos_sin
+        )
+
     assert gated or not (front or tail), "front and tail linears need a gated MLP"
     assert parts or not tail, "a tail linear finishes a parts all-reduce"
+    assert tail or not rope, "only a tail linear's output is rotated"
     if front:
-        kind, fn = "front_gated_mlp", front_gated_mlp_tail if tail else front_gated_mlp
+        kind, fn = "front_gated_mlp", front_gated_mlp
+        if tail:
+            fn = front_gated_mlp_tail_rope if rope else front_gated_mlp_tail
     elif tail:
-        kind, fn = "gated_mlp", gated_mlp_tail
+        kind, fn = "gated_mlp", gated_mlp_tail_rope if rope else gated_mlp_tail
     else:
         kind, fn = ("gated_mlp", gated_mlp) if gated else ("linear", linear)
     if parts:
         kind += "_parts"
     if tail:
         kind += "_tail"
+    if rope:
+        kind += "_rope"
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         f"{NORM_LINEAR_OP_NAME}_{kind}_{index}",
         fn,
         mesh=mesh,
         input_partition_specs=(spec,) * num_inputs,
-        output_partition_specs=(spec, spec),
+        output_partition_specs=(spec,) * num_outputs,
     )
 
     def fake(x, *args):
         if front:
             args = args[2:]
         residual, _, _, w1, _, *rest = args
+        if rope:
+            m, d = x.shape[0], rest[-1].shape[1]
+            heads = rest[3].shape[1] // d - 2
+            return (
+                x.new_empty((1, m, heads // 2, 2, d)),
+                x.new_empty((m, 1, 2, d)),
+                torch.empty_like(residual),
+            )
         out_features = (rest[3] if tail else rest[0] if rest else w1).shape[1]
         return x.new_empty((x.shape[0], out_features)), torch.empty_like(residual)
 
@@ -507,6 +569,7 @@ def norm_linear_supported(
     kx: int | None = None,
     parts: bool = False,
     n3: int | None = None,
+    rope: bool = False,
 ) -> bool:
     """Whether `all_reduce_norm_linear` takes every decode bucket (up to
     fp8_stream.MAX_ROWS rows) of an all-reduce over `ranks` of width
@@ -514,7 +577,8 @@ def norm_linear_supported(
     after (given kx) a front [kx, hidden] FP8 linear, with (given parts) the
     gated MLP's output returned as, or the linear's input taken as, the next
     all-reduce's first round, or (given n3 too) reduced in the call and fed
-    to a tail [hidden, n3] FP8 linear: the largest bucket must be one the
+    to a tail [hidden, n3] FP8 linear, (given rope) a qkv projection rotated
+    into the attention kernel's packed inputs: the largest bucket must be one the
     plain op would also run on the kernel (at most
     TPU_SMALL_ALL_REDUCE_MAX_BYTES). Evaluated eagerly under Dynamo: the
     kernel's checks read the TPU info."""
@@ -525,13 +589,13 @@ def norm_linear_supported(
     return (
         armed is not None
         and armed.norm_linear is not None
-        and (float(eps), n2 is not None, kx is not None, parts, n3 is not None)
+        and (float(eps), n2 is not None, kx is not None, parts, n3 is not None, rope)
         in armed.norm_linear
         and ranks == armed.ranks
         and fp8_stream.MAX_ROWS * hidden * 2 <= envs.TPU_SMALL_ALL_REDUCE_MAX_BYTES
         and all(
             kernel.supports(
-                armed.n, m, hidden, n1, n2, kx, parts and n2 is not None, n3
+                armed.n, m, hidden, n1, n2, kx, parts and n2 is not None, n3, rope
             )
             for m in (1, fp8_stream.MAX_ROWS)
         )
@@ -551,7 +615,8 @@ def all_reduce_norm_linear(
     sx: torch.Tensor | None = None,
     parts: bool = False,
     tail: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    cos_sin: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, ...]:
     """(linear(rms_norm(residual + all_reduce(t))), residual + all_reduce(t))
     in one call, where t is x or, given the K-major front weight `wx`, the
     per-channel FP8 matmul of x by `wx` (the row-parallel linear before the
@@ -562,11 +627,15 @@ def all_reduce_norm_linear(
     RMSNorm's weight, its K-major FP8 linear weight and scale), the call
     reduces itself and returns (linear3(rms_norm(r + u)), r + u), with r the
     residual it returns otherwise and u the all-reduced MLP output (kernel
-    `tail`). Only for an all-reduce `norm_linear_supported` accepted, at most
+    `tail`). Given cos_sin too (the tokens' rotary `[cos | sin]` rows) it
+    returns (q, kv, r + u) instead, linear3 being a qkv projection: q and k
+    rotated in the attention kernel's packed inputs (kernel `rope`). Only for
+    an all-reduce `norm_linear_supported` accepted, at most
     fp8_stream.MAX_ROWS rows."""
     armed = _ARMED
     assert armed is not None and armed.norm_linear is not None
-    key = (float(eps), w2 is not None, wx is not None, parts, tail is not None)
+    rope = cos_sin is not None
+    key = (float(eps), w2 is not None, wx is not None, parts, tail is not None, rope)
     op = armed.norm_linear[key]
     front = () if wx is None else (wx, sx)
     weights = (w1, s1) if w2 is None else (w1, s1, w2, s2)
@@ -578,6 +647,7 @@ def all_reduce_norm_linear(
         armed.rank,
         *weights,
         *(tail or ()),
+        *((cos_sin.contiguous(),) if rope else ()),
     )
 
 
@@ -842,13 +912,17 @@ def prebuild_small_all_reduce(
         n=int(mesh.shape[EP_AXIS_NAME]),
         rank=torch.tensor([mesh_index], dtype=torch.int32, device=device),
         norm_linear={
-            (eps, gated, front, parts, tail): _build_norm_linear_op(
-                mesh, EP_AXIS_NAME, eps, gated, front, parts, tail, i, chips
+            (eps, gated, front, parts, tail, rope): _build_norm_linear_op(
+                mesh, EP_AXIS_NAME, eps, gated, front, parts, tail, rope, i, chips
             )
             for i, eps in enumerate(sorted(_NORM_LINEAR_EPS))
             for gated, front in ((False, False), (True, False), (True, True))
             for parts in (False, True)
-            for tail in ((False, True) if gated and parts else (False,))
+            for tail, rope in (
+                ((False, False), (True, False), (True, True))
+                if gated and parts
+                else ((False, False),)
+            )
         },
         lm_head=(
             _build_lm_head_op(mesh, EP_AXIS_NAME)

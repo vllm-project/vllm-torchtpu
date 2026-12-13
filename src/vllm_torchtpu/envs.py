@@ -479,7 +479,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_K3_SP_PREFILL": env_bool("TPU_K3_SP_PREFILL", default=False),
     # Mistral 3 sequence-parallel layers: rotate each row chunk's q and k with
     # a Pallas kernel that writes them straight into the attention kernel's
-    # input layouts (rope_inputs.rope_qkv_rows). 0 = XLA rotation and packing.
+    # input layouts (rope_inputs.rope_qkv_rows); decode buckets: the MLP call
+    # that runs the next layer's qkv_proj rotates it into those layouts too
+    # (all_reduce_norm_linear's cos_sin). 0 = XLA rotation and packing.
     "TPU_ROPE_INTO_ATTENTION_INPUTS": env_bool(
         "TPU_ROPE_INTO_ATTENTION_INPUTS", default=True
     ),
