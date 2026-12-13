@@ -110,7 +110,7 @@ ARRAYS = (
 )
 
 
-def _attention(*arrays, out_vmem):
+def _attention(*arrays, out_vmem, q_vmem=False):
     ql_nope, nope, rope, topk, block_tables, cu_q_lens, distribution, q_raw, table = (
         arrays
     )
@@ -144,6 +144,7 @@ def _attention(*arrays, out_vmem):
         decode_row_widths=(128, 256, 384),
         decode_body_levers=sparse_mla.DECODE_BODY_DEFAULT,
         out_vmem=out_vmem,
+        q_vmem=q_vmem,
     )
 
 
@@ -151,9 +152,11 @@ def _arrays(p):
     return tuple(p[k] for k in ARRAYS)
 
 
-def _call(p, out_vmem):
+def _call(p, out_vmem, q_vmem=False, arrays=None):
     out_vmem = OUT_VMEM_BYTES if out_vmem else 0
-    out, lse = jax.block_until_ready(_attention(*_arrays(p), out_vmem=out_vmem))
+    out, lse = jax.block_until_ready(
+        _attention(*(arrays or _arrays(p)), out_vmem=out_vmem, q_vmem=q_vmem)
+    )
     return np.asarray(out), np.asarray(lse)
 
 
@@ -181,6 +184,26 @@ def test_written_rows_and_merge_bit_identical(real):
     on_x = _rescaled(on_out, on_lse, p["other_lses"])
     assert np.array_equal(on_x, off_x)
     assert not on_x[:, real:].any()
+
+
+@pytest.mark.parametrize("q_pe_form", ["raw256", "narrow128", "flat128"])
+def test_q_vmem_in_place_bit_identical(q_pe_form):
+    """`q_vmem` with `out_vmem`: the kernel reads q / q_pe and writes the
+    partial in place (VMEM operands) instead of staging them; the raw q head
+    (D/I layers), its 128-lane tail and the flat tail (M layers)."""
+    _require_tpu()
+    real = 36
+    p = _problem(real, seed=real)
+    arrays = list(_arrays(p))
+    tail = p["q_raw"][..., RAW_HEAD - 128 :]
+    if q_pe_form == "narrow128":
+        arrays[ARRAYS.index("q_raw")] = tail
+    elif q_pe_form == "flat128":
+        arrays[ARRAYS.index("q_raw")] = tail.reshape(TOKENS, HEADS * 128)
+    off_out, off_lse = _call(p, out_vmem=True, arrays=arrays)
+    on_out, on_lse = _call(p, out_vmem=True, q_vmem=True, arrays=arrays)
+    assert np.array_equal(_bits16(on_out[:real]), _bits16(off_out[:real]))
+    assert np.array_equal(on_lse.view(np.uint32), off_lse.view(np.uint32))
 
 
 def test_positive_control_padding_lse():
