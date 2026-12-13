@@ -417,11 +417,15 @@ def compute_batched_seq_metadata(
             )
             if cp_size > 1:
                 visible = cp_local_length(visible, cp_rank, cp_size, interleave_c)
-            seg_num_bkv = jnp.where(
-                is_valid_seq_tile[None, :] & (hi > lo),
-                jnp.maximum(1, pl.cdiv(visible, bkv_sz)),
-                s_num_bkv[None, :],
-            ).astype(jnp.int32).reshape(-1)
+            seg_num_bkv = (
+                jnp.where(
+                    is_valid_seq_tile[None, :] & (hi > lo),
+                    jnp.maximum(1, pl.cdiv(visible, bkv_sz)),
+                    s_num_bkv[None, :],
+                )
+                .astype(jnp.int32)
+                .reshape(-1)
+            )
         else:
             seg_num_bkv = jnp.tile(s_num_bkv, num_chunks)
         seg_seq_tiles = jnp.tile(all_seq_tiles, num_chunks)

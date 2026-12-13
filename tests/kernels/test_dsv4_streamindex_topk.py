@@ -1763,7 +1763,8 @@ def test_decode_tail_prefix_is_bitwise(
                      id="decode_rows_lazy"),
         pytest.param((1, 1, 1, 1, 1, 4, 21), (5000, 777, 3000, 9, 8 * 4000, 9001, 3021),
                      8, 5, 16, None, id="decode_batched_dcp8_rank5"),
-        # Chunked: the MIXED schedule branchless, DECODE ones eager (unchanged).
+        # Chunked: the MIXED schedule branchless; every decode row is in chunk
+        # 0, so the DECODE schedules are built in its branch.
         pytest.param((1, 1, 4, 250), (5000, 777, 9001, 3021), 1, 0, 16, 64,
                      id="chunked"),
     ],
@@ -1808,6 +1809,59 @@ def test_shared_meta_is_bitwise(T_list, S_list, cp_size, cp_rank, bkv_p, chunk):
     np.testing.assert_array_equal(
         np.array(on_scores).view(np.int32), np.array(off_scores).view(np.int32),
         err_msg="shared_meta changed scores")
+
+
+def _count_outside_cond(jaxpr, primitive: str) -> int:
+    """Equations of `primitive` in `jaxpr` and its sub-jaxprs, not counting
+    any under a `cond`."""
+    n = 0
+    for eqn in jaxpr.eqns:
+        if eqn.primitive.name == "cond":
+            continue
+        n += eqn.primitive.name == primitive
+        for param in eqn.params.values():
+            sub = getattr(param, "jaxpr", param)
+            if hasattr(sub, "eqns"):
+                n += _count_outside_cond(sub, primitive)
+    return n
+
+
+# fmt: off
+@pytest.mark.parametrize(
+    "T_list,S_list,chunk",
+    [
+        # Served PP prefill shape: chunked, q_len-1 rows in chunk 0 only.
+        pytest.param((1, 1, 4, 250), (5000, 777, 9001, 3021), 64, id="chunked"),
+        pytest.param((1, 1, 4, 250), (5000, 777, 9001, 3021), None, id="unchunked"),
+    ],
+)
+# fmt: on
+def test_early_exit_builds_the_schedule_outside_its_cond(T_list, S_list, chunk):
+    """Under `enable_early_exit` the step schedule is built before the
+    early-exit cond, where XLA can keep one copy for every indexer layer (a
+    cond's branches are never CSE'd), and the result is unchanged.
+
+    The structural check: the MIXED schedule's scatter-add sits outside every
+    cond in the traced program. Bitwise: early exit on and off agree on a
+    batch the scoring path serves.
+    """
+    B = len(T_list)
+    inputs = _chunk_inputs(T_list, _fragmented_pages(B, 40), 256, 32, 128)
+    kwargs = _chunk_call_kwargs(inputs, T_list, S_list, 2048, 1, 4, 16, _SAL, chunk)
+    kwargs["q"] = kwargs["q"].astype(jnp.float8_e4m3fn)
+    kwargs["distribution"] = jnp.array(kwargs["distribution"], jnp.int32)
+    kwargs.update(skip_empty_decode=True, skip_empty_decode_chunked=True,
+                  decode_pack=True, shared_meta=True)
+    on = dict(kwargs, enable_early_exit=True)
+    jaxpr = jax.make_jaxpr(functools.partial(streamindex_topk, **on))().jaxpr
+    assert _count_outside_cond(jaxpr, "scatter-add") >= 1, (
+        "the schedule is built inside the early-exit cond")
+
+    off_idx = np.array(streamindex_topk(**kwargs))
+    on_idx = np.array(streamindex_topk(**on))
+    assert (off_idx[: sum(T_list)] >= 0).any(), "vacuous: no index selected"
+    np.testing.assert_array_equal(
+        on_idx, off_idx, err_msg="early exit changed the scoring path's indices")
 
 
 # fmt: off

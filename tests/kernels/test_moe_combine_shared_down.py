@@ -102,7 +102,7 @@ def _combine(slab, coef, pos):
     )(slab, coef, pos)
 
 
-def _fused(slab, coef, pos, mid, w2, w2_scale):
+def _fused(slab, coef, pos, mid, w2, w2_scale, **tiling):
     tokens, topk = pos.shape
     mid_q, mid_scale = quantize_tensor(mid, w2.dtype)
     return csd.build(
@@ -111,6 +111,7 @@ def _fused(slab, coef, pos, mid, w2, w2_scale):
         hidden=w2.shape[1],
         inter=w2.shape[0],
         routed_scale=SCALE,
+        **tiling,
     )(slab, coef, pos, mid_q, mid_scale, w2, w2_scale)
 
 
@@ -126,11 +127,13 @@ def _incumbent(slab, coef, pos, mid, w2, w2_scale):
         (4096, 6144, 2048, None),
         (2560, 6144, 2048, None),
         (3584, 6144, 2048, None),
-        (512, 6144, 2048, "multiple (>= 2)"),
-        (2304, 6144, 2048, "multiple (>= 2)"),
+        (2048, 6144, 2048, None),
+        (128, 6144, 2048, "multiple (>= 2)"),
+        (2368, 6144, 2048, "multiple (>= 2)"),
         (4096, 6144 - 128, 2048, "lane-aligned chunks"),
         (4096, 6144, 2000, "not lane multiples"),
-        (4096, 7168, 2048, "of VMEM"),  # a 7168-wide model's buffers do not fit
+        (4096, 7168, 2048, None),
+        (4096, 10240, 2048, "of VMEM"),  # a 10240-wide model's buffers do not fit
     ],
 )
 def test_unsupported_reason(monkeypatch, tokens, hidden, inter, reason):
@@ -166,7 +169,7 @@ def interpret(monkeypatch):
     prefill_v2.build_combine.cache_clear()
 
 
-# Two 512-row tiles of eight 64-token gather steps, eight 128-column chunks.
+# Eight 128-row tiles of two 64-token gather steps, two 512-column chunks.
 SMALL = dict(tokens=1024, topk=4, hidden=1024, inter=256)
 
 
@@ -197,13 +200,23 @@ def test_interpret_output_matches_the_reference(interpret):
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("tokens", [2560, 3072, 3584, 4096])
+@pytest.mark.parametrize("tokens", [2048, 2560, 3072, 3584, 4096])
 def test_tpu_bit_identical_to_combine_then_shared_down(tpu, tokens):
     """GLM-5.2's shapes: bit for bit the combine followed by the runner's
     shared down projection + routed * 2.5 (one XLA fusion)."""
     ops = _operands(tokens, 8, 6144, 2048, seed=tokens)
     got = jax.jit(_fused)(*ops)
     want = jax.jit(_incumbent)(*ops)
+    assert np.array_equal(_bits(got), _bits(want))
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tokens", [2048, 4096])
+def test_tpu_tile_rows_do_not_change_the_bits(tpu, tokens):
+    """The tile only regroups rows: 512-row tiles give the default's bits."""
+    ops = _operands(tokens, 8, 6144, 2048, seed=tokens + 1)
+    got = jax.jit(_fused)(*ops)
+    want = jax.jit(functools.partial(_fused, tile_rows=512))(*ops)
     assert np.array_equal(_bits(got), _bits(want))
 
 

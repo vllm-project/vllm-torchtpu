@@ -293,9 +293,11 @@ def _get_quant_moe_shared_op(eps: float):
             return op
         tag = f"{float(eps):.3e}".replace(".", "p").replace("-", "m").replace("+", "")
 
+        # jax_op takes a fixed-length tuple return, not tuple[jax.Array, ...]:
+        # (y, x_q, x_scale, shared x_q, shared x_scale, new residual), as `fake`.
         def fn(
             x: jax.Array, residual: jax.Array, weight: jax.Array
-        ) -> tuple[jax.Array, ...]:
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
             return kernel.fused_add_rms_norm_quant_moe_shared(
                 x, residual, weight, eps=float(eps), slice_rows=kernel.SLICE_ROWS
             )
