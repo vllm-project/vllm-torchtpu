@@ -141,6 +141,28 @@ def test_decode_q_manual_same_bits(served):
     _same(ref, _run(args, 16, served, "pair+rows"))
 
 
+@pytest.mark.parametrize("reqs", [2, 16, 24])
+def test_decode_lse_heads_same_bits(served, reqs):
+    """Paired one-call calls of 16-head KV groups write their lse head-major in
+    the kernel (`_DECODE_LSE_HEADS`, one partial lane block at 16 tokens, whole
+    ones at 128 and 192): the bits of the [G, tiles, Hg * Bq] rows relaid out."""
+    args = _inputs(np.random.default_rng(reqs + 11), 2, 16, reqs, 640, 10)
+    served.setattr(msa_attention_lse, "_DECODE_LSE_HEADS", False)
+    ref = _run(args, 16, served, "pair+rows")
+    stores = []
+    orig = msa_attention_lse._store_lse_heads
+
+    def spy(*a):
+        stores.append(1)
+        return orig(*a)
+
+    served.setattr(msa_attention_lse, "_store_lse_heads", spy)
+    served.setattr(msa_attention_lse, "_DECODE_LSE_HEADS", True)
+    got = _run(args, 16, served, "pair+rows")
+    assert stores, "the head-major lse store must be traced"
+    _same(ref, got)
+
+
 def test_pair_rows_mutation_detected(served):
     """A wrong page from the row ring changes the output: the paired calls
     really read their pages through `rows` (``row_page``)."""

@@ -38,6 +38,8 @@ from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
 
 logger = init_logger(__name__)
 
+_LANES = 128
+
 # Page counts a kernel step may run at besides the full group (`_kernel`).
 # 24 serves 32-page groups (32, 48: 64-page ones): a step costs per score
 # column, filled or not, and a 17-24-page remainder is common there
@@ -729,6 +731,7 @@ def _kernel(
     packed_ids: bool = False,
     lean: bool = False,
     q_ready=None,
+    lse_heads: bool = False,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -790,6 +793,7 @@ def _kernel(
     page's row when its last page's falls in it (the union is sorted by key;
     ``window_ref`` notes which, and where it starts), else one row a page."""
     assert q_ready is None or pair, "q_ready: `_pair_loop` waits for the query block"
+    assert not lse_heads or not transposed, "lse_heads: rows on sublanes (`attend`)"
     fp4 = fp4_rows is not None
     # `bf16_cache`: the last scratch is the cache's pages unpacked to bf16,
     # [cache_size, S, 2D]; filled after the cache, read when it is in use.
@@ -992,7 +996,10 @@ def _kernel(
             selected_ref = selected_ref.at[rows, :]
             local_page_ref = local_page_ref.at[rows, :]
             local_limit_ref = local_limit_ref.at[rows, :]
-            lse_ref = lse_ref.at[:, pl.ds(at, 1)]
+            if not lse_heads:
+                lse_ref = lse_ref.at[:, pl.ds(at, 1)]
+        else:
+            at = 0
         meta = work_meta_ref[w]
         count = work_count_ref[w]
         num_heads, block_q, head_dim = q_ref.shape
@@ -1237,8 +1244,12 @@ def _kernel(
             """Rows of query-head part `part` of `parts` (all heads by default)."""
             if parts == 1:
                 put(out)
-                lse_ref[...] = lse.T.reshape(lse_ref.shape)  # lane-dense row
+                if lse_heads:
+                    _store_lse_heads(lse_ref, lse, at)
+                else:
+                    lse_ref[...] = lse.T.reshape(lse_ref.shape)  # lane-dense row
                 return
+            assert not lse_heads, "lse_heads: one query-head part"
             n = num_heads // parts
             out = out.reshape(n, block_q, head_dim)
             if store_out is None:
@@ -2363,6 +2374,29 @@ def _pair_loop(
         jax.lax.fori_loop(lo, hi, one_by_one, 0)
 
 
+def _store_lse_heads(lse_ref, lse, tile):
+    """Tile `tile`'s lse ``[Hg * Bq, 1]`` (row ``h * Bq + t``) into its tokens'
+    columns of the head-major block ``lse_ref [Hg, W]`` (``W`` the tiles' tokens,
+    whole 128-lane blocks past 128)."""
+    num_heads, width = lse_ref.shape
+    block_q = lse.shape[0] // num_heads
+    per_vreg = _LANES // block_q  # tiles a 128-lane column block holds
+    rows = lse.reshape(num_heads, block_q)
+    rows = jnp.concatenate(
+        [rows, jnp.zeros((num_heads, _LANES - block_q), rows.dtype)], axis=1
+    )
+    first = (tile % per_vreg) * block_q
+    rows = pltpu.roll(rows, first, 1)
+    lane = jax.lax.broadcasted_iota(jnp.int32, (num_heads, _LANES), 1)
+    mine = (lane >= first) & (lane < first + block_q)
+    if width < _LANES:  # one partial column block
+        cols = pl.ds(0, width)
+        mine, rows = mine[:, :width], rows[:, :width]
+    else:
+        cols = pl.ds(pl.multiple_of(tile // per_vreg * _LANES, _LANES), _LANES)
+    lse_ref[:, cols] = jnp.where(mine, rows, lse_ref[:, cols])
+
+
 def _merged_store_rows(block_q: int, num_heads: int, dtype) -> int:
     """The packed output window (`_store_unaligned_rows`) a tile's output is
     merged into, or 1 for a plain store: a window is the output dtype's
@@ -2446,7 +2480,8 @@ def _attention_call(
 
     Writes those heads' and tokens' rows of ``(out [G * Hg, T, D], lse
     [G, T / Bq, (1,) Hg * Bq])`` (a tile's lse a lane-dense row, ``h * Bq +
-    t``; no unit axis in paired one-call calls, `lse_unit`): into `out` in
+    t``; no unit axis in paired one-call calls, `lse_unit`, which write it
+    head-major, ``[G * Hg, T]`` padded to 128-lane blocks, `lse_heads`): into `out` in
     place when given (an earlier call's result), else into new arrays whose
     other rows are unset. A 4-bit `kv_cache` takes its `scale_cache` and
     `scale_rows` (`_kernel`'s `fp4_rows`).
@@ -2522,7 +2557,9 @@ def _attention_call(
             return (w // steps_per_head, *tile_block(w, *prefetch))
         return (prefetch[-2][1], *tile_block(w, *prefetch))
 
-    def lse_block(w, *prefetch):  # `lse_unit` is set with the call's `pair` below
+    def lse_block(w, *prefetch):  # `lse_unit` / `lse_heads` are set with `pair` below
+        if lse_heads:
+            return (head_major_block(w, *prefetch)[0], 0)
         return head_major_block(w, *prefetch) + (0,) * lse_unit
 
     aliased = out is not None
@@ -2598,6 +2635,20 @@ def _attention_call(
     # needs no unit sublane axis, whose squeeze XLA ran as a reduce after the
     # call (decode twin: 0.6-0.7 us a layer at 16 / 32 / 64 tokens).
     lse_unit = not (pair and steps_per_head == 1 and not aliased)
+    # Such a call writes its lse head-major, [G * Hg, T], the layout the DCP
+    # head merge reads: no relayout of the [G, tiles, Hg * Bq] rows after it
+    # (served decode capture: four XLA copies, 0.57 us a layer at T=128).
+    # (Its [Hg, W] block tiles the sublanes: Hg a multiple of 8.)
+    lse_heads = (
+        _DECODE_LSE_HEADS
+        and not lse_unit
+        and num_heads * block_q == _LANES
+        and num_heads % 8 == 0
+    )
+    # Its columns: past one 128-lane block, whole ones (a tile's store is one).
+    lse_cols = (
+        num_tokens if num_tokens <= _LANES else pl.cdiv(num_tokens, _LANES) * _LANES
+    )
     q_manual = bool(
         _DECODE_Q_MANUAL and pair and q_in_hbm and steps_per_head
         and (steps_per_head == 1 or q_rows % 32 == 0)
@@ -2624,7 +2675,9 @@ def _attention_call(
                 (num_heads, tiles_per_step * block_q, head_dim), head_major_block
             ),
             pl.BlockSpec(
-                (1, tiles_per_step) + (1,) * lse_unit + (num_heads * block_q,),
+                (num_heads, lse_cols)
+                if lse_heads
+                else (1, tiles_per_step) + (1,) * lse_unit + (num_heads * block_q,),
                 lse_block,
             ),
         ],
@@ -2691,6 +2744,7 @@ def _attention_call(
             sorted_sets=bool(pair) and pair_sorted,
             packed_ids=pair_ids,
             lean=bool(pair) and num_tokens >= _LEAN_MIN_TOKENS,
+            lse_heads=lse_heads,
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),
         grid_spec=grid_spec,
@@ -2699,7 +2753,9 @@ def _attention_call(
                 (num_q_heads, num_tokens, head_dim), _out_dtype(q.dtype)
             ),
             jax.ShapeDtypeStruct(
-                (num_q_heads // num_heads, num_tokens // block_q)
+                (num_q_heads, lse_cols)
+                if lse_heads
+                else (num_q_heads // num_heads, num_tokens // block_q)
                 + (1,) * lse_unit
                 + (num_heads * block_q,),
                 jnp.float32,
@@ -3955,6 +4011,9 @@ _DECODE_SORT_SETS = True
 # `pair` decode calls with q in HBM (`_Q_IN_HBM_MIN_TOKENS`) copy their query
 # blocks themselves (`_attention_call` `q_manual`).
 _DECODE_Q_MANUAL = True
+# Paired one-call decode calls write their lse head-major (`_attention_call`
+# `lse_heads`).
+_DECODE_LSE_HEADS = True
 # `pair` + `pair_ids` calls' `start_set` (`lean`) reads every union word of a
 # set's width unpredicated and slices each group's KV head rows once, so a
 # page slot's copies pay ~12 scalar ops, not ~16 (2 scalar slots a bundle;
@@ -4367,6 +4426,10 @@ def _k27_route(q, kv_cache, selected, local_page, local_limit, page_table,
 def _finish(out, num_tokens, block_q, head_major):
     out, lse = out
     num_q_heads = out.shape[0]
+    if lse.ndim == 2:  # already head-major (`_attention_call` `lse_heads`)
+        if head_major:
+            return out[:, :num_tokens], lse[:, :num_tokens]
+        return out.transpose(1, 0, 2)[:num_tokens], lse.T[:num_tokens]
     # lse [head blocks, tiles, (1,) Hg * Bq] -> [T, G * Hg] (or head-major)
     num_blocks, num_tiles = lse.shape[:2]
     if head_major:
