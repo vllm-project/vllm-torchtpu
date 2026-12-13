@@ -17,6 +17,7 @@ import multiprocessing
 import queue
 import traceback
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
@@ -115,6 +116,137 @@ def torchrun_worker_env(world_size: int) -> dict[str, str]:
     return env
 
 
+# A rank writes these as it starts up, so that the parent can tell how far a
+# rank got even when it died before writing its result.
+TPU_READY_MARKER = "rank_{}.tpu_ready"
+IN_CHECK_MARKER = "rank_{}.in_check"
+# Per-attempt limit for every rank to bring up its TPU. A healthy group takes
+# well under a minute; a rank stuck in START_SESSION gives up after ~8 min.
+INIT_TIMEOUT_SECONDS = 120
+RETRY_WAIT_SECONDS = 30
+_TPU_DEVICE_PREFIXES = ("/dev/vfio/", "/dev/accel")
+
+
+@dataclass(frozen=True)
+class RankRecord:
+    """How far one rank got in a launch attempt."""
+
+    rank: int
+    tpu_ready: bool
+    reached_check: bool
+
+
+def read_rank_records(result_dir: Any, world_size: int) -> list[RankRecord]:
+    return [
+        RankRecord(
+            rank=rank,
+            tpu_ready=(result_dir / TPU_READY_MARKER.format(rank)).exists(),
+            reached_check=(result_dir / IN_CHECK_MARKER.format(rank)).exists(),
+        )
+        for rank in range(world_size)
+    ]
+
+
+def init_failed_ranks(records: list[RankRecord]) -> list[int]:
+    """Ranks that never brought up their TPU, if the attempt failed during
+    TPU bring-up; empty when a rank reached `check`, whose failures are the
+    test's own result."""
+    if any(r.reached_check for r in records):
+        return []
+    return [r.rank for r in records if not r.tpu_ready]
+
+
+def should_retry_launch(
+    records: list[RankRecord], *, attempt: int, max_attempts: int
+) -> bool:
+    """Relaunch only when TPU bring-up failed and attempts are left."""
+    return attempt < max_attempts and bool(init_failed_ranks(records))
+
+
+def tpu_device_holders(exclude_pids: tuple[int, ...] = ()) -> list[str]:
+    """`pid cmdline` of every process with a TPU device file open (as `fuser`
+    on /dev/vfio/* would report), to tell a chip that an earlier test did not
+    release from a runtime failure."""
+    import os
+    from pathlib import Path
+
+    holders = []
+    for proc in Path("/proc").glob("[0-9]*"):
+        if int(proc.name) in exclude_pids:
+            continue
+        try:
+            fds = [os.readlink(fd) for fd in (proc / "fd").iterdir()]
+            cmdline = (proc / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if any(fd.startswith(_TPU_DEVICE_PREFIXES) for fd in fds):
+            cmd = cmdline.replace(b"\0", b" ").decode(errors="replace").strip()
+            holders.append(f"{proc.name} {cmd[:120]}")
+    return holders
+
+
+def _clear_attempt_files(result_dir: Any, world_size: int) -> None:
+    for rank in range(world_size):
+        for name in (
+            f"rank_{rank}.json",
+            TPU_READY_MARKER.format(rank),
+            IN_CHECK_MARKER.format(rank),
+        ):
+            (result_dir / name).unlink(missing_ok=True)
+
+
+def _run_torchrun_once(
+    command: list[str],
+    result_dir: Any,
+    *,
+    world_size: int,
+    env: dict[str, str],
+    cwd: Any,
+    timeout: float,
+    init_timeout: float,
+    log_path: Any,
+) -> tuple[int | None, bool]:
+    """One launch; returns (exit code, whether TPU bring-up timed out)."""
+    import os
+    import signal
+    import subprocess
+    import time
+
+    start = time.monotonic()
+    init_timed_out = False
+    with open(log_path, "w", encoding="utf-8", errors="replace") as log:
+        process = subprocess.Popen(
+            command,
+            cwd=cwd,
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            while process.poll() is None:
+                elapsed = time.monotonic() - start
+                if elapsed >= timeout:
+                    break
+                if elapsed >= init_timeout:
+                    records = read_rank_records(result_dir, world_size)
+                    if init_failed_ranks(records):
+                        init_timed_out = True
+                        break
+                time.sleep(1)
+        finally:
+            # Also on pytest's own timeout, which raises out of the loop: the
+            # workers run in their own session and would keep holding the chips.
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+    return process.returncode, init_timed_out
+
+
 def launch_torchrun_workers(
     script: Any,
     result_dir: Any,
@@ -123,48 +255,72 @@ def launch_torchrun_workers(
     env: dict[str, str],
     cwd: Any,
     timeout: float,
+    init_timeout: float = INIT_TIMEOUT_SECONDS,
+    max_attempts: int = 2,
+    retry_wait: float = RETRY_WAIT_SECONDS,
 ) -> Any:
     """Runs `script --worker` on `world_size` ranks; returns the completed
     process. Keep `timeout` under pytest's, so that this, not pytest, ends a
-    hung launch and the workers are reaped."""
+    hung launch and the workers are reaped. All attempts share `timeout`.
+
+    If some rank never brings up its TPU (an error, or no TPU within
+    `init_timeout`) and no rank reached `check`, the group is relaunched
+    once. A failure inside `check` is not retried."""
     import os
-    import signal
     import subprocess
     import sys
+    import time
 
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "torch.distributed.run",
-            "--standalone",
-            "--nnodes=1",
-            f"--nproc-per-node={world_size}",
-            str(script),
-            "--worker",
-            "--result-dir",
-            str(result_dir),
-        ],
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        start_new_session=True,
-    )
-    output = ""
-    try:
-        output, _ = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        output = exc.output or ""
-    finally:
-        # Also on pytest's own timeout, which raises out of communicate(): the
-        # workers run in their own session and would keep holding the chips.
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGTERM)
-            process.wait(timeout=60)
-    return subprocess.CompletedProcess(process.args, process.returncode, output, "")
+    command = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        "--nnodes=1",
+        f"--nproc-per-node={world_size}",
+        str(script),
+        "--worker",
+        "--result-dir",
+        str(result_dir),
+    ]
+    deadline = time.monotonic() + timeout
+    outputs: list[str] = []
+    returncode: int | None = None
+    for attempt in range(1, max_attempts + 1):
+        _clear_attempt_files(result_dir, world_size)
+        remaining = deadline - time.monotonic()
+        log_path = result_dir / f"torchrun_attempt_{attempt}.log"
+        returncode, init_timed_out = _run_torchrun_once(
+            command,
+            result_dir,
+            world_size=world_size,
+            env=env,
+            cwd=cwd,
+            timeout=remaining,
+            init_timeout=min(init_timeout, remaining),
+            log_path=log_path,
+        )
+        outputs.append(log_path.read_text(encoding="utf-8", errors="replace"))
+        records = read_rank_records(result_dir, world_size)
+        if not should_retry_launch(records, attempt=attempt, max_attempts=max_attempts):
+            break
+        if deadline - time.monotonic() - retry_wait < init_timeout:
+            outputs.append(
+                f"torchrun attempt {attempt} failed TPU bring-up; "
+                "no time left to relaunch"
+            )
+            break
+        how = f"timed out after {init_timeout:.0f}s" if init_timed_out else "failed"
+        holders = tpu_device_holders(exclude_pids=(os.getpid(),))
+        line = (
+            f"torchrun attempt {attempt}/{max_attempts}: TPU bring-up {how} on "
+            f"ranks {init_failed_ranks(records)}; processes holding TPU devices: "
+            f"{holders or 'none'}; relaunching in {retry_wait:.0f}s"
+        )
+        print(line, flush=True)
+        outputs.append(line)
+        time.sleep(retry_wait)
+    return subprocess.CompletedProcess(command, returncode, "\n".join(outputs), "")
 
 
 def read_worker_results(result_dir: Any, world_size: int, completed: Any) -> list:
@@ -202,6 +358,7 @@ def run_torchrun_worker(result_dir: Any, check: Callable[[int], dict]) -> None:
         dist.init_process_group(backend="tpu_dist")
         initialized = True
         torch.empty((1,), device="tpu").cpu()
+        (result_dir / TPU_READY_MARKER.format(rank)).touch()
         from vllm.distributed.parallel_state import init_distributed_environment
 
         init_distributed_environment(
@@ -211,6 +368,7 @@ def run_torchrun_worker(result_dir: Any, check: Callable[[int], dict]) -> None:
             distributed_init_method="env://",
             backend="tpu_dist",
         )
+        (result_dir / IN_CHECK_MARKER.format(rank)).touch()
         result["check"] = check(rank)
     except BaseException as exc:  # noqa: BLE001 - reported to the parent
         traceback.print_exc()
@@ -226,3 +384,17 @@ def run_torchrun_worker(result_dir: Any, check: Callable[[int], dict]) -> None:
                 traceback.print_exc()
     if "error" in result:
         raise SystemExit(1)
+
+
+def torchrun_worker_main(check: Callable[[int], dict]) -> None:
+    """Entry point of a multichip test file that launch_torchrun_workers runs
+    as `<file> --worker --result-dir DIR` on every rank."""
+    import argparse
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--worker", action="store_true")
+    parser.add_argument("--result-dir", type=Path, required=True)
+    args = parser.parse_args()
+    if args.worker:
+        run_torchrun_worker(args.result_dir, check)

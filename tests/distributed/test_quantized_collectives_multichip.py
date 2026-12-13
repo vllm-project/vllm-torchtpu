@@ -24,7 +24,6 @@ Run on one host (4 chips x 2 cores = 8 ranks).
 
 from __future__ import annotations
 
-import argparse
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -37,8 +36,8 @@ from tests.distributed.test_quantized_collectives import fp8_round_trip_tol
 from tests.distributed.tpu_test_utils import (
     launch_torchrun_workers,
     read_worker_results,
-    run_torchrun_worker,
     torchrun_worker_env,
+    torchrun_worker_main,
 )
 from vllm_torchtpu.distributed.collectives import quantized_all_gather
 
@@ -197,9 +196,4 @@ def test_quantized_all_gather_on_real_collectives(tmp_path: Path) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--worker", action="store_true")
-    parser.add_argument("--result-dir", type=Path, required=True)
-    args = parser.parse_args()
-    if args.worker:
-        run_torchrun_worker(args.result_dir, _check)
+    torchrun_worker_main(_check)
