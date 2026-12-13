@@ -284,6 +284,10 @@ class Plan:
     ep_buckets: tuple = ()
     ep_by_attn: dict = dataclasses.field(default_factory=dict)
     ep_windows: tuple = ()  # (lo, hi) open interval per C32_EP bucket (mkb_c32_ep.windows), set at arm
+    # C32_EP ":q" forms (mkb_c32_ep.arm_qkvn): the qkvn buckets, their windows, per qkvn layer its op key
+    ep_q_buckets: tuple = ()
+    ep_q_windows: tuple = ()
+    ep_q_by_attn: dict = dataclasses.field(default_factory=dict)
     ar_tab: tuple = ()  # MK_MOE_AR full|ag: the served tp_all_reduce_hier layout table ([7, n] i32 rows), () = flat
     rh_tab: tuple = ()  # MK_MOE_AR rh*: the served tp_all_reduce_rh layout table ([13, n] i32 rows)
 
@@ -1840,7 +1844,8 @@ def _c32_begin_step(plan: Plan, positions: torch.Tensor, like: torch.Tensor) -> 
     from vllm_torchtpu.models.minimax_m3 import mkb_c32_ep
 
     c32ep = mkb_c32_ep.on_step(plan, positions.shape[0])
-    return {"plan": plan, "p": dict(zip(C32_PLAN_OUT, po)), "c32ep": c32ep}
+    c32ep_q = c32ep and mkb_c32_ep.on_step_q(plan, positions.shape[0])
+    return {"plan": plan, "p": dict(zip(C32_PLAN_OUT, po)), "c32ep": c32ep, "c32ep_q": c32ep_q}
 
 
 def _c32_attn_forward(attn: Any, step: dict, qkv: torch.Tensor) -> torch.Tensor:

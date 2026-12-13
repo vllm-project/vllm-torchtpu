@@ -169,7 +169,7 @@ def _parent(l0_s, *refs, ep, qkvn, ovl=frozenset()):
 def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, s13, w2, s2, moves, layer, *,
            n, rank_axis, num_experts, local, groups, topk=4, routed_scale=2.0, eps=1e-6, act="swigluoai",
            chunk=1536, slots=3, qkv_next=None, refine=0, skip_padded=False, valid=None, hier_tab=None,
-           hier_mode="full", ar=None, ar_tab=None, interpret=False, overlap=None, vmem_mib=None):
+           hier_mode="full", ar=None, ar_tab=None, interpret=False, overlap=None, vmem_mib=None, qkvn_eps=1e-6):
     """Per rank under shard_map over the 1-D TP mesh. xa [T, H] bf16 (o_proj partial), residual [T, H] bf16;
     norm_w [H], gate_w [E, H] f32, bias [E] f32; shared expert TP slice sh_w1 [H, 2 Is] e4m3, sh_s1 [2 Is],
     sh_w2 [Is, H] e4m3, sh_s2 [H]; EP expert stacks w13 [L, G, H, 2F] fp4, s13 [L, G, H/128, 1, 2F] f32,
@@ -202,7 +202,7 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
     ep = ep_stage(n=n, t=t, h=h, f=w2.shape[2], e=e, is2=sh_w1.shape[1], num_experts=num_experts, local=local,
                   groups=groups, num_moves=moves.shape[1] // 2, rank_axis=rank_axis, topk=topk,
                   routed_scale=routed_scale, eps=eps, act=act, chunk=chunk, slots=slots,
-                  gate_dtype=gate_w.dtype, sw_dtype=sh_w1.dtype, nq=0 if qkv_next is None else qkv_next[1].shape[1],
+                  gate_dtype=gate_w.dtype, sw_dtype=sh_w1.dtype, nq=0 if qkv_next is None else qkv_next[1].shape[1], qkvn_eps=qkvn_eps,
                   scale_pairs=s13.dtype == I32, refine=refine, skip_padded=skip_padded,
                   hier=form, interpret=interpret)
     # valid: rows [valid, T) are padding (Kernel A zeroes their router weights; with skip_padded they take no slot)

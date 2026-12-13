@@ -210,3 +210,46 @@ def test_negative_controls():
     m3, _ = _run_mkb(o, t, t)
     assert _rel(m2[0][v], smo[0][v]) > max(5 * base, REL_L2)  # past the tolerance
     assert _rel(m3[0][valid:], smo[0][valid:]) > 10 * REL_L2 / 10
+
+
+def test_c32_ep_qkvn_op_matches_front():
+    """C32_EP_FORM ':q' (mkb_c32_ep.op_body qkvn): the op also runs the next layer's input norm + qkv projection
+    (Kernel A qkvn, chunk form). Its residual is bf16(moe_out + residual) of the plain op, bitwise; its qkv is the
+    served front (bf16 add, f32 Gemma RMSNorm with the hoisted 1 + w, split-e4m3 qkv_proj) on that, within 1e-2."""
+    from vllm_torchtpu.models.minimax_m3.fp8_split import split_e4m3_matmul
+
+    t, valid, nq, eps2 = 64, 64, 384, 1e-6
+    o, (mo, res), _ = _pair(t, valid, seed=t)
+    rng = np.random.default_rng(5)
+    nw2 = jnp.asarray(0.1 * rng.standard_normal(H), F32)  # the raw Gemma weight (+ 1 in the op: plus_one)
+    wq = jnp.asarray(rng.standard_normal((N, H, nq)) * 64).astype(E4M3)
+    sq = jnp.asarray(2.0 ** rng.integers(-12, -9, (N, nq)), BF16)
+    cfg = ep.EpCfg(axis="x", n=N, num_experts=E, local=LOCAL, groups=GROUPS, topk=4, routed_scale=2.0, eps=1e-6,
+                   refine=1, skip_padded=True, chunk=F, forms=((t, ep.EpForm("flat", 3, (), None, True)),),
+                   interpret=True)
+    body = ep.op_body(cfg, None, (True, eps2))
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    pad = jnp.asarray(np.arange(t + 128) >= valid)
+
+    def f(*a):
+        base = [x if nm in REP else x[0] for nm, x in zip(ORDER, a[:len(ORDER)])]
+        q, r = body(*base, a[len(ORDER)], a[len(ORDER) + 1], a[len(ORDER) + 2][0], a[len(ORDER) + 3][0])
+        return q[None], r[None]
+
+    specs = tuple(P() if nm in REP else P("x") for nm in ORDER) + (P(), P(), P("x"), P("x"))
+    q, rn = [np.asarray(x, np.float32) for x in jax.jit(jax.shard_map(
+        f, mesh=mesh, in_specs=specs, out_specs=(P("x"), P("x")), check_vma=False))(
+        *[o[nm] for nm in ORDER], pad, nw2, wq, sq)]
+    for r in range(N):
+        x = jnp.asarray(mo[r], BF16) + jnp.asarray(res[r], BF16)
+        assert np.array_equal(rn[r], np.asarray(x.astype(F32))), r
+        xf = x.astype(F32)
+        xn = (xf * jax.lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + eps2) * (nw2 + 1.0)).astype(BF16)
+        want = np.asarray(split_e4m3_matmul(xn, wq[r], sq[r]).astype(F32))
+        rel = _rel(q[r], want)
+        assert rel < 1e-2, (r, rel)
+
+
+def test_parse_forms_qkvn():
+    f = ep.parse_forms("64=rh_i8@4:s3:ovl=a+b2+d:q;96=rh_bf16@4:s2")
+    assert f[64].qkvn and not f[96].qkvn and f[64].slots == 3 and f[96].slots == 2
