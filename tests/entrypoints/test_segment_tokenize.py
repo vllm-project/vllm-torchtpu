@@ -283,6 +283,25 @@ def test_packed_ids_match_ids_on_cold_and_reused_prompts():
     assert plain.encode_prompt("x <|user|> y")[0].packed is None
 
 
+def test_the_caller_owns_the_id_list_and_held_prompts_are_tuples():
+    """The tokenizer keeps no list it hands out: a caller editing one changes no
+    later prompt, and the prompts it keeps hold tuples the collector skips."""
+    tok = _toy_tokenizer()
+    seg = SegmentTokenizer(tok, max_cached_tokens=10_000, max_prompts=8)
+    rng = random.Random(7)
+    for _ in range(200):
+        text = _random_text(rng, rng.randrange(1, 30))
+        first = seg.encode(text)
+        first.append(-1)
+        first[:1] = [-2]
+        longer = text + _random_text(rng, rng.randrange(1, 10))
+        assert seg.encode(longer) == tok.encode(longer, add_special_tokens=False).ids
+    held = list(seg._recent._prompts.values())
+    assert held and all(type(p.ids) is tuple for p in held)
+    gc.collect()
+    assert not any(gc.is_tracked(p.ids) for p in held)
+
+
 @pytest.mark.parametrize("min_shared", [0, None], ids=["any-prefix", "default"])
 def test_a_prompt_that_rewrites_a_recent_one_matches_full_encode(
     monkeypatch, min_shared
@@ -453,19 +472,15 @@ def test_renderer_patch_routes_and_falls_back(monkeypatch):
             def _wants_offsets(self, prompt, params):
                 return False
 
-            def _build_tokens_prompt(self, ids, prompt, offset_mapping=None):
-                return {"prompt_token_ids": ids, "fast": True}
-
         calls = []
         monkeypatch.setattr(st, "_INSTANCES", {})
         r = R()
         text = "[gMASK]<sop><|user|>hello world<|assistant|>"
         out = r._tokenize_prompt({"prompt": text}, P())
-        assert (
-            out["fast"]
-            and out["prompt_token_ids"]
-            == hf(text, add_special_tokens=False)["input_ids"]
-        )
+        assert out == {
+            "prompt": text,
+            "prompt_token_ids": hf(text, add_special_tokens=False)["input_ids"],
+        }
 
         # Over-long prompts and add_special_tokens go to the original path.
         def orig(self, prompt, params):
@@ -486,6 +501,46 @@ def test_renderer_patch_routes_and_falls_back(monkeypatch):
         cls.validate_token_ids = saved_validate
         cls._tpu_segment_tokenize = False
         assert envs.VLLM_TPU_SEGMENT_TOKENIZE is True
+
+
+def test_fast_path_builds_what_vllm_builds(monkeypatch):
+    """The patched _tokenize_prompt builds its TokensPrompt inline, without the
+    list copy of vLLM's _build_tokens_prompt; the two must stay equal."""
+    pytest.importorskip("vllm")
+    from vllm.renderers import base as renderer_base
+
+    from vllm_torchtpu import segment_tokenize as st
+
+    hf = _glm_tokenizer()
+    cls = renderer_base.BaseRenderer
+    saved = cls.__dict__["_tokenize_prompt"]
+    saved_validate = cls.__dict__["validate_token_ids"]
+    monkeypatch.setenv("VLLM_TPU_SEGMENT_TOKENIZE", "1")
+    monkeypatch.setattr(st, "_INSTANCES", {})
+    try:
+        st.patch_renderer_segment_tokenize()
+
+        class P:
+            def get_encode_kwargs(self):
+                return dict(truncation=False, max_length=None, add_special_tokens=False)
+
+        class R:
+            _tokenize_prompt = cls._tokenize_prompt
+
+            def get_tokenizer(self):
+                return hf
+
+            def _wants_offsets(self, prompt, params):
+                return False
+
+        prompt = {"prompt": "[gMASK]<sop><|user|>hi there<|assistant|>", "x": 1}
+        out = R()._tokenize_prompt(dict(prompt), P())
+        ids = hf(prompt["prompt"], add_special_tokens=False)["input_ids"]
+        assert out == cls._build_tokens_prompt(ids, dict(prompt))
+    finally:
+        cls._tokenize_prompt = saved
+        cls.validate_token_ids = saved_validate
+        cls._tpu_segment_tokenize = False
 
 
 def test_validation_skips_only_the_lists_it_tokenized(monkeypatch):

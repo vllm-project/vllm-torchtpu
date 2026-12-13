@@ -76,7 +76,7 @@ import threading
 from array import array
 from collections import OrderedDict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from vllm_torchtpu.core import packed_prompt_ids
@@ -129,13 +129,21 @@ class TokenizedPrompt:
     to its end."""
 
     text: str
-    ids: list[int]
+    # A list for the caller; a tuple in RecentPrompts: the cyclic collector
+    # walks every element of a list it tracks on each collection, and stops
+    # tracking a tuple of ints, so held prompts cost it nothing.
+    ids: list[int] | tuple[int, ...]
     token_starts: list[int]
     token_ends: list[int]
     ids_through_token: list[int]
     # The ids as int32 when prompts cross to the engine core packed
     # (core/packed_prompt_ids.py), else None.
     packed: array | None = None
+
+    def id_list(self) -> list[int]:
+        """The ids of a prompt ``encode_prompt`` returned (not a held one)."""
+        assert isinstance(self.ids, list)
+        return self.ids
 
 
 @dataclass
@@ -160,7 +168,12 @@ class SharedPrefix:
     def join(self, rest: TokenizedPrompt, text: str) -> TokenizedPrompt:
         end, ids, tokens = self.end, self.ids, self.tokens
         prompt = self.prompt
-        joined = prompt.ids[:ids]
+        if 2 * ids >= len(prompt.ids):
+            # One pass over the ids; slicing the tuple first would be two.
+            joined = list(prompt.ids)
+            del joined[ids:]
+        else:
+            joined = list(prompt.ids[:ids])
         joined.extend(rest.ids)
         packed = None
         if prompt.packed is not None and rest.packed is not None:
@@ -473,10 +486,11 @@ class SegmentTokenizer:
     def encode_reusing(self, text: str) -> tuple[list[int], int]:
         """The ids of ``text`` and how many of them came from a recent prompt."""
         prompt, reused = self.encode_prompt(text)
-        return prompt.ids, reused
+        return prompt.id_list(), reused
 
     def encode_prompt(self, text: str) -> tuple[TokenizedPrompt, int]:
-        """``text`` tokenized and how many of its ids came from a recent prompt."""
+        """``text`` tokenized and how many of its ids came from a recent prompt.
+        The prompt's id list is the caller's: the tokenizer keeps none of it."""
         if self._recent is None:
             return self.encode_pieces(text), 0
         with self._lock:
@@ -487,9 +501,10 @@ class SegmentTokenizer:
         else:
             prompt = prefix.join(self.encode_pieces(text[prefix.end :]), text)
             reused = prefix.ids
+        held = replace(prompt, ids=tuple(prompt.ids))
         with self._lock:
             self._recent.add(
-                prompt, replaces=prefix.prompt if prefix and prefix.whole else None
+                held, replaces=prefix.prompt if prefix and prefix.whole else None
             )
         return prompt, reused
 
@@ -676,6 +691,7 @@ def patch_renderer_segment_tokenize() -> None:
 
     if not envs.VLLM_TPU_SEGMENT_TOKENIZE:
         return
+    from vllm.inputs import TokensPrompt
     from vllm.renderers import base as renderer_base
 
     cls = renderer_base.BaseRenderer
@@ -694,7 +710,7 @@ def patch_renderer_segment_tokenize() -> None:
         if seg is None:
             return orig(self, prompt, params)
         tokenized, _ = seg.encode_prompt(prompt["prompt"])
-        ids = tokenized.ids
+        ids = tokenized.id_list()
         max_length = kwargs.get("max_length")
         if (
             kwargs.get("truncation")
@@ -703,7 +719,9 @@ def patch_renderer_segment_tokenize() -> None:
         ):
             # Over-long prompt: keep the tokenizer's own truncation semantics.
             return orig(self, prompt, params)
-        tokens_prompt = self._build_tokens_prompt(ids, prompt, offset_mapping=None)
+        # vLLM v0.31.1rc0's _build_tokens_prompt without offsets, less its copy
+        # of a list no one else holds (encode_prompt).
+        tokens_prompt = TokensPrompt(prompt_token_ids=ids, **prompt)
         _tokenized_ids(self).add(tokens_prompt["prompt_token_ids"])
         if tokenized.packed is not None:
             packed_prompt_ids.remember(
