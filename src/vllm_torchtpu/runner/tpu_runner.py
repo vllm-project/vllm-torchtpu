@@ -6765,6 +6765,13 @@ class TPUModelRunner(GPUModelRunner):
             from vllm_torchtpu.models.minimax_m3 import dspark_context_gather
 
             dspark_context_gather.arm(self._async_drafter.draft_model)
+        if envs.TPU_VOCAB_EMBED_REPLICATED:
+            from vllm_torchtpu.layers.adapter import replicated_embedding
+
+            draft = [self._async_drafter.draft_model] if self._is_async_drafter else []
+            replicated_embedding.arm(
+                [self.model, *draft], self.cache_config.kv_cache_memory_bytes or 0
+            )
 
     def load_lora_model(
         self,

@@ -2107,6 +2107,15 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
             )
 
     def patched_forward(self, input_):
+        # TPU_VOCAB_EMBED_REPLICATED (layers/adapter/replicated_embedding.py).
+        full = getattr(self, "tpu_replicated_weight", None)
+        if full is not None:
+            # Ids outside the table (padding sentinels) give a zero row, as
+            # the masked vocab-parallel lookup below does.
+            vocab = full.shape[0]
+            outside = (input_ < 0) | (input_ >= vocab)
+            rows = torch.nn.functional.embedding(input_.clamp(0, vocab - 1), full)
+            return rows.masked_fill_(outside.unsqueeze(-1), 0)
         input_mask = None
         if self.tp_size > 1:
             masked_input, input_mask = vpe.get_masked_input_and_mask(

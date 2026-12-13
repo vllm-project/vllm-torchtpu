@@ -86,6 +86,7 @@ if TYPE_CHECKING:
     TPU_DSPARK_DRAFT_AR_MLP: bool = True
     TPU_DSPARK_DRAFT_AR_QKV: bool = True
     TPU_DSPARK_CONTEXT_RH_GATHER: bool = True
+    TPU_VOCAB_EMBED_REPLICATED: bool = False
     TPU_DRAFT_ATTEND_OPT: str = ""
     TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS: int = 0
@@ -1035,6 +1036,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # self-test.
     "TPU_DSPARK_CONTEXT_RH_GATHER": env_bool(
         "TPU_DSPARK_CONTEXT_RH_GATHER", default=True
+    ),
+    # Input vocab embeddings looked up in a whole copy of the table on every TP
+    # rank, with no all-reduce (layers/adapter/replicated_embedding.py): costs
+    # vocab x hidden x 2 bytes of HBM a rank. Default off: the KV budget of a
+    # server sized by --kv-cache-memory-bytes has to leave that HBM free.
+    "TPU_VOCAB_EMBED_REPLICATED": env_bool(
+        "TPU_VOCAB_EMBED_REPLICATED", default=False
     ),
     # Sharded DCP draft attention kernel options (`cp_draft_attention.
     # attend_pages`), "+"-separated, bit-identical outputs; "" = today's
