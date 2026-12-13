@@ -984,7 +984,7 @@ def ragged_paged_attention(
             kv_lens=kv_lens,
             page_indices=page_indices,
             cu_q_lens=cu_q_lens,
-            distribution=dist,
+            distribution=distribution,
         )
         need = configs.worst_case_schedule_chunks(cfgs)
         if need > configs.MAX_SCHEDULE_CHUNKS:

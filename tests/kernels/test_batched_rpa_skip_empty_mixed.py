@@ -191,6 +191,16 @@ def test_skip_empty_mixed_runs_decode_alone_on_a_call_of_decode_size():
     assert _kernel_calls(jaxpr) == (2, [])
 
 
+@pytest.mark.parametrize(
+    "distribution", [(0, 0, 1, 1), ((0,), (0,), (1,))], ids=["shape-4", "shape-3x1"]
+)
+def test_decode_alone_checks_the_callers_distribution(distribution):
+    # DECODE alone schedules over a relabelled (3,) distribution; the caller's
+    # own distribution must still be (3,).
+    with pytest.raises(ValueError, match="distribution.shape"):
+        _trace(4, decode_query_size=4, skip_empty_mixed=True, distribution=distribution)
+
+
 def _has_cond(jaxpr):
     """Whether `jaxpr` holds a cond outside any kernel body."""
     return any(
