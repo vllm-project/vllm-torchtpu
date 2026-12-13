@@ -930,7 +930,7 @@ class Qwen38WholeStep(nn.Module):
             self.pool.copy_(pool)
             if len(outs) > 2 and self.union_stats is not None:
                 self.union_stats.copy_(outs[2])
-            if self.l47f and self.write:
+            if self.l47f and self.write and sink_export_on():
                 write_sink(self.layers[self.qsa_ids[-1]].self_attn, outs[2])
             return res
         meta: list[torch.Tensor] = []
