@@ -267,6 +267,7 @@ if TYPE_CHECKING:
     VLLM_TPU_TOKEN_COPY_HANDOFF: bool = False
     TPU_DSPARK_MARKOV_KERNEL: bool = False
     TPU_DSPARK_MARKOV_KERNEL_LANES: bool = False
+    TPU_DSPARK_MARKOV_W2T: bool = False
     TPU_SPEC_SUBTRACT_REJECTED_ONEHOT: bool = False
     TPU_DRAFT_KV_WRITE_PAGE_IN_BOUNDS: bool = False
     TPU_SAMPLER_TOP_P_SKIP_PAD: bool = False
@@ -2199,6 +2200,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DSPARK_MARKOV_KERNEL_LANES": env_bool(
         "TPU_DSPARK_MARKOV_KERNEL_LANES", default=False
     ),
+    # With TPU_DSPARK_MARKOV_KERNEL: hold this rank's Markov rows transposed
+    # ([rank_dim, padded vocab], once at arm time), so each of the kernel's
+    # bias tiles is a plain NN matmul instead of a contraction on the tile's
+    # minor dim. Same products, same ids (r5 bench, 22 rows k 7: 54.8 -> 45.2
+    # us per call). Default off.
+    "TPU_DSPARK_MARKOV_W2T": env_bool("TPU_DSPARK_MARKOV_W2T", default=False),
     # Async spec decode: subtract the previous step's rejected counts from
     # seq_lens / positions with a one-hot reduce over the source requests
     # instead of a clamped gather (24 us at c32 T160). Same integers.
