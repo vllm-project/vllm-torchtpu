@@ -74,6 +74,13 @@ pushes of one chunk then share a basic block with the other chunk's vector work
 the output is bit-identical. Step `k` still reads chunk `k - 1`'s `w2` slot, so
 the prefetch runs `nb - 2` steps ahead (two at `nb = 4`).
 
+With `i_chunk`, a visit whose last tile is short shares its last two tiles'
+rows evenly when two tiles at a lower rung compute fewer rows than a full tile
+plus the short one at its rung (at rungs `(96, 160, 256)`: a last tile of at
+most `64` rows, so `256 + 40` rows run as two `148`-row tiles at rung `160`).
+The kernel splits such visits in two in SMEM copies of the visit tables before
+the tile walk; rows are independent, so the slab is unchanged.
+
 ## Activation Modes
 
 - **`act_mode="w4a16"` (Default / Primary)**: Gathers BF16 token rows into VMEM,

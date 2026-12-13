@@ -382,7 +382,8 @@ def _install_replay(monkeypatch: pytest.MonkeyPatch) -> _Replay:
             carry = body_fun(carry)
         return carry
 
-    def fori_loop(lo, hi, body, init):
+    def fori_loop(lo, hi, body, init, unroll=1):
+        del unroll  # a schedule hint: the replay runs the steps in order
         carry = init
         for step in range(int(np.asarray(lo)), int(np.asarray(hi))):
             carry = body(jnp.int32(step), carry)
@@ -501,6 +502,20 @@ def _routing(tokens: int, cfg: dict[str, int], mode: str, seed: int = 1):
         # runs (zero hidden states give every token the same router scores): k
         # visits of T rows each, every other expert empty.
         ids = np.tile(rng.choice(e, k, replace=False), (tokens, 1))
+    elif mode == "split":
+        # Experts 0.. get one full 256-row tile plus 1, 40, 64 and 65 rows, and
+        # two plus 30 (those that fit in T): at rungs (96, 160, 256) a last tile
+        # of <= 64 rows shares its visit's last two tiles' rows evenly.
+        want = [n for n in (257, 296, 320, 321, 542) if n <= tokens]
+        ids = np.stack(
+            [
+                rng.choice(np.arange(len(want), e), k, replace=False)
+                for _ in range(tokens)
+            ]
+        )
+        for j, n in enumerate(want):
+            slot, first = (0, 257) if n == 542 else (j % k, 0)
+            ids[first : first + n, slot] = j
     elif mode == "zipf":
         p = 1.0 / np.arange(1, e + 1) ** 1.0
         p = p[rng.permutation(e)]
@@ -997,7 +1012,7 @@ def test_skewed_calls_of_one_or_two_tiles_are_bitwise_the_unskewed_ones(
 
 
 @pytest.mark.parametrize("rungs", [(96, 160, 256), (128, 256), (32, 64, 256)])
-@pytest.mark.parametrize("routing", ["uniform", "zipf", "hot", "same"])
+@pytest.mark.parametrize("routing", ["uniform", "zipf", "hot", "same", "split"])
 @pytest.mark.parametrize("tokens", [512, 1000])
 @pytest.mark.parametrize("cfg", [SHAPE_A, SHAPE_B], ids=["A_ic128x4", "B_ic512x2"])
 def test_tall_rungs_are_bitwise_the_default_rungs(

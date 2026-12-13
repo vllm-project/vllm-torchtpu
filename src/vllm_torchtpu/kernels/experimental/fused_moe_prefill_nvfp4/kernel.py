@@ -701,10 +701,50 @@ def build_expert_kernel_nvfp4(
             f"skew needs rungs[0]={step_rows} in whole {_GATHER_UNROLL}-row blocks"
         )
 
+    # A visit whose last tile holds at most split_rem rows is split into two
+    # visits that share its last two tiles' rows evenly: two tiles at a lower
+    # rung then compute fewer rows than a full tile plus the remainder at its
+    # rung (rows are independent, so the slab is unchanged). split_rem is the
+    # largest remainder up to which every remainder computes fewer rows.
+    def _rung(n):
+        return next(r for r in rungs if n <= r)
+
+    split_rem = 0
+    while chunked and tile_rows & (tile_rows - 1) == 0 and split_rem < tile_rows:
+        pair = tile_rows + split_rem + 1
+        if 2 * _rung(_cdiv(pair, 2)) >= tile_rows + _rung(split_rem + 1):
+            break
+        split_rem += 1
+    # Each split visit holds more than one tile of routes.
+    split_visits = routes // (tile_rows + 1) if split_rem else 0
+
     shared = experts
     slab_rows = routes + tile_rows if chunked else routes + tokens + tile_rows
     scale_rows = (_cdiv(slab_rows, _LANES) + 1) if has_act_scale else 0
     token_rows = _cdiv(routes, _LANES) * _LANES + window
+
+    def split_visit_tables(tables, out):
+        # Copies the visit tables into `out` with each visit whose last tile
+        # holds at most split_rem rows split in two: the first keeps its full
+        # tiles but the last and half the last two tiles' rows, the second the
+        # rest. Returns the visit count. Every entry is walked (an unused one
+        # has 0 rows and adds no visit), so the loop unrolls.
+        def visit(v, j):
+            expert, start, n = (tab[v] for tab in tables)
+            # The last tile holds rem = 1 + (n - 1) % tile_rows rows (a power of
+            # two: bit operations, no signed division).
+            rem = 1 + ((n - 1) & (tile_rows - 1))
+            split = jnp.logical_and(n > tile_rows, rem <= split_rem)
+            first = jnp.where(split, n - lax.shift_right_logical(tile_rows + rem, 1), n)
+            ends = ((expert, expert), (start, start + first), (first, n - first))
+            for tab, (a, b) in zip(out, ends):
+                tab[j] = a
+                tab[j + 1] = b
+            return j + (n > 0).astype(jnp.int32) + split.astype(jnp.int32)
+
+        entries = tables[0].shape[0]
+        assert out[0].shape[0] >= entries + split_visits + 2, (entries, out[0].shape)
+        return lax.fori_loop(0, entries, visit, jnp.int32(0), unroll=8)
 
     def kernel(*refs):
         refs = list(refs)
@@ -771,6 +811,9 @@ def build_expert_kernel_nvfp4(
                 shared_sem,
             ) = refs[k0 : k0 + 5]
             k0 += 5
+        if split_rem:
+            split_tables = refs[k0 : k0 + 3]
+            k0 += 3
         assert k0 == len(refs), (k0, len(refs))
 
         if not hasattr(w1_hbm, "bitcast"):
@@ -783,6 +826,11 @@ def build_expert_kernel_nvfp4(
         w2_u32 = w2_hbm.bitcast(jnp.uint32)
 
         n_visit = num_visits[0]
+        if split_rem:
+            n_visit = split_visit_tables(
+                (visit_expert, visit_start, visit_rows), split_tables
+            )
+            visit_expert, visit_start, visit_rows = split_tables
 
         def is_shared(v):
             return visit_expert[v] == shared
@@ -1572,6 +1620,10 @@ def build_expert_kernel_nvfp4(
             pltpu.VMEM((1, h), F32),
             pltpu.SemaphoreType.DMA(()),
         ]
+    if split_rem:
+        # The split visit tables (each entry also writes the one after it).
+        visit_slots = experts + _VISIT_SLACK + split_visits + 2
+        scratch += [pltpu.SMEM((visit_slots,), jnp.int32)] * 3
     tag = (
         f"{act_mode}-nb{nb}-nc{n_chunk}"
         + ("" if rung_rows is None else f"-r{rung_rows}")
