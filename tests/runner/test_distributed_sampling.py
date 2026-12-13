@@ -1285,3 +1285,45 @@ def test_rows_sample_in_lm_head(temperature, top_k, top_p, expected):
         distributed_sampling.rows_sample_in_lm_head(batch, 0, 2, vocab_size=100)
         is expected
     )
+
+
+def test_runner_lm_head_sample_step_gating():
+    """TPU_LM_HEAD_SAMPLE takes plain temperature steps within the op's rows,
+    and leaves all-greedy, top-k, logprobs, thinking-budget and oversized
+    steps on the full logits."""
+
+    def runner_for(*params, max_num_logprobs=None):
+        ib, reqs = _make_batch(*params, max_num_logprobs=max_num_logprobs)
+        ib.temperature_cpu = ib.temperature_cpu_tensor.numpy()
+        ib.top_k_cpu = ib.top_k_cpu_tensor.numpy()
+        ib.top_p_cpu = ib.top_p_cpu_tensor.numpy()
+        runner = object.__new__(TPUModelRunner)
+        runner._lm_head_sample_owner = object()
+        runner.vocab_size = 100000
+        runner.max_num_reqs = 64
+        runner._min_tokens = SimpleNamespace(any_in=lambda _idx: False)
+        runner._repetition_penalty = SimpleNamespace(active=lambda _ib: False)
+        runner._thinking_budget = None
+        runner.input_batch = ib
+        runner.requests = reqs
+        return runner
+
+    plain = SamplingParams(temperature=1.0)
+    greedy = SamplingParams(temperature=0.0)
+    assert runner_for(plain, greedy)._lm_head_sample_this_step()
+    assert not runner_for(greedy, greedy)._lm_head_sample_this_step()
+    assert not runner_for(
+        plain, SamplingParams(temperature=1.0, top_k=32)
+    )._lm_head_sample_this_step()
+    assert not runner_for(plain, max_num_logprobs=2)._lm_head_sample_this_step()
+    assert runner_for(*[plain] * 32)._lm_head_sample_this_step()
+    assert not runner_for(*[plain] * 33)._lm_head_sample_this_step()
+
+    runner = runner_for(plain)
+    runner._thinking_budget = SimpleNamespace(requests={"r0": 100})
+    assert not runner._lm_head_sample_this_step()
+    runner._thinking_budget = None
+    runner._repetition_penalty = SimpleNamespace(active=lambda _ib: True)
+    assert not runner._lm_head_sample_this_step()
+    runner._lm_head_sample_owner = None
+    assert not runner._lm_head_sample_this_step()
