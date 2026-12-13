@@ -4183,6 +4183,20 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         permute_linear_output_channels(kv_layer, kv_index)
         self._rope_neox_permuted = True
 
+    def _qkv_a_proj(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """`fused_qkv_a_proj(hidden_states)`, or under TPU_PREFILL_NORM_QKVA
+        the output the input norm already computed, left in the projection's
+        PREQUANT slot (rmsnorm.arm_prequant)."""
+        proj = self.fused_qkv_a_proj
+        assert proj is not None
+        slot = getattr(proj, PREQUANT_ATTR, None)
+        fused = None if slot is None else slot.value
+        if fused is not None and len(fused) == 1:
+            slot.value = None
+            # The other buckets' matmul reads these; lift them here too.
+            return _retain_buffers(fused[0], proj.weight, proj.weight_scale)
+        return proj(hidden_states)[0]
+
     def _pack_latent_words(
         self,
         qkv_lora: torch.Tensor | None,
@@ -4654,7 +4668,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                     )
                     qkv_lora = None
                 else:
-                    qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+                    qkv_lora = self._qkv_a_proj(hidden_states)
                 if (
                     token_split is not None
                     and envs.TPU_PREFILL_LATENT_NORMS_LOCAL

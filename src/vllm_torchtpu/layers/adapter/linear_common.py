@@ -64,7 +64,8 @@ FP8_PALLAS_HBM_PIN_ATTR = "_tpu_fp8_pallas_hbm_pin"
 # TPU_FUSED_ADD_RMSNORM_QUANT: a per-channel FP8 linear paired with the
 # residual-stream norm in front of it holds a PrequantSlot under this attribute;
 # the norm holds the same slot. The norm's forward puts
-# `(x_q [m, k], x_scale f32 [m, 1])` in it and `apply` takes and clears it.
+# `(x_q [m, k], x_scale f32 [m, 1])` in it, or under TPU_PREFILL_NORM_QKVA the
+# finished projection `(out [m, n],)`, and `apply` takes and clears it.
 PREQUANT_ATTR = "_tpu_prequant_slot"
 
 

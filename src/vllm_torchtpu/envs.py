@@ -430,6 +430,7 @@ if TYPE_CHECKING:
     TPU_FUSED_ADD_RMSNORM_SLICES: int = 0
     TPU_FUSED_NORM_QKVA: bool = False
     TPU_FUSED_NORM_QKVA_TILE_K: int = 0
+    TPU_PREFILL_NORM_QKVA: bool = False
     TPU_PREFILL_SEQ_PARALLEL: bool = False
     TPU_PREFILL_SEQ_PARALLEL_MIN_TOKENS: int = 256
     TPU_PREFILL_SEQ_PARALLEL_EP: bool = False
@@ -3551,6 +3552,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # bursts and slices the epilogue norm/quant by NORM_ROWS to avoid VREG
     # spills). Must divide hidden and be a multiple of 128.
     "TPU_FUSED_NORM_QKVA_TILE_K": env_nonnegative_int("TPU_FUSED_NORM_QKVA_TILE_K", 0),
+    # With TPU_FUSED_ADD_RMSNORM_QUANT: on the prefill buckets where the MLA
+    # input norm emits fused_qkv_a_proj's fp8 rows, the norm also runs the
+    # projection in the same Pallas call (kernels/fused_norm_qkva_prefill.py):
+    # the fp8 rows stay in VMEM. Bit-identical outputs.
+    "TPU_PREFILL_NORM_QKVA": env_bool("TPU_PREFILL_NORM_QKVA"),
     # Skip O(prompt_len) host copies of already-computed prompt tokens in
     # InputBatch.add_request / swap_states / condense when no penalties, prompt
     # logprobs, prompt embeddings, or host-context draft proposers are active,
