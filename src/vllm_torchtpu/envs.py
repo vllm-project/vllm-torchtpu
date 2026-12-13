@@ -516,6 +516,7 @@ if TYPE_CHECKING:
     TPU_SAMPLER_TOP_P_KERNEL: bool = False
     TPU_MOE_ONEHOT_BOUNDED_SUBLANE_TOKENS: bool = False
     TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q: int = 0
+    TPU_MINIMAX_M3_MK_PRECAST_SMALL: bool = False
 
 
 def env_with_choices(
@@ -3810,6 +3811,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (qkv f32 accumulation order differs from flat: GSM-gated). c16: "16:full,24:full,32:full" (T8 stays flat: hier
     # loses there). Needs the served hier / RH all-reduce armed (their layout tables).
     "TPU_MINIMAX_M3_MK_MOE_AR": lambda: os.getenv("TPU_MINIMAX_M3_MK_MOE_AR", ""),
+    # MKB (TPU_MINIMAX_M3_MK_BACKBONE): register exact f32 copies of each MKB layer's small bf16 operands (o_proj /
+    # shared gate_up / down / next qkv_proj weight scales, the router correction bias) at arm, so the MKB layer calls
+    # take them as f32 and the per-call in-graph converts go away (same bits).
+    "TPU_MINIMAX_M3_MK_PRECAST_SMALL": env_bool("TPU_MINIMAX_M3_MK_PRECAST_SMALL", default=False),
 }
 
 

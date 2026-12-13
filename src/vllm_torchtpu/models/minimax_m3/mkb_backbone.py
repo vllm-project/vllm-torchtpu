@@ -612,6 +612,9 @@ def arm(model: Any) -> int:
                 norm_keys=norm_keys,
                 ar_tab=_ar_tab(armed) if any(not mega_moe_kernel_rh(m) for m in moe_ar_map().values()) else (),
                 rh_tab=_ar_tab(armed, 6) if any(mega_moe_kernel_rh(m) for m in moe_ar_map().values()) else ())
+    if envs.TPU_MINIMAX_M3_MK_PRECAST_SMALL:
+        npc = persist_small_f32(list({id(m): m for s in sites for m in (s.layer, s.nxt)}.values()))
+        logger.warning("[mkb] TPU_MINIMAX_M3_MK_PRECAST_SMALL: %d small operands precast to f32 at arm", npc)
     plan.prologue_op = _build_prologue_op(plan)
     plan.groups = _groups(sites, set(plan.aux), max(1, int(envs.TPU_MINIMAX_M3_MK_BACKBONE_NL)))
     for g in plan.groups:
@@ -1240,6 +1243,41 @@ def layer_body(c: SiteCfg):
     return body
 
 
+F32_COPY = "_mkb_f32_"  # TPU_MINIMAX_M3_MK_PRECAST_SMALL: f32 copy buffer prefix on the owning module
+
+
+def _small_f32_targets(ly: Any) -> list:
+    """(module, attribute) of one decoder layer's small operands the MKB call casts to f32 (_cast_small)."""
+    attn = ly.self_attn
+    out = [(attn.o_proj, "weight_scale"), (attn.qkv_proj, "weight_scale")]
+    moe = getattr(ly, "block_sparse_moe", None)
+    if moe is not None:
+        sh = moe.shared_experts
+        out += [(sh.gate_up_proj, "weight_scale"), (sh.down_proj, "weight_scale"), (moe, "e_score_correction_bias")]
+    return out
+
+
+def persist_small_f32(layers: list) -> int:
+    """TPU_MINIMAX_M3_MK_PRECAST_SMALL: register an exact f32 copy of each small bf16 operand (non-persistent buffer on
+    the owning module; the anchor list reads it in every trace, as the f32 shared-scale copies at c32). Returns the
+    count."""
+    n = 0
+    for ly in layers:
+        for mod, nm in _small_f32_targets(ly):
+            t = getattr(mod, nm, None)
+            if not isinstance(t, torch.Tensor) or t.dtype == torch.float32 or (F32_COPY + nm) in mod._buffers:
+                continue
+            mod.register_buffer(F32_COPY + nm, t.detach().to(torch.float32), persistent=False)
+            n += 1
+    return n
+
+
+def _f32(mod: Any, nm: str):
+    """The f32 copy of mod.<nm> when armed (TPU_MINIMAX_M3_MK_PRECAST_SMALL), else mod.<nm>."""
+    b = mod._buffers.get(F32_COPY + nm)
+    return getattr(mod, nm) if b is None else b
+
+
 def _cast_small(per: dict, h: int, c: SiteCfg) -> None:
     """In-op casts of one layer's small operands (load-time precast is a later step)."""
     if "qk_tab" in per:
@@ -1341,15 +1379,15 @@ def _site_operands(plan: Plan, s: LayerSite, moe_offset: int) -> tuple[dict, dic
     src = dict(
         qk_tab=lambda: norm_hoist._stacked(attn, norm_hoist.QK_TABLE), kv=lambda: attn.kv_cache.kv_cache,
         idx=lambda: attn.index_cache.kv_cache, sc=lambda: attn.scale_cache.kv_cache,
-        o_w=lambda: attn.o_proj.weight, o_s=lambda: attn.o_proj.weight_scale,
+        o_w=lambda: attn.o_proj.weight, o_s=lambda: _f32(attn.o_proj, "weight_scale"),
         norm_w=lambda: norm_hoist._stacked(_unlazy(norm), norm_hoist._WEIGHT) if getattr(norm, norm_hoist._WEIGHT, None)
         is not None else norm.weight,
-        bias=lambda: moe.e_score_correction_bias,
-        s1=lambda: shared.gate_up_proj.weight_scale, s2=lambda: shared.down_proj.weight_scale,
+        bias=lambda: _f32(moe, "e_score_correction_bias"),
+        s1=lambda: _f32(shared.gate_up_proj, "weight_scale"), s2=lambda: _f32(shared.down_proj, "weight_scale"),
         w1=lambda: shared.gate_up_proj.weight, w2=lambda: shared.down_proj.weight,
         nw2=lambda: norm_hoist._stacked(_unlazy(nn2), norm_hoist._WEIGHT) if getattr(nn2, norm_hoist._WEIGHT, None)
         is not None else nn2.weight,
-        wq=lambda: nlin.weight, sq=lambda: nlin.weight_scale, gate_w=lambda: mega_moe.router_weight(_unlazy(moe)))
+        wq=lambda: nlin.weight, sq=lambda: _f32(nlin, "weight_scale"), gate_w=lambda: mega_moe.router_weight(_unlazy(moe)))
     if not _restacked() and s.kind != "attn":  # RESTACK=0: the layer's own stacked-group tensors, per layer
         from vllm_torchtpu.layers.adapter import moe_redundant, moe_tp_dense
 
