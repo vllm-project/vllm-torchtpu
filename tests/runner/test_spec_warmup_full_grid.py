@@ -217,6 +217,7 @@ def _spec_decode_runner(grid, full):
         _warmup_spec_batch=batch,
         _spec_warmup_bucket_grid=lambda mixed: grid,
         _spec_warmup_full_budget_prefill_counts=lambda: full,
+        _warmup_whole_step_sampler_variants=MagicMock(),
     )
     return runner, batch
 
@@ -234,6 +235,10 @@ def test_spec_decode_warmup_runs_full_budget_prefills_only_with_the_flag(on):
         ),
     ):
         TPUModelRunner._warmup_spec_decode(runner)
+    # The bucket-grid branch (bucketed drafts) warms the whole-step sampler
+    # variants too, then arms the no-compile gate.
+    runner._warmup_whole_step_sampler_variants.assert_called_once_with(16)
+    assert runner._whole_step_warm_done is True
     full = [c for c in batch.call_args_list if not c.kwargs.get("mixed")]
     if on:
         assert [(c.args, c.kwargs) for c in full] == [

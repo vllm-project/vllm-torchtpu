@@ -28,6 +28,7 @@ step's globals again once the region returns.
 from __future__ import annotations
 
 import contextlib
+import functools
 from typing import Any, NamedTuple
 
 import torch
@@ -43,6 +44,31 @@ def mode() -> str:
 
 def enabled() -> bool:
     return mode() != "0"
+
+
+@functools.lru_cache(maxsize=8)
+def _parse_tokens(setting: str) -> frozenset[int] | None:
+    values = [v.strip() for v in setting.split(",") if v.strip()]
+    if not values:
+        return None
+    try:
+        return frozenset(int(v) for v in values)
+    except ValueError:
+        raise ValueError(
+            "TPU_MINIMAX_M3_WHOLE_STEP_TOKENS: expected a comma list of token "
+            f"buckets, got {setting!r}"
+        ) from None
+
+
+def allowed_tokens() -> frozenset[int] | None:
+    """The token buckets TPU_MINIMAX_M3_WHOLE_STEP_TOKENS lets the whole step
+    take; None: every bucket."""
+    return _parse_tokens(envs.TPU_MINIMAX_M3_WHOLE_STEP_TOKENS)
+
+
+def tokens_allowed(num_tokens: int) -> bool:
+    allowed = allowed_tokens()
+    return allowed is None or num_tokens in allowed
 
 
 # Set while a whole-step region traces or runs, so model code can leave out

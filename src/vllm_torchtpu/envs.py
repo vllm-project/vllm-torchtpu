@@ -277,6 +277,8 @@ if TYPE_CHECKING:
     TPU_SPEC_FUSED_POST_BACKBONE: bool = False
     TPU_MINIMAX_M3_WHOLE_STEP: str = "0"
     TPU_MINIMAX_M3_WHOLE_STEP_MAX_TOKENS: int = 0
+    TPU_MINIMAX_M3_WHOLE_STEP_TOKENS: str = ""
+    TPU_MINIMAX_M3_WHOLE_STEP_SERVE_COMPILE: bool = False
     TPU_DRAFT_PAIR_COLLECTIVE_ID: int = 0
     TPU_DSPARK_DRAFT_MLP_COL_CHUNKS: int = 0
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
@@ -2292,6 +2294,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # device-bound steps; larger steps keep today's path.
     "TPU_MINIMAX_M3_WHOLE_STEP_MAX_TOKENS": lambda: int(
         os.getenv("TPU_MINIMAX_M3_WHOLE_STEP_MAX_TOKENS", "0")
+    ),
+    # Comma list of the padded token counts (token buckets) whose steps
+    # TPU_MINIMAX_M3_WHOLE_STEP takes, e.g. "16,24"; a step at another bucket
+    # keeps today's path (tallied as "tokens gate") and the warm-up warms only
+    # the listed buckets. Unset or empty: every bucket.
+    "TPU_MINIMAX_M3_WHOLE_STEP_TOKENS": lambda: os.getenv(
+        "TPU_MINIMAX_M3_WHOLE_STEP_TOKENS", ""
+    ),
+    # 1: a whole-step key the warm-up did not trace compiles at its first
+    # served step (minutes for the backbone; the behaviour before the
+    # warm-up covered every sampler variant). 0 (default): once the warm-up
+    # finished, such a step keeps today's path (tallied as "unwarmed key").
+    "TPU_MINIMAX_M3_WHOLE_STEP_SERVE_COMPILE": lambda: bool(
+        int(os.getenv("TPU_MINIMAX_M3_WHOLE_STEP_SERVE_COMPILE", "0"))
     ),
     # Barrier-semaphore collective id of the draft pair LSE-merge kernels
     # (kernels/collectives/pair_lse_merge.py). 0 shares the id of the TP

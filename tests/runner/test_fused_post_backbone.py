@@ -282,6 +282,9 @@ def _runner(calls, seed=0):
     r._sampler_topk_candidates = lambda *a: 0
     r._sampler_applies_topk_topp = lambda: True
     r._sampler_applies_top_k = lambda: False
+    r._fused_post_warm_key_counts = (
+        TPUModelRunner._fused_post_warm_key_counts.__get__(r)
+    )
     r._modify_prev_results = lambda: calls.append("modify_prev")
     r.maybe_wait_for_kv_save = lambda nan_check: calls.append("kv_save")
 

@@ -112,8 +112,16 @@ def _gate_runner(split_head_applies=False):
     r._FUSED_POST_TALLY_EVERY = TPUModelRunner._FUSED_POST_TALLY_EVERY
     r._pp_wave = None
     r.sequence_layout_planner = AllSequenceLayoutPlanner()
-    for name in ("_fused_post_eligible", "_fused_post_tally", "_whole_step_tally"):
+    for name in (
+        "_fused_post_eligible",
+        "_fused_post_tally",
+        "_whole_step_tally",
+        "_whole_step_key",
+        "_whole_step_unwarmed",
+    ):
         setattr(r, name, getattr(TPUModelRunner, name).__get__(r))
+    # The temperature-only variant (`_whole_step_sampler_consts`).
+    r._whole_step_sampler_consts = lambda num_reqs: (0, False, True)
     r._verify_split_head_applies = lambda md, t, rows: split_head_applies
     return r
 
@@ -305,6 +313,8 @@ def _ws_runner(calls, seed=0, aux=None):
     r._FUSED_POST_TALLY_EVERY = TPUModelRunner._FUSED_POST_TALLY_EVERY
     for name in (
         "_whole_step_launch",
+        "_whole_step_sampler_consts",
+        "_whole_step_key",
         "_whole_step_call",
         "_whole_step_tally",
         "_whole_step_token_d2h",
@@ -1168,39 +1178,274 @@ def test_whole_step_tally_logs_the_split(caplog):
     )
 
 
-def _variant_runner(enabled=True, ready=True):
-    r = SimpleNamespace(
-        speculative_config=SimpleNamespace(num_speculative_tokens=K - 1 if K > 1 else 7),
-        num_tokens_paddings=[8, 16, 24, 32, 64],
-        _whole_step_ready=ready,
-        _WHOLE_STEP_WARM_SAMPLING=TPUModelRunner._WHOLE_STEP_WARM_SAMPLING,
-        batches=[],
+# --- (8) the warm set: every sampler variant; no compile after the warm-up ---
+
+
+VOCAB = T.CANDIDATE_BLOCK * 64
+
+
+def _set_batch(batch, sampling_list, vocab=VOCAB):
+    """vLLM InputBatch's sampling state for requests with these
+    SamplingParams overrides (gpu_input_batch.add_request: top-p below 1 and
+    0 < top-k < vocab count; another top-k is stored as the vocab size)."""
+    top_k = [s.get("top_k", 0) for s in sampling_list]
+    batch.no_top_p = all(s.get("top_p", 1.0) >= 1.0 for s in sampling_list)
+    batch.no_top_k = not any(0 < k < vocab for k in top_k)
+    batch.top_k_cpu_tensor = torch.tensor(
+        [k if 0 < k < vocab else vocab for k in top_k], dtype=torch.int32
     )
-    r.speculative_config.num_speculative_tokens = 7
-    r._fused_post_warm_keys = lambda: [(8, 8, 8, 8), (16, 16, 8, 16), (24, 24, 8, 24)]
-    r._warmup_spec_batch = lambda R, P, greedy=True, **kw: r.batches.append(
-        (R, P, greedy, kw.get("sampling"))
-    )
-    for name in ("_whole_step_warm_counts", "_warmup_whole_step_sampler_variants"):
+    return batch
+
+
+SAMPLER_METHODS = (
+    "_topk_candidate_blocks",
+    "_keyed_sampler_variants",
+    "_sampler_variant_sampling",
+    "_sampler_topk_candidates",
+    "_sampler_applies_topk_topp",
+    "_sampler_applies_top_k",
+    "_whole_step_sampler_consts",
+    "_whole_step_key",
+)
+
+
+def _bind_sampler(r):
+    for name in SAMPLER_METHODS:
         setattr(r, name, getattr(TPUModelRunner, name).__get__(r))
     return r
 
 
-def test_warmup_runs_each_whole_step_bucket_in_the_other_sampler_variants(env):
-    r = _variant_runner()
-    assert r._whole_step_warm_counts() == [1, 2, 3]
+@pytest.mark.parametrize("blocks", [0, 8])
+def test_sampler_variants_are_the_key_selector_values(env, blocks):
+    """The warmed variants are exactly the (topk candidates, top-k/top-p,
+    top-k) values the key's selectors give on served batches, and each
+    variant's warm-up sampling params reach it."""
+    env.setenv("TPU_SAMPLER_TOPK_CANDIDATES", str(blocks))
+    r = _bind_sampler(
+        SimpleNamespace(
+            vocab_size=VOCAB,
+            speculative_config=SimpleNamespace(num_speculative_tokens=7),
+            input_batch=SimpleNamespace(),
+        )
+    )
+    variants = r._keyed_sampler_variants()
+    assert len(variants) == len(set(variants)) == 3 + bool(blocks)
+    for v in variants:
+        _set_batch(r.input_batch, [r._sampler_variant_sampling(v)] * 3)
+        assert r._whole_step_sampler_consts(3) == v, v
+    reached = set()
+    grid = [
+        {"top_p": p, "top_k": k}
+        for p in (1.0, 0.95)
+        for k in (0, 1, 4, 5, 20, VOCAB - 1, VOCAB)
+    ]
+    for sampling in grid:
+        _set_batch(r.input_batch, [sampling] * 2)
+        reached.add(r._whole_step_sampler_consts(2))
+        _set_batch(r.input_batch, [sampling, {}])  # mixed with a plain request
+        reached.add(r._whole_step_sampler_consts(2))
+    assert reached == set(variants)
+    assert {(0, False, True), (0, True, False), (0, True, True)} <= set(variants)
+    assert any(v[0] for v in variants) == bool(blocks)
+
+
+C16_PADDED_REQS = 8
+
+
+def _c16_key(tokens, variant):
+    return ("all", tokens, C16_PADDED_REQS, tokens, *variant, True)
+
+
+def _warm_runner(env, traces=True, ready=True):
+    """The c16 served shapes (`F._c16_runner`: K=7, keys T8/16/24 at 8
+    padded reqs) and a warm-up batch stand-in whose decode steps record the
+    whole-step key a served step of that batch launches."""
+    env.setenv("TPU_MINIMAX_M3_WHOLE_STEP", "all")
+    env.setenv("TPU_SAMPLER_KEYED_ROW_SPLIT", "1")
+    env.delenv("TPU_SAMPLER_TOPK_CANDIDATES", raising=False)
+    r, _ = F._c16_runner()
+    r.vocab_size = VOCAB
+    r._whole_step_ready = ready
+    _bind_sampler(r)
+    for name in ("_whole_step_warm_counts", "_warmup_whole_step_sampler_variants"):
+        setattr(r, name, getattr(TPUModelRunner, name).__get__(r))
+    r.batches = []
+
+    def batch(R, P, greedy=True, *, short=False, sampling=None, **kw):
+        assert not greedy and short
+        r.batches.append((R, sampling))
+        if not traces:
+            return
+        _set_batch(r.input_batch, [sampling or {}] * R)
+        tokens = T._get_padded_token_len(r.num_tokens_paddings, R * (1 + F.C16_K))
+        rp = T._get_padded_num_reqs_with_upper_limit(R, r.max_num_reqs)
+        r.__dict__.setdefault("_whole_step_keys", set()).add(
+            r._whole_step_key(
+                tokens,
+                rp,
+                tokens,
+                r._whole_step_sampler_consts(R),
+                SimpleNamespace(use_max_model_len=True),
+            )
+        )
+
+    r._warmup_spec_batch = batch
+    return r
+
+
+def test_warmup_traces_every_sampler_variant_of_each_whole_step_bucket(env):
+    """c16: the grid's temperature-only batches trace (0, False, True) at
+    T8/16/24; the whole-step warm-up adds the top-p and top-k+top-p variants
+    (the served top-p key ('all', T, 8, T, 0, True, False, True) included)
+    and skips what is traced already."""
+    r = _warm_runner(env)
+    assert r._whole_step_warm_counts() == [(1, 8, 8), (2, 16, 8), (3, 24, 8)]
+    r._whole_step_keys = {_c16_key(t, (0, False, True)) for t in (8, 16, 24)}
+    before = set(r._whole_step_keys)
     r._warmup_whole_step_sampler_variants(16)
-    variants = TPUModelRunner._WHOLE_STEP_WARM_SAMPLING
-    assert r.batches == [(R, 16, False, v) for R in (1, 2, 3) for v in variants]
-
-
-@pytest.mark.parametrize("flag,ready", [("0", True), ("post", False)])
-def test_warmup_sampler_variants_off_without_the_whole_step(env, flag, ready):
-    env.setenv("TPU_MINIMAX_M3_WHOLE_STEP", flag)
-    r = _variant_runner(ready=ready)
+    assert r.batches == [
+        (R, s)
+        for R in (1, 2, 3)
+        for s in ({"top_p": 0.95, "top_k": 20}, {"top_p": 0.95})
+    ]
+    assert r._whole_step_keys - before == {
+        _c16_key(t, v) for t in (8, 16, 24) for v in ((0, True, True), (0, True, False))
+    }
+    assert _c16_key(8, (0, True, False)) == ("all", 8, 8, 8, 0, True, False, True)
+    # A second warm-up traces nothing new.
+    r.batches.clear()
     r._warmup_whole_step_sampler_variants(16)
     assert r.batches == []
 
+
+def test_warmup_sampler_variants_from_nothing(env):
+    r = _warm_runner(env)
+    r._warmup_whole_step_sampler_variants(16)
+    assert len(r.batches) == 9
+    assert r._whole_step_keys == {
+        _c16_key(t, v) for t in (8, 16, 24) for v in r._keyed_sampler_variants()
+    }
+
+
+def test_warmup_logs_shapes_it_did_not_trace(env, caplog):
+    r = _warm_runner(env, traces=False)
+    with caplog.at_level("WARNING"):
+        r._warmup_whole_step_sampler_variants(16)
+    assert len(r.batches) == 9
+    assert "the warm-up did not trace 9" in caplog.text
+
+
+def test_warmup_warms_only_the_allowed_token_buckets(env):
+    r = _warm_runner(env)
+    env.setenv("TPU_MINIMAX_M3_WHOLE_STEP_TOKENS", "16,24")
+    assert r._whole_step_warm_counts() == [(2, 16, 8), (3, 24, 8)]
+    r._warmup_whole_step_sampler_variants(16)
+    assert sorted({R for R, _ in r.batches}) == [2, 3]
+    assert {key[1] for key in r._whole_step_keys} == {16, 24}
+
+
+@pytest.mark.parametrize("flag,ready", [("0", True), ("all", False)])
+def test_warmup_sampler_variants_off_without_the_whole_step(env, flag, ready):
+    r = _warm_runner(env, ready=ready)
+    env.setenv("TPU_MINIMAX_M3_WHOLE_STEP", flag)
+    r._warmup_whole_step_sampler_variants(16)
+    assert r.batches == []
+
+
+def test_warmup_end_marks_the_whole_step_warm():
+    import inspect
+
+    src = inspect.getsource(TPUModelRunner._warmup_spec_decode)
+    # Both warm-up branches (bucket grid and count sweep) reach the variant
+    # warm-up, and the warm-up's end arms the no-compile gate.
+    assert src.count("_warmup_whole_step_sampler_variants(") == 1
+    assert src.index("_warmup_whole_step_sampler_variants(") > src.index(
+        "elif self.scheduler_config.max_num_seqs > 1:"
+    )
+    assert "self._whole_step_warm_done = True" in src
+    assert TPUModelRunner._whole_step_warm_done is False
+
+
+@pytest.mark.parametrize(
+    "tokens,taken",
+    [("", True), ("16", True), (" 16 , 24 ", True), ("8,24", False), ("8", False)],
+)
+def test_gate_tokens_keeps_unlisted_buckets_on_todays_path(env, tokens, taken):
+    """TPU_MINIMAX_M3_WHOLE_STEP_TOKENS: only listed token buckets take the
+    whole step (unset: all); a refused step is tallied as "tokens gate" and
+    not by the fused post-backbone tally here."""
+    env.setenv("TPU_MINIMAX_M3_WHOLE_STEP_TOKENS", tokens)
+    _, _, md, chunk = F._step_inputs()
+    r = _gate_runner()
+    kw = {**_gate_kw(md, chunk), "num_tokens_padded": 16}
+    prep = _gate(r, kw, chunk)
+    assert (prep is not None) is taken
+    if not taken:
+        assert r._whole_step_skips == {"tokens gate": 1}
+        assert getattr(r, "_fused_post_counts", None) is None
+
+
+def test_tokens_gate_rejects_a_malformed_list(env):
+    env.setenv("TPU_MINIMAX_M3_WHOLE_STEP_TOKENS", "8,x")
+    with pytest.raises(ValueError, match="TPU_MINIMAX_M3_WHOLE_STEP_TOKENS"):
+        W.allowed_tokens()
+    env.delenv("TPU_MINIMAX_M3_WHOLE_STEP_TOKENS")
+    assert W.allowed_tokens() is None and W.tokens_allowed(512)
+
+
+def test_gate_after_warmup_sends_an_unwarmed_key_to_todays_path(env, caplog):
+    """Once the warm-up finished, a step at a key it did not trace takes
+    today's path (nothing launches, so nothing compiles), tallied as
+    "unwarmed key" with per-key counts logged at 1 and 10; a warmed key is
+    taken. Fault controls: before the warm-up's end, or with
+    TPU_MINIMAX_M3_WHOLE_STEP_SERVE_COMPILE=1, the new key is taken (its
+    launch compiles, today's behaviour)."""
+    _, _, md, chunk = F._step_inputs()
+    r = _gate_runner()
+    kw = _gate_kw(md, chunk)
+    key = r._whole_step_key(
+        TOKENS, md.draft_lengths.shape[0], TOKENS, (0, False, True), chunk.attn_ctx
+    )
+    assert _gate(r, kw, chunk) is not None  # warm-up: taken
+    r._whole_step_warm_done = True
+    r._fused_post_counts = [0, 0]
+    with caplog.at_level("WARNING"):
+        for _ in range(10):
+            assert _gate(r, kw, chunk) is None
+    assert r._whole_step_unwarmed_keys == {key: 10}
+    assert r._whole_step_skips == {"unwarmed key": 10}
+    assert r._fused_post_counts == [0, 0]
+    assert sum("was not warmed (" in m for m in caplog.messages) == 2
+    r._whole_step_keys = {key}
+    assert _gate(r, kw, chunk) is not None
+    r._whole_step_keys = set()
+    env.setenv("TPU_MINIMAX_M3_WHOLE_STEP_SERVE_COMPILE", "1")
+    assert _gate(r, kw, chunk) is not None
+
+
+def test_gate_key_is_the_launch_key(env):
+    """The key the gate checks is the key `_whole_step_launch` records."""
+    ids = _input_ids(0)
+    r, launched, _ = _whole_step(0, "post", ids, _TargetStep(), env)
+    assert launched is not None
+    _, logits_indices, md, chunk = F._step_inputs(0)
+    key = r._whole_step_key(
+        ids.shape[0],
+        md.draft_lengths.shape[0],
+        logits_indices.shape[0],
+        r._whole_step_sampler_consts(NUM_REQS),
+        chunk.attn_ctx,
+    )
+    assert r._whole_step_keys == {key}
+
+
+def test_whole_step_tally_logs_unwarmed_keys(caplog):
+    r = SimpleNamespace(
+        _FUSED_POST_TALLY_EVERY=1, _whole_step_unwarmed_keys={("k",): 3}
+    )
+    with caplog.at_level("INFO"):
+        TPUModelRunner._whole_step_tally(r, 0)
+    assert "unwarmed by key {('k',): 3}" in caplog.text
 
 
 def _padding_mask_frames(monkeypatch, splits, dedupe_mask=False):

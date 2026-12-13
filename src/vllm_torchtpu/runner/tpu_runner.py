@@ -937,6 +937,10 @@ class TPUModelRunner(GPUModelRunner):
     _fused_post_bodies: tuple | None = None
     # TPU_MINIMAX_M3_WHOLE_STEP: armed by `_precompile_whole_step`.
     _whole_step_ready: bool = False
+    # Set once the spec-decode warm-up finished: from then on a whole-step
+    # key it did not trace keeps today's path instead of compiling
+    # (TPU_MINIMAX_M3_WHOLE_STEP_SERVE_COMPILE=1 restores the compile).
+    _whole_step_warm_done: bool = False
     _whole_step_bodies: tuple | None = None
     # TPU_MINIMAX_M3_WHOLE_STEP=all: the chunk's deferred subtraction, set by
     # `_prepare_inputs` and taken by execute_model right after it.
@@ -6795,6 +6799,8 @@ class TPUModelRunner(GPUModelRunner):
         max_tokens = envs.TPU_MINIMAX_M3_WHOLE_STEP_MAX_TOKENS
         if max_tokens > 0 and num_tokens_padded > max_tokens:
             return _whole_step_skip(self, md, "max_tokens")
+        if not whole_step_lib.tokens_allowed(num_tokens_padded):
+            return _whole_step_skip(self, md, "tokens gate")
         if split_head and self._verify_split_head_applies(
             md, num_tokens_padded, logits_indices.shape[0]
         ):
@@ -6819,10 +6825,71 @@ class TPUModelRunner(GPUModelRunner):
             # already ran takes today's (warm) path, not a "post" program.
             self._whole_step_refuse("input fix-ups not deferred")
             return _whole_step_skip(self, md, "all: fix-ups not deferred")
+        if (
+            getattr(self, "_whole_step_warm_done", False)
+            and not envs.TPU_MINIMAX_M3_WHOLE_STEP_SERVE_COMPILE
+        ):
+            key = self._whole_step_key(
+                num_tokens_padded,
+                md.draft_lengths.shape[0],
+                logits_indices.shape[0],
+                self._whole_step_sampler_consts(num_reqs),
+                chunk.attn_ctx,
+            )
+            if key not in self.__dict__.get("_whole_step_keys", ()):
+                # Not traced by the warm-up: compiling it now would stall
+                # serving for minutes.
+                self._whole_step_unwarmed(key)
+                return _whole_step_skip(self, md, "unwarmed key")
         self._fused_post_tally(True)
         return whole_step_lib.WholeStepPrep(
             md, num_reqs, chunk, logits_indices, deferred
         )
+
+    def _whole_step_sampler_consts(self, num_reqs: int) -> tuple[int, bool, bool]:
+        """The step's keyed-sampler variant (topk candidates, top-k/top-p,
+        top-k), as the verify of `_whole_step_launch` takes it."""
+        return (
+            self._sampler_topk_candidates(0, num_reqs, None),
+            self._sampler_applies_topk_topp(),
+            self._sampler_applies_top_k(),
+        )
+
+    def _whole_step_key(
+        self,
+        tokens: int,
+        rows: int,
+        logits_rows: int,
+        sampler: tuple[int, bool, bool],
+        attn_ctx: Any,
+    ) -> tuple:
+        """The key `_whole_step_launch` tracks first launches by: (mode,
+        tokens, padded reqs, verify rows, topk candidates, top-k/top-p,
+        top-k, max-model-len geometry)."""
+        return (
+            whole_step_lib.mode(),
+            tokens,
+            rows,
+            logits_rows,
+            *sampler,
+            getattr(attn_ctx, "use_max_model_len", None),
+        )
+
+    def _whole_step_unwarmed(self, key: tuple) -> None:
+        """Counts a step `_whole_step_prep` sends to today's path because the
+        warm-up did not trace its key; logs at 1/10/100/1000 per key."""
+        unwarmed = self.__dict__.setdefault("_whole_step_unwarmed_keys", {})
+        unwarmed[key] = unwarmed.get(key, 0) + 1
+        if unwarmed[key] in (1, 10, 100, 1000):
+            logger.warning(
+                "TPU_MINIMAX_M3_WHOLE_STEP: key %s (mode, tokens, padded reqs, "
+                "verify rows, topk candidates, top-k/top-p, top-k, "
+                "max-model-len geometry) was not warmed (%d times); the step "
+                "takes today's path (TPU_MINIMAX_M3_WHOLE_STEP_SERVE_COMPILE=1 "
+                "compiles it instead)",
+                key,
+                unwarmed[key],
+            )
 
     def _whole_step_defers_inputs(self) -> bool:
         """TPU_MINIMAX_M3_WHOLE_STEP=all: whether `_prepare_inputs` leaves the
@@ -7176,13 +7243,14 @@ class TPUModelRunner(GPUModelRunner):
             logger.info(
                 "TPU_MINIMAX_M3_WHOLE_STEP tally: whole-step %d / %d spec decode "
                 "steps (%.1f%%), warm-key misses %d, misses by key %s, "
-                "refused by reason %s",
+                "refused by reason %s, unwarmed by key %s",
                 n[1],
                 n[0],
                 100.0 * n[1] / n[0],
                 n[2],
                 dict(self.__dict__.get("_whole_step_misses", {})),
                 dict(self.__dict__.get("_whole_step_skips", {})),
+                dict(self.__dict__.get("_whole_step_unwarmed_keys", {})),
             )
 
     def _whole_step_call(self, name: str, fn, key: tuple, first: bool, *args):
@@ -7263,7 +7331,7 @@ class TPUModelRunner(GPUModelRunner):
             self._fused_post_logits_dtype,
             self.device,
         )
-        topk_candidates = self._sampler_topk_candidates(0, num_reqs, None)
+        sampler_consts = self._whole_step_sampler_consts(num_reqs)
         counter = self._get_synthetic_rng_counter()
         positions = self.position_ids
         if deferred is not None:
@@ -7292,9 +7360,7 @@ class TPUModelRunner(GPUModelRunner):
         verify_consts = (
             k,
             self.rejection_sampler.synthetic_mode,
-            topk_candidates,
-            self._sampler_applies_topk_topp(),
-            self._sampler_applies_top_k(),
+            *sampler_consts,
         )
         rows = md.draft_lengths.shape[0]
         glue_consts = (
@@ -7302,13 +7368,8 @@ class TPUModelRunner(GPUModelRunner):
             self.max_num_reqs * (1 + k),
             self._spec_glue_rejected_len(),
         )
-        key = (
-            mode,
-            input_ids.shape[0],
-            rows,
-            logits_indices.shape[0],
-            *verify_consts[2:],
-            getattr(ctx, "use_max_model_len", None),
+        key = self._whole_step_key(
+            input_ids.shape[0], rows, logits_indices.shape[0], sampler_consts, ctx
         )
         seen = self.__dict__.setdefault("_whole_step_keys", set())
         first = key not in seen
@@ -10380,6 +10441,12 @@ class TPUModelRunner(GPUModelRunner):
         function of the request count). Steps the fused path does not take
         (rows past the glue's rejected length, a keyed row split) are left
         out. Like the drafter's `_fold_pairs`."""
+        return [key for _, key in self._fused_post_warm_key_counts()]
+
+    def _fused_post_warm_key_counts(
+        self,
+    ) -> list[tuple[int, tuple[int, int, int, int]]]:
+        """(smallest request count, key) of each `_fused_post_warm_keys` key."""
         assert self.speculative_config is not None
         drafter = self._async_drafter
         assert isinstance(drafter, DFlashProposer)
@@ -10388,6 +10455,7 @@ class TPUModelRunner(GPUModelRunner):
         rejected_len = self._spec_glue_rejected_len()
         verify_pads = verify_logits_paddings(self)
         keys: list[tuple[int, int, int, int]] = []
+        counts: list[int] = []
         for num_reqs in range(1, drafter._max_chunk_reqs() + 1):
             n = num_reqs * (1 + k)
             if n > self.num_tokens_paddings[-1] or n > verify_pads[-1]:
@@ -10415,7 +10483,8 @@ class TPUModelRunner(GPUModelRunner):
             )
             if key not in keys:
                 keys.append(key)
-        return keys
+                counts.append(num_reqs)
+        return list(zip(counts, keys))
 
     def _precompile_fused_post_backbone(self) -> None:
         """`_fused_post_backbone` (TPU_SPEC_FUSED_POST_BACKBONE) at every key
@@ -10468,9 +10537,7 @@ class TPUModelRunner(GPUModelRunner):
             geometries.append(
                 (False, self.num_reqs_most_model_len, self.num_blocks_per_most_len_req)
             )
-        variants = [(0, True, True), (0, False, True), (0, True, False)]
-        if blocks := self._topk_candidate_blocks():
-            variants.append((blocks, True, True))
+        variants = self._keyed_sampler_variants()
         keys = self._fused_post_warm_keys()
         logger.info(
             "TPU_SPEC_FUSED_POST_BACKBONE=1: warming the fused post-backbone "
@@ -10586,10 +10653,12 @@ class TPUModelRunner(GPUModelRunner):
         self._whole_step_ready = True
         logger.info(
             "TPU_MINIMAX_M3_WHOLE_STEP=%s armed at the fused post-backbone keys "
-            "%s (tokens, verify rows, padded reqs, draft bucket); traced by the "
-            "spec-decode warm-up%s.",
+            "%s (tokens, verify rows, padded reqs, draft bucket), token buckets "
+            "%s, sampler variants %s; traced by the spec-decode warm-up%s.",
             mode,
             self._fused_post_warm_keys(),
+            sorted(whole_step_lib.allowed_tokens() or []) or "all",
+            self._keyed_sampler_variants(),
             "" if envs.SPEC_WARMUP else " -- SPEC_WARMUP=0: at the first served "
             "step of each key instead",
         )
@@ -11304,7 +11373,9 @@ class TPUModelRunner(GPUModelRunner):
                     for R in paddings:
                         self._warmup_spec_batch(R, prompt_buckets[-1], greedy=True)
                         self._warmup_spec_batch(R, prompt_buckets[-1], greedy=False)
-                self._warmup_whole_step_sampler_variants(prompt_buckets[0])
+            self._warmup_whole_step_sampler_variants(int(self.num_tokens_paddings[0]))
+        # From here on a whole-step key not traced above keeps today's path.
+        self._whole_step_warm_done = True
         logger.info("spec-decode warmup compiled %d graphs", self.num_xla_graphs - n0)
 
     def _spec_warmup_bucket_grid(self, mixed: bool) -> list[int]:
@@ -11391,38 +11462,60 @@ class TPUModelRunner(GPUModelRunner):
                 counts.append(N)
         return counts
 
-    # Sampling params of the keyed verify's sampler variants the warm-up's
-    # requests (temperature only) do not reach: top-p alone, top-k and top-p.
-    _WHOLE_STEP_WARM_SAMPLING = ({"top_p": 0.95}, {"top_p": 0.95, "top_k": 20})
-
-    def _whole_step_warm_counts(self) -> list[int]:
-        """The smallest request count of each token bucket the whole step
-        takes (`_fused_post_warm_keys`)."""
-        assert self.speculative_config is not None
-        k = self.speculative_config.num_speculative_tokens
-        buckets = {key[0] for key in self._fused_post_warm_keys()}
-        counts, done = [], set()
-        for num_reqs in range(1, max(buckets, default=0) // (1 + k) + 2):
-            n = num_reqs * (1 + k)
-            if n > self.num_tokens_paddings[-1]:
-                break
-            tokens = _get_padded_token_len(self.num_tokens_paddings, n)
-            if tokens in buckets and tokens not in done:
-                done.add(tokens)
-                counts.append(num_reqs)
-        return counts
+    def _whole_step_warm_counts(self) -> list[tuple[int, int, int]]:
+        """(request count, token bucket, padded reqs) of the smallest request
+        count of each `_fused_post_warm_keys` key whose token bucket
+        TPU_MINIMAX_M3_WHOLE_STEP_TOKENS allows: the decode batches that
+        reach every whole-step program shape."""
+        return [
+            (num_reqs, tokens, padded_num_reqs)
+            for num_reqs, (tokens, _, padded_num_reqs, _) in (
+                self._fused_post_warm_key_counts()
+            )
+            if whole_step_lib.tokens_allowed(tokens)
+        ]
 
     def _warmup_whole_step_sampler_variants(self, P: int) -> None:
         """TPU_MINIMAX_M3_WHOLE_STEP: the whole-step programs hold the keyed
-        verify, whose sampler variant is part of their key, and the warm-up's
-        requests trace one variant. One decode batch per whole-step token
-        bucket and other variant, so a served top-p / top-k request does not
-        compile a backbone program (minutes) inside serving."""
+        verify, whose sampler variant (`_keyed_sampler_variants`) is part of
+        their key, and the warm-up's other requests trace at most the
+        temperature-only one. One short decode batch per whole-step shape
+        and variant not traced yet, so no served request compiles a backbone
+        program (minutes) inside serving; a key still missing is logged
+        (serving then runs it on today's path)."""
         if not (whole_step_lib.enabled() and self._whole_step_ready):
             return
-        for R in self._whole_step_warm_counts():
-            for sampling in self._WHOLE_STEP_WARM_SAMPLING:
-                self._warmup_spec_batch(R, P, greedy=False, sampling=sampling)
+        seen = self.__dict__.setdefault("_whole_step_keys", set())
+        mode = whole_step_lib.mode()
+
+        def traced(tokens: int, padded_num_reqs: int, variant: tuple) -> bool:
+            prefix = (mode, tokens, padded_num_reqs)
+            return any(
+                key[:3] == prefix and tuple(key[4:7]) == variant for key in seen
+            )
+
+        missing = []
+        for R, tokens, padded_num_reqs in self._whole_step_warm_counts():
+            for variant in self._keyed_sampler_variants():
+                if traced(tokens, padded_num_reqs, variant):
+                    continue
+                self._warmup_spec_batch(
+                    R,
+                    P,
+                    greedy=False,
+                    short=True,
+                    sampling=self._sampler_variant_sampling(variant),
+                )
+                if not traced(tokens, padded_num_reqs, variant):
+                    missing.append((tokens, padded_num_reqs, variant))
+        if missing:
+            logger.warning(
+                "TPU_MINIMAX_M3_WHOLE_STEP: the warm-up did not trace %d "
+                "(tokens, padded reqs, sampler variant) shapes %s; their "
+                "served steps take today's path",
+                len(missing),
+                missing,
+            )
 
     def _warmup_spec_batch(
         self,
@@ -12417,6 +12510,42 @@ class TPUModelRunner(GPUModelRunner):
         if not self._sampler_applies_topk_topp() or self.speculative_config is None:
             return True
         return not self.input_batch.no_top_k
+
+    def _keyed_sampler_variants(self) -> list[tuple[int, bool, bool]]:
+        """Every (topk candidates, top-k/top-p, top-k) a decode step's
+        requests can give the keyed verify, i.e. the values
+        `_sampler_topk_candidates`, `_sampler_applies_topk_topp` and
+        `_sampler_applies_top_k` return together on a batch with spec decode:
+        top-k is True whenever top-k/top-p is skipped, and candidates
+        (TPU_SAMPLER_TOPK_CANDIDATES) need every request at
+        1 <= top_k <= blocks // 2, so top-k on. An all-greedy batch takes no
+        keyed sampler. `_sampler_variant_sampling` gives the request
+        sampling params of each."""
+        blocks = self._topk_candidate_blocks()
+        variants = []
+        for candidates in sorted({0, blocks if blocks // 2 >= 1 else 0}):
+            for topk_topp in (True, False):
+                for top_k in (True, False):
+                    if not topk_topp and not top_k:
+                        continue
+                    if candidates and not (topk_topp and top_k):
+                        continue
+                    variants.append((candidates, topk_topp, top_k))
+        return variants
+
+    def _sampler_variant_sampling(self, variant: tuple[int, bool, bool]) -> dict:
+        """SamplingParams overrides (on temperature 1.0) of requests whose
+        decode steps take keyed-sampler ``variant``."""
+        candidates, topk_topp, top_k = variant
+        if not topk_topp:
+            return {}
+        if not top_k:
+            return {"top_p": 0.95}
+        blocks = self._topk_candidate_blocks()
+        if candidates:
+            return {"top_p": 0.95, "top_k": min(20, blocks // 2)}
+        # Off the candidate range (1..blocks // 2), inside the vocabulary.
+        return {"top_p": 0.95, "top_k": max(20, blocks // 2 + 1)}
 
     def _sampler_topk_candidates(
         self,
