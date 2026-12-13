@@ -270,6 +270,7 @@ if TYPE_CHECKING:
     TPU_STREAMIDX_MIXED_BQ: int | None = None
     TPU_SC_GATHER_OWNER_SWIZZLE: bool = False
     TPU_DCP_MLA_ROW_LIVE_ATOMS: bool = False
+    TPU_DCP_MLA_UNCAPPED_PACKED_GATHER: bool = False
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
     TPU_MOE_FP8_ALL_GATHER: bool = False
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
@@ -2383,6 +2384,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # zeroes and masks every slot past kv_len, so the skipped (unwritten)
     # slots are never read as keys: same output. Off by default.
     "TPU_DCP_MLA_ROW_LIVE_ATOMS": env_bool("TPU_DCP_MLA_ROW_LIVE_ATOMS", default=False),
+    # With TPU_SPARSE_MLA_GATHER_PACKED_ROPE: the uncapped DCP sparse MLA path
+    # (topk_cap off, SparseCore layout) takes the packed gather too. The native
+    # gather writes each key's 64 rope bytes without the 64-byte zero tail
+    # (eight keys per row) and the attention kernel restores the tail in VMEM
+    # (`native_sc_gather.expand_packed_rope`). Half the gathered rope bytes
+    # cross HBM; same scores bit for bit. Off by default (the packed gather
+    # then stays on the live-group capped path only).
+    "TPU_DCP_MLA_UNCAPPED_PACKED_GATHER": env_bool(
+        "TPU_DCP_MLA_UNCAPPED_PACKED_GATHER", default=False
+    ),
     # DCP indexer top-k, all-gather merge, T <= 32 tokens: all-gather each
     # rank's candidate scores flat ([T * k] -> [dcp * T * k], rank-major) and
     # let the SparseCore merge read each row's dcp pieces in place, instead of

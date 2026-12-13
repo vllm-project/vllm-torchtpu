@@ -1891,7 +1891,16 @@ def sparse_mla_attention_dcp(
             **split_kwargs,
             **packed_rope_kwargs,
             **(
-                {"packed_gather": True}
+                {
+                    "packed_gather": True,
+                    # TPU_DCP_MLA_UNCAPPED_PACKED_GATHER: the uncapped chunks
+                    # take it too (static; the key is absent when off).
+                    **(
+                        {"uncapped_packed_gather": True}
+                        if envs.TPU_DCP_MLA_UNCAPPED_PACKED_GATHER and not topk_cap
+                        else {}
+                    ),
+                }
                 if envs.TPU_SPARSE_MLA_GATHER_PACKED_ROPE
                 and cache_layout == sparse_mla_kernel.SPARSECORE_CACHE_LAYOUT
                 and topk_idx.shape[0]
