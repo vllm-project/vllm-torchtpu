@@ -1512,28 +1512,29 @@ class TestTpuPlatform:
         "model,tp,padded_heads,page_sizes,seq_page_sizes,costly",
         [
             # Every layer has one KV head per rank at hd128: 2 -> 4 heads.
-            ("Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8", 8, 1, {512}, {256}, True),
-            ("Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8", 2, None, {512}, {512}, False),
+            ("Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8", 8, 1, [512], [256], True),
+            ("Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8", 2, None, [512], [512], False),
             # Hybrid: the GDN layers carry no per-layer attention overrides,
             # so every layer reads the attention layers' heads.
-            ("Qwen/Qwen3.5-35B-A3B-FP8", 8, 1, {1024}, {512}, True),
+            ("Qwen/Qwen3.5-35B-A3B-FP8", 8, 1, [1024], [512], True),
             # Sliding layers 4 heads per rank at hd256, global layers 1 at
-            # hd512: only the global pages pad, and both sizes match, so
-            # SEQ_ALONG_LANE pages leave the largest page at 2048.
+            # hd512: only the global pages pad, and both come to 2048 bytes
+            # (two shapes, so two pages), so SEQ_ALONG_LANE pages leave the
+            # largest page at 2048.
             (
                 "RedHatAI/gemma-4-26B-A4B-it-FP8-Dynamic",
                 2,
                 1,
-                {2048},
-                {1024, 2048},
+                [2048, 2048],
+                [1024, 2048],
                 False,
             ),
             (
                 "RedHatAI/gemma-4-26B-A4B-it-FP8-Dynamic",
                 8,
                 1,
-                {1024, 2048},
-                {512, 1024},
+                [1024, 2048],
+                [512, 1024],
                 True,
             ),
         ],
@@ -1554,12 +1555,13 @@ class TestTpuPlatform:
             cache_config=SimpleNamespace(cache_dtype="fp8"),
         )
         assert attention._padded_kv_heads_per_rank(config) == padded_heads
+        # One entry per distinct page shape, in no particular order.
         assert (
-            attention._attention_page_sizes(config, VllmKVCacheLayout.LBNHC)
+            sorted(attention._attention_page_sizes(config, VllmKVCacheLayout.LBNHC))
             == page_sizes
         )
         assert (
-            attention._attention_page_sizes(config, VllmKVCacheLayout.LBHNC)
+            sorted(attention._attention_page_sizes(config, VllmKVCacheLayout.LBHNC))
             == seq_page_sizes
         )
         assert attention._padded_kv_heads_costing_capacity(config) == (
