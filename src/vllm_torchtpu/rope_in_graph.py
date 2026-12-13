@@ -42,6 +42,7 @@ from vllm.model_executor.layers.rotary_embedding.ernie45_vl_rope import (
 
 from vllm_torchtpu import rope_in_graph_flag
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.math_utils import is_power_of_two
 
 logger = init_logger(__name__)
 
@@ -113,10 +114,6 @@ def to_f32_tuple(inv_freq: torch.Tensor) -> tuple[float, ...]:
 
 def _scaled_num_rows(max_position_embeddings: int, scaling_factor: float) -> int:
     return max(0, math.ceil(float(max_position_embeddings) * float(scaling_factor)))
-
-
-def _is_power_of_two(val: float) -> bool:
-    return math.isfinite(val) and val > 0.0 and math.frexp(val)[0] == 0.5
 
 
 def _section_to_modalities(
@@ -233,7 +230,7 @@ def _linear_spec(rope: Any) -> RopeInGraphSpec | None:
     # only bit-exact when `sf` is a positive power of two. For a power of two,
     # `(p / sf) * f == p * (f / sf)` in float32, so the factor is folded into
     # the constants; non-power-of-two factors keep the precomputed table.
-    if not all(_is_power_of_two(float(sf)) for sf in rope.scaling_factors):
+    if not all(is_power_of_two(float(sf)) for sf in rope.scaling_factors):
         return None
     base_inv = rope._compute_inv_freq(rope.base)
     segs: list[CosSinSegment] = []

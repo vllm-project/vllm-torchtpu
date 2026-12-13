@@ -21,6 +21,8 @@ take the plain path's multiplies one factor at a time: merging the factors
 first rounds differently.
 """
 
+import dataclasses
+
 import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
@@ -65,6 +67,9 @@ def _cfgs(mode, head_dim, dtype, *, scale_q=None, scale_k=None, per_token=False)
 
 
 def _scores(cfgs, k_scale, *, diet):
+    cfgs = dataclasses.replace(
+        cfgs, serve=dataclasses.replace(cfgs.serve, vpu_diet=diet)
+    )
     rng = np.random.default_rng(7)
     h = cfgs.model.head_dim
     q = jnp.asarray(rng.standard_normal((1, 1, _TQ, h)), cfgs.serve.dtype_q)
@@ -72,20 +77,18 @@ def _scores(cfgs, k_scale, *, diet):
     m_prev = jnp.full((1, _TQ, 128), -jnp.inf, jnp.float32)
     l_prev = jnp.zeros((1, _TQ, 128), jnp.float32)
     is_last_k = jnp.zeros((1, 1), jnp.int32)
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(flash_attention, "vpu_diet_enabled", lambda: diet)
-        p, _, m_next, l_next, _, _ = flash_attention.flash_attention_qk_softmax(
-            0,
-            q,
-            k,
-            m_prev,
-            l_prev,
-            is_last_k,
-            custom_mask=None,
-            cfgs=cfgs,
-            bq_start=0,
-            k_scale=k_scale,
-        )
+    p, _, m_next, l_next, _, _ = flash_attention.flash_attention_qk_softmax(
+        0,
+        q,
+        k,
+        m_prev,
+        l_prev,
+        is_last_k,
+        custom_mask=None,
+        cfgs=cfgs,
+        bq_start=0,
+        k_scale=k_scale,
+    )
     return [
         np.asarray(x.astype(jnp.float32)).view(np.uint32) for x in (p, m_next, l_next)
     ]
@@ -161,3 +164,16 @@ def test_only_a_bf16_or_f32_q_folds(dtype, folds):
     range, so the fold is exact only for bf16 and f32 q."""
     cfgs = _cfgs(configs.RpaCase.DECODE, 256, dtype)
     assert (flash_attention.q_folded_scale(cfgs) is not None) == folds
+
+
+@pytest.mark.parametrize("mode", [configs.RpaCase.DECODE, configs.RpaCase.MIXED])
+@pytest.mark.parametrize("k_scale", [0.5, None])
+def test_the_fold_refuses_a_k_scale_other_than_the_configs(mode, k_scale):
+    """q carries the configured k_scale (1, folded with sm_scale 1/16), so a
+    different k_scale argument would scale the scores wrongly: it must raise.
+    The plain path multiplies by the argument and accepts it."""
+    cfgs = _cfgs(mode, 256, jnp.bfloat16, scale_k=1.0)
+    assert flash_attention.q_folded_scale(cfgs) == 1 / 16
+    with pytest.raises(AssertionError):
+        _scores(cfgs, k_scale, diet=True)
+    _scores(cfgs, k_scale, diet=False)
