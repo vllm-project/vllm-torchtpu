@@ -34,7 +34,7 @@ def _bits(x):
     return np.asarray(jax.lax.bitcast_convert_type(x, it))
 
 
-@pytest.mark.parametrize("t", [128, 384, 1024])
+@pytest.mark.parametrize("t", [128, 384, 1024, 2048])
 def test_dmajor_matches_bf16_body(t):
     interpret = jax.devices()[0].platform != "tpu"
     args = _operands(t, seed=t)
