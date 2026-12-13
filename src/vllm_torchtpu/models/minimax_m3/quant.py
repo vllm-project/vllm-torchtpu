@@ -587,9 +587,6 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
         if getattr(layer, sp_o_proj.PREPARE_ATTR, False):
             # Only o_proj modules marked by TPU_MINIMAX_M3_SP_A2A_OPROJ.
             sp_o_proj.prepare(layer)
-        if local_index_q.MARK_ATTR in layer.__dict__:
-            # qkv_proj of a layer under TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q.
-            local_index_q.prepare(layer)
         plan = _kernel_plan(layer)
         if plan:
             _planned_op(plan)
@@ -601,6 +598,10 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
             _widen_norm_op(widen[0])
             layer.__dict__[_WIDEN_ATTR] = widen
             logger.info_once("MiniMax M3 e4m3 widening matmul plan %s", widen[0])
+        if local_index_q.MARK_ATTR in layer.__dict__:
+            # qkv_proj under TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: its
+            # companion takes the plans above.
+            local_index_q.prepare(layer)
         logger.info_once(
             "MXFP8 linears run on e4m3 weights with per-channel power-of-two scales."
         )

@@ -237,6 +237,7 @@ def norm_rope_heads(
     rotary_emb: nn.Module,
     op: Callable[..., tuple[torch.Tensor, ...]],
     weight_table: torch.Tensor | None = None,
+    extra: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Split ``[q | k | v | index_q | index_k]`` and norm + rotate all but v
     in one kernel, `op` (`ops.qk_norm_rope.get_qk_norm_rope_op` for these
@@ -267,6 +268,9 @@ def norm_rope_heads(
     assert all(n.variance_epsilon == q_norm.variance_epsilon for n in norms)
     cos_sin = rotary_emb._match_cos_sin_cache_dtype(qkv)
     cos_sin = cos_sin.index_select(0, positions.flatten())
+    if extra is not None:
+        # TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: the other lanes' index heads.
+        return op(qkv, cos_sin, weight, extra)
     return op(qkv, cos_sin, weight)
 
 
@@ -587,6 +591,28 @@ class MiniMaxM3SparseAttention(nn.Module):
         qkv, _ = self.qkv_proj(hidden_states)
         return qkv
 
+    def _iq_ext(
+        self,
+        ext: nn.Module,
+        hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | list,
+    ) -> torch.Tensor:
+        """TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: the other lanes' index_q
+        columns of the rows `_qkv` contracts, by qkv_proj's quant method and
+        form (`local_index_q.ExtLinear`)."""
+        method = self.qkv_proj.quant_method
+        if isinstance(hidden_states, list):
+            return _step_rows([self._iq_ext(ext, p) for p in hidden_states])
+        if isinstance(hidden_states, quant.NormedRows):
+            return method.apply_normed_rows(ext, hidden_states)
+        if isinstance(hidden_states, tuple):
+            e4m3_apply = getattr(method, "apply_e4m3_rows", None)
+            if e4m3_apply is None:
+                q8, row_scale = hidden_states
+                rows = (q8.float() * row_scale).to(torch.bfloat16)
+                return method.apply(ext, rows)
+            return e4m3_apply(ext, *hidden_states)
+        return method.apply(ext, hidden_states)
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -621,10 +647,18 @@ class MiniMaxM3SparseAttention(nn.Module):
             qkv = self._qkv(hidden_states)
         norm_rope_op = self.norm_rope_op
         rot_op = getattr(self, "norm_rope_rot_op", None)
-        # TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: qkv carries the other lanes'
-        # index heads once qkv_proj is prepared.
+        # TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: the other lanes' index_q
+        # columns from qkv_proj's companion, on every served step (every trace
+        # reads the same parameters).
         xq_ops = getattr(self, "norm_rope_xq_ops", None)
-        if xq_ops is not None and local_index_q.extra_heads(self.qkv_proj):
+        ext = None if xq_ops is None else local_index_q.ext_linear(self.qkv_proj)
+        xq_in = None
+        if ext is not None:
+            if hidden_states is None:
+                raise RuntimeError(
+                    "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q needs the qkv input rows"
+                )
+            xq_in = self._iq_ext(ext, hidden_states)
             norm_rope_op, rot_op = xq_ops
         if rot_op is not None and self.takes_rotated_q(qkv.shape[0]):
             norm_rope_op = rot_op
@@ -638,6 +672,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             self.rotary_emb,
             norm_rope_op,
             norm_hoist.qk_table(self),
+            **({} if xq_in is None else {"extra": xq_in}),
         )
         num_tokens = qkv.shape[0]
         if not self.q_head_major:

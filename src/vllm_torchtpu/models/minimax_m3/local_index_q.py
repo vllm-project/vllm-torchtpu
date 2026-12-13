@@ -1,29 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: every rank computes the index queries of all
-lanes.
+"""TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: every rank computes the index
+queries of all lanes.
 
-The split index scoring (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS) scores part ``lane``
-of a rank's pages for
-every index head, so it needs the index query of every lane. By default a Pallas group
-exchange gathers them
-over the TP group before the scoring (one barrier round and one copy round, ~4-5 us per
-layer at c32 whatever
-the size). Here qkv_proj also carries the other lanes' index_q columns, appended after
-index_k: its e4m3
-weight becomes ``[K, N + (lanes - 1) * D]``, gathered once after loading (`prepare`).
-The decoder's input
-rows and their split-e4m3 terms are the same on every TP rank, so each of those columns
-comes out of the same
-GEMM with the same bits as on its owner (a column's result does not depend on the other
-columns: checked on
-TPU for the c32 decode forms, levers/megakernel/c32a/dcpx). The qk norm + rope kernel
-norms and rotates them
-with the index_q row (`qk_norm_rope(extra_index_heads=...)`), the same per-head steps as
-the owner's index head.
+The split index scoring (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS) scores part
+``lane`` of a rank's pages for every index head, so it needs the index query of
+every lane. By default a Pallas group exchange gathers them over the TP group
+before the scoring (one barrier round and one copy round, ~4-5 us per layer at
+c32 whatever the size).
 
-TP rank r = lane * dcp + member holds index head r // replicas = its lane when the KV-
-head replicas equal
-the DCP size (one KV head per DCP group): the lanes are the index heads.
+Here qkv_proj gets a small companion linear, ``qkv_proj.iq_ext``: the e4m3
+``[K, (lanes - 1) * D]`` index_q columns of the other lanes and their
+per-channel scales, gathered once after loading (`prepare`). The served path
+contracts the decoder's input rows with it by the same quant method and form
+as qkv_proj (same rows, same split-e4m3 terms on every TP rank), so each column
+has its owner's bits: a column's result does not depend on the GEMM's other
+columns (checked on TPU for the c32 decode forms at N = 384 / 1536 / 1920,
+levers/megakernel/c32a/dcpx). qkv_proj's own weight is unchanged, so the MKB
+paths (which read it and its output's width) are untouched. The qk norm + rope
+kernel norms and rotates the extra heads with the index_q row
+(`qk_norm_rope(extra=...)`), the same per-head steps as the owner's index head.
+
+TP rank r = lane * dcp + member holds index head r // replicas = its lane when
+the KV-head replicas equal the DCP size (one KV head per DCP group): the lanes
+are the index heads.
 """
 
 import torch
@@ -36,29 +35,25 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 MARK_ATTR = "_minimax_m3_local_index_q"
-PREPARED_ATTR = "_minimax_m3_local_index_q_prepared"
+EXT = "iq_ext"
 
 
 def refusals() -> list[str]:
-    """Env combinations whose qkv_proj readers would take the widened weight as
-    their own."""
+    """Env combinations that hand the attention a computed qkv without the
+    input rows the companion linear contracts."""
     out = []
-    if envs.TPU_MINIMAX_M3_MK_BACKBONE:
-        out.append("TPU_MINIMAX_M3_MK_BACKBONE reads qkv_proj's weight")
     if envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR:
-        out.append("TPU_MINIMAX_M3_FUSED_RESIDUAL_AR reads qkv_proj's weight")
-    if (
-        envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS
-        and "qkvn" in envs.TPU_MINIMAX_M3_MEGA_MOE_OPTS.split("+")
-    ):
-        out.append("TPU_MINIMAX_M3_MEGA_MOE_OPTS qkvn folds qkv_proj's weight")
+        out.append("TPU_MINIMAX_M3_FUSED_RESIDUAL_AR passes qkv without its rows")
+    opts = envs.TPU_MINIMAX_M3_MEGA_MOE_OPTS.split("+")
+    if envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS and "qkvn" in opts:
+        out.append("TPU_MINIMAX_M3_MEGA_MOE_OPTS qkvn passes qkv without its rows")
     return out
 
 
 def mark(attn: nn.Module, fp4: bool, tp_size: int) -> int:
-    """From the attention's __init__: mark qkv_proj for `prepare` when the flag applies
-    to this layer.
-    Returns the number of extra index heads (lanes - 1), 0 when off."""
+    """From the attention's __init__: mark qkv_proj for `prepare` when the flag
+    applies to this layer. Returns the number of extra index heads (lanes - 1),
+    0 when off."""
     if not (
         envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q
         and envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS
@@ -83,17 +78,14 @@ def mark(attn: nn.Module, fp4: bool, tp_size: int) -> int:
             "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: " + "; ".join(bad)
         )
     lanes = tp_size // dcp
-    attn.qkv_proj.__dict__[MARK_ATTR] = (
-        lanes,
-        dcp,
-        attn.head_dim,
-        (attn.num_heads + 2) * attn.head_dim,
-    )
+    off = (attn.num_heads + 2) * attn.head_dim
+    attn.qkv_proj.__dict__[MARK_ATTR] = (lanes, dcp, attn.head_dim, off)
     return lanes - 1
 
 
 def other_lanes(lane: int, lanes: int) -> list[int]:
-    """The lanes whose index heads this rank appends, in order."""
+    """The lanes whose index heads this rank's companion linear holds, in
+    order."""
     return [j for j in range(lanes) if j != lane]
 
 
@@ -105,31 +97,43 @@ def _all_gather_cpu(t: torch.Tensor) -> torch.Tensor:
     return torch.stack(seen)
 
 
-def extend(
-    w: torch.Tensor,
-    scale: torch.Tensor,
+def ext_columns(
     gathered_w: torch.Tensor,
     gathered_s: torch.Tensor,
     rank: int,
     lanes: int,
     dcp: int,
-    d: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """``[w | other lanes' index_q columns]`` and their scales. gathered_w [tp, K, d] /
-    gathered_s [tp, d]:
-    every rank's index_q columns; lane j's are member 0's (both members hold
-    the same head)."""
-    cols = [gathered_w[j * dcp] for j in other_lanes(rank // dcp, lanes)]
-    scales = [gathered_s[j * dcp] for j in other_lanes(rank // dcp, lanes)]
-    return torch.cat([w, *(c.to(w.device) for c in cols)], dim=1), torch.cat(
-        [scale, *(s.to(scale.device, scale.dtype) for s in scales)]
-    )
+    """The other lanes' index_q columns ``[K, (lanes - 1) * D]`` and scales.
+    gathered_w [tp, K, D] / gathered_s [tp, D]: every rank's index_q columns;
+    lane j's are member 0's (both members hold the same head)."""
+    src = [j * dcp for j in other_lanes(rank // dcp, lanes)]
+    w = torch.cat([gathered_w[r] for r in src], dim=1)
+    s = torch.cat([gathered_s[r] for r in src])
+    return w, s
+
+
+class ExtLinear(nn.Module):
+    """qkv_proj's companion: the other lanes' index_q columns, run by
+    qkv_proj's quant method with qkv_proj's prefix and kernel plans (so every
+    bucket takes qkv_proj's form)."""
+
+    def __init__(self, qkv_proj: nn.Module, w: torch.Tensor, s: torch.Tensor):
+        super().__init__()
+        self.weight = nn.Parameter(w, requires_grad=False)
+        self.weight_scale = nn.Parameter(s, requires_grad=False)
+        self.prefix = getattr(qkv_proj, "prefix", "")
+        for k, v in qkv_proj.__dict__.items():
+            # The flipped-layout marker and quant's kernel plans (_PLAN_ATTR,
+            # _WIDEN_ATTR): plain attributes, not modules or tensors.
+            ours = k.startswith(("_minimax_m3_", "_tpu_")) and k != MARK_ATTR
+            if ours and isinstance(v, (bool, str, tuple)):
+                self.__dict__[k] = v
 
 
 def prepare(layer: nn.Module) -> None:
-    """After loading, on the e4m3 [K, N] per-channel weight (collective over TP, CPU
-    group): append the other
-    lanes' index_q columns and scales."""
+    """After loading and quant's plans, on the e4m3 [K, N] per-channel qkv
+    weight (collective over TP, CPU group): attach ``layer.iq_ext``."""
     lanes, dcp, d, off = layer.__dict__[MARK_ATTR]
     w, s = layer.weight.data, layer.weight_scale.data
     if w.dtype != torch.float8_e4m3fn or w.dim() != 2:
@@ -142,37 +146,34 @@ def prepare(layer: nn.Module) -> None:
     gw = _all_gather_cpu(mine.view(torch.int32)).view(torch.float8_e4m3fn)
     gs = _all_gather_cpu(s[off : off + d].float())
     rank = get_tp_group().rank_in_group
-    w2, s2 = extend(w, s, gw, gs, rank, lanes, dcp, d)
-    from vllm.model_executor.utils import replace_parameter
-
-    replace_parameter(layer, "weight", nn.Parameter(w2, requires_grad=False))
-    replace_parameter(layer, "weight_scale", nn.Parameter(s2, requires_grad=False))
-    layer.__dict__[PREPARED_ATTR] = lanes - 1
+    ew, es = ext_columns(gw, gs, rank, lanes, dcp)
+    ext = ExtLinear(layer, ew.to(w.device), es.to(s.device, s.dtype))
+    layer.add_module(EXT, ext)
     logger.info_once(
-        "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q=1: qkv_proj %s -> %s (+%d index heads)",
+        "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q=1: qkv_proj %s + iq_ext %s "
+        "(%d index heads of the other lanes)",
         tuple(w.shape),
-        tuple(w2.shape),
+        tuple(ew.shape),
         lanes - 1,
     )
 
 
-def extra_heads(qkv_proj: nn.Module) -> int:
-    """Extra index heads qkv_proj's output carries (0 unless prepared)."""
-    return qkv_proj.__dict__.get(PREPARED_ATTR, 0)
+def ext_linear(qkv_proj: nn.Module) -> nn.Module | None:
+    """The companion linear once `prepare` ran, else None."""
+    return qkv_proj._modules.get(EXT)
 
 
 def lane_heads(
     index_q: torch.Tensor, extra: torch.Tensor, lane: torch.Tensor, lanes: int
 ) -> torch.Tensor:
-    """``[T, lanes, D]`` index queries in lane order from this rank's ``index_q [T, D]``
-    and the others'
-    ``extra [T, (lanes - 1) * D]`` (in `other_lanes` order). `lane` (int tensor, one
-    element) is this rank's
+    """``[T, lanes, D]`` index queries in lane order from this rank's
+    ``index_q [T, D]`` and the others' ``extra [T, (lanes - 1) * D]`` (in
+    `other_lanes` order). `lane` (int tensor, one element) is this rank's
     lane: lane j < lane sits at extra block j, lane j > lane at block j - 1."""
     t, d = index_q.shape
     ex = extra.view(t, lanes - 1, d)
-    # pad: [own, ex_0, ..., ex_{L-2}]; lane j reads index 1 + j - (j > lane), or 0 when
-    # j == lane.
+    # [own, ex_0, ..., ex_{L-2}]: lane j reads 0 when j == lane, else
+    # 1 + j - (j > lane).
     allh = torch.cat([index_q.unsqueeze(1), ex], dim=1)
     j = torch.arange(lanes, device=index_q.device, dtype=torch.int32)
     ln = lane.reshape(()).to(torch.int32)

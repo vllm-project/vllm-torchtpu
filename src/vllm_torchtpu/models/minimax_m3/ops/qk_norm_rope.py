@@ -39,11 +39,15 @@ def get_qk_norm_rope_op(
     """`qk_norm_rope.qk_norm_rope` as a torch op, built once per config from
     module ``__init__`` (as `ops.msa.get_msa_op`). `rotate_q`: q comes out
     rotated (`msa_fp4.rotate_queries`, TPU_MINIMAX_M3_QK_NORM_ROPE_ROTATE_Q).
-    `extra_index_heads`: a sixth output with the other lanes' index heads
+    `extra_index_heads`: the op takes a fourth input ``[T, E * D]``, the other
+    lanes' index heads, and returns them normed and rotated as a sixth output
     (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q, `qk_norm_rope.qk_norm_rope`)."""
 
-    def _norm_rope_jax(
-        qkv: jax.Array, cos_sin: jax.Array, weight: jax.Array
+    def _norm_rope_impl(
+        qkv: jax.Array,
+        cos_sin: jax.Array,
+        weight: jax.Array,
+        extra: jax.Array | None,
     ) -> tuple[jax.Array, ...]:
         from vllm_torchtpu import envs
 
@@ -70,9 +74,19 @@ def get_qk_norm_rope_op(
             eps=eps,
             q_head_major=q_head_major,
             rotate_q=rotate_q,
-            extra_index_heads=extra_index_heads,
+            extra=extra,
             **kw,
         )
+
+    def _norm_rope_jax(
+        qkv: jax.Array, cos_sin: jax.Array, weight: jax.Array
+    ) -> tuple[jax.Array, ...]:
+        return _norm_rope_impl(qkv, cos_sin, weight, None)
+
+    def _norm_rope_xq_jax(
+        qkv: jax.Array, cos_sin: jax.Array, weight: jax.Array, extra: jax.Array
+    ) -> tuple[jax.Array, ...]:
+        return _norm_rope_impl(qkv, cos_sin, weight, extra)
 
     op = pallas.jax_op(
         f"pallas::minimax_m3_qk_norm_rope_q{num_heads}_kv{num_kv_heads}_d{head_dim}"
@@ -80,10 +94,10 @@ def get_qk_norm_rope_op(
         f"{f'_xq{extra_index_heads}' if extra_index_heads else ''}".replace(
             ".", "p"
         ).replace("-", "m"),
-        _norm_rope_jax,
+        _norm_rope_xq_jax if extra_index_heads else _norm_rope_jax,
     )
 
-    def _fake(qkv, cos_sin, weight):
+    def _fake(qkv, cos_sin, weight, extra=None):
         num_tokens = qkv.shape[0]
         q_shape = (
             (num_heads, num_tokens, head_dim)
@@ -98,9 +112,12 @@ def get_qk_norm_rope_op(
             torch.empty_like(kv),
             qkv.new_empty((num_tokens, head_dim)),
         )
-        if extra_index_heads:
-            out += (qkv.new_empty((num_tokens, extra_index_heads * head_dim)),)
+        if extra is not None:
+            out += (torch.empty_like(extra),)
         return out
 
-    op.register_fake(_fake)
+    def _fake_xq(qkv, cos_sin, weight, extra):
+        return _fake(qkv, cos_sin, weight, extra)
+
+    op.register_fake(_fake_xq if extra_index_heads else _fake)
     return op

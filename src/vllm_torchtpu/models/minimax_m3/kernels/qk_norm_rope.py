@@ -80,6 +80,8 @@ def _kernel(
 ):
     if rotate_q:
         hadamard_ref, *refs = refs
+    if extra_index_heads:
+        xin_ref, *refs = refs
     q_ref, k_ref, v_ref, iq_ref, ik_ref, *xq_refs = refs
     dtype = qkv_ref.dtype
     dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
@@ -88,8 +90,8 @@ def _kernel(
     sin = dot(cos_sin, factors_ref[1])
     lane = jax.lax.broadcasted_iota(jnp.int32, cos.shape, 1)
 
-    def norm_rope(col, w_row):
-        x = qkv_ref[:, col * head_dim : (col + 1) * head_dim].astype(jnp.float32)
+    def norm_rope(col, w_row, src_ref=qkv_ref):
+        x = src_ref[:, col * head_dim : (col + 1) * head_dim].astype(jnp.float32)
         variance = jnp.mean(x * x, axis=1, keepdims=True)
         x = x * jax.lax.rsqrt(variance + eps) * weight_ref[pl.ds(w_row, 1), :]
         n = x.astype(dtype)
@@ -119,10 +121,10 @@ def _kernel(
         ]
         iq_ref[:, h * d : (h + 1) * d] = norm_rope(nq + 2 * nkv + h, nq + nkv + h)
     ik_ref[...] = norm_rope(nq + 3 * nkv, nq + 2 * nkv)
-    # The other lanes' index heads (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q),
-    # after index_k: the index_q norm row, the same per-head steps as iq_ref's.
+    # The other lanes' index heads (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q):
+    # the index_q norm row, the same per-head steps as iq_ref's.
     for e in range(extra_index_heads):
-        xq_refs[0][:, e * d : (e + 1) * d] = norm_rope(nq + 3 * nkv + 1 + e, nq + nkv)
+        xq_refs[0][:, e * d : (e + 1) * d] = norm_rope(e, nq + nkv, xin_ref)
 
 
 @functools.partial(
@@ -136,7 +138,6 @@ def _kernel(
         "rotate_q",
         "block_tokens",
         "interpret",
-        "extra_index_heads",
     ),
 )
 def qk_norm_rope(
@@ -152,7 +153,7 @@ def qk_norm_rope(
     rotate_q: bool = False,
     block_tokens: int = DEFAULT_BLOCK_TOKENS,
     interpret: bool = False,
-    extra_index_heads: int = 0,
+    extra: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
     """``(q, k, v, index_q, index_k)`` of ``qkv [T, (nq + 3 * nkv + 1) * D]``.
 
@@ -163,18 +164,19 @@ def qk_norm_rope(
     k, v and index_q ``[T, nkv * D]``, index_k ``[T, D]``. With `rotate_q`
     q holds `msa_fp4.rotate_queries` of those values (same layout).
 
-    `extra_index_heads` = E > 0: qkv carries E more index_q heads after
-    index_k (``[T, (nq + 3 * nkv + 1 + E) * D]``), normed with the index_q
-    row (one KV head) and rotated like index_q; a sixth output ``[T, E * D]``
-    holds them. The first five outputs are unchanged.
+    `extra` ``[T, E * D]``: E more index_q heads (the other lanes',
+    TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q), normed with the index_q row (one
+    KV head) and rotated like index_q; a sixth output ``[T, E * D]`` holds
+    them. The first five outputs are unchanged.
     """
     num_tokens = qkv.shape[0]
     nq, nkv, d = num_heads, num_kv_heads, head_dim
-    ne = extra_index_heads
-    if ne and nkv != 1:
-        raise NotImplementedError("extra index heads need one KV head per rank.")
-    width = (nq + 3 * nkv + 1 + ne) * d
-    if qkv.shape[1] != width or weight.shape != (nq + 2 * nkv + 1, d):
+    ne = 0 if extra is None else extra.shape[1] // d
+    if extra is not None and (
+        nkv != 1 or extra.shape != (num_tokens, ne * d) or extra.dtype != qkv.dtype
+    ):
+        raise ValueError(f"extra index heads {extra.shape} {extra.dtype}")
+    if qkv.shape[1] != (nq + 3 * nkv + 1) * d or weight.shape != (nq + 2 * nkv + 1, d):
         raise ValueError(
             f"qkv {qkv.shape} / weight {weight.shape} do not hold {nq} query and "
             f"{nkv} KV heads of {d}."
@@ -211,6 +213,9 @@ def qk_norm_rope(
     if rotate_q:
         in_specs.append(pl.BlockSpec((d, d), lambda i: (0, 0)))
         operands.append(jnp.asarray(msa_fp4.hadamard(d), jnp.bfloat16))
+    if ne:
+        in_specs.append(pl.BlockSpec((block_t, ne * d), rows))
+        operands.append(extra)
     return pl.pallas_call(
         functools.partial(
             _kernel,
