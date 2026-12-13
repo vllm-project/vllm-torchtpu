@@ -30,7 +30,11 @@ Optional stages, each the chain's result bit for bit on tpu7x:
   weight, as one dot: the same single-pass bf16 MXU product with f32
   accumulation as XLA's default-precision dot of the widened operands (a dot
   split along the hidden dim would add its partial sums in another order);
-- ``experts_start``: the fold plan of this rank's slots too.
+- ``experts_start``: the fold plan of this rank's slots instead of the
+  ``[T, K]`` weights and slots. A step that takes the folded MoE reads only
+  the plan, and the plan's outputs all stay in VMEM: an output XLA keeps in
+  HBM (the unread ``[T, K]`` arrays, a scalar valid count) is written back
+  by DMA at the end of the call, ~0.6 us on tpu7x whatever its size.
 
 The selection rule (ties to the lowest id), the move walk and the plan are
 the chain's; the renormalization adds the four picks in the order XLA's row
@@ -104,9 +108,10 @@ def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups):
     g_ref = next(it) if router else None
     b_ref, pad_ref, mv_ref = next(it), next(it), next(it)
     st_ref = next(it) if groups else None
-    w_ref, ids_ref = next(it), next(it)
-    # Fold plan outputs: group sizes, revert rows, weights, valid count.
+    # Outputs: the fold plan (group sizes, revert rows, weights, valid count)
+    # with ``groups``, else the [T, K] weights and slots.
     plan_refs = tuple(next(it) for _ in range(4)) if groups else ()
+    w_ref, ids_ref = (None, None) if groups else (next(it), next(it))
     ld_ref = next(it)
 
     t = a_ref.shape[0]
@@ -141,6 +146,7 @@ def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups):
     # of rows by 1 ulp.
     total = (ws[0] + ws[2]) + (ws[1] + ws[3])
     total = jnp.maximum(total, 1e-20)
+    wdt = (plan_refs[2] if groups else w_ref).dtype
     padded = _pad_lanes(pad_ref[...], tp, 1) != 0
     row8 = lax.broadcasted_iota(jnp.int32, (8, tp), 0)
     w8 = jnp.zeros((8, tp), f32)
@@ -148,7 +154,7 @@ def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups):
     touched = jnp.zeros((n, tp), jnp.bool_)
     for j in range(topk):
         w = (ws[j] / total) * scale
-        wq = jnp.where(padded, 0.0, w.astype(w_ref.dtype).astype(f32))
+        wq = jnp.where(padded, 0.0, w.astype(wdt).astype(f32))
         live = wq != 0  # padded tokens and zero weights route nowhere
         w8 = jnp.where(row8 == j, wq, w8)
         ids8 = jnp.where(row8 == j, jnp.where(live, idxs[j], -1), ids8)
@@ -180,12 +186,13 @@ def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups):
         ld_ref[r] = ld_ref[r] + d
         moved = jnp.where(mv, e, -1)
         phys = jnp.where(jnp.logical_and(ids8 == moved, ids8 >= 0), p, phys)
-    w_ref[...] = _to_rows(w8, t)[:, :topk].astype(w_ref.dtype)
-    ids_ref[...] = _to_rows(phys, t)[:, :topk]
     if st_ref is not None:
         _fold_plan(
             phys, w8, st_ref[0], *plan_refs, t=t, tp=tp, topk=topk, groups=groups
         )
+        return
+    w_ref[...] = _to_rows(w8, t)[:, :topk].astype(w_ref.dtype)
+    ids_ref[...] = _to_rows(phys, t)[:, :topk]
 
 
 def _fold_plan(
@@ -195,7 +202,8 @@ def _fold_plan(
     (route j in row j, tokens on lanes; padded routes -1 / 0): the stable
     sort of the routes by local slot, invalid routes in bucket ``groups``
     last. Every term is a count of 0/1 indicators (exact in f32); slots on
-    sublanes."""
+    sublanes. The valid count goes out in every lane of ``nv_ref`` [1, 128]
+    (VMEM)."""
     f32 = jnp.float32
     ns = pl.cdiv(groups + 1, 8) * 8  # slots + the invalid bucket, on sublanes
     lane_t = lax.broadcasted_iota(jnp.int32, (1, tp), 1)
@@ -242,7 +250,8 @@ def _fold_plan(
     )[:1]  # [1, ns]
     sz_ref[...] = counts[:, :groups].astype(jnp.int32)
     lane_s = lax.broadcasted_iota(jnp.int32, (1, ns), 1)
-    nv_ref[0] = jnp.sum(jnp.where(lane_s < groups, counts, 0.0)).astype(jnp.int32)
+    nv = jnp.sum(jnp.where(lane_s < groups, counts, 0.0), axis=1, keepdims=True)
+    nv_ref[...] = jnp.broadcast_to(nv, nv_ref.shape).astype(jnp.int32)
     rev_ref[...] = rev8[:topk]
     fw_ref[...] = _to_rows(fw8, t)[:, :topk].astype(fw_ref.dtype)
 
@@ -277,7 +286,8 @@ def route_select(
     groups: int = 0,
     interpret: bool = False,
 ) -> tuple[jax.Array, ...]:
-    """``(weights [T, K], physical slots [T, K])`` of a step's sigmoid router.
+    """``(weights [T, K], physical slots [T, K])`` of a step's sigmoid router,
+    or with ``groups`` their fold plan instead.
 
     ``logits`` ``[T, E]`` f32: the router's logits, scored as
     ``sigmoid(logits)``; with ``gate`` ``[E, H]`` bf16, ``logits`` is the
@@ -293,11 +303,11 @@ def route_select(
     expert to its copy.
 
     With ``groups`` and ``experts_start`` (this rank's slots are
-    ``experts_start + [0, groups)``), also ``moe_route_plan.fold_plan``'s
+    ``experts_start + [0, groups)``), ``moe_route_plan.fold_plan``'s
     ``(group_sizes [G], revert_t [K, Tp], weights [T, K], valid_count [1])``
-    of those routes, with ``skip_padded``: a zero or non-finite weight is no
-    route (the same plan without it for finite weights, as no zero-weight
-    route has a slot here).
+    of those routes instead, with ``skip_padded``: a zero or non-finite
+    weight is no route (the same plan without it for finite weights, as no
+    zero-weight route has a slot here).
     """
     t = logits.shape[0]
     n = bias.shape[0]
@@ -325,22 +335,22 @@ def route_select(
         moves.astype(jnp.int32),
     ]
     in_specs += [vmem, vmem, smem]
-    out_shape = [
-        jax.ShapeDtypeStruct((t, topk), weights_dtype),
-        jax.ShapeDtypeStruct((t, topk), jnp.int32),
-    ]
-    out_specs = [vmem, vmem]
     if fold:
         assert experts_start is not None
         args.append(jnp.reshape(experts_start, (1,)).astype(jnp.int32))
         in_specs.append(smem)
-        out_shape += [
+        out_shape = [
             jax.ShapeDtypeStruct((1, groups), jnp.int32),
             jax.ShapeDtypeStruct((topk, tp), jnp.int32),
             jax.ShapeDtypeStruct((t, topk), weights_dtype),
-            jax.ShapeDtypeStruct((1,), jnp.int32),
+            jax.ShapeDtypeStruct((1, _LANES), jnp.int32),
         ]
-        out_specs += [vmem, vmem, vmem, smem]
+    else:
+        out_shape = [
+            jax.ShapeDtypeStruct((t, topk), weights_dtype),
+            jax.ShapeDtypeStruct((t, topk), jnp.int32),
+        ]
+    out_specs = [vmem] * len(out_shape)
     scratch = [pltpu.SMEM((ep,), jnp.int32)]
     out = pl.pallas_call(
         functools.partial(
@@ -363,5 +373,5 @@ def route_select(
     )(*args)
     if not fold:
         return out
-    w, ids, sizes, revert_t, fold_w, valid = out
-    return w, ids, sizes.reshape(groups), revert_t, fold_w, valid
+    sizes, revert_t, fold_w, valid = out
+    return sizes.reshape(groups), revert_t, fold_w, valid[0, :1]

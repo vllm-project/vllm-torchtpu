@@ -114,6 +114,17 @@ def test_supported():
     assert not mrs.supported(192, 256, 4)
 
 
+def _assert_plan(want, got):
+    assert len(got) == 4
+    for name, a, b in zip(("sizes", "revert_t", "weights", "valid"), want, got):
+        assert a.shape == b.shape, name
+        np.testing.assert_array_equal(
+            np.asarray(a).view(np.uint16) if a.dtype == jnp.bfloat16 else np.asarray(a),
+            np.asarray(b).view(np.uint16) if b.dtype == jnp.bfloat16 else np.asarray(b),
+            err_msg=name,
+        )
+
+
 def _fold(w, phys, start):
     from vllm_torchtpu.kernels.megablox import moe_route_plan as mrp
 
@@ -132,14 +143,7 @@ def test_fold_plan_matches_chain(t, rank):
     got = mrs.route_select(
         *args, experts_start=start, groups=SLOTS, interpret=True, **KW
     )
-    _assert_same(w0, p0, got[0], got[1])
-    for name, a, b in zip(("sizes", "revert_t", "weights", "valid"), want, got[2:]):
-        assert a.shape == b.shape, name
-        np.testing.assert_array_equal(
-            np.asarray(a).view(np.uint16) if a.dtype == jnp.bfloat16 else np.asarray(a),
-            np.asarray(b).view(np.uint16) if b.dtype == jnp.bfloat16 else np.asarray(b),
-            err_msg=name,
-        )
+    _assert_plan(want, got)
 
 
 def test_fold_plan_with_replica_hits():
@@ -156,10 +160,7 @@ def test_fold_plan_with_replica_hits():
         *args, experts_start=start, groups=SLOTS, interpret=True, **KW
     )
     assert int(np.asarray(want[0])[LOCAL:].sum()) > 0
-    for a, b in zip(want, got[2:]):
-        np.testing.assert_array_equal(
-            np.asarray(a, np.float32), np.asarray(b, np.float32)
-        )
+    _assert_plan(want, got)
 
 
 def _router_inputs(t, seed, hidden=1024):
@@ -181,6 +182,10 @@ def test_router_in_kernel(t):
     start = jnp.int32(2 * SLOTS)
     w0, p0 = _chain(logits, bias, padding, moves)
     want = _fold(w0, p0, start)
+    w1, p1 = mrs.route_select(
+        rows, bias, padding, moves, gate=gate, interpret=True, **KW
+    )
+    _assert_same(w0, p0, w1, p1)
     got = mrs.route_select(
         rows,
         bias,
@@ -192,8 +197,4 @@ def test_router_in_kernel(t):
         interpret=True,
         **KW,
     )
-    _assert_same(w0, p0, got[0], got[1])
-    for a, b in zip(want, got[2:]):
-        np.testing.assert_array_equal(
-            np.asarray(a, np.float32), np.asarray(b, np.float32)
-        )
+    _assert_plan(want, got)

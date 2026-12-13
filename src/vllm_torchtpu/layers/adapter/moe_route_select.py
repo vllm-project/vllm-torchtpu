@@ -16,8 +16,8 @@
 
 Stands in for `moe_routing.route` + the padding mask + `moe_redundant.to_physical`
 on the steps where those reduce to one sigmoid router with a choice bias and
-the replica moves walk, with the same output. On steps that take the folded
-decode MoE it also makes that kernel's routing plan
+the replica moves walk, with the same output. On steps that may take the
+folded decode MoE a second variant makes that kernel's routing plan
 (TPU_MOE_ROUTE_SELECT_FOLD), and on steps of at most
 TPU_MOE_ROUTE_SELECT_ROUTER_MAX_TOKENS rows the router matmul, on the
 router's gate weight (`attach_gate`).
@@ -80,10 +80,11 @@ def _get_op(
     topk: int, scale: float, ep: int, local: int, slots: int, router: bool, groups: int
 ):
     """The kernel as a torch op, its statics bound (one op per layer shape and
-    stage set). Inputs: rows and gate (``router``) or logits, then bias,
-    padding, moves and experts_start. Every variant takes experts_start, also
-    without the fold plan (``groups`` 0) that reads it: each decode bucket's
-    trace then first reads the layer's buffers in the same order, which the
+    stage set): the [T, K] weights and slots, or with ``groups`` their fold
+    plan. Inputs: rows and gate (``router``) or logits, then bias, padding,
+    moves and experts_start. Every variant takes experts_start, also without
+    the fold plan (``groups`` 0) that reads it: each decode bucket's trace
+    then first reads the layer's buffers in the same order, which the
     warmup's hand-over between bucket traces needs (fused_moe_gmm_shared)."""
     key = (topk, scale, ep, local, slots, router, groups)
     op = _ops.get(key)
@@ -125,14 +126,13 @@ def _get_op(
 
     def fake(first, *args):
         t, dev = first.shape[0], first.device
-        out = (
-            torch.empty((t, topk), dtype=torch.bfloat16, device=dev),
-            torch.empty((t, topk), dtype=torch.int32, device=dev),
-        )
         if not groups:
-            return out
+            return (
+                torch.empty((t, topk), dtype=torch.bfloat16, device=dev),
+                torch.empty((t, topk), dtype=torch.int32, device=dev),
+            )
         tp = -(-t // 128) * 128
-        return out + (
+        return (
             torch.empty((groups,), dtype=torch.int32, device=dev),
             torch.empty((topk, tp), dtype=torch.int32, device=dev),
             torch.empty((t, topk), dtype=torch.bfloat16, device=dev),
@@ -293,13 +293,17 @@ def route(
     # Gate first, as the router matmul reads it before the routing reads the
     # bias and moves (graph input order, fused_moe_gmm_shared).
     head = (x, layer.__dict__["_route_gate"]) if router else (router_logits.float(),)
-    out = _ops[statics + (router, groups)](
+    args = (
         *head,
         layer.e_score_correction_bias.float(),
         padding.to(torch.int32),
         layer._rx_moves,
         layer._experts_start,
     )
-    if not groups:
-        return out[0], out[1], None
-    return out[0], out[1], tuple(out[2:])
+    plan = tuple(_ops[statics + (router, groups)](*args)) if groups else None
+    # A step that folds reads only the plan: its weights and slots are then
+    # dead and this call is dropped from the graph; one that takes another
+    # path drops the plan's call instead. A reader of the [T, K] arrays on a
+    # folding step (a route trace, load stats) keeps both calls.
+    weights, ids = _ops[statics + (router, 0)](*args)
+    return weights, ids, plan
