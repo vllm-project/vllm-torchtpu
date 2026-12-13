@@ -133,15 +133,19 @@ def _select_bias_t_kernel(s_ref, b_ref, w_ref, i_ref, *, topk: int, n: int):
 
     The block is transposed once in VMEM, so each pass's max, argmin and
     score pick reduce over sublanes (elementwise vreg ops plus one 8-way
-    step) instead of across lanes. Same comparisons on the same f32 values,
-    so the ids and weights are bit-identical. The ``[topk, block]`` results
-    are transposed back so the outputs keep the ``[rows, topk]`` layout.
+    step) instead of across lanes. The argmin runs on float ids (exact below
+    2^24): one f32 min per vreg where int32 takes a compare and a select.
+    Same comparisons on the same f32 values, so the ids and weights are
+    bit-identical. The bias arrives lane-dense ``[1, n]`` and is turned into
+    a column here, which costs less than an XLA relayout on every call. The
+    ``[topk, block]`` results are transposed back so the outputs keep the
+    ``[rows, topk]`` layout.
     """
     s = s_ref[...].T
-    x = s + b_ref[...]
+    x = s + jnp.broadcast_to(b_ref[...], (8, n)).T[:, :1]
     x = jnp.where(x > NEG, x, NEG)
     masked = jnp.finfo(x.dtype).min
-    iota = jax.lax.broadcasted_iota(jnp.int32, x.shape, 0)
+    iota = jax.lax.broadcasted_iota(jnp.int32, x.shape, 0).astype(jnp.float32)
     weights, ids = [], []
     for _ in range(topk):
         m = jnp.max(x, axis=0, keepdims=True)
@@ -155,16 +159,24 @@ def _select_bias_t_kernel(s_ref, b_ref, w_ref, i_ref, *, topk: int, n: int):
     weights += [jnp.zeros_like(weights[0])] * pad
     ids += [jnp.zeros_like(ids[0])] * pad
     w_ref[...] = jnp.concatenate(weights, 0).T[:, :topk]
-    i_ref[...] = jnp.concatenate(ids, 0).T[:, :topk]
+    i_ref[...] = jnp.concatenate(ids, 0).astype(jnp.int32).T[:, :topk]
 
 
-# Scores per grid step of the transposed kernel: 2048 rows at 256 experts,
-# measured fastest on v7x (4096 rows: 512-row blocks 46.0 us, 1024 44.8, 2048
-# 43.1 for the router incl. its gate matmul); wider routers take fewer rows.
-# It takes blocks whose rows and experts are both multiples of T_ALIGN (whole
+# Rows per grid step of the transposed kernel: the largest multiple of T_ALIGN
+# that divides the rows, up to T_BLOCK_SCORES scores (2048 rows at 256
+# experts, measured fastest on v7x), so no step computes a partial block. It
+# takes blocks whose rows and experts are both multiples of T_ALIGN (whole
 # tiles either way round); others keep the row kernel.
 T_BLOCK_SCORES = 2048 * 256
 T_ALIGN = 128
+
+
+def _t_block(rows: int, n: int) -> int | None:
+    if rows % T_ALIGN or n % T_ALIGN:
+        return None
+    tiles = rows // T_ALIGN
+    cap = max(1, T_BLOCK_SCORES // n // T_ALIGN)
+    return T_ALIGN * max(d for d in range(1, min(tiles, cap) + 1) if tiles % d == 0)
 
 
 def select_bias(
@@ -177,20 +189,18 @@ def select_bias(
     int32)`` of shape ``[rows, topk]``, ordered by descending biased score.
     """
     rows, n = scores.shape
-    if rows % T_ALIGN == 0 and n % T_ALIGN == 0:
-        block = min(max(T_ALIGN, T_BLOCK_SCORES // n // T_ALIGN * T_ALIGN), rows)
-        kernel = _select_bias_t_kernel
-        bias_spec = pl.BlockSpec((n, 1), lambda i: (0, 0))
-        bias = bias.reshape(n, 1)
-    else:
+    block = _t_block(rows, n)
+    kernel = _select_bias_t_kernel
+    if block is None:
         block = min(MAX_BLOCK_ROWS, rows)
         kernel = _select_bias_kernel
-        bias_spec = pl.BlockSpec((1, n), lambda i: (0, 0))
-        bias = bias.reshape(1, n)
     return pl.pallas_call(
         functools.partial(kernel, topk=topk, n=n),
         grid=(pl.cdiv(rows, block),),
-        in_specs=[pl.BlockSpec((block, n), lambda i: (i, 0)), bias_spec],
+        in_specs=[
+            pl.BlockSpec((block, n), lambda i: (i, 0)),
+            pl.BlockSpec((1, n), lambda i: (0, 0)),
+        ],
         out_specs=[
             pl.BlockSpec((block, topk), lambda i: (i, 0)),
             pl.BlockSpec((block, topk), lambda i: (i, 0)),
@@ -200,7 +210,7 @@ def select_bias(
             jax.ShapeDtypeStruct((rows, topk), jnp.int32),
         ],
         interpret=interpret,
-    )(scores, bias)
+    )(scores, bias.reshape(1, n))
 
 
 def router_topk_bias(

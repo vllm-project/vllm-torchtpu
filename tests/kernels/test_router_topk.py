@@ -24,7 +24,12 @@ import pytest
 import torch
 from jax import lax
 
-from vllm_torchtpu.kernels.router_topk import MAX_BLOCK_ROWS, select, select_bias
+from vllm_torchtpu.kernels.router_topk import (
+    MAX_BLOCK_ROWS,
+    _t_block,
+    select,
+    select_bias,
+)
 from vllm_torchtpu.layers.core.rowmax_topk import rowmax_topk
 
 EXPERTS = 512
@@ -193,7 +198,8 @@ def _bias_case(rows, n, seed):
         (16, GLM_EXPERTS, GLM_TOPK),
         (17, GLM_EXPERTS, GLM_TOPK),
         (4096, GLM_EXPERTS, GLM_TOPK),
-        (2560, GLM_EXPERTS, GLM_TOPK),  # transposed kernel, partial last block
+        (2560, GLM_EXPERTS, GLM_TOPK),  # transposed kernel, 1280-row blocks
+        (384, GLM_EXPERTS, GLM_TOPK),  # transposed kernel, one 384-row block
         (1040, EXPERTS, TOPK),
         (1024, EXPERTS, TOPK),  # transposed kernel, top-k not a sublane multiple
     ],
@@ -224,3 +230,23 @@ def test_select_bias_ties_match_gather_path(rows):
     rw, ri = _gather_reference(scores, bias, k)
     np.testing.assert_array_equal(np.asarray(ki), ri)
     np.testing.assert_array_equal(np.asarray(kw), rw)  # NaN == NaN here
+
+
+@pytest.mark.parametrize(
+    "rows,block",
+    [
+        (512, 512),
+        (1024, 1024),
+        (2048, 2048),
+        (2560, 1280),
+        (3072, 1536),
+        (3584, 1792),
+        (4096, 2048),
+        (8192, 2048),
+        (384, 384),
+        (100, None),
+    ],
+)
+def test_transposed_block_divides_the_rows(rows, block):
+    """The transposed kernel's grid has no partial step at prefill buckets."""
+    assert _t_block(rows, GLM_EXPERTS) == block
