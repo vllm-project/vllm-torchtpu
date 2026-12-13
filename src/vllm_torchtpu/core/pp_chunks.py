@@ -58,15 +58,22 @@ logger = init_logger(__name__)
 _PREFIX_PROFILE_MIN_DIVISOR = 4
 
 
-def chunk_granularity(block_size: int, max_tokens: int, block_aligned: bool) -> int:
+def chunk_granularity(
+    block_size: int, max_tokens: int, block_aligned: bool, multiple: int = 1
+) -> int:
     """Token multiple that prefill chunks are cut at: an eighth of a step,
-    rounded up to whole KV blocks when chunk ends must stay block aligned and
-    a step spans at least one block. A block larger than a step leaves the
-    scheduler's own split to stop a chunk at the block boundary."""
+    rounded up to whole ``multiple``s, and to whole KV blocks as well when
+    chunk ends must stay block aligned and a step spans at least one block.
+    A block larger than a step leaves the scheduler's own split to stop a
+    chunk at the block boundary.
+
+    Under both constraints the granule is a multiple of their least common
+    multiple. A granule larger than a step cuts no chunk inside a step: the
+    first chunk of each step advances whole, which keeps it block aligned."""
     granule = max(max_tokens // 8, 1)
     if block_aligned and block_size <= max_tokens:
-        granule = -(-granule // block_size) * block_size
-    return granule
+        multiple = math.lcm(multiple, block_size)
+    return -(-granule // multiple) * multiple
 
 
 def chunk_buckets(max_tokens: int, granularity: int) -> list[int]:

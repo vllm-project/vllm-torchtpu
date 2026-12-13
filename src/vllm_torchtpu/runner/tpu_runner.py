@@ -6612,17 +6612,20 @@ class TPUModelRunner(GPUModelRunner):
             and self.kv_cache_config.has_mamba_layers
             and self.cache_config.mamba_cache_mode == "align"
         )
-        granularity = chunk_granularity(
-            self.cache_config.block_size, self.max_num_tokens, block_aligned
-        )
+        # A context-parallel step holds whole query blocks on every rank.
+        query_block = 1
         if self._pcp_enabled:
-            # A context-parallel step holds whole query blocks on every rank.
             from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa import (
                 PCP_STREAMING_RPA_LOCAL_COMPILE_TOKEN_MULTIPLE,
             )
 
             query_block = PCP_STREAMING_RPA_LOCAL_COMPILE_TOKEN_MULTIPLE
-            granularity = -(-granularity // query_block) * query_block
+        granularity = chunk_granularity(
+            self.cache_config.block_size,
+            self.max_num_tokens,
+            block_aligned,
+            query_block,
+        )
         self._pp_chunk_granularity = granularity
         extra = sorted(
             set(chunk_buckets(self.max_num_tokens, granularity))

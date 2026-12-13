@@ -58,6 +58,18 @@ def test_granularity_is_an_eighth_step_in_whole_blocks_when_aligned():
     assert chunk_granularity(4096, 8192, True) == 4096
 
 
+def test_granularity_keeps_block_alignment_under_a_query_block_multiple():
+    # PCP's 512-token query block on a 384-token KV block: rounding the
+    # aligned 16384-token step granule (2304) up to 512 alone gives 2560,
+    # which cuts chunks mid-block.
+    assert chunk_granularity(384, 16384, True, 512) == 3072
+    assert chunk_granularity(768, 16384, True, 512) == 3072
+    assert chunk_granularity(1280, 4096, True, 512) == 2560
+    assert chunk_granularity(1024, 4096, True, 512) == 1024
+    assert chunk_granularity(1152, 4096, True, 512) == 4608
+    assert chunk_granularity(1280, 4096, False, 512) == 512
+
+
 def test_granularity_ignores_the_block_without_alignment_or_above_a_step():
     assert chunk_granularity(4352, 16384, False) == 2048
     assert chunk_granularity(1114112, 16384, True) == 2048
