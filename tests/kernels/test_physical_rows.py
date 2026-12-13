@@ -108,6 +108,9 @@ CASES = {
     "ragged": (37, 384, 5, 300, [300, 2, 64, 129, 200], 1536, 64, 30, 0.1, 24),
     # Every slot of some tokens is -1 (empty rows).
     "empty_rows": (64, 128, 2, 64, [1, 64], 512, 16, 64, 0.6, 64),
+    # One 32-token block: sequence 0, then sequence 1 (cut at 26), then the
+    # alignment pad tokens, which take sequence 0 again.
+    "pad_after_boundary": (28, 256, 2, 64, [10, 20], 512, 16, 28, 0.0, 64),
 }
 
 

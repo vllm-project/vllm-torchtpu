@@ -15,10 +15,11 @@ The whole gate/up weight stays in VMEM while the row blocks stream past it.
 Bit for bit the XLA chain it replaces (``xla_prequantized_matmul``, the
 runner's ``SiluAndMul``, ``quantize_tensor``) as the served program computes
 it: each chunk is one whole-K fp8 dot to f32, scaled by the row and then the
-column scale and rounded to bf16; SiLU in f32 as ``x / (1 + exp(-x))`` times
-up, rounded to bf16 once (XLA keeps the f32 SiLU through the bf16 convert and
-multiply the graph writes: excess precision); the row max of the bf16
-magnitudes, ``scale = f32(amax) * f32(1 / 448)`` (0 -> 1), and
+column scale and rounded to bf16; SiLU in f32 as ``x / (1 + exp(-x))``,
+rounded to bf16, times up, rounded to bf16 again (torch_tpu compiles the served
+graph without XLA's excess precision, so both roundings the graph writes
+happen); the row max of the bf16 magnitudes,
+``scale = f32(amax) * f32(1 / 448)`` (0 -> 1), and
 ``clip(f32(mid) / scale)`` to fp8 (tests/kernels/test_moe_shared_gate_up.py
 checks it on a v7x).
 """
@@ -38,16 +39,20 @@ CHUNK = 512
 
 
 def silu_and_mul(gate: jax.Array, up: jax.Array) -> jax.Array:
-    """The runner's ``SiluAndMul`` on bf16 halves, as its graph writes it (XLA
-    computes it as ``_silu_and_mul_f32``)."""
+    """The runner's ``SiluAndMul`` on bf16 halves, as its graph writes it. A
+    jit with excess precision allowed (JAX's default on TPU) drops the inner
+    rounding; the served program keeps it (``_silu_and_mul_rounded``)."""
     g = gate.astype(jnp.float32)
     return (g / (1.0 + jnp.exp(-g))).astype(jnp.bfloat16) * up
 
 
-def _silu_and_mul_f32(gate: jax.Array, up: jax.Array) -> jax.Array:
-    """``silu_and_mul`` with one rounding, as XLA's fusion of it computes."""
+def _silu_and_mul_rounded(gate: jax.Array, up: jax.Array) -> jax.Array:
+    """``silu_and_mul`` with both of its bf16 roundings: the SiLU, then the
+    product (exact in f32 for two bf16 factors, so rounding it once is the
+    bf16 multiply)."""
     g = gate.astype(jnp.float32)
-    return (g / (1.0 + jnp.exp(-g)) * up.astype(jnp.float32)).astype(jnp.bfloat16)
+    silu = (g / (1.0 + jnp.exp(-g))).astype(jnp.bfloat16)
+    return (silu.astype(jnp.float32) * up.astype(jnp.float32)).astype(jnp.bfloat16)
 
 
 def _vmem_bytes(tile_rows: int, hidden: int, inter: int) -> int:
@@ -95,7 +100,7 @@ def _kernel(x_ref, w_ref, xs_ref, ws_ref, q_ref, s_ref, mid_ref, *, q_max: float
         for cols in (gate_cols, up_cols):
             acc = jnp.dot(x, w_ref[:, cols], preferred_element_type=jnp.float32)
             halves.append((acc * xs * ws_ref[:, cols]).astype(jnp.bfloat16))
-        mid = _silu_and_mul_f32(*halves)
+        mid = _silu_and_mul_rounded(*halves)
         mid_ref[:, gate_cols] = mid
         mag = jnp.abs(mid).astype(jnp.float32)
         peak = mag if peak is None else jnp.maximum(peak, mag)
