@@ -149,15 +149,17 @@ def test_rounded_form_is_the_runners_silu_and_mul():
     )
 
 
-def test_interpret_tiles_and_chunks():
-    """Two row tiles and two column chunks, zero rows included, bit for bit the
-    kernel's arithmetic written over the whole array."""
+@pytest.mark.parametrize("tokens", [512, 1024, 1536])
+def test_interpret_tiles_and_chunks(tokens):
+    """One to three row tiles (both intermediate slots reused) and two column
+    chunks, zero rows included, bit for bit the kernel's arithmetic written
+    over the whole array."""
     if _on_tpu():
         # interpret mode on a TPU host runs the body through XLA, which drops
         # the SiLU's bf16 rounding (excess precision); the compiled kernel is
         # checked by the TPU cases above.
         pytest.skip("interpret mode is a host-only check")
-    x_q, x_scale, w, w_scale = _operands(1024, 256, 1024)
+    x_q, x_scale, w, w_scale = _operands(tokens, 256, 1024)
     got = sgu.shared_gate_up_quant(x_q, x_scale, w, w_scale, interpret=True)
     acc = jnp.dot(x_q, w, preferred_element_type=jnp.float32)
     gate_up = (acc * x_scale * w_scale[None, :]).astype(jnp.bfloat16)
