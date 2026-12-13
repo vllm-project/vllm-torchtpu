@@ -1582,9 +1582,19 @@ def pairs_or_tiles(
         f"tiles hold more than {threshold}x the pages their tokens select",
     )
 
+    # The plan runs ahead of the branch, so that only the kernel waits for
+    # the branch's program; a step that keeps the tiles discards it.
+    plan = msa_prefill_pairs.plan_pairs(
+        q, keys, local, limit, page_table, interpret=interpret
+    )
+
     def pairs(ops):
         return msa_prefill_pairs.msa_sparse_attention_lse_pairs(
-            *ops, sm_scale=sm_scale, scale_cache=scale_cache, interpret=interpret
+            *ops[:-1],
+            sm_scale=sm_scale,
+            scale_cache=scale_cache,
+            interpret=interpret,
+            plan=ops[-1],
         )
 
     return jax.lax.cond(
@@ -1592,8 +1602,8 @@ def pairs_or_tiles(
             keys[:, None], msa_prefill_pairs.PAIR_BLOCK, threshold, interpret=interpret
         ),
         pairs,
-        lambda ops: attend(*ops),
-        (q, kv, keys, local, limit, page_table),
+        lambda ops: attend(*ops[:-1]),
+        (q, kv, keys, local, limit, page_table, plan),
     )
 
 

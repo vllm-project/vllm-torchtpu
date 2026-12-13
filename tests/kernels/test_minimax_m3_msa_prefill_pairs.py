@@ -418,3 +418,29 @@ def test_union_inflation_kernel(tokens, heads):
         )
         want = distinct * np.float32(block_q) > np.float32(threshold) * entries
         assert bool(got) == bool(want), threshold
+
+
+@pytest.mark.parametrize("heads", [12, 16])
+def test_pairs_planned_ahead(prefill_config, heads):
+    """A plan made ahead (`plan_pairs`, as `pairs_or_tiles` makes it before its
+    branch) gives the same outputs bit for bit, padded head counts included."""
+    x = _inputs(1, 200, seed=7)
+    pos = x["pos"]
+    q = x["q"][:, :heads]
+    args = (
+        x["sel"][:, 0],
+        jnp.asarray(pos // S, jnp.int32),
+        jnp.asarray(pos % S + 1, jnp.int32),
+        x["block_tables"][0],
+    )
+    attend = functools.partial(
+        msa_prefill_pairs.msa_sparse_attention_lse_pairs,
+        sm_scale=D**-0.5,
+        scale_cache=x["sc"],
+        interpret=True,
+    )
+    out, lse = attend(q, x["kv"], *args)
+    plan = msa_prefill_pairs.plan_pairs(q, *args, interpret=True)
+    planned_out, planned_lse = attend(q, x["kv"], *args, plan=plan)
+    np.testing.assert_array_equal(np.asarray(planned_out), np.asarray(out))
+    np.testing.assert_array_equal(np.asarray(planned_lse), np.asarray(lse))

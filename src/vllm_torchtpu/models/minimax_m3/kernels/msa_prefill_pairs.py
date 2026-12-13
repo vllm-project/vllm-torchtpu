@@ -1229,6 +1229,62 @@ def _kernel(
         pl.when(chunk_id == pl.num_programs(0) - 1)(wait_outputs)
 
 
+def _layout(q_shape, topk: int, num_keys: int, q_head_major: bool):
+    """``(num_heads, num_tokens, direct, word_heads, num_chunks, chunk)`` of
+    queries ``q_shape``, their heads padded to _HEAD_ALIGN (`_kernel`)."""
+    num_heads, num_tokens = q_shape[:2] if q_head_major else q_shape[1::-1]
+    num_heads += -num_heads % _HEAD_ALIGN
+    # A token's rows (t * H + h) of bf16 queries fill whole sublane tiles.
+    direct = not q_head_major and num_heads % 16 == 0
+    # A pair's word is its token times this (`_kernel`).
+    word_heads = num_heads // 2 if direct else num_heads
+    # CHUNK_TOKENS at 16 query heads; fewer tokens per step with more heads,
+    # more pairs a token (the block word) or more page keys (the plan's pair
+    # word, `_plan`).
+    most = CHUNK_TOKENS * 16 // num_heads // (1 if direct else 2)
+    key_bits = max(1, (num_keys - 1).bit_length())
+    most = min(most, (1 << (_PAIR_BITS - 1)) // topk, 1 << (30 - key_bits))
+    # Chunks of a multiple of 128 tokens and of whole pair-list copies.
+    step = 128 * _COPY_WORDS // math.gcd(128 * topk, _COPY_WORDS)
+    num_chunks = pl.cdiv(num_tokens, max(step, most // step * step))
+    chunk = pl.cdiv(pl.cdiv(num_tokens, num_chunks), step) * step
+    return num_heads, num_tokens, direct, word_heads, num_chunks, chunk
+
+
+@functools.partial(jax.jit, static_argnames=("q_head_major", "interpret"))
+def plan_pairs(
+    q: jax.Array,
+    selected: jax.Array,
+    local_page: jax.Array,
+    local_limit: jax.Array,
+    page_table: jax.Array,
+    *,
+    q_head_major: bool = False,
+    interpret: bool = False,
+) -> tuple[jax.Array, ...]:
+    """The plan `msa_sparse_attention_lse_pairs` of these arguments runs
+    (`_plan` and `_limit_rows`), for its ``plan``: a caller that picks the
+    kernel in a conditional plans before it, so only the kernel waits for
+    the branch."""
+    topk = selected.shape[1]
+    _, num_tokens, _, word_heads, num_chunks, chunk = _layout(
+        q.shape, topk, page_table_lib.num_keys(page_table), q_head_major
+    )
+    pad = num_chunks * chunk - num_tokens
+    selected = jnp.pad(selected, ((0, pad), (0, 0)), constant_values=-1)
+    local_page = jnp.pad(local_page, (0, pad), constant_values=-1)
+    local_limit = jnp.pad(local_limit, (0, pad))
+    info, page_keys, blocks, meta = _plan(
+        selected.reshape(num_chunks, chunk, topk),
+        local_page.reshape(num_chunks, chunk),
+        page_table_lib.num_keys(page_table),
+        word_heads,
+        interpret=interpret,
+    )
+    limits = _limit_rows(local_limit.astype(jnp.int32), word_heads)
+    return info, page_keys, blocks, meta, limits
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -1255,12 +1311,14 @@ def msa_sparse_attention_lse_pairs(
     v_scale_row: int = 1,
     q_head_major: bool = False,
     interpret: bool = False,
+    plan: tuple[jax.Array, ...] | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """`msa_attention_lse.msa_sparse_attention_lse` of a 4-bit cache with
     head-major results, page-major: ``q [T, H, D]`` (``[H, T, D]`` with
     `q_head_major`) attending cache-row KV head `head`, ``selected [T, K]``
     page keys (``-1`` padded), ``local_page`` / ``local_limit [T]`` ->
-    ``(out [H, T, D], lse [H, T] f32)``. Needs the max-free softmax
+    ``(out [H, T, D], lse [H, T] f32)``. ``plan``: `plan_pairs` of the same
+    arguments (default: planned here). Needs the max-free softmax
     (`msa_attention_lse.MAX_FREE_BF16_QUERIES`)."""
     if not msa_attention_lse.MAX_FREE_BF16_QUERIES:
         raise ValueError(
@@ -1297,37 +1355,35 @@ def msa_sparse_attention_lse_pairs(
             v_scale_row=v_scale_row,
             q_head_major=q_head_major,
             interpret=interpret,
+            plan=plan,
         )
         return out[:num_heads], lse[:num_heads]
     topk = selected.shape[1]
-    # A token's rows (t * H + h) of q dtype fill whole sublane tiles.
     tile_rows = 32 // q.dtype.itemsize
-    direct = not q_head_major and num_heads % tile_rows == 0
-    # A pair's word is its token times this (`_kernel`).
-    word_heads = num_heads // 2 if direct else num_heads
-    # CHUNK_TOKENS at 16 query heads; fewer tokens per step with more heads,
-    # more pairs a token (the block word) or more page keys (the plan's pair
-    # word, `_plan`).
-    most = CHUNK_TOKENS * 16 // num_heads // (1 if direct else 2)
-    key_bits = max(1, (page_table_lib.num_keys(page_table) - 1).bit_length())
-    most = min(most, (1 << (_PAIR_BITS - 1)) // topk, 1 << (30 - key_bits))
-    # Chunks of a multiple of 128 tokens and of whole pair-list copies.
-    step = 128 * _COPY_WORDS // math.gcd(128 * topk, _COPY_WORDS)
-    num_chunks = pl.cdiv(num_tokens, max(step, most // step * step))
-    chunk = pl.cdiv(pl.cdiv(num_tokens, num_chunks), step) * step
+    _, _, direct, word_heads, num_chunks, chunk = _layout(
+        q.shape, topk, page_table_lib.num_keys(page_table), q_head_major
+    )
+    if plan is None:
+        plan = plan_pairs(
+            q,
+            selected,
+            local_page,
+            local_limit,
+            page_table,
+            q_head_major=q_head_major,
+            interpret=interpret,
+        )
+    info, page_keys, blocks, meta, limits = plan
+    if info.shape != (num_chunks * (chunk * topk + _COPY_WORDS),) or meta.shape != (
+        num_chunks * _META,
+    ):
+        raise ValueError(
+            f"a plan of {info.shape} words, {meta.shape} meta: not {num_chunks} "
+            f"chunks of {chunk} tokens x top-{topk}"
+        )
     pad = num_chunks * chunk - num_tokens
     q = jnp.pad(
         q, ((0, 0), (0, pad), (0, 0)) if q_head_major else ((0, pad), (0, 0), (0, 0))
-    )
-    selected = jnp.pad(selected, ((0, pad), (0, 0)), constant_values=-1)
-    local_page = jnp.pad(local_page, (0, pad), constant_values=-1)
-    local_limit = jnp.pad(local_limit, (0, pad))
-    info, page_keys, blocks, meta = _plan(
-        selected.reshape(num_chunks, chunk, topk),
-        local_page.reshape(num_chunks, chunk),
-        page_table_lib.num_keys(page_table),
-        word_heads,
-        interpret=interpret,
     )
     _, rows_per_page, packing, _ = kv_cache.shape
     row_width = 2 * head_dim
@@ -1422,7 +1478,7 @@ def msa_sparse_attention_lse_pairs(
         info,
         page_keys,
         blocks,
-        _limit_rows(local_limit.astype(jnp.int32), word_heads),
+        limits,
         kv_cache,
         scale_cache,
     )
