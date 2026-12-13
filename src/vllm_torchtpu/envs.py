@@ -475,6 +475,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX: int = 0
     TPU_SPEC_FULL_VERIFY_KERNEL: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q: bool = False
+    TPU_MINIMAX_M3_MK_MOE_AR: str = ""
     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG: str = ""
     TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR: int = 1
     TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT: bool = False
@@ -3765,6 +3766,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q": env_bool(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q", default=False
     ),
+    # MK backbone Kernel A / EP layers: the in-kernel all-reduce protocol per padded step size, "T:mode,..." with mode
+    # full | ag (two-level, the served hier kernel's bits), rh (recursive halving bf16 in 2 parts, the served RH
+    # kernel's bits) or rh_<bf16|i8|i8rs>[@parts] (the served RH kernel's other modes); unlisted T keep the flat
+    # protocol (served Kernel A). The qkvn epilogue consumes the all-gather chunks in the protocol's landing order
+    # (qkv f32 accumulation order differs from flat: GSM-gated). c16: "16:full,24:full,32:full" (T8 stays flat: hier
+    # loses there). Needs the served hier / RH all-reduce armed (their layout tables).
+    "TPU_MINIMAX_M3_MK_MOE_AR": lambda: os.getenv("TPU_MINIMAX_M3_MK_MOE_AR", ""),
 }
 
 

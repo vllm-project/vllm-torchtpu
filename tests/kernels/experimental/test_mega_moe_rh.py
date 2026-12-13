@@ -205,11 +205,13 @@ def test_rh_layout_mismatch_is_caught():
     assert not np.array_equal(_bits(outs[1][0]), _bits(_bf16(_host_tree(xa, other, "bf16") + res)))
 
 
-def test_rh_refuses_qkvn_and_bad_forms():
-    with pytest.raises(ValueError, match="qkvn"):
-        mk._build(N, 64, 1024, E, 4, 2 * IS, 1024 + FS, 8, 2 * FS, 3, 1e-6, 2.0, True, "bf16", False, False, None,
+def test_rh_builds_with_qkvn_and_refuses_bad_forms():
+    """qkvn composes with rh (the epilogue runs per RH landing chunk; numerics in test_mega_moe_qkvn)."""
+    for form in ("rh_bf16@2", "rh_i8@4"):
+        mk._build(N, 64, 1024, E, 4, 2 * IS, 1024 + 2 * FS, 8, 2 * FS, 3, 1e-6, 2.0, True, "bf16", False, False, None,
                   "swigluoai", jnp.dtype(F32), jnp.dtype(jnp.float4_e2m1fn), jnp.dtype(jnp.float8_e4m3fn), True,
-                  None, "rh_bf16@2", 1, False, 0, False, None, 1, None, frozenset(), False, "entry", 1024)
+                  None, form, 1, False, 0, False, None, 1, None, frozenset(), False, "entry", 1024)
+    assert mk.rh_form("rh") == ("bf16", mk.RH_DEFAULT_PARTS)
     with pytest.raises(ValueError):
         mk.rh_form("rh_f16")
     with pytest.raises(ValueError):

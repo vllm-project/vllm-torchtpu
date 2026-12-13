@@ -191,7 +191,59 @@ def test_ep_moe_rh_bitwise(monkeypatch, t, mode):
         assert np.array_equal(resout[r].view(np.uint16), ka_res[r].view(np.uint16)), r
 
 
-def test_ep_moe_rh_refuses_qkvn():
-    with pytest.raises(ValueError, match="qkvn"):
-        epl.ep_stage(n=N, t=16, h=H, f=F, e=E, is2=2 * IS, num_experts=E, local=LOCAL, groups=G, num_moves=N * RED,
-                     rank_axis="x", chunk=256, nq=H, hier="rh_bf16", interpret=True)
+def _hier_tab():
+    import dataclasses
+
+    from vllm_torchtpu.kernels.collectives import tp_all_reduce_hier as hier
+
+    @dataclasses.dataclass(frozen=True)
+    class _Dev:
+        id: int
+        coords: tuple
+        core_on_chip: int
+
+    return hier.layout_table([_Dev(i, ((i // 2) % 2, (i // 2) // 2, 0), i % 2) for i in range(N)])
+
+
+@pytest.mark.parametrize("t,ar", [(16, "flat"), (16, "hier_full"), (32, "rh_bf16@4"), (64, "rh_i8@4")])
+def test_ep_moe_qkvn_ar_forms(t, ar):
+    """qkv_next (Kernel A's qkvn epilogue) with every AR form: the next residual is bf16(out + residual) of the same
+    call without qkvn, bitwise, and qkv is the served chain (bf16 add, f32 Gemma RMSNorm, split-e4m3 qkv) on it."""
+    from vllm_torchtpu.models.minimax_m3.fp8_split import split_e4m3_matmul
+
+    nq, eps2 = 384, 1e-6
+    tab = None if ar == "flat" else (_hier_tab() if ar.startswith("hier_") else _rh_tab())
+    ar_kw = dict(ar=ar, ar_tab=tab)
+    rng = np.random.default_rng(t)
+    common, ep, _, _ = _weights(rng)
+    nw2 = jnp.asarray(1 + 0.1 * rng.standard_normal(H), F32)
+    wq = jnp.asarray(rng.standard_normal((N, H, nq)) * 64).astype(jnp.float8_e4m3fn)
+    sq = jnp.asarray(2.0 ** rng.integers(-12, -9, (N, nq)), BF16)
+    moves = _moves()
+    xa = jnp.asarray(rng.standard_normal((N, t, H)) * 0.3, BF16)
+    res = jnp.broadcast_to(jnp.asarray(rng.standard_normal((1, t, H)), BF16), (N, t, H))
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    REP = ("norm_w", "gate_w", "bias")
+    cn = list(common)
+
+    def body(xa, res, w13, s13, w2, s2, wq, sq, nw2, *cw):
+        c = {k: (v if k in REP else v[0]) for k, v in zip(cn, cw)}
+        args = (xa[0], res[0], c["norm_w"], c["gate_w"], c["bias"], c["sh_w1"], c["sh_s1"], c["sh_w2"], c["sh_s2"],
+                w13[0], s13[0], w2[0], s2[0], moves, jnp.int32(1))
+        kw = dict(n=N, rank_axis="x", num_experts=E, local=LOCAL, groups=G, chunk=256, interpret=True, **ar_kw)
+        o, r = epl.ep_moe(*args, **kw)
+        q, rn = epl.ep_moe(*args, qkv_next=(nw2, wq[0], sq[0]), **kw)
+        return o[None], r[None], q[None], rn[None]
+
+    cspecs = [P() if k in REP else P("x") for k in cn]
+    o, r, q, rn = [np.asarray(a.astype(F32)) for a in jax.jit(jax.shard_map(
+        body, mesh=mesh, in_specs=(P("x"),) * 8 + (P(),) + tuple(cspecs), out_specs=(P("x"),) * 4,
+        check_vma=False))(xa, res, ep["w13"], ep["s13"], ep["w2"], ep["s2"], wq, sq, nw2, *common.values())]
+    for k in range(N):
+        x = jnp.asarray(o[k], BF16) + jnp.asarray(r[k], BF16)
+        assert np.array_equal(rn[k], np.asarray(x.astype(F32))), k
+        xf = x.astype(F32)
+        xn = (xf * jax.lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + eps2) * nw2).astype(BF16)
+        want = np.asarray(split_e4m3_matmul(xn, wq[k], sq[k]).astype(F32))
+        rel = float(np.linalg.norm(q[k] - want) / np.linalg.norm(want))
+        assert rel < 1e-2, (k, rel)
