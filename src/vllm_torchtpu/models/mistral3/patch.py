@@ -879,6 +879,13 @@ def _sequence_parallel_forward(
             assert rows_prev is not None
             partial = ordered_after(partial, rows_prev)
         h = tensor_model_parallel_reduce_scatter(partial, 0)
+        if rope_rows and i < num_chunks - 2:
+            # Its rows are used after the next chunk's attention, so the
+            # reduce-scatter runs beside that attention rather than the
+            # TensorCore waiting on it in between (XLA prices the Pallas
+            # matmuls and attention there at zero). Not for the last two
+            # chunks: XLA already overlaps them with the MLP matmuls.
+            h = ordered_after(h, attn_chunks[i + 1])
         h, residuals[i] = layer.post_attention_layernorm(h, residuals[i])
         mlp_rows_prev, mlp_scales = dense_sequence_parallel.quantize_all_gather(
             h, chunk_tokens
