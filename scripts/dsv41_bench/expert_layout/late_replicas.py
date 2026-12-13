@@ -78,7 +78,8 @@ def main():
     ap.add_argument("--name", required=True)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
-    base = json.load(open(resolve(args.base)))
+    with open(resolve(args.base)) as f:
+        base = json.load(f)
     shards, experts = base["shards"], base["experts"]
     k = args.replicas_per_rank
     visited, heldout = np.load(args.visited), np.load(args.heldout)
@@ -119,6 +120,7 @@ def main():
     }
     with open(args.out, "w") as f:
         json.dump(out, f, separators=(",", ":"))
+        f.write("\n")
 
 
 if __name__ == "__main__":

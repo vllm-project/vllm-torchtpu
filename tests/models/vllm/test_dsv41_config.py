@@ -11,6 +11,7 @@ import pytest
 from vllm_torchtpu import envs, expert_placement
 from vllm_torchtpu.models.vllm.deepseek_v41.config import (
     EP8_EXPERT_LAYOUT,
+    EP8_PUSH_EXPERT_LAYOUT,
     DeepseekV41Config,
     ExecutionMode,
     MoEBackend,
@@ -265,19 +266,28 @@ def _ep8(cfg, dp=8, experts=384, layers=40, pcp=1):
     return cfg
 
 
-def test_fused_ep_at_ep8_defaults_to_the_shipped_decode_layout(monkeypatch):
+@pytest.mark.parametrize("impl", [None, "push"], ids=["v2", "push"])
+def test_fused_ep_at_ep8_defaults_to_the_shipped_decode_layout(monkeypatch, impl):
+    """The permutation layout under v2; under push, the one with two
+    late-bound replicas a rank (only push binds them)."""
     monkeypatch.delenv("TPU_EXPERT_PLACEMENT", raising=False)
+    if impl is None:
+        monkeypatch.delenv("MOE_FUSED_EP_KERNEL_IMPL", raising=False)
+    else:
+        monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", impl)
     cfg = _ep8(config(execution="ced", moe="fused_ep_w4a8"))
     verify_and_update_config(cfg)
-    assert cfg.additional_config["deepseek_v41"]["expert_layout"] == EP8_EXPERT_LAYOUT
+    want = EP8_PUSH_EXPERT_LAYOUT if impl == "push" else EP8_EXPERT_LAYOUT
+    assert cfg.additional_config["deepseek_v41"]["expert_layout"] == want
     placement = expert_placement.static_placement(cfg)
-    assert placement.target.shards == 8 and placement.target.slots == 50
+    slots, replicas_per_layer = (50, 16) if impl == "push" else (48, 0)
+    assert placement.target.shards == 8 and placement.target.slots == slots
     assert sorted(placement.target.layers) == list(range(40))
     for layer in range(40):
         order, replicas = expert_placement.router_ordered_split(
             placement.target.ranks(layer), 384
         )
-        assert len(order) == 384 and len(replicas) == 16
+        assert len(order) == 384 and len(replicas) == replicas_per_layer
 
 
 @pytest.mark.parametrize(

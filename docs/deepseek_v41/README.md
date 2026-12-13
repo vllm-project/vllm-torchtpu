@@ -29,7 +29,7 @@ enum has no TPU fused-EP entry. Leave `--moe-backend=auto` for this model.
 | --- | --- | --- |
 | `deepseek_v41.execution` | `full`, `ced` | `full` |
 | `deepseek_v41.moe` | `gmm`, `fused_ep_w4a8` | `gmm` |
-| `deepseek_v41.expert_layout` | a shipped layout name, a path, a `gs://` URI or `contiguous` | `dsv41_flash_ep8_agentx_decode_r2` for `fused_ep_w4a8` at EP8 with 384 experts x 40 layers; otherwise the checkpoint's contiguous expert blocks |
+| `deepseek_v41.expert_layout` | a shipped layout name, a path, a `gs://` URI or `contiguous` | `dsv41_flash_ep8_agentx_decode_r2` for `fused_ep_w4a8` at EP8 with 384 experts x 40 layers under `MOE_FUSED_EP_KERNEL_IMPL=push`, `dsv41_flash_ep8_agentx_decode` under v2; otherwise the checkpoint's contiguous expert blocks |
 | `engram_config.cpu_offload` | `false`, `true` | `false` (legacy TPU default) |
 
 `fused_ep_w4a8` explicitly selects FP4 weights with FP8 activations; selecting
@@ -83,8 +83,13 @@ copies. Larger steps use the primaries. `dsv41_flash_ep8_agentx_decode_r2`
 adds two replicas per rank and layer to `dsv41_flash_ep8_agentx_decode`
 (`scripts/dsv41_bench/expert_layout/late_replicas.py`; about 1.6 GB of HBM per
 rank) and is the default of the typed `deepseek_v41` policy at EP8
-(`dp * pcp * tp == 8`, 384 experts, 40 layers) outside EPLB, hierarchical EP
-and non-linear placement (the legacy env aliases keep the contiguous blocks).
+(`dp * pcp * tp == 8`, 384 experts, 40 layers) under the push kernel
+(`MOE_FUSED_EP_KERNEL_IMPL=push`, the only one that binds replicas); under v2
+the default is `dsv41_flash_ep8_agentx_decode`. Neither applies with EPLB,
+hierarchical EP or non-linear placement (the legacy env aliases keep the
+contiguous blocks). A user-supplied layout of the same shape (a permutation's
+slots first, one copy each of other ranks' experts after) also takes the
+late-bound path, and so needs the push kernel.
 `contiguous`, or an exported empty `TPU_EXPERT_PLACEMENT`, keeps the
 checkpoint's blocks.
 

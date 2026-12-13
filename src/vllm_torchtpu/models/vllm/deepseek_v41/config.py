@@ -28,10 +28,13 @@ class MoEBackend(StrEnum):
 
 # The fused EP MoE's default expert layout at EP8 (40 layers x 384 experts): a
 # per-layer permutation fitted on served AgentX decode routing so the experts
-# one decode step selects together sit on different ranks, plus two late-bound
-# replicas of hot experts per rank (see the file's "meta"). Applied
-# router-ordered; the replicas cost two experts' weights per rank and layer.
-EP8_EXPERT_LAYOUT = "dsv41_flash_ep8_agentx_decode_r2"
+# one decode step selects together sit on different ranks (see the file's
+# "meta"). Applied router-ordered, so it costs nothing per step.
+EP8_EXPERT_LAYOUT = "dsv41_flash_ep8_agentx_decode"
+# Under the push kernel, the only one that binds late-bound replicas: the same
+# primaries plus two replicas of hot experts per rank and layer (two experts'
+# weights per rank and layer).
+EP8_PUSH_EXPERT_LAYOUT = "dsv41_flash_ep8_agentx_decode_r2"
 
 
 @dataclass(frozen=True)
@@ -108,7 +111,8 @@ class DeepseekV41Config:
 def default_expert_layout(
     policy: DeepseekV41Config, config: "VllmConfig"
 ) -> str | None:
-    """EP8_EXPERT_LAYOUT for the topology it was fitted for, else None.
+    """EP8_EXPERT_LAYOUT (EP8_PUSH_EXPERT_LAYOUT under the push kernel) for
+    the topology it was fitted for, else None.
 
     Only the fused EP op is router-ordered (DeepseekV41MoE); Dynamic EPLB owns
     the layout when it is on; and every case verify_and_update_config refuses
@@ -138,12 +142,17 @@ def default_expert_layout(
     )
     if not fits:
         return None
+    layout = (
+        EP8_PUSH_EXPERT_LAYOUT
+        if envs.MOE_FUSED_EP_KERNEL_IMPL == "push"
+        else EP8_EXPERT_LAYOUT
+    )
     logger.info_once(
         "[DSV41] expert_layout defaults to %s (fused_ep_w4a8 at EP8; "
         'expert_layout="contiguous" keeps the checkpoint blocks)',
-        EP8_EXPERT_LAYOUT,
+        layout,
     )
-    return EP8_EXPERT_LAYOUT
+    return layout
 
 
 def validate_environment(policy: DeepseekV41Config) -> None:

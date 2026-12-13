@@ -689,7 +689,11 @@ def router_ordered_split(ranks, experts):
     order = tuple(e for held in ranks for e in held[:n])
     if sorted(order) != list(range(experts)):
         return None
-    primary = {e: (r * slots + j, r) for r, held in enumerate(ranks) for j, e in enumerate(held[:n])}
+    primary = {
+        e: (r * slots + j, r)
+        for r, held in enumerate(ranks)
+        for j, e in enumerate(held[:n])
+    }
     pairs, copied = [], set()
     for r, held in enumerate(ranks):
         for j, e in enumerate(held[n:], start=n):
