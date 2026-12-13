@@ -30,6 +30,8 @@ PRESTAGE = os.environ.get("MKB_C32B_PRESTAGE", "")
 # 2 slots (a DMA pipeline depth: same bits) fit. MKB_C32B_SLOTS="96:2,64:3" overrides.
 SLOTS = {96: 2}
 SLOTS.update({int(a): int(b) for a, b in (kv.split(":") for kv in os.environ.get("MKB_C32B_SLOTS", "").split(",") if kv)})
+# routed weight-stream chunk (F columns per DMA) per T: MKB_C32B_EPCHUNK="96:1024" (smaller chunk = smaller slots in VMEM)
+EPCHUNK = {int(a): int(b) for a, b in (kv.split(":") for kv in os.environ.get("MKB_C32B_EPCHUNK", "").split(",") if kv)}
 
 
 def moves32(n):
@@ -190,7 +192,8 @@ def mkb_ep_block(t, cfg, *, overlap=None, slots=None, name="mkb_ep_block"):
                                   w["sh_w2"], w["sh_s2"], w["ep_w13"][None], w["ep_s13"][None], w["ep_w2"][None],
                                   w["ep_s2"][None], w["ep_rx_moves"], jnp.zeros((), I32), n=cfg.n, rank_axis="x",
                                   num_experts=g.e, local=g.local, groups=g.groups, refine=1, skip_padded=True,
-                                  slots=slots, ar=ar, ar_tab=tab, interpret=cfg.interpret, overlap=overlap)
+                                  slots=slots, ar=ar, ar_tab=tab, interpret=cfg.interpret, overlap=overlap,
+                                  chunk=EPCHUNK.get(t, 1536))
         return {"moe_out": mo, "residual": res}
 
     return S.link(C.Case(name, t, cfg, ops, fn, ("moe_out", "residual"), S.CARRY,
@@ -252,7 +255,8 @@ def _mkb32(o, g, S, cfg, t, ar_sel, qkvn):
                            w["sh_w2"], w["sh_s2"], w["ep_w13"][None], w["ep_s13"][None], w["ep_w2"][None],
                            w["ep_s2"][None], w["ep_rx_moves"], jnp.zeros((), I32), n=cfg.n, rank_axis="x",
                            num_experts=g.e, local=g.local, groups=g.groups, refine=1, skip_padded=True,
-                           slots=SLOTS.get(t, 3), qkv_next=nxt, ar=ar, ar_tab=tab, interpret=cfg.interpret)
+                           slots=SLOTS.get(t, 3), qkv_next=nxt, ar=ar, ar_tab=tab, interpret=cfg.interpret,
+                           chunk=EPCHUNK.get(t, 1536))
 
 
 def served_ep_c32_front(t, cfg):

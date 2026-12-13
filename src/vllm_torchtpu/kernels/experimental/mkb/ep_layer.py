@@ -170,7 +170,7 @@ def _parent(l0_s, *refs, ep, qkvn, ovl=frozenset()):
 def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, s13, w2, s2, moves, layer, *,
            n, rank_axis, num_experts, local, groups, topk=4, routed_scale=2.0, eps=1e-6, act="swigluoai",
            chunk=1536, slots=3, qkv_next=None, refine=0, skip_padded=False, valid=None, hier_tab=None,
-           hier_mode="full", ar=None, ar_tab=None, interpret=False, overlap=None):
+           hier_mode="full", ar=None, ar_tab=None, interpret=False, overlap=None, vmem_mib=None):
     """Per rank under shard_map over the 1-D TP mesh. xa [T, H] bf16 (o_proj partial), residual [T, H] bf16;
     norm_w [H], gate_w [E, H] f32, bias [E] f32; shared expert TP slice sh_w1 [H, 2 Is] e4m3, sh_s1 [2 Is],
     sh_w2 [Is, H] e4m3, sh_s2 [H]; EP expert stacks w13 [L, G, H, 2F] fp4, s13 [L, G, H/128, 1, 2F] f32,
@@ -178,6 +178,8 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
     layer i32 (traced ok). Returns (all-reduced bf16(shared + routed) [T, H], new residual [T, H]); with
     qkv_next = (nw2 [H], wq [H, Nq] e4m3, sq [Nq]) Kernel A's qkvn: (next layer's qkv [T, Nq], next residual).
     overlap: the routed region's schedule knobs (ep_routed.overlap_knobs spec; None = MKB_EP_OVERLAP), same bits.
+    vmem_mib: the op's vmem limit in MiB (None = MKB_EP_VMEM_MIB per T, else used + 16 MiB capped at 63): a tighter
+    limit leaves XLA room to keep prefetches (e.g. the next layer's qkv weight) in flight across the op; same bits.
     AR form of both in-kernel all-reduces: hier_tab (tp_all_reduce_hier.layout_table) + hier_mode, or ar = "flat" |
     "hier_full" | "hier_ag" | "rh_bf16" | "rh_i8" | "rh_i8rs" (rh: optional "@parts", default 2) with ar_tab its layout
     table (tp_all_reduce_hier / tp_all_reduce_rh.layout_table). Default: flat."""
@@ -217,6 +219,12 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     vmem = ep.ka_parts.vmem_used + ep.sparts["vmem_bytes"] + (16 << 20)
+    vmem_cap = 63 << 20
+    if vmem_mib is None:  # MKB_EP_VMEM_MIB="<T>:<MiB>,...": the op's vmem limit per T (frees VMEM for XLA's prefetches)
+        over = dict(kv.split(":", 1) for kv in os.environ.get("MKB_EP_VMEM_MIB", "").split(",") if kv)
+        vmem_mib = float(over[str(t)]) if str(t) in over else None
+    if vmem_mib is not None:
+        vmem = vmem_cap = int(vmem_mib * (1 << 20))
     return pl.pallas_call(
         functools.partial(_parent, ep=ep, qkvn=qkv_next is not None, ovl=epr.overlap_knobs(overlap)), **extra,
         out_shape=(jax.ShapeDtypeStruct((t, nq), BF16), jax.ShapeDtypeStruct((t, h), BF16)),
@@ -224,6 +232,6 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
             num_scalar_prefetch=1 + (tab is not None), grid=(1,), in_specs=[anyspec] * len(ops),
             out_specs=(anyspec, anyspec)),
         compiler_params=pltpu.CompilerParams(collective_id=ep.ka_parts.collective_id,
-                                             vmem_limit_bytes=min(max(vmem, 32 << 20), 63 << 20)),
+                                             vmem_limit_bytes=min(max(vmem, min(32 << 20, vmem_cap)), vmem_cap)),
         name=f"mkb_ep_moe-t{t}-h{h}-e{e}",
     )(jnp.reshape(layer, (1,)).astype(I32), *(() if tab is None else (jnp.asarray(tab, I32),)), *ops)
