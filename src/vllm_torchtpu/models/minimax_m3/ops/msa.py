@@ -619,13 +619,15 @@ def _get_kv4_pack_op(replicas: int) -> Callable[..., torch.Tensor]:
     """`msa_write.pack_kv4_rows` of this rank's replica part as a torch op
     (built with the DCP op, not in its traced forward: `get_msa_op`)."""
 
-    def _pack_jax(rows: jax.Array, dcp_rank: jax.Array) -> jax.Array:
-        return msa_write.pack_kv4_rows(rows, dcp_rank, replicas)
+    def _pack_jax(
+        k: jax.Array, v: jax.Array, index_q: jax.Array, dcp_rank: jax.Array
+    ) -> jax.Array:
+        return msa_write.pack_kv4_rows(k, v, index_q, dcp_rank, replicas)
 
     op = pallas.jax_op(f"pallas::minimax_m3_msa_kv4_pack_r{replicas}", _pack_jax)
     op.register_fake(
-        lambda rows, dcp_rank: rows.new_empty(
-            (msa_write.kv4_packed_rows(rows.shape[0] // replicas), rows.shape[1] // 3)
+        lambda k, v, index_q, dcp_rank: k.new_empty(
+            (msa_write.kv4_packed_rows(k.shape[0] // replicas), k.shape[1])
         )
     )
     return op
@@ -666,7 +668,11 @@ def gather_group_kv_head_major(
     # guard only and adds no input.
     rows = torch.cat((k, v, index_q), dim=-1)  # [T, 1, 3D], lane-dense
     if kv4_pack_op is not None:
-        mine = kv4_pack_op(rows.view(num_tokens, 3 * head_dim), dcp_rank)
+        # The pack reads k / v / index_q as they are; the cat above is then
+        # unused (dropped from the program) and only unifies the three
+        # token counts, as on the other paths (test_k29_placeholders).
+        flat = [x.view(num_tokens, head_dim) for x in (k, v, index_q)]
+        mine = kv4_pack_op(*flat, dcp_rank)
         return group.all_gather(mine.unsqueeze(0), dim=0)
     part = num_tokens // reps
     mine = torch.index_select(rows.view(reps, part, 3 * head_dim), 0, dcp_rank % reps)

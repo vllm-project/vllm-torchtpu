@@ -916,19 +916,19 @@ def _words_as_bf16(words: jax.Array) -> jax.Array:
     return pltpu.bitcast(words, jnp.bfloat16)
 
 
-def _pack_kernel(rank_ref, x_ref, iq_ref, words_ref, scales_ref):
-    """One `_PACK_BLOCK` of a replica part: ``x [B, 3 * 128]`` bf16 rows
-    ``[k | v | index_q]`` -> the index queries, the block's nibble records
-    and its scale block (`pack_kv4_rows`)."""
+def _pack_kernel(rank_ref, k_ref, v_ref, words_ref, scales_ref):
+    """One `_PACK_BLOCK` of a replica part: ``k`` / ``v [B, 128]`` bf16 rows
+    -> the block's nibble records and its scale block (`pack_kv4_rows`)."""
     del rank_ref  # read by the index maps
-    x = x_ref[...]
-    iq_ref[...] = x[:, 2 * _LANES :]
     h = _hadamard(_LANES)
-    row = jax.lax.broadcasted_iota(jnp.int32, (8, _LANES), 0)
-    scale_words = jnp.zeros((8, _LANES), jnp.uint32)
-    for item in range(2):
-        cols = x[:, item * _LANES : (item + 1) * _LANES]
-        nib, scale = _quantize(jnp.dot(cols, h, preferred_element_type=jnp.float32))
+    lane = jax.lax.broadcasted_iota(jnp.int32, (_PACK_GROUP, _LANES), 1)
+    # [token in group, 2 c + item]: the block's scales, transposed once to
+    # lane = token (scale-block row 2 c + item).
+    by_token = jnp.zeros((_PACK_GROUP, _LANES), jnp.uint32)
+    for item, x_ref in enumerate((k_ref, v_ref)):
+        nib, scale = _quantize(
+            jnp.dot(x_ref[...], h, preferred_element_type=jnp.float32)
+        )
         bits = pltpu.bitcast(scale, jnp.uint32)  # [B, 1]
         for c in range(_PACK_SCALE_GROUPS):
             group = nib[c * _PACK_GROUP : (c + 1) * _PACK_GROUP]
@@ -940,52 +940,61 @@ def _pack_kernel(rank_ref, x_ref, iq_ref, words_ref, scales_ref):
                 c * _PACK_RECORD_ROWS + item * 2 * _PACK_WORDS, 2 * _PACK_WORDS
             )
             words_ref[rows, :] = _words_as_bf16(words)
-            # Lane = token: the group's scale column, transposed.
             col = bits[c * _PACK_GROUP : (c + 1) * _PACK_GROUP]
-            lanes = jnp.broadcast_to(col, (_PACK_GROUP, _LANES)).T[:8]
-            scale_words = jnp.where(row == 2 * c + item, lanes, scale_words)
-    scales_ref[...] = _words_as_bf16(scale_words)
+            by_token = jnp.where(lane == 2 * c + item, col, by_token)
+    scales_ref[...] = _words_as_bf16(by_token.T[:8])
 
 
 def pack_kv4_rows(
-    rows: jax.Array, rank: jax.Array, replicas: int, *, interpret: bool = False
+    k: jax.Array,
+    v: jax.Array,
+    index_q: jax.Array,
+    rank: jax.Array,
+    replicas: int,
+    *,
+    interpret: bool = False,
 ) -> jax.Array:
-    """Replica ``rank % replicas``'s part of a step's ``[k | v | index_q]``
-    rows (``[T, 3 * 128]`` bf16) in the 4-bit all-gather form (see
-    `_PACK_GROUP`): K / V rotated and quantized as `_stage_fp4` does (the
+    """Replica ``rank % replicas``'s part of a step's ``k`` / ``v`` /
+    ``index_q`` rows (``[T, 128]`` bf16 each) in the 4-bit all-gather form
+    (see `_PACK_GROUP`): K / V rotated and quantized as `_stage_fp4` does (the
     same in-kernel code, so the same cache bytes), the index queries as they
-    are. For steps that `kv4_pack_ok`."""
-    num_tokens, width = rows.shape
+    are (the output's concatenate reads them in place: the kernel takes
+    only K / V, and no concatenate of the three goes before it). For steps
+    that `kv4_pack_ok`."""
+    num_tokens = k.shape[0]
     part = num_tokens // replicas
-    if width != 3 * _LANES or not kv4_pack_ok(num_tokens, replicas, _LANES):
-        raise ValueError(f"pack_kv4_rows: {rows.shape} rows over {replicas} replicas")
+    if not (
+        k.shape == v.shape == index_q.shape == (num_tokens, _LANES)
+        and kv4_pack_ok(num_tokens, replicas, _LANES)
+    ):
+        raise ValueError(
+            f"pack_kv4_rows: k {k.shape}, v {v.shape}, index_q {index_q.shape} "
+            f"over {replicas} replicas"
+        )
     steps = part // _PACK_BLOCK
     words_rows = _PACK_SCALE_GROUPS * _PACK_RECORD_ROWS
-    iq, words, scales = pl.pallas_call(
+    replica = jnp.asarray(rank, jnp.int32).reshape(1) % replicas
+    rows_spec = pl.BlockSpec((_PACK_BLOCK, _LANES), lambda i, r: (r[0] * steps + i, 0))
+    words, scales = pl.pallas_call(
         _pack_kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             grid=(steps,),
-            in_specs=[
-                pl.BlockSpec(
-                    (_PACK_BLOCK, width), lambda i, r: (r[0] % replicas * steps + i, 0)
-                )
-            ],
+            in_specs=[rows_spec, rows_spec],
             out_specs=[
-                pl.BlockSpec((_PACK_BLOCK, _LANES), lambda i, r: (i, 0)),
                 pl.BlockSpec((words_rows, _LANES), lambda i, r: (i, 0)),
                 pl.BlockSpec((16, _LANES), lambda i, r: (i, 0)),
             ],
         ),
         out_shape=[
-            jax.ShapeDtypeStruct((part, _LANES), rows.dtype),
             jax.ShapeDtypeStruct((steps * words_rows, _LANES), jnp.bfloat16),
             jax.ShapeDtypeStruct((steps * 16, _LANES), jnp.bfloat16),
         ],
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         interpret=interpret,
         name="minimax_m3_msa_kv4_pack",
-    )(jnp.asarray(rank, jnp.int32).reshape(1), rows)
+    )(replica, k, v)
+    iq = jax.lax.dynamic_slice_in_dim(index_q, replica[0] * part, part)
     return jnp.concatenate([iq, words, scales])
 
 
