@@ -172,15 +172,31 @@ def test_skip_empty_mixed_runs_decode_alone_on_a_call_of_decode_size(return_lse)
 
 
 @pytest.mark.parametrize("return_lse", [False, True])
-@pytest.mark.parametrize("guard", ["decode-bq-below-tokens", "context-parallel"])
+@pytest.mark.parametrize(
+    "guard",
+    [
+        "decode-bq-below-tokens",
+        "decode-query-size-below-tokens",
+        "context-parallel",
+    ],
+)
 def test_a_call_of_decode_size_past_a_guard_runs_mixed_under_the_cond(
     guard, return_lse
 ):
+    decode_query_size = 4
     if guard == "decode-bq-below-tokens":
         # More tokens than the DECODE bq_sz,
         past_the_guard = dict(
             decode_block_sizes=configs.BlockSizes(
                 bq_sz=2, bq_c_sz=2, bkv_sz=256, batch_size=8
+            )
+        )
+    elif guard == "decode-query-size-below-tokens":
+        # more than decode_query_size, under a DECODE bq_sz that holds them,
+        decode_query_size = 2
+        past_the_guard = dict(
+            decode_block_sizes=configs.BlockSizes(
+                bq_sz=4, bq_c_sz=4, bkv_sz=256, batch_size=8
             )
         )
     else:
@@ -193,7 +209,7 @@ def test_a_call_of_decode_size_past_a_guard_runs_mixed_under_the_cond(
         )
     jaxpr = _trace(
         4,
-        decode_query_size=4,
+        decode_query_size=decode_query_size,
         skip_empty_mixed=True,
         return_lse=return_lse,
         **past_the_guard,
