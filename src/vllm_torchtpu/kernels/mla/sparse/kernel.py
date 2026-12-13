@@ -4792,14 +4792,19 @@ def sparse_ragged_paged_attention(
             f"mixed_live_widths {mixed_live_widths} must be ascending multiples of "
             f"{GATHER_ATOM_ROWS} below topk_cap ({topk_cap})"
         )
+    # Capped path: widths below the cap. Uncapped path
+    # (TPU_SPARSE_MLA_PREFILL_ROW_WIDTHS): widths below the gathered top-k.
+    row_width_bound = topk_cap if topk_cap is not None else topk
     if decode_row_widths and (
-        topk_cap is None
-        or list(decode_row_widths) != sorted(set(decode_row_widths))
-        or any(w % GATHER_ATOM_ROWS or not 0 < w < topk_cap for w in decode_row_widths)
+        list(decode_row_widths) != sorted(set(decode_row_widths))
+        or any(
+            w % GATHER_ATOM_ROWS or not 0 < w < row_width_bound
+            for w in decode_row_widths
+        )
     ):
         raise ValueError(
             f"decode_row_widths {decode_row_widths} must be ascending multiples of "
-            f"{GATHER_ATOM_ROWS} below topk_cap ({topk_cap})"
+            f"{GATHER_ATOM_ROWS} below {row_width_bound} (topk_cap {topk_cap})"
         )
     if not set(mixed_body_levers) <= set(MIXED_BODY_LEVERS):
         raise ValueError(
@@ -5199,7 +5204,10 @@ def sparse_ragged_paged_attention(
             ),
             row_levers=(
                 decode_body_levers
-                if group_tab is None and fused_prep and decode_row_widths
+                if group_tab is None
+                and fused_prep
+                and decode_row_widths
+                and topk_cap is not None
                 else plain_body_levers
                 if plain_body and q.shape[0] > small_chunk_tokens
                 else ()
@@ -5920,7 +5928,7 @@ def sparse_attention_chunk(
             q_rope=q_rope,
             lse_fill=lse_fill,
             fault=prologue_fault,
-            row_widths=tuple(row_widths) if capped_windows is not None else (),
+            row_widths=tuple(row_widths),
             send_world=send_world,
             out_row_offset=out_offset,
             out_in=out_carried is not None,

@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_MIXED_LIVE: bool = False
     TPU_DCP_MLA_MIXED_LIVE_WIDTHS: str = ""
     TPU_MLA_DECODE_ROW_WIDTHS: str = ""
+    TPU_SPARSE_MLA_PREFILL_ROW_WIDTHS: str = ""
     TPU_DCP_MLA_MIXED_BODY: str = ""
     TPU_DCP_MLA_MIXED_BODY_SMALL: str = ""
     TPU_DCP_MLA_MIXED_MASK_IN_KERNEL: bool = False
@@ -1199,6 +1200,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tiles, w the smallest width covering the batch's largest per-rank kv_len.
     # Rows past kv_len are masked either way: same results. "" = off.
     "TPU_MLA_DECODE_ROW_WIDTHS": lambda: os.getenv("TPU_MLA_DECODE_ROW_WIDTHS", ""),
+    # DCP sparse MLA, uncapped path (TPU_DCP_MLA_TOPK_CAP=0): comma list of
+    # ascending row widths (multiples of 64 below the gathered top-k); each grid
+    # step fetches and attends only the first w rows of its tokens' gathered
+    # tiles, w the smallest width covering the batch's largest per-rank kv_len,
+    # in place of the 256/512/1024/2048 rungs. Rows past kv_len are masked
+    # either way. Bit-identical outputs were verified for widths 1152 and 1536
+    # (tests/kernels/test_mla_prefill_row_widths.py); widths 1088, 1216, 1280
+    # and 1792 differ in the last ulp (lse <= 1 f32 ulp, out <= 1 bf16 ulp on a
+    # few heads; reduction order). Keep the list short: each width is one more
+    # unrolled body, and 4+ widths measured 2.4x slower. "" = off.
+    "TPU_SPARSE_MLA_PREFILL_ROW_WIDTHS": lambda: os.getenv(
+        "TPU_SPARSE_MLA_PREFILL_ROW_WIDTHS", ""
+    ),
     # With TPU_MLA_DECODE_ROW_WIDTHS (fused-prep decode buckets): attention-body
     # levers on the decode body -- "1" = the bitwise default set (byte-transpose
     # NOPE unpack, per-row zeroing on the packed words, NOPE-only PV, no forced

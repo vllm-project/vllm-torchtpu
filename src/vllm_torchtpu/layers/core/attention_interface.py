@@ -1847,10 +1847,14 @@ def sparse_mla_attention_dcp(
             kv_write=kv_write,
             kv_write_fault=None if kv_write_fault == "wrong_owner" else kv_write_fault,
             mixed_fused_prep=envs.TPU_DCP_MLA_MIXED_FUSED_PREP,
-            decode_row_widths=(
-                tuple(int(w) for w in envs.TPU_MLA_DECODE_ROW_WIDTHS.split(",") if w)
-                if topk_cap
-                else ()
+            decode_row_widths=tuple(
+                int(w)
+                for w in (
+                    envs.TPU_MLA_DECODE_ROW_WIDTHS
+                    if topk_cap
+                    else envs.TPU_SPARSE_MLA_PREFILL_ROW_WIDTHS
+                ).split(",")
+                if w
             ),
             decode_body_levers=_decode_body_levers(envs.TPU_MLA_DECODE_BODY_LEVERS),
             out_pieces=out_pieces,
