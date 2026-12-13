@@ -18,6 +18,8 @@ import vllm.envs as vllm_envs
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.layers.adapter.router_topk import (
+    route_glue_applies,
+    route_glue_select,
     rowmax_select,
     rowmax_select_biased,
     rowmax_select_values,
@@ -175,8 +177,12 @@ def route(
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
     input_ids: torch.Tensor | None = None,
+    padding_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantization-independent routing entry point for the TPU MoE methods.
+
+    ``padding_mask`` (bool ``[T]``, True = padded row) is applied only by the
+    routing glue kernel (see `route_glue_taken`); other paths ignore it.
 
     Every ``apply_monolithic`` (fp8, unquantized, nvfp4, mxfp4, and the two
     compressed-tensors MoE methods) needs the same three-way routing
@@ -206,6 +212,42 @@ def route(
         scoring_fn=layer.scoring_func,
         layer=layer,
         input_ids=input_ids,
+        padding_mask=padding_mask,
+    )
+
+
+def route_glue_taken(
+    layer, router_logits: torch.Tensor, out_dtype: torch.dtype
+) -> bool:
+    """Whether `route` takes TPU_MOE_ROUTE_GLUE_KERNEL for this call: no
+    routing simulation or custom routing function, the classic biased top-k
+    (no hash or grouped routing), a ``[T, E]`` TPU call the kernel takes.
+    The kernel then also zeroes the padded rows' weights when given
+    ``padding_mask``."""
+    return (
+        _SIMULATION_STRATEGY is None
+        and layer is not None
+        and getattr(layer, "custom_routing_function", None) is None
+        and getattr(layer, "hash_indices_table", None) is None
+        and not _uses_grouped_topk(layer)
+        and getattr(layer, "e_score_correction_bias", None) is not None
+        and router_logits.dim() == 2
+        and router_logits.device.type == "tpu"
+        and route_glue_applies(
+            router_logits.shape[0],
+            router_logits.shape[1],
+            layer.moe_config.experts_per_token,
+            out_dtype,
+        )
+    )
+
+
+def _uses_grouped_topk(layer) -> bool:
+    return (
+        layer is not None
+        and layer.use_grouped_topk
+        and layer.num_expert_group > 1
+        and layer.topk_group < layer.num_expert_group
     )
 
 
@@ -261,6 +303,7 @@ def select_experts(
     scoring_fn: str,
     layer=None,
     input_ids: torch.Tensor | None = None,
+    padding_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute local routed expert IDs and weights for non-EP execution.
 
@@ -298,12 +341,7 @@ def select_experts(
             _get_topk_weights_dtype(hidden_states.dtype)
         ), topk_ids.to(torch.int32)
 
-    use_grouped = (
-        layer is not None
-        and layer.use_grouped_topk
-        and layer.num_expert_group > 1
-        and layer.topk_group < layer.num_expert_group
-    )
+    use_grouped = _uses_grouped_topk(layer)
     if use_grouped:
         from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
             grouped_topk,
@@ -329,6 +367,25 @@ def select_experts(
     e_score_correction_bias = (
         layer.e_score_correction_bias if layer is not None else None
     )
+    out_dtype = _get_topk_weights_dtype(hidden_states.dtype)
+    if (
+        e_score_correction_bias is not None
+        and scores.dim() == 2
+        and scores.device.type == "tpu"
+        and route_glue_applies(scores.shape[0], scores.shape[1], topk, out_dtype)
+    ):
+        # TPU_MOE_ROUTE_GLUE_KERNEL: the bias, top-k, weights, renormalization,
+        # scaling, cast and padding mask in one kernel (the router fusion
+        # then emits the scores only). Same bits as the path below.
+        return route_glue_select(
+            scores,
+            e_score_correction_bias,
+            padding_mask,
+            topk=topk,
+            renormalize=renormalize,
+            scale=layer.routed_scaling_factor if layer is not None else 1.0,
+            out_dtype=out_dtype,
+        )
 
     if e_score_correction_bias is not None:
         bias_shape = [1] * (scores.dim() - 1) + [-1]

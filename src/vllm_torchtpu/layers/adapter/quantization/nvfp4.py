@@ -726,10 +726,22 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         # the other three TPU MoE methods already passed it). moe_routing.route
         # passes `layer` uniformly, which fixes that -- flagging separately as
         # it's a behavior change, not just a refactor.
-        topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
+        skip_padded = envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS
+        padding_mask, padding_done = None, False
+        if skip_padded and moe_routing.route_glue_taken(
+            layer, router_logits, moe_routing._get_topk_weights_dtype(x.dtype)
+        ):
+            # TPU_MOE_ROUTE_GLUE_KERNEL: the routing kernel zeroes the padded
+            # rows' weights (no [T, top_k] XLA select after it).
+            padding_mask, padding_done = token_padding.routing_padding_mask(
+                router_logits.shape[0]
+            )
+        topk_weights, topk_ids = moe_routing.route(
+            layer, x, router_logits, padding_mask=padding_mask
+        )
         if moe_route_trace.ENABLED:
             moe_route_trace.record(layer, topk_ids)
-        if envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        if skip_padded and not padding_done:
             # Padded rows get zero weights, so the grouped matmul skips them
             # (skip_padded_tokens) instead of reading their experts' weights.
             topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(

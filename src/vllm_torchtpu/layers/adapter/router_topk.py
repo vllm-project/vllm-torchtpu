@@ -18,6 +18,8 @@ elsewhere as the identical plain-torch algorithm in
 ``layers/core/rowmax_topk.py``.
 """
 
+import jax
+import jax.numpy as jnp
 import torch
 from torch_tpu._internal import pallas
 
@@ -102,3 +104,155 @@ def rowmax_select_values(
             f" {values.shape}"
         )
     return _values_op(scores.float(), values.float(), topk)
+
+
+# TPU_MOE_ROUTE_GLUE_KERNEL: the router's whole tail in one kernel
+# (kernels/moe_route_glue.py). Read at import, outside the compiled forward.
+_GLUE = bool(envs.TPU_MOE_ROUTE_GLUE_KERNEL)
+_GLUE_MIN_ROWS = int(envs.TPU_MOE_ROUTE_GLUE_MIN_ROWS)
+_GLUE_MAX_ROWS = int(envs.TPU_MOE_ROUTE_GLUE_MAX_ROWS)
+_GLUE_FLAT_MIN_ROWS = int(envs.TPU_MOE_ROUTE_GLUE_FLAT_MIN_ROWS)
+_GLUE_SMALL_MAX_ROWS = int(envs.TPU_MOE_ROUTE_GLUE_SMALL_MAX_ROWS)
+_glue_logged: set = set()
+# Kernel forms (the ops' ``flat`` static): rows on sublanes, the transposed
+# small-T form, the token-major flat form.
+_FORM_ROWS, _FORM_FLAT, _FORM_TDEC = 0, 1, 2
+_FORM_NAMES = {_FORM_ROWS: "rows", _FORM_FLAT: "flat", _FORM_TDEC: "tdec"}
+
+
+def _route_glue_jax(
+    scores: jax.Array,
+    bias: jax.Array,
+    topk: int,
+    renorm: int,
+    scale: float,
+    out_f32: int,
+    flat: int,
+) -> tuple[jax.Array, jax.Array]:
+    from vllm_torchtpu.kernels import moe_route_glue
+
+    _log_glue(scores.shape[0], flat, False)
+    return moe_route_glue.route_glue(
+        scores,
+        bias,
+        None,
+        topk=topk,
+        renorm=bool(renorm),
+        scale=scale,
+        out_dtype=jnp.float32 if out_f32 else jnp.bfloat16,
+        form=_FORM_NAMES[flat],
+    )
+
+
+def _route_glue_pad_jax(
+    scores: jax.Array,
+    bias: jax.Array,
+    padded: jax.Array,
+    topk: int,
+    renorm: int,
+    scale: float,
+    out_f32: int,
+    flat: int,
+) -> tuple[jax.Array, jax.Array]:
+    from vllm_torchtpu.kernels import moe_route_glue
+
+    _log_glue(scores.shape[0], flat, True)
+    return moe_route_glue.route_glue(
+        scores,
+        bias,
+        padded,
+        topk=topk,
+        renorm=bool(renorm),
+        scale=scale,
+        out_dtype=jnp.float32 if out_f32 else jnp.bfloat16,
+        form=_FORM_NAMES[flat],
+    )
+
+
+def _log_glue(rows: int, flat: int, pad: bool) -> None:
+    key = (rows, flat, pad)
+    if key not in _glue_logged:
+        _glue_logged.add(key)
+        print(  # noqa: T201 (traced once per shape; the flag's proof line)
+            f"TPU_MOE_ROUTE_GLUE_KERNEL=1: router tail in one kernel ({rows} rows,"
+            f" {_FORM_NAMES[flat]} form, padding {'in' if pad else 'not in'} kernel)",
+            flush=True,
+        )
+
+
+def _fake_route_glue(scores, bias, topk, renorm, scale, out_f32, flat):
+    rows = scores.shape[0]
+    return (
+        torch.empty(
+            (rows, topk),
+            dtype=torch.float32 if out_f32 else torch.bfloat16,
+            device=scores.device,
+        ),
+        torch.empty((rows, topk), dtype=torch.int32, device=scores.device),
+    )
+
+
+_glue_op = pallas.jax_op("pallas::moe_route_glue", _route_glue_jax)
+_glue_op.register_fake(_fake_route_glue)
+_glue_pad_op = pallas.jax_op("pallas::moe_route_glue_pad", _route_glue_pad_jax)
+_glue_pad_op.register_fake(
+    lambda scores, bias, padded, topk, renorm, scale, out_f32, flat: _fake_route_glue(
+        scores, bias, topk, renorm, scale, out_f32, flat
+    )
+)
+
+
+def route_glue_applies(
+    rows: int, experts: int, topk: int, out_dtype: torch.dtype
+) -> bool:
+    """Whether TPU_MOE_ROUTE_GLUE_KERNEL takes a ``[rows, experts]`` router
+    call (callers also need a score-correction bias and a TPU tensor)."""
+    from vllm_torchtpu.kernels import moe_route_glue
+
+    in_window = (
+        rows >= _GLUE_MIN_ROWS and (_GLUE_MAX_ROWS <= 0 or rows <= _GLUE_MAX_ROWS)
+    ) or (rows <= _GLUE_SMALL_MAX_ROWS)
+    return (
+        _GLUE
+        and in_window
+        and out_dtype in (torch.bfloat16, torch.float32)
+        and moe_route_glue.supported(rows, experts, topk)
+    )
+
+
+def route_glue_select(
+    scores: torch.Tensor,
+    bias: torch.Tensor,
+    padded: torch.Tensor | None,
+    *,
+    topk: int,
+    renormalize: bool,
+    scale: float,
+    out_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(weights, ids)`` ``[T, topk]`` of the biased router in one kernel:
+    ids = top-k of ``scores + bias``; weights = the scores there,
+    renormalized, ``* scale``, cast to ``out_dtype`` and zero where ``padded``
+    (bool ``[T]``, True = padded row; optional). Callers check
+    `route_glue_applies` first."""
+    from vllm_torchtpu.kernels import moe_route_glue
+
+    rows, n = scores.shape
+    if 0 < _GLUE_FLAT_MIN_ROWS <= rows and moe_route_glue.flat_supported(rows, n, topk):
+        flat = _FORM_FLAT
+    elif moe_route_glue.tdec_supported(rows, n, topk):
+        flat = _FORM_TDEC
+    else:
+        flat = _FORM_ROWS
+    statics = (
+        topk,
+        int(renormalize),
+        float(scale),
+        int(out_dtype == torch.float32),
+        flat,
+    )
+    if padded is None:
+        return _glue_op(scores.float(), bias.float().reshape(-1), *statics)
+    return _glue_pad_op(
+        scores.float(), bias.float().reshape(-1), padded.to(torch.int32), *statics
+    )
