@@ -59,8 +59,8 @@ def _kernel(
         (words_ref,) = extra
         words_ref[...] = col_words(q)
     elif out == "fp4":
-        packed_ref, s4_ref = extra
-        packed_ref[...], s4_ref[...] = fp4_rows.quantize(nf, amax)
+        packed_ref, s4_ref, scratch_ref = extra
+        s4_ref[...] = fp4_rows.pack(nf, amax, packed_ref, scratch_ref)
 
 
 def col_words(q: jax.Array) -> jax.Array:
@@ -124,12 +124,14 @@ def add_norm_quant(
             jax.ShapeDtypeStruct((rows // 2, lanes), jnp.int32),
             jax.ShapeDtypeStruct((rows, 1), jnp.float32),
         ]
+        scratch = [pltpu.VMEM(fp4_rows.scratch_shape(tm, hidden), jnp.int32)]
     return pl.pallas_call(
         functools.partial(_kernel, eps, "words" if words else "fp4" if fp4 else None),
         grid=(rows // tm,),
         in_specs=[row, row, w_spec],
         out_specs=out_specs,
         out_shape=out_shape,
+        scratch_shapes=scratch if fp4 else (),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",), vmem_limit_bytes=48 << 20
         ),

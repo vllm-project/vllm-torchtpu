@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The 4-bit FFN gather format (TPU_MINIMAX_M3_SP_FP4_GATHER, `fp4_rows`) on
-CPU in interpret mode: the packed rows `fp4_rows.quantize` writes, unpacked by
+CPU in interpret mode: the packed rows `fp4_rows.pack` writes, unpacked by
 `sp_norm.fp4_words`, against a NumPy model of the format; and the fused
 `sp_norm.add_norm_quant` with ``fp4`` against its e4m3 outputs."""
 
@@ -24,6 +24,7 @@ import ml_dtypes
 import numpy as np
 import pytest
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import words_to_rows
 from vllm_torchtpu.models.minimax_m3.kernels import fp4_rows, sp_norm
@@ -32,12 +33,12 @@ EPS = 1e-6
 
 
 def _quantize(nf):
-    """`fp4_rows.quantize` of f32 rows as one interpret-mode kernel."""
+    """`fp4_rows.pack` of f32 rows as one interpret-mode kernel."""
     rows, hidden = nf.shape
     amax = jnp.max(jnp.abs(nf), axis=-1, keepdims=True)
 
-    def kernel(nf_ref, amax_ref, packed_ref, s4_ref):
-        packed_ref[...], s4_ref[...] = fp4_rows.quantize(nf_ref[...], amax_ref[...])
+    def kernel(nf_ref, amax_ref, packed_ref, s4_ref, scratch_ref):
+        s4_ref[...] = fp4_rows.pack(nf_ref[...], amax_ref[...], packed_ref, scratch_ref)
 
     return pl.pallas_call(
         kernel,
@@ -45,6 +46,7 @@ def _quantize(nf):
             jax.ShapeDtypeStruct((rows // 2, fp4_rows.packed_lanes(hidden)), jnp.int32),
             jax.ShapeDtypeStruct((rows, 1), jnp.float32),
         ),
+        scratch_shapes=[pltpu.VMEM(fp4_rows.scratch_shape(rows, hidden), jnp.int32)],
         interpret=True,
     )(nf, amax)
 

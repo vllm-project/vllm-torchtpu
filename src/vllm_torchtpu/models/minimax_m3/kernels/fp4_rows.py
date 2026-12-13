@@ -39,6 +39,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import byte_transpose
@@ -78,27 +79,33 @@ def _ceil_log2(y: jax.Array) -> jax.Array:
     return exp + ((bits & 0x7FFFFF) != 0).astype(jnp.int32)
 
 
-def _f_words(planes: list[jax.Array]) -> jax.Array:
+def _f_words(planes: list[jax.Array]) -> tuple[jax.Array, ...]:
     """The 4-bit words of the four quarters (``planes[j]``: int32
     ``[R / 8, L]``, word m nibble t = row 8m + t of quarter j) as the words of
-    ``F`` ``[R / 2, L]`` (word R' nibble i = row 2R' + i // 4 of quarter
-    i % 4). Word m's byte b holds rows 8m + 2b and 8m + 2b + 1, so F word
-    4m + b is a byte transpose of the quarters' nibble pairs."""
+    ``F`` (word R' nibble i = row 2R' + i // 4 of quarter i % 4): F word
+    4m + b is the b-th result's word m. Word m's byte b holds rows 8m + 2b and
+    8m + 2b + 1, so this is a byte transpose of the quarters' nibble pairs."""
     lo = [p & 0x0F0F0F0F for p in planes]
     hi = [jax.lax.shift_right_logical(p, 4) & 0x0F0F0F0F for p in planes]
-    out = byte_transpose(
+    return byte_transpose(
         lo[0] | (lo[1] << 4),
         lo[2] | (lo[3] << 4),
         hi[0] | (hi[1] << 4),
         hi[2] | (hi[3] << 4),
     )
-    rows, lanes = planes[0].shape
-    return jnp.stack(out, axis=1).reshape(4 * rows, lanes)
 
 
-def quantize(nf: jax.Array, amax: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """In-kernel: f32 rows ``nf [R, H]`` with row maxima ``amax [R, 1]`` as
-    (packed int32 ``[R / 2, H / 4 + 128]``, f32 row scales ``s4 [R, 1]``)."""
+def scratch_shape(rows: int, hidden: int) -> tuple[int, int, int]:
+    """`pack`'s VMEM scratch (int32) for a block of ``rows`` rows."""
+    return (packed_lanes(hidden) // LANES, rows // 2, LANES)
+
+
+def pack(nf: jax.Array, amax: jax.Array, packed_ref, scratch_ref) -> jax.Array:
+    """In-kernel: f32 rows ``nf [R, H]`` with row maxima ``amax [R, 1]``
+    packed into ``packed_ref`` (int32 ``[R / 2, H / 4 + 128]``); returns their
+    f32 row scales ``s4 [R, 1]``. ``scratch_ref``: `scratch_shape`. F's word
+    rows interleave four arrays; sublane-strided stores into lane-tile slabs
+    of the scratch do that without vector work."""
     hidden = nf.shape[1]
     width = hidden // 4
     s4 = jnp.maximum(amax, 1e-12) * S4_PER_AMAX
@@ -115,8 +122,19 @@ def quantize(nf: jax.Array, amax: jax.Array) -> tuple[jax.Array, jax.Array]:
         q4 = jnp.concatenate([(t * inv).astype(F4) for t in tiles], axis=1)
         q_planes.append(pltpu.bitcast(q4, jnp.int32))
         k_planes.append(pltpu.bitcast(k.astype(jnp.int4), jnp.int32))
-    packed = jnp.concatenate([_f_words(q_planes), _f_words(k_planes)], axis=1)
-    return packed, s4
+    word_rows = nf.shape[0] // 8
+    slab = 0
+    for planes in (q_planes, k_planes):
+        out = _f_words(planes)
+        for c in range(0, planes[0].shape[1], LANES):
+            for b, words_b in enumerate(out):
+                scratch_ref.at[slab][pl.ds(b, word_rows, stride=4), :] = words_b[
+                    :, c : c + LANES
+                ]
+            slab += 1
+    for t in range(slab):
+        packed_ref[:, t * LANES : (t + 1) * LANES] = scratch_ref[t]
+    return s4
 
 
 def words(packed: jax.Array) -> jax.Array:
