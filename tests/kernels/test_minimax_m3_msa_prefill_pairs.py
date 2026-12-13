@@ -261,12 +261,14 @@ def test_pair_plan_orders_pages_and_local_pairs():
     turn = msa_prefill_pairs._TURN
     assert (num_pairs, num_segments, num_local) == (6, 5, 2)
     assert (full_blocks, end) == (3, turn + 2)
-    words = np.asarray(info)
-    # Pages 2, 5, 7 (tokens 0; 1, 2; 1), then the local pairs: page 2 token 1,
-    # page 5 token 0.
-    np.testing.assert_array_equal(words[:num_pairs] // HG, [0, 1, 2, 1, 1, 0])
-    # Past the pairs: the dummy token (a whole chunk).
-    np.testing.assert_array_equal(words[num_pairs:], 128 * HG)
+    words = np.asarray(info)[: 2 * turn * 16].reshape(-1, 16) // HG
+    # Pages 2, 5, 7 (tokens 0; 1, 2; 1) a block each, then the local pairs a
+    # turn on: page 2 token 1, page 5 token 0. Every other word: the dummy
+    # token (a whole chunk).
+    want = np.full(words.shape, 128)
+    want[0, 0], want[1, :2], want[2, 0] = 0, [1, 2], 1
+    want[turn, 0], want[turn + 1, 0] = 1, 0
+    np.testing.assert_array_equal(words, want)
     # One block a segment (first pairs 0, 1, 3; 4, 5), the local ones a turn on.
     words = np.asarray(blocks)
     np.testing.assert_array_equal(words[:3], [0, 1 | 1 << 16, 3 | 2 << 16])
@@ -359,7 +361,15 @@ def _plan_reference(keys, local_page, key_bound, heads):
         blocks += [pad | (hi - 1) << 16] * (whole - len(blocks))
     meta = [pairs.size, first.size, num_local, *lists]
     page_keys = (segment & ((1 << key_bits) - 1))[first]
-    return info, np.array(blocks, np.int32), page_keys, meta
+    # Block-major tokens: block j's pairs at words [16 j, 16 j + 16), the rest
+    # the dummy token, up to the last turn.
+    starts = np.array(blocks) & 0xFFFF
+    executed = -(-lists[1] // turn) * turn
+    tokens = np.full((executed, 16), c * heads)
+    for j in range(executed):
+        size = starts[j + 1] - starts[j]
+        tokens[j, :size] = info[starts[j] : starts[j] + size]
+    return tokens.reshape(-1), np.array(blocks, np.int32), page_keys, meta
 
 
 @pytest.mark.parametrize(
@@ -383,7 +393,7 @@ def test_pair_plan_matches_reference(chunks, tokens, topk, key_bound):
     local = np.where(rng.random((chunks, tokens)) < 0.8, keys[..., 0], -1)
     keys[:, : tokens // 7, topk // 2 :] = -1
     keys[-1, -tokens // 5 :] = -1
-    info, page_keys, blocks, meta = msa_prefill_pairs._plan(
+    words, page_keys, blocks, meta = msa_prefill_pairs._plan(
         jnp.asarray(keys),
         jnp.asarray(local),
         key_bound=key_bound,
@@ -391,14 +401,17 @@ def test_pair_plan_matches_reference(chunks, tokens, topk, key_bound):
         interpret=True,
     )
     width = tokens * topk + 1024
+    padded = msa_prefill_pairs._padded_words(tokens, topk, key_bound)
     for c in range(chunks):
-        ref_info, ref_blocks, ref_keys, ref_meta = _plan_reference(
+        ref_words, ref_blocks, ref_keys, ref_meta = _plan_reference(
             keys[c], local[c], key_bound, HG
         )
         at = slice(c * width, (c + 1) * width)
         n = msa_prefill_pairs._META
         assert np.asarray(meta[n * c : n * c + n]).tolist() == ref_meta
-        np.testing.assert_array_equal(np.asarray(info[at]), ref_info)
+        np.testing.assert_array_equal(
+            np.asarray(words[c * padded : c * padded + ref_words.size]), ref_words
+        )
         np.testing.assert_array_equal(
             np.asarray(blocks[at])[: ref_blocks.size], ref_blocks
         )

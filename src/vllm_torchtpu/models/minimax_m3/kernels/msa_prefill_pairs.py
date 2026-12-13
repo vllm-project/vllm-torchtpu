@@ -23,9 +23,11 @@ exponentiated and multiplied by the page's values, and its ``p @ v`` and
 ``p`` (the softmax sum's per-slot parts, summed over slots once at the end)
 are added into per-token accumulators. Blocks run in turns of straight-line
 steps, so one block's matmuls overlap another's vector work, with their pages
-copied two turns ahead. The plan (XLA) decodes each pair into its token's row,
-so the kernel loads one word per pair, and sorts the local pairs (a token's
-own page, seen in part) after all others: only their blocks mask slots.
+copied two turns ahead. The plan decodes each pair into its token's row and
+lays the words out block-major (a block's rows past its pairs name a dummy
+token), so the kernel loads one word per row and stores every row unmasked;
+it sorts the local pairs (a token's own page, seen in part) after all others:
+only their blocks mask slots.
 
 The sums over pages need no rescale only with the max-free softmax
 (``p = exp2(s)`` against 0), so this path requires it; its queries stay
@@ -143,6 +145,24 @@ _MOVES = 1 << 16
 # Words of `_plan`'s meta a chunk: pairs, page segments, local segments, full
 # blocks and the end of the local blocks (padded to a whole turn).
 _META = 5
+# Words of the block-major token list a turn reads (`_kernel`'s list windows).
+_TURN_WORDS = _TURN * PAIR_BLOCK
+# Block-major list words the plan writes a step (`_plan_expand`): one tile.
+_PAD_TILE = _TILE_PAIRS
+# A token word fits these bits of an expanding list word (`_plan_expand`).
+_WORD_BITS = 15
+
+
+def _padded_words(chunk: int, topk: int, key_bound: int) -> int:
+    """Words of a chunk's block-major token list (`_plan`): its most turns
+    (a block per PAIR_BLOCK pairs and per segment, segments at most the
+    pairs and the local and other keys, a turn of padding between the full
+    and the local blocks) and the _AHEAD turns' windows past them, in whole
+    `_PAD_TILE` tiles."""
+    pairs = chunk * topk
+    blocks = pairs // PAIR_BLOCK + min(pairs, 2 * key_bound)
+    turns = pl.cdiv(blocks, _TURN) + 1
+    return pl.cdiv((turns + _AHEAD) * _TURN_WORDS, _PAD_TILE) * _PAD_TILE
 
 
 def _plan(
@@ -154,10 +174,12 @@ def _plan(
 ):
     """Each chunk's (page, token) pairs sorted by page, the local pairs (the
     ones some token sees only in part) after all others: ``keys [N, C, K]``
-    (page keys, ``-1`` none), ``local_page [N, C]`` ->
-    ``info [N * (C * K + _COPY_WORDS)]`` (each sorted pair's ``token *
-    heads``; past the pairs, the dummy token ``C``), ``page_keys`` (each
-    page segment's page key, a page's local pairs a segment of their own),
+    (page keys, ``-1`` none), ``local_page [N, C]`` -> ``tokens [N *
+    _padded_words]`` (the sorted pairs' ``token * heads``, block-major:
+    block j of the block list at words ``[PAIR_BLOCK j, PAIR_BLOCK (j +
+    1))``, the words past its pairs the dummy token ``C``; written up to the
+    chunk's last turn), ``page_keys [N * (C * K + _COPY_WORDS)]`` (each page
+    segment's page key, a page's local pairs a segment of their own),
     ``blocks`` (the kernel's block list, `_plan_blocks`) of the same shape,
     chunk after chunk, and ``meta [N * _META]``. One kernel (`_plan_kernel`)."""
     n, c, k = keys.shape
@@ -175,10 +197,16 @@ def _plan(
     tiles = 1 << max(
         0, (pl.cdiv(keys.shape[1] * keys.shape[2], _TILE_PAIRS) - 1).bit_length()
     )
+    if c * heads >= 1 << _WORD_BITS:
+        raise ValueError(
+            f"{c} tokens x {heads} rows: token words past {_WORD_BITS} bits"
+        )
     out_rows = (width + _COPY_WORDS) // _TILE
     out = jax.ShapeDtypeStruct((n, out_rows, _TILE), jnp.int32)
+    padded_words = _padded_words(c, k, key_bound)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    info, page_keys, blocks, meta = pl.pallas_call(
+    flat_rows = tiles * _TILE + _WINDOW_ROWS
+    tokens, page_keys, blocks, meta = pl.pallas_call(
         functools.partial(
             _plan_kernel,
             chunk=c,
@@ -186,32 +214,50 @@ def _plan(
             key_bits=key_bits,
             heads=heads,
             tiles=tiles,
+            padded_words=padded_words,
         ),
         in_specs=[vmem, vmem],
-        out_specs=[vmem, vmem, vmem, pl.BlockSpec(memory_space=pltpu.SMEM)],
-        out_shape=[out, out, out, jax.ShapeDtypeStruct((_META * n,), jnp.int32)],
-        scratch_shapes=[pltpu.VMEM((n, tiles, _TILE, _TILE), jnp.int32)],
+        out_specs=[
+            pl.BlockSpec(memory_space=pl.ANY),
+            vmem,
+            vmem,
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+        ],
+        out_shape=[
+            jax.ShapeDtypeStruct((n * padded_words // _TILE, _TILE), jnp.int32),
+            out,
+            out,
+            jax.ShapeDtypeStruct((_META * n,), jnp.int32),
+        ],
+        scratch_shapes=[
+            pltpu.VMEM((n, tiles, _TILE, _TILE), jnp.int32),
+            pltpu.VMEM((flat_rows, _TILE), jnp.int32),
+            pltpu.VMEM((flat_rows, _TILE), jnp.int32),
+            pltpu.VMEM((2, _TILE, _TILE), jnp.int32),
+            pltpu.SemaphoreType.DMA((2,)),
+        ],
         interpret=interpret,
         name="minimax_m3_msa_prefill_plan",
     )(keys, local_page[:, None])
     # [N, rows, 128] in (8, 128) tiles is the flat order: the reshapes are free.
-    return info.reshape(-1), page_keys.reshape(-1), blocks.reshape(-1), meta
+    return tokens.reshape(-1), page_keys.reshape(-1), blocks.reshape(-1), meta
 
 
 def _plan_kernel(
     keys_ref,  # [N, C, K] page keys (-1 none), K a multiple of 8, C of 128
     local_ref,  # [N, 1, C] each token's own page
-    info_ref,  # [N, C * K / 128 + 8, 128] (`_plan`)
-    page_keys_ref,
+    tokens_hbm,  # [N * padded_words / 128, 128] (`_plan`)
+    page_keys_ref,  # [N, C * K / 128 + 8, 128]
     blocks_ref,
     meta_ref,  # [N * _META]
     scratch,  # [N, G, 128, 128]
-    *,
+    *expand_scratch,  # `_plan_expand`'s
     chunk: int,
     width: int,
     key_bits: int,
     heads: int,
     tiles: int,
+    padded_words: int,
 ):
     """The plan of every chunk at once. The pairs are words ``(local << key
     bits | key) << token bits | token`` in [128, 128] tiles; flat index ``i``
@@ -272,8 +318,9 @@ def _plan_kernel(
     for b in range(min(7, (width - 1).bit_length())):
         up_by = functools.partial(_plan_flat_up, d=1 << b)
         shift, page_key = _plan_move(shift, page_key, 1 << b, up_by)
-    shift, page_key, pair, valid = (
-        _plan_transpose(v) for v in (shift, page_key, pair, valid.astype(jnp.int32))
+    shift, page_key, pair, valid, starts = (
+        _plan_transpose(v)
+        for v in (shift, page_key, pair, valid.astype(jnp.int32), new.astype(jnp.int32))
     )
     for b in range(7, (width - 1).bit_length()):
         if b < 14:
@@ -286,7 +333,7 @@ def _plan_kernel(
     index = (tile * _TILE + rows) * _TILE + cols  # layout B
     info = jnp.where(valid != 0, (pair & ((1 << bits) - 1)) * heads, chunk * heads)
     out_rows = width // _TILE
-    tail = (info_ref.shape[1] - out_rows, _TILE)
+    tail = (page_keys_ref.shape[1] - out_rows, _TILE)
     for i in range(n):
         num_pairs = jnp.sum(valid[i])
         num_pages = jnp.sum(new[i].astype(jnp.int32))
@@ -313,12 +360,116 @@ def _plan_kernel(
         small = bound <= _LIST_ROWS * _TILE
         pl.when(small)(functools.partial(block_list, seg_first[:1, :_LIST_ROWS]))
         pl.when(jnp.logical_not(small))(functools.partial(block_list, seg_first))
-        for ref, value, past in (
-            (info_ref, info[i], chunk * heads),
-            (page_keys_ref, jnp.where(page, page_key[i], (1 << key_bits) - 1), 0),
-        ):
-            ref[i, :out_rows] = value.reshape(flat_rows, _TILE)[:out_rows]
-            ref[i, out_rows:] = jnp.full(tail, past, jnp.int32)
+        keys_out = jnp.where(page, page_key[i], (1 << key_bits) - 1)
+        page_keys_ref[i, :out_rows] = keys_out.reshape(flat_rows, _TILE)[:out_rows]
+        page_keys_ref[i, out_rows:] = jnp.zeros(tail, jnp.int32)
+        _plan_expand(
+            tokens_hbm,
+            meta_ref,
+            *expand_scratch,
+            chunk_index=i,
+            tokens=info[i],
+            starts=starts[i] & valid[i],
+            local=jax.lax.shift_right_logical(pair[i], bits + key_bits) & valid[i],
+            index=index[0],
+            dummy=chunk * heads,
+            padded_words=padded_words,
+        )
+
+
+# Rows past a chunk's pairs in `_plan_expand`'s flat lists: a window of a tile
+# from any pair reads a row past it.
+_WINDOW_ROWS = _TILE + 8
+
+
+def _plan_expand(
+    tokens_hbm,
+    meta_ref,
+    at_ref,  # [G * 128 + _WINDOW_ROWS, 128] flat
+    word_ref,  # the same
+    stage,  # [2, 128, 128]
+    sems,  # DMA (2,)
+    *,
+    chunk_index,
+    tokens,  # [G, 128, 128] layout B: each sorted pair's token word, then dummies
+    starts,  # 1 at each page segment's first pair
+    local,  # 1 at the local segments' pairs
+    index,  # flat indices
+    dummy,
+    padded_words,
+):
+    """The chunk's block-major token list (`_plan`) into ``tokens_hbm``, up
+    to its last turn. Pair i goes to word ``PAIR_BLOCK * block + i % ...``
+    of its block (the block list's order: a segment's pairs from its first
+    block, the local blocks from the padded end of the full ones). Its
+    distance up never falls along the pairs, so tile by tile (from the first
+    pair the tile takes) each pair moves its distance bit by bit from the
+    highest, no two colliding (the reverse of a compaction), and the words
+    no pair reaches keep the dummy token."""
+    flat_rows = tokens.size // _TILE
+    valid = tokens != dummy
+    first = jnp.where(starts != 0, index, -1)
+    for b in range((tokens.size - 1).bit_length()):  # each pair's segment start
+        first = jnp.maximum(first, _plan_b_down(first, 1 << b, -1))
+    offset = (index - first) & (PAIR_BLOCK - 1)
+    opens = (valid & (offset == 0)).astype(jnp.int32)
+    block = _plan_b_exclusive_sums(opens) + opens - 1
+    full_blocks = meta_ref[_META * chunk_index + 3]
+    end = meta_ref[_META * chunk_index + 4]
+    local_gap = (full_blocks + _TURN - 1) // _TURN * _TURN - full_blocks
+    none = jnp.iinfo(jnp.int32).max
+    at = jnp.where(valid, PAIR_BLOCK * (block + local * local_gap) + offset, none)
+    at_ref[:flat_rows] = at.reshape(flat_rows, _TILE)
+    at_ref[flat_rows:] = jnp.full((_WINDOW_ROWS, _TILE), none, jnp.int32)
+    word_ref[:flat_rows] = tokens.reshape(flat_rows, _TILE)
+    word_ref[flat_rows:] = jnp.full((_WINDOW_ROWS, _TILE), dummy, jnp.int32)
+
+    shape = (_TILE, _TILE)
+    lanes = jax.lax.broadcasted_iota(jnp.int32, shape, 1)
+    flat = jax.lax.broadcasted_iota(jnp.int32, shape, 0) * _TILE + lanes
+    row0 = chunk_index * padded_words // _TILE
+
+    def copy(slot, row):
+        return pltpu.make_async_copy(
+            stage.at[slot], tokens_hbm.at[pl.ds(row, _TILE)], sems.at[slot]
+        )
+
+    def tile(t, carry):
+        base = t * _PAD_TILE
+        lo = jnp.sum((at_ref[...] < base).astype(jnp.int32))
+        row, lane = lo // _TILE, lo % _TILE
+
+        def window(ref):  # flat words [lo, lo + _PAD_TILE) of ref
+            shift = (_TILE - lane) % _TILE
+            here = pltpu.roll(ref[pl.ds(row, _TILE), :], shift, 1)
+            nxt = pltpu.roll(ref[pl.ds(row + 1, _TILE), :], shift, 1)
+            return jnp.where(lanes < _TILE - lane, here, nxt)
+
+        to = window(at_ref)
+        word = jnp.where(
+            to < base + _PAD_TILE,
+            (to - base - flat) << _WORD_BITS | window(word_ref),
+            -1,
+        )
+        for b in reversed(range((_PAD_TILE - 1).bit_length())):
+            down = _plan_b_down(word[None], 1 << b, -1)[0]
+            come = (down >= 0) & (
+                jax.lax.shift_right_logical(down, _WORD_BITS + b) & 1 == 1
+            )
+            stay = (word >= 0) & (
+                jax.lax.shift_right_logical(word, _WORD_BITS + b) & 1 == 0
+            )
+            word = jnp.where(come, down, jnp.where(stay, word, -1))
+        slot = t % 2
+        pl.when(t >= 2)(lambda: copy(slot, row0).wait())  # the source only sizes it
+        stage[slot] = jnp.where(word >= 0, word & ((1 << _WORD_BITS) - 1), dummy)
+        copy(slot, row0 + base // _TILE).start()
+        return carry
+
+    steps = pl.cdiv((end + _TURN - 1) // _TURN * _TURN_WORDS, _PAD_TILE)
+    jax.lax.fori_loop(0, steps, tile, 0)
+    for slot in range(2):
+        pl.when(steps > slot)(lambda slot=slot: copy(slot, row0).wait())
 
 
 # Rows of a block list built on its own rows when they hold it (`_plan_kernel`).
@@ -683,7 +834,7 @@ def _kernel(
     meta_ref,  # [N * _META] (`_plan`)
     # In (HBM)
     q_hbm,  # [H, N * C, D] head-major queries ([N * C, H, D] token-major)
-    info_hbm,  # [N * (C * K + _COPY_WORDS)] (`_plan`)
+    tokens_hbm,  # [N * _padded_words] block-major token words (`_plan`)
     page_keys_hbm,  # [N * (C * K + _COPY_WORDS)]
     blocks_hbm,  # [N * (C * K + _COPY_WORDS)] block words (`_plan_blocks`)
     limit_hbm,  # [N * C * H / 8] visible slots of its own page by row (`_limit_rows`)
@@ -724,12 +875,13 @@ def _kernel(
         q_vmem, q_heads, out_ref, sum_ref, out_vmem, *rest = scratch
     # out_ref [(C + 1) * H, D]: p @ v of each token and head; sum_ref the same
     # rows of its p summed by slot. blocks_smem: a block's first pair | its
-    # page segment << _PAIR_BITS. kt_vmem [_TURN, D, S]: a turn's K^T (S == D:
-    # page slots number the head dim).
+    # page segment << _PAIR_BITS. tokens_smem: the token words of _AHEAD + 1
+    # turns, turn k's at window k % (_AHEAD + 1). kt_vmem [_TURN, D, S]: a
+    # turn's K^T (S == D: page slots number the head dim).
     (
         kv_ring,
         scale_ring,
-        info_smem,
+        tokens_smem,
         page_keys_smem,
         limit_smem,
         blocks_smem,
@@ -737,6 +889,7 @@ def _kernel(
         ring_sems,
         copy_sems,
         out_sems,
+        window_sems,
     ) = rest
     chunk_id = pl.program_id(0)
     num_heads, chunk = lse_ref.shape
@@ -835,13 +988,12 @@ def _kernel(
 
     def list_counts(c):
         """Chunk c's lists and their copy counts."""
-        pairs, pages = meta_ref[_META * c], meta_ref[_META * c + 1]
+        pages = meta_ref[_META * c + 1]
         c_turns = (meta_ref[_META * c + 4] + _TURN - 1) // _TURN
         out = []
         for src, dst, words in (
-            (info_hbm, info_smem, pairs + PAIR_BLOCK),  # a block reads 16 words
             (page_keys_hbm, page_keys_smem, pages),
-            # block(j) reads word j + 1, the last turn's copies _AHEAD turns on
+            # the last turn's page copies _AHEAD turns on (and a word past them)
             (blocks_hbm, blocks_smem, (c_turns + _AHEAD) * _TURN + 1),
         ):
             out.append((src, dst, (words + _COPY_WORDS - 1) // _COPY_WORDS))
@@ -858,8 +1010,22 @@ def _kernel(
             copy_sems.at[3],
         )
 
+    windows = _AHEAD + 1
+    padded_words = tokens_hbm.shape[0] // pl.num_programs(0)
+
+    def window_copy(k, c=chunk_id):
+        """Turn k's token words of chunk c into window k % windows."""
+        slot = k % windows
+        return pltpu.make_async_copy(
+            tokens_hbm.at[pl.ds(c * padded_words + k * _TURN_WORDS, _TURN_WORDS)],
+            tokens_smem.at[pl.ds(slot * _TURN_WORDS, _TURN_WORDS)],
+            window_sems.at[slot],
+        )
+
     def start_lists(c):
         limit_copy(c).start()
+        for k in range(_AHEAD):
+            window_copy(k, c).start()
         for src, dst, count in list_counts(c):
 
             def start(i, carry, src=src, dst=dst):
@@ -880,7 +1046,7 @@ def _kernel(
         zero_accumulators()
 
     def wait_list(i, carry):
-        list_copy(info_hbm, info_smem, 0).wait()  # the source only sizes it
+        list_copy(page_keys_hbm, page_keys_smem, 0).wait()  # the source only sizes it
         return carry
 
     jax.lax.fori_loop(0, sum(n for *_, n in list_counts(chunk_id)), wait_list, 0)
@@ -989,12 +1155,6 @@ def _kernel(
     slot_lane = jax.lax.broadcasted_iota(jnp.int32, (num_heads, page_size), 1)
     scale = sm_scale * _LOG2_E
 
-    def block(j):
-        """Block j's first pair and pair count: blocks cut the pairs in order."""
-        mask = (1 << _PAIR_BITS) - 1
-        base = blocks_smem[j] & mask
-        return base, (blocks_smem[j + 1] & mask) - base
-
     def half(slot, lanes):
         """K (lanes 0) or V (lanes 1) of the page in ring slot `slot`, bf16."""
         # A page row's K and V words are adjacent (1, 128) word tiles: row
@@ -1015,17 +1175,16 @@ def _kernel(
         for copy in page_copies(slot, 0):  # the source only sizes the wait
             copy.wait()
 
-    def scores(j, r, slot=None):
-        """Block j's tokens' first rows, raw scores, pair count and page slot
-        (by default its page segment's)."""
-        base, size = block(j)
+    def scores(j, r, window, slot=None):
+        """Block j (turn block r, its words from `window`)'s tokens' first
+        rows, raw scores and page slot (by default its page segment's)."""
         if slot is None:
             slot = jax.lax.shift_right_logical(blocks_smem[j], _PAIR_BITS) & ring_mask
-        # Rows past the block's pairs take the words after them (the next
-        # page's pairs, or the dummy token's past the list) and store nothing
-        # (`add`): no per-row compare and select.
+        # Rows past the block's pairs are the dummy token's (zero queries, no
+        # visible slot, its own accumulator rows): no per-row mask anywhere.
+        at = window + r * PAIR_BLOCK
         tokens = [
-            pl.multiple_of(info_smem[base + b], word_heads) for b in range(PAIR_BLOCK)
+            pl.multiple_of(tokens_smem[at + b], word_heads) for b in range(PAIR_BLOCK)
         ]
         q = jnp.concatenate(
             [pltpu.bitcast(q_vmem[pl.ds(t, half_heads)], q_dtype) for t in tokens],
@@ -1034,9 +1193,9 @@ def _kernel(
         # Row b * H + h: token b, head h. K^T goes through VMEM, transposed on
         # the XLU: the dot reading K as transposed MXU weights ran 2-5% slower.
         kt_vmem[r] = jnp.transpose(half(slot, 0))
-        return _dot(q, kt_vmem[r], 0, interpret), tokens, size, slot
+        return _dot(q, kt_vmem[r], 0, interpret), tokens, slot
 
-    def values(raw, tokens, size, slot, masked):
+    def values(raw, tokens, slot, masked):
         """A block's softmax numerators p (local blocks: masked to the slots
         each token sees) and p @ v."""
         sk, sv = scales(slot)
@@ -1060,13 +1219,13 @@ def _kernel(
         # p's per-slot parts of the softmax sum (summed over slots once, in
         # `finish`) go to their own accumulator before p @ v is popped, so the
         # block keeps fewer rows live (2-3% a call).
-        add(sum_ref, p, tokens, size)
+        add(sum_ref, p, tokens)
         return _dot((p * sv).astype(jnp.bfloat16), half(slot, 1), 0, interpret)
 
-    def add(ref, out, tokens, size):
-        """A block's first `size` rows into their tokens' accumulator rows of
-        `ref`. Every load before any store: a page's tokens are distinct, and
-        the rows past them (which may repeat a token) store nothing."""
+    def add(ref, out, tokens):
+        """A block's rows into their tokens' accumulator rows of `ref`. Every
+        load before any store: a page's tokens are distinct, and the rows past
+        them are the dummy token's (whose rows nothing reads)."""
         parts = [(0, 0)] if second is None else [(0, 0), (second, half_heads)]
         rows_at = [
             (pl.ds(t + at, word_heads), b * num_heads + h)
@@ -1074,10 +1233,8 @@ def _kernel(
             for at, h in parts
         ]
         old = [ref[r, :] for r, _ in rows_at]
-        sizes = jnp.full((word_heads, head_dim), size, jnp.int32)
         for (r, row), acc in zip(rows_at, old):
-            new = acc + out[row : row + word_heads]
-            pltpu.store(ref.at[r, :], new, mask=sizes > row // num_heads)
+            ref[r, :] = acc + out[row : row + word_heads]
 
     # A turn: _TURN blocks, each scored, exponentiated, multiplied and added
     # in one step (the steps schedule as one region, so one block's matmuls
@@ -1085,13 +1242,20 @@ def _kernel(
     # before its first block's; a turn waits for its new pages and starts the
     # copies _AHEAD turns on in loops ahead of its steps, so no copy or wait
     # splits them.
+    def next_window(k):
+        """Wait turn k's token words, start turn k + _AHEAD's; -> its window."""
+        window_copy(k).wait()
+        window_copy(k + _AHEAD).start()
+        return k % windows * _TURN_WORDS
+
     def turn(k, carry, masked):
         first = k * _TURN
+        window = next_window(k)
         wait_pages(last_page(k - 1), last_page(k))
         start_pages(last_page(k + _AHEAD - 1), last_page(k + _AHEAD))
         for r in range(_TURN):
-            raw, tokens, size, slot = scores(first + r, r)
-            add(out_ref, values(raw, tokens, size, slot, masked), tokens, size)
+            raw, tokens, slot = scores(first + r, r, window)
+            add(out_ref, values(raw, tokens, slot, masked), tokens)
         return carry
 
     # Per-block copies, for chunks whose pages have few blocks each (a page's
@@ -1101,12 +1265,13 @@ def _kernel(
         first = k * _TURN
         base = k % (_AHEAD + 1) * _TURN
         ahead = (k + _AHEAD) % (_AHEAD + 1) * _TURN
+        window = next_window(k)
         wait_turn(base)
         for r in range(_TURN):
             start_copy(first + _AHEAD * _TURN + r, ahead + r, ahead)
         for r in range(_TURN):
-            raw, tokens, size, slot = scores(first + r, r, base + r)
-            add(out_ref, values(raw, tokens, size, slot, masked), tokens, size)
+            raw, tokens, slot = scores(first + r, r, window, base + r)
+            add(out_ref, values(raw, tokens, slot, masked), tokens)
         return carry
 
     def by_pages():
@@ -1127,6 +1292,8 @@ def _kernel(
     by_page = turns * _TURN >= _PAGE_COPY_MIN_BLOCKS * num_pages
     pl.when(by_page)(by_pages)
     pl.when(jnp.logical_not(by_page))(by_blocks)
+    for k in range(_AHEAD):  # the windows started for the turns after the last
+        window_copy(turns + k).wait()
 
     tiny = float(jnp.finfo(jnp.float32).tiny)
     token_of_row = jax.lax.broadcasted_iota(jnp.int32, (16, num_heads, head_dim), 0)
@@ -1254,7 +1421,8 @@ def _layout(q_shape, topk: int, num_keys: int, q_head_major: bool):
     most = CHUNK_TOKENS * 16 // num_heads // (1 if direct else 2)
     key_bits = max(1, (num_keys - 1).bit_length())
     most = min(most, (1 << (_PAIR_BITS - 1)) // topk, 1 << (30 - key_bits))
-    # Chunks of a multiple of 128 tokens and of whole pair-list copies.
+    # Chunks of a multiple of 128 tokens and of whole pair-list copies (a
+    # chunk's token words, chunk * word_heads, must fit `_WORD_BITS`: `_plan`).
     step = 128 * _COPY_WORDS // math.gcd(128 * topk, _COPY_WORDS)
     num_chunks = pl.cdiv(num_tokens, max(step, most // step * step))
     chunk = pl.cdiv(pl.cdiv(num_tokens, num_chunks), step) * step
@@ -1284,7 +1452,7 @@ def plan_pairs(
     selected = jnp.pad(selected, ((0, pad), (0, 0)), constant_values=-1)
     local_page = jnp.pad(local_page, (0, pad), constant_values=-1)
     local_limit = jnp.pad(local_limit, (0, pad))
-    info, page_keys, blocks, meta = _plan(
+    tokens, page_keys, blocks, meta = _plan(
         selected.reshape(num_chunks, chunk, topk),
         local_page.reshape(num_chunks, chunk),
         page_table_lib.num_keys(page_table),
@@ -1292,7 +1460,7 @@ def plan_pairs(
         interpret=interpret,
     )
     limits = _limit_rows(local_limit.astype(jnp.int32), word_heads)
-    return info, page_keys, blocks, meta, limits
+    return tokens, page_keys, blocks, meta, limits
 
 
 @functools.partial(
@@ -1383,12 +1551,13 @@ def msa_sparse_attention_lse_pairs(
             q_head_major=q_head_major,
             interpret=interpret,
         )
-    info, page_keys, blocks, meta, limits = plan
-    if info.shape != (num_chunks * (chunk * topk + _COPY_WORDS),) or meta.shape != (
+    tokens, page_keys, blocks, meta, limits = plan
+    padded_words = _padded_words(chunk, topk, page_table_lib.num_keys(page_table))
+    if tokens.shape != (num_chunks * padded_words,) or meta.shape != (
         num_chunks * _META,
     ):
         raise ValueError(
-            f"a plan of {info.shape} words, {meta.shape} meta: not {num_chunks} "
+            f"a plan of {tokens.shape} words, {meta.shape} meta: not {num_chunks} "
             f"chunks of {chunk} tokens x top-{topk}"
         )
     pad = num_chunks * chunk - num_tokens
@@ -1443,7 +1612,7 @@ def msa_sparse_attention_lse_pairs(
         + [
             pltpu.VMEM((_RING, 1, rows_per_page, packing, row_width), kv_cache.dtype),
             pltpu.VMEM((_RING, 1) + scale_cache.shape[1:], jnp.float32),
-            pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
+            pltpu.SMEM(((_AHEAD + 1) * _TURN_WORDS,), jnp.int32),
             pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
             pltpu.SMEM(((chunk + 1) * word_heads // _HEAD_ALIGN,), jnp.int32),
             # Blocks (`_plan_blocks`): a chunk's list as the plan lays it out
@@ -1453,6 +1622,7 @@ def msa_sparse_attention_lse_pairs(
             pltpu.SemaphoreType.DMA((2, _RING)),
             pltpu.SemaphoreType.DMA((4,)),
             pltpu.SemaphoreType.DMA((chunk // 128,)),
+            pltpu.SemaphoreType.DMA((_AHEAD + 1,)),
         ],
     )
     out, lse = pl.pallas_call(
@@ -1485,7 +1655,7 @@ def msa_sparse_attention_lse_pairs(
         page_table,
         meta,
         q.reshape(-1, head_dim) if direct else q,
-        info,
+        tokens,
         page_keys,
         blocks,
         limits,
