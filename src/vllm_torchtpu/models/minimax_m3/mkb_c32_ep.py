@@ -498,9 +498,6 @@ def arm_qkvn(plan: Any, layers: list, eps: list, forms: Mapping[int, EpForm], ta
     plan.ep_q_windows = windows(qb, _paddings()) if qb else ()
     if not qb:
         return 0
-    if qb != tuple(sorted(forms)):
-        raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM: ':q' must be on every C32_EP bucket or none "
-                           f"(got {list(qb)} of {sorted(forms)}): the qkvn layers fold on every EP step")
     idx = set(eps)
     count, reasons = 0, {}
     for i in eps:

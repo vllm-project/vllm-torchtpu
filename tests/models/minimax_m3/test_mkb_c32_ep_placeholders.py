@@ -47,6 +47,8 @@ _lib.define("layer(Tensor[] plan, Tensor qkv, Tensor[] rest) -> Tensor")
 _lib.define("served(Tensor qkv, Tensor[] rest) -> Tensor")
 _lib.define("served_moe(Tensor x, Tensor[] rest) -> Tensor")
 _lib.define("ep(Tensor xa, Tensor res, Tensor[] rest) -> Tensor[]")
+_lib.define("epq(Tensor xa, Tensor res, Tensor[] rest) -> Tensor[]")
+_lib.define("front(Tensor x, Tensor[] rest) -> Tensor")
 
 _N_OUT = len(mb.C32_PLAN_OUT)
 
@@ -64,6 +66,12 @@ _register("served", lambda qkv, rest: qkv[:, :H].clone(), lambda qkv, rest: qkv.
 _register("served_moe", lambda x, rest: x.clone(), lambda x, rest: torch.empty_like(x))
 _register("ep", lambda xa, res, rest: [xa.clone(), res.clone()],
           lambda xa, res, rest: [torch.empty_like(xa), torch.empty_like(res)])
+# qkvn (C32_EP_FORM ":q"): (next qkv [T, Nq], residual); its fake allocates the T rows as the real op's does
+_register("epq", lambda xa, res, rest: [xa.new_zeros((xa.shape[0], rest[-2].shape[1])), res.clone()],
+          lambda xa, res, rest: [xa.new_empty((xa.shape[0], rest[-2].shape[1])), torch.empty_like(res)])
+# the served qkv projection (reads qkv_proj's weight and scale)
+_register("front", lambda x, rest: x.new_zeros((x.shape[0], rest[0].shape[1])),
+          lambda x, rest: x.new_empty((x.shape[0], rest[0].shape[1])))
 OPS = torch.ops.mkb_c32_ep_test
 EP_CALLS = []
 
@@ -138,6 +146,7 @@ class _Attn(nn.Module):
         self.layer_id = i
         self.decode_rows = 8
         self.qkv_w = nn.Parameter(torch.randn(H, 3 * H).to(torch.bfloat16), requires_grad=False)
+        self.qkv_proj = _Lin(H, 3 * H)
         self.register_buffer("dcp_rank", torch.zeros(1, dtype=torch.int32), persistent=False)
         self.register_buffer("dcp_lane", torch.zeros(1, dtype=torch.int32), persistent=False)
         self.register_buffer("hadamard", torch.ones(D, D, dtype=torch.bfloat16), persistent=False)
@@ -436,3 +445,82 @@ def test_parse_forms_compat():
     for bad in ("48=flat@2", "x=flat", "48=flat;48=flat", "48=rh_i8@0", "64=rh_i8@4:v8", "64=rh_i8@4:v64"):
         with pytest.raises(ValueError):
             ep.parse_forms(bad)
+
+
+def _inner_q(norm_hoist):
+    """_inner with C32_EP_FORM ':q' on every EP bucket: each EP layer whose next layer is an EP layer runs that layer's
+    input norm + qkv projection (mkb_c32_ep.arm_qkvn's plan state, torch stand-in op)."""
+    inner, plan = _inner(norm_hoist)
+
+    def epq_op(xa, res, *rest):
+        EP_CALLS.append(-2)
+        assert len(rest) == len(ep.OP_ARGS) - 2 + len(ep.QKVN_ARGS)
+        return OPS.epq(xa, res, list(rest))
+
+    plan.ops[("c32ep_q", "cfg")] = epq_op
+    plan.ep_q_buckets, plan.ep_q_windows = plan.ep_buckets, plan.ep_windows
+    lys = list(inner.layers)
+    for ly, nxt in zip(lys, lys[1:]):
+        if ly.is_moe_layer and nxt.is_moe_layer:
+            plan.ep_q_by_attn[ly.self_attn.layer_id] = ("c32ep_q", "cfg")
+            ly.__dict__[ep.NEXT_ATTR] = nxt
+    return inner, plan
+
+
+def _model_forward_q(inner):
+    """model.py's loop with qkv_in (MiniMaxM3DecoderLayer.forward's C32_EP qkv_in branch): a layer whose previous
+    layer's op folded its front starts from the qkv."""
+    def fn(input_ids, positions):
+        embeds = inner.embed_tokens(input_ids)
+        positions = mb.anchor(inner, positions)
+        step = mb.begin_step(inner, positions, embeds) if mb.applies(inner, embeds.shape[0]) else None
+        hidden, residual, qkv_in = embeds, None, False
+        for layer in inner.layers:
+            attn = layer.self_attn
+            if qkv_in:
+                qkv = hidden
+            else:
+                if residual is None:
+                    residual = hidden
+                    hidden = layer.input_layernorm(hidden)
+                else:
+                    hidden, residual = layer.input_layernorm(hidden, residual)
+                qkv = OPS.front(hidden, [attn.qkv_proj.weight, attn.qkv_proj.weight_scale])
+            if step is not None and step.get("c32ep") and ep.applies(layer, step):
+                partial = mb.attn_forward(attn, step, qkv[:, :3 * H])
+                hidden, residual = ep.forward(layer, step, partial, residual)
+                qkv_in = ep.folds_next_qkv(layer, step)
+                continue
+            qkv_in = False
+            hidden = mb.attn_forward(attn, step, qkv) if step is not None else attn.served(qkv)
+            hidden, residual = layer.post_attention_layernorm(hidden, residual)
+            hidden = (layer.block_sparse_moe if layer.is_moe_layer else layer.mlp)(hidden)
+        return inner.norm(hidden, residual)[0]
+
+    return fn
+
+
+def test_c32_ep_qkvn_traces_share_inputs(env):
+    inner, plan = _inner_q(env)
+    _prebuild(inner, plan)
+    assert_same_placeholders({"c32split+NORM_STACK+C32_EP:q": _model_forward_q(inner)}, _make_args,
+                             num_tokens=NUM_TOKENS)
+
+
+def test_c32_ep_qkvn_folds_on_its_buckets(env):
+    """On the ':q' buckets every EP layer but the last runs the qkvn op, the last the plain op; elsewhere neither."""
+    inner, plan = _inner_q(env)
+    _prebuild(inner, plan)
+    fn = _model_forward_q(inner)
+    n_moe = sum(ly.is_moe_layer for ly in inner.layers)
+    for t in NUM_TOKENS:
+        EP_CALLS.clear()
+        torch._dynamo.reset()
+        args = _make_args(t)
+        torch._dynamo.mark_dynamic(args[0], 0)
+        torch._dynamo.mark_dynamic(args[1], 0)
+        torch.compile(fn, backend="eager", fullgraph=True)(*args)
+        if t in EP_BUCKETS:
+            assert EP_CALLS.count(-2) == n_moe - 1 and len(EP_CALLS) == n_moe, (t, EP_CALLS)
+        else:
+            assert not EP_CALLS, (t, EP_CALLS)
