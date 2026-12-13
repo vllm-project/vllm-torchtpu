@@ -246,6 +246,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DP_PREFIX_AFFINITY_STICKY_LOAD: float = 32.0
     VLLM_TPU_PREFIX_KEEP_SWA_TAIL: bool = True
     VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD: float = 32.0
+    VLLM_TPU_EVICT_DECODE_FIRST_MIN_LOAD: float = 32.0
     VLLM_TPU_DP_PREFIX_AFFINITY_BACKLOG_GUARD: bool = False
 
 
@@ -1629,6 +1630,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rate of the saturated, prefill-bound server above it.
     "VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD": env_nonnegative_float(
         "VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD", 32.0
+    ),
+    # SrptPrefillScheduler with its step budget by load and prefix caching:
+    # from this smoothed server-wide request load on (the load
+    # VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD reads), a finished request's cached
+    # blocks from the one holding its first generated token on go to the head
+    # of the free queue, evicted before any prompt block, until the load falls
+    # below 3/4 of it (core/decode_first_eviction.py); 0 keeps vLLM's order at
+    # every load. For clients that never send the output back verbatim (a
+    # reasoning model's template drops past thinking), where eviction binds:
+    # on DeepSeek-V4.1 AgentX, DP8 on one 2x2x1 host, above client
+    # concurrency 64.
+    "VLLM_TPU_EVICT_DECODE_FIRST_MIN_LOAD": env_nonnegative_float(
+        "VLLM_TPU_EVICT_DECODE_FIRST_MIN_LOAD", 32.0
     ),
 }
 

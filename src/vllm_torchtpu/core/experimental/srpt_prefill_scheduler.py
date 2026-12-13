@@ -51,7 +51,10 @@ finer while many requests decode. The cap never goes below what the running
 decodes need; with the FCFS policy decodes run before prefill chunks, so it
 delays prompt tokens, never decodes. ``VLLM_TPU_SRPT_LOAD_BUDGET=0`` turns it
 off. From the smoothed load ``VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD`` on, the same
-load also pauses the kept SWA tails of prefix hits (core/prefix_swa_tail.py).
+load also pauses the kept SWA tails of prefix hits (core/prefix_swa_tail.py),
+and from ``VLLM_TPU_EVICT_DECODE_FIRST_MIN_LOAD`` on, a finished request's
+cached output blocks are evicted before any prompt block
+(core/decode_first_eviction.py).
 
 Select with ``--scheduler-cls``
 ``vllm_torchtpu.core.experimental.srpt_prefill_scheduler.SrptPrefillScheduler``.
@@ -68,7 +71,7 @@ from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.core import dp_load_budget, prefix_swa_tail
+from vllm_torchtpu.core import decode_first_eviction, dp_load_budget, prefix_swa_tail
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -124,6 +127,12 @@ class SrptPrefillScheduler(AsyncScheduler):
             if self._load_budget is not None
             else 0.0
         )
+        self._decode_first_min_load = (
+            envs.VLLM_TPU_EVICT_DECODE_FIRST_MIN_LOAD
+            if self._load_budget is not None and self.cache_config.enable_prefix_caching
+            else 0.0
+        )
+        self._decode_first = False
         # Steps per token budget since the last log line.
         self._budget_steps: Counter[int] = Counter()
         self._budget_log_at = 0.0
@@ -196,6 +205,30 @@ class SrptPrefillScheduler(AsyncScheduler):
                 load,
             )
 
+    def _gate_decode_first(self) -> None:
+        """Evict finished requests' output blocks first from the smoothed load
+        VLLM_TPU_EVICT_DECODE_FIRST_MIN_LOAD on, until it falls below
+        HYSTERESIS times that. Read after this step's budget() call."""
+        limit = self._decode_first_min_load
+        if not limit:
+            return
+        assert self._load_budget is not None, "the gate reads the load board"
+        load = self._load_budget.smoothed_load
+        if load >= limit:
+            on = True
+        elif load < dp_load_budget.HYSTERESIS * limit:
+            on = False
+        else:
+            return
+        if on != self._decode_first:
+            self._decode_first = on
+            logger.info(
+                "SrptPrefillScheduler: output blocks evicted first %s at "
+                "server-wide load %.1f (smoothed)",
+                "from now" if on else "no more",
+                load,
+            )
+
     def _log_budget(self, tokens: int) -> None:
         self._budget_steps[tokens] += 1
         now = time.monotonic()
@@ -218,6 +251,16 @@ class SrptPrefillScheduler(AsyncScheduler):
         self._publish_load()
         return outputs
 
+    def _free_blocks(self, request: Request):
+        if not self._decode_first:
+            super()._free_blocks(request)
+            return
+        output = decode_first_eviction.output_blocks(self.kv_cache_manager, request)
+        super()._free_blocks(request)
+        decode_first_eviction.evict_first(
+            self.kv_cache_manager.coordinator.block_pool, output
+        )
+
     def finish_requests(self, request_ids, finished_status):
         finished = super().finish_requests(request_ids, finished_status)
         self._publish_load()
@@ -228,6 +271,7 @@ class SrptPrefillScheduler(AsyncScheduler):
         inputs = self.scheduler_config.max_num_batched_tokens
         budget = self._step_budget()
         self._gate_swa_tails()
+        self._gate_decode_first()
         if budget is not None:
             self.max_num_scheduled_tokens = min(tokens, budget)
             self.scheduler_config.max_num_batched_tokens = min(inputs, budget)

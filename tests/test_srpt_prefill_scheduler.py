@@ -675,3 +675,58 @@ def test_swa_tail_max_load_env_var(shared_model_config, monkeypatch, tmp_path):
     monkeypatch.setenv("VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD", "0")
     assert build()._swa_tail_max_load == 0.0
     assert "VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+
+def test_decode_first_from_high_load(shared_model_config, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        "vllm_torchtpu.core.decode_first_eviction.output_blocks",
+        lambda manager, request: calls.append(("output", request.request_id)) or [7],
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.core.decode_first_eviction.evict_first",
+        lambda pool, blocks: calls.append(("evict", blocks)),
+    )
+    scheduler, hasher = _build_real_scheduler(shared_model_config)
+    # Off without a load board.
+    assert scheduler._decode_first_min_load == 0.0
+    scheduler._load_budget = _HeldLoad()
+    scheduler._decode_first_min_load = 32.0
+    states = []
+    # On from 32, off below 24, left alone between.
+    for i, load in enumerate((10.0, 32.0, 40.0, 24.0, 23.9, 30.0)):
+        scheduler._load_budget.smoothed_load = load
+        request_id = f"req{i}"
+        scheduler.add_request(_make_real_request(request_id, 40, hasher, seed=i))
+        scheduler.schedule()
+        states.append(scheduler._decode_first)
+        scheduler.finish_requests(request_id, RequestStatus.FINISHED_ABORTED)
+        assert request_id not in scheduler.requests
+    assert states == [False, True, True, True, False, False]
+    assert calls == [
+        (kind, blocks)
+        for i in (1, 2, 3)
+        for kind, blocks in (("output", f"req{i}"), ("evict", [7]))
+    ]
+
+
+def test_decode_first_min_load_env_var(shared_model_config, monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "vllm_torchtpu.core.dp_load_budget.block_path",
+        lambda pc: str(tmp_path / "board"),
+    )
+
+    def build():
+        dp = ParallelConfig(
+            data_parallel_size=2, data_parallel_size_local=2, data_parallel_rank_local=0
+        )
+        return _build_real_scheduler(
+            shared_model_config, parallel_config=dp, expert_parallel=True
+        )[0]
+
+    assert build()._decode_first_min_load == 32.0
+    monkeypatch.setenv("VLLM_TPU_EVICT_DECODE_FIRST_MIN_LOAD", "0")
+    assert build()._decode_first_min_load == 0.0
+    assert (
+        "VLLM_TPU_EVICT_DECODE_FIRST_MIN_LOAD" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    )
