@@ -88,9 +88,17 @@ class Topology:
 
     @property
     def topology_name(self) -> str:
+        if self.pp > 1 and self.ptp > 1:
+            if self.pcp == 1:
+                return f"pp{self.pp}tp{self.ptp}_prefill"
+            return f"pp{self.pp}pcp{self.pcp}tp{self.ptp}_prefill"
         if self.pp > 1:
             return f"pp{self.pp}pcp{self.pcp}_prefill"
         return f"pcp{self.pcp}tp{self.ptp}_prefill"
+
+    def stage_of(self, rank: int) -> int:
+        """The pipeline stage of a producer transfer rank (stage-major)."""
+        return rank // (self.pcp * self.ptp)
 
     def stage_layers(self, stage: int) -> list[int]:
         first = stage * self.layers_per_stage
@@ -151,6 +159,33 @@ HALF_PP2_PCP8 = Topology(
 )
 # One KV head replicated over the producer's TP2 and the decode's two DCP
 # groups: each source replica ships the FA copy of one group.
+# The 2.4T prefill layouts on one 32-device slice, feeding TP32 x DCP4
+# decode: TP4 x PCP2 x PP4 (p800) and TP8 x PP4. Both carry the MTP draft
+# layer on the last stage, and both decode and prefill use 384-token blocks.
+P800_TO_TP32_DCP4 = Topology(
+    pp=4,
+    pcp=2,
+    ptp=4,
+    dtp=32,
+    dcp=4,
+    kv_heads=4,
+    key_heads=16,
+    value_heads=128,
+    dst_block=384,
+    mtp=True,
+)
+PP4_TP8_TO_TP32_DCP4 = Topology(
+    pp=4,
+    pcp=1,
+    ptp=8,
+    dtp=32,
+    dcp=4,
+    kv_heads=4,
+    key_heads=16,
+    value_heads=128,
+    dst_block=384,
+    mtp=True,
+)
 PCP4_TP2_ONE_KV_HEAD = Topology(
     pp=1,
     pcp=4,
@@ -384,6 +419,8 @@ def _environment(monkeypatch, topo: Topology, per_layer_tags: bool) -> None:
     _set_env("TPU_RAIDEN_DST_SHARDS", topo.dtp)
     _set_env("TPU_RAIDEN_CONTROLLER_ADDRESS", CONTROLLER)
     _set_env("TPU_RAIDEN_POOL_TAGS_PER_LAYER", per_layer_tags)
+    _set_env("TPU_USE_RAIDEN_KV_CACHE_MANAGER", True)
+    _set_env("TPU_RAIDEN_QWEN35_ADMISSION", True)
     # The unified pool's manifest rejects the QK pair-blocked layout.
     _set_env("TPU_GDN_CONV_QK_PAIR_LAYOUT", False)
 
@@ -480,9 +517,9 @@ def _produce(monkeypatch, topo: Topology, num_tokens: int, per_layer_tags: bool)
                     patch("vllm_torchtpu.distributed.pcp.get_pcp_rank", return_value=p),
                 ):
                     rank = worker._local_raiden_transfer_rank()
-                    expected_rank = (
-                        stage * topo.pcp + p if topo.pp > 1 else p * topo.ptp + t
-                    )
+                    # Stage-major, then the stage's PCP-major, TP-minor rank
+                    # order: the producer's own vLLM rank.
+                    expected_rank = (stage * topo.pcp + p) * topo.ptp + t
                     assert rank == expected_rank
                     worker._validate_stage3_transfer_parallelism(topo.units)
                     unit = _unit(worker._raiden_work_unit_fields(rank))
@@ -872,6 +909,44 @@ def test_pcp16_tp2_to_tp32_dcp8_oracle(monkeypatch, num_tokens, per_layer_tags):
 @pytest.mark.parametrize("num_tokens", TOKENS)
 def test_pp2_pcp2_to_tp4_dcp2_oracle(monkeypatch, num_tokens):
     _run_oracle(monkeypatch, PP2_PCP2, num_tokens, True)
+
+
+@pytest.mark.parametrize(
+    "topo",
+    [P800_TO_TP32_DCP4, PP4_TP8_TO_TP32_DCP4],
+    ids=["pp4pcp2tp4", "pp4tp8"],
+)
+@pytest.mark.parametrize("num_tokens", TOKENS)
+def test_pp_tp_to_tp32_dcp4_oracle(monkeypatch, topo, num_tokens):
+    registrations, transfer = _run_oracle(monkeypatch, topo, num_tokens, True)
+    assert len(transfer["src_units"]) == 32
+    assert len(transfer["dst_units"]) == 32
+    gdn_degree = topo.pcp * topo.ptp
+    fan_out = topo.dtp // gdn_degree
+    draft_layer = topo.pp * topo.layers_per_stage
+    fa_senders = set()
+    for unit, entries in registrations.items():
+        rank = _unit_rank(unit)
+        stage = topo.stage_of(rank)
+        p, t = divmod(rank % gdn_degree, topo.ptp)
+        # Each unit declares only its own stage's layers, the draft layer
+        # only on the last stage.
+        layers = {split_layer_tag(entry.tag)[1] for entry in entries}
+        assert layers <= set(topo.stage_layers(stage))
+        if draft_layer in layers:
+            assert stage == topo.pp - 1
+        # GDN heads follow the (TP, PCP) state axis and fan out to the
+        # destinations holding a subset of them.
+        head_rank = t * topo.pcp + p
+        for entry in entries:
+            if class_tag(entry.tag).startswith("gdn."):
+                assert {span.dst_unit_ordinal for span in entry.spans} == set(
+                    range(fan_out * head_rank, fan_out * (head_rank + 1))
+                )
+            elif entry.spans:
+                fa_senders.add(t)
+    # Every source TP replica of a KV head ships one decode DCP group's copy.
+    assert fa_senders == set(range(topo.ptp))
 
 
 @pytest.mark.parametrize(
