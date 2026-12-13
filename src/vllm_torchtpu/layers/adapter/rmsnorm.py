@@ -1168,8 +1168,10 @@ class TpuRMSNorm(RMSNorm):
             nqp = (self._nqp_lnw, self._nqp_w, self._nqp_ws)
             if residual is None:
                 out = _retain_buffers(out, *nqp)
-            else:
+            elif self._nqp_emit_y:
                 out = (_retain_buffers(out[0], *nqp), out[1])
+            else:  # y is dead without emit_y: lift on the new residual
+                out = (out[0], _retain_buffers(out[1], *nqp))
         if self._router_slot is not None and self._router_slot.value is None:
             y = out if residual is None else out[0]
             self._router_slot.value = torch.nn.functional.linear(
