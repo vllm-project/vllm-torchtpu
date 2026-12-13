@@ -738,6 +738,10 @@ def ragged_paged_attention(
             `lax.cond` on its sequence range. Defaults to False: DECODE and
             MIXED both run on every call. One conditional per attention layer
             changes how XLA schedules and places the whole compiled step.
+            TODO(tracking issue to be filed): make the skip the default and
+            remove this argument once a TPU run shows, for each model, chip
+            and KV layout batched RPA serves, step times no slower and eval
+            scores within noise with it; remove the skip if it does not.
         cp_group_size: Size of the context parallelism (CP) group. KV cache is
             sharded across devices in this group. Defaults to None.
         cp_rank: Rank of the current device within the CP group, which determine
@@ -964,6 +968,19 @@ def ragged_paged_attention(
         kv_new_lens = q_lens
         q_offsets = global_kv_cache_lens
 
+    def kernel_cfgs(mode: configs.RpaCase) -> configs.RpaConfigs:
+        if mode == configs.RpaCase.DECODE:
+            effective_blocks = decode_block_sizes or default_decode
+        else:
+            effective_blocks = prefill_block_sizes or default_prefill
+        return configs.RpaConfigs(
+            block=effective_blocks,
+            model=model_cfgs,
+            serve=serve_cfgs,
+            vmem_limit_bytes=vmem_limit_bytes,
+            mode=mode,
+        )
+
     def run_rpa_kernel(
         mode: configs.RpaCase,
         o_hbm_alias_q_hbm: jax.Array,
@@ -971,18 +988,7 @@ def ragged_paged_attention(
         lse_hbm_in: jax.Array | None,
         dist: jax.Array = distribution,
     ):
-        if mode == configs.RpaCase.DECODE:
-            effective_blocks = decode_block_sizes or default_decode
-        else:
-            effective_blocks = prefill_block_sizes or default_prefill
-
-        cfgs = configs.RpaConfigs(
-            block=effective_blocks,
-            model=model_cfgs,
-            serve=serve_cfgs,
-            vmem_limit_bytes=vmem_limit_bytes,
-            mode=mode,
-        )
+        cfgs = kernel_cfgs(mode)
         cfgs.validate_inputs(
             q=queries,
             k=keys,
@@ -991,7 +997,7 @@ def ragged_paged_attention(
             kv_lens=kv_lens,
             page_indices=page_indices,
             cu_q_lens=cu_q_lens,
-            distribution=dist,
+            distribution=distribution,
         )
         need = configs.worst_case_schedule_chunks(cfgs)
         if need > configs.MAX_SCHEDULE_CHUNKS:
@@ -1047,12 +1053,8 @@ def ragged_paged_attention(
             lse_out = None
         return o_out, kv_out, lse_out
 
-    # With skip_empty_mixed, a call of at most decode_query_size tokens runs
-    # DECODE alone over every sequence, and any other call skips MIXED at run
-    # time (lax.cond) when its sequence range is empty. Otherwise DECODE and
-    # MIXED both run on every call. The conditional, one per attention layer,
-    # changes how XLA schedules and places the whole compiled step, which can
-    # change the rounding of other ops in the step; so it is opt-in.
+    # skip_empty_mixed: DECODE alone over every sequence for a call of decode
+    # size, otherwise MIXED only when its sequence range holds a sequence.
     effective_decode_blocks = decode_block_sizes or default_decode
     if (
         skip_empty_mixed
@@ -1075,37 +1077,16 @@ def ragged_paged_attention(
         o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
             configs.RpaCase.DECODE, q_hbm, kv_cache, lse_hbm_init
         )
-        # Skip the MIXED call when its sequence range
-        # [distribution[0], distribution[2]) (`configs.RpaConfigs.seq_range`)
-        # is empty.
-        if return_lse:
-
-            def _do_mixed_lse(args):
-                o_in, kv_in, lse_in = args
-                return run_rpa_kernel(configs.RpaCase.MIXED, o_in, kv_in, lse_in)
-
-            o_hbm_alias_q_hbm, kv_cache, lse_hbm = jax.lax.cond(
-                distribution[0] < distribution[2],
-                _do_mixed_lse,
-                lambda args: args,
-                (o_hbm_alias_q_hbm, kv_cache, lse_hbm),
-            )
-        else:
-
-            def _do_mixed(args):
-                o_in, kv_in = args
-                o_out, kv_out, _ = run_rpa_kernel(
-                    configs.RpaCase.MIXED, o_in, kv_in, None
-                )
-                return o_out, kv_out
-
-            o_hbm_alias_q_hbm, kv_cache = jax.lax.cond(
-                distribution[0] < distribution[2],
-                _do_mixed,
-                lambda args: args,
-                (o_hbm_alias_q_hbm, kv_cache),
-            )
-            lse_hbm = None
+        mixed_start, mixed_end = kernel_cfgs(configs.RpaCase.MIXED).seq_range(
+            distribution
+        )
+        # lse_hbm is None without return_lse, and run_rpa_kernel returns None.
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm = jax.lax.cond(
+            jax.lax.lt(mixed_start, mixed_end),
+            lambda args: run_rpa_kernel(configs.RpaCase.MIXED, *args),
+            lambda args: args,
+            (o_hbm_alias_q_hbm, kv_cache, lse_hbm),
+        )
 
     num_q_heads_per_kv_head = num_q_heads // num_kv_heads
     if return_raw_output:
