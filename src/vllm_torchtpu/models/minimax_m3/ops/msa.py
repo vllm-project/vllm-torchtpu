@@ -592,7 +592,8 @@ def _gather_group_rows(
     `msa_dcp_gather.routes` gives to `route`. With ``q`` (this rank's query
     heads ``[T, Hl, D]``, `gather_op` from ``_get_dcp_rows_gather_op(dcp,
     True)`` on a Pallas step whose tokens split over the replicas) the same
-    call also gathers the group's heads ``[T, dcp * Hl, D]``, returned last."""
+    call also gathers the group's heads ``[T, dcp * Hl, D]`` (a head-major
+    view), returned last."""
     num_tokens, _, head_dim = tensors[0].shape
     n = len(tensors)
     pallas = gather_op is not None and msa_dcp_gather.routes(route, num_tokens)
@@ -614,9 +615,13 @@ def _gather_group_rows(
         if q is None:
             parts = gather_op(dcp_rank, mine[0].contiguous())  # [dcp, part, n * D]
         else:
-            parts, q_parts = gather_op(dcp_rank, mine[0].contiguous(), q.contiguous())
-            # [dcp, T, Hl, D] -> [T, dcp * Hl, D]
-            q_all = (q_parts.transpose(0, 1).reshape(num_tokens, -1, q.shape[2]),)
+            # The heads cross head-major, the layout the rope kernel writes
+            # and the attention reads: [dcp, Hl, T, D] is the group's
+            # [dcp * Hl, T, D] with no relayout copy on either side.
+            parts, q_parts = gather_op(
+                dcp_rank, mine[0].contiguous(), q.transpose(0, 1).contiguous()
+            )
+            q_all = (q_parts.reshape(-1, num_tokens, q.shape[2]).transpose(0, 1),)
     else:
         rows = rows.view(reps, part, n, head_dim)
         mine = torch.index_select(rows, 0, dcp_rank % reps)
