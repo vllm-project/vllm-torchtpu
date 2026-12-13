@@ -99,12 +99,12 @@ def _slice_mean_square(x_ref, r_ref, ro_ref, sum_ref, rows):
 
 def _slice_norm(x_ref, sum_ref, w_ref, rows, cols, inv_rms, dtype):
     """``y`` of one column group of a slice; ``s`` comes from ``sum_ref``, or
-    from ``x`` itself without a residual."""
+    from ``x`` itself without a residual. The weight multiply runs in
+    ``dtype``: a bf16 x bf16 product is exact in f32, so one bf16 rounding
+    of it is the f32 multiply's ``bf16(f32(normed) * f32(w))``."""
     s = x_ref[rows, cols].astype(jnp.float32) if sum_ref is None else sum_ref[:, cols]
     normed = (s * inv_rms).astype(dtype)
-    return (normed.astype(jnp.float32) * w_ref[:, cols].astype(jnp.float32)).astype(
-        dtype
-    )
+    return normed * w_ref[:, cols].astype(dtype)
 
 
 def _row_peak(peak, a):
@@ -299,9 +299,9 @@ def _sliced_quant_kernel(
         for cols in groups:
             y = _slice_norm(x_ref, sum_ref, w_ref, rows, cols, inv_rms, x_ref.dtype)
             y_ref[y_rows, cols] = y
-            peak = _row_peak(peak, jnp.abs(y.astype(jnp.float32)))
+            peak = _row_peak(peak, jnp.abs(y))
         assert peak is not None
-        amax = jnp.max(peak, axis=-1, keepdims=True)
+        amax = jnp.max(peak, axis=-1, keepdims=True).astype(jnp.float32)
         scale = _shared_row_scale(amax, q_max)
         sc_ref[rows, :] = jnp.broadcast_to(scale, (slice_rows, SCALE_LANES))
         for cols in groups:
