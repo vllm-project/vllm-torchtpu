@@ -342,15 +342,23 @@ def _tpu_config_vllm_config(**overrides):
     return SimpleNamespace(**values)
 
 
+@pytest.mark.parametrize("architecture", ["Olmo35ForCausalLM", "Olmo3MoeForCausalLM"])
+def test_unified_pool_is_the_default_layout(monkeypatch, architecture):
+    """Both config formats run on the unified pool unless the env var says no."""
+    monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+    assert gdn_pool_layout.unified_kv_layout_enabled_for_architecture(architecture)
+    monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")
+    assert not gdn_pool_layout.unified_kv_layout_enabled_for_architecture(architecture)
+
+
 @pytest.mark.parametrize("enable_prefix_caching", [False, True], ids=["off", "on"])
 @pytest.mark.parametrize("unified", [False, True], ids=["compact", "unified_pool"])
 def test_tpu_config_keeps_prefix_caching_only_with_the_unified_pool(
     monkeypatch, unified, enable_prefix_caching
 ):
-    """vLLM enables prefix caching by default. The compact layout (the
-    default) cannot cache the KDA state, so the hook turns prefix caching off
-    instead of failing, with a warning; with the unified pool it keeps what
-    was asked for, and never turns caching on by itself."""
+    """The compact layout cannot cache the KDA state, so the hook turns prefix
+    caching off there with a warning instead of failing; with the unified pool
+    it keeps what was asked for, and never turns caching on by itself."""
     monkeypatch.setattr(
         gdn_pool_layout,
         "unified_kv_layout_enabled_for_architecture",

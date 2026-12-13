@@ -361,8 +361,8 @@ class TPUOlmo35Config(VerifyAndUpdateConfig):
         if cache_config.enable_prefix_caching and not unified:
             logger.warning(
                 "OLMo 3.5 on TPU caches prefixes only with the unified block "
-                "pool; turning prefix caching off. Set "
-                "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=1 to enable it, or pass "
+                "pool; turning prefix caching off. Unset "
+                "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0 to enable it, or pass "
                 "--no-enable-prefix-caching to silence this."
             )
             cache_config.enable_prefix_caching = False
