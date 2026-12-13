@@ -380,7 +380,9 @@ def _pack_latent_op(kv_offset: int, kv_rank: int, rope_dim: int) -> Any:
     if op is not None:
         return op
 
-    def fn(qkv, inv_rms, norm_weight, cos_sin):
+    def fn(
+        qkv: jax.Array, inv_rms: jax.Array, norm_weight: jax.Array, cos_sin: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
         return pack_latent.pack_latent(
             qkv,
             inv_rms,
