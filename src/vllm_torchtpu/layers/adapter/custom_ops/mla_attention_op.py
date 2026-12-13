@@ -111,6 +111,7 @@ from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
     PREQUANT_ATTR,
     WEIGHT_FLIPPED_ATTR,
+    NormQkvaOutput,
     PrequantSlot,
     _fp8_linear_pallas_hbm_pinned_jax,
     _fp8_linear_pallas_jax,
@@ -4105,6 +4106,12 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             if envs.TPU_MLA_PACK_LATENT and self.is_sparse and q_lora_rank is not None
             else None
         )
+        # The same words from TPU_PREFILL_NORM_QKVA's separate kv columns.
+        self._pack_latent_tail = (
+            None
+            if self._pack_latent is None
+            else _pack_latent_op(0, kv_lora_rank, qk_rope_head_dim)
+        )
         # Layers that run their own indexer: its wq_b reads q_c.
         self._qa_norm_quant = (
             _qa_norm_quant_op(self.q_a_layernorm.variance_epsilon)
@@ -4278,29 +4285,49 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         permute_linear_output_channels(kv_layer, kv_index)
         self._rope_neox_permuted = True
 
-    def _qkv_a_proj(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """`fused_qkv_a_proj(hidden_states)`, or under TPU_PREFILL_NORM_QKVA
-        the output the input norm already computed, left in the projection's
-        PREQUANT slot (rmsnorm.arm_prequant)."""
+    def pack_latent_tail_cols(self) -> int:
+        """The trailing qkv_a columns TPU_PREFILL_NORM_QKVA emits as their
+        own array for `_pack_latent_words` (0: none). Where XLA fusions read
+        the q columns, XLA may tile the output for them and relayout all of it
+        for pack_latent; the kv columns on their own take pack_latent's tiling.
+        Where a Pallas kernel reads q (`_qa_norm_quant`), both want one."""
+        if (
+            self._pack_latent is None
+            or self.gate_is_fused
+            or self._qa_norm_quant is not None
+        ):
+            return 0
+        return self.kv_lora_rank + self.qk_rope_head_dim
+
+    def _qkv_a_proj(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """`(fused_qkv_a_proj(hidden_states), None)`, or under
+        TPU_PREFILL_NORM_QKVA the output the input norm already computed, left
+        in the projection's PREQUANT slot (rmsnorm.arm_prequant), and its kv
+        columns (`pack_latent_tail_cols`)."""
         proj = self.fused_qkv_a_proj
         assert proj is not None
         slot = getattr(proj, PREQUANT_ATTR, None)
         fused = None if slot is None else slot.value
-        if fused is not None and len(fused) == 1:
+        if isinstance(fused, NormQkvaOutput):
             slot.value = None
             # The other buckets' matmul reads these; lift them here too.
-            return _retain_buffers(fused[0], proj.weight, proj.weight_scale)
-        return proj(hidden_states)[0]
+            qkv = _retain_buffers(fused.qkv, proj.weight, proj.weight_scale)
+            return qkv, fused.kv
+        return proj(hidden_states)[0], None
 
     def _pack_latent_words(
         self,
         qkv_lora: torch.Tensor | None,
         positions: torch.Tensor,
         llama_4_scaling: torch.Tensor | None,
+        kv_tail: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """TPU_MLA_PACK_LATENT: the step's (nope, rope) SparseCore cache words
-        from the q/kv_a projection output, in one kernel, or None where it does
-        not apply. The rms statistic stays XLA's (`rms_norm`'s own ops)."""
+        from the q/kv_a projection output (or its kv columns `kv_tail`), in one
+        kernel, or None where it does not apply. The rms statistic stays XLA's
+        (`rms_norm`'s own ops)."""
         op = getattr(self, "_pack_latent", None)
         takes_words = getattr(self.mla_attn.impl, "takes_packed_latent", None)
         if (
@@ -4332,14 +4359,18 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         ):
             return None
         assert self.q_lora_rank is not None
-        kv_c = qkv_lora[:, self.q_lora_rank : self.q_lora_rank + self.kv_lora_rank]
+        if kv_tail is None:
+            src, kv_offset = qkv_lora, self.q_lora_rank
+        else:
+            op, src, kv_offset = self._pack_latent_tail, kv_tail, 0
+        kv_c = src[:, kv_offset : kv_offset + self.kv_lora_rank]
         x = kv_c.to(torch.float32)
         variance = x.pow(2).mean(dim=-1, keepdim=True)
         inv_rms = torch.rsqrt(variance + self.kv_a_layernorm.variance_epsilon)
         cos_sin = self.rotary_emb._match_cos_sin_cache_dtype(qkv_lora).index_select(
             0, positions.flatten()
         )
-        return op(qkv_lora, inv_rms, self.kv_a_layernorm.weight, cos_sin)
+        return op(src, inv_rms, self.kv_a_layernorm.weight, cos_sin)
 
     def _qa_norm_quant_q(
         self, qkv_lora: torch.Tensor, index_kw: dict[str, Any]
@@ -4703,6 +4734,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         q_c = None
         q = None
         qkv_lora = None
+        kv_tail = None
         kv_lora = None
         kv_c_normed = None
         k_pe = None
@@ -4768,7 +4800,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                     )
                     qkv_lora = None
                 else:
-                    qkv_lora = self._qkv_a_proj(hidden_states)
+                    qkv_lora, kv_tail = self._qkv_a_proj(hidden_states)
                 if (
                     token_split is not None
                     and envs.TPU_PREFILL_LATENT_NORMS_LOCAL
@@ -4791,6 +4823,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                     qkv_lora = None
                 elif token_split is not None and self._reads_indexer_keys():
                     assert self.indexer is not None
+                    kv_tail = None
                     qkv_lora, index_kw["kw"] = token_split.gather_columns(
                         positions.shape[0],
                         qkv_lora,
@@ -4799,6 +4832,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                         )[0],
                     )
                 elif token_split is not None:
+                    kv_tail = None
                     (qkv_lora,) = token_split.gather_columns(
                         positions.shape[0], qkv_lora
                     )
@@ -4975,7 +5009,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 q = self.q_proj(hidden_states)[0]
 
             latent_words = (
-                self._pack_latent_words(qkv_lora, positions, llama_4_scaling)
+                self._pack_latent_words(qkv_lora, positions, llama_4_scaling, kv_tail)
                 if kv_c_normed is None
                 else None
             )

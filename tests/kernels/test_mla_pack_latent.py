@@ -163,7 +163,45 @@ def test_interpret_matches_served_graph(tokens):
     assert _differing(got, want) == [0, 0]
 
 
+def _tail_words(qkv, w, cos_sin, interpret=False):
+    """The kernel on the projection's kv columns alone (TPU_PREFILL_NORM_QKVA
+    emits them as their own array), the statistic from that array too."""
+    kv = qkv[:, Q_RANK:]
+    x = kv[:, :KV_RANK].astype(jnp.float32)
+    inv = jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + EPS)
+    return pack_latent.pack_latent(
+        kv,
+        inv,
+        w,
+        cos_sin,
+        kv_offset=0,
+        kv_rank=KV_RANK,
+        rope_dim=ROPE,
+        interpret=interpret,
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tokens", [512, 1024, 2048, 2560, 3072, 3584, 4096])
+def test_bitwise_kv_tail_glm52(tpu, tokens):
+    operands = _operands(tokens, seed=tokens)
+    want = _served_jit(_served_words, *operands)
+    got = _served_jit(_tail_words, *operands)
+    assert _differing(got, want) == [0, 0]
+
+
+@pytest.mark.parametrize("tokens", [512, 1024])
+def test_interpret_kv_tail_matches_full(tokens):
+    if _on_tpu():
+        pytest.skip("interpret mode is a host-only check")
+    qkv, w, cos_sin = _operands(tokens, seed=tokens)
+    full = _served_jit(lambda *a: _kernel_words(*a, interpret=True), qkv, w, cos_sin)
+    tail = _served_jit(lambda *a: _tail_words(*a, interpret=True), qkv, w, cos_sin)
+    assert _differing(tail, full) == [0, 0]
+
+
 def test_supports():
+    assert pack_latent.supports(4096, KV_RANK + ROPE, 0, KV_RANK, ROPE)
     assert pack_latent.supports(4096, WIDTH, Q_RANK, KV_RANK, ROPE)
     assert not pack_latent.supports(4000, WIDTH, Q_RANK, KV_RANK, ROPE)
     assert not pack_latent.supports(4096, WIDTH, Q_RANK, KV_RANK, 2 * ROPE)

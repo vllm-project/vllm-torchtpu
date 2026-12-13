@@ -45,13 +45,23 @@ def supports(rows: int, hidden: int, block_rows: int = BLOCK_ROWS) -> bool:
 
 
 def _kernel(
-    *refs, eps: float, emit_y: bool, q_max: float, slice_rows: int, n_blocks: int
+    *refs,
+    eps: float,
+    emit_y: bool,
+    kv_cols: int,
+    q_max: float,
+    slice_rows: int,
+    n_blocks: int,
 ):
     x_ref, r_ref, lnw_ref, ws_ref, w_hbm = refs[:5]
-    if emit_y:
-        y_ref, ro_ref, o_ref, w_v, xq_v, sc_ref, sum_ref, w_sem = refs[5:]
-    else:
-        ro_ref, o_ref, w_v, xq_v, sc_ref, sum_ref, y_ref, w_sem = refs[5:]
+    refs = list(refs[5:])
+    y_ref = refs.pop(0) if emit_y else None
+    ro_ref, o_ref = refs.pop(0), refs.pop(0)
+    kv_ref = refs.pop(0) if kv_cols else None
+    w_v, xq_v, sc_ref, sum_ref = refs[:4]
+    if not emit_y:
+        y_ref = refs[4]
+    w_sem = refs[-1]
     i = pl.program_id(0)
     w_copy = pltpu.make_async_copy(w_hbm, w_v, w_sem.at[0])
 
@@ -104,11 +114,14 @@ def _kernel(
         )
         acc = acc * sc_ref[take, :, 0:1]
         acc = acc * ws_ref[...]
-        o_ref[...] = acc.astype(o_ref.dtype)
+        out = acc.astype(o_ref.dtype)
+        o_ref[...] = out
+        if kv_ref is not None:
+            kv_ref[...] = out[:, out.shape[1] - kv_cols :]
 
 
 @functools.partial(
-    jax.jit, static_argnames=("eps", "emit_y", "block_rows", "interpret")
+    jax.jit, static_argnames=("eps", "emit_y", "kv_cols", "block_rows", "interpret")
 )
 def fused_norm_qkva_prefill(
     x: jax.Array,
@@ -119,16 +132,25 @@ def fused_norm_qkva_prefill(
     *,
     eps: float,
     emit_y: bool = False,
+    kv_cols: int = 0,
     block_rows: int = BLOCK_ROWS,
     interpret: bool = False,
 ):
-    """Returns ``(y | None, qkv [rows, n] bf16, new_residual)``: bit for bit
-    ``fused_add_rms_norm_quant`` followed by ``xla_prequantized_matmul`` on
-    the ``[hidden, n]`` fp8 weight ``w_q`` with per-channel scale ``w_s``."""
+    """Returns ``(y | None, qkv [rows, n] bf16, new_residual, kv | None)``:
+    bit for bit ``fused_add_rms_norm_quant`` followed by
+    ``xla_prequantized_matmul`` on the ``[hidden, n]`` fp8 weight ``w_q`` with
+    per-channel scale ``w_s``. ``kv_cols > 0`` also emits ``qkv[:, -kv_cols:]``
+    as its own array, for consumers that want another HBM tiling than the q
+    columns' (an XLA relayout copy of all of ``qkv`` otherwise)."""
     rows, hidden = x.shape
     n = w_q.shape[1]
-    if not supports(rows, hidden, block_rows) or w_q.shape[0] != hidden:
-        raise ValueError(f"{x.shape=} {w_q.shape=} {block_rows=}")
+    if (
+        not supports(rows, hidden, block_rows)
+        or w_q.shape[0] != hidden
+        or not 0 <= kv_cols < n
+        or (kv_cols and (n - kv_cols) % 128)
+    ):
+        raise ValueError(f"{x.shape=} {w_q.shape=} {block_rows=} {kv_cols=}")
     slice_rows = norm.SLICE_ROWS
     n_blocks = rows // block_rows
     q_max = float(jnp.finfo(w_q.dtype).max)
@@ -144,6 +166,9 @@ def fused_norm_qkva_prefill(
     out_specs.append(pl.BlockSpec((block_rows, n), out_row))
     out_shape = [jax.ShapeDtypeStruct((rows, hidden), x.dtype)] * (2 if emit_y else 1)
     out_shape.append(jax.ShapeDtypeStruct((rows, n), jnp.bfloat16))
+    if kv_cols:
+        out_specs.append(pl.BlockSpec((block_rows, kv_cols), out_row))
+        out_shape.append(jax.ShapeDtypeStruct((rows, kv_cols), jnp.bfloat16))
     scratch = [
         pltpu.VMEM((n, hidden), w_q.dtype),
         pltpu.VMEM((2, block_rows, hidden), w_q.dtype),
@@ -158,6 +183,7 @@ def fused_norm_qkva_prefill(
             _kernel,
             eps=eps,
             emit_y=emit_y,
+            kv_cols=kv_cols,
             q_max=q_max,
             slice_rows=slice_rows,
             n_blocks=n_blocks,
@@ -177,7 +203,8 @@ def fused_norm_qkva_prefill(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=60 * 1024 * 1024,
         ),
-        name=f"fused_norm_qkva_prefill_y{int(emit_y)}_b{block_rows}_h{hidden}_n{n}",
+        name=f"fused_norm_qkva_prefill_y{int(emit_y)}_b{block_rows}_h{hidden}_n{n}"
+        + (f"_kv{kv_cols}" if kv_cols else ""),
         interpret=interpret,
     )(
         x,
@@ -186,6 +213,7 @@ def fused_norm_qkva_prefill(
         w_s.reshape(1, n).astype(jnp.float32),
         w_q.T,
     )
+    kv = outs[-1] if kv_cols else None
     if emit_y:
-        return outs[0], outs[2], outs[1]
-    return None, outs[1], outs[0]
+        return outs[0], outs[2], outs[1], kv
+    return None, outs[1], outs[0], kv

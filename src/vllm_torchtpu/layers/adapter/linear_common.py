@@ -1,6 +1,6 @@
 from collections.abc import Callable
 from threading import Lock
-from typing import cast
+from typing import NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -102,6 +102,14 @@ class PrequantSlot:
 
     def __init__(self) -> None:
         self.value = None
+
+
+class NormQkvaOutput(NamedTuple):
+    """TPU_PREFILL_NORM_QKVA's PREQUANT slot payload: the projection output,
+    and its trailing kv columns as their own array (or None)."""
+
+    qkv: torch.Tensor
+    kv: torch.Tensor | None
 
 
 def _get_x_q_dtype(w_q_dtype: jnp.dtype) -> jnp.dtype:

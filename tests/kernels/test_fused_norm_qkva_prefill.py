@@ -58,9 +58,16 @@ def _incumbent(x, r, w, w_q, w_s, emit_y, interpret=False):
     return y, xla_prequantized_matmul(x_q, scale, w_q, w_s, jnp.bfloat16), res
 
 
+KV_COLS = 576  # GLM-5.2's kv latent + rope key, after the 2048 q columns
+
+
 def _mismatch(got, want):
+    """Differing elements per output; the kernel's separate kv columns (if
+    any) are held to the reference projection's last columns."""
     out = {}
-    for name, a, b in zip(("y", "qkv", "residual"), got, want):
+    if got[3] is not None:
+        got, want = (*got[:3], got[3]), (*want, want[1][:, -got[3].shape[1] :])
+    for name, a, b in zip(("y", "qkv", "residual", "kv"), got, want):
         if a is None or b is None:
             assert a is None and b is None, name
             continue
@@ -70,9 +77,10 @@ def _mismatch(got, want):
     return out
 
 
+@pytest.mark.parametrize("kv_cols", [0, KV_COLS])
 @pytest.mark.parametrize("emit_y", [True, False])
 @pytest.mark.parametrize("rows", [256, 768])
-def test_on_host_vs_unfused(monkeypatch, rows, emit_y):
+def test_on_host_vs_unfused(monkeypatch, rows, emit_y, kv_cols):
     """Interpret mode: the norm outputs bit for bit; the projection within the
     host dot's rounding (the host's f32 dot is not the MXU's)."""
     from jax.experimental.pallas import tpu as pltpu
@@ -83,18 +91,25 @@ def test_on_host_vs_unfused(monkeypatch, rows, emit_y):
         lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
     )
     args = _inputs(rows, seed=rows)
-    got = NQ.fused_norm_qkva_prefill(*args, eps=EPS, emit_y=emit_y, interpret=True)
+    got = NQ.fused_norm_qkva_prefill(
+        *args, eps=EPS, emit_y=emit_y, kv_cols=kv_cols, interpret=True
+    )
     want = _incumbent(*args, emit_y=emit_y, interpret=True)
     mm = _mismatch(got, want)
     assert mm.get("y", 0) == 0 and mm["residual"] == 0, mm
     np.testing.assert_allclose(
         np.asarray(got[1], np.float32), np.asarray(want[1], np.float32), rtol=1e-2
     )
+    if kv_cols:
+        np.testing.assert_array_equal(
+            np.asarray(got[3], np.float32), np.asarray(got[1][:, -kv_cols:], np.float32)
+        )
 
 
+@pytest.mark.parametrize("kv_cols", [0, KV_COLS])
 @pytest.mark.parametrize("emit_y", [True, False])
 @pytest.mark.parametrize("rows", [512, 1024, 2048, 2560, 3072, 3584, 4096])
-def test_tpu_bitexact_vs_unfused(rows, emit_y):
+def test_tpu_bitexact_vs_unfused(rows, emit_y, kv_cols):
     if jax.devices()[0].platform != "tpu":
         pytest.skip("compiled Mosaic kernel needs a TPU")
     args = _inputs(rows, seed=rows + 1)
@@ -103,10 +118,13 @@ def test_tpu_bitexact_vs_unfused(rows, emit_y):
         .lower(*args)
         .compile(compiler_options={"xla_allow_excess_precision": False})(*args)
     )
-    got = NQ.fused_norm_qkva_prefill(*args, eps=EPS, emit_y=emit_y)
+    got = NQ.fused_norm_qkva_prefill(*args, eps=EPS, emit_y=emit_y, kv_cols=kv_cols)
     mm = _mismatch(got, ref)
     assert all(v == 0 for v in mm.values()), mm
     # Positive control: one norm weight element one bf16 ulp up must show.
     w2 = args[2].at[5].set(jnp.nextafter(args[2][5], jnp.array(jnp.inf, jnp.bfloat16)))
-    bad = NQ.fused_norm_qkva_prefill(*args[:2], w2, *args[3:], eps=EPS, emit_y=emit_y)
-    assert _mismatch(bad, ref)["qkv"] > 0
+    bad = NQ.fused_norm_qkva_prefill(
+        *args[:2], w2, *args[3:], eps=EPS, emit_y=emit_y, kv_cols=kv_cols
+    )
+    mm = _mismatch(bad, ref)
+    assert mm["qkv"] > 0 and mm.get("kv", 1) > 0

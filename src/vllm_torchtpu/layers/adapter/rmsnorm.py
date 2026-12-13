@@ -44,6 +44,7 @@ from vllm_torchtpu.layers.adapter.linear_common import (
     FP8_PALLAS_WEIGHT,
     KEEP_VLLM_LAYOUT_ATTR,
     PREQUANT_ATTR,
+    NormQkvaOutput,
     PrequantSlot,
 )
 from vllm_torchtpu.logger import init_logger
@@ -150,13 +151,15 @@ def _get_quant_op(eps: float, emit_y: bool):
         return op
 
 
-_norm_qkva_prefill_ops: dict[tuple[float, bool], object] = {}
+_norm_qkva_prefill_ops: dict[tuple[float, bool, int], object] = {}
 
 
-def _get_norm_qkva_prefill_op(eps: float, emit_y: bool):
+def _get_norm_qkva_prefill_op(eps: float, emit_y: bool, kv_cols: int):
     """The TPU_PREFILL_NORM_QKVA torch op (built at arming): returns
-    ``(y, qkv, new_residual)``; ``y`` is a placeholder without ``emit_y``."""
-    key = (float(eps), emit_y)
+    ``(y, qkv, new_residual)``, then with ``kv_cols`` the trailing ``kv_cols``
+    columns of ``qkv`` as their own array; ``y`` is a placeholder without
+    ``emit_y``."""
+    key = (float(eps), emit_y, kv_cols)
     op = _norm_qkva_prefill_ops.get(key)
     if op is not None:
         return op
@@ -172,23 +175,35 @@ def _get_norm_qkva_prefill_op(eps: float, emit_y: bool):
             ln_w: jax.Array,
             w_q: jax.Array,
             w_s: jax.Array,
-        ) -> tuple[jax.Array, jax.Array, jax.Array]:
-            y, qkv, new_res = fused_norm_qkva_prefill.fused_norm_qkva_prefill(
-                x, residual, ln_w, w_q, w_s, eps=float(eps), emit_y=emit_y
+        ) -> tuple[jax.Array, ...]:
+            y, qkv, new_res, kv = fused_norm_qkva_prefill.fused_norm_qkva_prefill(
+                x,
+                residual,
+                ln_w,
+                w_q,
+                w_s,
+                eps=float(eps),
+                emit_y=emit_y,
+                kv_cols=kv_cols,
             )
             if y is None:
                 # No second consumer: y is dead and XLA drops this.
                 y = kernel.reference(x, residual, ln_w.reshape(-1), float(eps))[0]
-            return y, qkv, new_res
+            return (y, qkv, new_res) if kv is None else (y, qkv, new_res, kv)
 
         def fake(x, residual, ln_w, w_q, w_s):
-            return (
+            outs = (
                 torch.empty_like(x),
                 x.new_empty((x.shape[0], w_q.shape[1])),
                 torch.empty_like(residual),
             )
+            if kv_cols:
+                outs += (x.new_empty((x.shape[0], kv_cols)),)
+            return outs
 
-        op = pallas.jax_op(f"pallas::norm_qkva_prefill_y{int(emit_y)}_{tag}", fn)
+        op = pallas.jax_op(
+            f"pallas::norm_qkva_prefill_y{int(emit_y)}_kv{kv_cols}_{tag}", fn
+        )
         op.register_fake(fake)
         _norm_qkva_prefill_ops[key] = op
         return op
@@ -210,7 +225,9 @@ def _per_channel_fp8_linear(linear) -> bool:
     )
 
 
-def _pair(norm, linear, emit_y: bool, fuse_projection: bool = False) -> bool:
+def _pair(
+    norm, linear, emit_y: bool, fuse_projection: bool = False, kv_cols: int = 0
+) -> bool:
     if not isinstance(norm, TpuRMSNorm) or not norm._pallas_ok:
         return False
     if not _per_channel_fp8_linear(linear):
@@ -236,7 +253,7 @@ def _pair(norm, linear, emit_y: bool, fuse_projection: bool = False) -> bool:
         norm.register_buffer(
             "_nqp_lnw", norm.weight.detach().reshape(1, -1), persistent=False
         )
-        norm._op_nqp = _get_norm_qkva_prefill_op(norm.variance_epsilon, emit_y)
+        norm._op_nqp = _get_norm_qkva_prefill_op(norm.variance_epsilon, emit_y, kv_cols)
         norm._nqp_emit_y = emit_y
     return True
 
@@ -288,7 +305,13 @@ def arm_prequant(model: torch.nn.Module) -> int:
                 and w.fused_qkv_a_proj is not None
             ):
                 emit_y = w.indexer is not None or w.g_proj is not None
-                n += _pair(ln_in, w.fused_qkv_a_proj, emit_y, fuse_projection=True)
+                n += _pair(
+                    ln_in,
+                    w.fused_qkv_a_proj,
+                    emit_y,
+                    fuse_projection=True,
+                    kv_cols=w.pack_latent_tail_cols(),
+                )
         if (
             mlp is not None
             and getattr(mlp, "gate_up_proj", None) is not None
@@ -1276,14 +1299,14 @@ class TpuRMSNorm(RMSNorm):
         rule); the projection's output goes through the PREQUANT slot."""
         assert fused_norm_qkva_prefill.supports(x.shape[0], x.shape[1])
         assert self._op_nqp is not None and self._prequant_slot is not None
-        y, qkv, new_res = self._op_nqp(
+        y, qkv, new_res, *kv = self._op_nqp(
             x,
             residual,
             cast(torch.Tensor, self._nqp_lnw),
             cast(torch.Tensor, self._nqp_w),
             cast(torch.Tensor, self._nqp_ws),
         )
-        self._prequant_slot.value = (qkv,)
+        self._prequant_slot.value = NormQkvaOutput(qkv, kv[0] if kv else None)
         # The unfused side reads the norm's own weight; lift it here too, on
         # a live output (without emit_y, y is dead).
         assert _retain_buffers is not None
