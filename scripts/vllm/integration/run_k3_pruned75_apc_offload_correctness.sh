@@ -67,6 +67,11 @@
 set -uo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC2034  # read by fail() in the sourced helper
+FAIL_PREFIX=K3_APC_OFFLOAD_FAIL
+# shellcheck source=scripts/vllm/integration/hybrid_prefix_cache_common.sh
+# shellcheck disable=SC1091
+source "${script_dir}/hybrid_prefix_cache_common.sh"
 
 # A gs:// MODEL streams through runai (CI agents have no disk for ~443 GiB);
 # a local directory or an HF id goes through the default loader.
@@ -163,88 +168,26 @@ serve() {
     "${extra[@]}"
 }
 
-fail() {
-  echo "K3_APC_OFFLOAD_FAIL: $*"
-  exit 1
-}
-
-SERVER_PID=""
-# shellcheck disable=SC2317  # invoked via the EXIT trap
-cleanup() {
-  if [[ -n "${SERVER_PID}" ]]; then
-    kill -TERM "${SERVER_PID}" 2>/dev/null || true
-    sleep 5
-    kill -KILL "${SERVER_PID}" 2>/dev/null || true
-  fi
-  # Retitled workers outlive the parent and keep /dev/vfio open. Match the
-  # comm name: a -f pattern would also match this script's command line.
-  pkill -TERM '^VLLM' 2>/dev/null || true
-  sleep 3
-  pkill -KILL '^VLLM' 2>/dev/null || true
-}
-trap cleanup EXIT
+hpc_install_cleanup
 
 mkdir -p "${LOG_DIR}" || exit 1
 echo "===== launching ${SERVED_MODEL_NAME} from ${MODEL} (TP${TP_SIZE} + EP) \
 on port ${PORT} ====="
-boot_start="${SECONDS}"
-( serve ) >"${SERVER_LOG}" 2>&1 &
-SERVER_PID=$!
+hpc_boot_server serve
+hpc_maybe_hold_server
 
-deadline=$((SECONDS + STARTUP_TIMEOUT_S))
-until curl -sf --max-time 10 "${BASE}/health" >/dev/null; do
-  if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
-    tail -80 "${SERVER_LOG}" || true
-    fail "server exited during startup (see ${SERVER_LOG})"
-  fi
-  [[ "${SECONDS}" -lt "${deadline}" ]] \
-    || fail "server did not become healthy in ${STARTUP_TIMEOUT_S}s"
-  sleep 15
-done
-echo "server is healthy after $((SECONDS - boot_start))s"
-
-if [[ "${HOLD_SERVER:-0}" == "1" ]]; then
-  echo "HOLD_SERVER=1: leaving the server up on ${BASE}; no smoke is run"
-  wait "${SERVER_PID}"
-  exit 0
-fi
-
-# Hits land on whole blocks of the size the engine settled on, not the one
-# asked for; read it from the engine rather than hardcoding the TP8 value.
-HIT_BLOCK_SIZE="${HIT_BLOCK_SIZE:-$(grep -oE "Using KV cache block size: [0-9]+" \
-  "${SERVER_LOG}" | tail -1 | grep -oE "[0-9]+$")}"
-[[ -n "${HIT_BLOCK_SIZE}" ]] || fail "the engine never logged its KV cache block size"
+hpc_read_hit_block_size
 # The pool the workers actually allocated (leading dim of the MLA pages), so
 # the flood is sized from the engine's number and not from what was asked for.
 NUM_GPU_BLOCKS="$(grep -oE "attention shape=\([0-9]+" "${SERVER_LOG}" \
   | tail -1 | grep -oE "[0-9]+$")"
 [[ -n "${NUM_GPU_BLOCKS}" ]] || fail "the engine never logged its KV pool shape"
-if [[ "${HIT_BLOCK_SIZE}" -ne "${MAX_NUM_BATCHED_TOKENS}" ]]; then
-  fail "the engine chose a ${HIT_BLOCK_SIZE}-token block but prefill chunks are \
-${MAX_NUM_BATCHED_TOKENS} tokens; rerun with MAX_NUM_BATCHED_TOKENS=${HIT_BLOCK_SIZE} \
-(see the comment on that variable)"
-fi
+hpc_check_chunk_is_one_block
 grep -m1 "KVCacheStore up" "${SERVER_LOG}" \
   || fail "the offload store never came up (see ${SERVER_LOG})"
 echo "hit block size ${HIT_BLOCK_SIZE} tokens, HBM pool ${NUM_GPU_BLOCKS} blocks"
 
-# Two tokens: engine readiness, and far below one block so it caches nothing.
-curl -sf --max-time 600 -X POST "${BASE}/v1/completions" \
-  -H "Content-Type: application/json" \
-  -d "{\"model\": \"${SERVED_MODEL_NAME}\", \"prompt\": \"Hello\", \"max_tokens\": 2}" \
-  >/dev/null || fail "warm-up request failed"
-
-failed=()
-stage() {
-  local name="$1" start="${SECONDS}"
-  shift
-  echo
-  echo "===== ${name} ====="
-  python3 "$@" 2>&1 | tee "${LOG_DIR}/${name}.log"
-  local rc="${PIPESTATUS[0]}"
-  echo "===== ${name}: exit ${rc} in $((SECONDS - start))s ====="
-  [[ "${rc}" -eq 0 ]] || failed+=("${name}")
-}
+hpc_warmup
 
 # ---- prefix caching, HBM tier ----------------------------------------------
 # 120 lines is ~4.2k tokens: six whole blocks, so the warm pass resumes from

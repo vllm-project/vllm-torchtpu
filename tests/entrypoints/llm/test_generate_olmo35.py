@@ -11,34 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""OLMo 3.5 end to end with dummy weights.
-
-The unit tests stub vLLM out. This one starts the real engine on a small
-OLMo 3.5 config, so it covers what only a served model exercises: the
-config hook turning prefix caching off under default flags, the KDA state
-allocation on the per-layer layout, prefill and decode through the fused
-KDA kernel with value heads wider than key heads, the NoPE attention layer
-and the latent MoE. A second test opts in to the unified block pool with
-prefix caching and checks that a prefix-cache hit, which resumes the KDA
-state from a cached block through the pooled KDA op, generates the same
-tokens as a miss.
-
-The config keeps the production layer pattern at four layers: three KDA
-layers then a full-attention one, a dense FFN first and latent MoE after.
-It runs twice: with an `olmo35` config and with the same model in Ai2's
-release format (`model_type: olmo3moe`, `Olmo3MoeForCausalLM`, an auto_map to
-remote code that is not there), which must load without trust_remote_code
-and pick up the same config hook.
-
-No checkpoint or tokenizer is needed: the config is saved locally, the
-weights are random and the prompts are token ids, so only that the model
-runs is checked, not what it says.
-
-Run with: pytest tests/entrypoints/llm/test_generate_olmo35.py -v
-
-The engine runs in a spawned process and needs the TPU free, so the module is
-marked to run before the in-process TPU tests (tests/conftest.py).
-"""
+"""OLMo 3.5 end to end on a tiny config with dummy weights, in both the
+`olmo35` and Ai2's `olmo3moe` config formats: default flags, and a prefix-cache
+hit on the unified pool. The prompts are token ids, so no tokenizer is needed."""
 
 import json
 import math
@@ -184,7 +159,13 @@ def _shutdown(llm: LLM) -> None:
 
 
 @pytest.mark.timeout(1800)
-def test_olmo35_prefix_cache_hit_matches_miss(monkeypatch, tiny_olmo35: str):
+# TP2 splits the KDA heads and replicates the single KV head.
+@pytest.mark.parametrize(
+    "tensor_parallel_size", [1, pytest.param(2, marks=pytest.mark.multichip)]
+)
+def test_olmo35_prefix_cache_hit_matches_miss(
+    monkeypatch, tiny_olmo35: str, tensor_parallel_size: int
+):
     """With the unified pool and prefix caching on, a request that shares a
     prefix of a few state blocks with an earlier one resumes from the cached
     KDA state and must generate the same tokens as when it runs cold."""
@@ -198,6 +179,7 @@ def test_olmo35_prefix_cache_hit_matches_miss(monkeypatch, tiny_olmo35: str):
         max_num_batched_tokens=APC_MAX_MODEL_LEN,
         gpu_memory_utilization=0.5,
         enable_prefix_caching=True,
+        tensor_parallel_size=tensor_parallel_size,
         seed=0,
     )
     try:

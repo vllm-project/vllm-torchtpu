@@ -352,11 +352,8 @@ class TPUOlmo35Config(VerifyAndUpdateConfig):
             unified_kv_layout_enabled_for_architecture,
         )
 
-        # Prefix caching needs the KDA state in the unified pool, where the
-        # gather/scatter pooled KDA path reads and writes it per block. The
-        # default compact layout keeps the state in per-layer slot arrays,
-        # which cannot be prefix-cached, so prefix caching stays opt-in:
-        # TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=1 --enable-prefix-caching.
+        # The compact layout keeps the KDA state in per-request slot arrays,
+        # which cannot be prefix-cached; only the unified pool can.
         cache_config = vllm_config.cache_config
         unified = unified_kv_layout_enabled_for_architecture(
             vllm_config.model_config.architecture
