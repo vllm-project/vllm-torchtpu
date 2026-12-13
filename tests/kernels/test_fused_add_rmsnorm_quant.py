@@ -120,6 +120,32 @@ def test_tpu_bitexact_vs_two_pass(cell, emit_y):
     assert all(v == 0 for v in mm.values()), mm
 
 
+@pytest.mark.parametrize("slice_rows", [K.SLICE_ROWS, 0])
+@pytest.mark.parametrize("emit_y", [True, False])
+@pytest.mark.parametrize("rows", [256, 768])
+def test_on_host_vs_two_pass(monkeypatch, rows, emit_y, slice_rows):
+    """Interpret mode on the host: the lane-dense row scale (and every other
+    output) vs the Pallas norm then ``quantize_tensor``."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+    x, r, w = _inputs(rows, seed=rows + 5, zero_rows=(3,))
+    got = K.fused_add_rms_norm_quant(
+        x, r, w, eps=EPS, emit_y=emit_y, slice_rows=slice_rows, interpret=True
+    )
+    assert got[2].shape == (rows, 1) and got[2].dtype == jnp.float32
+    # Same slices: the host's f32 row sums follow the body's own order.
+    y, res = K.fused_add_rms_norm(
+        x, r, w, eps=EPS, slice_rows=slice_rows, interpret=True
+    )
+    mm = _mismatch(got if emit_y else (None, *got[1:]), (y, *_quant(y), res))
+    assert all(v == 0 for v in mm.values()), mm
+
+
 @pytest.mark.parametrize("n_out", [2624, 4096])
 @pytest.mark.parametrize("rows", [512, 4096])
 def test_tpu_prequantized_matmul_bitexact(rows, n_out):
@@ -246,7 +272,7 @@ def _fault_body(*refs, eps, emit_y, q_max, fault):
         scale = jnp.where(scale == 0, jnp.float32(1.0), scale)
     if fault == "scale_bf16":
         scale = scale.astype(jnp.bfloat16).astype(jnp.float32)
-    s_ref[...] = scale
+    K._store_row_scale(s_ref, jnp.broadcast_to(scale, (scale.shape[0], K.SCALE_LANES)))
     q = yf * (1.0 / scale) if fault == "recip_multiply" else yf / scale
     q_ref[...] = jnp.clip(q, -q_max, q_max).astype(q_ref.dtype)
 

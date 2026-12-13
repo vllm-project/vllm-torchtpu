@@ -248,7 +248,7 @@ def _quant_kernel(*refs, eps: float, emit_y: bool, q_max: float):
     amax = jnp.max(jnp.abs(yf), axis=-1, keepdims=True)
     scale = amax / jnp.float32(q_max)
     scale = jnp.where(scale == 0, jnp.float32(1.0), scale)
-    s_ref[...] = scale
+    _store_row_scale(s_ref, jnp.broadcast_to(scale, (scale.shape[0], SCALE_LANES)))
     q_ref[...] = jnp.clip(yf / scale, -q_max, q_max).astype(q_ref.dtype)
 
 
@@ -263,6 +263,21 @@ def _shared_row_quant(y, scale, q_max: float, dtype):
     return jnp.clip(y.astype(jnp.float32) / scale, -q_max, q_max).astype(dtype)
 
 
+# Lanes of one row of the lane-dense row scale.
+SCALE_LANES = 128
+
+
+def _store_row_scale(s_ref, scale) -> None:
+    """Stores the row scale of a tile to its ``[1, tile_rows / 128, 128]``
+    block of the lane-dense scale output: row ``r`` at lane ``r % 128`` of
+    word-row ``r // 128``, the layout a flat ``[rows]`` vector has, so the
+    consumer's view of it is a bitcast. ``scale`` is ``[tile_rows, 128]``,
+    each row's scale in every lane."""
+    for k in range(scale.shape[0] // SCALE_LANES):
+        tile = scale[k * SCALE_LANES : (k + 1) * SCALE_LANES].T
+        s_ref[0, k : k + 1, :] = tile[0:1]
+
+
 def _sliced_quant_kernel(
     *refs, eps: float, emit_y: bool, q_max: float, slice_rows: int
 ):
@@ -270,9 +285,9 @@ def _sliced_quant_kernel(
     time. The quant pass after the row amax reads ``y`` back from its output
     block, or from a bf16 scratch without one."""
     if emit_y:
-        x_ref, r_ref, w_ref, y_ref, q_ref, s_ref, ro_ref, sum_ref = refs
+        x_ref, r_ref, w_ref, y_ref, q_ref, s_ref, ro_ref, sum_ref, sc_ref = refs
     else:
-        x_ref, r_ref, w_ref, q_ref, s_ref, ro_ref, sum_ref, y_ref = refs
+        x_ref, r_ref, w_ref, q_ref, s_ref, ro_ref, sum_ref, sc_ref, y_ref = refs
     groups = _column_groups(x_ref.shape[1])
 
     def body(start):
@@ -288,13 +303,14 @@ def _sliced_quant_kernel(
         assert peak is not None
         amax = jnp.max(peak, axis=-1, keepdims=True)
         scale = _shared_row_scale(amax, q_max)
-        s_ref[rows, :] = scale
+        sc_ref[rows, :] = jnp.broadcast_to(scale, (slice_rows, SCALE_LANES))
         for cols in groups:
             q_ref[rows, cols] = _shared_row_quant(
                 y_ref[y_rows, cols], scale, q_max, q_ref.dtype
             )
 
     _for_each_slice(x_ref.shape[0], slice_rows, body)
+    _store_row_scale(s_ref, sc_ref[...])
 
 
 @functools.partial(
@@ -364,13 +380,14 @@ def _quant_call(
     (tests pass fault-injected bodies through the same grid and specs), or
     ``_sliced_quant_kernel``'s with ``slice_rows``."""
     rows, hidden = x.shape
-    if rows % block_rows:
-        raise ValueError(f"{rows=} must be a multiple of {block_rows=}")
+    if rows % block_rows or block_rows % SCALE_LANES:
+        raise ValueError(f"{rows=} {block_rows=}")
     _check_slices(block_rows, slice_rows)
     q_max = float(jnp.finfo(quant_dtype).max)
     row_spec = pl.BlockSpec((block_rows, hidden), lambda i: (i, 0))
     w_spec = pl.BlockSpec((1, hidden), lambda i: (0, 0))
-    s_spec = pl.BlockSpec((block_rows, 1), lambda i: (i, 0))
+    scale_rows = block_rows // SCALE_LANES
+    s_spec = pl.BlockSpec((1, scale_rows, SCALE_LANES), lambda i: (i, 0, 0))
     out_shape = []
     out_specs = []
     if emit_y:
@@ -378,11 +395,15 @@ def _quant_call(
         out_specs.append(row_spec)
     out_shape += [
         jax.ShapeDtypeStruct((rows, hidden), quant_dtype),
-        jax.ShapeDtypeStruct((rows, 1), jnp.float32),
+        jax.ShapeDtypeStruct(
+            (rows // block_rows, scale_rows, SCALE_LANES), jnp.float32
+        ),
         jax.ShapeDtypeStruct((rows, hidden), x.dtype),
     ]
     out_specs += [row_spec, s_spec, row_spec]
     scratch_shapes = _slice_scratch(slice_rows, hidden)
+    if slice_rows:
+        scratch_shapes.append(pltpu.VMEM((block_rows, SCALE_LANES), jnp.float32))
     if slice_rows and not emit_y:
         scratch_shapes.append(pltpu.VMEM((slice_rows, hidden), x.dtype))
     tile = block_rows * hidden * 4
@@ -402,9 +423,9 @@ def _quant_call(
         f"{_slice_suffix(slice_rows)}",
         interpret=interpret,
     )(x, residual, weight.reshape(1, hidden))
-    if emit_y:
-        return outs[0], outs[1], outs[2], outs[3]
-    return None, outs[0], outs[1], outs[2]
+    if not emit_y:
+        outs = [None, *outs]
+    return outs[0], outs[1], outs[2].reshape(rows, 1), outs[3]
 
 
 def _moe_quant_kernel(
@@ -519,9 +540,7 @@ def _moe_quant_slice(
         )
         b = _byte_transpose4(_lane_blocks(pltpu.bitcast(q, jnp.uint32)))
         for t in range(4):
-            q32[pl.ds(first + t * wpr + k, slice_rows // 4, stride=lane_blocks)] = b[
-                t
-            ]
+            q32[pl.ds(first + t * wpr + k, slice_rows // 4, stride=lane_blocks)] = b[t]
         if sq_ref is not None:
             sq_ref[rows, cols] = _shared_row_quant(y, shared_scale, q_max, sq_ref.dtype)
 
