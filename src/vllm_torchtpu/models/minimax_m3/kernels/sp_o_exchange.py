@@ -26,7 +26,9 @@ under the transfer, and the weight is read once, as before.
 Given bf16 rows and their row scales (`q_scale`), the kernel also quantizes
 the rows to e4m3 itself, block by block in the order they are sent, each
 block's send starting once it is quantized, so the quantization runs under
-the transfer instead of before it (and no e4m3 copy goes through HBM).
+the transfer instead of before it (and no e4m3 copy goes through HBM). It
+can also send the row scales to their rows' owners itself, under the
+quantization, in place of the scales' all-to-all before the kernel.
 """
 
 import functools
@@ -116,6 +118,7 @@ def _kernel(
     axis,
     window,
     quantize,
+    exchange_scales,
 ):
     """Grid (block step j, column tile c). Step j multiplies slot ``order[j]``
     of ``recv`` (the rows source ``(rank + slot) % E`` sent; slot 0 is this
@@ -127,8 +130,18 @@ def _kernel(
     ``quantize``: ``q_ref`` holds bf16 rows and ``qs_ref`` their scales
     (lane-dense ``[E, R]``); before step 0 the E - 1 blocks to send are
     quantized into ``qbuf`` in send order, each send starting after its
-    block, then this rank's own block straight into slot 0 of ``recv``."""
-    if quantize:
+    block, then this rank's own block straight into slot 0 of ``recv``.
+
+    ``exchange_scales`` (with ``quantize``): no ``r`` operand; each rank
+    copies row ``d`` of ``qs_ref`` into row ``rank`` of rank ``d``'s ``r_ref``
+    scratch once every rank is in the call, while it quantizes its blocks
+    (the scales' all-to-all, under the quantization)."""
+    scale_sems = ()
+    if quantize and exchange_scales:
+        (q_ref, qs_ref, w_ref, s_ref, out_ref, recv, acc, col, top,
+         send_sem, recv_sem, qbuf, stage, stage_sem, r_ref,
+         *scale_sems) = refs  # fmt: skip
+    elif quantize:
         (q_ref, qs_ref, r_ref, w_ref, s_ref, out_ref, recv, acc, col, top,
          send_sem, recv_sem, qbuf, stage, stage_sem) = refs  # fmt: skip
     else:
@@ -158,6 +171,24 @@ def _kernel(
     def landed(s):
         # Byte-counted: the block in slot s is in (local copy or a peer's send).
         return pltpu.make_async_copy(recv.at[s], recv.at[s], recv_sem.at[s])
+
+    def send_scales(o):
+        # This rank's scales of rank me + o's rows into that rank's row me.
+        dst = (me + o) % blocks
+        scale_send_sem, scale_recv_sem = scale_sems
+        return pltpu.make_async_remote_copy(
+            qs_ref.at[pl.ds(dst, 1)],
+            r_ref.at[pl.ds(me, 1)],
+            scale_send_sem.at[o],
+            scale_recv_sem.at[me],
+            device_id={axis: dst},
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    def scales_landed(e):
+        # Byte-counted: rank e's scales of this rank's rows are in row e.
+        row = r_ref.at[pl.ds(e, 1)]
+        return pltpu.make_async_copy(row, row, scale_sems[1].at[e])
 
     def column(x):
         # [1, n] (rows on lanes) -> [n, 128], each row's value on every lane.
@@ -237,6 +268,9 @@ def _kernel(
         block(0, send_block)
         # Every rank is in the call: its recv slots are live.
         pl.semaphore_wait(barrier, blocks)
+        if exchange_scales:
+            for o in range(blocks):
+                send_scales(o).start()
         send(1).start()
 
         def send_body(p, carry):
@@ -258,6 +292,9 @@ def _kernel(
     def _():
         if quantize:
             quantize_blocks()
+            if exchange_scales:
+                for e in range(blocks):
+                    scales_landed(e).wait()
         else:
             pltpu.make_async_copy(q_ref.at[me], recv.at[0], recv_sem.at[0]).start()
             barrier = signal_all()
@@ -319,6 +356,9 @@ def _kernel(
     def _():
         for i in range(1, blocks):
             send(i).wait_send()
+        if exchange_scales:
+            for o in range(blocks):
+                send_scales(o).wait_send()
 
 
 @functools.partial(jax.jit, static_argnames=("axis", "order", "window", "interpret"))
@@ -339,7 +379,8 @@ def exchange_o_proj(
     rank's (``rank``, int32) row block of o_proj over every rank's heads.
     ``q`` e4m3 ``[E, R, K]``: this rank's heads, block ``d`` the rows rank
     ``d`` owns; ``r`` f32 ``[E, R, 1]``: the power-of-two scales of this
-    rank's rows, block ``e`` from rank ``e`` (the scales' all-to-all); ``w``
+    rank's rows, block ``e`` from rank ``e`` (the scales' all-to-all), or
+    None with ``q_scale``: the kernel exchanges ``q_scale`` itself; ``w``
     e4m3 ``[E, K, N]``: the replicated weight, block ``j`` rank ``(rank + j)
     % E``'s heads; ``s`` ``[N]``: its column scale. Returns bf16 ``[R, N]``,
     ``sum_e (q_e @ w_e) * r_e * s``: `_o_proj_e4m3_rotated`'s math without
@@ -351,6 +392,8 @@ def exchange_o_proj(
     blocks, rows, k = q.shape
     n = w.shape[2]
     quantize = q_scale is not None
+    exchange_scales = r is None
+    assert quantize or not exchange_scales, "scales to exchange: q_scale"
     assert w.shape == (blocks, k, n), (q.shape, w.shape)
     assert q.dtype == (jnp.bfloat16 if quantize else FP8), q.dtype
     assert supported(rows, k, n, blocks, quantize), (q.shape, w.shape)
@@ -367,12 +410,14 @@ def exchange_o_proj(
     if quantize:
         in_specs.append(lane_dense)
         operands.append(q_scale.reshape(blocks, rows))
+    if not exchange_scales:
+        in_specs.append(lane_dense)
+        operands.append(r.reshape(blocks, rows))
     in_specs += [
-        lane_dense,
         pl.BlockSpec((1, k, tn), lambda j, c, o, rk: (o[j], 0, c)),
         pl.BlockSpec((1, tn), lambda j, c, o, rk: (0, c)),
     ]
-    operands += [r.reshape(blocks, rows), w, s.astype(jnp.float32).reshape(1, n)]
+    operands += [w, s.astype(jnp.float32).reshape(1, n)]
     scratch = [
         pltpu.VMEM((blocks, rows, k), FP8),
         pltpu.VMEM((rows, n), jnp.float32),
@@ -387,6 +432,12 @@ def exchange_o_proj(
             pltpu.VMEM((2, _quant_chunk(rows), k), jnp.bfloat16),
             pltpu.SemaphoreType.DMA((2,)),
         ]
+    if exchange_scales:
+        scratch += [
+            pltpu.VMEM((blocks, rows), jnp.float32),
+            pltpu.SemaphoreType.DMA((blocks,)),
+            pltpu.SemaphoreType.DMA((blocks,)),
+        ]
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=2,
         grid=(blocks, n // tn),
@@ -398,7 +449,13 @@ def exchange_o_proj(
         scratch_shapes=scratch,
     )
     return pl.pallas_call(
-        functools.partial(_kernel, axis=axis, window=window, quantize=quantize),
+        functools.partial(
+            _kernel,
+            axis=axis,
+            window=window,
+            quantize=quantize,
+            exchange_scales=exchange_scales,
+        ),
         grid_spec=grid_spec,
         out_shape=jax.ShapeDtypeStruct((rows, n), jnp.bfloat16),
         compiler_params=pltpu.CompilerParams(

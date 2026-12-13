@@ -397,16 +397,18 @@ def arm_exchange() -> bool:
             # The kernel quantizes the rows as it sends them ("2k" bits).
             msa_fp4.k29_route("sp_quant_in_exchange", True, attn.shape)
             if amax is None:
-                r = sp_quant_rows.row_scales_pow2(attn)
+                q_scale = sp_quant_rows.row_scales_pow2(attn)
             else:
-                r = sp_quant_rows.pow2_scales(amax)
-            q_scale = r.reshape(tp, rows, 1)
+                q_scale = sp_quant_rows.pow2_scales(amax)
+            q_scale = q_scale.reshape(tp, rows, 1)
             q = attn.reshape(tp, rows, attn.shape[1])
+            # The kernel also exchanges the scales (no all-to-all of them).
+            r = None
         else:
             q, r = _quantize_rows(attn, amax)
             q_scale = None
             q = q.reshape(tp, rows, attn.shape[1])
-        r = jax.lax.all_to_all(r.reshape(tp, rows, 1), axis, 0, 0)
+            r = jax.lax.all_to_all(r.reshape(tp, rows, 1), axis, 0, 0)
         return sp_o_exchange.exchange_o_proj(
             q, r, rank, w, s, axis=axis, q_scale=q_scale
         )

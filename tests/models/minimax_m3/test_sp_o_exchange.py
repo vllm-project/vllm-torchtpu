@@ -18,7 +18,8 @@ several row tiles, in the default and another block order, with all sends in
 flight and with a window of 2. Only the f32 accumulation order differs, so
 the outputs agree to a few bf16 roundings. Given the bf16 rows and their
 scales (TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_QUANT), the kernel's own
-quantization gives the bits of the "2k" pass followed by the kernel."""
+quantization gives the bits of the "2k" pass followed by the kernel, also
+when the kernel exchanges the scales itself."""
 
 import os
 import subprocess
@@ -144,11 +145,17 @@ _QUANT = textwrap.dedent(
         return jax.jit(jax.shard_map(f, mesh=mesh, in_specs=(P("x"),) * 4,
                                      out_specs=P("x"), check_vma=False))
 
+    def scales_in_kernel(rank, x, w, s):
+        scale = Q.row_scales_pow2(x, interpret=True)
+        return X.exchange_o_proj(x.reshape(E, rows, K), None, rank[0], w, s,
+                                 q_scale=scale.reshape(E, rows, 1), **kw)
+
     want = np.asarray(sm(two_pass)(ranks, attn, wrot, s))
-    got = np.asarray(sm(in_kernel)(ranks, attn, wrot, s))
     assert np.abs(want.astype(np.float32)).max() > 0
-    bad = int((want.view(np.uint16) != got.view(np.uint16)).sum())
-    assert bad == 0, bad
+    for f in (in_kernel, scales_in_kernel):
+        got = np.asarray(sm(f)(ranks, attn, wrot, s))
+        bad = int((want.view(np.uint16) != got.view(np.uint16)).sum())
+        assert bad == 0, (f.__name__, bad)
     print("OK")
     """
 )
