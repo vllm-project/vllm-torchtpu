@@ -4868,6 +4868,14 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             if latent_words is not None:
                 kv_c_normed, k_pe = latent_words
                 packed_latent = True
+                if (
+                    envs.TPU_PREFILL_KV_WRITE_AFTER_Q_NORM
+                    and early_topk is None
+                    and (self.indexer is None or self.skip_topk)
+                    and q_c is not None
+                ):
+                    kv_c_normed = _after(kv_c_normed, q_c)
+                    k_pe = _after(k_pe, q_c)
             elif kv_c_normed is None:
                 assert kv_lora is not None
                 kv_c, k_pe = kv_lora.split(

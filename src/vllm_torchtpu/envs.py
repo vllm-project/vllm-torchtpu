@@ -296,6 +296,7 @@ if TYPE_CHECKING:
     TPU_MLA_ABSORB_Q_FROM_HEAD: bool = False
     TPU_PREFILL_UV_QUANT_OPROJ: bool = False
     TPU_PREFILL_OPROJ_NORM: bool = False
+    TPU_PREFILL_KV_WRITE_AFTER_Q_NORM: bool = False
     TPU_MLA_ABSORB_FULL_Q: bool = False
     TPU_MLA_SPARSE_FLAT_Q: bool = False
     TPU_MLA_KV_WRITE_IN_GATHER: bool = False
@@ -1350,6 +1351,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (`fused_oproj_rmsnorm`), so o_proj's bf16 output never goes through HBM.
     # Same bits as the two kernels it replaces.
     "TPU_PREFILL_OPROJ_NORM": env_bool("TPU_PREFILL_OPROJ_NORM", default=False),
+    # Sparse MLA layers that reuse an earlier layer's top-k and take
+    # pack_latent's cache words: the words are ordered after the q_a norm, so
+    # the norm reads the q_a/kv_a projection output before XLA moves it out of
+    # VMEM, and the q side runs ahead of the KV-cache scatter. An ordering
+    # edge only: no value changes.
+    "TPU_PREFILL_KV_WRITE_AFTER_Q_NORM": env_bool(
+        "TPU_PREFILL_KV_WRITE_AFTER_Q_NORM", default=False
+    ),
     # With TPU_MLA_DECODE_PROLOGUE, backbone buckets the Pallas absorb_q takes
     # (T >= absorb_q.MIN_TOKENS): the MLA wrapper also keeps q as the q_b
     # output [T, H * 256] (k_pe ropes with itself as the dead query, the dead
