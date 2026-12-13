@@ -898,6 +898,7 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
                 hash_topk_ids_operand(layer, input_ids),
                 expert_placement.expert_slot_table(layer),
                 expert_load.operand(layer),
+                replica_slots=expert_placement.replica_table(layer),
             )
         return super()._forward_monolithic_tpu(
             layer,
@@ -961,6 +962,7 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
             expert_placement.expert_slot_table(layer),
             expert_load.operand(layer),
             shared_expert=shared_expert,
+            replica_slots=expert_placement.replica_table(layer),
         )
 
 

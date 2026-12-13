@@ -29,7 +29,7 @@ enum has no TPU fused-EP entry. Leave `--moe-backend=auto` for this model.
 | --- | --- | --- |
 | `deepseek_v41.execution` | `full`, `ced` | `full` |
 | `deepseek_v41.moe` | `gmm`, `fused_ep_w4a8` | `gmm` |
-| `deepseek_v41.expert_layout` | a shipped layout name, a path, a `gs://` URI or `contiguous` | `dsv41_flash_ep8_agentx_decode` for `fused_ep_w4a8` at EP8 with 384 experts x 40 layers; otherwise the checkpoint's contiguous expert blocks |
+| `deepseek_v41.expert_layout` | a shipped layout name, a path, a `gs://` URI or `contiguous` | `dsv41_flash_ep8_agentx_decode_r2` for `fused_ep_w4a8` at EP8 with 384 experts x 40 layers; otherwise the checkpoint's contiguous expert blocks |
 | `engram_config.cpu_offload` | `false`, `true` | `false` (legacy TPU default) |
 
 `fused_ep_w4a8` explicitly selects FP4 weights with FP8 activations; selecting
@@ -70,7 +70,19 @@ routed experts maps them back through `expert_placement.router_order`.
 `dsv41_flash_ep8_agentx_decode` is such a layout, fitted per layer on served
 AgentX decode routing so the experts one decode step selects together sit on
 different ranks (the push MoE layer waits for the rank that visits the most of
-them); it is the default of the typed `deepseek_v41` policy at EP8
+them).
+
+A layout whose ranks each lead with such a permutation's slots and hold, in
+their spare slots, one more copy of distinct experts of other ranks is applied
+router-ordered too: the copies are late-bound replicas. The router still scores
+the primaries; in a decode-sized step (the push layer's pair-table path) the
+routing-exchange kernel binds each replicated expert some rank selected to the
+copy whose rank visits fewer experts, from the exchanged counts every rank
+holds, so no step pays a slot-table lookup or splits an expert's rows over two
+copies. Larger steps use the primaries. `dsv41_flash_ep8_agentx_decode_r2`
+adds two replicas per rank and layer to `dsv41_flash_ep8_agentx_decode`
+(`scripts/dsv41_bench/expert_layout/late_replicas.py`; about 1.6 GB of HBM per
+rank) and is the default of the typed `deepseek_v41` policy at EP8
 (`dp * pcp * tp == 8`, 384 experts, 40 layers) outside EPLB, hierarchical EP
 and non-linear placement (the legacy env aliases keep the contiguous blocks).
 `contiguous`, or an exported empty `TPU_EXPERT_PLACEMENT`, keeps the

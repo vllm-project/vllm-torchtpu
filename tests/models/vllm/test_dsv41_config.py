@@ -271,8 +271,13 @@ def test_fused_ep_at_ep8_defaults_to_the_shipped_decode_layout(monkeypatch):
     verify_and_update_config(cfg)
     assert cfg.additional_config["deepseek_v41"]["expert_layout"] == EP8_EXPERT_LAYOUT
     placement = expert_placement.static_placement(cfg)
-    assert placement.target.shards == 8 and placement.target.slots == 48
+    assert placement.target.shards == 8 and placement.target.slots == 50
     assert sorted(placement.target.layers) == list(range(40))
+    for layer in range(40):
+        order, replicas = expert_placement.router_ordered_split(
+            placement.target.ranks(layer), 384
+        )
+        assert len(order) == 384 and len(replicas) == 16
 
 
 @pytest.mark.parametrize(

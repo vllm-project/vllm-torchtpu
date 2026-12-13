@@ -53,7 +53,12 @@ A layer whose static layout is a pure permutation (one copy of every expert,
 no spare slot) can instead be ROUTER-ORDERED, inside `router_ordered_layouts`:
 the model permutes its router's output rows (gate weight, score bias, hash
 table values) into slot order as they load (`router_order`), so the router
-scores slot ids directly and no slot table is consulted in the forward.
+scores slot ids directly and no slot table is consulted in the forward. So can
+a layout whose ranks each LEAD with experts / shards slots that together hold
+every expert once (the primaries, router-ordered as above) and whose spare
+slots each hold one more copy of a distinct expert of another rank: those
+copies are LATE-BOUND replicas (`replica_table`), which the push fused EP op
+binds per step to whichever copy's rank visits fewer experts.
 
 What follows from a placed layer, all decided at load:
   * the layer's expert map puts expert `ranks[r][j]` in slot j of rank r, so
@@ -110,6 +115,8 @@ EXPERT_SLOT_ATTR = "_tpu_expert_slot"
 LAYOUT_KEY_ATTR = "_tpu_layout_key"
 # The layer attribute a router-ordered layer's slot order is registered under.
 ROUTER_ORDER_ATTR = "_tpu_router_order"
+# The buffer a router-ordered layer's late-bound replicas are registered under.
+REPLICA_ATTR = "_tpu_expert_replicas"
 # Set while a model that permutes its routers builds its MoE layers.
 _ROUTER_ORDERED = threading.local()
 
@@ -602,15 +609,24 @@ def apply_to_layer(layer) -> bool:
     if moe_config is not None and hasattr(moe_config, "num_local_experts"):
         moe_config.num_local_experts = group.slots
     layer.update_expert_map_info()
-    router_ordered = (
-        not dynamic
-        and getattr(_ROUTER_ORDERED, "on", False)
-        and group.slots * shards == experts
+    split = (
+        router_ordered_split(ranks, experts)
+        if not dynamic and getattr(_ROUTER_ORDERED, "on", False)
+        else None
     )
+    router_ordered = split is not None
     if router_ordered:
-        # Slot r * slots + j holds expert ranks[r][j]: the model's router rows
-        # are permuted into this order at load, so ids need no mapping.
-        setattr(layer, ROUTER_ORDER_ATTR, tuple(e for held in ranks for e in held))
+        # The primaries' slots hold expert order[p] for router id p: the
+        # model's router rows are permuted into this order at load, so ids
+        # need no mapping beyond skipping each rank's replica slots.
+        order, replicas = split
+        setattr(layer, ROUTER_ORDER_ATTR, order)
+        if replicas:
+            layer.register_buffer(
+                REPLICA_ATTR,
+                torch.tensor(replicas, dtype=torch.int32, device=device),
+                persistent=False,
+            )
     else:
         layer.register_buffer(
             EXPERT_SLOT_ATTR,
@@ -657,6 +673,40 @@ def router_ordered_layouts():
         _ROUTER_ORDERED.on = previous
 
 
+def router_ordered_split(ranks, experts):
+    """(router order, late-bound replica pairs) of a layout router order can
+    serve, else None.
+
+    Each rank must lead with experts / shards primaries that together hold
+    every expert once; router id p is then the p-th primary, ranks[p // n][p %
+    n]. Each further slot must hold one more copy of an expert whose primary
+    sits on another rank, at most one such copy per expert: pair (primary
+    slot, replica slot) in global slot ids r * slots + j. A pure permutation
+    has no pairs."""
+    shards = len(ranks)
+    n = experts // shards
+    slots = len(ranks[0])
+    order = tuple(e for held in ranks for e in held[:n])
+    if sorted(order) != list(range(experts)):
+        return None
+    primary = {e: (r * slots + j, r) for r, held in enumerate(ranks) for j, e in enumerate(held[:n])}
+    pairs, copied = [], set()
+    for r, held in enumerate(ranks):
+        for j, e in enumerate(held[n:], start=n):
+            slot, home = primary[e]
+            if home == r or e in copied:
+                return None
+            copied.add(e)
+            pairs.append((slot, r * slots + j))
+    return order, tuple(pairs)
+
+
+def replica_table(layer):
+    """The [R, 2] i32 (primary slot, replica slot) pairs of a router-ordered
+    layer's late-bound replicas, or None."""
+    return getattr(layer, REPLICA_ATTR, None)
+
+
 def router_order(layer) -> tuple[int, ...] | None:
     """The expert each slot r * slots + j of a router-ordered layer holds, or
     None for a layer that is not router-ordered."""
@@ -697,7 +747,7 @@ def install_table(layer, table) -> None:
 
 def physical_experts(layer) -> int | None:
     """The placed layer's physical slot count over the mesh, or None."""
-    if expert_slot_table(layer) is None:
+    if expert_slot_table(layer) is None and replica_table(layer) is None:
         return None
     key = layout_key(layer)
     group = _group_for(key) if key is not None else dynamic_group(TARGET)

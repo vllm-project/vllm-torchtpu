@@ -810,3 +810,142 @@ def test_tile_height_ladders():
     for bad in ((64, 16, 128), (16, 64), (16, 16, 128), (15, 128), (0, 128)):
         with pytest.raises(ValueError):
             tile_height_rungs(128, bad)
+
+
+def _replica_routing(ep, t_local, primaries, extra, topk, seed):
+    """Top-k ids over the primaries only (router ids mapped to slots past
+    each shard's replica slots), some rows routed nowhere, and one replica
+    per hot expert, `extra` per shard, never on the primary's shard."""
+    g = primaries + extra
+    e_total = ep * g
+    rng = np.random.default_rng(seed)
+    hot = rng.choice(ep * primaries, size=4 * topk, replace=False)
+    pick = np.stack(
+        [rng.choice(hot, size=topk, replace=False) for _ in range(ep * t_local)]
+    )
+    idx = pick + (pick // primaries) * extra
+    idx[rng.random(ep * t_local) < 0.1] = e_total
+    pairs, copied = [], set()
+    for r in range(ep):
+        mates = [e for e in hot if e // primaries != r and e not in copied][:extra]
+        copied.update(mates)
+        for j, e in enumerate(mates):
+            pairs.append((int(e + (e // primaries) * extra), r * g + primaries + j))
+    return idx.astype(np.int32), np.asarray(pairs, np.int32), e_total
+
+
+def _late_bind_reference(idx, pairs, g):
+    """plan_kernel._late_bind's choice on the host: visited experts per
+    shard without the replicated primaries, then each pair in order moves to
+    its replica when that shard visits fewer. Returns (moved, remapped idx)."""
+    ep = len(np.unique(pairs[:, 1] // g))
+    routed = idx[idx < ep * g]
+    visited = set(routed.tolist())
+    prim = set(pairs[:, 0].tolist())
+    load = np.zeros(ep, int)
+    for e in visited - prim:
+        load[e // g] += 1
+    moved = np.zeros(len(pairs), int)
+    for i, (a, b) in enumerate(pairs):
+        if a in visited:
+            if load[b // g] < load[a // g]:
+                load[b // g] += 1
+                moved[i] = 1
+            else:
+                load[a // g] += 1
+    out = idx.copy()
+    for (a, b), m in zip(pairs, moved):
+        if m:
+            out[idx == a] = b
+    return moved, out
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_late_bind_moves_counts_and_segments_like_the_host(seed):
+    """plan_kernel._late_bind moves exactly the experts the host greedy moves:
+    their counts to the replica's (d, e) and the source segment start with
+    them, nothing else."""
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
+        LANES,
+        _late_bind,
+    )
+
+    ep, t_local, primaries, extra, topk = 8, 16, 48, 2, 6
+    idx, pairs, e_total = _replica_routing(ep, t_local, primaries, extra, topk, seed)
+    g = primaries + extra
+    moved, remapped = _late_bind_reference(idx, pairs, g)
+    assert 0 < moved.sum() < len(pairs)
+    counts = _counts(idx, ep, t_local, e_total)
+    seg = np.cumsum(counts[3]) - counts[3]
+    pad = ((0, 0), (0, 0), (0, LANES - g))
+    r3 = jnp.asarray(np.pad(counts.reshape(ep, ep, g), pad))
+    seg3 = jnp.asarray(np.pad(seg.reshape(ep, g), ((0, 0), (0, LANES - g))))
+    got_r3, got_seg3, got_moved = _late_bind(
+        r3, seg3, jnp.asarray(pairs.reshape(-1)), len(pairs), ep=ep, g=g
+    )
+    want_r3 = _counts(remapped, ep, t_local, e_total).reshape(ep, ep, g)
+    np.testing.assert_array_equal(np.asarray(got_r3)[:, :, :g], want_r3)
+    want_seg = seg.copy()
+    for (a, b), m in zip(pairs, moved):
+        if m:
+            want_seg[b] = seg[a]
+    np.testing.assert_array_equal(np.asarray(got_seg3)[:, :g].reshape(-1), want_seg)
+    np.testing.assert_array_equal(np.asarray(got_moved)[0, : len(pairs)], moved)
+
+
+def test_pair_tables_read_moved_pairs_as_their_replicas():
+    """build_pair_tables with late-bound replicas (interpret mode) gives the
+    tables it gives a payload whose moved pairs already name the replicas."""
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.layer import (
+        _exchange_layout,
+        _pack_routing_exchange,
+    )
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
+        build_pair_tables,
+        build_push_tables,
+    )
+
+    ep, t_local, primaries, extra, topk = 8, 16, 48, 2, 6
+    idx, pairs, e_total = _replica_routing(ep, t_local, primaries, extra, topk, 5)
+    moved, remapped = _late_bind_reference(idx, pairs, primaries + extra)
+    block = host.routing_block(t_local, topk)
+    stride = host.ragged_stride_bound(ep * t_local, topk, e_total, 128)
+    layout = _exchange_layout(t_local, topk, e_total, True)
+    scale_rows = host.act_scale_slab_rows(stride)
+    bits = jnp.asarray(np.arange(ep * t_local, dtype=np.int32).reshape(ep, t_local))
+
+    def payload(ids):
+        counts = _counts(ids, ep, t_local, e_total)
+        rows = -(-layout[2] // 128)
+        flat = jnp.stack(
+            [
+                _pack_routing_exchange(
+                    jnp.asarray(ids[s * t_local : (s + 1) * t_local].reshape(-1)),
+                    bits[s],
+                    counts[s],
+                    layout,
+                )
+                for s in range(ep)
+            ]
+        )
+        return jnp.pad(flat, ((0, 0), (0, rows * 128 - layout[2]))).reshape(
+            ep, rows, 128
+        )
+
+    rows_by_dest = jnp.asarray(_counts(remapped, ep, t_local, e_total))
+    kw = dict(ep=ep, t_local=t_local, topk=topk, block=block, e_total=e_total,
+              scale_rows=scale_rows, interpret=True)  # fmt: skip
+    moved_vec = jnp.zeros((1, 128), jnp.int32).at[0, : len(moved)].set(moved)
+    for me in (0, 6):
+        seg_start = jnp.zeros((e_total,), jnp.int32)
+        plan = build_push_tables(
+            rows_by_dest, seg_start, jnp.int32(me), ep=ep, n_pre=2, tile_m=128,
+            interpret=True,
+        )[8]  # fmt: skip
+        want = build_pair_tables(payload(remapped), *plan, jnp.int32(me), **kw)
+        got = build_pair_tables(
+            payload(idx), *plan, jnp.int32(me), replicas=jnp.asarray(pairs),
+            moved=moved_vec, **kw,
+        )  # fmt: skip
+        for w, x in zip(want, got):
+            np.testing.assert_array_equal(np.asarray(x), np.asarray(w))

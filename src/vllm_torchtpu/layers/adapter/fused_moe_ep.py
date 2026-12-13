@@ -224,6 +224,7 @@ def _build_op(
     logical_intermediate_size: int | None = None,
     has_expert_slot=False,
     has_expert_load=False,
+    has_replicas=False,
     row_score_bias=False,
     dspark_draft=False,
     split_exchange=False,
@@ -242,6 +243,9 @@ def _build_op(
     layer `mark_split_exchange_moe` tagged: only such a layer splits its
     routing exchange under MOE_FUSED_EP_PUSH_SPLIT_EXCHANGE.
 
+    `has_replicas` adds a router-ordered layout's late-bound replica pairs
+    (expert_placement.replica_table) as one more replicated operand, after
+    the slot table's place (push only; the two never go together).
     `has_expert_slot` adds the expert layout's slot table as one more
     replicated operand (expert_placement.py): the table's values are data, so
     every placed layer of a model shares this one op and one exported program
@@ -312,6 +316,7 @@ def _build_op(
         logical_intermediate_size,
         has_expert_slot,
         has_expert_load,
+        has_replicas,
         row_score_bias,
         envs.MOE_FUSED_EP_KERNEL_IMPL,
         tuple(sorted(impl_kw.items())),
@@ -571,6 +576,8 @@ def _build_op(
 
     assert not (has_score_bias and has_hash_ids)
     assert not (has_expert_load and not has_expert_slot)
+    if has_replicas and (has_expert_slot or envs.MOE_FUSED_EP_KERNEL_IMPL != "push"):
+        raise ValueError("late-bound replicas need the push kernel and no slot table")
     spec = PartitionSpec(EP_AXIS_NAME)
     # The score-correction bias is indexed by GLOBAL expert id and read by
     # every shard for its own tokens, so it is replicated where the other
@@ -587,6 +594,8 @@ def _build_op(
         # The routed-row accumulator is per physical slot and identical on
         # every shard: replicated, donated, returned as a second output.
         + ((PartitionSpec(),) if has_expert_load else ())
+        # The replica pairs name global slots: replicated.
+        + ((PartitionSpec(),) if has_replicas else ())
         # Every rank holds the whole shared expert.
         + (PartitionSpec(),)
         * (len(_SHARED_OPERANDS) if shared_limit is not None else 0)
@@ -598,13 +607,14 @@ def _build_op(
     # JaxCallable with that one line replaced, was the way around it. Torchtpu
     # takes output_partition_specs itself now, which is the same information
     # without a copy of anyone's source.
-    if has_expert_slot or shared_limit is not None:
+    if has_expert_slot or has_replicas or shared_limit is not None:
         fn = _operand_fn(
             call,
             ("score_bias",) * has_score_bias
             + ("hash_ids",) * has_hash_ids
             + ("expert_slot",) * has_expert_slot
             + ("expert_load",) * has_expert_load
+            + ("replica_slots",) * has_replicas
             + (_SHARED_OPERANDS if shared_limit is not None else ()),
             outputs=1 + has_expert_load + returns_shared,
         )
@@ -656,6 +666,7 @@ _OPERAND_DTYPES = {
     "hash_ids": jnp.int32,
     "expert_slot": None,
     "expert_load": jnp.int32,
+    "replica_slots": jnp.int32,
     **dict.fromkeys(("shared_w13", "shared_s13", "shared_w2", "shared_s2")),
 }
 # Operands whose keyword in the kernel call differs from their operand name.
@@ -722,6 +733,7 @@ def fused_moe_ep(
     expert_slot: torch.Tensor | None = None,
     expert_load: torch.Tensor | None = None,
     shared_expert: tuple[torch.Tensor, ...] | None = None,
+    replica_slots: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run one MoE layer through the fused EP kernel.
 
@@ -737,7 +749,9 @@ def fused_moe_ep(
     topk] i32 table lookup; `expert_slot` is a placed layer's slot table
     (`expert_placement.expert_slot_table`); `expert_load` is the layer's
     routed-row accumulator (`expert_load.operand`), donated to the op and
-    written back here. Each must be passed exactly when
+    written back here; `replica_slots` is a router-ordered layer's
+    late-bound replica pairs (`expert_placement.replica_table`). Each must be
+    passed exactly when
     prebuild saw the corresponding thing on the layer -- prebuild built the
     op's signature around that. Getting it wrong is a torch arity error at the
     first call, not a wrong answer. `shared_expert` (w13, s13, w2, s2) goes
@@ -757,7 +771,9 @@ def fused_moe_ep(
             _squeeze_channel_scale_checked(w2_scale),
         )
     extra = tuple(
-        t for t in (score_bias, hash_ids, expert_slot, expert_load) if t is not None
+        t
+        for t in (score_bias, hash_ids, expert_slot, expert_load, replica_slots)
+        if t is not None
     )
     extra += tuple(shared_expert or ())
     result = op(hidden_states, w1, w2, *scales, router_logits, _RANK_BUFFER, *extra)
@@ -1019,7 +1035,21 @@ def prebuild_fused_moe_ep(
     # derive from the global weight, so requiring the gate width to match it is
     # the same check the kernel would make if it made one.
     placed = expert_placement.expert_slot_table(layer)
-    if placed is None:
+    replicas = expert_placement.replica_table(layer)
+    if replicas is not None:
+        # Router-ordered: the gate scores the primaries, one per expert; the
+        # replicas add physical slots the layout fixes.
+        physical = expert_placement.physical_experts(layer)
+        if local_experts * ep != physical or envs.MOE_FUSED_EP_KERNEL_IMPL != "push":
+            logger.warning_once(
+                "Fused EP MoE not engaged: late-bound replicas need the push "
+                "kernel and %d physical slots; this rank holds %d over ep=%d.",
+                physical,
+                local_experts,
+                ep,
+            )
+            return None
+    elif placed is None:
         if layer.global_num_experts != local_experts * ep:
             logger.warning_once(
                 "Fused EP MoE not engaged: the kernel needs one equal contiguous "
@@ -1086,6 +1116,7 @@ def prebuild_fused_moe_ep(
         logical_intermediate_size=logical_intermediate_size,
         has_expert_slot=placed is not None,
         has_expert_load=placed is not None and expert_load_tap.enabled(),
+        has_replicas=replicas is not None,
         row_score_bias=row_score_bias,
         dspark_draft=bool(getattr(layer, DSPARK_DRAFT_MOE_ATTR, False)),
         split_exchange=bool(getattr(layer, SPLIT_EXCHANGE_MOE_ATTR, False)),

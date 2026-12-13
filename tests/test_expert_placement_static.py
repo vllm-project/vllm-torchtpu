@@ -254,7 +254,9 @@ def test_a_permutation_is_router_ordered_inside_the_context(placement_file):
     assert expert_placement.expert_slot_table(outside) is not None
 
 
-def test_replicas_keep_the_slot_table_inside_the_context(tmp_path, monkeypatch):
+def test_replicas_behind_a_permutation_are_late_bound_inside_the_context(
+    tmp_path, monkeypatch
+):
     path = tmp_path / "replicas.json"
     path.write_text(
         json.dumps(_table(layers={"3": [[7, 0, 5, 2, 3], [1, 6, 3, 4, 7]]}))
@@ -263,7 +265,26 @@ def test_replicas_keep_the_slot_table_inside_the_context(tmp_path, monkeypatch):
     layer = _fake_layer("model.layers.3.ffn.experts", rank=0)
     with expert_placement.router_ordered_layouts():
         assert expert_placement.apply_to_layer(layer)
+    assert expert_placement.expert_slot_table(layer) is None
+    assert expert_placement.router_order(layer) == (7, 0, 5, 2, 1, 6, 3, 4)
+    assert expert_placement.replica_table(layer).tolist() == [[7, 4], [0, 9]]
+    assert layer.local_num_experts == 5
+    assert expert_placement.physical_experts(layer) == 10
+
+
+def test_replicas_without_a_leading_permutation_keep_the_slot_table(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "replicas.json"
+    path.write_text(
+        json.dumps(_table(layers={"3": [[7, 0, 5, 3, 2], [1, 6, 3, 4, 7]]}))
+    )
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(path))
+    layer = _fake_layer("model.layers.3.ffn.experts", rank=0)
+    with expert_placement.router_ordered_layouts():
+        assert expert_placement.apply_to_layer(layer)
     assert expert_placement.router_order(layer) is None
+    assert expert_placement.replica_table(layer) is None
     assert expert_placement.expert_slot_table(layer) is not None
 
 
@@ -274,3 +295,18 @@ def test_contiguous_selects_no_layout(monkeypatch):
     )
     assert expert_placement.configured_value(config) is None
     assert expert_placement.static_placement(config) is None
+
+
+def test_router_ordered_split_names_late_bound_replicas():
+    """Ranks that lead with one copy of every expert are router-ordered;
+    each spare slot is a (primary slot, replica slot) pair."""
+    split = expert_placement.router_ordered_split
+    order, pairs = split([[7, 0, 5, 2, 3], [1, 6, 3, 4, 7]], 8)
+    assert order == (7, 0, 5, 2, 1, 6, 3, 4)
+    assert pairs == ((7, 4), (0, 9))
+    assert split([[7, 0, 5, 2], [1, 6, 3, 4]], 8) == ((7, 0, 5, 2, 1, 6, 3, 4), ())
+    # A copy on its primary's rank, or a second copy, keeps the slot table.
+    assert split([[7, 0, 5, 2, 0], [1, 6, 3, 4, 7]], 8) is None
+    assert split([[0, 1, 4], [2, 3, 4], [4, 5, 0]], 6) is None
+    # The leading slots must hold every expert once.
+    assert split([[7, 0, 5, 3, 2], [1, 6, 3, 4, 7]], 8) is None

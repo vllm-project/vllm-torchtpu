@@ -28,9 +28,10 @@ class MoEBackend(StrEnum):
 
 # The fused EP MoE's default expert layout at EP8 (40 layers x 384 experts): a
 # per-layer permutation fitted on served AgentX decode routing so the experts
-# one decode step selects together sit on different ranks (see the file's
-# "meta"). Applied router-ordered, so it costs nothing per step.
-EP8_EXPERT_LAYOUT = "dsv41_flash_ep8_agentx_decode"
+# one decode step selects together sit on different ranks, plus two late-bound
+# replicas of hot experts per rank (see the file's "meta"). Applied
+# router-ordered; the replicas cost two experts' weights per rank and layer.
+EP8_EXPERT_LAYOUT = "dsv41_flash_ep8_agentx_decode_r2"
 
 
 @dataclass(frozen=True)

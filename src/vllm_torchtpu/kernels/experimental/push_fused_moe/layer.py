@@ -403,6 +403,7 @@ def fused_ep_moe_push(
     decode_combine=True,
     expert_slot=None,
     expert_load=None,
+    replica_slots=None,
     shared_expert=None,
     shared_limit=None,
     shared_output_scale=None,
@@ -479,6 +480,16 @@ def fused_ep_moe_push(
     the routing exchange's, identical on every shard. Without either, the
     program is unchanged.
 
+    `replica_slots` [R, 2] i32 (replicated, optional) is a router-ordered
+    layout's late-bound replicas (expert_placement.replica_table): each
+    shard's first e_logical / ep slots hold every expert once, in the order
+    the router scores them, and the rest hold copies; row i names a copy's
+    (primary slot, replica slot). Selection maps router id p to its primary
+    slot, and a step admitted to the pair-table path then binds each
+    replicated expert to the copy on the shard visiting fewer experts
+    (plan_kernel._late_bind); larger steps use the primaries. Every copy
+    holds the same weights, so outputs do not change.
+
     `shared_expert` (w13, s13, w2, s2), replicated, is the layer's per-channel
     FP8 shared expert (`kernels/quantized_matmul/shared_expert.fp8_swiglu_mlp`
     with `shared_limit`). It is computed on this shard's rows after the
@@ -516,6 +527,7 @@ def fused_ep_moe_push(
     T, hidden = x.shape
     e_total = w1.shape[0]
     has_expert_slot = expert_slot is not None
+    has_replicas = replica_slots is not None
     has_expert_load = expert_load is not None
     has_shared = shared_expert is not None
     if has_shared and (len(shared_expert) != 4 or shared_limit is None):
@@ -525,7 +537,20 @@ def fused_ep_moe_push(
             "shared_output_scale scales the routed output for a shared add"
         )
     # Global experts the router scores; without a layout, one slot each.
-    e_logical = gating.shape[1] if has_expert_slot else e_total
+    e_logical = gating.shape[1] if has_expert_slot or has_replicas else e_total
+    if has_replicas and (
+        has_expert_slot
+        or replica_slots.ndim != 2
+        or replica_slots.shape[1] != 2
+        or replica_slots.dtype != jnp.int32
+        or e_total <= e_logical
+    ):
+        raise ValueError(
+            "replica_slots must be i32 [replicas, 2] of a layout with more "
+            f"slots ({e_total}) than router ids ({e_logical}) and no slot "
+            f"table; got {jnp.dtype(replica_slots.dtype).name}"
+            f"{tuple(replica_slots.shape)}"
+        )
     if has_expert_slot and (
         expert_slot.ndim != 2
         or expert_slot.shape[0] != e_logical
@@ -594,6 +619,11 @@ def fused_ep_moe_push(
         mates = {r: (g[1 - h], h) for g in shared_chip_pairs for h, r in enumerate(g)}
         chip_pair_ids = tuple(mates[r] for r in range(ep))
     g_local = e_total // ep
+    # Router ids per shard: a replica layout's primaries lead each shard's
+    # slots, so router id p is slot p + (p // p_local) * (g_local - p_local).
+    p_local = e_logical // ep
+    if has_replicas and e_logical % ep:
+        raise ValueError(f"{e_logical} router ids do not split over ep={ep}")
     if T % ep or gating.shape != (T, e_logical):
         raise ValueError(
             "input and gating rows must agree and partition evenly over EP"
@@ -720,6 +750,21 @@ def fused_ep_moe_push(
     )
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
+    # Late binding rewrites the pair-table path's tables and payload ids
+    # (plan_kernel._late_bind); any other step routes to the primaries.
+    late_replicas = bool(
+        has_replicas
+        and tc_exchange
+        and exchange_tables
+        and kernel_plan_tables
+        and pair_kernel
+        and not wide_pairs
+        and form.quantized_activations
+        and pair_tables_apply(
+            t_local, topk, layout[0], act_scale_slab_rows(ragged_stride)
+        )
+    )
+    n_rep = int(replica_slots.shape[0]) if late_replicas else 0
 
     def exchange_all_gather(packed, rank_l):
         """The routing exchange all-gather of the flat i32 payload."""
@@ -731,7 +776,7 @@ def fused_ep_moe_push(
 
     def unpack_operands(scales_gating_biases):
         """(w1 scale, w2 scale, gate, hash ids, score bias, slot table, load
-        accumulator, shared expert, bias iterator)."""
+        accumulator, replica pairs, shared expert, bias iterator)."""
         operands = iter(scales_gating_biases)
         if pad_scale_rows:
             # [G * rows, N] -> [G, rows, N]: whole sublane tiles per expert,
@@ -750,6 +795,7 @@ def fused_ep_moe_push(
         score_bias_l = next(operands) if has_score_bias else None
         expert_slot_l = next(operands) if has_expert_slot else None
         expert_load_l = next(operands) if has_expert_load else None
+        replicas_l = next(operands) if has_replicas else None
         shared_l = tuple(next(operands) for _ in range(4)) if has_shared else None
         return (
             w1s_l,
@@ -759,6 +805,7 @@ def fused_ep_moe_push(
             score_bias_l,
             expert_slot_l,
             expert_load_l,
+            replicas_l,
             shared_l,
             operands,
         )
@@ -813,6 +860,8 @@ def fused_ep_moe_push(
             topk_idx = _to_slots(
                 topk_idx, expert_slot_l, me * t_local, onehot=onehot_slots
             )
+        if has_replicas:
+            topk_idx = topk_idx + (topk_idx // p_local) * (g_local - p_local)
         topk_idx = _relabel_expert_ids_to_mesh_order(
             topk_idx, g_local=g_local, mesh_ep_ranks=mesh_ep_ranks
         )
@@ -872,6 +921,8 @@ def fused_ep_moe_push(
         x_l=None,
         shared_fn=None,
         exchange_slab=None,
+        replicas_l=None,
+        moved=None,
     ):
         """Dispatch tables, SparseCore pre-push, plan, kernel and combine.
 
@@ -1057,6 +1108,8 @@ def fused_ep_moe_push(
                 block=block,
                 e_total=e_total,
                 scale_rows=scale_rows,
+                replicas=replicas_l if n_rep else None,
+                moved=moved,
             )
             pair_tables = (pos_k, mirror_k)
             slab_row = None
@@ -1242,6 +1295,7 @@ def fused_ep_moe_push(
             score_bias_l,
             expert_slot_l,
             expert_load_l,
+            replicas_l,
             shared_l,
             bias_it,
         ) = unpack_operands(scales_gating_biases)
@@ -1253,6 +1307,7 @@ def fused_ep_moe_push(
         )
         pre_tables = None
         exchange_slab = None
+        moved = None
         shared_in, shared_fn = x_l, None
         # On its unfused path the shared expert splits around the exchange.
         split_shared = (
@@ -1308,7 +1363,9 @@ def fused_ep_moe_push(
                 light_prepush=light_prepush,
                 single_barrier=bool(single_barrier),
                 scatter_rows=wide_pairs,
+                n_rep=n_rep,
             )
+            late = (replicas_l,) if n_rep else ()
             if split_shared:
                 start, done = build_exchange_rows_tables_split(**table_kw)
                 handle = start(packed, rank_l[0, 0], q_l, tok)
@@ -1318,12 +1375,12 @@ def fused_ep_moe_push(
                     shared_in = gate_up(shared_in, w13, s13, limit=shared_limit)
                 shared_in, handle = lax.optimization_barrier((shared_in, handle))
                 exchange, q_sorted, *pre_tables, exchange_slab = done(
-                    handle, q_l, seg_start
+                    handle, q_l, seg_start, *late
                 )
             elif exchange_tables:
                 exchange, q_sorted, *pre_tables, exchange_slab = (
                     build_exchange_rows_tables(**table_kw)(
-                        packed, rank_l[0, 0], q_l, tok, seg_start
+                        packed, rank_l[0, 0], q_l, tok, seg_start, *late
                     )
                 )
             else:
@@ -1333,6 +1390,9 @@ def fused_ep_moe_push(
                     n_rows=tok.shape[0],
                     single_barrier=bool(single_barrier),
                 )(packed, rank_l[0, 0], q_l, tok)
+            if n_rep:
+                # The moved flags follow the payload (plan_kernel).
+                exchange_slab, moved = pre_tables.pop(), exchange_slab
             exchange = exchange.reshape(ep, layout[-1])
         else:
             # Issue the routing exchange before the local sort, so the sort
@@ -1374,6 +1434,8 @@ def fused_ep_moe_push(
             shared_in,
             shared_fn,
             exchange_slab,
+            replicas_l,
+            moved,
         )
 
     bias_args = tuple(b for b in (w1_bias, w2_bias) if b is not None)
@@ -1387,13 +1449,20 @@ def fused_ep_moe_push(
     # Replicated like the score bias: indexed by global expert / slot id.
     expert_slot_args = (expert_slot,) if has_expert_slot else ()
     expert_load_args = (expert_load,) if has_expert_load else ()
+    replica_args = (replica_slots,) if has_replicas else ()
     # Replicated: every shard holds the whole shared expert.
     shared_args = () if shared_expert is None else tuple(shared_expert)
     in_specs = (
         (P(ax),) * (5 + len(scale_args) + len(hash_args))
         # A per-token score bias rides with the gating rows.
         + (P(ax) if row_bias else P(),) * len(score_bias_args)
-        + (P(),) * (len(expert_slot_args) + len(expert_load_args) + len(shared_args))
+        + (P(),)
+        * (
+            len(expert_slot_args)
+            + len(expert_load_args)
+            + len(replica_args)
+            + len(shared_args)
+        )
         + (P(ax),) * len(bias_args)
     )
     args = (
@@ -1404,6 +1473,7 @@ def fused_ep_moe_push(
         + score_bias_args
         + expert_slot_args
         + expert_load_args
+        + replica_args
         + shared_args
         + bias_args
     )
@@ -1440,6 +1510,7 @@ def fused_ep_moe_push(
         has_hash_ids and cast(jax.Array, hash_topk_ids).dtype,
         has_expert_slot and tuple(cast(jax.Array, expert_slot).shape),
         has_expert_load,
+        has_replicas and tuple(cast(jax.Array, replica_slots).shape),
         float(routed_scaling_factor),
         logical_intermediate_size,
         n_pre,
