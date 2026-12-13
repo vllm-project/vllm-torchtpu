@@ -237,6 +237,7 @@ def _pair(norm, linear, emit_y: bool, fuse_projection: bool = False) -> bool:
             "_nqp_lnw", norm.weight.detach().reshape(1, -1), persistent=False
         )
         norm._op_nqp = _get_norm_qkva_prefill_op(norm.variance_epsilon, emit_y)
+        norm._nqp_emit_y = emit_y
     return True
 
 
@@ -1121,6 +1122,7 @@ class TpuRMSNorm(RMSNorm):
         self._op_quant = None
         # TPU_PREFILL_NORM_QKVA: set by arm_prequant.
         self._op_nqp = None
+        self._nqp_emit_y = False
         # TPU_FUSED_ADD_RMSNORM_QUANT_MOE: set by arm_prequant_moe.
         self._prequant_moe_slot = None
         self._prequant_moe_cut_over = 0
@@ -1280,7 +1282,12 @@ class TpuRMSNorm(RMSNorm):
             cast(torch.Tensor, self._nqp_ws),
         )
         self._prequant_slot.value = (qkv,)
-        return y, new_res
+        # The unfused side reads the norm's own weight; lift it here too, on
+        # a live output (without emit_y, y is dead).
+        assert _retain_buffers is not None
+        if self._nqp_emit_y:
+            return _retain_buffers(y, self.weight), new_res
+        return y, _retain_buffers(new_res, self.weight)
 
     def _forward_unfused(self, x: torch.Tensor, residual: torch.Tensor | None):
         if not self._use_pallas(x, residual):
