@@ -84,6 +84,7 @@ if TYPE_CHECKING:
     TPU_DRAFT_DCP_PAIR_MERGE: bool = False
     TPU_DRAFT_DCP_PAIR_MERGE_BLOCK: bool = False
     TPU_DSPARK_DRAFT_AR_MLP: bool = True
+    TPU_DSPARK_DRAFT_AR_QKV: bool = True
     TPU_DSPARK_CONTEXT_RH_GATHER: bool = True
     TPU_DRAFT_ATTEND_OPT: str = ""
     TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS: int = 0
@@ -1023,6 +1024,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # weights stream in during the all-reduce (models/minimax_m3/
     # dspark_ar_mlp.py). Armed after a self-test, all layers or none.
     "TPU_DSPARK_DRAFT_AR_MLP": env_bool("TPU_DSPARK_DRAFT_AR_MLP", default=True),
+    # With TPU_DSPARK_DRAFT_AR_MLP armed: each later draft layer's input
+    # (the previous layer's FFN all-reduce, residual add, input RMSNorm and
+    # qkv_proj) in one Pallas call streaming the qkv weight during the
+    # all-reduce (dspark_ar_mlp.py `_arm_qkv`).
+    "TPU_DSPARK_DRAFT_AR_QKV": env_bool("TPU_DSPARK_DRAFT_AR_QKV", default=True),
     # MiniMax DSpark context: the column-parallel fc's chunks gathered by the
     # RH all-reduce kernel's all-gather from TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS
     # rows (models/minimax_m3/dspark_context_gather.py). Armed after a

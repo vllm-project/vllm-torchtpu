@@ -136,7 +136,8 @@ class MiniMaxM3DSparkAttention(DFlashQwen3Attention):
     """Full GQA attention with Gemma q/k norms and partial NeoX RoPE.
 
     The inherited forward (qkv -> per-head norms -> RoPE -> attention ->
-    o_proj) applies unchanged once the norms are Gemma ones.
+    o_proj) applies once the norms are Gemma ones; `forward` repeats its steps
+    after the projection for a qkv computed elsewhere.
     """
 
     def __init__(
@@ -171,6 +172,26 @@ class MiniMaxM3DSparkAttention(DFlashQwen3Attention):
         )
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor | None,
+        qkv: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """The inherited forward; with ``qkv`` (this rank's qkv_proj columns,
+        TPU_DSPARK_DRAFT_AR_QKV) the steps of `DFlashQwen3Attention.forward`
+        after its projection, which this must follow."""
+        if qkv is None:
+            return super().forward(positions, hidden_states)
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        q = _per_head_norm(q, self.q_norm, self.head_dim)
+        k = _per_head_norm(k, self.k_norm, self.head_dim)
+        q, k = self.rotary_emb(positions, q, k)
+        if getattr(self, "v_scale", None) is not None:
+            v = v * self.v_scale
+        output, _ = self.o_proj(self.attn(q, k, v))
+        return output
 
 
 class MiniMaxM3DSparkDecoderLayer(DFlashQwen3DecoderLayer):
@@ -327,9 +348,46 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
         the target may take, so the draft keeps the precision it ships in."""
         prev = pallas_all_reduce.enter_draft_scope()
         try:
-            return super().forward(*args, **kwargs)
+            if getattr(self.layers[-1], "_ar_qkv_op", None) is None:
+                return super().forward(*args, **kwargs)
+            return self._forward_ar_fused(*args, **kwargs)
         finally:
             pallas_all_reduce.exit_draft_scope(prev)
+
+    def _forward_ar_fused(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        input_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """The backbone with TPU_DSPARK_DRAFT_AR_MLP and _AR_QKV armed
+        (`dspark_ar_mlp`): each layer's MLP partial is reduced by the next
+        layer's qkv op (all-reduce, residual add, input norm, qkv_proj), the
+        last one here before the final norm."""
+        hidden = (
+            self.embed_input_ids(input_ids) if input_embeds is None else input_embeds
+        )
+        residual, partial = hidden, None
+        for layer in self.layers:
+            attn, rank = layer.self_attn, layer._mesh_rank
+            if partial is None:
+                out = attn(positions, layer.input_layernorm(hidden))
+            else:
+                # The flipped bf16 [hidden, n] qkv_proj weight (checked at arm).
+                qkv, residual = layer._ar_qkv_op(
+                    partial, residual, layer._ar_qkv_norm_w, attn.qkv_proj.weight, rank
+                )
+                out = attn(positions, None, qkv=qkv)
+            partial, residual = layer._ar_mlp_op(
+                out,
+                residual,
+                layer._ar_mlp_norm_w,
+                layer.mlp.gate_up_proj.weight,
+                layer.mlp.down_proj.weight,
+                rank,
+            )
+        hidden, _ = self.norm(tensor_model_parallel_all_reduce(partial), residual)
+        return hidden
 
     def prepare_draft_kv_write(self) -> None:
         """With TPU_MINIMAX_M3_DSPARK_ONE_KV_WRITE, build the all-layer sharded

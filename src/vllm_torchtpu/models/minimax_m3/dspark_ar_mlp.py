@@ -30,6 +30,15 @@ all_reduce(x) and y the MLP's TP partial of RMSNorm(r) * weight, which the
 layer then all-reduces as before. Each op decides on its static row count:
 the kernel up to MAX_ROWS where `rh.mlp_slots` fits it, else the draft
 all-reduce and the same math in XLA, so every bucket traces the same graph.
+TPU_DSPARK_DRAFT_AR_QKV (`_arm_qkv`) gives every later layer a second op,
+
+  ar_qkv(y, residual, weight, w_qkv, rank) -> (qkv, r)
+
+(`rh.all_reduce_add_norm_linear`): the previous layer's MLP partial y reduced,
+r = residual + all_reduce(y), qkv = RMSNorm(r) * weight @ w_qkv, the qkv weight
+(15.7 MB a rank at TP8) streaming into VMEM during the all-reduce. Unfused,
+qkv_proj read it from HBM after the all-reduce: XLA prefetches it into VMEM
+only beside kernels that leave the room, which the MLP op does not.
 The all-reduce in the kernel sums in f32 below
 TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS rows (the flat and two-level kernels'
 precision) and in the draft op's RH mode above; it ignores
@@ -94,6 +103,15 @@ def kernel_args(rows: int, hidden: int, i2: int, route: dict) -> dict | None:
     return {"mode": mode, "parts": route["parts"]}
 
 
+def _xla_add_norm(reduce, x, residual, weight, rank, eps: float):
+    """(normed, r) of the ops' XLA math: r = bf16(residual + reduce(x)) and
+    the RMSNorm of r, as the kernels' add + norm epilogue."""
+    r = (reduce(x, rank).astype(F32) + residual.astype(F32)).astype(BF16)
+    rf = r.astype(F32)
+    inv = lax.rsqrt(jnp.mean(rf * rf, axis=-1, keepdims=True) + eps)
+    return (rf * inv * weight.astype(F32)).astype(BF16), r
+
+
 def _body(armed, tab, hidden: int, i2: int, eps: float, act: tuple, route: dict):
     reduce = pallas_all_reduce.draft_reduce_body(armed)
     limit, alpha, beta = act
@@ -114,10 +132,7 @@ def _body(armed, tab, hidden: int, i2: int, eps: float, act: tuple, route: dict)
                 estimate=True,
                 **args,
             )
-        r = (reduce(x, rank).astype(F32) + residual.astype(F32)).astype(BF16)
-        rf = r.astype(F32)
-        inv = lax.rsqrt(jnp.mean(rf * rf, axis=-1, keepdims=True) + eps)
-        normed = (rf * inv * weight.astype(F32)).astype(BF16)
+        normed, r = _xla_add_norm(reduce, x, residual, weight, rank, eps)
         gu = jnp.dot(normed, w_gu, preferred_element_type=F32).astype(BF16).astype(F32)
         g = jnp.minimum(gu[:, : i2 // 2], limit)
         u = jnp.clip(gu[:, i2 // 2 :], -limit, limit)
@@ -161,6 +176,129 @@ def _make_op(armed, tab, hidden: int, i2: int, eps: float, act: tuple, route: di
     return op
 
 
+def linear_max_rows(hidden: int, n: int, route: dict) -> int:
+    """The largest row count of the contiguous run of multiples of 8 from 8
+    up to MAX_ROWS that `rh.linear_fits` takes (0 for none)."""
+    top = 0
+    for rows in range(8, MAX_ROWS + 1, 8):
+        mode = "f32" if rows < route["rh_min"] else route["rh_mode"]
+        if mode not in ("f32", "bf16") or not rh.linear_fits(rows, hidden, n, mode):
+            break
+        top = rows
+    return top
+
+
+def linear_kernel_args(rows: int, hidden: int, n: int, route: dict) -> dict | None:
+    """`kernel_args` of the all-reduce + norm + linear op: multiples of 8 rows
+    up to `linear_max_rows`, else None (the XLA math)."""
+    if rows % 8 or rows > linear_max_rows(hidden, n, route):
+        return None
+    mode = "f32" if rows < route["rh_min"] else route["rh_mode"]
+    return {"mode": mode, "parts": route["parts"]}
+
+
+def _linear_body(armed, tab, hidden: int, n: int, eps: float, route: dict):
+    reduce = pallas_all_reduce.draft_reduce_body(armed)
+
+    def body(x, residual, weight, w_lin, rank):
+        args = linear_kernel_args(x.shape[0], hidden, n, route)
+        if args is not None:
+            return rh.all_reduce_add_norm_linear(
+                x, residual, weight, w_lin, rank, tab, eps, estimate=True, **args
+            )
+        normed, r = _xla_add_norm(reduce, x, residual, weight, rank, eps)
+        return jnp.dot(normed, w_lin, preferred_element_type=F32).astype(BF16), r
+
+    return body
+
+
+def _make_linear_op(armed, tab, hidden: int, n: int, eps: float, route: dict):
+    mesh = armed.mesh
+    axis = mesh.axis_names[0]
+    specs = (P(axis), P(axis), P(), P(axis), P(axis))
+    out_specs = (P(axis), P(axis))
+    f = jax.shard_map(
+        _linear_body(armed, tab, hidden, n, eps, route),
+        mesh=mesh,
+        in_specs=specs,
+        out_specs=out_specs,
+        check_vma=False,
+    )
+
+    def fn(x: A, residual: A, weight: A, w_lin: A, rank: A) -> tuple[A, A]:
+        args = (x, residual, weight, w_lin, rank)
+        return f(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+        )
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        "pallas::dspark_draft_ar_qkv",
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=out_specs,
+    )
+    op.register_fake(
+        lambda x, residual, weight, w_lin, rank: (
+            x.new_empty((x.shape[0], w_lin.shape[1])),
+            torch.empty_like(x),
+        )
+    )
+    return op
+
+
+def _check(results: list, name: str, rows: int, got, want) -> None:
+    got, want = got.float().cpu(), want.float().cpu()
+    err = float((got - want).abs().max())
+    scale = float(want.abs().max())
+    ok = bool(torch.isfinite(got).all()) and err <= scale * _SELFTEST_REL_TOL
+    verdict = "ok" if ok else "FAIL"
+    results.append((ok, f"{name}@{rows}: {verdict} max_abs={err:.3g} of {scale:.3g}"))
+
+
+def _selftest_qkv(op, layer, rank, rows_list) -> bool:
+    """Whether the qkv op gives this rank what the unfused path computes: the
+    draft all-reduce of the previous layer's MLP partial, the layer's input
+    norm (residual add) and its qkv_proj columns. Collective over the TP
+    group; a wrong rank or mesh hangs, so a timeout dumps and exits."""
+    from vllm_torchtpu.models.minimax_m3.dspark import _flipped_weight
+
+    device = rank.device
+    hidden = layer.hidden_size
+    mine = torch.Generator().manual_seed(1 + get_tp_group().rank_in_group)
+    shared = torch.Generator().manual_seed(0)
+
+    def rnd(gen, *shape, scale=1.0):
+        return (
+            (torch.randn(*shape, generator=gen) * scale).to(torch.bfloat16).to(device)
+        )
+
+    w_qkv = _flipped_weight(layer.self_attn.qkv_proj, torch.bfloat16)
+    results = []
+    prev = pallas_all_reduce.enter_draft_scope()
+    faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
+    try:
+        for rows in rows_list:
+            x, res = rnd(mine, rows, hidden), rnd(shared, rows, hidden, scale=4.0)
+            normed, want_r = layer.input_layernorm(
+                tensor_model_parallel_all_reduce(x), res.clone()
+            )
+            want_qkv = torch.matmul(normed, w_qkv)
+            got_qkv, got_r = op(x, res, layer._ar_qkv_norm_w, w_qkv, rank)
+            _check(results, "r", rows, got_r, want_r)
+            _check(results, "qkv", rows, got_qkv, want_qkv)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+        pallas_all_reduce.exit_draft_scope(prev)
+    ok = all(p for p, _ in results)
+    (logger.info if ok else logger.warning)(
+        "DSpark draft all-reduce + norm + qkv self-test: %s",
+        "; ".join(r for _, r in results),
+    )
+    return ok
+
+
 def _selftest(op, layer, rank, rows_list) -> bool:
     """Whether the op gives this rank what the unfused layer computes: the
     draft all-reduce, the post-attention norm and the MLP's partial (r and y
@@ -189,16 +327,8 @@ def _selftest(op, layer, rank, rows_list) -> bool:
             w_gu, w_dn = mlp.gate_up_proj.weight, mlp.down_proj.weight
             want_y = torch.matmul(mlp.activation(normed), w_dn)
             got_y, got_r = op(x, res, layer._ar_mlp_norm_w, w_gu, w_dn, rank)
-            for name, got, want in (("r", got_r, want_r), ("y", got_y, want_y)):
-                got, want = got.float().cpu(), want.float().cpu()
-                err = float((got - want).abs().max())
-                scale = float(want.abs().max())
-                ok = (
-                    bool(torch.isfinite(got).all()) and err <= scale * _SELFTEST_REL_TOL
-                )
-                verdict = "ok" if ok else "FAIL"
-                msg = f"{name}@{rows}: {verdict} max_abs={err:.3g} of {scale:.3g}"
-                results.append((ok, msg))
+            _check(results, "r", rows, got_r, want_r)
+            _check(results, "y", rows, got_y, want_y)
     finally:
         faulthandler.cancel_dump_traceback_later()
         pallas_all_reduce.exit_draft_scope(prev)
@@ -300,4 +430,72 @@ def arm(draft_model: torch.nn.Module) -> int:
         max(r for r in range(16, 1025, 16) if kernel_args(r, hidden, i2, route)),
         ",".join(str(r) for r in rows_list),
     )
+    if envs.TPU_DSPARK_DRAFT_AR_QKV:
+        _arm_qkv(layers, armed, tab, route)
     return len(layers)
+
+
+def _arm_qkv(layers, armed, tab, route) -> None:
+    """Arm the all-reduce + input norm + qkv op on every draft layer after the
+    first (all or none): each takes the previous layer's MLP partial, so the
+    MLP op must be armed. Collective over the TP group."""
+    from vllm_torchtpu.models.minimax_m3.dspark import _flipped_weight
+
+    tp = get_tp_group()
+    hidden = layers[0].hidden_size
+    later = layers[1:]
+    refusal = None if later else "one draft layer"
+    shapes, eps = set(), set()
+    for i, layer in enumerate(later if not refusal else [], start=1):
+        norm, qkv = layer.input_layernorm, layer.self_attn.qkv_proj
+        w = _flipped_weight(qkv, torch.bfloat16)
+        if not isinstance(norm, GemmaRMSNorm):
+            refusal = f"layer {i}'s input norm is not GemmaRMSNorm"
+        elif w is None or w.shape[0] != hidden:
+            refusal = f"layer {i}'s qkv_proj weight is not a plain bf16 [hidden, n]"
+        if refusal:
+            break
+        shapes.add(tuple(w.shape))
+        eps.add(norm.variance_epsilon)
+    if not refusal and (len(shapes) != 1 or len(eps) != 1):
+        refusal = f"draft layers differ: {shapes} {eps}"
+    if not refusal:
+        ((_, n),) = shapes
+        if not any(linear_kernel_args(r, hidden, n, route) for r in (16, 128)):
+            refusal = "the kernel fits no draft bucket"
+    seen = [None] * tp.world_size
+    torch.distributed.all_gather_object(seen, refusal, group=tp.cpu_group)
+    if any(seen):
+        logger.warning("DSpark draft all-reduce + norm + qkv not armed: %s", seen)
+        return
+    (eps,) = eps
+    op = _make_linear_op(armed, tab, hidden, n, float(eps), route)
+    for layer in later:
+        layer.register_buffer(
+            "_ar_qkv_norm_w",
+            norm_hoist.gemma_weight(layer.input_layernorm),
+            persistent=False,
+        )
+    rows_list = [
+        r for r in (16, 64, 128, 320) if linear_kernel_args(r, hidden, n, route)
+    ]
+    rows_list.append(MAX_ROWS + 16)  # the XLA math
+    ok = _selftest_qkv(op, later[0], armed.rank, rows_list)
+    torch.distributed.all_gather_object(seen, ok, group=tp.cpu_group)
+    if not all(seen):
+        logger.warning(
+            "DSpark draft all-reduce + norm + qkv: self-test failed %s", seen
+        )
+        for layer in later:
+            del layer._ar_qkv_norm_w
+        return
+    for layer in later:
+        layer._ar_qkv_op = op
+    logger.info(
+        "DSpark draft: %d layers run the previous layer's FFN all-reduce, residual"
+        " add, input norm and qkv_proj in one kernel up to %d rows"
+        " (TPU_DSPARK_DRAFT_AR_QKV); self-test passed at %s rows",
+        len(later),
+        linear_max_rows(hidden, n, route),
+        ",".join(str(r) for r in rows_list),
+    )

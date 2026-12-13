@@ -159,6 +159,23 @@ def vmem_bytes(m: int, h: int, mode: str, fused: bool) -> int:
 RH_SEND_POINTS = 6
 
 
+def _add_norm(res_ref, y_ref, w_ref, r_out, n_out, *, m: int, rb: int, eps: float):
+    """r = bf16(res + y) and normed = bf16(r * rsqrt(mean(r^2) + eps) * w)
+    (all [m, h] refs), rb rows at a time, inside a kernel."""
+    wv = w_ref[...]
+
+    def block(b, carry):
+        rows = pl.ds(pl.multiple_of(b * rb, rb), rb)
+        r = (res_ref[rows, :].astype(F32) + y_ref[rows, :].astype(F32)).astype(BF16)
+        r_out[rows, :] = r
+        rf = r.astype(F32)
+        inv = lax.rsqrt(jnp.mean(rf * rf, axis=-1, keepdims=True) + eps)
+        n_out[rows, :] = (rf * inv * wv).astype(BF16)
+        return carry
+
+    lax.fori_loop(0, m // rb, block, 0)
+
+
 def _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep, s2_in,
                s3_src, s3_keep, s3_in, red, sems, *, w: int, parts: int, acc_t,
                after_sends=None):
@@ -298,18 +315,7 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
                            s2_in, s3_src, s3_keep, s3_in, red, sems, w=w, parts=parts,
                            acc_t=acc_t)
         if fused:
-            wv = w_ref[...]
-
-            def norm_block(b, carry):
-                rows = pl.ds(pl.multiple_of(b * rb, rb), rb)
-                r = (res_ref[rows, :].astype(F32) + y_ref[rows, :].astype(F32)).astype(BF16)
-                r_out[rows, :] = r
-                rf = r.astype(F32)
-                inv = lax.rsqrt(jnp.mean(rf * rf, axis=-1, keepdims=True) + eps)
-                n_out[rows, :] = (rf * inv * wv).astype(BF16)
-                return carry
-
-            lax.fori_loop(0, m // rb, norm_block, 0)
+            _add_norm(res_ref, y_ref, w_ref, r_out, n_out, m=m, rb=rb, eps=eps)
         for c in sends:
             c.wait_send()
 
@@ -543,19 +549,7 @@ def _call_mlp(m: int, h: int, i2: int, mode: str, parts: int, eps: float, slots_
         sends = _rh_stages(rank_ref, tab_ref, x_ref, ar_ref, s1_in, s2_src, s2_keep,
                            s2_in, s3_src, s3_keep, s3_in, red, sems, w=w, parts=parts,
                            acc_t=acc_t, after_sends=after_sends)
-        wv = w_ref[...]
-
-        def norm_block(b, carry):
-            rows = pl.ds(pl.multiple_of(b * rb, rb), rb)
-            r = res_ref[rows, :].astype(F32) + ar_ref[rows, :].astype(F32)
-            r = r.astype(BF16)
-            r_out[rows, :] = r
-            rf = r.astype(F32)
-            inv = lax.rsqrt(jnp.mean(rf * rf, axis=-1, keepdims=True) + eps)
-            normed[rows, :] = (rf * inv * wv).astype(BF16)
-            return carry
-
-        lax.fori_loop(0, m // rb, norm_block, 0)
+        _add_norm(res_ref, ar_ref, w_ref, r_out, normed, m=m, rb=rb, eps=eps)
         # gate_up, K tile by K tile; a slot refills after its last read.
         for k in range(n_gu):
             gu_copy(k).wait()
@@ -642,6 +636,116 @@ def _call_mlp(m: int, h: int, i2: int, mode: str, parts: int, eps: float, slots_
         cost_estimate=cost if estimate else None,
         name=f"tp_all_reduce_rh_{mode}_mlp-m_{m}-h_{h}-i_{i2}-p_{parts}-g_{slots_gu}"
              f"-d_{slots_dn}",
+    )
+
+
+# `all_reduce_add_norm_linear`: one bias-free linear's whole [h, n] weight is
+# held in VMEM, its DMAs in row chunks of LIN_KT rows ([LIN_KT, n],
+# contiguous) issued while the all-reduce runs; within LIN_VMEM_BYTES.
+LIN_KT = 1024
+LIN_VMEM_BYTES = 48 << 20
+
+
+def linear_vmem_bytes(m: int, h: int, n: int, mode: str = "bf16") -> int:
+    """`all_reduce_add_norm_linear`'s VMEM: operands, stage buffers, the
+    weight and the output."""
+    w = h // _N
+    total = 5 * m * h * 2  # x, res, all-reduce, r, normed
+    total += 8 * h * 4  # norm weight (8 sublanes)
+    total += 5 * m * w * 2 + 9 * m * w * (4 if mode == "f32" else 2)  # stage buffers
+    total += h * n * 2 + m * n * 2  # weight, output
+    return total
+
+
+def linear_fits(m: int, h: int, n: int, mode: str = "bf16") -> bool:
+    """Whether the kernel takes [m, h] rows and an [h, n] weight: the shapes
+    tile and its VMEM fits LIN_VMEM_BYTES with 4 MiB headroom."""
+    return (supported(m, h) and h % LIN_KT == 0 and n % _LANES == 0
+            and linear_vmem_bytes(m, h, n, mode) + (4 << 20) <= LIN_VMEM_BYTES)
+
+
+@functools.cache
+def _call_linear(m: int, h: int, n: int, mode: str, parts: int, eps: float,
+                 estimate: bool = False):
+    w = h // _N
+    acc_t = F32 if mode == "f32" else BF16
+    parts = parts_for(w, parts)
+    rb = 16 if m % 16 == 0 else 8
+    n_k = h // LIN_KT
+
+    def kernel(rank_ref, tab_ref, x_ref, res_ref, w_ref, wl_hbm, o_out, r_out, ar_ref,
+               normed, wl, wl_sem, s1_in, s2_src, s2_keep, s2_in, s3_src, s3_keep,
+               s3_in, red, *sems):
+        chunks = [
+            pltpu.make_async_copy(wl_hbm.at[pl.ds(k * LIN_KT, LIN_KT), :],
+                                  wl.at[pl.ds(k * LIN_KT, LIN_KT), :], wl_sem.at[k])
+            for k in range(n_k)]
+        # As in `_call_mlp`: the chunks start a few at a time behind the
+        # all-reduce's sends.
+        plan = _start_plan(n_k)
+        for c in chunks[:plan[0]]:
+            c.start()
+
+        def after_sends(i):
+            for c in chunks[sum(plan[:i + 1]):sum(plan[:i + 2])]:
+                c.start()
+
+        sends = _rh_stages(rank_ref, tab_ref, x_ref, ar_ref, s1_in, s2_src, s2_keep,
+                           s2_in, s3_src, s3_keep, s3_in, red, sems, w=w, parts=parts,
+                           acc_t=acc_t, after_sends=after_sends)
+        _add_norm(res_ref, ar_ref, w_ref, r_out, normed, m=m, rb=rb, eps=eps)
+        for c in chunks:
+            c.wait()
+        # One dot over the full K (f32, one bf16 rounding).
+        o_out[...] = jnp.dot(normed[...], wl[...],
+                             preferred_element_type=F32).astype(BF16)
+        for c in sends:
+            c.wait_send()
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    scratch = [
+        pltpu.VMEM((m, h), BF16),  # all-reduce
+        pltpu.VMEM((m, h), BF16),  # normed
+        pltpu.VMEM((h, n), BF16),  # weight
+        pltpu.SemaphoreType.DMA((n_k,)),
+        pltpu.VMEM((4, m, w), BF16),  # s1_in
+        pltpu.VMEM((2, m, w), acc_t),  # s2_src
+        pltpu.VMEM((2, m, w), acc_t),  # s2_keep
+        pltpu.VMEM((2, m, w), acc_t),  # s2_in
+        pltpu.VMEM((m, w), acc_t),  # s3_src
+        pltpu.VMEM((m, w), acc_t),  # s3_keep
+        pltpu.VMEM((m, w), acc_t),  # s3_in
+        pltpu.VMEM((m, w), BF16),  # red
+        pltpu.SemaphoreType.DMA((4, parts)),
+        pltpu.SemaphoreType.DMA((4, parts)),
+        pltpu.SemaphoreType.DMA((2, parts)),
+        pltpu.SemaphoreType.DMA((2, parts)),
+        pltpu.SemaphoreType.DMA((parts,)),
+        pltpu.SemaphoreType.DMA((parts,)),
+        pltpu.SemaphoreType.DMA((7, parts)),
+        pltpu.SemaphoreType.DMA((_N, parts)),
+    ]
+    # Stated duration: the all-reduce's (the weight streams during it).
+    us = flat.EST_FIXED_US + flat.EST_US_PER_MIB * m * h * 2 / (1 << 20)
+    cost = pl.CostEstimate(flops=int(us * flat.PEAK_FLOPS_PER_US), transcendentals=0,
+                           bytes_accessed=4 * m * h * 2 + h * n * 2 + m * n * 2)
+    return pl.pallas_call(
+        kernel,
+        out_shape=(jax.ShapeDtypeStruct((m, n), BF16),
+                   jax.ShapeDtypeStruct((m, h), BF16)),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            in_specs=[vmem, vmem, vmem, hbm],
+            out_specs=(vmem, vmem),
+            scratch_shapes=scratch,
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=linear_vmem_bytes(m, h, n, mode) + (4 << 20),
+        ),
+        cost_estimate=cost if estimate else None,
+        name=f"tp_all_reduce_rh_{mode}_linear-m_{m}-h_{h}-n_{n}-p_{parts}",
     )
 
 
@@ -1259,6 +1363,30 @@ def all_reduce_add_norm_mlp(x: jax.Array, res: jax.Array, w: jax.Array,
                      tuple(float(a) for a in act), estimate)(
         rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16),
         w.reshape(1, hidden).astype(F32), w_gu, w_dn)
+
+
+def all_reduce_add_norm_linear(x: jax.Array, res: jax.Array, w: jax.Array,
+                               w_lin: jax.Array, rank: jax.Array, tab: np.ndarray,
+                               eps: float, mode: str = "bf16", parts: int = 1,
+                               estimate: bool = False
+                               ) -> tuple[jax.Array, jax.Array]:
+    """(out, r) in one Pallas call: r = bf16(res + all_reduce(x)) (mode f32 or
+    bf16), normed = RMSNorm(r) * w as in `all_reduce_add_norm`, and out =
+    bf16(normed @ w_lin) (f32 over the full K) for this rank's [h, n] weight,
+    which stays in HBM and streams into VMEM while the all-reduce runs. Needs
+    linear_fits(rows, hidden, n, mode)."""
+    rows, hidden = x.shape
+    n = w_lin.shape[1]
+    if (mode not in ("f32", "bf16") or w_lin.shape[0] != hidden
+            or not linear_fits(rows, hidden, n, mode)):
+        raise ValueError(f"tp_all_reduce_rh add_norm_linear: unsupported shapes "
+                         f"{x.shape}, {w_lin.shape}")
+    return _call_linear(rows, hidden, n, mode, parts, float(eps), estimate)(
+        rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16),
+        w.reshape(1, hidden).astype(F32),
+        # The kernel DMAs its weight tiles itself; unpinned, XLA copied the
+        # whole weight into VMEM right before the call.
+        pltpu.with_memory_space_constraint(w_lin, pltpu.HBM))
 
 
 def all_gather(x: jax.Array, rank: jax.Array, tab: np.ndarray, parts: int = 1

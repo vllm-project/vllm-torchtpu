@@ -96,7 +96,7 @@ def interpret(monkeypatch):
 
 
 def _clear_caches():
-    for f in (rh._call, rh._call_q, rh._call_mlp, rh._call_ag,
+    for f in (rh._call, rh._call_q, rh._call_mlp, rh._call_linear, rh._call_ag,
               flat._call):
         f.cache_clear()
 
@@ -435,6 +435,67 @@ def test_rh_add_norm_mlp(interpret, rows, mode):
                           for a in f(x, _ranks(), res, w, w_gu, w_dn))
     np.testing.assert_array_equal(rr, rr_ref)
     _close(y, ref, 2.0**-5)
+
+
+def _add_norm_linear_case(rows, mode, n, shuffle_chunks=False):
+    """(out, r, out_ref, r_ref) of `all_reduce_add_norm_linear` against the add
+    epilogue and an XLA full-K f32 dot of its normed rows. `shuffle_chunks`
+    feeds the kernel a weight whose first two LIN_KT-row chunks are swapped."""
+    eps = 1e-6
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    rng, x, res, w = _streamed_epilogue_case(rows, seed=17)
+    w_lin = jnp.asarray(rng.standard_normal((H, n)) / np.sqrt(H), jnp.bfloat16)
+    w_kernel = w_lin
+    if shuffle_chunks:
+        k = rh.LIN_KT
+        w_kernel = jnp.concatenate([w_lin[k:2 * k], w_lin[:k], w_lin[2 * k:]])
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+
+    def fn(x_, r, res_, w_, wk, wl):
+        out, rr = rh.all_reduce_add_norm_linear(x_, res_, w_, wk, r, tab, eps, mode, 2)
+        normed, rr_ref = rh.all_reduce_add_norm(x_, res_, w_, r, tab, eps, mode, 2)
+        ref = jnp.dot(normed, wl, preferred_element_type=jnp.float32)
+        return out, rr, ref.astype(jnp.bfloat16), rr_ref
+
+    f = jax.jit(jax.shard_map(fn, mesh=mesh,
+                              in_specs=(P("x"), P("x"), P(), P(), P(), P()),
+                              out_specs=(P("x"),) * 4, check_vma=False))
+    return tuple(np.asarray(a.astype(jnp.float32))
+                 for a in f(x, _ranks(), res, w, w_kernel, w_lin))
+
+
+@pytest.mark.parametrize("rows,mode,n", [(8, "bf16", 1280), (16, "f32", 1280),
+                                         (64, "bf16", 256)])
+def test_rh_add_norm_linear(interpret, rows, mode, n):
+    """r is bitwise the add epilogue's; out matches an XLA full-K f32 dot of the
+    epilogue's normed rows within one bf16 rounding."""
+    out, rr, ref, rr_ref = _add_norm_linear_case(rows, mode, n)
+    np.testing.assert_array_equal(rr, rr_ref)
+    ulp = np.maximum(np.abs(ref), 2.0**-100) * 2.0**-7
+    assert np.all(np.abs(out - ref) <= ulp)
+
+
+def test_rh_add_norm_linear_misplaced_chunk_is_caught(interpret):
+    """A weight whose row chunks land in the wrong place fails the check above."""
+    out, _, ref, _ = _add_norm_linear_case(16, "f32", 256, shuffle_chunks=True)
+    ulp = np.maximum(np.abs(ref), 2.0**-100) * 2.0**-7
+    assert np.any(np.abs(out - ref) > ulp)
+
+
+def test_rh_add_norm_linear_gate():
+    """Shapes the kernel takes: multiples of 8 rows within its VMEM, a hidden of
+    whole LIN_KT chunks, 128-lane outputs."""
+    assert rh.linear_fits(8, H, 1280) and rh.linear_fits(320, H, 1280)
+    assert not rh.linear_fits(320, H, 1280, "f32")
+    assert not rh.linear_fits(512, H, 1280)
+    assert not rh.linear_fits(128, H, 1300)
+    assert not rh.linear_fits(128, H + 128, 1280)
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    x = jnp.zeros((128, H), jnp.bfloat16)
+    with pytest.raises(ValueError):
+        rh.all_reduce_add_norm_linear(x, x, jnp.ones((H,), jnp.float32),
+                                      jnp.zeros((H, 1280), jnp.bfloat16),
+                                      jnp.zeros((1,), jnp.int32), tab, 1e-6, "i8")
 
 
 @pytest.mark.parametrize("mode", rh.Q_MODES)

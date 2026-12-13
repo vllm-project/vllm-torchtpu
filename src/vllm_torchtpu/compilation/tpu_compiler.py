@@ -391,8 +391,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # rows) and the widening ops' bodies they share.
     "vllm_torchtpu/models/minimax_m3/ar_norm.py",
     "vllm_torchtpu/models/minimax_m3/quant.py",
-    # The DSpark draft all-reduce + norm + MLP op's routing and XLA body, and
-    # the DSpark context fc's RH gather op and its row gate.
+    # The DSpark draft all-reduce + norm + MLP and + qkv ops' routing and XLA
+    # bodies, and the DSpark context fc's RH gather op and its row gate.
     "vllm_torchtpu/models/minimax_m3/dspark_ar_mlp.py",
     "vllm_torchtpu/models/minimax_m3/dspark_context_gather.py",
 )
