@@ -827,6 +827,76 @@ class TieredOffloadingManager(OffloadingManager):
         self._finished = [f for f in self._finished if f.job_id not in job_ids]
         return drained
 
+    # -- Mooncake L3 pool (offload/mooncake_pool.py) ---------------------------
+
+    def enable_mooncake(self, cfg: Any) -> None:
+        """Turn on the Mooncake pool in every class, the pool split over the
+        classes by host bytes."""
+        from vllm_torchtpu.offload.mooncake_pool import mirror_caps
+
+        caps = mirror_caps(
+            cfg.pool_bytes,
+            [self._plan.capacity(c) * c.bytes_per_entry for c in self._classes],
+            [c.bytes_per_entry for c in self._classes],
+        )
+        for c, manager, cap in zip(self._classes, self._managers, caps):
+            manager.enable_mooncake(c.name, cfg, cap)
+        self.__dict__["_mc_on"] = True
+        if not cfg.groups:
+            return
+        from vllm_torchtpu.offload.mooncake_pool import MooncakeExportGroup
+
+        # One export group per key space: the token-block classes (main, keys,
+        # a merged-key mirror) and the checkpoint classes (gdn-ab, gdn-c, ple)
+        # each keep the same blocks; the first class of each leads.
+        groups = []
+        for name, members in (
+            ("token", [c for c in self._classes if not c.per_checkpoint]),
+            ("ckpt", [c for c in self._classes if c.per_checkpoint]),
+        ):
+            if members:
+                groups.append(
+                    MooncakeExportGroup(
+                        name,
+                        [(self._managers[c.index]._mc, c.groups) for c in members],
+                    )
+                )
+                logger.info(
+                    "TPURaidenOffloadingConnector: mooncake export group %s: "
+                    "leader %s, followers %s",
+                    name,
+                    members[0].name,
+                    [c.name for c in members[1:]],
+                )
+        self.__dict__["_mc_groups"] = groups
+
+    @property
+    def mc_on(self) -> bool:
+        return bool(self.__dict__.get("_mc_on", False))
+
+    def mc_step(self) -> None:
+        for manager in self._managers:
+            if manager._mc is not None:
+                manager._mc.step()
+
+    def mc_take_wire_ops(self) -> list[tuple]:
+        ops: list[tuple] = []
+        for manager in self._managers:
+            if manager._mc is not None:
+                ops.extend(manager._mc.take_wire_ops())
+        # Mooncake object removals ride the same channel, once per step.
+        for manager in self._managers:
+            if manager._mc is not None:
+                ops.extend(manager._mc.take_remove_ops())
+        return ops
+
+    def mc_on_acks(self, acks: dict) -> None:
+        by_name = {c.name: m for c, m in zip(self._classes, self._managers)}
+        for (class_name, op_id), (ok, fail, nbytes) in acks.items():
+            manager = by_name.get(class_name)
+            if manager is not None and manager._mc is not None:
+                manager._mc.on_ack(op_id, ok, fail, nbytes)
+
     # -- telemetry --------------------------------------------------------------
 
     def bytes_of_keys(self, keys: Sequence[OffloadKey]) -> int:
@@ -871,6 +941,20 @@ class TieredOffloadingManager(OffloadingManager):
                 f"stored={stored} evicted={evicted}{rate} "
                 f"oldest_stored_at={stamp} oldest_age_s={age} "
                 f"load_keys={self._load_keys[c.index]}{slru_s}"
+                " remote_hits="
+                f"{getattr(self._managers[c.index], '_remote_lookup_hits', 0)}"
+                + "".join(
+                    f" pool_{k}={v}"
+                    for k, v in (
+                        getattr(self._managers[c.index], "pool_stats", dict)() or {}
+                    ).items()
+                )
+                + "".join(
+                    f" mc_{k}={v}"
+                    for k, v in (
+                        getattr(self._managers[c.index], "mc_stats", dict)() or {}
+                    ).items()
+                )
                 + (
                     f" discarded={self._managers[c.index].excl_stats()['discarded']}"
                     if self.__dict__.get("_excl", False)

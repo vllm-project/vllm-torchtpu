@@ -29,7 +29,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.runner import gc_at_waits, kvl_inwait
+from vllm_torchtpu.runner import direct_dispatch, gc_at_waits, kvl_inwait
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
@@ -573,8 +573,12 @@ def extract_draft_token_ids(
 # against every request-side shape they can see: the real spec-decode warmup
 # pairs large token buckets with only one request count, and a mid-serving
 # compile allocates HBM scratch. Other devices run the eager functions.
-_subtract_num_rejected_tokens_tpu = tpu_compile(subtract_num_rejected_tokens)
-_extract_draft_token_ids_tpu = tpu_compile(extract_draft_token_ids)
+_subtract_num_rejected_tokens_tpu = direct_dispatch.site(
+    "subtract_num_rejected_tokens"
+)(tpu_compile(subtract_num_rejected_tokens))
+_extract_draft_token_ids_tpu = direct_dispatch.site("extract_draft_token_ids")(
+    tpu_compile(extract_draft_token_ids)
+)
 
 
 def compiled_subtract_num_rejected_tokens(

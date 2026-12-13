@@ -38,6 +38,8 @@ class TokenPaddingState:
     # local_padding_mask and per-(valid, padded) device mask tensors.
     held: tuple[int, int] | None = None
     masks: dict[tuple[int, int], torch.Tensor] = field(default_factory=dict)
+    held_valid: int | None = None
+    valid_tensors: dict[int, torch.Tensor] = field(default_factory=dict)
 
     @classmethod
     def create(
@@ -79,30 +81,45 @@ class TokenPaddingState:
         """Write this rank's token padding mask (and valid count if enabled)."""
         if envs.VLLM_TPU_HOST_LEAN:
             self.write_lean(local_valid_tokens, local_padded_tokens)
-        else:
-            self.held = None
-            host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
-            host[local_valid_tokens:local_padded_tokens] = True
-            # Synchronous copy since the host tensor is temporary.
-            self.local_padding_mask.copy_(host)
+            return
+        self.held = None
+        self.held_valid = None
+        host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
+        host[local_valid_tokens:local_padded_tokens] = True
+        # Synchronous copy since the host tensor is temporary.
+        self.local_padding_mask.copy_(host)
         if self.local_valid_tokens is not None:
             self.local_valid_tokens.copy_(
                 torch.tensor([local_valid_tokens], dtype=torch.int32)
             )
 
-    def write_lean(self, valid: int, padded: int) -> None:
+    def write_lean(
+        self, valid: int, padded: int, *, update_valid_tokens: bool = True
+    ) -> None:
         """Skip redundant mask writes; otherwise copy from a cached device mask."""
         key = (valid, padded)
-        if self.held == key:
-            return
-        mask = self.masks.get(key)
-        if mask is None:
-            host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
-            host[valid:padded] = True
-            mask = host.to(self.local_padding_mask.device)
-            self.masks[key] = mask
-        self.local_padding_mask.copy_(mask)
-        self.held = key
+        if self.held != key:
+            mask = self.masks.get(key)
+            if mask is None:
+                host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
+                host[valid:padded] = True
+                mask = host.to(self.local_padding_mask.device)
+                self.masks[key] = mask
+            self.local_padding_mask.copy_(mask)
+            self.held = key
+        if (
+            update_valid_tokens
+            and self.local_valid_tokens is not None
+            and self.held_valid != valid
+        ):
+            t = self.valid_tensors.get(valid)
+            if t is None:
+                t = torch.tensor(
+                    [valid], dtype=torch.int32, device=self.local_valid_tokens.device
+                )
+                self.valid_tensors[valid] = t
+            self.local_valid_tokens.copy_(t)
+            self.held_valid = valid
 
     def get_local_padding_mask(self, num_tokens: int) -> torch.Tensor:
         return self.local_padding_mask[:num_tokens]

@@ -540,6 +540,41 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_MOE_DECODE_AR_REDUCE",
     # Keyed only when on, through _TPU_COMPILE_ENV_KEYED_WHEN_ON.
     "VLLM_TPU_PADDING_STATE_BEFORE_ARM",
+    "VLLM_TPU_HOST_LEAN",
+    "VLLM_TPU_DIRECT_DISPATCH",
+    "VLLM_TPU_FP4_DECODE_EXPERTS",
+    "VLLM_TPU_OFFLOAD_HOST_HEADROOM_BYTES",
+    "QWEN4_EXP_HOST_TIER_POLICY",
+    "QWEN4_EXP_PD_DRAFT_CACHE",
+    "VLLM_TPU_OFFLOAD_MOONCAKE",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_BATCH",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_BUFFER_MB",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_COPY",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_DEVICE",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_GET_TIMEOUT_S",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_GROUPS",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_KEY_PREFIX",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_LEAD",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_LOCAL_HOST",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_LOW",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_MASTER",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_MAX_OPS",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_METADATA",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_METADATA_PORT",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_PATH",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_POOL_GB",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_PROTOCOL",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_PUT_TIMEOUT_S",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_READ",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_SEGMENT_MB",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_STAGING",
+    "VLLM_TPU_OFFLOAD_MOONCAKE_THREADS",
+    "VLLM_TPU_OFFLOAD_POOL_DEMOTE",
+    "VLLM_TPU_OFFLOAD_POOL_DEMOTE_BATCH",
+    "VLLM_TPU_OFFLOAD_POOL_DEMOTE_LOW",
+    "VLLM_TPU_OFFLOAD_POOL_DEMOTE_SERIAL",
+    "VLLM_TPU_OFFLOAD_POOL_REGISTRY",
+    "VLLM_TPU_OFFLOAD_POOL_WAIT_S",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
     # A static expert placement permutes expert weights and router tables at
@@ -914,6 +949,7 @@ _TPU_COMPILE_ENV_KEYED_WHEN_ON: dict[str, tuple[str, ...]] = {
     # Registered. runner/tpu_runner.py load_model: the padding state exists
     # when the fused MoE decode kernel arms, so its padding mask can arm.
     "VLLM_TPU_PADDING_STATE_BEFORE_ARM": ("", "0", "false", "no", "off"),
+    "VLLM_TPU_FP4_DECODE_EXPERTS": ("", "0", "false", "no", "off"),
 }
 
 
@@ -929,11 +965,8 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
             logger.warning(
                 "Skipping TPU compile environment variable %s: %s", name, exc
             )
-    # FP4MK (megakernel/core/dma/pool_alias.py:fp4_decode_experts): unregistered
-    # so it keys the compile cache only when set; unset leaves factors unchanged.
-    fp4_decode = os.environ.get("VLLM_TPU_FP4_DECODE_EXPERTS", "").strip()
-    if fp4_decode:
-        factors["VLLM_TPU_FP4_DECODE_EXPERTS"] = fp4_decode
+    # VLLM_TPU_FP4_DECODE_EXPERTS is registered in envs.py and keyed via
+    # _TPU_COMPILE_ENV_KEYED_WHEN_ON so unset/off leaves factors unchanged.
     pe = os.environ.get("FUSED_MOE_DECODE_KERNEL_PRIME_EARLY", "").strip()
     if pe:
         factors["FUSED_MOE_DECODE_KERNEL_PRIME_EARLY"] = pe

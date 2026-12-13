@@ -43,6 +43,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutKind,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import direct_dispatch
 from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 
 logger = init_logger(__name__)
@@ -415,6 +416,7 @@ def _staged_walk_products(
     return tuple(outs) + tuple(states) + tuple(ckpts) + tuple(prefill_ckpts)
 
 
+@direct_dispatch.site("staged_walk_products")
 @helper_compile("staged_walk_products")
 def _staged_walk_products_compiled(
     staged_dev: torch.Tensor,

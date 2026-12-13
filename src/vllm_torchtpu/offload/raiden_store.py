@@ -76,16 +76,19 @@ See `raiden_connector.py` for connector wiring, device fencing, and echo channel
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import hashlib
 import itertools
+import json
 import math
 import os
 import socket
+import tempfile
 import threading
 import time
 from collections import Counter, OrderedDict, defaultdict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -118,6 +121,7 @@ from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 from vllm_torchtpu import envs, rope_in_graph_flag
+from vllm_torchtpu import envs as _tpu_envs
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.block_major_layout import (
@@ -155,6 +159,249 @@ _SAVE_RETRIES = envs.VLLM_TPU_OFFLOAD_SAVE_RETRIES
 _DEFAULT_CONTROLLER_PORT = 27800
 _IP_LOCAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
 _DEFAULT_EPHEMERAL_PORT_RANGE = (32768, 60999)
+_LOOPBACK_HOSTS = ("", "127.0.0.1", "localhost", "::1")
+_CGROUP_V1_UNLIMITED = 1 << 62
+
+
+def _handshake_dir() -> str:
+    return tempfile.gettempdir()
+
+
+def _read_cgroup_memory_bounds(
+    cgroup_root: str = "/sys/fs/cgroup",
+    proc_cgroup: str = "/proc/self/cgroup",
+) -> tuple[int | None, int | None]:
+    """Return ``(cgroup_avail_bytes, cgroup_max_bytes)`` if a finite limit applies."""
+
+    def _read_int(path: str) -> int | None:
+        try:
+            with open(path) as f:
+                return int(f.read().strip())
+        except (OSError, ValueError):
+            return None
+
+    v2_path: str | None = None
+    v1_path: str | None = None
+    try:
+        with open(proc_cgroup) as f:
+            for line in f:
+                parts = line.rstrip("\n").split(":", 2)
+                if len(parts) != 3:
+                    continue
+                hier, controllers, rel_path = parts
+                if hier == "0" and controllers == "":
+                    v2_path = rel_path
+                elif "memory" in controllers.split(","):
+                    v1_path = rel_path
+    except OSError:
+        pass
+
+    candidates: list[tuple[bool, str, str, str]] = []
+    if v2_path and v2_path != "/":
+        d = cgroup_root + v2_path
+        candidates.append((True, d, "memory.current", "memory.max"))
+    candidates.append((True, cgroup_root, "memory.current", "memory.max"))
+    if v1_path and v1_path != "/":
+        d = f"{cgroup_root}/memory{v1_path}"
+        candidates.append((False, d, "memory.usage_in_bytes", "memory.limit_in_bytes"))
+    candidates.append(
+        (
+            False,
+            f"{cgroup_root}/memory",
+            "memory.usage_in_bytes",
+            "memory.limit_in_bytes",
+        )
+    )
+
+    for is_v2, base_dir, cur_name, max_name in candidates:
+        cur = _read_int(f"{base_dir}/{cur_name}")
+        if cur is None:
+            continue
+        lim = _read_int(f"{base_dir}/{max_name}")
+        if lim is None or lim <= 0:
+            return None, None
+        if not is_v2 and lim >= _CGROUP_V1_UNLIMITED:
+            return None, None
+        return max(0, lim - max(0, cur)), lim
+    return None, None
+
+
+def detect_host_memory_bounds(
+    meminfo_path: str = "/proc/meminfo",
+    cgroup_root: str = "/sys/fs/cgroup",
+    proc_cgroup: str = "/proc/self/cgroup",
+) -> tuple[int | None, int | None]:
+    """Return ``(available_bytes, limit_bytes)`` from ``/proc/meminfo`` and cgroups."""
+    mem_total: int | None = None
+    mem_avail: int | None = None
+    try:
+        with open(meminfo_path) as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        mem_total = int(parts[1]) * 1024
+                elif line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        mem_avail = int(parts[1]) * 1024
+                if mem_total is not None and mem_avail is not None:
+                    break
+    except (OSError, ValueError):
+        pass
+
+    cg_avail, cg_max = _read_cgroup_memory_bounds(
+        cgroup_root=cgroup_root, proc_cgroup=proc_cgroup
+    )
+    avail_candidates = [v for v in (mem_avail, cg_avail) if v is not None]
+    limit_candidates = [v for v in (mem_total, cg_max) if v is not None]
+    avail = min(avail_candidates) if avail_candidates else None
+    limit = min(limit_candidates) if limit_candidates else None
+    return avail, limit
+
+
+def compute_clamped_offload_budget(
+    requested_budget: int,
+    *,
+    avail_bytes: int | None,
+    headroom_bytes: int,
+    min_budget: int = 1,
+) -> int:
+    """Clamp ``requested_budget`` so ``headroom_bytes`` host RAM stays unallocated."""
+    if headroom_bytes <= 0 or avail_bytes is None:
+        return requested_budget
+    floor_budget = max(1, int(min_budget))
+    if avail_bytes < floor_budget:
+        raise ValueError(
+            "TPURaidenOffloadingConnector: post-compile available host memory "
+            f"({avail_bytes} B) cannot fit minimum host-tier capacity "
+            f"({floor_budget} B) for requested cpu_bytes_to_use={requested_budget} B"
+        )
+    max_safe = max(floor_budget, avail_bytes - headroom_bytes)
+    return min(requested_budget, max_safe)
+
+
+def _handshake_file_path(port: int) -> str:
+    return os.path.join(
+        _handshake_dir(), f"vllm_raiden_host_blocks_port_{int(port)}.json"
+    )
+
+
+def write_clamped_host_blocks_handshake(
+    port: int,
+    *,
+    requested_budget: int,
+    effective_budget: int,
+    requested_blocks: int,
+    effective_blocks: int,
+) -> str:
+    """Atomically write clamped host-block capacity before KVCacheStore binds."""
+    target = _handshake_file_path(port)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    tmp = f"{target}.tmp.{os.getpid()}.{threading.get_ident()}"
+    payload = {
+        "port": int(port),
+        "pid": os.getpid(),
+        "requested_budget": int(requested_budget),
+        "effective_budget": int(effective_budget),
+        "requested_host_blocks": int(requested_blocks),
+        "effective_host_blocks": int(effective_blocks),
+    }
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    os.replace(tmp, target)
+    return target
+
+
+def clear_clamped_host_blocks_handshake(port: int) -> None:
+    """Remove any stale handshake file when no clamping is active on ``port``."""
+    with contextlib.suppress(OSError):
+        os.unlink(_handshake_file_path(port))
+
+
+def read_clamped_host_blocks_handshake(
+    port: int,
+    *,
+    expected_requested_blocks: int | None = None,
+) -> int | None:
+    """Read post-compile clamped kernel-block capacity for loopback ``port``."""
+    try:
+        with open(_handshake_file_path(port), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("port") != int(port):
+        return None
+    if expected_requested_blocks is not None and data.get(
+        "requested_host_blocks"
+    ) != int(expected_requested_blocks):
+        return None
+    pid = data.get("pid")
+    if (
+        isinstance(pid, int)
+        and pid > 0
+        and os.path.isdir("/proc")
+        and not os.path.exists(f"/proc/{pid}")
+    ):
+        return None
+    eff = data.get("effective_host_blocks")
+    if isinstance(eff, int) and eff > 0:
+        return eff
+    return None
+
+
+def _tier_plan_min_budget(plan: TierPlan) -> int:
+    """Smallest byte budget that keeps >= 1 entry in every class of ``plan``."""
+    token = sum(
+        len(c.groups) * c.bytes_per_entry for c in plan.classes if not c.per_checkpoint
+    )
+    ckpt = sum(
+        len(c.groups) * c.bytes_per_entry for c in plan.classes if c.per_checkpoint
+    )
+    if ckpt == 0:
+        return max(1, token)
+    if token == 0:
+        return max(1, ckpt)
+    min_ckpts = max(1, math.ceil(1.0 / plan.ratio))
+    return max(1, math.ceil(min_ckpts * (plan.ratio * token + ckpt)))
+
+
+def resize_tier_plan(plan: TierPlan, budget: int) -> TierPlan:
+    """Re-size an existing ``TierPlan`` to ``budget`` bytes without altering classes."""
+    from vllm_torchtpu.offload.tier_classes import TierPlan as _TierPlan
+
+    token = sum(
+        len(c.groups) * c.bytes_per_entry for c in plan.classes if not c.per_checkpoint
+    )
+    ckpt = sum(
+        len(c.groups) * c.bytes_per_entry for c in plan.classes if c.per_checkpoint
+    )
+    if ckpt == 0:
+        checkpoints, token_blocks = 0, int(budget // token)
+    elif token == 0:
+        checkpoints, token_blocks = int(budget // ckpt), 0
+    else:
+        checkpoints = int(budget // (plan.ratio * token + ckpt))
+        token_blocks = int(plan.ratio * checkpoints)
+    resized = _TierPlan(
+        classes=plan.classes,
+        budget=budget,
+        ratio=plan.ratio,
+        token_blocks=token_blocks,
+        checkpoints=checkpoints,
+    )
+    empty = [
+        c.name
+        for c in resized.classes
+        if resized.capacity(c) <= 0 or c.num_workers == 0
+    ]
+    if empty:
+        raise ValueError(
+            f"host tier classes: clamped budget {budget} B leaves no entry "
+            f"(or no worker) for {empty}: {resized.describe()}"
+        )
+    return resized
+
 
 # VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED, per class store: keys demoted (and
 # their sub-hashes), store inserts that checked for room, demoted keys evicted
@@ -457,6 +704,9 @@ class Admission:
     # retry exactly this subset), and launch failures pre-fill the batch.
     failed_sub_hashes: list[bytes] = field(default_factory=list)
     retries_left: int = 0
+    # Loads only: the subset of remote_sub_hashes read from the Mooncake pool
+    # (offload/mooncake_pool.py) rather than through Raiden.
+    pool_sub_hashes: set[bytes] = field(default_factory=set)
 
 
 @dataclass
@@ -489,6 +739,26 @@ class _ReadBatch:
         self.hashes.extend(other.hashes)
         self.slices.extend(other.slices)
         self.device_ids.extend(other.device_ids)
+
+
+def _wait_for_registry(address: str) -> None:
+    """Block until the global registry accepts TCP (a remote pool's registry may
+    start after this leg); VLLM_TPU_OFFLOAD_POOL_WAIT_S bounds it (default 1800)."""
+    import socket
+    import time
+
+    host, _, port = address.rpartition(":")
+    deadline = time.time() + float(
+        str(getattr(_tpu_envs, "VLLM_TPU_OFFLOAD_POOL_WAIT_S", "")) or ("1800")
+    )
+    while True:
+        try:
+            socket.create_connection((host.strip("[]"), int(port)), timeout=5).close()
+            return
+        except OSError:
+            if time.time() >= deadline:
+                raise
+            time.sleep(5)
 
 
 class RaidenOffloadingManager(OffloadingManager):
@@ -586,6 +856,8 @@ class RaidenOffloadingManager(OffloadingManager):
                 "and cross-instance lookups can never hit."
             )
 
+        if store is None and self._enable_global:
+            _wait_for_registry(global_registry_address)
         if store is None:
             from tpu_sync.api.torch.kv_cache_manager import _torch_impl
 
@@ -705,12 +977,71 @@ class RaidenOffloadingManager(OffloadingManager):
         self._held_stored = 0
         self._held_evicted = 0
 
+        # Remote DRAM pool demotion (VLLM_TPU_OFFLOAD_POOL_DEMOTE, on by
+        # default with a global registry and a pool group): Raiden only
+        # demotes inside its own allocation sweep, and this connector frees
+        # host room with evict(), which erases. So before the free host
+        # blocks drop under the low-water mark, the oldest held keys are
+        # written to the pool's store node with save(dst_raiden_id=...) and
+        # evicted locally once the write lands; lookups then find them as
+        # REMOTE through the registry.
+        self._pool_dst = None
+        self._pool_pending: dict[bytes, OffloadKey] = {}
+        self._pool_key_left: dict[OffloadKey, set] = {}
+        self._pool_counts = {
+            "launched": 0,
+            "demoted": 0,
+            "failed": 0,
+            "launch_fail": 0,
+            "key_fail": 0,
+            "not_host": 0,
+            "raised": 0,
+            "lookup_skip": 0,
+        }
+        self._pool_skip: dict[OffloadKey, int] = {}
+        self._pool_tick = 0
+        self._pool_landed: OrderedDict = OrderedDict()
+        self._pool_serial = (
+            str(getattr(_tpu_envs, "VLLM_TPU_OFFLOAD_POOL_DEMOTE_SERIAL", "")) or ("0")
+        ) != "0"
+        if (
+            global_registry_address
+            and kv_pool_group
+            and track_held
+            and (str(getattr(_tpu_envs, "VLLM_TPU_OFFLOAD_POOL_DEMOTE", "")) or ("1"))
+            != "0"
+        ):
+            self._pool_dst_args = (kv_pool_group, "0", "kv_cache", 0)
+        else:
+            self._pool_dst_args = None
+        self._pool_low = float(
+            str(getattr(_tpu_envs, "VLLM_TPU_OFFLOAD_POOL_DEMOTE_LOW", "")) or ("0.05")
+        )
+        self._pool_batch = int(
+            str(getattr(_tpu_envs, "VLLM_TPU_OFFLOAD_POOL_DEMOTE_BATCH", "")) or ("128")
+        )
+        if self._pool_dst_args is not None:
+            self._pool_dst = type(self._raiden_id)(*self._pool_dst_args)
+            logger.info(
+                "TPURaidenOffloadingConnector: pool demotion on: "
+                "dst %s, low %.3f, batch %d",
+                self._pool_dst_args,
+                self._pool_low,
+                self._pool_batch,
+            )
+
         # Exclusive restore (VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE; off unless
         # set_exclusive_restore): the local sub-hashes of a landed load are
         # evicted from the host pool, deferred to the parent job's verdict
         # under tier classes. Sub-hashes being evicted right now are tracked so
         # the eviction callback counts them as discards rather than LRU
         # evictions.
+        # Mooncake L3 pool (offload/mooncake_pool.py); enable_mooncake sets it.
+        self._mc = None
+        self._mc_world = world_size
+        # Pooled sub-hashes prepare_load set aside for submit_load_job (refcount).
+        self._mc_prepared: dict[bytes, int] = {}
+
         self._excl = False
         self._excl_defer = False
         self._excl_deferred: dict[int, list[bytes]] = {}
@@ -889,6 +1220,26 @@ class RaidenOffloadingManager(OffloadingManager):
             return LookupResult.MISS
         if key in self._inflight_store_keys:
             return LookupResult.HIT_PENDING
+        if self._pool_dst is not None:
+            if key in self._pool_key_left or key in self._pool_landed:
+                # Being written to the pool or about to leave the host: a
+                # local load could race the remote write's pin and fail the
+                # request. Recompute instead.
+                self._pool_counts["lookup_skip"] += 1
+                return LookupResult.MISS
+            # Refresh recency: the oldest held keys are the ones offered to
+            # the pool, so a key that is still being hit must move to the
+            # back (held is store-ordered otherwise).
+            with self._eviction_lock:
+                stamp = self._held.pop(key, None)
+                if stamp is not None:
+                    self._held[key] = stamp
+        elif self._mc is not None:
+            # Export picks the oldest held keys: a hit refreshes recency.
+            with self._eviction_lock:
+                stamp = self._held.pop(key, None)
+                if stamp is not None:
+                    self._held[key] = stamp
         sub_hashes = self._sub_hashes(key)
         # A probe across all sub-hashes, not a claim: the store pins every
         # local hit it reports, and those pins go straight back below.
@@ -899,6 +1250,11 @@ class RaidenOffloadingManager(OffloadingManager):
         allow_remote = self._enable_global
         matches = self._probe(sub_hashes, enable_global=allow_remote)
         if len(matches) < len(sub_hashes):
+            if self._mc is not None and self._mc.pooled(key) is not None:
+                if any(h in self._hash_to_admission for h in sub_hashes):
+                    return LookupResult.HIT_PENDING
+                self._mc.counts["pool_hits"] += 1
+                return LookupResult.HIT
             return LookupResult.MISS
         all_local = True
         remote_slices: dict[bytes, object] = {}
@@ -938,6 +1294,7 @@ class RaidenOffloadingManager(OffloadingManager):
                     return LookupResult.HIT_PENDING
                 all_local = False
                 remote_slices[sub_hash] = block
+                self._remote_lookup_hits = getattr(self, "_remote_lookup_hits", 0) + 1
                 continue
             return LookupResult.MISS
         if not all_local:
@@ -995,6 +1352,46 @@ class RaidenOffloadingManager(OffloadingManager):
                     slru.record_hit(key)
 
     def prepare_load(self, keys, req_context: ReqContext) -> LoadStoreSpec:
+        keys = list(keys)
+        pool_keys = self._mc_pool_keys(keys)
+        if not pool_keys:
+            return self._prepare_load_local(keys, req_context)
+        local_keys = [k for k in keys if k not in pool_keys]
+        key_sources: dict[OffloadKey, SubBlockSourceCounts] = {}
+        if local_keys:
+            spec = self._prepare_load_local(local_keys, req_context)
+            assert isinstance(spec, RaidenLoadStoreSpec)
+            if not spec.pinned:
+                return RaidenLoadStoreSpec(keys, pinned=False)
+            key_sources.update(spec.key_sources)
+        pooled: SubBlockSourceCounts = (
+            (CacheHitSource.P2P, self._device_block_size_factor),
+        )
+        for key in pool_keys:
+            key_sources[key] = pooled
+            for h in self._sub_hashes(key):
+                self._mc_prepared[h] = self._mc_prepared.get(h, 0) + 1
+        return RaidenLoadStoreSpec(keys, key_sources=key_sources)
+
+    def _mc_pool_keys(self, keys: list[OffloadKey]) -> set[OffloadKey]:
+        """Keys to load from the Mooncake pool: mirrored and not wholly in
+        the host pool (a local copy always wins)."""
+        mc = self._mc
+        if mc is None or not mc.reads:
+            return set()
+        host = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
+        out: set[OffloadKey] = set()
+        for key in keys:
+            if mc.pooled(key) is None:
+                continue
+            subs = self._sub_hashes(key)
+            found = self._probe(subs)
+            if len(found) == len(subs) and all(b.status in host for _, b in found):
+                continue
+            out.add(key)
+        return out
+
+    def _prepare_load_local(self, keys, req_context: ReqContext) -> LoadStoreSpec:
         keys = list(keys)
         sub_hashes = self._expand_keys(keys)
         # Split the batch by where the bytes are. A local sub-hash is pinned
@@ -1126,6 +1523,8 @@ class RaidenOffloadingManager(OffloadingManager):
         assert spec.pinned
         local: list[bytes] = []
         for sub_hash in self._expand_keys(spec.keys):
+            if self._mc_take_prepared(sub_hash):
+                continue
             if self._pending_remote_slices.pop(sub_hash, None) is None:
                 local.append(sub_hash)
         if local:
@@ -1137,6 +1536,54 @@ class RaidenOffloadingManager(OffloadingManager):
                     for key in spec.keys:
                         if all(h in local_set for h in self._sub_hashes(key)):
                             slru.record_lru_refresh(key)
+
+    def _mc_take_prepared(self, sub_hash: bytes) -> bool:
+        n = self._mc_prepared.get(sub_hash, 0)
+        if n <= 0:
+            return False
+        if n == 1:
+            del self._mc_prepared[sub_hash]
+        else:
+            self._mc_prepared[sub_hash] = n - 1
+        return True
+
+    # -- Mooncake L3 pool (offload/mooncake_pool.py) -------------------------
+
+    def enable_mooncake(
+        self, class_name: str, cfg: Any, mirror_cap: int, world: int | None = None
+    ) -> None:
+        """Turn on the Mooncake pool for this class store (needs held-key
+        tracking and a store with evict). Replaces Raiden-native pool demote."""
+        from vllm_torchtpu.offload.mooncake_pool import MooncakePoolPlanner
+
+        if self._held is None or not hasattr(self._store, "evict"):
+            raise ValueError(
+                "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_MOONCAKE needs "
+                "VLLM_TPU_OFFLOAD_TIER_CLASSES=1 and a Raiden build with evict()"
+            )
+        self._pool_dst = None
+        self._mc = MooncakePoolPlanner(
+            self,
+            class_name,
+            self._mc_world if world is None else world,
+            cfg,
+            mirror_cap,
+        )
+        logger.info(
+            "TPURaidenOffloadingConnector: mooncake pool on for class %s: %d workers, "
+            "mirror cap %d keys, low %.3f, batch %d, reads %s, copy %s, lead %.3f",
+            class_name,
+            self._mc.world,
+            self._mc.mirror_cap,
+            cfg.low,
+            cfg.batch,
+            cfg.reads,
+            getattr(cfg, "copy", False),
+            getattr(cfg, "lead", 0.0),
+        )
+
+    def mc_stats(self) -> dict[str, int]:
+        return {} if self._mc is None else self._mc.stats()
 
     def held_stats(self) -> tuple[int, int, int, float | None]:
         """Keys held, keys stored and evicted since startup, and the store time
@@ -1355,6 +1802,167 @@ class RaidenOffloadingManager(OffloadingManager):
         counts["demote_keys"] += added
         counts["demoted_sub_hashes"] += added * self._device_block_size_factor
         return added
+
+    def _pool_free_keys(self, incoming: int) -> int:
+        """Estimated free host keys after ``incoming`` keys land (held,
+        in-flight stores and partial evictions count as used)."""
+        factor = self._device_block_size_factor
+        with self._eviction_lock:
+            num_held = len(self._held)
+            partial = sum(
+                factor - len(lost) for lost in self._evicted_sub_hashes.values()
+            )
+        used = (num_held + len(self._inflight_store_keys) + incoming) * factor + partial
+        return (self._capacity_keys * factor - used) // factor
+
+    def _pool_demote_tick(self, incoming: int) -> int:
+        """Launches remote saves of the oldest held keys so the free host
+        keys stay above the low-water mark. Keys already being demoted count
+        as freed. Returns how many keys were launched."""
+        if self._pool_landed and self._pool_tick % 8 == 0:
+            self._pool_evict_landed()
+        if self._pool_key_left and self._pool_serial:
+            # One remote write per destination at a time: the destination
+            # declines a new offer while an earlier one is still landing.
+            return 0
+        low = int(self._capacity_keys * self._pool_low)
+        want = low - self._pool_free_keys(incoming) - len(self._pool_key_left)
+        if want <= 0:
+            return 0
+        want = min(want, self._pool_batch)
+        self._pool_tick += 1
+        tick = self._pool_tick
+        skip = self._pool_skip
+        if len(skip) > 4 * self._capacity_keys:
+            skip.clear()
+        picked: list[OffloadKey] = []
+        with self._eviction_lock:
+            for key in self._held:
+                if len(picked) >= want:
+                    break
+                if (
+                    key in self._pool_key_left
+                    or key in self._pool_landed
+                    or key in self._inflight_store_keys
+                ):
+                    continue
+                until = skip.get(key)
+                if until is not None:
+                    if until > tick:
+                        continue
+                    del skip[key]
+                if key in self._evicted_sub_hashes:
+                    continue
+                picked.append(key)
+        if not picked:
+            return 0
+        # Only keys wholly on the host can be offered; a batch save is all or
+        # nothing, so one bad key would fail every retry of the same oldest
+        # batch. Filter first, then fall back to one save per key and park
+        # the keys Raiden refuses for a while.
+        host = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
+        ready = []
+        for key in picked:
+            subs = self._sub_hashes(key)
+            found = self._probe(subs)
+            if len(found) == len(subs) and all(b.status in host for _, b in found):
+                ready.append(key)
+            else:
+                self._pool_skip[key] = self._pool_tick + 64
+                self._pool_counts["not_host"] += 1
+        if not ready:
+            return 0
+        launched = ready if self._pool_save(ready) else []
+        if not launched:
+            self._pool_counts["launch_fail"] += 1
+            # Only the first key: a per-key sweep of the batch costs one
+            # synchronous offer per key and stalls the scheduler.
+            for key in ready[:1]:
+                if self._pool_save([key]):
+                    launched.append(key)
+                else:
+                    self._pool_skip[key] = self._pool_tick + 64
+                    self._pool_counts["key_fail"] += 1
+        picked = launched
+        for key in picked:
+            subs = set(self._sub_hashes(key))
+            self._pool_key_left[key] = subs
+            for h in subs:
+                self._pool_pending[h] = key
+        self._pool_counts["launched"] += len(picked)
+        return len(picked)
+
+    def _pool_save(self, keys: list[OffloadKey]) -> bool:
+        try:
+            return bool(self._store.save(self._expand_keys(keys), self._pool_dst))
+        except Exception as exc:  # noqa: BLE001 - a pool fault must not stop serving
+            if self._pool_counts["raised"] < 5:
+                logger.warning(
+                    "TPURaidenOffloadingConnector: pool save raised: %s", exc
+                )
+            self._pool_counts["raised"] += 1
+            return False
+
+    def _pool_route(self, done, failed) -> tuple[list, list]:
+        """Takes the pool demotion hashes out of a save poll; evicts each key
+        whose remote write fully landed. Returns the other hashes."""
+        if not self._pool_pending:
+            return done, failed
+        rest_done, rest_failed, finished = [], [], []
+        for h in failed:
+            key = self._pool_pending.pop(h, None)
+            if key is None:
+                rest_failed.append(h)
+                continue
+            left = self._pool_key_left.pop(key, None)
+            if left is not None:
+                self._pool_counts["failed"] += 1
+                for other in left:
+                    self._pool_pending.pop(other, None)
+        for h in done:
+            key = self._pool_pending.pop(h, None)
+            if key is None:
+                rest_done.append(h)
+                continue
+            left = self._pool_key_left.get(key)
+            if left is None:
+                continue
+            left.discard(h)
+            if not left:
+                del self._pool_key_left[key]
+                finished.append(key)
+        if finished:
+            for key in finished:
+                self._pool_landed[key] = None
+            self._pool_evict_landed()
+        return rest_done, rest_failed
+
+    def _pool_evict_landed(self) -> None:
+        """Evicts the keys whose remote copy landed. The source keeps them
+        pinned for RAIDEN_REMOTE_WRITE_HOLD_S after the write, and evict()
+        skips pinned entries, so the ones still held stay parked here (never
+        re-offered: a second offer of a pinned key is refused) and are
+        retried on later ticks."""
+        landed = self._pool_landed
+        if not landed:
+            return
+        keys = list(landed)
+        # Not under _eviction_lock: evict fires the eviction callback.
+        self._store.evict(self._expand_keys(keys))
+        with self._eviction_lock:
+            gone = [key for key in keys if key not in self._held]
+        for key in gone:
+            del landed[key]
+        self._pool_counts["demoted"] += len(gone)
+
+    def pool_stats(self) -> dict[str, int]:
+        if self._pool_dst is None:
+            return {}
+        return dict(
+            self._pool_counts,
+            inflight=len(self._pool_key_left),
+            landed_held=len(self._pool_landed),
+        )
 
     def _demote_before_insert(self, keys: list[OffloadKey]) -> int:
         """Before a store of ``keys``: they leave the queue (stored afresh),
@@ -1609,6 +2217,10 @@ class RaidenOffloadingManager(OffloadingManager):
                 self._evicted_sub_hashes.pop(key, None)
         if self._demoted is not None:
             self._demote_before_insert(keys)
+        if self._pool_dst is not None:
+            self._pool_demote_tick(len(keys))
+        if self._mc is not None:
+            self._mc.export_tick(len(keys))
         sub_hashes = self._expand_keys(keys)
         device_ids = self._expand_device_blocks(device_block_ids)
         slices = [
@@ -1733,7 +2345,13 @@ class RaidenOffloadingManager(OffloadingManager):
         storage_batch = _ReadBatch()
         local_hashes: list[bytes] = []
         dst_device_ids_for_local: list[int] = []
+        pool_hashes: list[bytes] = []
+        pool_device_ids: list[int] = []
         for sub_hash, dev_id in zip(sub_hashes, device_ids):
+            if self._mc_take_prepared(sub_hash):
+                pool_hashes.append(sub_hash)
+                pool_device_ids.append(dev_id)
+                continue
             block: Any = self._pending_remote_slices.pop(sub_hash, None)
             if block is None:
                 local_hashes.append(sub_hash)
@@ -1752,6 +2370,7 @@ class RaidenOffloadingManager(OffloadingManager):
             else:
                 remote_batches.append(storage_batch)
         remote_hashes = [h for batch in remote_batches for h in batch.hashes]
+        remote_hashes.extend(pool_hashes)
 
         def _fail_launch(
             what: str, failed_hashes: list[bytes], in_flight: list[bytes]
@@ -1777,6 +2396,7 @@ class RaidenOffloadingManager(OffloadingManager):
                 dst_device_block_ids=list(device_block_ids),
                 remote_sub_hashes=set(remote_hashes),
                 failed_sub_hashes=list(failed_hashes),
+                pool_sub_hashes=set(pool_hashes),
             )
             if in_flight:
                 # Earlier launches succeeded: the job must stay non-terminal
@@ -1813,6 +2433,22 @@ class RaidenOffloadingManager(OffloadingManager):
                 )
                 return
             in_flight.extend(batch.hashes)
+        if pool_hashes:
+            pool_set = set(pool_hashes)
+            pool_keys = list(
+                dict.fromkeys(
+                    keys[i // self._device_block_size_factor]
+                    for i, h in enumerate(sub_hashes)
+                    if h in pool_set
+                )
+            )
+            launched = self._mc is not None and self._mc.submit_get(
+                job_id, pool_hashes, pool_device_ids, pool_keys
+            )
+            if not launched:
+                _fail_launch("mooncake get", list(pool_hashes), in_flight)
+                return
+            in_flight.extend(pool_hashes)
         admission = Admission(
             job_id=job_id,
             op=AdmissionOp.LOAD,
@@ -1822,6 +2458,7 @@ class RaidenOffloadingManager(OffloadingManager):
             req_id=req_id,
             dst_device_block_ids=list(device_block_ids),
             remote_sub_hashes=set(remote_hashes),
+            pool_sub_hashes=set(pool_hashes),
         )
         self._admissions[job_id] = admission
         for sub_hash in sub_hashes:
@@ -1988,7 +2625,8 @@ class RaidenOffloadingManager(OffloadingManager):
         return len(unloadable)
 
     def _poll_once(self) -> None:
-        if not self._admissions:
+        mc_results = self._mc is not None and self._mc.has_results()
+        if not self._admissions and not self._pool_pending and not mc_results:
             return
         has_stores = any(
             admission.op == AdmissionOp.STORE for admission in self._admissions.values()
@@ -2005,18 +2643,20 @@ class RaidenOffloadingManager(OffloadingManager):
             admission.op == AdmissionOp.LOAD
             and any(
                 sub_hash in admission.remote_sub_hashes
+                and sub_hash not in admission.pool_sub_hashes
                 for sub_hash in admission.pending
             )
             for admission in self._admissions.values()
         )
         results: list[tuple[list[bytes], list[bytes]]] = []
-        if has_stores:
+        if has_stores or self._pool_pending:
             # Save polls carry two extra lists that annotate why a REMOTE save
             # failed; a hash in either is already in `failed`, and both are
             # empty for the local saves this connector issues.
             done, failed, _pending, _existing, _unregistered = (
                 self._store.poll_save_status()
             )
+            done, failed = self._pool_route(done, failed)
             results.append((done, failed))
         if has_loads:
             done, failed, _pending = self._store.poll_load_status()
@@ -2024,6 +2664,8 @@ class RaidenOffloadingManager(OffloadingManager):
         if has_remote:
             done, failed, _pending = self._store.poll_remote_read_status()
             results.append((done, failed))
+        if mc_results:
+            results.append(self._mc.take_results())
         # Keyed by job_id: a mixed batch whose last hashes resolve in the
         # same poll (some done, some failed) must finalize exactly once.
         newly_terminal: dict[int, Admission] = {}
@@ -2673,6 +3315,9 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         row_bytes: int | None = None,
         # Names the registration thread and log lines (a host-tier class).
         label: str = "",
+        # Optional post-compile host-block resolver invoked once the controller
+        # TCP endpoint becomes reachable.
+        host_blocks_resolver: Callable[[], int | None] | None = None,
     ):
         import numpy as np
         import torch
@@ -2681,6 +3326,7 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         self._backend_configs = list(backend_configs)
         self._label = label
         self._row_bytes = row_bytes
+        self._host_blocks_resolver = host_blocks_resolver
 
         (kernel_block_size, per_block_shape, kv_dtype, device_block_size) = (
             resolve_kernel_geometry(vllm_config, kv_cache_config)
@@ -2835,6 +3481,7 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         # Hold strong references to ensure PyTorch tensors remain allocated
         # while Raiden C++ retains raw pointers to their underlying storage.
         self._device_tensors = [[t] for t in device_tensors]
+        self._initial_host_blocks = host_blocks_to_allocate
         self._host_blocks_to_allocate = host_blocks_to_allocate
         self._controller_address = controller_address
         self._rank = rank
@@ -2864,6 +3511,27 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         except OSError:
             return False
 
+    def _resolve_host_blocks_before_register(self) -> int | None:
+        """Resolve any post-compile clamped host-block count for a local controller."""
+        resolver = getattr(self, "_host_blocks_resolver", None)
+        if resolver is not None:
+            return resolver()
+        if int(envs.VLLM_TPU_OFFLOAD_HOST_HEADROOM_BYTES) <= 0:
+            return None
+        host, _, port_str = self._controller_address.rpartition(":")
+        if host.strip("[]") not in _LOOPBACK_HOSTS:
+            return None
+        try:
+            port = int(port_str)
+        except ValueError:
+            return None
+        return read_clamped_host_blocks_handshake(
+            port,
+            expected_requested_blocks=getattr(
+                self, "_initial_host_blocks", self._host_blocks_to_allocate
+            ),
+        )
+
     def _register_loop(self) -> None:
         """Background registration: wait for the controller server to come up
         (it is created scheduler-side after this worker), then register.
@@ -2878,6 +3546,24 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         while not self._stop_registration.is_set():
             if self._controller_reachable():
                 try:
+                    resolved_blocks = self._resolve_host_blocks_before_register()
+                    if (
+                        resolved_blocks is not None
+                        and resolved_blocks > 0
+                        and resolved_blocks != self._host_blocks_to_allocate
+                    ):
+                        logger.info(
+                            "TPURaidenOffloadingConnector: rank %d adopting "
+                            "post-compile clamped host capacity %d -> %d kernel "
+                            "blocks for controller %s%s",
+                            self._rank,
+                            self._host_blocks_to_allocate,
+                            resolved_blocks,
+                            self._controller_address,
+                            f" (tier class {self._label})" if self._label else "",
+                        )
+                        self._host_blocks_to_allocate = resolved_blocks
+
                     from tpu_sync.api.torch import kv_cache_manager as _kcm
 
                     # Registers the storage backend this rank writes its
@@ -3496,6 +4182,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 config.worker_kv_bytes_per_block * self.world_size
             )
         assert bytes_per_block_all_ranks > 0
+        self._requested_cpu_bytes_to_use = int(cpu_bytes_to_use)
         self.bytes_per_block_all_ranks = bytes_per_block_all_ranks
         self.offload_logical_blocks_capacity = int(
             int(cpu_bytes_to_use) // bytes_per_block_all_ranks
@@ -3521,6 +4208,28 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # makes per-replica -- set it explicitly whenever another party must
         # resolve this pool's spec.
         self.kv_pool_group = str(self.extra_config.get("kv_pool_group", ""))
+        # VLLM_TPU_OFFLOAD_POOL_REGISTRY=<host or env var naming it>:<port>: join a
+        # remote host-DRAM pool (store nodes on the decode host, say) through the
+        # global registry there. The address cannot be static in the recipe's
+        # JSON, so it comes from the leg's env (IP2 is the decode head on exos).
+        pool = str(getattr(_tpu_envs, "VLLM_TPU_OFFLOAD_POOL_REGISTRY", ""))
+        if pool and not self.global_registry_address:
+            host, _, port = pool.rpartition(":")
+            host = os.environ.get(host, host).strip("[]")
+            self.global_registry_address = (
+                f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            )
+            ip = os.environ.get("VLLM_HOST_IP", "").strip("[]")
+            if ip:
+                self.store_server_ip = f"[{ip}]" if ":" in ip else ip
+            self.kv_pool_group = self.kv_pool_group or "q38pool"
+            logger.info(
+                "TPURaidenOffloadingConnector: remote DRAM pool: registry %s, "
+                "store_server_ip %s, pool group %s",
+                self.global_registry_address,
+                self.store_server_ip,
+                self.kv_pool_group,
+            )
 
         # Generate the compatibility namespace hash to isolate global registry
         # entries across incompatible engine configurations.
@@ -3624,10 +4333,9 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
 
         hooks = get_offload_hooks(vllm_config)
         refused = []
-        if self.global_registry_address:
-            refused.append("a global registry (global_registry_address)")
-        if self.kv_pool_group:
-            refused.append("a peer store group (kv_pool_group)")
+        # A global registry and pool group are served per class: each class's
+        # store joins its own group (<kv_pool_group>-<class>), whose store nodes
+        # take that class's evictions (build_tier_manager).
         if self.storage_config is not None:
             refused.append("a storage tier (raiden_storage_path / RAIDEN_STORAGE_PATH)")
         if self.block_major_contract is not None:
@@ -3711,6 +4419,131 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             + tier_class.index
         )
 
+    def _is_local_host_pool(self) -> bool:
+        """True when KVCacheStore allocates a local host-DRAM pool on loopback."""
+        if getattr(self, "tier_plan", None) is not None:
+            return True
+        if getattr(self, "global_registry_address", "") or getattr(
+            self, "kv_pool_group", ""
+        ):
+            return False
+        ip = str(getattr(self, "store_server_ip", "")).strip("[]")
+        return ip in _LOOPBACK_HOSTS
+
+    def _maybe_clamp_local_tier_plan_before_store(self) -> None:
+        """Clamp ``self.tier_plan`` to post-compile available host RAM when enabled."""
+        headroom = int(envs.VLLM_TPU_OFFLOAD_HOST_HEADROOM_BYTES)
+        if headroom <= 0:
+            return
+        plan = self.tier_plan
+        if plan is None or plan.budget <= 0:
+            return
+        requested_budget = plan.budget
+        avail_bytes, _ = detect_host_memory_bounds()
+        effective_budget = compute_clamped_offload_budget(
+            requested_budget,
+            avail_bytes=avail_bytes,
+            headroom_bytes=headroom,
+            min_budget=_tier_plan_min_budget(plan),
+        )
+        factor = self.device_block_size_factor
+        if effective_budget >= requested_budget:
+            for tc in plan.classes:
+                clear_clamped_host_blocks_handshake(self.tier_controller_port(tc))
+            return
+
+        new_plan = resize_tier_plan(plan, effective_budget)
+        if (
+            new_plan.token_blocks == plan.token_blocks
+            and new_plan.checkpoints == plan.checkpoints
+        ):
+            for tc in plan.classes:
+                clear_clamped_host_blocks_handshake(self.tier_controller_port(tc))
+            return
+
+        for tc in new_plan.classes:
+            write_clamped_host_blocks_handshake(
+                self.tier_controller_port(tc),
+                requested_budget=requested_budget,
+                effective_budget=effective_budget,
+                requested_blocks=plan.capacity(tc) * factor,
+                effective_blocks=new_plan.capacity(tc) * factor,
+            )
+        self.tier_plan = new_plan
+        logger.warning(
+            "TPURaidenOffloadingConnector: clamped host tier budget from %d B "
+            "(%.2f GiB, %d token-blocks, %d checkpoints) to %d B (%.2f GiB, "
+            "%d token-blocks, %d checkpoints) after model compilation "
+            "(available=%s B, reserved_headroom=%d B): %s",
+            requested_budget,
+            requested_budget / (1 << 30),
+            plan.token_blocks,
+            plan.checkpoints,
+            effective_budget,
+            effective_budget / (1 << 30),
+            new_plan.token_blocks,
+            new_plan.checkpoints,
+            avail_bytes,
+            headroom,
+            new_plan.describe(),
+        )
+
+    def _maybe_clamp_local_flat_pool_before_store(self) -> None:
+        """Clamp flat local host pool capacity to post-compile available host RAM."""
+        headroom = int(envs.VLLM_TPU_OFFLOAD_HOST_HEADROOM_BYTES)
+        if headroom <= 0 or not self._is_local_host_pool():
+            return
+        requested_budget = int(getattr(self, "_requested_cpu_bytes_to_use", 0) or 0)
+        bpb = int(getattr(self, "bytes_per_block_all_ranks", 0) or 0)
+        port = getattr(self, "raiden_controller_port", None)
+        if requested_budget <= 0 or bpb <= 0 or not isinstance(port, int):
+            return
+        avail_bytes, _ = detect_host_memory_bounds()
+        effective_budget = compute_clamped_offload_budget(
+            requested_budget,
+            avail_bytes=avail_bytes,
+            headroom_bytes=headroom,
+            min_budget=bpb,
+        )
+        if effective_budget >= requested_budget:
+            clear_clamped_host_blocks_handshake(port)
+            return
+
+        factor = self.device_block_size_factor
+        old_logical = self.offload_logical_blocks_capacity
+        old_physical = self.kernel_physical_blocks_capacity
+        new_logical = max(1, int(effective_budget // bpb))
+        new_physical = new_logical * factor
+        if new_physical >= old_physical:
+            clear_clamped_host_blocks_handshake(port)
+            return
+
+        write_clamped_host_blocks_handshake(
+            port,
+            requested_budget=requested_budget,
+            effective_budget=effective_budget,
+            requested_blocks=old_physical,
+            effective_blocks=new_physical,
+        )
+        self.offload_logical_blocks_capacity = new_logical
+        self.kernel_physical_blocks_capacity = new_physical
+        logger.warning(
+            "TPURaidenOffloadingConnector: clamped host pool budget from %d B "
+            "(%.2f GiB, %d logical / %d physical blocks) to %d B (%.2f GiB, "
+            "%d logical / %d physical blocks) after model compilation "
+            "(available=%s B, reserved_headroom=%d B)",
+            requested_budget,
+            requested_budget / (1 << 30),
+            old_logical,
+            old_physical,
+            effective_budget,
+            effective_budget / (1 << 30),
+            new_logical,
+            new_physical,
+            avail_bytes,
+            headroom,
+        )
+
     def build_tier_manager(
         self,
         stores: Sequence[Any] | None = None,
@@ -3722,6 +4555,9 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             validate_probation_frac,
         )
         from vllm_torchtpu.offload.tier_classes import TieredOffloadingManager
+
+        if stores is None:
+            self._maybe_clamp_local_tier_plan_before_store()
 
         policy = normalize_evict_policy(envs.VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY)
         probation_frac: float | None = None
@@ -3744,10 +4580,21 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                     kernel_physical_blocks_capacity=capacity * factor,
                     offload_logical_blocks_capacity=capacity,
                     device_block_size_factor=factor,
-                    world_size=tier_class.num_workers,
+                    world_size=(
+                        tier_class.num_regions
+                        if self.global_registry_address
+                        else tier_class.num_workers
+                    ),
                     raiden_controller_port=self.tier_controller_port(tier_class),
                     raiden_job_name=f"{self.raiden_job_name}-{tier_class.name}",
                     store_server_ip=self.store_server_ip,
+                    global_registry_address=self.global_registry_address,
+                    kv_pool_group=(
+                        f"{self.kv_pool_group or self.raiden_job_name}"
+                        f"-{tier_class.name}"
+                        if self.global_registry_address
+                        else ""
+                    ),
                     key_namespace=self.key_namespace,
                     dp_rank=self.dp_rank,
                     device_row_stride=tier_class.rows_per_page,
@@ -3759,7 +4606,13 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                     store_types=store_types,
                 )
             )
-        return TieredOffloadingManager(plan, managers)
+        tiered = TieredOffloadingManager(plan, managers)
+        from vllm_torchtpu.offload.mooncake_pool import MooncakeConfig
+
+        mc_cfg = MooncakeConfig.from_env()
+        if mc_cfg.enabled:
+            tiered.enable_mooncake(mc_cfg)
+        return tiered
 
     def _tier_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
         """A class worker for every class this worker has regions for."""
@@ -3768,6 +4621,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             get_offloading_group_ids,
         )
 
+        from vllm_torchtpu.offload.mooncake_pool import MooncakeConfig
         from vllm_torchtpu.offload.tier_classes import (
             TieredStoreOffloadingWorker,
             class_kv_caches,
@@ -3776,6 +4630,10 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
 
         plan = self.tier_plan
         assert plan is not None
+        mc_cfg = MooncakeConfig.from_env()
+        # Mooncake pool loads land in private staging host blocks past the
+        # class store's capacity (the store never addresses them).
+        staging = mc_cfg.staging if mc_cfg.reads else 0
         rank = parallel_state.get_world_group().rank_in_group
         refs_by_gid = dict(
             zip(
@@ -3813,16 +4671,47 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 if tier_class.rows_per_page > 1 or tier_class.mirror
                 else None
             )
+            if self.global_registry_address:
+                # A pooled class publishes one KVTransferSpec, which needs one
+                # block geometry on every Raiden worker; ranks own 1 or 2
+                # regions, so each region registers as its own worker, node ids
+                # dense over the class's regions in rank order.
+                base = sum(len(r) for r in tier_class.worker_regions[:rank])
+                for j, idx in enumerate(indices):
+                    workers[f"{tier_class.name}#{j}"] = RaidenStoreOffloadingWorker(
+                        class_kv_caches(kv_caches, [idx]),
+                        vllm_config=self.vllm_config,
+                        kv_cache_config=self.kv_cache_config,
+                        host_blocks_to_allocate=plan.capacity(tier_class)
+                        * self.device_block_size_factor
+                        + staging,
+                        controller_address=(
+                            f"{self.store_server_ip or '127.0.0.1'}:{port}"
+                        ),
+                        rank=base + j,
+                        row_bytes=row_bytes,
+                        label=f"{tier_class.name}#{j}",
+                    )
+                    workers[f"{tier_class.name}#{j}"]._mc_staging = (
+                        plan.capacity(tier_class) * self.device_block_size_factor,
+                        staging,
+                    )
+                continue
             workers[tier_class.name] = RaidenStoreOffloadingWorker(
                 class_caches,
                 vllm_config=self.vllm_config,
                 kv_cache_config=self.kv_cache_config,
                 host_blocks_to_allocate=plan.capacity(tier_class)
-                * self.device_block_size_factor,
+                * self.device_block_size_factor
+                + staging,
                 controller_address=f"{self.store_server_ip or '127.0.0.1'}:{port}",
                 rank=rank,
                 row_bytes=row_bytes,
                 label=tier_class.name,
+            )
+            workers[tier_class.name]._mc_staging = (
+                plan.capacity(tier_class) * self.device_block_size_factor,
+                staging,
             )
         logger.info(
             "TPURaidenOffloadingConnector: rank %d registers host tier classes %s",
@@ -3883,6 +4772,15 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 if evict_policy in ("slru", "slru_all")
                 else None
             )
+            self._maybe_clamp_local_flat_pool_before_store()
+            if (
+                str(getattr(_tpu_envs, "VLLM_TPU_OFFLOAD_MOONCAKE", "")) or ("0")
+            ) not in ("", "0"):
+                logger.warning(
+                    "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_MOONCAKE is set "
+                    "but the Mooncake pool is wired only for host tier classes "
+                    "(VLLM_TPU_OFFLOAD_TIER_CLASSES=1); it stays off"
+                )
             self._manager = RaidenOffloadingManager(
                 kernel_physical_blocks_capacity=self.kernel_physical_blocks_capacity,
                 offload_logical_blocks_capacity=self.offload_logical_blocks_capacity,

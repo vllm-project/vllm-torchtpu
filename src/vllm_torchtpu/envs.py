@@ -283,6 +283,40 @@ if TYPE_CHECKING:
     VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES: bool = False
     VLLM_TPU_MTP_DRAFT_PADDING_MASK: bool = False
     VLLM_TPU_HOST_LEAN: bool = False
+    VLLM_TPU_DIRECT_DISPATCH: bool = False
+    VLLM_TPU_FP4_DECODE_EXPERTS: bool = False
+    VLLM_TPU_OFFLOAD_HOST_HEADROOM_BYTES: int = 0
+    QWEN4_EXP_HOST_TIER_POLICY: str = ""
+    QWEN4_EXP_PD_DRAFT_CACHE: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_BATCH: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_BUFFER_MB: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_COPY: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_DEVICE: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_GET_TIMEOUT_S: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_GROUPS: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_KEY_PREFIX: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_LEAD: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_LOCAL_HOST: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_LOW: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_MASTER: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_MAX_OPS: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_METADATA: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_METADATA_PORT: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_PATH: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_POOL_GB: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_PROTOCOL: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_PUT_TIMEOUT_S: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_READ: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_SEGMENT_MB: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_STAGING: str = ""
+    VLLM_TPU_OFFLOAD_MOONCAKE_THREADS: str = ""
+    VLLM_TPU_OFFLOAD_POOL_DEMOTE: str = ""
+    VLLM_TPU_OFFLOAD_POOL_DEMOTE_BATCH: str = ""
+    VLLM_TPU_OFFLOAD_POOL_DEMOTE_LOW: str = ""
+    VLLM_TPU_OFFLOAD_POOL_DEMOTE_SERIAL: str = ""
+    VLLM_TPU_OFFLOAD_POOL_REGISTRY: str = ""
+    VLLM_TPU_OFFLOAD_POOL_WAIT_S: str = "" 
     VLLM_TPU_VERIFY_SHARD_TOPK: int = 0
     VLLM_TPU_GC_AT_WAITS: bool = False
     VLLM_TPU_GC_FREEZE: bool = False
@@ -2047,6 +2081,104 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Reuse cached device token-padding masks and skip redundant mask writes
     # and CPU tensor indexing in vocab-shard verification.
     "VLLM_TPU_HOST_LEAN": env_bool("VLLM_TPU_HOST_LEAN", default=False),
+    "VLLM_TPU_DIRECT_DISPATCH": env_bool("VLLM_TPU_DIRECT_DISPATCH", default=False),
+    "VLLM_TPU_FP4_DECODE_EXPERTS": env_bool(
+        "VLLM_TPU_FP4_DECODE_EXPERTS", default=False
+    ),
+    "VLLM_TPU_OFFLOAD_HOST_HEADROOM_BYTES": lambda: int(
+        os.environ.get("VLLM_TPU_OFFLOAD_HOST_HEADROOM_BYTES", "0") or 0
+    ),
+    "QWEN4_EXP_HOST_TIER_POLICY": lambda: os.environ.get(
+        "QWEN4_EXP_HOST_TIER_POLICY", ""
+    ),
+    "QWEN4_EXP_PD_DRAFT_CACHE": lambda: os.environ.get("QWEN4_EXP_PD_DRAFT_CACHE", ""),
+    "VLLM_TPU_OFFLOAD_MOONCAKE": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_BATCH": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_BATCH", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_BUFFER_MB": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_BUFFER_MB", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_COPY": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_COPY", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_DEVICE": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_DEVICE", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_GET_TIMEOUT_S": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_GET_TIMEOUT_S", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_GROUPS": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_GROUPS", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_KEY_PREFIX": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_KEY_PREFIX", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_LEAD": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_LEAD", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_LOCAL_HOST": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_LOCAL_HOST", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_LOW": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_LOW", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_MASTER": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_MASTER", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_MAX_OPS": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_MAX_OPS", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_METADATA": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_METADATA", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_METADATA_PORT": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_METADATA_PORT", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_PATH": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_PATH", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_POOL_GB": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_POOL_GB", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_PROTOCOL": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_PROTOCOL", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_PUT_TIMEOUT_S": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_PUT_TIMEOUT_S", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_READ": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_READ", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_SEGMENT_MB": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_SEGMENT_MB", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_STAGING": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_STAGING", ""
+    ),
+    "VLLM_TPU_OFFLOAD_MOONCAKE_THREADS": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_MOONCAKE_THREADS", ""
+    ),
+    "VLLM_TPU_OFFLOAD_POOL_DEMOTE": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_POOL_DEMOTE", ""
+    ),
+    "VLLM_TPU_OFFLOAD_POOL_DEMOTE_BATCH": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_POOL_DEMOTE_BATCH", ""
+    ),
+    "VLLM_TPU_OFFLOAD_POOL_DEMOTE_LOW": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_POOL_DEMOTE_LOW", ""
+    ),
+    "VLLM_TPU_OFFLOAD_POOL_DEMOTE_SERIAL": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_POOL_DEMOTE_SERIAL", ""
+    ),
+    "VLLM_TPU_OFFLOAD_POOL_REGISTRY": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_POOL_REGISTRY", ""
+    ),
+    "VLLM_TPU_OFFLOAD_POOL_WAIT_S": lambda: os.environ.get(
+        "VLLM_TPU_OFFLOAD_POOL_WAIT_S", ""
+    ),
     # Spec verify on vocabulary-shard candidates (runner/vocab_shard_verify.py).
     # Unit: candidates per TP shard per row. 0 = off; valid active values are
     # >= 2 (up to the per-rank vocab shard size), and steps qualify when every

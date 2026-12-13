@@ -500,6 +500,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
     )(),
     "VLLM_TPU_HC_XLA_MAX_ROWS": env_str("VLLM_TPU_HC_XLA_MAX_ROWS", ""),
+    "VLLM_TPU_HOST_LEAN": env_bool("VLLM_TPU_HOST_LEAN", default=False),
     "VLLM_TPU_HOST_TOKEN_LISTS": env_bool("VLLM_TPU_HOST_TOKEN_LISTS"),
     "VLLM_TPU_LMH_HIDDEN_MAJOR_DRAFT": env_bool("VLLM_TPU_LMH_HIDDEN_MAJOR_DRAFT"),
     "VLLM_TPU_MAMBA_TAIL_FOLD": env_bool("VLLM_TPU_MAMBA_TAIL_FOLD", default=False),

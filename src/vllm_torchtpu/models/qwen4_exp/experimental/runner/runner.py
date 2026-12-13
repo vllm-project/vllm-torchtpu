@@ -345,9 +345,17 @@ class SkipUnchangedTokenPaddingState(TokenPaddingState):
             return
         key = (local_valid_tokens, local_padded_tokens)
         if envs.VLLM_TPU_PREFLAT_FWD_ARGS and self._preflat_swap(key):
+            self.held = None
             return
         if "_preflat_base" in self.__dict__:
             self._preflat_restore()
+        if envs.VLLM_TPU_HOST_LEAN:
+            self._last_key = key
+            self.write_lean(local_valid_tokens, local_padded_tokens)
+            if "_preflat_base" in self.__dict__:
+                self._preflat_base_key = key
+            return
+        self.held = None
         if envs.VLLM_TPU_TOKEN_PADDING_REUSE:
             # The mask only ever changes here, so the same rows as the last
             # write leave it exact: skip the synchronous H2D.
@@ -376,9 +384,17 @@ class SkipUnchangedTokenPaddingState(TokenPaddingState):
             return
         key = (local_valid_tokens, local_padded_tokens)
         if envs.VLLM_TPU_PREFLAT_FWD_ARGS and self._preflat_swap(key):
+            self.held = None
             return
         if "_preflat_base" in self.__dict__:
             self._preflat_restore()
+        if envs.VLLM_TPU_HOST_LEAN:
+            self._last_key = key
+            self.write_lean(local_valid_tokens, local_padded_tokens)
+            if "_preflat_base" in self.__dict__:
+                self._preflat_base_key = key
+            return
+        self.held = None
         if envs.VLLM_TPU_TOKEN_PADDING_REUSE:
             if self._last_key == key:
                 return
@@ -748,9 +764,12 @@ class Qwen38Runner(TPUModelRunner):
     def _on_dynamo_reset(self) -> None:
         # VLLM_TPU_DIRECT_DISPATCH: the direct calls call graphs the reset
         # dropped (the served reference resets them with torch._dynamo).
+        from vllm_torchtpu.runner import direct_dispatch as shared_direct_dispatch
+
         from ..compilation import direct_dispatch
 
         direct_dispatch.reset()
+        shared_direct_dispatch.reset()
 
     def load_model(self) -> None:
         super().load_model()
@@ -785,6 +804,7 @@ class Qwen38Runner(TPUModelRunner):
             envs.VLLM_TPU_TOKEN_PADDING_REUSE
             or envs.VLLM_TPU_PREFLAT_FWD_ARGS
             or envs.VLLM_TPU_MTP_DRAFT_PADDING_MASK
+            or envs.VLLM_TPU_HOST_LEAN
         ):
             self._token_padding_state = SkipUnchangedTokenPaddingState(
                 local_padding_mask=state.local_padding_mask,

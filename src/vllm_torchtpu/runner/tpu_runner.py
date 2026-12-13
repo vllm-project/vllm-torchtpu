@@ -205,6 +205,7 @@ from vllm_torchtpu.runner import adapt_carry as _adapt_carry
 from vllm_torchtpu.runner import (
     bounded_replay,
     chunk_processors,
+    direct_dispatch,
     distributed_sampling,
     gc_worker,
     glue_fold,
@@ -510,11 +511,15 @@ _update_read_offsets_compiled = helper_compile("update_read_offsets")(
 _rollback_offsets_migrate_compiled = helper_compile("rollback_offsets_migrate")(
     _rollback_offsets_migrate_impl
 )
-_spec_seed_rows_compiled = helper_compile("spec_seed_rows")(_spec_seed_rows_impl)
+_spec_seed_rows_compiled = direct_dispatch.site("spec_seed_rows")(
+    helper_compile("spec_seed_rows")(_spec_seed_rows_impl)
+)
 
 # Strip any dynamic-dim marks a caller's tensor carries (see eagle3).
 _verify_candidates_compiled = _static_shape_args(
-    helper_compile("verify_candidates")(vocab_shard_verify.verify_candidates_impl)
+    direct_dispatch.site("verify_candidates")(
+        helper_compile("verify_candidates")(vocab_shard_verify.verify_candidates_impl)
+    )
 )
 # Spec steps between VERIFY_SHARD counter lines.
 _VERIFY_SHARD_LOG_STEPS = 200
@@ -14793,6 +14798,7 @@ class TPUModelRunner(GPUModelRunner):
             self._shard_topk,
         )
 
+    @direct_dispatch.site("compute_selected_candidates")
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def compute_selected_candidates(
         self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor

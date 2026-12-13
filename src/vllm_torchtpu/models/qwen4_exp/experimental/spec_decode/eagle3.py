@@ -57,6 +57,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
+from vllm_torchtpu.runner import direct_dispatch
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer as _SharedEagle3Proposer
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
@@ -2179,6 +2180,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         )
 
     @_static_shape_args
+    @direct_dispatch.site("draft_propose_token")
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _draft_propose_token(self, hidden: torch.Tensor) -> torch.Tensor:
         # Draft lm-head + greedy argmax, wrapped in one torch.compile region
@@ -2206,6 +2208,15 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         forward writes its own (_token_padding_update)."""
         state = token_padding._padding_state
         if not envs.VLLM_TPU_MTP_DRAFT_PADDING_MASK or state is None:
+            return
+        if (
+            envs.VLLM_TPU_HOST_LEAN
+            and not envs.VLLM_TPU_PREFLAT_FWD_ARGS
+            and "_preflat_base" not in state.__dict__
+        ):
+            if "_last_key" in state.__dict__ or hasattr(type(state), "_last_key"):
+                state._last_key = (num_valid, num_rows)
+            state.write_lean(num_valid, num_rows)
             return
         update_from_device = getattr(state, "update_from_device", None)
         if update_from_device is None:
@@ -2263,6 +2274,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         )
 
     @_static_shape_args
+    @direct_dispatch.site("draft_gather_positions")
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _draft_gather_positions(
         self, positions: torch.Tensor, indices: torch.Tensor
@@ -2302,6 +2314,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         return positions_carry, token
 
     @_static_shape_args
+    @direct_dispatch.site("draft_rows_carry_and_token")
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _draft_rows_carry_and_token_compiled(
         self, positions: torch.Tensor, indices: torch.Tensor, last_hidden: torch.Tensor
@@ -2334,6 +2347,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         return positions_carry, token, hidden[:rows].clone()
 
     @_static_shape_args
+    @direct_dispatch.site("draft_rows_carry_token_fresh")
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _draft_rows_carry_token_fresh_compiled(
         self,

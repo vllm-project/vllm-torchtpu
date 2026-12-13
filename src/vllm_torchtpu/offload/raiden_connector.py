@@ -189,6 +189,8 @@ class RaidenOffloadingConnectorMetadata(OffloadingConnectorMetadata):
     # reported as failed_recving; the scheduler recomputes or fails them per
     # kv_load_failure_policy.
     failed_load_req_ids: set[str] = field(default_factory=set)
+    # Mooncake L3 pool ops (offload/mooncake_pool.py wire format).
+    mc_ops: list = field(default_factory=list)
 
 
 @dataclass
@@ -197,6 +199,8 @@ class RaidenOffloadingWorkerMetadata(OffloadingWorkerMetadata):
     per-rank fence acks."""
 
     fenced_jobs: dict[int, int] = field(default_factory=dict)
+    # Mooncake pool op acks: (class, op_id) -> [ok, fail, bytes], summed.
+    mc_acks: dict = field(default_factory=dict)
 
     def aggregate(self, other):
         assert isinstance(other, RaidenOffloadingWorkerMetadata)
@@ -207,12 +211,16 @@ class RaidenOffloadingWorkerMetadata(OffloadingWorkerMetadata):
         for job_id, v in other.fenced_jobs.items():
             merged_fenced[job_id] = merged_fenced.get(job_id, 0) + v
         # completed_jobs and transfer_stats are inherited from vLLM base dataclass.
+        from vllm_torchtpu.offload.mooncake_pool import merge_acks
+
+        merged_mc = merge_acks(merge_acks({}, self.mc_acks), other.mc_acks)
         return RaidenOffloadingWorkerMetadata(
             # pyrefly: ignore[unexpected-keyword]
             completed_jobs=merged_completed,
             # pyrefly: ignore[unexpected-keyword]
             transfer_stats=self.transfer_stats.aggregate(other.transfer_stats),
             fenced_jobs=merged_fenced,
+            mc_acks=merged_mc,
         )
 
 
@@ -1445,6 +1453,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             self._store_victims()
 
         manager = self._raiden_manager
+        mc_on = getattr(manager, "mc_on", False)
+        if mc_on:
+            manager.mc_step()
 
         # Park new store jobs: wait for all ranks to complete device fence.
         new_fence_ids: set[int] = set()
@@ -1574,6 +1585,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             finished_store_job_ids=finished_store_ids,
             finished_load_jobs=finished_loads,
             failed_load_req_ids=failed_load_req_ids,
+            mc_ops=manager.mc_take_wire_ops() if mc_on else [],
         )
 
     # Log the first 20 failed host-tier loads, then every 100th, with cumulative counts.
@@ -1614,6 +1626,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         meta = connector_output.kv_connector_worker_meta
+        if isinstance(meta, RaidenOffloadingWorkerMetadata) and meta.mc_acks:
+            mc_acks = getattr(self._raiden_manager, "mc_on_acks", None)
+            if mc_acks is not None:
+                mc_acks(meta.mc_acks)
         if isinstance(meta, RaidenOffloadingWorkerMetadata) and meta.fenced_jobs:
             parked_loads = self.__dict__.get("_parked_loads", ())
             for job_id, count in meta.fenced_jobs.items():
@@ -1756,6 +1772,9 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             # In-flight fence events awaiting device retirement before acknowledging
             # store jobs, recorded as pairs of (fence_job_ids, event).
             self._pending_fences: list[tuple[set[int], torch.Event]] = []
+            # Mooncake L3 pool worker agent (created on the first op).
+            self._mc_agent = None
+            self._mc_acks: dict = {}
 
     # -- scheduler-side hooks ----------------------------------------------
     def host_tier_hit_tokens(self, request: Request, num_local_tokens: int) -> int:
@@ -1957,6 +1976,10 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                     still_pending.append((job_ids, event))
             self._pending_fences = still_pending
 
+        mc_ops = getattr(meta, "mc_ops", None)
+        if mc_ops or self.__dict__.get("_mc_agent") is not None:
+            self._mc_service(mc_ops or [])
+
         finished_recving: set[str] = set()
         for job_id in meta.finished_store_job_ids:
             self._completed_jobs[job_id] = 1
@@ -1971,17 +1994,45 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             failed_recving=set(meta.failed_load_req_ids),
         )
 
+    def _mc_service(self, ops: list) -> None:
+        """Hand new Mooncake pool ops to the agent; collect its acks."""
+        from vllm_torchtpu.offload.mooncake_pool import (
+            MooncakeConfig,
+            MooncakeWorkerAgent,
+            merge_acks,
+        )
+
+        agent = self.__dict__.get("_mc_agent")
+        if agent is None:
+            assert self.connector_worker is not None
+            tiered = self.connector_worker.worker
+            by_class: dict[str, list] = {}
+            for label, worker in getattr(tiered, "workers", {}).items():
+                by_class.setdefault(label.split("#", 1)[0], []).append(
+                    (label, worker)
+                )
+            agent = MooncakeWorkerAgent(MooncakeConfig.from_env(), by_class)
+            self._mc_agent = agent
+        if ops:
+            agent.submit(ops)
+        acks = agent.poll()
+        if acks:
+            merge_acks(self._mc_acks, acks)
+
     def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
-        if not (self._fenced_jobs or self._completed_jobs):
+        mc_acks = self.__dict__.get("_mc_acks") or {}
+        if not (self._fenced_jobs or self._completed_jobs or mc_acks):
             return None
         # completed_jobs is inherited from vLLM base dataclass.
         meta = RaidenOffloadingWorkerMetadata(
             # pyrefly: ignore[unexpected-keyword]
             completed_jobs=self._completed_jobs,
             fenced_jobs=self._fenced_jobs,
+            mc_acks=mc_acks,
         )
         self._completed_jobs = {}
         self._fenced_jobs = {}
+        self._mc_acks = {}
         return meta
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:

@@ -28,7 +28,6 @@ explicit `#tpu.tiled` layout followed by `tpu.erase_memref_layout`.
 from __future__ import annotations
 
 import math
-import os
 from collections.abc import Sequence
 from typing import Any
 
@@ -41,6 +40,8 @@ from jax._src.pallas.mosaic import lowering
 from jax.experimental.pallas import tpu as pltpu
 from jax.extend import core as jex_core
 from jax.extend.mlir import ir
+
+from vllm_torchtpu import envs
 
 reinterpret_cast_p = jex_core.Primitive("vllm_tpu_reinterpret_cast")
 reinterpret_cast_p.ref_primitive = True
@@ -100,21 +101,13 @@ def dtype_bits(dtype: Any) -> int:
 
 _dtype_bits = dtype_bits
 
-FP4_EXPERTS_ENV = "VLLM_TPU_FP4_DECODE_EXPERTS"
-
-
 def fp4_decode_experts() -> bool:
-    """Reader for `VLLM_TPU_FP4_DECODE_EXPERTS` (default off; strict 0/1).
+    """Reader for `VLLM_TPU_FP4_DECODE_EXPERTS` (default off; registered in envs.py).
 
-    When 1, the megakernel declares routed experts `e13` / `e2` as `float4_e2m1fn`
-    and the runtime requantizes FP8 -> FP4 at pack time.
+    When enabled, the megakernel declares routed experts `e13` / `e2` as
+    `float4_e2m1fn` and the runtime requantizes FP8 -> FP4 at pack time.
     """
-    value = os.environ.get(FP4_EXPERTS_ENV, "").strip()
-    if value in ("", "0"):
-        return False
-    if value == "1":
-        return True
-    raise ValueError(f"{FP4_EXPERTS_ENV}={value!r}: must be unset, 0 or 1")
+    return bool(envs.VLLM_TPU_FP4_DECODE_EXPERTS)
 
 
 def _tiled_layout_attr(shape: tuple[int, ...], dtype: jnp.dtype[Any]) -> ir.Attribute:

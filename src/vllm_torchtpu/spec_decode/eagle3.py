@@ -48,7 +48,11 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
-from vllm_torchtpu.runner import greedy_top_tokens, pp_last_async_drafter
+from vllm_torchtpu.runner import (
+    direct_dispatch,
+    greedy_top_tokens,
+    pp_last_async_drafter,
+)
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -254,7 +258,11 @@ def _async_seed_inputs_impl(
 # The chunk's input_ids carry the draft forward's dynamic-dim marks; see
 # _static_shape_args.
 _async_seed_inputs_compiled = _static_shape_args(
-    torch.compile(backend="tpu", fullgraph=True, dynamic=False)(_async_seed_inputs_impl)
+    direct_dispatch.site("async_seed_inputs")(
+        torch.compile(backend="tpu", fullgraph=True, dynamic=False)(
+            _async_seed_inputs_impl
+        )
+    )
 )
 
 
@@ -1562,6 +1570,7 @@ class Eagle3Proposer:
         return owner
 
     @_static_shape_args
+    @direct_dispatch.site("draft_propose_token")
     @helper_compile("eagle3_draft_propose_token")
     def _draft_propose_token(self, hidden: torch.Tensor) -> torch.Tensor:
         # Draft lm-head + greedy argmax, wrapped in one tpu_compile region
@@ -1594,7 +1603,7 @@ class Eagle3Proposer:
         if not envs.VLLM_TPU_MTP_DRAFT_PADDING_MASK or state is None:
             return
         if envs.VLLM_TPU_HOST_LEAN:
-            state.write_lean(num_valid, num_rows)
+            state.write_lean(num_valid, num_rows, update_valid_tokens=False)
             return
         state.held = None
         length = state.local_padding_mask.shape[0]
@@ -1779,6 +1788,7 @@ class Eagle3Proposer:
         return positions_carry, token
 
     @_static_shape_args
+    @direct_dispatch.site("draft_gather_positions")
     @helper_compile("eagle3_draft_gather_positions")
     def _draft_gather_positions(
         self, positions: torch.Tensor, indices: torch.Tensor

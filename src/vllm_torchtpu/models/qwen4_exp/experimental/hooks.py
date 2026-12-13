@@ -61,6 +61,8 @@ def _qwen4_exp_compile_key_factors(vllm_config) -> dict:
     factors = dict(plan.compile_key_factors(vllm_config))
     exp_env = {}
     for name, getter in envs.environment_variables.items():
+        if name == "VLLM_TPU_HOST_LEAN":
+            continue
         try:
             exp_env[name] = getter()
         except Exception:
