@@ -3,8 +3,8 @@
 
 1. `vp_topp_cand_mass`: multi-candidate top-p probability mass per row over a
    256-column-aligned shard (`[m, n_pad] f32` x `[num_cand, m] f32` ->
-   `[num_cand, m] f32`), streaming `(8, block_n)` 2-D tiles through VMEM so
-   every candidate threshold is evaluated in VREGs in a single pass.
+   `[num_cand, m] f32`), one `(8, n_pad)` row block per grid step so every
+   candidate threshold is evaluated in VREGs in a single pass.
 2. `vp_post_topp_race_and_mass`: fused post-top-p draft probability, kept-set
    probability mass, stateless Threefry-2x32-20 uniform generation in VREGs,
    and exponential race `(max_score, global_id)` in a single pass over
@@ -48,22 +48,16 @@ def _pick_block_n(n_pad: int) -> int:
     return 256
 
 
-def _kernel_topp_cand_mass(p_ref, thr_ref, out_ref, *, num_cand: int, block_n: int):
-    j = pl.program_id(1)
+def _kernel_topp_cand_mass(p_ref, thr_ref, out_ref, *, num_cand: int, n_pad: int):
+    # The whole row block in one grid step, the accumulators in vregs, columns
+    # added in order. The unroll is at most MAX_N_PAD / LANE x MAX_CAND = 4096
+    # masked adds.
     z = jnp.zeros((SUBLANE_F32, LANE), dtype=jnp.float32)
-
-    @pl.when(j == 0)
-    def _init():
-        for k in range(num_cand):
-            out_ref[k * SUBLANE_F32 : (k + 1) * SUBLANE_F32, :] = z
-
     thr_vregs = [
         thr_ref[k * SUBLANE_F32 : (k + 1) * SUBLANE_F32, :] for k in range(num_cand)
     ]
-    acc_vregs = [
-        out_ref[k * SUBLANE_F32 : (k + 1) * SUBLANE_F32, :] for k in range(num_cand)
-    ]
-    for c in range(0, block_n, LANE):
+    acc_vregs = [z] * num_cand
+    for c in range(0, n_pad, LANE):
         pc = p_ref[:, c : c + LANE]
         for k in range(num_cand):
             acc_vregs[k] = acc_vregs[k] + jnp.where(pc >= thr_vregs[k], pc, z)
@@ -73,26 +67,20 @@ def _kernel_topp_cand_mass(p_ref, thr_ref, out_ref, *, num_cand: int, block_n: i
 
 @functools.cache
 def _build_topp_cand_mass(m_pad: int, n_pad: int, num_cand: int):
-    block_n = _pick_block_n(n_pad)
     num_row_blocks = m_pad // SUBLANE_F32
-    num_col_blocks = n_pad // block_n
     cand_rows = num_cand * SUBLANE_F32
     total_cand_rows = num_row_blocks * cand_rows
-    kern = functools.partial(
-        _kernel_topp_cand_mass, num_cand=num_cand, block_n=block_n
-    )
+    kern = functools.partial(_kernel_topp_cand_mass, num_cand=num_cand, n_pad=n_pad)
     return pl.pallas_call(
         kern,
         out_shape=jax.ShapeDtypeStruct((total_cand_rows, LANE), jnp.float32),
-        grid=(num_row_blocks, num_col_blocks),
+        grid=(num_row_blocks,),
         in_specs=[
-            pl.BlockSpec((SUBLANE_F32, block_n), lambda i, j: (i, j)),
-            pl.BlockSpec((cand_rows, LANE), lambda i, j: (i, 0)),
+            pl.BlockSpec((SUBLANE_F32, n_pad), lambda i: (i, 0)),
+            pl.BlockSpec((cand_rows, LANE), lambda i: (i, 0)),
         ],
-        out_specs=pl.BlockSpec((cand_rows, LANE), lambda i, j: (i, 0)),
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel", "arbitrary")
-        ),
+        out_specs=pl.BlockSpec((cand_rows, LANE), lambda i: (i, 0)),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         name=f"vp_topp_cand_mass_m{m_pad}_n{n_pad}_c{num_cand}",
     )
 
