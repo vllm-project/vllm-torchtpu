@@ -39,7 +39,7 @@ from tools.rl_parity.schema import (
     score_file_name,
 )
 
-SAMPLER_MODES = ("prefill", "decode")
+SAMPLER_MODES = ("prefill", "decode", "replay")
 TRAINER_MODE = "teacher_forced"
 NUM_POSITION_BUCKETS = 8
 # Sampler-confidence buckets on logp_sampler: < -1, < -0.1, < -0.01, >= -0.01.
@@ -135,8 +135,11 @@ def token_metrics(
     d = delta[finite].astype(np.float64)
     ad = np.abs(d)
     ratio = np.exp(-d)
+    # decode / replay score the assistant turns only; NaN elsewhere.
+    scored = ~np.isnan(sampler.token_logprob[select])
     out = {
         "num_tokens": int(select.sum()),
+        "num_scored": int(scored.sum()),
         "num_nonfinite": int((~finite).sum()),
         "num_outside_topk_sampler": int(
             np.isneginf(sampler.token_logprob[select]).sum()
@@ -158,12 +161,17 @@ def token_metrics(
             else float("nan")
         ),
     }
-    ids_s, ids_t = sampler.topk_ids[select], trainer.topk_ids[select]
-    out["top1_flip_rate"] = float((ids_s[:, 0] != ids_t[:, 0]).mean())
-    out["topk_overlap"] = float(_topk_overlap(ids_s, ids_t).mean())
+    ids_s = sampler.topk_ids[select][scored]
+    ids_t = trainer.topk_ids[select][scored]
+    out["top1_flip_rate"] = (
+        float((ids_s[:, 0] != ids_t[:, 0]).mean()) if ids_s.size else float("nan")
+    )
+    out["topk_overlap"] = (
+        float(_topk_overlap(ids_s, ids_t).mean()) if ids_s.size else float("nan")
+    )
     if sampler.entropy is not None and trainer.entropy is not None:
-        dh = sampler.entropy[select] - trainer.entropy[select]
-        out["entropy_diff_mean"] = float(np.nanmean(dh))
+        dh = sampler.entropy[select][scored] - trainer.entropy[select][scored]
+        out["entropy_diff_mean"] = float(np.nanmean(dh)) if dh.size else float("nan")
     return out
 
 
