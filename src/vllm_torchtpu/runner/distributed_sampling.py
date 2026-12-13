@@ -25,6 +25,7 @@ from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, cast
 
+import numpy as np
 import torch
 from vllm.lora.layers import LogitsProcessorWithLoRA
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -179,6 +180,68 @@ def resolve_greedy_head_owner(
     return owner
 
 
+def resolve_lm_head_sample_owner(
+    model: torch.nn.Module,
+    dp_lockstep: bool,
+    *,
+    speculative: bool,
+) -> torch.nn.Module | None:
+    """The module holding ``lm_head`` and ``logits_processor`` when
+    TPU_LM_HEAD_SAMPLE's op takes this LM head (a plain bf16 shard per TP rank,
+    no bias, scale or soft cap, no vocab padding, the op armed), else ``None``
+    (with one ``warning_once``)."""
+    from vllm.distributed import get_tp_group
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
+
+    from vllm_torchtpu.distributed import small_all_reduce
+
+    owner, reason = _ineligible_reason(model, dp_lockstep, speculative=speculative)
+    if owner is not None:
+        processor = cast(LogitsProcessor, owner.logits_processor)
+        head = cast("VocabParallelEmbedding", owner.lm_head)
+        weight = head.weight
+        if (
+            type(head.quant_method) is not UnquantizedEmbeddingMethod
+            or weight.dtype != torch.bfloat16
+            or getattr(head, "bias", None) is not None
+        ):
+            reason = "lm_head is not a plain bf16 weight without bias"
+        elif processor.soft_cap is not None or processor.scale != 1.0:
+            reason = "the logits processor scales or soft-caps the logits"
+        elif processor.org_vocab_size != head.tp_size * weight.shape[0]:
+            reason = "lm_head shards carry vocabulary padding"
+        elif not small_all_reduce.lm_head_sample_supported(
+            tuple(int(r) for r in get_tp_group().ranks),
+            int(weight.shape[0]),
+            int(weight.shape[1]),
+        ):
+            reason = "the LM head sampling op is not armed for this shard"
+    if reason is not None:
+        logger.warning_once(
+            "TPU_LM_HEAD_SAMPLE is set, but sampling keeps the all-gathered "
+            "logits: %s.",
+            reason,
+        )
+        return None
+    return owner
+
+
+def rows_sample_in_lm_head(
+    input_batch: InputBatch, start: int, end: int, vocab_size: int
+) -> bool:
+    """Whether every request in ``[start, end)`` is greedy or samples from the
+    plain temperature-scaled softmax (no top-k, top_p = 1), as
+    TPU_LM_HEAD_SAMPLE's op samples. NumPy views: runs on every step."""
+    sampled = input_batch.temperature_cpu[start:end] > SAMPLING_EPS
+    top_k = input_batch.top_k_cpu[start:end]
+    plain = ((top_k <= 0) | (top_k >= vocab_size)) & (
+        input_batch.top_p_cpu[start:end] >= 1.0
+    )
+    return bool(np.all(plain | ~sampled))
+
+
 def head_tp_and_shard_vocab(owner: torch.nn.Module) -> tuple[int, int]:
     """Returns ``(tp_size, shard_vocab)`` from ``owner.lm_head``."""
     head = cast("VocabParallelEmbedding", owner.lm_head)
@@ -248,6 +311,13 @@ def select_chunk_mode(
         MAX_DISTRIBUTED_TOPK,
     )
     return None
+
+
+def log_lm_head_sample_step(req_ids: Sequence[str | None]) -> None:
+    """Logs once when served traffic (not warmup) samples in the LM head."""
+    if all(req_id is None or req_id.startswith("__") for req_id in req_ids):
+        return
+    logger.info_once("TPU_LM_HEAD_SAMPLE: a step sampled its tokens in the LM head")
 
 
 def log_step_path(mode: DistributedSamplingMode, req_ids: Sequence[str | None]) -> None:

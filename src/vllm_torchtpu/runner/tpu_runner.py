@@ -113,6 +113,7 @@ from vllm_torchtpu.gdn_pool_layout import (
     PrefillCheckpointUnits,
     prefill_checkpoint_enabled,
 )
+from vllm_torchtpu.kernels.collectives import lm_head_sample as lm_head_sample_kernel
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs as rpa_configs
 from vllm_torchtpu.kernels.experimental.batched_rpa import wrapper as rpa_batched
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
@@ -1332,6 +1333,10 @@ class TPUModelRunner(GPUModelRunner):
         self._greedy_head_owner: torch.nn.Module | None = None
         # Set at load when additional_config["tpu_vocab_parallel_sampling"] == "all".
         self._distributed_sampling_owner: torch.nn.Module | None = None
+        # Set at load when TPU_LM_HEAD_SAMPLE's op takes the LM head, with the
+        # int32 [1] seed of its next draw (advanced on the device per call).
+        self._lm_head_sample_owner: torch.nn.Module | None = None
+        self._lm_head_sample_seed: torch.Tensor | None = None
 
         self._init_phased_profiling()
         self._stage_timing = RunnerStageTiming(profiler_rank)
@@ -4789,7 +4794,11 @@ class TPUModelRunner(GPUModelRunner):
             tuple[prompt_logprobs.PromptLogprobsChunk, torch.Tensor]
         ] = []
         is_draft_model = self._is_async_drafter
-        top_tokens = self._greedy_top_tokens_this_step()
+        greedy_top_tokens_step = self._greedy_top_tokens_this_step()
+        lm_head_sample_step = (
+            not greedy_top_tokens_step and self._lm_head_sample_this_step()
+        )
+        top_tokens = greedy_top_tokens_step or lm_head_sample_step
         can_use_distributed = (
             not top_tokens and self._distributed_sampling_step_eligible()
         )
@@ -5076,7 +5085,11 @@ class TPUModelRunner(GPUModelRunner):
                     hidden_states = self._finalize_hidden_states(
                         hidden_states, layout_plan
                     )
-                    if top_tokens:
+                    if lm_head_sample_step:
+                        logits = self._lm_head_sample_tokens(
+                            hidden_states, logits_indices, start_index, end_index
+                        )
+                    elif top_tokens:
                         logits = self.compute_selected_top_tokens(
                             hidden_states, logits_indices
                         )
@@ -5100,6 +5113,10 @@ class TPUModelRunner(GPUModelRunner):
                             logits = self._logits_at_dp_vocab_rows(
                                 hidden_states, logits_indices
                             )
+                elif lm_head_sample_step:
+                    logits = self._lm_head_sample_tokens(
+                        sample_hidden_states, None, start_index, end_index
+                    )
                 elif top_tokens:
                     logits = self.compute_top_tokens_from_hidden_states(
                         sample_hidden_states
@@ -6117,7 +6134,7 @@ class TPUModelRunner(GPUModelRunner):
         # static "spec configured" flag: on prefill/first-decode steps spec is
         # configured but no drafts exist yet, so is_spec_step is False there.
         is_spec_step = any(md is not None for md in state.spec_decode_metadata_list)
-        if state.top_tokens:
+        if state.top_tokens and self.input_batch.all_greedy:
             greedy_top_tokens.log_step_path(is_spec_step, self.input_batch.req_ids)
         # Per-chunk mamba slot ids (hybrid + spec decode only; None entries
         # otherwise) for the read-offset scatter after sampling.
@@ -6923,6 +6940,7 @@ class TPUModelRunner(GPUModelRunner):
         self._install_model_all_reduce()
         self._arm_hier_reduce_scatter()
         self._arm_small_all_reduce()
+        self._resolve_lm_head_sample()
         # Loading builds programs of its own, and which ones differs from run
         # to run. Report them here, so that the next report holds only what a
         # precompile case read.
@@ -6949,6 +6967,22 @@ class TPUModelRunner(GPUModelRunner):
         prebuild_small_all_reduce(
             self.device, (int(self.model_config.get_hidden_size()),)
         )
+
+    def _resolve_lm_head_sample(self) -> None:
+        """TPU_LM_HEAD_SAMPLE: the LM head owner its op serves, after
+        `_arm_small_all_reduce` built the op."""
+        if not envs.TPU_LM_HEAD_SAMPLE or not self._pp_is_last or self.is_pooling_model:
+            return
+        self._lm_head_sample_owner = distributed_sampling.resolve_lm_head_sample_owner(
+            self.model,
+            self._dp_lockstep_enabled(),
+            speculative=self.speculative_config is not None,
+        )
+        if self._lm_head_sample_owner is not None:
+            # Starts at the model's seed, as `_get_sampling_generator`.
+            self._lm_head_sample_seed = torch.tensor(
+                [int(self.model_config.seed or 0)], dtype=torch.int32
+            ).to(self.device)
 
     def _arm_hier_reduce_scatter(self) -> None:
         """Arms TPU_MOE_EP_HIER_RS once, outside Dynamo: it runs collectives."""
@@ -7888,6 +7922,44 @@ class TPUModelRunner(GPUModelRunner):
                 out = self.compute_top_tokens_from_hidden_states(dummy_hidden)
                 synchronize_tensors(out)
 
+    def _precompile_lm_head_sample(self) -> None:
+        if self._lm_head_sample_owner is None:
+            return
+        hsize = self.model_config.get_hidden_size()
+        seed = torch.zeros(1, dtype=torch.int32).to(self.device)
+        req_paddings = [
+            r for r in self.num_reqs_paddings if r <= lm_head_sample_kernel.MAX_ROWS
+        ]
+
+        def temperatures(num_reqs: int) -> torch.Tensor:
+            return torch.ones((num_reqs, 1), dtype=torch.float32).to(self.device)
+
+        # In order on every rank: the op is a TP collective.
+        with self._precompile_timed("compute_selected_lm_head_sample_tokens"):
+            for num_tokens in self.num_tokens_paddings:
+                dummy_hidden = torch.zeros(
+                    (num_tokens, hsize), dtype=self._hidden_states_dtype
+                ).to(self.device)
+                for num_reqs in req_paddings:
+                    indices = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
+                    out = self.compute_selected_lm_head_sample_tokens(
+                        dummy_hidden, indices, temperatures(num_reqs), seed
+                    )
+                    synchronize_tensors(out)
+                    if num_reqs >= min(num_tokens, self.max_num_reqs):
+                        break
+        if not self.get_pcp_planner().uses_selected_logits_hidden_states:
+            return
+        with self._precompile_timed("compute_lm_head_sample_tokens"):
+            for num_reqs in req_paddings:
+                dummy_hidden = torch.zeros(
+                    (num_reqs, hsize), dtype=self._hidden_states_dtype
+                ).to(self.device)
+                out = self.compute_lm_head_sample_tokens(
+                    dummy_hidden, temperatures(num_reqs), seed
+                )
+                synchronize_tensors(out)
+
     def _precompile_distributed_sampling(self) -> None:
         if self._distributed_sampling_owner is None:
             return
@@ -8587,6 +8659,7 @@ class TPUModelRunner(GPUModelRunner):
         if self.get_pcp_planner().uses_selected_logits_hidden_states:
             self._precompile_compute_logits_from_hidden_states()
         self._precompile_compute_top_tokens()
+        self._precompile_lm_head_sample()
         self._precompile_distributed_sampling()
         self._precompile_structured_decoding()
         self._precompile_min_tokens_mask()
@@ -10617,6 +10690,95 @@ class TPUModelRunner(GPUModelRunner):
             sample_hidden_states, temperatures, _draw_u(modes.PURE_TEMP)
         )
         return self.select_mixed_distributed_tokens(top_k, topk_tokens, pure_tokens)
+
+    def _lm_head_sample_this_step(self) -> bool:
+        """TPU_LM_HEAD_SAMPLE: whether this step's tokens come from the LM head
+        sampling op: rows all plain temperature or greedy (not all greedy:
+        those take the full-logits argmax), within the op's rows, and nothing
+        that needs the full logits."""
+        if self._lm_head_sample_owner is None:
+            return False
+        num_reqs = self.input_batch.num_reqs
+        padded = _get_padded_num_reqs_with_upper_limit(num_reqs, self.max_num_reqs)
+        return (
+            padded <= lm_head_sample_kernel.MAX_ROWS
+            and distributed_sampling.rows_sample_in_lm_head(
+                self.input_batch, 0, num_reqs, self.vocab_size
+            )
+            and distributed_sampling.step_eligible(self.input_batch, self.requests)
+            and not _step_has_min_tokens_or_rep_pen(self)
+            and not (
+                self._thinking_budget
+                and any(
+                    req_id in self._thinking_budget.requests
+                    for req_id in self.input_batch.req_id_to_index
+                )
+            )
+        )
+
+    def _lm_head_sample_tokens(
+        self,
+        hidden_states: torch.Tensor,
+        indices: torch.Tensor | None,
+        cur_start_idx: int,
+        cur_end_idx: int,
+    ) -> torch.Tensor:
+        """The chunk's sampled tokens [rows, 1] from the LM head sampling op,
+        for the rows `indices` of hidden_states (all rows when None); advances
+        the op's seed."""
+        rows = hidden_states if indices is None else indices
+        temperatures, _, _ = self._build_padded_sampling_params(
+            cur_start_idx, cur_end_idx, rows, temp_dtype=torch.float32
+        )
+        seed = self._lm_head_sample_seed
+        assert seed is not None
+        if indices is None:
+            tokens, seed = self.compute_lm_head_sample_tokens(
+                hidden_states, temperatures, seed
+            )
+        else:
+            tokens, seed = self.compute_selected_lm_head_sample_tokens(
+                hidden_states, indices, temperatures, seed
+            )
+        self._lm_head_sample_seed = seed
+        distributed_sampling.log_lm_head_sample_step(self.input_batch.req_ids)
+        return tokens
+
+    def _lm_head_sample(
+        self,
+        hidden_states: torch.Tensor,
+        temperatures: torch.Tensor,
+        seed: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._lm_head_sample_owner is None:
+            raise RuntimeError("TPU_LM_HEAD_SAMPLE path requires a head owner")
+        from vllm_torchtpu.distributed import small_all_reduce
+
+        weight = cast(torch.Tensor, self._lm_head_sample_owner.lm_head.weight)
+        tokens = small_all_reduce.lm_head_sample_tokens(
+            hidden_states, weight, temperatures, seed
+        )
+        return tokens.to(torch.int64), seed + 1
+
+    @helper_compile("compute_selected_lm_head_sample_tokens")
+    def compute_selected_lm_head_sample_tokens(
+        self,
+        hidden_states: torch.Tensor,
+        indices_do_sample: torch.Tensor,
+        temperatures: torch.Tensor,
+        seed: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        selected = torch.index_select(hidden_states, 0, indices_do_sample)
+        return self._lm_head_sample(selected, temperatures, seed)
+
+    @helper_compile("compute_lm_head_sample_tokens")
+    def compute_lm_head_sample_tokens(
+        self,
+        hidden_states: torch.Tensor,
+        temperatures: torch.Tensor,
+        seed: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._lm_head_sample(hidden_states, temperatures, seed)
 
     def _greedy_top_tokens_this_step(self) -> bool:
         # A request below min_tokens or with repetition_penalty needs the full

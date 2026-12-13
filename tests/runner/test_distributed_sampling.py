@@ -1263,3 +1263,25 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
         assert len(codes) == tp_size
         for r in range(1, tp_size):
             assert codes[r] == codes[0]
+
+
+@pytest.mark.parametrize(
+    ("temperature", "top_k", "top_p", "expected"),
+    [
+        ([1.0, 0.7], [0, 0], [1.0, 1.0], True),
+        ([1.0, 0.0], [0, 5], [1.0, 0.5], True),  # the greedy row's params are unused
+        ([1.0, 1.0], [0, 100], [1.0, 1.0], True),  # top_k >= vocab: no top-k
+        ([1.0, 1.0], [0, 5], [1.0, 1.0], False),
+        ([1.0, 1.0], [0, 0], [1.0, 0.9], False),
+    ],
+)
+def test_rows_sample_in_lm_head(temperature, top_k, top_p, expected):
+    batch = SimpleNamespace(
+        temperature_cpu=np.asarray(temperature + [0.5], np.float32),
+        top_k_cpu=np.asarray(top_k + [3], np.int32),
+        top_p_cpu=np.asarray(top_p + [0.1], np.float32),
+    )
+    assert (
+        distributed_sampling.rows_sample_in_lm_head(batch, 0, 2, vocab_size=100)
+        is expected
+    )

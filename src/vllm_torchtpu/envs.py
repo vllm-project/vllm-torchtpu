@@ -117,6 +117,7 @@ if TYPE_CHECKING:
     TPU_SMALL_ALL_REDUCE_MAX_BYTES: int = 0
     TPU_SMALL_ALL_REDUCE_NORM_LINEAR: bool = False
     TPU_SMALL_ALL_REDUCE_LM_HEAD: bool = False
+    TPU_LM_HEAD_SAMPLE: bool = False
     USE_MOE_FUSED_EP_KERNEL: bool = False
     TPU_USE_ROUTING_MOE: bool = False
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
@@ -932,6 +933,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (kernels/collectives/lm_head_all_gather.py). See
     # docs/reference/env_vars.md.
     "TPU_SMALL_ALL_REDUCE_LM_HEAD": env_bool("TPU_SMALL_ALL_REDUCE_LM_HEAD"),
+    # With TPU_SMALL_ALL_REDUCE_LM_HEAD armed, decode steps whose rows all
+    # sample from the plain temperature-scaled softmax (or greedily) draw their
+    # tokens inside the LM head call (kernels/collectives/lm_head_sample.py).
+    # See docs/reference/env_vars.md.
+    "TPU_LM_HEAD_SAMPLE": env_bool("TPU_LM_HEAD_SAMPLE"),
     # Run the whole expert-parallel MoE layer -- top-k, dispatch, both expert
     # matmuls, combine, and the cross-rank transport -- as one SPMD Pallas
     # program, instead of bracketing the per-rank compute with vLLM's

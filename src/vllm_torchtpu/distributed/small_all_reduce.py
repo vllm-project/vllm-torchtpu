@@ -41,7 +41,11 @@ or (`tail`) finish that all-reduce and run the next layer's first call itself.
 With TPU_SMALL_ALL_REDUCE_LM_HEAD, arming also builds the op
 of kernels/collectives/lm_head_all_gather (a TP-sharded bf16 LM head and the
 all-gather of its logits in one call), which `TpuLogitsProcessor` hands every
-LM head `lm_head_supported` accepts.
+LM head `lm_head_supported` accepts. TPU_LM_HEAD_SAMPLE adds the op of
+kernels/collectives/lm_head_sample (the same LM head sampling one token per
+row in the call), which the runner takes for a step whose rows all sample
+from the plain temperature-scaled softmax or greedily
+(`lm_head_sample_supported`).
 """
 
 import faulthandler
@@ -59,6 +63,7 @@ logger = init_logger(__name__)
 OP_NAME = "pallas::small_all_reduce"
 NORM_LINEAR_OP_NAME = "pallas::small_all_reduce_norm_linear"
 LM_HEAD_OP_NAME = "pallas::lm_head_all_gather"
+LM_HEAD_SAMPLE_OP_NAME = "pallas::lm_head_sample"
 # A wrong rank or mesh hangs the self-test in the barrier: dump every stack and
 # exit instead.
 SELFTEST_TIMEOUT_S = 300
@@ -78,6 +83,9 @@ class _Armed(NamedTuple):
     # int32 [1 + n]: this process's mesh index, then the TP rank (the vocab
     # block of the LM head shard) at each mesh index.
     lm_head_ranks: torch.Tensor | None = None
+    # (x [m, k], LM head shard [v, k], temperatures f32 [m, 1], seed int32 [1],
+    # lm_head_ranks) -> int32 [m, 1] token ids, for TPU_LM_HEAD_SAMPLE.
+    lm_head_sample: Any = None
 
 
 _ARMED: _Armed | None = None
@@ -371,6 +379,48 @@ def _build_lm_head_op(mesh: Any, axis_name: str) -> Any:
     return op
 
 
+def _build_lm_head_sample_op(mesh: Any, axis_name: str) -> Any:
+    import functools
+
+    import jax
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal import pallas
+
+    from vllm_torchtpu.kernels.collectives import lm_head_sample as kernel
+
+    n = int(mesh.shape[axis_name])
+    body = functools.partial(kernel.lm_head_sample, n=n)
+    spec = P(axis_name)
+    sharded = jax.shard_map(
+        body, mesh=mesh, in_specs=(spec,) * 5, out_specs=spec, check_vma=False
+    )
+
+    # torch_tpu reads the operand types from these annotations.
+    def fn(
+        x: jax.Array,
+        w: jax.Array,
+        temperatures: jax.Array,
+        seed: jax.Array,
+        ranks: jax.Array,
+    ) -> jax.Array:
+        return sharded(x, w, temperatures, seed, ranks)
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        LM_HEAD_SAMPLE_OP_NAME,
+        fn,
+        mesh=mesh,
+        input_partition_specs=(spec,) * 5,
+        output_partition_specs=spec,
+    )
+    op.register_fake(
+        lambda x, w, temperatures, seed, ranks: x.new_empty(
+            (x.shape[0], 1), dtype=torch.int32
+        )
+    )
+    return op
+
+
 @torch.compiler.assume_constant_result
 def lm_head_supported(ranks: tuple[int, ...], v: int, k: int) -> bool:
     """Whether `lm_head_logits` takes a bf16 LM head shard [v, k] over `ranks`
@@ -392,6 +442,40 @@ def _log_lm_head_dispatch(v: int, k: int) -> None:
     """Trace-time log; takes no symbolic values."""
     logger.info_once(
         "LM head shard [%d, %d] dispatched to the LM head all-gather op.", v, k
+    )
+
+
+@torch.compiler.assume_constant_result
+def lm_head_sample_supported(ranks: tuple[int, ...], v: int, k: int) -> bool:
+    """Whether `lm_head_sample_tokens` takes a bf16 LM head shard [v, k] over
+    `ranks`, for every row count up to the kernel's MAX_ROWS."""
+    from vllm_torchtpu.kernels.collectives import lm_head_sample as kernel
+
+    armed = _ARMED
+    return (
+        armed is not None
+        and armed.lm_head_sample is not None
+        and ranks == armed.ranks
+        and kernel.supported(armed.n, kernel.MAX_ROWS, v, k)
+    )
+
+
+def lm_head_sample_tokens(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    temperatures: torch.Tensor,
+    seed: torch.Tensor,
+) -> torch.Tensor:
+    """One token id per row of x [m, k], int32 [m, 1], drawn from the softmax
+    of its logits over the whole vocabulary (this rank's shard `weight`
+    [v, k] and the other ranks') at `temperatures` f32 [m, 1], or their first
+    argmax for a row at temperature <= SAMPLING_EPS; `seed` int32 [1] picks
+    the draw. For an LM head `lm_head_sample_supported` accepted; every rank
+    makes the same call."""
+    armed = _ARMED
+    assert armed is not None and armed.lm_head_sample is not None
+    return armed.lm_head_sample(
+        x.contiguous(), weight, temperatures, seed, armed.lm_head_ranks
     )
 
 
@@ -592,6 +676,65 @@ def _lm_head_selftest(
     return failures
 
 
+def _lm_head_sample_selftest(
+    armed: _Armed, tp_rank: int, device: torch.device, hidden_sizes: tuple[int, ...]
+) -> list:
+    """Run the LM head sampling op on _lm_head_selftest's one-hot rows, whose
+    logits are small integers with many ties at each row's maximum: a greedy
+    row must take the first maximum over the whole vocabulary (laid out in
+    TP-rank order), a row at temperature 1e-3 one of the maxima (its noise
+    cannot bridge a logit step of 1 / 1e-3). Returns this rank's failing
+    (rows, v, hidden). Collective: every rank makes the same calls."""
+    import numpy as np
+
+    from vllm_torchtpu.kernels.collectives import lm_head_sample as kernel
+
+    def values(d, v, m):
+        c = np.arange(v)[:, None]
+        r = np.arange(m)[None, :]
+        return ((d * 3 + c * 5 + r * 7) % 17 - 8).astype(np.float32)
+
+    failures = []
+    faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
+    try:
+        for k in hidden_sizes:
+            for v in _lm_head_selftest_geometry(armed.n, k) or ():
+                for m in (8, kernel.MAX_ROWS):
+                    cols = torch.arange(m) * 3
+                    x = torch.zeros(m, k, dtype=torch.bfloat16)
+                    x[torch.arange(m), cols] = 1
+                    w = torch.zeros(v, k, dtype=torch.bfloat16)
+                    w[:, cols] = torch.from_numpy(values(tp_rank, v, m)).to(w.dtype)
+                    greedy = torch.arange(m) % 2 == 0
+                    temps = torch.where(greedy, 0.0, 1e-3).to(torch.float32)
+                    seed = torch.tensor([m], dtype=torch.int32)
+                    out = armed.lm_head_sample(
+                        x.to(device),
+                        w.to(device),
+                        temps.view(m, 1).to(device),
+                        seed.to(device),
+                        armed.lm_head_ranks,
+                    )
+                    tokens = out.view(-1).cpu().numpy()
+                    logits = np.concatenate(
+                        [values(d, v, m).T for d in range(armed.n)], axis=1
+                    )
+                    rows = np.arange(m)
+                    first_max = np.argmax(logits, axis=1)
+                    picked = logits[rows, np.clip(tokens, 0, logits.shape[1] - 1)]
+                    ok = (
+                        (tokens >= 0).all()
+                        and (tokens < logits.shape[1]).all()
+                        and (picked == logits.max(axis=1)).all()
+                        and (tokens[greedy.numpy()] == first_max[greedy.numpy()]).all()
+                    )
+                    if not ok:
+                        failures.append((m, v, k))
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    return failures
+
+
 def _arm_lm_head(
     armed: _Armed, mesh_index: int, device: torch.device, hidden_sizes: tuple[int, ...]
 ) -> _Armed:
@@ -623,7 +766,26 @@ def _arm_lm_head(
             "vLLM's matmul and all-gather.",
             bad,
         )
-        return armed._replace(lm_head=None, lm_head_ranks=None)
+        return armed._replace(lm_head=None, lm_head_ranks=None, lm_head_sample=None)
+    if armed.lm_head_sample is not None:
+        try:
+            mine = _lm_head_sample_selftest(armed, tp_rank, device, hidden_sizes)
+        except Exception as exc:  # noqa: BLE001 - refuse rather than crash the load
+            mine = f"{type(exc).__name__}: {str(exc)[:300]}"
+        bad = {r: f for r, f in enumerate(_gather(mine)) if f}
+        if bad:
+            logger.error(
+                "TPU_LM_HEAD_SAMPLE: the LM head sampling kernel's self-test "
+                "failed on (rank: [(rows, vocab shard, hidden)]) %s; sampling "
+                "keeps the all-gathered logits.",
+                bad,
+            )
+            armed = armed._replace(lm_head_sample=None)
+        else:
+            logger.info(
+                "TPU_LM_HEAD_SAMPLE: plain temperature and greedy decode rows "
+                "sample their token in the LM head call (self-test passed)."
+            )
     logger.info(
         "TPU_SMALL_ALL_REDUCE_LM_HEAD: a TP-sharded bf16 LM head runs with the "
         "all-gather of its logits in one call (self-test passed for hidden "
@@ -691,6 +853,11 @@ def prebuild_small_all_reduce(
         lm_head=(
             _build_lm_head_op(mesh, EP_AXIS_NAME)
             if envs.TPU_SMALL_ALL_REDUCE_LM_HEAD
+            else None
+        ),
+        lm_head_sample=(
+            _build_lm_head_sample_op(mesh, EP_AXIS_NAME)
+            if envs.TPU_SMALL_ALL_REDUCE_LM_HEAD and envs.TPU_LM_HEAD_SAMPLE
             else None
         ),
     )
