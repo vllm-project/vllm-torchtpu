@@ -90,6 +90,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
 from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
     SequenceLayoutKind,
+    SequenceLayoutPlan,
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
@@ -214,6 +215,30 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+
+def _steady_arange_i32(runner: Any, n: int) -> np.ndarray:
+    """Return a cached read-only ``np.arange(n, dtype=np.int32)`` slice."""
+    slices = runner.__dict__.get("_arange_i32_slices")
+    if slices is not None:
+        cached = slices.get(n)
+        if cached is not None:
+            return cached
+    buf = runner.__dict__.get("_arange_i32_buf")
+    if buf is None or len(buf) < n:
+        cap = max(n, int(getattr(runner, "max_num_tokens", n) or n))
+        buf = np.arange(cap, dtype=np.int32)
+        buf.setflags(write=False)
+        runner._arange_i32_buf = buf
+        slices = {}
+        runner._arange_i32_slices = slices
+    elif slices is None:
+        slices = {}
+        runner._arange_i32_slices = slices
+    view = buf[:n]
+    view.setflags(write=False)
+    slices[n] = view
+    return view
 
 
 def _update_read_offsets_impl(
@@ -1606,13 +1631,26 @@ class Qwen38Runner(TPUModelRunner):
                 if self.kv_cache_config is not None
                 else 0,
             )
-            limit = self._bucket_len(num_groups * self.max_num_reqs)
+            base_limit = self._bucket_len(num_groups * self.max_num_reqs)
+            steady = bool(envs.VLLM_TPU_C128_STEADY_STEP)
+            limit = max(128, base_limit) if steady else base_limit
+            raw_sets: list[list[torch.Tensor]] = []
+            if steady:
+                raw_sets = [
+                    list(raws)
+                    for _, raws in getattr(self, "_mamba_copy_plan", ())
+                    if raws
+                ]
+                if not raw_sets and getattr(self, "kv_cache_raw_tensors", None):
+                    raw_sets = [list(self.kv_cache_raw_tensors)]
             n = 8
             while n <= limit:
                 src = torch.zeros(n, dtype=torch.long).to(offsets.device)
                 dst = torch.zeros(n, dtype=torch.long).to(offsets.device)
                 _rollback_offsets_seed_compiled(offsets, dst)
                 _rollback_offsets_migrate_compiled(offsets, src, dst)
+                if steady:
+                    synchronize_tensors(offsets)
                 n *= 4
             window = getattr(self, "_mamba_ckpt_window", 1)
             if window > 1:
@@ -1624,7 +1662,23 @@ class Qwen38Runner(TPUModelRunner):
                     packed = torch.zeros((in_len, 4 + window), dtype=torch.long).to(
                         offsets.device
                     )
-                    _spec_seed_rows_compiled(offsets, packed, split, out_len)
+                    res = _spec_seed_rows_compiled(offsets, packed, split, out_len)
+                    if steady:
+                        synchronize_tensors(list(res))
+                        if raw_sets:
+                            dst0 = torch.zeros(out_len, dtype=torch.long).to(
+                                offsets.device
+                            )
+                            _rollback_offsets_seed_compiled(offsets, dst0)
+                            seed_src, seed_dst = _spec_seed_rows_compiled(
+                                offsets, packed, split, out_len
+                            )
+                            for raws in raw_sets:
+                                self._copy_mamba_state_blocks(
+                                    raws, seed_src, seed_dst
+                                )
+                                synchronize_tensors(raws)
+                            synchronize_tensors(offsets)
                     out_len *= 4
 
     def _assemble_async_spec_substitution(self, drafts, next_tokens_per_chunk, state):
@@ -4316,6 +4370,55 @@ class Qwen38Runner(TPUModelRunner):
             return self.sample_tokens(None)
         return None
 
+    def _prepare_async_token_substitution_indices(
+        self,
+        start_index: int,
+        num_reqs: int,
+        num_scheduled_tokens_per_req: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Zero-alloc steady-decode fast path under VLLM_TPU_C128_STEADY_STEP."""
+        pre = self._pre_async_results
+        if (
+            envs.VLLM_TPU_C128_STEADY_STEP
+            and envs.VLLM_TPU_SUBST_FRESH_IDS
+            and getattr(self, "_fast_token_substitution", False)
+            and start_index == 0
+            and num_reqs > 0
+            and pre is not None
+        ):
+            pcp_mgr = getattr(self, "pcp_manager", None)
+            if pcp_mgr is None or pcp_mgr.sharding_plan is None:
+                stride = 1
+                if (
+                    self.speculative_config is not None
+                    and pre.spec_decode_num_rejected_tokens is not None
+                ):
+                    stride = 1 + int(self.speculative_config.num_speculative_tokens)
+                total = num_reqs * stride
+                layout_plan = self._last_sequence_layout_plan
+                layout_identity = layout_plan is None or (
+                    type(layout_plan) is SequenceLayoutPlan
+                    and layout_plan._request_major_to_packed_token_indices is None
+                    and layout_plan.token_slice.step in (None, 1)
+                    and int(layout_plan.token_slice.start or 0) == 0
+                    and layout_plan.token_slice.stop is not None
+                    and int(layout_plan.token_slice.stop) >= total
+                )
+                if layout_identity:
+                    sched = np.asarray(num_scheduled_tokens_per_req[:num_reqs])
+                    if sched.shape == (num_reqs,) and bool((sched == stride).all()):
+                        req_ids = self.input_batch.req_ids
+                        copy_map = pre.req_id_to_index_copy
+                        if len(req_ids) >= num_reqs and all(
+                            id_ is not None and copy_map.get(id_) == idx
+                            for idx, id_ in enumerate(req_ids[:num_reqs])
+                        ):
+                            idx_view = _steady_arange_i32(self, total)
+                            return idx_view, idx_view
+        return super()._prepare_async_token_substitution_indices(
+            start_index, num_reqs, num_scheduled_tokens_per_req
+        )
+
     def _apply_async_token_substitution(
         self,
         input_ids: torch.Tensor,
@@ -4331,6 +4434,9 @@ class Qwen38Runner(TPUModelRunner):
         the shared substitution."""
         n = len(input_ids)
         pre = self._pre_async_results
+        ref_idx = (
+            _steady_arange_i32(self, n) if envs.VLLM_TPU_C128_STEADY_STEP else None
+        )
         if (
             envs.VLLM_TPU_SUBST_FRESH_IDS
             and getattr(self, "_fast_token_substitution", False)
@@ -4339,11 +4445,19 @@ class Qwen38Runner(TPUModelRunner):
             and pre.next_tokens_tpu.device.type == "tpu"
             and pre.next_tokens_tpu.numel() >= n
             and len(token_in_tpu_cur_input_indices) == n
-            and np.array_equal(
-                token_in_tpu_cur_input_indices, np.arange(n, dtype=np.int32)
+            and (
+                token_in_tpu_cur_input_indices is ref_idx
+                or np.array_equal(
+                    token_in_tpu_cur_input_indices,
+                    ref_idx if ref_idx is not None else np.arange(n, dtype=np.int32),
+                )
             )
-            and np.array_equal(
-                token_in_tpu_pre_next_tokens_indices, np.arange(n, dtype=np.int32)
+            and (
+                token_in_tpu_pre_next_tokens_indices is ref_idx
+                or np.array_equal(
+                    token_in_tpu_pre_next_tokens_indices,
+                    ref_idx if ref_idx is not None else np.arange(n, dtype=np.int32),
+                )
             )
         ):
             next_src = pre.next_tokens_tpu

@@ -70,6 +70,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from .. import envs
 from .batched_rpa import configs, flash_attention, utils
 from .batched_rpa import kernel as rpa
 
@@ -87,6 +88,8 @@ Q_RING = 12  # >= LOOKAHEAD + lanes (prologue) and >= 2 * lanes (two steps' requ
 PT_RING = 12
 OUT_RING = 8
 PT_ALIGN = 128  # HBM -> SMEM copy offsets and sizes rounded out to this many words
+Z_BLOCK = 16  # burst DMA height for trailing/idle zero_rows
+FAST_GROUP_CHUNK = 16  # 4-token groups (64 tokens) per unrolled DMA burst
 # union_sc_metadata(write="tile") defines slots up to the end of the 160-slot chunk
 # holding U: a tile's slots must lie in one chunk (tile 640 or 128).
 WRITE_CHUNK = 160
@@ -111,6 +114,7 @@ I_VALID, I_J, I_K, I_LAST, I_TOK, I_FIRST, I_PTB, I_SEL = range(8)
 I_FIELDS = 8
 # Scalar state (SMEM).
 S_CJ, S_CK, S_ISS, S_J, S_NZ, S_STEPS = range(6)
+S_NZ_BLK = 6
 S_FIELDS = 8
 
 
@@ -184,10 +188,26 @@ def union_rpa_configs(
     )
 
 
-def kernel_name(max_query_len, tile, lanes, issue, mode, threads=1):
+def fast_issue_enabled() -> bool:
+    return bool(envs.VLLM_TPU_QSA_UNION_FAST_ISSUE)
+
+
+def kernel_name(
+    max_query_len,
+    tile,
+    lanes,
+    issue,
+    mode,
+    threads=1,
+    *,
+    burst_zero=False,
+    fast_issue=False,
+):
     suffix = {"full": "", "issue_only": "-xi", "compute_only": "-xc"}[mode]
     suffix += "-th2" if threads == 2 else ""
-    return f"QSAF-p{RATIO}-q{max_query_len}-t{tile}-l{lanes}-{issue}{suffix}"
+    zb = "_zb16" if burst_zero else ""
+    fi = "_fi" if fast_issue else ""
+    return f"QSAF-p{RATIO}-q{max_query_len}-t{tile}-l{lanes}-{issue}{suffix}{zb}{fi}"
 
 
 # Ref views. These three are the only places the kernel bitcasts or reshapes a
@@ -300,9 +320,14 @@ def _kernel(
     reqs,
     pages_per_seq,
     tiles_per_seq,
+    q_ring,
+    pt_ring,
+    out_ring,
+    z_block=0,
     issue,
     mode,
-    threads,
+    threads=1,
+    fast_issue=False,
 ):
     lanes = cfgs.batch_size
     tile = cfgs.bkv_sz
@@ -310,8 +335,9 @@ def _kernel(
     mql = cfgs.bq_sz
     heads = cfgs.aligned_num_q_heads_per_kv_head
     rows = out_hbm.shape[0]
-    pt_words = pt_smem.shape[0] // PT_RING
+    pt_words = pt_smem.shape[0] // pt_ring
     cache_rows = cache_hbm.shape[0]
+    pages_total = pages_hbm.shape[0]
 
     def lst(field, j):
         return lists[field * reqs + j]
@@ -335,11 +361,11 @@ def _kernel(
         return _Copy(sel_hbm, row, sel_win.at[slot], b, count, sel_sem.at[slot])
 
     def q_copy(j, row0, n):
-        ring = lax.rem(j, Q_RING)
+        ring = lax.rem(j, q_ring)
         return _Copy(q_hbm, row0, q_stage.at[ring], 0, n, q_sem.at[ring])
 
     def pt_copy(j, lo, size):
-        ring = lax.rem(j, PT_RING)
+        ring = lax.rem(j, pt_ring)
         return _Copy(
             pages_hbm,
             lo,
@@ -355,11 +381,45 @@ def _kernel(
     def zero_copy(t):
         return pltpu.make_async_copy(zrow, out_hbm.at[pl.ds(t, 1)], z_sem.at[0])
 
+    def zero_block_copy(t):
+        return pltpu.make_async_copy(zrow, out_hbm.at[pl.ds(t, z_block)], z_sem.at[0])
+
+    def zero_rem_copy(t):
+        return pltpu.make_async_copy(
+            zrow.at[pl.ds(0, 1)], out_hbm.at[pl.ds(t, 1)], z_sem.at[1]
+        )
+
     def zero_rows(lo, hi):
         # Rows [lo, hi) of out get 0 (their LSE stays -inf): rows of no attended
         # request.
         lo = jnp.clip(lo, 0, rows)
         hi = jnp.clip(hi, lo, rows)
+        if z_block >= 1:
+            count = hi - lo
+            if z_block > 1:
+                nblk = lax.div(count, z_block)
+                nrem = count - nblk * z_block
+
+                @pl.loop(0, nblk)
+                def _(b):
+                    zero_block_copy(lo + b * z_block).start()
+
+                rem_base = lo + nblk * z_block
+
+                @pl.loop(0, nrem)
+                def _(r):
+                    zero_rem_copy(rem_base + r).start()
+
+                state[S_NZ_BLK] = state[S_NZ_BLK] + nblk
+                state[S_NZ] = state[S_NZ] + nrem
+            else:
+
+                @pl.loop(lo, hi)
+                def _(t):
+                    zero_rem_copy(t).start()
+
+                state[S_NZ] = state[S_NZ] + count
+            return
 
         @pl.loop(lo, hi)
         def _(t):
@@ -383,8 +443,9 @@ def _kernel(
 
         def scan_request(r, carry):
             j, items = carry
-            s0 = starts_ref[r]
-            nrows = jnp.maximum(starts_ref[r + 1] - s0, 0)
+            s0 = jnp.clip(starts_ref[r], 0, rows)
+            s1 = jnp.clip(starts_ref[r + 1], s0, rows)
+            nrows = s1 - s0
             n = jnp.minimum(nrows, mql)
             kv = jnp.maximum(meta_ref[META * r + 1], 0)
             nt = jnp.where(nrows > 0, lax.div(kv + tile - 1, tile), 0)
@@ -396,9 +457,9 @@ def _kernel(
                 lst_set(L_KV, j, kv)
                 lst_set(L_START, j, s0)
                 lst_set(L_N, j, n)
-                zero_rows(s0 + mql, s0 + nrows)  # rows past the first max_query_len
+                zero_rows(s0 + mql, s1)  # rows past the first max_query_len
 
-            pl.when(nt == 0)(lambda: zero_rows(s0, s0 + nrows))
+            pl.when(nt == 0)(lambda: zero_rows(s0, s1))
             return j + (nt > 0).astype(jnp.int32), items + nt
 
         num_j, items = lax.fori_loop(
@@ -414,15 +475,15 @@ def _kernel(
         r = lst(L_REQ, j)
         flat0 = r * pages_per_seq
         lo = lax.div(flat0, PT_ALIGN) * PT_ALIGN
-        u = meta_ref[META * r]
+        u = jnp.clip(meta_ref[META * r], 1, pages_per_seq)
         hi = jnp.minimum(
-            lax.div(flat0 + u + PT_ALIGN - 1, PT_ALIGN) * PT_ALIGN, reqs * pages_per_seq
+            lax.div(flat0 + u + PT_ALIGN - 1, PT_ALIGN) * PT_ALIGN, pages_total
         )
         # Offsets and sizes are whole PT_ALIGN-word (512-byte) units, as the DMA
         # needs; the hints let Mosaic see it through the traced arithmetic.
         lo = pl.multiple_of(lo, PT_ALIGN)
         size = pl.multiple_of(hi - lo, PT_ALIGN)
-        lst_set(L_PTB, j, lax.rem(j, PT_RING) * pt_words + (flat0 - lo))
+        lst_set(L_PTB, j, lax.rem(j, pt_ring) * pt_words + (flat0 - lo))
         lst_set(L_PTN, j, size)
         pt_copy(j, lo, size).start()
         q_copy(j, lst(L_START, j), lst(L_N, j)).start()
@@ -470,14 +531,23 @@ def _kernel(
             @pl.when(inf(slot, b, I_FIRST) == 1)
             def _(b=b):
                 j = inf(slot, b, I_J)
-                ring = lax.rem(j, Q_RING)
+                ring = lax.rem(j, q_ring)
                 n = lst(L_N, j)
                 pt_copy(j, 0, pl.multiple_of(lst(L_PTN, j), PT_ALIGN)).wait()
                 q_copy(j, 0, n).wait()
-                for i in range(mql):
-                    q48[ring, pl.ds(heads * i, heads), :] = q_stage[ring, i].astype(
-                        jnp.float32
+                if fast_issue:
+                    q48[ring] = jnp.concatenate(
+                        [
+                            q_stage[ring, i].astype(jnp.float32)
+                            for i in range(mql)
+                        ],
+                        axis=0,
                     )
+                else:
+                    for i in range(mql):
+                        q48[ring, pl.ds(heads * i, heads), :] = q_stage[
+                            ring, i
+                        ].astype(jnp.float32)
 
             inf_set(
                 slot,
@@ -574,6 +644,67 @@ def _kernel(
                 sel_copy(slot, b, inf(slot, b, I_SEL)).start()
                 issue_full_static(slot, b)
 
+    def issue_lane_fast(slot, b):
+        # Chunked 16-group (64-token) static-size DMA bursts + power-of-2 tail
+        # + bounded final partial group (< RATIO tokens): handles both full and
+        # partial tiles without 1-by-1 scalar loops or 160-way code bloat.
+        ptb = inf(slot, b, I_PTB)
+        tokens = inf(slot, b, I_TOK)
+        full_g = lax.div(tokens, RATIO)
+        rem_tok = tokens - RATIO * full_g
+        n_chunks = lax.div(full_g, FAST_GROUP_CHUNK)
+        tail_g0 = n_chunks * FAST_GROUP_CHUNK
+        rem_g = full_g - tail_g0
+
+        @pl.loop(0, n_chunks)
+        def _(c):
+            g0 = c * FAST_GROUP_CHUNK
+            for u in range(FAST_GROUP_CHUNK):
+                gi = g0 + u
+                kv_copy(
+                    slot, b, pt_smem[ptb + gi] * RATIO, RATIO * gi, RATIO
+                ).start()
+
+        @pl.when(rem_g > 0)
+        def _():
+            for bit_len in (8, 4, 2, 1):
+                prefix_mask = (FAST_GROUP_CHUNK - 1) ^ ((bit_len << 1) - 1)
+
+                @pl.when((rem_g & bit_len) != 0)
+                def _(bit_len=bit_len, prefix_mask=prefix_mask):
+                    g0 = tail_g0 + (rem_g & prefix_mask)
+                    for u in range(bit_len):
+                        gi = g0 + u
+                        kv_copy(
+                            slot,
+                            b,
+                            pt_smem[ptb + gi] * RATIO,
+                            RATIO * gi,
+                            RATIO,
+                        ).start()
+
+        @pl.when(rem_tok > 0)
+        def _():
+            kv_copy(
+                slot,
+                b,
+                pt_smem[ptb + full_g] * RATIO,
+                RATIO * full_g,
+                rem_tok,
+            ).start()
+
+    def issue_fast(slot):
+        with _kscope("qsa_attn.issue"):
+            for b in range(lanes):
+
+                @pl.when(inf(slot, b, I_VALID) == 1)
+                def _(b=b):
+                    sel_copy(slot, b, inf(slot, b, I_SEL)).start()
+                    if mode == "compute_only":
+                        issue_contiguous(slot, b)
+                    else:
+                        issue_lane_fast(slot, b)
+
     def wait_step(slot):
         count = 0
         for b in range(lanes):
@@ -594,33 +725,58 @@ def _kernel(
         r = lst(L_REQ, j)
         s0 = lst(L_START, j)
         n = lst(L_N, j)
-        oslot = lax.rem(j, OUT_RING)
+        oslot = lax.rem(j, out_ring)
 
-        @pl.when(j >= OUT_RING)
+        @pl.when(j >= out_ring)
         def _():
-            out_copy(oslot, 0, lst(L_N, j - OUT_RING)).wait()
+            out_copy(oslot, 0, lst(L_N, j - out_ring)).wait()
 
         with _kscope("qsa_attn.out"):
             batch_l = utils.broadcast_minor(l_val, acc.shape)
             result = lax.div(acc, batch_l).astype(cfgs.serve.dtype_out)
-            rows_scr[...] = result[0]
             live = [meta_ref[META * r + 2 + i] > 0 for i in range(mql)]
-            for i in range(mql):
-                o_stage[oslot, i] = jnp.where(
-                    live[i], rows_scr[pl.ds(heads * i, heads), :], 0.0
-                )
+            if fast_issue:
+                res0 = result[0]
+                for i in range(mql):
+                    o_stage[oslot, i] = jnp.where(
+                        live[i], res0[heads * i : heads * (i + 1), :], 0.0
+                    )
+            else:
+                rows_scr[...] = result[0]
+                for i in range(mql):
+                    o_stage[oslot, i] = jnp.where(
+                        live[i], rows_scr[pl.ds(heads * i, heads), :], 0.0
+                    )
             out_copy(oslot, s0, n).start()
 
             lse_val = m_val + jnp.log(jnp.maximum(l_val, 1e-9))
             lse_val = lse_val.astype(cfgs.serve.dtype_out)[0]  # [mql * heads, 128]
             num_lanes = lse_val.shape[-1]
-            qrow = lax.broadcasted_iota(jnp.int32, lse_val.shape, 0)
-            lane = lax.broadcasted_iota(jnp.int32, lse_val.shape, 1)
             ys = []
-            for i in range(mql):
-                pick = (qrow - heads * i == lane) & (lane < heads)
-                y = jnp.max(jnp.where(pick, lse_val, -jnp.inf), axis=0, keepdims=True)
-                ys.append(jnp.where(live[i], y, -jnp.inf))
+            if fast_issue:
+                lse_h = mql * heads
+                for i in range(mql):
+                    base_r = (heads * i // 8) * 8
+                    end_r = min(lse_h, ((heads * (i + 1) + 7) // 8) * 8)
+                    win = lse_val[base_r:end_r, :]
+                    qrow = lax.broadcasted_iota(jnp.int32, win.shape, 0) + base_r
+                    lane = lax.broadcasted_iota(jnp.int32, win.shape, 1)
+                    pick = (qrow - heads * i == lane) & (lane < heads)
+                    y = jnp.max(
+                        jnp.where(pick, win, -jnp.inf), axis=0, keepdims=True
+                    )
+                    ys.append(jnp.where(live[i], y, -jnp.inf))
+            else:
+                qrow = lax.broadcasted_iota(jnp.int32, lse_val.shape, 0)
+                lane = lax.broadcasted_iota(jnp.int32, lse_val.shape, 1)
+                for i in range(mql):
+                    pick = (qrow - heads * i == lane) & (lane < heads)
+                    y = jnp.max(
+                        jnp.where(pick, lse_val, -jnp.inf),
+                        axis=0,
+                        keepdims=True,
+                    )
+                    ys.append(jnp.where(live[i], y, -jnp.inf))
 
             def put(block):
                 base = pl.multiple_of(block * 8, 8)
@@ -641,7 +797,7 @@ def _kernel(
             sel_vref = _annotate(sel_win.at[slot])
             # Queries [lanes, 1, mql * heads, D] f32, RPAd's q block layout.
             q = jnp.stack(
-                [q48[lax.rem(inf(slot, b, I_J), Q_RING)] for b in range(lanes)], axis=0
+                [q48[lax.rem(inf(slot, b, I_J), q_ring)] for b in range(lanes)], axis=0
             )
             q = q.reshape(
                 lanes, cfgs.model.num_kv_heads, mql * heads, cfgs.aligned_q_head_dim
@@ -738,7 +894,10 @@ def _kernel(
             fill_info(0)
             issue_requests(state[S_CJ] + LOOKAHEAD)
             prepare_step(0)
-        issue_serial(0)
+        if fast_issue:
+            issue_fast(0)
+        else:
+            issue_serial(0)
 
         @pl.loop(0, steps)
         def _(s):
@@ -753,7 +912,10 @@ def _kernel(
                     fill_info(nxt)
                     prepare_step(nxt)
 
-            if issue == "overlap" and mode != "compute_only":
+            if fast_issue:
+                pl.when(has_next)(lambda: issue_fast(nxt))
+                run_compute(slot)
+            elif issue == "overlap" and mode != "compute_only":
                 every = has_next
                 for b in range(lanes):
                     every = (
@@ -785,13 +947,25 @@ def _kernel(
     num_j = state[S_J]
     if mode != "issue_only":
 
-        @pl.loop(jnp.maximum(num_j - OUT_RING, 0), num_j)
+        @pl.loop(jnp.maximum(num_j - out_ring, 0), num_j)
         def _(j):
-            out_copy(lax.rem(j, OUT_RING), 0, lst(L_N, j)).wait()
+            out_copy(lax.rem(j, out_ring), 0, lst(L_N, j)).wait()
 
-    @pl.loop(0, state[S_NZ])
-    def _(t):
-        zero_copy(0).wait()
+    if z_block >= 1:
+        if z_block > 1:
+
+            @pl.loop(0, state[S_NZ_BLK])
+            def _(b):
+                zero_block_copy(0).wait()
+
+        @pl.loop(0, state[S_NZ])
+        def _(t):
+            zero_rem_copy(0).wait()
+    else:
+
+        @pl.loop(0, state[S_NZ])
+        def _(t):
+            zero_copy(0).wait()
 
     with _kscope("qsa_attn.out"):
         # [rows rounded to 8, 128] f32, head h in lane h: a 512-byte inner slice for
@@ -813,6 +987,8 @@ def fused_union_attention(
     mode="full",
     tile=640,
     lanes=4,
+    burst_zero: bool | None = None,
+    fast_issue: bool | None = None,
     interpret=False,
     threads=1,
 ):
@@ -873,44 +1049,72 @@ def fused_union_attention(
             f"fused_union_attention: cache rows {cache.shape} are not "
             "one packed sublane"
         )
+    if lanes < 1:
+        raise ValueError(f"fused_union_attention: lanes={lanes} must be >= 1")
+    q_ring = max(Q_RING, LOOKAHEAD + lanes, 2 * lanes)
+    pt_ring = max(PT_RING, LOOKAHEAD + lanes, 2 * lanes)
+    out_ring = max(OUT_RING, 2 * lanes)
     tiles_per_seq = RATIO * pages_per_seq // tile
     num_lanes = pltpu.get_tpu_info().num_lanes
     pt_words = (
         -(-(pages_per_seq + 2 * PT_ALIGN) // PT_ALIGN) * PT_ALIGN
     )  # whole 512-byte units
     lse_rows = -(-rows // 8) * 8
+    pages_flat = pages.astype(jnp.int32).reshape(-1)
+    pages_pad = (-pages_flat.shape[0]) % PT_ALIGN
+    if pages_pad:
+        pages_flat = jnp.pad(pages_flat, (0, pages_pad))
+    use_burst_zero = (
+        bool(envs.VLLM_TPU_QSA_UNION_BURST_ZERO)
+        if burst_zero is None
+        else bool(burst_zero)
+    )
+    use_fast_issue = (
+        fast_issue_enabled() if fast_issue is None else bool(fast_issue)
+    )
+    z_block = (min(Z_BLOCK, rows) if rows >= Z_BLOCK else 1) if use_burst_zero else 0
     body = functools.partial(
         _kernel,
         cfgs=cfgs,
         reqs=reqs,
         pages_per_seq=pages_per_seq,
         tiles_per_seq=tiles_per_seq,
+        q_ring=q_ring,
+        pt_ring=pt_ring,
+        out_ring=out_ring,
+        z_block=z_block,
         issue=issue,
         mode=mode,
         threads=threads,
+        fast_issue=use_fast_issue,
     )
     scratch = [
         pltpu.VMEM((2, *cfgs.kv_vmem_shape), cache.dtype),  # kv_win
         pltpu.VMEM((2, *cfgs.selection_vmem_shape), jnp.int32),  # sel_win
-        pltpu.VMEM((Q_RING, max_query_len, heads, head_dim), q.dtype),  # q_stage
-        pltpu.VMEM((Q_RING, max_query_len * heads, head_dim), jnp.float32),  # q48
+        pltpu.VMEM((q_ring, max_query_len, heads, head_dim), q.dtype),  # q_stage
+        pltpu.VMEM((q_ring, max_query_len * heads, head_dim), jnp.float32),  # q48
         pltpu.VMEM(cfgs.lm_scratch_shape, jnp.float32),  # m
         pltpu.VMEM(cfgs.lm_scratch_shape, jnp.float32),  # l
         pltpu.VMEM(cfgs.acc_scratch_shape, jnp.float32),  # acc
-        pltpu.VMEM((max_query_len * heads, head_dim), jnp.float32),  # rows_scr
-        pltpu.VMEM((OUT_RING, max_query_len, heads, head_dim), jnp.float32),  # o_stage
-        pltpu.VMEM((1, heads, head_dim), jnp.float32),  # zrow
+        pltpu.VMEM(
+            ((1 if use_fast_issue else max_query_len * heads), head_dim),
+            jnp.float32,
+        ),  # rows_scr
+        pltpu.VMEM((out_ring, max_query_len, heads, head_dim), jnp.float32),  # o_stage
+        pltpu.VMEM(
+            ((z_block if use_burst_zero else 1), heads, head_dim), jnp.float32
+        ),  # zrow
         pltpu.VMEM((lse_rows, num_lanes), jnp.float32),  # lse_fin
-        pltpu.SMEM((PT_RING * pt_words,), jnp.int32),  # pt_smem
+        pltpu.SMEM((pt_ring * pt_words,), jnp.int32),  # pt_smem
         pltpu.SMEM((L_FIELDS * max(reqs, 1),), jnp.int32),  # lists
         pltpu.SMEM((2 * lanes * I_FIELDS,), jnp.int32),  # info
         pltpu.SMEM((S_FIELDS,), jnp.int32),  # state
         pltpu.SemaphoreType.DMA((2,)),  # kv
         pltpu.SemaphoreType.DMA((2,)),  # sel
-        pltpu.SemaphoreType.DMA((Q_RING,)),  # q
-        pltpu.SemaphoreType.DMA((PT_RING,)),  # page ids
-        pltpu.SemaphoreType.DMA((OUT_RING,)),  # out rows
-        pltpu.SemaphoreType.DMA((1,)),  # zero rows
+        pltpu.SemaphoreType.DMA((q_ring,)),  # q
+        pltpu.SemaphoreType.DMA((pt_ring,)),  # page ids
+        pltpu.SemaphoreType.DMA((out_ring,)),  # out rows
+        pltpu.SemaphoreType.DMA((2,) if use_burst_zero else (1,)),  # zero rows
     ]
     out, lse = pl.pallas_call(
         body,
@@ -933,13 +1137,22 @@ def fused_union_attention(
             disable_bounds_checks=not BOUNDS_CHECKS,
             flags={"XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True},
         ),
-        name=kernel_name(max_query_len, tile, lanes, issue, mode, threads),
+        name=kernel_name(
+            max_query_len,
+            tile,
+            lanes,
+            issue,
+            mode,
+            threads,
+            burst_zero=use_burst_zero,
+            fast_issue=use_fast_issue,
+        ),
         interpret=interpret,
     )(
         starts.astype(jnp.int32),
         meta.astype(jnp.int32).reshape(-1),
         q,
-        pages.astype(jnp.int32).reshape(-1),
+        pages_flat,
         sel.astype(jnp.int32).reshape(
             reqs * tiles_per_seq, tile // num_lanes, 1, num_lanes
         ),

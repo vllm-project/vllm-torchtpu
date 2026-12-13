@@ -21,6 +21,7 @@ from collections.abc import Callable
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from vllm.distributed import GroupCoordinator
 from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbeddingMethod
 from vllm.models.qwen4_exp.common.ple import PLEShardOverlap
@@ -105,6 +106,14 @@ class ResidentPLETable(Qwen4ExpPLETable):
                 "Compact PLE storage requires BF16 or FP8 checkpoint weights"
             )
         self.storage_dtype = dtype
+        if envs.VLLM_TPU_PLE_FAST_DMA_PREFETCH:
+            n_elems = num_embeddings * embedding_dim
+            tile_elems = (16 if dtype == torch.bfloat16 else 32) * 128
+            pad_elems = (-n_elems) % tile_elems
+            if pad_elems:
+                buf = torch.empty(n_elems + pad_elems, dtype=dtype, device="cpu")
+                buf[n_elems:].zero_()
+                return buf[:n_elems].view(num_embeddings, embedding_dim)
         return torch.empty(num_embeddings, embedding_dim, dtype=dtype, device="cpu")
 
     def _apply(self, fn, recurse=True):
@@ -171,9 +180,29 @@ class ResidentPLETable(Qwen4ExpPLETable):
         if self.weight.numel() % 128:
             raise ValueError("Compact PLE table must fill 128-element storage segments")
         carrier = torch.int16 if self.storage_dtype == torch.bfloat16 else torch.uint8
-        self.table = (
-            self.weight.detach().view(carrier).reshape(-1, 128).to(self.table.device)
-        )
+        reshaped = self.weight.detach().view(carrier).reshape(-1, 128)
+        if envs.VLLM_TPU_PLE_FAST_DMA_PREFETCH:
+            tile_rows = 16 if carrier == torch.int16 else 32
+            rem_rows = (-reshaped.shape[0]) % tile_rows
+            if rem_rows:
+                need_bytes = (
+                    (reshaped.shape[0] + rem_rows) * 128 * reshaped.element_size()
+                )
+                if (
+                    self.weight.storage_offset() == 0
+                    and self.weight.is_contiguous()
+                    and self.weight.untyped_storage().nbytes() >= need_bytes
+                ):
+                    reshaped = torch.empty(
+                        0, dtype=carrier, device=self.weight.device
+                    ).set_(
+                        self.weight.untyped_storage(),
+                        0,
+                        (reshaped.shape[0] + rem_rows, 128),
+                    )
+                else:
+                    reshaped = F.pad(reshaped, (0, 0, 0, rem_rows))
+        self.table = reshaped.to(self.table.device)
         self.weight.data = torch.empty(0, dtype=self.storage_dtype, device="cpu")
         self.vocab_start = torch.tensor(
             [self.shard_indices.org_vocab_start_index],
@@ -192,6 +221,8 @@ class ResidentPLETable(Qwen4ExpPLETable):
         )
         if min_rows:
             extra_kw["min_rows"] = min_rows
+        if envs.VLLM_TPU_PLE_FAST_DMA_PREFETCH:
+            extra_kw["fast_dma"] = True
         self._raw_lookup = build_raw_lookup_op(
             self.shard_indices.num_org_elements,
             self.embedding_dim,

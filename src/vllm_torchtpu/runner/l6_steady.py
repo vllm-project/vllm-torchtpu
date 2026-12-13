@@ -71,6 +71,7 @@ import torch
 from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.layers.core import attention_metadata as _am
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import l6_setupfree as _l6_setupfree
 
 logger = init_logger(__name__)
 
@@ -124,6 +125,7 @@ def drop(runner: Any) -> None:
     d = runner.__dict__
     d.pop("_l6_steady_am", None)
     d.pop("_l6_steady_ro", None)
+    d.pop("_l6_sf", None)
 
 
 def _disable(runner: Any, what: str, detail: str) -> None:
@@ -327,7 +329,10 @@ def am_try(runner: Any, ctx: Any, num_reqs_padded: int):
         or _q(ctx, c.qcls) != c.q
     ):
         return None
-    per_layer = _clone(c, runner, ctx)
+    if _l6_setupfree.on(runner):
+        per_layer = _l6_setupfree.clone(c, runner, ctx, _clone)
+    else:
+        per_layer = _clone(c, runner, ctx)
     if _check_due(c):
         return ("check", (per_layer, c))
     ctx.staged_block_tables = dict(c.tables)

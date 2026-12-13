@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 # Row-bucketed experts (`row_bucket`): rows of the small block (one bf16 sublane tile).
 RB_SMALL = 16
+RB_MAX_MR = 128  # per-expert row codes fit one 128-lane VREG row
 # Sentinel first-pick position of an expert no row picked (`dedup_vec`); exact in f32.
 DEDUP_BIG = 1 << 20
 
@@ -83,6 +84,12 @@ class MoEParams:
     rb_small: int = RB_SMALL
     rb_chunk: int = 16
     RB_HOIST: bool = False
+    # Routed experts are FP4 uint32 carriers with block-128 scales (`es13` / `es2`).
+    fp4: bool = False
+    # Issue `e2` MXU matmul before waiting on next expert's `e13` DMA in `PIPE_EP`.
+    ep_early_e2: bool = False
+    # Small-batch (B <= 8) 0-ULP active-expert sparse DMA/routing overlap + VREG acc.
+    small_batch_sparse: bool = False
 
 
 @dataclass(frozen=True)
@@ -118,6 +125,10 @@ class MoETunables:
     row_bucket: bool = False
     # Hoist row-bucket gather row / small one-hot gather matrix outside the K-tile loop.
     rb_hoist: bool = False
+    # Overlap `e2` MXU matmul with next expert's `e13` DMA wait in `PIPE_EP`.
+    ep_early_e2: bool = False
+    # Small-batch (B <= 8) 0-ULP active-expert sparse DMA/routing overlap + VREG acc.
+    small_batch_sparse: bool = False
 
     # `exact`: moving the field keeps hidden states and caches bit-identical
     # (scheduling only); `approx`: changes or may change the arithmetic.
@@ -137,6 +148,8 @@ class MoETunables:
         "local_wn": "approx",  # rank-local 128-lane wn scratch/reduction on EP
         "row_bucket": "approx",  # routed-row blocks (bitwise up to signed zeros)
         "rb_hoist": "exact",  # hoist gather_mat/rbpreT load outside K-tile loop
+        "ep_early_e2": "exact",  # issue e2 matmul before e13 DMA wait (0-ULP)
+        "small_batch_sparse": "exact",  # scheduling + 0-ULP VREG accumulators
     }
 
 
@@ -221,6 +234,7 @@ def derive_moe_params(
     module_name: str = "moe",
     sh13_scaled: bool = True,
     sh2_scaled: bool = True,
+    fp4: bool = False,
 ) -> MoEParams:
     """Resolve `MoEParams` from model geometry, `ExecSpec`, and `StreamPlan`."""
     tiles = ex.resolve_tiles(g)
@@ -318,7 +332,7 @@ def derive_moe_params(
         and not ecopy  # `dedup_local` path (no redundant-expert placement)
         and not moe_tp  # EP: ER local experts fit the 128 lanes
         and not dbg.row_mask
-        and not live_rows  # the vector dedup takes no row mask
+        and (not live_rows or tt.small_batch_sparse)
         and 0 < er <= 128
         and g.TOPK <= 128
         and ex.B * g.TOPK < DEDUP_BIG
@@ -328,8 +342,9 @@ def derive_moe_params(
         and pipe_ep
         and ex.MB > RB_SMALL  # one RB_SMALL-row block is the dense path
         and ex.MB % 16 == 0  # chunks (16 or 32 rows) must tile MB without OOB
-        and ex.MR <= 128  # per-expert row codes fit one lane row
+        and ex.MR <= RB_MAX_MR  # per-expert row codes fit one lane row
         and g.E % 128 == 0  # 128-lane rows of the per-expert row counts
+        and not fp4  # rowbucket.py takes fp8 / bf16 tiles and per-channel `es` only
     )
     local_wn = bool(
         tt.local_wn
@@ -382,4 +397,9 @@ def derive_moe_params(
         # Chunks tile MB exactly, so a chunk never runs past the [MB, .] buffers.
         rb_chunk=32 if ex.MB % 32 == 0 else 16,
         RB_HOIST=bool(rb and tt.rb_hoist),
+        fp4=bool(fp4),
+        ep_early_e2=bool(tt.ep_early_e2 and pipe_ep),
+        small_batch_sparse=bool(
+            tt.small_batch_sparse and not fp4 and not ecopy and not moe_tp
+        ),
     )

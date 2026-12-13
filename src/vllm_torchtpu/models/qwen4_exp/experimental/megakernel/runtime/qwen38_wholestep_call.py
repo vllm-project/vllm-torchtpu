@@ -43,6 +43,9 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel._core_compat import 
     replace_tiles,
     with_moe_tunables,
 )
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38 import (
+    moe_weight_dtypes,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import (
     make_flat_segment_step,
 )
@@ -71,6 +74,7 @@ from .qwen38_segment_call import (
     _safe_valid_rows,
     gdn_blocks,
     gdn_blocks_shared,
+    gdn_blocks_stacked,
     ring_depths,
     segment_tiles,
 )
@@ -263,6 +267,10 @@ def _idx_options() -> dict[str, Any]:
         out["union_qsplit"] = int(envs.VLLM_TPU_MK_UNION_QSPLIT)
     if str(envs.VLLM_TPU_MK_TABLE_SLIM) == "2":
         out["table_prefetch"] = True
+    if envs.VLLM_TPU_MK_QSA_SELECT_OPT:
+        out["select_opt"] = True
+    if envs.VLLM_TPU_MK_QSA_SMALL_BATCH:
+        out["small_batch"] = True
     if out or str(envs.VLLM_TPU_MK_TABLE_SLIM) != "0":
         _idx_log(
             "opts",
@@ -273,37 +281,48 @@ def _idx_options() -> dict[str, Any]:
     return dict(out, **_qx_options(), **_scan_options(out))
 
 
-def scan_bound_on(idx: dict[str, Any]) -> bool:
-    """`VLLM_TPU_MK_SCAN_BOUND=1` (HXSCAN) for the indexer options `idx`; refused
-    without the radix-2 thresholds or with `VLLM_TPU_MK_INDEXER_FAST_THR` (another
-    threshold search)."""
-    if str(envs.VLLM_TPU_MK_SCAN_BOUND) != "1":
-        return False
+def scan_bound_mode(idx: dict[str, Any]) -> int:
+    """`VLLM_TPU_MK_SCAN_BOUND` (`1` = HXSCAN chunk-bounded radix-2 thresholds;
+    `2` = HXSCAN + `lax.cond` tie-pass skip when no row truncates a tie) for the
+    indexer options `idx`; refused without the radix-2 thresholds or with
+    `VLLM_TPU_MK_INDEXER_FAST_THR` (another threshold search)."""
+    raw = str(envs.VLLM_TPU_MK_SCAN_BOUND)
+    if raw not in ("1", "2"):
+        return 0
+    mode = int(raw)
     if idx.get("radix_bits") != 2:
         raise ValueError(
-            "q38 HXSCAN VLLM_TPU_MK_SCAN_BOUND=1 needs VLLM_TPU_MK_SELECT_RADIX=2 "
-            "(the radix-2 thresholds)"
+            f"q38 HXSCAN VLLM_TPU_MK_SCAN_BOUND={mode} needs "
+            "VLLM_TPU_MK_SELECT_RADIX=2 (the radix-2 thresholds)"
         )
     if envs.VLLM_TPU_MK_INDEXER_FAST_THR:
         raise ValueError(
-            "q38 HXSCAN VLLM_TPU_MK_SCAN_BOUND=1 replaces the threshold search; "
+            f"q38 HXSCAN VLLM_TPU_MK_SCAN_BOUND={mode} replaces the threshold search; "
             "unset VLLM_TPU_MK_INDEXER_FAST_THR"
         )
-    return True
+    return mode
+
+
+def scan_bound_on(idx: dict[str, Any]) -> bool:
+    """`VLLM_TPU_MK_SCAN_BOUND` in `{"1", "2"}` (HXSCAN) for indexer options `idx`."""
+    return bool(scan_bound_mode(idx))
 
 
 def _scan_options(idx: dict[str, Any]) -> dict[str, Any]:
-    """`{"scan_bound": 1}` when `scan_bound_on(idx)`, with one engagement line."""
+    """`{"scan_bound": 1 | 2}` when `scan_bound_on(idx)`, with one engagement line."""
     global _SCAN_LOGGED
-    if not scan_bound_on(idx):
+    mode = scan_bound_mode(idx)
+    if not mode:
         return {}
     if not _SCAN_LOGGED:
         _SCAN_LOGGED = True
         logging.getLogger("vllm." + __name__).info(
-            "q38 HXSCAN whole step: VLLM_TPU_MK_SCAN_BOUND=1 (chunk-bounded radix-2 "
-            "thresholds, 16 classes, rolled passes)"
+            "q38 HXSCAN whole step: VLLM_TPU_MK_SCAN_BOUND=%d (chunk-bounded radix-2 "
+            "thresholds, 16 classes, rolled passes%s)",
+            mode,
+            ", tie_skip" if mode >= 2 else "",
         )
-    return {"scan_bound": 1}
+    return {"scan_bound": mode}
 
 
 def _selloop_options() -> dict[str, Any]:
@@ -320,14 +339,25 @@ def _selloop_options() -> dict[str, Any]:
     return {"select_owned": mode}
 
 
-def _idx_twin_options() -> dict[str, Any]:
+def _idx_twin_options(B: int | None = None) -> dict[str, Any]:
     """`{"twin_split": 1}` when `VLLM_TPU_MK_IDX_TWIN=1` (`qsa_full_twin`)."""
-    return {"twin_split": 1} if str(envs.VLLM_TPU_MK_IDX_TWIN) == "1" else {}
+    if str(envs.VLLM_TPU_MK_IDX_TWIN) != "1":
+        return {}
+    opts: dict[str, Any] = {"twin_split": 1}
+    bs4_fast_small = bool(
+        getattr(envs, "VLLM_TPU_MK_WHOLESTEP_BS4_FAST", False)
+        and B is not None
+        and int(B) <= 16
+    )
+    if getattr(envs, "VLLM_TPU_MK_QSA_TWIN_CHUNKS", False) or bs4_fast_small:
+        opts["twin_chunk_score"] = True
+    if bs4_fast_small:
+        opts["oct_score"] = True
+    return opts
 
 
 def indexed_options(B: int | None = None) -> dict[str, Any]:
     """Served indexer options for the whole-step QSA block."""
-    del B
     return dict(
         LONG_CONTEXT,
         shard_index=SHARD_INDEX,
@@ -346,7 +376,7 @@ def indexed_options(B: int | None = None) -> dict[str, Any]:
         **_d08s1_options(),
         **_idx_options(),
         **_selloop_options(),
-        **_idx_twin_options(),
+        **_idx_twin_options(B),
     )
 
 
@@ -432,18 +462,24 @@ def _ring_s1(B: int) -> str:
     """Per-bucket `nbe:nbd` from `VLLM_TPU_MK_RING_S1` under main-KV DCP > 2 + D08
     S1."""
     spec = str(envs.VLLM_TPU_MK_RING_S1 or "").strip()
-    if not spec:
+    b96_fast = bool(
+        int(B) == 96 and getattr(envs, "VLLM_TPU_MK_WHOLESTEP_B96_FAST", False)
+    )
+    if not spec and not b96_fast:
         return ""
-    table = parse_ring_s1(spec)
+    table = parse_ring_s1(spec) if spec else {}
     if main_kv_dcp() <= 2 or not all(bool(getattr(envs, e)) for _, e in D08S1_ENVS):
-        _idx_log(
-            "ring-off",
-            "q38 L1-IDX RING-S1 %r inactive (needs main-KV DCP > 2 and %s)",
-            spec,
-            "+".join(e for _, e in D08S1_ENVS),
-        )
+        if spec:
+            _idx_log(
+                "ring-off",
+                "q38 L1-IDX RING-S1 %r inactive (needs main-KV DCP > 2 and %s)",
+                spec,
+                "+".join(e for _, e in D08S1_ENVS),
+            )
         return ""
     r = table.get(int(B), "")
+    if not r and b96_fast:
+        r = "3:3"
     if r:
         _idx_log(f"ring{B}", "q38 L1-IDX RING-S1: b%d rings %s", int(B), r)
     return r
@@ -482,8 +518,15 @@ def _wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     if B <= 16 and (max_groups > 32768 or REC == F32):
         nbe, nbd = ring_depths(B)
         drop = int(max_groups > 32768) + int(REC == F32)
-        return segment_tiles(B, rings=(nbe - drop, nbd))
-    return segment_tiles(B)
+        t = segment_tiles(B, rings=(nbe - drop, nbd))
+    else:
+        t = segment_tiles(B)
+    # Under QWEN4_EXP_MOE_FP4=1, e13/e2 scales add just over 73 KiB to B<=16
+    # scoped VMEM (62.52M vs 62.45M limit). Trimming one dense slot (2 MiB,
+    # exact in TILE_NUMERICS) restores VMEM headroom with no numerics impact.
+    if B <= 16 and "fp4" in (moe_weight_dtypes() or {}).values():
+        t = dataclasses.replace(t, nbd=max(4, t.nbd - 1))
+    return t
 
 
 def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
@@ -494,11 +537,37 @@ def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     if envs.VLLM_TPU_MK_GDN_HM:
         t = t.with_modules({"gdn": {"gdn_head_major": True}})
     small_hiers = (2,) if HIER_EXACT_WIDTH is None else (2, HIER_EXACT_WIDTH)
-    if envs.VLLM_TPU_MK_AR_HIER_SMALL and B <= 8 and t.hier in small_hiers:
+    oneshot_max_b = int(
+        getattr(envs, "VLLM_TPU_MK_SMALL_AR_ONESHOT_MAX_B", 0) or 0
+    )
+    if oneshot_max_b > 0 and oneshot_max_b >= B and t.hier in (1, *small_hiers):
+        t = dataclasses.replace(t, hier=0, rsag=False)
+    elif envs.VLLM_TPU_MK_AR_HIER_SMALL and B <= 8 and t.hier in small_hiers:
         t = dataclasses.replace(t, hier=1)
     hier = envs.VLLM_TPU_MK_HIER
     if hier:
-        t = dataclasses.replace(t, hier=int(hier))
+        hier_val = int(hier)
+        pure_fp8 = "fp4" not in (moe_weight_dtypes() or {}).values()
+        if bool(
+            getattr(envs, "VLLM_TPU_MK_WHOLESTEP_B96_FAST", False)
+            or getattr(envs, "VLLM_TPU_B128_HC_DECODE_SAFE", False)
+        ):
+            keep_hier = hier_val == 1 and int(B) >= 48 and pure_fp8
+        else:
+            cuts_raw = str(envs.VLLM_TPU_MK_VMEM_CUTS or "")
+            has_vmem64 = (
+                "vmem64" in {x.strip() for x in cuts_raw.split(",") if x.strip()}
+                and int(envs.VLLM_TPU_MK_VMEM_CUT_ROWS) <= int(B)
+            )
+            eff_vmem_mib = 64 if has_vmem64 else int(getattr(t, "vmem_mib", 62))
+            keep_hier = (
+                hier_val == 1
+                and int(B) >= 48
+                and eff_vmem_mib < 64
+                and pure_fp8
+            )
+        if not keep_hier:
+            t = dataclasses.replace(t, hier=hier_val)
     ar2d_hier = HIER_AR2D if HIER_AR2D is not None else 4
     if (
         envs.VLLM_TPU_MK_WHOLE_DCP_TRIM_NBE
@@ -513,13 +582,93 @@ def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
         t = with_moe_tunables(t, rb_hoist=True)
     if envs.VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC and B >= 8:
         t = with_moe_tunables(t, dedup_vec=True)
+    sparse_max_b = (
+        32
+        if bool(
+            getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW52_FAST", False)
+            or getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW52B_FAST", False)
+            or getattr(envs, "VLLM_TPU_MK_ROW52_MOE", False)
+        )
+        else 16
+    )
+    bandf_sparse = bool(
+        getattr(envs, "VLLM_TPU_MK_SMALL_BATCH_SPARSE_MOE", False)
+        and int(B) <= sparse_max_b
+        and "fp4" not in (moe_weight_dtypes() or {}).values()
+    )
+    if bandf_sparse:
+        sparse_kw: dict[str, Any] = {
+            "local_wn": True,
+            "small_batch_sparse": True,
+        }
+        if not bool(getattr(envs, "VLLM_TPU_MK_KERN_ROUTE_VEC", False)):
+            sparse_kw["dedup_vec"] = True
+        t = with_moe_tunables(t, **sparse_kw)
     t = _vmem_cuts(t, B)
     rings = envs.VLLM_TPU_MK_RINGS or _ring_s1(B)
     if rings:
         nbe, nbd = (int(x) for x in rings.split(":"))
         t = dataclasses.replace(t, nbe=nbe, nbd=nbd)
+    elif (
+        bandf_sparse
+        and B <= 8
+        and getattr(envs, "VLLM_TPU_MK_SMALL_BATCH_MB8", False)
+        and REC != F32
+    ):
+        # MB=8 trims >= 4 MiB VMEM at B<=8 (~52.0-53.7 MiB even at 262K ctx / DCP=4),
+        # so preserve 4-expert (nbe=12) + 9-dense ring depth without collapsing to 6.
+        t = dataclasses.replace(t, nbe=12, nbd=9)
+    elif (
+        getattr(envs, "VLLM_TPU_MK_QSA_SMALL_BATCH", False)
+        and B <= 16
+        and t.nbe % 3 != 0
+    ):
+        t = dataclasses.replace(t, nbe=max(3, (t.nbe // 3) * 3))
+    # B=36..48 sits below VLLM_TPU_MK_VMEM_CUT_ROWS (default 64, vmem_mib=62)
+    # while HIER_EXACT_WIDTH + MOE_EP_OVERLAP / QSA_SELECT_OPT / XLAYER_PREFETCH
+    # plus MXFP4 scales push B=48 nbe=9 past the 62.48M scoped VMEM limit
+    # (63.31M) and B=36 nbd=10 above 61 MiB. Capping nbe, nbd to 6 (6 % 3 == 0)
+    # keeps PIPE_EP / MOE_EP_OVERLAP active with >=3.5 MiB VMEM margin.
+    if (
+        36 <= B < 64
+        and getattr(t, "vmem_mib", 62) < 64
+        and (t.nbe > 6 or t.nbd > 6)
+        and (
+            getattr(envs, "VLLM_TPU_MK_MOE_EP_OVERLAP", False)
+            or getattr(envs, "VLLM_TPU_MK_QSA_SELECT_OPT", False)
+            or getattr(envs, "VLLM_TPU_MK_XLAYER_PREFETCH", False)
+        )
+    ):
+        t = dataclasses.replace(t, nbe=min(t.nbe, 6), nbd=min(t.nbd, 6))
+    # Pure Native FP8 (ebank = 2 MiB vs FP4 1 MiB) VMEM cap under 62 MiB scoped limit:
+    # DCP<=1 B=32 -> 6:6 (preserves DCP=4 32=9:8 & PIPE_EP 6%3==0), DCP<=1 B=24 -> 6:8,
+    # and B>=64 -> nbe<=6 (prevents 64=9:4 60.133 MiB static VMEM OOM).
+    if (
+        int(B) == 96
+        and not rings
+        and bool(getattr(envs, "VLLM_TPU_MK_WHOLESTEP_B96_FAST", False))
+        and "fp4" not in (moe_weight_dtypes() or {}).values()
+        and "ring" not in {
+            x.strip()
+            for x in str(envs.VLLM_TPU_MK_VMEM_CUTS or "").split(",")
+            if x.strip()
+        }
+        and (t.nbe > 3 or t.nbd > 3)
+    ):
+        t = dataclasses.replace(t, nbe=min(t.nbe, 3), nbd=min(t.nbd, 3))
+    if (
+        "fp4" not in (moe_weight_dtypes() or {}).values()
+        and getattr(t, "vmem_mib", 62) < 64
+    ):
+        dcp = main_kv_dcp()
+        if dcp <= 1 and 32 <= B < 36 and (t.nbe > 6 or t.nbd > 6):
+            t = dataclasses.replace(t, nbe=min(t.nbe, 6), nbd=min(t.nbd, 6))
+        elif ((dcp <= 1 and 24 <= B < 32) or B >= 64) and t.nbe > 6:
+            t = dataclasses.replace(t, nbe=min(t.nbe, 6))
     if (envs.VLLM_TPU_MK_REL_FETCH_LARGE and B >= 48) or _gdnink_rel_fetch(B):
         t = replace_tiles(t, rel_fetch=True)
+    if getattr(envs, "VLLM_TPU_MK_XLAYER_PREFETCH", False):
+        t = replace_tiles(t, xlayer_prefetch=True)
     return t
 
 
@@ -686,6 +835,53 @@ def _kvw_kw(kv: Any, kouts: tuple[Any, ...], tokens: int) -> dict[str, Any]:
     return {"kernel_values": kernel_values_from_outputs(kv, *kouts, tokens)}
 
 
+def _slice_dedup_tables(
+    tables_flat: Any,
+    n_qsa: int,
+    main_idx: tuple[int, ...],
+    comp_idx: tuple[int, ...],
+    lo: int,
+    hi: int,
+) -> tuple[
+    tuple[tuple[Any, ...], tuple[Any, ...], tuple[Any, ...]],
+    tuple[tuple[int, ...], tuple[int, ...]],
+]:
+    """Slice `[rings(n_qsa), u_mains(Um), u_comps(Uc)]` to QSA layer span `[lo, hi)`."""
+    n_um = max(main_idx) + 1
+    rings_all = tables_flat[:n_qsa]
+    mains_all = tables_flat[n_qsa : n_qsa + n_um]
+    comps_all = tables_flat[n_qsa + n_um :]
+    if lo == 0 and hi == n_qsa:
+        return (
+            (tuple(rings_all), tuple(mains_all), tuple(comps_all)),
+            (main_idx, comp_idx),
+        )
+    u_mains: list[Any] = []
+    m_remap: dict[int, int] = {}
+    sub_m_idx: list[int] = []
+    for idx in main_idx[lo:hi]:
+        loc = m_remap.get(idx)
+        if loc is None:
+            loc = len(u_mains)
+            m_remap[idx] = loc
+            u_mains.append(mains_all[idx])
+        sub_m_idx.append(loc)
+    u_comps: list[Any] = []
+    c_remap: dict[int, int] = {}
+    sub_c_idx: list[int] = []
+    for idx in comp_idx[lo:hi]:
+        loc = c_remap.get(idx)
+        if loc is None:
+            loc = len(u_comps)
+            c_remap[idx] = loc
+            u_comps.append(comps_all[idx])
+        sub_c_idx.append(loc)
+    return (
+        (tuple(rings_all[lo:hi]), tuple(u_mains), tuple(u_comps)),
+        (tuple(sub_m_idx), tuple(sub_c_idx)),
+    )
+
+
 def build_wholestep_call(
     mesh: Any,
     g: Any,
@@ -703,8 +899,14 @@ def build_wholestep_call(
     tiles: Tiles | None = None,
     tail: bool = False,
     stacked_meta: bool = False,
+    n_defer_head: int = 0,
+    packed_norms: bool = False,
+    qsa_table_map: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
+    row54_stack_rows: tuple[int, ...] | None = None,
 ) -> tuple[Any, tuple, tuple, tuple]:
     """Build `(fn, in_specs, out_specs, donate_argnums)` for whole-step bucket `B`."""
+    n_defer = int(n_defer_head)
+    n_d = 3 * n_defer
     R = mesh.size
     T = T_VERIFY
     ex = ExecSpec(
@@ -742,6 +944,7 @@ def build_wholestep_call(
             ),
             hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
             hc_moe_fused=envs.VLLM_TPU_MK_HC_MOE_FUSED,
+            hc_mixer_fused=bool(getattr(envs, "VLLM_TPU_MK_HC_MIXER_FUSED", False)),
             gdn_prefetch=envs.VLLM_TPU_MK_GDN_STATE_PREFETCH,
         )
 
@@ -757,7 +960,7 @@ def build_wholestep_call(
         + _l47f_outs(L, g.att_every)
         + kvw_extra,
     )
-    M, NS = ex.M, B // T
+    M, MB, NS = ex.M, ex.MB, B // T
     tp, rep = P("tp"), P()
     from vllm_torchtpu.megakernel.core import kernel
 
@@ -798,7 +1001,24 @@ def build_wholestep_call(
     pos0 = jnp.zeros((B,), jnp.int32)
     n_meta = 6 if stacked_meta else GDN_META * n_gdn
     n_meta_shared = GDN_SHARED + 2 * n_gdn
-    n_tab = QSA_TABLES * n_qsa
+    n_meta_row54 = GDN_SHARED + 2
+    if row54_stack_rows is not None:
+        assert len(row54_stack_rows) == n_gdn, (len(row54_stack_rows), n_gdn)
+    if qsa_table_map is not None:
+        main_idx, comp_idx = qsa_table_map
+        assert len(main_idx) == n_qsa and len(comp_idx) == n_qsa, (
+            len(main_idx),
+            len(comp_idx),
+            n_qsa,
+        )
+        n_um = max(main_idx) + 1
+        n_uc = max(comp_idx) + 1
+        n_tab = n_qsa + n_um + n_uc
+    else:
+        main_idx = comp_idx = ()
+        n_um = n_uc = 0
+        n_tab = QSA_TABLES * n_qsa
+    n_norm_args = 2 if packed_norms else 2 * n_qsa
     slots = _uaunpack_slots(
         [(lay.main_slot, lay.compressed_slot) for lay in qsa_layers]
     )
@@ -834,9 +1054,17 @@ def build_wholestep_call(
         lo: int = 0,
         hi: int = n_att,
     ) -> tuple[Any, ...]:
-        tables = [
-            tuple(tables_flat[i : i + QSA_TABLES]) for i in range(0, n_tab, QSA_TABLES)
-        ][lo:hi]
+        extra_in_kw: dict[str, Any] = {}
+        if qsa_table_map is not None:
+            tables, sub_map = _slice_dedup_tables(
+                tables_flat, n_qsa, main_idx, comp_idx, lo, hi
+            )
+            extra_in_kw["table_map"] = sub_map
+        else:
+            tables = [
+                tuple(tables_flat[i : i + QSA_TABLES])
+                for i in range(0, n_tab, QSA_TABLES)
+            ][lo:hi]
         d = step_inputs_fn(
             pool,
             tables,
@@ -845,13 +1073,14 @@ def build_wholestep_call(
             positions,
             starts,
             context,
-            M=M,
+            M=MB,
             T=T,
             pages_per_seq=pps,
             max_groups=max_groups,
             k_scale=scales[0],
             v_scale=scales[1],
             layer_major_tables=LONG_CONTEXT["hbm_tables"],
+            **extra_in_kw,
         )
         return tuple(d[n] for n in names) + d["ring_raw"]
 
@@ -901,6 +1130,18 @@ def build_wholestep_call(
             tags = jnp.concatenate([tags, tags_t])
         else:
             rem = list(rest)
+        if n_d:
+            d_args, rem = rem[:n_d], rem[n_d:]
+            d_cs = [
+                c.reshape(c.shape[0], NS, 8, c.shape[-1]) for c in d_args[0::3]
+            ]
+            d_wbs = [
+                w_b.astype(jnp.int32).reshape(w_b.shape[0], NS, T)
+                for w_b in d_args[2::3]
+            ]
+            conv_ck = jnp.concatenate([*d_cs, conv_ck], axis=0)
+            rec_ck = jnp.concatenate([*d_args[1::3], rec_ck], axis=0)
+            wb = jnp.concatenate([*d_wbs, wb.astype(jnp.int32)], axis=0)
         rank = rem[:n_dcp]
         kouts = tuple(rem[n_dcp:])
         pool = scatter_gdn_ckpts_fast(
@@ -913,10 +1154,24 @@ def build_wholestep_call(
             (kr[o, :Bq], kv[o, :Bq, kv.shape[-1] // 2 :], ir[o, :Bq])
             for o in range(n_qsa)
         ]
-        norms = [tuple(norms_flat[2 * o : 2 * o + 2]) for o in range(n_qsa)]
-        tables = [
-            tuple(tables_flat[i : i + QSA_TABLES]) for i in range(0, n_tab, QSA_TABLES)
-        ]
+        if packed_norms:
+            pk_norms, pik_norms = norms_flat[0], norms_flat[1]
+            norms = [(pk_norms[o], pik_norms[o]) for o in range(n_qsa)]
+        else:
+            norms = [tuple(norms_flat[2 * o : 2 * o + 2]) for o in range(n_qsa)]
+        extra_wr_kw: dict[str, Any] = {}
+        if qsa_table_map is not None:
+            tables: Any = (
+                tuple(tables_flat[:n_qsa]),
+                tuple(tables_flat[n_qsa : n_qsa + n_um]),
+                tuple(tables_flat[n_qsa + n_um :]),
+            )
+            extra_wr_kw["table_map"] = qsa_table_map
+        else:
+            tables = [
+                tuple(tables_flat[i : i + QSA_TABLES])
+                for i in range(0, n_tab, QSA_TABLES)
+            ]
         dcp = (rank[0].reshape(1), dcp_size) if dcp_size > 1 else None
         return wholestep_qsa_writes(
             pool,
@@ -932,10 +1187,11 @@ def build_wholestep_call(
             norm_eps=norm_eps,
             rotary_dim=rotary_dim,
             max_query_len=T,
-            num_requests=M // T,
+            num_requests=MB // T,
             dcp=dcp,
             compressed_dcp=dcp if compressed_dcp() else None,
             ring_tags=(ring, tags),
+            **extra_wr_kw,
             **({} if tail else _kvw_kw(kv, kouts, Bq)),
         )
 
@@ -944,6 +1200,7 @@ def build_wholestep_call(
         mesh=mesh,
         in_specs=(tp, tp, tp, rep, tp, tp, tp, rep, rep, rep, rep, rep, rep, tp, tp)
         + ((tp, tp, tp, tp, tp) if tail else ())
+        + ((tp, tp, rep) * n_defer)
         + ((tp,) if dcp_size > 1 else ())
         + (() if tail else _kvw_specs(tp)),
         out_specs=tp,
@@ -966,6 +1223,7 @@ def build_wholestep_call(
         trig: Any,
         norms: Any,
         rank: Any,
+        defer: tuple[Any, ...] = (),
     ) -> tuple[Any, ...]:
         x = pad(hidden)
         *xin, ring, tags = inputs(pool, tables, positions, starts, context, trig)
@@ -1006,6 +1264,7 @@ def build_wholestep_call(
             ring,
             tags,
             *extra,
+            *defer,
             *rank,
             *kouts,
         )
@@ -1029,11 +1288,13 @@ def build_wholestep_call(
             st_stack, ck_stack, rows, ro, qsl, seq = meta
             st, ck = st_stack[rows], ck_stack[rows]
             meta = [x for o in range(n_gdn) for x in (st[o], ro, ck[o], qsl, seq)]
+        defer = args[i : i + n_d]
+        i += n_d
         tables = args[i : i + n_tab]
         i += n_tab
         positions, starts, context, trig = args[i : i + 4]
-        norms = args[i + 4 : i + 4 + 2 * n_qsa]
-        rank = args[i + 4 + 2 * n_qsa :]
+        norms = args[i + 4 : i + 4 + n_norm_args]
+        rank = args[i + 4 + n_norm_args :]
         rb, wb, hi = gdn_blocks(meta, NS, write)
         return _run_kernel(
             hidden,
@@ -1051,6 +1312,7 @@ def build_wholestep_call(
             trig,
             norms,
             rank,
+            defer=defer,
         )
 
     def call_shared(*args: Any) -> tuple[Any, ...]:
@@ -1069,11 +1331,13 @@ def build_wholestep_call(
         sts = args[i + 1 + GDN_SHARED : i + 1 + GDN_SHARED + n_gdn]
         cks = args[i + 1 + GDN_SHARED + n_gdn : i + 1 + n_meta_shared]
         i += 1 + n_meta_shared
+        defer = args[i : i + n_d]
+        i += n_d
         tables = args[i : i + n_tab]
         i += n_tab
         positions, starts, context, trig = args[i : i + 4]
-        norms = args[i + 4 : i + 4 + 2 * n_qsa]
-        rank = args[i + 4 + 2 * n_qsa :]
+        norms = args[i + 4 : i + 4 + n_norm_args]
+        rank = args[i + 4 + n_norm_args :]
         rb, wb, hi = gdn_blocks_shared(off, qsl, seq, sts, cks, NS, write)
         return _run_kernel(
             hidden,
@@ -1091,6 +1355,51 @@ def build_wholestep_call(
             trig,
             norms,
             rank,
+            defer=defer,
+        )
+
+    def call_row54(*args: Any) -> tuple[Any, ...]:
+        assert row54_stack_rows is not None
+        hidden = args[0]
+        w = [
+            x if t is None or tuple(x.shape) == t else x.reshape(t)
+            for x, t in zip(args[1 : 1 + n_w], targets, strict=True)
+        ]
+        w_t = [
+            x if t is None or tuple(x.shape) == t else x.reshape(t)
+            for x, t in zip(args[1 + n_w : 1 + n_w + n_w_t], targets_t, strict=True)
+        ]
+        i = 1 + n_w + n_w_t
+        pool = args[i]
+        off, qsl, seq, st_stack, ck_stack = args[i + 1 : i + 1 + n_meta_row54]
+        i += 1 + n_meta_row54
+        defer = args[i : i + n_d]
+        i += n_d
+        tables = args[i : i + n_tab]
+        i += n_tab
+        positions, starts, context, trig = args[i : i + 4]
+        norms = args[i + 4 : i + 4 + n_norm_args]
+        rank = args[i + 4 + n_norm_args :]
+        rb, wb, hi = gdn_blocks_stacked(
+            off, qsl, seq, st_stack, ck_stack, row54_stack_rows, NS, write
+        )
+        return _run_kernel(
+            hidden,
+            w,
+            w_t,
+            pool,
+            rb,
+            wb,
+            hi,
+            qsl,
+            tables,
+            positions,
+            starts,
+            context,
+            trig,
+            norms,
+            rank,
+            defer=defer,
         )
 
     in_specs = (
@@ -1098,13 +1407,18 @@ def build_wholestep_call(
         + (tp,) * (n_w + n_w_t)
         + (tp,)
         + (rep,) * n_meta
+        + ((tp, tp, rep) * n_defer)
         + (rep,) * n_tab
         + (rep,) * 4
-        + (rep,) * (2 * n_qsa)
+        + (rep,) * n_norm_args
         + ((tp,) if dcp_size > 1 else ())
     )
     out_specs = (tp, tp, tp) if stats else (tp, tp)
     donate = (1 + n_w + n_w_t,)
+    if not stacked_meta and row54_stack_rows is not None:
+        k = 2 + n_w + n_w_t
+        row54_specs = in_specs[:k] + (rep,) * n_meta_row54 + in_specs[k + n_meta :]
+        return call_row54, row54_specs, out_specs, donate
     if not stacked_meta and gdn_meta_shared(B):
         k = 2 + n_w + n_w_t
         shared_specs = in_specs[:k] + (rep,) * n_meta_shared + in_specs[k + n_meta :]

@@ -436,19 +436,21 @@ def _chunk_gates(
     g_cum_sum_log = jnp.concat(g_cum_sum_list, axis=1)
     g_dense = g_cum_sum_log
 
+    h0 = cfg.head_offset
+    h1 = h0 + cfg.num_v_heads
     if num_chunks > 1:
         # Heads sit on the (128-lane padded) last axis: take each real head's
         # lane as a column and transpose once for the row form. Pure data
         # movement, so bit-identical to the masked reduces below.
-        heads = range(cfg.num_v_heads)
+        heads = range(h0, h1)
         g_cols, b_cols, g_rows = [], [], []
         for j in range(num_chunks):
             g2 = g_cum_sum_log[j]  # [chunk, aligned_heads]
             b2 = beta[j]
-            g_t = g2.T[: cfg.num_v_heads]
+            g_t = g2.T[h0:h1]
             g_cols += [g2[:, h : h + 1] for h in heads]
             b_cols += [b2[:, h : h + 1] for h in heads]
-            g_rows += [g_t[h : h + 1] for h in heads]
+            g_rows += [g_t[h - h0 : h - h0 + 1] for h in heads]
         # [num_chunks * num_v_heads, chunk, 1]
         g_cum_sum_log = jnp.stack(g_cols, axis=0)
         beta_large = jnp.stack(b_cols, axis=0)
@@ -457,9 +459,9 @@ def _chunk_gates(
     else:
         # [num_v_heads, chunk, 1]
         g_cum_sum_log = fused_transpose_broadcast(g_cum_sum_log, src_dim=2, dst_dim=0)
-        g_cum_sum_log = g_cum_sum_log[: cfg.num_v_heads]
+        g_cum_sum_log = g_cum_sum_log[h0:h1]
         beta = fused_transpose_broadcast(beta, src_dim=2, dst_dim=0)
-        beta_large = beta[: cfg.num_v_heads]
+        beta_large = beta[h0:h1]
 
         # [num_v_heads, 1, chunk]
         g_cum_sum_log_t = fused_transpose_broadcast(g_cum_sum_log, src_dim=1, dst_dim=2)

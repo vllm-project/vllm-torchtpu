@@ -185,13 +185,24 @@ def decode_fused_allows(tokens: int, limit) -> bool:
     """Whether HCGATE allows an HC of ``tokens`` rows to take the fused decode
     kernel.
 
-    Uses a strict ``tokens < lo`` bound to stay guard-neutral with
-    ``decode_token_tile``'s ``tokens < _SINGLE_TILE_MAX`` (128); an inclusive
-    ``tokens <= 128`` combined with ``tokens >= 128`` specializes ``tokens`` to
-    the constant 128 under Dynamo.
+    Uses half-open bounds to stay guard-neutral with ``decode_token_tile``'s
+    ``tokens < _SINGLE_TILE_MAX`` (128); a literal ``tokens <= 128`` combined
+    with ``tokens >= 128`` specializes ``tokens`` to the constant 128 under
+    Dynamo. When ``VLLM_TPU_MK_WHOLESTEP_B96_FAST`` is enabled with ``hi == 0``
+    and ``lo == _SINGLE_TILE_MAX``, ``tokens < 2 * lo and tokens %
+    _SINGLE_TILE_MAX == 0`` extends the fused decode boundary inclusively
+    through 128 without pinning ``SymInt`` to constant 128.
     """
     lo, hi = (limit, 0) if isinstance(limit, int) else limit
-    return lo <= 0 or tokens < lo or (hi > 0 and tokens % _SINGLE_TILE_MAX == 0)
+    if lo <= 0:
+        return True
+    if bool(envs.VLLM_TPU_MK_WHOLESTEP_B96_FAST) and hi == 0:
+        if lo == _SINGLE_TILE_MAX:
+            return tokens < lo or (
+                tokens < 2 * lo and tokens % _SINGLE_TILE_MAX == 0
+            )
+        return tokens <= lo
+    return tokens < lo or (hi > 0 and tokens % _SINGLE_TILE_MAX == 0)
 
 
 def _kernel(
@@ -203,6 +214,7 @@ def _kernel(
     inject: bool,
     chunk_tail: bool = False,
     up_transposed: bool = False,
+    chunk_up_t: bool = False,
 ):
     refs_list: list = list(refs)
     prev_ref = block_ref = prev_inj_ref = x_ref = None
@@ -220,7 +232,9 @@ def _kernel(
     w_vm, down_vm, up_vm = refs_list[:3]
     refs_list = refs_list[3:]
     injw_vm = refs_list.pop(0) if inject else None
-    norm_vm, sems = refs_list
+    norm_vm = refs_list.pop(0)
+    gate_vm = refs_list.pop(0) if chunk_up_t else None
+    (sems,) = refs_list
 
     first = pl.program_id(0) == 0
     w_copy = pltpu.make_async_copy(w_hbm, w_vm, sems.at[0])
@@ -366,6 +380,45 @@ def _kernel(
     if up_transposed:
         assert up_copy is not None
         wait_first(up_copy)
+        if chunk_up_t:
+            assert gate_vm is not None
+            gate_vm[...] = gate
+
+            def mix_up_rows(offset, rows):
+                logits = (
+                    jax.lax.dot_general(
+                        gate_vm[pl.ds(offset, rows), :],
+                        up_vm[...],
+                        dimension_numbers=nn_dim,
+                        preferred_element_type=jnp.float32,
+                    )
+                    .astype(jnp.bfloat16)
+                    .astype(jnp.float32)
+                )
+                sig = jax.nn.sigmoid(logits)
+                mixed_chunk = None
+                for b in range(branches):
+                    start = b * hidden
+                    norm_b = norm_vm[
+                        pl.ds(offset, rows), pl.ds(start, hidden)
+                    ].astype(jnp.float32)
+                    term = sig[:, start : start + hidden] * norm_b
+                    mixed_chunk = term if mixed_chunk is None else mixed_chunk + term
+                assert mixed_chunk is not None
+                mixed_ref[pl.ds(offset, rows), :] = (
+                    mixed_chunk / branches
+                ).astype(jnp.bfloat16)
+
+            def up_chunk(index, carry):
+                mix_up_rows(
+                    pl.multiple_of(index * _ROW_CHUNK, _ROW_CHUNK), _ROW_CHUNK
+                )
+                return carry
+
+            jax.lax.fori_loop(0, chunks, up_chunk, jnp.int32(0))
+            if tail:
+                mix_up_rows(chunks * _ROW_CHUNK, tail)
+            return
         logits = (
             jax.lax.dot_general(
                 gate,
@@ -429,6 +482,7 @@ def hc_decode_mix(
     plus the combined hyper input when ``block`` is given. ``max_tile``: see
     ``decode_kernel_tile`` (TPU_QWEN4_HC_DECODE_TILE_ROWS).
     """
+    safe_chunk = bool(envs.VLLM_TPU_B128_HC_DECODE_SAFE)
     return _hc_decode_mix(
         x,
         weight,
@@ -443,6 +497,7 @@ def hc_decode_mix(
         max_tile=max_tile,
         interpret=interpret,
         up_transposed=up_transposed,
+        safe_chunk=safe_chunk,
     )
 
 
@@ -455,6 +510,7 @@ def hc_decode_mix(
         "max_tile",
         "interpret",
         "up_transposed",
+        "safe_chunk",
     ),
 )
 def _hc_decode_mix(
@@ -472,6 +528,7 @@ def _hc_decode_mix(
     max_tile=0,
     interpret=False,
     up_transposed=False,
+    safe_chunk=False,
 ):
     tokens, width = x.shape
     lowrank = down.shape[0]
@@ -527,10 +584,18 @@ def _hc_decode_mix(
     if inject:
         scratch.append(pltpu.VMEM((branches, width), jnp.bfloat16))
     num_sems = 4 if up_transposed else (3 + branches)
-    scratch += [
-        pltpu.VMEM((tile, width), jnp.bfloat16),
-        pltpu.SemaphoreType.DMA((num_sems,)),
-    ]
+    up_chunks, up_tail = divmod(tile, _ROW_CHUNK)
+    chunk_up_t = bool(
+        safe_chunk
+        and up_transposed
+        and tile > _SINGLE_TILE_MAX
+        and up_chunks >= 2
+        and (up_tail == 0 or up_tail % _TILE_ROWS_MULTIPLE == 0)
+    )
+    scratch.append(pltpu.VMEM((tile, width), jnp.bfloat16))
+    if chunk_up_t:
+        scratch.append(pltpu.VMEM((tile, lowrank), jnp.bfloat16))
+    scratch.append(pltpu.SemaphoreType.DMA((num_sems,)))
     args = [x, block, prev_injection] if prologue else [x]
     args += [weight, down, up] + ([inject_weight] if inject else [])
     out_bytes = tokens * hidden * 2
@@ -548,6 +613,7 @@ def _hc_decode_mix(
             inject=inject,
             chunk_tail=bool(max_tile),
             up_transposed=up_transposed,
+            chunk_up_t=chunk_up_t,
         ),
         grid=(tokens // tile,),
         in_specs=in_specs,

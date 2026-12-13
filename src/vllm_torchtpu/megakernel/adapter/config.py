@@ -230,7 +230,7 @@ def _apply_string_source(state: _ParseState, raw: str) -> None:
         _apply_mapping_source(state, parsed)
     else:
         pairs: dict[str, Any] = {}
-        for part in (p.strip() for p in s.split(",") if p.strip()):
+        for part in (p.strip() for p in s.replace(";", ",").split(",") if p.strip()):
             if "=" not in part:
                 raise MegakernelConfigError(
                     f"Invalid megakernel config entry {part!r} in {s!r}"

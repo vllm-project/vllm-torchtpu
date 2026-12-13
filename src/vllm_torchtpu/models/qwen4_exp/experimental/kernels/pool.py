@@ -56,7 +56,7 @@ WRITE_GROUP_ROWS = 32
 WRITE_GROUP_BYTES = 4 << 20
 
 
-def write_region(pool, values, ids, *, tok0=0):
+def write_region(pool, values, ids, *, tok0=0, interpret=False):
     """Write unique positive manager IDs; idle/null IDs leave all bytes intact.
 
     Each grid step stages a group of rows, starts all of their DMAs and then
@@ -66,9 +66,9 @@ def write_region(pool, values, ids, *, tok0=0):
     ntok, rows = region_rows(pool, elements, values.dtype)
     assert tok0 + ntok <= pool.shape[1], "state region exceeds its manager page"
     lanes = pool.shape[-1]
-    values = jnp.pad(values, ((0, 0), (0, rows * lanes - elements))).reshape(
-        count, rows, lanes
-    )
+    if rows * lanes > elements:
+        values = jnp.pad(values, ((0, 0), (0, rows * lanes - elements)))
+    values = values.reshape(count, rows, lanes)
     payload = tuple(pool.shape[2:])
     row_bytes = rows * lanes * values.dtype.itemsize
     group = max(1, min(count, WRITE_GROUP_ROWS, WRITE_GROUP_BYTES // row_bytes))
@@ -113,7 +113,232 @@ def write_region(pool, values, ids, *, tok0=0):
         ),
         out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
         input_output_aliases={2: 0},
+        interpret=interpret,
     )(ids, values, pool)
+
+
+def write_region_window(
+    pool, extended, ids, *, state_len: int, tok0: int = 0, interpret=False
+):
+    """Write uniform-window checkpoints from ``extended`` ``[R, state_len + W, C]``."""
+    rows_req, ext_len, channels = extended.shape
+    token_count = ids.shape[0]
+    window = ext_len - state_len
+    assert token_count == rows_req * window
+    if token_count == 0:
+        return pool
+    elements = state_len * channels
+    ntok, rows = region_rows(pool, elements, extended.dtype)
+    assert tok0 + ntok <= pool.shape[1], "state region exceeds its manager page"
+    lanes = pool.shape[-1]
+    ch_rows = channels // lanes
+    assert channels % lanes == 0 and ch_rows % 8 == 0 and rows == state_len * ch_rows
+    payload = tuple(pool.shape[2:])
+    ext3 = extended.reshape(rows_req, ext_len * ch_rows, lanes)
+    depth = min(window, 4)
+
+    def kernel(indices, ext_ref, old, target):
+        r = pl.program_id(0)
+
+        def copy(*scratch):
+            *encoded, semaphores = scratch
+
+            def drain_slot(j: int):
+                slot = j % depth
+                b_prev = indices[r * window + j]
+
+                @pl.when(b_prev > 0)
+                def _w(*, slot=slot, b_prev=b_prev):
+                    pltpu.make_async_copy(
+                        encoded[slot],
+                        target.at[b_prev, pl.ds(tok0, ntok)],
+                        semaphores.at[slot],
+                    ).wait()
+
+            for j in range(window):
+                if j >= depth:
+                    drain_slot(j - depth)
+                slot = j % depth
+                block = indices[r * window + j]
+
+                @pl.when(block > 0)
+                def _s(*, j=j, slot=slot, block=block):
+                    src = ext_ref[0, pl.ds((j + 1) * ch_rows, rows)]
+                    typed_ldst.store_typed(encoded[slot], src)
+                    pltpu.make_async_copy(
+                        encoded[slot],
+                        target.at[block, pl.ds(tok0, ntok)],
+                        semaphores.at[slot],
+                    ).start()
+
+            for j in range(max(0, window - depth), window):
+                drain_slot(j)
+
+        pl.run_scoped(
+            copy,
+            *[pltpu.VMEM((ntok,) + payload, pool.dtype)] * depth,
+            pltpu.SemaphoreType.DMA((depth,)),
+        )
+
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(rows_req,),
+            in_specs=[
+                pl.BlockSpec((1, ext_len * ch_rows, lanes), lambda r, t: (r, 0, 0)),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        ),
+        out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
+        input_output_aliases={2: 0},
+        interpret=interpret,
+        name="q38_ple_write_window",
+    )(ids, ext3, pool)
+
+
+def window_ring_enabled() -> bool:
+    """VLLM_TPU_PLE_WINDOW_RING: deep-ring extended-window PLE checkpoint DMA."""
+    return bool(envs.VLLM_TPU_PLE_WINDOW_RING)
+
+
+def write_region_window_ring(
+    pool,
+    extended,
+    ids,
+    *,
+    state_len: int,
+    tok0: int = 0,
+    depth: int = 16,
+    interpret: bool = False,
+):
+    """Stream uniform-window checkpoints directly from ``extended``
+    ``[R, state_len + W, C]`` over a continuous cross-request async DMA ring
+    (no ``[R*W, state_len*C]`` HBM stack and no per-request DMA drain)."""
+    rows_req, ext_len, channels = extended.shape
+    token_count = ids.shape[0]
+    window = ext_len - state_len
+    assert token_count == rows_req * window
+    if token_count == 0 or window <= 0:
+        return pool
+    elements = state_len * channels
+    ntok, rows = region_rows(pool, elements, extended.dtype)
+    assert tok0 + ntok <= pool.shape[1], "state region exceeds its manager page"
+    lanes = pool.shape[-1]
+    ch_rows = channels // lanes
+    assert channels % lanes == 0 and ch_rows % 8 == 0 and rows == state_len * ch_rows
+    payload = tuple(pool.shape[2:])
+    ext3 = extended.reshape(rows_req, ext_len * ch_rows, lanes)
+
+    pool_tok_bytes = math.prod(payload) * jnp.dtype(pool.dtype).itemsize
+    req_ext_bytes = ext_len * ch_rows * lanes * jnp.dtype(extended.dtype).itemsize
+    ckpt_bytes = ntok * pool_tok_bytes
+    per_req_vmem = req_ext_bytes + window * ckpt_bytes
+    max_req_vmem = max(1, (8 << 20) // max(1, per_req_vmem))
+    target_reqs = max(2, -(-max(1, int(depth)) // window))
+    req_ring = max(1, min(rows_req, target_reqs, max_req_vmem))
+    ring_depth = req_ring * window
+    _note_wrdefer(token_count, ntok, ring_depth)
+
+    def kernel(indices, ext_hbm, old, target, ext_vm, encoded, rsem, wsem):
+        def read_req(r, r_slot):
+            return pltpu.make_async_copy(
+                ext_hbm.at[r], ext_vm.at[r_slot], rsem.at[r_slot]
+            )
+
+        def write_ckpt(i, w_slot):
+            return pltpu.make_async_copy(
+                encoded.at[w_slot],
+                target.at[indices[i], pl.ds(tok0, ntok)],
+                wsem.at[w_slot],
+            )
+
+        def step_req(r, r_slot, has_prev):
+            @_when(has_prev)
+            def _drain():
+                base_prev = (r - req_ring) * window
+                for j in range(window):
+                    w_slot = r_slot * window + j
+
+                    @pl.when(indices[base_prev + j] > 0)
+                    def _w(*, base_prev=base_prev, j=j, w_slot=w_slot):
+                        write_ckpt(base_prev + j, w_slot).wait()
+
+            read_req(r, r_slot).wait()
+            base_cur = r * window
+            for j in range(window):
+                w_slot = r_slot * window + j
+
+                @pl.when(indices[base_cur + j] > 0)
+                def _s(*, base_cur=base_cur, r_slot=r_slot, j=j, w_slot=w_slot):
+                    src = ext_vm[r_slot, pl.ds((j + 1) * ch_rows, rows)]
+                    typed_ldst.store_typed(encoded.at[w_slot], src)
+                    write_ckpt(base_cur + j, w_slot).start()
+
+            @_when(r + req_ring < rows_req)
+            def _pf():
+                read_req(r + req_ring, r_slot).start()
+
+        for r_init in range(req_ring):
+            read_req(r_init, r_init).start()
+
+        full = rows_req // req_ring
+
+        def chunk(c, carry):
+            for r_slot in range(req_ring):
+                step_req(c * req_ring + r_slot, r_slot, c > 0)
+            return carry
+
+        if full > 0:
+            jax.lax.fori_loop(0, full, chunk, 0)
+        for r_slot in range(rows_req - full * req_ring):
+            r_tail = full * req_ring + r_slot
+            step_req(r_tail, r_slot, r_tail >= req_ring)
+        for r_end in range(rows_req - req_ring, rows_req):
+            r_slot = r_end % req_ring
+            base_end = r_end * window
+            for j in range(window):
+                w_slot = r_slot * window + j
+
+                @pl.when(indices[base_end + j] > 0)
+                def _w_end(*, base_end=base_end, j=j, w_slot=w_slot):
+                    write_ckpt(base_end + j, w_slot).wait()
+
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(1,),
+            in_specs=[
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            scratch_shapes=[
+                pltpu.VMEM((req_ring, ext_len * ch_rows, lanes), extended.dtype),
+                pltpu.VMEM((ring_depth, ntok) + payload, pool.dtype),
+                pltpu.SemaphoreType.DMA((req_ring,)),
+                pltpu.SemaphoreType.DMA((ring_depth,)),
+            ],
+        ),
+        out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
+        input_output_aliases={2: 0},
+        interpret=interpret,
+        name="q38_ple_write_window_ring",
+    )(ids, ext3, pool)
+
+
+def _can_write_window(
+    pool, state_len: int, channels: int, dtype=jnp.bfloat16
+) -> bool:
+    if wrdefer_depth() and not window_ring_enabled():
+        return False
+    lanes = pool.shape[-1]
+    if channels % lanes or (channels // lanes) % 8:
+        return False
+    _, rows = region_rows(pool, state_len * channels, dtype)
+    return rows == state_len * (channels // lanes)
 
 
 def pooled_short_conv(
@@ -267,6 +492,16 @@ def uniform_cond_enabled() -> bool:
     return bool(envs.VLLM_TPU_PLE_UNIFORM_COND)
 
 
+def window_write_enabled() -> bool:
+    """VLLM_TPU_PLE_WINDOW_WRITE: direct extended-window checkpoint DMA."""
+    return bool(envs.VLLM_TPU_PLE_WINDOW_WRITE)
+
+
+def spec_ring_fold_enabled() -> bool:
+    """VLLM_TPU_PLE_SPEC_RING_FOLD: ring-pipelined in-VMEM speculative PLE fold."""
+    return bool(envs.VLLM_TPU_PLE_SPEC_RING_FOLD)
+
+
 def uniform_window_pred(starts: jax.Array, rows: int, window: int) -> jax.Array:
     """True iff every token sits in one of the L <= rows leading rows, each
     holding exactly ``window`` tokens."""
@@ -324,6 +559,7 @@ def pooled_short_conv_speculative(
     state_len: int,
     bounded: int = 0,
     fold: bool = False,
+    interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """PLE history with per-position checkpoints for speculative verification.
 
@@ -338,6 +574,82 @@ def pooled_short_conv_speculative(
     channels = x.shape[-1]
     count, window = ckpt_ids.shape
     token_path = x.shape[0] <= count * window
+    if (
+        not bounded
+        and spec_ring_fold_enabled()
+        and not getattr(envs, "VLLM_TPU_PLE_SKIP_IDLE_ROWS", False)
+        and window > 0
+        and x.shape[0] % window == 0
+    ):
+        from . import ple_spec_ring_fold
+
+        token_count = x.shape[0]
+        rows = token_count // window
+        if 0 < rows <= count and ple_spec_ring_fold.ring_fold_applies(
+            pool,
+            x,
+            weight,
+            rows=rows,
+            window=window,
+            dilation=dilation,
+            state_len=state_len,
+        ):
+            starts_t, ids_t, initial_t, read_ids_t, ckpt_ids_t, windowed_t = (
+                step_request_rows(
+                    token_count, starts, ids, initial, read_ids, ckpt_ids, windowed
+                )
+            )
+            count_t = ckpt_ids_t.shape[0]
+            pred = (
+                (starts_t[0] == 0)
+                & (starts_t[-1] % window == 0)
+                & uniform_window_pred(starts_t, rows, window)
+            )
+
+            def ring_fold_window(pool_arg):
+                return ple_spec_ring_fold.uniform_window_conv_ring_fold(
+                    x,
+                    weight,
+                    pool_arg,
+                    starts_t[: rows + 1],
+                    ids_t[:rows],
+                    initial_t[:rows],
+                    read_ids_t[:rows],
+                    ckpt_ids_t[:rows],
+                    windowed_t[:rows],
+                    dilation=dilation,
+                    interpret=interpret,
+                )
+
+            def stock_fallback(pool_arg):
+                lengths = starts_t[1:] - starts_t[:-1]
+                active = (ids_t > 0) & (lengths > 0)
+                history = read_region(
+                    pool_arg,
+                    read_ids_t,
+                    elements=state_len * channels,
+                    dtype=jnp.bfloat16,
+                ).reshape(count_t, state_len, channels)
+                slots = jnp.where(active, jnp.arange(count_t, dtype=jnp.int32), -1)
+                output, _final = short_conv(
+                    x,
+                    weight,
+                    history,
+                    starts_t,
+                    slots,
+                    initial_t,
+                    dilation=dilation,
+                    request_owned_history=True,
+                )
+                values, targets = token_checkpoints(
+                    x, history, starts_t, initial_t, active, ckpt_ids_t, windowed_t
+                )
+                return (
+                    write_region(pool_arg, values, targets, interpret=interpret),
+                    output,
+                )
+
+            return jax.lax.cond(pred, ring_fold_window, stock_fallback, pool)
     if not bounded and uniform_cond_enabled():
         token_count = x.shape[0]
         rows = token_count // window
@@ -361,6 +673,74 @@ def pooled_short_conv_speculative(
             count = ckpt_ids.shape[0]
             _note_uniform("cond", token_count, count, rows, window)
             pred = uniform_window_pred(starts, rows, window)
+
+            if (window_write_enabled() or window_ring_enabled()) and _can_write_window(
+                pool, state_len, channels, x.dtype
+            ):
+
+                def uniform_window(pool_arg):
+                    history = read_region(
+                        pool_arg,
+                        read_ids[:rows],
+                        elements=state_len * channels,
+                        dtype=jnp.bfloat16,
+                    ).reshape(rows, state_len, channels)
+                    output, extended, targets = _uniform_window_conv_extended(
+                        x,
+                        weight,
+                        history,
+                        starts[: rows + 1],
+                        ids[:rows],
+                        initial[:rows],
+                        ckpt_ids[:rows],
+                        windowed[:rows],
+                        dilation=dilation,
+                    )
+                    if window_ring_enabled():
+                        written = write_region_window_ring(
+                            pool_arg,
+                            extended,
+                            targets,
+                            state_len=state_len,
+                            depth=max(16, wrdefer_depth()),
+                        )
+                    else:
+                        written = write_region_window(
+                            pool_arg,
+                            extended,
+                            targets,
+                            state_len=state_len,
+                        )
+                    return written, output
+
+                def stock_window(pool_arg):
+                    lengths = starts[1:] - starts[:-1]
+                    active = (ids > 0) & (lengths > 0)
+                    history = read_region(
+                        pool_arg,
+                        read_ids,
+                        elements=state_len * channels,
+                        dtype=jnp.bfloat16,
+                    ).reshape(count, state_len, channels)
+                    slots = jnp.where(
+                        active, jnp.arange(count, dtype=jnp.int32), -1
+                    )
+                    output, _final = short_conv(
+                        x,
+                        weight,
+                        history,
+                        starts,
+                        slots,
+                        initial,
+                        dilation=dilation,
+                        request_owned_history=True,
+                    )
+                    values, targets = token_checkpoints(
+                        x, history, starts, initial, active, ckpt_ids, windowed
+                    )
+                    return write_region(pool_arg, values, targets), output
+
+                return jax.lax.cond(pred, uniform_window, stock_window, pool)
 
             def uniform(_):
                 history = read_region(
@@ -414,6 +794,31 @@ def pooled_short_conv_speculative(
         starts, ids, initial = starts[: rows + 1], ids[:rows], initial[:rows]
         read_ids, ckpt_ids, windowed = read_ids[:rows], ckpt_ids[:rows], windowed[:rows]
         count = rows
+        if spec_ring_fold_enabled():
+            from . import ple_spec_ring_fold
+
+            if ple_spec_ring_fold.ring_fold_applies(
+                pool,
+                x,
+                weight,
+                rows=count,
+                window=window,
+                dilation=dilation,
+                state_len=state_len,
+            ):
+                return ple_spec_ring_fold.uniform_window_conv_ring_fold(
+                    x,
+                    weight,
+                    pool,
+                    starts,
+                    ids,
+                    initial,
+                    read_ids,
+                    ckpt_ids,
+                    windowed,
+                    dilation=dilation,
+                    interpret=interpret,
+                )
         if fold:
             from . import ple_d14_fold
 
@@ -440,6 +845,33 @@ def pooled_short_conv_speculative(
             history = read_region(
                 pool, read_ids, elements=state_len * channels, dtype=jnp.bfloat16
             ).reshape(count, state_len, channels)
+            if (window_write_enabled() or window_ring_enabled()) and _can_write_window(
+                pool, state_len, channels, x.dtype
+            ):
+                output, extended, targets = _uniform_window_conv_extended(
+                    x,
+                    weight,
+                    history,
+                    starts,
+                    ids,
+                    initial,
+                    ckpt_ids,
+                    windowed,
+                    dilation=dilation,
+                )
+                if window_ring_enabled():
+                    written = write_region_window_ring(
+                        pool,
+                        extended,
+                        targets,
+                        state_len=state_len,
+                        depth=max(16, wrdefer_depth()),
+                    )
+                else:
+                    written = write_region_window(
+                        pool, extended, targets, state_len=state_len
+                    )
+                return written, output
             output, values, targets = uniform_window_conv(
                 x,
                 weight,
@@ -543,10 +975,10 @@ def token_checkpoints(x, history, starts, initial, active, ckpt_ids, windowed):
     return values.reshape(token_count, -1), targets
 
 
-def uniform_window_conv(
+def _uniform_window_conv_extended(
     x, weight, history, starts, ids, initial, ckpt_ids, windowed, *, dilation
 ):
-    """``short_conv`` plus ``token_checkpoints`` for a uniform-window bucket."""
+    """``short_conv`` plus ``extended`` window state & targets for a uniform bucket."""
     token_count, channels = x.shape
     count, window = ckpt_ids.shape
     state_len = history.shape[1]
@@ -573,13 +1005,26 @@ def uniform_window_conv(
     valid = (t < starts[-1]) & active[req]
     output = jnp.where(valid[:, None], output, 0)
 
-    values = jnp.stack(
-        [extended[:, j + 1 : j + 1 + state_len] for j in range(window)], axis=1
-    ).reshape(token_count, state_len * channels)
     win = windowed[req]
     write = valid & jnp.where(win, rel < window, rel == lengths[req] - 1)
     column = jnp.where(win, jnp.clip(rel, 0, window - 1), 0)
     targets = jnp.where(write, ckpt_ids[req, column], 0)
+    return output, extended, targets
+
+
+def uniform_window_conv(
+    x, weight, history, starts, ids, initial, ckpt_ids, windowed, *, dilation
+):
+    """``short_conv`` plus ``token_checkpoints`` for a uniform-window bucket."""
+    token_count, channels = x.shape
+    _count, window = ckpt_ids.shape
+    state_len = history.shape[1]
+    output, extended, targets = _uniform_window_conv_extended(
+        x, weight, history, starts, ids, initial, ckpt_ids, windowed, dilation=dilation
+    )
+    values = jnp.stack(
+        [extended[:, j + 1 : j + 1 + state_len] for j in range(window)], axis=1
+    ).reshape(token_count, state_len * channels)
     return output, values, targets
 
 
@@ -608,12 +1053,16 @@ def wrdefer_depth() -> int:
     return int(envs.VLLM_TPU_PLE_WRDEFER or "0")
 
 
-def write_region(pool, values, ids, *, tok0=0):
+def write_region(pool, values, ids, *, tok0=0, interpret=False):
     """Write unique positive manager IDs; idle/null IDs leave all bytes intact."""
     depth = wrdefer_depth()
+    if window_ring_enabled():
+        depth = max(16, depth)
     if depth:
-        return write_region_ring(pool, values, ids, tok0=tok0, depth=depth)
-    return _write_region_stock(pool, values, ids, tok0=tok0)
+        return write_region_ring(
+            pool, values, ids, tok0=tok0, depth=depth, interpret=interpret
+        )
+    return _write_region_stock(pool, values, ids, tok0=tok0, interpret=interpret)
 
 
 def _note_wrdefer(count: int, ntok: int, depth: int) -> None:
@@ -639,19 +1088,26 @@ def _when(condition):
     return pl.when(condition)
 
 
-def write_region_ring(pool, values, ids, *, tok0=0, depth=4):
+def write_region_ring(pool, values, ids, *, tok0=0, depth=4, interpret=False):
     """``write_region`` with ``depth`` checkpoint DMAs in flight."""
     count, elements = values.shape
     ntok, rows = region_rows(pool, elements, values.dtype)
     assert tok0 + ntok <= pool.shape[1], "state region exceeds its manager page"
     if count == 0:
         return pool
-    depth = max(1, min(int(depth), count))
     lanes = pool.shape[-1]
-    values = jnp.pad(values, ((0, 0), (0, rows * lanes - elements))).reshape(
-        count, rows, lanes
-    )
     payload = tuple(pool.shape[2:])
+    if window_ring_enabled():
+        slot_bytes = (
+            rows * lanes * jnp.dtype(values.dtype).itemsize
+            + ntok * math.prod(payload) * jnp.dtype(pool.dtype).itemsize
+        )
+        max_vmem_depth = max(4, (8 << 20) // max(1, slot_bytes))
+        depth = min(int(depth), max_vmem_depth)
+    depth = max(1, min(int(depth), count))
+    if rows * lanes > elements:
+        values = jnp.pad(values, ((0, 0), (0, rows * lanes - elements)))
+    values = values.reshape(count, rows, lanes)
     _note_wrdefer(count, ntok, depth)
 
     def kernel(indices, source, old, target, staged, encoded, rsem, wsem):
@@ -724,6 +1180,7 @@ def write_region_ring(pool, values, ids, *, tok0=0, depth=4):
         ),
         out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
         input_output_aliases={2: 0},
+        interpret=interpret,
         name="q38_ple_wrdefer",
     )(ids, values, pool)
 

@@ -91,6 +91,7 @@ class GDNParams:
     conv_stage: bool = False
     head_major: bool = False
     vec_rec: bool = False
+    vec_small: bool = False
     gate: str = "silu"
     in_scaled: bool = True
     out_scaled: bool = True
@@ -111,6 +112,8 @@ class GDNTunables:
     gdn_head_major: bool = False
     # Vectorized conv_step and recurrence across GDN heads (VLLM_TPU_MK_GDN_VEC_REC)
     vec_rec: bool = False
+    # Vectorized VREG-resident GDN recurrence under KERN_REC_SKIP & B=4 (Row #32)
+    vec_small: bool = False
 
     # `exact`: moving the field keeps hidden states and caches bit-identical
     # (scheduling only); `approx`: changes or may change the arithmetic.
@@ -120,6 +123,7 @@ class GDNTunables:
         "conv_stage": "approx",  # fused-path conv staging
         "gdn_head_major": "approx",  # head-major state update (reassociates)
         "vec_rec": "approx",  # vectorized conv_step and recurrence
+        "vec_small": "approx",  # VREG-resident vectorized verify recurrence
     }
 
 
@@ -198,7 +202,7 @@ def derive_params(
     CR = round_up(3 * B, 8)
     HR = round_up(3 + T, 8)
 
-    ngdn = plan.module_layer_counts.get(name, 0)
+    ngdn = plan.module_layer_counts.get(name, 0) if plan is not None else 0
     GCH = (
         (ex.WIDE or bool(cache_exec(ex).GPR))
         and tt.gdn_rows > 0
@@ -324,6 +328,7 @@ def derive_params(
         conv_stage=bool(tt.conv_stage),
         head_major=bool(tt.gdn_head_major),
         vec_rec=bool(tt.vec_rec),
+        vec_small=bool(tt.vec_small),
         gate=eff_gate,
         in_scaled=bool(in_scaled),
         out_scaled=bool(out_scaled),
@@ -340,6 +345,10 @@ def checked_pool_layout(
     the pools, so the slot geometry must come from the pool backend's
     layout; raise `MegakernelConfigError` when it can't serve this module.
     """
+    if plan is None:
+        raise MegakernelConfigError(
+            "GDN in-kernel pool I/O needs a StreamPlan with a pool backend"
+        )
     pb = plan.model_spec.cache_backend
     if pb is None or pb.layout is None:
         raise MegakernelConfigError(

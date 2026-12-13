@@ -103,7 +103,7 @@ class QSAFullBlock(Block):
         return [SmallField("qsa_qn", g.HD), SmallField("qsa_kn", g.HD)]
 
     def outputs(self, g: Any, ex: ExecSpec) -> list[StateDecl]:
-        return [StateDecl(KV_NEW, (ex.M, 2 * g.HD), BF16, "w")]
+        return [StateDecl(KV_NEW, (ex.MB, 2 * g.HD), BF16, "w")]
 
     def host_update_states(
         self,
@@ -119,11 +119,11 @@ class QSAFullBlock(Block):
     def extra_inputs(self, g: Any, ex: ExecSpec) -> list[ExtraInput]:
         return [
             ExtraInput(POOL, "hbm"),
-            ExtraInput(PAGES, "smem", (ex.M, self.budget + 1), I32),
-            ExtraInput(KV_LEN, "smem", (ex.M,), I32),
+            ExtraInput(PAGES, "smem", (ex.MB, self.budget + 1), I32),
+            ExtraInput(KV_LEN, "smem", (ex.MB,), I32),
             ExtraInput(OFFSET, "smem", (1,), I32),
             ExtraInput(SCALES, "smem", (2,), F32),
-            ExtraInput(ROPE, "hbm", (ex.M, 128), F32),
+            ExtraInput(ROPE, "hbm", (ex.MB, 128), F32),
         ]
 
     def shared_widths(self, g: Any, ex: ExecSpec) -> dict[str, int]:

@@ -50,3 +50,13 @@ def short_request_prefix_tokens(
     short = (lengths >= 1) & (lengths <= max_request_tokens) & (starts[1:] <= capacity)
     count = jnp.sum(jnp.cumprod(short.astype(jnp.int32)))
     return starts[count] - starts[0]
+
+
+def short_request_prefix_count(
+    starts: jax.Array,
+    max_request_tokens: int = SHORT_REQUEST_MAX_TOKENS,
+) -> jax.Array:
+    """Count leading requests with 1..max_request_tokens query tokens."""
+    lengths = jnp.diff(starts)
+    short = (lengths >= 1) & (lengths <= max_request_tokens)
+    return jnp.sum(jnp.cumprod(short.astype(jnp.int32)))

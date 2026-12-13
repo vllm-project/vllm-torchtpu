@@ -36,10 +36,11 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
-from vllm_torchtpu.megakernel.core.ops import I32
+from vllm_torchtpu.megakernel.core.ops import BF16, F32, I32
 from vllm_torchtpu.megakernel.core.spec import ScratchReq, StateDecl
 
 from . import union_attn as ua
+from .indexer import exclusive_prefix
 from .qsa_full_idx import (
     QSAFullStepGroupIdxBlock,
     QSAFullStepGroupIdxQxBlock,
@@ -73,6 +74,40 @@ def block_layers(sp: Any, name: str) -> int:
     n, rem = divmod(int(sp.L), int(sp.period))
     c = int(sp.branch_counts[b])
     return n * c + min(c, max(0, rem - int(sum(sp.branch_counts[:b]))))
+
+
+def _sink_ids_prologue(sel: jax.Array, consts: tuple) -> tuple:
+    """ID-only variant of `_union_prologue` for `l47_sink` (`sel` bool `[S, 128]`),
+    omitting the unused `codeb` conversion."""
+    U, Us, _, _, _ = consts
+    S = sel.shape[0]
+    P = jnp.dot(sel.astype(F32).astype(BF16), U, preferred_element_type=F32)
+    c_row = jnp.transpose(jnp.broadcast_to(P[:, 127:128], (S, 128)))[0:1, :]
+    O_row = exclusive_prefix(c_row, Us)
+    E_row = O_row + c_row
+    Pb = P.astype(BF16)
+    n = jnp.sum(sel.astype(I32), axis=(0, 1), keepdims=True)
+    return E_row, O_row, Pb, n
+
+
+def _sink_ids_pass(pro: tuple, consts: tuple, j0: int) -> jax.Array:
+    """ID-only variant of `_union_pass` at `[j0, j0 + W)`: skips the unused `[W, S] x
+    [S, 128]` `Cg = jnp.dot(oh, codeb)` matmul and `code_j` reduction while computing
+    bit-identical `ids`."""
+    _, _, jcol0, srow, _ = consts
+    E_row, O_row, Pb, n = pro
+    W = jcol0.shape[0]
+    jcol = jcol0 + j0
+    jf = jcol.astype(F32)
+    r_j = jnp.sum((E_row <= jf).astype(I32), axis=1, keepdims=True)
+    hit = srow == r_j
+    oh = hit.astype(F32).astype(BF16)
+    Pg = jnp.dot(oh, Pb, preferred_element_type=F32)
+    O_rj = jnp.sum(jnp.where(hit, O_row, 0.0), axis=1, keepdims=True)
+    lane_j = jnp.sum((Pg <= jf - O_rj).astype(I32), axis=1, keepdims=True)
+    live = jcol < n
+    ids = jnp.where(live, r_j * 128 + lane_j, 0).astype(F32)
+    return jnp.transpose(jnp.broadcast_to(ids, (W, 128)))[0:1, :].astype(I32)
 
 
 class _L47SinkMixin:
@@ -155,6 +190,42 @@ class _L47SinkMixin:
             jax.lax.broadcasted_iota(I32, (S, 128), 1)
         )
         i = q - self._run(ctx) * npr if self.shard_index else q
+        if getattr(self, "select_opt", False):
+
+            @pl.when(ctx._l47_last)
+            def _():
+                prev_c = None
+                for t in range(T):
+                    r = q * T + t
+                    nvr = scr["qi_nv"][r][:, :1]
+                    b = jnp.where(
+                        lid < nvr,
+                        pltpu.bitcast(scr["qi_s"][t].reshape(S, 128), I32),
+                        -1,
+                    )
+                    th, tm = scr["qi_th"][r][:, :1], scr["qi_tm"][r][:, :1]
+                    ov = nvr > K
+                    sel = (ov & ((b > th) | ((b == th) & (lid <= tm)))) | (
+                        ~ov & (b >= 0)
+                    )
+                    pro = _sink_ids_prologue(sel, consts)
+                    chunks = [
+                        (j0, _sink_ids_pass(pro, consts, j0)) for j0 in range(0, K, W)
+                    ]
+                    if prev_c is not None:
+                        prev_c.wait()
+                    for j0, ids in chunks:
+                        scr["qs_row"][0, :, pl.ds(j0, W)] = ids
+                    prev_c = pltpu.make_async_copy(
+                        scr["qs_row"],
+                        ctx.O[SINK_IDS].at[pl.ds(i * T + t, 1)],
+                        scr["qs_sem"].at[0],
+                    )
+                    prev_c.start()
+                if prev_c is not None:
+                    prev_c.wait()
+
+            return
 
         @pl.when(ctx._l47_last)
         def _():

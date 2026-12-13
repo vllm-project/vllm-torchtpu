@@ -24,10 +24,83 @@ from jax.experimental.pallas import tpu as pltpu
 
 from .context import MoEEmit
 from .dedup import dedup_ecopy, dedup_local, dedup_local_vec, dedup_vec
-from .kern_route import kern_route_list, kern_route_vec
-from .ring import fetch_e, fetch_loop
+from .kern_route import (
+    kern_route_list,
+    kern_route_vec,
+    kern_route_vec_vpu,
+    row52_async_route_active,
+)
+from .ring import fetch_e, fetch_loop, fetch_loop_experts
 from .rowbucket import rb_tables
 from .topk import route_topk
+
+
+def can_overlap_small_batch_route(m: MoEEmit) -> bool:
+    """True when `route_dma` + `route_fetch` can overlap with `moe_shared`."""
+    mp = m.mp
+    if not (
+        mp.small_batch_sparse
+        and not mp.RB
+        and not mp.ECOPY
+        and not m.dbg.forced_routing
+    ):
+        return False
+    if kern_route_vec(m):
+        return row52_async_route_active(m.ex)
+    return bool(mp.dedup_vec)
+
+
+def route_start_async(m: MoEEmit, l_idx: Any, p8: Any) -> Any:
+    """Run `route_topk` on VPU and launch async `hitv[0:8] -> hits[0:8]` DMA."""
+    ex, mp, scr, sc = m.ex, m.mp, m.scr, m.sc
+    R = ex.R
+    E, EXTRA = mp.E, mp.EXTRA
+    slot_ec = l_idx % 2
+    NCP = R * EXTRA
+    MROW = E // 128
+    with sc("route_topk", 3):
+        route_topk(m, p8, p8, False, slot_ec, NCP, MROW)
+    if kern_route_vec(m):
+        kern_route_vec_vpu(m)
+    with sc("route_dma_start", 3):
+        cp = pltpu.make_async_copy(
+            scr["hitv"].at[pl.ds(0, 8)],
+            scr["hits"].at[pl.ds(0, 8)],
+            scr["misc_sem"],
+        )
+        cp.start()
+    return cp
+
+
+def route_finish_and_fetch(m: MoEEmit, l_idx: Any, cp: Any) -> Any:
+    """Finish `route_dma`, copy `n_hit` hits, and issue first active expert DMAs."""
+    mp, scr, sc, skip = m.mp, m.scr, m.sc, m.skip
+    NBE, TE = mp.NBE, mp.TE
+    with sc("route_dma_wait", 3):
+        cp.wait()
+    n_hit = dedup_local_vec(m)
+    if "experts" in skip:
+        n_hit = jnp.int32(0)
+    scr["st"][0] = n_hit * TE
+    with sc("route_fetch", 3):
+        if mp.stack_e:
+            for k in range(NBE):
+
+                @pl.when(k < n_hit * TE)
+                def _(k=k):
+                    fetch_e(m, k, l_idx)
+        elif mp.NBE % mp.TE == 0:
+            fetch_loop_experts(m, n_hit, l_idx)
+        elif mp.unroll and mp.group_rel:
+            fetch_loop(m, jnp.minimum(NBE, n_hit * TE), l_idx)
+        else:
+            lax.fori_loop(
+                0,
+                jnp.minimum(NBE, n_hit * TE),
+                lambda k, _: (fetch_e(m, k, l_idx), 0)[1],
+                0,
+            )
+    return n_hit
 
 
 def route(m: MoEEmit, l_idx: Any, p8: Any) -> Any:
@@ -122,7 +195,9 @@ def route(m: MoEEmit, l_idx: Any, p8: Any) -> Any:
                 def _(k=k):
                     fetch_e(m, k, l_idx)
         else:
-            if mp.unroll and mp.group_rel:
+            if mp.small_batch_sparse and not mp.ECOPY and mp.NBE % mp.TE == 0:
+                fetch_loop_experts(m, n_hit, l_idx)
+            elif mp.unroll and mp.group_rel:
                 fetch_loop(m, jnp.minimum(NBE, n_hit * TE), l_idx)
             else:
                 lax.fori_loop(

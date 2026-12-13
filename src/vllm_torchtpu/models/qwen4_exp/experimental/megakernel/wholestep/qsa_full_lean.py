@@ -209,9 +209,9 @@ class _ProbeMixin:
         if self.union_probe:
             out = out + [
                 StateDecl(
-                    DBG_UNION, (ex.M // ex.T, 1, self._probe_width(ex)), I32, "w"
+                    DBG_UNION, (ex.MB // ex.T, 1, self._probe_width(ex)), I32, "w"
                 ),
-                StateDecl(DBG_ROWS, (ex.M, 1, 256), I32, "w"),
+                StateDecl(DBG_ROWS, (ex.MB, 1, 256), I32, "w"),
             ]
         return out
 
@@ -455,7 +455,7 @@ class _LeanMixin(_ProbeMixin):
         ctx._xua_slab_l = None
         self._issue_slab(ctx, l).wait()
         ui.prep(
-            nreq=ex.MB // ex.T,
+            nreq=self._active_nreq(ex),
             union_ids=lambda q: union(q)[0],
             n_union=lambda q: scr["qu_n"][q, rk],
             slab=scr["qx_slab"],
@@ -555,15 +555,19 @@ class _LeanMixin(_ProbeMixin):
             c.start()
         for c in cps:
             c.wait()
-        if self.loop_requests:
+        n_act = self._active_nreq(ctx.ex)
+        if self.loop_requests and not (self.small_batch and n_act <= 2):
 
             def body(q: Any, carry: Any) -> Any:
                 self._new_group_one(ctx, q, scr["qc_irq"][q])
                 return carry
 
-            jax.lax.fori_loop(0, nreq, body, 0)
+            jax.lax.fori_loop(0, n_act, body, 0)
+        elif self.loop_requests:
+            for q in range(n_act):
+                self._new_group_one(ctx, q, scr["qc_irq"][q])
         else:
-            for q in range(nreq):
+            for q in range(n_act):
                 self._new_group_one(ctx, q, raw[q * T : (q + 1) * T])
         for c in self._new_group_outs(ctx, l):
             c.start()
@@ -592,7 +596,7 @@ class _LeanMixin(_ProbeMixin):
     def _each_slot(self, fn: Any, nreq: int) -> None:
         """`fn(q)` for every slot: a fori_loop with `loop_requests` (traced q), else
         static."""
-        if self.loop_requests:
+        if self.loop_requests and not (self.small_batch and nreq <= 2):
 
             def body(q: Any, carry: Any) -> Any:
                 fn(q)
@@ -609,7 +613,7 @@ class _LeanMixin(_ProbeMixin):
         tables
         are loaded)."""
         self._each_slot(
-            lambda q: self._recent_copy(ctx, l, q).start(), ctx.ex.MB // ctx.ex.T
+            lambda q: self._recent_copy(ctx, l, q).start(), self._active_nreq(ctx.ex)
         )
 
     @_scoped("qsa_recent")
@@ -619,7 +623,7 @@ class _LeanMixin(_ProbeMixin):
         one copy's bytes arrived, not which copy (out-of-order completion; per-slot
         wait-then-read fails under
         on_wait DMAs, which complete pending copies last-in first-out)."""
-        n = ctx.ex.MB // ctx.ex.T
+        n = self._active_nreq(ctx.ex)
         self._each_slot(lambda q: self._recent_copy(ctx, l, q).wait(), n)
         self._each_slot(lambda q: self._recent_one(ctx, l, q), n)
 
@@ -1023,7 +1027,12 @@ class _LeanMixin(_ProbeMixin):
                 )
             return carry
 
-        jax.lax.fori_loop(0, nreq, unpack, 0)
+        n_act = self._active_nreq(ex)
+        if self.small_batch and n_act <= 2:
+            for q in range(n_act):
+                unpack(q, 0)
+        else:
+            jax.lax.fori_loop(0, n_act, unpack, 0)
 
     # ------------------------------------------------------------ attention
     def _attend_body(self, ctx: Any, l: Any, zeros: tuple) -> list[jax.Array]:  # noqa: E741
@@ -1039,6 +1048,7 @@ class _LeanMixin(_ProbeMixin):
             return super()._attend_body(ctx, l, zeros)
         ex, scr, g, T = ctx.ex, ctx.scr, ctx.g, ctx.ex.T
         nh, KU, nreq = self.nh(g, ex), self._union_width(ex), ex.MB // ex.T
+        n_act = self._active_nreq(ex)
         rows = jax.lax.broadcasted_iota(I32, (ex.MB, 1), 0)
         srow = jax.lax.broadcasted_iota(I32, (1, 8), 1)
         scol = jax.lax.broadcasted_iota(I32, (8, 1), 0)
@@ -1095,10 +1105,12 @@ class _LeanMixin(_ProbeMixin):
                     for c in ucopies(q, b):
                         c.wait()
 
-                    @pl.when(q + 1 < nreq)
-                    def _():
-                        for c in ucopies(q + 1, 1 - b):
-                            c.start()
+                    if not (self.small_batch and n_act <= 1):
+
+                        @pl.when(q + 1 < n_act)
+                        def _():
+                            for c in ucopies(q + 1, 1 - b):
+                                c.start()
 
                     ids = scr["qu_rowb"].at[pl.ds(b, 1)]
                 else:
@@ -1218,7 +1230,9 @@ class _LeanMixin(_ProbeMixin):
                     outs[h] = jnp.where(rows == r, res[t][h : h + 1], outs[h])
             return tuple(outs)
 
-        return list(jax.lax.fori_loop(0, nreq, req, zeros))
+        if self.small_batch and n_act == 1:
+            return list(req(0, zeros))
+        return list(jax.lax.fori_loop(0, n_act, req, zeros))
 
     # q38 L1-SELLOOP begin: the owned-slot selection loop (VLLM_TPU_MK_SELECT_OWNED 1 /
     # 2, default off). Appended to the
@@ -1247,8 +1261,10 @@ class _LeanMixin(_ProbeMixin):
                 and self._br
                 and not self.compressed_dcp
             ), (
-                "select_owned needs loop_requests, shard_index and slot_batch (parts "
-                "newgrp + recent)",
+                (
+                    "select_owned needs loop_requests, shard_index and slot_batch "
+                    "(parts newgrp + recent)"
+                ),
                 self.loop_requests,
                 self.shard_index,
                 self._bg,

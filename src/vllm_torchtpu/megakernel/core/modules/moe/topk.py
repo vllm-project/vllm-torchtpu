@@ -20,6 +20,7 @@ from typing import Any
 import jax.numpy as jnp
 from jax import lax
 
+from ...live_rows import live_on, log_moe_live, row_live
 from ...ops import BF16, F32, I32
 from .context import MoEEmit
 from .params import DEDUP_BIG
@@ -86,7 +87,9 @@ def topk_rows_on_lanes(
     return ids, sel
 
 
-def dedup_rows_vec(ids: Any, B: Any, TOPK: int, base: Any, ER: int) -> Any:
+def dedup_rows_vec(
+    ids: Any, B: Any, TOPK: int, base: Any, ER: int, row_mask: Any = None
+) -> Any:
     """Vectorized `dedup_local` (EP, no redundant copies): `[8, 128]` int32 rows.
 
     `ids[b, k]` (`b < B`, `k < TOPK`) is row `b`'s k-th expert. Row 0 lane `r`
@@ -101,8 +104,13 @@ def dedup_rows_vec(ids: Any, B: Any, TOPK: int, base: Any, ER: int) -> Any:
     first_k = jnp.full((mr, 128), big, I32)
     for k in reversed(range(TOPK)):
         first_k = jnp.where(ids[:, k : k + 1] == tgt, k, first_k)
+    valid_row = (
+        row < B
+        if row_mask is None
+        else jnp.logical_and(row < B, row_mask != 0)
+    )
     pos = jnp.where(
-        jnp.logical_and(first_k < big, row < B), row * TOPK + first_k, big
+        jnp.logical_and(first_k < big, valid_row), row * TOPK + first_k, big
     ).astype(F32)
     fp = jnp.min(pos, axis=0, keepdims=True)  # [1, 128] first pick per slot
     lane1 = lax.broadcasted_iota(I32, (1, 128), 1)
@@ -214,7 +222,17 @@ def route_topk(
         meta = jnp.where(lane_r < NCP, res[0:1] * 32.0 + res[1:2], res[2:3])
         scr["hitv"][MROW : MROW + 1, :] = meta.astype(I32)
     elif mp.dedup_vec:
-        scr["hitv"][0:8, :] = dedup_rows_vec(ids, n_valid, TOPK, m.me * ER, ER)
+        rmask = None
+        if live_on(ctx):
+            log_moe_live(ex)
+            r2 = lax.broadcasted_iota(I32, (MR, 128), 0)
+            rmask = jnp.zeros((MR, 128), I32)
+            for b in range(B):
+                on_b = jnp.where(row_live(ctx, b), 1, 0).astype(I32)
+                rmask = jnp.where(r2 == b, on_b, rmask)
+        scr["hitv"][0:8, :] = dedup_rows_vec(
+            ids, n_valid, TOPK, m.me * ER, ER, row_mask=rmask
+        )
     else:
         scr["hitv"][...] = ids
     wsel = jnp.where(sel, p8, 0.0)

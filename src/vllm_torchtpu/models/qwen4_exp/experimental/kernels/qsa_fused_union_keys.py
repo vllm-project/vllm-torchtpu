@@ -29,6 +29,8 @@ from .. import envs
 ENV = "VLLM_TPU_QSA_DECODE_FUSED_UNION"
 ISSUE_ENV = "VLLM_TPU_QSA_DECODE_FUSED_UNION_ISSUE"
 THREADS_ENV = "VLLM_TPU_QSA_DECODE_FUSED_UNION_THREADS"
+BURST_ZERO_ENV = "VLLM_TPU_QSA_UNION_BURST_ZERO"
+FAST_ISSUE_ENV = "VLLM_TPU_QSA_UNION_FAST_ISSUE"
 ISSUES = ("serial", "overlap")
 
 
@@ -50,9 +52,16 @@ def threads() -> int:
     return 2
 
 
+def burst_zero() -> bool:
+    return bool(envs.VLLM_TPU_QSA_UNION_BURST_ZERO)
+
+
+def fast_issue() -> bool:
+    return bool(envs.VLLM_TPU_QSA_UNION_FAST_ISSUE)
+
+
 def compile_factors() -> dict[str, str]:
-    """Compile-key factors: ``{}`` when off; the lever and issue keys when on,
-    plus the threads key when it is 2."""
+    """Compile-key factors: ``{}`` when off; active keys when on."""
     issue_value = issue()  # validate even when off
     threads_value = threads()
     if not enabled():
@@ -60,4 +69,8 @@ def compile_factors() -> dict[str, str]:
     factors = {ENV: "1", ISSUE_ENV: issue_value}
     if threads_value != 1:
         factors[THREADS_ENV] = str(threads_value)
+    if burst_zero():
+        factors[BURST_ZERO_ENV] = "1"
+    if fast_issue():
+        factors[FAST_ISSUE_ENV] = "1"
     return factors

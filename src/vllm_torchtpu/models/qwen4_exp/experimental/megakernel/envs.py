@@ -229,9 +229,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MK_UNION_UNPACK": env_bool("VLLM_TPU_MK_UNION_UNPACK"),
     # Whole-step QSA with union_attn=True: skip dead per-row compact_row,
     # qi_id/qi_ids scratch, and shrink sharded selection exchange width 5x.
-    "VLLM_TPU_MK_UNION_SKIP_ROWCOMPACT": env_bool(
-        "VLLM_TPU_MK_UNION_SKIP_ROWCOMPACT"
-    ),
+    "VLLM_TPU_MK_UNION_SKIP_ROWCOMPACT": env_bool("VLLM_TPU_MK_UNION_SKIP_ROWCOMPACT"),
     "VLLM_TPU_MK_SLOT_BATCH": env_bool("VLLM_TPU_MK_SLOT_BATCH"),
     "VLLM_TPU_MK_SCORE_CHUNK": env_with_choices(
         "VLLM_TPU_MK_SCORE_CHUNK", "0", ["0", "32", "64", "128"]
@@ -248,7 +246,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Radix-2 selection thresholds over the visible chunk classes only (HXSCAN,
     # `qsa_full_idx.thresholds_radix2_bounded`; needs SELECT_RADIX=2). Exact.
     "VLLM_TPU_MK_SCAN_BOUND": env_with_choices(
-        "VLLM_TPU_MK_SCAN_BOUND", "0", ["0", "1"]
+        "VLLM_TPU_MK_SCAN_BOUND", "0", ["0", "1", "2"]
     ),
     "VLLM_TPU_MK_UNION_QSPLIT": env_with_choices(
         "VLLM_TPU_MK_UNION_QSPLIT", "0", ["0", "1", "2"]
@@ -289,12 +287,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_HXG_SINK_LAYOUT": env_with_choices(
         "VLLM_TPU_HXG_SINK_LAYOUT", "0", ["0", "1"]
     ),
-    "VLLM_TPU_HXG_GDN_META": env_with_choices(
-        "VLLM_TPU_HXG_GDN_META", "0", ["0", "1"]
-    ),
-    "VLLM_TPU_HXG_PLE_ONE": env_with_choices(
-        "VLLM_TPU_HXG_PLE_ONE", "0", ["0", "1"]
-    ),
+    "VLLM_TPU_HXG_GDN_META": env_with_choices("VLLM_TPU_HXG_GDN_META", "0", ["0", "1"]),
+    "VLLM_TPU_HXG_PLE_ONE": env_with_choices("VLLM_TPU_HXG_PLE_ONE", "0", ["0", "1"]),
     # HXSMALL (GLUE_TRIM, LEAN_DRAFT, VERIFY_FUSE, AR0ST, RUNNER_HOIST; default "0",
     # hashed). See `hxsmall.py`.
     "VLLM_TPU_HXS_GLUE_TRIM": env_with_choices(
@@ -337,9 +331,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # onto a single uint8 slab via pool_alias.view (zero extra DMA waits).
     "VLLM_TPU_MK_SCRATCH_ALIAS": env_bool("VLLM_TPU_MK_SCRATCH_ALIAS"),
     # Largest whole-step bucket (rows): default 96, at most 128; 0 = default.
-    "VLLM_TPU_MK_WHOLE_MAX_ROWS": env_nonnegative_int(
-        "VLLM_TPU_MK_WHOLE_MAX_ROWS", 96
-    ),
+    "VLLM_TPU_MK_WHOLE_MAX_ROWS": env_nonnegative_int("VLLM_TPU_MK_WHOLE_MAX_ROWS", 96),
     # Main-KV DCP > 1 whole-step buckets of 128+ rows: drop one expert ring
     # slot (nbe - 1) unless single-slot HIER=4 AR2D is active.
     "VLLM_TPU_MK_WHOLE_DCP_TRIM_NBE": env_bool("VLLM_TPU_MK_WHOLE_DCP_TRIM_NBE"),
@@ -447,6 +439,63 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MK_STEP_MIX_INTERVAL_S": env_float(
         "VLLM_TPU_MK_STEP_MIX_INTERVAL_S", 10.0
     ),
+    "VLLM_TPU_MTP_DRAFT_FAST_QSA": env_bool(
+        "VLLM_TPU_MTP_DRAFT_FAST_QSA", default=False
+    ),
+    "VLLM_TPU_MK_QSA_SELECT_OPT": env_bool("VLLM_TPU_MK_QSA_SELECT_OPT"),
+    "VLLM_TPU_MK_QSA_SMALL_BATCH": env_bool("VLLM_TPU_MK_QSA_SMALL_BATCH"),
+    "VLLM_TPU_MK_SMALL_BATCH_MB8": env_bool("VLLM_TPU_MK_SMALL_BATCH_MB8"),
+    "VLLM_TPU_MK_SMALL_BATCH_SPARSE_MOE": env_bool(
+        "VLLM_TPU_MK_SMALL_BATCH_SPARSE_MOE"
+    ),
+    "VLLM_TPU_MK_SMALL_AR_ONESHOT_MAX_B": env_nonnegative_int(
+        "VLLM_TPU_MK_SMALL_AR_ONESHOT_MAX_B", 0
+    ),
+    "VLLM_TPU_MK_GDN_VEC_SMALL": env_bool("VLLM_TPU_MK_GDN_VEC_SMALL"),
+    "VLLM_TPU_MK_MOE_EP_OVERLAP": env_bool("VLLM_TPU_MK_MOE_EP_OVERLAP"),
+    "VLLM_TPU_MK_QSA_TWIN_CHUNKS": env_bool(
+        "VLLM_TPU_MK_QSA_TWIN_CHUNKS", default=False
+    ),
+    "VLLM_TPU_MK_HC_MIXER_FUSED": env_bool("VLLM_TPU_MK_HC_MIXER_FUSED", default=False),
+    "VLLM_TPU_MK_SCATTER_DUAL_CORE": env_bool(
+        "VLLM_TPU_MK_SCATTER_DUAL_CORE", default=False
+    ),
+    "VLLM_TPU_MK_SCATTER_BF16_TRIM": env_bool(
+        "VLLM_TPU_MK_SCATTER_BF16_TRIM", default=False
+    ),
+    "VLLM_TPU_MK_WHOLESTEP_BS4_FAST": env_bool(
+        "VLLM_TPU_MK_WHOLESTEP_BS4_FAST", default=False
+    ),
+    "VLLM_TPU_MK_WHOLESTEP_ROW52_FAST": env_bool(
+        "VLLM_TPU_MK_WHOLESTEP_ROW52_FAST", default=False
+    ),
+    "VLLM_TPU_MK_WHOLESTEP_ROW52B_FAST": env_bool(
+        "VLLM_TPU_MK_WHOLESTEP_ROW52B_FAST", default=False
+    ),
+    "VLLM_TPU_MK_ROW52_MOE": env_bool("VLLM_TPU_MK_ROW52_MOE", default=False),
+    "VLLM_TPU_MK_ROW52_WRITE_ALL": env_bool(
+        "VLLM_TPU_MK_ROW52_WRITE_ALL", default=False
+    ),
+    "VLLM_TPU_MK_ROW52_UNION_ATTN": env_bool(
+        "VLLM_TPU_MK_ROW52_UNION_ATTN", default=False
+    ),
+    "VLLM_TPU_MK_ROW52_HC_SEG_SCATTER": env_bool(
+        "VLLM_TPU_MK_ROW52_HC_SEG_SCATTER", default=False
+    ),
+    "VLLM_TPU_MK_WHOLESTEP_ROW53_FAST": env_bool(
+        "VLLM_TPU_MK_WHOLESTEP_ROW53_FAST", default=False
+    ),
+    "VLLM_TPU_MK_ROW53_BATCHED8": env_bool("VLLM_TPU_MK_ROW53_BATCHED8", default=False),
+    "VLLM_TPU_MK_WHOLESTEP_ROW54_FAST": env_bool(
+        "VLLM_TPU_MK_WHOLESTEP_ROW54_FAST", default=False
+    ),
+    "VLLM_TPU_C128_ROW53_FAST": env_bool("VLLM_TPU_C128_ROW53_FAST", default=False),
+    "VLLM_TPU_MK_WHOLESTEP_B96_FAST": env_bool(
+        "VLLM_TPU_MK_WHOLESTEP_B96_FAST", default=False
+    ),
+    "VLLM_TPU_B128_HC_DECODE_SAFE": env_bool(
+        "VLLM_TPU_B128_HC_DECODE_SAFE", default=False
+    ),
     "CDK_OUTPUT_DIR": env_str("CDK_OUTPUT_DIR", "/tmp/cdk_output"),
 }
 
@@ -496,7 +545,32 @@ _COMPILE_KEY_IGNORED = frozenset(
 )
 _COMPILE_KEY_OMIT_WHEN_FALSE = frozenset(
     {
+        "VLLM_TPU_B128_HC_DECODE_SAFE",
+        "VLLM_TPU_C128_ROW53_FAST",
+        "VLLM_TPU_MK_GDN_VEC_SMALL",
+        "VLLM_TPU_MK_HC_MIXER_FUSED",
         "VLLM_TPU_MK_L47_SINK_OFF",
+        "VLLM_TPU_MK_MOE_EP_OVERLAP",
+        "VLLM_TPU_MK_QSA_SELECT_OPT",
+        "VLLM_TPU_MK_QSA_SMALL_BATCH",
+        "VLLM_TPU_MK_QSA_TWIN_CHUNKS",
+        "VLLM_TPU_MK_ROW52_HC_SEG_SCATTER",
+        "VLLM_TPU_MK_ROW52_MOE",
+        "VLLM_TPU_MK_ROW52_UNION_ATTN",
+        "VLLM_TPU_MK_ROW52_WRITE_ALL",
+        "VLLM_TPU_MK_ROW53_BATCHED8",
+        "VLLM_TPU_MK_SCATTER_BF16_TRIM",
+        "VLLM_TPU_MK_SCATTER_DUAL_CORE",
+        "VLLM_TPU_MK_SMALL_AR_ONESHOT_MAX_B",
+        "VLLM_TPU_MK_SMALL_BATCH_MB8",
+        "VLLM_TPU_MK_SMALL_BATCH_SPARSE_MOE",
+        "VLLM_TPU_MK_WHOLESTEP_B96_FAST",
+        "VLLM_TPU_MK_WHOLESTEP_BS4_FAST",
+        "VLLM_TPU_MK_WHOLESTEP_ROW52B_FAST",
+        "VLLM_TPU_MK_WHOLESTEP_ROW52_FAST",
+        "VLLM_TPU_MK_WHOLESTEP_ROW53_FAST",
+        "VLLM_TPU_MK_WHOLESTEP_ROW54_FAST",
+        "VLLM_TPU_MTP_DRAFT_FAST_QSA",
     }
 )
 
@@ -516,6 +590,8 @@ def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
             val = getter()
             if name in _COMPILE_KEY_OMIT_WHEN_FALSE and not val:
                 continue
+            if name == "VLLM_TPU_MEGAKERNEL" and isinstance(val, str):
+                val = val.replace(";", ",")
             factors[name] = val
         except Exception:  # the reference skipped (and logged) an unparseable value
             continue

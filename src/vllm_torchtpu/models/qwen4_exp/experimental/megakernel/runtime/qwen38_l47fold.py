@@ -126,13 +126,14 @@ def wrap_call(
     dcp: int,
     gather: bool,
     budget: int,
+    n_norm_args: int | None = None,
 ) -> tuple[Any, tuple[Any, ...], tuple[Any, ...], tuple[int, ...]]:
     """Wrap ``build_wholestep_call``'s callable so its third output
     (``qsa_l47_sink_ids``) is gathered across TP and expanded to layer 47's stock
     ``selected`` ``[R * B, width]`` tp-sharded.
 
     The call's operand tail is:
-    ``..., positions, starts, context, trig, 2 * n_att norms[, dcp_rank]``.
+    ``..., positions, starts, context, trig, norms[, dcp_rank]``.
     """
     from jax.sharding import PartitionSpec as P
 
@@ -140,7 +141,8 @@ def wrap_call(
     assert tuple(out_specs)[:3] == (tp, tp, tp) and all(
         x == tp for x in tuple(out_specs)[3:]
     ), out_specs
-    k = 2 * n_att + int(dcp > 1)
+    norm_count = 2 * n_att if n_norm_args is None else int(n_norm_args)
+    k = norm_count + int(dcp > 1)
 
     def expand(local: Any, starts: Any, context: Any) -> Any:
         return sink_rows(
@@ -201,6 +203,7 @@ def build_wholestep_call_l47f(
         dcp=main_kv_dcp(),
         gather=gather,
         budget=budget,
+        n_norm_args=2 if kw.get("packed_norms") else 2 * n_att,
     )
 
 

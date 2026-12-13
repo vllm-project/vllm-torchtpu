@@ -116,6 +116,40 @@ _REF_NAMES = (
     "fwr",
     "st",
 )
+_VMEM_REF_NAMES = (
+    "x_vmem",
+    "o_vmem",
+    "r1",
+    "ps",
+    "r2",
+    "fin",
+    "hk",
+    "s1s",
+    "s1r",
+    "s2s",
+    "s2r",
+    "s3s",
+    "agr",
+    "fws",
+    "fwr",
+)
+_VMEM_FAST_REF_NAMES = (
+    "x_vmem",
+    "o_vmem",
+    "r1",
+    "ps",
+    "r2",
+    "fin",
+    "s1s",
+    "s1r",
+    "s2s",
+    "s2r",
+    "s3s",
+    "agr",
+    "fws",
+    "fwr",
+)
+
 # Trace-time schedule record for the CPU protocol test: when a list, tracing
 # the kernel appends (member, event, ...) for every barrier signal and wait and
 # every remote-copy start / wait. None (the default) records nothing.
@@ -260,6 +294,8 @@ def tp8_hier_all_reduce_local(
     interpret: bool = False,
     max_rows: int = MAX_ROWS,
     part: str = "full",
+    vmem_io: bool = False,
+    fast_ag: bool = False,
 ) -> jax.Array:
     """All-reduce of this member's ``x`` [R, H] bf16 over mesh axis ``axis``
     (size 8, chips ``pairs``); call inside shard_map. ``interpret`` (True or a
@@ -517,6 +553,339 @@ def tp8_hier_all_reduce_local(
         if store is not None:
             store.wait()
 
+    use_vmem_io = bool(vmem_io and part == "full" and fwd)
+    use_vmem_fast = bool(use_vmem_io and fast_ag)
+
+    def role_vmem(c, k, refs):
+        r = dict(zip(_VMEM_REF_NAMES, refs))
+        x_vmem, o_vmem, r1, ps, r2, fin, hk = (r[n] for n in _VMEM_REF_NAMES[:7])
+        me = pairs[c][k]
+        o = pairs[c][1 - k]
+        others = [(c + j) % N_CHIPS for j in range(1, N_CHIPS)]
+        trace = _SCHEDULE_TRACE
+
+        def dev(i):
+            return {axis: i}
+
+        class _Remote:
+            def __init__(self, src, dst, send, recv, peer):
+                self.d = pltpu.make_async_remote_copy(
+                    src,
+                    dst,
+                    r[send[0]].at[send[1]],
+                    r[recv[0]].at[recv[1]],
+                    device_id=dev(peer),
+                    device_id_type=_MESH,
+                )
+                self.send, self.recv, self.peer = send, recv, peer
+                self.nbytes = math.prod(dst.shape) * jnp.dtype(dst.dtype).itemsize
+
+            def _log(self, *event):
+                if trace is not None:
+                    trace.append((me,) + event)
+
+            def start(self):
+                self._log("start", self.peer, self.send, self.recv, self.nbytes)
+                self.d.start()
+                return self
+
+            def wait_recv(self):
+                self._log("wait_recv", self.recv, self.nbytes)
+                self.d.wait_recv()
+
+            def wait_send(self):
+                self._log("wait_send", self.send)
+                self.d.wait_send()
+
+        lm, wm = loc(k, c)
+        peers = [o] + [pairs[cc][k] for cc in others]
+        barrier = pltpu.get_barrier_semaphore()
+
+        def barrier_signal(p):
+            if trace is not None:
+                trace.append((me, "signal", p))
+            pl.semaphore_signal(barrier, 1, device_id=dev(p), device_id_type=_MESH)
+
+        def barrier_wait(n):
+            if trace is not None:
+                trace.append((me, "barrier_wait", n))
+            pl.semaphore_wait(barrier, n)
+
+        for p in peers:
+            barrier_signal(p)
+        barrier_wait(len(peers))
+
+        sends = []
+        # 1. Coalesced whole-half VMEM -> D2D -> VMEM intra-chip exchange.
+        sends.append(
+            _Remote(
+                x_vmem.at[:, pl.ds((1 - k) * half, half)],
+                r1,
+                ("s1s", 0),
+                ("s1r", 0),
+                o,
+            ).start()
+        )
+        _Remote(
+            x_vmem.at[:, pl.ds(k * half, half)],
+            r1,
+            ("s1s", 0),
+            ("s1r", 0),
+            o,
+        ).wait_recv()
+        ps[...] = (
+            x_vmem[:, k * half : (k + 1) * half].astype(f32) + r1[...].astype(f32)
+        ).astype(wdt)
+
+        # 2. Parallel multi-semaphore VMEM -> ICI -> VMEM cross-chip reduce-scatter.
+        for cc in others:
+            off, w = loc(k, cc)
+            sends.append(
+                _Remote(
+                    ps.at[:, pl.ds(off, w)],
+                    r2.at[c, :, pl.ds(0, w)],
+                    ("s2s", cc),
+                    ("s2r", c),
+                    pairs[cc][k],
+                ).start()
+            )
+        for cc in others:
+            _Remote(
+                ps.at[:, pl.ds(lm, wm)],
+                r2.at[cc, :, pl.ds(0, wm)],
+                ("s2s", c),
+                ("s2r", cc),
+                pairs[cc][k],
+            ).wait_recv()
+        acc = None
+        for cc in range(N_CHIPS):
+            t = ps[:, pl.ds(lm, wm)] if cc == c else r2[cc, :, pl.ds(0, wm)]
+            acc = t.astype(f32) if acc is None else acc + t.astype(f32)
+        fin_shard = acc.astype(bf16)
+        fin[:, pl.ds(0, wm)] = fin_shard
+
+        # 3. Parallel VMEM -> ICI -> VMEM cross-chip all-gather into contiguous hk,
+        # followed by one coalesced whole-half VMEM -> D2D -> VMEM intra-chip gather.
+        for cc in others:
+            sends.append(
+                _Remote(
+                    fin.at[:, pl.ds(0, wm)],
+                    hk.at[:, pl.ds(lm, wm)],
+                    ("s3s", cc),
+                    ("agr", c),
+                    pairs[cc][k],
+                ).start()
+            )
+        hk[:, lm : lm + wm] = fin_shard
+        for cc in others:
+            off_cc, w_cc = loc(k, cc)
+            _Remote(
+                fin.at[:, pl.ds(0, w_cc)],
+                hk.at[:, pl.ds(off_cc, w_cc)],
+                ("s3s", c),
+                ("agr", cc),
+                pairs[cc][k],
+            ).wait_recv()
+
+        sends.append(
+            _Remote(
+                hk,
+                o_vmem.at[:, pl.ds(k * half, half)],
+                ("fws", 0),
+                ("fwr", 0),
+                o,
+            ).start()
+        )
+        o_vmem[:, k * half : (k + 1) * half] = hk[...]
+        _Remote(
+            hk,
+            o_vmem.at[:, pl.ds((1 - k) * half, half)],
+            ("fws", 0),
+            ("fwr", 0),
+            o,
+        ).wait_recv()
+        for d in sends:
+            d.wait_send()
+
+    def role_vmem_fast(c, k, refs):
+        r = dict(zip(_VMEM_FAST_REF_NAMES, refs))
+        x_vmem, o_vmem, r1, ps, r2, fin = (
+            r[n] for n in _VMEM_FAST_REF_NAMES[:6]
+        )
+        me = pairs[c][k]
+        o = pairs[c][1 - k]
+        others = [(c + j) % N_CHIPS for j in range(1, N_CHIPS)]
+        ag_others = [cc for cc in others if (c ^ cc) != 3] + [
+            cc for cc in others if (c ^ cc) == 3
+        ]
+        trace = _SCHEDULE_TRACE
+
+        def dev(i):
+            return {axis: i}
+
+        class _Remote:
+            def __init__(self, src, dst, send, recv, peer):
+                self.d = pltpu.make_async_remote_copy(
+                    src,
+                    dst,
+                    r[send[0]].at[send[1]],
+                    r[recv[0]].at[recv[1]],
+                    device_id=dev(peer),
+                    device_id_type=_MESH,
+                )
+                self.send, self.recv, self.peer = send, recv, peer
+                self.nbytes = (
+                    math.prod(dst.shape) * jnp.dtype(dst.dtype).itemsize
+                )
+
+            def _log(self, *event):
+                if trace is not None:
+                    trace.append((me,) + event)
+
+            def start(self):
+                self._log("start", self.peer, self.send, self.recv, self.nbytes)
+                self.d.start()
+                return self
+
+            def wait_recv(self):
+                self._log("wait_recv", self.recv, self.nbytes)
+                self.d.wait_recv()
+
+            def wait_send(self):
+                self._log("wait_send", self.send)
+                self.d.wait_send()
+
+        lm, wm = loc(k, c)
+        sm, _ = table[k][c]
+        peers = [o] + [pairs[cc][k] for cc in others]
+        barrier = pltpu.get_barrier_semaphore()
+
+        def barrier_signal(p):
+            if trace is not None:
+                trace.append((me, "signal", p))
+            pl.semaphore_signal(
+                barrier, 1, device_id=dev(p), device_id_type=_MESH
+            )
+
+        def barrier_wait(n):
+            if trace is not None:
+                trace.append((me, "barrier_wait", n))
+            pl.semaphore_wait(barrier, n)
+
+        for p in peers:
+            barrier_signal(p)
+        barrier_wait(len(peers))
+
+        sends = []
+        # 1. Coalesced whole-half VMEM -> D2D -> VMEM intra-chip exchange.
+        sends.append(
+            _Remote(
+                x_vmem.at[:, pl.ds((1 - k) * half, half)],
+                r1,
+                ("s1s", 0),
+                ("s1r", 0),
+                o,
+            ).start()
+        )
+        _Remote(
+            x_vmem.at[:, pl.ds(k * half, half)],
+            r1,
+            ("s1s", 0),
+            ("s1r", 0),
+            o,
+        ).wait_recv()
+        ps[...] = (
+            x_vmem[:, k * half : (k + 1) * half].astype(f32)
+            + r1[...].astype(f32)
+        ).astype(wdt)
+
+        # 2. Parallel multi-semaphore VMEM -> ICI -> VMEM cross-chip RS.
+        for cc in others:
+            off, w = loc(k, cc)
+            sends.append(
+                _Remote(
+                    ps.at[:, pl.ds(off, w)],
+                    r2.at[c, :, pl.ds(0, w)],
+                    ("s2s", cc),
+                    ("s2r", c),
+                    pairs[cc][k],
+                ).start()
+            )
+        for cc in others:
+            _Remote(
+                ps.at[:, pl.ds(lm, wm)],
+                r2.at[cc, :, pl.ds(0, wm)],
+                ("s2s", c),
+                ("s2r", cc),
+                pairs[cc][k],
+            ).wait_recv()
+        acc = None
+        for cc in range(N_CHIPS):
+            t = ps[:, pl.ds(lm, wm)] if cc == c else r2[cc, :, pl.ds(0, wm)]
+            acc = t.astype(f32) if acc is None else acc + t.astype(f32)
+        fin_shard = acc.astype(bf16)
+        fin[:, pl.ds(0, wm)] = fin_shard
+
+        # 3. Direct-o_vmem VMEM -> ICI -> VMEM all-gather overlapped with
+        # per-chip intra-chip D2D forwarding (own shard + 1-hop arrivals run
+        # concurrently with the 2-hop diagonal ICI transfer; zero hk scratch).
+        sends.append(
+            _Remote(
+                fin.at[:, pl.ds(0, wm)],
+                o_vmem.at[:, pl.ds(sm, wm)],
+                ("fws", c),
+                ("fwr", c),
+                o,
+            ).start()
+        )
+        for cc in ag_others:
+            sends.append(
+                _Remote(
+                    fin.at[:, pl.ds(0, wm)],
+                    o_vmem.at[:, pl.ds(sm, wm)],
+                    ("s3s", cc),
+                    ("agr", c),
+                    pairs[cc][k],
+                ).start()
+            )
+        o_vmem[:, sm : sm + wm] = fin_shard
+
+        for cc in ag_others:
+            s_cc, w_cc = table[k][cc]
+            _Remote(
+                fin.at[:, pl.ds(0, w_cc)],
+                o_vmem.at[:, pl.ds(s_cc, w_cc)],
+                ("s3s", c),
+                ("agr", cc),
+                pairs[cc][k],
+            ).wait_recv()
+            sends.append(
+                _Remote(
+                    o_vmem.at[:, pl.ds(s_cc, w_cc)],
+                    o_vmem.at[:, pl.ds(s_cc, w_cc)],
+                    ("fws", cc),
+                    ("fwr", cc),
+                    o,
+                ).start()
+            )
+
+        for cc in [c, *ag_others]:
+            s_m, w_m = table[1 - k][cc]
+            src_m = (
+                fin.at[:, pl.ds(0, w_m)]
+                if cc == c
+                else o_vmem.at[:, pl.ds(s_m, w_m)]
+            )
+            _Remote(
+                src_m,
+                o_vmem.at[:, pl.ds(s_m, w_m)],
+                ("fws", cc),
+                ("fwr", cc),
+                o,
+            ).wait_recv()
+        for d in sends:
+            d.wait_send()
+
     def kernel(*refs):
         me = lax.axis_index(axis)
         for c in range(N_CHIPS):
@@ -524,7 +893,75 @@ def tp8_hier_all_reduce_local(
 
                 @pl.when(me == pairs[c][k])
                 def _(c=c, k=k):
-                    role(c, k, refs)
+                    if use_vmem_fast:
+                        role_vmem_fast(c, k, refs)
+                    elif use_vmem_io:
+                        role_vmem(c, k, refs)
+                    else:
+                        role(c, k, refs)
+
+    if use_vmem_fast:
+        vmem_space = pltpu.MemorySpace.VMEM
+        if isinstance(interpret, pltpu.InterpretParams):
+            vmem_extra = {"interpret": interpret}
+        else:
+            vmem_extra = (
+                {"interpret": pltpu.InterpretParams()} if interpret else {}
+            )
+        return pl.pallas_call(
+            kernel,
+            out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+            in_specs=[pl.BlockSpec(memory_space=vmem_space)],
+            out_specs=pl.BlockSpec(memory_space=vmem_space),
+            scratch_shapes=[
+                pltpu.VMEM((rows, half), bf16),  # r1: mate core's partial
+                pltpu.VMEM((rows, half), wdt),  # ps: chip pair sums
+                pltpu.VMEM((N_CHIPS, rows, wmax), wdt),  # r2: incoming RS
+                pltpu.VMEM((rows, wmax), bf16),  # fin: my finished shard
+                pltpu.SemaphoreType.DMA((1,)),  # s1s
+                pltpu.SemaphoreType.DMA((1,)),  # s1r
+                pltpu.SemaphoreType.DMA((N_CHIPS,)),  # s2s
+                pltpu.SemaphoreType.DMA((N_CHIPS,)),  # s2r
+                pltpu.SemaphoreType.DMA((N_CHIPS,)),  # s3s
+                pltpu.SemaphoreType.DMA((N_CHIPS,)),  # agr
+                pltpu.SemaphoreType.DMA((N_CHIPS,)),  # fws: per owner chip
+                pltpu.SemaphoreType.DMA((N_CHIPS,)),  # fwr: per owner chip
+            ],
+            compiler_params=pltpu.CompilerParams(collective_id=collective_id),
+            name=_part_name(part, ag, wire, vmem_io=True, fast_ag=True),
+            **vmem_extra,
+        )(x)
+
+    if use_vmem_io:
+        vmem_space = pltpu.MemorySpace.VMEM
+        if isinstance(interpret, pltpu.InterpretParams):
+            vmem_extra = {"interpret": interpret}
+        else:
+            vmem_extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
+        return pl.pallas_call(
+            kernel,
+            out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+            in_specs=[pl.BlockSpec(memory_space=vmem_space)],
+            out_specs=pl.BlockSpec(memory_space=vmem_space),
+            scratch_shapes=[
+                pltpu.VMEM((rows, half), bf16),  # r1: mate core's partial of half k
+                pltpu.VMEM((rows, half), wdt),  # ps: chip pair sums of half k
+                pltpu.VMEM((N_CHIPS, rows, wmax), wdt),  # r2: incoming RS shards
+                pltpu.VMEM((rows, wmax), bf16),  # fin: my finished shard
+                pltpu.VMEM((rows, half), bf16),  # hk: contiguous assembled half k
+                pltpu.SemaphoreType.DMA((1,)),  # s1s
+                pltpu.SemaphoreType.DMA((1,)),  # s1r
+                pltpu.SemaphoreType.DMA((N_CHIPS,)),  # s2s: per target chip
+                pltpu.SemaphoreType.DMA((N_CHIPS,)),  # s2r: per sending chip
+                pltpu.SemaphoreType.DMA((N_CHIPS,)),  # s3s: per target chip
+                pltpu.SemaphoreType.DMA((N_CHIPS,)),  # agr: per owner chip
+                pltpu.SemaphoreType.DMA((1,)),  # fws
+                pltpu.SemaphoreType.DMA((1,)),  # fwr
+            ],
+            compiler_params=pltpu.CompilerParams(collective_id=collective_id),
+            name=_part_name(part, ag, wire, vmem_io=True),
+            **vmem_extra,
+        )(x)
 
     space = pl.ANY if interpret else pltpu.MemorySpace.HBM
     if isinstance(interpret, pltpu.InterpretParams):
@@ -565,11 +1002,24 @@ def tp8_hier_all_reduce_local(
     )(x)
 
 
-def _part_name(part: str, ag: str, wire: str) -> str:
+def _part_name(
+    part: str,
+    ag: str,
+    wire: str,
+    *,
+    vmem_io: bool = False,
+    fast_ag: bool = False,
+) -> str:
     """Kernel name: the all-reduce's own name for ``part="full"`` (unchanged);
     ``tp8_hier_rs_<wire>`` / ``tp8_hier_ag_fwd`` for the halves."""
     if part == "full":
-        return f"tp8_hier_all_reduce_{ag}_{wire}"
+        if vmem_io and fast_ag:
+            suffix = "_vmem_fast"
+        elif vmem_io:
+            suffix = "_vmem"
+        else:
+            suffix = ""
+        return f"tp8_hier_all_reduce_{ag}_{wire}{suffix}"
     if part == "rs":
         return f"tp8_hier_rs_{wire}"
     return f"tp8_hier_ag_{ag}"
@@ -587,6 +1037,8 @@ def tp8_hier_all_reduce(
     collective_id: int = COLLECTIVE_ID,
     interpret: bool = False,
     part: str = "full",
+    vmem_io: bool = False,
+    fast_ag: bool = False,
 ) -> jax.Array:
     """Global view: ``x`` [8, R, H] stacks every member's partial along ``axis``;
     returns the same layout with every member's sum. Shapes the kernel does not
@@ -614,6 +1066,8 @@ def tp8_hier_all_reduce(
                 interpret=interpret,
                 max_rows=max_rows,
                 part=part,
+                vmem_io=vmem_io,
+                fast_ag=fast_ag,
             )[None]
 
     return jax.shard_map(

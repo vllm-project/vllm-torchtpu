@@ -13,12 +13,30 @@
 # limitations under the License.
 """Routing helpers for TPU local MoE kernels."""
 
+import sys
+
 import torch
 import vllm.envs as vllm_envs
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu.layers.adapter.router_topk import rowmax_select
+from vllm_torchtpu.kernels.router_topk import MAX_BLOCK_ROWS
+from vllm_torchtpu.layers.adapter.router_topk import (
+    rowmax_select,
+    softmax_rowmax_select,
+)
 from vllm_torchtpu.logger import init_logger
+
+try:
+    from vllm_torchtpu.compilation import shape_variants as _shape_variants
+except Exception:  # pragma: no cover - CPU test environments without vllm.compilation
+    _shape_variants = None
+
+
+def _in_shape_variants_session() -> bool:
+    sv = _shape_variants
+    if sv is None:
+        sv = sys.modules.get("vllm_torchtpu.compilation.shape_variants")
+    return sv is not None and getattr(sv, "_session", None) is not None
 
 logger = init_logger(__name__)
 
@@ -264,6 +282,30 @@ def _hash_moe_select(
     return topk_weights, topk_ids
 
 
+def _score_topk(
+    router_logits: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    scoring_fn: str,
+    e_score_correction_bias: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    scores = _apply_scoring_fn(scoring_fn, router_logits.float())
+    if e_score_correction_bias is not None:
+        bias_shape = [1] * (scores.dim() - 1) + [-1]
+        bias = e_score_correction_bias.float().view(bias_shape)
+        scores_for_choice = scores + bias
+        _, topk_ids = _topk(scores_for_choice, topk)
+        topk_weights = scores.gather(-1, topk_ids.long())
+    else:
+        topk_weights, topk_ids = _topk(scores, topk)
+
+    if renormalize:
+        topk_weights = topk_weights / torch.clamp(
+            topk_weights.sum(dim=-1, keepdim=True), min=1e-20
+        )
+    return topk_weights, topk_ids
+
+
 def select_experts(
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
@@ -340,23 +382,34 @@ def select_experts(
             _get_topk_weights_dtype(hidden_states.dtype, topk_weights_float32)
         ), topk_ids.to(torch.int32)
 
-    scores = _apply_scoring_fn(scoring_fn, router_logits.float())
     e_score_correction_bias = (
         layer.e_score_correction_bias if layer is not None else None
     )
-
-    if e_score_correction_bias is not None:
-        bias_shape = [1] * (scores.dim() - 1) + [-1]
-        bias = e_score_correction_bias.float().view(bias_shape)
-        scores_for_choice = scores + bias
-        _, topk_ids = _topk(scores_for_choice, topk)
-        topk_weights = scores.gather(-1, topk_ids.long())
+    n_rows = router_logits.shape[0] if router_logits.dim() == 2 else -1
+    can_branch_rows = _in_shape_variants_session() or (
+        not torch.compiler.is_compiling()
+        and not isinstance(n_rows, torch.SymInt)
+    )
+    if (
+        envs.VLLM_TPU_ROUTER_TOPK_FAST
+        and router_logits.dim() == 2
+        and can_branch_rows
+        and (
+            n_rows < MAX_BLOCK_ROWS + 16
+            if torch.compiler.is_compiling()
+            else n_rows <= MAX_BLOCK_ROWS
+        )
+        and _ROUTER_TOPK == "rowmax"
+        and scoring_fn == "softmax"
+        and renormalize
+        and e_score_correction_bias is None
+    ):
+        # Selects on the logits: the top-k of a softmax are the top-k logits,
+        # and renormalized their weights are those logits' own softmax.
+        topk_weights, topk_ids = softmax_rowmax_select(router_logits, topk)
     else:
-        topk_weights, topk_ids = _topk(scores, topk)
-
-    if renormalize:
-        topk_weights = topk_weights / torch.clamp(
-            topk_weights.sum(dim=-1, keepdim=True), min=1e-20
+        topk_weights, topk_ids = _score_topk(
+            router_logits, topk, renormalize, scoring_fn, e_score_correction_bias
         )
     routed_scaling_factor = layer.routed_scaling_factor if layer is not None else 1.0
     if routed_scaling_factor != 1.0:

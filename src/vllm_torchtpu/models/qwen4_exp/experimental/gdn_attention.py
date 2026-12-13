@@ -896,7 +896,7 @@ _BATCHED_ONLY_TRACED: set[int] = set()
 def run_jax_gdn_attention_pooled_local(
     mixed_qkv: jnp.ndarray | Conv1DInput | QKVColumns,
     b: jnp.ndarray,
-    a: jnp.ndarray,
+    a: jnp.ndarray | None,
     recurrent_state: jnp.ndarray,
     conv_weight: jnp.ndarray,
     conv_bias: jnp.ndarray | None,
@@ -1072,7 +1072,7 @@ def gdn_step_metadata(
 def run_jax_gdn_attention_pooled(
     j_mixed_qkv: jnp.ndarray | Conv1DInput | QKVColumns,
     j_b: jnp.ndarray,
-    j_a: jnp.ndarray,
+    j_a: jnp.ndarray | None,
     recurrent_state: jnp.ndarray,
     j_conv_weight: jnp.ndarray,
     j_conv_bias: jnp.ndarray | None,
@@ -1168,7 +1168,7 @@ def run_jax_gdn_attention_pooled(
             else P(None, "model")
         ),  # j_mixed_qkv
         P(None, "model"),  # j_b
-        P(None, "model"),  # j_a
+        P(None, "model") if j_a is not None else None,  # j_a
         pool_spec,  # recurrent_state (attention-shaped pool)
         (
             P(None, None, "model") if conv_weight_kmajor else P("model", None, None)

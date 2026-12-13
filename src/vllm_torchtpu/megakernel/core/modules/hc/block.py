@@ -45,6 +45,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu import envs
+
 from ...exec_spec import ExecSpec
 from ...module import Module as Block
 from ...ops import BF16, F32, FP8, rmsnorm
@@ -262,7 +264,19 @@ class HCSublayer(Block):
                     taken = [s.consume_single_tile(f"{n}_hup{b}") for b in range(nhc)]
                 hup_s = ctx.sm(slot, f"{n}_hup_s") if self.fp8 else None
                 g_in = scr["hc_g"][...]
-                dcw = 512
+                row52_fast = bool(
+                    getattr(envs, "VLLM_TPU_MK_ROW52_HC_SEG_SCATTER", False)
+                )
+                dcw = (
+                    h
+                    if (
+                        row52_fast
+                        and ctx.ex.B >= 8
+                        and ctx.ex.MB <= 32
+                        and h <= 640
+                    )
+                    else 512
+                )
                 for c0 in range(0, h, dcw):
                     cw = min(dcw, h - c0)
                     acc_s: Any = None

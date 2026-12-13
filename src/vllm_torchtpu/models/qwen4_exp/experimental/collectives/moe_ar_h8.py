@@ -15,12 +15,14 @@
 all-reduce at large token buckets (pure JAX; the torch wiring is in
 ``moe_decode.py``).
 
-With ``VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS=N`` (a multiple of 16 in [16, 256]) a
-fused MoE decode call whose token bucket has at least N rows runs the kernel
-with ``partial_sum=True`` (no collective in the call) and then reduces its
-[rows, hidden] bf16 partial in the same program:
-  reducer "h8" (default): H8 (needs the shape H8 takes: a multiple of 16, at
-    most ``VLLM_TPU_DECODE_TP_AR_MAX_ROWS``, up to 384), with the wire of
+With ``VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS=N`` (a multiple of 16 in [16, 256],
+or any integer in [1, ``VLLM_TPU_DECODE_TP_AR_MAX_ROWS``] when
+``VLLM_TPU_DECODE_TP_AR_PAD16=1``) a fused MoE decode call whose token bucket
+has at least N rows runs the kernel with ``partial_sum=True`` (no collective in
+the call) and then reduces its [rows, hidden] bf16 partial in the same program:
+  reducer "h8" (default): H8 (a multiple of 16, or 1..cap zero-padded to the
+    next multiple of 16 and sliced back when ``VLLM_TPU_DECODE_TP_AR_PAD16=1``,
+    at most ``VLLM_TPU_DECODE_TP_AR_MAX_ROWS``, up to 384), with the wire of
     ``VLLM_TPU_DECODE_TP_AR``'s mode (h8: bf16, h8x: f32);
   reducer "xla": ``lax.psum`` of the bf16 partial over the EP axis (any row
     count).
@@ -45,19 +47,32 @@ REDUCERS = ("h8", "xla")
 
 
 def min_rows() -> int:
-    """0 (off: unset, empty, or 0) or N, a multiple of 16 in [16, H8's MAX_ROWS].
+    """0 (off: unset, empty, or 0) or N: a multiple of 16 in [16, H8's MAX_ROWS]
+    by default, or any int in [1, ar.max_rows()] when VLLM_TPU_DECODE_TP_AR_PAD16=1.
     Anything else raises: a typo must not silently serve stock."""
     value = envs.VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS
     if not value:
         return 0
     from vllm_torchtpu.models.qwen4_exp.experimental.collectives import (
+        tp8_ar_decode_fn as ar,
+    )
+    from vllm_torchtpu.models.qwen4_exp.experimental.collectives import (
         tp8_hier_all_reduce as h8,
     )
 
+    pad16 = ar.pad16()
+    if pad16:
+        cap = ar.max_rows()
+        if not (1 <= value <= cap):
+            raise ValueError(
+                f"{ENV}={value!r} (with {ar.PAD16_ENV}=1): expected 0 / '' (off) "
+                f"or an integer in [1, {cap}]"
+            )
+        return value
     if not (16 <= value <= h8.MAX_ROWS) or value % 16:
         raise ValueError(
             f"{ENV}={value!r}: expected 0 / '' (off) or a multiple of 16 "
-            f"in [16, {h8.MAX_ROWS}]"
+            f"in [16, {h8.MAX_ROWS}] (set {ar.PAD16_ENV}=1 for 1..{h8.MAX_ROWS})"
         )
     return value
 
@@ -76,7 +91,7 @@ def reducer() -> str:
 
 def compile_factors() -> dict[str, str]:
     """The compile-key factors: empty when off, so every key is unchanged;
-    the reducer joins only when set."""
+    the reducer and PAD16 join only when set."""
     n = min_rows()
     if not n:
         return {}
@@ -85,15 +100,21 @@ def compile_factors() -> dict[str, str]:
     if raw:
         reducer()  # fail-closed on a typo
         factors[REDUCE_ENV] = raw
+    from vllm_torchtpu.models.qwen4_exp.experimental.collectives import (
+        tp8_ar_decode_fn as ar,
+    )
+
+    if reducer() == "h8" and ar.pad16():
+        factors[ar.PAD16_ENV] = "1"
     return factors
 
 
 def config(device_ids) -> tuple | None:
-    """None when off. When on: (N, wire, pairs, max_rows), static, part of the
-    MoE op's closure key. Reducer "h8": wire is H8's ("bf16" / "f32"),
-    ``device_ids`` are the EP mesh's TPU device ids in mesh order (H8's pairs);
-    raises when ``VLLM_TPU_DECODE_TP_AR`` is not set. Reducer "xla":
-    (N, "xla", (), 0); device_ids are not used."""
+    """None when off. When on: (N, wire, pairs, max_rows[, pad16]), static,
+    part of the MoE op's closure key. Reducer "h8": wire is H8's ("bf16" /
+    "f32"), ``device_ids`` are the EP mesh's TPU device ids in mesh order
+    (H8's pairs); raises when ``VLLM_TPU_DECODE_TP_AR`` is not set. Reducer
+    "xla": (N, "xla", (), 0); device_ids are not used."""
     n = min_rows()
     if not n:
         return None
@@ -111,24 +132,28 @@ def config(device_ids) -> tuple | None:
             "all-reduce in that mode's wire"
         )
     pairs = ar.pairs_from_device_ids(tuple(int(d) for d in device_ids))
-    return (n, ar.MODES[mode], pairs, ar.max_rows())
+    cap = ar.max_rows()
+    if ar.pad16():
+        return (n, ar.MODES[mode], pairs, cap, True)
+    return (n, ar.MODES[mode], pairs, cap)
 
 
 def engaged(rows: int, hidden: int, dtype, cfg) -> bool:
     """True when a [rows, hidden] call takes the partial + outside all-reduce
-    path: on, rows >= N, and (H8) H8 takes the shape."""
+    path: on, rows >= N, and (H8) H8 takes the shape (directly or via PAD16)."""
     if cfg is None:
         return False
-    n, wire, _pairs, cap = cfg
+    n, wire, _pairs, cap, *rest = cfg
+    pad16 = bool(rest[0]) if rest else False
     if rows < n:
         return False
     if wire == "xla":
         return True
     from vllm_torchtpu.models.qwen4_exp.experimental.collectives import (
-        tp8_hier_all_reduce as h8,
+        tp8_ar_decode_fn as ar,
     )
 
-    return h8.supports(rows, hidden, dtype, cap)
+    return ar.padded_rows(rows, hidden, dtype, cap, pad16) != 0
 
 
 def reduce_partial(partial, *, axis: str, cfg, interpret=False):
@@ -136,7 +161,8 @@ def reduce_partial(partial, *, axis: str, cfg, interpret=False):
     shard_map): H8 through the decode all-reduce op's own per-member body
     (tp8_ar_decode_fn.local_body) in cfg's wire, or the XLA psum. Callers check
     ``engaged``."""
-    _n, wire, pairs, cap = cfg
+    _n, wire, pairs, cap, *rest = cfg
+    pad16 = bool(rest[0]) if rest else False
     if wire == "xla":
         from jax import lax
 
@@ -146,5 +172,11 @@ def reduce_partial(partial, *, axis: str, cfg, interpret=False):
     )
 
     return ar.local_body(
-        partial, axis=axis, pairs=pairs, wire=wire, max_rows_=cap, interpret=interpret
+        partial,
+        axis=axis,
+        pairs=pairs,
+        wire=wire,
+        max_rows_=cap,
+        interpret=interpret,
+        pad16_=pad16,
     )

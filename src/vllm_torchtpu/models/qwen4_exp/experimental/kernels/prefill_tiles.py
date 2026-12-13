@@ -53,9 +53,10 @@ SPARSE_PREFILL_TILES = {
     ): (256, 256)
     for page_size in (128, 1664)
 }
-# A TP1 pipeline stage's 3200-token pages: Q256/KV512 instead of Q256/KV256. A longer KV tile
-# amortizes the per-tile FP32 accumulator rescale and KV decode over more keys (as the TP-shard
-# tiles below found); one paired QSA call is still ~35 ms of the odd/even stage gap at 256k.
+# A TP1 pipeline stage's 3200-token pages: Q256/KV512 instead of Q256/KV256.
+# A longer KV tile amortizes the per-tile FP32 accumulator rescale and KV decode
+# over more keys (as the TP-shard tiles below found); one paired QSA call is
+# still ~35 ms of the odd/even stage gap at 256k.
 SPARSE_PREFILL_TILES.update(
     {
         (
@@ -194,13 +195,28 @@ def _get_sparse_prefill_tiles(query, cache, *, kv_heads, ratio):
         while query_block > 256 and query_block >= 2 * tokens:
             query_block //= 2
         return query_block, kv_tile, min(query_tile, query_block)
-    # The table was measured at T8192, but a pipeline stage's dynamic chunks run any multiple of
-    # the chunk granule (1024 tokens); a deep-context chunk cut to 7168 tokens missed it and ran
-    # the unpaired Q256/KV128 kernel. The paired-page tiles need only query blocks that divide the
-    # step, so reuse the T8192 entry for any step that is a multiple of its query block.
+    # The table was measured at T8192, but a pipeline stage's dynamic chunks run
+    # any multiple of the chunk granule (1024 tokens); a deep-context chunk cut
+    # to 7168 tokens missed it and ran the unpaired Q256/KV128 kernel. The
+    # paired-page tiles need only query blocks that divide the step, so reuse
+    # the T8192 entry for any step that is a multiple of its query block.
+    def _maybe_page_align_qb(tiles: tuple[int, int]) -> tuple[int, int]:
+        if (
+            envs.VLLM_TPU_QSA_PREFILL_PAGE_ALIGN_QB
+            and tiles[0] == 256
+            and cache.shape[1] % 256 != 0
+            and cache.shape[1] % 128 == 0
+            and tokens >= 1024
+            and tokens % 128 == 0
+        ):
+            return 128, tiles[1]
+        return tiles
+
     if key not in SPARSE_PREFILL_TILES:
         full = (key[0], 8192, key[2], key[3], key[4], key[5], key[6], key[7], key[8])
         tiles = SPARSE_PREFILL_TILES.get(full)
+        if tiles is not None:
+            tiles = _maybe_page_align_qb(tiles)
         if tiles is not None and tokens % tiles[0] == 0:
             return tiles
         # VLLM_TPU_QSA_PREFILL_Q128_FALLBACK (gated): a TP1 stage's 3200-token
@@ -226,4 +242,4 @@ def _get_sparse_prefill_tiles(query, cache, *, kv_heads, ratio):
         rows = max(8, 256 * 24 * 256 // (query_heads * cache.shape[-1]))
         query_block = min(256, 1 << (rows.bit_length() - 1))
         return query_block, ratio * 32
-    return SPARSE_PREFILL_TILES[key]
+    return _maybe_page_align_qb(SPARSE_PREFILL_TILES[key])

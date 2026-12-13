@@ -62,11 +62,26 @@ def tile_sizes(
     qkv_2d: bool,
     decode_tile_size: int,
     mixed_tile_size: int,
+    window_log: bool = False,
+    factored_window: bool = False,
 ) -> tuple[int, int, bool]:
     """(decode_tile_size, mixed_tile_size, dynamic) as ``fused_conv1d_gdn`` sizes
     its tiles: ``TPU_ENABLE_GDN_DYNAMIC_TILING``'s ``tiling.get_tile_sizes``
     (GDN only), else the static VMEM budget; KDA verify keeps one sequence per
     tile. ``dynamic`` says which branch ran."""
+    log_tile8_g1 = bool(
+        envs.VLLM_TPU_GDN_LOG_TILE8_G1
+        and window_log
+        and factored_window
+        and not is_kda
+    )
+    if (
+        log_tile8_g1
+        and decode_tile_size == 4
+        and batch_size >= G1_SEQ_TILE
+        and num_seqs >= G1_SEQ_TILE
+    ):
+        decode_tile_size = G1_SEQ_TILE
     decode_tile_size = min(decode_tile_size, batch_size)
     # Round the static clip down to a power of two so a non-power-of-two token
     # bucket (24, 40 rows) stays divisible by the triangular solver's block size.
@@ -102,13 +117,24 @@ def tile_sizes(
         # double-buffered windows fit in roughly half the scoped-VMEM budget.
         window = num_spec_tokens + 1
         num_buffers = config.GDNConfig.__dataclass_fields__["num_buffers"].default
-        state_positions = 1 + window
+        if log_tile8_g1:
+            # CheckpointMode.LOG writes 1 recurrent/conv state slot (block 0)
+            # plus num_spec_tokens draft-log rows, rather than `window` full
+            # recurrent state checkpoints.
+            state_positions = 2
+            log_bytes_per_seq = (
+                2 * num_spec_tokens * ((1 + n_kq + n_v) * d_v * 4 + dim * 4)
+            )
+        else:
+            state_positions = 1 + window
+            log_bytes_per_seq = 0
         recurrent_bytes_per_seq = state_positions * n_v * d_k * d_v * 4
         bytes_per_seq = (
             # Recurrent checkpoints (fp32) — the dominant term.
             recurrent_bytes_per_seq
-            # Conv checkpoints (fp32).
+            # Conv checkpoints (fp32) + LOG-mode draft log rows when applicable.
             + state_positions * (kernel_size - 1) * dim * 4
+            + log_bytes_per_seq
             # qkv (fp32), b/a (fp32), out (act_out).
             + window * (dim * 4 + 2 * aligned_num_v_heads * 4 + n_v * d_v * 2)
         )
@@ -223,6 +249,8 @@ def predict(
         qkv_2d=qkv_2d,
         decode_tile_size=decode_default,
         mixed_tile_size=mixed_default,
+        window_log=window_log,
+        factored_window=factored_window,
     )
     window = num_spec_tokens + 1
     cfg = config.GDNConfig(

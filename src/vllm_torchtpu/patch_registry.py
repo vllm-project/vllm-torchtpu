@@ -98,6 +98,7 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_config_hash_ignore_diagnostics", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_disable_compile_ranges", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_piecewise_backend", _ACTIVE),
+    Patch("vllm_torchtpu:_patch_vllm_configure_post_pass_idempotent", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_reset_compile_wrapper", _ACTIVE),
     # TODO(vllm-project/vllm#70870): Remove this patch once the pinned vLLM
     # disables the guard check after a fresh aot_compile.

@@ -2016,6 +2016,39 @@ def _patch_vllm_piecewise_backend() -> None:
     logger.info("Applied TPU patch: PiecewiseBackend tensor-dim-0 bucket dispatch.")
 
 
+def _patch_vllm_configure_post_pass_idempotent() -> None:
+    """Make ``VllmBackend.configure_post_pass`` idempotent across recompiles.
+
+    ``VllmBackend.configure_post_pass`` asserts that ``pre_grad_pass_key``
+    (``"pre_grad_custom_pass"`` or ``"inductor_pre_grad_custom_pass"``) is absent
+    from ``self.inductor_config`` before inserting ``self.post_pass``. Retried
+    ``compile_all_ranges`` runs, shared draft ``inductor_config`` dicts, and
+    post-warmup dynamic multi-shape recompiles can re-enter ``configure_post_pass``
+    with the previous pass key still present.
+    """
+    import functools
+
+    from vllm.compilation.backends import VllmBackend
+
+    original = getattr(VllmBackend, "configure_post_pass", None)
+    if original is None or getattr(
+        original, "_tpu_configure_post_pass_idempotent_patch", False
+    ):
+        return
+
+    @functools.wraps(original)
+    def configure_post_pass(self, *args, **kwargs):
+        inductor_cfg = getattr(self, "inductor_config", None)
+        if isinstance(inductor_cfg, dict):
+            inductor_cfg.pop("pre_grad_custom_pass", None)
+            inductor_cfg.pop("inductor_pre_grad_custom_pass", None)
+        return original(self, *args, **kwargs)
+
+    configure_post_pass._tpu_configure_post_pass_idempotent_patch = True
+    VllmBackend.configure_post_pass = configure_post_pass
+    logger.info("Applied TPU patch: idempotent VllmBackend.configure_post_pass.")
+
+
 def _patch_vllm_compile_prefix_isolation() -> None:
     """Give each support_torch_compile'd instance its own cache identity.
 

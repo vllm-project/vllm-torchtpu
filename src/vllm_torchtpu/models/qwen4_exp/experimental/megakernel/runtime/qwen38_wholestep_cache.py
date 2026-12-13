@@ -33,6 +33,7 @@ import jax.numpy as jnp
 
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import (
     compressed_pairs,
+    compressed_slot_layout,
     main_slot_rows,
     qsa_cache_writes,
     write_compressed,
@@ -90,6 +91,7 @@ def wholestep_qsa_writes(
     compressed_dcp: tuple[Any, int] | None = None,
     ring_tags: tuple[Any, Any] | None = None,
     kernel_values: Any = None,
+    table_map: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
 ) -> Any:
     """Write every QSA layer's step tokens, in layer order; returns the pool.
 
@@ -131,11 +133,22 @@ def wholestep_qsa_writes(
             for x in ring_tags
         )
     context, starts = context[:nreq], starts[: nreq + 1]
-    ring_ids = ring_page_ids([r for r, _, _ in tables], n)[:, :nreq]
-    tables = [
-        (ring_ids[o], m.reshape(n, -1)[:nreq], c.reshape(n, -1)[:nreq])
-        for o, (_, m, c) in enumerate(tables)
-    ]
+    if table_map is not None:
+        rings_in, u_mains, u_comps = tables  # type: ignore[misc]
+        main_idx, comp_idx = table_map
+        ring_ids = ring_page_ids(list(rings_in), n)[:, :nreq]
+        u_m_sliced = [m.reshape(n, -1)[:nreq] for m in u_mains]
+        u_c_sliced = [c.reshape(n, -1)[:nreq] for c in u_comps]
+        tables = [
+            (ring_ids[o], u_m_sliced[main_idx[o]], u_c_sliced[comp_idx[o]])
+            for o in range(len(layers))
+        ]
+    else:
+        ring_ids = ring_page_ids([r for r, _, _ in tables], n)[:, :nreq]
+        tables = [
+            (ring_ids[o], m.reshape(n, -1)[:nreq], c.reshape(n, -1)[:nreq])
+            for o, (_, m, c) in enumerate(tables)
+        ]
     use_kvw = kernel_values is not None or envs.VLLM_TPU_MK_QSA_WRITE_ALL
     if (
         batched and (use_kvw or not envs.VLLM_TPU_QSA_FUSED_KV_WRITE)
@@ -498,13 +511,14 @@ def _stacked_writes(
         )
     )(completed, complete, jnp.stack([t[2] for t in tables]))
     layer_pairs = pool.shape[1] // (2 * compress_ratio)
-    pairs_per_page = math.prod(pool.shape[1:-1]) // (4 if fp8 else 2)
-    for lay in layers:  # `compressed_pairs`' slot bound
-        assert (lay.compressed_slot + 1) * layer_pairs <= pairs_per_page, (
-            "packed compressed-key slot exceeds its pool page"
+    layouts = [
+        compressed_slot_layout(
+            pool, lay.compressed_slot, compress_ratio, key_width=completed.shape[-1]
         )
+        for lay in layers
+    ]
     shift = jnp.asarray(
-        [lay.compressed_slot * layer_pairs for lay in layers], pair.dtype
+        [row_slot * layer_pairs for row_slot, _, _ in layouts], pair.dtype
     )
     pair = pair + shift[:, None]
     writer = (
@@ -512,13 +526,22 @@ def _stacked_writes(
         if envs.VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE
         else write_compressed_pairs
     )
-    pool = writer(
-        pool,
-        pair.reshape(-1),
-        write.reshape(-1),
-        mask.reshape(-1, *mask.shape[2:]),
-        vals.reshape(-1, *vals.shape[2:]),
-    )
+    by_window: dict[tuple[int, int], list[int]] = {}
+    for o, (_, offset, lane_w) in enumerate(layouts):
+        by_window.setdefault((offset, lane_w), []).append(o)
+    for (offset, lane_w), idxs in by_window.items():
+        idx = jnp.asarray(idxs, jnp.int32)
+        v = vals[idx]
+        if lane_w < v.shape[-1]:
+            v = v[..., :lane_w]
+        pool = writer(
+            pool,
+            pair[idx].reshape(-1),
+            write[idx].reshape(-1),
+            mask[idx].reshape(-1, *mask.shape[2:]),
+            v.reshape(-1, *v.shape[2:]),
+            lane_offset=offset,
+        )
     ids = jnp.where(jnp.tile(active, L), ids, 0)
     return write_ring_and_tags(
         pool, ring.reshape(L * nreq, -1), tags.reshape(L * nreq, -1), ids

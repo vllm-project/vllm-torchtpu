@@ -46,26 +46,35 @@ from typing import Any, ClassVar, Literal, cast
 import torch
 from torch import nn
 from vllm.compilation.decorators import support_torch_compile
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers import logits_processor as lp_module
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import (
+    ReplicatedLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
+    get_masked_input_and_mask,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.v1.kv_cache_interface import CircularBufferSpec, FullAttentionSpec
 
+from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
 from . import envs, plan
 from .attention import QSAMetadata
 from .config import mtp_layer_prefixes
 from .hyperconnection import GatedResidual, legacy_prefill_policy
+from .megakernel import envs as mk_envs
 from .model import (
     Qwen4ExpDecoderLayer,
     Qwen4ExpForCausalLM,
@@ -78,8 +87,24 @@ from .model import (
     replicated_lookup,
     verify_moe_checkpoint,
 )
+from .ops.fp8_linear import (
+    _call_bf16_linear_top1,
+    _call_fp8_linear,
+    _call_fp8_linear_top1,
+    _call_mtp_fc_fuse_fp8,
+    _get_bf16_linear_top1_op,
+    _get_fp8_linear_op,
+    _get_fp8_linear_top1_op,
+    _get_mtp_fc_fuse_fp8_op,
+)
+from .quant import (
+    Qwen4ExpFp8LinearMethod,
+    enable_fp8_projection,
+    quantize_weight_per_channel,
+)
 
 logger = init_logger(__name__)
+_VllmLogitsProcessor = LogitsProcessor
 
 _CHECKPOINT_LAYER = re.compile(r"^mtp\.layers\.(\d+)\.")
 
@@ -189,9 +214,7 @@ def _vocab_parallel_partial(emb: Any, input_ids: torch.Tensor) -> torch.Tensor:
     tpu_partial = getattr(emb, "_tpu_partial", None)
     if tpu_partial is not None:
         return tpu_partial(input_ids)
-    import vllm.model_executor.layers.vocab_parallel_embedding as vpe
-
-    masked_input, input_mask = vpe.get_masked_input_and_mask(
+    masked_input, input_mask = get_masked_input_and_mask(
         input_ids,
         getattr(emb, "org_vocab_start_index", emb.shard_indices.org_vocab_start_index),
         getattr(emb, "org_vocab_end_index", emb.shard_indices.org_vocab_end_index),
@@ -202,18 +225,24 @@ def _vocab_parallel_partial(emb: Any, input_ids: torch.Tensor) -> torch.Tensor:
         getattr(emb, "added_vocab_end_index", emb.shard_indices.added_vocab_end_index),
     )
     output_parallel = emb.quant_method.embedding(emb, masked_input.long())
-    output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
-    return output_parallel
+    return output_parallel.masked_fill(input_mask.unsqueeze(-1), 0)
+
+
+_CACHED_TP_AR_DECODE: Any = None
 
 
 def _load_tp_ar_decode() -> Any | None:
     """Return the experimental or shared TP8 H8 decode all-reduce module if present."""
+    global _CACHED_TP_AR_DECODE
+    if _CACHED_TP_AR_DECODE is not None:
+        return _CACHED_TP_AR_DECODE
     for mod_name in (
         f"{__package__}.ops.tp_ar_decode",
         "vllm_torchtpu.layers.adapter.tp_ar_decode",
     ):
         try:
-            return importlib.import_module(mod_name)
+            _CACHED_TP_AR_DECODE = importlib.import_module(mod_name)
+            return _CACHED_TP_AR_DECODE
         except ImportError:
             continue
     return None
@@ -225,6 +254,10 @@ class HiddenMajorLMHeadMethod(UnquantizedEmbeddingMethod):
     Replaces the ``(m, k) @ (n, k)^T`` projection with ``(m, k) @ (k, n)`` so
     XLA streams the draft LM head weight from HBM without transposing.
     """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._top1_op = _get_bf16_linear_top1_op()
 
     def apply(
         self,
@@ -239,8 +272,150 @@ class HiddenMajorLMHeadMethod(UnquantizedEmbeddingMethod):
             out_shape
         )
 
+    def top1(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        valid_cols: int,
+        vocab_start: int,
+    ) -> torch.Tensor:
+        return _call_bf16_linear_top1(
+            self._top1_op,
+            x,
+            cast(torch.Tensor, layer.weight),
+            valid_cols,
+            vocab_start,
+        )
+
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
         raise RuntimeError("a [hidden, vocab] LM head is not an embedding table")
+
+
+class FP8HiddenMajorLMHeadMethod(UnquantizedEmbeddingMethod):
+    """W8A8 FP8 draft LM head stored ``[hidden, vocab_shard]`` row-major.
+
+    Uses ``w8a16_max_rows=0`` so small/medium MTP draft token buckets
+    (``m = 1..256``) run native ``f8E4M3FN x f8E4M3FN`` MXU contractions
+    without per-step BF16 weight widening.
+    """
+
+    def __init__(self, w8a16_max_rows: int | None = None) -> None:
+        super().__init__()
+        if w8a16_max_rows is None:
+            w8a16_max_rows = -1 if envs.VLLM_TPU_MTP_PURE_W8A8_DECODE else 0
+        self.w8a16_max_rows = w8a16_max_rows
+        self._op = _get_fp8_linear_op()
+        self._top1_op = _get_fp8_linear_top1_op()
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        out = _call_fp8_linear(
+            self._op,
+            x,
+            cast(torch.Tensor, layer.weight),
+            cast(torch.Tensor, layer.weight_scale),
+            self.w8a16_max_rows,
+        )
+        if bias is not None:
+            out = out + bias
+        return out
+
+    def top1(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        valid_cols: int,
+        vocab_start: int,
+    ) -> torch.Tensor:
+        return _call_fp8_linear_top1(
+            self._top1_op,
+            x,
+            cast(torch.Tensor, layer.weight),
+            cast(torch.Tensor, layer.weight_scale),
+            valid_cols,
+            vocab_start,
+            self.w8a16_max_rows,
+        )
+
+    def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        raise RuntimeError("a [hidden, vocab] FP8 LM head is not an embedding table")
+
+
+def _combine_top_token_candidates(gathered: torch.Tensor) -> torch.Tensor:
+    """Winning global token id ``[rows] int64`` from ``[rows, 2 * tp] float32``.
+
+    Uses ``int32`` tie-breaking (lowest rank / global id wins, matching
+    ``torch.argmax``) so no ``int64`` ``X64Split`` reduction ops are emitted.
+    """
+    vals = gathered[..., 0::2]
+    ids = gathered[..., 1::2]
+    is_max = vals == vals.amax(dim=-1, keepdim=True)
+    first = is_max & (is_max.cumsum(dim=-1, dtype=torch.int32) == 1)
+    best_id = torch.where(first, ids, 0.0).sum(dim=-1).to(torch.int32)
+    return best_id.to(torch.int64)
+
+
+class _DraftTopTokensLogitsProcessor(_VllmLogitsProcessor):
+    """``LogitsProcessor`` with VMEM-fused local top-1 for the MTP draft head."""
+
+    def _fused_top1_eligible(
+        self, lm_head: Any, embedding_bias: torch.Tensor | None
+    ) -> bool:
+        if not envs.VLLM_TPU_LMH_FUSED_TOP_TOKENS:
+            return False
+        if embedding_bias is not None or getattr(lm_head, "bias", None) is not None:
+            return False
+        if getattr(self, "logits_as_input", False):
+            return False
+        if getattr(self, "soft_cap", None) is not None:
+            return False
+        if float(getattr(self, "scale", 1.0)) != 1.0:
+            return False
+        if int(getattr(self, "org_vocab_size", 0)) > (1 << 24):
+            return False
+        if getattr(lm_head, "num_embeddings_padded", None) != getattr(
+            lm_head, "org_vocab_size_padded", None
+        ):
+            return False
+        qm = getattr(lm_head, "quant_method", None)
+        return qm is not None and hasattr(qm, "top1")
+
+    def get_top_tokens(
+        self,
+        lm_head: Any,
+        hidden_states: torch.Tensor,
+        embedding_bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if not self._fused_top1_eligible(lm_head, embedding_bias):
+            return super().get_top_tokens(lm_head, hidden_states, embedding_bias)
+        shard_cols = int(lm_head.weight.shape[1])
+        shard_indices = getattr(lm_head, "shard_indices", None)
+        if shard_indices is not None:
+            vocab_start = int(shard_indices.org_vocab_start_index)
+            num_pad = int(getattr(shard_indices, "num_org_vocab_padding", 0))
+            valid_cols = max(
+                0,
+                min(shard_cols - num_pad, int(self.org_vocab_size) - vocab_start),
+            )
+        else:
+            tp_rank = int(getattr(lm_head, "tp_rank", 0))
+            vocab_start = tp_rank * shard_cols
+            valid_cols = max(
+                0, min(shard_cols, int(self.org_vocab_size) - vocab_start)
+            )
+        pair = lm_head.quant_method.top1(
+            lm_head, hidden_states, valid_cols, vocab_start
+        )
+        if int(getattr(lm_head, "tp_size", 1)) <= 1 or not getattr(
+            self, "use_all_gather", True
+        ):
+            return pair[:, 1].to(torch.int32).to(torch.int64)
+        gathered = lp_module.tensor_model_parallel_all_gather(pair, dim=-1)
+        return _combine_top_token_candidates(gathered)
 
 
 def hidden_major_refusal(head: Any, processor: Any, embed: Any) -> str | None:
@@ -310,7 +485,10 @@ def arm_draft_lm_head_hidden_major(
     unshared draft head is relayouted in place. Idempotent once armed.
     """
     draft_head: Any = getattr(draft_model, "lm_head", None)
-    if isinstance(getattr(draft_head, "quant_method", None), HiddenMajorLMHeadMethod):
+    if isinstance(
+        getattr(draft_head, "quant_method", None),
+        (HiddenMajorLMHeadMethod, FP8HiddenMajorLMHeadMethod),
+    ):
         return {"draft": "already hidden-major " + _head_census(draft_head)}
     target_lm = (
         target_model.get_language_model()
@@ -356,6 +534,227 @@ def arm_draft_lm_head_hidden_major(
     return census
 
 
+def fp8_head_refusal(head: Any, processor: Any, embed: Any) -> str | None:
+    """Return why ``head`` cannot be armed as an FP8 hidden-major draft head."""
+    if not isinstance(head, ParallelLMHead):
+        return f"the head is a {type(head).__name__}, not a ParallelLMHead"
+    if type(head.quant_method) not in (
+        UnquantizedEmbeddingMethod,
+        HiddenMajorLMHeadMethod,
+    ):
+        return (
+            f"the head's quant method is {type(head.quant_method).__name__}, "
+            "not UnquantizedEmbeddingMethod / HiddenMajorLMHeadMethod"
+        )
+    if head.weight.ndim != 2:
+        return f"the head's weight is {head.weight.ndim}-D"
+    if head.weight.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return f"the head's weight dtype is {head.weight.dtype}, expected float"
+    if embed is not None and getattr(embed, "weight", None) is head.weight:
+        return "the head is tied to the input embedding"
+    if processor is None:
+        return "no logits_processor next to the head"
+    if processor.head_dtype not in (None, head.weight.dtype):
+        return (
+            f"the logits processor projects in {processor.head_dtype}, the head is "
+            f"{head.weight.dtype}"
+        )
+    return None
+
+
+def _fp8_hidden_major_weights(
+    head: torch.nn.Module,
+) -> tuple[torch.nn.Parameter, torch.nn.Parameter]:
+    """Quantize ``head.weight`` to ``([hidden, shard] fp8, [shard] f32)``."""
+    src = (
+        head.weight.data.t()
+        if isinstance(getattr(head, "quant_method", None), HiddenMajorLMHeadMethod)
+        else head.weight.data
+    )
+    w_q, w_scale = quantize_weight_per_channel(src, transpose=True)
+    p_q = torch.nn.Parameter(fresh_buffer(w_q), requires_grad=False)
+    p_s = torch.nn.Parameter(fresh_buffer(w_scale), requires_grad=False)
+    if p_q.device.type == "tpu":
+        synchronize_tensors([p_q, p_s])
+    return p_q, p_s
+
+
+def fp8_hidden_major_head_copy(
+    head: ParallelLMHead,
+    w8a16_max_rows: int | None = None,
+    *,
+    prequant: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> ParallelLMHead:
+    """Shallow-copy ``head`` with a W8A8 FP8 ``[hidden, vocab_shard]`` weight.
+
+    Leaves the shared target verify head untouched in ``[vocab_shard, hidden]``
+    ``bfloat16``.
+    """
+    new = copy.copy(head)
+    new._parameters = head._parameters.copy()
+    new._buffers = head._buffers.copy()
+    new._modules = head._modules.copy()
+    if prequant is not None:
+        w_q = torch.nn.Parameter(prequant[0], requires_grad=False)
+        w_scale = torch.nn.Parameter(prequant[1], requires_grad=False)
+    else:
+        w_q, w_scale = _fp8_hidden_major_weights(head)
+    new.weight = w_q
+    new.weight_scale = w_scale
+    new.quant_method = FP8HiddenMajorLMHeadMethod(w8a16_max_rows=w8a16_max_rows)
+    return new
+
+
+def _reusable_attached_fp8_head(
+    draft_model: torch.nn.Module, draft_head: ParallelLMHead
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return pre-attached ``(draft_head_fp8, draft_head_scale)`` if reusable."""
+    if not envs.VLLM_TPU_MTP_PURE_W8A8_DECODE:
+        return None
+    fp8_buf = getattr(draft_model, "draft_head_fp8", None)
+    scale_buf = getattr(draft_model, "draft_head_scale", None)
+    if not isinstance(fp8_buf, torch.Tensor) or not isinstance(scale_buf, torch.Tensor):
+        return None
+    if fp8_buf.dtype != torch.float8_e4m3fn or scale_buf.dtype != torch.float32:
+        return None
+    if (
+        fp8_buf.device != draft_head.weight.device
+        or scale_buf.device != draft_head.weight.device
+    ):
+        return None
+    w_shape = tuple(draft_head.weight.shape)
+    expected = (
+        w_shape
+        if isinstance(
+            getattr(draft_head, "quant_method", None), HiddenMajorLMHeadMethod
+        )
+        else (w_shape[1], w_shape[0])
+    )
+    if tuple(fp8_buf.shape) != expected or tuple(scale_buf.shape) != (expected[1],):
+        return None
+    return fp8_buf, scale_buf
+
+
+def arm_draft_lm_head_fp8(
+    target_model: torch.nn.Module | None,
+    draft_model: torch.nn.Module,
+) -> dict[str, str]:
+    """``VLLM_TPU_LMH_FP8_DRAFT``: arm a W8A8 FP8 ``[hidden, vocab_shard]`` draft head.
+
+    Halves draft LM-head HBM bytes (``79.46 MB`` -> ``39.73 MB`` per TP=8 rank)
+    and runs all MTP draft token buckets (``m = 1..256``) on native FP8 x FP8
+    MXU (``w8a16_max_rows=0``, or ``-1`` single-pass pure W8A8 when
+    ``VLLM_TPU_MTP_PURE_W8A8_DECODE=1``), while keeping the target verify
+    ``lm_head`` untouched in ``[vocab_shard, hidden] bfloat16``. Idempotent once
+    armed.
+    """
+    draft_head: Any = getattr(draft_model, "lm_head", None)
+    if isinstance(
+        getattr(draft_head, "quant_method", None), FP8HiddenMajorLMHeadMethod
+    ):
+        if envs.VLLM_TPU_MTP_PURE_W8A8_DECODE:
+            draft_head.quant_method.w8a16_max_rows = -1
+        return {"draft": "already fp8 hidden-major " + _head_census(draft_head)}
+    target_lm = (
+        target_model.get_language_model()
+        if target_model is not None and hasattr(target_model, "get_language_model")
+        else target_model
+    )
+    target_head = getattr(target_lm, "lm_head", None) if target_lm is not None else None
+    shared = draft_head is not None and draft_head is target_head
+    why = fp8_head_refusal(
+        draft_head,
+        getattr(draft_model, "logits_processor", None),
+        getattr(getattr(draft_model, "model", None), "embed_tokens", None),
+    )
+    if why is not None:
+        raise ValueError(
+            f"VLLM_TPU_LMH_FP8_DRAFT=1: draft {why}; unset it for this model."
+        )
+    if not isinstance(draft_head, ParallelLMHead):
+        raise ValueError(
+            "VLLM_TPU_LMH_FP8_DRAFT=1: draft has no ParallelLMHead; "
+            "unset it for this model."
+        )
+    max_rows = -1 if envs.VLLM_TPU_MTP_PURE_W8A8_DECODE else 0
+    prequant = _reusable_attached_fp8_head(draft_model, draft_head)
+    if shared:
+        draft_model.lm_head = fp8_hidden_major_head_copy(
+            draft_head, w8a16_max_rows=max_rows, prequant=prequant
+        )
+        desc = "own fp8 hidden-major copy " + _head_census(draft_model.lm_head)
+    else:
+        head = cast(Any, draft_head)
+        if prequant is not None:
+            w_q = torch.nn.Parameter(prequant[0], requires_grad=False)
+            w_scale = torch.nn.Parameter(prequant[1], requires_grad=False)
+        else:
+            w_q, w_scale = _fp8_hidden_major_weights(head)
+        head.weight = w_q
+        head.weight_scale = w_scale
+        head.quant_method = FP8HiddenMajorLMHeadMethod(w8a16_max_rows=max_rows)
+        desc = "fp8 hidden-major in place " + _head_census(head)
+    census = {"draft": desc}
+    if target_head is not None and hasattr(target_head, "weight"):
+        census["verify"] = "kept [vocab, hidden] " + _head_census(target_head)
+    logger.info(
+        "MTP draft LM head armed W8A8 FP8 hidden-major: draft=%s verify=%s",
+        census["draft"],
+        census.get("verify", "off"),
+    )
+    return census
+
+
+def _single_pass_fp8_weights(
+    proj: Any,
+) -> tuple[torch.Tensor, torch.Tensor, int] | None:
+    """Return ``(w_q_kn, w_scale, w8a16_max_rows)`` if ``proj`` runs single-pass FP8."""
+    qm = getattr(proj, "quant_method", None)
+    if not isinstance(qm, Qwen4ExpFp8LinearMethod):
+        return None
+    if qm.prefill_high_prec and qm._dual_op is not None:
+        return None
+    if getattr(proj, "bias", None) is not None:
+        return None
+    w_q = getattr(proj, "weight", None)
+    w_scale = getattr(proj, "weight_scale", None)
+    if not isinstance(w_q, torch.Tensor) or not isinstance(w_scale, torch.Tensor):
+        return None
+    if w_q.dtype != torch.float8_e4m3fn or w_scale.dtype != torch.float32:
+        return None
+    if getattr(proj, KEEP_VLLM_LAYOUT_ATTR, False):
+        w_q = w_q.transpose(0, 1)
+    return w_q, w_scale, int(qm.w8a16_max_rows)
+
+
+def _enable_mtp_projection_fp8(proj: Any, *, pure_w8a8: bool) -> bool:
+    """Configure an MTP projection for native W8A8 FP8 execution.
+
+    When ``pure_w8a8`` is True (``VLLM_TPU_MTP_PURE_W8A8_DECODE=1``), also
+    upgrades projections pre-wrapped with ``Qwen4ExpFp8LinearMethod`` (e.g. by
+    ``VLLM_TPU_QSA_LOAD_FP8=1`` at ``w8a16_max_rows=64``) to pure single-pass
+    ``W8A8`` (``w8a16_max_rows=-1``, ``prefill_high_prec=False``) so MTP draft
+    steps avoid W8A16 BF16 weight widening and 2x residual HBM buffers.
+    """
+    if proj is None:
+        return False
+    max_rows = -1 if pure_w8a8 else 0
+    qm = getattr(proj, "quant_method", None)
+    if isinstance(qm, UnquantizedLinearMethod):
+        ok = enable_fp8_projection(proj, w8a16_max_rows=max_rows)
+        qm = getattr(proj, "quant_method", None)
+        if ok and pure_w8a8 and isinstance(qm, Qwen4ExpFp8LinearMethod):
+            qm.prefill_high_prec = False
+            qm._dual_op = None
+        return ok
+    if pure_w8a8 and isinstance(qm, Qwen4ExpFp8LinearMethod):
+        qm.w8a16_max_rows = -1
+        qm.prefill_high_prec = False
+        qm._dual_op = None
+        return True
+    return False
+
+
 def mtp_checkpoint_name(name):
     """Draft parameter name for a checkpoint tensor; None for target tensors.
 
@@ -396,7 +795,11 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.hc_count = t.hc_count
         self.embed_tokens = VocabParallelEmbedding(t.vocab_size, t.hidden_size)
         # Read once at build time (static per traced draft graph).
-        self.embed_h8 = bool(envs.VLLM_TPU_DRAFT_EMBED_H8)
+        self.embed_h8 = bool(
+            envs.VLLM_TPU_DRAFT_EMBED_H8 or envs.VLLM_TPU_MTP_FAST_STEP
+        )
+        if self.embed_h8:
+            _load_tp_ar_decode()
         self.embed_repl = bool(envs.VLLM_TPU_DRAFT_EMBED_REPL)
         self.embed_repl_tgt = bool(envs.VLLM_TPU_TARGET_EMBED_REPL)
         self.pre_fc_norm_embedding = GemmaRMSNorm(t.hidden_size, eps=t.rms_norm_eps)
@@ -443,6 +846,25 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         # decode/prefill mix (auto prefill and decode fusion pick by token count).
         for layer in self.layers:
             cast(Any, layer.self_attn).single_graph = True
+        if envs.VLLM_TPU_MTP_LOAD_FP8 or envs.VLLM_TPU_MTP_PURE_W8A8_DECODE:
+            pure_w8a8 = bool(envs.VLLM_TPU_MTP_PURE_W8A8_DECODE)
+            for proj in (self.fc_embedding, self.fc_hidden):
+                _enable_mtp_projection_fp8(proj, pure_w8a8=pure_w8a8)
+            if not mk_envs.VLLM_TPU_MK_DRAFT:
+                mk_spec = str(mk_envs.VLLM_TPU_MEGAKERNEL or "")
+                allow_o_proj = "mtptail=1" not in mk_spec
+                for layer in self.layers:
+                    attn = cast(Any, layer.self_attn)
+                    attn_projs = [
+                        getattr(attn, "q_proj", None),
+                        getattr(attn, "k_proj", None),
+                        getattr(attn, "v_proj", None),
+                        getattr(getattr(attn, "indexer", None), "index_qk_proj", None),
+                    ]
+                    if allow_o_proj and not getattr(attn, "_proj_merge", False):
+                        attn_projs.append(getattr(attn, "o_proj", None))
+                    for proj in attn_projs:
+                        _enable_mtp_projection_fp8(proj, pure_w8a8=pure_w8a8)
         for module in self.modules():
             if isinstance(module, GatedResidual):
                 module.disable_decode_fused()
@@ -457,6 +879,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         # Trace-time switch for DRAFT_ASM_ONE / DRAFT_ASM_CAP: keep ragged
         # metadata in int32 instead of casting to int64 (avoids X64Split pairs).
         self.meta_i32 = False
+        self._mtp_fc_fuse_fp8_op: Any = (
+            _get_mtp_fc_fuse_fp8_op() if envs.VLLM_TPU_MTP_FUSED_INPUT_FP8 else None
+        )
 
     def embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Token embedding lookup for the draft.
@@ -480,11 +905,17 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             return replicated_lookup(table, input_ids)
         if not getattr(self, "embed_h8", False) or int(getattr(emb, "tp_size", 1)) <= 1:
             return emb(input_ids)
-        from vllm.distributed import tensor_model_parallel_all_reduce
-
-        partial = _vocab_parallel_partial(emb, input_ids)
+        if (
+            getattr(emb, "reduce_results", True) is not True
+            or getattr(emb, "parallel_group", None) is not None
+            or getattr(emb, "use_fused_embedding", False)
+        ):
+            return emb(input_ids)
         tp_ar_decode = _load_tp_ar_decode()
-        if tp_ar_decode is not None and tp_ar_decode.use_kernel(partial):
+        if tp_ar_decode is None or getattr(tp_ar_decode, "_ARMED", None) is None:
+            return emb(input_ids)
+        partial = _vocab_parallel_partial(emb, input_ids)
+        if tp_ar_decode.use_kernel(partial):
             return tp_ar_decode.kernel_all_reduce(partial)
         return tensor_model_parallel_all_reduce(partial)
 
@@ -492,6 +923,28 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         """[T, hc*H] decoder input from the token and the previous hidden."""
         tokens = hidden_states.shape[0]
         embeds = self.embed(input_ids) if inputs_embeds is None else inputs_embeds
+        if envs.VLLM_TPU_MTP_FUSED_INPUT_FP8:
+            emb_fp8 = _single_pass_fp8_weights(self.fc_embedding)
+            hid_fp8 = _single_pass_fp8_weights(self.fc_hidden)
+            if emb_fp8 is not None and hid_fp8 is not None:
+                norm_embeds = self.pre_fc_norm_embedding(embeds)
+                norm_hidden = self.pre_fc_norm_hidden(hidden_states)
+                if norm_embeds.ndim == 2 and norm_hidden.ndim == 2:
+                    op = self._mtp_fc_fuse_fp8_op
+                    if op is None:
+                        op = _get_mtp_fc_fuse_fp8_op()
+                        self._mtp_fc_fuse_fp8_op = op
+                    return _call_mtp_fc_fuse_fp8(
+                        op,
+                        norm_embeds,
+                        norm_hidden,
+                        emb_fp8[0],
+                        emb_fp8[1],
+                        hid_fp8[0],
+                        hid_fp8[1],
+                        emb_fp8[2],
+                        hid_fp8[2],
+                    )
         embeds = self.fc_embedding(self.pre_fc_norm_embedding(embeds))
         hidden = self.pre_fc_norm_hidden(hidden_states)
         hidden = self.fc_hidden(hidden.reshape(tokens * self.hc_count, -1))
@@ -727,7 +1180,10 @@ class Qwen4ExpMTP(nn.Module):
         self.kv_producer = draft_kv_producer(vllm_config)
         self.model = Qwen4ExpMultiTokenPredictor(cfg, prefixes)
         self.lm_head = ParallelLMHead(t.vocab_size, t.hidden_size, prefix="lm_head")
-        self.logits_processor = LogitsProcessor(t.vocab_size)
+        lp = LogitsProcessor(t.vocab_size)
+        if type(lp) is _VllmLogitsProcessor:
+            lp.__class__ = _DraftTopTokensLogitsProcessor
+        self.logits_processor = lp
         # Hidden width of draft step 0's target input and the loop carry.
         self.target_hidden_size = t.hidden_size * t.hc_count
 
@@ -828,10 +1284,20 @@ class Qwen4ExpMTP(nn.Module):
         )
         return True
 
+    def arm_fp8_lm_head(
+        self, target_model: nn.Module | None = None
+    ) -> dict[str, str]:
+        """Arm ``VLLM_TPU_LMH_FP8_DRAFT`` once after LM-head sharing."""
+        if not envs.VLLM_TPU_LMH_FP8_DRAFT:
+            return {}
+        return arm_draft_lm_head_fp8(target_model, self)
+
     def arm_hidden_major_lm_head(
         self, target_model: nn.Module | None = None
     ) -> dict[str, str]:
         """Arm ``VLLM_TPU_LMH_HIDDEN_MAJOR_DRAFT`` once after LM-head sharing."""
+        if envs.VLLM_TPU_LMH_FP8_DRAFT:
+            return self.arm_fp8_lm_head(target_model)
         if not envs.VLLM_TPU_LMH_HIDDEN_MAJOR_DRAFT:
             return {}
         return arm_draft_lm_head_hidden_major(target_model, self)
@@ -843,12 +1309,13 @@ class Qwen4ExpMTP(nn.Module):
         embedding and LM head and before tracing any draft graph:
         1. Replicated-embedding bind and TP-rank agreement
            (``VLLM_TPU_DRAFT_EMBED_REPL`` / ``VLLM_TPU_TARGET_EMBED_REPL``).
-        2. Draft hidden-major LM head relayout
-           (``VLLM_TPU_LMH_HIDDEN_MAJOR_DRAFT``).
+        2. Draft W8A8 FP8 / hidden-major LM head relayout
+           (``VLLM_TPU_LMH_FP8_DRAFT`` / ``VLLM_TPU_LMH_HIDDEN_MAJOR_DRAFT``).
         3. KV-producer guard for ``VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE``.
         4. Shared target-to-draft QSA selection buffers when enabled.
         """
         self.bind_replicated_embedding()
+        self.arm_fp8_lm_head(target_model)
         self.arm_hidden_major_lm_head(target_model)
         if envs.VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE and self.kv_producer:
             raise ValueError(
@@ -1059,4 +1526,7 @@ class Qwen4ExpMTP(nn.Module):
         for module in self.modules():
             if isinstance(module, GatedResidual) and module.use_mix:
                 module.transpose_up_weight()
-        return set(parameters)
+            qm = getattr(module, "quant_method", None)
+            if isinstance(qm, Qwen4ExpFp8LinearMethod):
+                qm.process_weights_after_loading(module)
+        return set(dict(self.named_parameters()))

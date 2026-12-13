@@ -83,7 +83,14 @@ from .qsa_full_lean import (
 )
 from .qsa_full_lean import lean_step_block as _lean_step_block
 
-IDX_KEYS = ("radix_bits", "union_qsplit", "table_prefetch")
+IDX_KEYS = (
+    "radix_bits",
+    "union_qsplit",
+    "table_prefetch",
+    "select_opt",
+    "small_batch",
+    "scan_bound",
+)
 
 
 def thresholds_radix2(bits: jax.Array, ids: jax.Array, nv: jax.Array, K: int, G: int):
@@ -135,10 +142,18 @@ def scan_rows(S: int) -> int:
 
 
 def thresholds_radix2_rolled(
-    bits: jax.Array, ids: jax.Array, nv: jax.Array, K: int, G: int
+    bits: jax.Array,
+    ids: jax.Array,
+    nv: jax.Array,
+    K: int,
+    G: int,
+    tie_skip: bool = False,
 ):
     """`thresholds_radix2` with the value and tie passes as fori_loops: the same
-    candidates, counts and selects in the same order, so identical `(thr, tmax)`."""
+    candidates, counts and selects in the same order, so identical `(thr, tmax)`.
+    With `tie_skip`, the tie loop is skipped under `lax.cond` when no row truncates
+    a tie (`max(trunc) == 0`); otherwise every row's `tmax` is `G` whatever `ties`
+    finds."""
     cnt = lambda m: jnp.sum(m.astype(I32), axis=(1, 2), keepdims=True)  # noqa: E731
     over = nv > K
     one = jnp.int32(1)
@@ -174,18 +189,36 @@ def thresholds_radix2_rolled(
             n3 < need, c3, jnp.where(n2 < need, c2, jnp.where(n1 < need, c1, t))
         )
 
-    t = jnp.zeros(nv.shape, I32)
-    if npass:
-        t = jax.lax.fori_loop(0, npass, tpass, t)
-    if nb % 2:
-        cand = t | 1
-        t = jnp.where(cnt(eq & (ids < cand)) < need, cand, t)
-    tmax = jnp.where(over & (cnt(eq) > need), t, G)
+    def ties() -> jax.Array:
+        t = jnp.zeros(nv.shape, I32)
+        if npass:
+            t = jax.lax.fori_loop(0, npass, tpass, t)
+        if nb % 2:
+            cand = t | 1
+            t = jnp.where(cnt(eq & (ids < cand)) < need, cand, t)
+        return t
+
+    if tie_skip:
+        trunc = over & (cnt(eq) > need)
+        t = jax.lax.cond(
+            jnp.max(trunc.astype(I32)) > 0,
+            ties,
+            lambda: jnp.zeros(nv.shape, I32),
+        )
+        tmax = jnp.where(trunc, t, G)
+    else:
+        t = ties()
+        tmax = jnp.where(over & (cnt(eq) > need), t, G)
     return thr, tmax
 
 
 def thresholds_radix2_bounded(
-    bits: jax.Array, ids: jax.Array, nv: jax.Array, K: int, G: int
+    bits: jax.Array,
+    ids: jax.Array,
+    nv: jax.Array,
+    K: int,
+    G: int,
+    tie_skip: bool = False,
 ):
     """q38 HXSCAN (`scan_bound`, VLLM_TPU_MK_SCAN_BOUND): `thresholds_radix2` over the
     first `scan_rows(S) * k` sublane rows only, `k` the class covering the rows'
@@ -202,6 +235,10 @@ def thresholds_radix2_bounded(
 
     def cls(j: int) -> Any:
         sv = CR * (j + 1)
+        if tie_skip:
+            return lambda: thresholds_radix2_rolled(
+                bits[:, :sv], ids[:, :sv], nv, K, G, tie_skip=True
+            )
         return lambda: thresholds_radix2_rolled(bits[:, :sv], ids[:, :sv], nv, K, G)
 
     return bswitch(k - 1, [cls(j) for j in range(NC)])
@@ -283,6 +320,7 @@ class _IdxMixin:
         union_qsplit: int = 0,
         table_prefetch: bool = False,
         scan_bound: int = 0,
+        select_opt: bool = False,
         **kw: Any,
     ) -> None:
         super().__init__(**kw)
@@ -292,7 +330,9 @@ class _IdxMixin:
             bool(table_prefetch),
         )
         self.scan_bound = int(scan_bound)
+        self.select_opt = bool(select_opt)
         assert self.radix_bits in (1, 2), radix_bits
+        assert self.scan_bound in (0, 1, 2), scan_bound
         assert not self.scan_bound or self.radix_bits == 2, (
             "scan_bound needs the radix-2 thresholds",
             radix_bits,
@@ -310,6 +350,8 @@ class _IdxMixin:
             return ix.thresholds(bits, ids, nv, K, G, fast=True)
         if self.radix_bits == 2:
             if self.scan_bound:
+                if self.scan_bound >= 2:
+                    return thresholds_radix2_bounded(bits, ids, nv, K, G, True)
                 return thresholds_radix2_bounded(bits, ids, nv, K, G)
             return thresholds_radix2(bits, ids, nv, K, G)
         return ix.thresholds(bits, ids, nv, K, G)
@@ -446,6 +488,10 @@ class _IdxMixin:
             for c in copies(o + 1):
                 c.start()
 
+        if self.select_opt and getattr(self, "union_issue", 0):
+            self._issue_slab(ctx, l).start()
+            ctx._xua_slab_l = l
+
     # ------------------------------------------------------------ selection (generated
     # copy)
     def _select(self, ctx: Any, l: Any, slot: Any) -> None:  # noqa: E741
@@ -477,7 +523,7 @@ class _IdxMixin:
         ]
         for c in outs:
             c.start()
-        nreq = MB // T
+        nreq = self._active_nreq(ex)
         for q in range(nreq):
             for t in range(T):
                 for h in range(ix.IDX_HEADS):
@@ -513,65 +559,91 @@ class _IdxMixin:
             consts = ix.compact_consts(S, K)
             lid = consts[-1]
             scr["qi_z"][...] = jnp.zeros((1, 128), I32)
-            scr["qu_code"][...] = jnp.zeros((S, 128), I32)
+            if self.select_opt and lean:
+                with ctx.stream.sc("qsa_rowsel", 2):
+                    code_acc = jnp.zeros((S, 128), I32)
+                    for i in range(n):
+                        r = lo + i
+                        nvr = scr["qi_nv"][r][:, :1]
+                        ga = ctx.extra[CTXQ][r // T] // 4
+                        b = jnp.where(
+                            lid < nvr,
+                            pltpu.bitcast(scr["qi_s"][s0 + i].reshape(S, 128), I32),
+                            -1,
+                        )
+                        th, tm = scr["qi_th"][r][:, :1], scr["qi_tm"][r][:, :1]
+                        ov = nvr > K
+                        sel = (ov & ((b > th) | ((b == th) & (lid <= tm)))) | (
+                            ~ov & (b >= 0)
+                        )
+                        scr["qc_sga"][r] = jnp.sum((sel & (lid == ga)).astype(I32))
+                        pool_sel = sel & (lid < ga)
+                        kept = jnp.sum(pool_sel.astype(I32))
+                        code_acc = code_acc | jnp.where(pool_sel, 1 << i, 0)
+                        scr["qi_kvl"][r] = 4 * kept
+                    scr["qu_code"][...] = code_acc
+            else:
+                scr["qu_code"][...] = jnp.zeros((S, 128), I32)
 
-            def row(r: Any, carry: Any) -> Any:
-                nvr = scr["qi_nv"][r][:, :1]
-                ga = ctx.extra[CTXQ][r // T] // 4
-                b = jnp.where(
-                    lid < nvr,
-                    pltpu.bitcast(scr["qi_s"][r - lo + s0].reshape(S, 128), I32),
-                    -1,
-                )
-                th, tm = scr["qi_th"][r][:, :1], scr["qi_tm"][r][:, :1]
-                ov = nvr > K
-                sel = (ov & ((b > th) | ((b == th) & (lid <= tm)))) | (~ov & (b >= 0))
-                # Recent groups (>= g_a) leave the pool path; remember whether g_a was
-                # selected.
-                scr["qc_sga"][r] = jnp.sum((sel & (lid == ga)).astype(I32))
-                kept = jnp.sum((sel & (lid < ga)).astype(I32))
-                # Row bit r - lo of every pool-path group it selects.
-                scr["qu_code"][...] = scr["qu_code"][...] | jnp.where(
-                    sel & (lid < ga), jnp.left_shift(1, r - lo), 0
-                )
-                if (
-                    not lean and self._need_ids()
-                    # MM: the row's compacted ids (read only by the per-row path and the
-                    # debug output)
-                ):
-                    bp = jnp.where(lid < ga, b, -1)
-                    b2 = jnp.where(sel & (lid < ga), bp, -1)
-                    pos = ix.compact_row(
-                        b2,
-                        jnp.zeros((1, 1), I32),
-                        jnp.zeros((1, 1), I32) + G,
-                        jnp.zeros((1, 1), I32) + kept,
-                        K,
-                        consts,
+                def row(r: Any, carry: Any) -> Any:
+                    nvr = scr["qi_nv"][r][:, :1]
+                    ga = ctx.extra[CTXQ][r // T] // 4
+                    b = jnp.where(
+                        lid < nvr,
+                        pltpu.bitcast(scr["qi_s"][r - lo + s0].reshape(S, 128), I32),
+                        -1,
                     )
-                    scr["qi_id"][r] = pos
-                    if not self._skip_qi_ids():
-                        cs = [
-                            pltpu.make_async_copy(
-                                scr["qi_id"].at[r],
-                                scr["qi_ids"].at[pl.ds(r, 1), pl.ds(0, K)],
-                                scr["qi_sem"].at[1],
-                            ),
-                            pltpu.make_async_copy(
-                                scr["qi_z"],
-                                scr["qi_ids"].at[pl.ds(r, 1), pl.ds(K, 128)],
-                                scr["qi_sem"].at[2],
-                            ),
-                        ]
-                        for c in cs:
-                            c.start()
-                        for c in cs:
-                            c.wait()
-                scr["qi_kvl"][r] = 4 * kept
-                return carry
+                    th, tm = scr["qi_th"][r][:, :1], scr["qi_tm"][r][:, :1]
+                    ov = nvr > K
+                    sel = (ov & ((b > th) | ((b == th) & (lid <= tm)))) | (
+                        ~ov & (b >= 0)
+                    )
+                    # Recent groups (>= g_a) leave the pool path; remember whether g_a
+                    # was selected.
+                    scr["qc_sga"][r] = jnp.sum((sel & (lid == ga)).astype(I32))
+                    kept = jnp.sum((sel & (lid < ga)).astype(I32))
+                    # Row bit r - lo of every pool-path group it selects.
+                    scr["qu_code"][...] = scr["qu_code"][...] | jnp.where(
+                        sel & (lid < ga), jnp.left_shift(1, r - lo), 0
+                    )
+                    if (
+                        not lean and self._need_ids()
+                        # MM: the row's compacted ids (read only by the per-row path and
+                        # the debug output)
+                    ):
+                        bp = jnp.where(lid < ga, b, -1)
+                        b2 = jnp.where(sel & (lid < ga), bp, -1)
+                        pos = ix.compact_row(
+                            b2,
+                            jnp.zeros((1, 1), I32),
+                            jnp.zeros((1, 1), I32) + G,
+                            jnp.zeros((1, 1), I32) + kept,
+                            K,
+                            consts,
+                        )
+                        scr["qi_id"][r] = pos
+                        if not self._skip_qi_ids():
+                            cs = [
+                                pltpu.make_async_copy(
+                                    scr["qi_id"].at[r],
+                                    scr["qi_ids"].at[pl.ds(r, 1), pl.ds(0, K)],
+                                    scr["qi_sem"].at[1],
+                                ),
+                                pltpu.make_async_copy(
+                                    scr["qi_z"],
+                                    scr["qi_ids"].at[pl.ds(r, 1), pl.ds(K, 128)],
+                                    scr["qi_sem"].at[2],
+                                ),
+                            ]
+                            for c in cs:
+                                c.start()
+                            for c in cs:
+                                c.wait()
+                    scr["qi_kvl"][r] = 4 * kept
+                    return carry
 
-            with ctx.stream.sc("qsa_rowsel", 2):
-                jax.lax.fori_loop(lo, lo + n, row, 0)
+                with ctx.stream.sc("qsa_rowsel", 2):
+                    jax.lax.fori_loop(lo, lo + n, row, 0)
             KU, D = self._union_width(ex), max(self.dcp, 1)
             with ctx.stream.sc("qsa_ucompact", 2):
                 if (
@@ -750,7 +822,11 @@ def lean_step_block(indexed: dict, qsa: dict | None) -> Any:
     class (both carry `_LeanMixin`) engages it the same way; QX over MM's / D14's plain
     block refuses it."""
     owned = int(indexed.get("select_owned", 0) or 0)  # q38 L1-SELLOOP
-    indexed = {k: v for k, v in indexed.items() if k != "select_owned"}
+    indexed = {
+        k: v
+        for k, v in indexed.items()
+        if k not in ("select_owned", "twin_split", "twin_chunk_score", "oct_score")
+    }
     if (
         "qx_early" in indexed
     ):  # q38 L1-QX: X-DCP-QX-EARLY over the class below (end of module)
@@ -766,8 +842,10 @@ def lean_step_block(indexed: dict, qsa: dict | None) -> Any:
         blk = cls(**indexed, **(qsa or {}))
     if owned:
         assert blk is not None and hasattr(blk, "engage_select_owned"), (
-            "select_owned (VLLM_TPU_MK_SELECT_OWNED) needs the D08 S1 lean block "
-            "(VLLM_TPU_MK_SLOT_BATCH=1)",
+            (
+                "select_owned (VLLM_TPU_MK_SELECT_OWNED) needs the D08 S1 lean block "
+                "(VLLM_TPU_MK_SLOT_BATCH=1)"
+            ),
             type(blk),
         )
         blk.engage_select_owned(owned)

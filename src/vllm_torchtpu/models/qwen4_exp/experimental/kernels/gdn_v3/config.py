@@ -334,6 +334,10 @@ class GDNConfig:
     # of `compute_g1` (sequences in sublanes, served per-sequence MXU products
     # unchanged). Left out of the kernel metadata while False.
     g1_body: bool = False
+    # VLLM_TPU_GDN_G1_FAST_VMEM: eliminates 16 intermediate VMEM staging
+    # scratches in `compute_g1` via in-VREG L8 fusion and direct Stage B/D
+    # VREG operands. Left out of the kernel metadata while False.
+    g1_fast_vmem: bool = False
     # BATCHED: the kernel itself writes zeros to output rows
     # [zero_from, batch_size) (zero_from from SMEM), the rows no sequence of
     # the call owns, instead of reading a zero-filled output buffer. Left out
@@ -536,7 +540,7 @@ class GDNConfig:
         if self.uses_factored_window:
             suffix += "_fact"
         if self.g1_body:
-            suffix += "_g1"
+            suffix += "_g1_fv" if self.g1_fast_vmem else "_g1"
         if self.direct_solve and not self.is_kda and not self.use_recurrent:
             suffix += "_ds"
         return (
@@ -558,6 +562,8 @@ class GDNConfig:
             cfgs_dict.pop("factored_window", None)
         if not self.g1_body:
             cfgs_dict.pop("g1_body", None)
+        if not (self.g1_body and self.g1_fast_vmem):
+            cfgs_dict.pop("g1_fast_vmem", None)
         if not self.zero_fill_rows:
             cfgs_dict.pop("zero_fill_rows", None)
         if not self.ba_packed:

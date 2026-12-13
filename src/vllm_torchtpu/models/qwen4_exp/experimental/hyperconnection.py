@@ -42,6 +42,9 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_prefill_policy impor
 )
 
 from .kernels.hc_decode import (
+    MAX_TOKENS as DECODE_MAX_TOKENS,
+)
+from .kernels.hc_decode import (
     decode_fused_allows,
     decode_fused_max_rows,
     decode_tile_rows,
@@ -91,6 +94,11 @@ def prefill_full_variant() -> tuple[bool, bool]:
         )
         return False, False
     return up_t, inject
+
+
+def decode_up_t_variant() -> bool:
+    """``up_t`` of the fused decode mix ops (kept active under SC AG offload)."""
+    return bool(envs.TPU_QWEN4_HC_DECODE_UP_T)
 
 
 def legacy_prefill_policy() -> bool:
@@ -180,14 +188,24 @@ class GatedResidual(common_hc.GatedResidual):
         self.prefill_combine_tile = prefill_combine_tile
         # Legacy tile pairs (see legacy_prefill_policy); never with "auto".
         self._legacy_pairs = legacy and isinstance(prefill_full_tile, int)
-        wide = envs.VLLM_TPU_HC_PREFILL_WIDE_TILE
+        respect_cfg_tile = bool(
+            envs.VLLM_TPU_HC_RESPECT_CONFIG_TILE or envs.VLLM_TPU_PREFILL_2048_FAST
+        )
+        wide = (
+            int(plan.value("VLLM_TPU_HC_PREFILL_WIDE_TILE"))
+            if respect_cfg_tile
+            else envs.VLLM_TPU_HC_PREFILL_WIDE_TILE
+        )
         if wide and isinstance(prefill_full_tile, int) and prefill_full_tile:
-            if wide % prefill_full_tile or wide <= prefill_full_tile:
+            if respect_cfg_tile and wide == prefill_full_tile:
+                full_tiles: tuple[int, ...] = (prefill_full_tile,)
+            elif wide % prefill_full_tile or wide <= prefill_full_tile:
                 raise ValueError(
                     "VLLM_TPU_HC_PREFILL_WIDE_TILE must be a larger multiple of "
                     "hc_prefill_full_tile"
                 )
-            full_tiles: tuple[int, ...] = (wide, prefill_full_tile)
+            else:
+                full_tiles = (wide, prefill_full_tile)
         else:
             full_tiles = (
                 AUTO_MIX_TILES if prefill_full_tile == "auto" else (prefill_full_tile,)
@@ -230,6 +248,7 @@ class GatedResidual(common_hc.GatedResidual):
         self._decode_combine_mix_op = None
         self._hcx_max_rows = decode_xla_max_rows()
         self._hcf_max_rows = decode_fused_max_rows()
+        self._decode_prefer_fused = bool(envs.VLLM_TPU_HC_DECODE_PREFER_FUSED)
 
         if (
             self.use_mix
@@ -419,11 +438,19 @@ class GatedResidual(common_hc.GatedResidual):
         eps = self.hc_norm.variance_epsilon
         max_tile = decode_tile_rows(envs.TPU_QWEN4_HC_DECODE_TILE_ROWS)
         cmp = bool(envs.TPU_QWEN4_HC_DECODE_COMPARE)
+        cmp_block_dma = bool(cmp and envs.VLLM_TPU_HC_CMP_BLOCK_DMA)
+        cmp_single_pass_vreg = bool(
+            cmp_block_dma and envs.VLLM_TPU_HC_CMP_SINGLE_PASS_VREG
+        )
         wide = envs.TPU_QWEN4_HC_DECODE_WIDE
         wide_min_rows = envs.TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS
         inject_fold = bool(envs.TPU_QWEN4_HC_DECODE_INJECT_FOLD)
         w1_sched = envs.TPU_QWEN4_HC_DECODE_W1_SCHED == "1"
-        up_t = bool(envs.TPU_QWEN4_HC_DECODE_UP_T)
+        up_t = decode_up_t_variant()
+        if self._decode_prefer_fused and not wide and max_tile > 256:
+            # A 512-row single tile in hc_decode.py exceeds 56 MiB VMEM; two
+            # 256-row tiles fit under 51 MiB while wide=1 serves 512 directly.
+            max_tile = 256
         extra_kw: dict = {}
         if up_transposed:
             extra_kw["up_transposed"] = True
@@ -433,10 +460,16 @@ class GatedResidual(common_hc.GatedResidual):
             extra_kw["max_tile"] = max_tile
         if cmp:
             extra_kw["cmp"] = True
+            if cmp_block_dma:
+                extra_kw["cmp_block_dma"] = True
+                if cmp_single_pass_vreg:
+                    extra_kw["cmp_single_pass_vreg"] = True
         if wide:
             extra_kw["wide"] = wide
             if wide_min_rows:
                 extra_kw["wide_min_rows"] = wide_min_rows
+            if self._decode_prefer_fused:
+                extra_kw["wide_max_rows"] = DECODE_MAX_TOKENS
         if inject_fold:
             extra_kw["inject_fold"] = True
         if w1_sched:
@@ -512,8 +545,13 @@ class GatedResidual(common_hc.GatedResidual):
                 )
             )
         }
+        combine_mix = (
+            bool(plan.value("VLLM_TPU_HC_PREFILL_COMBINE_MIX"))
+            if (envs.VLLM_TPU_HC_RESPECT_CONFIG_TILE or envs.VLLM_TPU_PREFILL_2048_FAST)
+            else bool(envs.VLLM_TPU_HC_PREFILL_COMBINE_MIX)
+        )
         if (
-            envs.VLLM_TPU_HC_PREFILL_COMBINE_MIX
+            combine_mix
             and self._prefill_full_ops
             and self.use_combine
             and hasattr(self, "block_inject_weight")
@@ -663,7 +701,11 @@ class GatedResidual(common_hc.GatedResidual):
             not self._prefill_disabled
             and self.prefill_full_tile
             and self.config.hc_per_branch_norm
-            and (self._hardware is not None or self._legacy_pairs)
+            and (
+                self._hardware is not None
+                or self._legacy_pairs
+                or self._prefill_fused_mix_enabled
+            )
         ):
             self._build_prefill_full_ops(self._hardware, up_transposed=True)
 
@@ -686,8 +728,10 @@ class GatedResidual(common_hc.GatedResidual):
         if decode_token_tile(hyper_input.shape[0]) is None:
             return False
         if self._decode_mix_op is self._tpu_decode_mix_op:
-            if self.prefill_full_tile not in ("auto", 0) and self._use_prefill_mix(
-                hyper_input
+            if (
+                not self._decode_prefer_fused
+                and self.prefill_full_tile not in ("auto", 0)
+                and self._use_prefill_mix(hyper_input)
             ):
                 return False
             return _same_tpu_bf16(hyper_input, *self._decode_weights())
@@ -1063,6 +1107,7 @@ __all__ = [
     "GroupedGemmaRMSNorm",
     "HyperConnectionBase",
     "HyperConnectionConfig",
+    "decode_up_t_variant",
     "legacy_prefill_policy",
     "prefill_full_variant",
     "sparse_core_all_gather_offload",

@@ -102,6 +102,25 @@ REFERENCE_ENV: dict[str, tuple[str, Any]] = {
 _TRUE_STRINGS = ("true", "1", "yes", "on")
 _FALSE_STRINGS = ("false", "0", "no", "off")
 
+# Opt-in 0-ULP prefill feature bundle activated by VLLM_TPU_PREFILL_2048_FAST=1
+# even on low-mns prefill engines (e.g. PP=8 TP=1 mns=14); explicit per-feature
+# env vars still take precedence, and DCP / PLE_CPU_OFFLOAD remain untouched.
+PREFILL_2048_FAST_DEFAULTS: dict[str, Any] = {
+    "TPU_GDN_CHUNK_PAIR": True,
+    "VLLM_TPU_GDN_CONV_WEIGHT_KMAJOR": True,
+    "VLLM_TPU_GDN_HOIST_METADATA": True,
+    "VLLM_TPU_HC_PREFILL_COMBINE_MIX": True,
+    "VLLM_TPU_HC_PREFILL_WIDE_TILE": 256,
+    "VLLM_TPU_HC_PREFILL_INJECT": True,
+    "VLLM_TPU_HC_PREFILL_UP_T": True,
+    "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT": True,
+    "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE": True,
+    "VLLM_TPU_QSA_INDEXER_HOIST_META": True,
+    "VLLM_TPU_QSA_PREFILL_BITSET_OWNED": True,
+    "VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED": True,
+    "VLLM_TPU_QWEN4_FUSED_PREP_FUNCTIONAL": True,
+}
+
 
 def _parse_reference_env(name: str, kind: str, default: Any) -> Any:
     """The reference envs.env_bool / env_nonnegative_int / env_optional_int."""
@@ -132,21 +151,50 @@ def _parse_reference_env(name: str, kind: str, default: Any) -> Any:
 def reference_overrides() -> dict[str, Any]:
     """The `REFERENCE_ENV` features from the environment, plus the bound
     config's reference keys (`config_overrides`)."""
+    fast_prefill = bool(
+        _parse_reference_env("VLLM_TPU_PREFILL_2048_FAST", _BOOL, False)
+    )
     out = {
-        name: _parse_reference_env(name, kind, default)
+        name: _parse_reference_env(
+            name,
+            kind,
+            PREFILL_2048_FAST_DEFAULTS.get(name, default) if fast_prefill else default,
+        )
         for name, (kind, default) in REFERENCE_ENV.items()
     }
     out.update(_bound_config_overrides)
     return out
 
 
+def _per_rank_gdn_v_heads(vllm_config: Any) -> int:
+    """Per-TP-rank GDN value heads (48 on PP=8 TP=1, 24 on TP=2, 6 on TP=8)."""
+    model_cfg = getattr(vllm_config, "model_config", None)
+    hf_cfg = getattr(model_cfg, "hf_text_config", None) or getattr(
+        model_cfg, "hf_config", None
+    )
+    n_v_total = int(getattr(hf_cfg, "linear_num_value_heads", 0) or 0)
+    parallel_cfg = getattr(vllm_config, "parallel_config", None)
+    tp = int(getattr(parallel_cfg, "tensor_parallel_size", 1) or 1)
+    return n_v_total // max(1, tp)
+
+
 def config_overrides(vllm_config: Any) -> dict[str, Any]:
     """The reference's ``--additional-config`` reads of plan features:
-    ``qwen4_exp.engram_config.cpu_offload`` -> PLE_CPU_OFFLOAD (default off)."""
+    ``qwen4_exp.engram_config.cpu_offload`` -> PLE_CPU_OFFLOAD (default off),
+    plus ``TPU_GDN_CHUNK_PAIR=False`` auto-guard on ``PP=8`` (``TP=1``,
+    ``num_v_heads >= 48``) under ``VLLM_TPU_PREFILL_2048_FAST=1`` when
+    ``TPU_GDN_CHUNK_PAIR`` is not explicitly set in the environment."""
     additional = vllm_config.additional_config
     qwen = additional.get("qwen4_exp", {}) if isinstance(additional, dict) else {}
     engram = qwen.get("engram_config", {}) if isinstance(qwen, dict) else {}
-    return {"PLE_CPU_OFFLOAD": bool(engram.get("cpu_offload", False))}
+    out: dict[str, Any] = {"PLE_CPU_OFFLOAD": bool(engram.get("cpu_offload", False))}
+    if _parse_reference_env("VLLM_TPU_PREFILL_2048_FAST", _BOOL, False):
+        raw_pair = os.environ.get(  # experimental-env-read: served reference flags
+            "TPU_GDN_CHUNK_PAIR"
+        )
+        if _per_rank_gdn_v_heads(vllm_config) >= 48 and not (raw_pair or "").strip():
+            out["TPU_GDN_CHUNK_PAIR"] = False
+    return out
 
 
 def profile_name(vllm_config: Any) -> str:
@@ -376,9 +424,7 @@ def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
     if envs.QWEN4_EXP_PACK_MAIN_KV is not None:
         factors["QWEN4_EXP_PACK_MAIN_KV"] = bool(envs.QWEN4_EXP_PACK_MAIN_KV)
     if envs.QWEN4_EXP_PACK_COMPRESSED_K is not None:
-        factors["QWEN4_EXP_PACK_COMPRESSED_K"] = bool(
-            envs.QWEN4_EXP_PACK_COMPRESSED_K
-        )
+        factors["QWEN4_EXP_PACK_COMPRESSED_K"] = bool(envs.QWEN4_EXP_PACK_COMPRESSED_K)
     for pd_key in (
         "VLLM_TPU_PD_GATHER_BULK",
         "VLLM_TPU_PD_STAGING_FOLD",
@@ -387,4 +433,92 @@ def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
         val = getattr(envs, pd_key, None)
         if val:
             factors[pd_key] = val
+    for flag in (
+        "VLLM_TPU_ROUTER_TOPK_FAST",
+        "TPU_MOE_NONEP_FP4_W4A8",
+        "VLLM_TPU_QSA_LOAD_FP8",
+        "VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8",
+        "VLLM_TPU_FP8_LINEAR_FAST_QUANT",
+        "VLLM_TPU_FP8_LINEAR_PREFILL_HIGH_PREC",
+        "VLLM_TPU_LMH_FP8_DRAFT",
+        "VLLM_TPU_LMH_FUSED_TOP_TOKENS",
+        "VLLM_TPU_MTP_LOAD_FP8",
+        "VLLM_TPU_MTP_PURE_W8A8_DECODE",
+        "VLLM_TPU_MTP_FUSED_INPUT_FP8",
+        "VLLM_TPU_QSA_SC_GATHER_VMEM_FIT",
+        "VLLM_TPU_QSA_PREFILL_INDEXER_BF16_REDUCE",
+        "VLLM_TPU_QSA_PREFILL_INDEXER_DMA_OPTS",
+        "VLLM_TPU_QSA_PREFILL_INDEXER_SHORT_BQ",
+        "VLLM_TPU_QSA_TOKEN_SHARD_IQ_SLICE",
+        "TPU_STREAMIDX_SC2_OVERLAP",
+        "VLLM_TPU_HC_DECODE_PREFER_FUSED",
+        "VLLM_TPU_QSA_MAIN_SORTFREE_COMPACT",
+        "VLLM_TPU_QSA_UNION_LOCAL_TAKE",
+        "VLLM_TPU_QSA_PREFILL_UNION_WALK_PIPE",
+        "VLLM_TPU_QSA_PREFILL_UNION_DOT16",
+        "VLLM_TPU_QSA_PREFILL_UNION_VGUARD_NONE",
+        "VLLM_TPU_PLE_OWNED_GATHER_PCT",
+        "VLLM_TPU_PLE_WINDOW_WRITE",
+        "FUSED_MOE_DECODE_KERNEL_ROUTED_PIPELINE",
+        "FUSED_MOE_DECODE_WEIGHT_RING_BUFFERS",
+        "FUSED_MOE_DECODE_FAST_BLOCK_TABLE",
+        "FUSED_MOE_DECODE_ROUTED_TILE_ROWS",
+        "FUSED_MOE_DECODE_FP8_PACKED_GATHER",
+        "FUSED_MOE_DECODE_FP8_PACKED_SCALES",
+        "VLLM_TPU_MK_HC_MIXER_FUSED",
+        "FUSED_MOE_DECODE_COMPACT_PREQUANT",
+        "VLLM_TPU_QSA_DCP_FUSED_GLOBAL_SORT",
+        "VLLM_TPU_QSA_DCP_MERGE_TC_THRESHOLD",
+        "VLLM_TPU_PREFILL_2048_FAST",
+        "VLLM_TPU_GDN_PAIR_VMEM_SAFE",
+        "VLLM_TPU_GDN_PREFILL_VHEAD_TILE",
+        "VLLM_TPU_GDN_META_NO_REPEAT",
+        "VLLM_TPU_HC_RESPECT_CONFIG_TILE",
+        "TPU_MOE_NONEP_SORTED_COUNTS",
+        "TPU_MOE_NONEP_COMPACT_PREFILL",
+        "TPU_MOE_NONEP_FAST_FP8_PACK",
+        "VLLM_TPU_QSA_PREFILL_PAGE_ALIGN_QB",
+        "VLLM_TPU_QSA_INDEXER_KEY_LANES",
+        "VLLM_TPU_QSA_INDEXER_TAIL_SKIP",
+        "VLLM_TPU_QSA_PREFILL_INDEXER_AUTO_KEY_LANES",
+        "VLLM_TPU_QSA_PREFILL_INDEXER_STRIDED_128",
+        "FUSED_MOE_DECODE_COMPACT_SMALL_ROWS",
+        "VLLM_TPU_PLE_WINDOW_RING",
+        "VLLM_TPU_HC_CMP_BLOCK_DMA",
+        "FUSED_MOE_DECODE_RING10_FIT",
+        "VLLM_TPU_QSA_UNION_BURST_ZERO",
+        "VLLM_TPU_GDN_LOG_TILE8_G1",
+        "VLLM_TPU_DECODE_TP_AR_VMEM",
+        "VLLM_TPU_PLE_SPEC_RING_FOLD",
+        "VLLM_TPU_MTP_DRAFT_FAST_QSA",
+        "VLLM_TPU_QSA_UNION_FAST_ISSUE",
+        "VLLM_TPU_HC_CMP_SINGLE_PASS_VREG",
+        "VLLM_TPU_GDN_G1_FAST_VMEM",
+        "VLLM_TPU_GDN_SKIP_EMPTY_PER_SEQ",
+        "VLLM_TPU_QSA_DCP_FAST_VMEM",
+        "VLLM_TPU_QSA_DRAFT_FUSED_DIRECT",
+        "VLLM_TPU_MTP_DRAFT_NO_PREPICK",
+        "VLLM_TPU_QSA_FAST_DCP_STEP",
+        "VLLM_TPU_PLE_FAST_DMA_PREFETCH",
+        "VLLM_TPU_MK_SCATTER_BF16_TRIM",
+        "VLLM_TPU_MK_WHOLESTEP_BS4_FAST",
+        "VLLM_TPU_MK_WHOLESTEP_ROW52_FAST",
+        "VLLM_TPU_MK_WHOLESTEP_ROW52B_FAST",
+        "VLLM_TPU_MK_ROW52_MOE",
+        "VLLM_TPU_MK_ROW52_WRITE_ALL",
+        "VLLM_TPU_MK_ROW52_UNION_ATTN",
+        "VLLM_TPU_MK_ROW52_HC_SEG_SCATTER",
+        "VLLM_TPU_MK_WHOLESTEP_ROW53_FAST",
+        "VLLM_TPU_MK_ROW53_BATCHED8",
+        "VLLM_TPU_MK_WHOLESTEP_ROW54_FAST",
+        "VLLM_TPU_MTP_FAST_STEP",
+        "VLLM_TPU_C128_FAST_COLLECTIVES",
+        "VLLM_TPU_C128_ROW53_FAST",
+        "VLLM_TPU_MK_WHOLESTEP_B96_FAST",
+        "VLLM_TPU_B128_HC_DECODE_SAFE",
+        "VLLM_TPU_MK_L47_SINK_OFF",
+    ):
+        val = getattr(envs, flag, False)
+        if val:
+            factors[flag] = val
     return factors

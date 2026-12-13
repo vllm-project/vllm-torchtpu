@@ -58,7 +58,12 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.runner import direct_dispatch
-from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer as _SharedEagle3Proposer
+from vllm_torchtpu.spec_decode.eagle3 import (
+    Eagle3Proposer as _SharedEagle3Proposer,
+)
+from vllm_torchtpu.spec_decode.eagle3 import (
+    _q38_dlf_draft_filter,
+)
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -78,6 +83,35 @@ from .shard_argmax import attach_fp8_head, greedy_draft_token
 # async substitution tensors). Matches RejectionSampler.PLACEHOLDER_TOKEN_ID and
 # the async runner's INVALID_TOKEN_ID.
 INVALID_TOKEN_ID = -1
+
+
+def _ensure_vllm_configure_post_pass_idempotent() -> None:
+    """Ensure ``VllmBackend.configure_post_pass`` is idempotent across retries,
+    shared draft ``inductor_config`` dicts, and post-warmup dynamic shape
+    recompiles even in cleanroom runs staging only ``mutable_paths``."""
+    try:
+        from vllm.compilation import backends as _vllm_backends
+    except ImportError:
+        return
+    vllm_backend_cls = getattr(_vllm_backends, "VllmBackend", None)
+    if vllm_backend_cls is None:
+        return
+    original = getattr(vllm_backend_cls, "configure_post_pass", None)
+    if original is None or getattr(
+        original, "_tpu_configure_post_pass_idempotent_patch", False
+    ):
+        return
+
+    @functools.wraps(original)
+    def configure_post_pass(self, *args, **kwargs):
+        inductor_cfg = getattr(self, "inductor_config", None)
+        if isinstance(inductor_cfg, dict):
+            inductor_cfg.pop("pre_grad_custom_pass", None)
+            inductor_cfg.pop("inductor_pre_grad_custom_pass", None)
+        return original(self, *args, **kwargs)
+
+    configure_post_pass._tpu_configure_post_pass_idempotent_patch = True  # type: ignore[attr-defined]
+    vllm_backend_cls.configure_post_pass = configure_post_pass
 
 
 def _static_shape_args(fn):
@@ -1926,6 +1960,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
 
     def _load_draft_model(self, target_model: torch.nn.Module | None = None) -> None:
         logger.info("Loading %s draft model...", self.speculative_config.method)
+        _ensure_vllm_configure_post_pass_idempotent()
         model_loader = get_model_loader(self.vllm_config.load_config)
         # Tag the draft compile with "eagle_head" so its torch.compile cache
         # lives in a separate prefix from the target's "backbone" prefix.
@@ -1936,9 +1971,13 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         draft_model_config = copy.copy(self.speculative_config.draft_model_config)
         draft_model_config.runner_type = "draft"
         draft_compilation_config = copy.copy(self.vllm_config.compilation_config)
-        draft_compilation_config.inductor_compile_config = copy.copy(
-            self.vllm_config.compilation_config.inductor_compile_config
-        )
+        draft_compilation_config.inductor_compile_config = {
+            k: v
+            for k, v in dict(
+                self.vllm_config.compilation_config.inductor_compile_config or {}
+            ).items()
+            if k not in ("pre_grad_custom_pass", "inductor_pre_grad_custom_pass")
+        }
         draft_compilation_config.inductor_compile_config["_vllm_model_tag"] = (
             "eagle_head"
         )
@@ -1950,6 +1989,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             ),
             set_current_vllm_config(self.draft_vllm_config),
             draft_tp1_ctx,
+            _q38_dlf_draft_filter(self.speculative_config.method),
         ):
             if (
                 target_model is not None

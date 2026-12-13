@@ -32,8 +32,12 @@
 
 """Dynamic tiling heuristics and VMEM memory estimation for Fused Conv1D-GDN."""
 
+import math
+
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+
+from vllm_torchtpu.models.qwen4_exp.experimental import envs
 
 # Cap decode tiles at 16 sequences: larger tiles increase per-slot state DMA
 # descriptors and register spills without reducing per-slot compute.
@@ -67,6 +71,38 @@ def align_to(x: int, alignment: int) -> int:
     return pl.cdiv(x, alignment) * alignment
 
 
+def resolve_prefill_vhead_tile(
+    n_kq: int,
+    n_v: int,
+    requested: int = 0,
+    auto_safe: bool = False,
+) -> int:
+    """Returns a sublane- and KQ-group-aligned prefill V-head tile `< n_v`, or 0.
+
+    Each sub-group must hold a positive multiple of `v_per_kq = n_v // n_kq`
+    value heads and a multiple of 8 value heads (the sublane axis of
+    `out_slot_ref`), and divide `n_v` evenly.
+    """
+    if n_kq <= 0 or n_v <= 0 or n_v % n_kq != 0:
+        return 0
+    unit = math.lcm(n_v // n_kq, 8)
+    valid = [
+        cand
+        for cand in range(unit, n_v, unit)
+        if n_v % cand == 0
+    ]
+    if not valid:
+        return 0
+    if requested > 0:
+        le = [c for c in valid if c <= requested]
+        return le[-1] if le else valid[0]
+    if auto_safe and n_v > 16:
+        target = min(n_v // 2, 24)
+        le = [c for c in valid if c <= target]
+        return le[-1] if le else valid[0]
+    return 0
+
+
 def get_vmem_estimate_bytes(
     tile_b: int,
     chunk_sz: int,
@@ -83,6 +119,7 @@ def get_vmem_estimate_bytes(
     carry_scratch_bytes: int = 4,
     window_size: int = 1,
     qkv_2d: bool = False,
+    vhead_tile: int = 0,
 ) -> int:
     """Estimates total on-chip VMEM footprint in bytes for a GDN tile."""
     aligned_num_v_heads = align_to(n_v, num_lanes)
@@ -137,10 +174,16 @@ def get_vmem_estimate_bytes(
     # 6. Working memory for intra-chunk recurrence and per-head projections
     # (chunk_sz is the verify window in decode) plus per-slot vector
     # temporaries.
+    eff_n_v = (
+        vhead_tile
+        if (not is_decode and 0 < vhead_tile < n_v)
+        else n_v
+    )
     intermediate_bytes = (
         tile_b
         * (
-            n_v * (5 * chunk_sz * chunk_sz + 3 * chunk_sz * (aligned_d_v + aligned_d_k))
+            eff_n_v
+            * (5 * chunk_sz * chunk_sz + 3 * chunk_sz * (aligned_d_v + aligned_d_k))
             + 8 * 8 * num_lanes
         )
         * carry_scratch_bytes
@@ -270,6 +313,15 @@ def calculate_mixed_tile_size(
     act_out_bytes = jnp.dtype(act_out_dtype).itemsize
     rec_state_bytes = jnp.dtype(recurrent_state_dtype).itemsize
 
+    vhead_tile = 0
+    if envs.VLLM_TPU_GDN_PAIR_VMEM_SAFE or envs.VLLM_TPU_GDN_PREFILL_VHEAD_TILE > 0:
+        vhead_tile = resolve_prefill_vhead_tile(
+            n_kq,
+            n_v,
+            requested=envs.VLLM_TPU_GDN_PREFILL_VHEAD_TILE,
+            auto_safe=envs.VLLM_TPU_GDN_PAIR_VMEM_SAFE,
+        )
+
     # Select the largest candidate chunk (up to 128 tokens) that fits in VMEM.
     prefill_candidates = [c for c in MIXED_TILE_SIZES if c <= seq_len]
     mixed_tile_size = prefill_candidates[-1]
@@ -288,6 +340,7 @@ def calculate_mixed_tile_size(
             conv_state_dim_size=conv_state_dim_size,
             is_decode=False,
             qkv_2d=qkv_2d,
+            vhead_tile=vhead_tile,
         )
         if vmem_est <= vmem_capacity_limit_bytes:
             return candidate

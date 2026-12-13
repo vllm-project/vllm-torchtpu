@@ -139,6 +139,9 @@ def _unit_meta(m: MoEEmit, u, t):
 
 def _es_start(m: MoEEmit, i, w, l_idx):
     W, mp, scr = m.W, m.mp, m.scr
+    if mp.fp4:
+        _es_fp4_start(m, i, w, l_idx)
+        return
     if "es" not in W:
         return
     NSS = mp.NSS
@@ -146,6 +149,18 @@ def _es_start(m: MoEEmit, i, w, l_idx):
     pltpu.make_async_copy(
         W["es"].at[l_idx, w], scr["es"].at[s], scr["es_sem"].at[s]
     ).start()
+
+
+def _es_fp4_start(m: MoEEmit, i, w, l_idx):
+    """fp4: expert `i`'s block scales (`es13`, `es2`) into slot `i % NSS`,
+    both on that slot's semaphore."""
+    W, mp, scr = m.W, m.mp, m.scr
+    NSS = mp.NSS
+    s = lax.rem(i, jnp.int32(NSS)) if not isinstance(i, int) else i % NSS
+    for name in ("es13", "es2"):
+        pltpu.make_async_copy(
+            W[name].at[l_idx, w], scr[name].at[s], scr["es_sem"].at[s]
+        ).start()
 
 
 def _arm_issue(m: MoEEmit, r13, r2, w, bank, t, td, gate):
@@ -230,13 +245,54 @@ def fetch_loop(m: MoEEmit, nf, l_idx):
     )
 
 
+def fetch_loop_experts(m: MoEEmit, n_hit, l_idx):
+    """Issue up to `NBE // TE` active experts without per-tile div/rem.
+
+    Skips the per-layer `bswitch` completely on ranks with `n_hit == 0`.
+    """
+    W, me, mp, scr, stream = m.W, m.me, m.mp, m.scr, m.stream
+    ER, NBE, T13, T2, TE = mp.ER, mp.NBE, mp.T13, mp.T2, mp.TE
+    n_exp = jnp.minimum(NBE // TE, n_hit)
+    lst = scr["elist"]
+    n_l = lst.shape[0]
+
+    @pl.when(n_exp > 0)
+    def _():
+        def arm(r13, r2):
+            def body(i, carry):
+                ic = jnp.minimum(i, n_l - 1)
+                e = lst[ic]
+                w = e if mp.moe_tp else e - me * ER
+                base = i * TE
+                for t in range(T13):
+                    stream.ecopy("e13", r13.at[w, t], base + t).start()
+                for t in range(T2):
+                    stream.ecopy("e2", r2.at[w, t], base + T13 + t).start()
+                _es_start(m, i, w, l_idx)
+                return carry
+
+            lax.fori_loop(0, n_exp, body, 0)
+
+        bswitch(
+            l_idx,
+            [lambda a=a, b=b: arm(a, b) for a, b in zip(W["e13"], W["e2"])],
+        )
+
+
 def es_wait(m: MoEEmit, i):
     """Wait for routed expert `i`'s scale DMA into slot `i % NSS`."""
     W, mp, sc, scr = m.W, m.mp, m.sc, m.scr
-    if "es" not in W:
-        return
     NSS = mp.NSS
     s = i % NSS
+    if mp.fp4:
+        with sc("swait", 3):
+            for name in ("es13", "es2"):
+                pltpu.make_async_copy(
+                    W[name].at[0, 0], scr[name].at[s], scr["es_sem"].at[s]
+                ).wait()
+        return
+    if "es" not in W:
+        return
     with sc("swait", 3):
         pltpu.make_async_copy(
             W["es"].at[0, 0], scr["es"].at[s], scr["es_sem"].at[s]

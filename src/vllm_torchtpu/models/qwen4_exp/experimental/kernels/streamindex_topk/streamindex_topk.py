@@ -205,7 +205,13 @@ class _BlockedPrefillConfig:
         # register, which halves the VPU work of the reduction; see
         # `reduce_token_block`. It needs whole packed (16, 128) tiles per token
         # block.
-        bf16_reduce = get_dtype_bitwidth(q_dtype) == 8 and tok_blk % 16 == 0
+        bf16_reduce = (
+            get_dtype_bitwidth(q_dtype) == 8
+            or (
+                q_dtype == jnp.bfloat16
+                and envs.VLLM_TPU_QSA_PREFILL_INDEXER_BF16_REDUCE
+            )
+        ) and tok_blk % 16 == 0
         wb_dtype = jnp.bfloat16 if bf16_reduce else jnp.float32
 
         return cls(
@@ -351,10 +357,13 @@ def kernel(
     num_page_indices = page_indices_ref.shape[0]
 
     key_lanes = 0 if components is None else components.key_lanes
-    if seq_along_lane and key_lanes:
+    key_lane_offset = 0 if components is None else components.key_lane_offset
+    if seq_along_lane and (key_lanes or key_lane_offset):
         raise ValueError("key_lanes needs the HEAD_ALONG_SUBLANE layout")
-    if key_lanes >= cache_kv_hbm_ref.shape[-1]:
+    if key_lanes >= cache_kv_hbm_ref.shape[-1] and not key_lane_offset:
         key_lanes = 0
+    if key_lane_offset and not key_lanes:
+        key_lanes = cache_kv_hbm_ref.shape[-1] - key_lane_offset
 
     table_expansion = (1, 1, 0) if components is None else components.table_expansion
     if seq_along_lane and table_expansion != (1, 1, 0):
@@ -495,6 +504,7 @@ def kernel(
                 else None
             ),
             lanes=key_lanes,
+            lane_offset=key_lane_offset,
         )
     o_alloc = bref_override.StreamIndexOBufferedRef.output(
         spec=out_spec,
@@ -1407,6 +1417,10 @@ def _effective_row_lengths(
         "early_exit_select",
         "scheduling_group_base",
         "return_step_metadata",
+        "short_num_queries_per_block",
+        "short_num_kv_pages_per_block",
+        "short_components",
+        "sc2_overlap",
     ),
 )
 def streamindex_topk(
@@ -1450,6 +1464,11 @@ def streamindex_topk(
     scheduling_group_base: int | None = None,
     step_metadata: Any = None,
     return_step_metadata: bool = False,
+    short_seq_end: jax.Array | None = None,
+    short_num_queries_per_block: int | None = None,
+    short_num_kv_pages_per_block: int | None = None,
+    short_components: indexing.StreamIndexComponents | None = None,
+    sc2_overlap: bool | None = None,
 ) -> Any:
     """StreamIndex Top-K retrieval.
 
@@ -1642,6 +1661,7 @@ def streamindex_topk(
         components.keys.validate(cache_kv, head_dim, kv_layout)
         components.schedule.validate(compression_ratio)
     key_lanes = 0 if components is None else components.key_lanes
+    key_lane_offset = 0 if components is None else components.key_lane_offset
     if key_lanes and (
         kv_layout != KVLayout.HEAD_ALONG_SUBLANE
         or key_lanes % 128
@@ -1651,6 +1671,19 @@ def streamindex_topk(
             "key_lanes must be a multiple of 128 between the query width"
             f" ({head_dim}) and the storage width ({cache_kv.shape[-1]}) on the"
             f" HEAD_ALONG_SUBLANE layout, got {key_lanes} on {kv_layout}"
+        )
+    if key_lane_offset and (
+        kv_layout != KVLayout.HEAD_ALONG_SUBLANE
+        or key_lane_offset < 0
+        or key_lane_offset % 128
+        or (key_lanes or head_dim) <= 0
+        or key_lane_offset + (key_lanes or head_dim) > cache_kv.shape[-1]
+    ):
+        raise ValueError(
+            "key_lane_offset must be a non-negative multiple of 128 fitting"
+            f" inside the storage width ({cache_kv.shape[-1]}) on"
+            f" HEAD_ALONG_SUBLANE, got offset={key_lane_offset},"
+            f" key_lanes={key_lanes} on {kv_layout}"
         )
 
     if kv_layout == KVLayout.SEQ_ALONG_LANE:
@@ -1729,6 +1762,7 @@ def streamindex_topk(
         scheduling_group_id=None,
         chunk_idx=0,
         out_rows=None,
+        pass_components=None,
     ):
         max_num_tokens, num_q_heads, head_dim = q.shape
         # Only support batching for decode sequences.
@@ -1775,21 +1809,33 @@ def streamindex_topk(
         # The aliased `scores_init` is the 4th operand after the flat prefetches.
         input_output_aliases = {num_flat_prefetches + 3: 0} if aliased else {}
 
+        eff_components = components if pass_components is None else pass_components
         layout_tag = "" if kv_layout == KVLayout.HEAD_ALONG_SUBLANE else "-sal"
-        if components is not None and getattr(components.keys, "strided", False):
+        if eff_components is not None and getattr(
+            eff_components.keys, "strided", False
+        ):
             layout_tag += "-sk"
         if key_lanes and key_lanes < cache_kv.shape[-1]:
             layout_tag += f"-l{key_lanes}"
-        if components is not None:
-            if components.dense_step and components.per_token_scores and bq_sz > 1:
+        if key_lane_offset:
+            layout_tag += f"-o{key_lane_offset}"
+        if eff_components is not None:
+            if (
+                eff_components.dense_step
+                and eff_components.per_token_scores
+                and bq_sz > 1
+            ):
                 layout_tag += "-ds"
             if (
-                components.tail_skip
+                eff_components.tail_skip
                 and seq_batch_size == 1
                 and kv_layout == KVLayout.HEAD_ALONG_SUBLANE
             ):
-                layout_tag += f"-ts{components.tail_skip}"
-        scope_name = f"StreamIdxTC-{case.symbol}-bq_{bq_sz}-bkvp_{bkv_p}{layout_tag}"
+                layout_tag += f"-ts{eff_components.tail_skip}"
+        short_tag = "-short" if pass_components is not None else ""
+        scope_name = (
+            f"StreamIdxTC-{case.symbol}-bq_{bq_sz}-bkvp_{bkv_p}{layout_tag}{short_tag}"
+        )
         if chunked:
             # The chunk count is part of the kernel's identity, so a sweep over chunk
             # sizes shows up in the profile instead of silently reusing one shape.
@@ -1809,7 +1855,7 @@ def streamindex_topk(
                     cp_size=cp_size,
                     interleave_c=interleave_c,
                     chunk_idx=chunk_idx,
-                    components=components,
+                    components=eff_components,
                     **({"score_rows": chunk_tokens} if out_rows is not None else {}),
                 ),
                 grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1851,18 +1897,40 @@ def streamindex_topk(
 
     def _pass_specs(decode_batch_end):
         """`run_scores_kernel` kwargs for the passes over the batch."""
+        mixed_start = distribution[1] if short_seq_end is None else short_seq_end
         mixed = dict(
             num_kv_pages_per_block=num_kv_pages_per_blocks[2],
             num_queries_per_block=num_queries_per_blocks[2],
             buffer_count=buffer_counts[2],
-            start_seq_idx=distribution[1],
+            start_seq_idx=mixed_start,
             end_seq_idx=distribution[2],
             static_q_len=None,
             seq_batch_size=1,
             case=MlaCase.MIXED,
         )
+        short_mixed = (
+            ()
+            if short_seq_end is None or short_num_queries_per_block is None
+            else (
+                dict(
+                    num_kv_pages_per_block=(
+                        num_kv_pages_per_blocks[2]
+                        if short_num_kv_pages_per_block is None
+                        else short_num_kv_pages_per_block
+                    ),
+                    num_queries_per_block=short_num_queries_per_block,
+                    buffer_count=buffer_counts[2],
+                    start_seq_idx=distribution[1],
+                    end_seq_idx=short_seq_end,
+                    static_q_len=short_num_queries_per_block,
+                    seq_batch_size=1,
+                    case=MlaCase.MIXED,
+                    pass_components=short_components,
+                ),
+            )
+        )
         if not decode_passes:
-            return (mixed,)
+            return (*short_mixed, mixed)
         decode_cfg = dict(
             num_kv_pages_per_block=num_kv_pages_per_blocks[0],
             num_queries_per_block=num_queries_per_blocks[0],
@@ -1908,6 +1976,7 @@ def streamindex_topk(
                 **decode_cfg,
             ),
             *uniform,
+            *short_mixed,
             mixed,
         )
 
@@ -1954,6 +2023,7 @@ def streamindex_topk(
         # it back out (~370us on 1GB of scores). `row_lengths` bounds the reads.
         scores = None
         for spec, pass_meta in passes:
+            eff_comp = spec.get("pass_components") or components
             scores = run_scores_kernel(
                 q,
                 prepared_indexer_weights,
@@ -1964,10 +2034,10 @@ def streamindex_topk(
                 cu_q_lens,
                 pass_meta=(
                     pass_meta
-                    if components is None
-                    else components.schedule.chunk_metadata(pass_meta, chunk_idx)
+                    if eff_comp is None
+                    else eff_comp.schedule.chunk_metadata(pass_meta, chunk_idx)
                 ),
-                chunk_idx=chunk_idx if components is None else 0,
+                chunk_idx=chunk_idx if eff_comp is None else 0,
                 chunk_token_start=chunk_token_start,
                 chunk_tokens=chunk_tokens,
                 out_dtype=out_dtype,
@@ -2107,6 +2177,11 @@ def streamindex_topk(
             else:
                 group_base = config.reserve_scheduling_group_ids(num_chunks - 1)
 
+        use_sc2_overlap = (
+            envs.TPU_STREAMIDX_SC2_OVERLAP
+            if sc2_overlap is None
+            else bool(sc2_overlap)
+        )
         topk_idxs = []
         topk_scores_list = []
         for m in range(num_chunks):
@@ -2150,6 +2225,26 @@ def streamindex_topk(
                 )
                 scores = flat.reshape(scores.shape)
                 carried.append(carry_out)
+            if use_sc2_overlap and m >= 2:
+                # Tie chunk m-2's stage-2 outputs ahead of chunk m's stage-1
+                # top-k so SC stage 2 overlaps TC scoring instead of trailing
+                # serially after the last chunk (bit-identical; flat scores
+                # avoid SparseCore relayouts).
+                if return_scores:
+                    flat_s, topk_idxs[m - 2], topk_scores_list[m - 2] = (
+                        jax.lax.optimization_barrier(
+                            (
+                                scores.reshape(-1),
+                                topk_idxs[m - 2],
+                                topk_scores_list[m - 2],
+                            )
+                        )
+                    )
+                else:
+                    flat_s, topk_idxs[m - 2] = jax.lax.optimization_barrier(
+                        (scores.reshape(-1), topk_idxs[m - 2])
+                    )
+                scores = flat_s.reshape(scores.shape)
             scores = scores.reshape(chunk_len if live is None else live[1], -1)
             if scores.shape[1] < k:
                 scores = jnp.pad(

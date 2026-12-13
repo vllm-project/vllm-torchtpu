@@ -19,6 +19,7 @@
 
 import math
 import os
+import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
@@ -57,6 +58,11 @@ from .ops.rows_update_op import (
     update_rows_,
 )
 from .qsa_rank_operands import rank_operand
+
+try:
+    from vllm_torchtpu.compilation import shape_variants as _shape_variants
+except Exception:  # pragma: no cover - standalone CPU tests without vllm
+    _shape_variants = None
 
 logger = init_logger(__name__)
 
@@ -130,6 +136,13 @@ def _log_row_shard_bind(tp_rank: int, tp_size: int, dcp: int, min_rows: int) -> 
     )
 
 
+def _in_shape_variants_session() -> bool:
+    sv = _shape_variants
+    if sv is None:
+        sv = sys.modules.get("vllm_torchtpu.compilation.shape_variants")
+    return sv is not None and sv._session is not None
+
+
 def compressed_row_shard_applies(
     tokens: int, slots: int, shards: int, max_query_len: int, min_rows: int = 0
 ) -> bool:
@@ -139,11 +152,31 @@ def compressed_row_shard_applies(
     indexer's own routing in ``select_blocks``), ``tokens`` divisible by the
     ``shards`` (TP / DCP), and at least ``min_rows`` (0 = no gate). Static per
     graph."""
-    return (
-        shards > 1
+    if shards <= 1 or max_query_len <= 0:
+        return False
+    compiling = torch.compiler.is_compiling()
+    if compiling:
+        if not _in_shape_variants_session():
+            return False
+    elif isinstance(tokens, torch.SymInt) or isinstance(slots, torch.SymInt):
+        return False
+    if slots <= 0:
+        return False
+    max_rows = slots * max_query_len
+    if min_rows > 0 and max_rows <= min_rows:
+        return False
+    if compiling:
+        # Half-open upper bound at the next shard-aligned count strictly above
+        # max_rows: exact for shard-aligned counts while avoiding inclusive
+        # `s0 <= max_rows` pinching into `Eq(s0, max_rows)` under TorchDynamo.
+        upper_exclusive = (max_rows // shards + 1) * shards
+        within_upper = tokens < upper_exclusive
+    else:
+        within_upper = tokens <= max_rows
+    return bool(
+        tokens >= min_rows
+        and within_upper
         and tokens % shards == 0
-        and tokens <= slots * max_query_len
-        and tokens >= min_rows
     )
 
 
@@ -489,6 +522,25 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
             self.k_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
             self.indexer = _Indexer(config, prefix + ".indexer")
+            if envs.VLLM_TPU_QSA_LOAD_FP8:
+                from vllm.model_executor.layers.linear import (
+                    UnquantizedLinearMethod,
+                )
+
+                from .quant import enable_fp8_projection
+
+                for _proj in (
+                    self.q_proj,
+                    self.k_proj,
+                    self.v_proj,
+                    self.o_proj,
+                    self.indexer.index_qk_proj,
+                ):
+                    if _proj is not None and isinstance(
+                        getattr(_proj, "quant_method", None),
+                        UnquantizedLinearMethod,
+                    ):
+                        enable_fp8_projection(_proj)
         rope_params = getattr(config, "rope_parameters", None)
         partial_rotary_factor = (
             rope_params["partial_rotary_factor"]
@@ -795,6 +847,8 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         if main_slot >= 0:
             keywords["main_slot"] = main_slot
         self._qproj_fill = None
+        self._qproj_fill_fp8 = None
+        self._qproj_fill_fp8_dual = None
         if envs.VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND:
             from .kernels.streamindex_topk import config as streamindex_config
             from .ops.qsa_op import build_pooled_qsa_nocond_op
@@ -815,6 +869,16 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                     group_base=self._indexer_group_base,
                     chunk_override=envs.VLLM_TPU_QSA_PREFILL_INDEXER_CHUNK,
                     precision=qsa_qproj_fill_op.matmul_precision(),
+                )
+                self._qproj_fill_fp8 = partial(
+                    qsa_qproj_fill_op.qproj_fill_fp8,
+                    group_base=self._indexer_group_base,
+                    chunk_override=envs.VLLM_TPU_QSA_PREFILL_INDEXER_CHUNK,
+                )
+                self._qproj_fill_fp8_dual = partial(
+                    qsa_qproj_fill_op.qproj_fill_fp8_dual,
+                    group_base=self._indexer_group_base,
+                    chunk_override=envs.VLLM_TPU_QSA_PREFILL_INDEXER_CHUNK,
                 )
         else:
             self._op = partial(build_pooled_qsa_op(), **keywords)
@@ -956,6 +1020,14 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                         ),
                         dcp_rank=self.dcp_rank,
                         **({"compressed_dcp": True} if compressed and shared else {}),
+                        **(
+                            {"need_selected": False}
+                            if shared
+                            and envs.VLLM_TPU_QSA_FAST_DCP_STEP
+                            and not envs.VLLM_TPU_QSA_PREFILL_UNION_PROBE
+                            and getattr(self, "_selection_sink", None) is None
+                            else {}
+                        ),
                         **keywords,
                     )
 
@@ -976,7 +1048,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                     skip_idx = getattr(  # experimental-env-read: shared flag
                         tpu_envs, "VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES", False
                     )
-                    if skip_idx:
+                    if skip_idx and not self._shared_no_index_state:
                         self._shared_skip_ops = tuple(
                             partial(op, indexer_writes=False) for op in self._shared_ops
                         )
@@ -1463,13 +1535,17 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             else:
                 # pyrefly: ignore[bad-argument-type, not-callable]
                 op = partial(self._dcp_op, dcp_rank=self.dcp_rank)
-            if getattr(self, "_compressed_dcp", False) and (
-                getattr(self, "_selection_sink", None) is not None
-            ):
-                # The MTP draft attends this layer's selection
-                # (bind_shared_selection): keep it whole under
-                # VLLM_TPU_QSA_COMPRESSED_DCP_LOCAL_MERGE.
-                op = partial(op, global_selection=True)
+            if getattr(self, "_compressed_dcp", False):
+                if getattr(self, "_selection_sink", None) is not None:
+                    # The MTP draft attends this layer's selection
+                    # (bind_shared_selection): keep it whole under
+                    # VLLM_TPU_QSA_COMPRESSED_DCP_LOCAL_MERGE.
+                    op = partial(op, global_selection=True)
+                elif (
+                    envs.VLLM_TPU_QSA_FAST_DCP_STEP
+                    and getattr(self, "_union_probe_selected", None) is None
+                ):
+                    op = partial(op, need_selected=False)
             dcp_merge = getattr(self, "pcp", 1) == 1
         shared_ops = getattr(self, "_shared_ops", None)
         source = getattr(self, "_selection_source", None)
@@ -1490,12 +1566,14 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
 
             shared = _hxg_logical_cols(shared, self.max_selected_tokens)
         use_shared = shared is not None and shared_ops is not None and not pick_rows
+        skip_idx_op = False
         if use_shared:
             op = shared_ops[rows is not None]
             dcp_merge = draft_dcp
             skip_ops = getattr(self, "_shared_skip_ops", None)
             if skip_ops is not None and getattr(self, "skip_indexer_writes", True):
                 op = skip_ops[rows is not None]
+                skip_idx_op = True
         if main_kv_only:
             assert use_shared and rows is None, "main_kv_only: an all-token shared step"
             assert self._shared_main_kv_op is not None, (
@@ -1503,6 +1581,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             )
             op = self._shared_main_kv_op
             dcp_merge = False
+            skip_idx_op = True
         if project_shares and not dcp_merge:
             raise NotImplementedError(
                 "VLLM_TPU_QSA_DCP_MERGE=proj on a path without the DCP merge"
@@ -1516,13 +1595,56 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             and not use_shared
             and not self.single_graph
         ):
-            qgate = qproj_fill(
-                hidden,
-                self.q_proj.weight,
-                int(metadata.context_lens.shape[0]),
-                self.max_query_len,
-            )
-        no_index = use_shared and getattr(self, "_shared_no_index_state", False)
+            q_weight_scale = getattr(self.q_proj, "weight_scale", None)
+            q_weight_res = getattr(self.q_proj, "weight_residual", None)
+            q_weight_res_scale = getattr(self.q_proj, "weight_residual_scale", None)
+            qproj_fill_fp8 = getattr(self, "_qproj_fill_fp8", None)
+            qproj_fill_fp8_dual = getattr(self, "_qproj_fill_fp8_dual", None)
+            if (
+                qproj_fill_fp8_dual is not None
+                and q_weight_scale is not None
+                and q_weight_res is not None
+                and q_weight_res_scale is not None
+                and self.q_proj.weight.dtype == torch.float8_e4m3fn
+            ):
+                qgate = qproj_fill_fp8_dual(
+                    hidden,
+                    self.q_proj.weight,
+                    q_weight_scale,
+                    q_weight_res,
+                    q_weight_res_scale,
+                    int(metadata.context_lens.shape[0]),
+                    self.max_query_len,
+                    w8a16_max_rows=getattr(
+                        self.q_proj.quant_method, "w8a16_max_rows", 64
+                    ),
+                )
+            elif (
+                qproj_fill_fp8 is not None
+                and q_weight_scale is not None
+                and self.q_proj.weight.dtype == torch.float8_e4m3fn
+            ):
+                qgate = qproj_fill_fp8(
+                    hidden,
+                    self.q_proj.weight,
+                    q_weight_scale,
+                    int(metadata.context_lens.shape[0]),
+                    self.max_query_len,
+                    w8a16_max_rows=getattr(
+                        self.q_proj.quant_method, "w8a16_max_rows", 64
+                    ),
+                )
+            else:
+                qgate = qproj_fill(
+                    hidden,
+                    self.q_proj.weight,
+                    int(metadata.context_lens.shape[0]),
+                    self.max_query_len,
+                )
+        no_index = use_shared and (
+            getattr(self, "_shared_no_index_state", False)
+            or (skip_idx_op and bool(envs.VLLM_TPU_MTP_DRAFT_FAST_QSA))
+        )
         output, selected = op(
             self.q_proj(hidden) if qgate is None else qgate,
             self.k_proj(hidden),
@@ -1603,8 +1725,8 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             op is None
             or row_op is None
             or not compressed_row_shard_applies(
-                int(tokens),
-                int(metadata.context_lens.shape[0]),
+                tokens,
+                metadata.context_lens.shape[0],
                 self.tp_size // self.main_kv_dcp,
                 self.max_query_len,
                 int(getattr(self, "row_shard_min_rows", 0)),
@@ -1641,8 +1763,8 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         (static per graph). No import and no logging here (inside the
         fullgraph Dynamo capture); the select step logs each traced shape."""
         return compressed_row_shard_applies(
-            int(hidden.shape[0]),
-            int(metadata.context_lens.shape[0]),
+            hidden.shape[0],
+            metadata.context_lens.shape[0],
             self.tp_size // self.main_kv_dcp,
             self.max_query_len,
             int(getattr(self, "row_shard_min_rows", 0)),
@@ -1659,8 +1781,8 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         if not request_shard:
             return False
         return request_shard_applies(
-            int(hidden.shape[0]),
-            int(metadata.context_lens.shape[0]),
+            hidden.shape[0],
+            metadata.context_lens.shape[0],
             self.tp_size,
             self.max_query_len,
             int(getattr(self, "request_shard_min_rows", 0)),

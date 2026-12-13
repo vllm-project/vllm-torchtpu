@@ -62,6 +62,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels import (
     block_sparse_gqa_prefill as bsp,
 )
@@ -136,7 +137,8 @@ def _rank_kernel(first_ref, end_ref, query_ref, union_ref, before_ref, out_ref):
 
 
 def _rank_pass(query, ubits, before, *, group):
-    """int32[T, Q] ranks of ``query`` ids (-1 = skip) by ``_rank_kernel``: 128 rows per block."""
+    """int32[T, Q] ranks of ``query`` ids (-1 = skip) by ``_rank_kernel``:
+    128 rows per block."""
     tokens, width_q = query.shape
     ngroups, words = before.shape
     padded = -(-tokens // _LANES) * _LANES
@@ -295,10 +297,13 @@ def union_plan_nosort(
 
 
 def plan_selections(blocks, lengths, *, groups_cap, ratio=4, live=None, tail=None):
-    """(sel, bit_lengths): the selections the bitset takes (ids below ``groups_cap`` of live rows, else -1) and the
-    lengths it takes (a row's partial tail dropped where the row already selects its tail group, so no bit is added
-    twice). ``live`` / ``tail``: the caller's ``lengths > 0`` / ``lengths // ratio``, if it has them (union_bits_plan
-    passes its own, so its TensorCore plan lowers to the same program as before the SparseCore option)."""
+    """(sel, bit_lengths): the selections the bitset takes (ids below
+    ``groups_cap`` of live rows, else -1) and the lengths it takes (a row's
+    partial tail dropped where the row already selects its tail group, so no
+    bit is added twice). ``live`` / ``tail``: the caller's ``lengths > 0`` /
+    ``lengths // ratio``, if it has them (union_bits_plan passes its own, so
+    its TensorCore plan lowers to the same program as before the SparseCore
+    option)."""
     live = lengths > 0 if live is None else live
     tail = lengths // ratio if tail is None else tail
     valid = (blocks >= 0) & (blocks < groups_cap) & live[:, None]
@@ -321,10 +326,13 @@ def union_bits_plan(
     ``usize`` int32[T // group] and ``vlengths`` int32[T] (the virtual causal
     lengths of ``union_plan``: rank of the row's tail id times the ratio plus
     ``length % ratio``; one [T] gather pair). ``group`` must divide 128.
-    Same id contract as ``union_plan_nosort``. ``bitset``: "tensorcore" (``bsp._selection_bitset``),
-    "sparsecore" (``qsa_union_sc_gather.union_sc_bits``, the same bits, off the TensorCore; TPU only), or
-    "sparsecore_plan" (``union_sc_bits(plan_layout=True)``: the SparseCore kernel writes this layout itself, so there is
-    no regroup; lanes 0..group-1 are the same bits, lanes group..127 are unwritten and must not be read; TPU only).
+    Same id contract as ``union_plan_nosort``. ``bitset``: "tensorcore"
+    (``bsp._selection_bitset``), "sparsecore"
+    (``qsa_union_sc_gather.union_sc_bits``, the same bits, off the TensorCore;
+    TPU only), or "sparsecore_plan" (``union_sc_bits(plan_layout=True)``: the
+    SparseCore kernel writes this layout itself, so there is no regroup; lanes
+    0..group-1 are the same bits, lanes group..127 are unwritten and must not
+    be read; TPU only).
     """
     tokens, k = blocks.shape
     if tokens % group or _LANES % group:
@@ -340,9 +348,7 @@ def union_bits_plan(
         blocks, lengths, groups_cap=groups_cap, ratio=ratio, live=live, tail=tail
     )
     if bitset == "sparsecore":
-        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_union_sc_gather import (
-            union_sc_bits,
-        )
+        from .qsa_union_sc_gather import union_sc_bits
 
         bits = union_sc_bits(
             sel, bit_lengths, ratio=ratio, groups=groups_cap, words=words, group=group
@@ -354,9 +360,7 @@ def union_bits_plan(
             (2,),
         )
     elif bitset == "sparsecore_plan":
-        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_union_sc_gather import (
-            union_sc_bits,
-        )
+        from .qsa_union_sc_gather import union_sc_bits
 
         bits = union_sc_bits(
             sel,
@@ -404,12 +408,21 @@ def union_bits_plan(
     usize = inclusive[:, -1]
     before = inclusive - counts
     inside = jnp.clip(tail, 0, groups_cap - 1)
-    flat = (jnp.arange(tokens, dtype=jnp.int32) // group) * words + inside // 32
-    word = jnp.take(ubits.reshape(-1), flat, mode="clip")
-    base = jnp.take(before.reshape(-1), flat, mode="clip")
-    below = (jnp.uint32(1) << (inside % 32).astype(jnp.uint32)) - jnp.uint32(1)
-    tail_rank = base + lax.population_count(word & below).astype(jnp.int32)
-    tail_rank = jnp.where(tail >= groups_cap, jnp.repeat(usize, group), tail_rank)
+    if envs.VLLM_TPU_QSA_UNION_LOCAL_TAKE:
+        w = (inside // 32).reshape(ngroups, group)
+        word = jnp.take_along_axis(ubits, w, axis=1).reshape(tokens)
+        base = jnp.take_along_axis(before, w, axis=1).reshape(tokens)
+        below = (jnp.uint32(1) << (inside % 32).astype(jnp.uint32)) - jnp.uint32(1)
+        tail_rank = base + lax.population_count(word & below).astype(jnp.int32)
+        usize_tok = jnp.broadcast_to(usize[:, None], (ngroups, group)).reshape(tokens)
+        tail_rank = jnp.where(tail >= groups_cap, usize_tok, tail_rank)
+    else:
+        flat = (jnp.arange(tokens, dtype=jnp.int32) // group) * words + inside // 32
+        word = jnp.take(ubits.reshape(-1), flat, mode="clip")
+        base = jnp.take(before.reshape(-1), flat, mode="clip")
+        below = (jnp.uint32(1) << (inside % 32).astype(jnp.uint32)) - jnp.uint32(1)
+        tail_rank = base + lax.population_count(word & below).astype(jnp.int32)
+        tail_rank = jnp.where(tail >= groups_cap, jnp.repeat(usize, group), tail_rank)
     vlengths = jnp.where(
         live, jnp.minimum(tail_rank, union_cap) * ratio + lengths % ratio, 0
     )

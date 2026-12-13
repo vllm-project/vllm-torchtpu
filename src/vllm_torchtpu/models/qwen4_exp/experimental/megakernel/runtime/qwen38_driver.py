@@ -56,10 +56,37 @@ from .driver import (
     register_megakernel_driver,
 )
 from .operand_hold import hbm_summary
-from .qwen38_segment_call import GDN_META, T_VERIFY, build_segment_call, segment_tiles
+from .qwen38_segment_call import (
+    GDN_META,
+    GDN_SHARED,
+    T_VERIFY,
+    build_segment_call,
+    segment_tiles,
+)
 from .qwen38_weights import head_groups, pack_segment_operands, segment_layers
+from .qwen38_wholestep_call import expand_gdn_meta, gdn_meta_shared
 
 logger = init_logger(__name__)
+
+
+def _row54_enabled() -> bool:
+    return bool(getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW54_FAST", False))
+
+
+def _row52_any_enabled() -> bool:
+    return bool(
+        getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW52_FAST", False)
+        or getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW52B_FAST", False)
+        or getattr(envs, "VLLM_TPU_MK_ROW52_MOE", False)
+        or getattr(envs, "VLLM_TPU_MK_ROW52_WRITE_ALL", False)
+        or getattr(envs, "VLLM_TPU_MK_ROW52_UNION_ATTN", False)
+        or getattr(envs, "VLLM_TPU_MK_ROW52_HC_SEG_SCATTER", False)
+    )
+
+
+def _as_i32(t: torch.Tensor) -> torch.Tensor:
+    """Avoid per-step `.to(torch.int32)` dispatch when `t` is already `int32`."""
+    return t if t.dtype is torch.int32 else t.to(torch.int32)
 
 
 def _mk_fail(msg: str, exc: BaseException | None = None) -> None:
@@ -90,14 +117,14 @@ KERNEL_ROWS = 64
 
 
 def _parse_buckets(raw: str) -> tuple[int, ...]:
-    for part in raw.split(","):
+    for part in raw.replace(";", ",").split(","):
         if part.startswith("buckets="):
             return tuple(sorted(int(b) for b in part[len("buckets=") :].split(":")))
     return DEFAULT_BUCKETS
 
 
 def _parse_flag(raw: str, key: str, default: bool) -> bool:
-    for part in raw.split(","):
+    for part in raw.replace(";", ",").split(","):
         if part.startswith(key + "="):
             return part[len(key) + 1 :].strip().lower() in ("1", "true", "on", "yes")
     return default
@@ -105,17 +132,58 @@ def _parse_flag(raw: str, key: str, default: bool) -> bool:
 
 def _parse_check(raw: str) -> int:
     """`check=N`: shadow the first N eligible steps against the stock model."""
-    for part in raw.split(","):
+    for part in raw.replace(";", ",").split(","):
         if part.startswith("check="):
             return int(part[len("check=") :])
     return 0
 
 
 def _parse_int(raw: str, key: str) -> int | None:
-    for part in raw.split(","):
+    for part in raw.replace(";", ",").split(","):
         if part.startswith(key + "="):
             return int(part[len(key) + 1 :])
     return None
+
+
+def _compiled_token_buckets(runner: Any) -> set[int]:
+    vcfg = getattr(runner, "vllm_config", None)
+    cc = getattr(vcfg, "compilation_config", None)
+    return {int(x) for x in (getattr(cc, "compile_sizes", None) or ())}
+
+
+def _resolve_b96_whole_defaults(
+    runner: Any,
+    raw: str,
+    buckets: tuple[int, ...],
+    rows_max: int | None,
+    whole: bool,
+) -> tuple[tuple[int, ...], int]:
+    """Resolve `(buckets, whole_max_rows)` under `VLLM_TPU_MK_WHOLESTEP_B96_FAST`."""
+    eff_rows = 16 if rows_max is None else rows_max
+    if not whole or not bool(getattr(envs, "VLLM_TPU_MK_WHOLESTEP_B96_FAST", False)):
+        return buckets, eff_rows
+    paddings = _compiled_token_buckets(runner)
+    b96_compiled = (96 in paddings) if paddings else True
+    if not b96_compiled:
+        return buckets, eff_rows
+    vcfg = getattr(runner, "vllm_config", None)
+    sched_cfg = getattr(vcfg, "scheduler_config", None)
+    max_seqs = getattr(sched_cfg, "max_num_seqs", None)
+    can_reach_b96 = max_seqs is None or int(max_seqs) * T_VERIFY > KERNEL_ROWS
+    if rows_max is None:
+        eff_rows = max(eff_rows, 96)
+    elif rows_max >= KERNEL_ROWS and eff_rows < 96 and can_reach_b96:
+        eff_rows = 96
+    raw_has_buckets = any(
+        part.startswith("buckets=") for part in raw.replace(";", ",").split(",")
+    )
+    if (
+        eff_rows >= 96
+        and 96 not in buckets
+        and (not raw_has_buckets or (KERNEL_ROWS in buckets and can_reach_b96))
+    ):
+        buckets = tuple(sorted((*buckets, 96)))
+    return buckets, eff_rows
 
 
 def _real_traffic(kw: dict, runner: Any = None, n_req: int | None = None) -> bool:
@@ -247,6 +315,8 @@ def _whole_max_rows() -> int:
             f"{_KERNEL_MAX_ROWS} rows"
         )
     return rows
+
+
 MK_DRAFT_LOOP_MAX_ROWS = 16  # T=1 draft kernel rows measured on TPU (bench)
 # Model steps after warmup (verify steps; any step once disabled) by which a `whole=1`
 # server must have made a whole-step call.
@@ -388,10 +458,20 @@ class _SegmentKind:
         write: bool,
         head: bool = False,
         suffix: str = "",
+        defer_scatter: bool = False,
     ) -> None:
         self.mesh, self.g, self.L, self.layout, self.write = mesh, g, L, layout, write
         self.head = head
         self.has_gdn = head or L > 1
+        self.defer_scatter = bool(defer_scatter and self.has_gdn)
+        self.n_gdn = (L if head else L - 1) if self.has_gdn else 0
+        self.gdn_shared = bool(
+            self.has_gdn
+            and self.n_gdn >= 2
+            and head
+            and _row52_any_enabled()
+            and gdn_meta_shared()
+        )
         self._calls: dict[int, Any] = {}
         self.tag = (
             f"{'head' if head else 'seg'}_l{L}" + ("" if write else "_shadow") + suffix
@@ -417,7 +497,30 @@ class _SegmentKind:
         @op.register_fake
         def _(hidden, attn, weights, gdn_io):
             out = [torch.empty_like(hidden)]
-            if has_gdn:
+            if self.defer_scatter:
+                b_sym = hidden.shape[0]
+                out.extend(
+                    [
+                        hidden.new_empty(
+                            (self.n_gdn, b_sym, 2, self.layout.conv_dim),
+                            dtype=torch.float32,
+                        ),
+                        hidden.new_empty(
+                            (
+                                self.n_gdn,
+                                b_sym * self.layout.n_v,
+                                self.layout.d_k,
+                                self.layout.d_v,
+                            ),
+                            dtype=torch.bfloat16,
+                        ),
+                        hidden.new_empty(
+                            (self.n_gdn, b_sym),
+                            dtype=torch.int32,
+                        ),
+                    ]
+                )
+            elif has_gdn:
                 out.append(torch.empty_like(gdn_io[0]))
             return out
 
@@ -432,23 +535,56 @@ class _SegmentKind:
         calls (each donates it to the next) and the per-request metadata sliced.
         """
         outs: list = []
+        conv_cks: list = []
+        rec_cks: list = []
+        wbs: list = []
         pool = gdn_io[0] if self.has_gdn else None
         meta = list(gdn_io[1:])
+        safe_chunk_qsl = bool(
+            getattr(envs, "VLLM_TPU_MK_WHOLESTEP_B96_FAST", False)
+            or getattr(envs, "VLLM_TPU_B128_HC_DECODE_SAFE", False)
+        )
+
+        def _chunk_qsl(qsl: Any, s0: int, ns: int) -> Any:
+            if not safe_chunk_qsl:
+                return qsl[s0 : s0 + ns + 1]
+            qsl_c = qsl[s0 : s0 + ns + 1]
+            n_c = int(qsl_c.shape[0])
+            if n_c == 0:
+                return qsl.new_zeros((ns + 1,))
+            qsl_c = qsl_c - qsl_c[:1]
+            if n_c < ns + 1:
+                pad = qsl_c[-1:].expand(ns + 1 - n_c)
+                qsl_c = torch.cat([qsl_c, pad], dim=0)
+            return qsl_c
+
         for r0 in range(0, B, KERNEL_ROWS):
             b = min(KERNEL_ROWS, B - r0)
             s0, ns = r0 // T_VERIFY, b // T_VERIFY
             io: list = []
             if self.has_gdn:
                 io = [pool]
-                for i in range(0, len(meta), GDN_META):
-                    st, off, ck, qsl, seq = meta[i : i + GDN_META]
+                if self.gdn_shared:
+                    off, qsl, seq = meta[:GDN_SHARED]
+                    sts = meta[GDN_SHARED : GDN_SHARED + self.n_gdn]
+                    cks = meta[GDN_SHARED + self.n_gdn : GDN_SHARED + 2 * self.n_gdn]
                     io += [
-                        st[s0 : s0 + ns],
                         off,
-                        ck[s0 : s0 + ns],
-                        qsl[s0 : s0 + ns + 1],
+                        _chunk_qsl(qsl, s0, ns),
                         seq[s0 : s0 + ns],
+                        *[st[s0 : s0 + ns] for st in sts],
+                        *[ck[s0 : s0 + ns] for ck in cks],
                     ]
+                else:
+                    for i in range(0, len(meta), GDN_META):
+                        st, off, ck, qsl, seq = meta[i : i + GDN_META]
+                        io += [
+                            st[s0 : s0 + ns],
+                            off,
+                            ck[s0 : s0 + ns],
+                            _chunk_qsl(qsl, s0, ns),
+                            seq[s0 : s0 + ns],
+                        ]
             call = self.callable_for(b)
             h = hidden[r0 : r0 + b]
             res = (
@@ -457,12 +593,24 @@ class _SegmentKind:
                 else call(h, attn[r0 : r0 + b], *weights, *io)
             )
             outs.append(res[0])
-            if self.has_gdn:
+            if self.defer_scatter:
+                conv_cks.append(res[1])
+                rec_cks.append(res[2])
+                wbs.append(res[3])
+            elif self.has_gdn:
                 pool = res[1]
+        if self.defer_scatter:
+            return [
+                torch.cat(outs, dim=0),
+                torch.cat(conv_cks, dim=1),
+                torch.cat(rec_cks, dim=1),
+                torch.cat(wbs, dim=1),
+            ]
         return [torch.cat(outs, dim=0)] + ([pool] if self.has_gdn else [])
 
     def callable_for(self, B: int) -> Any:
         if B not in self._calls:
+            use_shared_b = self.gdn_shared and gdn_meta_shared(B)
             full, in_specs, outs, donate = build_segment_call(
                 self.mesh,
                 self.g,
@@ -472,6 +620,8 @@ class _SegmentKind:
                 self.write,
                 head=self.head,
                 flat_smalls=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
+                gdn_shared=use_shared_b,
+                defer_scatter=self.defer_scatter,
             )
             # JaxCallable needs explicit, jax.Array-annotated positional parameters.
             typed = make_typed_step_wrapper(
@@ -485,6 +635,15 @@ class _SegmentKind:
                 output_partition_specs=outs,
                 donate_argnums=() if NO_DONATE else donate,
             )
+            if self.gdn_shared and not use_shared_b:
+                inner, n_g = self._calls[B], self.n_gdn
+                n_shared = GDN_SHARED + 2 * n_g
+
+                def expanded(*call_args: Any) -> Any:
+                    k = len(call_args) - n_shared
+                    return inner(*expand_gdn_meta(call_args, k, n_g))
+
+                self._calls[B] = expanded
         return self._calls[B]
 
 
@@ -516,6 +675,19 @@ class Qwen38Segments(nn.Module):
         self.n_seg = 0 if whole_only else g.L // g.att_every
         self.head_groups = head_groups(model, g) if head else []
         self.kinds: dict[tuple[int, bool], _SegmentKind] = {}
+        self.defer_kinds: dict[int, _SegmentKind] = {}
+        self._gdn_prefixes = [
+            lay.linear_attn.prefix
+            if getattr(lay, "layer_type", None) == "linear_attention"
+            else ""
+            for lay in self.layers
+        ]
+        self._head_group_prefixes = [
+            tuple(self._gdn_prefixes[i] for i in gr) for gr in self.head_groups
+        ]
+        self._seg_layer_ids = [segment_layers(g, s) for s in range(self.n_seg)]
+        self._w_cache: list[list[torch.Tensor]] = []
+        self._hw_cache: list[list[torch.Tensor]] = []
         if shared is not None:
             # A shadow view: same operands, GDN checkpoints not written.
             self.n_w, self.n_hw = shared.n_w, shared.n_hw
@@ -633,14 +805,82 @@ class Qwen38Segments(nn.Module):
             self.kinds[(L, True)] = _SegmentKind(
                 self.mesh, self.g, L, self.layout, self.write_ckpts, head=True
             )
+        self.defer_kinds = {}
+        if self.write_ckpts and bool(
+            getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW53_FAST", False)
+        ):
+            for L in sorted({len(gr) for gr in self.head_groups}):
+                self.defer_kinds[L] = _SegmentKind(
+                    self.mesh,
+                    self.g,
+                    L,
+                    self.layout,
+                    self.write_ckpts,
+                    head=True,
+                    suffix="_defer",
+                    defer_scatter=True,
+                )
+        self._refresh_operand_caches()
+
+    def _refresh_operand_caches(self) -> None:
+        self._w_cache = [
+            [getattr(self, f"w{s}_{i}") for i in range(self.n_w[s])]
+            for s in range(self.n_seg)
+        ]
+        self._hw_cache = [
+            [getattr(self, f"h{h}_{i}") for i in range(self.n_hw[h])]
+            for h in range(len(self.head_groups))
+        ]
+
+    def _gdn_meta_shared_prefixes(
+        self, prefixes: tuple[str, ...]
+    ) -> list[torch.Tensor]:
+        from vllm.forward_context import get_forward_context
+
+        md_all: Any = get_forward_context().attn_metadata
+        ms = [md_all[p] for p in prefixes]
+        m0 = ms[0]
+        return [
+            _as_i32(m0.mamba_slot_read_offsets),
+            _as_i32(m0.query_start_loc),
+            _as_i32(m0.seq_lens),
+            *[_as_i32(mamba_state_of(m)) for m in ms],
+            *[_as_i32(mamba_ckpt_of(m)) for m in ms],
+        ]
+
+    def _gdn_meta_shared(self, layer_ids: list[int]) -> list[torch.Tensor]:
+        from vllm.forward_context import get_forward_context
+
+        md_all: Any = get_forward_context().attn_metadata
+        ms = [md_all[self._gdn_prefixes[i]] for i in layer_ids]
+        m0 = ms[0]
+        return [
+            _as_i32(m0.mamba_slot_read_offsets),
+            _as_i32(m0.query_start_loc),
+            _as_i32(m0.seq_lens),
+            *[_as_i32(mamba_state_of(m)) for m in ms],
+            *[_as_i32(mamba_ckpt_of(m)) for m in ms],
+        ]
 
     def _gdn_meta(self, layer_ids: list[int]) -> list[torch.Tensor]:
         from vllm.forward_context import get_forward_context
 
         md_all: Any = get_forward_context().attn_metadata
         meta: list[torch.Tensor] = []
+        if _row52_any_enabled():
+            prefixes = self._gdn_prefixes
+            for i in layer_ids:
+                md: Any = md_all[prefixes[i]]
+                meta += [
+                    _as_i32(mamba_state_of(md)),
+                    _as_i32(md.mamba_slot_read_offsets),
+                    _as_i32(mamba_ckpt_of(md)),
+                    _as_i32(md.query_start_loc),
+                    _as_i32(md.seq_lens),
+                ]
+            return meta
         for i in layer_ids:
-            md: Any = md_all[self.layers[i].linear_attn.prefix]
+            md = md_all[self.layers[i].linear_attn.prefix]
             meta += [
                 mamba_state_of(md).to(torch.int32),
                 md.mamba_slot_read_offsets.to(torch.int32),
@@ -668,16 +908,69 @@ class Qwen38Segments(nn.Module):
     def forward(
         self, s: int, hidden: torch.Tensor, attention: torch.Tensor
     ) -> torch.Tensor:
+        if _row52_any_enabled():
+            ids = self._seg_layer_ids[s]
+            kind = self.kinds[(len(ids), False)]
+            if not self._w_cache or (
+                self.n_w[s] and self._w_cache[s][0] is not self._buffers.get(f"w{s}_0")
+            ):
+                self._refresh_operand_caches()
+            w = self._w_cache[s]
+            meta = self._gdn_meta(ids[1:]) if kind.has_gdn else []
+            return self._run(kind, hidden, attention, w, meta)
         ids = segment_layers(self.g, s)
         kind = self.kinds[(len(ids), False)]
         w = [getattr(self, f"w{s}_{i}") for i in range(self.n_w[s])]
         meta = self._gdn_meta(ids[1:]) if kind.has_gdn else []
         return self._run(kind, hidden, attention, w, meta)
 
+    def can_defer_head_scatter(self) -> bool:
+        return bool(
+            getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW53_FAST", False)
+            and self.write_ckpts
+            and self.head_groups
+            and getattr(self, "mk_head_set", None) is None
+            and self.defer_kinds
+        )
+
+    def head_deferred(
+        self, h: int, hidden: torch.Tensor
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Head group `h` returning `(residual, (conv_ck, rec_ck, wb))` (deferred)."""
+        assert self.pool is not None
+        ids = self.head_groups[h]
+        kind = self.defer_kinds[len(ids)]
+        if not self._hw_cache or (
+            self.n_hw[h] and self._hw_cache[h][0] is not self._buffers.get(f"h{h}_0")
+        ):
+            self._refresh_operand_caches()
+        w = self._hw_cache[h]
+        if kind.gdn_shared:
+            meta = (
+                self._gdn_meta_shared_prefixes(self._head_group_prefixes[h])
+                if _row54_enabled()
+                else self._gdn_meta_shared(ids)
+            )
+        else:
+            meta = self._gdn_meta(ids)
+        res, conv_ck, rec_ck, wb = kind.op(hidden, hidden, w, [self.pool, *meta])
+        return res, (conv_ck, rec_ck, wb)
+
     def head(self, h: int, hidden: torch.Tensor) -> torch.Tensor:
         """Head group `h` (layers before the first QSA layer) in one kernel call."""
         ids = self.head_groups[h]
         kind = self.kinds[(len(ids), True)]
+        if _row52_any_enabled():
+            if not self._hw_cache or (
+                self.n_hw[h]
+                and self._hw_cache[h][0] is not self._buffers.get(f"h{h}_0")
+            ):
+                self._refresh_operand_caches()
+            w = self._hw_cache[h]
+            meta = (
+                self._gdn_meta_shared(ids) if kind.gdn_shared else self._gdn_meta(ids)
+            )
+            return self._run(kind, hidden, hidden, w, meta)
         w = [getattr(self, f"h{h}_{i}") for i in range(self.n_hw[h])]
         return self._run(kind, hidden, hidden, w, self._gdn_meta(ids))
 
@@ -741,6 +1034,10 @@ class Qwen38SegmentDriver:
         self.whole_max_rows = 16
         self.whole_above = "stock"  # `wholeabove=stock|seg`: steps above `wholerows`
         self.whole_program: Any = None
+        self.whole_program_small: Any = None
+        self.whole_small_cfg: Any = None
+        self.whole_small_buckets: frozenset[int] = frozenset()
+        self.whole_buckets_all: tuple[int, ...] = ()
         self.whole_calls = 0
         self.whole_dry = (
             False  # `wholedry=1`: decide and count as whole=1, run stock (AL control)
@@ -763,7 +1060,7 @@ class Qwen38SegmentDriver:
 
     @classmethod
     def maybe_create(cls, runner: Any) -> Qwen38SegmentDriver | None:
-        raw = str(envs.VLLM_TPU_MEGAKERNEL or "").strip()
+        raw = str(envs.VLLM_TPU_MEGAKERNEL or "").strip().replace(";", ",")
         if not raw or raw.lower() in ("0", "false", "off"):
             return None
         reasons = []
@@ -810,9 +1107,13 @@ class Qwen38SegmentDriver:
                 e, d = part[len("rings=") :].split(":")
                 qwen38_segment_call.DEFAULT_RINGS = (int(e), int(d))
         whole = _parse_flag(raw, "whole", False)
+        rows_max = _parse_int(raw, "wholerows")
+        buckets, eff_whole_rows = _resolve_b96_whole_defaults(
+            runner, raw, _parse_buckets(raw), rows_max, whole
+        )
         drv = cls(
             runner,
-            _parse_buckets(raw),
+            buckets,
             head=_parse_flag(raw, "head", True),
             whole=whole,
         )
@@ -925,9 +1226,7 @@ class Qwen38SegmentDriver:
             from . import qwen38_wholestep_call
 
             qwen38_wholestep_call.UNION_STATS_EVERY = every
-        rows_max = _parse_int(raw, "wholerows")
-        if rows_max is not None:
-            drv.whole_max_rows = rows_max
+        drv.whole_max_rows = eff_whole_rows
         for part in raw.split(","):
             if part.startswith("wholeabove="):
                 drv.whole_above = part[len("wholeabove=") :]
@@ -992,6 +1291,10 @@ class Qwen38SegmentDriver:
         # whole buckets.
         if tag in ("model_mk_whole_shadow", "model_mk_segcut_shadow"):
             cfg = getattr(self, "check_cfg", None) or getattr(self, "whole_cfg", None)
+        elif tag == "model_mk_whole_defer8":
+            cfg = getattr(self, "whole_small_cfg", None) or getattr(
+                self, "whole_cfg", None
+            )
         else:
             cfg = getattr(self, "whole_cfg", None) if tag == "model_mk_whole" else None
         cfg = cfg or (getattr(self, "cfg", None) or runner.vllm_config)
@@ -1066,32 +1369,39 @@ class Qwen38SegmentDriver:
             return self._contexts(runner, "model_mk_segments")
         return _StackedContexts(fast)
 
-    def _whole_contexts(self, runner: Any) -> Any:
-        """`_contexts(runner, "model_mk_whole")` for the per-step whole-step call.
+    def _whole_contexts(self, runner: Any, *, small: bool = False) -> Any:
+        """`_contexts(runner, tag)` for the per-step whole-step call.
 
         VLLM_TPU_PREFLAT_FWD_ARGS: the two context factories (model tag, config)
         are resolved once, as `_serve_contexts` does for the segment program,
         instead of per-step imports, attribute lookups and an ExitStack. Same
         contexts, entered and exited in the same order around every call."""
-        if not envs.VLLM_TPU_PREFLAT_FWD_ARGS or getattr(self, "noaot", False):
-            return self._contexts(runner, "model_mk_whole")
+        tag = "model_mk_whole_defer8" if small else "model_mk_whole"
+        if not (
+            envs.VLLM_TPU_PREFLAT_FWD_ARGS or _row54_enabled() or _l6_mk.mkctx_on(self)
+        ) or getattr(self, "noaot", False):
+            return self._contexts(runner, tag)
+        cfg_attr = "whole_small_cfg" if small else "whole_cfg"
+        ctx_attr = "_whole_small_ctx" if small else "_whole_ctx"
         cfg = (
-            getattr(self, "whole_cfg", None)
+            getattr(self, cfg_attr, None)
+            or getattr(self, "whole_cfg", None)
             or getattr(self, "cfg", None)
             or runner.vllm_config
         )
-        fast = self.__dict__.get("_whole_ctx")
+        fast = self.__dict__.get(ctx_attr)
         if fast is None or fast[0] is not cfg:
             from vllm.compilation.backends import set_model_tag
             from vllm.config import set_current_vllm_config
 
-            fast = self._whole_ctx = (
+            fast = (
                 cfg,
                 (
-                    lambda: set_model_tag("model_mk_whole"),
-                    lambda: set_current_vllm_config(cfg),
+                    lambda t=tag: set_model_tag(t),
+                    lambda c=cfg: set_current_vllm_config(c),
                 ),
             )
+            setattr(self, ctx_attr, fast)
         return _StackedContexts(fast[1])
 
     def bind_and_warmup(self, runner: Any) -> None:
@@ -1721,6 +2031,7 @@ class Qwen38SegmentDriver:
     def _attach_whole(self, runner: Any) -> None:
         """The whole-step program (its own compiled class); on failure it stays off."""
         from vllm_torchtpu.models.qwen4_exp.experimental.model import (
+            Qwen4ExpWholeStepDeferHeadModel,
             Qwen4ExpWholeStepModel,
         )
 
@@ -1740,9 +2051,16 @@ class Qwen38SegmentDriver:
             # bucket
             # of the segment driver ran out of VMEM, 67.9 of 63 MiB, and disabled the
             # MK).
+            source_buckets = (
+                tuple(int(x) for x in self.cfg.compilation_config.compile_sizes)
+                if bool(getattr(envs, "VLLM_TPU_MK_WHOLESTEP_B96_FAST", False))
+                and getattr(self.cfg, "compilation_config", None) is not None
+                and self.cfg.compilation_config.compile_sizes
+                else self.buckets
+            )
             buckets = tuple(
                 b
-                for b in self.buckets
+                for b in source_buckets
                 if b <= min(_whole_max_rows(), self.whole_max_rows)
             )
             if not buckets:
@@ -1753,18 +2071,23 @@ class Qwen38SegmentDriver:
             import copy
 
             assert self.cfg is not None
-            self.whole_cfg = copy.copy(self.cfg)
-            cc = copy.copy(self.cfg.compilation_config)
-            cc.compile_sizes = list(buckets)
-            cc.compile_ranges_endpoints = []
-            cc.inductor_compile_config = {
-                k: v
-                for k, v in dict(
-                    getattr(cc, "inductor_compile_config", None) or {}
-                ).items()
-                if k != "pre_grad_custom_pass"
-            }
-            object.__setattr__(self.whole_cfg, "compilation_config", cc)
+
+            def _make_whole_cfg(compile_buckets: tuple[int, ...]) -> Any:
+                assert self.cfg is not None
+                cfg_copy = copy.copy(self.cfg)
+                cc = copy.copy(self.cfg.compilation_config)
+                cc.compile_sizes = list(compile_buckets)
+                cc.compile_ranges_endpoints = []
+                cc.inductor_compile_config = {
+                    k: v
+                    for k, v in dict(
+                        getattr(cc, "inductor_compile_config", None) or {}
+                    ).items()
+                    if k != "pre_grad_custom_pass"
+                }
+                object.__setattr__(cfg_copy, "compilation_config", cc)
+                return cfg_copy
+
             whole = Qwen38WholeStep(
                 runner.model,
                 self.g,
@@ -1777,14 +2100,62 @@ class Qwen38SegmentDriver:
             assert self.segments.pool is not None
             whole.bind_pool(self.segments.pool, self.segments.layout)
             self.whole_module = whole
-            with self._contexts(runner, "model_mk_whole"):
-                self.whole_program = Qwen4ExpWholeStepModel(
-                    vllm_config=self.whole_cfg,
-                    prefix="model_mk_whole",
-                    backbone=runner.model.model,
-                    segments=self.segments,
-                    whole=whole,
+            self.whole_buckets_all = buckets
+            want_defer = bool(
+                getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW53_FAST", False)
+                and self.segments.can_defer_head_scatter()
+                and whole.supports_deferred_head_ckpts(len(self.segments.head_groups))
+            )
+            want_small = bool(
+                want_defer
+                or (_row54_enabled() and getattr(whole, "small_kind", None) is not None)
+            )
+            small_buckets = tuple(b for b in buckets if b <= 8) if want_small else ()
+            large_buckets = (
+                tuple(b for b in buckets if b > 8) if want_small else buckets
+            )
+            if want_small and small_buckets and large_buckets:
+                self.whole_cfg = _make_whole_cfg(large_buckets)
+                self.whole_small_cfg = _make_whole_cfg(small_buckets)
+                self.whole_small_buckets = frozenset(small_buckets)
+                with self._contexts(runner, "model_mk_whole"):
+                    self.whole_program = Qwen4ExpWholeStepModel(
+                        vllm_config=self.whole_cfg,
+                        prefix="model_mk_whole",
+                        backbone=runner.model.model,
+                        segments=self.segments,
+                        whole=whole,
+                        defer_head=False,
+                        small_whole=False,
+                    )
+                with self._contexts(runner, "model_mk_whole_defer8"):
+                    self.whole_program_small = Qwen4ExpWholeStepDeferHeadModel(
+                        vllm_config=self.whole_small_cfg,
+                        prefix="model_mk_whole_defer8",
+                        backbone=runner.model.model,
+                        segments=self.segments,
+                        whole=whole,
+                        defer_head=want_defer,
+                        small_whole=True,
+                    )
+            else:
+                only_small = bool(want_small and small_buckets and not large_buckets)
+                self.whole_cfg = _make_whole_cfg(
+                    small_buckets if only_small else buckets
                 )
+                self.whole_small_cfg = None
+                self.whole_small_buckets = frozenset()
+                self.whole_program_small = None
+                with self._contexts(runner, "model_mk_whole"):
+                    self.whole_program = Qwen4ExpWholeStepModel(
+                        vllm_config=self.whole_cfg,
+                        prefix="model_mk_whole",
+                        backbone=runner.model.model,
+                        segments=self.segments,
+                        whole=whole,
+                        defer_head=bool(want_defer and only_small),
+                        small_whole=only_small,
+                    )
             if self.wholecheck_left > 0 and whole.tail:
                 logger.warning(
                     "Qwen3.8 whole-step: wholecheck skipped with VLLM_TPU_MK_WHOLE_L47"
@@ -1805,6 +2176,9 @@ class Qwen38SegmentDriver:
             )
         except Exception as exc:
             self.whole_program = None
+            self.whole_program_small = None
+            self.whole_small_cfg = None
+            self.whole_small_buckets = frozenset()
             _mk_fail("Qwen3.8 whole-step: setup failed; segment program only", exc)
 
     def _attach_whole_shadow(self, runner: Any, whole: Any) -> None:
@@ -1840,7 +2214,8 @@ class Qwen38SegmentDriver:
         seg.stop_before_last = True
         # Compile the shadow programs only for the checked buckets.
         rows = sorted(self.wholecheck_rows) or list(
-            self.whole_cfg.compilation_config.compile_sizes
+            getattr(self, "whole_buckets_all", None)
+            or self.whole_cfg.compilation_config.compile_sizes
         )
         self.wholecheck_rows = frozenset(rows)
         self.check_cfg = copy.copy(self.whole_cfg)
@@ -2405,7 +2780,8 @@ class Qwen38SegmentDriver:
 
     def _note(self, key: str) -> None:
         self.stats[key] = self.stats.get(key, 0) + 1
-        if envs.VLLM_TPU_MK_TRYFWD_LEAN:
+        row54 = _row54_enabled()
+        if envs.VLLM_TPU_MK_TRYFWD_LEAN or row54:
             # Running total: `stats` is only written here, so this equals
             # sum(stats.values()). Re-seeded from the dict whenever it is unset.
             n = self.__dict__.get("_note_n")
@@ -2423,7 +2799,7 @@ class Qwen38SegmentDriver:
                 dict(sorted(self.stats.items())),
                 dict(sorted(getattr(self, "counters", {}).items())),
             )
-        if STEP_MIX_INTERVAL_S:
+        if STEP_MIX_INTERVAL_S and (not row54 or (n & 31) == 0 or n <= 4):
             import time
 
             now = time.monotonic()
@@ -2474,12 +2850,13 @@ class Qwen38SegmentDriver:
         if not ok or t_seq != T_VERIFY:
             self._note(reason if not ok else f"stock_t{t_seq}")
             return False, None
-        if self.whole:
+        row54 = _row54_enabled()
+        if self.whole and not (row54 and self.__dict__.get("_whole_checked", False)):
             self._whole_self_check(runner)
         if rows not in self.buckets or n_req * T_VERIFY > rows:
             self._note(f"stock_rows{rows}_n{n_req}")
             return False, None
-        lean = envs.VLLM_TPU_MK_TRYFWD_LEAN
+        lean = bool(envs.VLLM_TPU_MK_TRYFWD_LEAN or row54)
         # VLLM_TPU_MK_TRYFWD_LEAN: the eligibility of this step, computed at most once
         # (None = not computed yet). Nothing between here and the call changes its
         # inputs (rows, n_req, the runner's host token counts).
@@ -2626,21 +3003,27 @@ class Qwen38SegmentDriver:
                 self._count("drafts_whole", n_req * (T_VERIFY - 1))
                 self._note(f"whole_b{rows}")
                 assert self.whole_program is not None
-                if mkc:
+                use_small = (
+                    self.whole_program_small is not None
+                    and rows in self.whole_small_buckets
+                )
+                prog = self.whole_program_small if use_small else self.whole_program
+                assert prog is not None
+                if mkc and not use_small:
                     _l6_mk.note_whole()
                     if _l6_mk.check_turn(_l6_mk.MKCTX):
                         _l6_mk.mkctx_check(self, runner, n_req, rows, eligible)
+                elif mkc:
+                    _l6_mk.note_whole()
                 with (
                     _l6_mk.whole_contexts(self, runner)
-                    if mkc
-                    else self._whole_contexts(runner)
+                    if (mkc and not use_small)
+                    else self._whole_contexts(runner, small=use_small)
                 ):
                     self.whole_module.check_gdn_meta_shared()
-                    out = self.whole_program(
-                        input_ids=input_ids, positions=positions, **kw
-                    )
+                    out = prog(input_ids=input_ids, positions=positions, **kw)
                 runner._mk_whole_step = True
-                if mkc:
+                if mkc or row54:
                     wsc = _l6_mk.wsc_module()
                 else:
                     from . import qwen38_wholestep_call as wsc
@@ -2659,6 +3042,7 @@ class Qwen38SegmentDriver:
             # stock model, and the draft-side kernels (MTP tail, MK draft) are detached
             # too so no megakernel part runs on its own.
             self.program = self.shadow = self.whole_program = None
+            self.whole_program_small = None
             self._detach_draft_kernels(runner)
             _mk_fail(
                 "Qwen3.8 megakernel failed; disabling it, stock path from now on", exc

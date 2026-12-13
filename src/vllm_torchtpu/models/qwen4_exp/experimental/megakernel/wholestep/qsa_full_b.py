@@ -97,6 +97,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
         skip_rowcompact: bool = False,
         fast_thr: bool = False,
         skip_idle: bool = False,
+        small_batch: bool = False,
         **kw: Any,
     ) -> None:
         """`carrier`: "" = prototype contiguous keys `[requests, max_groups, 128]`;
@@ -202,6 +203,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
         # and T=1 / bounded `compact_union`.
         self.fast_thr = bool(fast_thr)
         self.skip_idle = bool(skip_idle)
+        self.small_batch = bool(small_batch)
         self.dcp = max(int(dcp), 1)
         assert self.dcp in (1, 2), dcp
         assert self.dcp == 1 or union_attn, (
@@ -241,6 +243,19 @@ class QSAFullIndexedBlock(QSAFullBlock):
     def n_chunks(self) -> int:
         return self.max_groups // GPK // self.chunk_pages
 
+    def _active_nreq(self, ex: ExecSpec) -> int:
+        """Compile-time active request count (`<= MB // T` under `small_batch`)."""
+        nreq = ex.MB // ex.T
+        if self.small_batch and nreq > ex.NS:
+            return max(1, ex.NS)
+        return nreq
+
+    def _active_rows(self, ex: ExecSpec) -> int:
+        """Compile-time active verify row count (`<= MB` under `small_batch`)."""
+        if self.small_batch and ex.B < ex.MB:
+            return max(ex.T, ex.B)
+        return ex.MB
+
     # ------------------------------------------------- compressed-key DCP
     # (`compressed_dcp`)
     # Score layout: rank r's own groups, in local order, fill chunks [r * NC / D, (r +
@@ -268,8 +283,8 @@ class QSAFullIndexedBlock(QSAFullBlock):
         out = super().outputs(g, ex)
         if self.debug:
             out += [
-                StateDecl(DBG_IQ, (ex.M, 4 * ix.IDX_DIM), F32, "w"),
-                StateDecl(DBG_IDS, (ex.M, 1, self.budget), I32, "w"),
+                StateDecl(DBG_IQ, (ex.MB, 4 * ix.IDX_DIM), F32, "w"),
+                StateDecl(DBG_IDS, (ex.MB, 1, self.budget), I32, "w"),
             ]
         return out
 
@@ -291,20 +306,20 @@ class QSAFullIndexedBlock(QSAFullBlock):
         """Rows of the per-request tables: requests, times the QSA layers if
         per-layer.
         """
-        return ex.M // ex.T * max(1, self.n_layers)
+        return ex.MB // ex.T * max(1, self.n_layers)
 
     def row_base(self, ctx: Any, l: Any) -> Any:  # noqa: E741
         """This layer's first table row (0 without per-layer metadata)."""
         if not self.n_layers:
             return 0
-        return ctx.stream.sp.module_ord(l, self.name) * (ctx.ex.M // ctx.ex.T)
+        return ctx.stream.sp.module_ord(l, self.name) * (ctx.ex.MB // ctx.ex.T)
 
     def table_shape(self, ex: ExecSpec, cols: int) -> tuple[int, ...]:
         """`[rows, cols]` SMEM tables, or `[layers, requests, cols]` with
         `hbm_tables`.
         """
         if self.hbm_tables:
-            return (max(1, self.n_layers), ex.M // ex.T, cols)
+            return (max(1, self.n_layers), ex.MB // ex.T, cols)
         return (self.meta_rows(ex), cols)
 
     def tab_base(self, ctx: Any, l: Any) -> Any:  # noqa: E741
@@ -360,7 +375,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
         return ctx.extra[OFFSET][ctx.stream.sp.module_ord(l, self.name)]
 
     def extra_inputs(self, g: Any, ex: ExecSpec) -> list[ExtraInput]:
-        nreq = ex.M // ex.T
+        nreq = ex.MB // ex.T
         return [
             ExtraInput(POOL, "hbm"),
             *(
@@ -376,8 +391,8 @@ class QSAFullIndexedBlock(QSAFullBlock):
                 if self.carrier
                 else [ExtraInput(CK, "hbm", (nreq, self.max_groups, ix.IDX_DIM), BF16)]
             ),
-            ExtraInput(NVIS, "smem", (ex.M,), I32),
-            ExtraInput(TAIL, "smem", (ex.M,), I32),
+            ExtraInput(NVIS, "smem", (ex.MB,), I32),
+            ExtraInput(TAIL, "smem", (ex.MB,), I32),
             ExtraInput(
                 MTAB,
                 "hbm" if self.hbm_tables else "smem",
@@ -386,7 +401,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
             ),
             ExtraInput(OFFSET, "smem", (max(1, self.n_layers),), I32),
             ExtraInput(SCALES, "smem", (2,), F32),
-            ExtraInput(ROPE, "hbm", (ex.M, 128), F32),
+            ExtraInput(ROPE, "hbm", (ex.MB, 128), F32),
         ]
 
     def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> list[ScratchReq]:

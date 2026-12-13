@@ -1322,7 +1322,7 @@ class TpuPlatform(Platform):
         if compilation_config.compile_sizes is None:
             scheduler_config = vllm_config.scheduler_config
             budget = scheduler_config.max_num_batched_tokens
-            extra_bucket_sizes = list(envs.TPU_TOKEN_BUCKET_EXTRA)
+            extra_bucket_sizes = _extra_token_bucket_sizes(budget)
             if envs.TPU_TOKEN_BUCKET_LINEAR:
                 extra_bucket_sizes += _get_linear_token_paddings(
                     budget,
@@ -1926,6 +1926,18 @@ def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
         )
     scheduler_config.scheduler_cls = SCHEDULER_CLS
     patch_engine_core_for_pp_chunks(vllm_config)
+
+
+def _extra_token_bucket_sizes(budget: int) -> list[int]:
+    """Return extra token padding buckets for ``max_num_batched_tokens=budget``."""
+    extra_bucket_sizes = list(envs.TPU_TOKEN_BUCKET_EXTRA)
+    if (
+        bool(envs.VLLM_TPU_MK_WHOLESTEP_B96_FAST)
+        and budget >= 96
+        and 96 not in extra_bucket_sizes
+    ):
+        extra_bucket_sizes.append(96)
+    return extra_bucket_sizes
 
 
 def _get_token_paddings(

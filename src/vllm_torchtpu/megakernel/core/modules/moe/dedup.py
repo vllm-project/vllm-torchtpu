@@ -316,6 +316,14 @@ def dedup_local_vec(m: MoEEmit) -> Any:
     n_copy = min(m.mp.ER, m.ex.B * m.mp.TOPK)
     with sc("route_dedup", 3):
         n_hit = scr["hits"][1, 0]
+        if m.mp.small_batch_sparse:
+
+            def _cp_hit(i, c):
+                scr["elist"][i] = scr["hits"][0, i]
+                return c
+
+            lax.fori_loop(0, n_hit, _cp_hit, 0)
+            return n_hit
         for i in range(n_copy):
             scr["elist"][i] = scr["hits"][0, i]
     return n_hit

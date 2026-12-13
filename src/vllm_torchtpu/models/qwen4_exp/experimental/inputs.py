@@ -25,6 +25,7 @@ import torch
 from vllm.forward_context import set_forward_context
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu import envs as top_envs
 from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.kv_cache_materializer import LayerKVCache
 from vllm_torchtpu.layers.core.attention_metadata import (
@@ -362,9 +363,10 @@ class Qwen4ExpAdapter(ModelAdapter):
             padding_mask=envs.FUSED_MOE_DECODE_KERNEL_PADDING_MASK,
             fp4_experts=fp4_experts_requested(),
         )
-        from .ops import tp_ar_decode
+        from .ops import qsa_dcp_decode, tp_ar_decode
 
         tp_ar_decode.arm(self.runner)
+        qsa_dcp_decode.arm(self.runner)
 
     def bind_draft(self, drafter):
         """Attach the MTP proposer once the draft model has loaded.
@@ -1161,9 +1163,25 @@ class Qwen4ExpAdapter(ModelAdapter):
                 mesh=runner.mesh, vllm_config=runner.vllm_config
             ),
         ):
-            if profile_prefix is not None and intermediate_tensors is not None:
+            if profile_prefix is not None:
                 # The inputs reach the device before the clock starts.
-                synchronize_tensors(list(intermediate_tensors.tensors.values()))
+                if intermediate_tensors is not None:
+                    synchronize_tensors(list(intermediate_tensors.tensors.values()))
+                elif (
+                    top_envs.TPU_PP_PROFILE_ROBUST_SLOPE
+                    or top_envs.TPU_PP_PROFILE_AUTO_ROBUST
+                ):
+                    synchronize_tensors(
+                        [
+                            ids,
+                            positions,
+                            *(
+                                v
+                                for v in kwargs.values()
+                                if isinstance(v, torch.Tensor)
+                            ),
+                        ]
+                    )
             started = time.perf_counter()
             forward_kwargs: dict[str, Any] = {
                 "input_ids": ids,

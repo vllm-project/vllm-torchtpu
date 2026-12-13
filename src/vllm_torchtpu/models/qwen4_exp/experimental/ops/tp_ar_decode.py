@@ -39,12 +39,15 @@ from vllm_torchtpu.models.qwen4_exp.experimental.collectives.tp8_ar_decode_fn im
     MODES,
     N_MEMBERS,
     PAD16_ENV,
+    VMEM_ENV,
     compile_factors,
+    fast_ag,
     global_fn,
     max_rows,
     mode,
     pad16,
     pairs_from_device_ids,
+    vmem_io,
 )
 
 logger = init_logger(__name__)
@@ -75,6 +78,8 @@ def arm(model_runner: Any = None) -> bool:
         return False
     rows_cap = max_rows()
     pad = pad16()
+    use_vmem = vmem_io()
+    use_fast_ag = fast_ag()
     from jax.experimental.pallas import (
         tpu as pltpu,  # noqa: F401  (import check before any op is built)
     )
@@ -122,13 +127,33 @@ def arm(model_runner: Any = None) -> bool:
         )
     pairs = pairs_from_device_ids(device_ids)
     wire = MODES[m]
-    signature = (m, wire, rows_cap, pad, pairs, device_ids)
+    signature = (
+        (m, wire, rows_cap, pad, True, True, pairs, device_ids)
+        if use_fast_ag
+        else (m, wire, rows_cap, pad, True, pairs, device_ids)
+        if use_vmem
+        else (m, wire, rows_cap, pad, pairs, device_ids)
+    )
     _check_same_on_every_rank(signature, tp)
     spec = PartitionSpec(EP_AXIS_NAME)
     fn = global_fn(
-        mesh, axis=EP_AXIS_NAME, pairs=pairs, wire=wire, max_rows_=rows_cap, pad16_=pad
+        mesh,
+        axis=EP_AXIS_NAME,
+        pairs=pairs,
+        wire=wire,
+        max_rows_=rows_cap,
+        pad16_=pad,
+        vmem_io_=use_vmem,
+        fast_ag_=use_fast_ag,
     )
-    op_suffix = closure_op_name("q38_tp_ar_decode", (mesh, pairs, wire, rows_cap, pad))
+    op_key = (
+        (mesh, pairs, wire, rows_cap, pad, True, True)
+        if use_fast_ag
+        else (mesh, pairs, wire, rows_cap, pad, True)
+        if use_vmem
+        else (mesh, pairs, wire, rows_cap, pad)
+    )
+    op_suffix = closure_op_name("q38_tp_ar_decode", op_key)
     name = f"qwen4_exp::{op_suffix}"
     # pyrefly: ignore[no-matching-overload]
     op = jax_op(
@@ -146,12 +171,13 @@ def arm(model_runner: Any = None) -> bool:
     hidden = _hidden_size(model_runner)
     _ARMED = (op, hidden)
     logger.info(
-        "Decode TP all-reduce ARMED: %s=%s (H8, wire %s), "
+        "Decode TP all-reduce ARMED: %s=%s (H8, wire %s, vmem_io=%d), "
         "rows %% 16 == 0 and <= %d take the kernel (%s=%d), others XLA psum; "
         "hidden %d; mesh device ids %s; pairs %s; op %s",
         ENV,
         m,
         wire,
+        int(use_vmem),
         rows_cap,
         PAD16_ENV,
         int(pad),

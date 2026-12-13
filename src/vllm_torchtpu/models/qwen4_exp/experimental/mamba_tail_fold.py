@@ -50,7 +50,7 @@ from dataclasses import replace
 import torch
 
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
+from vllm_torchtpu.models.qwen4_exp.experimental import envs, plan
 
 logger = init_logger(__name__)
 
@@ -61,7 +61,8 @@ def gdn_max_prefill_tile() -> int:
     Dynamic tiling picks at most 128 rows (``tiling.MIXED_TILE_SIZES``), the
     static default is 64, and ``TPU_GDN_CHUNK_PAIR`` doubles the tile.
     """
-    return 256 if envs.TPU_GDN_CHUNK_PAIR else 128
+    chunk_pair = bool(envs.TPU_GDN_CHUNK_PAIR or plan.value("TPU_GDN_CHUNK_PAIR"))
+    return 256 if chunk_pair else 128
 
 
 def fold_unit(block_size: int) -> int:

@@ -40,6 +40,7 @@ import jax.numpy as jnp
 
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import (
     compressed_kernel_pages,
+    compressed_slot_layout,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_state import (
     read_ring_and_tags,
@@ -115,33 +116,138 @@ def _layer_batched_tables(
     mtab = stacked(1, pages_per_seq)
     cols = -(-n_ck // lp)
     comp = stacked(2, cols)
-    # `compressed_kernel_pages` with each layer's slot offset.
+    # `compressed_kernel_pages` with each layer's row slot offset.
     first = jnp.asarray(
-        [[cslot * lp + j for j in range(lp)] for _, cslot in slots], jnp.int32
+        [
+            [compressed_slot_layout(pool, cslot, GROUP)[0] * lp + j for j in range(lp)]
+            for _, cslot in slots
+        ],
+        jnp.int32,
     )
     physical = carrier_pages_per_block(pool)
     cktab = comp[..., None] * physical + first[:, None, None, :]
     cktab = cktab.reshape(len(tables), nreq, cols * lp)
     cktab = cktab[:, :, :n_ck].astype(jnp.int32)
+    from vllm_torchtpu.models.qwen4_exp.experimental import hxsmall
+
+    hxs_trim = hxsmall.on("VLLM_TPU_HXS_GLUE_TRIM")
     ids = ring_page_ids([tab[0] for tab in tables], n_req)[:, :nreq]
     ids = jnp.pad(ids, ((0, 0), (0, nreq - ids.shape[1])))
     ids = jnp.where(live[None], ids, 0).reshape(-1)
-    from vllm_torchtpu.models.qwen4_exp.experimental import hxsmall
-
-    if hxsmall.on("VLLM_TPU_HXS_GLUE_TRIM"):
+    if hxs_trim:
         raw = hxsmall.read_ring_and_tags_padded(
             pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2
         )
         n_ids = len(tables) * nreq
         hxsmall.engage(
             "VLLM_TPU_HXS_GLUE_TRIM",
-            f"whole-step inputs: one ring read of {n_ids} ids ({len(tables)} layers "
-            f"x {nreq} requests, padded to {hxsmall.ring_tag_batch_pad(n_ids)}) "
-            "+ one rope gather",
+            f"whole-step inputs: one ring read of {n_ids} ids ({len(tables)} "
+            f"layers x {nreq} requests, padded to "
+            f"{hxsmall.ring_tag_batch_pad(n_ids)}) + one rope gather",
         )
     else:
         raw = read_ring_and_tags(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
     ring = raw[0].reshape(len(tables), nreq, RING_ROWS, IDX_DIM)
+    ring = jnp.where((ctx > 0)[None, :, None, None], ring, 0).astype(jnp.bfloat16)
+    return mtab, cktab, ring.reshape(-1, RING_ROWS, IDX_DIM), raw
+
+
+def _dedup_table_triples(
+    tables: list[tuple[Any, Any, Any]],
+) -> tuple[
+    tuple[tuple[Any, ...], tuple[Any, ...], tuple[Any, ...]],
+    tuple[tuple[int, ...], tuple[int, ...]],
+]:
+    rings = tuple(tab[0] for tab in tables)
+    um_seen: dict[int, int] = {}
+    uc_seen: dict[int, int] = {}
+    u_mains: list[Any] = []
+    u_comps: list[Any] = []
+    m_idx: list[int] = []
+    c_idx: list[int] = []
+    for _, m, c in tables:
+        mk, ck = id(m), id(c)
+        if mk not in um_seen:
+            um_seen[mk] = len(u_mains)
+            u_mains.append(m)
+        if ck not in uc_seen:
+            uc_seen[ck] = len(u_comps)
+            u_comps.append(c)
+        m_idx.append(um_seen[mk])
+        c_idx.append(uc_seen[ck])
+    return (rings, tuple(u_mains), tuple(u_comps)), (tuple(m_idx), tuple(c_idx))
+
+
+def _layer_batched_tables_dedup(
+    pool: Any,
+    rings_in: Any,
+    u_mains: Any,
+    u_comps: Any,
+    main_idx: tuple[int, ...],
+    comp_idx: tuple[int, ...],
+    slots: list[tuple[int, int]],
+    live: Any,
+    ctx: Any,
+    n_req: int,
+    nreq: int,
+    pages_per_seq: int,
+    n_ck: int,
+    lp: int,
+) -> tuple[Any, Any, Any, Any]:
+    """Deduplicated `_layer_batched_tables` under `ROW54_FAST` (`0.0-ULP` exact)."""
+    n_lay = len(rings_in)
+
+    def fit_pad(arrs: Any, cols: int) -> Any:
+        t = jnp.stack(
+            [_fit(x.reshape(n_req, -1).astype(jnp.int32), nreq) for x in arrs]
+        )
+        return jnp.pad(t, ((0, 0), (0, 0), (0, max(0, cols - t.shape[2]))))[:, :, :cols]
+
+    u_mtab = fit_pad(u_mains, pages_per_seq)
+    if len(u_mains) == 1:
+        mtab = jnp.broadcast_to(u_mtab, (n_lay, nreq, pages_per_seq))
+    elif main_idx == tuple(range(n_lay)):
+        mtab = u_mtab
+    else:
+        mtab = u_mtab[jnp.asarray(main_idx, jnp.int32)]
+
+    cols = -(-n_ck // lp)
+    u_comp = fit_pad(u_comps, cols)
+    first = jnp.asarray(
+        [
+            [compressed_slot_layout(pool, cslot, GROUP)[0] * lp + j for j in range(lp)]
+            for _, cslot in slots
+        ],
+        jnp.int32,
+    )
+    physical = carrier_pages_per_block(pool)
+    u_base = u_comp[..., None] * physical
+    if len(u_comps) == 1 or comp_idx == tuple(range(n_lay)):
+        cktab = u_base + first[:, None, None, :]
+    else:
+        cktab = u_base[jnp.asarray(comp_idx, jnp.int32)] + first[:, None, None, :]
+    cktab = cktab.reshape(n_lay, nreq, cols * lp)[:, :, :n_ck].astype(jnp.int32)
+
+    from vllm_torchtpu.models.qwen4_exp.experimental import hxsmall
+
+    hxs_trim = hxsmall.on("VLLM_TPU_HXS_GLUE_TRIM")
+    ids = ring_page_ids(list(rings_in), n_req)[:, :nreq]
+    ids = jnp.pad(ids, ((0, 0), (0, nreq - ids.shape[1])))
+    ids = jnp.where(live[None], ids, 0).reshape(-1)
+    if hxs_trim:
+        raw = hxsmall.read_ring_and_tags_padded(
+            pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2
+        )
+        n_ids = n_lay * nreq
+        hxsmall.engage(
+            "VLLM_TPU_HXS_GLUE_TRIM",
+            f"whole-step inputs: one ring read of {n_ids} ids ({n_lay} "
+            f"layers x {nreq} requests, padded to "
+            f"{hxsmall.ring_tag_batch_pad(n_ids)}) + one rope gather",
+        )
+    else:
+        raw = read_ring_and_tags(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
+    ring = raw[0].reshape(n_lay, nreq, RING_ROWS, IDX_DIM)
     ring = jnp.where((ctx > 0)[None, :, None, None], ring, 0).astype(jnp.bfloat16)
     return mtab, cktab, ring.reshape(-1, RING_ROWS, IDX_DIM), raw
 
@@ -163,6 +269,7 @@ def qsa_step_inputs(
     v_scale: float = 1.0,
     layer_major_tables: bool = False,
     manager_pages: int = 0,
+    table_map: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
 ) -> dict[str, Any]:
     """`{name: array}` of the stage-C QSA extras for `len(tables)` QSA layers.
 
@@ -198,7 +305,39 @@ def qsa_step_inputs(
     # 4). Addressed by `pooled_qsa.compressed_kernel_pages`, the stock selection's own
     # mapping.
     lp = pool.shape[1] // 128
-    if envs.VLLM_TPU_MK_WHOLE_BATCHED_INPUTS:
+    row52_fast = bool(getattr(envs, "VLLM_TPU_MK_ROW52_HC_SEG_SCATTER", False))
+    row54_fast = bool(getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW54_FAST", False))
+    if table_map is not None or (row54_fast and int(M) <= 8):
+        if table_map is not None:
+            rings_in, u_mains, u_comps = tables  # type: ignore[misc]
+            main_idx, comp_idx = table_map
+        else:
+            (rings_in, u_mains, u_comps), (main_idx, comp_idx) = _dedup_table_triples(
+                tables
+            )
+        mtab, cktab, ring, ring_raw = _layer_batched_tables_dedup(
+            pool,
+            rings_in,
+            u_mains,
+            u_comps,
+            main_idx,
+            comp_idx,
+            slots,
+            live,
+            ctx,
+            n_req,
+            nreq,
+            pages_per_seq,
+            n_ck,
+            lp,
+        )
+        if not layer_major_tables:
+            mtab = mtab.reshape(-1, mtab.shape[-1])
+            cktab = cktab.reshape(-1, cktab.shape[-1])
+    elif envs.VLLM_TPU_MK_WHOLE_BATCHED_INPUTS or (
+        (bool(getattr(envs, "VLLM_TPU_MK_WHOLESTEP_BS4_FAST", False)) or row52_fast)
+        and int(M) <= (32 if row52_fast else 16)
+    ):
         mtab, cktab, ring, ring_raw = _layer_batched_tables(
             pool, tables, slots, live, ctx, n_req, nreq, pages_per_seq, n_ck, lp
         )
@@ -314,9 +453,11 @@ def idx_manager_table(
         mp,
     )
     for _, cslot in slots:
-        assert (cslot * lp) % mp == 0, (
+        row_slot = compressed_slot_layout(pool, cslot, GROUP)[0]
+        assert (row_slot * lp) % mp == 0, (
             "the layer's first page in a block must be MP-aligned",
             cslot,
+            row_slot,
             lp,
             mp,
         )

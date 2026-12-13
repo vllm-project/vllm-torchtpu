@@ -30,6 +30,10 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.ple import (
     resident_lookup_raw,
     short_conv,
 )
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.ple_dma_lookup import (
+    ple_dma_lookup_raw,
+    ple_dma_lookup_supported,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.ple_fused import (
     pooled_fused_ple_kq,
 )
@@ -73,6 +77,7 @@ def build_raw_lookup_op(
     owned_pct: int = 0,
     skip_empty: bool = False,
     min_rows: int = 0,
+    fast_dma: bool = False,
 ):
     """The shard's first row is the int32[1] operand ``vocab_start``, not part
     of the op: a rank-specific op name or constant would make every TP rank
@@ -84,6 +89,14 @@ def build_raw_lookup_op(
     gated = bool(min_rows) and chunk_tokens != 8
 
     def fn(table: jax.Array, ids: jax.Array, vocab_start: jax.Array) -> jax.Array:
+        if fast_dma and ple_dma_lookup_supported(table, ids, head_dim=head_dim):
+            return ple_dma_lookup_raw(
+                table,
+                ids,
+                vocab_start,
+                local_rows=local_rows,
+                head_dim=head_dim,
+            )
         chunk = 8 if gated and ids.shape[0] < min_rows else chunk_tokens
         if chunk_tokens != 8:
             _record_lookup(int(ids.shape[0]), chunk, chunk_tokens, min_rows)
@@ -105,6 +118,8 @@ def build_raw_lookup_op(
         suffix += "_skip"
     if gated:
         suffix += f"_m{min_rows}"
+    if fast_dma:
+        suffix += "_fdma"
     op = pallas.jax_op(f"qwen4_exp::ple_raw_lookup_{local_rows}_{head_dim}{suffix}", fn)
 
     @op.register_fake
@@ -168,6 +183,10 @@ def build_pooled_short_conv_op(dilation, state_len, past_matmul=False):
         past_matmul=past_matmul,
     )
     suffix = "_1h" if past_matmul else ""
+    if envs.VLLM_TPU_PLE_WINDOW_RING:
+        suffix += "_wring"
+    if envs.VLLM_TPU_PLE_SPEC_RING_FOLD:
+        suffix += "_srf"
     op = pallas.jax_op(
         f"qwen4_exp::pooled_short_conv_{dilation}_{state_len}{suffix}",
         fn,
@@ -203,6 +222,10 @@ def build_pooled_speculative_short_conv_op(dilation, state_len, bounded=0, fold=
         if fold:
             fn = functools.partial(fn, fold=True)
             suffix += "_fold"
+    if envs.VLLM_TPU_PLE_WINDOW_RING:
+        suffix += "_wring"
+    if envs.VLLM_TPU_PLE_SPEC_RING_FOLD:
+        suffix += "_srf"
     op = pallas.jax_op(
         f"qwen4_exp::pooled_spec_short_conv_{dilation}_{state_len}{suffix}",
         fn,

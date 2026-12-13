@@ -104,10 +104,12 @@ from .kernels.fused_moe_decode import fused_moe_decode as _kernel_body
 from .kernels.fused_moe_decode import plan_weight_ring, vmem_bytes
 from .kernels.fused_moe_decode.kernel import (
     _AR2D_RANKS,
+    _MAX_SCOPED_VMEM_BYTES,
     ROUTED_BLOCK,
     ar2d_applies,
     routed_tile_rows,
 )
+from .ops.router_topk_fast import route_with_fast_topk
 
 logger = init_logger(__name__)
 
@@ -313,6 +315,20 @@ def _gmm_layer(
     return jax.lax.psum(shared + routed, EP_AXIS_NAME)
 
 
+_FAST_STEP_COMPACT_MAX_TOKENS = 128
+
+
+def _fast_step_compact_rows(experts: int) -> int | None:
+    """Smallest pipelined ``compact_rows`` in ``(8, 16)`` satisfying the
+    kernel's ``experts <= 128 and (experts * R) % 128 == 0`` tile invariant."""
+    if experts <= 0 or experts > 128:
+        return None
+    for r in (8, 16):
+        if (experts * r) % 128 == 0:
+            return r
+    return None
+
+
 def _layer(
     rank,
     x,
@@ -336,14 +352,24 @@ def _layer(
     routed_scale=1.0,
     fold="off",
     routed_min=0,
+    routed_pipeline=False,
     ar2d_min=0,
     exact_width=False,
     padding_mask=False,
     compact_rows=0,
     compact_pipe_min=0,
     compact_pipe_rows=32,
+    compact_small_rows=0,
     prime_early=False,
     ar_h8=None,
+    ring_buffers=0,
+    fast_block_table=False,
+    routed_tile_override=0,
+    fp8_packed_gather=False,
+    fp8_packed_scales=False,
+    compact_prequant=False,
+    mtp_fast_step=False,
+    row53_fast=False,
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
     An ungated layer still passes its placeholder shared_gate_weight operand
@@ -397,14 +423,32 @@ def _layer(
         w1.dtype,
     )
     m = x.shape[0] + (-x.shape[0]) % 16
+    tile_rows = routed_tile_override or routed_tile_rows(m)
     routed = (
-        (ROUTED_BLOCK, routed_tile_rows(m))
+        (
+            (ROUTED_BLOCK, tile_rows, "vmem", True, True)
+            if routed_pipeline
+            else (ROUTED_BLOCK, tile_rows)
+        )
         if fold != "off" and ib is None and 0 < routed_min <= m
         else None
     )
     compact = None
     pipe = False
-    if routed is None and compact_pipe_min and x.shape[0] >= compact_pipe_min:
+    auto_compact = False
+    if routed is None and compact_small_rows and x.shape[0] <= compact_small_rows:
+        if fold != "off" and ib is None:
+            compact, pipe = compact_small_rows, True
+        else:
+            logger.info(
+                "Fused MoE decode compact_small_rows=%d not applied at %d tokens "
+                "(needs folded whole-expert mode: fold=%s, ib=%s)",
+                compact_small_rows,
+                x.shape[0],
+                fold,
+                ib,
+            )
+    elif routed is None and compact_pipe_min and x.shape[0] >= compact_pipe_min:
         if fold != "off" and ib is None:
             compact, pipe = compact_pipe_rows, True
         else:
@@ -428,6 +472,16 @@ def _layer(
                 fold,
                 ib,
             )
+    elif (
+        routed is None
+        and mtp_fast_step
+        and x.shape[0] <= _FAST_STEP_COMPACT_MAX_TOKENS
+        and fold != "off"
+        and ib is None
+    ):
+        auto_r = _fast_step_compact_rows(int(w2.shape[0]))
+        if auto_r is not None:
+            compact, pipe, auto_compact = auto_r, True, True
     ar2d = ar2d_applies(m, x.shape[1], n_ranks, ar2d_min, whole_experts=ib is None)
     pe = {"prime_early": True} if prime_early else {}
     ps = False
@@ -450,11 +504,81 @@ def _layer(
         )
     if prime_early:
         logger.info("Fused MoE decode PRIME-EARLY engaged for %d tokens", x.shape[0])
+    if ring_buffers:
+        pe["max_buffers"] = ring_buffers
+        ib, nb = plan_weight_ring(
+            m,
+            x.shape[1],
+            w2.shape[1],
+            shared_w2.shape[0],
+            w2.shape[0],
+            n_ranks,
+            w1.dtype,
+            max_buffers=ring_buffers,
+            partial_sum=ps,
+            ar2d=ar2d,
+            exact_width=exact_width,
+            routed=routed,
+            compact_rows=compact,
+            compact_pipe=pipe,
+            fold=fold != "off",
+            shared_dtype=shared_w1.dtype,
+            pad=bool((-x.shape[0]) % 16),
+            fp8_packed_gather=fp8_packed_gather,
+            fp8_packed_scales=fp8_packed_scales,
+            compact_prequant=compact_prequant,
+            row53_fast=row53_fast,
+        )
+        if auto_compact and ib is not None:
+            compact, pipe = None, False
+            ib, nb = plan_weight_ring(
+                m,
+                x.shape[1],
+                w2.shape[1],
+                shared_w2.shape[0],
+                w2.shape[0],
+                n_ranks,
+                w1.dtype,
+                max_buffers=ring_buffers,
+                partial_sum=ps,
+                ar2d=ar2d,
+                exact_width=exact_width,
+                routed=routed,
+                compact_rows=None,
+                compact_pipe=False,
+                fold=fold != "off",
+                shared_dtype=shared_w1.dtype,
+                pad=bool((-x.shape[0]) % 16),
+                fp8_packed_gather=fp8_packed_gather,
+                fp8_packed_scales=fp8_packed_scales,
+                compact_prequant=compact_prequant,
+                row53_fast=row53_fast,
+            )
+    if fast_block_table and routed is not None:
+        pe["fast_block_table"] = True
+    if fp8_packed_gather and routed is not None:
+        pe["fp8_packed_gather"] = True
+    if fp8_packed_scales and routed is not None:
+        pe["fp8_packed_scales"] = True
+    if compact_prequant and pipe:
+        pe["compact_prequant"] = True
+    if row53_fast:
+        pe["row53_fast"] = True
     if routed is not None:
-        mode_desc = f"routed block {routed[0]} tile {routed[1]}"
-    elif compact:
+        pipe_sfx = " pipelined" if len(routed) > 4 and routed[4] else ""
+        pack_sfx = " fp8_packed" if fp8_packed_gather else ""
+        pscl_sfx = (
+            " fp8_pscl" if (fp8_packed_gather and fp8_packed_scales) else ""
+        )
         mode_desc = (
-            f"compact_rows {compact} pipelined" if pipe else f"compact_rows {compact}"
+            f"routed block {routed[0]} tile {routed[1]}{pipe_sfx}{pack_sfx}{pscl_sfx}"
+        )
+    elif compact:
+        cpq_sfx = " prequant" if (pipe and compact_prequant) else ""
+        mode_desc = (
+            f"compact_rows {compact} pipelined{cpq_sfx}"
+            if pipe
+            else f"compact_rows {compact}"
         )
     else:
         mode_desc = "dense"
@@ -550,12 +674,23 @@ def _build_op(
     declined it) takes the all-to-all exchange at every row count."""
     fold = envs.FUSED_MOE_DECODE_KERNEL_FOLD
     routed_min = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
+    routed_pipeline = bool(envs.FUSED_MOE_DECODE_KERNEL_ROUTED_PIPELINE)
     ar2d_min = envs.FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS if ar2d else 0
     exact_width = envs.FUSED_MOE_DECODE_EXACT_WIDTH
     compact_rows = envs.FUSED_MOE_DECODE_COMPACT_ROWS
     pipe_min = envs.FUSED_MOE_DECODE_COMPACT_PIPE
     pipe_rows = envs.FUSED_MOE_DECODE_COMPACT_PIPE_ROWS
+    small_rows = envs.FUSED_MOE_DECODE_COMPACT_SMALL_ROWS
     prime_early = prime_early_enabled()
+    ring_buffers = envs.FUSED_MOE_DECODE_WEIGHT_RING_BUFFERS
+    fast_block_table = bool(envs.FUSED_MOE_DECODE_FAST_BLOCK_TABLE)
+    routed_tile_override = envs.FUSED_MOE_DECODE_ROUTED_TILE_ROWS
+    fp8_packed_gather = bool(envs.FUSED_MOE_DECODE_FP8_PACKED_GATHER)
+    fp8_packed_scales = bool(envs.FUSED_MOE_DECODE_FP8_PACKED_SCALES)
+    compact_prequant = bool(envs.FUSED_MOE_DECODE_COMPACT_PREQUANT)
+    ring10_fit = bool(envs.FUSED_MOE_DECODE_RING10_FIT)
+    mtp_fast_step = bool(envs.VLLM_TPU_MTP_FAST_STEP)
+    row53_fast = bool(envs.VLLM_TPU_C128_ROW53_FAST)
     if compact_rows < 0 or compact_rows % 16:
         raise ValueError(
             "FUSED_MOE_DECODE_COMPACT_ROWS must be 0 or a positive multiple of "
@@ -565,6 +700,18 @@ def _build_op(
         raise ValueError(
             "FUSED_MOE_DECODE_COMPACT_PIPE_ROWS must be a positive multiple of 16 "
             f"when FUSED_MOE_DECODE_COMPACT_PIPE is set, got {pipe_rows}"
+        )
+    if small_rows and (small_rows <= 0 or small_rows % 8):
+        raise ValueError(
+            "FUSED_MOE_DECODE_COMPACT_SMALL_ROWS must be 0 or a positive multiple "
+            f"of 8, got {small_rows}"
+        )
+    if routed_tile_override and (
+        routed_tile_override < 32 or routed_tile_override % 32
+    ):
+        raise ValueError(
+            "FUSED_MOE_DECODE_ROUTED_TILE_ROWS must be 0 or a multiple of 32 "
+            f"(>= 32), got {routed_tile_override}"
         )
     key: tuple[Any, ...] = (
         id(mesh),
@@ -585,10 +732,32 @@ def _build_op(
         key = key + (("compact_rows", compact_rows),)
     if pipe_min:
         key = key + (("compact_pipe", pipe_min, pipe_rows),)
+    if small_rows:
+        key = key + (("compact_small_rows", small_rows),)
     if prime_early:
         key = key + (("prime_early",),)
+    if routed_pipeline:
+        key = key + (("routed_pipeline",),)
+    if ring_buffers:
+        key = key + (("weight_ring_buffers", ring_buffers),)
+    if fast_block_table:
+        key = key + (("fast_block_table",),)
+    if routed_tile_override:
+        key = key + (("routed_tile_rows", routed_tile_override),)
     if ar_h8 is not None:
         key = key + (("q38_mfcar",) + ar_h8,)
+    if fp8_packed_gather:
+        key = key + (("fp8_packed_gather",),)
+    if fp8_packed_scales:
+        key = key + (("fp8_packed_scales",),)
+    if compact_prequant:
+        key = key + (("compact_prequant",),)
+    if ring10_fit:
+        key = key + (("ring10_fit",),)
+    if mtp_fast_step:
+        key = key + (("mtp_fast_step",),)
+    if row53_fast:
+        key = key + (("row53_fast",),)
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -603,6 +772,7 @@ def _build_op(
         routed_scale=routed_scale,
         fold=fold,
         routed_min=routed_min,
+        **({"routed_pipeline": True} if routed_pipeline else {}),
         ar2d_min=ar2d_min,
         exact_width=exact_width,
         padding_mask=padding_mask,
@@ -612,8 +782,21 @@ def _build_op(
             if pipe_min
             else {}
         ),
+        **({"compact_small_rows": small_rows} if small_rows else {}),
         **({"prime_early": True} if prime_early else {}),
+        **({"ring_buffers": ring_buffers} if ring_buffers else {}),
+        **({"fast_block_table": True} if fast_block_table else {}),
+        **(
+            {"routed_tile_override": routed_tile_override}
+            if routed_tile_override
+            else {}
+        ),
         **({} if ar_h8 is None else {"ar_h8": ar_h8}),
+        **({"fp8_packed_gather": True} if fp8_packed_gather else {}),
+        **({"fp8_packed_scales": True} if fp8_packed_scales else {}),
+        **({"compact_prequant": True} if compact_prequant else {}),
+        **({"mtp_fast_step": True} if mtp_fast_step else {}),
+        **({"row53_fast": True} if row53_fast else {}),
     )
     if prime_early:
         logger.info(
@@ -1053,11 +1236,74 @@ def _check_vmem(max_tokens: int, layer, i_s: int, n_ranks: int) -> None:
     weight_dtype = jnp.dtype(str(layer.w13_weight.dtype).removeprefix("torch."))
     m = max_tokens + (-max_tokens) % 16
     routed_min = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
+    routed_pipeline = bool(envs.FUSED_MOE_DECODE_KERNEL_ROUTED_PIPELINE)
+    routed_tile_override = envs.FUSED_MOE_DECODE_ROUTED_TILE_ROWS
+    if routed_tile_override and (
+        routed_tile_override < 32 or routed_tile_override % 32
+    ):
+        raise ValueError(
+            "FUSED_MOE_DECODE_ROUTED_TILE_ROWS must be 0 or a multiple of 32 "
+            f"(>= 32), got {routed_tile_override}"
+        )
+    tile_rows = routed_tile_override or routed_tile_rows(m)
     routed = (
-        (ROUTED_BLOCK, routed_tile_rows(m))
+        (
+            (ROUTED_BLOCK, tile_rows, "vmem", True, True)
+            if routed_pipeline
+            else (ROUTED_BLOCK, tile_rows)
+        )
         if envs.FUSED_MOE_DECODE_KERNEL_FOLD != "off" and 0 < routed_min <= m
         else None
     )
+    ring_buffers = envs.FUSED_MOE_DECODE_WEIGHT_RING_BUFFERS
+    compact_rows = envs.FUSED_MOE_DECODE_COMPACT_ROWS
+    pipe_min = envs.FUSED_MOE_DECODE_COMPACT_PIPE
+    pipe_rows = envs.FUSED_MOE_DECODE_COMPACT_PIPE_ROWS
+    small_rows = envs.FUSED_MOE_DECODE_COMPACT_SMALL_ROWS
+    if small_rows and (small_rows <= 0 or small_rows % 8):
+        raise ValueError(
+            "FUSED_MOE_DECODE_COMPACT_SMALL_ROWS must be 0 or a positive multiple "
+            f"of 8, got {small_rows}"
+        )
+    compact: int | None = None
+    pipe = False
+    if (
+        routed is None
+        and small_rows
+        and max_tokens <= small_rows
+        and envs.FUSED_MOE_DECODE_KERNEL_FOLD != "off"
+    ):
+        compact, pipe = small_rows, True
+    elif (
+        routed is None
+        and pipe_min
+        and max_tokens >= pipe_min
+        and envs.FUSED_MOE_DECODE_KERNEL_FOLD != "off"
+    ):
+        compact, pipe = pipe_rows, True
+    elif (
+        routed is None
+        and compact_rows
+        and max_tokens >= _COMPACT_MIN_TOKENS
+        and envs.FUSED_MOE_DECODE_KERNEL_FOLD != "off"
+    ):
+        compact = compact_rows
+    elif (
+        routed is None
+        and envs.VLLM_TPU_MTP_FAST_STEP
+        and max_tokens <= _FAST_STEP_COMPACT_MAX_TOKENS
+        and envs.FUSED_MOE_DECODE_KERNEL_FOLD != "off"
+    ):
+        ib_base, _ = plan_weight_ring(
+            m, h, two_i // 2, i_s, e, n_ranks, weight_dtype
+        )
+        if ib_base is None:
+            auto_r = _fast_step_compact_rows(int(e))
+            if auto_r is not None:
+                compact, pipe = auto_r, True
+    have = pltpu.get_tpu_info().vmem_capacity_bytes
+    if ring_buffers > 0:
+        have = min(have, _MAX_SCOPED_VMEM_BYTES)
     need = vmem_bytes(
         max_tokens,
         h,
@@ -1068,8 +1314,68 @@ def _check_vmem(max_tokens: int, layer, i_s: int, n_ranks: int) -> None:
         weight_dtype,
         routed=routed,
         ar2d_min_tokens=envs.FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS,
+        **(
+            {
+                "max_buffers": ring_buffers,
+                "exact_width": bool(envs.FUSED_MOE_DECODE_EXACT_WIDTH),
+                "compact_rows": compact,
+                "compact_pipe": pipe,
+                "fold": envs.FUSED_MOE_DECODE_KERNEL_FOLD != "off",
+                "fp8_packed_gather": bool(
+                    envs.FUSED_MOE_DECODE_FP8_PACKED_GATHER
+                ),
+                "fp8_packed_scales": bool(
+                    envs.FUSED_MOE_DECODE_FP8_PACKED_SCALES
+                ),
+                "compact_prequant": bool(
+                    envs.FUSED_MOE_DECODE_COMPACT_PREQUANT
+                ),
+            }
+            if ring_buffers > 0
+            else {}
+        ),
     )
-    have = pltpu.get_tpu_info().vmem_capacity_bytes
+    if (
+        need > have
+        and compact is not None
+        and envs.VLLM_TPU_MTP_FAST_STEP
+        and not compact_rows
+        and not (small_rows and max_tokens <= small_rows)
+        and not (pipe_min and max_tokens >= pipe_min)
+    ):
+        # _layer falls back to dense when auto-selected compact_rows exceeds
+        # whole-expert VMEM under ring_buffers.
+        need = vmem_bytes(
+            max_tokens,
+            h,
+            two_i // 2,
+            i_s,
+            e,
+            n_ranks,
+            weight_dtype,
+            routed=routed,
+            ar2d_min_tokens=envs.FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS,
+            **(
+                {
+                    "max_buffers": ring_buffers,
+                    "exact_width": bool(envs.FUSED_MOE_DECODE_EXACT_WIDTH),
+                    "compact_rows": None,
+                    "compact_pipe": False,
+                    "fold": envs.FUSED_MOE_DECODE_KERNEL_FOLD != "off",
+                    "fp8_packed_gather": bool(
+                        envs.FUSED_MOE_DECODE_FP8_PACKED_GATHER
+                    ),
+                    "fp8_packed_scales": bool(
+                        envs.FUSED_MOE_DECODE_FP8_PACKED_SCALES
+                    ),
+                    "compact_prequant": bool(
+                        envs.FUSED_MOE_DECODE_COMPACT_PREQUANT
+                    ),
+                }
+                if ring_buffers > 0
+                else {}
+            ),
+        )
     if need > have:
         raise ValueError(
             f"Fused MoE decode token cap {max_tokens} needs "
@@ -1179,6 +1485,11 @@ def _requantize_fp4(layer, mesh) -> None:
                 layer.w2_weight_scale_inv,
             ]
         )
+    from .kernels.adaptive_fused_moe import vllm_adapter as adaptive_moe
+
+    adaptive_moe.cache_channel_scales_2d(
+        layer, layer.w13_weight_scale_inv, layer.w2_weight_scale_inv
+    )
 
 
 def arm_model(
@@ -1348,7 +1659,11 @@ def arm_model(
             ar_h8[0],
             "any row count"
             if ar_h8[1] == "xla"
-            else f"that H8 takes: a multiple of 16, at most {ar_h8[3]}",
+            else (
+                f"that H8 takes with PAD16: 1..{ar_h8[3]}"
+                if len(ar_h8) > 4 and ar_h8[4]
+                else f"that H8 takes: a multiple of 16, at most {ar_h8[3]}"
+            ),
             "an XLA psum" if ar_h8[1] == "xla" else "H8",
             ar_h8[1],
             ar_h8[2],
@@ -1412,7 +1727,12 @@ def fused_moe_decode_forward(
     kernel."""
     if not is_armed(method):
         return None
-    topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
+    if envs.VLLM_TPU_ROUTER_TOPK_FAST:
+        topk_weights, topk_ids = route_with_fast_topk(
+            layer, x, router_logits, fallback_route_fn=moe_routing.route
+        )
+    else:
+        topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
     if not fused_moe_decode_masks_padding(method):
         # With FUSED_MOE_DECODE_KERNEL_PADDING_MASK the op zeroes the padded
         # rows' weights itself.

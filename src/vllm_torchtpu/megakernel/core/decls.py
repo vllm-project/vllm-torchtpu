@@ -428,8 +428,10 @@ def normalize_weight_dtypes(
     allowed: Sequence[str],
     module_name: str,
     err_cls: type[Exception] = ValueError,
+    fp4_allowed: Sequence[str] = (),
 ) -> FrozenDict:
-    """Validate and normalize per-weight dtype policies (`'fp8' | 'bf16'`)."""
+    """Validate and normalize per-weight dtype policies (`'fp8' | 'bf16'`, plus
+    `'fp4'` -- block-128 scaled float4_e2m1fn -- for the names in `fp4_allowed`)."""
     out = {k: "fp8" for k in allowed}
     if raw is None:
         return FrozenDict(out)
@@ -448,9 +450,12 @@ def normalize_weight_dtypes(
             out[k] = "fp8"
         elif v == "bf16":
             out[k] = "bf16"
+        elif v == "fp4" and k in fp4_allowed:
+            out[k] = "fp4"
         else:
+            extra = " or 'fp4'" if k in fp4_allowed else ""
             raise err_cls(
-                f"{module_name} weight_dtypes[{k!r}] must be 'fp8' or 'bf16' "
+                f"{module_name} weight_dtypes[{k!r}] must be 'fp8' or 'bf16'{extra} "
                 f"(or alias 'fp8_channel', 'per_channel_fp8'), got {v!r}"
             )
     return FrozenDict(out)

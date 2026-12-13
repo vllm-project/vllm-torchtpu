@@ -92,8 +92,17 @@ def gdn_rec(ctx: Any, gp: GDNParams, u: Any, ybuf: Any, slot: Any) -> None:
         xc = jnp.swapaxes(jnp.broadcast_to(x[:, None, :], (kh, VD, KD)), 1, 2)
         return jnp.broadcast_to(xc[:, None], (kh, expand, KD, VD)).reshape(vh, KD, VD)
 
-    if gp.vec_rec and B % 8 == 0:
-        u_all = scr["ub"][:, 0:T, :].reshape(B, QKV) if VER else u[0:B, 0:QKV]
+    vec_small_b = (
+        gp.vec_small and VER and (B * kh) % 8 == 0 and (B * vh) % 8 == 0
+    )
+    if gp.vec_rec and (B % 8 == 0 or vec_small_b):
+        if B % 8 == 0:
+            u_all = scr["ub"][:, 0:T, :].reshape(B, QKV) if VER else u[0:B, 0:QKV]
+            yb_ba = ybuf[0:B, BA : BA + gp.BA_PAD]
+        else:
+            u_all = scr["ub"][:, :, :][:, :T, :].reshape(B, QKV)
+            yb_8 = ybuf[0 : ex.MR, :]
+            yb_ba = yb_8[:B, BA : BA + gp.BA_PAD]
         q_all = u_all[:, : kh * KD].reshape(B * kh, KD)
         k_all = u_all[:, kh * KD : 2 * kh * KD].reshape(B * kh, KD)
         q_all = (
@@ -106,7 +115,6 @@ def gdn_rec(ctx: Any, gp: GDNParams, u: Any, ybuf: Any, slot: Any) -> None:
             * lax.rsqrt(jnp.sum(k_all * k_all, axis=-1, keepdims=True) + gp.l2_eps)
         ).reshape(B, kh, KD)
         v_all = u_all[:, 2 * kh * KD :].reshape(B, vh, VD)
-        yb_ba = ybuf[0:B, BA : BA + gp.BA_PAD]
         a_rel = A_OFF - BA
         beta_all = round_bf16(jax.nn.sigmoid(yb_ba[:, 0:vh]))
         eg_all = jnp.exp(
@@ -145,8 +153,14 @@ def gdn_rec(ctx: Any, gp: GDNParams, u: Any, ybuf: Any, slot: Any) -> None:
             jnp.mean(out_all * out_all, axis=-1, keepdims=True) + gp.eps
         )
         val = (gnw[None, None, :] * val.astype(BF16)).astype(F32)
-        zz = ybuf[0:B, QKV : QKV + Z].reshape(B, vh, VD)
-        mix[0:B, 0:Z] = round_bf16(val * gdn_gate_act(gp.gate)(zz)).reshape(B, Z)
+        if B % 8 == 0:
+            zz = ybuf[0:B, QKV : QKV + Z].reshape(B, vh, VD)
+            mix[0:B, 0:Z] = round_bf16(val * gdn_gate_act(gp.gate)(zz)).reshape(B, Z)
+        else:
+            zz = yb_8[:B, QKV : QKV + Z].reshape(B, vh, VD)
+            mix_rows = round_bf16(val * gdn_gate_act(gp.gate)(zz)).reshape(B, Z)
+            for b in range(B):
+                mix[b, 0:Z] = mix_rows[b]
         return
 
     qn, kn = _qk_norms(scr["ub"][:, 0:T, :] if VER else u[0:B], kh, KD, gp.l2_eps)
@@ -557,7 +571,62 @@ def gdn_rec_kskip(ctx: Any, gp: GDNParams, u: Any, ybuf: Any, slot: Any) -> None
         xc = jnp.swapaxes(jnp.broadcast_to(x[:, None, :], (kh, VD, KD)), 1, 2)
         return jnp.broadcast_to(xc[:, None], (kh, expand, KD, VD)).reshape(vh, KD, VD)
 
+    use_vec_req = (
+        gp.vec_rec and gp.vec_small and (T * kh) % 8 == 0 and (T * vh) % 8 == 0
+    )
+
+    def rows_vec(s_: int) -> None:
+        b0 = s_ * T
+        b0_blk = (b0 // 8) * 8
+        off = b0 - b0_blk
+        u_req = scr["ub"][s_, :, :][:T, :]
+        q_req = u_req[:, : kh * KD].reshape(T * kh, KD)
+        k_req = u_req[:, kh * KD : 2 * kh * KD].reshape(T * kh, KD)
+        q_req = (
+            q_req
+            * lax.rsqrt(jnp.sum(q_req * q_req, axis=-1, keepdims=True) + l2_eps)
+            * (KD**-0.5)
+        ).reshape(T, kh, KD)
+        k_req = (
+            k_req * lax.rsqrt(jnp.sum(k_req * k_req, axis=-1, keepdims=True) + l2_eps)
+        ).reshape(T, kh, KD)
+        v_req = u_req[:, 2 * kh * KD :].reshape(T, vh, VD)
+        yb_blk = ybuf[b0_blk : b0_blk + 8, :]
+        yb_ba = yb_blk[off : off + T, BA : BA + gp.BA_PAD]
+        a_rel = A_OFF - BA
+        beta_req = round_bf16(jax.nn.sigmoid(yb_ba[:, 0:vh]))
+        eg_req = jnp.exp(
+            -jnp.exp(alog[None, :])
+            * jax.nn.softplus(yb_ba[:, a_rel : a_rel + vh] + dtb[None, :])
+        )
+        st_cur = recb[b0 * vh : (b0 + 1) * vh].astype(F32)
+        outs_req = []
+        for t_ in range(T):
+            b = b0 + t_
+            qc, kc_ = cols(q_req[t_]), cols(k_req[t_])
+            st_cur = st_cur * eg_req[t_, :, None, None]
+            pred = jnp.sum(st_cur * kc_, axis=1)
+            delta = (v_req[t_] - pred) * beta_req[t_, :, None]
+            st_cur = st_cur + kc_ * delta[:, None, :]
+            outs_req.append(jnp.sum(st_cur * qc, axis=1))
+            s_rec = st_cur.astype(BF16)
+            recb[b * vh : (b + 1) * vh] = s_rec
+            if t_ + 1 < T:
+                st_cur = s_rec.astype(F32)
+        out_req = round_bf16(jnp.stack(outs_req, axis=0))
+        val = out_req * lax.rsqrt(
+            jnp.mean(out_req * out_req, axis=-1, keepdims=True) + gp.eps
+        )
+        val = (gnw[None, None, :] * val.astype(BF16)).astype(F32)
+        zz = yb_blk[off : off + T, QKV : QKV + Z].reshape(T, vh, VD)
+        mix_req = round_bf16(val * gdn_gate_act(gp.gate)(zz)).reshape(T, Z)
+        for t_ in range(T):
+            scr["mix"][b0 + t_, :Z] = mix_req[t_]
+
     def rows(s_: int) -> None:
+        if use_vec_req:
+            rows_vec(s_)
+            return
         for t_ in range(T):
             b = s_ * T + t_
             urow_ = scr["ub"][s_, t_ : t_ + 1, :]

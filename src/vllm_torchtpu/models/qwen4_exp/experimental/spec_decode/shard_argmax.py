@@ -104,14 +104,32 @@ def attach_fp8_head(model: Any) -> bool:
     head's codes are not its values) and no bias."""
     if not (_shard_argmax_enabled() and _usable(model)):
         return False
-    weight = model.lm_head.weight
-    if weight.dtype not in (torch.bfloat16, torch.float16, torch.float32):
-        return False
     if getattr(model.lm_head, "bias", None) is not None:
         return False  # the FP8 logits carry no bias term
+    qm_name = type(getattr(model.lm_head, "quant_method", None)).__name__
+    weight = model.lm_head.weight
+    if qm_name == "FP8HiddenMajorLMHeadMethod" and hasattr(
+        model.lm_head, "weight_scale"
+    ):
+        model.register_buffer("draft_head_fp8", weight.data, persistent=False)
+        model.register_buffer(
+            "draft_head_scale", model.lm_head.weight_scale.data, persistent=False
+        )
+        return True
+    if weight.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return False
+    if envs.VLLM_TPU_MTP_PURE_W8A8_DECODE:
+        from ..quant import quantize_weight_per_channel
+
+        raw_src = weight.t() if qm_name == "HiddenMajorLMHeadMethod" else weight
+        w_q, w_scale = quantize_weight_per_channel(raw_src, transpose=True)
+        model.register_buffer("draft_head_fp8", w_q.contiguous(), persistent=False)
+        model.register_buffer("draft_head_scale", w_scale, persistent=False)
+        return True
     from vllm_torchtpu.layers.core.quantization import quantize_tensor
 
-    fp8, scale = quantize_tensor(weight.float(), torch.float8_e4m3fn, axis=-1)
+    src = weight.t().float() if qm_name == "HiddenMajorLMHeadMethod" else weight.float()
+    fp8, scale = quantize_tensor(src, torch.float8_e4m3fn, axis=-1)
     scale = scale.reshape(-1)
     model.register_buffer("draft_head_fp8", fp8.t().contiguous(), persistent=False)
     model.register_buffer("draft_head_scale", scale, persistent=False)
@@ -139,6 +157,13 @@ def greedy_draft_token(model: Any, hidden: torch.Tensor) -> torch.Tensor:
     if not (_shard_argmax_enabled() and _usable(model)):
         return model.compute_logits(hidden).argmax(dim=-1).to(torch.int32)
     lp, head = model.logits_processor, model.lm_head
+    if envs.VLLM_TPU_LMH_FUSED_TOP_TOKENS and hasattr(type(lp), "get_top_tokens"):
+        qm_name = type(getattr(head, "quant_method", None)).__name__
+        if (
+            getattr(model, "draft_head_fp8", None) is None
+            or qm_name == "FP8HiddenMajorLMHeadMethod"
+        ):
+            return lp.get_top_tokens(head, hidden).to(torch.int32)
     local = _local_logits(model, hidden)
     if lp.soft_cap is not None:
         local = torch.tanh(local / lp.soft_cap) * lp.soft_cap

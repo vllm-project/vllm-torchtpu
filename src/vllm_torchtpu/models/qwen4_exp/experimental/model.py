@@ -79,6 +79,7 @@ from .metadata_access import (
     mamba_ckpt_of,
     mamba_state_of,
 )
+from .ops import tp_ar_decode
 from .ops.gdn_attention_op import (
     GdnStepMetadataCache,
 )
@@ -143,7 +144,11 @@ def _hc_prefill_mode_arg(
 ) -> HcPrefillMode | None:
     if key not in qwen_cfg or qwen_cfg[key] is None:
         return default
-    if default is None and envs.VLLM_TPU_HC_PREFILL_TILE is not None:
+    if (
+        default is None
+        and envs.VLLM_TPU_HC_PREFILL_TILE is not None
+        and not envs.VLLM_TPU_HC_RESPECT_CONFIG_TILE
+    ):
         # The env policy overrides the backbone's additional-config tile.
         return None
     val = qwen_cfg[key]
@@ -418,6 +423,31 @@ class Qwen4ExpDecoderLayer(nn.Module):
             out_proj = getattr(self.linear_attn, "out_proj", None)
             if out_proj is not None:
                 out_proj.reduce_results = False
+            if (
+                envs.VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8
+                and int(
+                    getattr(cfg.parallel_config, "prefill_context_parallel_size", 1)
+                    or 1
+                )
+                <= 1
+            ):
+                from vllm.model_executor.layers.linear import (
+                    UnquantizedLinearMethod,
+                )
+
+                from .quant import enable_fp8_projection
+
+                # Quantize in_proj_qkvz & out_proj; leave in_proj_ba BF16 for
+                # GDN decay-gate precision.
+                for _proj in (
+                    getattr(self.linear_attn, "in_proj_qkvz", None),
+                    out_proj,
+                ):
+                    if _proj is not None and isinstance(
+                        getattr(_proj, "quant_method", None),
+                        UnquantizedLinearMethod,
+                    ):
+                        enable_fp8_projection(_proj)
         else:
             scheduler_cfg = getattr(cfg, "scheduler_config", None)
             self.self_attn = Qwen4ExpQSA(
@@ -474,6 +504,28 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 disable_tp=True,
                 prefix=prefix + ".mlp.shared_expert",
             )
+        if envs.VLLM_TPU_PREFILL_GDN_SHARED_LOAD_FP8:
+            from vllm.model_executor.layers.linear import (
+                UnquantizedLinearMethod,
+            )
+
+            from .quant import enable_fp8_projection
+
+            for _se in (
+                getattr(self.mlp, "shared_expert", None),
+                getattr(self.mlp, "shared_expert_local", None),
+            ):
+                if _se is None:
+                    continue
+                for _proj in (
+                    getattr(_se, "gate_up_proj", None),
+                    getattr(_se, "down_proj", None),
+                ):
+                    if _proj is not None and isinstance(
+                        getattr(_proj, "quant_method", None),
+                        UnquantizedLinearMethod,
+                    ):
+                        enable_fp8_projection(_proj)
         self.attn_out_full = None
         if index < t.num_hidden_layers and sp.exit_all_to_all_enabled(tp.world_size):
             # Replicated copy of the attention block's TP-sliced output projection
@@ -547,6 +599,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         combine_from=None,
         defer_combine=False,
         qsa_plan=None,
+        ple_combined_raw=None,
     ):
         """``sequence_parallel``: ``hidden`` and the result are this TP rank's
         token shard; the token-indexed inputs still cover the whole step.
@@ -590,6 +643,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 ple_raw_embeddings,
                 sequence_parallel=sequence_parallel,
                 sp_pad=sp_pad,
+                ple_combined_raw=ple_combined_raw,
             )
             block, residual = self.attn_hyper_connection.mix(hidden)
         if sp_pad:
@@ -973,6 +1027,55 @@ class Qwen4ExpBackbone(nn.Module):
         table = getattr(emb, "_q38_repl_table", None)
         if table is not None:
             return replicated_lookup(table, input_ids)
+        if (
+            envs.VLLM_TPU_MTP_FAST_STEP
+            and tp_ar_decode._ARMED is not None
+            and int(getattr(emb, "tp_size", 1)) > 1
+            and getattr(emb, "reduce_results", True) is True
+            and getattr(emb, "parallel_group", None) is None
+            and not getattr(emb, "use_fused_embedding", False)
+            and (
+                getattr(emb, "_tpu_partial", None) is not None
+                or (hasattr(emb, "shard_indices") and hasattr(emb, "quant_method"))
+            )
+        ):
+            tpu_partial = getattr(emb, "_tpu_partial", None)
+            if tpu_partial is not None:
+                part = tpu_partial(input_ids)
+            else:
+                masked, mask = get_masked_input_and_mask(
+                    input_ids,
+                    getattr(
+                        emb,
+                        "org_vocab_start_index",
+                        emb.shard_indices.org_vocab_start_index,
+                    ),
+                    getattr(
+                        emb,
+                        "org_vocab_end_index",
+                        emb.shard_indices.org_vocab_end_index,
+                    ),
+                    getattr(
+                        emb,
+                        "num_org_vocab_padding",
+                        emb.shard_indices.num_org_vocab_padding,
+                    ),
+                    getattr(
+                        emb,
+                        "added_vocab_start_index",
+                        emb.shard_indices.added_vocab_start_index,
+                    ),
+                    getattr(
+                        emb,
+                        "added_vocab_end_index",
+                        emb.shard_indices.added_vocab_end_index,
+                    ),
+                )
+                part = emb.quant_method.embedding(emb, masked.long())
+                part = part.masked_fill(mask.unsqueeze(-1), 0)
+            if tp_ar_decode.use_kernel(part):
+                return tp_ar_decode.kernel_all_reduce(part)
+            return tensor_model_parallel_all_reduce(part)
         return emb(input_ids)
 
     def make_empty_intermediate_tensors(
@@ -1076,6 +1179,26 @@ class Qwen4ExpBackbone(nn.Module):
                 )
         num_tokens = input_ids.shape[0]
         sp_pad = self.sp_pad_rows if sequence_parallel else 0
+        stage_list = list(stage)
+        ple_combined_by_layer: dict[int, torch.Tensor] = {}
+        if (
+            envs.VLLM_TPU_PLE_FAST_DMA_PREFETCH
+            and self.host_ple_index is None
+            and not sequence_parallel
+            and not replicated_token_shard
+        ):
+            prefetch_inputs = PLEInputs(
+                input_ids.to(torch.int64), query_start_loc, ngram_context
+            )
+            prefetch_valid = query_start_loc[-1:]
+            for idx in stage_list[1:]:
+                layer_ple = getattr(self.layers[idx], "ple", None)
+                if layer_ple is not None and not getattr(
+                    layer_ple, "cpu_offload", False
+                ):
+                    ple_combined_by_layer[idx] = layer_ple.parallel.combine(
+                        layer_ple.lookup_partial(prefetch_inputs, prefetch_valid)
+                    )
         # VLLM_TPU_SP_MICROBATCH_OVERLAP: the step's token halves.
         sp_microbatch = None
         if first_stage:
@@ -1112,7 +1235,6 @@ class Qwen4ExpBackbone(nn.Module):
         fold = (
             envs.TPU_QWEN4_HC_DECODE_FOLD or envs.TPU_QWEN4_HC_PREFILL_FOLD
         ) and not sequence_parallel
-        stage_list = list(stage)
         pending = None
         # VLLM_TPU_QSA_STEP_PLAN: one step plan for every QSA layer's row-shard
         # op (None off row-shard graphs).
@@ -1158,6 +1280,8 @@ class Qwen4ExpBackbone(nn.Module):
                 layer_kwargs["defer_combine"] = defer
             if qsa_plan is not None:
                 layer_kwargs["qsa_plan"] = qsa_plan
+            if index in ple_combined_by_layer:
+                layer_kwargs["ple_combined_raw"] = ple_combined_by_layer[index]
             output = layer(
                 hidden,
                 positions.to(torch.int64),
@@ -1491,6 +1615,8 @@ class Qwen4ExpBackbone(nn.Module):
         main_block_table,
         compressed_block_table,
         with_pre_last=False,
+        defer_head: bool | None = None,
+        small_whole: bool = False,
     ):
         """``forward_segments`` with layers ``whole``'s first .. last-1 in ONE
         whole-step
@@ -1510,6 +1636,20 @@ class Qwen4ExpBackbone(nn.Module):
         embedding = self._embed_tokens(input_ids) if merged is None else merged[0]
         hidden = embedding.repeat(1, self.hc_count)
         layers = cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
+        use_defer_head = bool(
+            (
+                defer_head
+                if defer_head is not None
+                else bool(getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW53_FAST", False))
+            )
+            and getattr(segment_call, "can_defer_head_scatter", lambda: False)()
+            and getattr(whole, "supports_deferred_head_ckpts", lambda _n: False)(
+                len(segment_call.head_groups)
+            )
+        )
+        deferred_ckpts: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = (
+            [] if use_defer_head else None
+        )
         for h, group in enumerate(segment_call.head_groups):
             # Uniform verify windows, as in `forward_segments`.
             hidden = layers[group[0]].apply_ple(
@@ -1523,8 +1663,29 @@ class Qwen4ExpBackbone(nn.Module):
                 ple_combined_raw=combined.get(group[0]),
                 uniform_windows=True,
             )
-            hidden = segment_call.head(h, hidden)
-        hidden = whole(hidden, positions, query_start_loc, context_lens)
+            if deferred_ckpts is not None:
+                hidden, ck = segment_call.head_deferred(h, hidden)
+                deferred_ckpts.append(ck)
+            else:
+                hidden = segment_call.head(h, hidden)
+        if deferred_ckpts is not None:
+            hidden = whole(
+                hidden,
+                positions,
+                query_start_loc,
+                context_lens,
+                deferred_head_ckpts=deferred_ckpts,
+            )
+        elif small_whole:
+            hidden = whole(
+                hidden,
+                positions,
+                query_start_loc,
+                context_lens,
+                small_whole=True,
+            )
+        else:
+            hidden = whole(hidden, positions, query_start_loc, context_lens)
         if getattr(whole, "tail", False) or getattr(whole, "l47f", False):
             # VLLM_TPU_MK_WHOLE_L47 / _WHOLE_L45 / _L47_FOLD: L47 ran in the call.
             assert not with_pre_last, "wholecheck needs the stock last QSA layer"
@@ -1758,13 +1919,23 @@ class Qwen4ExpWholeStepModel(nn.Module):
     """
 
     def __init__(
-        self, *, vllm_config, prefix: str = "", backbone, segments, whole
+        self,
+        *,
+        vllm_config,
+        prefix: str = "",
+        backbone,
+        segments,
+        whole,
+        defer_head: bool | None = None,
+        small_whole: bool = False,
     ) -> None:
         super().__init__()
         self.prefix = prefix
         self.backbone = backbone
         self.segments = segments
         self.whole = whole
+        self.defer_head = defer_head
+        self.small_whole = small_whole
 
     def forward(
         self,
@@ -1793,6 +1964,75 @@ class Qwen4ExpWholeStepModel(nn.Module):
             valid_tokens=valid_tokens,
             main_block_table=main_block_table,
             compressed_block_table=compressed_block_table,
+            defer_head=self.defer_head,
+            small_whole=self.small_whole,
+        )
+
+
+@support_torch_compile(
+    dynamic_arg_dims={
+        "input_ids": 0,
+        "positions": 0,
+        "inputs_embeds": 0,
+        "valid_tokens": 0,
+    }
+)
+class Qwen4ExpWholeStepDeferHeadModel(nn.Module):
+    """Small-bucket (<= 8 rows) whole-step program with deferred head checkpoints.
+
+    Its own ``support_torch_compile`` class and ``forward``: a second
+    ``Qwen4ExpWholeStepModel`` instance over the same backbone would share one
+    compiled graph.
+    """
+
+    def __init__(
+        self,
+        *,
+        vllm_config,
+        prefix: str = "",
+        backbone,
+        segments,
+        whole,
+        defer_head: bool = True,
+        small_whole: bool = True,
+    ) -> None:
+        super().__init__()
+        self.prefix = prefix
+        self.backbone = backbone
+        self.segments = segments
+        self.whole = whole
+        self.defer_head = defer_head
+        self.small_whole = small_whole
+
+    def forward(
+        self,
+        input_ids,
+        positions,
+        inputs_embeds=None,
+        *,
+        query_start_loc,
+        ngram_context,
+        state_slots,
+        context_lens,
+        valid_tokens,
+        main_block_table,
+        compressed_block_table,
+    ):
+        return type(self.backbone).forward_wholestep(
+            self.backbone,
+            input_ids,
+            positions,
+            self.segments,
+            self.whole,
+            query_start_loc=query_start_loc,
+            ngram_context=ngram_context,
+            state_slots=state_slots,
+            context_lens=context_lens,
+            valid_tokens=valid_tokens,
+            main_block_table=main_block_table,
+            compressed_block_table=compressed_block_table,
+            defer_head=self.defer_head,
+            small_whole=self.small_whole,
         )
 
 
@@ -1848,6 +2088,7 @@ class Qwen4ExpWholeStepShadowModel(nn.Module):
             main_block_table=main_block_table,
             compressed_block_table=compressed_block_table,
             with_pre_last=True,
+            defer_head=False,
         )
 
 

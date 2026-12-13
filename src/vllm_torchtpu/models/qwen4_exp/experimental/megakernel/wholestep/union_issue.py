@@ -99,10 +99,12 @@ def phys_ids(src: Any, tab: jax.Array, n_u: Any, per_page: int, dcp: int, dst: A
     slot a tile reads, against the request's slab row `tab [1, cols]`."""
     from . import union_attn as ua
 
+    tab_t = ua.transpose_page_table(tab) if ua._row52b_fast_enabled() else None
+
     def chunk(c: Any, carry: Any) -> Any:
         lo = pl.multiple_of(c * 128, 128)
         dst[:, pl.ds(lo, 128)] = ua.physical_ids(
-            src[:, pl.ds(lo, 128)], tab, per_page, dcp
+            src[:, pl.ds(lo, 128)], tab, per_page, dcp, tab_t=tab_t
         )
         return carry
 

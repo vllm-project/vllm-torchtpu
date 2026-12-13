@@ -371,6 +371,51 @@ def _rpa_attention_batch(
     # A row has a query when it attends any key: every live row, or under DCP
     # every row this rank owns a key of.
     live = kv_lens > 0 if dcp is not None else lengths > 0
+    if envs.VLLM_TPU_QSA_DRAFT_FUSED_DIRECT:
+        from . import qsa_fused_row_decode
+
+        if qsa_fused_row_decode.row_decode_applies(
+            q,
+            cache,
+            ratio=ratio,
+            bkv_size=bkv_size,
+            batch_size=batch_size,
+            kv_slot=kv_slot,
+            kv_head_offset=kv_head_offset,
+            decode_only=decode_only,
+            compact=compact,
+            fast_fetch=fast_fetch,
+        ):
+            logger.info_once(
+                "QSA fused row decode engaged: %d rows, %d-token tile, "
+                "%d lanes, kv_slot=%d",
+                len(q),
+                bkv_size,
+                batch_size,
+                kv_slot,
+            )
+            eff_kv_lens = jnp.where(live, jnp.maximum(kv_lens, 0), 0).astype(jnp.int32)
+            out, lse = qsa_fused_row_decode.fused_row_decode_attention(
+                q,
+                cache,
+                pages,
+                eff_kv_lens,
+                ratio=ratio,
+                sm_scale=q.shape[-1] ** -0.5,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                kv_slot=kv_slot,
+                tile=bkv_size,
+                lanes=batch_size,
+            )
+            if return_lse:
+                return out, lse, cache
+            out = bf16(
+                bf16(out).astype(jnp.float32)
+                * bf16(jax.nn.sigmoid(gate.astype(jnp.float32))).astype(jnp.float32)
+            )
+            out = jnp.where((lengths > 0)[:, None, None], out, 0)
+            return out, cache
     # Queries are packed in request order; zero-length requests have no query.
     order = jnp.argsort(~live if dcp is not None else lengths == 0, stable=True)
     query = jnp.pad(
@@ -760,7 +805,9 @@ def union_decode_attention(
 
         issue = qsa_fused_union_keys.issue()
         threads = qsa_fused_union_keys.threads()
-        key = (len(q), len(starts) - 1, len(metadata[0]) - 1, issue)
+        burst_zero = qsa_fused_union_keys.burst_zero()
+        issue_tag = f"{issue}_zb16" if burst_zero else issue
+        key = (len(q), len(starts) - 1, len(metadata[0]) - 1, issue_tag)
         if key not in FUSED_UNION_TRACED:
             FUSED_UNION_TRACED[key] = True
             logger.info(
@@ -782,6 +829,7 @@ def union_decode_attention(
             tile=tile,
             lanes=envs.VLLM_TPU_QSA_DECODE_RPA_LANES,
             threads=threads,
+            burst_zero=burst_zero,
         )
         return out, lse, cache
     starts, pages, sel, meta, live = metadata
@@ -1496,6 +1544,23 @@ def dcp_merge_proj_share_step(
     out: jax.Array, lse: jax.Array, lse_all: jax.Array, gate_all: jax.Array
 ) -> jax.Array:
     """``dcp_merge_proj_share`` with a fully annotated signature for ``jax_op``."""
+    head_dim = out.shape[-1]
+    if gate_all.ndim == 4:
+        if gate_all.shape[-1] != 2 * head_dim:
+            raise ValueError(
+                f"4D gate_all must have trailing width 2*head_dim={2 * head_dim} "
+                f"(got {gate_all.shape}); 4D Q-only tensors lack gate channels"
+            )
+        gate_all = jnp.moveaxis(gate_all[..., head_dim:], 0, 1).reshape(
+            out.shape[0], out.shape[1], head_dim
+        )
+    elif gate_all.shape[-1] == 2 * head_dim:
+        gate_all = gate_all[..., head_dim:]
+    elif gate_all.shape[-1] != head_dim:
+        raise ValueError(
+            f"3D gate_all trailing width must be {head_dim} or {2 * head_dim}, "
+            f"got {gate_all.shape}"
+        )
     return dcp_merge_proj_share(out, lse, lse_all, gate_all)
 
 

@@ -59,6 +59,13 @@ STACK_ROWS = (
 )
 
 
+def _row52b_fast_enabled() -> bool:
+    """True when explicit `VLLM_TPU_MK_ROW52_UNION_ATTN` is enabled."""
+    from .. import envs as mk_envs
+
+    return bool(getattr(mk_envs, "VLLM_TPU_MK_ROW52_UNION_ATTN", False))
+
+
 def union_consts(S: int, KU: int) -> tuple:
     """Constants of `compact_union` (`compact_consts` at the per-pass slot width)."""
     W = min(KU, UNION_CHUNK)
@@ -165,8 +172,26 @@ def compact_union(
     return cat(ids_out), cat(codes_out), n
 
 
+def transpose_page_table(tab: jax.Array) -> jax.Array | None:
+    """Pre-transpose `tab [1, cols]` (`cols in (128, 256)`) to `[cols, 128]` for
+    0-ULP vertical `axis=0` `physical_ids` lookups (`0` horizontal reductions)."""
+    cols = tab.shape[1]
+    if cols % 128 != 0 or cols > 256:
+        return None
+    tiles = [
+        jnp.transpose(jnp.broadcast_to(tab[:, c : c + 128], (128, 128)))
+        for c in range(0, cols, 128)
+    ]
+    return tiles[0] if len(tiles) == 1 else jnp.concatenate(tiles, axis=0)
+
+
 def physical_ids(
-    ids: jax.Array, tab: jax.Array, per_page: int, dcp: int = 1
+    ids: jax.Array,
+    tab: jax.Array,
+    per_page: int,
+    dcp: int = 1,
+    *,
+    tab_t: jax.Array | None = None,
 ) -> jax.Array:
     """Physical micro-page ids `[1, 128]` of 128 request-local group ids `ids [1, 128]`:
     what
@@ -181,6 +206,14 @@ def physical_ids(
     """
     shift = per_page.bit_length() - 1
     cshift = shift + dcp.bit_length() - 1
+    if tab_t is None and _row52b_fast_enabled():
+        tab_t = transpose_page_table(tab)
+    if tab_t is not None:
+        row = jax.lax.broadcasted_iota(I32, (tab_t.shape[0], 128), 0)
+        page = jnp.sum(
+            jnp.where(row == (ids >> cshift), tab_t, 0), axis=0, keepdims=True
+        )
+        return page * per_page + (ids & (per_page - 1))
     col = jnp.transpose(jnp.broadcast_to(ids, (128, 128)))[:, 0:1]
     lane = jax.lax.broadcasted_iota(I32, (1, tab.shape[1]), 1)
     page = jnp.sum(jnp.where((col >> cshift) == lane, tab, 0), axis=1, keepdims=True)
@@ -431,11 +464,62 @@ def attend_request(
             jnp.zeros((T * nh, dim), F32),
         )
     state = jax.lax.fori_loop(0, ntiles, tile, init)
-    if stack:
-        state = tuple(tuple(x[r * nh : (r + 1) * nh] for x in state) for r in range(T))
     rk, rv, ok_rows, ok_any = recent
     rkey = rk * scale_k
     rval = jnp.where(ok_any, rv * scale_v, 0.0)
+    if stack and _row52b_fast_enabled():
+        m, l_sum, acc = state
+        ok_cat = (
+            jnp.concatenate(
+                [
+                    jnp.broadcast_to(
+                        jnp.where(ok_rows[r], jnp.int32(1), jnp.int32(0)),
+                        (nh, rkey.shape[0]),
+                    )
+                    for r in range(T)
+                ],
+                axis=0,
+            )
+            != 0
+        )
+        sc_mat = jax.lax.dot_general(
+            qcat, rkey, (((1,), (1,)), ((), ())), preferred_element_type=F32
+        )
+        sc_mat = jnp.where(ok_cat, sc_mat * sm_scale, -jnp.inf)
+        m_new = jnp.maximum(m, jnp.max(sc_mat, axis=-1, keepdims=True))
+        safe = jnp.where(m_new == -jnp.inf, 0.0, m_new)
+        p = jnp.where(ok_cat, jnp.exp(sc_mat - safe), 0.0)
+        alpha = jnp.where(m == -jnp.inf, 0.0, jnp.exp(m - safe))
+        l_sum = l_sum * alpha + jnp.sum(p, axis=-1, keepdims=True)
+        acc = acc * alpha + jnp.dot(p, rval, preferred_element_type=F32)
+        safe_l = jnp.where(l_sum > 0, l_sum, 1.0)
+        attn = acc / safe_l
+        if dcp > 1:
+            pos_l = l_sum > 0
+            attn_out = jnp.where(pos_l, attn, 0.0)
+            lse = jnp.where(pos_l, m_new + jnp.log(safe_l), -jnp.inf)
+            return [
+                (attn_out[r * nh : (r + 1) * nh], lse[r * nh : (r + 1) * nh])
+                for r in range(T)
+            ]
+        out_fast = []
+        for r in range(T):
+            lo, hi = r * nh, (r + 1) * nh
+            gated = (
+                (
+                    attn[lo:hi].astype(BF16).astype(F32)
+                    * jax.nn.sigmoid(gates[r].astype(F32)).astype(BF16).astype(F32)
+                )
+                .astype(BF16)
+                .astype(F32)
+            )
+            row_has = has[r] | (
+                jnp.max(jnp.where(ok_rows[r], jnp.int32(1), jnp.int32(0))) > 0
+            )
+            out_fast.append(jnp.where(row_has, gated, 0.0))
+        return out_fast
+    if stack:
+        state = tuple(tuple(x[r * nh : (r + 1) * nh] for x in state) for r in range(T))
     if dcp > 1:
         partial = []
     out = []

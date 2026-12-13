@@ -111,8 +111,15 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import typed_ldst
+from vllm_torchtpu.models.qwen4_exp.experimental import envs as qwen4_envs
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels import pooled_qsa
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.cache_regions import (
+    region_rows,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import (
     compressed_pairs,
+    compressed_slot_layout,
     main_slot_rows,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa import (
@@ -129,8 +136,19 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
 
 KERNEL_NAME = "qwen38_qsa_write_all"
 # DMA semaphores: direct main rows, main runs, main reads, merged main writes, pair
-# reads, pair writes.
+# reads, pair writes, plus optional fused ring+tag writes.
 _MAIN_ROW, _MAIN_RUN, _MAIN_READ, _MAIN_MERGED, _PAIR_READ, _PAIR_WRITE = range(6)
+_RING_WRITE = 6
+
+
+def _row53_fast() -> bool:
+    """True when explicit `VLLM_TPU_MK_ROW53_BATCHED8` is enabled."""
+    return bool(getattr(envs, "VLLM_TPU_MK_ROW53_BATCHED8", False))
+
+
+def _row52_any() -> bool:
+    """True when explicit `VLLM_TPU_MK_ROW52_WRITE_ALL` is enabled."""
+    return bool(getattr(envs, "VLLM_TPU_MK_ROW52_WRITE_ALL", False))
 
 
 def qsa_write_all_enabled() -> bool:
@@ -302,6 +320,14 @@ def check_supported(pool: Any, layers: list[Any]) -> None:
             raise ValueError(
                 f"{KERNEL_NAME}: paired main slot {lay.main_slot} needs an FP8 x 4 pool"
             )
+    if (
+        qwen4_envs.QWEN4_EXP_PACK_COMPRESSED_K_128
+        and pool.shape[-1] >= 256
+        and any(lay.compressed_slot >= 0 for lay in layers)
+    ):
+        raise ValueError(
+            f"{KERNEL_NAME}: 128-lane packed compressed keys are not supported yet"
+        )
 
 
 def _run_length(tokens: int, requests: int) -> int:
@@ -351,22 +377,88 @@ def main_plan(
     n_pages, page_rows, packing = pool.shape[0], pool.shape[1], pool.shape[-2]
     paired = any(lay.main_slot >= 0 for lay in layers)
     offset = (logical % page_rows).astype(jnp.int32)
-    news, mines = [], []
-    for li, ((key, value, _), (nk, _), lay) in enumerate(
-        zip(rows, norms, layers, strict=True)
+    row52_fast = _row52_any()
+    fast_bs4 = (
+        (bool(getattr(envs, "VLLM_TPU_MK_WHOLESTEP_BS4_FAST", False)) or row52_fast)
+        and int(T) <= (32 if row52_fast else 16)
+    )
+    news_stacked = None
+    mines_arr = None
+    if (
+        fast_bs4
+        and keys is not None
+        and L > 0
+        and len({nk.shape[0] for nk, _ in norms}) == 1
+        and len({v.shape for _, v, _ in rows}) == 1
     ):
-        if keys is None:
-            k, v = produce_kv(key, value, nk, positions, trig, norm_eps, rotary_dim)
-        else:  # q38 L2 WFOLD: the kernel's own key rows
-            k, v = _kernel_kv(keys[li], value, nk.shape[0])
-        packed = pack_rows(k, v, fp8=fp8, k_scale=lay.k_scale, v_scale=lay.v_scale)
-        if lay.main_slot >= 0:
-            packed = main_slot_rows(packed, lay.main_slot)
-            mine = jnp.arange(packing) // 2 == lay.main_slot
+        hd = norms[0][0].shape[0]
+        kv_heads = keys.shape[-1] // hd
+        k_all = keys.reshape(L, T, kv_heads, hd)
+        v_all = jnp.stack([v for _, v, _ in rows]).reshape(L, T, kv_heads, hd)
+        pad_d = (-hd) % 128
+        if pad_d:
+            pad_spec = ((0, 0), (0, 0), (0, 0), (0, pad_d))
+            k_all = jnp.pad(k_all, pad_spec)
+            v_all = jnp.pad(v_all, pad_spec)
+        if fp8:
+            k_sc = jnp.stack(
+                [
+                    jnp.asarray(lay.k_scale, dtype=jnp.float32).reshape(())
+                    for lay in layers
+                ]
+            )[:, None, None, None]
+            v_sc = jnp.stack(
+                [
+                    jnp.asarray(lay.v_scale, dtype=jnp.float32).reshape(())
+                    for lay in layers
+                ]
+            )[:, None, None, None]
+            k_all = jnp.clip(k_all.astype(jnp.float32) / k_sc, -448, 448).astype(
+                jnp.float8_e4m3fn
+            )
+            v_all = jnp.clip(v_all.astype(jnp.float32) / v_sc, -448, 448).astype(
+                jnp.float8_e4m3fn
+            )
+        joined = jnp.stack((k_all, v_all), axis=-2).reshape(L, T, -1, k_all.shape[-1])
+        pad_p = (-joined.shape[2]) % packing
+        if pad_p:
+            joined = jnp.pad(joined, ((0, 0), (0, 0), (0, pad_p), (0, 0)))
+        packed_all = joined.reshape(
+            L, T, -1, packing, k_all.shape[-1]
+        ).astype(pool.dtype)
+        slots_arr = jnp.asarray([lay.main_slot for lay in layers], dtype=jnp.int32)
+        if paired:
+            rolled = jnp.roll(packed_all, 2, axis=-2)
+            news_stacked = jnp.where(
+                (slots_arr == 1)[:, None, None, None, None], rolled, packed_all
+            )
         else:
-            mine = jnp.ones((packing,), jnp.bool_)
-        news.append(packed.astype(pool.dtype))
-        mines.append(mine)
+            news_stacked = packed_all
+        p_idx_pack = jnp.arange(packing, dtype=jnp.int32)[None, :]
+        mines_arr = jnp.where(
+            slots_arr[:, None] >= 0,
+            (p_idx_pack // 2) == slots_arr[:, None],
+            True,
+        )
+        news = None
+        mines = None
+    else:
+        news, mines = [], []
+        for li, ((key, value, _), (nk, _), lay) in enumerate(
+            zip(rows, norms, layers, strict=True)
+        ):
+            if keys is None:
+                k, v = produce_kv(key, value, nk, positions, trig, norm_eps, rotary_dim)
+            else:  # q38 L2 WFOLD: the kernel's own key rows
+                k, v = _kernel_kv(keys[li], value, nk.shape[0])
+            packed = pack_rows(k, v, fp8=fp8, k_scale=lay.k_scale, v_scale=lay.v_scale)
+            if lay.main_slot >= 0:
+                packed = main_slot_rows(packed, lay.main_slot)
+                mine = jnp.arange(packing) // 2 == lay.main_slot
+            else:
+                mine = jnp.ones((packing,), jnp.bool_)
+            news.append(packed.astype(pool.dtype))
+            mines.append(mine)
     # Every layer's destination page [L, T]: one gather when the tables share a shape.
     mains, col = [t[1] for t in tables], logical // span
     if len({m.shape for m in mains}) == 1:
@@ -383,31 +475,57 @@ def main_plan(
     )  # after[p, l]: layer l writes after layer p
     later = jnp.any(same & after[:, :, None], axis=1)  # [L, T]
     if paired:
-        # Fold each such row in layer order with the stock merge (`jnp.where` over the
-        # packing axis).
-        acc_new, acc_take = [], []
-        for li in range(L):
-            base_new = jnp.zeros_like(news[li])
-            base_take = jnp.zeros((T, packing), jnp.bool_)
-            for p in range(li):
-                base_new = jnp.where(
-                    same[p, li][:, None, None, None], acc_new[p], base_new
-                )
-                base_take = jnp.where(same[p, li][:, None], acc_take[p], base_take)
-            acc_new.append(
-                jnp.where(mines[li][None, None, :, None], news[li], base_new)
+        if fast_bs4:
+            if news_stacked is None:
+                news_stacked = jnp.stack(news)
+                mines_arr = jnp.stack(mines)
+            same_or_self = same | jnp.eye(L, dtype=jnp.bool_)[:, :, None]
+            le_p_li = jnp.triu(jnp.ones((L, L), dtype=jnp.bool_), k=0)
+            cand = (
+                (same_or_self & le_p_li[:, :, None])[:, :, :, None]
+                & mines_arr[:, None, None, :]
             )
-            acc_take.append(mines[li][None, :] | base_take)
-        take_rows = jnp.stack(acc_take)  # [L, T, packing]
-        full = jnp.all(take_rows, axis=-1)
-        new = jnp.concatenate(acc_new)
+            take_rows = jnp.any(cand, axis=0)  # [L, T, packing]
+            p_ord = jnp.arange(L, dtype=jnp.int32)[:, None, None, None]
+            win = jnp.max(jnp.where(cand, p_ord, 0), axis=0)  # [L, T, packing]
+            picked = jnp.take_along_axis(
+                news_stacked, win[:, :, None, :, None], axis=0
+            )
+            acc_all = jnp.where(
+                take_rows[:, :, None, :, None], picked, jnp.zeros_like(picked)
+            )
+            full = jnp.all(take_rows, axis=-1)
+            new = acc_all.reshape(L * T, *news_stacked.shape[2:])
+        else:
+            # Fold each such row in layer order with the stock merge
+            # (`jnp.where` over the packing axis).
+            acc_new, acc_take = [], []
+            for li in range(L):
+                base_new = jnp.zeros_like(news[li])
+                base_take = jnp.zeros((T, packing), jnp.bool_)
+                for p in range(li):
+                    base_new = jnp.where(
+                        same[p, li][:, None, None, None], acc_new[p], base_new
+                    )
+                    base_take = jnp.where(same[p, li][:, None], acc_take[p], base_take)
+                acc_new.append(
+                    jnp.where(mines[li][None, None, :, None], news[li], base_new)
+                )
+                acc_take.append(mines[li][None, :] | base_take)
+            take_rows = jnp.stack(acc_take)  # [L, T, packing]
+            full = jnp.all(take_rows, axis=-1)
+            new = jnp.concatenate(acc_new)
         udt = jnp.uint8 if jnp.dtype(pool.dtype).itemsize == 1 else jnp.uint16
         ones = jnp.asarray(jnp.iinfo(udt).max, udt)
         mask = take_rows.reshape(L * T, packing)[:, None, :, None]
         take = jnp.broadcast_to(jnp.where(mask, ones, jnp.zeros((), udt)), new.shape)
     else:  # whole rows: the last writer's row is the row
         full = jnp.ones((L, T), jnp.bool_)
-        new = jnp.concatenate(news)
+        new = (
+            news_stacked.reshape(L * T, *news_stacked.shape[2:])
+            if news_stacked is not None
+            else jnp.concatenate(news)
+        )
         take = None
     mode = jnp.where(live & ~later, jnp.where(full, 1, 2), 0).astype(
         jnp.int32
@@ -483,6 +601,84 @@ def pair_plan(
     half from
     `values`)."""
     page_rows, width = pool.shape[1], pool.shape[-1]
+    L = len(layers)
+    comps = [t[2] for t in tables]
+    use_shift = bool(
+        pooled_qsa._OPTIONS["VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT"]
+        and L > 0
+        and completed.shape[1] >= pooled_qsa._PAIR_SHIFT_MIN_ROWS
+    )
+    row52_fast = _row52_any()
+    if (
+        (bool(getattr(envs, "VLLM_TPU_MK_WHOLESTEP_BS4_FAST", False)) or row52_fast)
+        and int(completed.shape[1]) <= (32 if row52_fast else 16)
+        and L > 0
+        and not use_shift
+        and all(lay.compressed_slot >= 0 for lay in layers)
+        and len({c.shape for c in comps}) == 1
+    ):
+        T, key_width = completed.shape[1], completed.shape[-1]
+        packing = 4 if pool.dtype == jnp.float8_e4m3fn else 2
+        pairs_per_page = math.prod(pool.shape[1:-1]) // packing
+        layer_pairs = page_rows // (2 * compress_ratio)
+        row_slots_list = []
+        for lay in layers:
+            r_slot, _, _ = compressed_slot_layout(
+                pool, lay.compressed_slot, compress_ratio, key_width=key_width
+            )
+            if r_slot > 0:
+                assert (r_slot + 1) * layer_pairs <= pairs_per_page, (
+                    "packed compressed-key slot exceeds its pool page"
+                )
+            row_slots_list.append(r_slot)
+        row_slots = jnp.asarray(row_slots_list, dtype=jnp.int32)[:, None]
+        group = logical // compress_ratio
+        end = context[req] + starts[req + 1] - starts[req]
+        write = (
+            complete
+            & ((group % 2 == 1) | (logical + compress_ratio >= end))[None, :]
+        )
+        span = page_rows
+        if compressed_dcp is not None:
+            rank, size = compressed_dcp
+            span = size * page_rows
+            owner = (logical // page_rows) % size
+            write = (
+                write
+                & (owner == jnp.asarray(rank).reshape(()).astype(owner.dtype))[None, :]
+            )
+        comp_stack = jnp.stack(comps)
+        pair = (
+            comp_stack[:, req, logical // span] * pairs_per_page
+            + ((logical % page_rows) // (2 * compress_ratio))[None, :]
+            + row_slots * layer_pairs
+        )
+        first_end = (group // 2 * 2 + 1) * compress_ratio - 1
+        local = (
+            starts[req, None]
+            + first_end[:, None]
+            + jnp.arange(2)[None] * compress_ratio
+            - context[req, None]
+        )
+        mask = (local >= starts[req, None]) & (local < starts[req + 1, None])
+        clipped_local = jnp.clip(local, 0, T - 1)
+        vals = completed[:, clipped_local].astype(jnp.bfloat16)
+        if width > key_width:
+            vals = jnp.pad(vals, ((0, 0), (0, 0), (0, 0), (0, width - key_width)))
+        full = mask[:, 0] & mask[:, 1]
+        mode = jnp.where(write, jnp.where(full[None, :], 1, 2), 0).astype(jnp.int32)
+        safe = jnp.where(write, pair, 0).astype(jnp.int32)
+        take_2 = (mask[None, :, :] | (mode == 1)[:, :, None]).astype(jnp.int32)
+        takes = jnp.broadcast_to(take_2[:, :, :, None], (L, T, 2, width)).reshape(
+            L * T, 2, width
+        )
+        return dict(
+            page=(safe // page_rows).reshape(L * T),
+            offset=(safe % page_rows).reshape(L * T),
+            mode=mode.reshape(L * T),
+            values=vals.reshape(L * T, 2, width),
+            take=takes,
+        )
     pages, offsets, modes, values, takes = [], [], [], [], []
     for o, ((_, _, comp), lay) in enumerate(zip(tables, layers, strict=True)):
         pair, write, mask, vals = compressed_pairs(
@@ -520,13 +716,69 @@ def pair_plan(
     )
 
 
-def write_all_call(pool, mp, cp):
+def _ring_plan(pool, ring_flat, tags_flat, ids):
+    """Stage active positive ring/tag rows for single-launch `write_all_call`."""
+    nr, ring_elements = ring_flat.shape
+    tag_elements = tags_flat.shape[-1]
+    ring_tokens, ring_rows = region_rows(pool, ring_elements, ring_flat.dtype)
+    tag_tokens, tag_rows = region_rows(pool, tag_elements, tags_flat.dtype)
+    tokens = ring_tokens + tag_tokens
+    if nr <= 0 or tokens > pool.shape[1]:
+        return None
+    lanes = pool.shape[-1]
+    nr_pad = ((nr + 7) // 8) * 8
+    ids_p = jnp.pad(ids.astype(jnp.int32), (0, nr_pad - nr))
+    ring_p = jnp.pad(
+        ring_flat,
+        ((0, nr_pad - nr), (0, ring_rows * lanes - ring_elements)),
+    )
+    tags_p = jnp.pad(
+        tags_flat,
+        ((0, nr_pad - nr), (0, tag_rows * lanes - tag_elements)),
+    )
+    if _row53_fast():
+        n_batches = nr_pad // 8
+        rt_pad = max(8, 1 << (tokens - 1).bit_length())
+        return dict(
+            ids=ids_p.reshape(n_batches, 8),
+            ring=ring_p.reshape(n_batches, 8, ring_rows, lanes),
+            tags=tags_p.reshape(n_batches, 8, tag_rows, lanes),
+            count=nr,
+            nr_pad=nr_pad,
+            n_batches=n_batches,
+            rt_pad=rt_pad,
+            batched8=True,
+            ring_tokens=ring_tokens,
+            tag_tokens=tag_tokens,
+        )
+    return dict(
+        ids=ids_p,
+        ring=ring_p.reshape(nr_pad, ring_rows, lanes),
+        tags=tags_p.reshape(nr_pad, tag_rows, lanes),
+        count=nr,
+        nr_pad=nr_pad,
+        ring_tokens=ring_tokens,
+        tag_tokens=tag_tokens,
+    )
+
+
+def write_all_call(pool, mp, cp, rp=None, *, interpret: bool = False):
     """The one Pallas call: every layer's main rows (`main_plan`) and compressed pairs
-    (`pair_plan`)."""
+    (`pair_plan`), plus optional raw ring/tag writes (`rp` from `_ring_plan`)."""
     E, Ec = mp["new"].shape[0], cp["values"].shape[0]
     n_runs, run = mp["run_page"].shape[0], mp["run"]
     packing, width = pool.shape[-2], pool.shape[-1]
+    payload = tuple(pool.shape[2:])
     merge = mp["take"] is not None
+    has_ring = rp is not None
+    batched8 = bool(has_ring and rp.get("batched8"))
+    dead_merge_skip = bool(_row52_any() and (has_ring or 192 <= E <= 768))
+    rp_count = rp["count"] if has_ring else 0
+    n_batches = rp["n_batches"] if batched8 else 0
+    ring_tokens = rp["ring_tokens"] if has_ring else 0
+    tag_tokens = rp["tag_tokens"] if has_ring else 0
+    rt_tokens = ring_tokens + tag_tokens
+    rt_pad = rp["rt_pad"] if batched8 else rt_tokens
 
     def kernel(
         m_page,
@@ -541,38 +793,55 @@ def write_all_call(pool, mp, cp):
         c_mode,
         *rest,
     ):
-        if merge:
-            (
-                new_ref,
-                take_ref,
-                cval_ref,
-                ctake_ref,
-                _old,
-                pool_ref,
-                mbuf,
-                cbuf,
-                sems,
-                l_row,
-                l_run,
-                l_read,
-                l_cread,
-                l_cwrite,
-            ) = rest
+        idx = 0
+        if has_ring:
+            r_id = rest[idx]
+            idx += 1
         else:
-            (
-                new_ref,
-                cval_ref,
-                ctake_ref,
-                _old,
-                pool_ref,
-                cbuf,
-                sems,
-                l_row,
-                l_run,
-                l_cread,
-                l_cwrite,
-            ) = rest
-            take_ref = mbuf = l_read = None
+            r_id = None
+        new_ref = rest[idx]
+        idx += 1
+        if merge:
+            take_ref = rest[idx]
+            idx += 1
+        else:
+            take_ref = None
+        cval_ref = rest[idx]
+        ctake_ref = rest[idx + 1]
+        idx += 2
+        if has_ring:
+            ring_ref = rest[idx]
+            tags_ref = rest[idx + 1]
+            idx += 2
+        else:
+            ring_ref = tags_ref = None
+        _old = rest[idx]
+        pool_ref = rest[idx + 1]
+        idx += 2
+        del _old
+        if merge:
+            mbuf = rest[idx]
+            idx += 1
+        else:
+            mbuf = None
+        cbuf = rest[idx]
+        sems = rest[idx + 1]
+        l_row = rest[idx + 2]
+        l_run = rest[idx + 3]
+        idx += 4
+        if merge:
+            l_read = rest[idx]
+            idx += 1
+        else:
+            l_read = None
+        l_cread = rest[idx]
+        l_cwrite = rest[idx + 1]
+        idx += 2
+        if has_ring:
+            rbuf = rest[idx]
+            l_ring = None if batched8 else rest[idx + 1]
+        else:
+            rbuf = l_ring = None
 
         def row_write(i, merged):
             src = mbuf if merged else new_ref
@@ -602,6 +871,20 @@ def write_all_call(pool, mp, cp):
             src, dst = (stored, staged) if read else (staged, stored)
             return pltpu.make_async_copy(
                 src, dst, sems.at[_PAIR_READ if read else _PAIR_WRITE]
+            )
+
+        def ring_copy(i):
+            return pltpu.make_async_copy(
+                rbuf.at[i],
+                pool_ref.at[r_id[i], pl.ds(0, rt_tokens)],
+                sems.at[_RING_WRITE],
+            )
+
+        def ring_copy_b(rbuf_b, b, lane):
+            return pltpu.make_async_copy(
+                rbuf_b.at[lane, pl.ds(0, rt_tokens)],
+                pool_ref.at[r_id[b, lane], pl.ds(0, rt_tokens)],
+                sems.at[_RING_WRITE + lane],
             )
 
         one, zero = jnp.int32(1), jnp.int32(0)
@@ -635,6 +918,15 @@ def write_all_call(pool, mp, cp):
         n_row, n_read = jax.lax.fori_loop(0, E, main_lists, (zero, zero))
         n_run = jax.lax.fori_loop(0, n_runs, run_list, zero)
         n_cread, n_cwrite = jax.lax.fori_loop(0, Ec, pair_lists, (zero, zero))
+        if has_ring and not batched8:
+
+            def ring_list(i, n):
+                l_ring[n] = i
+                return n + jnp.where(r_id[i] > 0, one, zero)
+
+            n_ring = jax.lax.fori_loop(0, rp_count, ring_list, zero)
+        else:
+            n_ring = zero
 
         def over(n, lst, action):
             def body(k, carry):
@@ -644,6 +936,38 @@ def write_all_call(pool, mp, cp):
             jax.lax.fori_loop(0, n, body, 0)
 
         # Phase 1: every write that needs no old bytes and every read, in flight.
+        if batched8:
+
+            def _pack_and_start_batch(b, carry):
+                r_blk = ring_ref[b]
+                t_blk = tags_ref[b]
+                rbuf_b = rbuf.at[b]
+                for lane in range(8):
+                    typed_ldst.store_typed(
+                        rbuf_b.at[lane, pl.ds(0, ring_tokens)], r_blk[lane]
+                    )
+                    typed_ldst.store_typed(
+                        rbuf_b.at[lane, pl.ds(ring_tokens, tag_tokens)], t_blk[lane]
+                    )
+
+                    @pl.when(r_id[b, lane] > 0)
+                    def _start_lane(*, lane=lane):
+                        ring_copy_b(rbuf_b, b, lane).start()
+
+                return carry
+
+            jax.lax.fori_loop(0, n_batches, _pack_and_start_batch, zero)
+        elif has_ring:
+
+            def _pack_and_start_one_ring(i):
+                typed_ldst.store_typed(rbuf.at[i, pl.ds(0, ring_tokens)], ring_ref[i])
+                typed_ldst.store_typed(
+                    rbuf.at[i, pl.ds(ring_tokens, tag_tokens)], tags_ref[i]
+                )
+                ring_copy(i).start()
+
+            over(n_ring, l_ring, _pack_and_start_one_ring)
+
         over(n_run, l_run, lambda k: run_write(k).start())
         over(n_row, l_row, lambda i: row_write(i, False).start())
         if merge:
@@ -652,15 +976,40 @@ def write_all_call(pool, mp, cp):
 
         # Phase 2: wait the reads, merge in VMEM.
         if merge:
-            over(n_read, l_read, lambda i: row_read(i).wait())
-            old = mbuf.bitcast(jnp.uint32).reshape(-1, width)
-            new = new_ref.bitcast(jnp.uint32).reshape(-1, width)
-            take = take_ref.bitcast(jnp.uint32).reshape(-1, width)
-            t = take[...]
-            old[...] = (old[...] & ~t) | (new[...] & t)
-        over(n_cread, l_cread, lambda i: pair_copy(i, True).wait())
-        bf = cbuf.bitcast(jnp.bfloat16) if pool.dtype != jnp.bfloat16 else cbuf
-        bf[...] = jnp.where(ctake_ref[...] != 0, cval_ref[...], bf[...])
+
+            def _merge_main():
+                over(n_read, l_read, lambda i: row_read(i).wait())
+                old = mbuf.bitcast(jnp.uint32).reshape(-1, width)
+                new = new_ref.bitcast(jnp.uint32).reshape(-1, width)
+                take = take_ref.bitcast(jnp.uint32).reshape(-1, width)
+                t = take[...]
+                old[...] = (old[...] & ~t) | (new[...] & t)
+
+            if dead_merge_skip:
+                pl.when(n_read > 0)(_merge_main)
+            else:
+                _merge_main()
+        if dead_merge_skip:
+
+            @pl.when(n_cwrite > 0)
+            def _merge_pairs():
+                bf = (
+                    cbuf.bitcast(jnp.bfloat16) if pool.dtype != jnp.bfloat16 else cbuf
+                )
+
+                @pl.when(n_cread > 0)
+                def _with_cread():
+                    over(n_cread, l_cread, lambda i: pair_copy(i, True).wait())
+                    bf[...] = jnp.where(ctake_ref[...] != 0, cval_ref[...], bf[...])
+
+                @pl.when(n_cread == 0)
+                def _full_cwrite():
+                    bf[...] = cval_ref[...]
+
+        else:
+            over(n_cread, l_cread, lambda i: pair_copy(i, True).wait())
+            bf = cbuf.bitcast(jnp.bfloat16) if pool.dtype != jnp.bfloat16 else cbuf
+            bf[...] = jnp.where(ctake_ref[...] != 0, cval_ref[...], bf[...])
 
         # Phase 3: every merged write in flight, then every write waited.
         if merge:
@@ -671,21 +1020,55 @@ def write_all_call(pool, mp, cp):
         if merge:
             over(n_read, l_read, lambda i: row_write(i, True).wait())
         over(n_cwrite, l_cwrite, lambda i: pair_copy(i, False).wait())
+        if batched8:
+
+            def _wait_ring_batch(b, carry):
+                rbuf_b = rbuf.at[b]
+                for lane in range(8):
+
+                    @pl.when(r_id[b, lane] > 0)
+                    def _wait_lane(*, lane=lane):
+                        ring_copy_b(rbuf_b, b, lane).wait()
+
+                return carry
+
+            jax.lax.fori_loop(0, n_batches, _wait_ring_batch, zero)
+        elif has_ring:
+            over(n_ring, l_ring, lambda i: ring_copy(i).wait())
 
     def full(shape):
         return pl.BlockSpec(shape, lambda i, *_: (0,) * len(shape))
 
-    vmem_in = [mp["new"]] + ([mp["take"]] if merge else []) + [cp["values"], cp["take"]]
+    vmem_in = (
+        [mp["new"]]
+        + ([mp["take"]] if merge else [])
+        + [cp["values"], cp["take"]]
+        + ([rp["ring"], rp["tags"]] if has_ring else [])
+    )
+    n_sems = (6 + 8) if batched8 else (7 if has_ring else 6)
+    ring_scratch = (
+        [pltpu.VMEM((n_batches, 8, rt_pad, *payload), pool.dtype)]
+        if batched8
+        else (
+            [
+                pltpu.VMEM((rp["nr_pad"], rt_tokens, *payload), pool.dtype),
+                pltpu.SMEM((rp_count,), jnp.int32),
+            ]
+            if has_ring
+            else []
+        )
+    )
     scratch = (
         ([pltpu.VMEM(mp["new"].shape, pool.dtype)] if merge else [])
         + [
             pltpu.VMEM((Ec, packing, width), pool.dtype),
-            pltpu.SemaphoreType.DMA((6,)),
+            pltpu.SemaphoreType.DMA((n_sems,)),
             pltpu.SMEM((E,), jnp.int32),
             pltpu.SMEM((n_runs,), jnp.int32),
         ]
         + ([pltpu.SMEM((E,), jnp.int32)] if merge else [])
         + [pltpu.SMEM((Ec,), jnp.int32), pltpu.SMEM((Ec,), jnp.int32)]
+        + ring_scratch
     )
     scalars = [
         mp["page"],
@@ -698,7 +1081,7 @@ def write_all_call(pool, mp, cp):
         cp["page"],
         cp["offset"],
         cp["mode"],
-    ]
+    ] + ([rp["ids"]] if has_ring else [])
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -711,6 +1094,7 @@ def write_all_call(pool, mp, cp):
         ),
         out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
         input_output_aliases={len(scalars) + len(vmem_in): 0},
+        interpret=interpret,
         name=KERNEL_NAME,
     )(*(x.astype(jnp.int32) for x in scalars), *vmem_in, pool)
 
@@ -859,8 +1243,17 @@ def batched_writes_all(
         compress_ratio=compress_ratio,
         compressed_dcp=compressed_dcp,
     )
-    pool = write_all_call(pool, mp, cp)
     ids = jnp.where(jnp.tile(active, L), ids, 0)
+    ring_flat = ring.reshape(L * nreq, -1)
+    tags_flat = tags.reshape(L * nreq, -1)
+    fuse_ring = (_row53_fast() and len(positions) <= 4) or (
+        _row52_any() and 8 <= len(positions) <= 32
+    )
+    if fuse_ring:
+        rp = _ring_plan(pool, ring_flat, tags_flat, ids)
+        if rp is not None:
+            return write_all_call(pool, mp, cp, rp)
+    pool = write_all_call(pool, mp, cp)
     if hxs:
         hxsmall.engage(
             "VLLM_TPU_HXS_GLUE_TRIM",
@@ -868,7 +1261,7 @@ def batched_writes_all(
             f"{hxsmall.ring_tag_batch_pad(L * nreq)}",
         )
     write_fn = hxsmall.write_ring_and_tags_padded if hxs else write_ring_and_tags
-    return write_fn(pool, ring.reshape(L * nreq, -1), tags.reshape(L * nreq, -1), ids)
+    return write_fn(pool, ring_flat, tags_flat, ids)
 
 
 def _writes_from_kernel_values(
@@ -957,8 +1350,17 @@ def _writes_from_kernel_values(
         compress_ratio=compress_ratio,
         compressed_dcp=compressed_dcp,
     )
-    pool = write_all_call(pool, mp, cp)
     ids = jnp.where(jnp.tile(active, L), ids, 0)
+    ring_flat = ring.reshape(L * nreq, -1)
+    tags_flat = tags.reshape(L * nreq, -1)
+    fuse_ring = (_row53_fast() and len(positions) <= 4) or (
+        _row52_any() and 8 <= len(positions) <= 32
+    )
+    if fuse_ring:
+        rp = _ring_plan(pool, ring_flat, tags_flat, ids)
+        if rp is not None:
+            return write_all_call(pool, mp, cp, rp)
+    pool = write_all_call(pool, mp, cp)
     if hxs:
         hxsmall.engage(
             "VLLM_TPU_HXS_GLUE_TRIM",
@@ -966,7 +1368,7 @@ def _writes_from_kernel_values(
             f"{hxsmall.ring_tag_batch_pad(L * nreq)}",
         )
     write_fn = hxsmall.write_ring_and_tags_padded if hxs else write_ring_and_tags
-    return write_fn(pool, ring.reshape(L * nreq, -1), tags.reshape(L * nreq, -1), ids)
+    return write_fn(pool, ring_flat, tags_flat, ids)
 
 
 __all__ = [

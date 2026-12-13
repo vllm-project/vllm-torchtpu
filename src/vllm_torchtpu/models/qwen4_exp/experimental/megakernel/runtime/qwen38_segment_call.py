@@ -38,6 +38,8 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel._core_compat import 
     HIER_EXACT_WIDTH,
     make_tiles,
     moe_skip_pad,
+    replace_tiles,
+    with_moe_tunables,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import (
@@ -45,6 +47,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step i
 )
 
 from .qwen38_gdn_state import gather_gdn_states, scatter_gdn_ckpts
+from .qwen38_live_rows import live_rows_for_bucket, live_rows_inputs
 from .qwen38_scatter import scatter_gdn_ckpts_fast
 
 T_VERIFY = 4
@@ -133,20 +136,79 @@ def segment_tiles(
         moe_cfg["topk_lanes"] = True
     if envs.VLLM_TPU_MK_MOE_LOCAL_WN:
         moe_cfg["local_wn"] = True
+    if envs.VLLM_TPU_MK_MOE_EP_OVERLAP:
+        moe_cfg["ep_early_e2"] = True
+        moe_cfg["moe_group_rows"] = 64
+    sparse_max_b = (
+        32
+        if bool(
+            getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW52_FAST", False)
+            or getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW52B_FAST", False)
+            or getattr(envs, "VLLM_TPU_MK_ROW52_MOE", False)
+        )
+        else 16
+    )
+    if (
+        getattr(envs, "VLLM_TPU_MK_SMALL_BATCH_SPARSE_MOE", False)
+        and int(B) <= sparse_max_b
+        and "fp4" not in (qwen38.moe_weight_dtypes() or {}).values()
+    ):
+        if not bool(getattr(envs, "VLLM_TPU_MK_KERN_ROUTE_VEC", False)):
+            moe_cfg["dedup_vec"] = True
+        moe_cfg["local_wn"] = True
+        moe_cfg["small_batch_sparse"] = True
     modules: dict[str, dict[str, Any]] = {"moe": moe_cfg}
+    gdn_cfg: dict[str, Any] = {}
     if envs.VLLM_TPU_MK_GDN_VEC_REC:
-        modules["gdn"] = {"vec_rec": True}
+        gdn_cfg["vec_rec"] = True
+    if getattr(envs, "VLLM_TPU_MK_GDN_VEC_SMALL", False):
+        gdn_cfg["vec_small"] = True
+    if gdn_cfg:
+        modules["gdn"] = gdn_cfg
+    mb8 = 2 if (getattr(envs, "VLLM_TPU_MK_SMALL_BATCH_MB8", False) and B <= 8) else 0
     return make_tiles(
         ebank=2 << 20,
         nbe=nbe,
         nbd=nbd,
         vmem_mib=62,
         hier=h,
+        mb8=mb8,
         ar2d_any16=bool(envs.VLLM_TPU_MK_MOE_AR2D_ANY16),
         ar2d_single_slot=bool(envs.VLLM_TPU_MK_AR2D_SINGLE_SLOT),
         xlayer_prefetch=bool(envs.VLLM_TPU_MK_XLAYER_PREFETCH),
         modules=modules,
     )
+
+
+def _row52_any_enabled() -> bool:
+    return bool(
+        getattr(envs, "VLLM_TPU_MK_ROW52_HC_SEG_SCATTER", False)
+    )
+
+
+def head_segment_tiles(B: int) -> Tiles:
+    """Resolve `Tiles` for `head=True` (`L=0..2`) without mutating `wholestep_tiles`.
+
+    Under `VLLM_TPU_MK_WHOLESTEP_ROW52_FAST` / `ROW52B_FAST` (`B <= 32`), propagates
+    active `GDN_INK` `rel_fetch`, `scratch_alias`, and (`B > 16`) `row_bucket` while
+    preserving `hier` (`0-ULP`).
+    """
+    t = segment_tiles(B)
+    if not _row52_any_enabled() or B > 32:
+        return t
+    upd: dict[str, Any] = {}
+    gdn_ink = str(envs.VLLM_TPU_MK_GDN_INK or "0").strip()
+    if (envs.VLLM_TPU_MK_REL_FETCH_LARGE and B >= 48) or (
+        gdn_ink.isdigit() and bool(int(gdn_ink) & 2)
+    ):
+        upd["rel_fetch"] = True
+    if envs.VLLM_TPU_MK_SCRATCH_ALIAS:
+        upd["scratch_alias"] = True
+    if upd:
+        t = replace_tiles(t, **upd)
+    if B > 16 and envs.VLLM_TPU_MK_ROW_BUCKET:
+        t = with_moe_tunables(t, row_bucket=True)
+    return t
 
 
 # Per GDN layer: state ids, slot read offsets, ckpt ids, query start loc, seq lens
@@ -192,7 +254,10 @@ def gdn_blocks(
 
     metas = [meta[i : i + GDN_META] for i in range(0, len(meta), GDN_META)]
     if (
-        envs.VLLM_TPU_MK_WHOLE_BATCHED_INPUTS
+        (
+            envs.VLLM_TPU_MK_WHOLE_BATCHED_INPUTS
+            or envs.VLLM_TPU_MK_SCATTER_DUAL_CORE
+        )
         and len(metas) > 1
         and all(
             (x.shape, x.dtype) == (y.shape, y.dtype)
@@ -230,6 +295,8 @@ def build_segment_call(
     pool_gdn: bool = True,
     fast_scatter: bool = True,
     flat_smalls: bool = False,
+    gdn_shared: bool = False,
+    defer_scatter: bool = False,
 ) -> tuple[Any, tuple, tuple, tuple]:
     """`(fn, in_specs, out_specs, donate_argnums)` of segment kind `L` at `B` rows.
 
@@ -246,6 +313,17 @@ def build_segment_call(
     """
     R = mesh.size
     has_gdn = head or L > 1
+    row52_any = _row52_any_enabled()
+    resolved_tiles = (
+        (head_segment_tiles(B) if head else segment_tiles(B))
+        if tiles is None
+        else tiles
+    )
+    live_rows = (
+        live_rows_for_bucket(B)
+        if (head and has_gdn and row52_any and 8 <= B <= 32)
+        else 0
+    )
     ex = ExecSpec(
         R=R,
         B=B,
@@ -253,8 +331,9 @@ def build_segment_call(
         # tail can see any row count).
         T=T_VERIFY if has_gdn or B % T_VERIFY == 0 else 1,
         ctx=128,
-        tiles=segment_tiles(B) if tiles is None else tiles,
+        tiles=resolved_tiles,
         interpret=interpret,
+        live_rows=live_rows,
     )
     pool_gdn = pool_gdn and has_gdn
     skip_pad = moe_skip_pad(ex)
@@ -285,9 +364,22 @@ def build_segment_call(
     unpad = jax.shard_map(
         lambda r: r[:B], mesh=mesh, in_specs=tp, out_specs=tp, check_vma=False
     )
+    pack_conv_defer = jax.shard_map(
+        lambda c: c.reshape(c.shape[0], B, 2, c.shape[-1]),
+        mesh=mesh,
+        in_specs=tp,
+        out_specs=tp,
+        check_vma=False,
+    )
     pos = jnp.zeros((B,), jnp.int32)
     n_lead = 1 if head else 2
-    n_meta = GDN_META * (L if head else L - 1) if has_gdn else 0
+    n_gdn = (L if head else L - 1) if has_gdn else 0
+    use_gdn_shared = bool(gdn_shared and has_gdn and n_gdn >= 2)
+    n_meta = (
+        (GDN_SHARED + 2 * n_gdn)
+        if use_gdn_shared
+        else (GDN_META * n_gdn if has_gdn else 0)
+    )
 
     gather = jax.shard_map(
         lambda pool, rb, hi: gather_gdn_states(
@@ -329,18 +421,26 @@ def build_segment_call(
         wb: Any = None
         if has_gdn:
             pool, meta = args[n_lead + n_w], args[n_lead + n_w + 1 :]
-            rb, wb, hi = gdn_blocks(
-                meta,
-                NS,
-                write,
-                layout.pool_shape[0] // layout.split if CLAMP_BLOCKS else None,
+            clamp_n = (
+                layout.pool_shape[0] // layout.split if CLAMP_BLOCKS else None
             )
+            if use_gdn_shared:
+                off, qsl, seq = meta[:GDN_SHARED]
+                sts = meta[GDN_SHARED : GDN_SHARED + n_gdn]
+                cks = meta[GDN_SHARED + n_gdn : GDN_SHARED + 2 * n_gdn]
+                rb, wb, hi = gdn_blocks_shared(
+                    off, qsl, seq, sts, cks, NS, write, clamp_n
+                )
+            else:
+                qsl = meta[3]
+                rb, wb, hi = gdn_blocks(meta, NS, write, clamp_n)
             if pool_gdn:
                 named.update(gdn_pool=pool, gdn_rb=rb, gdn_hi=hi.astype(jnp.int32))
             else:
                 states = gather(pool, rb, hi)
+            named.update(live_rows_inputs(ex, qsl, NS, T_VERIFY))
             if skip_pad:
-                named["moe_valid_rows"] = _safe_valid_rows(meta[3], B)
+                named["moe_valid_rows"] = _safe_valid_rows(qsl, B)
         elif skip_pad:
             named["moe_valid_rows"] = jnp.asarray([B], jnp.int32)
         xs = tuple(named[k] for k in fn.extra_names)
@@ -348,11 +448,20 @@ def build_segment_call(
         if not has_gdn:
             return (unpad(outs[0]),)
         res, conv_ck, rec_ck = outs
+        if defer_scatter:
+            # Flatten request dim `NS = B // 4` into `B` (`>= 4 >= 2`) across the
+            # Torch custom-op boundary so PyTorch's 0/1 ShapeEnv never guards
+            # `B // 4 == 1` when tracing at the 4-row bucket.
+            conv_b = pack_conv_defer(conv_ck)
+            wb_b = wb.astype(jnp.int32).reshape(wb.shape[0], B)
+            return unpad(res), conv_b, rec_ck, wb_b
         return unpad(res), scatter(pool, conv_ck, rec_ck, wb)
 
     in_specs = (tp,) * n_lead + (tp,) * n_w
     if has_gdn:
         in_specs += (tp,) + (rep,) * n_meta
+        if defer_scatter:
+            return call, in_specs, (tp, tp, tp, rep), ()
         return call, in_specs, (tp, tp), (n_lead + n_w,)
     return call, in_specs, (tp,), ()
 
@@ -393,6 +502,47 @@ def gdn_blocks_shared(
     else:
         st = jnp.stack([_fit(s, NS) for s in sts])
         ck = jnp.stack([_fit(c[:, :T_VERIFY], NS) for c in cks])
+    qsl = _fit(qsl, NS + 1)
+    q_len = qsl[1:] - qsl[:-1]
+    live = q_len > 0
+    rb = jnp.take_along_axis(ck, off[st][:, :, None], axis=2)[:, :, 0]
+    rb = inside(jnp.where(live[None, :], rb, 0))
+    wb = inside(jnp.where(live[None, :, None] & write, ck, 0))
+    hi = live & ((_fit(seq, NS) - q_len) > 0)
+    return rb, wb, jnp.broadcast_to(hi[None, :], rb.shape)
+
+
+def gdn_blocks_stacked(
+    off: Any,
+    qsl: Any,
+    seq: Any,
+    st_stack: Any,
+    ck_stack: Any,
+    stack_rows: tuple[int, ...],
+    NS: int,
+    write: bool,
+    n_blocks: int | None = None,
+) -> tuple[Any, Any, Any]:
+    """`gdn_blocks_shared` from pre-stacked `[G, rows, ...]` state/ckpt buffers."""
+    n_lay = len(stack_rows)
+    assert n_lay > 0, stack_rows
+
+    def inside(x: Any) -> Any:
+        return x if n_blocks is None else jnp.where((x >= 0) & (x < n_blocks), x, 0)
+
+    r0 = int(stack_rows[0])
+    if int(st_stack.shape[0]) == n_lay and int(ck_stack.shape[0]) == n_lay:
+        st_raw = st_stack
+        ck_raw = ck_stack
+    elif stack_rows == tuple(range(r0, r0 + n_lay)):
+        st_raw = st_stack[r0 : r0 + n_lay]
+        ck_raw = ck_stack[r0 : r0 + n_lay]
+    else:
+        idx = jnp.asarray(stack_rows, jnp.int32)
+        st_raw = st_stack[idx]
+        ck_raw = ck_stack[idx]
+    st = _fit_requests(st_raw.astype(jnp.int32), NS)
+    ck = _fit_requests(ck_raw[:, :, :T_VERIFY].astype(jnp.int32), NS)
     qsl = _fit(qsl, NS + 1)
     q_len = qsl[1:] - qsl[:-1]
     live = q_len > 0

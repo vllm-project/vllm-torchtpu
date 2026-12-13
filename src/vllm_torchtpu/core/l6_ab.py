@@ -69,6 +69,8 @@ logger = init_logger(__name__)
 # Lever name -> env var. A lever joins here, in envs.py and in the compile-key
 # ignore list (compilation/tpu_compiler.py) at the same time.
 LEVERS: dict[str, str] = {
+    # core/l6_envcache.py: memoise plugin vllm_torchtpu.envs lookups per worker step.
+    "envcache": "VLLM_TPU_L6_ENVS_CACHE",
     # runner/l6_steady.py: steady-step fast path (attention metadata reuse,
     # cached reorder / chunk count, upstream reorder no-op skip, adapter tables).
     "steady": "VLLM_TPU_L6_STEADY_STEP",
@@ -86,6 +88,10 @@ LEVERS: dict[str, str] = {
     "adcarry": "VLLM_TPU_L6_ADAPT_CARRY",
     # core/l6_engine_alloc.py: quiet decode calls skip the engine core's KV walk.
     "engalloc": "VLLM_TPU_L6_ENGINE_ALLOC_FAST",
+    # runner/l6_ptrims.py: host-only input-prep trims (_prepare_inputs).
+    "ptrims": "VLLM_TPU_L6_PREP_TRIMS",
+    # runner/l6_setupfree.py: ping-pong AttentionMetadata sets on STEADY's fast path.
+    "setupfree": "VLLM_TPU_L6_SETUP_FREE",
     # runner/l6_mk.py: whole-step driver context/eligibility trim and thin dispatch.
     "mkctx": "VLLM_TPU_L6_MK_CTX",
     "mkthin": "VLLM_TPU_L6_MK_THIN_TT",

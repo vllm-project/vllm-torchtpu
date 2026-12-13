@@ -30,6 +30,7 @@ tensors.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -67,6 +68,15 @@ logger = init_logger(__name__)
 
 FIRST_LAYER, LAST_LAYER = 3, 47  # kernel covers model layers [FIRST_LAYER, LAST_LAYER)
 L_WHOLE = LAST_LAYER - FIRST_LAYER
+
+
+def _as_i32(t: torch.Tensor) -> torch.Tensor:
+    """Avoid per-step `.to(torch.int32)` dispatch when `t` is already `int32`."""
+    return t if t.dtype is torch.int32 else t.to(torch.int32)
+
+
+def _row54_on() -> bool:
+    return bool(getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW54_FAST", False))
 
 
 def stacked_mamba_operands() -> bool:
@@ -108,10 +118,17 @@ class _WholeKind:
         tag: str,
         tail: bool = False,
         L: int = L_WHOLE,
+        n_defer_head: int = 0,
+        packed_norms: bool = False,
+        qsa_table_map: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
+        row54_stacked_gdn: bool = False,
+        row54_stack_rows: tuple[int, ...] | None = None,
     ) -> None:
         self.mesh, self.g, self.layout, self.qsa = mesh, g, layout, qsa
         self.tail, self.L = tail, L
-        self.kw = dict(
+        self.n_defer_head = int(n_defer_head)
+        self.row54_stacked_gdn = bool(row54_stacked_gdn)
+        self.kw: dict[str, Any] = dict(
             budget=budget,
             max_groups=max_groups,
             norm_eps=norm_eps,
@@ -119,7 +136,16 @@ class _WholeKind:
             write=write,
             stacked_meta=stacked_mamba_operands(),
         )
+        if self.n_defer_head:
+            self.kw["n_defer_head"] = self.n_defer_head
+        if packed_norms:
+            self.kw["packed_norms"] = True
+        if qsa_table_map is not None:
+            self.kw["qsa_table_map"] = qsa_table_map
+        if row54_stack_rows is not None:
+            self.kw["row54_stack_rows"] = row54_stack_rows
         self._calls: dict[int, Any] = {}
+        tag = f"{tag}_d{self.n_defer_head}" if self.n_defer_head else tag
         self.tag = tag
         self.gdn_shared = gdn_meta_shared() and not self.kw["stacked_meta"]
         self.n_gdn = 0
@@ -154,11 +180,22 @@ class _WholeKind:
         self.op = op
         self.pool_index = -1
 
+    def set_row54_stack_rows(self, stack_rows: tuple[int, ...]) -> None:
+        prev = self.kw.get("row54_stack_rows")
+        if prev == stack_rows:
+            return
+        self.kw["row54_stack_rows"] = stack_rows
+        if prev is not None:
+            self._calls.clear()
+
     def callable_for(self, B: int) -> Any:
         if B not in self._calls:
             assert (gdn_meta_shared() and not self.kw["stacked_meta"]) == (
                 self.gdn_shared
             ), "VLLM_TPU_MK_GDN_META_DEDUP changed after bind"
+            if self.row54_stacked_gdn and self.kw.get("row54_stack_rows") is None:
+                assert self.n_gdn > 0, self.n_gdn
+                self.kw["row54_stack_rows"] = tuple(range(self.n_gdn))
             from vllm_torchtpu.megakernel.adapter.jax_bridge import sharded_jax_callable
 
             from . import make_typed_step_wrapper
@@ -190,7 +227,11 @@ class _WholeKind:
                 output_partition_specs=outs,
                 donate_argnums=donate,
             )
-            if self.gdn_shared and not gdn_meta_shared(B):
+            if (
+                self.gdn_shared
+                and not gdn_meta_shared(B)
+                and not self.row54_stacked_gdn
+            ):
                 assert self.n_gdn > 0 and self.pool_index >= 0, (
                     self.n_gdn,
                     self.pool_index,
@@ -306,6 +347,7 @@ class Qwen38WholeStep(nn.Module):
                 ),
                 hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
                 hc_moe_fused=envs.VLLM_TPU_MK_HC_MOE_FUSED,
+                hc_mixer_fused=bool(getattr(envs, "VLLM_TPU_MK_HC_MIXER_FUSED", False)),
             )
 
         spec = spec_for(self.L, n_att)
@@ -369,7 +411,51 @@ class Qwen38WholeStep(nn.Module):
             tag,
         )
         self.pool: torch.Tensor | None = None
+        self.layout: Any = None
         self.kind: _WholeKind | None = None
+        self.small_kind: _WholeKind | None = None
+        self.defer_kinds: dict[int, _WholeKind] = {}
+        self._checked_gdn_meta_sig: tuple[int, ...] | None = None
+        self._gdn_prefixes = [self.layers[i].linear_attn.prefix for i in self.gdn_ids]
+        self._qsa_table_keys = [
+            (
+                self.layers[i].self_attn.prefix + ".raw_ring",
+                self.layers[i].self_attn.main_cache_name,
+                self.layers[i].self_attn.compressed_cache_name,
+            )
+            for i in self.qsa_ids
+        ]
+        self._qsa_ring_keys = tuple(rk for rk, _, _ in self._qsa_table_keys)
+        u_main_keys: list[str] = []
+        m_map: dict[str, int] = {}
+        main_idx: list[int] = []
+        u_comp_keys: list[str] = []
+        c_map: dict[str, int] = {}
+        comp_idx: list[int] = []
+        for _, mk, ck in self._qsa_table_keys:
+            mi = m_map.get(mk)
+            if mi is None:
+                mi = len(u_main_keys)
+                m_map[mk] = mi
+                u_main_keys.append(mk)
+            main_idx.append(mi)
+            ci = c_map.get(ck)
+            if ci is None:
+                ci = len(u_comp_keys)
+                c_map[ck] = ci
+                u_comp_keys.append(ck)
+            comp_idx.append(ci)
+        self._qsa_u_main_keys = tuple(u_main_keys)
+        self._qsa_u_comp_keys = tuple(u_comp_keys)
+        self._qsa_table_map = (tuple(main_idx), tuple(comp_idx))
+        self._w_cache: list[torch.Tensor] = []
+        self._norms_cache: list[torch.Tensor] = []
+        self._norms_packed: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._norms_sig: tuple[tuple[int, int], ...] | None = None
+        self._all_gdn_prefixes: tuple[str, ...] = ()
+        self._default_row54_stack_rows: tuple[int, ...] = ()
+        self._row54_stack_rows: tuple[int, ...] = ()
+        self._init_gdn_stack_rows()
         _rank = int(getattr(attn0, "tp_rank", -1))
         from .qwen38_k8 import k8_bind_line
         from .qwen38_kern import kern_bind_line
@@ -381,6 +467,11 @@ class Qwen38WholeStep(nn.Module):
 
     def bind_pool(self, pool: torch.Tensor, layout: Any) -> None:
         self.pool = pool
+        self.layout = layout
+        self.small_kind = None
+        self.defer_kinds = {}
+        self._checked_gdn_meta_sig = None
+        self._row54_stack_rows = self._default_row54_stack_rows
         self.gdn_shared = gdn_meta_shared() and not stacked_mamba_operands()
         if self.gdn_shared:
             logger.info(
@@ -437,6 +528,352 @@ class Qwen38WholeStep(nn.Module):
         )
         self.kind.pool_index = self.n_w
         self.kind.n_gdn = len(self.gdn_ids)
+        row54 = _row54_on()
+        if self.write and row54:
+            pack_norms = bool(row54 and self._can_pack_norms())
+            table_map = self._qsa_table_map if row54 else None
+            row54_gdn = bool(row54 and self.gdn_shared and self.gdn_ids)
+            self.small_kind = _WholeKind(
+                self.mesh,
+                self.g,
+                layout,
+                [qsa_layer_cache(self.layers[i].self_attn) for i in self.qsa_ids],
+                budget=self.budget,
+                max_groups=self.max_groups,
+                norm_eps=self.norm_eps,
+                rotary_dim=self.rotary_dim,
+                write=self.write,
+                tag=f"{self.tag}_r54s",
+                tail=self.tail and not self.fused,
+                L=self.L,
+                n_defer_head=0,
+                packed_norms=pack_norms,
+                qsa_table_map=table_map,
+                row54_stacked_gdn=row54_gdn,
+                row54_stack_rows=self._row54_stack_rows if row54_gdn else None,
+            )
+            self.small_kind.pool_index = self.n_w
+            self.small_kind.n_gdn = len(self.gdn_ids)
+        if self.write and bool(
+            getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW53_FAST", False)
+        ):
+            self._get_defer_kind(2)
+        self._refresh_step_caches()
+
+    def _get_defer_kind(self, n_groups: int) -> _WholeKind:
+        n_g = int(n_groups)
+        assert n_g > 0 and self.layout is not None, (n_g, self.layout)
+        kind = self.defer_kinds.get(n_g)
+        if kind is None:
+            row54 = _row54_on()
+            pack_norms = bool(row54 and self._can_pack_norms())
+            table_map = self._qsa_table_map if row54 else None
+            row54_gdn = bool(row54 and self.gdn_shared and self.gdn_ids)
+            kind = _WholeKind(
+                self.mesh,
+                self.g,
+                self.layout,
+                [qsa_layer_cache(self.layers[i].self_attn) for i in self.qsa_ids],
+                budget=self.budget,
+                max_groups=self.max_groups,
+                norm_eps=self.norm_eps,
+                rotary_dim=self.rotary_dim,
+                write=self.write,
+                tag=self.tag,
+                tail=self.tail and not self.fused,
+                L=self.L,
+                n_defer_head=n_g,
+                packed_norms=pack_norms,
+                qsa_table_map=table_map,
+                row54_stacked_gdn=row54_gdn,
+                row54_stack_rows=self._row54_stack_rows if row54_gdn else None,
+            )
+            kind.pool_index = self.n_w
+            kind.n_gdn = len(self.gdn_ids)
+            self.defer_kinds[n_g] = kind
+        return kind
+
+    def supports_deferred_head_ckpts(self, n_groups: int) -> bool:
+        return bool(
+            self.write
+            and int(n_groups) > 0
+            and getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW53_FAST", False)
+        )
+
+    def _init_gdn_stack_rows(self) -> None:
+        all_gdn_ids = [
+            i
+            for i, lay in enumerate(self.layers)
+            if getattr(lay, "layer_type", None) == "linear_attention"
+        ]
+        self._all_gdn_prefixes = tuple(
+            self.layers[i].linear_attn.prefix for i in all_gdn_ids
+        )
+        gdn_pos = {lay_id: k for k, lay_id in enumerate(all_gdn_ids)}
+        self._default_row54_stack_rows = tuple(gdn_pos[i] for i in self.gdn_ids)
+        self._row54_stack_rows = self._default_row54_stack_rows
+
+    def _set_row54_stack_rows(self, stack_rows: tuple[int, ...]) -> None:
+        if self._row54_stack_rows == stack_rows:
+            return
+        self._row54_stack_rows = stack_rows
+        if self.kind is not None and self.kind.row54_stacked_gdn:
+            self.kind.set_row54_stack_rows(stack_rows)
+        small_k = getattr(self, "small_kind", None)
+        if small_k is not None and small_k.row54_stacked_gdn:
+            small_k.set_row54_stack_rows(stack_rows)
+        for kind in self.defer_kinds.values():
+            if kind.row54_stacked_gdn:
+                kind.set_row54_stack_rows(stack_rows)
+
+    def _can_pack_norms(self) -> bool:
+        n_qsa = len(self.qsa_ids)
+        if n_qsa <= 0:
+            return False
+        k_ws = [self.layers[i].self_attn.k_norm.weight for i in self.qsa_ids]
+        ik_ws = [
+            self.layers[i].self_attn.indexer.k_layernorm.weight for i in self.qsa_ids
+        ]
+        return all(
+            w.shape == k_ws[0].shape and w.dtype == k_ws[0].dtype for w in k_ws
+        ) and all(
+            w.shape == ik_ws[0].shape and w.dtype == ik_ws[0].dtype for w in ik_ws
+        )
+
+    def _ensure_packed_norms(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._norms_packed is not None and torch.compiler.is_compiling():
+            return self._norms_packed
+        sig = tuple(
+            (
+                id(w),
+                w._version if type(getattr(w, "_version", None)) is int else 0,
+            )
+            for w in self._norms_cache
+        )
+        if self._norms_packed is None or self._norms_sig != sig:
+            n_qsa = len(self.qsa_ids)
+            k_packed = torch.stack(
+                [self._norms_cache[2 * o] for o in range(n_qsa)]
+            ).contiguous()
+            ik_packed = torch.stack(
+                [self._norms_cache[2 * o + 1] for o in range(n_qsa)]
+            ).contiguous()
+            from .operand_hold import host_round_trip_small
+
+            packed_ops = [k_packed, ik_packed]
+            host_round_trip_small(packed_ops)
+            self._norms_packed = (packed_ops[0], packed_ops[1])
+            self._norms_sig = sig
+        return self._norms_packed
+
+    def _refresh_step_caches(self) -> None:
+        self._w_cache = (
+            self._ops
+            if self.hold == "list"
+            else [getattr(self, f"w_{i}") for i in range(self.n_w)]
+        )
+        self._norms_cache = [
+            w
+            for i in self.qsa_ids
+            for w in (
+                self.layers[i].self_attn.k_norm.weight,
+                self.layers[i].self_attn.indexer.k_layernorm.weight,
+            )
+        ]
+        small_k = getattr(self, "small_kind", None)
+        want_packed = bool(
+            (self.kind is not None and self.kind.kw.get("packed_norms", False))
+            or (small_k is not None and small_k.kw.get("packed_norms", False))
+            or any(k.kw.get("packed_norms", False) for k in self.defer_kinds.values())
+            or (_row54_on() and self._can_pack_norms())
+        )
+        if want_packed and self._norms_cache:
+            self._ensure_packed_norms()
+
+    def _fast_forward_args(
+        self,
+        md: Any,
+        hidden: torch.Tensor,
+        positions: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        context_lens: torch.Tensor,
+        deferred_head_ckpts: (
+            Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None
+        ) = None,
+        kind: Any = None,
+        small_whole: bool = False,
+    ) -> list[torch.Tensor]:
+        assert self.pool is not None
+        attn0: Any = self.layers[self.qsa_ids[0]].self_attn
+        if not torch.compiler.is_compiling():
+            if not self._w_cache or (
+                self.hold != "list" and self.n_w and self._w_cache[0] is not self.w_0
+            ):
+                self._refresh_step_caches()
+            if self._norms_cache and self._norms_cache[0] is not attn0.k_norm.weight:
+                self._refresh_step_caches()
+        small_k = getattr(self, "small_kind", None)
+        active_kind = (
+            kind
+            if kind is not None
+            else (
+                self._get_defer_kind(len(deferred_head_ckpts))
+                if deferred_head_ckpts
+                else (small_k if (small_whole and small_k is not None) else self.kind)
+            )
+        )
+        pack_norms = bool(
+            active_kind is not None and active_kind.kw.get("packed_norms", False)
+        )
+        dedup_tables = bool(
+            active_kind is not None and active_kind.kw.get("qsa_table_map") is not None
+        )
+        row54_gdn = bool(active_kind is not None and active_kind.row54_stacked_gdn)
+        meta: list[torch.Tensor] = []
+        if stacked_mamba_operands():
+            ms = [md[p] for p in self._gdn_prefixes]
+            m0 = ms[0]
+            assert all(
+                m.mamba_state_stack is m0.mamba_state_stack
+                and m.mamba_ckpt_stack is m0.mamba_ckpt_stack
+                for m in ms
+            ), "whole-step GDN layers span more than one staged-walk class"
+            rows = torch.tensor(
+                [m.mamba_stack_row for m in ms],
+                dtype=torch.int32,
+                device=hidden.device,
+            )
+            meta = [
+                _as_i32(m0.mamba_state_stack),
+                _as_i32(m0.mamba_ckpt_stack),
+                rows,
+                _as_i32(m0.mamba_slot_read_offsets),
+                _as_i32(m0.query_start_loc),
+                _as_i32(m0.seq_lens),
+            ]
+        elif row54_gdn:
+            m0 = md[self._gdn_prefixes[0]]
+            st_stack = getattr(m0, "row54_mamba_state_stack", None)
+            ck_stack = getattr(m0, "row54_mamba_ckpt_stack", None)
+            r0 = getattr(m0, "row54_mamba_stack_row", None)
+            if (
+                st_stack is not None
+                and ck_stack is not None
+                and r0 is not None
+                and (not self._row54_stack_rows or self._row54_stack_rows[0] != int(r0))
+            ):
+                if not torch.compiler.is_compiling():
+                    ms = [md[p] for p in self._gdn_prefixes]
+                    if all(
+                        getattr(m, "row54_mamba_state_stack", None) is st_stack
+                        and getattr(m, "row54_mamba_ckpt_stack", None) is ck_stack
+                        for m in ms
+                    ):
+                        self._set_row54_stack_rows(
+                            tuple(int(m.row54_mamba_stack_row) for m in ms)
+                        )
+                    else:
+                        st_stack = None
+                else:
+                    st_stack = None
+            if (
+                st_stack is None
+                or ck_stack is None
+                or not self._row54_stack_rows
+                or int(st_stack.shape[0]) <= self._row54_stack_rows[-1]
+            ):
+                all_pfxs = getattr(self, "_all_gdn_prefixes", ())
+                use_all = bool(
+                    all_pfxs
+                    and self._default_row54_stack_rows
+                    and len(all_pfxs) > self._default_row54_stack_rows[-1]
+                )
+                if use_all:
+                    for p in all_pfxs:
+                        if p not in md:
+                            use_all = False
+                            break
+                if use_all:
+                    ms_all = [md[p] for p in all_pfxs]
+                    st_stack = torch.stack([_as_i32(mamba_state_of(m)) for m in ms_all])
+                    ck_stack = torch.stack([_as_i32(mamba_ckpt_of(m)) for m in ms_all])
+                    if (
+                        self._row54_stack_rows != self._default_row54_stack_rows
+                        and not torch.compiler.is_compiling()
+                    ):
+                        self._set_row54_stack_rows(self._default_row54_stack_rows)
+                else:
+                    ms = [md[p] for p in self._gdn_prefixes]
+                    st_stack = torch.stack([_as_i32(mamba_state_of(m)) for m in ms])
+                    ck_stack = torch.stack([_as_i32(mamba_ckpt_of(m)) for m in ms])
+                    if (
+                        len(self._row54_stack_rows) != len(ms)
+                        or (
+                            self._row54_stack_rows
+                            and self._row54_stack_rows[-1] >= len(ms)
+                        )
+                    ) and not torch.compiler.is_compiling():
+                        self._set_row54_stack_rows(tuple(range(len(ms))))
+            meta = [
+                _as_i32(m0.mamba_slot_read_offsets),
+                _as_i32(m0.query_start_loc),
+                _as_i32(m0.seq_lens),
+                _as_i32(st_stack),
+                _as_i32(ck_stack),
+            ]
+        elif getattr(self, "gdn_shared", False):
+            ms = [md[p] for p in self._gdn_prefixes]
+            m0 = ms[0]
+            meta = [
+                _as_i32(m0.mamba_slot_read_offsets),
+                _as_i32(m0.query_start_loc),
+                _as_i32(m0.seq_lens),
+                *[_as_i32(mamba_state_of(m)) for m in ms],
+                *[_as_i32(mamba_ckpt_of(m)) for m in ms],
+            ]
+        else:
+            for p in self._gdn_prefixes:
+                m = md[p]
+                meta += [
+                    _as_i32(mamba_state_of(m)),
+                    _as_i32(m.mamba_slot_read_offsets),
+                    _as_i32(mamba_ckpt_of(m)),
+                    _as_i32(m.query_start_loc),
+                    _as_i32(m.seq_lens),
+                ]
+        tables: list[torch.Tensor] = []
+        if dedup_tables:
+            tables = [
+                *[_as_i32(md[rk].block_tables) for rk in self._qsa_ring_keys],
+                *[_as_i32(md[mk].block_tables) for mk in self._qsa_u_main_keys],
+                *[_as_i32(md[ck].block_tables) for ck in self._qsa_u_comp_keys],
+            ]
+        else:
+            for rk, mk, ck in self._qsa_table_keys:
+                tables += [
+                    _as_i32(md[rk].block_tables),
+                    _as_i32(md[mk].block_tables),
+                    _as_i32(md[ck].block_tables),
+                ]
+        norms_args = (
+            list(self._ensure_packed_norms()) if pack_norms else self._norms_cache
+        )
+        defer_flat = [t for ck in (deferred_head_ckpts or ()) for t in ck]
+        args = [
+            *self._w_cache,
+            self.pool,
+            *meta,
+            *defer_flat,
+            *tables,
+            _as_i32(positions),
+            _as_i32(query_start_loc),
+            _as_i32(context_lens),
+            attn0.rope_cache,
+            *norms_args,
+        ]
+        if getattr(attn0, "main_kv_dcp", 1) > 1:
+            args.append(attn0.dcp_rank)
+        return args
 
     def forward(
         self,
@@ -444,12 +881,58 @@ class Qwen38WholeStep(nn.Module):
         positions: torch.Tensor,
         query_start_loc: torch.Tensor,
         context_lens: torch.Tensor,
+        deferred_head_ckpts: (
+            Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None
+        ) = None,
+        small_whole: bool = False,
     ) -> torch.Tensor:
         from vllm.forward_context import get_forward_context
 
         assert self.pool is not None
         assert self.kind is not None
         md: Any = get_forward_context().attn_metadata
+        small_k = getattr(self, "small_kind", None)
+        active_kind = (
+            self._get_defer_kind(len(deferred_head_ckpts))
+            if deferred_head_ckpts
+            else (small_k if (small_whole and small_k is not None) else self.kind)
+        )
+        assert active_kind is not None
+        row52_any = bool(
+            getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW52_FAST", False)
+            or getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW52B_FAST", False)
+            or getattr(envs, "VLLM_TPU_MK_ROW52_MOE", False)
+            or getattr(envs, "VLLM_TPU_MK_ROW52_WRITE_ALL", False)
+            or getattr(envs, "VLLM_TPU_MK_ROW52_UNION_ATTN", False)
+            or getattr(envs, "VLLM_TPU_MK_ROW52_HC_SEG_SCATTER", False)
+        )
+        if (
+            deferred_head_ckpts
+            or row52_any
+            or bool(
+                active_kind.kw.get("packed_norms", False)
+                or active_kind.kw.get("qsa_table_map") is not None
+                or active_kind.row54_stacked_gdn
+            )
+        ):
+            args = self._fast_forward_args(
+                md,
+                hidden,
+                positions,
+                query_start_loc,
+                context_lens,
+                deferred_head_ckpts=deferred_head_ckpts,
+                kind=active_kind,
+                small_whole=small_whole,
+            )
+            outs = active_kind.op(hidden, args)
+            res, pool = outs[0], outs[1]
+            self.pool.copy_(pool)
+            if len(outs) > 2 and self.union_stats is not None:
+                self.union_stats.copy_(outs[2])
+            if self.l47f and self.write:
+                write_sink(self.layers[self.qsa_ids[-1]].self_attn, outs[2])
+            return res
         meta: list[torch.Tensor] = []
         if stacked_mamba_operands():
             ms = [md[self.layers[i].linear_attn.prefix] for i in self.gdn_ids]
@@ -542,6 +1025,21 @@ class Qwen38WholeStep(nn.Module):
         from vllm.forward_context import get_forward_context
 
         md: Any = get_forward_context().attn_metadata
+        fast_check = bool(
+            getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW53_FAST", False)
+            or getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW54_FAST", False)
+        )
+        sig: tuple[int, ...] | None = None
+        if fast_check and self._gdn_prefixes:
+            m0 = md[self._gdn_prefixes[0]]
+            sig = (
+                id(md),
+                id(m0.mamba_slot_read_offsets),
+                id(m0.query_start_loc),
+                id(m0.seq_lens),
+            )
+            if getattr(self, "_checked_gdn_meta_sig", None) == sig:
+                return
         ms = [md[self.layers[i].linear_attn.prefix] for i in self.gdn_ids]
         for i, m in zip(self.gdn_ids[1:], ms[1:], strict=True):
             for f in self.GDN_SHARED_FIELDS:
@@ -551,6 +1049,8 @@ class Qwen38WholeStep(nn.Module):
                         f"(not layer {self.gdn_ids[0]}'s tensor); shared operand list "
                         "would be wrong"
                     )
+        if sig is not None:
+            self._checked_gdn_meta_sig = sig
 
     def log_union_stats(self, calls: int) -> None:
         """How much a request's verify rows share (rank 0's rows; the selection is

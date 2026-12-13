@@ -147,14 +147,14 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         return super().smalls(g, ex) + [SmallField("qsa_ikn", ix.IDX_DIM)]
 
     def outputs(self, g: Any, ex: ExecSpec) -> list[StateDecl]:
-        nreq = ex.M // ex.T
+        nreq = ex.MB // ex.T
         return (
             super().outputs(g, ex)
             + [
                 StateDecl(CK_NEW, (nreq, 1, ix.IDX_DIM), BF16, "w"),
                 StateDecl(RING_NEW, (nreq, 8, ix.IDX_DIM), BF16, "w"),
-                StateDecl(KR_NEW, (ex.M, g.HD), BF16, "w"),
-                StateDecl(IR_NEW, (ex.M, ix.IDX_DIM), BF16, "w"),
+                StateDecl(KR_NEW, (ex.MB, g.HD), BF16, "w"),
+                StateDecl(IR_NEW, (ex.MB, ix.IDX_DIM), BF16, "w"),
             ]
             + (
                 [StateDecl(UNION_STATS, (UNION_STATS_REQS, 1, 128), I32, "w")]
@@ -171,7 +171,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         return out
 
     def extra_inputs(self, g: Any, ex: ExecSpec) -> list[ExtraInput]:
-        nreq = ex.M // ex.T
+        nreq = ex.MB // ex.T
         return super().extra_inputs(g, ex) + [
             ExtraInput(CTXQ, "smem", (nreq,), I32),
             ExtraInput(
@@ -292,8 +292,8 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
     def _shard_rows(self, ex: ExecSpec) -> tuple[int, int, int]:
         """(requests per rank, rows per rank, exchange row width) of the sharded
         indexer."""
-        nreq = ex.MB // ex.T
-        npr = -(-nreq // self._runs(ex))
+        nreq = self._active_nreq(ex)
+        npr = max(1, -(-nreq // self._runs(ex)))
         width = (self.budget + 2) if self._need_ids() else 2
         return npr, npr * ex.T, -(-width // 128) * 128
 
@@ -1159,7 +1159,10 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                     outs[h] = jnp.where(rows == r, res[t][h : h + 1], outs[h])
             return tuple(outs)
 
-        return list(jax.lax.fori_loop(0, nreq, req, zeros))
+        n_act = self._active_nreq(ex)
+        if self.small_batch and n_act == 1:
+            return list(req(0, zeros))
+        return list(jax.lax.fori_loop(0, n_act, req, zeros))
 
     def _dcp_pair(self, ctx: Any, src: Any, dst: Any, i: int) -> None:
         """`src` -> the pair rank's `dst` (and its `src` -> ours), waited on both
@@ -1223,7 +1226,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             )
 
         zeros = tuple(jnp.zeros((ex.MB, g.HD), F32) for _ in range(nh))
-        return list(jax.lax.fori_loop(0, ex.MB, row, zeros))
+        return list(jax.lax.fori_loop(0, self._active_rows(ex), row, zeros))
 
     def emit(self, ctx: Any, l: Any, slot: Any) -> Any:  # noqa: E741
         ex, scr, g = ctx.ex, ctx.scr, ctx.g
@@ -1488,4 +1491,4 @@ class QSAFullStepGroupBlock(QSAFullStepBlock):
             )
 
         zeros = tuple(jnp.zeros((ex.MB, g.HD), F32) for _ in range(nh))
-        return list(jax.lax.fori_loop(0, ex.MB, row, zeros))
+        return list(jax.lax.fori_loop(0, self._active_rows(ex), row, zeros))

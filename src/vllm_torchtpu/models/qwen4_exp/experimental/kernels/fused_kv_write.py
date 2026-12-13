@@ -186,6 +186,8 @@ def fused_layer_write(
     run_lengths: jax.Array | None = None,
     run_length: int = 1,
     step_plan=None,
+    comp_lane_offset: int = 0,
+    comp_lane_width: int = 0,
 ) -> jax.Array:
     """Write main KV, compressed pairs and rings of one layer in place.
 
@@ -236,11 +238,26 @@ def fused_layer_write(
             run_starts=run_starts,
             run_lengths=run_lengths,
             run_length=run_length,
+            comp_lane_offset=comp_lane_offset,
+            comp_lane_width=comp_lane_width,
             **({"step_plan": step_plan} if step_plan is not None else {}),
         )
     tokens = len(main_rows)
     page_rows = pool.shape[1]
     width = pool.shape[-1]
+    comp_width = comp_lane_width or width
+    if (
+        comp_lane_offset < 0
+        or comp_lane_offset % 128
+        or comp_width <= 0
+        or comp_width % 128
+        or comp_lane_offset + comp_width > width
+    ):
+        raise ValueError(
+            f"compressed lane window [{comp_lane_offset}, "
+            f"{comp_lane_offset + comp_width}) out of bounds for width {width}"
+        )
+    slice_comp = comp_width < width or comp_lane_offset != 0
     packing = pool.shape[-2]
     payload = tuple(pool.shape[2:])
     paired = main_slot is not None
@@ -302,7 +319,7 @@ def fused_layer_write(
     comp_mask_flat = comp_mask.reshape(-1)
     comp_values = jnp.pad(
         comp_values.astype(jnp.bfloat16),
-        ((0, 0), (0, 0), (0, width - comp_values.shape[-1])),
+        ((0, 0), (0, 0), (0, comp_width - comp_values.shape[-1])),
     )
 
     count, ring_elements = ring.shape
@@ -372,7 +389,16 @@ def fused_layer_write(
             )
 
         def comp_copy(i, read):
-            stored = target_ref.at[cpage_ref[i], coffset_ref[i], 0]
+            if slice_comp:
+                stored = target_ref.at[
+                    cpage_ref[i],
+                    coffset_ref[i],
+                    0,
+                    :,
+                    pl.ds(comp_lane_offset, comp_width),
+                ]
+            else:
+                stored = target_ref.at[cpage_ref[i], coffset_ref[i], 0]
             staged_pair = comp_buf.at[i]
             source, dest = (stored, staged_pair) if read else (staged_pair, stored)
             return pltpu.make_async_copy(
@@ -429,7 +455,7 @@ def fused_layer_write(
 
         # Phase 2: merge compressed halves in VMEM.
         bf = comp_buf.bitcast(jnp.bfloat16) if pool.dtype != jnp.bfloat16 else comp_buf
-        half = jax.lax.broadcasted_iota(jnp.int32, (2, width), 0)
+        half = jax.lax.broadcasted_iota(jnp.int32, (2, comp_width), 0)
 
         def merge_comp(i):
             take = (
@@ -485,7 +511,7 @@ def fused_layer_write(
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
             scratch_shapes=[
                 pltpu.VMEM(main_rows.shape if paired else (8, *payload), pool.dtype),
-                pltpu.VMEM((max(comp_tokens, 1), packing, width), pool.dtype),
+                pltpu.VMEM((max(comp_tokens, 1), packing, comp_width), pool.dtype),
                 pltpu.VMEM((count, state_tokens, *payload), pool.dtype),
                 pltpu.SemaphoreType.DMA((7,)),
             ],
@@ -578,6 +604,8 @@ def _lean_layer_write(
     run_lengths: jax.Array | None = None,
     run_length: int = 1,
     step_plan=None,
+    comp_lane_offset: int = 0,
+    comp_lane_width: int = 0,
 ) -> jax.Array:
     """``fused_layer_write`` with compacted work lists (q38mm DSTOCK-B lean writer,
     LEAN_ENV).
@@ -599,6 +627,19 @@ def _lean_layer_write(
     tokens = len(main_rows)
     page_rows = pool.shape[1]
     width = pool.shape[-1]
+    comp_width = comp_lane_width or width
+    if (
+        comp_lane_offset < 0
+        or comp_lane_offset % 128
+        or comp_width <= 0
+        or comp_width % 128
+        or comp_lane_offset + comp_width > width
+    ):
+        raise ValueError(
+            f"compressed lane window [{comp_lane_offset}, "
+            f"{comp_lane_offset + comp_width}) out of bounds for width {width}"
+        )
+    slice_comp = comp_width < width or comp_lane_offset != 0
     packing = pool.shape[-2]
     payload = tuple(pool.shape[2:])
     paired = main_slot is not None
@@ -693,7 +734,7 @@ def _lean_layer_write(
     plan_take = None
     if step_plan is not None:
         comp_write, comp_mode, plan_take = step_plan.site(
-            "lean_comp", lambda: lean_comp_fields(comp_write, comp_mask, width)
+            "lean_comp", lambda: lean_comp_fields(comp_write, comp_mask, comp_width)
         )
         comp_safe = jnp.where(comp_write != 0, comp_pair, 0).astype(jnp.int32)
         comp_page = comp_safe // page_rows
@@ -710,7 +751,7 @@ def _lean_layer_write(
         comp_mode = comp_mode.astype(jnp.int32)
     comp_values = jnp.pad(
         comp_values.astype(jnp.bfloat16),
-        ((0, 0), (0, 0), (0, width - comp_values.shape[-1])),
+        ((0, 0), (0, 0), (0, comp_width - comp_values.shape[-1])),
     )
 
     count, ring_elements = ring.shape
@@ -734,7 +775,9 @@ def _lean_layer_write(
         comp_take = jnp.where(
             (comp_mask != 0) | (comp_mode[:, None] == 1), jnp.int32(1), jnp.int32(0)
         )
-        comp_take = jnp.broadcast_to(comp_take[:, :, None], (comp_tokens, 2, width))
+        comp_take = jnp.broadcast_to(
+            comp_take[:, :, None], (comp_tokens, 2, comp_width)
+        )
     ring_any = jnp.any(ring_ids > 0).astype(jnp.int32).reshape(1)
 
     def kernel(
@@ -794,7 +837,16 @@ def _lean_layer_write(
             )
 
         def comp_copy(i, read):
-            stored = target_ref.at[cpage_ref[i], coffset_ref[i], 0]
+            if slice_comp:
+                stored = target_ref.at[
+                    cpage_ref[i],
+                    coffset_ref[i],
+                    0,
+                    :,
+                    pl.ds(comp_lane_offset, comp_width),
+                ]
+            else:
+                stored = target_ref.at[cpage_ref[i], coffset_ref[i], 0]
             staged_pair = comp_buf.at[i]
             source, dest = (stored, staged_pair) if read else (staged_pair, stored)
             return pltpu.make_async_copy(
@@ -943,7 +995,7 @@ def _lean_layer_write(
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
             scratch_shapes=[
                 pltpu.VMEM(main_rows.shape if paired else (8, *payload), pool.dtype),
-                pltpu.VMEM((max(comp_tokens, 1), packing, width), pool.dtype),
+                pltpu.VMEM((max(comp_tokens, 1), packing, comp_width), pool.dtype),
                 pltpu.VMEM((count, state_tokens, *payload), pool.dtype),
                 pltpu.SemaphoreType.DMA((7,)),
                 pltpu.SMEM((tokens,), jnp.int32),
@@ -1036,10 +1088,214 @@ def read_ring_and_tags_concurrent(
     )
 
 
+def lean_main_kv_write(
+    pool: jax.Array,
+    *,
+    main_rows: jax.Array,
+    main_page: jax.Array,
+    main_offset: jax.Array,
+    main_valid: jax.Array,
+    main_slot: int | None = None,
+    run_starts: jax.Array | None = None,
+    run_lengths: jax.Array | None = None,
+    run_length: int = 1,
+) -> jax.Array:
+    """Main-KV-only compacted async DMA writer for ``index_state=False`` steps
+    (``VLLM_TPU_MTP_DRAFT_FAST_QSA``).
+
+    Matches ``_lean_layer_write``'s main-KV semantics (multi-row ``run_length``
+    burst DMAs for contiguous single-page request runs, parallel row DMAs for
+    distinct destinations, and ordered serial DMAs when duplicate destinations
+    occur) without allocating or staging compressed-key or ring buffers, and
+    avoiding a full-pool XLA ``scatter`` on ``do_indexer=False`` draft steps.
+    """
+    tokens = len(main_rows)
+    page_rows = pool.shape[1]
+    width = pool.shape[-1]
+    payload = tuple(pool.shape[2:])
+    paired = main_slot is not None
+    keep = main_keep_mask(main_slot) if paired else 0
+
+    main_valid_i32 = main_valid.astype(jnp.int32)
+    page_safe = jnp.where(main_valid_i32 != 0, main_page, 0).astype(jnp.int32)
+    offset = (main_offset % page_rows).astype(jnp.int32)
+    flat = jnp.where(
+        main_valid_i32 != 0,
+        page_safe * page_rows + offset,
+        -1 - jnp.arange(tokens),
+    )
+    ordered = jnp.sort(flat)
+    duplicate = jnp.any((ordered[1:] == ordered[:-1]) & (ordered[1:] >= 0))
+    unique = jnp.logical_not(duplicate).astype(jnp.int32).reshape(1)
+    use_runs = run_starts is not None and run_length > 1 and tokens >= run_length
+    if use_runs:
+        assert run_lengths is not None
+        span = jnp.arange(run_length, dtype=jnp.int32)
+        first = jnp.clip(run_starts.astype(jnp.int32), 0, tokens - run_length)
+        members = first[:, None] + span[None]
+        run_live = (
+            (run_lengths == run_length)
+            & (run_starts + run_length <= tokens)
+            & jnp.all(main_valid_i32[members] != 0, axis=1)
+            & jnp.all(page_safe[members] == page_safe[first][:, None], axis=1)
+            & jnp.all(offset[members] == offset[first][:, None] + span[None], axis=1)
+            & (unique[0] != 0)
+        )
+        token = jnp.arange(tokens, dtype=jnp.int32)[:, None]
+        covered = jnp.any(
+            run_live[None]
+            & (token >= first[None])
+            & (token < first[None] + run_length),
+            axis=1,
+        )
+        row_valid = jnp.where(covered, 0, main_valid_i32)
+        run_page = page_safe[first]
+        run_offset = offset[first]
+    else:
+        first = run_page = run_offset = jnp.zeros((1,), jnp.int32)
+        run_live = jnp.zeros((1,), jnp.bool_)
+        row_valid = main_valid_i32
+    run_live = run_live.astype(jnp.int32)
+    runs = len(first)
+
+    sem_main_read, sem_main_write, sem_run_read, sem_run_write = range(4)
+
+    def kernel(
+        page_ref,
+        offset_ref,
+        valid_ref,
+        unique_ref,
+        run_tok_ref,
+        run_page_ref,
+        run_off_ref,
+        run_live_ref,
+        rows_ref,
+        _old_ref,
+        target_ref,
+        main_buf,
+        sems,
+        main_list,
+        run_list,
+    ):
+        def main_copy(i, read):
+            stored = target_ref.at[page_ref[i], pl.ds(offset_ref[i], 1)]
+            if read:
+                return pltpu.make_async_copy(
+                    stored, main_buf.at[pl.ds(i, 1)], sems.at[sem_main_read]
+                )
+            source = main_buf if paired else rows_ref
+            return pltpu.make_async_copy(
+                source.at[pl.ds(i, 1)], stored, sems.at[sem_main_write]
+            )
+
+        def run_copy(r, read):
+            stored = target_ref.at[run_page_ref[r], pl.ds(run_off_ref[r], run_length)]
+            if read:
+                return pltpu.make_async_copy(
+                    stored,
+                    main_buf.at[pl.ds(run_tok_ref[r], run_length)],
+                    sems.at[sem_run_read],
+                )
+            source = main_buf if paired else rows_ref
+            return pltpu.make_async_copy(
+                source.at[pl.ds(run_tok_ref[r], run_length)],
+                stored,
+                sems.at[sem_run_write],
+            )
+
+        def compact(n, pred, out):
+            def body(i, c):
+                out[c] = i
+                return c + jnp.where(pred(i), jnp.int32(1), jnp.int32(0))
+
+            return jax.lax.fori_loop(0, n, body, jnp.int32(0))
+
+        def over(n, lst, action):
+            def body(k, carry):
+                action(lst[k])
+                return carry
+
+            jax.lax.fori_loop(0, n, body, 0)
+
+        n_main = compact(tokens, lambda i: valid_ref[i] != 0, main_list)
+        n_runs = (
+            compact(runs, lambda r: run_live_ref[r] != 0, run_list) if use_runs else 0
+        )
+
+        if paired:
+            over(n_main, main_list, lambda i: main_copy(i, True).start())
+            if use_runs:
+                over(n_runs, run_list, lambda r: run_copy(r, True).start())
+            over(n_main, main_list, lambda i: main_copy(i, True).wait())
+            if use_runs:
+                over(n_runs, run_list, lambda r: run_copy(r, True).wait())
+            old = main_buf.bitcast(jnp.uint32).reshape(-1, width)
+            new = rows_ref.bitcast(jnp.uint32).reshape(-1, width)
+            old[...] = (old[...] & jnp.uint32(keep)) | new[...]
+
+        @pl.when(unique_ref[0] != 0)
+        def write_main_unique():
+            over(n_main, main_list, lambda i: main_copy(i, False).start())
+            if use_runs:
+                over(n_runs, run_list, lambda r: run_copy(r, False).start())
+
+        @pl.when(unique_ref[0] == 0)
+        def write_main_ordered():
+            def store(i):
+                copy = main_copy(i, False)
+                copy.start()
+                copy.wait()
+
+            over(n_main, main_list, store)
+
+        @pl.when(unique_ref[0] != 0)
+        def wait_main_unique():
+            over(n_main, main_list, lambda i: main_copy(i, False).wait())
+            if use_runs:
+                over(n_runs, run_list, lambda r: run_copy(r, False).wait())
+
+    def full(shape):
+        return pl.BlockSpec(shape, lambda i, *_: (0,) * len(shape))
+
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=8,
+            grid=(1,),
+            in_specs=[
+                full(main_rows.shape),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            scratch_shapes=[
+                pltpu.VMEM(main_rows.shape if paired else (8, *payload), pool.dtype),
+                pltpu.SemaphoreType.DMA((4,)),
+                pltpu.SMEM((tokens,), jnp.int32),
+                pltpu.SMEM((runs,), jnp.int32),
+            ],
+        ),
+        out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
+        input_output_aliases={9: 0},
+        name="qwen4_exp_qsa_lean_main_kv_write",
+    )(
+        page_safe,
+        offset,
+        row_valid,
+        unique,
+        first,
+        run_page.astype(jnp.int32),
+        run_offset.astype(jnp.int32),
+        run_live,
+        main_rows.astype(pool.dtype),
+        pool,
+    )
+
+
 __all__ = [
     "MAX_FUSED_REQUESTS",
     "MAX_FUSED_TOKENS",
     "fused_layer_write",
     "fused_write_supported",
+    "lean_main_kv_write",
     "read_ring_and_tags_concurrent",
 ]

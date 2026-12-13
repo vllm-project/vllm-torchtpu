@@ -409,16 +409,24 @@ def patch_producer_draft_cache() -> None:
         _install_state(self)
 
     @wraps(original_lookup)
-    def get_computed_blocks(self, request):
+    def get_computed_blocks(self, request, *args, **kwargs):
         _ensure_state(self)
-        result = original_lookup(self, request)
+        result = original_lookup(self, request, *args, **kwargs)
         # Filled even on a target miss: with draft-last eviction the draft can
         # be resident where the target comes back from the tier (allocate_slots
         # trims it to Hp, which is 0 without external tokens).
         if state_of(self) is None or not self.prefix_cache_lookup_enabled(request):
             return result
         blocks, num_local, *rest = result
-        filled = fill_draft_blocks(self, request, blocks, request.num_tokens - 1)
+        max_hit = kwargs.get(
+            "max_cache_hit_length", args[0] if args else None
+        )
+        cap = (
+            min(request.num_tokens - 1, int(max_hit))
+            if max_hit is not None
+            else request.num_tokens - 1
+        )
+        filled = fill_draft_blocks(self, request, blocks, cap)
         return (filled, num_local, *rest)
 
     @wraps(original_allocate)
@@ -468,18 +476,18 @@ def patch_producer_draft_cache() -> None:
         return result
 
     @wraps(original_free)
-    def free(self, request):
+    def free(self, request, *args, **kwargs):
         state = state_of(self)
         if state is not None:
             state.limits.pop(request.request_id, None)
-        return original_free(self, request)
+        return original_free(self, request, *args, **kwargs)
 
     @wraps(original_pop)
-    def pop_blocks_for_free(self, request):
+    def pop_blocks_for_free(self, request, *args, **kwargs):
         state = state_of(self)
         if state is not None:
             state.limits.pop(request.request_id, None)
-        return original_pop(self, request)
+        return original_pop(self, request, *args, **kwargs)
 
     for fn in (
         __init__,

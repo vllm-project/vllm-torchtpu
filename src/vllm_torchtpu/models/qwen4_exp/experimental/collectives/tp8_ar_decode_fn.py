@@ -36,6 +36,8 @@ N_MEMBERS = 8
 ENV = "VLLM_TPU_DECODE_TP_AR"
 MAX_ROWS_ENV = "VLLM_TPU_DECODE_TP_AR_MAX_ROWS"
 PAD16_ENV = "VLLM_TPU_DECODE_TP_AR_PAD16"
+VMEM_ENV = "VLLM_TPU_DECODE_TP_AR_VMEM"
+FAST_COLLECTIVES_ENV = "VLLM_TPU_C128_FAST_COLLECTIVES"
 MODES = {"h8": "bf16", "h8x": "f32"}  # mode -> H8 wire
 
 
@@ -74,6 +76,16 @@ def pad16() -> bool:
     return value == "1"
 
 
+def vmem_io() -> bool:
+    """True when VLLM_TPU_DECODE_TP_AR_VMEM is enabled; False by default."""
+    return bool(envs.VLLM_TPU_DECODE_TP_AR_VMEM)
+
+
+def fast_ag() -> bool:
+    """True when VMEM H8 fast direct-o_vmem + pipelined D2D AG is enabled."""
+    return bool(envs.VLLM_TPU_C128_FAST_COLLECTIVES and vmem_io())
+
+
 def padded_rows(rows: int, hidden: int, dtype, max_rows_: int, pad16_: bool) -> int:
     """The row count H8 runs for ``[rows, hidden]``: ``rows`` when supported;
     with ``pad16_``, the next multiple of 16 when supported; else 0."""
@@ -98,6 +110,10 @@ def compile_factors() -> dict[str, str]:
     factors = {ENV: m, MAX_ROWS_ENV: str(max_rows())}
     if pad16():
         factors[PAD16_ENV] = "1"
+    if vmem_io():
+        factors[VMEM_ENV] = "1"
+    if fast_ag():
+        factors[FAST_COLLECTIVES_ENV] = "1"
     return factors
 
 
@@ -110,6 +126,8 @@ def local_body(
     max_rows_: int,
     interpret=False,
     pad16_: bool = False,
+    vmem_io_: bool = False,
+    fast_ag_: bool = False,
 ):
     """One member's all-reduce of its [rows, hidden] partial inside shard_map.
 
@@ -135,6 +153,8 @@ def local_body(
             wire=wire,
             interpret=interpret,
             max_rows=max_rows_,
+            vmem_io=vmem_io_,
+            fast_ag=fast_ag_,
         )
     if run:
         xp = jnp.pad(x, ((0, run - rows), (0, 0)))
@@ -146,6 +166,8 @@ def local_body(
             wire=wire,
             interpret=interpret,
             max_rows=max_rows_,
+            vmem_io=vmem_io_,
+            fast_ag=fast_ag_,
         )
         return out[:rows]
     return lax.psum(x, axis)
@@ -160,6 +182,8 @@ def global_fn(
     max_rows_: int,
     interpret=False,
     pad16_: bool = False,
+    vmem_io_: bool = False,
+    fast_ag_: bool = False,
 ):
     """JAX function for the op: x [N * rows, hidden] sharded on axis 0 over
     ``mesh`` -> same layout with each member's block summed across members."""
@@ -174,6 +198,8 @@ def global_fn(
         max_rows_=max_rows_,
         interpret=interpret,
         pad16_=pad16_,
+        vmem_io_=vmem_io_,
+        fast_ag_=fast_ag_,
     )
 
     def fn(x: jax.Array) -> jax.Array:

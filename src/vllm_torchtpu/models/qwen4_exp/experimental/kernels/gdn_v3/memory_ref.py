@@ -776,6 +776,34 @@ class ExternalStateOutBufferedRef(StateOutBufferedRef):
         pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
 
 
+def can_pack_kb3(plan: config.StateSourcePlan | None) -> bool:
+    """Whether LOG-mode (conv, log, log_conv) occupy contiguous rows in one block."""
+    if (
+        plan is None
+        or plan.whole_block_dma
+        or plan.log is None
+        or plan.log_conv is None
+    ):
+        return False
+    c, lg, lc = plan.conv, plan.log, plan.log_conv
+    return (
+        c.nblocks == 1
+        and lg.nblocks == 1
+        and lc.nblocks == 1
+        and c.kb0 == lg.kb0 == lc.kb0
+        and lg.row0 == c.row0 + c.nrows
+        and lc.row0 == lg.row0 + lg.nrows
+    )
+
+
+def packed_kb3_region(plan: config.StateSourcePlan) -> config.StateRegion:
+    """Single contiguous StateRegion covering (conv, log, log_conv)."""
+    assert plan.log is not None and plan.log_conv is not None
+    c, lg, lc = plan.conv, plan.log, plan.log_conv
+    total_rows = c.nrows + lg.nrows + lc.nrows
+    return dataclasses.replace(c, nrows=total_rows, rows_used=total_rows)
+
+
 def create_allocs(
     metadata_ref: MetadataRef,
     qkv_ref: jax.Array,
@@ -787,6 +815,8 @@ def create_allocs(
     cfg: config.GDNConfig,
     conv_state_output_ref: jax.Array | None = None,
     recurrent_state_output_ref: jax.Array | None = None,
+    *,
+    pack_kb3: bool = False,
 ) -> tuple[
     pltpu.BufferedRef,
     pltpu.BufferedRef,
@@ -996,11 +1026,21 @@ def create_allocs(
             )
         else:
             payload = conv_state_ref.shape[2:]
+            conv_in_region = (
+                packed_kb3_region(plan)
+                if pack_kb3 and can_pack_kb3(plan)
+                else plan.conv
+            )
+            conv_out_region = (
+                packed_kb3_region(plan)
+                if pack_kb3 and cfg.writes_window_log and can_pack_kb3(plan)
+                else plan.conv
+            )
             conv_in_shape = (
                 cfg.seq_tile_size,
                 1,
-                plan.conv.nblocks,
-                plan.conv.nrows,
+                conv_in_region.nblocks,
+                conv_in_region.nrows,
                 *payload,
             )
             recurrent_in_shape = (
@@ -1013,8 +1053,8 @@ def create_allocs(
             conv_out_shape = (
                 cfg.seq_tile_size,
                 cfg.state_out_positions,
-                plan.conv.nblocks,
-                plan.conv.nrows,
+                conv_out_region.nblocks,
+                conv_out_region.nrows,
                 *payload,
             )
             recurrent_out_shape = (
@@ -1035,7 +1075,7 @@ def create_allocs(
         conv_in_alloc = ext_in_partial(
             spec=block_spec_partial(block_shape=conv_in_shape),
             dtype_or_type=conv_state_ref,
-            region=plan.conv,
+            region=conv_in_region if not plan.whole_block_dma else plan.conv,
         )
         recurrent_in_alloc = ext_in_partial(
             spec=block_spec_partial(block_shape=recurrent_in_shape),
@@ -1053,7 +1093,7 @@ def create_allocs(
         conv_out_alloc = ext_out_partial(
             spec=block_spec_partial(block_shape=conv_out_shape),
             dtype_or_type=conv_state_ref,
-            region=plan.conv,
+            region=conv_out_region if not plan.whole_block_dma else plan.conv,
             compact_output_ref=conv_state_output_ref,
         )
         recurrent_out_alloc = ext_out_partial(

@@ -29,20 +29,25 @@ from .ops import BF16, F32, round_up
 from .spec import ExtraInput, ModelSpec, Module, Spec, StateDecl, SwitchSlot, WeightDecl
 
 
-def k_tile(K: int, N: int, dtype: Any, bank: int) -> int:
-    """Largest 128-multiple divisor of K whose `[tk, N]` tile fits `bank` bytes."""
+def k_tile(K: int, N: int, dtype: Any, bank: int, pack: int = 1) -> int:
+    """Largest 128-multiple divisor of K whose `[tk, N]` tile fits `bank` bytes.
+
+    `pack` > 1 (a `WeightDecl.packed4` carrier of `pack` rows per row): K and
+    the result count carrier rows, while the 128-row rule applies to the
+    `pack * K` logical rows, so every tile holds whole 128-row scale blocks."""
     dt = jnp.dtype(dtype)
-    if K <= 0 or K % 128 != 0:
+    k_l = K * pack
+    if K <= 0 or k_l % 128 != 0:
         raise MegakernelConfigError(
-            f"Weight K dimension must be a positive multiple of 128, got K={K} "
-            f"(N={N}, dtype={dt})"
+            f"Weight K dimension must be a positive multiple of 128, got K={k_l} "
+            f"(N={N}, dtype={dt}, pack={pack})"
         )
     best = None
-    for tk in range(128, K + 1, 128):
-        if K % tk == 0 and pool_alias.storage_size((tk, N), dt) <= bank:
-            best = tk
+    for tk in range(128, k_l + 1, 128):
+        if k_l % tk == 0 and pool_alias.storage_size((tk // pack, N), dt) <= bank:
+            best = tk // pack
     if best is None:
-        min_bytes = pool_alias.storage_size((128, N), dt)
+        min_bytes = pool_alias.storage_size((128 // pack, N), dt)
         raise MegakernelConfigError(
             f"No 128-row tile of shape (K={K}, N={N}, dtype={dt}) fits bank={bank} "
             f"bytes (minimum 128x{N} tile requires {min_bytes} bytes)"
@@ -324,6 +329,7 @@ def plan(
             (tiles.ebank // 2 if pool_alias.dtype_bits(dt) == 4 else tiles.ebank)
             if k in dynamic_kinds
             else tiles.bank,
+            pack=8 if weight_decls[k].packed4 else 1,
         )
         for k, (K, N, dt) in kinds.items()
     }

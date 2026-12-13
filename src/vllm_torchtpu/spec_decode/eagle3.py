@@ -70,6 +70,35 @@ from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 INVALID_TOKEN_ID = -1
 
 
+def _ensure_vllm_configure_post_pass_idempotent() -> None:
+    """Ensure ``VllmBackend.configure_post_pass`` is idempotent across retries,
+    shared draft ``inductor_config`` dicts, and post-warmup dynamic shape
+    recompiles."""
+    try:
+        from vllm.compilation import backends as _vllm_backends
+    except ImportError:
+        return
+    vllm_backend_cls = getattr(_vllm_backends, "VllmBackend", None)
+    if vllm_backend_cls is None:
+        return
+    original = getattr(vllm_backend_cls, "configure_post_pass", None)
+    if original is None or getattr(
+        original, "_tpu_configure_post_pass_idempotent_patch", False
+    ):
+        return
+
+    @functools.wraps(original)
+    def configure_post_pass(self, *args, **kwargs):
+        inductor_cfg = getattr(self, "inductor_config", None)
+        if isinstance(inductor_cfg, dict):
+            inductor_cfg.pop("pre_grad_custom_pass", None)
+            inductor_cfg.pop("inductor_pre_grad_custom_pass", None)
+        return original(self, *args, **kwargs)
+
+    configure_post_pass._tpu_configure_post_pass_idempotent_patch = True  # type: ignore[attr-defined]
+    vllm_backend_cls.configure_post_pass = configure_post_pass
+
+
 def _static_shape_args(fn):
     """Strip dynamo dynamic-dim marks from a compiled region's tensor args.
 
@@ -299,6 +328,38 @@ if TYPE_CHECKING:
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 logger = init_logger(__name__)
+
+# q38 DLF (default off): stream only the MTP draft's checkpoint tensors.
+_Q38_DLF_KEY = "VLLM_TPU_Q38_DLF"
+
+
+@contextlib.contextmanager
+def _q38_dlf_draft_filter(method):
+    """Engage the Exos runai loader's per-tensor MTP filter for the draft load only."""
+    import builtins
+
+    if not envs.VLLM_TPU_Q38_DLF or method != "mtp":
+        yield
+        return
+    prev = getattr(builtins, "_EXOS_MODEL_LOAD_FILTER", None)
+    if prev is not None:
+        logger.warning(
+            "q38 DLF NOT ENGAGED: an Exos load filter is already active (%r).",
+            prev,
+        )
+        yield
+        return
+    builtins._EXOS_MODEL_LOAD_FILTER = (True, (), None, None)
+    logger.info(
+        "q38 DLF ENGAGED: the %s draft load streams only mtp.*, embed_tokens and "
+        "lm_head checkpoint tensors (%s=1).",
+        method,
+        _Q38_DLF_KEY,
+    )
+    try:
+        yield
+    finally:
+        builtins._EXOS_MODEL_LOAD_FILTER = prev
 
 
 def _collect_topk_indices_buffers(mtp_model) -> list[torch.Tensor]:
@@ -1289,6 +1350,7 @@ class Eagle3Proposer:
 
     def _load_draft_model(self, target_model: torch.nn.Module | None = None) -> None:
         logger.info("Loading %s draft model...", self.speculative_config.method)
+        _ensure_vllm_configure_post_pass_idempotent()
         model_loader = get_model_loader(self.vllm_config.load_config)
         # Tag the draft compile with "eagle_head" so its torch.compile cache
         # lives in a separate prefix from the target's "backbone" prefix.
@@ -1301,9 +1363,13 @@ class Eagle3Proposer:
         draft_model_config = copy.copy(self.speculative_config.draft_model_config)
         draft_model_config.runner_type = "draft"
         draft_compilation_config = copy.copy(self.vllm_config.compilation_config)
-        draft_compilation_config.inductor_compile_config = copy.copy(
-            self.vllm_config.compilation_config.inductor_compile_config
-        )
+        draft_compilation_config.inductor_compile_config = {
+            k: v
+            for k, v in dict(
+                self.vllm_config.compilation_config.inductor_compile_config or {}
+            ).items()
+            if k not in ("pre_grad_custom_pass", "inductor_pre_grad_custom_pass")
+        }
         draft_compilation_config.inductor_compile_config["_vllm_model_tag"] = (
             "eagle_head"
         )
@@ -1316,6 +1382,7 @@ class Eagle3Proposer:
             ),
             set_current_vllm_config(self.draft_vllm_config),
             draft_tp1_ctx,
+            _q38_dlf_draft_filter(self.speculative_config.method),
         ):
             if (
                 target_model is not None

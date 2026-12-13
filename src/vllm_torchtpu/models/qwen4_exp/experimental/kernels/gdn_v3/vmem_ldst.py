@@ -718,3 +718,121 @@ def load_activation_as_large(
         a_large = jnp.expand_dims(load_compact_to_large(a_vmem_ref), axis=1)
 
     return q_large, k_large, v_large, b_large, a_large
+
+
+def load_conv_and_init_recurrent_vhead_tile(
+    metadata_ref: memory_ref.MetadataRef,
+    p_id: jax.Array,
+    conv_state_in_slot_ref: jax.Ref,
+    recurrent_in_slot_ref: jax.Ref,
+    carry_conv_scratch_ref: jax.Ref,
+    carry_recurrent_scratch_ref: jax.Ref,
+    cfg: config.GDNConfig,
+) -> tuple[jax.Array, jax.Array]:
+    """Loads `prev_conv_state` and initializes `carry_recurrent_scratch_ref`
+    without materializing a full `[seq, num_v_heads, d_k, d_v]` VREG tensor."""
+    assert not cfg.is_window_log
+    vt = cfg.vhead_tile
+    assert vt > 0
+
+    real_sizes_list = []
+    prev_conv_list = []
+    per_head_pool = (
+        cfg.state_plan is not None
+        and supports_head_states(
+            recurrent_in_slot_ref.shape[3:], recurrent_in_slot_ref.dtype, cfg
+        )
+    )
+
+    for idx in range(cfg.seq_tile_size):
+        s_idx = metadata_ref.p_id_to_s_idx[p_id, idx]
+        real_sizes = metadata_ref.p_id_to_r_size[p_id, idx]
+        is_first_tile = metadata_ref.p_id_is_first_tile[p_id, idx]
+        has_initial_state = metadata_ref.s_idx_has_initial_state[s_idx]
+
+        if cfg.state_plan is None:
+            loaded_conv = _load_conv_state(conv_state_in_slot_ref, cfg, idx)
+            prev_conv = jnp.where(has_initial_state, loaded_conv, 0)
+            prev_conv = jnp.where(is_first_tile, prev_conv, carry_conv_scratch_ref[idx])
+
+            @pl.when(is_first_tile)
+            def _(idx=idx, has_initial_state=has_initial_state):
+                for v0 in range(0, cfg.num_v_heads, vt):
+                    v1 = v0 + vt
+                    grp = recurrent_in_slot_ref[idx, 0, v0:v1].astype(jnp.float32)
+                    carry_recurrent_scratch_ref[idx, v0:v1] = jnp.where(
+                        has_initial_state, grp, 0.0
+                    )
+        else:
+
+            @pl.when(is_first_tile)
+            def _(
+                idx=idx,
+                has_initial_state=has_initial_state,
+                per_head_pool=per_head_pool,
+            ):
+                loaded_conv = _load_conv_state(conv_state_in_slot_ref, cfg, idx)
+                carry_conv_scratch_ref[idx] = jnp.where(
+                    has_initial_state, loaded_conv, 0
+                )
+                if per_head_pool:
+                    zero_head = jnp.zeros(
+                        (cfg.kq_head_dim, cfg.v_head_dim), jnp.float32
+                    )
+                    for h in range(cfg.num_v_heads):
+                        h_state = load_state_head(recurrent_in_slot_ref, cfg, idx, h)
+                        carry_recurrent_scratch_ref[idx, h] = jnp.where(
+                            has_initial_state, h_state, zero_head
+                        )
+                else:
+                    loaded_rec = _load_recurrent_state(recurrent_in_slot_ref, cfg, idx)
+                    carry_recurrent_scratch_ref[idx] = jnp.where(
+                        has_initial_state, loaded_rec, 0
+                    )
+
+            prev_conv = carry_conv_scratch_ref[idx]
+
+        real_sizes_list.append(real_sizes)
+        prev_conv_list.append(prev_conv)
+
+    return jnp.stack(real_sizes_list, axis=0), jnp.stack(prev_conv_list, axis=0)
+
+
+def load_head_group_as_large(
+    qkv_vmem_ref: jax.Ref,
+    cfgs: config.GDNConfig,
+    kq0: int,
+    sub_kq: int,
+    v0: int,
+    vt: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Loads `(q_g, k_g, v_g)` in large layout for one `(sub_kq, vt)` head group."""
+    num_lanes = pltpu.get_tpu_info().num_lanes
+    kq_lanes_per_head = cfgs.kq_head_dim // num_lanes
+    v_lanes_per_head = cfgs.v_head_dim // num_lanes
+    total_kq_lanes = cfgs.num_kq_heads * kq_lanes_per_head
+
+    q_lane_off = kq0 * kq_lanes_per_head
+    k_lane_off = total_kq_lanes + kq0 * kq_lanes_per_head
+    v_lane_off = 2 * total_kq_lanes + v0 * v_lanes_per_head
+
+    q_list = []
+    k_list = []
+    v_list = []
+    for idx in range(cfgs.seq_tile_size):
+        qkv_slot = qkv_vmem_ref.at[idx]
+        q_list.append(
+            load_strided_heads(qkv_slot, sub_kq, cfgs.kq_head_dim, q_lane_off)
+        )
+        k_list.append(
+            load_strided_heads(qkv_slot, sub_kq, cfgs.kq_head_dim, k_lane_off)
+        )
+        v_list.append(
+            load_strided_heads(qkv_slot, vt, cfgs.v_head_dim, v_lane_off)
+        )
+    return (
+        jnp.stack(q_list, axis=0),
+        jnp.stack(k_list, axis=0),
+        jnp.stack(v_list, axis=0),
+    )
+

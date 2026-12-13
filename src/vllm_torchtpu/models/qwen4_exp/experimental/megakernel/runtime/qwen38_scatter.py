@@ -32,7 +32,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_gdn_pool import (
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_gdn_pool import (  # noqa: E501
     CONV_ROWS,
     SSM_BLOCKS,
     SSM_ROWS,
@@ -94,7 +94,53 @@ def scatter_gdn_ckpts_fast(
     """
     NL, NS, T = write_blocks.shape
     n = NL * NS * T
-    if ring is None and prefetch is None and envs.VLLM_TPU_MK_SCATTER_DEEP and n >= DEEP_MIN_CKPTS:
+    vh, KD, VD, QKV = layout.n_v, layout.d_k, layout.d_v, layout.conv_dim
+    rec = rec_ckpt.reshape(n, vh, KD, VD)  # row block (l, s, t), [layout: (s*T+t)*vh]
+    # The conv window of checkpoint (l, s, t) is history rows t+1 .. t+3 of
+    # conv[l, s]; the kernel loads the request's history and cuts the window.
+    row52_fast = bool(getattr(envs, "VLLM_TPU_MK_ROW52_HC_SEG_SCATTER", False))
+    row53_fast = bool(getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW53_FAST", False))
+    bs4_fast = (
+        (bool(getattr(envs, "VLLM_TPU_MK_WHOLESTEP_BS4_FAST", False)) or row52_fast)
+        and n > 0
+        and int(NS * T) <= (32 if row52_fast else 16)
+    )
+    bf16_max_rows = 16
+    bf16_trim = (
+        bool(envs.VLLM_TPU_MK_SCATTER_BF16_TRIM)
+        or (bs4_fast and int(NS * T) <= bf16_max_rows)
+    ) and n > 0
+    conv = conv_ckpt if bf16_trim else conv_ckpt.astype(jnp.float32)
+    HR = conv.shape[2]
+    assert conv.shape[:2] == (NL, NS) and HR >= T + 3, (conv.shape, (NL, NS, T))
+    dual_core = (
+        bool(envs.VLLM_TPU_MK_SCATTER_DUAL_CORE)
+        and n > 0
+        and not ((bs4_fast and n <= 528) or (row53_fast and int(NS * T) <= 8))
+    )
+    chunk = ((NL * NS + 1) // 2) * T
+    max_per_core = min(n, chunk)
+    max_slots = max(1, max_per_core if dual_core else n)
+    if dual_core and ring is None and prefetch is None:
+        pool_row_bytes = (
+            int(pool.shape[2] * pool.shape[3] * pool.shape[4])
+            * jnp.dtype(pool.dtype).itemsize
+        )
+        conv_itemsize = jnp.dtype(conv.dtype).itemsize if bf16_trim else 4
+        slot_bytes = (
+            vh * KD * VD * jnp.dtype(rec.dtype).itemsize
+            + HR * QKV * conv_itemsize
+            + (SSM_BLOCKS * SSM_ROWS + CONV_ROWS) * pool_row_bytes
+        )
+        max_ring_vmem = max(RING, (15 << 20) // max(1, slot_bytes))
+        ring = min(DEEP_RING, max_ring_vmem, max(RING, max_per_core))
+        prefetch = min(DEEP_PREFETCH, max(1, min(max_per_core - 1, ring - 1)))
+    if (
+        ring is None
+        and prefetch is None
+        and envs.VLLM_TPU_MK_SCATTER_DEEP
+        and n >= DEEP_MIN_CKPTS
+    ):
         ring, prefetch = DEEP_RING, DEEP_PREFETCH
     if ring is None and prefetch is None:
         ring, prefetch = (
@@ -103,20 +149,44 @@ def scatter_gdn_ckpts_fast(
     RING_ = RING if ring is None else ring
     P = 1 if prefetch is None else prefetch
     assert 1 <= P < RING_, (prefetch, ring)
-    vh, KD, VD, QKV = layout.n_v, layout.d_k, layout.d_v, layout.conv_dim
-    rec = rec_ckpt.reshape(n, vh, KD, VD)  # row block (l, s, t), [layout: (s*T+t)*vh]
-    # The conv window of checkpoint (l, s, t) is history rows t+1 .. t+3 of
-    # conv[l, s]; the kernel loads the request's history and cuts the window.
-    conv = conv_ckpt.astype(jnp.float32)
-    HR = conv.shape[2]
-    assert conv.shape[:2] == (NL, NS) and HR >= T + 3, (conv.shape, (NL, NS, T))
     ids = write_blocks.reshape(-1).astype(jnp.int32)
+    has_any = jnp.any(ids != 0).reshape(1).astype(jnp.int32) if bs4_fast else None
     per = QKV // 256
     f8 = pool.dtype
 
-    def kernel(
-        ids_ref, rec_ref, conv_ref, pool_in, pool_out, vin, cin, vout, cout, sin, sout
-    ):
+    def kernel(*k_args):
+        if bs4_fast:
+            (
+                ids_ref,
+                has_any_ref,
+                rec_ref,
+                conv_ref,
+                pool_in,
+                pool_out,
+                vin,
+                cin,
+                vout,
+                cout,
+                sin,
+                sout,
+                *extra_scratch,
+            ) = k_args
+        else:
+            (
+                ids_ref,
+                rec_ref,
+                conv_ref,
+                pool_in,
+                pool_out,
+                vin,
+                cin,
+                vout,
+                cout,
+                sin,
+                sout,
+                *extra_scratch,
+            ) = k_args
+            has_any_ref = None
         del pool_in
 
         def out_copies(slot, m):
@@ -146,38 +216,35 @@ def scatter_gdn_ckpts_fast(
                 ),
             )
 
-        for k in range(min(P, n)):
-            for c in in_copies(k, k):
-                c.start()
-
-        def body(i, carry):
-            slot = lax.rem(i, RING_)
-            ahead = i + P
-            nslot = lax.rem(ahead, RING_)
-
-            # Slot `nslot` is reused by checkpoint i + P: its write from
-            # i + P - RING must have landed before the prefetch overwrites it.
-            prev = ids_ref[jnp.clip(ahead - RING_, 0, n - 1)]
-
-            @pl.when((ahead >= RING_) & (ahead < n + RING_) & (prev != 0))
-            def _():
-                for c in out_copies(nslot, prev):
-                    c.wait()
-
-            @pl.when(ahead < n)
-            def _():
-                for c in in_copies(jnp.minimum(ahead, n - 1), nslot):
-                    c.start()
-
-            for c in in_copies(i, slot):
-                c.wait()
+        def convert_slot(slot, g):
             vals = vin[slot].astype(jnp.float32).reshape(vh * KD, VD)
             rows = vals.shape[0] // SSM_BLOCKS
             for j in range(SSM_BLOCKS):
                 _store_typed(
                     vout.at[slot, j], vals[j * rows : (j + 1) * rows], interpret
                 )
-            t = lax.rem(i, T)
+            t = lax.rem(g, T)
+            if bf16_trim:
+                c_slot = cin[slot].astype(jnp.float32)
+                for tt in range(T):
+
+                    @pl.when(t == tt)
+                    def _(tt=tt):
+                        crow = jnp.concatenate(
+                            [
+                                c_slot[
+                                    tt + 1 + r : tt + 2 + r,
+                                    c * 256 : (c + 1) * 256,
+                                ]
+                                for r in range(3)
+                                for c in range(per)
+                            ]
+                            + [jnp.zeros((CONV_ROWS - 3 * per, 256), jnp.float32)],
+                            axis=0,
+                        )
+                        _store_typed(cout.at[slot], crow, interpret)
+
+                return
             # One branch per t, so the window's unaligned sublane offset is static.
             for tt in range(T):
 
@@ -196,45 +263,229 @@ def scatter_gdn_ckpts_fast(
                     )
                     _store_typed(cout.at[slot], crow, interpret)
 
-            @pl.when(ids_ref[i] != 0)
-            def _():
-                for c in out_copies(slot, ids_ref[i]):
+        if bf16_trim:
+
+            def _run_trim():
+                act_ref = extra_scratch[0]
+                if dual_core:
+                    pid = pl.program_id(0)
+                    start = jnp.asarray(pid * chunk, jnp.int32)
+                    end = jnp.minimum(jnp.int32(n), start + jnp.int32(chunk))
+                    cnt = jnp.maximum(jnp.int32(0), end - start)
+                else:
+                    start = jnp.int32(0)
+                    cnt = jnp.int32(n)
+
+                def compact_body(loc, w):
+                    g = jnp.asarray(start + loc, jnp.int32)
+                    act_ref[jnp.minimum(w, jnp.int32(max_slots - 1))] = g
+                    return w + (ids_ref[g] != 0).astype(jnp.int32)
+
+                act_cnt = lax.fori_loop(jnp.int32(0), cnt, compact_body, jnp.int32(0))
+
+                for k in range(min(P, max_slots)):
+
+                    @pl.when(k < act_cnt)
+                    def _(k=k):
+                        gk = act_ref[k]
+                        for c in in_copies(gk, k):
+                            c.start()
+
+                def body_trim(loc, carry):
+                    slot = lax.rem(loc, RING_)
+                    ahead = loc + P
+                    nslot = lax.rem(ahead, RING_)
+
+                    @pl.when(ahead >= RING_)
+                    def _():
+                        pidx = jnp.clip(ahead - RING_, 0, max_slots - 1)
+                        pg = act_ref[pidx]
+                        pm = ids_ref[jnp.clip(pg, 0, n - 1)]
+                        for c in out_copies(nslot, pm):
+                            c.wait()
+
+                    @pl.when(ahead < act_cnt)
+                    def _():
+                        ag = act_ref[jnp.minimum(ahead, max_slots - 1)]
+                        for c in in_copies(ag, nslot):
+                            c.start()
+
+                    g = act_ref[loc]
+                    for c in in_copies(g, slot):
+                        c.wait()
+                    convert_slot(slot, g)
+                    for c in out_copies(slot, ids_ref[g]):
+                        c.start()
+
+                    return carry
+
+                lax.fori_loop(jnp.int32(0), act_cnt, body_trim, jnp.int32(0))
+
+                def drain_trim(loc, carry):
+                    g = act_ref[loc]
+                    slot = lax.rem(loc, RING_)
+                    for c in out_copies(slot, ids_ref[g]):
+                        c.wait()
+                    return carry
+
+                drain_start = jnp.maximum(jnp.int32(0), act_cnt - RING_ + P)
+                lax.fori_loop(drain_start, act_cnt, drain_trim, jnp.int32(0))
+
+            if bs4_fast:
+                pl.when(has_any_ref[0] != 0)(_run_trim)
+            else:
+                _run_trim()
+            return
+
+        def _run_full():
+            if dual_core:
+                pid = pl.program_id(0)
+                start = pid * chunk
+                end = jnp.minimum(n, start + chunk)
+                cnt = jnp.maximum(0, end - start)
+
+                for k in range(min(P, max_per_core)):
+
+                    @pl.when(k < cnt)
+                    def _(k=k):
+                        gk = jnp.minimum(start + k, n - 1)
+
+                        @pl.when(ids_ref[gk] != 0)
+                        def _():
+                            for c in in_copies(gk, k):
+                                c.start()
+
+                def body_dual(loc, carry):
+                    g = start + loc
+                    slot = lax.rem(loc, RING_)
+                    ahead = loc + P
+                    nslot = lax.rem(ahead, RING_)
+                    prev = ids_ref[jnp.clip(start + ahead - RING_, 0, n - 1)]
+
+                    @pl.when((ahead >= RING_) & (ahead < cnt + RING_) & (prev != 0))
+                    def _():
+                        for c in out_copies(nslot, prev):
+                            c.wait()
+
+                    ag = jnp.minimum(start + ahead, n - 1)
+
+                    @pl.when((ahead < cnt) & (ids_ref[ag] != 0))
+                    def _():
+                        for c in in_copies(ag, nslot):
+                            c.start()
+
+                    @pl.when(ids_ref[g] != 0)
+                    def _():
+                        for c in in_copies(g, slot):
+                            c.wait()
+                        convert_slot(slot, g)
+                        for c in out_copies(slot, ids_ref[g]):
+                            c.start()
+
+                    return carry
+
+                lax.fori_loop(0, cnt, body_dual, 0)
+
+                def drain_dual(loc, carry):
+                    g = start + loc
+                    slot = lax.rem(loc, RING_)
+
+                    @pl.when(ids_ref[g] != 0)
+                    def _():
+                        for c in out_copies(slot, ids_ref[g]):
+                            c.wait()
+
+                    return carry
+
+                lax.fori_loop(jnp.maximum(0, cnt - RING_ + P), cnt, drain_dual, 0)
+                return
+
+            for k in range(min(P, n)):
+                for c in in_copies(k, k):
                     c.start()
 
-            return carry
+            def body(i, carry):
+                slot = lax.rem(i, RING_)
+                ahead = i + P
+                nslot = lax.rem(ahead, RING_)
 
-        lax.fori_loop(0, n, body, 0)
-        # Writes not yet waited on: the last RING - P checkpoints (the loop waits
-        # for i + P - RING when it reuses a slot).
-        for k in range(max(0, n - RING_ + P), n):
+                # Slot `nslot` is reused by checkpoint i + P: its write from
+                # i + P - RING must have landed before the prefetch overwrites it.
+                prev = ids_ref[jnp.clip(ahead - RING_, 0, n - 1)]
 
-            @pl.when(ids_ref[k] != 0)
-            def _(k=k):
-                for c in out_copies(k % RING_, ids_ref[k]):
+                @pl.when((ahead >= RING_) & (ahead < n + RING_) & (prev != 0))
+                def _():
+                    for c in out_copies(nslot, prev):
+                        c.wait()
+
+                @pl.when(ahead < n)
+                def _():
+                    for c in in_copies(jnp.minimum(ahead, n - 1), nslot):
+                        c.start()
+
+                for c in in_copies(i, slot):
                     c.wait()
+                convert_slot(slot, i)
+
+                @pl.when(ids_ref[i] != 0)
+                def _():
+                    for c in out_copies(slot, ids_ref[i]):
+                        c.start()
+
+                return carry
+
+            lax.fori_loop(0, n, body, 0)
+            # Writes not yet waited on: the last RING - P checkpoints (the loop waits
+            # for i + P - RING when it reuses a slot).
+            for k in range(max(0, n - RING_ + P), n):
+
+                @pl.when(ids_ref[k] != 0)
+                def _(k=k):
+                    for c in out_copies(k % RING_, ids_ref[k]):
+                        c.wait()
+
+        if bs4_fast:
+            pl.when(has_any_ref[0] != 0)(_run_full)
+        else:
+            _run_full()
 
     any_ = pltpu.HBM
-    return pl.pallas_call(
+    call_kw: dict[str, Any] = {}
+    if dual_core:
+        call_kw["compiler_params"] = pltpu.CompilerParams(
+            dimension_semantics=("parallel",)
+        )
+    scratch_shapes: list[Any] = [
+        pltpu.VMEM((RING_, vh, KD, VD), rec.dtype),
+        pltpu.VMEM((RING_, HR, QKV), conv.dtype if bf16_trim else jnp.float32),
+        pltpu.VMEM((RING_, SSM_BLOCKS, SSM_ROWS) + tuple(pool.shape[2:]), f8),
+        pltpu.VMEM((RING_, CONV_ROWS) + tuple(pool.shape[2:]), f8),
+        pltpu.SemaphoreType.DMA((RING_, 2)),
+        pltpu.SemaphoreType.DMA((RING_, SSM_BLOCKS + 1)),
+    ]
+    if bf16_trim:
+        scratch_shapes.append(pltpu.SMEM((max_slots,), jnp.int32))
+    n_scalars = 2 if bs4_fast else 1
+    pcall = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1,
-            grid=(),
+            num_scalar_prefetch=n_scalars,
+            grid=(2,) if dual_core else (),
             in_specs=[
                 pl.BlockSpec(memory_space=any_),
                 pl.BlockSpec(memory_space=any_),
                 pl.BlockSpec(memory_space=any_),
             ],
             out_specs=pl.BlockSpec(memory_space=any_),
-            scratch_shapes=[
-                pltpu.VMEM((RING_, vh, KD, VD), rec.dtype),
-                pltpu.VMEM((RING_, HR, QKV), jnp.float32),
-                pltpu.VMEM((RING_, SSM_BLOCKS, SSM_ROWS) + tuple(pool.shape[2:]), f8),
-                pltpu.VMEM((RING_, CONV_ROWS) + tuple(pool.shape[2:]), f8),
-                pltpu.SemaphoreType.DMA((RING_, 2)),
-                pltpu.SemaphoreType.DMA((RING_, SSM_BLOCKS + 1)),
-            ],
+            scratch_shapes=scratch_shapes,
         ),
         out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
-        input_output_aliases={3: 0},
+        input_output_aliases={n_scalars + 2: 0},
         interpret=interpret,
-    )(ids, rec, conv, pool)
+        **call_kw,
+    )
+    return (
+        pcall(ids, has_any, rec, conv, pool)
+        if bs4_fast
+        else pcall(ids, rec, conv, pool)
+    )

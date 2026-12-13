@@ -132,10 +132,13 @@ SCHED_LOOKAHEAD_MIB = 64
 ONEPASS_ROWS = 320
 
 
-def wide_applies(tokens: int, min_rows: int = 0) -> bool:
+def wide_applies(
+    tokens: int, min_rows: int = 0, max_rows: int = MAX_TOKENS
+) -> bool:
     """Whether ``tokens`` rows run this kernel (a concrete count)."""
     floor = min_rows if min_rows > 0 else MIN_TOKENS
-    return floor <= tokens <= MAX_TOKENS and tokens % ROW_UNIT == 0
+    cap = max_rows if max_rows > 0 else MAX_TOKENS
+    return floor <= tokens <= cap and tokens % ROW_UNIT == 0
 
 
 def row_blocks(tokens: int, max_rows: int = BLOCK_ROWS) -> tuple:
@@ -624,6 +627,7 @@ def hc_decode_mix_wide(
     sched_dma: bool = False,
     sched_onepass: bool = False,
     min_rows: int = 0,
+    max_rows: int = MAX_TOKENS,
 ):
     """``hc_decode.hc_decode_mix`` for ``wide_applies`` row counts.
 
@@ -665,6 +669,7 @@ def hc_decode_mix_wide(
         sched_dma=sched_dma,
         sched_onepass=sched_onepass,
         min_rows=int(min_rows),
+        max_rows=int(max_rows),
     )
 
 
@@ -698,6 +703,7 @@ def kernel_name(
         "sched_dma",
         "sched_onepass",
         "min_rows",
+        "max_rows",
     ),
 )
 def _hc_decode_mix_wide(
@@ -720,6 +726,7 @@ def _hc_decode_mix_wide(
     sched_dma=False,
     sched_onepass=False,
     min_rows=0,
+    max_rows=MAX_TOKENS,
 ):
     tokens, width = x.shape
     lowrank = down.shape[0]
@@ -734,10 +741,11 @@ def _hc_decode_mix_wide(
 
     # Without the injection gate there is nothing to fold: mode 1 unchanged.
     fold = bool(fold) and inject
+    cap = max_rows if max_rows > 0 else MAX_TOKENS
     if (
         mode not in MODES
         or timing not in TIMINGS
-        or not wide_applies(tokens, min_rows)
+        or not wide_applies(tokens, min_rows, cap)
         or width != branches * hidden
         or hidden % CHUNK
         or weight.shape != (width,)
@@ -756,7 +764,7 @@ def _hc_decode_mix_wide(
     ):
         raise ValueError(
             "HC decode mix (wide) requires BF16 rows that are a multiple of 16 "
-            f"in [{MIN_TOKENS}, {MAX_TOKENS}] and mode 1, 2 or 3"
+            f"in [{MIN_TOKENS}, {cap}] and mode 1, 2 or 3"
         )
 
     if sched_dma or sched_onepass:
@@ -870,6 +878,7 @@ def hc_decode_mix_wide_auto(
     fold=False,
     sched=False,
     min_rows=0,
+    max_rows=MAX_TOKENS,
 ):
     """``hc_decode_mix_wide`` where ``wide_applies``, else ``hc_decode_mix``.
 
@@ -887,7 +896,7 @@ def hc_decode_mix_wide_auto(
         prev_injection=prev_injection,
         interpret=interpret,
     )
-    if wide_applies(x.shape[0], min_rows):
+    if wide_applies(x.shape[0], min_rows, max_rows):
         if sched:
             kwargs.update(sched_dma=True, sched_onepass=True)
         return hc_decode_mix_wide(
@@ -899,6 +908,7 @@ def hc_decode_mix_wide_auto(
             mode=mode,
             fold=fold,
             min_rows=min_rows,
+            max_rows=max_rows,
             **kwargs,
         )
     return hc_decode_mix(

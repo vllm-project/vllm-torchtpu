@@ -46,6 +46,7 @@ from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
 from . import envs
 from .kernels.adaptive_fused_moe import vllm_adapter as adaptive_moe
 from .kernels.nonep_moe import vllm_adapter as nonep_moe
+from .ops.router_topk_fast import route_with_fast_topk
 
 SEQUENCE_PARALLEL_OP_ATTR = adaptive_moe.FUSED_MOE_EP_SP_OP_ATTR
 
@@ -79,10 +80,19 @@ def _nonep_moe_config() -> nonep_moe.NonepMoEConfig:
         onehot_permute_threshold=envs.ONEHOT_MOE_PERMUTE_THRESHOLD,
         dense_expert_threshold=envs.TPU_MOE_DENSE_EXPERT_THRESHOLD,
     )
-    if "dispatch_chunks" in _NONEP_MOE_CONFIG_FIELDS:
+    config_fields = _NONEP_MOE_CONFIG_FIELDS
+    if "dispatch_chunks" in config_fields:
         kwargs["dispatch_chunks"] = dispatch_chunks
-    if "combine_presorted" in _NONEP_MOE_CONFIG_FIELDS:
+    if "combine_presorted" in config_fields:
         kwargs["combine_presorted"] = combine_presorted
+    if "fp4_w4a8" in config_fields:
+        kwargs["fp4_w4a8"] = envs.TPU_MOE_NONEP_FP4_W4A8
+    if "sorted_counts" in config_fields:
+        kwargs["sorted_counts"] = envs.TPU_MOE_NONEP_SORTED_COUNTS
+    if "compact_prefill" in config_fields:
+        kwargs["compact_prefill"] = envs.TPU_MOE_NONEP_COMPACT_PREFILL
+    if "fast_fp8_pack" in config_fields:
+        kwargs["fast_fp8_pack"] = envs.TPU_MOE_NONEP_FAST_FP8_PACK
     return nonep_moe.NonepMoEConfig(**kwargs)
 
 
@@ -144,6 +154,9 @@ class Qwen4ExpFp8MoEMethod(VllmFp8MoEMethodTPU):
         )
         # pyrefly: ignore[bad-argument-type]
         adaptive_moe.prebuild_sequence_parallel_variant(self, layer, **kwargs)
+        if _is_fp4(layer):
+            # FP4 scales are per contraction block, never per channel.
+            return
         # MOE_ADAPTIVE_2D_CHANNEL_SCALES: [E, N] copies of the per-channel scales.
         adaptive_moe.cache_channel_scales_2d(
             layer,
@@ -193,12 +206,21 @@ class Qwen4ExpFp8MoEMethod(VllmFp8MoEMethodTPU):
             assert activation_str is not None, (
                 "[moe] process_weights_after_loading did not run for this layer"
             )
-            topk_weights, topk_ids = moe_routing.route(
-                layer,
-                x,
-                router_logits,
-                topk_weights_float32=self._tpu_topk_weights_float32,
-            )
+            if envs.VLLM_TPU_ROUTER_TOPK_FAST:
+                topk_weights, topk_ids = route_with_fast_topk(
+                    layer,
+                    x,
+                    router_logits,
+                    topk_weights_float32=self._tpu_topk_weights_float32,
+                    fallback_route_fn=moe_routing.route,
+                )
+            else:
+                topk_weights, topk_ids = moe_routing.route(
+                    layer,
+                    x,
+                    router_logits,
+                    topk_weights_float32=bool(self._tpu_topk_weights_float32),
+                )
             skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
             if skip_padded_tokens:
                 topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
@@ -233,6 +255,11 @@ class Qwen4ExpFp8MoEMethod(VllmFp8MoEMethodTPU):
         return super().apply_monolithic(layer, x, router_logits, input_ids)
 
 
+def _is_fp4(layer: torch.nn.Module) -> bool:
+    w = getattr(layer, "w13_weight", None)
+    return w is not None and w.dtype == torch.float4_e2m1fn_x2
+
+
 def own_moe_layer(
     routed_experts: torch.nn.Module,
     *,
@@ -247,6 +274,14 @@ def own_moe_layer(
     if type(method) is not VllmFp8MoEMethodTPU:
         return False
     method.__class__ = Qwen4ExpFp8MoEMethod
+    if envs.QWEN4_EXP_MOE_FP4:
+        # Native FP4 experts: W4A16 GMM (prefill), FP4 adaptive fused EP, and
+        # the megakernel's fp4 expert form (MoEModule weight_dtypes e13/e2 =
+        # fp4); the FP8 fused decode kernel declines FP4 layers.
+        method.moe_requant_override = (
+            "float4_e2m1fn",
+            int(envs.QWEN4_EXP_MOE_FP4_BLOCK),
+        )
     # The served reference's MOE_ADAPTIVE_AG_LEAD_AXIS (default off).
     setattr(
         routed_experts, adaptive_moe.AG_LEAD_AXIS_ATTR, envs.MOE_ADAPTIVE_AG_LEAD_AXIS

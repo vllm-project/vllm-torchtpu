@@ -96,6 +96,7 @@ from vllm_torchtpu.compilation import l6_aotskip as _l6_aot
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.core import l6_ab as _l6_ab
+from vllm_torchtpu.core import l6_envcache as _l6_envcache
 from vllm_torchtpu.core import newreq_blkarr
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
@@ -229,6 +230,7 @@ from vllm_torchtpu.runner import l4_samp2 as _l4_samp2
 from vllm_torchtpu.runner import l4_vpshost as _l4_vpshost
 from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 from vllm_torchtpu.runner import l6_prep_short as _l6_pshort
+from vllm_torchtpu.runner import l6_ptrims as _l6_ptrims
 from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
 from vllm_torchtpu.runner import l6_steady as _l6_steady
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
@@ -3257,16 +3259,19 @@ class TPUModelRunner(GPUModelRunner):
             indices = zeros_h2d_source(self, target_num_reqs)
         req_ids = self.input_batch.req_ids
         num_live = max(0, min(num_reqs, len(req_ids) - start_index))
-        for i in range(num_live):
-            req_id = req_ids[start_index + i]
-            assert req_id is not None
-            slot = self._mamba_slot_by_req_id.get(req_id)
-            if slot is None:
-                # The scheduler bounds running requests by max_num_reqs;
-                # preempted owners release their slots in _update_states.
-                slot = self._free_mamba_slots.pop()
-                self._mamba_slot_by_req_id[req_id] = slot
-            indices[i] = slot
+        if _l6_ab.ACTIVE and _l6_ptrims.on(self):
+            _l6_ptrims.mamba_slots(self, indices, start_index, num_live)
+        else:
+            for i in range(num_live):
+                req_id = req_ids[start_index + i]
+                assert req_id is not None
+                slot = self._mamba_slot_by_req_id.get(req_id)
+                if slot is None:
+                    # The scheduler bounds running requests by max_num_reqs;
+                    # preempted owners release their slots in _update_states.
+                    slot = self._free_mamba_slots.pop()
+                    self._mamba_slot_by_req_id[req_id] = slot
+                indices[i] = slot
         if reuse_slot is not None:
             return _decode_carry.reuse_upload(self, reuse_slot, indices, "mamba")
         return stage_h2d_upload(self, indices)
@@ -5314,6 +5319,7 @@ class TPUModelRunner(GPUModelRunner):
             is not None
         ):
             return short
+        l6pt = _l6_ptrims.begin(self) if _l6_ab.ACTIVE else None
 
         # Get the number of scheduled tokens for each request.
         use_max_model_len = self.most_model_len is None
@@ -5405,6 +5411,15 @@ class TPUModelRunner(GPUModelRunner):
                 0,
                 torch.from_numpy(token_indices),
                 out=self.input_ids_cpu[:num_reqs],
+            )
+        elif l6pt is not None:
+            _l6_ptrims.tokens(
+                self,
+                l6pt,
+                start_index,
+                num_reqs,
+                num_scheduled_tokens_per_req,
+                int(total_num_scheduled_tokens),
             )
         else:
             # General path: mixed prefill + decode.
@@ -5872,12 +5887,22 @@ class TPUModelRunner(GPUModelRunner):
             # the RPA tensor built above so both fields always come from the
             # same base tensor, matching the traced graph structure.
             combined = self._combined_request_distribution_cpu
-            combined[0] = chunk_num_decode
-            combined[1] = chunk_num_decode
-            combined[2] = num_reqs
-            combined[3] = chunk_num_windowed
-            combined[4] = chunk_num_windowed
-            combined[5] = num_reqs
+            if l6pt is not None:
+                _l6_ptrims.comb(
+                    self,
+                    l6pt,
+                    combined,
+                    chunk_num_decode,
+                    chunk_num_windowed,
+                    num_reqs,
+                )
+            else:
+                combined[0] = chunk_num_decode
+                combined[1] = chunk_num_decode
+                combined[2] = num_reqs
+                combined[3] = chunk_num_windowed
+                combined[4] = chunk_num_windowed
+                combined[5] = num_reqs
             if getattr(self, "_fast_token_substitution", False):
                 chunk_comb_key = (chunk_num_decode, chunk_num_windowed, num_reqs)
                 if (
@@ -6526,9 +6551,10 @@ class TPUModelRunner(GPUModelRunner):
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
-        if _l6_ab.ACTIVE:
+        if _l6_ab.ACTIVE or _l6_envcache.CENSUS:
             self._l6_begin_step(scheduler_output)
-            if not _l6_steady.on(self):
+            _l6_envcache.on_step()
+            if _l6_ab.ACTIVE and not _l6_steady.on(self):
                 _l6_steady.drop(self)
             if _l6_aot._handles:
                 _l6_aot.on_step()

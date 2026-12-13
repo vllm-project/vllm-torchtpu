@@ -133,17 +133,58 @@ def fp4mk_requant(
     return q_out, s_out
 
 
+_CHANNEL_SCALE_2D_ATTRS = ("w13_channel_scale_2d", "w2_channel_scale_2d")
+
+
+def _squeeze_channel_scale_2d(scale: Any) -> Any:
+    s = getattr(scale, "data", scale)
+    while s.ndim > 2 and s.shape[1] == 1:
+        s = s.squeeze(1)
+    return s
+
+
+def _refresh_channel_scales_2d(experts: Any) -> None:
+    """Keep cached `[E, N]` channel scales aligned after in-place FP4 requant."""
+    if not any(
+        getattr(experts, name, None) is not None for name in _CHANNEL_SCALE_2D_ATTRS
+    ):
+        return
+    s13_raw = getattr(experts, "w13_weight_scale_inv", None)
+    if s13_raw is None:
+        s13_raw = getattr(experts, "w13_weight_scale", None)
+    s2_raw = getattr(experts, "w2_weight_scale_inv", None)
+    if s2_raw is None:
+        s2_raw = getattr(experts, "w2_weight_scale", None)
+    if s13_raw is None or s2_raw is None:
+        return
+    scales = [_squeeze_channel_scale_2d(s) for s in (s13_raw, s2_raw)]
+    if any(s.ndim != 2 for s in scales):
+        return
+    from vllm_torchtpu.utils import fresh_buffer
+
+    for name, s in zip(_CHANNEL_SCALE_2D_ATTRS, scales):
+        s_buf = fresh_buffer(s)
+        if callable(getattr(experts, "register_buffer", None)):
+            experts.register_buffer(name, s_buf, persistent=False)
+        else:
+            setattr(experts, name, s_buf)
+
+
 def _fp4mk_requant_experts(experts: Any) -> None:
     """In-place FP8 -> FP4 requantization of routed `w13`/`w2` and their scales.
 
-    Idempotent: returns immediately if `w13_weight` is already `float4_e2m1fn_x2`.
+    Idempotent: returns immediately after refreshing any cached 2D scales if
+    `w13_weight` is already `float4_e2m1fn_x2`.
     """
     _need(
         _F4X2 is not None,
         "VLLM_TPU_FP4_DECODE_EXPERTS=1 needs torch.float4_e2m1fn_x2",
     )
     if experts.w13_weight.dtype == _F4X2:
+        _refresh_channel_scales_2d(experts)
         return
+    from vllm_torchtpu.utils import fresh_buffer
+
     shapes = []
     for name in ("w13", "w2"):
         w = getattr(experts, f"{name}_weight")
@@ -170,6 +211,7 @@ def _fp4mk_requant_experts(experts: Any) -> None:
             f"{s_name}: values differ after fresh_buffer",
         )
         setattr(experts, s_name, torch.nn.Parameter(s_own, requires_grad=False))
+    _refresh_channel_scales_2d(experts)
     _FP4MK_STATE["layers"] += 1
     if _FP4MK_STATE["layers"] == 1:
         logger.info(
@@ -186,20 +228,48 @@ def pack_expert_views_layer(
     ex: ExecSpec,
     tk_e13: int,
     tk_e2: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, Any]:
     """Extract per-layer routed expert weights (`e13`, `e2`) and scales (`es_mk`).
+
+    FP4 experts (`torch.float4_e2m1fn_x2`, K-major, block-128 fp32 scales
+    `[EW, K/128, 1, N]` from QWEN4_EXP_MOE_FP4) come back as the weights
+    themselves and an `(es13 [EW, H/128, 2*IR], es2 [EW, IR/128, H])` pair in
+    place of `es_mk`; the kernel bitcasts the weights to uint32 carriers.
 
     When `ex.stack_e` is `False`, returns the base 3D `Parameter` tensors
     `[EW, H, 2*IR]` and `[EW, IR, H]` directly without `.view(...)`, preserving
     `data_ptr()` and `storage_offset() == 0` with zero duplicate HBM.
     """
     experts = get_routed_experts(mlp)
-    if pool_alias.fp4_decode_experts():
+    ew = g.EW(ex.R)
+    ir = g.IR(ex.R)
+    fp4mk = pool_alias.fp4_decode_experts()
+    if fp4mk:
+        if _F4X2 is not None and experts.w13_weight.dtype == _F4X2:
+            # Per-channel FP4 experts (already requantized by `moe_decode` or a
+            # previous pack) have `[EW, 1, 1, N]` scales (`numel == EW * N`);
+            # block-128 FP4 (`QWEN4_EXP_MOE_FP4`) has `[EW, K/128, 1, N]`.
+            pre_s13 = getattr(experts, "w13_weight_scale_inv", None)
+            if pre_s13 is None:
+                pre_s13 = getattr(experts, "w13_weight_scale", None)
+            pre_s2 = getattr(experts, "w2_weight_scale_inv", None)
+            if pre_s2 is None:
+                pre_s2 = getattr(experts, "w2_weight_scale", None)
+            per_channel_fp4 = (
+                experts.w2_weight.dtype == _F4X2
+                and pre_s13 is not None
+                and pre_s2 is not None
+                and int(pre_s13.numel()) == ew * 2 * ir
+                and int(pre_s2.numel()) == ew * g.H
+            )
+            _need(
+                per_channel_fp4,
+                "VLLM_TPU_FP4_DECODE_EXPERTS requantizes fp8 experts; these are "
+                "already block-128 fp4 (QWEN4_EXP_MOE_FP4): enable one of the two",
+            )
         _fp4mk_requant_experts(experts)
     w13 = experts.w13_weight
     w2 = experts.w2_weight
-    ew = g.EW(ex.R)
-    ir = g.IR(ex.R)
     _need(
         int(w13.shape[0]) == ew,
         f"experts.w13_weight.shape[0]={w13.shape[0]} != EW={ew}",
@@ -209,6 +279,11 @@ def pack_expert_views_layer(
         "expert weights must be contiguous for zero-copy views",
     )
 
+    # Block-128 fp4 (QWEN4_EXP_MOE_FP4); FP4MK's per-channel fp4 takes `es_mk`.
+    fp4 = w13.dtype == torch.float4_e2m1fn_x2 and not fp4mk
+    _need(
+        not (fp4 and ex.stack_e), "fp4 experts need per-layer (stack_e=False) operands"
+    )
     if not ex.stack_e:
         e13_view = w13
         e2_view = w2
@@ -229,6 +304,15 @@ def pack_expert_views_layer(
     s2_raw = getattr(experts, "w2_weight_scale_inv", None)
     if s2_raw is None:
         s2_raw = experts.w2_weight_scale
+
+    if fp4:
+        _need(
+            w2.dtype == w13.dtype and s13_raw.dtype == torch.float32,
+            "fp4 experts need fp4 w2 and fp32 block scales",
+        )
+        es13 = s13_raw.data.reshape(ew, g.H // 128, 2 * ir)
+        es2 = s2_raw.data.reshape(ew, ir // 128, g.H)
+        return e13_view, e2_view, (es13, es2)
 
     s13 = s13_raw.data.float().reshape(ew, 2 * ir)
     s2 = s2_raw.data.float().reshape(ew, g.H)

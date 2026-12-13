@@ -71,6 +71,11 @@ class WeightDecl:
     fuse_from: tuple[
         str, ...
     ] = ()  # Optional logical buffers concatenated along axis=-1 into this weight
+    # `dtype` is a uint32 carrier of eight float4_e2m1fn values along K (nibble
+    # j of row r is element row 8r + j, `pltpu.bitcast`'s packing), and `K`
+    # counts carrier rows. The operand may arrive as the float4 tensor itself,
+    # `[..., 8 * rows, N]`; the kernel bitcasts its HBM ref to the carrier.
+    packed4: bool = False
 
 
 OutputRole = Literal["state", "tap", "token", "residual"]

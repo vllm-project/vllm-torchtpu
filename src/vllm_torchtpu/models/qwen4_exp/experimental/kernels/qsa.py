@@ -133,6 +133,9 @@ def produce(
     norm_eps,
     rotary_dim,
     prefill_rows=False,
+    *,
+    iq_shard: tuple[jax.Array, int] | None = None,
+    need_gate: bool = True,
 ):
     del prefill_rows
     head_dim, index_dim = nq.shape[0], niq.shape[0]
@@ -149,33 +152,78 @@ def produce(
         )
     key, value = produce_kv(key, value, nk, positions, trig, norm_eps, rotary_dim)
     index_heads = index_qk.shape[1] // index_dim - 1
+    if iq_shard is not None:
+        iq_base, iq_rows = iq_shard
+        iq_raw = jax.lax.dynamic_slice_in_dim(
+            index_qk[:, :-index_dim], iq_base, iq_rows, 0
+        )
+        iq_pos = jax.lax.dynamic_slice_in_dim(positions, iq_base, iq_rows, 0)
+    else:
+        iq_raw = index_qk[:, :-index_dim]
+        iq_pos = positions
     iq = index_rope(
         gemma_norm(
-            index_qk[:, :-index_dim].reshape(len(index_qk), index_heads, index_dim),
+            iq_raw.reshape(len(iq_raw), index_heads, index_dim),
             niq,
             norm_eps,
         ),
-        positions,
+        iq_pos,
         trig,
         rotary_dim,
     )
-    gate = qgate[..., head_dim:] if gate is None else gate
+    if not need_gate:
+        gate = jnp.zeros((1, 1, 1), dtype=qgate.dtype)
+    elif gate is None:
+        gate = qgate[..., head_dim:]
     return q, key, value, gate, iq, index_qk[:, -index_dim:]
 
 
-def produce_main(qgate, key, value, nq, nk, positions, trig, norm_eps, rotary_dim):
+def produce_main(
+    qgate,
+    key,
+    value,
+    nq,
+    nk,
+    positions,
+    trig,
+    norm_eps,
+    rotary_dim,
+    *,
+    q_positions=None,
+    q_only: bool = False,
+):
     """``produce`` without the indexer: ``(q, key, value, gate)``, the same expressions.
 
     Used by ``VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE`` for a layer that attends another
     layer's selection and keeps no indexer state of its own.
     """
     head_dim = nq.shape[0]
-    qgate = qgate.reshape(len(qgate), qgate.shape[1] // (2 * head_dim), 2 * head_dim)
-    q = main_rope(
-        gemma_norm(qgate[..., :head_dim], nq, norm_eps), positions, trig, rotary_dim
-    )
+    q_pos = positions if q_positions is None else q_positions
+    if q_only:
+        q = main_rope(gemma_norm(qgate, nq, norm_eps), q_pos, trig, rotary_dim)
+        gate = jnp.zeros_like(q)
+    else:
+        qgate = qgate.reshape(
+            len(qgate), qgate.shape[1] // (2 * head_dim), 2 * head_dim
+        )
+        gate = None
+        if envs.VLLM_TPU_QSA_PREFILL_QPREP_FUSED:
+            from . import qsa_qprep_fused as qpf
+
+            if qpf.applies(len(qgate), qgate.shape[1], head_dim, rotary_dim):
+                q, gate = qpf.fused_qprep(
+                    qgate, nq, q_pos, trig, norm_eps, rotary_dim
+                )
+        if gate is None:
+            q = main_rope(
+                gemma_norm(qgate[..., :head_dim], nq, norm_eps),
+                q_pos,
+                trig,
+                rotary_dim,
+            )
+            gate = qgate[..., head_dim:]
     key, value = produce_kv(key, value, nk, positions, trig, norm_eps, rotary_dim)
-    return q, key, value, qgate[..., head_dim:]
+    return q, key, value, gate
 
 
 _ROPE_DERIVED_LOGGED: set[tuple[int, int]] = set()

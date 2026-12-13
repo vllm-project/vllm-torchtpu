@@ -57,6 +57,8 @@ except ImportError:
 
     def stage_inc_enabled() -> bool:
         return False
+
+
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.runner.steady_decode_metadata import (
@@ -76,6 +78,7 @@ def _staged_walk_products(
     prefill_ckpt_offsets: torch.Tensor | None = None,
     include_tables: bool = True,
     class_gather: bool = False,
+    emit_stacks: bool = False,
 ) -> tuple:
     """Splits the staged flat block-table buffer into per-group tables and
     derives unified-pool mamba state and checkpoint indices. Without
@@ -115,6 +118,8 @@ def _staged_walk_products(
         classes: dict[tuple[int, int], list[int]] = {}
         for j, (_, t, bs, _) in enumerate(mamba_geom):
             classes.setdefault((t, bs), []).append(j)
+        class_state_stacks: list[torch.Tensor] = []
+        class_ckpt_stacks: list[torch.Tensor] = []
         for (t, bs), members in classes.items():
             n = table_geom[mamba_geom[members[0]][0]][1]
             # Flat offset of row r of member g: table offset + r * t.
@@ -140,6 +145,9 @@ def _staged_walk_products(
                 in_row = (ckpt_offsets < t) & active.unsqueeze(1)
                 safe = torch.where(in_row, ckpt_offsets, torch.zeros_like(ckpt_offsets))
                 ck = staged_dev[bases.unsqueeze(2) + safe.unsqueeze(0)] * in_row
+            if emit_stacks and ck is not None:
+                class_state_stacks.append(gathered.clone())
+                class_ckpt_stacks.append(ck.clone())
             # Clone each slice: a sliced graph output is a view into the
             # class's [G, ...] buffer, and the model programs compiled for a
             # standalone [n] input reject the larger backing buffer
@@ -169,7 +177,10 @@ def _staged_walk_products(
             )
     if ckpt_window <= 1:
         ckpts = []
-    return tuple(outs) + tuple(states) + tuple(ckpts) + tuple(prefill_ckpts)
+    out = tuple(outs) + tuple(states) + tuple(ckpts) + tuple(prefill_ckpts)
+    if emit_stacks and mamba_geom and class_gather and ckpt_window > 1:
+        out = out + tuple(class_state_stacks) + tuple(class_ckpt_stacks)
+    return out
 
 
 @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
@@ -182,6 +193,7 @@ def _staged_walk_products_compiled(
     prefill_ckpt_offsets: torch.Tensor | None = None,
     include_tables: bool = True,
     class_gather: bool = False,
+    emit_stacks: bool = False,
 ) -> tuple:
     """Fused device program for per-group block-table splits and unified-pool
     mamba state/checkpoint gathers.
@@ -206,6 +218,7 @@ def _staged_walk_products_compiled(
         prefill_ckpt_offsets,
         include_tables,
         class_gather,
+        emit_stacks,
     )
 
 
@@ -360,7 +373,7 @@ def _build_group(self, common_prefix_len, common_attn_metadata, fast_build=False
         )
     )
 
-    return AttentionMetadata(
+    built = AttentionMetadata(
         input_positions=input_positions,
         block_tables=block_tables_dev,
         seq_lens=ctx.seq_lens,
@@ -377,6 +390,17 @@ def _build_group(self, common_prefix_len, common_attn_metadata, fast_build=False
         sequence_layout_protocol=(ctx.sequence_layout_descriptor.protocol),
         sequence_layout_version=ctx.sequence_layout_descriptor.version,
     )
+    if self.is_mamba_group:
+        staged_stacks = getattr(ctx, "staged_mamba_stacks", None)
+        if staged_stacks is not None:
+            stack_entry = staged_stacks.get(self.kv_cache_group_id)
+            if stack_entry is not None:
+                (
+                    built.row54_mamba_state_stack,
+                    built.row54_mamba_ckpt_stack,
+                    built.row54_mamba_stack_row,
+                ) = stack_entry
+    return built
 
 
 # Bumped by every BlockTable mutation that can change a row's contents, so
@@ -757,6 +781,13 @@ def _issue_walk_products(
         else _staged_walk_products
     )
     class_gather = bool(envs.VLLM_TPU_STAGED_WALK_CLASS_GATHER)
+    emit_stacks = bool(
+        class_gather
+        and mamba_geom
+        and ctx.mamba_ckpt_window > 1
+        and int(getattr(runner, "max_num_reqs", 99)) <= 2
+        and getattr(envs, "VLLM_TPU_MK_WHOLESTEP_ROW54_FAST", False)
+    )
     args = (
         staged_dev,
         ctx.seq_lens,
@@ -780,12 +811,24 @@ def _issue_walk_products(
     steady_geom = None
     steady_prev = None
     if steady_bounds is not None and mamba_geom:
+        gids_t = tuple(gid for gid, _, _ in entries)
         steady_geom = (
-            table_geom_t,
-            mamba_geom_t,
-            ctx.mamba_ckpt_window,
-            class_gather,
-            tuple(gid for gid, _, _ in entries),
+            (
+                table_geom_t,
+                mamba_geom_t,
+                ctx.mamba_ckpt_window,
+                class_gather,
+                gids_t,
+                True,
+            )
+            if emit_stacks
+            else (
+                table_geom_t,
+                mamba_geom_t,
+                ctx.mamba_ckpt_window,
+                class_gather,
+                gids_t,
+            )
         )
         steady_prev = runner.__dict__.get("_steady_walk_products")
     steady_cache = runner.__dict__.get("_steady_decode_cache")
@@ -818,10 +861,18 @@ def _issue_walk_products(
         and cached[0] == reused_key
     ):
         ctx.staged_block_tables = cached[1]
-        products = walk(*args, False, class_gather)
+        products = (
+            walk(*args, False, class_gather, True)
+            if emit_stacks
+            else walk(*args, False, class_gather)
+        )
         n_tables = 0
     else:
-        products = walk(*args, True, class_gather)
+        products = (
+            walk(*args, True, class_gather, True)
+            if emit_stacks
+            else walk(*args, True, class_gather)
+        )
         n_tables = len(entries)
         ctx.staged_block_tables = {
             gid: products[i] for i, (gid, _, _) in enumerate(entries)
@@ -832,7 +883,10 @@ def _issue_walk_products(
                 runner._block_table_stage_tables = (prev[3], ctx.staged_block_tables)
             elif mamba_geom:
                 # Dummy runs warm the tables-free variant serving reuses.
-                walk(*args, False, class_gather)
+                if emit_stacks:
+                    walk(*args, False, class_gather, True)
+                else:
+                    walk(*args, False, class_gather)
     if steady_geom is not None:
         # The walk ran: seed the next steady-decode step.
         key = reused_key if reused_key is not None else stage_key
@@ -852,9 +906,16 @@ def _issue_walk_products(
     if n_mamba:
         states = products[n_tables : n_tables + n_mamba]
         reused = runner.__dict__.get("_steady_mamba_products")
-        if steady_walk_reused and reused is not None and reused[0] is products:
+        if (
+            steady_walk_reused
+            and reused is not None
+            and reused[0] is products
+            and (not emit_stacks or len(reused) > 2)
+        ):
             # Same products tuple as the walk that built this dict.
             ctx.staged_mamba_products = reused[1]
+            if emit_stacks:
+                ctx.staged_mamba_stacks = reused[2]
         else:
             rest = products[n_tables + n_mamba :]
             if ctx.mamba_ckpt_window > 1:
@@ -877,8 +938,31 @@ def _issue_walk_products(
                     ckpts[j],
                     prefill_ckpt,
                 )
+            staged_stacks: dict[int, tuple[torch.Tensor, torch.Tensor, int]] | None = (
+                None
+            )
+            if emit_stacks:
+                classes: dict[tuple[int, int], list[int]] = {}
+                for j, (_, t, bs, _) in enumerate(mamba_geom):
+                    classes.setdefault((t, bs), []).append(j)
+                n_cls = len(classes)
+                stack_tail = tuple(prefill_ckpts)
+                assert len(stack_tail) == 2 * n_cls, (len(stack_tail), n_cls)
+                st_stacks = stack_tail[:n_cls]
+                ck_stacks = stack_tail[n_cls:]
+                staged_stacks = {}
+                for c_idx, members in enumerate(classes.values()):
+                    st_s, ck_s = st_stacks[c_idx], ck_stacks[c_idx]
+                    for k, j in enumerate(members):
+                        gid = entries[mamba_entry_indices[j]][0]
+                        staged_stacks[gid] = (st_s, ck_s, k)
+                ctx.staged_mamba_stacks = staged_stacks
             if envs.VLLM_TPU_STEADY_METADATA_REUSE:
-                runner._steady_mamba_products = (products, ctx.staged_mamba_products)
+                runner._steady_mamba_products = (
+                    (products, ctx.staged_mamba_products, staged_stacks)
+                    if emit_stacks
+                    else (products, ctx.staged_mamba_products)
+                )
         _record_ro_group_shapes(runner, ctx, states)
 
 
@@ -967,6 +1051,7 @@ def _build_attention_metadata_staged(self, ctx: AttentionMetadataBuilderContext)
     compact = ctx.mamba_state_indices
     unified = compact is None and getattr(self, "_unified_kv_layout", False)
     products = ctx.staged_mamba_products
+    staged_stacks = getattr(ctx, "staged_mamba_stacks", None)
     prefill_offsets = ctx.mamba_prefill_ckpt_offsets
     if prefill_offsets is not None and not unified:
         # Prefill checkpoints need the unified pool's walk products.
@@ -1023,6 +1108,14 @@ def _build_attention_metadata_staged(self, ctx: AttentionMetadataBuilderContext)
                 mamba_prefill_ckpt_indices=prefill_ckpt,
                 **shared,
             )
+            if unified and staged_stacks is not None:
+                stack_entry = staged_stacks.get(gid)
+                if stack_entry is not None:
+                    (
+                        built.row54_mamba_state_stack,
+                        built.row54_mamba_ckpt_stack,
+                        built.row54_mamba_stack_row,
+                    ) = stack_entry
         else:
             built = AttentionMetadata(block_tables=staged[gid], **shared)
         for layer_name in layer_names:

@@ -36,6 +36,7 @@ from ..models.qwen38 import (
     Qwen38Geometry,
     Qwen38MoE,
     Qwen38ResidualGeometry,
+    moe_weight_dtypes,
 )
 from .qsa_full import QSAFullBlock
 
@@ -55,6 +56,7 @@ def wholestep_spec(
     tail: dict[str, Any] | None = None,
     hc_fp8: bool = False,
     hc_moe_fused: bool = False,
+    hc_mixer_fused: bool = False,
     gdn_prefetch: bool = False,
 ) -> ModelSpec:
     """`L` (a multiple of `att_every`) layers starting at a group boundary.
@@ -62,6 +64,8 @@ def wholestep_spec(
     `hc_fp8`: FP8 mix weights for the layers' HC(mixer) and HC(MoE) sublayers
     (`HCSublayer(fp8_weights=True)`); the tail's HC (`tail`) stays BF16.
     `hc_moe_fused`: paired FP8 up-projections on HC(MoE) (`VLLM_TPU_MK_HC_MOE_FUSED`).
+    `hc_mixer_fused`: paired FP8 up-projections on HC(GDN)/HC(QSA)
+    (`VLLM_TPU_MK_HC_MIXER_FUSED`).
     `gdn_prefetch` (`pool_gdn`): `Qwen38PoolGDN(state_prefetch=True)`.
     `indexed`: `QSAFullIndexedBlock` options (`max_groups`, `pages_per_seq`).
     """
@@ -78,27 +82,37 @@ def wholestep_spec(
     gi = g.inner(R, L)  # L = 1: one QSA layer, no GDN
     hc: dict[str, Any] = dict(inner_geometry=gi, nhc=g.NHC, lowrank=g.LOWRANK)
     hcl: dict[str, Any] = dict(hc, fp8_weights=hc_fp8)  # layer sublayers (not tail)
-    gdn = HCSublayer(gdn_cls(geometry=gi), ar_slot=0, **hcl)
+    mixer_fused_up = bool(hc_mixer_fused and hc_fp8)
+    gdn = make_hc_sublayer(
+        gdn_cls(geometry=gi), ar_slot=0, fused_up=mixer_fused_up, **hcl
+    )
     if indexed is not None and step:  # stage C: + the step's own tokens and group
         from .qsa_full_c import QSAFullStepBlock, QSAFullStepGroupBlock
         from .qsa_full_l47f import lean_step_block
-        from .qsa_full_twin import twin_step_block
+        from .qsa_full_twin import TWIN_KEYS, twin_step_block
 
-        qsa_block: Any = twin_step_block(indexed, qsa) or lean_step_block(indexed, qsa)
+        qsa_block: Any = twin_step_block(indexed, qsa)
         if qsa_block is None:
-            cls = (
-                QSAFullStepGroupBlock
-                if int(indexed.get("dcp", 1) or 1) > 2
-                else QSAFullStepBlock
+            lean_indexed = (
+                {k: v for k, v in indexed.items() if k not in TWIN_KEYS}
+                if any(k in indexed for k in TWIN_KEYS)
+                else indexed
             )
-            qsa_block = cls(**indexed, **(qsa or {}))
+            qsa_block = lean_step_block(lean_indexed, qsa)
+            if qsa_block is None:
+                cls = (
+                    QSAFullStepGroupBlock
+                    if int(lean_indexed.get("dcp", 1) or 1) > 2
+                    else QSAFullStepBlock
+                )
+                qsa_block = cls(**lean_indexed, **(qsa or {}))
     elif indexed is not None:  # stage B: the indexer and selection in-kernel
         from .qsa_full_b import QSAFullIndexedBlock
 
         qsa_block = QSAFullIndexedBlock(**indexed, **(qsa or {}))
     else:
         qsa_block = QSAFullBlock(**(qsa or {}))
-    attn = HCSublayer(qsa_block, ar_slot=0, **hcl)
+    attn = make_hc_sublayer(qsa_block, ar_slot=0, fused_up=mixer_fused_up, **hcl)
     if L == 1:  # the last model layer (47): QSA only
         mixer: Any = attn
     elif first == "qsa":
@@ -112,7 +126,7 @@ def wholestep_spec(
     from ... import hxsmall
 
     moe = make_hc_sublayer(
-        Qwen38MoE(geometry=gi, moe_tp=False),
+        Qwen38MoE(geometry=gi, moe_tp=False, weight_dtypes=moe_weight_dtypes()),
         ar_slot=1,
         emit_residual=True,
         fused_up=bool(hc_moe_fused and hc_fp8),

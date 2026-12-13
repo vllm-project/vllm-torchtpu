@@ -213,6 +213,14 @@ def inner_spec(gi: ModelGeometry) -> ModelSpec:
     )
 
 
+def moe_weight_dtypes() -> dict[str, str] | None:
+    """Routed-expert dtypes of the served model: fp4 under QWEN4_EXP_MOE_FP4
+    (block-128 FP4 experts requantized at load), else the fp8 default."""
+    from vllm_torchtpu.models.qwen4_exp.experimental import envs as q_envs
+
+    return {"e13": "fp4", "e2": "fp4"} if q_envs.QWEN4_EXP_MOE_FP4 else None
+
+
 def _bf16(decls: list[WeightDecl], names: tuple[str, ...]) -> list[WeightDecl]:
     return [dataclasses.replace(w, dtype=BF16) if w.name in names else w for w in decls]
 
@@ -246,9 +254,13 @@ class Qwen38MoE(MoEBlock):
         return dataclasses.replace(mp, H=g.H, CH=ch)
 
     def emit(self, ctx: Any, l: Any, slot: Any) -> Any:  # noqa: E741
-        part = super().emit(ctx, l, slot)
         pf = getattr(ctx, "xlayer_prefetch", None)
-        if part is not None and pf is not None:
+        mp: MoEParams = ctx.module_params(self.name)
+        early_pf = bool(mp.small_batch_sparse and ctx.ex.NS <= 2 and pf is not None)
+        if early_pf:
+            pf(ctx, l)
+        part = super().emit(ctx, l, slot)
+        if not early_pf and part is not None and pf is not None:
             pf(ctx, l)
         return part
 
@@ -282,7 +294,10 @@ def segment_spec(
     hc = dict(inner_geometry=gi, nhc=g.NHC, lowrank=g.LOWRANK)
     mixer: Any = HCSublayer(gdn_cls(geometry=gi), ar_slot=0, **hc)
     moe = HCSublayer(
-        Qwen38MoE(geometry=gi, moe_tp=False), ar_slot=1, emit_residual=True, **hc
+        Qwen38MoE(geometry=gi, moe_tp=False, weight_dtypes=moe_weight_dtypes()),
+        ar_slot=1,
+        emit_residual=True,
+        **hc,
     )
     return ModelSpec(
         name=QWEN38_SEGMENT,

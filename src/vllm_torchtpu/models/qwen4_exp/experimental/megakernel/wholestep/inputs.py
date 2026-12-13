@@ -128,21 +128,21 @@ def random_wholestep_inputs(
         jnp.float8_e4m3fn
     )
     pages = jnp.asarray(
-        rng.permutation(n_pages * 128 // MICRO)[: ex.M * (budget + 1)].reshape(
-            ex.M, budget + 1
+        rng.permutation(n_pages * 128 // MICRO)[: ex.MB * (budget + 1)].reshape(
+            ex.MB, budget + 1
         )
-        if n_pages * 128 // MICRO >= ex.M * (budget + 1)
-        else rng.integers(0, n_pages * 128 // MICRO, size=(ex.M, budget + 1)),
+        if n_pages * 128 // MICRO >= ex.MB * (budget + 1)
+        else rng.integers(0, n_pages * 128 // MICRO, size=(ex.MB, budget + 1)),
         jnp.int32,
     )
     if kv_len is None:
         kv_len = [4 * budget + 3] * ex.B
-    kvl = jnp.asarray((list(kv_len) + [0] * ex.M)[: ex.M], jnp.int32)
-    pos = rng.integers(0, 1 << 17, size=(ex.M,))
+    kvl = jnp.asarray((list(kv_len) + [0] * ex.MB)[: ex.MB], jnp.int32)
+    pos = rng.integers(0, 1 << 17, size=(ex.MB,))
     inv = 1.0 / (g.theta ** (np.arange(0, g.ROT, 2) / g.ROT))
     ang = pos[:, None] * inv[None, :]
     rope = np.zeros(
-        (ex.M, 128), np.float32
+        (ex.MB, 128), np.float32
     )  # host-only (traceable under jit): BF16-rounded sin/cos
     rope[:, : g.ROT // 2] = np.cos(ang).astype(BF16).astype(np.float32)
     rope[:, g.ROT // 2 : g.ROT] = np.sin(ang).astype(BF16).astype(np.float32)
@@ -276,14 +276,32 @@ def _fp8_columns(w: jax.Array) -> tuple[jax.Array, jax.Array]:
     return (wf / scale[..., None, :]).astype(jnp.float8_e4m3fn), scale
 
 
-def _hc_fp8(weights: dict, smalls: dict, name: str, g: Any, rows: Any, L: int) -> None:
+def _hc_fp8(
+    weights: dict,
+    smalls: dict,
+    name: str,
+    g: Any,
+    rows: Any,
+    L: int,
+    *,
+    paired: bool = False,
+) -> None:
     q, s = _fp8_columns(weights[f"{name}_hdn"])
     weights[f"{name}_hdn"] = q
     ups = []
+    qbs = []
     for b in range(g.NHC):
         qb, sb = _fp8_columns(weights[f"{name}_hup{b}"])
         weights[f"{name}_hup{b}"] = qb
+        qbs.append(qb)
         ups.append(sb)
+    if paired:
+        for b in range(g.NHC):
+            weights.pop(f"{name}_hup{b}", None)
+        for p_idx in range(g.NHC // 2):
+            weights[f"{name}_hup_p{p_idx}"] = jnp.concatenate(
+                [qbs[2 * p_idx], qbs[2 * p_idx + 1]], axis=-1
+            )
     up = jnp.concatenate(ups, axis=-1)
     smalls[f"{name}_hdn_s"] = s if rows is None else _rows(s, rows, L)
     smalls[f"{name}_hup_s"] = up if rows is None else _rows(up, rows, L)
@@ -367,10 +385,37 @@ def pack_wholestep(
         ),
     }
     if hc_fp8:
-        _hc_fp8(weights, smalls, "moe", g, None, L)
-        _hc_fp8(weights, smalls, "qsa_full", g, att_rows, L)
+        from vllm_torchtpu.megakernel.core import planner
+
+        p_spec = planner.plan(spec, ex)
+        _hc_fp8(
+            weights,
+            smalls,
+            "moe",
+            g,
+            None,
+            L,
+            paired="moe_hup_p0" in p_spec.weight_decls,
+        )
+        _hc_fp8(
+            weights,
+            smalls,
+            "qsa_full",
+            g,
+            att_rows,
+            L,
+            paired="qsa_full_hup_p0" in p_spec.weight_decls,
+        )
         if gdn_rows:
-            _hc_fp8(weights, smalls, "gdn", g, gdn_rows, L)
+            _hc_fp8(
+                weights,
+                smalls,
+                "gdn",
+                g,
+                gdn_rows,
+                L,
+                paired="gdn_hup_p0" in p_spec.weight_decls,
+            )
     if not gdn_rows:
         return pack_weights(spec, ex, weights, smalls), {}
     lay = GDNBlock.lin_in_layout(g.inner(R, L), ex)
@@ -432,7 +477,7 @@ def add_indexer_inputs(
     """
     from .indexer import IDX_DIM
 
-    R, T, M = ex.R, ex.T, ex.M
+    R, T, M = ex.R, ex.T, ex.MB
     nreq = M // T
     n_att = len(att_layers(g, L, d.get("first", "gdn")))
     k = jax.random.split(jax.random.PRNGKey(key + 7), 4)
@@ -608,7 +653,7 @@ def add_step_inputs(
     weights."""
     from .indexer import IDX_DIM
 
-    nreq = ex.M // ex.T
+    nreq = ex.MB // ex.T
     n_att = len(att_layers(g, L, d.get("first", "gdn")))
     k = jax.random.split(jax.random.PRNGKey(key + 11), 2)
     ctxq = np.array([ctx[q % len(ctx)] for q in range(nreq)], np.int32)
@@ -788,7 +833,7 @@ def add_per_layer(
     pages disjoint
     across layers in one pool (the served pool packs layers into shared pages)."""
 
-    R, nreq = ex.R, ex.M // ex.T
+    R, nreq = ex.R, ex.MB // ex.T
     n_att = len(att_layers(g, L, d.get("first", "gdn")))
     pps = d["mtab"].shape[1]
     rng = np.random.default_rng(key + 31)

@@ -24,6 +24,11 @@ import jax.numpy as jnp
 
 from .. import envs
 from .history_rows import gather_history_rows, history_row_kernel_enabled
+from .ple_dma_lookup import (
+    ple_dma_lookup_raw,
+    ple_dma_lookup_supported,
+    ple_fast_dma_prefetch_enabled,
+)
 from .ple_prefill import conv_tiles, prefill_conv_enabled, short_conv_pre
 
 
@@ -97,6 +102,16 @@ def resident_lookup_raw(
     carrier = jnp.int16 if table.dtype == jnp.int16 else jnp.int8
     if token_count == 0:
         return jnp.zeros((0, embedding_dim), carrier)
+    if ple_fast_dma_prefetch_enabled() and ple_dma_lookup_supported(
+        table, ids, head_dim=head_dim
+    ):
+        return ple_dma_lookup_raw(
+            table,
+            ids,
+            vocab_start,
+            local_rows=local_rows,
+            head_dim=head_dim,
+        )
     assert chunk_tokens % 8 == 0, chunk_tokens
     chunk = min(chunk_tokens, -(-token_count // 8) * 8)
     padded = jnp.pad(
@@ -135,18 +150,21 @@ def resident_lookup_raw(
         owned = (flat >= start) & (flat < start + local_rows)
         pos = jnp.cumsum(owned.astype(jnp.int32)) - 1
         count = pos[-1] + 1
-        slot = jnp.where(owned, pos, cap)
-        comp_ids = jnp.zeros((cap,), jnp.int32).at[slot].set(flat - start, mode="drop")
-        comp_src = (
-            jnp.full((cap,), rows, jnp.int32)
-            .at[slot]
-            .set(jnp.arange(rows, dtype=jnp.int32), mode="drop")
-        )
 
         def owned_only():
+            lanes = jnp.arange(rows, dtype=jnp.int32)
+            keep = owned & (pos < cap)
+            dest = jnp.where(keep, pos, cap + lanes)
+            comp_ids = (
+                jnp.zeros((cap + rows,), jnp.int32)
+                .at[dest]
+                .set(flat - start, unique_indices=True)[:cap]
+            )
             bits = compact_rows(table, comp_ids, head_dim=head_dim)
-            out = jnp.zeros((rows, head_dim), table.dtype)
-            return out.at[comp_src].set(bits, mode="drop")
+            safe_pos = jnp.where(keep, pos, 0)
+            return jnp.where(
+                owned[:, None], bits[safe_pos], jnp.zeros((), table.dtype)
+            )
 
         def masked():
             local = jnp.where(owned, flat - start, 0)

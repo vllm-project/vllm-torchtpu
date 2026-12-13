@@ -330,10 +330,13 @@ def _log_w1_sched(tag: str) -> None:
 def _decode_mix_choice(
     *,
     cmp: bool = False,
+    cmp_block_dma: bool = False,
     wide: int = 0,
     inject_fold: bool = False,
     w1_sched: bool = False,
     wide_min_rows: int = 0,
+    wide_max_rows: int = 0,
+    cmp_single_pass_vreg: bool = False,
 ):
     """Select the fused decode HC mix kernel and its op-name tag."""
     if inject_fold and wide != 1:
@@ -356,7 +359,13 @@ def _decode_mix_choice(
                 "TPU_QWEN4_HC_DECODE_WIDE and TPU_QWEN4_HC_DECODE_COMPARE are exclusive"
             )
         mr_tag = f"_mr{wide_min_rows}" if wide_min_rows > 0 else ""
-        mr_kw = {"min_rows": wide_min_rows} if wide_min_rows > 0 else {}
+        if wide_max_rows > 0:
+            mr_tag += f"_mx{wide_max_rows}"
+        mr_kw: dict = {}
+        if wide_min_rows > 0:
+            mr_kw["min_rows"] = wide_min_rows
+        if wide_max_rows > 0:
+            mr_kw["max_rows"] = wide_max_rows
         if w1_sched:
             tag = ("_w1fs" if inject_fold else "_w1s") + mr_tag
             _log_w1_sched(tag)
@@ -380,6 +389,17 @@ def _decode_mix_choice(
             f"_w{wide}{mr_tag}",
         )
     if cmp:
+        if cmp_block_dma:
+            if cmp_single_pass_vreg:
+                return (
+                    functools.partial(
+                        hc_decode_mix_auto,
+                        block_dma=True,
+                        single_pass_vreg=True,
+                    ),
+                    "_cmpbspv",
+                )
+            return functools.partial(hc_decode_mix_auto, block_dma=True), "_cmpb"
         return hc_decode_mix_auto, "_cmp"
     return hc_decode_mix, ""
 
@@ -398,6 +418,9 @@ def build_decode_mix_op(
     w1_sched: bool = False,
     up_t: bool = False,
     wide_min_rows: int = 0,
+    wide_max_rows: int = 0,
+    cmp_block_dma: bool = False,
+    cmp_single_pass_vreg: bool = False,
 ):
     """Register the fused decode HC mix; callers gate it on decode_token_tile.
 
@@ -405,14 +428,18 @@ def build_decode_mix_op(
     from the same normalized input), else ``mixed`` only.
     """
     eps_tag = hashlib.sha1(repr(eps).encode()).hexdigest()[:8]
+    use_cmp_block_dma = cmp and cmp_block_dma
     mix, impl_tag = _decode_mix_choice(
         cmp=cmp,
+        cmp_block_dma=use_cmp_block_dma,
         wide=wide,
         inject_fold=inject_fold,
         w1_sched=w1_sched,
         wide_min_rows=wide_min_rows,
+        wide_max_rows=wide_max_rows,
+        cmp_single_pass_vreg=use_cmp_block_dma and cmp_single_pass_vreg,
     )
-    if cmp or wide:
+    if wide or (cmp and not use_cmp_block_dma):
         static: dict = dict(
             branches=branches, hidden=hidden, eps=eps, max_tile=max_tile
         )
@@ -488,6 +515,9 @@ def build_decode_combine_mix_op(
     w1_sched: bool = False,
     up_t: bool = False,
     wide_min_rows: int = 0,
+    wide_max_rows: int = 0,
+    cmp_block_dma: bool = False,
+    cmp_single_pass_vreg: bool = False,
 ):
     """The previous HC's combine fused ahead of this HC's decode mix.
 
@@ -495,14 +525,18 @@ def build_decode_combine_mix_op(
     ``(mixed, combined)``; ``combined`` is the hyper input this HC mixed.
     """
     eps_tag = hashlib.sha1(repr(eps).encode()).hexdigest()[:8]
+    use_cmp_block_dma = cmp and cmp_block_dma
     mix, impl_tag = _decode_mix_choice(
         cmp=cmp,
+        cmp_block_dma=use_cmp_block_dma,
         wide=wide,
         inject_fold=inject_fold,
         w1_sched=w1_sched,
         wide_min_rows=wide_min_rows,
+        wide_max_rows=wide_max_rows,
+        cmp_single_pass_vreg=use_cmp_block_dma and cmp_single_pass_vreg,
     )
-    if cmp or wide:
+    if wide or (cmp and not use_cmp_block_dma):
         static: dict = dict(
             branches=branches, hidden=hidden, eps=eps, max_tile=max_tile
         )
