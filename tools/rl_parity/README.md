@@ -68,8 +68,8 @@ framework's own config mechanism:
 
 | Backend | Keys |
 |---|---|
-| `vllm_torchtpu` | `weights.path`; `engine_args` (passed to `vllm.LLM` unchanged); `env` (exported before vLLM is imported); `scoring` (`modes`, `top_k` ≤ 20, `routed_experts`, `batch_size`) |
-| `torchtitan` | `weights.path` (local HF dir); `module`, `config` (config registry entry); `overrides` (TorchTitan CLI flags, parsed by its `ConfigManager`); `nproc_per_node`; `scoring` (`top_k`, `logits_dtype`, `logits_chunk`, `routed_experts`) |
+| `vllm_torchtpu` | `weights.path`; `engine_args` (passed to `vllm.LLM` unchanged); `env` (exported before vLLM is imported); `scoring` (`modes`, `top_k` ≤ 20, `routed_experts`, `batch_size`, `hidden_states`) |
+| `torchtitan` | `weights.path` (local HF dir); `module`, `config` (config registry entry); `overrides` (TorchTitan CLI flags, parsed by its `ConfigManager`); `nproc_per_node`; `scoring` (`top_k`, `logits_dtype`, `logits_chunk`, `routed_experts`, `hidden_states`) |
 | `maxtext` | `weights.path` (MaxText checkpoint); `config` (base yml); `overrides` (`key=value`, parsed by MaxText's `pyconfig`); `row_length`, `rows_per_step`; `env`; `scoring` (`top_k`, `logits_chunk`, `routed_experts`) |
 
 To add a precision recipe, copy the closest file under `recipes/` and change
@@ -118,6 +118,38 @@ count. Per sequence (OUTPUT tokens), the seq-mask-TIS ratio
 `is_oob_ratio` overall and by length. Also delta by relative position and by
 sampler confidence, and per-layer agreement of the routed expert sets when
 both sides capture them.
+
+## Hidden states
+
+To find where a mismatch starts, both sides can capture the residual stream
+in the same scoring pass, at a subset of positions:
+
+```bash
+--set 'sampler.scoring.hidden_states={trajectories: [0, 1], positions: output, max_tokens: 1024, sublayers: true}' \
+--set 'trainer.scoring.hidden_states={trajectories: [0, 1], positions: output, max_tokens: 1024, sublayers: true}'
+```
+
+`trajectories` are ids or indices, `positions` is `output`, `prompt` or
+`all`, and `max_tokens` positions per trajectory are spread evenly over them.
+Capture points: `embed`, `layer<i>.attn` (stream after the attention or
+GatedDeltaNet residual add, with `sublayers`), `layer<i>` (after the block)
+and `final_norm` (lm_head input). Each side writes `<side>_hidden.npz`
+(`schema.HiddenFile`, bf16 kept exact as bit patterns, about
+`points x hidden x 2` bytes per position), and `compare` adds
+`hidden_states` to `metrics.json`: per point the relative L2 error
+`||h_s - h_t|| / ||h_t||`, cosine, max |diff|, the error of the point's
+increment over the previous point, by position bucket and trajectory, and
+the first point whose median relative error crosses 0.01 / 0.03 / 0.1. The
+report shows them under "Hidden states".
+
+- vLLM: the backbone returns the stream through vLLM's EAGLE-3 auxiliary
+  hidden states (already TP-reduced); `backends/vllm_hidden_capture.py` is a
+  `worker_extension_cls` that registers every layer before the forward is
+  compiled and copies the wanted rows on the first TP rank. Captured
+  trajectories are scored one per `generate`; their scores come from that
+  pass. Needs a model with `aux_hidden_state_layers` (EAGLE-3 support).
+- TorchTitan: forward hooks on `tok_embeddings`, each `layers.<i>` and (for
+  sublayers) a pre-hook on its `ffn_norm`.
 
 ## Status
 

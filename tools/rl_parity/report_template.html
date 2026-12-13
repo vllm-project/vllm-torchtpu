@@ -186,6 +186,7 @@ limitations under the License.
   <section class="tab" id="tokens"></section>
   <section class="tab" id="sequences"></section>
   <section class="tab" id="routing"></section>
+  <section class="tab" id="hidden"></section>
   <section class="tab" id="explorer">
     <div class="card">
       <div class="card-head"><div>
@@ -218,10 +219,10 @@ limitations under the License.
 const PAGE = 1500;
 const CTORS = { int32: Int32Array, uint8: Uint8Array, float32: Float32Array, float64: Float64Array };
 const RUN_COLORS = ["#4C78A8", "#F58518", "#B279A2", "#54A24B", "#E45756", "#72B7B2", "#9D755D", "#79706E"];
-const TABS = [["overview", "Overview"], ["tokens", "Per-token error"], ["sequences", "Sequences"], ["routing", "Expert routing"],
+const TABS = [["overview", "Overview"], ["tokens", "Per-token error"], ["sequences", "Sequences"], ["routing", "Expert routing"], ["hidden", "Hidden states"],
   ["explorer", "Token explorer"], ["worst", "Worst tokens"], ["metrics", "All metrics"], ["glossary", "Glossary"]];
 const S = { dist: "full", tokens: "output", base: null, baseline: 0, tab: "overview", page: 0, highlight: -1,
-  histView: "ccdf", bucketStat: "abs_mean", routerStat: "per_layer_exact", worstRun: 0, worstKind: "output" };
+  histView: "ccdf", bucketStat: "abs_mean", routerStat: "per_layer_exact", hiddenStat: "rel_l2_median", hiddenSub: "all", hiddenRun: "0", hiddenRows: "bucket", worstRun: 0, worstKind: "output" };
 let H, A, PROMPT_MASK, BASES = [];
 const dirty = new Set(), cache = new Map();
 const $ = s => document.querySelector(s);
@@ -785,6 +786,94 @@ RENDER.routing = () => {
     hover: i => `<b>MoE layer ${i}</b><table>` + rs.map((r, k) => `<tr><td class="l" style="color:${runColor(r)}">${esc(runName(r))}</td><td>${pct(series[k][i])}</td></tr>`).join("") + `</table>`,
   });
 };
+
+// ---------- hidden states ----------
+// Reads only H.runs[r].metrics.hidden_states (compare.hidden_metrics): per
+// capture point (embed, layer<i>.attn, layer<i>, final_norm) rel-L2 / cosine
+// stats, first threshold crossings, point x position-bucket / trajectory grids.
+const HIDDEN_STATS = [
+  ["rel_l2_median", "Median rel L2", "median over tokens of ||h_s − h_t|| / ||h_t||"],
+  ["rel_l2_p90", "p90 rel L2", "90th percentile of the per-token relative L2 error"],
+  ["delta_rel_l2_median", "Increment rel L2", "relative error of what this point added over the previous point (new error vs carried error)"],
+  ["cosine_dist", "1 − cosine", "one minus the mean cosine similarity"],
+  ["err_norm_mean", "Mean ||h_s − h_t||", "absolute L2 error"],
+];
+const hiddenOf = r => H.runs[r].metrics.hidden_states;
+const hiddenVal = (row, k) => k === "cosine_dist" ? 1 - row.cosine_mean : row[k];
+const hiddenTick = p => p === "final_norm" ? "norm" : p.replace("layer", "L");
+RENDER.hidden = () => {
+  const rs = runIdx().filter(r => hiddenOf(r));
+  const el = $("#hidden");
+  if (!rs.length) { el.innerHTML = `<div class="card"><h2>Hidden states</h2><div class="empty">No hidden-state captures in these runs (recipe key <span class="mono">scoring.hidden_states</span> on both sides).</div></div>`; return; }
+  if (!rs.includes(+S.hiddenRun)) S.hiddenRun = String(rs[0]);
+  const m0 = hiddenOf(rs[0]);
+  el.innerHTML = `<div class="card"><div class="card-head"><div><h2>Where along the depth does the sampler leave the trainer?</h2>
+    <p class="desc">Residual stream of the sampler vs the trainer at the same positions, in the same teacher-forced pass, at each capture point:
+    <span class="mono">embed</span>, <span class="mono">L<i>i</i>.attn</span> (after the attention / GatedDeltaNet residual add),
+    <span class="mono">L<i>i</i></span> (after the block) and <span class="mono">norm</span> (the lm_head input). Log scale.
+    A curve that starts near bf16 rounding (~4e-3) and grows steadily is accumulated noise; a step marks the sublayer that adds new error.</p></div>
+    <div><div class="seg" id="segHiddenStat"></div><div class="seg" id="segHiddenSub" style="margin-top:6px"></div></div></div>
+    ${runLegend(rs)}<canvas id="hiddenDepth" class="chart"></canvas></div>
+    <div class="card"><h2>Summary</h2><div class="tscroll"><table class="t"><thead><tr><th class="l">Run</th><th>Positions</th><th>dtype s / t</th>` +
+    Object.keys(m0.first_exceeding).map(t => `<th>First point &gt; ${t}</th>`).join("") +
+    `<th class="l">Largest rel-L2 increases</th></tr></thead><tbody>` +
+    rs.map(r => { const m = hiddenOf(r);
+      return `<tr><td class="l">${esc(runName(r))}</td><td>${int(m.num_positions)}</td><td>${m.dtypes.sampler} / ${m.dtypes.trainer}</td>` +
+        Object.values(m.first_exceeding).map(p => `<td>${p ? hiddenTick(p) : "–"}</td>`).join("") +
+        `<td class="l">${m.largest_growth.map(g => `${hiddenTick(g.point)} (+${fmt(g.rel_l2_increase)})`).join(", ")}</td></tr>`; }).join("") +
+    `</tbody></table></div></div>
+    <div class="card"><div class="card-head"><div><h2>Median rel L2 by point and position</h2>
+    <p class="desc">Rows: token position within the trajectory (count of captured positions), or trajectory. Color: log10 median rel L2.</p></div>
+    <div><div class="seg" id="segHiddenRun"></div><div class="seg" id="segHiddenRows" style="margin-top:6px"></div></div></div>
+    <canvas id="hiddenHeat" class="chart"></canvas></div>`;
+  makeSeg($("#segHiddenStat"), "hiddenStat", HIDDEN_STATS);
+  makeSeg($("#segHiddenSub"), "hiddenSub", [["all", "All points"], ["layers", "Block outputs only"]]);
+  makeSeg($("#segHiddenRun"), "hiddenRun", rs.map(r => [String(r), runName(r)]));
+  makeSeg($("#segHiddenRows"), "hiddenRows", [["bucket", "By position"], ["traj", "By trajectory"]]);
+  const pts = hiddenOf(rs.reduce((a, r) => hiddenOf(r).points.length > hiddenOf(a).points.length ? r : a, rs[0])).points
+    .map(row => row.point).filter(p => S.hiddenSub === "all" || !p.endsWith(".attn"));
+  const series = rs.map(r => { const by = new Map(hiddenOf(r).points.map(row => [row.point, row]));
+    return pts.map(p => { const v = by.has(p) ? hiddenVal(by.get(p), S.hiddenStat) : null; return isNum(v) && v > 0 ? Math.log10(v) : null; }); });
+  const vals = series.flat().filter(isNum);
+  const lo = Math.floor(Math.min(...vals) * 2) / 2, hi = Math.ceil(Math.max(...vals) * 2) / 2;
+  const label = HIDDEN_STATS.find(([k]) => k === S.hiddenStat)[1];
+  const xt = pts.map((p, i) => [p, i]).filter(([p, i]) => p === "embed" || p === "final_norm" || (/^layer\d+$/.test(p) && +p.slice(5) % 5 === 4 && i < pts.length - 3)).map(([, i]) => i);
+  lineChart($("#hiddenDepth"), {
+    xs: pts.map((_, i) => i), xr: [-0.5, pts.length - 0.5], yr: [lo, hi], dots: true, height: 320,
+    xTicks: xt, yTicks: niceTicks(lo, hi, 5), xFmt: i => hiddenTick(pts[i]), yFmt: v => fmt(10 ** v),
+    xLabel: "capture point (depth)", yLabel: label,
+    series: rs.map((r, k) => ({ color: runColor(r), ys: series[k] })),
+    hover: i => `<b>${esc(pts[i])}</b><table>` + rs.map((r, k) => `<tr><td class="l" style="color:${runColor(r)}">${esc(runName(r))}</td><td>${isNum(series[k][i]) ? fmt(10 ** series[k][i]) : "–"}</td></tr>`).join("") + `</table>`,
+  });
+  drawHiddenHeat(hiddenOf(+S.hiddenRun));
+};
+function drawHiddenHeat(m) {
+  const byTraj = S.hiddenRows === "traj", grid = byTraj ? m.by_trajectory : m.by_position_bucket, e = m.position_edges;
+  const labels = byTraj ? m.trajectories : [`< ${e[0]}`, ...e.slice(1).map((x, i) => `${e[i]}–${x}`), `≥ ${e[e.length - 1]}`].map((l, b) => `${l} (${m.bucket_counts[b]})`);
+  const rows = labels.map((_, b) => b).filter(b => grid.some(col => isNum(col[b])));
+  const cv = $("#hiddenHeat"), ch = 20;
+  const [ctx, P] = chartBase(cv, 50 + ch * rows.length, { l: 190, r: 16, t: 8, b: 42 });
+  const vals = grid.flat().filter(v => isNum(v) && v > 0);
+  if (!vals.length) return;
+  const lo = Math.log10(Math.min(...vals)), hi = Math.log10(Math.max(...vals));
+  const cw = (P.r - P.l) / grid.length, color = runColor(+S.hiddenRun);
+  grid.forEach((col, p) => rows.forEach((b, j) => {
+    const v = col[b]; if (!isNum(v)) return;
+    ctx.globalAlpha = 0.08 + 0.92 * (Math.log10(Math.max(v, 1e-30)) - lo) / Math.max(hi - lo, 1e-9);
+    ctx.fillStyle = color; ctx.fillRect(P.l + p * cw, P.t + j * ch, Math.ceil(cw), ch - 2);
+    cv._hits.push({ x0: P.l + p * cw, x1: P.l + (p + 1) * cw, y0: P.t + j * ch, y1: P.t + (j + 1) * ch, html: `<b>${esc(m.points[p].point)}</b> · ${esc(labels[b])}<br>median rel L2 ${fmt(v)}` });
+  }));
+  ctx.globalAlpha = 1; ctx.fillStyle = css("--muted"); ctx.textAlign = "right";
+  rows.forEach((b, j) => ctx.fillText(labels[b].slice(0, 30), P.l - 7, P.t + j * ch + ch / 2 - 1));
+  ctx.textAlign = "center";
+  m.points.forEach((row, p) => {
+    const q = row.point;
+    if (q === "embed" || q === "final_norm" || (/^layer\d+$/.test(q) && +q.slice(5) % 5 === 4 && p < m.points.length - 3))
+      ctx.fillText(hiddenTick(q), P.l + (p + 0.5) * cw, P.t + rows.length * ch + 12);
+  });
+  ctx.fillText(`color: log10 median rel L2, ${fmt(10 ** lo)} … ${fmt(10 ** hi)}`, (P.l + P.r) / 2, P.h - 9);
+}
+// ---------- end hidden states ----------
 
 // ---------- token explorer ----------
 const xr = () => ({ a: +$("#runA").value || 0, b: +$("#runB").value });
