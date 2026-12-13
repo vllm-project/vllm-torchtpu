@@ -13,23 +13,20 @@
 # limitations under the License.
 """A model directory registers a --kv-cache-dtype for its architectures."""
 
-import functools
 import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import jax
 import jax.numpy as jnp
 import pytest
 import torch
 import vllm.config.cache as vllm_cache
-from jax.experimental.pallas import tpu as pltpu
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
+from tests.kernels.batched_rpa_test_utils import trace_ragged_paged_attention
 from vllm_torchtpu import dtype_utils, kv_cache_dtypes
-from vllm_torchtpu.kernels.experimental.batched_rpa import wrapper as rpa_wrapper
 from vllm_torchtpu.kernels.experimental.batched_rpa.configs import KVLayout
 from vllm_torchtpu.layers.adapter import attention
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
@@ -236,33 +233,6 @@ def _batched_kernel_dtypes(name):
     return tuple(jnp.dtype(to_jax[dtype]) for dtype in seen)
 
 
-def _trace_batched_kernel(k_dtype, v_dtype, cache_dtype):
-    """Traces the batched RPA kernel's wrapper on a TPU7x's lane counts;
-    `jax.make_jaxpr` lowers and compiles nothing."""
-    layout = KVLayout.HEAD_ALONG_SUBLANE
-    cache_shape = rpa_wrapper.get_kv_cache_shape(
-        16, 128, 2, 128, cache_dtype, kv_layout=layout
-    )
-    args = [
-        jax.ShapeDtypeStruct(shape, dtype)
-        for shape, dtype in (
-            ((16, 8, 128), jnp.bfloat16),
-            ((16, 2, 128), k_dtype),
-            ((16, 2, 128), v_dtype),
-            (cache_shape, cache_dtype),
-            ((8,), jnp.int32),
-            ((16,), jnp.int32),
-            ((9,), jnp.int32),
-            ((3,), jnp.int32),
-        )
-    ]
-    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
-    with patch.object(pltpu, "get_tpu_info", return_value=info):
-        jax.make_jaxpr(
-            functools.partial(rpa_wrapper.ragged_paged_attention, kv_layout=layout)
-        )(*args)
-
-
 @pytest.mark.parametrize(
     "name", ["bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2", "registered_fp8"]
 )
@@ -273,7 +243,9 @@ def test_batched_kernel_accepts_the_kv_the_layer_writes(name):
     register("registered_fp8", "float8_e5m2", "ArchA")
     k_dtype, v_dtype, cache_dtype = _batched_kernel_dtypes(name)
     assert k_dtype == v_dtype == cache_dtype
-    _trace_batched_kernel(k_dtype, v_dtype, cache_dtype)
+    trace_ragged_paged_attention(
+        k_dtype, v_dtype, cache_dtype, KVLayout.HEAD_ALONG_SUBLANE
+    )
 
 
 def test_batched_kernel_refuses_unquantized_kv_for_a_registered_dtype():
@@ -289,7 +261,7 @@ def test_batched_kernel_refuses_unquantized_kv_for_a_registered_dtype():
         match=r"keys \(bfloat16\) and values \(bfloat16\) must have the KV "
         r"cache's dtype \(int8\)",
     ):
-        _trace_batched_kernel(*dtypes)
+        trace_ragged_paged_attention(*dtypes, KVLayout.HEAD_ALONG_SUBLANE)
 
 
 def test_block_sizing_resolves_registered_name():
