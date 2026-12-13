@@ -54,6 +54,9 @@ logger = init_logger(__name__)
 # dies on an unbound axis name. Any consumer that cares asserts against that
 # constant; this default is what makes it work.
 EP_AXIS_NAME = "d"
+# The axes of the EP mesh seen as DP engines x TP groups (dp_tp_view).
+DP_AXIS_NAME = "dp"
+TP_AXIS_NAME = "tp"
 
 _MESH_CACHE: dict[tuple[str, tuple[int, ...]], Any] = {}
 _TOKEN_GROUP_CACHE: dict[tuple, tuple[tuple[int, ...], ...]] = {}
@@ -332,3 +335,17 @@ def build_ep_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
     )
     _MESH_CACHE[cache_key] = mesh
     return mesh
+
+
+def dp_tp_view(mesh: Any, tp: int) -> Any:
+    """The one-axis EP ``mesh`` as a (DP_AXIS_NAME, TP_AXIS_NAME) mesh: mesh
+    index i at (i // tp, i % tp), so each TP group is a block of tp
+    consecutive mesh indices."""
+    import numpy as np
+    from jax.sharding import Mesh
+
+    devices = np.asarray(mesh.devices).reshape(-1)
+    return Mesh(
+        devices.reshape(devices.size // tp, tp),
+        axis_names=(DP_AXIS_NAME, TP_AXIS_NAME),
+    )

@@ -55,6 +55,7 @@ def _unarmed(monkeypatch):
         fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
     )
     monkeypatch.setattr(util, "RECIPROCAL_SCALE", False)
+    monkeypatch.setattr(fused_moe_gmm, "NONEP_PERMUTE", "sorts")
 
 
 def _model(arch=QWEN3_5, shape=None):

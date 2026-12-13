@@ -1,0 +1,328 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The few-token MoE layer with its dispatch and combine in the kernel, as a torch op.
+
+On a DP x TP layout (DP >= 2, TP = 2) whose TP pairs are consecutive cores of
+the EP mesh, a replicated sequence-parallel MoE step of a layer the few-token
+kernel serves (every TP core holds its engine's rows; the DP engines' rows are
+gathered for the expert pass) runs its DP all-gather, the moe_lowtok expert
+pass and the DP reduce-scatter plus TP all-reduce as one Pallas call over the
+(dp, tp) view of the mesh (kernels/experimental/moe_lowtok/fused_collectives.py).
+Steps above the few-token cap keep the served path inside the op: XLA's
+all-gather, the grouped-matmul MoE and XLA's reduce-scatter and all-reduce.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import jax
+import jax.numpy as jnp
+import torch
+from jax import lax
+from jax.sharding import Mesh, PartitionSpec
+
+from vllm_torchtpu import envs
+from vllm_torchtpu.distributed.ep_mesh import (
+    DP_AXIS_NAME,
+    EP_AXIS_NAME,
+    TP_AXIS_NAME,
+    build_ep_mesh,
+    dp_tp_view,
+    ep_mesh_index,
+)
+from vllm_torchtpu.distributed.sharded_jax_op import sharded_jax_op
+from vllm_torchtpu.kernels.experimental.moe_lowtok import fused_collectives
+from vllm_torchtpu.layers.adapter import (
+    fused_moe_ep_v3,
+    sequence_parallel,
+    small_all_reduce_op,
+    token_padding,
+)
+from vllm_torchtpu.layers.adapter.quantization import moe_lowtok_scores
+from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    GmmFp8MoeSchedule,
+    _get_topk_weights_dtype,
+)
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
+# Keyed on (top-k, float32 top-k weights, the scores op's statics): each
+# combination is its own program.
+_OpKey = tuple[int, bool, moe_lowtok_scores.OpStatics]
+_OPS: dict[_OpKey, torch.library.CustomOpDef] = {}
+# The program's operand and result specs: rows by DP engine; the experts'
+# weights, scales and experts_start, and the core's mesh index (fused EP v3's
+# rank buffer), by core.
+_OUT_SPEC = PartitionSpec(DP_AXIS_NAME)
+_IN_SPECS = (_OUT_SPEC, _OUT_SPEC) + (PartitionSpec((DP_AXIS_NAME, TP_AXIS_NAME)),) * 6
+_DP = 0
+_TP = 0
+_ARMED = False
+_CHECKED = False
+# The scores op's statics (moe_lowtok_scores.op_statics), read once when the op
+# is armed, outside any trace; the program's path above the cap runs
+# moe_scores_fn with them.
+_STATICS: moe_lowtok_scores.OpStatics | None = None
+
+
+def maybe_prebuild(layer, scores_op) -> None:
+    """:func:`prebuild` for a layer whose steps can reach the op (fused EP v3's,
+    served by the scores entry without copy slots under EP), then the op for
+    its top-k on ``layer._lowtok_fused_op`` if the fused kernel takes it."""
+    if not (
+        scores_op is not None
+        and not layer._lowtok_has_copies
+        and layer.moe_config.moe_parallel_config.use_ep
+    ):
+        return
+    prebuild()
+    if not _ARMED:
+        return
+    reason = fused_collectives.unsupported_reason(
+        hidden=int(layer.w13_weight.shape[1]),
+        inter=int(layer.w2_weight.shape[1]),
+        n_experts=int(layer.w13_weight.shape[0]),
+        n_logits=int(layer.global_num_experts),
+        dp=_DP,
+        tp=_TP,
+    )
+    if reason is not None:
+        logger.warning_once(
+            "moe_lowtok fused collectives not used for a MoE layer: %s; its "
+            "steps keep the XLA collectives",
+            reason,
+        )
+        return
+    # Built here, outside the traced region, for each layer's own top-k (a
+    # drafter's layer can differ from the target's); apply() calls it.
+    layer._lowtok_fused_op = _build_op(int(layer.moe_config.experts_per_token))
+
+
+def prebuild() -> None:
+    """Arm the op for this deployment, outside any traced region.
+
+    ``maybe_prebuild`` calls it for a layer the op can serve. Armed when the
+    layout is DP x TP over the EP mesh with TP pairs on consecutive cores;
+    otherwise a no-op.
+    """
+    global _DP, _TP, _ARMED, _CHECKED, _STATICS
+    if _CHECKED:
+        return
+    _CHECKED = True
+    from vllm.distributed.parallel_state import get_dp_group, get_tp_group
+
+    mesh = build_ep_mesh()
+    if mesh is None:
+        return
+    cores = mesh.shape[EP_AXIS_NAME]
+    tp = int(get_tp_group().world_size)
+    dp = int(get_dp_group().world_size)
+    index = ep_mesh_index()
+    assert index is not None  # build_ep_mesh found the EP group
+    if dp * tp != cores or dp < 2 or tp != fused_collectives.TP_PAIR:
+        logger.debug(
+            "moe_lowtok fused collectives not armed: dp=%d x tp=%d is not a "
+            "DP x TP%d layout of the %d-core EP mesh",
+            dp,
+            tp,
+            fused_collectives.TP_PAIR,
+            cores,
+        )
+        return
+    # Every worker of a DP x TP2 layout gets here, so each enters the one
+    # agreement (a collective), whatever its own chip check found.
+    if not small_all_reduce_op.tp_pairs_agreed(
+        mesh, index, tp, "The moe_lowtok fused collectives", dp
+    ):
+        logger.warning_once(
+            "moe_lowtok fused collectives not armed: on this dp=%d x tp=%d "
+            "layout the TP groups are not the EP mesh's blocks of %d "
+            "consecutive cores, or the DP groups not the cores with one TP "
+            "index, or some worker's chip topology does not put each TP pair "
+            "on one chip; the layer keeps the XLA collectives",
+            dp,
+            tp,
+            tp,
+        )
+        return
+    _DP, _TP = dp, tp
+    _STATICS = moe_lowtok_scores.op_statics()
+    _ARMED = True
+    logger.info(
+        "moe_lowtok fused collectives armed | dp=%d tp=%d | few-token cap %d rows",
+        dp,
+        tp,
+        moe_lowtok_scores.armed_max_tokens(),
+    )
+
+
+def program(
+    mesh: Mesh,
+    topk: int,
+    cap: int,
+    *,
+    topk_weights_dtype: jnp.dtype,
+    statics: moe_lowtok_scores.OpStatics,
+) -> Callable[..., jax.Array]:
+    """The op's JAX program over ``mesh`` (``ep_mesh.dp_tp_view``), operands in
+    :func:`apply`'s order: the fused kernel for a step of at most ``cap`` rows
+    whose VMEM plan fits, else XLA's collectives around ``moe_scores_fn``."""
+    dp_axis, tp_axis = DP_AXIS_NAME, TP_AXIS_NAME
+    dp, tp = mesh.shape[dp_axis], mesh.shape[tp_axis]
+
+    def body(x, scores, w13, w2, s13, s2, experts_start, rank):
+        start = experts_start[0]
+        rows_l = x.shape[0]
+        # Mesh index i is (i // tp, i % tp) on the (dp, tp) view.
+        index = rank.reshape(())
+        core = jnp.stack([index // tp, index % tp]).astype(jnp.int32)
+        if 0 < dp * rows_l <= cap and fused_collectives.fits_vmem(
+            rows_l,
+            x.shape[1],
+            w13.shape[2] // 2,
+            w13.shape[0],
+            scores.shape[1],
+            scores.dtype,
+            dp,
+        ):
+            # The rows travel as per-row FP8 wherever the kernel takes them.
+            return fused_collectives.moe_lowtok_fused(
+                x,
+                scores,
+                w13,
+                s13,
+                w2,
+                s2,
+                start,
+                rank=core,
+                topk=topk,
+                dp=dp,
+                tp=tp,
+                dispatch_fp8=fused_collectives.fp8_dispatch_fits(rows_l),
+                topk_weights_dtype=topk_weights_dtype,
+            )
+        # Above the cap: the served path, inside the op.
+        xg = lax.all_gather(x, dp_axis, axis=0, tiled=True)
+        lg = lax.all_gather(scores, dp_axis, axis=0, tiled=True)
+        # Without num_primary_experts: a layer the op serves has no copy
+        # slots (serves() refuses one with copy tables, and the scores entry
+        # gives any other layer a scores op only when its slots times the EP
+        # size are the global experts), so the bound the scores op passes,
+        # if any, is every local slot, which is what None means.
+        out = moe_lowtok_scores.moe_scores_fn(
+            xg, lg, w13, w2, s13, s2, start, topk=topk, **statics._asdict()
+        )
+        out = lax.psum_scatter(out, dp_axis, scatter_dimension=0, tiled=True)
+        return lax.psum(out, tp_axis)
+
+    def fn(
+        x: jax.Array,
+        scores: jax.Array,
+        w13: jax.Array,
+        w2: jax.Array,
+        s13: jax.Array,
+        s2: jax.Array,
+        experts_start: jax.Array,
+        rank: jax.Array,
+    ) -> jax.Array:
+        return jax.shard_map(
+            body,
+            mesh=mesh,
+            in_specs=_IN_SPECS,
+            out_specs=_OUT_SPEC,
+            check_vma=False,
+        )(x, scores, w13, w2, s13, s2, experts_start, rank)
+
+    return fn
+
+
+def _build_op(topk: int) -> torch.library.CustomOpDef:
+    # The routing weights' dtype for the op's bf16 rows, by fused_moe_gmm's
+    # rule, chosen once: it picks the op's key, its name and the program's
+    # dtype, so they cannot disagree. bf16 and float32 are two programs.
+    topk_weights_dtype = jnp.dtype(_get_topk_weights_dtype(jnp.bfloat16))
+    weights_f32 = topk_weights_dtype == jnp.float32
+    # The scores op's statics read when the op was armed (its cap, router
+    # and options, and the grouped matmul schedule) run above the cap, so
+    # they are part of the key, and the schedule of the name, as in the
+    # scores ops.
+    statics = _STATICS
+    assert statics is not None  # prebuild armed the op
+    gmm = GmmFp8MoeSchedule(statics.gmm_rhs_stream, statics.gmm_tuned_fp8_moe)
+    key = (topk, weights_f32, statics)
+    op = _OPS.get(key)
+    if op is not None:
+        return op
+    mesh = build_ep_mesh()
+    assert mesh is not None  # prebuild armed the op on this mesh
+    mesh2 = dp_tp_view(mesh, _TP)
+
+    def fake(x, scores, w13, w2, s13, s2, experts_start, rank):
+        return torch.empty_like(x)
+
+    # jax_op registers a torch op per name, and a second registration under a
+    # taken name replaces the first: an op built under other statics takes a
+    # free name.
+    op = sharded_jax_op(
+        moe_lowtok_scores.free_op_name(
+            f"pallas::moe_lowtok_fused_k{topk}"
+            + ("_wf32" if weights_f32 else "")
+            + moe_lowtok_scores.gmm_op_name_suffix(gmm)
+        ),
+        program(
+            mesh2,
+            topk,
+            statics.max_tokens,
+            topk_weights_dtype=topk_weights_dtype,
+            statics=statics,
+        ),
+        mesh=mesh2,
+        input_partition_specs=_IN_SPECS,
+        output_partition_specs=_OUT_SPEC,
+        fake=fake,
+    )
+    _OPS[key] = op
+    return op
+
+
+def serves(layer, is_sequence_parallel: bool) -> bool:
+    """Whether this layer's step takes the fused op: the op is armed,
+    :func:`maybe_prebuild` kept an op on the layer, and the step's rows are
+    replicated over TP. The FP8 method sets ``_lowtok_fused_op`` on every
+    layer of its fused EP v3 path."""
+    return (
+        _ARMED
+        and layer._lowtok_fused_op is not None
+        and sequence_parallel.rows_are_replicated(is_sequence_parallel)
+    )
+
+
+def apply(layer, x: torch.Tensor, router_logits: torch.Tensor) -> torch.Tensor:
+    """This engine's rows summed over every rank."""
+    logits = router_logits
+    if envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        # The op takes this engine's own rows, so the mask is the local one.
+        logits = token_padding.mask_padded_router_logits(logits, is_local_tensor=True)
+    return layer._lowtok_fused_op(
+        x,
+        logits,
+        layer.w13_weight,
+        layer.w2_weight,
+        layer.w13_weight_scale_inv,
+        layer.w2_weight_scale_inv,
+        layer._experts_start.reshape(1),
+        fused_moe_ep_v3._RANK_BUFFER,
+    )

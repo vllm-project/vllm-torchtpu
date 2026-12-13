@@ -55,6 +55,8 @@ MAINS = (False, False, False)
 @pytest.fixture(autouse=True)
 def _mains_default(monkeypatch):
     monkeypatch.setattr(util, "RECIPROCAL_SCALE", False)
+    # apply_kernel_numerics selects the two-sort routing on the 397B shape.
+    monkeypatch.setattr(fused_moe_gmm, "NONEP_PERMUTE", "sorts")
     monkeypatch.setattr(
         fused_moe_gmm, "_GMM_FP8_MOE_SCHEDULE", fused_moe_gmm.GmmFp8MoeSchedule()
     )

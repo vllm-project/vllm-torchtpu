@@ -119,8 +119,9 @@ def is_measured_target(model_config) -> bool:
         return True
     logger.info_once(
         "Qwen3.5 kernel levers (reciprocal-scale quantize, tuned and streamed "
-        "FP8 MoE grouped matmul, few-token MoE kernel) left at main's "
-        "arithmetic: they were measured for Qwen3.5-397B-A17B on TPU7x only."
+        "FP8 MoE grouped matmul, two-sort non-EP MoE routing, few-token MoE "
+        "kernel) left at main's arithmetic and code: they were measured for "
+        "Qwen3.5-397B-A17B on TPU7x only."
     )
     return False
 
@@ -134,11 +135,15 @@ def apply_kernel_numerics(model_config) -> bool:
     in the process still takes them."""
     if not is_measured_target(model_config):
         return False
+    # Imported where the rule applies, not at the module top: every vLLM
+    # process imports this module through the general plugin
+    # (register_models), and only the measured target needs these kernels.
     from vllm_torchtpu.kernels.quantized_matmul import util
     from vllm_torchtpu.layers.core import fused_moe_gmm
 
     util.set_reciprocal_scale(True)
     fused_moe_gmm.set_gmm_fp8_moe_schedule(rhs_stream=True, tuned_fp8_moe=True)
+    fused_moe_gmm.set_nonep_permute("two_sorts")
     fused_moe_gmm.set_lowtok_row_caps(_MOE_LOWTOK_MAX_TOKENS_BY_EP)
     return True
 

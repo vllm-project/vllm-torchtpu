@@ -23,8 +23,18 @@ from jax.experimental.pallas import tpu as pltpu
 LANES = 128
 MESH = pl.DeviceIdType.MESH
 
+# Barrier semaphore groups (pltpu.CompilerParams.collective_id) of the Pallas
+# collectives that can run in one decode program; each needs its own. The fused
+# EP MoE kernels use 0 and 3 (kernels/fused_moe/v3/layout.py).
+ALL_REDUCE_COLLECTIVE_ID = 5
+REDUCE_SCATTER_COLLECTIVE_ID = 7
+MOE_LOWTOK_FUSED_COLLECTIVE_ID = 9
+
 
 def peer(j, axis, dict_ids):
+    """The device id of core ``j`` on ``axis``. A dict id names only that axis:
+    JAX fills each other axis of the mesh with this core's own index, in the
+    Mosaic lowering and in the interpreter."""
     return {axis: jnp.int32(j)} if dict_ids else (jnp.int32(j),)
 
 
