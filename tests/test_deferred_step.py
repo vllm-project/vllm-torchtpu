@@ -237,6 +237,48 @@ def test_arrival_during_a_prefill_step_joins_the_next_step(clock, prompt_chunks)
     assert idle == pytest.approx(0.0, abs=1e-9)
 
 
+class _Hook:
+    def __init__(self, clock, every):
+        self.clock, self.every, self.calls = clock, every, []
+
+    def run(self, deadline):
+        self.calls.append(round(self.clock.now - 100.0, 3))
+        return self.clock.now + self.every
+
+
+@pytest.fixture
+def wait_hooks(monkeypatch):
+    monkeypatch.setattr(deferred_step, "_wait_hooks", [])
+
+
+def _waiting_stepper(clock, arrivals):
+    stepper = deferred_step.DeferredStepper.__new__(deferred_step.DeferredStepper)
+    stepper.core = SimpleNamespace(input_queue=_Inputs(clock, arrivals))
+    return stepper
+
+
+def test_wait_runs_hooks_until_the_deadline(clock, wait_hooks):
+    hook = _Hook(clock, 0.06)
+    deferred_step.add_wait_hook(hook.run)
+    assert not _waiting_stepper(clock, [])._request_queued_before(100.2)
+    assert hook.calls == [0.0, 0.06, 0.12, 0.18]
+    assert clock.now == pytest.approx(100.2)
+
+
+def test_wait_with_hooks_still_ends_at_an_arrival(clock, wait_hooks):
+    hook = _Hook(clock, 0.05)
+    deferred_step.add_wait_hook(hook.run)
+    assert _waiting_stepper(clock, [100.07])._request_queued_before(100.2)
+    assert hook.calls == [0.0, 0.05]
+    assert clock.now == pytest.approx(100.07)
+
+
+def test_wait_drops_hooks_whose_owner_is_gone(clock, wait_hooks):
+    deferred_step.add_wait_hook(_Hook(clock, 0.05).run)
+    assert not _waiting_stepper(clock, [])._request_queued_before(100.2)
+    assert deferred_step._wait_hooks == []
+
+
 def test_steps_without_prefill_tokens_are_never_deferred(clock):
     """Long decode steps the size of steps that carried short prompts."""
     decode_s = 0.1

@@ -290,3 +290,65 @@ def test_each_executor_pushes_for_its_own_pipeline_size(monkeypatch, queue):
     assert four.execute_model(_step(16, 1)) == ("forward", 1)
     assert [c[0] for c in four.calls] == ["pp_settle"]
     assert queue(1, 1).kwargs["max_chunks"] == 24
+
+
+class _Hook:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, wave_start, period):
+        self.calls.append((wave_start, period))
+
+
+def test_wait_hooks_get_the_wave_start_and_a_short_period(monkeypatch):
+    monkeypatch.setattr(pp_push, "_wait_hooks", [])
+    monkeypatch.setattr(pp_push, "_result_times", pp_push.deque(maxlen=33))
+    monkeypatch.setattr(pp_push, "_results_read", 0)
+    reads = [10.0, 10.2, 10.3, 10.6]
+    fake_time = SimpleNamespace(monotonic=lambda: reads.pop(0) if reads else 11.0)
+    monkeypatch.setattr(pp_push, "time", fake_time)
+    hook = _Hook()
+
+    class _Owner:
+        def on_wait(self, wave_start, period):
+            hook(wave_start, period)
+
+    owner = _Owner()
+    pp_push.add_wait_hook(owner.on_wait)
+    executor, wave = _Executor(), pp_push._WaveState(stages=2)
+    pending = Future()
+    for i in range(4):
+        step = wave.dispatched()
+        inner = _done(step)
+        if i == 3:
+            # A result not read yet: the hooks run before the engine blocks.
+            inner = pending
+            pending.set_result(step)
+            monkeypatch.setattr(pending, "done", lambda: False)
+        pp_push._PushFuture(inner, executor, wave, step, wave.real_steps).result()
+    # Results already read run no hook; the pending one gets the last read
+    # (10.3) and the low quantile of the intervals [0.2, 0.1].
+    assert hook.calls == [(10.3, pytest.approx(0.1))]
+    assert pp_push.results_read() == 4
+
+
+def test_wait_hooks_skip_a_finished_result_and_a_timed_wait(monkeypatch):
+    monkeypatch.setattr(pp_push, "_wait_hooks", [])
+    monkeypatch.setattr(
+        pp_push, "_result_times", pp_push.deque([1.0, 1.1, 1.2], maxlen=33)
+    )
+    calls = []
+
+    class _Owner:
+        def on_wait(self, wave_start, period):
+            calls.append(wave_start)
+
+    owner = _Owner()
+    pp_push.add_wait_hook(owner.on_wait)
+    executor, wave = _Executor(), pp_push._WaveState(stages=2)
+    step = wave.dispatched()
+    pp_push._PushFuture(_done(step), executor, wave, step, wave.real_steps).result()
+    pp_push._PushFuture(_done(step), executor, wave, step, wave.real_steps).result(
+        timeout=1.0
+    )
+    assert calls == []
