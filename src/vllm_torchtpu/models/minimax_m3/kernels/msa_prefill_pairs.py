@@ -446,20 +446,19 @@ def _plan_expand(
             return jnp.where(lanes < _TILE - lane, here, nxt)
 
         to = window(at_ref)
+        # No word: the sign bit alone, which no distance bit tests.
+        empty = jnp.iinfo(jnp.int32).min
         word = jnp.where(
             to < base + _PAD_TILE,
             (to - base - flat) << _WORD_BITS | window(word_ref),
-            -1,
+            empty,
         )
         for b in reversed(range((_PAD_TILE - 1).bit_length())):
-            down = _plan_b_down(word[None], 1 << b, -1)[0]
-            come = (down >= 0) & (
-                jax.lax.shift_right_logical(down, _WORD_BITS + b) & 1 == 1
+            bit = 1 << (_WORD_BITS + b)
+            down = _plan_b_down(word[None], 1 << b, empty)[0]
+            word = jnp.where(
+                down & bit != 0, down, jnp.where(word & bit == 0, word, empty)
             )
-            stay = (word >= 0) & (
-                jax.lax.shift_right_logical(word, _WORD_BITS + b) & 1 == 0
-            )
-            word = jnp.where(come, down, jnp.where(stay, word, -1))
         slot = t % 2
         pl.when(t >= 2)(lambda: copy(slot, row0).wait())  # the source only sizes it
         stage[slot] = jnp.where(word >= 0, word & ((1 << _WORD_BITS) - 1), dummy)
