@@ -75,8 +75,8 @@ def flash_attention_qk_softmax(
     """Flash attention kernel.
 
     `custom_mask=None` means every score in the tile is visible (the caller
-    proved the KV block lies entirely below the causal diagonal), so the
-    mask select is skipped.
+    proved it, see `kernel.block_fully_visible`), so the mask select is
+    skipped.
     """
     b, k_heads, tq, h_size = q.shape
 
