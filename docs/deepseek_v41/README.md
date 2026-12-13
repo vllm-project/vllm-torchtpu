@@ -75,7 +75,7 @@ them).
 A layout whose ranks each lead with such a permutation's slots and hold, in
 their spare slots, one more copy of distinct experts of other ranks is applied
 router-ordered too: the copies are late-bound replicas. The router still scores
-the primaries; in a decode-sized step (the push layer's pair-table path) the
+the primaries; in a decode-sized step (the push layer's exchange-tables path) the
 routing-exchange kernel binds each replicated expert some rank selected to the
 copy whose rank visits fewer experts, from the exchanged counts every rank
 holds, so no step pays a slot-table lookup or splits an expert's rows over two

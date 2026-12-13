@@ -234,6 +234,17 @@ def _combine_arrivals_fs(
     return combined if fold is None else _fold(combined, *fold)
 
 
+def _bind_moved(ids, replicas, moved):
+    """Slot ids with each late-bound replica pair that moved
+    (plan_kernel._late_bind's flags, `moved` [1, 128]) read as its replica:
+    replicas [R, 2] i32 (primary slot, replica slot)."""
+    n_rep = replicas.shape[0]
+    primary = jnp.where(moved[0, :n_rep] > 0, replicas[:, 0], -1)
+    hit = ids[..., None] == primary
+    to = jnp.sum(jnp.where(hit, replicas[:, 1], 0), axis=-1)
+    return jnp.where(jnp.any(hit, axis=-1), to, ids)
+
+
 def _fold(combined, keep, addend, scale):
     """`_combine_arrivals_fs`'s `fold` on a combined output."""
     combined = jnp.where(keep[:, None], combined, jnp.zeros_like(combined))
@@ -485,10 +496,11 @@ def fused_ep_moe_push(
     shard's first e_logical / ep slots hold every expert once, in the order
     the router scores them, and the rest hold copies; row i names a copy's
     (primary slot, replica slot). Selection maps router id p to its primary
-    slot, and a step admitted to the pair-table path then binds each
-    replicated expert to the copy on the shard visiting fewer experts
-    (plan_kernel._late_bind); larger steps use the primaries. Every copy
-    holds the same weights, so outputs do not change.
+    slot, and a step on the exchange-tables path (decode sizes, short of the
+    wide-pair path) then binds each replicated expert to the copy on the
+    shard visiting fewer experts (plan_kernel._late_bind); larger steps use
+    the primaries. Every copy holds the same weights, so outputs do not
+    change.
 
     `shared_expert` (w13, s13, w2, s2), replicated, is the layer's per-channel
     FP8 shared expert (`kernels/quantized_matmul/shared_expert.fp8_swiglu_mlp`
@@ -753,12 +765,8 @@ def fused_ep_moe_push(
         and tc_exchange
         and exchange_tables
         and kernel_plan_tables
-        and pair_kernel
         and not wide_pairs
         and form.quantized_activations
-        and pair_tables_apply(
-            t_local, topk, layout[0], act_scale_slab_rows(ragged_stride)
-        )
     )
     n_rep = int(replica_slots.shape[0]) if late_replicas else 0
 
@@ -1058,6 +1066,13 @@ def fused_ep_moe_push(
         gathered = None
         # The wide path's payload carries ranked words, not expert ids.
         if sharded_plan and not wide_pairs:
+            if moved is not None:
+                # The XLA per-pair lookups below read the pairs' expert ids:
+                # the moved ones are their replicas' now (the pair kernel
+                # remaps them itself).
+                pairs_g = _bind_moved(pairs_g, replicas_l, moved)
+                local_blocks = _bind_moved(local_blocks, replicas_l, moved)
+                block_hist = pair_block_hist(local_blocks, e_total)
             gathered = GatheredPairs(
                 expert_blocks=pairs_g.reshape(T * topk // block, block),
                 local_blocks=local_blocks,
