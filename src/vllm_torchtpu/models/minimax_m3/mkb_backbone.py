@@ -292,6 +292,13 @@ class Plan:
     rh_tab: tuple = ()  # MK_MOE_AR rh*: the served tp_all_reduce_rh layout table ([13, n] i32 rows)
 
 
+def pad_tokens() -> int:
+    """The prologue's static padded T: MAX_TOKENS rounded up to whole 16-row tiles (the fp4 write path). MAX_TOKENS
+    may sit between buckets (e.g. 72 with SKIP_TOKENS=48, so the T64 trace's range [64, 72] never collapses to one
+    value); read at call time (tests patch MAX_TOKENS)."""
+    return -(-MAX_TOKENS // 16) * 16
+
+
 def plan_of(model: Any) -> Plan | None:
     return model.__dict__.get(PLAN_ATTR)
 
@@ -940,7 +947,7 @@ def _at_tmax(shapes):
     """The step shapes with T = MAX_TOKENS (every prologue output's size is monotone in T)."""
     shapes = list(shapes)
     i = META_IN.index("positions")
-    shapes[i] = jax.ShapeDtypeStruct((MAX_TOKENS,), shapes[i].dtype)
+    shapes[i] = jax.ShapeDtypeStruct((pad_tokens(),), shapes[i].dtype)
     return shapes
 
 
@@ -966,7 +973,7 @@ def _build_prologue_op(plan: Plan):
 
     def fake(*args):
         # positions / is_padding may be T-sized (symbolic): never read their sizes (only T <= MAX_TOKENS matters)
-        shapes = [jax.ShapeDtypeStruct((MAX_TOKENS,) if i in (ipos, ipad) else tuple(int(d) for d in a.shape),
+        shapes = [jax.ShapeDtypeStruct((pad_tokens(),) if i in (ipos, ipad) else tuple(int(d) for d in a.shape),
                                        _jdt(a.dtype)) for i, a in enumerate(args)]
         res = jax.eval_shape(raw, *_at_tmax(shapes))
         return tuple(torch.empty(r.shape, dtype=_tdt(r.dtype), device=args[0].device) for r in res)
@@ -1568,7 +1575,7 @@ def _c32_prologue_fn(lanes: int, dcp: int, topk: int, decode_rows: int, q_heads:
 def _c32_at_tmax(shapes, meta_in=C32_META_IN):
     shapes = list(shapes)
     i = meta_in.index("positions")
-    shapes[i] = jax.ShapeDtypeStruct((MAX_TOKENS,), shapes[i].dtype)
+    shapes[i] = jax.ShapeDtypeStruct((pad_tokens(),), shapes[i].dtype)
     return shapes
 
 
@@ -1619,7 +1626,7 @@ def build_c32_prologue_op(mesh, axis: str, *, lanes: int, dcp: int, topk: int, d
 
     def fake(*args):
         # positions may be T-sized (symbolic): never read its size
-        shapes = [jax.ShapeDtypeStruct((MAX_TOKENS,) if i == ipos else tuple(int(d) for d in a.shape), _jdt(a.dtype))
+        shapes = [jax.ShapeDtypeStruct((pad_tokens(),) if i == ipos else tuple(int(d) for d in a.shape), _jdt(a.dtype))
                   for i, a in enumerate(args)]
         res = c32_prologue_shapes(raw, shapes, "c32split", C32_META_IN)
         return tuple(torch.empty(r.shape, dtype=_tdt(r.dtype), device=args[0].device) for r in res)
@@ -1931,7 +1938,7 @@ def build_ns_prologue_op(mesh, axis: str, *, dcp: int, topk: int, decode_rows: i
 
     def fake(*args):
         # positions may be T-sized (symbolic): never read its size
-        shapes = [jax.ShapeDtypeStruct((MAX_TOKENS,) if i == ipos else tuple(int(d) for d in a.shape), _jdt(a.dtype))
+        shapes = [jax.ShapeDtypeStruct((pad_tokens(),) if i == ipos else tuple(int(d) for d in a.shape), _jdt(a.dtype))
                   for i, a in enumerate(args)]
         res = c32_prologue_shapes(raw, shapes, "c32ns", NS_META_IN)
         return tuple(torch.empty(r.shape, dtype=_tdt(r.dtype), device=args[0].device) for r in res)
