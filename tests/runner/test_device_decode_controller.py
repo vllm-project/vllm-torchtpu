@@ -548,6 +548,7 @@ def test_stock_steps_write_their_outcome_into_the_slots(monkeypatch, async_sched
         ({"prompt_logprobs": 1}, "prompt_logprobs"),
         ({"min_tokens": 3, "stop_token_ids": [5]}, "min_tokens"),
         ({"allowed_token_ids": [1, 2, 3]}, "unsupported_sampling"),
+        ({"logprob_token_ids": [1, 2]}, "unsupported_sampling"),
     ],
     ids=[
         "min_p",
@@ -557,6 +558,7 @@ def test_stock_steps_write_their_outcome_into_the_slots(monkeypatch, async_sched
         "prompt_logprobs",
         "min_tokens",
         "allowed_token_ids",
+        "logprob_token_ids",
     ],
 )
 def test_sampling_the_head_cannot_apply_runs_on_the_stock_path(
@@ -758,6 +760,20 @@ def test_a_row_with_tokens_left_to_compute_runs_on_the_stock_path(monkeypatch):
     assert controller._plan_step(output, 1) == SLOT_NOT_READY
 
 
+def test_a_full_logprobs_batch_runs_on_the_stock_path(monkeypatch):
+    """A step that asks for full logprobs (logprobs=-1) runs on the stock
+    path, as with the flag off. The input batch stores such a request's
+    width as the vocab size, so the test sets -1, the value the stock
+    path checks for, on the batch."""
+    engine, output = _decode_ready_step(monkeypatch)
+    runner, controller = engine.runner, engine.controller
+    runner._update_states(output)
+    controller.on_states_updated(output)
+    assert not isinstance(controller._plan_step(output, 1), str)
+    runner.input_batch.num_logprobs["a"] = -1
+    assert controller._plan_step(output, 1) == controller_mod.UNSUPPORTED_SAMPLING
+
+
 @pytest.mark.parametrize(
     ("field", "value", "reason"),
     [
@@ -777,6 +793,8 @@ def test_structured_output_encoder_and_kv_steps_run_on_the_stock_path(
     assert not isinstance(controller._plan_step(output, 1), str)
     setattr(output, field, value)
     assert controller._plan_step(output, 1) == reason
+    # Only the KV connector step also turns device steps off.
+    assert controller.enabled == (field != "kv_connector_metadata")
 
 
 @pytest.mark.parametrize("tensor_parallel_size", [1, 2])
@@ -1446,15 +1464,15 @@ def _logprob_lists(ids, values, ranks):
     )
 
 
-def _greedy_logprob_case():
+def _greedy_logprob_case(top=5):
     """One greedy row of logits with ties at 8 and at 6, its stock logprobs
-    (the sampled token 1, then the top 5) and the scores over it."""
+    (the sampled token 1, then the top `top`) and the scores over it."""
     logits = torch.zeros((8, 16), dtype=torch.bfloat16)
     logits[0, 1:8] = torch.tensor([9, 8, 8, 7, 6, 6, 6], dtype=torch.bfloat16)
     logprobs = torch.log_softmax(logits[0].float(), dim=-1).numpy()
-    ids = [1, 1, 2, 3, 4, 5]
+    ids = [1, *range(1, top + 1)]
     stock = _logprob_lists([ids], [logprobs[ids]], [1])
-    scores = controller_mod._StockScores(logits, SamplerVariant(True, 0, True, 5))
+    scores = controller_mod._StockScores(logits, SamplerVariant(True, 0, True, top))
     return logprobs, stock, scores
 
 
@@ -1467,10 +1485,14 @@ def _greedy_logprob_case():
         ([1, 1, 2, 3, 4, 0], "top logprob ids"),  # token 0's logit is 0
         ([1, 1, 2, 3, 4, 99], "top logprob ids"),  # outside the vocabulary
         ([2, 1, 2, 3, 4, 5], "the sampled token's id"),
+        ([1, 1, 2, 2, 4, 5], "top logprob ids"),  # 2 twice in the tie at 8
+        # The top 6: 5 and 6 tie at 6, at the cut.
+        ([1, 1, 2, 3, 4, 5, 7], None),  # 7 ties with 6
+        ([1, 1, 2, 3, 4, 5, 5], "top logprob ids"),  # 5 twice at the cut
     ],
 )
 def test_logprob_ids_may_move_only_among_equal_logits(ids, reason):
-    logprobs, stock, scores = _greedy_logprob_case()
+    logprobs, stock, scores = _greedy_logprob_case(len(ids) - 1)
     values = [logprobs[i] if i < 16 else 0.0 for i in ids]
     dev = _logprob_lists([ids], [values], [1])
     mismatch, differs = controller_mod._head_mismatch(

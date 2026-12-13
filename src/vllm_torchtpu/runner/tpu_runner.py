@@ -6218,9 +6218,9 @@ class TPUModelRunner(GPUModelRunner):
             # step), so neither mode waits on a host copy of the sampled tokens.
             # Async gets the raw [num_reqs, K] device tensor back (consumed by the
             # substitution assemblers below); sync caches the host list in the
-            # manager for take_draft_token_ids(). ngram has no device path and
-            # keeps proposing from the host-materialized output in the sync block
-            # below.
+            # manager for take_draft_token_ids(). ngram has no device path: with
+            # sync scheduling it proposes from the host-materialized output after
+            # _finish_sampled_step returns, at the end of sample_tokens.
             nonlocal eagle3_drafts
             is_async = bool(self.scheduler_config.async_scheduling)
             if (
