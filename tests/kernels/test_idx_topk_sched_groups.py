@@ -129,7 +129,7 @@ DCP = 2
 T, H_IDX, D_IDX, TOPK = 16, 32, 128, 2048
 
 
-def _topk_group_ids(monkeypatch, group, chunk_tokens=256):
+def _topk_group_ids(monkeypatch, group, chunk_tokens=256, slot=None):
     """The id each `_sc_topk_direct` call of the decode-shaped DCP top-k gets,
     in call order, plus the exported module text."""
     seen = []
@@ -176,6 +176,7 @@ def _topk_group_ids(monkeypatch, group, chunk_tokens=256):
         num_queries_per_block=(1, 128, 128),
         chunk_tokens=chunk_tokens,
         **({} if group == "default" else dict(global_scheduling_group_id=group)),
+        **({} if slot is None else dict(scheduling_group_slot=slot)),
     )
     with jax.sharding.use_abstract_mesh(mesh):
         text = _asm(_export(fn, *args))
@@ -207,6 +208,43 @@ def test_chunked_topk_keeps_its_own_groups(monkeypatch, tpu7x_info):
     seen, _ = _topk_group_ids(monkeypatch, g2, chunk_tokens=8)
     assert seen.count(g2) == 1 and seen[-1] == g2
     assert any(s is not None and s < config.INDEXER_LAYER_GROUP_BASE for s in seen)
+
+
+def test_chunk_slot_ids_are_fixed_distinct_and_clear_of_the_other_ranges():
+    stride = config.CHUNK_GROUP_SLOT_STRIDE
+    firsts = [config.chunk_scheduling_group_base(slot, stride) for slot in range(100)]
+    assert firsts == [config.CHUNK_GROUP_BASE + s * stride for s in range(100)]
+    # Above the per-program counter and every indexer-layer group (2**16 + L).
+    assert min(firsts) == config.CHUNK_GROUP_BASE == 1 << 17
+    assert min(firsts) > _group((1 << 16) - 1)
+    for bad in ((-1, 1), (0, 0), (0, stride + 1)):
+        with pytest.raises(ValueError):
+            config.chunk_scheduling_group_base(*bad)
+
+
+@pytest.mark.parametrize("layer", LAYERS)
+def test_chunked_topk_with_a_slot_takes_the_slot_range(monkeypatch, tpu7x_info, layer):
+    """A static slot gives the pipeline groups a range of their own, the same
+    on every trace: the counter is never read, so layers that reuse one cached
+    trace cannot end up sharing ids."""
+    g2 = _group(layer)
+    first = config.chunk_scheduling_group_base(layer, 1)
+    for _ in range(2):  # no reset in between: the ids must not move
+        seen, _ = _topk_group_ids(monkeypatch, g2, chunk_tokens=8, slot=layer)
+        pipeline = [s for s in seen if s is not None and s != g2]
+        assert pipeline, seen
+        assert all(
+            first <= s < first + config.CHUNK_GROUP_SLOT_STRIDE for s in pipeline
+        ), seen
+        assert seen.count(g2) == 1 and seen[-1] == g2
+
+
+def test_chunked_topk_slots_do_not_share_ids(monkeypatch, tpu7x_info):
+    ids = []
+    for layer in LAYERS:
+        seen, _ = _topk_group_ids(monkeypatch, None, chunk_tokens=8, slot=layer)
+        ids.append({s for s in seen if s is not None})
+    assert ids[0] and ids[1] and not ids[0] & ids[1]
 
 
 # --------------------------------------------------------------------------- #

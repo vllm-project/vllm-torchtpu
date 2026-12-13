@@ -1439,6 +1439,7 @@ def _effective_row_lengths(
         "shared_meta",
         "dcp_axis_name",
         "overlap_fn",
+        "scheduling_group_slot",
     ),
 )
 def streamindex_topk(
@@ -1478,6 +1479,7 @@ def streamindex_topk(
     dcp_axis_name: str | None = None,
     overlap_fn=None,
     overlap_args: tuple = (),
+    scheduling_group_slot: int | None = None,
 ) -> jax.Array | tuple[Any, ...]:  # (out, [scores,] [tied | overlap_out])
     """StreamIndex Top-K retrieval.
 
@@ -1524,6 +1526,12 @@ def streamindex_topk(
         `max_num_tokens`, runs a single unpipelined pass. Defaults to None: the
         size that wins depends on the workload and the KV layout, so the caller
         picks it.
+      scheduling_group_slot: static slot (the caller's layer index) whose
+        fixed id range the chunked pipeline's scheduling groups come from
+        (`config.chunk_scheduling_group_base`). None draws them from the
+        per-program counter, which repeats the same ids in every layer that
+        reuses this jit's cached trace; libtpu 0.0.50 rejects those groups as
+        having gaps. Same result.
       lane_gather_axis: all-gather each chunk's top-k over this mesh axis
         instead of once at the end, and return every lane's rows, lane-major
         (TPU_DCP_INDEXER_LANE_SPLIT_CHUNK_GATHER).
@@ -2072,7 +2080,13 @@ def streamindex_topk(
         # pair to annotate and takes the `None` branch below both times.
         group_base = 0
         if num_chunks > 1:
-            group_base = config.reserve_scheduling_group_ids(num_chunks - 1)
+            group_base = (
+                config.reserve_scheduling_group_ids(num_chunks - 1)
+                if scheduling_group_slot is None
+                else config.chunk_scheduling_group_base(
+                    scheduling_group_slot, num_chunks - 1
+                )
+            )
 
         chunk_starts = (
             (None,)
@@ -2287,6 +2301,7 @@ SMALL_AG_MAX_TOKENS = 8
         "skip_empty_decode",
         "skip_empty_decode_chunked",
         "global_scheduling_group_id",
+        "scheduling_group_slot",
         "overlap_fn",
         "merge_overlap_fn",
         "overlap_in_specs",
@@ -2331,6 +2346,7 @@ def streamindex_topk_dcp(
     skip_empty_decode: bool = False,
     skip_empty_decode_chunked: bool = False,
     global_scheduling_group_id: int | None = None,
+    scheduling_group_slot: int | None = None,
     dcp_rank_ids: jax.Array | None = None,
     dcp_lane_ids: jax.Array | None = None,
     overlap_fn=None,
@@ -2449,6 +2465,8 @@ def streamindex_topk_dcp(
         SparseCore merge (stage 2), which the layer's independent TensorCore
         work joins from outside this op (`TPU_IDX_TOPK_SCHED_GROUPS`). None =
         no group. Same result.
+      scheduling_group_slot: passed to the local `streamindex_topk` (see
+        there). Same result.
       dcp_rank_ids: optional i32[dcp_size] sharded over `dcp_axis_name`, entry
         r = r (`TPU_DCP_RANK_OPERAND`): each shard reads its own rank from its
         one element instead of an `all_to_all` of an iota. Same result.
@@ -2690,6 +2708,7 @@ def streamindex_topk_dcp(
             shared_meta=shared_meta,
             dcp_axis_name=dcp_axis_name if hist_merge else None,
             lane_gather_axis=lane_axis if chunk_gather else None,
+            scheduling_group_slot=scheduling_group_slot,
         )
         scores = None
         if pin:
