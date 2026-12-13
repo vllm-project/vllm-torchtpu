@@ -263,7 +263,8 @@ def _page_tokens(rows_per_page: int, dtype) -> int:
 
 # Pages per dot in `_kernel_v3`: 2 x 16 pages, paired along the contraction.
 _PAGES_PER_CHUNK = 32
-# `_kernel_v3` issues the ahead group's descriptors during its first chunks.
+# `_kernel_v3` issues the ahead group's descriptors during its first chunks
+# (during all of them with `DecodeOpt.spread` and in `_kernel_v3_tiles`).
 _DMA_ISSUE_CHUNKS = 2
 # Page groups in `_kernel_v3`'s DMA ring.
 _RING_SLOTS = 3
@@ -1531,11 +1532,10 @@ def _kernel_v3_tiles(
         def _():
             q_copy(step).wait()
             off = q_rows(step)[1]
-            # 128 rows at a time: one block's transposed rows fit the vregs.
-            for i in range(0, rows, 128):
-                split, scale = _fp8_query_t(q_buf[slot, pl.ds(off + i, 128)])
-                q_split[:, i : i + 128] = split
-                q_scale[:, i : i + 128] = scale
+            for i in range(0, rows, _SPLIT_ROWS):
+                split, scale = _fp8_query_t(q_buf[slot, pl.ds(off + i, _SPLIT_ROWS)])
+                q_split[:, i : i + _SPLIT_ROWS] = split
+                q_scale[:, i : i + _SPLIT_ROWS] = scale
 
     def copies(s, par):
         entry = work_ref[s]
@@ -1587,6 +1587,11 @@ def _kernel_v3_tiles(
         pl.when(step >= 1)(functools.partial(wait, step - 1, 1 - parity))
 
 
+# Query rows `_kernel_v3_tiles` splits at a time: one block's transposed
+# rows fit the vregs.
+_SPLIT_ROWS = 128
+
+
 def fp8_tiles_per_step(
     index_cache: jax.Array,
     block_q: int,
@@ -1598,7 +1603,8 @@ def fp8_tiles_per_step(
     `_kernel_v3_tiles` scores fp8 queries against folded 4-bit pages, else 1.
     At most the tiles `num_rows` query rows fill, so a step of few rows does
     not score a group's worth. `_kernel_v3_tiles` copies `q_dtype` rows in
-    whole packed tiles (`_row_align`): tiles and the step's rows must be."""
+    whole packed tiles (`_row_align`): tiles and the step's rows must be,
+    and splits them in `_SPLIT_ROWS`-row blocks: tiles must be whole blocks."""
     if not (
         fp8_q
         and index_cache.dtype == jnp.uint8
@@ -1606,7 +1612,11 @@ def fp8_tiles_per_step(
         and not _scores_transposed(block_q, index_cache.shape[1], index_cache.dtype)
     ):
         return 1
-    if num_rows % _row_align(q_dtype) or block_q % _row_align(q_dtype):
+    if (
+        num_rows % _row_align(q_dtype)
+        or block_q % _row_align(q_dtype)
+        or block_q % _SPLIT_ROWS
+    ):
         return 1
     tiles = prefill_opt().tiles or _FP8_TILES_PER_STEP
     while tiles > 1 and tiles * block_q > num_rows:
@@ -2054,12 +2064,13 @@ def _class_scores(
             unpaired=popt.unpair,
             max_chunk=popt.chunk,
             dyn_slot="ds" in k20 or dopt.dyn_slot,
-            # The fp8 prefill tiles' first chunks are short of scalar slots
-            # for both their matmuls and all of the ahead group's descriptors
-            # (AOT, 4-chunk body: 9555 -> 9377 bundles spread over all chunks).
+            # The multi-tile fp8 prefill bodies' first chunks are short of
+            # scalar slots for both their matmuls and all of the ahead group's
+            # descriptors (AOT, 4-chunk body: 9555 -> 9377 bundles spread over
+            # all chunks).
             issue_chunks=(
                 pages_per_step // chunk
-                if dopt.spread or v3_fp8_q
+                if dopt.spread or tiles_per_step > 1
                 else _DMA_ISSUE_CHUNKS
             ),
             pages_per_tile=pages_per_tile,
