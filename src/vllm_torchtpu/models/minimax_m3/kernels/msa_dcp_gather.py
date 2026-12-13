@@ -198,15 +198,28 @@ def _gather_call(
     )
 
 
+def chip_layout_ok(devices) -> bool:
+    """Whether `devices` (with ``.coords`` and ``.core_on_chip``) are the 8
+    cores of 4 chips x 2 cores that `chip_peers` takes."""
+    chips = {tuple(d.coords[:2]) for d in devices}
+    cores = {(tuple(d.coords[:2]), int(d.core_on_chip)) for d in devices}
+    return (
+        len(devices) == 8
+        and len(cores) == 8
+        and len(chips) == 4
+        and {k for _, k in cores} == {0, 1}
+    )
+
+
 def chip_peers(devices) -> np.ndarray:
     """int32 ``[8, 4]`` over the mesh order of the 8 cores of a 2x2x1
     (devices with ``.coords`` and ``.core_on_chip``): per rank its sibling,
     then its partners on the other chips, the diagonal chip first (chips in
     sorted (x, y) order, so the diagonal is position ``pos ^ 3``)."""
+    if not chip_layout_ok(devices):
+        raise ValueError("chip partners need 4 chips x 2 cores")
     chips = sorted({tuple(d.coords[:2]) for d in devices})
     index = {(tuple(d.coords[:2]), int(d.core_on_chip)): i for i, d in enumerate(devices)}
-    if len(chips) != 4 or len(index) != 8 or len(devices) != 8:
-        raise ValueError(f"chip partners need 4 chips x 2 cores: {sorted(index)}")
     rows = []
     for d in devices:
         chip, core = tuple(d.coords[:2]), int(d.core_on_chip)

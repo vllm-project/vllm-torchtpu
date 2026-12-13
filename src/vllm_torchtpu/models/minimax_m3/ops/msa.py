@@ -35,7 +35,6 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_dcp_fused,
     msa_dcp_gather,
     msa_dcp_heads,
-    msa_dcp_merge_rh,
     msa_fp4,
     msa_indexer,
 )
@@ -621,6 +620,7 @@ def _gather_group_rows(
             parts, q_parts = gather_op(
                 dcp_rank, mine[0].contiguous(), q.transpose(0, 1).contiguous()
             )
+            # A head-major view: the heads op reads it so (no .contiguous()).
             q_all = (q_parts.reshape(-1, num_tokens, q.shape[2]).transpose(0, 1),)
     else:
         rows = rows.view(reps, part, n, head_dim)
@@ -639,7 +639,7 @@ def _dcp_chip_peers(mesh, dcp: int) -> np.ndarray | None:
     cores of a 2x2x1, else None (TPU_MINIMAX_M3_DCP_GATHER_PARTNERS_MIN_BYTES
     then has no effect)."""
     devices = pallas_all_reduce.device_layout(mesh)
-    if dcp != 8 or not msa_dcp_merge_rh.layout_ok(devices):
+    if dcp != 8 or not msa_dcp_gather.chip_layout_ok(devices):
         return None
     return msa_dcp_gather.chip_peers(devices)
 
