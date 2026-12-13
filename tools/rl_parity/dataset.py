@@ -114,8 +114,7 @@ def build(llm, records: list[dict], args) -> list[Trajectory]:
             s["ids"] += gen
             s["mask"] += [1] * len(gen)
             if (
-                out.outputs[0].finish_reason == "length"
-                and not args.followup_on_length
+                out.outputs[0].finish_reason == "length" and not args.followup_on_length
             ) or not s["followups"]:
                 s["done"] = True
                 continue

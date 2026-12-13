@@ -26,6 +26,7 @@ off through files in `--out`, so any stage can be rerun alone with --stages.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import pathlib
@@ -117,10 +118,8 @@ def _run_backend(
                 sys.stdout.flush()
             proc.wait()
         finally:
-            try:
+            with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
     if proc.returncode:
         raise SystemExit(
             f"[{side}] failed with exit code {proc.returncode}; "
