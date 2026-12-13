@@ -42,7 +42,10 @@ def _sp_o_proj():
 def _cases():
     """(name, op, args builder from the token count, expected outputs)."""
     from vllm_torchtpu.models.minimax_m3 import quant
-    from vllm_torchtpu.models.minimax_m3.ops.sp_norm import get_add_norm_quant_op
+    from vllm_torchtpu.models.minimax_m3.ops.sp_norm import (
+        get_add_norm_quant_op,
+        get_fp4_words_op,
+    )
 
     sp = _sp_o_proj()
     e = torch.empty
@@ -93,6 +96,22 @@ def _cases():
             lambda t: [e((t, HIDDEN), dtype=BF16), e((t, HIDDEN), dtype=BF16), e((HIDDEN,), dtype=F32)],
             lambda t: [((t, HIDDEN), BF16), ((t, HIDDEN), E4M3), ((t, 1), F32)],
         ),
+        "add_norm_quant_fp4": (
+            get_add_norm_quant_op(EPS, fp4=True),
+            lambda t: [e((t, HIDDEN), dtype=BF16), e((t, HIDDEN), dtype=BF16), e((HIDDEN,), dtype=F32)],
+            lambda t: [
+                ((t, HIDDEN), BF16),
+                ((t, HIDDEN), E4M3),
+                ((t, 1), F32),
+                ((t // 2, HIDDEN // 4 + 128), torch.int32),
+                ((t, 1), F32),
+            ],
+        ),
+        "fp4_words": (
+            get_fp4_words_op(),
+            lambda t: [e((t // 2, HIDDEN // 4 + 128), dtype=torch.int32)],
+            lambda t: [((t // 2 * 2, HIDDEN // 4), torch.int32)],
+        ),
     }
 
 
@@ -109,6 +128,8 @@ def _outs(out):
         "o_proj_e4m3_rotated",
         "e4m3_rows_matmul",
         "add_norm_quant",
+        "add_norm_quant_fp4",
+        "fp4_words",
     ],
 )
 def test_fake_symbolic(name):
@@ -135,6 +156,8 @@ def test_fake_symbolic(name):
         "o_proj_e4m3_rotated",
         "e4m3_rows_matmul",
         "add_norm_quant",
+        "add_norm_quant_fp4",
+        "fp4_words",
     ],
 )
 def test_dynamo_meta(name):

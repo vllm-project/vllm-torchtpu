@@ -20,7 +20,7 @@ import jax
 import torch
 from torch_tpu._internal import pallas
 
-from vllm_torchtpu.models.minimax_m3.kernels import sp_norm
+from vllm_torchtpu.models.minimax_m3.kernels import fp4_rows, sp_norm
 
 
 def _fake(shard: torch.Tensor, update: torch.Tensor, weight: torch.Tensor):
@@ -36,20 +36,48 @@ def _fake_words(shard: torch.Tensor, update: torch.Tensor, weight: torch.Tensor)
     return (*_fake(shard, update, weight), words)
 
 
+def _fake_fp4(shard: torch.Tensor, update: torch.Tensor, weight: torch.Tensor):
+    rows, hidden = shard.shape
+    packed = shard.new_empty(
+        (rows // 2, fp4_rows.packed_lanes(hidden)), dtype=torch.int32
+    )
+    s4 = shard.new_empty((rows, 1), dtype=torch.float32)
+    return (*_fake(shard, update, weight), packed, s4)
+
+
 @functools.cache
 def get_add_norm_quant_op(
-    eps: float, words: bool = False
+    eps: float, words: bool = False, fp4: bool = False
 ) -> Callable[..., tuple[torch.Tensor, ...]]:
-    """`sp_norm.add_norm_quant` as a torch op, built once per (eps, words) from
-    module ``__init__`` (as `ops.msa.get_msa_op`)."""
+    """`sp_norm.add_norm_quant` as a torch op, built once per (eps, words,
+    fp4) from module ``__init__`` (as `ops.msa.get_msa_op`)."""
 
     def _jax(
         shard: jax.Array, update: jax.Array, weight: jax.Array
     ) -> tuple[jax.Array, ...]:
-        return sp_norm.add_norm_quant(shard, update, weight, eps=eps, words=words)
+        return sp_norm.add_norm_quant(
+            shard, update, weight, eps=eps, words=words, fp4=fp4
+        )
 
     name = f"pallas::minimax_m3_sp_add_norm_quant_e{eps!r}"
     name += "_colwords" if words else ""
+    name += "_fp4" if fp4 else ""
     op = pallas.jax_op(name.replace(".", "p").replace("-", "m"), _jax)
-    op.register_fake(_fake_words if words else _fake)
+    op.register_fake(_fake_words if words else _fake_fp4 if fp4 else _fake)
+    return op
+
+
+@functools.cache
+def get_fp4_words_op() -> Callable[[torch.Tensor], torch.Tensor]:
+    """`sp_norm.fp4_words` as a torch op."""
+
+    def _jax(packed: jax.Array) -> jax.Array:
+        return sp_norm.fp4_words(packed)
+
+    op = pallas.jax_op("pallas::minimax_m3_sp_fp4_words", _jax)
+    op.register_fake(
+        lambda packed: packed.new_empty(
+            (2 * packed.shape[0], packed.shape[1] - fp4_rows.LANES)
+        )
+    )
     return op

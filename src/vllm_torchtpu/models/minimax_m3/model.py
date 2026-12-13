@@ -56,9 +56,16 @@ from vllm_torchtpu.models.minimax_m3 import (
     sp_o_proj,
 )
 from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3SparseAttention
-from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, sp_norm
+from vllm_torchtpu.models.minimax_m3.kernels import (
+    fp4_rows,
+    msa_attention_lse,
+    sp_norm,
+)
 from vllm_torchtpu.models.minimax_m3.moe import GatherRoute, MiniMaxM3MLP, MiniMaxM3MoE
-from vllm_torchtpu.models.minimax_m3.ops.sp_norm import get_add_norm_quant_op
+from vllm_torchtpu.models.minimax_m3.ops.sp_norm import (
+    get_add_norm_quant_op,
+    get_fp4_words_op,
+)
 from vllm_torchtpu.models.minimax_m3.quant import CT_TO_MODELOPT_EXPERT_SUFFIX
 
 logger = init_logger(__name__)
@@ -108,6 +115,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 self._add_norm_quant_words = get_add_norm_quant_op(
                     config.rms_norm_eps, words=True
                 )
+                if envs.TPU_MINIMAX_M3_SP_FP4_GATHER:
+                    self._add_norm_quant_fp4 = get_add_norm_quant_op(
+                        config.rms_norm_eps, fp4=True
+                    )
+                    self._fp4_words = get_fp4_words_op()
 
     @contextlib.contextmanager
     def _layer_owned_reductions(self) -> Iterator[None]:
@@ -259,21 +271,32 @@ class MiniMaxM3DecoderLayer(nn.Module):
         ``route`` maps this rank's e4m3 rows and scales to their routing (or
         None), which is gathered with the scales into a `_RoutedRows`.
         ``words`` (with ``route``, `MiniMaxM3MoE.gathers_words`): those rows
-        are gathered as int32 words [T, H / 4] (`sp_norm.col_words`)."""
+        are gathered as int32 words [T, H / 4] (`sp_norm.col_words`); with
+        TPU_MINIMAX_M3_SP_FP4_GATHER they travel in `fp4_rows`' 4-bit format
+        and are unpacked to those words after the gather."""
         fused = envs.TPU_MINIMAX_M3_SP_FUSED_NORM and _fits_sp_norm(shard)
         if words and update is not None and fp8 and fused and e4m3_out:
             weight = norm_hoist.gemma_weight(norm)
-            shard, q, scale, q_words = self._add_norm_quant_words(
-                shard, update, weight
-            )
+            fp4 = envs.TPU_MINIMAX_M3_SP_FP4_GATHER and _fits_fp4(shard)
+            if fp4:
+                shard, q, scale, payload, row_scale = self._add_norm_quant_fp4(
+                    shard, update, weight
+                )
+            else:
+                shard, q, scale, payload = self._add_norm_quant_words(
+                    shard, update, weight
+                )
+                row_scale = scale
             local = route(q, scale)
             if local is None:  # declined on the layer's weights: e4m3 rows
                 return shard, _gather_rows_e4m3(q, scale)
-            q, scale, (weights, ids) = _gather_rows_e4m3_with(
-                q_words, scale, (local.weights, local.ids)
+            payload, row_scale, (weights, ids) = _gather_rows_e4m3_with(
+                payload, row_scale, (local.weights, local.ids)
             )
+            if fp4:
+                payload = self._fp4_words(payload)
             gathered = local._replace(weights=weights, ids=ids)
-            return shard, _RoutedRows((q, scale), gathered)
+            return shard, _RoutedRows((payload, row_scale), gathered)
         if update is not None and fp8 and fused:
             weight = norm_hoist.gemma_weight(norm)
             shard, q, scale = self._add_norm_quant(shard, update, weight)
@@ -546,6 +569,13 @@ def _fits_sp_norm(shard: torch.Tensor) -> bool:
     return rows <= sp_norm.BLOCK_ROWS or rows % sp_norm.BLOCK_ROWS == 0
 
 
+def _fits_fp4(shard: torch.Tensor) -> bool:
+    """Whether `sp_norm.add_norm_quant`'s blocks of this shard pack into
+    `fp4_rows`' format."""
+    rows, hidden = shard.shape
+    return fp4_rows.supported(min(rows, sp_norm.BLOCK_ROWS), hidden)
+
+
 def _quantize_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """e4m3 rows of ``x`` and their per-row f32 scales ``amax / 448``."""
     scale = x.abs().amax(dim=-1, keepdim=True).float().clamp(min=1e-12) / _FP8_MAX
@@ -620,7 +650,8 @@ class MiniMaxM3Model(nn.Module):
             logger.info(
                 "MiniMax-M3 sequence parallelism %s on steps of >= %d tokens "
                 "(multiple of TP %d): fp8 gather %s, fp8 attn gather %s, fused "
-                "norm %s, e4m3 qkv %s, a2a o_proj %s (e4m3 %s)",
+                "norm %s, e4m3 qkv %s, a2a o_proj %s (e4m3 %s), fp4 FFN word "
+                "gather %s",
                 self.sp_mode,
                 envs.TPU_MINIMAX_M3_SP_MIN_TOKENS,
                 self.tp_size,
@@ -630,6 +661,7 @@ class MiniMaxM3Model(nn.Module):
                 envs.TPU_MINIMAX_M3_SP_E4M3_QKV,
                 envs.TPU_MINIMAX_M3_SP_A2A_OPROJ,
                 envs.TPU_MINIMAX_M3_SP_A2A_E4M3,
+                envs.TPU_MINIMAX_M3_SP_FP4_GATHER,
             )
             if envs.TPU_MINIMAX_M3_FFN_AG_PIECES > 1:
                 logger.info(

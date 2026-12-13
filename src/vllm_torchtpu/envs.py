@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER: bool = True
     TPU_MINIMAX_M3_COMBINE_RS: bool = True
     TPU_MINIMAX_M3_SP_GATHER_WORDS: bool = True
+    TPU_MINIMAX_M3_SP_FP4_GATHER: bool = False
     TPU_MINIMAX_M3_COMBINE_RS_PARTS: int = 4
     TPU_MINIMAX_M3_SP_FFN_PIECES: int = 1
     TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS: int = 4096
@@ -1158,6 +1159,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_GMM_FP8_W8A8 (gate_up takes e4m3 rows only there); off without it.
     "TPU_MINIMAX_M3_SP_GATHER_WORDS": env_bool(
         "TPU_MINIMAX_M3_SP_GATHER_WORDS", default=True
+    ),
+    # Those word gathers (TPU_MINIMAX_M3_SP_GATHER_WORDS) send the rows as
+    # e2m1 with a power-of-two scale per 12 values (models/minimax_m3/
+    # kernels/fp4_rows.py; 54% of the e4m3 bytes) and unpack them on arrival
+    # to the same e4m3 words, exactly: a change to the routed and shared
+    # experts' input precision. The router keeps its e4m3 rows.
+    "TPU_MINIMAX_M3_SP_FP4_GATHER": env_bool(
+        "TPU_MINIMAX_M3_SP_FP4_GATHER", default=False
     ),
     # Row parts the fused combine reduce-scatter splits each rank chunk into
     # (as TPU_MINIMAX_M3_SP_QRS_PARTS for qar_reduce_scatter alone); a chunk
