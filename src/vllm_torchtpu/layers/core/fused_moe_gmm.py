@@ -1848,6 +1848,7 @@ def _stream_fold_plan(
         num_tokens, topk, hidden_size, w2.shape[1], w2.shape[2], chunk, slots,
         max_rcap, ragged=ragged,
         combine_cols=envs.TPU_MOE_DECODE_STREAM_FOLD_COMBINE_COLS,
+        pad_caps=envs.TPU_MOE_DECODE_STREAM_FOLD_PAD_CAP,
     )
     if rcap is None:
         return None
