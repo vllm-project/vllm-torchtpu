@@ -859,7 +859,21 @@ def test_streamidx_op_is_shared_by_layers_with_one_kernel_config(monkeypatch):
         "decode_ring",
         "shared_meta",
         "topk",
+        "group_slot",
     }
+
+
+def test_chunked_streamidx_layers_get_their_own_op(monkeypatch):
+    """Chunked layers own their scheduling-group slot, so they do not share an op."""
+    names = _build_streamidx_ops(
+        monkeypatch,
+        [
+            (f"model.layers.{i}.self_attn.indexer.k_cache", 2048, 4096, None, None)
+            for i in range(3)
+        ],
+    )
+
+    assert len(names) == 3
 
 
 @pytest.mark.parametrize("hbm_pin", [False, True])
