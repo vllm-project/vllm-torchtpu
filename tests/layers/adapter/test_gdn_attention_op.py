@@ -26,6 +26,7 @@ from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.kv_cache_interface import MambaSpec
 
+from tests.distributed.pp_stage_world import P800_DEVICE_IDS, FakeWorld, mesh_ids
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout, flat_manager_ids
 from vllm_torchtpu.layers.adapter.custom_ops import gdn_attention_op
 from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
@@ -664,6 +665,38 @@ class TestVllmGatedDeltaNetAttention:
             ]
         )
         assert fake_jax_op.register_fake.call_count == 2
+
+    @pytest.mark.parametrize("rank", [3, 14])
+    def test_pcp_streaming_op_under_pp_gets_the_stage_pcp_tp_mesh(
+        self, monkeypatch, rank
+    ):
+        """PP4 x PCP2 x TP4: the GDN streaming prefill op of a stage runs on
+        the stage's eight devices as a PCP x TP mesh."""
+        world = FakeWorld(pp=4, pcp=2, tp=4, device_ids=P800_DEVICE_IDS)
+        world.install(monkeypatch, rank)
+        attn = _qwen35_397b_gdn_attn(
+            "language_model.model.layers.4.linear_attn", tp_size=4
+        )
+
+        with (
+            set_vllm_model_wrapper_context(
+                mesh=_mesh(), vllm_config=_vllm_config(pcp_size=2, tp_size=4)
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op."
+                "pallas.jax_op",
+                return_value=MagicMock(),
+            ) as mock_pcp_jax_op,
+        ):
+            attn._build_gdn_op(pcp_streaming=True)
+
+        mesh = mock_pcp_jax_op.call_args.kwargs["mesh"]
+        assert dict(mesh.shape) == {"pcp": 2, "tp": 4}
+        stage = world.stage_ranks(rank)
+        np.testing.assert_array_equal(
+            mesh_ids(mesh),
+            np.array([P800_DEVICE_IDS[r] for r in stage]).reshape(2, 4),
+        )
 
     @patch(
         "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_pcp_world_size",
