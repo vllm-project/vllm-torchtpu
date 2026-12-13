@@ -10,7 +10,10 @@ writes bf16 ``[T, 2 * I]`` to HBM, the activation reads it back and writes the
 bf16 intermediate plus its row maxima, and the quant reads that again. Here a
 row block's gate and up columns come out of the MXU chunk by chunk, the
 activation runs on them in VMEM and only the fp8 rows and their scales leave.
-The whole gate/up weight stays in VMEM while the row blocks stream past it.
+The whole gate/up weight stays in VMEM while the row blocks stream past it; it
+arrives chunk by chunk under the first block's dots, and each block's quant
+pass runs under the next block's dots (grid step i projects block i and
+quantizes block i - 1).
 
 Bit for bit the XLA chain it replaces (``xla_prequantized_matmul``, the
 runner's ``SiluAndMul``, ``quantize_tensor``) as the served program computes
@@ -57,13 +60,14 @@ def _silu_and_mul_rounded(gate: jax.Array, up: jax.Array) -> jax.Array:
 
 def _vmem_bytes(tile_rows: int, hidden: int, inter: int) -> int:
     """Double-buffered rows and outputs, the single-buffered weight and its
-    scales, the bf16 intermediate and one chunk's f32 gate and up products."""
+    scales, two blocks of the bf16 intermediate and (lane-padded) scales and
+    one chunk's f32 gate and up products."""
     return (
         2 * tile_rows * hidden
         + hidden * 2 * inter
         + 2 * inter * 4
         + 2 * (tile_rows * inter + tile_rows * _LANES * 4)
-        + tile_rows * inter * 2
+        + 2 * (tile_rows * inter * 2 + tile_rows * _LANES * 4)
         + 2 * tile_rows * CHUNK * 4
     )
 
@@ -88,30 +92,84 @@ def unsupported_reason(
     return None
 
 
-def _kernel(x_ref, w_ref, xs_ref, ws_ref, q_ref, s_ref, mid_ref, *, q_max: float):
+def _kernel(
+    x_ref,
+    w_hbm,
+    xs_ref,
+    ws_ref,
+    q_ref,
+    s_ref,
+    w_ref,
+    mid_buf,
+    scale_buf,
+    sems,
+    *,
+    blocks: int,
+    q_max: float,
+):
+    step = pl.program_id(0)
     inter = q_ref.shape[1]
-    x = x_ref[...]
-    xs = xs_ref[...]
-    peak = None
-    for c in range(inter // CHUNK):
-        gate_cols = slice(c * CHUNK, (c + 1) * CHUNK)
-        up_cols = slice(inter + c * CHUNK, inter + (c + 1) * CHUNK)
-        halves = []
-        for cols in (gate_cols, up_cols):
-            acc = jnp.dot(x, w_ref[:, cols], preferred_element_type=jnp.float32)
-            halves.append((acc * xs * ws_ref[:, cols]).astype(jnp.bfloat16))
-        mid = _silu_and_mul_rounded(*halves)
-        mid_ref[:, gate_cols] = mid
-        mag = jnp.abs(mid).astype(jnp.float32)
-        peak = mag if peak is None else jnp.maximum(peak, mag)
-    assert peak is not None
-    scale = jnp.max(peak, axis=-1, keepdims=True) * jnp.float32(1.0 / q_max)
-    scale = jnp.where(scale == 0, jnp.float32(1.0), scale)
-    s_ref[...] = scale
-    for c in range(inter // CHUNK):
-        cols = slice(c * CHUNK, (c + 1) * CHUNK)
-        y = mid_ref[:, cols].astype(jnp.float32) / scale
-        q_ref[:, cols] = jnp.clip(y, -q_max, q_max).astype(q_ref.dtype)
+    chunks = inter // CHUNK
+
+    def weight_copy(c, half):
+        cols = pl.ds(half * inter + c * CHUNK, CHUNK)
+        return pltpu.make_async_copy(
+            w_hbm.at[:, cols], w_ref.at[:, cols], sems.at[2 * c + half]
+        )
+
+    def body(new, old, first):
+        """Project the row block into slot ``new`` and quantize slot ``old``
+        (either may be None), one column chunk of each at a time; ``first``
+        waits for each weight chunk before its dot."""
+        if new is not None:
+            x = x_ref[...]
+            xs = xs_ref[...]
+            peak = None
+        if old is not None:
+            scale_old = scale_buf[old]
+        for c in range(chunks):
+            cols = slice(c * CHUNK, (c + 1) * CHUNK)
+            if new is not None:
+                halves = []
+                for half in (0, 1):
+                    w_cols = slice(
+                        half * inter + c * CHUNK, half * inter + (c + 1) * CHUNK
+                    )
+                    if first:
+                        weight_copy(c, half).wait()
+                    acc = jnp.dot(
+                        x, w_ref[:, w_cols], preferred_element_type=jnp.float32
+                    )
+                    halves.append((acc * xs * ws_ref[:, w_cols]).astype(jnp.bfloat16))
+                mid = _silu_and_mul_rounded(*halves)
+                mid_buf[new, :, cols] = mid
+                mag = jnp.abs(mid).astype(jnp.float32)
+                peak = mag if peak is None else jnp.maximum(peak, mag)
+            if old is not None:
+                y = mid_buf[old, :, cols].astype(jnp.float32) / scale_old
+                q_ref[:, cols] = jnp.clip(y, -q_max, q_max).astype(q_ref.dtype)
+        if new is not None:
+            scale = jnp.max(peak, axis=-1, keepdims=True) * jnp.float32(1.0 / q_max)
+            scale_buf[new] = jnp.where(scale == 0, jnp.float32(1.0), scale)
+        if old is not None:
+            s_ref[...] = scale_old
+
+    @pl.when(step == 0)
+    def _():
+        for c in range(chunks):
+            for half in (0, 1):
+                weight_copy(c, half).start()
+        body(0, None, first=True)
+
+    if blocks > 1:
+
+        @pl.when((step > 0) & (step < blocks))
+        def _():
+            body(step % 2, (step - 1) % 2, first=False)
+
+    @pl.when(step == blocks)
+    def _():
+        body(None, (blocks - 1) % 2, first=False)
 
 
 def _whole(i):
@@ -135,25 +193,38 @@ def shared_gate_up_quant(
     if reason is not None:
         raise ValueError(f"shared_gate_up_quant: {reason}")
     q_dtype = w13.dtype
+    blocks = tokens // TILE_ROWS
     vmem = None if interpret else pltpu.get_tpu_info().vmem_capacity_bytes * 7 // 8
+
+    def rows(i):
+        return (jnp.minimum(i, blocks - 1), 0)
+
+    def out_rows(i):
+        return (jnp.maximum(i - 1, 0), 0)
+
     return pl.pallas_call(
-        functools.partial(_kernel, q_max=float(jnp.finfo(q_dtype).max)),
-        grid=(tokens // TILE_ROWS,),
+        functools.partial(_kernel, blocks=blocks, q_max=float(jnp.finfo(q_dtype).max)),
+        grid=(blocks + 1,),
         in_specs=[
-            pl.BlockSpec((TILE_ROWS, hidden), lambda i: (i, 0)),
-            pl.BlockSpec((hidden, 2 * inter), _whole, pipeline_mode=pl.Buffered(1)),
-            pl.BlockSpec((TILE_ROWS, 1), lambda i: (i, 0)),
+            pl.BlockSpec((TILE_ROWS, hidden), rows),
+            pl.BlockSpec(memory_space=pl.ANY),
+            pl.BlockSpec((TILE_ROWS, 1), rows),
             pl.BlockSpec((1, 2 * inter), _whole, pipeline_mode=pl.Buffered(1)),
         ],
         out_specs=[
-            pl.BlockSpec((TILE_ROWS, inter), lambda i: (i, 0)),
-            pl.BlockSpec((TILE_ROWS, 1), lambda i: (i, 0)),
+            pl.BlockSpec((TILE_ROWS, inter), out_rows),
+            pl.BlockSpec((TILE_ROWS, 1), out_rows),
         ],
         out_shape=[
             jax.ShapeDtypeStruct((tokens, inter), q_dtype),
             jax.ShapeDtypeStruct((tokens, 1), jnp.float32),
         ],
-        scratch_shapes=[pltpu.VMEM((TILE_ROWS, inter), jnp.bfloat16)],
+        scratch_shapes=[
+            pltpu.VMEM((hidden, 2 * inter), q_dtype),
+            pltpu.VMEM((2, TILE_ROWS, inter), jnp.bfloat16),
+            pltpu.VMEM((2, TILE_ROWS, 1), jnp.float32),
+            pltpu.SemaphoreType.DMA((2 * (inter // CHUNK),)),
+        ],
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",), vmem_limit_bytes=vmem
         ),
