@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The attention input's all-gather fused with qkv_proj on sequence-parallel
-MiniMax-M3 steps (TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS).
+MiniMax-M3 steps (TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS), and the dense layers'
+FFN input all-gather fused with their gate_up_proj the same way.
 
 On an SP step each rank holds the e4m3 rows of its token shard; the usual
 path all-gathers them (the TensorCore waits for the whole gather) and then
@@ -58,11 +59,10 @@ class ShardRows(NamedTuple):
 _OPS: dict[tuple[int, ...], object] = {}
 
 
-def _qkv_e4m3(attn: nn.Module) -> bool:
-    qkv = attn.qkv_proj
+def _e4m3_linear(linear: nn.Module) -> bool:
     return (
-        isinstance(qkv.quant_method, MiniMaxM3Mxfp8LinearMethod)
-        and qkv.weight.dtype == torch.float8_e4m3fn
+        isinstance(linear.quant_method, MiniMaxM3Mxfp8LinearMethod)
+        and linear.weight.dtype == torch.float8_e4m3fn
     )
 
 
@@ -83,12 +83,43 @@ def applies(attn: nn.Module, num_tokens: int) -> bool:
     if not (
         envs.TPU_MINIMAX_M3_SP_E4M3_QKV
         and envs.TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER
-        and _qkv_e4m3(attn)
+        and _e4m3_linear(attn.qkv_proj)
     ):
         return False
     tp = get_tp_group().world_size
     k, n = sp_o_proj.local_weight(attn.qkv_proj).shape
     return num_tokens % tp == 0 and agm.applies(num_tokens // tp, k, n)
+
+
+def mlp_applies(mlp: nn.Module, num_tokens: int) -> bool:
+    """Whether a dense layer's SP step of ``num_tokens`` tokens runs its FFN
+    input gather fused with ``mlp.gate_up_proj`` (`ag_gate_up`): as
+    `applies`, with the FFN's e4m3 gather on and the op armed for the
+    gate_up width (`arm`)."""
+    min_tokens = envs.TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS
+    if not (min_tokens and _OPS and 0 < min_tokens <= num_tokens):
+        return False
+    proj = mlp.gate_up_proj
+    if not (
+        envs.TPU_MINIMAX_M3_SP_E4M3_QKV
+        and envs.TPU_MINIMAX_M3_SP_FP8_GATHER
+        and _e4m3_linear(proj)
+    ):
+        return False
+    k, n = sp_o_proj.local_weight(proj).shape
+    tp = get_tp_group().world_size
+    return (n,) in _OPS and num_tokens % tp == 0 and agm.applies(num_tokens // tp, k, n)
+
+
+def ag_gate_up(mlp: nn.Module, rows: ShardRows) -> torch.Tensor:
+    """mlp.gate_up_proj of the all-gathered ``rows`` (rank order), the gather
+    run inside the matmul (`mlp_applies`): bf16 [T, 2 * I], the bits of
+    `quant.MiniMaxM3Mxfp8LinearMethod.apply_e4m3_rows` on the gathered rows."""
+    proj = mlp.gate_up_proj
+    w8 = sp_o_proj.local_weight(proj)
+    rank = pallas_all_reduce.armed_rank(get_tp_group().ranks)
+    (out,) = _OPS[(w8.shape[1],)](rows.q, rows.scale, w8, proj.weight_scale, rank)
+    return out
 
 
 def ag_qkv(attn: nn.Module, rows: ShardRows, split: bool) -> tuple[torch.Tensor, ...]:
@@ -180,11 +211,13 @@ def _selftest(op, widths, rank: torch.Tensor, n: int, hidden: int) -> float:
 
 def arm(model: nn.Module) -> int:
     """Build the fused ops (TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS) for the qkv
-    widths of the model's attention layers, over the Pallas TP all-reduce's
-    mesh, after `pallas_all_reduce.arm`; returns how many layers take it.
+    widths of the model's attention layers and the gate_up width of its dense
+    layers' FFN, over the Pallas TP all-reduce's mesh, after
+    `pallas_all_reduce.arm`; returns how many attention layers take it.
     The kernel's ring is qar_reduce_scatter's (8 TensorCores of a tpu7x
     2x2x1), so it arms only over that op's rank-ordered mesh and table."""
     from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3SparseAttention
+    from vllm_torchtpu.models.minimax_m3.model import MiniMaxM3DecoderLayer
 
     if not (
         envs.TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS
@@ -195,7 +228,7 @@ def arm(model: nn.Module) -> int:
     layers = [
         m
         for m in model.modules()
-        if isinstance(m, MiniMaxM3SparseAttention) and _qkv_e4m3(m)
+        if isinstance(m, MiniMaxM3SparseAttention) and _e4m3_linear(m.qkv_proj)
     ]
     tp = get_tp_group()
     armed = pallas_all_reduce.armed_for(tp.ranks)
@@ -208,23 +241,35 @@ def arm(model: nn.Module) -> int:
     mesh = armed.mesh
     tab = armed.qrs_tab
     hidden = sp_o_proj.local_weight(layers[0].qkv_proj).shape[0]
-    for attn in layers:
-        for split in (True, False):
-            widths = _widths(attn, split)
-            if widths in _OPS:
-                continue
-            op = _make_op(mesh, widths, tab)
-            worst = _selftest(op, widths, armed.rank, tp.world_size, hidden)
-            seen = [None] * tp.world_size
-            torch.distributed.all_gather_object(seen, worst, group=tp.cpu_group)
-            if max(seen) >= 1e-2:
-                raise RuntimeError(f"ag_matmul_e4m3 {widths}: self-test failed: {seen}")
-            _OPS[widths] = op
+    wanted = [_widths(attn, split) for attn in layers for split in (True, False)]
+    # The dense layers' FFN (`_ffn_sp`'s `self.mlp`).
+    mlps = [
+        m.mlp
+        for m in model.modules()
+        if isinstance(m, MiniMaxM3DecoderLayer)
+        and not m.is_moe_layer
+        and _e4m3_linear(m.mlp.gate_up_proj)
+        and sp_o_proj.local_weight(m.mlp.gate_up_proj).shape[0] == hidden
+    ]
+    if envs.TPU_MINIMAX_M3_SP_FP8_GATHER:
+        wanted += [(sp_o_proj.local_weight(m.gate_up_proj).shape[1],) for m in mlps]
+    for widths in wanted:
+        if widths in _OPS:
+            continue
+        op = _make_op(mesh, widths, tab)
+        worst = _selftest(op, widths, armed.rank, tp.world_size, hidden)
+        seen = [None] * tp.world_size
+        torch.distributed.all_gather_object(seen, worst, group=tp.cpu_group)
+        if max(seen) >= 1e-2:
+            raise RuntimeError(f"ag_matmul_e4m3 {widths}: self-test failed: {seen}")
+        _OPS[widths] = op
     logger.info(
         "TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS=%d: attention input gather fused with "
-        "qkv_proj on %d layers (widths %s); self-test passed",
+        "qkv_proj on %d layers, FFN input gather with gate_up_proj on %d dense "
+        "layers (widths %s); self-test passed",
         envs.TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS,
         len(layers),
+        len(mlps) if envs.TPU_MINIMAX_M3_SP_FP8_GATHER else 0,
         sorted(_OPS),
     )
     return len(layers)

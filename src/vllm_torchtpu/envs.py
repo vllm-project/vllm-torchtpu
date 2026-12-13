@@ -1226,7 +1226,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # at 1024-2048 tokens (served c128 t1024 +1.3%, t2048 0%), hence 3072.
     # Needs TPU_MINIMAX_M3_SP_E4M3_QKV,
     # TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER and qar_reduce_scatter armed
-    # (TPU_MINIMAX_M3_SP_QRS: its ring and table). 0 = off.
+    # (TPU_MINIMAX_M3_SP_QRS: its ring and table). The dense layers' FFN input
+    # gather and gate_up_proj run as the same call on these steps (with
+    # TPU_MINIMAX_M3_SP_FP8_GATHER; 8-TC bench, per layer: T=8192 366 -> 230
+    # us, 4096 189 -> 123 us). 0 = off.
     "TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS", 3072
     ),

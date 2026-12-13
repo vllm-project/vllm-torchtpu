@@ -35,6 +35,7 @@ from vllm_torchtpu.kernels.megablox import tc_combine
 from vllm_torchtpu.layers.adapter import moe_permute, moe_routing
 from vllm_torchtpu.layers.core.fused_moe_gmm import tc_combine_min_tokens
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.minimax_m3 import sp_ag_qkv
 from vllm_torchtpu.models.minimax_m3.kernels import shared_gate_up
 from vllm_torchtpu.models.minimax_m3.ops.shared_gate_up import get_words_gate_up_act_op
 from vllm_torchtpu.models.minimax_m3.quant import MiniMaxM3Mxfp8LinearMethod
@@ -119,10 +120,12 @@ class MiniMaxM3MLP(nn.Module):
         # `words_activation`'s op: torch_tpu builds jax ops outside a trace.
         self._words_gate_up_act = get_words_gate_up_act_op(limit, alpha, beta)
 
-    def forward(self, x: Rows | list[Rows]) -> torch.Tensor:
+    def forward(self, x: Rows | list[Rows] | sp_ag_qkv.ShardRows) -> torch.Tensor:
         """``x`` may come as e4m3 rows with per-row f32 scales (an SP step's
-        e4m3 all-gather), which gate_up_proj contracts as e4m3, or as a list
-        of such gathered row pieces, joined in order."""
+        e4m3 all-gather), which gate_up_proj contracts as e4m3, as a list
+        of such gathered row pieces, joined in order, or as this rank's
+        un-gathered e4m3 rows (`sp_ag_qkv.mlp_applies`), gathered inside the
+        gate_up matmul."""
         x, _ = self.down_proj(self.activation(x))
         return x
 
@@ -159,11 +162,13 @@ class MiniMaxM3MLP(nn.Module):
 
     def activation(
         self,
-        x: Rows | list[Rows],
+        x: Rows | list[Rows] | sp_ag_qkv.ShardRows,
         gate_up_w: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """``act_fn(gate_up_proj(x))``: the down projection's input.
         ``gate_up_w``: `e4m3_gate_up`'s views, for e4m3 rows."""
+        if isinstance(x, sp_ag_qkv.ShardRows):
+            return self.act_fn(sp_ag_qkv.ag_gate_up(self, x))
         x = cat_rows(x)
         if gate_up_w is not None:
             assert isinstance(x, tuple)

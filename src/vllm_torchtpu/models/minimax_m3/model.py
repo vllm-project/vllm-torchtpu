@@ -409,7 +409,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 words=ffn.gathers_words(shard.shape[0] * tp),
             )
         else:
-            gather = self._norm_gather
+            # The gather may run inside the dense gate_up_proj (`sp_ag_qkv`).
+            gather = functools.partial(
+                self._norm_gather,
+                shard_rows=sp_ag_qkv.mlp_applies(ffn, shard.shape[0] * tp),
+            )
         shard, gathered = gather(
             self.post_attention_layernorm,
             shard,
