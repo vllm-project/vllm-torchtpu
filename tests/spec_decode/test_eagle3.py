@@ -911,7 +911,7 @@ def test_propose_starts_an_mtp_draft_from_the_aux_state_its_target_returns(
         return torch.zeros((3, 2), device=device), torch.zeros((3, 8), device=device)
 
     proposer._forward_draft = forward_draft
-    proposer._draft_gather_carries = lambda hidden, positions, last, indices: (
+    proposer._draft_gather_rows = lambda hidden, positions, last, indices: (
         hidden[:2],
         positions[:2],
         last[indices],
