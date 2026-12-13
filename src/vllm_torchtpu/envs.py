@@ -101,6 +101,8 @@ if TYPE_CHECKING:
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_UNPADDED_TP_SHARD: bool = False
+    TPU_MOE_TP_MATMUL_COMBINE: bool = False
+    TPU_MOE_GMM_BUCKET_ROWS: int = 0
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_TOPK_WEIGHTS_FLOAT32: bool = False
@@ -833,6 +835,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # intermediate of 2048 at MoE TP32). Off pads every shard to a multiple of
     # 128, as at every other width.
     "TPU_MOE_UNPADDED_TP_SHARD": env_bool("TPU_MOE_UNPADDED_TP_SHARD"),
+    # Non-EP routed MoE (experts in pure TP): sort the routed rows once, by
+    # expert with the token id packed in, and combine the expert outputs back
+    # to tokens with one MXU matmul against the routing-weighted one-hot of
+    # the sorted rows, instead of the inverse-permutation gather, reshape and
+    # weighted reduce. Non-finite hidden states and routing weights are zeroed
+    # first, so a bad row stays with its own token. Off keeps the gather form.
+    "TPU_MOE_TP_MATMUL_COMBINE": env_bool("TPU_MOE_TP_MATMUL_COMBINE"),
+    # Rows per bucket of the routed GMMs when the average expert holds no more
+    # than this many routed rows (decode token counts): each grid step then
+    # quantizes, multiplies and stores that many rows instead of the default
+    # bucket (128 at FP8). A multiple of the lhs sublane tiling (16 for bf16);
+    # 0 keeps the default tiling everywhere.
+    "TPU_MOE_GMM_BUCKET_ROWS": env_nonnegative_int("TPU_MOE_GMM_BUCKET_ROWS", 0),
     # Hierarchical MoE parallelism: expert-parallel between chips,
     # tensor-parallel between the two chiplets of a chip. Off by
     # default; it helps only at low concurrency, where the MoE is

@@ -23,7 +23,12 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
     can_use_dense_expert,
     dense_expert_moe,
 )
-from vllm_torchtpu.kernels.megablox.gmm_v2 import get_packing_factor, gmm_v2
+from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    SmallGroupTiling,
+    calculate_tiling,
+    get_packing_factor,
+    gmm_v2,
+)
 from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     blockwise_onehot_unpermute,
     can_use_blockwise_onehot_unpermute,
@@ -93,6 +98,12 @@ _COUNTING_SORT_BLOCK = 512
 # Ragged permute keeps the packed sort so SparseCore gather overlap is
 # unchanged, and past one block the scatter costs more than that sort.
 _COUNTING_SORT_SCATTER_MAX_ROWS = _COUNTING_SORT_BLOCK
+# Fixed at import: the non-EP combine as one matmul against the weighted
+# one-hot of the sorted rows (TPU_MOE_TP_MATMUL_COMBINE).
+_TP_MATMUL_COMBINE = envs.TPU_MOE_TP_MATMUL_COMBINE
+# Fixed at import: GMM bucket rows for decode-sized groups (0 keeps the
+# default tiling).
+_GMM_BUCKET_ROWS = envs.TPU_MOE_GMM_BUCKET_ROWS
 
 
 def resolve_onehot_permute_threshold() -> int:
@@ -216,6 +227,7 @@ def gmm_wrapper(
     fuse_act=None,
     preferred_element_type=None,
     rhs_quant_dtype=None,
+    tile_info=calculate_tiling,
 ):
     # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
     # fp4 accuracy (error compounds across MoE layers) with no decode speedup
@@ -236,7 +248,19 @@ def gmm_wrapper(
         preferred_element_type=preferred_element_type,
         maybe_quantize_lhs=not is_fp4_weight,
         rhs_quant_dtype=rhs_quant_dtype,
+        tile_info=tile_info,
     )
+
+
+def gmm_tile_info(num_rows: int, num_groups: int):
+    """GMM tiling for `num_rows` routed rows over `num_groups` experts.
+
+    SmallGroupTiling when TPU_MOE_GMM_BUCKET_ROWS is set and the average
+    expert holds no more than that many rows; else calculate_tiling.
+    """
+    if _GMM_BUCKET_ROWS and num_rows <= _GMM_BUCKET_ROWS * num_groups:
+        return SmallGroupTiling(_GMM_BUCKET_ROWS)
+    return calculate_tiling
 
 
 def _counting_sort_positions(
@@ -515,6 +539,7 @@ def moe_gmm(
     use_sparse_core: bool,
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
+    tile_info=calculate_tiling,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
@@ -534,6 +559,7 @@ def moe_gmm(
         zero_initialize=False,
         fuse_act=activation,
         rhs_quant_dtype=rhs_quant_dtype,
+        tile_info=tile_info,
     )
     packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
     gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
@@ -551,6 +577,7 @@ def moe_gmm(
         zero_initialize=False,
         preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
+        tile_info=tile_info,
     )
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
@@ -663,6 +690,137 @@ def moe_gmm(
     return token_topk_hidden.sum(axis=1).astype(x.dtype)
 
 
+def _tp_sorted_routing(
+    topk_ids: jax.Array,
+    topk_weights: jax.Array,
+    *,
+    num_experts: int,
+    topk: int,
+    skip_padded_tokens: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Orders the routed rows by expert with one sort.
+
+    Returns each sorted row's token id and routing weight, and the rows per
+    expert. A row no expert computes (a skipped padded token) sorts after
+    every expert's rows with weight 0. The sort key packs the expert above
+    the row's flat position, so the rows of one expert stay in token order.
+    """
+    ids = topk_ids.reshape(-1)
+    weights = topk_weights.reshape(-1)
+    num_rows = ids.shape[0]
+    valid = ids >= 0
+    if skip_padded_tokens:
+        valid = valid & (weights != 0)
+    keys = jnp.where(valid, ids, num_experts)
+    flat_bits = max(1, (num_rows - 1).bit_length())
+    if (num_experts + 1).bit_length() + flat_bits < 31:
+        pos = jnp.arange(num_rows, dtype=jnp.int32)
+        packed = jax.lax.sort(jnp.left_shift(keys, flat_bits) | pos, is_stable=False)
+        order = jnp.bitwise_and(packed, (1 << flat_bits) - 1)
+        sorted_valid = jnp.right_shift(packed, flat_bits) < num_experts
+    else:
+        order = jnp.argsort(keys, stable=True)
+        sorted_valid = keys[order] < num_experts
+    token_sorted = order // topk
+    weights_sorted = jnp.where(sorted_valid, weights[order], 0)
+    counted = jnp.where(valid, ids, 0)
+    group_sizes = (
+        jax.nn.one_hot(counted, num_experts, dtype=jnp.int32)
+        * valid[:, None].astype(jnp.int32)
+    ).sum(axis=0)
+    return token_sorted, weights_sorted, group_sizes
+
+
+def tp_moe_matmul_combine(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w1_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2: jax.Array,
+    w2_scale: jax.Array | None,
+    w2_bias: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    *,
+    topk: int,
+    activation: str,
+    rhs_quant_dtype: jnp.dtype | None,
+    skip_padded_tokens: bool,
+) -> jax.Array:
+    """Routed MoE with every expert local, combined by one matmul.
+
+    Rows are sorted by expert once (_tp_sorted_routing) and gathered for the
+    two GMMs. The combine is out[t] = sum_m C[m, t] * y[m] with C the
+    routing-weighted one-hot of the sorted rows' tokens: one MXU contraction
+    over the routed rows replaces the inverse-permutation gather, the
+    [tokens, topk, hidden] relayout and the weighted reduce. Products are
+    exact and accumulate in f32.
+
+    `w1_scale` and `w2_scale` are 4-D, as gmm_v2 takes them.
+    """
+    num_tokens, hidden_size = hidden_states.shape
+    num_experts = w1.shape[0]
+    padded_hidden_size = w1.shape[1] * get_packing_factor(w1.dtype, rhs_quant_dtype)
+    # The combine contracts over every routed row and 0 * NaN == NaN, so a
+    # non-finite value would reach every token. Zeroing them keeps the damage
+    # with its own token, as the gather combine does.
+    hidden_states = jnp.where(jnp.isfinite(hidden_states), hidden_states, 0)
+    topk_weights = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0)
+    token_sorted, weights_sorted, group_sizes = _tp_sorted_routing(
+        topk_ids,
+        topk_weights,
+        num_experts=num_experts,
+        topk=topk,
+        skip_padded_tokens=skip_padded_tokens,
+    )
+    x = hidden_states[token_sorted]
+    x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
+    tile_info = gmm_tile_info(x.shape[0], num_experts)
+    group_offset = jnp.array([0], dtype=jnp.int32)
+    h = gmm_wrapper(
+        x,
+        w1,
+        w1_scale,
+        w1_bias,
+        group_sizes,
+        group_offset,
+        zero_initialize=False,
+        fuse_act=activation,
+        rhs_quant_dtype=rhs_quant_dtype,
+        tile_info=tile_info,
+    )
+    h = h[:, : w2.shape[1] * get_packing_factor(w2.dtype, rhs_quant_dtype)]
+    # Skipped rows sort last and no grid step writes them; zero_initialize
+    # fills them so the combine reads zeros there, not stale memory.
+    y = gmm_wrapper(
+        h,
+        w2,
+        w2_scale,
+        w2_bias,
+        group_sizes,
+        group_offset,
+        zero_initialize=skip_padded_tokens,
+        preferred_element_type=hidden_states.dtype,
+        rhs_quant_dtype=rhs_quant_dtype,
+        tile_info=tile_info,
+    )
+    if weights_sorted.dtype == y.dtype:
+        combine_dtype, precision = y.dtype, None
+    else:
+        # FP32 routing weights (TPU_MOE_TOPK_WEIGHTS_FLOAT32) keep their bits.
+        combine_dtype, precision = jnp.float32, jax.lax.Precision.HIGHEST
+    onehot = token_sorted[:, None] == jnp.arange(num_tokens, dtype=jnp.int32)[None, :]
+    combine = jnp.where(onehot, weights_sorted[:, None].astype(combine_dtype), 0)
+    out = jnp.einsum(
+        "mt,mh->th",
+        combine,
+        y.astype(combine_dtype),
+        preferred_element_type=jnp.float32,
+        precision=precision,
+    )
+    return out[:, :hidden_size].astype(hidden_states.dtype)
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -771,6 +929,24 @@ def fused_moe_func(
             hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids
         )
 
+    if _TP_MATMUL_COMBINE and not use_ep:
+        logger.info_once("Non-EP MoE combine runs as one matmul.")
+        return tp_moe_matmul_combine(
+            hidden_states,
+            w1,
+            w1_scale,
+            w1_bias,
+            w2,
+            w2_scale,
+            w2_bias,
+            topk_weights,
+            topk_ids,
+            topk=topk,
+            activation=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+            skip_padded_tokens=skip_padded_tokens,
+        )
+
     (
         x,
         group_sizes,
@@ -810,5 +986,6 @@ def fused_moe_func(
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
+        tile_info=gmm_tile_info(num_tokens * topk, w1.shape[0]),
     )
     return x[:num_tokens, :hidden_size]

@@ -1091,6 +1091,39 @@ def calculate_tiling(
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class SmallGroupTiling:
+    """Tiling for groups of a few rows each, as decode routing produces.
+
+    A grid step serves one group and computes a whole bucket of rows, so with
+    calculate_tiling's FP8 bucket of 128 rows and groups of ~5 rows most of
+    each step's lhs quantization, matmul and output stores work on masked
+    rows. This keeps calculate_tiling's tile_k and tile_n and sets the bucket
+    to `bucket_rows` (rounded up to the lhs sublane tiling, never above the
+    default bucket), with tile_m at four buckets as calculate_tiling allows.
+    A group longer than tile_m takes consecutive grid steps that keep the
+    same rhs block, so its weights are fetched once.
+    """
+
+    bucket_rows: int
+
+    def __call__(
+        self,
+        dims: Dimensions,
+        lhs_cfgs: InputConfigs,
+        rhs_cfgs: InputConfigs,
+        vmem_limit_bytes: int,
+        fuse_act: str | None = None,
+    ) -> TileSizes:
+        tiles = calculate_tiling(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act)
+        base = align_to(self.bucket_rows, dims.size_lhs_sublane)
+        if base >= tiles.bucket_base:
+            return tiles
+        max_num_buckets = 4
+        tile_m = min(max_num_buckets * base, align_to(dims.size_m, base))
+        return dataclasses.replace(tiles, tile_m=tile_m, bucket_base=base)
+
+
 def validate_inputs(
     lhs: jax.Array,
     rhs: jax.Array,
