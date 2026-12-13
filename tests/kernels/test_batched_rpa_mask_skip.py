@@ -18,9 +18,10 @@
 chunk and so for every later one, on every lane. This checks the two against
 each other on the boundary of each term: the causal offset (the block's last
 key against the first query row), the lane's valid keys, and the DCP scopes'
-`local_k_start` (NEW_TOKENS_ONLY) and `local_k_end` (CACHE_ONLY). It also
-checks that each static guard alone (a sliding window, DECODE,
-`ServingConfigs.vpu_diet` off) turns the skip off for a block every term passes.
+`local_k_start` (NEW_TOKENS_ONLY) and `local_k_end` (CACHE_ONLY); without
+causality, only the valid keys count. It also checks that each static guard
+alone (a sliding window, DECODE, `ServingConfigs.vpu_diet` off) turns the skip
+off for a block every term passes.
 """
 
 import itertools
@@ -49,6 +50,7 @@ def _cfgs(
     batch_size,
     mode=configs.RpaCase.MIXED,
     sliding_window=None,
+    causal=True,
     vpu_diet=True,
 ):
     serve = configs.ServingConfigs(
@@ -69,6 +71,7 @@ def _cfgs(
         head_dim=256,
         mask_value=-1e9,
         sliding_window=sliding_window,
+        causal=causal,
     )
     block = configs.BlockSizes(
         bq_sz=_BQ, bq_c_sz=_BQ, bkv_sz=_BKV, batch_size=batch_size
@@ -102,10 +105,7 @@ def _metadata(scope, lanes):
     return stitch, step
 
 
-@pytest.mark.parametrize("batch_size", [1, 2])
-@pytest.mark.parametrize("scope", [_FULL, _NEW, _CACHE])
-def test_block_fully_visible_iff_the_mask_keeps_every_score(scope, batch_size):
-    cfgs = _cfgs(scope, batch_size)
+def _check_against_the_mask(cfgs, scope, batch_size):
     shape = (batch_size, 1, _BQ * cfgs.aligned_num_q_heads_per_kv_head, _BKV)
     starts = _LOCAL_K_START if scope == _NEW else (0,)
     ends = _LOCAL_K_END if scope == _CACHE else (_BKV,)
@@ -125,6 +125,23 @@ def test_block_fully_visible_iff_the_mask_keeps_every_score(scope, batch_size):
             assert bool(got) == want, lanes
             outcomes.add(want)
     assert outcomes == {True, False}
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("scope", [_FULL, _NEW, _CACHE])
+def test_block_fully_visible_iff_the_mask_keeps_every_score(scope, batch_size):
+    _check_against_the_mask(_cfgs(scope, batch_size), scope, batch_size)
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_non_causal_block_fully_visible_iff_the_mask_keeps_every_score(batch_size):
+    # A non-causal call takes no attention scope, and its mask bounds keys by
+    # the tile's valid KV count alone: a block past the first query row whose
+    # keys are all valid is fully visible.
+    cfgs = _cfgs(_FULL, batch_size, causal=False)
+    _check_against_the_mask(cfgs, _FULL, batch_size)
+    stitch, step = _metadata(_FULL, [(0, _BKV, 0, _BKV)] * batch_size)
+    assert bool(kernel.block_fully_visible(stitch, step, cfgs))
 
 
 @pytest.mark.parametrize("guard", ["sliding_window", "decode", "diet_off"])

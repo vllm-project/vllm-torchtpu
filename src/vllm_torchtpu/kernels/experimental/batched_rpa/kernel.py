@@ -461,13 +461,12 @@ def block_fully_visible(
         return None
     full = None
     for b_idx in range(cfgs.batch_size):
-        n_valid = (
-            stitch_meta.bkv_sz_frm_cache[b_idx] + stitch_meta.bkv_sz_frm_new[b_idx]
-        )
-        full_b = jnp.logical_and(
-            step_meta.causal_offset[b_idx] <= 1 - cfgs.bkv_sz,
-            n_valid >= cfgs.bkv_sz,
-        )
+        full_b = _tile_kv_len(stitch_meta, b_idx) >= cfgs.bkv_sz
+        if cfgs.model.causal:
+            # The block's last key is at or before the first query row.
+            full_b = jnp.logical_and(
+                full_b, step_meta.causal_offset[b_idx] <= 1 - cfgs.bkv_sz
+            )
         if step_meta.local_k_start is not None:
             full_b = jnp.logical_and(full_b, step_meta.local_k_start[b_idx] <= 0)
         if step_meta.local_k_end is not None:
