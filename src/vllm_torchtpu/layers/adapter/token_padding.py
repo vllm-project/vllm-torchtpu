@@ -93,7 +93,8 @@ class TokenPaddingState:
         ``local_padding_mask`` when transitioning between unpadded sizes, so
         repeated mixed-step transitions avoid host-to-device copies. A count
         pair uploads synchronously when it is not cached; a full cache evicts
-        its oldest entry to admit it.
+        its oldest entry to admit it. Every tensor is built on the host and
+        uploaded, so the only device ops are uploads and copies.
         """
         valid = int(local_valid_tokens)
         padded = int(local_padded_tokens)
@@ -114,7 +115,12 @@ class TokenPaddingState:
             self._mask_has_true = True
         elif self._mask_has_true:
             if self._zero_mask_dev is None:
-                self._zero_mask_dev = torch.zeros_like(self.local_padding_mask)
+                # Uploaded like the cached masks. On TPU a device op such as
+                # zeros_like is a program of its own, compiled at the first
+                # unpadded step after a padded one, after warmup.
+                self._zero_mask_dev = torch.zeros(
+                    self.local_padding_mask.shape, dtype=torch.bool
+                ).to(device=dev)
             self.local_padding_mask.copy_(self._zero_mask_dev)
             self._mask_has_true = False
         if self.local_valid_tokens is not None:
