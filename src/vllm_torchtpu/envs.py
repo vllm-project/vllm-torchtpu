@@ -2881,7 +2881,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tiles hold more than this many times the pages their tokens select
     # (`msa_attention_lse.union_inflation`); the others keep the tiles
     # (TPU_MINIMAX_M3_MSA_PREFILL_* / TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG).
-    # Needs TPU_MINIMAX_M3_MSA_MAX_FREE. 0: off.
+    # Under 1: every such call page-major, with no dispatch (the ratio is
+    # never under 1). Needs TPU_MINIMAX_M3_MSA_MAX_FREE. 0: off.
     "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS": env_nonnegative_float(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", 0.0
     ),

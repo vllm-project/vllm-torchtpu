@@ -1597,13 +1597,16 @@ def pairs_or_tiles(
             plan=ops[-1],
         )
 
+    ops = (q, kv, keys, local, limit, page_table, plan)
+    if msa_prefill_pairs.always(threshold):
+        return pairs(ops)
     return jax.lax.cond(
         msa_attention_lse.union_inflation(
             keys[:, None], msa_prefill_pairs.PAIR_BLOCK, threshold, interpret=interpret
         ),
         pairs,
         lambda ops: attend(*ops[:-1]),
-        (q, kv, keys, local, limit, page_table, plan),
+        ops,
     )
 
 

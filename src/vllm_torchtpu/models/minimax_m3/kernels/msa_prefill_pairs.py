@@ -120,6 +120,16 @@ def threshold() -> float:
     return value
 
 
+def always(threshold: float) -> bool:
+    """Whether `threshold` (on) sends every call page-major: a 16-token tile
+    holds at least the pages any one of its tokens selects, so
+    `msa_attention_lse.union_inflation` is never under 1, and a dispatch on it
+    under a threshold below 1 is decided before it runs (a call that selects
+    nothing, which the kernel takes as well, is the only one it would keep on
+    the tiles)."""
+    return 0 < threshold < 1
+
+
 def _tok_bits(chunk: int) -> int:
     return max(1, (chunk - 1).bit_length())
 

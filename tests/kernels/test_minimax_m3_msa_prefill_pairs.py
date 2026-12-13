@@ -180,10 +180,11 @@ def test_narrow_steps_keep_the_tiles(prefill_config):
     np.testing.assert_array_equal(lse, tile_lse)
 
 
-@pytest.mark.parametrize("threshold", ["1", "1000"])
+@pytest.mark.parametrize("threshold", ["0.5", "1", "1000"])
 def test_head_parallel_pairs_or_tiles(prefill_config, threshold):
     """The head-parallel calls' dispatch: page-major past the threshold, the
-    tile kernel it wraps (bit for bit) below it."""
+    tile kernel it wraps (bit for bit) below it, and no dispatch at all under
+    a threshold below 1."""
     x = _inputs(1, 200, seed=5)
     keys = x["sel"][:, 0]
     attend = functools.partial(
@@ -209,9 +210,16 @@ def test_head_parallel_pairs_or_tiles(prefill_config, threshold):
     )
     prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", threshold)
     jax.clear_caches()
-    out, lse = msa_dcp_heads.pairs_or_tiles(
-        attend, *args, sm_scale=D**-0.5, scale_cache=x["sc"], interpret=True
+    dispatch = functools.partial(
+        msa_dcp_heads.pairs_or_tiles,
+        attend,
+        sm_scale=D**-0.5,
+        scale_cache=x["sc"],
+        interpret=True,
     )
+    top = {e.primitive.name for e in jax.make_jaxpr(dispatch)(*args).jaxpr.eqns}
+    assert ("cond" in top) == (threshold != "0.5")
+    out, lse = dispatch(*args)
     tile_out, tile_lse = attend(*args)
     out, tile_out = (np.asarray(o.astype(jnp.float32)) for o in (out, tile_out))
     if threshold == "1000":

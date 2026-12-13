@@ -3500,6 +3500,8 @@ def _attend_selected(
         q_head_major=q_head_major,
         interpret=interpret,
     )
+    if msa_prefill_pairs.always(threshold):
+        return pairs(q, kv_cache, keys, scale_cache, args)
     # Page-major attention costs per selected pair, the tiles per page of
     # each tile's union: steps whose tokens share most pages keep the tiles.
     return jax.lax.cond(
