@@ -162,8 +162,10 @@ def _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep, s2_in,
     kernel; returns the started sends, which the kernel waits on before it ends.
     ``after_sends(i)``, when given, runs after the sends of each of its
     RH_SEND_POINTS send points (i = 0, 1, ...), before the waits that follow."""
+    hooked = []
+
     def sent(i):
-        assert i < RH_SEND_POINTS
+        hooked.append(i)
         if after_sends is not None:
             after_sends(i)
 
@@ -264,6 +266,7 @@ def _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep, s2_in,
             wait(got, ag_recv.at[k, p])
             sends.append(remote(got, got, ag_send.at[5 + i, p], ag_recv.at[k, p], sib))
     sent(5)
+    assert hooked == list(range(RH_SEND_POINTS)), hooked
     for i in range(4):  # the sibling's half
         k = tab_ref[SIBORDER + i, me]
         for p in range(parts):
@@ -355,6 +358,89 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
     )
 
 
+# Ranks the RH kernels run over (4 chips x 2 cores).
+RANKS = _N
+
+
+def ag_vmem_bytes(m: int, w: int) -> int:
+    """`all_gather`'s VMEM: its [m, w] chunk and the [m, 8 w] result."""
+    return m * w * 2 + _N * m * w * 2
+
+
+@functools.cache
+def _call_ag(m: int, w: int, parts: int):
+    h = _N * w
+    parts = parts_for(w, parts)
+    wp = w // parts
+
+    def kernel(rank_ref, tab_ref, x_ref, y_ref, ag_send, ag_recv):
+        me = rank_ref[0]
+        sib = tab_ref[SIB, me]
+        p2 = tab_ref[P2, me]
+        p3 = tab_ref[P3, me]
+        own = tab_ref[OWN, me]
+        p3own = tab_ref[P3OWN, me]
+        barrier = pltpu.get_barrier_semaphore()
+        for d in (sib, p2, p3):
+            pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
+        pl.semaphore_wait(barrier, 3)
+
+        def col(ref, k, p):  # chunk k, column part p of an [m, h] ref
+            return ref.at[:, pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)]
+
+        def remote(src, dst, ssem, rsem, dev):
+            c = pltpu.make_async_remote_copy(src, dst, ssem, rsem, device_id=(dev,),
+                                             device_id_type=_MESH)
+            c.start()
+            return c
+
+        def wait(ref, sem):
+            pltpu.make_async_copy(ref, ref, sem).wait_recv()
+
+        # `_rh_stages`' all-gather: the owned chunk to the 3 partners, then
+        # what arrives forwarded the same way.
+        sends = []
+        for p in range(parts):
+            src = x_ref.at[:, pl.ds(p * wp, wp)]
+            col(y_ref, own, p)[...] = src[...]
+            for a, dev in enumerate((p3, p2, sib)):
+                sends.append(remote(src, col(y_ref, own, p), ag_send.at[a, p],
+                                    ag_recv.at[own, p], dev))
+        for p in range(parts):
+            got = col(y_ref, p3own, p)
+            wait(got, ag_recv.at[p3own, p])
+            sends.append(remote(got, got, ag_send.at[3, p], ag_recv.at[p3own, p], p2))
+            sends.append(remote(got, got, ag_send.at[4, p], ag_recv.at[p3own, p], sib))
+        for i in range(2):  # p2's half-mates: its owned chunk and its p3's
+            k = tab_ref[ORDER + i, me]
+            for p in range(parts):
+                got = col(y_ref, k, p)
+                wait(got, ag_recv.at[k, p])
+                sends.append(remote(got, got, ag_send.at[5 + i, p], ag_recv.at[k, p], sib))
+        for i in range(4):  # the sibling's half
+            k = tab_ref[SIBORDER + i, me]
+            for p in range(parts):
+                wait(col(y_ref, k, p), ag_recv.at[k, p])
+        for c in sends:
+            c.wait_send()
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((m, h), BF16),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            in_specs=[vmem],
+            out_specs=vmem,
+            scratch_shapes=[pltpu.SemaphoreType.DMA((7, parts)),
+                            pltpu.SemaphoreType.DMA((_N, parts))],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID, vmem_limit_bytes=ag_vmem_bytes(m, w) + (4 << 20)),
+        name=f"tp_all_gather_rh-m_{m}-w_{w}-p_{parts}",
+    )
+
+
 # `all_reduce_add_norm_mlp`: the dense MLP's weights stream in tiles, its
 # gate_up in K tiles of MLP_KT rows ([MLP_KT, 2 I], contiguous) and its down
 # projection in N tiles of MLP_NT columns ([I, MLP_NT]); the first ones are in
@@ -384,15 +470,17 @@ def mlp_vmem_bytes(m: int, h: int, i2: int, slots_gu: int, slots_dn: int,
 
 def mlp_slots(m: int, h: int, i2: int, mode: str = "bf16") -> tuple[int, int] | None:
     """(gate_up tiles, down tiles) in flight for [m, h] rows within
-    MLP_VMEM_BYTES (4 MiB headroom); None when two down tiles and one gate_up
-    tile do not fit or the shape does not tile."""
+    MLP_VMEM_BYTES (4 MiB headroom); None when one gate_up and two down tiles
+    do not fit or the shape does not tile."""
     if not supported(m, h) or m % 8 or h % MLP_KT or h % MLP_NT or i2 % 256:
         return None
     room = MLP_VMEM_BYTES - (4 << 20) - mlp_vmem_bytes(m, h, i2, 0, 0, mode)
     gu_tile, dn_tile = MLP_KT * i2 * 2, (i2 // 2) * MLP_NT * 2
     # gate_up first (consumption order), keeping MLP_DN_SLOTS down tiles in
-    # flight where they fit: with two, the down phase waits on each tile.
+    # flight where two gate_up tiles fit beside them (with two down tiles the
+    # down phase waits on each), else two.
     dn = min(MLP_DN_SLOTS, max(room - 2 * gu_tile, 0) // dn_tile)
+    dn = max(dn, 2)
     g = min(h // MLP_KT, (room - dn * dn_tile) // gu_tile)
     d = min(h // MLP_NT, (room - g * gu_tile) // dn_tile) if g > 0 else 0
     return (g, d) if g > 0 and d > 1 else None
@@ -974,3 +1062,15 @@ def all_reduce_add_norm_mlp(x: jax.Array, res: jax.Array, w: jax.Array,
                      tuple(float(a) for a in act), estimate)(
         rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16),
         w.reshape(1, hidden).astype(F32), w_gu, w_dn)
+
+
+def all_gather(x: jax.Array, rank: jax.Array, tab: np.ndarray, parts: int = 1
+               ) -> jax.Array:
+    """bf16 [rows, 8 w] with chunk tab[OWN, r] (columns [k w, (k + 1) w)) from
+    mesh index r's x [rows, w]: the all-gather half of the all-reduce, in its
+    owned-chunk order (a caller computes the chunk it owns). Call under
+    shard_map over the mesh `tab` describes; needs supported(rows, 8 w)."""
+    rows, w = x.shape
+    if x.dtype != BF16 or not supported(rows, _N * w):
+        raise ValueError(f"tp_all_reduce_rh all_gather: unsupported {x.dtype} {x.shape}")
+    return _call_ag(rows, w, parts)(rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x)

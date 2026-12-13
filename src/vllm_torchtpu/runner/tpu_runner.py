@@ -6751,6 +6751,15 @@ class TPUModelRunner(GPUModelRunner):
             from vllm_torchtpu.models.minimax_m3 import dspark_ar_mlp
 
             dspark_ar_mlp.arm(self._async_drafter.draft_model)
+        if (
+            envs.TPU_DSPARK_CONTEXT_RH_GATHER
+            and envs.TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES > 0
+            and self._is_async_drafter
+        ):
+            # After the Pallas all-reduce: the gather runs over its mesh.
+            from vllm_torchtpu.models.minimax_m3 import dspark_context_gather
+
+            dspark_context_gather.arm(self._async_drafter.draft_model)
 
     def load_lora_model(
         self,

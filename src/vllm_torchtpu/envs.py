@@ -84,6 +84,7 @@ if TYPE_CHECKING:
     TPU_DRAFT_DCP_PAIR_MERGE: bool = False
     TPU_DRAFT_DCP_PAIR_MERGE_BLOCK: bool = False
     TPU_DSPARK_DRAFT_AR_MLP: bool = True
+    TPU_DSPARK_CONTEXT_RH_GATHER: bool = True
     TPU_DRAFT_ATTEND_OPT: str = ""
     TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS: int = 0
@@ -1017,6 +1018,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # weights stream in during the all-reduce (models/minimax_m3/
     # dspark_ar_mlp.py). Armed after a self-test, all layers or none.
     "TPU_DSPARK_DRAFT_AR_MLP": env_bool("TPU_DSPARK_DRAFT_AR_MLP", default=True),
+    # MiniMax DSpark context: the column-parallel fc's chunks gathered by the
+    # RH all-reduce kernel's all-gather from TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS
+    # rows (models/minimax_m3/dspark_context_gather.py). Armed after a
+    # self-test.
+    "TPU_DSPARK_CONTEXT_RH_GATHER": env_bool(
+        "TPU_DSPARK_CONTEXT_RH_GATHER", default=True
+    ),
     # Sharded DCP draft attention kernel options (`cp_draft_attention.
     # attend_pages`), "+"-separated, bit-identical outputs; "" = today's
     # kernel. "pagemask": key positions and the value mask built per page

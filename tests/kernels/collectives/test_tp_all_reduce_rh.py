@@ -90,13 +90,15 @@ def interpret(monkeypatch):
             m.pl, "pallas_call",
             functools.partial(pl.pallas_call, interpret=pltpu.InterpretParams()),
         )
-    rh._call.cache_clear()
-    rh._call_q.cache_clear()
-    flat._call.cache_clear()
+    _clear_caches()
     yield
-    rh._call.cache_clear()
-    rh._call_q.cache_clear()
-    flat._call.cache_clear()
+    _clear_caches()
+
+
+def _clear_caches():
+    for f in (rh._call, rh._call_q, rh._call_mlp, rh._call_ag,
+              flat._call):
+        f.cache_clear()
 
 
 def _shard(fn, n_in=1):
@@ -368,6 +370,71 @@ def test_rh_add_norm(interpret, rows):
     np.testing.assert_array_equal(rr, rr_ref)
     ulp = np.maximum(np.abs(rn), 2.0**-100) * 2.0**-7
     assert np.all(np.abs(normed - rn) <= ulp)
+
+
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("rows,nparts", [(64, 1), (128, 2)])
+def test_rh_all_gather(interpret, order, rows, nparts):
+    """Every rank gets chunk tab[OWN, r] of rank r's input, bitwise."""
+    w = 768
+    tab = rh.layout_table(_devices(order))
+    parts = _random_parts(rows, w, seed=3)
+    f = _shard(lambda x, r: rh.all_gather(x, r, tab, nparts), 2)
+    out = f(jnp.asarray(parts.reshape(N * rows, w), jnp.bfloat16), _ranks())
+    out = np.asarray(out.astype(jnp.float32)).reshape(N, rows, N * w)
+    want = np.zeros((rows, N * w), np.float32)
+    for r in range(N):
+        k = int(tab[rh.OWN, r])
+        want[:, k * w:(k + 1) * w] = parts[r]
+    for r in range(N):
+        np.testing.assert_array_equal(out[r], want)
+
+
+def _streamed_epilogue_case(rows, seed):
+    rng = np.random.default_rng(seed)
+    parts = _random_parts(rows, H, seed=seed)
+    res = jnp.asarray(4 * rng.standard_normal((rows, H)), jnp.bfloat16)
+    w = jnp.asarray(1 + 0.1 * rng.standard_normal((H,)), jnp.float32)
+    return rng, jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16), res, w
+
+
+def _close(got, want, rel):
+    got, want = np.asarray(got, np.float32), np.asarray(want, np.float32)
+    assert np.isfinite(got).all()
+    assert np.max(np.abs(got - want)) <= rel * np.max(np.abs(want))
+
+
+@pytest.mark.parametrize("rows,mode", [(16, "f32"), (64, "bf16")])
+def test_rh_add_norm_mlp(interpret, rows, mode):
+    """r is bitwise the add epilogue's; y matches the SwiGLU-OAI MLP of normed
+    (XLA) within the tile summation order and the bf16 roundings."""
+    eps, i2 = 1e-6, 3072
+    act = (7.0, 1.702, 1.0)
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    rng, x, res, w = _streamed_epilogue_case(rows, seed=13)
+    w_gu = jnp.asarray(rng.standard_normal((H, i2)) / np.sqrt(H), jnp.bfloat16)
+    w_dn = jnp.asarray(rng.standard_normal((i2 // 2, H)) / np.sqrt(i2), jnp.bfloat16)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+
+    def fn(x_, r, res_, w_, gu_w, dn_w):
+        y, rr = rh.all_reduce_add_norm_mlp(x_, res_, w_, gu_w, dn_w, r, tab, eps, act,
+                                           mode, 2)
+        normed, rr_ref = rh.all_reduce_add_norm(x_, res_, w_, r, tab, eps, mode, 2)
+        gu = jnp.dot(normed, gu_w, preferred_element_type=jnp.float32)
+        gu = gu.astype(jnp.bfloat16).astype(jnp.float32)
+        g = jnp.minimum(gu[:, : i2 // 2], act[0])
+        u = jnp.clip(gu[:, i2 // 2:], -act[0], act[0])
+        a = (g * jax.nn.sigmoid(act[1] * g) * (u + act[2])).astype(jnp.bfloat16)
+        ref = jnp.dot(a, dn_w, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+        return y, rr, ref, rr_ref
+
+    f = jax.jit(jax.shard_map(fn, mesh=mesh,
+                              in_specs=(P("x"), P("x"), P(), P(), P(), P()),
+                              out_specs=(P("x"),) * 4, check_vma=False))
+    y, rr, ref, rr_ref = (np.asarray(a.astype(jnp.float32))
+                          for a in f(x, _ranks(), res, w, w_gu, w_dn))
+    np.testing.assert_array_equal(rr, rr_ref)
+    _close(y, ref, 2.0**-5)
 
 
 @pytest.mark.parametrize("mode", rh.Q_MODES)

@@ -253,14 +253,26 @@ def _flipped_weight(linear: nn.Module, dtype: torch.dtype) -> torch.Tensor | Non
     return linear.weight
 
 
-def _column_parallel(linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
+def _column_parallel(
+    linear: nn.Module, x: torch.Tensor, gather=None, rank=None
+) -> torch.Tensor:
     """``linear(x)`` for a TP-replicated linear: each rank computes 1/tp of the
-    output columns, reading 1/tp of the weight, then the ranks all-gather."""
+    output columns, reading 1/tp of the weight, then the ranks all-gather.
+    ``gather``: a `dspark_context_gather.ContextGather` (``rank``: its mesh
+    index tensor); where it applies, each rank computes the chunk it owns and
+    the RH all-gather assembles them."""
     weight = _flipped_weight(linear, x.dtype)
     tp = get_tensor_model_parallel_world_size()
     if weight is None or tp == 1 or weight.shape[1] % tp:
         return linear(x)
     cols = weight.shape[1] // tp
+    if (
+        gather is not None
+        and x.dtype == torch.bfloat16
+        and gather.applies(x.shape[0], cols)
+    ):
+        start = gather.chunk * cols
+        return gather.op(torch.matmul(x, weight[:, start : start + cols]), rank)
     start = get_tensor_model_parallel_rank() * cols
     part = torch.matmul(x, weight[:, start : start + cols])
     # Compiled per shape (dynamic=False): `tp_all_gather` picks the Pallas
@@ -305,6 +317,8 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
         # `prepare_draft_kv_write` when each is a plain matrix: one matmul for
         # all layers' context K/V.
         self.register_buffer("context_kv_weight", None, persistent=False)
+        # TPU_DSPARK_CONTEXT_RH_GATHER (`dspark_context_gather.arm`).
+        self.context_gather = None
 
     def forward(self, *args, **kwargs):
         """The DSpark backbone forward with every all-reduce in it (the
@@ -418,7 +432,14 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
         if target_hidden_states.shape[0] == positions.shape[0]:
             # fc's weight is replicated on every TP rank (360 MiB): split its
             # columns over the ranks rather than read it whole on each.
-            context = self.hidden_norm(_column_parallel(self.fc, target_hidden_states))
+            context = self.hidden_norm(
+                _column_parallel(
+                    self.fc,
+                    target_hidden_states,
+                    self.context_gather,
+                    getattr(self, "_mesh_rank", None),
+                )
+            )
         else:
             # This rank's rows of the aux states (the target's sequence-
             # parallel steps, `aux_hidden_state_rows`): project and norm them
