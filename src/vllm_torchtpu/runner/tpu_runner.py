@@ -130,6 +130,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.mamba_state_copy_op import (
 )
 from vllm_torchtpu.layers.adapter.quantization import get_tpu_quantization_config
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import validate_online_fp8
+from vllm_torchtpu.layers.adapter.sample import candidate_verify
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
@@ -5102,6 +5103,22 @@ class TPUModelRunner(GPUModelRunner):
                     min_toks, cur_start_idx, draft_lengths.tolist()
                 )
         draft_token_ids = md.draft_token_ids
+        if (
+            envs.TPU_SAMPLER_CANDIDATE_VERIFY
+            and not all_greedy
+            and grammar_output is None
+            and self._sampler_applies_topk_topp()
+        ):
+            num_blocks = self._sampler_topk_candidates(cur_start_idx, cur_end_idx, None)
+            if num_blocks:
+                return self._candidate_verify_chunk(
+                    logits,
+                    md,
+                    cur_start_idx,
+                    cur_end_idx,
+                    num_blocks,
+                    sampling_generator,
+                )
         if all_greedy and grammar_output is None:
             bonus_token_ids, target_logits = self.spec_bonus_and_target_logits(
                 logits, md.bonus_logits_indices, md.target_logits_indices
@@ -5206,6 +5223,72 @@ class TPUModelRunner(GPUModelRunner):
             do_sampling=True,
             topk_candidates=topk_candidates,
             apply_topk_topp=self._sampler_applies_topk_topp(),
+        )
+
+    def _candidate_verify_chunk(
+        self,
+        logits: torch.Tensor,
+        md: SpecDecodeMetadata,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        num_blocks: int,
+        sampling_generator: torch.Generator | None,
+    ) -> torch.Tensor:
+        """Non-greedy bonus sampling and draft rejection on each row's top-k
+        candidate blocks, one program (TPU_SAMPLER_CANDIDATE_VERIFY).
+
+        Taken when the candidate path applies to the chunk (every request
+        keeps 1 <= top_k <= num_blocks // 2, no grammar); the result has the
+        rejection sampler's layout and distribution.
+        """
+        assert md.draft_token_ids is not None
+        assert self.rejection_sampler is not None
+        assert self.speculative_config is not None
+        logger.info_once(
+            "Speculative verify samples on %d candidate blocks in one program.",
+            num_blocks,
+        )
+        num_rows = md.bonus_logits_indices.shape[0]
+        temperatures, top_k, top_p = self._build_padded_sampling_params(
+            cur_start_idx, cur_end_idx, logits, num_rows=num_rows
+        )
+        width = candidate_verify.num_candidates(num_blocks)
+        num_tokens = md.draft_token_ids.shape[0]
+        return candidate_verify.candidate_verify(
+            logits,
+            md.bonus_logits_indices,
+            md.target_logits_indices,
+            md.draft_token_ids,
+            md.draft_lengths,
+            md.segment_ids,
+            md.group_indices,
+            temperatures,
+            top_k,
+            top_p,
+            bonus_u=torch.rand(
+                (num_rows, width),
+                dtype=torch.float32,
+                device=logits.device,
+                generator=sampling_generator,
+            ),
+            accept_u=torch.rand(
+                (num_tokens,),
+                dtype=torch.float32,
+                device=logits.device,
+                generator=sampling_generator,
+            ),
+            recover_u=torch.rand(
+                (num_tokens, width),
+                dtype=torch.float32,
+                device=logits.device,
+                generator=sampling_generator,
+            ),
+            max_draft_tokens=self.speculative_config.num_speculative_tokens,
+            num_blocks=num_blocks,
+            synthetic_conditional_rates=(
+                self.rejection_sampler.synthetic_conditional_rates
+            ),
+            synthetic_mode=self.rejection_sampler.synthetic_mode,
         )
 
     @_pp_step
@@ -7188,11 +7271,66 @@ class TPUModelRunner(GPUModelRunner):
                         topk_candidates=blocks,
                     )
                     synchronize_tensors(out)
+                    if envs.TPU_SAMPLER_CANDIDATE_VERIFY:
+                        self._precompile_candidate_verify(
+                            dummy_logits,
+                            bonus_logits_indices,
+                            target_logits_indices,
+                            draft_token_ids,
+                            draft_lengths,
+                            segment_ids,
+                            group_indices,
+                            warm_accept_u,
+                            blocks,
+                        )
                 logger.info(
                     "  -- padded_logits_length: %d, num_seqs: %d",
                     num_tokens,
                     num_reqs,
                 )
+
+    def _precompile_candidate_verify(
+        self,
+        logits: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        accept_u: torch.Tensor,
+        num_blocks: int,
+    ) -> None:
+        """Warm `_candidate_verify_chunk`'s program at one verify bucket, with
+        the dtypes `_build_padded_sampling_params` stages."""
+        assert self.rejection_sampler is not None
+        assert self.speculative_config is not None
+        num_rows = bonus_logits_indices.shape[0]
+        width = candidate_verify.num_candidates(num_blocks)
+        out = candidate_verify.candidate_verify(
+            logits,
+            bonus_logits_indices,
+            target_logits_indices,
+            draft_token_ids,
+            draft_lengths,
+            segment_ids,
+            group_indices,
+            torch.ones((num_rows, 1), dtype=logits.dtype).to(self.device),
+            torch.ones((num_rows, 1), dtype=torch.int32).to(self.device),
+            torch.ones((num_rows, 1), dtype=torch.float32).to(self.device),
+            bonus_u=torch.zeros((num_rows, width), dtype=torch.float32).to(self.device),
+            accept_u=accept_u,
+            recover_u=torch.zeros(
+                (draft_token_ids.shape[0], width), dtype=torch.float32
+            ).to(self.device),
+            max_draft_tokens=self.speculative_config.num_speculative_tokens,
+            num_blocks=num_blocks,
+            synthetic_conditional_rates=(
+                self.rejection_sampler.synthetic_conditional_rates
+            ),
+            synthetic_mode=self.rejection_sampler.synthetic_mode,
+        )
+        synchronize_tensors(out)
 
     def _precompile_top_token_verify(
         self,
@@ -8861,10 +8999,12 @@ class TPUModelRunner(GPUModelRunner):
         cur_start_idx: int,
         cur_end_idx: int,
         logits: torch.Tensor,
+        num_rows: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Stage [padded_num_reqs] on CPU with neutral padding, then use one
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
-        padded_num_reqs = logits.shape[0]
+        # `num_rows` overrides the row count `logits` would give.
+        padded_num_reqs = logits.shape[0] if num_rows is None else num_rows
         num_active_reqs = cur_end_idx - cur_start_idx
         temps_cpu = torch.ones(padded_num_reqs, dtype=logits.dtype)
         top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
