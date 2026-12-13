@@ -781,3 +781,97 @@ def test_scheduling_group_ids_do_not_change_the_selection(kind):
         np.sort(np.take_along_axis(scores, np.maximum(plain, 0), axis=1), axis=1),
         np.sort(np.take_along_axis(scores, np.maximum(grouped, 0), axis=1), axis=1),
     )
+
+
+# --------------------------------------------------------------------------- #
+# out_rows / row_offset / out: a chunked caller's rows written in place.
+# --------------------------------------------------------------------------- #
+IN_PLACE_SHAPES = [
+    pytest.param(64, N_SHORT, 2048, id="p1-b64-n10240"),
+    pytest.param(64, N_128K, 2048, id="p4-b64-n133120"),
+]
+
+
+def _chunked_inputs(chunks, b, n):
+    rng = np.random.default_rng(SEED)
+    scores = _scores("heavy_ties", chunks * b, n, rng)
+    row_lengths = rng.integers(1, n + 1, chunks * b, dtype=np.int32)
+    return jnp.asarray(scores), jnp.asarray(row_lengths)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("b,n,k", IN_PLACE_SHAPES)
+def test_in_place_rows_are_the_separate_calls_rows(b, n, k):
+    """Chunks written into one array hold the rows separate calls return,
+    index for index: the same kernel selects them, only the row address
+    changes. What a chunked caller concatenated before is the reference."""
+    chunks = 3
+    scores, row_lengths = _chunked_inputs(chunks, b, n)
+
+    def rows(m):
+        return slice(m * b, (m + 1) * b)
+
+    @jax.jit
+    def separate(scores, row_lengths):
+        return jnp.concatenate(
+            [
+                sparsecore_topk(scores[rows(m)], k, row_lengths[rows(m)])
+                for m in range(chunks)
+            ]
+        )
+
+    @jax.jit
+    def in_place(scores, row_lengths):
+        out = None
+        for m in range(chunks):
+            out = sparsecore_topk(
+                scores[rows(m)],
+                k,
+                row_lengths[rows(m)],
+                out_rows=chunks * b,
+                row_offset=m * b,
+                out=out,
+            )
+        return out
+
+    want = np.asarray(separate(scores, row_lengths))
+    assert _mismatch(np.asarray(scores), want, k, np.asarray(row_lengths)) is None
+    np.testing.assert_array_equal(np.asarray(in_place(scores, row_lengths)), want)
+
+
+@pytest.mark.tpu_test
+def test_in_place_keeps_the_rows_it_does_not_own():
+    b, n, k = 64, N_SHORT, 2048
+    scores, row_lengths = _chunked_inputs(1, b, n)
+    out = jnp.full((3 * b, k), 7, jnp.int32)
+    got = np.asarray(
+        jax.jit(
+            lambda s, r, o: sparsecore_topk(
+                s, k, r, out_rows=3 * b, row_offset=b, out=o
+            )
+        )(scores, row_lengths, out)
+    )
+    assert (got[:b] == 7).all() and (got[2 * b :] == 7).all()
+    np.testing.assert_array_equal(
+        got[b : 2 * b], _run(np.asarray(scores), k, np.asarray(row_lengths))
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs,out_shape,match",
+    [
+        (dict(return_scores=True, out_rows=128), None, "plain index rows"),
+        (dict(return_scores=False, out_rows=128), (64, 2048), "is not"),
+    ],
+    ids=["with_scores", "wrong_out_shape"],
+)
+def test_in_place_rejects_what_it_cannot_write(kwargs, out_shape, match):
+    if out_shape is not None:
+        kwargs = dict(kwargs, out=jnp.zeros(out_shape, jnp.int32))
+    with pytest.raises(ValueError, match=match):
+        sc_module._sc_topk_direct(
+            jnp.zeros((64, N_SHORT), jnp.float32),
+            2048,
+            jnp.full((64,), N_SHORT, jnp.int32),
+            **kwargs,
+        )

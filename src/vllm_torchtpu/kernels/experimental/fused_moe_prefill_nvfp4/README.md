@@ -126,7 +126,11 @@ the prefetch runs `nb - 2` steps ahead (two at `nb = 4`).
   tiles were measured much slower for `W4A16` (`EP2 x TP4` and `TP8`; `TP8`,
   `256`-row tiles: `509-546` vs `83-113 ms` per `75` layers) and no faster for
   `W4A8`, so `4` rungs are used at `256`-row tiles; `tall_rung_rows` still
-  overrides (e.g. `tall_rung_rows=32`).
+  overrides (e.g. `tall_rung_rows=32`). `tall_rungs` names the `256`-row-tile
+  rungs outright (multiples of `32` rising to `256`); the one-core build
+  (`ONE_CORE_NVFP4`) uses `(96, 160, 256)`: in the served program the kernel's
+  code size costs time of its own, and three rungs' bodies (`42.9K` vs `55.3K`
+  bundles at `T = 4096`) cost less than the dead rows they add.
 - **Single cross-rank reduction (`EP2 x TP4` & `TP8`)**: Under `EP2 x TP4`,
   `expert_start` filters non-local routes (`~50%` fewer live routed rows per
   rank), every rank computes `1/8` of the TP8-sharded `shared_experts`, and the
