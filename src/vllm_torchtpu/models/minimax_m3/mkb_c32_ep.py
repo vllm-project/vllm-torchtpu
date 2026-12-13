@@ -20,10 +20,11 @@ layer instead takes the o_proj PARTIAL (no AR) and runs ONE op right after its a
 (moe_out after AR2, new residual). The served MoE module of that layer is skipped; the layer returns exactly what the
 served layer returns (moe_out, residual = xa_sum + residual), so the next layer's input norm reads the same stream.
 
-Per-bucket form (TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM): "<T>=<ar>[:s<slots>][:ovl=<knobs>];..." e.g.
+Per-bucket form (TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM): "<T>=<ar>[:s<slots>][:v<MiB>][:ovl=<knobs>];..." e.g.
 "48=hier_full:ovl=a+b;64=rh_i8@4:s3:ovl=a+b2+d;96=rh_bf16@4:s3:ovl=a+b2+d". <ar> is Kernel A's in-kernel AR form
 (ep_layer.ep_moe ar=): flat | hier_full | hier_ag | rh_bf16 | rh_i8 | rh_i8rs (rh: "@parts"); s<slots>: the routed
-weight stream's slots (a DMA depth: same bits); ovl: ep_routed.overlap_knobs (a, b, b2, d; "+" or "," joined; same
+weight stream's slots (a DMA depth: same bits); v<MiB>: the op's vmem limit (16..63; a tighter limit keeps XLA's
+prefetches across the op in flight; same bits; absent = ep_moe default / MKB_EP_VMEM_MIB); ovl: ep_routed.overlap_knobs (a, b, b2, d; "+" or "," joined; same
 bits). "T:<ar>" entries and "," between entries (62's MKB_C32B_FORM, e.g. "48:hier_ag,64:rh_i8@4") parse too.
 Every listed bucket needs a form entry. The bucket selection is static (a shape guard, as SKIP_TOKENS), never an
 in-graph cond.
@@ -79,6 +80,7 @@ class EpForm:
     ar: str = "flat"
     slots: int = DEFAULT_SLOTS
     ovl: tuple = ()  # sorted overlap knobs
+    vmem: float | None = None  # the op's vmem limit in MiB (":v<MiB>"; None = ep_moe default / MKB_EP_VMEM_MIB)
 
 
 def parse_buckets(spec: str | None) -> tuple[int, ...]:
@@ -115,25 +117,27 @@ def parse_forms(spec: str | None) -> dict[int, EpForm]:
             continue
         m = re.fullmatch(r"(\d+)\s*[=:]\s*(.+)", entry)
         if m is None:
-            raise ValueError(f"{where}: entry {entry!r} is not '<T>=<ar>[:s<slots>][:ovl=<knobs>]'")
+            raise ValueError(f"{where}: entry {entry!r} is not '<T>=<ar>[:s<slots>][:v<MiB>][:ovl=<knobs>]'")
         t, items = int(m.group(1)), m.group(2).split(":")
         ar = items[0].strip()
         _check_ar(ar, where)
-        slots, ovl = DEFAULT_SLOTS, frozenset()
+        slots, ovl, vmem = DEFAULT_SLOTS, frozenset(), None
         for it in items[1:]:
             it = it.strip()
             if re.fullmatch(r"s\d+", it) and int(it[1:]) >= 1:
                 slots = int(it[1:])
+            elif re.fullmatch(r"v\d+(\.\d+)?", it) and 16 <= float(it[1:]) <= 63:
+                vmem = float(it[1:])
             elif it.startswith("ovl="):
                 try:
                     ovl = ep_routed.overlap_knobs(it[4:])
                 except AssertionError as e:
                     raise ValueError(f"{where}: {it!r}: {e}") from None
             else:
-                raise ValueError(f"{where}: unknown item {it!r} in {entry!r} (s<slots> | ovl=<knobs>)")
+                raise ValueError(f"{where}: unknown item {it!r} in {entry!r} (s<slots> | v<MiB 16..63> | ovl=<knobs>)")
         if t in out:
             raise ValueError(f"{where}: T={t} given twice")
-        out[t] = EpForm(ar=ar, slots=slots, ovl=tuple(sorted(ovl)))
+        out[t] = EpForm(ar=ar, slots=slots, ovl=tuple(sorted(ovl)), vmem=vmem)
     return out
 
 
@@ -163,7 +167,7 @@ def env_refusals(env: Mapping[str, str]) -> list[str]:
         return out + [str(e)]
     if missing := [t for t in buckets if t not in forms]:
         out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP buckets {missing} have no TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM "
-                   "entry ('<T>=<ar>[:s<slots>][:ovl=<knobs>]')")
+                   "entry ('<T>=<ar>[:s<slots>][:v<MiB>][:ovl=<knobs>]')")
     if extra := sorted(set(forms) - set(buckets)):
         out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM has entries {extra} outside TPU_MINIMAX_M3_MK_BACKBONE_C32_EP")
     try:
@@ -259,7 +263,8 @@ def op_body(cfg: EpCfg, tabs: Mapping[str, Any] | None = None):
             moves.reshape(-1), jnp.zeros((), I32), n=cfg.n, rank_axis=cfg.axis, num_experts=cfg.num_experts,
             local=cfg.local, groups=cfg.groups, topk=cfg.topk, routed_scale=cfg.routed_scale, eps=cfg.eps,
             chunk=cfg.chunk, slots=f.slots, refine=cfg.refine, skip_padded=cfg.skip_padded, valid=valid,
-            ar=f.ar, ar_tab=tab, interpret=cfg.interpret, overlap=",".join(f.ovl))
+            ar=f.ar, ar_tab=tab, interpret=cfg.interpret, overlap=",".join(f.ovl),
+            vmem_mib=f.vmem)
 
     return body
 

@@ -430,6 +430,9 @@ def test_parse_forms_compat():
     assert f[48].ar == "hier_ag" and f[64].ar == "rh_i8@4" and f[64].slots == ep.DEFAULT_SLOTS
     f = ep.parse_forms("48=hier_full:ovl=a+b;64=rh_i8@4:s3:ovl=a,b2,d;96=rh_bf16@4:s2")
     assert f[48].ovl == ("a", "b") and f[64].ovl == ("a", "b2", "d") and f[96].slots == 2
-    for bad in ("48=flat@2", "x=flat", "48=flat;48=flat", "48=rh_i8@0"):
+    assert f[48].vmem is None and f[96].vmem is None
+    f = ep.parse_forms("64=rh_i8@4:s3:v51:ovl=a+b2+d;96=rh_bf16@4:s3:ovl=a+b2+d")
+    assert f[64].vmem == 51.0 and f[64].slots == 3 and f[64].ovl == ("a", "b2", "d") and f[96].vmem is None
+    for bad in ("48=flat@2", "x=flat", "48=flat;48=flat", "48=rh_i8@0", "64=rh_i8@4:v8", "64=rh_i8@4:v64"):
         with pytest.raises(ValueError):
             ep.parse_forms(bad)
