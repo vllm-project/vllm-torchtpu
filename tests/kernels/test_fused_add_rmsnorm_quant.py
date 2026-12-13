@@ -196,6 +196,31 @@ def test_tpu_quant_moe_shared_bitexact(cell):
     assert all(v == 0 for v in mm.values()), mm
 
 
+@pytest.mark.parametrize("rows", [256, 768])
+def test_on_host_quant_moe_shared_vs_two_pass(monkeypatch, rows):
+    """Interpret mode on the host: the routed (lane-dense) and shared scales
+    and rows vs the sliced Pallas norm then ``_quantize_rows`` and
+    ``quantize_tensor``."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+    x, r, w = _inputs(rows, seed=rows + 9, zero_rows=(3,))
+    got = K.fused_add_rms_norm_quant_moe_shared(x, r, w, eps=EPS, interpret=True)
+    y0, res0 = K.fused_add_rms_norm(
+        x, r, w, eps=EPS, slice_rows=K.SLICE_ROWS, interpret=True
+    )
+    ref = (y0, *_moe_rows(y0), *_quant(y0), res0)
+    names = ("y", "x_q", "x_scale", "y_q", "y_scale", "res")
+    for name, a, b in zip(names, got, ref):
+        assert a.shape == b.shape and a.dtype == b.dtype, (name, a.shape, b.shape)
+    mm = {n: int((_bits(a) != _bits(b)).sum()) for n, a, b in zip(names, got, ref)}
+    assert all(v == 0 for v in mm.values()), mm
+
+
 def _row_quant_body(y_ref, q_ref, s_ref):
     y = y_ref[...]
     q_max = float(jnp.finfo(FP8).max)
