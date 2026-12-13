@@ -1198,8 +1198,12 @@ class TestTpuPlatform:
             ({"kv_heads_per_rank": 2}, "tpu7x-8", False),
             ({"cache_dtype": "bfloat16"}, "tpu7x-8", False),
             ({"cache_dtype": "auto"}, "tpu7x-8", False),
-            # One padded layer is enough.
-            ({"layer_kv_heads": (2, 1)}, "tpu7x-8", True),
+            # Every layer's page pads to the largest. One padded layer is
+            # enough when its page is the largest (3 heads: 2048 bytes per
+            # token, 1536 on SEQ_ALONG_LANE pages), but not when an unpadded
+            # one is (2 heads: 1024 bytes either way).
+            ({"layer_kv_heads": (3, 1)}, "tpu7x-8", True),
+            ({"layer_kv_heads": (2, 1)}, "tpu7x-8", False),
         ],
     )
     def test_seq_along_lane_reason_for_spec(

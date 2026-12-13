@@ -1107,8 +1107,9 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
             return None
         # Most of the measured gain is the KV capacity that padded
         # HEAD_ALONG_SUBLANE pages lose. BF16 pages never pad. Speculative
-        # decoding turns sub-page packing off, so packing does not compete.
-        if _padded_kv_heads_per_rank(vllm_config) is None:
+        # decoding turns sub-page packing off, so every layer's page pads to
+        # the largest one, and only a smaller largest page adds capacity.
+        if _padded_kv_heads_costing_capacity(vllm_config) is None:
             return None
         return "verify"
 
