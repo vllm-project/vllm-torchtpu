@@ -420,6 +420,7 @@ if TYPE_CHECKING:
         "rows=1-512,shared=1-512,cand=1-512,q=1-48,kvq=1-48,skvq=1-64"
     )
     TPU_MINIMAX_M3_DCP_Q_GATHER_FP8: str = "1-48,128-512"
+    TPU_MINIMAX_M3_DCP_GATHER_PARTNERS_MIN_BYTES: int = 0
     TPU_MINIMAX_M3_DCP_CAND_EXCHANGE: str = "128-512"
     TPU_MINIMAX_M3_DCP_Q_AFTER_KV: bool = True
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
@@ -3048,6 +3049,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_DCP_PALLAS_GATHER": env_str(
         "TPU_MINIMAX_M3_DCP_PALLAS_GATHER",
         "rows=1-512,shared=1-512,cand=1-512,q=1-48,kvq=1-48,skvq=1-64",
+    ),
+    # MiniMax M3 DCP over several KV heads at DCP 8 on a 2x2x1 (4 chips x 2
+    # cores): the K/V rows' one-shot Pallas gathers (`rows`, `shared`, and the
+    # query heads riding them) whose per-rank output is at least this many
+    # bytes route each block through the receiving chip's partner core
+    # (`msa_dcp_gather.chip_peers`), so it crosses each chip boundary once
+    # instead of once per core of that chip. 0 = off.
+    "TPU_MINIMAX_M3_DCP_GATHER_PARTNERS_MIN_BYTES": env_nonnegative_int(
+        "TPU_MINIMAX_M3_DCP_GATHER_PARTNERS_MIN_BYTES", 0
     ),
     # MiniMax M3 DCP over several KV heads: DCP-attention steps whose token
     # count falls in one of these comma-separated `<lo>-<hi>` intervals, and

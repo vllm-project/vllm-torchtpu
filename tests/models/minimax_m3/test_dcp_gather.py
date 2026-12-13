@@ -15,7 +15,9 @@
 subprocess) returns `jax.lax.all_gather`'s bits, and its query-head form
 `jax.lax.all_gather(q, axis=1, tiled=True)`'s (`msa_dcp_heads._dcp_attend`);
 `all_gather_many` returns each operand's gather from one call (the K/V rows
-and the query heads of TPU_MINIMAX_M3_DCP_PALLAS_GATHER "kvq")."""
+and the query heads of TPU_MINIMAX_M3_DCP_PALLAS_GATHER "kvq"); both return
+the same bits through chip partners (`chip_peers`) on shuffled 4-chip x
+2-core mesh orders."""
 
 import os
 import subprocess
@@ -111,6 +113,61 @@ for a, b in zip(got, ref):
 print("OK")
 """
 
+_PARTNERS_WORKER = r"""
+import importlib.util, random, sys
+import jax, jax.numpy as jnp, numpy as np
+from jax.sharding import Mesh, PartitionSpec as P
+
+spec = importlib.util.spec_from_file_location("msa_dcp_gather", sys.argv[1])
+g = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(g)
+
+class Core:
+    def __init__(self, chip, core):
+        self.coords, self.core_on_chip = (*chip, 0), core
+
+cores = [Core((x, y), k) for x in range(2) for y in range(2) for k in range(2)]
+random.Random(int(sys.argv[2])).shuffle(cores)
+peers = g.chip_peers(cores)
+dcp = 8
+mesh = Mesh(np.array(jax.devices()[:dcp]), ("dcp",))
+rows = jax.random.normal(jax.random.key(0), (dcp * 24, 384), jnp.float32)
+rows = rows.astype(jnp.bfloat16)
+q = jax.random.normal(jax.random.key(1), (dcp * 16, 8, 128), jnp.float32)
+q = q.astype(jnp.float8_e4m3fn)
+rank = jnp.arange(dcp, dtype=jnp.int32)
+spec = P("dcp")
+
+def run(fn, n):
+    f = jax.shard_map(
+        fn, mesh=mesh, in_specs=(spec,) * 3, out_specs=(spec,) * n, check_vma=False
+    )
+    return [np.asarray(o.astype(jnp.float32)) for o in jax.jit(f)(rows, q, rank)]
+
+ref = run(
+    lambda x, q, r: (
+        jax.lax.all_gather(x, "dcp", axis=0),
+        jax.lax.all_gather(q, "dcp", axis=0),
+    ),
+    2,
+)
+got = run(
+    lambda x, q, r: g.all_gather_many(
+        (x, q), r[0], axis="dcp", dcp=dcp, peers=peers, interpret=True
+    ),
+    2,
+)
+got += run(
+    lambda x, q, r: (
+        g.all_gather(x, r[0], axis="dcp", dcp=dcp, peers=peers, interpret=True),
+    ),
+    1,
+)
+for a, b in zip(got, ref + ref[:1]):
+    assert a.shape == b.shape and np.array_equal(a, b), (a.shape, b.shape)
+print("OK")
+"""
+
 
 def _run_worker(worker, *args):
     env = dict(
@@ -146,6 +203,40 @@ def test_dcp_gather_matches_all_gather(shape, dtype):
 def test_dcp_gather_many_matches_all_gathers(q_dtype):
     res = _run_worker(_MANY_WORKER, q_dtype)
     assert res.returncode == 0 and "OK" in res.stdout, res.stderr[-4000:]
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_dcp_gather_through_chip_partners(seed):
+    res = _run_worker(_PARTNERS_WORKER, str(seed))
+    assert res.returncode == 0 and "OK" in res.stdout, res.stderr[-4000:]
+
+
+def _load():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("msa_dcp_gather", KERNEL)
+    g = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(g)
+    return g
+
+
+def test_chip_peers():
+    class Core:
+        def __init__(self, chip, core):
+            self.coords, self.core_on_chip = (*chip, 0), core
+
+    # tpu7x 2x2x1 id order: two cores a chip, chips (0,0), (1,0), (0,1), (1,1).
+    cores = [Core(c, k) for c in ((0, 0), (1, 0), (0, 1), (1, 1)) for k in range(2)]
+    peers = _load().chip_peers(cores)
+    # Rank 0, chip (0,0): sibling 1, then (1,1) (diagonal), (0,1), (1,0).
+    assert peers[0].tolist() == [1, 6, 4, 2]
+    for i, row in enumerate(peers.tolist()):
+        assert peers[row[0], 0] == i  # siblings pair up
+        assert len({i, *row}) == 5  # sibling and partners all distinct
+        for p in row[1:]:
+            assert cores[p].core_on_chip == cores[i].core_on_chip
+    with pytest.raises(ValueError):
+        _load().chip_peers(cores[:6])
 
 
 def test_token_ranges():

@@ -23,12 +23,19 @@ all-gather costs 10-12 us per call there whatever the payload, this gather
 decode step it wins only while no SparseCore all-gather (the layer's query
 gather, from 1 MiB) runs beside it: its 7 DMAs in flight slow down more under
 that traffic than XLA's gather does.
+
+Given the group's chip layout (`chip_peers`: each rank's sibling core on its
+chip, then its partner, the core of its own index, on every other chip), a
+block crosses each chip boundary once: a rank sends its block to its sibling
+and its partners, and forwards each partner's block to its sibling. Sending
+every block to every rank straight crosses the chip links twice per block.
 """
 
 import functools
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -77,19 +84,24 @@ def _gather_call(
     axis: str,
     dcp: int,
     interpret: bool,
+    width: int = 0,
 ):
-    """The gather of ``len(shapes)`` operands behind one entry barrier."""
+    """The gather of ``len(shapes)`` operands behind one entry barrier;
+    `width` > 0: through the chip partners of a `chip_peers` table of that
+    width (its rows follow the rank in the scalar-prefetch operand)."""
     n = len(shapes)
+    # Send semaphores per operand: one per direct send, one per forward.
+    sends_per = 2 * width - 1 if width else dcp
 
     def device(d):
         # The CPU interpreter's discharge of a remote DMA takes a bare index
         # on a 1-D mesh; TPU takes the named axis.
         return d if interpret else {axis: d}
 
-    def kernel(rank_ref, *refs):
+    def kernel(meta_ref, *refs):
         x_refs, out_refs = refs[:n], refs[n : 2 * n]
         send_sem, recv_sem, local_sem = refs[2 * n :]
-        me = rank_ref[0]
+        me = meta_ref[0]
         barrier = pltpu.get_barrier_semaphore()
         for d in range(dcp):
             pl.semaphore_signal(
@@ -101,33 +113,62 @@ def _gather_call(
         # Every rank has entered the call: its output buffers are live.
         pl.semaphore_wait(barrier, dcp)
         sends = []
-        for step in range(1, dcp):
-            for i in range(n):
-                copy = pltpu.make_async_remote_copy(
-                    x_refs[i],
-                    out_refs[i].at[me],
-                    send_sem.at[i * dcp + step],
-                    recv_sem.at[i * dcp + me],
-                    device_id=device(lax.rem(me + step, dcp)),
-                    device_id_type=pl.DeviceIdType.MESH,
-                )
-                copy.start()
-                sends.append(copy)
-        locals_ = []
-        for i in range(n):
-            local = pltpu.make_async_copy(
-                x_refs[i], out_refs[i].at[me], local_sem.at[i]
+
+        def send(i, src_ref, src, slot, peer):
+            # Block `src` of operand `i` into `peer`'s output; the peer waits
+            # for it on the semaphore of `src`, whoever sends it.
+            copy = pltpu.make_async_remote_copy(
+                src_ref,
+                out_refs[i].at[src],
+                send_sem.at[i * sends_per + slot],
+                recv_sem.at[i * dcp + src],
+                device_id=device(peer),
+                device_id_type=pl.DeviceIdType.MESH,
             )
-            local.start()
-            locals_.append(local)
-        for local in locals_:
-            local.wait()
-        for step in range(1, dcp):
-            src = lax.rem(me + dcp - step, dcp)
+            copy.start()
+            sends.append(copy)
+
+        def wait_recv(i, src):
+            block = out_refs[i].at[src]
+            pltpu.make_async_copy(block, block, recv_sem.at[i * dcp + src]).wait_recv()
+
+        def local_copies():
+            locals_ = []
             for i in range(n):
-                pltpu.make_async_copy(
-                    out_refs[i].at[src], out_refs[i].at[src], recv_sem.at[i * dcp + src]
-                ).wait_recv()
+                local = pltpu.make_async_copy(
+                    x_refs[i], out_refs[i].at[me], local_sem.at[i]
+                )
+                local.start()
+                locals_.append(local)
+            for local in locals_:
+                local.wait()
+
+        if width:
+            row = 1 + me * width
+            sib = meta_ref[row]
+            partners = [meta_ref[row + 1 + k] for k in range(width - 1)]
+            sib_row = 1 + sib * width
+            for k, peer in enumerate([*partners, sib]):
+                for i in range(n):
+                    send(i, x_refs[i], me, k, peer)
+            local_copies()
+            for k, src in enumerate(partners):
+                for i in range(n):
+                    wait_recv(i, src)
+                    send(i, out_refs[i].at[src], src, width + k, sib)
+            # The sibling's block, and its partners' that it forwards.
+            for src in [sib] + [meta_ref[sib_row + 1 + k] for k in range(width - 1)]:
+                for i in range(n):
+                    wait_recv(i, src)
+        else:
+            for step in range(1, dcp):
+                for i in range(n):
+                    send(i, x_refs[i], me, step, lax.rem(me + step, dcp))
+            local_copies()
+            for step in range(1, dcp):
+                src = lax.rem(me + dcp - step, dcp)
+                for i in range(n):
+                    wait_recv(i, src)
         for copy in sends:
             copy.wait_send()
 
@@ -139,7 +180,7 @@ def _gather_call(
             in_specs=[any_spec] * n,
             out_specs=[any_spec] * n,
             scratch_shapes=[
-                pltpu.SemaphoreType.DMA((n * dcp,)),
+                pltpu.SemaphoreType.DMA((n * sends_per,)),
                 pltpu.SemaphoreType.DMA((n * dcp,)),
                 pltpu.SemaphoreType.DMA((n,)),
             ],
@@ -157,13 +198,39 @@ def _gather_call(
     )
 
 
+def chip_peers(devices) -> np.ndarray:
+    """int32 ``[8, 4]`` over the mesh order of the 8 cores of a 2x2x1
+    (devices with ``.coords`` and ``.core_on_chip``): per rank its sibling,
+    then its partners on the other chips, the diagonal chip first (chips in
+    sorted (x, y) order, so the diagonal is position ``pos ^ 3``)."""
+    chips = sorted({tuple(d.coords[:2]) for d in devices})
+    index = {(tuple(d.coords[:2]), int(d.core_on_chip)): i for i, d in enumerate(devices)}
+    if len(chips) != 4 or len(index) != 8 or len(devices) != 8:
+        raise ValueError(f"chip partners need 4 chips x 2 cores: {sorted(index)}")
+    rows = []
+    for d in devices:
+        chip, core = tuple(d.coords[:2]), int(d.core_on_chip)
+        pos = chips.index(chip)
+        partners = [index[(chips[pos ^ m], core)] for m in (3, 1, 2)]
+        rows.append([index[(chip, 1 - core)], *partners])
+    return np.asarray(rows, np.int32)
+
+
 def all_gather(
-    x: jax.Array, rank: jax.Array, *, axis: str, dcp: int, interpret: bool = False
+    x: jax.Array,
+    rank: jax.Array,
+    *,
+    axis: str,
+    dcp: int,
+    peers: np.ndarray | None = None,
+    interpret: bool = False,
 ) -> jax.Array:
     """``jax.lax.all_gather(x, axis, axis=0)`` (``[dcp, *x.shape]``, rank
     order) inside a ``shard_map`` over `axis`; ``rank`` is this rank's index
     on `axis` (an int32 scalar or ``[1]``)."""
-    return all_gather_many((x,), rank, axis=axis, dcp=dcp, interpret=interpret)[0]
+    return all_gather_many(
+        (x,), rank, axis=axis, dcp=dcp, peers=peers, interpret=interpret
+    )[0]
 
 
 def all_gather_many(
@@ -172,16 +239,25 @@ def all_gather_many(
     *,
     axis: str,
     dcp: int,
+    peers: np.ndarray | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, ...]:
     """`all_gather` of each of ``xs`` in one call: one entry barrier, every
-    operand's copies in flight together."""
-    rank = jnp.asarray(rank, jnp.int32).reshape(1)
+    operand's copies in flight together. `peers` (`chip_peers`): through the
+    chip partners."""
+    meta = jnp.asarray(rank, jnp.int32).reshape(1)
+    width = 0
+    if peers is not None:
+        if peers.shape[0] != dcp:
+            raise ValueError(f"chip peers {peers.shape} of a {dcp}-rank group")
+        width = peers.shape[1]
+        meta = jnp.concatenate([meta, jnp.asarray(peers.reshape(-1), jnp.int32)])
     call = _gather_call(
         tuple(tuple(x.shape) for x in xs),
         tuple(x.dtype for x in xs),
         axis,
         dcp,
         interpret,
+        width,
     )
-    return tuple(call(rank, *xs))
+    return tuple(call(meta, *xs))

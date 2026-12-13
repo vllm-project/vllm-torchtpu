@@ -18,6 +18,7 @@ from collections.abc import Callable
 from typing import Any
 
 import jax
+import numpy as np
 import torch
 from torch_tpu._internal import pallas
 from vllm.distributed import get_tp_group
@@ -34,6 +35,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_dcp_fused,
     msa_dcp_gather,
     msa_dcp_heads,
+    msa_dcp_merge_rh,
     msa_fp4,
     msa_indexer,
 )
@@ -627,6 +629,16 @@ def _gather_group_rows(
     return tuple(per_head[:, :, i].contiguous() for i in range(n)) + q_all
 
 
+def _dcp_chip_peers(mesh, dcp: int) -> np.ndarray | None:
+    """`msa_dcp_gather.chip_peers` of the DCP mesh when the group is the 8
+    cores of a 2x2x1, else None (TPU_MINIMAX_M3_DCP_GATHER_PARTNERS_MIN_BYTES
+    then has no effect)."""
+    devices = pallas_all_reduce.device_layout(mesh)
+    if dcp != 8 or not msa_dcp_merge_rh.layout_ok(devices):
+        return None
+    return msa_dcp_gather.chip_peers(devices)
+
+
 @functools.cache
 def _get_dcp_rows_gather_op(
     dcp: int, with_q: bool = False
@@ -641,18 +653,28 @@ def _get_dcp_rows_gather_op(
 
     mesh = get_or_create_dcp_mesh()
     sharded = PartitionSpec(DCP_AXIS_NAME)
+    peers = _dcp_chip_peers(mesh, dcp)
+    min_bytes = envs.TPU_MINIMAX_M3_DCP_GATHER_PARTNERS_MIN_BYTES
+
+    def via(*xs):
+        # A per-rank output of at least min_bytes goes through chip partners.
+        out_bytes = dcp * sum(x.size * x.dtype.itemsize for x in xs)
+        return peers if 0 < min_bytes <= out_bytes else None
+
     if with_q:
 
         def gather(rank, x, q):
             return msa_dcp_gather.all_gather_many(
-                (x, q), rank, axis=DCP_AXIS_NAME, dcp=dcp
+                (x, q), rank, axis=DCP_AXIS_NAME, dcp=dcp, peers=via(x, q)
             )
 
         specs, out_specs = (sharded,) * 3, (sharded, sharded)
     else:
 
         def gather(rank, x):
-            return msa_dcp_gather.all_gather(x, rank, axis=DCP_AXIS_NAME, dcp=dcp)
+            return msa_dcp_gather.all_gather(
+                x, rank, axis=DCP_AXIS_NAME, dcp=dcp, peers=via(x)
+            )
 
         specs, out_specs = (sharded,) * 2, (sharded,)
     body = jax.shard_map(
