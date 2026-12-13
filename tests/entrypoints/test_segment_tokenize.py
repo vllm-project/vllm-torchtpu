@@ -283,6 +283,36 @@ def test_packed_ids_match_ids_on_cold_and_reused_prompts():
     assert plain.encode_prompt("x <|user|> y")[0].packed is None
 
 
+@pytest.mark.parametrize("min_shared", [0, None], ids=["any-prefix", "default"])
+def test_a_prompt_that_rewrites_a_recent_one_matches_full_encode(
+    monkeypatch, min_shared
+):
+    """A new prompt sharing only part of a recent prompt (an edited turn) takes
+    the ids up to an added token inside the shared part and stays exact."""
+    import vllm_torchtpu.segment_tokenize as st
+
+    tok = _toy_tokenizer(
+        extra_added=[AddedToken(t, normalized=True) for t in NORMALIZED]
+    )
+    seg = SegmentTokenizer(tok, max_cached_tokens=10_000, max_prompts=8)
+    rng = random.Random(6)
+    if min_shared is None:
+        parts, min_chars = 400, st._MIN_SHARED_CHARS
+    else:
+        monkeypatch.setattr(st, "_MIN_SHARED_CHARS", min_shared)
+        parts, min_chars = 30, 0
+    reused_any = False
+    for _ in range(60 if min_shared is None else 500):
+        text = _normalized_atoms_text(rng, rng.randrange(1, parts))
+        seg.encode(text)
+        cut = rng.randrange(len(text) + 1)
+        edited = text[:cut] + _normalized_atoms_text(rng, rng.randrange(1, 10))
+        ids, reused = seg.encode_reusing(edited)
+        assert ids == tok.encode(edited, add_special_tokens=False).ids, repr(edited)
+        reused_any |= reused > 0 and cut < len(text) and cut >= min_chars
+    assert reused_any
+
+
 @pytest.mark.parametrize(
     "token", ["<|user", "|>x", "sop", "q<|user", "<|assistant|><sop>"]
 )

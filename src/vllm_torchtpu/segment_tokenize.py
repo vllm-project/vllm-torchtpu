@@ -114,6 +114,10 @@ _NEWLINE_BOUNDARY_SPLITS = frozenset(
 )
 
 _FIRST_COMPARED_CHARS = 4096
+# A recent prompt that shares fewer leading characters than this with a new one
+# is not compared further: the ids of so short a prefix are cheaper to encode
+# than comparing every recent prompt of every other conversation.
+_MIN_SHARED_CHARS = 4096
 # Texts that differ in the last chars before a position cannot share a prefix
 # up to it; comparing this many first skips most prompts of other conversations.
 _AGREEING_CHARS = 64
@@ -313,7 +317,10 @@ class RecentPrompts:
         for prompt in reversed(self._prompts.values()):
             if self._may_start(text, prompt):
                 best = self._longer(best, prompt, len(prompt.text))
+        head = text[:_MIN_SHARED_CHARS]
         for prompt in reversed(self._prompts.values()):
+            if len(head) < _MIN_SHARED_CHARS or not prompt.text.startswith(head):
+                continue
             if best is None or (
                 prompt.token_ends
                 and prompt.token_ends[-1] > best.end
