@@ -113,6 +113,66 @@ def row_parts(cr: int, want: int) -> int:
     raise ValueError(f"chunk rows {cr} are not whole {qrs.TILE}-row tiles")
 
 
+# Routed rows load as _TILE_ROWS-row windows that start on any _WINDOW_ALIGN-row
+# boundary (the HBM tile of bf16 rows), so a token block's rows of one expert
+# take fewer windows than with _TILE_ROWS-aligned tiles: fewer rows to load and
+# contract.
+_WINDOW_ALIGN = 8
+
+
+def window_plan(pos, valid, group_sizes, num_tokens: int, topk: int, x_rows: int):
+    """tc._plan with windows: per block, the x windows to load (their first
+    row / _WINDOW_ALIGN, in buffer order) and their count, and each route's
+    row in the block's buffer (-1: not a local route). x_rows: x's rows, a
+    multiple of _TILE_ROWS (no window reads past them)."""
+    num_experts = group_sizes.shape[0]
+    nb = num_tokens // TB
+    ends = jnp.cumsum(group_sizes)
+    expert = jnp.sum(pos[:, None] >= ends[None, :], axis=1, dtype=jnp.int32)
+    valid = valid & (expert < num_experts)
+    eid = jnp.arange(num_experts, dtype=jnp.int32)
+    hit = valid[:, None] & (expert[:, None] == eid[None, :])
+    hit = hit.reshape(nb, TB * topk, num_experts)
+    pos_b = pos.reshape(nb, TB * topk, 1)
+    lo = jnp.min(jnp.where(hit, pos_b, jnp.int32(2**30)), axis=1)  # [nb, E]
+    hi = jnp.max(jnp.where(hit, pos_b + 1, 0), axis=1)
+    present = hi > 0
+    first = lo // _WINDOW_ALIGN
+    nwin = jnp.where(present, -(-(hi - first * _WINDOW_ALIGN) // _TILE_ROWS), 0)
+    # A run that ends near x's last row starts its windows early enough that
+    # the last one ends at x_rows (a multiple of _TILE_ROWS, so nwin holds).
+    first = jnp.where(
+        present, jnp.minimum(first, (x_rows - _TILE_ROWS * nwin) // _WINDOW_ALIGN), 0
+    )
+    win_end = jnp.cumsum(nwin, axis=1)
+    win_off = win_end - nwin
+    total = win_end[:, -1]
+    maxt = tc.max_tiles(TB, topk, num_experts)
+    slot = jnp.arange(maxt, dtype=jnp.int32)
+    slot_expert = jnp.minimum(
+        jnp.sum(slot[None, :, None] >= win_end[:, None, :], axis=2, dtype=jnp.int32),
+        num_experts - 1,
+    )
+    # One-hot contractions over the local experts: gathers on these small
+    # axes lower to slow XLA gathers (as tc._plan).
+    slot_hot = slot_expert[..., None] == eid  # [nb, maxt, E]
+
+    def per_slot(v):
+        return jnp.sum(jnp.where(slot_hot, v[:, None, :], 0), axis=2)
+
+    step = _TILE_ROWS // _WINDOW_ALIGN
+    windows = per_slot(first) + step * (slot[None, :] - per_slot(win_off))
+    windows = jnp.where(slot[None, :] < total[:, None], windows, 0)
+    shift = win_off * _TILE_ROWS - first * _WINDOW_ALIGN  # [nb, E]
+    row = jnp.sum(jnp.where(hit, shift[:, None, :], 0), axis=2) + pos.reshape(nb, -1)
+    row = jnp.where(valid.reshape(nb, -1), row, -1)
+    return (
+        windows.reshape(-1).astype(jnp.int32),
+        total.astype(jnp.int32),
+        row.reshape(nb, -1, 128).astype(jnp.int32),
+    )
+
+
 def _vmem_bytes(
     num_tokens: int,
     hidden: int,
@@ -602,10 +662,9 @@ def _fused_call(
             blk = sched_ref[item]
             t_ = tiles_ref[blk * maxt + i]
             cols = pl.ds(pl.multiple_of(half_ref[item] * w, 128), w)
+            x0 = pl.multiple_of(t_ * _WINDOW_ALIGN, _WINDOW_ALIGN)
             return pltpu.make_async_copy(
-                x_hbm.at[
-                    pl.ds(pl.multiple_of(t_ * _TILE_ROWS, _TILE_ROWS), _TILE_ROWS), cols
-                ],
+                x_hbm.at[pl.ds(x0, _TILE_ROWS), cols],
                 buf.at[
                     parity,
                     pl.ds(pl.multiple_of(i * _TILE_ROWS, _TILE_ROWS), _TILE_ROWS),
@@ -673,24 +732,26 @@ def _fused_call(
                 return c
 
             valid_rows = valid_rows_ref[0]
-            edge = valid_rows // _TILE_ROWS
-            edge_rows = valid_rows % _TILE_ROWS
 
+            def window_row(i):
+                return tiles_ref[blk * maxt + jnp.maximum(i, 0)] * _WINDOW_ALIGN
+
+            # The windows that reach past the GMM's written rows are a block's
+            # last (window_plan's end clamp moves a start back by at most one
+            # _WINDOW_ALIGN step, and only for runs that end at x's last row).
             def is_edge(i):
-                return (i >= 0) & (tiles_ref[blk * maxt + jnp.maximum(i, 0)] == edge)
+                return (i >= 0) & (window_row(i) + _TILE_ROWS > valid_rows)
 
             def mask_edge(i):
                 start = pl.multiple_of(i * _TILE_ROWS, _TILE_ROWS)
                 tile = buf[parity, pl.ds(start, _TILE_ROWS), :]
                 row = lax.broadcasted_iota(jnp.int32, (_TILE_ROWS, 1), 0)
                 buf[parity, pl.ds(start, _TILE_ROWS), :] = jnp.where(
-                    row < edge_rows, tile, jnp.zeros_like(tile)
+                    row < valid_rows - window_row(i), tile, jnp.zeros_like(tile)
                 )
                 return i - 1
 
-            @pl.when(edge_rows != 0)
-            def _():
-                lax.while_loop(is_edge, mask_edge, n - 1)
+            lax.while_loop(is_edge, mask_edge, n - 1)
 
             @pl.when(k == 0)
             def _():
@@ -956,11 +1017,11 @@ def combine_reduce_scatter(
         )
     nb = num_tokens // TB
     maxt = tc.max_tiles(TB, topk, num_experts)
-    tiles, counts, rows = tc._plan(
-        pos.astype(jnp.int32), valid, group_sizes, num_tokens, topk, TB
-    )
     if x.shape[0] % _TILE_ROWS:
         x = jnp.pad(x, ((0, _TILE_ROWS - x.shape[0] % _TILE_ROWS), (0, 0)))
+    tiles, counts, rows = window_plan(
+        pos.astype(jnp.int32), valid, group_sizes, num_tokens, topk, x.shape[0]
+    )
     valid_rows = jnp.sum(group_sizes, dtype=jnp.int32)[None]
     w = weights.reshape(nb, -1, 128)
     if w.dtype != BF16:

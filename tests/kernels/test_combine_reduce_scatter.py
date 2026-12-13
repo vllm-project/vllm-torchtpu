@@ -327,3 +327,35 @@ def test_compiles_for_tpu7x(t, parts):
     ]
     with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
         f.lower(*specs).compile()
+
+
+@pytest.mark.parametrize("seed,remote", [(7, 0), (8, 0), (9, 1), (10, 7)])
+def test_window_plan_covers_routes_inside_x(seed, remote):
+    """Every route's buffer row reads its own x row, windows stay inside x
+    (all-local routing: runs end at x's last row), and the windows past the
+    GMM's written rows are each block's last (the kernel masks them walking
+    back from the end). `remote`: experts on other ranks per local one."""
+    t, rows = 1024, 1024 * TOPK
+    rng = np.random.default_rng(seed)
+    expert = rng.integers(0, LOCAL * (1 + remote), size=rows)
+    valid = expert < LOCAL
+    keys = np.where(valid, expert, LOCAL)
+    order = np.lexsort((np.arange(rows), keys))
+    pos = np.empty(rows, np.int32)
+    pos[order] = np.arange(rows)
+    gs = np.bincount(expert[valid], minlength=LOCAL).astype(np.int32)
+    wins, counts, row = crs.window_plan(
+        jnp.asarray(pos), jnp.asarray(valid), jnp.asarray(gs), t, TOPK, rows
+    )
+    nb, maxt = t // K.TOKEN_BLOCK, K.max_tiles(K.TOKEN_BLOCK, TOPK, LOCAL)
+    wins = np.asarray(wins).reshape(nb, maxt) * crs._WINDOW_ALIGN
+    counts, row = np.asarray(counts), np.asarray(row).reshape(nb, -1)
+    valid_rows = int(gs.sum())
+    for b in range(nb):
+        w = wins[b, : counts[b]]
+        assert (w >= 0).all() and (w + K.TILE_ROWS <= rows).all()
+        past = w + K.TILE_ROWS > valid_rows
+        assert not past.any() or past[np.argmax(past) :].all()
+        r, live = row[b], valid.reshape(nb, -1)[b]
+        src = w[r[live] // K.TILE_ROWS] + r[live] % K.TILE_ROWS
+        np.testing.assert_array_equal(src, pos.reshape(nb, -1)[b][live])
