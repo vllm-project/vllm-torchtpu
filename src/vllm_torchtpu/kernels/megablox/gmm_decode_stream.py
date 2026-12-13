@@ -148,7 +148,7 @@ def eligible(
     return None
 
 
-def _kernel(*refs, rcap: int = 0, overlap: str = "", **kw):
+def _kernel(*refs, rcap: int = 0, overlap: str = "", combine_cols: int = 0, **kw):
     """Plain: lhs rows in, routed out rows out. With rcap > 0 (fold): hidden
     states in, combined token rows out (see gmm_decode_stream_fold)."""
     if not rcap:
@@ -164,7 +164,8 @@ def _kernel(*refs, rcap: int = 0, overlap: str = "", **kw):
         gs_ref, go_ref, None, w1_hbm, s1_hbm, w2_hbm, s2_hbm, out_hbm, x_ref,
         a_ref, None, None, w_ref, s_ref, ent_ref, cnt_ref, wsem, xsem, osem,
         fold=_Fold(
-            vc_ref, hid_hbm, rev_ref, wt_ref, buf_ref, comb_ref, ost_ref, rcap, overlap
+            vc_ref, hid_hbm, rev_ref, wt_ref, buf_ref, comb_ref, ost_ref, rcap, overlap,
+            combine_cols,
         ),
         **kw,
     )
@@ -181,6 +182,10 @@ class _Fold(NamedTuple):
     rcap: int
     # "+"-joined items of TPU_MOE_DECODE_STREAM_FOLD_OVERLAP (see _fold_prep)
     overlap: str = ""
+    # Output columns per combine step (TPU_MOE_DECODE_STREAM_FOLD_COMBINE_COLS;
+    # 0: gcd(chunk, _ACT_COLS)). Each output element is the same contraction
+    # over the same slots whatever the column split: same bits.
+    combine_cols: int = 0
 
 
 def _stream(
@@ -554,7 +559,7 @@ def _stream(
         def _():
             _fold_prep(fold, gathered=False)
 
-        _fold_combine(fold, out_hbm, osem, chunk, math.gcd(chunk, _ACT_COLS))
+        _fold_combine(fold, out_hbm, osem, chunk, fold_combine_cols(chunk, fold.combine_cols))
 
 
 _SLOT_BLOCK = 128  # routed rows per one-hot gather / combine block
@@ -903,8 +908,18 @@ def _stream_scale(scale: jax.Array) -> jax.Array:
     return scale.astype(jnp.float32)
 
 
+def fold_combine_cols(chunk: int, combine_cols: int = 0) -> int:
+    """Output columns per combine step: ``combine_cols`` when it divides the
+    chunk (a step reads one chunk slab of the routed buffer) and is a whole
+    number of lanes, else gcd(chunk, _ACT_COLS)."""
+    if combine_cols and chunk % combine_cols == 0 and combine_cols % 128 == 0:
+        return combine_cols
+    return math.gcd(chunk, _ACT_COLS)
+
+
 def fold_vmem_bytes(
-    num_tokens, k1, f, n, chunk, slots, mcap, rcap, qb=_QB, scale_cols=None
+    num_tokens, k1, f, n, chunk, slots, mcap, rcap, qb=_QB, scale_cols=None,
+    combine_cols=0,
 ) -> int:
     """VMEM of the folded kernel: h only in x, the routed-row buffer and the
     combine matrix instead of the output rows, a 2 x [T, ACT] output stage."""
@@ -912,14 +927,15 @@ def fold_vmem_bytes(
     acc = 2 * mcap * n * 4
     buf = (rcap + mcap) * k1 * 2
     comb = _gmm.align_to(num_tokens, 16) * _gmm.align_to(rcap, 128) * 2
-    ost = 2 * num_tokens * math.gcd(chunk, _ACT_COLS) * 2
+    ost = 2 * num_tokens * fold_combine_cols(chunk, combine_cols) * 2
     w = slots * chunk * n
     s = slots * _gmm.align_to(chunk // qb, 8) * (scale_cols or n) * 4
     return x + acc + buf + comb + ost + w + s
 
 
 def fold_rcap(
-    num_tokens, topk, k1, f, n, chunk, slots, max_rcap=0, ragged=False
+    num_tokens, topk, k1, f, n, chunk, slots, max_rcap=0, ragged=False,
+    combine_cols=0,
 ) -> int | None:
     """Routed rows the folded kernel keeps in VMEM: all T * topk if they fit,
     else the largest power-of-two multiple of 128 that does (one of the
@@ -951,7 +967,11 @@ def fold_rcap(
         c
         for c in caps
         if (not max_rcap or c <= max_rcap)
-        and fold_vmem_bytes(num_tokens, k1, f, n, chunk, slots, mcap, c) <= budget
+        and fold_vmem_bytes(
+            num_tokens, k1, f, n, chunk, slots, mcap, c,
+            combine_cols=fold_combine_cols(chunk, combine_cols),
+        )
+        <= budget
     ]
     return fits[-1] if fits else None
 
@@ -975,6 +995,7 @@ def gmm_decode_stream_fold(
     interpret: bool = False,
     w_load: str = "tile",
     overlap: str = "",
+    combine_cols: int = 0,
 ) -> jax.Array:
     """bounded_onehot_combine(gmm_decode_stream_mlp(bounded_onehot_permute(
     hidden)), weights) as one kernel, for valid_count <= rcap.
@@ -999,12 +1020,12 @@ def gmm_decode_stream_fold(
     assert num_tokens % _SUB == 0 and rcap % _SLOT_BLOCK == 0 and rcap <= size_m
     max_ent = g + pl.cdiv(size_m, _SUB)
     dtype = hidden.dtype
-    cols = math.gcd(chunk_rows, _ACT_COLS)
+    cols = fold_combine_cols(chunk_rows, combine_cols)
     rhs1_scale, rhs2_scale = _stream_scale(rhs1_scale), _stream_scale(rhs2_scale)
     qb = k1 // rhs1_scale.shape[1]
     s_cols = rhs1_scale.shape[-1]
     need = fold_vmem_bytes(
-        num_tokens, k1, f, n, chunk_rows, slots, mcap, rcap, qb, s_cols
+        num_tokens, k1, f, n, chunk_rows, slots, mcap, rcap, qb, s_cols, cols
     )
     capacity = 64 << 20 if interpret else pltpu.get_tpu_info().vmem_capacity_bytes
     vmem_limit = min(int(capacity * 0.9), _gmm.align_to(need + _VMEM_MARGIN, 1 << 20))
@@ -1014,6 +1035,7 @@ def gmm_decode_stream_fold(
         _kernel,
         rcap=rcap,
         overlap=overlap,
+        combine_cols=cols,
         num_groups=g,
         chunk=chunk_rows,
         slots=slots,
@@ -1070,7 +1092,8 @@ def gmm_decode_stream_fold(
         ),
         name=f"gmm_decode_stream_fold-g_{g}-t_{num_tokens}-k_{k1}-f_{f}"
         f"-c_{chunk_rows}x{slots}-r_{rcap}-b_{'_'.join(map(str, buckets))}"
-        f"{'-o_' + overlap.replace('+', '_') if overlap else ''}",
+        f"{'-o_' + overlap.replace('+', '_') if overlap else ''}"
+        f"{'-cc_' + str(cols) if cols != math.gcd(chunk_rows, _ACT_COLS) else ''}",
         cost_estimate=pl.CostEstimate(
             flops=2 * size_m * (k1 * n + f * n),
             bytes_accessed=w_bytes + num_tokens * (k1 + n) * 2,
