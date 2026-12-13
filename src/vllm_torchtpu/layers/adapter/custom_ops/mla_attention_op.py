@@ -1596,10 +1596,11 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 shared_meta=shared_meta,
                 **overlap,
             )
-            topk_indices, q_out = out if qb_args else (out, None)
             if qb_args:
+                # With overlap_fn the op returns (top-k, overlap output).
+                topk_indices, q_out = cast(tuple[jax.Array, jax.Array], out)
                 return cache_kv, topk_indices, q_out
-            return cache_kv, topk_indices
+            return cache_kv, cast(jax.Array, out)
 
         # Fixed arity: torch custom-op schemas take no varargs.
         def _streamidx_topk_jax(
@@ -4739,6 +4740,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             # q_pe is already roped; k_pe exactly as below (its own query).
             k_pe_dtype = k_pe.dtype
             _, k_pe = rope_half_split(self.rotary_emb, positions, k_pe, k_pe)
+            assert k_pe is not None
             k_pe = k_pe.to(dtype=k_pe_dtype)
         elif self.rotary_emb is not None:
             q_pe_dtype = q_pe.dtype
