@@ -121,6 +121,54 @@ def test_relay_geometry():
     assert not comb.relay_geometry_supported(96, 2 * heads, 2 * WORLD)  # 8 chips
 
 
+def test_lse_headers_layout():
+    """Header row r, lane c of destination d holds lse[(r * 128 + c) // local,
+    d * local + c % local]; rows past the tokens hold -inf."""
+    from jax.experimental import pallas as pl
+
+    for tokens, local, cores in ((96, 8, 8), (40, 8, 8), (96, 4, 16), (256, 8, 8)):
+        heads = local * cores
+        chunks = -(-tokens * local // 128)
+        blocks = -(-chunks // 8)
+        shape = (cores, 16, blocks * 128)
+        lse = np.random.default_rng(tokens).standard_normal((tokens, heads))
+        lse = lse.astype(np.float32)
+        lse[1, 2] = -np.inf
+        flat = np.full((cores, blocks * 8 * 128), -np.inf, np.float32)
+        for d in range(cores):
+            vals = lse[:, d * local : (d + 1) * local].reshape(-1)
+            flat[d, : vals.size] = vals
+        want_f32 = np.stack(
+            [
+                np.concatenate(
+                    [
+                        f.reshape(blocks * 8, 128)[b * 8 : (b + 1) * 8]
+                        for b in range(blocks)
+                    ],
+                    axis=1,
+                )
+                for f in flat
+            ]
+        )
+
+        def pack(l_ref, o_ref, tokens=tokens, local=local, cores=cores, blocks=blocks):
+            for d, h in enumerate(
+                comb._pack_all_lse_headers(l_ref[...], tokens, cores, local, blocks)
+            ):
+                o_ref[d] = h
+
+        def as_int16(x_ref, o_ref, cores=cores):
+            for d in range(cores):
+                o_ref[d] = pltpu.bitcast(x_ref[d], jnp.int16)
+
+        out = jax.ShapeDtypeStruct(shape, jnp.int16)
+        got = pl.pallas_call(pack, out_shape=out, interpret=True)(jnp.asarray(lse))
+        want = pl.pallas_call(as_int16, out_shape=out, interpret=True)(
+            jnp.asarray(want_f32)
+        )
+        assert np.array_equal(np.asarray(got), np.asarray(want)), (tokens, local, cores)
+
+
 def _run_worker() -> dict:
     flags = os.environ.get("XLA_FLAGS", "")
     env = dict(

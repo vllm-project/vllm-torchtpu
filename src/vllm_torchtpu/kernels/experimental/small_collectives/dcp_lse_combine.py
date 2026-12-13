@@ -792,9 +792,21 @@ def _pack_all_lse_headers(
         else lse_val
     )
     pad_r = used_blocks * 8 - n_chunks
+    tok_per_row = LANES // local
+    if tok_per_row % 8 == 0:
+        # One relayout per header row for all destinations: header row r of
+        # destination d is tokens [r * q, (r + 1) * q) of its heads, token-major.
+        lse_rows = lse_pad.reshape(n_chunks, tok_per_row, num_cores * local)
+        row_tiles = [
+            pltpu.einshape("q(dl)->d(ql)", lse_rows[r], d=num_cores, l=local)
+            for r in range(n_chunks)
+        ]
     headers: list[jax.Array] = []
     for d in range(num_cores):
-        chunks_d = lse_pad[:, d * local : (d + 1) * local].reshape(n_chunks, LANES)
+        if tok_per_row % 8 == 0:
+            chunks_d = jnp.concatenate([rt[d : d + 1] for rt in row_tiles], axis=0)
+        else:
+            chunks_d = lse_pad[:, d * local : (d + 1) * local].reshape(n_chunks, LANES)
         chunks_p = (
             jnp.pad(chunks_d, ((0, pad_r), (0, 0)), constant_values=-jnp.inf)
             if pad_r > 0
