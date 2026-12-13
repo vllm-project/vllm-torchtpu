@@ -573,8 +573,24 @@ def _fp8_query(q: jax.Array) -> tuple[jax.Array, jax.Array]:
     return _split_query(q * (_FP8_Q_MAX / amax)), amax * (1.0 / _FP8_Q_MAX)
 
 
+def _fp8_query_t(q: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """`_fp8_query` of ``[Bq, D]`` rows, transposed: fp8 ``[2 D, Bq]``
+    (``[hi; lo]``) and the ``[1, Bq]`` row scales, the same values. With the
+    rows on lanes, each row's amax is a max down sublanes and its scale one
+    reciprocal per 128 rows; row-major, the amax is a cross-lane max and the
+    reciprocal runs once per 8 rows (AOT, 2048 rows: 1036 -> 657 bundles
+    with `_kernel_v3_tiles`' 128-row blocks)."""
+    qt = q.T.astype(jnp.float32)  # [D, Bq]
+    amax = jnp.max(jnp.abs(qt), axis=0, keepdims=True)  # [1, Bq]
+    amax = jnp.where(amax > 0, amax, 1.0)
+    x = qt * (_FP8_Q_MAX / amax)
+    hi = x.astype(jnp.float8_e4m3fn)
+    lo = (x - hi.astype(jnp.float32)).astype(jnp.float8_e4m3fn)
+    return jnp.concatenate([hi, lo], axis=0), amax * (1.0 / _FP8_Q_MAX)
+
+
 def _chunk_maxima_split(
-    q_split, page_keys, num_pages, scale_cols=None, scale_bcast=None
+    q_split, page_keys, num_pages, scale_cols=None, scale_bcast=None, q_t=False
 ) -> jax.Array:
     """`_chunk_maxima` for a query tile given as `_split_query`: one page per
     MXU row, ``[k_j | k_j] @ [hi | lo]^T`` (fp8 keys), a contraction of ``2 D``
@@ -590,22 +606,24 @@ def _chunk_maxima_split(
     quantization error. `ClassScores.score_bits` (the candidate picks' f32
     keys) relies on these maxima being bf16 values. `scale_bcast`
     (``[num_pages, S, 128]`` bf16) holds the scales already broadcast
-    across lanes, in place of `scale_cols`.
+    across lanes, in place of `scale_cols`. `q_t`: the tile is given
+    transposed, ``[2 D, Bq]`` (`_fp8_query_t`).
     """
     keys = [page_keys(j) for j in range(num_pages)]
     page_size = keys[0].shape[0]
+    block_q = q_split.shape[1] if q_t else q_split.shape[0]
     s = jax.lax.dot_general(
         jnp.concatenate([jnp.concatenate([k, k], axis=1) for k in keys], axis=0),
         q_split,
-        (((1,), (1,)), ((), ())),
+        (((1,), (0 if q_t else 1,)), ((), ())),
         preferred_element_type=jnp.float32,
     )  # [num_pages * S, Bq]
     if scale_cols is None and scale_bcast is None:
-        return jnp.max(s.reshape(num_pages, page_size, q_split.shape[0]), axis=1)
+        return jnp.max(s.reshape(num_pages, page_size, block_q), axis=1)
     if scale_bcast is not None:
         # Page j's slot scales already broadcast across 128 lanes in VMEM
         # ([num_pages, S, 128] bf16), repeated over the lane blocks.
-        reps = q_split.shape[0] // scale_bcast.shape[-1]
+        reps = block_q // scale_bcast.shape[-1]
         scaled = [
             s[j * page_size : (j + 1) * page_size].astype(jnp.bfloat16)
             * jnp.concatenate([scale_bcast[j]] * reps, axis=1)
@@ -938,8 +956,8 @@ def _kernel_v3(
     request's when its rows see fewer, `_class_scores`' `visible_lens`), and
     `max_num_seqs` sizes the block-table rows.
 
-    `row_scale_ref` (fp8 queries): `q_ref` already holds `_fp8_query`'s split
-    rows ``[Bq, 2 D]`` and this ref their scales ``[1, Bq]``. `prologue` runs
+    `row_scale_ref` (fp8 queries): `q_ref` already holds `_fp8_query_t`'s
+    split rows ``[2 D, Bq]`` and this ref their scales ``[1, Bq]``. `prologue` runs
     in every step after step 0 issues its first page copies. `lead_only`
     (with `row_scale_ref` and `dyn_slot`, a traced bool): a full group's
     scores are needed for the first `lead_only_rows` query rows only.
@@ -953,7 +971,7 @@ def _kernel_v3(
     """
     slots, pages_per_step, rows, head_dim = buf.shape
     ahead = slots - 1
-    block_q = q_ref.shape[0]
+    block_q = q_ref.shape[0 if row_scale_ref is None else 1]
     folded = msa_fp4.scales_in_page(rows, cache_ref.dtype)
     page_size = _page_tokens(rows, cache_ref.dtype)
     chunk = _v3_chunk(pages_per_step, block_q, page_size, max_chunk)
@@ -1239,10 +1257,14 @@ def _kernel_v3(
             maxima = _chunk_maxima_unpaired if unpaired else _chunk_maxima
         cols = pl.ds(0, lead_rows or block_q)
         if bcast is not None:
-            m = maxima(q_ref[cols], page_keys, chunk, scale_bcast=bcast)
+            m = maxima(q_ref[:, cols], page_keys, chunk, scale_bcast=bcast, q_t=True)
+        elif row_scale_ref is not None:
+            m = maxima(
+                q_ref[:, cols], page_keys, chunk, scale_cols if folded else None, q_t=True
+            )
         else:
             m = maxima(
-                q_ref[cols] if row_scale_ref is not None else q_pair,
+                q_pair,
                 page_keys,
                 chunk,
                 scale_cols if folded and (fp8_q or token_scores) else None,
@@ -1449,7 +1471,7 @@ def _kernel_v3_tiles(
     osems,  # DMA semaphores [2] of the score copies
     q_buf,  # [2, 2 tiles * Bq, D] query rows of the lead tile, double-buffered
     q_sems,  # DMA semaphores [2] of the query copies
-    q_split,  # [tiles * Bq, 2 D] fp8 the lead tile's split query rows
+    q_split,  # [2 D, tiles * Bq] fp8 the lead tile's split query rows
     q_scale,  # [1, tiles * Bq] f32 their row scales
     scale_bcast,  # [2, chunk, S, 128] bf16 the first chunk's broadcast slot scales
     *,
@@ -1508,10 +1530,12 @@ def _kernel_v3_tiles(
         @pl.when((step == 0) | (slot != prev))
         def _():
             q_copy(step).wait()
-            q = q_buf[slot, pl.ds(q_rows(step)[1], rows)].astype(jnp.float32)
-            split, scale = _fp8_query(q)
-            q_split[...] = split
-            q_scale[...] = scale.T
+            off = q_rows(step)[1]
+            # 128 rows at a time: one block's transposed rows fit the vregs.
+            for i in range(0, rows, 128):
+                split, scale = _fp8_query_t(q_buf[slot, pl.ds(off + i, 128)])
+                q_split[:, i : i + 128] = split
+                q_scale[:, i : i + 128] = scale
 
     def copies(s, par):
         entry = work_ref[s]
@@ -2057,7 +2081,7 @@ def _class_scores(
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.VMEM((2, 2 * tiles_per_step * block_q, head_dim), q_tokens.dtype),
                 pltpu.SemaphoreType.DMA((2,)),
-                pltpu.VMEM((tiles_per_step * block_q, 2 * head_dim), jnp.float8_e4m3fn),
+                pltpu.VMEM((2 * head_dim, tiles_per_step * block_q), jnp.float8_e4m3fn),
                 pltpu.VMEM((1, tiles_per_step * block_q), jnp.float32),
                 pltpu.VMEM((2, chunk, page_size, 128), jnp.bfloat16),
             ]
