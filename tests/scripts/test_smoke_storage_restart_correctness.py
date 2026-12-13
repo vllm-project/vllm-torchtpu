@@ -42,14 +42,15 @@ class _FakeServerState:
     max_model_len: int = 1024
     local_hits: int = 0
     ext_hits: int = 0
+    host_hits: int = 0
     disk_hits: int = 0
     mode: str = "cold"  # cold | disk_hit | local_hit | miss | partial | host_only
     output_tokens: list[int] = field(default_factory=lambda: [11, 22, 33])
     output_text: str = "deterministic answer"
     token_offset: int = 0
     emit_disk_metric: bool = True
-    lazy_disk_metric: bool = False
     seen_max_tokens: list[int] = field(default_factory=list)
+    seen_prompts: set[str] = field(default_factory=set)
 
     def tokenize_prompt(self, text: str) -> list[int]:
         words = text.split()
@@ -61,8 +62,14 @@ class _FakeServerState:
             f"vllm:prefix_cache_hits_total {self.local_hits}",
             f"vllm:external_prefix_cache_queries_total {self.ext_hits}",
             f"vllm:external_prefix_cache_hits_total {self.ext_hits}",
+            "vllm:prompt_tokens_cached_by_source_total"
+            '{engine="0",model_name="test-model",source="device"} '
+            f"{self.local_hits}",
+            "vllm:prompt_tokens_cached_by_source_total"
+            '{engine="0",model_name="test-model",source="host"} '
+            f"{self.host_hits}",
         ]
-        if self.emit_disk_metric and (not self.lazy_disk_metric or self.disk_hits > 0):
+        if self.emit_disk_metric:
             lines.append(
                 "vllm:prompt_tokens_cached_by_source_total"
                 '{engine="0",model_name="test-model",source="disk"} '
@@ -118,12 +125,19 @@ def _fake_vllm_server(state: _FakeServerState) -> Iterator[str]:
 
             expected = ((n_toks - 1) // state.hit_block_size) * state.hit_block_size
             cached = 0
-            if state.mode == "disk_hit":
+            if state.mode == "cold":
+                if text in state.seen_prompts:
+                    state.local_hits += expected
+                    cached = expected
+                else:
+                    state.seen_prompts.add(text)
+            elif state.mode == "disk_hit":
                 state.ext_hits += expected
                 state.disk_hits += expected
                 cached = expected
             elif state.mode == "host_only":
                 state.ext_hits += expected
+                state.host_hits += expected
                 cached = expected
             elif state.mode == "partial":
                 half = max(1, expected // 2)
@@ -163,131 +177,104 @@ def _fake_vllm_server(state: _FakeServerState) -> Iterator[str]:
         server.server_close()
 
 
+def _record(base: str, snap: Path, *extra: str) -> int:
+    return restart_smoke.main(
+        [
+            "record",
+            "--base",
+            base,
+            "--model",
+            "test-model",
+            "--snapshot",
+            str(snap),
+            "--hit-block-size",
+            "128",
+            "--settle-s",
+            "0",
+            *extra,
+        ]
+    )
+
+
+def _verify(base: str, snap: Path, *extra: str) -> int:
+    return restart_smoke.main(
+        [
+            "verify",
+            "--base",
+            base,
+            "--model",
+            "test-model",
+            "--snapshot",
+            str(snap),
+            *extra,
+        ]
+    )
+
+
 def test_record_and_verify_round_trip(tmp_path: Path) -> None:
     snap = tmp_path / "snapshot.json"
-    boot1 = _FakeServerState(mode="cold")
-    with _fake_vllm_server(boot1) as base1:
-        rc = restart_smoke.main(
-            [
-                "record",
-                "--base",
-                base1,
-                "--model",
-                "test-model",
-                "--snapshot",
-                str(snap),
-                "--hit-block-size",
-                "128",
-                "--settle-s",
-                "0",
-            ]
-        )
-    assert rc == 0
+    with _fake_vllm_server(_FakeServerState(mode="cold")) as base1:
+        assert _record(base1, snap) == 0
     assert snap.is_file()
 
-    boot2 = _FakeServerState(mode="disk_hit")
-    with _fake_vllm_server(boot2) as base2:
-        rc = restart_smoke.main(
-            [
-                "verify",
-                "--base",
-                base2,
-                "--model",
-                "test-model",
-                "--snapshot",
-                str(snap),
-                "--require-disk-source",
-            ]
-        )
-    assert rc == 0
+    with _fake_vllm_server(_FakeServerState(mode="disk_hit")) as base2:
+        assert _verify(base2, snap) == 0
 
 
 def test_record_fails_without_writing_snapshot_when_cold_hits(tmp_path: Path) -> None:
     snap = tmp_path / "snapshot.json"
-    warm_boot = _FakeServerState(mode="local_hit")
-    with _fake_vllm_server(warm_boot) as base:
-        rc = restart_smoke.main(
-            [
-                "record",
-                "--base",
-                base,
-                "--model",
-                "test-model",
-                "--snapshot",
-                str(snap),
-                "--hit-block-size",
-                "128",
-                "--settle-s",
-                "0",
-            ]
-        )
+    with _fake_vllm_server(_FakeServerState(mode="local_hit")) as base:
+        rc = _record(base, snap)
     assert rc == 1
     assert not snap.exists()
 
 
+def test_record_fails_without_writing_snapshot_when_hit_block_size_is_wrong(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    snap = tmp_path / "snapshot.json"
+    boot1 = _FakeServerState(mode="cold", hit_block_size=680, max_model_len=8192)
+    with _fake_vllm_server(boot1) as base:
+        rc = _record(base, snap, "--hit-block-size", "1024")
+    assert rc == 1
+    assert not snap.exists()
+    assert "--hit-block-size" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(
-    ("verify_kwargs", "verify_model", "expected_error"),
+    ("verify_kwargs", "verify_extra", "expected_error"),
     [
-        ({"mode": "local_hit"}, "test-model", "local HBM hits"),
-        ({"mode": "miss"}, "test-model", "no external hits"),
-        ({"mode": "partial"}, "test-model", "partial storage recall"),
-        ({"mode": "host_only"}, "test-model", "disk source hit delta"),
+        ({"mode": "local_hit"}, (), "local HBM hits"),
+        ({"mode": "miss"}, (), "no external hits"),
+        ({"mode": "partial"}, (), "partial storage recall"),
+        ({"mode": "host_only"}, (), "disk source hit delta"),
         (
             {"mode": "disk_hit", "emit_disk_metric": False},
-            "test-model",
-            "disk source hit delta=None",
+            (),
+            "disk source hit delta=0",
         ),
         (
             {"mode": "disk_hit", "output_tokens": [99, 88], "output_text": "wrong"},
-            "test-model",
+            (),
             "diverged from cold output",
         ),
-        ({"mode": "disk_hit", "token_offset": 500}, "test-model", "tokenized"),
-        ({"mode": "disk_hit"}, "other-model", "does not match --model"),
+        ({"mode": "disk_hit", "token_offset": 500}, (), "tokenized"),
+        ({"mode": "disk_hit"}, ("--model", "other-model"), "does not match --model"),
     ],
 )
 def test_verify_rejects_broken_storage_recall(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     verify_kwargs: dict[str, Any],
-    verify_model: str,
+    verify_extra: tuple[str, ...],
     expected_error: str,
 ) -> None:
     snap = tmp_path / "snapshot.json"
     with _fake_vllm_server(_FakeServerState(mode="cold")) as base1:
-        assert (
-            restart_smoke.main(
-                [
-                    "record",
-                    "--base",
-                    base1,
-                    "--model",
-                    "test-model",
-                    "--snapshot",
-                    str(snap),
-                    "--hit-block-size",
-                    "128",
-                    "--settle-s",
-                    "0",
-                ]
-            )
-            == 0
-        )
+        assert _record(base1, snap) == 0
 
-    boot2 = _FakeServerState(**verify_kwargs)
-    with _fake_vllm_server(boot2) as base2:
-        rc = restart_smoke.main(
-            [
-                "verify",
-                "--base",
-                base2,
-                "--model",
-                verify_model,
-                "--snapshot",
-                str(snap),
-                "--require-disk-source",
-            ]
-        )
+    with _fake_vllm_server(_FakeServerState(**verify_kwargs)) as base2:
+        rc = _verify(base2, snap, *verify_extra)
     assert rc == 1
     assert expected_error in capsys.readouterr().out
 
@@ -298,146 +285,20 @@ def test_verify_rejects_corrupt_or_unsupported_snapshot(
     snap = tmp_path / "bad.json"
     snap.write_text('{"schema_version": 99, "rungs": []}', encoding="utf-8")
     with _fake_vllm_server(_FakeServerState(mode="disk_hit")) as base:
-        rc = restart_smoke.main(
-            [
-                "verify",
-                "--base",
-                base,
-                "--model",
-                "test-model",
-                "--snapshot",
-                str(snap),
-            ]
-        )
+        rc = _verify(base, snap)
     assert rc == 1
     assert "unsupported snapshot schema_version=99" in capsys.readouterr().out
 
 
-def test_verify_accepts_lazy_disk_metric_registration(tmp_path: Path) -> None:
+def test_verify_uses_snapshot_max_tokens(tmp_path: Path) -> None:
     snap = tmp_path / "snapshot.json"
     with _fake_vllm_server(_FakeServerState(mode="cold")) as base1:
-        assert (
-            restart_smoke.main(
-                [
-                    "record",
-                    "--base",
-                    base1,
-                    "--model",
-                    "test-model",
-                    "--snapshot",
-                    str(snap),
-                    "--hit-block-size",
-                    "128",
-                    "--settle-s",
-                    "0",
-                ]
-            )
-            == 0
-        )
-
-    boot2 = _FakeServerState(mode="disk_hit", lazy_disk_metric=True)
-    with _fake_vllm_server(boot2) as base2:
-        rc = restart_smoke.main(
-            [
-                "verify",
-                "--base",
-                base2,
-                "--model",
-                "test-model",
-                "--snapshot",
-                str(snap),
-                "--require-disk-source",
-            ]
-        )
-    assert rc == 0
-
-
-def test_verify_uses_snapshot_max_tokens_by_default(tmp_path: Path) -> None:
-    snap = tmp_path / "snapshot.json"
-    with _fake_vllm_server(_FakeServerState(mode="cold")) as base1:
-        assert (
-            restart_smoke.main(
-                [
-                    "record",
-                    "--base",
-                    base1,
-                    "--model",
-                    "test-model",
-                    "--snapshot",
-                    str(snap),
-                    "--hit-block-size",
-                    "128",
-                    "--max-tokens",
-                    "192",
-                    "--settle-s",
-                    "0",
-                ]
-            )
-            == 0
-        )
+        assert _record(base1, snap, "--max-tokens", "192") == 0
 
     boot2 = _FakeServerState(mode="disk_hit")
     with _fake_vllm_server(boot2) as base2:
-        rc = restart_smoke.main(
-            [
-                "verify",
-                "--base",
-                base2,
-                "--model",
-                "test-model",
-                "--snapshot",
-                str(snap),
-                "--require-disk-source",
-            ]
-        )
-    assert rc == 0
+        assert _verify(base2, snap) == 0
     assert boot2.seen_max_tokens == [192, 192, 192]
-
-
-def test_verify_rejects_mismatched_max_tokens_flag(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    snap = tmp_path / "snapshot.json"
-    with _fake_vllm_server(_FakeServerState(mode="cold")) as base1:
-        assert (
-            restart_smoke.main(
-                [
-                    "record",
-                    "--base",
-                    base1,
-                    "--model",
-                    "test-model",
-                    "--snapshot",
-                    str(snap),
-                    "--hit-block-size",
-                    "128",
-                    "--max-tokens",
-                    "192",
-                    "--settle-s",
-                    "0",
-                ]
-            )
-            == 0
-        )
-
-    with _fake_vllm_server(_FakeServerState(mode="disk_hit")) as base2:
-        rc = restart_smoke.main(
-            [
-                "verify",
-                "--base",
-                base2,
-                "--model",
-                "test-model",
-                "--snapshot",
-                str(snap),
-                "--max-tokens",
-                "32",
-            ]
-        )
-    assert rc == 1
-    assert "verify max_tokens=32 does not match snapshot max_tokens=192" in (
-        capsys.readouterr().out
-    )
 
 
 def test_verify_rejects_non_dict_rung_in_snapshot(
@@ -458,17 +319,7 @@ def test_verify_rejects_non_dict_rung_in_snapshot(
         encoding="utf-8",
     )
     with _fake_vllm_server(_FakeServerState(mode="disk_hit")) as base:
-        rc = restart_smoke.main(
-            [
-                "verify",
-                "--base",
-                base,
-                "--model",
-                "test-model",
-                "--snapshot",
-                str(snap),
-            ]
-        )
+        rc = _verify(base, snap)
     assert rc == 1
     assert "each snapshot rung must be a JSON object" in capsys.readouterr().out
 
@@ -479,21 +330,7 @@ def test_record_rejects_empty_token_ids(tmp_path: Path) -> None:
         _fake_vllm_server(_FakeServerState(mode="cold", output_tokens=[])) as base,
         pytest.raises(SystemExit, match="non-empty"),
     ):
-        restart_smoke.main(
-            [
-                "record",
-                "--base",
-                base,
-                "--model",
-                "test-model",
-                "--snapshot",
-                str(snap),
-                "--hit-block-size",
-                "128",
-                "--settle-s",
-                "0",
-            ]
-        )
+        _record(base, snap)
 
 
 def test_record_generates_fresh_salt_by_default(tmp_path: Path) -> None:
@@ -501,24 +338,7 @@ def test_record_generates_fresh_salt_by_default(tmp_path: Path) -> None:
     snap2 = tmp_path / "snap2.json"
     with _fake_vllm_server(_FakeServerState(mode="cold")) as base:
         for snap in (snap1, snap2):
-            assert (
-                restart_smoke.main(
-                    [
-                        "record",
-                        "--base",
-                        base,
-                        "--model",
-                        "test-model",
-                        "--snapshot",
-                        str(snap),
-                        "--hit-block-size",
-                        "128",
-                        "--settle-s",
-                        "0",
-                    ]
-                )
-                == 0
-            )
+            assert _record(base, snap) == 0
     s1 = restart_smoke.RestartSnapshot.from_json(snap1.read_text(encoding="utf-8"))
     s2 = restart_smoke.RestartSnapshot.from_json(snap2.read_text(encoding="utf-8"))
     assert s1.salt.startswith("restart-")
@@ -532,23 +352,18 @@ def test_record_rejects_empty_salt(tmp_path: Path) -> None:
         _fake_vllm_server(_FakeServerState(mode="cold")) as base,
         pytest.raises(SystemExit, match="--salt must be non-empty"),
     ):
-        restart_smoke.main(
-            [
-                "record",
-                "--base",
-                base,
-                "--model",
-                "test-model",
-                "--snapshot",
-                str(snap),
-                "--salt",
-                "",
-                "--hit-block-size",
-                "128",
-                "--settle-s",
-                "0",
-            ]
-        )
+        _record(base, snap, "--salt", "")
+
+
+@pytest.mark.parametrize("bad_settle_s", ["-1", "nan", "inf"])
+def test_record_rejects_invalid_settle_s(tmp_path: Path, bad_settle_s: str) -> None:
+    snap = tmp_path / "snap.json"
+    with (
+        _fake_vllm_server(_FakeServerState(mode="cold")) as base,
+        pytest.raises(SystemExit, match="--settle-s"),
+    ):
+        _record(base, snap, "--settle-s", bad_settle_s)
+    assert not snap.exists()
 
 
 def test_record_logs_skipped_rungs_when_max_model_len_is_small(
@@ -558,21 +373,7 @@ def test_record_logs_skipped_rungs_when_max_model_len_is_small(
     # With hit_block_size=128 and max_tokens=64, 4*128 + 16 = 528 > 400 - 64 = 336,
     # so the 4-block rung is dropped while 1- and 2-block rungs fit.
     with _fake_vllm_server(_FakeServerState(mode="cold", max_model_len=400)) as base:
-        rc = restart_smoke.main(
-            [
-                "record",
-                "--base",
-                base,
-                "--model",
-                "test-model",
-                "--snapshot",
-                str(snap),
-                "--hit-block-size",
-                "128",
-                "--settle-s",
-                "0",
-            ]
-        )
+        rc = _record(base, snap)
     assert rc == 0
     assert "skipping the [4]-block rungs" in capsys.readouterr().out
     parsed = restart_smoke.RestartSnapshot.from_json(snap.read_text(encoding="utf-8"))
