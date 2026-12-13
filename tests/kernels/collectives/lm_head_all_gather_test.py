@@ -99,7 +99,8 @@ def _check(m, v, k, kernel_path):
     xs, ws = _inputs(n, m, v, k, seed=m * 31 + v)
     body = functools.partial(lmh.lm_head_all_gather, axis_name="d", n=n)
     fn, x, w, ranks = _run(mesh, body, xs, ws, blocks)
-    assert ("lm_head_all_gather" in fn.lower(x, w, ranks).as_text()) == kernel_path
+    hlo = fn.lower(x, w, ranks).as_text()
+    assert (lmh.kernel_name(n, max(16, m), v, k) in hlo) == kernel_path
     out = np.asarray(fn(x, w, ranks).astype(jnp.float32)).reshape(n, m, n * v)
     ref_fn = _run(mesh, functools.partial(_xla, axis_name="d"), xs, ws, blocks)[0]
     ref = np.asarray(ref_fn(x, w, ranks).astype(jnp.float32)).reshape(n, m, n * v)
@@ -107,10 +108,17 @@ def _check(m, v, k, kernel_path):
     for d in range(n):
         np.testing.assert_array_equal(out[d], out[0])
     if kernel_path:
-        # One bf16 ulp of the larger operand.
-        ulp = np.maximum(np.abs(out[0]), np.abs(want)) * 2.0**-7
-        assert np.all(np.abs(out[0] - want) <= ulp)
-        assert np.mean(out[0] != want) < 1e-3
+        # One bf16 ulp of the larger operand, and for logits near zero, where
+        # the two float32 sums can differ by more than their ulp, a floor
+        # far below a misplaced block's error (the logits' own size).
+        bound = np.maximum(
+            np.maximum(np.abs(out[0]), np.abs(want)) * 2.0**-7,
+            1e-3 * np.abs(want).max(),
+        )
+        excess = np.abs(out[0] - want) - bound
+        assert excess.max() <= 0, f"worst excess {excess.max()} at {excess.argmax()}"
+        frac = np.mean(out[0] != want)
+        assert frac < 1e-3, f"{frac:.2e} of logits differ"
     else:
         np.testing.assert_array_equal(out[0], want)
     return fn, x, w, ranks, out
