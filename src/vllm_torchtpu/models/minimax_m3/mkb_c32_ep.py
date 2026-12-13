@@ -71,6 +71,9 @@ DEFAULT_SLOTS = 3
 # the op's operands, in order (every one is this rank's tensor; is_padding the step's whole mask buffer)
 OP_ARGS = ("xa", "res", "norm_w", "gate_w", "bias", "sh_w1", "sh_s1", "sh_w2", "sh_s2", "w13", "s13", "w2", "s2",
            "moves", "is_padding")
+# qkvn (":q" forms): the next layer's operands after OP_ARGS, in the order its served input norm + qkv_proj read them
+QKVN_ARGS = ("nw2", "wq", "sq")
+NEXT_ATTR = "_mkb_c32ep_next"  # the next decoder layer whose input norm + qkv this layer's op runs (arm_qkvn)
 # the 6144 swiglu-oai constants Kernel A / gmm_decode_stream hard-code (limit, alpha, beta)
 SWIGLU = (7.0, 1.702, 1.0)
 
@@ -81,6 +84,7 @@ class EpForm:
     slots: int = DEFAULT_SLOTS
     ovl: tuple = ()  # sorted overlap knobs
     vmem: float | None = None  # the op's vmem limit in MiB (":v<MiB>"; None = ep_moe default / MKB_EP_VMEM_MIB)
+    qkvn: bool = False  # ":q": the op also runs the next layer's input norm + qkv projection (Kernel A qkvn)
 
 
 def parse_buckets(spec: str | None) -> tuple[int, ...]:
@@ -121,10 +125,12 @@ def parse_forms(spec: str | None) -> dict[int, EpForm]:
         t, items = int(m.group(1)), m.group(2).split(":")
         ar = items[0].strip()
         _check_ar(ar, where)
-        slots, ovl, vmem = DEFAULT_SLOTS, frozenset(), None
+        slots, ovl, vmem, qkvn = DEFAULT_SLOTS, frozenset(), None, False
         for it in items[1:]:
             it = it.strip()
-            if re.fullmatch(r"s\d+", it) and int(it[1:]) >= 1:
+            if it == "q":
+                qkvn = True
+            elif re.fullmatch(r"s\d+", it) and int(it[1:]) >= 1:
                 slots = int(it[1:])
             elif re.fullmatch(r"v\d+(\.\d+)?", it) and 16 <= float(it[1:]) <= 63:
                 vmem = float(it[1:])
@@ -134,10 +140,10 @@ def parse_forms(spec: str | None) -> dict[int, EpForm]:
                 except AssertionError as e:
                     raise ValueError(f"{where}: {it!r}: {e}") from None
             else:
-                raise ValueError(f"{where}: unknown item {it!r} in {entry!r} (s<slots> | v<MiB 16..63> | ovl=<knobs>)")
+                raise ValueError(f"{where}: unknown item {it!r} in {entry!r} (s<slots> | v<MiB 16..63> | ovl=<knobs> | q)")
         if t in out:
             raise ValueError(f"{where}: T={t} given twice")
-        out[t] = EpForm(ar=ar, slots=slots, ovl=tuple(sorted(ovl)), vmem=vmem)
+        out[t] = EpForm(ar=ar, slots=slots, ovl=tuple(sorted(ovl)), vmem=vmem, qkvn=qkvn)
     return out
 
 
@@ -234,17 +240,19 @@ class EpCfg:
     interpret: bool = False
 
 
-def op_body(cfg: EpCfg, tabs: Mapping[str, Any] | None = None):
+def op_body(cfg: EpCfg, tabs: Mapping[str, Any] | None = None, qkvn: tuple | None = None):
     """The per-rank body: OP_ARGS -> (moe_out [T, H] bf16 after AR2, new residual [T, H] bf16). The bucket's form is
     a static lookup on T (the op is traced per bucket). tabs: {"hier": tp_all_reduce_hier table, "rh":
-    tp_all_reduce_rh table} (numpy; constants of the trace)."""
+    tp_all_reduce_rh table} (numpy; constants of the trace). qkvn = (next norm weight needs + 1, next norm eps): the
+    body also takes the next layer's (input-norm weight, qkv weight [H, Nq] e4m3, qkv scale [Nq]) and returns (next
+    qkv [T, Nq], new residual) (Kernel A qkvn, chunk form) on the buckets whose form has ":q"."""
     from vllm_torchtpu.kernels import stacked as stacked_ops
     from vllm_torchtpu.kernels.experimental.mkb import ep_layer
 
     forms = dict(cfg.forms)
     tabs = dict(tabs or {})
 
-    def body(xa, res, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, s13, w2, s2, moves, is_padding):
+    def body(xa, res, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, s13, w2, s2, moves, is_padding, *nxt):
         t = int(xa.shape[0])
         if t not in forms:
             raise ValueError(f"mkb c32 EP op traced at T={t}, outside TPU_MINIMAX_M3_MK_BACKBONE_C32_EP {sorted(forms)}")
@@ -258,24 +266,34 @@ def op_body(cfg: EpCfg, tabs: Mapping[str, Any] | None = None):
         # buffer comes in unsliced (mega_moe._padding), its first T rows are this step's
         valid = jnp.sum(jnp.logical_not(is_padding.reshape(-1)[:t]).astype(I32))
         w13, w2 = stacked_ops.as_fp4(w13), stacked_ops.as_fp4(w2)
+        qkv_next, eps2 = None, 1e-6
+        if qkvn is not None:
+            if not f.qkvn:
+                raise ValueError(f"mkb c32 EP qkvn op traced at T={t}, whose C32_EP_FORM has no ':q'")
+            nw2, wq, sq = nxt
+            qkv_next, eps2 = (nw2.astype(jnp.float32) + (1.0 if qkvn[0] else 0.0), wq, sq), float(qkvn[1])
         return ep_layer.ep_moe(
             xa, res, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13[None], s13[None], w2[None], s2[None],
             moves.reshape(-1), jnp.zeros((), I32), n=cfg.n, rank_axis=cfg.axis, num_experts=cfg.num_experts,
             local=cfg.local, groups=cfg.groups, topk=cfg.topk, routed_scale=cfg.routed_scale, eps=cfg.eps,
             chunk=cfg.chunk, slots=f.slots, refine=cfg.refine, skip_padded=cfg.skip_padded, valid=valid,
             ar=f.ar, ar_tab=tab, interpret=cfg.interpret, overlap=",".join(f.ovl),
-            vmem_mib=f.vmem)
+            vmem_mib=f.vmem, qkv_next=qkv_next, qkvn_eps=eps2)
 
     return body
 
 
-def build_op(mesh, cfg: EpCfg, tabs: Mapping[str, Any], name: str):
+def build_op(mesh, cfg: EpCfg, tabs: Mapping[str, Any], name: str, qkvn: tuple | None = None):
     from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
 
+    names = OP_ARGS + (QKVN_ARGS if qkvn is not None else ())
+
     def fake(xa, res, *rest):
+        if qkvn is not None:  # (next qkv [T, Nq], residual), as mega_moe._build_qkvn_op
+            return xa.new_empty((xa.shape[0], rest[-2].shape[1])), torch.empty_like(res)
         return torch.empty_like(xa), torch.empty_like(res)
 
-    return mb._jax_op(name, mesh, op_body(cfg, tabs), OP_ARGS, tuple(P(cfg.axis) for _ in OP_ARGS),
+    return mb._jax_op(name, mesh, op_body(cfg, tabs, qkvn), names, tuple(P(cfg.axis) for _ in names),
                       (P(cfg.axis), P(cfg.axis)), fake, over={})
 
 
@@ -442,10 +460,65 @@ def arm(plan: Any, layers: list, armed: Any, n: int) -> int:
         plan.ep_by_attn[ly.self_attn.layer_id] = key
     plan.ep_buckets = buckets
     plan.ep_windows = windows(buckets, _paddings())
+    nq = arm_qkvn(plan, layers, eps, forms, tabs)
     logger.warning("[mkb] %s: the MoE block of layers %d..%d (%d EP layers) as the c32 EP op at T %s (forms %s, "
-                   "guard windows %s); other buckets keep the served MoE", name, eps[0], eps[-1], len(eps), list(buckets),
-                   {t: (f.ar, f.slots, "+".join(f.ovl) or "-") for t, f in forms.items()}, plan.ep_windows)
+                   "guard windows %s); other buckets keep the served MoE; qkvn on %d layers at T %s", name, eps[0],
+                   eps[-1], len(eps), list(buckets),
+                   {t: (f.ar, f.slots, "+".join(f.ovl) or "-") for t, f in forms.items()}, plan.ep_windows, nq,
+                   list(plan.ep_q_buckets))
     return len(eps)
+
+
+def qkvn_refusal(layer: Any, nxt: Any, nxt_is_ep: bool) -> str | None:
+    """Why this EP layer's op cannot also run nxt's input norm + qkv projection (None: it can)."""
+    from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+
+    if nxt is None or not nxt_is_ep:
+        return "next layer is not a C32_EP layer (last MoE layer)"
+    if not isinstance(nxt.input_layernorm, GemmaRMSNorm):
+        return "next input norm is not a Gemma RMSNorm"
+    lin = nxt.self_attn.qkv_proj
+    w, s = lin.weight, getattr(lin, "weight_scale", None)
+    if w.dtype != torch.float8_e4m3fn or w.dim() != 2 or s is None or s.dim() != 1 or int(s.shape[0]) != int(
+            w.shape[1]) or getattr(lin, "bias", None) is not None:
+        return "next qkv_proj is not an e4m3 [H, N] per-channel linear"
+    if int(w.shape[0]) != int(layer.post_attention_layernorm.weight.shape[0]):
+        return "next qkv_proj contracts another width"
+    return None
+
+
+def arm_qkvn(plan: Any, layers: list, eps: list, forms: Mapping[int, EpForm], tabs: Mapping[str, Any]) -> int:
+    """":q" forms: every EP layer whose next decoder layer is also an EP layer takes that layer's input norm + qkv
+    projection into its op (NEXT_ATTR, plan.ep_q_by_attn); returns the count. The next layer then starts from the
+    qkv (model.py qkv_in), its served front skipped."""
+    from vllm_torchtpu.models.minimax_m3 import norm_hoist
+
+    qb = tuple(sorted(t for t, f in forms.items() if f.qkvn))
+    plan.ep_q_buckets = qb
+    plan.ep_q_windows = windows(qb, _paddings()) if qb else ()
+    if not qb:
+        return 0
+    idx = set(eps)
+    count, reasons = 0, {}
+    for i in eps:
+        ly = layers[i]
+        nxt = layers[i + 1] if i + 1 < len(layers) else None
+        why = qkvn_refusal(ly, nxt, i + 1 in idx)
+        if why is not None:
+            reasons[why] = reasons.get(why, 0) + 1
+            continue
+        norm = nxt.input_layernorm
+        q = (norm_hoist.hoisted_weight(norm) is None, float(norm.variance_epsilon))
+        c = plan.ep_by_attn[ly.self_attn.layer_id][1]  # the layer's EpCfg (key ("c32ep", cfg))
+        key = ("c32ep_q", c, q)
+        if key not in plan.ops:
+            plan.ops[key] = build_op(plan.mesh, c, tabs, f"pallas::minimax_m3_mkb_c32ep_q_{len(plan.ops)}", q)
+        plan.ep_q_by_attn[ly.self_attn.layer_id] = key
+        ly.__dict__[NEXT_ATTR] = nxt
+        count += 1
+    if reasons:
+        logger.warning("[mkb] C32_EP qkvn not on: %s", reasons)
+    return count
 
 
 def _check_form(t: int, f: EpForm, h: int, n: int, c: EpCfg) -> None:
@@ -504,6 +577,18 @@ def on_step(plan: Any, num_tokens) -> bool:
     return any(lo < num_tokens < hi for lo, hi in (plan.ep_windows or windows(plan.ep_buckets)))
 
 
+def on_step_q(plan: Any, num_tokens) -> bool:
+    """begin_step's static test for the ':q' buckets (qkvn layers fold the next layer's front)."""
+    if not plan.ep_q_buckets:
+        return False
+    return any(lo < num_tokens < hi for lo, hi in (plan.ep_q_windows or windows(plan.ep_q_buckets)))
+
+
+def folds_next_qkv(layer: Any, step: dict | None) -> bool:
+    """Whether this layer's op returns (next layer's qkv, residual stream) on this step (a shape guard)."""
+    return bool(step) and bool(step.get("c32ep_q")) and NEXT_ATTR in layer.__dict__ and applies(layer, step)
+
+
 def applies(layer: Any, step: dict | None) -> bool:
     """Whether this decoder layer's MoE runs as the C32_EP op on this step (step["c32ep"]: the static bucket test of
     begin_step)."""
@@ -522,11 +607,20 @@ def forward(layer: Any, step: dict, xa: torch.Tensor, residual: torch.Tensor) ->
     routed = moe.experts.routed_experts
     shared = moe.shared_experts
     gu, dn = shared.gate_up_proj, shared.down_proj
-    op = plan.ops[plan.ep_by_attn[layer.self_attn.layer_id]]
+    nxt_ops = ()
+    if folds_next_qkv(layer, step):
+        # the next layer's tensors in the order its served input norm + qkv_proj first read them
+        nxt = layer.__dict__[NEXT_ATTR]
+        nn2, lin = nxt.input_layernorm, nxt.self_attn.qkv_proj
+        nw2 = norm_hoist.hoisted_weight(nn2)
+        nxt_ops = (nn2.weight if nw2 is None else nw2, lin.weight, lin.weight_scale)
+        op = plan.ops[plan.ep_q_by_attn[layer.self_attn.layer_id]]
+    else:
+        op = plan.ops[plan.ep_by_attn[layer.self_attn.layer_id]]
     return op(xa, residual, norm_hoist.hoisted_weight(layer.post_attention_layernorm), mega_moe.router_weight(moe),
               moe.e_score_correction_bias, gu.weight, shared_scale(gu), dn.weight, shared_scale(dn),
               routed.w13_weight, routed.w13_weight_scale, routed.w2_weight, routed.w2_weight_scale,
-              moe_redundant.served_table(routed), mega_moe._padding(xa.shape[0], xa.device))
+              moe_redundant.served_table(routed), mega_moe._padding(xa.shape[0], xa.device), *nxt_ops)
 
 
 def operands_of(layer: Any) -> list[torch.Tensor]:

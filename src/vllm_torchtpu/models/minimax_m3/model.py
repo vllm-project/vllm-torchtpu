@@ -137,6 +137,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
         previous layer's Kernel A already ran this layer's input norm and qkv
         projection (TPU_MINIMAX_M3_MEGA_MOE_OPTS qkvn); hidden_states is this
         layer's qkv and residual the residual stream."""
+        if qkv_in and mkb_step is not None and mkb_c32_ep.applies(self, mkb_step):
+            # The previous layer's C32_EP op ran this layer's input norm + qkv projection (C32_EP_FORM ":q").
+            with mega_moe._o_proj_partial(self):
+                partial = self.self_attn(positions, None, qkv=hidden_states, mkb_step=mkb_step)
+            return mkb_c32_ep.forward(self, mkb_step, partial, residual)
         if qkv_in:
             return mega_moe.forward(
                 self, positions, None, residual, index_reuse, qkv=hidden_states,
@@ -709,7 +714,8 @@ class MiniMaxM3Model(nn.Module):
                     hidden_states, residual = layer(
                         positions, hidden_states, residual, **kwargs
                     )
-                qkv_in = mega_moe.folds_next_qkv(layer, hidden_states.shape[0])
+                qkv_in = mega_moe.folds_next_qkv(layer, hidden_states.shape[0]) or (
+                    mkb_c32_ep.folds_next_qkv(layer, kwargs.get("mkb_step")))
                 if idx + 1 in self.aux_hidden_state_layers:
                     aux_hidden_states.append(
                         residual if qkv_in else hidden_states + residual

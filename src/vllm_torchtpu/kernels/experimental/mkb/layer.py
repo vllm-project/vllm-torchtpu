@@ -74,6 +74,11 @@ class LayerGeom:
     # "" = Kernel A DMAs them itself (wdma_at, from its entry); "entry" / "idx" = the parent starts the DMAs at layer
     # entry / after the indexer into its own VMEM and Kernel A only waits them (mega_moe.PRESTAGE). Kernel A only.
     ka_prestage: str = ""
+    # Kernel A / EP segments: "" (flat), the two-level protocol ("full" | "ag") or an rh form ("rh" = "rh_bf16@2",
+    # "rh_<bf16|i8|i8rs>[@parts]") of both in-kernel all-reduces (mega_moe kernel hier; the qkvn epilogue then
+    # consumes the chunks in the protocol's landing order). Non-empty: the call takes the SMEM ar_tab operand
+    # (tp_all_reduce_hier / tp_all_reduce_rh.layout_table) after l0.
+    moe_hier: str = ""
 
 
 @contextlib.contextmanager
@@ -188,6 +193,9 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
     picked statically, so nl > 1 needs no stack for them."""
     off = dict(stack_offset or {})
     attn = moe == ATTN
+    moe_hier = bool(geom.moe_hier) and not attn
+    assert not geom.moe_hier or geom.moe_hier in ("full", "ag") or mk.rh_form(geom.moe_hier), geom.moe_hier
+    has_tab = moe_hier
     assert not attn or nl == 1, "attention-only: one layer per call (the served MoE runs between calls)"
     # qkvn=False (nl = 1, a segment's last layer before an XLA front; ka_parts / moe built with nq = 0): the call
     # returns (MoE out after the second all-reduce [T, H], residual) instead of (next qkv, residual).
@@ -227,6 +235,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         (col_s,) = take(1)
         fsp = take(n_fused_sp)
         (l0_s,) = take(1)
+        ar_tab = next(it) if has_tab else None
         (qkv_in, res_in, cos_sin, partner, factors, table, words, pos, mask_hbm, s_table) = take(len(SHARED))
         per = [dict(zip(per_names, take(len(per_names)))) for _ in range(nl)]
         stk = dict(zip(stacked_names, take(len(stacked_names))))
@@ -420,7 +429,8 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
             try:
               with barrier(mk, bar.at[1]):
                 if "ka" not in probe:
-                  stage.run(kern, ops, [qkv_c if qkvn else mo_v, res_n], ka_scratch, lead=(None, None))
+                  stage.run(kern, ops, [qkv_c if qkvn else mo_v, res_n], ka_scratch,
+                            lead=(None, ar_tab if moe_hier else None))
                 else:
                   res_n[...] = res_v[...]
                   for c in (kcp if pre else ()):
@@ -443,7 +453,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         for src, dst in zip((q_v, k_v, v_v, iq_v, ik_v, qrows_v, scores_v, attn_v, xa_v), dbg_out):
             cp(src, dst)
 
-    n_smem = (me is not None) + n_sp_write + n_sp_idx + 1 + n_fused_sp + 1
+    n_smem = (me is not None) + n_sp_write + n_sp_idx + 1 + n_fused_sp + 1 + has_tab
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
     n_any = len(SHARED) + nl * len(per_names) + len(stacked_names)
     scratch = [pltpu.VMEM((hl, t, d), BF16)] + [pltpu.VMEM((t, d), BF16)] * 4 + [
