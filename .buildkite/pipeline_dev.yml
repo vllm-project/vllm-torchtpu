@@ -60,6 +60,8 @@
 # ─────
 # A build that sets K3_PD_CONFIG runs the Kimi-K3 megakernel AgentX lane at the
 # end of this file, and none of the demos.
+# A build that sets OLMO35_MODEL (a gs:// checkpoint) runs only the OLMo 3.5
+# prefix-cache correctness lane.
 
 steps:
 
@@ -92,7 +94,7 @@ steps:
   # -----------------------------------------------------------------
   - label: "[demo] offline_inference.py (Qwen3-0.6B)"
     key: demo_offline_inference
-    if: 'build.env("K3_PD_CONFIG") == null'
+    if: 'build.env("K3_PD_CONFIG") == null && build.env("OLMO35_MODEL") == null'
     depends_on: build_docker
     agents:
       queue: "kube"
@@ -120,7 +122,7 @@ steps:
   # -----------------------------------------------------------------
   - label: "[demo] pytest one file"
     key: demo_pytest
-    if: 'build.env("K3_PD_CONFIG") == null'
+    if: 'build.env("K3_PD_CONFIG") == null && build.env("OLMO35_MODEL") == null'
     depends_on: build_docker
     agents:
       queue: "kube"
@@ -146,7 +148,7 @@ steps:
   # -----------------------------------------------------------------
   - label: "[demo] stress: pytest one file (run {{matrix}})"
     key: demo_stress
-    if: 'build.env("K3_PD_CONFIG") == null'
+    if: 'build.env("K3_PD_CONFIG") == null && build.env("OLMO35_MODEL") == null'
     depends_on: build_docker
     agents:
       queue: "kube"
@@ -161,6 +163,29 @@ steps:
         .buildkite/kubernetes/run.sh bash -c '
           pytest -sv --timeout=600 -m "not nightly" \
             tests/runner/test_tpu_runner.py'
+
+  # -----------------------------------------------------------------
+  # OLMo 3.5 prefix caching on the unified pool, on a build that sets
+  # OLMO35_MODEL. MODEL is not forwarded to the pod, so it rides on the command.
+  # -----------------------------------------------------------------
+  - label: ":tpu: OLMo 3.5 prefix-cache correctness (TPU v7x 2x2x1)"
+    key: olmo35_apc_correctness
+    if: 'build.env("OLMO35_MODEL") != null'
+    depends_on: build_docker
+    agents:
+      queue: "kube"
+    plugins:
+      - kubernetes:
+          podTemplate: tpu-launcher
+    env:
+      SHAPE: "tpu7x-standard-4t/2x2x1"
+      ARTIFACTS_DIR: "perf_eval_results"
+      RUN_ROOT: "perf_eval_results/olmo35_apc_ci"
+    commands:
+      - >-
+        .buildkite/kubernetes/run.sh
+        env MODEL="$${OLMO35_MODEL}"
+        bash ./scripts/vllm/integration/run_olmo35_apc_correctness.sh
 
   # -----------------------------------------------------------------
   # Kimi-K3 megakernel AgentX, on a build that sets K3_PD_CONFIG

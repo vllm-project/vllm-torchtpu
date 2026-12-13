@@ -13,52 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# OLMo 3.5 prefix caching on the unified block pool, one v7x host, one server
-# boot.
-#
-# OLMo 3.5 Small is hybrid: 35 KDA layers and 5 gated full-attention layers.
-# Prefix caching is opt-in for it (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=1 plus
-# --enable-prefix-caching; without the env var the config hook turns caching
-# off), and in align mode a hit resumes from the KDA state saved at the last
-# whole block boundary of the cached prefix. So every prompt here spans
-# several blocks, and every stage checks that the cache was hit AND that the
-# generated tokens equal the uncached run.
-#
-# Stage 1  cold/warm            smoke_prefix_cache_e2e_divergence.py
-#   One ~4.2k-token prompt sent twice, 3 attempts. Pass: the repeat hits the
-#   cache; token ids + logprobs equal the first run.
-#
-# Stage 2  state contamination  smoke_mamba_state_contamination.py
-#   Two different prefixes X and Y of equal length, each sent once for a
-#   reference, then X, Y, X, Y ... for 3 rounds, so a hit on X resumes into
-#   a state block last written by Y. Pass: every X output equals X's
-#   reference, same for Y.
-#
-# Stage 3  multi-turn           smoke_prefix_multiturn_and_eviction_recall.py multiturn
-#   Three turns; turn N+1 = turn N prompt + the answer + a new question, each
-#   also sent under a different cache_salt as the uncached reference. Pass:
-#   turn N+1 hits every whole block of turn N's prompt, the reference hits
-#   nothing, tokens equal.
-#
-# Counter check (in this script) after stages 1-3: prefix_cache_hits_total
-#   > 0, so the run cannot pass without ever hitting.
-#
-# Server geometry:
-#   * --max-num-seqs 1, synchronous scheduling: identical single-request
-#     batch shapes on every pass.
-#   * --max-num-batched-tokens == block size (528 at TP8): see the comment on
-#     MAX_NUM_BATCHED_TOKENS below.
-#
-#   MODEL=/path/to/olmo35-small ./run_olmo35_apc_correctness.sh
-#   MODEL=gs://bucket/olmo35-small TP_SIZE=4 MAX_NUM_BATCHED_TOKENS=<block> ...
+# OLMo 3.5 prefix caching on the unified pool: cold/warm divergence, state
+# contamination and multi-turn recall, plus a hits > 0 check.
+#   MODEL=<local dir | HF id | gs:// prefix> ./run_olmo35_apc_correctness.sh
 set -uo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-fail() {
-  echo "OLMO35_APC_FAIL: $*"
-  exit 1
-}
+# shellcheck disable=SC2034  # read by fail() in the sourced helper
+FAIL_PREFIX=OLMO35_APC_FAIL
+# shellcheck source=scripts/vllm/integration/hybrid_prefix_cache_common.sh
+# shellcheck disable=SC1091
+source "${script_dir}/hybrid_prefix_cache_common.sh"
 
 # No public OLMo 3.5 checkpoint yet, so there is no default. A gs:// MODEL
 # streams through runai; a local directory or an HF id goes through the
@@ -90,18 +55,12 @@ TP_SIZE="${TP_SIZE:-8}"
 ENABLE_EP="${ENABLE_EP:-1}"
 BLOCK_SIZE="${BLOCK_SIZE:-256}"
 # The engine raises the block size to fit one KDA state per block (256 -> 528
-# at TP8, ~1040 at TP4), so hits land on multiples of that; the smokes read
-# the real value from the engine log. 8192 holds every prompt here (<= ~5.3k
-# tokens at TP4).
+# at TP8, 1056 at TP4); the smokes read it from the engine log. 8192 holds
+# every prompt here (<= ~5.3k tokens at TP4).
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-8192}"
-# One prefill chunk = one KV block (checked after boot). Hybrid prefix caching
-# cuts chunks at block boundaries, so with this a request resumed from a hit
-# and the same request computed from scratch run the identical sequence of
-# chunk shapes from the hit onwards, and token equality between them is a fair
-# gate. With a larger budget the uncached run covers several blocks per chunk
-# and the resumed one starts mid-way, and greedy output can move with chunk
-# geometry alone. Only the TP8 block is known up front; at any other TP set it
-# to the block that TP gives (the post-boot check prints it).
+# One prefill chunk = one block, so a resumed request and a cold one run the
+# same chunk shapes and token equality is a fair gate. Only TP8's block is
+# known up front; checked after boot.
 if [[ -z "${MAX_NUM_BATCHED_TOKENS:-}" ]]; then
   [[ "${TP_SIZE}" -eq 8 ]] || fail "TP_SIZE=${TP_SIZE}: set \
 MAX_NUM_BATCHED_TOKENS to the engine's KV block size at this TP (528 is TP8's; \
@@ -157,40 +116,12 @@ serve() {
     "${extra[@]}"
 }
 
-SERVER_PID=""
-# shellcheck disable=SC2317  # invoked via the EXIT trap
-cleanup() {
-  if [[ -n "${SERVER_PID}" ]]; then
-    kill -TERM "${SERVER_PID}" 2>/dev/null || true
-    sleep 5
-    kill -KILL "${SERVER_PID}" 2>/dev/null || true
-  fi
-  # Retitled workers outlive the parent and keep /dev/vfio open. Match the
-  # comm name: a -f pattern would also match this script's command line.
-  pkill -TERM '^VLLM' 2>/dev/null || true
-  sleep 3
-  pkill -KILL '^VLLM' 2>/dev/null || true
-}
-trap cleanup EXIT
+hpc_install_cleanup
 
 mkdir -p "${LOG_DIR}" || exit 1
 echo "===== launching ${SERVED_MODEL_NAME} from ${MODEL} (TP${TP_SIZE}) \
 on port ${PORT} ====="
-boot_start="${SECONDS}"
-( serve ) >"${SERVER_LOG}" 2>&1 &
-SERVER_PID=$!
-
-deadline=$((SECONDS + STARTUP_TIMEOUT_S))
-until curl -sf --max-time 10 "${BASE}/health" >/dev/null; do
-  if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
-    tail -80 "${SERVER_LOG}" || true
-    fail "server exited during startup (see ${SERVER_LOG})"
-  fi
-  [[ "${SECONDS}" -lt "${deadline}" ]] \
-    || fail "server did not become healthy in ${STARTUP_TIMEOUT_S}s"
-  sleep 15
-done
-echo "server is healthy after $((SECONDS - boot_start))s"
+hpc_boot_server serve
 
 # The config hook turns prefix caching off (and says so) unless the unified
 # pool is on; every stage would then fail on "no hits" for the wrong reason.
@@ -199,48 +130,18 @@ if grep -m1 -E "OLMo 3\.5 on TPU .*prefix caching" "${SERVER_LOG}"; then
 TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=1 reaching the engine?)"
 fi
 
-if [[ "${HOLD_SERVER:-0}" == "1" ]]; then
-  echo "HOLD_SERVER=1: leaving the server up on ${BASE}; no smoke is run"
-  wait "${SERVER_PID}"
-  exit 0
-fi
+hpc_maybe_hold_server
 
-# Hits land on whole blocks of the size the engine settled on, not the one
-# asked for; read it from the engine rather than hardcoding the TP8 value.
-HIT_BLOCK_SIZE="${HIT_BLOCK_SIZE:-$(grep -oE "Using KV cache block size: [0-9]+" \
-  "${SERVER_LOG}" | tail -1 | grep -oE "[0-9]+$")}"
-[[ -n "${HIT_BLOCK_SIZE}" ]] || fail "the engine never logged its KV cache \
+hpc_read_hit_block_size "the engine never logged its KV cache \
 block size; rerun with HIT_BLOCK_SIZE=<block> if the log line has changed"
-if [[ "${HIT_BLOCK_SIZE}" -ne "${MAX_NUM_BATCHED_TOKENS}" ]]; then
-  fail "the engine chose a ${HIT_BLOCK_SIZE}-token block but prefill chunks are \
-${MAX_NUM_BATCHED_TOKENS} tokens; rerun with MAX_NUM_BATCHED_TOKENS=${HIT_BLOCK_SIZE} \
-(see the comment on that variable)"
-fi
+hpc_check_chunk_is_one_block
 echo "hit block size ${HIT_BLOCK_SIZE} tokens"
 
-# Two tokens: engine readiness, and far below one block so it caches nothing.
-curl -sf --max-time 600 -X POST "${BASE}/v1/completions" \
-  -H "Content-Type: application/json" \
-  -d "{\"model\": \"${SERVED_MODEL_NAME}\", \"prompt\": \"Hello\", \"max_tokens\": 2}" \
-  >/dev/null || fail "warm-up request failed"
+hpc_warmup
 
-failed=()
-stage() {
-  local name="$1" start="${SECONDS}"
-  shift
-  echo
-  echo "===== ${name} ====="
-  python3 "$@" 2>&1 | tee "${LOG_DIR}/${name}.log"
-  local rc="${PIPESTATUS[0]}"
-  echo "===== ${name}: exit ${rc} in $((SECONDS - start))s ====="
-  [[ "${rc}" -eq 0 ]] || failed+=("${name}")
-}
-
-# 120 lines is ~4.2k tokens (4,189 at TP8): seven whole 528-token blocks at
-# TP8 (3,696 cached tokens on the warm pass), three at TP4, so the
-# warm pass resumes from a KDA state several boundaries in. The contamination
-# smoke's default 340 ledger lines are about as long; the multiturn smoke
-# sizes its own first turn to 4.75 blocks of HIT_BLOCK_SIZE.
+# 120 lines is ~4.2k tokens: seven whole blocks at TP8, three at TP4, so the
+# warm pass resumes from a KDA state several boundaries in. The other two
+# smokes send prompts of about the same length.
 stage apc_divergence "${script_dir}/smoke_prefix_cache_e2e_divergence.py" \
   --host 127.0.0.1 --port "${PORT}" --model "${SERVED_MODEL_NAME}" \
   --chat-template-kwargs "${CHAT_TEMPLATE_KWARGS}" \
