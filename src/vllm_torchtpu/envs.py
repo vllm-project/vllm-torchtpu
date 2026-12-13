@@ -479,6 +479,7 @@ if TYPE_CHECKING:
     TPU_FUSED_PROJECT_UV: bool = True
     TPU_FUSED_PROJECT_UV_VMEM: bool = True
     TPU_DCP_ONLINE_LSE_COMBINE_UV: bool = True
+    TPU_DCP_ONLINE_LSE_COMBINE_RELAY: bool = True
     TPU_FUSED_VSPACE_WEIGHTED_HM: bool = True
     TPU_FUSED_VSPACE_FAST: int = 0
 
@@ -3622,6 +3623,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ahead of it. Same values.
     "TPU_DCP_ONLINE_LSE_COMBINE_UV": env_bool(
         "TPU_DCP_ONLINE_LSE_COMBINE_UV", default=True
+    ),
+    # With TPU_DCP_ONLINE_LSE_COMBINE_UV on a 2x2 grid of 4 chips: the combine
+    # reduces the diagonal chip's inter-chip block at a neighbour instead of
+    # sending it over two links (UvSchedule.relay_diag). Not bitwise the direct
+    # exchange: the relayed half-blocks take one more bf16 rounding.
+    "TPU_DCP_ONLINE_LSE_COMBINE_RELAY": env_bool(
+        "TPU_DCP_ONLINE_LSE_COMBINE_RELAY", default=True
     ),
     # Use the heads-major Pallas fused_vspace_weighted_hm kernel inside
     # dcp_vspace.vspace_weighted_heads_major_jax when TPU_DCP_MERGE_VSPACE_FUSED

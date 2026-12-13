@@ -78,6 +78,7 @@ so bandwidth-bound prefill merges keep the chunked reduce-scatter path.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any
 
 import jax
@@ -89,6 +90,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.moe_tp_decode.all_reduce import (
     check_chip_pairs,
+    detect_2x2_diag_xor,
 )
 from vllm_torchtpu.kernels.experimental.small_collectives.common import (
     LANES,
@@ -115,6 +117,37 @@ WIRES = ("bf16", "int8")
 # int8 sublane tile height: one f32[8, W] header bitcasts to int8[32, W].
 Q8_HEADER_ROWS = 32
 Q8_MAX = 127.0
+
+
+@dataclasses.dataclass(frozen=True)
+class UvSchedule:
+    """Stage order of the ``w_uv`` pairs kernel. ``prefetch_mates`` mate blocks
+    are projected and sent before the entry barrier is awaited; in the Stage 1
+    loop, mate block ``s + mate_lead`` is projected and sent before merge ``s``;
+    ``hop_order`` is the order of the other chips (offsets ``1..chips-1``);
+    W_UV head blocks stream ``uv_depth`` ahead of the projection.
+
+    ``relay_diag`` (4 chips on a 2x2 grid; the chip index XOR that names the
+    diagonal chip, see ``detect_2x2_diag_xor``; 0 = off) reduces the diagonal
+    chip's Stage 1 block at a neighbour instead of sending it over two links:
+    each target's rows are split in two halves, the diagonal sends one half to
+    each neighbour, which merges it into its own half before sending. Every
+    Stage 1 transfer is then one link, and each directed link carries 1.5
+    instead of 2 blocks per chip; the relayed halves take one more bf16
+    rounding (a 2-way merge), so results are not bitwise the direct ones."""
+
+    prefetch_mates: int = 2
+    mate_lead: int = 1
+    hop_order: tuple[int, ...] | None = None
+    uv_depth: int = 2
+    relay_diag: int = 0
+
+    @property
+    def relay_masks(self) -> tuple[int, int, int, int]:
+        """Stage 1 targets in step order as chip-index XOR masks: the
+        diagonal, the two neighbours, this chip."""
+        x, y = (m for m in (1, 2, 3) if m != self.relay_diag)
+        return (self.relay_diag, x, y, 0)
 
 
 def _single_pass_vmem_bytes(
@@ -358,6 +391,25 @@ def _uv_kernel_supported(
     )
 
 
+def _live_step_rows(tokens: int, local: int) -> int:
+    """Rows of one live-size DMA step of the sized (``live_tokens``) path."""
+    step_tokens = max(1, -(-(tokens // TILE_ROWS) // MAX_LIVE_STEPS)) * TILE_ROWS
+    return step_tokens * local
+
+
+def relay_geometry_supported(tokens: int, num_heads: int, num_cores: int) -> bool:
+    """Whether ``UvSchedule.relay_diag`` applies: 4 chips, at least two
+    128-row chunks per block, and the first half of a block's rows is exactly
+    one live-size step (so half 1 is live only when the whole block is)."""
+    local = num_heads // num_cores
+    part_rows = tokens * local
+    if num_cores != 8 or part_rows % LANES or part_rows < 2 * LANES:
+        return False
+    h0_rows = -(-(part_rows // LANES) // 2) * LANES
+    step_rows = _live_step_rows(tokens, local)
+    return step_rows >= part_rows or step_rows == h0_rows
+
+
 def online_lse_combine_uv_supported(
     tokens: int,
     num_heads: int,
@@ -370,6 +422,7 @@ def online_lse_combine_uv_supported(
     wire: str = "bf16",
     fast_pairs: bool = False,
     w_itemsize: int = 2,
+    uv_schedule: UvSchedule | None = None,
 ) -> bool:
     """Whether ``dcp_online_lse_combine(..., w_uv=...)`` takes a latent
     ``[tokens, num_heads, latent_dim]`` partial in one kernel call: the
@@ -391,10 +444,15 @@ def online_lse_combine_uv_supported(
     ) != (tokens,):
         return False
     local = num_heads // num_cores
+    sched = uv_schedule or UvSchedule()
+    if sched.relay_diag and not relay_geometry_supported(tokens, num_heads, num_cores):
+        return False
+    block_bytes = (HEADER_ROWS + tokens * local) * vdim * 2
     extra = (
         tokens * num_heads * (latent_dim - vdim) * 2
         + tokens * num_heads * vdim * 2
-        + 2 * local * latent_dim * vdim * w_itemsize
+        + sched.uv_depth * local * latent_dim * vdim * w_itemsize
+        + (4 * block_bytes + 4 * HEADER_ROWS * vdim * 2 if sched.relay_diag else 0)
     )
     budget = int(vmem_limit_bytes * VMEM_BUFFER_FRACTION)
     return (
@@ -429,6 +487,21 @@ def mesh_has_chip_pairs(mesh: jax.sharding.Mesh, axis: str) -> bool:
         except ValueError:
             return False
     return True
+
+
+def mesh_diag_xor(mesh: jax.sharding.Mesh, axis: str) -> int:
+    """The chip-index XOR naming each chip's diagonal peer when every row of
+    ``mesh`` along ``axis`` is a chip-paired 2x2 grid of 4 chips with the same
+    XOR (``detect_2x2_diag_xor``), else 0."""
+    if not mesh_has_chip_pairs(mesh, axis):
+        return 0
+    n = mesh.shape[axis]
+    devs = np.moveaxis(mesh.devices, mesh.axis_names.index(axis), -1).reshape(-1, n)
+    diags = {
+        detect_2x2_diag_xor([(tuple(d.coords), int(d.core_on_chip)) for d in row])
+        for row in devs
+    }
+    return diags.pop() if len(diags) == 1 else 0
 
 
 def live_part_sizes(
@@ -1199,9 +1272,19 @@ def _dcp_online_lse_combine_single(
     wire: str = "bf16",
     fast_pairs: bool = False,
     w_uv: jax.Array | None = None,
+    uv_schedule: UvSchedule | None = None,
 ) -> jax.Array:
     tokens, num_heads, vdim = partial.shape
     uv = w_uv is not None
+    uv_sched = uv_schedule or UvSchedule()
+    relay = uv and uv_sched.relay_diag != 0
+    if relay:
+        assert uv_sched.relay_diag in (1, 2, 3), uv_sched
+    if relay and not relay_geometry_supported(tokens, num_heads, num_cores):
+        raise ValueError(
+            f"UvSchedule.relay_diag needs 4 chips and a live step of half a block: "
+            f"tokens={tokens}, heads={num_heads}, cores={num_cores}"
+        )
     if uv:
         # The kernel projects the latent partial itself; the exchange is in V.
         latent_dim, vdim = vdim, w_uv.shape[2]
@@ -1245,10 +1328,7 @@ def _dcp_online_lse_combine_single(
         if sized:
             live = jnp.clip(refs_list.pop(0)[0], 0, tokens)
             live_elems = live * local
-            step_tokens = (
-                max(1, -(-(tokens // TILE_ROWS) // MAX_LIVE_STEPS)) * TILE_ROWS
-            )
-            step_rows = step_tokens * local
+            step_rows = _live_step_rows(tokens, local)
             if q8 and step_rows % Q8_HEADER_ROWS != 0:
                 step_rows = (
                     (step_rows + Q8_HEADER_ROWS - 1) // Q8_HEADER_ROWS
@@ -1439,6 +1519,10 @@ def _dcp_online_lse_combine_single(
             refs_list = list(refs)
             me, my_lane, sizes, live_hdr_mask = pop_headers(refs_list)
             w_hbm: Any = refs_list.pop(2) if uv else None
+            relay_sems: Any = refs_list.pop() if relay else None
+            fin_hdr: Any = refs_list.pop() if relay else None
+            relay_out: Any = refs_list.pop() if relay else None
+            rin: Any = refs_list.pop() if relay else None
             uv_sem: Any = refs_list.pop() if uv else None
             uv_buf: Any = refs_list.pop() if uv else None
             pv_ref: Any = refs_list.pop() if uv else None
@@ -1570,6 +1654,23 @@ def _dcp_online_lse_combine_single(
                 else tuple(range(1, chips)) + (0,)
             )
             prefetch_mates = 1 if (q8 and use_fast_pairs) else min(2, chips)
+            # Mate blocks packed ahead of the Stage 1 merge that needs them.
+            mate_lead = prefetch_mates
+            uv_depth = 2
+            if uv:
+                if uv_sched.hop_order is not None:
+                    assert sorted(uv_sched.hop_order) == list(range(1, chips))
+                    hop_order = tuple(uv_sched.hop_order) + (0,)
+                prefetch_mates = min(uv_sched.prefetch_mates, chips)
+                mate_lead = min(uv_sched.mate_lead, prefetch_mates)
+                uv_depth = uv_sched.uv_depth
+            relay_h0_rows = min(part_rows, -(-n_chunks // 2) * LANES)
+
+            def step_chip(step: int) -> jax.Array:
+                """The chip whose head block step `step` merges and sends."""
+                if relay:
+                    return lax.bitwise_xor(chip, uv_sched.relay_masks[step])
+                return lax.rem(chip + hop_order[step], chips)
 
             # w_uv: the head blocks are projected into `pv_ref` in the order the
             # schedule below first reads them (mate blocks as they are packed,
@@ -1593,19 +1694,19 @@ def _dcp_online_lse_combine_single(
             if uv:
                 uv_order = [("mate", s_pre) for s_pre in range(prefetch_mates)]
                 for s in range(chips):
-                    if s + prefetch_mates < chips:
-                        uv_order.append(("mate", s + prefetch_mates))
+                    if prefetch_mates <= s + mate_lead < chips:
+                        uv_order.append(("mate", s + mate_lead))
                     uv_order.append(("own", s))
                 for kind, step in uv_order:
-                    to_u = lax.rem(chip + hop_order[step], chips)
+                    to_u = step_chip(step)
                     side = mate_p if kind == "mate" else parity
                     uv_heads.append(pl.multiple_of((2 * to_u + side) * local, 8))
 
             def uv_copy(i: int):
                 return pltpu.make_async_copy(
                     w_hbm.at[pl.ds(uv_heads[i], local)],
-                    uv_buf.at[i % 2],
-                    uv_sem.at[i % 2],
+                    uv_buf.at[i % uv_depth],
+                    uv_sem.at[i % uv_depth],
                 )
 
             def project_next(kind: str, step: int):
@@ -1617,18 +1718,20 @@ def _dcp_online_lse_combine_single(
                 p_htc = jnp.swapaxes(part_ref[:, pl.ds(h0, local), :], 0, 1)
                 outs = [
                     jnp.dot(
-                        p_htc[j], uv_buf[i % 2, j], preferred_element_type=jnp.float32
+                        p_htc[j],
+                        uv_buf[i % uv_depth, j],
+                        preferred_element_type=jnp.float32,
                     ).astype(jnp.bfloat16)
                     for j in range(local)
                 ]
                 pv_ref[lax.div(h0, local)] = jnp.swapaxes(
                     jnp.stack(outs, axis=0), 0, 1
                 )
-                if i + 2 < len(uv_order):
-                    uv_copy(i + 2).start()
+                if i + uv_depth < len(uv_order):
+                    uv_copy(i + uv_depth).start()
 
             if uv:
-                for i in range(min(2, len(uv_order))):
+                for i in range(min(uv_depth, len(uv_order))):
                     uv_copy(i).start()
 
             def push_mate_step(s: int, to: jax.Array, part_sz: int):
@@ -1782,10 +1885,10 @@ def _dcp_online_lse_combine_single(
                     for s_pre in range(prefetch_mates):
                         if uv:
                             project_next("mate", s_pre)
-                        pack_mate_block(lax.rem(chip + hop_order[s_pre], chips))
+                        pack_mate_block(step_chip(s_pre))
                     wait_barrier(bsem, peer_id, barrier2_sem)
                     for s_pre in range(prefetch_mates):
-                        launch_mate(s_pre, lax.rem(chip + hop_order[s_pre], chips))
+                        launch_mate(s_pre, step_chip(s_pre))
                 else:
                     p_qctld = pltpu.einshape(
                         "t(cql)d->qc(tl)d", part_ref[...], c=chips, q=2, l=local
@@ -1858,6 +1961,248 @@ def _dcp_online_lse_combine_single(
                         parity == 0, b_even, b_odd
                     )
 
+
+            def relay_stage1():
+                """Stage 1 with the diagonal chip's block relayed (UvSchedule.relay_diag).
+
+                Steps merge, in order, the blocks of the diagonal chip (D role:
+                its first-half rows go to the x neighbour, the rest to the y
+                neighbour), of the x and y neighbours (the half each receives
+                directly), then this chip's own block. Each neighbour's other half
+                is merged with the diagonal's half it relays before it is sent.
+                """
+                x_chip = lax.bitwise_xor(chip, uv_sched.relay_masks[1])
+                y_chip = lax.bitwise_xor(chip, uv_sched.relay_masks[2])
+                h_rows = (relay_h0_rows, part_rows - relay_h0_rows)
+                h_row0 = (0, relay_h0_rows)
+                h_chunks = (
+                    (0, relay_h0_rows // LANES),
+                    (relay_h0_rows // LANES, n_chunks),
+                )
+                rsem = relay_sems  # [rin x, rin y, fin (x,h0), (x,h1), (y,h0), (y,h1)]
+                # Half 1 holds live rows only when the live DMA size is the full
+                # block (relay_h0_rows is the live-size step: see relay_supported).
+                h1_live = None
+                if sizes is not None:
+                    for part_sz, taken in sizes:
+                        if part_sz > relay_h0_rows:
+                            h1_live = taken if h1_live is None else h1_live | taken
+
+                def when_live(half: int, fn):
+                    if half == 1 and sizes is not None:
+                        pl.when(h1_live)(fn)
+                    else:
+                        fn()
+
+                def piece_views(blk, hdr, half: int):
+                    return (
+                        hdr,
+                        blk.at[pl.ds(HEADER_ROWS + h_row0[half], h_rows[half])],
+                    )
+
+                sent: list[tuple[Any, Any, int]] = []
+
+                def push_piece(src_blk, half: int, dst_blk, dst_hdr, sem, to_chip):
+                    src_hdr = src_blk.at[pl.ds(0, HEADER_ROWS)]
+                    sh, sd = piece_views(src_blk, src_hdr, half)
+                    dh, dd = piece_views(dst_blk, dst_hdr, half)
+
+                    def go():
+                        for src, dst in ((sh, dh), (sd, dd)):
+                            pltpu.make_async_remote_copy(
+                                src_ref=src,
+                                dst_ref=dst,
+                                send_sem=s1,
+                                recv_sem=sem,
+                                device_id=peer_id(2 * to_chip + parity),
+                                device_id_type=MESH,
+                            ).start()
+
+                    when_live(half, go)
+                    sent.append((sh, sd, half))
+
+                def wait_piece(blk, hdr, half: int, sem):
+                    def go():
+                        for v in piece_views(blk, hdr, half):
+                            wait_bytes_of(v, sem)
+
+                    when_live(half, go)
+
+                def merge_into(srcs, hdrs, store, chunks):
+                    """LSE merge of the rows of `chunks` of the blocks `srcs`
+                    (callables row0, rows -> f32), headers `hdrs` (int16)."""
+                    if len(srcs) == 2:
+                        l_out, wa_hdr, wb_hdr = _two_block_lse_weights(
+                            hdrs[0], hdrs[1], live_hdr_mask
+                        )
+                        w_hdrs = [wa_hdr, wb_hdr]
+                    else:
+                        lses = []
+                        for h in hdrs:
+                            lk = pltpu.bitcast(h, jnp.float32)
+                            if live_hdr_mask is not None:
+                                lk = jnp.where(live_hdr_mask, lk, -jnp.inf)
+                            lses.append(lk)
+                        l_out = None
+                        w_hdrs = _n_slot_weight_headers(lses)
+                    trs = _transpose_weight_headers(w_hdrs, used_blocks)
+                    for c_idx in range(*chunks):
+                        w_cs = [_chunk_weight_col(trs, k, c_idx) for k in range(len(srcs))]
+                        c_row0 = c_idx * LANES
+                        c_rows = min(LANES, part_rows - c_row0)
+                        for off_o, r_outer, r_inner in _tile_steps(
+                            c_rows, local, HEADER_ROWS
+                        ):
+                            subs = []
+                            for sub in range(0, r_outer, r_inner):
+                                r_sub = off_o + sub
+                                r_off = c_row0 + r_sub
+                                acc = None
+                                for k, src in enumerate(srcs):
+                                    wk = w_cs[k][r_sub : r_sub + r_inner]
+                                    term = jnp.where(
+                                        wk > 0.0, src(r_off, r_inner) * wk, 0.0
+                                    )
+                                    acc = term if acc is None else acc + term
+                                subs.append(acc.astype(jnp.bfloat16))
+                            store(c_row0 + off_o, r_outer, subs)
+                    return l_out
+
+                def block_rows_f32(blk):
+                    return lambda r0, n: pltpu.bitcast(
+                        blk[pl.ds(HEADER_ROWS + r0, n), :], jnp.bfloat16
+                    ).astype(jnp.float32)
+
+                def store_block(blk):
+                    def store(r0, n, subs):
+                        tile = jnp.concatenate(subs, axis=0) if len(subs) > 1 else subs[0]
+                        blk[pl.ds(HEADER_ROWS + r0, n), :] = pltpu.bitcast(
+                            tile, jnp.int16
+                        )
+
+                    return store
+
+                def stage0_merge(s: int, to, dst_blk):
+                    """Own projected block of chip `to` + mate's block -> dst."""
+                    h_own = pl.multiple_of((2 * to + parity) * local, 8)
+
+                    def own_rows(r0, n):
+                        return pltpu.einshape(
+                            "tld->(tl)d",
+                            head_block(h_own, pl.ds(r0 // local, n // local)),
+                        ).astype(jnp.float32)
+
+                    l_out = merge_into(
+                        [own_rows, block_rows_f32(mate_recv.at[to])],
+                        [
+                            read_own_hdr(to),
+                            mate_recv[to, pl.ds(0, HEADER_ROWS), pl.ds(0, hdr_cols)],
+                        ],
+                        store_block(dst_blk),
+                        (0, n_chunks),
+                    )
+                    dst_blk[pl.ds(0, HEADER_ROWS), pl.ds(0, hdr_cols)] = pltpu.bitcast(
+                        l_out, jnp.int16
+                    )
+
+                fin = (chip_recv.at[0], chip_recv.at[1])  # from x, from y
+                own_blk = chip_recv.at[2]
+                blk_d, blk_x, blk_y = own_half.at[0], own_half.at[1], own_half.at[2]
+                merged = (blk_d, blk_x, blk_y, own_blk)
+                for s in range(chips):
+                    if prefetch_mates <= s + mate_lead < chips:
+                        s_nxt = s + mate_lead
+                        to_nxt = step_chip(s_nxt)
+                        project_next("mate", s_nxt)
+                        pack_mate_block(to_nxt)
+                        launch_mate(s_nxt, to_nxt)
+                    to = step_chip(s)
+                    project_next("own", s)
+                    wait_blocks(mate_recv, r0.at[s], 1)
+                    stage0_merge(s, to, merged[s])
+                    if s == 0:  # D role: half 0 to the x neighbour, half 1 to y
+                        for half, to_chip in ((0, x_chip), (1, y_chip)):
+                            push_piece(blk_d, half, rin.at[half], rin.at[half, pl.ds(0, HEADER_ROWS)], rsem.at[half], to_chip)
+                    elif s == 1:  # direct half 0 to the x neighbour (its fin from-x)
+                        push_piece(blk_x, 0, fin[0], fin_hdr.at[0], rsem.at[2], x_chip)
+                    elif s == 2:  # direct half 1 to the y neighbour (its fin from-y)
+                        push_piece(blk_y, 1, fin[1], fin_hdr.at[3], rsem.at[5], y_chip)
+                        # Relays: the x neighbour's half 1 is mine + the diagonal's
+                        # (relayed to me by y), the y neighbour's half 0 is mine +
+                        # the diagonal's (relayed to me by x).
+                        for half, blk, to_chip, fin_k, f_hdr, f_sem in (
+                            (1, blk_x, x_chip, 0, 1, 3),
+                            (0, blk_y, y_chip, 1, 2, 4),
+                        ):
+                            wait_piece(rin.at[half], rin.at[half, pl.ds(0, HEADER_ROWS)], half, rsem.at[half])
+
+                            def relay_merge(half=half, blk=blk):
+                                l_out = merge_into(
+                                    [block_rows_f32(blk), block_rows_f32(rin.at[half])],
+                                    [
+                                        blk[pl.ds(0, HEADER_ROWS), pl.ds(0, hdr_cols)],
+                                        rin[half, pl.ds(0, HEADER_ROWS), pl.ds(0, hdr_cols)],
+                                    ],
+                                    store_block(relay_out.at[half]),
+                                    h_chunks[half],
+                                )
+                                relay_out[half, pl.ds(0, HEADER_ROWS), pl.ds(0, hdr_cols)] = (
+                                    pltpu.bitcast(l_out, jnp.int16)
+                                )
+
+                            when_live(half, relay_merge)
+                            push_piece(relay_out.at[half], half, fin[fin_k], fin_hdr.at[f_hdr], rsem.at[f_sem], to_chip)
+
+                # Final: own + from-x + from-y per half (from-x carries x's own
+                # half 0 and the x-relayed half 1; from-y the other way round).
+                out_dst = out_ref if out_vmem else v_out
+                for half, hx, hy, sx, sy in ((0, 0, 2, 2, 4), (1, 1, 3, 3, 5)):
+                    wait_piece(fin[0], fin_hdr.at[hx], half, rsem.at[sx])
+                    wait_piece(fin[1], fin_hdr.at[hy], half, rsem.at[sy])
+
+                    def store_out(r0, n, subs):
+                        tile = jnp.concatenate(subs, axis=0) if len(subs) > 1 else subs[0]
+                        out_dst[pl.ds(r0 // local, n // local), :, :] = pltpu.einshape(
+                            "(tl)d->tld", tile, t=n // local, l=local
+                        )
+
+                    merge_into(
+                        [block_rows_f32(own_blk), block_rows_f32(fin[0]), block_rows_f32(fin[1])],
+                        [
+                            own_blk[pl.ds(0, HEADER_ROWS), pl.ds(0, hdr_cols)],
+                            fin_hdr[hx, :, pl.ds(0, hdr_cols)],
+                            fin_hdr[hy, :, pl.ds(0, hdr_cols)],
+                        ],
+                        store_out,
+                        h_chunks[half],
+                    )
+
+                # Drain: every mate block and every piece sent.
+                if sizes is None:
+                    wait_bytes_of(span_blocks(mate_recv, chips, part_rows), s0)
+                else:
+                    for part_sz, taken in sizes:
+
+                        @pl.when(taken)
+                        def _(part_sz=part_sz):
+                            wait_bytes_of(span_blocks(mate_recv, chips, part_sz), s0)
+                for sh, sd, half in sent:
+
+                    def drain_piece(sh=sh, sd=sd):
+                        wait_bytes_of(sh, s1)
+                        wait_bytes_of(sd, s1)
+
+                    when_live(half, drain_piece)
+                if not out_vmem:
+                    out_cp = pltpu.make_async_copy(v_out, out_ref, out_sem)
+                    out_cp.start()
+                    out_cp.wait()
+
+            if relay:
+                relay_stage1()
+                assert uv_next[0] == len(uv_order), (uv_next[0], uv_order)
+                return
+
             # Stage 1 (pipelined): as each mate block lands, combine in f32
             # in 32-row sub-tiles (keeping live f32 tiles within physical VREGs)
             # and immediately push over ICI to `2*to+parity`.
@@ -1870,9 +2215,9 @@ def _dcp_online_lse_combine_single(
                 if (
                     use_fast_pairs
                     and (direct_head_slice or chip_head_slice)
-                    and s + prefetch_mates < chips
+                    and prefetch_mates <= s + mate_lead < chips
                 ):
-                    s_nxt = s + prefetch_mates
+                    s_nxt = s + mate_lead
                     to_nxt = lax.rem(chip + hop_order[s_nxt], chips)
                     if uv:
                         project_next("mate", s_nxt)
@@ -2531,8 +2876,16 @@ def _dcp_online_lse_combine_single(
         scratch = [
             *scratch,
             pltpu.VMEM((num_cores, tokens, local, vdim), jnp.bfloat16),  # pv_ref
-            pltpu.VMEM((2, local, latent_dim, vdim), w_uv.dtype),  # W_UV blocks
-            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.VMEM((uv_sched.uv_depth, local, latent_dim, vdim), w_uv.dtype),
+            pltpu.SemaphoreType.DMA((uv_sched.uv_depth,)),
+        ]
+    if relay:
+        scratch = [
+            *scratch,
+            pltpu.VMEM((2, block_rows, vdim), jnp.int16),  # relayed halves in
+            pltpu.VMEM((2, block_rows, vdim), jnp.int16),  # relay merges out
+            pltpu.VMEM((4, HEADER_ROWS, vdim), jnp.int16),  # final piece headers
+            pltpu.SemaphoreType.DMA((6,)),
         ]
 
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
@@ -2554,6 +2907,7 @@ def _dcp_online_lse_combine_single(
         + ("_live" if sized else "")
         + ("_ov" if out_vmem else "")
         + ("_uv" if uv else "")
+        + ("_rl" if relay else "")
         + name_suffix
     )
     return pl.pallas_call(
@@ -2592,6 +2946,7 @@ def dcp_online_lse_combine(
     wire: str = "bf16",
     fast_pairs: bool = False,
     w_uv: jax.Array | None = None,
+    uv_schedule: UvSchedule | None = None,
 ) -> jax.Array:
     """Combine ``partial`` ``bf16[T, H, D]`` and ``lse`` ``f32[T, H]`` across
     ``num_cores`` ranks of ``axis`` into ``bf16[T, H // num_cores, D]`` inside a
@@ -2661,6 +3016,7 @@ def dcp_online_lse_combine(
             wire=wire,
             fast_pairs=fast_pairs,
             w_itemsize=w_uv.dtype.itemsize,
+            uv_schedule=uv_schedule,
         ):
             raise ValueError(
                 f"Unsupported dcp_online_lse_combine w_uv geometry: "
@@ -2685,6 +3041,7 @@ def dcp_online_lse_combine(
             wire=wire,
             fast_pairs=fast_pairs,
             w_uv=w_uv,
+            uv_schedule=uv_schedule,
         )
     chunks = combine_token_chunks(
         tokens,

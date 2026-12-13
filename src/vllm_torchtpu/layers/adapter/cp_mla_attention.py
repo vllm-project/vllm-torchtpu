@@ -2311,7 +2311,7 @@ def prebuild_sized_merge(world: int) -> None:
 
 
 _ONLINE_COMBINE_OPS: dict[tuple, Any] = {}
-_DCP_CHIP_PAIRS_CACHE: dict[tuple, bool] = {}
+_DCP_CHIP_PAIRS_CACHE: dict[tuple, tuple[bool, int]] = {}
 
 
 def online_lse_combine_mode_requested() -> str:
@@ -2428,11 +2428,25 @@ def online_uv_combine_applies(
 
 def _dcp_chip_pairs_ok(mesh: Any, group: Any | None = None) -> bool:
     """Whether adjacent DCP ranks ``(2c, 2c + 1)`` share one physical TPU chip."""
+    return _dcp_chip_layout(mesh, group)[0]
+
+
+def _dcp_diag_xor(mesh: Any, group: Any | None = None) -> int:
+    """The DCP chip-index XOR naming each chip's diagonal (2-hop) peer on a
+    2x2 grid of 4 chip pairs (`detect_2x2_diag_xor`), else 0."""
+    return _dcp_chip_layout(mesh, group)[1]
+
+
+def _dcp_chip_layout(mesh: Any, group: Any | None = None) -> tuple[bool, int]:
+    """(chip pairs ok, diagonal XOR) of the DCP ranks, from the mesh devices'
+    coordinates or, without them, from every rank's local device."""
     from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME
     from vllm_torchtpu.kernels.experimental.moe_tp_decode.all_reduce import (
         check_chip_pairs,
+        detect_2x2_diag_xor,
     )
     from vllm_torchtpu.kernels.experimental.small_collectives.dcp_lse_combine import (
+        mesh_diag_xor,
         mesh_has_chip_pairs,
     )
 
@@ -2443,6 +2457,7 @@ def _dcp_chip_pairs_ok(mesh: Any, group: Any | None = None) -> bool:
         return cached
 
     ok = mesh_has_chip_pairs(mesh, DCP_AXIS_NAME)
+    diag = mesh_diag_xor(mesh, DCP_AXIS_NAME) if ok else 0
     if (
         not ok
         and group is not None
@@ -2470,15 +2485,17 @@ def _dcp_chip_pairs_ok(mesh: Any, group: Any | None = None) -> bool:
             try:
                 check_chip_pairs(places)
                 ok = True
+                diag = detect_2x2_diag_xor(places)
             except ValueError:
                 ok = False
         if torch.distributed.get_world_size() > int(group.world_size):
-            all_lanes: list[Any] = [False] * torch.distributed.get_world_size()
-            torch.distributed.all_gather_object(all_lanes, ok)
-            ok = all(bool(v) for v in all_lanes)
+            all_lanes: list[Any] = [None] * torch.distributed.get_world_size()
+            torch.distributed.all_gather_object(all_lanes, (ok, diag))
+            ok = all(bool(v[0]) for v in all_lanes)
+            diag = diag if all(v[1] == diag for v in all_lanes) else 0
 
-    _DCP_CHIP_PAIRS_CACHE[cache_key] = ok
-    return ok
+    _DCP_CHIP_PAIRS_CACHE[cache_key] = (ok, diag)
+    return ok, diag
 
 
 def _resolve_online_combine_mode(mesh: Any, group: Any | None = None) -> str:
@@ -2522,9 +2539,11 @@ def _ensure_online_lse_combine_op(
     from vllm_torchtpu.distributed.sharded_jax_op import sharded_jax_op
     from vllm_torchtpu.kernels.experimental.small_collectives.dcp_lse_combine import (
         MAX_SINGLE_PASS_TOKENS,
+        UvSchedule,
         dcp_online_lse_combine,
         online_lse_combine_supported,
         online_lse_combine_uv_supported,
+        relay_geometry_supported,
     )
 
     if group is None:
@@ -2541,6 +2560,11 @@ def _ensure_online_lse_combine_op(
     if mode != "pairs":
         wire = "bf16"
         fast_pairs = False
+    relay_diag = (
+        _dcp_diag_xor(mesh, group)
+        if envs.TPU_DCP_ONLINE_LSE_COMBINE_RELAY and mode == "pairs" and world == 8
+        else 0
+    )
 
     lane_axes = tuple(a for a in mesh.axis_names if a != DCP_AXIS_NAME)
     assert len(lane_axes) <= 1, mesh.axis_names
@@ -2561,6 +2585,7 @@ def _ensure_online_lse_combine_op(
         wire,
         fast_pairs,
         uv,
+        relay_diag,
     )
     cached = _ONLINE_COMBINE_OPS.get(key)
     if cached is not None:
@@ -2574,6 +2599,11 @@ def _ensure_online_lse_combine_op(
             # projects it under the exchange where its schedule can (one call,
             # the bf16 pairs fast path), else the projection runs first.
             tokens, heads, latent = o.shape
+            uv_schedule = UvSchedule(
+                relay_diag=relay_diag
+                if relay_geometry_supported(tokens, heads, world)
+                else 0
+            )
             if online_lse_combine_uv_supported(
                 tokens,
                 heads,
@@ -2585,6 +2615,7 @@ def _ensure_online_lse_combine_op(
                 wire=wire,
                 fast_pairs=fast_pairs,
                 w_itemsize=w.dtype.itemsize,
+                uv_schedule=uv_schedule,
             ):
                 return dcp_online_lse_combine(
                     o,
@@ -2601,6 +2632,7 @@ def _ensure_online_lse_combine_op(
                     wire=wire,
                     fast_pairs=fast_pairs,
                     w_uv=w,
+                    uv_schedule=uv_schedule,
                 )
             project = (
                 fused_project_uv_vmem

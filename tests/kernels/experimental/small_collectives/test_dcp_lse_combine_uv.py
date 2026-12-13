@@ -18,7 +18,9 @@ The interpreter cases run DCP8 (8 virtual CPU devices) with the race detector
 on and compare every output bit against ``fused_project_uv_vmem`` followed by
 the V-space combine on the same inputs (empty-shard NaN partials, dead rows
 past the live count). A W_UV with its head blocks rotated is the positive
-control. The TPU v7x cases compile the kernel deviceless.
+control. The relayed Stage 1 (``UvSchedule.relay_diag``) is checked against a
+float64 oracle for every diagonal XOR. The TPU v7x cases compile the kernel
+deviceless.
 """
 
 from __future__ import annotations
@@ -92,6 +94,33 @@ def _inputs(tokens: int, live: int, seed: int):
     return part, lse, w
 
 
+def _oracle_f64(part, lse, w, live):
+    """float64 LSE combine of the projected partials, per core ``[T, local, V]``."""
+    p = np.nan_to_num(part.astype(np.float64))
+    pv = np.einsum("nthc,hcv->nthv", p, w.astype(np.float64))
+    lf = lse.astype(np.float64)
+    lf[:, live:] = -np.inf
+    fin = np.isfinite(lf)
+    mx = np.max(np.where(fin, lf, -np.inf), axis=0)
+    ex = np.where(fin, np.exp(lf - np.where(np.isfinite(mx), mx, 0.0)), 0.0)
+    den = ex.sum(axis=0)
+    wgt = np.where(den > 0, ex / np.where(den > 0, den, 1.0), 0.0)
+    out = (wgt[..., None] * pv).sum(axis=0)
+    return out.reshape(out.shape[0], WORLD, LOCAL, VDIM).transpose(1, 0, 2, 3)
+
+
+def test_relay_geometry():
+    heads = WORLD * LOCAL
+    for tokens in (32, 48, 64, 80, 96):
+        assert comb.relay_geometry_supported(tokens, heads, WORLD)
+        assert comb.online_lse_combine_uv_supported(
+            tokens, heads, WORLD, LATENT, VDIM, fast_pairs=True,
+            uv_schedule=comb.UvSchedule(relay_diag=3),
+        )
+    assert not comb.relay_geometry_supported(16, heads, WORLD)  # one row chunk
+    assert not comb.relay_geometry_supported(96, 2 * heads, 2 * WORLD)  # 8 chips
+
+
 def _run_worker() -> dict:
     flags = os.environ.get("XLA_FLAGS", "")
     env = dict(
@@ -119,9 +148,23 @@ def worker_results():
 def test_interpret_fused_projection_bitwise_and_race_free(worker_results):
     for key, case in sorted(worker_results["cases"].items()):
         assert case["bitwise"], (key, case)
+        assert case["bitwise_old_order"], (key, case)
         assert not case["races"], (key, case)
         assert case["nan"] == 0, (key, case)
     assert not worker_results["rotated_w"]["bitwise"]
+
+
+def test_interpret_relay_matches_the_oracle_and_race_free(worker_results):
+    """Each relayed half takes one extra bf16 rounding: its error to the float64
+    oracle stays within 1.25x of the direct exchange's; dead rows are 0; a
+    rotated W_UV (a head block projected with another head's weights) or a
+    dropped relay half fails the same bound."""
+    for key, case in sorted(worker_results["relay"].items()):
+        assert not case["races"] and case["nan"] == 0, (key, case)
+        assert case["dead_nonzero"] == 0, (key, case)
+        assert case["rel_l2"] < 1.25 * case["direct_rel_l2"], (key, case)
+    rot = worker_results["relay_rotated_w"]
+    assert rot["rel_l2"] > 10 * rot["direct_rel_l2"], rot
 
 
 @pytest.mark.parametrize("tokens", [48, 96])
@@ -189,6 +232,14 @@ def _worker_main():
     def fused(p, ls, w, r, lv):
         return comb.dcp_online_lse_combine(p, ls, rank=r, live_tokens=lv, w_uv=w, **kw)
 
+    def scheduled(sched):
+        def f(p, ls, w, r, lv):
+            return comb.dcp_online_lse_combine(
+                p, ls, rank=r, live_tokens=lv, w_uv=w, uv_schedule=sched, **kw
+            )
+
+        return f
+
     def split(p, ls, w, r, lv):
         pv = project_uv.fused_project_uv_vmem(p, w, None, interpret=True)
         return comb.dcp_online_lse_combine(pv, ls, rank=r, live_tokens=lv, **kw)
@@ -220,21 +271,48 @@ def _worker_main():
             out = np.asarray(jax.block_until_ready(fn(*args))).astype(np.float32)
         return out, bool(interpret_pallas_call.races.races_found)
 
-    cases = {}
-    for idx, (tokens, live) in enumerate(CASES):
+    def rel_l2(out, ref):
+        o = out.reshape(ref.shape).astype(np.float64)
+        return float(np.linalg.norm(o - ref) / np.linalg.norm(ref))
+
+    cases, relay = {}, {}
+    old_order = scheduled(comb.UvSchedule(mate_lead=2))
+    for idx, (tokens, live) in enumerate(CASES + ((96, 40),)):
         part, lse, w = _inputs(tokens, live, seed=idx)
         got, races = run(fused, part, lse, w, live)
         want, _ = run(split, part, lse, w, live)
+        old, _ = run(old_order, part, lse, w, live)
         cases[f"t{tokens}_live{live}"] = {
             "bitwise": bool(np.array_equal(got, want, equal_nan=True)),
+            "bitwise_old_order": bool(np.array_equal(got, old, equal_nan=True)),
             "races": races,
             "nan": int(np.isnan(got).sum()),
         }
+        ref = _oracle_f64(part, lse, w, live)
+        for diag in (1, 2, 3):
+            rl, rl_races = run(scheduled(comb.UvSchedule(relay_diag=diag)), part, lse, w, live)
+            rl4 = rl.reshape(ref.shape)
+            relay[f"t{tokens}_live{live}_d{diag}"] = {
+                "races": rl_races,
+                "nan": int(np.isnan(rl).sum()),
+                "dead_nonzero": int((rl4[:, live:] != 0).sum()),
+                "rel_l2": rel_l2(rl, ref),
+                "direct_rel_l2": rel_l2(got, ref),
+            }
     part, lse, w = _inputs(96, 91, seed=0)
     got, _ = run(fused, part, lse, np.roll(w, LOCAL, axis=0), 91)
     want, _ = run(split, part, lse, w, 91)
     rotated = {"bitwise": bool(np.array_equal(got, want, equal_nan=True))}
-    print("RESULT " + json.dumps({"cases": cases, "rotated_w": rotated}), flush=True)
+    ref = _oracle_f64(part, lse, w, 91)
+    rl, _ = run(scheduled(comb.UvSchedule(relay_diag=3)), part, lse, np.roll(w, LOCAL, axis=0), 91)
+    relay_rot = {"rel_l2": rel_l2(rl, ref), "direct_rel_l2": rel_l2(want, ref)}
+    print(
+        "RESULT "
+        + json.dumps(
+            {"cases": cases, "rotated_w": rotated, "relay": relay, "relay_rotated_w": relay_rot}
+        ),
+        flush=True,
+    )
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["worker8"]:
