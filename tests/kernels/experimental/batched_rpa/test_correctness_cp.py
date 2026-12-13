@@ -219,6 +219,8 @@ _MIXED_ENGINE_SEQ_LENS = [
     (129, 129),  # Q tile boundary cross (128 + 1)
     (513, 513),  # multiple Q tiles with unaligned tail
 ]
+# Its decode sequences: one new token after a context.
+_DECODE_SEQ_LENS = [(q, kv) for q, kv in _MIXED_ENGINE_SEQ_LENS if q == 1 < kv]
 
 
 @jtu.with_config(jax_numpy_dtype_promotion="standard")
@@ -232,6 +234,7 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
         rtol: float = 1e-1,
         atol: float = 1e-1,
         skip_empty_mixed: bool = False,
+        decode_end: int = 0,
     ):
         use_seq_on_lane = kv_layout == configs.KVLayout.SEQ_ALONG_LANE
         _new_tokens_only_kwargs = {
@@ -316,7 +319,9 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
         cu_q_lens = jnp.pad(cu_q_lens, (0, max_num_seq + 1 - cu_q_lens.shape[0]))
         kv_lens = jnp.array(kv_lens_list, dtype=jnp.int32)
         kv_lens = jnp.pad(kv_lens, (0, max_num_seq - kv_lens.shape[0]))
-        distribution = jnp.array([0, 0, len(seq_lens)], dtype=jnp.int32)
+        # [decode end, prefill-only end, mixed end]: the sequences before
+        # decode_end decode, the rest are mixed.
+        distribution = jnp.array([decode_end, decode_end, len(seq_lens)], jnp.int32)
         q_lens = np.array([q_len for q_len, _ in seq_lens], dtype=np.int32)
         q_lens = np.pad(q_lens, (0, max_num_seq - q_lens.shape[0]))
         # Pre-populate the prefix (context) in the kv_cache.
@@ -554,9 +559,8 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
         num_heads: tuple[int, int],
         kv_layout: configs.KVLayout,
     ):
-        seq_lens = _MIXED_ENGINE_SEQ_LENS
         self._test_two_phase_attention_mixed_engine(
-            seq_lens=seq_lens,
+            seq_lens=_MIXED_ENGINE_SEQ_LENS,
             cp_group_size=cp_group_size,
             num_heads=num_heads,
             kv_layout=kv_layout,
@@ -567,18 +571,21 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
             configs.KVLayout.HEAD_ALONG_SUBLANE,
             configs.KVLayout.SEQ_ALONG_LANE,
         ],
+        decode_only=[False, True],
     )
     def test_two_phase_attention_mixed_engine_skip_empty_mixed(
-        self, kv_layout: configs.KVLayout
+        self, kv_layout: configs.KVLayout, decode_only: bool
     ):
-        """Both DCP passes with skip_empty_mixed: MIXED runs under its cond."""
-        seq_lens = _MIXED_ENGINE_SEQ_LENS
+        """Both DCP passes with skip_empty_mixed: MIXED runs under its cond,
+        which passes through when every sequence decodes."""
+        seq_lens = _DECODE_SEQ_LENS if decode_only else _MIXED_ENGINE_SEQ_LENS
         self._test_two_phase_attention_mixed_engine(
             seq_lens=seq_lens,
             cp_group_size=2,
             num_heads=(4, 2),
             kv_layout=kv_layout,
             skip_empty_mixed=True,
+            decode_end=len(seq_lens) if decode_only else 0,
         )
 
     @parameterized.product(
