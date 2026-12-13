@@ -178,32 +178,51 @@ def _quant_rows_bf16(y, q_max: float, quant_dtype):
     return v.astype(quant_dtype), scale_f
 
 
+def _dmajor_head(x, c, s, *, rope_dim, q_max, quant_dtype):
+    """One head of the "dmajor" body: `rope_rows` and `_quant_rows_bf16`'s ops,
+    in the same order on the same bf16 values, on the head's transposed
+    ``[D, tT]`` tile ``x``. Returns ``(q8 [tT, D], scale f32 [1, tT])``."""
+    half = rope_dim // 2
+    recip = jnp.bfloat16(float(ml_dtypes.bfloat16(1.0 / q_max)))
+    rot = jnp.concatenate([x[half:rope_dim], x[:half], x[rope_dim:]], axis=0)
+    y = x * c + rot * s
+    amax = jnp.max(jnp.abs(y), axis=0, keepdims=True)
+    scale = amax * recip
+    scale_f = scale.astype(jnp.float32)
+    inv = (jnp.float32(1.0) / scale_f).astype(jnp.bfloat16)
+    inv = jnp.where(scale == 0, jnp.bfloat16(0), inv)
+    v = jnp.clip(y * inv, jnp.bfloat16(-q_max), jnp.bfloat16(q_max))
+    return v.T.astype(quant_dtype), scale_f
+
+
+def _dmajor_slices(c_ref, s_ref):
+    """``(rows, C^T, S^T)`` of every `DMAJOR_SUB_TOKENS` slice of the block."""
+    out = []
+    for j in range(c_ref.shape[0] // DMAJOR_SUB_TOKENS):
+        rows = pl.ds(j * DMAJOR_SUB_TOKENS, DMAJOR_SUB_TOKENS)
+        out.append((rows, c_ref[rows, :].T, s_ref[rows, :].T))
+    return out
+
+
+def _dmajor_store(q_ref, scale_ref, rows, qs, scales):
+    q_ref[rows] = jnp.stack(qs, axis=0).transpose(1, 0, 2)
+    scale_ref[rows, :] = jnp.concatenate(scales, axis=0).T
+
+
 def _dmajor_kernel(
     x_ref, c_ref, s_ref, q_ref, scale_ref, *, n_head, head_dim, rope_dim, q_max
 ):
-    """The "dmajor" body: `rope_rows` and `_quant_rows_bf16`'s ops, in the same
-    order on the same bf16 values, on each head's transposed [D, tT] tile; one
-    `DMAJOR_SUB_TOKENS` slice of the block at a time."""
-    half = rope_dim // 2
-    recip = jnp.bfloat16(float(ml_dtypes.bfloat16(1.0 / q_max)))
-    for j in range(x_ref.shape[0] // DMAJOR_SUB_TOKENS):
-        rows = pl.ds(j * DMAJOR_SUB_TOKENS, DMAJOR_SUB_TOKENS)
-        c, s = c_ref[rows, :].T, s_ref[rows, :].T
+    """The "dmajor" body, one `DMAJOR_SUB_TOKENS` slice of the block at a time."""
+    for rows, c, s in _dmajor_slices(c_ref, s_ref):
         qs, scales = [], []
         for h in range(n_head):
             x = x_ref[rows, h * head_dim : (h + 1) * head_dim].T
-            rot = jnp.concatenate([x[half:rope_dim], x[:half], x[rope_dim:]], axis=0)
-            y = x * c + rot * s
-            amax = jnp.max(jnp.abs(y), axis=0, keepdims=True)
-            scale = amax * recip
-            scale_f = scale.astype(jnp.float32)
-            inv = (jnp.float32(1.0) / scale_f).astype(jnp.bfloat16)
-            inv = jnp.where(scale == 0, jnp.bfloat16(0), inv)
-            v = jnp.clip(y * inv, jnp.bfloat16(-q_max), jnp.bfloat16(q_max))
-            qs.append(v.T.astype(q_ref.dtype))
-            scales.append(scale_f)
-        q_ref[rows] = jnp.stack(qs, axis=0).transpose(1, 0, 2)
-        scale_ref[rows, :] = jnp.concatenate(scales, axis=0).T
+            q, scale = _dmajor_head(
+                x, c, s, rope_dim=rope_dim, q_max=q_max, quant_dtype=q_ref.dtype
+            )
+            qs.append(q)
+            scales.append(scale)
+        _dmajor_store(q_ref, scale_ref, rows, qs, scales)
 
 
 def _kernel(
@@ -400,3 +419,130 @@ def reference(
         y, numerics, float(jnp.finfo(quant_dtype).max), quant_dtype, rnd=_bf16_xla
     )
     return q8, scale[..., 0]
+
+
+# Output columns (two heads) per `wq_b` matmul in `indexer_qb_q_prep`: 256
+# fills the MXU width.
+QB_GROUP_COLS = 256
+# `wq_b` stays resident in VMEM (double-buffered by the pipeline).
+QB_MAX_WEIGHT_BYTES = 16 * 1024 * 1024
+
+
+def _qb_dmajor_kernel(
+    x_ref,
+    xs_ref,
+    w_ref,
+    ws_ref,
+    c_ref,
+    s_ref,
+    q_ref,
+    scale_ref,
+    y_ref,
+    *,
+    n_head,
+    head_dim,
+    rope_dim,
+    q_max,
+):
+    """`xla_prequantized_matmul` of the block (same dot, same f32 scale
+    products, bf16) into `y_ref`, then the "dmajor" body on it. The matmul of
+    head group g + 1 is issued before group g's body, so the MXU work and the
+    body's transposes overlap."""
+    groups = w_ref.shape[1] // QB_GROUP_COLS
+    heads_per_group = QB_GROUP_COLS // head_dim
+
+    def project(g):
+        cols = slice(g * QB_GROUP_COLS, (g + 1) * QB_GROUP_COLS)
+        acc = jnp.dot(x_ref[...], w_ref[:, cols], preferred_element_type=jnp.float32)
+        out = acc * xs_ref[...]
+        out = out * ws_ref[:, cols]
+        y_ref[:, cols] = out.astype(y_ref.dtype)
+
+    slices = _dmajor_slices(c_ref, s_ref)
+    qs = [[None] * n_head for _ in slices]
+    scales = [[None] * n_head for _ in slices]
+    project(0)
+    for g in range(groups):
+        if g + 1 < groups:
+            project(g + 1)
+        for j, (rows, c, s) in enumerate(slices):
+            for h in range(g * heads_per_group, (g + 1) * heads_per_group):
+                x = y_ref[rows, h * head_dim : (h + 1) * head_dim].T
+                qs[j][h], scales[j][h] = _dmajor_head(
+                    x, c, s, rope_dim=rope_dim, q_max=q_max, quant_dtype=q_ref.dtype
+                )
+    for j, (rows, _, _) in enumerate(slices):
+        _dmajor_store(q_ref, scale_ref, rows, qs[j], scales[j])
+
+
+def supports_qb_q_prep(
+    num_tokens: int, k: int, width: int, n_head: int, head_dim: int, rope_dim: int
+) -> bool:
+    """Whether `indexer_qb_q_prep` takes these shapes (fp8 `wq_b` [k, width])."""
+    return (
+        num_tokens % DMAJOR_SUB_TOKENS == 0
+        and width == n_head * head_dim
+        and width % QB_GROUP_COLS == 0
+        and QB_GROUP_COLS % head_dim == 0
+        and rope_dim < head_dim
+        and k % 128 == 0
+        and k * width <= QB_MAX_WEIGHT_BYTES // 2
+    )
+
+
+@functools.partial(jax.jit, static_argnames=("n_head", "rope_dim", "interpret"))
+def indexer_qb_q_prep(
+    x8: jax.Array,  # fp8 [T, k]: the quantized wq_b input
+    xs: jax.Array,  # f32 [T, 1]: its per-token scale
+    w8: jax.Array,  # fp8 [k, H*D]: wq_b
+    ws: jax.Array,  # f32 [H*D]: wq_b's per-channel scale
+    c: jax.Array,
+    s: jax.Array,
+    *,
+    n_head: int,
+    rope_dim: int,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """``indexer_q_prep(xla_prequantized_matmul(x8, xs, w8, ws), c, s)`` bit
+    for bit, in one kernel: the bf16 ``[T, H*D]`` projection never leaves
+    VMEM. See `supports_qb_q_prep` for the shapes it takes."""
+    num_tokens, k = x8.shape
+    width = w8.shape[1]
+    head_dim = c.shape[-1]
+    assert supports_qb_q_prep(num_tokens, k, width, n_head, head_dim, rope_dim)
+    # As "dmajor": a 512-token block from 2048 tokens up, 256 below.
+    bt = _block_tokens(num_tokens, 512 if num_tokens >= 2048 else 256)
+    quant_dtype = jnp.float8_e4m3fn
+    return pl.pallas_call(
+        functools.partial(
+            _qb_dmajor_kernel,
+            n_head=n_head,
+            head_dim=head_dim,
+            rope_dim=rope_dim,
+            q_max=float(jnp.finfo(quant_dtype).max),
+        ),
+        grid=(num_tokens // bt,),
+        in_specs=[
+            pl.BlockSpec((bt, k), lambda i: (i, 0)),
+            pl.BlockSpec((bt, 1), lambda i: (i, 0)),
+            pl.BlockSpec((k, width), lambda i: (0, 0)),
+            pl.BlockSpec((1, width), lambda i: (0, 0)),
+            pl.BlockSpec((bt, head_dim), lambda i: (i, 0)),
+            pl.BlockSpec((bt, head_dim), lambda i: (i, 0)),
+        ],
+        out_specs=[
+            pl.BlockSpec((bt, n_head, head_dim), lambda i: (i, 0, 0)),
+            pl.BlockSpec((bt, n_head), lambda i: (i, 0)),
+        ],
+        out_shape=[
+            jax.ShapeDtypeStruct((num_tokens, n_head, head_dim), quant_dtype),
+            jax.ShapeDtypeStruct((num_tokens, n_head), jnp.float32),
+        ],
+        scratch_shapes=[pltpu.VMEM((bt, width), jnp.bfloat16)],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=60 * 1024 * 1024,
+        ),
+        name=f"indexer_qb_qprep_h{n_head}_d{head_dim}_r{rope_dim}_b{bt}",
+        interpret=interpret,
+    )(x8, xs, w8, ws.reshape(1, width), c, s)

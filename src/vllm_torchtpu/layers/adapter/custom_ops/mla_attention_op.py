@@ -3095,6 +3095,21 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
 _qprep_ops: dict[tuple[int, int, int], Any] = {}
 
 
+def _indexer_qprep_jax(
+    q: jax.Array,
+    c: jax.Array,
+    s: jax.Array,
+    n_head: int,
+    rope_dim: int,
+    min_tokens: int,
+) -> tuple[jax.Array, jax.Array]:
+    from vllm_torchtpu.kernels import indexer_qprep
+
+    if q.shape[0] < min_tokens:
+        return indexer_qprep.reference(q, c, s, n_head=n_head, rope_dim=rope_dim)
+    return indexer_qprep.indexer_q_prep(q, c, s, n_head=n_head, rope_dim=rope_dim)
+
+
 def _get_indexer_qprep_op(n_head: int, rope_dim: int, min_tokens: int):
     """TPU_INDEXER_QPREP_FUSED: the torch op around `kernels.indexer_qprep`.
 
@@ -3106,12 +3121,9 @@ def _get_indexer_qprep_op(n_head: int, rope_dim: int, min_tokens: int):
     op = _qprep_ops.get(key)
     if op is not None:
         return op
-    from vllm_torchtpu.kernels import indexer_qprep
 
     def fn(q: jax.Array, c: jax.Array, s: jax.Array) -> tuple[jax.Array, jax.Array]:
-        if q.shape[0] < min_tokens:
-            return indexer_qprep.reference(q, c, s, n_head=n_head, rope_dim=rope_dim)
-        return indexer_qprep.indexer_q_prep(q, c, s, n_head=n_head, rope_dim=rope_dim)
+        return _indexer_qprep_jax(q, c, s, n_head, rope_dim, min_tokens)
 
     def fake(q, c, s):
         return (
@@ -3126,6 +3138,55 @@ def _get_indexer_qprep_op(n_head: int, rope_dim: int, min_tokens: int):
     op = pallas.jax_op(f"pallas::indexer_qprep_h{n_head}_r{rope_dim}_m{min_tokens}", fn)
     op.register_fake(fake)
     _qprep_ops[key] = op
+    return op
+
+
+_qb_qprep_ops: dict[tuple[int, int, int], Any] = {}
+
+
+def _get_indexer_qb_qprep_op(n_head: int, rope_dim: int, min_tokens: int):
+    """TPU_INDEXER_QB_QPREP_FUSED: `_get_indexer_qprep_op` of the indexer's
+    `prequantized_matmul` output, in one kernel
+    (`kernels.indexer_qprep.indexer_qb_q_prep`). Shapes that kernel does not
+    take run the two ops it replaces. Built at rebind, never under Dynamo."""
+    key = (n_head, rope_dim, min_tokens)
+    op = _qb_qprep_ops.get(key)
+    if op is not None:
+        return op
+    from vllm_torchtpu.kernels import indexer_qprep
+
+    def fn(
+        x_q: jax.Array,
+        x_scale: jax.Array,
+        w_q: jax.Array,
+        w_s: jax.Array,
+        c: jax.Array,
+        s: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        if x_q.shape[0] >= min_tokens and indexer_qprep.supports_qb_q_prep(
+            x_q.shape[0], x_q.shape[1], w_q.shape[1], n_head, c.shape[-1], rope_dim
+        ):
+            return indexer_qprep.indexer_qb_q_prep(
+                x_q, x_scale, w_q, w_s, c, s, n_head=n_head, rope_dim=rope_dim
+            )
+        q = _prequantized_matmul_jax(x_q, x_scale, w_q, w_s)
+        return _indexer_qprep_jax(q, c, s, n_head, rope_dim, min_tokens)
+
+    def fake(x_q, x_scale, w_q, w_s, c, s):
+        return (
+            torch.empty(
+                (x_q.shape[0], n_head, c.shape[-1]),
+                dtype=torch.float8_e4m3fn,
+                device=x_q.device,
+            ),
+            torch.empty((x_q.shape[0], n_head), dtype=torch.float32, device=x_q.device),
+        )
+
+    op = pallas.jax_op(
+        f"pallas::indexer_qb_qprep_h{n_head}_r{rope_dim}_m{min_tokens}", fn
+    )
+    op.register_fake(fake)
+    _qb_qprep_ops[key] = op
     return op
 
 
@@ -3184,6 +3245,8 @@ class VllmTPUIndexer(Indexer):
         )
         # pyrefly: ignore[bad-argument-type]
         indexer._qprep_op = None
+        # pyrefly: ignore[bad-argument-type]
+        indexer._qb_qprep_op = None
         if envs.TPU_INDEXER_QPREP_FUSED:
             # pyrefly: ignore[bad-argument-type]
             indexer._qprep_op = _get_indexer_qprep_op(
@@ -3191,6 +3254,13 @@ class VllmTPUIndexer(Indexer):
                 indexer.rope_dim,
                 envs.TPU_INDEXER_QPREP_FUSED_MIN_TOKENS,
             )
+            if envs.TPU_INDEXER_QB_QPREP_FUSED:
+                # pyrefly: ignore[bad-argument-type]
+                indexer._qb_qprep_op = _get_indexer_qb_qprep_op(
+                    indexer.n_head,
+                    indexer.rope_dim,
+                    envs.TPU_INDEXER_QPREP_FUSED_MIN_TOKENS,
+                )
         return cast("VllmTPUIndexer", indexer)
 
     def permute_rope_to_half_split(self) -> None:
@@ -3248,6 +3318,7 @@ class VllmTPUIndexer(Indexer):
         w_uk_t: torch.Tensor | None = None,
         q_c_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
         qb_rope: tuple[torch.Tensor, torch.Tensor] | None = None,
+        q_index_fp8: tuple[torch.Tensor, ...] | None = None,
     ) -> (
         torch.Tensor
         | tuple[torch.Tensor, torch.Tensor | None]
@@ -3272,11 +3343,30 @@ class VllmTPUIndexer(Indexer):
         core's rows, and the top-k op reads the step's token count from `qr`.
 
         `q_index` (TPU_PREFILL_LATENT_GATHER_FP8): `wq_b(qr)`, computed by the
-        caller from the gathered fp8 q latent; `qr` is then None."""
-        q = self.wq_b(qr)[0] if q_index is None else q_index
-        if qr is None:
-            qr = q
-        q = q.view(-1, self.n_head, self.head_dim)
+        caller from the gathered fp8 q latent; `qr` is then None.
+
+        `q_index_fp8=(x_q, x_scale, w_q, w_s)` (TPU_PREFILL_QA_NORM_QUANT):
+        `q_index` as `prequantized_matmul` operands, so the q prep can run the
+        matmul itself (TPU_INDEXER_QB_QPREP_FUSED)."""
+        permuted = getattr(self, "_rope_neox_permuted", False)
+        qprep_op = getattr(self, "_qprep_op", None)
+        qprep = (
+            qprep_op is not None
+            and permuted
+            and rope_half_split_leading_supported(rotary_emb)
+        )
+        qb_qprep_op = getattr(self, "_qb_qprep_op", None) if qprep else None
+        if q_index_fp8 is not None and qb_qprep_op is None:
+            q_index = prequantized_matmul(*q_index_fp8)
+            q_index_fp8 = None
+        if q_index_fp8 is None:
+            q = self.wq_b(qr)[0] if q_index is None else q_index
+            if qr is None:
+                qr = q
+            q = q.view(-1, self.n_head, self.head_dim)
+        else:
+            assert q_index is None and qr is not None
+            q = None
         if kw is None:
             # Fused wk + weights_proj: one GEMM, then split
             kw, _ = self.wk_weights_proj(hidden_states)
@@ -3286,21 +3376,26 @@ class VllmTPUIndexer(Indexer):
         weights = kw[:, self.head_dim :]
 
         k = self.k_norm(k)
-        permuted = getattr(self, "_rope_neox_permuted", False)
-        qprep_op = getattr(self, "_qprep_op", None)
-        if (
-            qprep_op is not None
-            and permuted
-            and rope_half_split_leading_supported(rotary_emb)
-        ):
+        if qprep:
             # TPU_INDEXER_QPREP_FUSED: q rope + per-(token, head) amax + fp8
             # cast in one pass over the [T, H*D] wq_b output, written straight
             # in the [T, H, D] layout the top-k op reads.
             k = rope_half_split_leading(rotary_emb, positions, k, self.rope_dim)
             c, s_ = rope_half_split_leading_cs(
-                rotary_emb, positions, q, self.head_dim, self.rope_dim
+                rotary_emb,
+                positions,
+                qr if q is None else q,
+                self.head_dim,
+                self.rope_dim,
             )
-            q_fp8, q_scale = qprep_op(q.reshape(-1, self.n_head * self.head_dim), c, s_)
+            if q is None:
+                assert qb_qprep_op is not None and q_index_fp8 is not None
+                q_fp8, q_scale = qb_qprep_op(*q_index_fp8, c, s_)
+            else:
+                assert qprep_op is not None
+                q_fp8, q_scale = qprep_op(
+                    q.reshape(-1, self.n_head * self.head_dim), c, s_
+                )
             q_scale = q_scale.view(-1, self.n_head, 1)
             return self._finish_forward(
                 hidden_states,
@@ -4247,11 +4342,11 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         return op(qkv_lora, inv_rms, self.kv_a_layernorm.weight, cos_sin)
 
     def _qa_norm_quant_q(
-        self, qkv_lora: torch.Tensor, index_kw: dict[str, torch.Tensor]
+        self, qkv_lora: torch.Tensor, index_kw: dict[str, Any]
     ) -> torch.Tensor | None:
         """TPU_PREFILL_QA_NORM_QUANT: q_c from the q/kv_a projection output,
         normed and fp8-quantized in one kernel; the indexer's wq_b then takes
-        the quantized rows (`index_kw["q_index"]`) instead of quantizing q_c
+        the quantized rows (`index_kw["q_index_fp8"]`) instead of quantizing q_c
         again. None where it does not apply."""
         op = getattr(self, "_qa_norm_quant", None)
         wq_b = getattr(self.indexer, "wq_b", None)
@@ -4260,6 +4355,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             op is None
             or wq_b is None
             or "q_index" in index_kw
+            or "q_index_fp8" in index_kw
             # One graph for every bucket: see `_pack_latent_words`.
             or vllm_compilation_backends.model_tag != "backbone"
             or qkv_lora.device.type != "tpu"
@@ -4278,8 +4374,12 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         ):
             return None
         q_c, q_fp8, q_scale = op(qkv_lora, norm.weight)
-        index_kw["q_index"] = prequantized_matmul(
-            q_fp8, q_scale, cast(torch.Tensor, wq_b.weight), wq_b.weight_scale
+        # The indexer runs the matmul (inside its q prep where it can).
+        index_kw["q_index_fp8"] = (
+            q_fp8,
+            q_scale,
+            cast(torch.Tensor, wq_b.weight),
+            wq_b.weight_scale,
         )
         return q_c
 
@@ -4613,7 +4713,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         # q_pe came roped from absorb_q_rope (or its fused q_b form).
         q_roped = False
         used_standalone_prequant_qb = False
-        index_kw: dict[str, torch.Tensor] = {}
+        index_kw: dict[str, Any] = {}
         # TPU_FUSED_NORM_QKVA: at decode buckets the input norm already ran
         # fused_qkv_a_proj and the latent norms (rmsnorm.arm_norm_qkva).
         prologue = None

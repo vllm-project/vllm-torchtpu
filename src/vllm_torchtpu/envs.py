@@ -238,6 +238,7 @@ if TYPE_CHECKING:
     TPU_INDEXER_ROPE_NEOX_PERMUTE: bool = True
     TPU_INDEXER_QPREP_FUSED: bool = True
     TPU_INDEXER_QPREP_FUSED_MIN_TOKENS: int = 128
+    TPU_INDEXER_QB_QPREP_FUSED: bool = True
     TPU_INDEXER_K_WRITE_COMPACT: bool = True
     TPU_MOE_HASH_TABLE_ROW_MAJOR: bool = False
     TPU_PARALLEL_PRECOMPILE: bool = False
@@ -2280,6 +2281,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_INDEXER_QPREP_FUSED_MIN_TOKENS": env_int(
         "TPU_INDEXER_QPREP_FUSED_MIN_TOKENS", 128
     ),
+    # With TPU_INDEXER_QPREP_FUSED and TPU_PREFILL_QA_NORM_QUANT: the indexer's
+    # fp8 wq_b matmul runs inside the q prep kernel
+    # (indexer_qprep.indexer_qb_q_prep), so its bf16 [T, H*D] output never
+    # goes through HBM. Bit-identical to the two separate ops.
+    "TPU_INDEXER_QB_QPREP_FUSED": env_bool("TPU_INDEXER_QB_QPREP_FUSED", True),
     # DCP indexer K write: compact this rank's owned rows (about T / dcp) to the
     # front before the Pallas writer, so its scalar walk skips the other
     # ranks' rows. Same rows written, same order.
