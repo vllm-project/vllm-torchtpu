@@ -138,6 +138,14 @@ def get_stage3_submit_after_dispatch() -> bool:
     return bool(envs.TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH)
 
 
+def get_stage3_register_after_dispatch() -> bool:
+    """Whether a Stage-3 producer's last pipeline stage registers a step's
+    sends published ahead after its forwards are dispatched rather than
+    before them (default off). The finish response that lets a consumer pull
+    leaves later."""
+    return bool(envs.TPU_RAIDEN_STAGE3_REGISTER_AFTER_DISPATCH)
+
+
 def get_stage3_registration_wait_s() -> float:
     """Total budget for deferred Stage-3 submit re-attempts, bounded by the
     overall pull timeout. The producer's registration rides a later producer

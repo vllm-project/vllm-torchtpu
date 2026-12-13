@@ -325,6 +325,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGE3_STATUS_PROBE_S: float = 1.0
     TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT: bool = True
     TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH: bool = False
+    TPU_RAIDEN_STAGE3_REGISTER_AFTER_DISPATCH: bool = False
     TPU_RAIDEN_STAGE3_REGISTER_AHEAD: bool = True
     TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S: float = 30.0
     TPU_RAIDEN_TEST_REGISTRATION_DELAY_S: float = 0.0
@@ -2715,6 +2716,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Host-only.
     "TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH": env_bool(
         "TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH", default=False
+    ),
+    # Producer, last pipeline stage (or no pipeline): a step's Stage-3 send
+    # registrations, when every send was published ahead of its finish, run
+    # once the step's forwards are dispatched (end of the runner's
+    # execute_model) instead of before the first forward. The finish response
+    # leaves only after that call returns. Host-only.
+    "TPU_RAIDEN_STAGE3_REGISTER_AFTER_DISPATCH": env_bool(
+        "TPU_RAIDEN_STAGE3_REGISTER_AFTER_DISPATCH", default=False
     ),
     # On by default: a PCP, TP or DP Stage-3 producer registers a request's
     # KV blocks in the step that completes its prompt rather than in the step

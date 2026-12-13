@@ -1445,6 +1445,16 @@ class TPUModelRunner(GPUModelRunner):
         kv_connector.submit_held_loads(held)
         self._held_kv_loads = None
 
+    def _register_held_kv_sends(self) -> None:
+        """Registers the producer sends the connector held back in this step's
+        maybe_setup_kv_connector (TPU_RAIDEN_STAGE3_REGISTER_AFTER_DISPATCH),
+        now that the step's forwards are dispatched; a no-op otherwise."""
+        if not has_kv_transfer_group():
+            return
+        register = getattr(get_kv_transfer_group(), "register_held_sends", None)
+        if register is not None:
+            register()
+
     def maybe_wait_for_kv_save(self) -> None:
         if has_kv_transfer_group():
             get_kv_transfer_group().wait_for_save()
@@ -4919,6 +4929,8 @@ class TPUModelRunner(GPUModelRunner):
             start_index = end_index
             chunk_index += 1
 
+        # The device runs this step's forwards while the host registers.
+        self._register_held_kv_sends()
         if not self._pp_is_last:
             self._pp_pending_scheduler_output = scheduler_output
             return None

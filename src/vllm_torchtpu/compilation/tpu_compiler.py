@@ -258,6 +258,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT",
     # Stage-3 load submit after the forward dispatch (same submits).
     "TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH",
+    # Stage-3 send registration after the forward dispatch (same calls).
+    "TPU_RAIDEN_STAGE3_REGISTER_AFTER_DISPATCH",
     "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S",
     # New-request prompt arrays (core/prompt_token_array.py).
     "VLLM_TPU_PROMPT_TOKEN_ARRAY",

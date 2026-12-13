@@ -55,6 +55,15 @@ class TPUMultiConnector(MultiConnector):
             if fn is not None:
                 fn(runner)
 
+    def register_held_sends(self) -> None:
+        """Forward the runner's post-dispatch registration call
+        (TPU_RAIDEN_STAGE3_REGISTER_AFTER_DISPATCH) to every child that holds
+        sends (the Raiden connector)."""
+        for c in self._connectors:
+            fn = getattr(c, "register_held_sends", None)
+            if fn is not None:
+                fn()
+
     def get_block_ids_with_load_errors_group_index(self) -> int | None:
         """Return the KV cache group shared by all children's load errors.
 

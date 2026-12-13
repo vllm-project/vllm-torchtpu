@@ -53,6 +53,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetricT,
 )
 from vllm.distributed.parallel_state import (
+    get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     get_tp_group,
@@ -944,6 +945,9 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
         super().__init__(vllm_config, role, kv_cache_config)
         assert vllm_config.kv_transfer_config is not None
         self._connector_metadata: TPUConnectorMetadata | None = None
+        # Producer sends held by start_load_kv for register_held_sends
+        # (TPU_RAIDEN_STAGE3_REGISTER_AFTER_DISPATCH).
+        self._held_stage3_sends: TPUConnectorMetadata | None = None
         use_raiden = self.force_raiden_connector or _use_raiden_connector(vllm_config)
         self.use_raiden = use_raiden
         self._stage3_fa_group_index = 0
@@ -1158,10 +1162,41 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> None:
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, TPUConnectorMetadata)
+        self.register_held_sends()
+        # The last stage's finish response leaves only after its execute_model
+        # returns, so a registration held to the end of that call still
+        # precedes it. An earlier stage's host runs ahead of its device, so its
+        # registration before the forward costs it nothing.
+        if (
+            self.use_raiden
+            and dist_utils.get_stage3_register_after_dispatch()
+            and get_pp_group().is_last_rank
+        ):
+            worker = cast(TPURaidenConnectorWorker, self.connector_worker)
+            self._held_stage3_sends = worker.process_send_load(
+                self._connector_metadata,
+                wait_for_completion=wait_for_completion,
+                report_completion=report_completion,
+                hold_stage3_sends=True,
+            )
+            return
         self.connector_worker.process_send_load(
             self._connector_metadata,
             wait_for_completion=wait_for_completion,
             report_completion=report_completion,
+        )
+
+    def register_held_sends(self) -> None:
+        """Registers the producer sends start_load_kv held back; a no-op when
+        none are held. The runner calls it once the step's forwards are
+        dispatched; the connector's other per-step entry points call it too,
+        so a step that skips the runner's call cannot drop or reorder them."""
+        held = self._held_stage3_sends
+        if held is None:
+            return
+        self._held_stage3_sends = None
+        cast(TPURaidenConnectorWorker, self.connector_worker).register_stage3_sends(
+            held
         )
 
     def start_load_kv_holding_loads(self) -> TPUConnectorMetadata | None:
@@ -1174,6 +1209,7 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
         """
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, TPUConnectorMetadata)
+        self.register_held_sends()
         if not self.use_raiden:
             self.start_load_kv(None)
             return None
@@ -1205,6 +1241,7 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         assert self.connector_worker is not None
+        self.register_held_sends()
         return self.connector_worker.get_finished(finished_req_ids)
 
     def get_block_ids_with_load_errors(self) -> set[int]:
@@ -4617,18 +4654,31 @@ class TPURaidenConnectorWorker:
                 f"destination={destination.parallel_size}"
             )
 
+    def register_stage3_sends(self, metadata: TPUConnectorMetadata) -> None:
+        """A Stage-3 producer's registration of the step's sends."""
+        if _use_raiden_dsv4_admission():
+            self._register_stage3_request_blocks_dsv4(metadata)
+        elif _use_raiden_glm_admission() or _uses_tp_stage3_source(self.vllm_config):
+            self._register_stage3_request_row_spans(metadata)
+        else:
+            self._register_stage3_request_blocks(metadata)
+
     def process_send_load(
         self,
         metadata: TPUConnectorMetadata,
         wait_for_completion: bool = False,
         report_completion: bool = True,
         hold_stage3_loads: bool = False,
+        hold_stage3_sends: bool = False,
     ) -> TPUConnectorMetadata | None:
         """Registers a producer's sends or starts a consumer's loads.
 
         With ``hold_stage3_loads`` a Stage-3 consumer handles its release-only
         and fail-only entries here and returns the entries that start a
-        transfer, unsubmitted, for submit_held_stage3_loads.
+        transfer, unsubmitted, for submit_held_stage3_loads. With
+        ``hold_stage3_sends`` a Stage-3 producer whose sends were all
+        published ahead returns the metadata unregistered, for
+        register_stage3_sends; other sends are registered here.
         """
         engine = self._ensure_raiden_transfer_engine()
         if self.is_producer:
@@ -4648,15 +4698,17 @@ class TPURaidenConnectorWorker:
                 # which the consumer's pull is gated on.
                 synchronize_tensors(self._flattened_kv_cache_tensors(), wait=True)
             if self._raiden_stage3_enabled():
-                if _use_raiden_dsv4_admission():
-                    self._register_stage3_request_blocks_dsv4(metadata)
-                elif _use_raiden_glm_admission() or _uses_tp_stage3_source(
-                    self.vllm_config
+                if (
+                    hold_stage3_sends
+                    and metadata.reqs_to_send
+                    and all(
+                        getattr(req_meta, "registered_ahead", False) is True
+                        for req_meta in metadata.reqs_to_send.values()
+                    )
                 ):
-                    self._register_stage3_request_row_spans(metadata)
-                else:
-                    self._register_stage3_request_blocks(metadata)
-                return
+                    return metadata
+                self.register_stage3_sends(metadata)
+                return None
             for req_id, req_meta in metadata.reqs_to_send.items():
                 engine.register_read(req_id, req_meta.uuid, req_meta.local_block_ids)
                 self._legacy_registered_sends.add(str(req_id))
