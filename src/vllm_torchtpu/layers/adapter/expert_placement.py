@@ -22,8 +22,7 @@ what slot order:
 
 A listed layer is a PERMUTATION of its experts: one list per EP rank, each
 holding experts / shards of them (24 above), and every expert appears exactly
-once. Placement only moves
-experts between ranks; it never replicates one, so every rank keeps the
+once. A permutation only moves experts between ranks, so every rank keeps the
 checkpoint's expert count and memory. Layers that are not listed keep the
 checkpoint's contiguous blocks.
 
@@ -42,21 +41,25 @@ post-processing it. A layer qualifies when its MoE runner computes the router
 logits from a gate it holds and selects among single experts rather than
 groups of them (DeepSeek-V4, GLM-5 and Qwen3-MoE, for example).
 
-Every MoE kernel then sees an ordinary layer whose experts sit in contiguous
-blocks, so no kernel and no compiled program changes. The router computes the
-same scores in slot order, so tokens select the same experts with the same
-weights. Only an exact tie between two experts' selection scores can resolve
-differently, since top-k breaks ties by index. With bf16 router logits such
-ties are common enough that greedy outputs drift from the unplaced model's
-within a few dozen tokens; a tie carries no router preference, so quality does
-not move.
+With a permutation, every MoE kernel then sees an ordinary layer whose experts
+sit in contiguous blocks, so no kernel and no compiled program changes. The
+router computes the same scores in slot order, so tokens select the same
+experts with the same weights. Only an exact tie between two experts' selection
+scores can resolve differently, since top-k breaks ties by index. With bf16
+router logits such ties are common enough that greedy outputs drift from the
+unplaced model's within a few dozen tokens; a tie carries no router preference,
+so quality does not move.
+
+A table may also give each rank `copies_per_rank` copy slots after its
+primaries, which changes the placed layers' weight shapes and programs;
+docs/reference/env_vars.md gives the schema, the HBM cost and the MoE paths.
 """
 
 import functools
 import json
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -102,17 +105,59 @@ class Placement:
     experts: int
     shards: int
     layers: dict[int, tuple[tuple[int, ...], ...]]
+    # Copy slots after every rank's primaries, and per layer the copied
+    # experts hottest first (absent: the copy slots in rank order).
+    copies_per_rank: int = 0
+    copy_order: dict[int, tuple[int, ...]] = field(default_factory=dict)
+
+    @property
+    def per_rank(self) -> int:
+        """Primary slots per rank: experts / shards."""
+        return self.experts // self.shards
+
+    @property
+    def slots_per_rank(self) -> int:
+        """Every slot a rank holds: its primaries, then its copies."""
+        return self.per_rank + self.copies_per_rank
 
     def ranks(self, layer: int) -> tuple[tuple[int, ...], ...] | None:
-        """Per rank, the global experts it holds in slot order; None if unlisted."""
+        """Per rank, the global experts it holds in slot order (primaries, then
+        copies); None if unlisted."""
         return self.layers.get(layer)
 
     def slot_order(self, layer: int) -> tuple[int, ...]:
-        """Entry s: the expert in slot s, r * (experts / shards) + j."""
-        return tuple(e for held in self.layers[layer] for e in held)
+        """Entry s: the primary expert in slot s, r * (experts / shards) + j."""
+        n = self.per_rank
+        return tuple(e for held in self.layers[layer] for e in held[:n])
+
+    def holder_tables(
+        self, layer: int, rank: int
+    ) -> tuple[list[int], list[int], list[int]]:
+        """For the few-token kernel, in primary (router) ids: rank `rank`'s slot
+        -> id table (primaries, then its copies), and per id the rank of its
+        primary and of its copy (-1 without one)."""
+        vid = self.slot_table(layer)
+        n = self.per_rank
+        prim = [v // n for v in range(self.experts)]
+        copy = [-1] * self.experts
+        for r, held in enumerate(self.layers[layer]):
+            for e in held[n:]:
+                copy[vid[e]] = r
+        gid = [vid[e] for e in self.layers[layer][rank]]
+        return gid, prim, copy
+
+    def hot_order(self, layer: int) -> list[int]:
+        """The layer's copied experts in primary ids, hottest first: the
+        table's copy_order, else the copy slots in rank order."""
+        vid = self.slot_table(layer)
+        if layer in self.copy_order:
+            return [vid[e] for e in self.copy_order[layer]]
+        n = self.per_rank
+        return [vid[e] for held in self.layers[layer] for e in held[n:]]
 
     def slot_table(self, layer: int) -> list[int]:
-        """Entry e: the slot holding expert e."""
+        """Entry e: the primary slot of expert e, the id the renumbered router
+        gives it."""
         slot = [0] * self.experts
         for s, e in enumerate(self.slot_order(layer)):
             slot[e] = s
@@ -135,6 +180,12 @@ def parse(table: dict, source: str = "<dict>") -> Placement:
             f"{shards} ranks"
         )
     per_rank = experts // shards
+    copies = table.get("copies_per_rank", 0)
+    if type(copies) is not int or copies < 0:
+        raise ValueError(
+            f"expert placement {source}: copies_per_rank must be a non-negative "
+            f"integer, not {copies!r}"
+        )
     layers = {}
     for key, ranks in table["layers"].items():
         try:
@@ -149,19 +200,85 @@ def parse(table: dict, source: str = "<dict>") -> Placement:
             raise ValueError(
                 f"expert placement {source}: layer {layer} is listed twice"
             )
-        if len(ranks) != shards or any(len(held) != per_rank for held in ranks):
+        slots = per_rank + copies
+        if len(ranks) != shards or any(len(held) != slots for held in ranks):
             raise ValueError(
                 f"expert placement {source}: layer {key} must list {shards} "
-                f"ranks of {per_rank} experts each"
+                f"ranks of {slots} experts each"
             )
         ranks = tuple(tuple(int(e) for e in held) for held in ranks)
-        if sorted(e for held in ranks for e in held) != list(range(experts)):
+        if sorted(e for held in ranks for e in held[:per_rank]) != list(range(experts)):
             raise ValueError(
                 f"expert placement {source}: layer {key} must hold each of the "
                 f"{experts} experts exactly once"
             )
+        if copies:
+            _check_copies(source, key, ranks, experts, per_rank)
         layers[layer] = ranks
-    return Placement(experts=experts, shards=shards, layers=layers)
+    copy_order = _parse_copy_order(source, table.get("copy_order"), layers, per_rank)
+    return Placement(
+        experts=experts,
+        shards=shards,
+        layers=layers,
+        copies_per_rank=copies,
+        copy_order=copy_order,
+    )
+
+
+def _check_copies(source, key, ranks, experts, per_rank) -> None:
+    """Every copy slot holds an in-range expert that its rank does not hold as
+    a primary, and each copied expert has exactly one copy."""
+    copied = []
+    for r, held in enumerate(ranks):
+        own = set(held[:per_rank])
+        for e in held[per_rank:]:
+            if not 0 <= e < experts:
+                raise ValueError(
+                    f"expert placement {source}: layer {key} rank {r} copies "
+                    f"expert {e}, outside 0..{experts - 1}"
+                )
+            if e in own:
+                raise ValueError(
+                    f"expert placement {source}: layer {key} rank {r} copies "
+                    f"its own primary expert {e}"
+                )
+            copied.append(e)
+    if len(copied) != len(set(copied)):
+        raise ValueError(
+            f"expert placement {source}: layer {key} copies an expert twice; "
+            "each copied expert has one copy"
+        )
+
+
+def _parse_copy_order(source, raw, layers, per_rank) -> dict[int, tuple[int, ...]]:
+    """`copy_order`: per listed layer, exactly its copied experts."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"expert placement {source}: copy_order must be an object")
+    order = {}
+    for key, experts in raw.items():
+        try:
+            layer = int(key)
+        except ValueError:
+            raise ValueError(
+                f"expert placement {source}: copy_order key {key!r} is not a "
+                "layer index"
+            ) from None
+        if layer not in layers:
+            raise ValueError(
+                f"expert placement {source}: copy_order lists layer {key}, "
+                "which the table does not place"
+            )
+        experts = tuple(int(e) for e in experts)
+        copied = sorted(e for held in layers[layer] for e in held[per_rank:])
+        if sorted(experts) != copied:
+            raise ValueError(
+                f"expert placement {source}: copy_order for layer {key} must "
+                "list exactly the layer's copied experts"
+            )
+        order[layer] = experts
+    return order
 
 
 def _read(uri: str) -> str:
@@ -260,6 +377,24 @@ def has_applied_layers() -> bool:
     return bool(_APPLIED_LAYERS)
 
 
+# The table's facts by the names the MoE methods ask for them; neither needs a
+# table.
+def has_copies() -> bool:
+    """Whether the table gives the ranks copy slots after their primaries."""
+    placement = current()
+    return placement is not None and placement.copies_per_rank > 0
+
+
+def primary_experts(layer) -> int | None:
+    """The local slots the grouped MoE path may serve for `layer`: None without
+    copy slots; else the primaries `apply` recorded on a placed layer
+    (PRIMARY_EXPERTS_ATTR), or every slot of a layer the table does not place."""
+    if not has_copies():
+        return None
+    primaries = getattr(layer, PRIMARY_EXPERTS_ATTR, None)
+    return int(layer.w13_weight.shape[0]) if primaries is None else int(primaries)
+
+
 def fetch_filter_ids(name: str) -> frozenset[int] | None:
     """The experts the fetch-time filter keeps for this tensor's layer.
 
@@ -340,10 +475,17 @@ def apply(runner) -> bool:
     rank = manager.ep_rank
     held = ranks[rank]
     if len(held) != manager.local_num_experts:
-        # A permutation keeps every rank's expert count, so only the map moves.
+        # A permutation keeps every rank's expert count, so only the map moves;
+        # copy slots add to it, which `copy_slots` set before the layer's
+        # weights were allocated.
+        hint = (
+            " (copy slots are sized only in a layer built as vLLM's RoutedExperts)"
+            if placement.copies_per_rank
+            else ""
+        )
         raise ValueError(
             f"expert placement: {name} holds {manager.local_num_experts} "
-            f"experts on rank {rank}, the placement {len(held)}"
+            f"experts on rank {rank}, the placement {len(held)}{hint}"
         )
     # Built on the host: the runner is built under the target device, where
     # the scatter would run on the chip and cost a host sync per layer.
@@ -358,6 +500,10 @@ def apply(runner) -> bool:
     manager._expert_map = expert_map.to(device)
     layer.update_expert_map_info()
     setattr(layer, EXPERT_ORDER_ATTR, placement.slot_order(layer_idx))
+    if placement.copies_per_rank:
+        # The copies follow the primaries; every kernel but the few-token one
+        # serves the primaries alone.
+        setattr(layer, PRIMARY_EXPERTS_ATTR, placement.per_rank)
     _APPLIED_LAYERS[layer_idx] = rank
     logger.info_once(
         "Expert placement %s applied: rank %d of %d, %d placed layers",
@@ -367,6 +513,25 @@ def apply(runner) -> bool:
         len(placement.layers),
     )
     return True
+
+
+def copy_slots(name: str) -> int | None:
+    """MoE layer `name`'s slot count under a table with copies, set before vLLM
+    allocates its weights: its primaries and copies if the table places it;
+    None (vLLM's count) for any other layer or table."""
+    placement = current()
+    if placement is None or not placement.copies_per_rank:
+        return None
+    if placed_ranks(name) is None:
+        return None
+    logger.info_once(
+        "Expert placement %s has %d copy slots per rank: MoE layers it places "
+        "are sized to %d slots before their weights are allocated.",
+        envs.TPU_EXPERT_PLACEMENT,
+        placement.copies_per_rank,
+        placement.slots_per_rank,
+    )
+    return placement.slots_per_rank
 
 
 @functools.cache

@@ -752,6 +752,7 @@ def moe_gmm(
         "rhs_quant_dtype",
         "skip_padded_tokens",
         "lowtok_max_tokens",
+        "num_primary_experts",
         "gmm_rhs_stream",
         "gmm_tuned_fp8_moe",
     ),
@@ -775,6 +776,7 @@ def fused_moe_func(
     rhs_quant_dtype: jnp.dtype | None = None,
     skip_padded_tokens: bool = False,
     lowtok_max_tokens: int = 0,
+    num_primary_experts: int | None = None,
     gmm_rhs_stream: bool = False,
     gmm_tuned_fp8_moe: bool = False,
 ) -> jax.Array:
@@ -800,6 +802,9 @@ def fused_moe_func(
     ``lowtok_max_tokens`` (static) arms the few-token kernel for EP calls of at
     most that many rows (0, the default: off); the fused MoE op passes the cap
     armed when it was built (``set_lowtok_max_tokens``).
+
+    ``num_primary_experts`` bounds the local expert ids (copy slots follow the
+    primaries); ``None``, the default, uses every local slot.
 
     ``gmm_rhs_stream`` and ``gmm_tuned_fp8_moe`` (static, default off) are
     gmm_v2's ``rhs_stream`` and ``tuned_fp8_moe`` for the grouped path; each
@@ -839,9 +844,16 @@ def fused_moe_func(
         hidden_states = jnp.where(jnp.isfinite(hidden_states), hidden_states, 0)
         topk_weights = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0)
 
+    owned = w1.shape[0]
     if use_ep and experts_start is not None:
+        owned = w1.shape[0] if num_primary_experts is None else num_primary_experts
+        if not 0 < owned <= w1.shape[0]:
+            raise ValueError(
+                f"num_primary_experts={num_primary_experts} must be between 1 "
+                f"and the {w1.shape[0]} local weight slots (w1.shape[0])"
+            )
         local_ids = topk_ids - experts_start
-        valid = (local_ids >= 0) & (local_ids < w1.shape[0])
+        valid = (local_ids >= 0) & (local_ids < owned)
         topk_weights = jnp.where(valid, topk_weights, jnp.zeros_like(topk_weights))
         topk_ids = jnp.where(valid, local_ids, jnp.full_like(local_ids, -1))
 
@@ -866,7 +878,7 @@ def fused_moe_func(
             "Selected the experimental few-token MoE kernel (max tokens %d)",
             lowtok_max_tokens,
         )
-        route = moe_lowtok_routing_table(topk_ids, topk_weights, w1.shape[0])
+        route = moe_lowtok_routing_table(topk_ids, topk_weights, owned)
         return moe_lowtok(hidden_states, route, w1, w1_scale, w2, w2_scale)
 
     # Decode services also compile large prefill buckets. Apply the token
@@ -885,7 +897,14 @@ def fused_moe_func(
     ):
         logger.info_once("Selected experimental dense-expert decode MoE")
         return dense_expert_moe(
-            hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids
+            hidden_states,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            num_primary_experts=owned,
         )
 
     (
@@ -899,7 +918,7 @@ def fused_moe_func(
         hidden_states,
         topk_ids,
         topk_weights,
-        local_num_experts=w1.shape[0],
+        local_num_experts=owned,
         topk=topk,
         use_ep=use_ep,
         use_sparse_core=use_sparse_core,

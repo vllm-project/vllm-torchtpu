@@ -69,7 +69,7 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 | `FUSED_MOE_DECODE_KERNEL` | `False` | Serves eligible MoE layers (TP experts, or EP with TP attention) up to `FUSED_MOE_DECODE_KERNEL_MAX_TOKENS` tokens with the fused MoE decode Pallas kernel (routed experts, shared expert, and all-reduce in one call); arming refuses a cap whose buffers do not fit in VMEM. |
 | `FUSED_MOE_DECODE_KERNEL_MAX_TOKENS` | `256` | Maximum token count per step for `FUSED_MOE_DECODE_KERNEL`; larger steps fall back to the grouped-matmul MoE path. |
 | `USE_MOE_TP_DECODE_KERNEL` | `False` | Serves eligible tensor-parallel FP8 MoE layers with a fused TP decode MoE Pallas kernel (in-kernel routing, shared expert, and all-reduce; requires `TPU_MOE_SKIP_PADDED_TOKENS=1`, and arms nothing while `FUSED_MOE_DECODE_KERNEL` is set). |
-| `TPU_EXPERT_PLACEMENT` | `""` | Static expert placement for `EP`: a JSON table (a local path or a `gs://` URI) that sets, per MoE layer, which experts each EP rank holds, as a permutation. Applied at weight load to the experts and the router, so every MoE kernel serves it unchanged. With Ray DP engines, also list it in `VLLM_RAY_EXTRA_ENV_VARS_TO_COPY`: vLLM copies only `VLLM_` variables and the names listed there to the engine actors. |
+| `TPU_EXPERT_PLACEMENT` | `""` | Static expert placement for `EP`: a JSON table (a local path or a `gs://` URI) that sets, per MoE layer, which experts each EP rank holds, as a permutation, optionally with copy slots (see below). A permutation is applied at weight load to the experts and the router, so every MoE kernel serves it unchanged. With Ray DP engines, also list it in `VLLM_RAY_EXTRA_ENV_VARS_TO_COPY`: vLLM copies only `VLLM_` variables and the names listed there to the engine actors. |
 | `TPU_MOE_HIERARCHICAL_EP` | `False` | Enables two-level intra-chip / inter-chip hierarchical Expert Parallelism on dual-core TPU v7x hosts. |
 | `TPU_MOE_EP_HIER_RS` | `"off"` | `"bf16"` runs the EP MoE combine's reduce-scatter on the hierrs_tc TensorCore kernels (on-chip first, then between chips) instead of the group's collective. It only changes that collective, not how tokens are dispatched or where experts run, unlike `TPU_MOE_HIERARCHICAL_EP`. Off by default until it has an end-to-end accuracy and throughput evaluation. Arms only on one tpu7x 2x2x1 host (4 chips x 2 TensorCores) with the EP group equal to the DP group and to the whole world (8 devices), an EP mesh in ascending device id (so not `MOE_FUSED_EP_SORTED_GATHER`), and no MTP draft model; otherwise every rank logs a warning and keeps the group's reduce-scatter. It has no effect on layers that `USE_MOE_FUSED_EP_KERNEL=1` or `MOE_FUSED_EP_KERNEL_IMPL=adaptive` serve (their combine runs inside the fused EP kernel), nor on the multi-chunk pipeline (`TPU_MOE_COLLECTION_CHUNK_SIZE`), which keeps the group's collective so it overlaps the next chunk's compute. Per call it also needs a 2-D bf16 input whose rows split evenly over 8 devices (at least 8 rows each) and a hidden size that is a multiple of 512; other calls use the group's reduce-scatter and log the reason once. |
 | `TPU_MOE_SEQUENCE_PARALLEL` | `False` | Enables sequence parallelism around MoE blocks. |
@@ -85,6 +85,21 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 | `MOE_REQUANTIZE_WEIGHT_DTYPE` | `"float8_e4m3fn"` | Target weight dtype for load-time MoE expert weight requantization (e.g., `"fp4"`). |
 | `MOE_REQUANTIZE_BLOCK_SIZE` | `None` | Target block size for load-time MoE expert weight requantization. |
 | `VLLM_TPU_MXFP4_DEVICE_DEQUANT` | `True` | Performs MXFP4 weight dequantization on TPU device during load rather than on CPU. |
+
+### Expert placement tables (`TPU_EXPERT_PLACEMENT`)
+
+`TPU_EXPERT_PLACEMENT` names a JSON table, a local path or a `gs://` URI. For each MoE layer it lists, it gives the experts every EP rank holds, in slot order; layers it does not list keep the checkpoint's contiguous blocks.
+
+```json
+{"experts": 512, "shards": 8, "copies_per_rank": 4,
+ "layers": {"0": [[...64 primaries..., ...4 copies...], ...8 ranks...]},
+ "copy_order": {"0": [463, 367, ...the layer's 32 copied experts...]}}
+```
+
+- **Primaries.** The first `experts / shards` ids of each rank are a permutation: every expert appears exactly once over the ranks. A table without `copies_per_rank` only moves experts between ranks, keeping every rank's expert count and memory. It is applied at weight load to the experts and the router, so every MoE kernel serves it and no compiled program changes.
+- **Copy slots.** `copies_per_rank` (default 0) adds that many slots to each rank after its primaries, each holding a copy of an expert that another rank holds as a primary; a copied expert has exactly one copy. `copy_order` (optional) lists each layer's copied experts, hottest first; without it, the copies are taken in rank order. The router and the slot numbering see only the primaries.
+- **HBM cost.** Each copy slot holds one more expert's weights, so a placed layer's expert weights grow by `copies_per_rank / (experts / shards)` on every rank. The Qwen3.5-397B-A17B TP8 table in `src/vllm_torchtpu/models/qwen3_5/validation/` (4 copies on 64 primaries in each of 60 layers, 12 MiB of FP8 weights per expert) adds about 2.8 GiB per device.
+- **MoE paths.** A table with copy slots changes the placed layers' weight shapes and compiled programs, and only the FP8 MoE method takes it: its grouped-matmul path serves each rank's primaries and never its copy slots. On those layers the fused EP kernel v2 is not engaged, the adaptive fused MoE kernel refuses them at weight load, and the fused MoE decode kernel does not arm; other MoE methods refuse the table under expert parallelism. A layer gets its copy slots only when vLLM builds it as `RoutedExperts`; a model that passes its own `routed_experts_cls` is refused when it is built.
 
 ---
 
