@@ -484,7 +484,11 @@ nothing and exits `0`.
 
 ## Manual uBench Evaluation Workflow (`.github/workflows/ubench-eval.yml`)
 
-`.github/workflows/ubench-eval.yml` provides a standalone `workflow_dispatch` entry point to request an out-of-band uBench evaluation run on TPU hardware and gate on its verdict in GitHub Actions without giving the workflow cloud write credentials.
+`.github/workflows/ubench-eval.yml` provides a standalone request-only
+`workflow_dispatch` entry point to request an out-of-band uBench evaluation run
+on TPU hardware. The workflow declares `permissions: {}`, uses no secrets or
+third-party actions, validates its inputs, writes a "Request Recorded" job
+summary, and exits within its 5-minute timeout.
 
 ### Workflow inputs
 
@@ -494,43 +498,39 @@ nothing and exits `0`.
 | `ref_type` | choice | `main` (default) or `nightly` |
 | `target_ref` | string | 7 to 40 hex commit SHA for `main`, or a valid `YYYYMMDD` date for `nightly` |
 
-### Repository variables and external poller service
+### Repository variable and external poller wire protocol
 
-The workflow stays inert until repository variables are configured:
+The workflow stays inert until `vars.UBENCH_EVAL_LIVE` is set to `'true'` on
+`vllm-project/vllm-torchtpu`.
 
-| Repository variable | Description |
-|---------------------|-------------|
-| `UBENCH_EVAL_LIVE` | Must equal `'true'` for the `ubench-eval` job to run. |
-| `UBENCH_EVAL_STATUS_BASE_URL` | Base `https://` URL hosting read-only evaluation summaries. |
-
-An external outbound-only uBench polling service watches `workflow_dispatch` runs of `ubench-eval.yml` in `vllm-project/vllm-torchtpu`. It parses the workflow's `run-name` wire format:
+An external outbound-only uBench polling service watches completed successful
+`workflow_dispatch` runs of `ubench-eval.yml`. It parses the workflow's
+`run-name` wire format:
 
 ```text
 uBench Eval | config=<config_id> | ref_type=<main|nightly> | target_ref=<target_ref>
 ```
 
-For each authorized run, the service resolves `<ref_type>` and `<target_ref>` to an immutable `@sha256` container image digest, launches the matching allowlisted uBench evaluation recipe, and publishes a single redacted JSON file at:
+Each recorded request maps to the deterministic request ID
+`gh-run-<github.run_id>-<github.run_attempt>`. Using `Re-run all jobs` in GitHub
+Actions increments `github.run_attempt` and creates a new request ID. For each
+authorized request, the poller resolves `<ref_type>` and `<target_ref>` to an
+immutable `@sha256` container image digest, launches the matching allowlisted
+evaluation recipe, and records verdicts and results in internal evaluation
+storage rather than posting them back to GitHub.
 
-```text
-<UBENCH_EVAL_STATUS_BASE_URL>/<github.run_id>/<github.run_attempt>/public_eval_summary.json
-```
+### External runner contract for `run_eval_flow.sh`
 
-Including `github.run_attempt` isolates re-runs of the same GitHub Actions run ID so attempt 2 does not read a cached verdict from attempt 1.
+External evaluation runners such as uBench invoke `run_eval_flow.sh` against a
+managed vLLM server using this narrow interface:
 
-### `public_eval_summary.json` v1.0 schema and verdict formatter
-
-The workflow polls that URL every 60 seconds (up to a 280-minute budget inside the 300-minute job timeout) while `format_ubench_eval_summary.py --is-in-progress` reports a non-terminal status (`PENDING`, `QUEUED`, or `RUNNING`). Once a terminal summary arrives (or the poll budget expires), `scripts/vllm/benchmarking/format_ubench_eval_summary.py` validates the payload, renders a verdict-only Markdown table to `$GITHUB_STEP_SUMMARY`, and exits `0` only on `PASS`.
-
-Schema v1.0 fields validated by `format_ubench_eval_summary.py`:
-
-| Field | Required | Contract |
-|-------|----------|----------|
-| `schema_version` | yes | Must be `"1.0"`. |
-| `overall_status`, `accuracy_status`, `speed_status` | yes | Terminal 4-state verdict: `PASS`, `FAIL`, `NOT_GATED`, or `ERROR`. `overall_status == "PASS"` is rejected unless at least one sub-status is `PASS` and neither is `FAIL` or `ERROR`. |
-| `run_id` | yes | Non-empty opaque public run identifier. |
-| `config_id` | yes | Non-empty config identifier; must match `--config-id` when passed. |
-| `generated_at` | yes | Non-empty timestamp string. |
-| `commit_sha`, `image_digest`, `error_code` | no | Optional string or `null`. |
-| `hardware_family`, `redacted_hardware` | no | Optional string and boolean; `hardware_family` is rendered only when `redacted_hardware` is `true`. |
-| `scores` | no | Optional JSON object; validated for shape and discarded so numeric scores never render in the Job Summary. |
-| `public_links` | no | Optional list of `{label, url}` objects; URLs must be `https://github.com/vllm-project/vllm-torchtpu/...` without path traversal, and labels escape ASCII punctuation before Markdown rendering. |
+- Inputs: `--config <config_name>`, `--base-url <server_url>` (plus optional
+  `--baseline-config <name>` and `--served-model-name <name>`),
+  `--eval-suites <list>`, `--perf-suites <list>`, `--results-dir <dir>`,
+  `--skip-db-upload`, optional `--skip-perf-check`, and `EVAL_SOFT_FAIL=1`
+  when accuracy regressions should be reported without stopping remaining
+  suites.
+- Outputs under `--results-dir`: per-cell serving benchmark files
+  (`isl<N>_osl<N>_c<N>.json`), accuracy result files (`results_*.json`), and
+  regression check reports (`eval_check_<task>.md`, `regression_check.md`, and
+  `roofline_check.md`).

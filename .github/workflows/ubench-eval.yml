@@ -14,11 +14,11 @@
 name: uBench Eval
 run-name: "uBench Eval | config=${{ inputs.config_id }} | ref_type=${{ inputs.ref_type }} | target_ref=${{ inputs.target_ref }}"
 
-# Standalone manual evaluation trigger. Separate from `.github/workflows/ci-command.yml`:
-# accepts only allowlisted config/ref inputs, carries read-only permissions with no
-# cloud write credentials, stays inert until `vars.UBENCH_EVAL_LIVE == 'true'`, polls a
-# configured read-only summary URL for `public_eval_summary.json`, and renders a
-# verdict-only Job Summary that exits 0 strictly on PASS.
+# Standalone request-only manual evaluation trigger. Separate from
+# `.github/workflows/ci-command.yml`: accepts only allowlisted config/ref
+# inputs, declares empty permissions with no secrets or third-party actions,
+# stays inert until `vars.UBENCH_EVAL_LIVE == 'true'`, and records a validated
+# request for an external outbound-only uBench poller.
 
 on:
   workflow_dispatch:
@@ -42,8 +42,7 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ubench-eval-${{ inputs.config_id }}-${{ inputs.ref_type }}-${{ inputs.target_ref }}
@@ -51,31 +50,20 @@ concurrency:
 
 jobs:
   ubench-eval:
-    name: Run uBench Eval Verdict Gate
+    name: Record uBench Eval Request
     if: >-
       github.repository == 'vllm-project/vllm-torchtpu' &&
       vars.UBENCH_EVAL_LIVE == 'true'
     runs-on: ubuntu-latest
-    # Strictly below GitHub's 6-hour runner limit (16,800s poll budget + 20m headroom).
-    timeout-minutes: 300
+    timeout-minutes: 5
     steps:
-      - name: Check out summary formatter
-        uses: actions/checkout@v4
-        with:
-          sparse-checkout: |
-            scripts/vllm/benchmarking/format_ubench_eval_summary.py
-          sparse-checkout-cone-mode: false
-          fetch-depth: 1
-          persist-credentials: false
-
-      - name: Validate inputs and configuration
+      - name: Validate inputs
         env:
           CONFIG_ID: ${{ inputs.config_id }}
           REF_TYPE: ${{ inputs.ref_type }}
           TARGET_REF: ${{ inputs.target_ref }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
-          STATUS_BASE_URL: ${{ vars.UBENCH_EVAL_STATUS_BASE_URL }}
         run: |
           set -euo pipefail
 
@@ -122,66 +110,28 @@ jobs:
             exit 1
           fi
 
-          if [[ ! "${STATUS_BASE_URL}" =~ ^https://[^[:space:]]+$ ]]; then
-            echo "::error::Repository variable UBENCH_EVAL_STATUS_BASE_URL must be a valid https:// URL." >&2
-            exit 1
-          fi
+          echo "Validated uBench eval request: request_id=gh-run-${RUN_ID}-${RUN_ATTEMPT} config_id=${CONFIG_ID} ref_type=${REF_TYPE} target_ref=${TARGET_REF}"
 
-          echo "Validated uBench eval request: run_id=${RUN_ID} run_attempt=${RUN_ATTEMPT} config_id=${CONFIG_ID} ref_type=${REF_TYPE} target_ref=${TARGET_REF}"
-
-      - name: Poll evaluation summary and render verdict
+      - name: Write request summary
         env:
           CONFIG_ID: ${{ inputs.config_id }}
+          REF_TYPE: ${{ inputs.ref_type }}
+          TARGET_REF: ${{ inputs.target_ref }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
-          STATUS_BASE_URL: ${{ vars.UBENCH_EVAL_STATUS_BASE_URL }}
-          POLL_INTERVAL_SECONDS: "60"
-          # Leave 20m headroom inside timeout-minutes=300 so --timeout always renders a summary.
-          POLL_BUDGET_SECONDS: "16800"
         run: |
           set -euo pipefail
 
-          TMP_SUMMARY="$(mktemp)"
-          trap 'rm -f "${TMP_SUMMARY}"' EXIT
-
-          SUMMARY_URL="${STATUS_BASE_URL%/}/${RUN_ID}/${RUN_ATTEMPT}/public_eval_summary.json"
-          FOUND=0
-          SECONDS=0
-
-          while (( SECONDS < POLL_BUDGET_SECONDS )); do
-            HTTP_CODE="$(
-              curl -sS --connect-timeout 15 --max-time 30 \
-                -o "${TMP_SUMMARY}" -w '%{http_code}' "${SUMMARY_URL}" || printf '000'
-            )"
-            if [[ "${HTTP_CODE}" == "200" ]]; then
-              if ! python3 scripts/vllm/benchmarking/format_ubench_eval_summary.py \
-                --summary-json "${TMP_SUMMARY}" \
-                --is-in-progress; then
-                FOUND=1
-                break
-              fi
-            fi
-
-            REMAINING=$(( POLL_BUDGET_SECONDS - SECONDS ))
-            if (( REMAINING <= 0 )); then
-              break
-            fi
-            SLEEP_FOR="${POLL_INTERVAL_SECONDS}"
-            if (( REMAINING < SLEEP_FOR )); then
-              SLEEP_FOR="${REMAINING}"
-            fi
-            sleep "${SLEEP_FOR}"
-          done
-
-          if (( FOUND == 1 )); then
-            python3 scripts/vllm/benchmarking/format_ubench_eval_summary.py \
-              --summary-json "${TMP_SUMMARY}" \
-              --run-id "${RUN_ID}" \
-              --config-id "${CONFIG_ID}"
-          else
-            python3 scripts/vllm/benchmarking/format_ubench_eval_summary.py \
-              --timeout \
-              --timeout-minutes "$(( POLL_BUDGET_SECONDS / 60 ))" \
-              --run-id "${RUN_ID}" \
-              --config-id "${CONFIG_ID}"
-          fi
+          REQUEST_ID="gh-run-${RUN_ID}-${RUN_ATTEMPT}"
+          {
+            echo "## uBench Eval Request Recorded"
+            echo ""
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| Request ID | \`${REQUEST_ID}\` |"
+            echo "| Config | \`${CONFIG_ID}\` |"
+            echo "| Ref Type | \`${REF_TYPE}\` |"
+            echo "| Target Ref | \`${TARGET_REF}\` |"
+            echo ""
+            echo "An external uBench poller watches completed successful runs of this workflow and runs the allowlisted evaluation recipe asynchronously."
+          } >> "${GITHUB_STEP_SUMMARY}"
