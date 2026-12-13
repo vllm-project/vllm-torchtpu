@@ -152,7 +152,8 @@ def _run(inputs, diet, k_scale=None, prefill_blocks=None, **kw):
         decode_query_size=4,
         prefill_block_sizes=prefill_blocks,
         # Default tiles and call structure: those of the Qwen3.5 TP8 decode
-        # shape above (the tuned tiles take an fp8 SEQ_ALONG_LANE cache only).
+        # shape (_NQ, _NKV, _D; the tuned tiles take an fp8 SEQ_ALONG_LANE
+        # cache only).
         tile_options=configs.TileOptions(
             tuned_tiles=jnp.dtype(inputs["cache"].dtype) == jnp.float8_e4m3fn
             and inputs["layout"] == _LAYOUT

@@ -1218,7 +1218,19 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         result = run(skip_empty_mixed)
         actual, actual_kvc = result[0], result[1]
         self.assertAllClose(actual, expected, atol=0.2, rtol=0.2)
-        self.assertTrue(_assert_cache_equal(actual_kvc, to_layout(expected_kvc)).item())
+        cache_ok = actual_kvc == to_layout(expected_kvc)
+        if fp8_lane:
+            # SEQ_ALONG_LANE writes back whole 128-token columns, with the
+            # lanes past a sequence's last token zeroed (stitch_utils.py),
+            # where the reference leaves the old values: those slots of each
+            # sequence's last page may hold either.
+            tail = np.zeros((num_pages, 1, 1, 1, page_size), bool)
+            for s, (_, kv_len) in enumerate(seqs):
+                if kv_len % page_size:
+                    page = s * pages_per_seq + kv_len // page_size
+                    tail[page, ..., kv_len % page_size :] = True
+            cache_ok |= jnp.logical_and(tail, actual_kvc == 0)
+        self.assertTrue(jnp.all(cache_ok).item())
         if return_lse and skip_empty_mixed:
             lse = np.asarray(result[2], np.float32)
             lse_without_skip = np.asarray(run(False)[2], np.float32)
