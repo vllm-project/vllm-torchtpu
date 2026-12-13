@@ -997,6 +997,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS", default=True
     ),
     "VLLM_TPU_ZERO_PADDED_SEQ_LENS": env_bool("VLLM_TPU_ZERO_PADDED_SEQ_LENS"),
+    "VLLM_TPU_MK_L47_SINK_OFF": env_bool("VLLM_TPU_MK_L47_SINK_OFF", default=False),
 }
 
 

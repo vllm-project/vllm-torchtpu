@@ -61,7 +61,7 @@ def l47f_options(L: int, att_every: int) -> dict[str, Any]:
         "VLLM_TPU_MK_L47_FOLD=1: the whole step must end on layer 47's QSA layer "
         f"(L {L})"
     )
-    return {"l47_sink": True}
+    return {} if _sinkskip(L) else {"l47_sink": True}
 
 
 def sink_width(budget: int, ratio: int = RATIO) -> int:
@@ -216,4 +216,48 @@ def write_sink(attn: Any, selected: Any) -> bool:
     )
 
     update_rows_(sink, pad_cols(selected, sink.shape[-1]))
+    return True
+
+
+def sink_off() -> bool:
+    """VLLM_TPU_MK_L47_SINK_OFF (default False; registered in megakernel/envs.py)."""
+    return bool(envs.VLLM_TPU_MK_L47_SINK_OFF)
+
+
+def check_sink_off() -> None:
+    """Validate VLLM_TPU_MK_L47_SINK_OFF preconditions; no-op when off."""
+    if not sink_off():
+        return
+    if not l47f_on():
+        raise ValueError(
+            "VLLM_TPU_MK_L47_SINK_OFF=1 needs VLLM_TPU_MK_L47_FOLD=1 "
+            "(without the fold there is no sink export)"
+        )
+    from vllm_torchtpu.models.qwen4_exp.experimental import plan
+
+    if plan.value("VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"):
+        raise ValueError(
+            "VLLM_TPU_MK_L47_SINK_OFF=1 refused with the planned "
+            "VLLM_TPU_QSA_DRAFT_SHARED_SELECTION on: the MTP draft's "
+            "shared-selection sink would go unwritten"
+        )
+
+
+def sink_export_on() -> bool:
+    """Whether the whole step exports layer 47's selection and writes the sink."""
+    return l47f_on() and not sink_off()
+
+
+def _sinkskip(L: int) -> bool:
+    """`l47f_options` SINKSKIP branch: True drops the sink export."""
+    if not sink_off():
+        return False
+    check_sink_off()
+    _log_once(
+        "sinkskip",
+        "q38 SINKSKIP whole step: VLLM_TPU_MK_L47_SINK_OFF=1 (L %d): "
+        "layer-47 sink export, TP all-gather and stock selected expansion "
+        "skipped (planned draft shared selection off)",
+        L,
+    )
     return True

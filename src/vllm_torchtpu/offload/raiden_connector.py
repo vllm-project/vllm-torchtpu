@@ -114,6 +114,7 @@ from vllm_torchtpu.offload.metrics import (
     compute_load_tokens_by_source,
     split_external_hit,
 )
+from vllm_torchtpu.offload.probation import FirstTurnProbation
 from vllm_torchtpu.offload.raiden_store import (
     AdmissionOp,
     RaidenLoadStoreSpec,
@@ -601,6 +602,9 @@ class _VictimAsync:
                 manager.submit_store_job(
                     job_id, [k for k, _ in store], [b.block_id for _, b in store]
                 )
+                prob = sched.__dict__.get("_probation")
+                if prob is not None:
+                    prob.on_stored(k for k, _ in store)
                 self.parked[job_id] = _ParkedVictims(
                     pool, [b for _, b in store], time.perf_counter()
                 )
@@ -706,6 +710,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             self._enable_load_fence(tpu_envs.VLLM_TPU_OFFLOAD_LOAD_FENCE)
         if tpu_envs.VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED:
             self._enable_supersede()
+        if tpu_envs.VLLM_TPU_OFFLOAD_TIER_FIRST_TURN_PROBATION:
+            self._enable_probation()
         tail_unit = prompt_tail.unit()
         if tail_unit is not None:
             self._enable_prompt_tail(tail_unit)
@@ -979,6 +985,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 job_id = self._generate_job_id()
                 t0 = time.perf_counter()
                 manager.submit_store_job(job_id, keys, [source[k] for k in keys])
+                prob = self.__dict__.get("_probation")
+                if prob is not None:
+                    prob.on_stored(keys)
                 done = manager.drain_jobs({job_id})
                 if self.__dict__.get("_fatal_drain", False) and not any(
                     f.job_id == job_id for f in done
@@ -1013,6 +1022,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if vasync is not None:
             # After this pass's own victims drained, before its metadata ships.
             vasync.top_up(self._victim_ref())
+        prob = self.__dict__.get("_probation")
+        if prob is not None:
+            prob.flush()
         tap.advance()
 
     def _enable_exclusive_restore(self) -> None:
@@ -1117,6 +1129,23 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             groups,
             ",".join(c.name for c in manager.classes if c.per_checkpoint),
             SUPERSEDE_MAP_CAP,
+        )
+
+    def _enable_probation(self) -> None:
+        """``VLLM_TPU_OFFLOAD_TIER_FIRST_TURN_PROBATION`` (offload/probation.py):
+        the tier demotes the blocks of first-turn requests once they land.
+        Uses the demotion queue of VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED."""
+        if self.__dict__.get("_supersede") is None:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: "
+                "VLLM_TPU_OFFLOAD_TIER_FIRST_TURN_PROBATION needs "
+                "VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED=1 (its demotion queue)"
+            )
+        manager = self._raiden_manager
+        self._probation = FirstTurnProbation(manager.holds, manager.demote)
+        logger.info(
+            "TPURaidenOffloadingConnector: first-turn probation on (the tier "
+            "demotes the blocks of requests that extend no finished chain)"
         )
 
     def _enable_prompt_tail(self, u: int) -> None:
@@ -1329,6 +1358,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             line += f" {sup.telemetry()} tier_demote=" + ",".join(
                 f"{k}:{v}" for k, v in stats.items()
             )
+        prob = self.__dict__.get("_probation")
+        if prob is not None:
+            line += " " + prob.telemetry()
         tail = self.__dict__.get("_tail")
         if tail is not None:
             line += " " + tail.telemetry()
@@ -1381,6 +1413,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             tel = self.telemetry
             tel["ck_sup_finished"] = tel.get("ck_sup_finished", 0) + 1
             tel["ck_demote_superseded"] = tel.get("ck_demote_superseded", 0) + demoted
+        prob = self.__dict__.get("_probation")
+        if prob is not None:
+            # The prompt's full blocks only: the next turn's prompt need not
+            # repeat this turn's output token for token.
+            group = self.config.kv_group_configs[0]
+            hash_tokens = group.tokens_per_chunk // group.hashes_per_chunk
+            prompt = int(getattr(request, "num_prompt_tokens", 0) or 0)
+            prob.on_finished(request.block_hashes[: prompt // hash_tokens])
         tail = self.__dict__.get("_tail")
         if tail is not None:
             tail.on_finished(self, request)

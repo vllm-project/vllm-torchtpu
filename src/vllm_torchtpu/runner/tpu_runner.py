@@ -741,6 +741,7 @@ def _vps_verify_fb_impl(
         topk_keys=topk_keys,
         topk_cutoff=topk_cutoff,
         verify_fuse=verify_fuse,
+        gather_one=envs.VLLM_TPU_VPS_GATHER_ONE,
     )
     if ro_groups is None:
         return out
@@ -826,6 +827,7 @@ def _vps_verify_rng_impl(
             topk_keys=topk_keys,
             topk_cutoff=topk_cutoff,
             verify_fuse=verify_fuse,
+            gather_one=envs.VLLM_TPU_VPS_GATHER_ONE,
         )
     else:
         res = vp_sampler.vp_verify_from_local(
@@ -1023,6 +1025,23 @@ def _vfy_one_rng_impl(
 
 _vfy_one_rng_compiled = _static_shape_args(
     helper_compile("vfy_one_rng")(_vfy_one_rng_impl)
+)
+
+
+def _vfy_one_rng_fold_impl(
+    read_offsets: torch.Tensor, al_total: torch.Tensor, *rcall: Any
+) -> Any:
+    """``_vfy_one_rng_impl`` that also writes its read offsets into
+    ``read_offsets`` in place and returns ``al_total`` plus its acceptance
+    stats in the ``al`` slot (VLLM_TPU_VFY_FOLD_STATE)."""
+    res = _vfy_one_rng_impl(*rcall)
+    ro_idx, ro_vals, al = res[2], res[3], res[4]
+    read_offsets.index_put_((ro_idx,), ro_vals)
+    return (*res[:4], al_total + al.to(torch.int64), *res[5:])
+
+
+_vfy_one_rng_fold_compiled = _static_shape_args(
+    helper_compile("vfy_one_rng_fold")(_vfy_one_rng_fold_impl)
 )
 
 
@@ -2479,6 +2498,7 @@ class TPUModelRunner(GPUModelRunner):
         self._vps_topk_keys = envs.VLLM_TPU_VPS_TOPK_KEYS
         self._vps_topk_cutoff = envs.VLLM_TPU_VPS_TOPK_CUTOFF
         self._vps_verify_fuse = vps_wiring.verify_fuse()
+        self._vfy_fold_state = envs.VLLM_TPU_VFY_FOLD_STATE
         self._vrng: _l4_samp2.VrngCtl | None = None
         self._vps_fb_stats: torch.Tensor | None = None
         self._vps_fb_chunks = 0
@@ -8550,10 +8570,15 @@ class TPUModelRunner(GPUModelRunner):
         ro: tuple[Any, ...],
         indices: torch.Tensor,
         offsets: torch.Tensor,
+        *,
+        written: bool = False,
     ) -> None:
+        """``written``: the verify program already wrote them
+        (VLLM_TPU_VFY_FOLD_STATE)."""
         buf = self.mamba_slot_read_offsets
         assert buf is not None
-        buf.index_put_((indices,), offsets)
+        if not written:
+            buf.index_put_((indices,), offsets)
         groups = ro[0]
         width = int(groups[0].shape[0])
         self._fused_read_offsets_applied = True
@@ -8992,18 +9017,28 @@ class TPUModelRunner(GPUModelRunner):
             return self._vfy_chain(
                 local_cold, args, num_active, fallback_rows, fb_u, ro, rng
             )
+        fold = rng is not None and self._vfy_fold_state
         if rng is not None:
-            res = _vfy_one_rng_compiled(*rcall)
+            if fold:
+                assert self.mamba_slot_read_offsets is not None
+                res = _vfy_one_rng_fold_compiled(
+                    self.mamba_slot_read_offsets, rng.al_total(), *rcall
+                )
+            else:
+                res = _vfy_one_rng_compiled(*rcall)
             out, acc, ro_idx, ro_vals, al, nxt = res[:6]
             rng.advanced(nxt)
-            rng.add_al(al)
+            if fold:
+                rng.al_dev = al
+            else:
+                rng.add_al(al)
             seed_outs = res[6:]
             vfy.note("vfy_vrng")
         else:
             res = _vfy_one_compiled(*call)
             out, acc, ro_idx, ro_vals = res[:4]
             seed_outs = res[4:]
-        self._apply_folded_read_offsets(ro, ro_idx, ro_vals)
+        self._apply_folded_read_offsets(ro, ro_idx, ro_vals, written=fold)
         self._vps_fb_stats = acc
         self._vfy_fb_tick()
         if spec is not None:
@@ -9943,6 +9978,11 @@ class TPUModelRunner(GPUModelRunner):
                     if self._vps_verify_fuse:
                         if self._vps_fb_path or self._vrng is not None:
                             logger.info(vps_wiring.VERIFY_FUSE_ENGAGED)
+                            if self._vps_fb_path and envs.VLLM_TPU_VPS_GATHER_ONE:
+                                logger.info(
+                                    "VLLM_TPU_VPS_GATHER_ONE: the fallback verify "
+                                    "gathers its candidates in one all-gather (was 3)"
+                                )
                         else:
                             logger.warning(
                                 "VLLM_TPU_HXS_VERIFY_FUSE=1 is inert: it packs the "
@@ -9950,6 +9990,11 @@ class TPUModelRunner(GPUModelRunner):
                                 "VLLM_TPU_VPS_DRAWS=candidate) and the in-graph RNG "
                                 "verify (VLLM_TPU_VPS_INGRAPH_RNG) only"
                             )
+                    if self._vfy_fold_state and self._vrng is not None:
+                        logger.info(
+                            "VLLM_TPU_VFY_FOLD_STATE: the VFY-ONE in-graph RNG "
+                            "program writes the read offsets and AL stats"
+                        )
 
         # If using eagle3/mtp or dflash speculative decoding, load the draft model and
         # share the target's embeddings / LM head (if the draft requires it).
@@ -12419,7 +12464,20 @@ class TPUModelRunner(GPUModelRunner):
                             vfy.programs += 1
                             if vrng is not None and vrng_counter is not None:
                                 rc = self._vfy_rng_call(c, vrng_counter)
-                                synchronize_tensors(_vfy_one_rng_compiled(*rc))
+                                if self._vfy_fold_state:
+                                    # A scratch copy: warm-up must not write
+                                    # the live read offsets.
+                                    synchronize_tensors(
+                                        _vfy_one_rng_fold_compiled(
+                                            torch.empty_like(
+                                                self.mamba_slot_read_offsets
+                                            ),
+                                            vfy.acc_zero,
+                                            *rc,
+                                        )
+                                    )
+                                else:
+                                    synchronize_tensors(_vfy_one_rng_compiled(*rc))
                                 vrng.warm_key(("vfy",) + _vfy_one.key(*rc[1:]))
                                 vrng_programs += 1
         rss1 = _vfy_rss_bytes()

@@ -371,6 +371,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and exports layer 47's per-row selected groups into the MTP draft shared-selection
     # sink so real acceptance-length speculative decode stays exact. Default OFF.
     "VLLM_TPU_MK_L47_FOLD": env_bool("VLLM_TPU_MK_L47_FOLD"),
+    "VLLM_TPU_MK_L47_SINK_OFF": env_bool("VLLM_TPU_MK_L47_SINK_OFF", default=False),
     # Qwen4-exp pooled QSA decode/verify steps: write main KV, compressed
     # indexer keys and the raw ring/tags of a layer with one Pallas kernel
     # whose row DMAs are all in flight together, and read the ring with every
@@ -493,6 +494,11 @@ def __dir__() -> list[str]:
 _COMPILE_KEY_IGNORED = frozenset(
     {"CDK_OUTPUT_DIR", "VLLM_TPU_MK_OPERAND_DUMP", "VLLM_TPU_MK_STEP_MIX_INTERVAL_S"}
 )
+_COMPILE_KEY_OMIT_WHEN_FALSE = frozenset(
+    {
+        "VLLM_TPU_MK_L47_SINK_OFF",
+    }
+)
 
 
 def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
@@ -507,7 +513,10 @@ def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
         if name in _COMPILE_KEY_IGNORED:
             continue
         try:
-            factors[name] = getter()
+            val = getter()
+            if name in _COMPILE_KEY_OMIT_WHEN_FALSE and not val:
+                continue
+            factors[name] = val
         except Exception:  # the reference skipped (and logged) an unparseable value
             continue
     return {"mk_env": factors}

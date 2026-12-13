@@ -678,6 +678,30 @@ def _gather_packed(
     return out
 
 
+def _all_gather_packed(
+    all_gather: Callable[[torch.Tensor], torch.Tensor],
+    tensors: tuple[torch.Tensor, ...],
+) -> list[torch.Tensor]:
+    """``[all_gather(t) for t in tensors]`` for last-dimension gathers of 2-D
+    ``[rows, w]`` tensors (rank-major ``[rows, TP * w]``), from one gather of
+    their bits packed as int32 columns (VLLM_TPU_VPS_GATHER_ONE)."""
+    packs = [_pack_i32(t) for t in tensors]
+    packed = torch.cat([p for p, _ in packs], dim=1)
+    width = packed.shape[1]
+    g = all_gather(packed)
+    rows = g.shape[0]
+    assert rows == packed.shape[0] and g.shape[1] % width == 0, (g.shape, width)
+    g = g.reshape(rows, g.shape[1] // width, width)
+    out, lo = [], 0
+    for p, (dtype, shape, mode) in packs:
+        assert len(shape) == 2, shape
+        w = p.shape[1]
+        part = g[:, :, lo : lo + w].reshape(rows, -1)
+        out.append(_unpack_i32(part, (dtype, part.shape, mode), rows))
+        lo += w
+    return out
+
+
 def _packed_rows(
     cands: tuple[torch.Tensor, ...],
     bonus_idx: torch.Tensor,
@@ -772,12 +796,14 @@ def vp_verify_fb(
     topk_keys: bool = False,
     topk_cutoff: bool = False,
     verify_fuse: bool = False,
+    gather_one: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """VPS verify with per-row full-vocabulary fallback and optional candidate or
     in-graph counter draws.
 
-    ``verify_fuse`` (VLLM_TPU_HXS_VERIFY_FUSE) packs the glue gathers; the
-    result is the same bit for bit.
+    ``verify_fuse`` (VLLM_TPU_HXS_VERIFY_FUSE) packs the glue gathers, and with
+    it ``gather_one`` (VLLM_TPU_VPS_GATHER_ONE) the three candidate all-gathers;
+    the result is the same bit for bit.
 
     Returns ``(next_tokens [B, K + 1] int32, stats [3] int32)`` where ``stats``
     is ``[flagged_rows, covered_rows, uncovered_rows]``.
@@ -785,8 +811,11 @@ def vp_verify_fb(
     vals, ids, sent = local_candidates_ext(
         local_logits, shard_offset, kc, block, topk_keys=topk_keys
     )
-    cv, ci = merge_candidates(vals, ids, all_gather)
-    cs = all_gather(sent)
+    if verify_fuse and gather_one:
+        cv, ci, cs = _all_gather_packed(all_gather, (vals, ids, sent))
+    else:
+        cv, ci = merge_candidates(vals, ids, all_gather)
+        cs = all_gather(sent)
     num_bonus = bonus_logits_indices.shape[0]
     num_target = target_logits_indices.shape[0]
     device = local_logits.device

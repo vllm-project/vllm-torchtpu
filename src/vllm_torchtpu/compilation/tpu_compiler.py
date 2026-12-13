@@ -543,6 +543,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_HOST_LEAN",
     "VLLM_TPU_DIRECT_DISPATCH",
     "VLLM_TPU_FP4_DECODE_EXPERTS",
+    "VLLM_TPU_OFFLOAD_TIER_FIRST_TURN_PROBATION",
+    "VLLM_TPU_VPS_GATHER_ONE",
+    "VLLM_TPU_VFY_FOLD_STATE",
+    "VLLM_TPU_MK_L47_SINK_OFF",
     "VLLM_TPU_OFFLOAD_HOST_HEADROOM_BYTES",
     "QWEN4_EXP_HOST_TIER_POLICY",
     "QWEN4_EXP_PD_DRAFT_CACHE",
@@ -950,6 +954,9 @@ _TPU_COMPILE_ENV_KEYED_WHEN_ON: dict[str, tuple[str, ...]] = {
     # when the fused MoE decode kernel arms, so its padding mask can arm.
     "VLLM_TPU_PADDING_STATE_BEFORE_ARM": ("", "0", "false", "no", "off"),
     "VLLM_TPU_FP4_DECODE_EXPERTS": ("", "0", "false", "no", "off"),
+    "VLLM_TPU_VPS_GATHER_ONE": ("", "0", "false", "no", "off"),
+    "VLLM_TPU_VFY_FOLD_STATE": ("", "0", "false", "no", "off"),
+    "VLLM_TPU_MK_L47_SINK_OFF": ("", "0", "false", "no", "off"),
 }
 
 

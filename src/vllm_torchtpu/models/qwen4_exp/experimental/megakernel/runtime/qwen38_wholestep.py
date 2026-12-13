@@ -45,7 +45,14 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c
     UNION_STATS_REQS,
 )
 
-from .qwen38_l47fold import l47f_on, l47f_options, sink_width, write_sink
+from .qwen38_l47fold import (
+    check_sink_off,
+    l47f_on,
+    l47f_options,
+    sink_export_on,
+    sink_width,
+    write_sink,
+)
 from .qwen38_segment_call import T_VERIFY
 from .qwen38_wholestep_cache import QSALayerCache
 from .qwen38_wholestep_call import (
@@ -135,7 +142,7 @@ class _WholeKind:
                 # copy, [11, 16, 1, 128] -> [88, 16, 1, 128]); bucket-independent.
                 shape = (len(qsa) - int(tail), UNION_STATS_REQS, 1, 128)
                 out.append(hidden.new_empty(shape, dtype=torch.int32))
-            if self.l47f:
+            if self.l47f and sink_export_on():
                 out.append(
                     hidden.new_empty(
                         (hidden.shape[0], sink_width(int(self.kw["budget"]))),
@@ -244,6 +251,7 @@ class Qwen38WholeStep(nn.Module):
         # second one-layer kernel. `l47f` additionally exports layer 47's selection
         # into the MTP draft shared-selection sink.
         self.l47f = l47f_on()
+        check_sink_off()
         self.fused = bool(envs.VLLM_TPU_MK_WHOLE_L45) or self.l47f
         self.tail = self.tail or self.fused
         if self.tail:
@@ -512,7 +520,7 @@ class Qwen38WholeStep(nn.Module):
             # program (bench: ShapeSpecializationError at bucket 32); only
             # copy.
             self.union_stats.copy_(outs[2])
-        if self.l47f and self.write:
+        if self.l47f and self.write and sink_export_on():
             write_sink(self.layers[self.qsa_ids[-1]].self_attn, outs[2])
         return res
 

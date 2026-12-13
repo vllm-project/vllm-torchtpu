@@ -218,6 +218,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC: float = 0.25
     VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED: bool = False
     VLLM_TPU_OFFLOAD_TIER_DEMOTE_SUPERSEDED: bool = False
+    VLLM_TPU_OFFLOAD_TIER_FIRST_TURN_PROBATION: bool = False
     VLLM_TPU_OFFLOAD_PROMPT_TAIL_UNIT: str = ""
     VLLM_TPU_OFFLOAD_DIVERGENT_HITS: bool = False
     VLLM_TPU_OFFLOAD_TIER_POLICY: str = "write_through"
@@ -285,6 +286,9 @@ if TYPE_CHECKING:
     VLLM_TPU_HOST_LEAN: bool = False
     VLLM_TPU_DIRECT_DISPATCH: bool = False
     VLLM_TPU_FP4_DECODE_EXPERTS: bool = False
+    VLLM_TPU_VPS_GATHER_ONE: bool = False
+    VLLM_TPU_VFY_FOLD_STATE: bool = False
+    VLLM_TPU_MK_L47_SINK_OFF: bool = False
     VLLM_TPU_OFFLOAD_HOST_HEADROOM_BYTES: int = 0
     QWEN4_EXP_HOST_TIER_POLICY: str = ""
     QWEN4_EXP_PD_DRAFT_CACHE: str = ""
@@ -2085,6 +2089,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_FP4_DECODE_EXPERTS": env_bool(
         "VLLM_TPU_FP4_DECODE_EXPERTS", default=False
     ),
+    "VLLM_TPU_OFFLOAD_TIER_FIRST_TURN_PROBATION": env_bool(
+        "VLLM_TPU_OFFLOAD_TIER_FIRST_TURN_PROBATION", default=False
+    ),
+    "VLLM_TPU_VPS_GATHER_ONE": env_bool("VLLM_TPU_VPS_GATHER_ONE", default=False),
+    "VLLM_TPU_VFY_FOLD_STATE": env_bool("VLLM_TPU_VFY_FOLD_STATE", default=False),
+    "VLLM_TPU_MK_L47_SINK_OFF": env_bool("VLLM_TPU_MK_L47_SINK_OFF", default=False),
     "VLLM_TPU_OFFLOAD_HOST_HEADROOM_BYTES": lambda: int(
         os.environ.get("VLLM_TPU_OFFLOAD_HOST_HEADROOM_BYTES", "0") or 0
     ),

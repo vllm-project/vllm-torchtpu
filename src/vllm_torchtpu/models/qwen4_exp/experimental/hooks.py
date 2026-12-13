@@ -54,6 +54,14 @@ def _megakernel_compile_key_factors(vllm_config) -> dict:
     return mk_envs.compile_key_factors(vllm_config)
 
 
+_EXP_COMPILE_KEY_OMIT_WHEN_FALSE = frozenset(
+    {
+        "VLLM_TPU_DIRECT_DISPATCH",
+        "VLLM_TPU_MK_L47_SINK_OFF",
+    }
+)
+
+
 def _qwen4_exp_compile_key_factors(vllm_config) -> dict:
     from . import envs
     from .ops import tp_ar_decode
@@ -64,7 +72,10 @@ def _qwen4_exp_compile_key_factors(vllm_config) -> dict:
         if name == "VLLM_TPU_HOST_LEAN":
             continue
         try:
-            exp_env[name] = getter()
+            val = getter()
+            if name in _EXP_COMPILE_KEY_OMIT_WHEN_FALSE and not val:
+                continue
+            exp_env[name] = val
         except Exception:
             continue
     factors["experimental_env"] = exp_env

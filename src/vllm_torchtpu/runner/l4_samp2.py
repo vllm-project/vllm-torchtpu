@@ -272,6 +272,13 @@ class VrngCtl:
         if dl is not None:
             p[2] += int(sum(int(x) for x in dl[:num_active]))
 
+    def al_total(self) -> torch.Tensor:
+        """The device ``[accepted, drafted, spec_rows]`` total, zeros before
+        the first call (VLLM_TPU_VFY_FOLD_STATE adds to it in the verify)."""
+        if self.al_dev is None:
+            self.al_dev = torch.zeros(3, dtype=torch.int64, device=self.device)
+        return self.al_dev
+
     def add_al(self, al: torch.Tensor) -> None:
         """Accumulate one call's device ``[accepted, drafted, spec_rows]``."""
         al64 = al.to(torch.int64)
