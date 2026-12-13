@@ -531,7 +531,7 @@ def is_pair_supported(
         and w13.shape == (k, 2 * inter)
         and inter % PAIR_WIDTH == 0
         and k % (PAIR_K_SPLIT * _FP8_ROW_TILE) == 0
-        and s13.size == 2 * inter
+        and s13.shape == (2 * inter,)
         and x.dtype == jnp.bfloat16
         and w13.dtype == jnp.float8_e4m3fn
         and s13.dtype == jnp.float32
@@ -561,9 +561,9 @@ def _matmul_pair_kernel(rank, *refs, pairs, priority, k_split, side=None, side_a
     """`refs`, in pallas_call order (inputs, outputs, scratch), each group
     followed by the side work's own:
     q [T, k] fp8 (this core's quantized rows), xs [T, 1] f32 (their row
-    scales), w HBM [k, n] fp8, s HBM [1, n] f32; out HBM [T, n] bf16 (this
+    scales), w HBM [k, n] fp8, s HBM [n] f32; out HBM [T, n] bf16 (this
     core's rows); qb [2T, k] fp8 (half h's rows at rows h * T), xsb [2T, 1]
-    f32, wb [depth, k, width] fp8, sb [1, n / 2] f32 (this half's column
+    f32, wb [depth, k, width] fp8, sb [n / 2] f32 (this half's column
     scales), ob [windows, 2T, width] bf16, rsem DMA [2] (local row copies),
     ssem DMA, wsem DMA [depth], osem DMA, rrecv DMA [2] (the mate's rows),
     orecv DMA (the mate's columns of this core's rows), send DMA (every copy
@@ -578,7 +578,7 @@ def _matmul_pair_kernel(rank, *refs, pairs, priority, k_split, side=None, side_a
     rsem, ssem, wsem, osem, rrecv, orecv, send = (next(it) for _ in range(7))
     side_scratch = list(it)
     tokens = q.shape[0]
-    half_n = sb.shape[1]
+    half_n = sb.shape[0]
     depth, width = wb.shape[0], wb.shape[2]
     windows = half_n // width
     # Scalar selects over the static table: a table operand would be one
@@ -623,7 +623,7 @@ def _matmul_pair_kernel(rank, *refs, pairs, priority, k_split, side=None, side_a
         )
         for r, (src, dst) in enumerate(rows)
     )
-    s_copy = pltpu.make_async_copy(s.at[:, pl.ds(col0, half_n)], sb, ssem)
+    s_copy = pltpu.make_async_copy(s.at[pl.ds(col0, half_n)], sb, ssem)
 
     def out_cols(i):
         return out.at[:, pl.ds(col0 + i * width, width)]
@@ -678,7 +678,7 @@ def _matmul_pair_kernel(rank, *refs, pairs, priority, k_split, side=None, side_a
             if i + depth < windows:
                 start(i + depth)
             # xla_quantized_matmul's epilogue: row scale, then column scale.
-            z = (z * xsb[...]) * sb[:, pl.ds(i * width, width)]
+            z = (z * xsb[...]) * sb[pl.ds(i * width, width)][None, :]
             ob[i] = z.astype(out.dtype)
             out_copy(i).start()
             out_send(i).start()
@@ -709,7 +709,7 @@ def _quantized_matmul_pair(x, w, s, rank, pairs, side=None):
     windows = half_n // width
     x_q, x_scale = quantize_tensor(x, w.dtype)
     hbm = pltpu.HBM
-    w, s = (pltpu.with_memory_space_constraint(a, hbm) for a in (w, s.reshape(1, n)))
+    w, s = (pltpu.with_memory_space_constraint(a, hbm) for a in (w, s))
     dma = pltpu.SemaphoreType.DMA
     side_in = () if side is None else tuple(side.in_specs)
     side_out = () if side is None else tuple(side.out_specs)
@@ -738,7 +738,7 @@ def _quantized_matmul_pair(x, w, s, rank, pairs, side=None):
                 pltpu.VMEM((rows, k), w.dtype),  # qb
                 pltpu.VMEM((rows, 1), jnp.float32),  # xsb
                 pltpu.VMEM((depth, k, width), w.dtype),  # wb
-                pltpu.VMEM((1, half_n), jnp.float32),  # sb
+                pltpu.VMEM((half_n,), jnp.float32),  # sb
                 pltpu.VMEM((windows, rows, width), x.dtype),  # ob
                 dma((2,)),
                 dma,
