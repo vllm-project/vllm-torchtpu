@@ -6453,6 +6453,15 @@ class TPUModelRunner(GPUModelRunner):
 
             arm_shared_down(self.model)
 
+        # After the MoE norm pairings: it pairs only the shared-expert norms.
+        if envs.TPU_FUSED_ADD_RMSNORM and envs.TPU_PREFILL_OPROJ_NORM:
+            from vllm_torchtpu.layers.adapter.rmsnorm import arm_oproj_norm
+
+            n_on = arm_oproj_norm(self.model)
+            logger.info(
+                "TPU_PREFILL_OPROJ_NORM: %d post-attention norms run o_proj", n_on
+            )
+
         # After moe_tp_decode and its prequant pairing: the split reuses their ops.
         if envs.TPU_PREFILL_SEQ_PARALLEL:
             from vllm_torchtpu.layers.adapter import prefill_token_split

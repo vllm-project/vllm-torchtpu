@@ -408,6 +408,25 @@ def _pack_latent_op(kv_offset: int, kv_rank: int, rope_dim: int) -> Any:
     return op
 
 
+def _uv_quant_jax(latent: jax.Array, w_uv: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """`_uv_quant_oproj_jax` without o_proj, for TPU_PREFILL_OPROJ_NORM:
+    o_proj's fp8 rows `[T, H * v_head_dim]` and their scale `[T, 1]`."""
+    return fused_project_uv_quant(latent, w_uv, jnp.float8_e4m3fn)
+
+
+def _fake_uv_quant(
+    latent: torch.Tensor, w_uv: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, width = latent.shape[0], w_uv.shape[0] * w_uv.shape[2]
+    return (
+        latent.new_empty((rows, width), dtype=torch.float8_e4m3fn),
+        latent.new_empty((rows, 1), dtype=torch.float32),
+    )
+
+
+_UV_QUANT_OP = pallas.jax_op("pallas::mla_uv_quant", _uv_quant_jax)
+_UV_QUANT_OP.register_fake(_fake_uv_quant)
+
 # TPU_PREFILL_UV_QUANT_OPROJ's smallest bucket.
 UV_QUANT_MIN_TOKENS = 512
 _UV_QUANT_OPROJ_OP = pallas.jax_op("pallas::mla_uv_quant_oproj", _uv_quant_oproj_jax)
@@ -5002,8 +5021,19 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             and isinstance(attn_out, torch.Tensor)
             and attn_out.shape[-1] == self.num_heads * self.kv_lora_rank
         ):
+            latent = attn_out.view(-1, self.num_heads, self.kv_lora_rank)
+            norm_slot = getattr(self, "_oproj_norm_slot", None)
+            if norm_slot is not None and norm_slot.takes(latent.shape[0]):
+                # TPU_PREFILL_OPROJ_NORM: the post-attention norm runs o_proj
+                # on these rows; it never reads this method's output.
+                norm_slot.value = _UV_QUANT_OP(latent, self.mla_attn.W_UV)
+                return _retain_buffers(
+                    latent.new_empty((latent.shape[0], self.o_proj.weight.shape[1])),
+                    self.o_proj.weight,
+                    self.o_proj.weight_scale,
+                )
             return _UV_QUANT_OPROJ_OP(
-                attn_out.view(-1, self.num_heads, self.kv_lora_rank),
+                latent,
                 self.mla_attn.W_UV,
                 self.o_proj.weight,
                 self.o_proj.weight_scale,

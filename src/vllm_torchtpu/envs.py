@@ -294,6 +294,7 @@ if TYPE_CHECKING:
     TPU_MLA_DECODE_PROLOGUE: bool = False
     TPU_MLA_ABSORB_Q_FROM_HEAD: bool = False
     TPU_PREFILL_UV_QUANT_OPROJ: bool = False
+    TPU_PREFILL_OPROJ_NORM: bool = False
     TPU_MLA_ABSORB_FULL_Q: bool = False
     TPU_MLA_SPARSE_FLAT_Q: bool = False
     TPU_MLA_KV_WRITE_IN_GATHER: bool = False
@@ -1337,6 +1338,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # no head-major copy, no bf16 [T, H * V] in HBM) and o_proj in another
     # (`prequantized_matmul_pallas`). Same bits as the bmm + o_proj it replaces.
     "TPU_PREFILL_UV_QUANT_OPROJ": env_bool("TPU_PREFILL_UV_QUANT_OPROJ", default=False),
+    # With TPU_PREFILL_UV_QUANT_OPROJ and TPU_FUSED_ADD_RMSNORM_QUANT_MOE's
+    # shared-expert norm: on the buckets both take, o_proj and the
+    # post-attention add + RMSNorm + quants run as one Pallas kernel
+    # (`fused_oproj_rmsnorm`), so o_proj's bf16 output never goes through HBM.
+    # Same bits as the two kernels it replaces.
+    "TPU_PREFILL_OPROJ_NORM": env_bool("TPU_PREFILL_OPROJ_NORM", default=False),
     # With TPU_MLA_DECODE_PROLOGUE, backbone buckets the Pallas absorb_q takes
     # (T >= absorb_q.MIN_TOKENS): the MLA wrapper also keeps q as the q_b
     # output [T, H * 256] (k_pe ropes with itself as the dead query, the dead

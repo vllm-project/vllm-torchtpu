@@ -37,6 +37,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels import fused_add_rmsnorm as kernel
+from vllm_torchtpu.kernels import fused_oproj_rmsnorm
 from vllm_torchtpu.kernels.quantized_matmul import fp8_skinny
 from vllm_torchtpu.layers.adapter.linear_common import (
     FP8_PALLAS_N_ATTR,
@@ -899,6 +900,146 @@ def keep_upstream_path(model: torch.nn.Module) -> int:
     return n
 
 
+class OprojNormSlot:
+    """TPU_PREFILL_OPROJ_NORM's hand-off from an MLA wrapper to its layer's
+    post-attention norm: the bucket rule both sides follow (plain ints, set at
+    arming) and o_proj's fp8 rows, which the wrapper leaves here instead of
+    running o_proj. A plain object, as ``PrequantSlot``."""
+
+    __slots__ = ("value", "min_tokens", "k", "n")
+
+    def __init__(self, min_tokens: int, k: int, n: int) -> None:
+        self.value = None
+        self.min_tokens = min_tokens
+        self.k = k
+        self.n = n
+
+    def takes(self, tokens: int) -> bool:
+        return (
+            tokens > self.min_tokens
+            and fused_oproj_rmsnorm.can_use_oproj_add_rms_norm_quant_moe_shared(
+                tokens, self.k, self.n
+            )
+        )
+
+
+_oproj_norm_ops: dict[float, object] = {}
+
+
+def _get_oproj_norm_op(eps: float):
+    """The o_proj + add + RMSNorm + quants op of TPU_PREFILL_OPROJ_NORM (built
+    at arming). Returns ``_get_quant_moe_shared_op``'s outputs."""
+    key = float(eps)
+    op = _oproj_norm_ops.get(key)
+    if op is not None:
+        return op
+    with _ops_lock:
+        op = _oproj_norm_ops.get(key)
+        if op is not None:
+            return op
+        tag = f"{float(eps):.3e}".replace(".", "p").replace("-", "m").replace("+", "")
+
+        def fn(
+            x_q: jax.Array,
+            x_scale: jax.Array,
+            w_o: jax.Array,
+            s_o: jax.Array,
+            residual: jax.Array,
+            weight: jax.Array,
+        ) -> tuple[jax.Array, ...]:
+            return fused_oproj_rmsnorm.oproj_add_rms_norm_quant_moe_shared(
+                x_q, x_scale, w_o, s_o, residual, weight, eps=float(eps)
+            )
+
+        def fake(x_q, x_scale, w_o, s_o, residual, weight):
+            x_q_moe, x_scale_moe, new_res = _quant_moe_fake(residual, residual)
+            return (
+                torch.empty_like(residual),
+                x_q_moe,
+                x_scale_moe,
+                torch.empty(
+                    residual.shape, dtype=torch.float8_e4m3fn, device=residual.device
+                ),
+                torch.empty(
+                    (residual.shape[0], 1), dtype=torch.float32, device=residual.device
+                ),
+                new_res,
+            )
+
+        op = pallas.jax_op(f"pallas::oproj_add_rmsnorm_quant_moe_shared_{tag}", fn)
+        op.register_fake(fake)
+        _oproj_norm_ops[key] = op
+        return op
+
+
+def arm_oproj_norm(model: torch.nn.Module) -> int:
+    """TPU_PREFILL_OPROJ_NORM: pair each decoder layer's MLA wrapper with its
+    post-attention norm where the norm feeds the routed and shared experts
+    (``_get_quant_moe_shared_op``) and the wrapper's prefill buckets run
+    TPU_PREFILL_UV_QUANT_OPROJ. On the buckets both take the wrapper returns
+    after the uv quant, and the norm runs o_proj inside its own kernel. The
+    norm holds aliases of o_proj's weight and scale, never the module.
+
+    Call after ``arm_prequant_moe``, on the target model only. Returns the
+    pair count."""
+    global _retain_buffers
+    from vllm.model_executor.models.deepseek_v2 import DeepseekV2DecoderLayer
+
+    from vllm_torchtpu.layers.adapter.attention import (
+        _retain_buffers as retain_buffers,
+    )
+    from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
+        UV_QUANT_MIN_TOKENS,
+        VllmTPUMultiHeadLatentAttentionWrapper,
+    )
+    from vllm_torchtpu.layers.adapter.linear_common import is_xla_fp8_projection
+
+    _retain_buffers = retain_buffers
+    n = 0
+    for layer in model.modules():
+        ln_post = getattr(layer, "post_attention_layernorm", None)
+        attn = getattr(layer, "self_attn", None)
+        # The wrapper's placeholder output is safe only where the norm, with
+        # a residual, is its one reader: DeepseekV2DecoderLayer.forward.
+        if (
+            not isinstance(layer, DeepseekV2DecoderLayer)
+            or not isinstance(ln_post, TpuRMSNorm)
+            or attn is None
+            or ln_post._prequant_shared_slot is None
+            or ln_post._prequant_moe_slot is None
+            or ln_post._router_slot is not None
+        ):
+            continue
+        wrappers = [
+            m
+            for m in attn.modules()
+            if isinstance(m, VllmTPUMultiHeadLatentAttentionWrapper)
+        ]
+        if len(wrappers) != 1:
+            continue
+        o_proj = wrappers[0].o_proj
+        if (
+            not is_xla_fp8_projection(o_proj)
+            or getattr(o_proj, "tp_size", 1) != 1
+            or o_proj.weight.shape[1] != ln_post.hidden_size
+        ):
+            continue
+        min_tokens = max(
+            envs.bucket_gate_edge(ln_post._min_rows),
+            envs.bucket_gate_edge(UV_QUANT_MIN_TOKENS),
+            ln_post._prequant_moe_cut_over,
+        )
+        w, s = o_proj.weight, o_proj.weight_scale
+        slot = OprojNormSlot(min_tokens, w.shape[0], w.shape[1])
+        ln_post.register_buffer("_oproj_w", w.detach(), persistent=False)
+        ln_post.register_buffer("_oproj_ws", s.detach(), persistent=False)
+        ln_post._op_oproj_norm = _get_oproj_norm_op(ln_post.variance_epsilon)
+        ln_post._oproj_norm_slot = slot
+        wrappers[0]._oproj_norm_slot = slot
+        n += 1
+    return n
+
+
 @RMSNorm.register_oot
 class TpuRMSNorm(RMSNorm):
     """RMSNorm whose prefill-sized calls run the one-pass Pallas kernel."""
@@ -925,6 +1066,9 @@ class TpuRMSNorm(RMSNorm):
         self._op_quant_moe = None
         self._router_slot = None
         self._prequant_shared_slot = None
+        # TPU_PREFILL_OPROJ_NORM: set by arm_oproj_norm.
+        self._oproj_norm_slot = None
+        self._op_oproj_norm = None
         # TPU_FUSED_NORM_QKVA: set by arm_norm_qkva.
         self._nq_slot = None
         self._nq_ops: dict[Any, Any] = {}
@@ -988,6 +1132,8 @@ class TpuRMSNorm(RMSNorm):
         )
 
     def _forward(self, x: torch.Tensor, residual: torch.Tensor | None):
+        if self._oproj_norm_slot is not None:
+            return self._forward_oproj_norm(x, residual)
         if self._nq_slot is not None:
             if self._norm_qkva_applies(x, residual):
                 assert residual is not None
@@ -1029,6 +1175,27 @@ class TpuRMSNorm(RMSNorm):
             y = _retain_buffers(y, *self._nq_buffers())
             return y, new_res
         return self._forward_unfused(x, residual)
+
+    def _forward_oproj_norm(self, x: torch.Tensor, residual: torch.Tensor | None):
+        """TPU_PREFILL_OPROJ_NORM: where the attention wrapper left o_proj's fp8
+        rows in the slot, run o_proj with this norm (``x`` is a placeholder);
+        elsewhere the unfused path. Both sides lift the o_proj weight aliases."""
+        assert residual is not None and _retain_buffers is not None
+        slot = cast(OprojNormSlot, self._oproj_norm_slot)
+        fused, slot.value = slot.value, None
+        w_o = cast(torch.Tensor, self._oproj_w)
+        s_o = cast(torch.Tensor, self._oproj_ws)
+        if fused is None:
+            y, new_res = self._forward_unfused(x, residual)
+            return _retain_buffers(y, w_o, s_o), new_res
+        x_q, x_scale = fused
+        assert self._op_oproj_norm is not None
+        y, mx_q, mx_scale, y_q, y_scale, new_res = self._op_oproj_norm(
+            x_q, x_scale, w_o, s_o, residual, self.weight.data
+        )
+        cast(PrequantSlot, self._prequant_shared_slot).value = (y_q, y_scale)
+        cast(PrequantSlot, self._prequant_moe_slot).value = (mx_q, mx_scale)
+        return y, new_res
 
     def _forward_unfused(self, x: torch.Tensor, residual: torch.Tensor | None):
         if not self._use_pallas(x, residual):
