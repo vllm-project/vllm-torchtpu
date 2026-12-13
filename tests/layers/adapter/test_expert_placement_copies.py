@@ -16,22 +16,33 @@
 A table without copies must behave exactly as main's permutation tables did,
 so the parser is checked against a verbatim copy of main's parser from before
 copies existed; a table with copies is checked for its semantics, its strict
-validation, the hook that sizes its layers before vLLM allocates their
-weights, and `apply`.
+validation, the slot count a placed layer gets before vLLM allocates its
+weights (on a real RoutedExperts), and `apply`.
 """
 
 import functools
 import hashlib
 import json
-import sys
-import types
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.config import set_current_vllm_config
+from vllm.distributed import parallel_state
+from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.fused_moe.config import (
+    FusedMoEConfig,
+    FusedMoEParallelConfig,
+    MoEActivation,
+    RoutingMethodType,
+)
+from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
 
+import vllm_torchtpu
 from vllm_torchtpu.layers.adapter import expert_placement as ep
+from vllm_torchtpu.layers.adapter.custom_ops.routed_experts import VllmRoutedExperts
+from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
 
 pytestmark = pytest.mark.cpu_test
 
@@ -290,135 +301,7 @@ def test_the_tp8_table_copies_32_experts_per_layer():
         assert all(copy[v] != prim[v] for v in copied)
 
 
-# ---- sizing a copies table's layers before their weights exist ----
-
-
-def _manager(rank, local=4):
-    return SimpleNamespace(
-        use_ep=True,
-        ep_size=2,
-        ep_rank=rank,
-        global_num_experts=8,
-        num_fused_shared_experts=0,
-        _local_num_experts=local,
-        _expert_map=torch.arange(8, dtype=torch.int32),
-    )
-
-
-@pytest.fixture
-def vllm_moe(monkeypatch):
-    """vLLM's factory and map manager, restored after the test."""
-    from vllm.model_executor.layers import fused_moe as fused_pkg
-    from vllm.model_executor.layers.fused_moe import expert_map_manager as emm
-    from vllm.model_executor.layers.fused_moe import layer as fused_layer
-
-    monkeypatch.setattr(fused_layer, "FusedMoEFactory", fused_layer.FusedMoEFactory)
-    monkeypatch.setattr(fused_pkg, "FusedMoEFactory", fused_pkg.FusedMoEFactory)
-    monkeypatch.setattr(
-        emm.ExpertMapManager,
-        "_calculate_expert_maps",
-        emm.ExpertMapManager._calculate_expert_maps,
-    )
-    monkeypatch.setattr(fused_layer, "_tpu_copy_slot_hook", False, raising=False)
-    model = types.ModuleType("_fake_moe_model")
-    model.FusedMoEFactory = fused_layer.FusedMoEFactory
-    monkeypatch.setitem(sys.modules, model.__name__, model)
-    return SimpleNamespace(
-        layer=fused_layer,
-        pkg=fused_pkg,
-        emm=emm,
-        model=model,
-        factory=fused_layer.FusedMoEFactory,
-        calc=emm.ExpertMapManager._calculate_expert_maps,
-    )
-
-
-@pytest.mark.parametrize("table", [None, _permutation()], ids=["none", "permutation"])
-def test_without_copies_the_hook_is_never_installed(
-    tmp_path, monkeypatch, vllm_moe, table
-):
-    if table is None:
-        monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "")
-    else:
-        _use(tmp_path, monkeypatch, table)
-    assert ep.install_copy_slot_hook() is False
-    assert vllm_moe.layer.FusedMoEFactory is vllm_moe.factory
-    assert vllm_moe.pkg.FusedMoEFactory is vllm_moe.factory
-    assert vllm_moe.model.FusedMoEFactory is vllm_moe.factory
-    assert vllm_moe.emm.ExpertMapManager._calculate_expert_maps is vllm_moe.calc
-
-
-def test_a_copies_table_installs_the_hook_by_every_name(
-    tmp_path, monkeypatch, vllm_moe
-):
-    _use(tmp_path, monkeypatch, _copies())
-    assert ep.install_copy_slot_hook() is True
-    wrapped = vllm_moe.layer.FusedMoEFactory
-    assert wrapped is not vllm_moe.factory
-    assert vllm_moe.pkg.FusedMoEFactory is wrapped
-    assert vllm_moe.model.FusedMoEFactory is wrapped
-    assert vllm_moe.emm.ExpertMapManager._calculate_expert_maps is not vllm_moe.calc
-    assert ep.install_copy_slot_hook() is True  # once only
-    assert vllm_moe.layer.FusedMoEFactory is wrapped
-
-
-def test_a_placed_layer_is_sized_to_its_primaries_and_copies(tmp_path, monkeypatch):
-    _use(tmp_path, monkeypatch, _copies())
-    manager = _manager(rank=1)
-    ep._size_copy_slots(manager, LAYER)
-    assert manager._local_num_experts == 5
-    expected = [-1] * 8
-    for slot, expert in enumerate([1, 6, 3, 4, 7]):
-        expected[expert] = slot
-    assert manager._expert_map.tolist() == expected
-
-
-@pytest.mark.parametrize("rank", [0, 3, 7])
-def test_a_tp8_layer_is_sized_to_68_slots_with_its_copies(monkeypatch, rank):
-    """The TP8 table: 64 primaries and 4 copies per rank, so a placed layer gets
-    68 local slots and its expert map places the rank's copies in slots
-    64-67."""
-    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(TP8_TABLE))
-    placement = ep.current()
-    manager = SimpleNamespace(
-        use_ep=True,
-        ep_size=8,
-        ep_rank=rank,
-        global_num_experts=512,
-        num_fused_shared_experts=0,
-        _local_num_experts=64,
-        _expert_map=torch.arange(512, dtype=torch.int32),
-    )
-    ep._size_copy_slots(manager, "language_model.model.layers.17.mlp.experts")
-    assert manager._local_num_experts == 68
-    held = placement.ranks(17)[rank]
-    expert_map = manager._expert_map.tolist()
-    assert [expert_map[e] for e in held] == list(range(68))
-    assert [expert_map[e] for e in held[64:]] == [64, 65, 66, 67]
-    assert sum(slot >= 0 for slot in expert_map) == 68
-
-
-def test_without_vllms_map_the_sized_map_takes_the_default_device(
-    tmp_path, monkeypatch
-):
-    """With no vLLM map to take the device from, the sized map goes to the
-    default device, where vLLM computes its maps and `apply` puts its map."""
-    _use(tmp_path, monkeypatch, _copies())
-    manager = _manager(rank=1)
-    manager._expert_map = None
-    with torch.device("meta"):
-        ep._size_copy_slots(manager, LAYER)
-    assert manager._expert_map.device == torch.device("meta")
-    assert manager._local_num_experts == 5
-
-
-def test_other_layers_keep_vllms_map(tmp_path, monkeypatch):
-    _use(tmp_path, monkeypatch, _copies())
-    for prefix in ("model.layers.2.mlp.experts", ""):
-        manager = _manager(rank=1)
-        ep._size_copy_slots(manager, prefix)
-        assert manager._local_num_experts == 4
-        assert manager._expert_map.tolist() == list(range(8))
+# ---- a placed layer's slot count before its weights exist ----
 
 
 class _Experts(torch.nn.Module):
@@ -454,24 +337,180 @@ def _runner(rank, local):
     )
 
 
-def test_apply_takes_a_sized_layers_primaries_and_copies(tmp_path, monkeypatch):
-    _use(tmp_path, monkeypatch, _copies())
-    runner = _runner(rank=0, local=5)
-    assert ep.apply(runner)
-    layer = runner.routed_experts
-    assert getattr(layer, ep.PRIMARY_EXPERTS_ATTR) == 4
-    assert ep.expert_order(layer) == ORDER
-    assert ep.fetch_filter_ids("layers.3.mlp.experts.0.w1") == frozenset(
-        {7, 0, 5, 2, 1}
+class _ModelExperts(RoutedExperts):
+    """A model's own experts class (vLLM's `routed_experts_cls`), which the
+    out-of-tree swap, keyed by class name, does not replace."""
+
+
+def _routed_experts(monkeypatch, name, rank, *, experts=8, shards=2, cls=None):
+    """A real vLLM RoutedExperts layer of EP rank `rank` (FP8, on the host),
+    built after its map manager and config, as vLLM's FusedMoEFactory builds
+    it."""
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0)
     )
+    for target in (
+        "vllm.distributed.get_tensor_model_parallel_world_size",
+        "vllm.distributed.parallel_state.get_tensor_model_parallel_world_size",
+        "vllm.model_executor.layers.quantization.fp8."
+        "get_tensor_model_parallel_world_size",
+    ):
+        monkeypatch.setattr(target, lambda: 1)
+    parallel = FusedMoEParallelConfig(
+        tp_size=1,
+        pcp_size=1,
+        dp_size=shards,
+        ep_size=shards,
+        tp_rank=0,
+        pcp_rank=0,
+        dp_rank=rank,
+        ep_rank=rank,
+        sp_size=1,
+        use_ep=True,
+        all2all_backend="allgather_reducescatter",
+        enable_eplb=False,
+    )
+    manager = ExpertMapManager(
+        max_num_batched_tokens=16,
+        top_k=2,
+        global_num_experts=experts,
+        num_redundant_experts=0,
+        num_expert_group=None,
+        moe_parallel_config=parallel,
+        placement_strategy="linear",
+        enable_eplb=False,
+    )
+    config = FusedMoEConfig(
+        num_experts=experts,
+        experts_per_token=2,
+        hidden_dim=128,
+        intermediate_size=128,
+        num_local_experts=manager.local_num_experts,
+        num_logical_experts=experts,
+        activation=MoEActivation.SILU,
+        device=torch.device("cpu"),
+        routing_method=RoutingMethodType.Renormalize,
+        moe_parallel_config=parallel,
+        in_dtype=torch.bfloat16,
+    )
+    quant = VllmFp8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="dynamic",
+        weight_block_size=[128, 128],
+    )
+    quant.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_expert_parallel=True),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(expert_dtype="fp8")),
+    )
+    with set_current_vllm_config(quant.vllm_config):
+        return (cls or RoutedExperts)(
+            name, torch.bfloat16, config, quant, expert_map_manager=manager
+        )
 
 
-def test_apply_refuses_a_copies_layer_the_hook_did_not_size(tmp_path, monkeypatch):
-    """Without the hook the layer keeps the checkpoint's 4 slots per rank, and
-    its weights have no room for the copy."""
+def _placed(layer):
+    gate = torch.nn.Linear(128, layer.global_num_experts, bias=False)
+    return ep.apply(SimpleNamespace(routed_experts=layer, gate=gate))
+
+
+@pytest.mark.parametrize(
+    "rank, held",
+    [(0, [7, 0, 5, 2, 1]), (1, [1, 6, 3, 4, 7])],
+)
+def test_a_copies_table_sizes_a_placed_layers_weights(
+    tmp_path, monkeypatch, rank, held
+):
+    """vLLM's RoutedExperts(...) builds the TPU class, which gives a placed
+    layer its primaries and its copy before create_weights allocates them;
+    `apply` then maps the copy to the last slot."""
     _use(tmp_path, monkeypatch, _copies())
-    with pytest.raises(ValueError, match="holds 4 experts on rank 0, the placement 5"):
-        ep.apply(_runner(rank=0, local=4))
+    layer = _routed_experts(monkeypatch, LAYER, rank)
+    assert type(layer) is VllmRoutedExperts
+    assert layer.w13_weight.shape[0] == layer.w2_weight.shape[0] == 5
+    assert layer.local_num_experts == layer.moe_config.num_local_experts == 5
+    assert layer.expert_map_manager.local_num_experts == 5
+    assert _placed(layer)
+    want = [-1] * 8
+    for slot, expert in enumerate(held):
+        want[expert] = slot
+    assert layer._expert_map.tolist() == want
+    assert ep.primary_experts(layer) == 4
+    assert ep.expert_order(layer) == ORDER
+    assert ep.fetch_filter_ids("layers.3.mlp.experts.0.w1") == frozenset(held)
+
+
+@pytest.mark.parametrize(
+    "table, name",
+    [(None, LAYER), ("permutation", LAYER), ("copies", "model.layers.2.mlp.experts")],
+    ids=["no_table", "permutation", "unplaced_layer"],
+)
+def test_other_layers_and_tables_keep_vllms_slot_count(
+    tmp_path, monkeypatch, table, name
+):
+    if table is None:
+        monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "")
+    else:
+        _use(tmp_path, monkeypatch, _copies() if table == "copies" else _permutation())
+    layer = _routed_experts(monkeypatch, name, rank=1)
+    assert type(layer) is VllmRoutedExperts
+    assert layer.w13_weight.shape[0] == 4
+    assert layer.moe_config.num_local_experts == 4
+    assert layer.expert_map_manager.local_num_experts == 4
+
+
+def test_sizing_leaves_vllms_map_and_its_host_copy(tmp_path, monkeypatch):
+    """The copy-slot count is the only change before `apply`: the map manager
+    keeps the map vLLM built, so the host copy the host-lookup patch keeps for
+    it stays current and the map manager's log line reads no device tensor."""
+    cls = ExpertMapManager
+    for attr in (
+        "_calculate_expert_maps",
+        "map_global_to_local",
+        "get_compressed_map_string",
+    ):
+        monkeypatch.setattr(cls, attr, getattr(cls, attr))
+    for attr in (
+        "_tpu_expert_map_source",
+        "_tpu_expert_map_version",
+        "_tpu_expert_map_host",
+        "_tpu_host_expert_map_patch",
+    ):
+        monkeypatch.setattr(cls, attr, None, raising=False)
+    vllm_torchtpu._patch_expert_map_host_lookup()
+    _use(tmp_path, monkeypatch, _copies())
+    manager = _routed_experts(monkeypatch, LAYER, rank=1).expert_map_manager
+    assert manager.local_num_experts == 5
+    assert manager._expert_map is manager._tpu_expert_map_source
+    assert manager._expert_map.tolist() == [-1, -1, -1, -1, 0, 1, 2, 3]
+
+
+def test_a_layer_vllm_does_not_build_as_routed_experts_is_refused(
+    tmp_path, monkeypatch
+):
+    """A model's own experts class keeps vLLM's 4 slots, so its weights have
+    no room for the copy and `apply` refuses the layer."""
+    _use(tmp_path, monkeypatch, _copies())
+    layer = _routed_experts(monkeypatch, LAYER, rank=0, cls=_ModelExperts)
+    assert type(layer) is _ModelExperts and layer.w13_weight.shape[0] == 4
+    with pytest.raises(
+        ValueError, match=r"holds 4 experts on rank 0, the placement 5 \(copy slots"
+    ):
+        _placed(layer)
+
+
+@pytest.mark.parametrize("rank", [0, 3, 7])
+def test_a_tp8_layer_holds_68_slots_with_its_copies_last(monkeypatch, rank):
+    """The TP8 table: 64 primaries and 4 copies per rank, so a placed layer gets
+    68 slots and `apply` maps the rank's copies to slots 64-67."""
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", str(TP8_TABLE))
+    name = "language_model.model.layers.17.mlp.experts"
+    layer = _routed_experts(monkeypatch, name, rank, experts=512, shards=8)
+    assert layer.w13_weight.shape[0] == 68
+    assert _placed(layer)
+    held = ep.current().ranks(17)[rank]
+    expert_map = layer._expert_map.tolist()
+    assert [expert_map[e] for e in held] == list(range(68))
+    assert sum(slot >= 0 for slot in expert_map) == 68
 
 
 def test_a_permutation_layer_gets_no_primary_count(tmp_path, monkeypatch):
@@ -479,105 +518,6 @@ def test_a_permutation_layer_gets_no_primary_count(tmp_path, monkeypatch):
     runner = _runner(rank=0, local=4)
     assert ep.apply(runner)
     assert not hasattr(runner.routed_experts, ep.PRIMARY_EXPERTS_ATTR)
-
-
-def test_the_hook_sizes_the_layers_vllms_factory_builds(
-    tmp_path, monkeypatch, vllm_moe
-):
-    """End to end through the two wrappers: the factory, called with the
-    layer's prefix by keyword or by position, builds a map manager whose
-    vLLM-computed map the hook then sizes; another layer's manager, and one
-    computed outside the factory, keep vLLM's count."""
-
-    def factory(num_experts, top_k, hidden_size, intermediate_size, prefix=""):
-        manager = SimpleNamespace(
-            use_ep=True,
-            ep_size=2,
-            ep_rank=1,
-            global_num_experts=num_experts,
-            num_fused_shared_experts=0,
-            rocm_aiter_enabled=False,
-            _placement_strategy="linear",
-            _expert_map=None,
-            _expert_mask=None,
-        )
-        vllm_moe.emm.ExpertMapManager._calculate_expert_maps(manager)
-        return manager
-
-    monkeypatch.setattr(vllm_moe.layer, "FusedMoEFactory", factory)
-    monkeypatch.setattr(vllm_moe.pkg, "FusedMoEFactory", factory)
-    _use(tmp_path, monkeypatch, _copies())
-    assert ep.install_copy_slot_hook() is True
-    wrapped = vllm_moe.layer.FusedMoEFactory
-    assert wrapped is not factory and vllm_moe.pkg.FusedMoEFactory is wrapped
-    # Rank 1 holds primaries 1, 6, 3, 4 and a copy of 7.
-    sized = [-1] * 8
-    for slot, expert in enumerate([1, 6, 3, 4, 7]):
-        sized[expert] = slot
-    for manager in (wrapped(8, 2, 16, 32, prefix=LAYER), wrapped(8, 2, 16, 32, LAYER)):
-        assert manager._local_num_experts == 5
-        assert manager._expert_map.tolist() == sized
-    assert ep._FACTORY_PREFIX == ""
-    vllms = [-1, -1, -1, -1, 0, 1, 2, 3]
-    other = wrapped(8, 2, 16, 32, prefix="model.layers.2.mlp.experts")
-    outside = factory(8, 2, 16, 32, prefix=LAYER)
-    for manager in (other, outside):
-        assert manager._local_num_experts == 4
-        assert manager._expert_map.tolist() == vllms
-
-
-@pytest.mark.parametrize(
-    "host_lookup_first, slots", [(True, 5), (False, 4)], ids=["registry", "reversed"]
-)
-def test_the_hook_wraps_the_host_lookup_patch_in_registry_order(
-    tmp_path, monkeypatch, vllm_moe, host_lookup_first, slots
-):
-    """The registry runs _patch_expert_map_host_lookup before the hook, at
-    worker init. That patch replaces _calculate_expert_maps without calling
-    the method it replaces, so only in this order does the hook wrap it and
-    size a placed layer (rank 1: 4 primaries and a copy); in the reverse
-    order the layer keeps vLLM's 4 slots."""
-    import vllm_torchtpu
-
-    cls = vllm_moe.emm.ExpertMapManager
-    for name in ("map_global_to_local", "get_compressed_map_string"):
-        monkeypatch.setattr(cls, name, getattr(cls, name))
-    for name in (
-        "_tpu_expert_map_source",
-        "_tpu_expert_map_version",
-        "_tpu_expert_map_host",
-        "_tpu_host_expert_map_patch",
-    ):
-        monkeypatch.setattr(cls, name, None, raising=False)
-    _use(tmp_path, monkeypatch, _copies())
-    steps = [vllm_torchtpu._patch_expert_map_host_lookup, ep.install_copy_slot_hook]
-    for step in steps if host_lookup_first else steps[::-1]:
-        step()
-    manager = SimpleNamespace(
-        use_ep=True,
-        ep_size=2,
-        ep_rank=1,
-        global_num_experts=8,
-        num_fused_shared_experts=0,
-        rocm_aiter_enabled=False,
-        _placement_strategy="linear",
-        _expert_map=None,
-        _expert_mask=None,
-    )
-    monkeypatch.setattr(ep, "_FACTORY_PREFIX", LAYER)
-    cls._calculate_expert_maps(manager)
-    assert manager._local_num_experts == slots
-
-
-def test_a_placed_layers_map_is_built_on_the_host(tmp_path, monkeypatch):
-    """vLLM computes the maps under the model's device; the copy-slot map is
-    built on the host and then moved to the device vLLM's map is on."""
-    _use(tmp_path, monkeypatch, _copies())
-    manager = _manager(rank=1)
-    with torch.device("meta"):
-        ep._size_copy_slots(manager, LAYER)
-    assert manager._expert_map.device.type == "cpu"
-    assert manager._expert_map.tolist() == [-1, 0, -1, 2, 3, -1, 1, 4]
 
 
 def _fp8_layer(name, slots):

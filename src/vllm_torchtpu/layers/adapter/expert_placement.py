@@ -57,9 +57,9 @@ has one copy, on a rank that does not hold it as a primary. `copy_order`
 lists each layer's copied experts hottest first (the few-token kernel's
 preference); without it the copy slots are taken in rank order. Copy slots
 change how many experts a rank holds, which vLLM fixes when it allocates the
-layer's weights, before `apply` runs, so a table with copies also installs
-`install_copy_slot_hook`. A table without the two keys is the permutation
-table above, parsed and applied exactly as before.
+layer's weights, before `apply` runs, so the TPU RoutedExperts sets a placed
+layer's count first (`copy_slots`). A table without the two keys is the
+permutation table above, parsed and applied exactly as before.
 
 Every MoE kernel then sees an ordinary layer whose experts sit in contiguous
 blocks, so no kernel and no compiled program changes. The router computes the
@@ -494,11 +494,16 @@ def apply(runner) -> bool:
     held = ranks[rank]
     if len(held) != manager.local_num_experts:
         # A permutation keeps every rank's expert count, so only the map moves;
-        # copy slots add to it, which install_copy_slot_hook gave the layer
-        # before its weights were allocated.
+        # copy slots add to it, which `copy_slots` set before the layer's
+        # weights were allocated.
+        hint = (
+            " (copy slots are sized only in a layer built as vLLM's RoutedExperts)"
+            if placement.copies_per_rank
+            else ""
+        )
         raise ValueError(
             f"expert placement: {name} holds {manager.local_num_experts} "
-            f"experts on rank {rank}, the placement {len(held)}"
+            f"experts on rank {rank}, the placement {len(held)}{hint}"
         )
     # Built on the host: the runner is built under the target device, where
     # the scatter would run on the chip and cost a host sync per layer.
@@ -528,112 +533,23 @@ def apply(runner) -> bool:
     return True
 
 
-# The layer prefix FusedMoEFactory is building, for the map manager it creates.
-_FACTORY_PREFIX = ""
-
-
-def install_copy_slot_hook() -> bool:
-    """Size a copies table's MoE layers before vLLM allocates their weights.
-
-    A table with copy slots gives every rank `slots_per_rank` slots, its
-    primaries and then its copies, which is more than the checkpoint's
-    experts / shards. vLLM allocates a MoE layer's expert weights inside
-    `FusedMoEFactory`, sized by `ExpertMapManager.local_num_experts`, before
-    the TPU MoE runner (where `apply` runs) exists, and vLLM 0.33 has no
-    extension point that sees the layer's name before that allocation. So,
-    for a table with copies only, this wraps the factory (by every name it is
-    already bound to) to remember the layer's prefix, and
-    `ExpertMapManager._calculate_expert_maps` to give a placed layer the
-    table's slot count and its expert map of primaries and copies. A
-    permutation-only table, or no table, installs nothing: `apply` serves it
-    exactly as before. Returns whether the hook is installed.
-    """
+def copy_slots(name: str) -> int | None:
+    """MoE layer `name`'s slot count under a table with copies, set before vLLM
+    allocates its weights: its primaries and copies if the table places it;
+    None (vLLM's count) for any other layer or table."""
     placement = current()
     if placement is None or not placement.copies_per_rank:
-        return False
-    import inspect
-    import sys
-
-    from vllm.model_executor.layers import fused_moe as fused_pkg
-    from vllm.model_executor.layers.fused_moe import expert_map_manager as emm
-    from vllm.model_executor.layers.fused_moe import layer as fused_layer
-
-    if getattr(fused_layer, "_tpu_copy_slot_hook", False):
-        return True
-    original_factory = fused_layer.FusedMoEFactory
-    original_calc = emm.ExpertMapManager._calculate_expert_maps
-    signature = inspect.signature(original_factory)
-
-    def FusedMoEFactory(*args, **kwargs):
-        global _FACTORY_PREFIX
-        bound = signature.bind_partial(*args, **kwargs)
-        _FACTORY_PREFIX = str(bound.arguments.get("prefix", "") or "")
-        try:
-            return original_factory(*args, **kwargs)
-        finally:
-            _FACTORY_PREFIX = ""
-
-    def _calculate_expert_maps(self) -> None:
-        original_calc(self)
-        _size_copy_slots(self, _FACTORY_PREFIX)
-
-    fused_layer.FusedMoEFactory = FusedMoEFactory
-    fused_pkg.FusedMoEFactory = FusedMoEFactory
-    name = "FusedMoEFactory"  # rebound in every model module that imported it
-    for module in list(sys.modules.values()):
-        if getattr(module, name, None) is original_factory:
-            setattr(module, name, FusedMoEFactory)
-    emm.ExpertMapManager._calculate_expert_maps = _calculate_expert_maps
-    # vLLM's module does not declare this marker; the hook adds it at runtime.
-    # pyrefly: ignore[missing-attribute]
-    fused_layer._tpu_copy_slot_hook = True
-    logger.info(
+        return None
+    if placed_ranks(name) is None:
+        return None
+    logger.info_once(
         "Expert placement %s has %d copy slots per rank: MoE layers it places "
         "are sized to %d slots before their weights are allocated.",
         envs.TPU_EXPERT_PLACEMENT,
         placement.copies_per_rank,
         placement.slots_per_rank,
     )
-    return True
-
-
-def patch_copy_slot_hook() -> None:
-    """The patch registry's entry: install the hook when the table has copies
-    (a no-op otherwise, at every stage)."""
-    install_copy_slot_hook()
-
-
-def _size_copy_slots(manager, prefix: str) -> None:
-    """A placed layer's slot count and expert map (primaries, then copies),
-    set where vLLM computes them; other layers keep vLLM's."""
-    placement = current()
-    if placement is None or not prefix or not manager.use_ep:
-        return
-    ranks = placed_ranks(prefix)
-    if ranks is None:
-        return
-    if manager.ep_size != placement.shards or (
-        manager.global_num_experts != placement.experts
-    ):
-        raise ValueError(
-            f"expert placement {envs.TPU_EXPERT_PLACEMENT} is for "
-            f"{placement.shards} ranks x {placement.experts} experts; {prefix} "
-            f"has {manager.ep_size} x {manager.global_num_experts}"
-        )
-    held = ranks[manager.ep_rank]
-    # Without vLLM's map there is no device to take: the default one, which
-    # vLLM computes its maps under, as `apply` falls back to.
-    device = (
-        manager._expert_map.device
-        if manager._expert_map is not None
-        else torch.get_default_device()
-    )
-    # Built on the host, as `apply` builds its map: vLLM computes the maps
-    # under the model's device, where the scatter would run on the chip.
-    expert_map = torch.full((placement.experts,), -1, dtype=torch.int32, device="cpu")
-    expert_map[list(held)] = torch.arange(len(held), dtype=torch.int32, device="cpu")
-    manager._expert_map = expert_map.to(device)
-    manager._local_num_experts = len(held) + manager.num_fused_shared_experts
+    return placement.slots_per_rank
 
 
 @functools.cache
