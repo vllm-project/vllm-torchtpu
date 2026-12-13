@@ -103,7 +103,10 @@ def gate_up_act(
             pl.BlockSpec((1, n), lambda i: (0, 0)),
         ],
         out_specs=pl.BlockSpec((tm, n // 2), lambda i: (i, 0)),
-        out_shape=jax.ShapeDtypeStruct((rows, n // 2), jnp.bfloat16),
+        # Its reader (the combine) runs after the routed gmm calls, which need
+        # the VMEM: an XLA-placed VMEM result is evicted by a copy the
+        # TensorCore waits on.
+        out_shape=pltpu.HBM((rows, n // 2), jnp.bfloat16),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",), vmem_limit_bytes=VMEM_LIMIT
         ),

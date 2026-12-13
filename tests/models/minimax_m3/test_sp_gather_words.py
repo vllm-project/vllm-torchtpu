@@ -17,6 +17,9 @@ CPU: the words `sp_norm.add_norm_quant` writes, their rows back in XLA
 SwiGLU-OAI on words or e4m3 rows (`shared_gate_up`, interpret mode) against
 the unfused chain."""
 
+import functools
+import re
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -111,3 +114,25 @@ def test_gate_up_act_matches_unfused(as_words, monkeypatch):
     assert out.shape == (rows, n // 2) and out.dtype == jnp.bfloat16
     ref = _act_ref(q, rs, w, ws)
     np.testing.assert_allclose(np.asarray(out, np.float32), ref, rtol=1e-2, atol=1e-2)
+
+
+def test_gate_up_act_result_in_hbm():
+    # The result is placed in HBM (its reader, the combine, runs after the
+    # routed gmm calls), not left for XLA to put in VMEM and evict.
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    rows, k, n = 1024, 256, 256
+    args = (
+        jax.ShapeDtypeStruct((rows, k // 4), jnp.int32),
+        jax.ShapeDtypeStruct((rows, 1), jnp.float32),
+        jax.ShapeDtypeStruct((k, n), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((n,), jnp.float32),
+    )
+    f = functools.partial(
+        shared_gate_up.gate_up_act, limit=LIMIT, alpha=ALPHA, beta=BETA
+    )
+    mesh = AbstractMesh((), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu"))
+    with use_abstract_mesh(mesh):
+        txt = jax.jit(f).trace(*args).lower(lowering_platforms=("tpu",)).as_text()
+    colors = re.findall(r"output_memory_space_colors[^\]]*\]", txt.replace("\\22", '"'))
+    assert colors == ['output_memory_space_colors": [{"color":0}]'], colors
