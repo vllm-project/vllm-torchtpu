@@ -112,10 +112,16 @@ def tiny_olmo35(request, tmp_path_factory: pytest.TempPathFactory) -> str:
 
 
 @pytest.mark.timeout(1800)
-def test_olmo35_generates_with_default_flags(monkeypatch, tiny_olmo35: str):
-    # Default flags: the model picks its own KV layout and prefix caching
-    # stays at vLLM's default (on), which the config hook turns off.
-    monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+# Default flags: the unified pool, prefix caching on (vLLM's default). With
+# the compact layout the config hook turns prefix caching off.
+@pytest.mark.parametrize("compact", [False, True], ids=["default", "compact"])
+def test_olmo35_generates_with_default_flags(
+    monkeypatch, tiny_olmo35: str, compact: bool
+):
+    if compact:
+        monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")
+    else:
+        monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
     llm = LLM(
         model=tiny_olmo35,
         load_format="dummy",
@@ -127,7 +133,8 @@ def test_olmo35_generates_with_default_flags(monkeypatch, tiny_olmo35: str):
         seed=0,
     )
     try:
-        assert not llm.llm_engine.vllm_config.cache_config.enable_prefix_caching
+        caching = llm.llm_engine.vllm_config.cache_config.enable_prefix_caching
+        assert caching is (not compact)
         # Prompts of different lengths, so the batch mixes prefill lengths and
         # every request then decodes several steps.
         prompts = [
@@ -166,10 +173,10 @@ def _shutdown(llm: LLM) -> None:
 def test_olmo35_prefix_cache_hit_matches_miss(
     monkeypatch, tiny_olmo35: str, tensor_parallel_size: int
 ):
-    """With the unified pool and prefix caching on, a request that shares a
-    prefix of a few state blocks with an earlier one resumes from the cached
-    KDA state and must generate the same tokens as when it runs cold."""
-    monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "1")
+    """On the default unified pool, a request that shares a prefix of a few
+    state blocks with an earlier one resumes from the cached KDA state and
+    must generate the same tokens as when it runs cold."""
+    monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
     llm = LLM(
         model=tiny_olmo35,
         load_format="dummy",
