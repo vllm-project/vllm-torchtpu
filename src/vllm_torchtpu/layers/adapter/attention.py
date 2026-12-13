@@ -324,20 +324,26 @@ def _padded_kv_heads_per_rank(vllm_config: VllmConfig) -> int | None:
 
 def _attention_page_sizes(
     vllm_config: VllmConfig, layout: VllmKVCacheLayout
-) -> set[int]:
-    """Bytes per token of each attention layer geometry's CUSTOM page under
-    `layout`, at the resolved KV cache dtype."""
+) -> list[int]:
+    """Bytes per token of each distinct CUSTOM attention page shape under
+    `layout`, at the resolved KV cache dtype. Distinct by shape, as
+    `_pad_native_attention_regions` budgets them: two shapes of equal size
+    are two entries."""
     model_config = vllm_config.model_config
     assert model_config is not None
     cache_dtype = kv_cache_torch_dtype(vllm_config)
-    return {
-        PallasBatchedRPAAttentionBackend.get_kv_cache_page_size_bytes(
-            1, heads, head_size, cache_dtype, layout
+    itemsize = torch.empty((), dtype=cache_dtype).element_size()
+    pages: dict[tuple[int, ...], int] = {}
+    for heads, head_size in _attention_layer_geometries(
+        model_config, vllm_config.parallel_config
+    ):
+        shape = tuple(
+            PallasBatchedRPAAttentionBackend.get_kv_cache_shape(
+                1, 1, heads, head_size, cache_dtype, layout
+            )
         )
-        for heads, head_size in _attention_layer_geometries(
-            model_config, vllm_config.parallel_config
-        )
-    }
+        pages[shape] = math.prod(shape) * itemsize
+    return list(pages.values())
 
 
 def _seq_along_lane_breaks_unified_pool(vllm_config: VllmConfig) -> bool:
@@ -357,7 +363,7 @@ def _seq_along_lane_breaks_unified_pool(vllm_config: VllmConfig) -> bool:
     )
 
 
-def _region_bytes_per_token(page_sizes: set[int]) -> int:
+def _region_bytes_per_token(page_sizes: list[int]) -> int:
     """What one layer region takes per token for these attention pages without
     sub-page packing: the largest page, which every layer pads to, unless a
     page does not divide it. The pages then cannot share one region, and
@@ -1119,8 +1125,9 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
             return None
         # Most of the measured gain is the KV capacity that padded
         # HEAD_ALONG_SUBLANE pages lose. BF16 pages never pad. Speculative
-        # decoding turns sub-page packing off, so every layer's page pads to
-        # the largest one, and only a smaller largest page adds capacity.
+        # decoding turns sub-page packing off, so a layer region takes the
+        # largest page, or the pages' sum when some page does not divide it,
+        # and only a smaller region adds capacity.
         if _padded_kv_heads_costing_capacity(vllm_config) is None:
             return None
         return "verify"
