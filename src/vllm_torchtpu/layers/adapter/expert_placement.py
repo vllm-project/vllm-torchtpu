@@ -22,8 +22,7 @@ what slot order:
 
 A listed layer is a PERMUTATION of its experts: one list per EP rank, each
 holding experts / shards of them (24 above), and every expert appears exactly
-once. Placement only moves
-experts between ranks; it never replicates one, so every rank keeps the
+once. A permutation only moves experts between ranks, so every rank keeps the
 checkpoint's expert count and memory. Layers that are not listed keep the
 checkpoint's contiguous blocks.
 
@@ -42,33 +41,18 @@ post-processing it. A layer qualifies when its MoE runner computes the router
 logits from a gate it holds and selects among single experts rather than
 groups of them (DeepSeek-V4, GLM-5 and Qwen3-MoE, for example).
 
-Copy slots (optional). A table may also give every rank `copies_per_rank`
-more slots after its primaries, each holding a redundant copy of another
-rank's expert:
+With a permutation, every MoE kernel then sees an ordinary layer whose experts
+sit in contiguous blocks, so no kernel and no compiled program changes. The
+router computes the same scores in slot order, so tokens select the same
+experts with the same weights. Only an exact tie between two experts' selection
+scores can resolve differently, since top-k breaks ties by index. With bf16
+router logits such ties are common enough that greedy outputs drift from the
+unplaced model's within a few dozen tokens; a tie carries no router preference,
+so quality does not move.
 
-    {"experts": 512, "shards": 8, "copies_per_rank": 4,
-     "layers": {"0": [[...64 primaries..., ...4 copies...], ...8 ranks...]},
-     "copy_order": {"0": [463, 367, ...the layer's copied experts...]}}
-
-The first experts / shards ids of every rank are the permutation above,
-checked exactly as without copies; the router, the slot numbering and every
-kernel but the few-token MoE kernel see only those primaries. A copied expert
-has one copy, on a rank that does not hold it as a primary. `copy_order`
-lists each layer's copied experts hottest first (the few-token kernel's
-preference); without it the copy slots are taken in rank order. Copy slots
-change how many experts a rank holds, which vLLM fixes when it allocates the
-layer's weights, before `apply` runs, so the TPU RoutedExperts sets a placed
-layer's count first (`copy_slots`). A table without the two keys is the
-permutation table above, parsed and applied exactly as before.
-
-Every MoE kernel then sees an ordinary layer whose experts sit in contiguous
-blocks, so no kernel and no compiled program changes. The router computes the
-same scores in slot order, so tokens select the same experts with the same
-weights. Only an exact tie between two experts' selection scores can resolve
-differently, since top-k breaks ties by index. With bf16 router logits such
-ties are common enough that greedy outputs drift from the unplaced model's
-within a few dozen tokens; a tie carries no router preference, so quality does
-not move.
+A table may also give each rank `copies_per_rank` copy slots after its
+primaries, which changes the placed layers' weight shapes and programs;
+docs/reference/env_vars.md gives the schema, the HBM cost and the MoE paths.
 """
 
 import functools
@@ -402,11 +386,9 @@ def has_copies() -> bool:
 
 
 def primary_experts(layer) -> int | None:
-    """The local slots the grouped MoE path may serve for `layer`: None
-    without copy slots (every slot is a primary); under a table with copies,
-    the primaries `apply` recorded on a placed layer (PRIMARY_EXPERTS_ATTR),
-    else every local slot (an unplaced layer holds no copies). `apply` runs in
-    the MoE runner's constructor, before the weights load."""
+    """The local slots the grouped MoE path may serve for `layer`: None without
+    copy slots; else the primaries `apply` recorded on a placed layer
+    (PRIMARY_EXPERTS_ATTR), or every slot of a layer the table does not place."""
     if not has_copies():
         return None
     primaries = getattr(layer, PRIMARY_EXPERTS_ATTR, None)

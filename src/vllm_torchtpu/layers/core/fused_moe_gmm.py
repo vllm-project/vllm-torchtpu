@@ -803,12 +803,8 @@ def fused_moe_func(
     most that many rows (0, the default: off); the fused MoE op passes the cap
     armed when it was built (``set_lowtok_max_tokens``).
 
-    ``num_primary_experts`` bounds the shard's local interval when the weight
-    tensors hold more slots than the shard owns (an expert placement with copy
-    slots after the primaries, ``expert_placement``): without it the interval
-    is every local slot, and the next shard's first ids would be taken as
-    local and summed a second time. ``None`` (the default) is the full slot
-    count, the behaviour without a placement.
+    ``num_primary_experts`` bounds the local expert ids (copy slots follow the
+    primaries); ``None``, the default, uses every local slot.
 
     ``gmm_rhs_stream`` and ``gmm_tuned_fp8_moe`` (static, default off) are
     gmm_v2's ``rhs_stream`` and ``tuned_fp8_moe`` for the grouped path; each
@@ -852,7 +848,10 @@ def fused_moe_func(
     if use_ep and experts_start is not None:
         owned = w1.shape[0] if num_primary_experts is None else num_primary_experts
         if not 0 < owned <= w1.shape[0]:
-            raise ValueError("num_primary_experts must fit the local weight slots")
+            raise ValueError(
+                f"num_primary_experts={num_primary_experts} must be between 1 "
+                f"and the {w1.shape[0]} local weight slots (w1.shape[0])"
+            )
         local_ids = topk_ids - experts_start
         valid = (local_ids >= 0) & (local_ids < owned)
         topk_weights = jnp.where(valid, topk_weights, jnp.zeros_like(topk_weights))
