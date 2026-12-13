@@ -228,8 +228,15 @@ def calculate_block_sizes(
     serve_cfgs: configs.ServingConfigs,
     vmem_limit_bytes: int,
     decode_query_size: int = 1,
+    decode_bkv_cap: int | None = None,
 ) -> tuple[configs.BlockSizes, configs.BlockSizes]:
-    """Calculate optimal block size for decode and prefill."""
+    """Calculate optimal block size for decode and prefill.
+
+    decode_bkv_cap, when set, lowers the decode kernel's KV block bound from
+    4096 tokens. The decode KV VMEM window is batch * bkv tokens per slot and is
+    zero-filled on every call, so a call that reads few KV tokens per sequence
+    pays for the bound, not for its reads.
+    """
 
     tpu_info = pltpu.get_tpu_info()
     num_lanes = tpu_info.num_lanes
@@ -370,7 +377,7 @@ def calculate_block_sizes(
         return batch_size * num_muls
 
     def find_best_block_sizes(
-        max_batch_size: int, fixed_bq_sz: int | None = None
+        max_batch_size: int, fixed_bq_sz: int | None = None, bkv_cap: int = 4096
     ) -> configs.BlockSizes:
         """Loop through different block sizes to find the most optimal one."""
 
@@ -415,7 +422,7 @@ def calculate_block_sizes(
         while (
             calculate_vmem_usage(batch_size, bq_sz, bkv_sz) < capped_vmem_limit_bytes
             and bkv_sz <= max_seq_len
-            and bkv_sz <= 4096  # TEMP PATCH
+            and bkv_sz <= bkv_cap  # TEMP PATCH
         ):
             # Unless bq is a fixed value, we want to ensure bq size is the same as bkv
             # size. When using causal masking, if bq size is larger than bkv size,
@@ -477,7 +484,12 @@ def calculate_block_sizes(
     decode_batch_size = 8
     prefill_batch_size = 2
 
-    decode_block_sizes = find_best_block_sizes(decode_batch_size, decode_query_size)
+    if decode_bkv_cap is None:
+        decode_block_sizes = find_best_block_sizes(decode_batch_size, decode_query_size)
+    else:
+        decode_block_sizes = find_best_block_sizes(
+            decode_batch_size, decode_query_size, bkv_cap=decode_bkv_cap
+        )
     prefill_block_sizes = find_best_block_sizes(prefill_batch_size)
 
     return decode_block_sizes, prefill_block_sizes
@@ -509,6 +521,9 @@ def calculate_block_sizes(
         "attention_scope",
         "return_lse",
         "mask_invalid_v",
+        "decode_bkv_cap",
+        "skip_empty_prologue",
+        "zero_fill_kv_vmem",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -552,6 +567,9 @@ def ragged_paged_attention(
     attention_scope: configs.AttentionScope = configs.AttentionScope.FULL,
     return_lse: bool = False,
     mask_invalid_v: bool | None = None,
+    decode_bkv_cap: int | None = None,
+    skip_empty_prologue: bool = False,
+    zero_fill_kv_vmem: bool = True,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -613,6 +631,13 @@ def ragged_paged_attention(
             matmul so NaNs in unused VMEM or shared new-KV pages cannot propagate via
             0.0 * NaN. Defaults to None (True for SEQ_ALONG_LANE, False for
             HEAD_ALONG_SUBLANE).
+        decode_bkv_cap: Upper bound on the decode kernel's KV block, in tokens.
+            None keeps the default bound of 4096.
+        skip_empty_prologue: Skip a kernel call's VMEM initialization when its
+            schedule has no steps, such as the mixed kernel in a decode-only
+            batch.
+        zero_fill_kv_vmem: Zero the KV VMEM window at the start of each kernel
+            call. False requires HEAD_ALONG_SUBLANE with mask_invalid_v=True.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -713,12 +738,21 @@ def ragged_paged_attention(
         page_size=page_size,
     )
 
-    default_decode, default_prefill = calculate_block_sizes(
-        model_cfgs,
-        serve_cfgs,
-        vmem_limit_bytes,
-        decode_query_size=decode_query_size,
-    )
+    if decode_bkv_cap is None:
+        default_decode, default_prefill = calculate_block_sizes(
+            model_cfgs,
+            serve_cfgs,
+            vmem_limit_bytes,
+            decode_query_size=decode_query_size,
+        )
+    else:
+        default_decode, default_prefill = calculate_block_sizes(
+            model_cfgs,
+            serve_cfgs,
+            vmem_limit_bytes,
+            decode_query_size=decode_query_size,
+            decode_bkv_cap=decode_bkv_cap,
+        )
     # Pre-allocate LSE buffer.
     lse_hbm_init: jax.Array | None = None
     if return_lse:
@@ -823,6 +857,8 @@ def ragged_paged_attention(
             lse_hbm_in,
             cfgs=cfgs,
             computer_cls=computer_cls,
+            skip_empty_prologue=skip_empty_prologue,
+            zero_fill_kv_vmem=zero_fill_kv_vmem,
         )
         if return_lse:
             o_out, kv_out, lse_out = result

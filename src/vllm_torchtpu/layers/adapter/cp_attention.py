@@ -27,6 +27,7 @@ import jax
 import torch
 from torch_tpu._internal import pallas
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.dcp import get_dcp_group
 from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
@@ -100,10 +101,16 @@ def _pallas_rpa_kernel_dcp(
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
     decode_query_size: int = 1,
+    decode_bkv_cap: int | None = None,
+    skip_empty_prologue: bool = False,
+    mask_kv_no_fill: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """One DCP pass (CACHE_ONLY or NEW_TOKENS_ONLY). Returns (new_kv_cache,
     output, lse). decode_query_size widens the DECODE bucket so speculative
     verify windows (K + 1 tokens) run there instead of in MIXED.
+    decode_bkv_cap, skip_empty_prologue and mask_kv_no_fill select the
+    batched-RPA variants behind TPU_RPA_DCP_*_BKV, TPU_RPA_SKIP_EMPTY_PROLOGUE
+    and TPU_RPA_MASK_KV_NO_FILL; at their defaults the call is unchanged.
     cp_group_size/cp_rank select schedule_cp.CPMetadataComputer
     inside ragged_paged_attention, needed by both scopes: CACHE_ONLY to
     compute this rank's local cache length, NEW_TOKENS_ONLY to land the
@@ -113,6 +120,14 @@ def _pallas_rpa_kernel_dcp(
     import jax.numpy as jnp
 
     cp_rank_arr = jnp.array([cp_rank_val], dtype=jnp.int32)
+    variant_kwargs = {}
+    if decode_bkv_cap is not None:
+        variant_kwargs["decode_bkv_cap"] = decode_bkv_cap
+    if skip_empty_prologue:
+        variant_kwargs["skip_empty_prologue"] = True
+    if mask_kv_no_fill:
+        variant_kwargs["mask_invalid_v"] = True
+        variant_kwargs["zero_fill_kv_vmem"] = False
     output, new_kv_cache, lse = _batched_rpa_wrapper.ragged_paged_attention(
         queries=query,
         keys=key,
@@ -134,6 +149,7 @@ def _pallas_rpa_kernel_dcp(
         decode_query_size=decode_query_size,
         return_lse=True,
         kv_layout=kv_layout,
+        **variant_kwargs,
     )
     return new_kv_cache, output, lse
 
@@ -211,6 +227,14 @@ def build_dcp_kernels(
     # The adapter uses batched_rpa's equivalent enum. Normalize here so both
     # entry points bind LONGCTX's enum and share ops for the same layout.
     kv_layout = _batched_rpa_configs.KVLayout(kv_layout)
+    skip_empty_prologue = envs.TPU_RPA_SKIP_EMPTY_PROLOGUE
+    # HND (SEQ_ALONG_LANE) masks stale KV already and keeps its fill.
+    mask_kv_no_fill = (
+        envs.TPU_RPA_MASK_KV_NO_FILL
+        and kv_layout is _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
+    )
+    cache_bkv_cap = envs.TPU_RPA_DCP_CACHE_BKV or None
+    new_bkv_cap = envs.TPU_RPA_DCP_NEW_BKV or None
     base_key = (
         sliding_window,
         sm_scale,
@@ -222,9 +246,11 @@ def build_dcp_kernels(
         cp_rank,
         kv_layout,
         decode_query_size,
+        skip_empty_prologue,
+        mask_kv_no_fill,
     )
-    cache_key = ("dcp_cache", *base_key)
-    new_key = ("dcp_new", *base_key)
+    cache_key = ("dcp_cache", *base_key, cache_bkv_cap)
+    new_key = ("dcp_new", *base_key, new_bkv_cap)
 
     cached_cache = _DCP_KERNEL_REGISTRY.get(cache_key)
     cached_new = _DCP_KERNEL_REGISTRY.get(new_key)
@@ -242,6 +268,9 @@ def build_dcp_kernels(
             attention_scope=_batched_rpa_configs.AttentionScope.CACHE_ONLY,
             kv_layout=kv_layout,
             decode_query_size=decode_query_size,
+            decode_bkv_cap=cache_bkv_cap,
+            skip_empty_prologue=skip_empty_prologue,
+            mask_kv_no_fill=mask_kv_no_fill,
         )
         cached_cache = _DCP_KERNEL_REGISTRY[cache_key] = _build_dcp_kernel_op(
             f"pallas::rpa_dcp_cache_{_alloc_instance_id()}", fn
@@ -258,6 +287,9 @@ def build_dcp_kernels(
             attention_scope=_batched_rpa_configs.AttentionScope.NEW_TOKENS_ONLY,
             kv_layout=kv_layout,
             decode_query_size=decode_query_size,
+            decode_bkv_cap=new_bkv_cap,
+            skip_empty_prologue=skip_empty_prologue,
+            mask_kv_no_fill=mask_kv_no_fill,
         )
         cached_new = _DCP_KERNEL_REGISTRY[new_key] = _build_dcp_kernel_op(
             f"pallas::rpa_dcp_new_{_alloc_instance_id()}", fn
