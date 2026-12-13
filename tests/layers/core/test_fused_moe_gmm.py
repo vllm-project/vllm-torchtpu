@@ -1360,20 +1360,55 @@ def test_chunked_gate_up_clips_group_sizes_to_each_chunk(monkeypatch):
     np.testing.assert_array_equal(out, jnp.concatenate(chunks))
 
 
+def test_chunked_gate_up_uneven_chunks(monkeypatch):
+    # Leading chunks of 8 rows, then the rest: 37 valid rows of 64.
+    group_sizes = jnp.array([5, 20, 0, 9, 3], dtype=jnp.int32)
+    chunks = tuple(
+        jnp.full((rows, 4), c, dtype=jnp.bfloat16) for c, rows in enumerate((8, 8, 48))
+    )
+    seen = []
+
+    def fake_gmm_wrapper(x, w1, w1_scale, w1_bias, gs, group_offset, **kwargs):
+        seen.append((np.asarray(gs), kwargs["out_row_offset"], kwargs["out_size_m"]))
+        out = kwargs["out"]
+        if out is None:
+            out = jnp.zeros((kwargs["out_size_m"], x.shape[1]), x.dtype)
+        return jax.lax.dynamic_update_slice_in_dim(out, x, kwargs["out_row_offset"], 0)
+
+    monkeypatch.setattr(fused_moe_gmm, "gmm_wrapper", fake_gmm_wrapper)
+    out = fused_moe_gmm._chunked_gate_up(
+        chunks,
+        None,
+        None,
+        None,
+        group_sizes,
+        jnp.array([0], dtype=jnp.int32),
+        "silu",
+        None,
+    )
+
+    np.testing.assert_array_equal(
+        np.stack([gs for gs, _, _ in seen]),
+        [[5, 3, 0, 0, 0], [0, 8, 0, 0, 0], [0, 9, 0, 9, 3]],
+    )
+    assert [(lo, m) for _, lo, m in seen] == [(0, 64), (8, 64), (16, 64)]
+    np.testing.assert_array_equal(out, jnp.concatenate(chunks))
+
+
 @pytest.mark.parametrize(
     ("rows", "one_stream", "expected"),
     [
-        (32768, False, fused_moe_gmm._DISPATCH_CHUNKS),
-        (16384, False, fused_moe_gmm._DISPATCH_CHUNKS),
-        (8192, False, 1),  # chunks below _DISPATCH_CHUNK_MIN_ROWS
-        (32768 + 8, False, 1),  # rows that do not split evenly
-        (32768, True, 1),  # the fused one-stream kernel takes the whole dispatch
-        (4 * 4112, False, 1),  # chunk starts off the 32-row sublane tiling
+        (32768, False, (4096, 4096, 24576)),
+        (16384, False, (4096, 4096, 8192)),  # leading chunks held at the minimum
+        (8192, False, ()),  # no rows left for the last chunk
+        (32768 + 8, False, ()),  # leading chunks off the 32-row sublane tiling
+        (32768, True, ()),  # the fused one-stream kernel takes the whole dispatch
+        (2 * 4096 + 4112, False, ()),  # last chunk off the 32-row sublane tiling
     ],
 )
-def test_dispatch_chunks(monkeypatch, rows, one_stream, expected):
+def test_dispatch_chunk_rows(monkeypatch, rows, one_stream, expected):
     monkeypatch.setattr(fused_moe_gmm, "_ONE_STREAM", one_stream)
     monkeypatch.setattr(fused_moe_gmm.gmm_fused_moe, "supports", lambda *a: True)
     w1 = jax.ShapeDtypeStruct((8, 64, 2048), jnp.bfloat16)
     args = (w1, None, None, None, None, None, "silu", None)
-    assert fused_moe_gmm._dispatch_chunks(rows, *args) == expected
+    assert fused_moe_gmm._dispatch_chunk_rows(rows, *args) == expected

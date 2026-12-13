@@ -132,11 +132,15 @@ _ONE_STREAM = envs.TPU_MOE_GMM_ONE_STREAM
 # Above 2,048 routed rows, the inverse-permutation scatter costs more than
 # the two sorts it replaces when `ragged_permute` is off (e.g. non-EP prefill).
 _SINGLE_SORT_MAX_ROWS = 2048
-# The SparseCore dispatch gather runs in this many row chunks, each followed by
-# its own gate.up GEMM, so one chunk's GEMM runs while the next is gathered.
-# Both values were measured on GLM-5.2 only (fp4 weights, bf16 rows, 256
-# experts per core); other weight formats were not measured.
-_DISPATCH_CHUNKS = 4
+# The SparseCore dispatch gather runs in row chunks, each followed by its own
+# gate.up GEMM, so one chunk's GEMM runs while the next chunks are gathered.
+# Two leading chunks of 1/_DISPATCH_LEAD_DIV of the rows keep the exposed first
+# gather short; the rest is one chunk, so a buffer only partly filled with valid
+# rows (expert parallelism keeps only the local experts' routes) pays no GEMM
+# calls on empty chunks. Measured on GLM-5.2 only (fp4 weights, bf16 rows, 128
+# and 256 experts per core); other weight formats were not measured.
+_DISPATCH_LEAD_CHUNKS = 2
+_DISPATCH_LEAD_DIV = 8
 # Smallest chunk worth its extra SparseCore call and GEMM pipeline fill.
 _DISPATCH_CHUNK_MIN_ROWS = 4096
 
@@ -456,7 +460,7 @@ def prepare_routed_gmm_inputs(
     onehot_moe_permute_threshold: int = 0,
     skip_padded_tokens: bool = False,
     onehot_sortfree: bool | None = None,
-    dispatch_chunks: int = 1,
+    dispatch_chunk_rows: tuple[int, ...] = (),
 ) -> tuple[
     jax.Array | tuple[jax.Array, ...],
     jax.Array,
@@ -478,8 +482,9 @@ def prepare_routed_gmm_inputs(
     one-hot permute's comparison sorts with `_sortfree_onehot_routing`; every
     output is bit-identical to the sorted form.
 
-    ``dispatch_chunks`` > 1 returns the SparseCore-gathered rows as that many
-    equal row chunks (see `moe_gmm`); other routing paths ignore it.
+    ``dispatch_chunk_rows`` (row counts summing to the routed rows) returns the
+    SparseCore-gathered rows as those chunks (see `moe_gmm`); other routing
+    paths ignore it.
     """
     num_tokens_local = hidden_states_local.shape[0]
     topk_indices_flat = topk_indices_local.flatten()
@@ -599,17 +604,18 @@ def prepare_routed_gmm_inputs(
             # expert prefix through SparseCore ragged_gather. Invalid
             # non-local rows are sorted after the valid prefix.
             valid_count = group_sizes_local.sum(dtype=jnp.int32)
-            rows = token_indices_sorted.shape[0] // dispatch_chunks
+            sizes = dispatch_chunk_rows or (token_indices_sorted.shape[0],)
+            starts = [sum(sizes[:c]) for c in range(len(sizes))]
             chunks = tuple(
                 ragged_gather_v2(
                     hidden_states_local,
-                    token_indices_sorted[c * rows : (c + 1) * rows],
+                    token_indices_sorted[lo : lo + rows],
                     jnp.array([0], dtype=jnp.int32),
-                    jnp.clip(valid_count - c * rows, 0, rows)[None],
+                    jnp.clip(valid_count - lo, 0, rows)[None],
                 )
-                for c in range(dispatch_chunks)
+                for lo, rows in zip(starts, sizes)
             )
-            x = chunks if dispatch_chunks > 1 else chunks[0]
+            x = chunks if len(chunks) > 1 else chunks[0]
     else:
         x = hidden_states_local[token_indices_sorted]
     return (
@@ -635,12 +641,13 @@ def _chunked_gate_up(
     """gate.up of each dispatch row chunk with the group sizes clipped to its
     rows, each call writing its rows of one shared output: a row's result does
     not depend on the rows beside it."""
-    rows = chunks[0].shape[0]
+    total = sum(x.shape[0] for x in chunks)
     ends = jnp.cumsum(group_sizes)
     starts = ends - group_sizes
     out = None
-    for c, x in enumerate(chunks):
-        lo, hi = c * rows, (c + 1) * rows
+    lo = 0
+    for x in chunks:
+        hi = lo + x.shape[0]
         out = gmm_wrapper(
             x,
             w1,
@@ -653,8 +660,9 @@ def _chunked_gate_up(
             rhs_quant_dtype=rhs_quant_dtype,
             out=out,
             out_row_offset=lo,
-            out_size_m=rows * len(chunks),
+            out_size_m=total,
         )
+        lo = hi
     return out
 
 
@@ -885,7 +893,7 @@ def moe_gmm(
     return token_topk_hidden.sum(axis=1).astype(x_dtype)
 
 
-def _dispatch_chunks(
+def _dispatch_chunk_rows(
     rows: int,
     w1: jax.Array,
     w1_scale: jax.Array | None,
@@ -895,27 +903,24 @@ def _dispatch_chunks(
     w2_bias: jax.Array | None,
     activation: str,
     rhs_quant_dtype: jnp.dtype | None,
-) -> int:
+) -> tuple[int, ...]:
     """Row chunks for the SparseCore dispatch (`prepare_routed_gmm_inputs`):
-    _DISPATCH_CHUNKS when gate.up runs as its own gmm_v2 call (not the fused
-    one-stream kernel) and the chunks are big enough, else 1."""
+    _DISPATCH_LEAD_CHUNKS leading chunks of rows // _DISPATCH_LEAD_DIV (at least
+    _DISPATCH_CHUNK_MIN_ROWS) and one chunk with the rest, when gate.up runs as
+    its own gmm_v2 call (not the fused one-stream kernel) and every chunk is big
+    enough; else () (one gather)."""
     one_stream = _ONE_STREAM and gmm_fused_moe.supports(
         w1, w1_scale, w1_bias, w2, w2_scale, w2_bias, activation, rhs_quant_dtype
     )
-    chunk, rem = divmod(rows, _DISPATCH_CHUNKS)
+    chunk = max(rows // _DISPATCH_LEAD_DIV, _DISPATCH_CHUNK_MIN_ROWS)
+    rest = rows - _DISPATCH_LEAD_CHUNKS * chunk
     # The chunk calls share one gate.up output, whose width must be lane-aligned
     # (gmm_v2's `out`), and chunk starts must fall on the sublane tiling of the
     # rows (32 covers 8-bit rows as well as bf16's 16).
     gate_up_width = w1.shape[2] * get_packing_factor(w1.dtype, rhs_quant_dtype) // 2
-    if (
-        one_stream
-        or rem
-        or chunk < _DISPATCH_CHUNK_MIN_ROWS
-        or chunk % 32
-        or gate_up_width % 128
-    ):
-        return 1
-    return _DISPATCH_CHUNKS
+    if one_stream or rest < chunk or chunk % 32 or rest % 32 or gate_up_width % 128:
+        return ()
+    return (chunk,) * _DISPATCH_LEAD_CHUNKS + (rest,)
 
 
 @functools.partial(
@@ -1046,7 +1051,7 @@ def fused_moe_func(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         skip_padded_tokens=skip_padded_tokens,
         onehot_sortfree=onehot_sortfree,
-        dispatch_chunks=_dispatch_chunks(
+        dispatch_chunk_rows=_dispatch_chunk_rows(
             num_tokens * topk,
             w1,
             w1_scale,
