@@ -1272,3 +1272,115 @@ def test_anchor_padding_mask_switch_does_not_drop_the_region_program(monkeypatch
 def test_anchor_padding_mask_fault_control_id_dedupe_recompiles(monkeypatch):
     frames, _ = _padding_mask_frames(monkeypatch, [3, 5, 6, 2, 3], dedupe_mask=True)
     assert frames > 1
+
+
+# --- (9) TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD: row-split verify steps ----------
+
+
+def _split_gate_runner():
+    r = _gate_runner(split_head_applies=True)
+    r.rejection_sampler = F._split_sampler(0)
+    r.rejection_sampler.verify_row_split = (0, 8)
+    r._fused_post_split_rows = TPUModelRunner._fused_post_split_rows.__get__(r)
+    return r
+
+
+def test_gate_takes_a_split_head_step_with_the_flag(env):
+    for k, v in F.SPLIT_ENV.items():
+        env.setenv(k, v)
+    _, _, md, chunk = F._step_inputs()
+    r = _split_gate_runner()
+    kw = {**_gate_kw(md, chunk), "split_head": True}
+    prep = _gate(r, kw, chunk)
+    assert prep is not None and prep.split_head is True and prep.md is md
+    assert r._fused_post_counts == [1, 1]
+    assert "split_head" not in r.__dict__.get("_whole_step_skips", {})
+    # A step whose split head does not apply takes the plain program.
+    r = _split_gate_runner()
+    r._verify_split_head_applies = lambda md, t, rows: False
+    r.rejection_sampler.verify_row_split = None
+    prep = _gate(r, kw, chunk)
+    assert prep is not None and prep.split_head is False
+
+
+@pytest.mark.parametrize("off", ["flag", "keyed_row_split", "split_head_env"])
+def test_gate_split_head_step_refused_without_the_flag(env, off):
+    for k, v in F.SPLIT_ENV.items():
+        env.setenv(k, v)
+    env.setenv(
+        {
+            "flag": "TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD",
+            "keyed_row_split": "TPU_SAMPLER_KEYED_ROW_SPLIT",
+            "split_head_env": "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD",
+        }[off],
+        "0",
+    )
+    _, _, md, chunk = F._step_inputs()
+    r = _split_gate_runner()
+    kw = {**_gate_kw(md, chunk), "split_head": True}
+    assert _gate(r, kw, chunk) is None
+    assert r._whole_step_skips == {"split_head": 1}
+    assert getattr(r, "_fused_post_counts", None) is None
+
+
+def _split_ws_runner(rank, rank_of, calls, seed):
+    hidden, logits_indices, md, chunk = F._step_inputs(seed)
+    r = _ws_runner(calls, seed, aux=chunk.aux_hidden_states)
+    r.rejection_sampler = F._split_sampler(rank)
+    r._spec_glue_logged = set()
+    for name in F._SPLIT_RUNNER_FNS:
+        setattr(r, name, getattr(TPUModelRunner, name).__get__(r))
+    r._fused_post_split_head = F._split_head_standin(rank_of)
+    return r, logits_indices, md, chunk
+
+
+@pytest.mark.parametrize("mode", ["post", "post_split"])
+@pytest.mark.parametrize("seed", [0, 1])
+def test_split_launch_equals_the_split_s6a_launch(env, mode, seed):
+    """On every emulated TP rank the whole-step launch of a split-head step
+    gives the split S6a launch's tokens, counter, drafts and glue, and the
+    unsplit S6a launch's (the keyed row split is token-identical)."""
+    ids = _input_ids(seed)
+    # A fresh target step per launch: the draft host prep marks its padding.
+    _, unsplit, _ = _s6a_reference(seed, ids, _TargetStep())
+    for k, v in F.SPLIT_ENV.items():
+        env.setenv(k, v)
+    env.setenv("TPU_MINIMAX_M3_WHOLE_STEP", mode)
+
+    def s6a(rank, rank_of):
+        target = _TargetStep()
+        r, logits_indices, _, _ = _split_ws_runner(rank, rank_of, [], seed)
+        with target():
+            h, _ = r._whole_step_bodies[0](r, ids, r.position_ids)
+        st = F._state(r, True, seed)
+        st.fused_post = T.FusedPostHead(h, logits_indices, True)
+        return r._fused_post_launch(st), r._synthetic_rng_counter
+
+    def ws(rank, rank_of):
+        target = _TargetStep()
+        calls = []
+        r, logits_indices, md, chunk = _split_ws_runner(rank, rank_of, calls, seed)
+        prep = W.WholeStepPrep(md, NUM_REQS, chunk, logits_indices, None, True)
+        with (
+            target(),
+            patch.object(T, "synchronize_tensors", lambda *a, **k: None),
+            patch.object(
+                AsyncTPUCopyState, "from_device_chunks", side_effect=F._host_copy(calls)
+            ),
+        ):
+            launched = r._whole_step_launch(ids, prep)
+        return launched, r._synthetic_rng_counter
+
+    want = F._tp_emulated(s6a)
+    got = F._tp_emulated(ws)
+    for rank in range(F.SPLIT_TP):
+        (out, drafts, src, rej), counter = want[rank]
+        launched, got_counter = got[rank]
+        for name, a, b, c in (
+            ("out", launched.out, out, unsplit[0]),
+            ("drafts", launched.drafts, drafts, unsplit[1]),
+            ("src", launched.src, src, unsplit[2]),
+            ("rejected", launched.num_rejected, rej, unsplit[3]),
+        ):
+            assert torch.equal(a, b) and torch.equal(a, c), (rank, name)
+        assert int(got_counter) == int(counter)

@@ -282,6 +282,9 @@ class FusedPostHead(NamedTuple):
 
     hidden_states: torch.Tensor
     logits_indices: torch.Tensor
+    # TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD: the program runs the split verify
+    # head and the keyed row split (`_fused_post_split_consts`).
+    split_head: bool = False
 
 
 # Per-step mamba read-offset operations, consolidated into single cached
@@ -935,6 +938,8 @@ class TPUModelRunner(GPUModelRunner):
     # fused path stays off until then.
     _fused_post_logits_dtype: torch.dtype | None = None
     _fused_post_bodies: tuple | None = None
+    # TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD: the split verify head's body.
+    _fused_post_split_head: Any = None
     # TPU_MINIMAX_M3_WHOLE_STEP: armed by `_precompile_whole_step`.
     _whole_step_ready: bool = False
     _whole_step_bodies: tuple | None = None
@@ -5028,9 +5033,33 @@ class TPUModelRunner(GPUModelRunner):
                         logits_indices.shape[0],
                     ):
                         assert spec_decode_metadata is not None
-                        logits = self._verify_split_logits(
-                            hidden_states, logits_indices, spec_decode_metadata
-                        )
+                        if (
+                            envs.TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD
+                            and envs.TPU_SPEC_FUSED_POST_BACKBONE
+                            and self._fused_post_split_rows(
+                                spec_decode_metadata.target_logits_indices.shape[0]
+                            )
+                            and self._fused_post_tally(
+                                self._fused_post_eligible(
+                                    scheduler_output,
+                                    spec_decode_metadata,
+                                    target_num_chunks,
+                                    num_reqs,
+                                    self._attn_metadata_builder_ctx,
+                                    split_rows=True,
+                                )
+                            )
+                        ):
+                            # TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD: the split
+                            # head runs inside the fused program.
+                            fused_post = FusedPostHead(
+                                hidden_states, logits_indices, True
+                            )
+                            logits = None
+                        else:
+                            logits = self._verify_split_logits(
+                                hidden_states, logits_indices, spec_decode_metadata
+                            )
                     elif envs.TPU_SPEC_FUSED_POST_BACKBONE and self._fused_post_tally(
                         self._fused_post_eligible(
                             scheduler_output,
@@ -5653,6 +5682,59 @@ class TPUModelRunner(GPUModelRunner):
             and rows % split[1] == 0
             and rows >= envs.TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS
         )
+
+    def _fused_post_split_rows(self, rows: int) -> bool:
+        """TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD: whether the fused
+        post-backbone program (and so the whole-step programs) runs a
+        full-bucket verify of ``rows`` rows on the split head and the keyed
+        row split, as today's split path (`_verify_split_logits`,
+        `_sample_split_verify`). The static part of
+        `_verify_split_head_this_step` and `_verify_split_head_applies`, so
+        serving, the warm keys and the precompile decide alike; the per-step
+        part (sampling batch, grammar, logprobs, min_tokens) is checked by
+        the caller and by `_fused_post_eligible`."""
+        sampler = self.rejection_sampler
+        return bool(
+            envs.TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD
+            and envs.TPU_SPEC_VERIFY_ROW_SPLIT_HEAD
+            and envs.TPU_SAMPLER_KEYED_RNG
+            and envs.TPU_SAMPLER_KEYED_ROW_SPLIT
+            and not envs.TPU_SPEC_VERIFY_COARSE_PAD
+            and sampler is not None
+            and getattr(sampler, "verify_row_split", None) is not None
+            and (
+                not sampler.synthetic_mode
+                or envs.TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER
+            )
+            and self._verify_rows_split(rows)
+        )
+
+    def _fused_post_split_consts(self, md: Any) -> tuple:
+        """The trailing arguments of `_fused_post_backbone` on a row-split
+        step (TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD): (split head, split bonus,
+        keyed row split). The split bonus is `_verify_split_logits`' rule and
+        the row split `_sample_real_verify_keyed`'s (`_keyed_row_split_args`
+        on this rank's block of the target rows), so the program runs today's
+        split path. Host state only (a meta tensor of the block's shape
+        stands in for the block)."""
+        assert self.rejection_sampler is not None
+        rows = md.target_logits_indices.shape[0]
+        split = self.rejection_sampler.verify_row_split
+        assert split is not None and self._fused_post_split_rows(rows)
+        processor = getattr(getattr(self, "model", None), "logits_processor", None)
+        vocab = int(getattr(processor, "org_vocab_size", 0) or 0)
+        block = torch.empty((rows // split[1], vocab), device="meta")
+        row_split = self._keyed_row_split_args(block, rows)
+        if not row_split:
+            raise ValueError(
+                f"TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD: {rows} verify rows do not "
+                "take the keyed row split"
+            )
+        split_bonus = self._verify_bonus_split(md.bonus_logits_indices.shape[0])
+        if split_bonus:
+            self._log_spec_glue_once("TPU_SPEC_VERIFY_ROW_SPLIT_BONUS")
+        self._log_spec_glue_once("TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD")
+        return (True, split_bonus, tuple(row_split))
 
     def _verify_bonus_split(self, num_reqs: int) -> bool:
         """TPU_SPEC_VERIFY_ROW_SPLIT_BONUS on a split-head verify with
@@ -6451,6 +6533,7 @@ class TPUModelRunner(GPUModelRunner):
         top_tokens: bool = False,
         synthetic_verify: bool = False,
         split_head: bool = False,
+        split_rows: bool = False,
     ) -> bool:
         """Whether this step's post-backbone programs (verify head, row
         gather, keyed verify, draft context-KV write, folded draft step,
@@ -6459,7 +6542,11 @@ class TPUModelRunner(GPUModelRunner):
         request at K drafts, a non-greedy keyed verify, a sharded DSpark/
         DFlash drafter on the folded program, and none of the per-step
         features that need the logits, the eager draws or a host step
-        between the programs. Any other step keeps today's path."""
+        between the programs. Any other step keeps today's path.
+        ``split_rows``: the step's split verify head applies
+        (TPU_SPEC_VERIFY_ROW_SPLIT_HEAD) and the program is to run it with
+        the keyed row split (TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD); without
+        it a row-split verify is refused."""
         if not envs.TPU_SPEC_FUSED_POST_BACKBONE:
             return False
         if self._fused_post_logits_dtype is None:
@@ -6504,7 +6591,10 @@ class TPUModelRunner(GPUModelRunner):
             return False
         if not (envs.TPU_SAMPLER_KEYED_RNG and self._keyed_real_verify()):
             return False
-        if envs.TPU_SAMPLER_KEYED_ROW_SPLIT and self._verify_rows_split(
+        if split_rows:
+            if not self._fused_post_split_rows(md.draft_token_ids.shape[0]):
+                return False
+        elif envs.TPU_SAMPLER_KEYED_ROW_SPLIT and self._verify_rows_split(
             md.draft_token_ids.shape[0]
         ):
             return False
@@ -6548,6 +6638,14 @@ class TPUModelRunner(GPUModelRunner):
                 _uncompiled(cls.spec_gather_bonus_and_target_logits),
                 *drafter.fused_post_bodies(),
             )
+        if envs.TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD and (
+            getattr(self, "_fused_post_split_head", None) is None
+        ):
+            # TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD's verify head: today's split
+            # head (never the MKB head stage, as `_verify_split_logits`).
+            self._fused_post_split_head = _uncompiled(
+                type(self).compute_verify_logits_split
+            )
         return self._fused_post_bodies
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
@@ -6582,6 +6680,9 @@ class TPUModelRunner(GPUModelRunner):
         rows: int,
         src_len: int,
         rejected_len: int,
+        split_head: bool = False,
+        split_bonus: bool = False,
+        row_split: tuple = (),
     ) -> tuple[torch.Tensor, ...]:
         """The post-backbone programs of a spec decode step as one program
         (TPU_SPEC_FUSED_POST_BACKBONE), each traced from its uncompiled
@@ -6593,13 +6694,32 @@ class TPUModelRunner(GPUModelRunner):
         (`_dflash_folded_forward_and_sample`, with its ``seq_lens_buffer``
         write) and the substitution glue (`spec_substitution_glue`).
         Returns (verify tokens, advanced RNG counter, drafts, substitution
-        source, rejected count); the draft hidden states are dropped."""
+        source, rejected count); the draft hidden states are dropped.
+
+        ``split_head`` / ``split_bonus`` / ``row_split``
+        (TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD, `_fused_post_split_consts`):
+        today's split path instead of the head and the row gather -- the
+        split head (`compute_verify_logits_split`: every bonus row or this
+        rank's block of them, this rank's block of the target rows) and the
+        keyed verify with the row split on that block."""
         head, gather, context_kv, folded_draft = self._fused_post_bodies
         drafter = self.drafter
-        logits = head(self, hidden_states, logits_indices)
-        bonus_logits, target_logits = gather(
-            self, logits, bonus_logits_indices, target_logits_indices
-        )
+        if split_head != bool(row_split):
+            raise ValueError("the split verify head needs the keyed row split")
+        if split_head:
+            bonus_logits, target_logits = self._fused_post_split_head(
+                self,
+                hidden_states,
+                logits_indices,
+                bonus_logits_indices,
+                target_logits_indices,
+                split_bonus,
+            )
+        else:
+            logits = head(self, hidden_states, logits_indices)
+            bonus_logits, target_logits = gather(
+                self, logits, bonus_logits_indices, target_logits_indices
+            )
         out, rng_counter = _random_rejection_sample_keyed_impl(
             draft_token_ids,
             target_logits,
@@ -6617,6 +6737,7 @@ class TPUModelRunner(GPUModelRunner):
             topk_candidates,
             apply_topk_topp,
             apply_top_k,
+            *row_split,
         )
         context_kv(drafter, aux_hidden_states, positions, draft_md_tuple)
         # The folded draft step's query start locs, target seq_lens and
@@ -6675,6 +6796,13 @@ class TPUModelRunner(GPUModelRunner):
         )
         topk_candidates = self._sampler_topk_candidates(0, num_reqs, None)
         counter = self._get_synthetic_rng_counter()
+        # TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD: today's split path in the
+        # program (none on other steps: the arguments keep their defaults).
+        split_consts = (
+            self._fused_post_split_consts(md)
+            if getattr(head, "split_head", False)
+            else ()
+        )
         # The drafter's host prep (`_update_draft_kv_cache_from_target`,
         # `_folded_draft_step`).
         aux_hidden_states, positions, draft_md_tuple = (
@@ -6721,6 +6849,7 @@ class TPUModelRunner(GPUModelRunner):
                 md.draft_lengths.shape[0],
                 self.max_num_reqs * (1 + k),
                 self._spec_glue_rejected_len(),
+                *split_consts,
             )
         self._synthetic_rng_counter = counter
         return out, drafts, src, num_rejected
@@ -6731,9 +6860,17 @@ class TPUModelRunner(GPUModelRunner):
         execute_model would have run it, then today's path."""
         head = state.fused_post
         assert head is not None
-        state.logits_list[0] = self.compute_selected_logits(
-            head.hidden_states, head.logits_indices
-        )
+        if getattr(head, "split_head", False):
+            # TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD: today's split head.
+            md = state.spec_decode_metadata_list[0]
+            assert md is not None
+            state.logits_list[0] = self._verify_split_logits(
+                head.hidden_states, head.logits_indices, md
+            )
+        else:
+            state.logits_list[0] = self.compute_selected_logits(
+                head.hidden_states, head.logits_indices
+            )
         state.fused_post = None
 
     # --- TPU_MINIMAX_M3_WHOLE_STEP ------------------------------------------
@@ -6760,9 +6897,10 @@ class TPUModelRunner(GPUModelRunner):
         fused post-backbone program as one program (TPU_MINIMAX_M3_WHOLE_STEP).
         Takes exactly the steps that would reach the fused post-backbone
         branch after the forward, in that branch chain's order (no fine
-        verify rows, top tokens or synthetic verify; the split head first),
-        that `_fused_post_eligible` admits. Counts the step in the
-        TPU_SPEC_FUSED_POST_BACKBONE tally (the post-forward branch is then
+        verify rows, top tokens or synthetic verify; the split head first,
+        taken only under TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD, which runs
+        it in the program), that `_fused_post_eligible` admits. Counts the
+        step in the TPU_SPEC_FUSED_POST_BACKBONE tally (the post-forward branch is then
         not reached); a step it refuses is tallied there as today. Host
         state only. ``chunk`` is the step's draft inputs (None without an
         async drafter). ``deferred`` (TPU_MINIMAX_M3_WHOLE_STEP=all): the
@@ -6795,10 +6933,18 @@ class TPUModelRunner(GPUModelRunner):
         max_tokens = envs.TPU_MINIMAX_M3_WHOLE_STEP_MAX_TOKENS
         if max_tokens > 0 and num_tokens_padded > max_tokens:
             return _whole_step_skip(self, md, "max_tokens")
+        split_rows = False
         if split_head and self._verify_split_head_applies(
             md, num_tokens_padded, logits_indices.shape[0]
         ):
-            return _whole_step_skip(self, md, "split_head")
+            if not (
+                envs.TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD
+                and self._fused_post_split_rows(md.target_logits_indices.shape[0])
+            ):
+                return _whole_step_skip(self, md, "split_head")
+            # TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD: the program runs the
+            # split head and the keyed row split.
+            split_rows = True
         gate_md = md
         if deferred is not None:
             # `extract_draft_token_ids` gives one draft per target index.
@@ -6810,6 +6956,7 @@ class TPUModelRunner(GPUModelRunner):
             num_chunks,
             num_reqs,
             self._attn_metadata_builder_ctx,
+            **({"split_rows": True} if split_rows else {}),
         ):
             return _whole_step_skip(
                 self, md, _whole_step_ineligible_reason(self, gate_md, num_chunks, num_reqs)
@@ -6821,7 +6968,7 @@ class TPUModelRunner(GPUModelRunner):
             return _whole_step_skip(self, md, "all: fix-ups not deferred")
         self._fused_post_tally(True)
         return whole_step_lib.WholeStepPrep(
-            md, num_reqs, chunk, logits_indices, deferred
+            md, num_reqs, chunk, logits_indices, deferred, split_rows
         )
 
     def _whole_step_defers_inputs(self) -> bool:
@@ -7069,14 +7216,31 @@ class TPUModelRunner(GPUModelRunner):
         topk_candidates: int,
         apply_topk_topp: bool,
         apply_top_k: bool,
+        split_head: bool = False,
+        split_bonus: bool = False,
+        row_split: tuple = (),
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The verify half of `_fused_post_backbone`, in its order: head,
-        row gather, keyed verify. Returns (verify tokens, RNG counter)."""
+        row gather, keyed verify (the split head and the keyed row split
+        under ``split_head``, as there). Returns (verify tokens, RNG
+        counter)."""
         head, gather, _, _ = self._fused_post_bodies
-        logits = head(self, hidden_states, logits_indices)
-        bonus_logits, target_logits = gather(
-            self, logits, bonus_logits_indices, target_logits_indices
-        )
+        if split_head != bool(row_split):
+            raise ValueError("the split verify head needs the keyed row split")
+        if split_head:
+            bonus_logits, target_logits = self._fused_post_split_head(
+                self,
+                hidden_states,
+                logits_indices,
+                bonus_logits_indices,
+                target_logits_indices,
+                split_bonus,
+            )
+        else:
+            logits = head(self, hidden_states, logits_indices)
+            bonus_logits, target_logits = gather(
+                self, logits, bonus_logits_indices, target_logits_indices
+            )
         return _random_rejection_sample_keyed_impl(
             draft_token_ids,
             target_logits,
@@ -7094,6 +7258,7 @@ class TPUModelRunner(GPUModelRunner):
             topk_candidates,
             apply_topk_topp,
             apply_top_k,
+            *row_split,
         )
 
     @torch.compile(
@@ -7248,7 +7413,7 @@ class TPUModelRunner(GPUModelRunner):
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
         assert self._fused_post_logits_dtype is not None
-        md, num_reqs, chunk, logits_indices, deferred = prep
+        md, num_reqs, chunk, logits_indices, deferred = prep[:5]
         assert (md.draft_token_ids is None) == (deferred is not None)
         drafter = self._async_drafter
         assert isinstance(drafter, DFlashProposer)
@@ -7302,6 +7467,13 @@ class TPUModelRunner(GPUModelRunner):
             self.max_num_reqs * (1 + k),
             self._spec_glue_rejected_len(),
         )
+        # TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD: the split head and the keyed
+        # row split (a static function of the verify rows, so of the key).
+        split_consts = (
+            self._fused_post_split_consts(md)
+            if getattr(prep, "split_head", False)
+            else ()
+        )
         key = (
             mode,
             input_ids.shape[0],
@@ -7333,6 +7505,7 @@ class TPUModelRunner(GPUModelRunner):
                 drafter.mask_token_id,
                 INVALID_TOKEN_ID,
                 *glue_consts,
+                *split_consts,
             )
             region_args = (draft_globals, verify_args, draft_md_tuple, draft_consts)
             if deferred is not None:
@@ -7370,7 +7543,7 @@ class TPUModelRunner(GPUModelRunner):
                     input_ids,
                     positions,
                     verify_args,
-                    verify_consts,
+                    (*verify_consts, *split_consts) if split_consts else verify_consts,
                 )
             if result is None:
                 return None
@@ -10379,7 +10552,9 @@ class TPUModelRunner(GPUModelRunner):
         shapes `_fused_post_backbone` is keyed on (at pure decode each is a
         function of the request count). Steps the fused path does not take
         (rows past the glue's rejected length, a keyed row split) are left
-        out. Like the drafter's `_fold_pairs`."""
+        out; under TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD the program takes the
+        row-split verifies (`_fused_post_split_rows`). Like the drafter's
+        `_fold_pairs`."""
         assert self.speculative_config is not None
         drafter = self._async_drafter
         assert isinstance(drafter, DFlashProposer)
@@ -10405,7 +10580,14 @@ class TPUModelRunner(GPUModelRunner):
             )
             if padded_num_reqs > rejected_len:
                 continue
-            if envs.TPU_SAMPLER_KEYED_ROW_SPLIT and self._verify_rows_split(rows):
+            if (
+                envs.TPU_SAMPLER_KEYED_ROW_SPLIT
+                and self._verify_rows_split(rows)
+                and not (
+                    envs.TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD
+                    and self._fused_post_split_rows(rows)
+                )
+            ):
                 continue
             key = (
                 tokens,
@@ -10494,6 +10676,19 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 counter = torch.zeros((), dtype=torch.int32).to(device)
                 hidden = hidden.to(device)
+                # TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD: a row-split key warms
+                # the split head and the keyed row split, as served.
+                split_consts = (
+                    self._fused_post_split_consts(
+                        SimpleNamespace(
+                            target_logits_indices=row_idx,
+                            bonus_logits_indices=bonus_idx,
+                        )
+                    )
+                    if envs.TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD
+                    and self._fused_post_split_rows(rows)
+                    else ()
+                )
                 for use_max, target_rows, num_blocks in geometries:
                     aux, kv_md = drafter._dummy_kv_update_inputs(
                         tokens, target_rows, num_blocks
@@ -10547,15 +10742,17 @@ class TPUModelRunner(GPUModelRunner):
                                 padded_num_reqs,
                                 self.max_num_reqs * (1 + k),
                                 self._spec_glue_rejected_len(),
+                                *split_consts,
                             )
                             synchronize_tensors(out)
                 logger.info(
                     "  -- tokens: %d, verify rows: %d, padded reqs: %d, draft "
-                    "bucket: %d",
+                    "bucket: %d%s",
                     tokens,
                     rows,
                     padded_num_reqs,
                     padded_len,
+                    " (split head)" if split_consts else "",
                 )
         self._fused_post_logits_dtype = logits_dtype
 

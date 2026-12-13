@@ -170,10 +170,11 @@ def _bind(r, regions=None):
         r._spec_glue_rejected_len = lambda: REJ_LEN
 
 
-def _launch(env, seed, mapping, run, regions=None, skip_write=False):
+def _launch(env, seed, mapping, run, regions=None, skip_write=False, split=None):
     """One step. ``run``: "all" (deferred P1/P2, mode all) or "post"
-    (today's P1/P2 values, mode post). Returns (runner, launch, step
-    values, md, calls)."""
+    (today's P1/P2 values, mode post). ``split``: (rank, rank_of) of a
+    TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD step on an emulated TP rank.
+    Returns (runner, launch, step values, md, calls)."""
     env.setenv("TPU_MINIMAX_M3_WHOLE_STEP", "post" if run == "post" else "all")
     hidden, logits_indices, md, chunk = F._step_inputs(seed)
     st = _step_tensors(seed, MAPPINGS[mapping])
@@ -182,6 +183,12 @@ def _launch(env, seed, mapping, run, regions=None, skip_write=False):
     base, fused = r._whole_step_bodies
     r._whole_step_bodies = (_p1p2_reading_backbone(base), fused)
     _bind(r, regions)
+    if split is not None:
+        r.rejection_sampler = F._split_sampler(split[0])
+        r._spec_glue_logged = set()
+        for name in F._SPLIT_RUNNER_FNS:
+            setattr(r, name, getattr(TPUModelRunner, name).__get__(r))
+        r._fused_post_split_head = F._split_head_standin(split[1])
     r._pre_async_results = SimpleNamespace(next_tokens_tpu=st.src)
     if run == "all":
         seq_lens, positions, ids = st.seq_lens, st.positions, st.input_ids
@@ -213,7 +220,9 @@ def _launch(env, seed, mapping, run, regions=None, skip_write=False):
             )
     target = R._TargetStep(scale=1.5 + seed)
     target.ctx.attn_metadata["target_layer"] = target_md
-    prep = W.WholeStepPrep(md, NUM_REQS, chunk, logits_indices, deferred)
+    prep = W.WholeStepPrep(
+        md, NUM_REQS, chunk, logits_indices, deferred, split is not None
+    )
     with (
         target(),
         patch.object(T, "synchronize_tensors", lambda *a, **k: None),
@@ -612,3 +621,49 @@ def test_whole_step_skip_reasons_are_counted_by_class():
     assert tr._whole_step_skip(r, None, "layout") is None  # not a spec decode step: not counted
     tr._whole_step_skip(r, md_k, "layout")
     assert r._whole_step_skips == {"layout": 2}
+
+
+# --- TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD: row-split verify steps -------------
+
+
+@pytest.mark.parametrize("mapping", ["full", "partial"])
+def test_all_split_equals_post_split_and_unsplit(env, mapping):
+    """On every emulated TP rank a split-head step's "all" program gives the
+    "post" program's outputs on today's P1/P2 values, and the unsplit "all"
+    program's (the keyed row split is token-identical)."""
+    unsplit = _outputs(*_pick(_launch(env, 0, mapping, "all")))
+    for k, v in F.SPLIT_ENV.items():
+        env.setenv(k, v)
+
+    def run(kind):
+        def one(rank, rank_of):
+            return _outputs(
+                *_pick(_launch(env, 0, mapping, kind, split=(rank, rank_of)))
+            )
+
+        return F._tp_emulated(one)
+
+    want = run("post")
+    got = run("all")
+    for rank in range(F.SPLIT_TP):
+        _assert_equal(got[rank], want[rank])
+        _assert_equal(got[rank], unsplit)
+
+
+def test_gate_takes_a_deferred_split_head_step(env):
+    """Under "all" the gate sees the drafts' shape (the target rows), so a
+    split-head step whose rows divide over TP is taken, split."""
+    for k, v in F.SPLIT_ENV.items():
+        env.setenv(k, v)
+    hidden, logits_indices, md, chunk = F._step_inputs(0)
+    md.draft_token_ids = None
+    r = R._split_gate_runner()
+    r._attn_metadata_builder_ctx = chunk.attn_ctx
+    kw = {**R._gate_kw(md, chunk), "split_head": True}
+    prep = TPUModelRunner._whole_step_prep(r, **kw, deferred=object())
+    assert prep is not None and prep.split_head is True
+    env.setenv("TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD", "0")
+    r = R._split_gate_runner()
+    r._attn_metadata_builder_ctx = chunk.attn_ctx
+    assert TPUModelRunner._whole_step_prep(r, **kw, deferred=object()) is None
+    assert r._whole_step_skips == {"split_head": 1}

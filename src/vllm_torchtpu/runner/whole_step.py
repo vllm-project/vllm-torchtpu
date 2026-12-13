@@ -257,6 +257,9 @@ class WholeStepPrep(NamedTuple):
     chunk: Any  # DraftChunkInputs
     logits_indices: torch.Tensor
     deferred: DeferredSteps | None = None
+    # TPU_MINIMAX_M3_WHOLE_STEP_SPLIT_HEAD: the program runs the split verify
+    # head and the keyed row split.
+    split_head: bool = False
 
 
 class WholeStepLaunch(NamedTuple):
