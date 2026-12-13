@@ -2626,7 +2626,8 @@ def moe_tp_decode_nvfp4(
 
     carry: an array the kernel copies from HBM into VMEM while it runs (the
     next layer's VMEM weight operand, which XLA would otherwise prefetch only
-    after this call). Returns ``(out, carry in VMEM)`` when given.
+    after this call). Returns ``(out, carry in VMEM)`` when given; where the
+    copy does not fit VMEM beside this call's plan, ``(out, carry)`` as given.
 
     row_gather: the row-gathered schedule (module docstring;
     TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER), the same output bits for finite
@@ -2723,6 +2724,11 @@ def moe_tp_decode_nvfp4(
             "moe_tp_decode_nvfp4 does not fit VMEM; check can_use_moe_tp_decode_nvfp4"
         )
     nb, _, limit = plan
+    passthrough = None
+    if carry is not None and limit + all_reduce.tiled_bytes(
+        carry.shape, carry.dtype, info
+    ) > int(info.vmem_capacity_bytes * VMEM_FRACTION):
+        passthrough, carry = carry, None
     e_pad = pl.cdiv(num_experts, info.num_lanes) * info.num_lanes
     padded_active = max(1, pl.cdiv(experts, g) * g)
     lanes = info.num_lanes
@@ -2905,7 +2911,7 @@ def moe_tp_decode_nvfp4(
         out_specs = [vmem, vmem]
         carry_scratch = [pltpu.SemaphoreType.DMA((1,))]
         carry_args = (pltpu.with_memory_space_constraint(carry, pltpu.HBM),)
-    return pl.pallas_call(
+    out = pl.pallas_call(
         entry,
         out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -2970,3 +2976,4 @@ def moe_tp_decode_nvfp4(
         *weights,
         *carry_args,
     )
+    return out if passthrough is None else (out, passthrough)

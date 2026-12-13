@@ -1905,6 +1905,11 @@ def test_carry_tpu7x_lowering(monkeypatch):
     hlo = traced.lower(lowering_platforms=("tpu",)).as_text()
     assert hlo.count("tpu_custom_call") == 1
     assert "-cy" in hlo
+    # A carry that does not fit VMEM beside the plan is handed back as is.
+    big = sds((8192, 2688), FP8)
+    traced = fn.trace(*args[:-1], big)
+    assert traced.out_info[1].shape == big.shape
+    assert "-cy" not in traced.lower(lowering_platforms=("tpu",)).as_text()
 
 
 def test_op_body_carry_reaches_the_decode_kernel(monkeypatch):

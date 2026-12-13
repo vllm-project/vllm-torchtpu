@@ -989,6 +989,8 @@ class TpuRMSNorm(RMSNorm):
                 self._nq_head_carry is not None
                 and self._nq_head_carry.value is not None
             ):
+                # Cleared whichever branch runs: a carried head belongs to
+                # this call only.
                 head = (self._nq_head_carry.value,)
                 self._nq_head_carry.value = None
             if self._norm_qkva_applies(x, residual):
