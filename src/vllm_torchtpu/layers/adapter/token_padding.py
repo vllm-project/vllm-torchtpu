@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -24,6 +25,9 @@ class TokenPaddingState:
     """Track token padding."""
 
     local_padding_mask: torch.Tensor
+    # The [start, end) rows the mask marks as padding, (0, 0) for none; None
+    # until the first write.
+    padded_rows: tuple[int, int] | None = None
 
     @classmethod
     def create(cls, max_local_tokens: int, device) -> "TokenPaddingState":
@@ -38,6 +42,40 @@ class TokenPaddingState:
         host[local_valid_tokens:local_padded_tokens] = True
         # Synchronous copy since the host tensor is temporary.
         self.local_padding_mask.copy_(host)
+        self.padded_rows = self._rows(local_valid_tokens, local_padded_tokens)
+
+    def update_async(
+        self,
+        local_valid_tokens: int,
+        local_padded_tokens: int,
+        upload: Callable[[torch.Tensor], torch.Tensor],
+    ) -> bool:
+        """Writes this rank's token padding mask without waiting for the device.
+
+        `upload` copies a host tensor to the mask's device without blocking and
+        keeps the host tensor alive until that copy has completed. A device-side
+        copy then overwrites the mask; it runs after the forwards already
+        dispatched, so those read the rows they were dispatched with. Nothing is
+        issued when the mask already holds these padded rows. Returns whether a
+        write was issued.
+        """
+        rows = self._rows(local_valid_tokens, local_padded_tokens)
+        if rows == self.padded_rows:
+            return False
+        host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
+        host[rows[0] : rows[1]] = True
+        self.local_padding_mask.copy_(upload(host))
+        self.padded_rows = rows
+        return True
+
+    def _rows(
+        self, local_valid_tokens: int, local_padded_tokens: int
+    ) -> tuple[int, int]:
+        """Returns the rows `mask[local_valid_tokens:local_padded_tokens]` selects."""
+        start, end, _ = slice(local_valid_tokens, local_padded_tokens).indices(
+            self.local_padding_mask.shape[0]
+        )
+        return (start, end) if start < end else (0, 0)
 
     def get_local_padding_mask(self, num_tokens: int) -> torch.Tensor:
         return self.local_padding_mask[:num_tokens]

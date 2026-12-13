@@ -6051,6 +6051,16 @@ class TPUModelRunner(GPUModelRunner):
                 max_padded_tokens, self.device
             )
             token_padding.set_padding_state(self._token_padding_state)
+            if envs.TPU_PADDING_MASK_ASYNC:
+                # Rewrites the all-valid rows the mask starts with, so the
+                # mask's device copy is compiled before the first step.
+                self._token_padding_state.update_async(
+                    0, 0, lambda host: stage_h2d_upload(self, host)
+                )
+                logger.info(
+                    "Token padding mask is written without blocking, only when "
+                    "its padded rows change."
+                )
 
         # Last: arming needs the drafter's MTP layer and the padding mask.
         if envs.USE_MOE_TP_DECODE_KERNEL:
@@ -8868,7 +8878,15 @@ class TPUModelRunner(GPUModelRunner):
         else:
             # Padding-mask support is currently limited to the ALL layout.
             num_valid_tokens = num_tokens_padded
-        padding_state.update(num_valid_tokens, num_tokens_padded)
+        if envs.TPU_PADDING_MASK_ASYNC:
+            # The staged host source is covered by the next input-staging fence.
+            padding_state.update_async(
+                num_valid_tokens,
+                num_tokens_padded,
+                lambda host: stage_h2d_upload(self, host),
+            )
+        else:
+            padding_state.update(num_valid_tokens, num_tokens_padded)
 
     def forward_model(
         self, input_ids, positions, inputs_embeds=None, intermediate_tensors=None

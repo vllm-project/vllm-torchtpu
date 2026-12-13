@@ -261,6 +261,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # How speculative propose uploads its small constants; the programs that
     # read them are the same either way.
     "TPU_DRAFT_ASYNC_UPLOADS",
+    # How the padded-token mask reaches the device; the compiled forward reads
+    # the same mask tensor either way.
+    "TPU_PADDING_MASK_ASYNC",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

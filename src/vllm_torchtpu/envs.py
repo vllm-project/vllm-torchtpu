@@ -105,6 +105,7 @@ if TYPE_CHECKING:
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
+    TPU_PADDING_MASK_ASYNC: bool = False
     TPU_MOE_UNPADDED_TP_SHARD: bool = False
     TPU_TP_PALLAS_ALL_REDUCE: str = ""
     TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS: int = 16
@@ -859,6 +860,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Skip padded tokens from MoE, otherwise they will route like
     # real tokens and activate experts whose output is thrown away.
     "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
+    # Write the padded-token mask (TPU_MOE_SKIP_PADDED_TOKENS) before each
+    # forward without a blocking host-to-device copy, and only when its padded
+    # rows change. A blocking copy waits for every program already queued, so
+    # the next forward is dispatched only after the device has drained.
+    "TPU_PADDING_MASK_ASYNC": env_bool("TPU_PADDING_MASK_ASYNC"),
     # Keep a 64-wide MoE expert TP shard unpadded in HBM: w13's gate and up
     # halves share one 128-lane tile and w2 contracts over 64 instead of a
     # zero-padded 128. Halves the routed experts' bytes at that width (an
