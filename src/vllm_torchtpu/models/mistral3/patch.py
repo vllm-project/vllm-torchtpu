@@ -807,6 +807,7 @@ def _sequence_parallel_forward(
             residuals.append(r)
     qkv_chunks: list[torch.Tensor] = []
     rows_prev: torch.Tensor | None = None
+    scales_prev: torch.Tensor | None = None
     rope_rows = (
         num_chunks > 1
         and cast("Any", layer)._tpu_sp_rope_rows
@@ -820,16 +821,16 @@ def _sequence_parallel_forward(
             assert carried is not None
             rows_prev, scales = carried[0], carried[1]
         else:
-            if rows_prev is not None:
-                # Chunk i quantizes after chunk i-1's all-gather, so XLA does
-                # not fuse the chunks' quantizations into one op that waits for
-                # the last chunk (the previous layer's last reduce-scatter):
-                # the earlier chunks' gathers and qkv_proj run while it is in
-                # flight.
-                h = ordered_after(h, rows_prev)
+            if scales_prev is not None:
+                # Chunk i quantizes after chunk i-1, so XLA does not fuse the
+                # chunks' quantizations into one op that waits for the last
+                # chunk (the previous layer's last reduce-scatter): each
+                # chunk's gather is issued as soon as its rows are reduced.
+                h = ordered_after(h, scales_prev)
             rows_prev, scales = dense_sequence_parallel.quantize_all_gather(
                 h, chunk_tokens
             )
+        scales_prev = scales
         qkv = dense_sequence_parallel.apply_prequantized_fp8_linear(
             attn.qkv_proj, rows_prev, scales
         )
