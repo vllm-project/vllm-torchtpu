@@ -346,9 +346,13 @@ def _padded_kv_heads_costing_capacity(vllm_config: VllmConfig) -> int | None:
     heads = _padded_kv_heads_per_rank(vllm_config)
     if heads is None:
         return None
-    if max(_attention_page_sizes(vllm_config, VllmKVCacheLayout.LBHNC)) >= max(
-        _attention_page_sizes(vllm_config, VllmKVCacheLayout.LBNHC)
-    ):
+    seq_along_lane = _attention_page_sizes(vllm_config, VllmKVCacheLayout.LBHNC)
+    largest = max(seq_along_lane)
+    # Pages that do not divide the largest cannot share one region, and
+    # `_pad_native_attention_regions` budgets their sum instead.
+    if any(largest % size for size in seq_along_lane):
+        return None
+    if largest >= max(_attention_page_sizes(vllm_config, VllmKVCacheLayout.LBNHC)):
         return None
     return heads
 
