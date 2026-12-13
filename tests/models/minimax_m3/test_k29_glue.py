@@ -20,7 +20,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads, msa_fp4
+from vllm_torchtpu.models.minimax_m3.kernels import (
+    msa_dcp_heads,
+    msa_fp4,
+    sp_quant_rows,
+)
 
 
 def test_unrotate_head_major_rows_matches_xla(monkeypatch):
@@ -38,13 +42,20 @@ def test_unrotate_head_major_rows_matches_xla(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("amax", [False, True])
+@pytest.mark.parametrize("dec_head_major", [False, True])
 @pytest.mark.parametrize("to_hbm", [False, True])
 @pytest.mark.parametrize("tokens", [1024, 4096, 8192])
 @pytest.mark.parametrize("num_decode", [None, 0, 37, 256, "scatter"])
-def test_unrotate_split_rows_matches_relayout(monkeypatch, tokens, num_decode, to_hbm):
+def test_unrotate_split_rows_matches_relayout(
+    monkeypatch, tokens, num_decode, to_hbm, dec_head_major, amax
+):
     """The row split's landed outputs [R, Hl, T / 16, 8, D], unrotated in
-    their layout (with the decode-row prefix merged in), equal the head-major
-    relayout + t2d (+ the merge) bit for bit."""
+    their layout (with the decode-row prefix merged in, the decode rows
+    token-major or head-major), equal the head-major relayout + t2d (+ the
+    merge) bit for bit; the kernel's row amax equals the amax pass's."""
+    if dec_head_major and num_decode is None:
+        pytest.skip("no decode rows")
     monkeypatch.setenv("TPU_MINIMAX_M3_K29_GLUE", "unrot2d")
     monkeypatch.setattr(msa_fp4, "ROT_INTERPRET", True)
     rng = np.random.default_rng(2)
@@ -60,9 +71,15 @@ def test_unrotate_split_rows_matches_relayout(monkeypatch, tokens, num_decode, t
             num_decode = 41
             src[:num_decode] = rng.choice(tokens, num_decode, replace=False)
         src = jnp.asarray(src)
-        decode = (dec, jnp.int32(num_decode), src)
+        given = jnp.swapaxes(dec.reshape(256, h, d), 0, 1) if dec_head_major else dec
+        decode = (given, jnp.int32(num_decode), src)
         ref = msa_dcp_heads.merge_decode_rows_flat(ref, dec, src, jnp.int32(num_decode))
-    got = msa_fp4.unrotate_split_rows(x, decode, to_hbm=to_hbm)
+    got = msa_fp4.unrotate_split_rows(x, decode, to_hbm=to_hbm, amax=amax)
+    if amax:
+        got, got_amax = got
+        ref_amax = sp_quant_rows.row_amax(ref, interpret=True)
+        assert got_amax.shape == (tokens, 1) and got_amax.dtype == jnp.float32
+        np.testing.assert_array_equal(np.asarray(got_amax), np.asarray(ref_amax))
     assert got.shape == (tokens, h * d) and got.dtype == jnp.bfloat16
     np.testing.assert_array_equal(
         np.asarray(got).view(np.uint16), np.asarray(ref).view(np.uint16)
@@ -152,3 +169,18 @@ def test_class_candidates_nocat_matches(monkeypatch, dcp):
         outs.append(np.asarray(out[-1]))
     assert outs[0].shape == (t, g * 2 * topk)
     np.testing.assert_array_equal(outs[1].view(np.uint32), outs[0].view(np.uint32))
+
+
+@pytest.mark.parametrize("mode", ["2k", "2ki"])
+def test_quantize_rows_pow2_given_amax(mode):
+    """The "2k" quantization from the rows' amax given (the unrotation
+    kernel's) has the bits of its own amax pass."""
+    rng = np.random.default_rng(5)
+    x = rng.standard_normal((1024, 1024)) * 10.0 ** rng.integers(-3, 4, (1024, 1))
+    x = jnp.asarray(x, jnp.bfloat16)
+    want = sp_quant_rows.quantize_rows_pow2(x, mode=mode, interpret=True)
+    amax = sp_quant_rows.row_amax(x, interpret=True)
+    got = sp_quant_rows.quantize_rows_pow2(x, amax, mode=mode, interpret=True)
+    for g, w in zip(got, want):
+        g, w = np.asarray(g, np.float32), np.asarray(w, np.float32)
+        np.testing.assert_array_equal(g, w)

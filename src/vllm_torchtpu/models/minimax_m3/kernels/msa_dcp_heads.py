@@ -53,6 +53,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_exchange_sc,
     msa_fp4,
     msa_prefill_pairs,
+    sp_quant_rows,
 )
 
 # Steps of at least this many tokens attend their prefill requests
@@ -1921,6 +1922,7 @@ def _head_parallel_attend(
     indexer=None,
     q_sent=False,
     landed=False,
+    epilogue=None,
 ):
     """Head-major ``[Hl, T, D]`` attention (rotated basis) of the rows of the
     requests in ``hp_req`` over their pages of this rank's KV head; other
@@ -1951,7 +1953,14 @@ def _head_parallel_attend(
     its all-to-all lands it, ``[replicas, Hl, tiles, run, D]``
     (`_attend_row_split`'s `out_split`): further rounds relay it out and
     back inside their cond, so the common branch passes it through as it
-    is."""
+    is.
+
+    `epilogue` (``(applies, fn)``, with `landed`): where ``applies(out)``
+    holds for the landed outputs, both branches of the further rounds' cond
+    end in ``fn(out, x)`` (``x`` `between`'s result, or None), and its
+    result is returned in place of the outputs: XLA moves a 16 MiB cond
+    result that stays in VMEM out to HBM and back before its consumer,
+    while the cond's operand is read where the all-to-all wrote it."""
     num_tokens, num_q_heads, head_dim = q.shape
     block_size = msa.page_size(kv_cache)
     max_num_seqs = seq_lens.shape[0]
@@ -2115,7 +2124,7 @@ def _head_parallel_attend(
 
         return jax.lax.fori_loop(0, -(-(hi - lo) // window), window_body, acc)
 
-    def more_rounds_from(first, acc, selection):
+    def more_rounds_from(first, acc, selection, finish=None):
         # Further rounds sit under a cond: a while loop that reads the cache
         # makes XLA copy the whole cache ahead of it (0.45 ms per layer at
         # c64). `selection()` gives every token's selection, inside the cond.
@@ -2142,6 +2151,13 @@ def _head_parallel_attend(
                 acc = split_landed(acc, shape)
             return first, acc
 
+        if finish is not None:
+            return jax.lax.cond(
+                first < max_num_seqs,
+                lambda s: finish(more_rounds(s)[1]),
+                lambda s: finish(s[1]),
+                (first, acc),
+            )
         _, acc = jax.lax.cond(
             first < max_num_seqs, more_rounds, lambda s: s, (first, acc)
         )
@@ -2354,11 +2370,30 @@ def _head_parallel_attend(
         words=words,
         out_split=landed,
     )
-    acc = more_rounds_from(plan[4], acc, selection)
+    finish = None
+    if epilogue is not None and epilogue[0](acc):
+        finish = functools.partial(epilogue[1], x=extra)
+    acc = more_rounds_from(plan[4], acc, selection, finish)
     return acc if between is None else (acc, extra)
 
 
-def attend_and_merge(
+def attend_and_merge(*args, row_amax: bool = False, **kwargs):
+    """`_attend_and_merge`. `row_amax`: returns ``(out, amax)``, ``amax`` f32
+    ``[T, 1]`` each row's max |out| (`sp_quant_rows.row_amax` of ``out [T, Hl
+    * D]``; o_proj's e4m3 row scales start from it), from the unrotation
+    kernel where it runs (`merge_decode_rows_landed`)."""
+    out = _attend_and_merge(*args, row_amax=row_amax, **kwargs)
+    if isinstance(out, tuple):  # (out, amax) from the unrotation kernel
+        rows, amax = out
+        if not row_amax or amax.shape != (rows.shape[0], 1):
+            raise ValueError(f"row amax {amax.shape} of {rows.shape} rows")
+        return out
+    if not row_amax:
+        return out
+    return out, sp_quant_rows.row_amax(out.reshape(out.shape[0], -1))
+
+
+def _attend_and_merge(
     rank: jax.Array,
     q: jax.Array,
     kv_cache: jax.Array,
@@ -2369,6 +2404,7 @@ def attend_and_merge(
     cu_q_lens: jax.Array,
     distribution: jax.Array,
     *,
+    row_amax: bool,
     axis: str,
     dcp: int,
     kv_head_replicas: int,
@@ -2530,6 +2566,30 @@ def attend_and_merge(
     # TPU_MINIMAX_M3_K29_GLUE "unrot2d": a row split's outputs are unrotated
     # where their all-to-all wrote them (no head-major relayout copy).
     landed = msa_fp4.k29_glue("unrot2d")
+
+    def epilogue(dcp_out=None):
+        # The unrotation kernel at the end of the further rounds' cond, with
+        # the decode rows head-major (the decode attention's output layout:
+        # token-major rows cost a relayout copy of them every step). The
+        # merge's counts are computed outside the cond, so they need not wait
+        # for the all-to-all.
+        counts = msa_fp4.decode_merge_counts(cu_d[-1], src_row)
+
+        def unrotate(out, x):
+            d = dcp_out if x is None else x
+            d = jnp.swapaxes(d.reshape(rows, -1, q.shape[-1]), 0, 1)
+            return merge_decode_rows_landed(
+                out, d, src_row, cu_d[-1], amax=row_amax, counts=counts
+            )
+
+        def applies(out):
+            ok = msa_fp4.split_rows_ok(out.shape, out.dtype, rows)
+            if not ok and out.ndim == 5:
+                msa_fp4.split_rows_skip(out.shape)
+            return ok
+
+        return (applies, unrotate) if landed else None
+
     if exchange_async() or indexer is not None:
         # The page exchange overlaps the decode rows' attention (and the
         # indexer).
@@ -2540,6 +2600,7 @@ def attend_and_merge(
             indexer=indexer,
             q_sent=q_sent,
             landed=landed,
+            epilogue=epilogue(),
             **common,
         )
     else:
@@ -2549,15 +2610,15 @@ def attend_and_merge(
             kv_head_replicas=kv_head_replicas,
             q_sent=q_sent,
             landed=landed,
+            epilogue=epilogue(dcp_out),
             **common,
         )
+    if isinstance(hp_out, tuple) or hp_out.ndim == 2:  # the epilogue's rows
+        rows_out, amax = hp_out if row_amax else (hp_out, None)
+        out = rows_out.reshape(num_tokens, -1, q.shape[-1])
+        return out if amax is None else (out, amax)
     num_decode = cu_d[-1]
-    if hp_out.ndim == 5:
-        out = merge_decode_rows_landed(
-            hp_out, dcp_out.reshape(rows, -1), src_row, num_decode
-        )
-        if out is not None:
-            return out.reshape(num_tokens, -1, q.shape[-1])
+    if hp_out.ndim == 5:  # landed outputs the unrotation kernel does not take
         hp_out = split_head_major(hp_out)
     hp_rows = msa_fp4.unrotate_head_major_rows(hp_out)
     if hp_rows is not None:
@@ -2591,13 +2652,18 @@ def attend_and_merge(
 _ROWS_TO_HBM_BYTES = 16 << 20
 
 
-def merge_decode_rows_landed(landed, dcp_out, src_row, num_decode):
+def merge_decode_rows_landed(
+    landed, dcp_out, src_row, num_decode, amax=False, counts=None
+):
     """`merge_decode_rows_flat` of the unrotated rows of a row split's landed
     outputs, in the unrotation kernel (`msa_fp4.unrotate_split_rows`), or
-    None where that kernel does not apply."""
+    None where that kernel does not apply. ``dcp_out`` ``[R, Hl * D]``, or
+    head-major ``[Hl, R, D]``. ``amax``: ``(rows, their row amax)``.
+    ``counts``: `msa_fp4.decode_merge_counts`, given."""
     to_hbm = landed.size * landed.dtype.itemsize >= _ROWS_TO_HBM_BYTES
+    decode = (dcp_out, num_decode, src_row)
     return msa_fp4.unrotate_split_rows(
-        landed, (dcp_out, num_decode, src_row), to_hbm=to_hbm
+        landed, decode, to_hbm=to_hbm, amax=amax, counts=counts
     )
 
 

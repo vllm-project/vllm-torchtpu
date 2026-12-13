@@ -645,7 +645,8 @@ class MiniMaxM3SparseAttention(nn.Module):
         index_reuse: dict | None = None,
         project: bool = True,
         qkv: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        row_amax: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         """``index_reuse`` (MSA index reuse on) is a dict the step's layers
         share: on a decode step a Full layer leaves its selection in it for
         the Shared layers after it.
@@ -653,9 +654,10 @@ class MiniMaxM3SparseAttention(nn.Module):
         ``hidden_states`` may come as e4m3 rows with per-row f32 scales
         (an SP step's e4m3 all-gather), which qkv_proj contracts as e4m3, or
         as a list of such gathered row pieces (model.py `_norm_gather_pieces`).
-        ``project=False`` returns this rank's heads before o_proj. ``qkv``
-        (with hidden_states None) is qkv_proj's output, already computed
-        (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR)."""
+        ``project=False`` returns this rank's heads before o_proj; with
+        ``row_amax`` also their rows' max |x| (f32 [T, 1]) where the attention
+        op computed it, else None. ``qkv`` (with hidden_states None) is
+        qkv_proj's output, already computed (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR)."""
         if qkv is None and self._kv_first(hidden_states):
             q, k, v, index_q, index_k = self._kv_first_heads(positions, hidden_states)
         else:
@@ -681,6 +683,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             q = q.view(num_tokens, self.num_heads, self.head_dim)
         metadata = get_forward_context().attn_metadata
         kv_cache = self.kv_cache.kv_cache
+        amax = None
         if not isinstance(metadata, dict) or kv_cache.numel() == 0:
             # Memory profiling runs before the caches are bound.
             attn_output = (q.transpose(0, 1) if self.q_head_major else q).reshape(
@@ -699,6 +702,8 @@ class MiniMaxM3SparseAttention(nn.Module):
                 if self.dcp_size > 1:
                     extra["hadamard"] = self.hadamard
                     extra["layer_id"] = self.layer_id
+                    if row_amax:
+                        extra["row_amax"] = True
                     if self.dcp_lane is not None:
                         extra["dcp_lane"] = self.dcp_lane
             if (
@@ -721,6 +726,8 @@ class MiniMaxM3SparseAttention(nn.Module):
                 layer_metadata,
                 **extra,
             )
+            if isinstance(attn_output, tuple):
+                attn_output, amax = attn_output
             if attn_output.numel() == num_tokens * self.q_size * self.dcp_size != (
                 num_tokens * self.q_size
             ):
@@ -735,6 +742,6 @@ class MiniMaxM3SparseAttention(nn.Module):
                 )
             attn_output = attn_output.reshape(num_tokens, self.q_size)
         if not project:
-            return attn_output
+            return (attn_output, amax) if row_amax else attn_output
         output, _ = self.o_proj(attn_output)
         return output

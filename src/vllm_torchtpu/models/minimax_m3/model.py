@@ -308,9 +308,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
         if shard is None:
             normed = self.input_layernorm(hidden_states)
             if sp_o_proj.applies(o_proj):
-                attn = self.self_attn(positions, normed, project=False)
+                attn, amax = self.self_attn(
+                    positions, normed, project=False, row_amax=True
+                )
                 rows = sp_o_proj.local_rows(hidden_states)
-                shard = sp_o_proj.sp_o_proj(o_proj, attn) + rows
+                shard = sp_o_proj.sp_o_proj(o_proj, attn, row_amax=amax) + rows
             else:
                 attn = self.self_attn(positions, normed)
                 shard = _reduce_scatter_rows(attn + hidden_states / self.tp_size)
@@ -326,13 +328,15 @@ class MiniMaxM3DecoderLayer(nn.Module):
             )
             layer_input = shard
             if sp_o_proj.applies(o_proj):
-                attn = self.self_attn(positions, normed, project=False)
+                attn, amax = self.self_attn(
+                    positions, normed, project=False, row_amax=True
+                )
                 pieces = (
                     _ffn_pieces(shard.shape[0], self.tp_size)
                     if attn_pieces
                     else 1
                 )
-                update = sp_o_proj.sp_o_proj(o_proj, attn, pieces)
+                update = sp_o_proj.sp_o_proj(o_proj, attn, pieces, row_amax=amax)
             else:
                 attn = self.self_attn(positions, normed)
                 update = _reduce_scatter_rows(attn)

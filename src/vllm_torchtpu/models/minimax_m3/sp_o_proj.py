@@ -244,14 +244,32 @@ def all_to_all_rows(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+# `_quantize_rows_pow2` and `_quantize_rows_pow2_amax` are `_quantize_rows`
+# with the fixed, annotated signatures their jax_ops read their operands from.
+
+
 def _quantize_rows_pow2(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     """e4m3 rows of bf16 ``x`` and their power-of-two f32 scales.
     TPU_MINIMAX_M3_SP_QUANT_PALLAS runs it as one Pallas pass (same bits)."""
+    return _quantize_rows(x)
+
+
+def _quantize_rows_pow2_amax(
+    x: jax.Array, amax: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """`_quantize_rows_pow2` of rows whose max |x| is ``amax`` (f32 [T, 1]):
+    the Pallas forms take it in place of their amax pass."""
+    return _quantize_rows(x, amax)
+
+
+def _quantize_rows(
+    x: jax.Array, amax: jax.Array | None = None
+) -> tuple[jax.Array, jax.Array]:
     mode = envs.TPU_MINIMAX_M3_SP_QUANT_PALLAS
     if mode != "off":
         if x.ndim == 2 and sp_quant_rows.block_rows(x.shape[0]) is not None:
             msa_fp4.k29_route(f"sp_quant_{mode}", True, x.shape)
-            return sp_quant_rows.quantize_rows_pow2(x, mode=mode)
+            return sp_quant_rows.quantize_rows_pow2(x, amax, mode=mode)
         msa_fp4.k29_route(f"sp_quant_{mode}", False, x.shape, "rows not tileable")
     return _quantize_rows_pow2_xla(x)
 
@@ -317,6 +335,15 @@ _quantize_op.register_fake(
         x.new_empty((*x.shape[:-1], 1), dtype=torch.float32),
     )
 )
+_quantize_amax_op = pallas.jax_op(
+    "pallas::minimax_m3_sp_quantize_rows_pow2_amax", _quantize_rows_pow2_amax
+)
+_quantize_amax_op.register_fake(
+    lambda x, amax: (
+        x.new_empty(x.shape, dtype=torch.float8_e4m3fn),
+        x.new_empty((*x.shape[:-1], 1), dtype=torch.float32),
+    )
+)
 _o_proj_e4m3_op = pallas.jax_op("pallas::minimax_m3_sp_o_proj_e4m3", _o_proj_e4m3)
 _o_proj_e4m3_rotated_op = pallas.jax_op(
     "pallas::minimax_m3_sp_o_proj_e4m3_rotated", _o_proj_e4m3_rotated
@@ -335,8 +362,10 @@ _o_proj_e4m3_rotated_op.register_fake(
 
 # TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS: the torch op of
 # `sp_o_exchange.exchange_o_proj` over the armed TP all-reduce's mesh
-# (`arm_exchange`, outside a traced forward), or None.
+# (`arm_exchange`, outside a traced forward), or None; and its form that takes
+# the rows' amax (`sp_o_proj`'s ``row_amax``).
 _EXCHANGE_OP = None
+_EXCHANGE_AMAX_OP = None
 
 
 def arm_exchange() -> bool:
@@ -344,7 +373,7 @@ def arm_exchange() -> bool:
     the Pallas TP all-reduce's mesh, after `pallas_all_reduce.arm`; returns
     whether it did. Its kernel addresses peers by mesh index = TP rank, so it
     needs the rank-ordered mesh `applies` already requires."""
-    global _EXCHANGE_OP
+    global _EXCHANGE_OP, _EXCHANGE_AMAX_OP
     if not (
         envs.TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS
         and mode() == "replicate"
@@ -362,16 +391,19 @@ def arm_exchange() -> bool:
     axis = mesh.axis_names[0]
     tp = int(mesh.size)
 
-    def body(attn, rank, w, s):
+    def body(attn, rank, w, s, amax=None):
         rows = attn.shape[0] // tp
         if _exchange_quantizes(attn.shape[0], w.shape[1], w.shape[2], tp):
             # The kernel quantizes the rows as it sends them ("2k" bits).
             msa_fp4.k29_route("sp_quant_in_exchange", True, attn.shape)
-            r = sp_quant_rows.row_scales_pow2(attn)
+            if amax is None:
+                r = sp_quant_rows.row_scales_pow2(attn)
+            else:
+                r = sp_quant_rows.pow2_scales(amax)
             q_scale = r.reshape(tp, rows, 1)
             q = attn.reshape(tp, rows, attn.shape[1])
         else:
-            q, r = _quantize_rows_pow2(attn)
+            q, r = _quantize_rows(attn, amax)
             q_scale = None
             q = q.reshape(tp, rows, attn.shape[1])
         r = jax.lax.all_to_all(r.reshape(tp, rows, 1), axis, 0, 0)
@@ -379,34 +411,56 @@ def arm_exchange() -> bool:
             q, r, rank, w, s, axis=axis, q_scale=q_scale
         )
 
-    specs = (P(axis),) * 4
-    sharded = jax.shard_map(
-        body, mesh=mesh, in_specs=specs, out_specs=P(axis), check_vma=False
+    def over_mesh(fn, n):
+        specs = (P(axis),) * n
+        sharded = jax.shard_map(
+            fn, mesh=mesh, in_specs=specs, out_specs=P(axis), check_vma=False
+        )
+
+        def call(*args):
+            return sharded(
+                *(
+                    jax.device_put(a, NamedSharding(mesh, sp))
+                    for a, sp in zip(args, specs)
+                )
+            )
+
+        return call, specs
+
+    plain, plain_specs = over_mesh(body, 4)
+    given, given_specs = over_mesh(
+        lambda attn, amax, rank, w, s: body(attn, rank, w, s, amax), 5
     )
 
     # torch_tpu reads a jax_op's operand types from its annotations.
     A = jax.Array
 
     def fn(attn: A, rank: A, w: A, s: A) -> A:
-        args = (attn, rank, w, s)
-        return sharded(
-            *(jax.device_put(a, NamedSharding(mesh, sp)) for a, sp in zip(args, specs))
-        )
+        return plain(attn, rank, w, s)
 
-    # pyrefly: ignore[no-matching-overload]
-    op = pallas.jax_op(
-        "pallas::minimax_m3_sp_o_exchange",
-        fn,
-        mesh=mesh,
-        input_partition_specs=specs,
-        output_partition_specs=P(axis),
-    )
-    op.register_fake(
-        lambda attn, rank, w, s: attn.new_empty(
-            (attn.shape[0] // tp, w.shape[-1]), dtype=torch.bfloat16
+    def fn_amax(attn: A, amax: A, rank: A, w: A, s: A) -> A:
+        return given(attn, amax, rank, w, s)
+
+    def fake(attn, *args):
+        w = args[-2]
+        return attn.new_empty((attn.shape[0] // tp, w.shape[-1]), dtype=torch.bfloat16)
+
+    ops = []
+    for name, f, specs in (
+        ("pallas::minimax_m3_sp_o_exchange", fn, plain_specs),
+        ("pallas::minimax_m3_sp_o_exchange_amax", fn_amax, given_specs),
+    ):
+        # pyrefly: ignore[no-matching-overload]
+        op = pallas.jax_op(
+            name,
+            f,
+            mesh=mesh,
+            input_partition_specs=specs,
+            output_partition_specs=P(axis),
         )
-    )
-    _EXCHANGE_OP = op
+        op.register_fake(fake)
+        ops.append(op)
+    _EXCHANGE_OP, _EXCHANGE_AMAX_OP = ops
     logger.info(
         "TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS=%d: SP o_proj runs over the "
         "row exchange kernel",
@@ -438,9 +492,16 @@ def _exchange_takes(rows: int, w: torch.Tensor, tp: int) -> bool:
     )
 
 
-def sp_o_proj(o_proj: nn.Module, attn: torch.Tensor, pieces: int = 1) -> torch.Tensor:
+def sp_o_proj(
+    o_proj: nn.Module,
+    attn: torch.Tensor,
+    pieces: int = 1,
+    row_amax: torch.Tensor | None = None,
+) -> torch.Tensor:
     """o_proj(attn) summed over TP, for this rank's row shard: ``attn`` is
     this rank's heads for all T rows, bf16 [T, K/TP]; returns [T/TP, N].
+    ``row_amax`` (f32 [T, 1], or None): each row's max |attn|, computed with
+    the attention output (the exchange kernel's row scales start from it).
     TPU_MINIMAX_M3_SP_A2A_E4M3 sends the heads as e4m3 rows (power-of-two
     row scales) and contracts e4m3 x e4m3, one all-to-all and o_proj per
     row piece of the shard (``pieces``, TPU_MINIMAX_M3_SP_ATTN_PIECES), so a
@@ -453,8 +514,13 @@ def sp_o_proj(o_proj: nn.Module, attn: torch.Tensor, pieces: int = 1) -> torch.T
     order = _rotate_blocks if _replicated(o_proj, tp) else (lambda x: x)
     if envs.TPU_MINIMAX_M3_SP_A2A_E4M3:
         if pieces == 1 and _replicated(o_proj, tp) and _exchange_takes(rows, w, tp):
-            return _EXCHANGE_OP(attn, _rank(), w, o_proj.weight_scale)
-        q, r = _quantize_op(attn)
+            if row_amax is None:
+                return _EXCHANGE_OP(attn, _rank(), w, o_proj.weight_scale)
+            return _EXCHANGE_AMAX_OP(attn, row_amax, _rank(), w, o_proj.weight_scale)
+        if row_amax is None:
+            q, r = _quantize_op(attn)
+        else:
+            q, r = _quantize_amax_op(attn, row_amax)
         if pieces == 1:
             q = all_to_all_rows(q).view(tp, rows // tp, k)
             r = all_to_all_rows(r).view(tp, rows // tp, 1)

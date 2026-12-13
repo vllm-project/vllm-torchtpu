@@ -101,6 +101,16 @@ def test_kvhm_indexed_path_dynamo(op, monkeypatch):
     assert out.shape == (num, SHAPE["heads"], ft.HEAD_DIM)
     assert calls, "kvhm head-major gather not taken"
 
+    # `row_amax`: the indexed op's output rows' amax, f32 [T, 1], beside it.
+    def fn_amax(q, k, v, iq, ik):
+        out, amax = built(q, k, v, iq, ik, *caches, meta, row_amax=True, **extra)
+        return out + 1, amax
+
+    torch._dynamo.reset()
+    out, amax = torch.compile(fn_amax, backend="eager", fullgraph=True)(*args)
+    assert out.shape == (num, SHAPE["heads"], ft.HEAD_DIM)
+    assert amax.shape == (num, 1) and amax.dtype == torch.float32
+
 
 def test_sp_quantize_op_dynamo(monkeypatch):
     from vllm_torchtpu.models.minimax_m3 import sp_o_proj

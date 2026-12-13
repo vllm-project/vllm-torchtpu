@@ -1718,7 +1718,11 @@ def _get_msa_dcp_fp4_op(
         full: bool = True,
         dcp_lane: torch.Tensor | None = None,
         layer_id: int | None = None,
-    ) -> torch.Tensor:
+        row_amax: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        # `row_amax`: a head-parallel step's indexer-running op also returns
+        # the output rows' amax (`_get_msa_dcp_heads_indexed_op`): ``(out,
+        # amax)`` then.
         group = get_dcp_group()
         assert group is not None, "DCP group is not initialized"
         indexed, indexed_hm, indexed_hm_qs = layer_indexed_ops.get(
@@ -1952,7 +1956,7 @@ def _get_msa_dcp_fp4_op(
                 kv_cache.copy_(new_kv_cache)
                 index_cache.copy_(new_index_cache)
                 scale_cache.copy_(new_scale_cache)
-                return (indexed_hm_qs if q_sent else indexed_hm)(
+                out = (indexed_hm_qs if q_sent else indexed_hm)(
                     dcp_rank,
                     q,
                     kv_cache,
@@ -1964,6 +1968,7 @@ def _get_msa_dcp_fp4_op(
                     metadata.query_start_loc,
                     metadata.request_distribution,
                 )
+                return out if row_amax else out[0]
             k, v, index_q = gather_group_kv(
                 k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
             )
@@ -1983,7 +1988,7 @@ def _get_msa_dcp_fp4_op(
             kv_cache.copy_(new_kv_cache)
             index_cache.copy_(new_index_cache)
             scale_cache.copy_(new_scale_cache)
-            return indexed(
+            out = indexed(
                 dcp_rank,
                 q,
                 kv_cache,
@@ -1995,6 +2000,7 @@ def _get_msa_dcp_fp4_op(
                 metadata.query_start_loc,
                 metadata.request_distribution,
             )
+            return out if row_amax else out[0]
         else:
             kvq = None
             if score_hm_op is not None:
@@ -2739,7 +2745,9 @@ def _get_msa_dcp_heads_indexed_op(
     page exchange and the indexer work it overlaps; ids must differ between
     the op's calls in one program, so each layer takes its own op.
     `q_sent` (`head_major`): the queries come rotated and exchanged across
-    the row split's replicas (`msa_dcp_heads.rotate_queries_exchange`)."""
+    the row split's replicas (`msa_dcp_heads.rotate_queries_exchange`).
+    Returns the attention output and its rows' amax (`attend_and_merge`'s
+    `row_amax`)."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh
@@ -2806,11 +2814,12 @@ def _get_msa_dcp_heads_indexed_op(
             rs_out_precision=envs.TPU_DCP_RS_OUT_PRECISION,
             queries_prerotated=queries_prerotated,
             scheduling_group_id=scheduling_group,
+            row_amax=True,
             **({"q_sent": True} if q_sent else {}),
         ),
         mesh=mesh,
         in_specs=specs,
-        out_specs=sharded,
+        out_specs=(sharded, sharded),
         check_vma=False,
     )
 
@@ -2826,7 +2835,7 @@ def _get_msa_dcp_heads_indexed_op(
         block_tables: jax.Array,
         query_start_loc: jax.Array,
         request_distribution: jax.Array,
-    ) -> jax.Array:
+    ) -> tuple[jax.Array, jax.Array]:
         args = (
             dcp_rank,
             q,
@@ -2853,9 +2862,14 @@ def _get_msa_dcp_heads_indexed_op(
         _attend_jax,
         mesh=mesh,
         input_partition_specs=specs,
-        output_partition_specs=(sharded,),
+        output_partition_specs=(sharded, sharded),
     )
-    op.register_fake(lambda dcp_rank, q, *args: torch.empty_like(q))
+    op.register_fake(
+        lambda dcp_rank, q, *args: (
+            torch.empty_like(q),
+            q.new_empty((q.shape[0], 1), dtype=torch.float32),
+        )
+    )
     return op
 
 

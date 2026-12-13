@@ -16,7 +16,9 @@ interpret) unrotating the first round's outputs where their all-to-all landed
 them, with the decode rows merged in (`msa_dcp_heads.merge_decode_rows_landed`),
 gives the bits of the head-major relayout + unrotation + decode-row merge, in
 one round and in two (the rounds' branch relays the landed outputs out and
-back), with the decode rows the step's first rows or scattered."""
+back), with the decode rows the step's first rows or scattered; also with the
+unrotation (and the rows' amax) at the end of both branches of the rounds'
+cond (`_head_parallel_attend`'s `epilogue`)."""
 
 import os
 import subprocess
@@ -36,7 +38,7 @@ _E2E = textwrap.dedent(
     os.environ["TPU_MINIMAX_M3_K29_GLUE"] = "unrot2d"
     import functools, numpy as np, jax, jax.numpy as jnp
     from jax.sharding import PartitionSpec as P, NamedSharding
-    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads as H, msa_fp4, msa
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads as H, msa_fp4, msa, sp_quant_rows
     msa_fp4.ROT_INTERPRET = True
     R, Hl, D, S, K = 2, 8, 128, 128, 16
     heads = dcp // R
@@ -81,11 +83,22 @@ _E2E = textwrap.dedent(
             tokens = msa.token_positions(T, seq_lens, cu)
             nd = jnp.int32(NDEC)
             between = lambda q, cand: dec[0].astype(jnp.bfloat16)
+            epilogue = None
+            if new == "epilogue":
+                def unrotate(out, x):
+                    x = jnp.swapaxes(x.reshape(ROWS, Hl, D), 0, 1)
+                    return H.merge_decode_rows_landed(out, x, src, nd, amax=True)
+                epilogue = (lambda o: msa_fp4.split_rows_ok(o.shape, o.dtype, ROWS), unrotate)
             out, d = H._head_parallel_attend(
                 q[0], kv[0], sc[0], sel[0], seq_lens, bt.reshape(-1), cu, hp, tokens, axis="d",
                 rank=rank[0], dcp=dcp, kv_head_replicas=R, sm_scale=D ** -0.5, topk=K,
-                interpret=True, between=between, landed=new)
-            if new:
+                interpret=True, between=between, landed=bool(new), epilogue=epilogue)
+            if new == "epilogue":
+                assert isinstance(out, tuple), type(out)
+                out, amax = out
+                ref = sp_quant_rows.row_amax(out, interpret=True)
+                out = jnp.where(jnp.all(amax == ref), out, jnp.nan)
+            elif new:
                 assert out.ndim == 5, out.shape
                 out = H.merge_decode_rows_landed(out, d, src, nd)
             else:
@@ -98,9 +111,10 @@ _E2E = textwrap.dedent(
                             put(kv), put(sc), put(sel), put(dec), rep(seq_lens), rep(bt), rep(cu),
                             rep(hp), rep(src)).astype(jnp.float32))
     a = run(False)
-    b = run(True)
     assert np.abs(a[:, NDEC:TREAL - NDEC]).sum() > 0 and np.abs(a[:, src[:NDEC]]).sum() > 0
-    assert np.array_equal(a, b), float(np.abs(a - b).max())
+    for new in (True, "epilogue"):
+        b = run(new)
+        assert np.array_equal(a, b), (new, float(np.abs(a - b).max()))
     print("OK")
     """
 )

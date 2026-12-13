@@ -52,6 +52,11 @@ def _cases():
             lambda t: [e((t, K), dtype=BF16)],
             lambda t: [((t, K), E4M3), ((t, 1), F32)],
         ),
+        "quantize_rows_pow2_amax": (
+            sp._quantize_amax_op,
+            lambda t: [e((t, K), dtype=BF16), e((t, 1), dtype=F32)],
+            lambda t: [((t, K), E4M3), ((t, 1), F32)],
+        ),
         "o_proj_e4m3": (
             sp._o_proj_e4m3_op,
             lambda t: [
@@ -99,6 +104,7 @@ def _outs(out):
     "name",
     [
         "quantize_rows_pow2",
+        "quantize_rows_pow2_amax",
         "o_proj_e4m3",
         "o_proj_e4m3_rotated",
         "e4m3_rows_matmul",
@@ -124,6 +130,7 @@ def test_fake_symbolic(name):
     "name",
     [
         "quantize_rows_pow2",
+        "quantize_rows_pow2_amax",
         "o_proj_e4m3",
         "o_proj_e4m3_rotated",
         "e4m3_rows_matmul",

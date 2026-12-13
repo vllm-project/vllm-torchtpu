@@ -123,13 +123,14 @@ def _params() -> pltpu.CompilerParams:
 
 
 @functools.partial(jax.jit, static_argnames=("interpret",))
-def row_scales_pow2(x: jax.Array, *, interpret: bool = False) -> jax.Array:
-    """The power-of-two f32 scales ``[T, 1]`` of bf16 rows ``x [T, K]``, as
-    "2k" computes them: an amax pass, then XLA's scale expression."""
+def row_amax(x: jax.Array, *, interpret: bool = False) -> jax.Array:
+    """Each row's max |x|, f32 ``[T, 1]``, of rows ``x [T, K]``: one Pallas
+    pass where the rows tile (`block_rows`), else XLA's reduce."""
     rows, k = x.shape
     tm = block_rows(rows)
-    assert tm is not None, rows
-    amax = pl.pallas_call(
+    if tm is None:
+        return jnp.max(jnp.abs(x.astype(jnp.float32)), axis=-1, keepdims=True)
+    return pl.pallas_call(
         _amax_kernel,
         grid=(rows // tm,),
         in_specs=[pl.BlockSpec((tm, k), lambda i: (i, 0))],
@@ -139,19 +140,36 @@ def row_scales_pow2(x: jax.Array, *, interpret: bool = False) -> jax.Array:
         interpret=interpret,
         name="minimax_m3_sp_rows_amax",
     )(x)
+
+
+def pow2_scales(amax: jax.Array) -> jax.Array:
+    """`row_scales_pow2` of rows whose `row_amax` is ``amax``."""
     return _xla_scale(amax)
+
+
+@functools.partial(jax.jit, static_argnames=("interpret",))
+def row_scales_pow2(x: jax.Array, *, interpret: bool = False) -> jax.Array:
+    """The power-of-two f32 scales ``[T, 1]`` of bf16 rows ``x [T, K]``, as
+    "2k" computes them: an amax pass, then XLA's scale expression."""
+    assert block_rows(x.shape[0]) is not None, x.shape
+    return _xla_scale(row_amax(x, interpret=interpret))
 
 
 @functools.partial(jax.jit, static_argnames=("mode", "interpret"))
 def quantize_rows_pow2(
-    x: jax.Array, *, mode: str = "2k", interpret: bool = False
+    x: jax.Array,
+    amax: jax.Array | None = None,
+    *,
+    mode: str = "2k",
+    interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """(e4m3 rows of bf16 x [T, K], their power-of-two f32 scales [T, 1]).
     A token-major ``x [T, H, D]`` is read in that layout (rows [T, H * D];
     "exact" only). `mode` (TPU_MINIMAX_M3_SP_QUANT_PALLAS): "2k" / "2ki" an
     amax pass, XLA's scale expression on [T, 1], then a pass dividing by
     the scale ("2ki": multiplying by XLA's reciprocal); "jnp" one pass with
-    the expression in the kernel; "exact" one pass, scale from amax's bits."""
+    the expression in the kernel; "exact" one pass, scale from amax's bits.
+    ``amax`` ("2k" / "2ki"): x's `row_amax`, given (no amax pass)."""
     rows, k = x.shape[0], math.prod(x.shape[1:])
     tm = block_rows(rows)
     assert tm is not None, rows
@@ -161,7 +179,9 @@ def quantize_rows_pow2(
     if mode in ("2k", "2ki", "jnp"):
         assert x.ndim == 2, x.shape
     if mode in ("2k", "2ki"):
-        scale = row_scales_pow2(x, interpret=interpret)
+        if amax is None:
+            amax = row_amax(x, interpret=interpret)
+        scale = _xla_scale(amax)
         q = pl.pallas_call(
             _div_kernel if mode == "2k" else _mul_kernel,
             grid=(rows // tm,),

@@ -287,11 +287,12 @@ def unrotate_head_major_rows(x: jax.Array) -> jax.Array | None:
     )(x, h)
 
 
-def _scatter_rows(o_ref, d_ref, src_ref, count, base):
+def _scatter_rows(o_ref, parts, src_ref, count, base):
     """Rows ``src[p]`` (``p < count``) of ``o_ref``'s rows ``[base, base +
-    rows)`` take row ``p`` of ``d_ref``, one 16-row group at a time (the
-    row moves through its int32 bits: exact)."""
-    rows, width = o_ref.shape
+    rows)`` take row ``p`` of the decode rows, ``parts`` ``[(d_ref, cols)]``
+    (``d_ref``'s rows fill columns ``cols``), one 16-row group at a time
+    (the row moves through its int32 bits: exact)."""
+    rows = o_ref.shape[0]
     g = 16
 
     def body(p, carry):
@@ -300,36 +301,48 @@ def _scatter_rows(o_ref, d_ref, src_ref, count, base):
         @pl.when((row >= 0) & (row < rows))
         def _():
             at = pl.ds(pl.multiple_of(row // g * g, g), g)
-            src = d_ref[pl.ds(pl.multiple_of(p // g * g, g), g), :].astype(jnp.float32)
-            pick = jax.lax.broadcasted_iota(jnp.int32, (g, width), 0)
-            bits = jax.lax.bitcast_convert_type(src, jnp.int32)
-            bits = jnp.sum(jnp.where(pick == p % g, bits, 0), axis=0, keepdims=True)
-            val = jax.lax.bitcast_convert_type(
-                jnp.broadcast_to(bits, (g, width)), jnp.float32
-            )
-            o_ref[at, :] = jnp.where(
-                pick == row % g, val.astype(o_ref.dtype), o_ref[at, :]
-            )
+            for d_ref, cols in parts:
+                width = d_ref.shape[-1]
+                src = d_ref[pl.ds(pl.multiple_of(p // g * g, g), g), :]
+                src = src.astype(jnp.float32)
+                pick = jax.lax.broadcasted_iota(jnp.int32, (g, width), 0)
+                bits = jax.lax.bitcast_convert_type(src, jnp.int32)
+                bits = jnp.sum(jnp.where(pick == p % g, bits, 0), axis=0, keepdims=True)
+                val = jax.lax.bitcast_convert_type(
+                    jnp.broadcast_to(bits, (g, width)), jnp.float32
+                )
+                o_ref[at, cols] = jnp.where(
+                    pick == row % g, val.astype(o_ref.dtype), o_ref[at, cols]
+                )
 
         return carry
 
     jax.lax.fori_loop(0, count, body, 0)
 
 
-def _hadamard_split_rows_kernel(n_ref, src_ref, x_ref, h_ref, *refs, merge, to_hbm):
+def _row_amax(o):
+    """max |o| along the rows' lanes, f32 ``[rows, 1]``."""
+    return jnp.max(jnp.abs(o.astype(jnp.float32)), axis=-1, keepdims=True)
+
+
+def _hadamard_split_rows_kernel(
+    n_ref, src_ref, x_ref, h_ref, *refs, merge, to_hbm, amax
+):
     """`_hadamard_t2d_kernel` of row split outputs ``x [R, Hl, rows / R,
     128]`` (replica ``r`` holds runs ``r, r + R, ...`` of ``run`` rows) ->
     token-major rows ``o [rows, Hl * 128]``. A run of 8 rows is one f32
     vreg, so the runs interleave as whole vregs before the bf16 store.
 
-    ``merge``: the decode rows ``d [D, Hl * 128]`` replace rows: when
+    ``merge``: the decode rows ``d [D, Hl * 128]`` (or head-major ``[Hl, D,
+    128]``) replace rows: when
     ``n[0] > 0`` (they are the step's first rows), grid step 0's first ``D``
     rows where ``row < n[0]``; else rows ``src[p]`` for ``p < n[1]`` (a
     scatter, `merge_decode_rows_flat`'s other branch). ``to_hbm``: ``o`` is
     the whole output in HBM, each block written from a VMEM slot by its own
-    DMA."""
+    DMA. ``amax``: also each row's max |o| (``a [rows, 1]`` f32)."""
     refs = list(refs)
     d_ref = refs.pop(0) if merge else None
+    a_ref = refs.pop(1) if amax else None
     if to_hbm:
         o_hbm, buf, sem = refs
         step, steps = pl.program_id(0), pl.num_programs(0)
@@ -355,6 +368,7 @@ def _hadamard_split_rows_kernel(n_ref, src_ref, x_ref, h_ref, *refs, merge, to_h
     replicas, heads, span, _ = x_ref.shape
     run = 8
     h = h_ref[...]
+    top = None
     for i in range(heads):
         runs = [
             jnp.dot(x_ref[r, i], h, preferred_element_type=jnp.float32).reshape(
@@ -363,19 +377,39 @@ def _hadamard_split_rows_kernel(n_ref, src_ref, x_ref, h_ref, *refs, merge, to_h
             for r in range(replicas)
         ]
         y = jnp.stack(runs, axis=1).reshape(rows, n)
-        o_ref[:, i * n : (i + 1) * n] = (y * (1.0 / n)).astype(o_ref.dtype)
+        v = (y * (1.0 / n)).astype(o_ref.dtype)
+        o_ref[:, i * n : (i + 1) * n] = v
+        if amax:
+            m = jnp.abs(v.astype(jnp.float32))
+            top = m if top is None else jnp.maximum(top, m)
+    if amax:
+        a_ref[...] = jnp.max(top, axis=-1, keepdims=True)
     if merge:
         step0 = pl.program_id(0)
+        head_major = len(d_ref.shape) == 3
 
         @pl.when((step0 == 0) & (n_ref[0] > 0))
         def _():
-            d = d_ref.shape[0]
+            d = d_ref.shape[-2]
             live = jax.lax.broadcasted_iota(jnp.int32, (d, 1), 0) < n_ref[0]
-            o_ref[:d, :] = jnp.where(live, d_ref[...], o_ref[:d, :])
+            if head_major:
+                for i in range(heads):
+                    cols = slice(i * n, (i + 1) * n)
+                    o_ref[:d, cols] = jnp.where(live, d_ref[i], o_ref[:d, cols])
+            else:
+                o_ref[:d, :] = jnp.where(live, d_ref[...], o_ref[:d, :])
+            if amax:
+                a_ref[:d, :] = _row_amax(o_ref[:d, :])
 
         @pl.when(n_ref[1] > 0)
         def _():
-            _scatter_rows(o_ref, d_ref, src_ref, n_ref[1], step0 * rows)
+            if head_major:
+                parts = [(d_ref.at[i], pl.ds(i * n, n)) for i in range(heads)]
+            else:
+                parts = [(d_ref, slice(None))]
+            _scatter_rows(o_ref, parts, src_ref, n_ref[1], step0 * rows)
+            if amax:
+                a_ref[...] = _row_amax(o_ref[...])
 
     if to_hbm:
         copy(step, slot).start()
@@ -394,36 +428,68 @@ def _hadamard_split_rows_kernel(n_ref, src_ref, x_ref, h_ref, *refs, merge, to_h
 _SPLIT_ROWS_MAX_BYTES = 16 << 20
 
 
+def decode_merge_counts(count: jax.Array, src: jax.Array) -> jax.Array:
+    """`unrotate_split_rows`' decode-row merge of ``count`` rows ``src``:
+    int32 ``[prefix rows, scattered rows]`` (a prefix when they are the
+    step's first rows)."""
+    p = jnp.arange(src.shape[0], dtype=jnp.int32)
+    prefix = jnp.all((p >= count) | (src == p))
+    counts = jnp.where(prefix, jnp.stack([count, 0]), jnp.stack([0, count]))
+    return counts.astype(jnp.int32)
+
+
+def split_rows_skip(shape) -> None:
+    """Logs that `unrotate_split_rows` does not take landed outputs of
+    ``shape`` (`split_rows_ok`)."""
+    k29_route(
+        "unrot2d_split", False, shape,
+        f"needs bf16 [R, H, T / (8 R), 8, 128], T % {_ROT_BLOCK} == 0, "
+        f"<= {_SPLIT_ROWS_MAX_BYTES >> 20} MiB",
+    )  # fmt: skip
+
+
+def split_rows_ok(shape, dtype, decode_rows: int | None = None) -> bool:
+    """Whether `unrotate_split_rows` takes landed outputs of ``shape`` ``[R,
+    Hl, T / (R * 8), 8, D]`` (with ``decode_rows`` decode rows to merge)."""
+    if not k29_glue("unrot2d") or len(shape) != 5:
+        return False
+    replicas, heads, tiles, run, n = shape
+    rows = replicas * tiles * run
+    return (
+        dtype == jnp.bfloat16
+        and n == 128
+        and run == 8
+        and rows % _ROT_BLOCK == 0
+        and _ROT_BLOCK % (replicas * run) == 0
+        and (decode_rows is None or decode_rows in range(16, _ROT_BLOCK + 1, 16))
+        and rows * heads * n * jnp.dtype(dtype).itemsize <= _SPLIT_ROWS_MAX_BYTES
+    )
+
+
 def unrotate_split_rows(
     x: jax.Array,
     decode: tuple[jax.Array, jax.Array, jax.Array] | None = None,
     to_hbm: bool = False,
-) -> jax.Array | None:
+    amax: bool = False,
+    counts: jax.Array | None = None,
+) -> jax.Array | tuple[jax.Array, jax.Array] | None:
     """`unrotate_head_major_rows` of a row split's outputs as their
     all-to-all lands them, ``x [R, Hl, T / (R * 8), 8, D]`` (token ``(t * R +
     r) * 8 + i`` at ``[r, :, t, i]``), read in that layout: token-major rows
     ``[T, Hl * D]``, the same bits, or None where the kernel does not apply.
     ``decode`` ``(d [D, Hl * D], n, src [D])``: rows ``src[p]``, ``p < n``,
-    are ``d[p]`` instead (`merge_decode_rows_flat`). ``to_hbm``: the rows
-    are written to HBM (their consumer's memory)."""
-    if not k29_glue("unrot2d"):
-        return None
+    are ``d[p]`` instead (`merge_decode_rows_flat`); ``d`` may come
+    head-major, ``[Hl, D, 128]``. ``to_hbm``: the rows are written to HBM
+    (their consumer's memory). ``amax``: returns ``(rows, max |rows| f32
+    [T, 1])`` (`sp_quant_rows.row_amax`). ``counts``: `decode_merge_counts`
+    of ``decode``, computed by the caller."""
     replicas, heads, tiles, run, n = x.shape
     rows = replicas * tiles * run
-    if not (
-        x.dtype == jnp.bfloat16
-        and n == 128
-        and run == 8
-        and rows % _ROT_BLOCK == 0
-        and _ROT_BLOCK % (replicas * run) == 0
-        and (decode is None or decode[0].shape[0] in range(16, _ROT_BLOCK + 1, 16))
-        and x.size * x.dtype.itemsize <= _SPLIT_ROWS_MAX_BYTES
-    ):
-        k29_route(
-            "unrot2d_split", False, x.shape,
-            f"needs bf16 [R, H, T / (8 R), 8, 128], T % {_ROT_BLOCK} == 0, "
-            f"<= {_SPLIT_ROWS_MAX_BYTES >> 20} MiB",
-        )  # fmt: skip
+    decode_rows = None
+    if decode is not None:
+        decode_rows = decode[0].shape[1 if decode[0].ndim == 3 else 0]
+    if not split_rows_ok(x.shape, x.dtype, decode_rows):
+        split_rows_skip(x.shape)
         return None
     k29_route("unrot2d_split", True, x.shape)
     # Whole runs: a bitcast of the all-to-all's output, read where the
@@ -438,42 +504,52 @@ def unrotate_split_rows(
         pl.BlockSpec((n, n), lambda i, *_: (0, 0)),
     ]
     operands = [view, h]
-    counts = jnp.zeros((2,), jnp.int32)
-    src = jnp.zeros((1,), jnp.int32)
-    if decode is not None:
+    if decode is None:
+        counts = jnp.zeros((2,), jnp.int32)
+        src = jnp.zeros((1,), jnp.int32)
+    else:
         d, count, src = decode
-        d = d.reshape(d.shape[0], width).astype(x.dtype)
-        in_specs.append(pl.BlockSpec(d.shape, lambda i, *_: (0, 0)))
+        if d.ndim == 3:  # head-major [Hl, D, 128]
+            d = d.astype(x.dtype)
+            in_specs.append(pl.BlockSpec(d.shape, lambda i, *_: (0, 0, 0)))
+        else:
+            d = d.reshape(d.shape[0], width).astype(x.dtype)
+            in_specs.append(pl.BlockSpec(d.shape, lambda i, *_: (0, 0)))
         operands.append(d)
-        p = jnp.arange(d.shape[0], dtype=jnp.int32)
-        prefix = jnp.all((p >= count) | (src == p))
-        # [prefix rows, scattered rows]
-        counts = jnp.where(prefix, jnp.stack([count, 0]), jnp.stack([0, count]))
-        counts = counts.astype(jnp.int32)
+        if counts is None:
+            counts = decode_merge_counts(count, src)
         src = src.astype(jnp.int32)
     scratch = []
-    out_spec = pl.BlockSpec((_ROT_BLOCK, width), lambda i, *_: (i, 0))
+    out_specs = [pl.BlockSpec((_ROT_BLOCK, width), lambda i, *_: (i, 0))]
+    out_shape = [jax.ShapeDtypeStruct((rows, width), x.dtype)]
     if to_hbm:
-        out_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+        out_specs = [pl.BlockSpec(memory_space=pltpu.HBM)]
         scratch = [
             pltpu.VMEM((2, _ROT_BLOCK, width), x.dtype),
             pltpu.SemaphoreType.DMA((2,)),
         ]
-    return pl.pallas_call(
+    if amax:
+        out_specs.append(pl.BlockSpec((_ROT_BLOCK, 1), lambda i, *_: (i, 0)))
+        out_shape.append(jax.ShapeDtypeStruct((rows, 1), jnp.float32))
+    out = pl.pallas_call(
         functools.partial(
-            _hadamard_split_rows_kernel, merge=decode is not None, to_hbm=to_hbm
+            _hadamard_split_rows_kernel,
+            merge=decode is not None,
+            to_hbm=to_hbm,
+            amax=amax,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             grid=(rows // _ROT_BLOCK,),
             in_specs=in_specs,
-            out_specs=out_spec,
+            out_specs=out_specs,
             scratch_shapes=scratch,
         ),
-        out_shape=jax.ShapeDtypeStruct((rows, width), x.dtype),
+        out_shape=out_shape,
         name="minimax_m3_hadamard_rows_split",
         interpret=ROT_INTERPRET,
     )(counts, src, *operands)
+    return tuple(out) if amax else out[0]
 
 
 def _rot_rows_ok(x: jax.Array, rows: int) -> bool:
