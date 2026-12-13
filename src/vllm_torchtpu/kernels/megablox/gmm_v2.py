@@ -226,6 +226,18 @@ class TileSizes:
     tile_k: int
     tile_n: int
     bucket_base: int
+    # Rows of each bucket body, ascending and ending at tile_m (one k step
+    # only; bucket_base is then unused); empty: the multiples of bucket_base up
+    # to tile_m.
+    buckets: tuple[int, ...] = ()
+
+    @property
+    def bucket_rows(self) -> tuple[int, ...]:
+        if self.buckets:
+            return self.buckets
+        return tuple(
+            self.bucket_base * (i + 1) for i in range(self.tile_m // self.bucket_base)
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -616,7 +628,7 @@ def inner_kernel(
             acc_ref[:acc_m] = acc
 
     def run_matmul_step(bucket_idx: int):
-        bucket_m = cfgs.tiles.bucket_base * (bucket_idx + 1)
+        bucket_m = cfgs.tiles.bucket_rows[bucket_idx]
 
         @jax.named_scope(f"bm{bucket_m}_first_last")
         def matmul_first_last():
@@ -650,9 +662,14 @@ def inner_kernel(
             lax.cond(is_first_k_step, matmul_first_last, matmul_last)
 
     branches = []
-    for bucket_idx in range(cfgs.tiles.tile_m // cfgs.tiles.bucket_base):
+    for bucket_idx in range(len(cfgs.tiles.bucket_rows)):
         branches.append(functools.partial(run_matmul_step, bucket_idx=bucket_idx))
-    if cfgs.dims.size_k <= cfgs.tiles.tile_k:
+    if cfgs.tiles.buckets:
+        # The smallest bucket holding rows [0, m_end_local) (one k step).
+        bucket_idx = sum(
+            (m_end_local > rows).astype(jnp.int32) for rows in cfgs.tiles.buckets[:-1]
+        )
+    elif cfgs.dims.size_k <= cfgs.tiles.tile_k:
         # The smallest bucket holding rows [0, m_end_local); every step has a row.
         bucket_idx = (m_end_local - 1) // cfgs.tiles.bucket_base
     else:
@@ -936,6 +953,12 @@ def kernel_main(
 # 4 coarser bodies of the same kernel lose only 6-9%; 16 bodies were 5-9x slower
 # even alone.
 _FINE_BUCKET_MAX_STEP_WEIGHTS = 1024 * 6144
+# The bucket bodies of every larger 4-bit step on TPU7x, smaller in all than
+# the 4 x 64-row set: finer where the rows per expert of a prefill bucket fall,
+# with steps of more than 192 rows split in two. Each padded row costs MXU time,
+# and a 64-row step costs half a 128-row one. Measured on GLM-5.2's flat-EP
+# gate+up (6144 x 2 x 2048) and down (2048 x 6144).
+_LARGE_STEP_BUCKETS = (64, 112, 144, 192)
 
 
 def calculate_tiling(
@@ -1084,8 +1107,26 @@ def calculate_tiling(
             break
         tile_m = new_tile_m
 
+    buckets: tuple[int, ...] = ()
+    if (
+        pltpu.get_tpu_info().generation == 7
+        and rhs_bits == 4
+        and not lhs_cfgs.should_quantize
+        and tile_k >= dims.size_k
+        and step_weights > _FINE_BUCKET_MAX_STEP_WEIGHTS
+        and bucket_base == _LARGE_STEP_BUCKETS[0]
+        and tile_m >= _LARGE_STEP_BUCKETS[-1]
+        and all(rows % sublane == 0 for rows in _LARGE_STEP_BUCKETS)
+    ):
+        buckets = _LARGE_STEP_BUCKETS
+        tile_m = buckets[-1]
+
     return TileSizes(
-        tile_m=tile_m, tile_k=tile_k, tile_n=tile_n, bucket_base=bucket_base
+        tile_m=tile_m,
+        tile_k=tile_k,
+        tile_n=tile_n,
+        bucket_base=bucket_base,
+        buckets=buckets,
     )
 
 
@@ -1272,6 +1313,17 @@ def make_gmm_configs(
         tiles = tile_info
     else:
         tiles = tile_info(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act)
+    if tiles.buckets and (
+        tiles.tile_k < dims.size_k
+        or tiles.buckets[0] <= 0
+        or tiles.buckets[-1] != tiles.tile_m
+        or list(tiles.buckets) != sorted(set(tiles.buckets))
+        or any(rows % dims.size_lhs_sublane for rows in tiles.buckets)
+    ):
+        raise ValueError(
+            f"buckets {tiles.buckets} need one k step, ascending "
+            f"sublane-aligned rows ending at tile_m={tiles.tile_m}"
+        )
 
     return GmmConfigs(
         dims=dims,

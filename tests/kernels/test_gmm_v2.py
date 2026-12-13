@@ -313,6 +313,70 @@ def test_gmm_fine_buckets_match_coarse_bit_for_bit():
 
 
 @pytest.mark.tpu_test
+def test_gmm_large_step_buckets_match_coarse_bit_for_bit():
+    """Steps above _FINE_BUCKET_MAX_STEP_WEIGHTS take the large-step bucket set
+    (192-row tiles); rows match 4 buckets of 64 (256-row tiles) bit for bit, on
+    groups ending on and between bucket boundaries and groups split over two
+    steps."""
+    _require_tpu()
+
+    if pltpu.get_tpu_info().generation != 7:
+        pytest.skip("the large-step buckets are TPU7x-only")
+
+    in_size, out_size = 2048, 6144
+    group_sizes = jnp.array([64, 96, 1, 130, 160, 191, 192, 200, 400, 17], jnp.int32)
+    num_groups, batch_size = group_sizes.size, int(group_sizes.sum())
+    k_lhs, k_rhs, k_scale = jax.random.split(jax.random.key(1), 3)
+
+    lhs = jax.random.normal(k_lhs, (batch_size, in_size), dtype=jnp.bfloat16)
+    rhs = jax.random.normal(k_rhs, (num_groups, in_size, out_size), jnp.float32)
+    rhs = rhs.astype(jnp.float4_e2m1fn)
+    rhs_scale = jax.random.uniform(
+        k_scale, (num_groups, in_size // 512, 1, out_size), jnp.float32, 0.5, 1.5
+    )
+
+    def run(tile_info):
+        return gmm_v2(
+            lhs,
+            rhs,
+            group_sizes,
+            rhs_scale=rhs_scale,
+            tile_info=tile_info,
+            maybe_quantize_lhs=False,
+        )
+
+    tiles = gmm_v2_module.make_gmm_configs(
+        lhs,
+        rhs,
+        rhs_scale,
+        None,
+        group_sizes,
+        jnp.array([0], dtype=jnp.int32),
+        tile_info=calculate_tiling,
+        vmem_limit_bytes=int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9),
+        out_dtype=None,
+        acc_dtype=None,
+        maybe_quantize_lhs=False,
+        zero_initialize=False,
+    ).tiles
+    assert tiles.buckets == gmm_v2_module._LARGE_STEP_BUCKETS
+    assert tiles.tile_m == tiles.buckets[-1]
+    coarse = TileSizes(tile_m=256, tile_k=in_size, tile_n=out_size, bucket_base=64)
+    np.testing.assert_array_equal(
+        np.asarray(run(calculate_tiling)), np.asarray(run(coarse))
+    )
+
+
+def test_tile_sizes_bucket_rows():
+    uniform = TileSizes(tile_m=256, tile_k=512, tile_n=256, bucket_base=64)
+    assert uniform.bucket_rows == (64, 128, 192, 256)
+    listed = TileSizes(
+        tile_m=192, tile_k=512, tile_n=256, bucket_base=64, buckets=(64, 160, 192)
+    )
+    assert listed.bucket_rows == (64, 160, 192)
+
+
+@pytest.mark.tpu_test
 @pytest.mark.parametrize("fuse_act", ["silu", "swigluoai"])
 def test_gmm_fused_activation_matches_reference(fuse_act):
     _require_tpu()
