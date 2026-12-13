@@ -29,7 +29,9 @@ import argparse
 import json
 import os
 import pathlib
+import select
 import shlex
+import signal
 import subprocess
 import sys
 
@@ -85,13 +87,39 @@ def _run_backend(
             cwd=REPO_ROOT,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
+            start_new_session=True,
         )
-        for line in proc.stdout:
-            log.write(line)
-            sys.stdout.write(f"[{side}] {line}")
-            sys.stdout.flush()
-        proc.wait()
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        os.set_blocking(fd, False)
+        buf = ""
+        try:
+            while True:
+                ready, _, _ = select.select([fd], [], [], 0.25)
+                if ready:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    buf += chunk.decode("utf-8", errors="replace")
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        log.write(line + "\n")
+                        sys.stdout.write(f"[{side}] {line}\n")
+                    sys.stdout.flush()
+                elif proc.poll() is not None:
+                    # Parent exited (possibly via os._exit while worker children
+                    # still hold the pipe open); stop reading and reap the group.
+                    break
+            if buf:
+                log.write(buf + "\n")
+                sys.stdout.write(f"[{side}] {buf}\n")
+                sys.stdout.flush()
+            proc.wait()
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
     if proc.returncode:
         raise SystemExit(
             f"[{side}] failed with exit code {proc.returncode}; "

@@ -113,13 +113,18 @@ def build(llm, records: list[dict], args) -> list[Trajectory]:
             s["turns"].append([len(s["ids"]), len(s["ids"]) + len(gen)])
             s["ids"] += gen
             s["mask"] += [1] * len(gen)
-            if out.outputs[0].finish_reason == "length" or not s["followups"]:
+            if (
+                out.outputs[0].finish_reason == "length"
+                and not args.followup_on_length
+            ) or not s["followups"]:
                 s["done"] = True
                 continue
             text = FOLLOWUP_TEMPLATES.get(
                 args.followup_template, args.followup_template
             )
             text = text.format(text=s["followups"].pop(0))
+            if out.outputs[0].finish_reason == "length":
+                text = "\n</think>\n" + text
             follow = tokenizer.encode(text, add_special_tokens=False)
             if gen[-1:] != [tokenizer.eos_token_id]:
                 # The engine stopped on EOS without emitting it: close the turn
@@ -152,6 +157,11 @@ def main(argv: list[str] | None = None) -> int:
         "--followup-template",
         default="chatml",
         help=f"One of {sorted(FOLLOWUP_TEMPLATES)} or a format string with {{text}}.",
+    )
+    parser.add_argument(
+        "--followup-on-length",
+        action="store_true",
+        help="Continue injecting follow-up turns even when a turn hits max_tokens.",
     )
     parser.add_argument("--set", action="append", default=[], dest="overrides")
     args = parser.parse_args(argv)
