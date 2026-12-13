@@ -176,7 +176,7 @@ def test_undeclared_feature_is_a_named_decline(
 
 def test_a_runner_that_never_calls_try_forward_declines_at_startup() -> None:
     """A runner whose `forward_model` doesn't hand steps to the megakernel
-    (`megakernel_forward=False`, e.g. the Omni AR runner) declines whatever
+    (`megakernel_forward=False`, e.g. a subclass overriding it) declines whatever
     the spec declares, before `create` builds anything."""
     runner = testing.fake_runner(megakernel_forward=False)
     res = _check(runner, features=_QWEN_CAPS)

@@ -57,9 +57,20 @@ include them. Both use the CI image built by `pipeline_build.yml`. On PR builds,
 `pipeline_build_wheels.yml`) followed by a `wait` and an `upload-stages` step that
 uploads the TPU lanes (`tests`, `integration`, `verify`, plus `perf` with
 `run-perf-eval` or `run-full-ci`) only after every stage-0 step (the image
-builds, the CPU checks and the test wheels) passes. Retrying a
-failed stage-0 step in Buildkite releases the `wait` once the retry passes and
-runs the uploader step. The `oncall-fix` label raises job and Kueue workload
+builds, the CPU checks and the test wheels) passes.
+
+A PR build (a push, `/ci run` or `/ci precheck`) stops early: as soon as one
+step fails, Buildkite cancels its other steps, running or still waiting
+(`cancel_on_build_failing`), and each unit-test shard stops at its first
+failing test (`pytest -x`). So it shows the first failure, not all of them. A
+PR build that runs the nightly suite (`run-full-ci`) or names `tpu-all` or
+`tpu-v6e`, and every other kind of build, runs every test. Retrying a failed
+stage-0 step in Buildkite releases the `wait` once the retry passes and runs
+the uploader step. On a PR build that is not enough: the failure also
+cancelled the other steps, and the `wait` does not run past a cancelled step.
+Rebuild it instead (push again, or **Rebuild** in Buildkite).
+
+The `oncall-fix` label raises job and Kueue workload
 priority without changing the suite. A `NIGHTLY=1` build on `main` runs at the
 pre-merge job priority and in the fleet's `nightly` Kueue class, so its steps
 queue level with pull requests, in order of age. The torch-tpu and tpu-sync
@@ -108,9 +119,8 @@ build that sets `KUBE_SHAPE_SINGLE` or `KUBE_SHAPE_MULTI` is rejected: the
 generation brings its shapes.
 
 The v6e steps do not pass yet, and they are not `soft_fail`, so a build that
-runs them is expected to fail. The `tests_omni` tests are not qualified for
-v6e's 32 GB of HBM, so the omni steps run on v7x only. No build has to set
-either extra. Use them on a manual build to see where v6e stands.
+runs them is expected to fail. No build has to set either extra. Use them on a
+manual build to see where v6e stands.
 
 These extras choose the chips for the `tests`, `integration` and `perf` lanes
 only. A build with
@@ -134,9 +144,9 @@ does. A new generation is an entry in `tpu_generations.py` (`TpuGeneration`)
 and no change to a step.
 
 The one thing a new step may need: if it can only run on v7x, give it its
-file's v7x-only `if` (`*v7x_only` or `*nightly_v7x_only`; in
-`pipeline_tests.yml`, `*pr_v7x_only` or `*nightly_v7x_only`), so v6e's upload
-leaves it out.
+file's v7x-only `if` (`*v7x_only` or `*nightly_v7x_only` in
+`pipeline_integration.yml` and `pipeline_perf.yml`), so v6e's upload leaves it
+out.
 
 The sharded steps of `pipeline_tests.yml` report to one Test Engine suite,
 `tpu-ci`, for every generation. Its `tests` plugin sets `location-prefix` to
@@ -165,11 +175,11 @@ pipeline also runs the lane, because its LKG promotion waits on two of its
 steps.
 
 A PR labeled `skip-tpu-ci` (it still needs `ready`) uploads only the `cpu` lane,
-the image build and the test wheels (skipping the `-omni` image and every TPU
-lane), so what runs is the image build, the type check, the CPU unit tests and
-the wheel build and check. The post-merge build of such a PR does the same:
-`bootstrap.py` reads the merged PR's labels from GitHub (ignoring
-`run-perf-eval` and `run-full-ci` post-merge). On a PR,
+the image build and the test wheels (skipping every TPU lane), so what runs is
+the image build, the type check, the CPU unit tests and the wheel build and
+check. The post-merge build of such a PR does the same: `bootstrap.py` reads
+the merged PR's labels from GitHub (ignoring `run-perf-eval` and `run-full-ci`
+post-merge). On a PR,
 the suite labels `skip-tpu-ci`, `run-perf-eval`, and `run-full-ci` are mutually
 exclusive (`bootstrap.py` fails the build if more than one is set; `ready` and
 `oncall-fix` are orthogonal).
@@ -238,3 +248,48 @@ Run the default CPU unit tests locally with the project's test dependencies inst
 ```bash
 JAX_PLATFORMS=cpu pytest tests/ -m "not tpu_test and not multichip and not nightly"
 ```
+
+## Diff-aware test selection
+
+On a plain PR build, `bootstrap.py` works out which of the PR TPU steps the
+change needs and can skip the rest. `scripts/select_pr_tests.py` makes the
+choice from the PR's changed files, using the rules in `ci_paths.yaml`:
+
+- `selectable_steps`: the PR TPU steps it may skip. Every other step always
+  runs.
+- An integration script listed under `integration_scripts` needs only the
+  steps that run it.
+- A docs file (`select_pr_tests.DOCS_RE`, the same pattern that makes
+  `bootstrap.py` skip CI for a docs-only change) or a path under `cpu_only`
+  needs no TPU step.
+- A test file under `tests/` needs the two PR unit-test steps that collect it
+  (`unit_tests_general_pr` and `unit_tests_multichip_pr`;
+  `test_speculative_decoding.py` maps to its own two steps). A test module
+  that other tests import from needs the full build.
+- Any other file, an empty diff, or a selector error runs every step.
+
+Skipped steps still show in the build, with a "Diff-aware selection" skip
+reason. Each selecting build writes its decision to the `diff-aware` build
+meta-data as JSON: `mode`, `files` (how many changed), `rules` (which rules
+matched), `full_build_file` (the first file that needed every step, if any),
+`would_skip` (the steps the change does not need) and `skipped` (the steps
+this build skips: `would_skip` in `on` mode, none otherwise). Every stage's
+upload reads `skipped` from there. When anything would be skipped, the build
+also gets an info annotation. To see what a branch would skip, run
+`python3 .buildkite/scripts/select_pr_tests.py --base origin/main`.
+
+The `CI_DIFF_AWARE_MODE` pipeline variable turns it on:
+
+| `CI_DIFF_AWARE_MODE` | What a PR build does |
+|---|---|
+| `shadow` (the default: also when unset or empty) | Records what it would skip, skips nothing |
+| `on` | Skips the steps the change does not need |
+| `off` (also any value that is not a mode, with a warning) | Does not run the selector |
+
+PR builds and `/ci run` builds of the plain PR suite select. Merge-queue,
+post-merge, nightly, release and `run-full-ci` builds, any build with
+`NIGHTLY=1`, and a build that tests another vLLM commit
+(`VLLM_COMMIT_HASH_OVERRIDE`) or a canary wheel always run every step. The
+variable is temporary: once `on` has run with no misses (no skipped step whose
+change then broke Nightly or post-merge), `on` becomes the default and the
+variable is removed.

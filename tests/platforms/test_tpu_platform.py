@@ -1388,7 +1388,7 @@ class TestTpuPlatform:
         assert get_tpu_multihost_topology(64, device_name="TPU v7x") == "2,4,4,2"
         assert get_tpu_multihost_topology(512, device_name="TPU v7") == "4,8,8,2"
 
-        # Test TPU v8i / BoardFly lookup.
+        # Test TPU v8i lookup.
         assert get_tpu_multihost_topology(4, device_name="TPU v8i") == "4,1,1"
         assert get_tpu_multihost_topology(8, device_name="TPU8i") == "4,2,1"
         assert get_tpu_multihost_topology(16, device_name="TPU v8i") == "4,4,1"
@@ -1409,7 +1409,7 @@ class TestTpuPlatform:
             for world_size, topo in topo_map.items():
                 dims = [int(d) for d in topo.split(",")]
                 # For 4D torus topologies, the trailing T dimension is cores per chip,
-                # never devices. For 3D topologies (2D Torus X,Y,T and TPU 8i C,B,G),
+                # never devices. For 3-tuple topologies (2D Torus X,Y,T and TPU v8i),
                 # total chips is the full product.
                 chips = math.prod(dims[:-1]) if len(dims) == 4 else math.prod(dims)
                 assert chips * devices_per_chip == world_size
@@ -1685,6 +1685,39 @@ def test_config_hook_registers_tpu_kv_connectors_by_name():
     ) is KVConnectorFactory.get_connector_class_by_name("TPURaidenConnector")
 
 
+def test_register_tpu_weight_transfer_engines_is_idempotent():
+    """Verify _register_tpu_weight_transfer_engines registers 'raiden' safely."""
+    from vllm.distributed.weight_transfer.factory import WeightTransferEngineFactory
+
+    from vllm_torchtpu.platforms.tpu_platform import (
+        _register_tpu_weight_transfer_engines,
+    )
+    from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+        RaidenWeightTransferEngine,
+    )
+
+    _register_tpu_weight_transfer_engines()
+    _register_tpu_weight_transfer_engines()
+
+    assert "raiden" in WeightTransferEngineFactory._registry
+    assert WeightTransferEngineFactory._registry["raiden"]() is (
+        RaidenWeightTransferEngine
+    )
+
+
+def test_check_and_update_config_rejects_invalid_raiden_sync_config():
+    """Bad tpu_raiden_rl_* values fail fast at startup before workers spawn."""
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+    from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+        RAIDEN_RL_PARALLELISM_KEY,
+    )
+
+    vllm_config = MagicMock()
+    vllm_config.additional_config = {RAIDEN_RL_PARALLELISM_KEY: 0}
+    with pytest.raises(ValueError, match=RAIDEN_RL_PARALLELISM_KEY):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
 def _device_left_unset():
     """Stop ``DeviceConfig`` building ``torch.device("tpu")`` off a TPU."""
     return patch.object(TpuPlatform, "uses_host_device_handling", return_value=True)
@@ -1702,6 +1735,28 @@ def test_check_and_update_config_accepts_a_config_without_a_model(
     assert vllm_config.parallel_config.is_moe_model is None
     # The hook reached its end rather than short-circuiting.
     assert vllm_config.compilation_config.splitting_ops == []
+
+
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_check_and_update_config_configures_features_before_activation(
+    mock_prepare_env, monkeypatch
+):
+    """model_features.configure gets this config before the activation
+    patches, so patches gated on a shared feature see it."""
+    calls = []
+    monkeypatch.setattr(
+        tpu_platform.model_features,
+        "configure",
+        lambda cfg: calls.append(("configure", cfg)),
+    )
+    monkeypatch.setattr(
+        patch_registry, "apply", lambda stage, **kw: calls.append(("apply", stage))
+    )
+    with _device_left_unset():
+        vllm_config = VllmConfig()
+    calls.clear()
+    TpuPlatform.check_and_update_config(vllm_config)
+    assert calls[:2] == [("configure", vllm_config), ("apply", "platform_activation")]
 
 
 @pytest.mark.parametrize("splitting_ops", [None, [], ["test::host_boundary"]])

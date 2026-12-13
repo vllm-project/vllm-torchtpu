@@ -443,8 +443,12 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   compressed-tensors MoE"), not the model that prompted it; the body is a
   terse bullet list of mechanisms; fix PRs state the original bug and the
   fix mechanism; perf PRs carry per-mode speedups and every PR carries an
-  honest Limitations section when limitations exist (PR-1 and PR-4 in
-  the optimization doc).
+  honest Limitations section when limitations exist (PR-1 and PR-4 in the
+  optimization doc). When measurements cover non-public hardware or
+  unreleased models (R-7.13), omit raw timings, traces, slice topologies,
+  unreleased model names, and repro commands; state that results were
+  verified privately by a reviewer and omitted per R-7.13, adding relative
+  deltas if publishable.
 - **R-7.12** **No internal-only references anywhere that lands in the public
   repo** — code, comments, yml, scripts, commit messages, PR text alike: no
   `go/` links, no `b/` bug numbers in comments (public issue trackers are
@@ -452,16 +456,24 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   notes. When code needs to cite the reasoning behind a design, inline the
   reasoning in the comment or cite a public source (vLLM source path, HF
   model card, published paper).
-- **R-7.13** **No non-public TPU hardware or compiler internals in code,
-  comments, or PR text.** Do not include unreleased or internal TPU codenames,
-  undocumented TPU ISA, low-level assembly, or microarchitecture claims with no
-  public source (and no `pltpu.get_tpu_info()` or self-measured evidence), or
-  closed-source Mosaic TPU or XLA compiler lowering passes or raw internal
-  compiler error strings that have no public source. Public upstream sources
-  (such as ops and errors in public `openxla/xla` or pinned `jax`, e.g.,
-  `tpu.matmul` in `jax/_src/pallas/mosaic/lowering.py`, and errors observable
-  from pinned public PyPI `libtpu`), executable calls to public OpenXLA ops,
-  and HLO or trace evidence that another rule asks for are allowed.
+- **R-7.13** **No non-public TPU hardware, compiler internals, or
+  unreleased-model results in code, comments, or PR text.** Do not include
+  unreleased or internal TPU codenames, undocumented TPU ISA, low-level
+  assembly, or microarchitecture claims with no public source (and no
+  `pltpu.get_tpu_info()` or self-measured evidence), or closed-source Mosaic
+  TPU or XLA compiler lowering passes or raw internal compiler error strings
+  that have no public source. Public upstream sources (such as ops and
+  errors in public `openxla/xla` or pinned `jax`, e.g., `tpu.matmul` in
+  `jax/_src/pallas/mosaic/lowering.py`, and errors observable from pinned
+  public PyPI `libtpu`), executable calls to public OpenXLA ops, and HLO or
+  trace evidence from public hardware and released models that another rule
+  asks for are allowed. Do not post raw timings, load times, slice
+  topologies, traces, HBM logs, evals, unreleased model names, or repro
+  commands from non-public hardware or unreleased models in code comments or
+  PR text. When another rule asks for benchmark, eval, or memory evidence
+  (PR-1, P-1, R-8.10, Q-3, Q-6), state in the PR description which results
+  were verified privately by a reviewer and omitted per R-7.13, adding
+  relative deltas if publishable. Reviewers trust this statement.
 
 ## 8. Tests
 
@@ -504,7 +516,9 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   change that can affect output, accuracy, or serving behavior ships with
   eval/benchmark results in the PR description — don't wait for a reviewer
   to ask. (Quantization changes follow the stricter Q-3 standard in the
-  optimization doc.)
+  optimization doc.) When eval or benchmark results come from non-public
+  hardware or unreleased models (R-7.13), verify them privately with a
+  reviewer and note in the PR description that they are omitted per R-7.13.
 
 ---
 
@@ -539,8 +553,10 @@ Background material for the rules above.
 4. **Evidence** — xprof trace for hot-path claims; before/after eval on the
    same rig for numerics; eval results attached for any model-affecting
    change (R-8.10); HLO diff for "no compiler impact" claims; before/after
-   HBM logs for weight-loading changes. (Optimization doc: P-1–P-4,
-   Q-3, Q-6)
+   HBM logs and load times for weight-loading changes. For non-public
+   hardware or unreleased models, any of these is instead noted as verified
+   privately by a reviewer and omitted per R-7.13. (Optimization doc:
+   P-1–P-4, Q-3, Q-6)
 5. **No new knobs** unless one of R-6.2's three cases applies; tuning values
    are tabled or derived, never knobs.
 6. **Derived values** — nothing hard-coded that `pltpu.get_tpu_info()`,

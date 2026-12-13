@@ -25,7 +25,7 @@ string is no source, the same as leaving the variable unset.
 
 | Key | Meaning |
 | --- | --- |
-| `plugin` | `"<module>[:<attr>]"` (the attribute defaults to `SPEC`) or a shorthand name. Without it, the runtime picks the folder under `vllm_torchtpu.models` whose `SPEC` lists the checkpoint's HF `architectures` entry or `model_type`. Setting `plugin` turns the megakernel on unless `enabled` says otherwise. |
+| `plugin` | `"<module>[:<attr>]"` (the attribute defaults to `SPEC`) or a shorthand name. Without it, the runtime picks the folder under `vllm_torchtpu.models` whose `SPEC` lists the checkpoint's HF `architectures` entry or `model_type` (also of its `text_config`). Setting `plugin` turns the megakernel on unless `enabled` says otherwise. |
 | `options` | A mapping passed to the plugin's `create(view, options)`; merged per key across the two sources. |
 | `enabled` | Turns it on or off explicitly. Without it, it is on when any source sets a key. |
 | `ab` | Alternates eligible steps between the megakernel and the stock forward and logs both latencies. |
