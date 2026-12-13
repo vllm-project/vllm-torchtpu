@@ -167,14 +167,16 @@ def _build_op(mesh, name: str, choose):
             )
         )
 
-    # PartitionSpecs at runtime, as moe_tp_decode passes them.
+    # The output specs go in as a one-element tuple: torch_tpu broadcasts a
+    # bare spec only when it is a tuple of axis names, and a PartitionSpec is
+    # not a tuple in the jax the serving image pins.
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         name,
         fn,
         mesh=mesh,
         input_partition_specs=specs,
-        output_partition_specs=P(AXIS),
+        output_partition_specs=(P(AXIS),),
     )
     op.register_fake(lambda x, *args, **kwargs: torch.empty_like(x))
     return op

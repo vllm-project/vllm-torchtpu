@@ -16,7 +16,10 @@ coordinates, and that it stays out of the way with its flag off."""
 
 import random
 
+import jax
+import numpy as np
 import torch
+from jax.sharding import PartitionSpec as P
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed import tp_all_reduce as bridge
@@ -85,3 +88,25 @@ def test_rank_coords_fall_back_to_the_device_id(monkeypatch):
     assert bridge._rank_coords() == ((2, 1, 0), 1, "device id")
     monkeypatch.delenv("TORCH_TPU_TOPOLOGY")
     assert bridge._rank_coords() is None
+
+
+def test_op_output_specs_are_one_spec_per_output(monkeypatch):
+    # torch_tpu zips the output specs with the outputs and broadcasts a bare
+    # spec only when it is a tuple of axis names; one spec per output always
+    # pairs the single output with P(AXIS).
+    seen = {}
+
+    class _Op:
+        def register_fake(self, fn):
+            pass
+
+    def fake_jax_op(name, fn, **kwargs):
+        seen.update(kwargs)
+        return _Op()
+
+    monkeypatch.setattr(bridge.pallas, "jax_op", fake_jax_op)
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), (bridge.AXIS,))
+    bridge._build_op(mesh, "tp_all_reduce_spec_test", lambda rows: None)
+    specs = seen["output_partition_specs"]
+    assert isinstance(specs, tuple) and len(specs) == 1
+    assert specs[0] == P(bridge.AXIS)
