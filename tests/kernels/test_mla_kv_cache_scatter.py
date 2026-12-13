@@ -486,3 +486,81 @@ class ScatterContractTest(parameterized.TestCase):
                 spec,
                 dst_rows=jnp.zeros((8,), jnp.int32),
             )
+
+
+def _mixed_dst_rows(num_tokens: int, num_rows: int, seed: int) -> np.ndarray:
+    """Distinct rows of every kind a step produces: ascending runs (prefill,
+    also across the last row), shuffled rows (decode), SKIP_ROW, other
+    negative rows and rows past the end of the cache."""
+    rng = np.random.default_rng(seed)
+    dst = np.empty(num_tokens, np.int64)
+    t = 0
+    while t < num_tokens:
+        n = min(int(rng.integers(1, 80)), num_tokens - t)
+        kind = rng.integers(0, 4)
+        if kind == 0:  # one ascending run, from a random start
+            start = int(rng.integers(0, num_rows - 64 - n))
+            dst[t : t + n] = start + np.arange(n)
+        elif kind == 1:  # shuffled
+            dst[t : t + n] = rng.integers(0, num_rows - 64, n)
+        elif kind == 2:  # dropped: SKIP_ROW, another negative row, past the end
+            dst[t : t + n] = rng.choice([SKIP_ROW, -7, num_rows, num_rows + 300], n)
+        else:  # a run ending exactly on, or crossing, the last row
+            start = num_rows - n + int(rng.integers(0, 3))
+            dst[t : t + n] = start + np.arange(n)
+        t += n
+    # Keep live rows distinct (the last write of a duplicate is unordered).
+    live = (dst >= 0) & (dst < num_rows)
+    _, first = np.unique(np.where(live, dst, -1 - np.arange(num_tokens)), return_index=True)
+    keep = np.zeros(num_tokens, bool)
+    keep[first] = True
+    return np.where(keep, dst, SKIP_ROW).astype(np.int32)
+
+
+@pytest.mark.tpu_test
+class ScatterRowsMultiTest(parameterized.TestCase):
+    """`scatter_rows_multi` (TPU_MLA_SC_KV_WRITE_PAIR) == one `scatter_rows`
+    per cache, bit for bit, from random caches."""
+
+    def setUp(self):
+        super().setUp()
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("the scatter kernel requires a TPU (SparseCore).")
+
+    @parameterized.named_parameters(
+        ("decode_8", 8),
+        ("split_lanes_200", 200),
+        ("prefill_512", 512),
+        ("prefill_unaligned_1000", 1000),
+        ("prefill_4096", 4096),
+    )
+    def test_matches_one_program_per_cache(self, num_tokens):
+        num_rows = 8 * 1024
+        rng = np.random.default_rng(num_tokens)
+        words = lambda *shape: jnp.asarray(  # noqa: E731
+            rng.integers(0, 2**32, shape, dtype=np.uint64).astype(np.uint32)
+        )
+        nope_cache, rope_cache = words(num_rows, 128), words(num_rows // 8, 128)
+        nope, rope = words(num_tokens, 128), words(num_tokens, 16)
+        dst = jnp.asarray(_mixed_dst_rows(num_tokens, num_rows, num_tokens))
+
+        want = (
+            scatter_utils.scatter_rows(nope_cache, nope, dst),
+            scatter_utils.scatter_rows(rope_cache, rope, dst),
+        )
+        got = scatter_utils.scatter_rows_multi(
+            (nope_cache, rope_cache), (nope, rope), dst, name="pair"
+        )
+        for g, w in zip(got, want):
+            np.testing.assert_array_equal(np.asarray(g), np.asarray(w))
+
+        # ...and the rows landed where `dst` says, from a reference that does
+        # not run the kernel.
+        d = np.asarray(dst)
+        live = (d >= 0) & (d < num_rows)
+        ref = np.asarray(nope_cache).copy()
+        ref[d[live]] = np.asarray(nope)[live]
+        np.testing.assert_array_equal(np.asarray(got[0]), ref)
+        ref = np.asarray(rope_cache).reshape(num_rows, 16).copy()
+        ref[d[live]] = np.asarray(rope)[live]
+        np.testing.assert_array_equal(np.asarray(got[1]).reshape(num_rows, 16), ref)

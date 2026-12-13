@@ -491,7 +491,8 @@ def _scatter_caches(
 
     With `TPU_MLA_TC_KV_WRITER`, a decode-sized step into two SPARSECORE
     caches is written by one TensorCore kernel instead (`tc_scatter`): same
-    bytes, no SparseCore offload.
+    bytes, no SparseCore offload. Otherwise, with `TPU_MLA_SC_KV_WRITE_PAIR`,
+    two SPARSECORE caches are written by one SparseCore program.
     """
     # Imported here, not at module scope: both import this module back.
     from vllm_torchtpu.kernels.mla import scatter, tc_scatter
@@ -508,6 +509,20 @@ def _scatter_caches(
             dst_rows,
             nope_spec,
             rope_spec,
+        )
+    if (
+        envs.TPU_MLA_SC_KV_WRITE_PAIR
+        and nope_spec.layout is KVCacheLayout.SPARSECORE
+        and rope_spec.layout is KVCacheLayout.SPARSECORE
+    ):
+        return scatter.scatter_pair(
+            kv_cache_nope,
+            kv_c_normed,
+            nope_spec,
+            kv_cache_rope,
+            k_pe,
+            rope_spec,
+            dst_rows,
         )
     kv_cache_nope = scatter.scatter(
         kv_cache_nope, kv_c_normed, nope_spec, dst_rows=dst_rows

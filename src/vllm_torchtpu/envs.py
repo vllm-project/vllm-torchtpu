@@ -290,6 +290,7 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_NOPE_LAYOUT: str = "sparsecore"
     TPU_SPARSE_MLA_ROPE_LAYOUT: str = "sparsecore"
     TPU_MLA_TC_KV_WRITER: bool = False
+    TPU_MLA_SC_KV_WRITE_PAIR: bool = True
     TPU_MLA_PACK_LATENT: bool = True
     TPU_PREFILL_QA_NORM_QUANT: bool = True
     TPU_MLA_DECODE_PROLOGUE: bool = False
@@ -1315,6 +1316,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Write decode-sized steps into both SparseCore-layout sparse-MLA caches
     # with one TensorCore kernel instead of two SparseCore offloads.
     "TPU_MLA_TC_KV_WRITER": env_bool("TPU_MLA_TC_KV_WRITER", default=False),
+    # Write a step's rows into both SparseCore-layout sparse-MLA caches with
+    # one SparseCore program (`scatter_rows_multi`) instead of one per cache.
+    # The second program otherwise waits for the first and adds a launch and
+    # an idle gap on every layer. Bit-identical caches.
+    "TPU_MLA_SC_KV_WRITE_PAIR": env_bool("TPU_MLA_SC_KV_WRITE_PAIR", default=True),
     # Sparse MLA: build the step's latent and RoPE key cache words straight from
     # the q/kv_a projection output in one kernel (kernels/mla/pack_latent.py)
     # instead of XLA's norm, rope, fp8 and byte-pack fusions. Bit-identical.
