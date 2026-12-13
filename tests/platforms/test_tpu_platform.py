@@ -571,6 +571,103 @@ class TestTpuPlatform:
         else:
             TpuPlatform.check_and_update_config(vllm_config)
 
+    @staticmethod
+    def _use_fp4_per_token_head(vllm_config):
+        """A dense, non-MLA model on the batched RPA (CUSTOM) backend with the
+        per-token FP4 KV cache: the setup `check_and_update_config` accepts."""
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        from vllm_torchtpu.kv_cache_dtypes import (
+            FP4_PER_TOKEN_HEAD,
+            register_kv_cache_dtypes,
+        )
+
+        register_kv_cache_dtypes()
+        vllm_config.cache_config.cache_dtype = FP4_PER_TOKEN_HEAD
+        vllm_config.attention_config.backend = AttentionBackendEnum.CUSTOM
+        vllm_config.model_config.use_mla = False
+        vllm_config.model_config.get_head_size = lambda: 128
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_fp4_per_token_head_accepts_a_supported_setup(
+        self, mock_prepare_env, mock_apply_patches, vllm_config, monkeypatch
+    ):
+        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+        self._use_fp4_per_token_head(vllm_config)
+
+        TpuPlatform.check_and_update_config(vllm_config)
+
+    @pytest.mark.parametrize(
+        ("setting", "match"),
+        [
+            ("flash_attn_backend", "Add --attention-backend CUSTOM"),
+            ("head_dim_64", "no head_dim==64 variant"),
+            ("one_head_dim_64_layer", "no head_dim==64 variant"),
+            ("mla", "not supported for MLA models"),
+            ("speculative_decoding", "does not support speculative decoding"),
+            ("hybrid_unified_pool", "does not fit the unified KV pool"),
+            ("decode_context_parallel", "Decode context parallelism"),
+            ("prefill_context_parallel", "Prefill context parallelism"),
+            ("block_major_kv", "VLLM_TPU_BLOCK_MAJOR_KV=1"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_fp4_per_token_head_rejects_unsupported_setups_at_startup(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+        setting,
+        match,
+    ):
+        """Each setup that cannot run the per-token FP4 KV cache fails in
+        `check_and_update_config`, before any weights load."""
+        from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+        from vllm.transformers_utils.model_arch_config_convertor import (
+            ModelArchConfigConvertorBase,
+        )
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+        self._use_fp4_per_token_head(vllm_config)
+        if setting == "flash_attn_backend":
+            vllm_config.attention_config.backend = AttentionBackendEnum.FLASH_ATTN
+        elif setting == "head_dim_64":
+            vllm_config.model_config.get_head_size = lambda: 64
+        elif setting == "one_head_dim_64_layer":
+            # get_head_size() reports the widest layer; one layer is 64-dim.
+            cfg = Gemma4TextConfig(
+                head_dim=64, global_head_dim=256, num_hidden_layers=6
+            )
+            vllm_config.model_config.get_head_size = lambda: 256
+            vllm_config.model_config.model_arch_config = ModelArchConfigConvertorBase(
+                cfg, cfg
+            ).convert()
+        elif setting == "mla":
+            vllm_config.model_config.use_mla = True
+        elif setting == "speculative_decoding":
+            vllm_config.speculative_config = MagicMock()
+        elif setting == "hybrid_unified_pool":
+            monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "1")
+            vllm_config.model_config.is_hybrid = True
+            vllm_config.model_config.architecture = "Qwen3_5ForConditionalGeneration"
+        elif setting == "decode_context_parallel":
+            vllm_config.parallel_config.decode_context_parallel_size = 2
+        elif setting == "prefill_context_parallel":
+            vllm_config.parallel_config.prefill_context_parallel_size = 2
+        elif setting == "block_major_kv":
+            monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
+
+        with pytest.raises(NotImplementedError, match=match):
+            TpuPlatform.check_and_update_config(vllm_config)
+
     @pytest.mark.parametrize("batched_rpa", [True, False])
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch(

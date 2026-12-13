@@ -76,8 +76,7 @@ _TPU_CACHE_DTYPE_TO_TORCH_DTYPE = {
     "fp8_ds_mla": torch.uint8,
     "int8": torch.int8,
     "uint8": torch.uint8,
-    # Per-token FP4 KV cache. Two e2m1 values per byte, plus
-    # the per-token scale bytes the batched RPA kernel stores in each row.
+    # Per-token FP4 KV cache: two e2m1 values per byte.
     FP4_PER_TOKEN_HEAD: torch.uint8,
 }
 

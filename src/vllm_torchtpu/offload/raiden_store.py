@@ -120,6 +120,7 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 from vllm_torchtpu import envs, rope_in_graph_flag
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
+from vllm_torchtpu.kv_cache_dtypes import FP4_PER_TOKEN_HEAD
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.block_major_layout import (
     BlockMajorContract,
@@ -1648,6 +1649,7 @@ def derive_offload_namespace(
       are stored with the target's.
     - Rotary mode: whether `tpu_rope_in_graph` is on, which changes the
       cos/sin values that rotate K before it is stored.
+    - Per-token FP4 scales: the scale dtype of a `fp4_per_token_head` cache.
 
     Returns:
         A 16-byte SHA-256 digest unique to this engine and layout configuration.
@@ -1710,6 +1712,16 @@ def derive_offload_namespace(
         # In-graph cos/sin are not bit-identical to the table, so K rotated in
         # one mode must not be loaded by an engine running the other.
         material_fields += ("tpu-raiden-offload-ns6-rope-in-graph",)
+    if vllm_config.cache_config.cache_dtype == FP4_PER_TOKEN_HEAD:
+        # bf16 and fp32 per-token scales pad to the same row bytes in the
+        # same uint8 pool, so the shape and dtype fields cannot tell them
+        # apart.
+        from vllm_torchtpu.layers.adapter.attention import _per_token_scale_dtype
+
+        material_fields += (
+            "tpu-raiden-offload-ns7-fp4-scale",
+            str(_per_token_scale_dtype()),
+        )
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 

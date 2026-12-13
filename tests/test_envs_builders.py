@@ -371,3 +371,38 @@ def test_lws_worker_index_env_parses_optional_nonnegative_int(monkeypatch):
         monkeypatch.setenv("LWS_WORKER_INDEX", bad_value)
         with pytest.raises(ValueError, match="LWS_WORKER_INDEX"):
             _ = envs.LWS_WORKER_INDEX
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, "bfloat16"),
+        ("bfloat16", "bfloat16"),
+        ("bf16", "bfloat16"),
+        ("BF16", "bfloat16"),
+        ("float32", "float32"),
+        ("fp32", "float32"),
+        ("Float32", "float32"),
+    ],
+)
+def test_per_token_scale_dtype_reads_one_canonical_name(monkeypatch, raw, expected):
+    """Each accepted spelling reads as "bfloat16" or "float32", so equivalent
+    settings give the same value everywhere it is used."""
+    from vllm_torchtpu import envs
+
+    monkeypatch.delitem(vars(envs), "TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE", raising=False)
+    if raw is None:
+        monkeypatch.delenv("TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE", raising=False)
+    else:
+        monkeypatch.setenv("TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE", raw)
+    assert expected == envs.TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE
+
+
+@pytest.mark.parametrize("raw", ["fp16", "float16", "fp8", ""])
+def test_per_token_scale_dtype_rejects_other_dtypes(monkeypatch, raw):
+    from vllm_torchtpu import envs
+
+    monkeypatch.delitem(vars(envs), "TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE", raising=False)
+    monkeypatch.setenv("TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE", raw)
+    with pytest.raises(ValueError, match="TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE"):
+        _ = envs.TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE

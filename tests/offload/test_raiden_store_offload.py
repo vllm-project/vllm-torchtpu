@@ -2815,6 +2815,43 @@ class TestNamespace(unittest.TestCase):
             ns, derive_offload_namespace(cfg(), **kwargs, rope_in_graph=True)
         )
 
+    def test_fp4_per_token_head_namespace_includes_the_scale_dtype(self):
+        """bf16 and fp32 per-token scales pad to the same row bytes in the same
+        uint8 pool, so only the scale dtype salt keeps their blocks apart."""
+        from vllm_torchtpu.offload.raiden_store import derive_offload_namespace
+
+        def namespace(cache_dtype, scale_dtype):
+            c = MagicMock()
+            c.model_config.model = "m"
+            c.model_config.revision = "r"
+            c.model_config.quantization = None
+            c.cache_config.prefix_caching_hash_algo = "sha256"
+            c.cache_config.cache_dtype = cache_dtype
+            with patch.dict(
+                os.environ, {"TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE": scale_dtype}
+            ):
+                return derive_offload_namespace(
+                    c,
+                    kernel_block_size=256,
+                    per_block_shape=(8, 24, 4, 256),
+                    kv_dtype="torch.uint8",
+                    device_block_size=256,
+                    world_size=8,
+                    num_kv_cache_groups=1,
+                    num_kv_cache_tensors=48,
+                )
+
+        fp4_bf16 = namespace("fp4_per_token_head", "bfloat16")
+        self.assertNotEqual(fp4_bf16, namespace("fp4_per_token_head", "float32"))
+        # Aliases of one scale dtype share a namespace.
+        self.assertEqual(fp4_bf16, namespace("fp4_per_token_head", "bf16"))
+        self.assertEqual(
+            namespace("fp4_per_token_head", "float32"),
+            namespace("fp4_per_token_head", "fp32"),
+        )
+        # Other cache dtypes ignore the knob, so their namespaces are unchanged.
+        self.assertEqual(namespace("fp8", "bfloat16"), namespace("fp8", "float32"))
+
     def test_namespace_is_salted_only_when_a_group_is_not_offloaded(self):
         from vllm_torchtpu.offload.raiden_store import derive_offload_namespace
 

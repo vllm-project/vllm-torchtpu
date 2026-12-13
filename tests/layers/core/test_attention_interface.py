@@ -253,6 +253,60 @@ class ShardedRaggedPagedAttentionValidationTest(parameterized.TestCase):
                 sm_scale=1.0,
             )
 
+    @parameterized.named_parameters(
+        ("k_scale_only", True, False, True),
+        ("no_dtype", True, True, False),
+    )
+    def test_per_token_scales_must_come_together(self, k_scale, v_scale, dtype):
+        """The per-token FP4 path needs both scale arrays and their dtype;
+        passing only some of them raises instead of running unscaled."""
+        q = jnp.zeros((4, 2, 128))
+        scale = jnp.ones((4, 2, 1), jnp.bfloat16)
+        rows = jnp.zeros((1,), jnp.int32)
+
+        with self.assertRaisesRegex(ValueError, "together"):
+            attention_interface.sharded_ragged_paged_attention(
+                None,  # mesh: unused before the raise
+                q,
+                q,
+                q,
+                jnp.zeros((1,)),  # kv_cache: unused before the raise
+                rows,
+                rows,
+                rows,
+                jnp.zeros((3,), jnp.int32),
+                None,
+                sm_scale=1.0,
+                rpa_func=lambda *_, **__: None,
+                dynamic_k_scale=scale if k_scale else None,
+                dynamic_v_scale=scale if v_scale else None,
+                per_token_scale_dtype=jnp.bfloat16 if dtype else None,
+            )
+
+    def test_per_token_scales_need_the_batched_kernel(self):
+        """head_dim 64 runs the hd64 kernel, which takes no per-token scales."""
+        q = jnp.zeros((4, 2, 64))
+        scale = jnp.ones((4, 2, 1), jnp.bfloat16)
+        rows = jnp.zeros((1,), jnp.int32)
+
+        with self.assertRaisesRegex(NotImplementedError, "head_dim==64"):
+            attention_interface.sharded_ragged_paged_attention(
+                None,
+                q,
+                q,
+                q,
+                jnp.zeros((1,)),
+                rows,  # kv_lens: one sequence
+                rows,  # page_indices
+                jnp.zeros((2,), jnp.int32),  # cu_q_lens: one sequence + 1
+                jnp.zeros((3,), jnp.int32),
+                None,
+                sm_scale=1.0,
+                dynamic_k_scale=scale,
+                dynamic_v_scale=scale,
+                per_token_scale_dtype=jnp.bfloat16,
+            )
+
 
 class LiveRowsReachTheKernelTest(parameterized.TestCase):
     """An 8-token step out of 16 request rows: the kernels that scalar-prefetch

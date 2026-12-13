@@ -155,7 +155,6 @@ if TYPE_CHECKING:
     USE_RPA_PIPELINED_DMA_STAGING: bool = False
     USE_PIPELINED_DMA_STAGING: bool = False
     VLLM_TPU_BLOCK_MAJOR_KV: bool = False
-    # The dtype of the per-token scale factors.
     TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE: str = "bfloat16"
     TPU_EVICT_WEIGHTS_PAGE_CACHE: bool = False
     RUNAI_STREAMER_MEMORY_LIMIT: int | None = None
@@ -454,6 +453,19 @@ def env_positive_int_or_none(env_name: str) -> Callable[[], int | None]:
         return value
 
     return _get_positive_int_or_none_env
+
+
+def _per_token_scale_dtype_env() -> str:
+    """TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE as "bfloat16" or "float32", so the
+    accepted aliases ("bf16", "fp32") read the same everywhere."""
+    value = env_with_choices(
+        "TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE",
+        "bfloat16",
+        ["bfloat16", "bf16", "float32", "fp32"],
+        case_sensitive=False,
+    )()
+    assert value is not None
+    return "float32" if value.lower() in ("float32", "fp32") else "bfloat16"
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
@@ -1132,12 +1144,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Dtype of the per-token scale stored next to each token's packed FP4 K/V
     # when --kv-cache-dtype fp4_per_token_head is used with the batched RPA
     # (CUSTOM) backend.
-    "TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE": env_with_choices(
-        "TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE",
-        "bfloat16",
-        ["bfloat16", "bf16", "float32", "fp32"],
-        case_sensitive=False,
-    ),
+    "TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE": _per_token_scale_dtype_env,
     # With DefaultModelLoader (dense and MoE models), evict the host page cache
     # of the checkpoint weight files (posix_fadvise DONTNEED) once the runner
     # has loaded every model (target and draft). The ranks of this engine's

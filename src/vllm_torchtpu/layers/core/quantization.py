@@ -520,35 +520,49 @@ def fp4_indices_to_float(indices: torch.Tensor) -> torch.Tensor:
 # Largest magnitude representable in FP4 e2m1.
 FP4_E2M1_MAX = 6.0
 
-# Midpoints between adjacent FP4 e2m1 magnitudes (0, .5, 1, 1.5, 2, 3, 4, 6),
-# each paired with the comparison that reproduces round-to-nearest-even on an
-# exact tie: ``True`` means a strict ``>`` because the lower neighbour has the
-# even significand, ``False`` means ``>=``. Counting how many midpoints a
-# magnitude is past gives its index 0-7; see `_quantize_to_fp4_per_token`.
-_FP4_E2M1_MIDPOINTS = (
-    (0.25, True),
-    (0.75, False),
-    (1.25, True),
-    (1.75, False),
-    (2.5, True),
-    (3.5, False),
-    (5.0, True),
+# Every FP4 e2m1 magnitude, in ascending order, paired with whether it wins a
+# tie: a magnitude exactly halfway between two neighbours rounds to the one
+# marked ``True``. A magnitude's position here is the low 3 bits of its e2m1
+# code (bit 3 is the sign). By convention, the winning value is always the one
+# with an even least significant bit, which can be determined by noting that
+# 0.0 has an LSB of 0, and alternating upward. The tiebreaking is done so that
+# this quantization scheme matches the hardware float4_e2m1fn cast.
+_FP4_E2M1_MAGNITUDES = (
+    (0.0, True),
+    (0.5, False),
+    (1.0, True),
+    (1.5, False),
+    (2.0, True),
+    (3.0, False),
+    (4.0, True),
+    (6.0, False),
 )
+
+
+def _fp4_e2m1_midpoints() -> tuple[tuple[float, bool], ...]:
+    """The midpoint between each FP4 bucket, paired with whether the
+    right side of the bucket should win a tie there (so a True next to a
+    given midpoint means a magnitude exactly on that midpoint rounds up to the
+    upper neighbour, and a False means it rounds down to the lower one)."""
+    midpoints = []
+    for i in range(1, len(_FP4_E2M1_MAGNITUDES)):
+        lower, _ = _FP4_E2M1_MAGNITUDES[i - 1]
+        upper, upper_wins_tie = _FP4_E2M1_MAGNITUDES[i]
+        midpoints.append(((lower + upper) / 2, upper_wins_tie))
+    return tuple(midpoints)
+
+
+_FP4_E2M1_MIDPOINTS = _fp4_e2m1_midpoints()
 
 
 def _quantize_to_fp4_per_token(
     tensor: torch.Tensor, scale_dtype: torch.dtype
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-token FP4 quantization of the trailing axis.
+    """Per-token FP4 quantization of the trailing axis, used for KV-cache quantization.
 
     Returns packed uint8 ``[..., head_dim // 2]`` (two e2m1 values per byte, in
     `pack_fp4_indices` order) and the per-token scale ``[..., 1]`` in
     `scale_dtype`.
-
-    The e2m1 index table is sorted by magnitude then sign, so an index is
-    ``magnitude_index | (sign << 3)``, and the magnitude index is how many of
-    the seven midpoints the value is past. Rounding matches the hardware
-    ``float4_e2m1fn`` cast the batched RPA kernel reads back with.
     """
     if tensor.shape[-1] % 2:
         raise ValueError(f"FP4 packing needs an even head_dim, got {tensor.shape[-1]}")
@@ -559,12 +573,20 @@ def _quantize_to_fp4_per_token(
     )
     scaled = tensor.to(torch.float32) * _safe_inverse_scale(scale)
 
-    # Unrolled at trace time into seven elementwise compares; no control flow.
+    # Quantization works here by finding the bucket that the scaled value (magnitude
+    # only) fits within, and then taking the index of that bucket. This can be done by
+    # comparing the scaled value with the midpoints of each bucket, and adding
+    # 1 for every midpoint that it exceeds. This is implemented below.
     magnitude = scaled.abs()
     indices = torch.zeros_like(magnitude, dtype=torch.uint8)
-    for midpoint, strict in _FP4_E2M1_MIDPOINTS:
-        past = magnitude > midpoint if strict else magnitude >= midpoint
-        indices += past.to(torch.uint8)
+    for midpoint, upper_wins_tie in _FP4_E2M1_MIDPOINTS:
+        # If we are greater than this bucket, or if we are equal and this is a rounding
+        # up bucket, then add one to the index.
+        greater_than = (magnitude > midpoint) | (
+            (magnitude == midpoint) & upper_wins_tie
+        )
+        indices += greater_than.to(torch.uint8)
+    # Negative indexes should all have a '1' as their most significant bit.
     indices |= (scaled < 0).to(torch.uint8) << 3
     return pack_fp4_indices(indices), scale.to(scale_dtype)
 
