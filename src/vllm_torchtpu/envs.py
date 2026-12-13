@@ -3086,7 +3086,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ranks' partials in one Pallas call (`msa_dcp_merge_rh`: a recursive-
     # halving reduce-scatter that LSE-merges in f32 at each hop and unrotates
     # the owned heads), ahead of the all-to-all and reduce-scatter merges.
-    # Not bitwise with either. 0 = off.
+    # Not bitwise with either, except steps of up to
+    # `msa_dcp_merge_rh.DIRECT_MAX_TOKENS` rows, which merge in one hop with
+    # the all-to-all merge's bits. 0 = off.
     "TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS", 512
     ),

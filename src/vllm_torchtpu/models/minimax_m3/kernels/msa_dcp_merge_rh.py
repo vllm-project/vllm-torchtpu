@@ -39,6 +39,10 @@ about half the ICI bytes of bf16 (`wire_bytes`); "bf16" for steps whose
 rows do not tile int8 (multiples of 32) or are latency bound. Every merge
 is in f32; the result is rounded to bf16 once before the unrotation, as
 the XLA path rounds it. A token no rank attended (every LSE -inf) gets 0.
+
+Steps of up to `DIRECT_MAX_TOKENS` rows are latency bound: they merge in one
+hop instead (`_call_direct`), every core sending each other core the raw
+partials of that core's head block, with the all-to-all merge's arithmetic.
 """
 
 import functools
@@ -77,6 +81,9 @@ EST_US_PER_MIB = 3.0
 # 12.36, T192 16.98 -> 15.34, T256 18.27 -> 17.22, T512 29.06 -> 29.07; bf16 T16
 # 9.80 -> 9.68, T48 11.86 -> 11.19, T128 15.89 -> 15.75, T192 21.50 -> 22.06.
 _BF16_PARTS_MAX_TOKENS = 128
+# Steps of at most this many rows merge in one hop (`_call_direct`) instead of
+# the tree's three.
+DIRECT_MAX_TOKENS = 16
 
 
 def layout_table(devices) -> np.ndarray:
@@ -378,6 +385,107 @@ def _call(num_heads: int, num_tokens: int, head_dim: int, wire: str, parts: int,
     )
 
 
+@functools.cache
+def _call_direct(num_heads: int, num_tokens: int, head_dim: int, axis: str,
+                 interpret: bool, estimate: bool = False):
+    """`merge` of a small step in one hop: every core sends each other core
+    the raw bf16 partials and f32 LSEs of that core's head block, then
+    merges the 8 partials of its own block in f32 and unrotates them, with
+    `msa_dcp.merge_partials`' arithmetic (the all-to-all merge's bits)."""
+    local = num_heads // DCP
+    T, D = num_tokens, head_dim
+    tp = _padded(T)
+    rows = DCP * local  # weight rows: rank r's head h at r * local + h
+
+    def device(d):
+        return d if interpret else {axis: d}
+
+    def kernel(rank_ref, o_hbm, lse_hbm, had_ref, y_ref, part_o, part_l, fac_ref,
+               load_sem, send_sem, recv_sem):
+        me = rank_ref[0]
+        mine = pl.ds(pl.multiple_of(me * local, local), local)
+        own = [pltpu.make_async_copy(o_hbm.at[mine], part_o.at[me], load_sem.at[0]),
+               pltpu.make_async_copy(lse_hbm.at[mine], part_l.at[me], load_sem.at[1])]
+        for c in own:
+            c.start()
+
+        barrier = pltpu.get_barrier_semaphore()
+        peers = [jax.lax.rem(me + j, DCP) for j in range(1, DCP)]
+        for d in peers:
+            pl.semaphore_signal(barrier, inc=1, device_id=device(d),
+                                device_id_type=pl.DeviceIdType.MESH)
+        pl.semaphore_wait(barrier, DCP - 1)
+
+        sends = []
+        for j, d in enumerate(peers):
+            theirs = pl.ds(pl.multiple_of(d * local, local), local)
+            for n, (src, dst) in enumerate(((o_hbm, part_o), (lse_hbm, part_l))):
+                c = pltpu.make_async_remote_copy(
+                    src.at[theirs], dst.at[me], send_sem.at[j, n], recv_sem.at[me, n],
+                    device_id=device(d), device_id_type=pl.DeviceIdType.MESH)
+                c.start()
+                sends.append(c)
+        for c in own:
+            c.wait()
+        for d in peers:  # d's partials land in slot d
+            for n, dst in enumerate((part_o, part_l)):
+                pltpu.make_async_copy(dst.at[d], dst.at[d], recv_sem.at[d, n]).wait()
+
+        # `msa_dcp._merge_partials_kernel`'s arithmetic (keep the two in step).
+        lse = part_l[...]  # [DCP, local, T]
+        peak = jnp.max(lse, axis=0)
+        peak = jnp.where(jnp.isinf(peak), 0.0, peak)
+        total = peak + jnp.log(jnp.sum(jnp.exp(lse - peak[None]), axis=0))
+        weight = jnp.exp(lse - total[None])
+        weight = jnp.where(weight > 0, weight, 0.0)  # NaN (no rank attended) -> 0
+        fac_ref[:, :T] = weight.reshape(rows, T)
+        fac = fac_ref[...].T  # [tp, rows]: a weight column per (rank, head)
+        hadamard = had_ref[...]
+        for h in range(local):
+            merged = None
+            for r in range(DCP):
+                # A rank that attended nothing for a token wrote a zero
+                # partial, never NaN: a plain product.
+                col = r * local + h
+                term = part_o[r, h].astype(F32) * fac[:T, col:col + 1]
+                merged = term if merged is None else merged + term
+            o = jnp.dot(merged.astype(BF16), hadamard, preferred_element_type=F32)
+            y_ref[:, h * D:(h + 1) * D] = (o * (1.0 / D)).astype(BF16)
+        for c in sends:
+            c.wait_send()
+
+    scratch = [
+        pltpu.VMEM((DCP, local, T, D), BF16),  # every rank's partials of my heads
+        pltpu.VMEM((DCP, local, T), F32),  # and their LSEs
+        pltpu.VMEM((rows, tp), F32),  # fac_ref: weight rows
+        pltpu.SemaphoreType.DMA((2,)),  # own loads
+        pltpu.SemaphoreType.DMA((DCP - 1, 2)),  # sends
+        pltpu.SemaphoreType.DMA((DCP, 2)),  # receives, by source rank
+    ]
+    any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    vmem_bytes = (DCP * local * T * (D * 2 + 4) + rows * tp * 4 + tp * rows * 4
+                  + T * local * D * 2 + D * D * 2)
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((T, local * D), BF16),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[any_spec, any_spec, vmem],
+            out_specs=vmem,
+            scratch_shapes=scratch,
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=2 * vmem_bytes + (4 << 20),
+        ),
+        # The tree's fit still holds roughly: 8.3 us a 16-row call (8-TC bench).
+        cost_estimate=cost_estimate(num_heads, T, D) if estimate else None,
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="minimax_m3_msa_dcp_merge_direct",
+    )
+
+
 def default_parts(wire: str, num_tokens: int) -> int:
     """`merge`'s head parts: the two halves of a rank's head block, so one
     half's hop overlaps the other's merge, except on the bf16 wire past
@@ -395,7 +503,8 @@ def merge(out: jax.Array, lse: jax.Array, rank: jax.Array, table: np.ndarray, ax
     `msa_sparse_attention_lse` writes them), unrotated, ``[T, H / 8, D]`` bf16. Needs `supported`.
     `parts` (dividing H / 8; `default_parts` when None): head groups that go
     on to the next hop one at a time, so a group's transfer overlaps the next
-    group's merge (same values)."""
+    group's merge (same values). Steps of up to `DIRECT_MAX_TOKENS` rows merge
+    in one hop (`_call_direct`), whatever `wire`, `parts` and `table`."""
     num_heads, num_tokens, head_dim = out.shape
     if parts is None:
         parts = default_parts(wire, num_tokens)
@@ -406,7 +515,12 @@ def merge(out: jax.Array, lse: jax.Array, rank: jax.Array, table: np.ndarray, ax
     from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
 
     hadamard = jnp.asarray(msa_fp4.hadamard(head_dim).T, BF16)
+    rank = jnp.asarray(rank, jnp.int32).reshape(1)
+    if num_tokens <= DIRECT_MAX_TOKENS:
+        y = _call_direct(num_heads, num_tokens, head_dim, axis, interpret, estimate)(
+            rank, out.astype(BF16), lse.astype(F32), hadamard)
+        return y.reshape(num_tokens, num_heads // DCP, head_dim)
     y = _call(num_heads, num_tokens, head_dim, wire, parts, axis, interpret, estimate)(
-        jnp.asarray(rank, jnp.int32).reshape(1), jnp.asarray(table, jnp.int32),
-        out.astype(BF16), lse.astype(F32), hadamard)
+        rank, jnp.asarray(table, jnp.int32), out.astype(BF16), lse.astype(F32),
+        hadamard)
     return y.reshape(num_tokens, num_heads // DCP, head_dim)

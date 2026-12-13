@@ -87,9 +87,10 @@ def _reference(o, lse):
     [(32, "i8", ORDERS[0], 1), (16, "bf16", ORDERS[1], 2), (64, "bf16", ORDERS[0], 4),
      (96, "i8", ORDERS[1], 2)],
 )
-def test_merge_matches_reference(num_tokens, wire, order, parts):
+def test_merge_matches_reference(monkeypatch, num_tokens, wire, order, parts):
     if len(jax.devices()) < N:
         pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    monkeypatch.setattr(rhm, "DIRECT_MAX_TOKENS", 0)  # the tree at every size
     rhm._call.cache_clear()
     tab = rhm.layout_table(_devices(order))
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
@@ -117,11 +118,12 @@ def test_merge_matches_reference(num_tokens, wire, order, parts):
 
 
 @pytest.mark.parametrize("num_tokens,wire", [(16, "bf16"), (32, "i8"), (128, "i8")])
-def test_merge_parts_same_bits(num_tokens, wire):
+def test_merge_parts_same_bits(monkeypatch, num_tokens, wire):
     """Head parts change when a part goes on to the next hop, not its values:
     the default parts and four parts give the bits of one part."""
     if len(jax.devices()) < N:
         pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    monkeypatch.setattr(rhm, "DIRECT_MAX_TOKENS", 0)  # the tree at every size
     tab = rhm.layout_table(_devices(ORDERS[0]))
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
     o, lse = _inputs(num_tokens)
@@ -170,3 +172,41 @@ def test_merge_rh_table_layouts(monkeypatch):
     assert msa_dcp_heads.merge_rh_table(one_core, N) is None
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS", 0, raising=False)
     assert msa_dcp_heads.merge_rh_table(devs, N) is None
+
+
+@pytest.mark.parametrize(
+    "num_tokens,order", [(16, ORDERS[0]), (32, ORDERS[1]), (64, ORDERS[0])]
+)
+def test_direct_merge_same_bits_as_all_to_all(monkeypatch, num_tokens, order):
+    """Steps of up to `DIRECT_MAX_TOKENS` rows merge in one hop: the bits of
+    the all-to-all merge (`msa_dcp_heads._merge_partials_a2a`), close to the
+    float64 merge (also at 32 / 64 rows, past the default limit)."""
+    if len(jax.devices()) < N:
+        pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads
+
+    limit = max(rhm.DIRECT_MAX_TOKENS, num_tokens)
+    monkeypatch.setattr(rhm, "DIRECT_MAX_TOKENS", limit)
+    rhm._call_direct.cache_clear()
+    tab = rhm.layout_table(_devices(order))
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+
+    def run(merge):
+        f = jax.jit(jax.shard_map(merge, mesh=mesh, in_specs=(P("x"),) * 3,
+                                  out_specs=P("x"), check_vma=False))
+        ranks = jnp.arange(N, dtype=jnp.int32)
+        got = f(jnp.asarray(o, jnp.bfloat16), jnp.asarray(lse), ranks)
+        return np.asarray(got.astype(jnp.float32))
+
+    o, lse = _inputs(num_tokens, seed=num_tokens)
+    direct = run(lambda o, lse, rank: rhm.merge(
+        o[0], lse[0], rank, tab, "x", wire="bf16", interpret=True)[None])
+    a2a = run(lambda o, lse, rank: msa_dcp_heads._merge_partials_a2a(
+        o[0], lse[0], "x", interpret=True)[None])
+    np.testing.assert_array_equal(direct, a2a)
+    got = direct.transpose(1, 0, 2, 3).reshape(num_tokens, H, D)
+    ref = _reference(o, lse)
+    assert (got[5] == 0).all()
+    norm = np.linalg.norm(ref, axis=-1)
+    err = np.linalg.norm(got - ref, axis=-1) / np.maximum(norm, 1e-30)
+    assert err[norm > 0].max() < 8e-3, err[norm > 0].max()
