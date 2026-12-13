@@ -607,8 +607,11 @@ def sparsecore_topk(
             scheduling_group_id=stage2_scheduling_group_id,
         )
 
-    # Map candidate slots back to original column indices
-    safe_slots = jnp.maximum(final_cand_slots, 0)
+    # Map candidate slots back to original column indices. XLA offloads this
+    # take to a SparseCore gather, which serializes on repeated indices, so
+    # pad slots (all of an empty row's) read distinct columns, then drop out.
+    spread = jnp.arange(k, dtype=jnp.int32) % (p * k_p)
+    safe_slots = jnp.where(final_cand_slots >= 0, final_cand_slots, spread[None, :])
     final_indices = jnp.take_along_axis(global_cand_indices, safe_slots, axis=1)
     final_indices = jnp.where(final_cand_slots >= 0, final_indices, -1)
 
