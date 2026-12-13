@@ -683,8 +683,6 @@ def attend_pages(
     halves = _halves(kv_cache.shape[1:], dcp // head_ranks)
     page_rows = page_size * words
     rows = q_block * num_heads
-    # Word rows of the window; each holds `halves` keys.
-    keys = num_cols * page_rows
     bits = jax.dtypes.itemsize_bits(kv_cache.dtype)
     # 8- and 16-bit caches (`_halves`) hold bf16-exact values: QK^T takes them
     # as bf16 with the scales applied to the f32 products; PV stays f32 (P is
@@ -821,7 +819,7 @@ def attend_pages(
 
         def attend(nc=num_cols):
             """Attention over the request's first ``nc`` window pages."""
-            keys = nc * page_rows
+            keys = nc * page_rows  # word rows of the window; each holds `halves` keys
             cache_len = cache_ref[r]
             col = jax.lax.broadcasted_iota(jnp.int32, (1, keys), 1)
             row_k = jax.lax.broadcasted_iota(jnp.int32, (keys, 1), 0)
