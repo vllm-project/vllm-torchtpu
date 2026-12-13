@@ -51,11 +51,20 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.collectives import tp_all_reduce
 from vllm_torchtpu.kernels.router_topk import NEG
 
 _LANES = 128
 # Tokens per call: the [experts, tokens] working arrays stay a few vregs.
 MAX_TOKENS = 512
+# Calls of at most this many tokens state their duration to XLA
+# (`cost_estimate`): ~1.8 us + 4 ns/token, fitted on tpu7x profiles. On the
+# decode microbenchmark it let XLA hide weight prefetches under the call at
+# 16..96 tokens; above 128 it moved others into view (a 2 us copy-done per
+# MoE layer at 352 tokens), so larger calls stay unestimated.
+EST_MAX_TOKENS = 128
+EST_FIXED_US = 1.8
+EST_US_PER_TOKEN = 0.004
 # Up to this many tokens the router matmul streams the gate through the MXU
 # against the rows (scores come out [E, T], no transpose); above it the rows
 # stream against the gate. The same products and sums either way (bitwise
@@ -72,6 +81,19 @@ def supported(num_tokens: int, num_experts: int, topk: int) -> bool:
         and num_tokens % 8 == 0
         and num_experts == _LANES
         and topk == 4
+    )
+
+
+def cost_estimate(num_tokens: int, hidden: int, router: bool) -> pl.CostEstimate:
+    """The call's expected duration, stated as flops (XLA times a custom call
+    by its flops alone; `tp_all_reduce.cost_estimate`). Without it the call
+    looks free to memory-space assignment."""
+    us = EST_FIXED_US + EST_US_PER_TOKEN * num_tokens
+    return pl.CostEstimate(
+        flops=int(us * tp_all_reduce.PEAK_FLOPS_PER_US),
+        transcendentals=0,
+        bytes_accessed=num_tokens * (hidden * 2 if router else _LANES * 4)
+        + (_LANES * hidden * 2 if router else 0),
     )
 
 
@@ -398,6 +420,9 @@ def route_select(
         in_specs=in_specs,
         out_specs=tuple(out_specs),
         scratch_shapes=scratch,
+        cost_estimate=(
+            cost_estimate(t, logits.shape[1], router) if t <= EST_MAX_TOKENS else None
+        ),
         interpret=interpret,
         name="moe_route_select",
     )(*args)
