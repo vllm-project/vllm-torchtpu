@@ -5430,7 +5430,9 @@ def _qkva_weight(h: int, seed: int) -> jax.Array:
 
 @pytest.mark.tpu_test
 @pytest.mark.multichip
-@pytest.mark.parametrize("rows", [4, 8, 16])
+# The kernel's smallest row bucket is 16 (the adapter pads smaller decode
+# buckets to it; test_next_qkva_op_body_matches_moe_then_norm_qkva covers those).
+@pytest.mark.parametrize("rows", [16])
 def test_qkva_prefetch_keeps_y_and_returns_the_slabs(rows: int):
     """TPU_GLMMK_S5A_PREFETCH_QKVA: with pf_qkva_slabs the dense call's y is
     the plain call's bit for bit, and w_res holds the next layer's first
