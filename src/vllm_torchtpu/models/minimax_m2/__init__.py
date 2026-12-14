@@ -16,3 +16,25 @@
 Import-free: vLLM registers `MiniMaxM2ForCausalLM` itself, and `patch.py`
 installs the TPU QK norm when that architecture loads.
 """
+
+# The QK-norm patch, declared here so the directory owns its registration.
+_PATCH_TARGET = "vllm_torchtpu.models.minimax_m2.patch:maybe_patch_minimax_m2"
+
+
+def register() -> None:
+    """Add `patch.py`'s callback to the TPU patch registry, once per process.
+
+    It runs at plugin load, before the `platform_activation` and `model_load`
+    stages that apply it; `patch_registry` imports only the standard library.
+    """
+    from vllm_torchtpu import patch_registry
+
+    if any(p.target == _PATCH_TARGET for p in patch_registry.PATCHES):
+        return
+    patch = patch_registry.Patch(
+        _PATCH_TARGET, ("platform_activation", "model_load"), model_config=True
+    )
+    # `apply()` reads the module's PATCHES on every call. The shared literal is
+    # inferred as a fixed-length tuple, hence the ignore.
+    patches = (*patch_registry.PATCHES, patch)
+    patch_registry.PATCHES = patches  # pyrefly: ignore[bad-assignment]

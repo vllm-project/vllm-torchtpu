@@ -120,3 +120,19 @@ def test_patch_installs_only_for_minimax_m2(monkeypatch):
     minimax = SimpleNamespace(architecture="MiniMaxM2ForCausalLM")
     assert patch.maybe_patch_minimax_m2(minimax) is None
     assert rms_norm_tp.MiniMaxText01RMSNormTP.forward_qkv is qk_norm.forward_qkv
+
+
+def test_register_adds_the_patch_once(monkeypatch):
+    from vllm_torchtpu import patch_registry
+    from vllm_torchtpu.models import minimax_m2
+
+    monkeypatch.setattr(patch_registry, "PATCHES", patch_registry.PATCHES)
+    minimax_m2.register()
+    minimax_m2.register()
+
+    entries = [
+        p for p in patch_registry.PATCHES if p.target == minimax_m2._PATCH_TARGET
+    ]
+    assert len(entries) == 1
+    assert entries[0].stages == ("platform_activation", "model_load")
+    assert entries[0].model_config is True

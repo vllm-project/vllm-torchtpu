@@ -11,7 +11,8 @@ TPU support for the `MiniMaxM2ForCausalLM` architecture
   `minimax_qk_norm_fusion` op (CUDA / Triton kernels), so the compiled TPU
   graph lowers it.
 - `patch.py`: installs `qk_norm.forward_qkv` when the architecture loads
-  (`platform_activation`, `model_load`).
+  (`platform_activation`, `model_load`). `register()` in `__init__.py` adds it
+  to the TPU patch registry at plugin load.
 - `variants.py`, `plans.py`, `validation/plan_snapshots/`: the supported
   checkpoints and their parallel plans as plain data, each plan equal to its
   snapshot. The server does not read them; they record the reviewed serving
