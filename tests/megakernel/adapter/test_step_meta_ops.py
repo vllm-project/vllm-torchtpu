@@ -17,13 +17,20 @@ and traces under Dynamo `fullgraph=True`."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
 
-from vllm_torchtpu.megakernel.adapter.step_meta_ops import TorchStepMetaOps
-from vllm_torchtpu.megakernel.core.runtime import JaxStepMetaOps, pack_step_meta
+# Through the adapter package, so its lazy export is exercised.
+from vllm_torchtpu.megakernel.adapter import TorchStepMetaOps
+from vllm_torchtpu.megakernel.core.runtime import (
+    JaxStepMetaOps,
+    StepMetaOps,
+    pack_step_meta,
+)
 
 _TORCH_OPS = TorchStepMetaOps()
 
@@ -170,12 +177,9 @@ def _ref_pack(
     return ids_b, pos_b, pt_b, ckpt_b, roff_b
 
 
-def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
-    """`pack_step_meta` over `TorchStepMetaOps` and over `JaxStepMetaOps` is
-    bitwise equal to a plain-torch reference across decode / verify buckets,
-    1-D and M-RoPE positions, 1-D and 2-D block tables, read offsets and 1-D /
-    2-D checkpoint indices; the torch path traces with Dynamo `fullgraph=True`."""
-    jax_ops = JaxStepMetaOps()
+def _groups() -> SimpleNamespace:
+    """Three recurrent groups' state / checkpoint / read-offset tensors and
+    block tables, shared by the parity and the compile tests."""
     max_pages_per_seq = 4
     num_req_rows = 6
 
@@ -217,6 +221,38 @@ def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
     ).reshape(num_req_rows, max_pages_per_seq)
     bt_1d_req_blocks = torch.arange(50, 50 + num_req_rows * 2, dtype=torch.int32)
     bt_1d_max_pages = torch.arange(80, 80 + 5 * max_pages_per_seq, dtype=torch.int32)
+    return SimpleNamespace(
+        max_pages_per_seq=max_pages_per_seq,
+        s0=s0,
+        s1=s1,
+        s2=s2,
+        c0_2d=c0_2d,
+        c1_2d=c1_2d,
+        c2_2d=c2_2d,
+        roff_pos=roff_pos,
+        roff_neg=roff_neg,
+        bt_2d=bt_2d,
+        bt_1d_req_blocks=bt_1d_req_blocks,
+        bt_1d_max_pages=bt_1d_max_pages,
+    )
+
+
+def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
+    """`pack_step_meta` over `TorchStepMetaOps` and over `JaxStepMetaOps` is
+    bitwise equal to a plain-torch reference across decode / verify buckets,
+    1-D and M-RoPE positions, 1-D and 2-D block tables, read offsets and 1-D /
+    2-D checkpoint indices."""
+    jax_ops = JaxStepMetaOps()
+    g = _groups()
+    max_pages_per_seq = g.max_pages_per_seq
+    s0, s1, s2 = g.s0, g.s1, g.s2
+    c0_2d, c1_2d, c2_2d = g.c0_2d, g.c1_2d, g.c2_2d
+    roff_pos, roff_neg = g.roff_pos, g.roff_neg
+    bt_2d, bt_1d_req_blocks, bt_1d_max_pages = (
+        g.bt_2d,
+        g.bt_1d_req_blocks,
+        g.bt_1d_max_pages,
+    )
     s0_j, s1_j, s2_j = (
         jnp.asarray(s0.numpy()),
         jnp.asarray(s1.numpy()),
@@ -243,7 +279,8 @@ def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
             ids_in = torch.arange(100, 100 + raw_tok_len, dtype=torch.int32)
             ids_j = jnp.asarray(ids_in.numpy())
             pos_1d = torch.arange(200, 200 + raw_tok_len, dtype=torch.int32)
-            pos_mrope = torch.stack([pos_1d, pos_1d, pos_1d], dim=0)
+            # Distinct rows, so only row 0 (the text positions) can match.
+            pos_mrope = torch.stack([pos_1d, pos_1d + 100, pos_1d + 200], dim=0)
             for pos_in, pos_j in (
                 (pos_1d, jnp.asarray(pos_1d.numpy())),
                 (pos_mrope, jnp.asarray(pos_mrope.numpy())),
@@ -345,51 +382,6 @@ def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
                                 for r_t, m_j in zip(ref_out, meta_jax, strict=True):
                                     assert np.array_equal(r_t.numpy(), np.asarray(m_j))
 
-    # Verify Dynamo traces _pack_torch with fullgraph=True, dynamic=False
-    compiled_fn = torch.compile(
-        _pack_torch, backend="eager", fullgraph=True, dynamic=False
-    )
-    comp_out = compiled_fn(
-        torch.arange(10, 18, dtype=torch.int32),
-        torch.arange(20, 28, dtype=torch.int32),
-        bt_2d,
-        s0,
-        c0_2d,
-        roff_neg,
-        s1,
-        c1_2d,
-        roff_neg,
-        s2,
-        c2_2d,
-        roff_neg,
-        8,
-        4,
-        max_pages_per_seq,
-        True,
-        True,
-    )
-    eager_out = _ref_pack(
-        torch.arange(10, 18, dtype=torch.int32),
-        torch.arange(20, 28, dtype=torch.int32),
-        bt_2d,
-        s0,
-        c0_2d,
-        roff_neg,
-        s1,
-        c1_2d,
-        roff_neg,
-        s2,
-        c2_2d,
-        roff_neg,
-        8,
-        4,
-        max_pages_per_seq,
-        True,
-        True,
-    )
-    for c_t, e_t in zip(comp_out, eager_out, strict=True):
-        assert torch.equal(c_t, e_t)
-
     # Extra edge cases: int64 inputs, PAD_SLOT_ID = -1 in s/c, slot beyond
     # r_raw.numel()-1, and 2-D ckpt narrower than T (shape=(6, 2) at T=4).
     s_edge = torch.tensor([1, -1, 999, 8, -1, 12], dtype=torch.int64)
@@ -490,20 +482,17 @@ def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
 
 def test_duplicate_write_slots_checked_only_under_validate() -> None:
     """`TorchStepMetaOps` declares the `StepMetaOps` distinct-slot check, and
-    `pack_step_meta` runs it only with `validate=True` (on CPU tensors)."""
-    from vllm_torchtpu.megakernel.core.runtime import StepMetaOps
-
+    `pack_step_meta` runs it only with `validate=True`."""
     assert isinstance(_TORCH_OPS, StepMetaOps)
     s = torch.tensor([1, 2], dtype=torch.int32)
-    c_dup = torch.tensor([[3, 3], [4, 5]], dtype=torch.int32)
     r = torch.zeros((4,), dtype=torch.int32)
 
-    def pack(validate: bool) -> torch.Tensor:
+    def pack(validate: bool, c_2d: torch.Tensor) -> torch.Tensor:
         return pack_step_meta(
             torch.arange(4, dtype=torch.int32),
             torch.arange(4, dtype=torch.int32),
             torch.tensor([[7], [8]], dtype=torch.int32),
-            ((s, c_dup, r),),
+            ((s, c_2d, r),),
             bucket_t=4,
             tokens_per_seq=2,
             max_pages_per_seq=1,
@@ -513,6 +502,112 @@ def test_duplicate_write_slots_checked_only_under_validate() -> None:
             validate=validate,
         ).ckpt_b
 
-    assert pack(False)[0].tolist() == [[3, 3], [4, 5]]
+    c_dup = torch.tensor([[3, 3], [4, 5]], dtype=torch.int32)
+    assert pack(False, c_dup)[0].tolist() == [[3, 3], [4, 5]]
     with pytest.raises(ValueError, match="2 distinct positive checkpoint slots"):
-        pack(True)
+        pack(True, c_dup)
+    c_ok = torch.tensor([[3, 6], [4, 5]], dtype=torch.int32)
+    assert pack(True, c_ok)[0].tolist() == [[3, 6], [4, 5]]
+
+
+class _DeviceTensor:
+    """A non-CPU tensor stand-in for `check_distinct_cols_2d`: reports a TPU
+    device and hands back `host` when copied to the host."""
+
+    def __init__(self, host: torch.Tensor) -> None:
+        self.device = SimpleNamespace(type="tpu")
+        self.host, self.copied = host, 0
+
+    def detach(self) -> _DeviceTensor:
+        return self
+
+    def cpu(self) -> torch.Tensor:
+        self.copied += 1
+        return self.host
+
+
+def test_validate_checks_a_device_tensor_on_the_host() -> None:
+    """With `validate=True`, a device tensor's slots are copied to the host and
+    checked, as `JaxStepMetaOps` does with device arrays (not skipped)."""
+    dup = _DeviceTensor(torch.tensor([[3, 3], [4, 5]], dtype=torch.int32))
+    with pytest.raises(ValueError, match="2 distinct positive checkpoint slots"):
+        _TORCH_OPS.check_distinct_cols_2d(dup, 2)  # type: ignore[arg-type]
+    assert dup.copied == 1
+    ok = _DeviceTensor(torch.tensor([[3, 6], [4, 5]], dtype=torch.int32))
+    _TORCH_OPS.check_distinct_cols_2d(ok, 2)  # type: ignore[arg-type]
+    assert ok.copied == 1
+
+
+def _pack_validated(
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    block_tables: torch.Tensor,
+    s: torch.Tensor,
+    c: torch.Tensor,
+    r: torch.Tensor,
+) -> torch.Tensor:
+    """`pack_step_meta(validate=True)` over `TorchStepMetaOps` at T=2."""
+    return pack_step_meta(
+        input_ids,
+        positions,
+        block_tables,
+        ((s, c, r),),
+        bucket_t=4,
+        tokens_per_seq=2,
+        max_pages_per_seq=1,
+        has_roff=True,
+        use_ckpt_2d=True,
+        ops=TorchStepMetaOps(),
+        validate=True,
+    ).ckpt_b
+
+
+def test_torch_step_meta_ops_compile_with_dynamo_fullgraph() -> None:
+    """`pack_step_meta` over `TorchStepMetaOps` compiles with Dynamo
+    `fullgraph=True` (no graph break) for decode (T=1, read-offset column
+    gather) and verify (T=4) buckets, with 2-D and 1-D block tables, and
+    matches the plain-torch reference; under `validate=True` the distinct-slot
+    check is skipped while tracing, so duplicate slots don't raise."""
+    torch._dynamo.reset()
+    g = _groups()
+    compiled = torch.compile(
+        _pack_torch, backend="eager", fullgraph=True, dynamic=False
+    )
+    for T in (1, 4):
+        for bt in (g.bt_2d, g.bt_1d_req_blocks):
+            args = (
+                torch.arange(10, 18, dtype=torch.int32),
+                torch.arange(20, 28, dtype=torch.int32),
+                bt,
+                g.s0,
+                g.c0_2d,
+                g.roff_neg,
+                g.s1,
+                g.c1_2d,
+                g.roff_neg,
+                g.s2,
+                g.c2_2d,
+                g.roff_neg,
+                8,
+                T,
+                g.max_pages_per_seq,
+                True,
+                True,
+            )
+            got = compiled(*args)
+            for c_t, e_t in zip(got, _ref_pack(*args), strict=True):
+                assert torch.equal(c_t, e_t), (T, bt.ndim)
+
+    validated = torch.compile(
+        _pack_validated, backend="eager", fullgraph=True, dynamic=False
+    )
+    c_dup = torch.tensor([[3, 3], [4, 5]], dtype=torch.int32)
+    ckpt_b = validated(
+        torch.arange(4, dtype=torch.int32),
+        torch.arange(4, dtype=torch.int32),
+        torch.tensor([[7], [8]], dtype=torch.int32),
+        torch.tensor([1, 2], dtype=torch.int32),
+        c_dup,
+        torch.zeros((4,), dtype=torch.int32),
+    )
+    assert ckpt_b[0].tolist() == [[3, 3], [4, 5]]

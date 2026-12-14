@@ -62,7 +62,7 @@ class TorchStepMetaOps:
         return torch.zeros(shape, dtype=torch.int32, device=like.device)
 
     def zeros_like_i32(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.zeros_like(x)
+        return torch.zeros_like(x, dtype=torch.int32)
 
     def clip(self, x: torch.Tensor, lo: int, hi: int) -> torch.Tensor:
         return x.to(torch.long).clamp(min=lo, max=hi)
@@ -99,10 +99,12 @@ class TorchStepMetaOps:
         return a & b
 
     def check_distinct_cols_2d(self, ckpt_g: torch.Tensor, T: int) -> None:
-        # Also skips a device tensor: checking it would sync it to the host.
-        if torch.compiler.is_compiling() or ckpt_g.device.type != "cpu":
+        # Nothing to check while Dynamo traces. A device tensor is copied to the
+        # host (T int32 per sequence), as `JaxStepMetaOps` does with a device
+        # array; `validate=True` is for eager checks, so the sync is expected.
+        if torch.compiler.is_compiling():
             return
-        check_ckpt_write_cols_distinct(ckpt_g, T)
+        check_ckpt_write_cols_distinct(ckpt_g.detach().cpu(), T)
 
 
 __all__ = ["TorchStepMetaOps"]
