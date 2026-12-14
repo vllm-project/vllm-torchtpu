@@ -1000,7 +1000,6 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
     @classmethod
     def prefers_seq_along_lane_for_spec(cls, vllm_config: VllmConfig) -> bool:
         """Whether to prefer SEQ_ALONG_LANE pages for this speculative config."""
-
         spec = vllm_config.speculative_config
         model_config = vllm_config.model_config
         if spec is None or model_config is None:
