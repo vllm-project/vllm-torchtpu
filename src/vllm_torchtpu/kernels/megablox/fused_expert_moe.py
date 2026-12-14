@@ -63,7 +63,8 @@ def _padded_rows(num_rows: int) -> int:
 def vmem_bytes(num_rows: int, hidden: int, inter: int, ring: int = _DEFAULT_RING):
     """VMEM the call declares for `num_rows` sorted rows."""
     rows = _padded_rows(num_rows)
-    resident = 2 * rows * hidden * 2
+    # x and y in bf16, plus the pipelined gate/up result padded to 128 lanes.
+    resident = 2 * rows * hidden * 2 + rows * max(inter, 128) * 2
     slot = hidden * 2 * inter + inter * hidden + 8 * 128 * 4 + 8 * hidden * 4
     return resident + ring * slot
 
@@ -120,6 +121,7 @@ def _kernel(
     # Scratch
     x_vmem,  # [Mp, H] bf16
     y_vmem,  # [Mp, H] bf16
+    h_vmem,  # [Mp, I] bf16, used when pipelined
     w13_ring,  # [D, H, 2I] fp8
     s13_ring,  # [D, 1, 2I] f32
     w2_ring,  # [D, I, H] fp8
@@ -135,8 +137,12 @@ def _kernel(
     hidden: int,
     inter: int,
     ring: int,
+    pipeline: bool,
 ):
     num_chunks = pl.cdiv(num_rows, _CHUNK_ROWS)
+    # Experts whose weights are in flight ahead of the one being computed. A
+    # pipelined step still reads the previous expert's w2 slot.
+    ahead = ring - 2 if pipeline else ring - 1
 
     def chunk_copy(c, src, dst, sem):
         """Copy of chunk c (static) between the HBM and VMEM row arrays."""
@@ -178,7 +184,7 @@ def _kernel(
             pltpu.make_async_copy(s2_hbm.at[e], s2_ring.at[slot], w_sem.at[slot, 3]),
         )
 
-    for initial in range(ring - 1):
+    for initial in range(ahead):
 
         @pl.when(initial < count)
         def _(initial=initial):
@@ -189,9 +195,8 @@ def _kernel(
     def _():
         x_copy(0).start()
 
-    def rows_block(r0, rows, start, end, slot):
-        """Both matmuls for `rows` rows from r0; keeps rows outside [start, end)."""
-        r0 = pl.multiple_of(r0, _ROW_TILE)
+    def gate_up(r0, rows, slot):
+        """SiLU(gate) * up of `rows` rows from r0, rounded to bf16."""
         xb = x_vmem[pl.ds(r0, rows), :]
         acc = jnp.zeros((rows, 2 * inter), jnp.float32)
         for k in range(0, hidden, _QUANT_BLOCK):
@@ -203,9 +208,15 @@ def _kernel(
             )
             acc += part * scale.astype(jnp.float32)
         acc *= s13_ring[slot]
-        h = (jax.nn.silu(acc[:, :inter]) * acc[:, inter:]).astype(jnp.bfloat16)
+        return (jax.nn.silu(acc[:, :inter]) * acc[:, inter:]).astype(jnp.bfloat16)
+
+    def rows_of(r0, rows, start, end):
         row = r0 + lax.broadcasted_iota(jnp.int32, (rows, 1), 0)
-        mine = jnp.logical_and(row >= start, row < end)
+        return jnp.logical_and(row >= start, row < end)
+
+    def down(h, r0, rows, start, end, slot):
+        """h @ w2 of `rows` rows from r0 into y; keeps rows outside [start, end)."""
+        mine = rows_of(r0, rows, start, end)
         for n in range(0, hidden, _DOWN_COLS):
             w2 = w2_ring[slot, :, n : n + _DOWN_COLS].astype(jnp.bfloat16)
             y = jnp.dot(h, w2, preferred_element_type=jnp.float32)
@@ -213,12 +224,46 @@ def _kernel(
             old = y_vmem[pl.ds(r0, rows), n : n + _DOWN_COLS]
             y_vmem[pl.ds(r0, rows), n : n + _DOWN_COLS] = jnp.where(mine, y, old)
 
-    def expert_step(step, carry):
-        x_waited, y_issued = carry
-        slot = step % ring
+    def rows_block(r0, rows, start, end, slot):
+        """Both matmuls for `rows` rows from r0; keeps rows outside [start, end)."""
+        r0 = pl.multiple_of(r0, _ROW_TILE)
+        down(gate_up(r0, rows, slot), r0, rows, start, end, slot)
+
+    def gate_up_block(r0, rows, start, end, slot):
+        """gate_up into h_vmem for the rows in [start, end)."""
+        r0 = pl.multiple_of(r0, _ROW_TILE)
+        h = gate_up(r0, rows, slot)
+        old = h_vmem[pl.ds(r0, rows), :]
+        h_vmem[pl.ds(r0, rows), :] = jnp.where(rows_of(r0, rows, start, end), h, old)
+
+    def down_block(r0, rows, start, end, slot):
+        r0 = pl.multiple_of(r0, _ROW_TILE)
+        down(h_vmem[pl.ds(r0, rows), :], r0, rows, start, end, slot)
+
+    def window(step):
         start, end = starts_ref[step], starts_ref[step + 1]
         w0 = (start // _ROW_TILE) * _ROW_TILE
-        tiles = pl.cdiv(end - w0, _ROW_TILE)
+        return start, end, w0, pl.cdiv(end - w0, _ROW_TILE)
+
+    def over_window(fn, step, when):
+        """fn on expert `step`'s window: one 16-row block, else 32-row blocks."""
+        start, end, w0, tiles = window(step)
+        slot = step % ring
+
+        @pl.when(jnp.logical_and(when, tiles == 1))
+        def _():
+            fn(w0, _ROW_TILE, start, end, slot)
+
+        @pl.when(jnp.logical_and(when, tiles > 1))
+        def _():
+            def block(b, _):
+                fn(w0 + b * 2 * _ROW_TILE, 2 * _ROW_TILE, start, end, slot)
+
+            lax.fori_loop(0, pl.cdiv(tiles, 2), block, None)
+
+    def wait_rows(step, x_waited):
+        """Waits for the x chunks expert `step` reads, issuing one chunk ahead."""
+        _, _, w0, tiles = window(step)
         # Last row this step reads: a 32-row block may run one tile past.
         last = jnp.minimum(w0 + 2 * _ROW_TILE * pl.cdiv(tiles, 2), num_rows) - 1
         need = last // _CHUNK_ROWS
@@ -237,31 +282,25 @@ def _kernel(
                     def _(c=c):
                         x_copy(c + 1).start()
 
-        x_waited = jnp.maximum(x_waited, need + 1)
+        return jnp.maximum(x_waited, need + 1)
 
+    def next_weights(step):
         for copy in weight_copies(step):
             copy.wait()
 
-        @pl.when(step + ring - 1 < count)
+        @pl.when(step + ahead < count)
         def _():
-            for copy in weight_copies(step + ring - 1):
+            for copy in weight_copies(step + ahead):
                 copy.start()
 
-        @pl.when(tiles == 1)
-        def _():
-            rows_block(w0, _ROW_TILE, start, end, slot)
-
-        @pl.when(tiles > 1)
-        def _():
-            def block(b, _):
-                rows_block(w0 + b * 2 * _ROW_TILE, 2 * _ROW_TILE, start, end, slot)
-
-            lax.fori_loop(0, pl.cdiv(tiles, 2), block, None)
-
+    def send_rows(step, y_issued, when=True):
+        """Starts the y chunks that are final once expert `step` wrote its rows."""
         # Rows below the next expert's first tile are final.
+        end = starts_ref[step + 1]
         done = ((end // _ROW_TILE) * _ROW_TILE) // _CHUNK_ROWS
         if num_rows % _CHUNK_ROWS:
             done = jnp.minimum(done, num_chunks - 1)
+        done = jnp.where(when, done, y_issued)
 
         @pl.when(done > y_issued)
         def _():
@@ -271,9 +310,65 @@ def _kernel(
                 def _(c=c):
                     y_copy(c).start()
 
-        return x_waited, jnp.maximum(y_issued, done)
+        return jnp.maximum(y_issued, done)
 
-    _, y_issued = lax.fori_loop(0, count, expert_step, (jnp.int32(0), jnp.int32(0)))
+    def expert_step(step, carry):
+        x_waited, y_issued = carry
+        x_waited = wait_rows(step, x_waited)
+        next_weights(step)
+        over_window(rows_block, step, True)
+        return x_waited, send_rows(step, y_issued)
+
+    def pipelined_step(step, carry):
+        """Expert step's gate/up and expert step - 1's down matmul, one block."""
+        x_waited, y_issued = carry
+        prev = jnp.maximum(step - 1, 0)
+        has_up, has_down = step < count, step > 0
+        up = jnp.minimum(step, count - 1)
+        # At the last step `up` is the expert already waited for: no-op.
+        x_waited = wait_rows(up, x_waited)
+
+        @pl.when(has_up)
+        def _():
+            next_weights(step)
+
+        start, end, w0, tiles = window(up)
+        start_p, end_p, w0_p, tiles_p = window(prev)
+        single = jnp.logical_and(tiles == 1, tiles_p == 1)
+        both = jnp.logical_and(jnp.logical_and(has_up, has_down), single)
+
+        @pl.when(both)
+        def _():
+            r0 = pl.multiple_of(w0, _ROW_TILE)
+            r0_p = pl.multiple_of(w0_p, _ROW_TILE)
+            # The previous expert's down matmul goes first: its result pops and
+            # stores then overlap this expert's gate/up weight pushes. Its h is
+            # read before this expert's rows of a tile they may share are
+            # written; the masks keep both.
+            down(
+                h_vmem[pl.ds(r0_p, _ROW_TILE), :],
+                r0_p,
+                _ROW_TILE,
+                start_p,
+                end_p,
+                prev % ring,
+            )
+            h = gate_up(r0, _ROW_TILE, up % ring)
+            old = h_vmem[pl.ds(r0, _ROW_TILE), :]
+            h_vmem[pl.ds(r0, _ROW_TILE), :] = jnp.where(
+                rows_of(r0, _ROW_TILE, start, end), h, old
+            )
+
+        rest = jnp.logical_not(both)
+        over_window(down_block, prev, jnp.logical_and(rest, has_down))
+        over_window(gate_up_block, up, jnp.logical_and(rest, has_up))
+        return x_waited, send_rows(prev, y_issued, has_down)
+
+    if pipeline:
+        steps, body = jnp.where(count > 0, count + 1, 0), pipelined_step
+    else:
+        steps, body = count, expert_step
+    _, y_issued = lax.fori_loop(0, steps, body, (jnp.int32(0), jnp.int32(0)))
 
     # Rows no expert computes (skipped padded tokens sort last) read as zero.
     tail = (total // _ROW_TILE) * _ROW_TILE
@@ -299,7 +394,7 @@ def _kernel(
         y_copy(c).wait()
 
 
-@functools.partial(jax.jit, static_argnames=("ring",))
+@functools.partial(jax.jit, static_argnames=("ring", "pipeline"))
 def fused_expert_moe(
     x: jax.Array,  # [M, H] bf16, rows sorted by expert
     w13: jax.Array,  # [E, H, 2I] fp8, gate | up in one lane tile
@@ -309,12 +404,16 @@ def fused_expert_moe(
     group_sizes: jax.Array,  # int32[E]
     *,
     ring: int = _DEFAULT_RING,
+    pipeline: bool = False,
 ) -> jax.Array:
     """silu(x @ w13[e]) @ w2[e] for the rows of each expert e, as gmm_v2 twice.
 
     Rows past sum(group_sizes) come back as zeros. Callers check `supports`
-    and `fits` first.
+    and `fits` first. `pipeline` overlaps each expert's gate/up matmul with
+    the previous expert's down matmul in one loop step.
     """
+    if ring < (3 if pipeline else 2):
+        raise ValueError(f"ring={ring}: at least 3 slots pipelined, 2 otherwise")
     num_rows, hidden = x.shape
     experts, _, two_inter = w13.shape
     inter = two_inter // 2
@@ -332,6 +431,7 @@ def fused_expert_moe(
             hidden=hidden,
             inter=inter,
             ring=ring,
+            pipeline=pipeline,
         ),
         out_shape=jax.ShapeDtypeStruct((num_rows, hidden), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -341,6 +441,7 @@ def fused_expert_moe(
             scratch_shapes=[
                 pltpu.VMEM((rows, hidden), x.dtype),
                 pltpu.VMEM((rows, hidden), x.dtype),
+                pltpu.VMEM((rows if pipeline else _ROW_TILE, inter), x.dtype),
                 pltpu.VMEM((ring, hidden, two_inter), w13.dtype),
                 pltpu.VMEM((ring, 1, two_inter), jnp.float32),
                 pltpu.VMEM((ring, inter, hidden), w2.dtype),
@@ -360,5 +461,8 @@ def fused_expert_moe(
             bytes_accessed=weight_bytes + 2 * num_rows * hidden * x.dtype.itemsize,
             transcendentals=num_rows * inter,
         ),
-        name=f"fused_expert_moe-e_{experts}-m_{num_rows}-h_{hidden}-i_{inter}-r_{ring}",
+        name=(
+            f"fused_expert_moe-e_{experts}-m_{num_rows}-h_{hidden}-i_{inter}-r_{ring}"
+            + ("-pp" if pipeline else "")
+        ),
     )(group_sizes, x, w13, s13, w2, s2)

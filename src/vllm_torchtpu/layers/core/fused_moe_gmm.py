@@ -116,8 +116,11 @@ _GMM_BUCKET_ROWS = envs.TPU_MOE_GMM_BUCKET_ROWS
 _GMM_VMEM_IO = envs.TPU_MOE_GMM_VMEM_IO
 _GMM_VMEM_IO_MAX_BYTES = 48 * 1024 * 1024
 # Fixed at import: both non-EP routed matmuls in one kernel step per touched
-# expert (TPU_MOE_FUSED_EXPERT_KERNEL), at up to this many tokens.
+# expert (TPU_MOE_FUSED_EXPERT_KERNEL 1, or 2 with each expert's gate/up
+# overlapping the previous expert's down matmul), at up to this many tokens.
 _FUSED_EXPERT = envs.TPU_MOE_FUSED_EXPERT_KERNEL
+if _FUSED_EXPERT not in (0, 1, 2):
+    raise ValueError(f"TPU_MOE_FUSED_EXPERT_KERNEL={_FUSED_EXPERT}: 0, 1 or 2")
 _FUSED_EXPERT_MAX_TOKENS = 512
 
 
@@ -302,7 +305,7 @@ def fused_expert_applies(
 ) -> bool:
     """Whether fused_expert_moe replaces the two GMMs for these sorted rows."""
     return (
-        _FUSED_EXPERT
+        _FUSED_EXPERT > 0
         and num_tokens <= _FUSED_EXPERT_MAX_TOKENS
         and w1_bias is None
         and w2_bias is None
@@ -625,7 +628,7 @@ def moe_gmm(
         valid_mask = valid_mask_flat.reshape((num_tokens, topk))
         logger.info_once("Routed experts run as one fused kernel step per expert.")
         gmm2_res = fused_expert.fused_expert_moe(
-            x, w1, w1_scale, w2, w2_scale, group_sizes
+            x, w1, w1_scale, w2, w2_scale, group_sizes, pipeline=_FUSED_EXPERT == 2
         )
     else:
         gmm1_res = gmm_wrapper(
@@ -870,7 +873,9 @@ def tp_moe_matmul_combine(
     ):
         logger.info_once("Routed experts run as one fused kernel step per expert.")
         # Rows past the experts' rows (skipped padded tokens) come back zero.
-        y = fused_expert.fused_expert_moe(x, w1, w1_scale, w2, w2_scale, group_sizes)
+        y = fused_expert.fused_expert_moe(
+            x, w1, w1_scale, w2, w2_scale, group_sizes, pipeline=_FUSED_EXPERT == 2
+        )
     else:
         tile_info = gmm_tile_info(x.shape[0], num_experts)
         group_offset = jnp.array([0], dtype=jnp.int32)
