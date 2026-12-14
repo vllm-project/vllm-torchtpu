@@ -312,13 +312,26 @@ class TestPromoteNightlyDockerHub(_ScriptTest):
         ]:
             self.assertEqual(create["env"]["DOCKER_CONFIG"], config)
 
-    def test_scratch_repo(self) -> None:
+    def test_refuses_another_docker_hub_repo(self) -> None:
+        # The release token only ever writes vllm/vllm-torchtpu, whatever the
+        # triggering CI build asks for.
         proc, calls = self.push(
             self.commits[2], None, RELEASE_DOCKERHUB_REPO="someone/scratch"
         )
-        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        [create] = _creates(calls)
-        self.assertIn("docker.io/someone/scratch:nightly", _tags(create))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("vllm/vllm-torchtpu only", proc.stderr)
+        self.assertEqual(_creates(calls), [])
+
+    def test_refuses_malformed_date_or_vllm_ref(self) -> None:
+        for env, why in (
+            ({"NIGHTLY_DATE": "2026-12-03"}, "is not YYYYMMDD"),
+            ({"NIGHTLY_VLLM_REF": "v0.34.0; rm -rf /"}, "is not a vLLM ref"),
+        ):
+            with self.subTest(env=env):
+                proc, calls = self.push(self.commits[2], None, **env)
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(why, proc.stderr)
+                self.assertEqual(_creates(calls), [])
 
     def test_older_commit_never_moves_nightly_back(self) -> None:
         proc, calls = self.push(self.commits[0], self.commits[2])

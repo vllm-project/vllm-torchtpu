@@ -77,7 +77,21 @@ only (`nightly-YYYYMMDD` and `latest`).
       branches: "main releases/v*"
       agents:
         queue: release-vllm-torchtpu
-      command: buildkite-agent pipeline upload .buildkite/release/pipeline.yml
+      # Only a commit already on its branch. vllm-torchtpu-nightly's trigger
+      # names its own commit, and this step uploads the pipeline file from it,
+      # so without this check unmerged code could run here with the Docker Hub
+      # token and the PyPI publisher identity. ($$ keeps Buildkite from
+      # interpolating at upload.)
+      command: |
+        if [ "$$(git rev-parse --is-shallow-repository)" = true ]; then
+          git fetch --quiet --unshallow origin
+        fi
+        git fetch --quiet origin "+refs/heads/$${BUILDKITE_BRANCH}:refs/remotes/origin/$${BUILDKITE_BRANCH}"
+        git merge-base --is-ancestor HEAD "origin/$${BUILDKITE_BRANCH}" || {
+          echo "Refusing $${BUILDKITE_COMMIT}: it is not on $${BUILDKITE_BRANCH}."
+          exit 1
+        }
+        buildkite-agent pipeline upload .buildkite/release/pipeline.yml
   ```
 
 ## One-time setup outside this repo
@@ -98,7 +112,7 @@ only (`nightly-YYYYMMDD` and `latest`).
   in another cluster, can trigger this pipeline for `nightly_dockerhub`.
   Pipelines in different clusters can't trigger each other without one, and
   the rule replaces the user permission checks, so limit it to `main` on both
-  sides:
+  sides (the settings step above then refuses a commit `main` doesn't have):
 
   ```json
   {
@@ -123,7 +137,8 @@ Hub token in the CI cluster (it no longer publishes releases). Both nightly step
 push the same tags (`nightly-YYYYMMDD` and `latest` in GAR, `nightly` on
 Docker Hub), so while both are scheduled on `main` the tags point at
 whichever finished last. To compare them, give the new pipeline's schedule
-scratch targets (`NIGHTLY_REGISTRY`, `DOCKERHUB_REPO`) or schedule only one.
+a scratch GAR (`NIGHTLY_REGISTRY`) with `PUBLISH_DOCKERHUB=0`, or schedule only
+one.
 
 1. Add the `main` nightly schedule to vllm-torchtpu-release.
 2. Once its nightlies match the old pipeline's, disable the old pipeline's

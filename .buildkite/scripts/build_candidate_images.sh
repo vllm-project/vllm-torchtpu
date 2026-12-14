@@ -24,7 +24,8 @@
 # (nightly-candidate-<target>), the build date (nightly-date, so a promotion
 # that finishes after midnight keeps the build's date) and the vLLM ref, then
 # uploads pipeline_nightly_qualify.yml with the dev digest as
-# CANDIDATE_DEV_IMAGE and NIGHTLY_OWNS_REPORT (1 for the scheduled build only).
+# CANDIDATE_DEV_IMAGE, CANDIDATE_PROD_IMAGE and NIGHTLY_OWNS_REPORT (1 for the
+# scheduled build only).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -83,6 +84,8 @@ print("vllm_torchtpu", vllm_torchtpu.__file__, "vllm", md.version("vllm"))
 
   if [[ "${target}" == "dev" ]]; then
     CANDIDATE_DEV_IMAGE="${ref}"
+  elif [[ "${target}" == "prod" ]]; then
+    CANDIDATE_PROD_IMAGE="${ref}"
   fi
   docker rmi "${image}" >/dev/null 2>&1 || true
 done
@@ -107,5 +110,5 @@ fi
 
 echo "--- :pipeline: Uploading the qualification steps for ${CANDIDATE_DEV_IMAGE}"
 NIGHTLY_COMMIT="${COMMIT}"
-export CANDIDATE_DEV_IMAGE NIGHTLY_OWNS_REPORT NIGHTLY_COMMIT
+export CANDIDATE_DEV_IMAGE CANDIDATE_PROD_IMAGE NIGHTLY_OWNS_REPORT NIGHTLY_COMMIT
 buildkite-agent pipeline upload "${REPO_ROOT}/.buildkite/pipeline_nightly_qualify.yml"

@@ -21,8 +21,8 @@
 
 steps:
   # Docker Hub nightly, from the release queue: only it can read the Docker Hub
-  # token (release/README.md). A build that sets PUBLISH_DOCKERHUB=0 skips it,
-  # and DOCKERHUB_REPO points it at a scratch repository.
+  # token (release/README.md). A build that sets PUBLISH_DOCKERHUB=0 skips it.
+  # The destination is fixed on the release side (vllm/vllm-torchtpu).
   - trigger: vllm-torchtpu-release
     label: ":docker: Docker Hub nightly (vllm-torchtpu-release)"
     key: nightly_dockerhub
@@ -36,7 +36,6 @@ steps:
         NIGHTLY_COMMIT: "${NIGHTLY_COMMIT}"
         NIGHTLY_DATE: "${NIGHTLY_DATE}"
         NIGHTLY_VLLM_REF: "${NIGHTLY_VLLM_REF}"
-        RELEASE_DOCKERHUB_REPO: "${DOCKERHUB_REPO:-vllm/vllm-torchtpu}"
 
   # The experimental rvllm image, built from the promoted dev digest, never a
   # tag another pipeline may have moved.
@@ -54,6 +53,8 @@ steps:
   # The wheel canaries, at the promoted commit and over its tested dev image,
   # so their pipeline files and the image agree (setup_docker_env.sh refuses a
   # base image of another commit). Async: the nightly doesn't wait on them.
+  # Each gets the NIGHTLY its own schedule runs with (torch-tpu 1, tpu-sync
+  # none); their schedules go off at the cut-over (README.md).
   - trigger: vllm-torchtpu-canary-torchtpu
     label: ":hatching_chick: torch-tpu canary over the qualified image"
     key: canary_torchtpu
@@ -75,7 +76,6 @@ steps:
       branch: "${BUILDKITE_BRANCH}"
       message: "tpu-sync canary over qualified ${NIGHTLY_COMMIT}"
       env:
-        NIGHTLY: "1"
         BASE_IMAGE_OVERRIDE: "${PROMOTED_DEV_IMAGE}"
 
   # Refresh the failure summary: after a retried trigger step passes, the one

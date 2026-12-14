@@ -115,7 +115,8 @@ class TestBuildCandidateImages(unittest.TestCase):
                     "HOME": str(tmp_path),
                     "TEST_CALL_LOG": str(log),
                     "TEST_LOG_ENV": (
-                        "CANDIDATE_DEV_IMAGE,NIGHTLY_OWNS_REPORT,NIGHTLY_COMMIT"
+                        "CANDIDATE_DEV_IMAGE,CANDIDATE_PROD_IMAGE,"
+                        "NIGHTLY_OWNS_REPORT,NIGHTLY_COMMIT"
                     ),
                     "BUILDKITE_COMMIT": "HEAD",
                     "BUILDKITE_BRANCH": "main",
@@ -156,6 +157,7 @@ class TestBuildCandidateImages(unittest.TestCase):
                     upload["env"],
                     {
                         "CANDIDATE_DEV_IMAGE": _ref("dev"),
+                        "CANDIDATE_PROD_IMAGE": _ref("prod"),
                         "NIGHTLY_OWNS_REPORT": owns,
                         "NIGHTLY_COMMIT": commit,
                     },

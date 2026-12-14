@@ -42,6 +42,12 @@ DATE="${NIGHTLY_DATE:?NIGHTLY_DATE must be set}"
 VLLM_REF="${NIGHTLY_VLLM_REF:?NIGHTLY_VLLM_REF must be set}"
 COMMIT="${NIGHTLY_COMMIT:?NIGHTLY_COMMIT must be set}"
 [[ "${COMMIT}" =~ ^[0-9a-f]{40}$ ]] || die "NIGHTLY_COMMIT '${COMMIT}' is not a full commit SHA."
+[[ "${DATE}" =~ ^[0-9]{8}$ ]] || die "NIGHTLY_DATE '${DATE}' is not YYYYMMDD."
+[[ "${VLLM_REF}" =~ ^[A-Za-z0-9._-]+$ ]] || die "NIGHTLY_VLLM_REF '${VLLM_REF}' is not a vLLM ref."
+# The destination is the release side's to choose, never the triggering CI
+# build's: this runs with the release Docker Hub token.
+[[ "${RELEASE_DOCKERHUB_REPO}" == "vllm/vllm-torchtpu" ]] \
+    || die "Docker Hub nightly goes to vllm/vllm-torchtpu only, not '${RELEASE_DOCKERHUB_REPO}'."
 DEST="docker.io/${RELEASE_DOCKERHUB_REPO}"
 if [[ "${VLLM_REF}" =~ ^[0-9a-f]{40}$ ]]; then
     VLLM_REF="${VLLM_REF:0:7}"
