@@ -561,6 +561,11 @@ def block_topk(
                     publish_copy = publish_ids(maxima, block_chunks, row_id)
 
                 parents = keys.at[pl.ds(0, blocks)] if fine else block_ids
+                if compact:
+                    cutoff = radix.threshold(maxima, block_chunks, blocks)
+                    radix.emit(maxima, block_chunks, blocks, cutoff, block_ids)
+                    total, _, threshold, _, _ = cutoff
+                    return jnp.minimum(total, blocks), threshold
                 chosen_blocks = radix.select(maxima, block_chunks, parents)
                 if fine:
                     chosen_blocks = select_and_publish_fine(
@@ -623,7 +628,7 @@ def block_topk(
                 chosen_blocks, gate = jax.lax.cond(
                     fits,
                     shortlist_resident,
-                    lambda: (shortlist_blocks(), jnp.uint32(ORDERED_NEG_INF + 1)),
+                    shortlist_blocks,
                 )
             elif cache_live_scores:
                 chosen_blocks = jax.lax.cond(fits, shortlist_resident, shortlist_blocks)
@@ -676,7 +681,7 @@ def block_topk(
 
             if compact:
                 # Each retained block has a key >= gate. With fewer than k
-                # blocks or a streamed row, gate admits every finite key.
+                # blocks, gate admits every finite key.
                 # Preserve original order and every tie for the final radix.
                 assert arena is not None
                 radix.clear()

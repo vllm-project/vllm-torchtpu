@@ -15,9 +15,10 @@
 
 Reads GLM-5.2's existing SEQ_ALONG_LANE (SAL) FP8 index cache
 (`uint8[num_pages, 33, 4, page_size]`, UE8M0 scale in field 32 byte 0) with zero
-cache copy or relayout, scores with DSV4.1's `dense_logits_v2` (6-row packed
-multi-fragment scoring + optional fused block maxima + length-aware tail split),
-and selects top-k indices via:
+cache copy or relayout, scores with DSV4.1's `dense_logits_v2` (8-row unpacked
+MXU tiles for prefill, 6-row packed multi-fragment scoring + optional fused
+block maxima + length-aware tail split for decode), and selects top-k indices
+via:
   - `block_topk` with fused `block_maxima=8` (DCP2 decode & prefill-in-decode up
     to 512K/rank, and DCP1 widths that fit SparseCore VMEM), or
   - `streaming_topk` with bounded TC/SC chunk pipelining (DCP1 1M prefill).
