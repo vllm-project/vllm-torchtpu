@@ -481,6 +481,30 @@ def test_arm_builds_a_controller_from_the_placed_layers(monkeypatch):
     assert c.mover.p2p.group == ("gloo", (4, 5)) and c.mover.p2p._global(1) == 5
 
 
+@pytest.mark.parametrize("host_image, prewarmed", [(True, 1), (False, 0)])
+def test_arm_builds_the_mover_host_image_only_when_asked(
+    monkeypatch, host_image, prewarmed
+):
+    """The default transport's pinned host image of every placed tensor is
+    built only under TPU_MOE_EPLB_MOVER_HOST_IMAGE; without it the mover still
+    arms, on the same transport."""
+    from vllm_torchtpu import expert_mover
+
+    calls = []
+
+    class _Transport(mv.CpuTransport):
+        def prewarm(self, modules):
+            calls.append(len(modules))
+            return 0
+
+    monkeypatch.setattr(expert_mover, "RawTransferTransport", _Transport)
+    _arm_env(monkeypatch, TPU_MOE_EPLB_MOVER_HOST_IMAGE=host_image)
+    _fake_placed_world(monkeypatch)
+    c = rl.arm(ep_rank=0, ep_world=2)
+    assert c is not None and isinstance(c.mover.transport, _Transport)
+    assert len(calls) == prewarmed
+
+
 def test_arm_takes_the_drafter_group_alongside_the_target(monkeypatch):
     """With the drafter placed, the controller re-lays both groups, each with
     its own experts and slots."""
