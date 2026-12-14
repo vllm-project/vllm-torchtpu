@@ -63,6 +63,9 @@ DEBUG_OUTPUTS = ("qrows", "cand", "attn")
 # group gather / the parts all-to-all by local copies (wrong numerics), to size what each exchange costs in the parent;
 # "noa2abar" keeps the all-to-all copies without their own barrier round (same bits expected).
 _PROBE = set(os.environ.get("TPU_MINIMAX_M3_MK_C32_PROBE", "").split("+"))
+# TPU_MINIMAX_M3_MK_C32_SCOPES=1 (profiling only): each stage of the split layer's parent body in its own named
+# scope, a Mosaic trace region under LIBTPU_INIT_ARGS=--xla_enable_custom_call_region_trace (same code otherwise).
+_SCOPES = os.environ.get("TPU_MINIMAX_M3_MK_C32_SCOPES", "") == "1"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -230,11 +233,14 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         axis.me_ref = me_s
         hmat = _hadamard(d)
 
+        sc = msa_dcp_fused._Scopes(_SCOPES and not interpret)
         # 1. qk_norm_rope
+        sc.enter("mk_s01_rope")
         for c in (w_qkv, w_cs, w_pa, w_fa, w_qt):
             c.wait()
         stage.run(rope, [qkv_v, cs_v, qt_v, pa_v, fa_v], [q_v, k_v, v_v, iq_v, ik_v], ())
         # 2. index q gather over the lane's group (copies in flight under the write)
+        sc.enter("mk_s02_gather_start")
         if "nogather" in _PROBE:  # timing probe only: every lane slab = this rank's iq (wrong numerics)
             for a in range(lanes):
                 gat_v[a] = iq_v[...]
@@ -249,13 +255,16 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
             with barrier(tar, bar.at[0]):
                 gsends = gpart.start(me_s, iq_v, gat_v, gsend, grecv)
         # 3. fp4 KV / index write (write-through: the indexer and the fused stage read these refs after it)
+        sc.enter("mk_s03_write")
         stage.run(wp["kern"], [k_v, v_v, ik_v, kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r], wp["scratch"],
                   lead=tuple(runs_s))
         # 4.
+        sc.enter("mk_s04_gather_finish")
         if "nogather" not in _PROBE:
             gpart.finish(me_s, gat_v, grecv, gsends)
         # 5. indexer q rows: lane slab a = index head a; rotate (bf16, as msa_fp4.rotate_queries), fold by the
         # served K25 one-hot (one product per row: exact), f32, zero padding rows.
+        sc.enter("mk_s05_qrows")
         rot = jnp.concatenate([rotate_stage.rotate_rows(gat_v[a], hmat) for a in range(lanes)], axis=0)
         w_src.wait()
         onehot = (src_v[...] == lax.broadcasted_iota(I32, (nrows, nrows), 1)).astype(BF16)
@@ -271,14 +280,17 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
                 scores_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]
                 return carry
             lax.fori_loop(0, nrows, row, 0)
+        sc.enter("mk_s06_indexer")
         pl.run_scoped(idx_region, idx_out, *idx_scratch)
         if oproj_at == "idx":
             for c in pf:
                 c.start()
         # 8. slot candidates of every folded row
+        sc.enter("mk_s08_candidates")
         w_cpos.wait()
         stage.run(cp["kern"], [cpos_v, scores_v], [cand_v], cp["scratch"], lead=(vrank_s,))
         # 9. parts all-to-all: block a (index head a) to lane a
+        sc.enter("mk_s09_a2a_start")
         for a in range(lanes):
             a2a_in[a] = cand_v[pl.ds(a * t, t), :]
         if "noa2a" in _PROBE:  # timing probe only: keep this rank's own parts (wrong numerics)
@@ -295,12 +307,15 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
             with barrier(tar, bar.at[1]):
                 asends = apart.start(me_s, a2a_in, a2a_out, asend, arecv)
         # 10. q rotation under the exchange
+        sc.enter("mk_s10_qrot")
         for i in range(hl):
             qrot_v[i] = rotate_stage.rotate_rows(q_v[i], hmat)
         # 11.
+        sc.enter("mk_s11_a2a_finish")
         if "noa2a" not in _PROBE:
             apart.finish(me_s, a2a_out, arecv, asends)
         # 12. fused DCP attention (the lanes' lists merged in the body)
+        sc.enter("mk_s12_fused")
         for c in (w_lp, w_ll, w_base, w_had):
             c.wait()
         msa_dcp_fused.BARRIER_SKIP[0] = entry
@@ -311,6 +326,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         finally:
             msa_dcp_fused.BARRIER_SKIP[0] = False
         # 13. o_proj
+        sc.enter("mk_s13_oproj")
         if oproj_at == "late":
             for c in pf:
                 c.start()
@@ -319,17 +335,21 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         if in_kernel:
             xa_v[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], tab_v[...], scale=oscale)
             if tail is not None:  # 14. the tail stage (EP MoE block) writes its own outputs
+                sc.enter("mk_s14_tail")
                 tail.run(xa_v, tail_in, tail_out, tail_scr, tail_st, spare=ow_v)  # o_w buffer: dead now
+                sc.close()
                 return
             outs = [(xa_v, xa_out)]
         else:  # the o_proj runs after the call (served "widen"): the data output is the attention output
             outs = [(attn_v, xa_out)]
         outs += list(zip((qrows_v, a2a_out, attn_v), dbg_out))
+        sc.enter("mk_s15_out")
         cps = [pltpu.make_async_copy(src, dst, osem.at[i]) for i, (src, dst) in enumerate(outs)]
         for c in cps:
             c.start()
         for c in cps:
             c.wait()
+        sc.close()
 
     staged_scratch = [pltpu.VMEM(tuple(x.shape), x.dtype) for x in staged] + [pltpu.SemaphoreType.DMA((n_staged,))]
     persist = [
