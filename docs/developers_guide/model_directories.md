@@ -229,6 +229,7 @@ path it takes without the field.
 | `host_token_lists` | Per-request sampled-token lists are built in plain Python (`valid_token_lists`) instead of four torch CPU ops. | Not timed at large batch sizes. |
 | `pinned_token_copy` | A one-chunk step's sampled tokens are copied into a ring of 8 preallocated pinned host buffers per shape and dtype. | One-chunk steps only; relies on the torch_tpu host allocator for pinned memory. |
 | `warm_spec_logits_lengths` | Spec-decode warm-up also compiles `compute_selected_logits` at every verify logits length (`_verify_logits_paddings()`, token buckets up to `max_num_reqs * (1 + K)`). | More warmed programs (startup time and HBM); with a pinned KV size they load after the KV allocation. Not on a prefill-only MTP worker. |
+| `direct_dispatch` | Static-shape glue regions built with `compilation/direct_dispatch.py`'s `tpu_compile` call their compiled graph directly once their inputs repeat, skipping Dynamo's entry. | No guard re-check on state outside the arguments; only for pure tensor functions whose object arguments and globals do not change after warm-up. `profile_run` drops the direct calls after its Dynamo reset. |
 
 ### Runner input and metadata features
 

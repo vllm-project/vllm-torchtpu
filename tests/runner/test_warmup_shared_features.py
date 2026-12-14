@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Warmup shared feature warm_spec_logits_lengths (default off == main)."""
+"""Warmup/compile shared features (default off == main):
+warm_spec_logits_lengths and the runner's direct_dispatch regions."""
 
 import contextlib
 from types import SimpleNamespace
@@ -20,7 +21,8 @@ import pytest
 import torch
 from model_features_test_utils import turn_on
 
-from vllm_torchtpu.runner import tpu_runner
+from vllm_torchtpu.compilation import direct_dispatch
+from vllm_torchtpu.runner import spec_step_glue, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 # A K=7 drafter at max_num_seqs 48: the served token buckets.
@@ -83,3 +85,119 @@ def test_warm_spec_logits_lengths_skips_prefill_only_mtp(monkeypatch):
         _logits_runner(warmed, prefill_only=True)
     )
     assert all(r in (8, 16, 32, 48) for _, r in warmed)
+
+
+# Each runner glue region and the module that builds it.
+RUNNER_REGIONS = {
+    "_update_read_offsets_compiled": tpu_runner,
+    "_spec_seed_rows_compiled": tpu_runner,
+    "subst_prefix_compiled": spec_step_glue,
+    "subst_prefix_extract_compiled": spec_step_glue,
+    "spec_tail_compiled": spec_step_glue,
+}
+
+
+def _region(name: str) -> direct_dispatch._CallTimeCompile:
+    """The `tpu_compile` region behind a runner glue region (under
+    `static_shape_args` for three of them)."""
+    region = getattr(RUNNER_REGIONS[name], name)
+    if not isinstance(region, direct_dispatch._CallTimeCompile):
+        region = region.__wrapped__
+    assert isinstance(region, direct_dispatch._CallTimeCompile), name
+    return region
+
+
+def test_runner_regions_are_built_with_tpu_compile():
+    """Each glue region picks DirectDispatch or torch.compile at its first
+    call, by SharedFeatures.direct_dispatch then."""
+    for name in RUNNER_REGIONS:
+        _region(name)
+
+
+def _region_args(name: str, gen: torch.Generator, device) -> tuple:
+    """Arguments of one glue region at a fixed shape, values from `gen`."""
+
+    def ints(*shape, high=8, dtype=torch.int32):
+        return torch.randint(0, high, shape, generator=gen, dtype=dtype).to(device)
+
+    def tokens(rows, cols):
+        t = torch.randint(0, 100, (rows, cols), generator=gen, dtype=torch.int32)
+        t[1:, -1] = tpu_runner.INVALID_TOKEN_ID
+        return t.to(device)
+
+    if name == "_update_read_offsets_compiled":
+        # Distinct slots: a repeated index_put_ index has no defined winner.
+        slots = torch.randperm(16, generator=gen)[:8].to(torch.int32).to(device)
+        groups = [slots[:4].clone(), slots[4:].clone()]
+        num_reqs = torch.tensor(int(ints(1, high=4)[0]) + 1, dtype=torch.int32)
+        return (ints(16), groups, tokens(4, 3), num_reqs.to(device))
+    if name == "_spec_seed_rows_compiled":
+        packed = ints(3, 6, high=16, dtype=torch.long)
+        packed[:, 1:3] = ints(3, 2, high=2, dtype=torch.long)
+        return (ints(16, high=2), packed, 2, 8)
+    if name == "subst_prefix_compiled":
+        return (ints(4, 3, high=100, dtype=torch.long), 8, torch.int32)
+    if name == "subst_prefix_extract_compiled":
+        return (
+            ints(4, 3, high=100, dtype=torch.long),
+            8,
+            torch.int32,
+            ints(8),
+            ints(4, high=7),
+        )
+    assert name == "spec_tail_compiled"
+    return (tokens(4, 3), ints(4, 2, high=100), ints(4, high=3), 4, None, 16)
+
+
+def _flat(out) -> list:
+    """The tensors of a (nested) result or argument tuple, on the CPU."""
+    if isinstance(out, torch.Tensor):
+        return [out.cpu()]
+    if isinstance(out, (list, tuple)):
+        return [t for o in out for t in _flat(o)]
+    return []
+
+
+def _cpu(args: tuple) -> tuple:
+    return tuple(
+        a.cpu().clone()
+        if isinstance(a, torch.Tensor)
+        else [t.cpu().clone() for t in a]
+        if isinstance(a, list)
+        else a
+        for a in args
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("name", list(RUNNER_REGIONS))
+def test_runner_region_direct_call_on_tpu(monkeypatch, name):
+    """With direct_dispatch on, the second call of each runner glue region
+    (same shapes, new values) calls the "tpu" backend's graph without Dynamo
+    and returns, and writes, what the eager function does."""
+    _features(monkeypatch, direct_dispatch=True)
+    region = _region(name)
+    monkeypatch.setattr(region, "_compiled", None)
+    caller = getattr(RUNNER_REGIONS[name], name)
+    device = torch.device("tpu")
+    gen = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        caller(*_region_args(name, gen, device))
+        compiled = region._compiled
+        assert isinstance(compiled, direct_dispatch.DirectDispatch)
+
+        def through_dynamo(*a, **k):
+            raise AssertionError(f"{name}: second call went through Dynamo")
+
+        monkeypatch.setattr(compiled, "_compiled", through_dynamo)
+        args = _region_args(name, gen, device)
+        ref_args = _cpu(args)
+        got = caller(*args)
+        ref = region._fn(*ref_args)
+    got_flat, ref_flat = _flat(got), _flat(ref)
+    assert len(got_flat) == len(ref_flat)
+    for g, r in zip(got_flat, ref_flat):
+        assert torch.equal(g, r), name
+    # In-place writes (the read offsets) match too.
+    for a, r in zip(_flat(list(args)), _flat(list(ref_args))):
+        assert torch.equal(a, r), name

@@ -225,6 +225,19 @@ class SharedFeatures:
     # removes are worth that startup time and HBM.
     warm_spec_logits_lengths: bool = False
 
+    # Static-shape glue regions built with compilation/direct_dispatch.py's
+    # tpu_compile (the runner's, and a model's) call their graphs directly
+    # once their inputs repeat. Each region reads this field at its first
+    # call, so a region built at import follows the configured value;
+    # TPUModelRunner.profile_run drops the direct calls after its dynamo
+    # reset.
+    # Off by default: a direct call skips Dynamo's guards, so it relies on
+    # each region's inputs keeping their shapes and types.
+    # TODO(DRZDONG): make it the default and remove this field once a TPU run
+    # of a model that does not ask for it shows matching outputs and no
+    # recompilation.
+    direct_dispatch: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
