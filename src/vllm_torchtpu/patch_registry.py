@@ -119,6 +119,9 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_abort_on_preemption", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_raiden_pd_completion", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
+    # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
+    # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.
+    Patch("vllm_torchtpu.structured_decoding.gaad:patch_scheduler", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
@@ -174,6 +177,13 @@ PATCHES = (
     # TODO(https://github.com/vllm-project/vllm/issues/71730): Remove once the
     # pinned vLLM lets a platform allow GQA DCP wider than a KV head's replicas.
     Patch("vllm_torchtpu.distributed.dcp:_patch_vllm_gqa_dcp_limit", ("plugin_load",)),
+    # Register Mamba3Config with transformers AutoConfig and
+    # `--config-format mamba3` before any ModelConfig is parsed; kept out of
+    # models/mamba.register() so that hook stays framework-free.
+    Patch(
+        "vllm_torchtpu.models.mamba.config:register_mamba3_config",
+        ("plugin_load",),
+    ),
     # Before create_engine_config resolves --device-ids.
     Patch(
         "vllm_torchtpu.distributed.tpu_multiport_dp:install_device_ids_patch",

@@ -49,6 +49,7 @@ from vllm_torchtpu.distributed.kv_transfer.connector_names import (
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
     validate_raiden_pd_config,
 )
+from vllm_torchtpu.gqa_head_padding import pads_query_heads
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import (
     apply_default_runai_streamer_memory_limit,
@@ -264,7 +265,8 @@ def _tpu_async_scheduling_incompatibility(vllm_config: VllmConfig) -> str | None
 
     The single list of what TPU's async scheduling does not support:
     speculative methods other than the EAGLE-style ones (ngram needs the
-    sampled tokens on the host, which async scheduling defers), and pipeline
+    sampled tokens on the host, which async scheduling defers), GaaD
+    (plans draft rows from committed host grammar state), and pipeline
     parallelism. ``VllmConfig.__post_init__``
     (``_patch_vllm_tpu_runner_validation``) turns unrequested async scheduling
     (``async_scheduling is None``) off for them; under explicit
@@ -275,6 +277,12 @@ def _tpu_async_scheduling_incompatibility(vllm_config: VllmConfig) -> str | None
     spec = vllm_config.speculative_config
     if spec is not None and not spec.use_eagle():
         return f"{spec.method}-based speculative decoding"
+    # Imported here: the structured_decoding package imports vllm.config,
+    # which needs the platform this module defines.
+    from vllm_torchtpu.structured_decoding import gaad
+
+    if gaad.is_enabled(vllm_config):
+        return "GaaD"
     if vllm_config.parallel_config.pipeline_parallel_size > 1:
         return "pipeline parallelism"
     return None
@@ -599,8 +607,12 @@ def _validate_phased_profiling_config(vllm_config: "VllmConfig") -> None:
 def _validate_lora_config(vllm_config: "VllmConfig") -> None:
     """Rejects LoRA settings that the TPU LoRA path does not support yet.
 
-    LoRA runs on a single chip with a dense generative model without
-    speculative decoding. Other settings fail here with the reason.
+    LoRA runs on a dense generative model without speculative decoding, on
+    one chip or with tensor parallelism. Other settings fail here with the
+    reason.
+
+    The model's config hook has run by now, so padded query heads are already
+    recorded on the model config.
     """
     lora_config = vllm_config.lora_config
     if lora_config is None:
@@ -608,9 +620,17 @@ def _validate_lora_config(vllm_config: "VllmConfig") -> None:
     model_config = vllm_config.model_config
     parallel_config = vllm_config.parallel_config
     unsupported = {
-        # RowParallelLinearWithLoRA adds the bias on rank 0 only, so the ranks
-        # would compile different graphs.
-        "tensor_parallel_size > 1": parallel_config.tensor_parallel_size > 1,
+        # vLLM slices q_proj's LoRA B and o_proj's LoRA A by the checkpoint's
+        # head layout. gqa_head_padding inserts zero heads into the layers, so
+        # each rank would take the wrong slice of the adapter.
+        "tensor_parallel_size that pads the query heads": pads_query_heads(
+            model_config
+        ),
+        # vLLM does not wrap a sharded subclass of MergedColumnParallelLinear,
+        # so the adapter weights of the GDN projections would be dropped.
+        "tensor_parallel_size > 1 on a hybrid model": (
+            parallel_config.tensor_parallel_size > 1 and model_config.is_hybrid
+        ),
         # Untested; each DP engine has its own LoRA manager.
         "data_parallel_size > 1": parallel_config.data_parallel_size > 1,
         # Untested.
@@ -635,7 +655,7 @@ def _validate_lora_config(vllm_config: "VllmConfig") -> None:
         # hands vLLM's classification head one row per request, so the head
         # rejects the mapping. Embedding models are untested.
         "pooling models": model_config.runner_type == "pooling",
-        # Only meaningful with tensor parallelism.
+        # Untested; tensor parallelism runs vLLM's default LoRA sharding.
         "fully_sharded_loras": lora_config.fully_sharded_loras,
         # The TPU runner never sets the tower or connector mappings.
         "enable_tower_connector_lora": lora_config.enable_tower_connector_lora,
@@ -1479,6 +1499,11 @@ class TpuPlatform(Platform):
         is_attention_free = (
             model_config.is_attention_free if model_config is not None else False
         )
+        # Imported here: the structured_decoding package imports vllm.config,
+        # which needs the platform this module defines.
+        from vllm_torchtpu.structured_decoding import gaad
+
+        gaad.check_config(vllm_config)
         if (
             scheduler_config.async_scheduling
             and (incompat := _tpu_async_scheduling_incompatibility(vllm_config))
