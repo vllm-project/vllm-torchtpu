@@ -24,8 +24,11 @@ the two-boot round-trip test sleeps 15 s once during Boot 1.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import pathlib
+import signal
 import socket
 import stat
 import subprocess
@@ -45,6 +48,7 @@ _SCRIPT_PATH = (
 
 _FAKE_VLLM_BODY = """\
 import hashlib
+import contextlib
 import json
 import os
 import pathlib
@@ -288,13 +292,22 @@ class _Harness:
             "STARTUP_TIMEOUT_S": "30",
             **(env or {}),
         }
-        return subprocess.run(
+        proc = subprocess.Popen(
             ["bash", str(_SCRIPT_PATH), *args],
             env=run_env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=120,
+            start_new_session=True,
         )
+        try:
+            stdout, stderr = proc.communicate(timeout=120)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            if proc.poll() is None:
+                proc.wait()
+        return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
 
     def pkill_calls(self) -> list[str]:
         log = self.stub_logs / "pkill.calls"
@@ -334,6 +347,8 @@ def test_storage_restart_two_boot_round_trip(tmp_path: pathlib.Path) -> None:
     storage_dir = pathlib.Path(str(extra1["raiden_storage_path"]))
     assert storage_dir == pathlib.Path(str(extra2["raiden_storage_path"]))
     assert storage_dir.parent == harness.tmpdir.resolve()
+    assert extra1["raiden_storage_model_name"] == "mgoin/Kimi-K3-pruned75"
+    assert extra2["raiden_storage_model_name"] == "mgoin/Kimi-K3-pruned75"
     assert extra1["raiden_storage_properties"] == "direct_io=false"
     assert extra2["raiden_storage_properties"] == "direct_io=false"
     assert not storage_dir.exists()
@@ -349,7 +364,7 @@ def test_storage_restart_two_boot_round_trip(tmp_path: pathlib.Path) -> None:
         ("--settle-s", "1"),
     ],
 )
-def test_prelaunch_failure_never_calls_pkill(
+def test_removed_and_unknown_flags_rejected_before_launch(
     tmp_path: pathlib.Path, bad_args: tuple[str, ...]
 ) -> None:
     harness = _Harness(tmp_path)
