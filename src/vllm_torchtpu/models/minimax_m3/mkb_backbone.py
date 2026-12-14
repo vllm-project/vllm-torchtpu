@@ -1842,6 +1842,10 @@ def _arm_attn_c32(inner: Any, layers: list, armed: Any, n: int, t0: float) -> in
     plan = Plan(first=sites[0].idx, sites=sites, mesh=armed.mesh, axis=axis, n=n, mode="attn", stack=(),
                 aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()), norm_keys=norm_keys,
                 attn_kind=kind)
+    if envs.TPU_MINIMAX_M3_MK_PRECAST_SMALL:
+        # the c32 call reads the o_proj scale as its [1, H] f32 copy: the per-layer in-graph converts go away
+        npc = persist_small_f32([s.layer for s in sites])
+        logger.warning("[mkb] TPU_MINIMAX_M3_MK_PRECAST_SMALL: %d small operands precast to f32 at arm (c32)", npc)
     a0 = sites[0].layer.self_attn
     st = _c32_statics(a0, n)
     if kind == "c32ns":
@@ -1915,7 +1919,7 @@ def _c32_attn_forward(attn: Any, step: dict, qkv: torch.Tensor) -> torch.Tensor:
     out_names = NS_PLAN_OUT if ns else C32_PLAN_OUT
     xa = op(*[p[nm] for nm in out_names], qkv, md.seq_lens, md.block_tables, md.query_start_loc,
             md.request_distribution, *((plan.tp_rank,) if ns else ()), norm_hoist._stacked(attn, norm_hoist.QK_TABLE), attn.kv_cache.kv_cache, attn.index_cache.kv_cache,
-            attn.scale_cache.kv_cache, attn.o_proj.weight, attn.o_proj.weight_scale)
+            attn.scale_cache.kv_cache, attn.o_proj.weight, _f32(attn.o_proj, "weight_scale"))
     if attn.o_proj.reduce_results:
         xa = tensor_model_parallel_all_reduce(xa)
     return xa

@@ -66,3 +66,24 @@ def test_cast_small_is_noop_on_the_precast_shape():
     for d in (armed, unarmed):
         assert d["s1"].shape == (1, 48) and d["s1"].dtype == jnp.float32
         assert (d["s1"] == want).all()
+
+
+def test_c32_oproj_scale_precast_same_bits():
+    """The c32 call reads the o_proj scale as its [1, H] f32 copy: the split kernel's operand (reshape(1, -1) f32) and
+    the fallback's served o_proj (scale cast to x's dtype) see the same values as from the raw [H] bf16 scale."""
+    jnp = pytest.importorskip("jax.numpy")
+    from vllm_torchtpu.kernels.experimental.mkb import oproj_stage
+
+    ly = _layer()
+    raw = ly.self_attn.o_proj.weight_scale
+    raw.data = (2.0 ** torch.randint(-8, 2, raw.shape)).to(torch.bfloat16)  # served scales are powers of two
+    mb.persist_small_f32([ly])
+    cp = mb._f32(ly.self_attn.o_proj, "weight_scale")
+    a = jnp.asarray(raw.to(torch.float32).numpy()).astype(jnp.bfloat16)
+    b = jnp.asarray(cp.numpy())
+    assert (a.reshape(1, -1).astype(jnp.float32) == b.reshape(1, -1).astype(jnp.float32)).all()
+    x = jnp.asarray(torch.randn(8, 32).numpy()).astype(jnp.bfloat16)
+    w = jnp.asarray(torch.randn(32, 64).numpy()).astype(jnp.float8_e4m3fn)
+    ya = oproj_stage.served_oproj_at(x, w, a.reshape(-1))
+    yb = oproj_stage.served_oproj_at(x, w, b.reshape(-1))
+    assert ya.dtype == yb.dtype and (ya == yb).all()
