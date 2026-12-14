@@ -374,8 +374,12 @@ class SelectPrTestsTest(unittest.TestCase):
             (None, "shadow"),
             ("", "shadow"),
             ("false", "shadow"),
+            ("\u00b2", "shadow"),  # superscript 2: isdigit() but not int()
         ):
             self.assertEqual(sp.split_half(pr), half, pr)
+        # select() takes a resolved mode; split must go through split_half.
+        with self.assertRaises(ValueError):
+            self._select(files, "split")
         self.assertFalse(on.split)
         self.assertFalse(on.record()["split"])
         split_on = sp.select(

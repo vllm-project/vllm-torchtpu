@@ -241,7 +241,7 @@ def split_half(pull_request: str | None) -> str:
     half. A PR's number never changes, so every build of it gets the same half.
     """
     number = (pull_request or "").strip()
-    if not number.isdigit():
+    if not (number.isascii() and number.isdigit()):
         return "shadow"
     return "on" if int(number) % 2 == 0 else "shadow"
 
@@ -442,9 +442,11 @@ def select(
 ) -> Selection:
     """Take the union, over `changed_files`, of the steps each one needs.
 
-    `mode` is on or shadow (or off); `split` says it came from the 50/50
-    split, for the record.
+    `mode` is off, shadow or on (a caller resolves split with split_half
+    first); `split` says it came from the 50/50 split, for the record.
     """
+    if mode not in ("off", "shadow", "on"):
+        raise ValueError(f"select() takes off, shadow or on, not {mode!r}")
     test_imports = test_imports or ImportIndex(repo_root)
     needed: set[str] = set()
     full_build_file = ""

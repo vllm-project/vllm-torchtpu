@@ -2717,6 +2717,9 @@ class TestBootstrapUnits(unittest.TestCase):
             (pr_env, "on"),
             ({**pr_env, "BUILDKITE_PULL_REQUEST": "43"}, "shadow"),
             ({**pr_env, "CI_DIFF_AWARE_MODE": " Split "}, "on"),
+            # A /ci run build carries its PR's number (ci_command.py sends
+            # pull_request_id), so it gets the same half as the PR's pushes.
+            ({**pr_env, "CI_RUN_TPU": "1"}, "on"),
         ):
             with self.subTest(env=env):
                 rec = self._run_bootstrap(env, files=[script])
@@ -2738,6 +2741,16 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         record = json.loads(dict(no_pr.meta)["diff-aware"])
         self.assertEqual((record["mode"], record["split"]), ("shadow", True))
+        # A split_half error is a selector error: annotated, every step runs.
+        with mock.patch.object(
+            bp.select_pr_tests, "split_half", side_effect=ValueError("bad pr")
+        ):
+            bad_half = self._run_bootstrap(pr_env, files=[script])
+        self.assertIn(
+            ("warning", "diff-aware"), [(a[0], a[1]) for a in bad_half.annotations]
+        )
+        self.assertNotIn("diff-aware", dict(bad_half.meta))
+        self.assertEqual(skipped_keys(self._run_next_stage(bad_half)), {})
 
         # Off, and builds outside the plain PR suite, never select.
         off = self._run_bootstrap(
