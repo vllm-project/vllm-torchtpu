@@ -67,7 +67,8 @@ def tc_bitmask_fits(b: int, dcp_size: int, k: int, slot_words: int) -> bool:
         and dcp_size in (2, 4, 8)
         and k == 32 * _MASK_WORDS
         and slot_words % _TILE == 0
-        and slot_words >= _cdiv(b, 2 * _SUB) * _TILE
+        # b <= _MAX_TOKENS = 2 * _SUB rows fill one output tile.
+        and slot_words >= _TILE
     )
 
 
