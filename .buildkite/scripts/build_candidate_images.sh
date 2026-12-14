@@ -23,9 +23,9 @@
 # Records, as Buildkite meta-data, each image's digest reference
 # (nightly-candidate-<target>), the build date (nightly-date, so a promotion
 # that finishes after midnight keeps the build's date) and the vLLM ref, then
-# uploads pipeline_nightly_qualify.yml with the dev digest as
-# CANDIDATE_DEV_IMAGE, CANDIDATE_PROD_IMAGE and NIGHTLY_OWNS_REPORT (1 for the
-# scheduled build only).
+# uploads pipeline_nightly_qualify.yml with the dev and prod digests as
+# CANDIDATE_DEV_IMAGE and CANDIDATE_PROD_IMAGE, and NIGHTLY_OWNS_REPORT (1 for
+# the scheduled build only).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

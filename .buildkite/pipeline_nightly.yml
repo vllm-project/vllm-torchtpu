@@ -19,8 +19,8 @@
 #      check prod and push them under an immutable candidate tag
 #      (scripts/build_candidate_images.sh).
 #   2. Trigger vllm-torchtpu-functional and vllm-torchtpu-performance in
-#      parallel at this commit with CI_IMAGE set to the candidate dev digest,
-#      so neither rebuilds it.
+#      parallel at this commit with CI_IMAGE and CI_IMAGE_PROD set to the
+#      candidate dev and prod digests, so neither rebuilds them.
 #   3. Annotate this build with links to every failed job of either child
 #      (scripts/annotate_nightly_failures.py).
 #   4. Once both pass, copy the tested digests to latest, nightly-YYYYMMDD and

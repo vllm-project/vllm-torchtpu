@@ -168,14 +168,15 @@ class TestSetupDockerEnv(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("CI_IMAGE_PROD", proc.stderr)
         self.assertEqual(_meta_sets(calls), [])
-        # The dev target ignores it.
+        # The dev target ignores it and uses CI_IMAGE (the triggers set both).
+        dev = f"{_IMAGE_REPO}@sha256:{'d' * 64}"
         proc, calls = self._run(
-            target="dev", manifest_rc=0, extra_env={"CI_IMAGE_PROD": given}
+            target="dev",
+            manifest_rc=0,
+            extra_env={"CI_IMAGE": dev, "CI_IMAGE_PROD": given},
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        self.assertEqual(
-            _meta_sets(calls), [("CI_IMAGE_TAG", f"{_IMAGE_REPO}:deadbeef-vllmsha123")]
-        )
+        self.assertEqual(_meta_sets(calls), [("CI_IMAGE_TAG", dev)])
 
     def test_non_canary_reuses_registry_image_without_building(self) -> None:
         for target, expected_key, expected_tag in (

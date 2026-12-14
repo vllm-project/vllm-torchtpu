@@ -163,15 +163,16 @@ class TestPromoteNightlyImages(_ScriptTest):
                     self.assertEqual(
                         create[-1], f"{_GAR}/vllm-torchtpu-{target}@{_DIGEST[target]}"
                     )
-                self.assertEqual(
-                    _tags(creates[0]),
-                    [
-                        f"{_GAR}/vllm-torchtpu-ci:latest",
-                        f"{_GAR}/vllm-torchtpu-ci:nightly-20261203",
-                        f"{_GAR}/torchtpu-vllm-ci:latest",
-                        f"{_GAR}/torchtpu-vllm-ci:nightly-20261203",
-                    ],
-                )
+                for create, target in zip(creates[:3], order):
+                    self.assertEqual(
+                        _tags(create),
+                        [
+                            f"{_GAR}/vllm-torchtpu-{target}:latest",
+                            f"{_GAR}/vllm-torchtpu-{target}:nightly-20261203",
+                            f"{_GAR}/torchtpu-vllm-{target}:latest",
+                            f"{_GAR}/torchtpu-vllm-{target}:nightly-20261203",
+                        ],
+                    )
                 # lkg last, and dev:lkg (the ordering pointer) last of all.
                 self.assertEqual(
                     [_tags(c) for c in creates[3:]],
