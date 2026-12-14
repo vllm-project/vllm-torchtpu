@@ -33,6 +33,9 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
     plan_weight_ring,
     vmem_bytes,
 )
+from vllm_torchtpu.kernels.experimental.fused_moe_decode import (
+    fused_moe_decode_kernel as kernel_module,
+)
 from vllm_torchtpu.kernels.router_topk import router_topk
 from vllm_torchtpu.layers.adapter import fused_moe_decode as adapter
 
@@ -537,3 +540,21 @@ def test_scatter_rows_is_own_slice_of_all_reduce(setup_n, m, ep, i_block):
         assert rel.max() < 1e-2
     # Positive control: a one-row shift of the slices must not match.
     assert not np.allclose(np.roll(own, 1, axis=0), full, rtol=1e-2, atol=1e-3)
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("m", [8, 32])
+@pytest.mark.parametrize("ep", [False, True])
+@pytest.mark.parametrize("fold", [False, True])
+def test_one_shot_all_reduce_is_bitwise_the_two_hop(setup, m, ep, fold, monkeypatch):
+    """Up to _ONE_SHOT_MAX_ROWS rows the all-reduce is one hop, summing every
+    column in the order the two-hop form sums its chunk: every bit matches."""
+    assert m <= kernel_module._ONE_SHOT_MAX_ROWS
+    run, _ = _inputs(setup, m, ep, padded=True, seed=500 + m)
+    path = functools.partial(_fused, ep=ep, fold=fold)
+    one_shot = run(path)
+    monkeypatch.setattr(kernel_module, "_ONE_SHOT_MAX_ROWS", 0)
+    two_hop = run(path)
+    assert np.isfinite(one_shot).all()
+    assert all(np.array_equal(one_shot[0], one_shot[r]) for r in range(N))
+    np.testing.assert_array_equal(one_shot, two_hop)

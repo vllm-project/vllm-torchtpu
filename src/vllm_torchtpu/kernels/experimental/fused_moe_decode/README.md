@@ -166,7 +166,10 @@ arms only with TP attention (DP 1).
   peer the chunk that peer keeps in one remote copy, and sums the n chunks it
   receives. That gives reduce-scatter semantics without a ring or per-hop
   reduction, one hop of n concurrent copies instead of n - 1 dependent steps,
-  which suits latency-bound decode sizes. With `scatter_rows` it is the
+  which suits latency-bound decode sizes. Up to 32 padded rows the all-gather
+  is dropped too: each rank sends its whole partial to every peer and sums all
+  n, in the same order, so the output is the two-hop form's to the bit with one
+  hop of latency less. With `scatter_rows` it is the
   all-to-all + local sum over token rows only. The cross-rank barrier is
   signalled at entry and waited only before the all-to-all, so the expert
   loop hides it.
