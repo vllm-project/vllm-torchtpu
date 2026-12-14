@@ -398,6 +398,7 @@ if TYPE_CHECKING:
     TPU_FUSED_OPROJ_AR_MAX_ROWS: int = 16
     TPU_FUSED_UV_OPROJ: bool = False
     TPU_GLMMK_S4_ATTN_PREFETCH_UV: bool = False
+    TPU_GLMMK_S5A_PREFETCH_QKVA: bool = False
     TPU_FP8_SKINNY_SCALE_DMA: bool = False
     TPU_FP8_SKINNY_HBM_PIN_SITES: str = "self_attn.o_proj,q_b_proj"
     TPU_LM_HEAD_HBM: str = "drafter"
@@ -2988,6 +2989,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # all-reduce kernel reads them from VMEM instead of HBM. Same arithmetic;
     # off, every path is unchanged.
     "TPU_GLMMK_S4_ATTN_PREFETCH_UV": env_bool("TPU_GLMMK_S4_ATTN_PREFETCH_UV", False),
+    # With TPU_FUSED_NORM_QKVA and the NVFP4 MoE decode kernel: on the dense
+    # schedule up to 16 kernel rows, layer L's MoE kernel DMAs the first K-slabs
+    # of layer L+1's fused qkv_a weight into a VMEM output during its
+    # all-reduce epilogue, and layer L+1's fused_norm_qkva, run in the same op,
+    # reads those slabs from VMEM instead of streaming them. Same arithmetic;
+    # off, every path is unchanged.
+    "TPU_GLMMK_S5A_PREFETCH_QKVA": env_bool("TPU_GLMMK_S5A_PREFETCH_QKVA", False),
     # Per-channel FP8 dense linears whose decode weight XLA reads from HBM: route
     # M <= 16 through the weight-streaming Pallas kernel
     # (kernels/quantized_matmul/fp8_skinny.py), XLA otherwise. Outputs differ from
