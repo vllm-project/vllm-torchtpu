@@ -206,6 +206,9 @@ class ServingConfigs:
     decode_query_size: int = 1
     cp_group_size: int | None = None
     attention_scope: AttentionScope = AttentionScope.FULL
+    # Fold the score scale into q where that is exact, and skip the QK mask on
+    # MIXED blocks it would keep whole. Both keep the plain path's bits.
+    vpu_diet: bool = True
     return_lse: bool = False
     skip_kv_update: bool = False
     mask_invalid_v: bool | None = None

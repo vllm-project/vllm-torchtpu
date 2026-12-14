@@ -28,3 +28,12 @@ def next_power_of_2(x: int) -> int:
     """Smallest power of 2 that is >= `x` (`x` > 0)."""
     assert x > 0
     return 1 << (x - 1).bit_length()
+
+
+def is_power_of_two(x: float) -> bool:
+    """Whether `x` is 2**k for an integer k, negative k included (1/16 is)."""
+    if not 0.0 < x < float("inf"):
+        return False
+    # A float's ratio in lowest terms has a power-of-two denominator.
+    num, _ = float(x).as_integer_ratio()
+    return num & (num - 1) == 0
