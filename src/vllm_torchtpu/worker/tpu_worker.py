@@ -752,6 +752,7 @@ class TPUWorker(WorkerBase):
         pp_handoff_hbm_reserve_gb = round(reserves.pp_handoff / utils.GBYTES, 2)
         routed_experts_hbm_reserve_gb = round(reserves.routed_experts / utils.GBYTES, 2)
         megakernel_hbm_reserve_gb = round(reserves.megakernel / utils.GBYTES, 2)
+        spec_verify_hbm_reserve_gb = round(reserves.spec_verify / utils.GBYTES, 2)
         total_hbm_avail_gb = round(available / utils.GBYTES, 2)
         logger.info(
             "Memory statistics | "
@@ -763,6 +764,7 @@ class TPUWorker(WorkerBase):
             "pp_handoff_hbm_reserve_gb=%rGiB | "
             "routed_experts_hbm_reserve_gb=%rGiB | "
             "megakernel_hbm_reserve_gb=%rGiB | "
+            "spec_verify_hbm_reserve_gb=%rGiB | "
             "total_hbm_avail_gb=%rGiB | "
             "profile_run=%s",
             total_hbm_limit_gb,
@@ -773,6 +775,7 @@ class TPUWorker(WorkerBase):
             pp_handoff_hbm_reserve_gb,
             routed_experts_hbm_reserve_gb,
             megakernel_hbm_reserve_gb,
+            spec_verify_hbm_reserve_gb,
             total_hbm_avail_gb,
             "skipped" if profile_skipped else "ran",
         )
@@ -791,13 +794,19 @@ class TPUWorker(WorkerBase):
                 )
             if reserves.megakernel > 0:
                 fix += ", or turning the megakernel off"
+            if reserves.spec_verify > 0:
+                fix += (
+                    ", or lowering --max-num-seqs, --max-num-batched-tokens or "
+                    "num_speculative_tokens"
+                )
             raise ValueError(
                 f"{total_hbm_used_gb=}GiB plus the HBM reserved after the "
                 f"memory profile ({kv_connector_hbm_reserve_gb=}GiB, "
                 f"{lora_slot_write_hbm_gb=}GiB, "
                 f"{pp_handoff_hbm_reserve_gb=}GiB, "
                 f"{routed_experts_hbm_reserve_gb=}GiB, "
-                f"{megakernel_hbm_reserve_gb=}GiB) exceeds "
+                f"{megakernel_hbm_reserve_gb=}GiB, "
+                f"{spec_verify_hbm_reserve_gb=}GiB) exceeds "
                 f"{total_hbm_limit_cap_gb=}GiB by "
                 f"{-total_hbm_avail_gb}GiB. Please consider {fix}."
             )

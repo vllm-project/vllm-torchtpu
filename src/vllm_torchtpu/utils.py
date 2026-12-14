@@ -238,6 +238,9 @@ class HbmReserves(NamedTuple):
       routed_experts:  what the routed-experts capture tables take.
       megakernel:      what the megakernel's compiled steps and bind buffers
                        take (allocated at capture_model).
+      spec_verify:     what the non-greedy spec-decode verify's float32
+                       uniforms (`recover_u`) take at the longest verify
+                       chunk.
     """
 
     kv_connector: int
@@ -245,6 +248,7 @@ class HbmReserves(NamedTuple):
     pp_handoff: int
     routed_experts: int
     megakernel: int = 0
+    spec_verify: int = 0
 
 
 def compute_hbm_budget(devices: Any, gpu_memory_utilization: float) -> HbmBudget:
