@@ -61,13 +61,20 @@ DOCS_RE = re.compile(
     r"|^LICENSE$|^\.git-blame-ignore-revs$|^\.pyrefly-baseline\.json$)"
 )
 
-# The PR unit-test steps that collect every test file under tests/ (their
+# The PR unit-test steps that collect test files under tests/ (their
 # `test-file-pattern` in pipeline_tests.yml) before `-m` filters the tests.
-# Collection imports the file, so its module-level code runs in both.
+# Collection imports the file, so its module-level code runs in every step
+# whose pattern matches it.
 GENERAL_STEP = "unit_tests_general_pr"
+LLM_STEP = "unit_tests_llm_pr"
 MULTICHIP_STEP = "unit_tests_multichip_pr"
 UNIT_TEST_STEPS = frozenset({GENERAL_STEP, MULTICHIP_STEP})
-# Those two leave this file out; it has steps of its own.
+# Shared-engine E2E tests split out of unit_tests_general_pr into a file-split
+# step of their own; unit_tests_multichip_pr still collects them.
+LLM_TEST_DIRS = ("tests/entrypoints/llm/",)
+LLM_TEST_FILES = frozenset({"tests/models/qwen4_exp/test_qwen4_exp_tiny_e2e.py"})
+LLM_TEST_STEPS = frozenset({LLM_STEP, MULTICHIP_STEP})
+# Those steps leave this file out; it has steps of its own.
 SPEC_DECODE_E2E = "tests/entrypoints/llm/test_speculative_decoding.py"
 SPEC_DECODE_STEPS = frozenset(
     {"unit_tests_spec_decode_pr", "unit_tests_spec_decode_multichip_pr"}
@@ -75,6 +82,14 @@ SPEC_DECODE_STEPS = frozenset(
 _TEST_FILE_RE = re.compile(r"^(test_.*|.*_test)\.py$")
 # Where test files live; ImportIndex reads them all for imports of a test module.
 _TEST_DIRS = ("tests",)
+
+
+def is_llm_test_file(path: str) -> bool:
+    """True if `path` is collected by `LLM_STEP` instead of `GENERAL_STEP`."""
+    return path != SPEC_DECODE_E2E and (
+        path in LLM_TEST_FILES
+        or any(path.startswith(prefix) for prefix in LLM_TEST_DIRS)
+    )
 
 
 class ConfigError(ValueError):
@@ -350,6 +365,8 @@ def classify(
             return frozenset(), "unit test file"
         if path == SPEC_DECODE_E2E:
             return SPEC_DECODE_STEPS, "unit test file"
+        if is_llm_test_file(path):
+            return LLM_TEST_STEPS, "unit test file"
         return UNIT_TEST_STEPS, "unit test file"
     return None, "full build"
 

@@ -3589,20 +3589,39 @@ class TestBootstrapUnits(unittest.TestCase):
                     commands = " ".join(map(str, step.get("commands", [])))
                     if "run_multihost.sh" in commands:
                         self.assertIn(v7x_only, cond, where)
-                # A lane bktec shards plans and uploads under the generation's
-                # prefix, which keeps its recorded durations from the others'.
-                prefixes = {
-                    config.get("location-prefix")
+                # A lane bktec shards plans and uploads under a generation- and
+                # step-scoped prefix, which keeps each generation's and step's
+                # recorded durations from poisoning the others'.
+                test_configs = [
+                    (step.get("key") or step.get("label"), config)
                     for step in uploaded[f"{lane}:{gen.name}"]
                     for plugin in step.get("plugins", [])
                     if isinstance(plugin, dict)
                     for name, config in plugin.items()
                     if name.partition("#")[0] == self.bp._TESTS_PLUGIN_SOURCE
-                }
+                ]
                 if lane == "tests":
-                    self.assertTrue(prefixes, "the tests lane has no tests plugin")
-                if prefixes:
-                    self.assertEqual(prefixes, {f"{gen.name}/"}, (lane, gen.name))
+                    self.assertTrue(test_configs, "the tests lane has no tests plugin")
+                if test_configs:
+                    gen_prefix = f"{gen.name}/"
+                    prefixes: list[str] = []
+                    for step_id, config in test_configs:
+                        prefix = config.get("location-prefix")
+                        self.assertIsInstance(prefix, str, (lane, gen.name, step_id))
+                        assert isinstance(prefix, str)
+                        self.assertTrue(
+                            prefix.startswith(gen_prefix),
+                            (lane, gen.name, step_id, prefix),
+                        )
+                        self.assertTrue(
+                            prefix.endswith("/"),
+                            (lane, gen.name, step_id, prefix),
+                        )
+                        self.assertNotEqual(
+                            prefix, gen_prefix, (lane, gen.name, step_id, prefix)
+                        )
+                        prefixes.append(prefix)
+                    self.assertCountEqual(prefixes, set(prefixes), (lane, gen.name))
 
 
 if __name__ == "__main__":

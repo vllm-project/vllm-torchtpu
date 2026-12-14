@@ -61,17 +61,19 @@ steps:
         key: "unit_tests_cpu_pr"
         <<: *cpu_unit_test_defaults
         if: 'build.env("NIGHTLY") != "1"'
-        # bktec splits the files across the shards by recorded timing. It does
-        # not know the marker filter, so a shard can get only TPU-marked files
-        # and collect nothing; exit 5 (no tests collected) is tolerated per
-        # shard, as in the TPU steps.
-        parallelism: 3
+        # bktec splits the files across the shards by recorded timing (kept
+        # file-split so files with expensive module-scoped subprocess fixtures
+        # run their setup once). It does not know the marker filter, so a shard
+        # can get only TPU-marked files and collect nothing; exit 5 (no tests
+        # collected) is tolerated per shard, as in the TPU steps.
+        parallelism: 6
         commands:
           - .buildkite/kubernetes/run.sh bash -c 'bktec run || [ $$? -eq 5 ]'
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
+              location-prefix: "cpu-pr/"
               test-cmd: "pytest -sv --timeout=600 -m 'not tpu_test and not multichip and not nightly' --junit-xml={{resultPath}} {{testExamples}}"
 
       - label: "Unit Tests - CPU (Nightly)"
@@ -82,5 +84,6 @@ steps:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
+              location-prefix: "cpu-nightly/"
               fail-on-no-tests: true
               test-cmd: "pytest -sv --timeout=600 -m 'not tpu_test and not multichip' --junit-xml={{resultPath}} {{testExamples}}"

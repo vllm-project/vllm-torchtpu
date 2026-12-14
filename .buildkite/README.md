@@ -158,11 +158,13 @@ file's v7x-only `if` (`*v7x_only` or `*nightly_v7x_only` in
 out.
 
 The sharded steps of `pipeline_tests.yml` report to one Test Engine suite,
-`tpu-ci`, for every generation. Its `tests` plugin sets `location-prefix` to
-the generation's name, so the suite records each generation's test durations
-under its own paths (`v6e/tests/...`, `v7x/tests/...`) and bktec balances a
-generation's shards on its own durations. A new generation gets its prefix from
-`TPU_GENERATION`.
+`tpu-ci`, for every generation. Each step's `tests` plugin sets
+`location-prefix` to `<generation>/<step>/` (e.g. `v7x/general-pr/`,
+`v7x/llm-pr/`), so the suite records each generation's and step's test durations
+under its own paths (`v6e/general-pr/tests/...`, `v7x/general-pr/tests/...`) and
+bktec balances each step's shards on its own durations without mixing runs that
+use different marker filters or sharding modes. A new generation gets its
+generation prefix from `TPU_GENERATION`.
 
 The `integration` and `perf` lanes go up the same way as `tests`, once per
 generation in `TPU_GENERATION_FILES`: their eight-core steps take a v6e 2x4
@@ -271,10 +273,12 @@ choice from the PR's changed files, using the rules in `ci_paths.yaml`:
 - A docs file (`select_pr_tests.DOCS_RE`, the same pattern that makes
   `bootstrap.py` skip CI for a docs-only change) or a path under `cpu_only`
   needs no TPU step.
-- A test file under `tests/` needs the two PR unit-test steps that collect it
-  (`unit_tests_general_pr` and `unit_tests_multichip_pr`;
-  `test_speculative_decoding.py` maps to its own two steps). A test module
-  that other tests import from needs the full build.
+- A test file under `tests/` needs the PR unit-test steps that collect it
+  (`unit_tests_general_pr` and `unit_tests_multichip_pr`; shared-engine E2E
+  files under `tests/entrypoints/llm/` and
+  `tests/models/qwen4_exp/test_qwen4_exp_tiny_e2e.py` map to `unit_tests_llm_pr`
+  and `unit_tests_multichip_pr`; `test_speculative_decoding.py` maps to its own
+  two steps). A test module that other tests import from needs the full build.
 - Any other file, an empty diff, or a selector error runs every step.
 
 Skipped steps still show in the build, with a "Diff-aware selection" skip
