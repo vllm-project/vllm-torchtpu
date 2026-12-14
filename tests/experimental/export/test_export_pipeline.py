@@ -1475,7 +1475,12 @@ def test_fit_num_blocks_to_hbm_fills_the_budget_with_exported_kv_blocks() -> Non
         available=70 * block_bytes + 7,
     )
     with mock.patch.object(utils, "compute_hbm_budget", return_value=budget) as hbm:
-        assert adapter.fit_num_blocks_to_hbm(0.9, devices=["tpu:0"]) == 70
+        assert (
+            adapter.fit_num_blocks_to_hbm(
+                0.9, devices=["tpu:0"], rvllm_runtime_reserve_bytes=0
+            )
+            == 70
+        )
     assert hbm.call_args.args == (["tpu:0"], 0.9)
     assert adapter.export_config.num_blocks == 70
     assert adapter.abstract_states()[0].shape[0] == 70
@@ -1490,7 +1495,12 @@ def test_fit_num_blocks_to_hbm_uses_kv_cache_memory_bytes_without_the_device() -
     adapter = _adapter_without_model(cfg)
     block_bytes = 2 * 128 * 4 * 2 * 128 * 2
     with mock.patch.object(utils, "compute_hbm_budget") as hbm:
-        assert adapter.fit_num_blocks_to_hbm(0.9, 33 * block_bytes + 1) == 33
+        assert (
+            adapter.fit_num_blocks_to_hbm(
+                0.9, 33 * block_bytes + 1, rvllm_runtime_reserve_bytes=0
+            )
+            == 33
+        )
     hbm.assert_not_called()
     assert adapter.export_config.num_blocks == 33
 
@@ -1513,7 +1523,12 @@ def test_fit_num_blocks_to_hbm_takes_recurrent_state_off_the_budget_first() -> N
 
     adapter.abstract_states = abstract_states
     fixed = cfg.num_state_slots * state_bytes
-    assert adapter.fit_num_blocks_to_hbm(0.9, fixed + 33 * kv_block_bytes + 1) == 33
+    assert (
+        adapter.fit_num_blocks_to_hbm(
+            0.9, fixed + 33 * kv_block_bytes + 1, rvllm_runtime_reserve_bytes=0
+        )
+        == 33
+    )
     assert adapter.abstract_states()[1].shape[0] == cfg.num_state_slots
 
 
@@ -1532,7 +1547,10 @@ def test_fit_num_blocks_to_hbm_counts_the_mtp_draft_kv() -> None:
     adapter.abstract_states = kv
     adapter.mtp_abstract_states = kv
     # Each block is a target KV block and an MTP KV block: 2 x 2048 bytes.
-    assert adapter.fit_num_blocks_to_hbm(0.9, 10 * 4096 + 1) == 10
+    assert (
+        adapter.fit_num_blocks_to_hbm(0.9, 10 * 4096 + 1, rvllm_runtime_reserve_bytes=0)
+        == 10
+    )
 
 
 def test_a_speculating_recurrent_model_keeps_a_checkpoint_per_draft_token() -> None:

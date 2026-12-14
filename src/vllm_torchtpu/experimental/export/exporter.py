@@ -406,6 +406,10 @@ def _io_entry(
     return entry
 
 
+def _is_mamba_state_blocks_input(name: str) -> bool:
+    return name == "mamba_state_blocks" or name.endswith("_mamba_state_blocks")
+
+
 def _req_dist_len(model: api.ExportableTextOnlyLLM) -> int:
     """Elements of `req_dist`: 3 for the attention kernel, and 3 more for the
     recurrent kernels of a speculating recurrent model.
@@ -415,7 +419,10 @@ def _req_dist_len(model: api.ExportableTextOnlyLLM) -> int:
     and verify windows alike; longer queries and prefill chunks are mixed. The
     recurrent kernels' windowed segment takes each verify window as one
     segment."""
-    recurrent = any(n == "mamba_state_indices" for n, _ in _extra_user_inputs(model))
+    recurrent = any(
+        n == "mamba_state_indices" or _is_mamba_state_blocks_input(n)
+        for n, _ in _extra_user_inputs(model)
+    )
     return 6 if recurrent and model.export_config.recurrent_window > 1 else 3
 
 
@@ -639,15 +646,37 @@ def _attention_decode_query_size(model: api.ExportableTextOnlyLLM) -> int:
 
 
 def _recurrent_serving_config(model: api.ExportableTextOnlyLLM) -> dict[str, int]:
-    """`num_state_slots` for a model with recurrent state, else nothing.
-
-    The runtime tells a recurrent state pool (`[num_state_slots, ...]`) from a
-    paged KV pool (`[num_blocks, ...]`) by its leading dimension, so the two must
-    differ.
+    """Recurrent pool metadata for `serving_config`: either
+    `recurrent_pages_per_slot` (unified hybrid page pool) or `num_state_slots`
+    (legacy separate recurrent state pool), never both.
     """
-    if not any(n == "mamba_state_indices" for n, _ in _extra_user_inputs(model)):
-        return {}
+    extras = _extra_user_inputs(model)
+    has_legacy_slots = any(n == "mamba_state_indices" for n, _ in extras)
+    has_unified_blocks = any(_is_mamba_state_blocks_input(n) for n, _ in extras)
     cfg = model.export_config
+    if cfg.recurrent_pages_per_slot is not None:
+        if cfg.recurrent_pages_per_slot <= 0:
+            raise ValueError(
+                "recurrent_pages_per_slot must be > 0, got "
+                f"{cfg.recurrent_pages_per_slot}"
+            )
+        if has_legacy_slots:
+            raise ValueError(
+                "cannot declare both recurrent_pages_per_slot (unified pool) "
+                "and mamba_state_indices (num_state_slots)"
+            )
+        if not has_unified_blocks:
+            raise ValueError(
+                "recurrent_pages_per_slot requires a mamba_state_blocks control input"
+            )
+        return {"recurrent_pages_per_slot": cfg.recurrent_pages_per_slot}
+    if has_unified_blocks:
+        raise ValueError(
+            "mamba_state_blocks requires export_config.recurrent_pages_per_slot "
+            "to be set"
+        )
+    if not has_legacy_slots:
+        return {}
     if cfg.num_state_slots == cfg.num_blocks:
         raise ValueError(
             f"num_blocks ({cfg.num_blocks}) equals num_state_slots "
@@ -1671,6 +1700,10 @@ def export(
         # How a checkpoint of this artifact is stored (Zarr v2 arrays in OCDBT).
         "checkpoint_config": {"format": checkpoint.CHECKPOINT_FORMAT},
     }
+    if cfg.hbm_reserve_bytes_per_device is not None:
+        serving_config["hbm_reserve_bytes_per_device"] = (
+            cfg.hbm_reserve_bytes_per_device
+        )
     if cfg.speculative_config is not None:
         serving_config["speculative_config"] = cfg.speculative_config
     if cfg.additional_config:
