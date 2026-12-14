@@ -31,7 +31,10 @@ imported.
 - register architectures with vLLM's `ModelRegistry`, as lazy `"module:Class"`
   paths, so the model code is imported only when vLLM loads that model;
 - register config hooks in `MODELS_CONFIG_MAP` (a `VerifyAndUpdateConfig`
-  subclass with `verify_and_update_config(vllm_config)`).
+  subclass with `verify_and_update_config(vllm_config)`);
+- register a `--kv-cache-dtype` name for its architectures with
+  `vllm_torchtpu.kv_cache_dtypes.register_model_kv_cache_dtype(name,
+  storage_dtype, *architectures)` (see [KV cache dtypes](#kv-cache-dtypes)).
 
 ```python
 def register() -> None:
@@ -51,6 +54,44 @@ def register() -> None:
 directory calls it from runner-side code that runs before the first compile,
 such as the runner's `__init__`.
 
+A model directory whose custom ops lower to a different program on each rank,
+although the traced call is the same on every rank, marks them with
+`graph_fingerprint.mark_rank_dependent("<namespace>::<name prefix>")`
+(`compilation/graph_fingerprint.py`), so a graph that calls one is never
+replayed across ranks. The registry is per process, like
+`register_compile_cache_key`: every rank must call it, from the same kind of
+runner-side code, before the first compile of such a graph. A rank that has
+not called it fingerprints the graph without the rank, so it could replay a
+peer's program and would skip the compile agreement its peers enter.
+
+### KV cache dtypes
+
+`vllm_torchtpu.kv_cache_dtypes` is standard-library only, so `register()` can
+import and call it. Nothing is registered by default, and a name nobody
+registered stays unsupported.
+
+```python
+from vllm_torchtpu.kv_cache_dtypes import register_model_kv_cache_dtype
+
+register_model_kv_cache_dtype("my_format", "float8_e4m3fn", "MyModelForCausalLM")
+```
+
+- Ownership: the model that registers a name owns the caches it stores in that
+  format; its own kernels write and read them. Every other attention cache of
+  the model, such as a draft model's plain attention layers, is laid out in the
+  storage dtype.
+- `storage_dtype` names a `torch.dtype`. Plain attention layers support
+  `bfloat16`, `float8_e4m3fn` and `float8_e5m2`; with an fp8 storage dtype they
+  quantize K/V as under `--kv-cache-dtype fp8`.
+- The name must be non-empty, lowercase and without surrounding whitespace, and
+  must not be a built-in TPU name (`auto`, `fp8`, `int8`, ...). Registering the
+  same name again with another storage dtype raises.
+- `dtype_utils.merge_model_kv_cache_dtypes()` adds the name to
+  `TPU_STR_DTYPE_TO_TORCH_DTYPE`, and registers a name that vLLM does not list
+  with vLLM's `register_kv_cache_dtype()`, so that vLLM accepts it.
+- `TpuPlatform.check_and_update_config` rejects the name for every architecture
+  it was not registered for.
+
 ## Imports
 
 Because `register()` runs in every process for every model:
@@ -64,7 +105,9 @@ Because `register()` runs in every process for every model:
 
 `tests/models/test_model_directories.py` imports every listed model directory
 with these frameworks blocked, and runs its `register()` with them still blocked
-against stand-ins for vLLM's `ModelRegistry` and `MODELS_CONFIG_MAP`.
+against stand-ins for vLLM's `ModelRegistry` and `MODELS_CONFIG_MAP`. It then
+calls the directory's optional `shared_features()` (see below) on a config of
+an unrelated model, still blocked, and checks that it returns `{}`.
 
 ## Adding a model directory
 
@@ -105,6 +148,67 @@ class _MyModelConfig(VerifyAndUpdateConfig):
 
         vllm_config.additional_config.setdefault(cpu_pinning.KEY, True)
 ```
+
+## Shared features
+
+Some optional behaviour lives in shared code that runs before, or without, the
+model directory's own code: the API server's renderer, the engine core's
+scheduler, the worker's warmup. Such a feature is a field of
+`vllm_torchtpu.model_features.SharedFeatures`, off by default, and a model
+directory turns it on for its configs through `shared_features(vllm_config)`, an
+optional function next to `register()` in the package `__init__.py`. It keys off
+the architectures the directory registers itself:
+
+```python
+_ARCHITECTURES = frozenset({"MyModelForCausalLM"})
+
+
+def shared_features(vllm_config) -> dict:
+    if _ARCHITECTURES.isdisjoint(vllm_config.model_config.architectures):
+        return {}
+    return {"some_feature": True}
+```
+
+`vllm_torchtpu.model_features.configure(vllm_config)` calls it once per process,
+with that process's own `VllmConfig`, before the process's lifecycle patches run
+(platform activation, engine core start, worker init), and builds
+`SharedFeatures` from the answers: an unknown feature name or a value of the
+wrong type raises. Shared code reads `model_features.current().<feature>`.
+`shared_features` has the same import rules as `register()`, and returns `{}`
+for a config that is not its model.
+
+`shared_features` reads only `vllm_config`: never an environment variable, a
+file or other process state. A directory that serves several profiles selects
+one from the config every process gets, for example the profile named in
+`additional_config["model_plan"]`, so the features follow the served config and
+not the environment of one process. `tests/models/test_model_directories.py`
+fails a `shared_features()` that reads `os.environ` for an unrelated model.
+
+Within `vllm_config` it reads only fields that every process sees the same,
+such as `model_config.architectures`. The process that builds `VllmConfig`
+calls it from `TpuPlatform.check_and_update_config` before that method updates
+the config; the engine core and the workers call it with the updated copy. So
+it must not read `compilation_config`, `model_config.dtype`,
+`parallel_config.distributed_executor_backend` or
+`scheduler_config.scheduler_cls`, which that method sets, nor
+`parallel_config.data_parallel_size`, which is 1 in a non-MoE data-parallel
+worker after `reconfigure_for_independent_dp_rank()`. Otherwise the processes
+of one server can get different features.
+
+Each field states, in its comment in `model_features.py`, why it is off by
+default and, in a `TODO(<owner>)`, what makes it the default for every model
+(for example, a TPU run of a second model with no regression). When the field
+changes vLLM's own behaviour, the TODO also names the upstream vLLM issue. Once
+that condition holds, the shared code keeps one path and the field is removed.
+`tests/test_model_features.py` checks that every field has both.
+
+Tuning values are feature values, not new
+environment variables or `additional_config` keys.
+
+The features that differ from their defaults (`model_features.non_default()`)
+are part of the TPU compile cache key (`compute_tpu_compilation_hash`), so a
+feature that changes a graph does not reuse a program compiled without it. With
+every feature at its default the key is unchanged.
 
 ## Order and overrides
 

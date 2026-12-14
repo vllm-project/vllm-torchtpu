@@ -228,6 +228,7 @@ def locked_config_path(tmp_path: Path) -> Callable[[str], Path]:
     """Return a helper writing a locked fixture config JSON into tmp_path."""
 
     def _write(fixture_name: str = "qwen3_5_397b_fp8.json") -> Path:
+        """Write a locked fixture config JSON into tmp_path and return its path."""
         target = tmp_path / fixture_name
         target.write_text(
             (FIXTURES_DIR / fixture_name).read_text(encoding="utf-8"),

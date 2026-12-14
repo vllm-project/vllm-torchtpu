@@ -22,6 +22,7 @@ checks so ``TPUWorker`` stays thin.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -33,6 +34,7 @@ from vllm_torchtpu.weight_sync.weight_conversion import validate_manifest
 __all__ = [
     "ShardingCoords",
     "extract_sharding_map",
+    "install_converted_weights",
     "resolve_sharding_coords",
     "slice_tensor_for_shard",
     "stage_converted_weights",
@@ -271,3 +273,42 @@ def stage_converted_weights(
             )
 
     return staged
+
+
+def install_converted_weights(
+    model: torch.nn.Module,
+    converted_weights: Mapping[str, torch.Tensor] | str | os.PathLike[str],
+    manifest_json: str,
+    coords: ShardingCoords | Mapping[str, tuple[int, int]],
+) -> None:
+    """Validate, slice, and copy converted CPU weights into live parameters.
+
+    Accepts either an in-memory ``Mapping[str, torch.Tensor]`` or a path to a
+    ``.safetensors`` file on disk (loaded on CPU). Copies each shard in place
+    without re-running ``load_weights()`` or ``process_weights_after_loading()``
+    and synchronizes each TPU parameter inside the loop so HBM does not hold a
+    second full copy of the model weights.
+    """
+    if isinstance(converted_weights, (str, os.PathLike)):
+        from safetensors.torch import load_file  # pyrefly: ignore[missing-import]
+
+        weights: Mapping[str, torch.Tensor] = load_file(
+            os.fspath(converted_weights), device="cpu"
+        )
+    else:
+        weights = converted_weights
+
+    staged = stage_converted_weights(model, weights, manifest_json, coords)
+    if not staged:
+        return
+
+    sync_fn = None
+    with torch.no_grad():
+        for param, shard in staged:
+            param.data.copy_(shard.contiguous())
+            if param.data.device.type == "tpu":
+                if sync_fn is None:
+                    from vllm_torchtpu.utils import synchronize_tensors
+
+                    sync_fn = synchronize_tensors
+                sync_fn([param.data], wait=True)

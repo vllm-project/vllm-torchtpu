@@ -41,8 +41,9 @@ dependencies = [
     # import name is `tpu_sync`. The wheel bundles one extension per
     # supported torch ABI and dispatches to the variant matching the
     # installed torch at import time. Published to PyPI as nightly .dev
-    # pre-releases, so it needs no registry source below.
-    "tpu-sync-torch==0.1.1.dev20261130082033",
+    # pre-releases, so it needs no registry source below. Currently published
+    # for x86_64 only.
+    "tpu-sync-torch==0.1.1.dev20261130082033; platform_machine == 'x86_64'",
     # Imported directly by src/vllm_torchtpu/models/vllm/qwen3_vl_patch.py and
     # qwen4_exp/, so declared here rather than leaned on as a vLLM transitive.
     #
@@ -52,11 +53,10 @@ dependencies = [
     # * from v5.18 on: indexed_attention
     #   (https://github.com/huggingface/transformers/pull/48974)
     # qwen4_exp/ accepts only indexed_attention, hence the floor. vLLM 0.34.0
-    # takes transformers>=5.16.1,<5.23.0 and vllm-omni 0.32.0rc1 takes
-    # >=5.16.1,<5.20.0. No upper bound in base dependencies, so upstream vLLM
-    # HEAD canary builds (vllm-torchtpu-canary-vllm) can resolve. Monitored for
-    # potential structured-output spec-decode divergence (#1093) on
-    # transformers>=5.17.
+    # takes transformers>=5.16.1,<5.23.0. No upper bound in base dependencies,
+    # so upstream vLLM HEAD canary builds (vllm-torchtpu-canary-vllm) can
+    # resolve. Monitored for potential structured-output spec-decode divergence
+    # (#1093) on transformers>=5.17.
     "transformers>=5.18.0",
     # Required for N-gram speculative decoding
     # vLLM only lists it in its per-platform requirements/*.txt files (cuda.txt,
@@ -79,7 +79,7 @@ dependencies = [
     "ray[default]==2.60.1",
     "ray[data]==2.60.1",
     # Pinned latest tokamax version.
-    "tokamax==0.0.19.dev20261205",
+    "tokamax==0.0.19.dev20261210",
 ]
 
 [project.optional-dependencies]
@@ -117,16 +117,6 @@ benchmarking = [
     "runai-model-streamer[gcs]>=0.17",
 ]
 
-# vLLM-Omni optional dependency. vllm-omni keeps major.minor aligned with vLLM.
-# Does not install with the pinned vLLM (0.34); kept until the omni code is
-# removed, as omni support moves to vllm-omni-torchtpu.
-omni = [
-    "vllm-omni==0.32.0rc1",
-    # vllm-omni pulls torchaudio through s3tokenizer; the multimodal extra pins
-    # its CPU build.
-    "vllm-torchtpu-core[multimodal]",
-]
-
 [project.entry-points."vllm.platform_plugins"]
 # Standard vLLM out-of-tree platform plugin discovery. The function returns
 # the dotted class path when this platform should activate, else None. See
@@ -150,13 +140,6 @@ vllm = [
     "vllm @ git+https://github.com/vllm-project/vllm.git@v0.34.0",
 ]
 
-# Git source for the `omni` extra's vllm-omni==0.32.0rc1, which is not on PyPI.
-# Like the extra, it does not install with the pinned vLLM and goes away with
-# the omni code.
-omni-git = [
-    "vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@v0.32.0rc1",
-]
-
 # Required for running tests
 test = [
     # tests/kernels/ and tests/layers/ use absl.testing.
@@ -178,7 +161,6 @@ markers = [
     "nightly: tests that only run in the nightly CI workflow",
     "multichip: tests that need more than 2 TPU chips; CI runs them on an 8-chip agent",
     "spawns_tpu_workers: tests that spawn a torch.distributed.run worker group spanning the TPU slice; must run before any in-process TPU test in the same pytest session",
-    "omni: tests that run omni multimodal and diffusion models",
 ]
 
 [tool.ruff]
@@ -317,7 +299,6 @@ ignore-missing-imports = [
     "tqdm", "tqdm.*",
     "transformers", "transformers.*",
     "vllm", "vllm.*",
-    "vllm_omni", "vllm_omni.*",
 ]
 
 [tool.setuptools]

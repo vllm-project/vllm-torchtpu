@@ -62,8 +62,11 @@ from vllm_torchtpu.distributed.ep_mesh import (
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     HIDDEN_LANE_BLOCK,
     PACK4,
+    TILE_M,
     U32_SUBLANE_TILE,
+    prefill_tile_rows,
     token_gather_smem_bytes,
+    tpu_info_or_none,
 )
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
@@ -71,18 +74,14 @@ from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
 logger = init_logger(__name__)
 
-# The tile height the kernel slabs rows into, and the unit its ragged stride
-# rounds to. The kernel's routing tables are built against this value, so it
-# is not free to change here alone.
-_TILE_M = 128
-
 # SMEM used by the resident routing tables and Mosaic's scalar working set,
 # excluding the two fixed token-gather windows. Measured by subtracting the
 # former full token-gather scalar-prefetch table at the allocation boundary.
 _SMEM_OVERHEAD_BYTES = 236 * 1024
 
 # One op for every shape: `fused_ep_moe_v2` derives its routing block and ragged
-# stride from the operands when they are not given, so nothing here has to vary
+# stride from the operands when they are not given, and its tile height too
+# (capacity=None: host.step_tile_rows), so nothing here has to vary
 # with the token count -- which is what keeps the token count out of the traced
 # graph.
 FUSED_MOE_EP_OP_NAME = "pallas::fused_moe_ep"
@@ -241,7 +240,8 @@ def _build_op(
             topk=topk,
             renormalize=renormalize,
             mesh=mesh,
-            capacity=_TILE_M,
+            # The kernel picks the tile height per step (host.step_tile_rows).
+            capacity=None,
             block=None,
             ragged_stride=None,
             weight_format=WeightFormat(weight_format),
@@ -905,7 +905,34 @@ def prebuild_fused_moe_ep(
         ep_sorted_gather_group() if envs.MOE_FUSED_EP_SORTED_GATHER else None
     )
 
-    gather_bytes = token_gather_smem_bytes(_TILE_M)
+    if weights is None:
+        if weight_format == "fp4":
+            weights = (
+                layer.w13_weight,
+                layer.w2_weight,
+                layer.w13_weight_scale,
+                layer.w2_weight_scale,
+            )
+        else:
+            weights = (
+                layer.w13_weight,
+                layer.w2_weight,
+                layer.w13_weight_scale_inv,
+                layer.w2_weight_scale_inv,
+            )
+    w1, w2, w1_scale, w2_scale = weights
+    local_experts, hidden = w1.shape[0], w1.shape[1]
+    # Torch stores two FP4 output elements per byte; JAX sees the logical
+    # width after the bridge converts the native FP4 tensor.
+    inter = w1.shape[2] if weight_format == "fp4" else w1.shape[2] // 2
+
+    # The token-gather windows are sized for the tile a prefill-sized step of
+    # this layer's expert takes (the kernel's own rule), so a layer that stays
+    # at TILE_M keeps that footprint.
+    prefill_tile = prefill_tile_rows(
+        local_experts, hidden, inter, weight_format, rhs_qb
+    )
+    gather_bytes = token_gather_smem_bytes(prefill_tile)
     needed_smem = _SMEM_OVERHEAD_BYTES + gather_bytes
     smem = _smem_capacity_bytes()
     if needed_smem > smem:
@@ -928,27 +955,6 @@ def prebuild_fused_moe_ep(
         [[ep_mesh_index()]], dtype=torch.int32, device=layer.w13_weight.device
     )
     mesh_expert_order = _mesh_expert_order(ep)
-
-    if weights is None:
-        if weight_format == "fp4":
-            weights = (
-                layer.w13_weight,
-                layer.w2_weight,
-                layer.w13_weight_scale,
-                layer.w2_weight_scale,
-            )
-        else:
-            weights = (
-                layer.w13_weight,
-                layer.w2_weight,
-                layer.w13_weight_scale_inv,
-                layer.w2_weight_scale_inv,
-            )
-    w1, w2, w1_scale, w2_scale = weights
-    local_experts, hidden = w1.shape[0], w1.shape[1]
-    # Torch stores two FP4 output elements per byte; JAX sees the logical
-    # width after the bridge converts the native FP4 tensor.
-    inter = w1.shape[2] if weight_format == "fp4" else w1.shape[2] // 2
 
     # The threshold is applied here rather than per step: the op is shape
     # agnostic, so the only place a token count is known outside the traced
@@ -1027,16 +1033,17 @@ def prebuild_fused_moe_ep(
     )
     logger.info_once(
         "Fused EP MoE armed | hidden=%d inter=%d local_experts=%d ep=%d "
-        "pcp=%d topk=%d capacity=%d sharded_plan=%s format=%s rhs_qb=%s "
-        "act=%s scoring=%s score_bias=%s hash_routing=%s routed_scale=%s "
-        "token_replica_groups=%s",
+        "pcp=%d topk=%d capacity=%d prefill_capacity=%d sharded_plan=%s "
+        "format=%s rhs_qb=%s act=%s scoring=%s score_bias=%s hash_routing=%s "
+        "routed_scale=%s token_replica_groups=%s",
         hidden,
         inter,
         local_experts,
         ep,
         pcp,
         topk,
-        _TILE_M,
+        TILE_M,
+        prefill_tile,
         sharded_plan,
         weight_format,
         rhs_qb,
@@ -1249,13 +1256,9 @@ def _max_node_tokens(ep: int, pcp: int = 1) -> int:
 
 
 def _smem_capacity_bytes() -> int:
-    """This chip's scalar memory, or tpu7x's outside a device process."""
-    try:
-        from jax.experimental.pallas import tpu as pltpu
-
-        return int(pltpu.get_tpu_info().smem_capacity_bytes)
-    except Exception:  # noqa: BLE001 - CPU host, or an unknown device kind
-        return 1024 * 1024
+    """This chip's scalar memory, or 1 MiB when no chip record is available."""
+    info = tpu_info_or_none()
+    return 1024 * 1024 if info is None else int(info.smem_capacity_bytes)
 
 
 def _pcp_size(layer) -> int:

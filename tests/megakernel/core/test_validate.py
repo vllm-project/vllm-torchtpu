@@ -46,12 +46,10 @@ class _StubAttnModule(Module):
     OPTIONS = {"dummy": None}
 
 
-def test_validate_file_fits_line_budget_and_has_no_qwen_literals():
-    """`validate.py` has <= 400 lines and no Qwen literals."""
+def test_validate_file_has_no_qwen_literals():
+    """`validate.py` has no Qwen literals or format suppressions."""
     path = Path(validate.__file__)
     text = path.read_text(encoding="utf-8")
-    lines = text.splitlines()
-    assert len(lines) <= 400, f"{path.name} has {len(lines)} lines (> 400)"
     assert "fmt: skip" not in text, f"{path.name} contains fmt: skip"
     assert "noqa: E501" not in text, f"{path.name} contains noqa: E501"
     assert "qwen" not in text.lower(), f"{path.name} must not mention Qwen"

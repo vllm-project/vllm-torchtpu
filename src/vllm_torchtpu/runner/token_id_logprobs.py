@@ -229,8 +229,9 @@ def gather_chunk_logprobs(
 
     - `plan.width == 0`, `max_num_logprobs == 0`, `max_logprobs > 0`:
       `runner.gather_sampled_logprobs` (width 1, no top-k).
-    - Other `plan.width == 0` steps: `runner.gather_logprobs` (width `1 + max_logprobs`,
-      or width 1 when `max_logprobs <= 0`).
+    - Other `plan.width == 0` steps:
+      `runner.gather_logprobs` (width `1 + max_logprobs`, or width 1 when
+      `max_logprobs <= 0`).
     - `plan.width > 0`, `not plan.include_topk`:
       `runner.gather_logprobs_for_token_ids` (width `1 + plan.width`, no top-k).
     - `plan.width > 0`, `plan.include_topk`:

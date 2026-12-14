@@ -30,11 +30,16 @@ python -m vllm_torchtpu.megakernel.advisor estimate \
 python -m vllm_torchtpu.megakernel.advisor --model qwen3.5-397b --regime-sweep
 python -m vllm_torchtpu.megakernel.advisor --model qwen3.5-397b --tp 8 --ep 8 --search-layer-groups
 python -m vllm_torchtpu.megakernel.advisor --list-models
+python -m vllm_torchtpu.megakernel.advisor calibrate \
+  --trace path/to/trace.xplane.pb --out measurements.json \
+  --chip tpu7x --model qwen3.5-397b --phase decode
 ```
 
 ## Key CLI Flags
 
 Run `python -m vllm_torchtpu.megakernel.advisor --help` for the full flag list.
+Run `python -m vllm_torchtpu.megakernel.advisor calibrate --help` for its flags.
+Run `python -m vllm_torchtpu.megakernel.advisor serve --help` for workbench server flags.
 
 | Flag | Description |
 | --- | --- |
@@ -60,8 +65,24 @@ Run `python -m vllm_torchtpu.megakernel.advisor --help` for the full flag list.
 | `--objective` | Optimization objective (`step`, `throughput`, or `both`). |
 | `--regime-sweep` / `--no-deployment-preset` | Evaluate the canonical phase, context, and batch regime table (optionally ignoring presets). |
 | `--search-layer-groups` | Compare candidate `layer_group` partitions against `per_op`. |
-| `--explain` / `--unresolved` | Print provenance tags and unresolved `ASSUMED` inputs ranked by sensitivity. |
+| `--explain` / `--unresolved` | Print provenance tags and unresolved `ASSUMED` inputs ranked by sensitivity (`--unresolved` is plain-text only; invalid with `--json` or `--bucket-schedule` alone). |
 | `--json [out.json]` | Emit machine-readable JSON output to stdout (when omitted) or `out.json`. |
+| `--html <out.html>` | Write a self-contained static HTML/SVG audit report (with zero JavaScript) to `out.html` (distinct destination path; invalid with `--search-layer-groups`). |
+| `--bucket-schedule <out.json>` | Write an advisory `advisor.bucket_schedule.v1` JSON bucket schedule to `out.json` (or `-` for stdout; distinct destination path). |
+| `--workbench-html <out.html>` | Write a static-snapshot 3-pane Fusion Workbench HTML file to `out.html`. |
+| `serve --model <m> --port <p>` | Launch the loopback (`127.0.0.1`) Python-backed interactive Fusion Workbench server (`--no-browser` skips opening the URL; `--export-html <out.html>` writes a static snapshot and exits). |
+
+### `calibrate` Subcommand Flags
+
+| Flag | Description |
+| --- | --- |
+| `--trace` / `--out` | Input `.xplane.pb`, session directory, or Perfetto `.json`/`.json.gz`, and output `advisor.measurements.v1` JSON path. |
+| `--chip` / `--model` | Target TPU chip (`tpu7x`, `v6e`, `auto`) and model preset, local `config.json`, or HF repo (`--model` supplies decoder layers for conserved launch-gap normalization). |
+| `--num-layers` | Explicit per-rank decoder layer count for conserved `us_per_sublayer_boundary` launch-gap normalization (`<= model.num_layers` when `--model` is given). |
+| `--pp` | Pipeline-parallel stage count (`>= 1`). Sets `source.pp` and `source.step_unit = "per_stage"` whenever `pp > 1` (even when `--num-layers` is passed), and divides `--model` layer count when `--num-layers` is omitted. |
+| `--phase` / `--batch` / `--tp` | Serving phase (`decode`, `verify`, `prefill`, `mixed`), active batch size (`>= 1`), and power-of-2 TP degree (fallback collective `group_size`). |
+| `--ep` / `--dp` / `--dcp` / `--pcp` | Optional EP (`>= 1`), DP (`>= 1`), and power-of-2 DCP/PCP layout provenance axes recorded in `source` metadata (omitted when unset). |
+| `--scope` | Optional execution-scope tag recorded in `source.scope` (`per_op`, `megakernel`, `single_layer`, `layer_group`, `whole_step`; only `per_op` or omitted promotes `validated_end_to_end`). |
 
 ## Physics & Drift Gates
 

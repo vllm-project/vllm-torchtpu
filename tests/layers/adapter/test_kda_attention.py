@@ -105,21 +105,15 @@ class _RecordingLinear(nn.Module):
 
 
 _MODEL_CONFIG = SimpleNamespace(architecture="Olmo35ForCausalLM")
+_POOLED_OP = object()
 
 
 @pytest.fixture
-def pool_architectures() -> list[str | None]:
-    """The architectures `build_kda`'s unified-pool check was asked about."""
-    return []
-
-
-@pytest.fixture
-def build_kda(monkeypatch: pytest.MonkeyPatch, pool_architectures):
+def build_kda(monkeypatch: pytest.MonkeyPatch):
     """Build the real `KdaAttention` with stand-in linears and ops.
 
-    Returns `build(unified_pool=False, model_config=..., **layer_kwargs) ->
-    (layer, context, dispatched_op_kwargs)`. The pooled op builder raises
-    unless `pooled_op` is set, in which case it returns it.
+    Returns `build(**layer_kwargs) -> (layer, context, dispatched_op_kwargs,
+    pooled_op_kwargs)`. The pooled op builder returns `_POOLED_OP`.
     """
     for name in (
         "ColumnParallelLinear",
@@ -137,36 +131,19 @@ def build_kda(monkeypatch: pytest.MonkeyPatch, pool_architectures):
         op_kwargs.update(kwargs)
         return lambda *args: None
 
-    pooled = {}
+    pooled_op_kwargs = {}
 
-    def build_pooled(*args, **kwargs):
-        if "op" not in pooled:
-            raise AssertionError("the pooled op does not support this configuration")
-        return pooled["op"]
+    def build_pooled(prefix, **kwargs):
+        pooled_op_kwargs.update(kwargs)
+        return _POOLED_OP
 
     monkeypatch.setattr(kda_attention, "build_kimi_dispatched_kda_op", build_dispatched)
     monkeypatch.setattr(kda_attention, "build_kimi_pooled_kda_op", build_pooled)
 
-    def build(
-        unified_pool: bool = False,
-        model_config=_MODEL_CONFIG,
-        pooled_op=None,
-        **layer_kwargs,
-    ):
-        def unified_pool_enabled(architecture):
-            pool_architectures.append(architecture)
-            return unified_pool
-
-        monkeypatch.setattr(
-            kda_attention,
-            "unified_kv_layout_enabled_for_architecture",
-            unified_pool_enabled,
-        )
-        if pooled_op is not None:
-            pooled["op"] = pooled_op
+    def build(**layer_kwargs):
         context = {}
         vllm_config = SimpleNamespace(
-            model_config=model_config,
+            model_config=_MODEL_CONFIG,
             speculative_config=None,
             quant_config=None,
             compilation_config=SimpleNamespace(static_forward_context=context),
@@ -189,7 +166,7 @@ def build_kda(monkeypatch: pytest.MonkeyPatch, pool_architectures):
             VllmConfig(device_config=DeviceConfig(device="cpu"))
         ):
             layer = KdaAttention(vllm_config, "model.layers.0.mixer", **kwargs)
-        return layer, context, op_kwargs
+        return layer, context, op_kwargs, pooled_op_kwargs
 
     return build
 
@@ -200,9 +177,10 @@ def test_kda_construction_with_wider_value_heads(build_kda, use_full_rank_gate) 
     belongs to: decay (f) and dt_bias by the key head, the output gate, norm
     and o_proj by the value head, the down-projections by the gate rank. The
     output gate, low-rank or full-rank, gets the bias. The beta scale reaches
-    the dispatched op, and the pooled op, which supports neither, is not
-    built."""
-    layer, context, op_kwargs = build_kda(use_full_rank_gate=use_full_rank_gate)
+    both the dispatched and the pooled op."""
+    layer, context, op_kwargs, pooled_op_kwargs = build_kda(
+        use_full_rank_gate=use_full_rank_gate
+    )
 
     key, value = HEADS * HEAD_K, HEADS * HEAD_V
     assert layer.fused_qkvb_proj.output_sizes == [key, key, value, HEADS]
@@ -237,45 +215,31 @@ def test_kda_construction_with_wider_value_heads(build_kda, use_full_rank_gate) 
         (HEADS, HEAD_K, HEAD_V),
     )
     assert op_kwargs["beta_scale"] == 2.0
-    assert layer.pooled_kda_op is None
+    assert layer.pooled_kda_op is _POOLED_OP
+    assert pooled_op_kwargs["beta_scale"] == 2.0
     assert context["model.layers.0.mixer"] is layer
 
 
-@pytest.mark.parametrize(("head_v_dim", "beta_scale"), [(HEAD_V, 1.0), (HEAD_K, 2.0)])
-def test_unified_pool_is_rejected_before_allocation(
+@pytest.mark.parametrize(
+    ("head_v_dim", "beta_scale"),
+    [
+        pytest.param(HEAD_K, 1.0, id="kimi"),
+        pytest.param(HEAD_V, 1.0, id="wide-value-heads"),
+        pytest.param(HEAD_K, 2.0, id="beta-scale"),
+    ],
+)
+def test_pooled_op_is_built_for_every_kda_geometry(
     build_kda, head_v_dim, beta_scale
 ) -> None:
-    """A configuration the pooled op cannot run fails at construction with
-    the fix, before any weight, op or forward-context entry exists."""
-    with pytest.raises(
-        NotImplementedError,
-        match="UNIFIED_BLOCK_POOL=0 and --no-enable-prefix-caching",
-    ):
-        build_kda(unified_pool=True, head_v_dim=head_v_dim, beta_scale=beta_scale)
-
-
-def test_unified_pool_builds_the_pooled_op_for_supported_kda(build_kda) -> None:
-    """With equal head sizes and beta_scale=1 the unified pool is accepted
-    and the pooled op is built (Kimi K3's configuration)."""
-    pooled_op = object()
-
-    layer, context, op_kwargs = build_kda(
-        unified_pool=True, head_v_dim=HEAD_K, beta_scale=1.0, pooled_op=pooled_op
+    """The pooled op supports value heads wider than key heads and any beta
+    scale, so it is always built and gets the layer's beta scale."""
+    layer, _, op_kwargs, pooled_op_kwargs = build_kda(
+        head_v_dim=head_v_dim, beta_scale=beta_scale
     )
 
-    assert layer.pooled_kda_op is pooled_op
-    assert op_kwargs["beta_scale"] == 1.0
-    assert context["model.layers.0.mixer"] is layer
-
-
-def test_missing_model_config_checks_the_pool_without_an_architecture(
-    build_kda, pool_architectures
-) -> None:
-    """Without a model config the unified-pool check gets no architecture
-    instead of raising AttributeError."""
-    build_kda(model_config=None)
-
-    assert pool_architectures == [None]
+    assert layer.pooled_kda_op is _POOLED_OP
+    assert op_kwargs["beta_scale"] == beta_scale
+    assert pooled_op_kwargs["beta_scale"] == beta_scale
 
 
 def _bare_layer(head_k_dim: int, head_v_dim: int) -> KdaAttention:

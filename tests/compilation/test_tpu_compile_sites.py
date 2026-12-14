@@ -116,6 +116,13 @@ NAMED_EXCEPTIONS = {
         "check, serializable=False) that tpu_compile does not take; it "
         "compiles one step per bucket at bind time"
     ),
+    (
+        "models/qwen4_exp/experimental/megakernel/runtime/driver.py",
+        "MegakernelDriver._build_bucket_op",
+    ): (
+        "passes backend options (the bucket's name, the compile-debug check, "
+        "serializable=False) that tpu_compile does not take"
+    ),
 }
 
 

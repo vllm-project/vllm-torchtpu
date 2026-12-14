@@ -14,11 +14,13 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -480,3 +482,40 @@ def test_small_sharded_arrays_are_saved_as_one_chunk(tmp_path: Path) -> None:
     )
     np.testing.assert_array_equal(read(2), np.arange(6, dtype=np.float32))
     np.testing.assert_array_equal(read(3), np.arange(512, dtype=np.float32))
+
+
+def test_the_cpu_load_worker_configures_model_features_before_the_patches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The export worker collects the model directory's features before the
+    activation patches, like the TPU platform, so it does not read defaults."""
+    from vllm_torchtpu import model_features, patch_registry
+    from vllm_torchtpu.experimental.export import universal_adapter
+
+    vllm_config = SimpleNamespace(model_config=object(), parallel_config=None)
+    calls: list[tuple[str, Any]] = []
+
+    class _Stop(Exception):
+        pass
+
+    def stop(parallel_config: Any) -> None:
+        raise _Stop
+
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setattr(checkpoint, "init_jax", lambda *args: None)
+    monkeypatch.setattr(
+        universal_adapter, "create_export_vllm_config", lambda args: vllm_config
+    )
+    monkeypatch.setattr(
+        model_features, "configure", lambda cfg: calls.append(("configure", cfg))
+    )
+    monkeypatch.setattr(
+        patch_registry, "apply", lambda stage, **kw: calls.append(("apply", stage))
+    )
+    monkeypatch.setattr(universal_adapter, "check_supported_parallelism", stop)
+
+    with pytest.raises(_Stop):
+        checkpoint.run_cpu_load_worker(argparse.Namespace(jax_coordinator=None))
+
+    assert calls == [("configure", vllm_config), ("apply", "platform_activation")]

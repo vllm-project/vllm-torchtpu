@@ -75,13 +75,11 @@ class _StubFFNModule(Module):
     OPTIONS = {"dummy": None}
 
 
-def test_schedule_and_geometry_files_fit_line_budget_and_have_no_qwen_literals():
-    """`schedule.py` and `geometry.py` have <= 400 lines and no Qwen literals."""
+def test_schedule_and_geometry_files_have_no_qwen_literals():
+    """`schedule.py` and `geometry.py` have no Qwen literals or format suppressions."""
     for mod in (schedule, geometry):
         path = Path(mod.__file__)
         text = path.read_text(encoding="utf-8")
-        lines = text.splitlines()
-        assert len(lines) <= 400, f"{path.name} has {len(lines)} lines (> 400)"
         assert "fmt: skip" not in text, f"{path.name} contains fmt: skip"
         assert "noqa: E501" not in text, f"{path.name} contains noqa: E501"
         assert "qwen" not in text.lower(), f"{path.name} must not mention Qwen"

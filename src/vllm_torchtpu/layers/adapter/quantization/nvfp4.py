@@ -714,42 +714,56 @@ class VllmNvfp4LinearMethod(ModelOptLinearMethod):
 
         self.kernel = _NullInputQuantKernel()
 
-        # input_scale / weight_scale_2 are per-tensor (no output_dim); vLLM's
-        # fused QKV/MergedColumn stacked loader cannot place the per-projection
-        # scalars and asserts. Load them with a scalar filler (we collapse to a
-        # single global scale in process_weights_after_loading anyway).
-        def scalar_weight_loader(param, loaded_weight, *args, **kwargs):
-            assert loaded_weight.numel() == 1
-            param.data.fill_(loaded_weight.item())
-
+        # Upstream KNvfp4Static and _DROP_INPUT_SCALE register weight_scale_2
+        # and input_scale as PerTensorScaleParameter using weight_loader_v2,
+        # which places each fused shard's scalar into its own slot.
         if not hasattr(layer, "input_scale"):
             layer.register_parameter(
                 "input_scale",
                 PerTensorScaleParameter(
                     data=torch.full((len(output_partition_sizes),), torch.nan),
-                    weight_loader=scalar_weight_loader,
+                    weight_loader=extra_weight_attrs.get("weight_loader"),
                 ),
             )
 
-        for name in ("input_scale", "weight_scale_2"):
-            if hasattr(layer, name):
-                getattr(layer, name).weight_loader = scalar_weight_loader
+        # Upstream allocates weight_scale_2 uninitialized. NaN marks a shard
+        # whose global scale the checkpoint never supplied.
+        if hasattr(layer, "weight_scale_2"):
+            layer.weight_scale_2.data.fill_(float("nan"))
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         assert isinstance(layer, LinearBase)
         layer = cast("TpuLinear", layer)
         # Fuse E4M3 block scale * FP32 per-tensor global -> FP32 block scale.
-        # weight_scale_2 is the per-tensor global, replicated across the fused
-        # output partitions; parallel q/k/v share one value. Assert agreement
-        # and take it.
-        global_scale = layer.weight_scale_2.data.flatten()
-        assert bool((global_scale == global_scale[0]).all()), (
-            "Fused NVFP4 projections must share one global scale."
-        )
-        global_scale = global_scale[0].to(torch.float32)
-        weight_scale = (
-            layer.weight_scale.data.to(torch.float32) * global_scale
-        )  # [N, K/group]
+        # weight_scale_2 has one global scale per fused shard. The kernel takes
+        # one FP32 scale per block, so each shard's rows are scaled by that
+        # shard's own global scale and the shards need not agree.
+        global_scale = layer.weight_scale_2.data.flatten().to(torch.float32)
+        if bool(torch.isnan(global_scale).any()):
+            raise ValueError(
+                f"NVFP4 weight_scale_2 was not loaded for every shard of "
+                f"{type(layer).__name__} ({global_scale.numel()} shards)."
+            )
+        weight_scale = layer.weight_scale.data.to(torch.float32)  # [N, K/group]
+        if global_scale.numel() == 1:
+            weight_scale = weight_scale * global_scale
+        else:
+            shard_rows = layer.logical_widths
+            assert len(shard_rows) == global_scale.numel(), (
+                f"{global_scale.numel()} global scales for "
+                f"{len(shard_rows)} output partitions"
+            )
+            assert sum(shard_rows) == weight_scale.shape[0], (
+                f"logical widths {shard_rows} do not cover "
+                f"{weight_scale.shape[0]} weight rows"
+            )
+            row_scale = (
+                global_scale.cpu()
+                .repeat_interleave(torch.tensor(shard_rows, device="cpu"))
+                .unsqueeze(1)
+                .to(weight_scale.device)
+            )  # [N, 1]
+            weight_scale = weight_scale * row_scale
         # gmm_v2 rhs scale layout for a single group: [1, num_blocks, 1, N].
         scale_4d = fresh_buffer(
             _to_kernel_scale(weight_scale).unsqueeze(0)

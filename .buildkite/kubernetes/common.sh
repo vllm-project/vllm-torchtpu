@@ -25,7 +25,7 @@
 # surfaces twenty minutes later as ImagePullBackOff on a TPU node that scaled up
 # to sit idle.
 #
-# A step on another variant of the image - the -omni build - names it with
+# A step on another variant of the image - e.g. the -prod build - names it with
 # DOCKER_IMAGE_SUFFIX. A step may
 # also name its own image, which the disagg lane does - it builds one of its
 # own rather than using the CI image.
