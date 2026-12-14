@@ -839,6 +839,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_DRAFT_SEED_WARM_ALL",
     "VLLM_TPU_STAGE_ENTRIES_CACHE",
     "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE",
+    # Host-only: reuses an identical mamba slot-index upload (runner).
+    "VLLM_TPU_MAMBA_INDICES_REUSE",
     "VLLM_TPU_STAGED_WALK_CLASS_GATHER",
     # Draft ASM host-only check/window switches (VLLM_TPU_DRAFT_ASM_FOLD,
     # _CARRY_LOOP, _ONE, and _CAP alter compiled programs and remain hashed).

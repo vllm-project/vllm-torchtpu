@@ -405,6 +405,7 @@ if TYPE_CHECKING:
     VLLM_TPU_GLUE_FOLD: bool = False
     VLLM_TPU_GLUE_FOLD_CHECK: int = 0
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
+    VLLM_TPU_MAMBA_INDICES_REUSE: bool = False
     VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
     VLLM_TPU_STAGE_TIMING_OFF: bool = False
     VLLM_TPU_CPU_PIN: str = "off"
@@ -2675,6 +2676,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE": env_bool(
         "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE", default=False
     ),
+    # Reuse the compact mamba_state_indices upload while the chunk's slot
+    # list repeats (target prep and each draft forward rebuild it).
+    "VLLM_TPU_MAMBA_INDICES_REUSE": env_bool("VLLM_TPU_MAMBA_INDICES_REUSE"),
     # Record stage-timing device events only when a KV connector consumes them.
     "VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK": env_bool(
         "VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK", default=False
