@@ -1,0 +1,33 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Inkling2ForConditionalGeneration: thinkingmachines/Inkling-2-Small.
+
+The Inkling-2-Mini decoder (``inkling2_mini/model.py``) as a plain stack:
+each of the 48 layers is visited once (40 with a 1024-token window, 8
+global), with no loop messages. Vision tower and MTP weights are skipped.
+"""
+
+from __future__ import annotations
+
+from vllm_torchtpu.models.inkling2_mini.model import (
+    Inkling2LoopForConditionalGeneration,
+)
+
+from . import variants  # noqa: F401  (the supported variants)
+
+
+class Inkling2ForConditionalGeneration(Inkling2LoopForConditionalGeneration):
+    """Inkling2 text model; ``Inkling2TextConfig`` refuses a loop."""
+
+    variant = "default"

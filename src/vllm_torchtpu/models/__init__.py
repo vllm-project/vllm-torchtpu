@@ -27,6 +27,7 @@ MODEL_DIRECTORIES: tuple[str, ...] = (
     "bailing_moe_v3",
     "mamba",
     "inkling2_mini",
+    "inkling_2_small",
 )
 
 

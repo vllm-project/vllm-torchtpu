@@ -121,6 +121,11 @@ def register_models() -> None:
         INKLING2_LOOP_QUANT_METHOD,
         TPUInkling2LoopQuantConfig,
     )
+    from vllm_torchtpu.models.inkling_2_small.config import INKLING2_QUANT_METHOD
+    from vllm_torchtpu.models.inkling_2_small.hf_config import (
+        register_inkling2_hf_config,
+    )
+    from vllm_torchtpu.models.inkling_2_small.quant import TPUInkling2QuantConfig
     from vllm_torchtpu.models.olmo35.config import (
         TPUOlmo35Config,
         register_olmo35_config,
@@ -167,6 +172,9 @@ def register_models() -> None:
     # which that register() may not import.
     register_inkling2_loop_hf_config()
     register_tpu_quant_config(INKLING2_LOOP_QUANT_METHOD, TPUInkling2LoopQuantConfig)
+    # Inkling-2-Small (models/inkling_2_small), the same way.
+    register_inkling2_hf_config()
+    register_tpu_quant_config(INKLING2_QUANT_METHOD, TPUInkling2QuantConfig)
 
     for architecture, module in (
         ("MuseSparkForCausalLM", "model"),
