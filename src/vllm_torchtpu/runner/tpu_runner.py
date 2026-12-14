@@ -90,7 +90,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
-from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, utils
+from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, stall_watchdog, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import l6_aotskip as _l6_aot
 from vllm_torchtpu.compilation import shape_variants
@@ -2195,6 +2195,7 @@ class TPUModelRunner(GPUModelRunner):
 
         self._init_phased_profiling()
         self._stage_timing = RunnerStageTiming(profiler_rank)
+        stall_watchdog.start(profiler_rank)
         if _d98_fastcall is not None:
             _d98_fastcall.set_rank(profiler_rank)
             self._d98_step_tick = _d98_fastcall.step_tick
@@ -6621,6 +6622,13 @@ class TPUModelRunner(GPUModelRunner):
             scheduler_output = self._strip_prefill_only_padding(scheduler_output)
         # Update cached state
         self._update_states(scheduler_output)
+        # Stall watchdog (VLLM_TPU_STALL_WATCHDOG_S): zero-token steps do not
+        # count as progress; an engine that keeps sending empty schedules
+        # while requests are live is stalled too.
+        if scheduler_output.total_num_scheduled_tokens > 0:
+            stall_watchdog.note_step(self.input_batch.num_reqs)
+        else:
+            stall_watchdog.note_live(self.input_batch.num_reqs)
         if self._routed_experts is not None:
             # Before the zero-token return below: a step that schedules no
             # tokens can still be the only one that reports some requests as

@@ -1079,6 +1079,11 @@ class TPUWorker(WorkerBase):
             if self.rank == 0:
                 logger.info("VLLM_TPU_ENVS_FREEZE: env reads are kept after warmup")
         self.model_runner.warmup_done = True
+        # Warmup's requests legitimately pause on compiles: arm the stall
+        # watchdog (VLLM_TPU_STALL_WATCHDOG_S) only now.
+        from vllm_torchtpu import stall_watchdog
+
+        stall_watchdog.arm()
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:

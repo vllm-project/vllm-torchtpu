@@ -65,6 +65,7 @@ from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm_torchtpu import (  # experimental-env-read: shared runner flags
     envs as shared_envs,
 )
+from vllm_torchtpu import stall_watchdog
 from vllm_torchtpu.compilation import l6_aotskip as _l6_aot
 from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.distributed import utils as dist_utils
@@ -3615,6 +3616,13 @@ class Qwen38Runner(TPUModelRunner):
             scheduler_output = self._strip_prefill_only_padding(scheduler_output)
         # Update cached state
         self._update_states(scheduler_output)
+        # Stall watchdog (VLLM_TPU_STALL_WATCHDOG_S): zero-token steps do not
+        # count as progress; an engine that keeps sending empty schedules
+        # while requests are live is stalled too.
+        if scheduler_output.total_num_scheduled_tokens > 0:
+            stall_watchdog.note_step(self.input_batch.num_reqs)
+        else:
+            stall_watchdog.note_live(self.input_batch.num_reqs)
         if self._routed_experts is not None:
             # Before the zero-token return below: a step that schedules no
             # tokens can still be the only one that reports some requests as

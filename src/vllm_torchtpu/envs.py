@@ -257,6 +257,9 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_STALL_WATCHDOG_S: float = 0.0
+    VLLM_TPU_LOOP_LAG_WATCHDOG_S: float = 30.0
+    VLLM_TPU_FREEZE_PYSPY_S: float = 120.0
     VLLM_TPU_REASONING_COUNT_SKIP_TOOLS: bool = False
     VLLM_TPU_REASONING_COUNT_FAST: bool = False
     VLLM_TPU_SEGMENT_TOKENIZE: bool = False
@@ -2091,6 +2094,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # Dump all processes' stacks when no step starts for N s with live
+    # requests (stall_watchdog.py; 0 disables).
+    "VLLM_TPU_STALL_WATCHDOG_S": env_float("VLLM_TPU_STALL_WATCHDOG_S", 0.0),
+    # With the stall watchdog on: dump the API server's stacks when its event
+    # loop blocks for N s (stall_watchdog.py; read directly there).
+    "VLLM_TPU_LOOP_LAG_WATCHDOG_S": env_float("VLLM_TPU_LOOP_LAG_WATCHDOG_S", 30.0),
+    # With the stall watchdog on: an out-of-process monitor runs py-spy dump
+    # --native on the API server and its children when a heartbeat or progress
+    # stops for N s (freeze_spy.py; read directly there; 0 disables).
+    "VLLM_TPU_FREEZE_PYSPY_S": env_float("VLLM_TPU_FREEZE_PYSPY_S", 120.0),
     # API server: count a streamed response's reasoning tokens without
     # re-parsing its tool calls (core/reasoning_count_patch.py). The full
     # re-parse is quadratic in tool-argument length and freezes the server.
