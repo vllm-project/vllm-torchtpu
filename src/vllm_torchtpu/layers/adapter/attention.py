@@ -361,6 +361,59 @@ def _seq_along_lane_breaks_unified_pool(vllm_config: VllmConfig) -> bool:
     )
 
 
+def _seq_along_lane_config_blocker(vllm_config: VllmConfig) -> str | None:
+    """Why SEQ_ALONG_LANE pages would not run, or would change nothing, for
+    this config, or None. The padded-pages log names it rather than
+    suggesting an HND layout."""
+    model_config = vllm_config.model_config
+    assert model_config is not None
+    # SEQ_ALONG_LANE pages need page_size % 128 == 0. The platform sizes a
+    # dense model's blocks and the unified hybrid pool's in multiples of
+    # 128. It takes a user --block-size as given, and a hybrid model off
+    # the unified pool keeps vLLM's default block size, which can be 64.
+    cache_config = vllm_config.cache_config
+    if cache_config.user_specified_block_size:
+        if cache_config.block_size % 128:
+            return (
+                f"SEQ_ALONG_LANE pages need a block size that is a multiple of "
+                f"128, not --block-size {cache_config.block_size}."
+            )
+    elif model_config.is_hybrid and not unified_kv_layout_enabled_for_architecture(
+        model_config.architecture
+    ):
+        return (
+            "SEQ_ALONG_LANE pages need a block size that is a multiple of 128, "
+            "which this hybrid model off the unified KV pool does not get "
+            "without --block-size."
+        )
+    # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
+    if _has_head_size_64_layer(model_config):
+        return (
+            "The head_size 64 kernel allocates HEAD_ALONG_SUBLANE pages under "
+            "any layout."
+        )
+    spec = vllm_config.speculative_config
+    if spec is None:
+        return None
+    # A tp=1 draft can run _pallas_rpa_kernel_local, which takes no
+    # kv_layout (see _build_rpa_kernel).
+    tp = vllm_config.parallel_config.tensor_parallel_size
+    if tp == 1 or spec.draft_tensor_parallel_size != tp:
+        return (
+            f"A draft at tensor parallel size {spec.draft_tensor_parallel_size} "
+            f"(target {tp}) can run the local RPA kernel, which takes "
+            "HEAD_ALONG_SUBLANE pages only."
+        )
+    if spec.draft_model_config is not None and _has_head_size_64_layer(
+        spec.draft_model_config
+    ):
+        return (
+            "The draft's head_size 64 kernel allocates HEAD_ALONG_SUBLANE pages "
+            "under any layout."
+        )
+    return None
+
+
 def _region_bytes_per_token(page_sizes: list[int]) -> int:
     """What one layer region takes per token for these attention pages without
     sub-page packing: the largest page, which every layer pads to, unless a
@@ -1080,20 +1133,8 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
             or vllm_config.cache_config.kv_offloading_size is not None
         ):
             return None
-        # SEQ_ALONG_LANE pages need page_size % 128 == 0. The platform sizes a
-        # dense model's blocks and the unified hybrid pool's in multiples of
-        # 128. It takes a user --block-size as given, and a hybrid model off
-        # the unified pool keeps vLLM's default block size, which can be 64.
-        cache_config = vllm_config.cache_config
-        if cache_config.user_specified_block_size:
-            if cache_config.block_size % 128:
-                return None
-        elif model_config.is_hybrid and not unified_kv_layout_enabled_for_architecture(
-            model_config.architecture
-        ):
-            return None
-        # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
-        if _has_head_size_64_layer(model_config):
+        # Block size, head_size 64 layers and the draft's kernel.
+        if _seq_along_lane_config_blocker(vllm_config) is not None:
             return None
         # An FP8 SEQ_ALONG_LANE page at head_size 128 and one KV head per
         # rank holds 256 bytes per token, too few for the unified pool.
@@ -1110,15 +1151,6 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
             if _subpage_packing_beats_seq_along_lane(vllm_config):
                 return None
             return "unpadded"
-        tp = parallel.tensor_parallel_size
-        # A tp=1 draft can run _pallas_rpa_kernel_local, which takes no
-        # kv_layout (see _build_rpa_kernel).
-        if tp == 1 or spec.draft_tensor_parallel_size != tp:
-            return None
-        if spec.draft_model_config is not None and _has_head_size_64_layer(
-            spec.draft_model_config
-        ):
-            return None
         if spec.method not in _SEQ_ALONG_LANE_SPEC_METHODS:
             return None
         # Most of the measured gain is the KV capacity that padded

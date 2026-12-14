@@ -743,6 +743,7 @@ def _padded_pages_remedy(vllm_config: VllmConfig, backend: type) -> str:
         PallasBatchedRPAAttentionBackend,
         _is_tpu7x,
         _seq_along_lane_breaks_unified_pool,
+        _seq_along_lane_config_blocker,
         _subpage_packing_beats_seq_along_lane,
     )
 
@@ -766,11 +767,22 @@ def _padded_pages_remedy(vllm_config: VllmConfig, backend: type) -> str:
                 "SEQ_ALONG_LANE pages are chosen on their own only with "
                 "--attention-backend CUSTOM on TPU7x."
             )
+        blocker = _seq_along_lane_config_blocker(vllm_config)
+        if blocker is not None:
+            return (
+                "--attention-backend CUSTOM would not choose SEQ_ALONG_LANE "
+                f"pages on its own for this config either. {blocker}"
+            )
         return (
             "--attention-backend CUSTOM would not choose SEQ_ALONG_LANE pages "
             "on its own for this config either; with CUSTOM, "
             "VLLM_KV_CACHE_LAYOUT=HND selects them where the kernel supports them."
         )
+    # Name the gate that keeps them rather than an HND layout that would not
+    # run, or would change nothing, here.
+    blocker = _seq_along_lane_config_blocker(vllm_config)
+    if blocker is not None:
+        return f"SEQ_ALONG_LANE pages were not chosen for this config. {blocker}"
     if _subpage_packing_beats_seq_along_lane(vllm_config):
         return (
             "They are kept so sub-page packing can pool this model's attention "

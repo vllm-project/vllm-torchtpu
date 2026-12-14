@@ -907,6 +907,10 @@ class TestTpuPlatform:
         vllm_config.attention_config.backend = AttentionBackendEnum.FLASH_ATTN
         vllm_config.model_config.get_head_size = lambda: 128
         vllm_config.model_config.use_mla = False
+        # One KV head per rank, so FP8 HEAD_ALONG_SUBLANE pages pad.
+        vllm_config.model_config.get_num_kv_heads = (
+            lambda parallel_config, arch_config=None: 1
+        )
         vllm_config.cache_config.cache_dtype = "fp8"
         vllm_config.parallel_config.tensor_parallel_size = 8
 
@@ -1382,6 +1386,36 @@ class TestTpuPlatform:
         for backend in (PallasBatchedRPAAttentionBackend, PallasAttentionBackend):
             remedy = tpu_platform._padded_pages_remedy(config, backend)
             assert "512-byte granules" in remedy
+            assert "HND" not in remedy
+
+    @pytest.mark.parametrize(
+        "overrides,named",
+        [
+            ({"no_spec": True, "user_block_size": 64}, "not --block-size 64"),
+            ({"draft_tp": 1}, "tensor parallel size 1 (target 8)"),
+            ({"draft_head_sizes": (256, 64)}, "draft's head_size 64 kernel"),
+        ],
+    )
+    def test_padded_pages_remedy_names_the_config_gate(
+        self, monkeypatch, overrides, named
+    ):
+        """Where a config gate keeps HEAD_ALONG_SUBLANE pages, the log names
+        it instead of an HND layout that config would not run."""
+        from vllm_torchtpu.layers.adapter.attention import (
+            PallasAttentionBackend,
+            PallasBatchedRPAAttentionBackend,
+        )
+
+        monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: "tpu7x-8")
+        monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+        monkeypatch.delenv("VLLM_TPU_BLOCK_MAJOR_KV", raising=False)
+        config = self._spec_layout_config(
+            cache_dtype="fp8", kv_heads_per_rank=1, **overrides
+        )
+        assert PallasBatchedRPAAttentionBackend.seq_along_lane_reason(config) is None
+        for backend in (PallasBatchedRPAAttentionBackend, PallasAttentionBackend):
+            remedy = tpu_platform._padded_pages_remedy(config, backend)
+            assert named in remedy
             assert "HND" not in remedy
 
     def test_kv_offloading_size_blocks_subpage_packing(self, monkeypatch):
