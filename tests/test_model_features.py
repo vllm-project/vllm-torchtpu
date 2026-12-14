@@ -200,11 +200,20 @@ def test_compile_key_features_leave_out_graph_neutral_fields(monkeypatch):
         )
 
     monkeypatch.setattr(model_features, "SharedFeatures", Features)
+    assert model_features.graph_neutral_fields() == {"neutral"}
     monkeypatch.setattr(model_features, "_current", Features(neutral=0.5))
     assert model_features.non_default() == {"neutral": 0.5}
     assert model_features.compile_key_features() == {}
     monkeypatch.setattr(model_features, "_current", Features(graph=True, neutral=0.5))
     assert model_features.compile_key_features() == {"graph": True}
+
+
+def test_graph_neutral_marker_is_read_only():
+    # Field metadata keeps a view of the marker: a write would unmark (or
+    # mark) every field at once.
+    with pytest.raises(TypeError):
+        model_features.GRAPH_NEUTRAL["compile_key"] = True
+    assert model_features.GRAPH_NEUTRAL == {"compile_key": False}
 
 
 def test_turn_on_goes_through_a_listed_directory(monkeypatch):

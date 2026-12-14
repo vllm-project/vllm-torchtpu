@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ast
 import contextlib
 import importlib
 import importlib.util
@@ -491,6 +492,51 @@ class TestTpuCompilerCache:
             "vllm_torchtpu/models/vllm/kimi_k3/collective_ops.py",
             "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
         } <= hashed
+
+    @staticmethod
+    def _graph_neutral_reads(source_root: Path) -> list[str]:
+        """``file:line: field`` for each attribute read of a graph-neutral
+        shared feature in a file whose bytes are in the compile cache key."""
+        from vllm_torchtpu import model_features
+
+        neutral = model_features.graph_neutral_fields()
+        reads = []
+        for path in _iter_runtime_cache_key_files(source_root):
+            rel = path.relative_to(source_root).as_posix()
+            for node in ast.walk(ast.parse(path.read_text(), filename=rel)):
+                if isinstance(node, ast.Attribute) and node.attr in neutral:
+                    reads.append(f"{rel}:{node.lineno}: {node.attr}")
+        return reads
+
+    def test_cache_key_files_read_no_graph_neutral_field(self, tmp_path, monkeypatch):
+        """A graph-neutral field stays out of the key, so no kernel, op or
+        custom-op boundary (the files hashed into the key) may read it: the
+        cache would replay a program built with another value."""
+        import dataclasses
+
+        from vllm_torchtpu import model_features
+
+        source_root = Path(tpu_compiler_module.__file__).resolve().parents[2]
+        assert self._graph_neutral_reads(source_root) == []
+
+        # The guard sees such a read: a model kernel that reads a marked field.
+        @dataclasses.dataclass(frozen=True)
+        class Features(model_features.SharedFeatures):
+            neutral_feature: bool = dataclasses.field(
+                default=False, metadata=model_features.GRAPH_NEUTRAL
+            )
+
+        monkeypatch.setattr(model_features, "SharedFeatures", Features)
+        kernels = tmp_path / "vllm_torchtpu" / "models" / "fake_model" / "kernels"
+        kernels.mkdir(parents=True)
+        (kernels / "k.py").write_text(
+            "from vllm_torchtpu import model_features\n"
+            "\n"
+            "WIDE = model_features.current().neutral_feature\n"
+        )
+        assert self._graph_neutral_reads(tmp_path) == [
+            "vllm_torchtpu/models/fake_model/kernels/k.py:3: neutral_feature"
+        ]
 
     def test_runtime_hash_covers_trace2_overlap_helpers(self) -> None:
         """Hash modules only inlined on Trace 2 of Qwen3.5 overlap warmup."""

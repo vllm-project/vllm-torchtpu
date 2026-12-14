@@ -205,22 +205,31 @@ that condition holds, the shared code keeps one path and the field is removed.
 Tuning values are feature values, not new
 environment variables or `additional_config` keys.
 
-The features that differ from their defaults
-(`model_features.compile_key_features()`) are part of the TPU compile cache key
-(`compute_tpu_compilation_hash`), so a feature that changes a graph does not
-reuse a program compiled without it. With every feature at its default the key
-is unchanged.
+The features that differ from their defaults and are not marked
+`GRAPH_NEUTRAL` (`model_features.compile_key_features()`) are part of the TPU
+compile cache key (`compute_tpu_compilation_hash`), so a feature that changes a
+graph does not reuse a program compiled without it. With every feature at its
+default the key is unchanged.
 
-A field that changes no compiled program (for example one that only the API
-server or the engine-core scheduler reads, or a tolerance that only picks
-between equivalent runtime values) is declared with
-`dataclasses.field(default=..., metadata=model_features.GRAPH_NEUTRAL)` and
-stays out of the key (`model_features.compile_key_features()`), so turning it
-on, or changing its value, does not recompile anything. Its comment says why no
-traced program reads it, and a test turns the real field on and checks that
-`compile_key_features()` stays empty, so dropping the marker fails a test.
-`model_features.non_default()` still lists every field that differs from its
-default, graph-neutral or not.
+A field may be graph-neutral only when it changes no compiled program directly,
+and another named key factor hashes each downstream change (the same rule as
+`HASH_IGNORED_ADDITIONAL_CONFIG_KEYS` in `runner/utils.py`), for example a
+field that only the API server or the engine-core scheduler reads. Such a
+field is declared with `dataclasses.field(default=..., metadata=model_features.GRAPH_NEUTRAL)`,
+and its comment says why no traced program reads it and which factor hashes
+its downstream effect. `model_features.graph_neutral_fields()` lists these
+fields; every key factor that carries a shared feature leaves them out:
+`compile_key_features()`, and the `env_factors` a model directory registers
+with `register_compile_cache_key` for its own values that turn on a shared
+feature. `model_features.non_default()` still lists every field that differs
+from its default, graph-neutral or not.
+
+Two tests guard the marker. A test turns the real field on and checks that
+`compile_key_features()` stays empty, so dropping the marker fails.
+`test_cache_key_files_read_no_graph_neutral_field` in
+`tests/compilation/test_tpu_compiler.py` fails when a file whose bytes are in
+the key (`_iter_runtime_cache_key_files()`: kernels, ops, custom-op
+boundaries) reads a graph-neutral field, since that file builds a program.
 
 ## Order and overrides
 

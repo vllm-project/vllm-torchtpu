@@ -11,33 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Default-off shared features that a model directory turns on for its configs.
+"""Default-off shared features a model directory turns on for its configs.
 
-A package in `models.MODEL_DIRECTORIES` may define, next to ``register()``,
-``shared_features(vllm_config) -> dict``: the shared features it wants for
-this config, by `SharedFeatures` field name (``{}`` for a config that is not
-its model). Like ``register()`` it must stay import-free. `configure` collects
-them once per process, from the process's own ``VllmConfig``, before the
-lifecycle patches of that process run (platform activation, engine core
-start, worker init), and checks them against `SharedFeatures`: an unknown name
-or a value of the wrong type raises. Shared code then reads `current()`. With
-no directory asking, every feature keeps its default (off).
-
-``shared_features`` reads only ``vllm_config`` (no environment variable, file or
-other process state), and only the fields that every process sees the same (for
-example ``model_config.architectures``), not the ones
-``TpuPlatform.check_and_update_config`` or a data-parallel rank changes later.
-The fields that differ from their defaults (`compile_key_features`) are part
-of the TPU compile cache key (``compute_tpu_compilation_hash``), so a feature
-that changes a graph never reuses a program compiled without it. A field that
-changes no compiled program (for example one only the API server or the
-engine-core scheduler reads, or a value that only picks between equivalent
-runtime choices) is declared with ``metadata=GRAPH_NEUTRAL`` and stays out of
-the key, so turning it on does not recompile anything.
+Contract, compile cache key and graph-neutral fields: "Shared features" in
+``docs/developers_guide/model_directories.md``.
 """
 
 import dataclasses
 import importlib
+import types
 from collections.abc import Mapping
 from typing import Any
 
@@ -45,11 +27,12 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-# Field metadata for a feature that changes no compiled program: it is left
-# out of the TPU compile cache key (`compile_key_features`). Declare the field
-# as ``dataclasses.field(default=..., metadata=GRAPH_NEUTRAL)`` and say in its
-# comment why no traced program reads it.
-GRAPH_NEUTRAL = {"compile_key": False}
+# Field metadata for a feature that changes no compiled program directly (see
+# `graph_neutral_fields`). Declare the field as
+# ``dataclasses.field(default=..., metadata=GRAPH_NEUTRAL)`` and say in its
+# comment why no traced program reads it. Read-only: field metadata keeps a
+# view of this mapping, so a write would change every marked field.
+GRAPH_NEUTRAL: Mapping[str, bool] = types.MappingProxyType({"compile_key": False})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -159,15 +142,24 @@ def non_default() -> dict[str, Any]:
     }
 
 
-def compile_key_features() -> dict[str, Any]:
-    """The `non_default` features that can change a compiled program (every
-    field not declared with ``metadata=GRAPH_NEUTRAL``). The TPU compile cache
-    key includes exactly these."""
-    neutral = {
+def graph_neutral_fields() -> frozenset[str]:
+    """The `SharedFeatures` fields declared with ``metadata=GRAPH_NEUTRAL``.
+
+    Every compile cache key factor that carries a shared feature leaves these
+    out: `compile_key_features` here, and a model directory's own
+    ``env_factors`` (`register_compile_cache_key`) for the values it maps onto
+    them."""
+    return frozenset(
         field.name
         for field in dataclasses.fields(SharedFeatures)
         if not field.metadata.get("compile_key", True)
-    }
+    )
+
+
+def compile_key_features() -> dict[str, Any]:
+    """The `non_default` features minus the `graph_neutral_fields`. The TPU
+    compile cache key includes exactly these."""
+    neutral = graph_neutral_fields()
     return {name: value for name, value in non_default().items() if name not in neutral}
 
 
