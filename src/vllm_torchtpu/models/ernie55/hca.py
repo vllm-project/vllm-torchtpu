@@ -108,7 +108,7 @@ class Ernie55HCAAttention(VllmDeepseekV4MLAAttention):
         """DeepSeek-V4's fused op for a per-channel wo_a, else None."""
         if self._wo_a_blockwise:
             return None
-        return VllmDeepseekV4MLAAttention.o_proj_op.fget(self)
+        return super().o_proj_op
 
     def _inverse_rope(self, o: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         """Undo the interleaved RoPE on each head's trailing channels."""
@@ -158,16 +158,12 @@ class Ernie55HCAAttention(VllmDeepseekV4MLAAttention):
         o = self.attention_impl(hidden_states, qr, kv, None, positions, None)
         gate = torch.sigmoid(cast(torch.Tensor, self.o_gate(qr)))
         o = self.vha(o)
-        if self._wo_a_blockwise:
+        o_proj_op = self.o_proj_op
+        if o_proj_op is None:
             z = self._blockwise_wo_a(o, positions)
         else:
-            z = self.o_proj_op(
-                o,
-                positions,
-                self.rotary_emb.cos_sin_cache,
-                self.wo_a.weight,
-                self.wo_a.weight_scale,
-            )
+            cos_sin = self.rotary_emb.cos_sin_cache.index_select(0, positions)
+            z = o_proj_op(o, cos_sin, self.wo_a.weight, self.wo_a.weight_scale)
         out = self.wo_b(z * gate)
         if isinstance(out, tuple):
             out = out[0]

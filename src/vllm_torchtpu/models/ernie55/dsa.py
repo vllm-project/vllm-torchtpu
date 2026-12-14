@@ -83,6 +83,8 @@ class Ernie55SparseMLAAttention(VllmTPUMLAAttention):
 
     def process_weights_after_loading(self, *args: Any, **kwargs: Any) -> None:
         super().process_weights_after_loading(*args, **kwargs)
+        # Same call contract as the base op; it forwards the arguments as *args.
+        # pyrefly: ignore[bad-override-param-name]
         self.sparse_mla_op = build_sink_sparse_mla_op(self, self.attn_sink)
 
 
