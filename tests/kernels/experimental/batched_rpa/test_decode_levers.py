@@ -18,7 +18,6 @@ import math
 from types import SimpleNamespace
 
 import jax
-import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -96,51 +95,50 @@ def test_decode_exp2_gating(mode, soft_cap, serve_kw, expected):
     ids=["head-dim-128", "k-scale-0.75"],
 )
 def test_base2_softmax_scales_the_unfolded_scores(
-    monkeypatch, native_fp8, head_dim, sm_scale, k_scale
+    native_fp8, head_dim, sm_scale, k_scale
 ):
     """With decode_exp2 and no native fp8 QK, a scale that cannot be folded
     into q (sm_scale 1/sqrt(128), or k_scale 0.75) multiplies the f32 score
     tile, and log2(e) must multiply it too: the row max the base-2 softmax
     keeps is log2(e) times the scores', and its weights normalize to the
     base-e softmax of the scores."""
-    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
-    monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
     rows, keys = 8, 256
-    cfgs = configs.RpaConfigs(
-        block=configs.BlockSizes(bq_sz=1, bq_c_sz=1, bkv_sz=keys, batch_size=1),
-        model=configs.ModelConfigs(
-            num_q_heads=rows,
-            num_kv_heads=1,
-            head_dim=head_dim,
-            mask_value=-1e30,
-            sm_scale=sm_scale,
-        ),
-        serve=_serve(
-            dtype_out=jnp.float32,
-            scale_k=k_scale,
-            decode_exp2=True,
-            native_fp8=native_fp8,
-        ),
-        mode=DECODE,
-        vmem_limit_bytes=1 << 26,
-    )
-    assert flash_attention.decode_exp2(cfgs)
-    assert flash_attention.q_folded_scale(cfgs) is None
     key_q, key_k = jax.random.split(jax.random.key(0))
     q = jax.random.normal(key_q, (1, 1, rows, head_dim)).astype(jnp.bfloat16)
     k = jax.random.normal(key_k, (1, 1, keys, head_dim)).astype(jnp.bfloat16)
-    p, _, m_next, l_next, _, _ = flash_attention.flash_attention_qk_softmax(
-        0,
-        q,
-        jnp.swapaxes(k, -1, -2),
-        jnp.full((1, rows, 128), -jnp.inf, jnp.float32),
-        jnp.zeros((1, rows, 128), jnp.float32),
-        jnp.zeros((1, 1), jnp.int32),
-        custom_mask=None,
-        cfgs=cfgs,
-        bq_start=0,
-        k_scale=k_scale,
-    )
+    with on_chip():
+        cfgs = configs.RpaConfigs(
+            block=configs.BlockSizes(bq_sz=1, bq_c_sz=1, bkv_sz=keys, batch_size=1),
+            model=configs.ModelConfigs(
+                num_q_heads=rows,
+                num_kv_heads=1,
+                head_dim=head_dim,
+                mask_value=-1e30,
+                sm_scale=sm_scale,
+            ),
+            serve=_serve(
+                dtype_out=jnp.float32,
+                scale_k=k_scale,
+                decode_exp2=True,
+                native_fp8=native_fp8,
+            ),
+            mode=DECODE,
+            vmem_limit_bytes=1 << 26,
+        )
+        assert flash_attention.decode_exp2(cfgs)
+        assert flash_attention.q_folded_scale(cfgs) is None
+        p, _, m_next, l_next, _, _ = flash_attention.flash_attention_qk_softmax(
+            0,
+            q,
+            jnp.swapaxes(k, -1, -2),
+            jnp.full((1, rows, 128), -jnp.inf, jnp.float32),
+            jnp.zeros((1, rows, 128), jnp.float32),
+            jnp.zeros((1, 1), jnp.int32),
+            custom_mask=None,
+            cfgs=cfgs,
+            bq_start=0,
+            k_scale=k_scale,
+        )
     scores = jnp.einsum(
         "bkqh,bksh->bkqs", q.astype(jnp.float32), k.astype(jnp.float32)
     ) * (sm_scale * (1.0 if k_scale is None else k_scale))

@@ -62,9 +62,8 @@ def prepare_inputs(
     kv_packing = utils.get_dtype_packing(kv_dtype)
 
     aligned_num_q_heads_per_kv_head = utils.align_to(num_q_heads_per_kv_head, q_packing)
-    tpu_info = configs.get_tpu_info()
-    num_lanes = tpu_info.num_lanes
-    num_sublanes = tpu_info.num_sublanes
+    num_lanes = pltpu.get_tpu_info().num_lanes
+    num_sublanes = pltpu.get_tpu_info().num_sublanes
     aligned_q_head_dim = utils.align_to(actual_q_head_dim, num_lanes)
 
     # Compute aligned kv head dimension, accounting for per-token scale if
@@ -139,6 +138,7 @@ def prepare_inputs(
         actual_kv_head_dim += num_scale_channels
 
     if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
+        num_lanes = pltpu.get_tpu_info().num_lanes
         align_tokens = max(num_lanes, page_size)
         padded_total_tokens = utils.align_to(total_q_tokens, align_tokens)
         new_kv_hbm = (
@@ -274,7 +274,7 @@ def calculate_block_sizes(
     default tiles' and eval scores within noise.
     """
 
-    tpu_info = configs.get_tpu_info()
+    tpu_info = pltpu.get_tpu_info()
     num_lanes = tpu_info.num_lanes
     mxu_column_size = tpu_info.mxu_column_size
     decode_batch_size = tile_options.decode_batch_size
@@ -946,7 +946,7 @@ def ragged_paged_attention(
     if mask_value is None:
         mask_value = cast(float, jnp.finfo(out_dtype).min)
     if vmem_limit_bytes is None:
-        vmem_limit_bytes = cast(int, configs.get_tpu_info().vmem_capacity_bytes)
+        vmem_limit_bytes = cast(int, pltpu.get_tpu_info().vmem_capacity_bytes)
     max_num_seqs = kv_lens.shape[0]
     if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         page_size = kv_cache.shape[4]
@@ -1021,7 +1021,7 @@ def ragged_paged_attention(
         skip_kv_update=skip_kv_update,
         mask_invalid_v=mask_invalid_v,
     )
-    tpu_info = configs.get_tpu_info()
+    tpu_info = pltpu.get_tpu_info()
     # A native operand enters its matmul in the KV dtype against KV in that
     # dtype, so the chip needs that fp8 matmul, not only fp8 compute: v6e
     # reports fp8 throughput but supports e5m2 x e5m2 and not e4m3 x e4m3.
@@ -1098,7 +1098,7 @@ def ragged_paged_attention(
     # Pre-allocate LSE buffer.
     lse_hbm_init: jax.Array | None = None
     if return_lse:
-        num_lanes = configs.get_tpu_info().num_lanes
+        num_lanes = pltpu.get_tpu_info().num_lanes
         q_packing = utils.get_dtype_packing(queries.dtype)
         num_q_heads_per_kv_head = num_q_heads // num_kv_heads
         aligned_num_q_heads_per_kv_head = utils.align_to(
