@@ -37,10 +37,30 @@ def test_precast_copies_are_exact_and_read():
         for mod, nm in mb._small_f32_targets(ly):
             got = mb._f32(mod, nm)
             assert got.dtype == torch.float32
-            assert torch.equal(got, getattr(mod, nm).to(torch.float32))
+            assert got.shape == (1, getattr(mod, nm).numel())  # the kernel operand shape: no relayout reshape
+            assert torch.equal(got.reshape(-1), getattr(mod, nm).to(torch.float32))
             assert got is mod._buffers[mb.F32_COPY + nm]  # a buffer: the anchor list (named_buffers) reads it
 
 
 def test_unarmed_reads_the_original():
     ly = _layer()
     assert mb._f32(ly.self_attn.o_proj, "weight_scale") is ly.self_attn.o_proj.weight_scale
+
+
+def test_cast_small_is_noop_on_the_precast_shape():
+    """_cast_small's reshape(1, -1) leaves the [1, N] f32 copy unchanged (same values, same shape) and still turns an
+    unarmed 1-D bf16 operand into the same [1, N] f32 tensor."""
+    jnp = pytest.importorskip("jax.numpy")
+    ly = _layer()
+    raw = ly.block_sparse_moe.shared_experts.gate_up_proj.weight_scale
+    want = raw.to(torch.float32).numpy().reshape(1, -1)
+    c = types.SimpleNamespace(plus_one=False, plus_one2=False)
+    unarmed = {"s1": jnp.asarray(raw.to(torch.float32).numpy()).astype(jnp.bfloat16)}
+    mb._cast_small(unarmed, 64, c)
+    mb.persist_small_f32([ly])
+    armed = {"s1": jnp.asarray(mb._f32(ly.block_sparse_moe.shared_experts.gate_up_proj, "weight_scale").numpy())}
+    assert armed["s1"].shape == (1, 48)
+    mb._cast_small(armed, 64, c)
+    for d in (armed, unarmed):
+        assert d["s1"].shape == (1, 48) and d["s1"].dtype == jnp.float32
+        assert (d["s1"] == want).all()
