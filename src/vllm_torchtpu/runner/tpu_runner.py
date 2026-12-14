@@ -1378,6 +1378,10 @@ class TPUModelRunner(GPUModelRunner):
         # Set at load when additional_config["tpu_vocab_parallel_sampling"] == "all".
         self._distributed_sampling_owner: torch.nn.Module | None = None
 
+        # subst_extract_fused: the verified drafts the substitution program
+        # gathered this chunk (execute_model, spec_step_glue.substitute_fresh_ids).
+        self._subst_extract_out: torch.Tensor | None = None
+
         self._init_phased_profiling()
         self._stage_timing = RunnerStageTiming(profiler_rank)
 
@@ -3007,14 +3011,19 @@ class TPUModelRunner(GPUModelRunner):
         input_ids: torch.Tensor,
         token_in_tpu_cur_input_indices: np.ndarray,
         token_in_tpu_pre_next_tokens_indices: np.ndarray,
+        extract_indices: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Apply async token substitution if needed."""
+        """Apply async token substitution if needed. `extract_indices`
+        (subst_extract_fused): the step's final/target logits indices, for
+        `spec_step_glue.substitute_fresh_ids` to gather the verified drafts
+        with the ids."""
         if model_features.current().subst_fresh_ids:
             fresh = spec_step_glue.substitute_fresh_ids(
                 self,
                 input_ids,
                 token_in_tpu_cur_input_indices,
                 token_in_tpu_pre_next_tokens_indices,
+                extract_indices,
             )
             if fresh is not None:
                 return fresh
@@ -4960,8 +4969,26 @@ class TPUModelRunner(GPUModelRunner):
             # offset; clear it before this chunk's forward gathers it.
             self._reset_read_offsets_for_new_requests(start_index, num_reqs)
 
+            features = model_features.current()
+            fuse_extract = bool(
+                features.subst_extract_fused
+                and self.scheduler_config.async_scheduling
+                and spec_decode_metadata is not None
+                and len(cur_input_indices) > 0
+            )
+            self._subst_extract_out = None
+            extract_indices = None
+            if fuse_extract:
+                assert spec_decode_metadata is not None
+                extract_indices = (
+                    spec_decode_metadata.final_logits_indices,
+                    spec_decode_metadata.target_logits_indices,
+                )
             input_ids = self._apply_async_token_substitution(
-                self.input_ids, cur_input_indices, pre_next_tokens_indices
+                self.input_ids,
+                cur_input_indices,
+                pre_next_tokens_indices,
+                extract_indices,
             )
             # Async spec: the drafts the target verifies live in the substituted
             # input_ids (host input_ids_cpu holds placeholders), so re-source the
@@ -4971,11 +4998,19 @@ class TPUModelRunner(GPUModelRunner):
                 and spec_decode_metadata is not None
                 and len(cur_input_indices) > 0
             ):
-                spec_decode_metadata.draft_token_ids = compiled_extract_draft_token_ids(
-                    input_ids,
-                    spec_decode_metadata.final_logits_indices,
-                    spec_decode_metadata.target_logits_indices,
-                )
+                if self._subst_extract_out is not None:
+                    # subst_extract_fused: gathered by the substitution
+                    # program itself.
+                    spec_decode_metadata.draft_token_ids = self._subst_extract_out
+                    self._subst_extract_out = None
+                else:
+                    spec_decode_metadata.draft_token_ids = (
+                        compiled_extract_draft_token_ids(
+                            input_ids,
+                            spec_decode_metadata.final_logits_indices,
+                            spec_decode_metadata.target_logits_indices,
+                        )
+                    )
             elif (
                 spec_decode_metadata is not None
                 and spec_decode_metadata.draft_token_ids is None

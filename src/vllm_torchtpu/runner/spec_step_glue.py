@@ -18,8 +18,9 @@
 * `assemble_spec_tail` (`spec_tail_compiled`): a one-chunk verified step's
   substitution source and rejected count in one compiled program
   (`spec_tail`), warmed by `precompile_spec_tail`.
-* `substitute_fresh_ids` (`subst_fresh_ids`): fast token substitution's 1:1
-  steady-decode source as one compiled slice, warmed by
+* `substitute_fresh_ids` (`subst_fresh_ids`, `subst_extract_fused`): fast
+  token substitution's 1:1 steady-decode source as one compiled slice,
+  optionally with the verified-draft gather, warmed by
   `precompile_subst_fresh_ids`.
 
 With every field off the runner never calls them.
@@ -100,8 +101,29 @@ def subst_prefix_impl(next_tokens: torch.Tensor, num_tokens: int, dtype: torch.d
     return next_tokens.reshape(-1)[:num_tokens].to(dtype).clone()
 
 
+def subst_prefix_extract_impl(
+    next_tokens: torch.Tensor,
+    num_tokens: int,
+    dtype: torch.dtype,
+    logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+):
+    """`subst_prefix_impl` plus the verified draft tokens
+    `extract_draft_token_ids` gathers from the substituted ids, in one
+    program instead of two (`SharedFeatures.subst_extract_fused`; same
+    integer gathers)."""
+    ids = next_tokens.reshape(-1)[:num_tokens].to(dtype)
+    drafts = ids.index_select(
+        0, logits_indices.index_select(0, target_logits_indices + 1)
+    )
+    return ids.clone(), drafts
+
+
 spec_tail_compiled = static_shape_args_owned(tpu_compile(spec_tail))
 subst_prefix_compiled = static_shape_args_owned(tpu_compile(subst_prefix_impl))
+subst_prefix_extract_compiled = static_shape_args_owned(
+    tpu_compile(subst_prefix_extract_impl)
+)
 
 
 def assemble_spec_tail(
@@ -161,10 +183,15 @@ def substitute_fresh_ids(
     input_ids: torch.Tensor,
     token_in_tpu_cur_input_indices: np.ndarray,
     token_in_tpu_pre_next_tokens_indices: np.ndarray,
+    extract_indices: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor | None:
     """`SharedFeatures.subst_fresh_ids`: fast token substitution's 1:1
-    steady-decode source as one compiled slice. None for every other step,
-    which takes the shared substitution."""
+    steady-decode source as one compiled slice, with the verified drafts
+    gathered in the same program when execute_model passes the step's
+    `(final_logits_indices, target_logits_indices)` as `extract_indices`
+    (`SharedFeatures.subst_extract_fused`; the drafts land in
+    `runner._subst_extract_out`). None for every other step, which takes the
+    shared substitution."""
     n = len(input_ids)
     pre = runner._pre_async_results
     if not (
@@ -186,11 +213,20 @@ def substitute_fresh_ids(
         "subst_fresh_ids: steady-decode input ids from one compiled slice "
         "of the parked source"
     )
+    req = extract_indices
+    if req is not None and req[0].shape[0] == n and req[1].shape[0] == n:
+        ids, drafts = subst_prefix_extract_compiled(next_src, n, input_ids.dtype, *req)
+        runner._subst_extract_out = drafts
+        logger.info_once(
+            "subst_extract_fused: input ids and verified drafts from one "
+            "compiled program"
+        )
+        return ids
     return subst_prefix_compiled(next_src, n, input_ids.dtype)
 
 
 def precompile_subst_fresh_ids(runner: TPUModelRunner) -> None:
-    """Warm `subst_fresh_ids` for the bounded
+    """Warm `subst_fresh_ids` (and `subst_extract_fused`) for the bounded
     stride-(1+K) source the async drafter parks (`_park_async_spec_source`), in
     the sampler's dtypes. Runs from `_precompile_substitute_placeholder_token`
     (KV-cache initialization), next to the shared substitution's warm-up.
@@ -213,13 +249,29 @@ def precompile_subst_fresh_ids(runner: TPUModelRunner) -> None:
     span = runner._async_spec_source_rows() * (
         1 + runner.speculative_config.num_speculative_tokens
     )
+    extract = model_features.current().subst_extract_fused
     with runner._precompile_timed("subst_fresh_ids"):
         for num_tokens in runner.num_tokens_paddings:
             if num_tokens > span:
                 break
+            # Steady verify: both index vectors are the padded logits length,
+            # = num_tokens here. Two separate tensors, as a served step passes
+            # (`final_logits_indices`, `target_logits_indices`): one tensor
+            # passed twice makes Dynamo guard on the two arguments being the
+            # same object, which no served step matches.
+            logits_idx = torch.zeros(num_tokens, dtype=torch.int32).to(runner.device)
+            target_idx = torch.zeros(num_tokens, dtype=torch.int32).to(runner.device)
             for src_dtype in (torch.int32, torch.int64):
                 src = torch.zeros(span, dtype=src_dtype).to(runner.device)
                 synchronize_tensors(subst_prefix_compiled(src, num_tokens, torch.int32))
+                if extract:
+                    synchronize_tensors(
+                        list(
+                            subst_prefix_extract_compiled(
+                                src, num_tokens, torch.int32, logits_idx, target_idx
+                            )
+                        )
+                    )
 
 
 def precompile_spec_tail(runner: TPUModelRunner) -> None:
