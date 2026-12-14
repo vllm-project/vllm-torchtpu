@@ -284,6 +284,26 @@ GPT_OSS_TP4 = Model(
     ),
 )
 
+# GLM-4.7-FP8 @TP4 (96 Q heads, 8 KV heads, d=128, partial_rotary_factor=0.5).
+# Attention: vllm/model_executor/models/glm4_moe.py Glm4MoeAttention
+# Config: https://huggingface.co/zai-org/GLM-4.7-FP8
+GLM4_7_TP4 = Model(
+    "glm4_7_tp4",
+    AttentionConfig(
+        num_q_heads=24,
+        num_kv_heads=2,
+        head_dim=128,
+        bias=True,
+        residual=True,
+        q_norm=Norm.RMS,
+        k_norm=Norm.RMS,
+        rope=Rope.neox(64),
+        eps=1e-5,
+    ),
+    hidden_size=5120,
+    cos_sin=functools.partial(cos_sin.cos_sin_default, rotary_dim=64, theta=1e6),
+)
+
 MODELS = (
     QWEN3_CODER_TP8,
     QWEN3_5_TP8,
@@ -291,6 +311,7 @@ MODELS = (
     GEMMA4_SLIDING_TP4,
     GEMMA4_FULL_TP4,
     GPT_OSS_TP4,
+    GLM4_7_TP4,
 )
 BY_NAME = {m.name: m for m in MODELS}
 
@@ -340,7 +361,11 @@ def _make_inputs(model: Model, t: int, exact: bool) -> Inputs:
     x, residual, w, w_scale, input_norm_w = _projection_inputs(
         config, t, k, n, keys, exact
     )
-    bias = jax.random.normal(keys[3], (1, n), jnp.bfloat16) if config.bias else None
+    bias = (
+        jax.random.normal(jax.random.fold_in(keys[3], 1), (1, n), jnp.bfloat16)
+        if config.bias
+        else None
+    )
     norm_w = []
     for i, kind in enumerate((config.q_norm, config.k_norm)):
         random_w = 0.1 * jax.random.normal(keys[4 + i], (1, d), jnp.bfloat16)

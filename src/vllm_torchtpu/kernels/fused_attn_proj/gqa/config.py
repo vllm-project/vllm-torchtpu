@@ -17,19 +17,19 @@
 Which model needs which variant: models.py presets (TP omitted), and the two
 flags derived here.
 
-                       qwen3_coder qwen3_5   gemma4_sliding gemma4_full gpt_oss
-  fp8                  yes         yes       yes            yes         -
-  head_dim             128         256       256            512         64
-  gate                 -           yes       -              -           -
-  v_from_k             -           -         -              yes         -
-  bias                 -           -         -              -           yes
-  residual             yes         yes       -              -           yes
-  input norm           RMS         1+w       RMS            RMS         RMS
-  q/k norm             RMS         1+w       RMS            RMS         -
-  v norm               -           -         noscale        noscale     -
-  RoPE dims (NeoX)     128         64 mrope  256            128 of 512  64
-  lane_rope            yes         yes       -              -           yes
-  two_heads_per_vreg   -           -         -              -           yes
+                      qwen3_coder qwen3_5   gemma4_sliding gemma4_full gpt_oss glm4_7
+  fp8                 yes         yes       yes            yes         -       yes
+  head_dim            128         256       256            512         64      128
+  gate                -           yes       -              -           -       -
+  v_from_k            -           -         -              yes         -       -
+  bias                -           -         -              -           yes     yes
+  residual            yes         yes       -              -           yes     yes
+  input norm          RMS         1+w       RMS            RMS         RMS     RMS
+  q/k norm            RMS         1+w       RMS            RMS         -       RMS
+  v norm              -           -         noscale        noscale     -       -
+  RoPE dims (NeoX)    128         64 mrope  256            128 of 512  64      64 of 128
+  lane_rope           yes         yes       -              -           yes     yes
+  two_heads_per_vreg  -           -         -              -           yes     -
 
 Both KV layouts are used: HEAD_ALONG_SUBLANE (Gemma 4), SEQ_ALONG_LANE (Qwen).
 """

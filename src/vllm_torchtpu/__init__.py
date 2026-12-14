@@ -1770,22 +1770,45 @@ def _patch_vllm_compile_prefix_isolation() -> None:
     """
     import itertools
 
+    import torch
     from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 
     original_init = TorchCompileWithNoGuardsWrapper.__init__
     if getattr(original_init, "_tpu_compile_prefix_isolation_patch", False):
         return
 
+    def _infer_compile_prefix(module: torch.nn.Module) -> str | None:
+        """Infer a deterministic prefix from child modules with `self.prefix`.
+
+        Models like `Glm4MoeModel` forward `prefix` to children without saving
+        `self.prefix`. Stripping `.<rel_path>` recovers the parent prefix, and
+        non-backbone `_compile_tag` (e.g. `eagle_head`) isolates draft/MTP.
+        """
+        for rel_path, child in module.named_modules():
+            child_prefix = getattr(child, "prefix", None)
+            suffix = f".{rel_path}"
+            if not (
+                rel_path
+                and isinstance(child_prefix, str)
+                and child_prefix.endswith(suffix)
+            ):
+                continue
+            if inferred := child_prefix.removesuffix(suffix):
+                tag = getattr(module, "_compile_tag", "") or "backbone"
+                return inferred if tag == "backbone" else f"{tag}.{inferred}"
+        return None
+
     counter = itertools.count()
 
     def patched_init(self, compile_prefix: str = "", is_encoder: bool = False) -> None:
         if not compile_prefix and not is_encoder:
-            prefix = getattr(self, "prefix", None)
+            prefix = getattr(self, "prefix", None) or _infer_compile_prefix(self)
             if prefix:
                 compile_prefix = prefix
             else:
-                # No self.prefix: fall back to a counter. Stable within a
-                # process but not across restarts, so the cache won't persist.
+                # No self.prefix and none inferable: fall back to a counter.
+                # Stable within a process but not across restarts, so the cache
+                # won't persist.
                 compile_prefix = f"_tpu_instance_{next(counter)}"
                 logger.warning(
                     "compile_prefix isolation: %s has no self.prefix; using "

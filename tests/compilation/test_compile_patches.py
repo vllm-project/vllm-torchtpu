@@ -181,3 +181,16 @@ class TestCompilePrefixIsolation:
     def test_encoder_keeps_the_shared_prefix(self, prefixes):
         TorchCompileWithNoGuardsWrapper.__init__(_Wrapped(), is_encoder=True)
         assert prefixes == [""]
+
+    def test_infers_prefix_from_child_and_isolates_draft_from_backbone(self, prefixes):
+        def _make_model(compile_tag: str) -> torch.nn.Module:
+            model = torch.nn.Module()
+            model._compile_tag = compile_tag
+            embed = torch.nn.Module()
+            embed.prefix = "model.embed_tokens"
+            model.embed_tokens = embed
+            return model
+
+        TorchCompileWithNoGuardsWrapper.__init__(_make_model("backbone"))
+        TorchCompileWithNoGuardsWrapper.__init__(_make_model("eagle_head"))
+        assert prefixes == ["model", "eagle_head.model"]

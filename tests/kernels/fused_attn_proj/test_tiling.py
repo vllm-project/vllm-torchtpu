@@ -141,6 +141,12 @@ class TileConfigTest(parameterized.TestCase):
         self.assertEqual(cfg.tile.tile_size, 128)
         self.assertEqual(cfg.tile.matmul_rows, 128)
 
+    def test_glm4_7_tp4_config_contract(self):
+        _, cfg = gqa_cfg(models.GLM4_7_TP4, 1024)
+        self.assertTrue(cfg.defers_inv_rms)
+        self.assertTrue(cfg.lane_rope)
+        self.assertFalse(cfg.two_heads_per_vreg)
+
     @parameterized.product(
         name=[m.name for m in models.MODELS],
         num_tokens=(64, 128, 1024, 16384),
