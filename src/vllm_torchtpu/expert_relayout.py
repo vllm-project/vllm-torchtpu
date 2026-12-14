@@ -1453,7 +1453,8 @@ def arm(
         transport = expert_mover.RawTransferTransport()
         if not envs.TPU_MOE_EPLB_MOVER_HOST_IMAGE:
             logger.info(
-                "expert relayout: mover host image off; moves copy slots from device"
+                "expert relayout: TPU_MOE_EPLB_MOVER_HOST_IMAGE=0, so moves copy "
+                "slots from the device"
             )
         else:
             try:

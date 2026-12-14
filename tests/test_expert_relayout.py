@@ -502,7 +502,7 @@ def test_arm_builds_the_mover_host_image_only_when_asked(
     _fake_placed_world(monkeypatch)
     c = rl.arm(ep_rank=0, ep_world=2)
     assert c is not None and isinstance(c.mover.transport, _Transport)
-    assert len(calls) == prewarmed
+    assert calls == ([1] if prewarmed else [])
 
 
 def test_arm_takes_the_drafter_group_alongside_the_target(monkeypatch):
