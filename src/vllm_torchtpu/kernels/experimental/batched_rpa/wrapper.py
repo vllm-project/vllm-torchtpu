@@ -621,6 +621,7 @@ def calculate_block_sizes(
         "kv_layout",
         "decode_query_size",
         "tile_options",
+        "skip_empty_mixed",
         "cp_group_size",
         "attention_scope",
         "return_lse",
@@ -665,6 +666,7 @@ def ragged_paged_attention(
     kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
     decode_query_size: int = 1,
     tile_options: configs.TileOptions = configs.DEFAULT_TILE_OPTIONS,
+    skip_empty_mixed: bool = False,
     cp_group_size: int | None = None,
     cp_rank: jax.Array | None = None,
     attention_scope: configs.AttentionScope = configs.AttentionScope.FULL,
@@ -727,6 +729,17 @@ def ragged_paged_attention(
             take the tuned tile rules (`configs.TileOptions`, see
             `calculate_block_sizes`). Defaults to 8 lanes and the heuristic's
             tiles. `schedule_capacity` takes the same object.
+        skip_empty_mixed: Skip the MIXED call when it has no sequences: a call
+            of at most decode_query_size tokens, and at most the DECODE bq_sz,
+            without context parallelism (cp_group_size None) runs DECODE alone
+            over every sequence, and any other call runs MIXED under a
+            `lax.cond` on its sequence range. Defaults to False: DECODE and
+            MIXED both run on every call. One conditional per attention layer
+            changes how XLA schedules and places the whole compiled step.
+            TODO(#4631): make the skip the default and
+            remove this argument once a TPU run shows, for each model, chip
+            and KV layout batched RPA serves, step times no slower and eval
+            scores within noise with it; remove the skip if it does not.
         cp_group_size: Size of the context parallelism (CP) group. KV cache is
             sharded across devices in this group. Defaults to None.
         cp_rank: Rank of the current device within the CP group, which determine
@@ -948,24 +961,27 @@ def ragged_paged_attention(
         kv_new_lens = q_lens
         q_offsets = global_kv_cache_lens
 
-    def run_rpa_kernel(
-        mode: configs.RpaCase,
-        o_hbm_alias_q_hbm: jax.Array,
-        kv_cache: jax.Array,
-        lse_hbm_in: jax.Array | None,
-    ):
+    def kernel_cfgs(mode: configs.RpaCase) -> configs.RpaConfigs:
         if mode == configs.RpaCase.DECODE:
             effective_blocks = decode_block_sizes or default_decode
         else:
             effective_blocks = prefill_block_sizes or default_prefill
-
-        cfgs = configs.RpaConfigs(
+        return configs.RpaConfigs(
             block=effective_blocks,
             model=model_cfgs,
             serve=serve_cfgs,
             vmem_limit_bytes=vmem_limit_bytes,
             mode=mode,
         )
+
+    def run_rpa_kernel(
+        mode: configs.RpaCase,
+        o_hbm_alias_q_hbm: jax.Array,
+        kv_cache: jax.Array,
+        lse_hbm_in: jax.Array | None,
+        dist: jax.Array = distribution,
+    ):
+        cfgs = kernel_cfgs(mode)
         cfgs.validate_inputs(
             q=queries,
             k=keys,
@@ -1004,7 +1020,7 @@ def ragged_paged_attention(
             q_offsets,
             kv_cache_lens,
             kv_new_lens,
-            distribution,
+            dist,
             page_indices,
             cfgs=cfgs,
             computer_cls=computer_cls,
@@ -1030,12 +1046,40 @@ def ragged_paged_attention(
             lse_out = None
         return o_out, kv_out, lse_out
 
-    o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
-        configs.RpaCase.DECODE, q_hbm, kv_cache, lse_hbm_init
-    )
-    o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
-        configs.RpaCase.MIXED, o_hbm_alias_q_hbm, kv_cache, lse_hbm
-    )
+    # skip_empty_mixed: DECODE alone over every sequence for a call of decode
+    # size, otherwise MIXED only when its sequence range holds a sequence.
+    effective_decode_blocks = decode_block_sizes or default_decode
+    if (
+        skip_empty_mixed
+        and serve_cfgs.total_q_tokens
+        <= min(decode_query_size, effective_decode_blocks.bq_sz)
+        and cp_group_size is None
+    ):
+        decode_dist = jnp.repeat(distribution[2:3], 3)
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
+            configs.RpaCase.DECODE, q_hbm, kv_cache, lse_hbm_init, decode_dist
+        )
+    elif not skip_empty_mixed:
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
+            configs.RpaCase.DECODE, q_hbm, kv_cache, lse_hbm_init
+        )
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
+            configs.RpaCase.MIXED, o_hbm_alias_q_hbm, kv_cache, lse_hbm
+        )
+    else:
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
+            configs.RpaCase.DECODE, q_hbm, kv_cache, lse_hbm_init
+        )
+        mixed_start, mixed_end = kernel_cfgs(configs.RpaCase.MIXED).seq_range(
+            distribution
+        )
+        # lse_hbm is None without return_lse, and run_rpa_kernel returns None.
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm = jax.lax.cond(
+            jax.lax.lt(mixed_start, mixed_end),
+            lambda args: run_rpa_kernel(configs.RpaCase.MIXED, *args),
+            lambda args: args,
+            (o_hbm_alias_q_hbm, kv_cache, lse_hbm),
+        )
 
     num_q_heads_per_kv_head = num_q_heads // num_kv_heads
     if return_raw_output:
