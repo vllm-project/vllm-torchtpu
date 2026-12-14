@@ -69,7 +69,7 @@ def test_plan_off_is_todays_fn(monkeypatch):
     "kw,reason",
     [
         (dict(qb_mode="xla"), "mode xla"),
-        (dict(num_cores=6, mesh=_fake_mesh(dcp=6)), "world 6"),
+        (dict(num_cores=5, mesh=_fake_mesh(dcp=5)), "world 5"),
         (dict(chip_pairs_ok=False), "do not share a chip"),
         (dict(mesh=_fake_mesh(a=1, b=1, dcp=8)), "more than one"),
     ],
