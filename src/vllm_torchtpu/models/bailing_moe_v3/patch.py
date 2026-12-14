@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Bailing patches: vLLM 0.34.0 config parsing and the TPU KDA layer."""
+"""Bailing patches: vLLM 0.34.0 config parsing, TPU KDA layer, routing, MLA blocks."""
 
 import functools
 from typing import TYPE_CHECKING, Any
@@ -66,3 +66,9 @@ def maybe_patch_bailing_moe_v3(
         return False
 
     from vllm_torchtpu.models.bailing_moe_v3 import attention  # noqa: F401
+    from vllm_torchtpu.models.bailing_moe_v3.adapter import routing
+    from vllm_torchtpu.models.bailing_moe_v3.kernels import mla_tuned_params
+
+    # Both run before the model is built (model_load) and first traced.
+    routing.install()
+    mla_tuned_params.install()

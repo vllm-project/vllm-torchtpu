@@ -16,14 +16,21 @@ the family's checkpoints and parallel plans.
   `layer_types` for Hub text configs.
 - `attention.py`: `TpuBailingKimiDeltaAttention`, the out-of-tree KDA layer on
   the shared conv1d/GDN TPU kernels.
-- `patch.py`: the KDA layer install (`platform_activation`, `model_load`) and a
-  `plugin_load` backport of vLLM main's M-RoPE section default, without which
-  vLLM 0.34.0 cannot parse the Ling-3.2 `config.json`s.
+- `patch.py`: the KDA layer, routing and MLA block-size installs
+  (`platform_activation`, `model_load`) and a `plugin_load` backport of vLLM
+  main's M-RoPE section default, without which vLLM 0.34.0 cannot parse the
+  Ling-3.2 `config.json`s.
+- `adapter/routing.py`: sort-free grouped top-k (`TPU_MOE_ROUTER_TOPK=rowmax`),
+  selecting the experts vLLM's `grouped_topk` does; installed for Bailing only.
+  Under `adapter/` because it is traced into the graph: the TPU compile cache
+  key hashes a model directory's `kernels/`, `ops/` and `adapter/`.
 - `variants.py`: the supported checkpoints. `plans.py`: their parallel plans,
   each equal to its snapshot under `validation/plan_snapshots/`.
 - `experimental/`: profiles chosen with
   `--additional-config '{"model_plan": {"profile": "<name>"}}'`; nothing outside
-  it imports it. `kernels/`: model-owned kernels (none yet).
+  it imports it. `kernels/`: model-owned kernels (none yet) and
+  `mla_tuned_params.py`, the shared MLA v2 kernel's block sizes for Ling-3.2's
+  mixed batches, installed for Bailing only.
 
 ## Supported checkpoints
 
