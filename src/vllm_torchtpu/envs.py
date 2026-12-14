@@ -396,6 +396,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SKIP_TOKENIZER_ID_RANGE_CHECK: bool = False
     VLLM_TPU_SEND_NEW_PROMPT_IDS: int = 0
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
+    TPU_ASYNC_SPEC_FUSED_STEP_INPUTS: bool = False
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     VLLM_TPU_MTP_FUSED_INDEXSHARE: bool = True
     VLLM_TPU_MTP_PASS2_IN_FUSED_LOOP: bool = False
@@ -2946,6 +2947,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enables steady-state fast path token substitution (direct device slicing
     # and persistent index caching) in TPUModelRunner._apply_async_token_substitution.
     "VLLM_TPU_FAST_TOKEN_SUBSTITUTION": env_bool("VLLM_TPU_FAST_TOKEN_SUBSTITUTION"),
+    # Async spec decode: the step's rejected-count subtraction, placeholder
+    # substitution and draft extraction run as one program
+    # (TPUModelRunner._fused_async_spec_step_inputs) instead of three.
+    # Needs VLLM_TPU_FAST_TOKEN_SUBSTITUTION.
+    "TPU_ASYNC_SPEC_FUSED_STEP_INPUTS": env_bool("TPU_ASYNC_SPEC_FUSED_STEP_INPUTS"),
     # Engine core: a new request's prompt reaches the workers as an int32
     # array instead of a list (core/prompt_token_array.py). Host-only.
     "VLLM_TPU_PROMPT_TOKEN_ARRAY": env_bool(
