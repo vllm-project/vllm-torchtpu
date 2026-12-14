@@ -59,6 +59,23 @@ def test_layout_slot_table_and_window_rows():
         rl.LayerLayout([[0, 1, 2, 3, 0], [4, 5, 6, 7, -1]]).slot_table(8, 1)
 
 
+@pytest.mark.parametrize(
+    "delta,expected",
+    [
+        ([], [0, 0]),
+        ([9], [0, 0]),
+        ([9, 3], [3, 0]),
+        ([9, 3, 5, 7, 11], [10, 5]),
+    ],
+)
+def test_window_rows_handles_free_replicated_and_truncated_slots(delta, expected):
+    layout = rl.LayerLayout([[rl.FREE, 0], [1, 0]])
+    rows = rl.window_rows(np.asarray(delta, dtype=np.uint32), layout, 2)
+    np.testing.assert_array_equal(
+        rows, np.array(expected, dtype=np.float64), strict=True
+    )
+
+
 def test_plan_hash_is_positive_deterministic_and_sensitive():
     a = rl.Plan(1, 0, {("target", 0): _layout()})
     b = rl.Plan(1, 0, {("target", 0): _layout()})

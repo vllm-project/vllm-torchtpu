@@ -211,11 +211,11 @@ def window_rows(delta: np.ndarray, layout: LayerLayout, experts: int) -> np.ndar
     owner = layout.expert_of_slot()
     n = min(len(owner), len(delta))
     held = owner[:n] != FREE
-    # One pass in C: the trigger runs this for every layer inside the DP
-    # step agreement, where a per-slot loop stalled all EP16 ranks 9 ms.
-    # Integer counts below 2**53 sum exactly in float64 in any order.
     weights = np.asarray(delta[:n], dtype=np.float64)[held]
-    return np.bincount(owner[:n][held], weights=weights, minlength=experts)
+    # An empty weighted bincount returns integers. Keep the window dtype.
+    return np.bincount(owner[:n][held], weights=weights, minlength=experts).astype(
+        np.float64, copy=False
+    )
 
 
 def slowest_rank_load(rows: np.ndarray, layout: LayerLayout, experts: int) -> float:

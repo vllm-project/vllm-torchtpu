@@ -122,12 +122,17 @@ _TPU_VMEM_BYTES_PER_TENSOR_CORE = {
 }
 
 
+_GCE_METADATA_TIMEOUT_SECS = 2.0
+
+
 def _fetch_tpu_type_from_metadata() -> str | None:
     # Inline the GCE metadata probe instead of delegating to
     # vllm_torchtpu.tpu_info, because that helper transitively imports
     # vllm.logger -> vllm -> torch -> torch_tpu autoload -> libtpu.so, which
     # would violate the "set LIBTPU_INIT_ARGS before libtpu loads" invariant
     # this file exists to enforce.
+    if envs.TPU_SKIP_MDS_QUERY:
+        return None
     try:
         import requests
 
@@ -135,6 +140,7 @@ def _fetch_tpu_type_from_metadata() -> str | None:
             "http://metadata.google.internal/computeMetadata/v1/"
             "instance/attributes/accelerator-type",
             headers={"Metadata-Flavor": "Google"},
+            timeout=_GCE_METADATA_TIMEOUT_SECS,
         )
         if resp.status_code == 200 and resp.text:
             return resp.text

@@ -892,6 +892,9 @@ class TPUModelRunner(GPUModelRunner):
         # Layout plan of the most recent prepared batch; None before the
         # first execute_model.
         self._last_sequence_layout_plan = None
+        # True while _dummy_run is executing forward_model so lookback and
+        # host Engram capture never read stale self.input_batch state.
+        self._in_dummy_run: bool = False
 
         # Block-major KV cache (opt-in via VLLM_TPU_BLOCK_MAJOR_KV). When
         # enabled, `_initialize_kv_cache_states` allocates a single bundled tensor
@@ -6101,12 +6104,17 @@ class TPUModelRunner(GPUModelRunner):
                     inputs.append(self._pp_topk_buffer)
                 synchronize_tensors(inputs)
             started = time.perf_counter()
-            out, _ = self.forward_model(
-                input_ids=input_ids,
-                positions=position_ids,
-                inputs_embeds=inputs_embeds,
-                intermediate_tensors=intermediate_tensors,
-            )
+            prev_in_dummy_run = self._in_dummy_run
+            self._in_dummy_run = True
+            try:
+                out, _ = self.forward_model(
+                    input_ids=input_ids,
+                    positions=position_ids,
+                    inputs_embeds=inputs_embeds,
+                    intermediate_tensors=intermediate_tensors,
+                )
+            finally:
+                self._in_dummy_run = prev_in_dummy_run
             if isinstance(out, IntermediateTensors):
                 if through_handoff:
                     # The output leaves padded to the hand-off buffer; it is
@@ -6824,6 +6832,15 @@ class TPUModelRunner(GPUModelRunner):
                         use_top_p=use_top_p,
                     )
                     synchronize_tensors(out)
+                if (
+                    self._is_deepseek_v41
+                    and self.parallel_config.tensor_parallel_size == 1
+                ):
+                    # Exercise the same eager producer and greedy consumer as a
+                    # discarded partial-prefill step at each padded request size.
+                    synchronize_tensors(
+                        self._greedy_sample(self._unsampled_logits(num_reqs))
+                    )
                 logger.info("  -- num_seqs: %d", num_reqs)
 
     def _precompile_gather_logprobs(self) -> None:
@@ -8376,8 +8393,11 @@ class TPUModelRunner(GPUModelRunner):
             kwargs["intermediate_tensors"] = intermediate_tensors
         if self._is_deepseek_v41 and self.lookback_token_ids is not None:
             # Request-sized history retains its fixed shape across token buckets.
+            # Dummy/idle runs do not execute self.input_batch, so pass 0
+            # requests rather than reading stale request rows from a prior step.
+            lookback_num_reqs = 0 if self._in_dummy_run else self.input_batch.num_reqs
             kwargs["lookback_token_ids"] = self._prepare_lookback_token_ids(
-                self.input_batch.num_reqs
+                lookback_num_reqs
             )
         out = self.model(
             input_ids=input_ids,

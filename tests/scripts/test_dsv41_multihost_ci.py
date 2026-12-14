@@ -240,7 +240,9 @@ def test_pipeline_runs_every_step_on_the_kube_fleet():
             if _SHAPES[key] is None
             else ".buildkite/kubernetes/run.sh"
         )
-        assert all(c.startswith(launcher) for c in step["commands"]), key
+        # The launcher derives the Kubernetes Job name from the Buildkite job ID.
+        assert len(step["commands"]) == 1, key
+        assert step["commands"][0].startswith(launcher), key
 
 
 def test_pipeline_keeps_checks_and_order():

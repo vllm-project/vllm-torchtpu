@@ -14,13 +14,17 @@ GCE_TPU_ACCELERATOR_ENDPOINT = (
     "http://metadata.google.internal/computeMetadata/v1/instance/attributes/"
 )
 GCE_TPU_HEADERS = {"Metadata-Flavor": "Google"}
+GCE_TPU_METADATA_TIMEOUT_SECS = 2.0
 
 
-def get_tpu_metadata(key: str = "") -> str:
+def get_tpu_metadata(key: str = "") -> str | None:
+    if envs.TPU_SKIP_MDS_QUERY:
+        return None
     try:
         accelerator_type_request = requests.get(
             os.path.join(GCE_TPU_ACCELERATOR_ENDPOINT, key),
             headers=GCE_TPU_HEADERS,
+            timeout=GCE_TPU_METADATA_TIMEOUT_SECS,
         )
         if (
             accelerator_type_request.status_code == 200
@@ -38,7 +42,7 @@ def get_tpu_metadata(key: str = "") -> str:
     return None
 
 
-def get_tpu_type() -> str:
+def get_tpu_type() -> str | None:
     tpu_type = envs.TPU_ACCELERATOR_TYPE
     if tpu_type is None:
         tpu_type = get_tpu_metadata(key="accelerator-type")
@@ -71,7 +75,7 @@ def get_chip_version(accelerator_type: str | None = None) -> pltpu.ChipVersion:
         return pltpu.ChipVersion.TPU_7X
 
 
-def get_node_name() -> str:
+def get_node_name() -> str | None:
     tpu_name = envs.TPU_NAME
     if not tpu_name:
         tpu_name = get_tpu_metadata(key="instance-id")
@@ -90,7 +94,7 @@ def get_node_worker_id() -> int:
 
 def get_num_cores_per_chip() -> int:
     tpu_type = get_tpu_type()
-    if tpu_type.startswith(("v5litepod", "v6e")):
+    if tpu_type and tpu_type.startswith(("v5litepod", "v6e")):
         return 1
     return 2
 

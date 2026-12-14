@@ -2742,9 +2742,11 @@ class TestInputStagingFence:
         )
 
         def forward_model(**kw):
-            # The fence must already cover this run's uploads.
+            # The fence must already cover this run's uploads, and _in_dummy_run
+            # must be True throughout the forward call.
             assert runner._input_staging_fence is _FakeTpuEvent.instances[-1]
             assert runner._unfenced_h2d_sources == []
+            assert runner._in_dummy_run is True
             return torch.zeros((4, 8), dtype=torch.float32), None
 
         runner = SimpleNamespace(
@@ -2757,6 +2759,7 @@ class TestInputStagingFence:
             block_size=16,
             uses_mrope=False,
             supports_mm_inputs=False,
+            _in_dummy_run=False,
             _pp_is_first=True,
             _pp_wave=None,
             _pp_topk_buffer=None,
@@ -2830,6 +2833,7 @@ class TestInputStagingFence:
             )
             # The first run stages the null block table, held only by its own
             # fence; later runs reuse it on device and hold no host source.
+            assert runner._in_dummy_run is False
             assert runner._unfenced_h2d_sources == []
             assert len(runner._fenced_h2d_sources) == (1 if run == 0 else 0)
             assert runner._input_staging_fence is _FakeTpuEvent.instances[-1]
@@ -2866,6 +2870,19 @@ class TestInputStagingFence:
             runner, num_tokens=16, num_reqs=4, num_blocks=4, through_handoff=True
         )
         assert handoff_checked == [16]
+        assert runner._in_dummy_run is False
+
+        # _in_dummy_run must still be reset if forward_model raises.
+        def failing_forward_model(**kw):
+            assert runner._in_dummy_run is True
+            raise RuntimeError("boom")
+
+        runner.forward_model = failing_forward_model
+        with pytest.raises(RuntimeError, match="boom"):
+            TPUModelRunner._dummy_run(
+                runner, num_tokens=16, num_reqs=4, num_blocks=4, dp_lockstep=True
+            )
+        assert runner._in_dummy_run is False
 
 
 class TestAsyncSpecDecodeTokenAccounting:
@@ -3612,6 +3629,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         _precompile_timed=lambda _name: contextlib.nullcontext(),
         sample_from_logits_func=fake_sample_from_logits,
     )
+    precompile_runner._is_deepseek_v41 = False
     TPUModelRunner._precompile_sample_from_logits(precompile_runner)
     # The greedy program and the 4 top-k/top-p variants of the sampling one.
     assert seen_u_dtypes == [torch.float32] * 5
@@ -3788,3 +3806,25 @@ def test_upload_unchanged_reuses_the_device_copy_until_values_change():
     assert _upload_unchanged(runner, "other", values) is not changed
     # Every upload's private host copy stays alive until the staging fence.
     assert len(runner._unfenced_h2d_sources) == 4
+
+
+def test_forward_model_dummy_run_passes_zero_lookback_reqs():
+    seen_num_reqs: list[int] = []
+    runner = SimpleNamespace(
+        _is_deepseek_v41=True,
+        _in_dummy_run=False,
+        lookback_token_ids=object(),
+        input_batch=SimpleNamespace(num_reqs=3),
+        _prepare_lookback_token_ids=lambda n: (
+            seen_num_reqs.append(n) or torch.full((4, 2), -1, dtype=torch.int32)
+        ),
+        model=MagicMock(return_value=torch.zeros((4, 8))),
+    )
+    ids = torch.zeros(4, dtype=torch.int32)
+    pos = torch.zeros(4, dtype=torch.int32)
+
+    TPUModelRunner.forward_model(runner, ids, pos)
+    runner._in_dummy_run = True
+    TPUModelRunner.forward_model(runner, ids, pos)
+
+    assert seen_num_reqs == [3, 0]
