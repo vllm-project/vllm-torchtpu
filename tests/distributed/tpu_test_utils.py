@@ -163,25 +163,33 @@ def should_retry_launch(
     return attempt < max_attempts and bool(init_failed_ranks(records))
 
 
-def tpu_device_holders(exclude_pids: tuple[int, ...] = ()) -> list[str]:
+def tpu_device_holders() -> list[str]:
     """`pid cmdline` of every process with a TPU device file open (as `fuser`
     on /dev/vfio/* would report), to tell a chip that an earlier test did not
-    release from a runtime failure."""
+    release from a runtime failure. The calling process is listed too, marked
+    as such: a pytest process that brought up the TPU in an earlier test holds
+    the chips the workers need."""
     import os
     from pathlib import Path
 
     holders = []
     for proc in Path("/proc").glob("[0-9]*"):
-        if int(proc.name) in exclude_pids:
-            continue
         try:
-            fds = [os.readlink(fd) for fd in (proc / "fd").iterdir()]
+            fd_paths = list((proc / "fd").iterdir())
             cmdline = (proc / "cmdline").read_bytes()
         except OSError:
             continue
+        fds = []
+        for fd in fd_paths:
+            # An fd can close while the scan runs; skip only that fd.
+            try:
+                fds.append(os.readlink(fd))
+            except OSError:
+                continue
         if any(fd.startswith(_TPU_DEVICE_PREFIXES) for fd in fds):
             cmd = cmdline.replace(b"\0", b" ").decode(errors="replace").strip()
-            holders.append(f"{proc.name} {cmd[:120]}")
+            own = " (this process)" if int(proc.name) == os.getpid() else ""
+            holders.append(f"{proc.name}{own} {cmd[:120]}")
     return holders
 
 
@@ -207,6 +215,7 @@ def _run_torchrun_once(
     log_path: Any,
 ) -> tuple[int | None, bool]:
     """One launch; returns (exit code, whether TPU bring-up timed out)."""
+    import contextlib
     import os
     import signal
     import subprocess
@@ -239,11 +248,13 @@ def _run_torchrun_once(
             # workers run in their own session and would keep holding the chips.
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)
-                try:
+                with contextlib.suppress(subprocess.TimeoutExpired):
                     process.wait(timeout=60)
-                except subprocess.TimeoutExpired:
+                # torchrun can exit before a worker that ignores SIGTERM: kill
+                # what is left of the group, if anything.
+                with contextlib.suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
+                process.wait()
     return process.returncode, init_timed_out
 
 
@@ -266,7 +277,6 @@ def launch_torchrun_workers(
     If some rank never brings up its TPU (an error, or no TPU within
     `init_timeout`) and no rank reached `check`, the group is relaunched
     once. A failure inside `check` is not retried."""
-    import os
     import subprocess
     import sys
     import time
@@ -311,7 +321,7 @@ def launch_torchrun_workers(
             )
             break
         how = f"timed out after {init_timeout:.0f}s" if init_timed_out else "failed"
-        holders = tpu_device_holders(exclude_pids=(os.getpid(),))
+        holders = tpu_device_holders()
         line = (
             f"torchrun attempt {attempt}/{max_attempts}: TPU bring-up {how} on "
             f"ranks {init_failed_ranks(records)}; processes holding TPU devices: "
@@ -324,7 +334,9 @@ def launch_torchrun_workers(
 
 
 def read_worker_results(result_dir: Any, world_size: int, completed: Any) -> list:
-    """Every rank's result; fails the test if a rank reported an error."""
+    """Every rank's result; fails the test if a rank reported an error or the
+    worker group did not exit cleanly (e.g. it hung after writing results and
+    was killed at the deadline)."""
     import json
 
     results = []
@@ -336,7 +348,11 @@ def read_worker_results(result_dir: Any, world_size: int, completed: Any) -> lis
             else {"rank": rank, "error": "missing worker result"}
         )
     errors = [r for r in results if "error" in r]
-    assert not errors, (errors, (completed.stdout or "")[-4000:])
+    assert completed.returncode == 0 and not errors, (
+        f"worker exit={completed.returncode}",
+        errors,
+        (completed.stdout or "")[-4000:],
+    )
     return results
 
 

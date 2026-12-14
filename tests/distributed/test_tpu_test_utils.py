@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
+import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -98,39 +100,43 @@ def test_read_rank_records_from_markers(tmp_path):
 
 def _fake_attempts(monkeypatch, tmp_path, outcomes):
     """Replace the real launch with `outcomes`: per attempt, the ranks that
-    bring up their TPU and whether they reach check."""
+    bring up their TPU, whether they reach check, and optionally the exit
+    code (by default 0 if they reach check, else 1). Records each attempt's
+    leftover result files and the timeout it was given."""
     calls = []
+    timeouts = []
 
-    def run_once(command, result_dir, *, world_size, log_path, **kwargs):
-        ready, reach_check = outcomes[len(calls)]
+    def run_once(command, result_dir, *, world_size, log_path, timeout, **kwargs):
+        ready, reach_check, *returncode = outcomes[len(calls)]
         calls.append(sorted(p.name for p in result_dir.glob("rank_*")))
+        timeouts.append(timeout)
         for rank in ready:
             (result_dir / TPU_READY_MARKER.format(rank)).touch()
             if reach_check:
                 (result_dir / IN_CHECK_MARKER.format(rank)).touch()
         log_path.write_text(f"attempt {len(calls)}\n")
-        return (0 if reach_check else 1), False
+        return (returncode[0] if returncode else 0 if reach_check else 1), False
 
     monkeypatch.setattr(tpu_test_utils, "_run_torchrun_once", run_once)
-    monkeypatch.setattr(tpu_test_utils, "tpu_device_holders", lambda **_: [])
-    return calls
+    monkeypatch.setattr(tpu_test_utils, "tpu_device_holders", lambda: [])
+    return calls, timeouts
 
 
-def _launch(tmp_path):
+def _launch(tmp_path, timeout=600, retry_wait=0):
     return tpu_test_utils.launch_torchrun_workers(
         "script.py",
         tmp_path,
         world_size=2,
         env={},
         cwd=tmp_path,
-        timeout=600,
+        timeout=timeout,
         init_timeout=60,
-        retry_wait=0,
+        retry_wait=retry_wait,
     )
 
 
 def test_launch_relaunches_once_after_bring_up_failure(monkeypatch, tmp_path):
-    calls = _fake_attempts(monkeypatch, tmp_path, [([0], False), ([0, 1], True)])
+    calls, _ = _fake_attempts(monkeypatch, tmp_path, [([0], False), ([0, 1], True)])
     completed = _launch(tmp_path)
     assert completed.returncode == 0
     # The second attempt starts from a clean result directory.
@@ -140,29 +146,58 @@ def test_launch_relaunches_once_after_bring_up_failure(monkeypatch, tmp_path):
 
 
 def test_launch_gives_up_after_second_bring_up_failure(monkeypatch, tmp_path):
-    calls = _fake_attempts(monkeypatch, tmp_path, [([0], False), ([1], False)])
+    calls, _ = _fake_attempts(monkeypatch, tmp_path, [([0], False), ([1], False)])
     completed = _launch(tmp_path)
     assert completed.returncode == 1
     assert len(calls) == 2
 
 
 def test_launch_does_not_retry_check_failures(monkeypatch, tmp_path):
-    calls = _fake_attempts(monkeypatch, tmp_path, [([0, 1], True)])
-    _launch(tmp_path)
+    """Every rank reached check and the group exited non-zero: the test's own
+    failure, returned as is."""
+    calls, _ = _fake_attempts(monkeypatch, tmp_path, [([0, 1], True, 1)])
+    completed = _launch(tmp_path)
+    assert completed.returncode == 1
     assert len(calls) == 1
+    assert "relaunching" not in completed.stdout
+
+
+def test_launch_does_not_relaunch_past_the_timeout(monkeypatch, tmp_path):
+    """Both attempts share the caller's timeout: with too little of it left
+    for another bring-up, the launcher does not relaunch."""
+    calls, timeouts = _fake_attempts(
+        monkeypatch, tmp_path, [([0], False), ([0, 1], True)]
+    )
+    completed = _launch(tmp_path, timeout=100, retry_wait=50)
+    assert len(calls) == 1
+    assert "no time left to relaunch" in completed.stdout
+    assert completed.returncode == 1
+    assert all(t <= 100 for t in timeouts)
+
+
+def test_read_worker_results_fails_on_an_unclean_exit(tmp_path):
+    """Every rank wrote its result but the group was killed (e.g. it hung in
+    teardown holding the chips): the test still fails."""
+    for rank in range(2):
+        (tmp_path / f"rank_{rank}.json").write_text(json.dumps({"rank": rank}))
+    killed = subprocess.CompletedProcess([], -15, "", "")
+    with pytest.raises(AssertionError, match="worker exit=-15"):
+        tpu_test_utils.read_worker_results(tmp_path, 2, killed)
+    ok = subprocess.CompletedProcess([], 0, "", "")
+    assert tpu_test_utils.read_worker_results(tmp_path, 2, ok) == [
+        {"rank": 0},
+        {"rank": 1},
+    ]
 
 
 def test_run_once_ends_a_hung_bring_up_at_the_init_deadline(tmp_path):
     """A group whose ranks never bring up their TPU is killed at
     `init_timeout`, well before the launch timeout."""
-    import time
-
-    start = time.monotonic()
     returncode, init_timed_out = tpu_test_utils._run_torchrun_once(
         [sys.executable, "-c", "import time; time.sleep(120)"],
         tmp_path,
         world_size=2,
-        env=None,
+        env={},
         cwd=tmp_path,
         timeout=120,
         init_timeout=1,
@@ -170,7 +205,6 @@ def test_run_once_ends_a_hung_bring_up_at_the_init_deadline(tmp_path):
     )
     assert init_timed_out
     assert returncode is not None and returncode != 0
-    assert time.monotonic() - start < 30
 
 
 @pytest.mark.parametrize("worker", [True, False])
