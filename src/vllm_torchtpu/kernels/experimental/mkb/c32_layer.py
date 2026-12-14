@@ -503,6 +503,7 @@ def c32_write_call(plan, k, v, ik, iq, kv, idx, sc, *, row0, interpret=False, al
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
     t_out = [jax.ShapeDtypeStruct((t, d), BF16)]
     o_specs = [anyspec]
+    cache_out = len(t_out)  # the caches' output indices (alias): right after the data output
     if alias:
         t_out += [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (kv, idx, sc)]
         o_specs += [anyspec] * 3
@@ -513,7 +514,7 @@ def c32_write_call(plan, k, v, ik, iq, kv, idx, sc, *, row0, interpret=False, al
                                                in_specs=[anyspec] * len(any_ops), out_specs=o_specs,
                                                scratch_shapes=scratch),
         out_shape=t_out,
-        input_output_aliases={cache_at + i: len(t_out) + i for i in range(3)} if alias else {},
+        input_output_aliases={cache_at + i: cache_out + i for i in range(3)} if alias else {},
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=min(_bytes(staged) + (16 << 20), 60 << 20),
                                              disable_bounds_checks=True),
         interpret=True if interpret else False,
