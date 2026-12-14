@@ -298,18 +298,32 @@ def _standalone_fused_qb_absorb_rope_jax(
     """`absorb_q_rope(xla_quantized_matmul(q_c, w_qb, s_qb), w_uk_t, rope_tab)`,
     with q_b in the same kernel (fused_qb_absorb) where that kernel serves the
     shapes: q is never written to HBM. Same bits either way."""
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        quantize_tensor as jax_quantize_tensor,
+    )
+
+    q_q, q_scale = jax_quantize_tensor(q_c, w_qb.dtype)
+    return _prequant_qb_absorb_rope(q_q, q_scale, w_qb, s_qb, w_uk_t, rope_tab)
+
+
+def _prequant_qb_absorb_rope(
+    q_q: jax.Array,
+    q_scale: jax.Array,
+    w_qb: jax.Array,
+    s_qb: jax.Array,
+    w_uk_t: jax.Array,
+    rope_tab: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """`_standalone_fused_qb_absorb_rope_jax` from q_c's fp8 rows and their
+    `[T, 1]` scale."""
     from vllm_torchtpu.kernels.mla.absorb_q import (
         can_use_fused_qb_absorb,
         fused_qb_absorb,
     )
     from vllm_torchtpu.kernels.quantized_matmul.util import (
-        quantize_tensor as jax_quantize_tensor,
-    )
-    from vllm_torchtpu.kernels.quantized_matmul.util import (
         xla_prequantized_matmul,
     )
 
-    q_q, q_scale = jax_quantize_tensor(q_c, w_qb.dtype)
     w_uk_bf16 = w_uk_t.astype(jnp.bfloat16)
     if can_use_fused_qb_absorb(q_q, q_scale, w_qb, s_qb, w_uk_bf16):
         return fused_qb_absorb(q_q, q_scale, w_qb, s_qb, w_uk_bf16, rope_tab=rope_tab)
@@ -336,6 +350,45 @@ _STANDALONE_FUSED_QB_ABSORB_ROPE_OP = pallas.jax_op(
     _standalone_fused_qb_absorb_rope_jax,
 )
 _STANDALONE_FUSED_QB_ABSORB_ROPE_OP.register_fake(_fake_standalone_fused_qb_absorb_rope)
+
+_qa_norm_qb_absorb_rope_ops: dict[float, Any] = {}
+
+
+def _qa_norm_qb_absorb_rope_op(eps: float) -> Any:
+    """TPU_PREFILL_QA_NORM_QB_ROPE's torch op:
+    `_STANDALONE_FUSED_QB_ABSORB_ROPE_OP(q_a_layernorm(qkv[:, :q_lora_rank]), ...)`
+    with q_a's norm and fp8 quant in one pass over the qkv_a output
+    (`fused_add_rmsnorm.rms_norm_quant`, bit for bit the norm + quantize_tensor
+    it replaces), so the normed q_c is never written. Built with the model,
+    outside Dynamo."""
+    op = _qa_norm_qb_absorb_rope_ops.get(eps)
+    if op is not None:
+        return op
+
+    def fn(
+        qkv: jax.Array,
+        qa_weight: jax.Array,
+        w_qb: jax.Array,
+        s_qb: jax.Array,
+        w_uk_t: jax.Array,
+        rope_tab: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        _, q_q, q_scale = fused_add_rmsnorm.rms_norm_quant(
+            qkv, qa_weight, eps=eps, quant_dtype=w_qb.dtype
+        )
+        return _prequant_qb_absorb_rope(q_q, q_scale, w_qb, s_qb, w_uk_t, rope_tab)
+
+    def fake(qkv, qa_weight, w_qb, s_qb, w_uk_t, rope_tab):
+        del qa_weight
+        return _fake_standalone_fused_qb_absorb_rope(
+            qkv, w_qb, s_qb, w_uk_t, rope_tab
+        )
+
+    tag = f"{float(eps):.3e}".replace(".", "p").replace("-", "m").replace("+", "")
+    op = pallas.jax_op(f"pallas::mla_qa_norm_qb_absorb_rope_{tag}", fn)
+    op.register_fake(fake)
+    _qa_norm_qb_absorb_rope_ops[eps] = op
+    return op
 
 
 def _fake_absorb_q_rope(
@@ -4123,6 +4176,14 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         )
         if self._qa_norm_quant is not None:
             get_prequantized_matmul_op()
+        # Layers without their own indexer: q_c only feeds q_b_proj.
+        self._qa_norm_qb_rope = (
+            _qa_norm_qb_absorb_rope_op(self.q_a_layernorm.variance_epsilon)
+            if envs.TPU_PREFILL_QA_NORM_QB_ROPE
+            and self.q_a_layernorm is not None
+            and self._qa_norm_quant is None
+            else None
+        )
 
         # DCP query replication: `q_proj` is sharded across DCP *groups*, so it
         # returns the group's whole head set and decode needs no q all-gather.
@@ -4413,6 +4474,31 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             wq_b.weight_scale,
         )
         return q_c
+
+    def _qa_norm_qb_rope_op(self, qkv_lora: torch.Tensor | None) -> Any:
+        """TPU_PREFILL_QA_NORM_QB_ROPE: the op that runs q_a_layernorm, its fp8
+        quant and the fused q_b + absorb + q rope from the qkv_a output, or
+        None where it does not apply (then q_c is normed on its own)."""
+        op = getattr(self, "_qa_norm_qb_rope", None)
+        norm = self.q_a_layernorm
+        if (
+            op is None
+            or qkv_lora is None
+            or norm is None
+            # One graph for every bucket: see `_pack_latent_words`.
+            or vllm_compilation_backends.model_tag != "backbone"
+            or qkv_lora.device.type != "tpu"
+            or qkv_lora.dtype != torch.bfloat16
+            or qkv_lora.dim() != 2
+            or qkv_lora.shape[0] <= envs.bucket_gate_edge(QA_NORM_QUANT_MIN_TOKENS)
+            or norm.weight.dtype != torch.bfloat16
+            or getattr(norm, "variance_size_override", None) is not None
+            or not fused_add_rmsnorm.supports_norm_quant(
+                qkv_lora.shape[0], qkv_lora.shape[1], norm.weight.shape[0]
+            )
+        ):
+            return None
+        return op
 
     def _absorb_q_rope_w_uk(
         self, tokens: int, llama_4_scaling: torch.Tensor | None
@@ -4750,6 +4836,8 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         # fused_qkv_a_proj and the latent norms (rmsnorm.arm_norm_qkva).
         prologue = None
         q_c_fp8 = None
+        # The qkv_a output q_c was sliced from, where q_a_layernorm normed it.
+        qa_norm_src = None
         nq_slot = getattr(self, "_nq_slot", None)
         if nq_slot is not None and nq_slot.value is not None:
             prologue = nq_slot.value
@@ -4855,7 +4943,11 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                             dim=-1,
                         )
                     q_c_normed = self._qa_norm_quant_q(qkv_lora, index_kw)
-                    q_c = self.q_a_layernorm(q_c) if q_c_normed is None else q_c_normed
+                    if q_c_normed is None:
+                        q_c = self.q_a_layernorm(q_c)
+                        qa_norm_src = qkv_lora
+                    else:
+                        q_c = q_c_normed
                 w_uk_t_ov = None
                 if (
                     q is None
@@ -4981,8 +5073,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                         )
                     elif w_uk_t_rope_qb is not None:
                         assert q_c is not None
-                        ql_nope_absorbed, q = _STANDALONE_FUSED_QB_ABSORB_ROPE_OP(
-                            q_c,
+                        qb_args = (
                             cast(torch.Tensor, self.q_b_proj.weight),
                             cast(torch.Tensor, self.q_b_proj.weight_scale),
                             w_uk_t_rope_qb,
@@ -4990,6 +5081,17 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                                 1
                             ),
                         )
+                        qa_qb_op = self._qa_norm_qb_rope_op(qa_norm_src)
+                        if qa_qb_op is not None:
+                            # q_c (the normed latent) goes dead: XLA drops it.
+                            assert self.q_a_layernorm is not None
+                            ql_nope_absorbed, q = qa_qb_op(
+                                qa_norm_src, self.q_a_layernorm.weight, *qb_args
+                            )
+                        else:
+                            ql_nope_absorbed, q = _STANDALONE_FUSED_QB_ABSORB_ROPE_OP(
+                                q_c, *qb_args
+                            )
                         q_roped = True
                     else:
                         used_standalone_prequant_qb = True

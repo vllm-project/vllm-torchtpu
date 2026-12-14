@@ -294,6 +294,7 @@ if TYPE_CHECKING:
     TPU_MLA_SC_KV_WRITE_PAIR: bool = True
     TPU_MLA_PACK_LATENT: bool = True
     TPU_PREFILL_QA_NORM_QUANT: bool = True
+    TPU_PREFILL_QA_NORM_QB_ROPE: bool = True
     TPU_MLA_DECODE_PROLOGUE: bool = False
     TPU_MLA_ABSORB_Q_FROM_HEAD: bool = False
     TPU_PREFILL_UV_QUANT_OPROJ: bool = False
@@ -1335,6 +1336,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # pass over the q columns of the qkv_a output (rms_norm_quant), on buckets
     # from QA_NORM_QUANT_MIN_TOKENS (mla_attention_op.py). Bit-identical.
     "TPU_PREFILL_QA_NORM_QUANT": env_bool("TPU_PREFILL_QA_NORM_QUANT", default=True),
+    # Prefill MLA layers without their own indexer, on the same buckets: the
+    # q latent norm and fp8 quant in that one pass, feeding the fused
+    # q_b + absorb + q rope kernel (mla_attention_op.py), instead of XLA's
+    # norm and quantize fusions. Bit-identical.
+    "TPU_PREFILL_QA_NORM_QB_ROPE": env_bool(
+        "TPU_PREFILL_QA_NORM_QB_ROPE", default=True
+    ),
     # DCP sparse MLA with query replication: rope q_pe inside the attention
     # kernel from the raw q head (no torch-side q rope / q_pe concat), and on
     # decode buckets let the kernel lay down the lse sentinel itself (no
