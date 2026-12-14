@@ -230,3 +230,214 @@ def test_block_maxima_match_scores(weight_sign, page_size, max_model_len):
         )
         expected = scores[row, : blocks * block].reshape(blocks, block).max(-1)
         np.testing.assert_array_equal(maxima[row, :blocks], expected)
+
+
+@pytest.mark.parametrize("page_size", [128, 256])
+@pytest.mark.parametrize("query_size", [6, 8])
+def test_snap_tail_masked_windows_match_reference(page_size, query_size):
+    """Exercise snapped tail-masked windows with holes, skew, and NaN tails."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 scoring requires TPU")
+    rng = np.random.default_rng(13)
+    max_model_len = 65536
+    block = 8
+    # Unaligned lengths hitting every coarse+fine combination (1K..65K including
+    # midpoints 12K/24K/40K/56K), a hole, a NaN partial page, and skewed rows.
+    bases = [
+        512,
+        4000,
+        8000,
+        12000,
+        16000,
+        24000,
+        32000,
+        40000,
+        48000,
+        56000,
+        65000,
+        48000,
+    ]
+    counts = np.full(len(bases), query_size, dtype=np.int32)
+    l_rows = []
+    for idx, base in enumerate(bases):
+        if idx == len(bases) - 1:
+            # Skewed query tile: short + long rows together.
+            row_l = [100, 1500, 8000, 16000, 32000, 48000, 49400, 65000][:query_size]
+        else:
+            row_l = [min(base + j * 3, max_model_len) for j in range(query_size)]
+        l_rows.extend(row_l)
+    lengths = np.asarray(l_rows, dtype=np.int32)
+    per_request = max_model_len // page_size
+    layout = PackedFP8Layout(per_request + 1, page_size=page_size)
+    table = np.stack([rng.permutation(per_request) for _ in bases]).astype(np.int32)
+    table[8, 20] = -1  # Hole mid-tile -> pre/post VMEM fixup keeps full speed.
+    # Poison unused keys after live in a private page with FP8 NaN (0x7F7F7F7F).
+    live_32k = bases[6] + 3 * (query_size - 1)
+    private_page = per_request
+    table[6, live_32k // page_size] = private_page
+    keys = jnp.asarray(rng.normal(size=(layout.pages * page_size, 128)), jnp.bfloat16)
+    pool, dequantized = _pack(keys, layout)
+    key_fields = pool.reshape(layout.pages, PAGE_ROWS, page_size)[private_page, :-1]
+    key_fields[:, live_32k % page_size :] = 0x7F7F7F7F
+    tokens = len(lengths)
+    q = jnp.asarray(rng.normal(size=(tokens, 32, 128)), jnp.float8_e4m3fn)
+    weights = jnp.asarray(rng.uniform(0.01, 0.1, (tokens, 32)), jnp.float32)
+    qsl = jnp.asarray(np.concatenate(([0], np.cumsum(counts))), jnp.int32)
+
+    plain = np.asarray(
+        fp8_paged_mqa_logits(
+            q,
+            jnp.asarray(pool),
+            weights,
+            jnp.asarray(lengths),
+            jnp.asarray(table),
+            query_start_loc=qsl,
+            max_model_len=max_model_len,
+            query_size=query_size,
+            cache_layout=layout,
+            block_maxima=0,
+            visible_only=False,
+        )
+    )
+    scores, maxima = (
+        np.asarray(x)
+        for x in fp8_paged_mqa_logits(
+            q,
+            jnp.asarray(pool),
+            weights,
+            jnp.asarray(lengths),
+            jnp.asarray(table),
+            query_start_loc=qsl,
+            max_model_len=max_model_len,
+            query_size=query_size,
+            cache_layout=layout,
+            block_maxima=block,
+            visible_only=True,
+        )
+    )
+    position = np.arange(max_model_len)
+    for req in range(len(bases)):
+        rows = slice(req * query_size, (req + 1) * query_size)
+        pages = table[req][position // page_size]
+        visible = (position[None] < lengths[rows][:, None]) & (pages >= 0)[None]
+        np.testing.assert_array_equal(np.isneginf(plain[rows]), ~visible)
+        assert not np.isnan(plain[rows][visible]).any()
+        if req in (1, 6, 7):
+            # Spot-check 4K, 32K (+ NaN tail), and 40K (coarse 128 + fine 32) vs ref.
+            end_k = int(lengths[rows].max())
+            pos_k = np.arange(end_k)
+            pg = table[req][pos_k // page_size]
+            logical = dequantized[pg * page_size + pos_k % page_size]
+            logits = jnp.einsum(
+                "qhd,kd->qhk",
+                q[rows].astype(jnp.float32),
+                logical,
+                precision=jax.lax.Precision.HIGHEST,
+            )
+            expected = np.asarray(
+                (jnp.maximum(logits, 0) * weights[rows][..., None]).sum(1)
+            )
+            vis_k = pos_k[None] < lengths[rows][:, None]
+            np.testing.assert_allclose(
+                plain[rows, :end_k][vis_k],
+                expected[vis_k],
+                rtol=2e-2,
+                atol=2e-2 * expected.max(),
+            )
+        for r in range(req * query_size, (req + 1) * query_size):
+            lv = int(lengths[r])
+            blocks = -(-lv // block)
+            np.testing.assert_array_equal(
+                scores[r, : blocks * block], plain[r, : blocks * block]
+            )
+            expected_max = scores[r, : blocks * block].reshape(blocks, block).max(-1)
+            np.testing.assert_array_equal(maxima[r, :blocks], expected_max)
+
+
+@pytest.mark.parametrize("query_size", [6, 8])
+def test_resident_single_tile_key_reuse_matches_reference(query_size):
+    """Auto-detected resident 1-tile key reuse handles causal & non-monotonic groups."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 scoring requires TPU")
+    rng = np.random.default_rng(29)
+    page_size, max_model_len = 256, 16384
+    per_request = max_model_len // page_size
+    # 2 requests with 3 query groups each -> tokens > reqs * query_size triggers
+    # in-kernel resident single-tile key reuse.
+    groups_per_req = 3
+    counts = np.full(2, groups_per_req * query_size, dtype=np.int32)
+    # Req 0: monotonic causal prefill crossing page boundaries; Req 1: non-monotonic
+    # lengths + empty group + invalid page hole + partial-page NaN tail.
+    req0_lens = np.concatenate(
+        [
+            300 + np.arange(query_size),
+            600 + np.arange(query_size),
+            12000 + np.arange(query_size),
+        ]
+    )
+    req1_lens = np.concatenate(
+        [
+            4200 + np.arange(query_size),
+            300 + np.arange(query_size),
+            10000 + np.arange(query_size),
+        ]
+    )
+    lengths = np.concatenate([req0_lens, req1_lens]).astype(np.int32)
+    layout = PackedFP8Layout(per_request + 1, page_size=page_size)
+    table = np.stack([rng.permutation(per_request) for _ in range(2)]).astype(np.int32)
+    table[1, 5] = -1
+    live_end = int(req1_lens.max())
+    private_page = per_request
+    table[1, live_end // page_size] = private_page
+    keys = jnp.asarray(rng.normal(size=(layout.pages * page_size, 128)), jnp.bfloat16)
+    pool, dequantized = _pack(keys, layout)
+    key_fields = pool.reshape(layout.pages, PAGE_ROWS, page_size)[private_page, :-1]
+    key_fields[:, live_end % page_size :] = 0x7F7F7F7F
+    tokens = len(lengths)
+    q = jnp.asarray(rng.normal(size=(tokens, 32, 128)), jnp.float8_e4m3fn)
+    weights = jnp.asarray(rng.uniform(0.01, 0.1, (tokens, 32)), jnp.float32)
+    # Pad block_table to max_num_seqs=16 (> tokens // query_size) to verify
+    # runtime multi-group resident detection under vLLM request-slot padding.
+    padded_reqs = 16
+    padded_table = np.pad(table, ((0, padded_reqs - len(table)), (0, 0)))
+    padded_counts = np.pad(counts, (0, padded_reqs - len(counts)))
+    qsl = jnp.asarray(np.concatenate(([0], np.cumsum(padded_counts))), jnp.int32)
+
+    out = np.asarray(
+        fp8_paged_mqa_logits(
+            q,
+            jnp.asarray(pool),
+            weights,
+            jnp.asarray(lengths),
+            jnp.asarray(padded_table),
+            query_start_loc=qsl,
+            max_model_len=max_model_len,
+            query_size=query_size,
+            cache_layout=layout,
+            block_maxima=0,
+            visible_only=False,
+        )
+    )
+    position = np.arange(max_model_len)
+    for req in range(2):
+        rows = slice(req * counts[0], (req + 1) * counts[0])
+        pages = table[req][position // page_size]
+        visible = (position[None] < lengths[rows][:, None]) & (pages >= 0)[None]
+        np.testing.assert_array_equal(np.isneginf(out[rows]), ~visible)
+        assert not np.isnan(out[rows][visible]).any()
+        logical = dequantized[np.maximum(pages, 0) * page_size + position % page_size]
+        logits = jnp.einsum(
+            "qhd,kd->qhk",
+            q[rows].astype(jnp.float32),
+            logical,
+            precision=jax.lax.Precision.HIGHEST,
+        )
+        expected = np.asarray(
+            (jnp.maximum(logits, 0) * weights[rows][..., None]).sum(1)
+        )
+        np.testing.assert_allclose(
+            out[rows][visible],
+            expected[visible],
+            rtol=2e-2,
+            atol=2e-2 * expected.max(),
+        )

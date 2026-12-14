@@ -18,7 +18,7 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.candidates import (
     prepare_candidate_keys,
 )
-from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.dense_logits import (
+from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.dense_logits_v2 import (
     fp8_paged_mqa_logits,
 )
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
@@ -214,7 +214,7 @@ def test_decode_pipeline_with_serial_padding(requests, width, publish):
 @pytest.mark.parametrize("width", [49416, 98832, 98816, 98304, 524288, 1048576])
 @pytest.mark.parametrize("page_size", [128, 256])
 def test_paged_mqa_key_tile_aligns_v7_fragment_groups(width, page_size):
-    """TPU v7 key tiles stay 1024-aligned so dense_logits_v2 does not fall back."""
+    """TPU v7 key tiles stay 1024-aligned for dense_logits_v2 4-fragment groups."""
     if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
         pytest.skip("Packed 4-fragment alignment check requires TPU v7")
     tile = paged_mqa_key_tile(width, page_size, PACKED_FP8_MQA_CONFIG.key_tile)
@@ -438,8 +438,9 @@ def test_prefill_and_decode_dispatch_and_reference_parity(tokens, score_width, m
         )[0]
     )
     lowered_text = select_fn.lower().as_text()
+    assert "fp8_paged_mqa_logits_dense_v2" in lowered_text
+    assert 'kernel_name = "fp8_paged_mqa_logits_dense"' not in lowered_text
     if tokens == 192:
-        assert "fp8_paged_mqa_logits_dense_v2" in lowered_text
         assert lowered_text.count("stablehlo.case") == 0
     else:
         assert lowered_text.count("stablehlo.case") == 1
