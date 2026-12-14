@@ -175,6 +175,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.lora.lora_manager import TPUWorkerLoRAManager
 from vllm_torchtpu.megakernel import adapter as megakernel_adapter
+from vllm_torchtpu.models.vllm.multimodal_utils import padded_embeddings
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
@@ -188,6 +189,7 @@ from vllm_torchtpu.runner import (
     chunk_processors,
     distributed_sampling,
     greedy_top_tokens,
+    mm_encoder_rows,
     prompt_logprobs,
     routed_experts,
     spec_boundary_state,
@@ -206,6 +208,7 @@ from vllm_torchtpu.runner.mm_encoder_manager import (
     host_encoder_batches,
     maybe_create_mm_encoder_manager,
 )
+from vllm_torchtpu.runner.mm_encoder_rows import EncoderEmbeds
 from vllm_torchtpu.runner.mm_video_chunking import chunked_video_encoding
 from vllm_torchtpu.runner.model_adapters import (
     ForwardInputs,
@@ -4414,20 +4417,38 @@ class TPUModelRunner(GPUModelRunner):
 
     def _maybe_enable_layout_free_encoder(self, manager: MMEncoderManager) -> None:
         """Hand the encoder its batches on the host (see `host_encoder_batches`)
-        unless this config encodes outside the budget graphs."""
-        reason = self._encoder_outside_budget_graphs() or manager.enable_host_batches()
-        if reason is None:
-            logger.info("Multimodal encoder takes host batches: pixels in chunks.")
-        else:
-            logger.info("Multimodal encoder uploads pixels per batch: %s.", reason)
+        unless this config encodes outside the budget graphs, and keep its
+        outputs as row handles where `mm_encoder_rows.disabled_reason` allows."""
+        host = self._encoder_outside_budget_graphs() or manager.enable_host_batches()
+        rows = mm_encoder_rows.disabled_reason(self)
+        manager.row_handles = rows is None
+        logger.info(
+            "Multimodal encoder batches: %s; outputs: %s.",
+            "on the host" if host is None else f"uploaded per batch ({host})",
+            "row handles" if rows is None else f"per-item tensors ({rows})",
+        )
 
     def _get_model_inputs(
         self,
         input_ids: torch.Tensor,
-        mm_embed_inputs: tuple[list[torch.Tensor], torch.Tensor] | None,
+        mm_embed_inputs: tuple[Sequence[torch.Tensor | EncoderEmbeds], torch.Tensor]
+        | None,
     ):
         if self.supports_mm_inputs:
-            mm_embeds, is_mm_embed = mm_embed_inputs or (None, None)
+            mm_inputs, is_mm_embed = mm_embed_inputs or (None, None)
+            mm_embeds, valid_rows = mm_inputs, None
+            if mm_inputs and isinstance(handles := mm_inputs[0], EncoderEmbeds):
+                # Row handles (a step's are one `EncoderEmbeds`): a gather at
+                # the token bucket's shape, whose first rows the merge reads.
+                assert len(mm_inputs) == 1
+                valid_rows = len(handles)
+                mm_embeds = [
+                    handles.gather(
+                        input_ids.shape[0],
+                        self.max_num_tokens,
+                        lambda host: stage_h2d_upload(self, host),
+                    )
+                ]
 
             # _gather_mm_embeddings returns is_mm_embed on the host, sized to
             # the number of scheduled tokens, but TPU pads input_ids to a fixed
@@ -4450,11 +4471,12 @@ class TPUModelRunner(GPUModelRunner):
             # NOTE(woosuk): To unify token ids and soft tokens (vision
             # embeddings), we always use embeddings (rather than token ids)
             # as input to the multimodal model, even when the input is text.
-            inputs_embeds = self.model.embed_input_ids(
-                input_ids,
-                multimodal_embeddings=mm_embeds,
-                is_multimodal=is_mm_embed,
-            )
+            with padded_embeddings(valid_rows):
+                inputs_embeds = self.model.embed_input_ids(
+                    input_ids,
+                    multimodal_embeddings=mm_embeds,
+                    is_multimodal=is_mm_embed,
+                )
 
             return None, inputs_embeds
         else:
@@ -4859,7 +4881,9 @@ class TPUModelRunner(GPUModelRunner):
                 scheduler_output
             )
             if mm_embeds_list:
-                mm_embeds_flat = torch.cat(mm_embeds_list)
+                mm_embeds_flat = mm_encoder_rows.concat_embeds(
+                    mm_embeds_list, lambda host: stage_h2d_upload(self, host)
+                )
             req_tok = np.array(
                 [
                     scheduler_output.num_scheduled_tokens[r]
@@ -7094,6 +7118,7 @@ class TPUModelRunner(GPUModelRunner):
                 ),
             ),
             megakernel=self.megakernel_hbm_reserve_bytes(),
+            encoder_rows=mm_encoder_rows.hbm_reserve_bytes(self),
         )
 
     def megakernel_hbm_reserve_bytes(self) -> int:

@@ -986,11 +986,6 @@
       "concise_description": "Cannot set item in `dict[str, Tensor]`"
     },
     {
-      "path": "src/vllm_torchtpu/runner/mm_video_chunking.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `(**mm_kwargs: Any) -> MultiModalEmbeddings` is not assignable to parameter `value` with type `Module | Tensor` in function `torch.nn.modules.module.Module.__setattr__`"
-    },
-    {
       "path": "src/vllm_torchtpu/runner/speculative_decoding_manager.py",
       "name": "missing-attribute",
       "concise_description": "No attribute `tpu` in module `torch`"

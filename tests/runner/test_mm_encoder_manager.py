@@ -17,11 +17,13 @@ from unittest.mock import MagicMock, Mock, call
 import pytest
 import torch
 from torch._dynamo.testing import CompileCounter
-from vllm.distributed import parallel_state
+from vllm.distributed import ec_transfer, parallel_state
+from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
 from vllm.v1.worker import encoder_cudagraph
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
 from vllm_torchtpu.runner import mm_encoder_manager as mm
+from vllm_torchtpu.runner import mm_encoder_rows
 
 
 def _make_manager(
@@ -465,6 +467,7 @@ def test_capture_preserves_template_mapping_and_registers_after_sync(
     monkeypatch.setattr(mm, "synchronize_tensors", synchronize)
     manager._capture_budget_graph(4, "global")
     assert 4 in manager.compiled_budgets["global"]
+    assert manager.output_rows == {4: 4}
     assert "pixels" in template
 
 
@@ -825,6 +828,7 @@ def _gate_runner(manager, **config):
     runner.__dict__.update(
         {
             "speculative_config": None,
+            "_pp_is_first": True,
             "_dp_lockstep_enabled": lambda: False,
             "is_multimodal_pruning_enabled": False,
             "requires_sequential_video_encoding": False,
@@ -868,6 +872,74 @@ def test_host_batches_only_where_batches_run_in_budget_graphs(
         manager.vllm_config.parallel_config.tensor_parallel_size > 1
     )
     assert manager.takes_host_batches is host_batches
+
+
+class _DefaultPostprocessModel(Mock):
+    """A model with vLLM's default post-processing."""
+
+    postprocess_encoder_output = SupportsEncoderCudaGraph.postprocess_encoder_output
+
+
+class _BudgetOutputsModel(_DefaultPostprocessModel):
+    """A model whose every encoder output comes from the budget graphs."""
+
+    prepare_encoder_budget_inputs = Mock()
+
+
+class _PostprocessingModel(_BudgetOutputsModel):
+    def postprocess_encoder_output(self, *args, **kwargs):
+        pass
+
+
+@pytest.mark.parametrize(
+    ("model_cls", "runner_config", "manager_kwargs", "row_handles"),
+    [
+        (_BudgetOutputsModel, {}, {}, True),
+        (_DefaultPostprocessModel, {}, {}, False),
+        (
+            _BudgetOutputsModel,
+            {"speculative_config": SimpleNamespace(method="ngram")},
+            {},
+            True,
+        ),
+        (_PostprocessingModel, {}, {}, False),
+        (_BudgetOutputsModel, {"ec_transfer": True}, {}, False),
+        (
+            _BudgetOutputsModel,
+            {"speculative_config": SimpleNamespace(method="eagle3")},
+            {},
+            False,
+        ),
+        (_BudgetOutputsModel, {}, {"use_dp": True}, False),
+        (_BudgetOutputsModel, {"lora_config": object()}, {}, False),
+        (_BudgetOutputsModel, {"cudagraph_mm_encoder": False}, {}, False),
+        (_BudgetOutputsModel, {"_pp_is_first": False}, {}, False),
+    ],
+)
+def test_row_handles_only_where_outputs_need_no_tensors(
+    compile_mock, monkeypatch, model_cls, runner_config, manager_kwargs, row_handles
+):
+    """Row handles reach only models whose every encoder output comes from the
+    budget graphs, in configs whose output consumers take them as tensors do;
+    profiling reserves their HBM."""
+    config = dict(runner_config)
+    replay = config.pop("cudagraph_mm_encoder", True)
+    if replay:  # The model config fakes lack what the real check reads.
+        monkeypatch.setattr(mm, "encoder_replay_reason", lambda *_: None)
+    has_ec_transfer = config.pop("ec_transfer", False)
+    monkeypatch.setattr(ec_transfer, "has_ec_transfer", lambda: has_ec_transfer)
+    manager = _make_manager(
+        lambda budget: {"pixels": torch.zeros(budget, 2)},
+        model_cls=model_cls,
+        **manager_kwargs,
+    )
+    manager.model.get_encoder_cudagraph_config.return_value.out_hidden_size = 3
+    manager.vllm_config.compilation_config.cudagraph_mm_encoder = replay
+    runner = _gate_runner(manager, **config)
+    reserve = mm_encoder_rows.hbm_reserve_bytes(runner)
+    runner._maybe_enable_layout_free_encoder(manager)
+    assert manager.row_handles is row_handles
+    assert reserve == (64 * 3 * 4 if row_handles else 0)
 
 
 @pytest.mark.parametrize("image_limit", [1, 0], ids=["image", "no_image"])
@@ -1003,6 +1075,38 @@ def test_execute_local_splits_batch_into_compiled_budgets(coordinated_manager):
     manager.model.encoder_eager_forward.assert_called_once_with(
         {"tokens": [9]}, path="default"
     )
+
+
+def test_row_handles_stay_at_warmed_sizes_whatever_the_cache_holds(
+    coordinated_manager,
+):
+    """However many items stay cached, each in-budget item is a row handle into
+    an output of the smallest warmed size that holds it (its batch output, else
+    a copy, also of an eager fallback's output), so no step merges through a
+    layout-shaped program; post-processing is restored."""
+    manager = coordinated_manager
+    manager.row_handles, manager.output_rows = True, {4: 4, 8: 8}
+    postprocess = manager.model.postprocess_encoder_output
+    batch = torch.arange(16.0).reshape(8, 2)
+    # Budget outputs, the last an eager fallback's unpadded 5 rows.
+    manager._run_budget_graph = Mock(side_effect=[batch[:4], *[batch] * 2, batch[:5]])
+    # Image, multi-image, video, then several together (one item above the
+    # largest budget); each in-budget item's (output size, first batch row).
+    for tokens, want in [
+        ([3], [(4, 0)]),
+        ([3, 2], [(4, 0), (4, 3)]),
+        ([7], [(8, 0)]),
+        ([3, 9, 2], [(4, 0), (4, 3)]),
+    ]:
+        items = manager._execute_local({"tokens": tokens})
+        handles = [item for item in items if len(item) <= 8]
+        for item, (size, start) in zip(handles, want, strict=True):
+            assert item.source.shape[0] == size
+            rows = batch[start : start + len(item)]
+            assert torch.equal(item.tensor(manager.upload), rows)
+    assert torch.equal(items[1], torch.full((9, 2), 9.0))  # The model's tensor.
+    assert "postprocess_encoder_output" not in vars(manager.model)
+    assert manager.model.postprocess_encoder_output is postprocess
 
 
 def test_execute_local_chunks_a_split_video_with_a_list_grid(compile_mock):
