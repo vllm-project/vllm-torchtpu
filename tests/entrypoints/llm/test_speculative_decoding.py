@@ -2625,7 +2625,7 @@ def test_k3_dspark_correctness_greedy(
     sampling_config: SamplingParams,
 ):
     """DSpark on Kimi-K3 must not change greedy output, and its separate
-    draft checkpoint must load as the TPU K3 draft class."""
+    draft checkpoint must load."""
     _require_chips_for_dp(1, K3_DSPARK_TP_SIZE)
     _test_correctness_helper(
         monkeypatch,
