@@ -94,6 +94,10 @@ only (`nightly-YYYYMMDD` and `latest`).
         buildkite-agent pipeline upload .buildkite/release/pipeline.yml
   ```
 
+  After saving, check it both ways: a hand-started build of `main` HEAD
+  uploads, and a build with branch `main` and a commit not on `main` fails
+  this step.
+
 ## One-time setup outside this repo
 
 - ci-infra: the pipeline's ID in `allowed_pipeline_ids` of
