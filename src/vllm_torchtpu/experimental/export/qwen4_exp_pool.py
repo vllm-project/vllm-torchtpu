@@ -123,12 +123,19 @@ class Qwen4ExpPoolLayout:
         return self.slot_kb // MANAGER_BLOCKS
 
     @property
+    def unified_slot_mb(self) -> int:
+        """Manager blocks (512-row blocks) per recurrent slot in unified mode.
+
+        Layout inside one recurrent slot: ``n_gdn`` GDN layers, then ``n_qsa``
+        QSA raw-key rings, then ``ceil(ple_rows / 512)`` PLE blocks.
+        """
+        ple_mb = math.ceil(self.ple_rows / (KB * MANAGER_BLOCKS))
+        return self.n_gdn + self.n_qsa + ple_mb
+
+    @property
     def pages_per_slot(self) -> int:
         """Number of unified pages per recurrent state slot."""
-        assert self.slot_kb % self.kpb == 0, (
-            f"slot_kb ({self.slot_kb}) must be divisible by kpb ({self.kpb})"
-        )
-        return self.slot_kb // self.kpb
+        return math.ceil(self.unified_slot_mb / self.mb_per_page)
 
     @property
     def mb_per_page(self) -> int:
@@ -199,6 +206,20 @@ class Qwen4ExpPoolLayout:
         """Manager-block id (512-row block) in ``state_pool`` of each slot's PLE region."""
         return state_indices.to(torch.int32) * self.slot_mb + self.ple_mb0
 
+    def unified_main_table(
+        self, block_tables: torch.Tensor, qsa_idx: int
+    ) -> torch.Tensor:
+        """``[S, P]`` 512-row manager-block ids in ``unified_pool`` for QSA main KV."""
+        bt = block_tables.to(torch.int32)
+        return bt * self.mb_per_page + self.main_region(qsa_idx)
+
+    def unified_comp_table(
+        self, block_tables: torch.Tensor, qsa_idx: int
+    ) -> torch.Tensor:
+        """``[S, P]`` 512-row manager-block ids in ``unified_pool`` for QSA compressed K."""
+        bt = block_tables.to(torch.int32)
+        return bt * self.mb_per_page + self.comp_region(qsa_idx)
+
     def unified_gdn_state_blocks(
         self, slot_blocks: torch.Tensor, gdn_idx: int
     ) -> torch.Tensor:
@@ -212,17 +233,18 @@ class Qwen4ExpPoolLayout:
         return page * self.mb_per_page + (gdn_idx % self.mb_per_page)
 
     def unified_ring_ids(self, slot_blocks: torch.Tensor, qsa_idx: int) -> torch.Tensor:
-        """``[..., 1]`` kernel block id in ``unified_pool`` for QSA raw-key ring."""
+        """``[..., 1]`` manager-block id in ``unified_pool`` for QSA raw-key ring."""
         sb = slot_blocks.to(torch.int32)
-        kb_off = self.ring_kb0 + qsa_idx
-        page = sb[..., kb_off // self.kpb]
-        return (page * self.kpb + (kb_off % self.kpb)).unsqueeze(-1)
+        mb_off = self.n_gdn + qsa_idx
+        page = sb[..., mb_off // self.mb_per_page]
+        return (page * self.mb_per_page + (mb_off % self.mb_per_page)).unsqueeze(-1)
 
     def unified_ple_block_ids(self, slot_blocks: torch.Tensor) -> torch.Tensor:
         """Manager-block id in ``unified_pool`` of each slot's PLE region."""
         sb = slot_blocks.to(torch.int32)
-        page = sb[..., self.ple_mb0 // self.mb_per_page]
-        return page * self.mb_per_page + (self.ple_mb0 % self.mb_per_page)
+        mb_off = self.n_gdn + self.n_qsa
+        page = sb[..., mb_off // self.mb_per_page]
+        return page * self.mb_per_page + (mb_off % self.mb_per_page)
 
     def mtp_tables(
         self,

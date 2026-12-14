@@ -927,11 +927,19 @@ class Qwen4ExpExportableLLM:
             )
             md[attn.main_cache_name] = AttentionMetadata(
                 input_positions=positions,
-                block_tables=self._layout.main_table(bt_2d, o).reshape(-1),
+                block_tables=(
+                    self._layout.unified_main_table(bt_2d, o)
+                    if self._unified_hybrid_pool
+                    else self._layout.main_table(bt_2d, o)
+                ).reshape(-1),
             )
             md[attn.compressed_cache_name] = AttentionMetadata(
                 input_positions=positions,
-                block_tables=self._layout.comp_table(bt_2d, o).reshape(-1),
+                block_tables=(
+                    self._layout.unified_comp_table(bt_2d, o)
+                    if self._unified_hybrid_pool
+                    else self._layout.comp_table(bt_2d, o)
+                ).reshape(-1),
             )
 
         for l_idx, idx in enumerate(self._gdn_layer_ids):
@@ -1018,7 +1026,7 @@ class Qwen4ExpExportableLLM:
                     f"pair_{self._layout.main_region(o)}",
                     self._layout.main_slot(o),
                 ),
-                ring_pool=state_kb_view,
+                ring_pool=None if self._unified_hybrid_pool else state_kb_view,
             )
         for idx in self._gdn_layer_ids:
             layers[idx].linear_attn.kv_cache = (state_mb_view,)
@@ -1067,7 +1075,7 @@ class Qwen4ExpExportableLLM:
                 mamba_ckpt_blocks,
                 mamba_slot_read_offsets,
             )
-            qsa_view = self._layout.kernel_view(qsa_pool)
+            qsa_view = self._layout.manager_view(qsa_pool)
             state_view = qsa_view
             state_slots = mamba_state_blocks[..., 0]
         else:
@@ -1082,7 +1090,11 @@ class Qwen4ExpExportableLLM:
             qsa_view = self._layout.kernel_view(qsa_pool)
             state_view = self._layout.kernel_view(state_pool)
             state_slots = mamba_state_indices
-        self._bind_pools_for_layers(qsa_view, state_view)
+        self._bind_pools_for_layers(
+            qsa_view,
+            state_view,
+            state_mb_view=qsa_view if self._unified_hybrid_pool else None,
+        )
         attn_md = self._build_attn_metadata(
             positions=positions,
             block_tables=block_tables,
@@ -1179,7 +1191,7 @@ class Qwen4ExpExportableLLM:
                 mamba_ckpt_blocks,
                 mamba_slot_read_offsets,
             )
-            qsa_view = self._layout.kernel_view(qsa_pool)
+            qsa_view = self._layout.manager_view(qsa_pool)
             state_view = qsa_view
             state_slots = mamba_state_blocks[..., 0]
         else:
@@ -1194,7 +1206,11 @@ class Qwen4ExpExportableLLM:
             qsa_view = self._layout.kernel_view(qsa_pool)
             state_view = self._layout.kernel_view(state_pool)
             state_slots = mamba_state_indices
-        self._bind_pools_for_layers(qsa_view, state_view)
+        self._bind_pools_for_layers(
+            qsa_view,
+            state_view,
+            state_mb_view=qsa_view if self._unified_hybrid_pool else None,
+        )
         gdn_layout = Qwen38GdnPoolLayout(
             pool_shape=tuple(int(d) for d in state_view.shape),
             pool_dtype="float8_e4m3fn",
@@ -1211,7 +1227,11 @@ class Qwen4ExpExportableLLM:
                     self._segments.write_ckpts,
                     head=True,
                 )
-        self._whole.bind_pool(qsa_view, gdn_layout, state_pool=state_view)
+        self._whole.bind_pool(
+            qsa_view,
+            gdn_layout,
+            state_pool=None if self._unified_hybrid_pool else state_view,
+        )
         attn_md = self._build_attn_metadata(
             positions=positions,
             block_tables=block_tables,

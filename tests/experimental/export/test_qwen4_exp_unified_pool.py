@@ -95,83 +95,76 @@ def test_unified_layout_geometry_and_non_contiguous_zero_collision() -> None:
     lay = Qwen4ExpPoolLayout(block_tokens=512, n_qsa=12, n_gdn=36)
     assert lay.kpb == 32
     assert lay.slot_kb == 160
-    assert lay.pages_per_slot == 5
+    assert lay.unified_slot_mb == 49
+    assert lay.pages_per_slot == 7
     assert lay.mb_per_page == 8
 
     lay_128 = Qwen4ExpPoolLayout(block_tokens=128, n_qsa=12, n_gdn=36)
     assert lay_128.kpb == 8
-    assert lay_128.pages_per_slot == 20
+    assert lay_128.pages_per_slot == 25
     assert lay_128.mb_per_page == 2
 
-    # Two sequences with non-contiguous, scrambled physical page IDs.
+    # Two sequences with non-contiguous, scrambled physical page IDs (P = 7).
     slot_blocks = torch.tensor(
         [
-            [17, 3, 42, 9, 25],
-            [8, 31, 12, 50, 6],
+            [17, 3, 42, 9, 25, 11, 29],
+            [8, 31, 12, 50, 6, 14, 33],
         ],
         dtype=torch.int32,
     )
     # Disjoint attention KV pages.
     kv_bt = torch.tensor([[1, 2, 4], [5, 7, 10]], dtype=torch.int32)
 
-    gdn_kbs: set[int] = set()
+    gdn_mbs: set[int] = set()
     for l_idx in range(lay.n_gdn):
         mbs = lay.unified_gdn_state_blocks(slot_blocks, l_idx)
         assert mbs.shape == (2,)
         for r in range(2):
             mb = int(mbs[r].item())
-            for k in range(MANAGER_BLOCKS):
-                kb = mb * MANAGER_BLOCKS + k
-                assert kb not in gdn_kbs, f"GDN collision at kb={kb}"
-                gdn_kbs.add(kb)
+            assert mb not in gdn_mbs, f"GDN collision at mb={mb}"
+            gdn_mbs.add(mb)
 
-    ring_kbs: set[int] = set()
+    ring_mbs: set[int] = set()
     for o in range(lay.n_qsa):
         rids = lay.unified_ring_ids(slot_blocks, o)
         assert rids.shape == (2, 1)
         for r in range(2):
-            kb = int(rids[r, 0].item())
-            assert kb not in ring_kbs, f"Ring collision at kb={kb}"
-            ring_kbs.add(kb)
+            mb = int(rids[r, 0].item())
+            assert mb not in ring_mbs, f"Ring collision at mb={mb}"
+            ring_mbs.add(mb)
 
-    ple_mbs = lay.unified_ple_block_ids(slot_blocks)
-    assert ple_mbs.shape == (2,)
-    ple_kbs: set[int] = set()
-    for r in range(2):
-        mb = int(ple_mbs[r].item())
-        for k in range(MANAGER_BLOCKS):
-            kb = mb * MANAGER_BLOCKS + k
-            assert kb not in ple_kbs, f"PLE collision at kb={kb}"
-            ple_kbs.add(kb)
+    ple_mbs_t = lay.unified_ple_block_ids(slot_blocks)
+    assert ple_mbs_t.shape == (2,)
+    ple_mbs: set[int] = {int(ple_mbs_t[r].item()) for r in range(2)}
 
-    assert len(gdn_kbs) == 2 * 36 * MANAGER_BLOCKS
-    assert len(ring_kbs) == 2 * 12
-    assert len(ple_kbs) == 2 * MANAGER_BLOCKS
-    assert gdn_kbs.isdisjoint(ring_kbs)
-    assert gdn_kbs.isdisjoint(ple_kbs)
-    assert ring_kbs.isdisjoint(ple_kbs)
+    assert len(gdn_mbs) == 2 * 36
+    assert len(ring_mbs) == 2 * 12
+    assert len(ple_mbs) == 2
+    assert gdn_mbs.isdisjoint(ring_mbs)
+    assert gdn_mbs.isdisjoint(ple_mbs)
+    assert ring_mbs.isdisjoint(ple_mbs)
 
-    # Every recurrent kernel block falls strictly inside the slot's 5 assigned pages.
-    all_recurrent_kbs = gdn_kbs | ring_kbs | ple_kbs
-    expected_kbs = {
-        int(p) * lay.kpb + k
+    # Every recurrent manager block falls strictly inside the slot's 7 assigned pages.
+    all_recurrent_mbs = gdn_mbs | ring_mbs | ple_mbs
+    allowed_mbs = {
+        int(p) * lay.mb_per_page + m
         for p in slot_blocks.flatten().tolist()
-        for k in range(lay.kpb)
+        for m in range(lay.mb_per_page)
     }
-    assert all_recurrent_kbs == expected_kbs
+    assert all_recurrent_mbs.issubset(allowed_mbs)
 
     # Attention KV pages (on distinct physical blocks) are completely disjoint.
-    kv_kbs: set[int] = set()
+    kv_mbs: set[int] = set()
     for o in range(lay.n_qsa):
-        kv_kbs.update(lay.main_table(kv_bt, o).flatten().tolist())
-        kv_kbs.update(lay.comp_table(kv_bt, o).flatten().tolist())
-    assert all_recurrent_kbs.isdisjoint(kv_kbs)
+        kv_mbs.update(lay.unified_main_table(kv_bt, o).flatten().tolist())
+        kv_mbs.update(lay.unified_comp_table(kv_bt, o).flatten().tolist())
+    assert all_recurrent_mbs.isdisjoint(kv_mbs)
 
     # 3D checkpoint tensor [S, W, P] addressing preserves [S, W] shape.
     ckpt_blocks = torch.tensor(
         [
-            [[17, 3, 42, 9, 25], [20, 21, 22, 23, 24]],
-            [[8, 31, 12, 50, 6], [60, 61, 62, 63, 64]],
+            [[17, 3, 42, 9, 25, 11, 29], [20, 21, 22, 23, 24, 26, 27]],
+            [[8, 31, 12, 50, 6, 14, 33], [60, 61, 62, 63, 64, 65, 66]],
         ],
         dtype=torch.int32,
     )
@@ -424,7 +417,7 @@ def test_qwen4_exp_unified_abstract_states_extra_inputs_and_metadata() -> None:
         unified_hybrid_pool=True,
     )
 
-    assert adapter.export_config.recurrent_pages_per_slot == 5
+    assert adapter.export_config.recurrent_pages_per_slot == 7
     states = adapter.abstract_states()
     assert len(states) == 2
     assert states[0].shape == (128, 32, KB, *ROW_SHAPE)
@@ -434,8 +427,8 @@ def test_qwen4_exp_unified_abstract_states_extra_inputs_and_metadata() -> None:
 
     extras = adapter.extra_user_inputs()
     assert extras == [
-        ("mamba_state_blocks", (4, 5)),
-        ("mamba_ckpt_blocks", (4, 4, 5)),
+        ("mamba_state_blocks", (4, 7)),
+        ("mamba_ckpt_blocks", (4, 4, 7)),
         ("mamba_slot_read_offsets", (128,)),
     ]
 
@@ -446,10 +439,15 @@ def test_qwen4_exp_unified_abstract_states_extra_inputs_and_metadata() -> None:
     qsl = torch.tensor([0, 4, 4, 4, 4], dtype=torch.int32)
     req_dist = torch.tensor([0, 1, 1, 0, 1, 1], dtype=torch.int32)
     slot_blocks = torch.tensor(
-        [[10, 20, 30, 40, 50], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0]],
+        [
+            [10, 20, 30, 40, 50, 60, 70],
+            [0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0],
+        ],
         dtype=torch.int32,
     )
-    ckpt_blocks = torch.zeros((4, 4, 5), dtype=torch.int32)
+    ckpt_blocks = torch.zeros((4, 4, 7), dtype=torch.int32)
     ckpt_blocks[0, 0] = slot_blocks[0]
     read_offsets = torch.zeros(128, dtype=torch.int32)
     for p in slot_blocks[0].tolist():
@@ -476,13 +474,13 @@ def test_qwen4_exp_unified_abstract_states_extra_inputs_and_metadata() -> None:
     gdn35_md = md["model.layers.46.linear_attn"]
     assert int(gdn35_md.mamba_state_indices[0].item()) == 50 * 8 + 3
     assert int(gdn35_md.mamba_slot_read_offsets[50 * 8 + 3].item()) == 2
-    # PLE -> page 4 (50), local_mb 7 -> physical mb 407 -> offset 2.
-    ple_md = md["model.layers.1.ple"]
-    assert int(ple_md.mamba_state_indices[0].item()) == 50 * 8 + 7
-    assert int(ple_md.mamba_slot_read_offsets[50 * 8 + 7].item()) == 2
-    # QSA ring 0 -> page 4 (50), kb_off 144 % 32 = 16 -> physical kb 50 * 32 + 16.
+    # QSA ring 0 -> mb_off 36 -> page 4 (50), local_mb 4 -> physical mb 404.
     ring0_md = md["model.layers.3.self_attn.raw_ring"]
-    assert int(ring0_md.block_tables[0].item()) == 50 * 32 + 16
+    assert int(ring0_md.block_tables[0].item()) == 50 * 8 + 4
+    # PLE -> mb_off 48 -> page 6 (70), local_mb 0 -> physical mb 560 -> offset 2.
+    ple_md = md["model.layers.1.ple"]
+    assert int(ple_md.mamba_state_indices[0].item()) == 70 * 8 + 0
+    assert int(ple_md.mamba_slot_read_offsets[70 * 8 + 0].item()) == 2
 
 
 def test_cli_flags_parsed_and_not_ignored() -> None:
