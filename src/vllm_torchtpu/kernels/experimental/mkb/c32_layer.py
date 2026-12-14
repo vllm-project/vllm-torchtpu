@@ -59,9 +59,10 @@ F32, BF16, I32, E4M3 = jnp.float32, jnp.bfloat16, jnp.int32, jnp.float8_e4m3fn
 # debug=True extra outputs (bitwise localization): indexer q rows f32 [H T + q_pad, D], the exchanged candidate
 # parts f32 [lanes, T, 2 topk], the fused attention output bf16 [T, Hl D].
 DEBUG_OUTPUTS = ("qrows", "cand", "attn")
-# Timing probe (microbench only, wrong numerics): TPU_MINIMAX_M3_MK_C32_PROBE="nogather" / "noa2a" (or both) replaces
-# the index q group gather / the parts all-to-all by local copies, to size what each exchange costs in the parent.
-_PROBE = os.environ.get("TPU_MINIMAX_M3_MK_C32_PROBE", "")
+# Timing probe (microbench only): TPU_MINIMAX_M3_MK_C32_PROBE, "+"-joined: "nogather" / "noa2a" replace the index q
+# group gather / the parts all-to-all by local copies (wrong numerics), to size what each exchange costs in the parent;
+# "noa2abar" keeps the all-to-all copies without their own barrier round (same bits expected).
+_PROBE = set(os.environ.get("TPU_MINIMAX_M3_MK_C32_PROBE", "").split("+"))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -262,6 +263,14 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
             a2a_in[a] = cand_v[pl.ds(a * t, t), :]
         if "noa2a" in _PROBE:  # timing probe only: keep this rank's own parts (wrong numerics)
             a2a_out[...] = a2a_in[...]
+        elif "noa2abar" in _PROBE:
+            # The gather's barrier round (stage 2, same group, same call) already has every peer in this call, and
+            # a2a_out is call-lifetime scratch: the copies need no round of their own. Probe until proven bitwise.
+            tar.BARRIER_SKIP[0] = True
+            try:
+                asends = apart.start(me_s, a2a_in, a2a_out, asend, arecv)
+            finally:
+                tar.BARRIER_SKIP[0] = False
         else:
             with barrier(tar, bar.at[1]):
                 asends = apart.start(me_s, a2a_in, a2a_out, asend, arecv)

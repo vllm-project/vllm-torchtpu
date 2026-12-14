@@ -255,6 +255,10 @@ def all_gather_small(x: jax.Array, rank: jax.Array, n: int) -> jax.Array:
 # A parent kernel (MKB) traces the group exchange as one of several stages with remote copies: it sets
 # BARRIER_OVERRIDE[0] to a REGULAR semaphore of its scratch owned by this stage alone (mkb/layer.py `barrier`).
 BARRIER_OVERRIDE = [None]
+# A parent kernel whose earlier barrier round already covers this group in the same call (every peer has entered the
+# call and the destination is the parent's call-lifetime scratch) sets BARRIER_SKIP[0] = True: the group exchange then
+# starts its copies without a barrier round of its own (TPU_MINIMAX_M3_MK_C32_A2A_NO_BARRIER).
+BARRIER_SKIP = [False]
 
 
 def _group_barrier():
@@ -291,7 +295,7 @@ def group_parts(n: int, stride: int, gather: bool, interpret: bool = False) -> G
         def peer(j):
             return b + j * stride if interpret else (b + j * stride,)
 
-        if not interpret:
+        if not interpret and not BARRIER_SKIP[0]:
             barrier = _group_barrier()
             for j in range(g):
                 pl.semaphore_signal(barrier, inc=1, device_id=peer(j), device_id_type=_MESH)
