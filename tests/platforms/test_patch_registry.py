@@ -276,9 +276,13 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_scheduler",
         "_patch_vllm_merge_multimodal_embeddings",
     ]
-    assert stages["platform_activation"] == (
+    # API-server-only patches: platform activation, not worker init.
+    api_server_only = ["patch_reasoning_count_skip_tools"]
+    assert [t for t in stages["platform_activation"] if t not in api_server_only] == (
         stages["worker_init"] + stages["model_load"]
     )
+    assert set(api_server_only) <= set(stages["platform_activation"])
+    assert not set(api_server_only) & set(stages["worker_init"])
     assert stages["model_load"] == [
         "maybe_patch_qwen3_vl",
         "maybe_patch_qwen3_vl_video_prompt",
