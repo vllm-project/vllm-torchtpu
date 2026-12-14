@@ -289,7 +289,10 @@ def test_raiden_worker_sync_lifecycle_metadata_h2d_and_checksums() -> None:
         sync.h2d(uuid=42)
         ws_inst.wait_for_transfer_completion.assert_called_once_with(42)
         mock_sync.assert_called_once()
-        assert sync.metrics() == {"last_h2d_time_ms": 1.25}
+        assert sync.metrics() == {
+            "last_h2d_time_ms": 1.25,
+            "h2d_tail_ms": 1.25,
+        }
 
         # Invalid uuid rejected.
         for bad_uuid in (0, -1, True, None):
@@ -603,19 +606,6 @@ def _ws_patch_layers(
 
 
 @pytest.mark.parametrize(
-    "name, expected",
-    [
-        ("model.layers.0.mlp.gate_up_proj.weight", "layers.0.mlp.gate_up_proj.weight"),
-        ("lm_head.weight", "lm_head.weight"),
-        ("['base']['model']['layers_3']['w']['value']", "layers.3.w"),
-        ("model", ""),
-    ],
-)
-def test_param_key_matches_tunix_canonical_form(name: str, expected: str) -> None:
-    assert raiden_worker_sync._param_key(name) == expected
-
-
-@pytest.mark.parametrize(
     "bad",
     [
         "not-a-mapping",
@@ -668,12 +658,12 @@ def test_delta_off_keeps_legacy_native_call_and_metadata() -> None:
         assert "(0 delta-encoded)" in sync.describe()
 
 
-def test_delta_on_resolves_exact_and_canonical_keys_and_publishes_patches() -> None:
+def test_delta_on_resolves_exact_keys_and_publishes_patches() -> None:
     model = Qwen2ForCausalLM(tp_size=2)
     coords = ShardingCoords(tp_rank=1, tp_size=2)
     delta_layers = {
-        _QKV: _DELTA_SPEC,  # exact bound name
-        "layers.0.self_attn.o_proj.weight": {  # canonical dotted key
+        _QKV: _DELTA_SPEC,
+        _O_PROJ: {
             "capacity": 16,
             "trainer_shards": (1, 1),
         },
@@ -738,29 +728,22 @@ def test_delta_on_resolves_exact_and_canonical_keys_and_publishes_patches() -> N
         ws_inst.bind_weights.assert_called_once()
 
 
-def test_delta_layers_unbound_ambiguous_and_duplicate_fail_closed() -> None:
+def test_delta_layers_unbound_and_wrong_rank_fail_closed() -> None:
     model = Qwen2ForCausalLM(tp_size=1)
     with _patched_ws() as (ws_cls, _):
-        # Unbound name fails before any native synchronizer is created.
-        sync = raiden_worker_sync.RaidenWorkerSync(
-            "rollout", delta_layers={"model.layers.9.missing": _DELTA_SPEC}
-        )
-        with pytest.raises(RuntimeError, match="not bound.*model.layers.9.missing"):
-            sync.bind(model)
-        ws_cls.assert_not_called()
-        assert not sync.bound
-
-        # Exact + canonical key for the same weight is a duplicate.
-        sync = raiden_worker_sync.RaidenWorkerSync(
-            "rollout",
-            delta_layers={
-                _QKV: _DELTA_SPEC,
-                "layers.0.self_attn.qkv_proj.weight": _DELTA_SPEC,
-            },
-        )
-        with pytest.raises(RuntimeError, match="duplicate"):
-            sync.bind(model)
-        ws_cls.assert_not_called()
+        # Unbound name (including non-exact canonical keys) fails before any
+        # native synchronizer is created.
+        for missing in (
+            "model.layers.9.missing",
+            "layers.0.self_attn.qkv_proj.weight",
+        ):
+            sync = raiden_worker_sync.RaidenWorkerSync(
+                "rollout", delta_layers={missing: _DELTA_SPEC}
+            )
+            with pytest.raises(RuntimeError, match=f"not bound.*{missing}"):
+                sync.bind(model)
+            ws_cls.assert_not_called()
+            assert not sync.bound
 
         # trainer_shards rank must match the weight's rank.
         sync = raiden_worker_sync.RaidenWorkerSync(
@@ -770,39 +753,58 @@ def test_delta_layers_unbound_ambiguous_and_duplicate_fail_closed() -> None:
             sync.bind(model)
         ws_cls.assert_not_called()
 
-    # Canonical key matching two bound weights (neither named exactly) is
-    # ambiguous.
-    dup = nn.Module()
-    dup.model = nn.Module()
-    dup.model.norm = RMSNorm(8)
-    dup.base = nn.Module()
-    dup.base.norm = RMSNorm(8)
+
+def test_delta_layers_domain_ep_shard_offsets_with_dp() -> None:
+    """Verify _shard_index and shard_offsets for DOMAIN_EP weights when dp_size > 1."""
+    model = Qwen3_5MoeForCausalLM(tp_size=2, ep_size=4, moe_tp_size=1)
+    coords = ShardingCoords(
+        tp_rank=1,
+        tp_size=2,
+        dp_rank=1,
+        dp_size=2,
+        ep_rank=3,
+        ep_size=4,
+        moe_tp_rank=0,
+        moe_tp_size=1,
+    )
+    # Inspect bound variables to pick an EP-sharded expert weight and a TP weight.
+    probe = raiden_worker_sync.RaidenWorkerSync("rollout", coords=coords)
+    with _patched_ws():
+        probe.bind(model)
+    ep_var = next(
+        v for v in probe.variables if v.shard_domain == raiden_worker_sync.DOMAIN_EP
+    )
+    tp_var = next(
+        v
+        for v in probe.variables
+        if v.shard_domain == raiden_worker_sync.DOMAIN_TP and v.shard_dim is not None
+    )
+    assert ep_var.shard_dim is not None
+    assert probe._shard_index(ep_var) == 3  # dp_rank * tp_size + tp_rank = 1*2 + 1
+    assert probe._shard_index(tp_var) == 1  # tp_rank
+
+    ep_rank_spec = {"capacity": 32, "trainer_shards": [1] * len(ep_var.global_shape)}
+    tp_rank_spec = {"capacity": 16, "trainer_shards": [1] * len(tp_var.global_shape)}
     with _patched_ws() as (ws_cls, _):
         sync = raiden_worker_sync.RaidenWorkerSync(
             "rollout",
-            delta_layers={"norm.weight": {"capacity": 4, "trainer_shards": [1]}},
+            coords=coords,
+            delta_layers={ep_var.name: ep_rank_spec, tp_var.name: tp_rank_spec},
         )
-        with pytest.raises(RuntimeError, match="matches multiple bound weights"):
-            sync.bind(dup)
-        ws_cls.assert_not_called()
-        # The exact name disambiguates.
-        sync = raiden_worker_sync.RaidenWorkerSync(
-            "rollout",
-            delta_layers={"model.norm.weight": {"capacity": 4, "trainer_shards": [1]}},
+        sync.bind(model)
+        names = [v.name for v in sync.variables]
+        native = ws_cls.call_args.kwargs["delta_layers"]
+
+        expected_ep_offset = [0] * len(ep_var.global_shape)
+        expected_ep_offset[ep_var.shard_dim] = 3 * int(
+            ep_var.tensor.shape[ep_var.shard_dim]
         )
-        sync.bind(dup)
-        assert [v.name for v in sync.variables] == [
-            "base.norm.weight",
-            "model.norm.weight",
-        ]
-        assert ws_cls.call_args.kwargs["delta_layers"] == {
-            1: {
-                "patch_capacity": 4,
-                "sender_shards": [1],
-                "global_shape": [8],
-                "shard_offsets": [[0]],
-            }
-        }
+        expected_tp_offset = [0] * len(tp_var.global_shape)
+        expected_tp_offset[tp_var.shard_dim] = 1 * int(
+            tp_var.tensor.shape[tp_var.shard_dim]
+        )
+        assert native[names.index(ep_var.name)]["shard_offsets"] == [expected_ep_offset]
+        assert native[names.index(tp_var.name)]["shard_offsets"] == [expected_tp_offset]
 
 
 def test_matches_binding_delta_layers_semantics() -> None:
@@ -827,28 +829,18 @@ def test_matches_binding_delta_layers_semantics() -> None:
     with pytest.raises(ValueError, match="delta_layers"):
         off.matches_binding(**base, delta_layers={_QKV: {"capacity": 1}})
 
-    # Once bound, equivalence is by resolved layer: exact vs canonical key for
-    # the same weight matches; a key for another weight or an unbound/wrong-rank
-    # entry does not.
-    canonical = "layers.0.self_attn.qkv_proj.weight"
-    assert not sync.matches_binding(**base, delta_layers={canonical: _DELTA_SPEC})
+    # Once bound, equivalence is by resolved layer; an unbound or wrong-rank
+    # entry does not match.
     with _patched_ws():
-        sync.bind(Qwen2ForCausalLM(tp_size=1))
-    assert sync.matches_binding(**base, delta_layers={canonical: _DELTA_SPEC})
-    with _patched_ws():
-        sync = raiden_worker_sync.RaidenWorkerSync(
-            "rollout", delta_layers={canonical: _DELTA_SPEC}
-        )
         sync.bind(Qwen2ForCausalLM(tp_size=1))
     assert sync.matches_binding(**base, delta_layers={_QKV: _DELTA_SPEC})
-    assert sync.matches_binding(**base, delta_layers={canonical: _DELTA_SPEC})
     assert not sync.matches_binding(**base, delta_layers={_O_PROJ: _DELTA_SPEC})
     assert not sync.matches_binding(**base, delta_layers={"nope": _DELTA_SPEC})
     assert not sync.matches_binding(
         **base, delta_layers={_QKV: {"capacity": 64, "trainer_shards": [4]}}
     )
     qkv_var = next(v for v in sync.variables if v.name == _QKV)
-    assert sync.resolve_delta_layers({canonical: _DELTA_SPEC}) == {
+    assert sync.resolve_delta_layers({_QKV: _DELTA_SPEC}) == {
         [v.name for v in sync.variables].index(_QKV): {
             "patch_capacity": 64,
             "sender_shards": [4, 2],
@@ -889,6 +881,12 @@ def test_round_metrics_filters_and_renames() -> None:
             "delta_apply_ms": 7.5,
             "delta_h2d_ms": 8.5,
         }
+        # metrics() preserves raw keys and merges normalized round timings.
+        full_metrics = sync.metrics()
+        assert full_metrics["last_h2h_bytes"] == 999
+        assert full_metrics["h2h_recv_span_ms"] == 12.5
+        assert full_metrics["h2d_tail_ms"] == 6.5
+        assert full_metrics["delta_apply_ms"] == 7.5
 
         # Non-finite, bool, and non-numeric values are dropped.
         ws_inst.get_metrics.return_value = {
@@ -965,20 +963,16 @@ def test_engine_delta_layers_init_rebind_and_round_metrics() -> None:
         ws_inst.get_metrics.return_value = metrics
         ws_inst.delta_patch_layers.return_value = []
 
-        # Delta OFF: no delta kwarg reaches the native constructor; metrics
-        # still ride along with (empty) checksums.
+        # Delta OFF: no delta kwarg reaches the native constructor; checksums
+        # stay empty when verify_weights=False, while metrics() exposes timings.
         engine.init_transfer_engine(engine.parse_init_info({"job_name": "rollout"}))
         assert "delta_layers" not in ws_cls.call_args.kwargs
         engine.start_weight_update()
         engine.update_weights({"uuid": 1})
         engine.finish_weight_update()
-        assert engine.last_checksums == {
-            raiden_worker_sync.RAIDEN_METRICS_KEY: {
-                "h2d_tail_ms": 1.25,
-                "h2h_recv_span_ms": 7.0,
-            }
-        }
-        assert "__grand_total__" not in engine.last_checksums
+        assert engine.last_checksums == {}
+        assert engine.metrics()["h2d_tail_ms"] == 1.25
+        assert engine.metrics()["h2h_recv_span_ms"] == 7.0
 
         # Invalid spec is rejected before tearing down the existing binding.
         with pytest.raises(ValueError, match="delta_layers"):
@@ -1009,12 +1003,12 @@ def test_engine_delta_layers_init_rebind_and_round_metrics() -> None:
         }
         assert ws_cls.call_args.kwargs["delta_layers"] == expected_native
 
-        # An unbound, wrong-rank, or ambiguous entry on re-init is rejected
-        # before the working synchronizer is torn down.
+        # An unbound or wrong-rank entry on re-init is rejected before the
+        # working synchronizer is torn down.
         for bad in (
             {"model.layers.9.typo": _DELTA_SPEC},
+            {"layers.0.self_attn.qkv_proj.weight": _DELTA_SPEC},
             {_QKV: {"capacity": 64, "trainer_shards": [4]}},
-            {_QKV: _DELTA_SPEC, "layers.0.self_attn.qkv_proj.weight": _DELTA_SPEC},
         ):
             with pytest.raises(RuntimeError):
                 engine.init_transfer_engine(
@@ -1027,22 +1021,13 @@ def test_engine_delta_layers_init_rebind_and_round_metrics() -> None:
         engine.finish_weight_update()
 
         # Re-init without delta_layers (None) or with an equivalent mapping
-        # (tuple shards, canonical key) reuses the binding; a different mapping
-        # recreates it.
+        # (tuple shards) reuses the binding; a different mapping recreates it.
         engine.init_transfer_engine(engine.parse_init_info({"job_name": "rollout"}))
         engine.init_transfer_engine(
             engine.parse_init_info(
                 {
                     "job_name": "rollout",
                     "delta_layers": {_QKV: {"capacity": 64, "trainer_shards": (4, 2)}},
-                }
-            )
-        )
-        engine.init_transfer_engine(
-            engine.parse_init_info(
-                {
-                    "job_name": "rollout",
-                    "delta_layers": {"layers.0.self_attn.qkv_proj.weight": _DELTA_SPEC},
                 }
             )
         )
@@ -1066,16 +1051,14 @@ def test_engine_delta_layers_init_rebind_and_round_metrics() -> None:
         assert ws_cls.call_count == 4
         assert "delta_layers" not in ws_cls.call_args.kwargs
 
-        # With verification on, checksums and metrics share one dict.
+        # With verification on, checksums contain only checksums (no metrics).
         engine.start_weight_update()
         engine.update_weights({"uuid": 2, "verify_weights": True})
         engine.finish_weight_update()
         out = engine.last_checksums
         assert out["__tensor_count__"] == len(names)
-        assert out[raiden_worker_sync.RAIDEN_METRICS_KEY] == {
-            "h2d_tail_ms": 1.25,
-            "h2h_recv_span_ms": 7.0,
-        }
+        assert "__raiden_metrics__" not in out
+        assert engine.metrics()["h2d_tail_ms"] == 1.25
         engine.shutdown()
         assert engine.last_checksums == {}
 

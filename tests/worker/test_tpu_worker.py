@@ -1901,16 +1901,17 @@ class TestRaidenRLWeightSync:
         worker.finish_weight_update()
         assert not worker.has_incomplete_weight_update()
 
-    def test_delta_layers_forwarded_and_round_metrics_ride_with_checksums(self):
-        from vllm_torchtpu.weight_sync import raiden_worker_sync
-
+    def test_delta_layers_forwarded_and_metrics_separate_from_checksums(self):
         _, worker = self._make_raiden_worker(tp_size=1)
         fake_sync = MagicMock()
         fake_sync.auto_h2d = False
         fake_sync.delta_enabled = False
         fake_sync.matches_binding.return_value = True
         fake_sync.checksums.return_value = {"__grand_total__": 1.0}
-        fake_sync.round_metrics.return_value = {"h2d_tail_ms": 2.5}
+        fake_sync.metrics.return_value = {
+            "last_h2d_time_ms": 2.5,
+            "h2d_tail_ms": 2.5,
+        }
         fake_sync.resolve_delta_layers.side_effect = ValueError("bad delta_layers")
         delta = {"model.norm.weight": {"capacity": 8, "trainer_shards": [1]}}
         with (
@@ -1945,17 +1946,14 @@ class TestRaidenRLWeightSync:
             fake_sync.resolve_delta_layers.assert_called_once_with(bad)
             fake_sync.shutdown.assert_not_called()
 
-        # Metrics are included both with and without verification checksums.
+        # Checksums stay empty when verify_weights=False; metrics live on
+        # get_weight_transfer_metrics().
         worker.start_weight_update()
         worker.update_weights({"uuid": 1})
-        assert worker.get_weight_transfer_checksums() == {
-            raiden_worker_sync.RAIDEN_METRICS_KEY: {"h2d_tail_ms": 2.5}
-        }
+        assert worker.get_weight_transfer_checksums() == {}
+        assert worker.get_weight_transfer_metrics()["h2d_tail_ms"] == 2.5
         worker.update_weights({"uuid": 2, "verify_weights": True})
-        assert worker.get_weight_transfer_checksums() == {
-            "__grand_total__": 1.0,
-            raiden_worker_sync.RAIDEN_METRICS_KEY: {"h2d_tail_ms": 2.5},
-        }
+        assert worker.get_weight_transfer_checksums() == {"__grand_total__": 1.0}
         worker.finish_weight_update()
 
     def test_get_weight_mesh_shapes_is_read_only(self):

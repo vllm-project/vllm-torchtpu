@@ -1255,15 +1255,11 @@ class TPUWorker(WorkerBase):
         return self._require_weight_transfer_engine().metadata_dict()
 
     def get_weight_transfer_metrics(self) -> dict[str, Any]:
-        """Return transfer metrics from the configured transfer engine."""
+        """Return transfer metrics (including round timings) from the engine."""
         return self._require_weight_transfer_engine().metrics()
 
     def get_weight_transfer_checksums(self) -> dict[str, Any]:
-        """Return post-H2D verification checksums and receiver-side round metrics.
-
-        Metrics are stored under ``"__raiden_metrics__"``; check for
-        ``"__grand_total__"`` to see if verification checksums are present.
-        """
+        """Return post-H2D verification checksums from the transfer engine."""
         return self._require_weight_transfer_engine().last_checksums
 
     def get_weight_mesh_shapes(self) -> dict[str, list[int]]:

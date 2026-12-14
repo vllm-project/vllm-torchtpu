@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import math
 import numbers
-import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -64,7 +63,6 @@ __all__ = [
     "BoundVariable",
     "DEFAULT_RAIDEN_PARALLELISM",
     "DELTA_PATCH_SUFFIX",
-    "RAIDEN_METRICS_KEY",
     "RAIDEN_RL_AUTO_H2D_KEY",
     "RAIDEN_RL_BIND_IP_KEY",
     "RAIDEN_RL_PARALLELISM_KEY",
@@ -92,16 +90,14 @@ RAIDEN_RL_PARALLELISM_KEY = "tpu_raiden_rl_parallelism"
 RAIDEN_RL_BIND_IP_KEY = "tpu_raiden_rl_bind_ip"
 RAIDEN_RL_VERIFY_WEIGHTS_KEY = "tpu_raiden_rl_verify_weights"
 
-# Suffix for delta patch variable names (must match the Tunix trainer).
+# Appended to a weight's name to name its delta patch variable.
 DELTA_PATCH_SUFFIX = "#delta_patch"
-# Key for receiver-side timing metrics included in the checksums dict.
-RAIDEN_METRICS_KEY = "__raiden_metrics__"
 
 _DELTA_LAYER_SPEC_KEYS = frozenset({"capacity", "trainer_shards"})
 _UINT32_MAX = (1 << 32) - 1
 _INT64_MAX = (1 << 63) - 1
 
-# Receiver-side `get_metrics()` keys surfaced after `h2d()` completes.
+# Receiver-side `get_metrics()` keys surfaced as normalized round timings.
 _ROUND_METRIC_KEYS: tuple[tuple[str, str], ...] = (
     ("last_h2h_recv_span_ms", "h2h_recv_span_ms"),
     ("last_h2d_active_ms", "h2d_active_ms"),
@@ -112,11 +108,6 @@ _ROUND_METRIC_KEYS: tuple[tuple[str, str], ...] = (
     ("last_delta_apply_ms", "delta_apply_ms"),
     ("last_delta_h2d_ms", "delta_h2d_ms"),
 )
-
-# Mirrors tunix.dist_rl.weight_sync.weight_utils.param_key so canonical keys
-# in delta_layers match local parameter names.
-_PATH_COMPONENT_RE = re.compile(r"\[([^\]]*)\]|([^.\[\]]+)")
-_FOLDED_INDEX_RE = re.compile(r"^(.+?)_(\d+)$")
 
 logger = init_logger(__name__)
 
@@ -449,26 +440,6 @@ def _check_bindable(var: BoundVariable) -> None:
         raise ValueError(f"{var.name}: unmaterialized tensor (data_ptr=0)")
 
 
-def _param_key(name: str) -> str:
-    """Normalize a parameter name to Tunix's canonical dotted key.
-
-    Splits bracketed/folded indices (``layers_0`` -> ``layers.0``) and strips
-    leading ``base``/``model`` prefixes and a trailing ``value`` suffix.
-    """
-    segments: list[str] = []
-    for bracketed, dotted in _PATH_COMPONENT_RE.findall(name):
-        component = (bracketed or dotted).strip("'\"")
-        if not component:
-            continue
-        folded = _FOLDED_INDEX_RE.match(component)
-        segments.extend(folded.groups() if folded else (component,))
-    while segments and segments[0] in ("base", "model"):
-        segments.pop(0)
-    if segments and segments[-1] == "value":
-        segments.pop()
-    return ".".join(segments)
-
-
 def _require_delta_int(value: Any, name: str, *, min_value: int, max_value: int) -> int:
     """Check that value is an int (not bool) within [min_value, max_value]."""
     if isinstance(value, bool) or not isinstance(value, numbers.Integral):
@@ -568,48 +539,27 @@ def _resolve_delta_layers(
 ) -> dict[int, dict[str, Any]]:
     """Map delta_layers entries to bound variable indices for WeightSynchronizer.
 
-    Keys may be exact bound parameter names or canonical dotted keys
-    (``_param_key``). Returns ``{layer_idx: {"patch_capacity", "sender_shards",
-    "global_shape", "shard_offsets"}}`` and raises ``RuntimeError`` if any key
-    is missing, ambiguous, duplicated, or has a ``trainer_shards`` rank
-    mismatch.
+    Keys must be exact bound parameter names (as exposed by
+    ``weight_mesh_shapes()`` and ``metadata_dict()``). Returns
+    ``{layer_idx: {"patch_capacity", "sender_shards", "global_shape",
+    "shard_offsets"}}`` and raises ``RuntimeError`` if any key is missing or
+    has a ``trainer_shards`` rank mismatch.
     """
-    names = [v.name for v in variables]
-    exact_index = {name: idx for idx, name in enumerate(names)}
-    canonical_indices: dict[str, list[int]] = {}
-    for idx, name in enumerate(names):
-        key = _param_key(name)
-        if key:
-            canonical_indices.setdefault(key, []).append(idx)
+    exact_index = {v.name: idx for idx, v in enumerate(variables)}
 
     native: dict[int, dict[str, Any]] = {}
     missing: list[str] = []
     for delta_name, spec in delta_layers.items():
-        if delta_name in exact_index:
-            idx = exact_index[delta_name]
-        else:
-            matches = canonical_indices.get(delta_name)
-            if not matches:
-                missing.append(delta_name)
-                continue
-            if len(matches) > 1:
-                dup_names = [names[i] for i in matches]
-                raise RuntimeError(
-                    f"{job_name}: delta_layers key {delta_name!r} matches "
-                    f"multiple bound weights: {dup_names}"
-                )
-            idx = matches[0]
-        if idx in native:
-            raise RuntimeError(
-                f"{job_name}: delta_layers specifies duplicate entries for "
-                f"bound weight {names[idx]!r}"
-            )
+        idx = exact_index.get(delta_name)
+        if idx is None:
+            missing.append(delta_name)
+            continue
         rank = len(variables[idx].global_shape)
         if len(spec["trainer_shards"]) != rank:
             raise RuntimeError(
                 f"{job_name}: delta_layers[{delta_name!r}]['trainer_shards']="
                 f"{spec['trainer_shards']} has rank {len(spec['trainer_shards'])}, "
-                f"but bound weight {names[idx]!r} has rank {rank} "
+                f"but bound weight {variables[idx].name!r} has rank {rank} "
                 f"(global shape {variables[idx].global_shape})."
             )
         native[idx] = {
@@ -677,10 +627,9 @@ class RaidenWorkerSync:
         """Initialize a per-worker Raiden sync handle.
 
         Args:
-            delta_layers: Optional mapping of weight name (exact or canonical
-                ``_param_key``) to ``{"capacity": int, "trainer_shards": list[int]}``
-                to enable delta weight sync. ``None`` or ``{}`` keeps delta
-                sync off.
+            delta_layers: Optional mapping of exact bound parameter name to
+                ``{"capacity": int, "trainer_shards": list[int]}`` to enable
+                delta weight sync. ``None`` or ``{}`` keeps delta sync off.
         """
         self.job_name = job_name
         self._delta_layers: dict[str, dict[str, Any]] = _normalize_delta_layers(
@@ -1010,16 +959,8 @@ class RaidenWorkerSync:
             uuid,
         )
 
-    def metrics(self) -> dict[str, Any]:
-        return dict(self._sync.get_metrics()) if self._sync is not None else {}
-
-    def round_metrics(self) -> dict[str, float]:
-        """Return receiver-side timings (ms) from the last round.
-
-        Extracts finite H2H/H2D/delta timings from ``get_metrics()``, skipping
-        keys not supported by older ``tpu_sync`` wheels.
-        """
-        raw = self.metrics()
+    @staticmethod
+    def _extract_round_metrics(raw: Mapping[str, Any]) -> dict[str, float]:
         out: dict[str, float] = {}
         for src_key, dst_key in _ROUND_METRIC_KEYS:
             val = raw.get(src_key)
@@ -1030,6 +971,25 @@ class RaidenWorkerSync:
             ):
                 out[dst_key] = float(val)
         return out
+
+    def metrics(self) -> dict[str, Any]:
+        """Raw ``tpu_sync.get_metrics()`` merged with finite round timings."""
+        if self._sync is None:
+            return {}
+        raw = dict(self._sync.get_metrics())
+        raw.update(self._extract_round_metrics(raw))
+        return raw
+
+    def round_metrics(self) -> dict[str, float]:
+        """Compact receiver-side latency metrics (ms) for the last round.
+
+        Filters ``get_metrics()`` down to finite H2H/H2D/delta timings. Keys
+        absent on older ``tpu_sync`` wheels are simply omitted;
+        ``get_metrics()`` itself exists on every wheel, so its errors propagate.
+        """
+        if self._sync is None:
+            return {}
+        return self._extract_round_metrics(dict(self._sync.get_metrics()))
 
     def checksums(self, sample: int = 3) -> dict[str, float | int]:
         if not self.variables:
@@ -1431,25 +1391,15 @@ class RaidenWeightTransferEngine(
             if update_info.verify_weights is None
             else bool(update_info.verify_weights)
         )
-        checksums: dict[str, Any] = dict(sync.checksums()) if should_verify else {}
-        # Include receiver timings in the checksums dict so the orchestrator
-        # can read both in one RPC. Callers check "__grand_total__" for checksums.
-        round_metrics = sync.round_metrics()
-        if round_metrics:
-            checksums[RAIDEN_METRICS_KEY] = round_metrics
-        self._last_checksums = checksums
         if should_verify:
+            self._last_checksums = dict(sync.checksums())
             logger.info(
                 "[raiden_sync] Post-H2D checksums (uuid=%s): %s",
                 update_info.uuid,
                 self._last_checksums,
             )
-        elif round_metrics:
-            logger.info(
-                "[raiden_sync] Post-H2D metrics (uuid=%s): %s",
-                update_info.uuid,
-                round_metrics,
-            )
+        else:
+            self._last_checksums = {}
 
     def finish_weight_update(self) -> None:
         """Close the active Raiden weight update session.
