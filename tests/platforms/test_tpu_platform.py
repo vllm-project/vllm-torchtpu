@@ -1116,7 +1116,11 @@ class TestTpuPlatform:
                 else SimpleNamespace(
                     method=fields["method"],
                     draft_tensor_parallel_size=fields["draft_tp"],
-                    draft_model_config=model(fields["draft_head_sizes"]),
+                    draft_model_config=(
+                        model(fields["draft_head_sizes"])
+                        if fields["draft_head_sizes"] is not None
+                        else None
+                    ),
                 )
             ),
             parallel_config=SimpleNamespace(
@@ -1423,8 +1427,9 @@ class TestTpuPlatform:
         [
             # A tp=1 target keeps its own kernel for the draft on HND pages.
             {"tp": 1, "draft_tp": 1},
-            # Draft-free methods leave draft_tensor_parallel_size unset.
-            {"method": "ngram", "draft_tp": None},
+            # Draft-free methods have no draft model and leave
+            # draft_tensor_parallel_size unset.
+            {"method": "ngram", "draft_tp": None, "draft_head_sizes": None},
         ],
         ids=["tp1_target", "ngram"],
     )

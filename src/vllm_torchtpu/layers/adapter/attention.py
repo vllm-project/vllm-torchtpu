@@ -401,7 +401,7 @@ def _seq_along_lane_config_blocker(vllm_config: VllmConfig) -> str | None:
     # own kernel for the draft on such a pool. Draft-free methods (ngram,
     # suffix) leave draft_tensor_parallel_size unset.
     tp = vllm_config.parallel_config.tensor_parallel_size
-    if tp > 1 and getattr(spec, "draft_tensor_parallel_size", None) == 1:
+    if tp > 1 and spec.draft_tensor_parallel_size == 1:
         return (
             f"A tp=1 draft under a tensor parallel size {tp} target runs the "
             "local RPA kernel, which takes HEAD_ALONG_SUBLANE pages only."
@@ -1155,8 +1155,9 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
             return "unpadded"
         if spec.method not in _SEQ_ALONG_LANE_SPEC_METHODS:
             return None
-        # Unmeasured: a tp=1 target, whose draft keeps the target kernel on
-        # SEQ_ALONG_LANE pages, and a draft whose TP differs from the target's.
+        # Speculation on SEQ_ALONG_LANE pages is unmeasured under a tp=1
+        # target (whose draft keeps the target kernel there) and under a draft
+        # whose TP differs from the target's.
         tp = parallel.tensor_parallel_size
         if tp == 1 or spec.draft_tensor_parallel_size != tp:
             return None
