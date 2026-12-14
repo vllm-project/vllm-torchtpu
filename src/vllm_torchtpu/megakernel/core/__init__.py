@@ -42,6 +42,10 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         validate,
         weights,
     )
+    from .cache_hlo import (
+        check_fused_pooled_step_hlo,
+        check_pooled_step_hlo,
+    )
     from .collectives import AllReduceRing
     from .dma import (
         TwoRing,
@@ -190,6 +194,8 @@ _SUBMODULES = frozenset(
     }
 )
 _LAZY: dict[str, str] = {
+    "check_fused_pooled_step_hlo": ".cache_hlo",
+    "check_pooled_step_hlo": ".cache_hlo",
     "AllReduceRing": ".collectives",
     "EligibilityResult": ".errors",
     "MegakernelConfigError": ".errors",
@@ -356,6 +362,8 @@ __all__ = [
     "WeightSource",
     "allocate_test_layout",
     "cache_exec",
+    "check_fused_pooled_step_hlo",
+    "check_pooled_step_hlo",
     "col_chunk",
     "collectives",
     "conv_to_raw_page",
