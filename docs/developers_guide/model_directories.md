@@ -226,6 +226,7 @@ path it takes without the field.
 | `subst_extract_fused` | With `subst_fresh_ids`, the same compiled program also gathers the verified draft tokens. | No effect without `subst_fresh_ids`; one more warmed program per `subst_fresh_ids` program. |
 | `seed_copies_late` | The chunk's mamba seed copies, read-offset resets and input-staging fence are issued right before the forward (`stage_seed_copies_late`). | Hybrid (mamba) models; the forward's inputs are unchanged. |
 | `extract_after_forward` | The verified-draft gather is enqueued after the target forward is launched. | Async spec decode only; only the rejection sampler reads the drafts. |
+| `host_token_lists` | Per-request sampled-token lists are built in plain Python (`valid_token_lists`) instead of four torch CPU ops. | Not timed at large batch sizes. |
 
 ## Order and overrides
 

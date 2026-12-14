@@ -24,12 +24,28 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.compilation.decorators import tpu_compile
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
 
 INVALID_TOKEN_ID = -1
+
+
+def valid_token_lists(tokens_cpu: torch.Tensor) -> list[list[int]]:
+    """Per row of a 2-D CPU token tensor, its entries other than
+    INVALID_TOKEN_ID, in order, as Python ints.
+
+    The same lists as ``[seq.tolist() for seq in
+    tokens_cpu[tokens_cpu != INVALID_TOKEN_ID].split(gen_lens)]``, built in
+    plain Python: for the few rows of a decode step this is ~2.5 us where
+    the four torch CPU ops take ~33 us (`SharedFeatures.host_token_lists`).
+    """
+    return [
+        [token for token in row if token != INVALID_TOKEN_ID]
+        for row in tokens_cpu.tolist()
+    ]
 
 
 @dataclass
@@ -259,6 +275,9 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
         gen_lens = None
         if max_gen_len == 1:
             valid_sampled_token_ids = selected_token_ids.tolist()
+        elif model_features.current().host_token_lists:
+            valid_sampled_token_ids = valid_token_lists(selected_token_ids)
+            gen_lens = [len(seq) for seq in valid_sampled_token_ids]
         else:
             valid_mask = selected_token_ids != INVALID_TOKEN_ID
             gen_lens = valid_mask.sum(dim=1).tolist()
