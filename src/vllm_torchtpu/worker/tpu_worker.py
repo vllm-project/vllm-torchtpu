@@ -1259,19 +1259,18 @@ class TPUWorker(WorkerBase):
         return self._require_weight_transfer_engine().metrics()
 
     def get_weight_transfer_checksums(self) -> dict[str, Any]:
-        """Return post-H2D verification checksums from the transfer engine.
+        """Return post-H2D verification checksums and receiver-side round metrics.
 
-        Receiver-side round metrics ride along under ``"__raiden_metrics__"``;
-        key on ``"__grand_total__"`` to detect verification checksums.
+        Metrics are stored under ``"__raiden_metrics__"``; check for
+        ``"__grand_total__"`` to see if verification checksums are present.
         """
         return self._require_weight_transfer_engine().last_checksums
 
     def get_weight_mesh_shapes(self) -> dict[str, list[int]]:
-        """Return bindable weights' logical mesh shapes by parameter name.
+        """Return {parameter_name: mesh_shape} for all bindable weights.
 
-        Read-only and side-effect-free: derives layouts from the weight_mapping
-        manifest without binding a Raiden synchronizer, so the orchestrator can
-        align trainer sharding before the first Raiden round.
+        Read-only: reads layouts from the weight manifest without binding
+        Raiden, so the orchestrator can align trainer sharding before Round 0.
         """
         from vllm_torchtpu.weight_sync.raiden_worker_sync import weight_mesh_shapes
 

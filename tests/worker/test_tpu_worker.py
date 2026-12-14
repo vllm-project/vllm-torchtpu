@@ -1927,17 +1927,16 @@ class TestRaidenRLWeightSync:
                 return_value=fake_sync,
             ) as mock_cls,
         ):
-            # Delta OFF: no delta_layers kwarg reaches RaidenWorkerSync.
+            # Delta OFF: delta_layers is omitted from RaidenWorkerSync.
             worker.init_weight_transfer_engine({"job_name": "rollout"})
             assert "delta_layers" not in mock_cls.call_args.kwargs
-            # Delta ON: forwarded verbatim; a bad spec fails before binding.
+            # Delta ON: delta_layers is forwarded to RaidenWorkerSync.
             worker.weight_transfer_engine._sync = None
             worker.init_weight_transfer_engine(
                 {"job_name": "rollout", "delta_layers": delta}
             )
             assert mock_cls.call_args.kwargs["delta_layers"] == delta
-            # A re-init spec is validated against the live binding before any
-            # teardown.
+            # Invalid re-init spec fails before tearing down the live binding.
             bad = {"x": {"capacity": 1}}
             with pytest.raises(ValueError, match="delta_layers"):
                 worker.init_weight_transfer_engine(
@@ -1946,7 +1945,7 @@ class TestRaidenRLWeightSync:
             fake_sync.resolve_delta_layers.assert_called_once_with(bad)
             fake_sync.shutdown.assert_not_called()
 
-        # Metrics ride along with (and without) verification checksums.
+        # Metrics are included both with and without verification checksums.
         worker.start_weight_update()
         worker.update_weights({"uuid": 1})
         assert worker.get_weight_transfer_checksums() == {

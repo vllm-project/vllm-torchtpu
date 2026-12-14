@@ -92,10 +92,9 @@ RAIDEN_RL_PARALLELISM_KEY = "tpu_raiden_rl_parallelism"
 RAIDEN_RL_BIND_IP_KEY = "tpu_raiden_rl_bind_ip"
 RAIDEN_RL_VERIFY_WEIGHTS_KEY = "tpu_raiden_rl_verify_weights"
 
-# Appended to a weight's name to name its delta patch variable. The trainer
-# side (Tunix) uses the same suffix.
+# Suffix for delta patch variable names (must match the Tunix trainer).
 DELTA_PATCH_SUFFIX = "#delta_patch"
-# Key under which receiver-side round metrics ride along with checksums.
+# Key for receiver-side timing metrics included in the checksums dict.
 RAIDEN_METRICS_KEY = "__raiden_metrics__"
 
 _DELTA_LAYER_SPEC_KEYS = frozenset({"capacity", "trainer_shards"})
@@ -114,8 +113,8 @@ _ROUND_METRIC_KEYS: tuple[tuple[str, str], ...] = (
     ("last_delta_h2d_ms", "delta_h2d_ms"),
 )
 
-# Matches tunix.dist_rl.weight_sync.weight_utils.param_key so canonical dotted
-# keys in `delta_layers` pair with bound parameter names.
+# Mirrors tunix.dist_rl.weight_sync.weight_utils.param_key so canonical keys
+# in delta_layers match local parameter names.
 _PATH_COMPONENT_RE = re.compile(r"\[([^\]]*)\]|([^.\[\]]+)")
 _FOLDED_INDEX_RE = re.compile(r"^(.+?)_(\d+)$")
 
@@ -451,10 +450,10 @@ def _check_bindable(var: BoundVariable) -> None:
 
 
 def _param_key(name: str) -> str:
-    """Canonical dotted key matching Tunix ``weight_utils.param_key``.
+    """Normalize a parameter name to Tunix's canonical dotted key.
 
-    Splits bracketed and folded indices (``layers_0`` -> ``layers.0``), drops
-    leading ``base``/``model`` scopes and a trailing ``value`` leaf.
+    Splits bracketed/folded indices (``layers_0`` -> ``layers.0``) and strips
+    leading ``base``/``model`` prefixes and a trailing ``value`` suffix.
     """
     segments: list[str] = []
     for bracketed, dotted in _PATH_COMPONENT_RE.findall(name):
@@ -471,7 +470,7 @@ def _param_key(name: str) -> str:
 
 
 def _require_delta_int(value: Any, name: str, *, min_value: int, max_value: int) -> int:
-    """Validate an integer delta option (rejecting bool) within bounds."""
+    """Check that value is an int (not bool) within [min_value, max_value]."""
     if isinstance(value, bool) or not isinstance(value, numbers.Integral):
         raise ValueError(
             f"{name} must be an int (not bool), got {type(value).__name__}: {value!r}"
@@ -485,7 +484,7 @@ def _require_delta_int(value: Any, name: str, *, min_value: int, max_value: int)
 
 
 def _parse_delta_layer_spec(delta_name: str, spec: Any) -> tuple[int, list[int]]:
-    """Validate one ``delta_layers`` entry and return ``(capacity, shards)``."""
+    """Validate a single delta_layers entry and return (capacity, trainer_shards)."""
     if not isinstance(spec, Mapping):
         raise ValueError(
             f"delta_layers[{delta_name!r}]: spec must be a mapping, got "
@@ -532,7 +531,7 @@ def _parse_delta_layer_spec(delta_name: str, spec: Any) -> tuple[int, list[int]]
 def _normalize_delta_layers(
     delta_layers: Mapping[str, Any] | None,
 ) -> dict[str, dict[str, Any]]:
-    """Validate and defensively copy a ``delta_layers`` mapping (``None`` -> ``{}``)."""
+    """Validate and copy a delta_layers mapping (None becomes {})."""
     if delta_layers is None:
         return {}
     if not isinstance(delta_layers, Mapping):
@@ -554,7 +553,7 @@ def _normalize_delta_layers(
 
 
 def _shard_offsets(var: BoundVariable, shard_index: int) -> list[int]:
-    """Start of this worker's local slice of ``var`` in every dimension."""
+    """Return this worker's starting offset along each dimension of var."""
     offsets = [0] * len(var.global_shape)
     if var.shard_dim is not None:
         offsets[var.shard_dim] = shard_index * int(var.tensor.shape[var.shard_dim])
@@ -567,28 +566,13 @@ def _resolve_delta_layers(
     variables: Sequence[BoundVariable],
     shard_indices: Sequence[int],
 ) -> dict[int, dict[str, Any]]:
-    """Map normalized ``delta_layers`` onto positions in ``variables``.
+    """Map delta_layers entries to bound variable indices for WeightSynchronizer.
 
-    Accepts either exact bound parameter names or canonical dotted keys
-    matching ``_param_key(name)`` (as published by the trainer).
-
-    Args:
-        job_name: For error messages.
-        delta_layers: Output of ``_normalize_delta_layers``.
-        variables: Bound variables in layer order.
-        shard_indices: For each variable, this worker's global shard index on
-            its sharded axis (0 when replicated), as in ``variable_dicts()``.
-
-    Returns:
-        ``{layer_idx: {"patch_capacity", "sender_shards", "global_shape",
-        "shard_offsets"}}`` in the native torch
-        ``WeightSynchronizer(delta_layers=...)`` form; the single local shard's
-        offsets are derived from the global shape and shard index.
-
-    Raises:
-        RuntimeError: If a delta-encoded weight is not among the bound ones,
-            matches multiple bound weights, is specified twice, or its
-            ``trainer_shards`` rank differs from the weight's rank.
+    Keys may be exact bound parameter names or canonical dotted keys
+    (``_param_key``). Returns ``{layer_idx: {"patch_capacity", "sender_shards",
+    "global_shape", "shard_offsets"}}`` and raises ``RuntimeError`` if any key
+    is missing, ambiguous, duplicated, or has a ``trainer_shards`` rank
+    mismatch.
     """
     names = [v.name for v in variables]
     exact_index = {name: idx for idx, name in enumerate(names)}
@@ -657,13 +641,10 @@ def weight_mesh_shapes(
     model_config: Any = None,
     vllm_config: Any = None,
 ) -> dict[str, list[int]]:
-    """Return bindable weights' logical mesh shapes keyed by parameter name.
+    """Return {parameter_name: mesh_shape} for all bindable weights.
 
-    Read-only: derives the same per-parameter layouts ``bind()`` would publish
-    (one mesh entry per dimension, ``num_shards`` on the sharded axis) without
-    constructing or binding a Raiden ``WeightSynchronizer``, so an orchestrator
-    can align trainer sharding before the first Raiden round. Keys are the
-    exact names used in ``metadata_dict()["variables"]``.
+    Read-only: uses the weight manifest without initializing tpu_sync, so the
+    orchestrator can align trainer sharding before the first sync round.
     """
     variables = collect_variables_from_manifest(
         model,
@@ -693,16 +674,13 @@ class RaidenWorkerSync:
         auto_h2d: bool = True,
         delta_layers: Mapping[str, Any] | None = None,
     ) -> None:
-        """Create a per-worker Raiden binding.
+        """Initialize a per-worker Raiden sync handle.
 
         Args:
-            delta_layers: Turns on delta weight sync. Maps each delta-encoded
-                weight (exact bound parameter name, or canonical dotted
-                ``_param_key(name)``) to ``{"capacity": entries per patch
-                segment, "trainer_shards": trainer shard count per dimension}``,
-                both as configured on the trainer. ``None`` or ``{}`` leaves
-                delta sync off and the native ``WeightSynchronizer`` call
-                unchanged.
+            delta_layers: Optional mapping of weight name (exact or canonical
+                ``_param_key``) to ``{"capacity": int, "trainer_shards": list[int]}``
+                to enable delta weight sync. ``None`` or ``{}`` keeps delta
+                sync off.
         """
         self.job_name = job_name
         self._delta_layers: dict[str, dict[str, Any]] = _normalize_delta_layers(
@@ -758,7 +736,7 @@ class RaidenWorkerSync:
         return {k: dict(v) for k, v in self._delta_layers.items()}
 
     def _shard_index(self, var: BoundVariable) -> int:
-        """This worker's global shard index of ``var`` (see ``variable_dicts``)."""
+        """Return this worker's global shard index for var (0 if replicated)."""
         if var.shard_dim is None:
             return 0
         if var.shard_domain == DOMAIN_EP:
@@ -784,12 +762,9 @@ class RaidenWorkerSync:
     def resolve_delta_layers(
         self, delta_layers: Mapping[str, Any] | None
     ) -> dict[int, dict[str, Any]]:
-        """Validate ``delta_layers`` against the currently bound variables.
+        """Validate and resolve delta_layers against the currently bound variables.
 
-        Raises ``ValueError`` on a malformed spec and ``RuntimeError`` when an
-        entry is unbound, ambiguous, duplicated, or of the wrong rank, without
-        touching the native synchronizer. Returns the native layer-index form
-        (``{}`` when unbound, since nothing can be resolved yet).
+        Does not modify the underlying synchronizer. Returns {} if not yet bound.
         """
         normalized = _normalize_delta_layers(delta_layers)
         if not self.variables:
@@ -797,7 +772,7 @@ class RaidenWorkerSync:
         return self._resolve(normalized, self.variables)
 
     def _same_delta_layers(self, delta_layers: Mapping[str, Any]) -> bool:
-        """Whether ``delta_layers`` names the same layers and options as ours."""
+        """Return True if delta_layers resolves to the same config as this binding."""
         normalized = _normalize_delta_layers(delta_layers)
         if not self.variables:
             return normalized == self._delta_layers
@@ -822,11 +797,10 @@ class RaidenWorkerSync:
         auto_h2d: bool = True,
         delta_layers: Mapping[str, Any] | None = None,
     ) -> bool:
-        """Whether this binding can be reused for the given parameters.
+        """Return True if this binding can be reused for the given parameters.
 
-        ``delta_layers=None`` keeps the existing delta configuration; a mapping
-        (including ``{}``) must resolve to the same bound layers and options
-        (so exact vs canonical keys, or tuple vs list shards, still match).
+        ``delta_layers=None`` keeps the current delta config; an explicit
+        mapping (including ``{}``) must resolve to the same layers and options.
         """
         norm_bind_ip = (bind_ip or "").strip() or None
         if delta_layers is not None and not self._same_delta_layers(delta_layers):
@@ -904,10 +878,9 @@ class RaidenWorkerSync:
         nbytes = sum(t.numel() * t.element_size() for t in tensors)
         ptrs = [t.data_ptr() for t in tensors]
         specs = [(tuple(t.shape), t.dtype) for t in tensors]
-        # Resolve delta layers against the new binding before any teardown so a
-        # bad `delta_layers` leaves an existing synchronizer intact. Passed only
-        # when delta sync is on, so the native call is unchanged otherwise (and
-        # older tpu_sync wheels keep working).
+        # Resolve delta_layers before tearing down any existing synchronizer so
+        # a bad spec fails cleanly. Only pass the kwarg when enabled to stay
+        # compatible with older tpu_sync wheels.
         delta_kwargs: dict[str, Any] = {}
         if self._delta_layers:
             delta_kwargs["delta_layers"] = self._resolve(self._delta_layers, variables)
@@ -1041,12 +1014,10 @@ class RaidenWorkerSync:
         return dict(self._sync.get_metrics()) if self._sync is not None else {}
 
     def round_metrics(self) -> dict[str, float]:
-        """Compact receiver-side latency metrics (ms) for the last round.
+        """Return receiver-side timings (ms) from the last round.
 
-        Filters ``get_metrics()`` down to finite H2H/H2D/delta timings so they
-        can ride along with checksums without an extra RPC. Keys absent on
-        older ``tpu_sync`` wheels are simply omitted; ``get_metrics()`` itself
-        exists on every wheel, so its errors propagate.
+        Extracts finite H2H/H2D/delta timings from ``get_metrics()``, skipping
+        keys not supported by older ``tpu_sync`` wheels.
         """
         raw = self.metrics()
         out: dict[str, float] = {}
@@ -1135,13 +1106,11 @@ class RaidenWorkerSync:
         return out
 
     def _patch_variables(self, variables: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Registration metadata for the delta patch layers (empty when off).
+        """Build registration metadata for delta patch layers (empty when off).
 
-        The patch variable of weight W has one leading dimension per dimension
-        of W, sized by the trainer's shard count on it, plus a trailing
-        dimension of ``segment_words`` 32-bit words. It is sharded like W, so
-        each device receives the patch segments of the trainer shards that
-        make up its slice of W.
+        Each patch variable has shape ``trainer_shards + [segment_words]``
+        (uint32) and follows the parent weight's sharding so each device
+        receives the segments covering its local shard.
         """
         if not self._delta_layers or self._sync is None:
             return []
@@ -1242,9 +1211,9 @@ class RaidenWeightTransferInitInfo(WeightTransferInitInfo):
     auto_h2d: bool | None = None
     bind_ip: str | None = None
     verify_weights: bool | None = None
-    # Delta weight sync spec (see ``RaidenWorkerSync``). ``None`` keeps the
-    # existing binding's configuration on re-init; a mapping (including ``{}``)
-    # that differs from it recreates the synchronizer.
+    # Optional delta sync config (see RaidenWorkerSync). None keeps the
+    # existing config on re-init; a different mapping (including {}) recreates
+    # the synchronizer.
     delta_layers: Mapping[str, Any] | None = None
 
 
@@ -1300,7 +1269,7 @@ class RaidenWeightTransferEngine(
 
     @property
     def last_checksums(self) -> dict[str, Any]:
-        """Post-H2D checksums (when verifying) plus ``RAIDEN_METRICS_KEY`` metrics."""
+        """Post-H2D checksums (if enabled) plus receiver metrics under RAIDEN_METRICS_KEY."""
         return dict(self._last_checksums)
 
     def _require_sync(self, op: str) -> RaidenWorkerSync:
@@ -1354,10 +1323,7 @@ class RaidenWeightTransferEngine(
             )
 
         sync = self._sync
-        # Validate the requested delta spec before any teardown so a malformed,
-        # unbound, ambiguous, duplicate, or wrong-rank entry leaves the working
-        # binding intact. Against an existing binding this resolves names to
-        # the bound variables; a fresh bind resolves (and fails) in bind().
+        # Validate delta_layers before tearing down the existing synchronizer.
         delta_layers = init_info.delta_layers
         if delta_layers is not None:
             if sync is not None:
@@ -1365,8 +1331,7 @@ class RaidenWeightTransferEngine(
             else:
                 _normalize_delta_layers(delta_layers)
         elif sync is not None and sync.delta_enabled:
-            # None keeps the existing delta configuration, including when
-            # another field forces the synchronizer to be recreated.
+            # Keep the existing delta config when delta_layers is omitted.
             delta_layers = sync.delta_layers
 
         if sync is not None and not sync.matches_binding(
@@ -1384,8 +1349,7 @@ class RaidenWeightTransferEngine(
 
         created = sync is None
         if created:
-            # Only forwarded when set so delta-OFF callers see the exact legacy
-            # constructor call.
+            # Omit delta_layers when unset to preserve the legacy constructor call.
             sync_kwargs: dict[str, Any] = {}
             if delta_layers is not None:
                 sync_kwargs["delta_layers"] = delta_layers
@@ -1468,10 +1432,8 @@ class RaidenWeightTransferEngine(
             else bool(update_info.verify_weights)
         )
         checksums: dict[str, Any] = dict(sync.checksums()) if should_verify else {}
-        # Receiver-side H2H/H2D/delta timings ride along with the checksums so
-        # the orchestrator gets them from get_weight_transfer_checksums()
-        # without an extra RPC. Callers must key on "__grand_total__" (not
-        # dict truthiness) to detect verification checksums.
+        # Include receiver timings in the checksums dict so the orchestrator
+        # can read both in one RPC. Callers check "__grand_total__" for checksums.
         round_metrics = sync.round_metrics()
         if round_metrics:
             checksums[RAIDEN_METRICS_KEY] = round_metrics
