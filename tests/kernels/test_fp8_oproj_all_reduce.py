@@ -183,6 +183,22 @@ def test_tp8_oproj_is_bit_for_bit_and_race_free(on_16_devices, m):
     assert on_16_devices["tpu7x_export_ok"]
 
 
+@pytest.mark.parametrize("m", (4, 8, 16))
+def test_uv_resident_matches_hbm_bit_for_bit(on_16_devices, m):
+    """`w_resident` (W_UV and the o_proj rows already in VMEM) equals the same
+    oneshot-pairs kernel streaming them from HBM, with zero races."""
+    got = on_16_devices[f"tp8_uv_resident_{m}"]
+    assert got["equal"] and not got["races"], got
+
+
+def test_uv_resident_needs_oneshot_pairs():
+    with pytest.raises(ValueError, match="oneshot pairs"):
+        k._build(
+            4, 2048, N_OUT, 1, F8, jnp.bfloat16, 8, AXIS, True,
+            (8, LATENT, "bfloat16", jnp.bfloat16), w_resident=True,
+        )  # fmt: skip
+
+
 def _all_reduce_fast_pairs(partials):
     """Exact numpy oracle for `fast_pairs=True`: for chunk c_id = p*chips + k
     owned by chip k, the chip-pair sums are rounded to bf16, and remote chips
@@ -436,6 +452,39 @@ def _worker():
     result["tp16_fp_bf16_nowave_64"] = dict(
         equal=all(same(o, want16_fp_bf) for o in out16_fp_nw), races=races16_fp_nw
     )
+
+    # TPU_GLMMK_S4_ATTN_PREFETCH_UV: the oneshot-pairs W_UV form with W_UV and
+    # the o_proj rows as VMEM inputs (`w_resident`) vs the same form streaming
+    # them from HBM.
+    def uv_oneshot8(resident):
+        def _fn(r, x_lat, w_uv_r, w, s):
+            return k.fp8_uv_matmul_all_reduce(
+                x_lat,
+                w_uv_r,
+                w,
+                s,
+                r,
+                num_cores=n8,
+                axis=AXIS,
+                out_dtype=jnp.bfloat16,
+                waves=True,
+                pair_rows=16,
+                fast_pairs=True,
+                oneshot_pairs_max_m=16,
+                max_m=k.LIMIT_M,
+                w_resident=resident,
+            )
+
+        return _fn
+
+    for m in (4, 8, 16):
+        x_lat_rw = rng.integers(-3, 4, (n8, m, heads8 * LATENT)).astype(jnp.bfloat16)
+        args_rw = (x_lat_rw, w_uv8, w_q8, w_s8)
+        out_hbm, races_hbm = run_on(mesh8, n8, uv_oneshot8(False), *args_rw)
+        out_rw, races_rw = run_on(mesh8, n8, uv_oneshot8(True), *args_rw)
+        result[f"tp8_uv_resident_{m}"] = dict(
+            equal=same(out_rw, out_hbm), races=races_rw or races_hbm
+        )
 
     # Dense down_proj (1536, 6144) on 8 ranks.
     k_down = 1536
