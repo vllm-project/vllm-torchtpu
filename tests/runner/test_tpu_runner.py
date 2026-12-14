@@ -23,6 +23,7 @@ from unittest.mock import MagicMock, Mock, patch
 import numpy as np
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from runner_input_test_utils import _FakeTpuEvent, attention_layer_mock
 from runner_output_test_utils import (
     _assert_same_logprobs_lists,
@@ -6213,6 +6214,20 @@ def _warmed_substitute_sources(runner, monkeypatch) -> set:
     return warmed
 
 
+def test_substitution_precompile_is_unchanged_without_the_feature(monkeypatch):
+    """warm_parked_substitution_sources off (the default): the precompile
+    warms the num_reqs buckets and the int64 span only, as before."""
+    runner = _glue_runner(chunk_reqs=20)
+    K = runner.speculative_config.num_speculative_tokens
+    span = runner._async_spec_source_rows() * (1 + K)
+    buckets = {((n, 1), torch.int64) for n in runner.num_reqs_paddings}
+    warmed = _warmed_substitute_sources(runner, monkeypatch)
+    assert warmed == buckets | {((span,), torch.int64)}
+    runner = _glue_runner(chunk_reqs=20, async_drafter=False)
+    assert runner._substitute_source_rows() == runner.num_reqs_paddings
+    assert _warmed_substitute_sources(runner, monkeypatch) == buckets
+
+
 @pytest.mark.parametrize("draft_dtype", [torch.int32, torch.int64])
 def test_parked_async_drafter_span_is_warmed_in_its_drafts_dtype(
     monkeypatch, draft_dtype
@@ -6220,11 +6235,12 @@ def test_parked_async_drafter_span_is_warmed_in_its_drafts_dtype(
     """The async drafter parks [bonus, drafts] in the drafts' dtype (int32
     for eagle3, int64 for DFlash); the parked span, single chunk or several
     chunks, has a shape and dtype the precompile warmed."""
+    turn_on(monkeypatch, warm_parked_substitution_sources=True)
     runner = _glue_runner(chunk_reqs=20)
     K = runner.speculative_config.num_speculative_tokens
     warmed = _warmed_substitute_sources(runner, monkeypatch)
-    # The [rows, 1] sources stay the num_reqs buckets, as on main: an async
-    # drafter never parks a multi-chunk stride-1 source.
+    # The [rows, 1] sources stay the num_reqs buckets: an async drafter never
+    # parks a multi-chunk stride-1 source.
     span = runner._async_spec_source_rows() * (1 + K)
     assert warmed == {((n, 1), torch.int64) for n in runner.num_reqs_paddings} | {
         ((span,), torch.int64),
@@ -6250,6 +6266,7 @@ def test_multi_chunk_stride_one_source_pads_to_a_warmed_row_count(monkeypatch):
     """Without an async drafter, several chunks' [num_reqs, 1] sampled tokens
     concatenated give a row count no single chunk parks; it is padded to a
     warmed one."""
+    turn_on(monkeypatch, warm_parked_substitution_sources=True)
     runner = _glue_runner(chunk_reqs=20, async_drafter=False)
     warmed = _warmed_substitute_sources(runner, monkeypatch)
     rows = runner._async_spec_source_rows()
@@ -6269,12 +6286,16 @@ def test_multi_chunk_stride_one_source_pads_to_a_warmed_row_count(monkeypatch):
     assert runner._pad_substitute_source(flat) is flat
 
 
-def test_sample_tokens_parks_two_plain_chunks_at_a_warmed_row_count(monkeypatch):
+@pytest.mark.parametrize("on", [False, True])
+def test_sample_tokens_parks_two_plain_chunks_at_a_warmed_row_count(monkeypatch, on):
     """An async step of two plain chunks (20 requests each, 32 + 32 padded
-    rows) parks its concatenated [rows, 1] source through the real
-    `_pad_substitute_source`, at a row count the substitution precompile
-    warmed: 64 rows is no num_reqs bucket, so it pads to the multi-chunk
-    count."""
+    rows). With warm_parked_substitution_sources it parks its concatenated
+    [rows, 1] source through the real `_pad_substitute_source`, at a row
+    count the substitution precompile warmed: 64 rows is no num_reqs bucket,
+    so it pads to the multi-chunk count. Off (the default), it parks the 64
+    rows as before."""
+    if on:
+        turn_on(monkeypatch, warm_parked_substitution_sources=True)
     monkeypatch.setattr(
         torch, "tpu", SimpleNamespace(Event=_FakeTpuEvent), raising=False
     )
@@ -6312,9 +6333,13 @@ def test_sample_tokens_parks_two_plain_chunks_at_a_warmed_row_count(monkeypatch)
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     TPUModelRunner.sample_tokens(runner, None)
     parked = runner._pre_async_results.next_tokens_tpu
+    expected = torch.cat([lg.argmax(dim=-1) for lg in logits_list])
+    if not on:
+        assert parked.shape == (64, 1)
+        assert torch.equal(parked[:, 0], expected)
+        return
     assert parked.shape == (glue._async_spec_source_rows(), 1)
     assert (tuple(parked.shape), parked.dtype) in warmed
-    expected = torch.cat([lg.argmax(dim=-1) for lg in logits_list])
     assert torch.equal(parked[:64, 0], expected) and not parked[64:].any()
 
 
@@ -6323,6 +6348,7 @@ def test_pcp_multi_chunk_stride_one_source_pads_to_a_warmed_row_count(monkeypatc
     each parked at MIN_NUM_SEQS rows: max_num_seqs of them park
     max_num_seqs * MIN_NUM_SEQS rows, which the precompile warms and the
     padding reaches."""
+    turn_on(monkeypatch, warm_parked_substitution_sources=True)
     runner = _glue_runner(chunk_reqs=20, async_drafter=False)
     no_pcp = runner._substitute_source_rows()
     runner.pcp_manager = SimpleNamespace()

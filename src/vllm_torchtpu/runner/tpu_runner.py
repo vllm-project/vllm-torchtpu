@@ -6886,12 +6886,16 @@ class TPUModelRunner(GPUModelRunner):
                 else:
                     next_tokens_tpu = torch.cat(next_tokens_tpu_chunks, dim=0)
                 # Park the source at a warmed length: spec (stride 1+K) via
-                # _park_async_spec_source, several non-spec chunks below.
+                # _park_async_spec_source; several non-spec chunks below
+                # (warm_parked_substitution_sources).
                 if spec_num_rejected is not None:
                     next_tokens_tpu, spec_num_rejected = self._park_async_spec_source(
                         next_tokens_tpu, spec_num_rejected
                     )
-                elif len(next_tokens_tpu_chunks) > 1:
+                elif (
+                    len(next_tokens_tpu_chunks) > 1
+                    and model_features.current().warm_parked_substitution_sources
+                ):
                     # Several chunks' [num_reqs, 1] sources concatenated: pad
                     # to a warmed row count so the substitution does not
                     # compile mid-run. A single chunk parks a warmed bucket.
@@ -8811,7 +8815,10 @@ class TPUModelRunner(GPUModelRunner):
         An async drafter parks only its 1D stride-(1+K) span
         (`_park_async_spec_source`), never a multi-chunk [rows, 1] source, so
         it keeps the num_reqs buckets. With PCP, `num_reqs_in_chunk` can cut
-        every chunk to one request, each parked at MIN_NUM_SEQS rows."""
+        every chunk to one request, each parked at MIN_NUM_SEQS rows. Without
+        warm_parked_substitution_sources: the num_reqs buckets only."""
+        if not model_features.current().warm_parked_substitution_sources:
+            return list(self.num_reqs_paddings)
         rows = set(self.num_reqs_paddings)
         if self._is_async_drafter:
             return sorted(rows)
@@ -8841,7 +8848,8 @@ class TPUModelRunner(GPUModelRunner):
         # async drafter parks (`_async_spec_source_rows()` * (1+K); see
         # `_park_async_spec_source`), so the substitute doesn't
         # recompile per real num_reqs. The span carries the drafter's token
-        # dtype (int32 for eagle3 drafts), so it is warmed as int32 and int64.
+        # dtype (int32 for eagle3 drafts), so warm_parked_substitution_sources
+        # warms it as int32 as well as int64.
         next_sources: list[tuple[tuple[int, ...], torch.dtype]] = [
             ((rows, 1), torch.int64) for rows in self._substitute_source_rows()
         ]
@@ -8850,7 +8858,9 @@ class TPUModelRunner(GPUModelRunner):
             span = self._async_spec_source_rows() * (
                 1 + self.speculative_config.num_speculative_tokens
             )
-            next_sources += [((span,), torch.int64), ((span,), torch.int32)]
+            next_sources.append(((span,), torch.int64))
+            if model_features.current().warm_parked_substitution_sources:
+                next_sources.append(((span,), torch.int32))
         with self._precompile_timed("substitute_placeholder_token"):
             for num_tokens in self.num_tokens_paddings:
                 input_ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
