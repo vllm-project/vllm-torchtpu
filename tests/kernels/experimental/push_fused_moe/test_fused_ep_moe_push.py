@@ -1306,6 +1306,55 @@ def test_served_dims_wide_pair_kernel_is_bit_exact():
         np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
 
 
+@pytest.mark.parametrize("sc_prepush,dispatch_ahead", [(2, 1), (2, 25), (1, 25)])
+def test_served_dims_own_rows_direct_is_bit_exact(sc_prepush, dispatch_ahead):
+    """Reading a shard's own rows from the sorted rows and writing its own
+    results from VMEM into the arrival buffer (1024 rows a shard: the staged
+    prefill build) changes no arithmetic: with hot experts whose own runs span
+    several tiles and padded rows routed nowhere, the output matches the
+    HBM-to-HBM copies bit for bit."""
+    g_local, rows, topk = 48, 1024, 6
+    mesh = _mesh()
+    e_total = EP * g_local
+    weights = _served_fp4_weights(mesh, 121, e_total=e_total)
+    x, gating = _inputs(
+        mesh, 122, hidden=SERVED_HIDDEN, e_logical=e_total, tokens=EP * rows
+    )
+    rng = np.random.default_rng(123)
+    pad = np.zeros((EP * rows, 1), bool)
+    pad[rng.random(EP * rows) < 0.05] = True
+    gating = jnp.where(jnp.asarray(pad), -jnp.inf, gating)
+    bias = np.zeros(e_total, np.float32)
+    bias[rng.choice(e_total, EP, replace=False)] = 3.0
+    common = dict(
+        topk=topk,
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP4,
+        rhs_qb=512,
+        sharded_plan=True,
+        scoring_fn="sqrtsoftplus",
+        score_bias=jax.device_put(bias, NamedSharding(mesh, P())),
+        routed_scaling_factor=1.5,
+        act_fn="silu_and_mul_with_clamp",
+        logical_intermediate_size=SERVED_LOGICAL_INTER,
+        sc_prepush=sc_prepush,
+        tc_exchange=True,
+        hbm_staging=True,
+        dispatch_ahead=dispatch_ahead,
+    )
+
+    def layer(x, gating, weights, own):
+        return fused_ep_moe_push(x, *weights, gating, own_rows_direct=own, **common)
+
+    run = jax.jit(layer, static_argnums=3, compiler_options=_AS_SERVED)
+    want = np.asarray(run(x, gating, weights, False))
+    got = np.asarray(run(x, gating, weights, True))
+    assert np.isfinite(got.astype(np.float32)).all()
+    np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+
+
 @pytest.mark.parametrize("wide", [False, True])
 def test_served_dims_shared_row_copies_are_bit_exact(wide):
     """Copying the exchange's sorted rows inside the fused shared expert

@@ -293,6 +293,7 @@ def _build_op(
             shared_row_copies=envs.MOE_FUSED_EP_PUSH_SHARED_ROW_COPIES,
             fused_pair_tables=envs.MOE_FUSED_EP_PUSH_FUSED_PAIR_TABLES,
             exchange_done_in_shared=envs.MOE_FUSED_EP_PUSH_EXCHANGE_DONE_IN_SHARED,
+            own_rows_direct=envs.MOE_FUSED_EP_PUSH_OWN_ROWS_DIRECT,
         )
         if dspark_draft and envs.TPU_DSPARK_DRAFT_MOE_TUNING:
             impl_kw.update(sc_prepush=1, height_rungs_override=2)

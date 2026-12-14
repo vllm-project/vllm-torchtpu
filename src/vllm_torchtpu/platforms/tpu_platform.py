@@ -466,6 +466,7 @@ class TpuPlatform(Platform):
         "MOE_FUSED_EP_PUSH_COPY_SPLIT_SELF",
         "MOE_FUSED_EP_PUSH_FUSED_PAIR_TABLES",
         "MOE_FUSED_EP_PUSH_EXCHANGE_DONE_IN_SHARED",
+        "MOE_FUSED_EP_PUSH_OWN_ROWS_DIRECT",
     ]
 
     # The "Platform" base class has import_kernels() that tries to import

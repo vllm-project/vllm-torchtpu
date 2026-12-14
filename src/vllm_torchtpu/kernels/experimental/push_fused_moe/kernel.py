@@ -171,6 +171,7 @@ def _build_push_moe_kernel(
     density_rows_alloc=None,
     pair_tables=None,
     tables_in_hbm=False,
+    own_rows_direct=False,
 ):
     """Build the pallas_call and the function that invokes it.
 
@@ -243,6 +244,15 @@ def _build_push_moe_kernel(
     SMEM itself, the visit list and counts first, rather than scalar
     prefetch, which waits for every table before the body: the weight stream
     starts once those two have landed, the rest landing under it.
+
+    `own_rows_direct=True`, on a staged build whose TensorCore pushes visit
+    positions (`hbm_staging`, no `pair_tables`): this shard's rows for its own
+    experts never move HBM to HBM. Its tiles read them from `lhs` instead of
+    the dispatch slab, and each tile writes its share of the shard's own
+    results from `out_vm` into the arrival buffer when it commits, instead of
+    a hop from the contribution slab after the visit. Local HBM-to-HBM copies
+    issued from a kernel holding this much VMEM run at a few tens of GB/s,
+    while HBM-VMEM copies run at full rate. Same rows, same bytes landed.
 
     `single_barrier=True` opens with the first phase of the all-pairs entry
     barrier only. The second phase guards the barrier semaphore against a
@@ -520,6 +530,11 @@ def _build_push_moe_kernel(
     tc_dispatch = sc_prepush < g_local
     n_prefetch = N_PREFETCH + N_DISPATCH_TABLES
     fused_tables = pair_tables is not None
+    # Own rows bypass the slab only where the TensorCore issues their dispatch
+    # copy and the contribution slab exists (see `own_rows_direct`).
+    own_direct = (
+        bool(own_rows_direct) and hbm_staging and tc_dispatch and not fused_tables
+    )
     if fused_tables:
         if sc_prepush or not has_act_scale:
             raise ValueError(
@@ -706,8 +721,12 @@ def _build_push_moe_kernel(
             commit_sems, send_sem, recv_sem = (next(it) for _ in range(3))
             (commit_scl_sems, send_scl_sem, recv_scl_sem) = (next(it) for _ in range(3))
             # Never cp_sem: its start+wait users must not consume these.
-            mehop_sem = next(it)
-            mehop_scl_sem = next(it)
+            # (own_direct's own run rides the commit sems instead.)
+            if own_direct:
+                mehop_sem = mehop_scl_sem = None
+            else:
+                mehop_sem = next(it)
+                mehop_scl_sem = next(it)
 
         if fused_tables:
             pt_vm = [next(it) for _ in range(4 + bool(pt_replicas))]
@@ -723,6 +742,9 @@ def _build_push_moe_kernel(
                       contrib_off_sm, push_dst_sm, true_rows_sm, expert_rows_sm,
                       expert_base_sm, dpairs_sm, dmeta_sm)  # fmt: skip
             tab_sems = next(it)  # the first tables, the rest
+        # Per local expert: this shard's own row count, its first row in lhs
+        # and its first row in the slab, for the visit positions it pushes.
+        own_sm = next(it) if own_direct else None
         ls_src = slab_vm if fused_tables else ls_hbm
 
         me = rank_sm[0, 0]
@@ -876,10 +898,14 @@ def _build_push_moe_kernel(
                     dst = dispatch_hbm.at[pl.ds(dpairs_sm[2 * n_segs + p], n)]
 
                     # Local destinations are a local HBM copy on the same
-                    # receive semaphore.
-                    @pl.when(dest == me)
-                    def _():
-                        pltpu.make_async_copy(src, dst, dsems.at[el]).start(priority=0)
+                    # receive semaphore, unless the tiles read them from lhs.
+                    if not own_direct:
+
+                        @pl.when(dest == me)
+                        def _():
+                            pltpu.make_async_copy(src, dst, dsems.at[el]).start(
+                                priority=0
+                            )
 
                     @pl.when(dest != me)
                     def _():
@@ -1034,14 +1060,50 @@ def _build_push_moe_kernel(
         # ---- ragged tile machinery ----
         # One-tile lookahead, double-buffered on the global tile parity:
         # a tile's stream rides lhs_sems[parity], waited once at its head.
-        def lhs_issue_tile(row_base, live_blocks, slot):
+        def lhs_issue_tile(e, row_base, live_blocks, slot):
             """Issue one tile's activations: the rows already sit in slab
-            order, so one contiguous copy, plus its row-scale window."""
-            pltpu.make_async_copy(
-                dispatch_hbm.at[pl.ds(row_base, live_blocks * ROWBLK)],
-                lhs_vm.at[slot, pl.ds(0, live_blocks * ROWBLK)],
-                lhs_sems.at[slot],
-            ).start(priority=0)
+            order, so one contiguous copy, plus its row-scale window. With
+            `own_direct`, the tile's intersection with expert e's own rows
+            comes from lhs, the slab rows either side of it from the slab."""
+            n_rows = live_blocks * ROWBLK
+
+            def slab_rows(lo, n, at):
+                pltpu.make_async_copy(
+                    dispatch_hbm.at[pl.ds(lo, n)],
+                    lhs_vm.at[slot, pl.ds(at, n)],
+                    lhs_sems.at[slot],
+                ).start(priority=0)
+
+            if own_direct:
+                assert own_sm is not None
+                own_dst = own_sm[2 * g_local + e]
+                end = row_base + n_rows
+                lo = jnp.clip(own_dst, row_base, end)
+                hi = jnp.clip(own_dst + own_sm[e], row_base, end)
+
+                @pl.when(hi == lo)
+                def _():
+                    slab_rows(row_base, n_rows, 0)
+
+                @pl.when(hi > lo)
+                def _():
+                    @pl.when(lo > row_base)
+                    def _():
+                        slab_rows(row_base, lo - row_base, 0)
+
+                    lhs_lo = own_sm[g_local + e] + (lo - own_dst)
+                    pltpu.make_async_copy(
+                        lhs_hbm.at[pl.ds(lhs_lo, hi - lo)],
+                        lhs_vm.at[slot, pl.ds(lo - row_base, hi - lo)],
+                        lhs_sems.at[slot],
+                    ).start(priority=0)
+
+                    @pl.when(end > hi)
+                    def _():
+                        slab_rows(hi, end - hi, hi - row_base)
+
+            else:
+                slab_rows(row_base, n_rows, 0)
             if has_act_scale:
                 # ls rides along on the same sem. The slab is the dense
                 # lane-block view of one f32 per row, so a tile's window is
@@ -1095,12 +1157,13 @@ def _build_push_moe_kernel(
             )
             return _mirror_base(e) + lo, dst, hi - lo + 1
 
-        def wait_commits(parity, live_blocks):
+        def wait_commits(parity, live_blocks, subs=1):
             """Wait one tile's commits on `parity`: data rows, then scales."""
             assert commit_sems is not None and commit_scl_sems is not None
             _rows_wait(commit_sems.at[parity], contrib_hbm, live_blocks * ROWBLK)
-            # One tile committed one mirror sublane, whatever its row count.
-            _rows_wait(commit_scl_sems.at[parity], cscl_hbm, 1)
+            # One tile committed one mirror sublane, whatever its row count,
+            # and (own_direct) one more where it also wrote own results.
+            _rows_wait(commit_scl_sems.at[parity], cscl_hbm, subs)
 
         def wait_shipped(parity, rows, subs):
             """Wait until the wire has read `parity`'s staging slot.
@@ -1135,12 +1198,16 @@ def _build_push_moe_kernel(
                 @pl.when(visit_i >= sc_prepush)
                 def _():
                     n_in = dmeta_sm[g_local + 1 + e]
+                    if own_direct:
+                        # Own rows are read from lhs and never land here.
+                        assert own_sm is not None
+                        n_in = n_in - own_sm[e]
 
                     @pl.when(n_in > 0)
                     def _():
                         _rows_wait(dsems.at[e], dispatch_hbm, n_in)
 
-            lhs_issue_tile(slab_base, jnp.minimum(rows, tile_m) // ROWBLK, lhs_slot)
+            lhs_issue_tile(e, slab_base, jnp.minimum(rows, tile_m) // ROWBLK, lhs_slot)
 
         def expert_tiles(e, visit_i, carry):
             """One expert step: a fori_loop over its [tile_m, H] tiles."""
@@ -1207,7 +1274,9 @@ def _build_push_moe_kernel(
                         cscl_hbm.at[pl.ds(_mirror_base(e) + t, 1)],
                         commit_scl_sems.at[parity],
                     ).start()
-                    return
+                    if own_direct:
+                        return commit_own(parity, t, tile_block_base, live_blocks)
+                    return None
                 # The runs tile the expert slab contiguously, so the
                 # per-dest lengths sum to exactly live_blocks. Rows go per
                 # run; the scales go once, below, because a tile's are one
@@ -1249,6 +1318,50 @@ def _build_push_moe_kernel(
                     cscl_hbm.at[pl.ds(_mirror_base(e) + t, 1)],
                     commit_scl_sems.at[parity],
                 ).start()
+
+            def commit_own(parity, t, tile_block_base, live_blocks):
+                """Write the tile's share of this shard's own results from
+                `out_vm` straight into the arrival buffer, on the commit
+                semaphores, at the rows and mirror sublane the hop from the
+                contribution slab would have written. Returns the blocks and
+                sublanes it put on those semaphores."""
+                assert commit_sems is not None and commit_scl_sems is not None
+                run_start = commit_start_sm[me, e]
+                lo = jnp.maximum(run_start, tile_block_base)
+                hi = jnp.minimum(
+                    run_start + commit_len_sm[me, e], tile_block_base + live_blocks
+                )
+                overlap = jnp.maximum(hi - lo, 0)
+                lo = jnp.minimum(lo, hi)
+
+                @pl.when(overlap > 0)
+                def _():
+                    pltpu.make_async_copy(
+                        out_vm.at[
+                            parity,
+                            pl.ds((lo - tile_block_base) * ROWBLK, overlap * ROWBLK),
+                        ],
+                        recv_hbm.at[
+                            pl.ds(
+                                (push_dst_sm[me, e] + lo - run_start) * ROWBLK,
+                                overlap * ROWBLK,
+                            )
+                        ],
+                        commit_sems.at[parity],
+                    ).start()
+                    dst_sub = (
+                        jnp.right_shift(push_dst_sm[me, e], tile_block_shift)
+                        + 2 * (me * g_local + e)
+                        + t
+                        - jnp.right_shift(run_start, tile_block_shift)
+                    )
+                    pltpu.make_async_copy(
+                        oscl_vm.at[parity],
+                        rscl_hbm.at[pl.ds(dst_sub, 1)],
+                        commit_scl_sems.at[parity],
+                    ).start()
+
+                return overlap, jnp.where(overlap > 0, 1, 0)
 
             def ship_tile(parity, t, tile_block_base, live_blocks):
                 """Ship the tile straight out of `out_vm`, no slab in between.
@@ -1371,10 +1484,15 @@ def _build_push_moe_kernel(
                     )
                 else:
                     pending = jnp.where(parity == 0, carried[1], carried[2])
+                    subs = (
+                        jnp.where(parity == 0, carried[3], carried[4])
+                        if own_direct
+                        else 1
+                    )
 
                     @pl.when(pending > 0)
                     def _():
-                        wait_commits(parity, pending)
+                        wait_commits(parity, pending, subs)
 
                 # Wait this tile's stream, then issue tile t+1's into the other
                 # slot before compute, so the fetch runs under the MXU window.
@@ -1386,6 +1504,7 @@ def _build_push_moe_kernel(
                     next_t = t + 1
                     next_rows = jnp.minimum(rows - next_t * tile_m, tile_m)
                     lhs_issue_tile(
+                        e,
                         slab_base + next_t * tile_m,
                         next_rows // ROWBLK,
                         other_parity,
@@ -1567,7 +1686,16 @@ def _build_push_moe_kernel(
                         jnp.where(parity == 1, subs_out, carried[4]),
                     )
 
-                commit_tile(parity, t, tile_block_base, live_blocks)
+                own = commit_tile(parity, t, tile_block_base, live_blocks)
+                if own_direct:
+                    blocks, subs = live_blocks + own[0], 1 + own[1]
+                    return (
+                        tile_count + 1,
+                        jnp.where(parity == 0, blocks, carried[1]),
+                        jnp.where(parity == 1, blocks, carried[2]),
+                        jnp.where(parity == 0, subs, carried[3]),
+                        jnp.where(parity == 1, subs, carried[4]),
+                    )
 
                 return (
                     tile_count + 1,
@@ -1598,17 +1726,18 @@ def _build_push_moe_kernel(
         def drain_commits(carried):
             """Drain both parities' pending commits, then zero the counts."""
             # The tile reuse guards test pending > 0, so nothing double-waits.
-            tile_count, pending0, pending1 = carried
+            tile_count, pending0, pending1 = carried[:3]
+            subs0, subs1 = carried[3:] if own_direct else (1, 1)
 
             @pl.when(pending0 > 0)
             def _():
-                wait_commits(0, pending0)
+                wait_commits(0, pending0, subs0)
 
             @pl.when(pending1 > 0)
             def _():
-                wait_commits(1, pending1)
+                wait_commits(1, pending1, subs1)
 
-            return (tile_count, jnp.int32(0), jnp.int32(0))
+            return (tile_count,) + (jnp.int32(0),) * (len(carried) - 1)
 
         def drain_shipped(carried):
             """Wait out whatever the last tile on each parity put on the wire.
@@ -1619,6 +1748,34 @@ def _build_push_moe_kernel(
             """
             for p in range(host.OUT_PARITIES):
                 wait_shipped(p, carried[1 + p], carried[3 + p])
+
+        if own_direct:
+            assert own_sm is not None
+
+            def own_zero(el, c):
+                own_sm[el] = jnp.int32(0)
+                return c
+
+            lax.fori_loop(0, g_local, own_zero, jnp.int32(0))
+
+            def own_seg(v, c):
+                # Segment v * ep + me is this shard's own v-th visited expert.
+                p = v * ep + me
+                a = dpairs_sm[p]
+                n = jnp.bitwise_and(a, 65535)
+
+                @pl.when(n > 0)
+                def _():
+                    el = jnp.bitwise_and(jnp.right_shift(a, 16), 255)
+                    own_sm[el] = n
+                    own_sm[g_local + el] = dpairs_sm[n_segs + p]
+                    own_sm[2 * g_local + el] = dpairs_sm[2 * n_segs + p]
+
+                return c
+
+            # Only the positions this kernel pushes: the SparseCore already
+            # put the earlier ones' own rows in the slab.
+            lax.fori_loop(sc_prepush, n_pos, own_seg, jnp.int32(0))
 
         # Visit 0 is a SparseCore-delivered position, so its first tile is
         # issued before the barrier; the TensorCore's own first pushes go out
@@ -1734,6 +1891,10 @@ def _build_push_moe_kernel(
                         device_id_type=pl.DeviceIdType.MESH,
                     ).start()
 
+                if own_direct:
+                    # The tiles wrote the own-destination run at commit.
+                    continue
+
                 # Safe to defer: recv is read only after the drain.
                 @pl.when(_and_nonempty(is_me, region_blocks))
                 def _():
@@ -1778,15 +1939,15 @@ def _build_push_moe_kernel(
             other = jnp.int32(1) - lax.rem(carry[0] - 1, jnp.int32(OUT_PARITIES))
             for q in range(OUT_PARITIES):
                 pend_q = carry[1 + q]
+                subs_q = carry[3 + q] if own_direct else 1
 
                 @pl.when(jnp.logical_and(other == q, pend_q > 0))
-                def _(q=q, pend_q=pend_q):
-                    wait_commits(q, pend_q)
+                def _(q=q, pend_q=pend_q, subs_q=subs_q):
+                    wait_commits(q, pend_q, subs_q)
 
-            carry = (
-                carry[0],
-                jnp.where(other == 0, 0, carry[1]),
-                jnp.where(other == 1, 0, carry[2]),
+            carry = (carry[0],) + tuple(
+                jnp.where(other == (i % OUT_PARITIES), 0, c)
+                for i, c in enumerate(carry[1:])
             )
 
             @pl.when(visit_i > 0)
@@ -1795,7 +1956,9 @@ def _build_push_moe_kernel(
 
             return carry
 
-        carry0 = tuple(jnp.int32(0) for _ in range(5 if push_from_vmem else 3))
+        carry0 = tuple(
+            jnp.int32(0) for _ in range(5 if push_from_vmem or own_direct else 3)
+        )
         carry_end = lax.fori_loop(0, n_visit, visit_step, carry0)
         if hbm_staging:
             # The last visit's runs, deferred past the loop.
@@ -1824,6 +1987,9 @@ def _build_push_moe_kernel(
             # than a division of the row counts.
             _rows_wait(send_scl_sem, cscl_hbm, count(host.COUNT_SEND_MIRROR))
             _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
+            if own_direct:
+                # The own-destination rows rode the commit semaphores.
+                return
             # Deferred own-destination drain: the total sums my own-dest
             # region lengths, and a skipped pair owes exactly zero rows.
             self_blocks = commit_len_sm[me, 0]
@@ -1932,9 +2098,15 @@ def _build_push_moe_kernel(
                 pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # commit_scl_sems
                 pltpu.SemaphoreType.DMA,  # send_scl_sem
                 pltpu.SemaphoreType.DMA,  # recv_scl_sem
-                pltpu.SemaphoreType.DMA,  # mehop_sem
-                pltpu.SemaphoreType.DMA,  # mehop_scl_sem
             ]
+            + (
+                []
+                if own_direct
+                else [
+                    pltpu.SemaphoreType.DMA,  # mehop_sem
+                    pltpu.SemaphoreType.DMA,  # mehop_scl_sem
+                ]
+            )
         )
     )
     pt_shapes = []
@@ -1956,6 +2128,8 @@ def _build_push_moe_kernel(
         n_tab_inputs = len(tab_shapes)
         scratch += [pltpu.SMEM(t.shape, t.dtype) for t in tab_shapes]
         scratch += [pltpu.SemaphoreType.DMA((2,))]  # tab_sems
+    if own_direct:
+        scratch += [pltpu.SMEM((3 * g_local,), jnp.int32)]  # own_sm
     # The sorted rows, the two weight slabs and the dispatch slab are always
     # operands; the activation row scale, the two weight scale tables and the
     # two bias tables are there only where the build has them.
@@ -2030,6 +2204,7 @@ def _build_push_moe_kernel(
             f"{'_1b' if single_barrier else ''}"
             f"{'_pt' if fused_tables else ''}"
             f"{'_ht' if tables_in_hbm else ''}"
+            f"{'_own' if own_direct else ''}"
         )
         n_prefetch_call = 1 if tables_in_hbm else n_prefetch
         return pl.pallas_call(

@@ -154,6 +154,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_DECODE_COMBINE: bool = True
     MOE_FUSED_EP_PUSH_FUSED_PAIR_TABLES: bool = True
     MOE_FUSED_EP_PUSH_EXCHANGE_DONE_IN_SHARED: bool = True
+    MOE_FUSED_EP_PUSH_OWN_ROWS_DIRECT: bool = True
     MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS: int = 64
     MOE_FUSED_EP_PUSH_COPY_SPLIT_SELF: bool = True
     TPU_EXPERT_PLACEMENT: str = ""
@@ -1232,6 +1233,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_PUSH_EXCHANGE_DONE_IN_SHARED": env_bool(
         "MOE_FUSED_EP_PUSH_EXCHANGE_DONE_IN_SHARED", default=True
     ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push, prefill-sized steps (the HBM-staged
+    # expert kernel): a shard's rows for its own experts are read by its tiles
+    # straight from the sorted rows, and their results written from VMEM into
+    # the arrival buffer, instead of two HBM-to-HBM copies. Same outputs.
+    "MOE_FUSED_EP_PUSH_OWN_ROWS_DIRECT": env_bool(
+        "MOE_FUSED_EP_PUSH_OWN_ROWS_DIRECT", default=True
+    ),
     # MOE_FUSED_EP_KERNEL_IMPL=push with the in-op FP8 shared expert, on a host
     # whose chips have two cores in the EP mesh: in steps of 16, 32 or 64
     # tokens a shard, each chip's two cores split the shared expert's
@@ -1281,11 +1289,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS", 64
     ),
     # With MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS: a shard sends ALL its rows of a
-    # hot expert it owns itself to the expert's copy, not just the odd ones:
-    # its own rows otherwise move by local copies that finish behind its
-    # remote pushes. Costs ICI bytes, so link-bound steps with several
-    # prefilling shards get slower (layer bench: +5..+52 us/layer there,
-    # -136 us on a layer whose prefilling shard owns the hot expert).
+    # hot expert it owns itself to the expert's copy, not just the odd ones,
+    # since its own rows otherwise move by local HBM copies that finish behind
+    # its remote pushes. Not applied on steps whose expert kernel reads own
+    # rows directly (MOE_FUSED_EP_PUSH_OWN_ROWS_DIRECT): there it only costs
+    # ICI bytes, and link-bound steps with several prefilling shards get
+    # slower (layer bench: -11..-51 us/layer there without it, +12 on one
+    # two-shard layer).
     "MOE_FUSED_EP_PUSH_COPY_SPLIT_SELF": env_bool(
         "MOE_FUSED_EP_PUSH_COPY_SPLIT_SELF", True
     ),

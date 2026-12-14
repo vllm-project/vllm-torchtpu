@@ -448,6 +448,7 @@ def fused_ep_moe_push(
     shared_row_copies=False,
     fused_pair_tables=False,
     exchange_done_in_shared=False,
+    own_rows_direct=False,
 ):
     """Run one MoE layer through the push-dispatch fused EP kernel.
 
@@ -562,6 +563,14 @@ def fused_ep_moe_push(
     `copy_split_self` all of those rows of a hot expert the shard owns itself.
     With 0 those steps compute on the primaries. Every copy holds the same
     weights, so outputs are those of the unreplicated layout.
+
+    `own_rows_direct` has the HBM-staged expert kernel read a shard's rows for
+    its own experts from the sorted rows and write their results from VMEM,
+    instead of copying both HBM to HBM (the kernel's `own_rows_direct`). It
+    applies where the TensorCore pushes some visit positions (sc_prepush
+    below the slots a shard holds) and the expert kernel builds no pair
+    tables; elsewhere it changes nothing. Where it applies, `copy_split_self`
+    is not. Outputs are the same either way.
     """
     del preprocess_topology
     form = weight_form(weight_format)
@@ -831,6 +840,11 @@ def fused_ep_moe_push(
     )
     # Every window past the last visit position issues the same program.
     dispatch_ahead = min(int(dispatch_ahead), g_local)
+    # The expert kernel's own_rows_direct condition (fused pair tables serve
+    # decode steps only, which are never staged): where own rows skip the
+    # local HBM copies, the self split only adds ICI bytes.
+    if own_rows_direct and hbm_staging and n_pre < g_local:
+        copy_split_self = False
 
     def expert_kernel(fused, tables_in_hbm=False):
         return build_push_moe_kernel(
@@ -867,6 +881,7 @@ def fused_ep_moe_push(
                 else None
             ),
             tables_in_hbm=tables_in_hbm,
+            own_rows_direct=bool(own_rows_direct),
             **density_build_kwargs(e_total, e_logical, ep, T, topk, capacity),
         )
 
@@ -1899,6 +1914,7 @@ def fused_ep_moe_push(
         bool(shared_row_copies),
         fused_pairs,
         bool(exchange_done_in_shared),
+        bool(own_rows_direct),
     )
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (
