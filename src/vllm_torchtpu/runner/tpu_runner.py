@@ -1306,7 +1306,8 @@ class TPUModelRunner(GPUModelRunner):
         # BF16 MoE padded-token skipping policy, resolved before model loading
         # and MoE kernel prebuild.
         self._bf16_moe_skip_policy = moe_skip_policy.Bf16MoeSkipPolicy(enabled=False)
-        # Set at load when TPU_GREEDY_TOP_TOKENS is on.
+        # Set at load when TPU_GREEDY_TOP_TOKENS is on or, unless the model is
+        # ineligible, additional_config["tpu_vocab_parallel_sampling"] is not "off".
         self._greedy_head_owner: torch.nn.Module | None = None
         # Set at load when additional_config["tpu_vocab_parallel_sampling"] == "all".
         self._distributed_sampling_owner: torch.nn.Module | None = None
@@ -6716,9 +6717,15 @@ class TPUModelRunner(GPUModelRunner):
                 distributed_sampling.VocabParallelSamplingConfig.GREEDY,
                 distributed_sampling.VocabParallelSamplingConfig.ALL,
             ):
+                requested = distributed_sampling.vocab_parallel_sampling_requested(
+                    self.vllm_config
+                )
                 self._greedy_head_owner = (
                     distributed_sampling.resolve_greedy_head_owner(
-                        self.model, self._dp_lockstep_enabled(), vp_sampling
+                        self.model,
+                        self._dp_lockstep_enabled(),
+                        vp_sampling,
+                        requested=requested,
                     )
                 )
             if vp_sampling is distributed_sampling.VocabParallelSamplingConfig.ALL:
