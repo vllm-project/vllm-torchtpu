@@ -577,17 +577,6 @@ class RpaConfigs:
                 "Expected number of sequences in Q, K, and V to be the same, but got"
                 f" {q.shape[0]=}, {k.shape[0]=}, and {v.shape[0]=}"
             )
-        # The kernel copies the new K/V into the cache's VMEM window without a
-        # cast, so a quantized cache needs them quantized first (the attention
-        # layer does this for fp8). Mosaic would refuse that copy only when the
-        # kernel is lowered for the TPU, with a DMA element type error.
-        if not (k.dtype == v.dtype == kv_cache.dtype):
-            raise ValueError(
-                f"Batched RPA {self.mode} kernel: keys ({k.dtype}) and values"
-                f" ({v.dtype}) must have the KV cache's dtype ({kv_cache.dtype});"
-                " the kernel writes them to the cache without a cast, so quantize"
-                " them to it first."
-            )
         expected_kv_head_dim = q.shape[2]
         if self.serve.dtype_kv == jnp.uint8:
             expected_kv_head_dim = q.shape[2] // 2

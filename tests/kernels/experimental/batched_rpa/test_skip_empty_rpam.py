@@ -13,9 +13,6 @@
 # limitations under the License.
 """Tests for skipping dead VMEM init and schedule flush on empty batched RPA steps."""
 
-import functools
-from unittest import mock
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -23,13 +20,14 @@ import pytest
 from jax.experimental.pallas import tpu as pltpu
 from jax.extend import core as jax_core
 
+from tests.kernels.experimental.batched_rpa.batched_rpa_test_utils import (
+    trace_ragged_paged_attention,
+)
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
     schedule,
     wrapper,
 )
-
-_TPU_7X_INFO = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
 
 
 def _find_pallas_eqns(jaxpr):
@@ -43,46 +41,11 @@ def _find_pallas_eqns(jaxpr):
     return eqns
 
 
-def _make_dummy_inputs(
-    kv_layout: configs.KVLayout = configs.KVLayout.HEAD_ALONG_SUBLANE,
-):
-    max_tokens = 16
-    num_q_heads = 8
-    num_kv_heads = 2
-    head_dim = 128
-    num_pages = 16
-    page_size = 128
-    max_seqs = 8
-    pages_per_seq = 2
-
-    q = jnp.zeros((max_tokens, num_q_heads, head_dim), dtype=jnp.bfloat16)
-    k = jnp.zeros((max_tokens, num_kv_heads, head_dim), dtype=jnp.bfloat16)
-    v = jnp.zeros((max_tokens, num_kv_heads, head_dim), dtype=jnp.bfloat16)
-    kv_shape = wrapper.get_kv_cache_shape(
-        num_pages,
-        page_size,
-        num_kv_heads,
-        head_dim,
-        jnp.bfloat16,
-        kv_layout=kv_layout,
-        chip_version=pltpu.ChipVersion.TPU_7X,
-    )
-    kv_cache = jnp.zeros(kv_shape, dtype=jnp.bfloat16)
-    kv_lens = jnp.ones((max_seqs,), dtype=jnp.int32)
-    page_indices = jnp.zeros((max_seqs * pages_per_seq,), dtype=jnp.int32)
-    cu_q_lens = jnp.arange(max_seqs + 1, dtype=jnp.int32)
-    distribution = jnp.array([max_seqs, max_seqs, max_seqs], dtype=jnp.int32)
-    return q, k, v, kv_cache, kv_lens, page_indices, cu_q_lens, distribution
-
-
 @pytest.mark.parametrize("kv_layout", list(configs.KVLayout))
 def test_rpa_kernel_guards_vmem_init_on_actual_steps(kv_layout: configs.KVLayout):
     """VMEM scratch and Q/KV initialization must be gated by actual_steps > 0."""
-    inputs = _make_dummy_inputs(kv_layout=kv_layout)
-    with mock.patch.object(pltpu, "get_tpu_info", return_value=_TPU_7X_INFO):
-        closed = jax.make_jaxpr(
-            functools.partial(wrapper.ragged_paged_attention, kv_layout=kv_layout)
-        )(*inputs)
+    bf16 = jnp.bfloat16
+    closed = trace_ragged_paged_attention(bf16, bf16, bf16, kv_layout)
 
     rpa_eqns = [
         eqn
@@ -136,11 +99,8 @@ def test_rpa_metadata_schedule_empty_count_writes_only_scalars(
     kv_layout: configs.KVLayout,
 ):
     """When count == 0, schedule flush must only DMA scalar leaves to HBM."""
-    inputs = _make_dummy_inputs(kv_layout=kv_layout)
-    with mock.patch.object(pltpu, "get_tpu_info", return_value=_TPU_7X_INFO):
-        closed = jax.make_jaxpr(
-            functools.partial(wrapper.ragged_paged_attention, kv_layout=kv_layout)
-        )(*inputs)
+    bf16 = jnp.bfloat16
+    closed = trace_ragged_paged_attention(bf16, bf16, bf16, kv_layout)
 
     sched_eqns = [
         eqn

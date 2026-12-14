@@ -20,7 +20,9 @@ from unittest.mock import MagicMock, patch
 import jax.numpy as jnp
 import pytest
 
-from tests.kernels.batched_rpa_test_utils import trace_ragged_paged_attention
+from tests.kernels.experimental.batched_rpa.batched_rpa_test_utils import (
+    trace_ragged_paged_attention,
+)
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, kernel, wrapper
 
 
@@ -289,20 +291,21 @@ def test_kv_not_in_the_cache_dtype_is_refused_before_the_kernel(
     assert kernel_calls.call_count == 0
     kv, cache = _dtype_id(kv_dtype), _dtype_id(cache_dtype)
     message = str(error.value)
-    assert message.startswith("Batched RPA decode kernel:"), message
+    assert message.startswith("Batched RPA kernel:"), message
     assert f"keys ({kv}) and values ({kv})" in message, message
     assert f"the KV cache's dtype ({cache})" in message, message
 
 
+@pytest.mark.parametrize("other", [jnp.float8_e4m3fn, jnp.float32], ids=_dtype_id)
 @pytest.mark.parametrize("mismatched", ["keys", "values"])
 def test_keys_or_values_alone_not_in_the_cache_dtype_are_refused(
-    mismatched, kernel_calls
+    mismatched, other, kernel_calls
 ):
-    # JAX itself refuses to concatenate fp8 with bf16 (8-bit floats do not
-    # promote implicitly), so pair bf16 with float32, which promotes.
-    bf16, f32 = jnp.bfloat16, jnp.float32
-    k_dtype, v_dtype = (f32, bf16) if mismatched == "keys" else (bf16, f32)
-    with pytest.raises(ValueError, match=rf"{mismatched} \(float32\)"):
+    # Checked before prepare_inputs concatenates them, where JAX would refuse
+    # fp8 next to bf16 with a type promotion error of its own.
+    bf16 = jnp.bfloat16
+    k_dtype, v_dtype = (other, bf16) if mismatched == "keys" else (bf16, other)
+    with pytest.raises(ValueError, match=rf"{mismatched} \({_dtype_id(other)}\)"):
         trace_ragged_paged_attention(
             k_dtype, v_dtype, bf16, configs.KVLayout.SEQ_ALONG_LANE
         )

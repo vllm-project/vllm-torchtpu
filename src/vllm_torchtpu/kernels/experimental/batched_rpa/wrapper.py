@@ -669,6 +669,15 @@ def ragged_paged_attention(
             "prepared_inputs already has the KV scales applied by prepare_inputs;"
             " dynamic_k_scale / dynamic_v_scale must be None."
         )
+    # The kernel writes the new K/V into the cache without a cast; Mosaic would
+    # refuse a mismatch only when lowering for the TPU, with a DMA type error.
+    if not (keys.dtype == values.dtype == kv_cache.dtype):
+        raise ValueError(
+            f"Batched RPA kernel: keys ({keys.dtype}) and values ({values.dtype})"
+            f" must have the KV cache's dtype ({kv_cache.dtype}); the kernel"
+            " writes them to the cache without a cast, so quantize them to it"
+            " first."
+        )
 
     # update_kv_cache (as passed by tpu-inference) overrides skip_kv_update when
     # set; update_kv_cache=False (KV-share) is the same as skip_kv_update=True.

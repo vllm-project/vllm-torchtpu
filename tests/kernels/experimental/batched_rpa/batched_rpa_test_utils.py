@@ -19,6 +19,7 @@ from unittest.mock import patch
 import jax
 import jax.numpy as jnp
 from jax.experimental.pallas import tpu as pltpu
+from jax.extend import core as jax_core
 
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
 
@@ -27,19 +28,10 @@ _TPU_7X_INFO = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
 
 def trace_ragged_paged_attention(
     k_dtype, v_dtype, cache_dtype, kv_layout: configs.KVLayout
-) -> None:
-    """Traces `wrapper.ragged_paged_attention` on a TPU7x's lane counts, with
-    new keys and values and a KV cache of the given dtypes.
-
-    `jax.make_jaxpr` only traces: nothing is lowered or compiled, so an error
-    raised here is raised before any compile.
-
-    The wrapper is a `jax.jit`, which reuses an earlier trace with the same
-    shapes, dtypes and static arguments; the patched TPU info and any mock of
-    the kernel are not part of that key. So the wrapper's cache is cleared
-    before the trace, for its body to run whatever traced it before, and
-    after, for no later trace to reuse this one.
-    """
+) -> jax_core.ClosedJaxpr:
+    """Returns the jaxpr of `wrapper.ragged_paged_attention` on a TPU7x for new
+    K/V and a KV cache of the given dtypes. Its jit cache is cleared before and
+    after, so no other trace of the same signature stands in for this one."""
     tokens, kv_heads, head_dim, seqs = 16, 2, 128, 8
     cache_shape = wrapper.get_kv_cache_shape(
         16, 128, kv_heads, head_dim, cache_dtype, kv_layout=kv_layout
@@ -63,6 +55,6 @@ def trace_ragged_paged_attention(
     wrapper.ragged_paged_attention.clear_cache()
     try:
         with patch.object(pltpu, "get_tpu_info", return_value=_TPU_7X_INFO):
-            trace(*args)
+            return trace(*args)
     finally:
         wrapper.ragged_paged_attention.clear_cache()
