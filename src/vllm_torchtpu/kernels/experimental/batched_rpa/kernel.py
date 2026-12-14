@@ -800,6 +800,7 @@ def get_kernel_name(
     cfgs: configs.RpaConfigs,
     skip_empty_prologue: bool = False,
     zero_fill_kv_vmem: bool = True,
+    overlap_kv_fill: bool = False,
 ) -> str:
     serve = cfgs.serve
     name = f"RPA{cfgs.mode.symbol}-{serve.kv_layout.symbol}-p{serve.page_size}"
@@ -810,6 +811,8 @@ def get_kernel_name(
         name += "-se"
     if not zero_fill_kv_vmem:
         name += "-nf"
+    if overlap_kv_fill:
+        name += "-of"
     return name
 
 
@@ -817,6 +820,7 @@ def get_kernel_metadata(
     cfgs: configs.RpaConfigs,
     skip_empty_prologue: bool = False,
     zero_fill_kv_vmem: bool = True,
+    overlap_kv_fill: bool = False,
 ) -> dict[str, str | int | float]:
     cfgs_dict = dataclasses.asdict(cfgs)
     ret = {}
@@ -830,6 +834,8 @@ def get_kernel_metadata(
         ret["skip_empty_prologue"] = 1
     if not zero_fill_kv_vmem:
         ret["zero_fill_kv_vmem"] = 0
+    if overlap_kv_fill:
+        ret["overlap_kv_fill"] = 1
     return ret
 
 
@@ -848,6 +854,7 @@ def rpa_kernel(
     computer_cls: type[schedule.BaseMetadataComputer] = schedule.BaseMetadataComputer,
     skip_empty_prologue: bool = False,
     zero_fill_kv_vmem: bool = True,
+    overlap_kv_fill: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
     """Perform batched ragged paged attention with scheduler data.
 
@@ -879,6 +886,11 @@ def rpa_kernel(
         zero_fill_kv_vmem: Zero the KV VMEM window at kernel start. Only
             HEAD_ALONG_SUBLANE with `mask_invalid_v` may turn it off: the
             per-step mask then keeps stale VMEM rows out of the PV matmul.
+        overlap_kv_fill: Zero each KV VMEM slot just before its first fetch
+            instead of all slots before the first step: slot 0 while the
+            schedule copy is in flight, slots 1 and 2 while the fetches
+            already issued are in flight, and a slot only when a step uses it.
+            Each slot is still zeroed before any step reads it.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -887,6 +899,8 @@ def rpa_kernel(
         lse_out: [max_num_tokens, num_q_heads] LSE values, or None.
     """
     return_lse = cfgs.serve.return_lse
+    if overlap_kv_fill and not zero_fill_kv_vmem:
+        raise ValueError("overlap_kv_fill needs zero_fill_kv_vmem=True.")
     if not zero_fill_kv_vmem and not (
         cfgs.serve.kv_layout == configs.KVLayout.HEAD_ALONG_SUBLANE
         and cfgs.serve.mask_invalid_v
@@ -980,7 +994,7 @@ def rpa_kernel(
 
                 # Explicitly zero out scratches and Q/KV buffers.
                 refs = (scratches[1], scratches[2], q_ref_flat)
-                if zero_fill_kv_vmem:
+                if zero_fill_kv_vmem and not overlap_kv_fill:
                     refs += (kv_ref_flat,)
                 for ref in refs:
                     ref[...] = jnp.zeros_like(ref)
@@ -989,6 +1003,15 @@ def rpa_kernel(
                 pl.when(actual_steps > 0)(init_vmem)
             else:
                 init_vmem()
+
+            def zero_kv_slot(slot):
+                num_lanes = pltpu.get_tpu_info().num_lanes
+                ref = (
+                    kv_cache_alloc.window_ref.at[slot]
+                    .bitcast(jnp.uint32)
+                    .reshape(-1, num_lanes)
+                )
+                ref[...] = jnp.zeros_like(ref)
 
             def execute_schedule_chunk(start_step, num_steps):
                 # All reads are aligned to 128 and some extra steps are copied in the
@@ -1016,6 +1039,8 @@ def rpa_kernel(
                         )
                         copy.start()
                         dma_list.append(copy)
+                if overlap_kv_fill:
+                    zero_kv_slot(0)
                 jax.tree.map(lambda x: x.wait(), dma_list)
 
                 total_steps = num_steps + prefix_steps
@@ -1067,6 +1092,7 @@ def rpa_kernel(
                     o_bound,
                     kv_bound,
                     lse_bref=lse_bound,
+                    zero_kv_slot=zero_kv_slot if overlap_kv_fill else None,
                 )
 
             @pl.loop(0, num_safe_step_iterations)
@@ -1128,8 +1154,12 @@ def rpa_kernel(
             },
         ),
         input_output_aliases=input_output_aliases,
-        name=get_kernel_name(cfgs, skip_empty_prologue, zero_fill_kv_vmem),
-        metadata=get_kernel_metadata(cfgs, skip_empty_prologue, zero_fill_kv_vmem),
+        name=get_kernel_name(
+            cfgs, skip_empty_prologue, zero_fill_kv_vmem, overlap_kv_fill
+        ),
+        metadata=get_kernel_metadata(
+            cfgs, skip_empty_prologue, zero_fill_kv_vmem, overlap_kv_fill
+        ),
     )(
         cu_q_lens,
         q_offsets,

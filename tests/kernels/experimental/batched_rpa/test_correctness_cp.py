@@ -212,6 +212,8 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
         decode_query_size: int = 1,
         new_tokens_extra: dict | None = None,
         cache_only_extra: dict | None = None,
+        kv_dtype: Any = jnp.bfloat16,
+        head_dim: int = 128,
     ):
         use_seq_on_lane = kv_layout == configs.KVLayout.SEQ_ALONG_LANE
         _new_tokens_only_kwargs = {
@@ -232,9 +234,6 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
         max_num_batched_tokens = 512
         max_num_seq = 8
         q_dtype = jnp.bfloat16
-        kv_dtype = jnp.bfloat16
-        # Lower head dimension.
-        head_dim = 128
 
         # Even though head_on_sublane supports page_size != 128, still set it
         # because normally default page_size is 128.
@@ -350,10 +349,18 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
                     page_size,
                 )
             )
+            # SAL stores only the K and V rows of the real heads; HAS pads the
+            # head axis to the packing (fp8 with one KV head: 2 rows of 4).
+            kv_cache_sal = kv_cache_sal[:, : num_kv_heads * 2]
 
         def _sal_to_has(sal_cache):
             """Convert per-rank SAL cache back to HAS for validation."""
             lp = local_page_size
+            pad_rows = num_kv_heads_x2 - sal_cache.shape[1]
+            if pad_rows:
+                sal_cache = jnp.pad(
+                    sal_cache, ((0, 0), (0, pad_rows), (0, 0), (0, 0), (0, 0))
+                )
             return (
                 sal_cache.reshape(num_pages, num_kv_heads_x2, padded_head_dim, lp)
                 .transpose(0, 3, 1, 2)
@@ -568,8 +575,62 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
             kv_layout=kv_layout,
         )
 
+    @staticmethod
+    def _dcp_decode_variant_kwargs(
+        variant: str,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Returns the (NEW_TOKENS_ONLY, CACHE_ONLY) kwargs of a variant."""
+        both: dict[str, Any] = {}
+        new_extra: dict[str, Any] = {}
+        cache_extra: dict[str, Any] = {}
+        if variant == "skip_empty":
+            both = {"skip_empty_prologue": True}
+        elif variant == "new_bkv256":
+            new_extra = {"decode_bkv_cap": 256}
+        elif variant == "cache_bkv2048":
+            cache_extra = {"decode_bkv_cap": 2048}
+        elif variant == "cache_bkv1024":
+            cache_extra = {"decode_bkv_cap": 1024}
+        elif variant == "mask_no_fill":
+            both = {"mask_invalid_v": True, "zero_fill_kv_vmem": False}
+        elif variant == "overlap_fill":
+            both = {"overlap_kv_fill": True}
+        elif variant == "skip_mixed":
+            both = {"skip_mixed_if_decode_only": True}
+        elif variant == "climb":
+            # Every DCP flag the 64k decode climb runs together.
+            both = {
+                "skip_empty_prologue": True,
+                "overlap_kv_fill": True,
+                "skip_mixed_if_decode_only": True,
+            }
+            new_extra = {"decode_bkv_cap": 256}
+            cache_extra = {"decode_bkv_cap": 1024}
+        return {**both, **new_extra}, {**both, **cache_extra}
+
+    _DCP_DECODE_SEQ_LENS = [
+        (4, 5),
+        (4, 131),  # new tokens straddle a local page
+        (4, 258),  # straddle a 256-token KV block
+        (4, 2050),
+        (4, 9000),
+        (4, 16391),  # several 4096-token blocks on every rank
+        (3, 515),
+        (4, 66300),  # the served 64k decode context
+    ]
+
     @parameterized.product(
-        variant=["base", "skip_empty", "new_bkv256", "cache_bkv2048", "mask_no_fill"],
+        variant=[
+            "base",
+            "skip_empty",
+            "new_bkv256",
+            "cache_bkv2048",
+            "cache_bkv1024",
+            "mask_no_fill",
+            "overlap_fill",
+            "skip_mixed",
+            "climb",
+        ],
         num_heads=[(8, 1), (2, 1)],
         decode_only=[True, False],
     )
@@ -583,26 +644,8 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
         # serves every sequence and MIXED is empty when decode_only, and both
         # run otherwise. Each variant must match the reference as the default
         # kernel does.
-        both = {}
-        new_extra = {}
-        cache_extra = {}
-        if variant == "skip_empty":
-            both = {"skip_empty_prologue": True}
-        elif variant == "new_bkv256":
-            new_extra = {"decode_bkv_cap": 256}
-        elif variant == "cache_bkv2048":
-            cache_extra = {"decode_bkv_cap": 2048}
-        elif variant == "mask_no_fill":
-            both = {"mask_invalid_v": True, "zero_fill_kv_vmem": False}
-        seq_lens = [
-            (4, 5),
-            (4, 131),  # new tokens straddle a local page
-            (4, 258),  # straddle a 256-token KV block
-            (4, 2050),
-            (4, 9000),
-            (4, 16391),  # several 4096-token blocks on every rank
-            (3, 515),
-        ]
+        new_kwargs, cache_kwargs = self._dcp_decode_variant_kwargs(variant)
+        seq_lens = list(self._DCP_DECODE_SEQ_LENS)
         if not decode_only:
             seq_lens += [(37, 300), (129, 641)]
         self._test_two_phase_attention_mixed_engine(
@@ -612,8 +655,45 @@ class RaggedPagedAttentionDecodeContextParallelismTest(jtu.JaxTestCase):
             kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
             decode_only=decode_only,
             decode_query_size=4,
-            new_tokens_extra={**both, **new_extra},
-            cache_only_extra={**both, **cache_extra},
+            new_tokens_extra=new_kwargs,
+            cache_only_extra=cache_kwargs,
+        )
+
+    @parameterized.product(
+        variant=["base", "cache_bkv1024", "overlap_fill", "skip_mixed", "climb"],
+        kv_layout=[
+            configs.KVLayout.HEAD_ALONG_SUBLANE,
+            configs.KVLayout.SEQ_ALONG_LANE,
+        ],
+        num_heads=[(8, 1), (2, 1)],
+        decode_only=[True, False],
+    )
+    def test_two_phase_attention_dcp_decode_served_shape(
+        self,
+        variant: str,
+        kv_layout: configs.KVLayout,
+        num_heads: tuple[int, int],
+        decode_only: bool,
+    ):
+        # The served 2.4T shape at TP32 DCP4: fp8 KV, head 256, one KV head a
+        # rank, 8 gathered query heads in the CACHE_ONLY pass and the rank's 2
+        # in the NEW_TOKENS_ONLY pass; SEQ_ALONG_LANE is
+        # VLLM_KV_CACHE_LAYOUT=HND.
+        new_kwargs, cache_kwargs = self._dcp_decode_variant_kwargs(variant)
+        seq_lens = list(self._DCP_DECODE_SEQ_LENS)
+        if not decode_only:
+            seq_lens += [(37, 300), (129, 641)]
+        self._test_two_phase_attention_mixed_engine(
+            seq_lens=seq_lens,
+            cp_group_size=4,
+            num_heads=num_heads,
+            kv_layout=kv_layout,
+            decode_only=decode_only,
+            decode_query_size=4,
+            new_tokens_extra=new_kwargs,
+            cache_only_extra=cache_kwargs,
+            kv_dtype=jnp.float8_e4m3fn,
+            head_dim=256,
         )
 
     @parameterized.product(

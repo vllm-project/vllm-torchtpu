@@ -32,6 +32,8 @@ if TYPE_CHECKING:
     TPU_RPA_DCP_CACHE_BKV: int = 0
     TPU_RPA_DCP_NEW_BKV: int = 0
     TPU_GDN_SKIP_EMPTY_CALL: bool = False
+    TPU_RPA_SKIP_MIXED_DECODE_ONLY: bool = False
+    TPU_RPA_OVERLAP_KV_FILL: bool = False
     TPU_MLA_SPARSE_SPLIT_Q: bool = False
     JAX_PLATFORMS: str = ""
     TPU_ACCELERATOR_TYPE: str | None = None
@@ -502,6 +504,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # GDN v3 fused conv1d kernel: skip the pipeline of a call with no tiles,
     # such as the per-sequence (prefill) call of a decode-only batch.
     "TPU_GDN_SKIP_EMPTY_CALL": env_bool("TPU_GDN_SKIP_EMPTY_CALL"),
+    # DCP batched RPA: run each pass's mixed kernel and its schedule under a
+    # conditional that skips both when every sequence of the step is in the
+    # decode segment, such as a pure decode step with MTP verify windows.
+    "TPU_RPA_SKIP_MIXED_DECODE_ONLY": env_bool("TPU_RPA_SKIP_MIXED_DECODE_ONLY"),
+    # DCP batched RPA: zero each KV VMEM slot just before its first fetch,
+    # overlapped with the schedule copy and the fetches in flight, instead of
+    # zeroing all three slots before the first step (32 MiB a slot for the
+    # b8/k4096 decode kernel with one fp8 KV head).
+    "TPU_RPA_OVERLAP_KV_FILL": env_bool("TPU_RPA_OVERLAP_KV_FILL"),
     # Sparse MLA split q (`sparse_ragged_paged_attention(q_pe=...)`): hand
     # q_nope and q_pe to the kernel as separate operands. The kernel joins
     # them in VMEM and its output aliases q_nope (512 wide), instead of the

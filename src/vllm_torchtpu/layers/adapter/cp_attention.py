@@ -104,13 +104,17 @@ def _pallas_rpa_kernel_dcp(
     decode_bkv_cap: int | None = None,
     skip_empty_prologue: bool = False,
     mask_kv_no_fill: bool = False,
+    skip_mixed_if_decode_only: bool = False,
+    overlap_kv_fill: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """One DCP pass (CACHE_ONLY or NEW_TOKENS_ONLY). Returns (new_kv_cache,
     output, lse). decode_query_size widens the DECODE bucket so speculative
     verify windows (K + 1 tokens) run there instead of in MIXED.
-    decode_bkv_cap, skip_empty_prologue and mask_kv_no_fill select the
-    batched-RPA variants behind TPU_RPA_DCP_*_BKV, TPU_RPA_SKIP_EMPTY_PROLOGUE
-    and TPU_RPA_MASK_KV_NO_FILL; at their defaults the call is unchanged.
+    decode_bkv_cap, skip_empty_prologue, mask_kv_no_fill,
+    skip_mixed_if_decode_only and overlap_kv_fill select the batched-RPA
+    variants behind TPU_RPA_DCP_*_BKV, TPU_RPA_SKIP_EMPTY_PROLOGUE,
+    TPU_RPA_MASK_KV_NO_FILL, TPU_RPA_SKIP_MIXED_DECODE_ONLY and
+    TPU_RPA_OVERLAP_KV_FILL; at their defaults the call is unchanged.
     cp_group_size/cp_rank select schedule_cp.CPMetadataComputer
     inside ragged_paged_attention, needed by both scopes: CACHE_ONLY to
     compute this rank's local cache length, NEW_TOKENS_ONLY to land the
@@ -128,6 +132,10 @@ def _pallas_rpa_kernel_dcp(
     if mask_kv_no_fill:
         variant_kwargs["mask_invalid_v"] = True
         variant_kwargs["zero_fill_kv_vmem"] = False
+    if skip_mixed_if_decode_only:
+        variant_kwargs["skip_mixed_if_decode_only"] = True
+    if overlap_kv_fill:
+        variant_kwargs["overlap_kv_fill"] = True
     output, new_kv_cache, lse = _batched_rpa_wrapper.ragged_paged_attention(
         queries=query,
         keys=key,
@@ -233,6 +241,10 @@ def build_dcp_kernels(
         envs.TPU_RPA_MASK_KV_NO_FILL
         and kv_layout is _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     )
+    skip_mixed_if_decode_only = envs.TPU_RPA_SKIP_MIXED_DECODE_ONLY
+    # The no-fill variant leaves the KV window unzeroed, so there is no fill
+    # to overlap.
+    overlap_kv_fill = envs.TPU_RPA_OVERLAP_KV_FILL and not mask_kv_no_fill
     cache_bkv_cap = envs.TPU_RPA_DCP_CACHE_BKV or None
     new_bkv_cap = envs.TPU_RPA_DCP_NEW_BKV or None
     base_key = (
@@ -248,6 +260,8 @@ def build_dcp_kernels(
         decode_query_size,
         skip_empty_prologue,
         mask_kv_no_fill,
+        skip_mixed_if_decode_only,
+        overlap_kv_fill,
     )
     cache_key = ("dcp_cache", *base_key, cache_bkv_cap)
     new_key = ("dcp_new", *base_key, new_bkv_cap)
@@ -271,6 +285,8 @@ def build_dcp_kernels(
             decode_bkv_cap=cache_bkv_cap,
             skip_empty_prologue=skip_empty_prologue,
             mask_kv_no_fill=mask_kv_no_fill,
+            skip_mixed_if_decode_only=skip_mixed_if_decode_only,
+            overlap_kv_fill=overlap_kv_fill,
         )
         cached_cache = _DCP_KERNEL_REGISTRY[cache_key] = _build_dcp_kernel_op(
             f"pallas::rpa_dcp_cache_{_alloc_instance_id()}", fn
@@ -290,6 +306,8 @@ def build_dcp_kernels(
             decode_bkv_cap=new_bkv_cap,
             skip_empty_prologue=skip_empty_prologue,
             mask_kv_no_fill=mask_kv_no_fill,
+            skip_mixed_if_decode_only=skip_mixed_if_decode_only,
+            overlap_kv_fill=overlap_kv_fill,
         )
         cached_new = _DCP_KERNEL_REGISTRY[new_key] = _build_dcp_kernel_op(
             f"pallas::rpa_dcp_new_{_alloc_instance_id()}", fn

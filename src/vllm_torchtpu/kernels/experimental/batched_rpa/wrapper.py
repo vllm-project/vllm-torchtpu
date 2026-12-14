@@ -524,6 +524,8 @@ def calculate_block_sizes(
         "decode_bkv_cap",
         "skip_empty_prologue",
         "zero_fill_kv_vmem",
+        "skip_mixed_if_decode_only",
+        "overlap_kv_fill",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -570,6 +572,8 @@ def ragged_paged_attention(
     decode_bkv_cap: int | None = None,
     skip_empty_prologue: bool = False,
     zero_fill_kv_vmem: bool = True,
+    skip_mixed_if_decode_only: bool = False,
+    overlap_kv_fill: bool = False,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -638,6 +642,11 @@ def ragged_paged_attention(
             batch.
         zero_fill_kv_vmem: Zero the KV VMEM window at the start of each kernel
             call. False requires HEAD_ALONG_SUBLANE with mask_invalid_v=True.
+        skip_mixed_if_decode_only: Run the mixed kernel and its schedule under
+            a conditional that skips both when every sequence is in the decode
+            segment (distribution[0] == distribution[2]).
+        overlap_kv_fill: Zero each KV VMEM slot just before its first fetch,
+            overlapped with the copies in flight, instead of all slots up front.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -859,6 +868,7 @@ def ragged_paged_attention(
             computer_cls=computer_cls,
             skip_empty_prologue=skip_empty_prologue,
             zero_fill_kv_vmem=zero_fill_kv_vmem,
+            overlap_kv_fill=overlap_kv_fill,
         )
         if return_lse:
             o_out, kv_out, lse_out = result
@@ -870,9 +880,19 @@ def ragged_paged_attention(
     o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
         configs.RpaCase.DECODE, q_hbm, kv_cache, lse_hbm_init
     )
-    o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
-        configs.RpaCase.MIXED, o_hbm_alias_q_hbm, kv_cache, lse_hbm
-    )
+    if skip_mixed_if_decode_only:
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm = jax.lax.cond(
+            distribution[0] < distribution[2],
+            lambda o, kv, lse: run_rpa_kernel(configs.RpaCase.MIXED, o, kv, lse),
+            lambda o, kv, lse: (o, kv, lse),
+            o_hbm_alias_q_hbm,
+            kv_cache,
+            lse_hbm,
+        )
+    else:
+        o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
+            configs.RpaCase.MIXED, o_hbm_alias_q_hbm, kv_cache, lse_hbm
+        )
 
     # before: [kv_heads, max_tokens, q_per_kv // q_packing, q_packing, d]
     o_hbm = prepare_outputs(o_hbm_alias_q_hbm)
