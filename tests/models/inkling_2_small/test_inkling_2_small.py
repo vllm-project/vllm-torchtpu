@@ -22,9 +22,11 @@ tests/models/inkling2_mini; this module reuses that module's host harness.
 
 import hashlib
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
+import jax.numpy as jnp
 import pytest
 import torch
 from vllm.config import (
@@ -52,6 +54,7 @@ from tests.models.inkling2_mini import reference_checkpoint as ref
 from tests.models.inkling2_mini import test_inkling2_mini as mini
 from tests.models.inkling_2_small import tiny_checkpoint as tiny
 from tests.runner import test_hma_subpage_packing as hma
+from vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel import get_kv_cache_shape
 from vllm_torchtpu.models import register_model_directories
 from vllm_torchtpu.models.inkling2_mini.ops import attention, sconv
 from vllm_torchtpu.models.inkling_2_small.config import TPUInkling2Config
@@ -196,6 +199,17 @@ def test_conv_state_shape_at_tp16(tmp_path):
 # --- Checkpoint layout and loading -------------------------------------------
 
 
+def test_fp8_kv_token_takes_the_bytes_of_a_bf16_one_at_tp16():
+    """One KV head per rank: K and V are 2 rows, padded to the packing (2 for
+    bf16, 4 for e4m3), so an fp8 cache saves no bytes at this layout."""
+
+    def token_bytes(dtype: jnp.dtype) -> int:
+        shape = get_kv_cache_shape(1, 1, 1, 128, dtype)
+        return math.prod(shape) * jnp.dtype(dtype).itemsize
+
+    assert token_bytes(jnp.float8_e4m3fn) == token_bytes(jnp.bfloat16) == 512
+
+
 def test_reference_layout_is_the_released_checkpoint():
     """The tiny checkpoint's `checkpoint_layout` at the released config names
     exactly the released text tensors, with their dtypes and shapes. The
@@ -280,10 +294,14 @@ def test_released_checkpoint_loads_into_every_parameter(build_model):
         assert layer.message_gates is None
 
 
-def test_every_layer_gets_its_own_kv_cache_and_conv_state(build_model, monkeypatch):
+@pytest.mark.parametrize("kv_dtype", [BF16, torch.float8_e4m3fn], ids=["auto", "fp8"])
+def test_every_layer_gets_its_own_kv_cache_and_conv_state(
+    build_model, monkeypatch, kv_dtype
+):
     """At TP16 the runner's KV-cache spec (on a tpu7x runner) has 48 attention
     caches (40 with a 1024-token window, 8 full; one KV head each) and 48
-    conv-state slots, each under its layer's index."""
+    conv-state slots, each under its layer's index. With one KV head per rank
+    an fp8 page holds as many bytes as a bf16 one: K and V pad to the packing."""
     _, vllm_config = build_model(
         RELEASED_TEXT_CONFIG, RELEASED_MXFP8_LAYERS, device="meta", tp=16
     )
@@ -292,7 +310,7 @@ def test_every_layer_gets_its_own_kv_cache_and_conv_state(build_model, monkeypat
     monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "0")
     get_chip_version.cache_clear()
     try:
-        manager = hma._make_manager(max_model_len=8192)
+        manager = hma._make_manager(kv_cache_dtype=kv_dtype, max_model_len=8192)
         cache_config = manager.runner.vllm_config.cache_config
         cache_config.mamba_block_size = 256
         cache_config.kv_cache_memory_bytes = 64 << 30  # no HBM to measure
@@ -308,6 +326,8 @@ def test_every_layer_gets_its_own_kv_cache_and_conv_state(build_model, monkeypat
     windows = [getattr(s, "sliding_window", None) for s in attn.values()]
     assert windows.count(1024) == 40 and windows.count(None) == 8
     assert {s.num_kv_heads for s in attn.values()} == {1}
+    assert {s.dtype for s in attn.values()} == {kv_dtype}
+    assert len({s.page_size_bytes for s in attn.values()}) == 1
     assert {s.shapes for s in conv.values()} == {((3, 2 * 128 + 2 * 4608),)}
     assert sorted(extract_layer_index(n) for n in attn) == list(range(48))
     assert sorted(extract_layer_index(n) for n in conv) == list(range(48))

@@ -34,6 +34,11 @@ in `hf_quant_config.json` (`quant_method: inkling2`), which
 path with the checkpoint's values; every other weight is bf16 (the router
 bias and attention-residual queries fp32).
 
+The fp8 KV cache is the serving standard this plan is measured under. With one
+KV head per rank, K and V pad to the e4m3 packing, so a page holds as many
+bytes as a bf16 one: at TP16 fp8 saves no HBM or bandwidth and only rounds the
+cached K and V (unscaled e4m3). `--kv-cache-dtype auto` serves bf16.
+
 Not supported: images (the vision tower is not loaded), MTP / speculative
 decoding (the bundled drafter is not loaded), prefix caching (the conv states
 live in per-request runner slots), LoRA, pipeline or context parallelism,
