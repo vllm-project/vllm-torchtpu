@@ -110,6 +110,15 @@ class SharedFeatures:
     # step-time regression.
     sampling_copies_whole: bool = False
 
+    # Runner: InputBatch stops rebuilding its device sampling metadata on
+    # every batch change. The TPU samplers read the CPU sampling tensors and
+    # min_tokens has its own tracker, so nothing reads it.
+    # Off by default: a sampler that reads the device sampling metadata would
+    # see stale values. TODO(DRZDONG): make it the default and remove this
+    # field once no TPU sampler path reads that metadata (checked by a CPU
+    # test over every sampler).
+    skip_device_sampling_metadata: bool = False
+
     # Runner (async spec decode, hybrid models): compute the post-verify mamba
     # read offsets of every group in one compiled program
     # (_update_read_offsets_compiled) instead of ~10 eager ops; the values
