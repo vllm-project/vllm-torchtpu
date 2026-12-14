@@ -1584,6 +1584,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 envs.TPU_SC_TOPK_COOP_V2,
                 envs.TPU_SC_TOPK_ONE_SUBCORE_CAPACITY,
                 envs.TPU_SC_TOPK_P1_SAMPLED_BOUND,
+                envs.TPU_SC_TOPK_LONG_ROW_SPLIT_P,
             ),
             build_op,
         )

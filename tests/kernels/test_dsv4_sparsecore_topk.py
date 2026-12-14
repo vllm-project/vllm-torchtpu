@@ -696,8 +696,8 @@ def test_scheduling_group_ids_do_not_change_the_selection(kind):
 
 
 # --------------------------------------------------------------------------- #
-# Decode-shaped calls with the P = 1 capacity: the sampled bound (module
-# docstring, 8).
+# Decode-shaped calls with the P = 1 capacity: the sampled bound and the long-row
+# split (module docstring, 8 and 9).
 # --------------------------------------------------------------------------- #
 # The DCP8 decode indexer's local top-k at max-model-len 1M: n = 131072 words per
 # rank, 4 rows per request (MTP 3). A request past 524,288 tokens has rows past
@@ -758,6 +758,9 @@ DECODE_CASES = [
     pytest.param(96, [800000, 31000, 1046528] + [90000] * 21, id="b96-two-long"),
     pytest.param(80, [570479] + [120000] * 16, id="b80-long-partial"),
     pytest.param(48, [3000, 100, 4096, 700000] * 3, id="b48-short-and-long"),
+    # 524,288 tokens: 3 of the request's 4 rows pass the capacity (a partial
+    # chunk at P = 8).
+    pytest.param(96, [524288, 150000] + [60000] * 22, id="b96-boundary"),
 ]
 
 
@@ -770,8 +773,11 @@ DECODE_CASES = [
     "variant",
     [
         dict(p1_sampled_bound=True),
+        dict(long_row_split_p=8),
+        dict(long_row_split_p=4),
+        dict(long_row_split_p=8, p1_sampled_bound=True),
     ],
-    ids=["sampled"],
+    ids=["sampled", "split8", "split4", "split8-sampled"],
 )
 def test_decode_capacity_variants_are_bitwise(b, contexts, kind, variant):
     """Same indices in the same order and the same keys as the default capacity
@@ -789,7 +795,7 @@ def test_decode_capacity_variants_are_bitwise(b, contexts, kind, variant):
             **kw,
         )
 
-    want = run(p1_sampled_bound=False)
+    want = run(p1_sampled_bound=False, long_row_split_p=0)
     assert _mismatch(scores, np.asarray(want[0]), 2048, row_lengths) is None
     for got, ref in zip(run(**variant), want):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))

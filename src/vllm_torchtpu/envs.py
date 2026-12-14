@@ -272,6 +272,7 @@ if TYPE_CHECKING:
     TPU_SC_TOPK_ONE_SUBCORE_CAPACITY: int = 0
     TPU_SC_TOPK_RUNTIME_P: bool = False
     TPU_SC_TOPK_P1_SAMPLED_BOUND: bool = False
+    TPU_SC_TOPK_LONG_ROW_SPLIT_P: int = 0
     TPU_SC_TOPK_SPREAD_PICK: bool = False
     TPU_DCP_INDEXER_SMALL_AG: bool = True
     TPU_DCP_INDEXER_A2A_SMALL_COLL: bool = False
@@ -2504,6 +2505,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of on the whole row (module docstring, 8). Bitwise identical.
     "TPU_SC_TOPK_P1_SAMPLED_BOUND": env_bool(
         "TPU_SC_TOPK_P1_SAMPLED_BOUND", default=False
+    ),
+    # With TPU_SC_TOPK_ONE_SUBCORE_CAPACITY: rows longer than the capacity run
+    # cooperatively at this P (2, 4 or 8) and the other rows at P = 1, instead
+    # of the whole call at P = 2 (`sparsecore_topk` module docstring, 9). One
+    # 570K-token request in a 24-request GLM-5.2 decode batch switches every
+    # row to P = 2. Ignored with TPU_SC_TOPK_RUNTIME_P. Bitwise identical. 0 = off.
+    "TPU_SC_TOPK_LONG_ROW_SPLIT_P": env_nonnegative_int(
+        "TPU_SC_TOPK_LONG_ROW_SPLIT_P", 0
     ),
     # sparsecore_topk_dcp: after each level's histogram exchange, every vector
     # subcore of the owner rank sums and picks the bucket of its share of the
