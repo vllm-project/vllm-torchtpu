@@ -28,6 +28,11 @@ other pool goes straight to vLLM's method, unless `VLLM_TPU_KV_ALLOC_ASCENDING`
 is set: then every pool's fresh blocks come back sorted by id (a bound pool's
 already do).
 
+`VLLM_TPU_KV_ALLOC_RUN_WINDOW=W` (W >= 1; 0 = off, the default) extends the
+run pick to every unbound pool: a request for n >= `RUN_MIN_BLOCKS` blocks
+takes them through `oldest_runs` among the oldest ceil(W * n) free blocks
+(implies the ascending order). Smaller requests just come back sorted.
+
 Why ascending order matters without a scan: vLLM frees a request's blocks tail
 first and pops new ones from the head of the free queue, so a run of
 consecutive ids freed together comes back reversed. A KV transfer into such
@@ -41,6 +46,7 @@ from __future__ import annotations
 
 import functools
 import itertools
+import math
 import weakref
 from typing import Any
 
@@ -54,6 +60,13 @@ DEFAULT_MAX_SCAN = 1024
 
 # VLLM_TPU_KV_ALLOC_ASCENDING, read once by `patch_block_pool`.
 _ascending = False
+
+# VLLM_TPU_KV_ALLOC_RUN_WINDOW, read once by `patch_block_pool` (0 = off).
+_run_window = 0.0
+
+# Below this a transfer is small enough that its DMA count does not matter
+# (VLLM_TPU_KV_ALLOC_RUN_WINDOW leaves such requests in vLLM's order, sorted).
+RUN_MIN_BLOCKS = 32
 
 # Pools bound by `install`, each with its (scan_factor, max_scan).
 _bound_pools: weakref.WeakKeyDictionary[Any, tuple[int, int]] = (
@@ -139,14 +152,26 @@ def patch_block_pool() -> None:
     # `oldest_runs` through it.
     from vllm.v1.core.block_pool import BlockPool
 
-    global _ascending
+    global _ascending, _run_window
     if BlockPool.__dict__.get("_tpu_contiguous_alloc_patch", False):
         return
     from vllm_torchtpu import envs
 
-    _ascending = bool(envs.VLLM_TPU_KV_ALLOC_ASCENDING)
+    window = float(envs.VLLM_TPU_KV_ALLOC_RUN_WINDOW)
+    if window and not (math.isfinite(window) and window >= 1):
+        raise ValueError(
+            f"VLLM_TPU_KV_ALLOC_RUN_WINDOW must be 0 (off) or >= 1, got {window}"
+        )
+    _run_window = window
+    # The run window implies the ascending order.
+    _ascending = bool(envs.VLLM_TPU_KV_ALLOC_ASCENDING) or bool(_run_window)
     if _ascending:
-        logger.info("contiguous_alloc: fresh KV blocks handed out by ascending id")
+        logger.info(
+            "contiguous_alloc: fresh KV blocks handed out by ascending id "
+            "(run window %s for >= %d blocks)",
+            _run_window or "off",
+            RUN_MIN_BLOCKS,
+        )
     pool_get_new_blocks = BlockPool.get_new_blocks
 
     @functools.wraps(pool_get_new_blocks)
@@ -162,6 +187,23 @@ def patch_block_pool() -> None:
                     queue.remove(b)
                 queue.prepend_n(chosen)
                 return pool_get_new_blocks(self, num_blocks)
+        elif (
+            bound is None
+            and _run_window
+            and RUN_MIN_BLOCKS <= num_blocks <= self.get_num_free_blocks()
+        ):
+            scan = min(
+                self.get_num_free_blocks(), math.ceil(_run_window * num_blocks)
+            )
+            queue = self.free_block_queue
+            chosen = oldest_runs(queue, num_blocks, scan)
+            if chosen is not None:
+                for b in chosen:
+                    queue.remove(b)
+                queue.prepend_n(chosen)
+                blocks = pool_get_new_blocks(self, num_blocks)
+                blocks.sort(key=lambda b: b.block_id)
+                return blocks
         blocks = pool_get_new_blocks(self, num_blocks)
         if _ascending:
             blocks.sort(key=lambda b: b.block_id)

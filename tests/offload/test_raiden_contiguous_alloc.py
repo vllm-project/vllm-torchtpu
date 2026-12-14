@@ -230,3 +230,67 @@ def test_ascending_leaves_a_bound_pool_to_oldest_runs(monkeypatch):
 )
 def test_ascending_runs_counts_maximal_ascending_runs(ids, runs):
     assert contiguous_alloc.ascending_runs(ids) == runs
+
+
+# ---------------------------------------------------------------------------
+# VLLM_TPU_KV_ALLOC_RUN_WINDOW: big requests on unbound pools take runs.
+# ---------------------------------------------------------------------------
+
+
+def test_run_window_is_off_by_default_and_compile_ignored():
+    assert envs.VLLM_TPU_KV_ALLOC_RUN_WINDOW == 0.0
+    assert "VLLM_TPU_KV_ALLOC_RUN_WINDOW" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+
+def _big_pool():
+    return BlockPool(num_gpu_blocks=256, enable_caching=True, hash_block_size=16)
+
+
+def _interleave(pool, n):
+    """Free blocks 1..n odd ids first, then even. Empty blocks go back to the
+    head of the free queue, so the oldest n/2 are the odd ids: one-block runs."""
+    blocks = pool.get_new_blocks(n)
+    by_id = {b.block_id: b for b in blocks}
+    odd = [by_id[i] for i in range(1, n + 1, 2)]
+    even = [by_id[i] for i in range(2, n + 1, 2)]
+    pool.free_blocks(odd + even)
+
+
+@pytest.mark.parametrize("window", [0.0, 2.0])
+def test_run_window_takes_runs_for_big_requests(monkeypatch, window):
+    contiguous_alloc.patch_block_pool()
+    monkeypatch.setattr(contiguous_alloc, "_run_window", window)
+    monkeypatch.setattr(contiguous_alloc, "_ascending", bool(window))
+    pool = _big_pool()
+    n = contiguous_alloc.RUN_MIN_BLOCKS
+    _interleave(pool, 2 * n)
+    ids = [b.block_id for b in pool.get_new_blocks(n)]
+    runs = contiguous_alloc.ascending_runs(ids)
+    if window:
+        # The 2n oldest hold every id 1..2n: one run.
+        assert ids == sorted(ids)
+        assert runs == 1
+    else:
+        assert runs == n  # the oldest n are all odd: one-block runs
+
+
+def test_run_window_leaves_small_requests_to_the_oldest_blocks(monkeypatch):
+    contiguous_alloc.patch_block_pool()
+    monkeypatch.setattr(contiguous_alloc, "_run_window", 2.0)
+    monkeypatch.setattr(contiguous_alloc, "_ascending", True)
+    pool = _big_pool()
+    _interleave(pool, 2 * contiguous_alloc.RUN_MIN_BLOCKS)
+    n = contiguous_alloc.RUN_MIN_BLOCKS - 1
+    oldest = [
+        b.block_id for b in list(pool.free_block_queue.iter_blocks_after(None))[:n]
+    ]
+    got = [b.block_id for b in pool.get_new_blocks(n)]
+    assert got == sorted(oldest)
+
+
+@pytest.mark.parametrize("bad", ["0.5", "nan", "-1"])
+def test_run_window_rejects_values_below_one(monkeypatch, bad):
+    monkeypatch.setenv("VLLM_TPU_KV_ALLOC_RUN_WINDOW", bad)
+    monkeypatch.delattr(BlockPool, "_tpu_contiguous_alloc_patch", raising=False)
+    with pytest.raises(ValueError, match="RUN_WINDOW"):
+        contiguous_alloc.patch_block_pool()
