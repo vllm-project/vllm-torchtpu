@@ -122,6 +122,7 @@ class _Plan:
         "nw",
         "ndt_b",
         "ndt_l",
+        "full_bucket",
         "md_cache",
         "md_key",
         "md_tmpl",
@@ -223,7 +224,11 @@ def _cached(runner: Any, so: Any, p: _Plan) -> bool:
     np.add(nc, p.nsched, out=runner.seq_lens_np[:n])
     runner._check_attention_schedule(n, p.nsched, p.nd, p.use_max)
     mgr = runner.spec_decode_manager
-    if mgr._meta_cache is not p.md_cache or mgr._meta_cache_key is not p.md_key:
+    if (
+        getattr(runner, "_w0_e_step", False) != p.full_bucket
+        or mgr._meta_cache is not p.md_cache
+        or mgr._meta_cache_key is not p.md_key
+    ):
         return False
     spec = so.scheduled_spec_decode_tokens
     if (
@@ -314,10 +319,17 @@ def _full(
     mgr = runner.spec_decode_manager
     p.ndt_b = ndt.tobytes()
     p.ndt_l = ndt.tolist()
-    if mgr._meta_cache is None or mgr._meta_cache_key != (
+    full_bucket = getattr(runner, "_w0_e_step", False)
+    p.full_bucket = full_bucket
+    base_key = (
         p.ndt_b,
         qsl[1 : n + 1].tobytes(),
         p.padded_num_reqs,
+    )
+    ck = mgr._meta_cache_key
+    if mgr._meta_cache is None or (
+        ck != (*base_key, full_bucket)
+        and not (not full_bucket and ck == base_key)
     ):
         return _no("spec")
     m = p.md_cache = mgr._meta_cache

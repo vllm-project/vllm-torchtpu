@@ -442,6 +442,71 @@ def test_short_refuses_each_change(env, name, arm):
     assert {4, 5, 6, 7, 8, 9} <= short, sorted(short)
 
 
+@pytest.mark.parametrize("arm", ["short", "alone"])
+def test_w0_e_step_4tuple_flips_and_3tuple_mock_compat(env, arm):
+    """4-tuple SpeculativeDecodingManager._meta_cache_key hits pshort.short at
+    steady state under both _w0_e_step=False and _w0_e_step=True, refuses with
+    why_spec on False->True and True->False flips with exact stock parity, and
+    preserves 3-tuple mock _meta_cache_key compatibility when _w0_e_step=False."""
+
+    def flip_hook(sim):
+        r = sim.r
+        if sim.n == 0:
+            r._w0_e_step = False
+            r._w0_e_bucket = (256, 256 // H.STRIDE)
+        elif sim.n == 6:
+            r._w0_e_step = True
+        elif sim.n == 12:
+            r._w0_e_step = False
+
+    target_arm = SHORT if arm == "short" else PSA
+    b, _, _, t, tsim, c, ln = pair(
+        env,
+        BASE,
+        target_arm,
+        SHAPES["s11_served"],
+        20,
+        seed=4,
+        rand=False,
+        on_step=flip_hook,
+    )
+    assert S.first_difference(b, t, skip=S.SKIPPED_MIRRORS) is None
+    assert len(tsim.r.spec_decode_manager._meta_cache_key) == 4
+    assert per_step(ln, "pshort", "why_spec") == {7, 13}, c
+    assert per_step(ln, "pshort", "short") == (set(range(2, 21)) - {7, 13}), c
+
+    def stock_flip_only(sim, call, so, start, nd, nw):
+        r = sim.r
+        if sim.n == 6:
+            r._w0_e_step = True
+            r._w0_e_bucket = (256, 256 // H.STRIDE)
+        return call(so, start, nd, nw)
+
+    def mock_3tuple_around(sim, call, so, start, nd, nw):
+        r = sim.r
+        if sim.n == 1:
+            ck = r.spec_decode_manager._meta_cache_key
+            assert ck is not None and len(ck) == 4
+            r.spec_decode_manager._meta_cache_key = ck[:3]
+        elif sim.n == 6:
+            r._w0_e_step = True
+            r._w0_e_bucket = (256, 256 // H.STRIDE)
+        return call(so, start, nd, nw)
+
+    env.lever(BASE)
+    b3, _ = S.run_stream(
+        SHAPES["s11_served"], 10, seed=4, rand=False, around=stock_flip_only
+    )
+    env.lever(target_arm)
+    t3, _ = S.run_stream(
+        SHAPES["s11_served"], 10, seed=4, rand=False, around=mock_3tuple_around
+    )
+    c3, ln3 = counts(), list(env.lnotes)
+    assert S.first_difference(b3, t3, skip=S.SKIPPED_MIRRORS) is None
+    assert per_step(ln3, "pshort", "why_spec") == {7}, c3
+    assert per_step(ln3, "pshort", "short") == (set(range(2, 11)) - {7}), c3
+
+
 def test_check_verdict_is_refused_even_when_the_epoch_survives(env):
     """STEADY CHECK steps (VLLM_TPU_L6_STEADY_STEP_CHECK=4), with STEADY patched to
     keep its cache object across a passing check: neither the lean test nor the
