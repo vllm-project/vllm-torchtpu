@@ -15,9 +15,12 @@
 (TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING).
 
 Without the flag every GLM pool hints 0 and tpu-sync keeps each storage on
-the full host mirror. With it, a GLM producer that is a TP1 / PCP1 / DCP1
-pipeline stage hints every GLM pool ceil(max_model_len / block_size) pages
-(4,096 at 1,048,576 / 256), any other engine refuses to start, and a stage
+the full host mirror, except on a PP x DCP producer stage, which bounds its
+GLM pools at one page per scheduler block either way. With it, a GLM
+producer that is a TP1 / PCP1 / DCP1 pipeline stage hints every GLM pool
+ceil(max_model_len / block_size) pages (4,096 at 1,048,576 / 256), a
+TP == DCP stage ceil(max_model_len / (block_size * dcp)) (2,048 at DCP2),
+any other engine refuses to start, and a stage
 refuses to boot unless tpu-sync reports every storage bounded at
 leases x 4,096 pages of its own stride. The manifests are the GLM-5.2 PP8
 stage manifests of test_glm_pool_tags_per_stage.py (22 and 23 pools, one
@@ -497,11 +500,15 @@ def test_a_tp_eq_dcp_glm_pipeline_producer_starts_with_the_flag(dcp):
         assert worker._glm_producer_staging_pages() == HINT // dcp
 
 
-def test_a_tp_eq_dcp_stage_rounds_its_hint_up():
+@pytest.mark.parametrize(("dcp", "pages"), [(2, 10), (4, 5)])
+def test_a_tp_eq_dcp_stage_rounds_its_hint_up(dcp, pages):
+    # 4700 tokens are 19 pages of 256 (an odd count), so rounding the page
+    # count down by dcp would give 9 at DCP2 and 4 at DCP4, one page short of
+    # ceil(4700 / 512) = 10 and ceil(4700 / 1024) = 5.
     with _env():
-        worker = _worker(pp_size=4, tp_size=2, dcp_size=2, max_model_len=5000)
-        # ceil(5000 / (256 * 2)) = 10
-        assert worker._glm_producer_staging_pages() == 10
+        worker = _worker(pp_size=4, tp_size=dcp, dcp_size=dcp, max_model_len=4700)
+        assert worker._max_request_blocks() == 19
+        assert worker._glm_producer_staging_pages() == pages
 
 
 def test_off_its_scope_the_hint_is_zero_and_says_so_once():

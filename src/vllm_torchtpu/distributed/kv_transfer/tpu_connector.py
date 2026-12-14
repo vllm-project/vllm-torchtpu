@@ -787,6 +787,25 @@ def _validate_glm_seq_along_lane_interleave(vllm_config: VllmConfig) -> None:
         )
 
 
+def _validate_glm_pp_dcp_producer_interleave(vllm_config: VllmConfig) -> None:
+    """A Raiden GLM PP x DCP producer ships whole pages, so it needs
+    interleave == block size at launch.
+
+    The worker's admission (`_glm_pp_dcp_producer_topology`) checks the same,
+    but vLLM raises the worker's interleave to the block size under a KV
+    connector after the model is built, while the kernels keep the launch
+    value. The scheduler keeps the launch value too, so it checks here.
+    """
+    page_tokens = int(vllm_config.cache_config.block_size)
+    interleave = int(vllm_config.parallel_config.cp_kv_cache_interleave_size)
+    if interleave != page_tokens:
+        raise ValueError(
+            "A Raiden GLM PP x DCP producer ships whole pages: launch the "
+            "prefill with --cp-kv-cache-interleave-size equal to the block "
+            f"size {page_tokens}, got {interleave}"
+        )
+
+
 def _glm_indexer_layout_name(vllm_config: VllmConfig) -> str:
     """The GLM indexer K cache layout as named in kv_transfer_params."""
     if _glm_indexer_seq_along_lane(vllm_config):
@@ -1644,6 +1663,14 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             and _glm_indexer_seq_along_lane(vllm_config)
         ):
             _validate_glm_seq_along_lane_interleave(vllm_config)
+        if (
+            self.is_producer
+            and _use_raiden_stage3_transport()
+            and _use_raiden_glm_admission()
+            and not _raiden_glm_dcp_identity()
+            and _pipeline_stage_dcp_size(vllm_config) > 1
+        ):
+            _validate_glm_pp_dcp_producer_interleave(vllm_config)
         self._stage3_prefix_aware_load_enabled = (
             stage3_consumer and _prefix_aware_load_enabled()
         )
@@ -3533,7 +3560,7 @@ class TPURaidenConnectorWorker:
         """Admits a SEQ_ALONG_LANE indexer cache on a DCP engine outside DCP
         identity only as a decode.
 
-        Its producer is a pipeline TP1 prefill
+        Its producer is a pipeline prefill, TP1 or TP == DCP per stage
         (`_validate_glm_seq_along_lane_producer`). The decode's interleave is
         checked by the scheduler (`_validate_glm_seq_along_lane_interleave`):
         by now vLLM has set this worker's copy to the block size, after the
@@ -7567,15 +7594,12 @@ class TPURaidenConnectorWorker:
     def _construct_raiden_transfer_engine(
         self, kv_caches: list[Any], *, num_slots: int | None = None
     ) -> "KVCacheManager":
-        max_blocks = self._max_request_blocks()
         # Under DCP a rank holds 1/dcp of every request's tokens, so a request
         # spans at most ceil(max_model_len / (block_size * dcp)) of its blocks.
         # Sizing for the whole request reserved dcp x the host memory per
         # storage: at 1M tokens and DCP16 a full-mirror GLM storage covered
         # 4096 blocks instead of its ~2,100-block pool (~27 GB more per rank).
-        dcp = int(self.vllm_config.parallel_config.decode_context_parallel_size or 1)
-        if dcp > 1:
-            max_blocks = max(1, -(-max_blocks // dcp))
+        max_blocks = self._dcp_request_pages()
         if num_slots is None:
             num_slots = self._num_raiden_slots(max_blocks)
         stage3_enabled = self._raiden_stage3_enabled()
@@ -7693,6 +7717,15 @@ class TPURaidenConnectorWorker:
         max_model_len = self.vllm_config.model_config.max_model_len
         return max(1, (max_model_len + block_size - 1) // block_size)
 
+    def _dcp_request_pages(self) -> int:
+        """Pages a max-length request holds on one DCP rank: the rank keeps one
+        page per scheduler block of block_size * dcp tokens, so
+        ceil(max_model_len / (block_size * dcp)); without DCP, every page."""
+        dcp = int(self.vllm_config.parallel_config.decode_context_parallel_size or 1)
+        block_tokens = int(self.vllm_config.cache_config.block_size) * max(dcp, 1)
+        max_model_len = int(self.vllm_config.model_config.max_model_len)
+        return max(1, (max_model_len + block_tokens - 1) // block_tokens)
+
     def _glm_producer_bounded_staging_scope_errors(self) -> list[str]:
         """Why this engine is outside TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING's
         scope; empty inside it.
@@ -7764,9 +7797,10 @@ class TPURaidenConnectorWorker:
         carries more than ceil(max_model_len / block_size) of them (the block
         table is trimmed to the request's tokens), so one lease of that many
         pages holds any single transfer. A TP == DCP stage rank holds one page
-        per scheduler block of block_size * dcp tokens, so it needs
-        ceil(max_model_len / (block_size * dcp)), and leases transfers in flight take
-        leases x that many pages of each GLM storage. Without the flag, and on
+        per scheduler block of block_size * dcp tokens, so its lease holds
+        ceil(max_model_len / (block_size * dcp)) pages (`_dcp_request_pages`).
+        Leases transfers in flight take leases x that many pages of each GLM
+        storage. Without the flag, and on
         any engine outside its scope (refused at worker init, so only a
         partly built worker gets here), GLM pools keep the full host mirror;
         the latter says so once.
@@ -7784,12 +7818,8 @@ class TPURaidenConnectorWorker:
                     "; ".join(errors),
                 )
             return 0
-        dcp_size = _pipeline_stage_dcp_size(self.vllm_config)
-        if dcp_size > 1:
-            block_tokens = int(self.vllm_config.cache_config.block_size) * dcp_size
-            max_model_len = int(self.vllm_config.model_config.max_model_len)
-            return max(1, (max_model_len + block_tokens - 1) // block_tokens)
-        return self._max_request_blocks()
+        # A TP1 / DCP1 stage has dcp 1 here, so this is _max_request_blocks.
+        return self._dcp_request_pages()
 
     def _raiden_staging_blocks_per_pool(
         self, manifest: Any, kv_cache_groups: Any
@@ -7836,14 +7866,7 @@ class TPURaidenConnectorWorker:
             _raiden_glm_dcp_identity()
             or (self.is_producer and _pipeline_stage_dcp_size(self.vllm_config) > 1)
         ):
-            dcp_size = int(
-                self.vllm_config.parallel_config.decode_context_parallel_size
-            )
-            block_tokens = int(self.vllm_config.cache_config.block_size) * max(
-                dcp_size, 1
-            )
-            max_model_len = int(self.vllm_config.model_config.max_model_len)
-            glm_pages = max(1, (max_model_len + block_tokens - 1) // block_tokens)
+            glm_pages = self._dcp_request_pages()
         glm_tags = (rpm.TAG_MLA_NOPE, rpm.TAG_MLA_ROPE, rpm.TAG_DSA_IDX)
         # storage -> {block table: blocks one transfer touches from it}
         tables_by_storage: dict[int, dict[Any, int]] = {}
@@ -8017,7 +8040,7 @@ class TPURaidenConnectorWorker:
             fit = (pages - 1) // hint
             raise ValueError(
                 f"{flag}: TPU_RAIDEN_POOL_STAGING_LEASES={leases} x {hint} pages "
-                f"(ceil(max_model_len / block_size)) = {leases * hint} pages per "
+                f"per max-length transfer = {leases * hint} pages per "
                 f"storage, at or over the KV pool's {pages} pages, so tpu_sync "
                 "would keep the full host mirror; "
                 + (

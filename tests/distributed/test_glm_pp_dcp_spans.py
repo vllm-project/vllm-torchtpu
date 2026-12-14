@@ -290,7 +290,9 @@ def test_transfer_rank_is_stage_major_over_the_stage_dcp_ranks(stage, tp_rank, u
 
 def test_parallelism_and_completion_count_cover_every_stage_rank():
     worker = _pp_dcp_worker()
-    cfg = _make_vllm_config(is_producer=True, pp_size=8, tp_size=2)
+    cfg = _make_vllm_config(
+        is_producer=True, pp_size=8, tp_size=2, block_size=256, interleave_size=256
+    )
     cfg.parallel_config.decode_context_parallel_size = 2
     with _env():
         worker._validate_stage3_transfer_parallelism(16)
@@ -446,3 +448,19 @@ def test_scheduler_refuses_a_pp_dcp_parallelism_without_the_stage_dcp():
     producer = _pp_dcp_scheduler()
     with _publish_env(8), pytest.raises(ValueError, match="PP \\* PCP \\* DCP"):
         producer.request_finished(_finished_request(), list(range(100, 110)))
+
+
+@pytest.mark.parametrize(("interleave", "message"), [(256, None), (64, "256, got 64")])
+def test_scheduler_checks_a_pp_dcp_producer_launch_interleave(interleave, message):
+    """vLLM raises the worker's interleave to the block size after the model is
+    built, so the worker's admission cannot see a sub-page launch value; the
+    scheduler, which keeps it, refuses one."""
+    cfg = _make_vllm_config(is_producer=True, pp_size=8, tp_size=2, block_size=256)
+    cfg.parallel_config.decode_context_parallel_size = 2
+    cfg.parallel_config.cp_kv_cache_interleave_size = interleave
+    with _env():
+        if message is None:
+            TPURaidenConnectorScheduler(cfg)
+        else:
+            with pytest.raises(ValueError, match=message):
+                TPURaidenConnectorScheduler(cfg)

@@ -13,7 +13,8 @@
 # limitations under the License.
 """GLM pipeline prefill -> TP/DCP decode with the SEQ_ALONG_LANE indexer cache.
 
-A pipeline TP1 prefill feeds a TP/DCP decode. At interleave == block size
+A pipeline prefill, TP1 or TP == DCP per stage, feeds a TP/DCP decode. At
+interleave == block size
 every indexer page belongs to one decode rank and ships whole. The pages are
 written by the indexer cache writer's XLA golden, lowered by the pipeline
 stage worker's span registration, replayed through test_glm_dcp_spans's
@@ -22,8 +23,9 @@ writes at the decode's own DCP (page, slot) addressing
 (`get_dcp_page_and_slot`, the address map of `coalesced_kv_append_dcp`); the
 reader's `cp_local_to_global` must find every token's record where the
 transfer left it. Also: the decode admits the layout only when launched at
-interleave == block size, the producer only as a pipeline TP1 stage whose
-DCP destination interleave is the block size, a packed-row
+interleave == block size, the producer only as a pipeline stage (TP1, or
+TP == DCP at interleave == block size) whose DCP destination interleave is
+the block size, a packed-row
 (HEAD_ALONG_SUBLANE) peer is refused by the layout fingerprint and by the
 transfer parameters, and the fingerprint payload matches a literal the
 decode tree's test asserts as well. The MLA caches use the SparseCore
@@ -456,7 +458,7 @@ def test_sal_page_never_splits_below_a_whole_page_interleave(interleave):
 
 # ---------------------------------------------------------------------------
 # Admission: a DCP decode launched at interleave == block size, and the
-# pipeline TP1 producer feeding it whole pages.
+# pipeline producer (TP1, or TP == DCP per stage) feeding it whole pages.
 # ---------------------------------------------------------------------------
 
 
@@ -476,7 +478,7 @@ class _ManifestBuilt(Exception):
         ("pp_producer", None),
         # A PP x DCP stage at interleave == block holds and ships whole pages.
         ("pp_dcp_producer", None),
-        ("pp_dcp_producer_interleave_128", "below whole-page interleave"),
+        ("pp_dcp_producer_interleave_128", "ships whole pages only"),
     ],
 )
 def test_glm_worker_admits_sal_only_on_a_dcp_decode_and_its_pp_producer(
@@ -489,7 +491,7 @@ def test_glm_worker_admits_sal_only_on_a_dcp_decode_and_its_pp_producer(
             tp_rank=0, tp_size=1, is_producer=False, block_size=PAGE
         ),
         "pp_producer": _pp_producer,
-        "pp_dcp_producer": lambda: _pp_dcp_producer(),
+        "pp_dcp_producer": _pp_dcp_producer,
         "pp_dcp_producer_interleave_128": lambda: _pp_dcp_producer(
             interleave=128, dst_interleave=128
         ),

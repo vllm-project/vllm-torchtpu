@@ -2535,8 +2535,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_RAIDEN_POOL_STAGING_LEASES", 8
     ),
     # Bounded host staging for the GLM pools of a Raiden GLM producer that is
-    # a TP1 / PCP1 / DCP1 pipeline stage: each GLM storage gets an arena of
-    # TPU_RAIDEN_POOL_STAGING_LEASES x ceil(max_model_len / block_size) pages
+    # a pipeline stage with PCP 1 and either TP1 / DCP1 or TP == DCP: each GLM
+    # storage gets an arena of TPU_RAIDEN_POOL_STAGING_LEASES x
+    # ceil(max_model_len / (block_size * dcp)) pages (dcp 1 on a TP1 stage)
     # instead of the full host mirror of its device pool; that many pages
     # must stay below the pool's (the default 8 leases are too many at 1M
     # context). Any other Raiden connector worker with it set refuses to
