@@ -624,15 +624,9 @@ def max_useful_bq_sz(total_q_tokens: int, mxu_column_size: int) -> int:
     return max(mxu_column_size, utils.align_to(total_q_tokens, mxu_column_size))
 
 
-# Prefill/mixed tiles (bq, bq_c, bkv, batch) tuned for one layer shape on one
-# chip: (chip, q heads, KV heads, head_dim, KV dtype) per device. The heuristic
-# grows bq and bkv together, so with many q heads per KV head (32 q / 2 KV
-# heads on a PP=8 stage of Qwen3.5-397B) VMEM stops both at 256 and every
-# 256-key block pays a full accumulator rescale. A 1024-key block with a small
-# q sub-chunk fits: 256,32,1024,1 ran the prefill kernel ~20% faster at 87K
-# context (standalone kernel benchmark, TPU7x), and 256,16,1024,1 cut the PP8
-# prefill engine step a further 4.8% (137.5 -> 130.9 ms) with GSM8K at 97.80%.
-# TpuInfo types its chip_version as jax's ChipVersion base class, hence object.
+# Prefill/mixed tiles (bq, bq_c, bkv, batch) measured for one layer shape per
+# device: (chip, q heads, KV heads, head_dim, KV dtype). TpuInfo types its
+# chip_version as jax's ChipVersion base class, hence object.
 _TUNED_PREFILL_TILES: dict[
     tuple[object, int, int, int, jnp.dtype], tuple[int, int, int, int]
 ] = {
@@ -643,10 +637,8 @@ _TUNED_PREFILL_TILES: dict[
         1,
     ),
 }
-# Layer shapes that keep the heuristic's prefill/mixed tiles, listed so that
-# the miss log names only shapes nobody has looked at: the decode legs of
-# Qwen3.5-397B on TPU7x (16 q / 1 KV head with DP4 x TP2, 4 q / 1 KV head with
-# TP8 and DCP4) were measured with the heuristic's tiles.
+# Layer shapes measured with the heuristic's prefill/mixed tiles, so that a
+# table miss logs only shapes nobody has measured.
 _HEURISTIC_PREFILL_SHAPES = frozenset(
     {
         (pltpu.ChipVersion.TPU_7X, 16, 1, 256, jnp.dtype(jnp.float8_e4m3fn)),
@@ -663,15 +655,9 @@ def tuned_prefill_block_sizes(
     *,
     fits: Callable[[configs.BlockSizes], bool],
 ) -> configs.BlockSizes:
-    """The prefill tiles from `_TUNED_PREFILL_TILES` for this chip and layer
-    shape, or `default` (the heuristic's). Applied with ``tuned_tiles`` only.
-
-    bq is clamped to the aligned token count as the heuristic does, and bq_c
-    to a divisor of bq. A shape the table does not list takes `default` and
-    logs its key once, unless `_HEURISTIC_PREFILL_SHAPES` lists it. A page
-    size that does not divide the table's bkv and tiles that do not pass
-    `fits` (the VMEM check) each take `default` and log it once.
-    """
+    """`_TUNED_PREFILL_TILES`'s tiles for this layer, with bq clamped as the
+    heuristic clamps it, or `default`; every fallback logs once, except a miss
+    on a `_HEURISTIC_PREFILL_SHAPES` shape."""
     key = (
         tpu_info.chip_version,
         model_cfgs.num_q_heads,

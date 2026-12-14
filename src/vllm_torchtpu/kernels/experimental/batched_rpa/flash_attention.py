@@ -57,16 +57,9 @@ def static_pv(cfgs: configs.RpaConfigs) -> bool:
 
 
 def decode_exp2(cfgs: configs.RpaConfigs) -> bool:
-    """Whether this kernel's softmax runs in base 2 (`ServingConfigs.decode_exp2`).
-
-    Softmax is invariant to the base change in exact arithmetic. Where the
-    scale is folded into q, log2(e) * sm_scale is cast to q's dtype and
-    q * scale is rounded again: for a bf16 q at head_dim 256 the scale
-    0.09016844 becomes 0.09033203, so the scores are scaled 0.18% more than
-    on the base-e path. On the f32 score multiply (no fold) only the last
-    bits change. Off for calls that return the LSE or use soft_cap; the
-    wrapper logs each once.
-    """
+    """Whether this kernel's softmax runs in base 2: `ServingConfigs.decode_exp2`
+    in DECODE, without soft_cap or a returned LSE (whose callers merge in
+    natural log)."""
     return (
         cfgs.serve.decode_exp2
         and cfgs.mode == configs.RpaCase.DECODE
@@ -76,14 +69,9 @@ def decode_exp2(cfgs: configs.RpaConfigs) -> bool:
 
 
 def p_prescaled(cfgs: configs.RpaConfigs) -> bool:
-    """Whether the softmax weights leave the exponential already times P_SCALE.
-
-    With the base-2 decode softmax and the static fp8 PV, log2(P_SCALE) is
-    added to the scores minus the row max before the exponential, so the
-    weights, l and the accumulator all carry the factor and the separate
-    multiply of the weights (and of l in `calculate_and_store_out`) is not
-    needed.
-    """
+    """Whether the weights leave the exponential already times P_SCALE: with the
+    base-2 decode softmax and the static fp8 PV, log2(P_SCALE) is added to the
+    scores minus the row max, so l and the accumulator carry the factor too."""
     return decode_exp2(cfgs) and static_pv(cfgs)
 
 
