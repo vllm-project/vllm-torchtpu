@@ -24,15 +24,30 @@ ARCHITECTURES = (
     "MiniMaxM3SparseForConditionalGeneration",
 )
 _MODEL = "vllm_torchtpu.models.minimax_m3.model:MiniMaxM3SparseForCausalLM"
+_SWIGLUOAI_PATCH_TARGET = (
+    "vllm_torchtpu.models.minimax_m3.patch:maybe_patch_swigluoai_uninterleave"
+)
 
 
 def register() -> None:
-    """Register the MiniMax M3 architectures and their config hook."""
+    """Register the MiniMax M3 architectures, their config hook and patch."""
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
+    from vllm_torchtpu import patch_registry
     from vllm_torchtpu.models.minimax_m3.config import TPUMiniMaxM3Config
 
     for arch in ARCHITECTURES:
         ModelRegistry.register_model(arch, _MODEL)
         MODELS_CONFIG_MAP[arch] = TPUMiniMaxM3Config
+
+    if not any(p.target == _SWIGLUOAI_PATCH_TARGET for p in patch_registry.PATCHES):
+        patch = patch_registry.Patch(
+            _SWIGLUOAI_PATCH_TARGET,
+            ("platform_activation", "model_load"),
+            model_config=True,
+        )
+        # `apply()` reads the module's PATCHES on every call. The shared
+        # literal is inferred as a fixed-length tuple, hence the ignore.
+        patches = (*patch_registry.PATCHES, patch)
+        patch_registry.PATCHES = patches  # pyrefly: ignore[bad-assignment]

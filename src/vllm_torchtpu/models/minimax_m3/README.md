@@ -13,12 +13,22 @@ Only the text model is served; the vision tower's weights are skipped.
 
 ## Directory Layout
 
-- `__init__.py`: import-free `register()` (architectures and config hook).
+- `__init__.py`: import-free `register()` (architectures, config hook and the
+  swigluoai_uninterleave patch).
 - `config.py`: the text-config fields under both config schemas (the
   checkpoint's and transformers' `MiniMaxM3VLTextConfig`) and the config
   hook that refuses unsupported settings.
 - `model.py`: decoder layers, dense SwiGLU-OAI MLPs, sigmoid-routed MoE with
-  a shared expert (vLLM's fused MoE layer).
+  a shared expert (vLLM's fused MoE layer); its w13 is `[all gates; all ups]`
+  (`activation="swigluoai_uninterleave"`), unlike gpt-oss's interleaved
+  layout.
+- `adapter/quantization.py`, `patch.py`: the unquantized MoE kernel's
+  `swigluoai_uninterleave` handling, installed only for this architecture
+  (`patch.py`, via `register()`) so the shared
+  `layers/adapter/quantization/unquantized.py` stays unmodified for every
+  other model. Lives under `adapter/` (not loose in the directory) so the TPU
+  compile-cache key, which hashes `kernels/`, `ops/` and `adapter/` under
+  every model directory, covers it.
 - `attention.py`: per-head Gemma QK norm, partial NeoX RoPE and, on sparse
   layers, the lightning indexer.
 - `kernels/msa.py`: MiniMax Sparse Attention (top-k block selection and
