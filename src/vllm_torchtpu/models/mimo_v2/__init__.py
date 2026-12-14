@@ -14,13 +14,36 @@
 """MiMo-V2 (MiMoV2ForCausalLM): the MiMo-V2.x Flash and Pro text backbone."""
 
 _MODEL = "vllm_torchtpu.models.mimo_v2.model:MiMoV2ForCausalLM"
+# vLLM renames MiMoV2ForCausalLM to MiMoV2OmniForCausalLM when the config
+# has a vision_config (MimoV2ModelArchConfigConvertor); serve the omni
+# checkpoints' text backbone under both names.
+ARCHITECTURES = ("MiMoV2ForCausalLM", "MiMoV2OmniForCausalLM")
+# `patch.py`'s fp8 store_dtype=mxfp4 support, declared here so the directory
+# owns its registration.
+_PATCH_TARGET = "vllm_torchtpu.models.mimo_v2.patch:maybe_patch_mimo_v2"
 
 
 def register() -> None:
+    """Register the model, and add `patch.py`'s callback to the TPU patch
+    registry once per process.
+
+    It runs at plugin load, before the `platform_activation` and `model_load`
+    stages that apply the callback; `patch_registry` imports only the standard
+    library.
+    """
     from vllm.model_executor.models import ModelRegistry
 
-    # vLLM renames MiMoV2ForCausalLM to MiMoV2OmniForCausalLM when the config
-    # has a vision_config (MimoV2ModelArchConfigConvertor); serve the omni
-    # checkpoints' text backbone under both names.
-    for architecture in ("MiMoV2ForCausalLM", "MiMoV2OmniForCausalLM"):
+    from vllm_torchtpu import patch_registry
+
+    for architecture in ARCHITECTURES:
         ModelRegistry.register_model(architecture, _MODEL)
+
+    if any(p.target == _PATCH_TARGET for p in patch_registry.PATCHES):
+        return
+    patch = patch_registry.Patch(
+        _PATCH_TARGET, ("platform_activation", "model_load"), model_config=True
+    )
+    # `apply()` reads the module's PATCHES on every call. The shared literal is
+    # inferred as a fixed-length tuple, hence the ignore.
+    patches = (*patch_registry.PATCHES, patch)
+    patch_registry.PATCHES = patches  # pyrefly: ignore[bad-assignment]

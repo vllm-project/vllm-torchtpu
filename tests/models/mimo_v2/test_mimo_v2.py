@@ -13,6 +13,7 @@
 # limitations under the License.
 """CPU unit tests for the MiMo-V2 model package."""
 
+import inspect
 from types import SimpleNamespace
 
 import jax.numpy as jnp
@@ -21,10 +22,10 @@ import pytest
 import torch
 from torch import nn
 
-from vllm_torchtpu.kernels.ragged_paged_attention.v3 import kernel as rpa
 from vllm_torchtpu.layers.core.quantization import dequantize_mxfp4_packed
 from vllm_torchtpu.models import mimo_v2
 from vllm_torchtpu.models.mimo_v2 import model as model_mod
+from vllm_torchtpu.models.mimo_v2.kernels import ragged_paged_attention_v3 as rpa
 from vllm_torchtpu.models.mimo_v2.weights import (
     NON_TEXT_PREFIXES,
     dequantize_fused_qkv_rows,
@@ -51,9 +52,12 @@ FLASH = SimpleNamespace(
 FP8_MAX = 448.0
 
 
-def test_register_resolves_the_tpu_model():
+def test_register_resolves_the_tpu_model(monkeypatch):
     from vllm.model_executor.models import ModelRegistry
 
+    from vllm_torchtpu import patch_registry
+
+    monkeypatch.setattr(patch_registry, "PATCHES", patch_registry.PATCHES)
     mimo_v2.register()
     for architecture in ("MiMoV2ForCausalLM", "MiMoV2OmniForCausalLM"):
         entry = ModelRegistry.models[architecture]
@@ -155,8 +159,8 @@ def test_fused_qkv_rejects_a_scale_grid_of_the_wrong_size():
 def test_mxfp4_experts_keep_the_checkpoint_codes_and_scales():
     """The split MXFP4 load path (K-major native fp4 + exact FP32 block scales)
     decodes a known pattern: low nibble first, one E8M0 scale per 32 values."""
-    from vllm_torchtpu.layers.adapter.quantization.mxfp4 import kmajor_e8m0_scale
     from vllm_torchtpu.layers.core.fused_moe_gmm import unpack_fp4_to_e2m1
+    from vllm_torchtpu.models.mimo_v2.adapter.quantization import kmajor_e8m0_scale
 
     codes = torch.arange(16, dtype=torch.uint8)
     packed = (codes[0::2] | (codes[1::2] << 4)).repeat(4).reshape(1, 1, 32)
@@ -175,29 +179,151 @@ def test_mxfp4_experts_keep_the_checkpoint_codes_and_scales():
     np.testing.assert_array_equal(got.reshape(1, 64, 2), want.transpose(1, 2).numpy())
 
 
-def test_fp8_config_takes_mxfp4_experts_with_plain_silu():
+def test_register_adds_the_patch_once(monkeypatch):
+    from vllm_torchtpu import patch_registry
+
+    monkeypatch.setattr(patch_registry, "PATCHES", patch_registry.PATCHES)
+    mimo_v2.register()
+    mimo_v2.register()
+
+    entries = [p for p in patch_registry.PATCHES if p.target == mimo_v2._PATCH_TARGET]
+    assert len(entries) == 1
+    assert entries[0].stages == ("platform_activation", "model_load")
+    assert entries[0].model_config is True
+
+
+@pytest.fixture
+def fp8_config(monkeypatch):
+    """`VllmFp8Config` as on main, restored after the test."""
     from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
-    from vllm_torchtpu.layers.adapter.quantization.mxfp4 import (
+    from vllm_torchtpu.models.mimo_v2.adapter import quantization
+
+    for name in ("from_config", "_get_checkpoint_quant_method"):
+        monkeypatch.setattr(VllmFp8Config, name, VllmFp8Config.__dict__[name])
+    monkeypatch.setattr(VllmFp8Config, quantization._INSTALLED, False, raising=False)
+    return VllmFp8Config
+
+
+def test_fp8_config_takes_mxfp4_experts_with_plain_silu(fp8_config, monkeypatch):
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+    from vllm_torchtpu.models.mimo_v2 import patch
+    from vllm_torchtpu.models.mimo_v2.adapter.quantization import (
         VllmSplitMxfp4MoEMethod,
     )
 
-    config = VllmFp8Config.from_config(
-        {
-            "quant_method": "fp8",
-            "activation_scheme": "dynamic",
-            "weight_block_size": [128, 128],
-            "store_dtype": "mxfp4",
-            "mxfp4_block_size": 32,
-        }
-    )
+    checkpoint = {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "weight_block_size": [128, 128],
+        "store_dtype": "mxfp4",
+        "mxfp4_block_size": 32,
+    }
+    # Other architectures keep main's config, which rejects any store_dtype.
+    assert patch.maybe_patch_mimo_v2(None) is False
+    qwen = SimpleNamespace(architecture="Qwen3MoeForCausalLM")
+    assert patch.maybe_patch_mimo_v2(qwen) is False
+    with pytest.raises(NotImplementedError, match="store_dtype"):
+        fp8_config.from_config(checkpoint)
+
+    for architecture in mimo_v2.ARCHITECTURES:
+        mimo = SimpleNamespace(architecture=architecture)
+        assert patch.maybe_patch_mimo_v2(mimo) is None
+    config = fp8_config.from_config(checkpoint)
     assert config.store_dtype == "mxfp4"
-    with pytest.raises(NotImplementedError, match="store_dtype='nvfp4'"):
-        VllmFp8Config(is_checkpoint_fp8_serialized=True, store_dtype="nvfp4")
+    with pytest.raises(NotImplementedError, match="store_dtype"):
+        fp8_config.from_config({**checkpoint, "store_dtype": "nvfp4"})
+
+    # The routed experts get the split MXFP4 method with the layer's MoE config.
+    monkeypatch.setattr(fp8_config, "get_moe_config", lambda self, layer: "moe")
+    monkeypatch.setattr(
+        VllmSplitMxfp4MoEMethod, "__init__", lambda self, moe: setattr(self, "m", moe)
+    )
+    experts = RoutedExperts.__new__(RoutedExperts)
+    method = config._get_checkpoint_quant_method(experts, "model.layers.1.mlp.experts")
+    assert isinstance(method, VllmSplitMxfp4MoEMethod) and method.m == "moe"
 
     method = VllmSplitMxfp4MoEMethod.__new__(VllmSplitMxfp4MoEMethod)
     assert method._resolve_tpu_activation(SimpleNamespace(activation="silu")) == "silu"
     with pytest.raises(NotImplementedError, match="swigluoai"):
         method._resolve_tpu_activation(SimpleNamespace(activation="swigluoai"))
+
+
+def test_attention_layers_run_the_model_rpa_kernel():
+    from vllm_torchtpu.layers.adapter import attention as shared
+    from vllm_torchtpu.models.mimo_v2.adapter import attention
+
+    default = shared.PallasAttentionBackendImpl.__new__(
+        shared.PallasAttentionBackendImpl
+    )
+    batched = shared.PallasBatchedRPAAttentionBackendImpl.__new__(
+        shared.PallasBatchedRPAAttentionBackendImpl
+    )
+    for impl in (default, batched):
+        attention.use_mimo_v2_rpa_kernel(SimpleNamespace(impl=impl))
+    assert default._kernel_entry is attention.mimo_v2_rpa_kernel
+    assert default._kernel_op_prefix == "pallas::rpa_kernel_mimo_v2"
+    # The copied chain ends in the model's kernel, not the shared one.
+    assert attention.ragged_paged_attention is rpa.ragged_paged_attention
+    for fn in (attention.attention, attention.sharded_ragged_paged_attention):
+        rpa_func = inspect.signature(fn).parameters["rpa_func"]
+        assert rpa_func.default is rpa.ragged_paged_attention
+    # The batched backend has no sinks; it and every other model's layers keep
+    # their shared kernel entries.
+    assert batched._kernel_entry is shared._pallas_rpa_kernel_batched
+    assert shared.PallasAttentionBackendImpl._kernel_entry is (
+        shared._pallas_rpa_kernel_default
+    )
+    # `_build_rpa_kernel` passes an entry the arguments its signature names.
+    assert inspect.signature(attention.mimo_v2_rpa_kernel) == inspect.signature(
+        shared._pallas_rpa_kernel_default
+    )
+
+
+def test_sharded_attention_passes_sinks_to_the_model_kernel(monkeypatch):
+    """Sinks reach the model's RPA v3 copy at head dim 192; the shared wrapper
+    accepts them at head dim 64 only."""
+    from vllm_torchtpu.models.mimo_v2.adapter import attention
+
+    seen = {}
+
+    def kernel(*args, **kwargs):
+        seen.update(args=args, kwargs=kwargs)
+        return args[0], args[3]
+
+    monkeypatch.setattr(attention, "ragged_paged_attention", kernel)
+    q = jnp.zeros((4, 2, 192))
+    kv = jnp.zeros((4, 1, 192))
+    inputs = (
+        q,
+        kv,
+        kv,
+        jnp.zeros((2, 16, 2, 1, 192)),  # kv_cache: unused before the kernel
+        jnp.zeros((2,), jnp.int32),
+        jnp.zeros((2,), jnp.int32),
+        jnp.zeros((3,), jnp.int32),
+        jnp.zeros((3,), jnp.int32),
+    )
+    sink = jnp.arange(2.0)
+    attention.sharded_ragged_paged_attention(
+        None,  # mesh: unused without shard_map
+        *inputs,
+        sink,
+        sm_scale=1.0,
+        attention_chunk_size=128,
+        rpa_func=kernel,
+        shard=False,
+    )
+    assert seen["args"][-1] is sink
+    assert seen["kwargs"]["sliding_window"] == 128
+
+    def other_kernel(*args, **kwargs):
+        raise AssertionError("the sink check must come first")
+
+    with pytest.raises(NotImplementedError, match="RPA v3 kernels only"):
+        attention.sharded_ragged_paged_attention(
+            None, *inputs, sink, sm_scale=1.0, rpa_func=other_kernel, shard=False
+        )
 
 
 def _reference_attention(q, k, v, sink, window, scale):
