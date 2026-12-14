@@ -683,6 +683,7 @@ def create_allocs(
         cfg=cfg,
         metadata_ref=metadata_ref,
     )
+    # Same rule as `gdn_pool_layout.pooled_gdn_ssm_is_panel_major`.
     recurrent_panel_major = cfg.is_shared and cfg.v_head_dim > cfg.num_lanes
     conv_in_alloc = state_in_partial(
         spec=block_spec_partial(block_shape=(cfg.seq_tile_size, 1, *conv_shape)),

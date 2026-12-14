@@ -398,6 +398,8 @@ def _run_pooled(
         ([1, 1], [4, 7], 2, None, OLMO),
         ([6, 2], [6, 2], 0, None, OLMO),
         ([1, 5, 3], [9, 5, 11], 1, None, OLMO_2KV),
+        # Two decodes and two heads: a second tile slot on a second head.
+        ([1, 1], [4, 7], 2, None, OLMO_2KV),
     ],
     ids=[
         "mixed",
@@ -408,6 +410,7 @@ def _run_pooled(
         "olmo-decode-only",
         "olmo-prefill-fresh",
         "olmo-2kv-mixed",
+        "olmo-2kv-decode-only",
     ],
 )
 def test_pooled_kda_matches_dense_bitwise(

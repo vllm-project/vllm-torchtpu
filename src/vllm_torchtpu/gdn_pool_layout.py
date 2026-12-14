@@ -78,6 +78,13 @@ DEFAULT_POOLED_GDN_SSM_STATE_DTYPE = "torch.float32"
 _ITEMSIZE_BY_DTYPE = {"torch.bfloat16": 2, "torch.float32": 4}
 
 GRANULE_BYTES = 512
+GRANULE_FP32_WORDS = GRANULE_BYTES // 4
+
+
+def pooled_gdn_ssm_is_panel_major(head_v_dim: int) -> bool:
+    """Value heads wider than one granule of fp32 words are stored panel-major
+    in the unified pool; narrower ones are row-major."""
+    return head_v_dim > GRANULE_FP32_WORDS
 
 
 def pooled_gdn_state_dtypes(

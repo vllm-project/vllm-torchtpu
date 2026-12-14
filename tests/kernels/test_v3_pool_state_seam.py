@@ -679,9 +679,9 @@ class TestPooledBf16Recurrent:
             self._tuple(ssm, conv.astype(jnp.bfloat16), kwargs)
 
 
-def _mgr_bytes(pool, mgr):
+def _mgr_bytes(pool, mgr, split=SPLIT):
     """Raw bytes of manager block `mgr` (all of its kernel blocks)."""
-    return np.asarray(pool[mgr * SPLIT : (mgr + 1) * SPLIT].view(jnp.int16))
+    return np.asarray(pool[mgr * split : (mgr + 1) * split].view(jnp.int16))
 
 
 def _rows(inputs, start, end):
@@ -705,6 +705,7 @@ class TestPooledPrefillCheckpoint:
         distribution,
         ckpt=None,
         ssm_dtype=jnp.float32,
+        split=SPLIT,
         **kernel_kwargs,
     ):
         extra = dict(kernel_kwargs)
@@ -714,7 +715,7 @@ class TestPooledPrefillCheckpoint:
                 prefill_ckpt_indices=jnp.asarray(ckpt[1], dtype=jnp.int32),
             )
         out_pool, out = wrapper.fused_conv1d_gdn(
-            states=_merge(jnp.copy(pool)),
+            states=_merge(jnp.copy(pool), split),
             conv_dtype=jnp.float32,
             recurrent_dtype=ssm_dtype,
             query_start_loc=jnp.asarray(qsl, dtype=jnp.int32),
@@ -1288,30 +1289,18 @@ def test_wide_value_head_prefill_checkpoint_matches_two_call_split():
     inputs = _wide_inputs(71, length)
 
     def run(rows, block, ckpt=None):
-        extra = {}
-        if ckpt is not None:
-            extra = dict(
-                prefill_ckpt_offsets=jnp.asarray([ckpt[0]], dtype=jnp.int32),
-                prefill_ckpt_indices=jnp.asarray([ckpt[1]], dtype=jnp.int32),
-            )
-        out_pool, out = wrapper.fused_conv1d_gdn(
-            states=_merge(jnp.copy(pool), _WIDE_SPLIT),
-            conv_dtype=jnp.float32,
-            recurrent_dtype=jnp.float32,
-            query_start_loc=jnp.asarray([0, rows], dtype=jnp.int32),
-            seq_lens=jnp.asarray([rows], dtype=jnp.int32),
-            state_indices=jnp.asarray([block], dtype=jnp.int32),
-            distribution=jnp.asarray([0, 1, 1], dtype=jnp.int32),
-            **_rows(inputs, 0, rows),
-            **extra,
+        return TestPooledPrefillCheckpoint._run(
+            pool,
+            _rows(inputs, 0, rows),
+            qsl=[0, rows],
+            seq_lens=[rows],
+            state_indices=[block],
+            distribution=[0, 1, 1],
+            ckpt=ckpt,
+            split=_WIDE_SPLIT,
         )
-        return _split(out_pool, pool.shape), out
 
-    def mgr_bytes(p, mgr):
-        rows = slice(mgr * _WIDE_SPLIT, (mgr + 1) * _WIDE_SPLIT)
-        return np.asarray(p[rows].view(jnp.int16))
-
-    pool_ckpt, out_ckpt = run(length, state_block, (offset, ckpt_block))
+    pool_ckpt, out_ckpt = run(length, state_block, ([offset], [ckpt_block]))
     pool_plain, out_plain = run(length, state_block)
     pool_split, _ = run(offset, ckpt_block)
 
@@ -1334,5 +1323,7 @@ def test_wide_value_head_prefill_checkpoint_matches_two_call_split():
     for mgr in range(_WIDE_NUM_MGR):
         if mgr != ckpt_block:
             np.testing.assert_array_equal(
-                mgr_bytes(pool_ckpt, mgr), mgr_bytes(pool_plain, mgr), f"block {mgr}"
+                _mgr_bytes(pool_ckpt, mgr, _WIDE_SPLIT),
+                _mgr_bytes(pool_plain, mgr, _WIDE_SPLIT),
+                f"block {mgr}",
             )

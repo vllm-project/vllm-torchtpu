@@ -1811,6 +1811,24 @@ class KdaTilingAndValidationTest(parameterized.TestCase):
         ):
             wrapper.fused_conv1d_gdn(**kwargs)
 
+    def test_unified_pool_rejects_wide_value_head_spec_decode(self):
+        """Wide unified-pool value heads have no spec-decode TPU coverage."""
+        mesh = AbstractMesh(
+            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+        )
+        kwargs = self._wide_value_head_kwargs(
+            jnp.zeros((9, 64, 1, 128)),
+            conv_dtype=jnp.float32,
+            recurrent_dtype=jnp.float32,
+            num_spec_tokens=1,
+            read_offsets=jnp.zeros((8,), dtype=jnp.int32),
+        )
+        with (
+            use_abstract_mesh(mesh),
+            self.assertRaisesRegex(NotImplementedError, "Speculative decoding"),
+        ):
+            wrapper.fused_conv1d_gdn(**kwargs)
+
 
 @pytest.mark.tpu_test
 class KdaCustomOpWideValueHeadTest(parameterized.TestCase):

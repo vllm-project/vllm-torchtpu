@@ -28,8 +28,10 @@ from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.gdn_pool_layout import (
     DEFAULT_POOLED_GDN_CONV_STATE_DTYPE,
     GRANULE_BYTES,
+    GRANULE_FP32_WORDS,
     derive_pooled_gdn_state_layout,
     pooled_gdn_conv_state_bytes,
+    pooled_gdn_ssm_is_panel_major,
     pooled_gdn_ssm_state_bytes,
     pooled_gdn_state_itemsize,
 )
@@ -97,25 +99,25 @@ def _check_kda_abi(
     raw_gate: jax.Array,
     beta: jax.Array,
     output_gate: jax.Array,
-    recurrent_state: jax.Array,
     a_log: jax.Array,
     dt_bias: jax.Array,
     norm_weight: jax.Array,
     query_start_loc: jax.Array,
     state_indices: jax.Array,
     seq_lens: jax.Array,
-) -> tuple[int, int, int, int, int]:
-    """Validate the shared KDA operand contract; return the shape tuple.
+    *,
+    num_heads: int,
+    head_dim: int,
+    head_v_dim: int,
+) -> None:
+    """Validate the KDA operand shapes and dtypes for the given head sizes.
 
-    Mirrors the contract `ragged_kda` enforces, except that the value head
-    size may differ from the key head size: it comes from the recurrent
-    state's last axis (equal to the key head size for Kimi, twice as wide for
-    OLMo 3.5). `ragged_kda` still requires the two to match.
+    Like `ragged_kda`'s contract, but the value head may be wider than the
+    key head (OLMo 3.5).
     """
     num_tokens, mixed_dim = mixed_qkv.shape
-    num_heads, head_dim, head_v_dim = recurrent_state.shape[1:]
     if mixed_dim != num_heads * (2 * head_dim + head_v_dim):
-        raise ValueError("Incompatible KDA activation and state shapes")
+        raise ValueError("Incompatible KDA activation and head shapes")
     if raw_gate.shape != (num_tokens, num_heads * head_dim):
         raise ValueError("Incompatible KDA gate shape")
     if beta.shape != (num_tokens, num_heads):
@@ -139,8 +141,6 @@ def _check_kda_abi(
         or output_gate.dtype != mixed_qkv.dtype
     ):
         raise TypeError("KDA activations must have one common dtype")
-    if recurrent_state.dtype != jnp.float32:
-        raise TypeError("KDA recurrent state must be float32")
     if a_log.dtype != jnp.float32 or dt_bias.dtype != jnp.float32:
         raise TypeError("KDA A_log and dt_bias must be float32")
     if (
@@ -149,7 +149,6 @@ def _check_kda_abi(
         or seq_lens.dtype != jnp.int32
     ):
         raise TypeError("KDA metadata tensors must be int32")
-    return num_tokens, num_sequences, num_heads, head_dim, head_v_dim
 
 
 def _run_fused_kda(
@@ -179,28 +178,32 @@ def _run_fused_kda(
     recurrent_dtype: jnp.dtype | None = None,
     conv_dtype: jnp.dtype | None = None,
 ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
-    """Runs the fused conv1d + GDN v3 KDA kernel and the output gate.
-
-    `states` is either the dense `(conv, recurrent)` pair or the unified pool
-    (`is_shared`); `recurrent_dtype` and `conv_dtype` are required for the
-    pool and ignored for the dense pair, whose dtypes come from the arrays
-    themselves. Speculative decoding invokes the kernel's batched and
-    per-sequence programs separately so empty verify windows and empty
-    prefill segments do not touch state. Returns `(output, new_states)` with
-    `new_states` shaped like `states`.
+    """Runs fused conv1d + GDN v3 KDA and the output gate on `states`, either
+    the dense `(conv, recurrent)` pair or the unified pool (which needs
+    `recurrent_dtype` and `conv_dtype`); returns `(output, new_states)`.
     """
+    _check_kda_abi(
+        mixed_qkv,
+        raw_gate,
+        beta,
+        output_gate,
+        a_log,
+        dt_bias,
+        norm_weight,
+        query_start_loc,
+        state_indices,
+        seq_lens,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        head_v_dim=head_v_dim,
+    )
     num_tokens = mixed_qkv.shape[0]
     kernel_size = conv_weight.shape[0]
     if window_distribution is None:
         window_distribution = distribution
 
-    # `mixed_qkv` and `conv_weight` lay their channels out as
-    # (q: H * D, k: H * D, v: H * V) in row-major order, which is exactly
-    # the flat `dim` axis the fused kernel indexes -- the reshapes are
-    # free. The dense `conv_state` cache is declared in the kernel's
-    # (K - 1, 1, dim) slot layout so it is read in place; the gather/scatter
-    # pooled path hands in its gathered slots flat.
-    # The kernel wants the weight transposed to [dim, 1, kernel_size].
+    # `mixed_qkv` and `conv_weight` channels are (q, k, v) row-major, which is
+    # the kernel's flat `dim` axis, so the reshapes are free.
     conv_weight_flat = conv_weight.reshape(kernel_size, -1)
     conv_weight_flat = jnp.transpose(conv_weight_flat, (1, 0))[:, None]
     read_offsets = None
@@ -308,19 +311,9 @@ def _build_fused_core(
         window_distribution: jax.Array | None = None,
         slot_read_offsets: jax.Array | None = None,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        _, _, num_heads, head_dim, head_v_dim = _check_kda_abi(
-            mixed_qkv,
-            raw_gate,
-            beta,
-            output_gate,
-            recurrent_state,
-            a_log,
-            dt_bias,
-            norm_weight,
-            query_start_loc,
-            state_indices,
-            seq_lens,
-        )
+        if recurrent_state.dtype != jnp.float32:
+            raise TypeError("KDA recurrent state must be float32")
+        num_heads, head_dim, head_v_dim = recurrent_state.shape[1:]
         output, (new_conv_state, new_recurrent_state) = _run_fused_kda(
             mixed_qkv,
             raw_gate,
@@ -430,9 +423,6 @@ def build_kimi_dispatched_kda_op(
         return output
 
     return dispatched_impl
-
-
-_GRANULE_WORDS = GRANULE_BYTES // 4
 
 
 def _run_in_place_pooled_kda(
@@ -549,13 +539,13 @@ def _pooled_kda_core(
     head_k = dt_bias.shape[0] // num_heads
     # The value head may be wider than the key head.
     head_v = norm_weight.shape[0]
-    if num_spec_tokens and head_v > _GRANULE_WORDS:
+    if num_spec_tokens and pooled_gdn_ssm_is_panel_major(head_v):
         # Value heads wider than 128 run in place on the pool; its verify-window
         # checkpoint stores have no wide-head test, and no such model serves
         # speculative decoding yet (OLMo 3.5 rejects it).
         raise NotImplementedError(
             "Speculative decoding is not supported on the in-place pooled KDA "
-            f"path (value heads wider than {_GRANULE_WORDS}); got {head_v}."
+            f"path (value heads wider than {GRANULE_FP32_WORDS}); got {head_v}."
         )
     conv_dim = num_heads * (2 * head_k + head_v)
     kernel_size = conv_weight.shape[0]
@@ -582,10 +572,10 @@ def _pooled_kda_core(
     if shard_heads <= 0 or num_heads % shard_heads:
         raise ValueError("KDA conv layout requires whole source head shards")
     conv_shards = num_heads // shard_heads
-    if conv_shards > 1 and (head_k != head_v or head_v > _GRANULE_WORDS):
+    if conv_shards > 1 and (head_k != head_v or pooled_gdn_ssm_is_panel_major(head_v)):
         raise NotImplementedError(
             "The KDA conv rank-block layout requires equal key and value head "
-            f"widths of at most {_GRANULE_WORDS}; got {head_k} and {head_v}."
+            f"widths of at most {GRANULE_FP32_WORDS}; got {head_k} and {head_v}."
         )
     # state_indices are MANAGER block ids, and the region offsets are
     # manager-block-relative. The pool's shape[1] unit is a pool row: the
@@ -630,7 +620,7 @@ def _pooled_kda_core(
     # per-step gather/scatter. Keep head_v <= 128 on the adapter path so
     # existing Kimi/Bailing conv offsets and Raiden transfer layouts stay
     # unchanged.
-    if head_v > _GRANULE_WORDS:
+    if pooled_gdn_ssm_is_panel_major(head_v):
         if ssm_bytes % GRANULE_BYTES or conv_bytes % GRANULE_BYTES:
             raise ValueError(
                 "In-place pooled KDA requires granule-aligned state sizes; got "

@@ -574,6 +574,12 @@ def fused_conv1d_gdn(
             "Wide unified-pool recurrent states require d_k divisible by "
             f"{num_sublanes}; got d_k={d_k}."
         )
+    if is_shared and d_v > num_lanes and num_spec_tokens > 0:
+        raise NotImplementedError(
+            "Speculative decoding with value heads wider than "
+            f"{num_lanes} on the unified pool has no TPU test yet; got "
+            f"d_v={d_v}, num_spec_tokens={num_spec_tokens}."
+        )
     # A bf16 recurrent state is packed (d_k // 2, 2, d_v) before the uint32
     # bitcast; wide value heads (d_v > num_lanes) are only supported for fp32
     # states.
