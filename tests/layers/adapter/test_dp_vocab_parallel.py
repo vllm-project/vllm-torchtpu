@@ -26,6 +26,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -158,15 +159,20 @@ def _build(cls, ranks, table):
     return layers
 
 
+# int32: the ids the TPU runner builds (runner/tpu_runner.py input_ids_cpu).
+@pytest.mark.parametrize("int32_bounds", [False, True])
+@pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("dp, tp", [(4, 2), (2, 1), (1, 4)])
-def test_embedding_matches_unsharded(dp, tp):
+def test_embedding_matches_unsharded(monkeypatch, dp, tp, id_dtype, int32_bounds):
+    if int32_bounds:
+        turn_on(monkeypatch, vocab_bounds_int32=True)
     torch.manual_seed(0)
     table = torch.randn(VOCAB, HIDDEN)
     ranks = _layout(dp, tp)
     layers = _build(VocabParallelEmbedding, ranks, table)
     assert {layer.weight.shape[0] for layer in layers} == {256 // (dp * tp)}
     # Each engine its own ids (shared by its TP ranks), the same count on all.
-    ids = [torch.randint(0, VOCAB, (7,)) for _ in range(dp)]
+    ids = [torch.randint(0, VOCAB, (7,), dtype=id_dtype) for _ in range(dp)]
 
     # Through the layer's own forward: the TPU vocab patch dispatches it.
     out = _run_ranks(ranks, lambda r: layers[ranks.index(r)](ids[r.dp_rank]))
@@ -348,6 +354,56 @@ def test_tp_only_lm_head_keeps_the_stock_path():
     hidden = torch.randn(3, HIDDEN)
     got = dp_vocab_parallel.TpuLogitsProcessor(VOCAB)(head, hidden)
     torch.testing.assert_close(got, hidden @ head.weight[:VOCAB].T)
+
+
+def _bounds(layer):
+    return [getattr(layer, name) for name in dp_vocab_parallel.SHARD_BOUND_BUFFERS]
+
+
+def test_vocab_bounds_default_to_int64_buffers():
+    """With no model directory asking for vocab_bounds_int32, the patch
+    registers every shard bound as the int64 buffer it always did."""
+    head = ParallelLMHead(VOCAB, HIDDEN, params_dtype=torch.float32, disable_tp=True)
+    for name, bound in zip(dp_vocab_parallel.SHARD_BOUND_BUFFERS, _bounds(head)):
+        assert bound.dtype == torch.int64, name
+        assert int(bound) == getattr(head.shard_indices, name), name
+        assert name not in head.state_dict(), name
+
+
+def test_vocab_bounds_int32_registers_int32_buffers(monkeypatch):
+    """A model directory that turns vocab_bounds_int32 on gets every shard
+    bound as an int32 buffer with the value of its shard_indices field."""
+    turn_on(monkeypatch, vocab_bounds_int32=True)
+    head = ParallelLMHead(VOCAB, HIDDEN, params_dtype=torch.float32, disable_tp=True)
+    for name, bound in zip(dp_vocab_parallel.SHARD_BOUND_BUFFERS, _bounds(head)):
+        assert bound.dtype == torch.int32, name
+        assert int(bound) == getattr(head.shard_indices, name), name
+        assert name not in head.state_dict(), name
+
+
+@pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
+def test_int32_bounds_mask_like_int64_bounds(monkeypatch, id_dtype):
+    """With vocab_bounds_int32 on, every rank's masked ids and mask equal
+    those of the default int64 bounds. The masked ids keep the id dtype (int64
+    bounds promote int32 ids to int64); both embedding paths call .long() on
+    them before the lookup."""
+    import vllm.model_executor.layers.vocab_parallel_embedding as vpe
+
+    turn_on(monkeypatch, vocab_bounds_int32=True)
+    ranks = _layout(4, 2)
+    layers = _build(VocabParallelEmbedding, ranks, torch.randn(VOCAB, HIDDEN))
+    # Every id of the padded vocab, plus one past its end.
+    ids = torch.arange(257, dtype=id_dtype)
+    for layer in layers:
+        bounds = _bounds(layer)
+        assert {b.dtype for b in bounds} == {torch.int32}
+        got, got_mask = vpe.get_masked_input_and_mask(ids, *bounds)
+        want, want_mask = vpe.get_masked_input_and_mask(
+            ids, *(b.to(torch.int64) for b in bounds)
+        )
+        assert got.dtype == id_dtype
+        torch.testing.assert_close(got.long(), want.long(), rtol=0, atol=0)
+        torch.testing.assert_close(got_mask, want_mask, rtol=0, atol=0)
 
 
 def _config(

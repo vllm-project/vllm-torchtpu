@@ -53,6 +53,19 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Vocab patch (`_patch_vllm_vocab_parallel_embedding`): the five shard
+    # bounds of every VocabParallelEmbedding / ParallelLMHead are int32
+    # buffers instead of int64, so the masking in `get_masked_input_and_mask`
+    # keeps the runner's int32 token ids int32. Same values and the same
+    # embedding output (both embedding paths call `.long()` before the lookup).
+    # Off by default: it changes the embedding graph (and the compile cache
+    # key) of every model, and it has only been measured inside the Qwen3.8
+    # integration A/B, not on its own.
+    # TODO(DRZDONG): default once an on/off A/B of this field alone on Qwen3.8
+    # and a second model shows no change in p90 E2EL and TPS; then the field
+    # is removed and the bounds are always int32.
+    vocab_bounds_int32: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
