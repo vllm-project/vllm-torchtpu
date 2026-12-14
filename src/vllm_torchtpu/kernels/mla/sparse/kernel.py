@@ -2123,6 +2123,7 @@ def _attention_kernel(
     out_in: bool = False,
     send_exchange: tuple | None = None,
     recv_in: bool = False,
+    xchg_vmem_io: bool = False,
 ):
     # Fused exchange (`send_exchange` = (axis, lane_axis or None), with the
     # send layout on a one-step grid; TPU_MLA_FUSED_SMALL_A2A, see
@@ -2200,6 +2201,10 @@ def _attention_kernel(
     # on a bucket the grid walks in more than one step.
     xchg_steps = send_exchange is not None and batch_size < q_hbm_ref.shape[0]
     assert not xchg_steps or xchg_merge, "a multi-step exchange merges in the kernel"
+    # `xchg_vmem_io` (one-step merge mode): q, the raw q head and the merged
+    # output are VMEM operands, read and written in place instead of staged
+    # through the bq tile and a closing DMA.
+    assert not xchg_vmem_io or (xchg_merge and not xchg_steps), "one-step merge only"
     merge_w_ref = None
     merge_out_ref = None
     if xchg_steps:
@@ -2809,6 +2814,20 @@ def _attention_kernel(
         sem = sems.at[1, bq_sem_idx]
         bq_vmem_ref = bq_x2_ref.at[bq_sem_idx, :]
 
+        if xchg_vmem_io:
+            # q and q_pe are read in place (`load_bq`); only the table moves.
+            tab_vmem_ref = bq_tab_x2_ref.at[bq_sem_idx, :]
+            if wait:
+                _async_copy(src=tab_vmem_ref, dst=tab_vmem_ref, sem=sem, wait=True)
+            else:
+                _async_copy(
+                    tab_hbm_ref.at[pl.ds(seq_idx_start, batch_size)],
+                    tab_vmem_ref,
+                    sem,
+                    False,
+                )
+            return
+
         if not wait:
             q_row = (
                 pl.multiple_of(seq_idx_start, 8 * get_dtype_packing(bq_stage_ref.dtype))
@@ -2989,6 +3008,13 @@ def _attention_kernel(
         return _send_bo_batch(seq_idx_start, bo_sem_idx, wait=True)
 
     def load_bq(bq_sem_idx, batch_idx):
+        if xchg_vmem_io:
+            row = batch_start_seq_idx + batch_idx
+            raw = q_pe_hbm_ref.at[row][:, 128:Q_ROPE_HEAD_DIM]
+            tab = bq_tab_x2_ref.at[bq_sem_idx, batch_idx][...]
+            return jnp.concatenate(
+                [q_hbm_ref.at[row][...], rope_q_block(raw, tab, fault)], -1
+            )
         q = (
             bq_stage_ref.at[batch_idx][...]
             if bq_stage_ref is not None
@@ -3480,6 +3506,9 @@ def _attention_kernel(
             acc_hi = acc_hi + part * w_hi
             acc_lo = acc_lo + part * w_lo
         out = (acc_hi + acc_lo).astype(jnp.bfloat16)
+        if xchg_vmem_io:
+            lse_hbm_ref[...] = pltpu.bitcast(out, jnp.int16)
+            return
         bo_x2_ref[1, 0, pl.ds(0, tl), :] = pltpu.bitcast(out, jnp.int16)
         copy = pltpu.make_async_copy(
             bo_x2_ref.at[1, 0, pl.ds(0, tl)], lse_hbm_ref, fill_sem
@@ -5950,6 +5979,30 @@ def sparse_attention_chunk(
         )
         if live_views is not None:
             scalar_prefetches += (group_tab,)
+        # One-step merge mode: q, the raw q head, its rope table and both
+        # outputs are VMEM arrays XLA already keeps in VMEM (the call pins only
+        # the KV to HBM), so the kernel reads and writes them in place.
+        xchg_pin = send_exchange[3] if send_exchange and len(send_exchange) > 3 else True
+        xchg_vmem_io = bool(
+            send_exchange is not None
+            and xchg_merge
+            and not xchg_steps
+            and return_lse
+            and split_q
+            and q_rope
+            and not q_flat
+            and not q_pe_flat
+            and q_arg.ndim == 3
+            and cast(jax.Array, q_pe_arg).shape[-1] == Q_ROPE_HEAD_DIM
+            and "q128" not in stage_levers
+            and send_recv_in is None
+            and xchg_pin is not True
+            and not ({"q", "q_pe", "tab"} & set(xchg_pin or ()))
+        )
+        if xchg_vmem_io:
+            vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+            in_specs[0] = in_specs[3] = in_specs[4] = vmem  # q, q_pe, rope table
+            out_specs = [vmem, vmem]  # o (aliases q; unwritten), merged rows
         kernel_body = functools.partial(
             _attention_kernel,
             sm_scale=sm_scale,
@@ -5972,6 +6025,7 @@ def sparse_attention_chunk(
             out_in=out_carried is not None,
             send_exchange=send_exchange,
             recv_in=send_recv_in is not None,
+            xchg_vmem_io=xchg_vmem_io,
         )
         if (
             live_views is None
