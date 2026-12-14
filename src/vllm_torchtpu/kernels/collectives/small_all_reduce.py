@@ -14,12 +14,12 @@
 """All-reduce of a small bf16 [rows, hidden] block over one mesh axis by
 recursive doubling, as one Pallas kernel.
 
-After one all-peers barrier, round j sends the running sum to peer me ^ 2^j
-by remote DMA and adds the block that peer sent: log2(n) rounds, where XLA's
-ring all-reduce takes 2 (n - 1) dependent steps. At decode sizes (tens of KiB)
-the collective costs its latency, not its bytes. Each round adds in f32 and
-rounds to bf16; both ranks of a pair add the same two values, so every rank
-ends with the same bits and the result stays replicated.
+After a handshake with its round partners, round j sends the running sum to
+peer me ^ 2^j by remote DMA and adds the block that peer sent: log2(n) rounds,
+where XLA's ring all-reduce takes 2 (n - 1) dependent steps. At decode sizes
+(tens of KiB) the collective costs its latency, not its bytes. Each round adds
+in f32 and rounds to bf16; both ranks of a pair add the same two values, so
+every rank ends with the same bits and the result stays replicated.
 
 Measured on tpu7x, 4 ranks (2 chips x 2 TensorCores), [rows, 2048] bf16, per
 call in a chain of dependent calls: 6.0 / 7.3 / 10.5 / 16.8 us at 16 / 32 /
@@ -65,14 +65,18 @@ def supported(num_ranks: int, rows: int, hidden: int, dtype) -> bool:
 
 def _kernel(rank_ref, x_ref, o_ref, partials, slots, send_sems, recv_sems, *, n):
     me = rank_ref[0]
-    # Every peer is inside this kernel (its slots are live) before any rank
-    # writes into them. One barrier per call is enough: a rank signals call
-    # k + 1 only after it has read every block of call k.
-    barrier = pltpu.get_barrier_semaphore()
-    for d in range(n):
-        pl.semaphore_signal(barrier, 1, device_id=(d,), device_id_type=_MESH)
-    pl.semaphore_wait(barrier, n)
     rounds = n.bit_length() - 1
+    # Each round's partner is inside this kernel (its slots are live) before
+    # this rank writes into them, and only the partners: a late non-partner
+    # does not hold up round 0. A partner signals call k + 1 only after this
+    # rank's call-k block reached it, which this rank sends after its own
+    # call-k wait, so that wait counts call-k signals only.
+    barrier = pltpu.get_barrier_semaphore()
+    for j in range(rounds):
+        pl.semaphore_signal(
+            barrier, 1, device_id=(me ^ (1 << j),), device_id_type=_MESH
+        )
+    pl.semaphore_wait(barrier, rounds)
     src = x_ref
     copies = []
     for j in range(rounds):
