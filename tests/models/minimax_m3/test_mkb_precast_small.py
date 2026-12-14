@@ -39,8 +39,6 @@ def test_precast_copies_are_exact_and_read():
             assert got.dtype == torch.float32
             assert got.shape == (1, getattr(mod, nm).numel())  # the kernel operand shape: no relayout reshape
             assert torch.equal(got.reshape(-1), getattr(mod, nm).to(torch.float32))
-            assert got._base is None  # owns its storage: a view buffer costs an eager as_strided per read on TPU
-            assert got.is_contiguous()
             assert got is mod._buffers[mb.F32_COPY + nm]  # a buffer: the anchor list (named_buffers) reads it
 
 

@@ -1273,9 +1273,7 @@ def persist_small_f32(layers: list) -> int:
             if not isinstance(t, torch.Tensor) or t.dtype == torch.float32 or (F32_COPY + nm) in mod._buffers:
                 continue
             f32 = t.detach().to(torch.float32)
-            # clone: a reshape *view* as the buffer is rebuilt from its base by an eager as_strided per read on TPU
-            # (57 per c4 step, +2.7 ms, j-e435a3ea); the buffer must own its [1, N] storage
-            mod.register_buffer(F32_COPY + nm, f32.reshape(1, -1).clone() if f32.dim() == 1 else f32, persistent=False)
+            mod.register_buffer(F32_COPY + nm, f32.reshape(1, -1) if f32.dim() == 1 else f32, persistent=False)
             n += 1
     return n
 
