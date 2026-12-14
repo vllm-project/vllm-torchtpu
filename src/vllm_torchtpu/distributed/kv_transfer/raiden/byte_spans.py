@@ -12,7 +12,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Sequence
 
-from .tags import TAG_GDN_CONV, TAG_GDN_SSM, TAG_MLA_ROPE, class_tag
+from .tags import TAG_GDN_CONV, TAG_GDN_SSM
 
 # Default physical granule of the admitted NHD raw TPU FP8 pool layout:
 # the HND state carrier can supply its measured word-row width instead.
@@ -884,125 +884,5 @@ def lower_glm_dcp_page_scatter_spans(
         block_ids=tuple(int(block_id) for block_id in block_ids),
         spans=tuple(spans),
         declared_bytes=len(spans) * live_bytes_per_block,
-        dst_space_version=1,
-    )
-
-
-def _pp_dcp_chunk_bytes(
-    *,
-    tag: str,
-    page_tokens: int,
-    live_bytes_per_block: int,
-    row_bytes: int,
-    interleave_tokens: int,
-) -> int:
-    """Bytes of one interleave chunk; a SparseCore RoPE row holds its tokens
-    in order (16 words each when packed), so a chunk may be part of a row."""
-    rows = live_bytes_per_block // row_bytes if row_bytes > 0 else 0
-    tokens_per_row = page_tokens // rows if rows > 0 else 0
-    if (
-        class_tag(tag) == TAG_MLA_ROPE
-        and tokens_per_row > interleave_tokens > 0
-        and tokens_per_row % interleave_tokens == 0
-        and row_bytes % tokens_per_row == 0
-    ):
-        return interleave_tokens * (row_bytes // tokens_per_row)
-    return glm_dcp_chunk_bytes(
-        page_tokens=page_tokens,
-        live_bytes_per_block=live_bytes_per_block,
-        row_bytes=row_bytes,
-        interleave_tokens=interleave_tokens,
-    )
-
-
-def lower_glm_pp_dcp_row_spans(
-    *,
-    tag: str,
-    num_tokens: int,
-    page_tokens: int,
-    src_dcp_size: int,
-    src_dcp_rank: int,
-    dst_dcp_size: int,
-    interleave_tokens: int,
-    live_bytes_per_block: int,
-    row_bytes: int,
-    block_ids: Sequence[int],
-) -> PoolSpanRegistration:
-    """Lower one DCP rank of a pipeline stage to a larger DCP destination at
-    an interleave below the page size.
-
-    Global interleave chunk ``g`` sits on source rank ``g % src_dcp_size`` at
-    local chunk ``g // src_dcp_size`` and on destination rank
-    ``g % dst_dcp_size`` at local chunk ``g // dst_dcp_size``, so destination
-    rank ``src_dcp_rank + src_dcp_size * j`` takes this rank's local chunks
-    ``j, j + k, j + 2k, ...`` with ``k = dst_dcp_size // src_dcp_size``. Each
-    chunk ships as one span of packed rows. Every destination rank gets the
-    same chunk count; chunks past the request repeat this rank's last chunk,
-    and decode never reads them before overwriting them.
-    """
-    if not tag:
-        raise ValueError("pool tag must not be empty")
-    if num_tokens <= 0:
-        raise ValueError("num_tokens must be positive")
-    if src_dcp_size <= 0 or not 0 <= src_dcp_rank < src_dcp_size:
-        raise ValueError(
-            f"src_dcp_rank {src_dcp_rank} is outside src_dcp_size {src_dcp_size}"
-        )
-    if dst_dcp_size <= 0 or dst_dcp_size % src_dcp_size:
-        raise ValueError(
-            "the destination DCP size must be a multiple of the source's: "
-            f"dst_dcp_size={dst_dcp_size}, src_dcp_size={src_dcp_size}"
-        )
-    if interleave_tokens <= 0 or page_tokens % interleave_tokens:
-        raise ValueError(
-            f"interleave_tokens {interleave_tokens} must divide page_tokens "
-            f"{page_tokens}"
-        )
-    chunk_bytes = _pp_dcp_chunk_bytes(
-        tag=tag,
-        page_tokens=page_tokens,
-        live_bytes_per_block=live_bytes_per_block,
-        row_bytes=row_bytes,
-        interleave_tokens=interleave_tokens,
-    )
-    scheduler_block_tokens = page_tokens * src_dcp_size
-    num_blocks = (num_tokens + scheduler_block_tokens - 1) // scheduler_block_tokens
-    if len(block_ids) != num_blocks:
-        raise ValueError(
-            "block_ids must cover the complete request scheduler block set: "
-            f"got {len(block_ids)}, expected {num_blocks} for {num_tokens} "
-            f"tokens at {page_tokens} per page and DCP {src_dcp_size}"
-        )
-    chunks_per_page = page_tokens // interleave_tokens
-    last_chunk = (num_tokens - 1) // interleave_tokens
-    chunks_per_dst = last_chunk // dst_dcp_size + 1
-    local_chunks = (
-        (last_chunk - src_dcp_rank) // src_dcp_size + 1
-        if src_dcp_rank <= last_chunk
-        else 0
-    )
-    last_local = max(local_chunks - 1, 0)
-    dst_per_src = dst_dcp_size // src_dcp_size
-    spans = []
-    for j in range(dst_per_src):
-        dst_unit = src_dcp_rank + src_dcp_size * j
-        for m in range(chunks_per_dst):
-            local_chunk = min(j + dst_per_src * m, last_local)
-            page, chunk_in_page = divmod(local_chunk, chunks_per_page)
-            spans.append(
-                PoolByteSpan(
-                    src_block_ordinal=min(page, num_blocks - 1),
-                    src_offset_bytes=chunk_in_page * chunk_bytes,
-                    dst_block_index=0,
-                    dst_offset_bytes=m * chunk_bytes,
-                    size_bytes=chunk_bytes,
-                    dst_unit_ordinal=dst_unit if dst_dcp_size > 1 else None,
-                )
-            )
-    return PoolSpanRegistration(
-        tag=tag,
-        block_ids=tuple(int(block_id) for block_id in block_ids),
-        spans=tuple(spans),
-        declared_bytes=len(spans) * chunk_bytes,
         dst_space_version=1,
     )

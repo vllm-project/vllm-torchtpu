@@ -3591,7 +3591,8 @@ class TPURaidenConnectorWorker:
         dp_size = int(parallel_config.data_parallel_size or 1)
         supported = (
             "Raiden GLM admission supports prefill tp{N}/dp1 -> decode tp1/dp{M}, "
-            "and prefill pp{N}/tp1 -> decode tp{M}/dcp{M}/dp1"
+            "prefill pp{N}/tp1 -> decode tp{M}/dcp{M}/dp1, and prefill "
+            "pp{N}/tp{D}/dcp{D} -> decode tp{M}/dcp{M}/dp1 with D dividing M"
         )
         if pcp_size != 1:
             raise ValueError(
@@ -3714,9 +3715,11 @@ class TPURaidenConnectorWorker:
     def _glm_pp_dcp_producer_topology(self, supported: str) -> str:
         """Validates a PP x DCP producer feeding a larger DCP decode.
 
-        Each stage's TP ranks are its DCP ranks, and both legs page at the
-        one DCP interleave, so a page is one interleave chunk of the request
-        and ships whole (lower_glm_dcp_page_scatter_spans).
+        Each stage's TP ranks are its DCP ranks, and both legs interleave at
+        the block size, so a page is one interleave chunk of the request and
+        ships whole (lower_glm_dcp_page_scatter_spans). A finer interleave
+        would cut pages into packed-row chunks, which this producer does not
+        lower; it fails closed.
         """
         parallel_config = self.vllm_config.parallel_config
         tp_size = int(self.tp_size)
@@ -3727,8 +3730,7 @@ class TPURaidenConnectorWorker:
         dst_interleave = _raiden_dst_interleave_tokens(self.vllm_config)
         if tp_size != dcp_size or dst_dcp_size % dcp_size:
             raise ValueError(
-                f"{supported}, and prefill pp{{N}}/tp{{D}}/dcp{{D}} -> decode "
-                "tp{M}/dcp{M} with D dividing M; got producer "
+                f"{supported}; got producer "
                 f"tensor_parallel_size={tp_size}, "
                 f"decode_context_parallel_size={dcp_size}, "
                 f"destination_decode_context_parallel_size={dst_dcp_size}"
@@ -3740,18 +3742,13 @@ class TPURaidenConnectorWorker:
                 "destination_decode_context_parallel_size, got "
                 f"{_raiden_dst_shards()} and {dst_dcp_size}"
             )
-        if interleave <= 0 or page_tokens % interleave or dst_interleave != interleave:
+        if interleave != page_tokens or dst_interleave != page_tokens:
             raise ValueError(
-                "A PP x DCP producer needs one cp_kv_cache_interleave_size on "
-                "both legs dividing its block size (equal to it ships whole "
-                f"pages, below it packed-row chunks): interleave={interleave}, "
+                "A PP x DCP producer ships whole pages only: "
+                "cp_kv_cache_interleave_size must equal block_size on both "
+                f"legs, got interleave={interleave}, "
                 f"destination_cp_kv_cache_interleave_size={dst_interleave}, "
                 f"block_size={page_tokens}"
-            )
-        if interleave != page_tokens and _glm_indexer_seq_along_lane(self.vllm_config):
-            raise ValueError(
-                "A PP x DCP producer below whole-page interleave ships packed "
-                "rows, which the SEQ_ALONG_LANE indexer K cache does not have"
             )
         from vllm_torchtpu.distributed.dcp import get_dcp_rank
 
@@ -5136,7 +5133,6 @@ class TPURaidenConnectorWorker:
             lower_glm_dcp_identity_spans,
             lower_glm_dcp_page_scatter_spans,
             lower_glm_dcp_row_spans,
-            lower_glm_pp_dcp_row_spans,
             lower_glm_row_spans,
         )
 
@@ -5202,8 +5198,9 @@ class TPURaidenConnectorWorker:
         dst_interleave_tokens = (
             _raiden_dst_interleave_tokens(self.vllm_config) if dst_dcp_size > 1 else 0
         )
-        # A PP x DCP stage rank holds one interleave chunk per page and ships
-        # each page whole to the destination rank that holds those tokens.
+        # A PP x DCP stage rank holds one block-size interleave chunk per
+        # scheduler block and ships each page whole to the destination rank
+        # that holds those tokens (admission requires interleave == block_size).
         stage_dcp = _pipeline_stage_dcp_size(self.vllm_config)
         for req_id, req_meta in metadata.reqs_to_send.items():
             uuid = int(req_meta.uuid)
@@ -5230,22 +5227,6 @@ class TPURaidenConnectorWorker:
                         dst_unit=transfer_rank,
                         live_bytes_per_block=tag_geometry[tag][0],
                         block_ids=scheduler_ids,
-                    )
-                    for tag in transfer_tags
-                ]
-            elif stage_dcp > 1 and dst_interleave_tokens != page_tokens:
-                pool_spans = [
-                    lower_glm_pp_dcp_row_spans(
-                        tag=tag,
-                        num_tokens=num_tokens,
-                        page_tokens=page_tokens,
-                        src_dcp_size=stage_dcp,
-                        src_dcp_rank=transfer_rank % stage_dcp,
-                        dst_dcp_size=dst_dcp_size,
-                        interleave_tokens=dst_interleave_tokens,
-                        live_bytes_per_block=tag_geometry[tag][0],
-                        row_bytes=tag_geometry[tag][1],
-                        block_ids=list(scheduler_ids),
                     )
                     for tag in transfer_tags
                 ]
@@ -7825,9 +7806,11 @@ class TPURaidenConnectorWorker:
         storage: pages per max-length request for each full-attention group
         present plus one per GDN group present (a group's conv and ssm pools
         address the same block). Under the GLM DCP identity transfer
-        (lower_glm_dcp_identity_spans) a request ships one page per scheduler
-        block of block_size * dcp tokens from every GLM pool, so those pools
-        report the pages of a max-length request at that block size. Under
+        (lower_glm_dcp_identity_spans), and from a PP x DCP producer stage
+        (lower_glm_dcp_page_scatter_spans, whole pages only), a request ships
+        one page per scheduler block of block_size * dcp tokens from every GLM
+        pool, so those pools report the pages of a max-length request at that
+        block size, with or without the flag below. Under
         TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING a GLM pool (mla.nope /
         mla.rope / dsa.idx, with any stage or layer suffix) on a pipeline
         producer stage reports the pages of a max-length request
@@ -7846,8 +7829,9 @@ class TPURaidenConnectorWorker:
                 group_of_layer[str(layer_name)] = index
         fa_pages = int(self._max_request_blocks())
         glm_pages = self._glm_producer_staging_pages()
-        # A PP x DCP stage ships whole pages of block_size * dcp scheduler
-        # blocks too, so it bounds GLM staging like the identity producer.
+        # A PP x DCP producer stage ships one whole page per block_size * dcp
+        # scheduler block too, so it bounds GLM staging like the identity
+        # producer. A consumer keeps the full host mirror.
         if not glm_pages and (
             _raiden_glm_dcp_identity()
             or (self.is_producer and _pipeline_stage_dcp_size(self.vllm_config) > 1)

@@ -1,19 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM PP x DCP producer -> larger DCP decode (lower_glm_dcp_page_scatter_spans).
 
-A pipeline stage's TP ranks are its DCP ranks. Both legs page at the DCP
-interleave, so each page holds one interleave chunk and ships whole to the
+A pipeline stage's TP ranks are its DCP ranks. Both legs interleave at the
+block size, so each page holds one interleave chunk and ships whole to the
 decode rank that holds those tokens. Every token is placed on both legs by the
 DCP cache writer (`_get_dcp_page_and_slot`) and must land where the decode's
 writer puts it. No TPU runtime or transport is involved.
 """
 
+import contextlib
 import math
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     TPUConnectorMetadata,
@@ -41,6 +43,7 @@ from .test_tpu_connector import (
     _MOD,
     _FakeRaidenControllerFacade,
     _FakeRaidenEngine,
+    _make_raiden_scheduler,
     _make_raiden_worker,
     _make_vllm_config,
 )
@@ -258,8 +261,9 @@ def _pp_dcp_worker(tp_rank=1, block_size=256, interleave=256, dst_interleave=256
     return worker
 
 
+@contextlib.contextmanager
 def _env(parallelism=16):
-    return (
+    patches = (
         patch(f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", True),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_GLM_ADMISSION", True),
         patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden"),
@@ -268,19 +272,10 @@ def _env(parallelism=16):
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_GLM_DCP_IDENTITY", False, create=True),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_DST_SHARDS", 16, create=True),
     )
-
-
-class _Env:
-    def __init__(self, patches):
-        self.patches = patches
-
-    def __enter__(self):
-        for p in self.patches:
-            p.__enter__()
-
-    def __exit__(self, *exc):
-        for p in reversed(self.patches):
-            p.__exit__(*exc)
+    with contextlib.ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        yield
 
 
 @pytest.mark.parametrize(
@@ -297,7 +292,7 @@ def test_parallelism_and_completion_count_cover_every_stage_rank():
     worker = _pp_dcp_worker()
     cfg = _make_vllm_config(is_producer=True, pp_size=8, tp_size=2)
     cfg.parallel_config.decode_context_parallel_size = 2
-    with _Env(_env()):
+    with _env():
         worker._validate_stage3_transfer_parallelism(16)
         with pytest.raises(ValueError, match="DCP sizes"):
             worker._validate_stage3_transfer_parallelism(8)
@@ -307,7 +302,7 @@ def test_parallelism_and_completion_count_cover_every_stage_rank():
 def test_topology_admits_a_pp_dcp_producer():
     worker = _pp_dcp_worker(tp_rank=1)
     with (
-        _Env(_env()),
+        _env(),
         patch("vllm_torchtpu.distributed.dcp.get_dcp_rank", return_value=1),
     ):
         assert worker._raiden_glm_admission_topology() == "pp8tp2dcp2_prefill"
@@ -318,13 +313,18 @@ def test_topology_admits_a_pp_dcp_producer():
     [
         (dict(interleave=4), 1, "whole pages"),
         (dict(dst_interleave=4), 1, "whole pages"),
+        # Below the block size on both legs: pages would split into
+        # packed-row chunks, which this producer does not lower.
+        (dict(interleave=64, dst_interleave=64), 1, "whole pages"),
+        (dict(interleave=2, dst_interleave=2), 1, "whole pages"),
+        (dict(interleave=1, dst_interleave=1), 1, "whole pages"),
         (dict(), 0, "dcp_rank == tp_rank"),
     ],
 )
 def test_pp_dcp_producer_topology_fails_closed(kwargs, dcp_rank, message):
     worker = _pp_dcp_worker(tp_rank=1, **kwargs)
     with (
-        _Env(_env()),
+        _env(),
         patch("vllm_torchtpu.distributed.dcp.get_dcp_rank", return_value=dcp_rank),
         pytest.raises(ValueError, match=message),
     ):
@@ -334,7 +334,7 @@ def test_pp_dcp_producer_topology_fails_closed(kwargs, dcp_rank, message):
 def test_stage_rank_registers_its_pages_for_its_decode_ranks():
     worker = _pp_dcp_worker(tp_rank=1)
     stage_manifest = _tc.TestGlmPipelineParallelProducer._stage_manifest
-    with _Env(_env()):
+    with _env():
         worker._stage3_row_geometry = worker._measure_glm_tag_geometry(
             stage_manifest({1})
         )
@@ -352,7 +352,7 @@ def test_stage_rank_registers_its_pages_for_its_decode_ranks():
     )
     group = SimpleNamespace(rank_in_group=5)
     with (
-        _Env(_env()),
+        _env(),
         patch("vllm.distributed.parallel_state.get_pp_group", return_value=group),
     ):
         worker.process_send_load(metadata)
@@ -364,3 +364,85 @@ def test_stage_rank_registers_its_pages_for_its_decode_ranks():
         units = sorted({span.dst_unit_ordinal for span in reg.spans})
         assert units == list(range(1, 16, 2)), "DCP rank 1 feeds the odd units"
         assert len(reg.spans) == 8 * 2
+
+
+# ---------------------------------------------------------------------------
+# Scheduler: a PP8 x TP2/DCP2 producer publishes per 512-token scheduler block.
+# ---------------------------------------------------------------------------
+
+
+def _pp_dcp_scheduler(dcp_size=2):
+    producer = _make_raiden_scheduler(
+        is_producer=True, block_size=256, tp_size=2, pp_size=8
+    )
+    producer.vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+    return producer
+
+
+def _finished_request(num_prompt_tokens=5001):
+    req = MagicMock()
+    req.request_id = "pp-dcp"
+    req.prompt_token_ids = [0] * num_prompt_tokens
+    req.num_prompt_tokens = num_prompt_tokens
+    req.num_computed_tokens = num_prompt_tokens
+    req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    req.kv_transfer_params = {}
+    return req
+
+
+@contextlib.contextmanager
+def _publish_env(parallelism):
+    with (
+        patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
+        patch(
+            f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
+            "prefill-controller.test:27000",
+            create=True,
+        ),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_ENGINE_ID", "producer", create=True),
+        patch(
+            f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM",
+            parallelism,
+            create=True,
+        ),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_GLM_DCP_IDENTITY", False, create=True),
+        patch(f"{_MOD}.get_uuid", return_value=777),
+        patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=30.0),
+        patch(f"{_MOD}.time.time", return_value=1_700_000_000.0),
+    ):
+        yield
+
+
+def test_scheduler_publishes_every_block_of_a_pp_dcp_producer():
+    """5000 transfer tokens are ten 512-token scheduler blocks at DCP2 (twenty
+    at the 256-token page): all ten IDs are kept and published, with the
+    parallelism of every stage DCP rank (8 stages x 2)."""
+    producer = _pp_dcp_scheduler()
+    req = _finished_request()
+    block_ids = list(range(100, 110))
+    with _publish_env(16):
+        delay, params = producer.request_finished(req, block_ids)
+        meta = producer.build_connector_meta()
+    assert delay
+    assert params["num_tokens"] == 5000
+    assert params["src_parallelism"] == 16
+    send = meta.reqs_to_send[req.request_id]
+    assert list(send.local_block_ids) == block_ids
+    assert send.num_tokens == 5000
+
+
+def test_scheduler_skips_a_pp_dcp_send_whose_ids_miss_a_block():
+    """Nine 512-token blocks cover 4608 of the 5000 transfer tokens: the
+    send is skipped rather than published without its tail block."""
+    producer = _pp_dcp_scheduler()
+    with _publish_env(16):
+        assert producer.request_finished(_finished_request(), list(range(9))) == (
+            False,
+            {},
+        )
+
+
+def test_scheduler_refuses_a_pp_dcp_parallelism_without_the_stage_dcp():
+    producer = _pp_dcp_scheduler()
+    with _publish_env(8), pytest.raises(ValueError, match="PP \\* PCP \\* DCP"):
+        producer.request_finished(_finished_request(), list(range(100, 110)))
