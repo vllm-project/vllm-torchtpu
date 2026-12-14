@@ -114,6 +114,7 @@ if TYPE_CHECKING:
     TPU_MOE_GMM_BUCKET_ROWS: int = 0
     TPU_MOE_GMM_VMEM_IO: bool = False
     TPU_MOE_FUSED_EXPERT_KERNEL: int = 0
+    TPU_MOE_FUSED_EXPERT_FOLD: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_TOPK_WEIGHTS_FLOAT32: bool = False
@@ -926,6 +927,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_FUSED_EXPERT_KERNEL": env_nonnegative_int(
         "TPU_MOE_FUSED_EXPERT_KERNEL", 0
     ),
+    # With TPU_MOE_FUSED_EXPERT_KERNEL on and the matmul combine
+    # (TPU_MOE_TP_MATMUL_COMBINE), the fused kernel also takes the token rows
+    # and the routing weights: it quantizes each token once, gathers the
+    # sorted rows by token on the MXU and returns the routing-weighted sum per
+    # token, so the dispatch gather, the per-row quantization and the combine
+    # contraction run inside it. Bucket token counts that are a multiple of 16
+    # with bf16 routing weights; other steps keep the unfolded kernel.
+    "TPU_MOE_FUSED_EXPERT_FOLD": env_bool("TPU_MOE_FUSED_EXPERT_FOLD"),
     # Hierarchical MoE parallelism: expert-parallel between chips,
     # tensor-parallel between the two chiplets of a chip. Off by
     # default; it helps only at low concurrency, where the MoE is
