@@ -226,3 +226,30 @@ def test_c32_prologue_fake_block_table_geometry(pps, ok):
     else:
         with pytest.raises(RuntimeError, match="max-model-len"):
             mb.c32_prologue_shapes(raw, shapes, "c32split")
+
+
+@pytest.mark.parametrize("t", [16, 64])
+def test_c32_entry_barrier_one_round(monkeypatch, t):
+    """TPU_MINIMAX_M3_MK_C32_ENTRY_BARRIER: the split layer call signals its 4 lane-group ranks and its DCP partner
+    once (5 signals, one wait) instead of a round per exchanging stage (gather 4 + all-to-all 4 + fused 1 = 9
+    signals, 3 waits); the copies are the same. Off is the negative control."""
+    import re
+
+    def counts():
+        ins, p = _prologue(t)
+        fixed = dict(p, qkv=_sds((t, 1536), BF16), sl=ins[0], bt=ins[1], cu=ins[2], dist=ins[3])
+        args = [fixed[nm] for nm in mb.C32_LAYER_ARGS[:-len(mb.C32_PER)]] + [_sds(*PER[nm]) for nm in mb.C32_PER]
+        txt = str(jax.make_jaxpr(_local(mb.c32_layer_body(_cfg()), len(args), P("x")))(*args))
+        return (len(re.findall(r"semaphore_signal", txt)), len(re.findall(r"semaphore_wait", txt)),
+                len(re.findall(r"dma_start", txt)))
+
+    monkeypatch.setattr(mb.envs, "TPU_MINIMAX_M3_MK_C32_ENTRY_BARRIER", False, raising=False)
+    off = counts()
+    monkeypatch.setattr(mb.envs, "TPU_MINIMAX_M3_MK_C32_ENTRY_BARRIER", True, raising=False)
+    on = counts()
+    # One split layer call; at T64 the size-class cond also traces the large-class fallback (its own stages and
+    # rounds, 9 more signals, unchanged by the flag).
+    assert off[0] in (9, 18), off
+    assert off[0] - on[0] == 4, (off, on)  # 9 -> 5 in the split call
+    assert off[1] - on[1] == 2, (off, on)  # 3 waits -> 1
+    assert on[2] == off[2], (off, on)  # same copies (remote and local)

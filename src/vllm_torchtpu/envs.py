@@ -461,6 +461,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND: str = "c16"
+    TPU_MINIMAX_M3_MK_C32_ENTRY_BARRIER: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_C32_EP: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM: str = ""
@@ -3349,6 +3350,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "c32ns": the bitwise c32 non-split layer (mkb.c32_ns), index split off.
     "TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND": lambda: os.getenv(
         "TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND", "c16"
+    ),
+    # The c32 split MKB attention layer (TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND=c32split,
+    # mkb/c32_layer.py): one barrier round at the call's entry, over this rank's
+    # lane group and its DCP partner, instead of one per exchanging stage (index q
+    # gather, parts all-to-all, fused attention). The stages' copies land in the
+    # call's own scratch (the fused stage's buffers then live for the whole call),
+    # so a peer that has entered the call may write them. Same bits. Off
+    # (default) keeps the per-stage rounds.
+    "TPU_MINIMAX_M3_MK_C32_ENTRY_BARRIER": env_bool(
+        "TPU_MINIMAX_M3_MK_C32_ENTRY_BARRIER", default=False
     ),
     # With TPU_MINIMAX_M3_MK_BACKBONE: comma list of decode step sizes (rows)
     # inside MIN_TOKENS..MAX_TOKENS that stay on the served path (a static

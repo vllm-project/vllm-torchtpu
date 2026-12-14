@@ -155,7 +155,11 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
                              q_head_major=True, rotate_q=False)
     # The CPU interpreter loses the grid context inside run_scoped, and the fused body reads pl.program_id: its
     # scratch is the parent's there (stage.run bufs).
-    fused_bufs = stage.shapes([], [], fp.scratch) if interpret else []
+    # TPU_MINIMAX_M3_MK_C32_ENTRY_BARRIER: one barrier round at the call's entry over the lane group and the DCP
+    # partner covers every exchanging stage; the fused stage's scratch (its partner's copies land there) then lives
+    # for the whole call instead of a scoped region whose memory an earlier stage's scoped scratch shares.
+    entry = bool(envs.TPU_MINIMAX_M3_MK_C32_ENTRY_BARRIER) and not interpret
+    fused_bufs = stage.shapes([], [], fp.scratch) if interpret or entry else []
     v3 = plan.v3_kwargs()
     oproj_at = g.oproj_at
     assert oproj_at in ("entry", "idx", "late"), oproj_at
@@ -198,9 +202,18 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         (qkv_v, cs_v, pa_v, fa_v, qt_v, src_v, cpos_v, lp_v, ll_v, base_v, had_v, ssem) = take(n_staged + 1)
         (q_v, k_v, v_v, iq_v, ik_v, gat_v, qrows_v, scores_v, cand_v, a2a_in, a2a_out, qrot_v, attn_v, xa_v,
          ow_v, os_v, tab_v, psem, gsend, grecv, asend, arecv, bar, osem) = take(24)
-        fbufs = take(len(fused_bufs)) if interpret else None
+        fbufs = take(len(fused_bufs)) if interpret or entry else None
         tail_scr = take(len(t_scr))
         tail_st = tail.start(tail_in, tail_scr) if tail is not None else None
+        if entry:
+            # 0. entry barrier round: the 4 lane-group ranks (gather, all-to-all) and the DCP partner (fused). Its own
+            # REGULAR semaphore; waited at stage 2, so its latency runs under the operand copies and the rope.
+            me0 = me_s[0]
+            a0, b0 = me0 // g.dcp, lax.rem(me0, g.dcp)
+            peers = [(b0 + j * g.dcp,) for j in range(lanes)]
+            peers += [(a0 * g.dcp + lax.rem(b0 + k, g.dcp),) for k in range(1, g.dcp)]
+            for dev in peers:
+                pl.semaphore_signal(bar.at[0], inc=1, device_id=dev, device_id_type=pl.DeviceIdType.MESH)
 
         # Small operands: all in flight at entry, each waited right before its first reader (stage.ToVmem would
         # copy them one by one at their stages' entries, on the critical path).
@@ -225,6 +238,13 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         if "nogather" in _PROBE:  # timing probe only: every lane slab = this rank's iq (wrong numerics)
             for a in range(lanes):
                 gat_v[a] = iq_v[...]
+        elif entry:
+            pl.semaphore_wait(bar.at[0], lanes + g.dcp - 1)
+            tar.BARRIER_SKIP[0] = True
+            try:
+                gsends = gpart.start(me_s, iq_v, gat_v, gsend, grecv)
+            finally:
+                tar.BARRIER_SKIP[0] = False
         else:
             with barrier(tar, bar.at[0]):
                 gsends = gpart.start(me_s, iq_v, gat_v, gsend, grecv)
@@ -263,7 +283,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
             a2a_in[a] = cand_v[pl.ds(a * t, t), :]
         if "noa2a" in _PROBE:  # timing probe only: keep this rank's own parts (wrong numerics)
             a2a_out[...] = a2a_in[...]
-        elif "noa2abar" in _PROBE:
+        elif "noa2abar" in _PROBE or entry:
             # The gather's barrier round (stage 2, same group, same call) already has every peer in this call, and
             # a2a_out is call-lifetime scratch: the copies need no round of their own. Probe until proven bitwise.
             tar.BARRIER_SKIP[0] = True
@@ -283,9 +303,13 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         # 12. fused DCP attention (the lanes' lists merged in the body)
         for c in (w_lp, w_ll, w_base, w_had):
             c.wait()
-        with barrier(msa_dcp_fused, bar.at[2]):
-            stage.run(fp.kern, [qrot_v, a2a_out, lp_v, ll_v, base_v, atab, kv_r, sc_r, had_v], [attn_v],
-                      fp.scratch, lead=tuple(fsp), bufs=fbufs)
+        msa_dcp_fused.BARRIER_SKIP[0] = entry
+        try:
+            with barrier(msa_dcp_fused, bar.at[2]):
+                stage.run(fp.kern, [qrot_v, a2a_out, lp_v, ll_v, base_v, atab, kv_r, sc_r, had_v], [attn_v],
+                          fp.scratch, lead=tuple(fsp), bufs=fbufs)
+        finally:
+            msa_dcp_fused.BARRIER_SKIP[0] = False
         # 13. o_proj
         if oproj_at == "late":
             for c in pf:
@@ -330,7 +354,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         pltpu.SemaphoreType.DMA((1 + (len(DEBUG_OUTPUTS) if debug else 0),)),
     ]
     scratch = staged_scratch + persist + list(fused_bufs) + t_scr
-    persist_bytes = _bytes(staged) + _bytes(persist) + _bytes(t_scr)
+    persist_bytes = _bytes(staged) + _bytes(persist) + _bytes(t_scr) + (_bytes(fused_bufs) if entry else 0)
     idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4
     vmem = persist_bytes + max(idx_bytes, fp.vmem_limit, cp["vmem_bytes"], tail.vmem_scoped if tail else 0) + (8 << 20)
 

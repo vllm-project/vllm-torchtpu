@@ -62,6 +62,10 @@ from jax.experimental.pallas import tpu as pltpu
 # stage: barrier counts are fungible, so stages sharing the call's one barrier semaphore could consume each other's
 # signals. None = the call's barrier semaphore (the standalone served call).
 BARRIER_OVERRIDE = [None]
+# A parent whose entry barrier round already covers the DCP partner, with this
+# stage's scratch living for the whole call, sets BARRIER_SKIP[0] = True: no
+# round of this stage's own (TPU_MINIMAX_M3_MK_C32_ENTRY_BARRIER).
+BARRIER_SKIP = [False]
 
 
 def _barrier_semaphore():
@@ -665,7 +669,8 @@ def _body(
     # 1. Both ranks are in the call (their scratch is live); exchange the
     # query heads and the candidates.
     _SC.enter("x_bar")
-    if not interpret and "nobar" not in probes:  # the CPU interpreter runs the ranks in lockstep
+    # The CPU interpreter runs the ranks in lockstep.
+    if not interpret and "nobar" not in probes and not BARRIER_SKIP[0]:
         barrier = _barrier_semaphore()
         pl.semaphore_signal(
             barrier,
