@@ -481,8 +481,6 @@ class RaidenOffloadingManager(OffloadingManager):
         # `build_store_storage_backend_config`. Empty keeps the store DRAM-only.
         secondary_backend_configs: Sequence[object] = (),
         dp_rank: int = 0,
-        allow_remote_lookup: RemoteLookupHook | None = None,
-        allow_peer_read: PeerReadHook | None = None,
         # Test overrides: allow injecting mock store instance and type bindings.
         store: Any = None,
         store_types: Any = None,
@@ -501,8 +499,8 @@ class RaidenOffloadingManager(OffloadingManager):
         # Cross-instance sharing: publishing blocks to the global registry
         # requires a peer-reachable store_server_ip.
         self._enable_global = bool(global_registry_address)
-        self._allow_remote_lookup: RemoteLookupHook | None = allow_remote_lookup
-        self._allow_peer_read: PeerReadHook | None = allow_peer_read
+        self._allow_remote_lookup: RemoteLookupHook | None = None
+        self._allow_peer_read: PeerReadHook | None = None
         if self._enable_global and not store_server_ip:
             # KVCacheStore requires a dialable store_server_ip to advertise
             # reachable endpoints to the global registry. Falling back to
@@ -761,6 +759,12 @@ class RaidenOffloadingManager(OffloadingManager):
     ) -> None:
         """Configure per-request hooks that gate global-registry peer reads.
 
+        Both hooks are consulted in `lookup()` and re-checked in
+        `prepare_load()` before taking a `REMOTE` slice from the shared stash.
+        Within a single `lookup()` or `prepare_load()` call, `allow_peer_read`
+        results are cached per owner. Hooks must be idempotent and return the
+        same answer across `lookup()` and `prepare_load()` for a given request.
+
         Args:
             allow_remote_lookup: Called before probing the global registry
                 with `(req_context)`. Returning False skips the global lookup
@@ -775,7 +779,8 @@ class RaidenOffloadingManager(OffloadingManager):
 
     def _remote_lookup_allowed(self, req_context: ReqContext) -> bool:
         return self._enable_global and (
-            self._allow_remote_lookup is None or self._allow_remote_lookup(req_context)
+            self._allow_remote_lookup is None
+            or bool(self._allow_remote_lookup(req_context))
         )
 
     def _peer_read_allowed(

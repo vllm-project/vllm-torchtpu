@@ -5614,23 +5614,24 @@ class TestPeerReadHooks(unittest.TestCase):
 
     def test_hooks_gate_per_request_via_req_context(self):
         seed_global_entries(self.store, _key(1), raiden_id=FakeRaidenId("10.0.0.1"))
-        manager = make_global_manager(
-            self.store,
+        self.manager.set_peer_read_hooks(
             allow_remote_lookup=lambda ctx: ctx.req_id != "req_deny_lookup",
             allow_peer_read=lambda ctx, owner: (
-                ctx.req_id == "req_allow" and owner.job_name == "10.0.0.1"
+                ctx.req_id != "req_deny_peer" and owner.job_name == "10.0.0.1"
             ),
         )
 
         # Rejected before probing the global registry.
         self.assertEqual(
-            manager.lookup(_key(1), _ctx("req_deny_lookup")), LookupResult.MISS
+            self.manager.lookup(_key(1), _ctx("req_deny_lookup")), LookupResult.MISS
         )
         # Queries global registry, then rejected specifically by allow_peer_read.
         self.assertEqual(
-            manager.lookup(_key(1), _ctx("req_deny_peer")), LookupResult.MISS
+            self.manager.lookup(_key(1), _ctx("req_deny_peer")), LookupResult.MISS
         )
-        self.assertEqual(manager.lookup(_key(1), _ctx("req_allow")), LookupResult.HIT)
+        self.assertEqual(
+            self.manager.lookup(_key(1), _ctx("req_allow")), LookupResult.HIT
+        )
         lookup_calls = self.store.calls_named("lookup")
         self.assertEqual([c.args[1] for c in lookup_calls], [False, True, True])
 
@@ -5675,39 +5676,56 @@ class TestPeerReadHooks(unittest.TestCase):
         peer_a = FakeRaidenId("10.0.0.1")
         key_remote_only = _key(1)
         key_with_storage = _key(2)
-        seed_global_entries(self.store, key_remote_only, raiden_id=peer_a)
-        seed_global_entries(self.store, key_with_storage, raiden_id=peer_a)
-        seed_storage_entries(self.store, key_with_storage)
-
-        self.manager.set_peer_read_hooks(
-            allow_remote_lookup=lambda ctx: ctx.req_id == "req_allow",
-            allow_peer_read=lambda ctx, owner: (
-                ctx.req_id == "req_allow" and owner == peer_a
+        cases = (
+            (
+                "remote_lookup",
+                lambda ctx: ctx.req_id == "req_allow",
+                None,
+            ),
+            (
+                "peer_read",
+                None,
+                lambda ctx, owner: ctx.req_id == "req_allow" and owner == peer_a,
             ),
         )
+        for deny_via, allow_remote_lookup, allow_peer_read in cases:
+            with self.subTest(deny_via=deny_via):
+                store = FakeKVCacheStore()
+                manager = make_global_manager(store)
+                seed_global_entries(store, key_remote_only, raiden_id=peer_a)
+                seed_global_entries(store, key_with_storage, raiden_id=peer_a)
+                seed_storage_entries(store, key_with_storage)
+                manager.set_peer_read_hooks(
+                    allow_remote_lookup=allow_remote_lookup,
+                    allow_peer_read=allow_peer_read,
+                )
 
-        # req_allow stashes REMOTE slices for both keys, then defers prepare_load.
-        self.assertEqual(
-            self.manager.lookup(key_remote_only, _ctx("req_allow")), LookupResult.HIT
-        )
-        self.assertEqual(
-            self.manager.lookup(key_with_storage, _ctx("req_allow")), LookupResult.HIT
-        )
+                # req_allow stashes REMOTE slices, then defers prepare_load.
+                self.assertEqual(
+                    manager.lookup(key_remote_only, _ctx("req_allow")),
+                    LookupResult.HIT,
+                )
+                self.assertEqual(
+                    manager.lookup(key_with_storage, _ctx("req_allow")),
+                    LookupResult.HIT,
+                )
 
-        # req_deny must not pop req_allow's REMOTE slices for key_remote_only.
-        spec_miss = self.manager.prepare_load([key_remote_only], _ctx("req_deny"))
-        self.assertFalse(spec_miss.pinned)
-        for h in sub_hashes(key_remote_only):
-            self.assertIn(h, self.manager._remote_slices)
+                # req_deny must not pop req_allow's REMOTE slices.
+                spec_miss = manager.prepare_load([key_remote_only], _ctx("req_deny"))
+                self.assertFalse(spec_miss.pinned)
+                for h in sub_hashes(key_remote_only):
+                    self.assertIn(h, manager._remote_slices)
 
-        # When SHARED_STORAGE also holds the key, req_deny loads from DISK
-        # rather than popping req_allow's REMOTE slice.
-        spec_disk = self.manager.prepare_load([key_with_storage], _ctx("req_deny"))
-        self.assertTrue(spec_disk.pinned)
-        self.assertEqual(
-            spec_disk.key_sources,
-            {key_with_storage: ((CacheHitSource.DISK, 4),)},
-        )
+                # When SHARED_STORAGE also holds the key, req_deny loads from
+                # DISK and leaves req_allow's REMOTE slices untouched.
+                spec_disk = manager.prepare_load([key_with_storage], _ctx("req_deny"))
+                self.assertTrue(spec_disk.pinned)
+                self.assertEqual(
+                    spec_disk.key_sources,
+                    {key_with_storage: ((CacheHitSource.DISK, 4),)},
+                )
+                for h in sub_hashes(key_with_storage):
+                    self.assertIn(h, manager._remote_slices)
 
     def test_denied_remote_does_not_wait_on_inflight_peer_read(self):
         peer_a = FakeRaidenId("10.0.0.1")
@@ -5805,11 +5823,11 @@ class TestPeerReadHooks(unittest.TestCase):
                 connector.set_peer_read_hooks(
                     allow_remote_lookup=lambda ctx: ctx.req_id != "req_deny_lookup",
                     allow_peer_read=lambda ctx, owner: (
-                        ctx.req_id == "req_allow" and owner.job_name == "10.0.0.1"
+                        ctx.req_id != "req_deny_peer" and owner.job_name == "10.0.0.1"
                     ),
                 )
 
-                # Denied by allow_remote_lookup before global registry query.
+                # Denied only by allow_remote_lookup (skips global registry).
                 connector.on_new_request(req_deny_lookup)
                 self.assertEqual(
                     connector.get_num_new_matched_tokens(req_deny_lookup, 0),
@@ -5829,13 +5847,16 @@ class TestPeerReadHooks(unittest.TestCase):
                     connector.get_num_new_matched_tokens(req_allow, 0),
                     (block_size, True),
                 )
+                self.assertEqual(
+                    [c.args[1] for c in store.calls_named("lookup")],
+                    [False, True, True],
+                )
 
-        # Worker role has connector_scheduler=None; verify set_peer_read_hooks
-        # is a safe no-op that does not raise and leaves self.manager untouched.
+        # Worker role has connector_scheduler=None; only verifies the call does
+        # not raise.
         worker_connector = object.__new__(TPURaidenOffloadingConnector)
         worker_connector.connector_scheduler = None
         worker_connector.set_peer_read_hooks(allow_peer_read=lambda _c, _o: False)
-        self.assertIsNone(self.manager._allow_peer_read)
 
 
 if __name__ == "__main__":
