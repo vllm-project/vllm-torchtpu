@@ -36,7 +36,7 @@ import numpy as np
 import torch
 
 from vllm_torchtpu import model_features
-from vllm_torchtpu.compilation import direct_dispatch
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
@@ -123,14 +123,10 @@ def subst_prefix_extract_impl(
     return ids.clone(), drafts
 
 
-# SharedFeatures.direct_dispatch: direct calls of the compiled graphs once
-# their inputs repeat (compilation/direct_dispatch.py).
-spec_tail_compiled = static_shape_args_owned(direct_dispatch.tpu_compile(spec_tail))
-subst_prefix_compiled = static_shape_args_owned(
-    direct_dispatch.tpu_compile(subst_prefix_impl)
-)
+spec_tail_compiled = static_shape_args_owned(tpu_compile(spec_tail))
+subst_prefix_compiled = static_shape_args_owned(tpu_compile(subst_prefix_impl))
 subst_prefix_extract_compiled = static_shape_args_owned(
-    direct_dispatch.tpu_compile(subst_prefix_extract_impl)
+    tpu_compile(subst_prefix_extract_impl)
 )
 
 
