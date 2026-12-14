@@ -1073,6 +1073,32 @@ class TestPacedLoads(unittest.TestCase):
         self.assertFalse(finished[4].success)
         self.assertEqual(self.store.pinned_hashes(), {})
 
+    def test_empty_step_launches_every_queued_piece_at_once(self):
+        self.manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
+        self.manager.prepare_load([_key(2)], _ctx("r2"))
+        self.manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
+        self.manager.submit_load_job(4, [_key(2)], [12], "r2")
+        self.manager.launch_loads_for_empty_step()
+        self.assertEqual(
+            self._loads(),
+            [
+                (sub_hashes(_key(0)) + sub_hashes(_key(1)), list(range(40, 48))),
+                (sub_hashes(_key(2)), [48, 49, 50, 51]),
+            ],
+        )
+        for n in range(3):
+            self.store.complete_load(sub_hashes(_key(n)))
+        finished = self._iteration()
+        self.assertEqual(sorted(job.job_id for job in finished), [3, 4])
+        self.assertTrue(all(job.success for job in finished))
+        self.assertEqual(self.store.pinned_hashes(), {})
+        # A whole-queue launch is not a piece: it sets no per-block estimate.
+        self.assertEqual(self.manager._piece_s_per_block, 0.0)
+
+    def test_empty_step_with_nothing_queued_launches_nothing(self):
+        self.manager.launch_loads_for_empty_step()
+        self.assertEqual(self._loads(), [])
+
 
 @patch("vllm_torchtpu.offload.raiden_store._LOAD_INFLIGHT_BLOCKS", 4)
 class TestPacedLoadsInPipelineWaves(unittest.TestCase):

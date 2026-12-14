@@ -81,6 +81,7 @@ import hashlib
 import math
 import os
 import socket
+import sys
 import threading
 import time
 from collections import deque
@@ -1442,18 +1443,28 @@ class RaidenOffloadingManager(OffloadingManager):
                 self._launch_queued_loads()
         return now + _STREAM_TICK_S
 
-    def _launch_queued_loads(self) -> None:
+    def launch_loads_for_empty_step(self) -> None:
+        """Launches every queued load sub-block at once. Called when the
+        step being scheduled carries no tokens: no step input upload follows
+        that a load could delay, and the requests whose loads are queued are
+        what leaves the step empty. The whole-queue launch times no piece."""
+        if not self._queued_loads:
+            return
+        self._launch_queued_loads(limit=sys.maxsize)
+        self._piece_launch = None
+
+    def _launch_queued_loads(self, limit: int | None = None) -> None:
         """Launches queued local load sub-blocks, oldest job first, while
-        fewer than _LOAD_INFLIGHT_BLOCKS are in flight."""
-        while (
-            self._queued_loads and self._local_loads_in_flight < _LOAD_INFLIGHT_BLOCKS
-        ):
+        fewer than `limit` (default _LOAD_INFLIGHT_BLOCKS) are in flight."""
+        if limit is None:
+            limit = _LOAD_INFLIGHT_BLOCKS
+        while self._queued_loads and self._local_loads_in_flight < limit:
             queued = self._queued_loads[0]
             if queued.admission.failed:
                 # The job recomputes anyway; spend no transfer on the rest.
                 self._fail_queued_loads({queued.admission.job_id})
                 continue
-            n = _LOAD_INFLIGHT_BLOCKS - self._local_loads_in_flight
+            n = limit - self._local_loads_in_flight
             sub_hashes = queued.sub_hashes[:n]
             device_ids = queued.device_block_ids[:n]
             del queued.sub_hashes[:n]

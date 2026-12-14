@@ -750,6 +750,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 job.req_id,
                 pinned=src_spec.pinned,
             )
+        if scheduler_output.total_num_scheduled_tokens == 0:
+            manager.launch_loads_for_empty_step()
 
         # Handle jobs_to_flush (source blocks are about to be recycled):
         # - Cancel fence-pending stores before they start.
