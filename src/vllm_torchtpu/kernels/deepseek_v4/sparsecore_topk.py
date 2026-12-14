@@ -51,6 +51,16 @@ Single-stage multi-subcore selection with VMEM_SHARED global histogram:
    the same reasons as 6; the capacity of 6 then only adds a P = 1 body below
    a range that starts above 1 (16 rows or fewer).
 
+8. ``TPU_SC_TOPK_P1_SAMPLED_BOUND`` (P = 1 wave loop with candidate
+   compaction): the L0 and L1 histograms of every 2**P1_FILTER_LOG-th chunk of a
+   row give a key bound that about P1_FILTER_TARGET of its keys reach; one pass
+   copies the keys at or above it, with their columns and in column order, into
+   the compaction buffers, and the exact selection runs on them alone instead of
+   on the whole row (whose full L0 histogram and refinement pass go away). The
+   survivors hold the top k and all of its boundary ties whenever there are at
+   least k of them; otherwise (or with more than P1_FILTER_CAP) the row, still
+   resident and unchanged, is selected whole. Bitwise identical.
+
 Output rows are the top-k column indices in unspecified order, ``-1``
 suffix-padded, matching an exact top-k over the given scores as a set (equal
 boundary scores may be broken differently). ``-inf`` scores and positions at
@@ -79,6 +89,14 @@ NUM_BUCKETS = 256
 MAX_SLICE_WORDS = 32 * 1024
 # Unroll factor for the loops that walk the whole resident slice.
 SCAN_UNROLL = 8
+
+# TPU_SC_TOPK_P1_SAMPLED_BOUND (module docstring, 8): sample every 16th chunk, aim
+# the bound at P1_FILTER_TARGET keys a row, select on at most P1_FILTER_CAP. The
+# target leaves room for sampling noise above k only up to k = P1_FILTER_TARGET / 2;
+# larger k keeps the whole-row selection.
+P1_FILTER_LOG = 4
+P1_FILTER_TARGET = 4096
+P1_FILTER_CAP = 16384
 
 L0_SHIFT = 24
 REFINEMENT_LEVELS = ((16, 0xFF), (8, 0xFF), (0, 0xFF))
@@ -167,6 +185,7 @@ def _topk_body(
     row_stride: int | None = None,
     lengths_vmem: Any = None,
     p1_compact_cap: int = 0,
+    p1_sampled_bound: bool = False,
 ):
     dcp_merge = local_idxs_hbm is not None
     # A runtime P (`_p_from_longest_row`) is a cooperative group of 2 to 16 on
@@ -182,6 +201,7 @@ def _topk_body(
         and cand_col_vmem is not None
     )
     use_p1_async_out = lone and not dcp_merge and out_sems is not None
+    use_p1_filter = use_p1_compact and p1_sampled_bound
     out_stride = k + LANES
     if rank_major_dcp:
         # Unpadded DCP merge (see `_sc_topk_direct`): one wave at P = 1, the
@@ -396,6 +416,73 @@ def _topk_body(
             0, bound, unroll=2, carry=(jnp.int32(0), jnp.int32(0))
         )(body)  # pytype: disable=bad-argument-type
 
+    def sampled_compact(scores_vmem, walk_chunks):
+        """The sampled bound (module docstring, 8) of the resident row: its keys
+        at or above the bound into cand_key_vmem / cand_col_vmem in column order.
+        Returns (filtered, survivor chunks); the row itself is left unchanged
+        for a row that is not filtered. Leaves the histogram zeroed."""
+        stride = (1 << P1_FILTER_LOG) * LANES
+        sample_chunks = jnp.right_shift(
+            walk_chunks + ((1 << P1_FILTER_LOG) - 1), P1_FILTER_LOG
+        )
+
+        def sample_key(j):
+            return monotone_key(scores_vmem[pl.ds(j * stride, LANES)])
+
+        def sample0_body(j):
+            key = sample_key(j)
+            bucket = jnp.right_shift(key, L0_SHIFT) + jnp.int32(NUM_BUCKETS // 2)
+            hist_add(bucket, key > neg_inf_key)
+
+        plsc.parallel_loop(0, sample_chunks, unroll=4)(sample0_body)
+        total_s = scan_glob(NUM_BUCKETS // LANES)
+        rank_s = jnp.int32(P1_FILTER_TARGET >> P1_FILTER_LOG)
+        use = total_s > rank_s
+        b_s = find_bucket(NUM_BUCKETS // LANES, total_s - rank_s)
+        quota_s = rank_s - (total_s - vec_at(glob_vmem, b_s))
+        prefix_s = b_s - jnp.int32(NUM_BUCKETS // 2)
+        lo_s, hi_s = key_window(prefix_s, jnp.int32(L0_SHIFT))
+        zero_hist(NUM_BUCKETS // LANES)
+
+        def sample1_body(j):
+            key = sample_key(j)
+            bucket = jnp.bitwise_and(jnp.right_shift(key, 16), jnp.int32(0xFF))
+            hist_add(bucket, (key > lo_s) & (key <= hi_s))
+
+        plsc.parallel_loop(0, jnp.where(use, sample_chunks, 0), unroll=4)(sample1_body)
+        in_bucket_s = scan_glob(jnp.where(use, NUM_BUCKETS // LANES, 0))
+        b1_s = find_bucket(NUM_BUCKETS // LANES, in_bucket_s - quota_s)
+        gate_s, _ = key_window(jnp.left_shift(prefix_s, 8) | b1_s, jnp.int32(16))
+
+        def compact_body(i, woff):
+            key = monotone_key(scores_vmem[pl.ds(i * LANES, LANES)])
+            surv = key > gate_s
+            # Clamped: a row past the cap is selected whole, so its spill is junk.
+            dst = jnp.minimum(woff, P1_FILTER_CAP)
+            plsc.store_compressed(cand_key_vmem.at[pl.ds(dst, LANES)], key, mask=surv)
+            plsc.store_compressed(
+                cand_col_vmem.at[pl.ds(dst, LANES)], i * LANES + lane_iota, mask=surv
+            )
+            return woff + plsc.all_reduce_population_count(surv)[0]
+
+        n_surv = plsc.parallel_loop(
+            0, jnp.where(use, walk_chunks, 0), unroll=4, carry=jnp.int32(0)
+        )(compact_body)  # pytype: disable=bad-argument-type
+        filtered = use & (n_surv >= k) & (n_surv <= P1_FILTER_CAP)
+        surv_chunks = _cdiv_dyn(n_surv)
+
+        @pl.when(filtered)
+        def _():
+            tail = (surv_chunks - 1) * LANES
+            cand_key_vmem[pl.ds(tail, LANES)] = jnp.where(
+                tail + lane_iota < n_surv,
+                cand_key_vmem[pl.ds(tail, LANES)],
+                neg_inf_key,
+            )
+
+        zero_hist(NUM_BUCKETS // LANES)
+        return filtered, surv_chunks
+
     def _run_step(
         scores_vmem,
         len_slice_vmem,
@@ -439,6 +526,12 @@ def _topk_body(
 
         zero_hist(NUM_BUCKETS // LANES)
 
+        def hist0_body(i):
+            key = monotone_key(scores_vmem[pl.ds(i * LANES, LANES)])
+            scores_vmem[pl.ds(i * LANES, LANES)] = key
+            bucket = jnp.right_shift(key, L0_SHIFT) + jnp.int32(NUM_BUCKETS // 2)
+            hist_add(bucket, key > neg_inf_key)
+
         @pl.when(i_hi > 0)
         def _():
             tail = (walk_chunks - 1) * LANES
@@ -447,14 +540,26 @@ def _topk_body(
                 scores_vmem[pl.ds(tail, LANES)],
                 jnp.int32(BITS_NEG_INF),
             )
+            if not use_p1_filter:
+                plsc.parallel_loop(0, walk_chunks, unroll=SCAN_UNROLL)(hist0_body)
 
-            def hist0_body(i):
-                key = monotone_key(scores_vmem[pl.ds(i * LANES, LANES)])
-                scores_vmem[pl.ds(i * LANES, LANES)] = key
+        # Candidates the sampled bound already compacted (module docstring, 8).
+        filtered = jnp.bool_(False)
+        surv_chunks = jnp.int32(0)
+        if use_p1_filter:
+            filtered, surv_chunks = sampled_compact(scores_vmem, walk_chunks)
+            plsc.parallel_loop(
+                0, jnp.where(filtered, 0, walk_chunks), unroll=SCAN_UNROLL
+            )(hist0_body)
+
+            def hist0_cand_body(i):
+                key = cand_key_vmem[pl.ds(i * LANES, LANES)]
                 bucket = jnp.right_shift(key, L0_SHIFT) + jnp.int32(NUM_BUCKETS // 2)
                 hist_add(bucket, key > neg_inf_key)
 
-            plsc.parallel_loop(0, walk_chunks, unroll=SCAN_UNROLL)(hist0_body)
+            plsc.parallel_loop(
+                0, jnp.where(filtered, surv_chunks, 0), unroll=SCAN_UNROLL
+            )(hist0_cand_body)
 
         if fused_reduce:
             exchange_hist(0, active)
@@ -474,9 +579,6 @@ def _topk_body(
         prefix = b_star - jnp.int32(NUM_BUCKETS // 2)
         shift = jnp.int32(L0_SHIFT)
         done = keep_all | (quota == cnt)
-
-        compacted = jnp.bool_(False)
-        comp_chunks = jnp.int32(0)
 
         def level(
             lvl_shift,
@@ -637,7 +739,7 @@ def _topk_body(
 
             carry = lax.fori_loop(0, len(REFINEMENT_LEVELS), lvl_iter, carry)
         elif use_p1_compact:
-            comp_state = (compacted, comp_chunks)
+            comp_state = (filtered, surv_chunks)
             for lvl_idx, (lvl_shift, lvl_mask) in enumerate(REFINEMENT_LEVELS, start=1):
                 carry, comp_state = level(
                     lvl_shift,
@@ -1724,6 +1826,7 @@ def _sc_topk_direct(
     rank_major_dcp: int = 0,
     coop_v2: bool = False,
     one_subcore_capacity: int = 0,
+    p1_sampled_bound: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Single-stage SparseCore top-k on 32 subcores.
 
@@ -1895,6 +1998,11 @@ def _sc_topk_direct(
         )
         else 0
     )
+    # The sampled bound's survivors go where the P = 1 compaction puts its own.
+    p1_sampled_bound = (
+        p1_sampled_bound and p1_compact_cap > 0 and 2 * k <= P1_FILTER_TARGET
+    )
+    cand_words = max(p1_compact_cap, P1_FILTER_CAP if p1_sampled_bound else 0)
     scratch_types = (
         pltpu.VMEM((NUM_BUCKETS + LANES,), jnp.int32),  # glob_vmem
         pltpu.VMEM((out_buf_mult * (k + LANES),), jnp.int32),  # rowbuf_vmem
@@ -1944,10 +2052,10 @@ def _sc_topk_direct(
         scratch_types = (
             *scratch_types,
             None,  # lidx_vmem
-            pltpu.VMEM((p1_compact_cap + 2 * LANES,), jnp.int32)
+            pltpu.VMEM((cand_words + 2 * LANES,), jnp.int32)
             if p1_compact_cap > 0
             else None,  # cand_key_vmem
-            pltpu.VMEM((p1_compact_cap + 2 * LANES,), jnp.int32)
+            pltpu.VMEM((cand_words + 2 * LANES,), jnp.int32)
             if p1_compact_cap > 0
             else None,  # cand_col_vmem
             pltpu.SemaphoreType.DMA((4,)) if p1_async_out else None,  # out_sems
@@ -1966,6 +2074,7 @@ def _sc_topk_direct(
         rank_major_dcp=rank_major_dcp,
         coop_v2=coop_v2,
         p1_compact_cap=p1_compact_cap if p == 1 else 0,
+        p1_sampled_bound=p1_sampled_bound and p == 1,
     )
     if local_idxs is not None:
         orig_body = body_fn
@@ -2003,6 +2112,7 @@ def _sc_topk_direct(
                 p=1,
                 num_waves=one_subcore_waves,
                 p1_compact_cap=p1_compact_cap,
+                p1_sampled_bound=p1_sampled_bound,
                 **common,
             )
             if p_lo == 1
@@ -2033,10 +2143,13 @@ def _sc_topk_direct(
                 return_scores=return_scores,
                 row_stride=p * slice_len,
                 p1_compact_cap=p1_compact_cap,
+                p1_sampled_bound=p1_sampled_bound,
             ),
             split=body_fn,
         )
         name += f"_p1upto{one_subcore_capacity}"
+    if p1_sampled_bound:
+        name += "_sb"
 
     # TPU_SC_TOPK_COST_BYTES: a cost hint for XLA's latency-hiding scheduler on
     # decode-sized calls (b <= 32), which otherwise sizes the SparseCore call's
@@ -2162,6 +2275,7 @@ def _one_subcore_capacity(
         "coop_v2",
         "one_subcore_capacity",
         "runtime_p",
+        "p1_sampled_bound",
     ),
 )
 def sparsecore_topk(
@@ -2175,6 +2289,7 @@ def sparsecore_topk(
     coop_v2: bool | None = None,
     one_subcore_capacity: int | None = None,
     runtime_p: bool | None = None,
+    p1_sampled_bound: bool | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:  # i32[b, k] or (i32[b, k], i32[b, k])
     """Exact top-k indices per row, unsorted, -1 suffix-padded.
 
@@ -2191,6 +2306,10 @@ def sparsecore_topk(
     longest row instead of running every row at the top of the range, and
     writes its rows in place (`_sc_topk_direct`'s ``p_max``). Bitwise
     identical.
+
+    ``p1_sampled_bound`` (None reads ``TPU_SC_TOPK_P1_SAMPLED_BOUND``): rows the
+    P = 1 body selects with candidate compaction select on the keys at or above
+    a bound sampled from the row (module docstring, 8). Bitwise identical.
 
     When ``p > 1`` (for ``b < 32`` or ``n > 64K``), subcores on the same
     SparseCore cooperatively compute a global histogram in ``VMEM_SHARED`` to
@@ -2221,6 +2340,8 @@ def sparsecore_topk(
         one_subcore_capacity = envs.TPU_SC_TOPK_ONE_SUBCORE_CAPACITY
     if runtime_p is None:
         runtime_p = envs.TPU_SC_TOPK_RUNTIME_P
+    if p1_sampled_bound is None:
+        p1_sampled_bound = envs.TPU_SC_TOPK_P1_SAMPLED_BOUND
     p = _pick_partition(b, n, k)
     if runtime_p:
         p_lo = _batch_partition(b, n, k)
@@ -2237,6 +2358,7 @@ def sparsecore_topk(
                 scheduling_group_id=scheduling_group_id,
                 coop_v2=coop_v2,
                 one_subcore_capacity=capacity,
+                p1_sampled_bound=p1_sampled_bound,
             )
     return _sc_topk_direct(
         scores,
@@ -2248,6 +2370,7 @@ def sparsecore_topk(
         scheduling_group_id=scheduling_group_id,
         coop_v2=coop_v2,
         one_subcore_capacity=_one_subcore_capacity(b, n, k, one_subcore_capacity),
+        p1_sampled_bound=p1_sampled_bound,
     )
 
 

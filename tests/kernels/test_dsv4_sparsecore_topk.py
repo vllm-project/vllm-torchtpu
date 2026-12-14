@@ -693,3 +693,103 @@ def test_scheduling_group_ids_do_not_change_the_selection(kind):
         np.sort(np.take_along_axis(scores, np.maximum(plain, 0), axis=1), axis=1),
         np.sort(np.take_along_axis(scores, np.maximum(grouped, 0), axis=1), axis=1),
     )
+
+
+# --------------------------------------------------------------------------- #
+# Decode-shaped calls with the P = 1 capacity: the sampled bound (module
+# docstring, 8).
+# --------------------------------------------------------------------------- #
+# The DCP8 decode indexer's local top-k at max-model-len 1M: n = 131072 words per
+# rank, 4 rows per request (MTP 3). A request past 524,288 tokens has rows past
+# the 65,536-word capacity.
+DECODE_N = 131072
+DECODE_CAPACITY = 65536
+
+
+def _decode_case(b: int, contexts: list[int], kind: str, rng: np.random.Generator):
+    rows = [min(DECODE_N, -(-(c + t) // 8)) for c in contexts for t in range(4)]
+    rows += [0] * (b - len(rows))  # padded token rows
+    lengths = np.asarray(rows[:b], np.int32)
+    if kind == "recency":
+        # The top keys sit at the end of each row, where sampling sees few.
+        scores = rng.standard_normal((b, DECODE_N), dtype=np.float32)
+        ramp = np.linspace(0.0, 6.0, DECODE_N, dtype=np.float32) ** 4
+        scores += ramp[None, :] / ramp[-1] * 8.0
+    elif kind == "sample_high":
+        # Every sampled chunk holds a row's largest keys, so the bound keeps
+        # fewer than k and the row is selected whole.
+        scores = rng.standard_normal((b, DECODE_N), dtype=np.float32)
+        chunk = np.arange(DECODE_N) // LANES
+        scores[:, chunk % 16 == 0] += 100.0
+    else:
+        scores = _scores(kind, b, DECODE_N, rng)
+    return scores, lengths
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("kind", ["random", "heavy_ties", "recency"])
+def test_sampled_bound_on_the_plain_p1_body_is_bitwise(kind):
+    """The sampled bound without a capacity: a width that runs P = 1 itself."""
+    b, n, k = 64, 32768, 2048
+    rng = np.random.default_rng(SEED)
+    scores = _scores("random" if kind == "recency" else kind, b, n, rng)
+    if kind == "recency":
+        scores += np.linspace(0.0, 8.0, n, dtype=np.float32)[None, :] ** 2
+    row_lengths = rng.integers(0, n + 1, size=(b,), dtype=np.int32)
+    assert _pick_partition(b, n, k) == 1
+    s, lens = jnp.asarray(scores), jnp.asarray(row_lengths)
+
+    def run(sampled):
+        return sparsecore_topk(s, k, lens, return_scores=True, p1_sampled_bound=sampled)
+
+    want = run(False)
+    assert _mismatch(scores, np.asarray(want[0]), k, row_lengths) is None
+    for got, ref in zip(run(True), want):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+
+
+DECODE_CASES = [
+    # (b, request contexts): a typical ragged batch; one 570K request (rows
+    # past the capacity); two such requests; a partial last wave.
+    pytest.param(
+        96, [45000, 97000, 210000, 60000, 130000, 280000] * 4, id="b96-ragged"
+    ),
+    pytest.param(96, [45000, 570479, 210000, 60000, 130000, 280000] * 4, id="b96-long"),
+    pytest.param(96, [800000, 31000, 1046528] + [90000] * 21, id="b96-two-long"),
+    pytest.param(80, [570479] + [120000] * 16, id="b80-long-partial"),
+    pytest.param(48, [3000, 100, 4096, 700000] * 3, id="b48-short-and-long"),
+]
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("b,contexts", DECODE_CASES)
+@pytest.mark.parametrize(
+    "kind", ["random", "heavy_ties", "strict_desc", "recency", "sample_high"]
+)
+@pytest.mark.parametrize(
+    "variant",
+    [
+        dict(p1_sampled_bound=True),
+    ],
+    ids=["sampled"],
+)
+def test_decode_capacity_variants_are_bitwise(b, contexts, kind, variant):
+    """Same indices in the same order and the same keys as the default capacity
+    call, which is itself checked against the exact reference."""
+    scores, row_lengths = _decode_case(b, contexts, kind, np.random.default_rng(SEED))
+    s, lens = jnp.asarray(scores), jnp.asarray(row_lengths)
+
+    def run(**kw):
+        return sparsecore_topk(
+            s,
+            2048,
+            lens,
+            return_scores=True,
+            one_subcore_capacity=DECODE_CAPACITY,
+            **kw,
+        )
+
+    want = run(p1_sampled_bound=False)
+    assert _mismatch(scores, np.asarray(want[0]), 2048, row_lengths) is None
+    for got, ref in zip(run(**variant), want):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
