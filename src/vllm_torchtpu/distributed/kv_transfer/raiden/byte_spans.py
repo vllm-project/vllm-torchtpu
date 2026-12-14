@@ -656,14 +656,33 @@ def lower_glm_dcp_row_spans(
     block_ids: Sequence[int],
     dst_dcp_size: int,
     interleave_tokens: int,
+    dst_shards: int | None = None,
 ) -> PoolSpanRegistration:
-    """Lower a GLM cache holding every token to a DCP-sharded destination."""
+    """Lower a GLM cache holding every token to a DCP-sharded destination.
+
+    ``dst_shards`` is the destination's TP worker count. vLLM forms DCP
+    groups from consecutive TP ranks, so a TP > DCP destination holds DCP
+    shard s on the ``dst_shards // dst_dcp_size`` workers
+    ``lane * dst_dcp_size + s`` (one per DCP lane), and every chunk ships
+    once per lane, to the same offset on each. ``None``, or a value equal to
+    ``dst_dcp_size``, keeps one worker per shard: the spans, their order and
+    ``declared_bytes`` are then exactly those of a DCP == TP destination.
+    """
     if not tag:
         raise ValueError("pool tag must not be empty")
     if num_tokens <= 0:
         raise ValueError("num_tokens must be positive")
     if dst_dcp_size <= 0:
         raise ValueError("dst_dcp_size must be positive")
+    if dst_shards is None:
+        lanes = 1
+    else:
+        if dst_shards <= 0 or dst_shards % dst_dcp_size:
+            raise ValueError(
+                "dst_shards must be a positive multiple of dst_dcp_size: "
+                f"dst_shards={dst_shards}, dst_dcp_size={dst_dcp_size}"
+            )
+        lanes = dst_shards // dst_dcp_size
     chunk_bytes = glm_dcp_chunk_bytes(
         page_tokens=page_tokens,
         live_bytes_per_block=live_bytes_per_block,
@@ -688,6 +707,16 @@ def lower_glm_dcp_row_spans(
         _glm_dcp_row_span(chunk, last_chunk, chunks_per_page, chunk_bytes, dst_dcp_size)
         for chunk in range(last_chunk + 1, chunks_per_rank * dst_dcp_size)
     )
+    if lanes > 1:
+        # TP > DCP: chunk c ships once per DCP lane, to unit
+        # lane * dst_dcp_size + c % dst_dcp_size at the same offset.
+        spans = tuple(
+            dataclasses.replace(
+                span, dst_unit_ordinal=lane * dst_dcp_size + chunk % dst_dcp_size
+            )
+            for chunk, span in enumerate(spans)
+            for lane in range(lanes)
+        )
     return PoolSpanRegistration(
         tag=tag,
         block_ids=_as_block_ids_tuple(block_ids),
