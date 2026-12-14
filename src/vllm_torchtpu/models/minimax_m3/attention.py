@@ -170,6 +170,8 @@ class MiniMaxM3Attention(nn.Module):
         self, positions: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
+        index_q: torch.Tensor | None = None
+        index_k: torch.Tensor | None = None
         if self.sparse:
             q, k, v, index_q, index_k = qkv.split(
                 [
@@ -188,6 +190,7 @@ class MiniMaxM3Attention(nn.Module):
         q, k = self.rotary_emb(positions, q, k)
         out = self.attn(q, k, v)
         if self.sparse:
+            assert index_q is not None and index_k is not None
             out = self._msa(positions, q, out, index_q, index_k)
         out, _ = self.o_proj(out)
         return out
