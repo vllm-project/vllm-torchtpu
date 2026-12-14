@@ -69,6 +69,16 @@ def test_shared_features_is_empty_for_other_models():
     plan.assert_not_called()
 
 
+@pytest.mark.parametrize("arch", _ARCHS)
+def test_shared_features_asks_the_plan_for_qwen4_exp(arch):
+    cfg = SimpleNamespace(model_config=SimpleNamespace(architecture=arch))
+    with mock.patch(
+        f"{_EXP}.plan.shared_features", return_value={"asked": True}
+    ) as plan_features:
+        assert pkg.shared_features(cfg) == {"asked": True}
+    plan_features.assert_called_once_with(cfg)
+
+
 def _served_config(arch: str, profile: str) -> SimpleNamespace:
     return SimpleNamespace(
         model_config=SimpleNamespace(architecture=arch),
