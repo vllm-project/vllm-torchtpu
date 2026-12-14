@@ -11,9 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Experimental launch profiles: none is served, and nothing outside
-experimental/ reads this file."""
+"""Experimental profiles: profile -> {slot: variants by preference}.
 
-PROFILES = {
-    "baseline": {"variant": "default", "overrides": {}},
+Nothing reads a model plan for this model yet; `baseline` is the served path.
+"""
+
+DEFAULT_PROFILE = "baseline"
+
+PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
+    "baseline": {"serving": ("default",)},
 }

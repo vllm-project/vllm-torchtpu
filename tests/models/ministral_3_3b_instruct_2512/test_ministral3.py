@@ -13,7 +13,10 @@
 # limitations under the License.
 """CPU tests for the Ministral 3 config hook."""
 
+import ast
+import json
 import math
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -21,7 +24,7 @@ import torch
 from vllm.model_executor.models import config as model_configs
 from vllm.model_executor.models.mistral import MistralAttention
 
-from vllm_torchtpu.models import register_model_directories
+from vllm_torchtpu.models import ministral_3_3b_instruct_2512 as ministral3
 from vllm_torchtpu.models.ministral_3_3b_instruct_2512.config import (
     TPUMinistral3Config,
 )
@@ -62,7 +65,7 @@ def _attention_scale(text_config, positions):
 def test_register_installs_the_hook(monkeypatch):
     monkeypatch.setattr(model_configs, "MODELS_CONFIG_MAP", {})
 
-    register_model_directories()
+    ministral3.register()
 
     hook = model_configs.MODELS_CONFIG_MAP["Mistral3ForConditionalGeneration"]
     assert hook is TPUMinistral3Config
@@ -104,3 +107,16 @@ def test_config_without_llama_4_scaling_is_unchanged():
     TPUMinistral3Config.verify_and_update_config(_vllm_config(text_config))
 
     assert getattr(text_config, "llama_4_scaling", None) is None
+
+
+def test_plans_equal_their_snapshots():
+    model_dir = Path(ministral3.__file__).parent
+    plans = ast.literal_eval(
+        ast.parse((model_dir / "plans.py").read_text()).body[-1].value
+    )
+    snapshots = {
+        p.stem: json.loads(p.read_text())
+        for p in (model_dir / "validation" / "plan_snapshots").glob("*.json")
+    }
+
+    assert snapshots == {name: {"plan": name, **plan} for name, plan in plans.items()}
