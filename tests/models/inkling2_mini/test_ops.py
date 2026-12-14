@@ -79,6 +79,7 @@ class _AttentionCase:
     rel_extent: int
     num_tokens: int
     max_num_seqs: int = 8
+    kv_dtype: jnp.dtype = jnp.bfloat16
 
 
 def _run_attention(case: _AttentionCase, seed: int = 0) -> None:
@@ -87,8 +88,11 @@ def _run_attention(case: _AttentionCase, seed: int = 0) -> None:
     pages_needed = [math.ceil(r.seq_len / bs) for r in case.reqs]
     pages_per_seq = max(pages_needed) + 1
     num_pages = sum(pages_needed) + 2  # page 0 is the null block
-    rows = 2 * kv_heads + (2 * kv_heads) % 2
-    cache = _bf16(rng, (num_pages, bs, rows // 2, 2, _HEAD_DIM))
+    packing = 4 // jnp.dtype(case.kv_dtype).itemsize
+    rows = -(-2 * kv_heads // packing) * packing
+    cache = _bf16(rng, (num_pages, bs, rows // packing, packing, _HEAD_DIM)).astype(
+        case.kv_dtype
+    )
     owned = rng.permutation(np.arange(1, num_pages))
     tables = np.zeros((case.max_num_seqs, pages_per_seq), np.int32)
     used = 0
@@ -129,8 +133,9 @@ def _run_attention(case: _AttentionCase, seed: int = 0) -> None:
         positions = np.arange(req.context, req.seq_len)
         pages = tables[i, positions // bs]
         flat = cache_np[pages, positions % bs].reshape(req.query, -1, _HEAD_DIM)
-        flat[:, 0 : 2 * kv_heads : 2] = np.asarray(k[tok])
-        flat[:, 1 : 2 * kv_heads : 2] = np.asarray(v[tok])
+        flat[:, 0 : 2 * kv_heads : 2] = np.asarray(k[tok].astype(case.kv_dtype))
+        flat[:, 1 : 2 * kv_heads : 2] = np.asarray(v[tok].astype(case.kv_dtype))
+        flat[:, 2 * kv_heads :] = 0  # merge_kv zero-pads the packed rows
         cache_np[pages, positions % bs] = flat.reshape(req.query, *cache_np.shape[2:])
         # Keys of every position, read from the expected cache.
         all_pos = np.arange(req.seq_len)
@@ -152,7 +157,7 @@ def _run_attention(case: _AttentionCase, seed: int = 0) -> None:
     total = qsl[-1]
     assert not np.any(_f64(out[total:])), "padded tokens must return zeros"
     np.testing.assert_array_equal(
-        np.asarray(new_cache).view(np.uint16), cache_np.view(np.uint16)
+        np.asarray(new_cache).view(np.uint8), cache_np.view(np.uint8)
     )
 
 
@@ -187,6 +192,19 @@ def test_attention_model_geometry(window: int | None) -> None:
         _AttentionCase(
             reqs, 3, 1, page_size=128, window=window, rel_extent=1024,
             num_tokens=256,
+        )
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("window", [1024, None], ids=["sliding", "global"])
+def test_attention_fp8_kv_cache(window: int | None) -> None:
+    """--kv-cache-dtype fp8 at the TP16 shard geometry: K/V are written as
+    e4m3 and attended upcast, against float64 on the cached e4m3 values."""
+    reqs = [Req(1023, 1), Req(1100, 130), Req(2000, 2), Req(0, 60)]
+    _run_attention(
+        _AttentionCase(
+            reqs, 3, 1, page_size=128, window=window, rel_extent=1024,
+            num_tokens=256, kv_dtype=jnp.float8_e4m3fn,
         )
     )  # fmt: skip
 

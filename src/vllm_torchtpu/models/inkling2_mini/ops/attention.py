@@ -144,7 +144,8 @@ def rel_sink_paged_attention(
     """Returns ``(out [T, Hq, D] in q.dtype, updated kv_cache)``.
 
     Args:
-      q: ``[T, Hq, D]``; k, v: ``[T, Hkv, D]`` in the cache dtype.
+      q: ``[T, Hq, D]``; k, v: ``[T, Hkv, D]``, in the cache dtype or, for a
+        float8_e4m3fn cache, the compute dtype they are cast from.
       rel_states: ``[T, Hq, R]``; rel_proj: ``[R, E]``; sink: ``[T, Hq]``.
       kv_cache: ``[pages, page_size, 2 * Hkv / packing, packing, D_pad]``, K and
         V of head ``h`` interleaved at rows ``2h, 2h + 1`` (``merge_kv``).
@@ -164,11 +165,15 @@ def rel_sink_paged_attention(
     group = num_q_heads // num_kv_heads
     if num_q_heads % num_kv_heads or k.shape != v.shape:
         raise ValueError(f"Bad GQA shapes q={q.shape} k={k.shape} v={v.shape}.")
-    if k.dtype != kv_cache.dtype or v.dtype != kv_cache.dtype:
+    if k.dtype != v.dtype or kv_cache.dtype not in (k.dtype, jnp.float8_e4m3fn):
         raise NotImplementedError(
-            f"K/V dtype {k.dtype} must match the KV cache dtype {kv_cache.dtype}; "
-            "a quantized KV cache is not supported by this attention."
+            f"K/V dtype {k.dtype} / {v.dtype} with a {kv_cache.dtype} KV cache: "
+            "the cache holds the K/V dtype or float8_e4m3fn (--kv-cache-dtype fp8)."
         )
+    # An fp8 cache stores K/V cast without a scale: K is L2-clipped and V
+    # RMS-normalized per head, well inside the e4m3 range.
+    compute_dtype = k.dtype
+    k, v = k.astype(kv_cache.dtype), v.astype(kv_cache.dtype)
     if sliding_window is not None and sliding_window < 1:
         raise ValueError(f"sliding_window must be positive, got {sliding_window}.")
 
@@ -213,6 +218,7 @@ def rel_sink_paged_attention(
         kv = kv.reshape(num_segments, -1, kv.shape[-3] * kv.shape[-2], kv.shape[-1])
         kv = kv[:, :, : 2 * num_kv_heads, :head_dim]
         kv = kv.reshape(*kv.shape[:2], num_kv_heads, 2, head_dim)
+        kv = kv.astype(compute_dtype)
         return kv[..., 0, :], kv[..., 1, :]
 
     qg = q[tokens].reshape(num_segments, chunk, num_kv_heads, group, head_dim)
