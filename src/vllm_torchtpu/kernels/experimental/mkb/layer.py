@@ -229,10 +229,10 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
 
     # MKB_LAYERS_REUSE_OW (EP calls, compiled kernels only: the CPU interpreter has no ref bitcast in its DMA model):
     # the routed hook takes its two bf16 [rows16 + pad, H] buffers from the o_proj weight scratch; same bits.
-    # Comma list of T ('48,64') or '1' (every T).
+    # Comma or "/" list of T ("48,64" / "40/48"; EXTRA_SERVER_ENV is itself a comma list) or "1" (every T).
     _ro = os.environ.get("MKB_LAYERS_REUSE_OW", "")
     reuse_ow = (moe is not None and not attn and not interpret and bool(_ro)
-                and (_ro == "1" or str(geom.t) in _ro.split(",")))
+                and (_ro == "1" or str(geom.t) in _ro.replace("/", ",").split(",")))
 
     def parent(*refs):
         it = iter(refs)

@@ -97,9 +97,11 @@ STK_SHAPES = dict(tw=((23, 128, 9216, 384), U8), ts=((23, 128, 72, 768), F32),  
                   qk_tab=((60, 11, 128), F32), norm_w=((121, H), F32), nw2=((121, H), F32))
 
 
-@pytest.mark.parametrize("t", [4, 8, 12, 16, 32])
+@pytest.mark.parametrize("t", [4, 8, 12, 16, 32, 40, 48])
 @pytest.mark.parametrize("kind", ["ka", "ep", "attn"])
 def test_prologue_and_layer_body_trace_at_served_shapes(t, kind):
+    if t > mb.MAX_TOKENS:
+        pytest.skip("T above TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS")
     mesh = _mesh()
     meta = _meta(t)
     pro = mb.prologue_padded(mb._prologue_fn(2, 16, 8))  # the served op's form: outputs padded to T_max

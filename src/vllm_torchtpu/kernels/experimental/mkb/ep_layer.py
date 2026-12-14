@@ -97,7 +97,7 @@ def hook_scratch_shapes(ep: EpMoe):
 _X_AT = 6 + 13
 
 
-def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None, ovl=None):
+def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None, ovl=None, o_buf=None):
     """The routed= callable for Kernel A's step 5, on this layer's EP weights (HBM refs, e.g. stack.at[l]) and its
     replica-moves table (HBM / ANY ref [2 * num_moves] i32, copied to SMEM). x_buf: a parent VMEM ref (bf16
     [rows16, H]) dead by then, used as the gathered-rows buffer instead of a scoped one (c32 Tier B at T96: the
@@ -139,11 +139,20 @@ def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None, o
                 part[pl.ds(0, t), :] = (part[pl.ds(0, t), :].astype(F32) + rout_v[...].astype(F32)).astype(BF16)
         if scratch is not None:  # the parent's (persistent) buffers
             region(*scratch)
-        elif x_buf is not None:
+        elif x_buf is not None:  # gathered rows (and, with o_buf, stream out) in dead parent buffers
             shapes = hook_scratch_shapes(ep)
-            want = shapes.pop(_X_AT)
-            assert tuple(x_buf.shape) == tuple(want.shape) and x_buf.dtype == want.dtype, (x_buf.shape, want.shape)
-            pl.run_scoped(lambda *r: region(*r[:_X_AT], x_buf, *r[_X_AT:]), *shapes)
+            subs = [(_X_AT, x_buf)] + ([(_X_AT + 1, o_buf)] if o_buf is not None else [])
+            for i, b in subs:
+                w_ = shapes[i]
+                assert tuple(b.shape) == tuple(w_.shape) and b.dtype == w_.dtype, (i, b.shape, w_.shape)
+            keep = [s for i, s in enumerate(shapes) if i not in dict(subs)]
+
+            def scoped(*r):
+                r = list(r)
+                for i, b in subs:
+                    r.insert(i, b)
+                region(*r)
+            pl.run_scoped(scoped, *keep)
         else:
             pl.run_scoped(region, *hook_scratch_shapes(ep))
     hook.takes_shared = bool(ovl & {"a", "b", "b2"})
