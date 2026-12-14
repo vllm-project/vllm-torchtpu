@@ -242,6 +242,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_IPC_SOCKET_DIR",
     "TPU_KV_CHANNEL_EXECUTOR_MAX_WORKERS",
     "TPU_KV_COORD_EXECUTOR_MAX_WORKERS",
+    "TPU_RAIDEN_FULL_MIRROR_TAGS",
     "TPU_KV_LATENCY_LOG_INTERVAL",
     "TPU_KV_PIN_SHM",
     "TPU_KV_SHM_POOL_GB",
@@ -328,6 +329,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
     # Scheduler prefix-cache hit length only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
+    # Which free KV block ids a request is given, and their order, only.
+    "VLLM_TPU_KV_ALLOC_ASCENDING",
+    "VLLM_TPU_KV_ALLOC_RUN_WINDOW",
     # Load-time MoE requantization timing only; weights and graphs are identical.
     "VLLM_TPU_MOE_EARLY_REQUANT",
     # Offloading tier entries and hit length only.

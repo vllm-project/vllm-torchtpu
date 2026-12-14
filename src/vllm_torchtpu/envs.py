@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     TPU_K3_SP_PREFILL: bool = False
     TPU_DCP_MLA_TOPK_CAP: int = -1
     TPU_DCP_MLA_TOPK_CAP_CHUNK: int = 512
+    TPU_SPARSE_MLA_GATHER_BUFFERS: int = 2
     TPU_SPARSE_MLA_LIVE_GATHER: bool = True
     TPU_DCP_LSE_MERGE_A2A: bool = True
     TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS: int = 32
@@ -299,6 +300,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT: bool = True
     TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH: bool = False
     TPU_RAIDEN_STAGE3_REGISTER_AHEAD: bool = True
+    TPU_RAIDEN_FULL_MIRROR_TAGS: str = ""
     TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S: float = 30.0
     TPU_RAIDEN_TEST_REGISTRATION_DELAY_S: float = 0.0
     TPU_KV_STAGE_WAIT_TIMEOUT_SECS: float = 30.0
@@ -347,6 +349,8 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S: float = 30.0
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
+    VLLM_TPU_KV_ALLOC_ASCENDING: bool = False
+    VLLM_TPU_KV_ALLOC_RUN_WINDOW: float = 0.0
     VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS: bool = False
     TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE: bool = False
     TPU_OFFLOAD_LAZY_INCREMENTAL_SCAN: bool = False
@@ -697,6 +701,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # are written. Default 512 (trial 6 served it; bit-identical to 256 on the
     # served mixed config).
     "TPU_DCP_MLA_TOPK_CAP_CHUNK": env_int("TPU_DCP_MLA_TOPK_CAP_CHUNK", 512),
+    # Live-group (mixed / prefill / >32-token decode) DCP sparse MLA chunks'
+    # native SparseCore gather: atoms whose indirect row gathers each subcore
+    # keeps in flight. 2 = double buffering: one atom's ~36 KB of rows in
+    # flight while the previous one is transposed and stored. Must divide the
+    # bucket's TPU_DCP_MLA_MIXED_GATHER_ATOMS; other gathers keep 2. Same rows
+    # gathered (0-ULP).
+    "TPU_SPARSE_MLA_GATHER_BUFFERS": env_int("TPU_SPARSE_MLA_GATHER_BUFFERS", 2),
     # Capped path: the native gather skips each window row's atoms past its live
     # top-k count (outputs unchanged). On by default.
     "TPU_SPARSE_MLA_LIVE_GATHER": env_bool("TPU_SPARSE_MLA_LIVE_GATHER", default=True),
@@ -899,10 +910,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefetches it may run under the call). The kernel's scratch is ~13 MiB
     # at T = 64; 32 is the pinned fused small all-to-all calls' limit.
     "TPU_DCP_MLA_OUT_VMEM_MIB": env_int("TPU_DCP_MLA_OUT_VMEM_MIB", 32),
-    # With TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS: leave `q` and `q_pe` unpinned
-    # (instead of forcing them to HBM) on single-chunk decode calls up to this
-    # many tokens so VMEM producers like `fused_qb_absorb` feed attention
-    # directly from VMEM without a VMEM->HBM->VMEM round-trip. 0 = off.
+    # With TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS: on single-chunk decode calls up to
+    # this many tokens `q` and `q_pe` are VMEM operands (instead of forced to
+    # HBM), so VMEM producers like `fused_qb_absorb` feed attention without a
+    # VMEM->HBM->VMEM round-trip, and the kernel reads them and writes its
+    # output rows in place (3-D q, no send layout). 0 = off.
     "TPU_DCP_MLA_Q_VMEM_MAX_TOKENS": env_nonnegative_int(
         "TPU_DCP_MLA_Q_VMEM_MAX_TOKENS", 0
     ),
@@ -1249,12 +1261,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DCP_MLA_MIXED_MASK_IN_KERNEL": env_bool(
         "TPU_DCP_MLA_MIXED_MASK_IN_KERNEL", default=False
     ),
-    # With TPU_DCP_MLA_MIXED_LIVE, mixed / prefill buckets: build kv_lens, the
-    # live-group table and the window rows in ONE TensorCore Pallas call
-    # (`prepare_capped_window_live_fused`) that reads the top-k as 128-lane
-    # rows (a bitcast of the SparseCore top-k output: no [T, 2048] relayout)
-    # and writes one window array per chunk (no per-chunk slice copy). Same
-    # rows, kv_lens and table; decode buckets unaffected.
+    # With TPU_DCP_MLA_MIXED_LIVE, live-group buckets (mixed / prefill, and the
+    # one-chunk decode buckets above the fused-prep ones, e.g. 48..96): build
+    # kv_lens, the live-group table and the window rows in ONE TensorCore
+    # Pallas call (`prepare_capped_window_live_fused`) that reads the top-k as
+    # 128-lane rows (a bitcast of the SparseCore top-k output: no [T, 2048]
+    # relayout) and writes one window array per chunk (no per-chunk slice
+    # copy). Same rows, kv_lens and table.
     "TPU_DCP_MLA_MIXED_FUSED_PREP": env_bool(
         "TPU_DCP_MLA_MIXED_FUSED_PREP", default=False
     ),
@@ -2285,9 +2298,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MTP -- with the packed body: the query block goes to the MXU as a
     # block-diagonal [8H, 2D] matrix against the KV block's two halves stacked
     # on the contraction, so each head's scores fill whole f32 tiles (half the
-    # head-reduction vector ops, no odd-head relayout), interior KV blocks skip
-    # the mask, scores leave by strided stores, and the KV block is gathered
-    # page-major (one contiguous copy per page) with a 6-deep ring.
+    # head-reduction vector ops, no odd-head relayout), positions past a row's
+    # top-k row length stay unmasked, scores leave by strided stores, and the
+    # KV block is gathered page-major (one contiguous copy per page) with a
+    # 6-deep ring.
     # Bit-identical indices and scores. SEQ_ALONG_LANE index cache only; other
     # passes are unchanged. Pairs with TPU_STREAMIDX_SMALL_BUCKET_BKVP=32
     # (GLM-5.2 DCP8, 9k-67k keys per rank: -10...-48 % per call).
@@ -2542,6 +2556,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING": env_bool(
         "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING"
     ),
+    # Pool class tags (comma-separated, e.g. "mla.rope,dsa.idx") whose storages
+    # keep the full host mirror while the others use bounded staging.
+    "TPU_RAIDEN_FULL_MIRROR_TAGS": env_str("TPU_RAIDEN_FULL_MIRROR_TAGS", ""),
     # Decode KV prefetch past a full running set (core/kv_prefetch_scheduler.py):
     # up to this many waiting requests start their remote KV pull while every
     # slot is taken, so a freed slot is refilled on the next step. 0 = off.
@@ -2697,6 +2714,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(
         "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP", default=False
     ),
+    # Engine core: hand each step's new KV blocks to a request in ascending id
+    # order, so pages freed together come back as runs a KV transfer moves in
+    # one DMA (core/ascending_block_alloc.py). Block placement only. Host-only.
+    "VLLM_TPU_KV_ALLOC_ASCENDING": env_bool(
+        "VLLM_TPU_KV_ALLOC_ASCENDING", default=False
+    ),
+    # Engine core: a request taking >= 32 new KV blocks picks them among the
+    # W x n oldest free blocks, longest consecutive-id runs first (0 = off,
+    # else >= 1; core/ascending_block_alloc.py). Changes which cached blocks are
+    # evicted, within that window. Host-only.
+    "VLLM_TPU_KV_ALLOC_RUN_WINDOW": env_float("VLLM_TPU_KV_ALLOC_RUN_WINDOW", 0.0),
     # Lazy KV offloading: also store a partly filled cached HBM block under
     # the hash of its valid tokens, and load it as a request's partial tail.
     # Needs TPU_OFFLOAD_KEEP_EAGLE_TAIL. Host-only.
