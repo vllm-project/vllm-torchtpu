@@ -47,7 +47,11 @@ def uses_csa2_scale_companion(vllm_config) -> bool:
 
 def reserve_scale_companion(vllm_config, available: int, *, auto: bool = False) -> int:
     """Leave room for the CSA2 FP32 scale companion (one scale per 512-byte
-    pool row) and cap at SparseCore's 2-bank pool limit."""
+    pool row) and cap at SparseCore's 2-bank pool limit.
+
+    A measured (``auto``) budget opens a second bank only when it would hold at
+    least a quarter bank. An explicit budget is used in full: capping it at one
+    bank would leave the rest of the requested bytes unallocated."""
     if not uses_csa2_scale_companion(vllm_config):
         return available
     if auto and available > 0:
@@ -57,7 +61,8 @@ def reserve_scale_companion(vllm_config, available: int, *, auto: bool = False) 
         quantum = 1 << max(0, available.bit_length() - 6)
         available = available // quantum * quantum
     main_budget = available * (ROW_BYTES // 4) // (ROW_BYTES // 4 + 1)
-    if main_budget < SPARSECORE_MAX_POOL_BYTES + SPARSECORE_MIN_SECOND_BANK_BYTES:
+    min_second_bank = SPARSECORE_MIN_SECOND_BANK_BYTES if auto else 0
+    if main_budget < SPARSECORE_MAX_POOL_BYTES + min_second_bank:
         return min(main_budget, SPARSECORE_MAX_POOL_BYTES)
     return min(
         main_budget,

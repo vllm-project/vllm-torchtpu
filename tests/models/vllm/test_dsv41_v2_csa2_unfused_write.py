@@ -78,5 +78,11 @@ def test_scale_companion_budget():
         reserve_scale_companion(cfg, 36 << 30, auto=True)
         == SPARSECORE_MAX_POOL_BANKS * SPARSECORE_MAX_POOL_BYTES
     )
+    # 18 GiB leaves less than a quarter bank past the first bank: a measured
+    # budget stays on one bank, an explicit one opens the second bank.
+    assert (
+        reserve_scale_companion(cfg, 18 << 30, auto=True) == SPARSECORE_MAX_POOL_BYTES
+    )
+    assert reserve_scale_companion(cfg, 18 << 30) == (18 << 30) * 128 // 129
     cfg.cache_config.cache_dtype = "auto"
     assert reserve_scale_companion(cfg, 1000) == 1000
