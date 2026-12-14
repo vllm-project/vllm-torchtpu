@@ -160,14 +160,21 @@ REMOVED_ABLATION_ENVS = (
     "VLLM_TPU_MK_ROW_BUCKET",
     "VLLM_TPU_MK_EXPERT_COPIES",
     "VLLM_TPU_MK_QSA_SELECT_NVIS",
-    "VLLM_TPU_MK_QSA_XMERGE",
     "VLLM_TPU_MK_QSA_UNION_SPLIT",
     "VLLM_TPU_MK_QSA_EARLY_LOADS",
     "VLLM_TPU_MK_QSA_PAIR_SCORE",
-    "VLLM_TPU_MK_QSA_XREQ_PREFETCH",
-    "VLLM_TPU_MK_QSEL_ASYNC",
+)
+
+# Re-ported default-off from dongruizi/qwen3.8-flash-next-r10-setup (the reference
+# serve recipes set them): registered, but out of the compile key while off.
+PORTED_R10_ENVS = (
     "VLLM_TPU_MK_BUCKET_TUNE",
+    "VLLM_TPU_MK_BUCKET_TUNE_WIDE",
     "VLLM_TPU_MK_WHOLE_SKIP_IDLE",
+    "VLLM_TPU_MK_QSEL_ASYNC",
+    "VLLM_TPU_MK_QSA_XMERGE",
+    "VLLM_TPU_MK_QSA_XREQ_PREFETCH",
+    "VLLM_TPU_MK_QSA_THR_FAST",
 )
 
 
@@ -519,3 +526,39 @@ def test_parse_ring_s1_and_wholestep_tiles_wiring(monkeypatch):
         assert t16.module("moe", MoETunables).dedup_vec is True
     t8 = wsc.wholestep_tiles(8)
     assert t8.hier == 1
+
+
+def test_ported_r10_envs_off_by_default_and_out_of_compile_key(monkeypatch):
+    """Knobs ported from dongruizi/qwen3.8-flash-next-r10-setup: registered, off by
+    default, and absent from the compile key while off (default-off cache parity)."""
+    for name in PORTED_R10_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    factors = dict(envs.compile_key_factors()["mk_env"])
+    for name in PORTED_R10_ENVS:
+        assert name in envs.environment_variables, name
+        assert not getattr(envs, name), name
+        assert name not in factors, name
+
+
+def test_bucket_tune_tiles(monkeypatch):
+    """VLLM_TPU_MK_BUCKET_TUNE: rel_fetch at b4..b32 and MoE topk_lanes at b4..b48;
+    VLLM_TPU_MK_BUCKET_TUNE_WIDE adds rel_fetch at b48 / b64; off leaves the tiles."""
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_BUCKET_TUNE", False)
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_BUCKET_TUNE_WIDE", True)
+    t16 = sc.segment_tiles(16)
+    assert sc.bucket_tune(t16, 16) is t16
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_BUCKET_TUNE", True)
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_BUCKET_TUNE_WIDE", False)
+    for B, rel, lanes in (
+        (4, True, True),
+        (16, True, True),
+        (32, True, True),
+        (48, False, True),
+        (64, False, False),
+    ):
+        t = sc.bucket_tune(sc.segment_tiles(B), B)
+        assert t.rel_fetch is rel, B
+        assert t.module("moe", MoETunables).topk_lanes is lanes, B
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_BUCKET_TUNE_WIDE", True)
+    for B in (48, 64):
+        assert sc.bucket_tune(sc.segment_tiles(B), B).rel_fetch is True, B

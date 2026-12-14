@@ -496,6 +496,39 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_B128_HC_DECODE_SAFE": env_bool(
         "VLLM_TPU_B128_HC_DECODE_SAFE", default=False
     ),
+    # Knobs ported from dongruizi/qwen3.8-flash-next-r10-setup (all default off and
+    # left out of the compile key while off; same names as there).
+    # Whole-step megakernel: per-row-bucket tile / tunable overrides (`BUCKET_TUNE` in
+    # qwen38_segment_call: `rel_fetch` and MoE `topk_lanes`). Exact (scheduling, and a
+    # top-k over distinct keys that picks the same experts).
+    "VLLM_TPU_MK_BUCKET_TUNE": env_bool("VLLM_TPU_MK_BUCKET_TUNE"),
+    # With VLLM_TPU_MK_BUCKET_TUNE: `rel_fetch` at b48 / b64 too. Exact.
+    "VLLM_TPU_MK_BUCKET_TUNE_WIDE": env_bool("VLLM_TPU_MK_BUCKET_TUNE_WIDE"),
+    # Whole-step megakernel (main call and MK draft, with `wholeloop=1` and
+    # `wholeunion=1`): the QSA request loops stop after the last live request
+    # (`skip_idle`), so the idle request slots of a bucket's tile do no work. Live
+    # rows are byte-identical.
+    "VLLM_TPU_MK_WHOLE_SKIP_IDLE": env_bool("VLLM_TPU_MK_WHOLE_SKIP_IDLE"),
+    # Whole-step QSA selection (main call): the per-row id copies into SMEM and the new
+    # group's loads / stores are issued together and waited once instead of in
+    # start-wait pairs (distinct destinations; same bytes).
+    "VLLM_TPU_MK_QSEL_ASYNC": env_bool("VLLM_TPU_MK_QSEL_ASYNC"),
+    # Whole-step megakernel QSA (main call; sharded selection + union attention, not
+    # compressed-key DCP): the selection exchange and the union exchange of each QSA
+    # layer go out as one all-gather (`xmerge`). Exact: same int32 payloads.
+    "VLLM_TPU_MK_QSA_XMERGE": env_bool("VLLM_TPU_MK_QSA_XMERGE"),
+    # Whole-step QSA cross-request prefetch (main call; exact, only the DMA schedule
+    # changes). Bit mask; 2: the request loop's per-request loads (raw ring row, RoPE
+    # row, recent tile's pool rows) are issued before it (`wholeloop=1`). Bit 0 (the
+    # union tile stream across requests) is not ported and is refused.
+    "VLLM_TPU_MK_QSA_XREQ_PREFETCH": env_nonnegative_int(
+        "VLLM_TPU_MK_QSA_XREQ_PREFETCH", 0
+    ),
+    # Whole-step QSA selection (main call; exact): threshold-search shortcuts, letters
+    # t (skip the id passes unless a tie is truncated), e (stop the value passes once
+    # the count is exactly the budget), h / c / r (static score-row tiers for the
+    # thresholds / row compaction / both), 2 (tiers S/2, S only). "1" = "ter2".
+    "VLLM_TPU_MK_QSA_THR_FAST": env_str("VLLM_TPU_MK_QSA_THR_FAST", ""),
     "CDK_OUTPUT_DIR": env_str("CDK_OUTPUT_DIR", "/tmp/cdk_output"),
 }
 
@@ -547,6 +580,8 @@ _COMPILE_KEY_OMIT_WHEN_FALSE = frozenset(
     {
         "VLLM_TPU_B128_HC_DECODE_SAFE",
         "VLLM_TPU_C128_ROW53_FAST",
+        "VLLM_TPU_MK_BUCKET_TUNE",
+        "VLLM_TPU_MK_BUCKET_TUNE_WIDE",
         "VLLM_TPU_MK_GDN_VEC_SMALL",
         "VLLM_TPU_MK_HC_MIXER_FUSED",
         "VLLM_TPU_MK_L47_SINK_OFF",
@@ -570,6 +605,11 @@ _COMPILE_KEY_OMIT_WHEN_FALSE = frozenset(
         "VLLM_TPU_MK_WHOLESTEP_ROW52_FAST",
         "VLLM_TPU_MK_WHOLESTEP_ROW53_FAST",
         "VLLM_TPU_MK_WHOLESTEP_ROW54_FAST",
+        "VLLM_TPU_MK_WHOLE_SKIP_IDLE",
+        "VLLM_TPU_MK_QSEL_ASYNC",
+        "VLLM_TPU_MK_QSA_XMERGE",
+        "VLLM_TPU_MK_QSA_XREQ_PREFETCH",
+        "VLLM_TPU_MK_QSA_THR_FAST",
         "VLLM_TPU_MTP_DRAFT_FAST_QSA",
     }
 )
@@ -588,7 +628,8 @@ def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
             continue
         try:
             val = getter()
-            if name in _COMPILE_KEY_OMIT_WHEN_FALSE and not val:
+            # (a string knob is off at "" or "0", e.g. VLLM_TPU_MK_QSA_THR_FAST)
+            if name in _COMPILE_KEY_OMIT_WHEN_FALSE and (not val or val == "0"):
                 continue
             if name == "VLLM_TPU_MEGAKERNEL" and isinstance(val, str):
                 val = val.replace(";", ",")

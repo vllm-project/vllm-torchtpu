@@ -72,6 +72,7 @@ from .qwen38_segment_call import (
     GDN_SHARED,
     T_VERIFY,
     _safe_valid_rows,
+    bucket_tune,
     gdn_blocks,
     gdn_blocks_shared,
     gdn_blocks_stacked,
@@ -380,6 +381,80 @@ def indexed_options(B: int | None = None) -> dict[str, Any]:
     )
 
 
+def main_call_options() -> dict[str, Any]:
+    """The main whole-step call's QSA knobs ported from
+    dongruizi/qwen3.8-flash-next-r10-setup: VLLM_TPU_MK_WHOLE_SKIP_IDLE (request loops
+    stop after the last live request; needs `wholeloop=1` and `wholeunion=1`),
+    VLLM_TPU_MK_QSEL_ASYNC (selection DMAs issued together, waited once),
+    VLLM_TPU_MK_QSA_XMERGE (one selection + union exchange per QSA layer),
+    VLLM_TPU_MK_QSA_XREQ_PREFETCH bit 1 (the request loop's loads issued before it;
+    needs `wholeloop=1`), VLLM_TPU_MK_QSA_THR_FAST (exact threshold-search
+    shortcuts). Empty when all are off, so the spec is unchanged.
+
+    Unlike the source branch, bit 0 (the union tile stream across requests) is not
+    ported: setting it is refused, and bit 1 does not add it from
+    VLLM_TPU_MK_QSA_XREQ_STREAM_ROWS rows on as the source's main call did."""
+    out: dict[str, Any] = {}
+    if envs.VLLM_TPU_MK_WHOLE_SKIP_IDLE and LOOP_REQUESTS and UNION_ATTN:
+        out["skip_idle"] = True
+    if envs.VLLM_TPU_MK_QSEL_ASYNC:
+        out["async_dma"] = True
+    if envs.VLLM_TPU_MK_QSA_XMERGE and SHARD_INDEX and UNION_ATTN:
+        out["xmerge"] = True
+    x = int(envs.VLLM_TPU_MK_QSA_XREQ_PREFETCH)
+    if x & 1:
+        raise ValueError(
+            f"VLLM_TPU_MK_QSA_XREQ_PREFETCH={x}: bit 0 (the union tile stream across "
+            "requests) is not ported to this branch; use 2 (request-loop loads only)"
+        )
+    if x & 2 and LOOP_REQUESTS:
+        out["xreq_prefetch"] = 2
+    thr_fast = str(envs.VLLM_TPU_MK_QSA_THR_FAST or "")
+    if thr_fast not in ("", "0"):
+        out["thr_fast"] = thr_fast
+    return out
+
+
+def _non_stock_route_keys() -> tuple[str, ...]:
+    """Indexed options that route the stage-C QSA layer away from MM's / D14's block
+    (`QSAFullStepBlock` / `QSAFullStepGroupBlock`, `wholestep_spec`): the D08 S1 lean,
+    probe, UAISSUE / UAUNPACK, L1-IDX, L1-SELLOOP, HXIDX twin and L1-L47F classes."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        qsa_full_idx,
+        qsa_full_l47f,
+        qsa_full_lean,
+        qsa_full_twin,
+    )
+
+    return (
+        qsa_full_lean.LEAN_KEYS
+        + (qsa_full_lean.PROBE_KEY, qsa_full_lean.ISSUE_KEY, qsa_full_lean.UNPACK_KEY)
+        + qsa_full_idx.IDX_KEYS
+        + qsa_full_twin.TWIN_KEYS
+        + ("select_owned", qsa_full_l47f.SINK_KEY)
+    )
+
+
+def _with_main_call_options(indexed: dict[str, Any]) -> dict[str, Any]:
+    """`indexed` plus `main_call_options()`. The ported knobs are implemented on MM's /
+    D14's stage-C block only, so they are refused with an option that selects another
+    block class (whose overrides would engage them partially)."""
+    main = main_call_options()
+    if not main:
+        return indexed
+    other = sorted(k for k in _non_stock_route_keys() if k in indexed)
+    if other:
+        raise ValueError(
+            f"whole-step QSA options {sorted(main)} (VLLM_TPU_MK_WHOLE_SKIP_IDLE / "
+            "QSEL_ASYNC / QSA_XMERGE / QSA_XREQ_PREFETCH / QSA_THR_FAST) are "
+            "implemented on the stock "
+            f"stage-C block only, but the indexed options {other} select another block "
+            "class; unset one of them"
+        )
+    _idx_log("r10-main", "q38 whole step (r10 knobs): %s", sorted(main.items()))
+    return {**indexed, **main}
+
+
 def _idx_pps(max_groups: int, layout: Any) -> int:
     """Main page-table columns of the whole step (`VLLM_TPU_MK_TABLE_SLIM` 1/2)."""
     pps = max_groups * 4 // 128
@@ -604,6 +679,8 @@ def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
         if not bool(getattr(envs, "VLLM_TPU_MK_KERN_ROUTE_VEC", False)):
             sparse_kw["dedup_vec"] = True
         t = with_moe_tunables(t, **sparse_kw)
+    # VLLM_TPU_MK_BUCKET_TUNE: per-bucket core / module knobs (`BUCKET_TUNE`).
+    t = bucket_tune(t, B)
     t = _vmem_cuts(t, B)
     rings = envs.VLLM_TPU_MK_RINGS or _ring_s1(B)
     if rings:
@@ -934,13 +1011,15 @@ def build_wholestep_call(
             pool_gdn=True,
             qsa=dict(budget=budget),
             step=True,
-            indexed=dict(
-                max_groups=max_groups,
-                pages_per_seq=pps,
-                carrier="fp8",
-                n_layers=n_layers,
-                **indexed_options(B),
-                **(_l47f_options(layers, g.att_every) if layers == L else {}),
+            indexed=_with_main_call_options(
+                dict(
+                    max_groups=max_groups,
+                    pages_per_seq=pps,
+                    carrier="fp8",
+                    n_layers=n_layers,
+                    **indexed_options(B),
+                    **(_l47f_options(layers, g.att_every) if layers == L else {}),
+                )
             ),
             hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
             hc_moe_fused=envs.VLLM_TPU_MK_HC_MOE_FUSED,

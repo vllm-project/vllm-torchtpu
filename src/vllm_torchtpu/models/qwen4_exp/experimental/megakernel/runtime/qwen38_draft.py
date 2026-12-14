@@ -120,7 +120,12 @@ def draft_spec(
             pages_per_seq=max_groups * 4 // 128,
             carrier="fp8",
             n_layers=1,
-            skip_idle=SKIP_IDLE and bool(opts.get("loop_requests")),
+            # `skip_idle` was a no-op here until the block implemented it again; it
+            # engages with VLLM_TPU_MK_WHOLE_SKIP_IDLE so default-off stays as before.
+            skip_idle=SKIP_IDLE
+            and bool(envs.VLLM_TPU_MK_WHOLE_SKIP_IDLE)
+            and bool(opts.get("loop_requests"))
+            and bool(opts.get("union_attn")),
             **opts,
         ),
         tail=dict(vocab_shard=vocab_shard, fp8=envs.VLLM_TPU_DRAFT_LM_HEAD_FP8),

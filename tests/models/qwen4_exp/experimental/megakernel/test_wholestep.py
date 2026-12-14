@@ -327,6 +327,10 @@ def _run_c(
     ck_fn=None,
     B: int | None = None,
     skip_idle: bool = False,
+    async_dma: bool = False,
+    xmerge: bool = False,
+    xreq: int = 0,
+    thr_fast: str = "",
     key_mp: int = 0,
     fast_thr: bool = False,
     R: int = 2,
@@ -400,6 +404,9 @@ def _run_c(
         skip_idle=skip_idle,
         manager_pages=key_mp,
         fast_thr=fast_thr,
+        **(dict(xmerge=True) if xmerge else {}),
+        **(dict(xreq_prefetch=xreq) if xreq else {}),
+        **(dict(thr_fast=thr_fast) if thr_fast else {}),
     )
     spec = wholestep_spec(
         g_,
@@ -411,6 +418,7 @@ def _run_c(
             max_groups=MG,
             pages_per_seq=pps,
             debug=True,
+            **(dict(async_dma=True) if async_dma else {}),
             **(long_kw if long else {}),
         ),
     )
@@ -1457,3 +1465,154 @@ def test_partial_last_cycle_rel_fetch_bit_identical():
     base, _ = _partial_last_cycle_run(_TILES)
     rel, _ = _partial_last_cycle_run(dataclasses.replace(_TILES, rel_fetch=True))
     np.testing.assert_array_equal(base, rel)
+
+
+# Main-call geometry (T = 4, 16-row tile: 4 request slots, 2 per rank at R = 2): live
+# requests first, then idle slots (context 0) for B < 16.
+CTX_MAIN = [3001, 100, 2000, 777]
+
+
+def _main_run(B: int, **kw):
+    """`_run_c` in the served main-call form (sharded selection, union attention,
+    request loop) with `B // 4` live requests of 4 slots."""
+    nlive = B // 4
+    run_kw = dict(
+        long=True,
+        rank_ids=True,
+        union=True,
+        shard=True,
+        loop=True,
+        B=B,
+        ctx=CTX_MAIN[:nlive] + [0] * (4 - nlive),
+    )
+    run_kw.update(kw)
+    return _run_c(**run_kw)
+
+
+def _assert_live_identical(base: tuple, run: tuple, nlive: int) -> None:
+    """Every live row / request output byte-identical (idle request slots' cache rows
+    are unwritten under `skip_idle` and read by no one)."""
+    for i, name in ((0, "residual"), (7, "ids")):
+        np.testing.assert_array_equal(run[i], base[i], err_msg=name)
+    for i, name in ((3, "ck_new"), (4, "ring_new")):
+        np.testing.assert_array_equal(
+            run[i][:, :nlive], base[i][:, :nlive], err_msg=name
+        )
+    for k in ("_kr_new", "_ir_new"):
+        np.testing.assert_array_equal(run[8][k], base[8][k], err_msg=k)
+
+
+@pytest.mark.parametrize("B", [4, 8, 16])
+def test_main_skip_idle_bit_identical(B):
+    """VLLM_TPU_MK_WHOLE_SKIP_IDLE on the main-call geometry (1 / 2 / 4 live requests of
+    4 slots): live outputs byte-identical to the full request loops."""
+    base = _main_run(B)
+    _assert_live_identical(base, _main_run(B, skip_idle=True), B // 4)
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        dict(long=True, union=True, shard=True, loop=True),
+        dict(long=True, union=True, shard=True),
+        dict(long=True),
+    ],
+)
+def test_async_selection_dmas_bit_identical(kw):
+    """VLLM_TPU_MK_QSEL_ASYNC: the selection's SMEM id copies and the new group's
+    loads / stores issued together (waited once) leave every output byte-identical."""
+    base = _run_c(rank_ids=True, **kw)
+    run = _run_c(rank_ids=True, async_dma=True, **kw)
+    for i in (0, 3, 4, 7):
+        np.testing.assert_array_equal(np.asarray(base[i]), np.asarray(run[i]))
+    for k in ("_kr_new", "_ir_new"):
+        np.testing.assert_array_equal(base[8][k], run[8][k])
+
+
+@pytest.mark.parametrize("B,dcp", [(4, 1), (8, 1), (16, 1), (8, 2)])
+def test_qsa_xmerge_bit_identical(monkeypatch, B, dcp):
+    """VLLM_TPU_MK_QSA_XMERGE: the selection rows and the unions in one exchange per QSA
+    layer; every output byte-identical (b4 / b8 / b16-like tiles, with idle request
+    slots at b4 / b8, with and without main-KV DCP), alone and with async selection
+    DMAs and `skip_idle`."""
+    kw: dict = {}
+    if dcp > 1:
+        monkeypatch.setenv("VLLM_TPU_QSA_MAIN_KV_DCP", str(dcp))
+        kw = dict(dcp=dcp, shared_kv=True)
+    base = _main_run(B, **kw)
+    assert np.isfinite(base[0]).all()
+    _assert_live_identical(base, _main_run(B, xmerge=True, **kw), 4)
+    both = _main_run(B, xmerge=True, async_dma=True, skip_idle=True, **kw)
+    _assert_live_identical(base, both, B // 4)
+
+
+def test_qsa_xmerge_unrolled_bit_identical():
+    """The merged exchange from the unrolled sharded path (no request loop)."""
+    kw = dict(long=True, rank_ids=True, union=True, shard=True)
+    _assert_live_identical(_run_c(**kw), _run_c(**kw, xmerge=True), 2)
+
+
+def test_qsa_xmerge_lost_union_is_caught(monkeypatch):
+    """Mutation: the peer's union payload of the merged row arrives zeroed (mis-packed
+    exchange); the comparison must fail."""
+    from jax.experimental import pallas as pl
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        qsa_full_c as qc,
+    )
+
+    base = _main_run(16)
+    orig = qc.QSAFullStepBlock._gather_runs
+
+    def lossy(self, ctx, send, recv, ssem, rsem, own_rank=False):  # noqa: ANN001
+        orig(self, ctx, send, recv, ssem, rsem, own_rank)
+        if getattr(self, "xmerge", False):
+            u0, wm = self._xmerge_width(ctx.ex)
+            peer = 1 - self._run(ctx)
+            recv[peer, :, :, pl.ds(u0, wm - u0)] = jnp.zeros(
+                (recv.shape[1], 1, wm - u0), jnp.int32
+            )
+
+    monkeypatch.setattr(qc.QSAFullStepBlock, "_gather_runs", lossy)
+    run = _main_run(16, xmerge=True)
+    with pytest.raises(AssertionError):
+        _assert_live_identical(base, run, 4)
+
+
+# Ragged requests for the cross-request prefetch (ctx 3: no pool-path group).
+CTX_XREQ = [3001, 100, 3, 2000, 50, 3001, 1, 777]
+
+
+@pytest.mark.parametrize("B,dcp", [(8, 1), (8, 2), (32, 1), (32, 2)])
+def test_xreq_loads_bit_identical(monkeypatch, B, dcp):
+    """VLLM_TPU_MK_QSA_XREQ_PREFETCH=2: the request loop's loads (raw ring row, RoPE
+    row, recent tile's pool rows) issued before the loop, one bank per request; every
+    output byte-identical, with and without main-KV DCP, alone and with async selection
+    DMAs and the merged exchange."""
+    kw = dict(
+        long=True, rank_ids=True, union=True, shard=True, loop=True, B=B, ctx=CTX_XREQ
+    )
+    if dcp > 1:
+        monkeypatch.setenv("VLLM_TPU_QSA_MAIN_KV_DCP", str(dcp))
+        kw.update(dcp=dcp, shared_kv=True)
+    base = _run_c(**kw)
+    assert np.isfinite(base[0]).all()
+    nreq = max(16, B) // 4
+    _assert_live_identical(base, _run_c(**kw, xreq=2), nreq)
+    run = _run_c(**kw, xreq=2, async_dma=True, xmerge=True)
+    _assert_live_identical(base, run, nreq)
+
+
+def test_xreq_loads_skip_idle_bit_identical():
+    """The request-loop loads under `skip_idle`: only live requests' loads are issued
+    (and waited)."""
+    kw = dict(long=True, rank_ids=True, union=True, shard=True, loop=True, B=32)
+    kw["ctx"] = [3001, 100, 3, 2000, 0, 0, 0, 0]
+    base = _run_c(**kw)
+    _assert_live_identical(base, _run_c(**kw, xreq=2, skip_idle=True), 4)
+
+
+def test_xreq_stream_bit_is_refused():
+    """Bit 0 (the union tile stream across requests) is not ported."""
+    with pytest.raises(AssertionError):
+        _run_c(long=True, union=True, shard=True, loop=True, xreq=1)

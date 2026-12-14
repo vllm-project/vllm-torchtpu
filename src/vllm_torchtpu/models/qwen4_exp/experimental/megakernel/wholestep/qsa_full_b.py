@@ -98,6 +98,10 @@ class QSAFullIndexedBlock(QSAFullBlock):
         fast_thr: bool = False,
         skip_idle: bool = False,
         small_batch: bool = False,
+        async_dma: bool = False,
+        xmerge: bool = False,
+        xreq_prefetch: int = 0,
+        thr_fast: str = "",
         **kw: Any,
     ) -> None:
         """`carrier`: "" = prototype contiguous keys `[requests, max_groups, 128]`;
@@ -202,7 +206,41 @@ class QSAFullIndexedBlock(QSAFullBlock):
         # (`indexer.thresholds(..., fast=True)`, 16 S-reductions via 10-bit counters)
         # and T=1 / bounded `compact_union`.
         self.fast_thr = bool(fast_thr)
+        # `skip_idle` (needs `loop_requests`; VLLM_TPU_MK_WHOLE_SKIP_IDLE / MK draft):
+        # the stage-C request loops stop after the last live request (context > 0), so
+        # the idle request slots of a tile do no work. Their outputs are left unwritten:
+        # the cache writer and the caller read only live requests.
         self.skip_idle = bool(skip_idle)
+        assert not self.skip_idle or loop_requests, "skip_idle bounds the request loops"
+        # `async_dma` (VLLM_TPU_MK_QSEL_ASYNC, stage C): selection-path DMAs to distinct
+        # destinations (row ids into SMEM, the new group's loads / stores) issued
+        # together and waited once instead of in start-wait pairs. Same bytes.
+        self.async_dma = bool(async_dma)
+        # `xreq_prefetch` (VLLM_TPU_MK_QSA_XREQ_PREFETCH, stage C), bit 1 (needs
+        # `loop_requests`): the request loop's own loads (raw ring row, RoPE row, recent
+        # tile's pool rows) are issued before the loop, one bank per request. Exact.
+        # Bit 0 (the union tile stream across requests) is not ported.
+        assert not int(xreq_prefetch) & 1, (
+            "xreq_prefetch bit 0 (cross-request union tile stream) is not ported"
+        )
+        self.xreq_loads = bool(int(xreq_prefetch) & 2) and bool(loop_requests)
+        # `thr_fast` (VLLM_TPU_MK_QSA_THR_FAST; exact): the full-scan selection's
+        # thresholds skip the id passes unless a tie is truncated (t), stop the value
+        # passes once the count at `lo` is exactly the budget (e, from bit 19, 2 passes
+        # per trip), and scan only the smallest static score-row tier {S/2, 3S/4, S}
+        # that holds the visible groups, for the thresholds (h), the row compaction (c)
+        # or both (r); "2": tiers S/2, S only. "1" = "ter2"; "" / "0" = off.
+        fast = str(thr_fast or "")
+        fast = "ter2" if fast == "1" else "" if fast == "0" else fast
+        assert set(fast) <= set("tehcr2"), thr_fast
+        self.thr_kw: dict[str, Any] = {}
+        if "t" in fast:
+            self.thr_kw["tie_skip"] = True
+        if "e" in fast:
+            self.thr_kw["early_exit"] = (19, 2)
+        self.thr_tiers = "r" in fast or "h" in fast
+        self.cmp_tiers = "r" in fast or "c" in fast
+        self.tier_two = "2" in fast
         self.small_batch = bool(small_batch)
         self.dcp = max(int(dcp), 1)
         assert self.dcp in (1, 2), dcp
@@ -210,6 +248,17 @@ class QSAFullIndexedBlock(QSAFullBlock):
             "main-KV DCP is implemented on the union path"
         )
         self.compressed_dcp = compressed_dcp
+        # `xmerge` (VLLM_TPU_MK_QSA_XMERGE; `shard_index` + `union_attn`, not
+        # `compressed_dcp`, stage C): the selection rows and the union of each request
+        # go out in one all-gather per QSA layer (`_exchange_merged`) instead of two.
+        # Both payloads are ready at the same point and copied as int32, so every rank
+        # receives the same bytes. Off where it does not apply.
+        self.xmerge = (
+            bool(xmerge)
+            and bool(shard_index)
+            and bool(union_attn)
+            and not compressed_dcp
+        )
         assert not compressed_dcp or (
             self.dcp == 2 and carrier and per_request_scores and bounded_chunks
         ), "compressed-key DCP: pair split, carrier keys, per-request bounded scores"
@@ -643,7 +692,9 @@ class QSAFullIndexedBlock(QSAFullBlock):
         bits = jnp.where(
             ids < nv, pltpu.bitcast(scr["qi_s"][...].reshape(MB, S, 128), I32), -1
         )
-        thr, tmax = ix.thresholds(bits, ids, nv, K, G, fast=self.fast_thr)
+        thr, tmax = ix.thresholds(
+            bits, ids, nv, K, G, fast=self.fast_thr, **self.thr_kw
+        )
         scr["qi_th"][...] = jnp.broadcast_to(thr, (MB, 1, 128))
         scr["qi_tm"][...] = jnp.broadcast_to(tmax, (MB, 1, 128))
         scr["qi_nv"][...] = jnp.broadcast_to(nv, (MB, 1, 128))
