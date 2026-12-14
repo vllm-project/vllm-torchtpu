@@ -1,0 +1,8 @@
+{
+ "root": "tmp/v2-compare/cmp-flashtokk/snap/2e6116785",
+ "rev": "2e6116785",
+ "plan": "tmp/v2-compare/cmp-flashkey/plans/tkk32serve.json",
+ "step": "tkk32ns0",
+ "module": "tmp/v2-compare/cmp-flashtokk/data/store/1561cc08c668d4396eb76e42.json",
+ "start_layer": 0
+}

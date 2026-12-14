@@ -1,0 +1,8 @@
+{
+ "root": "tmp/v2-compare/cmp-flashtokk/snap/2e6116785",
+ "rev": "2e6116785",
+ "plan": "tmp/v2-compare/cmp-flashtokk/plans/tkkserve.json",
+ "step": "tkk64ns0",
+ "module": "tmp/v2-compare/cmp-flashtokk/data/store/5508ecb0175ed5deedf30052.json",
+ "start_layer": 0
+}

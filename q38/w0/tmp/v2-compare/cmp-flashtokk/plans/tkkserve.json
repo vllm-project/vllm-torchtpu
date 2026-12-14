@@ -1,0 +1,110 @@
+{
+ "form": "bottomup-plan/1",
+ "repeats": 20,
+ "trace_reps": 10,
+ "sustained_s": 2.0,
+ "child_cap_s": 5400,
+ "note": "cmp-flashtokk: serving twins of the sel_sink 0 token keys at live_plant 0 (stored for roots, never timed)",
+ "steps": [
+  {
+   "name": "tkk64ns0",
+   "program": "composed_decode",
+   "spec": "tmp/v2-compare/cmp-flashar/data/think/n64th/spec.json.pack",
+   "config": {
+    "schedule": "tmp/v2-compare/cmp-flashar/data/think/n64th/schedule.json",
+    "forms": "tmp/v2-compare/cmp-flashlinks/forms/forms-n64B-links.json",
+    "select": "step",
+    "rows": 256,
+    "ranks": 8,
+    "one_rank": false,
+    "host_gen": "cpu",
+    "spans": false,
+    "side_spec": "tmp/v2-compare/cmp-flashar/data/think/n64th/spec.json.pack",
+    "l3_spec": "tmp/v2-compare/cmp-flashar/data/think/n64th/spec.json.pack",
+    "forms_export": "tmp/v2-compare/cmp-flashar/data/think/n64th/spec.json.pack",
+    "qsa_form": 3,
+    "handoff_check": false,
+    "level_occ0": 0,
+    "route_mode": "live",
+    "live_plant": 0,
+    "experts": {
+     "wform": "stock",
+     "wlayers": true,
+     "wcols": 0,
+     "eorder": false
+    },
+    "gdn": {
+     "pool": "served",
+     "ring_cap": 8,
+     "m": 1
+    },
+    "start_layer": 0,
+    "qsa_cfg": {
+     "plant": {
+      "requests": "tmp/v2-compare/cmp-qsarelay/plants/p3/n64",
+      "keys": "rec"
+     },
+     "tab_flat": true,
+     "main": {
+      "depth": 16,
+      "span_under": 0,
+      "ckeys": "packed",
+      "core_depth": 16,
+      "ikeys_t": false,
+      "ckey_owner": "dcp",
+      "isc_raw": true,
+      "ptrunc": true,
+      "ring_clear": false,
+      "gate_trip": 1
+     },
+     "page": 512,
+     "layout": "paired",
+     "serve_ctx": 262139
+    },
+    "index_lane": "scw",
+    "index_topk": {
+     "hand": "shared"
+    },
+    "scope_barrier": true,
+    "dma_ledger": 0,
+    "passes": [
+     0
+    ],
+    "drop_blocks": [
+     "head"
+    ],
+    "row_outputs": 1,
+    "sel_sink": 0,
+    "live_reqs": 64,
+    "side_effects": false,
+    "timed_alias": false,
+    "owned_rows": 1,
+    "engine_operands": "qsa_pool",
+    "pool_pages": 110592,
+    "mesh_order": [
+     0,
+     1,
+     6,
+     7,
+     2,
+     3,
+     4,
+     5
+    ],
+    "lists_group": "dcp",
+    "lists_form": "owners",
+    "qsa_device_fill": true,
+    "level_forms": {
+     "relayed_bal": "relayed_leaves_total",
+     "relayed_total_bal": "relayed_leaves_total"
+    },
+    "ple_served": {},
+    "live_control": "serving store, no timing: the engine runs the router (serve_config: route_mode live, live_plant 0)"
+   },
+   "variants": [
+    "all_ranks"
+   ],
+   "numerics": "skip"
+  }
+ ]
+}

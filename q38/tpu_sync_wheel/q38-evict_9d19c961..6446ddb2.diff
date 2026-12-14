@@ -1,0 +1,74 @@
+diff --git a/tpu_sync/frameworks/torch/tpu_raiden_torch_module.cc b/tpu_sync/frameworks/torch/tpu_raiden_torch_module.cc
+index 424ee7e..82a4237 100644
+--- a/tpu_sync/frameworks/torch/tpu_raiden_torch_module.cc
++++ b/tpu_sync/frameworks/torch/tpu_raiden_torch_module.cc
+@@ -1083,6 +1083,24 @@ NB_MODULE(_tpu_raiden_torch, m) {
+             self->Release(hashes);
+           },
+           nb::arg("block_hashes"))
++      .def(
++          "evict",
++          [](tpu_raiden::kv_cache::KVCacheStoreWrapper& self,
++             const std::vector<nb::bytes>& block_hashes) -> size_t {
++            // The nb::bytes are Python objects, so they are converted with
++            // the GIL held; the GIL is released around the C++ call ONLY (as
++            // in poll_save_status; nb::call_guard would span the conversion).
++            // The eviction callback runs on this thread and takes the GIL
++            // itself.
++            auto hashes = ToStdStringVector(block_hashes);
++            nb::gil_scoped_release release;
++            return self->Evict(hashes);
++          },
++          nb::arg("block_hashes"),
++          "Erases the given UNPINNED host-resident (HOST / HOST_AND_HBM) "
++          "entries and frees their host blocks; returns how many were "
++          "evicted. Pinned, HBM-only, unknown and in-flight hashes are "
++          "skipped. The eviction callback fires for the evicted hashes.")
+       .def(
+           "read_remote",
+           [](tpu_raiden::kv_cache::KVCacheStoreWrapper& self,
+diff --git a/tpu_sync/kv_cache/kv_cache_store.h b/tpu_sync/kv_cache/kv_cache_store.h
+index f0467d2..5d90df3 100644
+--- a/tpu_sync/kv_cache/kv_cache_store.h
++++ b/tpu_sync/kv_cache/kv_cache_store.h
+@@ -315,6 +315,22 @@ class KVCacheStore {
+   // check is performed here.
+   void Release(const std::vector<std::string>& block_hashes);
+ 
++  // Evicts host blocks by their logical block hashes.
++  //
++  // Checks if the blocks exist in the cache and are in HOST or HOST_AND_HBM
++  // status and erases them from the cache.
++  // Releases the host blocks via RaidenController and unregisters them from
++  // GlobalRegistry.
++  //
++  // Public for the Python binding KVCacheStore.evict (caller-driven discard).
++  // Only UNPINNED entries are erased: the backend skips any hash whose pin
++  // count is non-zero, and HBM-only, REMOTE, unknown and in-flight hashes.
++  // The eviction callback fires for the erased hashes, on the calling thread.
++  //
++  // Input: `block_hashes` - list of block hashes to evict.
++  // Output: Number of successfully evicted host blocks.
++  size_t Evict(const std::vector<std::string>& block_hashes);
++
+   // Saves blocks asynchronously; results come back through PollSaveStatus().
+   // Without `dst_raiden_id`: local save, device HBM to host DRAM (blocks must
+   // be HBM-resident; one already on host is refused). With it: remote save,
+@@ -573,17 +589,6 @@ class KVCacheStore {
+   // release run against this store's LRU (no-op if there is no controller).
+   void RegisterReadRemoteHooks();
+ 
+-  // Evicts host blocks by their logical block hashes.
+-  //
+-  // Checks if the blocks exist in the cache and are in HOST or HOST_AND_HBM
+-  // status and erases them from the cache.
+-  // Releases the host blocks via RaidenController and unregisters them from
+-  // GlobalRegistry.
+-  //
+-  // Input: `block_hashes` - list of block hashes to evict.
+-  // Output: Number of successfully evicted host blocks.
+-  size_t Evict(const std::vector<std::string>& block_hashes);
+-
+   // Starts (if needed) the peer-facing store server, computes
+   // store_server_address_, and publishes it to the global registry.
+   // Idempotent: SetRaidenController may be called more than once, and Create

@@ -1,0 +1,304 @@
+{
+ "steps": [
+  {
+   "name": "tkk32ns0",
+   "program": "composed_decode",
+   "spec": "tmp/v2-compare/cmp-flashar/data/think/n64th/spec.json.pack",
+   "config": {
+    "schedule": "tmp/v2-compare/cmp-flashar/data/think/n64th/schedule.json",
+    "forms": "tmp/v2-compare/cmp-flashlinks/forms/forms-n64B-links.json",
+    "select": "step",
+    "rows": 128,
+    "ranks": 8,
+    "one_rank": false,
+    "host_gen": "cpu",
+    "spans": false,
+    "side_spec": "tmp/v2-compare/cmp-flashar/data/think/n64th/spec.json.pack",
+    "l3_spec": "tmp/v2-compare/cmp-flashar/data/think/n64th/spec.json.pack",
+    "forms_export": "tmp/v2-compare/cmp-flashar/data/think/n64th/spec.json.pack",
+    "qsa_form": 3,
+    "handoff_check": false,
+    "level_occ0": 0,
+    "route_mode": "live",
+    "experts": {
+     "wform": "stock",
+     "wlayers": true,
+     "wcols": 0,
+     "eorder": false
+    },
+    "gdn": {
+     "pool": "served",
+     "ring_cap": 8,
+     "m": 1
+    },
+    "start_layer": 0,
+    "qsa_cfg": {
+     "plant": {
+      "requests": "tmp/v2-compare/cmp-w32key/plants/p3s32/n32",
+      "keys": "rec"
+     },
+     "tab_flat": true,
+     "main": {
+      "depth": 16,
+      "span_under": 0,
+      "ckeys": "packed",
+      "core_depth": 16,
+      "ikeys_t": false,
+      "ckey_owner": "dcp",
+      "isc_raw": true,
+      "ptrunc": true,
+      "ring_clear": false,
+      "gate_trip": 1
+     },
+     "page": 512,
+     "layout": "paired",
+     "serve_ctx": 262139
+    },
+    "index_lane": "scw",
+    "index_topk": {
+     "hand": "shared"
+    },
+    "scope_barrier": true,
+    "dma_ledger": 0,
+    "passes": [
+     0
+    ],
+    "drop_blocks": [
+     "head"
+    ],
+    "row_outputs": 1,
+    "sel_sink": 0,
+    "live_reqs": 32,
+    "side_effects": false,
+    "timed_alias": false,
+    "owned_rows": 1,
+    "engine_operands": "qsa_pool",
+    "pool_pages": 110592,
+    "mesh_order": [
+     0,
+     1,
+     6,
+     7,
+     2,
+     3,
+     4,
+     5
+    ],
+    "lists_group": "dcp",
+    "lists_form": null,
+    "qsa_device_fill": true,
+    "level_forms": {
+     "relayed_bal": "relayed_leaves_total",
+     "relayed_total_bal": "relayed_leaves_total"
+    },
+    "live_plant": 0,
+    "ple_served": {},
+    "live_control": "serving store, no timing: the engine runs the router (serve_config: route_mode live, live_plant 0)"
+   },
+   "variants": [
+    "all_ranks"
+   ],
+   "numerics": "skip"
+  },
+  {
+   "name": "tkk64ns0",
+   "program": "composed_decode",
+   "spec": "tmp/v2-compare/cmp-flashar/data/think/n64th/spec.json.pack",
+   "config": {
+    "schedule": "tmp/v2-compare/cmp-flashar/data/think/n64th/schedule.json",
+    "forms": "tmp/v2-compare/cmp-flashlinks/forms/forms-n64B-links.json",
+    "select": "step",
+    "rows": 256,
+    "ranks": 8,
+    "one_rank": false,
+    "host_gen": "cpu",
+    "spans": false,
+    "side_spec": "tmp/v2-compare/cmp-flashar/data/think/n64th/spec.json.pack",
+    "l3_spec": "tmp/v2-compare/cmp-flashar/data/think/n64th/spec.json.pack",
+    "forms_export": "tmp/v2-compare/cmp-flashar/data/think/n64th/spec.json.pack",
+    "qsa_form": 3,
+    "handoff_check": false,
+    "level_occ0": 0,
+    "route_mode": "live",
+    "live_plant": 0,
+    "experts": {
+     "wform": "stock",
+     "wlayers": true,
+     "wcols": 0,
+     "eorder": false
+    },
+    "gdn": {
+     "pool": "served",
+     "ring_cap": 8,
+     "m": 1
+    },
+    "start_layer": 0,
+    "qsa_cfg": {
+     "plant": {
+      "requests": "tmp/v2-compare/cmp-qsarelay/plants/p3/n64",
+      "keys": "rec"
+     },
+     "tab_flat": true,
+     "main": {
+      "depth": 16,
+      "span_under": 0,
+      "ckeys": "packed",
+      "core_depth": 16,
+      "ikeys_t": false,
+      "ckey_owner": "dcp",
+      "isc_raw": true,
+      "ptrunc": true,
+      "ring_clear": false,
+      "gate_trip": 1
+     },
+     "page": 512,
+     "layout": "paired",
+     "serve_ctx": 262139
+    },
+    "index_lane": "scw",
+    "index_topk": {
+     "hand": "shared"
+    },
+    "scope_barrier": true,
+    "dma_ledger": 0,
+    "passes": [
+     0
+    ],
+    "drop_blocks": [
+     "head"
+    ],
+    "row_outputs": 1,
+    "sel_sink": 0,
+    "live_reqs": 64,
+    "side_effects": false,
+    "timed_alias": false,
+    "owned_rows": 1,
+    "engine_operands": "qsa_pool",
+    "pool_pages": 110592,
+    "mesh_order": [
+     0,
+     1,
+     6,
+     7,
+     2,
+     3,
+     4,
+     5
+    ],
+    "lists_group": "dcp",
+    "lists_form": "owners",
+    "qsa_device_fill": true,
+    "level_forms": {
+     "relayed_bal": "relayed_leaves_total",
+     "relayed_total_bal": "relayed_leaves_total"
+    },
+    "ple_served": {},
+    "live_control": "serving store, no timing: the engine runs the router (serve_config: route_mode live, live_plant 0)"
+   },
+   "variants": [
+    "all_ranks"
+   ],
+   "numerics": "skip"
+  },
+  {
+   "name": "tkk64ns0-r32",
+   "program": "composed_decode",
+   "spec": "tmp/v2-compare/cmp-flashar/data/think/n64th/spec.json.pack",
+   "config": {
+    "schedule": "tmp/v2-compare/cmp-flashar/data/think/n64th/schedule.json",
+    "forms": "tmp/v2-compare/cmp-flashlinks/forms/forms-n64B-links.json",
+    "select": "step",
+    "rows": 256,
+    "ranks": 8,
+    "one_rank": false,
+    "host_gen": "cpu",
+    "spans": false,
+    "side_spec": "tmp/v2-compare/cmp-flashar/data/think/n64th/spec.json.pack",
+    "l3_spec": "tmp/v2-compare/cmp-flashar/data/think/n64th/spec.json.pack",
+    "forms_export": "tmp/v2-compare/cmp-flashar/data/think/n64th/spec.json.pack",
+    "qsa_form": 3,
+    "handoff_check": false,
+    "level_occ0": 0,
+    "route_mode": "live",
+    "live_plant": 0,
+    "experts": {
+     "wform": "stock",
+     "wlayers": true,
+     "wcols": 0,
+     "eorder": false
+    },
+    "gdn": {
+     "pool": "served",
+     "ring_cap": 8,
+     "m": 1
+    },
+    "start_layer": 0,
+    "qsa_cfg": {
+     "plant": {
+      "requests": "tmp/v2-compare/cmp-flashkey/plants/n32x2/n64",
+      "keys": "rec"
+     },
+     "tab_flat": true,
+     "main": {
+      "depth": 16,
+      "span_under": 0,
+      "ckeys": "packed",
+      "core_depth": 16,
+      "ikeys_t": false,
+      "ckey_owner": "dcp",
+      "isc_raw": true,
+      "ptrunc": true,
+      "ring_clear": false,
+      "gate_trip": 1
+     },
+     "page": 512,
+     "layout": "paired",
+     "serve_ctx": 262139
+    },
+    "index_lane": "scw",
+    "index_topk": {
+     "hand": "shared"
+    },
+    "scope_barrier": true,
+    "dma_ledger": 0,
+    "passes": [
+     0
+    ],
+    "drop_blocks": [
+     "head"
+    ],
+    "row_outputs": 1,
+    "sel_sink": 0,
+    "live_reqs": 32,
+    "side_effects": false,
+    "timed_alias": false,
+    "owned_rows": 1,
+    "engine_operands": "qsa_pool",
+    "pool_pages": 110592,
+    "mesh_order": [
+     0,
+     1,
+     6,
+     7,
+     2,
+     3,
+     4,
+     5
+    ],
+    "lists_group": "dcp",
+    "lists_form": "owners",
+    "qsa_device_fill": true,
+    "level_forms": {
+     "relayed_bal": "relayed_leaves_total",
+     "relayed_total_bal": "relayed_leaves_total"
+    },
+    "ple_served": {},
+    "live_control": "the read-back fill of the 64-slot serve key 83b94f50: its stored module on tkk32ns0's 32 live requests (plant n32x2/n64: p3s32/n32's 32 requests, then the same 32 again; live 32, slots 32-63 dead)"
+   },
+   "variants": [
+    "all_ranks"
+   ],
+   "numerics": "skip"
+  }
+ ]
+}

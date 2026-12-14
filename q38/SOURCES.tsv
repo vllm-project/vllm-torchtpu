@@ -1,0 +1,30 @@
+path_in_branch	sha256	source
+q38/params/B1_c192_1p3d__j-67f3914f-ea2d-4d71-a8d4.params.txt	fbee4fae60770c0b144dff2f4d2a48edb6d451e60c8622aeb855789e01615bab	/tmp/claude-q38/b5climb/params/params_b5c210_b1p3d_v1.txt
+q38/params/C210_c210_1p3d__j-bfdf40d9-bdc7-42a2-b4d2.params.txt	8b87f606d53f4eb92afcd9730f3f924a794368f540ec9f2a3ccea4734250a928	/tmp/claude-q38/b5climb/params/params_b5c213_b1c210_v1.txt
+q38/params/R180_c180_1p3d__j-bfd5670c-58f1-4d5e-b726.params.txt	44dc3448f82a0b19b004ca5bcb4322bb7238770df34aa1dff5fde4e1922027e0	/tmp/claude-q38/b1c97d/b1c192/build/params_b1c192_ccd180_v1.txt
+q38/params/c176_1p2d__j-0ed43a29-efec-4107-9796.params.txt	ec412ecc03a90cae99ec269b21bd3c46b3884c8c193fefbee2617315f20bae2f	/tmp/claude-q38/b5climb/params/params_b5c214_cdn176_v1.txt
+q38/params/c174_1p2d__j-93c881be-b3c8-4ab8-bda1.params.txt	daa990e869d322adcc9a89a8b620cb7cc7bc1f78886a3ec97a884cc9946e55e1	/tmp/claude-q38/b5climb/params/params_b5c214_cdn174_v1.txt
+q38/params/t8s256_c256_1p2d__j-45aa0949-2951-4fbd-bbc6.params.txt	e8a460d8f6bb602822d94a1d263e7a15f0b8d48a081db3a33ad08317b7ba79b3	/tmp/claude-q38/benl1207w/params/params_b54_t8s256g1_v1.txt
+q38/params/s248c2r1_c248_1p2d__j-cfa1cb46-1d35-4dec-9ffc.params.txt	dcd59a87aec7179f4c784e8d4b04558d03e10c1cfc87652a754b449160004131	/tmp/claude-q38/benl1207w/params/params_b45_s248g1_annup2mg1_v1.txt
+q38/params/t196r1_c196_1p2d__j-f76b2b7d-8360-4c24-b0e0.params.txt	b373aaf2ffbfa5b1350d4b5265419a0f4e452c3ff86937b85c47426cb3125adf	/tmp/claude-q38/b5climb/params/params_b5c208_t196_v1.txt
+q38/params/r176_c176_1p1d__j-58a3a705-add2-42d6-be6b.params.txt	0740d4f23af95826ad42d3c15a62b7a263ab7181f3306b1039e68a33b51a1405	/tmp/claude-q38/b3b4k2p/c184/params/p_q38-b3b4c184-hbc-r176.txt
+q38/params/d240t330_c240_1p1d__j-5ec76b94-8d18-4928-bd5c.params.txt	6978523649691e6e2b255329ea9661913a20a3c24bf13adec3ddf67c358a9864	/tmp/claude-q38/b2hc53/params/params_hhb_d240t330_v1.txt
+q38/recipe/recipes/inferencex/qwen-3.8/infx-qwen38-flash-agentx-disagg.exos19annup2mg1.jsonnet	460b1078b93a6c808faf8fa77f836d053849fe10ccfd9a424aaac94fb305903d	/tmp/claude-q38/q38-recipes-exos19annup2mg1/recipes/inferencex/qwen-3.8/infx-qwen38-flash-agentx-disagg.exos19annup2mg1.jsonnet
+q38/recipe/recipes/inferencex/qwen-3.8/infx-qwen38-flash-agentx-disagg.jsonnet	c6495a152b9dbf3f66b32a1163be2cd29de4b0ebb378c771d5594e0f4f0f73ea	/tmp/claude-q38/q38-recipes-exos19annup2mg1/recipes/inferencex/qwen-3.8/infx-qwen38-flash-agentx-disagg.jsonnet
+q38/recipe/recipes/lib/cdk.agentx	83e03b0832aafc05d6a1c4ad2ae055288a612e79d9ac8ed4ebc3c36531010394	/tmp/claude-q38/q38-recipes-exos19annup2mg1/recipes/lib/cdk.agentx
+q38/recipe/recipes/lib/cdk.common	f2fb99d25aeb0934dc7c094f1501eae93cb2217d705ee0dc270de64e89db3be1	/tmp/claude-q38/q38-recipes-exos19annup2mg1/recipes/lib/cdk.common
+q38/recipe/recipes/lib/cdk.eval	3fa2eceda4273246d306660319ddcab79b2764680e41deb57d1e66f8367536c3	/tmp/claude-q38/q38-recipes-exos19annup2mg1/recipes/lib/cdk.eval
+q38/recipe/recipes/lib/cdk.exos	1c91f8777199e3d90588b37c2d961af9b6b3104c9a38bffab8cc2faa4f1bf55f	/tmp/claude-q38/q38-recipes-exos19annup2mg1/recipes/lib/cdk.exos
+q38/recipe/recipes/lib/cdk.llmd	394d767fa837645d36d4946e702ad31964d4274f252c35d51fd4d52eb4d89660	/tmp/claude-q38/q38-recipes-exos19annup2mg1/recipes/lib/cdk.llmd
+q38/recipe/recipes/lib/cdk_gcs.py	3ca00bf2fa9005eb9f6d98d14bb02e65b3cab17c3b5441d45571437425f3e315	/tmp/claude-q38/q38-recipes-exos19annup2mg1/recipes/lib/cdk_gcs.py
+q38/recipe/recipes/lib/exos_topology.libsonnet	e837c2b30604e74e395285eb28422cbf56ceaa78134633f4071553a1c45eab97	/tmp/claude-q38/q38-recipes-exos19annup2mg1/recipes/lib/exos_topology.libsonnet
+q38/recipe/recipes/lib/exos_vllm.libsonnet	e3111299116e7d8620eca8f889d9efafd572c258c73b39fd9a8f0c4f966a1bb0	/tmp/claude-q38/q38-recipes-exos19annup2mg1/recipes/lib/exos_vllm.libsonnet
+q38/recipe/recipes/lib/longbench_v2.py	d8604393debc4eb2efc78bee43ff70ac94c20dae05bcafe68c58cde8e38b64fc	/tmp/claude-q38/q38-recipes-exos19annup2mg1/recipes/lib/longbench_v2.py
+q38/w0/w0-1561cc08.json	37095b7b8eddc5abdd27821eb4ab32c26f02166921eef9affb42e9bbbf41d049	/tmp/claude-q38/main_trees/tree_hhbtkk_w0_v1/w0-1561cc08.json
+q38/w0/w0-5508ecb0.json	177d38535b1dbffbcc0fac13b3ea91bad428af818d4d3ba84b739833f5318955	/tmp/claude-q38/main_trees/tree_hhbtkk_w0_v1/w0-5508ecb0.json
+q38/w0/tmp/v2-compare/cmp-flashkey/plans/tkk32serve.json	0f86793c8b9176d9969c278e8b1a5f9f46806ab3ac155b8efd388ffa91f482f0	/tmp/claude-q38/main_trees/tree_hhbtkk_w0_v1/tmp/v2-compare/cmp-flashkey/plans/tkk32serve.json
+q38/w0/tmp/v2-compare/cmp-flashtokk/plans/tkkserve.json	66ab887480e45cb5051c2d25f671dd224ab3f30d1f9bc14184f49ca7c00e9390	/tmp/claude-q38/main_trees/tree_hhbtkk_w0_v1/tmp/v2-compare/cmp-flashtokk/plans/tkkserve.json
+q38/w0/tmp/v2-compare/cmp-flashtokk/data/store/1561cc08c668d4396eb76e42.json	849c8aaa234d9a6663dffb29821effe211f422cbf4443fc00c098365d604f9e6	/tmp/claude-q38/main_trees/tree_hhbtkk_w0_v1/tmp/v2-compare/cmp-flashtokk/data/store/1561cc08c668d4396eb76e42.json
+q38/w0/tmp/v2-compare/cmp-flashtokk/data/store/5508ecb0175ed5deedf30052.json	a892acf485be62f6f97d8313388ddde4dbecba3eda043387622b99102f9fd46d	/tmp/claude-q38/main_trees/tree_hhbtkk_w0_v1/tmp/v2-compare/cmp-flashtokk/data/store/5508ecb0175ed5deedf30052.json
+q38/tpu_sync_wheel/q38-evict_9d19c961..6446ddb2.diff	a9d6e8643708807e412f9fa478407471b0f4a8d0669ceb2f8064d3078238d5dc	git diff 9d19c96139f7876c8a9e0a0e06d6d7bec9934234 6446ddb2a062fc450bd1e688572a6a4336a262a0 in the tpu-sync bundle sha256 5d7e5d70277bab5a2971faf54dbb837c4b9d6c407392b6f4a7745a0e77a5a0ce
+q38/w0/MANIFEST_tree_hhbtkk_w0_v1.sha256	adeb6b9b591ce6eb057a8b5175eaed815f5ac7f57f7ee691262a664d06c6fff2	sha256sum of every file of /tmp/claude-q38/main_trees/tree_hhbtkk_w0_v1 (equal to the as-run tarball of j-67f3914f)
