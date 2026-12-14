@@ -195,6 +195,12 @@ class PhaseBasedProfiler:
         # Same idea for chunked prefill: without this the capture always lands
         # on batch 1, where the sequence is one chunk long.
         self.prefill_kv_len_threshold: int = prefill_kv_len_threshold
+        # TPU_PHASED_PROFILER_MIN_PREFILL_TOKENS=N (default 0 = off): capture only
+        # prefill phases, and open a capture only on a step that schedules >= N
+        # prefill tokens (e.g. 8192 to land on the large chunks of a mixed run).
+        self.min_prefill_tokens: int = int(
+            os.environ.get("TPU_PHASED_PROFILER_MIN_PREFILL_TOKENS", "0") or 0
+        )
         self.standard_opts = standard_opts or {}
         self.advanced_opts = advanced_opts or {}
         self.profile_dir: str = profile_dir
@@ -259,6 +265,12 @@ class PhaseBasedProfiler:
         current_determined_phase = determine_phase_from_batch_composition_stats(
             batch_composition_stats
         )
+        if self.min_prefill_tokens > 0 and (
+            batch_composition_stats["num_prefill_tokens"] < self.min_prefill_tokens
+            or current_determined_phase
+            not in (InferencePhase.PREFILL_ONLY, InferencePhase.PREFILL_HEAVY)
+        ):
+            return
         for phase, has_been_seen in self.inference_phase_seen.items():
             if has_been_seen or phase != current_determined_phase:
                 continue

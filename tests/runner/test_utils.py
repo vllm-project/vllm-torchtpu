@@ -591,3 +591,29 @@ def test_merge_profile_directories_multiworker(tmp_path):
         ).read_text() == f"rank_{rank}_xplane"
         rank_dir = phase_dir / f"rank_{rank}"
         assert not (rank_dir / "plugins").exists()
+
+
+def test_phased_profiler_min_prefill_tokens(profiler_fixture):
+    """TPU_PHASED_PROFILER_MIN_PREFILL_TOKENS: open only on a large prefill step."""
+    profiler = profiler_fixture["profiler"]
+    mock_profile = profiler_fixture["mock_profile"]
+    mock_determine_phase = profiler_fixture["mock_determine_phase"]
+    profiler.min_prefill_tokens = 8192
+
+    # Decode-only step: never opens a capture with the gate on.
+    mock_determine_phase.return_value = InferencePhase.DECODE_ONLY
+    profiler.step({"num_prefill_tokens": 0, "total_num_scheduled_tokens": 16})
+    # Small prefill-heavy step: below the token gate.
+    mock_determine_phase.return_value = InferencePhase.PREFILL_HEAVY
+    profiler.step({"num_prefill_tokens": 2048, "total_num_scheduled_tokens": 2064})
+    mock_profile.assert_not_called()
+    assert not profiler.inference_phase_seen[InferencePhase.PREFILL_HEAVY]
+
+    # Large prefill-heavy step opens the capture.
+    profiler.step({"num_prefill_tokens": 16384, "total_num_scheduled_tokens": 16400})
+    mock_profile.assert_called_once()
+    assert profiler.current_phase == "prefill_heavy"
+
+
+def test_phased_profiler_min_prefill_tokens_default_off(profiler_fixture):
+    assert profiler_fixture["profiler"].min_prefill_tokens == 0
