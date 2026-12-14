@@ -292,8 +292,8 @@ class ExecuteModelState:
     mamba_boundary_plans: list[spec_boundary_state.SpecBoundaryPlan | None] = field(
         default_factory=list
     )
-    # logits_list holds the greedy tokens ([rows, 1]), not logits
-    # (TPU_GREEDY_TOP_TOKENS).
+    # logits_list holds the vocab-parallel greedy tokens ([rows, 1]), not
+    # logits.
     top_tokens: bool = False
     # Per chunk, the distributed sampling mode when logits_list[i] holds
     # selected hidden states ([rows, hidden_size]), or None for full logits.
@@ -8483,7 +8483,7 @@ class TPUModelRunner(GPUModelRunner):
         bonus_logits_indices: torch.Tensor,
         warm_accept_u: torch.Tensor,
     ) -> None:
-        """The greedy verify path on greedy tokens (TPU_GREEDY_TOP_TOKENS)."""
+        """The greedy verify path on vocab-parallel greedy tokens."""
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
         tokens = torch.zeros((num_tokens, 1), dtype=torch.int64).to(self.device)
@@ -10564,8 +10564,8 @@ class TPUModelRunner(GPUModelRunner):
         bonus_logits_indices: torch.Tensor,
         target_logits_indices: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # spec_bonus_and_target_logits on the greedy tokens ([rows, 1]) of
-        # TPU_GREEDY_TOP_TOKENS: the same rows, already argmaxed.
+        # spec_bonus_and_target_logits on the vocab-parallel greedy tokens
+        # ([rows, 1]): the same rows, already argmaxed.
         bonus_token_ids = torch.index_select(tokens, 0, bonus_logits_indices)
         target_argmax = torch.index_select(tokens, 0, target_logits_indices)
         return bonus_token_ids.view(-1), target_argmax.view(-1)
