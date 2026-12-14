@@ -1258,7 +1258,7 @@ class TPUWorker(WorkerBase):
         """Return transfer metrics (including round timings) from the engine."""
         return self._require_weight_transfer_engine().metrics()
 
-    def get_weight_transfer_checksums(self) -> dict[str, Any]:
+    def get_weight_transfer_checksums(self) -> dict[str, float | int]:
         """Return post-H2D verification checksums from the transfer engine."""
         return self._require_weight_transfer_engine().last_checksums
 

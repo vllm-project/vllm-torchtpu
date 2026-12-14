@@ -980,17 +980,6 @@ class RaidenWorkerSync:
         raw.update(self._extract_round_metrics(raw))
         return raw
 
-    def round_metrics(self) -> dict[str, float]:
-        """Compact receiver-side latency metrics (ms) for the last round.
-
-        Filters ``get_metrics()`` down to finite H2H/H2D/delta timings. Keys
-        absent on older ``tpu_sync`` wheels are simply omitted;
-        ``get_metrics()`` itself exists on every wheel, so its errors propagate.
-        """
-        if self._sync is None:
-            return {}
-        return self._extract_round_metrics(dict(self._sync.get_metrics()))
-
     def checksums(self, sample: int = 3) -> dict[str, float | int]:
         if not self.variables:
             return {
@@ -1213,7 +1202,7 @@ class RaidenWeightTransferEngine(
         self._weight_update_active: bool = False
         self._h2d_completed_in_session: bool = False
         self._weight_update_failed: bool = False
-        self._last_checksums: dict[str, Any] = {}
+        self._last_checksums: dict[str, float | int] = {}
 
     def set_sharding_coords(self, coords: ShardingCoords) -> None:
         """Record worker-resolved sharding coordinates prior to binding."""
@@ -1228,8 +1217,8 @@ class RaidenWeightTransferEngine(
         return self._weight_update_active or self._weight_update_failed
 
     @property
-    def last_checksums(self) -> dict[str, Any]:
-        """Post-H2D checksums (if enabled) and receiver metrics."""
+    def last_checksums(self) -> dict[str, float | int]:
+        """Post-H2D checksums from the most recent verified update."""
         return dict(self._last_checksums)
 
     def _require_sync(self, op: str) -> RaidenWorkerSync:

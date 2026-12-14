@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -740,7 +741,7 @@ def test_delta_layers_unbound_and_wrong_rank_fail_closed() -> None:
             sync = raiden_worker_sync.RaidenWorkerSync(
                 "rollout", delta_layers={missing: _DELTA_SPEC}
             )
-            with pytest.raises(RuntimeError, match=f"not bound.*{missing}"):
+            with pytest.raises(RuntimeError, match=f"not bound.*{re.escape(missing)}"):
                 sync.bind(model)
             ws_cls.assert_not_called()
             assert not sync.bound
@@ -852,15 +853,15 @@ def test_matches_binding_delta_layers_semantics() -> None:
         sync.resolve_delta_layers({"nope": _DELTA_SPEC})
 
 
-def test_round_metrics_filters_and_renames() -> None:
+def test_metrics_merges_and_filters_round_timings() -> None:
     model = Qwen2ForCausalLM(tp_size=1)
     with _patched_ws() as (_, ws_inst):
         sync = raiden_worker_sync.RaidenWorkerSync("rollout")
-        assert sync.round_metrics() == {}  # unbound
+        assert sync.metrics() == {}  # unbound
         sync.bind(model)
 
-        # Every source key is renamed and passed through when finite.
-        ws_inst.get_metrics.return_value = {
+        # Every source key is renamed and merged alongside raw keys when finite.
+        raw = {
             "last_h2h_recv_span_ms": 12.5,
             "last_h2d_active_ms": 3,
             "last_h2d_span_ms": 4.5,
@@ -871,7 +872,9 @@ def test_round_metrics_filters_and_renames() -> None:
             "last_delta_h2d_ms": 8.5,
             "last_h2h_bytes": 999,  # not a round metric
         }
-        assert sync.round_metrics() == {
+        ws_inst.get_metrics.return_value = raw
+        assert sync.metrics() == {
+            **raw,
             "h2h_recv_span_ms": 12.5,
             "h2d_active_ms": 3.0,
             "h2d_span_ms": 4.5,
@@ -881,29 +884,27 @@ def test_round_metrics_filters_and_renames() -> None:
             "delta_apply_ms": 7.5,
             "delta_h2d_ms": 8.5,
         }
-        # metrics() preserves raw keys and merges normalized round timings.
-        full_metrics = sync.metrics()
-        assert full_metrics["last_h2h_bytes"] == 999
-        assert full_metrics["h2h_recv_span_ms"] == 12.5
-        assert full_metrics["h2d_tail_ms"] == 6.5
-        assert full_metrics["delta_apply_ms"] == 7.5
 
-        # Non-finite, bool, and non-numeric values are dropped.
-        ws_inst.get_metrics.return_value = {
+        # Non-finite, bool, and non-numeric values are not promoted.
+        bad_raw = {
             "last_h2h_recv_span_ms": 12.5,
             "last_h2d_span_ms": float("nan"),
             "last_h2d_work_ms": float("inf"),
             "last_h2d_time_ms": True,
             "last_delta_apply_ms": "1.0",
         }
-        assert sync.round_metrics() == {"h2h_recv_span_ms": 12.5}
+        ws_inst.get_metrics.return_value = bad_raw
+        out = sync.metrics()
+        assert out["h2h_recv_span_ms"] == 12.5
+        for omitted in ("h2d_span_ms", "h2d_work_ms", "h2d_tail_ms", "delta_apply_ms"):
+            assert omitted not in out
 
-        # Older wheels without these keys yield {}; get_metrics errors propagate.
+        # Older wheels without timing keys keep raw dict only; errors propagate.
         ws_inst.get_metrics.return_value = {"last_h2h_bytes": 1}
-        assert sync.round_metrics() == {}
+        assert sync.metrics() == {"last_h2h_bytes": 1}
         ws_inst.get_metrics.side_effect = RuntimeError("boom")
         with pytest.raises(RuntimeError, match="boom"):
-            sync.round_metrics()
+            sync.metrics()
 
 
 def test_weight_mesh_shapes_is_read_only() -> None:
@@ -930,7 +931,7 @@ def test_weight_mesh_shapes_is_read_only() -> None:
         ]
 
 
-def test_engine_delta_layers_init_rebind_and_round_metrics() -> None:
+def test_engine_delta_layers_init_rebind_and_metrics() -> None:
     from vllm.config.weight_transfer import WeightTransferConfig
 
     model = Qwen2ForCausalLM(tp_size=1)
