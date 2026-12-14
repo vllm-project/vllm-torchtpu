@@ -444,8 +444,8 @@ def test_ced_coordinates_buckets_while_the_encoder_is_dispatched(monkeypatch):
         assert all(a is b for a, b in zip(tensors, (hidden, mix, auxiliary)))
         order.append("dispatch")
 
-    def coordinate(plan, count):
-        assert plan is None and count == 4
+    def coordinate(plan, count, fuse=False):
+        assert plan is None and count == 4 and not fuse
         order.append("coordinate")
 
         def finish():

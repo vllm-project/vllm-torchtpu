@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_CED: bool = False
     TPU_DEEPSEEK_V41_CED_IDENTITY_REPLAY: bool = True
+    TPU_DEEPSEEK_V41_CED_FUSED_DECODE_MAX_TOKENS: int = 64
     TPU_DEEPSEEK_V41_ENGRAM_FUSED_HASH: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_MASKS_IN_HASH: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_INT32_SLOT_WRITE: bool = True
@@ -489,6 +490,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # identity (v2/model.py). Outputs are unchanged.
     "TPU_DEEPSEEK_V41_CED_IDENTITY_REPLAY": env_bool(
         "TPU_DEEPSEEK_V41_CED_IDENTITY_REPLAY", default=True
+    ),
+    # CED with an Engram tail split: run a step whose decoder replays every
+    # row in place on every DP rank (steady decode) as one encoder-tail +
+    # decoder program instead of two, at token buckets up to this size; each
+    # such bucket compiles that program once more. 0 keeps two programs. The
+    # buckets must share one trace: the decode paths switch above 64 tokens.
+    "TPU_DEEPSEEK_V41_CED_FUSED_DECODE_MAX_TOKENS": env_int(
+        "TPU_DEEPSEEK_V41_CED_FUSED_DECODE_MAX_TOKENS", 64
     ),
     # Engram n-gram hash on device as one fused program with exact 64-bit
     # arithmetic on uint32 pairs (kernels/engram_hash.py), instead of the

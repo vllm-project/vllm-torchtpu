@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Upstream V4.1 model assembly with TPU device operations."""
 
+import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import cached_property, partial
@@ -233,6 +234,18 @@ class _DecoderPlan:
     replay_starts: torch.Tensor | None = None
     decoder_padding: torch.Tensor | None = None
     metadata: dict | None = None
+
+
+@dataclass
+class _DecoderFusion:
+    """The forward context of an encoder-tail + decoder program.
+
+    ``serves``: the program's output is the step's; otherwise (a warmup
+    forward) the split stages serve the step and the program only compiles.
+    """
+
+    context: object
+    serves: bool
 
 
 def _decoder_metadata(metadata: dict, positions: torch.Tensor, bounds: torch.Tensor):
@@ -554,6 +567,55 @@ class DeepseekV41DecoderStage(_StageBase):
         )
 
 
+@support_torch_compile(
+    dynamic_arg_dims={
+        "input_ids": 0,
+        "positions": 0,
+        "inputs_embeds": 0,
+        "encoder_residual": 0,
+        "encoder_post_mix": 0,
+        "encoder_res_mix": 0,
+        "encoder_pre_mix": 0,
+    }
+)
+class DeepseekV41EncoderTailDecoderStage(_StageBase):
+    """The encoder tail and the decoder as one program.
+
+    Serves the steps whose decoder replays every token row in place on every
+    DP rank (steady decode, ``DeepseekV41Model._votes_to_fuse``): the decoder
+    then reads exactly the tail's output rows, so the two stages need no
+    program boundary between them.
+    """
+
+    def forward(
+        self,
+        input_ids,
+        positions,
+        inputs_embeds,
+        encoder_residual,
+        encoder_post_mix,
+        encoder_res_mix,
+        encoder_pre_mix,
+    ):
+        hidden, pre_mix = self.owner._forward_stage(
+            input_ids,
+            positions,
+            None,
+            inputs_embeds,
+            encoder_pre_mix=encoder_pre_mix,
+            encoder_carry=(encoder_residual, encoder_post_mix, encoder_res_mix),
+            stage="encoder_tail",
+        )
+        return self.owner._forward_stage(
+            input_ids,
+            positions,
+            None,
+            hidden,
+            encoder_pre_mix=pre_mix,
+            stage="decoder",
+        )
+
+
 def _stages_engram_on_host(layer) -> bool:
     """Whether ``layer``'s Engram rows are prepared on the host each step.
 
@@ -607,6 +669,9 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
     _stage_engram_hashes: torch.Tensor | None = None
     # The step's token embeddings from the fused Engram prep program.
     _prep_inputs_embeds: torch.Tensor | None = None
+    # Token buckets at which DeepseekV41EncoderTailDecoderStage serves steady
+    # decode; empty without that stage.
+    _fused_decode_sizes: frozenset[int] = frozenset()
 
     @cached_property
     def _window_starts_upload(self) -> dict:
@@ -1107,7 +1172,11 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 else None
             )
             finish_plan = (
-                start_decoder_replay_coordination(plan, positions.shape[0])
+                start_decoder_replay_coordination(
+                    plan,
+                    positions.shape[0],
+                    fuse=self._votes_to_fuse(plan, first, positions.shape[0]),
+                )
                 # pyrefly: ignore[unbound-name]
                 if context.dp_metadata is not None
                 else lambda: plan
@@ -1165,6 +1234,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             # The decoder's plan and context need only scheduling metadata:
             # the split encoder builds them while the device runs its head.
             early_plan: _DecoderPlan | None = None
+            fused = False
             # CED/replay locals are initialized before Engram preparation.
             # pyrefly: ignore[unbound-name]
             with override_forward_context(encoder_context):
@@ -1186,6 +1256,15 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                             finish_plan(), first, metadata, positions
                         )
 
+                    def fuse_decoder() -> _DecoderFusion | None:
+                        nonlocal fused
+                        # pyrefly: ignore[unbound-name]
+                        fusion = self._decoder_fusion(
+                            early_plan, context, encoder_context, positions, first
+                        )
+                        fused = fusion is not None and fusion.serves
+                        return fusion
+
                     encoded = self._forward_split_encoder(
                         input_ids,
                         positions,
@@ -1193,8 +1272,13 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                         inputs_embeds,
                         lookback_token_ids,
                         after_head=plan_decoder,
+                        fuse_decoder=fuse_decoder if self._fused_decode_sizes else None,
                     )
-            self._record_engram_consumers(self.start_layer, self._ced_boundary, encoded)
+            self._record_engram_consumers(
+                self.start_layer,
+                self.end_layer if fused else self._ced_boundary,
+                encoded,
+            )
         finally:
             self._engram_prepared_outside_stage = False
             self._gathered_engram_hashes = None
@@ -1204,6 +1288,13 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         # model result in a single-element output list.
         if isinstance(encoded, (list, tuple)) and len(encoded) == 1:
             encoded = encoded[0]
+        if fused:
+            # The decoder replayed every row in place: its output is final.
+            logger.info_once("CED encoder tail and decoder ran as one program")
+            if isinstance(encoded, (list, tuple)) and len(encoded) == 2:
+                dec_hidden, dec_aux = encoded
+                return dec_hidden, list(dec_aux)
+            return encoded
         if len(encoded) == 3:
             hidden, pre_mix, encoder_aux = encoded
         else:
@@ -1376,6 +1467,86 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             else _decoder_metadata(metadata, positions, bounds),
         )
 
+    def _votes_to_fuse(self, plan, first, num_tokens: int) -> bool:
+        """Whether this rank can run the step's encoder tail and decoder as
+        one program: its decoder would replay every row in place once the
+        DP-coordinated decoder bucket is the token bucket."""
+        if plan is None or num_tokens not in self._fused_decode_sizes:
+            return False
+        bounds_cpu = getattr(first, "query_start_loc_cpu", None)
+        return _replays_in_place(
+            replace(plan, padded_num_tokens=num_tokens),
+            num_tokens,
+            bounds_cpu[-1] if bounds_cpu else None,
+        )
+
+    def _decoder_fusion(
+        self, decoder_plan, context, encoder_context, positions, first
+    ) -> _DecoderFusion | None:
+        """The encoder-tail + decoder program for this step, if any.
+
+        A coordinated plan says whether every DP rank fused. A forward without
+        host metadata is startup warmup on every rank (the runner gives idle
+        serving ranks empty metadata instead): there it compiles at each of
+        its buckets beside the split stages, which serve every other step.
+        """
+        num_tokens = positions.shape[0]
+        plan = decoder_plan.plan if decoder_plan is not None else None
+        if plan is not None:
+            if not plan.fused:
+                return None
+            assert decoder_plan.in_place
+            replay_starts = decoder_plan.replay_starts
+            padding = decoder_plan.decoder_padding
+        elif (
+            num_tokens in self._fused_decode_sizes
+            and getattr(first, "query_start_loc_cpu", None) is None
+        ):
+            requests = first.seq_lens.shape[0] if first is not None else 1
+            replay_starts = positions.new_zeros(requests)
+            padding = (
+                torch.arange(num_tokens, device=positions.device)
+                >= first.query_start_loc[-1]
+                if first is not None
+                else torch.zeros_like(positions, dtype=torch.bool)
+            )
+        else:
+            return None
+        # The decoder's in-place context (see _forward_impl): its attention
+        # metadata equals the encoder's, row for row.
+        fused_context = replace(
+            encoder_context,
+            dp_metadata=(
+                replace(
+                    context.dp_metadata,
+                    num_tokens_across_dp_cpu=uniform_num_tokens_across_dp(
+                        context.dp_metadata.num_tokens_across_dp_cpu, num_tokens
+                    ),
+                    local_sizes=None,
+                )
+                if context.dp_metadata is not None
+                else None
+            ),
+            is_padding=padding,
+            additional_kwargs={
+                **encoder_context.additional_kwargs,
+                "deepseek_v41_replay_starts": replay_starts,
+                "token_padding_mask": padding,
+            },
+        )
+        return _DecoderFusion(fused_context, serves=plan is not None)
+
+    @contextlib.contextmanager
+    def _fused_decode_compile_sizes(self):
+        """Compile the encoder-tail + decoder program only at its buckets."""
+        config = self._compilation_config
+        saved = config.compile_sizes
+        config.compile_sizes = sorted(self._fused_decode_sizes)
+        try:
+            yield
+        finally:
+            config.compile_sizes = saved
+
     def _precompile_replay_glue(self, positions, input_ids, hidden, pre_mix, output):
         """Compile the replay gather and placement for every decoder bucket.
 
@@ -1421,13 +1592,16 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         lookback_token_ids,
         *,
         after_head: Callable[[], None] | None = None,
+        fuse_decoder: Callable[[], _DecoderFusion | None] | None = None,
     ):
         """Enqueue each encoder segment before staging the next Engram layer.
 
         Without an early split (no host-staged Engram before the tail split,
         e.g. layer 1 served from HBM) the head runs straight to the tail split.
         ``after_head`` runs once the head is enqueued, ahead of the blocking
-        Engram hash download that waits for the device.
+        Engram hash download that waits for the device. ``fuse_decoder``
+        (after ``after_head``) may run the tail with the decoder as one
+        program; its output is then the decoder's.
         """
         first_split = self._engram_first_split_layer
         split = cast(int, self._engram_split_layer)
@@ -1459,16 +1633,26 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         self._stage_engram_layers(
             split, self._ced_boundary, self._gathered_engram_hashes
         )
-        output = self.encoder_tail_stage(
-            input_ids,
-            positions,
-            hidden,
-            residual,
-            post_mix,
-            res_mix,
-            pre_mix,
-        )
+        tail_inputs = (input_ids, positions, hidden, residual, post_mix, res_mix)
+        fusion = fuse_decoder() if fuse_decoder is not None else None
+        if fusion is not None and fusion.serves:
+            # The compile sizes matter here too: a later warmup retrace resets
+            # the stage, whose first serving call then traces it again.
+            with (
+                override_forward_context(fusion.context),
+                self._fused_decode_compile_sizes(),
+            ):
+                output = self.encoder_tail_decoder_stage(*tail_inputs, pre_mix)
+            self._record_engram_consumers(split, self.end_layer, output)
+            return output
+        output = self.encoder_tail_stage(*tail_inputs, pre_mix)
         self._record_engram_consumers(split, self._ced_boundary, output)
+        if fusion is not None:
+            with (
+                override_forward_context(fusion.context),
+                self._fused_decode_compile_sizes(),
+            ):
+                self.encoder_tail_decoder_stage(*tail_inputs, pre_mix)
         return output
 
     def _select_engram_first_split_layer(self) -> int | None:
@@ -1889,6 +2073,31 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                         compile_tag="v41_encoder_tail",
                     )
                 self.encoder_tail_stage._compile_prefix = "v41_encoder_tail"
+                self._fused_decode_sizes = frozenset(
+                    n
+                    for n in self._ced_compile_sizes
+                    if n <= envs.TPU_DEEPSEEK_V41_CED_FUSED_DECODE_MAX_TOKENS
+                )
+                if self._fused_decode_sizes:
+                    # The config the stage wrappers compile from.
+                    self._compilation_config = vllm_config.compilation_config
+                    with set_model_tag("v41_encoder_tail_decoder"):
+                        self.encoder_tail_decoder_stage = (
+                            DeepseekV41EncoderTailDecoderStage(
+                                owner=self,
+                                vllm_config=vllm_config,
+                                prefix=f"{prefix}.encoder_tail_decoder_stage",
+                                compile_tag="v41_encoder_tail_decoder",
+                            )
+                        )
+                    self.encoder_tail_decoder_stage._compile_prefix = (
+                        "v41_encoder_tail_decoder"
+                    )
+                    logger.info(
+                        "CED steady decode runs the encoder tail and the "
+                        "decoder as one program at token buckets %s",
+                        sorted(self._fused_decode_sizes),
+                    )
                 logger.info(
                     "Engram tail split: prefix layers [%d, %d), tail layers "
                     "[%d, %d); tail Engram staging overlaps the prefix",

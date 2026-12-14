@@ -30,21 +30,39 @@ class DecoderReplayPlan:
     query_start_loc: tuple[int, ...]
     replay_starts: tuple[int, ...]
     padded_num_tokens: int
+    # Set by the coordination: every participant voted to fuse and runs the
+    # same token bucket, which is then the decoder bucket.
+    fused: bool = False
 
 
 def start_decoder_replay_coordination(
-    plan: DecoderReplayPlan | None, num_tokens: int
+    plan: DecoderReplayPlan | None, num_tokens: int, *, fuse: bool = False
 ) -> Callable[[], DecoderReplayPlan | None]:
     """Start agreeing on one decoder row bucket across EP participants.
 
-    The returned call waits for the DP all-reduce and gives the coordinated
-    plan, so the caller can enqueue other work while the replicas meet.
+    ``fuse`` is this participant's vote to run the encoder tail and the
+    decoder as one program; the program choice must agree across EP peers,
+    so the plan comes back ``fused`` only when every peer voted for it at the
+    same token bucket. The returned call waits for the DP all-reduce and gives
+    the coordinated plan, so the caller can enqueue other work while the
+    replicas meet.
     """
     group = get_dp_group()
     if group.world_size == 1:
-        return lambda: plan
+        return lambda: (
+            replace(plan, fused=fuse and plan.padded_num_tokens == num_tokens)
+            if plan
+            else None
+        )
+    # One MAX all-reduce: the decoder bucket, a veto, and the token bucket's
+    # maximum and (negated) minimum.
     count = torch.tensor(
-        [num_tokens if plan is None else plan.padded_num_tokens],
+        [
+            num_tokens if plan is None else plan.padded_num_tokens,
+            int(not fuse),
+            num_tokens,
+            -num_tokens,
+        ],
         dtype=torch.int64,
         device="cpu",
     )
@@ -54,7 +72,11 @@ def start_decoder_replay_coordination(
 
     def finish() -> DecoderReplayPlan | None:
         work.wait()
-        return replace(plan, padded_num_tokens=int(count.item())) if plan else None
+        if plan is None:
+            return None
+        padded, veto, most, neg_least = (int(v) for v in count.tolist())
+        fused = not veto and most == -neg_least == padded
+        return replace(plan, padded_num_tokens=padded, fused=fused)
 
     return finish
 

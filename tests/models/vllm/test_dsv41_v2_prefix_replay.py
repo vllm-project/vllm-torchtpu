@@ -49,6 +49,37 @@ def test_dp_decoder_bucket_preserves_empty_local_plan(
     assert coordinated.query_start_loc == plan.query_start_loc
 
 
+@pytest.mark.parametrize(
+    "local_vote,peer_vote,peer_tokens,expected",
+    [
+        (True, True, 16, True),  # every rank fuses at the same token bucket
+        (True, False, 16, False),  # a peer vetoes
+        (False, True, 16, False),  # this rank vetoes
+        (True, True, 32, False),  # a peer runs another token bucket
+    ],
+)
+def test_dp_fused_decode_needs_every_vote_and_one_bucket(
+    monkeypatch, local_vote, peer_vote, peer_tokens, expected
+):
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import ced
+
+    group = SimpleNamespace(world_size=8, cpu_group=object())
+    monkeypatch.setattr(ced, "get_dp_group", lambda: group)
+
+    def reduce(count, op, group, async_op):
+        peer = torch.tensor(
+            [peer_tokens, int(not peer_vote), peer_tokens, -peer_tokens]
+        )
+        count.copy_(torch.maximum(count, peer))
+        return SimpleNamespace(wait=lambda: None)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    plan = ced.DecoderReplayPlan(tuple(range(6)), (0, 6), (0,), 16)
+    coordinated = ced.start_decoder_replay_coordination(plan, 16, fuse=local_vote)()
+    assert coordinated.fused is expected
+    assert coordinated.padded_num_tokens == max(16, peer_tokens)
+
+
 def _plan_metadata(bounds, lengths, prompts, hits=None):
     return SimpleNamespace(
         query_start_loc_cpu=tuple(bounds),
