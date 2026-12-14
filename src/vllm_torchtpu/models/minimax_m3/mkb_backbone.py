@@ -1260,20 +1260,14 @@ def _small_f32_targets(ly: Any) -> list:
 def persist_small_f32(layers: list) -> int:
     """TPU_MINIMAX_M3_MK_PRECAST_SMALL: register an exact f32 copy of each small bf16 operand (non-persistent buffer on
     the owning module; the anchor list reads it in every trace, as the f32 shared-scale copies at c32). Returns the
-    count.
-
-    A 1-D operand is stored as ``[1, N]``, the shape the kernel takes (`_cast_small`'s ``reshape(1, -1)``). A 1-D f32
-    param is tiled T(1024) on TPU and the kernel operand ``[1, N]`` T(1, 128), so for N not a multiple of 1024 (the
-    1536/768-wide scales) the reshape was a relayout op between MK calls: 2 per layer, 0.58 us each, 64 us of a c4 T8
-    step (xprof j-171299ee). A ``[1, N]`` param is tiled T(1, 128) and the reshape is a no-op."""
+    count."""
     n = 0
     for ly in layers:
         for mod, nm in _small_f32_targets(ly):
             t = getattr(mod, nm, None)
             if not isinstance(t, torch.Tensor) or t.dtype == torch.float32 or (F32_COPY + nm) in mod._buffers:
                 continue
-            f32 = t.detach().to(torch.float32)
-            mod.register_buffer(F32_COPY + nm, f32.reshape(1, -1) if f32.dim() == 1 else f32, persistent=False)
+            mod.register_buffer(F32_COPY + nm, t.detach().to(torch.float32), persistent=False)
             n += 1
     return n
 
@@ -1841,7 +1835,7 @@ def _arm_attn_c32(inner: Any, layers: list, armed: Any, n: int, t0: float) -> in
                 aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()), norm_keys=norm_keys,
                 attn_kind=kind)
     if envs.TPU_MINIMAX_M3_MK_PRECAST_SMALL:
-        # the c32 call reads the o_proj scale as its [1, H] f32 copy: the per-layer in-graph converts go away
+        # the c32 call reads the o_proj scale as its f32 copy: the per-layer in-graph converts go away
         npc = persist_small_f32([s.layer for s in sites])
         logger.warning("[mkb] TPU_MINIMAX_M3_MK_PRECAST_SMALL: %d small operands precast to f32 at arm (c32)", npc)
     a0 = sites[0].layer.self_attn
