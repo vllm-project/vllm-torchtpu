@@ -13,8 +13,9 @@
 # limitations under the License.
 """Greedy steps sampled from the vocabulary-parallel argmax.
 
-With ``TPU_GREEDY_TOP_TOKENS``, a step whose requests are all greedy, ask for
-no logprobs and carry no grammar takes vLLM's
+With ``TPU_GREEDY_TOP_TOKENS`` or ``tpu_vocab_parallel_sampling`` other than
+``"off"`` (the default is ``"greedy"``), a step whose requests are all greedy,
+ask for no logprobs and carry no grammar takes vLLM's
 ``LogitsProcessor.get_top_tokens``: each rank argmaxes its slice of the LM
 head and only the (value, index) pairs are exchanged, so the full logits are
 never gathered. Ties resolve to the lowest token id, the same as
@@ -216,9 +217,9 @@ def step_eligible(
             continue
         params = requests[req_id].sampling_params
         if params is not None and params.structured_outputs is not None:
-            logger.warning_once(
-                "TPU_GREEDY_TOP_TOKENS: steps with a structured-output request "
-                "gather the full logits"
+            logger.info_once(
+                "Greedy steps with a structured-output request gather the full "
+                "logits instead of taking the vocabulary-parallel argmax"
             )
             return False
     return True

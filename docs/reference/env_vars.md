@@ -63,7 +63,7 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_PCP_KV_WORKSPACE_TOKENS` | `1048576` | With `USE_TPU_PCP_MANAGER=1` on sparse MLA models (`HeadTailPcpShardingPlan`), the context tokens one forward's prefills may gather; a step that needs more runs as several forwards. Must be at least `--max-model-len`. |
 | `TPU_PCP_KV_CHUNK_TOKENS` | `65536` | With `USE_TPU_PCP_MANAGER=1` on sparse MLA models (`HeadTailPcpShardingPlan`), the context tokens each all-gather moves. |
 | `TPU_DCP_MLA_TOPK_CAP` | `0` | Caps top-k selection per Decode Context Parallel (`DCP`) rank in Sparse MLA (`0` disables cap). |
-| `TPU_GREEDY_TOP_TOKENS` | `False` | Opt-in. Steps whose requests are all greedy, with no logprobs, structured outputs, request below `min_tokens`, or `repetition_penalty`, take the vocabulary-parallel argmax (`LogitsProcessor.get_top_tokens`) instead of gathering the full logits. Model load fails with `NotImplementedError` when no module holds an `lm_head` and a `logits_processor` with `get_top_tokens`, when the logit scale is not positive, when `compute_logits` does more than one `logits_processor(lm_head, hidden_states, lm_head.bias)` call returned unchanged (for example `Gemma4ForConditionalGeneration` with `suppress_tokens`), or under expert-parallel data parallelism with a tensor-parallel LM head. |
+| `TPU_GREEDY_TOP_TOKENS` | `False` | The same path is on by default through `tpu_vocab_parallel_sampling` ("greedy", see [Vocab-parallel sampling](#vocab-parallel-sampling)), which falls back to full logits where it does not apply; this variable makes those cases a load error instead. Steps whose requests are all greedy, with no logprobs, structured outputs, request below `min_tokens`, or `repetition_penalty`, take the vocabulary-parallel argmax (`LogitsProcessor.get_top_tokens`) instead of gathering the full logits. Model load fails with `NotImplementedError` when no module holds an `lm_head` and a `logits_processor` with `get_top_tokens`, when the logit scale is not positive, when `compute_logits` does more than one `logits_processor(lm_head, hidden_states, lm_head.bias)` call returned unchanged (for example `Gemma4ForConditionalGeneration` with `suppress_tokens`), or under expert-parallel data parallelism with a tensor-parallel LM head. |
 | `TPU_DP_VOCAB_PARALLEL` | `False` | Opt-in. Shards the input embedding and lm_head over every DP x TP rank (the EP group) instead of each DP engine's TP group, cutting their HBM per device by DP x. Needs DP with expert parallelism; ignored, with a warning, under pipeline or context parallelism, speculative decoding, LoRA, pooling or multimodal models, or `TPU_GREEDY_TOP_TOKENS`. |
 | `TPU_DCP_LSE_MERGE_A2A` | `False` | Uses all-to-all LSE merge for Decode Context Parallelism when token count is below `TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS` (`64`). |
 | `TPU_TOKEN_BUCKET_EXTRA` | `[]` | Comma-separated list of additional token padding bucket sizes to precompile. |
@@ -200,10 +200,15 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 ### Vocab-parallel sampling
 
 `--additional-config '{"tpu_vocab_parallel_sampling": "<mode>"}'` selects
-vocabulary-parallel LM-head sampling (off by default, `"off"`):
+vocabulary-parallel LM-head sampling (default `"greedy"`; `"off"` always
+gathers the full logits):
 
 - `"greedy"` enables vocabulary-parallel argmax on all-greedy steps without
-  logprobs, structured outputs, `min_tokens`, or `repetition_penalty`.
+  logprobs, structured outputs, `min_tokens`, or `repetition_penalty`. It picks
+  the same token as the full-logits argmax (ties go to the lowest token id).
+  A custom `compute_logits`, `TPU_DP_VOCAB_PARALLEL`, or EP lockstep with
+  `TP > 1` falls back to full logits, logged once at load (info when the mode
+  was defaulted, a warning when it was set).
 - `"all"` enables both `"greedy"` and non-greedy sampling directly from each TP
   rank's LM head shard (`layers/adapter/sample/distributed_sampling.py`),
   avoiding the `[batch, vocab]` logit `all-gather` and full-vocabulary uniform

@@ -69,7 +69,7 @@ The runner does not override other constraints. If structured outputs or `min_to
 
 With [speculative decoding](speculative_decoding.md), the runner enforces the budget in the verification step: it forces the target and bonus positions that reach the budget, and rejects any draft token that differs from the forced token. The cap is the same as without speculation; it has been validated with N-gram and MTP drafting.
 
-With `TPU_GREEDY_TOP_TOKENS`, greedy steps keep taking the vocabulary-parallel argmax when requests set a budget (such steps already exclude logprobs, structured outputs, and requests below `min_tokens`): the runner rewrites the selected token IDs instead of the logits. The precompile step then also warms these token-ID variants.
+On the vocabulary-parallel greedy path (`tpu_vocab_parallel_sampling`, `"greedy"` by default, or `TPU_GREEDY_TOP_TOKENS`), greedy steps keep taking the vocabulary-parallel argmax when requests set a budget (such steps already exclude logprobs, structured outputs, and requests below `min_tokens`): the runner rewrites the selected token IDs instead of the logits. The precompile step then also warms these token-ID variants.
 
 ## Cost
 

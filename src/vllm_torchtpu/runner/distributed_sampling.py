@@ -15,7 +15,7 @@
 vocabulary-parallel sampling.
 
 Controlled via ``--additional-config '{"tpu_vocab_parallel_sampling": ...}'``
-with values ``"off"`` (default), ``"greedy"``, or ``"all"``. Device-side
+with values ``"off"``, ``"greedy"`` (default), or ``"all"``. Device-side
 sampling lives in ``layers/adapter/sample/distributed_sampling.py``.
 """
 
@@ -60,15 +60,29 @@ class VocabParallelSamplingConfig(StrEnum):
     ALL = "all"
 
 
+# The greedy path returns the token the full-logits argmax would (ties to the
+# lowest id) while exchanging one (value, index) pair per rank and row instead
+# of all-gathering [rows, vocab] logits, so it is on unless a config opts out.
+DEFAULT_VOCAB_PARALLEL_SAMPLING = VocabParallelSamplingConfig.GREEDY
+
+
+def vocab_parallel_sampling_requested(vllm_config: VllmConfig | None) -> bool:
+    """Whether ``additional_config`` sets ``tpu_vocab_parallel_sampling``."""
+    if vllm_config is None:
+        return False
+    additional_config = cast("dict[str, Any]", vllm_config.additional_config)
+    return VOCAB_PARALLEL_SAMPLING_KEY in additional_config
+
+
 def get_vocab_parallel_sampling_config(
     vllm_config: VllmConfig | None,
 ) -> VocabParallelSamplingConfig:
     """Parse ``additional_config["tpu_vocab_parallel_sampling"]``."""
     if vllm_config is None:
-        return VocabParallelSamplingConfig.OFF
+        return DEFAULT_VOCAB_PARALLEL_SAMPLING
     additional_config = cast("dict[str, Any]", vllm_config.additional_config)
     raw = additional_config.get(
-        VOCAB_PARALLEL_SAMPLING_KEY, VocabParallelSamplingConfig.OFF.value
+        VOCAB_PARALLEL_SAMPLING_KEY, DEFAULT_VOCAB_PARALLEL_SAMPLING.value
     )
     if not isinstance(raw, str):
         valid = [m.value for m in VocabParallelSamplingConfig]
@@ -153,10 +167,13 @@ def resolve_greedy_head_owner(
     model: torch.nn.Module,
     dp_lockstep: bool,
     config: VocabParallelSamplingConfig,
+    *,
+    requested: bool = True,
 ) -> torch.nn.Module | None:
     """Resolves the greedy vocab-parallel owner for ``additional_config``
-    (``"greedy"`` or ``"all"``), returning ``None`` with one ``warning_once``
-    when ineligible."""
+    (``"greedy"`` or ``"all"``), returning ``None`` when ineligible: with one
+    ``warning_once`` when the config was ``requested``, else one
+    ``info_once`` for the default."""
     owner, reason = find_passthrough_head_owner(model)
     if owner is not None:
         head = cast("VocabParallelEmbedding", owner.lm_head)
@@ -168,7 +185,8 @@ def resolve_greedy_head_owner(
                 "expert-parallel data parallelism with TP > 1 is enabled",
             )
     if reason is not None:
-        logger.warning_once(
+        log_once = logger.warning_once if requested else logger.info_once
+        log_once(
             "Ignoring %s=%s for greedy sampling: %s. Falling back to "
             "full-logits sampling.",
             VOCAB_PARALLEL_SAMPLING_KEY,
