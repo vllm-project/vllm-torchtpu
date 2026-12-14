@@ -714,7 +714,8 @@ def window_run_descriptors(
 _WINDOW_NONE = native_sc_gather.WINDOW_SPMEM
 # A far window page no slot lies on (a dead slot's page is -1).
 _FAR_PAGE_NONE = -2
-# `_far_pages` ranks a chunk's pages on every `_FAR_SAMPLE_STRIDE`-th slot of
+# `_plain_windows` ranks a chunk's far pages (`_far_pages`) on every
+# `_FAR_SAMPLE_STRIDE`-th slot (half that in the split window's older half) of
 # `_FAR_SAMPLE_TOKENS` evenly spaced tokens: 16 x topk / 16 picks (2048 at a
 # 2048-key top-k, where a page worth a window slot holds ~1000+ of a 256-token
 # chunk's picks; 512 at topk 512). A page no sampled pick lies on is never
@@ -723,43 +724,53 @@ _FAR_SAMPLE_TOKENS = 16
 _FAR_SAMPLE_STRIDE = 16
 
 
-def _far_pages(
-    topk: jax.Array,  # i32[num_chunks, chunk_tokens, topk] logical picks
-    mine: jax.Array,  # bool[num_chunks, chunk_tokens]: the window's sequence
+def _far_page_counts(
+    picks: jax.Array,  # i32[num_chunks, sampled tokens, sampled slots]
+    mine: jax.Array,  # bool[num_chunks, sampled tokens]: the window's sequence
     first_page: jax.Array,  # i32[num_chunks]: the window band's first page
-    far_pages: int,
     page_size: int,
-    sample_stride: int = _FAR_SAMPLE_STRIDE,
+    pages_per_seq: int,
 ) -> jax.Array:
-    """Per chunk, the `far_pages` logical pages below its window band that
-    most of a sample of its picks lie on (every `sample_stride`-th slot of
-    `_FAR_SAMPLE_TOKENS` tokens), i32[num_chunks, far_pages]
-    (`_FAR_PAGE_NONE` past the pages any sampled pick lies on). Ranking
-    pages by sorting the sampled pages and counting each run keeps the prep
-    free of scatters and gathers."""
-    num_chunks, chunk_tokens, _ = topk.shape
-    step = max(chunk_tokens // _FAR_SAMPLE_TOKENS, 1)
-    picks = topk[:, ::step, ::sample_stride]
+    """Per chunk, how many of its sampled picks (`_plain_windows`) lie on each
+    logical page below its window band, i32[num_chunks, >= pages_per_seq]
+    indexed by page.
+
+    The counts are one batched MXU product of two one-hot factors of the page
+    id (its high and low 6 bits): exact, since a count is at most the sample
+    size, and free of sorts, scans and gathers."""
+    num_chunks = picks.shape[0]
     page = jnp.where(picks >= 0, picks, 0) // page_size
-    none = jnp.iinfo(jnp.int32).max
-    valid = (picks >= 0) & mine[:, ::step, None] & (page < first_page[:, None, None])
-    pages = jnp.sort(jnp.where(valid, page, none).reshape(num_chunks, -1), axis=1)
-    n = pages.shape[1]
-    pos = jnp.arange(n, dtype=jnp.int32)[None, :]
-    starts = pages != jnp.pad(pages, ((0, 0), (1, 0)), constant_values=-1)[:, :-1]
-    # Each run's length: the next run's start less its own.
-    next_start = lax.cummin(jnp.where(starts, pos, n)[:, ::-1], axis=1)[:, ::-1]
-    next_start = jnp.pad(next_start[:, 1:], ((0, 0), (0, 1)), constant_values=n)
-    count = jnp.where(starts & (pages != none), next_start - pos, 0)
-    # A sample shorter than far_pages ranks pages it never takes past its end.
-    count = jnp.pad(count, ((0, 0), (0, max(far_pages - n, 0))))
-    pages = jnp.pad(pages, ((0, 0), (0, max(far_pages - n, 0))))
-    pos = jnp.arange(count.shape[1], dtype=jnp.int32)[None, :]
-    top, at = lax.top_k(count, far_pages)
-    page_at = jnp.sum(
-        jnp.where(at[:, :, None] == pos[:, None, :], pages[:, None, :], 0), axis=2
+    valid = (picks >= 0) & mine[:, :, None] & (page < first_page[:, None, None])
+    page = page.reshape(num_chunks, -1)
+    valid = valid.reshape(num_chunks, -1)
+    lo_bits = 6
+    num_hi = cdiv(pages_per_seq, 1 << lo_bits)
+    hi = jnp.where(valid, lax.shift_right_logical(page, lo_bits), -1)
+    lo = page & ((1 << lo_bits) - 1)
+    hot_hi = (hi[:, :, None] == jnp.arange(num_hi)[None, None, :]).astype(jnp.bfloat16)
+    hot_lo = (lo[:, :, None] == jnp.arange(1 << lo_bits)[None, None, :]).astype(
+        jnp.bfloat16
     )
-    return jnp.where(top > 0, page_at, _FAR_PAGE_NONE).astype(jnp.int32)
+    count = jnp.einsum(
+        "cnh,cnl->chl", hot_hi, hot_lo, preferred_element_type=jnp.float32
+    )
+    # Integer keys: the f32 top-k is a far slower custom call on TPU.
+    return count.reshape(num_chunks, -1).astype(jnp.int32)
+
+
+def _far_pages(counts: list[jax.Array], far_pages: list[int]) -> list[jax.Array]:
+    """For each `_far_page_counts` result, its `far_pages` most counted pages,
+    the lower page first among equal counts, i32[num_chunks, far_pages]
+    (`_FAR_PAGE_NONE` past the pages any sampled pick lies on). One top-k
+    serves every window: its first k of a larger k are its top k."""
+    k = max(far_pages)
+    count = jnp.concatenate(counts, axis=0)
+    count = jnp.pad(count, ((0, 0), (0, max(k - count.shape[1], 0))))
+    # lax.top_k ranks equal counts by index, here the page id.
+    top, at = lax.top_k(count, k)
+    pages = jnp.where(top > 0, at, _FAR_PAGE_NONE).astype(jnp.int32)
+    rows = np.cumsum([0] + [c.shape[0] for c in counts])
+    return [pages[r0:r1, :n] for r0, r1, n in zip(rows[:-1], rows[1:], far_pages)]
 
 
 def _plain_windows(
@@ -827,42 +838,82 @@ def _plain_windows(
     logical = first_page[:, None] + jnp.arange(band_pages, dtype=jnp.int32)[None, :]
     far = None
     split_far = None
-    topk = None
+    sampled = None
     if far_pages or split:
         assert topk_indices is not None
-        topk = jnp.pad(
-            topk_indices[:num_tokens],
-            ((0, padded - num_tokens), (0, 0)),
-            constant_values=-1,
-        ).reshape(num_chunks, chunk_tokens, -1)
-    half = topk.shape[2] // 2 if split else 0
+        # Only `_FAR_SAMPLE_TOKENS` tokens a chunk are ranked: gather their
+        # rows before any slot slicing (a strided slice of the top-k reads
+        # every tile holding a sampled row; the row gather reads the rows).
+        step = max(chunk_tokens // _FAR_SAMPLE_TOKENS, 1)
+        rows = (
+            np.arange(num_chunks)[:, None] * chunk_tokens
+            + np.arange(0, chunk_tokens, step)[None, :]
+        ).reshape(-1)
+        sampled = jnp.take(
+            jnp.pad(
+                topk_indices[:num_tokens],
+                ((0, padded - num_tokens), (0, 0)),
+                constant_values=-1,
+            ),
+            jnp.asarray(rows, jnp.int32),
+            axis=0,
+        ).reshape(num_chunks, -1, topk_indices.shape[1])
+        mine_sampled = mine[:, ::step]
+    half = sampled.shape[2] // 2 if split else 0
+    counts, ks = [], []
     if far_pages:
-        far = _far_pages(topk[:, :, half:], mine, first_page, far_pages, page_size)
+        counts.append(
+            _far_page_counts(
+                sampled[:, :, half::_FAR_SAMPLE_STRIDE],
+                mine_sampled,
+                first_page,
+                page_size,
+                pages_per_seq,
+            )
+        )
+        ks.append(far_pages)
+    if split:
+        # No band: any page of the sequence; twice as many sampled slots of
+        # the half as the far pages take of a whole row.
+        counts.append(
+            _far_page_counts(
+                sampled[:, :, : half : _FAR_SAMPLE_STRIDE // 2],
+                mine_sampled,
+                jnp.full((num_chunks,), pages_per_seq, jnp.int32),
+                page_size,
+                pages_per_seq,
+            )
+        )
+        ks.append(window_pages)
+    ranked = _far_pages(counts, ks) if counts else []
+    if far_pages:
+        far = ranked[0]
         logical = jnp.concatenate(
             [logical, jnp.where(far == _FAR_PAGE_NONE, 0, far)], axis=1
         )
         far = far.reshape(-1)
     windows = [logical]
     if split:
-        # No band: any page of the sequence; twice as many sampled slots of
-        # the half as `_far_pages` takes of a whole row.
-        split_far = _far_pages(
-            topk[:, :, :half],
-            mine,
-            jnp.full((num_chunks,), pages_per_seq, jnp.int32),
-            window_pages,
-            page_size,
-            sample_stride=_FAR_SAMPLE_STRIDE // 2,
-        )
+        split_far = ranked[-1]
         windows.append(jnp.where(split_far == _FAR_PAGE_NONE, 0, split_far))
         split_far = split_far.reshape(-1)
     piece = jnp.arange(native_sc_gather.WINDOW_PIECES, dtype=jnp.int32)
     piece_row = piece * native_sc_gather.WINDOW_PIECE_ROWS
+    # Each window page's cache page, read from its sequence's table row by a
+    # one-hot select: an XLA gather costs microseconds per call at this size.
+    pages = jnp.clip(jnp.concatenate(windows, axis=1), 0, pages_per_seq - 1)
+    seq_table = table[window_seq]
+    page_ids = jnp.arange(pages_per_seq, dtype=jnp.int32)
+    page_rows = page_size * jnp.sum(
+        jnp.where(
+            pages[:, :, None] == page_ids[None, None, :], seq_table[:, None, :], 0
+        ),
+        axis=2,
+    )
     meta = []
-    for pages in windows:
-        pages = jnp.clip(pages, 0, pages_per_seq - 1)
-        page_rows = table[window_seq[:, None], pages] * page_size
-        rows = page_rows[:, piece_row // page_size] + piece_row % page_size
+    for w in range(len(windows)):
+        window_rows = page_rows[:, w * window_pages : (w + 1) * window_pages]
+        rows = window_rows[:, piece_row // page_size] + piece_row % page_size
         meta.append(jnp.pad(rows, ((0, 0), (0, 128 - native_sc_gather.WINDOW_PIECES))))
     pieces = jnp.concatenate(meta, axis=1)
     in_window_seq = (

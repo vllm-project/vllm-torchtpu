@@ -488,6 +488,67 @@ def test_window_run_descriptors_match_their_definition():
     assert cut.any() and (start == topk).any() and (start == 0).any()
 
 
+def _far_pages_reference(picks, mine, first_page, far_pages, page_size, tie=1):
+    """Per chunk, its sampled valid picks' pages by count, the lower page first
+    among equal counts (the higher with `tie=-1`), padded with `_FAR_PAGE_NONE`."""
+    out = np.full((picks.shape[0], far_pages), sparse_mla._FAR_PAGE_NONE, np.int32)
+    for c in range(picks.shape[0]):
+        p = picks[c][mine[c]].reshape(-1)
+        p = p[p >= 0] // page_size
+        pages, counts = np.unique(p[p < first_page[c]], return_counts=True)
+        order = np.lexsort((tie * pages, -counts))[:far_pages]
+        out[c, : len(order)] = pages[order]
+    return out
+
+
+@pytest.mark.parametrize("pages_per_seq,far_pages", [(4096, 20), (4096, 32), (40, 50)])
+def test_far_pages_rank_the_most_sampled_pages(pages_per_seq, far_pages):
+    """`_far_pages` takes each chunk's most sampled pages below its band, ties
+    to the lower page, `_FAR_PAGE_NONE` past the pages sampled; a reference
+    that breaks ties the other way differs (the data holds ties)."""
+    page_size, chunks, tokens, slots = 256, 16, 16, 128
+    rng = np.random.default_rng(3)
+    hot = rng.integers(0, pages_per_seq, (chunks, 6))
+    page = np.where(
+        rng.random((chunks, tokens, slots)) < 0.5,
+        np.take_along_axis(
+            hot, rng.integers(0, 6, (chunks, tokens * slots)), 1
+        ).reshape(chunks, tokens, slots),
+        rng.integers(0, pages_per_seq, (chunks, tokens, slots)),
+    )
+    picks = (page * page_size + rng.integers(0, page_size, page.shape)).astype(np.int32)
+    picks[rng.random(picks.shape) < 0.05] = -1
+    mine = rng.random((chunks, tokens)) < 0.9
+    mine[0] = False  # no sampled pick: every far page is none
+    first_page = rng.integers(1, pages_per_seq + 1, chunks).astype(np.int32)
+    # A second window ranked in the same top-k (as the split window's older
+    # half is) with more pages and its own band.
+    first_other = rng.integers(1, pages_per_seq + 1, chunks).astype(np.int32)
+    counts = [
+        sparse_mla._far_page_counts(
+            jnp.asarray(picks),
+            jnp.asarray(mine),
+            jnp.asarray(f),
+            page_size,
+            pages_per_seq,
+        )
+        for f in (first_page, first_other)
+    ]
+    got, got_other = (
+        np.asarray(x)
+        for x in sparse_mla._far_pages(counts, [far_pages, far_pages + 12])
+    )
+    want = _far_pages_reference(picks, mine, first_page, far_pages, page_size)
+    np.testing.assert_array_equal(got, want)
+    np.testing.assert_array_equal(
+        got_other,
+        _far_pages_reference(picks, mine, first_other, far_pages + 12, page_size),
+    )
+    assert (want[0] == sparse_mla._FAR_PAGE_NONE).all()
+    flipped = _far_pages_reference(picks, mine, first_page, far_pages, page_size, -1)
+    assert not np.array_equal(got, flipped)
+
+
 def _window_attention_inputs(
     num_tokens, used, heads, nope, rope, topk, page_size, pps, total, recent=0.5
 ):
