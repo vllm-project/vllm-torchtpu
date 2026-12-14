@@ -237,3 +237,62 @@ def test_the_op_is_built_over_the_planned_mesh(monkeypatch, pp, devices, size):
     assert built["mesh"] is mesh
     assert pp_shift.pp_permute_op(mesh, num_tensors=2) is op
     assert pp_shift.pp_positions() == tuple(ids.index(devices[r]) for r in own)
+
+
+def _install_world(monkeypatch, rank, devices, pp, world_size=None):
+    import torch.distributed as dist
+    from vllm.distributed import parallel_state
+
+    from vllm_torchtpu.distributed import pcp
+
+    groups = _groups(pp, len(devices))
+    own = next(g for g in groups if rank in g)
+    stage = len(devices) // pp
+    monkeypatch.setattr(
+        parallel_state,
+        "get_pp_group",
+        lambda: SimpleNamespace(ranks=list(own), world_size=pp, cpu_group=("pp", own)),
+    )
+    monkeypatch.setattr(
+        parallel_state, "get_tp_group", lambda: SimpleNamespace(world_size=stage)
+    )
+    monkeypatch.setattr(pcp, "get_pcp_world_size", lambda: 1)
+    monkeypatch.setattr(
+        parallel_state,
+        "get_world_group",
+        lambda: SimpleNamespace(
+            world_size=world_size or len(devices), cpu_group="world"
+        ),
+    )
+    monkeypatch.setattr(pp_shift, "_get_current_global_rank", lambda: rank)
+    monkeypatch.setattr(pp_shift, "_get_tpu_global_device_id", lambda: devices[rank])
+
+    def all_gather_object(out, obj, group):
+        assert group == "world" and obj == (rank, devices[rank], own)
+        for r in range(len(devices)):
+            out[r] = (r, devices[r], next(g for g in groups if r in g))
+
+    monkeypatch.setattr(dist, "all_gather_object", all_gather_object)
+    return groups, own
+
+
+def test_the_layout_is_gathered_over_the_world_of_one_pipeline(monkeypatch):
+    groups, _ = _install_world(monkeypatch, 13, P800, 4)
+    rank_to_device, pp_groups = pp_shift._gather_pipeline_layout()
+    assert rank_to_device == dict(enumerate(P800))
+    assert pp_groups == groups
+
+
+def test_a_world_of_several_pipelines_keeps_to_the_group(monkeypatch):
+    _, own = _install_world(monkeypatch, 13, P800, 4, world_size=64)
+    seen = {}
+
+    def collect(group, rank, device):
+        seen["group"] = group.cpu_group
+        return {r: P800[r] for r in own}
+
+    monkeypatch.setattr(pp_shift, "_collect_rank_to_device_id", collect)
+    rank_to_device, pp_groups = pp_shift._gather_pipeline_layout()
+    assert seen["group"] == ("pp", own)
+    assert rank_to_device == {r: P800[r] for r in own}
+    assert pp_groups is None
