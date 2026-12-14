@@ -502,7 +502,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # caller also needs the log-sum-exp (DCP), it is exported lane-dense as
     # f32[T, H] (`lse_lane_dense=True`) instead of f32[T, H, 1], whose
     # lane-padded tiles cost a broadcast init, a relayout copy and padded
-    # copies through the LSE merge. Bit-identical outputs.
+    # copies through the LSE merge. Bit-identical outputs. Setting
+    # `TPU_MLA_SPARSE_SPLIT_Q=0` explicitly also disables automatic GLM-5.2
+    # sparse MLA tuning (live-row gather, decode batch 8, prefill chunk 128).
     "TPU_MLA_SPARSE_SPLIT_Q": env_optional_bool("TPU_MLA_SPARSE_SPLIT_Q"),
     # Temporary rollout switch to run PCP through `runner/pcp/manager.py`.
     # Removed once `PcpManager` replaces the legacy PCP path (#3733).
