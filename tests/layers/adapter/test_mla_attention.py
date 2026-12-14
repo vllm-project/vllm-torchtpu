@@ -706,6 +706,25 @@ def test_sparse_mla_op_passes_the_gather_ring_setting(additional_config, expecte
     assert core.call_args.kwargs["sparsecore_gather_ring"] is expected
 
 
+@pytest.mark.parametrize(
+    "model_type,dense_v2,split_q,expected",
+    [
+        ("glm_moe_dsa", True, None, True),
+        ("glm_moe_dsa", True, True, True),
+        ("glm_moe_dsa", True, False, False),
+        ("glm_moe_dsa", False, None, False),
+        ("deepseek_v3", True, None, False),
+    ],
+)
+def test_glm52_sparse_mla_policy(monkeypatch, model_type, dense_v2, split_q, expected):
+    config = MagicMock()
+    config.model_config.hf_config.model_type = model_type
+    monkeypatch.setattr(envs, "TPU_GLM_DENSE_INDEXER_V2", dense_v2)
+    monkeypatch.setattr(envs, "TPU_MLA_SPARSE_SPLIT_Q", split_q)
+    assert attention_adapter._use_glm52_sparse_mla(config) is expected
+    assert not attention_adapter._use_glm52_sparse_mla(None)
+
+
 def test_gather_ring_setting_defaults_on_and_rejects_non_bool():
     assert attention_adapter.sparse_mla_sc_gather_ring(None) is True
     with pytest.raises(ValueError, match="tpu_sparse_mla_sc_gather_ring"):

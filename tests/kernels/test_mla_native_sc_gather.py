@@ -380,8 +380,81 @@ class NativeScGatherTest(absltest.TestCase):
                     ),
                 )
 
+    def test_masked_ring_gathers_live_prefixes(self):
+        """Cover partial atoms, skipped final writes and a ragged last round."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("native-SC gather requires a TPU SparseCore")
+
+        rng = np.random.default_rng(20261212)
+        rows, topk = 48, 2048
+        nope = native_sc_cache_layout.pack_nope(
+            rng.integers(0, 256, (4, 1024, 4, 128), np.uint8)
+        )
+        flat_nope = native_sc_cache_layout.flatten_nope_rows(nope)
+        rope = rng.integers(0, 256, (4, 1024, 64), np.uint8)
+        flat_rope = np.pad(rope.reshape(-1, 64), ((0, 0), (0, 64)))
+        packed = native_sc_cache_layout.pack_rope_packed(rope)
+        edges = [0, 1, 63, 64, 65, 511, 512, 513, 1024, 1025, 1536, 2048]
+        lengths = np.resize(np.array(edges, np.int32), rows)
+        launches = []
+        for live in (0, 12 * topk + 511, rows * topk):
+            for counts in (np.zeros_like(lengths), lengths, lengths[::-1]):
+                idx = rng.integers(0, len(flat_nope), (rows, topk), np.int32)
+                out = native_sc_gather.dsa_gather_native_sc(
+                    jnp.asarray(nope),
+                    jnp.asarray(packed),
+                    jnp.asarray(idx),
+                    out_size=idx.size,
+                    atoms_per_batch=8,
+                    num_live_indices=jnp.int32(live),
+                    live_row_counts=jnp.asarray(counts),
+                    ring_slots=4,
+                )
+                left = np.maximum(0, live - np.arange(rows) * topk)
+                launches.append((np.minimum(counts, left), idx, out))
+
+        for sizes, idx, (got_nope, got_rope) in launches:
+            valid = np.arange(topk) < sizes[:, None]
+            np.testing.assert_array_equal(
+                np.asarray(got_nope)[valid.ravel()], flat_nope[idx[valid]]
+            )
+            groups = np.arange(topk // 4) < (sizes[:, None] // 4)
+            if groups.any():
+                selected = idx.reshape(rows, -1, 4)[groups].ravel()
+                expected = native_sc_cache_layout.pack_selected_rope_for_tc(
+                    flat_rope[selected]
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(got_rope)[groups.ravel()], expected
+                )
+
 
 class NativeScGatherCpuTest(absltest.TestCase):
+    def test_rotated_owners_cover_ragged_rounds(self):
+        owner = jnp.arange(32)[None, :]
+        batch = jnp.arange(6)[:, None]
+        rotated = np.asarray(native_sc_gather._rotate_owner(owner, batch))
+        self.assertTrue(np.all(rotated // 4 == np.asarray(owner) // 4))
+        # At half occupancy every owner handles three live quarters of six.
+        np.testing.assert_array_equal((rotated % 4 < 2).sum(axis=0), 3)
+        logical = rotated + np.arange(6)[:, None] * 32
+        for live in range(logical.size + 1):
+            rounds = (live + 31) // 32
+            last = logical[rounds - 1] if rounds else np.full(32, -1)
+            end = rounds - (last >= live)
+            assigned = logical[np.arange(6)[:, None] < end]
+            np.testing.assert_array_equal(np.sort(assigned), np.arange(live))
+
+    def test_rejects_invalid_row_counts(self):
+        nope = jnp.zeros((1024, 128), jnp.uint32)
+        rope = jnp.zeros((128, 128), jnp.uint32)
+        idx = jnp.zeros((48, 2048), jnp.int32)
+        for counts in (jnp.zeros(47, jnp.int32), jnp.zeros(48, jnp.float32)):
+            with self.assertRaisesRegex(ValueError, "live_row_counts"):
+                native_sc_gather.dsa_gather_native_sc(
+                    nope, rope, idx, out_size=idx.size, live_row_counts=counts
+                )
+
     def test_exported_mlir_has_no_allocate_buffer(self):
         """Ensure native-SC gather lowers without AllocateBuffer custom calls
         for both 64B (16-word) and 128B (32-word) SparseCore RoPE shapes across
@@ -398,18 +471,19 @@ class NativeScGatherCpuTest(absltest.TestCase):
         idx = jax.ShapeDtypeStruct((256, 2048), jnp.int32)
         live = jax.ShapeDtypeStruct((), jnp.int32)
 
-        for ring_slots in (0, 4):
+        for ring_slots, masked in ((0, False), (4, False), (4, True)):
 
-            def fn(n, r, i, live_idx, _rs=ring_slots):
+            def fn(n, r, i, live_idx, _rs=ring_slots, _mask=masked):
                 return native_sc_gather.dsa_gather_native_sc(
                     n,
                     r,
                     i,
                     out_size=256 * 2048,
-                    atoms_per_batch=16,
+                    atoms_per_batch=8 if _mask else 16,
                     num_live_indices=live_idx,
                     live_multiple=16 * 512,
                     ring_slots=_rs,
+                    live_row_counts=jnp.full((256,), live_idx) if _mask else None,
                 )
 
             for rope_rows in (128, 256):
@@ -428,6 +502,8 @@ class NativeScGatherCpuTest(absltest.TestCase):
                     )
                     mlir_str = str(exported.mlir_module())
                 self.assertNotIn("AllocateBuffer", mlir_str)
+                if masked:
+                    self.assertIn("_ring4_src_live_atoms", mlir_str)
                 if ring_slots > 0:
                     self.assertIn(f"_ring{ring_slots}", mlir_str)
                     self.assertNotIn("_overlap_rope_pipe", mlir_str)
@@ -474,6 +550,12 @@ class NativeScGatherCpuTest(absltest.TestCase):
         tpu8i_info = src_tpu_info.get_tpu_info_for_chip(
             src_tpu_info.ChipVersion.TPU_8I, 1
         )
+        # Twelve rows at eight atoms per batch would leave a partial round.
+        with mock.patch.object(pltpu, "get_tpu_info", return_value=v7x_info):
+            self.assertFalse(native_sc_gather.supports_quarter_batches(12))
+            self.assertTrue(native_sc_gather.supports_quarter_batches(48))
+        with mock.patch.object(pltpu, "get_tpu_info", return_value=tpu8i_info):
+            self.assertFalse(native_sc_gather.supports_quarter_batches(48))
         fallback_cases = [
             ("non_pow2_atoms", v7x_info, 6 * 32 * 64, 16, 4, "not a power of two"),
             ("vmem_budget", v7x_info, 32 * 32 * 64, 32, 16, "subcore VMEM budget"),

@@ -257,6 +257,21 @@ def _kernel(
             )(indices_hbm_ref)
 
 
+def supports_quarter_batches(num_queries: int) -> bool:
+    """Four batches per query must fill complete SparseCore owner rounds."""
+    info = pltpu.get_tpu_info()
+    if info is None or info.generation != 7 or info.sparse_core is None:
+        return False
+    owners = info.sparse_core.num_cores * info.sparse_core.num_subcores
+    return owners % 4 == 0 and (4 * num_queries) % owners == 0
+
+
+def _rotate_owner(owner, batch):
+    """Cycle through all four quarters, visiting opposite halves first."""
+    flip = 2 * (batch & 1) + (lax.shift_right_logical(batch, 1) & 1)
+    return owner ^ flip
+
+
 def _ring_kernel(
     nope_hbm_ref: Any,
     rope_hbm_ref: Any,
@@ -273,6 +288,8 @@ def _ring_kernel(
     idx_sem: Any,  # DMA[2]
     live_vmem_ref: Any = None,
     live_sem_ref: Any = None,
+    atom_live_vmem_ref: Any = None,
+    atom_live_sem_ref: Any = None,
     *,
     core_axis_name: str,
     subcore_axis_name: str,
@@ -281,33 +298,52 @@ def _ring_kernel(
     batches_per_owner: int,
     ring_slots: int,
     live_hbm_ref: Any = None,
+    atom_live_hbm_ref: Any = None,
+    rotate_owners: bool = False,
     guard_tail: bool = False,
     rope_words: int = ROPE_WORDS,
 ):
     """`_kernel` with a hand-rolled `ring_slots`-deep DMA ring.
 
-    Same owner -> logical batch assignment and output bytes as `_kernel`, but
-    each owner walks its atoms in one flat loop: atom j's 64 rows arrive as one
+    Each owner walks its atoms in one flat loop. Atom j's 64 rows arrive as one
     indirect NOPE and one indirect ROPE DMA (indices read from VMEM), and while
     atom j is written back the gathers of atoms j+1 .. j+ring_slots-1 stay in
     flight across owner-batch boundaries (no per-batch pipeline restart). Index
     blocks are double-buffered per owner batch.
+
+    With `atom_live_hbm_ref` (i32[num_atoms + NUM_LANES], nonzero = the atom
+    holds at least one live row) a dead atom issues no gather and no
+    write-back, so its output rows are left unwritten; every wait is paired
+    with the liveness of the atom whose DMA it retires.
     """
     rows = OCCURRENCES_PER_ATOM
     batch_rows = atoms_per_batch * rows
     log_atoms = atoms_per_batch.bit_length() - 1
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
+
+    def logical_batch(b):
+        if rotate_owners:
+            # Spread each query's live prefix across four owners over time.
+            return _rotate_owner(owner, b) + b * num_owners
+        return owner + b * num_owners
+
     if live_hbm_ref is not None:
         live_batches, owner_batches = _load_live_counts(
             live_hbm_ref, live_vmem_ref, live_sem_ref
         )
         if guard_tail:
             # Drop this owner's ragged last round (see `_kernel`).
-            last = owner + (owner_batches - 1) * num_owners
+            last = logical_batch(owner_batches - 1)
             owner_batches = owner_batches - jnp.where(last >= live_batches, 1, 0)
     else:
         owner_batches = jnp.int32(batches_per_owner)
     num_atoms = owner_batches * atoms_per_batch
+    if atom_live_hbm_ref is not None:
+        cp = pltpu.make_async_copy(
+            atom_live_hbm_ref, atom_live_vmem_ref, atom_live_sem_ref.at[0]
+        )
+        cp.start()
+        cp.wait()
 
     def batch_of(j):
         return lax.shift_right_logical(j, log_atoms)
@@ -316,15 +352,32 @@ def _ring_kernel(
         return jnp.bitwise_and(j, atoms_per_batch - 1)
 
     def global_atom(j):
-        return (owner + batch_of(j) * num_owners) * atoms_per_batch + atom_in_batch(j)
+        return logical_batch(batch_of(j)) * atoms_per_batch + atom_in_batch(j)
 
     def slot(j):
         return jnp.bitwise_and(j, ring_slots - 1)
 
+    def is_live(j):
+        # Lane 0 of a dynamic 16-lane window (SC scalar loads need SMEM).
+        # Clamp: callers probe j - 1 / j - 2 under a `j >= k` guard.
+        g = global_atom(jnp.maximum(j, 0))
+        return atom_live_vmem_ref[pl.ds(g, NUM_LANES)][0] != 0
+
+    def when_live(j, *, lag=0, in_bounds=False):
+        # Avoid even tracing the lagged atom index without a mask.
+        target = j - lag if atom_live_hbm_ref is not None and lag else j
+        cond = j >= lag if lag and not in_bounds else None
+        if atom_live_hbm_ref is None:
+            if cond is None:
+                return lambda f: f()
+            return pl.when(cond)
+        live = is_live(target)
+        return pl.when(live if cond is None else jnp.logical_and(cond, live))
+
     def idx_copy(b):
         half = jnp.bitwise_and(b, 1)
         return pltpu.make_async_copy(
-            indices_hbm_ref.at[owner + b * num_owners],
+            indices_hbm_ref.at[logical_batch(b)],
             idx_buf.at[pl.ds(half * batch_rows, batch_rows)],
             idx_sem.at[half],
         )
@@ -345,7 +398,7 @@ def _ring_kernel(
         return pltpu.make_async_copy(
             nope_buf.at[slot(j)],
             nope_out_hbm_ref.at[pl.ds(global_atom(j) * rows, rows)],
-            nope_out_sem.at[slot(j)],
+            src_sem=nope_out_sem.at[slot(j)],
         )
 
     def rope_write(j):
@@ -353,7 +406,7 @@ def _ring_kernel(
         return pltpu.make_async_copy(
             rope_out_buf.at[half],
             rope_out_hbm_ref.at[pl.ds(global_atom(j) * QUADS_PER_ATOM, QUADS_PER_ATOM)],
-            rope_out_sem.at[half],
+            src_sem=rope_out_sem.at[half],
         )
 
     def start_gather(j):
@@ -374,8 +427,10 @@ def _ring_kernel(
         def _():
             idx_copy(b + 1).start()
 
-        for copy in gather_copies(j):
-            copy.start()
+        @when_live(j)
+        def _():
+            for copy in gather_copies(j):
+                copy.start()
 
     @pl.when(num_atoms > 0)
     def _run():
@@ -392,28 +447,32 @@ def _ring_kernel(
             pl.when(j < num_atoms)(functools.partial(start_gather, jnp.int32(j)))
 
         def step(j, carry):
-            for copy in gather_copies(j):
-                copy.wait()
-            nope_write(j).start()
-
-            @pl.when(j >= 2)
+            @when_live(j)
             def _():
-                rope_write(j - 2).wait()
+                for copy in gather_copies(j):
+                    copy.wait()
+                nope_write(j).start()
 
-            rope_src = rope_buf.at[slot(j)]
-            # The tail bands of `rope_out_buf` are zeroed once, above.
-            _rope_transpose_atom(
-                lambda rank: rope_src[pl.ds(rank, 1), pl.ds(0, rope_words)],
-                rope_out_buf.at[jnp.bitwise_and(j, 1)],
-                rope_words,
-                zero_tail=False,
-            )
-            rope_write(j).start()
-
-            # Atom j-1's slot is refilled next: its write-back must be done.
-            @pl.when(j >= 1)
+            @when_live(j, lag=2)
             def _():
-                nope_write(j - 1).wait()
+                rope_write(j - 2).wait_read()
+
+            @when_live(j)
+            def _():
+                rope_src = rope_buf.at[slot(j)]
+                # The tail bands of `rope_out_buf` are zeroed once, above.
+                _rope_transpose_atom(
+                    lambda rank: rope_src[pl.ds(rank, 1), pl.ds(0, rope_words)],
+                    rope_out_buf.at[jnp.bitwise_and(j, 1)],
+                    rope_words,
+                    zero_tail=False,
+                )
+                rope_write(j).start()
+
+            # Atom j-1's VMEM slot can be reused once its read finishes.
+            @when_live(j, lag=1)
+            def _():
+                nope_write(j - 1).wait_read()
 
             pl.when(j + ring_slots - 1 < num_atoms)(
                 functools.partial(start_gather, j + ring_slots - 1)
@@ -421,12 +480,21 @@ def _ring_kernel(
             return carry
 
         lax.fori_loop(0, num_atoms, step, 0)
-        nope_write(num_atoms - 1).wait()
-        rope_write(num_atoms - 1).wait()
 
-        @pl.when(num_atoms >= 2)
+        # _run only runs for a nonempty owner round.
+        @when_live(num_atoms, lag=1, in_bounds=True)
         def _():
-            rope_write(num_atoms - 2).wait()
+            nope_write(num_atoms - 1).wait_read()
+            rope_write(num_atoms - 1).wait_read()
+
+        @when_live(num_atoms, lag=2)
+        def _():
+            rope_write(num_atoms - 2).wait_read()
+
+        # Fence all push-stream writes before the HBM consumer can run.
+        # A dead last atom does not imply the earlier writes are complete.
+        nope_write(num_atoms - 1).wait_write()
+        rope_write(num_atoms - 1).wait_write()
 
 
 @functools.partial(
@@ -452,6 +520,7 @@ def dsa_gather_native_sc(
     num_live_indices: jax.Array | None = None,
     live_multiple: int = 1,
     ring_slots: int = 0,
+    live_row_counts: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Gather explicit native-SC ``uint32`` NOPE and ROPE cache rows.
 
@@ -478,6 +547,13 @@ def dsa_gather_native_sc(
     the divisor fit below, the chip is not a generation-7 TPU, or ring scratch
     exceeds 80% of subcore VMEM, the ``emit_pipeline`` path is used (logging a
     one-time warning for unexpected fallbacks).
+
+    ``live_row_counts`` (traced i32[query], optional) promises that row ``q``
+    of ``indices`` holds its live entries in the first ``live_row_counts[q]``
+    slots. On the DMA-ring path a 64-row atom with no live slot then issues no
+    gather or write-back DMA and its output rows are left unwritten, so the
+    consumer must ignore slots past the count; atoms holding live slots are
+    gathered in full. Ignored on the ``emit_pipeline`` path.
     """
     if wait_mode not in ("overlap_rope", "before_rope"):
         raise ValueError(f"unknown {wait_mode=}")
@@ -491,6 +567,11 @@ def dsa_gather_native_sc(
         raise ValueError("indices must be int32[query, topk]")
     if indices.size != out_size:
         raise ValueError(f"indices has {indices.size} values, expected {out_size}")
+
+    if live_row_counts is not None and (
+        live_row_counts.dtype != jnp.int32 or live_row_counts.shape != indices.shape[:1]
+    ):
+        raise ValueError("live_row_counts must be int32[query]")
 
     nope_rows_view = nope_cache.reshape(-1, 128)
     num_tokens = nope_rows_view.shape[0]
@@ -542,11 +623,16 @@ def dsa_gather_native_sc(
     num_batches = out_size // occurrences_per_batch
     batches_per_owner = num_batches // num_owners
     live = num_live_indices is not None
+    num_atoms_total = out_size // OCCURRENCES_PER_ATOM
+    atom_mask = (
+        live_row_counts is not None and indices.shape[1] % OCCURRENCES_PER_ATOM == 0
+    )
     ring_scratch_bytes = 4 * (
         ring_slots * OCCURRENCES_PER_ATOM * (128 + rope_words)
         + 2 * QUADS_PER_ATOM * 128
         + 2 * occurrences_per_batch
     )
+    atom_mask_bytes = 4 * (num_atoms_total + NUM_LANES)
     ring_vmem_budget = (
         int(sc_info.vmem_capacity_bytes * 0.8) if sc_info is not None else None
     )
@@ -644,6 +730,29 @@ def dsa_gather_native_sc(
         # multiple of num_owners * occurrences_per_batch (at topk=2048,
         # atoms=1: 32 * 64 = 2048 = one token, so decode needs no guard).
         guard_tail = live_multiple % owner_batch_size != 0
+    # Drop the mask if it would not fit beside the ring scratch.
+    atom_mask = (
+        atom_mask
+        and use_ring
+        and (
+            ring_vmem_budget is None
+            or ring_scratch_bytes + atom_mask_bytes <= ring_vmem_budget
+        )
+    )
+    if atom_mask:
+        assert live_row_counts is not None
+        # Global atom g covers flat index rows [64 g, 64 g + 64): query row
+        # g // atoms_per_row, its first slot (g % atoms_per_row) * 64.
+        atoms_per_row = indices.shape[1] // OCCURRENCES_PER_ATOM
+        first_slot = jnp.arange(atoms_per_row, dtype=jnp.int32) * OCCURRENCES_PER_ATOM
+        counts = jnp.asarray(live_row_counts, jnp.int32).reshape(-1, 1)
+        atom_live = (first_slot[None, :] < counts).astype(jnp.int32).reshape(-1)
+        # Pad so a 16-lane window at the last atom stays in bounds.
+        operands.append(jnp.pad(atom_live, (0, NUM_LANES)))
+        scratch_types["atom_live_vmem_ref"] = pltpu.VMEM(
+            (num_atoms_total + NUM_LANES,), jnp.int32
+        )
+        scratch_types["atom_live_sem_ref"] = pltpu.SemaphoreType.DMA((1,))
     mesh = plsc.VectorSubcoreMesh(
         num_cores=num_cores,
         num_subcores=num_subcores,
@@ -659,6 +768,11 @@ def dsa_gather_native_sc(
             atoms_per_batch=atoms_per_batch,
             batches_per_owner=batches_per_owner,
             ring_slots=ring_slots,
+            rotate_owners=(
+                atom_mask
+                and indices.shape[1] == 4 * occurrences_per_batch
+                and num_owners % 4 == 0
+            ),
             guard_tail=guard_tail,
             rope_words=rope_words,
         )
@@ -675,14 +789,35 @@ def dsa_gather_native_sc(
             guard_tail=guard_tail,
             rope_words=rope_words,
         )
-    if live:
-        inner = body
+    inner: Callable[..., Any] = body
+    if live and atom_mask:
+
+        def body(nope, rope, idx, live_hbm, atom_hbm, nope_o, rope_o, **scr):
+            return inner(
+                nope,
+                rope,
+                idx,
+                nope_o,
+                rope_o,
+                live_hbm_ref=live_hbm,
+                atom_live_hbm_ref=atom_hbm,
+                **scr,
+            )
+
+    elif live:
 
         def body(nope, rope, idx, live_hbm, nope_o, rope_o, **scr):
             return inner(nope, rope, idx, nope_o, rope_o, live_hbm_ref=live_hbm, **scr)
 
+    elif atom_mask:
+
+        def body(nope, rope, idx, atom_hbm, nope_o, rope_o, **scr):
+            return inner(
+                nope, rope, idx, nope_o, rope_o, atom_live_hbm_ref=atom_hbm, **scr
+            )
+
     mode_tag = (
-        f"ring{ring_slots}"
+        f"ring{ring_slots}_src"
         if use_ring
         else f"{wait_mode}_{'pipe' if serve_pipelined else 'nopipe'}"
     )
@@ -701,6 +836,6 @@ def dsa_gather_native_sc(
         mesh=mesh,
         name=(
             f"sc_native_sc_gather_a{atoms_per_batch}_rw{rope_words}_{mode_tag}"
-            f"{'_live' if live else ''}"
+            f"{'_live' if live else ''}{'_atoms' if atom_mask else ''}"
         ),
     )(*operands)
