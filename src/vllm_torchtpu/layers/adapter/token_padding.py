@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 import torch
@@ -63,6 +65,23 @@ class TokenPaddingState:
 def set_padding_state(state: "TokenPaddingState | None") -> None:
     global _padding_state
     _padding_state = state
+
+
+@contextlib.contextmanager
+def use_padding_state(state: "TokenPaddingState") -> Iterator[None]:
+    """Make `state` the padding state of the forwards traced and run inside.
+
+    For a forward whose rows differ from the target step's every time (an MTP
+    draft's loop steps): it keeps a mask of its own, so neither mask is
+    rewritten on every step.
+    """
+    global _padding_state
+    prev = _padding_state
+    _padding_state = state
+    try:
+        yield
+    finally:
+        _padding_state = prev
 
 
 def mark_padding(num_valid_tokens: int, num_padded_tokens: int) -> None:

@@ -18,7 +18,7 @@ from vllm.model_executor.model_loader import get_model_loader
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.layers.adapter import small_all_reduce_op
+from vllm_torchtpu.layers.adapter import small_all_reduce_op, token_padding
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
@@ -260,6 +260,9 @@ class Eagle3Proposer:
         # single full step-0 pass.
         self._mtp_kv_only_model: torch.nn.Module | None = None
         self._mtp_kv_only_warm = False
+        # The loop steps' own token padding mask (see _loop_padding_scope);
+        # created on first use, after the runner arms its own.
+        self._loop_padding_state: token_padding.TokenPaddingState | None = None
         self._mtp_pass2_model: torch.nn.Module | None = None
         self._mtp_pass2_model_warm = False
         # The gate it runs under: the flag, raised above the largest loop
@@ -800,6 +803,32 @@ class Eagle3Proposer:
             and rows.dtype == buf.dtype
         )
 
+    def _loop_padding_scope(
+        self, num_reqs: int, num_tokens: int
+    ) -> contextlib.AbstractContextManager:
+        """Mark rows [num_reqs, num_tokens) of a loop-step forward as padding.
+
+        The runner's mask describes the target step's rows, which are all
+        valid in a full verify step, so a MoE draft layer would route every
+        padded loop row to experts of its own. The loop steps get a mask of
+        their own instead: it changes only with (num_reqs, p), so neither it
+        nor the runner's is rewritten every step. Left alone under EP-DP
+        lockstep, whose idle ranks replay the draft without it.
+        """
+        runner_state = getattr(self.runner, "_token_padding_state", None)
+        if runner_state is None or self.runner._dp_lockstep_enabled():
+            return contextlib.nullcontext()
+        state = self._loop_padding_state
+        if state is None:
+            # The runner's size, so the programs keep the input shape they
+            # were traced with.
+            state = token_padding.TokenPaddingState.create(
+                runner_state.local_padding_mask.shape[0], self.runner.device
+            )
+            self._loop_padding_state = state
+        state.update(num_reqs, num_tokens)
+        return token_padding.use_padding_state(state)
+
     def _run_mtp_fused_loop(
         self,
         chunk: DraftChunkInputs,
@@ -913,6 +942,7 @@ class Eagle3Proposer:
                 small_all_reduce_op.mtp_fused_loop_scope(
                     bool(getattr(self._mtp_fused_loop, "allow_fused_uv_oproj", False))
                 ),
+                self._loop_padding_scope(chunk.num_reqs, num_tokens),
             ):
                 # The caller hands in fresh clones (propose) or its own
                 # scratch (run_dp_dummy_draft); a second copy here would only
@@ -2748,19 +2778,20 @@ class Eagle3Proposer:
                     loop_positions[ci] = loop_positions[ci] + 1
                 # Prev step's [p] tokens feed directly — already bucketed.
                 loop_input_ids = draft_tokens_per_chunk[ci][-1]
-                last_hidden, hidden = self._forward_draft(
-                    chunk=chunk,
-                    input_ids=loop_input_ids,
-                    positions=loop_positions[ci],
-                    target_hidden_states=loop_hidden[ci],
-                    step_idx=step,
-                    seq_lens_delta=(step if self.advance_draft_positions else 0),
-                    num_rejected_np=rejected_np_per_chunk[ci],
-                    num_tokens_padded=padded_nr_per_chunk[ci],
-                    num_rejected_dev=rejected_dev_per_chunk[ci],
-                    loop_query_start_loc=loop_qsl_per_chunk[ci],
-                    loop_request_distribution=loop_reqdist_per_chunk[ci],
-                )
+                with self._loop_padding_scope(chunk.num_reqs, padded_nr_per_chunk[ci]):
+                    last_hidden, hidden = self._forward_draft(
+                        chunk=chunk,
+                        input_ids=loop_input_ids,
+                        positions=loop_positions[ci],
+                        target_hidden_states=loop_hidden[ci],
+                        step_idx=step,
+                        seq_lens_delta=(step if self.advance_draft_positions else 0),
+                        num_rejected_np=rejected_np_per_chunk[ci],
+                        num_tokens_padded=padded_nr_per_chunk[ci],
+                        num_rejected_dev=rejected_dev_per_chunk[ci],
+                        loop_query_start_loc=loop_qsl_per_chunk[ci],
+                        loop_request_distribution=loop_reqdist_per_chunk[ci],
+                    )
                 with set_model_tag("eagle_head"):
                     draft_tokens_per_chunk[ci].append(
                         self._draft_propose_token(last_hidden)

@@ -2503,3 +2503,39 @@ def test_static_shape_args_passes_non_tensors_through():
 
     t, step_idx, flag = region(torch.zeros(2), 3, flag=None)
     assert step_idx == 3 and flag is None and t.shape == (2,)
+
+
+def test_loop_padding_scope_marks_rows_past_num_reqs():
+    """The loop steps read a mask of their own: rows [num_reqs, p) padding,
+    the runner's mask untouched; none under EP-DP lockstep."""
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    proposer = _make_proposer(method="mtp")
+    runner_state = token_padding.TokenPaddingState(
+        local_padding_mask=torch.zeros(8, dtype=torch.bool)
+    )
+    proposer.runner._token_padding_state = runner_state
+    proposer.runner._dp_lockstep_enabled = lambda: False
+    proposer.runner.device = torch.device("cpu")
+    token_padding.set_padding_state(runner_state)
+    try:
+        with proposer._loop_padding_scope(1, 4):
+            loop_state = token_padding._padding_state
+            assert loop_state is not runner_state
+            assert loop_state.get_local_padding_mask(4).tolist() == [
+                False,
+                True,
+                True,
+                True,
+            ]
+        assert token_padding._padding_state is runner_state
+        assert not runner_state.local_padding_mask.any()
+        # Same rows again: the same state, still marking them.
+        with proposer._loop_padding_scope(1, 4):
+            assert token_padding._padding_state is loop_state
+            assert loop_state.get_local_padding_mask(4).sum().item() == 3
+        proposer.runner._dp_lockstep_enabled = lambda: True
+        with proposer._loop_padding_scope(1, 4):
+            assert token_padding._padding_state is runner_state
+    finally:
+        token_padding.set_padding_state(None)

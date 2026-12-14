@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from vllm_torchtpu.layers.adapter import token_padding
@@ -297,3 +298,29 @@ def test_skip_unchanged_catches_a_rows_change_with_the_same_count(monkeypatch):
     state.update(2, 4)
     state.update(4, 6)
     assert state.local_padding_mask.tolist() == _reference_mask(8, 4, 6)
+
+
+def test_use_padding_state_swaps_and_restores():
+    outer = TokenPaddingState(local_padding_mask=torch.zeros(4, dtype=torch.bool))
+    inner = TokenPaddingState(local_padding_mask=torch.zeros(4, dtype=torch.bool))
+    inner.update(1, 4)
+    token_padding.set_padding_state(outer)
+    ids = torch.zeros((4, 2), dtype=torch.int32)
+    weights = torch.full((4, 2), 0.5)
+    try:
+        with token_padding.use_padding_state(inner):
+            _, w = token_padding.zero_routing_weights_for_padding(
+                ids, weights, is_local_tensor=True
+            )
+            assert w[0].tolist() == [0.5, 0.5]
+            assert float(w[1:].abs().sum()) == 0.0
+        # The outer state is back, untouched: every row valid.
+        _, w = token_padding.zero_routing_weights_for_padding(
+            ids, weights, is_local_tensor=True
+        )
+        assert torch.equal(w, weights)
+        with pytest.raises(RuntimeError), token_padding.use_padding_state(inner):
+            raise RuntimeError
+        assert token_padding._padding_state is outer
+    finally:
+        token_padding.set_padding_state(None)
