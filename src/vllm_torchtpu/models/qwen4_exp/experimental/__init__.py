@@ -15,8 +15,8 @@
 """Experimental-tier Qwen3.8-Flash-Next model-owned kernels and ops.
 
 Model-owned kernels, ops and layers. It serves the Qwen4Exp architectures and
-is its own model directory: `models.MODEL_DIRECTORIES` lists
-`qwen4_exp.experimental` after `qwen4_exp`, so its `register()` runs later and
+is its own model directory: once `models.MODEL_DIRECTORIES` lists
+`qwen4_exp.experimental` after `qwen4_exp`, its `register()` runs later and
 wins for the same architectures.
 
 Kept import-free (the model directory contract): `register()` names the model
