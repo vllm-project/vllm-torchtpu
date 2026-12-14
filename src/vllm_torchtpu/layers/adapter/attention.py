@@ -48,7 +48,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wrapper
-from vllm_torchtpu import envs
+from vllm_torchtpu import envs, tpu_info
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolLayout,
     flat_kernel_ids,
@@ -1000,7 +1000,6 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
     @classmethod
     def prefers_seq_along_lane_for_spec(cls, vllm_config: VllmConfig) -> bool:
         """Whether to prefer SEQ_ALONG_LANE pages for this speculative config."""
-        from vllm_torchtpu.tpu_info import get_tpu_type, parse_chip_version
 
         spec = vllm_config.speculative_config
         model_config = vllm_config.model_config
@@ -1010,7 +1009,7 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
             return False
         # Not get_chip_version: it falls back to TPU7x for a host it cannot identify.
         try:
-            chip = parse_chip_version(get_tpu_type() or "")
+            chip = tpu_info.parse_chip_version(tpu_info.get_tpu_type() or "")
         except ValueError:
             return False
         if chip != pltpu.ChipVersion.TPU_7X:
