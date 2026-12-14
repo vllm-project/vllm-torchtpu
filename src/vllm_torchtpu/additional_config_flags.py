@@ -43,7 +43,7 @@ BATCHED_RPA_TUNED_TILES_KEY = "tpu_batched_rpa_tuned_tiles"
 
 # Skip a batched RPA MIXED call whose schedule is empty (the wrapper's
 # `skip_empty_mixed`), in every batched RPA attention layer and both DCP
-# passes. Off by default; a model's config hook turns it on with `setdefault`.
+# passes. Off by default; no model sets it, only an explicit value.
 BATCHED_RPA_SKIP_EMPTY_MIXED_KEY = "tpu_batched_rpa_skip_empty_mixed"
 
 # Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.

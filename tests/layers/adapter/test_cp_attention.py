@@ -66,10 +66,10 @@ def _impl(cls=attention.PallasBatchedRPAAttentionBackendImpl, head_size=256):
 
 
 def _opted_in_impl(tiles):
-    """A layer built the way a model that opts in builds it: its config hook
-    sets the batched RPA options in --additional-config, the tuned tiles only
-    for the HND cache they take (a layer refuses them on another), and the
-    layer reads them when it is built."""
+    """A layer built with the batched RPA options in --additional-config: the
+    tuned tiles only for the HND cache they take (a layer refuses them on
+    another), as a model's config hook may set them, and the skip, as an
+    explicit value sets it. The layer reads them when it is built."""
     config = get_current_vllm_config()
     hnd = config.cache_config.kv_cache_layout == "LBHNC"
     additional_config = config.additional_config
@@ -137,7 +137,7 @@ def test_dcp_layout_survives_prebuild_forward_and_registry_reuse(
     monkeypatch, rank, compiled, tiles, cpu_vllm_config_context
 ):
     """With `tiles`, the layers take skip_empty_mixed, and the HND layer
-    tuned_tiles, from --additional-config, as a model's config hook sets
+    tuned_tiles, from --additional-config, as the served config sets
     them, and both DCP ops carry them. The DCP ops take no decode lanes:
     calculate_block_sizes gives the tuned lanes to FULL-scope calls only."""
     built, calls = [], []

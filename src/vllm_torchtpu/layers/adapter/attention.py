@@ -1054,7 +1054,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self.kv_layout = KV_LAYOUT_BY_VLLM_LAYOUT[
             vllm_config.cache_config.get_resolved_kv_cache_layout()
         ]
-        # A model's config hook turns these on with setdefault.
+        # A model's config hook may turn the tuned tiles on with setdefault;
+        # only an explicit value turns the skip on.
         self.tuned_tiles = additional_config_flags.additional_config_bool(
             vllm_config, additional_config_flags.BATCHED_RPA_TUNED_TILES_KEY
         )

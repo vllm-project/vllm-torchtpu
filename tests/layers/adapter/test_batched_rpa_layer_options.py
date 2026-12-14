@@ -81,8 +81,9 @@ def _layer_under(
 def test_a_layer_reads_its_batched_rpa_options_from_additional_config(
     additional_config, tuned_tiles, skip_empty_mixed
 ):
-    """A model's config hook turns the options on with setdefault, so the layer
-    reads them from the served config when it is built."""
+    """The layer reads its options from the served config when it is built,
+    where a model's config hook may set the tuned tiles with setdefault and
+    only an explicit value sets the skip."""
     impl = _layer_under(additional_config)
     assert (impl.tuned_tiles, impl.skip_empty_mixed) == (tuned_tiles, skip_empty_mixed)
 
