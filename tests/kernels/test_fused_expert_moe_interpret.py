@@ -486,21 +486,21 @@ _NO_EXCESS_PRECISION = "--xla_allow_excess_precision=false" in os.environ.get(
 )
 
 
-def _folded_traces(monkeypatch) -> list[bool]:
-    """Records the `pipeline` argument of each traced folded kernel call."""
+def _folded_traces(monkeypatch) -> list[tuple[bool, bool]]:
+    """Records `pipeline` and `pairs` of each traced folded kernel call."""
     calls = []
     kernel = fused.fused_expert_moe_folded
 
-    def traced(*args, pipeline=False, **kwargs):
-        calls.append(pipeline)
-        return kernel(*args, pipeline=pipeline, **kwargs)
+    def traced(*args, pipeline=False, pairs=False, **kwargs):
+        calls.append((pipeline, pairs))
+        return kernel(*args, pipeline=pipeline, pairs=pairs, **kwargs)
 
     traced.clear_cache = kernel.clear_cache
     monkeypatch.setattr(fused, "fused_expert_moe_folded", traced)
     return calls
 
 
-def _fold_flags(monkeypatch, *, fused_expert: int, fold: bool):
+def _fold_flags(monkeypatch, *, fused_expert: int, fold: int):
     monkeypatch.setattr(fused_moe_gmm, "_FUSED_EXPERT_FOLD", fold)
     _flags(monkeypatch, fused_expert=fused_expert, matmul_combine=True)
 
@@ -551,7 +551,9 @@ def _token_routing(rng, tokens, experts, topk, routing):
     return ids, weights
 
 
-def _check_folded(monkeypatch, capfd, *, experts, tokens, topk, routing, valid, mode):
+def _check_folded(
+    monkeypatch, capfd, *, experts, tokens, topk, routing, valid, mode, fold=1
+):
     """Folded against unfolded kernel, gmm_v2 and float32, with padded tokens."""
     rng = np.random.default_rng(tokens * 31 + valid)
     w = _tiled_weights(rng, experts) if experts > 32 else _weights(rng, experts)
@@ -564,29 +566,40 @@ def _check_folded(monkeypatch, capfd, *, experts, tokens, topk, routing, valid, 
     x = jnp.asarray(x, jnp.bfloat16)
     ref = _reference(x[:valid], ids[:valid], weights[:valid], w)
     calls = _folded_traces(monkeypatch)
-    _fold_flags(monkeypatch, fused_expert=0, fold=False)
+    _fold_flags(monkeypatch, fused_expert=0, fold=0)
+    # gmm_v2 reads one sublane row past its output block when a step's rows
+    # end at tile_m (see test_more_rows_than_one_chunk).
+    call = gmm.pl.pallas_call
+    monkeypatch.setattr(
+        gmm.pl,
+        "pallas_call",
+        functools.partial(
+            getattr(call, "func", call),
+            interpret=pltpu.InterpretParams(out_of_bounds_reads="uninitialized"),
+        ),
+    )
     base = np.asarray(_run(x, ids, weights, w, topk=topk), np.float32)
     _checked_calls(monkeypatch)
     for skip in (False, True):
-        _fold_flags(monkeypatch, fused_expert=mode, fold=False)
+        _fold_flags(monkeypatch, fused_expert=mode, fold=0)
         capfd.readouterr()
         traced = len(calls)
         unfolded = np.asarray(
             _run(x, ids, weights, w, topk=topk, skip_padded_tokens=skip), np.float32
         )
         assert len(calls) == traced
-        _fold_flags(monkeypatch, fused_expert=mode, fold=True)
+        _fold_flags(monkeypatch, fused_expert=mode, fold=fold)
         folded = np.asarray(
             _run(x, ids, weights, w, topk=topk, skip_padded_tokens=skip), np.float32
         )
         _assert_clean(capfd)
-        assert calls[-1:] == [mode == 2]
+        assert calls[-1:] == [(mode == 2, fold == 2 and mode == 2)]
         assert np.isfinite(folded).all()
         np.testing.assert_array_equal(folded[valid:], 0.0)
         real = slice(0, valid)
         print(
             f"experts={experts} tokens={tokens} valid={valid} {routing} mode={mode} "
-            f"skip={skip} "
+            f"fold={fold} skip={skip} "
             f"rel_l2 folded/unfolded={_rel_l2(folded[real], unfolded[real]):.3g} "
             f"max|folded-unfolded|={np.abs(folded - unfolded).max():.3g} "
             f"folded/ref={_rel_l2(folded[real], ref):.4g} "
@@ -597,22 +610,26 @@ def _check_folded(monkeypatch, capfd, *, experts, tokens, topk, routing, valid, 
         # kernel. XLA on CPU may keep a bf16 intermediate of the per-row
         # quantization in f32 unless --xla_allow_excess_precision=false, and
         # where it does so differently in the two programs the bf16 outputs
-        # differ by a rounding step.
-        if _NO_EXCESS_PRECISION:
+        # differ by a rounding step. Past one combine chunk the kernel adds
+        # the chunks' f32 sums in a different order than XLA's contraction.
+        if _NO_EXCESS_PRECISION and tokens * topk <= fused._COMBINE_ROWS:
             np.testing.assert_array_equal(folded[real], unfolded[real])
+        elif _NO_EXCESS_PRECISION:
+            assert (folded[real] != unfolded[real]).mean() < 1e-4
+            assert _rel_l2(folded[real], unfolded[real]) < 2e-5
         assert _rel_l2(folded[real], unfolded[real]) < 1e-2
         assert _rel_l2(folded[real], ref) < 0.06
         assert _rel_l2(folded[real], base[real]) < 2e-2
         assert _rel_l2(folded[real], ref) <= _rel_l2(base[real], ref) + 5e-3
 
 
-@pytest.mark.parametrize("mode", [1, 2])
+@pytest.mark.parametrize(("mode", "fold"), [(1, 1), (2, 1), (2, 2)])
 @pytest.mark.parametrize(
     ("tokens", "valid", "routing"),
     [(16, 13, "rand"), (32, 32, "hot"), (64, 9, "first"), (64, 52, "last")],
 )
 def test_folded_matches_unfolded(
-    interpreted_chip, monkeypatch, capfd, tokens, valid, routing, mode
+    interpreted_chip, monkeypatch, capfd, tokens, valid, routing, mode, fold
 ):
     """Folded kernel: copies awaited, no race, the unfolded kernel's tokens."""
     _check_folded(
@@ -624,6 +641,7 @@ def test_folded_matches_unfolded(
         routing=routing,
         valid=valid,
         mode=mode,
+        fold=fold,
     )
 
 
@@ -632,15 +650,20 @@ def test_folded_matches_unfolded(
 # (3 or 13 sequences of four tokens) and the concentrated routings of engine
 # warmup (8 real tokens on the first or last ten experts).
 _TP32_FOLDED = [
-    (16, 12, "rand", 2),
-    (16, 16, "first", 2),
-    (16, 4, "last", 1),
-    (64, 52, "rand", 2),
-    (64, 52, "rand", 1),
-    (64, 8, "first", 2),
-    (64, 64, "hot", 2),
-    (256, 200, "rand", 2),
-    (256, 8, "last", 2),
+    (16, 12, "rand", 2, 1),
+    (16, 12, "rand", 2, 2),
+    (16, 16, "first", 2, 2),
+    (16, 4, "last", 1, 1),
+    (64, 52, "rand", 2, 1),
+    (64, 52, "rand", 2, 2),
+    (64, 52, "rand", 1, 1),
+    (64, 8, "first", 2, 1),
+    (64, 8, "first", 2, 2),
+    (64, 64, "hot", 2, 2),
+    (256, 200, "rand", 2, 1),
+    (256, 200, "rand", 2, 2),
+    (256, 8, "last", 2, 1),
+    (256, 8, "last", 2, 2),
 ]
 
 
@@ -648,9 +671,9 @@ _TP32_FOLDED = [
     os.environ.get("MOE_TP32_INTERPRET") != "1",
     reason="all 512 experts on CPU take minutes; set MOE_TP32_INTERPRET=1",
 )
-@pytest.mark.parametrize(("tokens", "valid", "routing", "mode"), _TP32_FOLDED)
+@pytest.mark.parametrize(("tokens", "valid", "routing", "mode", "fold"), _TP32_FOLDED)
 def test_tp32_folded(
-    interpreted_chip, monkeypatch, capfd, tokens, valid, routing, mode
+    interpreted_chip, monkeypatch, capfd, tokens, valid, routing, mode, fold
 ):
     """TP32 decode buckets: the folded kernel against unfolded, gmm_v2, f32."""
     # VMEM checks at the served chip's capacity (the interpreted chip's
@@ -675,4 +698,5 @@ def test_tp32_folded(
         routing=routing,
         valid=valid,
         mode=mode,
+        fold=fold,
     )

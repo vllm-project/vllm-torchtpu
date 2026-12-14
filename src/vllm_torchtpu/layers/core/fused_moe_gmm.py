@@ -126,6 +126,8 @@ _FUSED_EXPERT_MAX_TOKENS = 512
 # kernel also gathers the rows by token and returns the combined tokens
 # (TPU_MOE_FUSED_EXPERT_FOLD).
 _FUSED_EXPERT_FOLD = envs.TPU_MOE_FUSED_EXPERT_FOLD
+if _FUSED_EXPERT_FOLD not in (0, 1, 2):
+    raise ValueError(f"TPU_MOE_FUSED_EXPERT_FOLD={_FUSED_EXPERT_FOLD}: 0, 1 or 2")
 
 
 def resolve_onehot_permute_threshold() -> int:
@@ -336,14 +338,21 @@ def fused_expert_fold_applies(
     """Whether fused_expert_moe_folded replaces gather, GMMs and combine."""
     return (
         _FUSED_EXPERT > 0
-        and _FUSED_EXPERT_FOLD
+        and _FUSED_EXPERT_FOLD > 0
         and num_tokens <= _FUSED_EXPERT_MAX_TOKENS
         and w1_bias is None
         and w2_bias is None
         and rhs_quant_dtype is None
         and fused_expert.supports(hidden_states, w1, w1_scale, w2, w2_scale, activation)
-        and fused_expert.folded_applies(hidden_states, w1, w2, topk_weights)
+        and fused_expert.folded_applies(
+            hidden_states, w1, w2, topk_weights, pairs=_fold_pairs()
+        )
     )
+
+
+def _fold_pairs() -> bool:
+    """Whether the folded kernel runs two experts a loop step."""
+    return _FUSED_EXPERT_FOLD == 2 and _FUSED_EXPERT == 2
 
 
 def _counting_sort_positions(
@@ -930,6 +939,7 @@ def tp_moe_matmul_combine(
             w2_scale,
             group_sizes,
             pipeline=_FUSED_EXPERT == 2,
+            pairs=_fold_pairs(),
         )
     # The combine contracts over every routed row and 0 * NaN == NaN, so a
     # non-finite value would reach every token. Zeroing them keeps the damage

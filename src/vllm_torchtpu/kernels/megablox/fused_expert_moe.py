@@ -498,6 +498,9 @@ _COMBINE_ROWS = 256
 _COMBINE_COLS = 1024
 # Tokens per block of the folded kernel's token quantization.
 _QUANT_TOKENS = 64
+# Weight slots when two experts share a loop step: the two being computed,
+# the two whose down matmul runs, and four in flight.
+_PAIR_RING = 8
 
 
 def folded_vmem_bytes(
@@ -585,9 +588,13 @@ def _folded_kernel(
     inter: int,
     ring: int,
     pipeline: bool,
+    pairs: bool,
 ):
     padded = x_vmem.shape[0]
-    ahead = ring - 2 if pipeline else ring - 1
+    # Experts whose weights are in flight ahead of the ones being computed.
+    # A pipelined step still reads the previous expert's w2 slot; a step of
+    # pairs reads the previous pair's.
+    ahead = ring - 4 if pairs else ring - 2 if pipeline else ring - 1
 
     s13_copy = pltpu.make_async_copy(s13_hbm, s13_vmem, s13_sem.at[0])
     s13_copy.start()
@@ -795,7 +802,54 @@ def _folded_kernel(
         over_window(down_block, prev, jnp.logical_and(rest, has_down))
         over_window(gate_up_block, up, jnp.logical_and(rest, has_up))
 
-    if pipeline:
+    def pair_step(p, _):
+        """Gate/up of experts 2p and 2p + 1, down of 2p - 2 and 2p - 1.
+
+        The four matmul groups are independent, so with every window one
+        tile they share one block and the result pops of one group overlap
+        the weight pushes of the next.
+        """
+        a, b = 2 * p, 2 * p + 1
+        pa, pb = 2 * p - 2, 2 * p - 1
+        has = [jnp.logical_and(e >= 0, e < count) for e in (a, b, pa, pb)]
+        steps = [jnp.clip(e, 0, jnp.maximum(count - 1, 0)) for e in (a, b, pa, pb)]
+        for e, ok in ((a, has[0]), (b, has[1])):
+
+            @pl.when(ok)
+            def _(e=e):
+                next_weights(e)
+
+        wins = [window(e) for e in steps]
+        single = functools.reduce(
+            jnp.logical_and,
+            [jnp.logical_and(ok, w[3] == 1) for ok, w in zip(has, wins)],
+        )
+
+        @pl.when(single)
+        def _():
+            r0 = [pl.multiple_of(w[2], _ROW_TILE) for w in wins]
+            # Both previous experts' h are read before this pair's rows of a
+            # tile they may share are written, and same-tile writes keep each
+            # other's rows through the masks.
+            hp = [h_vmem[pl.ds(r0[i], _ROW_TILE), :] for i in (2, 3)]
+            for i, h in zip((2, 3), hp):
+                down(h, r0[i], _ROW_TILE, wins[i][0], wins[i][1], steps[i])
+            hs = [gate_up(r0[i], _ROW_TILE, steps[i]) for i in (0, 1)]
+            for i, h in zip((0, 1), hs):
+                old = h_vmem[pl.ds(r0[i], _ROW_TILE), :]
+                h_vmem[pl.ds(r0[i], _ROW_TILE), :] = jnp.where(
+                    rows_of(r0[i], _ROW_TILE, wins[i][0], wins[i][1]), h, old
+                )
+
+        rest = jnp.logical_not(single)
+        for i in (2, 3):
+            over_window(down_block, steps[i], jnp.logical_and(rest, has[i]))
+        for i in (0, 1):
+            over_window(gate_up_block, steps[i], jnp.logical_and(rest, has[i]))
+
+    if pairs:
+        steps, body = jnp.where(count > 0, (count + 1) // 2 + 1, 0), pair_step
+    elif pipeline:
         steps, body = jnp.where(count > 0, count + 1, 0), pipelined_step
     else:
         steps, body = count, expert_step
@@ -853,7 +907,7 @@ def _folded_kernel(
         combine(chunks - 1, last_rows, False, True)
 
 
-def folded_applies(tokens, w13, w2, weights) -> bool:
+def folded_applies(tokens, w13, w2, weights, *, pairs: bool = False) -> bool:
     """Whether fused_expert_moe_folded covers these tokens (shapes, VMEM)."""
     num_tokens, hidden = tokens.shape
     if num_tokens % _ROW_TILE or weights.dtype != jnp.bfloat16:
@@ -862,10 +916,11 @@ def folded_applies(tokens, w13, w2, weights) -> bool:
         return False
     num_rows = weights.size
     experts, inter = w2.shape[0], w2.shape[1]
-    return folded_fits(num_tokens, num_rows, hidden, inter, experts)
+    ring = _PAIR_RING if pairs else _DEFAULT_RING
+    return folded_fits(num_tokens, num_rows, hidden, inter, experts, ring)
 
 
-@functools.partial(jax.jit, static_argnames=("ring", "pipeline"))
+@functools.partial(jax.jit, static_argnames=("ring", "pipeline", "pairs"))
 def fused_expert_moe_folded(
     tokens: jax.Array,  # [T, H] bf16
     token_sorted: jax.Array,  # int32[M] token of each row sorted by expert
@@ -876,8 +931,9 @@ def fused_expert_moe_folded(
     s2: jax.Array,  # [E, 1, 1, H] or [E, 1, H] f32
     group_sizes: jax.Array,  # int32[E]
     *,
-    ring: int = _DEFAULT_RING,
+    ring: int | None = None,
     pipeline: bool = False,
+    pairs: bool = False,
 ) -> jax.Array:
     """Routed experts and their routing-weighted sum per token, [T, H] bf16.
 
@@ -885,11 +941,14 @@ def fused_expert_moe_folded(
     inside the call, and the output is the matmul combine's
     sum_m weights_sorted[m] * y[m] over each token's rows, so neither the
     sorted rows nor the per-row outputs go to HBM. Rows past
-    sum(group_sizes) (skipped padded tokens) contribute nothing. Callers check
-    `supports` and `folded_applies` first.
+    sum(group_sizes) (skipped padded tokens) contribute nothing. `pairs`
+    runs two experts' gate/up and the previous two experts' down matmuls in
+    one loop step. Callers check `supports` and `folded_applies` first.
     """
-    if ring < (3 if pipeline else 2):
-        raise ValueError(f"ring={ring}: at least 3 slots pipelined, 2 otherwise")
+    if ring is None:
+        ring = _PAIR_RING if pairs else _DEFAULT_RING
+    if ring < (5 if pairs else 3 if pipeline else 2):
+        raise ValueError(f"ring={ring}: at least 5 slots in pairs, 3 pipelined, 2 else")
     num_tokens, hidden = tokens.shape
     num_rows = token_sorted.shape[0]
     experts, _, two_inter = w13.shape
@@ -917,7 +976,8 @@ def fused_expert_moe_folded(
             hidden=hidden,
             inter=inter,
             ring=ring,
-            pipeline=pipeline,
+            pipeline=pipeline or pairs,
+            pairs=pairs,
         ),
         out_shape=jax.ShapeDtypeStruct((num_tokens, hidden), tokens.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -930,7 +990,9 @@ def fused_expert_moe_folded(
                 pltpu.VMEM((rows, hidden), jnp.bfloat16),
                 pltpu.VMEM((blocks, rows, 128), jnp.bfloat16),
                 pltpu.VMEM((rows, hidden), jnp.bfloat16),
-                pltpu.VMEM((rows if pipeline else _ROW_TILE, inter), jnp.bfloat16),
+                pltpu.VMEM(
+                    (rows if pipeline or pairs else _ROW_TILE, inter), jnp.bfloat16
+                ),
                 pltpu.VMEM((num_tokens, hidden), jnp.float32),
                 pltpu.VMEM((experts, two_inter), jnp.float32),
                 pltpu.VMEM((ring, hidden, two_inter), w13.dtype),
@@ -952,7 +1014,8 @@ def fused_expert_moe_folded(
         ),
         name=(
             f"fused_expert_moe_folded-e_{experts}-t_{num_tokens}-m_{num_rows}"
-            f"-h_{hidden}-i_{inter}-r_{ring}" + ("-pp" if pipeline else "")
+            f"-h_{hidden}-i_{inter}-r_{ring}"
+            + ("-pairs" if pairs else "-pp" if pipeline else "")
         ),
     )(
         group_sizes,
