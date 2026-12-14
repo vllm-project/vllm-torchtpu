@@ -65,7 +65,8 @@ class _DenseKernel(common.DenseKernel):
     """Refs and static tiling of one call."""
 
     def __init__(self, smem, inputs, refs, config, info, layout, modes, row_shift):
-        self.reuse_keys, block, self.plan, self.trim, self.ue8m0_scale = modes
+        self.reuse_keys, block, self.plan, self.trim, self.ue8m0_scale = modes[:5]
+        self.mxu_heads = modes[5]
         super().__init__(smem, inputs, refs, config, info, layout, block)
         self.lag = PACKED_FP8_MQA_CONFIG.issue_depth
         self.pad_tail = not (block or self.trim)
@@ -75,8 +76,19 @@ class _DenseKernel(common.DenseKernel):
             self.transfers.append((self.maxima, self.maxima_out, self.maxima_sem))
         self.half = min(self.fragments, _GROUP * pl.cdiv(self.fragments, 2 * _GROUP))
         self.issue_step = tuned.PACKED_FP8_DENSE_SHORT_KEY_TILE // self.mxu_size
+        # A quarter-tile issue window avoids scoring a full tile on short rows.
+        if modes[6]:
+            self.issue_step //= 4
         self.split_tail = bool(self.plan and self.trim and not self.reuse_keys) and (
             min(self.issue_step, self.fragments) % _GROUP == 0
+        )
+        self.wide_tail = (
+            self.split_tail
+            and self.q_tile == 6
+            and block == 8
+            and layout.page_size == _GROUP * self.mxu_size
+            and self.fragments % self.issue_step == 0
+            and self.issue_step % (4 * _GROUP) == 0
         )
         self.selector = self.head_selector(self.head_rows.T)
 
@@ -271,6 +283,10 @@ class _QueryBlock(common.DenseQueryBlock):
                 _store_maxima(k, slot, first + i, step)
 
     def sum_heads(self, logits, i):
+        if self.k.mxu_heads:
+            return _reduce_heads(
+                logits, *self.reduction, sublanes=self.k.sublanes, use_mxu=True
+            )
         mxu = common._reduce_on_mxu(i, i + self.k.lag, self.bound, every=4, drain=4)
         red = partial(_reduce_heads, logits, *self.reduction, sublanes=self.k.sublanes)
         return lax.cond(mxu, partial(red, use_mxu=True), partial(red, use_mxu=False))
@@ -374,7 +390,26 @@ class _QueryBlock(common.DenseQueryBlock):
 
             def ready_window(n):
                 emit(n, prefetch=True)
-                if k.split_tail and n < k.fragments:
+                if k.wide_tail and n < k.fragments:
+                    # Score only the partial tail with masked FP8 loads. The
+                    # existing clean prefix still prefetches the next tile.
+                    width = step // 4
+
+                    # Only skip the key mask for complete windows before
+                    # the first invalid page. Store still applies causal limits.
+                    first = tile * k.key_tile + n * k.mxu_size
+                    safe = jnp.maximum(jnp.minimum(end, self.prefix) - first, 0)
+                    full = safe // (width * k.mxu_size)
+
+                    @pl.loop(0, full)
+                    def clean_window(i):
+                        emit(width, n + i * width)
+
+                    @pl.loop(full, pl.cdiv(jnp.maximum(count - n, 0), width))
+                    def masked_window(i):
+                        emit(width, n + i * width, masked=True)
+
+                elif k.split_tail and n < k.fragments:
                     pl.when(count > n)(lambda: emit(_GROUP, n, masked=True))
 
             branches = tuple(partial(ready_window, n) for n in sizes)
@@ -430,7 +465,7 @@ class _QueryBlock(common.DenseQueryBlock):
                     (tail_keys % k.layout.page_size != 0)
                     & (self.prefix_fragments > 0)
                     & (suffix > 0)
-                    & (suffix <= _GROUP * k.mxu_size)
+                    & (k.wide_tail or (suffix <= _GROUP * k.mxu_size))
                     & (limit - suffix <= self.prefix)
                 )
                 self.split_tile = jnp.where(split, self.tile_count - 1, -1)
@@ -462,7 +497,7 @@ class _QueryBlock(common.DenseQueryBlock):
         return *self.groups[1:], self.limits[1:], self.step + 1, base, ready
 
 
-@jax.jit(static_argnames=common.DENSE_STATIC_ARGS + ("visible_only",))
+@jax.jit(static_argnames=common.DENSE_STATIC_ARGS + ("visible_only", "mxu_heads"))
 def fp8_paged_mqa_logits(
     q: jax.Array,
     kv_cache: jax.Array | tuple[jax.Array, jax.Array],
@@ -482,6 +517,7 @@ def fp8_paged_mqa_logits(
     visible_only: bool = False,
     ue8m0_scale: bool = False,
     issue_depth: int = 0,
+    mxu_heads: bool = False,
 ) -> jax.Array | tuple[jax.Array, ...]:
     """Score request-ordered FP8 E4M3 queries [T,32,128] against paged FP8 keys.
 
@@ -491,6 +527,8 @@ def fp8_paged_mqa_logits(
     reuse_keys retains a single K tile. With visible_only, read only the first
     context_lens scores per row. block_maxima=b adds FP32 [rows, ceil(max_model_len/b)]
     maxima for power-of-two b dividing 128. Read only blocks containing visible keys.
+    mxu_heads reduces every unpacked fragment's heads on the MXU instead of
+    three in four on the VPU; the packed (6-row) plan ignores it.
     """
     total, heads, dim = q.shape
     block = block_maxima
@@ -502,9 +540,13 @@ def fp8_paged_mqa_logits(
     info = cast(pltpu.TpuInfo, pltpu.get_tpu_info())
     tile = tuned.paged_mqa_query_tile(query_size, heads)
     config = PACKED_FP8_MQA_CONFIG
-    key_tile = tuned.paged_mqa_key_tile(
-        max_model_len, layout.page_size, config.key_tile
-    )
+    # Bound the unrolled DMA branches for streaming MXU scoring. Block
+    # selection and resident keys use the original wider buffers.
+    streaming_mxu = mxu_heads and visible_only and not (block or reuse_keys)
+    cap = config.key_tile
+    if streaming_mxu:
+        cap = min(cap, tuned.PACKED_FP8_DENSE_SHORT_KEY_TILE)
+    key_tile = tuned.paged_mqa_key_tile(max_model_len, layout.page_size, cap)
     group_width = _GROUP * info.mxu_column_size
     if key_tile % group_width:
         raise ValueError(
@@ -542,7 +584,7 @@ def fp8_paged_mqa_logits(
         tiling,
         info,
         layout,
-        (resident, block, plan, visible_only, ue8m0_scale),
+        (resident, block, plan, visible_only, ue8m0_scale, mxu_heads, streaming_mxu),
         row_shift,
     )
     inputs = q, weights * q_scale, banks, table
