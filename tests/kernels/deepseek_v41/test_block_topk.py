@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.block_topk import (
     block_topk,
@@ -298,17 +299,27 @@ def test_multibatch_k2048_interleaved_lengths(publish, skip_short_rows):
         rows, width, k, BLOCK, given_maxima=True, maxima_block=BLOCK, publish=publish
     ):
         pytest.skip("Shape exceeds SparseCore VMEM")
+    sc = pltpu.get_tpu_info().sparse_core
+    assert sc is not None
+    stride = sc.num_cores * sc.num_subcores
+    # Alternate empty/short (<=k), resident-cached, and streamed rows so each
+    # subcore transitions across every prefetch state pair over 3 waves.
+    pattern = [0, 120000, 2048, 131071, 40960, 131072, 2057, 1]
+    lengths = np.array(
+        [pattern[(i % stride + i // stride) % len(pattern)] for i in range(rows)],
+        dtype=np.int32,
+    )
     rng = np.random.default_rng(41)
     scores = rng.standard_normal((rows, width), dtype=np.float32)
-    # Force exact 22-bit collisions on one row and heavy ReLU ties on another.
+    # Put 22-bit collisions and deterministic cutoff ties on long streamed rows.
+    assert lengths[1] > k and lengths[3] > k
     base = np.float32(1.5).view(np.uint32)
     scores[1] = (base + rng.integers(0, 1024, size=width, dtype=np.uint32)).view(
         np.float32
     )
-    scores[2] = np.maximum(scores[2] - 1.5, 0.0)
-    # Interleave empty, short (<=k), resident-cached, and streamed rows per subcore.
-    pattern = [0, 1, 2048, 2057, 40960, 120000, 131071, 131072]
-    lengths = np.array([pattern[i % len(pattern)] for i in range(rows)], dtype=np.int32)
+    scores[3] = 0.0
+    pos_ids = rng.choice(int(lengths[3]), size=k // 2, replace=False)
+    scores[3, pos_ids] = rng.uniform(0.5, 2.0, size=k // 2).astype(np.float32)
     for row, length in enumerate(lengths):
         scores[row, length:] = -np.inf
     maxima = _block_maxima(scores, BLOCK)
