@@ -279,6 +279,7 @@ class DenseKernel:
         block,
         *,
         pad_tail=True,
+        sanitize=False,
     ):
         self.config, self.layout, self.block = config, layout, block
         self.q, weights, self.pool, self.table = inputs
@@ -301,6 +302,14 @@ class DenseKernel:
                 extra[0],
                 semaphores[sem_idx],
             )
+            buf_idx += 1
+            sem_idx += 1
+        if sanitize:
+            self.sanitize_buf = buffers[buf_idx]
+            self.sanitize_sem = semaphores[sem_idx]
+        else:
+            self.sanitize_buf = None
+            self.sanitize_sem = None
         self.weights = pltpu.annotate(weights, no_store=True)
         self.keys = pltpu.annotate(keys, no_store=True)
         self.tokens, self.heads, self.dim = self.q.shape
@@ -388,6 +397,7 @@ def _call_dense(
     write_shape,
     name,
     pad_tail=True,
+    sanitize_rows=0,
 ):
     """Launch a dense scorer and trim its lane-aligned outputs."""
     config, info = static[:2]
@@ -413,6 +423,9 @@ def _call_dense(
     if block:
         buffers += (pltpu.VMEM((4, tile, maxima_tile), jnp.float32),)
         sems += (write_shape,)
+    if sanitize_rows:
+        buffers += (pltpu.VMEM((2, sanitize_rows, PAGE_RECORDS), jnp.int32),)
+        sems += ((1,),)
     hbm, vmem = (pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM))
     score_out = jax.ShapeDtypeStruct((tokens, width), jnp.float32)
     outputs = (

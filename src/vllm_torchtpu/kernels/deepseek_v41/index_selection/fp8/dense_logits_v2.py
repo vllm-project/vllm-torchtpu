@@ -135,11 +135,8 @@ class _DenseKernel(common.DenseKernel):
             layout,
             block,
             pad_tail=self.pad_tail,
+            sanitize=bool(self.plan),
         )
-        # Keep common.DenseKernel's no_store=True view on self.keys so XLA does
-        # not serialize key loads around future-tile prefetch DMAs in emit(),
-        # while using the raw ref only for pre-emit sanitization.
-        self.keys_rw = refs[-1][0][1]
         self.valid_pages, self.row_shift = smem[3], row_shift
         self.tile_pages = self.key_tile // layout.page_size
         self.frag_parts = self.mxu_size // PAGE_RECORDS
@@ -217,6 +214,10 @@ class _DenseKernel(common.DenseKernel):
             assert self.padding is not None
             self.padding[...] = jnp.full(
                 self.padding.shape, -jnp.inf, self.padding.dtype
+            )
+        if self.sanitize_buf is not None:
+            self.sanitize_buf[0] = jnp.zeros(
+                self.sanitize_buf.shape[1:], self.sanitize_buf.dtype
             )
         if self.tiles == 1:
             offsets = self.query_bounds[0]
@@ -348,21 +349,27 @@ class _QueryBlock(common.DenseQueryBlock):
             pl.when((k.page_record(p, p_slot) & 2) == 0)(partial(action, p))
 
     def sanitize_keys(self, tile, pages, first_invalid):
-        """Zero invalid, partial-tail, and last-group unread keys before packed dots.
+        """Zero invalid, partial-tail, and last-group unread keys via DMA.
 
         Packed 3-dot plans pair two fragments along the contracting dimension, so
         an FP8 NaN in an invalid or past-live key would poison its visible partner.
+        Using VMEM-to-VMEM DMAs keeps `k.keys` store-free (`no_store=True`).
         """
         k = self.k
         if not k.plan:
             return
+        assert k.sanitize_buf is not None and k.sanitize_sem is not None
         slot = self.key_slot(tile)
         page_rows = k.layout.page_rows
         key_rows = (PAGE_ROWS - 1) * k.parts
-        zero_page = jnp.zeros((key_rows, PAGE_RECORDS), jnp.int32)
+        zero_ref = k.sanitize_buf.at[0]
+        sem = k.sanitize_sem.at[0]
 
         def zero_page_at(p):
-            k.keys_rw[slot, pl.ds(p * page_rows, key_rows)] = zero_page
+            dst = k.keys.at[slot, pl.ds(p * page_rows, key_rows)]
+            dma = pltpu.make_async_copy(zero_ref, dst, sem)
+            dma.start()
+            dma.wait()
 
         pl.when(first_invalid < pages)(
             partial(
@@ -377,8 +384,12 @@ class _QueryBlock(common.DenseQueryBlock):
             p_last = self.live // k.layout.page_size
             part_id = (jnp.arange(key_rows) % k.parts)[:, None]
             valid = part_id * PAGE_RECORDS + jnp.arange(PAGE_RECORDS)[None, :] < tail
-            ref = k.keys_rw.at[slot, pl.ds(p_last * page_rows, key_rows)]
-            ref.set(jnp.where(valid, ref[...], 0))
+            dst = k.keys.at[slot, pl.ds(p_last * page_rows, key_rows)]
+            scratch = k.sanitize_buf.at[1]
+            scratch.set(jnp.where(valid, dst[...], 0))
+            dma = pltpu.make_async_copy(scratch, dst, sem)
+            dma.start()
+            dma.wait()
 
         group_keys = _GROUP * k.mxu_size
         group_end_pages = pl.cdiv(self.live, group_keys) * (
@@ -387,7 +398,7 @@ class _QueryBlock(common.DenseQueryBlock):
 
         @pl.loop(pages, group_end_pages)
         def zero_group_tail(p):
-            k.keys_rw[slot, pl.ds(p * page_rows, key_rows)] = zero_page
+            zero_page_at(p)
 
     def mask_outputs(self, tile, pages, count, scored_frags, first_invalid):
         """Apply -inf masks for invalid pages and per-row tails in VMEM post-pass."""
@@ -605,8 +616,17 @@ class _QueryBlock(common.DenseQueryBlock):
 
         @pl.when(not k.trim and scored_frags < k.fragments)
         def clear_split():
-            for ref, _, _ in k.transfers:
-                ref[output] = jnp.full(ref.shape[1:], -jnp.inf, ref.dtype)
+            chunk = _GROUP * k.mxu_size
+            fill_scores = jnp.full((k.q_tile, chunk), -jnp.inf, k.scores.dtype)
+
+            @pl.loop(scored_frags // _GROUP, k.fragments // _GROUP)
+            def clear_scores(g):
+                k.scores[output, :, pl.ds(g * chunk, chunk)] = fill_scores
+
+            if k.block:
+                k.maxima[output] = jnp.full(
+                    k.maxima.shape[1:], -jnp.inf, k.maxima.dtype
+                )
 
         active = (
             jnp.logical_not(k.resident) & (future < self.total_tiles)
@@ -621,12 +641,28 @@ class _QueryBlock(common.DenseQueryBlock):
         pl.when(active & jnp.logical_not(has_coarse))(fetch)
 
         coarse_branches = tuple(partial(emit, s, prefetch=True) for s in coarse_sizes)
-        pl.when(has_coarse)(lambda: lax.switch(coarse_idx, coarse_branches))
+        if k.tiles == 1:
+            coarse_noprefetch = tuple(
+                partial(emit, s, prefetch=False) for s in coarse_sizes
+            )
+            pl.when(has_coarse)(
+                lambda: lax.cond(
+                    k.resident,
+                    lambda: lax.switch(coarse_idx, coarse_noprefetch),
+                    lambda: lax.switch(coarse_idx, coarse_branches),
+                )
+            )
+        else:
+            pl.when(has_coarse)(lambda: lax.switch(coarse_idx, coarse_branches))
 
         needed = pl.cdiv(coarse_frags * k.mxu_size, k.layout.page_size)
         spare = needed - self.dma_pages
         pl.when(active & has_coarse & (spare < 0))(partial(fetch, needed))
-        wait_spare = has_coarse & (spare > 0)
+        wait_spare = (
+            jnp.logical_not(k.resident) & has_coarse & (spare > 0)
+            if k.tiles == 1
+            else has_coarse & (spare > 0)
+        )
 
         if fine_sizes:
             fine_branches = tuple(
@@ -659,10 +695,22 @@ class _QueryBlock(common.DenseQueryBlock):
             def _prepare_resident():
                 pages = pl.cdiv(self.limits[0], k.layout.page_size)
                 need_load = scored & (pages > self.ready)
-                pl.when(need_load)(partial(self.load_table, 0))
-                pl.when(need_load)(partial(self.prefill, 0, pages, self.ready))
-                full_pages = self.limits[0] // k.layout.page_size
-                next_ready = jnp.where(scored, full_pages, self.ready)
+
+                @pl.when(need_load)
+                def load_resident():
+                    first_table = self.ready == 0
+                    pl.when(first_table)(partial(self.load_table, 0))
+                    pl.when(first_table)(partial(self.load_table, 0, wait=True))
+                    self.prefill(0, pages, self.ready, wait=False)
+
+                # Direct q=8 never mutates k.keys in sanitize_keys(), so loaded
+                # pages remain reusable across causal and non-monotonic groups.
+                kept = (
+                    self.limits[0] // k.layout.page_size
+                    if k.plan
+                    else jnp.maximum(self.ready, pages)
+                )
+                next_ready = jnp.where(scored, kept, self.ready)
                 return jnp.where(
                     self.groups[1].page_row == query.page_row, next_ready, 0
                 )
@@ -743,12 +791,13 @@ def fp8_paged_mqa_logits(
 ) -> jax.Array | tuple[jax.Array, ...]:
     """Score request-ordered FP8 E4M3 queries [T,32,128] against paged FP8 keys.
 
-    One or two int32 KV banks store keys and scales. Weights and optional query
-    scales are FP32 [T,32]; omitting q_scale skips scaling weights. Weighted
-    BF16 products must be finite. query_start_loc delimits requests in
-    block_table. query_start/query_count select the output rows. Single-tile
-    multi-group requests automatically retain resident keys across query groups.
-    With visible_only, read only the first context_lens scores per row.
+    TPU v7-only (requires 4-fragment aligned key tiles). One or two int32 KV
+    banks store keys and scales. Weights and optional query scales are FP32
+    [T,32]; omitting q_scale skips scaling weights. Weighted BF16 products must
+    be finite. query_start_loc delimits requests in block_table.
+    query_start/query_count select the output rows. Single-tile multi-group
+    requests automatically retain resident keys across query groups. With
+    visible_only, read only the first context_lens scores per row.
     block_maxima=b adds FP32 [rows, ceil(max_model_len/b)] maxima for
     power-of-two b dividing 128; read only blocks containing visible keys.
     """
@@ -816,4 +865,7 @@ def fp8_paged_mqa_logits(
         write_shape=(4,),
         name="fp8_paged_mqa_logits_dense_v2",
         pad_tail=not (block or visible_only),
+        sanitize_rows=(PAGE_ROWS - 1) * (layout.page_size // PAGE_RECORDS)
+        if plan
+        else 0,
     )

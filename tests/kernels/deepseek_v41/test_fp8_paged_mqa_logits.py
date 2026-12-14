@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Paged FP8 MQA logits across page sizes, padded widths and ragged lengths."""
 
+from types import SimpleNamespace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
     PAGE_ROWS,
@@ -37,13 +40,38 @@ def _pack(keys, layout):
     return pool.reshape(-1, 128), dequantized
 
 
+def _require_tpu_v7():
+    if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
+        pytest.skip("Packed FP8 scoring requires TPU v7")
+
+
+@pytest.mark.parametrize("query_size", [6, 8])
+def test_non_v7_raises_not_implemented(monkeypatch, query_size):
+    """Non-v7 TPU targets fail fast with NotImplementedError."""
+    v6e = SimpleNamespace(generation=6, mxu_column_size=256, num_sublanes=8)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: v6e)
+    max_model_len, page_size = 2048, 256
+    layout = PackedFP8Layout(max_model_len // page_size, page_size=page_size)
+    with pytest.raises(NotImplementedError, match="requires TPU v7"):
+        fp8_paged_mqa_logits(
+            jnp.zeros((query_size, 32, 128), jnp.float8_e4m3fn),
+            jnp.zeros((layout.pages * layout.page_stride, 128), jnp.int32),
+            jnp.ones((query_size, 32), jnp.float32),
+            jnp.full((query_size,), 512, jnp.int32),
+            jnp.zeros((1, max_model_len // page_size), jnp.int32),
+            query_start_loc=jnp.array([0, query_size], jnp.int32),
+            max_model_len=max_model_len,
+            query_size=query_size,
+            cache_layout=layout,
+        )
+
+
 @pytest.mark.parametrize(
     "page_size,max_model_len",
     [(128, 8192), (128, 50000), (128, 98816), (256, 8192), (256, 98816)],
 )
 def test_paged_mqa_logits_matches_reference(page_size, max_model_len):
-    if jax.default_backend() != "tpu":
-        pytest.skip("Packed FP8 scoring requires TPU")
+    _require_tpu_v7()
     rng = np.random.default_rng(7)
     counts = np.array([6, 5, 6])  # A ragged request leaves a partial query tile.
     # Near-full, empty-to-short, and mid-width histories; one invalid page.
@@ -111,8 +139,7 @@ def _calc_diff(x, y):
 @pytest.mark.parametrize("page_size", [128, 256])
 @pytest.mark.parametrize("batch_size,next_n", [(4, 1), (2, 2), (2, 4)])
 def test_paged_mqa_logits_matches_vllm_reference(batch_size, next_n, page_size):
-    if jax.default_backend() != "tpu":
-        pytest.skip("Packed FP8 scoring requires TPU")
+    _require_tpu_v7()
     rng = np.random.default_rng(0)
     max_model_len, avg_kv, heads = 4096, 2048, 32
     layout = PackedFP8Layout(max_model_len * 2 * 64 // page_size, page_size=page_size)
@@ -165,8 +192,7 @@ def test_paged_mqa_logits_matches_vllm_reference(batch_size, next_n, page_size):
     "page_size,max_model_len", [(256, 98816), (256, 262144), (128, 262144)]
 )
 def test_block_maxima_match_scores(weight_sign, page_size, max_model_len):
-    if jax.default_backend() != "tpu":
-        pytest.skip("Packed FP8 scoring requires TPU")
+    _require_tpu_v7()
     rng = np.random.default_rng(7)
     block = 8
     # At width 262144 the K tile is 65536. Request 0 splits in tile 1
@@ -235,25 +261,26 @@ def test_block_maxima_match_scores(weight_sign, page_size, max_model_len):
 @pytest.mark.parametrize("page_size", [128, 256])
 @pytest.mark.parametrize("query_size", [6, 8])
 def test_snap_tail_masked_windows_match_reference(page_size, query_size):
-    """Exercise snapped tail-masked windows with holes, skew, and NaN tails."""
-    if jax.default_backend() != "tpu":
-        pytest.skip("Packed FP8 scoring requires TPU")
+    """Exercise snapped and coarse+fine windows with holes, skew, and NaN tails."""
+    _require_tpu_v7()
     rng = np.random.default_rng(13)
     max_model_len = 65536
     block = 8
-    # Unaligned lengths hitting every coarse+fine combination (1K..65K including
-    # midpoints 12K/24K/40K/56K), a hole, a NaN partial page, and skewed rows.
+    # Unaligned lengths hitting fine-only (4/16/32), snapped coarse (64/128/192/256),
+    # all 6 coarse+fine pairs ({64,128,192} x {4,16}), a hole, a seam NaN, and skew.
     bases = [
         512,
         4000,
         8000,
         12000,
-        16000,
+        16385,
+        18000,
         24000,
-        32000,
+        32769,
+        35000,
         40000,
-        48000,
-        56000,
+        49153,
+        52000,
         65000,
         48000,
     ]
@@ -270,15 +297,15 @@ def test_snap_tail_masked_windows_match_reference(page_size, query_size):
     per_request = max_model_len // page_size
     layout = PackedFP8Layout(per_request + 1, page_size=page_size)
     table = np.stack([rng.permutation(per_request) for _ in bases]).astype(np.int32)
-    table[8, 20] = -1  # Hole mid-tile -> pre/post VMEM fixup keeps full speed.
-    # Poison unused keys after live in a private page with FP8 NaN (0x7F7F7F7F).
-    live_32k = bases[6] + 3 * (query_size - 1)
+    table[10, 20] = -1  # Hole in coarse 192 + fine 4 window.
+    # Poison unused keys right after the coarse-128 -> fine-4 seam with FP8 NaN.
+    live_seam = bases[7] + 3 * (query_size - 1)
     private_page = per_request
-    table[6, live_32k // page_size] = private_page
+    table[7, live_seam // page_size] = private_page
     keys = jnp.asarray(rng.normal(size=(layout.pages * page_size, 128)), jnp.bfloat16)
     pool, dequantized = _pack(keys, layout)
     key_fields = pool.reshape(layout.pages, PAGE_ROWS, page_size)[private_page, :-1]
-    key_fields[:, live_32k % page_size :] = 0x7F7F7F7F
+    key_fields[:, live_seam % page_size :] = 0x7F7F7F7F
     tokens = len(lengths)
     q = jnp.asarray(rng.normal(size=(tokens, 32, 128)), jnp.float8_e4m3fn)
     weights = jnp.asarray(rng.uniform(0.01, 0.1, (tokens, 32)), jnp.float32)
@@ -322,8 +349,9 @@ def test_snap_tail_masked_windows_match_reference(page_size, query_size):
         visible = (position[None] < lengths[rows][:, None]) & (pages >= 0)[None]
         np.testing.assert_array_equal(np.isneginf(plain[rows]), ~visible)
         assert not np.isnan(plain[rows][visible]).any()
-        if req in (1, 6, 7):
-            # Spot-check 4K, 32K (+ NaN tail), and 40K (coarse 128 + fine 32) vs ref.
+        if req in (1, 4, 7, 8, 11):
+            # Spot-check fine-16 (4K) and coarse+fine boundaries (64+4, 128+4 w/ NaN,
+            # 128+16, 192+16) against the FP32 reference.
             end_k = int(lengths[rows].max())
             pos_k = np.arange(end_k)
             pg = table[req][pos_k // page_size]
@@ -357,29 +385,30 @@ def test_snap_tail_masked_windows_match_reference(page_size, query_size):
 @pytest.mark.parametrize("query_size", [6, 8])
 def test_resident_single_tile_key_reuse_matches_reference(query_size):
     """Auto-detected resident 1-tile key reuse handles causal & non-monotonic groups."""
-    if jax.default_backend() != "tpu":
-        pytest.skip("Packed FP8 scoring requires TPU")
+    _require_tpu_v7()
     rng = np.random.default_rng(29)
-    page_size, max_model_len = 256, 16384
+    page_size, max_model_len, block = 256, 16384, 8
     per_request = max_model_len // page_size
-    # 2 requests with 3 query groups each -> tokens > reqs * query_size triggers
-    # in-kernel resident single-tile key reuse.
-    groups_per_req = 3
+    # 2 requests with 4 query groups each -> multi-group resident single-tile
+    # key reuse exercising fine <-> coarse transitions without dummy prefetches.
+    groups_per_req = 4
     counts = np.full(2, groups_per_req * query_size, dtype=np.int32)
-    # Req 0: monotonic causal prefill crossing page boundaries; Req 1: non-monotonic
-    # lengths + empty group + invalid page hole + partial-page NaN tail.
+    # Req 0: monotonic causal prefill crossing page & coarse thresholds;
+    # Req 1: non-monotonic lengths + invalid page hole + partial-page NaN tail.
     req0_lens = np.concatenate(
         [
             300 + np.arange(query_size),
             600 + np.arange(query_size),
             12000 + np.arange(query_size),
+            15000 + np.arange(query_size),
         ]
     )
     req1_lens = np.concatenate(
         [
-            4200 + np.arange(query_size),
-            300 + np.arange(query_size),
             10000 + np.arange(query_size),
+            300 + np.arange(query_size),
+            4200 + np.arange(query_size),
+            14000 + np.arange(query_size),
         ]
     )
     lengths = np.concatenate([req0_lens, req1_lens]).astype(np.int32)
@@ -418,6 +447,22 @@ def test_resident_single_tile_key_reuse_matches_reference(query_size):
             visible_only=False,
         )
     )
+    scores_bm, maxima_bm = (
+        np.asarray(x)
+        for x in fp8_paged_mqa_logits(
+            q,
+            jnp.asarray(pool),
+            weights,
+            jnp.asarray(lengths),
+            jnp.asarray(padded_table),
+            query_start_loc=qsl,
+            max_model_len=max_model_len,
+            query_size=query_size,
+            cache_layout=layout,
+            block_maxima=block,
+            visible_only=True,
+        )
+    )
     position = np.arange(max_model_len)
     for req in range(2):
         rows = slice(req * counts[0], (req + 1) * counts[0])
@@ -441,3 +486,10 @@ def test_resident_single_tile_key_reuse_matches_reference(query_size):
             rtol=2e-2,
             atol=2e-2 * expected.max(),
         )
+        for r in range(req * counts[0], (req + 1) * counts[0]):
+            blocks = -(-int(lengths[r]) // block)
+            np.testing.assert_array_equal(
+                scores_bm[r, : blocks * block], out[r, : blocks * block]
+            )
+            expected_max = scores_bm[r, : blocks * block].reshape(blocks, block).max(-1)
+            np.testing.assert_array_equal(maxima_bm[r, :blocks], expected_max)

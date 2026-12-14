@@ -98,8 +98,8 @@ def _select(rng, counts, padding, short):
 @pytest.mark.parametrize("short", [False, True], ids=["long", "short_batch"])
 def test_ragged_requests_select_top_scores(short):
     """Requests that are not whole six-query groups, then padding rows."""
-    if jax.default_backend() != "tpu":
-        pytest.skip("Packed FP8 selection requires TPU")
+    if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
+        pytest.skip("Packed FP8 selection requires TPU v7")
     rng, padding = np.random.default_rng(11), 6
     counts = rng.integers(1, 10, 64)
     counts = counts[np.cumsum(counts) <= TOKENS - padding]
@@ -225,8 +225,8 @@ def test_paged_mqa_key_tile_aligns_v7_fragment_groups(width, page_size):
 @pytest.mark.parametrize("width", [49416, 524288])
 def test_short_context_prefill_bypass_and_candidate_skip(width):
     """Short prefill batches (T >= 512, batch_max <= topk) skip scoring and gather."""
-    if jax.default_backend() != "tpu":
-        pytest.skip("Packed FP8 selection requires TPU")
+    if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
+        pytest.skip("Packed FP8 selection requires TPU v7")
     tokens, page_size, count, block = 512, 256, 2048, 8
     layout = PackedFP8Layout(8, page_size=page_size)
     layout_args = (layout.pages, layout.page_stride, layout.page_offset, page_size)
@@ -300,8 +300,8 @@ def test_short_context_prefill_bypass_and_candidate_skip(width):
 
 def test_publish_prefill_uses_block_topk_without_conditional_barrier():
     """Publishing layers (L20) use block_topk on prefill without kConditional."""
-    if jax.default_backend() != "tpu":
-        pytest.skip("Packed FP8 selection requires TPU")
+    if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
+        pytest.skip("Packed FP8 selection requires TPU v7")
     tokens, width, page_size, count, block = 512, 524288, 256, 2048, 8
     num_pages = 32
     layout = PackedFP8Layout(num_pages, page_size=page_size)
