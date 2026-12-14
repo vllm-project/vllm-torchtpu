@@ -213,6 +213,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     # the compiled forwards, which take the same inputs either way.
     "TPU_PP_HANDOFF",
     "TPU_PP_RING_DEPTH",
+    # Which hosts a pipeline stage takes, and the start-up stage probe; the
+    # compiled forwards are the same either way.
+    "TPU_PP_HOST_GROUP_LABEL",
+    "TPU_PP_STAGE_PROBE",
+    "TPU_PP_STAGE_PROBE_TIMEOUT_S",
     # Startup and host-side knobs: ports, an IPC secret, two raiden startup
     # checks, the raiden offload storage tier, offload retry and drain
     # limits, a weight-load sync cadence, a debug log switch, and the
@@ -445,10 +450,10 @@ def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
             "num_gpu_blocks": cache_config.num_gpu_blocks,
         },
         # The GDN op traces with prefill checkpoint operands or with constant
-        # None inputs depending on this gate. Its inputs (prefix_match_unit,
-        # mamba_cache_mode, the PCP and DCP sizes, TPU_GDN_PREFILL_CHECKPOINT)
-        # are hashed only through the outcome, so changing one of them without
-        # flipping the gate keeps the cache.
+        # None inputs depending on this gate. Its inputs (mamba_cache_mode, the
+        # DCP size, TPU_GDN_PREFILL_CHECKPOINT) are hashed only through the
+        # outcome, so changing one of them without flipping the gate keeps the
+        # cache.
         "gdn_prefill_checkpoint": prefill_checkpoint_enabled(vllm_config),
         "scheduler": {
             "max_model_len": vllm_config.model_config.max_model_len,

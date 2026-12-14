@@ -20,7 +20,10 @@ Because every stage takes part in every hand-off, launch number p on one
 stage pairs with launch number p on every other stage. A stage of several
 devices (a context-parallel group) hands off once per device: each device
 holds its own rows of the chunk and permutes them with the devices holding
-the same rows in the other stages, its column.
+the same rows in the other stages, its column. Where libtpu would refuse a
+column's devices as a subslice, every device of the pipeline runs one
+hand-off op holding all columns (``pp_shift``); each device still sends to
+its own column, and the launches pair as before.
 
 What travels is the sum of hidden states and residual, one tensor in the
 model dtype. The receiving stage's first norm adds hidden states and

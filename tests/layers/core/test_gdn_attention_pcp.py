@@ -795,6 +795,55 @@ def test_pooled_pcp_prefill_fused_projection_matches_non_pcp_baseline(
     monkeypatch,
 ):
     """Cover PCP stage metadata, native BF16/FP8 projection, and pooled GDN."""
+    _require_tpu_devices(
+        pcp_size,
+        f"GDN PCP numerical test requires {pcp_size} TPU devices.",
+    )
+    check_fused_projection_matches_non_pcp_baseline(
+        pcp_size,
+        n_kq,
+        n_v,
+        hidden_size,
+        lengths,
+        token_owner_starts,
+        request_absolute_starts,
+        recurrent_state_dtype,
+        pool_block_tokens,
+        kv_layout,
+        projection_dtype,
+        weight_scheme,
+        monkeypatch,
+        devices=jax.devices()[:pcp_size],
+    )
+
+
+def check_fused_projection_matches_non_pcp_baseline(
+    pcp_size,
+    n_kq,
+    n_v,
+    hidden_size,
+    lengths,
+    token_owner_starts,
+    request_absolute_starts,
+    recurrent_state_dtype,
+    pool_block_tokens,
+    kv_layout,
+    projection_dtype,
+    weight_scheme,
+    monkeypatch,
+    *,
+    devices,
+    reference_gdn=None,
+    block_k=128,
+    interleave_size=16,
+):
+    """Checks the fused PCP projection op against the non-PCP V3 baseline.
+
+    ``reference_gdn`` replaces ``gdn_v3_wrapper.fused_conv1d_gdn`` (same
+    signature).
+    """
+    if reference_gdn is None:
+        reference_gdn = gdn_v3_wrapper.fused_conv1d_gdn
     lengths = np.asarray(lengths, dtype=np.int32)
     token_owner_starts = (
         np.zeros_like(lengths)
@@ -810,16 +859,11 @@ def test_pooled_pcp_prefill_fused_projection_matches_non_pcp_baseline(
         (np.zeros((1,), dtype=np.int32), np.cumsum(lengths[:-1], dtype=np.int32))
     )
     np.testing.assert_array_equal(token_owner_starts, expected_owner_starts)
-    interleave_size = 16
     if token_owner_starts[1] % interleave_size != 0:
         # Request 1 begins inside rank 1's owner chunk [16, 32), while its
         # absolute continuation position is unrelated to that boundary.
         assert token_owner_starts[1] == lengths[0]
         assert not np.array_equal(token_owner_starts, request_absolute_starts)
-    _require_tpu_devices(
-        pcp_size,
-        f"GDN PCP numerical test requires {pcp_size} TPU devices.",
-    )
 
     d_k = 128
     d_v = 128
@@ -857,7 +901,6 @@ def test_pooled_pcp_prefill_fused_projection_matches_non_pcp_baseline(
             qkvz_weight_scale = jnp.max(jnp.abs(weight_f32)) / 448.0
             full_scale = jnp.broadcast_to(qkvz_weight_scale, weight_f32.shape)
         else:
-            block_k = 128
             block_n = 1 if weight_scheme == "block_k" else 512
             # Strong variation across K blocks catches incorrect global scaling.
             weight_f32 *= jnp.repeat(
@@ -904,7 +947,7 @@ def test_pooled_pcp_prefill_fused_projection_matches_non_pcp_baseline(
     state_indices = jnp.arange(1, len(lengths) + 1, dtype=jnp.int32)
     distribution = jnp.asarray((0, len(lengths), len(lengths)), dtype=jnp.int32)
     seq_lens = jnp.asarray(request_absolute_starts + lengths, dtype=jnp.int32)
-    (ref_conv, ref_recurrent), ref_output = gdn_v3_wrapper.fused_conv1d_gdn(
+    (ref_conv, ref_recurrent), ref_output = reference_gdn(
         mixed_qkv,
         b,
         a,
@@ -959,7 +1002,7 @@ def test_pooled_pcp_prefill_fused_projection_matches_non_pcp_baseline(
     packed_b = pack_tokens(b)
     packed_a = pack_tokens(a)
 
-    mesh = Mesh(np.asarray(jax.devices()[:pcp_size]), ("pcp",))
+    mesh = Mesh(np.asarray(devices), ("pcp",))
 
     def shard_tokens(tensor):
         return jax.device_put(tensor, NamedSharding(mesh, P("pcp", None)))

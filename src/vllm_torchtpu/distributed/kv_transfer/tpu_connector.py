@@ -609,7 +609,7 @@ def _pipeline_parallel_size(vllm_config: VllmConfig) -> int:
 
 def _engine_is_pipeline(vllm_config: VllmConfig) -> bool:
     """A pipeline-parallel engine: each stage transfers its own layers, so
-    the transfer ranks are the pipeline stages (or their PCP ranks)."""
+    the transfer ranks are the pipeline stages (or their PCP and TP ranks)."""
     return _pipeline_parallel_size(vllm_config) > 1
 
 
@@ -619,6 +619,28 @@ def _pipeline_stage_pcp_size(vllm_config: VllmConfig) -> int:
     if not _engine_is_pipeline(vllm_config):
         return 1
     return int(vllm_config.parallel_config.prefill_context_parallel_size or 1)
+
+
+def _pipeline_stage_tp_sources(vllm_config: VllmConfig) -> int:
+    """TP ranks inside each pipeline stage that are producer transfer ranks:
+    a Qwen hybrid stage's TP workers hold distinct KV and GDN head shards,
+    each declared by its own source unit; 1 otherwise."""
+    if (
+        not _engine_is_pipeline(vllm_config)
+        or not tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER
+        or not tpu_envs.TPU_RAIDEN_QWEN35_ADMISSION
+        or _is_kimi(vllm_config)
+    ):
+        return 1
+    return int(vllm_config.parallel_config.tensor_parallel_size or 1)
+
+
+def _pipeline_stage_source_units(vllm_config: VllmConfig) -> int:
+    """Producer transfer ranks per pipeline stage: its PCP ranks times its
+    TP source ranks."""
+    return _pipeline_stage_pcp_size(vllm_config) * _pipeline_stage_tp_sources(
+        vllm_config
+    )
 
 
 def _reshard_store_mode() -> bool:
@@ -2480,11 +2502,13 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                 )
         elif _engine_is_pipeline(self.vllm_config):
             pp_size = _pipeline_parallel_size(self.vllm_config)
-            if src_parallelism != pp_size * pcp_size:
+            stage_tp = _pipeline_stage_tp_sources(self.vllm_config)
+            if src_parallelism != pp_size * pcp_size * stage_tp:
                 raise ValueError(
                     "Stage-3 pipeline producer transfer parallelism must "
-                    f"equal PP * PCP size: parallelism={src_parallelism}, "
-                    f"pp_size={pp_size}, pcp_size={pcp_size}"
+                    "equal PP * PCP * stage TP sources: "
+                    f"parallelism={src_parallelism}, pp_size={pp_size}, "
+                    f"pcp_size={pcp_size}, stage_tp_sources={stage_tp}"
                 )
         elif src_parallelism != pcp_size * int(parallel_config.tensor_parallel_size):
             raise ValueError(
@@ -2607,7 +2631,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             return int(parallel_config.tensor_parallel_size or 1)
         if _engine_is_pipeline(self.vllm_config):
             return _pipeline_parallel_size(self.vllm_config) * (
-                _pipeline_stage_pcp_size(self.vllm_config)
+                _pipeline_stage_source_units(self.vllm_config)
             )
         return int(parallel_config.prefill_context_parallel_size or 1) * int(
             parallel_config.tensor_parallel_size or 1
@@ -3570,12 +3594,14 @@ class TPURaidenConnectorWorker:
         if _engine_is_pipeline(self.vllm_config):
             pp_size = _pipeline_parallel_size(self.vllm_config)
             stage_pcp = _pipeline_stage_pcp_size(self.vllm_config)
-            if transfer_parallelism != pp_size * stage_pcp:
+            stage_tp = _pipeline_stage_tp_sources(self.vllm_config)
+            if transfer_parallelism != pp_size * stage_pcp * stage_tp:
                 raise ValueError(
                     "Pipeline producer transfer parallelism must equal the "
-                    "complete PP stage count times the stage PCP size: "
+                    "complete PP stage count times the stage PCP size and "
+                    "TP source ranks: "
                     f"parallelism={transfer_parallelism}, pp_size={pp_size}, "
-                    f"pcp_size={stage_pcp}"
+                    f"pcp_size={stage_pcp}, stage_tp_sources={stage_tp}"
                 )
             if not _use_per_layer_pool_tags():
                 raise ValueError(
@@ -3647,13 +3673,18 @@ class TPURaidenConnectorWorker:
 
             stage = int(get_pp_group().rank_in_group)
             stage_pcp = _pipeline_stage_pcp_size(self.vllm_config)
-            if not self.is_producer or stage_pcp == 1:
+            stage_tp = _pipeline_stage_tp_sources(self.vllm_config)
+            if not self.is_producer or stage_pcp * stage_tp == 1:
                 return stage
-            # A PP x PCP producer is one unit per stage-local PCP rank, the
-            # index its kernels own tokens and GDN heads by: stage-major.
+            # A PP x PCP (x TP) producer is one unit per stage-local worker,
+            # stage-major, then in the stage's rank order (PCP-major, TP
+            # minor). The PCP rank is the index its kernels own tokens by; the
+            # TP rank owns the KV and GDN head shard.
             from vllm_torchtpu.distributed.pcp import get_pcp_rank
 
-            return stage * stage_pcp + int(get_pcp_rank())
+            pcp_rank = int(get_pcp_rank()) if stage_pcp > 1 else 0
+            tp_rank = int(self.tp_rank) if stage_tp > 1 else 0
+            return (stage * stage_pcp + pcp_rank) * stage_tp + tp_rank
         if not self.is_producer:
             return int(self.tp_rank)
         if _uses_tp_stage3_source(self.vllm_config):
@@ -3969,6 +4000,36 @@ class TPURaidenConnectorWorker:
                 return f"pcp{pcp_size}tp{tp_size}_prefill"
             if not self.is_producer and pcp_size == 1 and tp_size > 1:
                 return f"tp{tp_size}dcp{dcp_size}_decode"
+        if self.is_producer and pp_size > 1 and tp_size > 1:
+            # PP x TP (x PCP) prefill: every stage-local worker is a source
+            # unit (TPU_RAIDEN_TRANSFER_PARALLELISM = PP * PCP * TP) lowering
+            # its own tokens' pages for its KV heads, and its GDN heads, of
+            # its stage's layers, exactly as a PCP x TP producer does for the
+            # whole model. Head shards are placement-exact only in the
+            # seq-along-lane FA layout.
+            dcp_size = int(parallel_config.decode_context_parallel_size)
+            if (
+                _raiden_seq_on_lane_layout()
+                and dp_size == 1
+                and dcp_size == 1
+                and pp_size in (2, 4, 8)
+            ):
+                if pcp_size == 1:
+                    return f"pp{pp_size}tp{tp_size}_prefill"
+                return f"pp{pp_size}pcp{pcp_size}tp{tp_size}_prefill"
+            raise ValueError(
+                "Raiden Qwen3.5 admission topology pp{2,4,8}tp{T}_prefill and "
+                "pp{2,4,8}pcp{N}tp{T}_prefill require the seq-along-lane FA "
+                "layout (VLLM_KV_CACHE_LAYOUT=HND) and kv_producer with "
+                "data_parallel_size=1, decode_context_parallel_size=1, "
+                "pipeline_parallel_size in (2, 4, 8); got "
+                f"prefill_context_parallel_size={pcp_size}, "
+                f"tensor_parallel_size={tp_size}, "
+                f"data_parallel_size={dp_size}, "
+                f"decode_context_parallel_size={dcp_size}, "
+                f"pipeline_parallel_size={pp_size}, "
+                f"seq_along_lane={_raiden_seq_on_lane_layout()}"
+            )
         if self.is_producer and pp_size > 1 and pcp_size > 1:
             # PP x PCP prefill: every stage-local PCP rank is a source unit
             # (TPU_RAIDEN_TRANSFER_PARALLELISM = PP * PCP) lowering its own
@@ -4275,12 +4336,14 @@ class TPURaidenConnectorWorker:
         self._maybe_delay_stage3_registration_for_test(metadata)
         # A pipeline stage holds every token of its own layers: its byte
         # spans are lowered over the stage's PCP ranks alone (one contiguous
-        # owner without PCP), and the layer subset is expressed through
-        # per-layer pool tags instead.
+        # owner without PCP), its TP ranks split the heads as in a TP
+        # producer, and the layer subset is expressed through per-layer pool
+        # tags instead.
         pipeline = _engine_is_pipeline(self.vllm_config)
         if pipeline:
             lowering_parallelism = _pipeline_stage_pcp_size(self.vllm_config)
-            lowering_rank = transfer_rank % lowering_parallelism
+            stage_tp = _pipeline_stage_tp_sources(self.vllm_config)
+            lowering_rank = (transfer_rank // stage_tp) % lowering_parallelism
         else:
             lowering_parallelism = parallelism // self.tp_size
             lowering_rank = transfer_rank // self.tp_size

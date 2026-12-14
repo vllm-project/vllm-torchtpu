@@ -436,9 +436,7 @@ def test_pp_pcp_decode_stage_keeps_the_stage_rank(monkeypatch):
         assert worker._local_raiden_transfer_rank() == 3
 
 
-@pytest.mark.parametrize(
-    "pp,pcp,tp,hnd", [(4, 8, 2, True), (4, 8, 1, False), (3, 8, 1, True)]
-)
+@pytest.mark.parametrize("pp,pcp,tp,hnd", [(4, 8, 1, False), (3, 8, 1, True)])
 def test_pp_pcp_producer_topology_rejects_unsupported_shapes(
     monkeypatch, pp, pcp, tp, hnd
 ):
@@ -446,6 +444,103 @@ def test_pp_pcp_producer_topology_rejects_unsupported_shapes(
     monkeypatch.setattr(tc, "_raiden_seq_on_lane_layout", lambda: hnd)
     with pytest.raises(ValueError, match=r"pp\{2,4,8\}pcp\{N\}_prefill"):
         worker._raiden_qwen35_admission_topology()
+
+
+def _qwen_admission(monkeypatch):
+    monkeypatch.setattr(tc.tpu_envs, "TPU_USE_RAIDEN_KV_CACHE_MANAGER", True)
+    monkeypatch.setattr(tc.tpu_envs, "TPU_RAIDEN_QWEN35_ADMISSION", True)
+
+
+@pytest.mark.parametrize(
+    "pp,pcp,tp,name",
+    [
+        (4, 2, 4, "pp4pcp2tp4_prefill"),  # p800 on a 32-device slice.
+        (4, 1, 8, "pp4tp8_prefill"),
+        (8, 1, 4, "pp8tp4_prefill"),
+        (4, 8, 2, "pp4pcp8tp2_prefill"),
+        (2, 2, 2, "pp2pcp2tp2_prefill"),
+    ],
+)
+def test_pp_tp_producer_topology_and_unit_identity(monkeypatch, pp, pcp, tp, name):
+    worker = _pp_pcp_worker(monkeypatch, pp=pp, pcp=pcp, tp=tp)
+    _qwen_admission(monkeypatch)
+    assert worker._raiden_qwen35_admission_topology() == name
+    monkeypatch.setattr(worker, "_raiden_stage3_enabled", lambda: True)
+    ranks, ports, replicas = [], set(), set()
+    for stage in range(pp):
+        for p in range(pcp):
+            for t in range(tp):
+                worker.tp_rank = t
+                pp_group, pcp_rank = _pp_pcp_coordinates(stage, p)
+                with pp_group, pcp_rank:
+                    rank = worker._local_raiden_transfer_rank()
+                    endpoint, node = worker._raiden_endpoint_identity()
+                assert endpoint == node == rank
+                ranks.append(rank)
+                ports.add(worker._rank_control_port(9100, rank=endpoint))
+                replicas.add(worker._raiden_work_unit_fields(rank)["job_replica_id"])
+    # The producer's own vLLM rank order (stage, PCP, TP): contiguous from
+    # zero, so TP peers of a stage never share a unit, port or worker id.
+    assert ranks == list(range(pp * pcp * tp))
+    assert len(ports) == len(replicas) == pp * pcp * tp
+    with patch.object(tc.tpu_envs, "TPU_RAIDEN_POOL_TAGS_PER_LAYER", True):
+        worker._validate_stage3_transfer_parallelism(pp * pcp * tp)
+        with pytest.raises(ValueError, match="TP source ranks"):
+            worker._validate_stage3_transfer_parallelism(pp * pcp)
+
+
+@pytest.mark.parametrize(
+    "pp,pcp,tp,hnd,dcp",
+    [
+        (4, 2, 4, False, 1),  # Head shards need the seq-along-lane layout.
+        (4, 1, 8, False, 1),
+        (3, 1, 8, True, 1),
+        (4, 1, 8, True, 2),  # A DCP producer splits pages it does not own.
+    ],
+)
+def test_pp_tp_producer_topology_rejects_unsupported_shapes(
+    monkeypatch, pp, pcp, tp, hnd, dcp
+):
+    worker = _pp_pcp_worker(monkeypatch, pp=pp, pcp=pcp, tp=tp)
+    _qwen_admission(monkeypatch)
+    monkeypatch.setattr(tc, "_raiden_seq_on_lane_layout", lambda: hnd)
+    worker.vllm_config.parallel_config.decode_context_parallel_size = dcp
+    with pytest.raises(ValueError, match=r"pp\{2,4,8\}pcp\{N\}tp\{T\}_prefill"):
+        worker._raiden_qwen35_admission_topology()
+
+
+@pytest.mark.parametrize("qwen,kimi", [(False, False), (True, True)])
+def test_pp_stage_tp_is_a_source_axis_only_under_qwen_admission(
+    monkeypatch, qwen, kimi
+):
+    """GLM, DSv4 and Kimi pipeline producers keep one unit per stage (and PCP
+    rank); only Qwen hybrid stages split their heads over TP source units."""
+    worker = _pp_pcp_worker(monkeypatch, pp=4, pcp=2, tp=4)
+    monkeypatch.setattr(tc.tpu_envs, "TPU_USE_RAIDEN_KV_CACHE_MANAGER", True)
+    monkeypatch.setattr(tc.tpu_envs, "TPU_RAIDEN_QWEN35_ADMISSION", qwen)
+    monkeypatch.setattr(tc, "_is_kimi", lambda _config: kimi)
+    assert tc._pipeline_stage_tp_sources(worker.vllm_config) == 1
+    assert tc._pipeline_stage_source_units(worker.vllm_config) == 2
+    worker.tp_rank = 3
+    pp_group, pcp_rank = _pp_pcp_coordinates(2, 1)
+    with pp_group, pcp_rank:
+        assert worker._local_raiden_transfer_rank() == 2 * 2 + 1
+
+
+def test_pp_tp_gdn_geometry_fans_out_to_tp32(monkeypatch):
+    for pcp, tp in ((2, 4), (1, 8)):
+        worker = _pp_pcp_worker(monkeypatch, pp=4, pcp=pcp, tp=tp)
+        _qwen_admission(monkeypatch)
+        config = worker.vllm_config.model_config.hf_config
+        config.linear_num_key_heads = 16
+        config.linear_num_value_heads = 128
+        geometry = worker._gdn_head_geometry()
+        assert (
+            geometry.parallel_size,
+            geometry.local_num_kq_heads,
+            geometry.local_num_v_heads,
+        ) == (8, 2, 16)
+        worker._validate_gdn_transfer_geometry(geometry)
 
 
 def test_pp_pcp_parallelism_requires_every_unit_and_per_layer_tags(monkeypatch):
@@ -528,6 +623,37 @@ def test_pp_pcp_scheduler_metadata_and_finished_count(monkeypatch, tokens):
     assert params["dst_tp_size"] == 32 and params["dst_dcp_size"] == 8
     assert scheduler.reqs_to_send["request"].local_block_ids == ids
     assert scheduler.reqs_to_send["request"].mamba_state_block_ids == [5]
+
+
+@pytest.mark.parametrize("pcp,tp", [(2, 4), (1, 8)])
+def test_pp_tp_scheduler_metadata_and_finished_count(monkeypatch, pcp, tp):
+    _environment(monkeypatch, pcp=32, tp=1, dtp=32)
+    _qwen_admission(monkeypatch)
+    scheduler = _make_raiden_scheduler(
+        is_producer=True, tp_size=tp, pcp_size=pcp, block_size=384
+    )
+    config = scheduler.vllm_config
+    config.parallel_config.pipeline_parallel_size = 4
+    config.parallel_config.cp_kv_cache_interleave_size = 128
+    config.kv_transfer_config.kv_connector_extra_config = {
+        "destination_decode_context_parallel_size": 4
+    }
+    scheduler._stage3_mamba_group_indices = [1]
+    # Every worker of every stage reports its own send.
+    assert scheduler.get_finished_count() == 32
+    tokens = 3000
+    ids = list(range(math.ceil(tokens / (384 * pcp))))
+    delay, params = scheduler.request_finished(
+        _finished_request(tokens), ids + [99], mamba_block_ids=[[4, 5]]
+    )
+    assert delay and params["src_parallelism"] == 32
+    assert params["dst_tp_size"] == 32 and params["dst_dcp_size"] == 4
+    monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", str(4 * pcp))
+    scheduler._stage3_finished_sends.clear()
+    with pytest.raises(ValueError, match="stage TP sources"):
+        scheduler.request_finished(
+            _finished_request(tokens), ids + [99], mamba_block_ids=[[4, 5]]
+        )
 
 
 def test_pp_pcp_scheduler_rejects_stage_count_parallelism(monkeypatch):

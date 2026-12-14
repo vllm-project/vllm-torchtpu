@@ -22,6 +22,7 @@ from vllm_torchtpu.distributed.mesh_utils import (
     CpGroupLayout,
     get_cp_group_layout,
     get_pipeline_stage,
+    get_stage_group,
     get_stage_mesh,
 )
 from vllm_torchtpu.logger import init_logger
@@ -89,6 +90,46 @@ def get_pcp_group_layout() -> PcpGroupLayout:
     return get_cp_group_layout(get_pcp_group())
 
 
+def _stage_pcp_tp_mesh(
+    axis_names: tuple[str, ...],
+    shape: tuple[int, ...],
+    stage_ranks: tuple[int, ...],
+    layout: PcpGroupLayout,
+    tp_rank: int,
+) -> Any:
+    """Builds the PCP x TP mesh of a pipeline stage that holds both axes.
+
+    The mesh is built over the stage's process group, so position ``[p, t]``
+    is stage rank ``p * TP + t``. The EP mesh of a stage with PCP is in the
+    same rank order, so the stage's Pallas kernels share one device
+    assignment.
+
+    Args:
+      axis_names: the PCP and TP axis names.
+      shape: ``(PCP, TP)``.
+      stage_ranks: the stage's global ranks in order.
+      layout: this rank's PCP group layout.
+      tp_rank: this rank's TP coordinate.
+    """
+    stage_group = get_stage_group(stage_ranks)
+    stage_device_ids = get_cp_group_layout(stage_group).device_ids
+    mesh = get_stage_mesh(axis_names, shape, stage_group, stage_device_ids)
+    # The kernels walk this rank's mesh column as the PCP ring.
+    ring = stage_device_ids[tp_rank :: shape[1]]
+    if ring != layout.device_ids:
+        raise RuntimeError(
+            "The stage mesh's PCP column does not hold the PCP group's devices: "
+            f"column={ring}, pcp_group={layout.device_ids}, "
+            f"stage={stage_device_ids}."
+        )
+    logger.info(
+        "PCP x TP stage mesh | ranks=%s device_ids=%s",
+        stage_ranks,
+        stage_device_ids,
+    )
+    return mesh
+
+
 def get_or_create_pcp_mesh(
     axis_name: str = "pcp", *, tp_axis_name: str | None = None
 ) -> Any:
@@ -99,7 +140,8 @@ def get_or_create_pcp_mesh(
     groups that disagree with that runtime assignment.
 
     Under pipeline parallelism the mesh covers this worker's stage, whose
-    ranks follow those of the stages before it.
+    ranks follow those of the stages before it, and the partition is the
+    stage-local rank.
     """
     import torch.distributed as dist
     from torch_tpu._internal.pallas import get_pallas_mesh
@@ -147,11 +189,6 @@ def get_or_create_pcp_mesh(
                 f"PCP world_size={layout.world_size} x TP={tp_size} does not "
                 f"cover the torch.distributed world={world_size}."
             )
-        if stages > 1 and tp_size > 1:
-            raise NotImplementedError(
-                "A pipeline stage spans a PCP group or a TP group, not both: "
-                f"PCP world_size={layout.world_size}, TP={tp_size}."
-            )
         stage_start = stage * stage_size
         expected_pcp_ranks = tuple(
             range(stage_start + tp_rank, stage_start + stage_size, tp_size)
@@ -173,7 +210,10 @@ def get_or_create_pcp_mesh(
                     f"PCP x TP mesh: expected={expected_tp_ranks}, "
                     f"actual={tuple(tp_group.ranks)}."
                 )
-        if stages > 1:
+        if stages > 1 and tp_size > 1:
+            stage_ranks = tuple(range(stage_start, stage_start + stage_size))
+            mesh = _stage_pcp_tp_mesh(axis_names, shape, stage_ranks, layout, tp_rank)
+        elif stages > 1:
             mesh = get_stage_mesh(axis_names, shape, group, layout.device_ids)
         else:
             mesh = (

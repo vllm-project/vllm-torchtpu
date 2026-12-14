@@ -193,37 +193,25 @@ def derive_pooled_gdn_state_layout(
 
 
 def prefill_checkpoint_enabled(vllm_config: VllmConfig) -> bool:
-    """Enables checkpoints for pooled GDN with block-aligned prefix hits."""
+    """Enables internal prefill checkpoints for pooled GDN in align mode.
+
+    A prefix_match_unit finer than the logical Mamba block keeps them on:
+    `_patch_vllm_mamba_passed_state_keys` keeps the block a checkpointed
+    chunk runs past out of the prefix cache.
+    """
     from vllm_torchtpu import envs as tpu_envs
 
     if not tpu_envs.TPU_GDN_PREFILL_CHECKPOINT:
         return False
     cache = vllm_config.cache_config
     parallel = vllm_config.parallel_config
-    if (
-        cache.mamba_cache_mode != "align"
-        or parallel.decode_context_parallel_size != 1
-        or not unified_kv_layout_enabled_for_architecture(
+    return (
+        cache.mamba_cache_mode == "align"
+        and parallel.decode_context_parallel_size == 1
+        and unified_kv_layout_enabled_for_architecture(
             vllm_config.model_config.architecture
         )
-    ):
-        return False
-    assert cache.mamba_block_size is not None
-    # vLLM 0.32.0 can hash a partial-hit state copy at the next block boundary
-    # without writing it when an internal checkpoint skips that boundary.
-    # TODO(https://github.com/vllm-project/vllm/issues/65264): remove this
-    # check once the pin has the fix.
-    logical_block = cache.mamba_block_size * parallel.prefill_context_parallel_size
-    unit = cache.prefix_match_unit
-    if unit is None or unit >= logical_block:
-        return True
-    logger.info_once(
-        "GDN internal prefill checkpoints are off: prefix_match_unit=%d is finer "
-        "than the logical Mamba block size %d.",
-        unit,
-        logical_block,
     )
-    return False
 
 
 @dataclass(frozen=True)

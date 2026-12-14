@@ -461,3 +461,69 @@ def test_unpromotable_specs_are_planned_unchanged():
     planned = dict(specs)
     kv_cache_planning.unify_hybrid_kv_cache_specs(planned)
     assert planned == specs
+
+
+@pytest.mark.parametrize("pcp", [1, 2, 4, 8])
+def test_page_prefix_match_unit_lands_hits_on_pages_under_pcp(pcp):
+    """A 384-token prefix_match_unit hashes and lands hits on rank-local pages.
+
+    The worker's checkpoint units read cache_hit_alignment_tokens from the
+    engine core's resolution, so it must equal the coordinator's alignment.
+    """
+    _patch_vllm_hybrid_pcp_block_sizes()
+    from vllm.v1.core import kv_cache_utils
+    from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
+    from vllm.v1.core.kv_cache_utils import (
+        resolve_cache_hit_alignment_tokens,
+        resolve_kv_cache_block_sizes,
+    )
+    from vllm.v1.engine import core as engine_core
+
+    assert (
+        engine_core.resolve_cache_hit_alignment_tokens
+        is resolve_cache_hit_alignment_tokens
+    )
+    page = 384
+    kv_cache_config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["attn"], _full_spec(block_size=page)),
+            KVCacheGroupSpec(["gdn"], _mamba_spec(block_size=page)),
+        ],
+    )
+    vllm_config = _config(pcp=pcp, enable_prefix_caching=True)
+    vllm_config.cache_config.prefix_match_unit = page
+
+    scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
+        kv_cache_config, vllm_config
+    )
+    assert (scheduler_block_size, hash_block_size) == (page * pcp, page)
+    alignment = resolve_cache_hit_alignment_tokens(
+        kv_cache_config, vllm_config, scheduler_block_size, hash_block_size
+    )
+    assert alignment == page
+    coordinator = get_kv_cache_coordinator(
+        kv_cache_config=kv_cache_config,
+        max_model_len=65536,
+        max_in_flight_tokens=16384,
+        use_eagle=False,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        pcp_world_size=pcp,
+        scheduler_block_size=scheduler_block_size,
+        hash_block_size=hash_block_size,
+    )
+    assert coordinator.enable_partial_hash_hits is (pcp > 1)
+    assert [m.cache_hit_alignment_tokens for m in coordinator.single_type_managers] == [
+        alignment,
+        alignment,
+    ]
+    if pcp > 1:
+        # The rank-local specs alone report scheduler-block hits.
+        original = kv_cache_utils._tpu_original_resolve_cache_hit_alignment_tokens
+        assert (
+            original(kv_cache_config, vllm_config, scheduler_block_size, page)
+            == page * pcp
+        )

@@ -488,6 +488,9 @@ class TPUWorker(WorkerBase):
             profiler_rank=self.profile_rank,
             profiler_world_size=self.profile_world_size,
         )
+        from vllm_torchtpu.distributed.pp_stage_check import check_pipeline_stages
+
+        check_pipeline_stages(self.parallel_config)
         logger.info(
             "Init worker | "
             "rank=%s | "

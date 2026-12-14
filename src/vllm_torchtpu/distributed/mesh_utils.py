@@ -166,6 +166,39 @@ def get_pipeline_stage() -> tuple[int, int]:
     return int(group.rank_in_group), int(group.world_size)
 
 
+def get_stage_group(ranks: tuple[int, ...]) -> Any:
+    """Returns the vLLM group whose ranks are exactly `ranks`, one pipeline stage.
+
+    vLLM builds no group named for a stage. Its PCP group is the stage when TP
+    is 1, its TP group when PCP is 1, and the EP group of a MoE model at DP 1
+    holds the stage's PCP x TP ranks in rank order. No group is created here:
+    creating a process group is collective over the world, and pipeline stages
+    build different layers, so they would not reach it together.
+
+    Args:
+      ranks: the stage's global ranks in stage-rank order.
+    """
+    from vllm.distributed import parallel_state
+
+    for get_group in (
+        parallel_state.get_pcp_group,
+        parallel_state.get_tp_group,
+        parallel_state.get_ep_group,
+    ):
+        try:
+            group = get_group()
+        except AssertionError:
+            # Not initialized; get_ep_group asserts for a dense model.
+            continue
+        if group is not None and tuple(int(r) for r in group.ranks) == ranks:
+            return group
+    raise NotImplementedError(
+        f"No process group spans the pipeline stage's ranks {ranks}: a stage "
+        "with both context and tensor parallelism builds its mesh over the "
+        "expert-parallel group, which vLLM creates for MoE models only."
+    )
+
+
 def get_stage_mesh(
     axis_names: tuple[str, ...],
     mesh_shape: tuple[int, ...],

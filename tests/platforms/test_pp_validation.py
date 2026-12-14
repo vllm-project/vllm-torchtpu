@@ -192,9 +192,82 @@ def test_linear_attention_stages_are_fine_without_kv_transfer():
     validate_pipeline_parallel_config(_config(pp=8, layer_types=HYBRID_24))
 
 
-def test_rejects_tensor_parallel_stages():
+@pytest.fixture
+def world_programs(monkeypatch):
+    """A torch_tpu that compiles a subgroup's collectives over the world."""
+    monkeypatch.setattr(
+        pp_validation, "_torch_tpu_compiles_group_programs", lambda: False
+    )
+
+
+@pytest.fixture
+def group_programs(monkeypatch):
+    """A torch_tpu that compiles a group's programs for its own devices."""
+    monkeypatch.setattr(
+        pp_validation, "_torch_tpu_compiles_group_programs", lambda: True
+    )
+    monkeypatch.setattr(pp_validation, "_torch_tpu_builds_stage_meshes", lambda: True)
+
+
+def test_rejects_tensor_parallel_stages(world_programs):
     with pytest.raises(NotImplementedError, match="tensor-parallel-size 1"):
         validate_pipeline_parallel_config(_config(pp=2, tp=4))
+
+
+def test_accepts_tensor_parallel_stages_with_group_programs(group_programs):
+    validate_pipeline_parallel_config(_config(pp=8, tp=4))
+    validate_pipeline_parallel_config(_config(pp=4, tp=8))
+    # TP4 x PCP2 a stage, expert parallel over the stage.
+    validate_pipeline_parallel_config(_config(pp=4, tp=4, pcp=2, ep=True))
+
+
+def test_tensor_parallel_stages_keep_the_other_rejections(group_programs):
+    with pytest.raises(NotImplementedError, match="speculative decoding"):
+        validate_pipeline_parallel_config(
+            _config(
+                pp=4,
+                tp=4,
+                speculative=SimpleNamespace(method="mtp", num_speculative_tokens=3),
+            )
+        )
+    with pytest.raises(NotImplementedError, match="async scheduling"):
+        validate_pipeline_parallel_config(_config(pp=4, tp=4, async_scheduling=True))
+
+
+def _fake_torch_tpu(monkeypatch, unpickle):
+    import sys
+    import types
+
+    executable = types.ModuleType("torch_tpu_compiled_executable")
+    if unpickle is not None:
+        executable._unpickle_compiled_executable = unpickle
+    compile_pkg = types.ModuleType("torch_tpu._internal.compile")
+    compile_pkg.torch_tpu_compiled_executable = executable
+    monkeypatch.setitem(sys.modules, "torch_tpu", types.ModuleType("torch_tpu"))
+    monkeypatch.setitem(
+        sys.modules, "torch_tpu._internal", types.ModuleType("torch_tpu._internal")
+    )
+    monkeypatch.setitem(sys.modules, "torch_tpu._internal.compile", compile_pkg)
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_tpu._internal.compile.torch_tpu_compiled_executable",
+        executable,
+    )
+
+
+def test_group_programs_marker_is_the_subslice_origin(monkeypatch):
+    def with_origin(serialized_bytes, subslice_origin=None):
+        pass
+
+    def without_origin(serialized_bytes, unique_output_indices=None):
+        pass
+
+    _fake_torch_tpu(monkeypatch, with_origin)
+    assert pp_validation._torch_tpu_compiles_group_programs()
+    _fake_torch_tpu(monkeypatch, without_origin)
+    assert not pp_validation._torch_tpu_compiles_group_programs()
+    _fake_torch_tpu(monkeypatch, None)
+    assert not pp_validation._torch_tpu_compiles_group_programs()
 
 
 @pytest.fixture
@@ -262,7 +335,7 @@ def ring(monkeypatch):
     monkeypatch.delenv("TPU_PP_RING_DEPTH", raising=False)
 
 
-def test_the_ring_keeps_the_rejections(ring):
+def test_the_ring_keeps_the_rejections(ring, world_programs):
     with pytest.raises(NotImplementedError, match="tensor-parallel-size 1"):
         validate_pipeline_parallel_config(_config(pp=2, tp=4))
     with pytest.raises(NotImplementedError, match="async scheduling"):

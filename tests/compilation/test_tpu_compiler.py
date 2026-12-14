@@ -99,13 +99,12 @@ class TestTpuCompilerCache:
             enabled_block_unit = compute_tpu_compilation_hash(
                 self._config(mamba_cache_mode="align", prefix_match_unit=3072)
             )
-            disabled_fine_unit = compute_tpu_compilation_hash(
-                self._config(mamba_cache_mode="align", prefix_match_unit=1024)
+            enabled_page_unit = compute_tpu_compilation_hash(
+                self._config(mamba_cache_mode="align", prefix_match_unit=384)
             )
 
         assert disabled != enabled
-        assert enabled == enabled_block_unit
-        assert disabled_fine_unit == disabled
+        assert enabled == enabled_block_unit == enabled_page_unit
 
     def test_tpu_hash_covers_plugin_compile_env(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash

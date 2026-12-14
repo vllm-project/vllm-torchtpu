@@ -101,6 +101,8 @@ The stages hand activations on in lockstep by default (`TPU_PP_HANDOFF=wave`): o
 
 A pipeline stage may also span a prefill context-parallel group (`--prefill-context-parallel-size`), splitting each chunk's attention across the stage's cores (MoE models then require `--enable-expert-parallel`). On dual-core TPU v7x hosts, a two-core stage must not bind the two cores of a single physical chip: set `VLLM_TPU_DEVICE_ORDER` to the device each local rank binds (for example, `0,2,1,3,4,6,5,7` for four two-core stages on one host).
 
+Tensor parallelism inside a stage needs a torch_tpu that compiles a process group's collectives for the group's own devices (google-pytorch/torch_tpu 5d584e745), so each stage launches them while the others idle; with an older torch_tpu the first serving step stalls, and start-up refuses the configuration. On two-core chips, a stage whose devices fill a box of chips (a whole host, or a row of hosts) also needs torch_tpu 733369db4, which builds that subslice with the core dimension. At start-up each stage runs a different number of collectives on its own groups (`TPU_PP_STAGE_PROBE`), so either problem fails there, with every thread's stack on a stall, instead of in the first serving step. A stage with more devices than a host spans whole hosts, one placement-group bundle each; with the Ray executor, start each Ray node with `--labels=tpu-host-group=<box>` naming the box of chips its host belongs to (`TPU_PP_HOST_GROUP_LABEL`), and a stage takes all its hosts from one box when enough hosts share it.
+
 ---
 
 ## 5. Context Parallelism (`PCP` and `DCP`)

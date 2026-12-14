@@ -149,11 +149,8 @@ def pcp8_runner(monkeypatch):
     monkeypatch.setattr(
         kv_cache_utils, "_tpu_hybrid_pcp_block_sizes_patch", False, raising=False
     )
-    monkeypatch.setattr(
-        kv_cache_utils,
-        "resolve_kv_cache_block_sizes",
-        kv_cache_utils.resolve_kv_cache_block_sizes,
-    )
+    for name in ("resolve_kv_cache_block_sizes", "resolve_cache_hit_alignment_tokens"):
+        monkeypatch.setattr(kv_cache_utils, name, getattr(kv_cache_utils, name))
     _patch_vllm_hybrid_pcp_block_sizes()
     for name in (
         "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
@@ -210,10 +207,20 @@ def test_prefix_match_unit_sets_the_hash_block(pcp8_runner):
     assert units.mamba_block_size == 3072
 
 
-def test_finer_prefix_match_unit_leaves_no_units(pcp8_runner):
+def test_page_prefix_match_unit_places_checkpoints_on_pages(pcp8_runner):
     runner, _ = pcp8_runner
-    runner.vllm_config = _pcp8_vllm_config(prefix_match_unit=1024)
-    assert _init(runner, _pcp8_kv_cache_config()) is None
+    runner.vllm_config = _pcp8_vllm_config(prefix_match_unit=384)
+    units = _init(runner, _pcp8_kv_cache_config())
+    assert units == PrefillCheckpointUnits(
+        hash_block_size=384,
+        cache_hit_alignment_tokens=384,
+        mamba_block_size=3072,
+        alignment=64,
+        drop_eagle_block=True,
+    )
+    # The last page below the prompt end, one page lower for the EAGLE drop:
+    # 7680 for a fresh prompt and for one resuming from a page hit at 2688.
+    assert _fill(units, [8191, 8191], [8191, 8191 - 2688]) == [7680, 7680 - 2688]
 
 
 def test_eagle_override_reaches_the_worker_in_the_config(pcp8_runner):

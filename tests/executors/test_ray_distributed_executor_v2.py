@@ -886,6 +886,169 @@ class TestTpuRayDistributedExecutorV2:
 
             executor.ray_worker_handles = []
 
+    def _pp_cluster(self, mock_ray, mock_get_ip, hosts, devices, groups=None):
+        """A slice of `hosts` Ray nodes with `devices` TPUs each, worker ids in
+        list order; the engine runs on the first."""
+        nodes = []
+        for i, ip in enumerate(hosts):
+            labels = {"ray.io/tpu-worker-id": str(i)}
+            if groups and ip in groups:
+                labels["tpu-host-group"] = groups[ip]
+            nodes.append(
+                {
+                    "NodeID": f"n{i}",
+                    "NodeManagerAddress": ip,
+                    "Resources": {"TPU": float(devices)},
+                    "labels": labels,
+                }
+            )
+        mock_ray.nodes.return_value = nodes
+        mock_ray.is_initialized.return_value = True
+        mock_ray.get_runtime_context.return_value.get_node_id.return_value = "n0"
+        mock_get_ip.return_value = hosts[0]
+
+    def _pp_specs(self, mock_ray, world, pp):
+        self.parallel_config.world_size = world
+        self.parallel_config.pipeline_parallel_size = pp
+        self.parallel_config.tensor_parallel_size = world // pp
+        executor = RayDistributedExecutorV2(self.vllm_config)
+        executor.vllm_config = self.vllm_config
+        executor.parallel_config = self.parallel_config
+        executor._initialize_ray_cluster()
+        (specs,), kwargs = mock_ray.util.placement_group.call_args
+        assert kwargs == {"strategy": "PACK"}
+        return executor, specs
+
+    def test_pipeline_stages_wider_than_a_host_take_one_row_each(
+        self, mock_wait_until_pg_ready, mock_get_ip, mock_platform, mock_ray
+    ):
+        # A 4x4x1 slice of eight hosts of four devices; TP4 x PCP2 x PP4 has
+        # stages of eight devices, two hosts that make one row of chips.
+        mock_platform.ray_device_key = "TPU"
+        hosts = [f"10.0.0.{i}" for i in range(8)]
+        rows = dict(zip(hosts, ["a", "b", "c", "c", "d", "a", "b", "d"]))
+        self._pp_cluster(mock_ray, mock_get_ip, hosts, 4, rows)
+
+        executor, specs = self._pp_specs(mock_ray, world=32, pp=4)
+
+        order = [0, 5, 1, 6, 2, 3, 4, 7]
+        assert specs == [{"TPU": 4.0, f"node:{hosts[i]}": 0.001} for i in order]
+        assert executor._stage_host_bundles == [hosts[i] for i in order]
+
+    def test_pipeline_stages_of_one_host_keep_a_bundle_per_stage(
+        self, mock_wait_until_pg_ready, mock_get_ip, mock_platform, mock_ray
+    ):
+        # PP8 x TP4 on the same slice: a stage is one host.
+        mock_platform.ray_device_key = "TPU"
+        hosts = [f"10.0.0.{i}" for i in range(8)]
+        self._pp_cluster(mock_ray, mock_get_ip, hosts, 4)
+
+        _, specs = self._pp_specs(mock_ray, world=32, pp=8)
+
+        assert specs == [{"TPU": 4, "node:10.0.0.0": 0.001}] + [{"TPU": 4}] * 7
+
+    def test_tpu7x_pipeline_stages_of_one_host_are_unchanged(
+        self, mock_wait_until_pg_ready, mock_get_ip, mock_platform, mock_ray
+    ):
+        # v7x 2x2x4: four hosts of eight devices; PP4 x PCP8 stages fit a host.
+        mock_platform.ray_device_key = "TPU"
+        hosts = [f"10.1.0.{i}" for i in range(4)]
+        self._pp_cluster(mock_ray, mock_get_ip, hosts, 8)
+
+        _, specs = self._pp_specs(mock_ray, world=32, pp=4)
+
+        assert specs == [{"TPU": 8, "node:10.1.0.0": 0.001}] + [{"TPU": 8}] * 3
+
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_driver_env_vars",
+        return_value={},
+    )
+    @patch("vllm_torchtpu.executors.ray_distributed_executor_v2.MessageQueue")
+    def test_init_executor_fills_a_stages_hosts_in_plan_order(
+        self,
+        mock_mq,
+        mock_driver_env,
+        mock_wait_until_pg_ready,
+        mock_get_ip,
+        mock_platform,
+        mock_ray,
+        monkeypatch,
+    ):
+        # Four hosts of two devices, PP2 x TP4: each stage spans two hosts of
+        # one group, and its ranks fill them in plan order, not node order.
+        monkeypatch.delenv("VLLM_RAY_BUNDLE_INDICES", raising=False)
+        monkeypatch.delenv("TORCH_TPU_BASE_PORT", raising=False)
+        mock_platform.ray_device_key = "TPU"
+        hosts = [f"10.0.0.{i}" for i in range(4)]
+        groups = dict(zip(hosts, ["g1", "g2", "g1", "g2"]))
+        self._pp_cluster(mock_ray, mock_get_ip, hosts, 2, groups)
+        node_of = {ip: f"n{i}" for i, ip in enumerate(hosts)}
+
+        pg = MagicMock()
+
+        def create_pg(specs, strategy):
+            pg.bundle_specs = specs
+            return pg
+
+        mock_ray.util.placement_group.side_effect = create_pg
+
+        def sorted_by_node(placement_group):
+            bundles = [
+                (i, node_of[ip], ip)
+                for i, spec in enumerate(placement_group.bundle_specs)
+                for ip in [next(k[5:] for k in spec if k.startswith("node:"))]
+            ]
+            return sorted(bundles, key=lambda b: b[1])
+
+        plan = ["10.0.0.0", "10.0.0.2", "10.0.0.1", "10.0.0.3"]
+        rank_hosts = [ip for ip in plan for _ in range(2)]
+        with (
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2.get_bundles_sorted_by_node",
+                side_effect=sorted_by_node,
+            ),
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2.get_tpu_multihost_topology",
+                return_value="2,2,1,2",
+            ),
+        ):
+            self.parallel_config.world_size = 8
+            self.parallel_config.tensor_parallel_size = 4
+            self.parallel_config.pipeline_parallel_size = 2
+            self.parallel_config.local_world_size = 2
+
+            executor = RayDistributedExecutorV2(self.vllm_config)
+            executor.vllm_config = self.vllm_config
+            executor.parallel_config = self.parallel_config
+
+            actors = [MagicMock() for _ in range(8)]
+            mock_remote_class = MagicMock()
+            mock_remote_class.options.return_value.remote.side_effect = actors
+            mock_ray.remote.return_value = mock_remote_class
+            mock_ray.get.side_effect = [
+                [(node_of[ip], [rank % 2]) for rank, ip in enumerate(rank_hosts)],
+                "tcp://10.0.0.0:9000",
+                [None] * 8,
+                [{"status": "READY", "handle": f"h{i}"} for i in range(8)],
+            ]
+
+            executor._init_executor()
+
+        assert pg.bundle_specs == [{"TPU": 2.0, f"node:{ip}": 0.001} for ip in plan]
+        assert [
+            call.kwargs["scheduling_strategy"].placement_group_bundle_index
+            for call in mock_remote_class.options.call_args_list
+        ] == [0, 0, 1, 1, 2, 2, 3, 3]
+        local_ranks = []
+        node_ranks = []
+        for actor in actors:
+            args = actor.initialize_worker.remote.call_args.args
+            local_ranks.append(args[0])
+            node_ranks.append(args[1]["NODE_RANK"])
+        assert local_ranks == [0, 1, 0, 1, 0, 1, 0, 1]
+        assert node_ranks == ["0", "0", "2", "2", "1", "1", "3", "3"]
+        executor.ray_worker_handles = []
+
 
 def test_ray_distributed_executor_bundle_expansion():
     """Verify V1 executor bundle index expansion for host-level and

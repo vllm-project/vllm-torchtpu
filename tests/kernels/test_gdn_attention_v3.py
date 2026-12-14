@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import sys
 from unittest import mock
 
@@ -529,6 +530,151 @@ class GDNStatePipelineRaceTest(parameterized.TestCase):
         finally:
             mosaic_interpret._clear_shared_memory = orig_clear
             pltpu.reset_tpu_interpret_mode_state()
+
+
+class GDNPrefillCheckpointResumeTest(parameterized.TestCase):
+    """CPU interpret-mode check that a prefill resumed from a checkpoint matches."""
+
+    def test_resume_from_page_checkpoint_matches_uninterrupted_prefill(self):
+        """A checkpoint at a 384-token page row restores the uninterrupted run.
+
+        Page-sized prefix hits under PCP resume a prompt from the state a
+        checkpoint exported at a page boundary inside a longer chunk.
+        """
+        n_kq, n_v, d_k, d_v, kernel_size = 1, 2, 128, 128, 4
+        dim = 2 * n_kq * d_k + n_v * d_v
+        num_tokens, page = 400, 384
+        keys = iter(jax.random.split(jax.random.key(20261213), 7))
+
+        def normal(shape, scale, dtype=jnp.bfloat16):
+            value = jax.random.normal(next(keys), shape, dtype=jnp.float32)
+            return (value * scale).astype(dtype)
+
+        qkv = normal((num_tokens, dim), 0.5)
+        b = normal((num_tokens, n_v), 0.5)
+        a = normal((num_tokens, n_v), 0.5)
+        conv_w = normal((dim, 1, kernel_size), 0.3)
+        conv_b = normal((dim,), 0.1)
+        # A slow decay, so the suffix still depends on the restored state.
+        a_log = normal((n_v,), 0.2, jnp.float32) - 4.0
+        dt_bias = normal((n_v,), 0.2, jnp.float32) - 1.0
+
+        def prefill(start, conv, rec, ckpt_offset=None):
+            # Row 0 holds the running state; row 1 receives the checkpoint.
+            ckpt = {}
+            if ckpt_offset is not None:
+                ckpt = dict(
+                    prefill_ckpt_offsets=jnp.array([ckpt_offset], dtype=jnp.int32),
+                    prefill_ckpt_indices=jnp.array([1], dtype=jnp.int32),
+                )
+            (conv, rec), out = wrapper.fused_conv1d_gdn(
+                qkv=qkv[start:],
+                b=b[start:],
+                a=a[start:],
+                states=(conv, rec),
+                conv_weight=conv_w,
+                conv_bias=conv_b,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                query_start_loc=jnp.array([0, num_tokens - start], dtype=jnp.int32),
+                state_indices=jnp.array([0], dtype=jnp.int32),
+                distribution=jnp.array([0, 0, 1], dtype=jnp.int32),
+                seq_lens=jnp.array([num_tokens], dtype=jnp.int32),
+                n_kq=n_kq,
+                n_v=n_v,
+                d_k=d_k,
+                d_v=d_v,
+                kernel_size=kernel_size,
+                decode_tile_size=1,
+                # CPU interpret mode does not support ref.reshape on the C > 1
+                # chunked prefill path.
+                mixed_tile_size=1,
+                **ckpt,
+            )
+            return np.asarray(conv), np.asarray(rec), np.asarray(out, np.float32)
+
+        def zeros():
+            return (
+                jnp.zeros((2, kernel_size - 1, dim), dtype=jnp.float32),
+                jnp.zeros((2, n_v, d_k, d_v), dtype=jnp.float32),
+            )
+
+        with _cpu_interpret_mode():
+            conv_full, rec_full, out_full = prefill(0, *zeros(), ckpt_offset=page)
+            conv_resume, rec_resume, out_resume = prefill(
+                page,
+                jnp.asarray(conv_full[[1, 1]]),
+                jnp.asarray(rec_full[[1, 1]]),
+            )
+            # The same suffix from an empty state, to show the state matters.
+            _, rec_cold, _ = prefill(page, *zeros())
+        # One kernel over the same inputs and state: the runs agree exactly.
+        tol = dict(rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(out_resume, out_full[page:], **tol)
+        np.testing.assert_allclose(rec_resume[0], rec_full[0], **tol)
+        np.testing.assert_allclose(conv_resume[0], conv_full[0], **tol)
+        self.assertGreater(np.abs(rec_cold[0] - rec_full[0]).max(), 1e-1)
+
+
+@contextlib.contextmanager
+def _cpu_interpret_mode():
+    """Runs the GDN v3 kernels in CPU interpret mode.
+
+    Resolves granule_view's BitcastTransform and ReshapeTransform, which CPU
+    interpret mode otherwise rejects (see GDNStatePipelineRaceTest).
+    """
+    mosaic_interpret = sys.modules[pltpu.reset_tpu_interpret_mode_state.__module__]
+    interpret_utils = mosaic_interpret.interpret_utils
+    shared_memory = sys.modules[f"{mosaic_interpret.__package__}.shared_memory"]
+    orig_store = shared_memory.SharedMemory.store_buffer_content
+
+    def _resolve_to_range(transforms):
+        ret, viewed = (), False
+        for t in transforms:
+            if isinstance(t, indexing.NDIndexer):
+                idx = tuple(
+                    interpret_utils._transform_slice_or_index(i) for i in t.indices
+                )
+                if viewed:
+                    full = tuple(slice(0, d, 1) for d in t.shape[-3:])
+                    assert idx[-3:] == full, f"partial-state ref: {idx}"
+                    idx = idx[:-3]
+                ret = interpret_utils._compose_slice_or_index(ret, idx)
+            elif isinstance(
+                t, (state_types.BitcastTransform, state_types.ReshapeTransform)
+            ):
+                if not viewed:
+                    ret, viewed = ret[:-3], True
+            else:
+                raise NotImplementedError(f"unsupported ref transform: {t}")
+        return ret
+
+    def _store_buffer_content(buf_self, key, rnge, value, *args, **kwargs):
+        buff_dtype = buf_self.mem[key].dtype
+        assert value.itemsize == buff_dtype.itemsize, (value.dtype, buff_dtype)
+        return orig_store(buf_self, key, rnge, value.view(buff_dtype), *args, **kwargs)
+
+    mesh = AbstractMesh((), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu"))
+    pltpu.reset_tpu_interpret_mode_state()
+    try:
+        with (
+            use_abstract_mesh(mesh),
+            mock.patch.object(envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", False),
+            mock.patch.object(interpret_utils, "to_range", _resolve_to_range),
+            mock.patch.object(
+                shared_memory.SharedMemory,
+                "store_buffer_content",
+                _store_buffer_content,
+            ),
+            pltpu.force_tpu_interpret_mode(
+                pltpu.InterpretParams(
+                    dma_execution_mode="eager", skip_floating_point_ops=False
+                )
+            ),
+        ):
+            yield
+    finally:
+        pltpu.reset_tpu_interpret_mode_state()
 
 
 class GDNL2NormTest(parameterized.TestCase):

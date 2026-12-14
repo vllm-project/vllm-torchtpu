@@ -175,8 +175,6 @@ class Lockstep:
         self.tables: dict[str, list[int]] = {}
         self._admitted: dict[str, tuple] = {}
         self.content: dict[int, object] = {}
-        # Partial-hit copies: block id -> (request, hit length).
-        self.partial_hit_copies: dict[int, tuple[Request, int]] = {}
         self.stats: Counter = Counter()
 
     def tag(self, request: Request, num_tokens: int) -> object:
@@ -244,7 +242,6 @@ class Lockstep:
                 num_hit,
             )
         assert num_new_tokens > 0
-        num_copies = len(self.mamba._pending_cow_copies)
         new_blocks = self.manager.allocate_slots(
             request,
             num_new_tokens,
@@ -253,9 +250,6 @@ class Lockstep:
             full_sequence_must_fit=must_fit,
         )
         assert new_blocks is not None
-        if admitted is not None and start % self.geometry.block:
-            for _, dest in self.mamba._pending_cow_copies[num_copies:]:
-                self.partial_hit_copies[dest.block_id] = (request, start)
         if admitted is not None:
             self.tables[request_id] = list(
                 self.manager.get_block_ids(request_id)[MAMBA_GROUP]
@@ -333,7 +327,6 @@ class Lockstep:
         writes.append((state_id, self.tag(request, end)))
         for block_id, content in writes:
             self.content[block_id] = content
-            self.partial_hit_copies.pop(block_id, None)
 
     def _classify_unreserved(self, table, state_col, owned) -> None:
         """Counts what the worker table holds at the checkpoint column of a
@@ -356,47 +349,20 @@ class Lockstep:
         for entry in self.mamba.take_pending_boundary_state_offloads():
             request_id, _, block, boundary_tokens = entry
             expected = self.tag(self.requests[request_id], boundary_tokens)
-            if self.content.get(block.block_id) != expected:
-                assert self._is_partial_hit_copy(block.block_id, expected), (
-                    "offload offer over the wrong state",
-                    entry,
-                )
+            assert self.content.get(block.block_id) == expected, (
+                "offload offer over the wrong state",
+                entry,
+            )
         for key, blocks in self.pool.cached_block_hash_to_block._cache.items():
             if get_group_id(key) != MAMBA_GROUP:
                 continue
             for block in (
                 [blocks] if isinstance(blocks, KVCacheBlock) else blocks.values()
             ):
-                expected = get_block_hash(key)
-                if self.content.get(block.block_id) != expected:
-                    assert self._is_partial_hit_copy(block.block_id, expected), (
-                        "prefix-cache entry over the wrong state",
-                        block.block_id,
-                    )
-
-    def _is_partial_hit_copy(self, block_id: int, expected: object) -> bool:
-        """Returns True if a cache mismatch is caused by upstream vLLM keying a
-        partial-hit CoW copy at the next block boundary.
-
-        When hash_block < mamba_block and a request hits mid-block, vLLM copies
-        the hit state into a private block in that column. If an internal
-        checkpoint lets the chunk run past that block boundary without
-        splitting, vLLM 0.32.0 hashes the copy under the boundary key even
-        though the boundary state was never written. It involves neither the
-        checkpoint block nor the scratch blocks under test, so it is counted,
-        not failed.
-        """
-        copy = self.partial_hit_copies.get(block_id)
-        if copy is None:
-            return False
-        request, start = copy
-        boundary = (start // self.geometry.block + 1) * self.geometry.block
-        if self.content.get(block_id) != self.tag(request, start) or (
-            expected != self.tag(request, boundary)
-        ):
-            return False
-        self.stats["upstream: partial-hit copy keyed at its block boundary"] += 1
-        return True
+                assert self.content.get(block.block_id) == get_block_hash(key), (
+                    "prefix-cache entry over the wrong state",
+                    block.block_id,
+                )
 
 
 def run_scenario(lockstep: Lockstep, seed: int) -> None:
