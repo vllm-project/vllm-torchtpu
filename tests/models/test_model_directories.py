@@ -195,6 +195,9 @@ def test_register_layers_runs_model_directories_after_register_models(
     # register_layers() is the plugin entry; directories must run after the
     # central register_models() so a directory's registration wins.
     calls: list[str] = []
+    # model_dirs points models.__path__ at tmp_path only, so stub plugin_load
+    # patches that import real model-directory modules.
+    monkeypatch.setattr(layers.patch_registry, "apply", lambda _stage: None)
     monkeypatch.setattr(layers, "register_models", lambda: calls.append("central"))
     monkeypatch.setattr(layers, "register_tokenizers", lambda: None)
     model_dirs(

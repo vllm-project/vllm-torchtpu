@@ -343,7 +343,7 @@ def test_fp8_all_gather_alone_claims_the_collectives():
 
 
 def _run_with_fp8_all_gather(
-    hidden_states, *, group, chunk_size=0, fp8_all_gather=True
+    hidden_states, *, group, chunk_size=0, fp8_all_gather=True, w1=None
 ):
     """Drive pipelined_fused_moe_gmm with an identity kernel.
 
@@ -378,7 +378,7 @@ def _run_with_fp8_all_gather(
     ):
         out = pipelined_fused_moe_gmm(
             hidden_states=hidden_states,
-            w1=torch.empty(0),
+            w1=torch.empty(0) if w1 is None else w1,
             w2=torch.empty(0),
             w1_scale=None,
             w2_scale=None,
@@ -491,6 +491,50 @@ def test_fp8_all_gather_off_leaves_the_gather_in_full_width():
     assert [c[2] for c in group.call_log if c[0] == "all_gather"][0] is torch.bfloat16
     assert calls[0]["hidden_states"].dtype is torch.bfloat16
     assert torch.equal(out, hidden_states)
+
+
+@pytest.mark.parametrize("chunk_size", [0, 128])
+def test_fp8_all_gather_keeps_bf16_for_fp4_weights(chunk_size):
+    """DP 4 with native fp4 experts (W4A16): gmm keeps bf16 activations for
+    them, so the gather must not round the rows to fp8 either, in the
+    single-chunk and the pipelined path. Control: fp8 weights take the int8
+    wire."""
+    hidden_states = torch.randn(64, 512, dtype=torch.bfloat16)
+    w1_fp4 = torch.empty((2, 512, 8), dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+
+    group = _MockCollectiveGroup(world_size=4, rank=0)
+    with patch("vllm_torchtpu.layers.adapter.pipelined_fused_moe.logger") as logger:
+        out, calls = _run_with_fp8_all_gather(
+            hidden_states, group=group, chunk_size=chunk_size, w1=w1_fp4
+        )
+    # The skip is logged once per layer call (info_once dedups per process).
+    skips = [
+        c
+        for c in logger.info_once.call_args_list
+        if "TPU_MOE_FP8_ALL_GATHER=1 is skipped" in c.args[0]
+    ]
+    assert len(skips) == 1 and skips[0].args[1:] == ("DP", 4)
+    gathered = [c[2] for c in group.call_log if c[0] == "all_gather"]
+    assert torch.int8 not in gathered and gathered[0] is torch.bfloat16
+    assert all(c["hidden_states"].dtype is torch.bfloat16 for c in calls)
+    assert torch.equal(out, hidden_states)
+
+    control = _MockCollectiveGroup(world_size=4, rank=0)
+    with patch(
+        "vllm_torchtpu.layers.adapter.pipelined_fused_moe.logger"
+    ) as control_logger:
+        _run_with_fp8_all_gather(
+            hidden_states,
+            group=control,
+            chunk_size=chunk_size,
+            w1=torch.empty((2, 512, 16), dtype=torch.float8_e4m3fn),
+        )
+    assert not [
+        c
+        for c in control_logger.info_once.call_args_list
+        if "TPU_MOE_FP8_ALL_GATHER=1 is skipped" in c.args[0]
+    ]
+    assert torch.int8 in [c[2] for c in control.call_log if c[0] == "all_gather"]
 
 
 class TestMoEForwardPrecisionBranches:

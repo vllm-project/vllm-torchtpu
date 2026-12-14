@@ -402,7 +402,7 @@ def test_warmup_pinning_steps_aside_for_this_bind(monkeypatch, numa_bind_on, pin
     applied = []
     monkeypatch.setattr(cpu_pinning, "apply", lambda *args: applied.append(args))
     worker = SimpleNamespace(
-        model_runner=SimpleNamespace(capture_model=lambda: None),
+        model_runner=SimpleNamespace(capture_model=lambda: None, _megakernel=None),
         compilation_config=SimpleNamespace(compilation_time=0.0),
         speculative_config=None,
         vllm_config=SimpleNamespace(
