@@ -66,9 +66,13 @@ def _differing(a, b):
     return [int(jnp.sum(bits(x) != bits(y))) for x, y in zip(a, b)]
 
 
-def _kernel(emit_y, *args, **kw):
+def _kernel(emit_y, *args, flat_scale=False, **kw):
     """rms_norm_quant's outputs in `_served`'s order; without y, (y_q, scale)."""
-    y, y_q, scale = rms_norm_quant(*args, eps=EPS, emit_y=emit_y, **kw)
+    y, y_q, scale = rms_norm_quant(
+        *args, eps=EPS, emit_y=emit_y, flat_scale=flat_scale, **kw
+    )
+    if flat_scale:
+        scale = scale.reshape(-1, 1)
     return (y, y_q, scale) if emit_y else (y_q, scale)
 
 
@@ -77,14 +81,14 @@ def _want(emit_y, outs):
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("emit_y", [True, False])
+@pytest.mark.parametrize("emit_y,flat_scale", [(True, False), (False, True)])
 @pytest.mark.parametrize("tokens", [512, 1024, 2048, 2560, 3072, 3584, 4096])
-def test_bitwise_served_graph_glm52(tokens, emit_y):
+def test_bitwise_served_graph_glm52(tokens, emit_y, flat_scale):
     if not _on_tpu():
         pytest.skip("needs a TPU")
     qkv, w = _operands(tokens, seed=tokens)
     want = _want(emit_y, _served_jit(_served, qkv, w))
-    got = _served_jit(lambda q, v: _kernel(emit_y, q, v), qkv, w)
+    got = _served_jit(lambda q, v: _kernel(emit_y, q, v, flat_scale=flat_scale), qkv, w)
     assert _differing(got, want) == [0] * len(want)
 
 
@@ -103,15 +107,18 @@ def test_one_ulp_off_is_caught():
     assert _differing(got, want)[0] > 0
 
 
-@pytest.mark.parametrize("emit_y", [True, False])
+@pytest.mark.parametrize("emit_y,flat_scale", [(True, False), (False, True)])
 @pytest.mark.parametrize("tokens", [256, 512, 1024])
-def test_interpret_matches_served_graph(tokens, emit_y):
+def test_interpret_matches_served_graph(tokens, emit_y, flat_scale):
     if _on_tpu():
         pytest.skip("interpret mode is a host-only check")
     qkv, w = _operands(tokens, seed=tokens)
     inv = _served_jit(_inv_rms, qkv)
     want = _want(emit_y, _served_jit(_served, qkv, w, inv))
     got = _served_jit(
-        lambda q, v, i: _kernel(emit_y, q, v, i, interpret=True), qkv, w, inv
+        lambda q, v, i: _kernel(emit_y, q, v, i, flat_scale=flat_scale, interpret=True),
+        qkv,
+        w,
+        inv,
     )
     assert _differing(got, want) == [0] * len(want)

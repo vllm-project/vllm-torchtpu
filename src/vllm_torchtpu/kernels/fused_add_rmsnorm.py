@@ -869,19 +869,28 @@ def _xla_order_inv_rms(x_ref, inv_ref, eps: float, slice_rows: int) -> None:
 
 
 def _sliced_norm_quant_kernel(
-    *refs, eps: float, emit_y: bool, q_max: float, slice_rows: int, has_inv: bool
+    *refs,
+    eps: float,
+    emit_y: bool,
+    q_max: float,
+    slice_rows: int,
+    has_inv: bool,
+    flat_scale: bool,
 ):
     """``_sliced_quant_kernel`` without a residual: ``rms_norm`` of the row
     block, then ``quantize_block`` of its bf16 ``y``. With ``has_inv`` the
     row's ``rsqrt(mean(x^2) + eps)`` is an input, else ``_xla_order_inv_rms``.
     The scale is written to every lane of its row (``s_ref`` is ``[rows, 1]``
-    or lane-dense)."""
+    or lane-dense), or with ``flat_scale`` as ``_store_row_scale`` lays it."""
     x_ref, w_ref = refs[:2]
     n_in = 3 if has_inv else 2
     if emit_y:
         y_ref, q_ref, s_ref, *scratch = refs[n_in:]
     else:
         q_ref, s_ref, y_ref, *scratch = refs[n_in:]
+    out_s_ref = s_ref
+    if flat_scale:
+        s_ref = scratch.pop()
     if has_inv:
         inv_ref = refs[2]
     else:
@@ -914,6 +923,8 @@ def _sliced_norm_quant_kernel(
             )
 
     _for_each_slice(x_ref.shape[0], slice_rows, body)
+    if flat_scale:
+        _store_row_scale(out_s_ref, s_ref[...])
 
 
 def supports_norm_quant(
@@ -935,6 +946,7 @@ def supports_norm_quant(
         "quant_dtype",
         "emit_y",
         "scale_lanes",
+        "flat_scale",
         "block_rows",
         "slice_rows",
         "interpret",
@@ -949,6 +961,7 @@ def rms_norm_quant(
     quant_dtype=jnp.float8_e4m3fn,
     emit_y: bool = False,
     scale_lanes: int = 1,
+    flat_scale: bool = False,
     block_rows: int = DEFAULT_BLOCK_ROWS,
     slice_rows: int = SLICE_ROWS,
     interpret: bool = False,
@@ -961,6 +974,9 @@ def rms_norm_quant(
     Returns ``(y | None, y_q [rows, hidden], scale f32 [rows, scale_lanes])``,
     bit for bit ``quantize_tensor(reference(x[:, :hidden], None, weight,
     eps), quant_dtype)`` with the scale repeated across ``scale_lanes``.
+    With ``flat_scale`` the scale is ``[rows]``, stored lane-dense
+    (``_store_row_scale``): a consumer that broadcasts it reads no padded
+    ``[rows, 1]`` tiles.
     """
     rows, cols = x.shape
     hidden = weight.shape[0]
@@ -971,11 +987,20 @@ def rms_norm_quant(
     _check_slices(block_rows, slice_rows)
     q_max = float(jnp.finfo(quant_dtype).max)
     row_spec = pl.BlockSpec((block_rows, hidden), lambda i: (i, 0))
+    if flat_scale:
+        if block_rows % SCALE_LANES:
+            raise ValueError(f"flat_scale needs {block_rows=} % {SCALE_LANES}")
+        scale_rows = block_rows // SCALE_LANES
+        s_shape = (rows // block_rows, scale_rows, SCALE_LANES)
+        s_spec = pl.BlockSpec((1, scale_rows, SCALE_LANES), lambda i: (i, 0, 0))
+    else:
+        s_shape = (rows, scale_lanes)
+        s_spec = pl.BlockSpec((block_rows, scale_lanes), lambda i: (i, 0))
     out_shape = [
         jax.ShapeDtypeStruct((rows, hidden), quant_dtype),
-        jax.ShapeDtypeStruct((rows, scale_lanes), jnp.float32),
+        jax.ShapeDtypeStruct(s_shape, jnp.float32),
     ]
-    out_specs = [row_spec, pl.BlockSpec((block_rows, scale_lanes), lambda i: (i, 0))]
+    out_specs = [row_spec, s_spec]
     scratch_shapes = []
     if emit_y:
         out_shape.insert(0, jax.ShapeDtypeStruct((rows, hidden), x.dtype))
@@ -984,6 +1009,8 @@ def rms_norm_quant(
         scratch_shapes.append(pltpu.VMEM((slice_rows, hidden), x.dtype))
     if inv_rms is None:
         scratch_shapes.append(pltpu.VMEM((block_rows, 1), jnp.float32))
+    if flat_scale:
+        scratch_shapes.append(pltpu.VMEM((block_rows, SCALE_LANES), jnp.float32))
     in_specs = [row_spec, pl.BlockSpec((1, hidden), lambda i: (0, 0))]
     args = [x, weight.reshape(1, hidden)]
     if inv_rms is not None:
@@ -999,6 +1026,7 @@ def rms_norm_quant(
             q_max=q_max,
             slice_rows=slice_rows,
             has_inv=inv_rms is not None,
+            flat_scale=flat_scale,
         ),
         grid=(rows // block_rows,),
         in_specs=in_specs,
@@ -1009,9 +1037,12 @@ def rms_norm_quant(
             dimension_semantics=("parallel",),
             vmem_limit_bytes=vmem_limit,
         ),
-        name=f"rmsnorm_quant_y{int(emit_y)}_b{block_rows}_h{hidden}_l{scale_lanes}",
+        name=f"rmsnorm_quant_y{int(emit_y)}_b{block_rows}_h{hidden}_"
+        + ("flat" if flat_scale else f"l{scale_lanes}"),
         interpret=interpret,
     )(*args)
+    if flat_scale:
+        outs = [*outs[:-1], outs[-1].reshape(rows)]
     if emit_y:
         return outs[0], outs[1], outs[2]
     return None, outs[0], outs[1]

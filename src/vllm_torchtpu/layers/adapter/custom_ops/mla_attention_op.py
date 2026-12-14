@@ -315,7 +315,7 @@ def _prequant_qb_absorb_rope(
     rope_tab: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
     """`_standalone_fused_qb_absorb_rope_jax` from q_c's fp8 rows and their
-    `[T, 1]` scale."""
+    per-row scale, `[T, 1]` or `[T]`."""
     from vllm_torchtpu.kernels.mla.absorb_q import (
         can_use_fused_qb_absorb,
         fused_qb_absorb,
@@ -327,7 +327,9 @@ def _prequant_qb_absorb_rope(
     w_uk_bf16 = w_uk_t.astype(jnp.bfloat16)
     if can_use_fused_qb_absorb(q_q, q_scale, w_qb, s_qb, w_uk_bf16):
         return fused_qb_absorb(q_q, q_scale, w_qb, s_qb, w_uk_bf16, rope_tab=rope_tab)
-    q_proj = xla_prequantized_matmul(q_q, q_scale, w_qb, s_qb, jnp.bfloat16)
+    q_proj = xla_prequantized_matmul(
+        q_q, q_scale.reshape(-1, 1), w_qb, s_qb, jnp.bfloat16
+    )
     return absorb_q_rope(q_proj, w_uk_bf16, rope_tab)
 
 
@@ -374,7 +376,7 @@ def _qa_norm_qb_absorb_rope_op(eps: float) -> Any:
         rope_tab: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
         _, q_q, q_scale = fused_add_rmsnorm.rms_norm_quant(
-            qkv, qa_weight, eps=eps, quant_dtype=w_qb.dtype
+            qkv, qa_weight, eps=eps, quant_dtype=w_qb.dtype, flat_scale=True
         )
         return _prequant_qb_absorb_rope(q_q, q_scale, w_qb, s_qb, w_uk_t, rope_tab)
 
