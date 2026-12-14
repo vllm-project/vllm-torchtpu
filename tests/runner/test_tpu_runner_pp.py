@@ -406,6 +406,7 @@ class TestBufferedForwardRows:
                 max_num_batched_tokens=256,
             )
         )
+        runner.sequence_layout_planner = None
         assert runner._pp_forward_rows(scheduler_output) == [16]
         runner._dp_target_bucket = 64
         assert runner._pp_forward_rows(scheduler_output) == [64]
@@ -421,6 +422,7 @@ class TestBufferedForwardRows:
                 max_num_batched_tokens=256,
             )
         )
+        multi_runner.sequence_layout_planner = None
         assert multi_runner._pp_forward_rows(multi_scheduler_output) == [16, 32]
         multi_runner._dp_target_bucket = 64
         assert multi_runner._pp_forward_rows(multi_scheduler_output) == [64, 64]

@@ -24,6 +24,9 @@ from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
     make_proposer,
 )
+from vllm_torchtpu.layers.core.sequence_layout import (
+    PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
     _async_draft_seed_impl,
     _async_seed_inputs_impl,
@@ -154,3 +157,53 @@ def test_precompile_draft_seed_uses_global_buckets_under_pcp_manager(
     proposer._precompile_draft_seed()
 
     assert seen == expected
+
+
+@pytest.mark.parametrize("use_pcp_manager", [True, False])
+def test_build_dp_dummy_draft_sets_sequence_layout_descriptor(use_pcp_manager: bool):
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    prepare_calls = []
+
+    def fake_prepare_dummy(*, num_tokens, num_reqs, kv_cache_initialized):
+        prepare_calls.append((num_tokens, num_reqs, kv_cache_initialized))
+        return SimpleNamespace(descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR)
+
+    pcp_manager = (
+        SimpleNamespace(
+            sequence_layout_descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
+        )
+        if use_pcp_manager
+        else None
+    )
+    proposer.runner = SimpleNamespace(
+        _dp_target_bucket=64,
+        _dp_step_max_reqs=16,
+        num_reqs_max_model_len=16,
+        max_num_reqs=16,
+        num_tokens_paddings=[16, 32, 64],
+        device=torch.device("cpu"),
+        _hidden_states_dtype=torch.float32,
+        uses_mrope=False,
+        pcp_manager=pcp_manager,
+        kv_cache_config=None,
+        sequence_layout_planner=(
+            None
+            if use_pcp_manager
+            else SimpleNamespace(prepare_dummy=fake_prepare_dummy)
+        ),
+        _dp_lockstep_enabled=lambda: True,
+    )
+    proposer.draft_model = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=8),
+        target_hidden_size=8,
+        model=SimpleNamespace(use_aux_hidden_state=False),
+    )
+
+    dummy = proposer._build_dp_dummy_draft()
+
+    assert (
+        dummy.chunk.attn_ctx.sequence_layout_descriptor
+        == PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
+    )
+    expected_calls = [] if use_pcp_manager else [(64, 16, False)]
+    assert prepare_calls == expected_calls

@@ -64,7 +64,7 @@ def round_up_to_bucket(paddings: list[int] | tuple[int, ...], value: int) -> int
     index = bisect.bisect_left(paddings, value)
     if index >= len(paddings):
         raise ValueError(
-            "PCP local token count exceeds the runner's largest compile bucket: "
+            "PCP local token count exceeds the runner's max compile bucket: "
             f"required_tokens={value} "
             f"max_compile_bucket={paddings[-1] if paddings else None}."
         )
@@ -343,8 +343,12 @@ class PcpShardingPlan(ABC):
     ) -> int | None:
         idx = int(request_major_index)
         if self.request_major_to_local is not None:
-            if not 0 <= idx < self.request_major_to_local.shape[0]:
-                return None
+            num_tokens = self.request_major_to_local.shape[0]
+            if not 0 <= idx < num_tokens:
+                raise IndexError(
+                    f"request_major_index {idx} out of range for chunk of "
+                    f"{num_tokens} tokens."
+                )
             local = int(self.request_major_to_local[idx])
             return None if local < 0 else local
         start, stop = self.token_slice.start, self.token_slice.stop

@@ -54,6 +54,9 @@ from vllm_torchtpu.spec_decode.utils import (
 )
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
+if TYPE_CHECKING:
+    from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutDescriptor
+
 # Sentinel for rejected / padding slots in the rejection-sampler output (and the
 # async substitution tensors). Matches RejectionSampler.PLACEHOLDER_TOKEN_ID and
 # the async runner's INVALID_TOKEN_ID.
@@ -2295,25 +2298,24 @@ class Eagle3Proposer:
                 synchronize_tensors(out)
                 logger.info("  -- drafter combine num_tokens: %d", num_tokens)
 
+    def _seed_token_paddings(self) -> list[int]:
+        runner = self.runner
+        pcp_manager = runner.pcp_manager
+        if pcp_manager is not None:
+            pcp_size = pcp_manager.sharding_plan.pcp_size
+            return [int(t) * pcp_size for t in runner.num_tokens_paddings]
+        return list(runner.num_tokens_paddings)
+
     def _precompile_draft_seed(self) -> None:
         runner = self.runner
-        # input_ids length = first-pass token bucket (global length under
-        # PcpManager, where _prepare_inputs pads request_major_input_ids to
-        # local_padded * pcp_size); index length = p = pad(num_reqs), bounded
-        # by the loop bucket pad(max_num_reqs). Mirror the bucket selection in
-        # _precompile_compute_logits so every sync first-pass (T, p) shape-key
-        # is a startup cache hit.
+        # T is the global bucket (local bucket * pcp_size under PcpManager);
+        # index length p stays bounded by the loop bucket pad(max_num_reqs).
         max_loop_bucket = self._max_loop_bucket()
         idx_sizes = sorted(
             set(runner.num_reqs_paddings)
             | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
         )
-        pcp_manager = runner.pcp_manager
-        seed_token_paddings = (
-            [t * pcp_manager.sharding_plan.pcp_size for t in runner.num_tokens_paddings]
-            if pcp_manager is not None
-            else runner.num_tokens_paddings
-        )
+        seed_token_paddings = self._seed_token_paddings()
         with runner._precompile_timed("drafter seed_input_ids"):
             for T in seed_token_paddings:
                 for p in idx_sizes:
@@ -2380,6 +2382,19 @@ class Eagle3Proposer:
         # collectives have fired before it moves on.
         synchronize_tensors(toks)
 
+    def _dp_dummy_sequence_layout_descriptor(
+        self, *, bucket: int, num_reqs: int
+    ) -> SequenceLayoutDescriptor:
+        runner = self.runner
+        if runner.pcp_manager is not None:
+            return runner.pcp_manager.sequence_layout_descriptor
+        assert runner.sequence_layout_planner is not None
+        return runner.sequence_layout_planner.prepare_dummy(
+            num_tokens=bucket,
+            num_reqs=num_reqs,
+            kv_cache_initialized=runner.kv_cache_config is not None,
+        ).descriptor
+
     def _build_dp_dummy_draft(self) -> _DpDummyDraft:
         """Inputs for EP-DP padding chunks at the step's coordinated shapes,
         shared by every padding chunk and draft step."""
@@ -2409,15 +2424,9 @@ class Eagle3Proposer:
 
         actual_num_reqs = min(bucket, num_reqs)
         qsl_np = np.arange(num_reqs + 1, dtype=np.int32)
-        if runner.pcp_manager is not None:
-            sequence_layout_descriptor = runner.pcp_manager.sequence_layout_descriptor
-        else:
-            assert runner.sequence_layout_planner is not None
-            sequence_layout_descriptor = runner.sequence_layout_planner.prepare_dummy(
-                num_tokens=bucket,
-                num_reqs=num_reqs,
-                kv_cache_initialized=runner.kv_cache_config is not None,
-            ).descriptor
+        sequence_layout_descriptor = self._dp_dummy_sequence_layout_descriptor(
+            bucket=bucket, num_reqs=num_reqs
+        )
         attn_ctx = AttentionMetadataBuilderContext(
             num_reqs=num_reqs,
             start_index=0,

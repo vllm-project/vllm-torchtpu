@@ -19,6 +19,7 @@ of `cp_kv_cache_interleave_size` tokens for streamed PCP attention and GDN.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -32,9 +33,6 @@ from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.kernel import (
 )
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
     apply_pcp_rank_major_token_order as _apply_pcp_rank_major_token_order,
-)
-from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
-    build_pcp_logits_indices as _build_pcp_logits_indices,
 )
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
     pcp_local_token_counts,
@@ -62,11 +60,19 @@ logger = init_logger(__name__)
 
 
 @dataclass(frozen=True)
+class InterleavedPcpChunkSizing:
+    token_owner_starts: np.ndarray
+    local_counts: np.ndarray
+    local_required_tokens: int
+    local_padded_tokens: int | None
+    global_padded_tokens: int | None
+
+
+@dataclass(frozen=True)
 class _ChunkTokenCounts:
     q_lens: np.ndarray
     absolute_query_starts: np.ndarray
-    token_owner_starts: np.ndarray
-    local_counts: np.ndarray
+    sizing: InterleavedPcpChunkSizing
     local_padded_tokens: int
 
 
@@ -121,6 +127,66 @@ def _debug_pcp_layout_window(
     }
 
 
+def crosses_prompt_decode_boundary(
+    computed_tokens: int,
+    scheduled_tokens: int,
+    prompt_tokens: int,
+) -> bool:
+    return (
+        scheduled_tokens > 0
+        and computed_tokens < prompt_tokens
+        and computed_tokens + scheduled_tokens > prompt_tokens
+    )
+
+
+def size_interleaved_pcp_chunk(
+    q_lens: np.ndarray,
+    *,
+    pcp_size: int,
+    interleave_size: int,
+    num_tokens_paddings: Sequence[int] | None,
+    max_num_tokens: int | None,
+    dp_target_bucket: int | None,
+) -> InterleavedPcpChunkSizing:
+    """Compute PCP owner starts, rank-local counts, and bucketed token length."""
+    if np.any(q_lens <= 0):
+        raise NotImplementedError(
+            "PCP streaming requires scheduled query tokens for every "
+            "request in the chunk."
+        )
+    token_owner_starts = np.zeros(q_lens.shape, dtype=np.int64)
+    if q_lens.size > 1:
+        np.cumsum(q_lens[:-1], dtype=np.int64, out=token_owner_starts[1:])
+    local_counts = pcp_local_token_counts(
+        q_lens,
+        pcp_size,
+        interleave_size,
+        token_owner_start_offsets_per_req=token_owner_starts,
+    )
+    local_required_tokens = int(local_counts.max(initial=0))
+    local_padded_tokens = None
+    global_padded_tokens = None
+    if num_tokens_paddings is not None:
+        paddings = sorted(int(padding) for padding in num_tokens_paddings)
+        local_padded_tokens = round_up_to_bucket(paddings, local_required_tokens)
+        if dp_target_bucket is not None and dp_target_bucket > local_padded_tokens:
+            local_padded_tokens = int(dp_target_bucket)
+        if max_num_tokens is not None and local_padded_tokens > int(max_num_tokens):
+            raise ValueError(
+                "PCP local padded token length exceeds runner max token "
+                f"buffer: {local_padded_tokens=} "
+                f"max_num_tokens={int(max_num_tokens)}."
+            )
+        global_padded_tokens = local_padded_tokens * pcp_size
+    return InterleavedPcpChunkSizing(
+        token_owner_starts=token_owner_starts,
+        local_counts=local_counts,
+        local_required_tokens=local_required_tokens,
+        local_padded_tokens=local_padded_tokens,
+        global_padded_tokens=global_padded_tokens,
+    )
+
+
 def pack_interleaved_pcp_chunk(
     *,
     runner: Any,
@@ -163,13 +229,9 @@ def pack_interleaved_pcp_chunk(
     local_end = local_start + local_padded_tokens
     local_token_slice = slice(local_start, local_end)
 
-    pcp_logits_indices = _build_pcp_logits_indices(
-        q_lens,
-        pcp_size,
-        interleave_size,
-        padded_total_num_scheduled_tokens,
-        token_owner_start_offsets_per_req=token_owner_starts,
-    ).astype(np.int32)
+    pcp_logits_indices = request_major_to_packed[
+        np.cumsum(q_lens, dtype=np.int64) - 1
+    ].astype(np.int32)
     num_chunk_reqs = int(q_lens.size)
     logits_indices_cpu = torch.full(
         (padded_num_reqs,), -1, dtype=torch.int32, device="cpu"
@@ -316,13 +378,12 @@ class InterleavedPcpShardingPlan(PcpShardingPlan):
             computed_tokens = int(input_batch.num_computed_tokens_cpu[req_index])
             q_lens_list.append(scheduled_tokens)
             absolute_query_starts_list.append(computed_tokens)
-            if scheduled_tokens > 0:
-                prompt_tokens = int(input_batch.num_prompt_tokens[req_index])
-                if (
-                    computed_tokens < prompt_tokens
-                    and computed_tokens + scheduled_tokens > prompt_tokens
-                ):
-                    crosses_boundary = True
+            if crosses_prompt_decode_boundary(
+                computed_tokens,
+                scheduled_tokens,
+                int(input_batch.num_prompt_tokens[req_index]),
+            ):
+                crosses_boundary = True
 
         if not q_lens_list or not any(n > 0 for n in q_lens_list):
             return None
@@ -332,44 +393,22 @@ class InterleavedPcpShardingPlan(PcpShardingPlan):
                 "boundary-crossing schedules yet."
             )
 
-        if any(n <= 0 for n in q_lens_list):
-            raise NotImplementedError(
-                "PCP streaming requires scheduled query tokens for every "
-                "request in the chunk."
-            )
-
         q_lens = np.asarray(q_lens_list, dtype=np.int32)
         absolute_query_starts = np.asarray(absolute_query_starts_list, dtype=np.int64)
-        token_owner_starts = np.zeros(q_lens.shape, dtype=np.int64)
-        if q_lens.size > 1:
-            np.cumsum(q_lens[:-1], dtype=np.int64, out=token_owner_starts[1:])
-        local_counts = pcp_local_token_counts(
+        sizing = size_interleaved_pcp_chunk(
             q_lens,
-            self.pcp_size,
-            self.interleave_size,
-            token_owner_start_offsets_per_req=token_owner_starts,
+            pcp_size=self.pcp_size,
+            interleave_size=self.interleave_size,
+            num_tokens_paddings=runner.num_tokens_paddings,
+            max_num_tokens=runner.max_num_tokens,
+            dp_target_bucket=runner._dp_target_bucket,
         )
-        local_required_tokens = int(local_counts.max(initial=0))
-        local_padded_tokens = round_up_to_bucket(
-            runner.num_tokens_paddings, local_required_tokens
-        )
-        dp_target_bucket = runner._dp_target_bucket
-        if dp_target_bucket is not None and dp_target_bucket > local_padded_tokens:
-            local_padded_tokens = int(dp_target_bucket)
-        if runner.max_num_tokens is not None and local_padded_tokens > int(
-            runner.max_num_tokens
-        ):
-            raise ValueError(
-                "PCP local padded token length exceeds runner max token "
-                f"buffer: {local_padded_tokens=} "
-                f"max_num_tokens={int(runner.max_num_tokens)}."
-            )
+        assert sizing.local_padded_tokens is not None
         return _ChunkTokenCounts(
             q_lens=q_lens,
             absolute_query_starts=absolute_query_starts,
-            token_owner_starts=token_owner_starts,
-            local_counts=local_counts,
-            local_padded_tokens=local_padded_tokens,
+            sizing=sizing,
+            local_padded_tokens=sizing.local_padded_tokens,
         )
 
     def chunk_local_padded_num_tokens(
@@ -444,9 +483,9 @@ class InterleavedPcpShardingPlan(PcpShardingPlan):
             pcp_rank=self.pcp_rank,
             interleave_size=self.interleave_size,
             local_padded_tokens=local_padded_tokens,
-            token_owner_starts=chunk.token_owner_starts,
+            token_owner_starts=chunk.sizing.token_owner_starts,
             absolute_query_starts=chunk.absolute_query_starts,
-            local_counts=chunk.local_counts,
+            local_counts=chunk.sizing.local_counts,
             padded_num_reqs=padded_num_reqs,
         )
 

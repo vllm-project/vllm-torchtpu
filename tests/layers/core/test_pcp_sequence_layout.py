@@ -26,7 +26,6 @@ from tests.runner.runner_input_test_utils import (
     _scheduler_output as _runner_scheduler_output,
 )
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
-    build_pcp_logits_indices,
     build_pcp_rank_major_token_order,
 )
 from vllm_torchtpu.layers.core.pcp_sequence_layout import (
@@ -284,18 +283,6 @@ def test_batch_flat_owner_is_independent_from_request_absolute_position():
     np.testing.assert_array_equal(token_order[:16], np.arange(16))
     np.testing.assert_array_equal(token_order[16:], np.full(16, -1))
     np.testing.assert_array_equal(inverse_order, np.arange(16))
-    np.testing.assert_array_equal(
-        build_pcp_logits_indices(
-            [16],
-            pcp_size=2,
-            interleave_size=16,
-            padded_num_tokens=32,
-            token_owner_start_offsets_per_req=(
-                decision.token_owner_start_offsets_per_req
-            ),
-        ),
-        np.asarray([15]),
-    )
 
 
 @pytest.mark.parametrize(

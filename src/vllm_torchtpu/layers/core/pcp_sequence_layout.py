@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -28,14 +28,10 @@ from vllm_torchtpu.distributed.pcp import get_pcp_rank as _get_native_pcp_rank
 from vllm_torchtpu.distributed.pcp import (
     get_pcp_world_size as _get_native_pcp_world_size,
 )
-from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
-    pcp_local_token_counts,
-)
 from vllm_torchtpu.layers.core.sequence_layout import (
     PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
     AllSequenceLayoutPlanner,
     SequenceLayoutPlan,
-    _first_ge,
 )
 
 
@@ -61,10 +57,13 @@ class PcpRequestSpan:
 
     @property
     def crosses_prompt_boundary(self) -> bool:
-        return (
-            self.scheduled_tokens > 0
-            and self.computed_tokens < self.prompt_tokens
-            and self.computed_tokens + self.scheduled_tokens > self.prompt_tokens
+        # Deferred so that importing layers.core does not load runner.pcp.
+        from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
+            crosses_prompt_decode_boundary,
+        )
+
+        return crosses_prompt_decode_boundary(
+            self.computed_tokens, self.scheduled_tokens, self.prompt_tokens
         )
 
 
@@ -253,11 +252,10 @@ class PcpSequenceLayoutEligibility:
         max_num_tokens: int | None,
         dp_target_bucket: int | None,
     ) -> PcpSequenceLayoutDecision:
-        if any(span.scheduled_tokens <= 0 for span in spans):
-            raise NotImplementedError(
-                "PCP streaming requires scheduled query tokens for every "
-                "request in the chunk."
-            )
+        # Deferred so that importing layers.core does not load runner.pcp.
+        from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
+            size_interleaved_pcp_chunk,
+        )
 
         q_block_size = _get_pcp_streaming_q_block_size()
         if q_block_size % self.interleave_size != 0:
@@ -272,35 +270,15 @@ class PcpSequenceLayoutEligibility:
         absolute_query_starts = np.asarray(
             [span.absolute_query_start for span in spans], dtype=np.int64
         )
-        # Assign the current batch's request-major query rows as one flat token
-        # stream. This is exactly query_start_loc[:-1]: ownership is local to
-        # this runner chunk, while attention positions and KV-cache slots keep
-        # using the independent request-absolute coordinates above.
-        token_owner_starts = np.zeros(q_lens.shape, dtype=np.int64)
-        if q_lens.size > 1:
-            np.cumsum(q_lens[:-1], dtype=np.int64, out=token_owner_starts[1:])
-        local_counts = pcp_local_token_counts(
+        # Ownership is local to this chunk, unlike request-absolute query starts.
+        sizing = size_interleaved_pcp_chunk(
             q_lens,
-            self.pcp_size,
-            self.interleave_size,
-            token_owner_start_offsets_per_req=token_owner_starts,
+            pcp_size=self.pcp_size,
+            interleave_size=self.interleave_size,
+            num_tokens_paddings=num_tokens_paddings,
+            max_num_tokens=max_num_tokens,
+            dp_target_bucket=dp_target_bucket,
         )
-        local_required_tokens = int(local_counts.max(initial=0))
-
-        local_padded_tokens = None
-        global_padded_tokens = None
-        if num_tokens_paddings is not None:
-            paddings = sorted(int(padding) for padding in num_tokens_paddings)
-            local_padded_tokens = _first_ge(paddings, local_required_tokens)
-            if dp_target_bucket is not None and dp_target_bucket > local_padded_tokens:
-                local_padded_tokens = int(dp_target_bucket)
-            if max_num_tokens is not None and local_padded_tokens > int(max_num_tokens):
-                raise ValueError(
-                    "PCP local padded token length exceeds runner max token "
-                    f"buffer: {local_padded_tokens=} "
-                    f"max_num_tokens={int(max_num_tokens)}."
-                )
-            global_padded_tokens = local_padded_tokens * self.pcp_size
 
         return PcpSequenceLayoutDecision(
             mode=PcpSequenceLayoutMode.STREAMING,
@@ -309,11 +287,11 @@ class PcpSequenceLayoutEligibility:
             interleave_size=self.interleave_size,
             pcp_alignment=None,
             absolute_query_start_offsets_per_req=absolute_query_starts,
-            token_owner_start_offsets_per_req=token_owner_starts,
-            local_token_counts=local_counts,
-            local_required_tokens=local_required_tokens,
-            local_padded_tokens=local_padded_tokens,
-            global_padded_tokens=global_padded_tokens,
+            token_owner_start_offsets_per_req=sizing.token_owner_starts,
+            local_token_counts=sizing.local_counts,
+            local_required_tokens=sizing.local_required_tokens,
+            local_padded_tokens=sizing.local_padded_tokens,
+            global_padded_tokens=sizing.global_padded_tokens,
         )
 
 
@@ -331,16 +309,8 @@ class PcpPreparedBatch:
 
 
 class PcpSequenceLayoutPlanner:
-    def __init__(
-        self,
-        eligibility: PcpSequenceLayoutEligibility,
-        *,
-        pcp_rank: int | None = None,
-        reserve_host_buffers: Callable[[Any, int], None] | None = None,
-    ):
+    def __init__(self, eligibility: PcpSequenceLayoutEligibility):
         self.eligibility = eligibility
-        self._pcp_rank = pcp_rank
-        self._reserve_host_buffers = reserve_host_buffers
         self._all_planner = AllSequenceLayoutPlanner()
 
     @classmethod
@@ -411,14 +381,7 @@ class PcpSequenceLayoutPlanner:
             use_max_model_len,
             target_num_reqs,
             padded_num_reqs,
-            get_native_pcp_rank=(
-                None if self._pcp_rank is None else lambda: self._pcp_rank
-            ),
-            get_native_pcp_world_size=(
-                None if self._pcp_rank is None else lambda: self.eligibility.pcp_size
-            ),
             decision=decision,
-            reserve_host_buffers=self._reserve_host_buffers,
         )
         return SequenceLayoutPlan(
             descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
@@ -596,10 +559,7 @@ def prepare_pcp_sequence_layout(
     use_max_model_len: bool,
     target_num_reqs: int,
     padded_num_reqs: int,
-    get_native_pcp_rank: Any | None = None,
-    get_native_pcp_world_size: Any | None = None,
     decision: PcpSequenceLayoutDecision | None = None,
-    reserve_host_buffers: Callable[[Any, int], None] | None = None,
 ) -> PcpPreparedBatch:
     """Prepare native PCP streaming host state for a real request."""
     del total_num_scheduled_tokens, use_max_model_len, target_num_reqs
@@ -623,19 +583,14 @@ def prepare_pcp_sequence_layout(
     if pcp_size <= 1:
         raise ValueError("PCP streaming requires prefill_context_parallel_size > 1.")
 
-    if get_native_pcp_rank is None:
-        get_native_pcp_rank = _get_native_pcp_rank
-    if get_native_pcp_world_size is None:
-        get_native_pcp_world_size = _get_native_pcp_world_size
-
-    native_pcp_world_size = get_native_pcp_world_size()
+    native_pcp_world_size = _get_native_pcp_world_size()
     if native_pcp_world_size != pcp_size:
         raise RuntimeError(
             "Native PCP group size does not match "
             "prefill_context_parallel_size: "
             f"{native_pcp_world_size=} {pcp_size=}."
         )
-    pcp_rank = get_native_pcp_rank()
+    pcp_rank = _get_native_pcp_rank()
     if not 0 <= pcp_rank < pcp_size:
         raise RuntimeError(f"Native PCP rank is out of range: {pcp_rank=} {pcp_size=}.")
 
@@ -650,14 +605,12 @@ def prepare_pcp_sequence_layout(
     assert local_padded_tokens is not None
     assert padded_total_num_scheduled_tokens is not None
 
-    # Deferred import avoids a layers.core <-> runner.pcp import cycle.
+    # Deferred so that importing layers.core does not load runner.pcp.
     from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
         pack_interleaved_pcp_chunk,
     )
 
-    if reserve_host_buffers is None:
-        reserve_host_buffers = ensure_host_token_buffer_capacity
-    reserve_host_buffers(runner, padded_total_num_scheduled_tokens)
+    ensure_host_token_buffer_capacity(runner, padded_total_num_scheduled_tokens)
 
     packed = pack_interleaved_pcp_chunk(
         runner=runner,

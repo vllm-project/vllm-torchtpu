@@ -26,9 +26,11 @@ from tests.runner.runner_input_test_utils import (
 )
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
-    build_pcp_logits_indices,
     build_pcp_rank_major_token_order,
     pcp_local_token_counts,
+)
+from vllm_torchtpu.layers.core.pcp_sequence_layout import (
+    PcpSequenceLayoutEligibility,
 )
 from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
@@ -47,6 +49,7 @@ from vllm_torchtpu.runner.pcp import manager as manager_mod
 from vllm_torchtpu.runner.pcp.head_tail_sharding_plan import HeadTailPcpShardingPlan
 from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
     InterleavedPcpShardingPlan,
+    size_interleaved_pcp_chunk,
 )
 from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout, round_up_to_bucket
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -113,6 +116,7 @@ def _attach_interleaved_manager(
             max_num_batched_tokens=budget,
         )
     )
+    runner.sequence_layout_planner = None
     host_tokens = max(
         runner.max_num_tokens, budget, max(runner.num_tokens_paddings) * pcp_size
     )
@@ -413,6 +417,7 @@ def test_interleaved_max_local_tokens_and_host_buffer_assert():
     padded_short.positions_np = padded_short.positions_cpu.numpy()
     padded_short.arange_np = np.arange(512, dtype=np.int64)
     padded_short.pcp_manager = mgr
+    padded_short.sequence_layout_planner = None
     with pytest.raises(RuntimeError, match="Host token staging buffers"):
         TPUModelRunner._prepare_inputs(padded_short, _scheduler_output([8]), 0, 1)
 
@@ -451,12 +456,9 @@ def test_interleaved_plan_packs_tokens_positions_and_logits_across_ranks(
         padded_num_tokens=global_padded,
         token_owner_start_offsets_per_req=owner_starts,
     )
-    expected_logits = build_pcp_logits_indices(
-        scheduled,
-        pcp_size=pcp_size,
-        interleave_size=interleave,
-        padded_num_tokens=global_padded,
-        token_owner_start_offsets_per_req=owner_starts,
+    ends = np.cumsum(scheduled, dtype=np.int64) - 1
+    expected_logits = np.asarray(
+        [np.flatnonzero(packed_to_req == u)[0] for u in ends], dtype=np.int32
     )
 
     owner_hits = np.zeros(total_tokens, dtype=np.int32)
@@ -551,6 +553,10 @@ def test_interleaved_plan_packs_tokens_positions_and_logits_across_ranks(
                 owner_hits[u] += 1
             else:
                 assert local_idx is None
+
+        for invalid_idx in (-1, total_tokens):
+            with pytest.raises(IndexError, match="out of range"):
+                plan.local_index_for_request_major_token(invalid_idx)
 
     np.testing.assert_array_equal(owner_hits, np.ones(total_tokens, dtype=np.int32))
 
@@ -678,7 +684,6 @@ def test_pcp_draft_layout_localizes_tokens_and_gathers_uniquely(
 
 def test_pcp_draft_layout_from_sequence_layout_plan_matches_interleaved(monkeypatch):
     from vllm_torchtpu.layers.core.pcp_sequence_layout import (
-        PcpSequenceLayoutEligibility,
         PcpSequenceLayoutPlanner,
     )
     from vllm_torchtpu.layers.core.sequence_layout import AllSequenceLayoutPlanner
@@ -1150,6 +1155,7 @@ def test_phased_profiler_computes_padded_tokens_from_pcp_layout():
                 max_num_seqs=16,
             )
         )
+        r_ht.sequence_layout_planner = None
         _wire_profiler_runner(r_ht)
         with pytest.raises(_Stop):
             TPUModelRunner.execute_model(r_ht, _scheduler_output([1] * 20))
@@ -1295,4 +1301,57 @@ def test_interleaved_prepare_real_uses_passed_counts_and_skips_empty_slots():
             total_num_scheduled_tokens=8,
             target_num_reqs=2,
             padded_num_reqs=2,
+        )
+
+
+def test_interleaved_pcp_rejects_zero_scheduled_tokens():
+    plan = InterleavedPcpShardingPlan(
+        pcp_size=2, pcp_rank=0, interleave_size=4, max_num_batched_tokens=1024
+    )
+    r = _make_runner(
+        num_computed_tokens=[0, 0],
+        prompt_tokens=[8, 8],
+        scheduled_tokens=[8, 0],
+        token_paddings=[512],
+        pcp_size=2,
+        block_size=16,
+    )
+    _attach_interleaved_manager(r, pcp_size=2, pcp_rank=0, interleave_size=4)
+    so = SimpleNamespace(
+        num_scheduled_tokens={"req0": 8, "req1": 0}, scheduled_encoder_inputs={}
+    )
+    zero_sched = np.asarray([8, 0], dtype=np.int32)
+    with pytest.raises(NotImplementedError, match="scheduled query tokens"):
+        plan.prepare_real(
+            runner=r,
+            scheduler_output=so,
+            start_index=0,
+            num_reqs=2,
+            num_scheduled_tokens_per_req=zero_sched,
+            total_num_scheduled_tokens=8,
+            target_num_reqs=2,
+            padded_num_reqs=2,
+        )
+    eligibility = PcpSequenceLayoutEligibility(pcp_size=2, interleave_size=4)
+    with pytest.raises(NotImplementedError, match="scheduled query tokens"):
+        eligibility.evaluate_runner_chunk(
+            input_batch=r.input_batch,
+            scheduler_output=so,
+            start_index=0,
+            num_reqs=2,
+            num_scheduled_tokens_per_req=zero_sched,
+            num_tokens_paddings=r.num_tokens_paddings,
+            max_num_tokens=r.max_num_tokens,
+        )
+
+
+def test_size_interleaved_pcp_chunk_rejects_bucket_above_max():
+    with pytest.raises(ValueError, match="max token buffer"):
+        size_interleaved_pcp_chunk(
+            np.asarray([8], dtype=np.int32),
+            pcp_size=2,
+            interleave_size=4,
+            num_tokens_paddings=[16],
+            max_num_tokens=16,
+            dp_target_bucket=32,
         )

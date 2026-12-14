@@ -1579,7 +1579,7 @@ def test_run_dp_dummy_draft_positions_match_draft_graph_rank(
             else None
         ),
         kv_cache_config=None,
-        sequence_layout_planner=AllSequenceLayoutPlanner(),
+        sequence_layout_planner=(None if pcp_streaming else AllSequenceLayoutPlanner()),
         _dp_lockstep_enabled=lambda: True,
     )
     proposer.draft_model = SimpleNamespace(

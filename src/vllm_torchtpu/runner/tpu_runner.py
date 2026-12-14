@@ -169,6 +169,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
 )
 from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutKind,
+    SequenceLayoutPlan,
     SequenceLayoutPlanner,
     create_sequence_layout_planner,
 )
@@ -5190,6 +5191,7 @@ class TPUModelRunner(GPUModelRunner):
                         )
                     pcp_draft_layout: PcpDraftLayout | None = draft_sequence_layout_plan
                 else:
+                    assert not isinstance(draft_sequence_layout_plan, PcpDraftLayout)
                     pcp_draft_layout = _pcp_draft_layout_from_sequence_layout_plan(
                         draft_sequence_layout_plan
                     )
@@ -10897,7 +10899,7 @@ def _get_padded_token_len(paddings: list[int], x: int) -> int:
 
 
 def _pcp_draft_layout_from_sequence_layout_plan(
-    plan: Any,
+    plan: SequenceLayoutPlan | None,
 ) -> PcpDraftLayout | None:
     """Convert a legacy partial SequenceLayoutPlan to a PcpDraftLayout."""
     if plan is None or plan.kind is SequenceLayoutKind.ALL:

@@ -3487,24 +3487,12 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 synchronize_tensors(out)
                 logger.info("  -- drafter combine num_tokens: %d", num_tokens)
 
-    def _seed_token_paddings(self) -> list[int]:
-        runner = self.runner
-        pcp_manager = runner.pcp_manager
-        if pcp_manager is not None:
-            pcp_size = pcp_manager.sharding_plan.pcp_size
-            return [t * pcp_size for t in runner.num_tokens_paddings]
-        return list(runner.num_tokens_paddings)
-
     def _precompile_draft_seed(self) -> None:
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
 
         runner = self.runner
-        # input_ids length = first-pass token bucket (global length under
-        # PcpManager, where _prepare_inputs pads request_major_input_ids to
-        # local_padded * pcp_size); index length = p = pad(num_reqs), bounded
-        # by the loop bucket pad(max_num_reqs). Mirror the bucket selection in
-        # _precompile_compute_logits so every sync first-pass (T, p) shape-key
-        # is a startup cache hit.
+        # T is the global bucket (local bucket * pcp_size under PcpManager);
+        # index length p stays bounded by the loop bucket pad(max_num_reqs).
         max_loop_bucket = _get_padded_token_len(
             runner.num_tokens_paddings, runner.max_num_reqs
         )
@@ -3661,6 +3649,9 @@ class Eagle3Proposer(_SharedEagle3Proposer):
 
         actual_num_reqs = min(bucket, num_reqs)
         qsl_np = np.arange(num_reqs + 1, dtype=np.int32)
+        sequence_layout_descriptor = self._dp_dummy_sequence_layout_descriptor(
+            bucket=bucket, num_reqs=num_reqs
+        )
         attn_ctx = AttentionMetadataBuilderContext(
             num_reqs=num_reqs,
             start_index=0,
@@ -3677,6 +3668,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             # slicing the real block table, which on an idle rank is shorter
             # than num_reqs and would fail to broadcast.
             position_ids_override=token_positions,
+            sequence_layout_descriptor=sequence_layout_descriptor,
         )
         chunk = DraftChunkInputs(
             input_ids=input_ids,
