@@ -224,6 +224,7 @@ path it takes without the field.
 | `spec_tail_compiled` | A one-chunk verified async spec-decode step builds its substitution source and rejected count in one compiled program (`spec_tail` in `runner/spec_step_glue.py`), warmed in `capture_model` for every live request count. | One-chunk steps on TPU without adaptive verification only; one warmed program per live request count on the drafting worker. |
 | `subst_fresh_ids` | Under fast token substitution, a 1:1 steady-decode substitution is one compiled slice of the parked source (`substitute_fresh_ids`) instead of an eager view. | Only with fast token substitution (`VLLM_TPU_FAST_TOKEN_SUBSTITUTION`, on main) and an async drafter; one warmed program per token bucket up to the parked source length `_async_spec_source_rows() * (1 + K)` and source dtype. |
 | `subst_extract_fused` | With `subst_fresh_ids`, the same compiled program also gathers the verified draft tokens. | No effect without `subst_fresh_ids`; one more warmed program per `subst_fresh_ids` program. |
+| `seed_copies_late` | The chunk's mamba seed copies, read-offset resets and input-staging fence are issued right before the forward (`stage_seed_copies_late`). | Hybrid (mamba) models; the forward's inputs are unchanged. |
 
 ## Order and overrides
 

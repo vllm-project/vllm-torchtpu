@@ -22,6 +22,8 @@
   token substitution's 1:1 steady-decode source as one compiled slice,
   optionally with the verified-draft gather, warmed by
   `precompile_subst_fresh_ids`.
+* `stage_seed_copies_late` (`seed_copies_late`): the chunk's mamba seed
+  copies, read-offset resets and staging fence right before the forward.
 
 With every field off the runner never calls them.
 """
@@ -42,6 +44,8 @@ from vllm_torchtpu.spec_decode.utils import fit_rows
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import SchedulerOutput
+
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 logger = init_logger(__name__)
@@ -258,6 +262,35 @@ def take_fused_drafts(runner: TPUModelRunner, spec_decode_metadata) -> bool:
     spec_decode_metadata.draft_token_ids = drafts
     runner._subst_extract_out = None
     return True
+
+
+def stage_seed_copies_late(
+    runner: TPUModelRunner,
+    scheduler_output: SchedulerOutput,
+    start_index: int,
+    num_reqs: int,
+) -> None:
+    """`SharedFeatures.seed_copies_late`: the chunk's mamba seed copies,
+    read-offset resets and input-staging fence, issued right before the
+    forward.
+
+    Near a mamba block edge `_collect_mamba_state_seed_copies` waits for the
+    previous step's sampled-token copy, which lands only once that step has
+    run; everything enqueued after the wait then reaches an idle device.
+    Issuing the substitution, the draft gather and the step inputs first lets
+    the device run them during the wait. None of them reads the mamba state,
+    the read offsets or the collector's host state, and collect -> flush ->
+    reset keep their relative order, so the forward sees the same inputs. The
+    fence moves with the uploads it has to cover.
+    """
+    logger.info_once(
+        "seed_copies_late: mamba seed copies and read-offset resets are "
+        "staged right before the forward"
+    )
+    runner._collect_mamba_state_seed_copies(scheduler_output, start_index, num_reqs)
+    runner._flush_mamba_state_seed_copies()
+    runner._reset_read_offsets_for_new_requests(start_index, num_reqs)
+    runner._record_input_staging_fence()
 
 
 def precompile_subst_fresh_ids(runner: TPUModelRunner) -> None:

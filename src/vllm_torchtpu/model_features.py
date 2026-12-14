@@ -149,6 +149,15 @@ class SharedFeatures:
     subst_fresh_ids: bool = False
     subst_extract_fused: bool = False
 
+    # Runner (hybrid models): stage the chunk's mamba seed copies, read-offset
+    # resets and input-staging fence right before the forward
+    # (runner/spec_step_glue.py), after the substitution and draft gather.
+    # Off by default: it moves the input-staging fence, timed only on the
+    # models that ask for it. TODO(DRZDONG): make it the default and remove
+    # this field once a same-rig TPU step-time run of a second hybrid model
+    # with async spec decode shows no regression.
+    seed_copies_late: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

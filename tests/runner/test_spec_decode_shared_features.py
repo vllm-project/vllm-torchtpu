@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Async spec-decode shared features (default off == main): spec_tail_compiled,
-subst_fresh_ids and subst_extract_fused."""
+subst_fresh_ids, subst_extract_fused and seed_copies_late."""
 
 import contextlib
 from contextlib import nullcontext
@@ -22,8 +22,11 @@ import numpy as np
 import pytest
 import torch
 from model_features_test_utils import turn_on
+from runner_input_test_utils import _make_runner, _scheduler_output
+from runner_output_test_utils import step_runner
 
 from vllm_torchtpu.runner import spec_step_glue, tpu_runner
+from vllm_torchtpu.runner import tpu_runner_async_output as async_output
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
@@ -456,6 +459,124 @@ def test_precompile_spec_tail_skips_workers_that_do_not_verify(drafter, prefill_
     )
     # Would raise AttributeError (no max_num_reqs) past the gate.
     spec_step_glue.precompile_spec_tail(runner)
+
+
+def test_seed_copies_late_order():
+    calls = []
+    runner = SimpleNamespace(
+        _collect_mamba_state_seed_copies=lambda so, s, n: calls.append(
+            ("collect", s, n)
+        ),
+        _flush_mamba_state_seed_copies=lambda: calls.append("flush"),
+        _reset_read_offsets_for_new_requests=lambda s, n: calls.append(("reset", s, n)),
+        _record_input_staging_fence=lambda: calls.append("fence"),
+    )
+    spec_step_glue.stage_seed_copies_late(runner, object(), 2, 3)
+    assert calls == [("collect", 2, 3), "flush", ("reset", 2, 3), "fence"]
+
+
+@pytest.mark.parametrize("seed_late", [False, True])
+def test_prepare_inputs_collects_seed_copies_unless_late(monkeypatch, seed_late):
+    """The real `_prepare_inputs` collects the chunk's seed copies only with
+    seed_copies_late off; with it on, `stage_seed_copies_late` collects."""
+    _features(monkeypatch, seed_copies_late=seed_late)
+    scheduled = [3]
+    runner = _make_runner(
+        num_computed_tokens=[0],
+        prompt_tokens=scheduled,
+        scheduled_tokens=scheduled,
+        token_paddings=[16],
+        pcp_size=1,
+    )
+    collected = []
+    runner._collect_mamba_state_seed_copies = lambda _so, s, n: collected.append((s, n))
+    TPUModelRunner._prepare_inputs(runner, _scheduler_output(scheduled), 0, 0)
+    assert collected == ([] if seed_late else [(0, 1)])
+
+
+class _StopAfterForward(Exception):
+    pass
+
+
+@pytest.mark.parametrize("seed_late", [False, True])
+def test_execute_model_seed_copies_late(monkeypatch, seed_late):
+    """The real `execute_model` up to the forward of an async spec-decode
+    chunk: each seed-copy step and the fence run once, before the forward;
+    with seed_copies_late after `_get_model_inputs`."""
+    _features(monkeypatch, seed_copies_late=seed_late)
+    calls = []
+    md = SimpleNamespace(
+        final_logits_indices=torch.tensor([1, 3]),
+        target_logits_indices=torch.tensor([0, 2]),
+        draft_token_ids=None,
+    )
+    drafts = torch.tensor([11, 12])
+    bucket = 4
+
+    def fake_extract(input_ids, final_idx, target_idx):
+        calls.append("extract")
+        return drafts
+
+    monkeypatch.setattr(async_output, "extract_draft_token_ids", fake_extract)
+
+    def prepare_inputs(_so, start_index, _num_decode, _num_windowed):
+        indices = torch.tensor([0, 1], dtype=torch.int32)
+        return (None, torch.tensor([1, 3]), 2, 2, 2, indices, indices, md,
+                None, None)  # fmt: skip
+
+    def forward_model(**_kwargs):
+        calls.append(("forward", md.draft_token_ids is None))
+        return torch.zeros(bucket, 8), None
+
+    def stop(*_args):
+        raise _StopAfterForward
+
+    def record(name):
+        return lambda *_args: calls.append(name)
+
+    runner = step_runner(
+        [[("r0", 2), ("r1", 2)]],
+        bucket,
+        forward_model,
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        _prepare_inputs=prepare_inputs,
+        _collect_mamba_state_seed_copies=record("collect"),
+        _flush_mamba_state_seed_copies=record("flush"),
+        _reset_read_offsets_for_new_requests=record("reset"),
+        _record_input_staging_fence=record("fence"),
+        _get_model_inputs=lambda ids, _mm: (calls.append("inputs"), (ids, None))[1],
+        # Stops the step right after the forward.
+        _routed_experts=SimpleNamespace(begin_step=lambda _md: None, take_forward=stop),
+        _unmap_disjoint_async_results=lambda: None,
+    )
+    for name in ("set_forward_context", "set_vllm_model_wrapper_context"):
+        monkeypatch.setattr(
+            tpu_runner, name, lambda *_a, **_kw: contextlib.nullcontext()
+        )
+    with pytest.raises(_StopAfterForward):
+        runner.execute_model(
+            SimpleNamespace(
+                total_num_scheduled_tokens=4,
+                scheduled_encoder_inputs={},
+                num_scheduled_tokens={"r0": 2, "r1": 2},
+                finished_req_ids=set(),
+                has_structured_output_requests=False,
+                aux_output_connector_metadata=None,
+            )
+        )
+
+    forward = ("forward", False)
+    expected = {
+        # seed_copies_late: the step's calls in order.
+        False: ["flush", "reset", "extract", "fence", "inputs", forward],
+        # `_prepare_inputs` (stand-in) skips the collect; the late stage
+        # issues collect, flush, reset and fence after the inputs.
+        True: [
+            "extract", "inputs", "collect", "flush", "reset", "fence", forward
+        ],
+    }[seed_late]  # fmt: skip
+    assert calls == expected
+    assert md.draft_token_ids is drafts
 
 
 def _dynamo_graphs() -> int:
