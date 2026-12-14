@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_TOKEN_SPLIT: bool = False
     TPU_DCP_MLA_TOKEN_SPLIT_MIN_TOKENS: int = 1024
     TPU_DCP_MLA_OPROJ_ALL_REDUCE_CHUNK_TOKENS: int = 512
+    TPU_DCP_MERGE_VSPACE_QUANT: bool = True
     TPU_MLA_SPARSE_SPLIT_Q: bool = True
     TPU_DCP_LSE_MERGE_A2A_PACK: bool = False
     TPU_DCP_LSE_MERGE_A2A_REAL_ROWS: bool = False
@@ -46,6 +47,8 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_MIXED_LIVE: bool = False
     TPU_DCP_MLA_MIXED_LIVE_WIDTHS: str = ""
     TPU_MLA_DECODE_ROW_WIDTHS: str = ""
+    TPU_SPARSE_MLA_PREFILL_ROW_WIDTHS: str = ""
+    TPU_MLA_PREFILL_ROW_BODY_LEVERS: str = ""
     TPU_DCP_MLA_MIXED_BODY: str = ""
     TPU_DCP_MLA_MIXED_BODY_SMALL: str = ""
     TPU_DCP_MLA_MIXED_MASK_IN_KERNEL: bool = False
@@ -257,6 +260,8 @@ if TYPE_CHECKING:
     TPU_SC_TOPK_RUNTIME_P: bool = False
     TPU_SC_TOPK_SAMPLED_BOUND: bool = True
     TPU_SC_TOPK_SPREAD_PICK: bool = False
+    TPU_SC_TOPK_KEYS_FROM_SCORES: bool = True
+    TPU_SC_TOPK_DCP_COMPACT: bool = True
     TPU_DCP_INDEXER_SMALL_AG: bool = True
     TPU_DCP_INDEXER_A2A_SMALL_COLL: bool = False
     TPU_INDEXER_TOPK_SHARED_READ: bool = True
@@ -264,6 +269,9 @@ if TYPE_CHECKING:
     TPU_STREAMIDX_SKIP_EMPTY_DECODE_CHUNKED: bool = False
     TPU_STREAMIDX_MIXED_KV_PAGES: int | None = None
     TPU_STREAMIDX_MIXED_BQ: int | None = None
+    TPU_SC_GATHER_OWNER_SWIZZLE: bool = False
+    TPU_DCP_MLA_ROW_LIVE_ATOMS: bool = False
+    TPU_DCP_MLA_UNCAPPED_PACKED_GATHER: bool = False
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
     TPU_MOE_FP8_ALL_GATHER: bool = False
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
@@ -1113,6 +1121,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DCP_MLA_OPROJ_ALL_REDUCE_CHUNK_TOKENS": env_int(
         "TPU_DCP_MLA_OPROJ_ALL_REDUCE_CHUNK_TOKENS", 512
     ),
+    # With TPU_DCP_MERGE_VSPACE_FUSED: the reduce-scatter merges quantize each
+    # chunk's rows per token for o_proj straight from the heads-major
+    # reduce-scatter output, and o_proj takes them prequantized. Off, the
+    # chunks are assembled tokens-major in bf16 and o_proj quantizes them,
+    # which XLA lays out as a DUS per chunk plus a transposing f32 copy of
+    # the whole output. Same per-token quant either way (bit for bit), so
+    # only where the quant reads from changes. Only an o_proj that is a plain
+    # per-channel FP8 projection (is_xla_fp8_projection) takes it.
+    "TPU_DCP_MERGE_VSPACE_QUANT": env_bool(
+        "TPU_DCP_MERGE_VSPACE_QUANT", default=True
+    ),
     # Sparse MLA split q (`sparse_ragged_paged_attention(q_pe=...)`): hand
     # q_nope and q_pe to the kernel as separate operands. The kernel joins
     # them in VMEM and its output aliases q_nope (512 wide), instead of the
@@ -1200,6 +1219,29 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tiles, w the smallest width covering the batch's largest per-rank kv_len.
     # Rows past kv_len are masked either way: same results. "" = off.
     "TPU_MLA_DECODE_ROW_WIDTHS": lambda: os.getenv("TPU_MLA_DECODE_ROW_WIDTHS", ""),
+    # DCP sparse MLA, uncapped path (TPU_DCP_MLA_TOPK_CAP=0): comma list of
+    # ascending row widths (multiples of 64 below the gathered top-k); each grid
+    # step fetches and attends only the first w rows of its tokens' gathered
+    # tiles, w the smallest width covering the batch's largest per-rank kv_len,
+    # in place of the 256/512/1024/2048 rungs. Rows past kv_len are masked
+    # either way. Bit-identical outputs were verified for widths 1152 and 1536
+    # (tests/kernels/test_mla_prefill_row_widths.py); widths 1088, 1216, 1280
+    # and 1792 differ in the last ulp (lse <= 1 f32 ulp, out <= 1 bf16 ulp on a
+    # few heads; reduction order). Keep the list short: each width is one more
+    # unrolled body, and 4+ widths measured 2.4x slower. "" = off.
+    "TPU_SPARSE_MLA_PREFILL_ROW_WIDTHS": lambda: os.getenv(
+        "TPU_SPARSE_MLA_PREFILL_ROW_WIDTHS", ""
+    ),
+    # With TPU_SPARSE_MLA_PREFILL_ROW_WIDTHS on the uncapped path
+    # (TPU_DCP_MLA_TOPK_CAP=0): attention-body levers on the row-widths body --
+    # "1" = the bitwise set (byte-transpose NOPE unpack, per-row zeroing on the
+    # packed words, NOPE-only PV, no forced MXU/VPU dependency), or a comma
+    # list of lever names (kernels/mla/sparse/kernel.py
+    # PREFILL_ROW_BODY_LEVERS; "pbf16" and "xqk" are not bit-exact, "pair" and
+    # "xqk" are alternatives, "zu" needs "pv512"). Empty = off.
+    "TPU_MLA_PREFILL_ROW_BODY_LEVERS": lambda: os.getenv(
+        "TPU_MLA_PREFILL_ROW_BODY_LEVERS", ""
+    ),
     # With TPU_MLA_DECODE_ROW_WIDTHS (fused-prep decode buckets): attention-body
     # levers on the decode body -- "1" = the bitwise default set (byte-transpose
     # NOPE unpack, per-row zeroing on the packed words, NOPE-only PV, no forced
@@ -2336,6 +2378,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keys, with TPU_STREAMIDX_MIXED_KV_PAGES=16: -10.5%/-11.0% per indexer
     # call (score + SparseCore top-k); scores bit-identical.
     "TPU_STREAMIDX_MIXED_BQ": env_positive_int_or_none("TPU_STREAMIDX_MIXED_BQ"),
+    # Native SparseCore KV gather (sparse MLA): rotate the owning subcore by
+    # the round index within each round of logical batches. A DCP top-k row is
+    # two consecutive batches whose second half is skipped when kv_len <= 1024,
+    # so the plain map loads every live half onto the even subcores. A
+    # permutation per round: bit-identical output. Off by default.
+    "TPU_SC_GATHER_OWNER_SWIZZLE": env_bool(
+        "TPU_SC_GATHER_OWNER_SWIZZLE", default=False
+    ),
+    # Uncapped DCP sparse MLA (topk_cap off, SparseCore layout): hand the
+    # native gather each token's live 64-slot atom count, ceil(kv_len / 64),
+    # so a 1024-slot window holding a few live entries gathers only those
+    # atoms instead of all 16. Rows are prefix-packed and the attention kernel
+    # zeroes and masks every slot past kv_len, so the skipped (unwritten)
+    # slots are never read as keys: same output. Off by default.
+    "TPU_DCP_MLA_ROW_LIVE_ATOMS": env_bool("TPU_DCP_MLA_ROW_LIVE_ATOMS", default=False),
+    # With TPU_SPARSE_MLA_GATHER_PACKED_ROPE: the uncapped DCP sparse MLA path
+    # (topk_cap off, SparseCore layout) takes the packed gather too. The native
+    # gather writes each key's 64 rope bytes without the 64-byte zero tail
+    # (eight keys per row) and the attention kernel restores the tail in VMEM
+    # (`native_sc_gather.expand_packed_rope`). Half the gathered rope bytes
+    # cross HBM; same scores bit for bit. Off by default (the packed gather
+    # then stays on the live-group capped path only).
+    "TPU_DCP_MLA_UNCAPPED_PACKED_GATHER": env_bool(
+        "TPU_DCP_MLA_UNCAPPED_PACKED_GATHER", default=False
+    ),
     # DCP indexer top-k, all-gather merge, T <= 32 tokens: all-gather each
     # rank's candidate scores flat ([T * k] -> [dcp * T * k], rank-major) and
     # let the SparseCore merge read each row's dcp pieces in place, instead of
@@ -2390,6 +2457,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # spreading the picks, once a serving run shows it no slower at every
     # prefill size.
     "TPU_SC_TOPK_SPREAD_PICK": env_bool("TPU_SC_TOPK_SPREAD_PICK", default=False),
+    # streamindex_topk with the DCP SparseCore top-k: the scoring kernel writes
+    # order-preserving int32 keys of the f32 scores (sparsecore_topk_dcp.
+    # score_keys), so the top-k reads them as keys instead of converting every
+    # streamed row at each pass. Same columns.
+    "TPU_SC_TOPK_KEYS_FROM_SCORES": env_bool(
+        "TPU_SC_TOPK_KEYS_FROM_SCORES", default=True
+    ),
+    # sparsecore_topk_dcp with keys from the scoring kernel: a streamed row
+    # part whose window gets small is compacted once (the entries above the
+    # window's floor, with their columns, to an HBM side buffer) and the later
+    # levels and the emit read those instead of streaming the part again.
+    # Same columns in the same order.
+    "TPU_SC_TOPK_DCP_COMPACT": env_bool("TPU_SC_TOPK_DCP_COMPACT", default=True),
     # With TPU_SC_TOPK_DCP_MERGE_FLAT's flat path, buckets T <= 8
     # (streamindex_topk.SMALL_AG_MAX_TOKENS): the DCP
     # indexer's candidate all-gather (dcp x T * k int32 words) as one Pallas

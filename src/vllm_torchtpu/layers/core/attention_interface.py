@@ -1249,6 +1249,17 @@ def _plain_body_levers(value: str) -> tuple[str, ...]:
     return tuple(v.strip() for v in value.split(",") if v.strip())
 
 
+def _prefill_row_body_levers(value: str) -> tuple[str, ...]:
+    """TPU_MLA_PREFILL_ROW_BODY_LEVERS -> the uncapped row-widths body's lever
+    tuple ("1" = `PREFILL_ROW_BODY_DEFAULT`, else a comma list; empty / "0" =
+    off). The kernel validates the set."""
+    if not value or value == "0":
+        return ()
+    if value == "1":
+        return sparse_mla_kernel.PREFILL_ROW_BODY_DEFAULT
+    return tuple(v.strip() for v in value.split(",") if v.strip())
+
+
 def _pack_lane_dense(values: jax.Array, token_bytes: int) -> jax.Array:
     """`kv_cache_utils.pack_tokens`, bit for bit, as 128-lane u32 rows.
 
@@ -1757,7 +1768,12 @@ def sparse_mla_attention_dcp(
                 "capped_live_rows": envs.TPU_SPARSE_MLA_LIVE_GATHER,
             }
             if topk_cap
-            else sparse_mla_chunk_kwargs()
+            else {
+                **sparse_mla_chunk_kwargs(),
+                # TPU_DCP_MLA_ROW_LIVE_ATOMS: gather only each token's live
+                # 64-slot atoms (static; the key is absent when off).
+                **({"dcp_live_rows": True} if envs.TPU_DCP_MLA_ROW_LIVE_ATOMS else {}),
+            }
         )
         # Virtual page ordinal -> physical block in this rank's own shard, the
         # same resolution the scatter above and `streamindex_topk_dcp` use.
@@ -1847,12 +1863,19 @@ def sparse_mla_attention_dcp(
             kv_write=kv_write,
             kv_write_fault=None if kv_write_fault == "wrong_owner" else kv_write_fault,
             mixed_fused_prep=envs.TPU_DCP_MLA_MIXED_FUSED_PREP,
-            decode_row_widths=(
-                tuple(int(w) for w in envs.TPU_MLA_DECODE_ROW_WIDTHS.split(",") if w)
-                if topk_cap
-                else ()
+            decode_row_widths=tuple(
+                int(w)
+                for w in (
+                    envs.TPU_MLA_DECODE_ROW_WIDTHS
+                    if topk_cap
+                    else envs.TPU_SPARSE_MLA_PREFILL_ROW_WIDTHS
+                ).split(",")
+                if w
             ),
             decode_body_levers=_decode_body_levers(envs.TPU_MLA_DECODE_BODY_LEVERS),
+            prefill_row_body_levers=_prefill_row_body_levers(
+                envs.TPU_MLA_PREFILL_ROW_BODY_LEVERS
+            ),
             out_pieces=out_pieces,
             out_pieces_gather_first=envs.TPU_DCP_MLA_MERGE_PIECES >= 3,
             out_vmem=(
@@ -1868,7 +1891,16 @@ def sparse_mla_attention_dcp(
             **split_kwargs,
             **packed_rope_kwargs,
             **(
-                {"packed_gather": True}
+                {
+                    "packed_gather": True,
+                    # TPU_DCP_MLA_UNCAPPED_PACKED_GATHER: the uncapped chunks
+                    # take it too (static; the key is absent when off).
+                    **(
+                        {"uncapped_packed_gather": True}
+                        if envs.TPU_DCP_MLA_UNCAPPED_PACKED_GATHER and not topk_cap
+                        else {}
+                    ),
+                }
                 if envs.TPU_SPARSE_MLA_GATHER_PACKED_ROPE
                 and cache_layout == sparse_mla_kernel.SPARSECORE_CACHE_LAYOUT
                 and topk_idx.shape[0]

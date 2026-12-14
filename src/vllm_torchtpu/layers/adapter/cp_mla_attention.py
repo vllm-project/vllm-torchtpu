@@ -34,7 +34,7 @@ Each DCP rank stores a shard of the KV cache, so it can only produce a
 from __future__ import annotations
 
 import inspect
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -44,7 +44,10 @@ from torch_tpu._internal import pallas
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.dcp import get_dcp_group
 from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
-from vllm_torchtpu.kernels.lse_rescale import lse_rescale_quantize
+from vllm_torchtpu.kernels.lse_rescale import (
+    lse_rescale_quantize,
+    quantize_head_major_rows,
+)
 from vllm_torchtpu.kernels.mla.project_uv import (
     can_use_fused_project_uv,
     fused_project_uv,
@@ -347,30 +350,58 @@ def vspace_fused_applies(
     return _merge_chunks(num_tokens) > 1
 
 
+class VSpaceMerge(NamedTuple):
+    """The V-space merge's W_UV over every head (+ scale), and `quant`: the
+    dtype each reduce-scattered chunk is quantized to per token for o_proj
+    (TPU_DCP_MERGE_VSPACE_QUANT), None to return it in the partial's dtype."""
+
+    w_uv: torch.Tensor
+    w_uv_scale: torch.Tensor | None
+    quant: torch.dtype | None = None
+
+
 def merge_lse_partials_scatter_heads_vspace(
     output: torch.Tensor,
     lse: torch.Tensor,
     w_uv: torch.Tensor,
     w_uv_scale: torch.Tensor | None,
     wire_dtype: torch.dtype | None = None,
-) -> torch.Tensor:
+    quant_dtype: torch.dtype | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """`merge_lse_partials_scatter_heads` on a bucket `vspace_fused_applies`
     takes, merging in V space: every chunk projects this rank's latent
     partial `[T, H, C]` through W_UV `[H, C, V]` for all `H` heads, weights it
     and reduce-scatters the V-wide result. Returns `[T, H / world, V]`, this
-    rank's heads already through W_UV."""
+    rank's heads already through W_UV.
+
+    `quant_dtype` (TPU_DCP_MERGE_VSPACE_QUANT): the reduce-scatter merges
+    return o_proj's per-token quant of those rows instead, `x_q [T, H / world
+    * V]` and `x_scale` f32 `[T, 1]` (`quantize_tensor` of the rows, built
+    chunk by chunk from the reduce-scatter outputs). The log-sum-exp
+    reduce-scatter (TPU_DCP_MERGE_LSE_RS) and chunks that are not 128-row
+    blocks (`quantize_head_major_rows`' tile) still return the rows."""
     group = get_dcp_group()
     narrow = envs.TPU_DCP_RS_OUT_PRECISION
     rs_dtype = (wire_dtype or output.dtype) if narrow else None
     chunks = _merge_chunks(output.shape[0])
     tokens, heads, latent = output.shape
+    if tokens // chunks % 128:
+        quant_dtype = None
     if output.dtype == torch.bfloat16 and lse_rs_applies(
         tokens, chunks, heads, latent, w_uv.shape[-1], w_uv.element_size()
     ):
         return _retain_rank(_merge_lse_rs(output, lse, w_uv, w_uv_scale, chunks))
     merged = _merge_chunked(
-        output, lse, group, chunks, rs_dtype=rs_dtype, vspace=(w_uv, w_uv_scale)
+        output,
+        lse,
+        group,
+        chunks,
+        rs_dtype=rs_dtype,
+        vspace=VSpaceMerge(w_uv, w_uv_scale, quant_dtype),
     )
+    if isinstance(merged, tuple):
+        x_q, x_scale = merged
+        return x_q, _retain_rank(x_scale)
     return _retain_rank(merged)
 
 
@@ -607,11 +638,12 @@ def _merge_chunked(
     group: Any,
     chunks: int,
     rs_dtype: torch.dtype | None = None,
-    vspace: tuple[torch.Tensor, torch.Tensor | None] | None = None,
-) -> torch.Tensor:
+    vspace: VSpaceMerge | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """The reduce-scatter merge (`cp_lse_ag_out_rs`) over `chunks`
     independent token chunks. `vspace` (TPU_DCP_MERGE_VSPACE_FUSED):
-    `(W_UV, scale)` over every head; the result is `[T, H / world, V]`.
+    W_UV over every head; the result is `[T, H / world, V]`, or its
+    per-token quant with `vspace.quant`.
 
     Every token's merge depends on its own row alone (the lse all-gather,
     logsumexp, weight and reduce-scatter sum all run per token), so splitting
@@ -636,15 +668,16 @@ def _merge_chunked(
         for c in range(chunks):
             pieces.append(
                 _weighted_reduce_scatter(
-                    output[c * step : (c + 1) * step],
+                    output,
                     lse_f32[c * step : (c + 1) * step],
                     gather_lse(lse_f32[c * step : (c + 1) * step], group),
                     group,
                     rs_dtype,
                     vspace=vspace,
+                    row_start=c * step,
                 )
             )
-        return torch.cat(pieces, dim=0)
+        return _cat_rows(pieces, vspace)
     pieces = [
         cp_lse_ag_out_rs(
             output[c * step : (c + 1) * step],
@@ -691,21 +724,83 @@ def _gather_lse_row_pairs(lse_f32: torch.Tensor, group: Any) -> torch.Tensor:
     return gathered.reshape(gathered.shape[0], -1, heads)
 
 
+def _cat_rows(
+    pieces: list[torch.Tensor], vspace: VSpaceMerge | None
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """The merge chunks' rows in order. With `vspace.quant` the chunks are
+    head-major `[H, R, V]` and the result is their rows' per-token quant
+    `(x_q [T, H * V], x_scale [T, 1])`, each chunk quantized into its rows of
+    one buffer as soon as its reduce-scatter lands."""
+    if vspace is None or vspace.quant is None:
+        return torch.cat(pieces, dim=0)
+    dtype = str(vspace.quant).removeprefix("torch.")
+    if pieces[0].device.type != "tpu":
+        rows = torch.cat([p.transpose(0, 1).flatten(1) for p in pieces], dim=0)
+        return quantize_tensor(rows, vspace.quant)
+    total = sum(p.shape[1] for p in pieces)
+    x_q, x_scale = _quantize_rows_new(pieces[0].contiguous(), 0, total, dtype)
+    start = pieces[0].shape[1]
+    for p in pieces[1:]:
+        x_q, x_scale = _quantize_rows_into(p.contiguous(), x_q, x_scale, start, dtype)
+        start += p.shape[1]
+    return x_q, x_scale
+
+
+def _fake_quantize_rows_new(
+    x: torch.Tensor, start: int, total: int, out_dtype: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    heads, _, dim = x.shape
+    return (
+        x.new_empty((total, heads * dim), dtype=getattr(torch, out_dtype)),
+        x.new_empty((total, 1), dtype=torch.float32),
+    )
+
+
+def _quantize_rows_into_fn(
+    x: jax.Array, q: jax.Array, scale: jax.Array, start: int, out_dtype: str
+) -> tuple[jax.Array, jax.Array]:
+    return quantize_head_major_rows(x, start, q.shape[0], out_dtype, q, scale)
+
+
+def _fake_quantize_rows_into(
+    x: torch.Tensor, q: torch.Tensor, scale: torch.Tensor, start: int, out_dtype: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(q), torch.empty_like(scale)
+
+
+# Registered at import: Dynamo cannot trace a lock-guarded registration.
+_quantize_rows_new = pallas.jax_op(
+    "pallas::quantize_head_major_rows", quantize_head_major_rows
+)
+_quantize_rows_new.register_fake(_fake_quantize_rows_new)
+_quantize_rows_into = pallas.jax_op(
+    "pallas::quantize_head_major_rows_into", _quantize_rows_into_fn
+)
+_quantize_rows_into.register_fake(_fake_quantize_rows_into)
+
+
 def _weighted_reduce_scatter(
     output: torch.Tensor,
     lse_f32: torch.Tensor,
     lses: torch.Tensor,
     group: Any,
     rs_dtype: torch.dtype | None = None,
-    vspace: tuple[torch.Tensor, torch.Tensor | None] | None = None,
-) -> torch.Tensor:
-    """`cp_lse_ag_out_rs` after its lse gather, op for op: `lses` is
-    `[world, T, H]` for exactly `output`'s `T` rows. `vspace`
-    (TPU_DCP_MERGE_VSPACE_FUSED): the operand is built in V space."""
+    vspace: VSpaceMerge | None = None,
+    *,
+    row_start: int = 0,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """`cp_lse_ag_out_rs` after its lse gather, op for op, on rows
+    `[row_start, row_start + T)` of `output`: `lse_f32` `[T, H]` and `lses`
+    `[world, T, H]` are those rows'. `vspace` (TPU_DCP_MERGE_VSPACE_FUSED):
+    the operand is built in V space, reading the rows in place (a sliced
+    kernel operand is a copy of the slice)."""
     merged_lse = torch.logsumexp(lses, dim=0)
     if vspace is not None:
         weight = torch.exp(lse_f32 - merged_lse)
-        return _weighted_reduce_scatter_vspace(output, weight, vspace, group, rs_dtype)
+        return _weighted_reduce_scatter_vspace(
+            output, row_start, weight, vspace, group, rs_dtype
+        )
+    output = output[row_start : row_start + lse_f32.shape[0]]
     # The heads-major operand feeds the f32 or the bf16 (RS_BF16=1)
     # reduce-scatter; RS_BF16=2's all-to-all keeps the tokens-major operand.
     if (
@@ -756,35 +851,43 @@ def _scatter_sum(
 
 def _weighted_reduce_scatter_vspace(
     output: torch.Tensor,
+    row_start: int,
     weight: torch.Tensor,
-    vspace: tuple[torch.Tensor, torch.Tensor | None],
+    vspace: VSpaceMerge,
     group: Any,
     rs_dtype: torch.dtype | None = None,
-) -> torch.Tensor:
-    """`[T, H, C]` partial, f32 `[T, H]` weights, `(W_UV [H, C, V], scale)`
-    -> this rank's `[T, H / world, V]`: the sum over ranks of
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """`[N, H, C]` partial, f32 `[T, H]` weights of its rows
+    `[row_start, row_start + T)`, `(W_UV [H, C, V], scale)` -> this rank's
+    `[T, H / world, V]`: the sum over ranks of
     `where(w > 0, (o_h @ W_UV_h) * w, 0)`, reduce-scattered over heads, with
     the operand built heads-major in one computation (TPU_DCP_MERGE_VSPACE_FUSED).
-    Wire dtype as `_weighted_reduce_scatter_heads_major`'s."""
-    w_uv, w_uv_scale = vspace
+    Wire dtype as `_weighted_reduce_scatter_heads_major`'s. With
+    `vspace.quant` the rows stay as the reduce-scatter leaves them,
+    heads-major `[H / world, T, V]`, for `_cat_rows` to quantize."""
+    w_uv, w_uv_scale, quant = vspace
     wire = torch.bfloat16 if envs.TPU_DCP_MERGE_RS_BF16 == 1 else rs_dtype
     wire = wire or torch.float32
     if output.device.type == "tpu":
         from vllm_torchtpu.layers.adapter.dcp_vspace import vspace_weighted_heads_major
 
-        x = vspace_weighted_heads_major(output, weight, w_uv, w_uv_scale, wire)
+        x = vspace_weighted_heads_major(
+            output, weight, w_uv, w_uv_scale, wire, row_start
+        )
     else:
         # The same arithmetic in torch (host tests): o's dtype operands, f32
         # accumulation, the weight on the f32 product, one rounding.
+        rows = output[row_start : row_start + weight.shape[0]]
         v = torch.bmm(
-            output.transpose(0, 1).to(torch.float32),
+            rows.transpose(0, 1).to(torch.float32),
             w_uv.to(output.dtype).to(torch.float32),
         )
         if w_uv_scale is not None:
             v = v * w_uv_scale.to(torch.float32).reshape(v.shape[0], 1, -1)
         w = weight.to(torch.float32).transpose(0, 1).unsqueeze(-1)
         x = torch.where(w > 0, v * w, torch.zeros_like(v)).to(wire)
-    return group.reduce_scatter(x.contiguous(), dim=0).transpose(0, 1).to(output.dtype)
+    merged = group.reduce_scatter(x.contiguous(), dim=0).to(output.dtype)
+    return merged if quant is not None else merged.transpose(0, 1)
 
 
 def _weighted_reduce_scatter_heads_major(
@@ -826,8 +929,8 @@ def _merge_chunked_lse_gathered(
     group: Any,
     chunks: int,
     rs_dtype: torch.dtype | None = None,
-    vspace: tuple[torch.Tensor, torch.Tensor | None] | None = None,
-) -> torch.Tensor:
+    vspace: VSpaceMerge | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """`_merge_chunked` with one lse all-gather for every chunk
     (`TPU_DCP_MERGE_CHUNKED_LSE_AG`).
 
@@ -860,15 +963,16 @@ def _merge_chunked_lse_gathered(
     for c in range(chunks):
         pieces.append(
             _weighted_reduce_scatter(
-                output[c * step : (c + 1) * step],
+                output,
                 lse_f32[c * step : (c + 1) * step],
                 rows[c],
                 group,
                 rs_dtype,
                 vspace=vspace,
+                row_start=c * step,
             )
         )
-    return torch.cat(pieces, dim=0)
+    return _cat_rows(pieces, vspace)
 
 
 def _fake_lse_rescale_quantize(

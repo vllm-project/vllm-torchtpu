@@ -3754,6 +3754,7 @@ class VllmTPUMLAAttention(MLAAttention):
             ql_nope_absorbed=kwargs.get("ql_nope_absorbed"),
             token_split=kwargs.get("token_split", False),
             skip_uv=kwargs.get("skip_uv", False),
+            prequant_oproj=kwargs.get("prequant_oproj", False),
         )
 
 
@@ -3770,6 +3771,8 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
     _nq_qb_slot: PrequantSlot | None
     _qb_pairs_op_pq: Any = None
     _qb_pairs_op_bf16: Any = None
+    # Set at load by `arm_vspace_quant` (TPU_DCP_MERGE_VSPACE_QUANT).
+    vspace_quant: bool = False
     fp8_q_latent_projections: int
 
     def __init__(
@@ -4853,6 +4856,17 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             and q.device.type == "tpu"
             and _uv_quant_oproj_fits(q.shape[0], self.mla_attn, self.o_proj)
         )
+        # Only where o_proj below would be `self.o_proj(attn_out)`: the
+        # attention may then hand over its quant (TPU_DCP_MERGE_VSPACE_QUANT).
+        prequant_oproj = (
+            self.vspace_quant
+            and token_split is None
+            and prefill_group is None
+            and not lane_token_split
+            and output_gate is None
+            and not uv_in_oproj
+            and not uv_quant_oproj
+        )
         attn_out = self.mla_attn(
             (q_nope, q_pe),
             kv_c_normed,
@@ -4863,7 +4877,24 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             ql_nope_absorbed=ql_nope_absorbed,
             token_split=lane_token_split,
             skip_uv=uv_in_oproj or uv_quant_oproj,
+            prequant_oproj=prequant_oproj,
         )
+        if isinstance(attn_out, tuple):
+            # The merged output, quantized per token by the DCP merge:
+            # `self.o_proj(x)` with its activation quant done upstream.
+            assert prequant_oproj
+            x_q, x_scale = attn_out
+            if getattr(self, "token_split", False):
+                # As below: lift the token-split q projection's buffers too.
+                x_scale = _retain_buffers(
+                    x_scale, *[getattr(self.q_b_ts, n) for n in self._ts_qb_ts_names]
+                )
+            out = prequantized_matmul(
+                x_q, x_scale, self.o_proj.weight, self.o_proj.weight_scale
+            )
+            if self.o_proj.reduce_results and self.o_proj.tp_size > 1:
+                out = tensor_model_parallel_all_reduce(out)
+            return out
         if getattr(self, "token_split", False) and isinstance(attn_out, torch.Tensor):
             # Each branch also lifts the other's q projection, through the
             # attribute path the other side reads it by (_retain_buffers).
@@ -4936,6 +4967,30 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
 
 
 VllmMultiHeadLatentAttentionWrapper = VllmTPUMultiHeadLatentAttentionWrapper
+
+
+def arm_vspace_quant(model: torch.nn.Module) -> int:
+    """TPU_DCP_MERGE_VSPACE_QUANT: let each MLA wrapper whose o_proj is a plain
+    per-channel FP8 projection take the DCP V-space merge's per-token quant
+    (`vspace_quant`); returns how many. Not with an output gate, which
+    multiplies the merged output before o_proj, nor with
+    TPU_DCP_MLA_OPROJ_ALL_REDUCE's group o_proj. Builds the prequantized
+    matmul op, which the compiled forward only reads."""
+    n = 0
+    for w in model.modules():
+        if (
+            isinstance(w, VllmTPUMultiHeadLatentAttentionWrapper)
+            and w.g_proj is None
+            and not w.gate_is_fused
+            and w.kimi_preprocess is None
+            and getattr(w.mla_attn, "W_O_dcp_qrep", None) is None
+            and getattr(w.o_proj, "input_is_parallel", False)
+            and is_xla_fp8_projection(w.o_proj)
+        ):
+            get_prequantized_matmul_op()
+            w.vspace_quant = True
+            n += 1
+    return n
 
 
 @DeepseekScalingRotaryEmbedding.register_oot

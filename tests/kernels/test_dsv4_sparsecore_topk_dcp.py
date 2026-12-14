@@ -20,6 +20,8 @@ runs: several rows per subcore, one, padding rows no rank sees, and parts
 longer than tile memory, which are streamed.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -27,6 +29,7 @@ import pytest
 
 from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk_dcp import (
     ROW_WORDS,
+    score_keys,
     sparsecore_topk_dcp,
 )
 
@@ -41,12 +44,16 @@ def _need_devices(dcp_size):
         pytest.skip(f"needs {dcp_size} devices, have {len(jax.devices())}")
 
 
-def _run(scores, lengths, k, lanes=False, spread_pick=False):
+def _run(
+    scores, lengths, k, lanes=False, spread_pick=False, keys_in=False, compact=None
+):
     """scores f32[dcp, b, n], lengths i32[dcp, b] -> i32[dcp, b, k].
 
     `lanes` puts a leading size-1 axis on the mesh, as the served DCP mesh
     carries for the TP lanes DCP does not shard over. `spread_pick` has every
-    subcore of the owner rank pick its share of the owned rows.
+    subcore of the owner rank pick its share of the owned rows. `keys_in`
+    hands the kernel `score_keys` of the scores instead; `compact` is passed
+    on (None: the env default).
     """
     dcp_size = scores.shape[0]
     devices = np.array(jax.devices()[:dcp_size])
@@ -56,14 +63,19 @@ def _run(scores, lengths, k, lanes=False, spread_pick=False):
         mesh = jax.sharding.Mesh(devices, (AXIS,))
 
     def local(s, ln, bounds):
+        s = s[0]
+        if keys_in:
+            s = score_keys(jax.lax.bitcast_convert_type(s, jnp.int32))
         return sparsecore_topk_dcp(
-            s[0],
+            s,
             k,
             ln[0],
             bounds,
             dcp_size=dcp_size,
             axis_name=AXIS,
             spread_pick=spread_pick,
+            keys_in=keys_in,
+            compact=compact,
         )[None]
 
     fn = jax.jit(
@@ -129,6 +141,7 @@ def _case(dcp_size, b, n, lo, hi, seed, levels=0, live=None):
 
 
 @pytest.mark.multichip
+@pytest.mark.parametrize("keys_in", [False, True])
 @pytest.mark.parametrize("spread_pick", [False, True])
 @pytest.mark.parametrize("dcp_size", [2, 4, 8])
 @pytest.mark.parametrize(
@@ -140,11 +153,14 @@ def _case(dcp_size, b, n, lo, hi, seed, levels=0, live=None):
         (16, 16384, 8000, 16384, 0, None),  # fewer rows than subcores
     ],
 )
-def test_matches_the_global_topk(dcp_size, b, n, lo, hi, levels, live, spread_pick):
+def test_matches_the_global_topk(
+    dcp_size, b, n, lo, hi, levels, live, spread_pick, keys_in
+):
     _need_devices(dcp_size)
     k = 512
     scores, lengths = _case(dcp_size, b, n, lo, hi, dcp_size, levels, live)
-    _check(_run(scores, lengths, k, spread_pick=spread_pick), scores, lengths, k)
+    out = _run(scores, lengths, k, spread_pick=spread_pick, keys_in=keys_in)
+    _check(out, scores, lengths, k)
 
 
 @pytest.mark.multichip
@@ -158,12 +174,36 @@ def test_mesh_with_a_lane_axis(b):
 
 
 @pytest.mark.multichip
-def test_parts_longer_than_tile_memory_are_streamed():
+@pytest.mark.parametrize("keys_in", [False, True])
+def test_parts_longer_than_tile_memory_are_streamed(keys_in):
     dcp_size = 2
     _need_devices(dcp_size)
     n = 2 * ROW_WORDS + 4096
     scores, lengths = _case(dcp_size, 4, n, ROW_WORDS + 1, n, 3)
-    _check(_run(scores, lengths, 2048), scores, lengths, 2048)
+    _check(_run(scores, lengths, 2048, keys_in=keys_in), scores, lengths, 2048)
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("spread_pick", [False, True])
+@pytest.mark.parametrize("b", [8, 64])  # one row per subcore; several
+def test_compacted_parts_emit_what_streamed_parts_do(b, spread_pick):
+    """Compaction changes no output word: same columns, same order.
+
+    Streamed parts with spread-out scores compact after a level or two;
+    rows of a few distinct values keep a fat window and stay streamed, so a
+    pass mixes both kinds. Rank 1's parts of some rows score far below rank
+    0's and compact to no entries."""
+    dcp_size = 2
+    _need_devices(dcp_size)
+    n = 2 * ROW_WORDS + 4096
+    scores, lengths = _case(dcp_size, b, n, ROW_WORDS // 4, n, 11)
+    ties, _ = _case(dcp_size, b, n, 0, 0, 12, levels=4)
+    scores[:, ::3] = ties[:, ::3]
+    scores[1, 1::4] -= 1000
+    run = functools.partial(_run, scores, lengths, 2048, keys_in=True)
+    out = run(spread_pick=spread_pick, compact=True)
+    _check(out, scores, lengths, 2048)
+    np.testing.assert_array_equal(out, run(spread_pick=spread_pick, compact=False))
 
 
 @pytest.mark.multichip
