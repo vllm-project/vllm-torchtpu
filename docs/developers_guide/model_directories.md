@@ -219,6 +219,7 @@ path it takes without the field.
 | Field | What it does | Limits |
 |---|---|---|
 | `sampling_params_memo` | `_padded_sampling_params` hands back the previous step's three device tensors while the requests' host temperature, top_k and top_p bytes repeat; `_sampler_topk_candidates` keeps its last result on the bytes of the requests' top_k. | Keeps up to 17 entries of device tensors; a miss uploads with blocking copies. Not with a grammar mask (top-k memo). |
+| `sampling_copies_whole` | `InputBatch._make_sampling_metadata` refreshes each 1-D device sampling buffer whole, one program per buffer (`runner/sampling_copies.py`), warmed in `capture_model`. | Six more warmed programs. |
 
 ## Order and overrides
 
