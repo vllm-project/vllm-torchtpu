@@ -1269,7 +1269,7 @@ class RaidenWeightTransferEngine(
 
     @property
     def last_checksums(self) -> dict[str, Any]:
-        """Post-H2D checksums (if enabled) plus receiver metrics under RAIDEN_METRICS_KEY."""
+        """Post-H2D checksums (if enabled) and receiver metrics."""
         return dict(self._last_checksums)
 
     def _require_sync(self, op: str) -> RaidenWorkerSync:
