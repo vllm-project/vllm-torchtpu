@@ -714,23 +714,6 @@ class RayDistributedExecutorV2(RayExecutorV2):
                     "engine a contiguous, aligned set of chips."
                 )
 
-        # Step 2 orders hosts, but the chip each worker gets on a host is
-        # Ray's choice, and VLLM_RAY_BUNDLE_INDICES can override both. Under
-        # DP with EP, TPUWorker joins torch.distributed at its slice rank, so
-        # the worker rank order does not reach the collectives.
-        slice_ranks = [rank for rank, _, _ in slice_placements]
-        if not (
-            dp_size > 1 and self.parallel_config.enable_expert_parallel
-        ) and slice_ranks != sorted(slice_ranks):
-            logger.warning(
-                "RayDistributedExecutorV2 | Worker ranks do not follow slice "
-                "ranks: workers 0..%d hold slice ranks %s. Collectives follow "
-                "worker rank, so they take a permuted path through the slice "
-                "and can be slower on multi-host slices.",
-                len(slice_ranks) - 1,
-                slice_ranks,
-            )
-
         # Let rank 0 reserve its TCPStore on its own host, matching vLLM's
         # two-phase RayWorkerProc startup and avoiding a free-port race.
         distributed_init_method = ray.get(

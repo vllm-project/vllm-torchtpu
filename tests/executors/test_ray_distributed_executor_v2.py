@@ -48,7 +48,6 @@ class MockParallelConfig:
         self.data_parallel_size = 1
         self.data_parallel_rank = 0
         self.data_parallel_index = None
-        self.enable_expert_parallel = False
 
 
 class MockVllmConfig:
@@ -1194,11 +1193,6 @@ class TestTpuRayDistributedExecutorV2:
         return_value=9000,
     )
     @patch("vllm_torchtpu.executors.ray_distributed_executor_v2.MessageQueue")
-    @pytest.mark.parametrize(
-        ("chips", "warns"),
-        [([0, 1, 0, 1], False), ([1, 0, 0, 1], True)],
-        ids=["chips_in_order", "chips_swapped_on_host_0"],
-    )
     def test_init_executor_worker_ranks_follow_slice_order(
         self,
         mock_mq,
@@ -1209,14 +1203,10 @@ class TestTpuRayDistributedExecutorV2:
         mock_platform,
         mock_ray,
         monkeypatch,
-        chips,
-        warns,
     ):
         # The driver runs on slice host 1 (worker id 1), so
         # get_bundles_sorted_by_node returns its bundles first. Worker ranks
         # must still follow the slice: ranks 0-1 on host 0, ranks 2-3 on host 1.
-        # The chip Ray hands each worker is outside the executor's control, so
-        # a within-host swap is reported rather than fixed.
         monkeypatch.delenv("VLLM_RAY_BUNDLE_INDICES", raising=False)
         mock_platform.ray_device_key = "TPU"
         mock_ray.is_initialized.return_value = True
@@ -1255,7 +1245,7 @@ class TestTpuRayDistributedExecutorV2:
         mock_ray.remote.return_value = mock_remote_class
         worker_nodes = ["node_z", "node_z", "node_a", "node_a"]
         mock_ray.get.side_effect = [
-            [(node, [chip]) for node, chip in zip(worker_nodes, chips)],
+            [(node, [chip]) for node, chip in zip(worker_nodes, [0, 1, 0, 1])],
             "tcp://10.0.0.9:9000",
             [None] * 4,
             [{"status": "READY", "handle": f"handle_{i}"} for i in range(4)],
@@ -1266,7 +1256,6 @@ class TestTpuRayDistributedExecutorV2:
                 rde2, "get_bundles_sorted_by_node", return_value=bundle_to_node
             ),
             patch.object(rde2, "get_tpu_multihost_topology", return_value="2x2x1"),
-            patch.object(rde2, "logger") as mock_logger,
         ):
             try:
                 executor._init_executor()
@@ -1281,43 +1270,45 @@ class TestTpuRayDistributedExecutorV2:
             actor.initialize_worker.remote.call_args[0][1]["NODE_RANK"]
             for actor in actors
         ] == ["0", "0", "1", "1"]
-        warned = any(
-            "do not follow slice ranks" in call.args[0]
-            for call in mock_logger.warning.call_args_list
-        )
-        assert warned == warns
+
+
+# Slice order of four hosts on a chain. It differs from the hosts' text order
+# and from their node-ID order (hb=n0, ha=n1, hd=n2, hc=n3), so sorting on
+# either would fail these cases.
+_SLICE_HOSTS = ["hc", "ha", "hd", "hb"]
 
 
 @pytest.mark.parametrize(
     ("bundles", "expected_bundle_order"),
     [
-        # A 4-host chain whose Ray node IDs put the non-driver hosts in the
-        # order 3, 1, 2: a TP ring in that order crosses the middle link twice
-        # as often as in slice order.
+        # The driver's host (slice host 0) first, then node-ID order: slice
+        # hosts 0, 3, 1, 2, an order whose TP ring crosses the middle link
+        # twice as often. hb's bundles are out of index order, so the stable
+        # sort must keep them as given.
         (
             [
-                (0, "n0", "h0"),
-                (1, "n0", "h0"),
-                (6, "n3", "h3"),
-                (7, "n3", "h3"),
-                (2, "n1", "h1"),
-                (3, "n1", "h1"),
-                (4, "n2", "h2"),
-                (5, "n2", "h2"),
+                (0, "n3", "hc"),
+                (1, "n3", "hc"),
+                (7, "n0", "hb"),
+                (6, "n0", "hb"),
+                (2, "n1", "ha"),
+                (3, "n1", "ha"),
+                (4, "n2", "hd"),
+                (5, "n2", "hd"),
             ],
-            [0, 1, 2, 3, 4, 5, 6, 7],
+            [0, 1, 2, 3, 4, 5, 7, 6],
         ),
         # The driver is on slice host 2 and Ray lists its bundle first. Rank 0
         # still goes to slice host 0, not to a rotation starting at the driver.
         (
-            [(0, "n2", "h2"), (1, "n0", "h0"), (2, "n1", "h1"), (3, "n3", "h3")],
-            [1, 2, 0, 3],
+            [(0, "n2", "hd"), (1, "n0", "hb"), (2, "n1", "ha"), (3, "n3", "hc")],
+            [3, 2, 0, 1],
         ),
     ],
     ids=["congested_chain", "driver_mid_slice"],
 )
 def test_order_bundles_by_slice(bundles, expected_bundle_order):
-    ordered = _order_bundles_by_slice(bundles, ["h0", "h1", "h2", "h3"])
+    ordered = _order_bundles_by_slice(bundles, _SLICE_HOSTS)
     assert [bundle_idx for bundle_idx, _, _ in ordered] == expected_bundle_order
 
 
