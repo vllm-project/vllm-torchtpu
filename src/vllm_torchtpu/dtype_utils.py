@@ -15,7 +15,12 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 # TPU supports fp8 as a storage dtype, but it does not support converting from
 # uint8 to fp32 directly. Because of this, TPU uses a different dtype mapping
@@ -42,6 +47,15 @@ def to_torch_dtype(dtype: str | torch.dtype) -> torch.dtype:
     if resolved is None:
         raise ValueError(f"Unsupported TPU dtype string: {dtype!r}")
     return resolved
+
+
+def kv_cache_torch_dtype(vllm_config: VllmConfig) -> torch.dtype:
+    """The KV cache's ``torch.dtype``; ``--kv-cache-dtype auto`` means the
+    model's dtype."""
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    if cache_dtype == "auto":
+        cache_dtype = vllm_config.model_config.dtype
+    return to_torch_dtype(cache_dtype)
 
 
 def _merge_storage_dtypes() -> dict[str, torch.dtype]:
