@@ -236,7 +236,8 @@ def test_dcp_forward_reuses_the_ops_built_with_the_layer_modes_and_tiles(
         native_fp8=pv_static, native_fp8_prefill=pv_static, decode_exp2=True
     )
     impl = _impl()
-    # As the model's settings and tile rule set them before the kernels are built.
+    # As the model's settings, its tile rule and an explicit skip set them
+    # before the kernels are built.
     impl.attention_modes = modes
     impl.tuned_tiles = True
     impl.skip_empty_mixed = True
