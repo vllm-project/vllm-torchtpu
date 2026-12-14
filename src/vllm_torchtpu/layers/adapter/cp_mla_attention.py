@@ -1182,9 +1182,11 @@ def merge_send_layout(
 
 
 _RAGGED_A2A_OPS: dict = {}
-# This rank's DCP index as an int32 [1] device tensor: the exchange takes it
-# as data (XLA's SPMD export refuses `axis_index`'s partition-id).
+# This rank's DCP index (and, on a mesh of more than one DCP lane, its lane
+# index) as int32 [1] device tensors: the exchanges take them as data (XLA's
+# SPMD export refuses `axis_index`'s partition-id).
 _DCP_RANK: torch.Tensor | None = None
+_DCP_LANE: torch.Tensor | None = None
 
 
 def _ragged_all_to_all(
@@ -1223,8 +1225,8 @@ def prebuild_ragged_all_to_all(world: int, skip: int = 0) -> None:
 
 
 def _retain_rank(out: torch.Tensor) -> torch.Tensor:
-    """`out` plus a zero read from the rank buffer, on the merge branch that
-    does not run the ragged exchange: the backbone warmup hands a bucket over
+    """`out` plus a zero read from the rank (and lane) buffer, on the merge
+    branches that do not lift them: the backbone warmup hands a bucket over
     only between traces that lift the same buffers (as
     `small_all_reduce_op.retain`). A dead read would be eliminated, so the
     zero rides on `out`."""
@@ -1233,7 +1235,11 @@ def _retain_rank(out: torch.Tensor) -> torch.Tensor:
     if _DCP_RANK is None or not shape_variants.in_warmup():
         return out
     value = _DCP_RANK[0].to(out.dtype)
-    return out + (value - value)
+    zero = value - value
+    if _DCP_LANE is not None:
+        lane_value = _DCP_LANE[0].to(out.dtype)
+        zero = zero + (lane_value - lane_value)
+    return out + zero
 
 
 def _build_ragged_all_to_all(world: int, skip: int = 0):
@@ -2190,7 +2196,8 @@ def prebuild_sized_merge(world: int) -> None:
     _SIZED_MERGE_OPS[world] = merge
 
 
-_ONLINE_COMBINE_OPS: dict[tuple[int, str, bool, bool, int, bool], Any] = {}
+# Values: (op, multi_lane); a multi-lane op also takes the lane operand.
+_ONLINE_COMBINE_OPS: dict[tuple[int, str, bool, bool, int, bool], tuple[Any, bool]] = {}
 _DCP_CHIP_PAIRS_CACHE: dict[tuple, bool] = {}
 
 
@@ -2348,13 +2355,18 @@ def _ensure_online_lse_combine_op(
     use_live: bool,
     out_vmem: bool = True,
     group: Any | None = None,
-):
-    global _DCP_RANK
+) -> tuple[Any, bool]:
+    """The online-LSE combine op for a DCP group of ``world`` ranks and whether
+    it takes the lane operand: on a mesh of more than one DCP lane (TP > DCP,
+    e.g. TP16/DCP8) each lane combines over its own DCP ranks, and the kernel
+    addresses peers by (lane, rank)."""
+    global _DCP_RANK, _DCP_LANE
     from jax.sharding import PartitionSpec as P
 
     from vllm_torchtpu.distributed.dcp import (
         DCP_AXIS_NAME,
         DCP_LANE_AXIS_NAME,
+        dcp_lane_operand,
         dcp_rank_operand,
         get_or_create_dcp_mesh,
     )
@@ -2381,14 +2393,12 @@ def _ensure_online_lse_combine_op(
     lane_axes = tuple(a for a in mesh.axis_names if a != DCP_AXIS_NAME)
     assert len(lane_axes) <= 1, mesh.axis_names
     lane_axis = lane_axes[0] if lane_axes else DCP_LANE_AXIS_NAME
-    if lane_axis in mesh.axis_names and int(mesh.shape[lane_axis]) > 1:
-        raise NotImplementedError(
-            "TPU_DCP_ONLINE_LSE_COMBINE takes a DCP mesh of one lane, got "
-            f"{dict(mesh.shape)}"
-        )
+    multi_lane = lane_axis in mesh.axis_names and int(mesh.shape[lane_axis]) > 1
 
     if _DCP_RANK is None:
         _DCP_RANK = dcp_rank_operand(torch.device("tpu"))
+    if multi_lane and _DCP_LANE is None:
+        _DCP_LANE = dcp_lane_operand(torch.device("tpu"))
 
     key = (world, mode, use_live, out_vmem, max_single_pass_tokens, fast_pairs)
     cached = _ONLINE_COMBINE_OPS.get(key)
@@ -2450,7 +2460,42 @@ def _ensure_online_lse_combine_op(
         + ("_live" if use_live else "")
         + ("_ov" if out_vmem else "")
     )
-    if use_live:
+    if multi_lane and use_live:
+        in_specs = (spec, spec, P(), spec, spec)
+
+        def fn(
+            o: jax.Array,
+            lse_in: jax.Array,
+            live: jax.Array,
+            rank: jax.Array,
+            lane: jax.Array,
+        ) -> jax.Array:
+            return jax.shard_map(
+                lambda a, b, lv, rk, ln: _run_combine(a, b, rk, lane=ln, live=lv),
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=spec,
+                check_vma=False,
+            )(o, lse_in, live, rank, lane)
+
+    elif multi_lane:
+        in_specs = (spec, spec, spec, spec)
+
+        def fn(
+            o: jax.Array,
+            lse_in: jax.Array,
+            rank: jax.Array,
+            lane: jax.Array,
+        ) -> jax.Array:
+            return jax.shard_map(
+                lambda a, b, rk, ln: _run_combine(a, b, rk, lane=ln),
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=spec,
+                check_vma=False,
+            )(o, lse_in, rank, lane)
+
+    elif use_live:
         in_specs = (spec, spec, P(), spec)
 
         def fn(
@@ -2487,8 +2532,9 @@ def _ensure_online_lse_combine_op(
         output_partition_specs=spec,
         fake=fake,
     )
-    _ONLINE_COMBINE_OPS[key] = op
-    return op
+    entry = (op, multi_lane)
+    _ONLINE_COMBINE_OPS[key] = entry
+    return entry
 
 
 def prebuild_online_lse_combine(world: int) -> None:
@@ -2510,7 +2556,9 @@ def merge_lse_partials_online_combine(
     ``group`` into ``[T, H // world, D]`` bf16 via ``dcp_online_lse_combine``."""
     world = int(group.world_size)
     use_live = query_start_loc is not None
-    op = _ensure_online_lse_combine_op(world, use_live=use_live, group=group)
+    op, multi_lane = _ensure_online_lse_combine_op(
+        world, use_live=use_live, group=group
+    )
     part = output.contiguous()
     lse_f32 = (
         lse if lse.dtype == torch.float32 else lse.to(torch.float32)
@@ -2520,4 +2568,6 @@ def merge_lse_partials_online_combine(
         assert query_start_loc is not None
         args.append(query_start_loc[-1:].to(torch.int32))
     args.append(_DCP_RANK)
+    if multi_lane:
+        args.append(_DCP_LANE)
     return op(*args)
