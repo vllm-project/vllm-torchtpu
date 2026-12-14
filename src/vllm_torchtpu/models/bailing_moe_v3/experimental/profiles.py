@@ -14,9 +14,12 @@
 """Launch profiles, chosen with
 ``--additional-config '{"model_plan": {"profile": "<name>"}}'``.
 
-Each profile names a variant and the overrides it applies.
+Each profile picks one variant per slot of ``variants.VARIANTS`` (no slots
+yet, so ``baseline`` serves the defaults).
 """
 
+DEFAULT_PROFILE = "baseline"
+
 PROFILES = {
-    "baseline": {"variant": "ling_32_flash", "overrides": {}},
+    "baseline": {},
 }

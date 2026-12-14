@@ -13,4 +13,4 @@
 # limitations under the License.
 """Experimental variants: not served by default, not covered by the plan snapshots."""
 
-EXPERIMENTAL_VARIANTS: dict[str, dict] = {}
+VARIANTS: dict[str, dict] = {}
