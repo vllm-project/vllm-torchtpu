@@ -388,6 +388,15 @@ def _build_registry(mrope_cls: type) -> Mapping[type, RopeClassEntry]:
             build_spec=functools.partial(_yarn_spec, match_query_dtype=False),
             tier1="custom_op",
         ),
+        # DeepseekV4ScalingRotaryEmbedding keeps cos_sin_cache in fp32
+        # regardless of `rope.dtype`; DSv4 compressor, indexer, and
+        # attention wrappers read it via `cos_sin_cache.index_select`.
+        upstream.DeepseekV4ScalingRotaryEmbedding: RopeClassEntry(
+            build_spec=functools.partial(
+                _yarn_spec, match_query_dtype=False, cache_dtype=torch.float32
+            ),
+            tier1="custom_op",
+        ),
         upstream.Phi3LongRoPEScaledRotaryEmbedding: RopeClassEntry(
             build_spec=_longrope_spec, tier1=None
         ),
@@ -418,15 +427,6 @@ def _build_registry(mrope_cls: type) -> Mapping[type, RopeClassEntry]:
             upstream.FourierRotaryEmbedding: RopeClassEntry(),
             upstream.Llama4VisionRotaryEmbedding: RopeClassEntry(),
             upstream.DualChunkRotaryEmbedding: RopeClassEntry(),
-            # DeepseekV4ScalingRotaryEmbedding keeps cos_sin_cache in fp32
-            # regardless of `rope.dtype`; DSv4 compressor, indexer, and
-            # attention wrappers read it via `cos_sin_cache.index_select`.
-            upstream.DeepseekV4ScalingRotaryEmbedding: RopeClassEntry(
-                build_spec=functools.partial(
-                    _yarn_spec, match_query_dtype=False, cache_dtype=torch.float32
-                ),
-                tier1="custom_op",
-            ),
         }
     )
     return types.MappingProxyType(entries)

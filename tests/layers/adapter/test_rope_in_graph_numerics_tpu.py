@@ -280,9 +280,6 @@ def test_compiled_tier1_forward_matches_table_on_tpu(
         MRotaryEmbedding,
         RotaryEmbedding,
     )
-    from vllm.model_executor.layers.rotary_embedding.deepseek_scaling_rope import (
-        DeepseekV4ScalingRotaryEmbedding,
-    )
 
     from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op  # noqa: F401
 
@@ -308,19 +305,7 @@ def test_compiled_tier1_forward_matches_table_on_tpu(
                 64, 64, 128, 10000.0, True, [1.0, 2.0], torch.bfloat16
             )
         if case == "deepseek_v4_scaling":
-            return DeepseekV4ScalingRotaryEmbedding(
-                128,
-                64,
-                128,
-                10000.0,
-                False,
-                4.0,
-                torch.bfloat16,
-                beta_fast=32,
-                beta_slow=1,
-                mscale=0.707,
-                mscale_all_dim=0,
-            )
+            return _make_dsv4_rope(max_position=128)
         return DeepseekScalingRotaryEmbedding(
             64,
             64,
@@ -463,14 +448,31 @@ def test_mla_wrapper_process_weights_after_loading_tracks_tpu_device(
         assert wrapper.rotary_emb.cos_sin_cache.device.type == "tpu"
 
 
-def test_deepseek_v4_index_select_matches_cpu_table_on_tpu(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """`cos_sin_cache.index_select` on TPU reproduces DSv4's fp32 CPU table."""
-    import torch_tpu  # noqa: F401
+def _make_dsv4_rope(*, max_position: int) -> Any:
     from vllm.model_executor.layers.rotary_embedding.deepseek_scaling_rope import (
         DeepseekV4ScalingRotaryEmbedding,
     )
+
+    return DeepseekV4ScalingRotaryEmbedding(
+        128,
+        64,
+        max_position,
+        10000.0,
+        False,
+        4.0,
+        torch.bfloat16,
+        beta_fast=32,
+        beta_slow=1,
+        mscale=0.707,
+        mscale_all_dim=0,
+    )
+
+
+def test_deepseek_v4_index_select_matches_cpu_table_on_tpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`cos_sin_cache.index_select` on TPU matches DSv4's fp32 CPU table (16k rows)."""
+    import torch_tpu  # noqa: F401
 
     from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op  # noqa: F401
 
@@ -478,40 +480,35 @@ def test_deepseek_v4_index_select_matches_cpu_table_on_tpu(
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))
     dev = torch.device("tpu")
 
-    def _make() -> DeepseekV4ScalingRotaryEmbedding:
-        return DeepseekV4ScalingRotaryEmbedding(
-            128,
-            64,
-            128,
-            10000.0,
-            False,
-            4.0,
-            torch.bfloat16,
-            beta_fast=32,
-            beta_slow=1,
-            mscale=0.707,
-            mscale_all_dim=0,
-        )
-
     with set_current_vllm_config(config):
-        config.additional_config[rope_in_graph_flag.KEY] = False
-        with torch.device("cpu"):
-            ref = _make()
+        previous_threads = torch.get_num_threads()
+        try:
+            torch.set_num_threads(1)
+            config.additional_config[rope_in_graph_flag.KEY] = False
+            with torch.device("cpu"):
+                ref = _make_dsv4_rope(max_position=4096)
+        finally:
+            torch.set_num_threads(previous_threads)
         config.additional_config[rope_in_graph_flag.KEY] = True
         with dev:
-            uut = _make()
+            uut = _make_dsv4_rope(max_position=4096)
 
     assert sum(b.numel() for b in uut.buffers()) == 0
     assert isinstance(uut.cos_sin_cache, rope_in_graph.InGraphCosSinCache)
     ref_table = ref.cos_sin_cache
     assert isinstance(ref_table, torch.Tensor) and ref_table.dtype == torch.float32
+    assert ref_table.shape[0] == 4096 * 4
 
-    pos = torch.arange(ref_table.shape[0], dtype=torch.int32, device=dev)
-    compiled_rows = torch.compile(
-        lambda p: uut.cos_sin_cache.index_select(0, p),
-        backend="tpu",
-        fullgraph=True,
-        dynamic=False,
-    )(pos)
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def eval_chunk(pos: torch.Tensor) -> torch.Tensor:
+        return uut.cos_sin_cache.index_select(0, pos)
+
+    outs = [
+        eval_chunk(
+            torch.arange(s, s + _CHUNK_SIZE, dtype=torch.int32, device=dev)
+        ).cpu()
+        for s in range(0, ref_table.shape[0], _CHUNK_SIZE)
+    ]
+    compiled_rows = torch.cat(outs, dim=0)
     assert compiled_rows.dtype == torch.float32
-    torch.testing.assert_close(compiled_rows.cpu(), ref_table, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(compiled_rows, ref_table, rtol=1e-4, atol=1e-4)

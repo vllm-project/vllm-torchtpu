@@ -233,8 +233,7 @@ def test_attention_constructs_tpu_swa_cache(monkeypatch, request, compress_ratio
 
 
 def test_attention_converts_rope_caches_when_in_graph_enabled(monkeypatch, request):
-    """DSv4 rotary modules convert to in-graph cos/sin when `tpu_rope_in_graph` is on
-    and stay tensor-backed when it is off, with bit-identical `index_select` rows."""
+    """DSv4 rotary caches convert in-graph when enabled and stay tensors when off."""
     from vllm.model_executor.layers import rotary_embedding as rope_lib
     from vllm.platforms import current_platform
 

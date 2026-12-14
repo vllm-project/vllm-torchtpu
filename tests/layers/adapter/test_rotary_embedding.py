@@ -870,7 +870,7 @@ def test_dynamo_fullgraph_compile_across_tier1_and_tier2_paths():
             False,
             4.0,
             torch.bfloat16,
-            mscale=0.707,
+            mscale=1.0,
             mscale_all_dim=0.707,
         )
         r_mint = MRotaryEmbeddingInterleaved(
