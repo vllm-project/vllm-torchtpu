@@ -114,8 +114,11 @@ stage that must drain before each hand-off drains on a helper thread:
   launch failure from the helper thread.
 """
 
+import sys
 import threading
-from collections.abc import Iterator
+import time
+import traceback
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -134,6 +137,104 @@ logger = init_logger(__name__)
 # The intermediate tensors every stage passes on.
 HIDDEN_STATES = "hidden_states"
 RESIDUAL = "residual"
+
+
+class _Watchdog:
+    """Reports a hand-off wait that lasts longer than TPU_PP_WAVE_WATCHDOG_S.
+
+    Each thread keeps a stack of the waits it is in (a runner call, a drain,
+    the world barrier, a wait for the helper thread). A helper thread checks
+    them; when the innermost wait of a thread has lasted the limit, it logs
+    that wait, the waits around it, the wave's counters and every thread's
+    stack, once per wait. A limit of 0 turns it off.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._waits: dict[int, list[tuple[str, float]]] = {}
+        self._reported: set[tuple[int, float]] = set()
+        self.limit_s = 0.0
+        self._describe: Callable[[], str] | None = None
+        self._thread: threading.Thread | None = None
+
+    def configure(self, limit_s: float, describe: Callable[[], str]) -> None:
+        self.limit_s = max(float(limit_s), 0.0)
+        self._describe = describe
+        if self.limit_s > 0 and self._thread is None:
+            self._thread = threading.Thread(
+                target=self._loop, name="pp-wave-watchdog", daemon=True
+            )
+            self._thread.start()
+
+    @contextmanager
+    def waiting(self, what: str) -> Iterator[None]:
+        if self.limit_s <= 0:
+            yield
+            return
+        ident = threading.get_ident()
+        since = time.monotonic()
+        with self._lock:
+            self._waits.setdefault(ident, []).append((what, since))
+        try:
+            yield
+        finally:
+            with self._lock:
+                stack = self._waits.get(ident)
+                if stack:
+                    stack.pop()
+                if not stack:
+                    self._waits.pop(ident, None)
+                self._reported.discard((ident, since))
+
+    def check(self) -> int:
+        """Logs every wait that has reached the limit and was not logged yet;
+        returns how many."""
+        if self.limit_s <= 0:
+            return 0
+        now = time.monotonic()
+        with self._lock:
+            stuck = [
+                (ident, list(stack))
+                for ident, stack in self._waits.items()
+                if stack
+                and now - stack[-1][1] >= self.limit_s
+                and (ident, stack[-1][1]) not in self._reported
+            ]
+            for ident, stack in stuck:
+                self._reported.add((ident, stack[-1][1]))
+        if not stuck:
+            return 0
+        names = {t.ident: t.name for t in threading.enumerate()}
+        state = self._describe() if self._describe is not None else ""
+        for ident, stack in stuck:
+            what, since = stack[-1]
+            outer = "".join(f" < {w}" for w, _ in reversed(stack[:-1]))
+            logger.error(
+                "PP wave watchdog: thread %s has waited %.0f s in %s%s; %s",
+                names.get(ident, ident),
+                now - since,
+                what,
+                outer,
+                state,
+            )
+        stacks = []
+        for ident, frame in sys._current_frames().items():
+            stacks.append(f"Thread {names.get(ident, ident)}:\n")
+            stacks.extend(traceback.format_stack(frame))
+        logger.error("PP wave watchdog: every thread's stack\n%s", "".join(stacks))
+        return len(stuck)
+
+    def _loop(self) -> None:
+        while self.limit_s > 0:
+            time.sleep(min(max(self.limit_s / 4, 0.05), 30.0))
+            try:
+                self.check()
+            except Exception:
+                logger.exception("PP wave watchdog failed")
+        self._thread = None
+
+
+_WATCHDOG = _Watchdog()
 
 
 def pp_rank_flags(parallel_config: Any) -> tuple[bool, bool]:
@@ -165,11 +266,13 @@ def _drain_slice(fence: "TpuEvent | None" = None) -> None:
     from torch_tpu._internal.sync import sync
     from vllm.distributed.parallel_state import get_world_group
 
-    if fence is None:
-        sync.synchronize(None, wait=True)
-    else:
-        fence.synchronize()
-    dist.barrier(group=get_world_group().cpu_group)
+    with _WATCHDOG.waiting("device drain"):
+        if fence is None:
+            sync.synchronize(None, wait=True)
+        else:
+            fence.synchronize()
+    with _WATCHDOG.waiting("world barrier"):
+        dist.barrier(group=get_world_group().cpu_group)
 
 
 def _launch_now(op, carried: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
@@ -286,11 +389,33 @@ class PPWave:
             ),
             ", launched from a helper thread" if self.async_handoff else "",
         )
+        from vllm_torchtpu import envs
+
+        _WATCHDOG.configure(envs.TPU_PP_WAVE_WATCHDOG_S, self.describe)
+
+    def describe(self) -> str:
+        """The wave's counters and hand-off thread state, for the watchdog."""
+        import torch.distributed as dist
+
+        global_rank = dist.get_rank() if dist.is_initialized() else -1
+        return (
+            f"global rank {global_rank}, stage {self.rank}/{self.size} column "
+            f"{self.column}/{self.columns}: launches {self.launches}, burst "
+            f"{self.bursts} open={self.burst_open} with {self.burst_launches} "
+            f"launches and {self.forwards} forwards, pending="
+            f"{self.pending is not None}, in_step={self._in_step}, hand-off "
+            f"thread queued={self._async_queued is not None} busy="
+            f"{self._async_busy} drained={self._async_drained is not None} "
+            f"issuing={self._async_issuing}"
+        )
 
     def _launch_blocking(
         self, carried: tuple[torch.Tensor, ...]
     ) -> tuple[torch.Tensor, ...]:
-        with TraceAnnotation("PP:Handoff"):
+        with (
+            TraceAnnotation("PP:Handoff"),
+            _WATCHDOG.waiting(f"hand-off launch {self.launches + 1}"),
+        ):
             if self.drain_before_handoff:
                 _drain_slice()
             return _launch_now(self.op, carried)
@@ -318,7 +443,8 @@ class PPWave:
             self._async_cv.wait_for(lambda: not self._async_issuing)
             self._in_step += 1
         try:
-            yield
+            with _WATCHDOG.waiting("runner call"):
+                yield
         finally:
             with self._async_cv:
                 self._in_step -= 1
@@ -336,7 +462,10 @@ class PPWave:
                 target=self._async_loop, name="pp-wave-handoff", daemon=True
             )
             self._async_thread.start()
-        with self._async_cv:
+        with (
+            _WATCHDOG.waiting(f"queueing hand-off launch {self.launches}"),
+            self._async_cv,
+        ):
             self._async_cv.wait_for(self._async_idle)
             self._async_queued = (carried, fence)
             self._async_cv.notify_all()
@@ -353,7 +482,10 @@ class PPWave:
             error: BaseException | None = None
             try:
                 if self.drain_before_handoff:
-                    with TraceAnnotation("PP:Drain"):
+                    with (
+                        TraceAnnotation("PP:Drain"),
+                        _WATCHDOG.waiting("draining a queued hand-off"),
+                    ):
                         _drain_slice(fence)
             except BaseException as exc:  # re-raised on the worker thread
                 logger.exception(
@@ -398,7 +530,7 @@ class PPWave:
         and propagates helper errors."""
         if not self.async_handoff:
             return
-        with self._async_cv:
+        with _WATCHDOG.waiting("waiting for the hand-off thread"), self._async_cv:
             self._async_cv.wait_for(
                 lambda: self._async_queued is None
                 and not self._async_busy
@@ -510,7 +642,7 @@ class PPWave:
         for a forward, sending what it still holds (zeros otherwise), so
         every forward in flight moves one stage further."""
         self._open_burst()
-        with TraceAnnotation("PP:Push"):
+        with TraceAnnotation("PP:Push"), _WATCHDOG.waiting("push"):
             if self.rank == 0:
                 self._launch(self.zeros)
             else:
@@ -527,7 +659,7 @@ class PPWave:
         called once nothing is in flight."""
         if not self.burst_open:
             return
-        with TraceAnnotation("PP:Settle"):
+        with TraceAnnotation("PP:Settle"), _WATCHDOG.waiting("settle"):
             if self.rank == 0:
                 # Issues the queued hand-off and raises a helper failure; with
                 # two stages this stage launches nothing else.
