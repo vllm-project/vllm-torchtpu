@@ -162,9 +162,7 @@ def chunk_scheduling_group_base(slot: int, count: int) -> int:
     if slot < 0:
         raise ValueError(f"slot ({slot}) must be non-negative.")
     if not 1 <= count <= CHUNK_GROUP_SLOT_STRIDE:
-        raise ValueError(
-            f"count ({count}) must be in [1, {CHUNK_GROUP_SLOT_STRIDE}]."
-        )
+        raise ValueError(f"count ({count}) must be in [1, {CHUNK_GROUP_SLOT_STRIDE}].")
     return CHUNK_GROUP_BASE + slot * CHUNK_GROUP_SLOT_STRIDE
 
 
