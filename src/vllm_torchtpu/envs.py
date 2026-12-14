@@ -418,6 +418,7 @@ if TYPE_CHECKING:
     TPU_PREFILL_FUSED_QB_ABSORB: bool = False
     TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q: bool = False
     TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS: int = 0
+    TPU_INDEXER_OVERLAP_QB_PAIRS: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS: int = 2048
     TPU_PREFILL_FUSED_OPROJ_RS_FAST: bool = False
@@ -3274,6 +3275,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS": env_nonnegative_int(
         "TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS", 0
     ),
+    # With TPU_INDEXER_OVERLAP_QB_ABSORB: on the layers that run their own
+    # sparse-indexer top-k, the q_b projection pinned under the local
+    # SparseCore top-k runs 2-way across each chip's two TensorCores (each
+    # streams half of the fp8 weight's columns and the halves are exchanged
+    # over on-chip remote DMA) instead of every core streaming all of it. Same
+    # arithmetic per output column as today's fp8_skinny q_b; rows 4 / 5 are
+    # zero-padded to 8, rows 8 / 16 run as they are, anything else (or no DCP
+    # rank operand) keeps today's q_b. Default off: off, every path is
+    # unchanged.
+    "TPU_INDEXER_OVERLAP_QB_PAIRS": env_bool("TPU_INDEXER_OVERLAP_QB_PAIRS"),
     # With TPU_PREFILL_ROTATED_COLLECTIVES: o_proj's per-channel fp8 matmul runs
     # inside the rotated reduce-scatter kernel, each row block computed in the
     # order it is sent and sent while the next is computed, so the matmul

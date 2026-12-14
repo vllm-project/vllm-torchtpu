@@ -1219,3 +1219,435 @@ def fused_qb_absorb_chip_pairs(
         )
         return _call_qb_pairs_pq(call, rank_i32, q_in, q_s_b, w_qb, s_qb_2d, w_uk_t)
     return _call_qb_pairs_bf16(call, rank_i32, q_in, w_qb, s_qb_2d, w_uk_t)
+
+
+# TPU_INDEXER_OVERLAP_QB_PAIRS (default off). On the layers
+# that run their own sparse-indexer top-k, TPU_INDEXER_OVERLAP_QB_ABSORB pins the
+# MLA q_b projection under the local SparseCore top-k as `overlap_fn`, and that
+# q_b is replicated: every core streams the whole fp8 weight through
+# `fp8_skinny`. Here the same q_b runs 2-way across each chip's two TensorCores:
+# each core streams half of the weight's columns through fp8_skinny's own tiles
+# and the halves are exchanged over on-chip remote DMA, so both cores return the
+# full, identical q. Per output column the arithmetic is fp8_skinny's (the same
+# activation quantization, the same [rows, K] x [K, tile] bf16 x fp8 dot with f32
+# accumulation, the same `y * x_scale * w_scale` and bf16 cast). Rows 4 / 5 are
+# zero-padded to 8 (a row's q depends on that row only) and cut back.
+COLLECTIVE_ID_QBOVL_PAIRS = 27
+QBOVL_PAIRS_ROWS = (4, 5, 8, 16)
+QBOVL_PAIRS_ROW_ALIGN = 8
+QBOVL_PAIRS_MODES = ("pallas", "pallas_hbm")
+_QBOVL_PAIRS_LOGGED: set = set()
+
+
+def _qbovl_pairs_log(msg: str) -> None:
+    """Logs `msg` once per process (the served engagement probe)."""
+    if msg in _QBOVL_PAIRS_LOGGED:
+        return
+    _QBOVL_PAIRS_LOGGED.add(msg)
+    from vllm_torchtpu.logger import init_logger
+
+    init_logger(__name__).info(msg)
+
+
+def _qbovl_pairs_vmem_bytes(m: int, k_dim: int, n: int, t: int, nbuf: int) -> int:
+    """Scoped VMEM of `_build_qbovl_pairs`: bf16 rows padded to 16 sublanes, the
+    [1, n] f32 scale to 8, blocked operands double-buffered."""
+    rows16 = -(-m // 16) * 16
+    rows8 = -(-m // 8) * 8
+    n_tiles = n // (2 * t)
+    return (
+        2 * rows16 * k_dim * 2  # x block
+        + 2 * 8 * n * 4  # per-column weight scale block
+        + 2 * rows16 * n * 2  # q block
+        + rows16 * k_dim * 2  # x_q held as bf16
+        + rows8 * 128 * 4  # x scale
+        + nbuf * k_dim * t  # this core's fp8 weight ring
+        + 2 * n_tiles * rows16 * t * 2  # own half sent, mate's half received
+    )
+
+
+def qbovl_pairs_refusal(x, w_q, w_s, *, num_cores: int, config=None) -> str | None:
+    """None when `qb_proj_chip_pairs` serves `(x, w_q, w_s)` with today's
+    fp8_skinny q_b arithmetic, else the reason it does not. Never raises."""
+    try:
+        from vllm_torchtpu.kernels.quantized_matmul import fp8_skinny
+
+        if num_cores < 2 or num_cores % 2 != 0:
+            return f"world {num_cores} (needs an even DCP world)"
+        if x.ndim != 2 or x.dtype != jnp.bfloat16:
+            return f"activation {x.dtype}{tuple(x.shape)} (bf16 [rows, k] only)"
+        rows, k_dim = x.shape
+        if rows not in QBOVL_PAIRS_ROWS:
+            return f"rows {rows} (serves {', '.join(map(str, QBOVL_PAIRS_ROWS))})"
+        if (
+            w_q.ndim != 2
+            or w_q.shape[0] != k_dim
+            or w_q.dtype != jnp.float8_e4m3fn
+            or tuple(w_s.shape) != (w_q.shape[1],)
+        ):
+            return f"weight {w_q.dtype}{tuple(w_q.shape)} scale {tuple(w_s.shape)}"
+        n = w_q.shape[1]
+        if config is None:
+            if not fp8_skinny.supports(rows, w_q, w_s):
+                return f"today's q_b is not fp8_skinny at {tuple(w_q.shape)}"
+            config = fp8_skinny.pick_config(k_dim, n)
+        split, t, nbuf = config
+        if split != "n" or n % (2 * t) != 0:
+            return f"fp8_skinny config {tuple(config)} does not halve N in whole tiles"
+        try:
+            info = pltpu.get_tpu_info()
+        except Exception as e:
+            return f"no TPU info ({type(e).__name__})"
+        if info.num_cores != 1:
+            return f"{info.num_cores} TensorCores per device (needs 1)"
+        m = -(-rows // QBOVL_PAIRS_ROW_ALIGN) * QBOVL_PAIRS_ROW_ALIGN
+        nbuf = max(1, min(nbuf, n // (2 * t)))
+        need = _qbovl_pairs_vmem_bytes(m, k_dim, n, t, nbuf)
+        if need > info.vmem_capacity_bytes * 3 // 4:
+            return f"VMEM {need} B over 3/4 of {info.vmem_capacity_bytes} B"
+        return None
+    except Exception as e:
+        return f"check raised {type(e).__name__}: {e}"
+
+
+def _qbovl_pairs_kernel(
+    rank_ref,
+    *all_refs,
+    axis: str,
+    lane_axis: str | None,
+    has_lane: bool,
+    t: int,
+    n_tiles: int,
+    nbuf: int,
+    q_dtype,
+):
+    # n_tiles: tiles of `t` columns in ONE core's half. The core with DCP rank
+    # parity c computes columns [c * n_tiles * t, (c + 1) * n_tiles * t).
+    mesh_type = pl.DeviceIdType.MESH
+    if has_lane:
+        lane_ref, *refs = all_refs
+        my_lane = lane_ref[0]
+    else:
+        refs = all_refs
+        my_lane = jnp.int32(0)
+    (
+        x_ref,
+        ws_ref,
+        w_hbm,
+        o_ref,
+        xq_ref,
+        xs_ref,
+        wbuf,
+        sem,
+        send_buf,
+        recv_buf,
+        send_sem,
+        recv_sem,
+    ) = refs
+
+    me = rank_ref[0]
+    parity = jax.lax.rem(me, 2)
+    mate = jax.lax.bitwise_xor(me, 1)
+    bsem = pltpu.get_barrier_semaphore()
+
+    def peer_id(j):
+        if lane_axis is not None:
+            return {lane_axis: my_lane, axis: j}
+        return {axis: j}
+
+    def w_cols(half, j):
+        return pl.ds((half * n_tiles + j) * t, t)
+
+    def out_cols(half, j):
+        return w_cols(half, j)
+
+    def copy_start(j):
+        slot = j % nbuf
+
+        @pl.when(parity == 0)
+        def _():
+            pltpu.make_async_copy(
+                w_hbm.at[:, w_cols(0, j)], wbuf.at[slot], sem.at[slot]
+            ).start()
+
+        @pl.when(parity == 1)
+        def _():
+            pltpu.make_async_copy(
+                w_hbm.at[:, w_cols(1, j)], wbuf.at[slot], sem.at[slot]
+            ).start()
+
+    def copy_wait(j):
+        slot = j % nbuf
+        pltpu.make_async_copy(wbuf.at[slot], wbuf.at[slot], sem.at[slot]).wait()
+
+    for j in range(min(nbuf, n_tiles)):
+        copy_start(j)
+    # Mate-only entry barrier (as fused_qb_absorb_chip_pairs): no remote write
+    # lands in a core's VMEM before that core is inside this call.
+    pl.semaphore_signal(bsem, 1, device_id=peer_id(me), device_id_type=mesh_type)
+    pl.semaphore_signal(bsem, 1, device_id=peer_id(mate), device_id_type=mesh_type)
+
+    # fp8_skinny's activation quantization, verbatim.
+    q_max = float(jnp.finfo(q_dtype).max)
+    x = x_ref[...]
+    scale = jnp.max(jnp.abs(x), axis=1, keepdims=True).astype(
+        jnp.float32
+    ) * jnp.float32(1.0 / q_max)
+    scale = jnp.where(scale == 0, jnp.float32(1.0), scale)
+    x_q = jnp.clip(
+        x.astype(jnp.float32) * (jnp.float32(1.0) / scale), -q_max, q_max
+    ).astype(q_dtype)
+    xq_ref[...] = x_q.astype(xq_ref.dtype)
+    xs_ref[...] = scale
+
+    dn = (((1,), (0,)), ((), ()))
+    for j in range(n_tiles):
+        slot = j % nbuf
+        copy_wait(j)
+        y = jax.lax.dot_general(
+            xq_ref[...], wbuf[slot], dn, preferred_element_type=jnp.float32
+        )
+        s_j = jnp.where(parity == 0, ws_ref[:, w_cols(0, j)], ws_ref[:, w_cols(1, j)])
+        q_j = (y * xs_ref[...] * s_j).astype(o_ref.dtype)
+        if j + nbuf < n_tiles:
+            copy_start(j + nbuf)
+        send_buf[j] = q_j
+        if j == 0:
+            pl.semaphore_wait(bsem, 2)
+        pltpu.make_async_remote_copy(
+            src_ref=send_buf.at[j],
+            dst_ref=recv_buf.at[j],
+            send_sem=send_sem.at[j],
+            recv_sem=recv_sem.at[j],
+            device_id=peer_id(mate),
+            device_id_type=mesh_type,
+        ).start()
+
+        @pl.when(parity == 0)
+        def _(j=j, q_j=q_j):
+            o_ref[:, out_cols(0, j)] = q_j
+
+        @pl.when(parity == 1)
+        def _(j=j, q_j=q_j):
+            o_ref[:, out_cols(1, j)] = q_j
+
+    for j in range(n_tiles):
+        pltpu.make_async_copy(recv_buf.at[j], recv_buf.at[j], recv_sem.at[j]).wait()
+        r_j = recv_buf[j]
+
+        @pl.when(parity == 0)
+        def _(j=j, r_j=r_j):
+            o_ref[:, out_cols(1, j)] = r_j
+
+        @pl.when(parity == 1)
+        def _(j=j, r_j=r_j):
+            o_ref[:, out_cols(0, j)] = r_j
+
+    for j in range(n_tiles):
+        pltpu.make_async_copy(send_buf.at[j], send_buf.at[j], send_sem.at[j]).wait()
+
+
+@functools.cache
+def _build_qbovl_pairs(
+    m: int,
+    k_dim: int,
+    n: int,
+    w_dtype,
+    t: int,
+    nbuf: int,
+    axis: str,
+    lane_axis: str | None,
+    has_lane: bool,
+):
+    n_tiles = n // (2 * t)
+    nbuf = max(1, min(nbuf, n_tiles))
+    align = 2 * 1024 * 1024
+    est = _qbovl_pairs_vmem_bytes(m, k_dim, n, t, nbuf)
+    max_vmem = pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
+    vmem_limit = min(max_vmem, max(16 * 1024 * 1024, -(-est // align) * align + align))
+    kern = functools.partial(
+        _qbovl_pairs_kernel,
+        axis=axis,
+        lane_axis=lane_axis,
+        has_lane=has_lane,
+        t=t,
+        n_tiles=n_tiles,
+        nbuf=nbuf,
+        q_dtype=w_dtype,
+    )
+    grid_spec = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=2 if has_lane else 1,
+        grid=(1,),
+        in_specs=[
+            pl.BlockSpec((m, k_dim), lambda g, *_: (0, 0)),
+            pl.BlockSpec((1, n), lambda g, *_: (0, 0)),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+        ],
+        out_specs=pl.BlockSpec((m, n), lambda g, *_: (0, 0)),
+        scratch_shapes=[
+            pltpu.VMEM((m, k_dim), jnp.bfloat16),
+            pltpu.VMEM((m, 1), jnp.float32),
+            pltpu.VMEM((nbuf, k_dim, t), w_dtype),
+            pltpu.SemaphoreType.DMA((nbuf,)),
+            pltpu.VMEM((n_tiles, m, t), jnp.bfloat16),
+            pltpu.VMEM((n_tiles, m, t), jnp.bfloat16),
+            pltpu.SemaphoreType.DMA((n_tiles,)),
+            pltpu.SemaphoreType.DMA((n_tiles,)),
+        ],
+    )
+    return pl.pallas_call(
+        kern,
+        out_shape=jax.ShapeDtypeStruct((m, n), jnp.bfloat16),
+        grid_spec=grid_spec,
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            collective_id=COLLECTIVE_ID_QBOVL_PAIRS,
+            vmem_limit_bytes=int(vmem_limit),
+        ),
+        name=f"qb_proj_pairs_m{m}_k{k_dim}_n{n}_t{t}_b{nbuf}",
+    )
+
+
+@functools.partial(jax.jit, static_argnums=(0,))
+def _call_qbovl_pairs(call, rank, x, w_s2, w_q):
+    return call(rank, x, w_s2, pltpu.with_memory_space_constraint(w_q, pltpu.HBM))
+
+
+@functools.partial(jax.jit, static_argnums=(0,))
+def _call_qbovl_pairs_lane(call, rank, lane, x, w_s2, w_q):
+    return call(rank, lane, x, w_s2, pltpu.with_memory_space_constraint(w_q, pltpu.HBM))
+
+
+def qb_proj_chip_pairs(
+    x: jax.Array,
+    w_q: jax.Array,
+    w_s: jax.Array,
+    rank: jax.Array,
+    *,
+    axis: str,
+    lane_axis: str | None = None,
+    lane: jax.Array | None = None,
+    config: tuple[str, int, int] | None = None,
+) -> jax.Array:
+    """fp8_skinny's q_b `x [rows, k] bf16 x w_q [k, n] fp8 * w_s [n]` -> bf16
+    [rows, n] on a chip's two cores, each streaming half of the columns. Call
+    inside a shard_map over `axis` (`rank`: this core's DCP index, i32 [1];
+    `lane`: its index on `lane_axis`), only where `qbovl_pairs_refusal` is None.
+    `config` (tests): the fp8_skinny (split, tile, nbuf) to mirror."""
+    from vllm_torchtpu.kernels.quantized_matmul import fp8_skinny
+
+    rows, k_dim = x.shape
+    n = w_q.shape[1]
+    _, t, nbuf = config or fp8_skinny.pick_config(k_dim, n)
+    m = -(-rows // QBOVL_PAIRS_ROW_ALIGN) * QBOVL_PAIRS_ROW_ALIGN
+    x_in = x if m == rows else jnp.pad(x, ((0, m - rows), (0, 0)))
+    call = _build_qbovl_pairs(
+        m, k_dim, n, w_q.dtype, t, nbuf, axis, lane_axis, lane is not None
+    )
+    w_s2 = w_s.reshape(1, n).astype(jnp.float32)
+    rank_i32 = rank.reshape(1).astype(jnp.int32)
+    if lane is not None:
+        lane_i32 = lane.reshape(1).astype(jnp.int32)
+        q = _call_qbovl_pairs_lane(call, rank_i32, lane_i32, x_in, w_s2, w_q)
+    else:
+        q = _call_qbovl_pairs(call, rank_i32, x_in, w_s2, w_q)
+    return q if m == rows else q[:rows]
+
+
+def qbovl_pairs_plan(
+    today_fn, *, qb_mode: str, mesh, axis: str, num_cores: int, chip_pairs_ok: bool
+):
+    """`(overlap_fn, plan)` for `_build_streamidx_dcp_qb_absorb_op`: with the
+    flag on and the op's mode / mesh served, an `overlap_fn` that runs
+    `qb_proj_chip_pairs` when `qbovl_pairs_operands` appended this core's rank
+    (and lane) to today's `(x, w_q, w_s)`, and `today_fn` when it did not.
+    Otherwise `today_fn` itself. `plan` (None with the flag off) carries the
+    refusal reason, logged when the op is traced."""
+    from vllm_torchtpu import envs
+
+    if not envs.TPU_INDEXER_OVERLAP_QB_PAIRS:
+        return today_fn, None
+    plan = {
+        "reason": None,
+        "mode": qb_mode,
+        "num_cores": int(num_cores),
+        "lane_axis": None,
+        "multi_lane": False,
+    }
+    try:
+        lane_axes = tuple(a for a in mesh.axis_names if a != axis)
+        if len(lane_axes) > 1:
+            plan["reason"] = (
+                f"mesh axes {tuple(mesh.axis_names)}: more than one beside {axis}"
+            )
+        else:
+            if lane_axes:
+                plan["lane_axis"] = lane_axes[0]
+                plan["multi_lane"] = int(mesh.shape[lane_axes[0]]) > 1
+            if qb_mode not in QBOVL_PAIRS_MODES:
+                plan["reason"] = (
+                    f"mode {qb_mode} (serves {' / '.join(QBOVL_PAIRS_MODES)})"
+                )
+            elif (
+                num_cores < 2
+                or num_cores % 2 != 0
+                or int(mesh.shape[axis]) != num_cores
+            ):
+                plan["reason"] = (
+                    f"world {num_cores}, mesh {axis} size {int(mesh.shape[axis])}"
+                )
+            elif not chip_pairs_ok:
+                plan["reason"] = "DCP ranks (2c, 2c + 1) do not share a chip"
+    except Exception as e:
+        plan["reason"] = f"plan raised {type(e).__name__}: {e}"
+    if plan["reason"] is not None:
+        return today_fn, plan
+    lane_axis = plan["lane_axis"]
+
+    def _qbovl_pairs_overlap(x, w_q, w_s, *rank_lane):
+        if not rank_lane:
+            return today_fn(x, w_q, w_s)
+        lane = rank_lane[1] if len(rank_lane) > 1 else None
+        return qb_proj_chip_pairs(
+            x, w_q, w_s, rank_lane[0], axis=axis, lane_axis=lane_axis, lane=lane
+        )
+
+    return _qbovl_pairs_overlap, plan
+
+
+def qbovl_pairs_operands(plan, ov_args, rank, lane, *, sharded):
+    """`(overlap_args, overlap_in_specs)` for `streamindex_topk_dcp`: today's
+    `(x, w_q, w_s)` plus this core's DCP rank (and lane) as `sharded` operands
+    when the chip-pairs q_b serves this bucket, else `(ov_args, None)`, so
+    today's q_b runs. Logs the engagement probe once. Never raises."""
+    if plan is None:
+        return ov_args, None
+    try:
+        reason = plan["reason"]
+        if reason is None and len(ov_args) != 3:
+            reason = f"{len(ov_args)} q_b operands (x, w_q, w_s only)"
+        if reason is None and rank is None:
+            reason = "no DCP rank operand"
+        if reason is None and plan["multi_lane"] and lane is None:
+            reason = f"lane axis {plan['lane_axis']} spans lanes but no lane operand"
+        if reason is None:
+            reason = qbovl_pairs_refusal(*ov_args, num_cores=plan["num_cores"])
+        if reason is not None:
+            _qbovl_pairs_log(f"QBOVL-PAIRS refused: {reason}")
+            return ov_args, None
+        extra = (rank,) if lane is None else (rank, lane)
+        replicated = jax.sharding.PartitionSpec()
+        specs = (replicated,) * len(ov_args) + (sharded,) * len(extra)
+        rows = ov_args[0].shape[0]
+        m = -(-rows // QBOVL_PAIRS_ROW_ALIGN) * QBOVL_PAIRS_ROW_ALIGN
+        _qbovl_pairs_log(
+            f"QBOVL-PAIRS engaged: indexer-overlap q_b rows {rows} (kernel rows {m}),"
+            f" world {plan['num_cores']}, mode {plan['mode']}, lane operand"
+            f" {lane is not None}, collective id {COLLECTIVE_ID_QBOVL_PAIRS}"
+        )
+        return (*ov_args, *extra), specs
+    except Exception as e:
+        _qbovl_pairs_log(
+            f"QBOVL-PAIRS refused: operands raised {type(e).__name__}: {e}"
+        )
+        return ov_args, None

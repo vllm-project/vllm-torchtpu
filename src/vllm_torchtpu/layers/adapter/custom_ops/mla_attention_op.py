@@ -2249,6 +2249,28 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             "pallas_hbm": _fp8_linear_pallas_hbm_pinned_jax,
             "xla": _quantized_matmul_jax,
         }[qb_mode]
+        qbovl_plan = None
+        if envs.TPU_INDEXER_OVERLAP_QB_PAIRS:
+            # The pinned q_b runs 2-way across each chip's two cores
+            # (`qb_proj_chip_pairs`) on the buckets it serves.
+            from vllm_torchtpu.kernels.mla.absorb_q import qbovl_pairs_plan
+
+            try:
+                from vllm_torchtpu.layers.adapter.cp_mla_attention import (
+                    _dcp_chip_pairs_ok,
+                )
+
+                qbovl_chip_pairs = bool(_dcp_chip_pairs_ok(mesh, get_dcp_group()))
+            except Exception:  # never raise while building: refused when traced
+                qbovl_chip_pairs = False
+            qb_fn, qbovl_plan = qbovl_pairs_plan(
+                qb_fn,
+                qb_mode=qb_mode,
+                mesh=mesh,
+                axis=DCP_AXIS_NAME,
+                num_cores=dcp_size,
+                chip_pairs_ok=qbovl_chip_pairs,
+            )
 
         def _absorb_fn(
             q_out: jax.Array, w_uk_t: jax.Array
@@ -2324,6 +2346,17 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     "lane scores every token",
                     q.shape[0],
                 )
+            qbovl_kw = {}
+            if envs.TPU_INDEXER_OVERLAP_QB_PAIRS:
+                # This core's DCP rank (and lane) ride as sharded overlap
+                # operands when the chip-pairs q_b serves this bucket.
+                from vllm_torchtpu.kernels.mla.absorb_q import qbovl_pairs_operands
+
+                ov_args, qbovl_specs = qbovl_pairs_operands(
+                    qbovl_plan, ov_args, rank_ids_arg, lane_ids_arg, sharded=sharded
+                )
+                if qbovl_specs is not None:
+                    qbovl_kw = {"overlap_in_specs": qbovl_specs}
             local_topk, (q_out, ql_nope) = streamindex_topk_dcp(
                 q,
                 weights,
@@ -2361,6 +2394,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 merge_overlap_args=(w_uk_t,),
                 overlap_pin_max_tokens=pin_max_tokens,
                 overlap_out_specs=(replicated, replicated),
+                **qbovl_kw,
             )
             return cache_kv, local_topk, q_out, ql_nope
 
