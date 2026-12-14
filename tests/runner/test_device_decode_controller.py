@@ -762,11 +762,12 @@ def test_a_row_with_tokens_left_to_compute_runs_on_the_stock_path(monkeypatch):
     assert controller._plan_step(output, 1) == SLOT_NOT_READY
 
 
-def test_a_full_logprobs_batch_runs_on_the_stock_path(monkeypatch):
-    """A step that asks for full logprobs (logprobs=-1) runs on the stock
-    path, as with the flag off. The input batch stores such a request's
-    width as the vocab size, so the test sets -1, the value the stock
-    path checks for, on the batch."""
+def test_a_negative_max_num_logprobs_runs_on_the_stock_path(monkeypatch):
+    """A batch whose max_num_logprobs is below 0 runs on the stock path,
+    where main's max_num_logprobs == -1 check applies, as with the flag
+    off. No real request gets here: the input batch stores logprobs=-1 as
+    the vocab size. The test sets -1 on the batch to keep this guard in
+    _unsupported_sampling under test."""
     engine, output = _decode_ready_step(monkeypatch)
     runner, controller = engine.runner, engine.controller
     runner._update_states(output)

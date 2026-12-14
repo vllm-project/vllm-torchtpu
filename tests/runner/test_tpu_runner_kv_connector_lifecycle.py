@@ -286,12 +286,14 @@ def test_sample_tokens_finishes_the_step_in_order(method, is_async, verify):
 
     # Both real assemblers return a rejected count (the bootstrap's is
     # zeros), so the source is padded to max_num_reqs * (1 + K) tokens.
+    # The bootstrap's drafts belong to the next step, so like the real one
+    # it gives this step 0 drafts per request; the spec source gives 1.
     rejected = torch.zeros(1, dtype=torch.int32)
 
-    def assembler(event):
+    def assembler(event, num_drafts):
         def assemble(*_args):
             events.append(event)
-            return [torch.tensor([7, 8])], {0: 0}, rejected, {0: 1}
+            return [torch.tensor([7, 8])], {0: 0}, rejected, num_drafts
 
         return assemble
 
@@ -304,8 +306,8 @@ def test_sample_tokens_finishes_the_step_in_order(method, is_async, verify):
     runner._modify_prev_results = lambda: events.append("apply")
     runner._sync_replicated_drafts_across_tp = pin
     runner.max_num_reqs = 2
-    runner._assemble_async_spec_substitution = assembler("spec source")
-    runner._assemble_async_prefill_bootstrap = assembler("bootstrap source")
+    runner._assemble_async_spec_substitution = assembler("spec source", {0: 1})
+    runner._assemble_async_prefill_bootstrap = assembler("bootstrap source", {0: 0})
     runner._update_placeholder = placeholders
     connector = _recording_connector(events)
     with (
@@ -333,15 +335,17 @@ def test_sample_tokens_finishes_the_step_in_order(method, is_async, verify):
     rows = [(0, "r0", 1)]
     parked = runner._pre_async_results
     expected = ["apply", *drafter, "save", "poll", "clear", "pin"]
+    num_drafts = None
     if method:
         source = "spec source" if verify else "bootstrap source"
-        expected += [source, ("placeholders", [], rows, {0: 0}, {0: 1})]
+        num_drafts = {0: 1} if verify else {0: 0}
+        expected += [source, ("placeholders", [], rows, {0: 0}, num_drafts)]
         assert parked.next_tokens_tpu.tolist() == [7, 8, 0, 0]
         assert parked.spec_decode_num_rejected_tokens is rejected
     else:
         expected += [("placeholders", [], rows, {0: 0}, None)]
     assert events == expected
-    assert parked.num_draft_per_req == ({0: 1} if method else None)
+    assert parked.num_draft_per_req == num_drafts
     assert parked.req_ids == ["r0"] and parked.req_id_to_index_copy == {"r0": 0}
     assert parked.copy_state is output.copy_state
     assert output.get_output().sampled_token_ids == [[7]]
