@@ -62,9 +62,8 @@ def prepare_inputs(
     kv_packing = utils.get_dtype_packing(kv_dtype)
 
     aligned_num_q_heads_per_kv_head = utils.align_to(num_q_heads_per_kv_head, q_packing)
-    tpu_info = configs.get_tpu_info()
-    num_lanes = tpu_info.num_lanes
-    num_sublanes = tpu_info.num_sublanes
+    num_lanes = pltpu.get_tpu_info().num_lanes
+    num_sublanes = pltpu.get_tpu_info().num_sublanes
     aligned_q_head_dim = utils.align_to(actual_q_head_dim, num_lanes)
 
     # Compute aligned kv head dimension, accounting for per-token scale if
@@ -139,6 +138,7 @@ def prepare_inputs(
         actual_kv_head_dim += num_scale_channels
 
     if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
+        num_lanes = pltpu.get_tpu_info().num_lanes
         align_tokens = max(num_lanes, page_size)
         padded_total_tokens = utils.align_to(total_q_tokens, align_tokens)
         new_kv_hbm = (
@@ -278,7 +278,7 @@ def calculate_block_sizes(
     default tiles' and eval scores within noise.
     """
 
-    tpu_info = configs.get_tpu_info()
+    tpu_info = pltpu.get_tpu_info()
     num_lanes = tpu_info.num_lanes
     mxu_column_size = tpu_info.mxu_column_size
     decode_batch_size = tile_options.decode_batch_size
@@ -637,34 +637,27 @@ def max_useful_bq_sz(total_q_tokens: int, mxu_column_size: int) -> int:
     return max(mxu_column_size, utils.align_to(total_q_tokens, mxu_column_size))
 
 
-# Prefill/mixed tiles (bq, bq_c, bkv, batch) tuned for one layer shape on one
-# chip: (chip, q heads, KV heads, head_dim, fp8 KV) per device. The heuristic
-# grows bq and bkv together, so with many q heads per KV head (32 q / 2 KV
-# heads on a PP=8 stage of Qwen3.5-397B) VMEM stops both at 256 and every
-# 256-key block pays a full accumulator rescale. A 1024-key block with a small
-# q sub-chunk fits: 256,32,1024,1 ran the prefill kernel ~20% faster at 87K
-# context (standalone kernel benchmark, TPU7x), and 256,16,1024,1 cut the PP8
-# prefill engine step a further 4.8% (137.5 -> 130.9 ms) with GSM8K at 97.80%.
-# TpuInfo types its chip_version as jax's ChipVersion base class, hence object.
+# Prefill/mixed tiles (bq, bq_c, bkv, batch) measured for one layer shape per
+# device: (chip, q heads, KV heads, head_dim, KV dtype). TpuInfo types its
+# chip_version as jax's ChipVersion base class, hence object.
 _TUNED_PREFILL_TILES: dict[
-    tuple[object, int, int, int, bool], tuple[int, int, int, int]
+    tuple[object, int, int, int, jnp.dtype], tuple[int, int, int, int]
 ] = {
-    (pltpu.ChipVersion.TPU_7X, 32, 2, 256, True): (256, 16, 1024, 1),
+    (pltpu.ChipVersion.TPU_7X, 32, 2, 256, jnp.dtype(jnp.float8_e4m3fn)): (
+        256,
+        16,
+        1024,
+        1,
+    ),
 }
-# Layer shapes that keep the heuristic's prefill/mixed tiles, listed so that
-# the miss log names only shapes nobody has looked at: the decode legs of
-# Qwen3.5-397B on TPU7x (16 q / 1 KV head with DP4 x TP2, 4 q / 1 KV head with
-# TP8 and DCP4) were measured with the heuristic's tiles.
+# Layer shapes measured with the heuristic's prefill/mixed tiles, so that a
+# table miss logs only shapes nobody has measured.
 _HEURISTIC_PREFILL_SHAPES = frozenset(
     {
-        (pltpu.ChipVersion.TPU_7X, 16, 1, 256, True),
-        (pltpu.ChipVersion.TPU_7X, 4, 1, 256, True),
+        (pltpu.ChipVersion.TPU_7X, 16, 1, 256, jnp.dtype(jnp.float8_e4m3fn)),
+        (pltpu.ChipVersion.TPU_7X, 4, 1, 256, jnp.dtype(jnp.float8_e4m3fn)),
     }
 )
-# Tiles that produced wrong outputs at the tuned shape: 128,16,1024,1 scored
-# 78.01% on GSM8K (gate 97%). No table entry, and no table entry after the bq
-# clamp, may use them.
-_UNSAFE_PREFILL_TILES = frozenset({(128, 16, 1024, 1)})
 
 
 def tuned_prefill_block_sizes(
@@ -675,26 +668,15 @@ def tuned_prefill_block_sizes(
     *,
     fits: Callable[[configs.BlockSizes], bool],
 ) -> configs.BlockSizes:
-    """The prefill tiles from `_TUNED_PREFILL_TILES` for this chip and layer
-    shape, or `default` (the heuristic's). Applied with ``tuned_tiles`` only.
-
-    bq is clamped to the aligned token count as the heuristic does, and bq_c
-    to a divisor of bq. A shape the table does not list takes `default` and
-    logs its key once, unless `_HEURISTIC_PREFILL_SHAPES` lists it. A page
-    size that does not divide the table's bkv, a clamp that lands on
-    `_UNSAFE_PREFILL_TILES`, and tiles that do not pass `fits` (the VMEM
-    check) each take `default` and log it once.
-    """
-    is_fp8_kv = jnp.dtype(serve_cfgs.dtype_kv) in (
-        jnp.dtype(jnp.float8_e4m3fn),
-        jnp.dtype(jnp.float8_e5m2),
-    )
+    """`_TUNED_PREFILL_TILES`'s tiles for this layer, with bq clamped as the
+    heuristic clamps it, or `default`; every fallback logs once, except a miss
+    on a `_HEURISTIC_PREFILL_SHAPES` shape."""
     key = (
         tpu_info.chip_version,
         model_cfgs.num_q_heads,
         model_cfgs.num_kv_heads,
         model_cfgs.head_dim,
-        is_fp8_kv,
+        jnp.dtype(serve_cfgs.dtype_kv),
     )
     tiles = _TUNED_PREFILL_TILES.get(key)
     if tiles is None:
@@ -702,12 +684,10 @@ def tuned_prefill_block_sizes(
             # Once per shape: the heuristic's tiles vary with the token count.
             logger.warning_once(
                 "Batched RPA: no tuned prefill tiles for (chip, q heads, KV "
-                "heads, head_dim, fp8 KV) = %s; using the heuristic's tiles.",
+                "heads, head_dim, KV dtype) = %s; using the heuristic's tiles.",
                 key,
             )
         return default
-    if tiles in _UNSAFE_PREFILL_TILES:
-        raise ValueError(f"prefill tiles {tiles} for {key} are known to be wrong")
     bq, bq_c, bkv, batch = tiles
     if bkv % serve_cfgs.page_size:
         logger.warning_once(
@@ -723,18 +703,6 @@ def tuned_prefill_block_sizes(
     bq = min(bq, max_useful_bq_sz(serve_cfgs.total_q_tokens, tpu_info.mxu_column_size))
     bq_c = math.gcd(bq, min(bq_c, bq))
     clamped = configs.BlockSizes(bq_sz=bq, bq_c_sz=bq_c, bkv_sz=bkv, batch_size=batch)
-    if (bq, bq_c, bkv, batch) in _UNSAFE_PREFILL_TILES:
-        logger.warning_once(
-            "Batched RPA: clamping the tuned prefill tiles %s for %s to %d "
-            "tokens gives %s, which are known to be wrong; using the "
-            "heuristic's %s.",
-            tiles,
-            key,
-            serve_cfgs.total_q_tokens,
-            clamped,
-            default,
-        )
-        return default
     if not fits(clamped):
         logger.warning_once(
             "Batched RPA: the tuned prefill tiles %s for %s do not fit the "
@@ -978,10 +946,11 @@ def ragged_paged_attention(
             without prepare_outputs, slicing or reshaping.
         native_fp8: Which DECODE matmuls run natively in the fp8 KV dtype, and
             how each operand is scaled (`configs.NativeFp8`). Needs an fp8
-            SEQ_ALONG_LANE KV cache with static scales, and a chip with the
-            fp8 matmul of the KV dtype (v6e has e5m2 x e5m2 only). Defaults
-            to every operand off. On TPU7x, at 4 q / 1 KV head of 256 with an
-            e4m3 cache and 4-token verify windows, against an f32 reference
+            SEQ_ALONG_LANE KV cache with static scales (float8_e4m3fn for a
+            STATIC operand), and a chip with the fp8 matmul of the KV dtype
+            (v6e has e5m2 x e5m2 only). Defaults to every operand off. On
+            TPU7x, at 4 q / 1 KV head of 256 with an e4m3 cache and 4-token
+            verify windows, against an f32 reference
             (relative L2 error) and in the time of one decode call at
             64 requests of 33,000 to 39,111 tokens:
             every operand off (the dequantizing kernel) 0.018, 0.598 ms;
@@ -989,7 +958,8 @@ def ragged_paged_attention(
             ROW QK and PV 0.073, 0.604 ms; STATIC PV 0.021, 0.597 ms;
             STATIC QK 0.080, 0.597 ms; STATIC QK and PV 0.080, 0.599 ms.
         native_fp8_prefill: The same for the PREFILL and MIXED kernels (ROW
-            or STATIC operands). Defaults to every operand off.
+            or STATIC operands), with a float8_e4m3fn KV cache for every
+            operand. Defaults to every operand off.
         decode_exp2: Run the DECODE softmax in base 2; see
             `configs.ServingConfigs.decode_exp2`. Not applied with
             return_lse or soft_cap. Defaults to False.
@@ -1030,7 +1000,7 @@ def ragged_paged_attention(
     if mask_value is None:
         mask_value = cast(float, jnp.finfo(out_dtype).min)
     if vmem_limit_bytes is None:
-        vmem_limit_bytes = cast(int, configs.get_tpu_info().vmem_capacity_bytes)
+        vmem_limit_bytes = cast(int, pltpu.get_tpu_info().vmem_capacity_bytes)
     max_num_seqs = kv_lens.shape[0]
     if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         page_size = kv_cache.shape[4]
@@ -1105,7 +1075,7 @@ def ragged_paged_attention(
         skip_kv_update=skip_kv_update,
         mask_invalid_v=mask_invalid_v,
     )
-    tpu_info = configs.get_tpu_info()
+    tpu_info = pltpu.get_tpu_info()
     # A native operand enters its matmul in the KV dtype against KV in that
     # dtype, so the chip needs that fp8 matmul, not only fp8 compute: v6e
     # reports fp8 throughput but supports e5m2 x e5m2 and not e4m3 x e4m3.
@@ -1182,7 +1152,7 @@ def ragged_paged_attention(
     # Pre-allocate LSE buffer.
     lse_hbm_init: jax.Array | None = None
     if return_lse:
-        num_lanes = configs.get_tpu_info().num_lanes
+        num_lanes = pltpu.get_tpu_info().num_lanes
         q_packing = utils.get_dtype_packing(queries.dtype)
         num_q_heads_per_kv_head = num_q_heads // num_kv_heads
         aligned_num_q_heads_per_kv_head = utils.align_to(

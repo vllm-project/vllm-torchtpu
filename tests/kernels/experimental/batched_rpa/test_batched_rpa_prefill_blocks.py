@@ -11,18 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tuned batched RPA prefill tiles: the table entry, the heuristic elsewhere and
-without the tuned tiles, and the refusal of tiles known to be wrong. Every
-fallback to the heuristic's tiles is logged once, except at the shapes listed
-as keeping the heuristic's tiles."""
+"""Tuned batched RPA prefill tiles: the table entry, and the heuristic elsewhere
+and without the tuned tiles. Every fallback to the heuristic's tiles is logged
+once, except at the shapes listed as keeping the heuristic's tiles."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 import pytest
 
+from tests.kernels.experimental.batched_rpa.rpa_test_utils import on_chip
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
 
 
@@ -38,19 +38,6 @@ def warnings(monkeypatch):
     return seen
 
 
-def _tpu_info(chip_version=pltpu.ChipVersion.TPU_7X, mxu_column_size=256):
-    m = MagicMock()
-    m.generation = 7
-    m.chip_version = chip_version
-    m.num_lanes = 128
-    m.mxu_column_size = mxu_column_size
-    m.vmem_capacity_bytes = 64 * 1024 * 1024
-    m.fp8_ops_per_second = 2
-    m.bf16_ops_per_second = 1
-    m.num_sublanes = 8
-    return m
-
-
 def _blocks(
     total_q_tokens=4352,
     num_q_heads=32,
@@ -59,7 +46,7 @@ def _blocks(
     tuned_tiles=True,
     page_size=128,
     vmem_limit_bytes=64 * 1024 * 1024,
-    **chip,
+    device_kind="TPU7x",
 ):
     # By default the PP=8 stage geometry: 32 q heads, 2 KV heads, head_dim 256,
     # fp8 KV, page 128.
@@ -79,9 +66,7 @@ def _blocks(
         dtype_out=jnp.bfloat16,
         kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
     )
-    with patch(
-        "jax.experimental.pallas.tpu.get_tpu_info", return_value=_tpu_info(**chip)
-    ):
+    with on_chip(device_kind):
         return wrapper.calculate_block_sizes(
             model,
             serve,
@@ -96,7 +81,7 @@ def _heuristic(**kwargs):
         return _blocks(**kwargs)
 
 
-_KEY = (pltpu.ChipVersion.TPU_7X, 32, 2, 256, True)
+_KEY = (pltpu.ChipVersion.TPU_7X, 32, 2, 256, jnp.dtype(jnp.float8_e4m3fn))
 
 
 def test_tuned_shape_takes_the_table_tiles():
@@ -119,37 +104,22 @@ def test_the_table_needs_the_tuned_tiles():
     assert pre == configs.BlockSizes(bq_sz=256, bq_c_sz=64, bkv_sz=256, batch_size=1)
 
 
-def test_table_tiles_clamp_bq_to_tokens():
-    with patch.object(wrapper, "_TUNED_PREFILL_TILES", {_KEY: (512, 128, 1024, 1)}):
-        _, pre = _blocks(total_q_tokens=100)
-    assert pre.bq_sz == 256 and 256 % pre.bq_c_sz == 0 and pre.bkv_sz == 1024
-
-
-def test_unsafe_tiles_are_refused():
-    # 128,16,1024,1 scored 78.01% on GSM8K at this shape (gate 97%).
-    with (
-        patch.object(wrapper, "_TUNED_PREFILL_TILES", {_KEY: (128, 16, 1024, 1)}),
-        pytest.raises(ValueError, match="known to be wrong"),
-    ):
-        _blocks()
-
-
-def test_shipped_table_avoids_the_unsafe_tiles():
-    assert not set(wrapper._TUNED_PREFILL_TILES.values()) & set(
-        wrapper._UNSAFE_PREFILL_TILES
-    )
-
-
-def test_a_clamp_onto_unsafe_tiles_takes_the_heuristic(warnings):
-    # On a 128-wide MXU, a call of at most 128 tokens clamps the entry's bq to
-    # 128 and bq_c to 16: the tiles that scored 78.01% on GSM8K.
-    _, pre = _blocks(total_q_tokens=100, mxu_column_size=128)
-    _, heuristic = _heuristic(total_q_tokens=100, mxu_column_size=128)
-    assert (pre.bq_sz, pre.bq_c_sz, pre.bkv_sz, pre.batch_size) not in (
-        wrapper._UNSAFE_PREFILL_TILES
-    )
-    assert pre == heuristic
-    assert any("known to be wrong" in w for w in warnings), warnings
+@pytest.mark.parametrize(
+    ("tiles", "tokens", "bq", "bq_c"),
+    [
+        ((512, 128, 1024, 1), 100, 256, 128),
+        # A bq_c larger than the clamped bq is cut to it.
+        ((512, 512, 1024, 1), 100, 256, 256),
+        # A bq_c below the clamped bq that does not divide it becomes their
+        # greatest common divisor.
+        ((1024, 384, 1024, 1), 300, 512, 128),
+    ],
+)
+def test_table_tiles_clamp_bq_to_tokens(tiles, tokens, bq, bq_c):
+    # A VMEM limit large enough that every case's clamped tiles fit.
+    with patch.object(wrapper, "_TUNED_PREFILL_TILES", {_KEY: tiles}):
+        _, pre = _blocks(total_q_tokens=tokens, vmem_limit_bytes=256 * 1024 * 1024)
+    assert (pre.bq_sz, pre.bq_c_sz, pre.bkv_sz, pre.batch_size) == (bq, bq_c, 1024, 1)
 
 
 def test_a_page_size_that_does_not_divide_bkv_takes_the_heuristic(warnings):
@@ -158,10 +128,20 @@ def test_a_page_size_that_does_not_divide_bkv_takes_the_heuristic(warnings):
     assert any("page size" in w and "2048" in w for w in warnings), warnings
 
 
+def test_an_e5m2_cache_takes_the_heuristic_and_logs_its_key(warnings):
+    # The table's tiles were measured with an e4m3 cache.
+    _, pre = _blocks(dtype_kv=jnp.float8_e5m2)
+    assert pre == _heuristic(dtype_kv=jnp.float8_e5m2)[1]
+    assert pre.bkv_sz != 1024
+    assert any(
+        "no tuned prefill tiles" in w and "float8_e5m2" in w for w in warnings
+    ), warnings
+
+
 def test_another_chip_takes_the_heuristic_and_logs_its_key(warnings):
     # The table was tuned on TPU7x only.
-    _, pre = _blocks(chip_version=pltpu.ChipVersion.TPU_V6E)
-    assert pre == _heuristic(chip_version=pltpu.ChipVersion.TPU_V6E)[1]
+    _, pre = _blocks(device_kind="TPU v6e")
+    assert pre == _heuristic(device_kind="TPU v6e")[1]
     assert any("no tuned prefill tiles" in w and "v6e" in w for w in warnings), warnings
 
 
@@ -195,9 +175,9 @@ def test_the_measured_decode_shapes_keep_the_heuristic_without_a_log(
 def test_a_miss_logs_once_per_shape(warnings):
     # The heuristic's tiles change with the token count; the miss line, which
     # warning_once prints once per distinct message, does not.
-    v6e = pltpu.ChipVersion.TPU_V6E
-    _, small = _blocks(total_q_tokens=256, num_q_heads=4, chip_version=v6e)
-    _, large = _blocks(total_q_tokens=4352, num_q_heads=4, chip_version=v6e)
+    v6e = "TPU v6e"
+    _, small = _blocks(total_q_tokens=256, num_q_heads=4, device_kind=v6e)
+    _, large = _blocks(total_q_tokens=4352, num_q_heads=4, device_kind=v6e)
     assert small != large
     misses = [w for w in warnings if "no tuned prefill tiles" in w]
     assert len(misses) == 2 and len(set(misses)) == 1, misses

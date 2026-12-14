@@ -21,6 +21,15 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, utils
 
 
+def _takes_decode_stitch(cfgs: configs.RpaConfigs) -> bool:
+    """Whether the new tokens take `_stitch_decode_lane`: DECODE only, where a
+    block brings at most bq_sz of them. A MIXED block brings up to bkv_sz."""
+    return (
+        cfgs.mode == configs.RpaCase.DECODE
+        and cfgs.block.bq_sz <= pltpu.get_tpu_info().num_lanes
+    )
+
+
 def _stitch_decode_lane(
     vmem_u32_ref: jax.Array,
     bkv_sz_cache: jax.Array,
@@ -34,8 +43,8 @@ def _stitch_decode_lane(
     """O(1) Decode Path: Target only the VREGs containing the stitch boundary.
 
     The new tokens are contiguous in both the source and the destination, so a
-    single lane rotation places all of them. Requires bq_sz <= num_lanes, which
-    bounds the run to two VREG columns.
+    single lane rotation places all of them. Requires at most bq_sz <= num_lanes
+    new tokens (`_takes_decode_stitch`), which bounds the run to two VREG columns.
     """
     num_lanes = pltpu.get_tpu_info().num_lanes
     lanes_per_col = v_len // num_lanes
@@ -157,7 +166,7 @@ def store_new_kv_lane(
     v_len = cfgs.kv_vmem_lanes
     vmem_u32_ref = vmem_ref.at[b_idx].bitcast(jnp.uint32)
 
-    if cfgs.block.bq_sz <= pltpu.get_tpu_info().num_lanes:
+    if _takes_decode_stitch(cfgs):
         cols, outer_dim, lanes_per_col, merged = stitch_result
         num_lanes = pltpu.get_tpu_info().num_lanes
         strided_vmem_ref = vmem_u32_ref.reshape(-1, num_lanes)
@@ -203,7 +212,7 @@ def stitch_new_kv_lane(
 
     # Up to num_lanes new kv tokens span at most two 128-lane registers, so they
     # can be rolled in place instead of rolling the entire bkv_sz.
-    if cfgs.block.bq_sz <= pltpu.get_tpu_info().num_lanes:
+    if _takes_decode_stitch(cfgs):
         return _stitch_decode_lane(
             vmem_u32_ref,
             bkv_sz_cache,

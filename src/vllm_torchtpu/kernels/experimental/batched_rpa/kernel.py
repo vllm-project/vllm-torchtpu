@@ -438,16 +438,9 @@ def generate_mask(
     with a sliding window, covers keys with `|q - k| < sliding_window`.
     """
     b, k_heads, tq, s = shape
-    # The FULL-scope DECODE kernel masks its scores on the causal test alone.
-    # Every decode query sits at the end of its sequence, so a key the causal
-    # test admits is below the sequence's KV length, and the KV-length test
-    # (`kv_iota < n_valid`) adds nothing. Rows past a lane's query length admit
-    # keys past its KV length, but rows are independent and those rows are
-    # never stored; V rows past the KV length cannot hold NaN either way
-    # (`mask_invalid_v` zeroes them on load; without it the kernel zeroes its
-    # KV buffers once per call). A non-causal call never takes this path:
-    # without a window it returns before the loop below, and a window turns
-    # causal_only off.
+    # The FULL-scope DECODE kernel without a window masks on the causal test
+    # alone: a decode query ends its sequence, so on every stored row a key the
+    # causal test admits is below the KV length. Non-causal calls never take it.
     causal_only = (
         cfgs.mode == configs.RpaCase.DECODE
         and cfgs.serve.attention_scope == configs.AttentionScope.FULL
@@ -838,12 +831,9 @@ def _rpa_step(
     max_q_sz = schedule_ref.dma_q[step, 0, 1]
     for b_idx in range(1, cfgs.batch_size):
         max_q_sz = jnp.maximum(max_q_sz, schedule_ref.dma_q[step, b_idx, 1])
-    # A lane whose query rows end before a rung still computes that rung when
-    # another lane of the step needs it. Resetting the m carry after such a
-    # lane keeps its garbage rows out of the rung's scratch: if the step that
-    # ends the lane's q-block skips the rung, the is_last_k reset never reaches
-    # those rows, and a later q-block would start from them. With one lane per
-    # step, a rung that runs always holds rows of that lane's q-block.
+    # Reset the m carry after a lane whose query rows end before the rung: if
+    # the step that ends that lane's q block skips the rung, a later q block
+    # would start from the lane's unused rows. One lane per step needs none.
     dma_q_reset = (
         schedule_ref.dma_q if (len(rungs) > 1 and cfgs.batch_size > 1) else None
     )
