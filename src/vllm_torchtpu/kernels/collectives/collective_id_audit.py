@@ -81,7 +81,8 @@ DECLARED_SCOPE: dict[str, tuple[str, str]] = {
         "all", "8-rank hierarchical AR; flat branch signals all _N, hier branch "
                "sibling + chip peers and the hops reach every rank before exit"),
     "kernels.collectives.tp_all_reduce_rh": (
-        "all", "barrier on sib/p2/p3 (all 3 hypercube dims); recursive halving "
+        "all", "barrier on sib/p2/p3 (+ diag in the 1hop kernels; all 3 hypercube "
+               "dims); recursive halving "
                "needs every rank's data before any rank leaves"),
     "kernels.collectives.pair_reduce_scatter": (
         "all", "8-core RS; two barrier rounds over partner, d^2, d^4, d^6 reach "

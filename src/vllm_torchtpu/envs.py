@@ -518,6 +518,8 @@ if TYPE_CHECKING:
     TPU_MOE_ONEHOT_BOUNDED_SUBLANE_TOKENS: bool = False
     TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q: int = 0
     TPU_MINIMAX_M3_MK_PRECAST_SMALL: bool = False
+    TPU_TP_PALLAS_ALL_REDUCE_RH_SCOPES: bool = False
+    TPU_TP_PALLAS_ALL_REDUCE_RH_ONEHOP: bool = False
 
 
 def env_with_choices(
@@ -3827,6 +3829,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Profiling only: each stage of the RH all-reduce kernels (barrier, reduce-scatter levels, all-gather, drain) in
     # its own named scope (Mosaic trace regions with libtpu --xla_enable_custom_call_region_trace=true).
     "TPU_TP_PALLAS_ALL_REDUCE_RH_SCOPES": env_bool("TPU_TP_PALLAS_ALL_REDUCE_RH_SCOPES", default=False),
+    # The RH all-reduce kernels (tp_all_reduce_rh, all modes, fused add+norm too)
+    # in their 1hop transport: d2d reduce-scatter, one ICI round to the 3
+    # same-index cores (the diagonal chip directly), one ICI all-gather round,
+    # d2d all-gather: 4 dependent hops instead of 6. Same reduction tree, so the
+    # same bits as the default kernel.
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_ONEHOP": env_bool(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_ONEHOP", default=False
+    ),
 }
 
 

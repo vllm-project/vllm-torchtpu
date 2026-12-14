@@ -90,13 +90,14 @@ def interpret(monkeypatch):
             m.pl, "pallas_call",
             functools.partial(pl.pallas_call, interpret=pltpu.InterpretParams()),
         )
-    rh._call.cache_clear()
-    rh._call_q.cache_clear()
-    flat._call.cache_clear()
+    _clear_caches()
     yield
-    rh._call.cache_clear()
-    rh._call_q.cache_clear()
-    flat._call.cache_clear()
+    _clear_caches()
+
+
+def _clear_caches():
+    for c in (rh._call, rh._call_q, rh._call1, rh._call1_q, flat._call):
+        c.cache_clear()
 
 
 def _shard(fn, n_in=1):
@@ -496,3 +497,196 @@ def test_flag_default_off(monkeypatch):
     assert par._rh_table(None, 8) is None
     monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", raising=False)
     assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS == 0
+
+
+# ---- 1hop transport (TPU_TP_PALLAS_ALL_REDUCE_RH_ONEHOP): the default kernel's bits
+
+ONEHOP_ENV = "TPU_TP_PALLAS_ALL_REDUCE_RH_ONEHOP"
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_onehop_table(order):
+    devs = _devices(order)
+    tab = rh.layout_table(devs)
+    t1 = rh.onehop_table(tab)
+    np.testing.assert_array_equal(t1[:rh._TAB_ROWS], tab)
+    np.testing.assert_array_equal(np.asarray(rh.onehop_table(jnp.asarray(tab))), t1)
+    h = hier.layout_table(devs)
+    for i in range(N):
+        d = int(t1[rh.DIAG, i])
+        assert d == h[hier.AT + (h[hier.POS, i] ^ 3), i]
+        assert t1[rh.DIAG, d] == i and d == t1[rh.P3, t1[rh.P2, i]]
+        # ORDER = [own_D, own_P2, own_P3, own]: what the 1hop round sends to each peer.
+        peers = (d, t1[rh.P2, i], t1[rh.P3, i], i)
+        assert [t1[rh.ORDER + j, i] for j in range(4)] == [t1[rh.OWN, q] for q in peers]
+
+
+def test_onehop_default_off(monkeypatch):
+    """Off (default): all_reduce / all_reduce_add_norm call the default kernels
+    on layout_table; on: the 1hop kernels on onehop_table."""
+    from vllm_torchtpu import envs
+
+    monkeypatch.delenv(ONEHOP_ENV, raising=False)
+    assert envs.TPU_TP_PALLAS_ALL_REDUCE_RH_ONEHOP is False
+    calls = []
+
+    def rec(name):
+        def make(*key):
+            def run(rank, tab, x, *rest):
+                calls.append((name, tab.shape[0]))
+                return x
+            return run
+        return make
+
+    for name in ("_call", "_call_q", "_call1", "_call1_q"):
+        monkeypatch.setattr(rh, name, rec(name))
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    x = jnp.zeros((64, H), jnp.bfloat16)
+    r = jnp.zeros((1,), jnp.int32)
+    wv = jnp.ones((H,), jnp.float32)
+    for on in (False, True):
+        if on:
+            monkeypatch.setenv(ONEHOP_ENV, "1")
+        calls.clear()
+        rh.all_reduce(x, r, tab, "bf16", 2)
+        rh.all_reduce(x, r, tab, "i8", 2)
+        rh.all_reduce_add_norm(x, x, wv, r, tab, 1e-6, "f32", 2)
+        sfx, rows = ("1", rh._TAB_ROWS + 1) if on else ("", rh._TAB_ROWS)
+        want = [f"_call{sfx}", f"_call{sfx}_q", f"_call{sfx}"]
+        assert calls == [(name, rows) for name in want]
+
+
+def _run_both(monkeypatch, parts, order, mode, nparts):
+    monkeypatch.delenv(ONEHOP_ENV, raising=False)
+    ref = _run_rh(parts, order, mode, nparts)
+    monkeypatch.setenv(ONEHOP_ENV, "1")
+    got = _run_rh(parts, order, mode, nparts)
+    monkeypatch.delenv(ONEHOP_ENV, raising=False)
+    return ref, got
+
+
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("nparts", [1, 2])
+@pytest.mark.parametrize(
+    "mode,rows",
+    [(m, r) for m in ("f32", "bf16") for r in (8, 64, 128)]
+    + [(m, r) for m in rh.Q_MODES for r in (64, 128)],
+)
+def test_rh1_bits_match_default(interpret, monkeypatch, mode, rows, nparts, order):
+    parts = np.array(_random_parts(rows, H, seed=rows + 31))
+    if mode in rh.Q_MODES:
+        parts[:, : rows // 2, :128] *= 32.0  # rows of very different scale (bf16-exact)
+    ref, got = _run_both(monkeypatch, parts, order, mode, nparts)
+    for i in range(N):
+        np.testing.assert_array_equal(got[i], ref[i])
+    tree = _q_tree_ref if mode in rh.Q_MODES else _tree_ref
+    np.testing.assert_array_equal(got[0], tree(parts, order, mode))
+
+
+@pytest.mark.parametrize("mode", ["f32", "bf16"])
+@pytest.mark.parametrize("rows,nparts", [(8, 1), (64, 2)])
+def test_rh1_add_norm_bits_match_default(interpret, monkeypatch, mode, rows, nparts):
+    eps = 1e-6
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    parts = _random_parts(rows, H, seed=rows + 9)
+    rng = np.random.default_rng(2)
+    res = jnp.asarray(4 * rng.standard_normal((rows, H)), jnp.bfloat16)
+    w = jnp.asarray(1 + 0.1 * rng.standard_normal((H,)), jnp.float32)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    x = jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16)
+
+    def fn(x_, r, res_, w_):
+        return rh.all_reduce_add_norm(x_, res_, w_, r, tab, eps, mode, nparts)
+
+    def run():
+        f = jax.jit(jax.shard_map(fn, mesh=mesh, in_specs=(P("x"), P("x"), P(), P()),
+                                  out_specs=(P("x"),) * 2, check_vma=False))
+        return [np.asarray(a.astype(jnp.float32)) for a in f(x, _ranks(), res, w)]
+
+    monkeypatch.delenv(ONEHOP_ENV, raising=False)
+    ref = run()
+    monkeypatch.setenv(ONEHOP_ENV, "1")
+    got = run()
+    for a, b in zip(got, ref):
+        np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.parametrize("kind,rows",
+                         [("f32", 16), ("bf16", 16), ("i8", 64), ("i8rs", 64)])
+def test_rh1_no_races(monkeypatch, kind, rows):
+    """Interpret-mode race detection over the 1hop kernels' DMAs and buffers."""
+    if len(jax.devices()) < N:
+        pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ip
+
+    monkeypatch.setattr(
+        rh.pl, "pallas_call",
+        functools.partial(pl.pallas_call,
+                          interpret=pltpu.InterpretParams(detect_races=True)),
+    )
+    monkeypatch.setenv(ONEHOP_ENV, "1")
+    _clear_caches()
+    try:
+        parts = _random_parts(rows, H, seed=2)
+        out = _run_rh(parts, ORDERS[1], kind, 2)
+        assert np.isfinite(out).all()
+        assert not ip.races.races_found
+    finally:
+        _clear_caches()
+
+
+def test_rh1_vmem_below_default():
+    for m in (64, 128, 256, 512):
+        for mode in ("f32", "bf16"):
+            new = rh.vmem_bytes_1hop(m, H, mode, True)
+            assert new < rh.vmem_bytes(m, H, mode, True)
+        for q_ag in (False, True):
+            assert rh.q_vmem_bytes_1hop(m, H, q_ag) < rh.q_vmem_bytes(m, H, q_ag)
+
+
+@pytest.mark.parametrize("mode,rows,fused", [
+    ("f32", 64, False), ("bf16", 64, False), ("bf16", 128, False), ("bf16", 256, False),
+    ("bf16", 384, False), ("i8", 64, False), ("i8", 256, False), ("i8", 512, False),
+    ("i8rs", 128, False), ("i8rs", 512, False), ("f32", 64, True), ("bf16", 128, True),
+])
+def test_rh1_compiles_for_tpu7x(monkeypatch, mode, rows, fused):
+    """Mosaic lowers and compiles the 1hop kernels for a deviceless tpu7x 2x2x1."""
+    from jax.experimental import topologies
+    from jax.sharding import NamedSharding
+
+    try:
+        topo = topologies.get_topology_desc("tpu7x:2x2x1", "tpu")
+    except Exception as e:  # no libtpu
+        pytest.skip(f"no deviceless tpu7x topology: {e}")
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    monkeypatch.setenv(ONEHOP_ENV, "1")
+    _clear_caches()
+    devs = list(topo.devices)
+    mesh = Mesh(np.array(devs), ("x",))
+    tab = rh.layout_table(devs)
+    sh = NamedSharding(mesh, P("x"))
+    x = jax.ShapeDtypeStruct((N * rows, H), jnp.bfloat16, sharding=sh)
+    r = jax.ShapeDtypeStruct((N, 1), jnp.int32, sharding=sh)
+    if fused:
+        rep = NamedSharding(mesh, P())
+        res = jax.ShapeDtypeStruct((N * rows, H), jnp.bfloat16, sharding=sh)
+        wv = jax.ShapeDtypeStruct((H,), jnp.float32, sharding=rep)
+        f = jax.jit(jax.shard_map(
+            lambda x_, r_, res_, w_: rh.all_reduce_add_norm(x_, res_, w_, r_, tab, 1e-6,
+                                                            mode, 2),
+            mesh=mesh, in_specs=(P("x"), P("x"), P("x"), P()), out_specs=(P("x"),) * 2,
+            check_vma=False))
+        args = (x, r, res, wv)
+    else:
+        f = jax.jit(jax.shard_map(lambda x_, r_: rh.all_reduce(x_, r_, tab, mode, 2),
+                                  mesh=mesh, in_specs=(P("x"), P("x")),
+                                  out_specs=P("x"), check_vma=False))
+        args = (x, r)
+    try:
+        with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+            txt = f.lower(*args).as_text()
+            assert "tp_all_reduce_rh1_" in txt
+            f.lower(*args).compile()
+    finally:
+        _clear_caches()

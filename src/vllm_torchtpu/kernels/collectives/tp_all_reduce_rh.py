@@ -57,6 +57,11 @@ Each chunk can be split in `parts` column parts so a part moves to the next
 stage while later parts are still in flight; chunks are sent in the order the
 receiver consumes them (the ones it forwards first).
 
+TPU_TP_PALLAS_ALL_REDUCE_RH_ONEHOP runs the same tree in 4 dependent hops
+(`_call1` / `_call1_q`): d2d reduce-scatter, one ICI round in which each core
+sends each same-index peer (the diagonal chip directly) the stage-1 sum of
+the peer's chunk, one ICI all-gather round, d2d all-gather. Same bits.
+
 `all_reduce_add_norm` fuses the decoder's residual add + RMSNorm into the
 epilogue: r = bf16(res + y), normed = bf16(r * rsqrt(mean(r^2) + eps) * w),
 computed in VMEM after the all-gather.
@@ -167,6 +172,23 @@ def vmem_bytes(m: int, h: int, mode: str, fused: bool) -> int:
     if fused:
         total += 3 * m * h * 2 + h * 4  # res, normed, r, w
     return total
+
+
+def _add_norm_epilogue(res_ref, w_ref, y_ref, n_out, r_out, m: int, rb: int,
+                       eps: float):
+    """The fused residual add + RMSNorm over y (VMEM), rb rows at a time."""
+    wv = w_ref[...]
+
+    def norm_block(b, carry):
+        rows = pl.ds(pl.multiple_of(b * rb, rb), rb)
+        r = (res_ref[rows, :].astype(F32) + y_ref[rows, :].astype(F32)).astype(BF16)
+        r_out[rows, :] = r
+        rf = r.astype(F32)
+        inv = lax.rsqrt(jnp.mean(rf * rf, axis=-1, keepdims=True) + eps)
+        n_out[rows, :] = (rf * inv * wv).astype(BF16)
+        return carry
+
+    lax.fori_loop(0, m // rb, norm_block, 0)
 
 
 @functools.cache
@@ -288,18 +310,7 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
                 wait(got, ag_recv.at[k, p])
         sc.enter("rh_epi")
         if fused:
-            wv = w_ref[...]
-
-            def norm_block(b, carry):
-                rows = pl.ds(pl.multiple_of(b * rb, rb), rb)
-                r = (res_ref[rows, :].astype(F32) + y_ref[rows, :].astype(F32)).astype(BF16)
-                r_out[rows, :] = r
-                rf = r.astype(F32)
-                inv = lax.rsqrt(jnp.mean(rf * rf, axis=-1, keepdims=True) + eps)
-                n_out[rows, :] = (rf * inv * wv).astype(BF16)
-                return carry
-
-            lax.fori_loop(0, m // rb, norm_block, 0)
+            _add_norm_epilogue(res_ref, w_ref, y_ref, n_out, r_out, m, rb, eps)
         sc.enter("rh_drain")
         for c in sends:
             c.wait_send()
@@ -599,6 +610,461 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
     )
 
 
+# ---- 1hop transport (envs.TPU_TP_PALLAS_ALL_REDUCE_RH_ONEHOP) ------------------------
+# The same reduction tree as `_call` / `_call_q`, in 4 dependent hops instead of 6: d2d
+# reduce-scatter, one ICI round, one ICI all-gather round, d2d all-gather. With O an
+# owner, P2 / P3 its stage-2 / stage-3 partners and D the diagonal chip's same-index
+# core (P3's P2), the tree of O's chunk is
+#   keep = pair_O (+) pair_P2
+#   part = pair_P3 (+) pair_D  (formed on P3 by the default kernel)
+#   total = keep (+) part
+# After stage 1 every core X sends, in one round, to each same-index peer Y the stage-1
+# pair sum of Y's chunk: to P2(X) and D(X) as the old stage 2 sends it (acc_t, or int8 +
+# scales in the int8 modes), to P3(X) unrounded (acc_t, f32 in the int8 modes), so the
+# owner forms P3's partial itself, with P3's roundings, and the bits do not change. The
+# owner then sends its total to its 3 peers (the diagonal one directly) and its sibling;
+# every core forwards the 3 chunks it got to its sibling. X's consumption order ORDER is
+# [own_D, own_P2, own_P3, own].
+DIAG = _TAB_ROWS  # onehop_table row: the diagonal chip's core with this core index
+# Peers in role order (D, P2, P3): X writes into slot r of its role-r peer (the relation
+# is symmetric, so X is that peer's role-r peer too).
+_ROLES = 3
+
+
+def onehop_table(tab):
+    """layout_table plus the DIAG row (P3's P2), for the 1hop kernels."""
+    if isinstance(tab, np.ndarray):
+        return np.concatenate([tab, tab[P2, tab[P3]][None]]).astype(np.int32)
+    t = jnp.asarray(tab, jnp.int32)
+    return jnp.concatenate([t, t[P2][t[P3]][None]])
+
+
+def _onehop() -> bool:
+    from vllm_torchtpu import envs
+
+    return bool(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_ONEHOP)
+
+
+def vmem_bytes_1hop(m: int, h: int, mode: str, fused: bool) -> int:
+    w = h // _N
+    a = 4 if mode == "f32" else 2
+    total = 2 * m * h * 2  # x, y
+    total += 4 * m * w * 2  # stage-1 receive slots
+    total += 7 * m * w * a  # src (3), keep, in (3)
+    total += m * w * 2  # red
+    if fused:
+        total += 3 * m * h * 2 + h * 4  # res, normed, r, w
+    return total
+
+
+def q_vmem_bytes_1hop(m: int, h: int, q_ag: bool) -> int:
+    w = h // _N
+    total = 2 * m * h * 2  # x, y
+    total += 4 * m * w * 2  # stage-1 receive slots
+    qb = m * w + QSCALE_ROWS * w * 4  # one int8 chunk + its scales
+    total += 2 * (2 * qb + m * w * 4)  # src / in: D and P2 int8, P3 f32
+    total += m * w * 4  # keep
+    total += (4 * qb) if q_ag else m * w * 2  # red (+ 3 all-gather slots)
+    return total
+
+
+class _Rt:
+    """The 1hop kernels' per-core context: partners, chunk addressing, DMA helpers."""
+
+    def __init__(self, rank_ref, tab_ref, w, wp):
+        me = rank_ref[0]
+        self.me, self.tab, self.w, self.wp = me, tab_ref, w, wp
+        self.sib = tab_ref[SIB, me]
+        self.peers = (tab_ref[DIAG, me], tab_ref[P2, me], tab_ref[P3, me])  # role order
+        self.own = tab_ref[OWN, me]
+        self.sends = []
+
+    def barrier(self):
+        # Every core writes only to its sibling and its 3 same-index peers (a symmetric
+        # relation).
+        barrier = pltpu.get_barrier_semaphore()
+        for d in (self.sib, *self.peers):
+            pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
+        pl.semaphore_wait(barrier, 4)
+
+    def col(self, ref, k, p):  # chunk k, column part p of an [m, h] ref
+        return ref.at[
+            :, pl.ds(pl.multiple_of(k * self.w + p * self.wp, self.wp), self.wp)
+        ]
+
+    def part(self, ref, p):  # column part p of an [m, w] ref
+        return ref.at[:, pl.ds(p * self.wp, self.wp)]
+
+    def remote(self, src, dst, ssem, rsem, dev):
+        c = pltpu.make_async_remote_copy(
+            src, dst, ssem, rsem, device_id=(dev,), device_id_type=_MESH
+        )
+        c.start()
+        self.sends.append(c)
+
+    @staticmethod
+    def wait(ref, sem):
+        pltpu.make_async_copy(ref, ref, sem).wait_recv()
+
+    def order(self, i):
+        return self.tab[ORDER + i, self.me]
+
+    def stage1_send(self, x_ref, s1_in, s1_send, s1_recv, parts):
+        # d2d reduce-scatter: the sibling's 4 chunks in its order.
+        for i in range(4):
+            k = self.tab[SIBORDER + i, self.me]
+            for p in range(parts):
+                self.remote(
+                    self.col(x_ref, k, p),
+                    self.part(s1_in.at[lax.rem(k, 4)], p),
+                    s1_send.at[i, p],
+                    s1_recv.at[lax.rem(k, 4), p],
+                    self.sib,
+                )
+
+    def pair(self, x_ref, s1_in, s1_recv, i, p):
+        """f32 stage-1 sum of ORDER chunk i, column part p (waits for the sibling's
+        part)."""
+        k = self.order(i)
+        j = lax.rem(k, 4)
+        self.wait(self.part(s1_in.at[j], p), s1_recv.at[j, p])
+        return x_ref[
+            :, pl.ds(pl.multiple_of(k * self.w + p * self.wp, self.wp), self.wp)
+        ].astype(F32) + s1_in[j, :, pl.ds(p * self.wp, self.wp)].astype(F32)
+
+    def wait_sib_half(self, y_ref, ag_recv, parts):
+        for i in range(4):  # the sibling's half (bf16)
+            k = self.tab[SIBORDER + i, self.me]
+            for p in range(parts):
+                self.wait(self.col(y_ref, k, p), ag_recv.at[k, p])
+
+    def drain(self):
+        for c in self.sends:
+            c.wait_send()
+
+
+@functools.cache
+def _call1(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
+    """`_call` (modes f32 / bf16, optional fused add + norm) in the 1hop transport:
+    the same bits."""
+    w = h // _N
+    parts = parts_for(w, parts)
+    wp = w // parts
+    acc_t = F32 if mode == "f32" else BF16
+    rb = 16 if m % 16 == 0 else 8  # epilogue row block
+
+    def kernel(rank_ref, tab_ref, x_ref, *refs):
+        if fused:
+            res_ref, w_ref, n_out, r_out, y_ref, s1_in, src, keep, rin, red, *sems = (
+                refs
+            )
+        else:
+            y_ref, s1_in, src, keep, rin, red, *sems = refs
+        s1_send, s1_recv, rs_send, rs_recv, ag_send, ag_recv = sems
+        rt = _Rt(rank_ref, tab_ref, w, wp)
+        part, col, wait = rt.part, rt.col, rt.wait
+        own = rt.own
+
+        sc = _Sc()
+        sc.enter("rh1_barrier")
+        rt.barrier()
+        sc.enter("rh1_s1")
+        rt.stage1_send(x_ref, s1_in, s1_send, s1_recv, parts)
+        # Stage-1 sums in this core's order: the first 3 go to the peer that owns them
+        # (role i), the last stays.
+        for i in range(4):
+            for p in range(parts):
+                v = rt.pair(x_ref, s1_in, s1_recv, i, p).astype(acc_t)
+                if i < _ROLES:
+                    part(src.at[i], p)[...] = v
+                    rt.remote(
+                        part(src.at[i], p),
+                        part(rin.at[i], p),
+                        rs_send.at[i, p],
+                        rs_recv.at[i, p],
+                        rt.peers[i],
+                    )
+                else:
+                    part(keep, p)[...] = v
+        sc.enter("rh1_rs")
+        # The tree: keep (+) P2's pair, P3's pair (+) D's pair (P3's stage 2), their sum
+        # rounded once.
+        for p in range(parts):
+            cols = pl.ds(p * wp, wp)
+            wait(part(rin.at[1], p), rs_recv.at[1, p])
+            kv = (keep[:, cols].astype(F32) + rin[1, :, cols].astype(F32)).astype(acc_t)
+            wait(part(rin.at[2], p), rs_recv.at[2, p])
+            wait(part(rin.at[0], p), rs_recv.at[0, p])
+            pv = (rin[2, :, cols].astype(F32) + rin[0, :, cols].astype(F32)).astype(
+                acc_t
+            )
+            v = (kv.astype(F32) + pv.astype(F32)).astype(BF16)
+            part(red, p)[...] = v
+            col(y_ref, own, p)[...] = v
+            for a, dev in enumerate((*rt.peers, rt.sib)):
+                rt.remote(
+                    part(red, p),
+                    col(y_ref, own, p),
+                    ag_send.at[a, p],
+                    ag_recv.at[own, p],
+                    dev,
+                )
+        sc.enter("rh1_ag")
+        # The 3 peers' chunks: on to the sibling.
+        for i in range(_ROLES):
+            k = rt.order(i)
+            for p in range(parts):
+                got = col(y_ref, k, p)
+                wait(got, ag_recv.at[k, p])
+                rt.remote(got, got, ag_send.at[4 + i, p], ag_recv.at[k, p], rt.sib)
+        sc.enter("rh1_ag_sib")
+        rt.wait_sib_half(y_ref, ag_recv, parts)
+        sc.enter("rh1_epi")
+        if fused:
+            _add_norm_epilogue(res_ref, w_ref, y_ref, n_out, r_out, m, rb, eps)
+        sc.enter("rh1_drain")
+        rt.drain()
+        sc.close()
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    out_shape = jax.ShapeDtypeStruct((m, h), BF16)
+    scratch = [
+        pltpu.VMEM((4, m, w), BF16),  # s1_in
+        pltpu.VMEM((_ROLES, m, w), acc_t),  # src (role order D, P2, P3)
+        pltpu.VMEM((m, w), acc_t),  # keep
+        pltpu.VMEM((_ROLES, m, w), acc_t),  # rin (from D, P2, P3)
+        pltpu.VMEM((m, w), BF16),  # red
+        pltpu.SemaphoreType.DMA((4, parts)),  # s1_send
+        pltpu.SemaphoreType.DMA((4, parts)),  # s1_recv
+        pltpu.SemaphoreType.DMA((_ROLES, parts)),  # rs_send
+        pltpu.SemaphoreType.DMA((_ROLES, parts)),  # rs_recv
+        pltpu.SemaphoreType.DMA(
+            (7, parts)
+        ),  # ag_send: own to D, P2, P3, sib; 3 forwards
+        pltpu.SemaphoreType.DMA((_N, parts)),  # ag_recv
+    ]
+    if fused:
+        in_specs = [vmem, vmem, vmem]
+        out_specs = (vmem, vmem)
+        out_shapes = (out_shape, out_shape)
+        scratch = [pltpu.VMEM((m, h), BF16)] + scratch
+    else:
+        in_specs = [vmem]
+        out_specs = vmem
+        out_shapes = out_shape
+    return pl.pallas_call(
+        kernel,
+        out_shape=out_shapes,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            in_specs=in_specs,
+            out_specs=out_specs,
+            scratch_shapes=scratch,
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=vmem_bytes_1hop(m, h, mode, fused) + (4 << 20),
+        ),
+        name=(
+            f"tp_all_reduce_rh1_{mode}{'_norm' if fused else ''}"
+            f"-m_{m}-h_{h}-p_{parts}"
+        ),
+    )
+
+
+@functools.cache
+def _call1_q(m: int, h: int, parts: int, q_ag: bool):
+    """`_call_q` (modes i8 / i8rs) in the 1hop transport: the same bits. The pair
+    sum for P3 goes in f32 (P3 would keep it unrounded); the owner adds D's
+    dequantized pair to it and rounds that partial through quantize / dequantize
+    as P3's send would."""
+    w = h // _N
+    parts = parts_for(w, parts)
+    wp = w // parts
+    S = QSCALE_ROWS
+
+    def kernel(
+        rank_ref,
+        tab_ref,
+        x_ref,
+        y_ref,
+        s1_in,
+        src_q,
+        src_s,
+        src_f,
+        keep,
+        in_q,
+        in_s,
+        in_f,
+        *rest,
+    ):
+        if q_ag:
+            red_q, red_s, agq, ags, *sems = rest
+        else:
+            red, *sems = rest
+        s1_send, s1_recv, rs_send, rs_recv, ag_send, ag_recv, agq_recv = sems
+        rt = _Rt(rank_ref, tab_ref, w, wp)
+        part, col, wait = rt.part, rt.col, rt.wait
+        own = rt.own
+
+        def put_q(v, qref, sref, p):
+            q, s = quantize(v)
+            part(qref, p)[...] = q
+            part(sref, p)[...] = s
+
+        def get_q(qref, sref, p):
+            return dequantize(part(qref, p)[...], part(sref, p)[...])
+
+        sc = _Sc()
+        sc.enter("rh1_barrier")
+        rt.barrier()
+        sc.enter("rh1_s1")
+        rt.stage1_send(x_ref, s1_in, s1_send, s1_recv, parts)
+        # rs semaphores: 2r (int8), 2r + 1 (scales) for roles D, P2; 4 the f32 pair to
+        # P3.
+        for i in range(4):
+            for p in range(parts):
+                v = rt.pair(x_ref, s1_in, s1_recv, i, p)
+                if i < 2:
+                    put_q(v, src_q.at[i], src_s.at[i], p)
+                    rt.remote(
+                        part(src_q.at[i], p),
+                        part(in_q.at[i], p),
+                        rs_send.at[2 * i, p],
+                        rs_recv.at[2 * i, p],
+                        rt.peers[i],
+                    )
+                    rt.remote(
+                        part(src_s.at[i], p),
+                        part(in_s.at[i], p),
+                        rs_send.at[2 * i + 1, p],
+                        rs_recv.at[2 * i + 1, p],
+                        rt.peers[i],
+                    )
+                elif i == 2:
+                    part(src_f, p)[...] = v
+                    rt.remote(
+                        part(src_f, p),
+                        part(in_f, p),
+                        rs_send.at[4, p],
+                        rs_recv.at[4, p],
+                        rt.peers[2],
+                    )
+                else:
+                    part(keep, p)[...] = v
+        sc.enter("rh1_rs")
+        for p in range(parts):
+            cols = pl.ds(p * wp, wp)
+            wait(part(in_q.at[1], p), rs_recv.at[2, p])
+            wait(part(in_s.at[1], p), rs_recv.at[3, p])
+            kv = keep[:, cols] + get_q(in_q.at[1], in_s.at[1], p)
+            wait(part(in_f, p), rs_recv.at[4, p])
+            wait(part(in_q.at[0], p), rs_recv.at[0, p])
+            wait(part(in_s.at[0], p), rs_recv.at[1, p])
+            pv = in_f[:, cols] + get_q(in_q.at[0], in_s.at[0], p)
+            v = kv + dequantize(*quantize(pv))
+            if q_ag:
+                put_q(v, red_q, red_s, p)
+                col(y_ref, own, p)[...] = get_q(red_q, red_s, p).astype(BF16)
+                for a, dev in enumerate(rt.peers):
+                    rt.remote(
+                        part(red_q, p),
+                        part(agq.at[a], p),
+                        ag_send.at[2 * a, p],
+                        agq_recv.at[a, 0, p],
+                        dev,
+                    )
+                    rt.remote(
+                        part(red_s, p),
+                        part(ags.at[a], p),
+                        ag_send.at[2 * a + 1, p],
+                        agq_recv.at[a, 1, p],
+                        dev,
+                    )
+                rt.remote(
+                    col(y_ref, own, p),
+                    col(y_ref, own, p),
+                    ag_send.at[6, p],
+                    ag_recv.at[own, p],
+                    rt.sib,
+                )
+            else:
+                part(red, p)[...] = v.astype(BF16)
+                col(y_ref, own, p)[...] = v.astype(BF16)
+                for a, dev in enumerate((*rt.peers, rt.sib)):
+                    rt.remote(
+                        part(red, p),
+                        col(y_ref, own, p),
+                        ag_send.at[a, p],
+                        ag_recv.at[own, p],
+                        dev,
+                    )
+        sc.enter("rh1_ag")
+        for i in range(_ROLES):
+            k = rt.order(i)
+            for p in range(parts):
+                got = col(y_ref, k, p)
+                if q_ag:  # int8 into y (the owner's bits), bf16 on to the sibling
+                    wait(part(agq.at[i], p), agq_recv.at[i, 0, p])
+                    wait(part(ags.at[i], p), agq_recv.at[i, 1, p])
+                    got[...] = get_q(agq.at[i], ags.at[i], p).astype(BF16)
+                    rt.remote(got, got, ag_send.at[7 + i, p], ag_recv.at[k, p], rt.sib)
+                else:
+                    wait(got, ag_recv.at[k, p])
+                    rt.remote(got, got, ag_send.at[4 + i, p], ag_recv.at[k, p], rt.sib)
+        sc.enter("rh1_ag_sib")
+        rt.wait_sib_half(y_ref, ag_recv, parts)
+        sc.enter("rh1_drain")
+        rt.drain()
+        sc.close()
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    I8 = jnp.int8
+    scratch = [
+        pltpu.VMEM((4, m, w), BF16),  # s1_in
+        pltpu.VMEM((2, m, w), I8),
+        pltpu.VMEM((2, S, w), F32),  # src_q / src_s (D, P2)
+        pltpu.VMEM((m, w), F32),  # src_f (P3)
+        pltpu.VMEM((m, w), F32),  # keep
+        pltpu.VMEM((2, m, w), I8),
+        pltpu.VMEM((2, S, w), F32),  # in_q / in_s (from D, P2)
+        pltpu.VMEM((m, w), F32),  # in_f (from P3)
+    ]
+    if q_ag:
+        scratch += [
+            pltpu.VMEM((m, w), I8),
+            pltpu.VMEM((S, w), F32),  # red
+            pltpu.VMEM((_ROLES, m, w), I8),
+            pltpu.VMEM((_ROLES, S, w), F32),
+        ]  # ag slots by role
+    else:
+        scratch += [pltpu.VMEM((m, w), BF16)]  # red
+    scratch += [
+        pltpu.SemaphoreType.DMA((4, parts)),  # s1_send
+        pltpu.SemaphoreType.DMA((4, parts)),  # s1_recv
+        pltpu.SemaphoreType.DMA((5, parts)),  # rs_send
+        pltpu.SemaphoreType.DMA((5, parts)),  # rs_recv
+        pltpu.SemaphoreType.DMA((10 if q_ag else 7, parts)),  # ag_send
+        pltpu.SemaphoreType.DMA((_N, parts)),  # ag_recv (bf16 into y)
+        pltpu.SemaphoreType.DMA((_ROLES, 2, parts)),  # agq_recv (int8 slots)
+    ]
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((m, h), BF16),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            in_specs=[vmem],
+            out_specs=vmem,
+            scratch_shapes=scratch,
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=q_vmem_bytes_1hop(m, h, q_ag) + (4 << 20),
+        ),
+        name=f"tp_all_reduce_rh1_{'i8' if q_ag else 'i8rs'}-m_{m}-h_{h}-p_{parts}",
+    )
+
+
 def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32",
                parts: int = 1) -> jax.Array:
     """Sum of bf16 x [rows, hidden] over the 8 cores; call under shard_map
@@ -610,12 +1076,15 @@ def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32"
     rows, hidden = x.shape
     if not supported(rows, hidden):
         raise ValueError(f"tp_all_reduce_rh: unsupported shape {x.shape}")
+    onehop = _onehop()
+    tab = onehop_table(tab) if onehop else tab
     args = (rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x)
     if mode in Q_MODES:
         if q_supported(rows):
-            return _call_q(rows, hidden, parts, mode == "i8")(*args)
+            call_q = _call1_q if onehop else _call_q
+            return call_q(rows, hidden, parts, mode == "i8")(*args)
         mode = "bf16"
-    return _call(rows, hidden, mode, parts, False, 0.0)(*args)
+    return (_call1 if onehop else _call)(rows, hidden, mode, parts, False, 0.0)(*args)
 
 
 def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Array,
@@ -628,6 +1097,8 @@ def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Ar
     rows, hidden = x.shape
     if not supported(rows, hidden):
         raise ValueError(f"tp_all_reduce_rh: unsupported shape {x.shape}")
-    return _call(rows, hidden, mode, parts, True, float(eps))(
+    onehop = _onehop()
+    tab = onehop_table(tab) if onehop else tab
+    return (_call1 if onehop else _call)(rows, hidden, mode, parts, True, float(eps))(
         rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16),
         w.reshape(1, hidden).astype(F32))
