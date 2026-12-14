@@ -1,4 +1,4 @@
-# Bailing MoE (`bailing_moe`)
+# Bailing MoE V3 (`bailing_moe_v3`)
 
 TPU support for inclusionAI's Ling 3.x family (`BailingMoeV3ForCausalLM` and
 `BailingMoeV3VLForConditionalGeneration`): hybrid stacks of Kimi delta

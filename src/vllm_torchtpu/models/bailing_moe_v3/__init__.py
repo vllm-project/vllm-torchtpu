@@ -17,8 +17,8 @@
 def register() -> None:
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
-    from vllm_torchtpu.models.bailing_moe.config import TPUBailingMoeV3Config
-    from vllm_torchtpu.models.bailing_moe.model import ARCHITECTURES
+    from vllm_torchtpu.models.bailing_moe_v3.config import TPUBailingMoeV3Config
+    from vllm_torchtpu.models.bailing_moe_v3.model import ARCHITECTURES
 
     for architecture in ARCHITECTURES:
         MODELS_CONFIG_MAP[architecture] = TPUBailingMoeV3Config

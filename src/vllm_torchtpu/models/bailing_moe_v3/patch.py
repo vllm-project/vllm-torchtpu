@@ -16,7 +16,7 @@
 import functools
 from typing import TYPE_CHECKING, Any
 
-from vllm_torchtpu.models.bailing_moe.model import ARCHITECTURES
+from vllm_torchtpu.models.bailing_moe_v3.model import ARCHITECTURES
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -65,4 +65,4 @@ def maybe_patch_bailing_moe_v3(
     if model_config is None or model_config.architecture not in ARCHITECTURES:
         return False
 
-    from vllm_torchtpu.models.bailing_moe import attention  # noqa: F401
+    from vllm_torchtpu.models.bailing_moe_v3 import attention  # noqa: F401
