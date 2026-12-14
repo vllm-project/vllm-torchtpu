@@ -23,6 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.kernels.experimental.batched_rpa.rpa_test_utils import on_chip
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
     flash_attention,
@@ -148,6 +149,56 @@ def test_base2_softmax_scales_the_unfolded_scores(
     )
     np.testing.assert_allclose(
         p / l_next[..., :1], jax.nn.softmax(scores, axis=-1), atol=1e-5
+    )
+
+
+@pytest.mark.parametrize("row_max", [-251.0, 2064.0])
+def test_prescaled_weights_peak_at_p_scale_in_bfloat16(row_max):
+    """With the base-2 softmax and the static fp8 PV, the scores and the m
+    and l carries are bf16, the wrapper's default dtype_out for a bf16 q.
+    The weights' cast to e4m3 (largest finite value 448) must stay finite,
+    and each row's largest weight must be P_SCALE, up to bf16 exp2 (on CPU,
+    XLA's bf16 exp2(8) is 252). At these row maxima, subtracting
+    log2(P_SCALE) from the bf16 row max rounds it down by 1 or 8, which
+    would make the largest weight exp2(9) or exp2(16)."""
+    rows, keys, head_dim = 8, 256, 128
+    with on_chip():
+        cfgs = configs.RpaConfigs(
+            block=configs.BlockSizes(bq_sz=1, bq_c_sz=1, bkv_sz=keys, batch_size=1),
+            model=configs.ModelConfigs(
+                num_q_heads=rows,
+                num_kv_heads=1,
+                head_dim=head_dim,
+                mask_value=-1e30,
+                # log2(e) * ln(2) == 1, so each score is q . k exactly.
+                sm_scale=math.log(2.0),
+            ),
+            serve=_serve(decode_exp2=True, native_fp8=PVS),
+            mode=DECODE,
+            vmem_limit_bytes=1 << 26,
+        )
+        assert flash_attention.p_prescaled(cfgs)
+        # q reads k's first channel, which holds row_max and smaller scores.
+        q = jnp.zeros((1, 1, rows, head_dim), jnp.bfloat16).at[..., 0].set(1.0)
+        scores = row_max - jnp.arange(keys, dtype=jnp.float32) % 7
+        k = jnp.zeros((1, 1, keys, head_dim), jnp.bfloat16)
+        k = k.at[..., 0].set(scores.astype(jnp.bfloat16))
+        p, _, m_next, _, _, _ = flash_attention.flash_attention_qk_softmax(
+            0,
+            q,
+            jnp.swapaxes(k, -1, -2),
+            jnp.full((1, rows, 128), -jnp.inf, jnp.bfloat16),
+            jnp.zeros((1, rows, 128), jnp.bfloat16),
+            jnp.zeros((1, 1), jnp.int32),
+            custom_mask=None,
+            cfgs=cfgs,
+            bq_start=0,
+        )
+    assert p.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(m_next[..., 0], row_max)
+    assert jnp.isfinite(p.astype(jnp.float8_e4m3fn).astype(jnp.float32)).all()
+    np.testing.assert_allclose(
+        p.max(axis=-1).astype(jnp.float32), flash_attention.P_SCALE, rtol=2**-5
     )
 
 

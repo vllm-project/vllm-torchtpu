@@ -79,9 +79,10 @@ def p_prescaled(cfgs: configs.RpaConfigs) -> bool:
     """Whether the softmax weights leave the exponential already times P_SCALE.
 
     With the base-2 decode softmax and the static fp8 PV, log2(P_SCALE) is
-    subtracted from the row max before the exponential, so the weights, l
-    and the accumulator all carry the factor and the separate multiply of
-    the weights (and of l in `calculate_and_store_out`) is not needed.
+    added to the scores minus the row max before the exponential, so the
+    weights, l and the accumulator all carry the factor and the separate
+    multiply of the weights (and of l in `calculate_and_store_out`) is not
+    needed.
     """
     return decode_exp2(cfgs) and static_pv(cfgs)
 
@@ -230,10 +231,12 @@ def flash_attention_qk_softmax(
         m_prev = jnp.where(reset_m, -jnp.inf, m_next_b)
 
     m_next = jnp.stack(m_next_list, axis=0)
-    m_shift = m_next
+    shifted = qk - utils.broadcast_minor(m_next, qk.shape)
     if p_prescaled(cfgs):
-        m_shift = m_next - jnp.asarray(math.log2(P_SCALE), m_next.dtype)
-    p = _exp(qk - utils.broadcast_minor(m_shift, qk.shape))
+        # Added after the subtraction: m_next - log2(P_SCALE) can round down in
+        # bf16, and the weights would then pass P_SCALE and the e4m3 maximum.
+        shifted = shifted + jnp.asarray(math.log2(P_SCALE), shifted.dtype)
+    p = _exp(shifted)
     p_rowsum = jnp.sum(p, axis=-1, keepdims=True, dtype=cfgs.serve.dtype_out)
 
     l_next_list = []
