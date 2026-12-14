@@ -29,6 +29,13 @@ rows eagerly right before the call instead; no step writes the buffer while
 program this one is compiled once with its guards dropped, so its first trace
 must run with ``skip_topk`` True.
 
+Two-pass step 0 (``pass2_mtp``): the program also runs step 0's pass 2 --
+the full draft layer on one row per request, over the eh_proj rows pass 1
+returned -- ahead of step 0's lm-head, so pass 2 and the loop are one
+dispatch instead of two. Pass 2 computes its own top-k (indexer on) and the
+loop steps reuse it, so the trace switches ``skip_topk`` off for pass 2 and
+back on for the loop steps; every layer reads that flag while it is traced.
+
 This lives outside eagle3.py because that module uses postponed annotations,
 which ``support_torch_compile`` cannot read.
 """
@@ -70,6 +77,7 @@ class _MtpFusedLoop(nn.Module):
         topk_indices_buffer: torch.Tensor | None = None,
         allow_fused_uv_oproj: bool = False,
         include_step0_head: bool = False,
+        pass2_mtp: nn.Module | None = None,
     ) -> None:
         super().__init__()
         # Own compile-cache folder, as in MtpLoopStepModel.
@@ -88,6 +96,16 @@ class _MtpFusedLoop(nn.Module):
         # registered buffer: the draft owns it, and this module must not
         # save, move or cast it.
         self.topk_indices_buffer = topk_indices_buffer
+        # Two-pass step 0's pass-2 draft (mtp_kv_only._MtpPass2Module's
+        # wrapper): run at the head of the program. Needs the step-0 head.
+        if pass2_mtp is not None and not include_step0_head:
+            raise ValueError("pass2_mtp needs include_step0_head")
+        self.pass2_mtp = pass2_mtp
+
+    def _set_skip_topk(self, skip: bool) -> None:
+        set_skip_topk = getattr(self.mtp.model, "set_skip_topk", None)
+        if set_skip_topk is not None:
+            set_skip_topk(skip)
 
     def _install_shared_topk(self, step: int, rows: torch.Tensor) -> None:
         """Put the chunk's step-0 top-k rows at the front of the table before
@@ -124,6 +142,11 @@ class _MtpFusedLoop(nn.Module):
         advanced by +1 before every unrolled loop step 1..K-1); runs step 0's
         lm-head + argmax and all K-1 loop steps in one program and returns the
         stacked `[p, K]` int32 draft token tensor directly.
+
+        With `pass2_mtp`: `input_ids` and `hidden_states` are both pass 1's
+        `[p, H]` eh_proj rows and `positions` / `seq_lens` step 0's; pass 2
+        turns them into step 0's pre-lm-head hidden state and carry, then the
+        program continues as with `include_step0_head=True`.
         """
         if (shared_topk_indices is None) != (self.topk_indices_buffer is None):
             raise ValueError(
@@ -132,6 +155,20 @@ class _MtpFusedLoop(nn.Module):
             )
         include_step0 = bool(getattr(self, "include_step0_head", False))
         tokens: list[torch.Tensor] = []
+        pass2_mtp = getattr(self, "pass2_mtp", None)
+        if pass2_mtp is not None:
+            self._set_skip_topk(False)
+            out = type(pass2_mtp).forward(
+                pass2_mtp,
+                input_ids,
+                positions,
+                hidden_states,
+                intermediate_tensors,
+                inputs_embeds,
+                spec_step_idx=0,
+            )
+            self._set_skip_topk(True)
+            input_ids, hidden_states = _unwrap(out)
         if include_step0:
             input_ids = self._propose_token(input_ids).clone()
             tokens.append(input_ids)
@@ -150,18 +187,23 @@ class _MtpFusedLoop(nn.Module):
                 inputs_embeds,
                 spec_step_idx=i + 1,
             )
-            # Same normalisation as EagleProposer._unwrap_model_out.
-            if isinstance(out, (list, tuple)) and len(out) == 1:
-                out = out[0]
-            if isinstance(out, (list, tuple)):
-                last_hidden, hidden_states = out
-            else:
-                last_hidden = hidden_states = out
+            last_hidden, hidden_states = _unwrap(out)
             input_ids = self._propose_token(last_hidden).clone()
             tokens.append(input_ids)
         if include_step0:
             return torch.stack(tokens, dim=1)
         return tuple(tokens)
+
+
+def _unwrap(out: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    """(last_hidden, hidden) of a draft forward: the same normalisation as
+    EagleProposer._unwrap_model_out."""
+    if isinstance(out, (list, tuple)) and len(out) == 1:
+        out = out[0]
+    if isinstance(out, (list, tuple)):
+        last_hidden, hidden_states = out
+        return last_hidden, hidden_states
+    return out, out
 
 
 def build_mtp_fused_loop(
@@ -174,6 +216,7 @@ def build_mtp_fused_loop(
     topk_indices_buffer: torch.Tensor | None = None,
     allow_fused_uv_oproj: bool = False,
     include_step0_head: bool = False,
+    pass2_mtp: nn.Module | None = None,
 ) -> nn.Module:
     """Compile `_MtpFusedLoop` with the draft's own dynamic dims (Qwen3.5's
     MTP marks positions -1, DeepSeek's 0), so both programs specialise the
@@ -193,4 +236,5 @@ def build_mtp_fused_loop(
         topk_indices_buffer=topk_indices_buffer,
         allow_fused_uv_oproj=allow_fused_uv_oproj,
         include_step0_head=include_step0_head,
+        pass2_mtp=pass2_mtp,
     )

@@ -398,6 +398,7 @@ if TYPE_CHECKING:
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     VLLM_TPU_MTP_FUSED_INDEXSHARE: bool = True
+    VLLM_TPU_MTP_PASS2_IN_FUSED_LOOP: bool = False
     TPU_MTP_TOPK_INPLACE: bool = True
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     VLLM_TPU_STATIC_POOLER: bool = True
@@ -3027,6 +3028,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MTP_FUSED_INDEXSHARE": env_bool(
         "VLLM_TPU_MTP_FUSED_INDEXSHARE", default=True
     ),
+    # Run a single-chunk two-pass draft step 0's pass 2 (the full layer on one
+    # row per request) inside the IndexShare fused loop program, so pass 2
+    # and the loop are one dispatch (spec_decode/mtp_fused_loop.py).
+    "VLLM_TPU_MTP_PASS2_IN_FUSED_LOOP": env_bool("VLLM_TPU_MTP_PASS2_IN_FUSED_LOOP"),
     # IndexShare's per-propose top-k bookkeeping without pool-sized copies.
     # The step-0 rows are snapshotted with one gather (no compaction write
     # into the shared [max_num_tokens, index_topk] table: every loop step

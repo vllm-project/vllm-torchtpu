@@ -284,6 +284,11 @@ class Eagle3Proposer:
         self._mtp_kv_only_warm = False
         self._mtp_pass2_model: torch.nn.Module | None = None
         self._mtp_pass2_model_warm = False
+        # VLLM_TPU_MTP_PASS2_IN_FUSED_LOOP: the fused loop with pass 2 at its
+        # head (one program for a two-pass step 0's pass 2 and the loop), and
+        # whether it has run once. Built in load_model.
+        self._mtp_pass2_fused_loop: torch.nn.Module | None = None
+        self._mtp_pass2_fused_loop_warm = False
         # The gate it runs under: the flag, raised above the largest loop
         # bucket (see _build_mtp_kv_only_model). 0 while not built.
         self._mtp_kv_only_min_tokens = 0
@@ -301,6 +306,9 @@ class Eagle3Proposer:
             tuple[int, torch.device], torch.Tensor
         ] = {}
         self._last_pass2_seq_lens: torch.Tensor | None = None
+        # _two_pass_step0(defer_pass2=True): the metadata pass 2 runs with in
+        # the fused loop program; None when pass 2 ran on its own.
+        self._last_pass2_md: dict[str, AttentionMetadata] | None = None
         self._last_padded_drafts_per_chunk: list[torch.Tensor] | None = None
         self._last_returned_drafts: torch.Tensor | None = None
 
@@ -409,6 +417,7 @@ class Eagle3Proposer:
             self._build_mtp_loop_model()
         self._build_mtp_fused_loop()
         self._build_mtp_kv_only_model()
+        self._build_mtp_pass2_fused_loop()
 
         # TPU_SAMPLER_VOCAB_PARALLEL: the greedy draft argmax reduces per logit
         # shard and all-gathers (max, id) per row, not [rows, vocab] logits.
@@ -443,6 +452,11 @@ class Eagle3Proposer:
                 self._mtp_fused_loop.vocab_parallel_argmax = with_device_vocab_start(
                     self._vocab_parallel_argmax, self.runner.device
                 )
+                if self._mtp_pass2_fused_loop is not None:
+                    # pyrefly: ignore[bad-argument-type]
+                    self._mtp_pass2_fused_loop.vocab_parallel_argmax = (
+                        self._mtp_fused_loop.vocab_parallel_argmax
+                    )
 
         # IndexShare assumes the draft owns its KV cache and advances
         # positions once per step; cross-model KV sharing freezes them and
@@ -791,6 +805,71 @@ class Eagle3Proposer:
             else "",
         )
 
+    def _build_mtp_pass2_fused_loop(self) -> None:
+        """Compile a two-pass step 0's pass 2 and the fused loop as one
+        program (`VLLM_TPU_MTP_PASS2_IN_FUSED_LOOP=1`), so a single-chunk
+        propose dispatches pass 2 and the loop once instead of twice.
+
+        Needs both programs it replaces: the pass-2 eh-reuse program and the
+        IndexShare fused loop with step 0's head, at the same loop buckets.
+        Without them, or when it cannot be built, the two run separately.
+        """
+        self._mtp_pass2_fused_loop = None
+        self._mtp_pass2_fused_loop_warm = False
+        fused = self._mtp_fused_loop
+        pass2 = self._mtp_pass2_model
+        if (
+            not envs.VLLM_TPU_MTP_PASS2_IN_FUSED_LOOP
+            or fused is None
+            or pass2 is None
+            or not self._mtp_fused_indexshare
+            or not bool(getattr(fused, "include_step0_head", False))
+            or bool(getattr(fused, "allow_fused_uv_oproj", False))
+            != bool(getattr(pass2, "allow_fused_uv_oproj", False))
+        ):
+            return
+        draft_model = self.draft_model
+        draft_dims = getattr(draft_model, "_dynamic_arg_dims", None)
+        if draft_dims is None:
+            return
+        fused_vllm_config = copy.copy(self.draft_vllm_config)
+        fused_compilation_config = copy.copy(self.draft_vllm_config.compilation_config)
+        fused_compilation_config.compile_sizes = list(self._loop_bucket_sizes())
+        fused_vllm_config.compilation_config = fused_compilation_config
+        K = self.speculative_config.num_speculative_tokens
+        try:
+            from vllm_torchtpu.spec_decode.mtp_fused_loop import build_mtp_fused_loop
+
+            with (
+                set_model_tag("eagle_head"),
+                set_vllm_model_wrapper_context(
+                    mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
+                ),
+                set_current_vllm_config(fused_vllm_config),
+            ):
+                self._mtp_pass2_fused_loop = build_mtp_fused_loop(
+                    vllm_config=fused_vllm_config,
+                    prefix=f"mtp_fused_loop_k{K}_indexshare_pass2",
+                    mtp=draft_model,
+                    num_steps=K - 1,
+                    dynamic_arg_dims=draft_dims,
+                    allow_fused_uv_oproj=bool(fused.allow_fused_uv_oproj),
+                    include_step0_head=True,
+                    pass2_mtp=pass2._pass2_mtp,
+                )
+        except Exception:
+            logger.warning(
+                "Could not build the fused MTP loop with pass 2; pass 2 and the "
+                "loop run as two programs.",
+                exc_info=True,
+            )
+            self._mtp_pass2_fused_loop = None
+            return
+        logger.info(
+            "Applied TPU patch: MtpFusedLoop+Pass2 - a two-pass draft step 0's "
+            "pass 2 runs in the fused loop program."
+        )
+
     def _loop_bucket_sizes(self) -> list[int]:
         """Every loop bucket p a propose can pick: the token buckets up to
         pad(max_num_reqs), which is what `_loop_bucket` returns at most."""
@@ -835,6 +914,7 @@ class Eagle3Proposer:
         shared_topk_indices: torch.Tensor | None = None,
         topk_already_installed: bool = False,
         step0_seq_lens: torch.Tensor | None = None,
+        pass2_md: dict[str, AttentionMetadata] | None = None,
     ) -> tuple[torch.Tensor, ...] | torch.Tensor | None:
         """Draft steps 1..K-1 (or 0..K-1 when `include_step0_head` is set) of
         one chunk in one dispatch.
@@ -848,6 +928,10 @@ class Eagle3Proposer:
         single-chunk two-pass step 0 left those rows in place. Returns the
         K-1 tokens (or stacked `[p, K]` tokens when `include_step0_head` is
         set), or None when this chunk's metadata or rows don't fit the program.
+
+        `pass2_md`: run `_mtp_pass2_fused_loop` instead, with pass 2's
+        metadata; `input_ids` and `hidden_states` are then pass 2's input rows
+        (`_two_pass_step0(defer_pass2=True)`).
         """
         if self._mtp_fused_indexshare:
             if topk_already_installed:
@@ -865,8 +949,13 @@ class Eagle3Proposer:
             # Compiled at the loop buckets only (_build_mtp_fused_loop).
             return None
         include_step0 = bool(getattr(self._mtp_fused_loop, "include_step0_head", False))
+        program = self._mtp_fused_loop
         attn_metadata = None
-        if include_step0 and step0_seq_lens is not None:
+        if pass2_md is not None:
+            assert self._mtp_pass2_fused_loop is not None and include_step0
+            program = self._mtp_pass2_fused_loop
+            attn_metadata = pass2_md
+        elif include_step0 and step0_seq_lens is not None:
             target_md = self._target_draft_attn_metadata(chunk)
             if target_md is not None:
                 attn_metadata = self._replace_target_md(
@@ -941,7 +1030,12 @@ class Eagle3Proposer:
                 input_ids_in = input_ids
                 positions_in = positions
                 hidden_states_in = hidden_states
-                if not self._mtp_fused_loop_warm:
+                warm_attr = (
+                    "_mtp_pass2_fused_loop_warm"
+                    if pass2_md is not None
+                    else "_mtp_fused_loop_warm"
+                )
+                if not getattr(self, warm_attr):
                     # The first call traces and compiles; like the loop-step
                     # program's, its outputs can carry symbolic sizes, so run it
                     # again compiled. The repeat rewrites the same KV entries;
@@ -949,20 +1043,20 @@ class Eagle3Proposer:
                     if shared_topk_indices is not None:
                         self._mtp_restore_topk([shared_topk_indices])
                     seq_lens_step1 = seq_lens.clone()
-                    self._mtp_fused_loop(
+                    program(
                         input_ids_in.clone(),
                         positions_in.clone(),
                         hidden_states_in.clone(),
                         seq_lens,
                     )
                     seq_lens.copy_(seq_lens_step1)
-                    self._mtp_fused_loop_warm = True
+                    setattr(self, warm_attr, True)
                 if shared_topk_indices is not None:
                     # Eager, once per chunk, right before its program: the
                     # unrolled steps all read these rows and none writes the
                     # table.
                     self._mtp_restore_topk([shared_topk_indices])
-                return self._mtp_fused_loop(
+                return program(
                     input_ids_in,
                     positions_in,
                     hidden_states_in,
@@ -1488,6 +1582,7 @@ class Eagle3Proposer:
         gather_indices: torch.Tensor,
         num_rejected: np.ndarray | torch.Tensor,
         chunk_index: int | None = None,
+        defer_pass2: bool = False,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -1508,9 +1603,15 @@ class Eagle3Proposer:
         pass 1 has just filled, and rewrites its own entries with the same
         values. The other rows' outputs are never read, so they are not
         computed.
+
+        `defer_pass2`: leave pass 2 to the fused loop program built with it
+        (`_mtp_pass2_fused_loop`). Then both carries are pass 2's input rows,
+        and `_last_pass2_md` holds the metadata pass 2 runs with; it stays
+        None when pass 2 ran here.
         """
         assert self._mtp_kv_only_model is not None
         self._last_pass2_seq_lens = None
+        self._last_pass2_md = None
         runner = self.runner
         target_md = self._target_draft_attn_metadata(chunk)
         assert target_md is not None
@@ -1569,6 +1670,9 @@ class Eagle3Proposer:
                 )
                 self._last_pass2_seq_lens = next(iter(pass2_md.values())).seq_lens
             pass2_md = self._override_pass2_indexer_mixed(pass2_md, chunk.num_reqs)
+            if defer_pass2:
+                self._last_pass2_md = pass2_md
+                return rows_eh_hidden, rows_eh_hidden, rows_positions, loop_inputs
             num_rows = gather_indices.shape[0]
             self._mtp_set_skip_topk(False)
             assert self._mtp_pass2_model is not None
@@ -2478,6 +2582,8 @@ class Eagle3Proposer:
         # Two-pass chunks (TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS): the
         # one-query-per-request inputs pass 2 built, reused by the loop steps.
         pass2_loop_inputs: dict[int, tuple] = {}
+        # Chunks whose pass 2 runs in the fused loop program: its metadata.
+        deferred_pass2_md: dict[int, dict] = {}
         for ci, chunk in enumerate(chunks):
             if uses_aux_hidden_state:
                 with set_model_tag("eagle_head"):
@@ -2543,6 +2649,7 @@ class Eagle3Proposer:
                 else:
                     owner_mask = last_token_indices.ge(0)
                     safe_gather_indices = last_token_indices.clamp_min(0)
+                num_rows = safe_gather_indices.shape[0]
                 (
                     last_hidden_carry,
                     hidden_carry,
@@ -2556,7 +2663,21 @@ class Eagle3Proposer:
                     gather_indices=safe_gather_indices,
                     num_rejected=num_rejected,
                     chunk_index=ci,
+                    defer_pass2=(
+                        self._mtp_pass2_fused_loop is not None
+                        and fused_include_step0
+                        and len(chunks) == 1
+                        and is_default_layout
+                        and bool(self._mtp_topk_buffers)
+                        and num_rows <= self._mtp_topk_buffers[0].shape[0]
+                        and (
+                            self._mtp_fused_loop_sizes is None
+                            or num_rows in self._mtp_fused_loop_sizes
+                        )
+                    ),
                 )
+                if self._last_pass2_md is not None:
+                    deferred_pass2_md[ci] = self._last_pass2_md
                 if self._share_mtp_indices:
                     # Single-chunk two-pass step 0 already wrote Pass 2's
                     # [p, index_topk] rows into _mtp_topk_buffers[:p] and no
@@ -2844,7 +2965,12 @@ class Eagle3Proposer:
                                 self._mtp_fused_indexshare and chunk_saved_topk is None
                             ),
                             step0_seq_lens=step0_seq_lens_per_chunk[ci],
+                            pass2_md=deferred_pass2_md.get(ci),
                         )
+                        # The defer gate (the `defer_pass2=` argument above)
+                        # mirrors every refusal of `_run_mtp_fused_loop`: pass 2
+                        # has not run, so a refusal here would lose the chunk.
+                        assert fused is not None or ci not in deferred_pass2_md
                     else:
                         fused = self._run_mtp_fused_loop(
                             chunk=chunk,
