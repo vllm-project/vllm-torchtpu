@@ -117,6 +117,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_JOB_NAME: str = ""
     TPU_RAIDEN_ENGINE_ID: str = "0"
     TPU_RAIDEN_TRANSFER_PARALLELISM: int = 8
+    TPU_RAIDEN_SOURCE_PARALLELISM: int = 0
     TPU_RAIDEN_DST_SHARDS: int | None = None
     TPU_RAIDEN_POOL_TAGS_PER_LAYER: bool = False
     TPU_RAIDEN_POOL_TAGS_PER_STAGE: bool = False
@@ -1539,6 +1540,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_RAIDEN_ENGINE_ID": lambda: os.getenv("TPU_RAIDEN_ENGINE_ID", "0").strip(),
     "TPU_RAIDEN_TRANSFER_PARALLELISM": lambda: int(
         os.getenv("TPU_RAIDEN_TRANSFER_PARALLELISM") or "8"
+    ),
+    # Decode only: the producer's Stage-3 transfer parallelism when it is not
+    # this decode's own (a PP8 prefill feeding a TP16/DCP8 or TP16/DCP16 GLM
+    # decode). 0 is unset: the source count must then equal
+    # TPU_RAIDEN_TRANSFER_PARALLELISM. A negative or non-integer value raises
+    # when read.
+    "TPU_RAIDEN_SOURCE_PARALLELISM": env_nonnegative_int(
+        "TPU_RAIDEN_SOURCE_PARALLELISM", 0
     ),
     # TP shards in one decode engine, not its DP replica count. Configure
     # both roles alike; the producer uses this to route head-sharded state.
