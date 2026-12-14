@@ -496,6 +496,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_B128_HC_DECODE_SAFE": env_bool(
         "VLLM_TPU_B128_HC_DECODE_SAFE", default=False
     ),
+    # Knobs ported from dongruizi/qwen3.8-flash-next-r10-setup (all default off and
+    # left out of the compile key while off; same names as there).
+    # Whole-step megakernel: per-row-bucket tile / tunable overrides (`BUCKET_TUNE` in
+    # qwen38_segment_call: `rel_fetch` and MoE `topk_lanes`). Exact (scheduling, and a
+    # top-k over distinct keys that picks the same experts).
+    "VLLM_TPU_MK_BUCKET_TUNE": env_bool("VLLM_TPU_MK_BUCKET_TUNE"),
+    # With VLLM_TPU_MK_BUCKET_TUNE: `rel_fetch` at b48 / b64 too. Exact.
+    "VLLM_TPU_MK_BUCKET_TUNE_WIDE": env_bool("VLLM_TPU_MK_BUCKET_TUNE_WIDE"),
     "CDK_OUTPUT_DIR": env_str("CDK_OUTPUT_DIR", "/tmp/cdk_output"),
 }
 
@@ -547,6 +555,8 @@ _COMPILE_KEY_OMIT_WHEN_FALSE = frozenset(
     {
         "VLLM_TPU_B128_HC_DECODE_SAFE",
         "VLLM_TPU_C128_ROW53_FAST",
+        "VLLM_TPU_MK_BUCKET_TUNE",
+        "VLLM_TPU_MK_BUCKET_TUNE_WIDE",
         "VLLM_TPU_MK_GDN_VEC_SMALL",
         "VLLM_TPU_MK_HC_MIXER_FUSED",
         "VLLM_TPU_MK_L47_SINK_OFF",

@@ -180,6 +180,44 @@ def segment_tiles(
     )
 
 
+# VLLM_TPU_MK_BUCKET_TUNE: knob overrides per row bucket (core `Tiles` fields or
+# `<module>.<field>` tunables), measured with tpu_bench_wholestep_call.
+# rel_fetch (trace-time-decoded dense refills; exact): bitwise at b4/b8/b16,
+# 3.84 -> 3.67 / 4.11 -> 3.95 / 5.33 -> 5.14 ms per call; b24 6.46 -> 6.27, b32
+# 7.32 -> 7.19 ms. moe.topk_lanes (Batcher top-k on lanes instead of ten cross-lane
+# max reductions; the keys are distinct, so the same picks): output hashes identical,
+# -16/-19/-18/-18/-15/-14 us at b4/b8/b16/b24/b32/b48, b64 within noise.
+BUCKET_TUNE: dict[int, dict[str, Any]] = {
+    4: {"rel_fetch": True, "moe.topk_lanes": True},
+    8: {"rel_fetch": True, "moe.topk_lanes": True},
+    16: {"rel_fetch": True, "moe.topk_lanes": True},
+    24: {"rel_fetch": True, "moe.topk_lanes": True},
+    32: {"rel_fetch": True, "moe.topk_lanes": True},
+    48: {"moe.topk_lanes": True},
+}
+# VLLM_TPU_MK_BUCKET_TUNE_WIDE (with BUCKET_TUNE): rel_fetch at these buckets too
+# (exos c32 served env: b48 -266/-245, b64 -104/-105 us per call at ctx 20K/50K,
+# output hash identical).
+BUCKET_TUNE_WIDE_ROWS = (48, 64)
+
+
+def bucket_tune(t: Tiles, B: int) -> Tiles:
+    """`t` with the `B`-row bucket's `BUCKET_TUNE` overrides (VLLM_TPU_MK_BUCKET_TUNE,
+    plus VLLM_TPU_MK_BUCKET_TUNE_WIDE's); `t` unchanged when the knob is off."""
+    if not envs.VLLM_TPU_MK_BUCKET_TUNE:
+        return t
+    over = dict(BUCKET_TUNE.get(int(B), {}))
+    if envs.VLLM_TPU_MK_BUCKET_TUNE_WIDE and int(B) in BUCKET_TUNE_WIDE_ROWS:
+        over["rel_fetch"] = True
+    core = {k: v for k, v in over.items() if "." not in k}
+    if core:
+        t = replace_tiles(t, **core)
+    moe = {k.split(".", 1)[1]: v for k, v in over.items() if k.startswith("moe.")}
+    if moe:
+        t = with_moe_tunables(t, **moe)
+    return t
+
+
 def _row52_any_enabled() -> bool:
     return bool(
         getattr(envs, "VLLM_TPU_MK_ROW52_HC_SEG_SCATTER", False)
@@ -191,9 +229,10 @@ def head_segment_tiles(B: int) -> Tiles:
 
     Under `VLLM_TPU_MK_WHOLESTEP_ROW52_FAST` / `ROW52B_FAST` (`B <= 32`), propagates
     active `GDN_INK` `rel_fetch`, `scratch_alias`, and (`B > 16`) `row_bucket` while
-    preserving `hier` (`0-ULP`).
+    preserving `hier` (`0-ULP`). With `VLLM_TPU_MK_BUCKET_TUNE` the head calls take the
+    bucket's exact `BUCKET_TUNE` knobs, as the whole-step call does.
     """
-    t = segment_tiles(B)
+    t = bucket_tune(segment_tiles(B), B)
     if not _row52_any_enabled() or B > 32:
         return t
     upd: dict[str, Any] = {}

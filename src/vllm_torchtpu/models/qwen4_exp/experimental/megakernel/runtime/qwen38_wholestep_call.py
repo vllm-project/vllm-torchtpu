@@ -72,6 +72,7 @@ from .qwen38_segment_call import (
     GDN_SHARED,
     T_VERIFY,
     _safe_valid_rows,
+    bucket_tune,
     gdn_blocks,
     gdn_blocks_shared,
     gdn_blocks_stacked,
@@ -604,6 +605,8 @@ def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
         if not bool(getattr(envs, "VLLM_TPU_MK_KERN_ROUTE_VEC", False)):
             sparse_kw["dedup_vec"] = True
         t = with_moe_tunables(t, **sparse_kw)
+    # VLLM_TPU_MK_BUCKET_TUNE: per-bucket core / module knobs (`BUCKET_TUNE`).
+    t = bucket_tune(t, B)
     t = _vmem_cuts(t, B)
     rings = envs.VLLM_TPU_MK_RINGS or _ring_s1(B)
     if rings:
