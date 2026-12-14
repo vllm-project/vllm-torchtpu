@@ -5,6 +5,7 @@
 import vllm_torchtpu.env_override  # noqa: F401  # isort: skip
 
 import os
+import sys
 import time
 from typing import Any, cast
 from urllib.parse import urlparse
@@ -729,6 +730,8 @@ class TPUWorker(WorkerBase):
         gc_policy.arm_after_warmup()
         if envs.VLLM_TPU_FREEZE_ENV_READS:
             envs.freeze_reads()
+        if envs.VLLM_TPU_WORKER_GIL_SWITCH_INTERVAL_US:
+            sys.setswitchinterval(envs.VLLM_TPU_WORKER_GIL_SWITCH_INTERVAL_US / 1e6)
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:

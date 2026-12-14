@@ -235,6 +235,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MODULE_DIRECT_CALL: bool = False
     VLLM_TPU_STAGE_FAST_CALL: bool = False
     VLLM_TPU_FREEZE_ENV_READS: bool = True
+    VLLM_TPU_WORKER_GIL_SWITCH_INTERVAL_US: int = 200
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     TPU_GC_POLICY: str = "freeze"
     TPU_GC_COLLECT_EVERY: int = 500
@@ -1560,6 +1561,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # paths stop re-parsing os.environ on every step. Nothing changes the
     # environment after warmup.
     "VLLM_TPU_FREEZE_ENV_READS": env_bool("VLLM_TPU_FREEZE_ENV_READS", True),
+    # Workers: sys.setswitchinterval after warmup, in microseconds; 0 keeps
+    # Python's 5000. The step thread shares the GIL with helper threads (the
+    # async output thread serializing the previous step's output, the Engram
+    # gather pool); a shorter interval hands it back sooner when one of them
+    # holds it.
+    "VLLM_TPU_WORKER_GIL_SWITCH_INTERVAL_US": env_nonnegative_int(
+        "VLLM_TPU_WORKER_GIL_SWITCH_INTERVAL_US", 200
+    ),
     # Chunk the vision encoder over video frames to bound peak VMEM: encode at
     # most this many patches (t*h*w) per vision forward, then concatenate the
     # per-chunk outputs. 0 disables (encode the whole video in one batch).

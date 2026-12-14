@@ -15,6 +15,7 @@
 
 import multiprocessing
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -329,8 +330,9 @@ def test_warmup_restores_runtime_threads_without_overriding_user_choice(
     from vllm.utils.torch_utils import OMP_NUM_THREADS_SET_BY_VLLM
 
     monkeypatch.setenv("OMP_NUM_THREADS", "2")
-    # Keep this test process's env reads as they are.
+    # Keep this test process's env reads and thread switching as they are.
     monkeypatch.setenv("VLLM_TPU_FREEZE_ENV_READS", "0")
+    monkeypatch.setenv("VLLM_TPU_WORKER_GIL_SWITCH_INTERVAL_US", "0")
     if managed_by_vllm:
         monkeypatch.setenv(OMP_NUM_THREADS_SET_BY_VLLM, "1")
     else:
@@ -358,20 +360,22 @@ def test_warmup_restores_runtime_threads_without_overriding_user_choice(
         torch.set_num_threads(previous_threads)
 
 
-@pytest.mark.parametrize("freeze", ["1", "0"])
-def test_warmup_end_freezes_env_reads(monkeypatch, freeze):
+@pytest.mark.parametrize("freeze, interval_us", [("1", "200"), ("0", "0")])
+def test_warmup_end_sets_worker_host_runtime(monkeypatch, freeze, interval_us):
     from vllm_torchtpu import envs
 
     monkeypatch.setenv("VLLM_TPU_FREEZE_ENV_READS", freeze)
+    monkeypatch.setenv("VLLM_TPU_WORKER_GIL_SWITCH_INTERVAL_US", interval_us)
     calls = []
     monkeypatch.setattr(envs, "freeze_reads", lambda: calls.append("freeze"))
+    monkeypatch.setattr(sys, "setswitchinterval", calls.append)
     worker = SimpleNamespace(
         model_runner=SimpleNamespace(capture_model=lambda: None),
         compilation_config=SimpleNamespace(compilation_time=0.0),
         speculative_config=None,
     )
     TPUWorker.compile_or_warm_up_model(worker)
-    assert calls == (["freeze"] if freeze == "1" else [])
+    assert calls == (["freeze", 200e-6] if freeze == "1" else [])
 
 
 def test_real_patch_entrypoints_in_spawned_processes():
