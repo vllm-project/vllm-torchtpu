@@ -249,3 +249,70 @@ def test_one_core_layer_pairs_the_moe_op_and_the_shared_expert(
         d = (got.cpu().view(torch.int16) != ref.cpu().view(torch.int16)).sum()
         print(f"ONE-CORE rows={rows} shared_out_mismatch={int(d)}")
         assert int(d) == 0
+
+
+def _bits(t):
+    return t.detach().cpu().contiguous().view(-1).view(torch.uint8)
+
+
+@pytest.fixture
+def norm_qkva_armed(monkeypatch):
+    """A norm paired with fused_qkv_a_proj under TPU_PREFILL_NORM_QKVA."""
+    from vllm_torchtpu.layers.adapter.attention import _retain_buffers
+
+    monkeypatch.setenv("TPU_PREFILL_NORM_QKVA", "1")
+    monkeypatch.setattr(tpu_rmsnorm, "_retain_buffers", _retain_buffers)
+    torch.manual_seed(11)
+    n, lin = _norm(), _Linear()
+    assert tpu_rmsnorm._pair(n, lin, True, fuse_projection=True)
+    assert n._op_nqp is not None
+    return n, lin
+
+
+def _norm_qkva_prefill(n, lin, x, r, compiled):
+    def run(x, r):
+        y, res = n(x, r)
+        return y, res, getattr(lin, PREQUANT_ATTR).value.qkv
+
+    torch._dynamo.reset()
+    fn = torch.compile(run, fullgraph=True, dynamic=False) if compiled else run
+    out = fn(x.clone(), r.clone())
+    getattr(lin, PREQUANT_ATTR).value = None
+    return out
+
+
+def test_norm_qkva_rows_are_buffers_of_their_own(vllm_config_context, norm_qkva_armed):
+    """The kernel's [1, n] scale and norm-weight rows hold the 1-D vectors'
+    bits in buffers of their own: a view of the vector would be re-materialized
+    by its own program before every forward."""
+    n, lin = norm_qkva_armed
+    for row, vec in ((n._nqp_ws, lin.weight_scale), (n._nqp_lnw, n.weight)):
+        assert row._base is None
+        assert tuple(row.shape) == (1, vec.numel()) and row.dtype == vec.dtype
+        assert torch.equal(_bits(row), _bits(vec))
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("rows", [2048, 4096])
+def test_norm_qkva_rows_match_views(
+    vllm_config_context, norm_qkva_armed, rows, compiled
+):
+    """The fused prefill on the rows' own buffers is bit for bit the fused
+    prefill on views of the 1-D vectors (y, the new residual, the projection);
+    a changed row element changes the projection (the kernel reads the rows)."""
+    n, lin = norm_qkva_armed
+    x = (0.7 * torch.randn(rows, H)).to(torch.bfloat16).to("tpu")
+    r = (4 * torch.randn(rows, H)).to(torch.bfloat16).to("tpu")
+    got = _norm_qkva_prefill(n, lin, x, r, compiled)
+    own_ws, own_lnw = n._nqp_ws, n._nqp_lnw
+    n._nqp_ws = lin.weight_scale.detach().reshape(1, -1)
+    n._nqp_lnw = n.weight.detach().reshape(1, -1)
+    assert n._nqp_ws._base is not None and n._nqp_lnw._base is not None
+    ref = _norm_qkva_prefill(n, lin, x, r, compiled)
+    for name, g, e in zip(("y", "residual", "qkv"), got, ref):
+        d = int((_bits(g) != _bits(e)).sum())
+        print(f"NORM_QKVA rows={rows} compiled={compiled} {name}_mismatch={d}")
+        assert d == 0
+    n._nqp_ws, n._nqp_lnw = own_ws, own_lnw * 2
+    bad = _norm_qkva_prefill(n, lin, x, r, compiled)
+    assert not torch.equal(_bits(bad[2]), _bits(got[2]))

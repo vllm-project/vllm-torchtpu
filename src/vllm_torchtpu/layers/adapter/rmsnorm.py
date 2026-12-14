@@ -48,6 +48,7 @@ from vllm_torchtpu.layers.adapter.linear_common import (
     PrequantSlot,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.utils import fresh_buffer
 
 logger = init_logger(__name__)
 
@@ -245,13 +246,19 @@ def _pair(
     norm._op_quant = _get_quant_op(norm.variance_epsilon, emit_y)
     setattr(linear, PREQUANT_ATTR, slot)
     if fuse_projection and envs.TPU_PREFILL_NORM_QKVA:
-        # Aliases, never the module; the scale and the norm weight as the
-        # kernel's [1, n] rows. The unfused buckets retain them.
+        # Never the module: the weight as an alias, the scale and the norm
+        # weight as the kernel's [1, n] rows. The unfused buckets retain them.
+        # A row that is a view of the 1-D vector would be re-materialized by
+        # its own program before every forward, so each row gets a buffer.
         w, s = linear.weight.detach(), linear.weight_scale.detach()
         norm.register_buffer("_nqp_w", w, persistent=False)
-        norm.register_buffer("_nqp_ws", s.reshape(1, -1), persistent=False)
         norm.register_buffer(
-            "_nqp_lnw", norm.weight.detach().reshape(1, -1), persistent=False
+            "_nqp_ws", fresh_buffer(s.reshape(1, -1)), persistent=False
+        )
+        norm.register_buffer(
+            "_nqp_lnw",
+            fresh_buffer(norm.weight.detach().reshape(1, -1)),
+            persistent=False,
         )
         norm._op_nqp = _get_norm_qkva_prefill_op(norm.variance_epsilon, emit_y, kv_cols)
         norm._nqp_emit_y = emit_y
