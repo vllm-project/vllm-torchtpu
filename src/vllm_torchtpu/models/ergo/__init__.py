@@ -15,10 +15,12 @@
 
 Kept import-free: `register()` runs at plugin load in every process, and the
 registry imports `model` lazily by its module path. The checkpoint's config
-class and quant method are registered from `models/vllm.register_models()`
-(`hf_config.register_ergo_hf_config`, `quantization.register_ergo_quant_config`),
-which may import transformers and the TPU quantization package.
+class, its quant method and the `ergo` reasoning parser are registered from
+`models/vllm.register_models()`, which may import transformers, vLLM's
+reasoning registry and the TPU quantization package.
 """
+
+_ARCHITECTURES = frozenset({"ErgoForCausalLM"})
 
 
 def register() -> None:
@@ -31,3 +33,11 @@ def register() -> None:
         "ErgoForCausalLM", "vllm_torchtpu.models.ergo.model:ErgoForCausalLM"
     )
     MODELS_CONFIG_MAP["ErgoForCausalLM"] = TPUErgoConfig
+
+
+def shared_features(vllm_config) -> dict:
+    if _ARCHITECTURES.isdisjoint(vllm_config.model_config.architectures):
+        return {}
+    # Upstream serves Ergo with strict thinking on: while a request reasons,
+    # `<ctrl2>` is its only special token, and not as its first token.
+    return {"strict_thinking_start": "<ctrl1>", "strict_thinking_end": "<ctrl2>"}

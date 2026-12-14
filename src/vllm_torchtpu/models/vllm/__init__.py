@@ -112,6 +112,7 @@ class _TPUDeepseekV4Config(DeepseekV4ForCausalLMConfig):
 def register_models() -> None:
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+    from vllm.reasoning import ReasoningParserManager
 
     from vllm_torchtpu.models.ergo.hf_config import register_ergo_hf_config
     from vllm_torchtpu.models.ergo.quantization import register_ergo_quant_config
@@ -162,6 +163,10 @@ def register_models() -> None:
     # package; the model and its config hook register from there.
     register_ergo_hf_config()
     register_ergo_quant_config()
+    # `--reasoning-parser ergo`, imported only when a server selects it.
+    ReasoningParserManager.register_lazy_module(
+        "ergo", "vllm_torchtpu.models.ergo.parser", "ErgoParserReasoningAdapter"
+    )
 
     for architecture, module in (
         ("MuseSparkForCausalLM", "model"),

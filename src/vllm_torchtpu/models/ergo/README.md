@@ -16,6 +16,7 @@ RMSNorm and a shared expert.
 - `hf_config.py`: `ErgoConfig`, which transformers and vLLM v0.34.0 lack.
 - `quantization.py`: the checkpoint's `quant_method: "mxfp8"` (BF16 except the
   routed experts).
+- `parser.py`: the `ergo` reasoning parser (`--reasoning-parser ergo`).
 - `config.py`: `TPUErgoConfig`, which rejects unsupported configurations
   before the weights load.
 - `variants.py`, `plans.py`, `validation/plan_snapshots/`: the supported
@@ -29,9 +30,12 @@ slice:
 
 ```bash
 vllm serve <checkpoint> --tensor-parallel-size 16 --enable-expert-parallel \
-    --kv-cache-dtype fp8 --block-size 128 --max-model-len 131072
+    --kv-cache-dtype fp8 --block-size 128 --max-model-len 131072 \
+    --reasoning-parser ergo
 ```
 
 The tokenizer is the checkpoint's `tokenizer.json` through vLLM's HF
 tokenizer, and chat requests use its `chat_template.jinja`. Generation stops
-on the generation config's EOS ids.
+on the generation config's EOS ids. Strict thinking is on for Ergo (a shared
+feature, `shared_features()`): while a request reasons, `<ctrl2>` is the only
+special token it may sample, and not as its first token.
