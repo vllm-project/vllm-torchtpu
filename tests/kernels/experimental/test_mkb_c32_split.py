@@ -470,3 +470,39 @@ def test_c32_layer_op_mixed_small_request_takes_mkb(served_interp, monkeypatch, 
     assert np.abs(np.asarray(want["xa"], np.float32)).max() > 0
     bad = _compare_xa_caches(want, got)
     assert not bad, bad
+
+
+# ---- TPU_MINIMAX_M3_MK_C32_ASYNC_SMEM: the step tables copied to SMEM in the body ----------------------------------
+
+@pytest.mark.parametrize("t", [32, 64])
+def test_c32_split_layer_async_smem_bitwise(served_interp, monkeypatch, t):
+    monkeypatch.setattr(c32_layer.envs, "TPU_MINIMAX_M3_MK_C32_ASYNC_SMEM", True, raising=False)
+    cfg, mesh, case, ops = _setup(t)
+    want = _served(cfg, mesh, case, ops)
+    got = _mkb(cfg, mesh, case, ops)
+    bad = _compare(want, got)
+    assert not bad, bad
+
+
+def test_c32_split_layer_async_smem_prefetches_only_me(monkeypatch):
+    """On: one scalar-prefetch operand (the rank id) and 14 more HBM->SMEM copies in the body; off (negative
+    control): the 15 step tables are all scalar-prefetched."""
+    if len(jax.devices()) < N:
+        pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    cfg = C.served(layers=1, ctx=CTX)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+
+    def traced():
+        case = M.mkb_c32_split(32, cfg)
+        one, *_ = harness.programs(case, mesh)
+        jx = jax.make_jaxpr(one)(*harness.abstract_args(case, mesh))
+        (eqn,) = [e for e in _pallas_calls(jx.jaxpr) if e.params["name"] == "mkb_c32_split-t32"]
+        gm = eqn.params["grid_mapping"]
+        return gm.num_index_operands, len(re.findall(r"dma_start", str(eqn.params["jaxpr"])))
+
+    monkeypatch.setattr(c32_layer.envs, "TPU_MINIMAX_M3_MK_C32_ASYNC_SMEM", False, raising=False)
+    off = traced()
+    monkeypatch.setattr(c32_layer.envs, "TPU_MINIMAX_M3_MK_C32_ASYNC_SMEM", True, raising=False)
+    on = traced()
+    assert off[0] == 15 and on[0] == 1, (off, on)
+    assert on[1] - off[1] == 14, (off, on)

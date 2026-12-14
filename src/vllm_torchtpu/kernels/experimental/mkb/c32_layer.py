@@ -177,21 +177,33 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
 
     smem_ops = [me.reshape(1).astype(I32), plan.vrank, *plan.runs, plan.work, plan.tile_info, plan.seq_pages,
                 plan.nwork, plan.col_rows, *plan.fsp]
+    # TPU_MINIMAX_M3_MK_C32_ASYNC_SMEM: only `me` is scalar-prefetched; the other step tables go in as HBM refs
+    # copied to SMEM scratch all at once at the body's entry and waited right before their first reader (the
+    # prefetch copies them one after another before the body: ~13 us at every T, served scopes j-39fe3760).
+    asm = bool(getattr(envs, "TPU_MINIMAX_M3_MK_C32_ASYNC_SMEM", False))
+    late_ops = smem_ops[1:] if asm else []
+    smem_ops = smem_ops[:1] if asm else smem_ops
+    late_scratch = ([pltpu.SMEM(tuple(x.shape), x.dtype) for x in late_ops]
+                    + [pltpu.SemaphoreType.DMA((len(late_ops),))]) if asm else []
     partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(d, g.rotary))
     staged = [qkv, cos_sin, partner, factors, qk_tab.astype(F32), plan.fold_src, plan.cand_pos, plan.local_page,
               plan.local_limit, plan.base, plan.hadamard]
-    any_ops = [*staged, plan.itable, plan.atable, *hbm_caches((kv, idx, sc), alias), o_w,
+    any_ops = [*late_ops, *staged, plan.itable, plan.atable, *hbm_caches((kv, idx, sc), alias), o_w,
                o_s.reshape(1, -1).astype(F32), s_table, *t_ops]
     n_sp, n_staged = len(smem_ops), len(staged)
-    cache_at = n_sp + n_staged + 2  # kv, idx, sc operand indices (scalar prefetch included)
+    cache_at = n_sp + len(late_ops) + n_staged + 2  # kv, idx, sc operand indices (scalar prefetch included)
 
     def parent(*refs):
         it = iter(refs)
         take = lambda k: [next(it) for _ in range(k)]  # noqa: E731
-        me_s, vrank_s = take(2)
-        runs_s = take(5)
-        work_s, tinfo_s, spages_s, nwork_s, col_s = take(5)
-        fsp = take(3)
+        if asm:
+            (me_s,) = take(1)
+            late_h = take(len(late_ops))
+        else:
+            me_s, vrank_s = take(2)
+            runs_s = take(5)
+            work_s, tinfo_s, spages_s, nwork_s, col_s = take(5)
+            fsp = take(3)
         staged_h = take(n_staged)
         itab, atab, kv_in, idx_in, sc_in, ow_h, os_h, tab_h = take(8)
         tail_in = take(len(t_ops))
@@ -207,7 +219,19 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
          ow_v, os_v, tab_v, psem, gsend, grecv, asend, arecv, bar, osem) = take(24)
         fbufs = take(len(fused_bufs)) if interpret or entry else None
         tail_scr = take(len(t_scr))
+        late_w = {}
+        if asm:
+            late_v = take(len(late_ops))
+            (lsem,) = take(1)
+            lc = [pltpu.make_async_copy(h, v, lsem.at[i]) for i, (h, v) in enumerate(zip(late_h, late_v))]
+            vrank_s, *rest_v = late_v
+            runs_s, (work_s, tinfo_s, spages_s, nwork_s, col_s), fsp = rest_v[:5], rest_v[5:10], rest_v[10:13]
+            late_w = dict(vrank=lc[:1], runs=lc[1:6], idx=lc[6:10], col=lc[10:11], fsp=lc[11:14])
         tail_st = tail.start(tail_in, tail_scr) if tail is not None else None
+
+        def need(group):
+            for c in late_w.pop(group, ()):
+                c.wait()
         if entry:
             # 0. entry barrier round: the 4 lane-group ranks (gather, all-to-all) and the DCP partner (fused). Its own
             # REGULAR semaphore; waited at stage 2, so its latency runs under the operand copies and the rope.
@@ -218,6 +242,9 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
             for dev in peers:
                 pl.semaphore_signal(bar.at[0], inc=1, device_id=dev, device_id_type=pl.DeviceIdType.MESH)
 
+        if asm:
+            for c in lc:
+                c.start()
         # Small operands: all in flight at entry, each waited right before its first reader (stage.ToVmem would
         # copy them one by one at their stages' entries, on the critical path).
         st = [pltpu.make_async_copy(src, dst, ssem.at[i]) for i, (src, dst) in enumerate(zip(
@@ -256,6 +283,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
                 gsends = gpart.start(me_s, iq_v, gat_v, gsend, grecv)
         # 3. fp4 KV / index write (write-through: the indexer and the fused stage read these refs after it)
         sc.enter("mk_s03_write")
+        need("runs")
         stage.run(wp["kern"], [k_v, v_v, ik_v, kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r], wp["scratch"],
                   lead=tuple(runs_s))
         # 4.
@@ -281,12 +309,15 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
                 return carry
             lax.fori_loop(0, nrows, row, 0)
         sc.enter("mk_s06_indexer")
+        need("idx")
+        need("col")
         pl.run_scoped(idx_region, idx_out, *idx_scratch)
         if oproj_at == "idx":
             for c in pf:
                 c.start()
         # 8. slot candidates of every folded row
         sc.enter("mk_s08_candidates")
+        need("vrank")
         w_cpos.wait()
         stage.run(cp["kern"], [cpos_v, scores_v], [cand_v], cp["scratch"], lead=(vrank_s,))
         # 9. parts all-to-all: block a (index head a) to lane a
@@ -316,6 +347,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
             apart.finish(me_s, a2a_out, arecv, asends)
         # 12. fused DCP attention (the lanes' lists merged in the body)
         sc.enter("mk_s12_fused")
+        need("fsp")
         for c in (w_lp, w_ll, w_base, w_had):
             c.wait()
         msa_dcp_fused.BARRIER_SKIP[0] = entry
@@ -373,13 +405,14 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         pltpu.SemaphoreType.REGULAR((3,)),                 # barrier rounds: gather, all-to-all, fused
         pltpu.SemaphoreType.DMA((1 + (len(DEBUG_OUTPUTS) if debug else 0),)),
     ]
-    scratch = staged_scratch + persist + list(fused_bufs) + t_scr
+    scratch = staged_scratch + persist + list(fused_bufs) + t_scr + late_scratch
     persist_bytes = _bytes(staged) + _bytes(persist) + _bytes(t_scr) + (_bytes(fused_bufs) if entry else 0)
     idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4
     vmem = persist_bytes + max(idx_bytes, fp.vmem_limit, cp["vmem_bytes"], tail.vmem_scoped if tail else 0) + (8 << 20)
 
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
     t_out = [jax.ShapeDtypeStruct((t, g.h) if in_kernel else (t, hl * d), BF16)] if tail is None else list(t_outs)
+    cache_out = len(t_out)  # the caches' output indices (alias): right after the data outputs
     if alias:
         t_out += [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (kv, idx, sc)]
     if debug:
@@ -391,7 +424,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
             num_scalar_prefetch=n_sp, grid=(1,), in_specs=[anyspec] * len(any_ops),
             out_specs=[anyspec] * len(t_out), scratch_shapes=scratch),
         out_shape=t_out,
-        input_output_aliases={cache_at + i: len(t_out) + i for i in range(3)} if alias else {},
+        input_output_aliases={cache_at + i: cache_out + i for i in range(3)} if alias else {},
         # No stage uses the call's barrier semaphore (each has its own REGULAR one), so no collective id.
         compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=min(vmem, (63 << 20) if tail is not None else (60 << 20)),
                                              disable_bounds_checks=True),

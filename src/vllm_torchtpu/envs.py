@@ -463,6 +463,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND: str = "c16"
     TPU_MINIMAX_M3_MK_C32_ENTRY_BARRIER: bool = False
+    TPU_MINIMAX_M3_MK_C32_ASYNC_SMEM: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_C32_EP: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM: str = ""
@@ -3373,6 +3374,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (default) keeps the per-stage rounds.
     "TPU_MINIMAX_M3_MK_C32_ENTRY_BARRIER": env_bool(
         "TPU_MINIMAX_M3_MK_C32_ENTRY_BARRIER", default=False
+    ),
+    # The c32 split MKB layer: only the rank id is scalar-prefetched; the
+    # step's other SMEM tables (index work list, write runs, candidate and
+    # fused tables) are copied from HBM to SMEM scratch together at the body's
+    # entry and waited right before their first stage (the scalar prefetch
+    # copies them one by one before the body starts). Same bits.
+    "TPU_MINIMAX_M3_MK_C32_ASYNC_SMEM": env_bool(
+        "TPU_MINIMAX_M3_MK_C32_ASYNC_SMEM", default=False
     ),
     # With TPU_MINIMAX_M3_MK_BACKBONE: comma list of decode step sizes (rows)
     # inside MIN_TOKENS..MAX_TOKENS that stay on the served path (a static

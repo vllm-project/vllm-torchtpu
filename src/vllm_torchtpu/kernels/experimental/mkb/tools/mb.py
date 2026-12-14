@@ -111,11 +111,16 @@ def _prof(chain, args, reps_arr, tag):
         return {"prof_err": "no xplane"}, out
     from xprof import profile_data
     pd = profile_data.ProfileData.from_serialized_xspace(open(files[0], "rb").read())
-    ops, mods = {}, []
+    ops, mods, scopes = {}, [], {}
     for plane in pd.planes:
         if not plane.name.startswith("/device:TPU:0") or "SparseCore" in plane.name:
             continue
         for ln in plane.lines:
+            if ln.name != "XLA Modules":
+                # named-scope regions inside kernels (--xla_enable_custom_call_region_trace), e.g. mk_s01_rope
+                for e in ln.events:
+                    if e.name.startswith("mk_s"):
+                        scopes[e.name] = scopes.get(e.name, 0.0) + e.duration_ns / 1e3
             if ln.name == "XLA Ops":
                 for e in ln.events:
                     k = re.sub(r"[.\d]+$", "", e.name)
@@ -126,7 +131,8 @@ def _prof(chain, args, reps_arr, tag):
     r = int(np.asarray(reps_arr)[0])
     top = sorted(ops.items(), key=lambda kv: -kv[1])[:14]
     return {"prof_device_us": round(max(mods) / r, 1) if mods else None,
-            "prof_ops_us": {k: round(v / r, 1) for k, v in top}}, out
+            "prof_ops_us": {k: round(v / r, 1) for k, v in top},
+            "prof_scopes_us": {k: round(v / r, 2) for k, v in sorted(scopes.items())}}, out
 
 
 def run_arm(spec, t, cfg, mesh, pool, a):
