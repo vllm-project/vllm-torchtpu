@@ -4979,6 +4979,7 @@ class TPUModelRunner(GPUModelRunner):
             extract_indices = spec_step_glue.fused_extract_indices(
                 self, spec_decode_metadata, len(cur_input_indices)
             )
+            pending_extract = None
             input_ids = self._apply_async_token_substitution(
                 self.input_ids,
                 cur_input_indices,
@@ -4996,13 +4997,19 @@ class TPUModelRunner(GPUModelRunner):
                 # subst_extract_fused: the substitution program itself
                 # gathered the drafts.
                 if not spec_step_glue.take_fused_drafts(self, spec_decode_metadata):
-                    spec_decode_metadata.draft_token_ids = (
-                        compiled_extract_draft_token_ids(
-                            input_ids,
-                            spec_decode_metadata.final_logits_indices,
-                            spec_decode_metadata.target_logits_indices,
-                        )
+                    extract_args = (
+                        input_ids,
+                        spec_decode_metadata.final_logits_indices,
+                        spec_decode_metadata.target_logits_indices,
                     )
+                    if features.extract_after_forward:
+                        # Only the rejection sampler reads the drafts:
+                        # enqueue the gather once the forward is launched.
+                        pending_extract = extract_args
+                    else:
+                        spec_decode_metadata.draft_token_ids = (
+                            compiled_extract_draft_token_ids(*extract_args)
+                        )
             elif (
                 spec_decode_metadata is not None
                 and spec_decode_metadata.draft_token_ids is None
@@ -5152,6 +5159,15 @@ class TPUModelRunner(GPUModelRunner):
                         intermediate_tensors,
                         model_kwargs,
                     )
+            if pending_extract is not None:
+                assert spec_decode_metadata is not None
+                spec_decode_metadata.draft_token_ids = compiled_extract_draft_token_ids(
+                    *pending_extract
+                )
+                logger.info_once(
+                    "extract_after_forward: verified drafts are gathered after "
+                    "the forward launch"
+                )
             if self._routed_experts is not None:
                 self._routed_experts.take_forward(
                     num_tokens_padded, int(self.query_start_loc_np[num_reqs])

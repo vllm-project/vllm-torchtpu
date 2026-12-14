@@ -158,6 +158,14 @@ class SharedFeatures:
     # with async spec decode shows no regression.
     seed_copies_late: bool = False
 
+    # Runner (async spec decode): enqueue the verified-draft gather after the
+    # target forward is launched; only the rejection sampler reads it.
+    # Off by default: timed only on the models that ask for it.
+    # TODO(DRZDONG): make it the default and remove this field once a
+    # same-rig TPU step-time run of a second async spec-decode model shows no
+    # regression.
+    extract_after_forward: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
