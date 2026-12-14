@@ -31,6 +31,7 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 )
 from vllm.distributed.parallel_state import get_dp_group, get_ep_group
 
+from vllm_torchtpu.distributed import small_all_reduce
 from vllm_torchtpu.distributed.hier_reduce_scatter import (
     _agreed_reason,
     moe_combine_reduce_scatter,
@@ -154,12 +155,15 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
         out = None
         if installed is not None and tuple(self.ranks) == installed.ranks:
             out = installed.impl.all_reduce(self.ranks, input_)
+        if out is None:
+            out = small_all_reduce.small_all_reduce_or_none(self.ranks, input_)
         return super().all_reduce(input_) if out is None else out
 
     def destroy(self) -> None:
         # The installed implementation holds the old engine's setup() state.
         global _model_all_reduce
         _model_all_reduce = None
+        small_all_reduce.reset()
         super().destroy()
 
     def dispatch_router_logits(

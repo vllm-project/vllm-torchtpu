@@ -112,6 +112,7 @@ if TYPE_CHECKING:
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_EP_HIER_RS: str = "off"
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
+    TPU_SMALL_ALL_REDUCE: bool = True
     USE_MOE_FUSED_EP_KERNEL: bool = False
     TPU_USE_ROUTING_MOE: bool = False
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
@@ -896,6 +897,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE": lambda: (
         float(v) if (v := os.getenv("TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE")) else None
     ),
+    # Run small TP all-reduces on a recursive-doubling Pallas kernel
+    # (distributed/small_all_reduce.py) instead of XLA's ring all-reduce.
+    # A stand-down knob in case a libtpu release breaks the kernel.
+    "TPU_SMALL_ALL_REDUCE": env_bool("TPU_SMALL_ALL_REDUCE", True),
     # Run the whole expert-parallel MoE layer -- top-k, dispatch, both expert
     # matmuls, combine, and the cross-rank transport -- as one SPMD Pallas
     # program, instead of bracketing the per-rank compute with vLLM's
