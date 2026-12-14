@@ -2318,6 +2318,7 @@ SMALL_AG_MAX_TOKENS = 8
         "decode_pack",
         "decode_ring",
         "shared_meta",
+        "tc_bitmask",
     ),
 )
 def streamindex_topk_dcp(
@@ -2364,6 +2365,7 @@ def streamindex_topk_dcp(
     decode_pack: bool = False,
     decode_ring: int = 0,
     shared_meta: bool = False,
+    tc_bitmask: bool = False,
     lane_split: bool = False,
     lane_local: bool = False,
     chunk_gather: bool = False,
@@ -2450,6 +2452,10 @@ def streamindex_topk_dcp(
       decode_pack: forwarded to `streamindex_topk`; see there. Same result.
       decode_ring: forwarded to `streamindex_topk`; see there. Same result.
       shared_meta: forwarded to `streamindex_topk`; see there. Same result.
+      tc_bitmask: TPU_DCP_INDEXER_BITMASK_TC. Build Stage 2's winner bitmasks
+        on the TensorCore (`dcp_tc_bitmask`) instead of the SparseCore, on
+        decode buckets `tc_bitmask_fits` admits, where no absorb_q overlap is
+        pinned under Stage 2 and no scheduling group is given. Same bitmasks.
       lane_split: each lane (the mesh axis beside `dcp_axis_name`, whose ranks
         hold replicas of the same shards) scores only its share of the tokens;
         an all-gather over the lanes restores the token axis. Needs
@@ -2802,8 +2808,12 @@ def streamindex_topk_dcp(
                 # winner bitmasks per rank directly to HBM. On the TensorCore
                 # only when no work is to be overlapped with this stage.
                 if (
-                    _envs.TPU_DCP_INDEXER_BITMASK_TC
+                    tc_bitmask
                     and not (merge_pinned and not merged_early)
+                    # A scheduling group's TensorCore members join this stage
+                    # from outside (TPU_IDX_TOPK_SCHED_GROUPS): keep it on the
+                    # SparseCore so they overlap it.
+                    and global_scheduling_group_id is None
                     and dcp_tc_bitmask.tc_bitmask_fits(
                         tokens_per_core, dcp_size, k, slot_words
                     )
@@ -2825,7 +2835,7 @@ def streamindex_topk_dcp(
                         scheduling_group_id=global_scheduling_group_id,
                     )
                 # For smaller decode buckets (T < 64, e.g. c16/c32), overlap
-                # absorb_q with Stage 2 SC top-k instead of hanging after Stage 3.
+                # absorb_q with Stage 2's top-k instead of hanging after Stage 3.
                 if merge_pinned and not merged_early:
                     ov = (
                         merge_overlap_fn(ov, *mov_args)
