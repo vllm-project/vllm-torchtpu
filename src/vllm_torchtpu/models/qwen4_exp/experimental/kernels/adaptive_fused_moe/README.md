@@ -24,16 +24,5 @@ build argument drops that bound. It defaults to off in the kernel; `layer.py`
 passes the plan feature `MOE_ADAPTIVE_PREFILL_RUNGS`, which the served 16, 32
 and 48 client profiles turn on (`variants.py`).
 
-Prefill A/B, Qwen3.8-Flash served agentx point c32 (TP8 on v7x 2x2x1, MTP
-K=3, AgentX trace, 3600 s, cold compile cache, recompilation check on), one
-image, arms differ only in `prefill_rungs`:
-
-| Metric | `prefill_rungs=True` | default | True vs default |
-|---|---|---|---|
-| p90 TTFT | 658 ms | 710 ms | -7.3% |
-| p90 E2EL | 35,079 ms | 35,420 ms | -1.0% |
-| Output TPS | 1,021.7 tok/s | 1,020.8 tok/s | +0.1% |
-| programs after warm-up (rank 0) | 2355 | 2355 | +0 |
-
-The program count is the same (the rungs are inside the same Pallas program);
-p90 E2EL and TPS are inside run-to-run spread.
+The same-rig on/off result for this argument is in the pull request that added
+it (#3994).
