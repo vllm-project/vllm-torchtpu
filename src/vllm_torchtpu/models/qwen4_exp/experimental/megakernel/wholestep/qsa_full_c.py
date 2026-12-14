@@ -800,6 +800,8 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             for q in range(nreq):  # static stores into the request-major copies
                 scr["qc_irq"][q] = raw[q * T : (q + 1) * T]
                 scr["qc_kvq"][q] = scr["qf_kv"][q * T : (q + 1) * T].astype(F32)
+            # `skip_idle`: the loop stops after the last live request.
+            n_loop = self._n_live(ctx) if self.skip_idle else nreq
 
             def req(q: Any, carry: Any) -> Any:
                 ck, gc = self._new_group(ctx, l, q, scr["qc_irq"][q])
@@ -811,7 +813,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                         ck,
                         gc,
                         jax.lax.rem(q, npr) == 0,
-                        (jax.lax.rem(q, npr) == npr - 1) | (q == nreq - 1),
+                        # The last request of a run stops the key prefetch (`n_loop`:
+                        # the last live one under `skip_idle`).
+                        (jax.lax.rem(q, npr) == npr - 1) | (q == n_loop - 1),
                     )
 
                 if self.shard_index:
@@ -821,7 +825,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 self._recent_tile(ctx, l, q)
                 return carry
 
-            jax.lax.fori_loop(0, nreq, req, 0)
+            jax.lax.fori_loop(0, n_loop, req, 0)
             if self.shard_index:
                 self._exchange_selection(ctx)
         elif self.shard_index:
@@ -1160,9 +1164,28 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             return tuple(outs)
 
         n_act = self._active_nreq(ex)
-        if self.small_batch and n_act == 1:
+        if self.small_batch and n_act == 1 and not self.skip_idle:
             return list(req(0, zeros))
+        if self.skip_idle:  # idle request slots keep their zero rows
+            n_act = jnp.minimum(self._n_live(ctx), n_act)
         return list(jax.lax.fori_loop(0, n_act, req, zeros))
+
+    def _n_live(self, ctx: Any) -> Any:
+        """`skip_idle`: requests up to the last one with a context (live requests come
+        first; an idle request slot has context 0)."""
+        n = jnp.int32(0)
+        for q in range(ctx.ex.MB // ctx.ex.T):
+            n = jnp.where(ctx.extra[CTXQ][q] > 0, q + 1, n)
+        return n
+
+    def _combine_rows(self, ctx: Any) -> Any:
+        """Rows `_dcp_combine` merges: every active row, or under `skip_idle` the live
+        requests' rows (an idle request's partials are never written; its rows stay 0,
+        as in the union attention without DCP)."""
+        n = self._active_rows(ctx.ex)
+        if not self.skip_idle:
+            return n
+        return jnp.minimum(self._n_live(ctx) * ctx.ex.T, n)
 
     def _dcp_pair(self, ctx: Any, src: Any, dst: Any, i: int) -> None:
         """`src` -> the pair rank's `dst` (and its `src` -> ours), waited on both
@@ -1226,7 +1249,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             )
 
         zeros = tuple(jnp.zeros((ex.MB, g.HD), F32) for _ in range(nh))
-        return list(jax.lax.fori_loop(0, self._active_rows(ex), row, zeros))
+        return list(jax.lax.fori_loop(0, self._combine_rows(ctx), row, zeros))
 
     def emit(self, ctx: Any, l: Any, slot: Any) -> Any:  # noqa: E741
         ex, scr, g = ctx.ex, ctx.scr, ctx.g
@@ -1491,4 +1514,4 @@ class QSAFullStepGroupBlock(QSAFullStepBlock):
             )
 
         zeros = tuple(jnp.zeros((ex.MB, g.HD), F32) for _ in range(nh))
-        return list(jax.lax.fori_loop(0, self._active_rows(ex), row, zeros))
+        return list(jax.lax.fori_loop(0, self._combine_rows(ctx), row, zeros))

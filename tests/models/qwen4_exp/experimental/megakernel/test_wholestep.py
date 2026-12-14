@@ -1457,3 +1457,46 @@ def test_partial_last_cycle_rel_fetch_bit_identical():
     base, _ = _partial_last_cycle_run(_TILES)
     rel, _ = _partial_last_cycle_run(dataclasses.replace(_TILES, rel_fetch=True))
     np.testing.assert_array_equal(base, rel)
+
+
+# Main-call geometry (T = 4, 16-row tile: 4 request slots, 2 per rank at R = 2): live
+# requests first, then idle slots (context 0) for B < 16.
+CTX_MAIN = [3001, 100, 2000, 777]
+
+
+def _main_run(B: int, **kw):
+    """`_run_c` in the served main-call form (sharded selection, union attention,
+    request loop) with `B // 4` live requests of 4 slots."""
+    nlive = B // 4
+    run_kw = dict(
+        long=True,
+        rank_ids=True,
+        union=True,
+        shard=True,
+        loop=True,
+        B=B,
+        ctx=CTX_MAIN[:nlive] + [0] * (4 - nlive),
+    )
+    run_kw.update(kw)
+    return _run_c(**run_kw)
+
+
+def _assert_live_identical(base: tuple, run: tuple, nlive: int) -> None:
+    """Every live row / request output byte-identical (idle request slots' cache rows
+    are unwritten under `skip_idle` and read by no one)."""
+    for i, name in ((0, "residual"), (7, "ids")):
+        np.testing.assert_array_equal(run[i], base[i], err_msg=name)
+    for i, name in ((3, "ck_new"), (4, "ring_new")):
+        np.testing.assert_array_equal(
+            run[i][:, :nlive], base[i][:, :nlive], err_msg=name
+        )
+    for k in ("_kr_new", "_ir_new"):
+        np.testing.assert_array_equal(run[8][k], base[8][k], err_msg=k)
+
+
+@pytest.mark.parametrize("B", [4, 8, 16])
+def test_main_skip_idle_bit_identical(B):
+    """VLLM_TPU_MK_WHOLE_SKIP_IDLE on the main-call geometry (1 / 2 / 4 live requests of
+    4 slots): live outputs byte-identical to the full request loops."""
+    base = _main_run(B)
+    _assert_live_identical(base, _main_run(B, skip_idle=True), B // 4)

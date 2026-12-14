@@ -166,7 +166,6 @@ REMOVED_ABLATION_ENVS = (
     "VLLM_TPU_MK_QSA_PAIR_SCORE",
     "VLLM_TPU_MK_QSA_XREQ_PREFETCH",
     "VLLM_TPU_MK_QSEL_ASYNC",
-    "VLLM_TPU_MK_WHOLE_SKIP_IDLE",
 )
 
 # Re-ported default-off from dongruizi/qwen3.8-flash-next-r10-setup (the reference
@@ -174,6 +173,7 @@ REMOVED_ABLATION_ENVS = (
 PORTED_R10_ENVS = (
     "VLLM_TPU_MK_BUCKET_TUNE",
     "VLLM_TPU_MK_BUCKET_TUNE_WIDE",
+    "VLLM_TPU_MK_WHOLE_SKIP_IDLE",
 )
 
 

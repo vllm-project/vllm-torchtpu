@@ -504,6 +504,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MK_BUCKET_TUNE": env_bool("VLLM_TPU_MK_BUCKET_TUNE"),
     # With VLLM_TPU_MK_BUCKET_TUNE: `rel_fetch` at b48 / b64 too. Exact.
     "VLLM_TPU_MK_BUCKET_TUNE_WIDE": env_bool("VLLM_TPU_MK_BUCKET_TUNE_WIDE"),
+    # Whole-step megakernel (main call and MK draft, with `wholeloop=1` and
+    # `wholeunion=1`): the QSA request loops stop after the last live request
+    # (`skip_idle`), so the idle request slots of a bucket's tile do no work. Live
+    # rows are byte-identical.
+    "VLLM_TPU_MK_WHOLE_SKIP_IDLE": env_bool("VLLM_TPU_MK_WHOLE_SKIP_IDLE"),
     "CDK_OUTPUT_DIR": env_str("CDK_OUTPUT_DIR", "/tmp/cdk_output"),
 }
 
@@ -580,6 +585,7 @@ _COMPILE_KEY_OMIT_WHEN_FALSE = frozenset(
         "VLLM_TPU_MK_WHOLESTEP_ROW52_FAST",
         "VLLM_TPU_MK_WHOLESTEP_ROW53_FAST",
         "VLLM_TPU_MK_WHOLESTEP_ROW54_FAST",
+        "VLLM_TPU_MK_WHOLE_SKIP_IDLE",
         "VLLM_TPU_MTP_DRAFT_FAST_QSA",
     }
 )

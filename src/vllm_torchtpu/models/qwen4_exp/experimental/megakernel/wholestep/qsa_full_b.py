@@ -202,7 +202,12 @@ class QSAFullIndexedBlock(QSAFullBlock):
         # (`indexer.thresholds(..., fast=True)`, 16 S-reductions via 10-bit counters)
         # and T=1 / bounded `compact_union`.
         self.fast_thr = bool(fast_thr)
+        # `skip_idle` (needs `loop_requests`; VLLM_TPU_MK_WHOLE_SKIP_IDLE / MK draft):
+        # the stage-C request loops stop after the last live request (context > 0), so
+        # the idle request slots of a tile do no work. Their outputs are left unwritten:
+        # the cache writer and the caller read only live requests.
         self.skip_idle = bool(skip_idle)
+        assert not self.skip_idle or loop_requests, "skip_idle bounds the request loops"
         self.small_batch = bool(small_batch)
         self.dcp = max(int(dcp), 1)
         assert self.dcp in (1, 2), dcp
