@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     TPU_DCP_MERGE_WEIGHTED_HM: bool = True
     TPU_DCP_MERGE_WEIGHTED_HM_MIN_TOKENS: int = 2048
     TPU_MLA_DECODE_BODY_LEVERS: str = "1"
+    TPU_SPARSE_MLA_PLAIN_BODY_LEVERS: str = "1"
     TPU_DCP_MLA_MIXED_KERNEL_V2: bool = True
     JAX_PLATFORMS: str = ""
     TPU_ACCELERATOR_TYPE: str | None = None
@@ -253,6 +254,7 @@ if TYPE_CHECKING:
     TPU_SC_TOPK_COOP_MERGE: bool = True
     TPU_SC_TOPK_ONE_SUBCORE_CAPACITY: int = 0
     TPU_SC_TOPK_RUNTIME_P: bool = False
+    TPU_SC_TOPK_SAMPLED_BOUND: bool = True
     TPU_SC_TOPK_SPREAD_PICK: bool = False
     TPU_DCP_INDEXER_SMALL_AG: bool = True
     TPU_DCP_INDEXER_A2A_SMALL_COLL: bool = False
@@ -260,6 +262,7 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_CHUNK_TOKENS: int | None = None
     TPU_STREAMIDX_SKIP_EMPTY_DECODE_CHUNKED: bool = False
     TPU_STREAMIDX_MIXED_KV_PAGES: int | None = None
+    TPU_STREAMIDX_MIXED_BQ: int | None = None
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
     TPU_MOE_FP8_ALL_GATHER: bool = False
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
@@ -272,6 +275,7 @@ if TYPE_CHECKING:
     TPU_MLA_TC_KV_WRITER: bool = False
     TPU_MLA_DECODE_PROLOGUE: bool = False
     TPU_MLA_ABSORB_Q_FROM_HEAD: bool = False
+    TPU_PREFILL_UV_QUANT_OPROJ: bool = False
     TPU_MLA_ABSORB_FULL_Q: bool = False
     TPU_MLA_KV_WRITE_IN_GATHER: bool = False
     TPU_MLA_KV_WRITE_IN_GATHER_MAX_TOKENS: int = 32
@@ -281,6 +285,7 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_PACKED_ROPE: bool = False
     TPU_SPARSE_MLA_GATHER_PACKED_ROPE: bool = False
     TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS: int = 128
+    TPU_SPARSE_MLA_GATHER_RING_BUFFERS: int = 4
     TPU_PREFILL_GATHER_WINDOW_CACHE: bool = False
     TPU_KV_TRANSFER_PORT: str = "9100"
     TPU_SIDE_CHANNEL_PORT: str = "9600"
@@ -313,6 +318,7 @@ if TYPE_CHECKING:
     TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS: int = 64
     TPU_PREFIX_AWARE_MAX_WAIT_S: float = 0.0
     TPU_PREFIX_AWARE_MAX_LONG_RUNNING: int = 0
+    TPU_PREFIX_AWARE_FILL_CHUNK_MIN: int = 0
     TPU_PREFIX_AWARE_LONG_TOKENS: int = 8192
     TPU_PREFIX_AWARE_STEP_FILL: bool = False
     TPU_OFFLOAD_KEEP_EAGLE_TAIL: bool = False
@@ -1200,6 +1206,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # step), or a comma list of lever names (kernels/mla/sparse/kernel.py
     # DECODE_BODY_LEVERS). Empty = off.
     "TPU_MLA_DECODE_BODY_LEVERS": lambda: os.getenv("TPU_MLA_DECODE_BODY_LEVERS", "1"),
+    # Non-DCP SparseCore-layout sparse MLA, prefill-sized chunks: the bitwise
+    # attention-body levers on the plain body -- "1" = `PLAIN_BODY_DEFAULT`
+    # (byte-transpose NOPE unpack, per-row zeroing on the packed words,
+    # NOPE-only PV, no forced MXU/VPU dependency), or a comma list of
+    # `PLAIN_BODY_LEVERS` names. Empty / "0" = the plain body.
+    "TPU_SPARSE_MLA_PLAIN_BODY_LEVERS": lambda: os.getenv(
+        "TPU_SPARSE_MLA_PLAIN_BODY_LEVERS", "1"
+    ),
     # With TPU_DCP_MLA_MIXED_LIVE: attention-body rewrites of the live grid
     # steps -- "1" = the bitwise-identical default set (byte-transpose NOPE
     # unpack, per-row zeroing on the packed words, NOPE-only PV, no forced
@@ -1280,8 +1294,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MLA_DECODE_PROLOGUE": env_bool("TPU_MLA_DECODE_PROLOGUE", default=False),
     # With TPU_MLA_DECODE_PROLOGUE: the q absorption reads q_nope's lanes
     # straight from the raw q head the attention kernel already takes, instead
-    # of an XLA copy of the q_nope slice (prefill sizes; same bits).
+    # of an XLA copy of the q_nope slice (prefill sizes; same bits). Sparse
+    # layers without query replication (DCP 1, NeoX-permuted q_b), backbone
+    # buckets from absorb_q.MIN_TOKENS: `absorb_q_rope` absorbs q_nope and
+    # ropes q_pe in one read of the q_b output (no [T, H, 256] view of q, no
+    # separate q rope; same bits). With TPU_PREFILL_FUSED_QB_ABSORB, layers
+    # whose q_b runs standalone take q_b into that kernel too.
     "TPU_MLA_ABSORB_Q_FROM_HEAD": env_bool("TPU_MLA_ABSORB_Q_FROM_HEAD", default=False),
+    # Prefill buckets of an MLA layer whose o_proj is a per-channel FP8 linear
+    # with no all-reduce (TP 1): W_UV and o_proj's activation quant run in one
+    # Pallas kernel on the attention output as it lies (`fused_project_uv_quant`,
+    # no head-major copy, no bf16 [T, H * V] in HBM) and o_proj in another
+    # (`prequantized_matmul_pallas`). Same bits as the bmm + o_proj it replaces.
+    "TPU_PREFILL_UV_QUANT_OPROJ": env_bool("TPU_PREFILL_UV_QUANT_OPROJ", default=False),
     # With TPU_MLA_DECODE_PROLOGUE, backbone buckets the Pallas absorb_q takes
     # (T >= absorb_q.MIN_TOKENS): the MLA wrapper also keeps q as the q_b
     # output [T, H * 256] (k_pe ropes with itself as the dead query, the dead
@@ -1306,10 +1331,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MLA_KV_WRITE_IN_GATHER_MAX_TOKENS": env_int(
         "TPU_MLA_KV_WRITE_IN_GATHER_MAX_TOKENS", 32
     ),
-    # Run the MLA q_b projection inside the DCP indexer op, in the local
-    # SparseCore top-k's XLA scheduling group, so decode issues it while the TC
-    # would otherwise idle on the top-k's call-done. Same kernel, same inputs:
-    # bit-identical q. Needs the fp8 Pallas q_b site (TPU_FP8_LINEAR_PALLAS).
+    # Run the MLA q_b projection inside the indexer op, under a SparseCore
+    # top-k the TC would otherwise idle on: with DCP, the local top-k (decode
+    # buckets pinned); without, the last chunk's top-k on every bucket. Same
+    # kernel, same inputs: bit-identical q. Needs the fp8 Pallas q_b site
+    # (TPU_FP8_LINEAR_PALLAS).
     "TPU_INDEXER_QB_OVERLAP": env_bool("TPU_INDEXER_QB_OVERLAP", default=False),
     # Run both the MLA q_b projection (prequantized from TPU_FUSED_NORM_QKVA,
     # fp8_skinny, or xla_quantized_matmul) and the W_UK query absorption
@@ -1331,7 +1357,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # gather expands the rows back to the padded format the attention kernel
     # reads. Changes the cache layout: a disagg pair must agree on it.
     "TPU_SPARSE_MLA_PACKED_ROPE": env_bool("TPU_SPARSE_MLA_PACKED_ROPE", default=False),
-    # Live-group (mixed / prefill) DCP sparse MLA chunks: the SparseCore gather
+    # Sparse MLA chunks of live-group (mixed / prefill) DCP calls and of every
+    # non-DCP SparseCore-layout call: the SparseCore gather
     # writes each key's 64 rope bytes without the 64-byte zero tail (eight keys
     # per 128-word row) and the attention kernel restores the tail in VMEM, so
     # the tail never crosses HBM. Same scores bit for bit. Either cache layout;
@@ -1345,6 +1372,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so by default only the prefill buckets of 128 tokens and up use it.
     "TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS": env_nonnegative_int(
         "TPU_SPARSE_MLA_GATHER_PACKED_ROPE_MIN_TOKENS", 128
+    ),
+    # Non-DCP SparseCore-layout sparse MLA, prefill-sized chunks: the native
+    # gather keeps this many 64-key atoms' row reads in flight per subcore
+    # (`dsa_gather_native_sc(ring_buffers=)`) instead of the double-buffered
+    # pipeline's one ahead. Same gathered rows. 0 = the pipelined gather.
+    # Taken only where it divides the atoms per batch (16): 2, 4 or 8; each
+    # buffer holds an atom's rows in subcore VMEM (32 KiB of NoPE).
+    "TPU_SPARSE_MLA_GATHER_RING_BUFFERS": env_nonnegative_int(
+        "TPU_SPARSE_MLA_GATHER_RING_BUFFERS", 4
     ),
     # Prefill buckets on the live-group fused prep (TPU_DCP_MLA_MIXED_FUSED_PREP):
     # each chunk's SparseCore gather copies the request's newest 4096 cache rows
@@ -2282,6 +2318,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_STREAMIDX_MIXED_KV_PAGES": env_positive_int_or_none(
         "TPU_STREAMIDX_MIXED_KV_PAGES"
     ),
+    # Queries per block of that MIXED pass, for the same buckets. Unset keeps
+    # the default 128. 256 halves the KV blocks each query block re-reads and
+    # the grid steps: GLM-5.2 PP8 prefill (DCP1), 4096-token bucket, 97k/123k
+    # keys, with TPU_STREAMIDX_MIXED_KV_PAGES=16: -10.5%/-11.0% per indexer
+    # call (score + SparseCore top-k); scores bit-identical.
+    "TPU_STREAMIDX_MIXED_BQ": env_positive_int_or_none("TPU_STREAMIDX_MIXED_BQ"),
     # DCP indexer top-k, all-gather merge, T <= 32 tokens: all-gather each
     # rank's candidate scores flat ([T * k] -> [dcp * T * k], rank-major) and
     # let the SparseCore merge read each row's dcp pieces in place, instead of
@@ -2322,6 +2364,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_SC_TOPK_COOP_V2's level loop and gather, even on shapes where that
     # path would apply. Bitwise identical. Off by default.
     "TPU_SC_TOPK_RUNTIME_P": env_bool("TPU_SC_TOPK_RUNTIME_P", default=False),
+    # With TPU_SC_TOPK_RUNTIME_P, rows split over P > 1 subcores: select on the
+    # keys at or above a bound sampled from each row, compacted in column order,
+    # instead of on the whole row (`sparsecore_topk` module docstring, 8). GLM-5.2
+    # PP8 prefill, 256 rows of 100K keys: 398 -> 263 us per call. Bitwise
+    # identical.
+    "TPU_SC_TOPK_SAMPLED_BOUND": env_bool("TPU_SC_TOPK_SAMPLED_BOUND", default=True),
     # sparsecore_topk_dcp: after each level's histogram exchange, every vector
     # subcore of the owner rank sums and picks the bucket of its share of the
     # owned rows (row i on subcore i % 16), instead of the owner subcore doing
@@ -2528,6 +2576,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # letting warm/short turns bypass queued long prefills.
     "TPU_PREFIX_AWARE_MAX_LONG_RUNNING": env_nonnegative_int(
         "TPU_PREFIX_AWARE_MAX_LONG_RUNNING", 0
+    ),
+    # PrefixAwareScheduler, pipeline parallelism: pipeline-filling prefill chunk.
+    # With N > 0, when the prompt tokens still to compute (running prefills plus
+    # waiting requests' uncached tokens) are fewer than pipeline stages x step
+    # budget, a step chunks each request at ceil(pending / (stages x requests)),
+    # rounded down to the block size, between N and long_prefill_token_threshold:
+    # the remaining work spreads over the stages instead of a few batches, so a
+    # nearly idle pipeline fills (few requests) and a busy one drains in full
+    # batches. At or above that much work the configured threshold applies. 0 = off.
+    "TPU_PREFIX_AWARE_FILL_CHUNK_MIN": env_nonnegative_int(
+        "TPU_PREFIX_AWARE_FILL_CHUNK_MIN", 0
     ),
     # PrefixAwareScheduler: HBM-uncached prompt-token threshold above which an
     # admitted prefill counts toward TPU_PREFIX_AWARE_MAX_LONG_RUNNING.
@@ -3233,7 +3292,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # convert passes (#1935 trial 4). Bit-identical to the kernel's own
     # quantization. Only where the Pallas norm already runs and its rows
     # threshold is at or above the layer's prefill cut-over; buckets where the
-    # stage-A build does not serve (blocked mode) quantize as before.
+    # stage-A build does not serve (blocked mode) quantize as before. A layer
+    # FUSED_MOE_PREFILL_NVFP4_ONE_CORE armed is paired on its one-core buckets
+    # (T above its gate), and the norm also emits its shared expert's
+    # quantize_tensor rows (always the 32-row slice walk, whatever
+    # TPU_FUSED_ADD_RMSNORM_SLICES says); its gate keeps the XLA matmul on y.
     "TPU_FUSED_ADD_RMSNORM_QUANT_MOE": env_bool("TPU_FUSED_ADD_RMSNORM_QUANT_MOE"),
     # With TPU_FUSED_ADD_RMSNORM: how the Pallas norm bodies walk a 256-row tile.
     # 0 = each step over the whole tile at once (two f32 tile arrays spill to
