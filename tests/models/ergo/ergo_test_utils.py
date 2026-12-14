@@ -16,6 +16,7 @@ tensors and per-route references."""
 
 import torch
 
+from vllm_torchtpu.models.ergo import ops
 from vllm_torchtpu.models.ergo.hf_config import ErgoConfig
 
 BF16, FP32, FP8 = torch.bfloat16, torch.float32, torch.float8_e4m3fn
@@ -66,3 +67,66 @@ RELEASED_CONFIG = {
 def hf_config(**overrides) -> ErgoConfig:
     fields = {k: v for k, v in RELEASED_CONFIG.items() if k != "architectures"}
     return ErgoConfig(**{**fields, **overrides})
+
+
+def dequant(weight: torch.Tensor, scale_u8: torch.Tensor) -> torch.Tensor:
+    """Checkpoint-layout `[..., out, in]` MXFP8 to FP32."""
+    scale = torch.exp2(scale_u8.float() - 127.0)
+    return weight.float() * scale.repeat_interleave(ops.MXFP8_BLOCK, dim=-1)
+
+
+def random_experts(num_experts: int, hidden: int, inter: int, seed: int = 0):
+    """Checkpoint-layout MXFP8 experts: E4M3 `[E, out, in]` weights, E8M0
+    scale bytes near 2**-6 and positive output norm weights."""
+    gen = torch.Generator().manual_seed(seed)
+
+    def weight(*shape):
+        return (torch.randn(shape, generator=gen) * 64).clamp(-448, 448).to(FP8)
+
+    def scale(*shape):
+        return torch.randint(118, 124, shape, generator=gen, dtype=torch.uint8)
+
+    block = ops.MXFP8_BLOCK
+    return {
+        "up_proj": weight(num_experts, inter, hidden),
+        "up_proj_scale": scale(num_experts, inter, hidden // block),
+        "down_proj": weight(num_experts, hidden, inter),
+        "down_proj_scale": scale(num_experts, hidden, inter // block),
+        "expert_output_norm.scale": torch.rand(num_experts, hidden, generator=gen)
+        + 0.5,
+    }
+
+
+def experts_of(tensors: dict, prefix: str) -> dict:
+    """The routed-expert tensors of one MoE layer of a checkpoint."""
+    names = ("up_proj", "up_proj_scale", "down_proj", "down_proj_scale")
+    return {
+        name: tensors[f"{prefix}.{name}"]
+        for name in (*names, "expert_output_norm.scale")
+    }
+
+
+def reference_moe_routed(x, experts, ids, weights, eps):
+    """Plain per-route Ergo routed experts from checkpoint-layout tensors
+    (`random_experts`, `experts_of`), in float64 with the BF16 roundings."""
+    w13 = dequant(experts["up_proj"], experts["up_proj_scale"])
+    w2 = dequant(experts["down_proj"], experts["down_proj_scale"])
+    norm_scale = experts["expert_output_norm.scale"]
+    out = torch.zeros(x.shape, dtype=torch.float64)
+    xq = ops.mxfp8_quant_dequant(x).double()
+    for t in range(x.shape[0]):
+        for k in range(ids.shape[1]):
+            e = int(ids[t, k])
+            h = (xq[t] @ w13[e].double().T).to(BF16)
+            a = ops.mxfp8_quant_dequant(torch.relu(h.double()).square().to(BF16))
+            y = (a.double() @ w2[e].double().T).to(BF16).double()
+            route = y / torch.sqrt(y.square().mean() + eps) * norm_scale[e].double()
+            out[t] += float(weights[t, k]) * route.to(BF16).double()
+    return out
+
+
+def assert_bf16_close(got: torch.Tensor, expected: torch.Tensor) -> None:
+    """Within a few BF16 steps of the reference (the top-k sum order differs)."""
+    expected = expected.double()
+    tol = 4 * 2**-8 * expected.abs().amax(-1, keepdim=True)
+    assert ((got.double() - expected).abs() <= tol).all()
