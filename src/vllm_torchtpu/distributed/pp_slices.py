@@ -38,8 +38,11 @@ rank or a device of another slice. What spans the engine is layered on top:
     through which a worker joins the engine's message queues: the queues'
     handles go through the start-up rendezvous store instead of a world
     that spans every worker.
+  * Stages inside a slice hand activations on over ICI; the hop from the
+    last stage of one slice to the first of the next goes over TCP
+    (``pp_buffered``, ``pp_dcn_link``).
 
-These two are all the state that spans the engine: vLLM's tensor, context
+The two stand-ins are all the state that spans the engine: vLLM's tensor, context
 and expert parallel groups lie inside a stage, so inside a slice. Both
 stand-ins keep their keys in the rendezvous store under a namespace, which
 another engine sharing the store would set apart.
