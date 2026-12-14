@@ -475,7 +475,8 @@ class TestTpuCompilerCache:
         } <= hashed
 
     def test_runtime_hash_covers_trace2_overlap_helpers(self) -> None:
-        """Hash modules only inlined on Trace 2 of Qwen3.5 overlap warmup."""
+        """Hash modules only inlined on a later trace: Trace 2 of Qwen3.5
+        overlap warmup, or a sequence-parallel bucket."""
         source_root = Path(tpu_compiler_module.__file__).resolve().parents[2]
         hashed = {
             path.relative_to(source_root).as_posix()
@@ -484,6 +485,7 @@ class TestTpuCompilerCache:
         assert {
             "vllm_torchtpu/distributed/collectives.py",
             "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",
+            "vllm_torchtpu/distributed/sequence_parallel.py",
             "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
         } <= hashed
 
