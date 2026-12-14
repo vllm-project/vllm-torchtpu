@@ -536,6 +536,26 @@ def test_without_the_flag_glm_pools_hint_zero():
         assert worker._raiden_staging_blocks_per_pool(manifest, None) == [0] * 23
 
 
+@pytest.mark.parametrize("dcp_size", [2, 4])
+def test_without_the_flag_a_pp_dcp_producer_hints_one_page_per_scheduler_block(
+    dcp_size,
+):
+    """A PP x TP/DCP producer stage ships one whole page per block_size * dcp
+    scheduler block, so its GLM pools are bounded with the flag off; the same
+    shape as a consumer keeps the full host mirror."""
+    manifest = _stage_manifest(1)
+    with _env(flag=False):
+        producer = _worker(pp_size=2, tp_size=dcp_size, dcp_size=dcp_size)
+        assert (
+            producer._raiden_staging_blocks_per_pool(manifest, None)
+            == [MAX_MODEL_LEN // (PAGE * dcp_size)] * 23
+        )
+        consumer = _worker(
+            is_producer=False, pp_size=2, tp_size=dcp_size, dcp_size=dcp_size
+        )
+        assert consumer._raiden_staging_blocks_per_pool(manifest, None) == [0] * 23
+
+
 def test_fa_and_gdn_hints_are_unchanged_without_the_flag():
     """A Qwen-shaped manifest (FA pages plus one GDN state block) hints as
     before with the flag off (with it on such an engine never starts; see
