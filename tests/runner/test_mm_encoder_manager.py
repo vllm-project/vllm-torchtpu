@@ -32,8 +32,9 @@ def _make_manager(
     forward=None,
     max_token_budget=None,
     budget_range=(64, 4096),
+    model_cls=Mock,
 ):
-    model = Mock()
+    model = model_cls()
     model.use_data_parallel = False
     if forward is not None:
         model.encoder_cudagraph_forward = forward
@@ -68,6 +69,12 @@ def _make_manager(
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
     return mm.MMEncoderManager(config, torch.device("cpu"), model)
+
+
+class _BudgetInputsModel(Mock):
+    """A model with the budget-inputs hook."""
+
+    prepare_encoder_budget_inputs = Mock()
 
 
 @pytest.fixture
@@ -175,6 +182,31 @@ def test_padding_clears_previous_request_and_preserves_defaults(manager):
     torch.testing.assert_close(source, torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
     result = manager._pad_to_template({"pixels": torch.ones(1, 2)}, 4, "global")
     torch.testing.assert_close(result["pixels"][1:], torch.zeros(3, 2))
+
+
+@pytest.mark.parametrize("serving", [True, False], ids=["run", "capture"])
+def test_budget_inputs_reach_the_forward_at_the_template_shape(
+    compile_mock, monkeypatch, serving
+):
+    """Warm-up and serving pad the hook's inputs alike."""
+    manager = _make_manager(
+        lambda budget: {"pixels": torch.zeros(budget, 2)}, model_cls=_BudgetInputsModel
+    )
+    rows = torch.arange(6.0).reshape(3, 2)
+    manager.model.prepare_encoder_budget_inputs = Mock(return_value={"pixels": rows})
+    seen = []
+    manager._compiled_budget_forward.side_effect = lambda values, *, path: (
+        seen.append(values["pixels"]) or torch.ones(4, 3)
+    )
+    monkeypatch.setattr(mm, "synchronize_tensors", Mock())
+    if serving:
+        manager._run_budget_graph({"images": object()}, 4)
+    else:
+        manager._capture_budget_graph(4)
+    (pixels,) = seen
+    assert pixels.shape == (4, 2)
+    assert torch.equal(pixels[:3], rows)
+    assert not pixels[3:].any()
 
 
 def test_exact_shape_uses_input_without_overwriting_template(manager):

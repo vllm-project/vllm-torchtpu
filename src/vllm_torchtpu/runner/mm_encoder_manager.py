@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from collections.abc import Callable, Mapping
 from typing import Any, Protocol, cast, runtime_checkable
 
 import torch
@@ -42,6 +43,26 @@ class SupportsAudioEncoderWarmup(Protocol):
 
     def precompile_audio_encoder(self, max_step_tokens: int) -> None:
         """Run every audio shape reachable within ``max_step_tokens``."""
+        ...
+
+
+@runtime_checkable
+class SupportsEncoderBudgetInputs(Protocol):
+    """Capability of a model that builds a budget graph's inputs at the
+    budget's shapes, so their device ops compile once per budget, not once
+    per item layout (see `MMEncoderManager._run_budget_graph`)."""
+
+    def prepare_encoder_budget_inputs(
+        self,
+        mm_kwargs: dict[str, Any] | None,
+        template: dict[str, torch.Tensor],
+        upload: Callable[[torch.Tensor], torch.Tensor],
+    ) -> Mapping[str, torch.Tensor | None]:
+        """The vision tower's inputs at `template`'s shapes.
+
+        - Host tensors reach the device by `upload`.
+        - `mm_kwargs=None` builds a stand-in that fills the budget (warm-up).
+        """
         ...
 
 
@@ -181,6 +202,17 @@ class MMEncoderManager(EncoderCudaGraphManager):
                         for key, val in capture.values.items()
                     }
                 self.budget_templates[path] = templates
+        self.budget_inputs = (
+            self.model
+            # pyrefly: ignore[unsafe-overlap]
+            if isinstance(self.model, SupportsEncoderBudgetInputs)
+            else None
+        )
+        # How the hook's host tensors reach the device. TorchTPU holds no
+        # reference to a non-blocking upload's source, so this blocks unless
+        # the runner installs its input staging (`stage_h2d_upload`), which
+        # keeps the sources until its next fence.
+        self.upload: Callable[[torch.Tensor], torch.Tensor] = self._upload_blocking
         # CUDA graph metadata owns CUDA replay buffers. Track XLA warmup
         # separately rather than storing template dicts in that upstream map.
         self.compiled_budgets: dict[str, set[int]] = {
@@ -240,7 +272,7 @@ class MMEncoderManager(EncoderCudaGraphManager):
 
     def _pad_to_template(
         self,
-        replay_values: dict[str, torch.Tensor | None],
+        replay_values: Mapping[str, torch.Tensor | None],
         budget: int,
         path: str = "default",
     ) -> dict[str, torch.Tensor]:
@@ -275,6 +307,9 @@ class MMEncoderManager(EncoderCudaGraphManager):
 
         return padded
 
+    def _upload_blocking(self, host: torch.Tensor) -> torch.Tensor:
+        return host.to(self.device)
+
     @torch.no_grad()
     def _capture_budget_graph(
         self,
@@ -290,7 +325,15 @@ class MMEncoderManager(EncoderCudaGraphManager):
         # Pass a copy of template so models calling values.pop() don't mutate
         # the stored template.
         try:
-            out = self._compiled_budget_forward(dict(template), path=path)
+            inputs: Mapping[str, torch.Tensor] = template
+            if self.budget_inputs is not None:
+                # The inputs `_run_budget_graph` builds, from a stand-in that
+                # fills the budget. Warm-up waits right after, so uploads block.
+                values = self.budget_inputs.prepare_encoder_budget_inputs(
+                    None, template, self._upload_blocking
+                )
+                inputs = self._pad_to_template(values, token_budget, path=path)
+            out = self._compiled_budget_forward(dict(inputs), path=path)
             synchronize_tensors(out, wait=True)
             self.compiled_budgets[path].add(token_budget)
         except Exception as e:
@@ -323,13 +366,21 @@ class MMEncoderManager(EncoderCudaGraphManager):
             self.graph_misses += num_items
             return None
 
-        # Prepare dynamic inputs
-        replay = self.model.prepare_encoder_cudagraph_replay_buffers(
-            mm_kwargs, self.max_batch_size, self.max_frames_per_batch, path=path
-        )
+        # Prepare dynamic inputs. Upstream's replay buffers compile their
+        # layout-derived ops for each new item layout; a model with the
+        # budget-inputs hook builds them at the template's shapes. The hook
+        # gets the path's template, not the path: it serves one-path models.
+        if self.budget_inputs is not None:
+            values = self.budget_inputs.prepare_encoder_budget_inputs(
+                mm_kwargs, self.budget_templates[path][token_budget], self.upload
+            )
+        else:
+            values = self.model.prepare_encoder_cudagraph_replay_buffers(
+                mm_kwargs, self.max_batch_size, self.max_frames_per_batch, path=path
+            ).values
 
         # Pad dynamic inputs to strictly match the static budget shape
-        padded = self._pad_to_template(replay.values, token_budget, path=path)
+        padded = self._pad_to_template(values, token_budget, path=path)
 
         # Run encoder with eager fallback on compilation/execution failure
         try:
