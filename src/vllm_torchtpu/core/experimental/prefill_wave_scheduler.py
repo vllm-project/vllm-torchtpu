@@ -14,33 +14,10 @@
 """KV-bounded prefill-then-decode wave scheduler.
 
 Holds completed prefills in the current wave via ``next_decode_eligible_step``
-until the KV-bounded wave fills, so chunked-prefill steps stay pure prefill and
-all requests in the wave enter full-concurrency decode together to avoid KV
-preemption. Once the locked decode wave shrinks to at most
-1/``_WAVE_TAIL_RELEASE_DIVISOR`` of its peak size, the lock releases to admit
-the next wave while letting remaining prior-wave stragglers continue decoding
-so they finish and free KV blocks. A request whose worst-case KV footprint
-exceeds the empty-pool wave budget is admitted individually when idle.
-
-Prerequisites:
-  - Requires ``speculative_config=None``, ``pipeline_parallel_size=1``, and
-    ``policy=SchedulingPolicy.FCFS`` (otherwise logs a warning once and falls
-    back to ``AsyncScheduler.schedule``).
-  - Does not use ``throttle_prefills`` and does not require ``DP_SCHED_ENABLED``.
-
-Wave KV sizing rule:
-  - ``_max_wave_tokens()`` reserves ``prompt + max_tokens`` (capped by
-    ``max_model_len``) per request. Note that vLLM sets ``max_tokens`` to
-    ``max_model_len - prompt`` when the client omits ``max_tokens``, which
-    reserves up to ``max_model_len`` tokens per request.
-
-Latency trade-off:
-  - Designed for KV-constrained bursty or batch workloads: trades higher TTFT
-    (and potentially higher p99 ITL under steady arrival) to reduce decode ITL
-    interference from chunked prefills and avoid KV preemption.
-
-Select with ``--scheduler-cls``
-``vllm_torchtpu.core.experimental.prefill_wave_scheduler.PrefillWaveScheduler``.
+until the KV-bounded wave fills, then decodes the wave together and releases
+the lock at 1/``_WAVE_TAIL_RELEASE_DIVISOR`` of peak size. See
+``docs/user_guide/supported_models.md`` for prerequisites, KV sizing, and
+latency trade-offs.
 """
 
 from collections.abc import Iterator
@@ -71,16 +48,18 @@ class PrefillWaveScheduler(AsyncScheduler):
             self.vllm_config.speculative_config is None
             and not self.use_pp
             and self.policy == SchedulingPolicy.FCFS
+            and self.connector is None
         )
         if not self._prefill_wave_enabled:
             logger.warning_once(
                 "PrefillWaveScheduler disabled: requires speculative_config=None, "
-                "pipeline_parallel_size=1, and FCFS scheduling policy (got "
-                "speculative_config=%s, use_pp=%s, policy=%s); falling back to "
-                "AsyncScheduler.",
+                "pipeline_parallel_size=1, FCFS scheduling policy, and "
+                "connector=None (got speculative_config=%s, use_pp=%s, policy=%s, "
+                "connector=%s); falling back to AsyncScheduler.",
                 self.vllm_config.speculative_config is not None,
                 self.use_pp,
                 self.policy,
+                self.connector is not None,
             )
         self._decode_wave_locked = False
         self._wave_peak_running = 0
@@ -111,11 +90,14 @@ class PrefillWaveScheduler(AsyncScheduler):
     def _schedule_paused_new(self) -> SchedulerOutput:
         """Run one step while keeping new prefills buffered."""
         prev_pause_state = self._pause_state
+        removed_kv_holding: list[Request] = []
         if prev_pause_state == PauseState.UNPAUSED:
             self._pause_state = PauseState.PAUSED_NEW
+            removed_kv_holding = self._restrict_queue(self.kv_holding_waiting, set())
         try:
             return super().schedule(False)
         finally:
+            self._restore_queue(self.kv_holding_waiting, removed_kv_holding)
             self._pause_state = prev_pause_state
 
     @staticmethod
@@ -372,6 +354,7 @@ class PrefillWaveScheduler(AsyncScheduler):
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         if not self._prefill_wave_enabled:
             return super().schedule(throttle_prefills)
+        self.prefill_capacity_bound = True
         output = self._schedule_prefill_wave()
         self._prev_step_scheduled_req_ids = set(output.num_scheduled_tokens)
         return output

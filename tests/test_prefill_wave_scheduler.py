@@ -15,6 +15,7 @@
 
 from types import SimpleNamespace
 from typing import Literal
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -22,12 +23,14 @@ from vllm import SamplingParams
 from vllm.config import (
     CacheConfig,
     DeviceConfig,
+    KVTransferConfig,
     ModelConfig,
     ParallelConfig,
     SchedulerConfig,
     SpeculativeConfig,
     VllmConfig,
 )
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.interface import PauseState
@@ -74,6 +77,8 @@ def _build_real_scheduler(
     speculative_config: SpeculativeConfig | None = None,
     async_scheduling: bool = True,
     policy: Literal["fcfs", "priority"] = "fcfs",
+    prefill_schedule_interval: int = 1,
+    kv_transfer_config: KVTransferConfig | None = None,
 ):
     cache_kwargs = dict(
         block_size=BLOCK_SIZE,
@@ -94,12 +99,14 @@ def _build_real_scheduler(
             watermark=0.0,
             async_scheduling=async_scheduling,
             policy=policy,
+            prefill_schedule_interval=prefill_schedule_interval,
         ),
         model_config=model_config,
         cache_config=CacheConfig(**cache_kwargs),
         parallel_config=ParallelConfig(),
         device_config=DeviceConfig(device="cpu"),
         speculative_config=speculative_config,
+        kv_transfer_config=kv_transfer_config,
     )
     if pipeline_parallel_size != 1:
         # Set after VllmConfig validation so CPU tests do not require TPU devices
@@ -446,9 +453,9 @@ def test_straggler_unlock_with_zero_admissible_does_not_relock(shared_model_conf
 
 
 @pytest.mark.parametrize(
-    ("pipeline_parallel_size", "speculative_config", "policy"),
+    ("pipeline_parallel_size", "speculative_config", "policy", "use_connector"),
     [
-        pytest.param(2, None, "fcfs", id="pp_enabled"),
+        pytest.param(2, None, "fcfs", False, id="pp_enabled"),
         pytest.param(
             1,
             SpeculativeConfig(
@@ -457,9 +464,11 @@ def test_straggler_unlock_with_zero_admissible_does_not_relock(shared_model_conf
                 prompt_lookup_max=4,
             ),
             "fcfs",
+            False,
             id="speculative_enabled",
         ),
-        pytest.param(1, None, "priority", id="priority_policy"),
+        pytest.param(1, None, "priority", False, id="priority_policy"),
+        pytest.param(1, None, "fcfs", True, id="connector_enabled"),
     ],
 )
 def test_falls_back_when_prerequisites_unmet(
@@ -468,14 +477,30 @@ def test_falls_back_when_prerequisites_unmet(
     pipeline_parallel_size,
     speculative_config,
     policy,
+    use_connector,
 ):
-    """PrefillWaveScheduler disables wave mode when PP, spec decode, or non-FCFS."""
+    """PrefillWaveScheduler disables wave mode when prerequisites are unmet."""
     warnings: list[tuple] = []
     monkeypatch.setattr(
         prefill_wave_mod.logger,
         "warning_once",
         lambda *args, **kwargs: warnings.append(args),
     )
+    kv_transfer_config = None
+    if use_connector:
+        kv_transfer_config = KVTransferConfig(
+            kv_connector="DecodeBenchConnector",
+            kv_role="kv_both",
+        )
+        fake_connector = MagicMock(requires_kv_delivery=False)
+        fake_connector.get_num_new_matched_tokens.return_value = (0, False)
+        fake_connector.get_finished.return_value = (None, None)
+        fake_connector.build_connector_meta.return_value = None
+        monkeypatch.setattr(
+            KVConnectorFactory,
+            "create_connector",
+            lambda *_args, **_kwargs: fake_connector,
+        )
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
         num_blocks=8,
@@ -485,6 +510,7 @@ def test_falls_back_when_prerequisites_unmet(
         speculative_config=speculative_config,
         async_scheduling=False,
         policy=policy,
+        kv_transfer_config=kv_transfer_config,
     )
     assert scheduler._prefill_wave_enabled is False
     assert len(warnings) == 1
@@ -758,7 +784,7 @@ def test_prefix_cache_hit_reduces_wave_kv_and_token_budget(shared_model_config):
     """Shared prefix cache hits let requests fit both wave KV and token budgets."""
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
-        num_blocks=8,
+        num_blocks=10,
         max_num_seqs=4,
         max_num_batched_tokens=32,
         enable_prefix_caching=True,
@@ -780,21 +806,89 @@ def test_prefix_cache_hit_reduces_wave_kv_and_token_budget(shared_model_config):
     out2 = _step_and_commit(scheduler)
     assert out2.num_scheduled_tokens == {"r0": 16}
 
-    # Now r0 holds 3 blocks (4 free blocks remain, 1 reserved for r0's decode,
-    # leaving 3 blocks of wave headroom). r1 shares r0's 32-token cached prefix
-    # plus 16 uncached prompt tokens and 16 max_tokens:
-    # - With prefix_hit: r1 needs only 2 new blocks (<= 3) and 16 uncached
-    #   tokens (<= 32), so r1 is admitted into the wave.
-    # - Without prefix_hit: r1 would count 4 blocks (> 3) and be rejected.
-    r1 = Request(
-        request_id="r1",
-        prompt_token_ids=prefix_tokens + list(range(2100, 2116)),
-        sampling_params=SamplingParams(max_tokens=16),
-        pooling_params=None,
-        block_hasher=hasher,
-    )
-    scheduler.add_request(r1)
+    # Now r0 holds 3 blocks (6 free blocks remain, 1 reserved for r0's decode,
+    # leaving 5 blocks of wave headroom). Two waiting requests r1 and r2 share
+    # r0's 32-token cached prefix plus 16 uncached prompt tokens and 16
+    # max_tokens each:
+    # - With prefix_hit: each uses 16 uncached tokens (16 + 16 = 32 <= 32) and
+    #   2 new blocks (2 + 2 = 4 <= 5), so one step admits both r1 and r2.
+    # - Without `- hit_tokens` on token counting: r1 alone would consume all 32
+    #   tokens (48 >= 32), leaving r2 waiting.
+    for rid, base in (("r1", 2100), ("r2", 2200)):
+        scheduler.add_request(
+            Request(
+                request_id=rid,
+                prompt_token_ids=prefix_tokens + list(range(base, base + 16)),
+                sampling_params=SamplingParams(max_tokens=16),
+                pooling_params=None,
+                block_hasher=hasher,
+            )
+        )
 
     out3 = _step_and_commit(scheduler)
-    assert out3.num_scheduled_tokens == {"r1": 16}
+    assert out3.num_scheduled_tokens == {"r1": 16, "r2": 16}
     assert list(scheduler.waiting) == []
+
+
+def test_schedule_paused_new_does_not_drain_kv_holding_waiting(shared_model_config):
+    """_schedule_paused_new empties kv_holding_waiting so PAUSED_NEW cannot admit it."""
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config,
+        num_blocks=8,
+        max_num_seqs=4,
+        max_num_batched_tokens=64,
+    )
+    # r0 fills 4 wave blocks (3 prompt + 1 decode); r_held needs 4 wave blocks
+    # while only 3 remain after r0 is admitted, so r_held cannot enter the wave.
+    r0 = _make_real_request("r0", 48, hasher, max_tokens=16, seed=1)
+    r_held = _make_real_request("r_held", 48, hasher, max_tokens=16, seed=2)
+    scheduler.add_request(r0)
+    scheduler.add_request(r_held)
+
+    out1 = _step_and_commit(scheduler)
+    assert out1.num_scheduled_tokens == {"r0": 48}
+
+    # Step 2 locks the wave (r_held cannot fit) and decodes r0.
+    out2 = _step_and_commit(scheduler)
+    assert out2.num_scheduled_tokens == {"r0": 1}
+    assert scheduler._decode_wave_locked is True
+
+    # Move r_held into kv_holding_waiting (simulating an aborted/resumed
+    # streaming request). During the next locked decode step (_schedule_paused_new),
+    # vLLM's PAUSED_NEW would drain kv_holding_waiting unless cleared & restored.
+    scheduler.waiting.remove_request(r_held)
+    scheduler.kv_holding_waiting.add_request(r_held)
+
+    out3 = _step_and_commit(scheduler)
+    assert out3.num_scheduled_tokens == {"r0": 1}
+    assert [r.request_id for r in scheduler.kv_holding_waiting] == ["r_held"]
+    assert [r.request_id for r in scheduler.running] == ["r0"]
+
+
+def test_prefill_schedule_interval_sets_prefill_capacity_bound(shared_model_config):
+    """prefill_capacity_bound=True prevents stalling or early lock when interval > 1."""
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config,
+        num_blocks=8,
+        max_num_seqs=4,
+        max_num_batched_tokens=32,
+        prefill_schedule_interval=2,
+    )
+    # 7 free blocks: r0 (48 + 16 -> 4 blocks) and r1 (16 + 16 -> 2 blocks) fit;
+    # r2 (48 + 16 -> 4 blocks) waits for wave 2 so step 3 locks wave 1.
+    scheduler.add_request(_make_real_request("r0", 48, hasher, max_tokens=16, seed=1))
+    scheduler.add_request(_make_real_request("r1", 16, hasher, max_tokens=16, seed=2))
+    scheduler.add_request(_make_real_request("r2", 48, hasher, max_tokens=16, seed=3))
+
+    out1 = _step_and_commit(scheduler)
+    assert out1.num_scheduled_tokens == {"r0": 32}
+
+    # Step 2 finishes r0's second prefill chunk and admits r1 without stalling.
+    out2 = _step_and_commit(scheduler)
+    assert out2.num_scheduled_tokens == {"r0": 16, "r1": 16}
+
+    # Step 3 locks and decodes both r0 and r1 together while r2 waits.
+    out3 = _step_and_commit(scheduler)
+    assert out3.num_scheduled_tokens == {"r0": 1, "r1": 1}
+    assert scheduler._decode_wave_locked is True
+    assert [r.request_id for r in scheduler.waiting] == ["r2"]
