@@ -521,6 +521,41 @@ def _get_decode_qb_absorb_pairs_op(
         def _body_bf16(q_c, w_qb, s_qb, w_uk_t, rank, lane=None):
             s_qb_f32 = s_qb if s_qb.dtype == jnp.float32 else s_qb.astype(jnp.float32)
             w_uk_bf16 = w_uk_t.astype(jnp.bfloat16)
+            if envs.TPU_DECODE_QB_PAIRS_PAD_ROWS:
+                from vllm_torchtpu.kernels.mla.absorb_q import (
+                    QB_PAIRS_ROW_ALIGN,
+                    fused_qb_absorb_chip_pairs_padded,
+                    pad_rows_for_qb_pairs,
+                )
+
+                if q_c.shape[
+                    0
+                ] % QB_PAIRS_ROW_ALIGN != 0 and can_use_fused_qb_absorb_chip_pairs(
+                    pad_rows_for_qb_pairs(q_c),
+                    w_qb,
+                    s_qb_f32,
+                    w_uk_bf16,
+                    num_cores=world,
+                    prequant=False,
+                ):
+                    logger.info_once(
+                        "TPU_DECODE_QB_PAIRS_PAD_ROWS: decode q_b + absorb %d rows -> "
+                        "chip-pairs kernel at %d rows (world %d)",
+                        q_c.shape[0],
+                        pad_rows_for_qb_pairs(q_c).shape[0],
+                        world,
+                    )
+                    return fused_qb_absorb_chip_pairs_padded(
+                        q_c,
+                        w_qb,
+                        s_qb_f32,
+                        w_uk_bf16,
+                        rank,
+                        num_cores=world,
+                        axis=DCP_AXIS_NAME,
+                        lane_axis=eff_lane_axis,
+                        lane=lane,
+                    )
             if can_use_fused_qb_absorb_chip_pairs(
                 q_c,
                 w_qb,
@@ -4321,6 +4356,10 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         """
         assert self.q_b_proj is not None
         decode_fused_min = envs.TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS
+        if envs.TPU_DECODE_QB_PAIRS_PAD_ROWS:
+            from vllm_torchtpu.kernels.mla.absorb_q import qb_pairs_decode_min_tokens
+
+            decode_fused_min = qb_pairs_decode_min_tokens(decode_fused_min)
         qb_pairs_pq = getattr(self, "_qb_pairs_op_pq", None)
         qb_pairs_bf16 = getattr(self, "_qb_pairs_op_bf16", None)
         base_ok = (
