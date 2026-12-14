@@ -21,6 +21,7 @@ Operand groups (all HBM / ANY unless noted; SMEM = scalar prefetch):
 import contextlib
 import dataclasses
 import functools
+import os
 from math import prod as np_prod
 
 import jax
@@ -226,6 +227,13 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
         ka_scratch = tuple(ksc)
         pre_bytes = sum(int(np_prod(x.shape)) * jnp.dtype(x.dtype).itemsize for x in pre_specs)
 
+    # MKB_LAYERS_REUSE_OW (EP calls, compiled kernels only: the CPU interpreter has no ref bitcast in its DMA model):
+    # the routed hook takes its two bf16 [rows16 + pad, H] buffers from the o_proj weight scratch; same bits.
+    # Comma list of T ('48,64') or '1' (every T).
+    _ro = os.environ.get("MKB_LAYERS_REUSE_OW", "")
+    reuse_ow = (moe is not None and not attn and not interpret and bool(_ro)
+                and (_ro == "1" or str(geom.t) in _ro.split(",")))
+
     def parent(*refs):
         it = iter(refs)
         take = lambda n: [next(it) for _ in range(n)]  # noqa: E731
@@ -416,8 +424,16 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                 gate_op, tw_op, ts_op = w["gate_w"], sref("tw", li, l), sref("ts", li, l)
             else:
                 lm = l + moe.moe_offset
+                xb = ob = None
+                if reuse_ow:  # o_proj weight buffer, dead after step 6 (the next layer's prefetch starts in its own
+                    # iteration): the routed stream's gathered rows + stream out as bf16 row windows
+                    from vllm_torchtpu.kernels.experimental.mkb import ep_routed as epr
+                    mrow = pl.cdiv(moe.geom.rows, 16) * 16 + epr.PAD_ROWS
+                    owb = ow_v.bitcast(BF16)
+                    assert 2 * mrow <= owb.shape[0], ("MKB_LAYERS_REUSE_OW: rows do not fit", mrow, owb.shape)
+                    xb, ob = owb.at[pl.ds(0, mrow)], owb.at[pl.ds(mrow, mrow)]
                 hook = ep_layer.routed_hook(moe, *(sref(n, li, lm) for n in ("ep_w13", "ep_s13", "ep_w2", "ep_s2")),
-                                            sref("ep_rx_moves", li, l))
+                                            sref("ep_rx_moves", li, l), x_buf=xb, o_buf=ob)
                 kern = functools.partial(kern, routed=hook)
                 gate_op, tw_op, ts_op = sref("ep_gate", li, l), None, None
             ops = [xa_v, res_v, nw_v, bi_v, mk_v, s1_v, s2_v, gate_op, w["w1"], w["w2"],
@@ -491,7 +507,7 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
                    jax.ShapeDtypeStruct((t, h), BF16),
                    *dbg_shapes),
         # No stage uses the call's barrier semaphore (each has its own REGULAR one), so no collective id.
-        compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=min(vmem, 60 << 20),
+        compiler_params=pltpu.CompilerParams(collective_id=None, vmem_limit_bytes=min(vmem, int(float(os.environ.get("MKB_LAYERS_VMEM_CAP_MIB", "60")) * (1 << 20))),
                                              disable_bounds_checks=True),
         name=f"mkb_layers_{'attn' if attn else 'ka' if moe is None else 'ep'}-l{nl}-t{t}",
     )
