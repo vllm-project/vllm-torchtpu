@@ -141,6 +141,7 @@ if TYPE_CHECKING:
     TPU_PP_HOST_GROUP_LABEL: str = "tpu-host-group"
     TPU_PP_STAGE_PROBE: bool = True
     TPU_PP_STAGE_PROBE_TIMEOUT_S: int = 600
+    TPU_PP_WAVE_WATCHDOG_S: float = 0.0
     TPU_ROPE_CACHE_TRUNCATE: bool = False
     TPU_ROPE_CACHE_ROW_MAJOR: bool = False
     TPU_MOE_HASH_TABLE_ROW_MAJOR: bool = False
@@ -1075,6 +1076,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Seconds the stage probe may take before the worker dumps every thread's
     # stack and exits.
     "TPU_PP_STAGE_PROBE_TIMEOUT_S": env_int("TPU_PP_STAGE_PROBE_TIMEOUT_S", 600),
+    # Seconds a pipeline hand-off wait (a runner call, a device drain, the
+    # world barrier, a wait for stage 0's hand-off thread) may last before the
+    # worker logs where it waits, the wave's counters and every thread's
+    # stack (distributed/pp_wave.py). 0 turns the check off.
+    "TPU_PP_WAVE_WATCHDOG_S": env_float("TPU_PP_WAVE_WATCHDOG_S", 0.0),
     # Enable pre-compile rotation to speed up the startup time.
     "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
     # Under TPU_PARALLEL_PRECOMPILE, take a subgraph's ranges biggest first,

@@ -31,7 +31,10 @@ waits. A push is a forward that carries nothing, so the forwards in flight
 keep their places and the next real step follows them; nothing drains and
 nothing restarts. With ``TPU_PP_LAZY_PUSH`` the engine core sends the
 pushes itself, each at the moment stage 0 would otherwise sit idle
-(``core/pp_lazy_step.py``), and a wait only settles.
+(``core/pp_lazy_step.py``), and a wait only settles. The engine also waits
+on steps without tokens, which launch nothing; the last stage answers one
+only after every launch dispatched before it, pushes included, so waiting
+on it sends what a wait on the newest step or push before it would.
 
 The engine and its workers exchange messages through shared-memory ring
 buffers, vLLM's ``MessageQueue``, which hold ten messages by default. The
@@ -439,7 +442,13 @@ def patch_executor_for_pp_wave(vllm_config: Any) -> None:
             return orig_execute(self, scheduler_output, non_block=non_block)
         state = wave_state(self)
         if scheduler_output.total_num_scheduled_tokens <= 0:
-            return orig_execute(self, scheduler_output, non_block=non_block)
+            # A step without tokens launches nothing, but the last stage
+            # answers it only after every launch dispatched before it, and
+            # the engine waits on this future directly: waiting carries the
+            # newest step or push dispatched so far to the last stage.
+            inner = cast(Future, orig_execute(self, scheduler_output, non_block=True))
+            future = _PushFuture(inner, self, state, state.steps, state.real_steps)
+            return future if non_block else future.result()
         step = state.dispatched()
         # For pooling models and for steps without sampling the engine
         # waits on this future directly, so it pushes like the sampling one.

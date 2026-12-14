@@ -290,13 +290,33 @@ def test_blocking_forward_call_returns_the_output(monkeypatch, queue):
     assert [c[0] for c in executor.calls] == ["pp_settle"]
 
 
-def test_empty_steps_do_not_join_the_wave(monkeypatch, queue):
+def test_empty_steps_launch_nothing_and_wait_like_the_newest_step(monkeypatch, queue):
     executor = _install_on_fake_executor(monkeypatch, stages=4)
+    state = lambda: executor._tpu_wave_state  # noqa: E731
+    # Nothing in flight: an empty step neither counts nor sends anything.
     future = executor.execute_model(_step(0, 1), non_block=True)
-    assert not isinstance(future, pp_push._PushFuture)
+    assert isinstance(future, pp_push._PushFuture)
     assert future.result() == ("forward", 1)
     assert executor.calls == []
-    assert executor._tpu_wave_state.steps == 0
+    assert state().steps == 0
+    # Steps 1 and 2; waiting on step 1 pushes once.
+    first = executor.execute_model(_step(16, 1), non_block=True)
+    executor.execute_model(_step(16, 2), non_block=True)
+    assert first.result() == ("forward", 1)
+    assert [c[0] for c in executor.calls] == ["pp_push"]
+    # An empty step behind that push and a later step: the last stage
+    # answers it only after both, and the later step still lacks one launch.
+    empty = executor.execute_model(_step(0, 3), non_block=True)
+    executor.execute_model(_step(16, 4), non_block=True)
+    assert state().steps == 4
+    assert empty.result() == ("forward", 3)
+    assert [c[0] for c in executor.calls] == ["pp_push", "pp_push"]
+    assert state().steps == 5
+    # An empty step after the newest step the scheduler produced settles.
+    empty = executor.execute_model(_step(0, 5), non_block=True)
+    assert empty.result() == ("forward", 5)
+    assert [c[0] for c in executor.calls] == ["pp_push", "pp_push", "pp_settle"]
+    assert not state().open
 
 
 def test_each_executor_pushes_for_its_own_pipeline_size(monkeypatch, queue):

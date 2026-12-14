@@ -580,3 +580,70 @@ def test_only_a_first_stage_of_several_chips_launches_from_the_helper_thread(
     assert not wave.async_handoff
     wave, _ = _column_wave(monkeypatch, stage=1, column=0, received=1, chips=2)
     assert not wave.async_handoff
+
+
+def test_the_watchdog_reports_each_long_wait_once(monkeypatch):
+    watchdog = pp_wave._Watchdog()
+    watchdog.limit_s = 0.1
+    watchdog._describe = lambda: "wave state"
+    errors = []
+    monkeypatch.setattr(
+        pp_wave.logger, "error", lambda msg, *args: errors.append(msg % args)
+    )
+    gate, inside = threading.Event(), threading.Event()
+
+    def stuck():
+        with watchdog.waiting("runner call"), watchdog.waiting("world barrier"):
+            inside.set()
+            gate.wait(10)
+
+    thread = threading.Thread(target=stuck, name="worker", daemon=True)
+    thread.start()
+    assert inside.wait(5)
+    assert watchdog.check() == 0
+    threading.Event().wait(0.15)
+    assert watchdog.check() == 1
+    assert errors[0].startswith(
+        "PP wave watchdog: thread worker has waited 0 s in world barrier "
+        "< runner call; wave state"
+    )
+    assert "Thread worker:" in errors[1] and "gate.wait(10)" in errors[1]
+    # Reported once per wait.
+    assert watchdog.check() == 0
+    gate.set()
+    thread.join(5)
+    assert watchdog._waits == {} and watchdog._reported == set()
+
+
+def test_the_watchdog_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("TPU_PP_WAVE_WATCHDOG_S", raising=False)
+    monkeypatch.setattr(pp_wave, "_WATCHDOG", pp_wave._Watchdog())
+    wave, drain_gate, launched, drains, issuers = _first_stage_alone(monkeypatch)
+    assert pp_wave._WATCHDOG.limit_s == 0 and pp_wave._WATCHDOG._thread is None
+    drain_gate.set()
+    with pp_wave._WATCHDOG.waiting("runner call"):
+        assert pp_wave._WATCHDOG._waits == {}
+
+
+def test_the_watchdog_sees_a_stuck_hand_off_launch(monkeypatch):
+    monkeypatch.setenv("TPU_PP_WAVE_WATCHDOG_S", "30")
+    watchdog = pp_wave._Watchdog()
+    monkeypatch.setattr(pp_wave, "_WATCHDOG", watchdog)
+    wave, drain_gate, launched, drains, issuers = _first_stage_alone(monkeypatch)
+    try:
+        assert watchdog.limit_s == 30 and watchdog._thread is not None
+        thread = threading.Thread(target=wave.start_forward, args=(8,), daemon=True)
+        thread.start()
+        assert _until(lambda: bool(watchdog._waits))
+        (stack,) = watchdog._waits.values()
+        assert [what for what, _ in stack] == ["hand-off launch 1"]
+        assert wave.describe().startswith(
+            "global rank -1, stage 0/2 column 0/1: launches 0, burst 1 "
+            "open=True with 0 launches and 0 forwards"
+        )
+        drain_gate.set()
+        thread.join(5)
+        assert watchdog._waits == {} and len(launched) == 1
+    finally:
+        drain_gate.set()
+        watchdog.limit_s = 0

@@ -42,7 +42,9 @@ _HEADER = (
 class StepShapeLog:
     """Append one row per model step on the logging rank."""
 
-    FLUSH_EVERY = 200
+    # Every row reaches the file at once, so the rows before a hang survive
+    # the worker being killed.
+    FLUSH_EVERY = 1
 
     def __init__(self, rank: int) -> None:
         directory = envs.TPU_STEP_SHAPE_LOG
