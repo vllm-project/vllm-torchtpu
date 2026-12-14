@@ -1220,6 +1220,15 @@ class TestTpuPlatform:
                 "tpu7x-8",
                 False,
             ),
+            # Equal shapes from different head counts count once: 1 and 2 heads
+            # at hd384 both pad to one 1536-byte HEAD_ALONG_SUBLANE page, which
+            # beside the 1024-byte hd256 page sums to 2560 bytes per token,
+            # against 768 + 1536 + 1024 on SEQ_ALONG_LANE pages.
+            (
+                {"head_sizes": (384, 384, 256), "layer_kv_heads": (1, 2, 2)},
+                "tpu7x-8",
+                False,
+            ),
             # Gemma-like: the padded 1-head hd512 layer holds the largest page
             # (2048 bytes per token, 1024 on SEQ_ALONG_LANE pages), though the
             # whole-model head count (2) does not pad.

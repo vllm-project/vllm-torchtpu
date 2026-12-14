@@ -48,7 +48,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wrapper
-from vllm_torchtpu import envs
+from vllm_torchtpu import envs, tpu_info
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolLayout,
     flat_kernel_ids,
@@ -274,10 +274,8 @@ def _has_head_size_64_layer(model_config: ModelConfig) -> bool:
 def _is_tpu7x() -> bool:
     """Whether this host is a TPU7x. Unlike `get_chip_version`, a host it
     cannot identify is not."""
-    from vllm_torchtpu.tpu_info import get_tpu_type, parse_chip_version
-
     try:
-        chip = parse_chip_version(get_tpu_type() or "")
+        chip = tpu_info.parse_chip_version(tpu_info.get_tpu_type() or "")
     except ValueError:
         return False
     return chip == pltpu.ChipVersion.TPU_7X
