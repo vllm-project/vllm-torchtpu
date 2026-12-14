@@ -29,6 +29,8 @@ from vllm_torchtpu.models.vllm.qwen3_vl_patch import _has_qwen3_vl_vision
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
 
+    from vllm_torchtpu.runner.mm_encoder_manager import HostRowSlices
+
 logger = init_logger(__name__)
 
 
@@ -175,7 +177,7 @@ def _prepare_encoder_budget_inputs(
     mm_kwargs: dict | None,
     template: dict[str, torch.Tensor],
     upload: Callable[[torch.Tensor], torch.Tensor],
-) -> dict[str, torch.Tensor | None]:
+) -> dict[str, torch.Tensor | HostRowSlices | None]:
     """`SupportsEncoderBudgetInputs.prepare_encoder_budget_inputs` for Qwen3-VL.
 
     Adapted from vLLM 0.34.0 `Qwen3_VisionTransformer.prepare_encoder_metadata`,
@@ -186,13 +188,16 @@ def _prepare_encoder_budget_inputs(
       device gathers and sums at the budget's shape only;
     - `cu_seqlens` is padded to the template's sequence count for images too,
       so images and videos run one program per budget;
-    - pixels pass through.
+    - pixels pass through: on the device, or as host `HostRowSlices`
+      (`_select_encoder_items`) for the manager to upload.
     """
     # Not at module top: this module loads at platform activation, before
     # vLLM's layers can import (docs/developers_guide/tpu_patch_mechanism.md).
     from vllm.model_executor.layers.attention.mm_encoder_attention import (
         MMEncoderAttention,
     )
+
+    from vllm_torchtpu.runner.mm_encoder_manager import HostRowSlices
 
     visual = self.visual
     merge = visual.spatial_merge_size
@@ -204,7 +209,7 @@ def _prepare_encoder_budget_inputs(
         # Served pixels have the template's dtype: uint8 when the device
         # normalizes them (`mm_device_do_normalize`).
         stand_in = template["pixel_values"]
-        pixels = upload(torch.zeros(stand_in.shape, dtype=stand_in.dtype))
+        pixels = HostRowSlices((torch.zeros(stand_in.shape, dtype=stand_in.dtype),))
     else:
         grid = [
             tuple(int(v) for v in g) for g in self._get_grid_thw_by_modality(mm_kwargs)
@@ -234,7 +239,7 @@ def _prepare_encoder_budget_inputs(
     embeds = visual.pos_embed.weight[upload(corners)]
     embeds *= upload(weights).unsqueeze(-1)
     pos_ids = upload(pos_ids)
-    values: dict[str, torch.Tensor | None] = {
+    values: dict[str, torch.Tensor | HostRowSlices | None] = {
         "pixel_values": pixels,
         "pos_embeds": embeds.sum(dim=0).to(template_embeds.dtype),
         "rotary_pos_emb_cos": torch.nn.functional.pad(cos, (0, 0, 0, 1))[
@@ -282,13 +287,49 @@ def _prepare_encoder_budget_inputs(
     return values
 
 
+def _select_encoder_items(upstream):
+    """Qwen3-VL's item selection, leaving host pixels as `HostRowSlices`.
+
+    Upstream concatenates the selected items' pixels, on host batches a
+    one-thread copy; the manager uploads the slices in chunks of the budget
+    without one.
+    """
+    from vllm_torchtpu.runner.mm_encoder_manager import HostRowSlices
+
+    @functools.wraps(upstream)
+    def select(self, mm_kwargs, indices):
+        pixel_values = self._get_pixel_values_by_modality(mm_kwargs)
+        if not isinstance(pixel_values, HostRowSlices) and (
+            not indices or not pixel_values.is_cpu
+        ):
+            return upstream(self, mm_kwargs, indices)
+        grid_thw = self._get_grid_thw_by_modality(mm_kwargs)
+        if isinstance(pixel_values, HostRowSlices):
+            # A group of a split host batch (`MMEncoderManager._execute_local`).
+            parts = pixel_values.parts
+        else:
+            offsets = np.cumsum([0] + [t * h * w for t, h, w in grid_thw])
+            parts = tuple(
+                pixel_values[offsets[i] : offsets[i + 1]] for i in range(len(grid_thw))
+            )
+        modality = self.get_input_modality(mm_kwargs)
+        key = "pixel_values" if modality == "image" else "pixel_values_videos"
+        return {
+            key: HostRowSlices(tuple(parts[i] for i in indices)),
+            f"{modality}_grid_thw": [grid_thw[i] for i in indices],
+        }
+
+    return select
+
+
 # TODO(https://github.com/vllm-project/vllm/issues/74364):
 # delete this patch once vLLM's encoder replay builds Qwen3-VL's encoder
 # metadata at the budget's shapes.
 def maybe_patch_qwen3_vl_budget_inputs(
     model_config: ModelConfig | None = None,
 ) -> bool | None:
-    """Make Qwen3-VL `SupportsEncoderBudgetInputs`."""
+    """Make Qwen3-VL `SupportsEncoderBudgetInputs`, with host-batch item
+    selection."""
     if model_config is None or not _has_qwen3_vl_vision(model_config):
         return False
     from vllm.model_executor.models import qwen3_vl
@@ -297,6 +338,9 @@ def maybe_patch_qwen3_vl_budget_inputs(
     # Not `issubclass` on the Protocol: ABCMeta caches its first answer.
     if not hasattr(model_cls, "prepare_encoder_budget_inputs"):
         model_cls.prepare_encoder_budget_inputs = _prepare_encoder_budget_inputs
+        model_cls.select_encoder_cudagraph_items = _select_encoder_items(
+            model_cls.select_encoder_cudagraph_items
+        )
         logger.info(
             "Applied TPU patch: Qwen3-VL builds encoder inputs at budget shapes."
         )

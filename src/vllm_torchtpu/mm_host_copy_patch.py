@@ -73,6 +73,25 @@ def copy_bytes_(pairs: Sequence[tuple[torch.Tensor, torch.Tensor]]) -> None:
     )
 
 
+def concat_rows(
+    tensors: Sequence[torch.Tensor], *, pin_memory: bool = False
+) -> torch.Tensor:
+    """`torch.cat(tensors)` of CPU tensors of one dtype and row shape, copied
+    by `copy_bytes_`."""
+    out = tensors[0].new_empty(
+        (sum(x.shape[0] for x in tensors), *tensors[0].shape[1:]),
+        pin_memory=pin_memory,
+    )
+    flat_out = out.view(-1).view(torch.uint8)
+    pairs, offset = [], 0
+    for x in tensors:
+        flat = x.contiguous().view(-1).view(torch.uint8)
+        pairs.append((flat_out[offset : offset + flat.numel()], flat))
+        offset += flat.numel()
+    copy_bytes_(pairs)
+    return out
+
+
 def write_tensor(self: shm_tensor_arena.ShmTensorArena, t: torch.Tensor) -> int | None:
     """Copy tensor bytes into a free slot; return slot idx or None
     (caller must then fall back to the default pickle path)."""
@@ -143,18 +162,7 @@ def _flat_reduce_data(
             for x in tensors
         )
     ):
-        out = tensors[0].new_empty(
-            (sum(x.shape[0] for x in tensors), *tensors[0].shape[1:]),
-            pin_memory=pin_memory,
-        )
-        flat_out = out.view(-1).view(torch.uint8)
-        pairs, offset = [], 0
-        for x in tensors:
-            flat = x.view(-1).view(torch.uint8)
-            pairs.append((flat_out[offset : offset + flat.numel()], flat))
-            offset += flat.numel()
-        copy_bytes_(pairs)
-        return out
+        return concat_rows(tensors, pin_memory=pin_memory)
     return UPSTREAM_FLAT_REDUCE_DATA(self, batch, pin_memory=pin_memory)
 
 

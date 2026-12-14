@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for the Qwen3-VL processor patches."""
 
+import inspect
 from types import MethodType, SimpleNamespace
 
 import numpy as np
@@ -51,12 +52,15 @@ def test_budget_inputs_patch_installs_its_hooks_once(monkeypatch):
     hook = "prepare_encoder_budget_inputs"
     monkeypatch.setattr(model_cls, hook, None, raising=False)  # Restored after.
     monkeypatch.delattr(model_cls, hook)
+    select = model_cls.select_encoder_cudagraph_items
+    monkeypatch.setattr(model_cls, "select_encoder_cudagraph_items", select)
     model_config = SimpleNamespace(hf_config=Qwen3VLConfig())
     for _ in range(2):
         assert patch.maybe_patch_qwen3_vl_budget_inputs(model_config) is None
     assert (
         model_cls.prepare_encoder_budget_inputs is patch._prepare_encoder_budget_inputs
     )
+    assert model_cls.select_encoder_cudagraph_items.__wrapped__ is select
 
 
 def _processor(limits):
@@ -289,7 +293,7 @@ def test_budget_inputs_match_upstream_metadata_padded(modality, pixel_dtype):
         grid, max_frames_per_batch=max_frames_per_batch
     )
     if modality is None:
-        stand_in = got["pixel_values"]
+        (stand_in,) = got["pixel_values"].parts
         assert stand_in.shape == template["pixel_values"].shape
         assert stand_in.dtype == pixel_dtype
     else:
@@ -302,3 +306,52 @@ def test_budget_inputs_match_upstream_metadata_padded(modality, pixel_dtype):
         assert torch.equal(torch.as_tensor(got[key]), torch.as_tensor(want[key])), key
     assert got["sequence_lengths"] is None
     assert want["sequence_lengths"] is None
+
+
+@pytest.mark.parametrize("modality", ["image", "video"])
+@pytest.mark.parametrize(
+    ("device", "indices", "selected_again"),
+    [
+        ("cpu", [2, 0, 1], False),
+        ("cpu", [2, 0, 1], True),
+        ("meta", [2, 0, 1], False),
+        ("cpu", [], False),
+    ],
+)
+def test_host_item_selection_matches_upstream(
+    monkeypatch, modality, device, indices, selected_again
+):
+    """The installed selection leaves the selected items' host pixels as
+    slices, which hold upstream's concatenation in order, also for a group of
+    a split batch; device pixels and empty selections are upstream's."""
+    model_cls = qwen3_vl.Qwen3VLForConditionalGeneration
+    upstream = inspect.unwrap(model_cls.select_encoder_cudagraph_items)
+    hook = "prepare_encoder_budget_inputs"
+    monkeypatch.setattr(model_cls, hook, None, raising=False)  # Restored after.
+    monkeypatch.delattr(model_cls, hook)
+    monkeypatch.setattr(model_cls, "select_encoder_cudagraph_items", upstream)
+    patch.maybe_patch_qwen3_vl_budget_inputs(SimpleNamespace(hf_config=Qwen3VLConfig()))
+    select = model_cls.select_encoder_cudagraph_items
+    model = SimpleNamespace()
+    for name in (
+        "get_input_modality",
+        "_get_grid_thw_by_modality",
+        "_get_pixel_values_by_modality",
+    ):
+        setattr(model, name, MethodType(getattr(model_cls, name), model))
+    grid = [[1, 2, 4], [2, 4, 2], [1, 4, 4]]
+    pixels = torch.randn(sum(t * h * w for t, h, w in grid), 3).to(device)
+    pixel_key = "pixel_values" if modality == "image" else "pixel_values_videos"
+    mm_kwargs = {pixel_key: pixels, f"{modality}_grid_thw": torch.tensor(grid)}
+    want = upstream(model, mm_kwargs, indices)
+    if selected_again:
+        mm_kwargs = select(model, mm_kwargs, [0, 1, 2])
+    got = select(model, mm_kwargs, indices)
+    assert got.keys() == want.keys()
+    if device == "cpu" and indices:
+        assert torch.equal(got[pixel_key].joined(), want[pixel_key])
+    else:
+        assert isinstance(got[pixel_key], torch.Tensor)
+        assert got[pixel_key].shape == want[pixel_key].shape
+        assert got[pixel_key].device == want[pixel_key].device
+    assert got[f"{modality}_grid_thw"] == want[f"{modality}_grid_thw"]

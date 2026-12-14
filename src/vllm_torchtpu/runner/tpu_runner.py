@@ -203,6 +203,7 @@ from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
 from vllm_torchtpu.runner.mm_encoder_manager import (
     MMEncoderManager,
     SupportsAudioEncoderWarmup,
+    host_encoder_batches,
     maybe_create_mm_encoder_manager,
 )
 from vllm_torchtpu.runner.mm_video_chunking import chunked_video_encoding
@@ -4389,8 +4390,36 @@ class TPUModelRunner(GPUModelRunner):
             List of multimodal embedding tensors for inputs processed by the
             encoder.
         """
-        with chunked_video_encoding(self.model, self.model_config):
+        with (
+            chunked_video_encoding(self.model, self.model_config),
+            host_encoder_batches(self),
+        ):
             return super()._execute_mm_encoder(scheduler_output)
+
+    def _encoder_outside_budget_graphs(self) -> str | None:
+        """Why this config encodes outside the encoder's budget graphs, or
+        None."""
+        if self._dp_lockstep_enabled():
+            return "DP-coordinated encoding"
+        if (
+            self.is_multimodal_pruning_enabled
+            or self.requires_sequential_video_encoding
+        ):
+            return "the model prunes or encodes videos one by one"
+        if self.lora_config is not None:
+            return "multimodal LoRA"
+        if self.mm_budget is None:
+            return "no encoder cache budget"
+        return None
+
+    def _maybe_enable_layout_free_encoder(self, manager: MMEncoderManager) -> None:
+        """Hand the encoder its batches on the host (see `host_encoder_batches`)
+        unless this config encodes outside the budget graphs."""
+        reason = self._encoder_outside_budget_graphs() or manager.enable_host_batches()
+        if reason is None:
+            logger.info("Multimodal encoder takes host batches: pixels in chunks.")
+        else:
+            logger.info("Multimodal encoder uploads pixels per batch: %s.", reason)
 
     def _get_model_inputs(
         self,
@@ -8852,6 +8881,9 @@ class TPUModelRunner(GPUModelRunner):
                 if self.encoder_cudagraph_manager is not None:
                     self.encoder_cudagraph_manager.upload = lambda host: (
                         stage_h2d_upload(self, host)
+                    )
+                    self._maybe_enable_layout_free_encoder(
+                        self.encoder_cudagraph_manager
                     )
                     with self._precompile_timed("multimodal vision encoder"):
                         self.encoder_cudagraph_manager.precompile_vision_encoder(
