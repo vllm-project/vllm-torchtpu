@@ -16,12 +16,13 @@ and without the tuned tiles. Every fallback to the heuristic's tiles is logged
 once, except at the shapes listed as keeping the heuristic's tiles."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 import pytest
 
+from tests.kernels.experimental.batched_rpa.rpa_test_utils import on_chip
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs, wrapper
 
 
@@ -37,19 +38,6 @@ def warnings(monkeypatch):
     return seen
 
 
-def _tpu_info(chip_version=pltpu.ChipVersion.TPU_7X, mxu_column_size=256):
-    m = MagicMock()
-    m.generation = 7
-    m.chip_version = chip_version
-    m.num_lanes = 128
-    m.mxu_column_size = mxu_column_size
-    m.vmem_capacity_bytes = 64 * 1024 * 1024
-    m.fp8_ops_per_second = 2
-    m.bf16_ops_per_second = 1
-    m.num_sublanes = 8
-    return m
-
-
 def _blocks(
     total_q_tokens=4352,
     num_q_heads=32,
@@ -58,7 +46,7 @@ def _blocks(
     tuned_tiles=True,
     page_size=128,
     vmem_limit_bytes=64 * 1024 * 1024,
-    **chip,
+    device_kind="TPU7x",
 ):
     # By default the PP=8 stage geometry: 32 q heads, 2 KV heads, head_dim 256,
     # fp8 KV, page 128.
@@ -78,9 +66,7 @@ def _blocks(
         dtype_out=jnp.bfloat16,
         kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
     )
-    with patch(
-        "jax.experimental.pallas.tpu.get_tpu_info", return_value=_tpu_info(**chip)
-    ):
+    with on_chip(device_kind):
         return wrapper.calculate_block_sizes(
             model,
             serve,
@@ -132,8 +118,8 @@ def test_a_page_size_that_does_not_divide_bkv_takes_the_heuristic(warnings):
 
 def test_another_chip_takes_the_heuristic_and_logs_its_key(warnings):
     # The table was tuned on TPU7x only.
-    _, pre = _blocks(chip_version=pltpu.ChipVersion.TPU_V6E)
-    assert pre == _heuristic(chip_version=pltpu.ChipVersion.TPU_V6E)[1]
+    _, pre = _blocks(device_kind="TPU v6e")
+    assert pre == _heuristic(device_kind="TPU v6e")[1]
     assert any("no tuned prefill tiles" in w and "v6e" in w for w in warnings), warnings
 
 
@@ -167,9 +153,9 @@ def test_the_measured_decode_shapes_keep_the_heuristic_without_a_log(
 def test_a_miss_logs_once_per_shape(warnings):
     # The heuristic's tiles change with the token count; the miss line, which
     # warning_once prints once per distinct message, does not.
-    v6e = pltpu.ChipVersion.TPU_V6E
-    _, small = _blocks(total_q_tokens=256, num_q_heads=4, chip_version=v6e)
-    _, large = _blocks(total_q_tokens=4352, num_q_heads=4, chip_version=v6e)
+    v6e = "TPU v6e"
+    _, small = _blocks(total_q_tokens=256, num_q_heads=4, device_kind=v6e)
+    _, large = _blocks(total_q_tokens=4352, num_q_heads=4, device_kind=v6e)
     assert small != large
     misses = [w for w in warnings if "no tuned prefill tiles" in w]
     assert len(misses) == 2 and len(set(misses)) == 1, misses
