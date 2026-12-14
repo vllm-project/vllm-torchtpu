@@ -166,11 +166,11 @@ def test_draft_attention_impls_collects_only_the_drafts(monkeypatch):
     assert universal_adapter._draft_attention_impls(None) == set()
 
 
-@pytest.mark.parametrize("separate", [False, True], ids=["mtp", "dflash"])
-def test_export_builds_the_drafts_kernels_with_modes_off(monkeypatch, separate):
-    """load_vllm_model marks a draft's attention before building its kernels,
-    the MTP draft's or a separate DFlash/DSpark draft's, so the draft's
-    kernels run every mode off and the target's keep the target's modes."""
+def _export_with(monkeypatch, separate, initialize_kernel):
+    """load_vllm_model on CPU for a target with one attention layer and a draft
+    with one (the MTP draft, or a separate DFlash/DSpark draft), whose layers
+    share the static forward context in that order, as when exporting; every
+    loader and device step is stubbed and `initialize_kernel` replaced."""
 
     def attention_layer(impl):
         layer = object.__new__(Attention)
@@ -188,13 +188,6 @@ def test_export_builds_the_drafts_kernels_with_modes_off(monkeypatch, separate):
             "draft.layers.0.self_attn.attn": draft_attn,
         }
     )
-    built = {}
-
-    def initialize_kernel(impl, layer):
-        built[id(layer)] = native_fp8_scope.effective(
-            impl.attention_modes, impl.is_attention_draft
-        )
-
     monkeypatch.setattr(
         attention.PallasAttentionBackendImpl, "initialize_kernel", initialize_kernel
     )
@@ -219,11 +212,51 @@ def test_export_builds_the_drafts_kernels_with_modes_off(monkeypatch, separate):
     monkeypatch.setattr(
         current_platform, "update_block_size_for_backend", lambda cfg: None
     )
-
     model = universal_adapter.load_vllm_model(config, load_format="dummy")
+    return model, target_attn, draft_attn, draft
+
+
+@pytest.mark.parametrize("separate", [False, True], ids=["mtp", "dflash"])
+def test_export_builds_the_drafts_kernels_with_modes_off(monkeypatch, separate):
+    """load_vllm_model marks a draft's attention before building its kernels,
+    the MTP draft's or a separate DFlash/DSpark draft's, so the draft's
+    kernels run every mode off and the target's keep the target's modes."""
+    built = {}
+
+    def initialize_kernel(impl, layer):
+        built[id(layer)] = native_fp8_scope.effective(
+            impl.attention_modes, impl.is_attention_draft
+        )
+
+    model, target_attn, draft_attn, draft = _export_with(
+        monkeypatch, separate, initialize_kernel
+    )
 
     assert built == {id(target_attn): _MODES, id(draft_attn): native_fp8_scope.OFF}
     attr = (
         draft_model.DRAFT_MODEL_ATTR if separate else universal_adapter.MTP_DRAFT_ATTR
     )
     assert getattr(model, attr) is draft
+
+
+@pytest.mark.parametrize("separate", [False, True], ids=["mtp", "dflash"])
+def test_a_failing_target_kernel_leaves_the_draft_marked(monkeypatch, separate):
+    """The export swallows a kernel that fails to build at load (the kernel is
+    then built at the first forward). A target layer comes before the draft's
+    in the static forward context, so when its kernel fails here, the draft's
+    layer must already be marked: its kernel, built later, runs every mode
+    off."""
+    built = []
+
+    def initialize_kernel(impl, layer):
+        built.append(id(layer))
+        if not impl.is_attention_draft:
+            raise RuntimeError("the target's kernel fails to build")
+
+    _, target_attn, draft_attn, _ = _export_with(
+        monkeypatch, separate, initialize_kernel
+    )
+
+    assert built == [id(target_attn)]
+    assert draft_attn.impl.is_attention_draft is True
+    assert target_attn.impl.is_attention_draft is False

@@ -493,14 +493,20 @@ def load_vllm_model(vllm_config: Any, *, load_format: str) -> nn.Module:
                 draft_impls = _draft_attention_impls(draft) | _draft_attention_impls(
                     separate_draft
                 )
+                pallas_layers = []
                 for attn_layer in layers.values():
                     if isinstance(attn_layer, AttentionLayerBase):
                         impl = getattr(attn_layer, "impl", None)
                         if isinstance(impl, PallasAttentionBackendImpl):
-                            # As in serving, the draft's attention runs with
-                            # every reduced-precision mode off.
-                            impl.is_attention_draft = id(impl) in draft_impls
-                            impl.initialize_kernel(attn_layer)  # type: ignore[arg-type]
+                            pallas_layers.append((attn_layer, impl))
+                # As in serving, the draft's attention runs with every
+                # reduced-precision mode off. Every layer is marked before any
+                # kernel is built, so a target layer whose kernel fails here
+                # cannot leave a draft layer unmarked.
+                for _, impl in pallas_layers:
+                    impl.is_attention_draft = id(impl) in draft_impls
+                for attn_layer, impl in pallas_layers:
+                    impl.initialize_kernel(attn_layer)  # type: ignore[arg-type]
 
             model._export_tpu_mesh = mesh  # type: ignore[attr-defined]
             if draft is not None:
