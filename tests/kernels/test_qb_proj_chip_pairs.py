@@ -167,3 +167,17 @@ def test_matches_fp8_skinny_bit_for_bit(rows):
     half = N // 2
     swapped = np.concatenate([got[:, :, half:], got[:, :, :half]], axis=2)
     assert not np.array_equal(swapped, want)
+
+
+@pytest.mark.parametrize("tokens,padded", [(1, 8), (4, 8), (5, 8), (8, 8), (9, 16)])
+def test_pad_rows_helpers(tokens, padded):
+    """TPU_DECODE_QB_PAIRS_PAD_ROWS: rows round up to a multiple of 8 with zero
+    rows appended, and the decode min-tokens gate drops to 4 (0 stays 0)."""
+    assert absorb_q.qb_pairs_pad_rows(tokens) == padded
+    x = jnp.ones((tokens, 16), jnp.bfloat16)
+    got = np.asarray(absorb_q.pad_rows_for_qb_pairs(x), np.float32)
+    assert got.shape == (padded, 16)
+    assert (got[:tokens] == 1).all() and (got[tokens:] == 0).all()
+    assert absorb_q.qb_pairs_decode_min_tokens(0) == 0
+    assert absorb_q.qb_pairs_decode_min_tokens(8) == 4
+    assert absorb_q.qb_pairs_decode_min_tokens(2) == 2
