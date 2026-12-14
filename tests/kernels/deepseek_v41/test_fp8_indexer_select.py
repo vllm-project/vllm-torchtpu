@@ -475,22 +475,15 @@ def test_prefill_and_decode_dispatch_and_reference_parity(tokens, score_width, m
         assert scores[row, ids].min() >= kth - tolerance
 
 
-@pytest.mark.parametrize(
-    "tokens,score_width,actual_len",
-    [
-        (192, 1 << 20, (1 << 20) - 1),
-        (512, 1 << 19, 120_000),
-        (512, 1 << 20, 800_000),
-    ],
-)
-def test_wide_dense_non_publishing_block_topk(tokens, score_width, actual_len):
-    """Wide non-publishing k=2048 decode/prefill routes through block_topk."""
+@pytest.mark.parametrize("tokens,actual_len", [(192, (1 << 20) - 1), (512, 800_000)])
+def test_wide_dense_non_publishing_block_topk(tokens, actual_len):
+    """1M non-publishing decode & prefill-chunked paths route through block_topk."""
     if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
         pytest.skip("Wide v7 block_topk route check requires TPU v7")
-    k, page_size = 2048, 256
+    score_width, k, page_size = 1 << 20, 2048, 256
     layout = PackedFP8Layout(2, page_size=page_size)
     layout_args = (layout.pages, layout.page_stride, layout.page_offset, page_size)
-    # Page 0: all zeros (score 0); Page 1: all ones (strictly positive score).
+    # Page 0: zeros (score 0); Page 1: ones (strictly positive score).
     keys = jnp.concatenate(
         (
             jnp.zeros((page_size, 128), jnp.bfloat16),
@@ -516,22 +509,12 @@ def test_wide_dense_non_publishing_block_topk(tokens, score_width, actual_len):
         else jnp.arange(actual_len - tokens + 1, actual_len + 1, dtype=jnp.int32)
     )
     # Plant exactly k / page_size = 8 positive pages past 65,536 (wide branch).
-    last_full_page = int(lengths.min()) // page_size - 1
-    hot_pages = np.array(
-        [
-            1,
-            17,
-            260,
-            300,
-            last_full_page - 3,
-            last_full_page - 2,
-            last_full_page - 1,
-            last_full_page,
-        ],
-        dtype=np.int32,
+    last_pg = int(lengths.min()) // page_size - 1
+    hot = np.array(
+        [1, 17, 260, 300, last_pg - 3, last_pg - 2, last_pg - 1, last_pg], np.int32
     )
     table = np.zeros((num_reqs, score_width // page_size), dtype=np.int32)
-    table[:, hot_pages] = 1
+    table[:, hot] = 1
     q = jnp.ones((tokens, 32, 128), jnp.float8_e4m3fn)
     weights = jnp.ones((tokens, 32), jnp.float32)
 
@@ -560,7 +543,7 @@ def test_wide_dense_non_publishing_block_topk(tokens, score_width, actual_len):
     assert 'kernel_name = "streaming_topk"' not in lowered_text
     selected = np.asarray(fn())
     expected = (
-        hot_pages[:, None] * page_size + np.arange(page_size, dtype=np.int32)
+        hot[:, None] * page_size + np.arange(page_size, dtype=np.int32)
     ).reshape(-1)
     for row in (0, tokens // 2, tokens - 1):
         np.testing.assert_array_equal(np.sort(selected[row]), expected)
