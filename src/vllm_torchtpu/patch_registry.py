@@ -146,6 +146,11 @@ PATCHES = (
         "vllm_torchtpu.core.compact_sched_output:install_compact_sched_output",
         _ENGINE,
     ),
+    # No-op unless VLLM_TPU_KV_LOAD_STARTS_PER_STEP.
+    Patch(
+        "vllm_torchtpu.core.kv_load_pacing:apply_engine_core_pacing",
+        ("engine_core",),
+    ),
     Patch("vllm_torchtpu.layers.adapter.vision_attention", _ACTIVE),
     # Out-of-tree FP32 rotary embedding (CUDA numerics). Must be registered
     # before any RotaryEmbedding is constructed at model load.

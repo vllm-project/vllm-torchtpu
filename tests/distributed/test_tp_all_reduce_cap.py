@@ -113,3 +113,185 @@ def test_qar_layout_from_abstract_device_ids():
         nxt = devs[tab[par.qar.CW_NEXT, i]]
         assert nxt.core_on_chip == d.core_on_chip
         assert sum(abs(a - b) for a, b in zip(nxt.coords, d.coords)) == 1
+
+
+def test_ring_layout_table_independent_of_qrs_tab():
+    """`ring_layout_table` builds the 8-core ring table without TPU_MINIMAX_M3_SP_QRS
+    and refuses non-rank-ordered, missing-mesh, or non-8-rank records."""
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    import numpy as np
+
+    class _Dev:
+        def __init__(self, i):
+            self.id = i
+
+    class _Mesh:
+        devices = np.array([_Dev(i) for i in range(8)], dtype=object)
+
+    mesh = _Mesh()
+    armed = par._Armed(
+        ranks=tuple(range(8)),
+        op=None,
+        rank=None,
+        rank_ordered=True,
+        qrs_tab=None,
+        mesh=mesh,
+    )
+    tab = par.ring_layout_table(armed)
+    assert tab is not None
+    assert tab.shape == (6, 8)
+    expected = par.qrs.layout_table(par._qar_devices(mesh))
+    assert np.array_equal(tab, expected)
+
+    # Existing qrs_tab is reused directly.
+    sentinel = np.zeros((6, 8), dtype=np.int32)
+    armed_with_qrs = par._Armed(
+        ranks=tuple(range(8)),
+        op=None,
+        rank=None,
+        rank_ordered=True,
+        qrs_tab=sentinel,
+        mesh=mesh,
+    )
+    assert par.ring_layout_table(armed_with_qrs) is sentinel
+
+    # Guard rejections: non-rank-ordered, missing mesh, non-8-rank TP group.
+    assert (
+        par.ring_layout_table(
+            par._Armed(
+                ranks=tuple(range(8)),
+                op=None,
+                rank=None,
+                rank_ordered=False,
+                mesh=mesh,
+            )
+        )
+        is None
+    )
+    assert (
+        par.ring_layout_table(
+            par._Armed(
+                ranks=tuple(range(8)),
+                op=None,
+                rank=None,
+                rank_ordered=True,
+                mesh=None,
+            )
+        )
+        is None
+    )
+    assert (
+        par.ring_layout_table(
+            par._Armed(
+                ranks=tuple(range(4)),
+                op=None,
+                rank=None,
+                rank_ordered=True,
+                mesh=mesh,
+            )
+        )
+        is None
+    )
+
+
+def test_compliant_env_defaults(monkeypatch):
+    """Non-compliant lossy/int8 collective and one-row synthetic shortcuts
+    must default off."""
+    from vllm_torchtpu import envs
+
+    checked = {
+        "TPU_MINIMAX_M3_SP_FP4_GATHER": False,
+        "TPU_MINIMAX_M3_COMBINE_RS": False,
+        "TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS": 0,
+        "TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY": False,
+        "TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER": True,
+        "TPU_TP_QAR_MIN_TOKENS": 0,
+        "TPU_MINIMAX_M3_SP_QRS": False,
+        "TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE": "",
+    }
+    for key in checked:
+        monkeypatch.delenv(key, raising=False)
+    for key, want in checked.items():
+        assert getattr(envs, key) == want, f"{key} default changed"
+
+
+def test_sp_ag_qkv_arms_without_sp_qrs(monkeypatch):
+    """`sp_ag_qkv.arm` uses `pallas_all_reduce.ring_layout_table` so it still
+    arms when TPU_MINIMAX_M3_SP_QRS=0 (qrs_tab=None), and skips when not
+    rank-ordered."""
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    sp_ag_qkv = pytest.importorskip("vllm_torchtpu.models.minimax_m3.sp_ag_qkv")
+    attn_mod = pytest.importorskip("vllm_torchtpu.models.minimax_m3.attention")
+    quant = pytest.importorskip("vllm_torchtpu.models.minimax_m3.quant")
+    import types
+
+    import numpy as np
+    import torch
+
+    class _Dev:
+        def __init__(self, i):
+            self.id = i
+
+    class _Mesh:
+        devices = np.array([_Dev(i) for i in range(8)], dtype=object)
+
+    class _FakeAttn(attn_mod.MiniMaxM3SparseAttention):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.q_size = 512
+            self.qkv_proj = types.SimpleNamespace(
+                quant_method=quant.MiniMaxM3Mxfp8LinearMethod(True),
+                weight=torch.empty((6144, 1024), dtype=torch.float8_e4m3fn),
+            )
+
+    model = torch.nn.Sequential(_FakeAttn())
+    fake_tp = types.SimpleNamespace(
+        ranks=list(range(8)), world_size=8, cpu_group=object()
+    )
+    monkeypatch.setattr(sp_ag_qkv, "get_tp_group", lambda: fake_tp)
+    monkeypatch.setattr(sp_ag_qkv, "_OPS", {})
+    monkeypatch.setattr(sp_ag_qkv.sp_o_proj, "local_weight", lambda lin: lin.weight)
+    monkeypatch.setenv("TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS", "3072")
+    monkeypatch.setenv("TPU_MINIMAX_M3_SP_E4M3_QKV", "1")
+    monkeypatch.setenv("TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER", "1")
+
+    built_tabs = []
+    monkeypatch.setattr(
+        sp_ag_qkv,
+        "_make_op",
+        lambda mesh, widths, tab: built_tabs.append((widths, tab)) or object(),
+    )
+    monkeypatch.setattr(sp_ag_qkv, "_selftest", lambda *a, **kw: 0.0)
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda dst, obj, group=None: dst.__setitem__(slice(None), [obj] * len(dst)),
+    )
+
+    mesh = _Mesh()
+    # qrs_tab is None (SP_QRS=0) but rank_ordered=True on 8 ranks -> arms!
+    armed = par._Armed(
+        ranks=tuple(range(8)),
+        op=None,
+        rank=torch.zeros((1, 1), dtype=torch.int32),
+        rank_ordered=True,
+        qrs_tab=None,
+        mesh=mesh,
+    )
+    monkeypatch.setattr(par, "armed_for", lambda ranks: armed)
+    assert sp_ag_qkv.arm(model) == 1
+    assert len(built_tabs) == 2
+    assert all(tab.shape == (6, 8) for _, tab in built_tabs)
+
+    # Not rank-ordered -> refuses to arm.
+    monkeypatch.setattr(sp_ag_qkv, "_OPS", {})
+    armed_unordered = par._Armed(
+        ranks=tuple(range(8)),
+        op=None,
+        rank=torch.zeros((1, 1), dtype=torch.int32),
+        rank_ordered=False,
+        qrs_tab=None,
+        mesh=mesh,
+    )
+    monkeypatch.setattr(par, "armed_for", lambda ranks: armed_unordered)
+    assert sp_ag_qkv.arm(model) == 0

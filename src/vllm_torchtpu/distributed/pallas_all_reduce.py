@@ -1271,6 +1271,21 @@ def qrs_armed_for(ranks, rows: int, hidden: int) -> _Armed | None:
     return armed
 
 
+def ring_layout_table(armed: _Armed) -> np.ndarray | None:
+    """The 8-core 2x2x1 ring layout table (`qar_reduce_scatter.layout_table`)
+    over `armed.mesh`, independent of whether TPU_MINIMAX_M3_SP_QRS is on, for
+    collectives that reuse that ring (models/minimax_m3/sp_ag_qkv.py)."""
+    if armed.mesh is None or not armed.rank_ordered or len(armed.ranks) != 8:
+        return None
+    if armed.qrs_tab is not None:
+        return armed.qrs_tab
+    try:
+        return qrs.layout_table(_qar_devices(armed.mesh))
+    except ValueError as e:
+        logger.warning("tp_ring_layout_table: unavailable: %s", e)
+        return None
+
+
 def draft_reduce_body(armed: _Armed):
     """`reduce_body` of the draft op (`_make_draft_op`): no int8 payload
     modes, the RH kernel in `draft_rh_mode`, cost estimates as the draft op

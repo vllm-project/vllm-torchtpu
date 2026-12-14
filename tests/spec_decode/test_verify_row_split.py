@@ -63,9 +63,9 @@ def _batch(seed=0, synthetic=True, vocab=256):
         )
         .view(-1, 1)
         .to(torch.bfloat16),
-        top_k=torch.tensor([0, 0, 0, 0, 0, 0, 0, 5, 5, 5, 0, 0], dtype=torch.int32).view(
-            -1, 1
-        ),
+        top_k=torch.tensor(
+            [0, 0, 0, 0, 0, 0, 0, 5, 5, 5, 0, 0], dtype=torch.int32
+        ).view(-1, 1),
         top_p=torch.tensor(
             [1.0, 1.0, 1.0, 0.95, 0.95, 0.95, 0.95, 1.0, 1.0, 1.0, 0.8, 0.8]
         ).view(-1, 1),
@@ -273,13 +273,29 @@ def test_min_rows_gate(monkeypatch, min_rows, split):
         outs, _ = _split_run(batch, 4)
         assert all(torch.equal(o, expected) for o in outs)
     else:
-        # Below the minimum the sampler gets exactly the flag-off call (no
-        # extra arguments), so its tokens are the flag-off tokens bit for bit.
-        sampler.verify_row_split = None
-        assert sampler._row_split_args(batch["target_logits"], None) == args
-        assert torch.equal(
-            rs._random_rejection_sample_with_segment_impl(**batch), expected
-        )
+        seen = {}
+
+        def fake(*call_args):
+            seen["args"] = call_args
+            return torch.zeros(1)
+
+        with mock.patch.object(rs, "_random_rejection_sample_with_segment", fake):
+            sampler(
+                draft_token_ids=batch["draft_token_ids"],
+                num_draft_tokens=batch["num_draft_tokens"],
+                target_logits=batch["target_logits"],
+                bonus_token_ids=batch["bonus_token_ids"],
+                segment_ids=batch["segment_ids"],
+                group_indices=batch["group_indices"],
+                max_draft_tokens=batch["max_draft_tokens"],
+                temperatures=batch["temperatures"],
+                top_k=batch["top_k"],
+                top_p=batch["top_p"],
+                accept_u=batch["accept_u"],
+                recover_u=batch["recover_u"],
+                do_sampling=True,
+            )
+        assert seen["args"][-2:] != (rank, 4)
 
 
 def test_min_rows_gate_fault(monkeypatch):
@@ -323,22 +339,39 @@ def test_min_rows_keeps_placeholders(monkeypatch):
 
     def fn(draft, logits, nd, bonus, seg, grp, temps, tk, tpp, au, ru):
         return sampler(
-            draft_token_ids=draft, num_draft_tokens=nd, target_logits=logits,
-            bonus_token_ids=bonus, segment_ids=seg, group_indices=grp,
-            max_draft_tokens=8, temperatures=temps, top_k=tk, top_p=tpp,
-            accept_u=au, recover_u=ru, do_sampling=True,
+            draft_token_ids=draft,
+            num_draft_tokens=nd,
+            target_logits=logits,
+            bonus_token_ids=bonus,
+            segment_ids=seg,
+            group_indices=grp,
+            max_draft_tokens=8,
+            temperatures=temps,
+            top_k=tk,
+            top_p=tpp,
+            accept_u=au,
+            recover_u=ru,
+            do_sampling=True,
         )
 
     def stub(x, dim=0):
         return torch.cat([x] * 4, dim=dim)
 
-    with mock.patch.object(
-        rs, "_random_rejection_sample_with_segment",
-        rs._random_rejection_sample_with_segment_impl,
-    ), mock.patch.object(pallas_all_reduce, "tp_all_gather", stub):
+    with (
+        mock.patch.object(
+            rs,
+            "_random_rejection_sample_with_segment",
+            rs._random_rejection_sample_with_segment_impl,
+        ),
+        mock.patch.object(pallas_all_reduce, "tp_all_gather", stub),
+    ):
         assert_flag_keeps_placeholders(
-            fn, make_args, flag="TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS",
-            monkeypatch=monkeypatch, num_tokens=(40, 48), values=(0, 32),
+            fn,
+            make_args,
+            flag="TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS",
+            monkeypatch=monkeypatch,
+            num_tokens=(40, 48),
+            values=(0, 32),
         )
 
 

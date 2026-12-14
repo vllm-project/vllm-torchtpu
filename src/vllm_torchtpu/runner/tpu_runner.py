@@ -5947,8 +5947,23 @@ class TPUModelRunner(GPUModelRunner):
             self._sampler_topk_candidates(cur_start_idx, cur_end_idx, grammar_output),
             self._sampler_applies_topk_topp(),
             self._sampler_applies_top_k(),
+            *self._keyed_row_split_args(target_logits),
         )
         return out
+
+    def _keyed_row_split_args(
+        self, target_logits: torch.Tensor
+    ) -> tuple[torch.Tensor, int] | tuple[()]:
+        """TPU_SAMPLER_KEYED_ROW_SPLIT: the rejection sampler's row split
+        (`RejectionSampler._row_split_args`) for `random_rejection_sample_keyed`;
+        no extra arguments when off."""
+        assert self.rejection_sampler is not None
+        if not envs.TPU_SAMPLER_KEYED_ROW_SPLIT:
+            return ()
+        split = self.rejection_sampler._row_split_args(target_logits, None)
+        if split:
+            self._log_spec_glue_once("TPU_SAMPLER_KEYED_ROW_SPLIT")
+        return split
 
     @_pp_step
     def sample_tokens(
@@ -6619,7 +6634,8 @@ class TPUModelRunner(GPUModelRunner):
         if envs.TPU_SPEC_VERIFY_ROW_SPLIT and envs.TPU_SPEC_VERIFY_ROW_SPLIT_SLICE:
             from vllm_torchtpu.layers.adapter.sample import rejection_sampler
 
-            rejection_sampler.arm_row_block_slice()  # eager: Dynamo cannot build a jax_op
+            # Eager: Dynamo cannot build a jax_op inside a traced function.
+            rejection_sampler.arm_row_block_slice()
             logger.info(
                 "TPU_SPEC_VERIFY_ROW_SPLIT_SLICE=1: row-split verify slices its "
                 "[rows, vocab] block with one dynamic slice."
@@ -8325,6 +8341,7 @@ class TPUModelRunner(GPUModelRunner):
                 topk_candidates,
                 apply_topk_topp,
                 apply_top_k,
+                *self._keyed_row_split_args(target_logits),
             )
             synchronize_tensors(out)
 

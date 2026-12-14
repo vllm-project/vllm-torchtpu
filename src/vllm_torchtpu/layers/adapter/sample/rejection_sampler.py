@@ -256,7 +256,6 @@ class RejectionSampler:
             self.synthetic_mode,
         )
 
-
     def _row_split_args(
         self, target_logits: torch.Tensor, draft_probs: torch.Tensor | None
     ) -> tuple[torch.Tensor, int] | tuple[()]:
@@ -288,9 +287,13 @@ class RejectionSampler:
             if (rows, tp) not in _ROW_SPLIT_LOGGED:
                 _ROW_SPLIT_LOGGED.add((rows, tp))
                 logger.warning(
-                    "TPU_SPEC_VERIFY_ROW_SPLIT=1: %d verify rows x vocab %d split over %d TP "
-                    "ranks (%d rows each, total computed rows %d)",
-                    rows, int(target_logits.shape[-1]), tp, rows // tp, rows,
+                    "TPU_SPEC_VERIFY_ROW_SPLIT=1: %d verify rows x vocab %d "
+                    "split over %d TP ranks (%d rows each, total computed rows %d)",
+                    rows,
+                    int(target_logits.shape[-1]),
+                    tp,
+                    rows // tp,
+                    rows,
                 )
         return split
 
@@ -998,7 +1001,11 @@ def _verify_rows_block(
     temps = _rank_rows(temperatures, rank, per_rank)
     row_top_k = _rank_rows(top_k, rank, per_rank)
     row_top_p = _rank_rows(top_p, rank, per_rank)
-    u = _rank_vocab_rows(recover_u, rank, per_rank)
+    u = (
+        _rank_vocab_rows(recover_u, rank, per_rank)
+        if recover_u.ndim > 1
+        else _rank_rows(recover_u, rank, per_rank)
+    )
     argmax = torch.argmax(logits, dim=-1).to(torch.int32)
     probs = _target_probs(
         logits, temps, row_top_k, row_top_p, topk_candidates, apply_topk_topp,
@@ -1806,14 +1813,21 @@ def _random_rejection_sample_keyed_impl(
     topk_candidates: int = 0,
     apply_topk_topp: bool = True,
     apply_top_k: bool = True,
+    row_split_rank: torch.Tensor | None = None,
+    row_split_tp: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The non-greedy verify of `tpu_runner._sample_spec_verify_chunk` --
     the bonus sample (`sample_bonus`) and `_random_rejection_sample_with_
     segment` -- in one program, every uniform keyed from ``rng_counter``
     (bonus, accept, recover streams) instead of three eager draws. The
     per-request params are expanded to the verify rows in-graph. Also
-    returns the advanced counter."""
-    num_rows, vocab = target_logits.shape
+    returns the advanced counter.
+
+    ``row_split_rank``/``row_split_tp`` (TPU_SAMPLER_KEYED_ROW_SPLIT): the
+    rejection sampler's TPU_SPEC_VERIFY_ROW_SPLIT, each rank on its block of
+    the verify rows. The recover keys are per global row, so a block slices
+    exactly its rows' keys and the tokens equal the unsplit keyed verify's."""
+    num_rows = draft_token_ids.shape[0]
     bonus_u = keyed_uniform(
         stream_keys(rng_counter, bonus_logits.shape[0], STREAM_BONUS),
         bonus_logits.shape[-1],
@@ -1849,6 +1863,8 @@ def _random_rejection_sample_keyed_impl(
         apply_topk_topp,
         None,
         apply_top_k,
+        row_split_rank,
+        row_split_tp,
     )
     return out, rng_counter + 1
 
