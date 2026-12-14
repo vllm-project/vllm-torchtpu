@@ -200,6 +200,14 @@ class SharedFeatures:
     # not ask for it shows no step-time regression.
     zero_padded_seq_lens: bool = False
 
+    # Runner: reuse a metadata walk's previous packed block-table upload while
+    # its bytes repeat (_stage_block_tables).
+    # Off by default: it keeps one more device copy of the packed tables per
+    # walk (HBM). TODO(DRZDONG): make it the default and remove this field
+    # once a TPU run of a model that does not ask for it shows no HBM or
+    # step-time regression.
+    block_table_upload_reuse: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
