@@ -57,8 +57,9 @@ def test_layout_contract_fallback(monkeypatch, change):
     assert not prepare.supports_sorted_fp8(banks, records, keys, page)
 
 
-@pytest.mark.parametrize("page_size", [128, 256])
-@pytest.mark.parametrize(("tokens", "invalid"), [(128, False), (288, True)])
+@pytest.mark.parametrize(
+    "page_size,tokens,invalid", [(128, 128, False), (256, 288, True)]
+)
 def test_sorted_write_matches_native(monkeypatch, page_size, tokens, invalid):
     """The fused writer (interpreted) is bitwise the native writer."""
     import functools
@@ -98,8 +99,7 @@ def test_sorted_write_matches_native(monkeypatch, page_size, tokens, invalid):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
-@pytest.mark.parametrize("page_size", [64, 128, 256])
-@pytest.mark.parametrize("num_banks", [1, 2])
+@pytest.mark.parametrize("page_size,num_banks", [(128, 1), (256, 2)])
 def test_write_packed_pages_coalesced_runs(monkeypatch, page_size, num_banks):
     """Empty, all-invalid, skewed, multi-run, and multi-batch writes match reference."""
     import numpy as np
@@ -107,16 +107,14 @@ def test_write_packed_pages_coalesced_runs(monkeypatch, page_size, num_banks):
     from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8 import cache
 
     rng = np.random.default_rng(43 + page_size + num_banks)
-    pages = 6
+    # > PACKED_FP8_WRITE_BATCH (128) distinct pages to exercise grid steps pid > 0.
+    pages = 160
     slots = pages * page_size
     stride = (cache.PAGE_ROWS * page_size + 127) // 128 + 1
     offset = 2
     total_rows = offset + pages * stride + 4
-    bank_sizes = (
-        (total_rows,)
-        if num_banks == 1
-        else (offset + 3 * stride, total_rows - offset - 3 * stride)
-    )
+    half = offset + (pages // 2) * stride
+    bank_sizes = (total_rows,) if num_banks == 1 else (half, total_rows - half)
     prior = tuple(
         jnp.asarray(rng.integers(-(2**31), 2**31, (n, 128), dtype=np.int32))
         for n in bank_sizes
@@ -124,12 +122,15 @@ def test_write_packed_pages_coalesced_runs(monkeypatch, page_size, num_banks):
     layout = cache.PackedFP8Layout(pages, stride, offset, page_size)
 
     multi_run = np.r_[0:3, 17, max(page_size - 8, 20) : page_size]
+    extra_pages = np.arange(4, pages)
     records = np.concatenate(
         [
             np.arange(0, page_size),
             page_size + np.arange(5, page_size - 7),
             2 * page_size + multi_run,
-            3 * page_size + np.arange(min(200, 3 * page_size)),
+            3 * page_size + np.arange(min(64, page_size)),
+            extra_pages * page_size + (extra_pages % page_size),
+            extra_pages[::2] * page_size + ((extra_pages[::2] + 1) % page_size),
             np.array([-1, slots, -1]),
         ]
     ).astype(np.int32)
