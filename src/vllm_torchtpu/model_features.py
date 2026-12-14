@@ -53,6 +53,16 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Runner: when no running request sets top-k, `sample_from_logits` runs
+    # top-p only (`apply_top_k_top_p(apply_top_k=False)`), without the top-k
+    # bisection whose result every row then discards (top_k 0). Same tokens;
+    # one more sampler graph per batch bucket, warmed with the others.
+    # Off by default: the extra graph adds warm-up time and memory for every
+    # model, and it has only been measured on MiniMax M3.
+    # TODO(DRZDONG): default once a second model shows no change in p90 E2EL
+    # and TPS with it on; then the field is removed.
+    sampler_top_p_only: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

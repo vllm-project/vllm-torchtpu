@@ -462,6 +462,7 @@ def _make_sample_runner(
         TPUModelRunner._distributed_sampling_step_eligible,
         TPUModelRunner._apply_temperature,
         TPUModelRunner._sampler_applies_topk_topp,
+        TPUModelRunner._sampler_applies_top_k,
         TPUModelRunner._modify_prev_results,
         TPUModelRunner._update_placeholder,
         TPUModelRunner._sync_replicated_drafts_across_tp,
