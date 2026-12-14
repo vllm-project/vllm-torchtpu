@@ -174,6 +174,15 @@ class SharedFeatures:
     # regression.
     host_token_lists: bool = False
 
+    # Runner: copy sampled tokens into a ring of preallocated pinned host
+    # buffers instead of a fresh pageable tensor each step.
+    # Off by default: TpuPlatform reports no pinned memory, so this relies on
+    # the torch_tpu host allocator; no TPU CI test runs it yet.
+    # TODO(DRZDONG): make it the default and remove this field once a TPU CI
+    # test runs from_device_chunks with it on and a same-rig TPU run shows no
+    # regression.
+    pinned_token_copy: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

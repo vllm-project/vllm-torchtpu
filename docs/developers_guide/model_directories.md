@@ -227,6 +227,7 @@ path it takes without the field.
 | `seed_copies_late` | The chunk's mamba seed copies, read-offset resets and input-staging fence are issued right before the forward (`stage_seed_copies_late`). | Hybrid (mamba) models; the forward's inputs are unchanged. |
 | `extract_after_forward` | The verified-draft gather is enqueued after the target forward is launched. | Async spec decode only; only the rejection sampler reads the drafts. |
 | `host_token_lists` | Per-request sampled-token lists are built in plain Python (`valid_token_lists`) instead of four torch CPU ops. | Not timed at large batch sizes. |
+| `pinned_token_copy` | A one-chunk step's sampled tokens are copied into a ring of 8 preallocated pinned host buffers per shape and dtype. | One-chunk steps only; relies on the torch_tpu host allocator for pinned memory. |
 
 ## Order and overrides
 
