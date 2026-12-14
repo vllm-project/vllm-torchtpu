@@ -895,10 +895,11 @@ def ragged_paged_attention(
             without prepare_outputs, slicing or reshaping.
         native_fp8: Which DECODE matmuls run natively in the fp8 KV dtype, and
             how each operand is scaled (`configs.NativeFp8`). Needs an fp8
-            SEQ_ALONG_LANE KV cache with static scales, and a chip with the
-            fp8 matmul of the KV dtype (v6e has e5m2 x e5m2 only). Defaults
-            to every operand off. On TPU7x, at 4 q / 1 KV head of 256 with an
-            e4m3 cache and 4-token verify windows, against an f32 reference
+            SEQ_ALONG_LANE KV cache with static scales (float8_e4m3fn for a
+            STATIC operand), and a chip with the fp8 matmul of the KV dtype
+            (v6e has e5m2 x e5m2 only). Defaults to every operand off. On
+            TPU7x, at 4 q / 1 KV head of 256 with an e4m3 cache and 4-token
+            verify windows, against an f32 reference
             (relative L2 error) and in the time of one decode call at
             64 requests of 33,000 to 39,111 tokens:
             every operand off (the dequantizing kernel) 0.018, 0.598 ms;
@@ -906,7 +907,8 @@ def ragged_paged_attention(
             ROW QK and PV 0.073, 0.604 ms; STATIC PV 0.021, 0.597 ms;
             STATIC QK 0.080, 0.597 ms; STATIC QK and PV 0.080, 0.599 ms.
         native_fp8_prefill: The same for the PREFILL and MIXED kernels (ROW
-            or STATIC operands). Defaults to every operand off.
+            or STATIC operands), with a float8_e4m3fn KV cache for every
+            operand. Defaults to every operand off.
         decode_exp2: Run the DECODE softmax in base 2; see
             `configs.ServingConfigs.decode_exp2`. Not applied with
             return_lse or soft_cap. Defaults to False.
