@@ -82,8 +82,8 @@ if [ -z "${CANARY_LEG}" ]; then
   fi
 fi
 
-# bootstrap.py resolves build eligibility and PR trust once and publishes only
-# 'main' or 'pr-<num>' to CI_IMAGE_MARKER_PREFIX meta-data.
+# bootstrap.py resolves build eligibility once and publishes 'main' to
+# CI_IMAGE_MARKER_PREFIX meta-data.
 MARKER_PREFIX="$(buildkite-agent meta-data get "CI_IMAGE_MARKER_PREFIX" --default "")"
 
 # Verify COMMIT_HASH is an ancestor of refs/remotes/origin/main when the
@@ -132,12 +132,11 @@ publish_ci_marker_tag() {
   if [[ ! "${COMMIT_HASH}" =~ ^[0-9a-f]{40}$ ]]; then
     return 0
   fi
-  if [[ "${MARKER_PREFIX}" == "main" ]]; then
-    is_origin_main_ancestor || return 0
-  elif [[ ! "${MARKER_PREFIX}" =~ ^pr-[1-9][0-9]*$ ]]; then
+  if [[ "${MARKER_PREFIX}" != "main" ]]; then
     echo "WARNING: Ignoring invalid CI_IMAGE_MARKER_PREFIX '${MARKER_PREFIX}'." >&2
     return 0
   fi
+  is_origin_main_ancestor || return 0
 
   local marker_tag="${IMAGE_REPO}:${MARKER_PREFIX}-${BASE_TAG}"
   if [[ "${CI_IMAGE_REBUILD:-0}" != "1" ]] \
@@ -153,13 +152,6 @@ publish_ci_marker_tag() {
       -t "${marker_tag}" \
       "${BASE_IMAGE_TAG}"; then
     echo "WARNING: Failed to publish CI marker tag ${marker_tag}; continuing build." >&2
-    if command -v buildkite-agent >/dev/null 2>&1; then
-      buildkite-agent annotate \
-        --style warning \
-        --context "ubench-marker-tag${IMAGE_SUFFIX}" \
-        "Failed to publish CI marker tag \`${marker_tag}\` from \`${BASE_IMAGE_TAG}\`; continuing build." \
-        || true
-    fi
   fi
 }
 

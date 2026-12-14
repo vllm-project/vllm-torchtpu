@@ -64,8 +64,6 @@ elif args[:3] == ["meta-data", "get", "CI_IMAGE_MARKER_PREFIX"]:
     meta_marker_prefix = {meta_marker_prefix!r}
     if meta_marker_prefix:
         print(meta_marker_prefix)
-elif args[:1] == ["annotate"]:
-    sys.exit({annotate_rc})
 """
 
 _DOCKER_BODY = """
@@ -274,7 +272,6 @@ class TestSetupDockerEnv(unittest.TestCase):
         pull_rc: int = 0,
         buildx_inspect_rc: int = 1,
         buildx_rc: int = 0,
-        annotate_rc: int = 0,
         extra_env: Mapping[str, str | None] | None = None,
         setup_repo: Callable[[pathlib.Path], dict[str, str]] | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
@@ -298,7 +295,6 @@ class TestSetupDockerEnv(unittest.TestCase):
                 _AGENT_BODY.format(
                     meta_leg=meta_leg,
                     meta_marker_prefix=meta_marker_prefix,
-                    annotate_rc=annotate_rc,
                 ),
             )
             _write_stub(
@@ -666,40 +662,14 @@ class TestSetupDockerEnv(unittest.TestCase):
                     _meta_sets(calls), [(f"CI_IMAGE_TAG{suffix}", base_image)]
                 )
 
-    def test_pr_marker_prefix_publishes_pr_marker_tag(self) -> None:
+    def test_existing_marker_tag_skips_retag(self) -> None:
         for target, suffix in (("dev", ""), ("prod", "-prod")):
             with self.subTest(target=target):
                 base_tag = f"{_FULL_COMMIT}-vllmsha123{suffix}"
                 base_image = f"{_IMAGE_REPO}:{base_tag}"
                 proc, calls = self._run(
                     target=target,
-                    meta_marker_prefix="pr-4321",
-                    manifest_rc=0,
-                    extra_env={"BUILDKITE_COMMIT": _FULL_COMMIT},
-                )
-                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-                self.assertEqual(
-                    _docker_calls(calls, "buildx"),
-                    [
-                        _expected_marker_inspect_call("pr-4321", base_tag),
-                        _expected_marker_tag_call("pr-4321", base_tag),
-                    ],
-                )
-                self.assertEqual(_annotations(calls), [])
-                self.assertEqual(
-                    _meta_sets(calls), [(f"CI_IMAGE_TAG{suffix}", base_image)]
-                )
-
-    def test_existing_marker_tag_skips_retag(self) -> None:
-        base_tag = f"{_FULL_COMMIT}-vllmsha123"
-        base_image = f"{_IMAGE_REPO}:{base_tag}"
-        for name, prefix in (
-            ("main_marker_exists", "main"),
-            ("pr_marker_exists", "pr-4321"),
-        ):
-            with self.subTest(case=name):
-                proc, calls = self._run(
-                    meta_marker_prefix=prefix,
+                    meta_marker_prefix="main",
                     manifest_rc=0,
                     buildx_inspect_rc=0,
                     extra_env={"BUILDKITE_COMMIT": _FULL_COMMIT},
@@ -708,22 +678,21 @@ class TestSetupDockerEnv(unittest.TestCase):
                 self.assertIn("already exists; skipping re-tag", proc.stdout)
                 self.assertEqual(
                     _docker_calls(calls, "buildx"),
-                    [_expected_marker_inspect_call(prefix, base_tag)],
+                    [_expected_marker_inspect_call("main", base_tag)],
                 )
                 self.assertEqual(_annotations(calls), [])
-                self.assertEqual(_meta_sets(calls), [("CI_IMAGE_TAG", base_image)])
+                self.assertEqual(
+                    _meta_sets(calls), [(f"CI_IMAGE_TAG{suffix}", base_image)]
+                )
 
     def test_rebuild_with_existing_marker_updates_marker_tag(self) -> None:
-        for name, target, suffix, prefix in (
-            ("main_rebuild_dev", "dev", "", "main"),
-            ("pr_rebuild_prod", "prod", "-prod", "pr-4321"),
-        ):
-            with self.subTest(case=name):
+        for target, suffix in (("dev", ""), ("prod", "-prod")):
+            with self.subTest(target=target):
                 base_tag = f"{_FULL_COMMIT}-vllmsha123{suffix}"
                 base_image = f"{_IMAGE_REPO}:{base_tag}"
                 proc, calls = self._run(
                     target=target,
-                    meta_marker_prefix=prefix,
+                    meta_marker_prefix="main",
                     manifest_rc=0,
                     buildx_inspect_rc=0,
                     extra_env={
@@ -738,7 +707,7 @@ class TestSetupDockerEnv(unittest.TestCase):
                 )
                 self.assertEqual(
                     _docker_calls(calls, "buildx"),
-                    [_expected_marker_tag_call(prefix, base_tag)],
+                    [_expected_marker_tag_call("main", base_tag)],
                 )
                 subcmds = [
                     c["args"][0]
@@ -753,49 +722,32 @@ class TestSetupDockerEnv(unittest.TestCase):
                     _meta_sets(calls), [(f"CI_IMAGE_TAG{suffix}", base_image)]
                 )
 
-    def test_marker_tag_publish_failure_warns_annotates_and_keeps_build_green(
-        self,
-    ) -> None:
+    def test_marker_tag_publish_failure_warns_and_keeps_build_green(self) -> None:
         for target, suffix in (("dev", ""), ("prod", "-prod")):
-            base_tag = f"{_FULL_COMMIT}-vllmsha123{suffix}"
-            base_image = f"{_IMAGE_REPO}:{base_tag}"
-            marker_image = f"{_IMAGE_REPO}:main-{base_tag}"
-            for annotate_rc in (0, 1):
-                with self.subTest(target=target, annotate_rc=annotate_rc):
-                    proc, calls = self._run(
-                        target=target,
-                        meta_marker_prefix="main",
-                        manifest_rc=0,
-                        buildx_inspect_rc=1,
-                        buildx_rc=1,
-                        annotate_rc=annotate_rc,
-                        extra_env={"BUILDKITE_COMMIT": _FULL_COMMIT},
-                    )
-                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-                    self.assertIn("Failed to publish CI marker tag", proc.stderr)
-                    self.assertEqual(
-                        _docker_calls(calls, "buildx"),
-                        [
-                            _expected_marker_inspect_call("main", base_tag),
-                            _expected_marker_tag_call("main", base_tag),
-                        ],
-                    )
-                    annotations = _annotations(calls)
-                    self.assertEqual(len(annotations), 1)
-                    self.assertEqual(
-                        annotations[0][:5],
-                        [
-                            "annotate",
-                            "--style",
-                            "warning",
-                            "--context",
-                            f"ubench-marker-tag{suffix}",
-                        ],
-                    )
-                    self.assertIn(marker_image, annotations[0][-1])
-                    self.assertEqual(
-                        _meta_sets(calls), [(f"CI_IMAGE_TAG{suffix}", base_image)]
-                    )
+            with self.subTest(target=target):
+                base_tag = f"{_FULL_COMMIT}-vllmsha123{suffix}"
+                base_image = f"{_IMAGE_REPO}:{base_tag}"
+                proc, calls = self._run(
+                    target=target,
+                    meta_marker_prefix="main",
+                    manifest_rc=0,
+                    buildx_inspect_rc=1,
+                    buildx_rc=1,
+                    extra_env={"BUILDKITE_COMMIT": _FULL_COMMIT},
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertIn("Failed to publish CI marker tag", proc.stderr)
+                self.assertEqual(
+                    _docker_calls(calls, "buildx"),
+                    [
+                        _expected_marker_inspect_call("main", base_tag),
+                        _expected_marker_tag_call("main", base_tag),
+                    ],
+                )
+                self.assertEqual(_annotations(calls), [])
+                self.assertEqual(
+                    _meta_sets(calls), [(f"CI_IMAGE_TAG{suffix}", base_image)]
+                )
 
     def test_main_marker_tag_checks_origin_main_ancestry(self) -> None:
         cases = (
@@ -1025,17 +977,12 @@ class TestSetupDockerEnv(unittest.TestCase):
         custom_image = f"{_IMAGE_REPO}:prebuilt-image"
         skip_cases: tuple[tuple[str, str, str, dict[str, str], str | None], ...] = (
             (
-                "missing_prefix_ignores_main_and_pr_env",
+                "missing_prefix_ignores_main_env",
                 "dev",
                 "",
                 {
                     "BUILDKITE_BRANCH": "main",
                     "BUILDKITE_COMMIT": _FULL_COMMIT,
-                    "BUILDKITE_PULL_REQUEST": "4321",
-                    "BUILDKITE_PULL_REQUEST_REPO": (
-                        "https://github.com/vllm-project/vllm-torchtpu.git"
-                    ),
-                    "BUILDKITE_PULL_REQUEST_LABELS": "run-ubench-eval",
                 },
                 None,
             ),
@@ -1063,7 +1010,7 @@ class TestSetupDockerEnv(unittest.TestCase):
             (
                 "uppercase_40char_commit_skipped",
                 "dev",
-                "pr-4321",
+                "main",
                 {"BUILDKITE_COMMIT": "A" * 40},
                 None,
             ),
@@ -1082,18 +1029,11 @@ class TestSetupDockerEnv(unittest.TestCase):
                 "Ignoring invalid CI_IMAGE_MARKER_PREFIX 'bogus'",
             ),
             (
-                "zero_pr_prefix_warns_and_skips",
+                "pr_prefix_warns_and_skips",
                 "dev",
-                "pr-0",
+                "pr-4321",
                 {"BUILDKITE_COMMIT": _FULL_COMMIT},
-                "Ignoring invalid CI_IMAGE_MARKER_PREFIX 'pr-0'",
-            ),
-            (
-                "leading_zero_pr_prefix_warns_and_skips",
-                "dev",
-                "pr-04321",
-                {"BUILDKITE_COMMIT": _FULL_COMMIT},
-                "Ignoring invalid CI_IMAGE_MARKER_PREFIX 'pr-04321'",
+                "Ignoring invalid CI_IMAGE_MARKER_PREFIX 'pr-4321'",
             ),
             (
                 "ci_image_override_dev",
