@@ -107,8 +107,8 @@ _MESH = pl.DeviceIdType.MESH
 _N = 8
 _CHIPS = 4
 _LANES = 128
-MODES = ("f32", "bf16", "i8", "i8rs")
-Q_MODES = ("i8", "i8rs")
+MODES = ("f32", "bf16", "i8", "i8rs", "i8q1")
+Q_MODES = ("i8", "i8rs", "i8q1")
 QSCALE_ROWS = 8  # int8 modes: scale rows per [rows, lanes] chunk part
 # Rows of the layout table (columns = mesh index).
 SIB, P2, P3, OWN, P3OWN = 0, 1, 2, 3, 4
@@ -362,18 +362,30 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
     )
 
 
-def q_supported(rows: int) -> bool:
+def q_supported(rows: int, mode: str | None = None) -> bool:
     """Whether the int8 modes tile rows: QSCALE_ROWS scale rows of
-    rows / QSCALE_ROWS rows each, whole f32 row tiles."""
+    rows / QSCALE_ROWS rows each, whole f32 row tiles. Mode i8q1 with
+    TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS = G > 0: G (a multiple of 8)
+    divides rows."""
+    g = q1_group_rows() if mode == "i8q1" else 0
+    if g > 0:
+        return rows > 0 and g % 8 == 0 and rows % g == 0
     return rows > 0 and rows % (QSCALE_ROWS * 8) == 0
 
 
-def quantize(v: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """f32 [m, n] -> int8 [m, n], f32 scales [QSCALE_ROWS, n]: one absmax
-    scale per (m / QSCALE_ROWS rows, lane), q = floor(v * 127 / absmax + 1/2).
-    The int8 modes' payload rounding (also the host reference)."""
+def q1_group_rows() -> int:
+    """envs.TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS (read at trace time)."""
+    from vllm_torchtpu import envs
+
+    return max(int(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS), 0)
+
+
+def quantize(v: jax.Array, groups: int = QSCALE_ROWS) -> tuple[jax.Array, jax.Array]:
+    """f32 [m, n] -> int8 [m, n], f32 scales [groups, n]: one absmax scale
+    per (m / groups rows, lane), q = floor(v * 127 / absmax + 1/2). The int8
+    modes' payload rounding (also the host reference)."""
     m, n = v.shape
-    v3 = v.reshape(QSCALE_ROWS, m // QSCALE_ROWS, n)
+    v3 = v.reshape(groups, m // groups, n)
     amax = jnp.max(jnp.abs(v3), axis=1)
     scale = amax * F32(1.0 / 127.0)
     inv = jnp.where(amax > 0, F32(127.0) / jnp.where(amax > 0, amax, 1.0), 0.0)
@@ -382,9 +394,10 @@ def quantize(v: jax.Array) -> tuple[jax.Array, jax.Array]:
 
 
 def dequantize(q: jax.Array, s: jax.Array) -> jax.Array:
-    """int8 [m, n], f32 [QSCALE_ROWS, n] -> f32 [m, n]."""
+    """int8 [m, n], f32 [groups, n] -> f32 [m, n]."""
     m, n = q.shape
-    qf = q.astype(jnp.int32).astype(F32).reshape(QSCALE_ROWS, m // QSCALE_ROWS, n)
+    g = s.shape[0]
+    qf = q.astype(jnp.int32).astype(F32).reshape(g, m // g, n)
     return (qf * s[:, None, :]).reshape(m, n)
 
 
@@ -1065,17 +1078,175 @@ def _call1_q(m: int, h: int, parts: int, q_ag: bool):
     )
 
 
+# ---- mode i8q1: the 1hop transport with every reduce-scatter payload int8 ------------
+# Each core sends quantize(pair) of each peer's chunk to that peer (D, P2, P3) in one
+# ICI round; the owner sums f32(pair_own) + dq(P2) + dq(P3) + dq(D) in that order,
+# quantizes the total once and all-gathers it as mode i8 does (every core dequantizes
+# the same bytes). Each chunk is reduced once, by its owner: all 8 cores get the same
+# bits. Not bitwise with mode i8 (one int8 rounding per sent pair, in place of the
+# tree's). Scales: one per (rows / QSCALE_ROWS rows, lane), or with
+# TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS = G > 0 one per (G rows, lane); the scale
+# buffers are padded to whole 8-row tiles (the padding rows travel, never read).
+
+
+def _q1_groups(m: int, g: int) -> tuple[int, int]:
+    """(scale rows, scale rows padded to a sublane tile) of an [m, w] chunk."""
+    s = m // g if g > 0 else QSCALE_ROWS
+    return s, -(-s // 8) * 8
+
+
+def q1_vmem_bytes(m: int, h: int, g: int = 0) -> int:
+    w = h // _N
+    _, sp = _q1_groups(m, g)
+    total = 2 * m * h * 2  # x, y
+    total += 4 * m * w * 2  # stage-1 receive slots
+    qb = m * w + sp * w * 4  # one int8 chunk + its scales
+    total += 3 * qb * 2  # src / in (D, P2, P3)
+    total += m * w * 4  # keep
+    total += 4 * qb  # red + 3 all-gather slots
+    return total
+
+
+@functools.cache
+def _call1_q1(m: int, h: int, parts: int, g: int):
+    """Mode i8q1 (1hop transport, int8 reduce-scatter round, int8 all-gather)."""
+    w = h // _N
+    parts = parts_for(w, parts)
+    wp = w // parts
+    S, Sp = _q1_groups(m, g)
+
+    def kernel(rank_ref, tab_ref, x_ref, y_ref, s1_in, src_q, src_s, keep, in_q, in_s,
+               red_q, red_s, agq, ags, *sems):
+        s1_send, s1_recv, rs_send, rs_recv, ag_send, ag_recv, agq_recv = sems
+        rt = _Rt(rank_ref, tab_ref, w, wp)
+        part, col, wait = rt.part, rt.col, rt.wait
+        own = rt.own
+
+        def sc_part(sref, p):  # the S live scale rows of column part p
+            return sref.at[pl.ds(0, S), pl.ds(p * wp, wp)]
+
+        def put_q(v, qref, sref, p):
+            q, s = quantize(v, S)
+            part(qref, p)[...] = q
+            sc_part(sref, p)[...] = s
+
+        def get_q(qref, sref, p):
+            return dequantize(part(qref, p)[...], sc_part(sref, p)[...])
+
+        def send_q(qsrc, ssrc, qdst, sdst, ssem, rsem, p, dev):
+            # int8 part and its (padded) scale tile
+            rt.remote(part(qsrc, p), part(qdst, p), ssem.at[0, p], rsem.at[0, p], dev)
+            rt.remote(part(ssrc, p), part(sdst, p), ssem.at[1, p], rsem.at[1, p], dev)
+
+        def wait_q(qref, sref, rsem, p):
+            wait(part(qref, p), rsem.at[0, p])
+            wait(part(sref, p), rsem.at[1, p])
+
+        sc = _Sc()
+        sc.enter("rh1_barrier")
+        rt.barrier()
+        sc.enter("rh1_s1")
+        rt.stage1_send(x_ref, s1_in, s1_send, s1_recv, parts)
+        for i in range(4):
+            for p in range(parts):
+                v = rt.pair(x_ref, s1_in, s1_recv, i, p)
+                if i < _ROLES:
+                    put_q(v, src_q.at[i], src_s.at[i], p)
+                    send_q(src_q.at[i], src_s.at[i], in_q.at[i], in_s.at[i],
+                           rs_send.at[i], rs_recv.at[i], p, rt.peers[i])
+                else:
+                    part(keep, p)[...] = v
+        sc.enter("rh1_rs")
+        for p in range(parts):
+            cols = pl.ds(p * wp, wp)
+            v = keep[:, cols]
+            for r in (1, 2, 0):  # P2, P3, D
+                wait_q(in_q.at[r], in_s.at[r], rs_recv.at[r], p)
+                v = v + get_q(in_q.at[r], in_s.at[r], p)
+            put_q(v, red_q, red_s, p)
+            col(y_ref, own, p)[...] = get_q(red_q, red_s, p).astype(BF16)
+            for a, dev in enumerate(rt.peers):
+                send_q(red_q, red_s, agq.at[a], ags.at[a], ag_send.at[a],
+                       agq_recv.at[a], p, dev)
+            rt.remote(col(y_ref, own, p), col(y_ref, own, p), ag_send.at[3, 0, p],
+                      ag_recv.at[own, p], rt.sib)
+        sc.enter("rh1_ag")
+        for i in range(_ROLES):
+            k = rt.order(i)
+            for p in range(parts):
+                got = col(y_ref, k, p)
+                wait_q(agq.at[i], ags.at[i], agq_recv.at[i], p)
+                got[...] = get_q(agq.at[i], ags.at[i], p).astype(BF16)
+                rt.remote(got, got, ag_send.at[4 + i, 0, p], ag_recv.at[k, p], rt.sib)
+        sc.enter("rh1_ag_sib")
+        rt.wait_sib_half(y_ref, ag_recv, parts)
+        sc.enter("rh1_drain")
+        rt.drain()
+        sc.close()
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    I8 = jnp.int8
+    scratch = [
+        pltpu.VMEM((4, m, w), BF16),  # s1_in
+        pltpu.VMEM((_ROLES, m, w), I8), pltpu.VMEM((_ROLES, Sp, w), F32),  # src
+        pltpu.VMEM((m, w), F32),  # keep
+        pltpu.VMEM((_ROLES, m, w), I8), pltpu.VMEM((_ROLES, Sp, w), F32),  # in
+        pltpu.VMEM((m, w), I8), pltpu.VMEM((Sp, w), F32),  # red
+        pltpu.VMEM((_ROLES, m, w), I8), pltpu.VMEM((_ROLES, Sp, w), F32),  # ag slots
+        pltpu.SemaphoreType.DMA((4, parts)),  # s1_send
+        pltpu.SemaphoreType.DMA((4, parts)),  # s1_recv
+        pltpu.SemaphoreType.DMA((_ROLES, 2, parts)),  # rs_send
+        pltpu.SemaphoreType.DMA((_ROLES, 2, parts)),  # rs_recv
+        # ag_send: [a, 0/1] int8 / scales to role a; [3, 0] bf16 to sib; [4 + i, 0]
+        # the forwards
+        pltpu.SemaphoreType.DMA((7, 2, parts)),
+        pltpu.SemaphoreType.DMA((_N, parts)),  # ag_recv (bf16 into y)
+        pltpu.SemaphoreType.DMA((_ROLES, 2, parts)),  # agq_recv
+    ]
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((m, h), BF16),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            in_specs=[vmem],
+            out_specs=vmem,
+            scratch_shapes=scratch,
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=q1_vmem_bytes(m, h, g) + (4 << 20),
+        ),
+        name=f"tp_all_reduce_rh1_i8q1-m_{m}-h_{h}-p_{parts}-g_{g}",
+    )
+
+
+def mode_vmem_bytes(m: int, h: int, mode: str) -> int:
+    """The default all_reduce kernel's VMEM need for mode on [m, h] (routing caps)."""
+    if mode == "i8q1":
+        return q1_vmem_bytes(m, h, q1_group_rows())
+    if mode in Q_MODES:
+        return q_vmem_bytes(m, h, mode == "i8")
+    return vmem_bytes(m, h, mode, False)
+
+
 def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32",
                parts: int = 1) -> jax.Array:
     """Sum of bf16 x [rows, hidden] over the 8 cores; call under shard_map
     over the 1-D mesh whose order `tab` (layout_table) describes. rank (int32,
     one element) is this device's mesh index. Needs supported(rows, hidden).
-    Modes i8 / i8rs need q_supported(rows) too; other rows run mode bf16."""
+    Modes i8 / i8rs / i8q1 need q_supported(rows, mode) too; other rows run
+    mode bf16. Mode i8q1 always runs the 1hop transport."""
     if mode not in MODES:
         raise ValueError(f"tp_all_reduce_rh mode {mode!r} not in {MODES}")
     rows, hidden = x.shape
     if not supported(rows, hidden):
         raise ValueError(f"tp_all_reduce_rh: unsupported shape {x.shape}")
+    if mode == "i8q1":
+        if q_supported(rows, mode):  # always the 1hop transport
+            tab1 = jnp.asarray(onehop_table(tab))
+            args = (rank.reshape(1).astype(jnp.int32), tab1, x)
+            return _call1_q1(rows, hidden, parts, q1_group_rows())(*args)
+        mode = "bf16"
     onehop = _onehop()
     tab = onehop_table(tab) if onehop else tab
     args = (rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x)

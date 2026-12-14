@@ -96,7 +96,7 @@ def interpret(monkeypatch):
 
 
 def _clear_caches():
-    for c in (rh._call, rh._call_q, rh._call1, rh._call1_q, flat._call):
+    for c in (rh._call, rh._call_q, rh._call1, rh._call1_q, rh._call1_q1, flat._call):
         c.cache_clear()
 
 
@@ -259,7 +259,7 @@ def _q_tree_ref(parts, order, mode):
     return out
 
 
-@pytest.mark.parametrize("mode", rh.Q_MODES)
+@pytest.mark.parametrize("mode", ("i8", "i8rs"))
 @pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("rows,nparts", [(64, 1), (128, 2)])
 def test_rh_int8_bits_follow_the_tree(interpret, mode, order, rows, nparts):
@@ -570,7 +570,7 @@ def _run_both(monkeypatch, parts, order, mode, nparts):
 @pytest.mark.parametrize(
     "mode,rows",
     [(m, r) for m in ("f32", "bf16") for r in (8, 64, 128)]
-    + [(m, r) for m in rh.Q_MODES for r in (64, 128)],
+    + [(m, r) for m in ("i8", "i8rs") for r in (64, 128)],
 )
 def test_rh1_bits_match_default(interpret, monkeypatch, mode, rows, nparts, order):
     parts = np.array(_random_parts(rows, H, seed=rows + 31))
@@ -607,7 +607,7 @@ def test_rh1_add_norm_bits_match_default(interpret, monkeypatch, mode, rows, npa
     ref = run()
     monkeypatch.setenv(ONEHOP_ENV, "1")
     got = run()
-    for a, b in zip(got, ref):
+    for a, b in zip(got, ref, strict=True):
         np.testing.assert_array_equal(a, b)
 
 
@@ -688,5 +688,183 @@ def test_rh1_compiles_for_tpu7x(monkeypatch, mode, rows, fused):
             txt = f.lower(*args).as_text()
             assert "tp_all_reduce_rh1_" in txt
             f.lower(*args).compile()
+    finally:
+        _clear_caches()
+
+
+# ---- mode i8q1 (1hop transport, int8 reduce-scatter round) ----------------------
+
+GROUP_ENV = "TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS"
+
+
+@functools.partial(jax.jit, static_argnums=4)
+def _q1_total(own, p2, p3, d, groups):
+    """The owner's i8q1 sum (as one XLA program, like the kernel's) and the
+    all-gather rounding of the total."""
+    v = own
+    for sent in (p2, p3, d):
+        v = v + rh.dequantize(*rh.quantize(sent, groups))
+    return rh.dequantize(*rh.quantize(v, groups))
+
+
+def _q1_ref(parts, order, g):
+    tab = rh.onehop_table(rh.layout_table(_devices(order)))
+    rows = parts.shape[1]
+    w = parts.shape[2] // N
+    groups = rows // g if g else rh.QSCALE_ROWS
+    out = np.zeros(parts.shape[1:], np.float32)
+    for i in range(N):
+        k = int(tab[rh.OWN, i])
+        sl = slice(k * w, (k + 1) * w)
+
+        def pair(j, sl=sl):
+            return parts[j][:, sl] + parts[int(tab[rh.SIB, j])][:, sl]
+
+        peers = [int(tab[r, i]) for r in (rh.P2, rh.P3, rh.DIAG)]
+        out[:, sl] = _bf16(np.asarray(_q1_total(pair(i), *map(pair, peers), groups)))
+    return out
+
+
+Q1_SHAPES = [(64, 0), (128, 0), (96, 16), (96, 32)]
+
+
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("nparts", [1, 2])
+@pytest.mark.parametrize("rows,g", Q1_SHAPES)
+def test_rh_i8q1_bits(interpret, monkeypatch, rows, g, nparts, order):
+    """Same bits on all 8 cores, equal to the host model."""
+    monkeypatch.setenv(GROUP_ENV, str(g))
+    monkeypatch.delenv(ONEHOP_ENV, raising=False)
+    parts = np.array(_random_parts(rows, H, seed=rows + g + 41))
+    parts[:, : rows // 2, :128] *= 32.0  # rows of very different scale (bf16-exact)
+    got = _run_rh(parts, order, "i8q1", nparts)
+    want = _q1_ref(parts, order, g)
+    for i in range(N):
+        np.testing.assert_array_equal(got[i], want)
+
+
+@pytest.mark.parametrize("rows,g", [(128, 0), (96, 16), (96, 32)])
+def test_rh_i8q1_precision(interpret, monkeypatch, rows, g):
+    """Mode i8's precision class: rel L2 vs the exact sum near mode i8's (on
+    64-row multiples) and under qar's 1.2%."""
+    monkeypatch.setenv(GROUP_ENV, str(g))
+    parts = _random_parts(rows, H, seed=rows + 17)
+    exact = parts.astype(np.float64).sum(0)
+
+    def rel(mode, p):
+        got = _run_rh(p, ORDERS[1], mode, 2)
+        return np.linalg.norm(got[0] - exact[: p.shape[1]]) / np.linalg.norm(exact)
+
+    r1 = rel("i8q1", parts)
+    ref_parts = parts if rows % 64 == 0 else _random_parts(128, H, seed=rows + 17)
+    if rows % 64:
+        exact = ref_parts.astype(np.float64).sum(0)
+    r8 = rel("i8", ref_parts)
+    assert r1 < 0.012 and r1 < 1.5 * r8, (r1, r8)
+
+
+def test_rh_i8q1_routing(monkeypatch):
+    """i8q1 always takes the 1hop kernel (RH_ONEHOP off too), with the group
+    env in its key; rows it cannot tile run mode bf16 on the default kernel."""
+    calls = []
+
+    def rec(name):
+        def make(*key):
+            def run(rank, tab, x, *rest):
+                calls.append((name, key, tab.shape[0]))
+                return x
+            return run
+        return make
+
+    for name in ("_call", "_call_q", "_call1", "_call1_q", "_call1_q1"):
+        monkeypatch.setattr(rh, name, rec(name))
+    monkeypatch.delenv(ONEHOP_ENV, raising=False)
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    r = jnp.zeros((1,), jnp.int32)
+    cases = [(0, 64, "_call1_q1"), (0, 96, "_call"), (16, 96, "_call1_q1"),
+             (32, 96, "_call1_q1"), (24, 96, "_call1_q1"), (40, 96, "_call"),
+             (12, 96, "_call")]
+    for g, rows, want in cases:
+        monkeypatch.setenv(GROUP_ENV, str(g))
+        calls.clear()
+        rh.all_reduce(jnp.zeros((rows, H), jnp.bfloat16), r, tab, "i8q1", 2)
+        name, key, nrows = calls[0]
+        assert name == want, (g, rows, calls)
+        if want == "_call1_q1":
+            assert key == (rows, H, 2, g) and nrows == rh._TAB_ROWS + 1
+        else:
+            assert key[2] == "bf16" and nrows == rh._TAB_ROWS
+
+
+def test_rh_i8q1_default_off_and_draft(monkeypatch):
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MODE", raising=False)
+    monkeypatch.delenv(GROUP_ENV, raising=False)
+    assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE == "f32"
+    assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS == 0
+    # The draft all-reduce never takes the int8 payload.
+    assert par.draft_rh_mode("i8q1") == "bf16"
+    assert par.target_ar_quantized((None,) * 6 + (object(),), "i8q1")
+
+
+@pytest.mark.parametrize("g,want", [(0, 128), (16, 0), (32, 0), (40, 0)])
+def test_rh_i8q1_pad_q(monkeypatch, g, want):
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q pads T96 to 128 rows for i8q1 with the
+    default scale layout; a group that tiles 96 rows needs no pad, one that
+    tiles neither 96 nor 128 rows gets none (the bucket runs bf16)."""
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    monkeypatch.setenv(GROUP_ENV, str(g))
+    assert par.rh_pad_rows(96, H, N, 64, 0, "i8q1") == want
+    assert par.rh_extended(512, H, N, 64, 512, "i8q1") == (g in (0, 16, 32))
+
+
+def test_rh_i8q1_no_races(monkeypatch):
+    if len(jax.devices()) < N:
+        pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ip
+
+    monkeypatch.setattr(
+        rh.pl, "pallas_call",
+        functools.partial(pl.pallas_call,
+                          interpret=pltpu.InterpretParams(detect_races=True)),
+    )
+    monkeypatch.setenv(GROUP_ENV, "16")
+    _clear_caches()
+    try:
+        out = _run_rh(_random_parts(96, H, seed=3), ORDERS[1], "i8q1", 2)
+        assert np.isfinite(out).all()
+        assert not ip.races.races_found
+    finally:
+        _clear_caches()
+
+
+@pytest.mark.parametrize("rows,g", [(64, 0), (96, 16), (96, 32), (128, 0), (256, 0)])
+def test_rh_i8q1_compiles_for_tpu7x(monkeypatch, rows, g):
+    """Mosaic lowers and compiles mode i8q1 for a deviceless tpu7x 2x2x1
+    (scale tiles of 6 and 3 live rows at T96)."""
+    from jax.experimental import topologies
+    from jax.sharding import NamedSharding
+
+    try:
+        topo = topologies.get_topology_desc("tpu7x:2x2x1", "tpu")
+    except Exception as e:  # no libtpu
+        pytest.skip(f"no deviceless tpu7x topology: {e}")
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    monkeypatch.setenv(GROUP_ENV, str(g))
+    _clear_caches()
+    devs = list(topo.devices)
+    mesh = Mesh(np.array(devs), ("x",))
+    tab = rh.layout_table(devs)
+    sh = NamedSharding(mesh, P("x"))
+    x = jax.ShapeDtypeStruct((N * rows, H), jnp.bfloat16, sharding=sh)
+    r = jax.ShapeDtypeStruct((N, 1), jnp.int32, sharding=sh)
+    f = jax.jit(jax.shard_map(lambda x_, r_: rh.all_reduce(x_, r_, tab, "i8q1", 2),
+                              mesh=mesh, in_specs=(P("x"), P("x")),
+                              out_specs=P("x"), check_vma=False))
+    try:
+        with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+            assert "tp_all_reduce_rh1_i8q1" in f.lower(x, r).as_text()
+            f.lower(x, r).compile()
     finally:
         _clear_caches()

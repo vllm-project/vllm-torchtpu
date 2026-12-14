@@ -520,6 +520,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_PRECAST_SMALL: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_RH_SCOPES: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_RH_ONEHOP: bool = False
+    TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS: int = 0
 
 
 def env_with_choices(
@@ -1614,9 +1615,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # all-gather) carry int8 with one f32 scale per (rows / 8, lane), ~0.56x
     # the ICI bytes, qar_all_reduce's precision class (not bitwise); "i8rs":
     # int8 on the reduce-scatter legs only. Both only on rows % 64 == 0
-    # (other rows run "bf16").
+    # (other rows run "bf16"). "i8q1": the 1hop transport (one ICI
+    # reduce-scatter round, every pair sum sent int8 to its owner, owner
+    # sums in a fixed order) + mode i8's all-gather; i8's precision class,
+    # not bitwise with it; TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS picks
+    # its scale rows. The draft all-reduce never takes an int8 mode.
     "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE": env_with_choices(
-        "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE", "f32", ["f32", "bf16", "i8", "i8rs"]
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE", "f32", ["f32", "bf16", "i8", "i8rs", "i8q1"]
     ),
     # Column parts per chunk that kernel pipelines (same bits for any value).
     "TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS": env_int(
@@ -3836,6 +3841,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # same bits as the default kernel.
     "TPU_TP_PALLAS_ALL_REDUCE_RH_ONEHOP": env_bool(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_ONEHOP", default=False
+    ),
+    # RH mode i8q1 only: one int8 scale per (this many rows, lane), a multiple
+    # of 8 that divides the bucket's rows (e.g. 16 or 32 at T96). 0 (default) =
+    # the int8 modes' layout (8 scale rows, rows a multiple of 64).
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS": env_int(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS", 0
     ),
 }
 

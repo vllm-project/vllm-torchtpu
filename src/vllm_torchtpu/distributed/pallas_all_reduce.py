@@ -207,12 +207,15 @@ def rh_pad_rows(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: i
     so it takes that mode, or 0 (already tiled, not an int8 mode, below
     TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, or the padded rows do not fit the
     RH kernel)."""
-    if rh_mode not in rh_ar.Q_MODES or rows < max(rh_min_rows, 1) or rh_ar.q_supported(rows):
+    if (rh_mode not in rh_ar.Q_MODES or rows < max(rh_min_rows, 1)
+            or rh_ar.q_supported(rows, rh_mode)):
         return 0
     if not rh_applies(rows, hidden, n, rh_min_rows, rh_max_rows, rh_mode):
         return 0
     q = rh_ar.QSCALE_ROWS * 8
     t = -(-rows // q) * q
+    if not rh_ar.q_supported(t, rh_mode):
+        return 0
     return t if rh_applies(t, hidden, n, rh_min_rows, rh_max_rows, rh_mode) else 0
 
 
@@ -224,8 +227,8 @@ def rh_extended(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: i
     above the byte cap. Such buckets take the RH kernel before qar
     (TPU_TP_QAR_MIN_TOKENS)."""
     if rh_mode in rh_ar.Q_MODES:
-        ok = rh_ar.q_supported(rows)
-        vmem = rh_ar.q_vmem_bytes(rows, hidden, rh_mode == "i8")
+        ok = rh_ar.q_supported(rows, rh_mode)
+        vmem = rh_ar.mode_vmem_bytes(rows, hidden, rh_mode)
     elif rh_mode == "bf16":
         rh_max_rows = min(rh_max_rows, RH_EXT_BF16_MAX_ROWS)
         ok = True
