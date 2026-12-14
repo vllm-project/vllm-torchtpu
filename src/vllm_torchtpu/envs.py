@@ -4,6 +4,7 @@
 import functools
 import math
 import os
+import sys
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -233,6 +234,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SPLIT_DIRECT_CALL: bool = False
     VLLM_TPU_MODULE_DIRECT_CALL: bool = False
     VLLM_TPU_STAGE_FAST_CALL: bool = False
+    VLLM_TPU_FREEZE_ENV_READS: bool = True
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     TPU_GC_POLICY: str = "freeze"
     TPU_GC_COLLECT_EVERY: int = 500
@@ -1553,6 +1555,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # VLLM_USE_BYTECODE_HOOK (on by default), and parameters and buffers that
     # are never rebound after a stage's first call (checked every 4096 calls).
     "VLLM_TPU_STAGE_FAST_CALL": env_bool("VLLM_TPU_STAGE_FAST_CALL"),
+    # Workers: once warmup is done, keep each variable of this module as a
+    # module attribute from its first read on (`freeze_reads`), so hot host
+    # paths stop re-parsing os.environ on every step. Nothing changes the
+    # environment after warmup.
+    "VLLM_TPU_FREEZE_ENV_READS": env_bool("VLLM_TPU_FREEZE_ENV_READS", True),
     # Chunk the vision encoder over video frames to bound peak VMEM: encode at
     # most this many patches (t*h*w) per vision forward, then concatenate the
     # per-chunk outputs. 0 disables (encode the whole video in one batch).
@@ -1669,7 +1676,9 @@ def __getattr__(name: str) -> Any:
     Gets environment variables lazily.
 
     NOTE: After enable_envs_cache() invocation (which triggered after service
-    initialization), all environment variables will be cached.
+    initialization), all environment variables will be cached. Workers call
+    freeze_reads() after warmup, which replaces this function with one that
+    keeps each first read as a module attribute.
     """
     if name in environment_variables:
         return environment_variables[name]()
@@ -1693,6 +1702,29 @@ def enable_envs_cache() -> None:
     # Cache all environment variables
     for key in environment_variables:
         __getattr__(key)
+
+
+def freeze_reads() -> None:
+    """From now on keep each variable's first read as a module attribute.
+
+    Later reads are plain attribute lookups that never reach `__getattr__`.
+    Values stay lazy: a variable is parsed on its first read after the call,
+    as before, so one never read is never parsed and a malformed one raises
+    where it did. For a process that has finished setting its environment.
+    """
+    module = sys.modules[__name__]
+    if getattr(module.__dict__.get("__getattr__"), "_keeps_reads", False):
+        return
+
+    def _read_and_keep(name: str) -> Any:
+        if name in environment_variables:
+            value = environment_variables[name]()
+            setattr(module, name, value)
+            return value
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    _read_and_keep._keeps_reads = True  # type: ignore[attr-defined]
+    module.__getattr__ = _read_and_keep  # type: ignore[attr-defined]
 
 
 def __dir__() -> list[str]:

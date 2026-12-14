@@ -171,6 +171,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_SPLIT_DIRECT_CALL",
     "VLLM_TPU_MODULE_DIRECT_CALL",
     "VLLM_TPU_STAGE_FAST_CALL",
+    # Host-side worker runtime after warmup (env reads kept).
+    "VLLM_TPU_FREEZE_ENV_READS",
     # Host-side Dynamic EPLB controller/mover tuning knobs; only
     # TPU_MOE_EPLB_DYNAMIC alters the compiled program.
     # Mode=off is reflected by the effective DYNAMIC flag above.

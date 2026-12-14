@@ -49,3 +49,27 @@ def test_startup_accepts_the_knob_unset(
     monkeypatch.delenv(REMOVED, raising=False)
 
     TpuPlatform.check_and_update_config(vllm_config)
+
+
+def test_freeze_reads_keeps_first_reads(monkeypatch):
+    from vllm_torchtpu import envs
+
+    name = "VLLM_TPU_STAGE_FAST_CALL"
+    original = envs.__dict__["__getattr__"]
+    try:
+        monkeypatch.setenv(name, "1")
+        assert envs.VLLM_TPU_STAGE_FAST_CALL is True
+        assert name not in envs.__dict__  # parsed on every read before the freeze
+        envs.freeze_reads()
+        frozen = envs.__dict__["__getattr__"]
+        envs.freeze_reads()  # idempotent
+        assert envs.__dict__["__getattr__"] is frozen
+        assert name not in envs.__dict__  # nothing parsed at freeze time
+        assert envs.VLLM_TPU_STAGE_FAST_CALL is True
+        monkeypatch.setenv(name, "0")
+        assert envs.VLLM_TPU_STAGE_FAST_CALL is True  # the first read is kept
+        with pytest.raises(AttributeError):
+            _ = envs.NOT_AN_ENV_VARIABLE
+    finally:
+        envs.__getattr__ = original
+        envs.__dict__.pop(name, None)

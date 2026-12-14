@@ -727,6 +727,8 @@ class TPUWorker(WorkerBase):
         self.compilation_config.compilation_time = compilation_time
         set_torch_threads_for_runtime()
         gc_policy.arm_after_warmup()
+        if envs.VLLM_TPU_FREEZE_ENV_READS:
+            envs.freeze_reads()
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:

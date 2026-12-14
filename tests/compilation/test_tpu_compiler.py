@@ -223,6 +223,7 @@ class TestTpuCompilerCache:
             "VLLM_TPU_TRIM_RESUMED_TOKEN_IDS",
             "VLLM_TPU_PREFIX_KEEP_SWA_TAIL",
             "VLLM_TPU_STAGE_FAST_CALL",
+            "VLLM_TPU_FREEZE_ENV_READS",
         }
 
         assert serving_only <= _TPU_COMPILE_ENV_IGNORED
