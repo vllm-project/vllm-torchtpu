@@ -353,14 +353,23 @@ def test_dcp_row_spans_ship_one_copy_per_dcp_lane(dcp, shards, num_tokens):
         for lane in range(lanes):
             s = got.spans[c * lanes + lane]
             assert s.dst_unit_ordinal == lane * dcp + c % dcp
-            assert (s.src_block_ordinal, s.src_offset_bytes, s.dst_offset_bytes) == (
+            assert (
+                s.src_block_ordinal,
+                s.src_offset_bytes,
+                s.dst_block_index,
+                s.dst_offset_bytes,
+                s.size_bytes,
+            ) == (
                 span.src_block_ordinal,
                 span.src_offset_bytes,
+                span.dst_block_index,
                 span.dst_offset_bytes,
+                span.size_bytes,
             )
 
 
-def test_dcp_row_spans_refuse_shards_not_a_multiple_of_dcp():
+@pytest.mark.parametrize("shards", [12, 0, -8])
+def test_dcp_row_spans_refuse_shards_not_a_multiple_of_dcp(shards):
     with pytest.raises(ValueError, match="multiple of dst_dcp_size"):
         lower_glm_dcp_row_spans(
             tag="mla.nope",
@@ -371,5 +380,5 @@ def test_dcp_row_spans_refuse_shards_not_a_multiple_of_dcp():
             block_ids=[0],
             dst_dcp_size=8,
             interleave_tokens=4,
-            dst_shards=12,
+            dst_shards=shards,
         )

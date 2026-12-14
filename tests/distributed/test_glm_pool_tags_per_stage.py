@@ -1099,7 +1099,7 @@ def test_a_mismatched_tag_table_is_refused_at_transfer_start(monkeypatch, pairin
             assert start() is True
 
 
-def _registered_spans(stage, manifest, *, num_tokens, src_ids):
+def _registered_spans(stage, manifest, *, num_tokens, src_ids, dst_shards=DCP):
     """A pipeline stage worker's Stage-3 span registration for one request."""
     worker = _pp_stage_worker()
     with patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER", True, create=True):
@@ -1118,7 +1118,7 @@ def _registered_spans(stage, manifest, *, num_tokens, src_ids):
     with (
         patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", PP, create=True),
-        patch(f"{_MOD}._raiden_dst_shards", return_value=DCP),
+        patch(f"{_MOD}._raiden_dst_shards", return_value=dst_shards),
         patch(
             "vllm.distributed.parallel_state.get_pp_group",
             return_value=SimpleNamespace(rank_in_group=stage),
@@ -1362,3 +1362,47 @@ def test_stage_tag_vars_stay_out_of_the_compile_cache_key(monkeypatch):
     monkeypatch.setenv("TPU_RAIDEN_POOL_TAGS_PER_STAGE", "1")
     monkeypatch.setenv("TPU_RAIDEN_PRODUCER_STAGE_LAYERS", "9,10,10,10,10,10,10,9")
     assert tpu_compiler._tpu_compile_env_factors() == unset
+
+
+@pytest.mark.parametrize("num_tokens", [1, 2049, 3 * 2048 + 300])
+def test_a_tp_over_dcp_destination_gets_every_lane(num_tokens):
+    # TP16 / DCP8 destination (TPU_RAIDEN_DST_SHARDS = 16): the producer's
+    # registration reaches all 16 destination units, each DCP shard on both of
+    # its lanes, at twice the bytes of a TP == DCP destination.
+    stage = 7
+    src_ids = list(range(40, 40 + -(-num_tokens // PAGE)))
+    manifest = _manifest(_stage_layers(stage), stages=GLM_PP8, stage=stage)
+    one = _registered_spans(stage, manifest, num_tokens=num_tokens, src_ids=src_ids)
+    two = _registered_spans(
+        stage, manifest, num_tokens=num_tokens, src_ids=src_ids, dst_shards=2 * DCP
+    )
+    assert [r.tag for r in two["pool_spans"]] == [r.tag for r in one["pool_spans"]]
+    for reg1, reg2 in zip(one["pool_spans"], two["pool_spans"]):
+        assert {s.dst_unit_ordinal for s in reg2.spans} == set(range(2 * DCP))
+        assert reg2.declared_bytes == 2 * reg1.declared_bytes
+        assert len(reg2.spans) == 2 * len(reg1.spans)
+
+
+def test_registration_runs_the_source_parallelism_check(monkeypatch):
+    # The work-unit registration calls the TPU_RAIDEN_SOURCE_PARALLELISM check:
+    # a producer is refused, and a DCP decode registers with the stage count.
+    measured = rlf.measured_glm_layout_fingerprint
+
+    def stand_in_versions(*args, **kwargs):
+        kwargs["package_version"] = _glm_versions
+        return measured(*args, layout_getter=_glm_layout_getter, **kwargs)
+
+    monkeypatch.setattr(rlf, "measured_glm_layout_fingerprint", stand_in_versions)
+    monkeypatch.setenv("TPU_RAIDEN_SOURCE_PARALLELISM", "8")
+    worker, manifest = _admitted_leg(True)
+    with pytest.raises(ValueError, match="consumer-only"):
+        _register(_ComparingController(), worker, manifest)
+
+    monkeypatch.setenv("TPU_RAIDEN_POOL_TAGS_PER_STAGE", "1")
+    monkeypatch.setenv("TPU_RAIDEN_PRODUCER_STAGE_LAYERS", "9,10,10,10,10,10,10,9")
+    worker, manifest = _admitted_leg(False)
+    check = worker._validate_source_parallelism_registration
+    seen = []
+    worker._validate_source_parallelism_registration = lambda tp: seen.append(check(tp))
+    _register(_ComparingController(), worker, manifest)
+    assert seen == [8]
