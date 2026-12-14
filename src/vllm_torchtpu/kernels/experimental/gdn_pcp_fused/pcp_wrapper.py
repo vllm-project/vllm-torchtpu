@@ -75,7 +75,7 @@ _TPU_TILE_ROWS = 8
 _TPU_TILE_COLUMNS = 128
 
 
-def _z_tile_rows(shard_value_dim: int) -> int:
+def z_tile_rows(shard_value_dim: int) -> int:
     """Return the per-token row count of one Z group's (rows, 128) HBM block.
 
     A Z group of ``shard_value_dim`` columns occupies ``shard_value_dim / 128``
@@ -1652,7 +1652,7 @@ def fused_qkvz_projection_pcp_gdn(
             f"{shard_key_dim=} {shard_value_dim=} "
             f"{projection_out_block_size=}."
         )
-    z_tile_rows = _z_tile_rows(shard_value_dim)
+    z_rows = z_tile_rows(shard_value_dim)
     projection_cfg = _ProjectionConfig(
         token_block_size=projection_token_block_size,
         out_block_size=projection_out_block_size,
@@ -1848,7 +1848,7 @@ def fused_qkvz_projection_pcp_gdn(
         (
             local_num_tokens,
             num_z_out_blocks,
-            z_tile_rows,
+            z_rows,
             _TPU_TILE_COLUMNS,
         ),
         act_out_dtype,
@@ -1898,7 +1898,7 @@ def fused_qkvz_projection_pcp_gdn(
         pltpu.VMEM(
             (
                 projection_cfg.token_block_size,
-                z_tile_rows,
+                z_rows,
                 _TPU_TILE_COLUMNS,
             ),
             act_out_dtype,

@@ -47,6 +47,9 @@ from vllm_torchtpu.distributed.pcp import (
     get_pcp_world_size,
 )
 from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
+from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import (
+    pcp_wrapper as gdn_pcp_fused_wrapper,
+)
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import projection_scale
 from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
@@ -937,12 +940,27 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 f"TP size {self.tp_size} does not match mesh shape "
                 f"{pcp_mesh.shape[_GDN_TP_AXIS_NAME]}."
             )
-        derive_gdn_head_geometry(local_num_kq_heads, local_num_v_heads, pcp_size)
+        pcp_geometry = derive_gdn_head_geometry(
+            local_num_kq_heads, local_num_v_heads, pcp_size
+        )
 
         vllm_config = cast(VllmConfig, vllm_context.vllm_config)
         d_k = self.head_k_dim
         d_v = self.head_v_dim
         kernel_size = self.conv_kernel_size
+        shard_value_dim = pcp_geometry.local_num_v_heads * d_v
+        z_rows = gdn_pcp_fused_wrapper.z_tile_rows(shard_value_dim)
+        logger.info_once(
+            "GDN PCP fused QKVZ projection: PCP %d x TP %d, shard_key_dim=%d "
+            "shard_value_dim=%d, Z written as %d rows of 128 a token (%d (8, 128) "
+            "tile(s))",
+            pcp_size,
+            self.tp_size,
+            pcp_geometry.local_num_kq_heads * self.head_k_dim,
+            shard_value_dim,
+            z_rows,
+            z_rows // 8,
+        )
         recurrent_state_dtype = _to_jax_ssm_state_dtype(self.get_state_dtype()[1])
 
         def wrapped_fn(
