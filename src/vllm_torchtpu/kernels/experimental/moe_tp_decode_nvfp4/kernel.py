@@ -60,6 +60,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import fused_norm_qkva as _fnq
 from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce
 from vllm_torchtpu.kernels.experimental.moe_tp_decode.kernel import (
     FP8,
@@ -129,6 +130,64 @@ def _split_entry(n_valid_ref, rank_ref, e0_ref, *refs, **kwargs):
     return _kernel(_Meta((n_valid_ref, rank_ref, e0_ref)), *refs, **kwargs)
 
 
+# TPU_GLMMK_S5A_PREFETCH_QKVA (static pf_qkva_slabs, default 0 = off). On the
+# dense schedule the call also DMAs the first S K-slabs of layer L+1's N-major
+# fused qkv_a weight (slab j = wn[:, j*t:(j+1)*t], wn = _fnq._n_major(qkva_next),
+# t = fused_norm_qkva's TILE_K: exactly fused_norm_qkva's ring slot j after its
+# w_copy(j)) into a VMEM output w_res [S, n_out, t]. The S copies start right
+# before the dense all-reduce epilogue, so they overlap its staging, barrier and
+# exchange, and are waited right after it returns. Pure data movement: y's bits
+# are unchanged. With S = 0 nothing below is traced.
+PFQ_TILE_K = _fnq.TILE_K  # slab width t (1024), fused_norm_qkva's K-slab
+# Plan bytes per slab (conservative; the exact tiled N-major [2624, 1024] fp8
+# slab is 2,686,976 B).
+PFQ_SLAB_PLAN_BYTES = 2_752_512
+# The last traced prefetch plan (written at trace time only when pf_qkva_slabs
+# > 0; jit re-traces per static config, so read it after the first call).
+last_pfq_plan_info: dict = {}
+
+
+class _PFQ:
+    """The prefetch refs one traced _kernel call uses: the N-major qkv_a weight
+    in HBM, the VMEM output w_res [S, n_out, t] and one shared DMA semaphore."""
+
+    def __init__(self, w_hbm, w_res, sem):
+        self.w_hbm, self.w_res, self.sem = w_hbm, w_res, sem
+        self.slabs, _, self.t = w_res.shape
+
+    def copy(self, j):
+        # fused_norm_qkva's w_copy(j), landing in w_res[j].
+        return pltpu.make_async_copy(
+            self.w_hbm.at[:, pl.ds(j * self.t, self.t)],
+            self.w_res.at[j],
+            self.sem.at[0],
+        )
+
+    def start(self):
+        """Issue the S slab copies (one shared semaphore)."""
+        for j in range(self.slabs):
+            self.copy(j).start()
+
+    def wait(self):
+        """Wait the same S descriptors (equal-size slabs on one semaphore)."""
+        for j in range(self.slabs):
+            self.copy(j).wait()
+
+
+def _pfq_entry(*refs, n_meta, split_meta, **kwargs):
+    """Split the prefetching pallas_call's refs back into the base layout and
+    call the base entry with pf=_PFQ(...). Layout: metas, 11 base inputs, the
+    N-major qkv_a weight (HBM), out_ref, w_res (VMEM), the base scratch, one
+    DMA semaphore last."""
+    metas, rest = refs[:n_meta], refs[n_meta:]
+    base_in, w_hbm = rest[:11], rest[11]
+    out_ref, w_res = rest[12], rest[13]
+    scr, sem = rest[14:-1], rest[-1]
+    pf = _PFQ(w_hbm, w_res, sem)
+    entry = _split_entry if split_meta else _kernel
+    return entry(*metas, *base_in, out_ref, *scr, pf=pf, **kwargs)
+
+
 def _shared_scratch_dtype(m: int):
     """Above 128 rows, stage the shared-expert output in bf16 (which _combine
     immediately rounds to anyway)."""
@@ -157,9 +216,12 @@ def _vmem_plan(
     wslot_opt: bool = False,
     fused_x_quant: bool = False,
     compact_xq_u32: bool = False,
+    extra_bytes: int = 0,
 ):
     """(need_bytes, vmem_limit_bytes), or None if limit exceeds budget.
 
+    extra_bytes: VMEM the call adds on top of the MoE (the
+    TPU_GLMMK_S5A_PREFETCH_QKVA slabs; 0 = none), dense only.
     compact: _vmem_plan_compact.
     """
     if compact:
@@ -223,7 +285,7 @@ def _vmem_plan(
         if use_staged
         else all_reduce.vmem_bytes(spec, info)
     )
-    need = fixed + nb * slot + ar_bytes
+    need = fixed + nb * slot + ar_bytes + extra_bytes
     if m > EXTENDED_ROW_BUCKETS[-1] and not use_staged:
         # all_reduce.vmem_bytes already budgets 2 * [m, h] f32 for epilogue
         # temporaries; avoid scaling that transient allowance a second time.
@@ -330,6 +392,7 @@ def _select_vmem_plan(
     wslot_opt: bool = False,
     fused_x_quant: bool = False,
     compact_xq_u32: bool = False,
+    extra_bytes: int = 0,
 ) -> tuple[int, int, int] | None:
     """Return ``(nb, need_bytes, vmem_limit_bytes)`` for the deepest ring in
     ``_RING_BUFFER_CANDIDATES`` that fits within the VMEM fraction, or ``None``."""
@@ -356,6 +419,7 @@ def _select_vmem_plan(
             wslot_opt=wslot_opt,
             fused_x_quant=fused_x_quant,
             compact_xq_u32=compact_xq_u32,
+            extra_bytes=extra_bytes,
         )
         if plan is not None:
             return nb, plan[0], plan[1]
@@ -381,6 +445,7 @@ def kernel_name(
     compact: bool = False,
     compact_rows: int = _COMPACT_ROWS,
     tag_extra: str = "",
+    pf_qkva: bool = False,
 ) -> str:
     g = group_size(i, experts)
     name = (
@@ -408,6 +473,10 @@ def kernel_name(
         name += "-cp" if compact_rows == _COMPACT_ROWS else f"-cp{compact_rows}"
     if tag_extra:
         name += tag_extra
+    if pf_qkva:
+        # TPU_GLMMK_S5A_PREFETCH_QKVA: the call also prefetches layer L+1's
+        # qkv_a slabs.
+        name += "-pfq"
     return name
 
 
@@ -1509,7 +1578,12 @@ def _kernel(
     fast_tail: bool = False,
     fused_x_quant: bool = False,
     compact_xq_u32: bool = False,
+    pf: _PFQ | None = None,
 ):
+    # pf (TPU_GLMMK_S5A_PREFETCH_QKVA, dense schedule only): _pfq_entry's refs;
+    # None: no prefetch, and then nothing below traces one.
+    if pf is not None and compact:
+        raise ValueError("pf_qkva_slabs needs the dense schedule")
     # Dense reuses xq_ref for sxq before quantizing xq unless fused_x_quant
     # allocates a dedicated sxq buffer.
     # compact: sxq, the slot table (VMEM, SMEM), its DMA semaphore and the
@@ -1990,6 +2064,11 @@ def _kernel(
         acc1 = lax.fori_loop(0, n_main - 1, group_body, gate_up(0))
         finish_group(n_main - 1, (n_main - 1) % nb, acc1)
 
+    if pf is not None:
+        # TPU_GLMMK_S5A_PREFETCH_QKVA: start the qkv_a slab copies right
+        # before the dense epilogue, so they overlap its staging, barrier and
+        # exchange.
+        pf.start()
     if dense_staged and ar_spec.fast_pairs:
         cw = h // ar_spec.n
         all_reduce.epilogue_staged(
@@ -2036,6 +2115,9 @@ def _kernel(
                 else None
             ),
         )
+        if pf is not None:
+            # epilogue_staged has drained its sends; wait the slabs.
+            pf.wait()
         return
     all_reduce.epilogue(
         ar_spec,
@@ -2045,6 +2127,9 @@ def _kernel(
         out_ref,
         ar_scr,
     )
+    if pf is not None:
+        # epilogue has drained its sends; wait the slabs.
+        pf.wait()
 
 
 @functools.partial(
@@ -2079,6 +2164,7 @@ def _kernel(
         "fast_tail",
         "fused_x_quant",
         "compact_xq_u32",
+        "pf_qkva_slabs",
     ),
 )
 def moe_tp_decode_nvfp4(
@@ -2126,6 +2212,8 @@ def moe_tp_decode_nvfp4(
     fast_tail: bool = False,
     fused_x_quant: bool = False,
     compact_xq_u32: bool = False,
+    qkva_next=None,
+    pf_qkva_slabs: int = 0,
 ):
     """The layer's bf16 [N, D] output, summed over the n_ranks TP/EPxTP mesh.
 
@@ -2164,10 +2252,17 @@ def moe_tp_decode_nvfp4(
       local_wtab, early_prime, fast_route_prime, vpu_opt, dense_staged,
         wslot_opt, hoist_wtab, fast_tail, fused_x_quant, compact_xq_u32: the
         TPU_MOE_TP_DECODE_NVFP4_OPT schedule and dequant options.
+      qkva_next, pf_qkva_slabs: TPU_GLMMK_S5A_PREFETCH_QKVA. With S =
+        pf_qkva_slabs > 0 and qkva_next = layer L+1's canonical [hidden, n_out]
+        fp8 qkv_a weight (as fused_norm_qkva takes it), the dense-schedule call
+        also DMAs that weight's first S N-major K-slabs into a VMEM output.
+        S is lowered to the deepest count that fits the VMEM plan, and is 0 on
+        the compact schedule; last_pfq_plan_info records the count and why.
 
     Returns:
       bf16(sum over ranks of shared + routed_scale * routed), rows >= n_valid
-      identically +0.0.
+      identically +0.0; with a prefetch of S' > 0 slabs, the tuple (that output,
+      w_res [S', n_out, PFQ_TILE_K] in qkva_next's dtype).
     """
     if not exact_in_bf16(routed_scale):
         raise ValueError(f"routed_scale {routed_scale!r} is not exact in bf16")
@@ -2218,28 +2313,69 @@ def moe_tp_decode_nvfp4(
         if compact
         else compact_tab_rows
     )
-    plan = _select_vmem_plan(
-        m,
-        h,
-        i,
-        b13,
-        b2,
-        g,
-        num_experts,
-        shared_inter,
-        info,
-        spec=ar_spec,
-        compact=compact,
-        local_experts=experts,
-        compact_rows=compact_rows,
-        compact_tab_rows=tab_rows,
-        local_wtab=use_local_wtab,
-        vpu_opt=vpu_opt,
-        dense_staged=dense_staged,
-        wslot_opt=wslot_opt,
-        fused_x_quant=use_fused_x_quant,
-        compact_xq_u32=use_compact_xq_u32,
-    )
+    pf_s, pfq_off = 0, "none"
+    if pf_qkva_slabs and compact:
+        pfq_off = "compact"
+    elif pf_qkva_slabs:
+        if (
+            qkva_next is None
+            or qkva_next.ndim != 2
+            or qkva_next.shape[0] != h
+            or h % PFQ_TILE_K
+            or not 0 < pf_qkva_slabs <= h // PFQ_TILE_K
+        ):
+            raise ValueError(
+                f"pf_qkva_slabs operands: {x.shape=} "
+                f"{getattr(qkva_next, 'shape', None)=} {pf_qkva_slabs=} {PFQ_TILE_K=}"
+            )
+        pf_s = pf_qkva_slabs
+
+    def plan_at(pf_n):
+        return _select_vmem_plan(
+            m,
+            h,
+            i,
+            b13,
+            b2,
+            g,
+            num_experts,
+            shared_inter,
+            info,
+            spec=ar_spec,
+            compact=compact,
+            local_experts=experts,
+            compact_rows=compact_rows,
+            compact_tab_rows=tab_rows,
+            local_wtab=use_local_wtab,
+            vpu_opt=vpu_opt,
+            dense_staged=dense_staged,
+            wslot_opt=wslot_opt,
+            fused_x_quant=use_fused_x_quant,
+            compact_xq_u32=use_compact_xq_u32,
+            extra_bytes=pf_n * PFQ_SLAB_PLAN_BYTES,
+        )
+
+    # TPU_GLMMK_S5A_PREFETCH_QKVA: the deepest slab count from the requested
+    # one down that plans (0: the plain call). Without it, one call at 0 extra
+    # bytes, today's plan.
+    pf_req = pf_s
+    for pf_s in range(pf_req, -1, -1):
+        plan = plan_at(pf_s)
+        if plan is not None:
+            break
+    if pf_qkva_slabs:
+        if pf_req and pf_s < pf_req:
+            pfq_off = f"plan_{pf_req}_to_{pf_s}"
+        last_pfq_plan_info.clear()
+        last_pfq_plan_info.update(
+            requested=pf_qkva_slabs,
+            used=pf_s,
+            pfq_off=pfq_off,
+            tag=f"pfq_off={pfq_off}",
+            nb=None if plan is None else plan[0],
+            need=None if plan is None else plan[1],
+            limit=None if plan is None else plan[2],
+        )
     if plan is None:
         raise ValueError(
             "moe_tp_decode_nvfp4 does not fit VMEM; check can_use_moe_tp_decode_nvfp4"
@@ -2376,85 +2512,113 @@ def moe_tp_decode_nvfp4(
     if use_compact_xq_u32:
         tags.append("xqu")
     tag_extra = ("-" + "_".join(tags)) if tags else ""
-    return pl.pallas_call(
-        functools.partial(
-            _split_entry if split_meta else _kernel,
-            local_experts=experts,
-            group=g,
-            bk2=bk2,
-            topk=topk,
-            routed_scale=float(routed_scale),
-            ar_spec=ar_spec,
-            fast=fast,
-            w2_n_chunk=w2_n_chunk,
-            compact=compact,
-            local_wtab=use_local_wtab,
-            early_prime=early_prime,
-            fast_route_prime=fast_route_prime,
-            vpu_opt=vpu_opt,
-            dense_staged=dense_staged,
-            wslot_opt=wslot_opt,
-            hoist_wtab=hoist_wtab,
-            fast_tail=fast_tail,
-            fused_x_quant=use_fused_x_quant,
-            compact_xq_u32=use_compact_xq_u32,
-        ),
-        out_shape=jax.ShapeDtypeStruct((m, h), x.dtype),
+    base_kw = dict(
+        local_experts=experts,
+        group=g,
+        bk2=bk2,
+        topk=topk,
+        routed_scale=float(routed_scale),
+        ar_spec=ar_spec,
+        fast=fast,
+        w2_n_chunk=w2_n_chunk,
+        compact=compact,
+        local_wtab=use_local_wtab,
+        early_prime=early_prime,
+        fast_route_prime=fast_route_prime,
+        vpu_opt=vpu_opt,
+        dense_staged=dense_staged,
+        wslot_opt=wslot_opt,
+        hoist_wtab=hoist_wtab,
+        fast_tail=fast_tail,
+        fused_x_quant=use_fused_x_quant,
+        compact_xq_u32=use_compact_xq_u32,
+    )
+    scratch = [
+        pltpu.VMEM((nb, h // _PACK4, g * 2 * i), jnp.uint32),
+        pltpu.VMEM((nb, g, i // _PACK4, h), jnp.uint32),
+        pltpu.VMEM((nb, b13, 1, g * 2 * i), jnp.float32),
+        pltpu.VMEM((nb, g, b2, 1, h), jnp.float32),
+        pltpu.VMEM((h, 2 * shared_inter), FP8),
+        pltpu.VMEM((1, 2 * shared_inter), jnp.float32),
+        pltpu.VMEM((shared_inter, h), FP8),
+        pltpu.VMEM((1, h), jnp.float32),
+        xq_scr,
+        xs_scr,
+        pltpu.VMEM((owner_rows, h), jnp.float32),
+        pltpu.VMEM((m, h), _shared_scratch_dtype(m)),
+        pltpu.VMEM((rows, wtab_w), jnp.float32),
+        pltpu.VMEM((4 if fast else 1, e_pad), jnp.int32),
+        pltpu.SMEM((4 if fast else 1, e_pad), jnp.int32),
+        pltpu.SMEM((padded_active,), jnp.int32),
+        pltpu.SemaphoreType.DMA((nb, 4 * g)),
+        pltpu.SemaphoreType.DMA((4,)),
+        pltpu.SemaphoreType.DMA((1,)),
+        *sched_scratch,
+        *all_reduce.scratch_shapes(ar_spec),
+    ]
+    name = kernel_name(
+        experts,
+        m,
+        h,
+        i,
+        shared_inter,
+        n_ranks,
+        num_experts,
+        fast,
+        split_meta,
+        w2_n_chunk,
+        nb=nb,
+        pair_rows=ar_spec.pair_rows,
+        piece_rows=ar_spec.piece_rows,
+        rs_pair_rows=ar_spec.rs_pair_rows,
+        ar_fast_pairs=ar_spec.fast_pairs,
+        compact=compact,
+        compact_rows=compact_rows,
+        tag_extra=tag_extra,
+        pf_qkva=bool(pf_s),
+    )
+    operands = (*metas, x, scores, bias.reshape(1, e_pad), *weights)
+    if pf_s:
+        # TPU_GLMMK_S5A_PREFETCH_QKVA: _pfq_entry splits the refs (metas, 11
+        # base inputs, the N-major qkv_a weight, out_ref, w_res, base scratch,
+        # one DMA semaphore last).
+        kernel_fn = functools.partial(
+            _pfq_entry, n_meta=len(metas), split_meta=split_meta, **base_kw
+        )
+        out_shape = [
+            jax.ShapeDtypeStruct((m, h), x.dtype),  # layer L's MoE out
+            # w_res: fused_norm_qkva's ring slots 0..S-1
+            jax.ShapeDtypeStruct(
+                (pf_s, qkva_next.shape[1], PFQ_TILE_K), qkva_next.dtype
+            ),
+        ]
+        in_specs = [vmem, vmem, vmem, *[hbm] * 8, hbm]
+        out_specs = [vmem, vmem]
+        scratch.append(pltpu.SemaphoreType.DMA((1,)))
+        # fused_norm_qkva's _n_major + hbm_pin: a bitcast to N-major, kept in
+        # HBM so XLA does not stage the weight into VMEM.
+        operands += (
+            pltpu.with_memory_space_constraint(_fnq._n_major(qkva_next), pltpu.HBM),
+        )
+    else:
+        kernel_fn = functools.partial(
+            _split_entry if split_meta else _kernel, **base_kw
+        )
+        out_shape = jax.ShapeDtypeStruct((m, h), x.dtype)
+        in_specs = [vmem, vmem, vmem, *[hbm] * 8]
+        out_specs = vmem
+    out = pl.pallas_call(
+        kernel_fn,
+        out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=len(metas),
-            in_specs=[vmem, vmem, vmem, *[hbm] * 8],
-            out_specs=vmem,
-            scratch_shapes=[
-                pltpu.VMEM((nb, h // _PACK4, g * 2 * i), jnp.uint32),
-                pltpu.VMEM((nb, g, i // _PACK4, h), jnp.uint32),
-                pltpu.VMEM((nb, b13, 1, g * 2 * i), jnp.float32),
-                pltpu.VMEM((nb, g, b2, 1, h), jnp.float32),
-                pltpu.VMEM((h, 2 * shared_inter), FP8),
-                pltpu.VMEM((1, 2 * shared_inter), jnp.float32),
-                pltpu.VMEM((shared_inter, h), FP8),
-                pltpu.VMEM((1, h), jnp.float32),
-                xq_scr,
-                xs_scr,
-                pltpu.VMEM((owner_rows, h), jnp.float32),
-                pltpu.VMEM((m, h), _shared_scratch_dtype(m)),
-                pltpu.VMEM((rows, wtab_w), jnp.float32),
-                pltpu.VMEM((4 if fast else 1, e_pad), jnp.int32),
-                pltpu.SMEM((4 if fast else 1, e_pad), jnp.int32),
-                pltpu.SMEM((padded_active,), jnp.int32),
-                pltpu.SemaphoreType.DMA((nb, 4 * g)),
-                pltpu.SemaphoreType.DMA((4,)),
-                pltpu.SemaphoreType.DMA((1,)),
-                *sched_scratch,
-                *all_reduce.scratch_shapes(ar_spec),
-            ],
+            in_specs=in_specs,
+            out_specs=out_specs,
+            scratch_shapes=scratch,
         ),
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=limit, collective_id=all_reduce.COLLECTIVE_ID
         ),
-        name=kernel_name(
-            experts,
-            m,
-            h,
-            i,
-            shared_inter,
-            n_ranks,
-            num_experts,
-            fast,
-            split_meta,
-            w2_n_chunk,
-            nb=nb,
-            pair_rows=ar_spec.pair_rows,
-            piece_rows=ar_spec.piece_rows,
-            rs_pair_rows=ar_spec.rs_pair_rows,
-            ar_fast_pairs=ar_spec.fast_pairs,
-            compact=compact,
-            compact_rows=compact_rows,
-            tag_extra=tag_extra,
-        ),
-    )(
-        *metas,
-        x,
-        scores,
-        bias.reshape(1, e_pad),
-        *weights,
-    )
+        name=name,
+    )(*operands)
+    return tuple(out) if pf_s else out

@@ -87,3 +87,58 @@ def test_matches_today(rows):
         assert _bits(got[6]) == _bits(qs)
     bad = K.reference(*args, eps=EPS, q_eps=Q_EPS, kv_eps=1e-2, q_rank=Q, kv_rank=KV)
     assert _bits(got[3]) != _bits(bad[3])
+
+
+def _n_major_slabs(w_q, slabs):
+    """The first `slabs` K-slabs of the N-major weight, as fused_norm_qkva's
+    ring holds them: [slabs, n_out, TILE_K]."""
+    wn = np.asarray(K._n_major(w_q))
+    t = K.TILE_K
+    return jnp.asarray(np.stack([wn[:, j * t : (j + 1) * t] for j in range(slabs)]))
+
+
+@pytest.mark.parametrize("rows", [4, 8, 16])
+@pytest.mark.parametrize("slabs", [1, 3, H // K.TILE_K])
+def test_resident_slabs_are_bit_for_bit(rows, slabs):
+    """TPU_GLMMK_S5A_PREFETCH_QKVA: the first `slabs` weight slabs read from a
+    VMEM-resident input give the streamed call's outputs bit for bit; slabs
+    from the wrong K offset (a positive control) do not."""
+    on_tpu = jax.devices()[0].platform == "tpu"
+    args = _inputs(rows, seed=1)
+    kw = dict(
+        eps=EPS,
+        q_eps=Q_EPS,
+        kv_eps=KV_EPS,
+        q_rank=Q,
+        kv_rank=KV,
+        hbm_pin=on_tpu,
+        interpret=not on_tpu,
+    )
+    want = K.fused_norm_qkva(*args, **kw)
+    got = K.fused_norm_qkva(*args, **kw, w_resident=_n_major_slabs(args[3], slabs))
+    assert K.LAST_RESIDENT_PLAN["rw"] == slabs, K.LAST_RESIDENT_PLAN
+    for g, w in zip(got, want):
+        assert _bits(g) == _bits(w)
+    wrong = jnp.roll(_n_major_slabs(args[3], H // K.TILE_K), -1, axis=0)[:slabs]
+    bad = K.fused_norm_qkva(*args, **kw, w_resident=wrong)
+    assert _bits(bad[2]) != _bits(want[2])
+
+
+def test_mismatched_resident_slabs_stream_instead():
+    """A resident input of the wrong shape or dtype is ignored (every slab
+    streams) and the plan records why."""
+    args = _inputs(4, seed=2)
+    kw = dict(
+        eps=EPS, q_eps=Q_EPS, kv_eps=KV_EPS, q_rank=Q, kv_rank=KV,
+        hbm_pin=False, interpret=jax.devices()[0].platform != "tpu",
+    )  # fmt: skip
+    want = K.fused_norm_qkva(*args, **kw)
+    n_out = Q + KV + ROPE
+    for res in (
+        jnp.zeros((2, n_out, K.TILE_K // 2), jnp.float8_e4m3fn),
+        jnp.zeros((2, n_out, K.TILE_K), jnp.bfloat16),
+    ):
+        got = K.fused_norm_qkva(*args, **kw, w_resident=res)
+        assert K.LAST_RESIDENT_PLAN["rw"] == 0, K.LAST_RESIDENT_PLAN
+        for g, w in zip(got, want):
+            assert _bits(g) == _bits(w)

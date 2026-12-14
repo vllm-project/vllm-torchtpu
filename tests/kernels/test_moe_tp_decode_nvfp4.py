@@ -5419,3 +5419,171 @@ def test_prefill_above_bucket_gate_edge_avoids_dynamo_specialization():
             ConstraintViolationError, match="specialized it to be a constant"
         ):
             real_torch._dynamo.explain(_make_step(bad_edge, min_bucket))(pos_bad)
+
+
+def _qkva_weight(h: int, seed: int) -> jax.Array:
+    """A canonical [h, 2624] fp8 qkv_a weight (GLM-5.2's fused q_a + kv_a)."""
+    rng = np.random.default_rng(seed)
+    w = rng.standard_normal((h, 2048 + 512 + 64)).astype(np.float32) * 0.3
+    return jnp.asarray(w, FP8)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+@pytest.mark.parametrize("rows", [4, 8, 16])
+def test_qkva_prefetch_keeps_y_and_returns_the_slabs(rows: int):
+    """TPU_GLMMK_S5A_PREFETCH_QKVA: with pf_qkva_slabs the dense call's y is
+    the plain call's bit for bit, and w_res holds the next layer's first
+    N-major K-slabs exactly (fused_norm_qkva's ring slots)."""
+    mesh = _require_tpu_mesh()
+    cfg = SMALL_TP8
+    ws = _build_sharded_weights(mesh, cfg, seed=3)
+    x, scores, bias = _make_routing_inputs(rows, cfg, mode="uniform", seed=300 + rows)
+    qkva = _qkva_weight(cfg["h"], seed=rows)
+    slabs = cfg["h"] // nvfp4_kernel_impl.PFQ_TILE_K
+    specs = (P("d"), P("d"), P(), P(), P("d"), P("d")) + (P("d"),) * 8 + (P(),)
+    ranks = jnp.arange(N_RANKS, dtype=jnp.int32).reshape(N_RANKS, 1)
+    e0s = jnp.asarray(_experts_start_per_rank(cfg))
+
+    def body(x_s, s_s, b, nv, r, e0, *ws_and_q):
+        *wts, q = ws_and_q
+        kw = dict(
+            routed_scale=ROUTED_SCALE,
+            topk=cfg["topk"],
+            n_ranks=N_RANKS,
+            fast=True,
+            w2_n_chunk=2048,
+        )
+        call = (x_s, s_s, b, nv[0], r.reshape(()), *wts, e0.reshape(()))
+        plain = kernel.moe_tp_decode_nvfp4(*call, **kw)
+        y, w_res = kernel.moe_tp_decode_nvfp4(
+            *call, **kw, qkva_next=q, pf_qkva_slabs=slabs
+        )
+        return plain, y, w_res[None]
+
+    fn = jax.jit(
+        jax.shard_map(
+            body,
+            mesh=mesh,
+            in_specs=specs,
+            out_specs=(P("d"), P("d"), P("d")),
+            check_vma=False,
+        )
+    )
+    args = [
+        jax.device_put(a, NamedSharding(mesh, sp))
+        for a, sp in zip(
+            (
+                jnp.tile(x, (N_RANKS, 1)),
+                jnp.tile(scores, (N_RANKS, 1)),
+                bias,
+                jnp.asarray([rows], dtype=jnp.int32),
+                ranks,
+                e0s,
+            ),
+            specs[:6],
+        )
+    ] + [*ws, jax.device_put(qkva, NamedSharding(mesh, P()))]
+    plain, y, w_res = fn(*args)
+    assert nvfp4_kernel_impl.last_pfq_plan_info["used"] == slabs
+    np.testing.assert_array_equal(
+        np.asarray(lax.bitcast_convert_type(y, jnp.uint16)),
+        np.asarray(lax.bitcast_convert_type(plain, jnp.uint16)),
+    )
+    t = nvfp4_kernel_impl.PFQ_TILE_K
+    wn = np.asarray(lax.bitcast_convert_type(qkva.T, jnp.uint8))
+    want = np.stack([wn[:, j * t : (j + 1) * t] for j in range(slabs)])
+    got = np.asarray(lax.bitcast_convert_type(w_res, jnp.uint8))
+    assert got.shape == (N_RANKS, slabs, qkva.shape[1], t)
+    for r in range(N_RANKS):
+        np.testing.assert_array_equal(got[r], want)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+@pytest.mark.parametrize("n", [1, 2, 4, 8, 16, 32])
+def test_next_qkva_op_body_matches_moe_then_norm_qkva(n: int):
+    """The op body that also runs layer L+1's fused_norm_qkva (prefetching its
+    first slabs at kernel rows <= S5A_MAX_KERNEL_M, streaming above) equals
+    the plain MoE body followed by the streamed fused_norm_qkva, bit for bit."""
+    mesh = _require_tpu_mesh()
+    from vllm_torchtpu.kernels import fused_norm_qkva as fnq
+    from vllm_torchtpu.layers.adapter import moe_tp_decode_nvfp4 as adapter
+
+    cfg = SMALL_TP8
+    h, q_rank, kv_rank = cfg["h"], 2048, 512
+    ws = _build_sharded_weights(mesh, cfg, seed=4)
+    x, scores, bias = _make_routing_inputs(n, cfg, mode="uniform", seed=400 + n)
+    rng = np.random.default_rng(n)
+    res = jnp.asarray(rng.standard_normal((n, h)).astype(np.float32), BF16)
+    lnw = jnp.asarray(1 + 0.1 * rng.standard_normal(h).astype(np.float32), BF16)
+    wq = _qkva_weight(h, seed=n + 1)
+    w_s = jnp.asarray(rng.uniform(0.002, 0.02, wq.shape[1]).astype(np.float32))
+    qa = jnp.asarray(1 + 0.1 * rng.standard_normal(q_rank).astype(np.float32), BF16)
+    kva = jnp.asarray(1 + 0.1 * rng.standard_normal(kv_rank).astype(np.float32), BF16)
+    eps = (1e-5, 1e-6, 1e-6)
+    statics = adapter._OpStatics(
+        topk=cfg["topk"],
+        routed_scale=ROUTED_SCALE,
+        activation="silu",
+        use_sparse_core=False,
+        onehot_threshold=0,
+        use_ep=False,
+        router_bias=False,
+        fast=True,
+    )
+    qkva_statics = {
+        "eps": eps,
+        "ranks": (q_rank, kv_rank, 64),
+        "tile_k": fnq.TILE_K,
+        "emit_y": True,
+        "slabs": h // fnq.TILE_K,
+    }
+    plain_body = adapter._op_body(statics, N_RANKS, "d")
+    nq_body = adapter._op_body(statics, N_RANKS, "d", qkva_statics)
+
+    def body(*a):
+        moe_args, (r_, lnw_, wq_, ws_, qa_, kva_) = a[:14], a[14:]
+        got = nq_body(*moe_args, r_, lnw_, wq_, ws_, qa_, kva_)
+        y = plain_body(*moe_args)
+        want = fnq.fused_norm_qkva(
+            y, r_, lnw_, wq_, ws_, qa_, kva_,
+            eps=eps[0], q_eps=eps[1], kv_eps=eps[2], q_rank=q_rank,
+            kv_rank=kv_rank, emit_q8=False, emit_y=True, emit_qc=True,
+        )  # fmt: skip
+        return tuple(got), (y, want[1], want[0], *want[2:5])
+
+    specs = (P("d"), P("d"), P(), P()) + (P("d"),) * 10 + (P("d"),) + (P(),) * 5
+    fn = jax.jit(
+        jax.shard_map(
+            body,
+            mesh=mesh,
+            in_specs=specs,
+            out_specs=((P("d"),) * 6, (P("d"),) * 6),
+            check_vma=False,
+        )
+    )
+    ranks = jnp.arange(N_RANKS, dtype=jnp.int32).reshape(N_RANKS, 1)
+    e0s = jnp.zeros((N_RANKS, 1), dtype=jnp.int32)
+    vals = (
+        jnp.tile(x, (N_RANKS, 1)),
+        jnp.tile(scores, (N_RANKS, 1)),
+        bias,
+        jnp.zeros((64,), dtype=jnp.bool_),
+        *ws,
+        ranks,
+        e0s,
+        jnp.tile(res, (N_RANKS, 1)),
+        lnw,
+        wq,
+        w_s,
+        qa,
+        kva,
+    )
+    args = [jax.device_put(v, NamedSharding(mesh, s)) for v, s in zip(vals, specs)]
+    got, want = fn(*args)
+    for g, w in zip(got, want):
+        np.testing.assert_array_equal(
+            np.asarray(lax.bitcast_convert_type(g, jnp.uint16)),
+            np.asarray(lax.bitcast_convert_type(w, jnp.uint16)),
+        )
