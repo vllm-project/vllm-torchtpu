@@ -65,6 +65,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_torchtpu import _patch_vllm_hybrid_pcp_block_sizes
 from vllm_torchtpu.gdn_pool_layout import QWEN_GDN_ARCHITECTURES
 from vllm_torchtpu.kv_cache_materializer import layer_to_pool_index
 from vllm_torchtpu.layers import register_layers
@@ -2428,6 +2429,9 @@ def test_kv_cache_grouping_delegates_uniform_and_disabled_modes() -> None:
         k3_config, dict(uniform_type_specs)
     ) == get_kv_cache_groups(k3_config, dict(uniform_type_specs))
 
+    # With the hybrid manager off, vLLM cannot promote Mamba and attention specs
+    # to one type; the TPU patch leaves them as they are instead of raising.
+    _patch_vllm_hybrid_pcp_block_sizes()
     disabled_config = _kv_grouping_vllm_config(
         max_model_len=262144, num_spec=3, disable_hybrid=True
     )
@@ -2445,3 +2449,46 @@ def test_kv_cache_grouping_delegates_uniform_and_disabled_modes() -> None:
     assert Qwen4ExpForCausalLM.get_kv_cache_groups(
         k3_config, dict(unequal_page_size_specs)
     ) == get_kv_cache_groups(k3_config, dict(unequal_page_size_specs))
+
+
+def test_kv_cache_grouping_keeps_qsa_main_and_index_caches_together() -> None:
+    """QSA addresses a layer's index cache through its main cache's block table."""
+    config = _kv_grouping_vllm_config(max_model_len=262144, num_spec=3)
+    mamba_specs = _hybrid_kv_specs(
+        num_mamba=37,
+        num_attn=0,
+        block_size=896,
+        page_size_padded=917504,
+        num_spec=3,
+    )
+    main_spec = FullAttentionSpec(
+        block_size=896,
+        num_kv_heads=1,
+        head_size=256,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=917504,
+    )
+    qsa_layers = [f"model.layers.{i}.self_attn" for i in range(13)]
+    shared_spec: dict[str, KVCacheSpec] = {
+        **mamba_specs,
+        **{f"{layer}.attn": main_spec for layer in qsa_layers},
+        **{f"{layer}.index_cache": main_spec for layer in qsa_layers},
+    }
+    groups = Qwen4ExpForCausalLM.get_kv_cache_groups(config, dict(shared_spec))
+    assert [len(group.layer_names) for group in groups] == [19, 18, 26]
+
+    # A second FullAttentionSpec with the same padded page would give the index
+    # caches a group, and so a block table, of their own.
+    index_spec = FullAttentionSpec(
+        block_size=896,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=917504,
+    )
+    split_spec: dict[str, KVCacheSpec] = {
+        **shared_spec,
+        **{f"{layer}.index_cache": index_spec for layer in qsa_layers},
+    }
+    with pytest.raises(ValueError, match="different KV cache groups"):
+        Qwen4ExpForCausalLM.get_kv_cache_groups(config, dict(split_spec))

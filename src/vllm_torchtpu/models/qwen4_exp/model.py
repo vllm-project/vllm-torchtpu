@@ -424,11 +424,11 @@ def _best_hybrid_group_size(
 
     Each FullAttention bucket stays unsplit (``group_size >= len(layers)``) so
     layers sharing a spec (such as QSA's main and index caches) stay on one
-    block table, while distinct FullAttention specs with equal padded page size
-    (such as a future separate compact index cache) still group independently as
-    in vLLM's default planner. Watchpoint: if PLEStateCache ever stops sharing
-    GDN's MambaSpec (for example via ``tp_replicated=True``), PLE becomes a
-    1-layer bucket.
+    block table. Distinct FullAttention specs with equal padded page size land
+    in separate groups, which ``_check_qsa_caches_share_a_group`` rejects for a
+    QSA layer's main and index caches. Watchpoint: if PLEStateCache ever stops
+    sharing GDN's MambaSpec (for example via ``tp_replicated=True``), PLE
+    becomes a 1-layer bucket.
     """
     bucket_costs = [
         (
@@ -459,6 +459,28 @@ def _best_hybrid_group_size(
     return min(candidates, key=per_request_layer_blocks)
 
 
+def _check_qsa_caches_share_a_group(groups: list[KVCacheGroupSpec]) -> None:
+    """Rejects groups that separate a QSA layer's main and index caches.
+
+    ``Qwen4ExpQSA`` addresses its index cache through the main cache's block
+    table, so both caches of a layer must sit in one KV cache group.
+    """
+    group_of = {
+        name: idx for idx, group in enumerate(groups) for name in group.layer_names
+    }
+    for name, idx in group_of.items():
+        if not name.endswith(".index_cache"):
+            continue
+        main_name = name.removesuffix(".index_cache") + ".attn"
+        main_idx = group_of.get(main_name)
+        if main_idx is not None and main_idx != idx:
+            raise ValueError(
+                f"QSA index cache {name} and main cache {main_name} are in "
+                "different KV cache groups, but Qwen4ExpQSA addresses both "
+                "through the main cache's block table."
+            )
+
+
 def get_qwen4_exp_kv_cache_groups(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],
@@ -486,7 +508,9 @@ def get_qwen4_exp_kv_cache_groups(
             default_size,
             tuple(len(layers) for layers in grouped_layers),
         )
-    return create_kv_cache_group_specs(kv_cache_spec, grouped_layers)
+    groups = create_kv_cache_group_specs(kv_cache_spec, grouped_layers)
+    _check_qsa_caches_share_a_group(groups)
+    return groups
 
 
 class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsKVCacheGrouping):
