@@ -251,6 +251,7 @@ if TYPE_CHECKING:
     TPU_SPEC_SUBST_EXTRACT_FUSION: bool = False
     TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: bool = False
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
+    TPU_HOST_PYSAMPLE: str = ""
     TPU_HOST_TOKEN_PADDING_REUSE: bool = False
     TPU_HOST_SAMPLING_PARAMS_REUSE: bool = False
     TPU_HOST_ASYNC_PARSE_ONCE: bool = False
@@ -2126,6 +2127,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HOST_STAGE_TIMING_HOST_ONLY": env_bool(
         "TPU_HOST_STAGE_TIMING_HOST_ONLY", default=False
     ),
+    # Pure-Python host stack sampler on profiler rank 0 (sys._current_frames
+    # from a daemon thread): "start_step:duration_s:hz[:repeat_every_steps]",
+    # e.g. "60000:60:250:120000"; "" = off. See runner/host_sampler.py.
+    "TPU_HOST_PYSAMPLE": env_str("TPU_HOST_PYSAMPLE", default=""),
     # Keep the device token-padding masks of the last few (valid, padded)
     # splits and switch between them, instead of a host alloc plus a
     # synchronous H2D write whenever the split changes (twice per spec-decode

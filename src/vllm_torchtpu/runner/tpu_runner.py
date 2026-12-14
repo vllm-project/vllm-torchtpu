@@ -172,7 +172,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
-from vllm_torchtpu.runner import greedy_top_tokens
+from vllm_torchtpu.runner import greedy_top_tokens, host_sampler
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import mkb_head as mkb_head_lib
 from vllm_torchtpu.runner import utils as runner_utils
@@ -935,6 +935,8 @@ class TPUModelRunner(GPUModelRunner):
     # fused path stays off until then.
     _fused_post_logits_dtype: torch.dtype | None = None
     _fused_post_bodies: tuple | None = None
+    # TPU_HOST_PYSAMPLE: set in __init__ on profiler rank 0 when on.
+    _host_sampler: host_sampler.HostSampler | None = None
     # TPU_MINIMAX_M3_WHOLE_STEP: armed by `_precompile_whole_step`.
     _whole_step_ready: bool = False
     # Set once the spec-decode warm-up finished: from then on a whole-step
@@ -1477,6 +1479,7 @@ class TPUModelRunner(GPUModelRunner):
             profiler_rank, device_events=not envs.TPU_HOST_STAGE_TIMING_HOST_ONLY
         )
         self._bucket_stats = BucketStats(enabled=profiler_rank == 0)
+        self._host_sampler = host_sampler.install(self, enabled=profiler_rank == 0)
         self._token_copy_handoff = (
             TokenCopyHandoff() if envs.VLLM_TPU_TOKEN_COPY_HANDOFF else None
         )
@@ -4767,6 +4770,8 @@ class TPUModelRunner(GPUModelRunner):
             assert sizing_input is not None
             num_tokens_padded = sizing_input.shape[0]
             self._token_padding_update(num_tokens_padded)
+            if (sampler := getattr(self, "_host_sampler", None)) is not None:
+                sampler.tag_bucket(num_tokens_padded, spec_decode_metadata is not None)
             intermediate_tensors = None
             if self._pp_wave is not None:
                 intermediate_tensors = self._pp_wave.start_forward(num_tokens_padded)
@@ -7239,6 +7244,9 @@ class TPUModelRunner(GPUModelRunner):
         whole step only if nearly every decode step takes it)."""
         n = self.__dict__.setdefault("_whole_step_counts", [0, 0, 0])
         n[slot] += 1
+        sampler = getattr(self, "_host_sampler", None)
+        if slot and sampler is not None:
+            sampler.tag_path("whole" if slot == 1 else "miss")
         if slot == 0 and n[0] % self._FUSED_POST_TALLY_EVERY == 0:
             logger.info(
                 "TPU_MINIMAX_M3_WHOLE_STEP tally: whole-step %d / %d spec decode "
