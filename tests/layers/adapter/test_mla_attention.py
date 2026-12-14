@@ -2117,3 +2117,76 @@ def test_packed_rope_refuses_tensorcore_layouts(monkeypatch, layout_env):
         PallasMLAttentionBackend.get_sparse_kv_cache_specs(
             2, 256, 576, torch.float8_e4m3fn
         )
+
+
+# W_UV before the DCP merge: project here, or hand W_UV to the online combine.
+
+
+def _uv_layer():
+    return SimpleNamespace(
+        W_UV_dcp_qrep=torch.zeros((16, 512, 256), dtype=torch.bfloat16),
+        W_UV_dcp_qrep_scale=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "uv_first, oproj_all_reduce, combine_applies, expect",
+    [
+        # Not a W_UV-before-merge step: the partial goes to the merge as is.
+        (False, False, True, "as_is"),
+        # The online combine projects it: latent partial plus W_UV.
+        (True, False, True, "combine"),
+        # The combine cannot (or is off): project here, no W_UV.
+        (True, False, False, "project"),
+        # The o_proj all-reduce takes the projected partial.
+        (True, True, True, "project"),
+    ],
+)
+def test_uv_before_merge_partial_dispatch(
+    uv_first, oproj_all_reduce, combine_applies, expect, monkeypatch
+):
+    layer = _uv_layer()
+    partial = torch.randn(32, 16, 512).to(torch.bfloat16)
+    projected = torch.zeros(32, 16, 256)
+    calls = []
+    monkeypatch.setattr(
+        attention_adapter,
+        "project_uv_heads",
+        lambda p, w, s, out_dtype=None: calls.append((p, w, s, out_dtype)) or projected,
+    )
+    monkeypatch.setattr(
+        cp_mla, "online_uv_combine_applies", lambda *a, **k: combine_applies
+    )
+    monkeypatch.setattr(envs, "TPU_DCP_RS_OUT_PRECISION", True)
+    out, w_uv = attention_adapter._uv_before_merge_partial(
+        partial,
+        layer,
+        uv_first=uv_first,
+        oproj_all_reduce=oproj_all_reduce,
+        is_backbone=True,
+        wire_dtype=torch.bfloat16,
+    )
+    if expect == "as_is":
+        assert out is partial and w_uv is None and not calls
+    elif expect == "combine":
+        assert out is partial and w_uv is layer.W_UV_dcp_qrep and not calls
+    else:
+        assert out is projected and w_uv is None
+        ((p, w, s, out_dtype),) = calls
+        assert p is partial and w is layer.W_UV_dcp_qrep and s is None
+        assert out_dtype == torch.bfloat16
+
+
+def test_uv_before_merge_partial_skips_the_layer_without_uv_first():
+    """Off the W_UV-before-merge path the layer's W_UV buffers are not read
+    (a layer without them still takes the merge)."""
+    partial = torch.randn(8, 16, 512)
+    out, w_uv = attention_adapter._uv_before_merge_partial(
+        partial,
+        SimpleNamespace(),
+        uv_first=False,
+        oproj_all_reduce=False,
+        is_backbone=True,
+        wire_dtype=torch.bfloat16,
+    )
+    assert out is partial and w_uv is None

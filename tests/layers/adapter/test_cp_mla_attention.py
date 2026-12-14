@@ -1836,3 +1836,91 @@ def test_rs_out_precision_chunked_merge_is_bitwise_the_unchunked_merge(
         # wire). Two ranks' terms round to the same bits on this data.
         f32 = _rs_merge_whole(outputs, lses, monkeypatch)
         assert not torch.equal(today.view(torch.int16), f32.view(torch.int16))
+
+
+# ===================================================================== #
+# W_UV inside the online combine (`TPU_DCP_ONLINE_LSE_COMBINE_UV`).
+# ===================================================================== #
+
+
+def _uv_gate_env(monkeypatch, *, enabled=True):
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_ONLINE_LSE_COMBINE_UV", enabled)
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_RS_OUT_PRECISION", True)
+    monkeypatch.setattr(cp_mla.envs, "TPU_FUSED_PROJECT_UV", True)
+    monkeypatch.setattr(cp_mla, "can_use_fused_project_uv", lambda *a, **k: True)
+    monkeypatch.setattr(cp_mla, "online_lse_combine_applies", lambda *a, **k: True)
+
+
+_UV_GATE_BASE = dict(
+    num_tokens=32,
+    is_backbone=True,
+    partial_dtype=torch.bfloat16,
+    w_dtype=torch.bfloat16,
+    scaled=False,
+    wire_dtype=torch.bfloat16,
+)
+
+
+@pytest.mark.parametrize(
+    "change, want",
+    [
+        ({}, True),
+        ({"w_dtype": torch.float8_e4m3fn}, True),
+        ({"enabled": False}, False),
+        # The MTP drafter: no narrowed merge.
+        ({"is_backbone": False}, False),
+        ({"wire_dtype": torch.float32}, False),
+        ({"wire_dtype": None}, False),
+        ({"scaled": True}, False),
+        ({"w_dtype": torch.float32}, False),
+        ({"partial_dtype": torch.float32}, False),
+    ],
+)
+def test_online_uv_combine_applies_gates(change, want, monkeypatch):
+    case = {**_UV_GATE_BASE, **change}
+    _uv_gate_env(monkeypatch, enabled=case.pop("enabled", True))
+    heads = 64
+    w_uv = torch.zeros((heads, 512, 256), dtype=case["w_dtype"])
+    scale = torch.ones((heads, 1, 256)) if case["scaled"] else None
+    assert (
+        cp_mla.online_uv_combine_applies(
+            case["num_tokens"],
+            case["is_backbone"],
+            num_heads=heads,
+            partial_dtype=case["partial_dtype"],
+            w_uv=w_uv,
+            w_uv_scale=scale,
+            wire_dtype=case["wire_dtype"],
+        )
+        is want
+    )
+
+
+def test_merge_hands_w_uv_to_the_online_combine(monkeypatch):
+    """Where the gate holds, the merge passes the latent partial and W_UV to
+    the online combine (which projects it); elsewhere `w_uv` is refused."""
+    seen = []
+    monkeypatch.setattr(
+        cp_mla,
+        "merge_lse_partials_online_combine",
+        lambda o, lse, g, query_start_loc=None, w_uv=None: (
+            seen.append((tuple(o.shape), w_uv)) or o[:, :8, :256]
+        ),
+    )
+    outputs, lses = _partials(np.random.default_rng(31), 8, tokens=32, vdim=512)
+    monkeypatch.setattr(cp_mla, "get_dcp_group", lambda: _FakeGroup(outputs, lses, 0))
+    partial = outputs[0].to(torch.bfloat16)
+    w_uv = torch.zeros((partial.shape[1], 512, 256), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(cp_mla, "online_uv_combine_applies", lambda *a, **k: True)
+    cp_mla.merge_lse_partials_scatter_heads(
+        partial, lses[0], is_backbone=True, wire_dtype=torch.bfloat16, w_uv=w_uv
+    )
+    assert len(seen) == 1 and seen[0][0] == tuple(partial.shape)
+    assert seen[0][1] is w_uv
+
+    monkeypatch.setattr(cp_mla, "online_uv_combine_applies", lambda *a, **k: False)
+    with pytest.raises(ValueError, match="online_uv_combine_applies"):
+        cp_mla.merge_lse_partials_scatter_heads(
+            partial, lses[0], is_backbone=True, wire_dtype=torch.bfloat16, w_uv=w_uv
+        )
