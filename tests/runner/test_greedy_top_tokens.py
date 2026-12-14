@@ -11,8 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU_GREEDY_TOP_TOKENS: the vocabulary-parallel argmax against the
-full-logits argmax, and when a step may take it."""
+"""The vocabulary-parallel greedy argmax (default through
+``tpu_vocab_parallel_sampling``, strict with ``TPU_GREEDY_TOP_TOKENS``) against
+the full-logits argmax, and when a step may take it."""
 
 import logging
 import math
@@ -621,6 +622,6 @@ def test_log_step_path_logs_each_path_once():
         logger.setLevel(old_level)
         logging.disable(old_disable)
     assert [r.getMessage() for r in records] == [
-        "TPU_GREEDY_TOP_TOKENS: a speculative verify step took the top tokens",
-        "TPU_GREEDY_TOP_TOKENS: a non-speculative step took the top tokens",
+        "Vocab-parallel greedy argmax: a speculative verify step took the top tokens",
+        "Vocab-parallel greedy argmax: a non-speculative step took the top tokens",
     ]
