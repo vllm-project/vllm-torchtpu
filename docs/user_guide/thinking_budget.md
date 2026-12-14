@@ -65,7 +65,7 @@ The runner does not override other constraints. If structured outputs or `min_to
 1. **Closing on the parser's end marker.** Upstream vLLM closes thinking only on the full `reasoning_end_str` token sequence. The TPU runner also closes it on the parser's own end marker, so a `reasoning_end_str` with a transition phrase or a suffix still closes thinking when the model writes the marker itself.
 2. **Constraint masks.** Upstream vLLM sets the forced token's logit to `1e9`, overriding structured-output and `min_tokens` masks. The TPU runner defers forcing until those masks allow the token.
 
-## Speculative decoding and `TPU_GREEDY_TOP_TOKENS`
+## Speculative decoding and the vocabulary-parallel greedy path
 
 With [speculative decoding](speculative_decoding.md), the runner enforces the budget in the verification step: it forces the target and bonus positions that reach the budget, and rejects any draft token that differs from the forced token. The cap is the same as without speculation; it has been validated with N-gram and MTP drafting.
 
@@ -75,8 +75,8 @@ On the vocabulary-parallel greedy path (`tpu_vocab_parallel_sampling`, `"greedy"
 
 - **Without a reasoning parser or `--reasoning-config`**, nothing is compiled or allocated and sampling is unchanged.
 - **With a parser, while no running request sets a budget**, sampling does no extra per-step work. In a mixed batch, requests without a budget are unaffected.
-- **Startup** precompiles the forcing kernels for every request bucket, plus every verify bucket with speculative decoding. On TPU v7x (`TP=8`), this took 3.7 s for plain decode (Qwen3-8B, 128 sequences), 15.7 s with MTP `K=2` (Qwen3.5-27B, 32 sequences), and 29.9 s with N-gram `K=3` (Qwen3-8B, 128 sequences). With `TPU_GREEDY_TOP_TOKENS`, which also warms the top-token variants, it took 5.6 s, 17.6 s, and 33.4 s. KV-cache capacity changed by at most one block.
-- **Decode** cost, measured on Qwen3-8B (TPU v7x, `TP=8`, greedy, `TPU_GREEDY_TOP_TOKENS=0`) with a budget large enough that no request was forced:
+- **Startup** precompiles the forcing kernels for every request bucket, plus every verify bucket with speculative decoding. On TPU v7x (`TP=8`), with the top-token variants also warmed (the default vocabulary-parallel greedy path), this took 5.6 s for plain decode (Qwen3-8B, 128 sequences), 17.6 s with MTP `K=2` (Qwen3.5-27B, 32 sequences), and 33.4 s with N-gram `K=3` (Qwen3-8B, 128 sequences); without them (`tpu_vocab_parallel_sampling="off"` or an ineligible model) it took 3.7 s, 15.7 s, and 29.9 s. KV-cache capacity changed by at most one block.
+- **Decode** cost, measured on Qwen3-8B (TPU v7x, `TP=8`, greedy, full-logits sampling) with a budget large enough that no request was forced:
 
 | Mode | Sequences | TPOT, no budget | TPOT, every request budgeted |
 | :--- | :--- | :--- | :--- |

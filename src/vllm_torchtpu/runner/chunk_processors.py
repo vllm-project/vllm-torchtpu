@@ -26,8 +26,9 @@ the host, updated through ``update_state``. The TPU runner samples each chunk
 separately, on bucket-padded device tensors inside compiled graphs, so a
 stateful processor has to advance its state on device right after sampling,
 without a host sync. The runner also has a speculative verify path (target and
-bonus rows plus the drafts to verify) and a ``TPU_GREEDY_TOP_TOKENS`` path with
-no full logits, which ``LogitsProcessor`` does not cover.
+bonus rows plus the drafts to verify) and a vocab-parallel greedy path
+(``runner/greedy_top_tokens.py``) with no full logits, which ``LogitsProcessor``
+does not cover.
 
 Construction: a processor's owner builds one handle per chunk and binds the
 chunk's context into it. It maps the chunk's rows to its own per-request state
@@ -46,7 +47,7 @@ Device rules for every hook:
 - Warm up compiled functions from the runner's precompile through the owner,
   as ``TPUModelRunner._precompile_thinking_budget`` does.
 
-Top tokens: on the ``TPU_GREEDY_TOP_TOKENS`` path the runner calls
+Top tokens: on the vocab-parallel greedy path the runner calls
 ``override_top_tokens`` / ``prepare_tokens`` instead of ``apply`` /
 ``prepare_logits``. A processor that cannot rewrite tokens must keep its steps
 on full logits before the forward pass, in

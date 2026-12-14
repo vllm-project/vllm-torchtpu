@@ -192,11 +192,12 @@ def log_step_path(is_spec_step: bool, req_ids: Sequence[str | None]) -> None:
         return
     if is_spec_step:
         logger.info_once(
-            "TPU_GREEDY_TOP_TOKENS: a speculative verify step took the top tokens"
+            "Vocab-parallel greedy argmax: a speculative verify step took the top "
+            "tokens"
         )
     else:
         logger.info_once(
-            "TPU_GREEDY_TOP_TOKENS: a non-speculative step took the top tokens"
+            "Vocab-parallel greedy argmax: a non-speculative step took the top tokens"
         )
 
 

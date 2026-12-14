@@ -619,7 +619,7 @@ def override_plain_top_tokens(
     nat_ids: tuple[int, ...],
     end_ids: tuple[int, ...],
 ) -> torch.Tensor:
-    """Override ``[rows, 1]`` ``TPU_GREEDY_TOP_TOKENS`` IDs with forced tokens.
+    """Override ``[rows, 1]`` vocab-parallel greedy IDs with forced tokens.
 
     ``state_table`` is unchanged; ``advance_plain_states`` advances it with the
     result.
