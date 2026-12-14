@@ -3824,6 +3824,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # shared gate_up / down / next qkv_proj weight scales, the router correction bias) at arm, so the MKB layer calls
     # take them as f32 and the per-call in-graph converts go away (same bits).
     "TPU_MINIMAX_M3_MK_PRECAST_SMALL": env_bool("TPU_MINIMAX_M3_MK_PRECAST_SMALL", default=False),
+    # Profiling only: each stage of the RH all-reduce kernels (barrier, reduce-scatter levels, all-gather, drain) in
+    # its own named scope (Mosaic trace regions with libtpu --xla_enable_custom_call_region_trace=true).
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_SCOPES": env_bool("TPU_TP_PALLAS_ALL_REDUCE_RH_SCOPES", default=False),
 }
 
 

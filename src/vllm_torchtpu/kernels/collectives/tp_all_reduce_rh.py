@@ -75,6 +75,28 @@ from vllm_torchtpu.kernels.collectives import tp_all_reduce as flat
 from vllm_torchtpu.kernels.collectives import tp_all_reduce_hier as hier
 
 BF16, F32 = jnp.bfloat16, jnp.float32
+# envs.TPU_TP_PALLAS_ALL_REDUCE_RH_SCOPES (profiling only): each stage of the kernels in its own named scope (Mosaic trace
+# regions; needs libtpu --xla_enable_custom_call_region_trace=true). Off: no scopes, the kernels are unchanged.
+
+
+class _Sc:
+    """Consecutive named scopes when the env is on, else no-ops."""
+
+    def __init__(self):
+        from vllm_torchtpu import envs
+
+        self.on, self.cur = bool(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_SCOPES), None
+
+    def enter(self, name):
+        self.close()
+        if self.on:
+            self.cur = jax.named_scope(name)
+            self.cur.__enter__()
+
+    def close(self):
+        if self.cur is not None:
+            self.cur.__exit__(None, None, None)
+            self.cur = None
 COLLECTIVE_ID = flat.COLLECTIVE_ID
 _MESH = pl.DeviceIdType.MESH
 _N = 8
@@ -172,10 +194,13 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
         p3own = tab_ref[P3OWN, me]
 
         # Every core writes only to its 3 partners (a symmetric relation).
+        sc = _Sc()
+        sc.enter("rh_barrier")
         barrier = pltpu.get_barrier_semaphore()
         for d in (sib, p2, p3):
             pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
         pl.semaphore_wait(barrier, 3)
+        sc.enter("rh_s1")
 
         def col(ref, k, p):  # chunk k, column part p of an [m, h] ref
             return ref.at[:, pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)]
@@ -215,6 +240,7 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
                                         s2_send.at[i, p], s2_recv.at[lax.rem(k, 2), p], p2))
                 else:
                     part(s2_keep.at[lax.rem(k, 2)], p)[...] = v
+        sc.enter("rh_s2")
         # 2. Second level: add p2's partials of the 2 kept chunks; p3's goes on.
         for idx, k in enumerate((p3own, own)):
             s = lax.rem(k, 2)
@@ -228,6 +254,7 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
                                         s3_recv.at[p], p3))
                 else:
                     part(s3_keep, p)[...] = v
+        sc.enter("rh_s3")
         # 3. Third level: the owned chunk's total, rounded once; the
         # all-gather starts per part.
         for p in range(parts):
@@ -239,6 +266,7 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
             for a, dev in enumerate((p3, p2, sib)):
                 sends.append(remote(part(red, p), col(y_ref, own, p), ag_send.at[a, p],
                                     ag_recv.at[own, p], dev))
+        sc.enter("rh_ag")
         # 4-6. Forward what arrives: p3's chunk to p2 and the sibling, p2's two
         # to the sibling.
         for p in range(parts):
@@ -252,11 +280,13 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
                 got = col(y_ref, k, p)
                 wait(got, ag_recv.at[k, p])
                 sends.append(remote(got, got, ag_send.at[5 + i, p], ag_recv.at[k, p], sib))
+        sc.enter("rh_ag_sib")
         for i in range(4):  # the sibling's half
             k = tab_ref[SIBORDER + i, me]
             for p in range(parts):
                 got = col(y_ref, k, p)
                 wait(got, ag_recv.at[k, p])
+        sc.enter("rh_epi")
         if fused:
             wv = w_ref[...]
 
@@ -270,8 +300,10 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
                 return carry
 
             lax.fori_loop(0, m // rb, norm_block, 0)
+        sc.enter("rh_drain")
         for c in sends:
             c.wait_send()
+        sc.close()
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     out_shape = jax.ShapeDtypeStruct((m, h), BF16)
@@ -387,10 +419,13 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
         own = tab_ref[OWN, me]
         p3own = tab_ref[P3OWN, me]
 
+        sc = _Sc()
+        sc.enter("rh_barrier")
         barrier = pltpu.get_barrier_semaphore()
         for d in (sib, p2, p3):
             pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
         pl.semaphore_wait(barrier, 3)
+        sc.enter("rh_s1")
 
         def col(ref, k, p):
             return ref.at[:, pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)]
@@ -437,6 +472,7 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
                                         s2_send.at[i, 1, p], s2_recv.at[s, 1, p], p2))
                 else:
                     part(s2_keep.at[lax.rem(k, 2)], p)[...] = v
+        sc.enter("rh_s2")
         for idx, k in enumerate((p3own, own)):
             s = lax.rem(k, 2)
             for p in range(parts):
@@ -452,6 +488,7 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
                                         s3_send.at[1, p], s3_recv.at[1, p], p3))
                 else:
                     part(s3_keep, p)[...] = v
+        sc.enter("rh_s3")
         for p in range(parts):
             wait(part(s3_in_q, p), s3_recv.at[0, p])
             wait(part(s3_in_s, p), s3_recv.at[1, p])
@@ -473,6 +510,7 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
                 for a, dev in enumerate((p3, p2, sib)):
                     sends.append(remote(part(red, p), col(y_ref, own, p), ag_send.at[a, p],
                                         ag_recv.at[own, p], dev))
+        sc.enter("rh_ag")
         if q_ag:
             # p3's chunk (int8): into y, on to p2 (int8) and the sibling (bf16).
             slot = lax.rem(p3own, 4)
@@ -507,12 +545,15 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
                     got = col(y_ref, k, p)
                     wait(got, ag_recv.at[k, p])
                     sends.append(remote(got, got, ag_send.at[5 + i, p], ag_recv.at[k, p], sib))
+        sc.enter("rh_ag_sib")
         for i in range(4):  # the sibling's half (bf16)
             k = tab_ref[SIBORDER + i, me]
             for p in range(parts):
                 wait(col(y_ref, k, p), ag_recv.at[k, p])
+        sc.enter("rh_drain")
         for c in sends:
             c.wait_send()
+        sc.close()
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     I8 = jnp.int8
