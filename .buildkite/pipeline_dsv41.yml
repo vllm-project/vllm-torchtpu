@@ -70,16 +70,15 @@ steps:
           - *kube_plugin
         commands:
           - >-
-            .buildkite/kubernetes/run.sh python -m pytest
+            .buildkite/kubernetes/run.sh bash -euc '
+            python -m pytest
             tests/models/vllm/test_dsv41_common_mhc.py
             tests/models/vllm/test_dsv41_common_engram.py
-            -k 'test_aux_mean_preserves_tpu_reduction_order or test_ready_rows_packed_scales_match_tpu_and_cpu'
-            -q --junitxml=perf_eval_results/dsv41-layout-parity.xml
-
-          - >-
-            .buildkite/kubernetes/run.sh python -m pytest
+            -k "test_aux_mean_preserves_tpu_reduction_order or test_ready_rows_packed_scales_match_tpu_and_cpu"
+            -q --junitxml=perf_eval_results/dsv41-layout-parity.xml;
+            python -m pytest
             tests/kernels/experimental/push_fused_moe/test_combine.py
-            --use-tpu -q --junitxml=perf_eval_results/dsv41-push-combine.xml
+            --use-tpu -q --junitxml=perf_eval_results/dsv41-push-combine.xml'
 
       - label: "DeepSeek-V4.1 greedy head: CPU reference and rejection parity"
         key: "dsv41_greedy_head"
