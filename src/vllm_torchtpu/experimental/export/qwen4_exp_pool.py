@@ -22,9 +22,12 @@ megakernel, QSA, GDN, and PLE kernels address:
   one per packed compressed-key group (2 groups of up to 8 layers each).
 - ``state_pool`` (recurrent, leading dim ``num_state_slots``): per slot, 36 GDN
   layers (4 kernel blocks = 1 manager block each), 12 QSA raw-key rings (1
-  kernel block each), and 2 PLE blocks (180 rows of BF16 conv state + spare
-  rows holding per-slot 3-gram token history ``ngram_context``), padded to
+  kernel block each), and 2 PLE blocks (180 rows of BF16 conv state), padded to
   whole 4-block manager blocks (160 kernel blocks per slot).
+- ``ngram_pool`` (recurrent, leading dim ``num_state_slots``): dedicated
+  ``int32 [num_state_slots, 2]`` table holding per-slot 3-gram token history
+  ``ngram_context`` (kept separate from the multi-GiB ``state_pool`` so XLA
+  never materializes full-pool HBM relayout copies to read or update 8 bytes).
 - ``mtp_pool`` (paged, leading dim ``num_blocks``): for the MTP draft layer, 3
   kernel blocks per 128-token page (main KV, compressed keys, raw-key ring).
 """
@@ -41,7 +44,7 @@ ROW_SHAPE = (1, 4, 256)  # One 1 KiB carrier row in FP8.
 MANAGER_BLOCKS = 4  # Kernel blocks per 512-row manager block (GDN state).
 COMPRESS_RATIO = 4  # QSA indexer key compression ratio.
 PLE_CONV_ROWS = 180  # PLE conv state [9, 10240] BF16 = 180 x 1 KiB rows.
-NGRAM_HISTORY_ROW = PLE_CONV_ROWS  # Spare row inside the 2-block PLE region.
+NGRAM_WIDTH = 2  # Previous token ids per slot for 3-gram PLE hashing.
 T_VERIFY_DEFAULT = 4
 
 
@@ -111,8 +114,7 @@ class Qwen4ExpPoolLayout:
     @property
     def slot_kb(self) -> int:
         """Kernel blocks per recurrent state slot (multiple of MANAGER_BLOCKS)."""
-        # Reserve space for PLE conv rows + 1 spare row for ngram_context.
-        ple_blocks = math.ceil((self.ple_rows + 1) / KB)
+        ple_blocks = math.ceil(self.ple_rows / KB)
         used = self.ple_kb0 + ple_blocks
         return math.ceil(used / MANAGER_BLOCKS) * MANAGER_BLOCKS
 
@@ -122,6 +124,13 @@ class Qwen4ExpPoolLayout:
 
     def state_shape(self, num_state_slots: int) -> tuple[int, ...]:
         return (num_state_slots, self.slot_kb, KB, *ROW_SHAPE)
+
+    @staticmethod
+    def ngram_shape(
+        num_state_slots: int, ngram_width: int = NGRAM_WIDTH
+    ) -> tuple[int, ...]:
+        """Dedicated recurrent state holding per-slot int32 ``ngram_context``."""
+        return (num_state_slots, ngram_width)
 
     def mtp_shape(self, num_blocks: int) -> tuple[int, ...]:
         """Paged pool for the single MTP QSA layer: main KV, comp K, ring."""
@@ -200,16 +209,6 @@ class Qwen4ExpPoolLayout:
         return ring, main, comp
 
 
-def _ngram_slot_loc(
-    layout: Qwen4ExpPoolLayout, slots: torch.Tensor
-) -> tuple[torch.Tensor, int]:
-    """Kernel-block index and row-within-block for each slot's ngram_context."""
-    kb_off = NGRAM_HISTORY_ROW // KB
-    row_in_kb = NGRAM_HISTORY_ROW % KB
-    kb_ids = slots.to(torch.int32) * layout.slot_kb + layout.ple_kb0 + kb_off
-    return kb_ids, row_in_kb
-
-
 def _resolve_read_slots(
     state_indices: torch.Tensor,
     ckpt_indices: torch.Tensor | None,
@@ -228,39 +227,34 @@ def _resolve_read_slots(
 
 
 def read_ngram_context(
-    state_pool: torch.Tensor,
-    layout: Qwen4ExpPoolLayout,
+    ngram_pool: torch.Tensor,
     state_indices: torch.Tensor,
     kv_lens: torch.Tensor,
     ckpt_indices: torch.Tensor | None = None,
     slot_read_offsets: torch.Tensor | None = None,
-    ngram_width: int = 2,
 ) -> torch.Tensor:
-    """Reads ``[max_num_seqs, ngram_width]`` int32 token history from ``state_pool``.
+    """Reads ``[max_num_seqs, ngram_width]`` int32 token history from ``ngram_pool``.
 
     Requests with ``kv_lens == 0`` (fresh prompts) receive zeros regardless of
-    stale bytes in their slot.
+    stale values in their slot.
     """
-    read_slots = _resolve_read_slots(state_indices, ckpt_indices, slot_read_offsets)
-    kb_ids, row_in_kb = _ngram_slot_loc(layout, read_slots)
-    view = layout.kernel_view(state_pool)
-    # Each carrier row is 1024 bytes = 256 int32s; store ngram_width int32s at offset 0.
-    row_bytes = view[kb_ids, row_in_kb].reshape(read_slots.shape[0], -1)
-    raw_i32 = row_bytes[:, : ngram_width * 4].contiguous().view(torch.int32)
+    read_slots = _resolve_read_slots(
+        state_indices, ckpt_indices, slot_read_offsets
+    ).clamp(0, ngram_pool.shape[0] - 1)
+    raw_i32 = ngram_pool[read_slots].to(torch.int32)
     has_ctx = (kv_lens.to(torch.int32) > 0).unsqueeze(1)
     return torch.where(has_ctx, raw_i32, torch.zeros_like(raw_i32))
 
 
 def write_ngram_context(
-    state_pool: torch.Tensor,
-    layout: Qwen4ExpPoolLayout,
+    ngram_pool: torch.Tensor,
     input_ids: torch.Tensor,
     query_start_loc: torch.Tensor,
     prev_ngram: torch.Tensor,
     state_indices: torch.Tensor,
     ckpt_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Updates per-slot ``ngram_context`` in ``state_pool`` for the next step.
+    """Updates per-slot ``ngram_context`` in ``ngram_pool`` for the next step.
 
     When ``ckpt_indices`` is provided (speculative verification with window W),
     writes the 2-token history after prefix length ``t + 1`` into checkpoint slot
@@ -270,10 +264,10 @@ def write_ngram_context(
     ids = input_ids.to(torch.int32)
     qsl = query_start_loc.to(torch.int32)
     prev = prev_ngram.to(torch.int32)
-    n_req = state_indices.shape[0]
     w_ng = prev.shape[1]
-    assert w_ng == 2, f"Expected ngram_width=2, got {w_ng}"
+    assert w_ng == NGRAM_WIDTH, f"Expected ngram_width={NGRAM_WIDTH}, got {w_ng}"
     b_len = ids.shape[0]
+    n_slots = ngram_pool.shape[0]
 
     starts = qsl[:-1]
     ends = qsl[1:]
@@ -294,34 +288,27 @@ def write_ngram_context(
         )
         return torch.stack([t0, t1], dim=1)
 
-    view = layout.kernel_view(state_pool)
-    flat_shape = view.shape
-    kb_ids_main, row_in_kb = _ngram_slot_loc(layout, state_indices)
-
     def _scatter_history(
-        cur_view: torch.Tensor,
+        cur_pool: torch.Tensor,
         slots: torch.Tensor,
         hist: torch.Tensor,
         mask: torch.Tensor,
     ) -> torch.Tensor:
-        kb_ids, r_idx = _ngram_slot_loc(layout, slots)
-        safe_kb = torch.where(mask, kb_ids, torch.zeros_like(kb_ids))
-        hist_bytes = hist.to(torch.int32).contiguous().view(cur_view.dtype)
-        # Preserve existing bytes in the row beyond the first 8 bytes.
-        existing = cur_view[safe_kb, r_idx].reshape(n_req, -1)
-        updated = torch.cat([hist_bytes, existing[:, w_ng * 4 :]], dim=1).reshape(
-            n_req, *ROW_SHAPE
+        safe_slots = torch.where(
+            mask,
+            slots.to(torch.int32).clamp(0, n_slots - 1),
+            torch.zeros_like(slots, dtype=torch.int32),
         )
         new_row = torch.where(
-            mask.reshape(n_req, 1, 1, 1), updated, cur_view[safe_kb, r_idx]
+            mask.unsqueeze(1), hist.to(cur_pool.dtype), cur_pool[safe_slots]
         )
-        out = cur_view.clone()
-        out[safe_kb, r_idx] = new_row
+        out = cur_pool.clone()
+        out[safe_slots] = new_row
         return out
 
     # Always write final chunk history to the primary state slot.
     final_hist = _history_at_offset(q_lens)
-    view = _scatter_history(view, state_indices, final_hist, live)
+    cur = _scatter_history(ngram_pool, state_indices, final_hist, live)
 
     # For speculative verification, also write per-step checkpoints to ckpt_indices.
     if ckpt_indices is not None:
@@ -331,9 +318,9 @@ def write_ngram_context(
             step_len = torch.full_like(q_lens, t + 1)
             step_mask = live & (q_lens >= (t + 1)) & (ckpt[:, t] > 0)
             step_hist = _history_at_offset(step_len)
-            view = _scatter_history(view, ckpt[:, t], step_hist, step_mask)
+            cur = _scatter_history(cur, ckpt[:, t], step_hist, step_mask)
 
-    return view.reshape(state_pool.shape)
+    return cur
 
 
 def wholestep_eligible(

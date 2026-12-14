@@ -43,6 +43,7 @@ def test_pool_layout_geometry_matches_qwen38_defaults() -> None:
     assert lay.slot_kb == 160
     assert lay.slot_mb == 40
     assert lay.state_shape(65) == (65, 160, KB, *ROW_SHAPE)
+    assert lay.ngram_shape(65) == (65, 2)
     assert lay.mtp_shape(100) == (100, 3, KB, *ROW_SHAPE)
 
 
@@ -83,47 +84,51 @@ def test_qsa_and_gdn_tables_are_disjoint() -> None:
 def test_ngram_context_prefill_decode_and_speculative_rollback() -> None:
     lay = Qwen4ExpPoolLayout()
     num_slots = 10
-    pool = torch.zeros(lay.state_shape(num_slots), dtype=torch.float8_e4m3fn)
+    ngram_pool = torch.zeros(lay.ngram_shape(num_slots), dtype=torch.int32)
 
     # Step 1: prefill 5 tokens for req 0 in slot 1 (kv_len=0 -> prev ngram = [0, 0]).
     state_idx = torch.tensor([1, 0], dtype=torch.int32)
     kv_lens = torch.tensor([0, 0], dtype=torch.int32)
-    prev = read_ngram_context(pool, lay, state_idx, kv_lens)
+    prev = read_ngram_context(ngram_pool, state_idx, kv_lens)
     assert prev.tolist() == [[0, 0], [0, 0]]
 
     input_ids = torch.tensor([10, 20, 30, 40, 50, 0, 0, 0], dtype=torch.int32)
     qsl = torch.tensor([0, 5, 5], dtype=torch.int32)
-    pool = write_ngram_context(pool, lay, input_ids, qsl, prev, state_idx)
+    ngram_pool = write_ngram_context(ngram_pool, input_ids, qsl, prev, state_idx)
 
     # Step 2: verify 4 tokens [60, 70, 80, 90] with ckpt slots [1, 2, 3, 4].
     kv_lens = torch.tensor([5, 0], dtype=torch.int32)
     ckpt = torch.tensor([[1, 2, 3, 4], [0, 0, 0, 0]], dtype=torch.int32)
     ro = torch.zeros(num_slots, dtype=torch.int32)
-    prev2 = read_ngram_context(pool, lay, state_idx, kv_lens, ckpt, ro)
+    prev2 = read_ngram_context(ngram_pool, state_idx, kv_lens, ckpt, ro)
     assert prev2.tolist() == [[40, 50], [0, 0]]
 
     verify_ids = torch.tensor([60, 70, 80, 90, 0, 0, 0, 0], dtype=torch.int32)
     qsl2 = torch.tensor([0, 4, 4], dtype=torch.int32)
-    pool = write_ngram_context(pool, lay, verify_ids, qsl2, prev2, state_idx, ckpt)
+    ngram_pool = write_ngram_context(
+        ngram_pool, verify_ids, qsl2, prev2, state_idx, ckpt
+    )
 
     # Rollback to accepted offset 0 (only token 60 accepted -> [50, 60]).
     ro[1] = 0
-    assert read_ngram_context(pool, lay, state_idx, kv_lens, ckpt, ro)[0].tolist() == [
+    assert read_ngram_context(ngram_pool, state_idx, kv_lens, ckpt, ro)[0].tolist() == [
         50,
         60,
     ]
     # Accepted offset 1 (tokens 60, 70 -> [60, 70]).
     ro[1] = 1
-    assert read_ngram_context(pool, lay, state_idx, kv_lens, ckpt, ro)[0].tolist() == [
+    assert read_ngram_context(ngram_pool, state_idx, kv_lens, ckpt, ro)[0].tolist() == [
         60,
         70,
     ]
     # Accepted offset 3 (all 4 tokens -> [80, 90]).
     ro[1] = 3
-    assert read_ngram_context(pool, lay, state_idx, kv_lens, ckpt, ro)[0].tolist() == [
+    assert read_ngram_context(ngram_pool, state_idx, kv_lens, ckpt, ro)[0].tolist() == [
         80,
         90,
     ]
+    # Null slot 0 must stay untouched when masked-out requests run.
+    assert ngram_pool[0].tolist() == [0, 0]
 
 
 @pytest.mark.parametrize(
@@ -205,9 +210,12 @@ def test_qwen4_exp_adapter_contract_and_dedup() -> None:
     assert "mtp.fc.weight" in params
 
     states = adapter.abstract_states()
-    assert len(states) == 2
+    assert len(states) == 3
     assert states[0].shape[0] == cfg.num_blocks
     assert states[1].shape[0] == cfg.num_state_slots
+    assert states[2].shape == (cfg.num_state_slots, 2)
+    assert states[2].dtype == "i32"
+    assert states[2].sharding == [None, None]
 
     mtp_states = adapter.mtp_abstract_states()
     assert len(mtp_states) == 1
