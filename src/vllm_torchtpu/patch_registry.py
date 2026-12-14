@@ -113,6 +113,14 @@ PATCHES = (
         _ENGINE,
         refresh="vllm_torchtpu:_patch_vllm_dcp_fine_prefix_hits",
     ),
+    # Hash-unit prefix hits for DCP inside the model (model_features
+    # internal_dcp_fine_prefix, off by default).
+    # TODO(https://github.com/vllm-project/vllm/issues/71725): Remove once vLLM's DCP
+    # hybrid coordinator hits at the hash unit.
+    Patch(
+        "vllm_torchtpu.core.internal_dcp_fine_prefix:patch_internal_dcp_fine_prefix_hits",
+        _ENGINE,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_mamba_split_scheduler_block_size", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offloading_config_build", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offload_all_ranks_kv_bytes", _ENGINE),
