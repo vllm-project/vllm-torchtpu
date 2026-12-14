@@ -729,6 +729,13 @@ COLLECTIVE_ID_CHIP_PAIRS = 29
 _PAIRS_HEAD_GROUP = 8
 
 
+def _pairs_rows(tokens: int, prequant: bool) -> int:
+    """Rows the chip-pairs kernel runs `tokens` at: a whole sublane tile of its
+    q input (fp8 16, bf16 8), zero-padded, so small decode buckets take it too."""
+    tile = 16 if prequant else 8
+    return -(-tokens // tile) * tile
+
+
 def can_use_fused_qb_absorb_chip_pairs(
     q_in: jax.Array,
     w_qb: jax.Array,
@@ -751,7 +758,7 @@ def can_use_fused_qb_absorb_chip_pairs(
     if tokens <= 0 or tokens > max_tokens:
         return False
     if prequant:
-        if tokens % 16 != 0 or q_in.dtype != jnp.float8_e4m3fn:
+        if q_in.dtype != jnp.float8_e4m3fn:
             return False
         if (
             q_scale is None
@@ -759,9 +766,9 @@ def can_use_fused_qb_absorb_chip_pairs(
             or q_scale.shape not in ((tokens,), (tokens, 1), (tokens, _FUSED_QB_LANES))
         ):
             return False
-    else:
-        if tokens % 8 != 0 or q_in.dtype != jnp.bfloat16:
-            return False
+    elif q_in.dtype != jnp.bfloat16:
+        return False
+    tokens = _pairs_rows(tokens, prequant)
     if k_dim <= 0 or k_dim % _FUSED_QB_LANES != 0:
         return False
     if heads < 2 * _PAIRS_HEAD_GROUP or heads % (2 * _PAIRS_HEAD_GROUP) != 0:
@@ -1185,8 +1192,9 @@ def fused_qb_absorb_chip_pairs(
             f"w_qb={w_qb.shape}, w_uk_t={w_uk_t.shape}, num_cores={num_cores}, "
             f"prequant={prequant}"
         )
+    rows = _pairs_rows(tokens, prequant)
     call = _build_qb_pairs(
-        tokens,
+        rows,
         k_dim,
         heads,
         head_dim,
@@ -1197,6 +1205,8 @@ def fused_qb_absorb_chip_pairs(
         lane_axis,
         prequant,
     )
+    if rows != tokens:
+        q_in = jnp.pad(q_in, ((0, rows - tokens), (0, 0)))
     s_qb_2d = (
         s_qb
         if (s_qb.ndim == 2 and s_qb.dtype == jnp.float32)
@@ -1217,5 +1227,13 @@ def fused_qb_absorb_chip_pairs(
                 (tokens, _FUSED_QB_LANES),
             )
         )
-        return _call_qb_pairs_pq(call, rank_i32, q_in, q_s_b, w_qb, s_qb_2d, w_uk_t)
-    return _call_qb_pairs_bf16(call, rank_i32, q_in, w_qb, s_qb_2d, w_uk_t)
+        if rows != tokens:
+            q_s_b = jnp.pad(q_s_b, ((0, rows - tokens), (0, 0)))
+        ql_nope, q_pe = _call_qb_pairs_pq(
+            call, rank_i32, q_in, q_s_b, w_qb, s_qb_2d, w_uk_t
+        )
+    else:
+        ql_nope, q_pe = _call_qb_pairs_bf16(call, rank_i32, q_in, w_qb, s_qb_2d, w_uk_t)
+    if rows != tokens:
+        ql_nope, q_pe = ql_nope[:tokens], q_pe[:tokens]
+    return ql_nope, q_pe
