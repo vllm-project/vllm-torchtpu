@@ -113,6 +113,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_MATMUL_COMBINE: bool = False
     TPU_MOE_GMM_BUCKET_ROWS: int = 0
     TPU_MOE_GMM_VMEM_IO: bool = False
+    TPU_MOE_FUSED_EXPERT_KERNEL: int = 0
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_TOPK_WEIGHTS_FLOAT32: bool = False
@@ -913,6 +914,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the sublane blocks that several small groups share are read from (and
     # written to) HBM once instead of once a group.
     "TPU_MOE_GMM_VMEM_IO": env_bool("TPU_MOE_GMM_VMEM_IO"),
+    # Non-EP routed MoE at up to 512 tokens: run both routed matmuls in one
+    # kernel with one loop step per touched expert (kernels/megablox/
+    # fused_expert_moe.py), the sorted rows and the output resident in VMEM
+    # and the expert weights streamed several experts ahead. 1 runs each
+    # expert's two matmuls in its own step; 2 overlaps each expert's gate/up
+    # matmul with the previous expert's down matmul. Covers FP8 per-channel
+    # weights with gate and up in one 128-lane tile; other layers, larger
+    # steps, and steps whose rows do not fit VMEM keep the two grouped
+    # matmuls. 0 keeps them everywhere.
+    "TPU_MOE_FUSED_EXPERT_KERNEL": env_nonnegative_int(
+        "TPU_MOE_FUSED_EXPERT_KERNEL", 0
+    ),
     # Hierarchical MoE parallelism: expert-parallel between chips,
     # tensor-parallel between the two chiplets of a chip. Off by
     # default; it helps only at low concurrency, where the MoE is
