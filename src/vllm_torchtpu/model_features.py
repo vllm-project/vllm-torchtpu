@@ -208,6 +208,15 @@ class SharedFeatures:
     # step-time regression.
     block_table_upload_reuse: bool = False
 
+    # Runner stage timing (runner/stage_timing.py): record only while a KV
+    # connector can report the samples; time stages on the host only, with
+    # no TpuEvent pair per stage.
+    # Off by default: they drop timings (without a KV connector) and device
+    # time from the stage records. TODO(DRZDONG): make both the default and
+    # remove these fields once no stage-timing reader needs either.
+    stage_timing_needs_sink: bool = False
+    stage_timing_host_only: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

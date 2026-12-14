@@ -241,6 +241,8 @@ other field leaves every device tensor the same as with the field off.
 | `steady_decode_metadata` | Reuses a steady-decode step's batch-shape host arrays and the `query_start_loc` and rejected-token subtract-index uploads while the step's key repeats (`runner/steady_decode_metadata.py`). | Only single-chunk, prefill-free steps with no request admitted, resumed, preempted or finished. Never with PCP, mrope or LoRA. The first step after any change rebuilds everything. |
 | `zero_padded_seq_lens` | Sets the `seq_lens` of padded request slots to 0 each step, so that a batch-wide maximum does not read an earlier, longer step. | Only the slots the `seq_lens` upload covers (`num_reqs` up to the request cap). |
 | `block_table_upload_reuse` | Reuses a metadata walk's previous packed block-table upload while its bytes, dtype and shape repeat (`_stage_block_tables`, one `_upload_unless_unchanged` slot per walk). | Keeps one device copy of the packed tables per walk. |
+| `stage_timing_needs_sink` | Records stage timings only while a KV connector exists to report them. | Without a KV connector, no stage timings are recorded. |
+| `stage_timing_host_only` | Times stages on the host only, with no `TpuEvent` pair per stage. | The timings do not include device time. |
 
 CPU unit tests run the on and off paths of each field
 (`tests/runner/test_metadata_shared_features.py`), turned on through
