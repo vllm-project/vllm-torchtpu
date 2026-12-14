@@ -87,7 +87,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
-from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, utils
+from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
@@ -191,6 +191,7 @@ from vllm_torchtpu.runner import (
     prompt_logprobs,
     routed_experts,
     spec_boundary_state,
+    strict_thinking,
     thinking_budget_tracker,
     token_id_logprobs,
 )
@@ -597,10 +598,17 @@ MIN_NUM_SEQS = 8
 
 
 def _step_has_min_tokens_or_rep_pen(runner: Any) -> bool:
-    """True when any active request needs full logits for min_tokens or penalties."""
-    return runner._min_tokens.any_in(
-        runner.input_batch.req_id_to_index
-    ) or runner._repetition_penalty.active(runner.input_batch)
+    """True when any active request needs full logits for min_tokens, strict
+    thinking or penalties."""
+    in_batch = runner.input_batch.req_id_to_index
+    return (
+        runner._min_tokens.any_in(in_batch)
+        or (
+            runner._strict_thinking is not None
+            and runner._strict_thinking.any_in(in_batch)
+        )
+        or runner._repetition_penalty.active(runner.input_batch)
+    )
 
 
 def _compute_num_reqs_in_chunk(
@@ -792,6 +800,7 @@ class TPUModelRunner(GPUModelRunner):
     _needs_host_schedule: bool = False
     _adaptive_verification: AdaptiveVerificationManager | None = None
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
+    _strict_thinking: strict_thinking.StrictThinkingTracker | None = None
     _routed_experts: routed_experts.RoutedExpertsCapture | None = None
     # 1.0 on TP rank 0, else 0.0; set when TP > 1. Kept apart from the draft
     # pin's mask, whose dtype follows the draft tokens.
@@ -1191,6 +1200,7 @@ class TPUModelRunner(GPUModelRunner):
         self.execute_model_state: ExecuteModelState | None = None
         self._pre_async_results: AsyncPreResults | None = None
         self._min_tokens = min_tokens_mask.MinTokensTracker()
+        self._strict_thinking = self._build_strict_thinking()
         # Per-request bounded-replay start positions (evicted in _update_states).
         self._bounded_replay: bounded_replay.BoundedReplayTracker | None = (
             bounded_replay.BoundedReplayTracker()
@@ -3170,6 +3180,15 @@ class TPUModelRunner(GPUModelRunner):
         self._min_tokens.discard(scheduler_output.finished_req_ids)
         for new_req in scheduler_output.scheduled_new_reqs:
             self._min_tokens.add(new_req.req_id, new_req.sampling_params)
+        if self._strict_thinking is not None:
+            self._strict_thinking.discard(scheduler_output.finished_req_ids)
+            for new_req in scheduler_output.scheduled_new_reqs:
+                params = new_req.sampling_params
+                self._strict_thinking.add(
+                    new_req.req_id,
+                    new_req.prompt_token_ids,
+                    params is not None and params.structured_outputs is not None,
+                )
         if self._bounded_replay is not None:
             self._bounded_replay.update(scheduler_output)
         if self._thinking_budget is not None:
@@ -5639,12 +5658,59 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     def _min_tokens_batch_state(self) -> min_tokens_mask.MinTokensState:
-        """This step's batch rows still below min_tokens (empty if none)."""
-        if not self._min_tokens:
+        """This step's batch rows still below min_tokens, merged with the rows
+        strict thinking masks (empty if none)."""
+        state: min_tokens_mask.MinTokensState = {}
+        if self._min_tokens:
+            self._settle_draft_placeholders_for_min_tokens()
+            state = self._min_tokens.batch_state(
+                self.input_batch.req_id_to_index, self._num_output_tokens
+            )
+        if self._strict_thinking:
+            state = strict_thinking.merge_states(
+                state,
+                self._strict_thinking.batch_state(
+                    self.input_batch.req_id_to_index,
+                    self._output_token_ids,
+                    self._num_unsettled_outputs(),
+                ),
+            )
+        return state
+
+    def _output_token_ids(self, req_id: str) -> list[int] | None:
+        req_state = self.requests.get(req_id)
+        return None if req_state is None else req_state.output_token_ids
+
+    def _num_unsettled_outputs(self) -> dict[str, int]:
+        """Per request, the trailing outputs that are still the previous
+        step's async placeholders (`_update_placeholder`)."""
+        pre = self._pre_async_results
+        if pre is None:
             return {}
-        self._settle_draft_placeholders_for_min_tokens()
-        return self._min_tokens.batch_state(
-            self.input_batch.req_id_to_index, self._num_output_tokens
+        drafts = pre.num_draft_per_req or {}
+        discarded = set(pre.discard_sampled_tokens_req_indices)
+        return {
+            req_id: 1 + drafts.get(req_idx, 0)
+            for req_idx, _state, _seq_len, req_id in pre.request_seq_lens
+            if req_idx not in discarded
+        }
+
+    def _build_strict_thinking(self) -> strict_thinking.StrictThinkingTracker | None:
+        features = model_features.current()
+        if not features.strict_thinking_start:
+            return None
+        if self.speculative_config is not None:
+            # The merged mask masks a plain step's row; verify rows would need
+            # the drafts checked for the end token too.
+            raise NotImplementedError(
+                "strict thinking does not support speculative decoding"
+            )
+        from vllm.tokenizers import cached_tokenizer_from_config
+
+        return strict_thinking.StrictThinkingTracker.from_tokenizer(
+            cached_tokenizer_from_config(self.model_config),
+            features.strict_thinking_start,
+            features.strict_thinking_end,
         )
 
     def _num_output_tokens(self, req_id: str) -> int | None:

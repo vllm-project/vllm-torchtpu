@@ -1,0 +1,141 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Ergo's routed experts: MXFP8 ReLU² experts with a per-expert output RMSNorm.
+
+Pure JAX over the shared routing layout (`prepare_routed_gmm_inputs`) and
+`gmm_v2`. Follows upstream vLLM's Ergo MoE (`vllm/models/ergo/nvidia/moe.py`
+with `fused_post_expert_finalize(..., round_routes=True)`), per route:
+
+    h = bf16(mxfp8(x) @ w13)          # MXFP8 activations, as the reference
+    a = mxfp8(bf16(relu(h) ** 2))
+    y = bf16(a @ w2)
+    route = bf16(y / rms(y) * norm_scale[expert])
+
+and per token `bf16(sum_k topk_weight[k] * route[k])` in FP32, over this
+rank's experts only. Under expert parallelism the caller adds the ranks' BF16
+sums, as upstream all-reduces its per-rank BF16 finalize output.
+"""
+
+import functools
+
+import jax
+import jax.numpy as jnp
+
+from vllm_torchtpu.kernels.megablox.gmm_v2 import gmm_v2
+from vllm_torchtpu.layers.core.fused_moe_gmm import prepare_routed_gmm_inputs
+
+MXFP8_BLOCK = 32
+_E4M3_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
+
+
+def mxfp8_quant_dequant(x: jax.Array) -> jax.Array:
+    """Round `x` to MXFP8 and back: E4M3 values with one power-of-two scale
+    per 32 values of the last dimension, `2 ** ceil(log2(amax / 448))`.
+
+    The result is exact in `x.dtype` (BF16 holds every E4M3 value times a
+    power of two in its normal range).
+    """
+    shape = x.shape
+    blocks = x.astype(jnp.float32).reshape(*shape[:-1], -1, MXFP8_BLOCK)
+    amax = jnp.max(jnp.abs(blocks), axis=-1, keepdims=True)
+    amax = jnp.maximum(amax, jnp.finfo(jnp.float32).tiny)
+    # ceil(log2(v)) from the exponent: v = m * 2**e with m in [0.5, 1).
+    mantissa, exponent = jnp.frexp(amax / _E4M3_MAX)
+    exponent = jnp.where(mantissa == 0.5, exponent - 1, exponent)
+    scale = jnp.ldexp(jnp.ones_like(amax), jnp.clip(exponent, -127, 127))
+    values = (blocks / scale).astype(jnp.float8_e4m3fn).astype(jnp.float32)
+    return (values * scale).reshape(shape).astype(x.dtype)
+
+
+def relu2(x: jax.Array) -> jax.Array:
+    """`relu(x) ** 2` in FP32, rounded to `x.dtype`."""
+    x32 = jnp.maximum(x.astype(jnp.float32), 0.0)
+    return (x32 * x32).astype(x.dtype)
+
+
+def routed_experts(
+    hidden_states: jax.Array,
+    w13: jax.Array,
+    w13_scale: jax.Array,
+    w2: jax.Array,
+    w2_scale: jax.Array,
+    norm_scale: jax.Array,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array,
+    *,
+    topk: int,
+    eps: float,
+    use_ep: bool,
+    use_sparse_core: bool,
+    onehot_moe_permute_threshold: int,
+) -> jax.Array:
+    """This rank's share of the routed output, [tokens, hidden] in BF16.
+
+    Args:
+        hidden_states: [T, H] BF16 FFN input.
+        w13, w2: [E, H, I] and [E, I, H] E4M3 local experts, K-major.
+        w13_scale, w2_scale: [E, H / 32, 1, I] and [E, I / 32, 1, H] FP32
+            power-of-two block scales.
+        norm_scale: [E, H] FP32 per-expert output RMSNorm weights.
+        topk_weights: [T, topk] FP32 routing weights.
+        topk_ids: [T, topk] int32 global expert ids.
+        experts_start: 0-d int32, the first global expert id on this rank
+            (read only with `use_ep`; a runtime operand so every rank
+            compiles the same program).
+    """
+    num_tokens, hidden = hidden_states.shape
+    num_experts = w13.shape[0]
+    assert w13.shape[1] == hidden and w2.shape[2] == hidden
+    if use_ep:
+        local_ids = topk_ids - experts_start
+        owned = (local_ids >= 0) & (local_ids < num_experts)
+        topk_ids = jnp.where(owned, local_ids, -1)
+    x, group_sizes, revert, _, valid, _ = prepare_routed_gmm_inputs(
+        mxfp8_quant_dequant(hidden_states),
+        topk_ids,
+        topk_weights,
+        local_num_experts=num_experts,
+        topk=topk,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+    )
+    # Block-32 scales sit below the MXU width, so gmm_v2 dequantizes the
+    # weights to BF16 (exact for E4M3 times a power of two) and runs the
+    # matmul with BF16 activations accumulated in FP32.
+    gmm = functools.partial(
+        gmm_v2,
+        group_sizes=group_sizes,
+        preferred_element_type=hidden_states.dtype,
+        maybe_quantize_lhs=False,
+        zero_initialize=False,
+    )
+    h = gmm(x, w13, rhs_scale=w13_scale)
+    y = gmm(mxfp8_quant_dequant(relu2(h)), w2, rhs_scale=w2_scale)
+
+    # Sorted rows are grouped by local expert; rows past the groups were never
+    # written by the GMM and may hold anything.
+    rows = jnp.arange(y.shape[0], dtype=jnp.int32)
+    ends = jnp.cumsum(group_sizes)
+    computed = rows < ends[-1]
+    expert = jnp.minimum(jnp.searchsorted(ends, rows, side="right"), num_experts - 1)
+    y32 = jnp.where(computed[:, None], y.astype(jnp.float32), 0.0)
+    rstd = jax.lax.rsqrt(jnp.mean(y32 * y32, axis=-1, keepdims=True) + eps)
+    normed = (y32 * rstd * norm_scale[expert]).astype(hidden_states.dtype)
+
+    routes = jnp.where(valid[:, None], normed[revert], 0)
+    routes = routes.reshape(num_tokens, topk, hidden).astype(jnp.float32)
+    weighted = routes * topk_weights.astype(jnp.float32)[..., None]
+    return weighted.sum(axis=1).astype(hidden_states.dtype)

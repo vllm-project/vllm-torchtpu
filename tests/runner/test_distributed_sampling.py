@@ -1008,6 +1008,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _distributed_sampling_owner=owner,
         vocab_size=128,
         _min_tokens=SimpleNamespace(any_in=lambda _idx: False),
+        _strict_thinking=None,
         _min_tokens_batch_state=lambda: {},
         _repetition_penalty=SimpleNamespace(
             active=lambda _ib: False, begin_step=lambda _ib: False

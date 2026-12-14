@@ -53,6 +53,14 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Strict thinking (`runner/strict_thinking.py`): the reasoning start and
+    # end tokens; empty turns it off. Off by default: it masks special tokens
+    # while a request reasons, which only models trained for it expect.
+    # TODO(model owners): becomes a reasoning-parser option once vLLM's
+    # parsers declare it and the TPU runner applies logits processors.
+    strict_thinking_start: str = ""
+    strict_thinking_end: str = ""
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

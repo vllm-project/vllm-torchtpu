@@ -156,6 +156,7 @@ def plain_step_runner(logits: torch.Tensor) -> SimpleNamespace:
         [logits],
         [1],
         _min_tokens=min_tokens.MinTokensTracker(),
+        _strict_thinking=None,
         _repetition_penalty=repetition_penalty.RepetitionPenaltyTracker(
             logits.shape[1],
             max(8, logits.shape[0]),
@@ -174,6 +175,8 @@ def plain_step_runner(logits: torch.Tensor) -> SimpleNamespace:
         "_min_tokens_batch_state",
         "_settle_draft_placeholders_for_min_tokens",
         "_num_output_tokens",
+        "_output_token_ids",
+        "_num_unsettled_outputs",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     return runner

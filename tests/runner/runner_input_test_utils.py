@@ -405,6 +405,7 @@ def _make_sample_runner(
         _pre_async_results=None,
         _dp_step_other_decode=False,
         _min_tokens=min_tracker,
+        _strict_thinking=None,
         _thinking_budget=tracker,
         _repetition_penalty=repetition_penalty.RepetitionPenaltyTracker(
             vocab_size,
