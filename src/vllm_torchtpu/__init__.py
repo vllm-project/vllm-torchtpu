@@ -746,6 +746,11 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
     patch_executor_for_pp_handoff(kwargs.get("vllm_config"))
     patch_engine_core_for_pp_chunks(kwargs.get("vllm_config"))
     patch_engine_core_for_lazy_push(kwargs.get("vllm_config"))
+    # No-op unless additional_config["host_trace"]; wraps whatever step
+    # methods the patches above installed.
+    from vllm_torchtpu.tracing.host_trace_hooks import install_engine_core
+
+    install_engine_core(kwargs.get("vllm_config"), kwargs.get("dp_rank", 0))
 
     from vllm.v1.engine.core import EngineCoreProc
 

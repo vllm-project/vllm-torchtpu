@@ -167,6 +167,10 @@ class TPUWorker(WorkerBase):
         from vllm_torchtpu import patch_registry
 
         patch_registry.apply("worker_init")
+        # No-op unless additional_config["host_trace"] selects this rank.
+        from vllm_torchtpu.tracing.host_trace_hooks import install_worker
+
+        install_worker(vllm_config, rank)
         # This process creates the worker's reply ring to the engine.
         from vllm_torchtpu.distributed.pp_push import widen_message_rings
 

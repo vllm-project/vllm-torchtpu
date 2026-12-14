@@ -78,6 +78,8 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         PAW_SRPT_AGING_FLOOR_KEY,
         PAW_RESCUE_WAIT_S_KEY,
         PAW_RESCUE_PERMILLE_KEY,
+        # Host trace spans (tracing/host_trace.py): logging only.
+        "host_trace",
     }
 )
 
