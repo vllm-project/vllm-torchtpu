@@ -330,6 +330,7 @@ def _run_c(
     async_dma: bool = False,
     xmerge: bool = False,
     xreq: int = 0,
+    thr_fast: str = "",
     key_mp: int = 0,
     fast_thr: bool = False,
     R: int = 2,
@@ -405,6 +406,7 @@ def _run_c(
         fast_thr=fast_thr,
         **(dict(xmerge=True) if xmerge else {}),
         **(dict(xreq_prefetch=xreq) if xreq else {}),
+        **(dict(thr_fast=thr_fast) if thr_fast else {}),
     )
     spec = wholestep_spec(
         g_,

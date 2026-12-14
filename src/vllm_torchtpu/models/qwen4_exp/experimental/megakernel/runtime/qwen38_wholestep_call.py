@@ -388,7 +388,8 @@ def main_call_options() -> dict[str, Any]:
     VLLM_TPU_MK_QSEL_ASYNC (selection DMAs issued together, waited once),
     VLLM_TPU_MK_QSA_XMERGE (one selection + union exchange per QSA layer),
     VLLM_TPU_MK_QSA_XREQ_PREFETCH bit 1 (the request loop's loads issued before it;
-    needs `wholeloop=1`). Empty when all are off, so the spec is unchanged.
+    needs `wholeloop=1`), VLLM_TPU_MK_QSA_THR_FAST (exact threshold-search
+    shortcuts). Empty when all are off, so the spec is unchanged.
 
     Unlike the source branch, bit 0 (the union tile stream across requests) is not
     ported: setting it is refused, and bit 1 does not add it from
@@ -408,6 +409,9 @@ def main_call_options() -> dict[str, Any]:
         )
     if x & 2 and LOOP_REQUESTS:
         out["xreq_prefetch"] = 2
+    thr_fast = str(envs.VLLM_TPU_MK_QSA_THR_FAST or "")
+    if thr_fast not in ("", "0"):
+        out["thr_fast"] = thr_fast
     return out
 
 
@@ -442,7 +446,8 @@ def _with_main_call_options(indexed: dict[str, Any]) -> dict[str, Any]:
     if other:
         raise ValueError(
             f"whole-step QSA options {sorted(main)} (VLLM_TPU_MK_WHOLE_SKIP_IDLE / "
-            "QSEL_ASYNC / QSA_XMERGE / QSA_XREQ_PREFETCH) are implemented on the stock "
+            "QSEL_ASYNC / QSA_XMERGE / QSA_XREQ_PREFETCH / QSA_THR_FAST) are "
+            "implemented on the stock "
             f"stage-C block only, but the indexed options {other} select another block "
             "class; unset one of them"
         )

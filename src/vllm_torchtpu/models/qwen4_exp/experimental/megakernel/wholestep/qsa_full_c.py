@@ -703,6 +703,13 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             ) * 128 + jax.lax.broadcasted_iota(I32, (n, S, 128), 2)
             if cdcp:
                 ids = self._cdcp_gid(ctx, ids)
+            # VLLM_TPU_MK_QSA_THR_FAST "h" / "c" / "r": static score-row tiers (not
+            # under compressed_dcp, whose score positions are not in group order).
+            RS = S // NC
+            use_tiers = (self.thr_tiers or self.cmp_tiers) and not cdcp
+            tiers_all = self._thr_tiers(S, RS) if use_tiers else ()
+            tiers = tiers_all if self.thr_tiers else ()
+            ctiers = tiers_all if self.cmp_tiers else ()
             if cdcp and n % self.dcp == 0:
                 # Both pair ranks hold every row's scores: each finds the thresholds of
                 # its
@@ -727,6 +734,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                         K,
                         G,
                         fast=self.fast_thr,
+                        **self.thr_kw,
                     )
                 scr["qi_th"][pl.ds(lo + o, h)] = jnp.broadcast_to(thr, (h, 1, 128))
                 scr["qi_tm"][pl.ds(lo + o, h)] = jnp.broadcast_to(tmax, (h, 1, 128))
@@ -743,11 +751,42 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                         for k in ("qi_th", "qi_tm")
                     ]
                     ctx.comm.exchange(xs)
+            elif tiers:  # VLLM_TPU_MK_QSA_THR_FAST "h" / "r"
+
+                def scan_thr(Sx: int) -> Any:
+                    """Thresholds of rows [lo, lo + n) over score rows [0, Sx): the
+                    rows past the tier are invisible (-1) and count nothing."""
+                    sc = pltpu.bitcast(
+                        scr["qi_s"][pl.ds(s0, n), pl.ds(0, Sx // RS)].reshape(
+                            n, Sx, 128
+                        ),
+                        I32,
+                    )
+                    idx = ids[:, :Sx]
+                    return ix.thresholds(
+                        jnp.where(idx < nv, sc, -1),
+                        idx,
+                        nv,
+                        K,
+                        G,
+                        fast=self.fast_thr,
+                        **self.thr_kw,
+                    )
+
+                nvm = ctx.extra[NVIS][lo]
+                for i in range(1, n):
+                    nvm = jnp.maximum(nvm, ctx.extra[NVIS][lo + i])
+                with ctx.stream.sc("qsa_thr", 2):
+                    thr, tmax = self._by_tier(nvm, tiers, scan_thr)
+                scr["qi_th"][pl.ds(lo, n)] = jnp.broadcast_to(thr, (n, 1, 128))
+                scr["qi_tm"][pl.ds(lo, n)] = jnp.broadcast_to(tmax, (n, 1, 128))
             else:
                 sc = pltpu.bitcast(scr["qi_s"][pl.ds(s0, n)].reshape(n, S, 128), I32)
                 bits = jnp.where(ids < nv, sc, -1)
                 with ctx.stream.sc("qsa_thr", 2):
-                    thr, tmax = ix.thresholds(bits, ids, nv, K, G, fast=self.fast_thr)
+                    thr, tmax = ix.thresholds(
+                        bits, ids, nv, K, G, fast=self.fast_thr, **self.thr_kw
+                    )
                 scr["qi_th"][pl.ds(lo, n)] = jnp.broadcast_to(thr, (n, 1, 128))
                 scr["qi_tm"][pl.ds(lo, n)] = jnp.broadcast_to(tmax, (n, 1, 128))
             scr["qi_nv"][pl.ds(lo, n)] = jnp.broadcast_to(nv, (n, 1, 128))
@@ -807,8 +846,59 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 scr["qi_kvl"][r] = 4 * kept
                 return carry
 
+            def row_tiered(r: Any, carry: Any) -> Any:
+                """`row` over the smallest static tier of score rows holding row
+                `r`'s visible groups (VLLM_TPU_MK_QSA_THR_FAST "c" / "r"; no
+                compressed-key DCP): the rows past it are invisible and select
+                nothing, so the selection and its order are `row`'s."""
+                nvr = scr["qi_nv"][r][:, :1]
+                ga = ctx.extra[CTXQ][r // T] // 4
+                th, tm = scr["qi_th"][r][:, :1], scr["qi_tm"][r][:, :1]
+                ov = nvr > K
+
+                def scan(Sx: int) -> Any:
+                    if need_ids:
+                        cx: Any = ix.compact_consts(Sx, K)
+                        lx = cx[-1]
+                    else:
+                        cx = None
+                        lx = jax.lax.broadcasted_iota(
+                            I32, (Sx, 128), 0
+                        ) * 128 + jax.lax.broadcasted_iota(I32, (Sx, 128), 1)
+                    sc = scr["qi_s"][r - lo + s0, pl.ds(0, Sx // RS)].reshape(Sx, 128)
+                    b = jnp.where(lx < nvr, pltpu.bitcast(sc, I32), -1)
+                    sel = (ov & ((b > th) | ((b == th) & (lx <= tm)))) | (
+                        ~ov & (b >= 0)
+                    )
+                    scr["qc_sga"][r] = jnp.sum((sel & (lx == ga)).astype(I32))
+                    s2 = sel & (lx < ga)
+                    kept = jnp.sum(s2.astype(I32))
+                    if self.union_attn:
+                        rows_ = pl.ds(0, Sx)
+                        scr["qu_code"][rows_] = scr["qu_code"][rows_] | jnp.where(
+                            s2, jnp.left_shift(1, r - lo), 0
+                        )
+                    if need_ids:
+                        b2 = jnp.where(s2, jnp.where(lx < ga, b, -1), -1)
+                        pos = ix.compact_row(
+                            b2,
+                            jnp.zeros((1, 1), I32),
+                            jnp.zeros((1, 1), I32) + G,
+                            jnp.zeros((1, 1), I32) + kept,
+                            K,
+                            cx,
+                        )
+                        scr["qi_id"][r] = pos
+                        if not skip_qi_ids:
+                            self._start_ids_copies(ctx, r)
+                    return kept
+
+                kept = self._by_tier(ctx.extra[NVIS][r], ctiers, scan)
+                scr["qi_kvl"][r] = 4 * kept
+                return carry
+
             with ctx.stream.sc("qsa_rowsel", 2):
-                jax.lax.fori_loop(lo, lo + n, row, 0)
+                jax.lax.fori_loop(lo, lo + n, row_tiered if ctiers else row, 0)
                 if self.async_dma and need_ids and not skip_qi_ids:
                     self._wait_ids_copies(ctx, n)
             if (
@@ -1381,6 +1471,28 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         for q in range(ctx.ex.MB // ctx.ex.T):
             n = jnp.where(ctx.extra[CTXQ][q] > 0, q + 1, n)
         return n
+
+    def _thr_tiers(self, S: int, RS: int) -> tuple:
+        """Static score-row tiers of VLLM_TPU_MK_QSA_THR_FAST "h" / "c" / "r": S/2,
+        3S/4, S (S/2, S with "2"), each a whole number of score chunks (`RS` rows) and
+        of 128-row prefix chunks when S is."""
+
+        def ok(x: int) -> bool:
+            return x % RS == 0 and (x % 128 == 0 or S % 128 != 0)
+
+        lows = (S // 2,) if self.tier_two else (S // 2, 3 * S // 4)
+        return tuple(x for x in lows if x and ok(x)) + (S,)
+
+    def _by_tier(self, nv: Any, tiers: tuple, fn: Any) -> Any:
+        """`fn(Sx)` for the smallest tier `Sx` with `Sx * 128 >= nv` (scalar visible
+        groups): one static scan per tier, chosen by nested conds."""
+        if len(tiers) == 1:
+            return fn(tiers[0])
+        return jax.lax.cond(
+            nv <= tiers[0] * 128,
+            lambda: fn(tiers[0]),
+            lambda: self._by_tier(nv, tiers[1:], fn),
+        )
 
     def _combine_rows(self, ctx: Any) -> Any:
         """Rows `_dcp_combine` merges: every active row, or under `skip_idle` the live

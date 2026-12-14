@@ -101,6 +101,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
         async_dma: bool = False,
         xmerge: bool = False,
         xreq_prefetch: int = 0,
+        thr_fast: str = "",
         **kw: Any,
     ) -> None:
         """`carrier`: "" = prototype contiguous keys `[requests, max_groups, 128]`;
@@ -223,6 +224,23 @@ class QSAFullIndexedBlock(QSAFullBlock):
             "xreq_prefetch bit 0 (cross-request union tile stream) is not ported"
         )
         self.xreq_loads = bool(int(xreq_prefetch) & 2) and bool(loop_requests)
+        # `thr_fast` (VLLM_TPU_MK_QSA_THR_FAST; exact): the full-scan selection's
+        # thresholds skip the id passes unless a tie is truncated (t), stop the value
+        # passes once the count at `lo` is exactly the budget (e, from bit 19, 2 passes
+        # per trip), and scan only the smallest static score-row tier {S/2, 3S/4, S}
+        # that holds the visible groups, for the thresholds (h), the row compaction (c)
+        # or both (r); "2": tiers S/2, S only. "1" = "ter2"; "" / "0" = off.
+        fast = str(thr_fast or "")
+        fast = "ter2" if fast == "1" else "" if fast == "0" else fast
+        assert set(fast) <= set("tehcr2"), thr_fast
+        self.thr_kw: dict[str, Any] = {}
+        if "t" in fast:
+            self.thr_kw["tie_skip"] = True
+        if "e" in fast:
+            self.thr_kw["early_exit"] = (19, 2)
+        self.thr_tiers = "r" in fast or "h" in fast
+        self.cmp_tiers = "r" in fast or "c" in fast
+        self.tier_two = "2" in fast
         self.small_batch = bool(small_batch)
         self.dcp = max(int(dcp), 1)
         assert self.dcp in (1, 2), dcp
@@ -674,7 +692,9 @@ class QSAFullIndexedBlock(QSAFullBlock):
         bits = jnp.where(
             ids < nv, pltpu.bitcast(scr["qi_s"][...].reshape(MB, S, 128), I32), -1
         )
-        thr, tmax = ix.thresholds(bits, ids, nv, K, G, fast=self.fast_thr)
+        thr, tmax = ix.thresholds(
+            bits, ids, nv, K, G, fast=self.fast_thr, **self.thr_kw
+        )
         scr["qi_th"][...] = jnp.broadcast_to(thr, (MB, 1, 128))
         scr["qi_tm"][...] = jnp.broadcast_to(tmax, (MB, 1, 128))
         scr["qi_nv"][...] = jnp.broadcast_to(nv, (MB, 1, 128))

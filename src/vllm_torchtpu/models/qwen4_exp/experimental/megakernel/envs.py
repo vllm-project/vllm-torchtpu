@@ -524,6 +524,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MK_QSA_XREQ_PREFETCH": env_nonnegative_int(
         "VLLM_TPU_MK_QSA_XREQ_PREFETCH", 0
     ),
+    # Whole-step QSA selection (main call; exact): threshold-search shortcuts, letters
+    # t (skip the id passes unless a tie is truncated), e (stop the value passes once
+    # the count is exactly the budget), h / c / r (static score-row tiers for the
+    # thresholds / row compaction / both), 2 (tiers S/2, S only). "1" = "ter2".
+    "VLLM_TPU_MK_QSA_THR_FAST": env_str("VLLM_TPU_MK_QSA_THR_FAST", ""),
     "CDK_OUTPUT_DIR": env_str("CDK_OUTPUT_DIR", "/tmp/cdk_output"),
 }
 
@@ -604,6 +609,7 @@ _COMPILE_KEY_OMIT_WHEN_FALSE = frozenset(
         "VLLM_TPU_MK_QSEL_ASYNC",
         "VLLM_TPU_MK_QSA_XMERGE",
         "VLLM_TPU_MK_QSA_XREQ_PREFETCH",
+        "VLLM_TPU_MK_QSA_THR_FAST",
         "VLLM_TPU_MTP_DRAFT_FAST_QSA",
     }
 )
@@ -622,7 +628,8 @@ def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
             continue
         try:
             val = getter()
-            if name in _COMPILE_KEY_OMIT_WHEN_FALSE and not val:
+            # (a string knob is off at "" or "0", e.g. VLLM_TPU_MK_QSA_THR_FAST)
+            if name in _COMPILE_KEY_OMIT_WHEN_FALSE and (not val or val == "0"):
                 continue
             if name == "VLLM_TPU_MEGAKERNEL" and isinstance(val, str):
                 val = val.replace(";", ",")
