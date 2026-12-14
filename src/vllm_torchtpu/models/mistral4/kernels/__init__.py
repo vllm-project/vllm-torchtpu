@@ -11,4 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Model-owned kernels, one module per new block (none: every block is shared)."""
+"""Model-owned kernels: `mla_tuned_params.py` (MLA v2 TP8 block sizes) and
+`mla_dequant.py` (the per-tensor FP8 `kv_b_proj` dequant), both installed by
+`patch.py` for this model's architecture only."""

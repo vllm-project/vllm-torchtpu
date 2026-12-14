@@ -37,8 +37,8 @@ Hugging Face one, whose `chat_template.jinja` answers directly by default
 
 vLLM maps `params.json` to `PixtralForConditionalGeneration` around
 `MistralLarge3ForCausalLM`, a `DeepseekV3ForCausalLM` (MLA, MoE with a
-shared expert, Llama 4 query scaling), and serves it unchanged: nothing here
-is registered, and `model.py` only names those classes. `params.json` sets
+shared expert, Llama 4 query scaling): nothing here is registered, and
+`model.py` only names those classes. `params.json` sets
 `yarn.apply_scale: false`, so the MLA softmax scale stays
 `qk_head_dim ** -0.5` (vLLM's `deepseek_llama_scaling`); Hugging Face
 transformers' `Mistral4` multiplies it by YaRN's `mscale ** 2` (2.2x), which
@@ -48,11 +48,24 @@ lower GSM8K).
 On TPU, MLA runs on the shared MLA attention path (`kernels/mla`), the FP8
 linears and experts load through the TPU `fp8` quantization config
 (`layers/adapter/quantization/fp8.py`), and YaRN RoPE uses the TPU rotary
-embedding path.
+embedding path. Two pieces of that shared path need a model-gated override for
+this checkpoint alone, installed by `patch.py` when `model_config.hf_text_config`
+names `MistralLarge3ForCausalLM` (`register()` in `__init__.py` adds that
+callback to the TPU patch registry at plugin load):
+
+- `kernels/mla_tuned_params.py`: TP8 MLA v2 block sizes for this model's
+  shapes (the shared table missed and ran unto defaults), added to
+  `kernels/mla/v2/tuned_params.py`'s table at runtime.
+- `kernels/mla_dequant.py`: a copy of
+  `VllmTPUMLAAttention.process_weights_after_loading` with one addition --
+  dequantizing a per-tensor FP8 `kv_b_proj` before upstream splits it --
+  installed in place of the shared method for this model's process only.
 
 ## Directory layout
 
-- `model.py`: the served classes.
+- `model.py`: the served classes and `TEXT_ARCHITECTURES`.
+- `patch.py`: the architecture gate that installs `kernels/mla_tuned_params.py`
+  and `kernels/mla_dequant.py`.
 - `variants.py`, `plans.py`, `validation/plan_snapshots/`: the supported
   variant and parallel plan as data, pinned by snapshots for review; no
   serving code reads them.
