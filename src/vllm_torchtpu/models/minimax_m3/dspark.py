@@ -321,7 +321,6 @@ def _context_kv(attn: nn.Module, context: torch.Tensor):
 
 class MiniMaxM3DSparkModel(Qwen3DSparkModel):
     decoder_layer_cls = MiniMaxM3DSparkDecoderLayer
-    _mesh_rank = None
 
     def __init__(
         self,
@@ -346,6 +345,7 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
         self.register_buffer("context_kv_weight", None, persistent=False)
         # TPU_DSPARK_CONTEXT_RH_GATHER (`dspark_context_gather.arm`).
         self.context_gather = None
+        self.register_buffer("_mesh_rank", None, persistent=False)
 
     def forward(self, *args, **kwargs):
         """The DSpark backbone forward with every all-reduce in it (the

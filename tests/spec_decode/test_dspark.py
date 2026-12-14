@@ -404,3 +404,19 @@ def test_fused_markov_replaces_the_chain():
     drafts, _ = forward(p, input_ids, positions, 3)
     assert drafts.tolist() == [[1, 2, 3], [4, 5, 6]]
     assert len(p.draft_model.fused_calls) == 1
+
+
+def test_minimax_m3_dspark_model_allows_mesh_rank_buffer_registration():
+    from vllm_torchtpu.models.minimax_m3.dspark import MiniMaxM3DSparkModel
+
+    # PyTorch's nn.Module.register_buffer raises KeyError if the attribute
+    # exists as a non-buffer class attribute; dspark_context_gather.arm calls
+    # model.register_buffer("_mesh_rank", armed.rank, persistent=False).
+    assert "_mesh_rank" not in MiniMaxM3DSparkModel.__dict__
+    model = MiniMaxM3DSparkModel.__new__(MiniMaxM3DSparkModel)
+    torch.nn.Module.__init__(model)
+    model.register_buffer("_mesh_rank", None, persistent=False)
+    assert model._mesh_rank is None
+    rank = torch.tensor(3, dtype=torch.int32)
+    model.register_buffer("_mesh_rank", rank, persistent=False)
+    assert model._mesh_rank is rank
