@@ -194,6 +194,8 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     cache_at = n_sp + len(late_ops) + n_staged + 2  # kv, idx, sc operand indices (scalar prefetch included)
 
     def parent(*refs):
+        sc = msa_dcp_fused._Scopes(_SCOPES and not interpret)
+        sc.enter("mk_s00_entry")  # the body's first instruction: what precedes it is the call's own prologue
         it = iter(refs)
         take = lambda k: [next(it) for _ in range(k)]  # noqa: E731
         if asm:
@@ -242,6 +244,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
             for dev in peers:
                 pl.semaphore_signal(bar.at[0], inc=1, device_id=dev, device_id_type=pl.DeviceIdType.MESH)
 
+        sc.enter("mk_s00_copies")
         if asm:
             for c in lc:
                 c.start()
@@ -260,7 +263,6 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         axis.me_ref = me_s
         hmat = _hadamard(d)
 
-        sc = msa_dcp_fused._Scopes(_SCOPES and not interpret)
         # 1. qk_norm_rope
         sc.enter("mk_s01_rope")
         for c in (w_qkv, w_cs, w_pa, w_fa, w_qt):
