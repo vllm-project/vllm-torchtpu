@@ -15,11 +15,9 @@
 
 from types import SimpleNamespace
 
-from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.registry import _ModelInfo
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
-from vllm_torchtpu.models.vllm import register_models
 from vllm_torchtpu.models.vllm.kimi_k3 import K3DSparkForCausalLM
 
 
@@ -27,17 +25,9 @@ def test_k3_dspark_draft_keeps_its_architecture():
     """vLLM's DSpark config takes a draft whose model declares no speculator
     config class for DeepSeek-V4's in-target draft and rewrites it to
     DSparkDraftModel, which cannot build from the K3 draft's config."""
-    previous = ModelRegistry.models.get("K3DSparkModel")
-    try:
-        register_models()
-        registered = ModelRegistry.models["K3DSparkModel"]
-        assert registered.load_model_cls() is K3DSparkForCausalLM
-    finally:
-        if previous is None:
-            ModelRegistry.models.pop("K3DSparkModel", None)
-        else:
-            ModelRegistry.models["K3DSparkModel"] = previous
     # What the registry reports for the class, as ModelConfig reads it.
+    # test_kimi_architectures_are_registered checks that K3DSparkModel maps
+    # to this class.
     info = _ModelInfo.from_model_cls(K3DSparkForCausalLM)
     assert info.speculator_config_class == (
         f"{DSparkSpeculatorConfig.__module__}.{DSparkSpeculatorConfig.__qualname__}"
