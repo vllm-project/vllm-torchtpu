@@ -1343,6 +1343,30 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             expect_decode_lanes=decode_batch_size or 8,
         )
 
+    @parameterized.product(kv_dtype=[jnp.bfloat16, jnp.float8_e4m3fn])
+    def test_ragged_paged_attention_mixed_bq_128_bkv_1024(self, kv_dtype):
+        """MIXED tiles of bq 128 and bkv 1024 at 32 q / 2 KV heads of 256 on a
+        SEQ_ALONG_LANE cache. A MIXED KV block brings up to bkv_sz new tokens
+        whatever bq_sz is; the first three sequences bring more than the two
+        128-lane columns from their cache's end hold (in a block whose cache
+        does not end on a column, or behind an unaligned new-token start), so
+        their outputs and cache need the prefill stitch. The last sequence's
+        new tokens fit in those two columns."""
+        self._test_ragged_paged_attention(
+            [(600, 643), (300, 1324), (1000, 1000), (130, 2000)],
+            (32, 2),
+            256,
+            128,
+            jnp.bfloat16,
+            kv_dtype,
+            64,
+            bq_sz=128,
+            bkv_sz=1024,
+            bq_csz=16,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+            expect_kernel_tiles=("-b1-q128-k1024",),
+        )
+
     @parameterized.product(
         kv_layout=[
             configs.KVLayout.HEAD_ALONG_SUBLANE,

@@ -648,10 +648,6 @@ _HEURISTIC_PREFILL_SHAPES = frozenset(
         (pltpu.ChipVersion.TPU_7X, 4, 1, 256, True),
     }
 )
-# Tiles that produced wrong outputs at the tuned shape: 128,16,1024,1 scored
-# 78.01% on GSM8K (gate 97%). No table entry, and no table entry after the bq
-# clamp, may use them.
-_UNSAFE_PREFILL_TILES = frozenset({(128, 16, 1024, 1)})
 
 
 def tuned_prefill_block_sizes(
@@ -668,9 +664,8 @@ def tuned_prefill_block_sizes(
     bq is clamped to the aligned token count as the heuristic does, and bq_c
     to a divisor of bq. A shape the table does not list takes `default` and
     logs its key once, unless `_HEURISTIC_PREFILL_SHAPES` lists it. A page
-    size that does not divide the table's bkv, a clamp that lands on
-    `_UNSAFE_PREFILL_TILES`, and tiles that do not pass `fits` (the VMEM
-    check) each take `default` and log it once.
+    size that does not divide the table's bkv and tiles that do not pass
+    `fits` (the VMEM check) each take `default` and log it once.
     """
     is_fp8_kv = jnp.dtype(serve_cfgs.dtype_kv) in (
         jnp.dtype(jnp.float8_e4m3fn),
@@ -693,8 +688,6 @@ def tuned_prefill_block_sizes(
                 key,
             )
         return default
-    if tiles in _UNSAFE_PREFILL_TILES:
-        raise ValueError(f"prefill tiles {tiles} for {key} are known to be wrong")
     bq, bq_c, bkv, batch = tiles
     if bkv % serve_cfgs.page_size:
         logger.warning_once(
@@ -710,18 +703,6 @@ def tuned_prefill_block_sizes(
     bq = min(bq, max_useful_bq_sz(serve_cfgs.total_q_tokens, tpu_info.mxu_column_size))
     bq_c = math.gcd(bq, min(bq_c, bq))
     clamped = configs.BlockSizes(bq_sz=bq, bq_c_sz=bq_c, bkv_sz=bkv, batch_size=batch)
-    if (bq, bq_c, bkv, batch) in _UNSAFE_PREFILL_TILES:
-        logger.warning_once(
-            "Batched RPA: clamping the tuned prefill tiles %s for %s to %d "
-            "tokens gives %s, which are known to be wrong; using the "
-            "heuristic's %s.",
-            tiles,
-            key,
-            serve_cfgs.total_q_tokens,
-            clamped,
-            default,
-        )
-        return default
     if not fits(clamped):
         logger.warning_once(
             "Batched RPA: the tuned prefill tiles %s for %s do not fit the "

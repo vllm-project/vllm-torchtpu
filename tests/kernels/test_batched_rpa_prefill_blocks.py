@@ -11,10 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tuned batched RPA prefill tiles: the table entry, the heuristic elsewhere and
-without the tuned tiles, and the refusal of tiles known to be wrong. Every
-fallback to the heuristic's tiles is logged once, except at the shapes listed
-as keeping the heuristic's tiles."""
+"""Tuned batched RPA prefill tiles: the table entry, and the heuristic elsewhere
+and without the tuned tiles. Every fallback to the heuristic's tiles is logged
+once, except at the shapes listed as keeping the heuristic's tiles."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -123,33 +122,6 @@ def test_table_tiles_clamp_bq_to_tokens():
     with patch.object(wrapper, "_TUNED_PREFILL_TILES", {_KEY: (512, 128, 1024, 1)}):
         _, pre = _blocks(total_q_tokens=100)
     assert pre.bq_sz == 256 and 256 % pre.bq_c_sz == 0 and pre.bkv_sz == 1024
-
-
-def test_unsafe_tiles_are_refused():
-    # 128,16,1024,1 scored 78.01% on GSM8K at this shape (gate 97%).
-    with (
-        patch.object(wrapper, "_TUNED_PREFILL_TILES", {_KEY: (128, 16, 1024, 1)}),
-        pytest.raises(ValueError, match="known to be wrong"),
-    ):
-        _blocks()
-
-
-def test_shipped_table_avoids_the_unsafe_tiles():
-    assert not set(wrapper._TUNED_PREFILL_TILES.values()) & set(
-        wrapper._UNSAFE_PREFILL_TILES
-    )
-
-
-def test_a_clamp_onto_unsafe_tiles_takes_the_heuristic(warnings):
-    # On a 128-wide MXU, a call of at most 128 tokens clamps the entry's bq to
-    # 128 and bq_c to 16: the tiles that scored 78.01% on GSM8K.
-    _, pre = _blocks(total_q_tokens=100, mxu_column_size=128)
-    _, heuristic = _heuristic(total_q_tokens=100, mxu_column_size=128)
-    assert (pre.bq_sz, pre.bq_c_sz, pre.bkv_sz, pre.batch_size) not in (
-        wrapper._UNSAFE_PREFILL_TILES
-    )
-    assert pre == heuristic
-    assert any("known to be wrong" in w for w in warnings), warnings
 
 
 def test_a_page_size_that_does_not_divide_bkv_takes_the_heuristic(warnings):
