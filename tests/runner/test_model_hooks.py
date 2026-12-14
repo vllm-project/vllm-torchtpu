@@ -219,7 +219,7 @@ def test_registered_warmup_failure_hook_runs_at_its_call_site(
 
 def _forward_runner(hooks):
     model = MagicMock(return_value=torch.ones(2, 3))
-    runner = NS(model=model, model_hooks=hooks)
+    runner = NS(model=model, model_hooks=hooks, _megakernel=None)
     runner._forward_model_with_kwargs = (
         TPUModelRunner._forward_model_with_kwargs.__get__(runner)
     )
@@ -256,6 +256,7 @@ def test_capture_model_eager_still_brackets():
         _add_pipeline_chunk_buckets=lambda: hooks.calls.append("buckets"),
         parallel_config=NS(pipeline_parallel_size=1),
         enforce_eager=True,
+        _megakernel=None,
     )
     TPUModelRunner.capture_model(runner)
     assert hooks.calls == ["buckets", "before_capture", "after_warmup"]
@@ -284,6 +285,7 @@ def test_capture_model_runs_precompile_under_no_grad(monkeypatch, async_drafter)
         _add_pipeline_chunk_buckets=step("buckets"),
         parallel_config=NS(pipeline_parallel_size=1),
         enforce_eager=False,
+        _megakernel=None,
         lora_config=None,
         maybe_setup_dummy_loras=lambda cfg: contextlib.nullcontext(),
         _update_num_xla_graphs=lambda name: None,
