@@ -432,6 +432,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_DRAFT_EMBED_H8": env_bool("VLLM_TPU_DRAFT_EMBED_H8", default=False),
     "VLLM_TPU_DRAFT_EMBED_REPL": env_bool("VLLM_TPU_DRAFT_EMBED_REPL", default=False),
     "VLLM_TPU_DRAFT_LM_HEAD_FP8": env_bool("VLLM_TPU_DRAFT_LM_HEAD_FP8", default=False),
+    # With VLLM_TPU_MTP_DRAFT_ROWS: draft step 0's first token and hidden carry
+    # from one program over the untrimmed [capacity] outputs, instead of eager
+    # [:rows] views that torch_tpu copies with an execute_as_strided program
+    # before the propose and the fused loop (same values; off with
+    # VLLM_TPU_DRAFT_CARRY_FUSED, which takes precedence).
+    "VLLM_TPU_DRAFT_ROWS_FRESH": env_bool("VLLM_TPU_DRAFT_ROWS_FRESH"),
     "VLLM_TPU_DRAFT_SEED_BOOTSTRAP_PAD": env_bool("VLLM_TPU_DRAFT_SEED_BOOTSTRAP_PAD"),
     "VLLM_TPU_DRAFT_SEED_EXTRAS": env_bool("VLLM_TPU_DRAFT_SEED_EXTRAS"),
     "VLLM_TPU_DRAFT_SEED_FUSED": env_bool("VLLM_TPU_DRAFT_SEED_FUSED"),

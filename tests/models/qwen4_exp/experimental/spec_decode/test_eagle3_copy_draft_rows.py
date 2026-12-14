@@ -402,3 +402,155 @@ def test_precompile_carry_rows_fresh_uses_distinct_last_and_carry_widths(monkeyp
         (16, 4, (16, 16), (16, 64), True),
         (16, 8, (16, 16), (16, 64), True),
     ]
+
+
+def test_draft_rows_fresh_trims_inside_propose_and_clones_carry(monkeypatch):
+    """VLLM_TPU_DRAFT_ROWS_FRESH (VLLM_TPU_DRAFT_CARRY_FUSED off) passes the
+    untrimmed [capacity, .] step-0 outputs to _draft_token_and_rows, whose
+    token is the first draft and whose fresh [rows] carry feeds the loop."""
+    from vllm_torchtpu.models.qwen4_exp.experimental import envs
+
+    device = torch.device("cpu")
+    hidden_size, carry_hidden_size, vocab = 8, 32, 64
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = 2
+    proposer._draft_rows = True
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=2),
+        max_num_reqs=16,
+        num_reqs_max_model_len=16,
+        num_reqs_most_model_len=16,
+        num_tokens_paddings=[4, 16],
+        device=device,
+        uses_mrope=False,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    chunk = make_chunk(
+        input_ids=torch.zeros(16, dtype=torch.int32, device=device),
+        position_ids=torch.zeros(16, dtype=torch.int32, device=device),
+        query_start_loc_np=np.array([0, 3, 7], dtype=np.int32),
+        start_index=0,
+        num_reqs=2,
+        hidden=hidden_size,
+        device=device,
+        attn_ctx=SimpleNamespace(use_max_model_len=True),
+        hidden_states=torch.zeros(16, hidden_size, device=device),
+    )
+    proposer.draft_chunks = [chunk]
+
+    class _Draft:
+        def compute_logits(self, hidden):
+            return torch.nn.functional.one_hot(
+                hidden[:, 0].long() % vocab, vocab
+            ).float()
+
+    proposer.draft_model = _Draft()
+    # The compiled helpers need the TPU backend; run their bodies eagerly.
+    proposer._draft_gather_positions = lambda pos, idx: pos.index_select(0, idx)
+    propose_seen = []
+
+    def _propose(h):
+        propose_seen.append(tuple(h.shape))
+        return proposer.draft_model.compute_logits(h).argmax(-1).to(torch.int32)
+
+    proposer._draft_propose_token = _propose
+    fresh_calls = []
+    fresh_carries = []
+
+    def _token_and_rows(lh, h, rows):
+        fresh_calls.append((tuple(lh.shape), tuple(h.shape), rows))
+        token = proposer.draft_model.compute_logits(lh[:rows]).argmax(-1)
+        carry = h[:rows].clone()
+        fresh_carries.append(carry)
+        return token.to(torch.int32), carry
+
+    proposer._draft_token_and_rows = _token_and_rows
+    last = torch.tensor([2, 6, 6, 6], dtype=torch.int64, device=device)
+    positions = torch.arange(100, 116, dtype=torch.int32, device=device)
+    proposer._prepare_draft_inputs = lambda *a, **kw: (
+        torch.zeros(16, dtype=torch.int32, device=device),
+        positions,
+        last,
+        np.zeros(2, dtype=np.int32),
+    )
+
+    raw_last = torch.zeros((16, hidden_size), device=device)
+    raw_last[:2, 0] = torch.tensor([13.0, 29.0])
+    raw_hidden = torch.arange(16 * carry_hidden_size, dtype=torch.float32).view(
+        16, carry_hidden_size
+    )
+    loop_hidden_seen = []
+
+    def _forward_draft(
+        *, input_ids, positions, target_hidden_states, step_idx, draft_rows=None, **_
+    ):
+        if step_idx == 0:
+            return raw_last, raw_hidden
+        loop_hidden_seen.append(target_hidden_states)
+        n = input_ids.shape[0]
+        out = torch.full((n, hidden_size), 7.0, device=device)
+        return out, target_hidden_states
+
+    proposer._forward_draft = _forward_draft
+    monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_CARRY_FUSED", False)
+    monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_CARRY_ROWS_FRESH", False)
+    monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_ROWS_FRESH", True, raising=False)
+
+    drafts = proposer.propose(
+        sampled_token_ids=[[0], [0]],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+    )
+    assert drafts == [[13, 7], [29, 7]]
+    assert fresh_calls == [((16, hidden_size), (16, carry_hidden_size), 4)]
+    # Step 0's token came from _draft_token_and_rows, not the plain propose.
+    assert (4, hidden_size) not in propose_seen
+    assert fresh_carries[0].data_ptr() != raw_hidden.data_ptr()
+    assert len(loop_hidden_seen) == 1
+    torch.testing.assert_close(loop_hidden_seen[0], raw_hidden[:4], rtol=0, atol=0)
+
+
+def test_precompile_draft_rows_fresh_warms_each_capacity_and_rows(monkeypatch):
+    """_precompile_compute_logits warms _draft_token_and_rows for every
+    num_reqs bucket below each capacity, with distinct (cap, hidden_size) and
+    (cap, target_hidden_size) inputs; nothing when the flag is off."""
+    from contextlib import nullcontext
+
+    from vllm_torchtpu.models.qwen4_exp.experimental import envs
+    from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import eagle3
+
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer._draft_rows = True
+    proposer.draft_model = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=16),
+        target_hidden_size=64,
+    )
+    proposer.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        max_num_reqs=16,
+        num_reqs_max_model_len=16,
+        num_reqs_most_model_len=8,
+        num_reqs_paddings=[4, 8, 16],
+        num_tokens_paddings=[8, 16],
+        _hidden_states_dtype=torch.bfloat16,
+        _precompile_timed=lambda _name: nullcontext(),
+    )
+    monkeypatch.setattr(eagle3, "synchronize_tensors", lambda *_a, **_kw: None)
+    proposer._draft_propose_token = lambda h: h[:, 0]
+    seen = []
+    proposer._draft_token_and_rows = lambda lh, h, rows: (
+        seen.append((tuple(lh.shape), tuple(h.shape), rows, lh is not h)) or (h, h)
+    )
+
+    monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_ROWS_FRESH", False, raising=False)
+    proposer._precompile_compute_logits()
+    assert seen == []
+
+    monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_ROWS_FRESH", True, raising=False)
+    proposer._precompile_compute_logits()
+    assert seen == [
+        ((8, 16), (8, 64), 4, True),
+        ((16, 16), (16, 64), 4, True),
+        ((16, 16), (16, 64), 8, True),
+    ]
