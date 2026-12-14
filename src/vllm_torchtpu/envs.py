@@ -183,6 +183,8 @@ if TYPE_CHECKING:
     VLLM_TPU_MOE_REDUNDANT_PLACEMENT: str = ""
     TPU_MOE_EXPERT_PERMUTATION: str = ""
     USE_PHASED_PROFILER: bool = False
+    TPU_PROFILE_GATE_MIN_REQS: int = 0
+    TPU_PROFILE_GATE_DURATION_S: float = 8.0
     TPU_KERNEL_ITER_MODE: bool = False
     TPU_KERNEL_RELOAD_MODULES: str = ""
     TPU_GREEDY_TOP_TOKENS: bool = False
@@ -1749,6 +1751,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # The trace directory and iteration limits come from `profiler_config`;
     # this only selects which profiler consumes them.
     "USE_PHASED_PROFILER": env_bool("USE_PHASED_PROFILER"),
+    # Gate the worker profiler on load: a start request only arms it, and the
+    # trace starts at the first step that schedules >= N requests, then runs for
+    # TPU_PROFILE_GATE_DURATION_S seconds. A stop request before that is
+    # deferred; one before the gate opens leaves it armed. 0 = off.
+    "TPU_PROFILE_GATE_MIN_REQS": env_nonnegative_int("TPU_PROFILE_GATE_MIN_REQS", 0),
+    "TPU_PROFILE_GATE_DURATION_S": env_nonnegative_float(
+        "TPU_PROFILE_GATE_DURATION_S", 8.0
+    ),
     # Kernel-iteration mode: split the compiled graph at the Pallas custom
     # ops, keep kernel sources out of the compile-cache key, and enable the
     # /reload_kernel endpoint so kernel edits apply to a running server
