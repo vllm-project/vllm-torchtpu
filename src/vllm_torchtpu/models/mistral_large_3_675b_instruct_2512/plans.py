@@ -24,7 +24,7 @@ PLANS = {
         "pp": 1,
         "enable_expert_parallel": True,
         "kv_cache_dtype": "fp8",
-        "quantization": "nvfp4",
+        "quantization": "compressed-tensors",
         "variant": "default",
     }
 }
