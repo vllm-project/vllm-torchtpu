@@ -13,7 +13,8 @@
 # limitations under the License.
 """GLM pipeline prefill -> TP/DCP decode with the SEQ_ALONG_LANE indexer cache.
 
-A pipeline TP1 prefill feeds a TP/DCP decode. At interleave == block size
+A pipeline prefill, TP1 or TP == DCP per stage, feeds a TP/DCP decode. At
+interleave == block size
 every indexer page belongs to one decode rank and ships whole. The pages are
 written by the indexer cache writer's XLA golden, lowered by the pipeline
 stage worker's span registration, replayed through test_glm_dcp_spans's
@@ -22,8 +23,9 @@ writes at the decode's own DCP (page, slot) addressing
 (`get_dcp_page_and_slot`, the address map of `coalesced_kv_append_dcp`); the
 reader's `cp_local_to_global` must find every token's record where the
 transfer left it. Also: the decode admits the layout only when launched at
-interleave == block size, the producer only as a pipeline TP1 stage whose
-DCP destination interleave is the block size, a packed-row
+interleave == block size, the producer only as a pipeline stage (TP1, or
+TP == DCP at interleave == block size) whose DCP destination interleave is
+the block size, a packed-row
 (HEAD_ALONG_SUBLANE) peer is refused by the layout fingerprint and by the
 transfer parameters, and the fingerprint payload matches a literal the
 decode tree's test asserts as well. The MLA caches use the SparseCore
@@ -154,6 +156,19 @@ def _pp_producer(*, dst_dcp=DCP, dst_interleave=PAGE):
     worker = _make_raiden_worker(tp_rank=0, tp_size=1, pp_size=PP, block_size=PAGE)
     worker.vllm_config.kv_transfer_config.kv_connector_extra_config = {
         "destination_decode_context_parallel_size": dst_dcp,
+        "destination_cp_kv_cache_interleave_size": dst_interleave,
+    }
+    return worker
+
+
+def _pp_dcp_producer(*, interleave=PAGE, dst_interleave=PAGE):
+    """A PP4 x TP2 x DCP2 stage rank (TP rank == DCP rank) feeding the DCP decode."""
+    worker = _make_raiden_worker(tp_rank=1, tp_size=2, pp_size=4, block_size=PAGE)
+    parallel = worker.vllm_config.parallel_config
+    parallel.decode_context_parallel_size = 2
+    parallel.cp_kv_cache_interleave_size = interleave
+    worker.vllm_config.kv_transfer_config.kv_connector_extra_config = {
+        "destination_decode_context_parallel_size": DCP,
         "destination_cp_kv_cache_interleave_size": dst_interleave,
     }
     return worker
@@ -443,7 +458,7 @@ def test_sal_page_never_splits_below_a_whole_page_interleave(interleave):
 
 # ---------------------------------------------------------------------------
 # Admission: a DCP decode launched at interleave == block size, and the
-# pipeline TP1 producer feeding it whole pages.
+# pipeline producer (TP1, or TP == DCP per stage) feeding it whole pages.
 # ---------------------------------------------------------------------------
 
 
@@ -461,6 +476,9 @@ class _ManifestBuilt(Exception):
         ("tp1_decode", "only on a DCP engine, got topology dp1_decode"),
         # Its DCP destination keeps every page on one rank.
         ("pp_producer", None),
+        # A PP x DCP stage at interleave == block holds and ships whole pages.
+        ("pp_dcp_producer", None),
+        ("pp_dcp_producer_interleave_128", "ships whole pages only"),
     ],
 )
 def test_glm_worker_admits_sal_only_on_a_dcp_decode_and_its_pp_producer(
@@ -473,6 +491,10 @@ def test_glm_worker_admits_sal_only_on_a_dcp_decode_and_its_pp_producer(
             tp_rank=0, tp_size=1, is_producer=False, block_size=PAGE
         ),
         "pp_producer": _pp_producer,
+        "pp_dcp_producer": _pp_dcp_producer,
+        "pp_dcp_producer_interleave_128": lambda: _pp_dcp_producer(
+            interleave=128, dst_interleave=128
+        ),
     }[engine]()
     worker.named_kv_caches = _stage_caches(STAGE_LAYERS[0])
     with (
@@ -482,7 +504,10 @@ def test_glm_worker_admits_sal_only_on_a_dcp_decode_and_its_pp_producer(
         patch(f"{_MOD}._glm_indexer_seq_along_lane", return_value=True),
         patch(f"{_MOD}._raiden_dst_shards", return_value=DCP),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER", True, create=True),
-        patch("vllm_torchtpu.distributed.dcp.get_dcp_rank", return_value=0),
+        patch(
+            "vllm_torchtpu.distributed.dcp.get_dcp_rank",
+            return_value=worker.tp_rank if engine.startswith("pp_dcp") else 0,
+        ),
         patch.object(
             rpm, "verify_storage_binding", side_effect=_ManifestBuilt
         ) as verify,
