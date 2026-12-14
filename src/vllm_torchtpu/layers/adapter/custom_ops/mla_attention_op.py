@@ -682,6 +682,8 @@ def arm_decode_qb_absorb_pairs(model: torch.nn.Module) -> int:
         )
         if in_indexer:
             w._qb_pairs_indexer = True
+            # The rank and lane operands the indexer's op closures capture.
+            w._qb_pairs_rank_lane = (rank_t, dcp_lane_operand(torch.device("tpu")))
         else:
             w.register_buffer("_qb_pairs_rank", rank_t, persistent=False)
             w._qb_pairs_op_pq = op_pq
@@ -4669,8 +4671,17 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 elif w_uk_t_ov is not None:
                     assert self.indexer is not None
                     qb_pairs_scale = self._indexer_qb_pairs_scale(q_c, q_c_fp8)
+                    idx_hidden = hidden_states
+                    if getattr(self, "_qb_pairs_indexer", False):
+                        # The pairs and the other q_b modes are separate ops that
+                        # capture the same rank and lane operands: lift them here
+                        # first on both sides of the bucket gate, so both name them
+                        # alike (as the token-split q_c retain does).
+                        idx_hidden = _retain_buffers(
+                            hidden_states, *self._qb_pairs_rank_lane
+                        )
                     early_topk, q, ql_nope_absorbed = self.indexer(
-                        hidden_states,
+                        idx_hidden,
                         q_c,
                         positions,
                         self.indexer_rope_emb,
