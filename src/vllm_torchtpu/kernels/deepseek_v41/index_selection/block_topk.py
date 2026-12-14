@@ -22,15 +22,15 @@ from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
-from vllm_torchtpu.kernels.deepseek_v41.index_selection.publication import Radix
-from vllm_torchtpu.kernels.deepseek_v41.index_selection.streaming_topk import (
-    RADIX_BUCKETS,
+from vllm_torchtpu.kernels.deepseek_v41.index_selection.publication import (
+    BLOCK_RADIX_BUCKETS,
+    Radix,
 )
 
 
-def default_blocks(k: int, lanes: int, forced: bool = True) -> int:
-    """Lane-aligned blocks whose maxima give k true keys; a forced block adds one."""
-    return pl.cdiv(k + forced, lanes) * lanes
+def default_blocks(k: int, lanes: int) -> int:
+    """Lane-aligned blocks giving k true keys; +1 covers forced or unmasked tail."""
+    return pl.cdiv(k + 1, lanes) * lanes
 
 
 def _length_words(rows: int) -> int:
@@ -42,6 +42,17 @@ def _length_words(rows: int) -> int:
 def _chunk_size(width: int) -> int:
     """Elements per DMA when streaming a score or maxima row."""
     return math.gcd(width, 8192)
+
+
+def _fetch_batch_keys(
+    candidates: int, fetch_block: int, alignment: int, lanes: int
+) -> int:
+    """Keys per ping-pong Stage-2 HBM gather batch."""
+    unit = math.lcm(alignment, lanes * fetch_block)
+    # 2048 keys (256 blocks at bm=8) keeps 256-512 DMAs in flight per subcore
+    # while shrinking the ping-pong fetch buffer to 16 KiB.
+    target = max(unit, 2048 // unit * unit)
+    return min(pl.cdiv(candidates, unit) * unit, target)
 
 
 def is_supported(
@@ -69,15 +80,12 @@ def is_supported(
         block_size,
         given,
         publish_maxima,
-        forced=bool(publish),
         publish=publish,
     )
     return plan is not None and (not resident_only or plan[-2])
 
 
-def _selection_plan(
-    rows, width, k, block_size, maxima_block, publish_fine, forced=True, publish=0
-):
+def _selection_plan(rows, width, k, block_size, maxima_block, publish_fine, publish=0):
     if jax.default_backend() != "tpu":
         return None
     info = pltpu.get_tpu_info()
@@ -94,7 +102,7 @@ def _selection_plan(
     ):
         return None
     block_width = pl.cdiv(pl.cdiv(width, block_size), alignment) * alignment
-    fetch_limit = default_blocks(k, sc.num_lanes, forced)
+    fetch_limit = default_blocks(k, sc.num_lanes)
     blocks, fetch_block = fetch_limit, block_size
     chunk = _chunk_size(width)
     if maxima_block is not None:
@@ -105,21 +113,27 @@ def _selection_plan(
             if fold * _chunk_size(block_width) > 2 * chunk:
                 return None
             if publish_fine:
-                if publish_fine <= k or fold > maxima_block:
+                if fold > maxima_block:
                     return None
-                blocks, fetch_block = publish_fine, maxima_block
+                blocks, fetch_block = max(publish_fine, fetch_limit), maxima_block
     if blocks * fetch_block >= width:
         return None
     candidates = fetch_limit * fetch_block
+    fine = fetch_block != block_size
+    batch_keys = _fetch_batch_keys(candidates, fetch_block, alignment, sc.num_lanes)
     # Fine selection stages all children of the winning parents, then reuses
-    # that buffer for the scores of the shortlisted children.
-    fetched = max(candidates, blocks * (block_size // fetch_block))
+    # that buffer for ping-pong batched fetches of the shortlisted children.
+    fetched = max(2 * batch_keys, blocks * (block_size // fetch_block) if fine else 0)
+    saved_hist = BLOCK_RADIX_BUCKETS if publish else 0
+    keys_words = max(
+        blocks,
+        candidates,
+        pl.cdiv(blocks, alignment) * alignment + publish
+        if (fine and publish and publish < fetch_limit)
+        else publish,
+    )
     fixed_words = (
-        RADIX_BUCKETS
-        + blocks
-        + max(blocks, candidates, publish)
-        + k
-        + _length_words(rows)
+        BLOCK_RADIX_BUCKETS + saved_hist + blocks + keys_words + k + _length_words(rows)
     )
     for resident in (True, False) if maxima_block is None else (False,):
         if not resident and chunk % (sc.num_lanes * block_size):
@@ -183,7 +197,6 @@ def block_topk(
         block_size,
         maxima_block if given else None,
         publish if publish_maxima else 0,
-        forced=bool(publish),
         publish=publish,
     )
     if plan is None or scores.dtype != jnp.float32 or lengths.shape != (rows,):
@@ -223,15 +236,22 @@ def block_topk(
     # Streamed rows read scores in two alternating chunks.
     score_words = buffers * width if resident else staged if given else 2 * chunk
     # Short rows share a resident score and fine-maxima buffer. Long rows
-    # reuse its prefix for coarse maxima and staged folds.
+    # reuse its prefix for coarse maxima, staged folds, and ping-pong fetches.
     alignment = pltpu.get_tpu_info().num_lanes
+    batch_keys = _fetch_batch_keys(candidates, fetch_block, alignment, lanes)
+    batch_blocks = batch_keys // fetch_block
+    fetched_words = (
+        lanes if resident else max(2 * batch_keys, blocks * fold if fine else 0)
+    )
+    saved_hist_words = BLOCK_RADIX_BUCKETS if publish else lanes
+    keys_words = max(
+        candidates,
+        pl.cdiv(blocks, alignment) * alignment + publish
+        if (fine and publish and publish < fetch_limit)
+        else publish,
+    )
     fixed = (
-        RADIX_BUCKETS
-        + blocks
-        + max(candidates, publish)
-        + k
-        + limit_words
-        + max(candidates, blocks * fold)
+        BLOCK_RADIX_BUCKETS + saved_hist_words + blocks + keys_words + k + limit_words
     )
     available = sc.vmem_capacity_bytes // 4 - fixed - alignment * lanes
     units = min(
@@ -245,17 +265,20 @@ def block_topk(
     fine_slots = pl.cdiv(capacity, maxima_block)
     # Use full-size ping-pong DMAs when the shared row arena already fits both.
     fold_chunk = staged // 2
-    if fine and capacity + fine_slots >= block_width + 2 * staged:
+    if fine and capacity + fine_slots >= block_width + 2 * staged + fetched_words:
         fold_chunk = staged
         score_words = 2 * staged
     if cache_live_scores:
         # Reserve the same spill allowance as the SparseCore radix window.
-        arena_size = max(block_width + score_words, capacity + fine_slots)
+        arena_size = max(
+            block_width + score_words + fetched_words, capacity + fine_slots
+        )
         storage = dict(arena=pltpu.VMEM((arena_size,), jnp.float32))
     else:
         storage = dict(
             score_buffers=pltpu.VMEM((score_words,), jnp.float32),
             maxima=pltpu.VMEM((block_width,), jnp.float32),
+            fetched=pltpu.VMEM((fetched_words,), jnp.float32),
         )
     mesh = plsc.VectorSubcoreMesh(
         core_axis_name="core",
@@ -271,23 +294,19 @@ def block_topk(
         mesh=mesh,
         scratch_types=dict(
             **storage,
-            histogram=pltpu.VMEM((RADIX_BUCKETS,), jnp.int32),
+            histogram=pltpu.VMEM((BLOCK_RADIX_BUCKETS,), jnp.int32),
+            saved_hist=pltpu.VMEM((saved_hist_words,), jnp.int32),
             block_ids=pltpu.VMEM((blocks,), jnp.int32),
             # Ordered key bits; first holds the published block IDs.
-            keys=pltpu.VMEM((max(candidates, publish),), jnp.int32),
+            keys=pltpu.VMEM((keys_words,), jnp.int32),
             output=pltpu.VMEM((k,), jnp.int32),
             limits=pltpu.VMEM((limit_words,), jnp.int32),
-            # Streamed rows: the chosen blocks' keys, fetched from HBM.
-            fetched=pltpu.VMEM(
-                (lanes if resident else max(candidates, blocks * fold),),
-                jnp.float32,
-            ),
             score_sems=pltpu.SemaphoreType.DMA((2,)),
             maxima_sem=pltpu.SemaphoreType.DMA,
             output_sem=pltpu.SemaphoreType.DMA,
             length_sem=pltpu.SemaphoreType.DMA,
             publish_sem=pltpu.SemaphoreType.DMA,
-            fetch_sem=pltpu.SemaphoreType.DMA,
+            fetch_sems=pltpu.SemaphoreType.DMA((2,)),
         ),
         compiler_params=pltpu.CompilerParams(needs_layout_passes=False),
         name="block_topk",
@@ -297,20 +316,21 @@ def block_topk(
         length_ref,
         *refs,
         histogram,
+        saved_hist,
         block_ids,
         keys,
         output,
         limits,
-        fetched,
         score_sems,
         maxima_sem,
         output_sem,
         length_sem,
         publish_sem,
-        fetch_sem,
+        fetch_sems,
         arena=None,
         score_buffers=None,
         maxima=None,
+        fetched=None,
     ):
         maxima_ref, (out_ref, *publish_refs) = (
             (refs[0], refs[1:]) if given else (None, refs)
@@ -319,13 +339,17 @@ def block_topk(
             assert arena is not None
             maxima = arena.at[pl.ds(0, block_width)]
             score_buffers = arena.at[pl.ds(block_width, score_words)]
-        assert maxima is not None and score_buffers is not None
+            fetched = arena.at[pl.ds(block_width + score_words, fetched_words)]
+        assert maxima is not None and score_buffers is not None and fetched is not None
         radix = Radix(histogram, lanes)
         first = jax.lax.axis_index("core") * mesh.num_subcores
         first += jax.lax.axis_index("subcore")
         stride = mesh.num_cores * mesh.num_subcores
 
         span = lanes * block_size
+        prefetch_maxima = given and fold == 1
+        wait_step = alignment // math.gcd(alignment, fetch_block)
+        wait_words_unit = wait_step * fetch_block
 
         def block_max(window, size):
             offsets = radix.lane_ids * size
@@ -337,25 +361,49 @@ def block_topk(
         def scalar(ref, index):
             return plsc.load_gather(ref, [jnp.full(lanes, index, jnp.int32)])[0]
 
-        def read_blocks(src, row, dst, count, size, sem, ids=None):
-            """Issue all block DMAs before waiting on their shared semaphore."""
+        def copy_fetch_block(row_id, dst, dst_slot, block, sem):
+            return pltpu.make_async_copy(
+                score_ref.at[row_id, pl.ds(block * fetch_block, fetch_block)],
+                dst.at[pl.ds(dst_slot * fetch_block, fetch_block)],
+                sem,
+            )
 
-            def copy(slot, block):
-                source = pl.ds(block * size, size)
-                target = source if ids is None else pl.ds(slot * size, size)
-                return pltpu.make_async_copy(src.at[row, source], dst.at[target], sem)
+        def issue_fetch_batch(row_id, dst, start, count, sem):
+            full = (count // lanes) * lanes
 
-            @pl.loop(0, count)
-            def issue(slot):
-                block = slot if ids is None else scalar(ids, slot)
-                copy(slot, block).start()
+            @pl.loop(0, full, step=lanes)
+            def issue_vec(offset):
+                ids_vec = block_ids[pl.ds(start + offset, lanes)]
+                for j in range(lanes):
+                    copy_fetch_block(row_id, dst, offset + j, ids_vec[j], sem).start()
 
-            pl.loop(0, count)(lambda _: copy(0, 0).wait())
+            @pl.loop(full, count)
+            def issue_tail(offset):
+                blk = scalar(block_ids, start + offset)
+                copy_fetch_block(row_id, dst, offset, blk, sem).start()
+
+        def wait_fetch_batch(row_id, dst, count, sem):
+            aligned_groups = count // wait_step
+            aligned = aligned_groups * wait_step
+            words = aligned_groups * wait_words_unit
+
+            @pl.when(aligned > 0)
+            def wait_bulk():
+                pltpu.make_async_copy(
+                    score_ref.at[row_id, pl.ds(0, words)],
+                    dst.at[pl.ds(0, words)],
+                    sem,
+                ).wait()
+
+            @pl.loop(aligned, count)
+            def wait_tail(_):
+                copy_fetch_block(row_id, dst, 0, 0, sem).wait()
 
         def expand_block_ids(parents, size, i):
-            positions = radix.positions(i)
-            parent = plsc.load_gather(parents, [positions // size])
-            return parent, parent * size + positions % size
+            shift = size.bit_length() - 1
+            parent_idx = i * (lanes >> shift) + (radix.lane_ids >> shift)
+            parent = plsc.load_gather(parents, [parent_idx])
+            return parent, (parent << shift) | (radix.lane_ids & (size - 1))
 
         def row_copy(row_id, slot):
             """The copy of a resident row's scores into its buffer slot."""
@@ -373,6 +421,45 @@ def block_topk(
                     )
                 else:
                     row_copy(row_id, slot).start()
+
+        def needs_stream_maxima(tok):
+            need = tok > 0
+            if skip_short:
+                need = need & (tok > k)
+            if cache_live_scores:
+                need = need & (tok > capacity)
+            return need
+
+        def maxima_copy(row_id, tok):
+            assert maxima_ref is not None
+            live = pl.cdiv(tok, block_size)
+            size = pl.cdiv(live, alignment) * alignment
+            return pltpu.make_async_copy(
+                maxima_ref.at[row_id, pl.ds(0, size)],
+                maxima.at[pl.ds(0, size)],
+                maxima_sem,
+            )
+
+        def start_next_maxima(next_row):
+            if prefetch_maxima:
+
+                @pl.when(next_row < rows)
+                def maybe_start():
+                    next_tok = scalar(limits, next_row)
+                    pl.when(needs_stream_maxima(next_tok))(
+                        lambda: maxima_copy(next_row, next_tok).start()
+                    )
+
+        def patch_last_block_chunk(ref, live_blocks, force_last):
+            @pl.when(live_blocks > 0)
+            def patch():
+                last = pl.cdiv(live_blocks, lanes) - 1
+                pos = radix.positions(last)
+                window = pl.ds(last * lanes, lanes)
+                vals = ref[window]
+                if force_last:
+                    vals = jnp.where(pos == live_blocks - 1, jnp.inf, vals)
+                ref[window] = jnp.where(pos < live_blocks, vals, -jnp.inf)
 
         def stream_maxima(src, row_id, elements, size, factor):
             """Overlap the next DMA with the reduction of the current chunk."""
@@ -436,40 +523,63 @@ def block_topk(
                     fetched[window] = jnp.where(valid, values, previous)
 
             radix.prepare(
-                fetched, child_chunks, lambda i: fetched[pl.ds(i * lanes, lanes)]
-            )
-            count = radix.select(
                 fetched,
                 child_chunks,
-                block_ids,
-                child_ids,
-                preserve_histogram=fetch_limit < publish,
+                lambda i: fetched[pl.ds(i * lanes, lanes)],
+                unroll=8,
             )
             (publish_ref,) = publish_refs
-            pltpu.async_copy(block_ids, publish_ref.at[row_id], publish_sem).wait()
-            if fetch_limit < publish:
-                # One winner may be forced. The other blocks each contribute
-                # a true maximum, so these winners contain the exact token top-k.
-                @pl.when(count > fetch_limit)
-                def prune_fetches():
-                    radix.select(
-                        fetched,
-                        child_chunks,
-                        block_ids.at[pl.ds(0, fetch_limit)],
-                        child_ids,
-                    )
+            if publish < fetch_limit:
+                # Published count <= fetch_limit: save histogram, publish top
+                # `publish` fine IDs from a disjoint aligned slice of `keys`,
+                # and keep top `fetch_limit` fine IDs in `block_ids` for Stage 2.
+                pub_off = pl.cdiv(blocks, alignment) * alignment
+                published = keys.at[pl.ds(pub_off, publish)]
+                radix.select(
+                    fetched,
+                    child_chunks,
+                    published,
+                    child_ids,
+                    saved_histogram=saved_hist,
+                )
+                pub_copy = pltpu.async_copy(
+                    published, publish_ref.at[row_id], publish_sem
+                )
+                count = radix.select(fetched, child_chunks, block_ids, child_ids)
+                pub_copy.wait()
+            else:
+                count = radix.select(
+                    fetched,
+                    child_chunks,
+                    block_ids,
+                    child_ids,
+                    saved_histogram=saved_hist if fetch_limit < publish else None,
+                )
+                pltpu.async_copy(block_ids, publish_ref.at[row_id], publish_sem).wait()
+                if fetch_limit < publish:
+                    # One winner may be forced. The other blocks each contribute
+                    # a true maximum, so these winners contain the exact token top-k.
+                    @pl.when(count > fetch_limit)
+                    def prune_fetches():
+                        radix.select(
+                            fetched,
+                            child_chunks,
+                            block_ids.at[pl.ds(0, fetch_limit)],
+                            child_ids,
+                        )
 
             return jnp.minimum(count, fetch_limit)
 
         def publish_ids(values, chunks, row_id):
             published = keys.at[pl.ds(0, publish)]
-            radix.select(values, chunks, published, preserve_histogram=True)
+            radix.select(values, chunks, published, saved_histogram=saved_hist)
             return pltpu.async_copy(published, publish_refs[0].at[row_id], publish_sem)
 
         length_copy = pltpu.async_copy(length_ref, limits, length_sem)
-        if skip_short and resident:
+        if prefetch_maxima or (skip_short and resident):
             length_copy.wait()
             pl.when(first < rows)(lambda: start_row(first, 0))
+            start_next_maxima(first)
         else:
             pl.when(first < rows)(lambda: start_row(first, 0))
             length_copy.wait()
@@ -495,6 +605,7 @@ def block_topk(
                     pl.when(row_id + stride < rows)(
                         lambda: start_row(row_id + stride, 0)
                     )
+                start_next_maxima(row_id + stride)
                 publish_copy = None
                 if publish:
                     live_blocks = pl.cdiv(tokens, fetch_block)
@@ -531,11 +642,8 @@ def block_topk(
                     # Stage 1: the top `blocks` blocks by maximum, in block order.
                     live_blocks = pl.cdiv(tokens, block_size)
                     block_chunks = pl.cdiv(live_blocks, lanes)
-                    if given and fold == 1:
-                        reads = pl.cdiv(live_blocks, maxima_chunk)
-                        read_blocks(
-                            maxima_ref, row_id, maxima, reads, maxima_chunk, maxima_sem
-                        )
+                    if prefetch_maxima:
+                        pl.when(tokens > 0)(lambda: maxima_copy(row_id, tokens).wait())
                     elif given:
                         stream_maxima(
                             maxima_ref,
@@ -547,23 +655,29 @@ def block_topk(
                     elif not resident:
                         stream_maxima(score_ref, row_id, tokens, chunk, block_size)
 
-                    def block_values(i):
-                        positions = radix.positions(i)
-                        values = (
-                            block_max(
+                    if resident:
+
+                        def block_values(i):
+                            positions = radix.positions(i)
+                            values = block_max(
                                 score_buffers.at[pl.ds(base + i * span, span)],
                                 block_size,
                             )
-                            if resident
-                            else maxima[pl.ds(i * lanes, lanes)]
-                        )
-                        if publish:
-                            values = jnp.where(
-                                positions == live_blocks - 1, jnp.inf, values
-                            )
-                        return jnp.where(positions < live_blocks, values, -jnp.inf)
+                            if publish:
+                                values = jnp.where(
+                                    positions == live_blocks - 1, jnp.inf, values
+                                )
+                            return jnp.where(positions < live_blocks, values, -jnp.inf)
 
-                    radix.prepare(maxima, block_chunks, block_values, unroll=8)
+                        radix.prepare(maxima, block_chunks, block_values, unroll=8)
+                    else:
+                        patch_last_block_chunk(maxima, live_blocks, bool(publish))
+                        radix.prepare(
+                            maxima,
+                            block_chunks,
+                            lambda i: maxima[pl.ds(i * lanes, lanes)],
+                            unroll=8,
+                        )
                     publish_copy = None
                     if publish and not fine:
                         publish_copy = publish_ids(maxima, block_chunks, row_id)
@@ -575,6 +689,9 @@ def block_topk(
                             row_id, tokens, parents, chosen_blocks
                         )
 
+                    # `maxima` is dead once Stage 1 finishes; overlap the next
+                    # row's maxima load with Stage 2 of this row.
+                    start_next_maxima(row_id + stride)
                     if publish_copy is not None:
                         publish_copy.wait()
                     return chosen_blocks
@@ -600,16 +717,14 @@ def block_topk(
                             maxima_sem,
                         ).wait()
 
-                    def block_values(i):
-                        ids = radix.positions(i)
-                        vals = arena[pl.ds(i * lanes, lanes)]
-                        vals = jnp.where(ids < live_blocks, vals, -jnp.inf)
-                        if publish:
-                            vals = jnp.where(ids == live_blocks - 1, jnp.inf, vals)
-                        return vals
-
                     staged_max = arena.at[pl.ds(0, fine_slots)]
-                    radix.prepare(staged_max, chunks, block_values, unroll=8)
+                    patch_last_block_chunk(staged_max, live_blocks, bool(publish))
+                    radix.prepare(
+                        staged_max,
+                        chunks,
+                        lambda i: staged_max[pl.ds(i * lanes, lanes)],
+                        unroll=8,
+                    )
                     publish_copy = (
                         publish_ids(staged_max, chunks, row_id) if publish else None
                     )
@@ -634,30 +749,84 @@ def block_topk(
 
                 key_chunks = pl.cdiv(chosen_blocks * fetch_block, lanes)
 
-                def fetch_selected():
-                    read_blocks(
-                        score_ref,
-                        row_id,
-                        fetched,
-                        chosen_blocks,
-                        fetch_block,
-                        fetch_sem,
-                        block_ids,
-                    )
+                def fetch_and_prepare():
+                    radix.clear()
+                    batches = pl.cdiv(chosen_blocks, batch_blocks)
+                    shift = fetch_block.bit_length() - 1
+                    lane_off = radix.lane_ids & (fetch_block - 1)
+                    lane_blk = radix.lane_ids >> shift
+                    batch_chunk_stride = batch_keys // lanes
 
-                if cache_live_scores:
-                    pl.when(~fits)(fetch_selected)
-                elif not resident:
-                    fetch_selected()
+                    def buf_for(buf_slot):
+                        return fetched.at[pl.ds(buf_slot * batch_keys, batch_keys)]
+
+                    def batch_count(b):
+                        return jnp.minimum(
+                            batch_blocks, chosen_blocks - b * batch_blocks
+                        )
+
+                    @pl.when(batches > 0)
+                    def run():
+                        issue_fetch_batch(
+                            row_id, buf_for(0), 0, batch_count(0), fetch_sems.at[0]
+                        )
+
+                        @pl.loop(0, batches)
+                        def step(b):
+                            buf_slot = b % 2
+                            start = b * batch_blocks
+                            count = batch_count(b)
+                            next_b = b + 1
+
+                            @pl.when(next_b < batches)
+                            def prefetch_next():
+                                issue_fetch_batch(
+                                    row_id,
+                                    buf_for(1 - buf_slot),
+                                    next_b * batch_blocks,
+                                    batch_count(next_b),
+                                    fetch_sems.at[1 - buf_slot],
+                                )
+
+                            buf = buf_for(buf_slot)
+                            wait_fetch_batch(
+                                row_id, buf, count, fetch_sems.at[buf_slot]
+                            )
+                            n_keys = count * fetch_block
+                            n_chunks = pl.cdiv(n_keys, lanes)
+
+                            # Only the final batch's last chunk can contain
+                            # trailing padding or keys >= tokens from the
+                            # partial newest block.
+                            @pl.when(next_b == batches)
+                            def mask_tail():
+                                last_chunk = n_chunks - 1
+                                local_pos = last_chunk * lanes + radix.lane_ids
+                                in_batch = local_pos < n_keys
+                                blk_slot = (
+                                    start + last_chunk * (lanes >> shift) + lane_blk
+                                )
+                                owner = plsc.load_gather(
+                                    block_ids, [jnp.where(in_batch, blk_slot, 0)]
+                                )
+                                ids = (owner << shift) | lane_off
+                                valid = in_batch & (owner >= 0) & (ids < tokens)
+                                window = pl.ds(last_chunk * lanes, lanes)
+                                buf[window] = jnp.where(valid, buf[window], -jnp.inf)
+
+                            radix.stage_chunks(
+                                keys,
+                                b * batch_chunk_stride,
+                                n_chunks,
+                                lambda i: buf[pl.ds(i * lanes, lanes)],
+                                unroll=8,
+                            )
 
                 def key_values(i):
                     owner, ids = owners(i)
                     valid = (owner >= 0) & (ids < tokens)
-                    if resident:
-                        index = base + jnp.where(valid, ids, 0)
-                        values = plsc.load_gather(score_buffers, [index])
-                    else:
-                        values = fetched[pl.ds(i * lanes, lanes)]
+                    index = base + jnp.where(valid, ids, 0)
+                    values = plsc.load_gather(score_buffers, [index])
                     return jnp.where(valid, values, -jnp.inf)
 
                 def resident_values(i):
@@ -669,14 +838,16 @@ def block_topk(
                     )
                     return jnp.where(valid, vals, -jnp.inf)
 
+                def prepare_resident():
+                    radix.prepare(keys, key_chunks, resident_values, unroll=4)
+                    start_next_maxima(row_id + stride)
+
                 if cache_live_scores:
-                    jax.lax.cond(
-                        fits,
-                        lambda: radix.prepare(keys, key_chunks, resident_values),
-                        lambda: radix.prepare(keys, key_chunks, key_values),
-                    )
+                    jax.lax.cond(fits, prepare_resident, fetch_and_prepare)
+                elif resident:
+                    radix.prepare(keys, key_chunks, key_values, unroll=4)
                 else:
-                    radix.prepare(keys, key_chunks, key_values)
+                    fetch_and_prepare()
                 # Candidate bits are in keys; the next row can reuse the score buffer.
                 if buffers == 1:
                     pl.when(row_id + stride < rows)(

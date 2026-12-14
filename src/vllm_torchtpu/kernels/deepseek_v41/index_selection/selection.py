@@ -135,7 +135,10 @@ def select_topk_indices(
         selection_block = None
         publish = blocks.count if blocks else 0
         resident = False
-        if stream_select and prefill_chunk_rows is None:
+        # Dense layers use single-pass block_topk (folding maxima pairs at 1M)
+        # so SparseCore reads 1/8 of the score width with deterministic 1-pass
+        # latency; streaming_topk remains the fallback for unsupported shapes.
+        if stream_select:
             resident = block_topk.is_supported(
                 tile_rows,
                 capacity,
@@ -148,8 +151,7 @@ def select_topk_indices(
                 selection_block = maxima_block
             else:
                 # Fold pairs when full-width maxima do not fit SparseCore VMEM.
-                sizes = (maxima_block, 2 * maxima_block) if blocks else (maxima_block,)
-                for size in sizes:
+                for size in (maxima_block, 2 * maxima_block):
                     if block_topk.is_supported(
                         tile_rows,
                         capacity,

@@ -9,6 +9,7 @@ import pytest
 
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.block_topk import (
     block_topk,
+    default_blocks,
     is_supported,
 )
 
@@ -284,3 +285,182 @@ def test_skip_short_rows_interleaved_with_long_rows(
                 winners = np.sort(bids[branked[:publish]])
                 exp_pub[: len(winners)] = winners
                 np.testing.assert_array_equal(published[row], exp_pub)
+
+
+@pytest.mark.parametrize("publish", [0, 512])
+@pytest.mark.parametrize("skip_short_rows", [False, True])
+def test_multibatch_k2048_interleaved_lengths(publish, skip_short_rows):
+    """Multi-batch Stage-2 gathers and row-to-row maxima prefetch stay exact."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore top-k requires TPU")
+    rows, width, k = 96, 131072, 2048
+    if not is_supported(
+        rows, width, k, BLOCK, given_maxima=True, maxima_block=BLOCK, publish=publish
+    ):
+        pytest.skip("Shape exceeds SparseCore VMEM")
+    rng = np.random.default_rng(41)
+    scores = rng.standard_normal((rows, width), dtype=np.float32)
+    # Force exact 22-bit collisions on one row and heavy ReLU ties on another.
+    base = np.float32(1.5).view(np.uint32)
+    scores[1] = (base + rng.integers(0, 1024, size=width, dtype=np.uint32)).view(
+        np.float32
+    )
+    scores[2] = np.maximum(scores[2] - 1.5, 0.0)
+    # Interleave empty, short (<=k), resident-cached, and streamed rows per subcore.
+    pattern = [0, 1, 2048, 2057, 40960, 120000, 131071, 131072]
+    lengths = np.array([pattern[i % len(pattern)] for i in range(rows)], dtype=np.int32)
+    for row, length in enumerate(lengths):
+        scores[row, length:] = -np.inf
+    maxima = _block_maxima(scores, BLOCK)
+    scores_in = scores.copy()
+    maxima_in = maxima.copy()
+    for row, length in enumerate(lengths):
+        if skip_short_rows and length <= k:
+            scores_in[row, :] = np.nan
+            maxima_in[row, :] = np.nan
+        else:
+            scores_in[row, length:] = np.nan
+            maxima_in[row, (length + BLOCK - 1) // BLOCK :] = np.nan
+
+    res = block_topk(
+        jnp.asarray(scores_in),
+        jnp.asarray(lengths),
+        k=k,
+        block_size=BLOCK,
+        publish=publish,
+        maxima=jnp.asarray(maxima_in),
+        maxima_block=BLOCK,
+        skip_short_rows=skip_short_rows,
+    )
+    selected, published = map(np.asarray, res) if publish else (np.asarray(res), None)
+    for row, length in enumerate(lengths):
+        ref_vals = scores[row, :length]
+        ids = np.flatnonzero(ref_vals > -np.inf)
+        ranked = np.lexsort((ids, np.signbit(ref_vals[ids]), -ref_vals[ids]))
+        exp_sel = np.full(k, -1, np.int32)
+        winners = np.sort(ids[ranked[:k]])
+        exp_sel[: len(winners)] = winners
+        np.testing.assert_array_equal(selected[row], exp_sel)
+        if published is not None:
+            nblk = (length + BLOCK - 1) // BLOCK
+            exp_pub = np.full(publish, -1, np.int32)
+            if skip_short_rows and length <= k:
+                exp_pub[:nblk] = np.arange(nblk, dtype=np.int32)
+            elif nblk:
+                bm = maxima[row, :nblk].copy()
+                bm[-1] = np.inf
+                bids = np.flatnonzero(bm > -np.inf)
+                branked = np.lexsort((bids, np.signbit(bm[bids]), -bm[bids]))
+                pwinners = np.sort(bids[branked[:publish]])
+                exp_pub[: len(pwinners)] = pwinners
+            np.testing.assert_array_equal(published[row], exp_pub)
+
+
+def test_default_blocks_reserves_extra_block():
+    """default_blocks always reserves +1 block for forced or unmasked tails."""
+    assert default_blocks(512, 16) == 528
+    assert default_blocks(2048, 16) == 2064
+
+
+@pytest.mark.parametrize(
+    "rows,width,distribution",
+    [
+        (32, 49408, "random"),
+        (32, 49408, "relu"),
+        (32, 49408, "signed_zero"),
+        (32, 49408, "masked"),
+        (32, 49408, "unmasked_tail"),
+        (32, 524288, "random"),
+    ],
+)
+def test_block_topk_unpublished_matches_exact_top_k(rows, width, distribution):
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore top-k requires TPU")
+    if not is_supported(rows, width, K, BLOCK):
+        pytest.skip("Block maxima of this width do not fit SparseCore VMEM")
+    rng = np.random.default_rng(37)
+    base_dist = "random" if distribution == "unmasked_tail" else distribution
+    scores = _scores(base_dist, rows, width, rng)
+    lengths = (
+        np.resize(LENGTHS, rows)
+        if width == LENGTHS[-1]
+        else rng.integers(0, width + 1, rows)
+    ).astype(np.int32)
+    if distribution == "unmasked_tail":
+        lengths[5] = K * BLOCK + 1
+        scores[5] = -np.inf
+        scores[5, : K * BLOCK : BLOCK] = 1.0
+    tail_fill = np.float32(1e6) if distribution == "unmasked_tail" else -np.inf
+    scores[np.arange(width)[None, :] >= lengths[:, None]] = tail_fill
+    selected = np.asarray(
+        block_topk(
+            jnp.asarray(scores),
+            jnp.asarray(lengths),
+            k=K,
+            block_size=BLOCK,
+            publish=0,
+        )
+    )
+    for row, length in enumerate(lengths):
+        positions = np.flatnonzero(scores[row, :length] > -np.inf)
+        values = scores[row, positions]
+        order = np.lexsort((positions, np.signbit(values), -values))[:K]
+        expected = np.full(K, -1, np.int32)
+        expected[: order.size] = np.sort(positions[order])
+        np.testing.assert_array_equal(selected[row], expected)
+
+
+def test_folded_publish_equal_to_k_1m():
+    """Folded block_topk supports 1M contexts where publish == k == 2048."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore top-k requires TPU")
+    rows, width, k, publish, coarse = 32, 1 << 20, 2048, 2048, 2 * BLOCK
+    if not is_supported(
+        rows,
+        width,
+        k,
+        coarse,
+        given_maxima=True,
+        maxima_block=BLOCK,
+        publish_maxima=publish,
+        publish=publish,
+    ):
+        pytest.skip("1M folded block_topk exceeds SparseCore VMEM")
+    rng = np.random.default_rng(53)
+    scores = rng.standard_normal((rows, width), dtype=np.float32)
+    pattern = [0, 1, 2048, 2049, 16384, 98304, 524288, width - 1]
+    lengths = np.array([pattern[i % len(pattern)] for i in range(rows)], dtype=np.int32)
+    for row, length in enumerate(lengths):
+        scores[row, length:] = -np.inf
+    maxima = _block_maxima(scores, BLOCK)
+    selected, published = map(
+        np.asarray,
+        block_topk(
+            jnp.asarray(scores),
+            jnp.asarray(lengths),
+            k=k,
+            block_size=coarse,
+            maxima=jnp.asarray(maxima),
+            maxima_block=BLOCK,
+            publish=publish,
+            publish_maxima=True,
+        ),
+    )
+    for row in range(len(pattern)):
+        length = int(lengths[row])
+        ref_vals = scores[row, :length]
+        ids = np.flatnonzero(ref_vals > -np.inf)
+        ranked = np.lexsort((ids, np.signbit(ref_vals[ids]), -ref_vals[ids]))[:k]
+        exp_sel = np.full(k, -1, np.int32)
+        exp_sel[: ranked.size] = np.sort(ids[ranked])
+        np.testing.assert_array_equal(selected[row], exp_sel)
+
+        exp_pub = np.full(publish, -1, np.int32)
+        if length > 0:
+            nblk = (length + BLOCK - 1) // BLOCK
+            bm = maxima[row, :nblk].copy()
+            bm[-1] = np.inf
+            bids = np.flatnonzero(bm > -np.inf)
+            branked = np.lexsort((bids, np.signbit(bm[bids]), -bm[bids]))[:publish]
+            exp_pub[: branked.size] = np.sort(bids[branked])
+        np.testing.assert_array_equal(published[row], exp_pub)

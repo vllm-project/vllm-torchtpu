@@ -443,6 +443,7 @@ def test_prefill_and_decode_dispatch_and_reference_parity(tokens, score_width, m
         assert lowered_text.count("stablehlo.case") == 0
     else:
         assert lowered_text.count("stablehlo.case") == 1
+    assert 'kernel_name = "block_topk"' in lowered_text
     selected = np.asarray(select_fn())
 
     ref_width = max_len
