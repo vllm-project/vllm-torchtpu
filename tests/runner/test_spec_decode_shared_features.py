@@ -140,6 +140,47 @@ def test_subst_programs_match_eager_substitution(src_dtype):
     assert torch.equal(drafts, extract_draft_token_ids(ids, logits_indices, target))
 
 
+@pytest.mark.parametrize("on", [False, True])
+def test_upload_input_ids_when_read_prepare_inputs(monkeypatch, on):
+    # Off (default): _prepare_inputs uploads the step's ids to runner.input_ids
+    # as before. On: it leaves them on the host for
+    # _apply_async_token_substitution and uploads nothing.
+    if on:
+        _features(monkeypatch, upload_input_ids_when_read=True)
+    scheduled = [4]
+    runner = _make_runner(
+        num_computed_tokens=[0],
+        prompt_tokens=scheduled,
+        scheduled_tokens=scheduled,
+        token_paddings=[16],
+        pcp_size=1,
+    )
+    runner.input_ids = None
+    runner._step_input_ids_cpu = None
+    TPUModelRunner._prepare_inputs(runner, _scheduler_output(scheduled), 0, 0)
+    step_ids = runner._step_input_ids_cpu if on else runner.input_ids
+    assert (runner.input_ids if on else runner._step_input_ids_cpu) is None
+    assert step_ids.shape[0] == 16
+    assert torch.equal(step_ids.cpu(), runner.input_ids_cpu[:16])
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_upload_input_ids_when_read_substitution_uploads(monkeypatch, on):
+    # A "meta" device makes the upload visible on CPU: off, the ids pass
+    # through as given (already on device); on, the host ids are uploaded.
+    if on:
+        _features(monkeypatch, upload_input_ids_when_read=True)
+    runner = _subst_runner(None)
+    runner.device = torch.device("meta")
+    host_ids = torch.arange(4, dtype=torch.int32)
+    empty = np.array([], dtype=np.int32)
+    out = runner._apply_async_token_substitution(host_ids, empty, empty)
+    if on:
+        assert out.device.type == "meta" and out.shape == host_ids.shape
+    else:
+        assert out is host_ids
+
+
 def _subst_runner(next_tokens_tpu):
     runner = SimpleNamespace(
         _fast_token_substitution=True,
@@ -147,7 +188,6 @@ def _subst_runner(next_tokens_tpu):
         _pre_async_results=SimpleNamespace(next_tokens_tpu=next_tokens_tpu),
         _subst_extract_out=None,
         model_adapter=None,
-        device=torch.device("cpu"),
     )
     return _bind(
         runner, "_apply_async_token_substitution", "_substitution_in_step_inputs"

@@ -238,6 +238,17 @@ class SharedFeatures:
     # recompilation.
     direct_dispatch: bool = False
 
+    # Runner (async spec decode): leave the step's input ids on the host in
+    # _prepare_inputs and upload them in _apply_async_token_substitution only
+    # on the paths that read them. A steady step whose substitution runs in
+    # the model adapter's input program (ModelHooks.accepts_substitution) is
+    # then only sized, by a cached device tensor, with no upload.
+    # Off by default: it moves the H2D upload of every step's input ids,
+    # timed only on Qwen4Exp. TODO(DRZDONG): make it the default and remove
+    # this field once a same-rig TPU run of a model without an accepting
+    # adapter shows no step-time regression and matching outputs.
+    upload_input_ids_when_read: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

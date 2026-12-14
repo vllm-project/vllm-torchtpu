@@ -348,6 +348,44 @@ class _TpuSource:
         return 64
 
 
+def test_substitution_left_to_the_adapter_sizes_with_host_ids(monkeypatch):
+    # upload_input_ids_when_read: the host ids reach the in-step branch, which
+    # sizes the step with one cached device tensor instead of uploading them.
+    turn_on(
+        monkeypatch,
+        subst_fresh_ids=True,
+        subst_extract_fused=True,
+        upload_input_ids_when_read=True,
+    )
+    source = _TpuSource()
+    runner = NS(
+        _fast_token_substitution=True,
+        _is_async_drafter=True,
+        _pre_async_results=NS(next_tokens_tpu=source),
+        _subst_extract_out=None,
+        _pending_substitution=None,
+        model_adapter=_AcceptingAdapter(),
+        supports_mm_inputs=False,
+        _pp_is_first=True,
+        device=torch.device("meta"),
+        _sizing_input_ids={},
+    )
+    runner._substitution_in_step_inputs = (
+        TPUModelRunner._substitution_in_step_inputs.__get__(runner)
+    )
+    runner._sizing_input_ids_for = TPUModelRunner._sizing_input_ids_for.__get__(runner)
+    n = 4
+    li = torch.arange(n, dtype=torch.int32)
+    host_ids = torch.arange(n, dtype=torch.int32)
+    idx = np.arange(n, dtype=np.int32)
+    out = spec_step_glue.substitute_fresh_ids(runner, host_ids, idx, idx, (li, li))
+    assert out.device.type == "meta"
+    assert out.shape == host_ids.shape and out.dtype == host_ids.dtype
+    again = spec_step_glue.substitute_fresh_ids(runner, host_ids, idx, idx, (li, li))
+    assert again is out
+    assert runner._pending_substitution[0] is source
+
+
 def test_substitution_left_to_the_adapter(monkeypatch):
     turn_on(monkeypatch, subst_fresh_ids=True, subst_extract_fused=True)
     source = _TpuSource()
@@ -360,25 +398,16 @@ def test_substitution_left_to_the_adapter(monkeypatch):
         model_adapter=_AcceptingAdapter(),
         supports_mm_inputs=False,
         _pp_is_first=True,
-        device=torch.device("cpu"),
     )
     runner._substitution_in_step_inputs = (
         TPUModelRunner._substitution_in_step_inputs.__get__(runner)
     )
-    runner._sizing_input_ids_for = TPUModelRunner._sizing_input_ids_for.__get__(runner)
     n = 4
     li = torch.arange(n, dtype=torch.int32)
     input_ids = torch.zeros(n, dtype=torch.int32)
     idx = np.arange(n, dtype=np.int32)
     out = spec_step_glue.substitute_fresh_ids(runner, input_ids, idx, idx, (li, li))
-    # The step is only sized: a cached device tensor of the ids' length and
-    # dtype, not an upload of the host ids.
-    assert out is not input_ids
-    assert out.shape == input_ids.shape and out.dtype == input_ids.dtype
-    assert (
-        spec_step_glue.substitute_fresh_ids(runner, input_ids, idx, idx, (li, li))
-        is out
-    )
+    assert out is input_ids
     assert runner._pending_substitution[0] is source
     assert runner._subst_extract_out is None
     # Without an accepting adapter the runner substitutes itself.
