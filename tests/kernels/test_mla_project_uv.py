@@ -254,8 +254,45 @@ def test_fused_project_uv_vmem_matches_gridded_kernel(tokens, scaled):
     assert not np.array_equal(np.asarray(swapped), np.asarray(ref_tiled))
 
 
-@pytest.mark.parametrize("tokens", [48, 96, 128])
-def test_fused_project_uv_vmem_lowers_on_tpu7x(tokens, monkeypatch):
+def _vmem_case(tokens, heads, scaled, seed):
+    rng = np.random.default_rng(seed)
+    latent_dim, v_head_dim = 512, 256
+    partial = jnp.array(
+        rng.standard_normal((tokens, heads, latent_dim)) * 0.5, dtype=jnp.bfloat16
+    )
+    if scaled:
+        w_bits = rng.integers(
+            0, 120, size=(heads, latent_dim, v_head_dim), dtype=np.uint8
+        )
+        w_uv = jnp.array(w_bits).view(jnp.float8_e4m3fn)
+        w_scale = jnp.array(
+            np.abs(rng.standard_normal((heads, 1, v_head_dim))) * 0.03 + 1e-3,
+            dtype=jnp.bfloat16,
+        )
+    else:
+        w_uv = jnp.array(
+            rng.standard_normal((heads, latent_dim, v_head_dim)) * 0.1,
+            dtype=jnp.bfloat16,
+        )
+        w_scale = None
+    return partial, w_uv, w_scale
+
+
+# (tokens, out dtype, fp8-scaled W_UV): the bf16 decode buckets, the 128-token
+# x 64-head f32-output edge `project_uv_heads` admits (the largest footprint,
+# 24 MiB on a v7x core), and fp8 W_UV with per-head scales.
+_VMEM_LOWERING_CASES = [
+    (48, jnp.bfloat16, False),
+    (96, jnp.bfloat16, False),
+    (128, jnp.bfloat16, False),
+    (128, jnp.float32, False),
+    (96, jnp.bfloat16, True),
+    (128, jnp.float32, True),
+]
+
+
+@pytest.mark.parametrize("tokens, out_dtype, scaled", _VMEM_LOWERING_CASES)
+def test_fused_project_uv_vmem_lowers_on_tpu7x(tokens, out_dtype, scaled, monkeypatch):
     from jax._src import tpu_custom_call
 
     monkeypatch.setattr(tpu_custom_call, "ir_version_override", lambda: 16)
@@ -265,9 +302,50 @@ def test_fused_project_uv_vmem_lowers_on_tpu7x(tokens, monkeypatch):
         chip_config_name="megachip",
         num_slices=1,
     )
-    p_sh = jax.ShapeDtypeStruct((tokens, 64, 512), jnp.bfloat16)
-    w_sh = jax.ShapeDtypeStruct((64, 512, 256), jnp.bfloat16)
-    jax.jit(
-        lambda p, w: fused_project_uv_vmem(p, w, None, out_dtype=jnp.bfloat16),
-        device=topo.devices[0],
-    ).lower(p_sh, w_sh).compile()
+    heads = 64
+    w_dtype = jnp.float8_e4m3fn if scaled else jnp.bfloat16
+    assert can_use_fused_project_uv_vmem(
+        tokens,
+        heads,
+        512,
+        256,
+        out_itemsize=jnp.dtype(out_dtype).itemsize,
+        w_itemsize=jnp.dtype(w_dtype).itemsize,
+    )
+    p_sh = jax.ShapeDtypeStruct((tokens, heads, 512), jnp.bfloat16)
+    w_sh = jax.ShapeDtypeStruct((heads, 512, 256), w_dtype)
+    if scaled:
+        s_sh = jax.ShapeDtypeStruct((heads, 1, 256), jnp.bfloat16)
+        jax.jit(
+            lambda p, w, s: fused_project_uv_vmem(p, w, s, out_dtype=out_dtype),
+            device=topo.devices[0],
+        ).lower(p_sh, w_sh, s_sh).compile()
+    else:
+        jax.jit(
+            lambda p, w: fused_project_uv_vmem(p, w, None, out_dtype=out_dtype),
+            device=topo.devices[0],
+        ).lower(p_sh, w_sh).compile()
+
+
+@pytest.mark.parametrize("scaled", [False, True])
+@pytest.mark.parametrize("out_dtype", [jnp.bfloat16, jnp.float32])
+@pytest.mark.parametrize("tokens", [96, 128])
+def test_fused_project_uv_vmem_on_tpu(tokens, out_dtype, scaled):
+    """Executed on the chip (Mosaic numerics, the W_UV DMA double buffer)
+    against the float64 oracle, fp8-scaled and bf16 W_UV, bf16 and f32 out."""
+    if jax.devices()[0].platform != "tpu":
+        pytest.skip("needs a TPU")
+    partial, w_uv, w_scale = _vmem_case(tokens, 64, scaled, seed=500 + tokens)
+    actual = jax.jit(
+        lambda p, w, s: fused_project_uv_vmem(p, w, s, out_dtype=out_dtype)
+    )(partial, w_uv, w_scale)
+    ref = _reference_project_uv_f64(partial, w_uv, w_scale)
+    if out_dtype == jnp.bfloat16:
+        _assert_close_to_f64_bf16(actual, ref)
+    else:
+        np.testing.assert_allclose(
+            np.asarray(actual, dtype=np.float64),
+            ref,
+            rtol=2e-5,
+            atol=5e-4 * float(np.abs(ref).max()),
+        )

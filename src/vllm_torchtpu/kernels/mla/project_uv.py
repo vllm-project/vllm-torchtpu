@@ -47,8 +47,26 @@ MAX_TOKEN_BLOCK = 256
 # keeps in VMEM; the partial, the output and two W_UV blocks are ~18 MiB at 96).
 VMEM_HEAD_BLOCK = 16
 VMEM_MAX_TOKENS = 128
-# Its footprint cap; the kernel asks for twice this at most (a v7x core has 64 MiB).
-VMEM_MAX_BYTES = 24 * 1024 * 1024
+# Its footprint cap and scoped-VMEM limit, from the core's VMEM: 3/8 of it for
+# the operands and W_UV buffers (24 MiB on a v7x core's 64 MiB), and twice the
+# footprint for the transposed head blocks, at most 7/8 of the core.
+_VMEM_FALLBACK_BYTES = 64 * 1024 * 1024  # no TPU (CPU tests, interpret mode)
+
+
+def _vmem_capacity_bytes() -> int:
+    try:
+        return int(pltpu.get_tpu_info().vmem_capacity_bytes)
+    except Exception:  # no TPU backend
+        return _VMEM_FALLBACK_BYTES
+
+
+def vmem_max_bytes() -> int:
+    """``fused_project_uv_vmem``'s footprint cap on this chip."""
+    return _vmem_capacity_bytes() * 3 // 8
+
+
+def _vmem_limit_bytes(footprint: int) -> int:
+    return min(2 * footprint, _vmem_capacity_bytes() * 7 // 8)
 
 
 def _vmem_footprint(
@@ -113,7 +131,7 @@ def can_use_fused_project_uv_vmem(
 ) -> bool:
     """Whether ``fused_project_uv_vmem`` takes ``[tokens, heads, latent_dim]``
     x ``[heads, latent_dim, v_head_dim]`` (``tokens`` compared only at the
-    ``VMEM_MAX_TOKENS`` bucket edge) within ``VMEM_MAX_BYTES``."""
+    ``VMEM_MAX_TOKENS`` bucket edge) within ``vmem_max_bytes()``."""
     return (
         tokens <= VMEM_MAX_TOKENS
         and can_use_fused_project_uv(tokens, heads, latent_dim, v_head_dim)
@@ -121,7 +139,7 @@ def can_use_fused_project_uv_vmem(
         and _vmem_footprint(
             tokens, heads, latent_dim, v_head_dim, out_itemsize, w_itemsize
         )
-        <= VMEM_MAX_BYTES
+        <= vmem_max_bytes()
     )
 
 
@@ -210,7 +228,9 @@ def fused_project_uv_vmem(
             pltpu.VMEM((2, hb, latent_dim, v_head_dim), w_uv.dtype),
             pltpu.SemaphoreType.DMA((2,)),
         ],
-        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=2 * vmem_bytes),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=_vmem_limit_bytes(vmem_bytes)
+        ),
         interpret=interpret,
         name=f"fused_project_uv_vmem_t{tokens}_h{heads}_v{v_head_dim}"
         + ("" if scaled else "_unscaled"),
