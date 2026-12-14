@@ -351,3 +351,19 @@ def test_prefill_step_never_takes_kernel_a(tpd, monkeypatch):
     model, _ = _model(mod, monkeypatch, "3:26")
     _run(model, t=64)
     assert all(ly.calls[0][0] == "served" for ly in model.layers)
+
+
+
+@pytest.mark.parametrize("sp_min, refused", [(1024, False), (33, False), (32, True), (16, True)])
+def test_sp_e4m3_shared_refuses_only_when_steps_overlap(tpd, monkeypatch, sp_min, refused):
+    """TPU_MINIMAX_M3_SP_E4M3_SHARED (SP prefill steps only) keeps Kernel A (decode <= MAX_TOKENS)
+    unless an SP step could also be a Kernel A step."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3 import mega_moe
+
+    model, count = _model(tpd("3:26"), monkeypatch, "3:26")
+    assert count == 23
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_SP_E4M3_SHARED", True, raising=False)
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_SP_MIN_TOKENS", sp_min, raising=False)
+    why = mega_moe._refusal(model.layers[3], EP)
+    assert (why is not None) == refused, why

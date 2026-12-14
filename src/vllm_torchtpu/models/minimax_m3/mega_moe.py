@@ -116,8 +116,11 @@ def _refusal(layer: Any, tp_size: int) -> str | None:
         return "runner-side routed scale"
     if moe.e_score_correction_bias is None:
         return "no correction bias"
-    if envs.TPU_MINIMAX_M3_SP_E4M3_SHARED:
-        return "TPU_MINIMAX_M3_SP_E4M3_SHARED"
+    if envs.TPU_MINIMAX_M3_SP_E4M3_SHARED and envs.TPU_MINIMAX_M3_SP_MIN_TOKENS <= MAX_TOKENS:
+        # The e4m3 shared expert only runs on SP steps (>= SP_MIN_TOKENS rows, an
+        # e4m3 all-gather); Kernel A only runs at <= MAX_TOKENS rows and reads the
+        # shared weights unchanged. They can share a layer as long as no step is both.
+        return "TPU_MINIMAX_M3_SP_E4M3_SHARED with SP_MIN_TOKENS <= MEGA_MOE_MAX_TOKENS"
     gu, dn = shared.gate_up_proj, shared.down_proj
     for lin in (gu, dn):
         w, s = lin.weight, getattr(lin, "weight_scale", None)
