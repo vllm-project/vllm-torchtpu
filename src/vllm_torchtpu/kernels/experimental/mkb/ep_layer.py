@@ -108,7 +108,7 @@ def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None, o
     n_own = len(own)
 
     probe = os.environ.get("MKB_EP_PROBE", "")  # localization only: "routed_off" skips the routed experts
-    ovl = epr.overlap_knobs(ovl)
+    ovl = epr.overlap_knobs(ovl, t)
 
     def hook(ids_col, w_col, xn_v, part, shared=None):
         if probe == "routed_off":
@@ -225,7 +225,7 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
     if vmem_mib is not None:
         vmem = vmem_cap = int(vmem_mib * (1 << 20))
     return pl.pallas_call(
-        functools.partial(_parent, ep=ep, qkvn=qkv_next is not None, ovl=epr.overlap_knobs(overlap)), **extra,
+        functools.partial(_parent, ep=ep, qkvn=qkv_next is not None, ovl=epr.overlap_knobs(overlap, t)), **extra,
         out_shape=(jax.ShapeDtypeStruct((t, nq), BF16), jax.ShapeDtypeStruct((t, h), BF16)),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1 + (tab is not None), grid=(1,), in_specs=[anyspec] * len(ops),

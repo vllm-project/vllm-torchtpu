@@ -10,6 +10,13 @@ import pytest
 from vllm_torchtpu.kernels import moe_replica_assign as rxa
 from vllm_torchtpu.kernels.experimental.mkb import ep_routed as epr
 
+try:  # bf16-pair expert scales (MOE_REQUANTIZE_SCALE_DTYPE) are not in the c16 lean lineage
+    from vllm_torchtpu.kernels.megablox import scale_pairs as _sp  # noqa: F401
+    _HAS_PAIRS = True
+except ImportError:
+    _HAS_PAIRS = False
+_NEEDS_PAIRS = pytest.mark.skipif(not _HAS_PAIRS, reason="no megablox.scale_pairs in this tree")
+
 EP, LOCAL, RED = 8, 2, 1
 E = EP * LOCAL
 G = LOCAL + RED
@@ -96,3 +103,12 @@ def test_overlap_knobs_parse():
         epr.overlap_knobs("b,b2")
     with pytest.raises(AssertionError):
         epr.overlap_knobs("x")
+
+
+def test_overlap_knobs_per_bucket():
+    """MKB_EP_OVERLAP per bucket ("<T>=<knobs>;*=<knobs>")."""
+    spec = "8=a+d;*=a+b2+d"
+    assert epr.overlap_knobs(spec, 8) == frozenset({"a", "d"})
+    assert epr.overlap_knobs(spec, 16) == frozenset({"a", "b2", "d"})
+    assert epr.overlap_knobs("16=a", 8) == frozenset()
+    assert epr.overlap_knobs("a,b2,d", 24) == frozenset({"a", "b2", "d"})

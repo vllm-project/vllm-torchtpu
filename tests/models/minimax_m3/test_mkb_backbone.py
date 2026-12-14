@@ -236,6 +236,49 @@ def test_groups_c16_layout():
     assert (28, 30, True) in [(x[0][0].idx, x[0][-1].idx, x[1]) for x in g2]
 
 
+def _spans(g):
+    return [(x[0][0].idx, x[0][-1].idx, x[1]) for x in g]
+
+
+def test_groups_nl_ep_merges_ep_segment():
+    """TPU_MINIMAX_M3_MK_BACKBONE_NL_EP: EP groups of up to nl_ep layers, no id alignment, split at aux layers and
+    before the segment's last layer; Kernel A groups unchanged."""
+    S_ = mb.LayerSite
+    sites = [S_(i, None, "ka" if i < 26 else "ep", 2 * (i % 4), i - 3, None, ()) for i in range(3, 60)]
+    ka = [x for x in _spans(mb._groups(sites, {18, 46}, 4)) if x[0] < 26]
+    g = _spans(mb._groups(sites, {18, 46}, 4, nl_ep=32))
+    assert [x for x in g if x[0] < 26] == ka
+    assert [x for x in g if x[0] >= 26] == [(26, 45, True), (46, 58, True), (59, 59, False)]
+    assert [x for x in _spans(mb._groups(sites, set(), 4, nl_ep=32)) if x[0] >= 26] == [
+        (26, 57, True), (58, 58, True), (59, 59, False)]
+    assert [x for x in _spans(mb._groups(sites, {46}, 4, nl_ep=8)) if x[0] >= 26] == [
+        (26, 33, True), (34, 41, True), (42, 45, True), (46, 53, True), (54, 58, True), (59, 59, False)]
+    # nl_ep = 0 is today's grouping
+    assert _spans(mb._groups(sites, {18, 46}, 4, nl_ep=0)) == _spans(mb._groups(sites, {18, 46}, 4))
+
+
+def test_nl_ep_env_default(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.delenv("TPU_MINIMAX_M3_MK_BACKBONE_NL_EP", raising=False)
+    assert envs.TPU_MINIMAX_M3_MK_BACKBONE_NL_EP == 0
+    monkeypatch.setenv("TPU_MINIMAX_M3_MK_BACKBONE_NL_EP", "32")
+    assert envs.TPU_MINIMAX_M3_MK_BACKBONE_NL_EP == 32
+
+
+@pytest.mark.parametrize("n", [13, 20])
+def test_long_ep_group_body_traces(n):
+    """An unaligned EP group of n layers (the c16 NL_EP=32 groups 46-58 / 26-45) traces with n per-layer sets."""
+    import dataclasses
+
+    t = 16
+    c = dataclasses.replace(_cfg("ep"), row0s=tuple(2 * ((26 + i) % 4) for i in range(n)), qkvn=True)
+    args = _body_args(c, t)
+    assert len(args) == len(mb.layer_arg_names(c))
+    a, r = jax.eval_shape(_local(mb.layer_body(c), _mesh(), len(args), 2), *args)
+    assert a.shape == (t * N, 1536) and r.shape == (t * N, H)
+
+
 def test_group_body_lists_trace():
     """group_body: the same layer body behind (fixed..., per-layer list, stack list)."""
     import dataclasses

@@ -111,7 +111,7 @@ def scratch_shapes(g: EpGeom, sparts):
          if g.refine else [])
 
 
-def overlap_knobs(spec=None):
+def overlap_knobs(spec=None, t=None):
     """MKB_EP_OVERLAP: comma / "+"-joined knobs of the routed region's schedule (same bits for every set; default
     none = the original order). Knobs:
       a   the stream's first slots - 1 weight-chunk DMAs start right after route prep (group sizes), before the
@@ -122,10 +122,17 @@ def overlap_knobs(spec=None):
       d   no row-mask pass before the combine: the stream out buffer is zeroed in the stream prologue (under the
           weight DMAs, needs a; else ahead of the stream) so rows past the prefix are 0 as the mask would make them;
           the combine adds into the shared part directly (bf16(shared + bf16(comb @ out)), no routed buffer pass).
+    Per bucket: "<T>=<knobs>;<T>=<knobs>;*=<knobs>" (knobs "+"-joined; "*" = the other buckets; t = this call's T),
+    e.g. "8=a+d;*=a+b2+d".
     """
     raw = os.environ.get("MKB_EP_OVERLAP", "") if spec is None else spec
     if not isinstance(raw, str):  # already a knob set
         raw = ",".join(sorted(raw))
+    if "=" in raw:
+        table = dict(e.split("=", 1) for e in raw.replace(" ", "").split(";") if e)
+        bad_t = [k for k in table if k != "*" and not k.isdigit()]
+        assert not bad_t, f"MKB_EP_OVERLAP={raw!r}"
+        raw = table.get(str(t), table.get("*", "")) if t is not None else table.get("*", "")
     knobs = frozenset(k.strip() for k in raw.replace("+", ",").split(",") if k.strip())
     bad = knobs - {"a", "b", "b2", "d"}
     assert not bad and not {"b", "b2"} <= knobs, f"MKB_EP_OVERLAP={raw!r}"

@@ -150,6 +150,20 @@ def groups(first, n, nl, alone=()):
     return out
 
 
+def ep_groups(first, n, nl, aux=()):
+    """The served TPU_MINIMAX_M3_MK_BACKBONE_NL_EP grouping of EP chain layers 0..n-1 (served ids first + l): calls
+    of up to nl layers with no id alignment, a new call at each served id in aux, the last layer alone."""
+    out, cur = [], []
+    for l in range(n - 1):
+        if cur and (len(cur) == nl or first + l in aux):
+            out.append(cur)
+            cur = []
+        cur.append(l)
+    if cur:
+        out.append(cur)
+    return out + [[n - 1]]
+
+
 def served_c16(t, cfg):
     from vllm_torchtpu.kernels.experimental.mkb.tools import cases
     nka, nep = cfg.layers, cfg.ep_layers
@@ -236,7 +250,13 @@ def mkb_c16_fn(ops, cfg):
     front = getattr(cfg, "front", "") == "xla"
     nl = max(1, int(getattr(cfg, "nl", 1)))
     segs = [(False, g) for g in groups(cfg.first_layer, nka, nl, alone=(nka - 1,) if front else ())]
-    segs += [(True, [nka + l for l in g]) for g in groups(cfg.first_layer + nka, nep, nl)]
+    ep_nl = int(getattr(cfg, "ep_nl", 0))
+    if ep_nl > 0:
+        aux = {int(x) for x in str(getattr(cfg, "ep_aux", "")).split("+") if x}
+        egs = ep_groups(cfg.first_layer + nka, nep, ep_nl, aux)
+    else:
+        egs = groups(cfg.first_layer + nka, nep, nl)
+    segs += [(True, [nka + l for l in g]) for g in egs]
     for ep, g in segs:
         pers = []
         for l in g:

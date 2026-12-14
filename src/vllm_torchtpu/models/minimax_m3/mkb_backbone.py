@@ -616,7 +616,8 @@ def arm(model: Any) -> int:
         npc = persist_small_f32(list({id(m): m for s in sites for m in (s.layer, s.nxt)}.values()))
         logger.warning("[mkb] TPU_MINIMAX_M3_MK_PRECAST_SMALL: %d small operands precast to f32 at arm", npc)
     plan.prologue_op = _build_prologue_op(plan)
-    plan.groups = _groups(sites, set(plan.aux), max(1, int(envs.TPU_MINIMAX_M3_MK_BACKBONE_NL)))
+    plan.groups = _groups(sites, set(plan.aux), max(1, int(envs.TPU_MINIMAX_M3_MK_BACKBONE_NL)),
+                          nl_ep=int(envs.TPU_MINIMAX_M3_MK_BACKBONE_NL_EP))
     for g in plan.groups:
         key = _group_key(plan, g, moe_offset)
         if key not in plan.ops:
@@ -736,11 +737,13 @@ def _arm_attn(inner: Any, layers: list, armed: Any, n: int, t0: float) -> int:
     return len(sites)
 
 
-def _groups(sites: list, aux: set, nl_max: int) -> list:
+def _groups(sites: list, aux: set, nl_max: int, nl_ep: int = 0) -> list:
     """(sites, qkvn) per MKB call: up to nl_max consecutive layers of one segment, aligned to layer id % nl_max
     (so the scale-row pattern repeats: one compiled variant per segment), a group ending where an aux hidden state
     is read; a segment's last layer before the next segment runs alone with qkvn=False (the served front of the
-    next layer follows, bitwise to served)."""
+    next layer follows, bitwise to served). nl_ep > 0 (TPU_MINIMAX_M3_MK_BACKBONE_NL_EP): EP segment groups hold up
+    to nl_ep layers with no layer id alignment (fewer calls, one compiled variant per group), still ending at an aux
+    layer and before the segment's last layer."""
     segs, out = [], []
     for s in sites:
         if segs and segs[-1][-1].kind == s.kind:
@@ -749,6 +752,8 @@ def _groups(sites: list, aux: set, nl_max: int) -> list:
             segs.append([s])
     for k, seg in enumerate(segs):
         cur = []
+        free = nl_ep > 0 and seg[0].kind == "ep"
+        nl = nl_ep if free else nl_max
         for j, s in enumerate(seg):
             # a segment's last layer runs alone with qkvn=False: before the next segment (its served front) and
             # the model's last layer (the served final norm; no stand-in next layer, whose norm row would break
@@ -760,7 +765,7 @@ def _groups(sites: list, aux: set, nl_max: int) -> list:
                 out.append(((s,), False))
                 continue
             cur.append(s)
-            if len(cur) == nl_max or (s.idx + 1) % nl_max == 0 or (s.idx + 1) in aux:
+            if len(cur) == nl or (not free and (s.idx + 1) % nl == 0) or (s.idx + 1) in aux:
                 out.append((tuple(cur), True))
                 cur = []
         if cur:
@@ -1221,6 +1226,7 @@ def layer_body(c: SiteCfg):
                                     num_moves=grp("ep_rx_moves").shape[-1] // 2, rank_axis=c.axis, nq=nq_out,
                                     qkvn_eps=c.qkvn_eps, topk=c.topk_e, routed_scale=c.routed_scale, eps=c.eps,
                                     gate_dtype=grp("ep_gate").dtype, moe_offset=c.moe_offset,
+                                    scale_pairs=grp("ep_s13").dtype == jnp.int32,  # MOE_REQUANTIZE_SCALE_DTYPE=bfloat16
                                     interpret=c.interpret, hier=mhier)
         else:
             kp = _ka_parts(n=c.n, t=t, h=h, gate_w=per["gate_w"], w1=w1, tw=grp("tw"), ts=grp("ts"), nq=nq_out,

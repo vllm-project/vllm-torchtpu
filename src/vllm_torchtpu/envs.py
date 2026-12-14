@@ -521,6 +521,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_RH_SCOPES: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_RH_ONEHOP: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS: int = 0
+    TPU_MINIMAX_M3_MK_BACKBONE_NL_EP: int = 0
 
 
 def env_with_choices(
@@ -3848,6 +3849,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS", 0
     ),
+    # MKB (TPU_MINIMAX_M3_MK_BACKBONE, mode full): 0 = the EP segment is grouped like Kernel A
+    # (TPU_MINIMAX_M3_MK_BACKBONE_NL, aligned to layer id). N > 0: EP groups of up to N layers with no
+    # alignment, still split at aux hidden-state layers and before the segment's last layer (fewer calls).
+    "TPU_MINIMAX_M3_MK_BACKBONE_NL_EP": lambda: int(os.getenv("TPU_MINIMAX_M3_MK_BACKBONE_NL_EP", "0")),
 }
 
 
