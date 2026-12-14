@@ -54,7 +54,7 @@ def _opted_in_mk_roots(
     models_dir = repo_root / "tests" / "models"
     if models_dir.is_dir():
         for cf in sorted(models_dir.glob("*/megakernel/conftest.py")):
-            if "register_megakernel_cpu_plugin" in cf.read_text(encoding="utf-8"):
+            if mk_conftest.conftest_opts_in_root(cf):
                 roots.add(cf.parent.resolve())
     if config is not None:
         resolved_repo = repo_root.resolve()
@@ -110,16 +110,37 @@ def test_prepend_collision_guard_catches_unpackaged_duplicates_and_allows_packag
     """Verify unpackaged collisions fail while packaged and non-mk duplicates pass."""
     mk_core = tmp_path / "tests" / "megakernel" / "core"
     opted = tmp_path / "tests" / "models" / "opted" / "megakernel"
+    import_only = tmp_path / "tests" / "models" / "import_only" / "megakernel"
     other = tmp_path / "tests" / "models" / "other" / "megakernel"
     packaged = tmp_path / "tests" / "pkg"
     suite = tmp_path / "tests" / "suite"
     unrelated_a = tmp_path / "tests" / "a"
     unrelated_b = tmp_path / "tests" / "b"
-    for d in (mk_core, opted, other, packaged, suite, unrelated_a, unrelated_b):
+    for d in (
+        mk_core,
+        opted,
+        import_only,
+        other,
+        packaged,
+        suite,
+        unrelated_a,
+        unrelated_b,
+    ):
         d.mkdir(parents=True)
 
     (opted / "conftest.py").write_text(
-        "from tests.megakernel.conftest import register_megakernel_cpu_plugin\n",
+        "from pathlib import Path\n"
+        "from tests.megakernel.conftest import register_megakernel_cpu_plugin\n"
+        "def pytest_configure(config):\n"
+        "    register_megakernel_cpu_plugin(config, root=Path(__file__).parent)\n",
+        encoding="utf-8",
+    )
+    # Merely importing or calling without a non-None `root` must not count as opt-in.
+    (import_only / "conftest.py").write_text(
+        "from tests.megakernel.conftest import register_megakernel_cpu_plugin\n"
+        "def pytest_configure(config):\n"
+        "    register_megakernel_cpu_plugin(config)\n"
+        "    register_megakernel_cpu_plugin(config, root=None)\n",
         encoding="utf-8",
     )
     (packaged / "__init__.py").write_text("", encoding="utf-8")
@@ -138,6 +159,7 @@ def test_prepend_collision_guard_catches_unpackaged_duplicates_and_allows_packag
 
     mk_roots = _opted_in_mk_roots(tmp_path)
     assert opted.resolve() in mk_roots
+    assert import_only.resolve() not in mk_roots
     assert other.resolve() not in mk_roots
     collisions = _find_prepend_name_collisions(tmp_path, mk_roots)
     assert set(collisions) == {"test_dup_core", "test_dup_opted"}

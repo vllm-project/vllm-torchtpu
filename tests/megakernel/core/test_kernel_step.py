@@ -40,7 +40,9 @@ from tests.megakernel.core.megakernel_synth import synth_hybrid_spec
 from vllm_torchtpu.megakernel.core import kernel, planner
 from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
 from vllm_torchtpu.megakernel.core.exec_spec import DebugOptions, ExecSpec
-from vllm_torchtpu.megakernel.core.ops import BF16, F32, I32, rmsnorm, round_bf16
+from vllm_torchtpu.megakernel.core.geometry import ModelGeometry
+from vllm_torchtpu.megakernel.core.modules.moe import MoEModule
+from vllm_torchtpu.megakernel.core.ops import BF16, F32, FP8, I32, rmsnorm, round_bf16
 from vllm_torchtpu.megakernel.core.pool.config import CacheExec
 from vllm_torchtpu.megakernel.core.reference import spec_reference_step
 from vllm_torchtpu.megakernel.core.spec import (
@@ -49,7 +51,12 @@ from vllm_torchtpu.megakernel.core.spec import (
     Module,
     SmallField,
     StateDecl,
+    SwitchSlot,
     WeightDecl,
+)
+from vllm_torchtpu.megakernel.core.weights.eplb import (
+    default_eplb_cores,
+    encode_eplb_ecopy,
 )
 from vllm_torchtpu.megakernel.core.weights.spec_inputs import (
     pack_spec_inputs,
@@ -94,6 +101,52 @@ def test_kernel_helpers_fold_unfold_and_unpack_local_weight():
     )
     with pytest.raises(MegakernelConfigError, match="local shard has shape"):
         kernel.unpack_local_weight(w_merged, (2, 3, 4, 8), name="w")
+
+    # Rank-3 `(nt, tk, N)` target (e.g. per-layer weight with no extra lead dims).
+    w3 = jnp.arange(3 * 4 * 8, dtype=BF16).reshape(3, 4, 8)
+    w3_merged = w3.reshape(12, 8)
+    np.testing.assert_array_equal(
+        kernel.unpack_local_weight(
+            w3_merged, (3, 4, 8), name="w3", allow_merged_tiles=True
+        ),
+        w3,
+    )
+    np.testing.assert_array_equal(
+        kernel.unpack_local_weight(
+            w3_merged[None], (3, 4, 8), name="w3", allow_merged_tiles=True
+        ),
+        w3,
+    )
+    with pytest.raises(MegakernelConfigError, match="local shard has shape"):
+        kernel.unpack_local_weight(w3_merged, (3, 4, 8), name="w3")
+
+
+def test_planned_tk_meets_tpu_bitcast_sublane_alignment():
+    """Every planned `tk` is a multiple of 128, meeting TPU HBM sublane-tile
+    alignment (8 for f32, 8/16 for bf16, 32 for fp8) so merged-tile reshapes
+    lower to zero-copy XLA bitcasts."""
+    for dt in (F32, BF16, FP8):
+        sublane_tile = 8 * (4 // jnp.dtype(dt).itemsize)
+        for k_dim in (128, 256, 512, 1024):
+            for bank in (128 << 10, 256 << 10, 512 << 10, 1 << 20):
+                try:
+                    tk = planner.k_tile(k_dim, 256, dt, bank)
+                except MegakernelConfigError:
+                    continue
+                assert tk > 0 and tk % 128 == 0
+                assert tk % sublane_tile == 0
+
+    spec = synth_hybrid_spec(L=2, att_every=2, R=2)
+    tiles = dataclasses.replace(
+        TINY_TILES, bank=128 << 10, ebank=64 << 10
+    ).with_modules({"gqa": {"kv_blk": 128, "nkv": 2}})
+    ex = ExecSpec(B=4, T=1, R=2, ctx=256, stack_e=False, tiles=tiles, interpret=True)
+    p = planner.plan(spec, ex)
+    assert any(nt > 1 for nt in p.nt.values())
+    for kind, tk in p.tk.items():
+        dt = jnp.dtype(p.kinds[kind][2])
+        sublane_tile = 8 * (4 // dt.itemsize)
+        assert tk > 0 and tk % 128 == 0 and tk % sublane_tile == 0, (kind, tk, dt)
 
 
 @pytest.mark.parametrize(("T", "B"), [(1, 4), (4, 4)], ids=["decode_t1", "verify_t4"])
@@ -647,3 +700,107 @@ def test_tpu_mesh_fails_on_a_busy_tpu_and_reraises_other_errors(
     monkeypatch.setattr(jax, "device_put", raises("INTERNAL: HBM transfer failed"))
     with pytest.raises(RuntimeError, match="HBM transfer failed"):
         tpu_mesh(1)
+
+
+def test_random_spec_logical_weights_eplb_shapes_values_and_subset_layer_rejection():
+    """`random_spec_logical_weights` populates EPLB `e_cores`/`ecopy` and copies
+    redundant expert slices identically, and rejects EPLB on a subset of layers."""
+    R, L, E, ER, EW = 2, 2, 128, 64, 72
+    H, inter, IS = 128, 128, 256
+    g = ModelGeometry(
+        L=L,
+        att_every=1,
+        H=H,
+        NH=4,
+        NKV=2,
+        HD=256,
+        ROT=64,
+        KH=2,
+        VH=4,
+        KD=128,
+        VD=128,
+        E=E,
+        TOPK=2,
+        I=inter,
+        IS=IS,
+        moe_tp=False,
+        e_slots=EW,
+        theta=10_000_000.0,
+        zero_centered_norm=True,
+    )
+    moe = MoEModule(geometry=g, moe_tp=False, e_slots=EW)
+    spec = ModelSpec("eplb_moe", config=g, layer_type=LayerType("lt", slots=(moe,)))
+    ex = ExecSpec(B=4, T=1, R=R, ctx=128, stack_e=True, tiles=TINY_TILES)
+
+    w_log = random_spec_logical_weights(jax.random.PRNGKey(42), spec, ex)
+    want_cores = default_eplb_cores(g, R)
+    want_ecopy = encode_eplb_ecopy(g, R, want_cores)
+    assert w_log["e_cores"] == want_cores
+    np.testing.assert_array_equal(w_log["ecopy"], want_ecopy)
+    assert w_log["ecopy"].shape == (L, E)
+    assert w_log["e13"].shape == (R, L, EW, H, 2 * inter)
+    assert w_log["e2"].shape == (R, L, EW, inter, H)
+    assert w_log["e13_s"].shape == (R, L, EW, 2 * inter)
+    assert w_log["e2_s"].shape == (R, L, EW, H)
+
+    w_mk = pack_spec_logical_weights(spec, ex, w_log)
+    p = planner.plan(spec, ex)
+    wsh = planner.weight_shapes(spec, ex, p)
+    assert w_mk["e13"].shape == (R, *wsh["e13"][0])
+    assert w_mk["e2"].shape == (R, *wsh["e2"][0])
+    assert w_mk["es"].shape == (R, *wsh["es"][0])
+    ec_off, ec_w = p.smalls_layout["ecopy"]
+    assert ec_w == E
+    for r in range(R):
+        np.testing.assert_array_equal(
+            w_mk["smalls"][r, :, 0, ec_off : ec_off + E], want_ecopy
+        )
+
+    # Every redundant slot `(r1, l, s)` holds a bit-identical copy of its primary
+    # expert `(r0, l, s0)` in both logical and packed weights.
+    for lyr in range(L):
+        for r1 in range(R):
+            for s in range(ER, EW):
+                e_id = want_cores[lyr][r1][s]
+                r0, s0 = divmod(e_id, ER)
+                for key in ("e13", "e2", "e13_s", "e2_s"):
+                    np.testing.assert_array_equal(
+                        np.asarray(w_log[key][r1, lyr, s]),
+                        np.asarray(w_log[key][r0, lyr, s0]),
+                    )
+                for key in ("e13", "e2", "es"):
+                    np.testing.assert_array_equal(
+                        np.asarray(w_mk[key][r1, lyr, s]),
+                        np.asarray(w_mk[key][r0, lyr, s0]),
+                    )
+
+    # Subset-of-layers EPLB (`n_l == 1 < L` and `1 < n_l < L`) must be rejected
+    # cleanly instead of silently mis-broadcasting or crashing on shape mismatch.
+    class _AltSlotModule(Module):
+        name = "alt_slot"
+        reduction = "allreduce"
+        input_norm = "post_norm"
+
+        def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
+            del ex
+            return [WeightDecl("w_alt", K=g.H, N=g.H, dtype=BF16, stream_ring="static")]
+
+        def smalls(self, g: Any, ex: ExecSpec) -> list[SmallField]:
+            del ex
+            return [SmallField("post_norm", g.H)]
+
+    for total_l in (2, 4):
+        g_sub = dataclasses.replace(g, L=total_l)
+        moe_sub = MoEModule(geometry=g_sub, moe_tp=False, e_slots=EW)
+        sw = SwitchSlot(
+            "ffn", branches=(moe_sub, _AltSlotModule()), branch_counts=(1, 1)
+        )
+        sub_spec = ModelSpec(
+            f"eplb_sub_{total_l}", config=g_sub, layer_type=LayerType("lt", slots=(sw,))
+        )
+        with pytest.raises(MegakernelConfigError, match=f"requires all L={total_l}"):
+            random_spec_logical_weights(jax.random.PRNGKey(43), sub_spec, ex)
+        with pytest.raises(
+            MegakernelConfigError, match="requires execution on every layer"
+        ):
+            planner.plan(sub_spec, ex)

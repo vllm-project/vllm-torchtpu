@@ -26,6 +26,7 @@ from jax.sharding import PartitionSpec as P
 
 from .. import kernel
 from ..decls import HFParamDecl
+from ..errors import MegakernelConfigError
 from ..exec_spec import ExecSpec
 from ..modules.transforms import apply_hf_transforms
 from ..ops import BF16, F32, FP8, I32
@@ -198,6 +199,11 @@ def random_spec_logical_weights(
                 for d in decls
             }
             if has_eplb and any(d.transform.expert_axis is not None for d in decls):
+                if n_l != L:
+                    raise MegakernelConfigError(
+                        f"EPLB redundant expert placement on module {mod.name!r} "
+                        f"requires all L={L} layers, got {n_l}"
+                    )
                 e_cores = default_eplb_cores(geom, R)
                 non_exp = [d for d in decls if d.transform.expert_axis is None]
                 exp_decls = [d for d in decls if d.transform.expert_axis is not None]
@@ -262,6 +268,11 @@ def random_spec_logical_weights(
         for sf in mod.smalls(geom, ex):
             if sf.name == "ecopy":
                 if "ecopy" not in logical_weights and has_eplb:
+                    if n_l != L:
+                        raise MegakernelConfigError(
+                            f"EPLB redundant expert placement on module {mod.name!r} "
+                            f"requires all L={L} layers, got {n_l}"
+                        )
                     e_cores = default_eplb_cores(geom, R)
                     logical_weights["e_cores"] = e_cores
                     logical_weights["ecopy"] = encode_eplb_ecopy(geom, R, e_cores)

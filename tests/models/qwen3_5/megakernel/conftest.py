@@ -19,7 +19,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.megakernel.conftest import register_megakernel_cpu_plugin, route_lazy_loggers
+from tests.megakernel.conftest import register_megakernel_cpu_plugin
+from vllm_torchtpu.megakernel.adapter.testkit import route_lazy_loggers
 from vllm_torchtpu.models.qwen3_5.megakernel import model
 
 # The tests look profiles up by name; importing the folder registers nothing.
@@ -32,4 +33,4 @@ def pytest_configure(config: pytest.Config) -> None:
 
 @pytest.fixture(autouse=True)
 def _std_megakernel_loggers(monkeypatch: pytest.MonkeyPatch) -> None:
-    route_lazy_loggers(monkeypatch)
+    route_lazy_loggers(monkeypatch, "vllm_torchtpu.models")

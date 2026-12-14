@@ -26,17 +26,20 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from tests.megakernel.conftest import host_device, tpu_mesh
+from tests.megakernel.core.megakernel_fakes import FakeGeometry
 from tests.megakernel.core.megakernel_synth import TINY_TILES, synth_hybrid_spec
+from tests.megakernel.core.test_kernel_step import _SingleARLinearModule
 from vllm_torchtpu.megakernel.core import kernel, pool
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
 from vllm_torchtpu.megakernel.core.geometry import ModelGeometry
-from vllm_torchtpu.megakernel.core.ops import F32
+from vllm_torchtpu.megakernel.core.ops import BF16, F32, I32, rmsnorm, round_bf16
 from vllm_torchtpu.megakernel.core.pool.config import (
     POOL_STATE_NAME,
     CacheExec,
     resolved_max_pages_per_seq,
 )
 from vllm_torchtpu.megakernel.core.reference import spec_reference_step
+from vllm_torchtpu.megakernel.core.spec import LayerType, ModelSpec
 from vllm_torchtpu.megakernel.core.weights.spec_inputs import (
     pack_spec_inputs,
     random_spec_inputs,
@@ -416,3 +419,76 @@ def test_kernel_make_step_tiles_inplace_on_tpu(paged_kv: bool) -> None:
     np.testing.assert_allclose(
         rec_inp, np.asarray(ref_st["rec"], dtype=np.float32), rtol=2.5e-2, atol=2.5e-2
     )
+
+
+@pytest.mark.tpu_test
+def test_allreduce_ring_single_slot_layer_parity_alternation_on_tpu() -> None:
+    """Compiled (`interpret=False`) 1-AR-per-layer `ar_parity` alternation on TPU
+    (`R=2`, odd `L=3`) matches the reference step on both ranks."""
+    R = 2
+    mesh = tpu_mesh(R)
+    tiles = replace(TINY_TILES, bank=64 << 10, nbd=4, hier=0, rsag=False, war=1, mb8=2)
+    ex = ExecSpec(B=4, T=1, R=R, ctx=128, tiles=tiles, interpret=False)
+    g = FakeGeometry(L=3, H=256)
+    ms = ModelSpec(
+        "ar_1slot",
+        config=g,
+        layer_type=LayerType("lt", slots=(_SingleARLinearModule(),)),
+    )
+    step, info = kernel.make_step(mesh, ms, ex)
+    assert not info["exec"].interpret
+    assert info["plan"].slot_ar_index == (0,)
+
+    wsh = info["wshape"]
+    host_dev = host_device(mesh.devices.flat[0])
+    with jax.default_device(host_dev):
+        k0, k1, k2, k3, k4 = jax.random.split(jax.random.key(99), 5)
+        pos_host = jnp.arange(ex.B, dtype=I32)
+        hid_0 = jax.random.normal(k0, (ex.M, g.H), dtype=BF16)
+        hid_host = kernel.fold(jnp.broadcast_to(hid_0[None], (R, ex.M, g.H)))
+        w1_raw = jax.random.normal(k1, (R, g.L, g.H, 128), dtype=BF16) * 0.1
+        w2_raw = jax.random.normal(k2, (R, g.L, 128, g.H), dtype=BF16) * 0.1
+        sm_0 = (
+            jax.random.normal(k3, (g.L, 1, info["plan"].smalls_width), dtype=F32) * 0.1
+        )
+        fn_0 = jax.random.normal(k4, (1, g.H), dtype=F32) * 0.1
+        weights_host = {
+            "w1": w1_raw.reshape((R, *wsh["w1"][0])),
+            "w2": w2_raw.reshape((R, *wsh["w2"][0])),
+            "smalls": jnp.broadcast_to(sm_0[None], (R, *wsh["smalls"][0])),
+            "final_norm": jnp.broadcast_to(fn_0[None], (R, *wsh["final_norm"][0])),
+        }
+        res = hid_0[: ex.B].astype(F32)
+        for lyr in range(g.L):
+            nx = rmsnorm(
+                res,
+                sm_0[lyr, 0, : g.H],
+                g.eps,
+                zero_centered=bool(g.zero_centered_norm),
+            ).astype(BF16)
+            parts = []
+            for r in range(R):
+                h = (
+                    (nx.astype(F32) @ w1_raw[r, lyr].astype(F32))
+                    .astype(BF16)
+                    .astype(F32)
+                )
+                parts.append((h @ w2_raw[r, lyr].astype(F32)).astype(BF16).astype(F32))
+            res = round_bf16(res + round_bf16(parts[0] + parts[1]))
+        ref = np.asarray(
+            rmsnorm(
+                res, fn_0[0], g.eps, zero_centered=bool(g.zero_centered_norm)
+            ).astype(BF16),
+            dtype=np.float32,
+        )
+
+    tp = NamedSharding(mesh, P("tp"))
+    rep = NamedSharding(mesh, P())
+    pos_tpu = jax.device_put(pos_host, rep)
+    hid_tpu = jax.device_put(hid_host, tp)
+    w_tpu = {k: jax.device_put(v, tp) for k, v in weights_host.items()}
+
+    out_h, _ = jax.block_until_ready(step(pos_tpu, hid_tpu, w_tpu, {}))
+    out_u = np.asarray(kernel.unfold(out_h, R)[:, : ex.B], dtype=np.float32)
+    np.testing.assert_array_equal(out_u[0], out_u[1])
+    np.testing.assert_allclose(out_u[0], ref, atol=2e-2, rtol=2e-2)

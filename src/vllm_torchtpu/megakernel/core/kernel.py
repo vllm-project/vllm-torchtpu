@@ -211,6 +211,9 @@ def build(
                     m.on_layer_start(ctx, l, slot)
 
             stream.begin_layer(l)
+            # With one AR slot per layer, alternate slots by layer parity so
+            # layer l+1's remote copy cannot overwrite a peer's recv buffer
+            # while that peer is still reading layer l.
             ar_parity = (
                 sum(1 for a in p.slot_ar_index if a is not None) == 1
                 and ex.R > 1
@@ -480,9 +483,12 @@ def unpack_local_weight(
     """Unpack a shard_map-local weight shard to `target_sh`, validating its shape.
 
     With `allow_merged_tiles`, a rank-3+ weight may also arrive with its two
-    tile dims merged (`[..., nt * tk, N]`) and is reshaped here, a free XLA
-    bitcast: torch_tpu passes rank-3 operands as they are but re-lays out
-    rank-4 bf16 operands in an `execute_as_strided` program on every call.
+    tile dims merged (`[..., nt * tk, N]`) and is reshaped here. For planned
+    tiled weights, `planner.k_tile` forces `tk` to a multiple of 128 — a
+    multiple of the TPU HBM sublane tile (8 for f32, 8/16 for bf16, 32 for
+    fp8) — so XLA:TPU lowers the reshape to a zero-copy `bitcast`; torch_tpu
+    passes rank-3 operands as they are but re-lays out rank-4 bf16 operands in
+    an `execute_as_strided` program on every call.
     """
     if x.shape == (1, *target_sh):
         return x[0]

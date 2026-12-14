@@ -239,10 +239,6 @@ def test_repo_unopted_model_megakernel_dirs_are_not_mk_paths(
         return
     roots = mk_conftest._mk_roots(pytestconfig)
     for mk_dir in sorted(models_dir.glob("*/megakernel")):
-        cf = mk_dir / "conftest.py"
-        opted_in = cf.is_file() and "register_megakernel_cpu_plugin" in cf.read_text(
-            encoding="utf-8"
-        )
-        if not opted_in:
+        if not mk_conftest.conftest_opts_in_root(mk_dir / "conftest.py"):
             assert mk_dir.resolve() not in roots
             assert not mk_conftest._is_mk_path(mk_dir, pytestconfig)

@@ -31,6 +31,7 @@ session:
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import ctypes
 import gc
@@ -270,6 +271,7 @@ class _ChildStreamPlugin:
         self._stream.write(json.dumps(payload) + "\n")
         self._stream.flush()
 
+    @pytest.hookimpl(trylast=True)
     def pytest_runtest_teardown(
         self, item: pytest.Item, nextitem: pytest.Item | None
     ) -> None:
@@ -460,6 +462,7 @@ class _ParentIsolationPlugin:
         ihook.pytest_runtest_logfinish(nodeid=item.nodeid, location=item.location)
         return True
 
+    @pytest.hookimpl(trylast=True)
     def pytest_runtest_teardown(
         self, item: pytest.Item, nextitem: pytest.Item | None
     ) -> None:
@@ -621,25 +624,35 @@ def pytest_configure(config: pytest.Config) -> None:
     register_megakernel_cpu_plugin(config)
 
 
-def route_lazy_loggers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Route the lazy vLLM loggers of the megakernel runtime and of any loaded
-    model folder (`vllm_torchtpu.models.*`) to `logging` when vLLM is absent
-    (CPU)."""
-    import importlib
-    import logging
-
-    importlib.import_module("vllm_torchtpu.megakernel.adapter.driver")
-    prefixes = ("vllm_torchtpu.megakernel.adapter.", "vllm_torchtpu.models.")
-    for name in sorted(sys.modules):
-        if not name.startswith(prefixes):
+def conftest_opts_in_root(conftest_path: Path) -> bool:
+    """Return True if `conftest_path` calls `register_megakernel_cpu_plugin` with a
+    non-`None` `root` argument."""
+    if not conftest_path.is_file():
+        return False
+    tree = ast.parse(
+        conftest_path.read_text(encoding="utf-8"), filename=str(conftest_path)
+    )
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
             continue
-        lazy = getattr(sys.modules[name], "logger", None)
-        if not callable(getattr(lazy, "_resolve", None)):
+        func = node.func
+        is_reg = (
+            isinstance(func, ast.Name) and func.id == "register_megakernel_cpu_plugin"
+        ) or (
+            isinstance(func, ast.Attribute)
+            and func.attr == "register_megakernel_cpu_plugin"
+        )
+        if not is_reg:
             continue
-        try:
-            lazy._resolve()
-        except ModuleNotFoundError:
-            monkeypatch.setattr(lazy, "_logger", logging.getLogger(lazy._name))
+        root_arg: ast.expr | None = node.args[1] if len(node.args) >= 2 else None
+        for kw in node.keywords:
+            if kw.arg == "root":
+                root_arg = kw.value
+        if root_arg is not None and not (
+            isinstance(root_arg, ast.Constant) and root_arg.value is None
+        ):
+            return True
+    return False
 
 
 def tpu_mesh(R: int) -> Any:
