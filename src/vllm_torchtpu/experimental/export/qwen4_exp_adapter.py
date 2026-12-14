@@ -33,8 +33,10 @@ and host-prepared metadata onto the TPU Serving Artifact Contract v1:
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import itertools
 import logging
+import math
 import os
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -50,6 +52,7 @@ from vllm_torchtpu.experimental.export import (
     tpu_lowering,
     universal_adapter,
 )
+from vllm_torchtpu.experimental.export.trace import trace
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
 logger = logging.getLogger(__name__)
@@ -342,6 +345,7 @@ class Qwen4ExpExportableLLM:
         vllm_config: Any,
         *,
         enable_megakernel: bool = True,
+        unified_hybrid_pool: bool = False,
     ) -> None:
         self._model = model
         self._export_config = export_config
@@ -370,6 +374,23 @@ class Qwen4ExpExportableLLM:
             n_qsa=len(self._qsa_layer_ids),
             n_gdn=len(self._gdn_layer_ids),
         )
+        self._unified_hybrid_pool = bool(
+            unified_hybrid_pool or export_config.recurrent_pages_per_slot is not None
+        )
+        if self._unified_hybrid_pool:
+            pages_per_slot = self._layout.pages_per_slot
+            if (
+                export_config.recurrent_pages_per_slot is not None
+                and export_config.recurrent_pages_per_slot != pages_per_slot
+            ):
+                raise ValueError(
+                    "export_config.recurrent_pages_per_slot "
+                    f"({export_config.recurrent_pages_per_slot}) != "
+                    f"layout.pages_per_slot ({pages_per_slot})"
+                )
+            self._export_config = dataclasses.replace(
+                export_config, recurrent_pages_per_slot=pages_per_slot
+            )
         self._mtp_draft = getattr(model, universal_adapter.MTP_DRAFT_ATTR, None)
         self._has_mtp = (
             export_config.speculative_config is not None
@@ -434,6 +455,42 @@ class Qwen4ExpExportableLLM:
     @property
     def export_config(self) -> api.TextOnlyLLMExportConfig:
         return self._export_config
+
+    @trace("export.fit_num_blocks")
+    def fit_num_blocks_to_hbm(
+        self,
+        gpu_memory_utilization: float,
+        kv_cache_memory_bytes: int | None = None,
+        devices: Sequence[Any] | None = None,
+        rvllm_runtime_reserve_bytes: int = (
+            universal_adapter.DEFAULT_RVLLM_RUNTIME_RESERVE_BYTES
+        ),
+    ) -> int:
+        """Sets `num_blocks` to the blocks that fit this rank's HBM budget."""
+        fitted, self._export_config = universal_adapter.fit_num_blocks_to_hbm_budget(
+            self._export_config,
+            self._state_bytes,
+            gpu_memory_utilization,
+            kv_cache_memory_bytes=kv_cache_memory_bytes,
+            devices=devices,
+            rvllm_runtime_reserve_bytes=rvllm_runtime_reserve_bytes,
+        )
+        return fitted
+
+    def _state_bytes(self, num_blocks: int) -> int:
+        """Bytes of this rank's state tensors when exported with `num_blocks`."""
+        saved = self._export_config
+        self._export_config = dataclasses.replace(saved, num_blocks=num_blocks)
+        try:
+            states = list(self.abstract_states())
+            if self._has_mtp:
+                states += self.mtp_abstract_states()
+            return sum(
+                math.prod(s.shape) * tpu_lowering.torch_dtype(s.dtype).itemsize
+                for s in states
+            )
+        finally:
+            self._export_config = saved
 
     # ------------------------------------------------------------------ megakernel setup
     def _maybe_attach_megakernel(self) -> None:
@@ -591,7 +648,21 @@ class Qwen4ExpExportableLLM:
 
     def extra_user_inputs(self) -> list[tuple[str, tuple[int, ...]]]:
         cfg = self._export_config
-        extras: list[tuple[str, tuple[int, ...]]] = [
+        if self._unified_hybrid_pool:
+            pages = self._layout.pages_per_slot
+            extras: list[tuple[str, tuple[int, ...]]] = [
+                ("mamba_state_blocks", (cfg.max_num_seqs, pages)),
+            ]
+            if cfg.recurrent_window > 1:
+                extras += [
+                    (
+                        "mamba_ckpt_blocks",
+                        (cfg.max_num_seqs, cfg.recurrent_window, pages),
+                    ),
+                    ("mamba_slot_read_offsets", (cfg.num_blocks,)),
+                ]
+            return extras
+        extras = [
             ("mamba_state_indices", (cfg.max_num_seqs,)),
         ]
         if cfg.recurrent_window > 1:
@@ -666,9 +737,22 @@ class Qwen4ExpExportableLLM:
         return expanded
 
     def abstract_states(self) -> list[api.ShapeDtypeStruct]:
-        """Paged ``qsa_pool``, recurrent ``state_pool``, and ``ngram_pool``."""
+        """Unified ``[unified_pool, ngram_pool]`` or legacy 3-pool state specs."""
         cfg = self._export_config
         sharding = [None, "model", None, None, None, None]
+        if self._unified_hybrid_pool:
+            return [
+                api.ShapeDtypeStruct(
+                    self._layout.qsa_shape(cfg.num_blocks),
+                    "f8E4M3FN",
+                    sharding=sharding,
+                ),
+                api.ShapeDtypeStruct(
+                    self._layout.ngram_shape(cfg.num_blocks),
+                    "i32",
+                    sharding=[None, None],
+                ),
+            ]
         return [
             api.ShapeDtypeStruct(
                 self._layout.qsa_shape(cfg.num_blocks),
@@ -789,9 +873,11 @@ class Qwen4ExpExportableLLM:
         kv_lens: torch.Tensor,
         query_start_loc: torch.Tensor,
         req_dist: torch.Tensor,
-        mamba_state_indices: torch.Tensor,
-        mamba_ckpt_indices: torch.Tensor | None,
-        mamba_slot_read_offsets: torch.Tensor | None,
+        mamba_state_indices: torch.Tensor | None = None,
+        mamba_ckpt_indices: torch.Tensor | None = None,
+        mamba_state_blocks: torch.Tensor | None = None,
+        mamba_ckpt_blocks: torch.Tensor | None = None,
+        mamba_slot_read_offsets: torch.Tensor | None = None,
     ) -> dict[str, AttentionMetadata]:
         cfg = self._export_config
         pages_per_seq = max(
@@ -803,13 +889,18 @@ class Qwen4ExpExportableLLM:
         qsl = query_start_loc.to(torch.int32)
         # Runtime kv_lens is already total seq_lens = context_len + query_len.
         seq_lens, _ = _step_seq_and_context_lens(kv_lens, qsl)
-        # Expand per-slot read offsets [num_state_slots] so indexing by physical
-        # GDN or PLE manager block (slot * slot_mb + off) resolves back to
-        # mamba_slot_read_offsets[slot].
+        # Expand per-page (unified) or per-slot (legacy) read offsets so
+        # indexing by physical GDN or PLE manager block resolves back to the
+        # page's or slot's accepted checkpoint offset.
+        expand_factor = (
+            self._layout.mb_per_page
+            if self._unified_hybrid_pool
+            else self._layout.slot_mb
+        )
         gdn_read_offsets = (
             mamba_slot_read_offsets.to(torch.int32)
             .unsqueeze(1)
-            .expand(-1, self._layout.slot_mb)
+            .expand(-1, expand_factor)
             .reshape(-1)
             if mamba_slot_read_offsets is not None
             else None
@@ -822,27 +913,55 @@ class Qwen4ExpExportableLLM:
 
         for o, idx in enumerate(self._qsa_layer_ids):
             attn = layers[idx].self_attn
+            if self._unified_hybrid_pool:
+                assert mamba_state_blocks is not None
+                ring_bt = self._layout.unified_ring_ids(mamba_state_blocks, o).reshape(
+                    -1
+                )
+            else:
+                assert mamba_state_indices is not None
+                ring_bt = self._layout.ring_ids(mamba_state_indices, o).reshape(-1)
             md[attn.prefix + ".raw_ring"] = AttentionMetadata(
                 input_positions=positions,
-                block_tables=self._layout.ring_ids(mamba_state_indices, o).reshape(-1),
+                block_tables=ring_bt,
             )
             md[attn.main_cache_name] = AttentionMetadata(
                 input_positions=positions,
-                block_tables=self._layout.main_table(bt_2d, o).reshape(-1),
+                block_tables=(
+                    self._layout.unified_main_table(bt_2d, o)
+                    if self._unified_hybrid_pool
+                    else self._layout.main_table(bt_2d, o)
+                ).reshape(-1),
             )
             md[attn.compressed_cache_name] = AttentionMetadata(
                 input_positions=positions,
-                block_tables=self._layout.comp_table(bt_2d, o).reshape(-1),
+                block_tables=(
+                    self._layout.unified_comp_table(bt_2d, o)
+                    if self._unified_hybrid_pool
+                    else self._layout.comp_table(bt_2d, o)
+                ).reshape(-1),
             )
 
         for l_idx, idx in enumerate(self._gdn_layer_ids):
             gdn = layers[idx].linear_attn
-            gdn_si = self._layout.gdn_state_blocks(mamba_state_indices, l_idx)
-            gdn_ck = (
-                self._layout.gdn_state_blocks(mamba_ckpt_indices, l_idx)
-                if mamba_ckpt_indices is not None
-                else None
-            )
+            if self._unified_hybrid_pool:
+                assert mamba_state_blocks is not None
+                gdn_si = self._layout.unified_gdn_state_blocks(
+                    mamba_state_blocks, l_idx
+                )
+                gdn_ck = (
+                    self._layout.unified_gdn_state_blocks(mamba_ckpt_blocks, l_idx)
+                    if mamba_ckpt_blocks is not None
+                    else None
+                )
+            else:
+                assert mamba_state_indices is not None
+                gdn_si = self._layout.gdn_state_blocks(mamba_state_indices, l_idx)
+                gdn_ck = (
+                    self._layout.gdn_state_blocks(mamba_ckpt_indices, l_idx)
+                    if mamba_ckpt_indices is not None
+                    else None
+                )
             md[gdn.prefix] = AttentionMetadata(
                 input_positions=positions,
                 query_start_loc=qsl,
@@ -856,12 +975,22 @@ class Qwen4ExpExportableLLM:
 
         for idx in self._ple_layer_ids:
             ple = layers[idx].ple
-            ple_si = self._layout.ple_block_ids(mamba_state_indices)
-            ple_ck = (
-                self._layout.ple_block_ids(mamba_ckpt_indices)
-                if mamba_ckpt_indices is not None
-                else None
-            )
+            if self._unified_hybrid_pool:
+                assert mamba_state_blocks is not None
+                ple_si = self._layout.unified_ple_block_ids(mamba_state_blocks)
+                ple_ck = (
+                    self._layout.unified_ple_block_ids(mamba_ckpt_blocks)
+                    if mamba_ckpt_blocks is not None
+                    else None
+                )
+            else:
+                assert mamba_state_indices is not None
+                ple_si = self._layout.ple_block_ids(mamba_state_indices)
+                ple_ck = (
+                    self._layout.ple_block_ids(mamba_ckpt_indices)
+                    if mamba_ckpt_indices is not None
+                    else None
+                )
             md[ple.prefix] = AttentionMetadata(
                 input_positions=positions,
                 query_start_loc=qsl,
@@ -897,7 +1026,7 @@ class Qwen4ExpExportableLLM:
                     f"pair_{self._layout.main_region(o)}",
                     self._layout.main_slot(o),
                 ),
-                ring_pool=state_kb_view,
+                ring_pool=None if self._unified_hybrid_pool else state_kb_view,
             )
         for idx in self._gdn_layer_ids:
             layers[idx].linear_attn.kv_cache = (state_mb_view,)
@@ -926,25 +1055,46 @@ class Qwen4ExpExportableLLM:
         block_tables: Any,
         query_start_loc: Any,
         req_dist: Any,
-        mamba_state_indices: Any,
+        mamba_state_indices: Any = None,
         mamba_ckpt_indices: Any = None,
+        mamba_state_blocks: Any = None,
+        mamba_ckpt_blocks: Any = None,
         mamba_slot_read_offsets: Any = None,
     ) -> tuple[Any, ...]:
         from vllm.forward_context import set_forward_context
 
-        qsa_pool, state_pool, ngram_pool = kv_caches[0], kv_caches[1], kv_caches[2]
         _, context_lens = _step_seq_and_context_lens(kv_lens, query_start_loc)
-        ngram_context = qwen4_exp_pool.read_ngram_context(
-            ngram_pool,
-            mamba_state_indices,
-            context_lens,
-            mamba_ckpt_indices,
-            mamba_slot_read_offsets,
-        )
         valid_tokens = _valid_tokens(query_start_loc, req_dist, int(input_ids.shape[0]))
-        qsa_view = self._layout.kernel_view(qsa_pool)
-        state_view = self._layout.kernel_view(state_pool)
-        self._bind_pools_for_layers(qsa_view, state_view)
+        if self._unified_hybrid_pool:
+            qsa_pool, ngram_pool = kv_caches[0], kv_caches[1]
+            state_pool = qsa_pool
+            ngram_context = qwen4_exp_pool.read_ngram_context_unified(
+                ngram_pool,
+                mamba_state_blocks,
+                context_lens,
+                mamba_ckpt_blocks,
+                mamba_slot_read_offsets,
+            )
+            qsa_view = self._layout.manager_view(qsa_pool)
+            state_view = qsa_view
+            state_slots = mamba_state_blocks[..., 0]
+        else:
+            qsa_pool, state_pool, ngram_pool = kv_caches[0], kv_caches[1], kv_caches[2]
+            ngram_context = qwen4_exp_pool.read_ngram_context(
+                ngram_pool,
+                mamba_state_indices,
+                context_lens,
+                mamba_ckpt_indices,
+                mamba_slot_read_offsets,
+            )
+            qsa_view = self._layout.kernel_view(qsa_pool)
+            state_view = self._layout.kernel_view(state_pool)
+            state_slots = mamba_state_indices
+        self._bind_pools_for_layers(
+            qsa_view,
+            state_view,
+            state_mb_view=qsa_view if self._unified_hybrid_pool else None,
+        )
         attn_md = self._build_attn_metadata(
             positions=positions,
             block_tables=block_tables,
@@ -953,6 +1103,8 @@ class Qwen4ExpExportableLLM:
             req_dist=req_dist,
             mamba_state_indices=mamba_state_indices,
             mamba_ckpt_indices=mamba_ckpt_indices,
+            mamba_state_blocks=mamba_state_blocks,
+            mamba_ckpt_blocks=mamba_ckpt_blocks,
             mamba_slot_read_offsets=mamba_slot_read_offsets,
         )
         backbone = self._model.model
@@ -965,26 +1117,40 @@ class Qwen4ExpExportableLLM:
                 positions,
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
-                state_slots=mamba_state_indices,
+                state_slots=state_slots,
                 context_lens=context_lens,
                 valid_tokens=valid_tokens,
                 main_block_table=block_tables,
                 compressed_block_table=block_tables,
             )
-        ngram_pool = qwen4_exp_pool.write_ngram_context(
-            ngram_pool,
-            input_ids,
-            query_start_loc,
-            ngram_context,
-            mamba_state_indices,
-            mamba_ckpt_indices,
-        )
-        state_pool = state_view.reshape(state_pool.shape)
-        qsa_pool = qsa_view.reshape(qsa_pool.shape)
+        if self._unified_hybrid_pool:
+            ngram_pool = qwen4_exp_pool.write_ngram_context_unified(
+                ngram_pool,
+                input_ids,
+                query_start_loc,
+                ngram_context,
+                mamba_state_blocks,
+                mamba_ckpt_blocks,
+            )
+            out_states = [qsa_view.reshape(qsa_pool.shape), ngram_pool]
+        else:
+            ngram_pool = qwen4_exp_pool.write_ngram_context(
+                ngram_pool,
+                input_ids,
+                query_start_loc,
+                ngram_context,
+                mamba_state_indices,
+                mamba_ckpt_indices,
+            )
+            out_states = [
+                qsa_view.reshape(qsa_pool.shape),
+                state_view.reshape(state_pool.shape),
+                ngram_pool,
+            ]
         if self._has_mtp and isinstance(out, tuple):
             mixed, raw_hidden = out[0], out[1]
-            return ([qsa_pool, state_pool, ngram_pool], mixed, raw_hidden)
-        return ([qsa_pool, state_pool, ngram_pool], out)
+            return (out_states, mixed, raw_hidden)
+        return (out_states, out)
 
     def _forward_megakernel(
         self,
@@ -997,8 +1163,10 @@ class Qwen4ExpExportableLLM:
         block_tables: Any,
         query_start_loc: Any,
         req_dist: Any,
-        mamba_state_indices: Any,
+        mamba_state_indices: Any = None,
         mamba_ckpt_indices: Any = None,
+        mamba_state_blocks: Any = None,
+        mamba_ckpt_blocks: Any = None,
         mamba_slot_read_offsets: Any = None,
     ) -> tuple[Any, ...]:
         from vllm.forward_context import set_forward_context
@@ -1011,19 +1179,38 @@ class Qwen4ExpExportableLLM:
         )
 
         assert self._whole is not None and self._segments is not None
-        qsa_pool, state_pool, ngram_pool = kv_caches[0], kv_caches[1], kv_caches[2]
         _, context_lens = _step_seq_and_context_lens(kv_lens, query_start_loc)
-        ngram_context = qwen4_exp_pool.read_ngram_context(
-            ngram_pool,
-            mamba_state_indices,
-            context_lens,
-            mamba_ckpt_indices,
-            mamba_slot_read_offsets,
-        )
         valid_tokens = _valid_tokens(query_start_loc, req_dist, int(input_ids.shape[0]))
-        qsa_view = self._layout.kernel_view(qsa_pool)
-        state_view = self._layout.kernel_view(state_pool)
-        self._bind_pools_for_layers(qsa_view, state_view)
+        if self._unified_hybrid_pool:
+            qsa_pool, ngram_pool = kv_caches[0], kv_caches[1]
+            state_pool = qsa_pool
+            ngram_context = qwen4_exp_pool.read_ngram_context_unified(
+                ngram_pool,
+                mamba_state_blocks,
+                context_lens,
+                mamba_ckpt_blocks,
+                mamba_slot_read_offsets,
+            )
+            qsa_view = self._layout.manager_view(qsa_pool)
+            state_view = qsa_view
+            state_slots = mamba_state_blocks[..., 0]
+        else:
+            qsa_pool, state_pool, ngram_pool = kv_caches[0], kv_caches[1], kv_caches[2]
+            ngram_context = qwen4_exp_pool.read_ngram_context(
+                ngram_pool,
+                mamba_state_indices,
+                context_lens,
+                mamba_ckpt_indices,
+                mamba_slot_read_offsets,
+            )
+            qsa_view = self._layout.kernel_view(qsa_pool)
+            state_view = self._layout.kernel_view(state_pool)
+            state_slots = mamba_state_indices
+        self._bind_pools_for_layers(
+            qsa_view,
+            state_view,
+            state_mb_view=qsa_view if self._unified_hybrid_pool else None,
+        )
         gdn_layout = Qwen38GdnPoolLayout(
             pool_shape=tuple(int(d) for d in state_view.shape),
             pool_dtype="float8_e4m3fn",
@@ -1040,7 +1227,11 @@ class Qwen4ExpExportableLLM:
                     self._segments.write_ckpts,
                     head=True,
                 )
-        self._whole.bind_pool(qsa_view, gdn_layout, state_pool=state_view)
+        self._whole.bind_pool(
+            qsa_view,
+            gdn_layout,
+            state_pool=None if self._unified_hybrid_pool else state_view,
+        )
         attn_md = self._build_attn_metadata(
             positions=positions,
             block_tables=block_tables,
@@ -1049,6 +1240,8 @@ class Qwen4ExpExportableLLM:
             req_dist=req_dist,
             mamba_state_indices=mamba_state_indices,
             mamba_ckpt_indices=mamba_ckpt_indices,
+            mamba_state_blocks=mamba_state_blocks,
+            mamba_ckpt_blocks=mamba_ckpt_blocks,
             mamba_slot_read_offsets=mamba_slot_read_offsets,
         )
         backbone = self._model.model
@@ -1064,26 +1257,40 @@ class Qwen4ExpExportableLLM:
                 self._whole,
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
-                state_slots=mamba_state_indices,
+                state_slots=state_slots,
                 context_lens=context_lens,
                 valid_tokens=valid_tokens,
                 main_block_table=block_tables,
                 compressed_block_table=block_tables,
             )
-        ngram_pool = qwen4_exp_pool.write_ngram_context(
-            ngram_pool,
-            input_ids,
-            query_start_loc,
-            ngram_context,
-            mamba_state_indices,
-            mamba_ckpt_indices,
-        )
-        state_pool = state_view.reshape(state_pool.shape)
-        qsa_pool = qsa_view.reshape(qsa_pool.shape)
+        if self._unified_hybrid_pool:
+            ngram_pool = qwen4_exp_pool.write_ngram_context_unified(
+                ngram_pool,
+                input_ids,
+                query_start_loc,
+                ngram_context,
+                mamba_state_blocks,
+                mamba_ckpt_blocks,
+            )
+            out_states = [qsa_view.reshape(qsa_pool.shape), ngram_pool]
+        else:
+            ngram_pool = qwen4_exp_pool.write_ngram_context(
+                ngram_pool,
+                input_ids,
+                query_start_loc,
+                ngram_context,
+                mamba_state_indices,
+                mamba_ckpt_indices,
+            )
+            out_states = [
+                qsa_view.reshape(qsa_pool.shape),
+                state_view.reshape(state_pool.shape),
+                ngram_pool,
+            ]
         if self._has_mtp and isinstance(out, tuple):
             mixed, raw_hidden = out[0], out[1]
-            return ([qsa_pool, state_pool, ngram_pool], mixed, raw_hidden)
-        return ([qsa_pool, state_pool, ngram_pool], out)
+            return (out_states, mixed, raw_hidden)
+        return (out_states, out)
 
     def forward(self, *args: Any, **kwargs: Any) -> tuple[Any, ...]:
         return self._forward_layers(*args, **kwargs)
@@ -1165,6 +1372,7 @@ class Qwen4ExpExportableLLM:
         last_token_indices: Any,
         aux_hidden_states: Any,
         mamba_state_indices: Any = None,
+        mamba_state_blocks: Any = None,
     ) -> tuple[list[torch.Tensor], torch.Tensor]:
         """Runs Qwen4Exp's MTP drafter over ``mtp_pool`` for ``k`` steps."""
         return self._mtp_draft_impl(
@@ -1179,6 +1387,7 @@ class Qwen4ExpExportableLLM:
             last_token_indices=last_token_indices,
             aux_hidden_states=aux_hidden_states,
             mamba_state_indices=mamba_state_indices,
+            mamba_state_blocks=mamba_state_blocks,
             use_mk=False,
         )
 
@@ -1196,6 +1405,7 @@ class Qwen4ExpExportableLLM:
         last_token_indices: Any,
         aux_hidden_states: Any,
         mamba_state_indices: Any = None,
+        mamba_state_blocks: Any = None,
         use_mk: bool = False,
     ) -> tuple[list[torch.Tensor], torch.Tensor]:
         from vllm.forward_context import set_forward_context
@@ -1218,8 +1428,13 @@ class Qwen4ExpExportableLLM:
             1, (cfg.max_model_len + cfg.block_size - 1) // cfg.block_size
         )
         bt_2d = block_tables.reshape(cfg.max_num_seqs, pages_per_seq)
+        ring_state_indices = (
+            mamba_state_blocks[..., 0]
+            if mamba_state_blocks is not None
+            else mamba_state_indices
+        )
         ring, main, comp = self._layout.mtp_tables(
-            bt_2d, state_indices=mamba_state_indices
+            bt_2d, state_indices=ring_state_indices
         )
 
         mtp_attn = mtp.model.layers[0].self_attn

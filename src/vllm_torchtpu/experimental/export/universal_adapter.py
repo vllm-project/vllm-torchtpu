@@ -933,6 +933,72 @@ def _recurrent_state_specs(
     return specs
 
 
+DEFAULT_RVLLM_RUNTIME_RESERVE_BYTES: int = 4 * 1024**3
+
+
+def fit_num_blocks_to_hbm_budget(
+    export_config: api.TextOnlyLLMExportConfig,
+    state_bytes_fn: Callable[[int], int],
+    gpu_memory_utilization: float,
+    kv_cache_memory_bytes: int | None = None,
+    devices: Sequence[Any] | None = None,
+    rvllm_runtime_reserve_bytes: int = DEFAULT_RVLLM_RUNTIME_RESERVE_BYTES,
+) -> tuple[int, api.TextOnlyLLMExportConfig]:
+    """Computes `num_blocks` fitting the rank's HBM budget minus runtime reserve.
+
+    Returns ``(fitted_num_blocks, updated_export_config)`` with
+    ``hbm_reserve_bytes_per_device`` recorded on the returned config.
+    """
+    from vllm_torchtpu import utils
+
+    if rvllm_runtime_reserve_bytes < 0:
+        raise ValueError(
+            "rvllm_runtime_reserve_bytes must be >= 0, got "
+            f"{rvllm_runtime_reserve_bytes}"
+        )
+    if kv_cache_memory_bytes:
+        available = kv_cache_memory_bytes
+        limit_msg = f"--kv-cache-memory-bytes {kv_cache_memory_bytes}"
+    else:
+        if devices is None:
+            devices = [torch.device("tpu")]
+        budget = utils.compute_hbm_budget(devices, gpu_memory_utilization)
+        available = budget.available
+        limit_msg = (
+            f"{budget.total_used} bytes in use of {budget.cap} allowed by "
+            f"--gpu-memory-utilization {gpu_memory_utilization} "
+            f"({budget.total_limit} bytes total)"
+        )
+    num_blocks = export_config.num_blocks
+    total_bytes = state_bytes_fn(num_blocks)
+    block_bytes = state_bytes_fn(num_blocks + 1) - total_bytes
+    fixed_bytes = total_bytes - num_blocks * block_bytes
+    fitted = (
+        max(available - rvllm_runtime_reserve_bytes - fixed_bytes, 0) // block_bytes
+    )
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+        from vllm.distributed import get_world_group
+
+        t = torch.tensor([fitted], dtype=torch.int64)
+        torch.distributed.all_reduce(
+            t, op=torch.distributed.ReduceOp.MIN, group=get_world_group().cpu_group
+        )
+        fitted = int(t.item())
+    if fitted < 1:
+        raise ValueError(
+            f"no KV cache block ({block_bytes} bytes) fits in the KV budget after "
+            f"{fixed_bytes} bytes of recurrent state and "
+            f"{rvllm_runtime_reserve_bytes} bytes of runtime reserve: {limit_msg}; "
+            "raise the budget or pass --num-blocks"
+        )
+    updated = dataclasses.replace(
+        export_config,
+        num_blocks=fitted,
+        hbm_reserve_bytes_per_device=rvllm_runtime_reserve_bytes,
+    )
+    return fitted, updated
+
+
 class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
     """Universal adapter wrapping any vLLM causal LM for standardized AOT export.
 
@@ -1028,57 +1094,24 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         gpu_memory_utilization: float,
         kv_cache_memory_bytes: int | None = None,
         devices: Sequence[Any] | None = None,
+        rvllm_runtime_reserve_bytes: int = DEFAULT_RVLLM_RUNTIME_RESERVE_BYTES,
     ) -> int:
         """Sets `num_blocks` to the KV blocks that fit this rank's KV budget.
 
         Same budget as `TPUWorker.determine_available_memory`: `kv_cache_memory_bytes`
         when given, otherwise the HBM limit of `devices` (default: this rank's TPU)
         times `gpu_memory_utilization`, minus the HBM already in use (the loaded
-        model). Recurrent state pools are sized by `num_state_slots`, not by
-        `num_blocks`, so their bytes come off the budget first and the rest is
-        divided among KV blocks. Export runs no profile pass, so activation scratch
-        has to fit in the headroom `gpu_memory_utilization` leaves. Collective: rank
-        0's artifact serves every rank, so all ranks take the minimum.
+        model). Subtracts `rvllm_runtime_reserve_bytes` (default 4 GiB per device)
+        and any fixed recurrent state before dividing by per-block state bytes,
+        and records `hbm_reserve_bytes_per_device` on `self._export_config`.
         """
-        from vllm_torchtpu import utils
-
-        if kv_cache_memory_bytes:
-            available = kv_cache_memory_bytes
-            limit_msg = f"--kv-cache-memory-bytes {kv_cache_memory_bytes}"
-        else:
-            if devices is None:
-                devices = [torch.device("tpu")]
-            budget = utils.compute_hbm_budget(devices, gpu_memory_utilization)
-            available = budget.available
-            limit_msg = (
-                f"{budget.total_used} bytes in use of {budget.cap} allowed by "
-                f"--gpu-memory-utilization {gpu_memory_utilization} "
-                f"({budget.total_limit} bytes total)"
-            )
-        num_blocks = self._export_config.num_blocks
-        total_bytes = self._state_bytes(num_blocks)
-        block_bytes = self._state_bytes(num_blocks + 1) - total_bytes
-        fixed_bytes = total_bytes - num_blocks * block_bytes
-        fitted = max(available - fixed_bytes, 0) // block_bytes
-        if (
-            torch.distributed.is_initialized()
-            and torch.distributed.get_world_size() > 1
-        ):
-            from vllm.distributed import get_world_group
-
-            t = torch.tensor([fitted], dtype=torch.int64)
-            torch.distributed.all_reduce(
-                t, op=torch.distributed.ReduceOp.MIN, group=get_world_group().cpu_group
-            )
-            fitted = int(t.item())
-        if fitted < 1:
-            raise ValueError(
-                f"no KV cache block ({block_bytes} bytes) fits in the KV budget after "
-                f"{fixed_bytes} bytes of recurrent state: {limit_msg}; raise the "
-                "budget or pass --num-blocks"
-            )
-        self._export_config = dataclasses.replace(
-            self._export_config, num_blocks=fitted
+        fitted, self._export_config = fit_num_blocks_to_hbm_budget(
+            self._export_config,
+            self._state_bytes,
+            gpu_memory_utilization,
+            kv_cache_memory_bytes=kv_cache_memory_bytes,
+            devices=devices,
+            rvllm_runtime_reserve_bytes=rvllm_runtime_reserve_bytes,
         )
         return fitted
 

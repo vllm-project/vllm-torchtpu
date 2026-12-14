@@ -122,6 +122,29 @@ class Qwen4ExpPoolLayout:
     def slot_mb(self) -> int:
         return self.slot_kb // MANAGER_BLOCKS
 
+    @property
+    def unified_slot_mb(self) -> int:
+        """Manager blocks (512-row blocks) per recurrent slot in unified mode.
+
+        Layout inside one recurrent slot: ``n_gdn`` GDN layers, then ``n_qsa``
+        QSA raw-key rings, then ``ceil(ple_rows / 512)`` PLE blocks.
+        """
+        ple_mb = math.ceil(self.ple_rows / (KB * MANAGER_BLOCKS))
+        return self.n_gdn + self.n_qsa + ple_mb
+
+    @property
+    def pages_per_slot(self) -> int:
+        """Number of unified pages per recurrent state slot."""
+        return math.ceil(self.unified_slot_mb / self.mb_per_page)
+
+    @property
+    def mb_per_page(self) -> int:
+        """Manager blocks (512-row blocks) per unified page."""
+        assert self.kpb % MANAGER_BLOCKS == 0, (
+            f"kpb ({self.kpb}) must be divisible by MANAGER_BLOCKS ({MANAGER_BLOCKS})"
+        )
+        return self.kpb // MANAGER_BLOCKS
+
     def state_shape(self, num_state_slots: int) -> tuple[int, ...]:
         return (num_state_slots, self.slot_kb, KB, *ROW_SHAPE)
 
@@ -182,6 +205,46 @@ class Qwen4ExpPoolLayout:
     def ple_block_ids(self, state_indices: torch.Tensor) -> torch.Tensor:
         """Manager-block id (512-row block) in ``state_pool`` of each slot's PLE region."""
         return state_indices.to(torch.int32) * self.slot_mb + self.ple_mb0
+
+    def unified_main_table(
+        self, block_tables: torch.Tensor, qsa_idx: int
+    ) -> torch.Tensor:
+        """``[S, P]`` 512-row manager-block ids in ``unified_pool`` for QSA main KV."""
+        bt = block_tables.to(torch.int32)
+        return bt * self.mb_per_page + self.main_region(qsa_idx)
+
+    def unified_comp_table(
+        self, block_tables: torch.Tensor, qsa_idx: int
+    ) -> torch.Tensor:
+        """``[S, P]`` 512-row manager-block ids in ``unified_pool`` for QSA compressed K."""
+        bt = block_tables.to(torch.int32)
+        return bt * self.mb_per_page + self.comp_region(qsa_idx)
+
+    def unified_gdn_state_blocks(
+        self, slot_blocks: torch.Tensor, gdn_idx: int
+    ) -> torch.Tensor:
+        """Manager-block ids in ``unified_pool`` for GDN layer ``gdn_idx``.
+
+        ``slot_blocks`` has shape ``[..., P]`` of physical page IDs in
+        ``0..num_blocks-1``.
+        """
+        sb = slot_blocks.to(torch.int32)
+        page = sb[..., gdn_idx // self.mb_per_page]
+        return page * self.mb_per_page + (gdn_idx % self.mb_per_page)
+
+    def unified_ring_ids(self, slot_blocks: torch.Tensor, qsa_idx: int) -> torch.Tensor:
+        """``[..., 1]`` manager-block id in ``unified_pool`` for QSA raw-key ring."""
+        sb = slot_blocks.to(torch.int32)
+        mb_off = self.n_gdn + qsa_idx
+        page = sb[..., mb_off // self.mb_per_page]
+        return (page * self.mb_per_page + (mb_off % self.mb_per_page)).unsqueeze(-1)
+
+    def unified_ple_block_ids(self, slot_blocks: torch.Tensor) -> torch.Tensor:
+        """Manager-block id in ``unified_pool`` of each slot's PLE region."""
+        sb = slot_blocks.to(torch.int32)
+        mb_off = self.n_gdn + self.n_qsa
+        page = sb[..., mb_off // self.mb_per_page]
+        return page * self.mb_per_page + (mb_off % self.mb_per_page)
 
     def mtp_tables(
         self,
@@ -321,6 +384,41 @@ def write_ngram_context(
             cur = _scatter_history(cur, ckpt[:, t], step_hist, step_mask)
 
     return cur
+
+
+def read_ngram_context_unified(
+    ngram_pool: torch.Tensor,
+    slot_blocks: torch.Tensor,
+    kv_lens: torch.Tensor,
+    ckpt_blocks: torch.Tensor | None = None,
+    slot_read_offsets: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Reads ``[max_num_seqs, ngram_width]`` int32 token history from unified pool.
+
+    ``ngram_pool`` has shape ``(num_blocks, 2)`` and is indexed by each slot's
+    primary physical block ``slot_blocks[..., 0]``.
+    """
+    primary_blocks = slot_blocks[..., 0]
+    ckpt_primary = ckpt_blocks[..., 0] if ckpt_blocks is not None else None
+    return read_ngram_context(
+        ngram_pool, primary_blocks, kv_lens, ckpt_primary, slot_read_offsets
+    )
+
+
+def write_ngram_context_unified(
+    ngram_pool: torch.Tensor,
+    input_ids: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    prev_ngram: torch.Tensor,
+    slot_blocks: torch.Tensor,
+    ckpt_blocks: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Updates per-slot ``ngram_context`` in unified ``ngram_pool``."""
+    primary_blocks = slot_blocks[..., 0]
+    ckpt_primary = ckpt_blocks[..., 0] if ckpt_blocks is not None else None
+    return write_ngram_context(
+        ngram_pool, input_ids, query_start_loc, prev_ngram, primary_blocks, ckpt_primary
+    )
 
 
 def wholestep_eligible(
