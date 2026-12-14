@@ -81,7 +81,7 @@ def _heuristic(**kwargs):
         return _blocks(**kwargs)
 
 
-_KEY = (pltpu.ChipVersion.TPU_7X, 32, 2, 256, True)
+_KEY = (pltpu.ChipVersion.TPU_7X, 32, 2, 256, jnp.dtype(jnp.float8_e4m3fn))
 
 
 def test_tuned_shape_takes_the_table_tiles():
@@ -114,6 +114,16 @@ def test_a_page_size_that_does_not_divide_bkv_takes_the_heuristic(warnings):
     _, pre = _blocks(page_size=2048)
     assert pre == _heuristic(page_size=2048)[1]
     assert any("page size" in w and "2048" in w for w in warnings), warnings
+
+
+def test_an_e5m2_cache_takes_the_heuristic_and_logs_its_key(warnings):
+    # The table's tiles were measured with an e4m3 cache.
+    _, pre = _blocks(dtype_kv=jnp.float8_e5m2)
+    assert pre == _heuristic(dtype_kv=jnp.float8_e5m2)[1]
+    assert pre.bkv_sz != 1024
+    assert any(
+        "no tuned prefill tiles" in w and "float8_e5m2" in w for w in warnings
+    ), warnings
 
 
 def test_another_chip_takes_the_heuristic_and_logs_its_key(warnings):

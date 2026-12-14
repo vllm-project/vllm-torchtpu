@@ -625,7 +625,7 @@ def max_useful_bq_sz(total_q_tokens: int, mxu_column_size: int) -> int:
 
 
 # Prefill/mixed tiles (bq, bq_c, bkv, batch) tuned for one layer shape on one
-# chip: (chip, q heads, KV heads, head_dim, fp8 KV) per device. The heuristic
+# chip: (chip, q heads, KV heads, head_dim, KV dtype) per device. The heuristic
 # grows bq and bkv together, so with many q heads per KV head (32 q / 2 KV
 # heads on a PP=8 stage of Qwen3.5-397B) VMEM stops both at 256 and every
 # 256-key block pays a full accumulator rescale. A 1024-key block with a small
@@ -634,9 +634,14 @@ def max_useful_bq_sz(total_q_tokens: int, mxu_column_size: int) -> int:
 # prefill engine step a further 4.8% (137.5 -> 130.9 ms) with GSM8K at 97.80%.
 # TpuInfo types its chip_version as jax's ChipVersion base class, hence object.
 _TUNED_PREFILL_TILES: dict[
-    tuple[object, int, int, int, bool], tuple[int, int, int, int]
+    tuple[object, int, int, int, jnp.dtype], tuple[int, int, int, int]
 ] = {
-    (pltpu.ChipVersion.TPU_7X, 32, 2, 256, True): (256, 16, 1024, 1),
+    (pltpu.ChipVersion.TPU_7X, 32, 2, 256, jnp.dtype(jnp.float8_e4m3fn)): (
+        256,
+        16,
+        1024,
+        1,
+    ),
 }
 # Layer shapes that keep the heuristic's prefill/mixed tiles, listed so that
 # the miss log names only shapes nobody has looked at: the decode legs of
@@ -644,8 +649,8 @@ _TUNED_PREFILL_TILES: dict[
 # TP8 and DCP4) were measured with the heuristic's tiles.
 _HEURISTIC_PREFILL_SHAPES = frozenset(
     {
-        (pltpu.ChipVersion.TPU_7X, 16, 1, 256, True),
-        (pltpu.ChipVersion.TPU_7X, 4, 1, 256, True),
+        (pltpu.ChipVersion.TPU_7X, 16, 1, 256, jnp.dtype(jnp.float8_e4m3fn)),
+        (pltpu.ChipVersion.TPU_7X, 4, 1, 256, jnp.dtype(jnp.float8_e4m3fn)),
     }
 )
 
@@ -667,16 +672,12 @@ def tuned_prefill_block_sizes(
     size that does not divide the table's bkv and tiles that do not pass
     `fits` (the VMEM check) each take `default` and log it once.
     """
-    is_fp8_kv = jnp.dtype(serve_cfgs.dtype_kv) in (
-        jnp.dtype(jnp.float8_e4m3fn),
-        jnp.dtype(jnp.float8_e5m2),
-    )
     key = (
         tpu_info.chip_version,
         model_cfgs.num_q_heads,
         model_cfgs.num_kv_heads,
         model_cfgs.head_dim,
-        is_fp8_kv,
+        jnp.dtype(serve_cfgs.dtype_kv),
     )
     tiles = _TUNED_PREFILL_TILES.get(key)
     if tiles is None:
@@ -684,7 +685,7 @@ def tuned_prefill_block_sizes(
             # Once per shape: the heuristic's tiles vary with the token count.
             logger.warning_once(
                 "Batched RPA: no tuned prefill tiles for (chip, q heads, KV "
-                "heads, head_dim, fp8 KV) = %s; using the heuristic's tiles.",
+                "heads, head_dim, KV dtype) = %s; using the heuristic's tiles.",
                 key,
             )
         return default
