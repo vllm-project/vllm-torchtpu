@@ -395,14 +395,16 @@ def _seq_along_lane_config_blocker(vllm_config: VllmConfig) -> str | None:
     spec = vllm_config.speculative_config
     if spec is None:
         return None
-    # A tp=1 draft can run _pallas_rpa_kernel_local, which takes no
-    # kv_layout (see _build_rpa_kernel).
+    # Under a sharded target, a tp=1 draft runs _pallas_rpa_kernel_local,
+    # which takes no kv_layout and refuses a SEQ_ALONG_LANE pool (see
+    # TPUModelRunner._initialize_attention_kernels). A tp=1 target keeps its
+    # own kernel for the draft on such a pool. Draft-free methods (ngram,
+    # suffix) leave draft_tensor_parallel_size unset.
     tp = vllm_config.parallel_config.tensor_parallel_size
-    if tp == 1 or spec.draft_tensor_parallel_size != tp:
+    if tp > 1 and getattr(spec, "draft_tensor_parallel_size", None) == 1:
         return (
-            f"A draft at tensor parallel size {spec.draft_tensor_parallel_size} "
-            f"(target {tp}) can run the local RPA kernel, which takes "
-            "HEAD_ALONG_SUBLANE pages only."
+            f"A tp=1 draft under a tensor parallel size {tp} target runs the "
+            "local RPA kernel, which takes HEAD_ALONG_SUBLANE pages only."
         )
     if spec.draft_model_config is not None and _has_head_size_64_layer(
         spec.draft_model_config
@@ -1152,6 +1154,11 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
                 return None
             return "unpadded"
         if spec.method not in _SEQ_ALONG_LANE_SPEC_METHODS:
+            return None
+        # Unmeasured: a tp=1 target, whose draft keeps the target kernel on
+        # SEQ_ALONG_LANE pages, and a draft whose TP differs from the target's.
+        tp = parallel.tensor_parallel_size
+        if tp == 1 or spec.draft_tensor_parallel_size != tp:
             return None
         # Most of the measured gain is the KV capacity that padded
         # HEAD_ALONG_SUBLANE pages lose. BF16 pages never pad. Speculative

@@ -1392,7 +1392,7 @@ class TestTpuPlatform:
         "overrides,named",
         [
             ({"no_spec": True, "user_block_size": 64}, "not --block-size 64"),
-            ({"draft_tp": 1}, "tensor parallel size 1 (target 8)"),
+            ({"draft_tp": 1}, "tp=1 draft under a tensor parallel size 8 target"),
             ({"draft_head_sizes": (256, 64)}, "draft's head_size 64 kernel"),
         ],
     )
@@ -1417,6 +1417,40 @@ class TestTpuPlatform:
             remedy = tpu_platform._padded_pages_remedy(config, backend)
             assert named in remedy
             assert "HND" not in remedy
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            # A tp=1 target keeps its own kernel for the draft on HND pages.
+            {"tp": 1, "draft_tp": 1},
+            # Draft-free methods leave draft_tensor_parallel_size unset.
+            {"method": "ngram", "draft_tp": None},
+        ],
+        ids=["tp1_target", "ngram"],
+    )
+    def test_padded_pages_remedy_keeps_hnd_without_a_config_gate(
+        self, monkeypatch, overrides
+    ):
+        """Speculation that CUSTOM does not switch on its own, but that runs on
+        SEQ_ALONG_LANE pages, still gets the HND advice."""
+        from vllm_torchtpu.layers.adapter.attention import (
+            PallasAttentionBackend,
+            PallasBatchedRPAAttentionBackend,
+            _seq_along_lane_config_blocker,
+        )
+
+        monkeypatch.setattr("vllm_torchtpu.tpu_info.get_tpu_type", lambda: "tpu7x-8")
+        monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+        monkeypatch.delenv("VLLM_TPU_BLOCK_MAJOR_KV", raising=False)
+        config = self._spec_layout_config(
+            cache_dtype="fp8", kv_heads_per_rank=1, **overrides
+        )
+        assert PallasBatchedRPAAttentionBackend.seq_along_lane_reason(config) is None
+        assert _seq_along_lane_config_blocker(config) is None
+        for backend in (PallasBatchedRPAAttentionBackend, PallasAttentionBackend):
+            remedy = tpu_platform._padded_pages_remedy(config, backend)
+            assert "VLLM_KV_CACHE_LAYOUT=HND" in remedy
+            assert "local RPA kernel" not in remedy
 
     def test_kv_offloading_size_blocks_subpage_packing(self, monkeypatch):
         """--kv-offloading-size has no kv_transfer_config yet when the
