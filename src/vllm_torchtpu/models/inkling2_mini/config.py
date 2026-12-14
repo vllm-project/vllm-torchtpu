@@ -41,13 +41,21 @@ _STUB_QUANT_METHOD = "modelopt_fp4"
 
 
 class TPUInkling2LoopConfig(VerifyAndUpdateConfig):
-    """Rejects or turns off what the TPU Inkling2 loop model does not support."""
+    """Rejects or turns off what the TPU Inkling2 loop model does not support.
 
-    @staticmethod
-    def verify_and_update_config(vllm_config: VllmConfig) -> None:
+    ``quant_method`` is the registered quant config that serves the
+    checkpoint; ``stub_quant_methods`` are what vLLM may resolve the
+    ``config.json`` stub to before this hook replaces it.
+    """
+
+    quant_method = INKLING2_LOOP_QUANT_METHOD
+    stub_quant_methods: tuple[str, ...] = (_STUB_QUANT_METHOD,)
+
+    @classmethod
+    def verify_and_update_config(cls, vllm_config: VllmConfig) -> None:
         _check_features(vllm_config)
         _check_parallelism(vllm_config)
-        _load_quant_config(vllm_config)
+        _load_quant_config(vllm_config, cls.quant_method, cls.stub_quant_methods)
         cache_config = vllm_config.cache_config
         # The conv states live in per-layer runner slots (conv_state.Inkling2ConvState),
         # which a prefix-cache hit cannot restore.
@@ -62,9 +70,11 @@ class TPUInkling2LoopConfig(VerifyAndUpdateConfig):
         cache_config.sliding_window = None
 
 
-def _load_quant_config(vllm_config: VllmConfig) -> None:
-    """Puts the checkpoint's hf_quant_config.json in place of the ModelOpt
-    stub its config.json declares, for TPUInkling2LoopQuantConfig.from_config.
+def _load_quant_config(
+    vllm_config: VllmConfig, quant_method: str, stub_quant_methods: tuple[str, ...]
+) -> None:
+    """Puts the checkpoint's hf_quant_config.json in place of the stub its
+    config.json declares, for the ``quant_method`` config's from_config.
 
     Runs here, in the process that builds the config, because the workers
     get the config but may not see the checkpoint directory.
@@ -73,11 +83,11 @@ def _load_quant_config(vllm_config: VllmConfig) -> None:
     # vLLM probes the TPU ModelOpt NVFP4 config (tpu-modelopt_fp4) before the
     # model-registered inkling2_loop one, so the ModelOpt stub in config.json
     # may resolve to modelopt_fp4.
-    if model_config.quantization == _STUB_QUANT_METHOD:
-        model_config.quantization = INKLING2_LOOP_QUANT_METHOD
-    if model_config.quantization != INKLING2_LOOP_QUANT_METHOD:
+    if model_config.quantization in stub_quant_methods:
+        model_config.quantization = quant_method
+    if model_config.quantization != quant_method:
         raise NotImplementedError(
-            f"Inkling2 loop models on TPU serve the checkpoint's "
+            f"Inkling2 models on TPU serve the checkpoint's "
             f"{CHECKPOINT_QUANT_FORMAT!r} format, got "
             f"quantization={model_config.quantization!r}; run without --quantization."
         )

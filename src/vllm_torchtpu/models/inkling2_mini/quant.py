@@ -94,6 +94,10 @@ class TPUInkling2LoopQuantConfig(VllmUnquantizedConfig):
     checkpoint's ``config.json`` declares.
     """
 
+    # The registered name, and the architecture whose checkpoints resolve to it.
+    quant_method = INKLING2_LOOP_QUANT_METHOD
+    architecture = INKLING2_LOOP_ARCHITECTURE
+
     def __init__(self, mxfp8_layers: frozenset[int]) -> None:
         super().__init__()
         self.mxfp8_layers = mxfp8_layers
@@ -101,7 +105,7 @@ class TPUInkling2LoopQuantConfig(VllmUnquantizedConfig):
     @classmethod
     # pyrefly: ignore[bad-override]
     def get_name(cls) -> str:
-        return INKLING2_LOOP_QUANT_METHOD
+        return cls.quant_method
 
     @classmethod
     def get_supported_act_dtypes(cls) -> list[torch.dtype]:
@@ -118,10 +122,10 @@ class TPUInkling2LoopQuantConfig(VllmUnquantizedConfig):
             or "model" not in config
         ):
             raise ValueError(
-                "The inkling2_loop quant config needs the checkpoint's "
+                f"The {cls.quant_method} quant config needs the checkpoint's "
                 "hf_quant_config.json (quant_method 'inkling2'), got "
                 f"{ {k: v for k, v in config.items() if k != 'model'} }; "
-                "TPUInkling2LoopConfig loads it when vLLM builds the config."
+                "the model's config hook loads it when vLLM builds the config."
             )
         return cls(mxfp8_layer_ids(config))
 
@@ -129,11 +133,12 @@ class TPUInkling2LoopQuantConfig(VllmUnquantizedConfig):
     def override_quantization_method(
         cls, hf_quant_cfg: dict[str, Any], user_quant: str | None, hf_config=None
     ) -> str | None:
-        # The checkpoint's config.json declares a ModelOpt NVFP4 stub; its
-        # per-tensor precisions are in hf_quant_config.json.
+        # The checkpoint's config.json declares a stub (ModelOpt NVFP4, or fp8
+        # for MXFP8 checkpoints); its per-tensor precisions are in
+        # hf_quant_config.json.
         architectures = getattr(hf_config, "architectures", None) or []
-        if INKLING2_LOOP_ARCHITECTURE in architectures:
-            return INKLING2_LOOP_QUANT_METHOD
+        if cls.architecture in architectures:
+            return cls.quant_method
         return None
 
     def get_quant_method(

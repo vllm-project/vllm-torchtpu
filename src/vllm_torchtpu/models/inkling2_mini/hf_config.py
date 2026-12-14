@@ -205,6 +205,7 @@ class Inkling2LoopMMConfig(PreTrainedConfig):
     one-layer and prelude-only test models are."""
 
     model_type = "inkling2_loop"
+    checkpoint_architecture = INKLING2_LOOP_ARCHITECTURE
     keys_to_ignore_at_inference: ClassVar[list[str]] = ["past_key_values"]
     sub_configs: ClassVar[dict[str, type[PreTrainedConfig]]] = {
         "text_config": Inkling2LoopTextConfig,
@@ -219,16 +220,19 @@ class Inkling2LoopMMConfig(PreTrainedConfig):
         tie_word_embeddings: bool = False,
         **kwargs: Any,
     ) -> None:
+        text_config_class = self.sub_configs["text_config"]
         self.text_config = (
             text_config
-            if isinstance(text_config, Inkling2LoopTextConfig)
-            else Inkling2LoopTextConfig(**(text_config or {}))
+            if isinstance(text_config, text_config_class)
+            else text_config_class(**(text_config or {}))
         )
         architectures = kwargs.get("architectures")
-        if architectures is not None and architectures != [INKLING2_LOOP_ARCHITECTURE]:
+        if architectures is not None and architectures != [
+            self.checkpoint_architecture
+        ]:
             raise ValueError(
-                f"model_type inkling2_loop checkpoints use architectures "
-                f"[{INKLING2_LOOP_ARCHITECTURE!r}], got {architectures!r}"
+                f"model_type {self.model_type} checkpoints use architectures "
+                f"[{self.checkpoint_architecture!r}], got {architectures!r}"
             )
         self.vision_config = vision_config
         self.mtp_config = mtp_config
