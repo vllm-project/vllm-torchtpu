@@ -585,12 +585,21 @@ def test_statistical_kl_and_support_parity(
 
 
 def test_config_enum_validation():
-    assert distributed_sampling.get_vocab_parallel_sampling_config(None) is Config.OFF
+    assert (
+        distributed_sampling.get_vocab_parallel_sampling_config(None) is Config.GREEDY
+    )
     assert (
         distributed_sampling.get_vocab_parallel_sampling_config(
             SimpleNamespace(additional_config={})
         )
-        is Config.OFF
+        is Config.GREEDY
+    )
+    assert not distributed_sampling.vocab_parallel_sampling_requested(None)
+    assert not distributed_sampling.vocab_parallel_sampling_requested(
+        SimpleNamespace(additional_config={})
+    )
+    assert distributed_sampling.vocab_parallel_sampling_requested(
+        SimpleNamespace(additional_config={VOCAB_PARALLEL_SAMPLING_KEY: "off"})
     )
     for raw, expected in (
         ("off", Config.OFF),
@@ -663,6 +672,24 @@ def test_resolve_head_owner_ignores_ineligible_configs_with_warning():
             expected_substr,
             [r.getMessage() for r in records],
         )
+
+
+@pytest.mark.parametrize("requested", [True, False])
+def test_greedy_owner_fallback_warns_only_when_requested(requested):
+    dp_shard = _HeadShard(torch.zeros(8, 2), 0, tp_size=2, num_pad=0)
+    setattr(dp_shard, dp_vocab_parallel.DP_VOCAB_ATTR, True)
+    with _capture_vllm_logs(logging.INFO) as records:
+        assert (
+            distributed_sampling.resolve_greedy_head_owner(
+                _Owner(dp_shard, 16),
+                dp_lockstep=False,
+                config=Config.GREEDY,
+                requested=requested,
+            )
+            is None
+        )
+    levels = [r.levelno for r in records if "TPU_DP_VOCAB_PARALLEL" in r.getMessage()]
+    assert levels == [logging.WARNING if requested else logging.INFO]
 
 
 def test_probe_enforces_exact_head_bias_and_allows_vllm_torchtpu_passthrough():
