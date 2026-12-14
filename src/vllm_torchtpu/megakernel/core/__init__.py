@@ -153,6 +153,10 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         VLLMAlias,
         WeightDecl,
     )
+    from .verify_metrics import (
+        ToleranceSpec,
+        VerificationReport,
+    )
     from .weights import (
         ArrayOps,
         JaxArrayOps,
@@ -263,6 +267,8 @@ _LAZY: dict[str, str] = {
     "VLLMAlias": ".spec",
     "WeightDecl": ".spec",
     "TwoRing": ".dma.stream",
+    "ToleranceSpec": ".verify_metrics",
+    "VerificationReport": ".verify_metrics",
     "fit_default_tiles": ".dma.vmem",
     "fitted_plan": ".dma.vmem",
     "pool_alias": ".dma",
@@ -350,8 +356,10 @@ __all__ = [
     "TileContext",
     "TileRule",
     "Tiles",
+    "ToleranceSpec",
     "TwoRing",
     "VLLMAlias",
+    "VerificationReport",
     "WeightDecl",
     "WeightSource",
     "allocate_test_layout",
