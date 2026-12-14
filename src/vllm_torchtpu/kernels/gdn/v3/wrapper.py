@@ -746,7 +746,7 @@ def fused_conv1d_gdn(
 
         in_out_spec = None
         out_shape = cfg.get_out_shape()
-        if in_act is None and zero_initialize_out and not mask_out:
+        if in_act is None and zero_initialize_out:
             in_act = jnp.zeros_like(out_shape)
         if in_act is not None:
             out_shape = in_act
@@ -810,21 +810,12 @@ def fused_conv1d_gdn(
     if batched_only and prefill_only:
         raise ValueError("batched_only and prefill_only are mutually exclusive")
 
-    # With TPU_GDN_MASK_OUT the first call's output buffer is not zero-filled
-    # first; the rows no call writes (padding past the last sequence's tokens)
-    # are zeroed by a select on the result, which fuses into its consumer
-    # instead of running as a broadcast before every first call.
-    mask_out = envs.TPU_GDN_MASK_OUT and zero_initialize_out and not prefill_only
     out_act, out_states = None, states
     if not prefill_only:
         out_act, out_states = call_kernel(states, None, config.GDNMode.BATCHED)
     if not batched_only:
         out_act, out_states = call_kernel(out_states, out_act, config.GDNMode.PER_SEQ)
 
-    if mask_out and out_act is not None:
-        written_end = query_start_loc[distribution[0 if batched_only else -1]]
-        rows = jax.lax.broadcasted_iota(jnp.int32, (padded_batch_size, 1, 1), 0)
-        out_act = jnp.where(rows < written_end, out_act, jnp.zeros((), out_act.dtype))
     out_act = out_act.reshape(padded_batch_size, -1)[:batch_size]
     # TODO(kyuyeunk): Ensure no reshape is needed and convert to assertion.
     if conv_state_shape is not None:
