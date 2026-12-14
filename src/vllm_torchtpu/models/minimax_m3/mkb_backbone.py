@@ -254,8 +254,12 @@ def arm(model: Any) -> int:
     plan = Plan(first=first, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=tp.world_size,
                 mode=mode(), stack=stack, aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()),
                 norm_keys=norm_keys)
+    if envs.TPU_MINIMAX_M3_MK_PRECAST_SMALL:
+        npc = persist_small_f32(list({id(m): m for s in sites for m in (s.layer, s.nxt)}.values()))
+        logger.warning("[mkb] TPU_MINIMAX_M3_MK_PRECAST_SMALL: %d small operands precast to f32 at arm", npc)
     plan.prologue_op = _build_prologue_op(plan)
-    plan.groups = _groups(sites, set(plan.aux), max(1, int(envs.TPU_MINIMAX_M3_MK_BACKBONE_NL)))
+    plan.groups = _groups(sites, set(plan.aux), max(1, int(envs.TPU_MINIMAX_M3_MK_BACKBONE_NL)),
+                          nl_ep=int(envs.TPU_MINIMAX_M3_MK_BACKBONE_NL_EP))
     for g in plan.groups:
         key = _group_key(plan, g, moe_offset)
         if key not in plan.ops:
@@ -321,11 +325,13 @@ def _arm_attn(inner: Any, layers: list, armed: Any, n: int, t0: float) -> int:
     return len(sites)
 
 
-def _groups(sites: list, aux: set, nl_max: int) -> list:
+def _groups(sites: list, aux: set, nl_max: int, nl_ep: int = 0) -> list:
     """(sites, qkvn) per MKB call: up to nl_max consecutive layers of one segment, aligned to layer id % nl_max
     (so the scale-row pattern repeats: one compiled variant per segment), a group ending where an aux hidden state
     is read; a segment's last layer before the next segment runs alone with qkvn=False (the served front of the
-    next layer follows, bitwise to served)."""
+    next layer follows, bitwise to served). nl_ep > 0 (TPU_MINIMAX_M3_MK_BACKBONE_NL_EP): EP segment groups hold up
+    to nl_ep layers with no layer id alignment (fewer calls, one compiled variant per group), still ending at an aux
+    layer and before the segment's last layer."""
     segs, out = [], []
     for s in sites:
         if segs and segs[-1][-1].kind == s.kind:
@@ -334,6 +340,8 @@ def _groups(sites: list, aux: set, nl_max: int) -> list:
             segs.append([s])
     for k, seg in enumerate(segs):
         cur = []
+        free = nl_ep > 0 and seg[0].kind == "ep"
+        nl = nl_ep if free else nl_max
         for j, s in enumerate(seg):
             # a segment's last layer runs alone with qkvn=False: before the next segment (its served front) and
             # the model's last layer (the served final norm; no stand-in next layer, whose norm row would break
@@ -345,7 +353,7 @@ def _groups(sites: list, aux: set, nl_max: int) -> list:
                 out.append(((s,), False))
                 continue
             cur.append(s)
-            if len(cur) == nl_max or (s.idx + 1) % nl_max == 0 or (s.idx + 1) in aux:
+            if len(cur) == nl or (not free and (s.idx + 1) % nl == 0) or (s.idx + 1) in aux:
                 out.append((tuple(cur), True))
                 cur = []
         if cur:
@@ -805,6 +813,41 @@ def layer_body(c: SiteCfg):
     return body
 
 
+F32_COPY = "_mkb_f32_"  # TPU_MINIMAX_M3_MK_PRECAST_SMALL: f32 copy buffer prefix on the owning module
+
+
+def _small_f32_targets(ly: Any) -> list:
+    """(module, attribute) of one decoder layer's small operands the MKB call casts to f32 (_cast_small)."""
+    attn = ly.self_attn
+    out = [(attn.o_proj, "weight_scale"), (attn.qkv_proj, "weight_scale")]
+    moe = getattr(ly, "block_sparse_moe", None)
+    if moe is not None:
+        sh = moe.shared_experts
+        out += [(sh.gate_up_proj, "weight_scale"), (sh.down_proj, "weight_scale"), (moe, "e_score_correction_bias")]
+    return out
+
+
+def persist_small_f32(layers: list) -> int:
+    """TPU_MINIMAX_M3_MK_PRECAST_SMALL: register an exact f32 copy of each small bf16 operand (non-persistent buffer on
+    the owning module; the anchor list reads it in every trace, as the f32 shared-scale copies at c32). Returns the
+    count."""
+    n = 0
+    for ly in layers:
+        for mod, nm in _small_f32_targets(ly):
+            t = getattr(mod, nm, None)
+            if not isinstance(t, torch.Tensor) or t.dtype == torch.float32 or (F32_COPY + nm) in mod._buffers:
+                continue
+            mod.register_buffer(F32_COPY + nm, t.detach().to(torch.float32), persistent=False)
+            n += 1
+    return n
+
+
+def _f32(mod: Any, nm: str):
+    """The f32 copy of mod.<nm> when armed (TPU_MINIMAX_M3_MK_PRECAST_SMALL), else mod.<nm>."""
+    b = mod._buffers.get(F32_COPY + nm)
+    return getattr(mod, nm) if b is None else b
+
+
 def _cast_small(per: dict, h: int, c: SiteCfg) -> None:
     """In-op casts of one layer's small operands (load-time precast is a later step)."""
     if "qk_tab" in per:
@@ -884,15 +927,15 @@ def _site_operands(plan: Plan, s: LayerSite, moe_offset: int) -> tuple[dict, dic
     src = dict(
         qk_tab=lambda: norm_hoist._stacked(attn, norm_hoist.QK_TABLE), kv=lambda: attn.kv_cache.kv_cache,
         idx=lambda: attn.index_cache.kv_cache, sc=lambda: attn.scale_cache.kv_cache,
-        o_w=lambda: attn.o_proj.weight, o_s=lambda: attn.o_proj.weight_scale,
+        o_w=lambda: attn.o_proj.weight, o_s=lambda: _f32(attn.o_proj, "weight_scale"),
         norm_w=lambda: norm_hoist._stacked(norm, norm_hoist._WEIGHT) if getattr(norm, norm_hoist._WEIGHT, None)
         is not None else norm.weight,
-        bias=lambda: moe.e_score_correction_bias,
-        s1=lambda: shared.gate_up_proj.weight_scale, s2=lambda: shared.down_proj.weight_scale,
+        bias=lambda: _f32(moe, "e_score_correction_bias"),
+        s1=lambda: _f32(shared.gate_up_proj, "weight_scale"), s2=lambda: _f32(shared.down_proj, "weight_scale"),
         w1=lambda: shared.gate_up_proj.weight, w2=lambda: shared.down_proj.weight,
         nw2=lambda: norm_hoist._stacked(nn2, norm_hoist._WEIGHT) if getattr(nn2, norm_hoist._WEIGHT, None)
         is not None else nn2.weight,
-        wq=lambda: nlin.weight, sq=lambda: nlin.weight_scale, gate_w=lambda: mega_moe.router_weight(moe))
+        wq=lambda: nlin.weight, sq=lambda: _f32(nlin, "weight_scale"), gate_w=lambda: mega_moe.router_weight(moe))
     if not _restacked():  # RESTACK=0: the layer's own stacked-group tensors, per layer
         from vllm_torchtpu.layers.adapter import moe_redundant, moe_tp_dense
 

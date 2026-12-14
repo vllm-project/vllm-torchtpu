@@ -469,6 +469,8 @@ if TYPE_CHECKING:
     TPU_SAMPLER_TOP_P_KERNEL: bool = False
     TPU_MOE_ONEHOT_BOUNDED_SUBLANE_TOKENS: bool = False
     TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q: int = 0
+    TPU_MINIMAX_M3_MK_PRECAST_SMALL: bool = False
+    TPU_MINIMAX_M3_MK_BACKBONE_NL_EP: int = 0
 
 
 def env_with_choices(
@@ -3403,6 +3405,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SPEC_FULL_VERIFY_KERNEL": env_bool(
         "TPU_SPEC_FULL_VERIFY_KERNEL", default=False
     ),
+    # MKB (TPU_MINIMAX_M3_MK_BACKBONE): register exact f32 copies of each MKB layer's small bf16 operands (o_proj /
+    # shared gate_up / down / next qkv_proj weight scales, the router correction bias) at arm, so the MKB layer calls
+    # take them as f32 and the per-call in-graph converts go away (same bits).
+    "TPU_MINIMAX_M3_MK_PRECAST_SMALL": env_bool("TPU_MINIMAX_M3_MK_PRECAST_SMALL", default=False),
+    # MKB (TPU_MINIMAX_M3_MK_BACKBONE, mode full): 0 = the EP segment is grouped like Kernel A
+    # (TPU_MINIMAX_M3_MK_BACKBONE_NL, aligned to layer id). N > 0: EP groups of up to N layers with no
+    # alignment, still split at aux hidden-state layers and before the segment's last layer (fewer calls).
+    "TPU_MINIMAX_M3_MK_BACKBONE_NL_EP": lambda: int(os.getenv("TPU_MINIMAX_M3_MK_BACKBONE_NL_EP", "0")),
 }
 
 
