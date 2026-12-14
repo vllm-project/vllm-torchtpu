@@ -393,6 +393,12 @@ class SelectPrTestsTest(unittest.TestCase):
         )
         self.assertEqual(split_shadow.skipped, ())
         self.assertIn("50/50 split, shadow half", split_shadow.summary())
+        split_full = sp.select(
+            ["src/x.py"], self.config, mode="on", repo_root=self.repo.root, split=True
+        )
+        self.assertIn(
+            "(50/50 split, on half): every PR TPU step runs", split_full.summary()
+        )
 
     def test_record_summary_and_reasons(self) -> None:
         self.assertLessEqual(len(sp.SKIP_REASON), 70)

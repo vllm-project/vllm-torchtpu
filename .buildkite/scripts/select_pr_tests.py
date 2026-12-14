@@ -48,7 +48,8 @@ _CONFIG_KEYS = frozenset({"selectable_steps", "cpu_only", "integration_scripts"}
 # off: select nothing. shadow: record what would be skipped, skip nothing.
 # on: skip the steps the change does not need. split: the 50/50 trial, where
 # each PR gets on or shadow by its number (split_half).
-MODES = ("off", "shadow", "on", "split")
+RESOLVED_MODES = ("off", "shadow", "on")
+MODES = (*RESOLVED_MODES, "split")
 DEFAULT_MODE = "split"
 
 # Buildkite rejects a pipeline whose skip reason is over 70 characters.
@@ -445,8 +446,8 @@ def select(
     `mode` is off, shadow or on (a caller resolves split with split_half
     first); `split` says it came from the 50/50 split, for the record.
     """
-    if mode not in ("off", "shadow", "on"):
-        raise ValueError(f"select() takes off, shadow or on, not {mode!r}")
+    if mode not in RESOLVED_MODES:
+        raise ValueError(f"select() takes one of {RESOLVED_MODES}, not {mode!r}")
     test_imports = test_imports or ImportIndex(repo_root)
     needed: set[str] = set()
     full_build_file = ""
