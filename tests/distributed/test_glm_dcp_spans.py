@@ -321,3 +321,55 @@ def test_dcp_spans_suffix_pull_lands_past_a_cached_prefix(
             byte_index = slot[tokens, None] * _TOKEN_BYTES + np.arange(_TOKEN_BYTES)
             landed = dst[rank][page[tokens, None], byte_index]
             np.testing.assert_array_equal(landed, _token_bytes(tokens, salt))
+
+
+@pytest.mark.parametrize("dcp, shards", [(8, 8), (8, 16), (4, 16), (2, 8)])
+@pytest.mark.parametrize("num_tokens", [1, 255, 256, 1000, 4096])
+def test_dcp_row_spans_ship_one_copy_per_dcp_lane(dcp, shards, num_tokens):
+    """A TP > DCP destination (TPU_RAIDEN_DST_SHARDS = TP) holds DCP shard s on
+    workers lane * dcp + s: every chunk ships once per lane to the same offset,
+    and with shards == dcp the registration is the plain one."""
+    page_tokens, interleave, live = 256, 4, 4096
+    num_pages = -(-num_tokens // page_tokens)
+    kw = dict(
+        tag="mla.nope",
+        num_tokens=num_tokens,
+        page_tokens=page_tokens,
+        live_bytes_per_block=live,
+        row_bytes=live // (page_tokens // interleave),
+        block_ids=list(range(num_pages)),
+        dst_dcp_size=dcp,
+        interleave_tokens=interleave,
+    )
+    plain = lower_glm_dcp_row_spans(**kw)
+    got = lower_glm_dcp_row_spans(**kw, dst_shards=shards)
+    lanes = shards // dcp
+    if lanes == 1:
+        assert got == plain
+        return
+    assert len(got.spans) == lanes * len(plain.spans)
+    assert got.declared_bytes == lanes * plain.declared_bytes
+    for c, span in enumerate(plain.spans):
+        for lane in range(lanes):
+            s = got.spans[c * lanes + lane]
+            assert s.dst_unit_ordinal == lane * dcp + c % dcp
+            assert (s.src_block_ordinal, s.src_offset_bytes, s.dst_offset_bytes) == (
+                span.src_block_ordinal,
+                span.src_offset_bytes,
+                span.dst_offset_bytes,
+            )
+
+
+def test_dcp_row_spans_refuse_shards_not_a_multiple_of_dcp():
+    with pytest.raises(ValueError, match="multiple of dst_dcp_size"):
+        lower_glm_dcp_row_spans(
+            tag="mla.nope",
+            num_tokens=256,
+            page_tokens=256,
+            live_bytes_per_block=4096,
+            row_bytes=64,
+            block_ids=[0],
+            dst_dcp_size=8,
+            interleave_tokens=4,
+            dst_shards=12,
+        )
