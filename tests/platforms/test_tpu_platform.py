@@ -42,6 +42,7 @@ from vllm.v1.engine.input_processor import InputProcessor
 import vllm_torchtpu as plugin
 import vllm_torchtpu.platforms.tpu_platform as tpu_platform
 from vllm_torchtpu import patch_registry
+from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
 from vllm_torchtpu.platforms.tpu_platform import (
     TPU_2D_TORUS_MULTIHOST_TOPOLOGY_MAP,
@@ -60,18 +61,28 @@ from vllm_torchtpu.platforms.tpu_platform import (
 
 
 @pytest.mark.parametrize(
-    "hybrid,unified,resumable,blocked",
+    "hybrid,attention_free,unified,resumable,blocked",
     [
-        (True, False, True, True),
-        (True, False, False, False),
-        (True, True, True, False),
-        (False, False, True, False),
+        (True, False, False, True, True),
+        (True, False, False, False, False),
+        (True, False, True, True, False),
+        (False, True, False, True, True),
+        (False, True, False, False, False),
+        (False, True, True, True, False),
+        (False, False, False, True, False),
     ],
 )
 @pytest.mark.parametrize("positional", [False, True])
 @pytest.mark.parametrize("connector", [None, "DecodeBenchConnector", "RaidenConnector"])
 def test_compact_mamba_rejects_resumable_input_before_admission(
-    monkeypatch, hybrid, unified, resumable, blocked, positional, connector
+    monkeypatch,
+    hybrid,
+    attention_free,
+    unified,
+    resumable,
+    blocked,
+    positional,
+    connector,
 ):
     calls = []
 
@@ -90,7 +101,9 @@ def test_compact_mamba_rejects_resumable_input_before_admission(
     assert InputProcessor.process_inputs is wrapped
     processor = object.__new__(InputProcessor)
     processor.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(is_hybrid=hybrid),
+        model_config=SimpleNamespace(
+            is_hybrid=hybrid, is_attention_free=attention_free
+        ),
         kv_transfer_config=(
             SimpleNamespace(kv_connector=connector) if connector is not None else None
         ),
@@ -335,6 +348,39 @@ class TestTpuPlatform:
         vllm_config.kv_transfer_config = None
         vllm_config.additional_config = {}
         return vllm_config
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    # The engine patches a pipeline installs for the whole process.
+    @patch("vllm_torchtpu.core.pp_chunk_scheduler.patch_engine_core_for_pp_chunks")
+    @patch("vllm_torchtpu.distributed.pp_engine.patch_executor_for_pp_buffered")
+    @patch("vllm_torchtpu.distributed.tpu_mp_multihost.prepare_mp_multihost_env")
+    def test_check_and_update_config_prepares_each_host_for_its_slice(
+        self,
+        mock_prepare_mp_env,
+        mock_patch_executor,
+        mock_patch_engine_core,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+    ):
+        # PP4 over two hosts as two slices of one host each.
+        monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        parallel_config = vllm_config.parallel_config
+        parallel_config.pipeline_parallel_size = 4
+        parallel_config.nnodes = 2
+        parallel_config.world_size = 4
+        parallel_config.world_size_across_dp = 4
+        vllm_config.additional_config = {"pp_slices": 2}
+        # What the pipeline checks read; set in ModelConfig.__post_init__.
+        vllm_config.model_config.hf_text_config = SimpleNamespace(
+            layer_types=None, index_topk=None
+        )
+
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        mock_prepare_mp_env.assert_called_once_with(
+            parallel_config, PipelineSlices(ranks=(2, 2), stages=4, nnodes=2)
+        )
 
     @patch("vllm_torchtpu.patch_registry.apply")
     @patch(
@@ -1388,7 +1434,7 @@ class TestTpuPlatform:
         assert get_tpu_multihost_topology(64, device_name="TPU v7x") == "2,4,4,2"
         assert get_tpu_multihost_topology(512, device_name="TPU v7") == "4,8,8,2"
 
-        # Test TPU v8i / BoardFly lookup.
+        # Test TPU v8i lookup.
         assert get_tpu_multihost_topology(4, device_name="TPU v8i") == "4,1,1"
         assert get_tpu_multihost_topology(8, device_name="TPU8i") == "4,2,1"
         assert get_tpu_multihost_topology(16, device_name="TPU v8i") == "4,4,1"
@@ -1409,7 +1455,7 @@ class TestTpuPlatform:
             for world_size, topo in topo_map.items():
                 dims = [int(d) for d in topo.split(",")]
                 # For 4D torus topologies, the trailing T dimension is cores per chip,
-                # never devices. For 3D topologies (2D Torus X,Y,T and TPU 8i C,B,G),
+                # never devices. For 3-tuple topologies (2D Torus X,Y,T and TPU v8i),
                 # total chips is the full product.
                 chips = math.prod(dims[:-1]) if len(dims) == 4 else math.prod(dims)
                 assert chips * devices_per_chip == world_size
@@ -1683,6 +1729,39 @@ def test_config_hook_registers_tpu_kv_connectors_by_name():
     assert KVConnectorFactory.get_connector_class_by_name(
         "TPUConnector"
     ) is KVConnectorFactory.get_connector_class_by_name("TPURaidenConnector")
+
+
+def test_register_tpu_weight_transfer_engines_is_idempotent():
+    """Verify _register_tpu_weight_transfer_engines registers 'raiden' safely."""
+    from vllm.distributed.weight_transfer.factory import WeightTransferEngineFactory
+
+    from vllm_torchtpu.platforms.tpu_platform import (
+        _register_tpu_weight_transfer_engines,
+    )
+    from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+        RaidenWeightTransferEngine,
+    )
+
+    _register_tpu_weight_transfer_engines()
+    _register_tpu_weight_transfer_engines()
+
+    assert "raiden" in WeightTransferEngineFactory._registry
+    assert WeightTransferEngineFactory._registry["raiden"]() is (
+        RaidenWeightTransferEngine
+    )
+
+
+def test_check_and_update_config_rejects_invalid_raiden_sync_config():
+    """Bad tpu_raiden_rl_* values fail fast at startup before workers spawn."""
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+    from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+        RAIDEN_RL_PARALLELISM_KEY,
+    )
+
+    vllm_config = MagicMock()
+    vllm_config.additional_config = {RAIDEN_RL_PARALLELISM_KEY: 0}
+    with pytest.raises(ValueError, match=RAIDEN_RL_PARALLELISM_KEY):
+        TpuPlatform.check_and_update_config(vllm_config)
 
 
 def _device_left_unset():

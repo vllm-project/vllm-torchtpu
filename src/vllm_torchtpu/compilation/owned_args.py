@@ -21,7 +21,7 @@ launch fails with ``RuntimeProgramInputMismatch ... expected s32[n] got
 s32[N]``. An explicit argument that is a view costs an ``execute_as_strided``
 program instead.
 
-TODO(dongruizi): drop the owned copies here and in `fresh_buffer` once the
+TODO: drop the owned copies here and in `fresh_buffer` once the
 pinned torch_tpu has the fix for
 https://github.com/google-pytorch/torch_tpu/issues/7425.
 
