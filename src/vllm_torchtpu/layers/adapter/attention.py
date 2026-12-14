@@ -2569,12 +2569,15 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             rope_table: jax.Array | None,
             rank_ids: jax.Array | None,
             lane_ids: jax.Array | None = None,
+            prefetch_uv: tuple[jax.Array, jax.Array] | None = None,
         ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
             nope_spec, rope_spec = layer.mla_kv_spec
             if lane_split:
                 logger.info_once(
                     "DCP MLA token split: %d-token bucket", kv_c_normed.shape[0]
                 )
+            # TPU_GLMMK_S4_ATTN_PREFETCH_UV: only the _pfw op passes (w, w_uv).
+            pf_kwargs = {} if prefetch_uv is None else {"prefetch_uv": prefetch_uv}
             # pyrefly: ignore[bad-return]
             return sparse_mla_attention_dcp(
                 ql_nope,
@@ -2605,6 +2608,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 # bucket the pieces would serve (and the drafter never chunks).
                 merge_pieces=getattr(layer, "W_O_dcp_qrep", None) is None,
                 lane_split=lane_split,
+                **pf_kwargs,
             )
 
         # The torch op schema is inferred from the signature: no varargs or
@@ -2916,6 +2920,77 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         sparse_mla_jax_op.register_fake(_fake_sparse_mla_dcp)
 
+        # TPU_GLMMK_S4_ATTN_PREFETCH_UV: a second op for the in-kernel-merge
+        # buckets whose caller (mla_attention_op under TPU_FUSED_UV_OPROJ) asks
+        # the kernel to also prefetch this rank's o_proj rows `w` [n*k, n_out]
+        # and W_UV [heads, latent, v] into VMEM. It returns them after the
+        # merged latent, in kernel order (w_res, wuv_res). Registered only with
+        # the flag on and the in-kernel merge.
+        sparse_mla_pfw_jax_op = None
+        if fused_merge and envs.TPU_GLMMK_S4_ATTN_PREFETCH_UV:
+
+            def sparse_mla_attention_core_tpu_dcp_qrope_rank_lane_pfw(
+                kv_cache_nope: jax.Array,
+                kv_cache_rope: jax.Array,
+                ql_nope: jax.Array,
+                q_pe: jax.Array,
+                kv_c_normed: jax.Array,
+                k_pe: jax.Array,
+                local_topk_indices: jax.Array,
+                seq_lens: jax.Array,
+                block_tables: jax.Array,
+                query_start_loc: jax.Array,
+                request_distribution: jax.Array,
+                rope_table: jax.Array,
+                rank_ids: jax.Array,
+                lane_ids: jax.Array,
+                pf_w: jax.Array,  # o_proj weight [n*k, n_out], rows sharded
+                pf_w_uv: jax.Array,  # W_UV [heads, latent, v], heads sharded
+            ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+                return _sparse_mla_attention_dcp_run(
+                    kv_cache_nope,
+                    kv_cache_rope,
+                    ql_nope,
+                    q_pe,
+                    kv_c_normed,
+                    k_pe,
+                    local_topk_indices,
+                    seq_lens,
+                    block_tables,
+                    query_start_loc,
+                    request_distribution,
+                    rope_table,
+                    rank_ids,
+                    lane_ids,
+                    prefetch_uv=(pf_w, pf_w_uv),
+                )
+
+            pf_specs = (P(DCP_AXIS_NAME, None), P(DCP_AXIS_NAME, None, None))
+            sparse_mla_pfw_jax_op = pcp_streaming_jax_op(
+                op_name + "_pfw",
+                sparse_mla_attention_core_tpu_dcp_qrope_rank_lane_pfw,
+                donate_argnums=(0, 1),
+                mesh=mesh,
+                input_partition_specs=input_specs + pf_specs,
+                output_partition_specs=output_specs + pf_specs,
+            )
+
+            def _fake_sparse_mla_dcp_pfw(
+                kv_cache_nope, kv_cache_rope, ql_nope, *rest, **kwargs
+            ):
+                pf_w, pf_w_uv = rest[-2:]
+                return (
+                    *_fake_sparse_mla_dcp(
+                        kv_cache_nope, kv_cache_rope, ql_nope, *rest[:-2], **kwargs
+                    ),
+                    pf_w.new_empty(pf_w.shape),
+                    pf_w_uv.new_empty(pf_w_uv.shape),
+                )
+
+            sparse_mla_pfw_jax_op.register_fake(_fake_sparse_mla_dcp_pfw)
+            # forward reads this to route a prefetch_uv call to the _pfw op.
+            layer._uv_prefetch_armed = True
+
         def sparse_mla_dcp_impl(
             kv_cache: tuple[torch.Tensor, torch.Tensor],
             ql_nope: torch.Tensor,
@@ -2928,10 +3003,15 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             query_start_loc: torch.Tensor,
             request_distribution: torch.Tensor,
             *rope_table: torch.Tensor,
+            prefetch_uv: tuple[torch.Tensor, torch.Tensor] | None = None,
         ) -> Any:
             assert len(rope_table) == int(q_rope), "rope table iff q_rope"
+            assert prefetch_uv is None or sparse_mla_pfw_jax_op is not None, (
+                "prefetch_uv needs the _pfw op (TPU_GLMMK_S4_ATTN_PREFETCH_UV)"
+            )
             nope_cache, rope_cache = kv_cache
-            results = sparse_mla_jax_op(
+            jax_op = sparse_mla_jax_op if prefetch_uv is None else sparse_mla_pfw_jax_op
+            results = jax_op(
                 nope_cache,
                 rope_cache,
                 ql_nope,
@@ -2946,10 +3026,13 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 *rope_table,
                 *(() if rank_tensor is None else (rank_tensor,)),
                 *(() if lane_tensor is None else (lane_tensor,)),
+                *(() if prefetch_uv is None else tuple(prefetch_uv)),
             )
             new_nope, new_rope = results[:2]
             nope_cache.copy_(new_nope)
             rope_cache.copy_(new_rope)
+            if fused_merge and prefetch_uv is not None:
+                return results[2], results[3], results[4]  # merged, w_res, wuv_res
             if fused_merge:
                 return results[2]  # merged [T, L, V]
             if fused_exchange:
@@ -3003,6 +3086,10 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         topk_indices = kwargs.get("topk_indices")
         q_dcp_replicated = kwargs.get("q_dcp_replicated")
         ql_nope_absorbed = kwargs.get("ql_nope_absorbed")
+        # TPU_GLMMK_S4_ATTN_PREFETCH_UV: set only when the fused-merge op also
+        # returned (w_res, wuv_res); otherwise forward returns one tensor and
+        # the caller runs the W_UV + o_proj op on HBM weights.
+        pf_res = None
         use_qrep = uses_query_replication(self, q_dcp_replicated, topk_indices)
         q_rope_table: list[torch.Tensor] = []
         # TPU_DCP_MLA_TOKEN_SPLIT: q is this lane's tokens in every head.
@@ -3183,6 +3270,18 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                     ):
                         # TPU_MLA_FUSED_SMALL_A2A: the kernel also runs the
                         # small all-to-all and the op unpacks; only the merge.
+                        # TPU_GLMMK_S4_ATTN_PREFETCH_UV: the _pfw op on the
+                        # buckets that merge in the kernel.
+                        pf_uv = kwargs.get("prefetch_uv")
+                        pf_kwargs = (
+                            {"prefetch_uv": pf_uv}
+                            if pf_uv is not None
+                            and envs.TPU_MLA_FUSED_SMALL_A2A_MERGE
+                            and getattr(layer, "_uv_prefetch_armed", False)
+                            and ql_nope_dcp.shape[0]
+                            <= envs.TPU_MLA_FUSED_SMALL_A2A_MERGE_MAX_TOKENS
+                            else {}
+                        )
                         fused_out = fused_op(
                             kv_cache,
                             ql_nope_dcp,
@@ -3195,8 +3294,12 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                             attn_metadata.query_start_loc,
                             attn_metadata.request_distribution,
                             *q_rope_table,
+                            **pf_kwargs,
                         )
-                        if envs.TPU_MLA_FUSED_SMALL_A2A_MERGE:
+                        if pf_kwargs:
+                            outputs, pf_w_res, pf_wuv_res = fused_out
+                            pf_res = (pf_w_res, pf_wuv_res)
+                        elif envs.TPU_MLA_FUSED_SMALL_A2A_MERGE:
                             outputs = fused_out  # merged in the kernel
                         else:
                             o_recv, l_recv = fused_out
@@ -3451,6 +3554,10 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         if output is not None and outputs is not output:
             output.copy_(outputs)
 
+        if pf_res is not None:
+            # TPU_GLMMK_S4_ATTN_PREFETCH_UV: (latent, w_res, wuv_res) in kernel
+            # order; mla_attention_op unpacks it.
+            return (outputs, *pf_res)
         return outputs
 
     def forward_mha(

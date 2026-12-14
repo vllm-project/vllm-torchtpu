@@ -2146,6 +2146,10 @@ def _attention_kernel(
     out_in: bool = False,
     send_exchange: tuple | None = None,
     recv_in: bool = False,
+    # TPU_GLMMK_S4_ATTN_PREFETCH_UV: the refs of the next op's weight prefetch
+    # (layer index SMEM, o_proj stack HBM, W_UV HBM, the two VMEM outputs, two
+    # DMA semaphores). None: no prefetch.
+    pf_refs: tuple | None = None,
 ):
     # Fused exchange (`send_exchange` = (axis, lane_axis or None), with the
     # send layout on a one-step grid; TPU_MLA_FUSED_SMALL_A2A, see
@@ -4220,6 +4224,26 @@ def _attention_kernel(
         if fault == "send_xchg_entry_wait":
             pl.semaphore_wait(pltpu.get_barrier_semaphore(), send_world)
 
+    pf_copies = None
+    if pf_refs is not None:
+        # TPU_GLMMK_S4_ATTN_PREFETCH_UV: stream the next op's static weights
+        # (this layer's o_proj rows and W_UV) HBM -> VMEM outputs under the
+        # attention call. Started at grid step 0 beside the exchange signal;
+        # waited at is_last after the merge. Bytes only.
+        pf_idx_ref, pf_w_hbm, pf_uv_hbm, pf_w_res, pf_uv_res, pf_sems = pf_refs
+
+        def pf_copies():
+            s = pf_idx_ref[0]
+            return (
+                pltpu.make_async_copy(pf_w_hbm.at[s], pf_w_res, pf_sems.at[0]),
+                pltpu.make_async_copy(pf_uv_hbm, pf_uv_res, pf_sems.at[1]),
+            )
+
+        @pl.when(pl.program_id(0) == 0)
+        def _pf_start():
+            for c in pf_copies():
+                c.start()
+
     if lse_fill:
         pl.when(has_work)(process)
     else:
@@ -4264,6 +4288,13 @@ def _attention_kernel(
 
     if send and not xchg:
         pl.when(is_last)(lambda: send_words_copy().wait())
+
+    if pf_copies is not None:
+
+        @pl.when(is_last)
+        def _pf_wait():
+            for c in pf_copies():
+                c.wait()
 
     ### ------- Kernel end ------- ###
 
@@ -4455,6 +4486,7 @@ def sparse_ragged_paged_attention(
     out_vmem: int = 0,
     q_vmem: bool = False,
     gather_window_cache: bool = False,
+    prefetch_uv: tuple | None = None,
 ) -> jax.Array | tuple[jax.Array, ...]:
     """MLA Ragged paged attention that supports mixed prefill and decode.
 
@@ -4683,7 +4715,12 @@ def sparse_ragged_paged_attention(
     Returns:
       The output of attention, or `(output, lse)` when `return_lse` is set.
       `lse` is f32[max_num_tokens, actual_num_q_heads]. With `kv_write`, the
-      updated `(cache_kv_nope, cache_kv_rope)` follow.
+      updated `(cache_kv_nope, cache_kv_rope)` follow. With `prefetch_uv`
+      (TPU_GLMMK_S4_ATTN_PREFETCH_UV: `(layer_idx, o_proj stack, W_UV)`;
+      send_world only),
+      the 2 VMEM-resident weight arrays `(w_res, wuv_res)` come last, after
+      the caches when `kv_write` is set:
+      `(out, lse, [cache_kv_nope, cache_kv_rope,] w_res, wuv_res)`.
     """
     if cache_layout not in (TENSORCORE_CACHE_LAYOUT, SPARSECORE_CACHE_LAYOUT):
         raise ValueError(
@@ -5214,6 +5251,16 @@ def sparse_ragged_paged_attention(
         and not piece_rows
     )
     out_vmem = out_vmem if out_vmem_applies else 0
+    if prefetch_uv is not None and not (
+        send_exchange is not None and send_world and return_lse and not piece_rows
+    ):
+        # kv_write is allowed (TPU_MLA_KV_WRITE_IN_GATHER): its cache writes
+        # ride the SparseCore gather, a separate call ahead of the attention
+        # call, so the weight stream's two outputs and DMA semaphores are
+        # disjoint from the caches.
+        raise ValueError(
+            "prefetch_uv needs the fused DCP exchange, return_lse and no merge pieces"
+        )
     if out_pieces_fault not in (None, "swap"):
         raise ValueError(f"unknown out_pieces_fault {out_pieces_fault}")
     piece_outs: list[jax.Array] = []
@@ -5324,6 +5371,7 @@ def sparse_ragged_paged_attention(
     chunks_per_piece = max(1, piece_rows // gather_and_attention_chunk_size)
 
     prev_out = None
+    pf_out: tuple = ()  # TPU_GLMMK_S4_ATTN_PREFETCH_UV: (w_res, wuv_res)
     for i in range(num_chunks):
         start_pos = i * gather_and_attention_chunk_size
         out_piece = None
@@ -5353,7 +5401,20 @@ def sparse_ragged_paged_attention(
             # incumbent's order -- the merge's chunk order -- by handing call
             # i its (read-only) q through a barrier with call i-1's output.
             extra["q_in"], _ = lax.optimization_barrier((q, prev_out))
-        result = run_chunk(i, piece_lse, **extra)
+        if prefetch_uv is not None and i == num_chunks - 1:
+            # TPU_GLMMK_S4_ATTN_PREFETCH_UV: the last chunk's call carries the
+            # weight prefetch and returns its two VMEM arrays after (o, words).
+            # With kv_write the chunk returns ([o, words, w_res, wuv_res],
+            # caches): peel the weights off and keep the caches for below.
+            result = run_chunk(i, piece_lse, prefetch_uv=prefetch_uv, **extra)
+            if kv_write is not None:
+                pf_out = tuple(result[0][2:4])
+                result = (result[0][:2], result[1])
+            else:
+                pf_out = tuple(result[2:4])
+                result = result[:2]
+        else:
+            result = run_chunk(i, piece_lse, **extra)
         prev_out = result[0]
         if kv_write is not None:
             result, (cache_kv_nope, cache_kv_rope) = result
@@ -5383,6 +5444,11 @@ def sparse_ragged_paged_attention(
         lse = cast(jax.Array, lse)
         if send_world:
             # `lse` is the send buffer; `out` was not written.
+            if prefetch_uv is not None:
+                # + (w_res fp8 [k, n], wuv_res [H, latent, v]),
+                # after the kv_write caches when kv_write is set:
+                # (out, lse, [cache_kv_nope, cache_kv_rope,] w_res, wuv_res).
+                return out, lse, *caches, *pf_out
             return out, lse, *caches
         if lse_lane_dense:
             return out, lse[:, :actual_num_q_heads], *caches
@@ -5538,6 +5604,7 @@ def sparse_attention_chunk(
     out_vmem: int = 0,
     q_vmem: bool = False,
     gather_window_cache: bool = False,
+    prefetch_uv: tuple | None = None,
 ):
     """Gathers and attends query rows `[start_pos, min(end_pos, token_end))`.
 
@@ -6031,9 +6098,14 @@ def sparse_attention_chunk(
                 body_levers=tuple(group_levers),
             )
 
-            def kernel_body(kv_lens_ref, bounds_ref, sem_ids_ref, tab_ref, *rest):
+            def kernel_body(kv_lens_ref, bounds_ref, sem_ids_ref, tab_ref, *rest, **kw):
                 return group_body(
-                    kv_lens_ref, bounds_ref, sem_ids_ref, *rest, group_tab_ref=tab_ref
+                    kv_lens_ref,
+                    bounds_ref,
+                    sem_ids_ref,
+                    *rest,
+                    group_tab_ref=tab_ref,
+                    **kw,
                 )
 
         scope_name = (
@@ -6044,6 +6116,8 @@ def sparse_attention_chunk(
             scope_name += f"-capw_{capped_windows}"
         if send_exchange is not None:
             scope_name += "-xa2a"
+        if prefetch_uv is not None:
+            scope_name += "-pfw"
         if out_vmem:
             scope_name += "-ov-qv" if q_vmem else "-ov"
         num_prefetch = len(scalar_prefetches)
@@ -6067,6 +6141,44 @@ def sparse_attention_chunk(
             out_vmem_outputs = [
                 pltpu.VMEM((out_rows, num_q_heads, out_head_dim), q_arg.dtype),
                 pltpu.VMEM(lse_shape, jnp.float32),
+            ]
+        # TPU_GLMMK_S4_ATTN_PREFETCH_UV: 3 extra inputs
+        # (layer idx SMEM, o_proj stack HBM, W_UV HBM), 2 extra outputs placed
+        # in VMEM (the out_vmem precedent above: refs typed HBM, the kernel
+        # only DMAs into them) and 2 DMA sems. All appended last, so every
+        # existing operand index / alias is unchanged. The wrapper hands the
+        # appended refs to the kernel as `pf_refs`.
+        pf_out_shapes = []
+        if prefetch_uv is not None:
+            pf_idx, pf_w_stack, pf_w_uv = prefetch_uv
+            assert return_lse and isinstance(out_specs, list)
+            n_ins = num_prefetch + len(in_specs)
+            n_outs = len(out_specs)
+            pf_base_body = kernel_body
+
+            def kernel_body(*args):
+                o0 = n_ins + 3
+                o1 = o0 + n_outs
+                pf = (*args[n_ins:o0], *args[o1 : o1 + 2], args[-1])
+                return pf_base_body(
+                    *args[:n_ins], *args[o0:o1], *args[o1 + 2 : -1], pf_refs=pf
+                )
+
+            in_specs = [
+                *in_specs,
+                pl.BlockSpec(memory_space=pltpu.SMEM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ]
+            out_specs = [
+                *out_specs,
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ]
+            scratch_shapes = [*scratch_shapes, pltpu.SemaphoreType.DMA((2,))]
+            pf_out_shapes = [
+                pltpu.VMEM(tuple(pf_w_stack.shape[1:]), pf_w_stack.dtype),
+                pltpu.VMEM(tuple(pf_w_uv.shape), pf_w_uv.dtype),
             ]
         kernel = jax.named_scope(scope_name)(
             pl.pallas_call(
@@ -6147,6 +6259,7 @@ def sparse_attention_chunk(
                         if send_world
                         else jax.ShapeDtypeStruct(shape=lse_shape, dtype=jnp.float32),
                     ]
+                    + pf_out_shapes
                     if return_lse
                     else jax.ShapeDtypeStruct(
                         shape=(out_rows, num_q_heads, out_head_dim),
@@ -6215,6 +6328,14 @@ def sparse_attention_chunk(
             operands = [
                 x if r in unpinned else pltpu.with_memory_space_constraint(x, pltpu.HBM)
                 for x, r in zip(operands, roles)
+            ]
+        if prefetch_uv is not None:
+            # Pinned to HBM like uv_oproj pins them today (so XLA adds no
+            # copy of its own); the kernel streams the bytes itself.
+            operands += [
+                pf_idx,
+                pltpu.with_memory_space_constraint(pf_w_stack, pltpu.HBM),
+                pltpu.with_memory_space_constraint(pf_w_uv, pltpu.HBM),
             ]
         return kernel(*scalar_prefetches, *operands)
 

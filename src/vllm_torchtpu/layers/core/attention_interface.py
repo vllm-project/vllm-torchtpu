@@ -1406,6 +1406,7 @@ def sparse_mla_attention_dcp(
     fused_merge: bool = False,
     merge_pieces: bool = True,
     lane_split: bool = False,
+    prefetch_uv: tuple | None = None,
 ) -> tuple[jax.Array, ...]:
     """Sparse MLA attention over a DCP position-sharded latent cache.
 
@@ -1576,6 +1577,27 @@ def sparse_mla_attention_dcp(
                 P(dcp_axis_name, None, None),  # received partials
                 P(dcp_axis_name, None),  # received lse
             )
+    # TPU_GLMMK_S4_ATTN_PREFETCH_UV (None: no prefetch): the merge-mode decode
+    # bucket's kernel also streams this layer's o_proj rows and W_UV into VMEM
+    # under the exchange and returns them after `merged`, in the kernel's order
+    # (w_res, wuv_res). `prefetch_uv` = (w [n*k, n_out], w_uv [heads, latent,
+    # v]), both sharded on dim 0 like the fused W_UV + o_proj op's inputs. The
+    # DCP mesh is (dcp_lane, dcp); with a lane axis of size 1 P(dcp, ...) is the
+    # single-axis layout, a larger lane axis would replicate TP-sharded rows.
+    if prefetch_uv is not None:
+        if not (
+            fused_exchange
+            and fused_merge
+            and (lane_axis is None or mesh.shape[lane_axis] == 1)
+        ):
+            raise ValueError(
+                "prefetch_uv needs fused_exchange, fused_merge and no lane axis"
+                " of size > 1"
+            )
+        out_specs = out_specs + (
+            P(dcp_axis_name, None),  # w_res: this core's o_proj rows [k, n_out]
+            P(dcp_axis_name, None, None),  # wuv_res: [heads_loc, latent, v]
+        )
     dequant_scale = float(k_scale) if k_scale is not None else 1.0
     # One cache_layout below governs both caches, so they must agree.
     if nope_spec.layout is not rope_spec.layout:
@@ -1600,6 +1622,12 @@ def sparse_mla_attention_dcp(
         request_distribution_,
         *extra_,
     ):
+        pf_ops = None
+        if prefetch_uv is not None:
+            # TPU_GLMMK_S4_ATTN_PREFETCH_UV: the two weights ride last, after
+            # the rank / lane operands; peel them first so `extra_[-1]` stays
+            # the lane below.
+            pf_ops, extra_ = extra_[-2:], extra_[:-2]
         # Trailing operands, in order: the q rope table (TPU_MLA_DECODE_PROLOGUE),
         # then this shard's DCP rank (TPU_DCP_RANK_OPERAND), then its lane
         # (TPU_MLA_FUSED_SMALL_A2A).
@@ -1749,6 +1777,17 @@ def sparse_mla_attention_dcp(
                         # The real-token count: the kernel's unpack mask.
                         peer.append(query_start_loc_[-1].astype(jnp.int32))
                     split_kwargs["send_peer"] = jnp.stack(peer)
+                    if pf_ops is not None:
+                        # The torch side routes only merge-mode buckets here.
+                        # kv_write (TPU_MLA_KV_WRITE_IN_GATHER) is allowed: the
+                        # kernel returns the caches before the two weights.
+                        if not merge_here:
+                            raise ValueError("prefetch_uv needs the merge-mode bucket")
+                        split_kwargs["prefetch_uv"] = (
+                            jnp.zeros((1,), jnp.int32),  # layer 0 of a 1-stack
+                            pf_ops[0][None],  # [1, k, n_out]
+                            pf_ops[1],  # [heads_loc, latent, v]
+                        )
         else:
             q, split_kwargs = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
         chunk_kwargs = (
@@ -1886,6 +1925,13 @@ def sparse_mla_attention_dcp(
             ),
         )
         output, lse = attn[:2]
+        pf_res = ()
+        if "prefetch_uv" in split_kwargs:
+            # TPU_GLMMK_S4_ATTN_PREFETCH_UV: (w_res, wuv_res) come last, after
+            # (o, words) and the caches with kv_write: (out, lse,
+            # [cache_kv_nope, cache_kv_rope,] w_res, wuv_res).
+            pf_res = tuple(attn[-2:])
+            attn = attn[:-2]
         if kv_write is not None:
             kv_cache_nope, kv_cache_rope = attn[2:]
         if fused_exchange:
@@ -1906,6 +1952,7 @@ def sparse_mla_attention_dcp(
                     kv_cache_nope,
                     kv_cache_rope,
                     merged.reshape(num_tokens, per, -1),
+                    *pf_res,
                 )
             if fused_merge:
                 # Above MERGE_MAX_TOKENS: `lse` is the receive buffer; the unpack
@@ -1958,6 +2005,11 @@ def sparse_mla_attention_dcp(
     if fused_exchange or lane_split:
         rank_args = rank_args + (dcp_lane_ids,)
         in_specs = in_specs + (P(dcp_axis_name),)
+    if prefetch_uv is not None:
+        # The prefetched weights ride last, after the lane (peeled first in
+        # `_local`).
+        rank_args = rank_args + tuple(prefetch_uv)
+        in_specs = in_specs + (P(dcp_axis_name, None), P(dcp_axis_name, None, None))
     return jax.jit(
         shard_map.shard_map(
             _local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_rep=False
