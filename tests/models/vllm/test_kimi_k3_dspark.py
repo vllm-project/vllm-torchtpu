@@ -27,8 +27,16 @@ def test_k3_dspark_draft_keeps_its_architecture():
     """vLLM's DSpark config takes a draft whose model declares no speculator
     config class for DeepSeek-V4's in-target draft and rewrites it to
     DSparkDraftModel, which cannot build from the K3 draft's config."""
-    register_models()
-    assert ModelRegistry.models["K3DSparkModel"].load_model_cls() is K3DSparkForCausalLM
+    previous = ModelRegistry.models.get("K3DSparkModel")
+    try:
+        register_models()
+        registered = ModelRegistry.models["K3DSparkModel"]
+        assert registered.load_model_cls() is K3DSparkForCausalLM
+    finally:
+        if previous is None:
+            ModelRegistry.models.pop("K3DSparkModel", None)
+        else:
+            ModelRegistry.models["K3DSparkModel"] = previous
     # What the registry reports for the class, as ModelConfig reads it.
     info = _ModelInfo.from_model_cls(K3DSparkForCausalLM)
     assert info.speculator_config_class == (
