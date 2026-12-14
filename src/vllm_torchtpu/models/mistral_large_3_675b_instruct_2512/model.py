@@ -15,7 +15,8 @@
 
 vLLM converts the checkpoint's params.json (--config-format mistral) to
 a DeepSeek-V3 config and builds MistralLarge3ForCausalLM from it; the TPU
-layers come from the shared adapters (MLA attention, NVFP4 linear and MoE).
+layers come from the shared adapters (MLA attention, NVFP4 linear and MoE),
+with the compressed-tensors NVFP4 methods in adapter/quantization/ (see patch.py).
 Nothing here imports experimental/.
 """
 

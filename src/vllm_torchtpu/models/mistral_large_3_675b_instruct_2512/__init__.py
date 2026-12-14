@@ -11,4 +11,33 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Mistral Large 3 675B Instruct 2512 on vllm-torchtpu (see README.md)."""
+"""Mistral Large 3 675B Instruct 2512 on vllm-torchtpu (see README.md).
+
+Import-free: vLLM registers `MistralLarge3ForCausalLM` itself, and `patch.py`
+installs the compressed-tensors NVFP4 methods when that architecture loads.
+"""
+
+# The NVFP4 patch, declared here so the directory owns its registration.
+_PATCH_TARGET = (
+    "vllm_torchtpu.models.mistral_large_3_675b_instruct_2512.patch:"
+    "maybe_patch_mistral_large_3"
+)
+
+
+def register() -> None:
+    """Add `patch.py`'s callback to the TPU patch registry, once per process.
+
+    It runs at plugin load, before the `platform_activation` and `model_load`
+    stages that apply it; `patch_registry` imports only the standard library.
+    """
+    from vllm_torchtpu import patch_registry
+
+    if any(p.target == _PATCH_TARGET for p in patch_registry.PATCHES):
+        return
+    patch = patch_registry.Patch(
+        _PATCH_TARGET, ("platform_activation", "model_load"), model_config=True
+    )
+    # `apply()` reads the module's PATCHES on every call. The shared literal is
+    # inferred as a fixed-length tuple, hence the ignore.
+    patches = (*patch_registry.PATCHES, patch)
+    patch_registry.PATCHES = patches  # pyrefly: ignore[bad-assignment]

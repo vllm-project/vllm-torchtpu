@@ -31,6 +31,13 @@ Text only, on a tpu7x 2x2x2 slice (16 devices), plan `tp16_ep16`
 
 ## Layout
 
+- `adapter/quantization/`: the compressed-tensors NVFP4 linear and MoE
+  methods. They register the checkpoint's NVFP4 tensors under their
+  compressed-tensors names and hand the layers to the shared TPU NVFP4 path.
+  `selection.py` wraps the shared method selection to route NVFP4 layers to
+  them. Under `adapter/` so this source is in the TPU compile-cache key.
+- `patch.py`: when this architecture loads, installs `selection.py`'s
+  wrappers; `register()` in `__init__.py` adds it to the patch registry.
 - `variants.py`, `plans.py`: the supported variant and parallel plans, each
   plan pinned by a snapshot under `validation/plan_snapshots/`.
 - `experimental/`: a sandbox nothing outside it imports, for candidate
