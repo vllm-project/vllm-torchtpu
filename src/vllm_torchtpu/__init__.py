@@ -1373,19 +1373,12 @@ def _is_raiden_glm_producer(kv_transfer_config) -> bool:
     return raiden.get("kv_role") == "kv_producer"
 
 
-def _is_raiden_glm_dcp_identity_producer(kv_transfer_config) -> bool:
-    """A Raiden GLM producer (`_is_raiden_glm_producer`) under
-    TPU_RAIDEN_GLM_DCP_IDENTITY."""
-    return bool(envs.TPU_RAIDEN_GLM_DCP_IDENTITY) and _is_raiden_glm_producer(
-        kv_transfer_config
-    )
-
-
 def _fine_prefix_hashes_safe(kv_transfer_config) -> bool:
     """Whether this connector config tolerates sub-block (fine) block hashes.
 
-    A Raiden GLM producer reads none: it ships pages by block id, whole under
-    the DCP identity transfer and from a PP x DCP stage. A TPUMultiConnector
+    A Raiden GLM producer reads none: it ships whole pages by block id (under
+    the DCP identity transfer, from a PP x DCP stage, and from a TP1 pipeline
+    stage). A TPUMultiConnector
     child is resolved against its own config, and a Raiden CPU offload tier
     always takes the fine unit there (`_patch_vllm_offloading_config_build`),
     so the engine, which sees the parent, must take it too. Otherwise the

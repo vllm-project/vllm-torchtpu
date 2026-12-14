@@ -364,6 +364,22 @@ def test_raiden_glm_producer_and_its_offload_tier_agree_on_the_hash_unit(
     assert engine == offload_tier == (LOGICAL_BLOCK, UNIT)
 
 
+@pytest.mark.parametrize("identity", ["0", "1"])
+def test_a_standalone_raiden_glm_producer_takes_the_fine_hash_unit(
+    monkeypatch, identity
+):
+    """A plain TPURaidenConnector producer, without a TPUMultiConnector around
+    it, reads no block hashes either."""
+    monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+    monkeypatch.setenv("TPU_RAIDEN_GLM_ADMISSION", "1")
+    monkeypatch.setenv("TPU_RAIDEN_GLM_DCP_IDENTITY", identity)
+    mla = _kv_cache_config(_mla_spec())
+    assert _resolve(mla, _raiden_pd_config(connector="TPURaidenConnector")) == (
+        LOGICAL_BLOCK,
+        UNIT,
+    )
+
+
 def test_raiden_hash_unit_stays_coarse_off_glm_admission_or_on_a_consumer(
     monkeypatch,
 ):
