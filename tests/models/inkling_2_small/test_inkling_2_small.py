@@ -196,9 +196,6 @@ def test_conv_state_shape_at_tp16(tmp_path):
     )
 
 
-# --- Checkpoint layout and loading -------------------------------------------
-
-
 def test_fp8_kv_token_takes_the_bytes_of_a_bf16_one_at_tp16():
     """One KV head per rank: K and V are 2 rows, padded to the packing (2 for
     bf16, 4 for e4m3), so an fp8 cache saves no bytes at this layout."""
@@ -208,6 +205,9 @@ def test_fp8_kv_token_takes_the_bytes_of_a_bf16_one_at_tp16():
         return math.prod(shape) * jnp.dtype(dtype).itemsize
 
     assert token_bytes(jnp.float8_e4m3fn) == token_bytes(jnp.bfloat16) == 512
+
+
+# --- Checkpoint layout and loading -------------------------------------------
 
 
 def test_reference_layout_is_the_released_checkpoint():
@@ -300,8 +300,8 @@ def test_every_layer_gets_its_own_kv_cache_and_conv_state(
 ):
     """At TP16 the runner's KV-cache spec (on a tpu7x runner) has 48 attention
     caches (40 with a 1024-token window, 8 full; one KV head each) and 48
-    conv-state slots, each under its layer's index. With one KV head per rank
-    an fp8 page holds as many bytes as a bf16 one: K and V pad to the packing."""
+    conv-state slots, each under its layer's index, in either cache dtype (the
+    bytes per token: test_fp8_kv_token_takes_the_bytes_of_a_bf16_one_at_tp16)."""
     _, vllm_config = build_model(
         RELEASED_TEXT_CONFIG, RELEASED_MXFP8_LAYERS, device="meta", tp=16
     )
