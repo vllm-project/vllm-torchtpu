@@ -297,29 +297,83 @@ def test_vha_mixes_heads_like_reference(monkeypatch, request):
     torch.testing.assert_close(vha(o), torch.matmul(mix, o), atol=1e-5, rtol=1e-5)
 
 
-def test_config_hook_serves_fp8_mxfp4_with_dsv4_quant_config():
+def test_config_hook_serves_fp8_mxfp4_with_dsv4_quant_config(monkeypatch):
     from types import SimpleNamespace
 
+    from vllm_torchtpu.models.ernie55.adapter import quantization
     from vllm_torchtpu.models.ernie55.config import _serve_with_dsv4_quant_config
 
+    registered = []
+    monkeypatch.setattr(quantization, "register", lambda: registered.append(True))
     hf_config = Ernie5_5Config(**json.loads(json.dumps(_CONFIG)))
     model_config = SimpleNamespace(hf_config=hf_config, quantization="fp8")
     _serve_with_dsv4_quant_config(model_config)
-    assert model_config.quantization == "deepseek_v4_fp8"
-    assert hf_config.quantization_config["quant_method"] == "deepseek_v4_fp8"
+    assert registered == [True]
+    assert model_config.quantization == quantization.ERNIE55_FP8
+    assert hf_config.quantization_config["quant_method"] == quantization.ERNIE55_FP8
     assert hf_config.quantization_config["weight_block_size"] == [128, 128]
-    from vllm_torchtpu.layers.adapter.quantization.deepseek_v4_fp8 import (
-        VllmDeepseekV4Fp8Config,
+    quant_config = quantization.Ernie55Fp8Config.from_config(
+        hf_config.quantization_config
     )
+    assert isinstance(quant_config, quantization.Ernie55Fp8Config)
 
-    for key in (
-        VllmDeepseekV4Fp8Config.KEEP_EXPERT_BLOCKS_KEY,
-        VllmDeepseekV4Fp8Config.KEEP_LINEAR_BLOCKS_KEY,
-    ):
-        assert hf_config.quantization_config[key] is True
-    quant_config = VllmDeepseekV4Fp8Config.from_config(hf_config.quantization_config)
-    assert quant_config.keep_expert_checkpoint_blocks
-    assert quant_config.keep_linear_checkpoint_blocks
+
+def test_register_adds_patch_callbacks_once(monkeypatch):
+    import importlib
+
+    from vllm_torchtpu import patch_registry
+    from vllm_torchtpu.models import ernie55
+
+    monkeypatch.setattr(patch_registry, "PATCHES", patch_registry.PATCHES)
+    before = len(patch_registry.PATCHES)
+    ernie55.register()
+    ernie55.register()
+    added = patch_registry.PATCHES[before:]
+    assert [(p.target.split(":")[1], p.stages, p.model_config) for p in added] == [
+        ("register_hf_config", ("pre_register",), False),
+        ("maybe_patch_ernie55", ("platform_activation", "model_load"), True),
+    ]
+    for p in added:
+        module, name = p.target.split(":")
+        assert callable(getattr(importlib.import_module(module), name))
+
+
+def test_patch_installs_only_for_ernie55(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.kernels.deepseek_v4.compress_and_store import (
+        kernel as compress_kernel,
+    )
+    from vllm_torchtpu.kernels.mla.sparse import native_sc_gather
+    from vllm_torchtpu.layers.adapter.quantization import fp8
+    from vllm_torchtpu.models.ernie55 import patch
+    from vllm_torchtpu.models.ernie55.adapter import quantization
+    from vllm_torchtpu.models.ernie55.config import ARCHITECTURE
+
+    shared = {
+        (compress_kernel, "compress_norm_rope_store"),
+        (native_sc_gather, "dsa_gather_native_sc"),
+        (fp8, "_process_fp8_linear_weights"),
+    }
+    for module, name in shared:  # restored after the test
+        monkeypatch.setattr(module, name, getattr(module, name))
+    registered = []
+    monkeypatch.setattr(quantization, "register", lambda: registered.append(True))
+    originals = {key: getattr(*key) for key in shared}
+
+    for model_config in (None, SimpleNamespace(architectures=["Qwen2ForCausalLM"])):
+        assert patch.maybe_patch_ernie55(model_config) is False
+    assert not registered
+    assert all(getattr(*key) is fn for key, fn in originals.items())
+
+    ernie = SimpleNamespace(architectures=[ARCHITECTURE])
+    assert patch.maybe_patch_ernie55(ernie) is None
+    assert registered == [True]
+    assert all(getattr(*key) is not fn for key, fn in originals.items())
+    assert all(
+        getattr(*key).__module__.startswith("vllm_torchtpu.models.ernie55.")
+        for key in shared
+    )
 
 
 def test_hca_inverse_rope_undoes_interleaved_rope():

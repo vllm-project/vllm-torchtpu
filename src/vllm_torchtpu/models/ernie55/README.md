@@ -28,6 +28,9 @@ FlashIndexer gates are not served. No chat template ships with the checkpoint
 | `loading.py` | checkpoint name mapping, FP8 dequantization of BF16-built layers |
 | `hf_config.py` | the HF config class (`AutoConfig` registration) |
 | `config.py` | the config hook: unsupported settings, quant config, KV layout |
+| `adapter/quantization.py` | the quant config: FP8 linears and MXFP4 experts at the checkpoint's blocks |
+| `kernels/` | variants of shared kernels: SMEM-sized compressor calls, the fitted SparseCore gather, sparse MLA with sinks, fixed-scale FP4 |
+| `patch.py` | patch-registry callbacks: HF config registration, routing to `kernels/` and `adapter/` |
 | `validation/capture.py` | opt-in boundary-tensor capture for float64 parity |
 
 Parity capture (forces eager mode):

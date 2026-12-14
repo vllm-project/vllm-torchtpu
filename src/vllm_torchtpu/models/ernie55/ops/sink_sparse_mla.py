@@ -28,7 +28,7 @@ import torch
 from torch.tpu import pallas
 
 from vllm_torchtpu.layers.adapter.attention import sparse_mla_sc_gather_ring
-from vllm_torchtpu.layers.core.attention_interface import sparse_mla_attention
+from vllm_torchtpu.models.ernie55.kernels.sparse_mla_sinks import sparse_mla_attention
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
 )

@@ -23,6 +23,9 @@ The HCA layers run DeepSeek-V4's attention, which reads ``layer_types`` and
 
 from typing import Any
 
+# vllm.config before the module-level registration below: importing vLLM's
+# arch-config convertors first is a circular import.
+import vllm.config  # noqa: F401
 from transformers import PretrainedConfig
 
 from vllm_torchtpu.logger import init_logger
@@ -260,3 +263,8 @@ def register_ernie55_config() -> bool:
         registered.__qualname__,
     )
     return False
+
+
+# At import too: a spawned engine core or worker imports this module when it
+# unpickles the config, before anything there reads the checkpoint's config.
+register_ernie55_config()
