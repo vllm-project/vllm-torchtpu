@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import functools
 import math
 import os
 import sys
@@ -1380,34 +1379,43 @@ environment_variables: dict[str, Callable[[], Any]] = {
 
 
 def __getattr__(name: str) -> Any:
-    """
-    Gets environment variables lazily.
-
-    NOTE: After enable_envs_cache() invocation (which triggered after service
-    initialization), all environment variables will be cached.
-    """
+    """Gets environment variables lazily (on every read until
+    `enable_envs_cache`)."""
     if name in environment_variables:
         return environment_variables[name]()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+_lazy_getattr = __getattr__
+# Names that `_getattr_and_keep` stored as module attributes.
+_kept: set[str] = set()
+
+
+def _getattr_and_keep(name: str) -> Any:
+    value = _lazy_getattr(name)
+    globals()[name] = value
+    _kept.add(name)
+    return value
+
+
 def enable_envs_cache() -> None:
-    """
-    Enables caching of environment variables by wrapping the module's __getattr__
-    function with functools.cache(). This improves performance by avoiding
-    repeated re-evaluation of environment variables.
-
-    NOTE: This should be called after service initialization. Once enabled,
-    environment variable values are cached and will not reflect changes to
-    os.environ until the process is restarted.
-    """
-    # Tag __getattr__ with functools.cache
+    """From now on keep each variable's value from its first read: the read
+    stores it as a module attribute, so later reads skip ``__getattr__`` and
+    later ``os.environ`` changes are not seen. Values stay lazy: an unread
+    variable is never parsed and a malformed value raises where it did.
+    Idempotent; `disable_envs_cache` undoes it."""
     global __getattr__
-    __getattr__ = functools.cache(__getattr__)
+    __getattr__ = _getattr_and_keep
 
-    # Cache all environment variables
-    for key in environment_variables:
-        __getattr__(key)
+
+def disable_envs_cache() -> None:
+    """Undo `enable_envs_cache`: restore the lazy ``__getattr__`` and drop the
+    kept values (tests)."""
+    global __getattr__
+    __getattr__ = _lazy_getattr
+    for name in _kept:
+        globals().pop(name, None)
+    _kept.clear()
 
 
 def __dir__() -> list[str]:

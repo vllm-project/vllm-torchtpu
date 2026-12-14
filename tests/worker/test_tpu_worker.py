@@ -1381,6 +1381,34 @@ def test_warmup_calls_the_megakernel_on_warmup_done_after_capture_model(
     assert events == (["capture", ("done", runner)] if with_megakernel else ["capture"])
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_warmup_caches_env_reads_last_only_when_a_model_turns_it_on(
+    monkeypatch, enabled
+):
+    from model_features_test_utils import turn_on
+
+    from vllm_torchtpu import envs
+
+    turn_on(monkeypatch, envs_freeze=enabled)
+    worker = _build_worker(_make_vllm_config())
+    calls = MagicMock()
+    worker.model_runner = MagicMock()
+    calls.attach_mock(worker.model_runner.capture_model, "capture_model")
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap") as freeze,
+        patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+        patch.object(envs, "enable_envs_cache") as enable_envs_cache,
+    ):
+        calls.attach_mock(freeze, "freeze_gc_heap")
+        calls.attach_mock(enable_envs_cache, "enable_envs_cache")
+        worker.compile_or_warm_up_model()
+    expected = [call.capture_model(), call.freeze_gc_heap()]
+    if enabled:
+        expected.append(call.enable_envs_cache())
+    assert calls.mock_calls == expected
+
+
 def test_precompile_timed_and_execute_dummy_batch_share_dynamo_trace():
     """A graph traced inside _precompile_timed is reused by an idle DP step.
 
