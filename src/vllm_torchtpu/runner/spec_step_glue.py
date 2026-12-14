@@ -18,6 +18,9 @@
 * `assemble_spec_tail` (`spec_tail_compiled`): a one-chunk verified step's
   substitution source and rejected count in one compiled program
   (`spec_tail`), warmed by `precompile_spec_tail`.
+* `substitute_fresh_ids` (`subst_fresh_ids`): fast token substitution's 1:1
+  steady-decode source as one compiled slice, warmed by
+  `precompile_subst_fresh_ids`.
 
 With every field off the runner never calls them.
 """
@@ -26,17 +29,21 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from vllm_torchtpu import model_features
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import fit_rows
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+logger = init_logger(__name__)
 
 
 def spec_tail(next_tokens, drafts, draft_lengths, rows, num_reqs, bound):
@@ -66,7 +73,35 @@ def _bucketed_drafter(runner: TPUModelRunner) -> DFlashProposer | None:
     return None
 
 
+def is_identity_substitution(
+    num_tokens: int, cur_input_indices: np.ndarray, pre_next_tokens_indices: np.ndarray
+) -> bool:
+    """Fast token substitution's 1:1 steady-decode case: input slot i takes
+    token i of the previous step's source, for every one of the `num_tokens`
+    input ids. Both the eager slice
+    (`TPUModelRunner._apply_async_token_substitution`, fast path 1) and
+    `substitute_fresh_ids` test it here."""
+    identity = np.arange(num_tokens, dtype=np.int32)
+    return (
+        len(cur_input_indices) == num_tokens
+        and np.array_equal(cur_input_indices, identity)
+        and np.array_equal(pre_next_tokens_indices, identity)
+    )
+
+
+def subst_prefix_impl(next_tokens: torch.Tensor, num_tokens: int, dtype: torch.dtype):
+    """Fast token substitution's 1:1 steady-decode source,
+    `next_tokens.flatten()[:num_tokens]`, as its own buffer
+    (`SharedFeatures.subst_fresh_ids`). The eager slice is a view of the
+    previous step's padded source, and torch_tpu re-materializes that view
+    with an `execute_as_strided` program before every compiled consumer of the
+    input ids (step inputs, target forward, draft). `clone` keeps the output
+    from aliasing the input."""
+    return next_tokens.reshape(-1)[:num_tokens].to(dtype).clone()
+
+
 spec_tail_compiled = static_shape_args_owned(tpu_compile(spec_tail))
+subst_prefix_compiled = static_shape_args_owned(tpu_compile(subst_prefix_impl))
 
 
 def assemble_spec_tail(
@@ -119,6 +154,66 @@ def assemble_spec_tail(
         num_rejected,
         {r: int(md0.draft_lengths_cpu[r]) for r in range(num_reqs)},
     )
+
+
+def substitute_fresh_ids(
+    runner: TPUModelRunner,
+    input_ids: torch.Tensor,
+    token_in_tpu_cur_input_indices: np.ndarray,
+    token_in_tpu_pre_next_tokens_indices: np.ndarray,
+) -> torch.Tensor | None:
+    """`SharedFeatures.subst_fresh_ids`: fast token substitution's 1:1
+    steady-decode source as one compiled slice. None for every other step,
+    which takes the shared substitution."""
+    n = len(input_ids)
+    pre = runner._pre_async_results
+    if not (
+        runner._fast_token_substitution
+        # The source `precompile_subst_fresh_ids` warms: what an async
+        # drafter parks.
+        and runner._is_async_drafter
+        and pre is not None
+        and pre.next_tokens_tpu is not None
+        and pre.next_tokens_tpu.device.type == "tpu"
+        and pre.next_tokens_tpu.numel() >= n
+        and is_identity_substitution(
+            n, token_in_tpu_cur_input_indices, token_in_tpu_pre_next_tokens_indices
+        )
+    ):
+        return None
+    next_src = pre.next_tokens_tpu
+    logger.info_once(
+        "subst_fresh_ids: steady-decode input ids from one compiled slice "
+        "of the parked source"
+    )
+    return subst_prefix_compiled(next_src, n, input_ids.dtype)
+
+
+def precompile_subst_fresh_ids(runner: TPUModelRunner) -> None:
+    """Warm `subst_fresh_ids` for the bounded
+    stride-(1+K) source the async drafter parks, in the sampler's dtypes.
+
+    `substitute_fresh_ids` runs only under fast token substitution (main's
+    `VLLM_TPU_FAST_TOKEN_SUBSTITUTION`, whose eager slice it replaces) and
+    with an async drafter; otherwise nothing is warmed, and without fast token
+    substitution a warning says that the field has no effect."""
+    if not runner._fast_token_substitution:
+        logger.warning_once(
+            "subst_fresh_ids is on but VLLM_TPU_FAST_TOKEN_SUBSTITUTION is "
+            "off: steady-decode substitution keeps the shared path"
+        )
+        return
+    if not runner._is_async_drafter:
+        return
+    assert runner.speculative_config is not None
+    span = runner.max_num_reqs * (1 + runner.speculative_config.num_speculative_tokens)
+    with runner._precompile_timed("subst_fresh_ids"):
+        for num_tokens in runner.num_tokens_paddings:
+            if num_tokens > span:
+                break
+            for src_dtype in (torch.int32, torch.int64):
+                src = torch.zeros(span, dtype=src_dtype).to(runner.device)
+                synchronize_tensors(subst_prefix_compiled(src, num_tokens, torch.int32))
 
 
 def precompile_spec_tail(runner: TPUModelRunner) -> None:

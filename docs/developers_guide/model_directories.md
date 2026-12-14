@@ -222,6 +222,7 @@ path it takes without the field.
 | `sampling_copies_whole` | `InputBatch._make_sampling_metadata` refreshes each 1-D device sampling buffer whole, one program per buffer (`runner/sampling_copies.py`), warmed in `capture_model`. | Six more warmed programs. Unused while `skip_device_sampling_metadata` is on. |
 | `skip_device_sampling_metadata` | `InputBatch.refresh_metadata` keeps the previous `sampling_metadata` instead of rebuilding it on every batch change; the logits processors still get the update. | A sampler that reads the device sampling metadata would see stale values. |
 | `spec_tail_compiled` | A one-chunk verified async spec-decode step builds its substitution source and rejected count in one compiled program (`spec_tail` in `runner/spec_step_glue.py`), warmed in `capture_model` for every live request count. | One-chunk steps on TPU without adaptive verification only; one warmed program per live request count on the drafting worker. |
+| `subst_fresh_ids` | Under fast token substitution, a 1:1 steady-decode substitution is one compiled slice of the parked source (`substitute_fresh_ids`) instead of an eager view. | Only with fast token substitution (`VLLM_TPU_FAST_TOKEN_SUBSTITUTION`, on main) and an async drafter; one warmed program per token bucket up to `max_num_reqs * (1 + K)` and source dtype. |
 
 ## Order and overrides
 
