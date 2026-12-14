@@ -29,11 +29,11 @@ K-major with no scales (a bf16 checkpoint with
 admitted. Arming keeps ``_shared_experts`` and ``routed_scaling_factor`` intact
 so ``VllmMoERunner.forward`` dispatches ``m <= max_tokens`` to the fused op
 (``fused_moe_decode_runner_forward``) and ``m > max_tokens`` to unmodified stock
-``MoERunner`` / ``fused_moe_gmm`` at trace time during backbone warmup,
-anchoring ``_RANK_BUFFER`` into the fallback graph so both traces match under
-``compilation.shape_variants``. Modules compiled outside warmup (such as the
-MTP drafter) skip the trace-time branch and use the op's in-op ``_gmm_layer``
-fallback above the cap.
+``MoERunner`` / ``fused_moe_gmm`` at trace time inside a warmup (the backbone
+ladder and the profile run), anchoring ``_RANK_BUFFER`` into the fallback graph
+so both traces match under ``compilation.shape_variants``. Modules compiled
+outside warmup (such as the MTP drafter) skip the trace-time branch and use the
+op's in-op ``_gmm_layer`` fallback above the cap.
 
 Two shared-expert conventions are served, each as vLLM's MoERunner computes it
 with the kernel off: a shared expert gated by sigmoid(x . w_g) (Qwen3.5,
@@ -128,14 +128,13 @@ def _gmm_layer(
     shared_gated,
     routed_scale,
 ):
-    """In-op fallback above `max_tokens` for modules compiled outside backbone
-    warmup (such as MTP drafters and `profile_run`'s throwaway HBM-profiling
-    compile, where `shape_variants` does not branch on token count): shared
-    expert + routed GMM MoE (scaled by `routed_scale`), all-reduced per rank
-    inside `shard_map`. Serving target-model steps above the cap take stock
-    `MoERunner` at trace time instead, so any minor numerical drift here only
-    affects speculative acceptance or discarded profile outputs, not serving
-    target logprobs."""
+    """In-op fallback above `max_tokens` for modules compiled outside a
+    `shape_variants` warmup (such as MTP drafters), where nothing branches on
+    the token count: shared expert + routed GMM MoE (scaled by `routed_scale`),
+    all-reduced per rank inside `shard_map`. Target-model steps above the cap,
+    in serving and in `profile_run`, take stock `MoERunner` at trace time
+    instead, so any minor numerical drift here only affects speculative
+    acceptance, not serving target logprobs."""
     routed = fused_moe_func(
         x,
         w1,

@@ -770,14 +770,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Serve eligible MoE layers (VllmMoERunner with TP experts, or EP with TP
     # attention, dp=1, pcp=1) with the fused MoE decode kernel: routed experts,
     # shared expert and all-reduce in one Pallas call
-    # (layers/adapter/fused_moe_decode.py). Armed once after load. During
-    # backbone warmup, steps above FUSED_MOE_DECODE_KERNEL_MAX_TOKENS tokens
-    # dispatch at trace time to stock MoERunner / fused_moe_gmm; modules
-    # compiled outside warmup (such as MTP drafters and profile_run) use the
-    # op's in-op GMM fallback above the cap. Arming refuses a cap whose buffers
-    # do not fit in VMEM, and stands down on layers a fused EP MoE kernel serves
-    # or that take vLLM's collectives (TPU_MOE_COLLECTION_CHUNK_SIZE > 0 or
-    # TPU_MOE_FP8_ALL_GATHER).
+    # (layers/adapter/fused_moe_decode.py). Armed once after load. Inside a
+    # shape_variants warmup (the backbone ladder and profile_run), steps above
+    # FUSED_MOE_DECODE_KERNEL_MAX_TOKENS tokens dispatch at trace time to stock
+    # MoERunner / fused_moe_gmm; modules compiled outside warmup (such as MTP
+    # drafters) use the op's in-op GMM fallback above the cap. Arming refuses
+    # a cap whose buffers do not fit in VMEM, and stands down on layers a fused
+    # EP MoE kernel serves or that take vLLM's collectives
+    # (TPU_MOE_COLLECTION_CHUNK_SIZE > 0 or TPU_MOE_FP8_ALL_GATHER).
     "FUSED_MOE_DECODE_KERNEL": env_bool("FUSED_MOE_DECODE_KERNEL"),
     "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS": env_int(
         "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS", 256
