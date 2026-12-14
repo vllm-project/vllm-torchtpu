@@ -13,6 +13,7 @@
 # limitations under the License.
 """CPU tests of the mimo_v2_flash model directory."""
 
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -22,9 +23,15 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
+    PallasAttentionBackendImpl,
     PallasBatchedRPAAttentionBackend,
 )
 from vllm_torchtpu.models import register_model_directories
+from vllm_torchtpu.models.mimo_v2_flash.adapter.attention import (
+    MiMoV2FlashAttentionBackend,
+    MiMoV2FlashAttentionBackendImpl,
+    flash_attn_backend,
+)
 from vllm_torchtpu.models.mimo_v2_flash.config import TPUMiMoV2FlashConfig
 from vllm_torchtpu.moe_reference_parity import SILU_BF16_KEY
 
@@ -66,10 +73,30 @@ def test_hook_refuses_batched_rpa():
         )
 
 
-@pytest.mark.parametrize(
-    "backend", [PallasAttentionBackend, PallasBatchedRPAAttentionBackend]
-)
-def test_backend_serves_narrower_v(backend):
+def test_backend_serves_narrower_v():
+    backend = MiMoV2FlashAttentionBackend
     assert backend.supports_head_size_v(192, 128)
     assert backend.supports_head_size_v(128, 128)
     assert not backend.supports_head_size_v(128, 192)
+    assert backend.get_impl_cls() is MiMoV2FlashAttentionBackendImpl
+    # The shared backends keep main's answer.
+    for shared in (PallasAttentionBackend, PallasBatchedRPAAttentionBackend):
+        assert not shared.supports_head_size_v(192, 128)
+
+
+def test_flash_attn_backend_is_scoped():
+    flash_attn = AttentionBackendEnum.FLASH_ATTN
+    assert flash_attn.get_class() is PallasAttentionBackend
+    with flash_attn_backend():
+        assert flash_attn.get_class() is MiMoV2FlashAttentionBackend
+    assert flash_attn.get_class() is PallasAttentionBackend
+    with pytest.raises(RuntimeError), flash_attn_backend():
+        raise RuntimeError
+    assert flash_attn.get_class() is PallasAttentionBackend
+
+
+def test_kernel_entry_takes_the_shared_entry_arguments():
+    # _build_rpa_kernel binds the same keyword arguments to either entry.
+    assert inspect.signature(
+        MiMoV2FlashAttentionBackendImpl._kernel_entry
+    ) == inspect.signature(PallasAttentionBackendImpl._kernel_entry)

@@ -13,12 +13,16 @@ with 128x128 block scales.
 hidden states, so the fp32 router weight runs through TpuGateLinear's exact
 bf16x3 split instead of one bf16 pass (the cast to fp32 that vLLM does would
 otherwise round the weight to bf16 on TPU). `config.py` selects the RPA v3
-attention backend (`FLASH_ATTN`), which serves both of the model's attention
-quirks:
+attention backend (`FLASH_ATTN`), and `model.py` gives the model's layers this
+directory's version of it (`adapter/attention.py`), which serves both of the
+model's attention quirks:
 
 - the narrower V head is zero-padded to the K width before the kernel and the
   padding is sliced off its output, so K and V share one page layout;
-- the sinks of the sliding-window layers seed RPA v3's online softmax.
+- the sinks of the sliding-window layers seed the online softmax of RPA v3
+  (`kernels/rpa_v3_sinks.py`, called through `adapter/attention_interface.py`).
+
+Every other model keeps the shared `FLASH_ATTN` backend and kernel.
 
 `--attention-backend CUSTOM` (batched RPA) is refused: it has no attention
 sinks.
@@ -38,7 +42,10 @@ vllm serve XiaomiMiMo/MiMo-V2-Flash --tensor-parallel-size 8 \
 
 Supported: the `default` variant ([variants.py](variants.py)) with the plans in
 [plans.py](plans.py), each pinned by a snapshot under `validation/plan_snapshots/`.
-`kernels/` holds model-owned kernels (none: every block is a library kernel).
+`kernels/` holds model-owned kernels: RPA v3 with attention sinks, copied from
+the shared kernel with that change only. Every other block is a library kernel.
+`adapter/` holds the attention backend that runs it and the RPA v3 entry
+points, copied from `layers/` with the changes above only.
 
 Experimental work lives in `experimental/`, which nothing outside it imports.
 Its profiles (`experimental/profiles.py`) are meant to be selected with

@@ -11,4 +11,4 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Model-owned kernels: none yet, every block runs a library kernel."""
+"""Model-owned kernels: RPA v3 with attention sinks (rpa_v3_sinks.py)."""

@@ -29,9 +29,10 @@ class TPUMiMoV2FlashConfig(VerifyAndUpdateConfig):
     Attention: MiMo's V heads (128) are narrower than its Q/K heads (192), and
     its sliding-window layers carry attention sinks. vLLM's MiMo model uses the
     configured backend only when that backend says it serves a narrower V;
-    otherwise it picks a GPU DiffKV backend. RPA v3 (FLASH_ATTN on TPU) serves
-    both, so it is set here unless the user chose a backend; the batched RPA
-    kernel (CUSTOM) has no attention sinks and is refused.
+    otherwise it picks a GPU DiffKV backend. RPA v3 (FLASH_ATTN on TPU, which
+    model.py resolves to adapter/attention.py's backend for this model's layers)
+    serves both, so it is set here unless the user chose a backend; the batched
+    RPA kernel (CUSTOM) has no attention sinks and is refused.
 
     MoE: the experts' SwiGLU runs as gmm_v2's "silu_bf16" (bfloat16 rounding
     points, as upstream SiluAndMul). On MiMo's expert activations the fused
