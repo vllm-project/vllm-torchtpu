@@ -86,6 +86,9 @@ class Cfg:
     front: str = ""         # ep_chain: "xla" = the served XLA front (add+norm + split-e4m3 qkv) at the KA -> EP boundary
     oproj_at: str = "idx"   # MKB o_proj weight DMA start (layer.LayerGeom.oproj_at: entry | idx | late)
     nl: int = 1             # ep_chain: layers per layers_call (groups aligned to the 4-layer scale-row cycle)
+    ep_nl: int = 0          # ep_chain: > 0 = EP groups of up to ep_nl layers, no alignment, split at ep_aux and
+                            # before the last EP layer (the served TPU_MINIMAX_M3_MK_BACKBONE_NL_EP grouping)
+    ep_aux: str = ""        # ep_chain: "+"-joined served ids that start a new EP group (aux hidden-state reads)
     oproj_ntile: int = 1    # MKB o_proj dot as N column tiles (LayerGeom.oproj_ntile)
     oproj_mode: str = "value"  # MKB o_proj form (LayerGeom.oproj_mode: value | ref | stage)
 
