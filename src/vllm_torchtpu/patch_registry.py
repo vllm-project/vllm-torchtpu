@@ -100,6 +100,13 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_sequence_parallel_moe_admission", _ACTIVE),
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),
     Patch("vllm_torchtpu:_patch_moe_explicit_pcp_collectives", _ACTIVE),
+    # API server only (model_features reasoning_count_skip_tools, off by default).
+    # TODO(https://github.com/vllm-project/vllm/pull/69636):
+    # remove at the vLLM v0.35.0 pin bump.
+    Patch(
+        "vllm_torchtpu.core.reasoning_count_patch:patch_reasoning_count_skip_tools",
+        ("platform_activation",),
+    ),
     # KV cache, scheduling, and offloading.
     Patch("vllm_torchtpu:_patch_vllm_compact_mamba_streaming_input", _ACTIVE),
     Patch(
