@@ -33,8 +33,11 @@ from tests.megakernel import conftest as mk_conftest
 from tests.megakernel.conftest import tpu_mesh
 from tests.megakernel.core.megakernel_fakes import (
     TINY_TILES,
+    FakeFFNModule,
     FakeGeometry,
+    SingleARLinearModule,
     make_fake_model_spec,
+    single_ar_linear_reference,
 )
 from tests.megakernel.core.megakernel_synth import synth_hybrid_spec
 from vllm_torchtpu.megakernel.core import kernel, planner
@@ -42,7 +45,7 @@ from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
 from vllm_torchtpu.megakernel.core.exec_spec import DebugOptions, ExecSpec
 from vllm_torchtpu.megakernel.core.geometry import ModelGeometry
 from vllm_torchtpu.megakernel.core.modules.moe import MoEModule
-from vllm_torchtpu.megakernel.core.ops import BF16, F32, FP8, I32, rmsnorm, round_bf16
+from vllm_torchtpu.megakernel.core.ops import BF16, F32, FP8, I32
 from vllm_torchtpu.megakernel.core.pool.config import CacheExec
 from vllm_torchtpu.megakernel.core.reference import spec_reference_step
 from vllm_torchtpu.megakernel.core.spec import (
@@ -126,7 +129,6 @@ def test_planned_tk_meets_tpu_bitcast_sublane_alignment():
     alignment (8 for f32, 8/16 for bf16, 32 for fp8) so merged-tile reshapes
     lower to zero-copy XLA bitcasts."""
     for dt in (F32, BF16, FP8):
-        sublane_tile = 8 * (4 // jnp.dtype(dt).itemsize)
         for k_dim in (128, 256, 512, 1024):
             for bank in (128 << 10, 256 << 10, 512 << 10, 1 << 20):
                 try:
@@ -134,7 +136,6 @@ def test_planned_tk_meets_tpu_bitcast_sublane_alignment():
                 except MegakernelConfigError:
                     continue
                 assert tk > 0 and tk % 128 == 0
-                assert tk % sublane_tile == 0
 
     spec = synth_hybrid_spec(L=2, att_every=2, R=2)
     tiles = dataclasses.replace(
@@ -144,9 +145,7 @@ def test_planned_tk_meets_tpu_bitcast_sublane_alignment():
     p = planner.plan(spec, ex)
     assert any(nt > 1 for nt in p.nt.values())
     for kind, tk in p.tk.items():
-        dt = jnp.dtype(p.kinds[kind][2])
-        sublane_tile = 8 * (4 // dt.itemsize)
-        assert tk > 0 and tk % 128 == 0 and tk % sublane_tile == 0, (kind, tk, dt)
+        assert tk > 0 and tk % 128 == 0, (kind, tk, jnp.dtype(p.kinds[kind][2]))
 
 
 @pytest.mark.parametrize(("T", "B"), [(1, 4), (4, 4)], ids=["decode_t1", "verify_t4"])
@@ -440,33 +439,6 @@ def test_pack_spec_logical_weights_slices_2d_smalls_along_layer_axis():
     np.testing.assert_allclose(packed["smalls"][:, 1, 0, o_in : o_in + w_in], 2.75)
 
 
-class _SingleARLinearModule(Module):
-    """1-AR-per-layer module exercised through `kernel.make_step`."""
-
-    name = "single_ar_linear"
-    reduction = "allreduce"
-    input_norm = "in_norm"
-
-    def weights(self, g: FakeGeometry, ex: ExecSpec) -> list[WeightDecl]:
-        return [
-            WeightDecl("w1", K=g.H, N=128, dtype=BF16, stream_ring="static"),
-            WeightDecl("w2", K=128, N=g.H, dtype=BF16, stream_ring="static"),
-        ]
-
-    def smalls(self, g: FakeGeometry, ex: ExecSpec) -> list[SmallField]:
-        return [SmallField("in_norm", g.H)]
-
-    def shared_widths(self, g: FakeGeometry, ex: ExecSpec) -> dict[str, int]:
-        return {"acc": g.H, "xb2": 128}
-
-    def emit(self, ctx: Any, lyr: Any, slot: Any) -> Any:
-        del lyr, slot
-        with ctx.stream.segment(lazy=True):
-            h = ctx.stream.dmatmul("w1", ctx.scr["xb"], 128)
-            ctx.scr["xb2"][:, :128] = h.astype(BF16)
-            return ctx.stream.dmatmul("w2", ctx.scr["xb2"], ctx.g.H)
-
-
 def test_allreduce_ring_single_slot_layer_parity_alternation():
     """Drive 1-AR-per-layer alternation through `kernel.make_step` with odd `L=3`."""
     R = 2
@@ -487,7 +459,7 @@ def test_allreduce_ring_single_slot_layer_parity_alternation():
     ms = ModelSpec(
         "ar_1slot",
         config=g,
-        layer_type=LayerType("lt", slots=(_SingleARLinearModule(),)),
+        layer_type=LayerType("lt", slots=(SingleARLinearModule(),)),
     )
     mesh = Mesh(devs[:R], ("tp",))
     step, info = kernel.make_step(mesh, ms, ex)
@@ -515,19 +487,7 @@ def test_allreduce_ring_single_slot_layer_parity_alternation():
     assert ipc.races is not None and not ipc.races.races_found
     out_u = kernel.unfold(out_h, R)[:, : ex.B]
 
-    res = hid_0[: ex.B].astype(F32)
-    for lyr in range(g.L):
-        nx = rmsnorm(
-            res, sm_0[lyr, 0, : g.H], g.eps, zero_centered=bool(g.zero_centered_norm)
-        ).astype(BF16)
-        parts = []
-        for r in range(R):
-            h = (nx.astype(F32) @ w1_raw[r, lyr].astype(F32)).astype(BF16).astype(F32)
-            parts.append((h @ w2_raw[r, lyr].astype(F32)).astype(BF16).astype(F32))
-        res = round_bf16(res + round_bf16(parts[0] + parts[1]))
-    ref = rmsnorm(res, fn_0[0], g.eps, zero_centered=bool(g.zero_centered_norm)).astype(
-        BF16
-    )
+    ref = single_ar_linear_reference(g, hid_0, w1_raw, w2_raw, sm_0, fn_0, B=ex.B, R=R)
     for r in range(R):
         assert jnp.allclose(out_u[r], ref, atol=2e-2, rtol=2e-2)
 
@@ -804,3 +764,26 @@ def test_random_spec_logical_weights_eplb_shapes_values_and_subset_layer_rejecti
             MegakernelConfigError, match="requires execution on every layer"
         ):
             planner.plan(sub_spec, ex)
+
+        # Second EPLB guard: MoE module without `hf_params` (takes the `ecopy`
+        # small-field path directly).
+        fake_moe = FakeFFNModule()
+        assert not fake_moe.has_hf_params
+        sw_no_hf = SwitchSlot(
+            "ffn", branches=(fake_moe, _AltSlotModule()), branch_counts=(1, 1)
+        )
+        sub_no_hf = ModelSpec(
+            f"eplb_no_hf_{total_l}",
+            config=g_sub,
+            layer_type=LayerType("lt", slots=(sw_no_hf,)),
+        )
+        with pytest.raises(MegakernelConfigError, match=f"requires all L={total_l}"):
+            random_spec_logical_weights(jax.random.PRNGKey(44), sub_no_hf, ex)
+
+    # Full-layer non-`hf_params` EPLB module populates `e_cores` and `ecopy`.
+    full_no_hf = ModelSpec(
+        "eplb_fake_full", config=g, layer_type=LayerType("lt", slots=(FakeFFNModule(),))
+    )
+    w_fake = random_spec_logical_weights(jax.random.PRNGKey(45), full_no_hf, ex)
+    assert w_fake["e_cores"] == want_cores
+    np.testing.assert_array_equal(w_fake["ecopy"], want_ecopy)

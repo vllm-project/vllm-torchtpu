@@ -132,6 +132,14 @@ def _module_layer_counts(ms: Any, L: int) -> dict[str, int]:
     return counts
 
 
+def _require_full_eplb_layers(mod_name: str, n_l: int, L: int) -> None:
+    if n_l != L:
+        raise MegakernelConfigError(
+            f"EPLB redundant expert placement on module {mod_name!r} "
+            f"requires all L={L} layers, got {n_l}"
+        )
+
+
 def random_spec_logical_weights(
     key: jax.Array, model_spec: ModelSpec, ex: ExecSpec
 ) -> dict[str, Any]:
@@ -199,11 +207,7 @@ def random_spec_logical_weights(
                 for d in decls
             }
             if has_eplb and any(d.transform.expert_axis is not None for d in decls):
-                if n_l != L:
-                    raise MegakernelConfigError(
-                        f"EPLB redundant expert placement on module {mod.name!r} "
-                        f"requires all L={L} layers, got {n_l}"
-                    )
+                _require_full_eplb_layers(mod.name, n_l, L)
                 e_cores = default_eplb_cores(geom, R)
                 non_exp = [d for d in decls if d.transform.expert_axis is None]
                 exp_decls = [d for d in decls if d.transform.expert_axis is not None]
@@ -268,11 +272,7 @@ def random_spec_logical_weights(
         for sf in mod.smalls(geom, ex):
             if sf.name == "ecopy":
                 if "ecopy" not in logical_weights and has_eplb:
-                    if n_l != L:
-                        raise MegakernelConfigError(
-                            f"EPLB redundant expert placement on module {mod.name!r} "
-                            f"requires all L={L} layers, got {n_l}"
-                        )
+                    _require_full_eplb_layers(mod.name, n_l, L)
                     e_cores = default_eplb_cores(geom, R)
                     logical_weights["e_cores"] = e_cores
                     logical_weights["ecopy"] = encode_eplb_ecopy(geom, R, e_cores)

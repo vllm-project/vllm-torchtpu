@@ -26,13 +26,16 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from tests.megakernel.conftest import host_device, tpu_mesh
-from tests.megakernel.core.megakernel_fakes import FakeGeometry
+from tests.megakernel.core.megakernel_fakes import (
+    FakeGeometry,
+    SingleARLinearModule,
+    single_ar_linear_reference,
+)
 from tests.megakernel.core.megakernel_synth import TINY_TILES, synth_hybrid_spec
-from tests.megakernel.core.test_kernel_step import _SingleARLinearModule
 from vllm_torchtpu.megakernel.core import kernel, pool
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
 from vllm_torchtpu.megakernel.core.geometry import ModelGeometry
-from vllm_torchtpu.megakernel.core.ops import BF16, F32, I32, rmsnorm, round_bf16
+from vllm_torchtpu.megakernel.core.ops import BF16, F32, I32
 from vllm_torchtpu.megakernel.core.pool.config import (
     POOL_STATE_NAME,
     CacheExec,
@@ -433,7 +436,7 @@ def test_allreduce_ring_single_slot_layer_parity_alternation_on_tpu() -> None:
     ms = ModelSpec(
         "ar_1slot",
         config=g,
-        layer_type=LayerType("lt", slots=(_SingleARLinearModule(),)),
+        layer_type=LayerType("lt", slots=(SingleARLinearModule(),)),
     )
     step, info = kernel.make_step(mesh, ms, ex)
     assert not info["exec"].interpret
@@ -458,27 +461,10 @@ def test_allreduce_ring_single_slot_layer_parity_alternation_on_tpu() -> None:
             "smalls": jnp.broadcast_to(sm_0[None], (R, *wsh["smalls"][0])),
             "final_norm": jnp.broadcast_to(fn_0[None], (R, *wsh["final_norm"][0])),
         }
-        res = hid_0[: ex.B].astype(F32)
-        for lyr in range(g.L):
-            nx = rmsnorm(
-                res,
-                sm_0[lyr, 0, : g.H],
-                g.eps,
-                zero_centered=bool(g.zero_centered_norm),
-            ).astype(BF16)
-            parts = []
-            for r in range(R):
-                h = (
-                    (nx.astype(F32) @ w1_raw[r, lyr].astype(F32))
-                    .astype(BF16)
-                    .astype(F32)
-                )
-                parts.append((h @ w2_raw[r, lyr].astype(F32)).astype(BF16).astype(F32))
-            res = round_bf16(res + round_bf16(parts[0] + parts[1]))
         ref = np.asarray(
-            rmsnorm(
-                res, fn_0[0], g.eps, zero_centered=bool(g.zero_centered_norm)
-            ).astype(BF16),
+            single_ar_linear_reference(
+                g, hid_0, w1_raw, w2_raw, sm_0, fn_0, B=ex.B, R=R
+            ),
             dtype=np.float32,
         )
 
