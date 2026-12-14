@@ -12,12 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import replace
 from typing import Any
 
 import torch
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import SchedulerConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionType, MultipleOf
@@ -163,11 +163,28 @@ def packed_attention_block_sizes(
     return block_sizes
 
 
+def subpage_page_sizes_packable(page_sizes: Collection[int]) -> bool:
+    """Whether sub-page packing can pool attention pages of these byte sizes
+    into one pool: two or more distinct sizes, each dividing the largest."""
+    sizes = set(page_sizes)
+    return len(sizes) > 1 and all(max(sizes) % size == 0 for size in sizes)
+
+
+def subpage_packing_config_allows(
+    scheduler_config: SchedulerConfig, unified_kv_layout: bool
+) -> bool:
+    """Whether the runner may pack: the hybrid KV cache manager is not
+    disabled (still None when the platform asks) and the unified pool is off."""
+    return not (scheduler_config.disable_hybrid_kv_cache_manager or unified_kv_layout)
+
+
 def _subpage_packing_blocker(
     vllm_config: VllmConfig,
     attention_backend: type[PallasAttentionBackend],
+    layout: VllmKVCacheLayout | None = None,
 ) -> str | None:
-    """Return why sub-page packing is off for `vllm_config`, or None."""
+    """Return why sub-page packing is off for `vllm_config`, or None.
+    `layout` stands in for the resolved KV cache layout."""
     parallel_config = vllm_config.parallel_config
     if not attention_backend.supports_subpage_packing():
         return f"the {attention_backend.get_name()} backend on this TPU generation"
@@ -177,14 +194,21 @@ def _subpage_packing_blocker(
         return "speculative decoding"
     if vllm_config.kv_transfer_config is not None:
         return "KV transfer"
+    # vLLM builds kv_transfer_config from this only after the platform asks.
+    if vllm_config.cache_config.kv_offloading_size is not None:
+        return "--kv-offloading-size"
     if (
         parallel_config.prefill_context_parallel_size > 1
         or parallel_config.decode_context_parallel_size > 1
     ):
         return "PCP/DCP > 1"
-    resolved_layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    resolved_layout = (
+        layout
+        if layout is not None
+        else vllm_config.cache_config.get_resolved_kv_cache_layout()
+    )
     if resolved_layout != VllmKVCacheLayout.LBNHC:
-        return f"the {resolved_layout.value} KV cache layout"
+        return f"the {resolved_layout.name} KV cache layout"
     return None
 
 
@@ -302,7 +326,8 @@ def _resolve_subpage_packing_block_size(
         geometries[key] = _unpinned_attention_spec(
             module, kv_cache_dtype, attention_backend, block_size
         )
-    if len({s.page_size_bytes for s in geometries.values()}) <= 1:
+    page_sizes = {s.page_size_bytes for s in geometries.values()}
+    if len(page_sizes) <= 1:
         return None
 
     specs = list(geometries.values())
@@ -311,10 +336,8 @@ def _resolve_subpage_packing_block_size(
         {str(i): s for i, s in enumerate(specs)}
     ):
         reason = "uniform-type attention layers"
-    if reason is None:
-        max_page = max(s.page_size_bytes for s in specs)
-        if any(max_page % s.page_size_bytes for s in specs):
-            reason = "page sizes that are not integer multiples"
+    if reason is None and not subpage_page_sizes_packable(page_sizes):
+        reason = "page sizes that are not integer multiples"
     if reason is None:
         base = _subpage_base_block_size(
             specs, vllm_config, attention_backend, block_size
