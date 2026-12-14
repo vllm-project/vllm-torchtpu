@@ -22,20 +22,36 @@ TPU_MOE_FUSED_EXPERT_KERNEL off, 1 and 2, for both combines. Each kernel
 case runs plain and pipelined (each expert's gate/up matmul in the step of
 the previous expert's down matmul).
 
-The TP32 cases with all 512 experts and 16, 128 and 256 tokens at top-10 take
-minutes on CPU; they run only with MOE_TP32_INTERPRET=1.
+The degenerate routings (every row on one to ten experts, long runs of empty
+experts, the first or last expert of the grid, one expert with hundreds of
+rows, real rows ending before the last row chunk as with skipped padded
+tokens) run with DMAs executed when started and the race detector on, so a
+copy that is never awaited leaves its semaphore signalled at kernel exit and
+fails the check, as it halts the core on a TPU.
+
+The TP32 cases with all 512 experts take minutes on CPU; they run only with
+MOE_TP32_INTERPRET=1.
 """
 
 import functools
 import os
+from types import SimpleNamespace
 
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
 from jax.experimental.pallas import tpu as pltpu
 
 from tests.kernels import test_gmm_v2_interpret as gmm_interpret
-from tests.kernels.test_gmm_v2_interpret import H, _f32, _rel_l2, _silu_mul, _weights
+from tests.kernels.test_gmm_v2_interpret import (
+    SHARD,
+    H,
+    _f32,
+    _rel_l2,
+    _silu_mul,
+    _weights,
+)
 from tests.kernels.test_moe_tp_matmul_combine_interpret import _reference, _routing
 from vllm_torchtpu.kernels.megablox import fused_expert_moe as fused
 from vllm_torchtpu.kernels.megablox import gmm_v2 as gmm
@@ -61,13 +77,21 @@ def _two_gmms(x, w, sizes):
 
 def _rows_reference(x, w, sizes):
     """Each sorted row through its expert in float32; rows past them are 0."""
-    w13_f, w2_f = _f32(w)
     x_f = np.asarray(x, np.float32)
     out = np.zeros((x_f.shape[0], H), np.float32)
     row = 0
     for e, size in enumerate(np.asarray(sizes)):
-        for r in range(row, row + size):
-            out[r] = _silu_mul(x_f[r] @ w13_f[e]) @ w2_f[e]
+        if size:
+            one = SimpleNamespace(
+                w13=w.w13[e : e + 1],
+                s13=w.s13[e : e + 1],
+                w2=w.w2[e : e + 1],
+                s2=w.s2[e : e + 1],
+            )
+            w13_f, w2_f = _f32(one)
+            out[row : row + size] = (
+                _silu_mul(x_f[row : row + size] @ w13_f[0]) @ w2_f[0]
+            )
         row += size
     return out
 
@@ -147,6 +171,188 @@ def test_no_rows(interpreted_chip, pipeline):
         x, w.w13, w.s13, w.w2, w.s2, jnp.zeros((4,), jnp.int32), pipeline=pipeline
     )
     np.testing.assert_array_equal(np.asarray(out, np.float32), 0.0)
+
+
+def _checked_kernel(monkeypatch, capfd, x, w, group_sizes, *, pipeline):
+    """fused_expert_moe with DMAs executed when started and races detected.
+
+    The interpreter prints each semaphore left with a nonzero count at kernel
+    exit (a copy started and never awaited) and each race. With DMAs executed
+    only when awaited, a copy that is never awaited leaves no count.
+    """
+    call = fused.pl.pallas_call
+    raw = getattr(call, "func", call)
+    checked = pltpu.InterpretParams(dma_execution_mode="eager", detect_races=True)
+    capfd.readouterr()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            fused.pl, "pallas_call", functools.partial(raw, interpret=checked)
+        )
+        fused.fused_expert_moe.clear_cache()
+        out = np.asarray(
+            fused.fused_expert_moe(
+                x, w.w13, w.s13, w.w2, w.s2, group_sizes, pipeline=pipeline
+            ),
+            np.float32,
+        )
+    fused.fused_expert_moe.clear_cache()
+    printed = capfd.readouterr().out
+    assert "non-zero count" not in printed, printed
+    assert "RACE DETECTED" not in printed, printed
+    assert ipc.races is not None and not ipc.races.races_found
+    return out
+
+
+def _degenerate_sizes(routing: str, experts: int, valid: int) -> np.ndarray:
+    """Rows per expert for `valid` sorted rows under a degenerate routing."""
+    sizes = np.zeros(experts, np.int64)
+    if routing == "one_first":
+        sizes[0] = valid
+    elif routing == "one_last":
+        sizes[-1] = valid
+    elif routing == "one_middle":
+        sizes[experts // 2 + 3] = valid
+    elif routing == "first_and_last":
+        sizes[0], sizes[-1] = 1, valid - 1
+    elif routing == "ten_tied":
+        # Ten experts with equal rows (ties), in runs split by empty experts,
+        # the last one the grid's last.
+        q = experts // 4
+        hot = [1, 2, 3, q, q + 1, 2 * q, 2 * q + 7, 3 * q, experts - 2, experts - 1]
+        share, extra = divmod(valid, len(hot))
+        sizes[hot] = share
+        sizes[hot[:extra]] += 1
+    elif routing == "one_heavy":
+        # One expert with nearly every row, then two short ones.
+        sizes[5], sizes[6], sizes[-1] = valid - 3, 1, 2
+    else:
+        raise ValueError(routing)
+    assert sizes.sum() == valid
+    return sizes
+
+
+def _tiled_weights(rng, experts: int, distinct: int = 16):
+    """FP8 weights of `experts` experts from `distinct` ones, each its own scales."""
+    base = _weights(rng, distinct)
+    reps = experts // distinct
+    return SimpleNamespace(
+        w13=jnp.tile(base.w13, (reps, 1, 1)),
+        s13=jnp.asarray(
+            rng.uniform(0.01, 0.03, (experts, 1, 1, 2 * SHARD)), jnp.float32
+        ),
+        w2=jnp.tile(base.w2, (reps, 1, 1)),
+        s2=jnp.asarray(rng.uniform(0.01, 0.03, (experts, 1, 1, H)), jnp.float32),
+    )
+
+
+def _check_degenerate(monkeypatch, capfd, *, rows, valid, routing, pipeline, experts):
+    """Kernel rows under a degenerate routing: semaphores, races, numerics."""
+    rng = np.random.default_rng(rows * 7 + valid)
+    sizes = _degenerate_sizes(routing, experts, valid)
+    w = _tiled_weights(rng, experts) if experts > 32 else _weights(rng, experts)
+    x = jnp.asarray(rng.normal(size=(rows, H)), jnp.bfloat16)
+    group_sizes = jnp.asarray(sizes, jnp.int32)
+    out = _checked_kernel(monkeypatch, capfd, x, w, group_sizes, pipeline=pipeline)
+    ref = _rows_reference(x, w, sizes)
+    assert np.isfinite(out).all()
+    np.testing.assert_array_equal(out[valid:], 0.0)
+    assert _rel_l2(out[:valid], ref[:valid]) < 0.06
+    return x, w, group_sizes, out, ref
+
+
+# (rows, rows that experts hold): one chunk of 256 rows, three, and ten; all
+# rows, or real rows ending inside the first chunk, at a chunk edge, one row
+# past it, mid-way, and just short of the end.
+_DEGENERATE_ROWS = [
+    (160, 160),
+    (160, 37),
+    (160, 155),
+    (640, 640),
+    (640, 80),
+    (640, 256),
+    (640, 257),
+    (640, 600),
+    (2560, 2560),
+    (2560, 37),
+    (2560, 256),
+    (2560, 1290),
+    (2560, 2555),
+]
+_DEGENERATE_ROUTINGS = [
+    "one_first",
+    "one_last",
+    "one_middle",
+    "first_and_last",
+    "ten_tied",
+    "one_heavy",
+]
+# A subset that covers every routing and row count with 32 experts; the
+# engine's first faulting shape (64 tokens, 8 of them real, on ten experts)
+# is (640, 80, "ten_tied").
+_DEGENERATE_SMALL = [
+    (640, 80, "ten_tied"),
+    (640, 80, "one_last"),
+    (640, 256, "one_first"),
+    (640, 257, "first_and_last"),
+    (160, 37, "one_heavy"),
+    (2560, 37, "one_middle"),
+    (2560, 1290, "one_heavy"),
+    (2560, 2560, "ten_tied"),
+]
+
+
+@pytest.mark.parametrize("pipeline", [False, True])
+@pytest.mark.parametrize(("rows", "valid", "routing"), _DEGENERATE_SMALL)
+def test_degenerate_routing(
+    interpreted_chip, monkeypatch, capfd, rows, valid, routing, pipeline
+):
+    """Every started copy awaited and no race; rows match gmm_v2 and float32."""
+    # gmm_v2 reads one sublane row past its output block when a step's rows
+    # end at tile_m (see test_more_rows_than_one_chunk).
+    monkeypatch.setattr(
+        gmm.pl,
+        "pallas_call",
+        functools.partial(
+            gmm.pl.pallas_call.func,
+            interpret=pltpu.InterpretParams(out_of_bounds_reads="uninitialized"),
+        ),
+    )
+    x, w, group_sizes, out, ref = _check_degenerate(
+        monkeypatch,
+        capfd,
+        rows=rows,
+        valid=valid,
+        routing=routing,
+        pipeline=pipeline,
+        experts=32,
+    )
+    base = np.asarray(_two_gmms(x, w, group_sizes), np.float32)
+    assert _rel_l2(out[:valid], base[:valid]) < 2e-2
+    assert (
+        _rel_l2(out[:valid], ref[:valid]) <= _rel_l2(base[:valid], ref[:valid]) + 5e-3
+    )
+
+
+@pytest.mark.skipif(
+    os.environ.get("MOE_TP32_INTERPRET") != "1",
+    reason="156 interpreted kernel calls; set MOE_TP32_INTERPRET=1",
+)
+@pytest.mark.parametrize("pipeline", [False, True])
+@pytest.mark.parametrize("routing", _DEGENERATE_ROUTINGS)
+@pytest.mark.parametrize(("rows", "valid"), _DEGENERATE_ROWS)
+def test_tp32_degenerate_routing(
+    interpreted_chip, monkeypatch, capfd, rows, valid, routing, pipeline
+):
+    """All 512 experts of the TP32 shard: semaphores, races, float32 rows."""
+    _check_degenerate(
+        monkeypatch,
+        capfd,
+        rows=rows,
+        valid=valid,
+        routing=routing,
+        pipeline=pipeline,
+        experts=512,
+    )
 
 
 def _flags(monkeypatch, *, fused_expert: int, matmul_combine: bool):

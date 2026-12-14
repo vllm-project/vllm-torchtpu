@@ -191,6 +191,26 @@ def _kernel(
             for copy in weight_copies(jnp.int32(initial)):
                 copy.start()
 
+    def window(step):
+        start, end = starts_ref[step], starts_ref[step + 1]
+        w0 = (start // _ROW_TILE) * _ROW_TILE
+        return start, end, w0, pl.cdiv(end - w0, _ROW_TILE)
+
+    def read_end(step):
+        """One past the last row of x that expert `step` reads."""
+        _, _, w0, tiles = window(step)
+        # A 32-row block may run one tile past the window.
+        return jnp.minimum(w0 + 2 * _ROW_TILE * pl.cdiv(tiles, 2), num_rows)
+
+    # x chunks the steps read. The last expert reads the highest rows; chunks
+    # past it hold only skipped padded tokens and are never copied, so every
+    # started chunk copy is awaited by some step.
+    x_chunks = jnp.where(
+        count > 0,
+        pl.cdiv(read_end(jnp.maximum(count - 1, 0)), _CHUNK_ROWS),
+        0,
+    )
+
     @pl.when(count > 0)
     def _():
         x_copy(0).start()
@@ -240,11 +260,6 @@ def _kernel(
         r0 = pl.multiple_of(r0, _ROW_TILE)
         down(h_vmem[pl.ds(r0, rows), :], r0, rows, start, end, slot)
 
-    def window(step):
-        start, end = starts_ref[step], starts_ref[step + 1]
-        w0 = (start // _ROW_TILE) * _ROW_TILE
-        return start, end, w0, pl.cdiv(end - w0, _ROW_TILE)
-
     def over_window(fn, step, when):
         """fn on expert `step`'s window: one 16-row block, else 32-row blocks."""
         start, end, w0, tiles = window(step)
@@ -262,11 +277,13 @@ def _kernel(
             lax.fori_loop(0, pl.cdiv(tiles, 2), block, None)
 
     def wait_rows(step, x_waited):
-        """Waits for the x chunks expert `step` reads, issuing one chunk ahead."""
-        _, _, w0, tiles = window(step)
-        # Last row this step reads: a 32-row block may run one tile past.
-        last = jnp.minimum(w0 + 2 * _ROW_TILE * pl.cdiv(tiles, 2), num_rows) - 1
-        need = last // _CHUNK_ROWS
+        """Waits for the x chunks expert `step` reads, issuing one chunk ahead.
+
+        Chunks [0, x_waited) are awaited and chunk x_waited is in flight when
+        it is below x_chunks. Read ends grow with the step, so the last step
+        awaits every chunk below x_chunks.
+        """
+        need = (read_end(step) - 1) // _CHUNK_ROWS
 
         @pl.when(need >= x_waited)
         def _():
@@ -278,7 +295,12 @@ def _kernel(
 
                 if c + 1 < num_chunks:
 
-                    @pl.when(jnp.logical_and(c + 1 > x_waited, c <= need))
+                    @pl.when(
+                        jnp.logical_and(
+                            jnp.logical_and(c >= x_waited, c <= need),
+                            c + 1 < x_chunks,
+                        )
+                    )
                     def _(c=c):
                         x_copy(c + 1).start()
 
