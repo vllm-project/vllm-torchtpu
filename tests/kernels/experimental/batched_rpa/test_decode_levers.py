@@ -150,6 +150,48 @@ def test_base2_softmax_scales_the_unfolded_scores(
     )
 
 
+def test_base2_softmax_scales_a_folded_scale_of_one():
+    """sm_scale 1 with no k_scale folds into q as a scale of exactly 1, and
+    with decode_exp2 log2(e) must still multiply q: the base-2 row max is
+    log2(e) times the scores'. The tolerance covers the bf16 rounding of
+    log2(e) and of q times it."""
+    rows, keys, head_dim = 8, 256, 128
+    key_q, key_k = jax.random.split(jax.random.key(1))
+    q = (jax.random.normal(key_q, (1, 1, rows, head_dim)) / 8).astype(jnp.bfloat16)
+    k = jax.random.normal(key_k, (1, 1, keys, head_dim)).astype(jnp.bfloat16)
+    with on_chip():
+        cfgs = configs.RpaConfigs(
+            block=configs.BlockSizes(bq_sz=1, bq_c_sz=1, bkv_sz=keys, batch_size=1),
+            model=configs.ModelConfigs(
+                num_q_heads=rows,
+                num_kv_heads=1,
+                head_dim=head_dim,
+                mask_value=-1e30,
+                sm_scale=1.0,
+            ),
+            serve=_serve(dtype_out=jnp.float32, decode_exp2=True),
+            mode=DECODE,
+            vmem_limit_bytes=1 << 26,
+        )
+        assert flash_attention.decode_exp2(cfgs)
+        assert flash_attention.q_folded_scale(cfgs) == 1.0
+        _, _, m_next, _, _, _ = flash_attention.flash_attention_qk_softmax(
+            0,
+            q,
+            jnp.swapaxes(k, -1, -2),
+            jnp.full((1, rows, 128), -jnp.inf, jnp.float32),
+            jnp.zeros((1, rows, 128), jnp.float32),
+            jnp.zeros((1, 1), jnp.int32),
+            custom_mask=None,
+            cfgs=cfgs,
+            bq_start=0,
+        )
+    scores = jnp.einsum("bkqh,bksh->bkqs", q.astype(jnp.float32), k.astype(jnp.float32))
+    np.testing.assert_allclose(
+        m_next[..., 0], math.log2(math.e) * scores.max(axis=-1), rtol=2**-6
+    )
+
+
 @pytest.mark.parametrize("row_max", [-251.0, 2064.0])
 def test_prescaled_weights_peak_at_p_scale_in_bfloat16(row_max):
     """With the base-2 softmax and the static fp8 PV, the scores and the m
