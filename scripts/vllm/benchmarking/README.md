@@ -528,8 +528,8 @@ managed vLLM server using this narrow interface:
   `--baseline-config <name>` and `--served-model-name <name>`),
   `--eval-suites <list>`, `--perf-suites <list>`, `--results-dir <dir>`,
   `--skip-db-upload`, optional `--skip-perf-check`, and `EVAL_SOFT_FAIL=1`
-  when accuracy regressions should be reported without stopping remaining
-  suites.
+  when accuracy regressions should be downgraded to `::warning` and kept out
+  of the exit code (every selected suite always runs either way).
 - Outputs under `--results-dir`: per-cell serving benchmark files
   (`isl<N>_osl<N>_c<N>.json`), accuracy result files (`results_*.json`), and
   regression check reports (`eval_check_<task>.md`, `regression_check.md`, and
