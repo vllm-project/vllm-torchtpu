@@ -18,12 +18,6 @@
 * `assemble_spec_tail` (`spec_tail_compiled`): a one-chunk verified step's
   substitution source and rejected count in one compiled program
   (`spec_tail`), warmed by `precompile_spec_tail`.
-* `substitute_fresh_ids` (`subst_fresh_ids`, `subst_extract_fused`): fast
-  token substitution's 1:1 steady-decode source as one compiled slice,
-  optionally with the verified-draft gather, warmed by
-  `precompile_subst_fresh_ids`.
-* `stage_seed_copies_late` (`seed_copies_late`): the chunk's mamba seed
-  copies, read-offset resets and staging fence right before the forward.
 
 With every field off the runner never calls them.
 """
@@ -32,23 +26,17 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import numpy as np
 import torch
 
 from vllm_torchtpu import model_features
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
-from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import fit_rows
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
-    from vllm.v1.core.sched.output import SchedulerOutput
-
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
-
-logger = init_logger(__name__)
 
 
 def spec_tail(next_tokens, drafts, draft_lengths, rows, num_reqs, bound):
@@ -78,56 +66,7 @@ def _bucketed_drafter(runner: TPUModelRunner) -> DFlashProposer | None:
     return None
 
 
-def is_identity_substitution(
-    num_tokens: int, cur_input_indices: np.ndarray, pre_next_tokens_indices: np.ndarray
-) -> bool:
-    """Fast token substitution's 1:1 steady-decode case: input slot i takes
-    token i of the previous step's source, for every one of the `num_tokens`
-    input ids. Both the eager slice
-    (`TPUModelRunner._apply_async_token_substitution`, fast path 1) and
-    `substitute_fresh_ids` test it here."""
-    identity = np.arange(num_tokens, dtype=np.int32)
-    return (
-        len(cur_input_indices) == num_tokens
-        and np.array_equal(cur_input_indices, identity)
-        and np.array_equal(pre_next_tokens_indices, identity)
-    )
-
-
-def subst_prefix_impl(next_tokens: torch.Tensor, num_tokens: int, dtype: torch.dtype):
-    """Fast token substitution's 1:1 steady-decode source,
-    `next_tokens.flatten()[:num_tokens]`, as its own buffer
-    (`SharedFeatures.subst_fresh_ids`). The eager slice is a view of the
-    previous step's padded source, and torch_tpu re-materializes that view
-    with an `execute_as_strided` program before every compiled consumer of the
-    input ids (step inputs, target forward, draft). `clone` keeps the output
-    from aliasing the input."""
-    return next_tokens.reshape(-1)[:num_tokens].to(dtype).clone()
-
-
-def subst_prefix_extract_impl(
-    next_tokens: torch.Tensor,
-    num_tokens: int,
-    dtype: torch.dtype,
-    logits_indices: torch.Tensor,
-    target_logits_indices: torch.Tensor,
-):
-    """`subst_prefix_impl` plus the verified draft tokens
-    `extract_draft_token_ids` gathers from the substituted ids, in one
-    program instead of two (`SharedFeatures.subst_extract_fused`; same
-    integer gathers)."""
-    ids = next_tokens.reshape(-1)[:num_tokens].to(dtype)
-    drafts = ids.index_select(
-        0, logits_indices.index_select(0, target_logits_indices + 1)
-    )
-    return ids.clone(), drafts
-
-
 spec_tail_compiled = static_shape_args_owned(tpu_compile(spec_tail))
-subst_prefix_compiled = static_shape_args_owned(tpu_compile(subst_prefix_impl))
-subst_prefix_extract_compiled = static_shape_args_owned(
-    tpu_compile(subst_prefix_extract_impl)
-)
 
 
 def assemble_spec_tail(
@@ -180,125 +119,6 @@ def assemble_spec_tail(
         num_rejected,
         {r: int(md0.draft_lengths_cpu[r]) for r in range(num_reqs)},
     )
-
-
-def substitute_fresh_ids(
-    runner: TPUModelRunner,
-    input_ids: torch.Tensor,
-    token_in_tpu_cur_input_indices: np.ndarray,
-    token_in_tpu_pre_next_tokens_indices: np.ndarray,
-    extract_indices: tuple[torch.Tensor, torch.Tensor] | None = None,
-) -> torch.Tensor | None:
-    """`SharedFeatures.subst_fresh_ids`: fast token substitution's 1:1
-    steady-decode source as one compiled slice, with the verified drafts
-    gathered in the same program when execute_model passes the step's
-    `(final_logits_indices, target_logits_indices)` as `extract_indices`
-    (`SharedFeatures.subst_extract_fused`; the drafts land in
-    `runner._subst_extract_out`). None for every other step, which takes the
-    shared substitution."""
-    n = len(input_ids)
-    pre = runner._pre_async_results
-    if not (
-        runner._fast_token_substitution
-        # The source `precompile_subst_fresh_ids` warms: what an async
-        # drafter parks.
-        and runner._is_async_drafter
-        and pre is not None
-        and pre.next_tokens_tpu is not None
-        and pre.next_tokens_tpu.device.type == "tpu"
-        and pre.next_tokens_tpu.numel() >= n
-        and is_identity_substitution(
-            n, token_in_tpu_cur_input_indices, token_in_tpu_pre_next_tokens_indices
-        )
-    ):
-        return None
-    next_src = pre.next_tokens_tpu
-    logger.info_once(
-        "subst_fresh_ids: steady-decode input ids from one compiled slice "
-        "of the parked source"
-    )
-    req = extract_indices
-    if req is not None and req[0].shape[0] == n and req[1].shape[0] == n:
-        ids, drafts = subst_prefix_extract_compiled(next_src, n, input_ids.dtype, *req)
-        runner._subst_extract_out = drafts
-        logger.info_once(
-            "subst_extract_fused: input ids and verified drafts from one "
-            "compiled program"
-        )
-        return ids
-    return subst_prefix_compiled(next_src, n, input_ids.dtype)
-
-
-def stage_seed_copies_late(
-    runner: TPUModelRunner,
-    scheduler_output: SchedulerOutput,
-    start_index: int,
-    num_reqs: int,
-) -> None:
-    """`SharedFeatures.seed_copies_late`: the chunk's mamba seed copies,
-    read-offset resets and input-staging fence, issued right before the
-    forward.
-
-    Near a mamba block edge `_collect_mamba_state_seed_copies` waits for the
-    previous step's sampled-token copy, which lands only once that step has
-    run; everything enqueued after the wait then reaches an idle device.
-    Issuing the substitution, the draft gather and the step inputs first lets
-    the device run them during the wait. None of them reads the mamba state,
-    the read offsets or the collector's host state, and collect -> flush ->
-    reset keep their relative order, so the forward sees the same inputs. The
-    fence moves with the uploads it has to cover.
-    """
-    logger.info_once(
-        "seed_copies_late: mamba seed copies and read-offset resets are "
-        "staged right before the forward"
-    )
-    runner._collect_mamba_state_seed_copies(scheduler_output, start_index, num_reqs)
-    runner._flush_mamba_state_seed_copies()
-    runner._reset_read_offsets_for_new_requests(start_index, num_reqs)
-    runner._record_input_staging_fence()
-
-
-def precompile_subst_fresh_ids(runner: TPUModelRunner) -> None:
-    """Warm `subst_fresh_ids` (and `subst_extract_fused`) for the bounded
-    stride-(1+K) source the async drafter parks, in the sampler's dtypes.
-
-    `substitute_fresh_ids` runs only under fast token substitution (main's
-    `VLLM_TPU_FAST_TOKEN_SUBSTITUTION`, whose eager slice it replaces) and
-    with an async drafter; otherwise nothing is warmed, and without fast token
-    substitution a warning says that the field has no effect."""
-    if not runner._fast_token_substitution:
-        logger.warning_once(
-            "subst_fresh_ids is on but VLLM_TPU_FAST_TOKEN_SUBSTITUTION is "
-            "off: steady-decode substitution keeps the shared path"
-        )
-        return
-    if not runner._is_async_drafter:
-        return
-    assert runner.speculative_config is not None
-    span = runner.max_num_reqs * (1 + runner.speculative_config.num_speculative_tokens)
-    extract = model_features.current().subst_extract_fused
-    with runner._precompile_timed("subst_fresh_ids"):
-        for num_tokens in runner.num_tokens_paddings:
-            if num_tokens > span:
-                break
-            # Steady verify: both index vectors are the padded logits length,
-            # = num_tokens here. Two separate tensors, as a served step passes
-            # (`final_logits_indices`, `target_logits_indices`): one tensor
-            # passed twice makes Dynamo guard on the two arguments being the
-            # same object, which no served step matches.
-            logits_idx = torch.zeros(num_tokens, dtype=torch.int32).to(runner.device)
-            target_idx = torch.zeros(num_tokens, dtype=torch.int32).to(runner.device)
-            for src_dtype in (torch.int32, torch.int64):
-                src = torch.zeros(span, dtype=src_dtype).to(runner.device)
-                synchronize_tensors(subst_prefix_compiled(src, num_tokens, torch.int32))
-                if extract:
-                    synchronize_tensors(
-                        list(
-                            subst_prefix_extract_compiled(
-                                src, num_tokens, torch.int32, logits_idx, target_idx
-                            )
-                        )
-                    )
 
 
 def precompile_spec_tail(runner: TPUModelRunner) -> None:

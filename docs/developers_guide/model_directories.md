@@ -221,6 +221,7 @@ path it takes without the field.
 | `sampling_params_memo` | `_padded_sampling_params` hands back the previous step's three device tensors while the requests' host temperature, top_k and top_p bytes repeat; `_sampler_topk_candidates` keeps its last result on the bytes of the requests' top_k. | Keeps up to 17 entries of device tensors; a miss uploads with blocking copies. Not with a grammar mask (top-k memo). |
 | `sampling_copies_whole` | `InputBatch._make_sampling_metadata` refreshes each 1-D device sampling buffer whole, one program per buffer (`runner/sampling_copies.py`), warmed in `capture_model`. | Six more warmed programs. Unused while `skip_device_sampling_metadata` is on. |
 | `skip_device_sampling_metadata` | `InputBatch.refresh_metadata` keeps the previous `sampling_metadata` instead of rebuilding it on every batch change; the logits processors still get the update. | A sampler that reads the device sampling metadata would see stale values. |
+| `spec_tail_compiled` | A one-chunk verified async spec-decode step builds its substitution source and rejected count in one compiled program (`spec_tail` in `runner/spec_step_glue.py`), warmed in `capture_model` for every live request count. | One-chunk steps on TPU without adaptive verification only; one warmed program per live request count on the drafting worker. |
 
 ## Order and overrides
 
