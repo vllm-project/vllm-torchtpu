@@ -588,13 +588,16 @@ def _get_decode_qb_absorb_pairs_op(
 
 
 def arm_decode_qb_absorb_pairs(model: torch.nn.Module) -> int:
-    """TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS: arm standalone decode MLA wrappers
-    to shard `q_b_proj + absorb_q` 2-way across each physical TPU chip's two
-    cores (zero ICI traffic, 2x weight HBM reduction). Call on the target model
+    """TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS: arm decode MLA wrappers to shard
+    `q_b_proj + absorb_q` 2-way across each physical TPU chip's two cores (zero
+    ICI traffic, 2x weight HBM reduction): standalone layers through their own
+    op, indexer-overlapped ones (TPU_INDEXER_OVERLAP_QB_ABSORB) through the
+    indexer's "pairs" op under its SparseCore top-k. Call on the target model
     only, after post-load hooks and before warmup."""
     from vllm.distributed.parallel_state import get_tp_group
 
     from vllm_torchtpu.distributed.dcp import DCP_LANE_AXIS_NAME
+    from vllm_torchtpu.kernels.mla.absorb_q import can_use_fused_qb_absorb_chip_pairs
     from vllm_torchtpu.layers.adapter.cp_mla_attention import _dcp_chip_pairs_ok
 
     dcp_group = get_dcp_group()
@@ -625,20 +628,24 @@ def arm_decode_qb_absorb_pairs(model: torch.nn.Module) -> int:
     for w in model.modules():
         if not isinstance(w, VllmTPUMultiHeadLatentAttentionWrapper):
             continue
+        overlapped = (w.qb_absorb_overlap or w.qb_overlap) and not (
+            envs.TPU_QB_OVERLAP_HONORS_SKIP_TOPK and w.skip_topk
+        )
+        in_indexer = (
+            overlapped
+            and w.qb_absorb_overlap
+            and "pairs"
+            in getattr(
+                getattr(w.indexer, "indexer_op", None), "topk_op_dcp_qb_absorb", {}
+            )
+        )
         if (
             not w.dcp_q_replicate
             or w.q_b_proj is None
             or not getattr(w, "decode_prologue", False)
             or not getattr(w, "_rope_neox_permuted", False)
             or w.qk_head_dim % 128 != 0
-            or (
-                w.qb_absorb_overlap
-                and not (envs.TPU_QB_OVERLAP_HONORS_SKIP_TOPK and w.skip_topk)
-            )
-            or (
-                w.qb_overlap
-                and not (envs.TPU_QB_OVERLAP_HONORS_SKIP_TOPK and w.skip_topk)
-            )
+            or (overlapped and not in_indexer)
         ):
             continue
         w_uk_t = _w_uk_t_for_absorb(w.mla_attn, w.dcp_q_replicate)
@@ -647,15 +654,38 @@ def arm_decode_qb_absorb_pairs(model: torch.nn.Module) -> int:
         operands = _qb_absorb_operands(w.q_b_proj, use_prequant=True)
         if operands is None or operands[2] != "prequant":
             continue
+        if in_indexer:
+            # The indexer op streams the bf16 q latent as q_b_proj's own kernel
+            # does, and has no fallback inside: the largest bucket must fit.
+            bf16_operands = _qb_absorb_operands(w.q_b_proj)
+            if bf16_operands is None or bf16_operands[2] not in (
+                "pallas",
+                "pallas_hbm",
+            ):
+                continue
+            k_dim, n_dim = bf16_operands[0].shape
+            sds = jax.ShapeDtypeStruct
+            if not can_use_fused_qb_absorb_chip_pairs(
+                sds((128, k_dim), jnp.bfloat16),
+                sds((k_dim, n_dim), jnp.float8_e4m3fn),
+                sds((1, n_dim), jnp.float32),
+                sds(tuple(w_uk_t.shape), jnp.bfloat16),
+                num_cores=world,
+                prequant=False,
+            ):
+                continue
         _, qb_s, _ = operands
-        w.register_buffer("_qb_pairs_rank", rank_t, persistent=False)
         w.register_buffer(
             "_qb_pairs_sqb",
             qb_s.detach().float().cpu().reshape(1, -1).contiguous().to(qb_s.device),
             persistent=False,
         )
-        w._qb_pairs_op_pq = op_pq
-        w._qb_pairs_op_bf16 = op_bf16
+        if in_indexer:
+            w._qb_pairs_indexer = True
+        else:
+            w.register_buffer("_qb_pairs_rank", rank_t, persistent=False)
+            w._qb_pairs_op_pq = op_pq
+            w._qb_pairs_op_bf16 = op_bf16
         n += 1
     return n
 
@@ -1459,7 +1489,13 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     qb_overlap=True,
                 )
             if use_qb_absorb_overlap:
-                for qb_mode in ("prequant", "pallas", "pallas_hbm", "xla"):
+                qb_modes = ["prequant", "pallas", "pallas_hbm", "xla"]
+                if envs.TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS and (
+                    envs.TPU_DCP_RANK_OPERAND or envs.TPU_DCP_INDEXER_A2A_SMALL_COLL
+                ):
+                    # Armed per layer by `arm_decode_qb_absorb_pairs`.
+                    qb_modes.append("pairs")
+                for qb_mode in qb_modes:
                     self.topk_op_dcp_qb_absorb[qb_mode] = (
                         self._build_streamidx_dcp_qb_absorb_op(
                             dcp_size, interleave_size, qb_mode
@@ -2208,6 +2244,12 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         compaction (`merge_overlap_fn`), returning `(local_topk, q, ql_nope)` so
         `PallasMLAttentionBackendImpl.forward` skips `_absorb_q` after the
         indexer wait.
+
+        `qb_mode` "pairs" (TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS): q_b and the
+        absorption run as one chip-pairs kernel under the local top-k, each core
+        streaming half the heads' weights; `q` is then the raw q heads' last
+        `HEAD_TAIL_LANES` lanes, `[T, H, HEAD_TAIL_LANES]`, as the standalone
+        decode pairs op returns it.
         """
         topk = self.topk_tokens
         mesh = get_or_create_dcp_mesh(axis_name=DCP_AXIS_NAME)
@@ -2251,12 +2293,31 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         num_lanes = mesh.size // dcp_size
         k_write_compact = envs.TPU_INDEXER_K_WRITE_COMPACT
         is_prequant = qb_mode == "prequant"
+        is_pairs = qb_mode == "pairs"
+        if is_pairs and not rank_operand:
+            raise ValueError("the chip-pairs q_b absorb needs the DCP rank operand")
+        pairs_lane_axes = tuple(a for a in mesh.axis_names if a != DCP_AXIS_NAME)
+
+        def _qb_absorb_pairs_fn(qb_x, qb_w, qb_s, w_uk_t, rank):
+            from vllm_torchtpu.kernels.mla.absorb_q import fused_qb_absorb_chip_pairs
+
+            return fused_qb_absorb_chip_pairs(
+                qb_x,
+                qb_w,
+                qb_s,
+                w_uk_t.astype(jnp.bfloat16),
+                rank,
+                num_cores=dcp_size,
+                axis=DCP_AXIS_NAME,
+                lane_axis=pairs_lane_axes[0] if pairs_lane_axes else None,
+            )
 
         qb_fn = {
             "prequant": _prequantized_matmul_jax,
             "pallas": _fp8_linear_pallas_jax,
             "pallas_hbm": _fp8_linear_pallas_hbm_pinned_jax,
             "xla": _quantized_matmul_jax,
+            "pairs": _qb_absorb_pairs_fn,
         }[qb_mode]
 
         def _absorb_fn(
@@ -2333,7 +2394,19 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     "lane scores every token",
                     q.shape[0],
                 )
-            local_topk, (q_out, ql_nope) = streamindex_topk_dcp(
+            if is_pairs:
+                # The kernel absorbs too: no merge-time work.
+                overlap_kw: dict[str, Any] = dict(
+                    overlap_args=(*ov_args, w_uk_t, rank_ids_arg),
+                    overlap_in_specs=(replicated,) * (len(ov_args) + 1) + (sharded,),
+                )
+            else:
+                overlap_kw = dict(
+                    overlap_args=ov_args,
+                    merge_overlap_fn=_absorb_fn,
+                    merge_overlap_args=(w_uk_t,),
+                )
+            local_topk, ov_out = streamindex_topk_dcp(
                 q,
                 weights,
                 cache_kv,
@@ -2364,12 +2437,14 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 shared_meta=shared_meta,
                 scheduling_group_base=self._chunk_group_base,
                 overlap_fn=qb_fn,
-                overlap_args=ov_args,
-                merge_overlap_fn=_absorb_fn,
-                merge_overlap_args=(w_uk_t,),
                 overlap_pin_max_tokens=pin_max_tokens,
                 overlap_out_specs=(replicated, replicated),
+                **overlap_kw,
             )
+            if is_pairs:
+                ql_nope, q_out = ov_out
+            else:
+                q_out, ql_nope = ov_out
             return cache_kv, local_topk, q_out, ql_nope
 
         def _qba_jax(
@@ -2615,7 +2690,11 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 )
             else:
                 qb_x, qb_w, _, w_uk_t = rest[:4]
-                q_out = qb_x.new_empty((qb_x.shape[0], qb_w.shape[1]))
+                q_out = qb_x.new_empty(
+                    (qb_x.shape[0], w_uk_t.shape[0], HEAD_TAIL_LANES)
+                    if is_pairs
+                    else (qb_x.shape[0], qb_w.shape[1])
+                )
                 ql_nope = qb_x.new_empty(
                     (qb_x.shape[0], w_uk_t.shape[0], w_uk_t.shape[2])
                 )
@@ -3020,6 +3099,7 @@ class VllmTPUIndexer(Indexer):
         w_uk_t: torch.Tensor | None = None,
         q_c_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
         token_split: bool = False,
+        qb_pairs_scale: torch.Tensor | None = None,
     ) -> (
         torch.Tensor
         | tuple[torch.Tensor, torch.Tensor | None]
@@ -3033,6 +3113,9 @@ class VllmTPUIndexer(Indexer):
         top-k op's merge wait and return `(topk, q, ql_nope)`; `q` and `ql_nope`
         are None where the op could not take it. When `q_c_fp8` is provided
         (TPU_FUSED_NORM_QKVA), `q_b` uses `_prequantized_matmul_jax` directly.
+        `qb_pairs_scale` (TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS, bf16 `qr`): run
+        both as the chip-pairs kernel, with q_b's scale as `[1, N]` f32; `q` is
+        then the raw q heads' tail lanes, as the standalone pairs op returns.
 
         `kw` (TPU_PREFILL_SEQ_PARALLEL): `wk_weights_proj` of every token of
         the step, computed by the caller; `hidden_states` then holds only this
@@ -3083,6 +3166,7 @@ class VllmTPUIndexer(Indexer):
                 w_uk_t=w_uk_t,
                 q_c_fp8=q_c_fp8,
                 token_split=token_split,
+                qb_pairs_scale=qb_pairs_scale,
             )
         if permuted and rope_half_split_leading_supported(rotary_emb):
             # Half-split columns: rope the whole head in place, no split/cat.
@@ -3132,6 +3216,7 @@ class VllmTPUIndexer(Indexer):
             w_uk_t=w_uk_t,
             q_c_fp8=q_c_fp8,
             token_split=token_split,
+            qb_pairs_scale=qb_pairs_scale,
         )
 
     def _finish_forward(
@@ -3147,6 +3232,7 @@ class VllmTPUIndexer(Indexer):
         w_uk_t=None,
         q_c_fp8=None,
         token_split=False,
+        qb_pairs_scale=None,
     ):
         # q_scale is fp32, so fold it in and cast back: the kernel expects the
         # weights in the activation dtype.
@@ -3166,6 +3252,9 @@ class VllmTPUIndexer(Indexer):
             if operands is None:
                 return self.indexer_op(hidden_states, q_fp8, k, weights), None, None
             qb_w, qb_s, qb_mode = operands
+            if qb_pairs_scale is not None:
+                assert q_c_fp8 is None and qb_mode in ("pallas", "pallas_hbm")
+                qb_mode, qb_s = "pairs", qb_pairs_scale
             if qb_mode == "prequant":
                 assert q_c_fp8 is not None
                 qb_xq, qb_xs = q_c_fp8
@@ -4269,6 +4358,29 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         """The projection that produces `q`, whichever of the two is wired."""
         return self.q_b_proj if self.q_lora_rank is not None else self.q_proj
 
+    def _indexer_qb_pairs_scale(
+        self,
+        q_c: torch.Tensor | None,
+        q_c_fp8: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> torch.Tensor | None:
+        """q_b's `[1, N]` scale when this bucket's indexer runs the chip-pairs
+        q_b absorb (`arm_decode_qb_absorb_pairs`): the decode buckets the
+        standalone pairs op takes, on a bf16 q latent. Else None."""
+        decode_fused_min = envs.TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS
+        if not (
+            getattr(self, "_qb_pairs_indexer", False)
+            and decode_fused_min > 0
+            and vllm_compilation_backends.model_tag == "backbone"
+            and q_c_fp8 is None
+            and q_c is not None
+            and q_c.device.type == "tpu"
+            and q_c.dtype == torch.bfloat16
+            and q_c.dim() == 2
+            and envs.bucket_gate_edge(decode_fused_min) < q_c.shape[0] <= 128
+        ):
+            return None
+        return cast(torch.Tensor, self._qb_pairs_sqb)
+
     def _qb_pairs_rank_args(self) -> tuple[torch.Tensor, ...]:
         return (cast(torch.Tensor, self._qb_pairs_rank),)
 
@@ -4556,6 +4668,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                     )
                 elif w_uk_t_ov is not None:
                     assert self.indexer is not None
+                    qb_pairs_scale = self._indexer_qb_pairs_scale(q_c, q_c_fp8)
                     early_topk, q, ql_nope_absorbed = self.indexer(
                         hidden_states,
                         q_c,
@@ -4564,6 +4677,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                         q_b_layer=self.q_b_proj,
                         w_uk_t=w_uk_t_ov,
                         q_c_fp8=q_c_fp8,
+                        qb_pairs_scale=qb_pairs_scale,
                         **index_kw,
                     )
                     if q is None:
@@ -4572,6 +4686,14 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                             qb_slot.value = q_c_fp8
                         q = self.q_b_proj(q_c)[0]
                         ql_nope_absorbed = None
+                    if getattr(self, "_qb_pairs_indexer", False):
+                        # Every bucket's graph lifts both scale buffers alike.
+                        q = _retain_buffers(
+                            q,
+                            self.q_b_proj.weight_scale
+                            if qb_pairs_scale is not None
+                            else self._qb_pairs_sqb,
+                        )
                 elif q is None and (
                     getattr(self, "qb_overlap", False)
                     and self.kimi_preprocess is None
