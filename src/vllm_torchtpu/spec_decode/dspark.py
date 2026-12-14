@@ -297,10 +297,20 @@ class DSparkProposer(DFlashProposer):
         ):
             # TPU_DSPARK_MARKOV_KERNEL reads request-major [rows, k, vs]
             # logits; the whole chain in one kernel, same ids as the loop below.
+            req_hidden = valid_hidden.view(padded_num_reqs, block_size, -1)[
+                :, sample_start:
+            ].reshape((block_size - sample_start) * padded_num_reqs, -1)
+            # Drafts that can fuse their LM head into the chain op do.
+            from vllm_torchtpu.models.minimax_m3.dspark import MiniMaxM3DSparkModel
+
+            if isinstance(self.draft_model, MiniMaxM3DSparkModel):
+                draft_tokens_chunk = self.draft_model.markov_draft_fused_hidden(
+                    req_hidden, prev
+                )
+                if draft_tokens_chunk is not None:
+                    return draft_tokens_chunk, hidden
             req_logits = self.draft_model.compute_draft_logits_shard(
-                valid_hidden.view(padded_num_reqs, block_size, -1)[
-                    :, sample_start:
-                ].reshape((block_size - sample_start) * padded_num_reqs, -1)
+                req_hidden
             ).view(padded_num_reqs, block_size - sample_start, -1)
             if req_logits.dtype == torch.bfloat16:
                 draft_tokens_chunk = self.draft_model.markov_draft_fused(

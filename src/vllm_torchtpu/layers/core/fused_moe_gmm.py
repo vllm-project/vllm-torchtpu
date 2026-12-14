@@ -1331,6 +1331,7 @@ def fused_moe_func(
     reduce_scatter: "combine_rs.RowScatter | None" = None,
     rs_rank: jax.Array | None = None,
     hidden_scale: jax.Array | None = None,
+    fold_plan: tuple[jax.Array, ...] | None = None,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -1348,6 +1349,11 @@ def fused_moe_func(
     reduce-scatter of its output (``combine_reduce_scatter``) and the result
     is this rank's [T / 8, H] rows of the sum over ranks; a step that would
     take another path raises.
+
+    ``fold_plan``: `moe_route_plan.fold_plan`'s outputs for these ids and
+    weights, made by the routing kernel (moe_route_select); a step that takes
+    the route-plan fold uses it in place of its own fold_plan call, any
+    other step ignores it.
 
     ``tp_experts`` is the dual layout of EP weights (TPU_MOE_DUAL_LAYOUT_MAX_TOKENS,
     layers/adapter/dense_fp4_dual.py): this rank's TP slice of every routed
@@ -1610,7 +1616,7 @@ def fused_moe_func(
         out = _route_plan_fold_moe(
             fold, hidden_states, w1, w1_scale, w2, w2_scale, physical_ids,
             routed_weights, experts_start, activation=activation,
-            skip_padded_tokens=skip_padded_tokens,
+            skip_padded_tokens=skip_padded_tokens, plan=fold_plan,
         )
         return _with_shared(out, shared)
     if (
@@ -1786,7 +1792,7 @@ def _route_plan_moe(
 
 def _route_plan_fold_moe(
     fold, hidden_states, w1, w1_scale, w2, w2_scale, physical_ids, routed_weights,
-    experts_start, *, activation, skip_padded_tokens,
+    experts_start, *, activation, skip_padded_tokens, plan=None,
 ) -> jax.Array:
     """`_stream_fold_moe` with the folded kernel's routing metadata from
     moe_route_plan.fold_plan (TPU_MOE_ROUTE_PLAN_KERNEL) instead of the EP
@@ -1794,23 +1800,42 @@ def _route_plan_fold_moe(
     the routes by local slot, so the same values.
 
     ``physical_ids`` / ``routed_weights``: before the EP remap (the kernel
-    remaps them)."""
+    remaps them). ``plan``: their fold plan, already made (fused_moe_func's
+    ``fold_plan``)."""
     from vllm_torchtpu.kernels.megablox import gmm_decode_stream
 
     chunk, slots, rcap = fold
     num_tokens = hidden_states.shape[0]
-    group_sizes, revert_t, weights, valid_count = moe_route_plan.fold_plan(
-        physical_ids,
-        routed_weights,
-        experts_start,
-        num_experts=w1.shape[0],
-        skip_padded=skip_padded_tokens,
-    )
+    if plan is None:
+        plan = moe_route_plan.fold_plan(
+            physical_ids,
+            routed_weights,
+            experts_start,
+            num_experts=w1.shape[0],
+            skip_padded=skip_padded_tokens,
+        )
+    group_sizes, revert_t, weights, valid_count = plan
     return gmm_decode_stream.gmm_decode_stream_fold(
         hidden_states, revert_t, weights, valid_count, w1, w2, group_sizes,
         w1_scale, w2_scale, jnp.array([0], dtype=jnp.int32),
         fuse_act=activation, chunk_rows=chunk, slots=slots, rcap=rcap,
         overlap=_fold_overlap(num_tokens),
+    )
+
+
+def route_plan_fold_tokens(num_tokens: int, topk: int, local_num_experts: int) -> bool:
+    """Whether an EP decode step of ``num_tokens`` may take the route-plan
+    fold (fused_moe_func's ``fold_plan`` is then worth making): the static
+    gates of that path that do not depend on the step's tensors. A step it
+    admits can still take another path, which ignores the plan."""
+    return (
+        _ROUTE_PLAN_KERNEL
+        and moe_route_plan.fold_supported(num_tokens, topk, local_num_experts)
+        and _fold_spec() is not None
+        and (
+            _FOLD_MIN_TOKENS <= num_tokens <= _fold_max_tokens()
+            or num_tokens <= _fold_small_max_tokens()
+        )
     )
 
 
@@ -1832,16 +1857,20 @@ _fold_logged: set[tuple[int, int]] = set()
 # run unfolded (same values) unless TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS
 # raises the bucket; those then keep at most _large_fold_rcap() rows in VMEM.
 _FOLD_MAX_TOKENS = 256
-# Decode buckets the fold serves: from _FOLD_MIN_TOKENS (smaller buckets
-# keep the unfolded path), and off whole 128-token tiles only up to
-# _FOLD_UNTILED_MAX_TOKENS (one TensorCore, 18 local experts: faster at
-# T=192..352, slower at 448 and 480).
+# Smallest decode bucket the fold serves (smaller buckets keep the unfolded
+# path); every bucket from it up to _fold_max_tokens() folds, off whole
+# 128-token tiles too.
 _FOLD_MIN_TOKENS = 128
-_FOLD_UNTILED_MAX_TOKENS = 384
 
 
 def _fold_max_tokens() -> int:
     return max(_FOLD_MAX_TOKENS, envs.TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS)
+
+
+def _fold_small_max_tokens() -> int:
+    """Buckets below _FOLD_MIN_TOKENS the route-plan fold serves too
+    (TPU_MOE_DECODE_STREAM_FOLD_SMALL_MAX_TOKENS; 0 = none)."""
+    return min(envs.TPU_MOE_DECODE_STREAM_FOLD_SMALL_MAX_TOKENS, _FOLD_MIN_TOKENS - 1)
 
 
 def _large_fold_rcap() -> int:
@@ -1871,8 +1900,10 @@ def _stream_fold_plan(
     rows = num_tokens * topk
     if (
         stream is None
-        or not _FOLD_MIN_TOKENS <= num_tokens <= _fold_max_tokens()
-        or (num_tokens % 128 and num_tokens > _FOLD_UNTILED_MAX_TOKENS)
+        or not (
+            _FOLD_MIN_TOKENS <= num_tokens <= _fold_max_tokens()
+            or (route_plan_fold and num_tokens <= _fold_small_max_tokens())
+        )
         or tc_shared
         or not (_BOUNDED_ONEHOT and _COUNTING_SORT and rows <= _SINGLE_SORT_MAX_ROWS)
         or envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() == "on"
@@ -1899,7 +1930,7 @@ def _stream_fold_plan(
         max_rcap = min(max_rcap, large) if max_rcap else large
     rcap = gmm_decode_stream.fold_rcap(
         num_tokens, topk, hidden_size, w2.shape[1], w2.shape[2], chunk, slots,
-        max_rcap,
+        max_rcap, pad_rows=route_plan_fold and num_tokens < _FOLD_MIN_TOKENS,
     )
     if rcap is None:
         return None

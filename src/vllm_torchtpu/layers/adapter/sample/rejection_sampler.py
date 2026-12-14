@@ -865,37 +865,37 @@ def _synthetic_verify_rows_impl(
     total_tokens = draft_token_ids.shape[0]
     batch_size = num_draft_tokens.shape[0]
     device = draft_token_ids.device
-    draft_token_ids = draft_token_ids.to(torch.int64)
-    group_indices = group_indices.to(torch.int64)
+    # int32 throughout (ids, counts and positions all fit): TPU emulates
+    # int64, so every int64 op here was a pair of 32-bit ops or a split.
+    draft_token_ids = draft_token_ids.to(torch.int32)
+    group_indices = group_indices.to(torch.int32)
+    num_draft = num_draft_tokens.to(torch.int32)
 
     accepted = (accept_u < synthetic_conditional_rates[group_indices]) & (
         draft_token_ids >= 0
     )
     match_mask = segment_ids.unsqueeze(0) == torch.arange(
-        batch_size, device=device
+        batch_size, dtype=segment_ids.dtype, device=device
     ).unsqueeze(1)
     valid_slot_mask = torch.any(
-        match_mask
-        & (group_indices.unsqueeze(0) < num_draft_tokens.to(torch.int64).unsqueeze(1)),
+        match_mask & (group_indices.unsqueeze(0) < num_draft.unsqueeze(1)),
         dim=0,
     )
     rejected_slot = match_mask & (valid_slot_mask & ~accepted).unsqueeze(0)
-    large_value = torch.tensor(total_tokens, dtype=torch.int64, device=device)
+    large_value = torch.tensor(total_tokens, dtype=torch.int32, device=device)
     # Slots of a request are consecutive with increasing group index, so its
     # first rejected slot is the smallest position.
-    positions = torch.arange(total_tokens, dtype=torch.int64, device=device)
+    positions = torch.arange(total_tokens, dtype=torch.int32, device=device)
     first_rejected_pos = torch.min(
         torch.where(rejected_slot, positions.unsqueeze(0), large_value), dim=1
     ).values
     any_rejected = first_rejected_pos < total_tokens
     safe_pos = torch.clamp(first_rejected_pos, max=total_tokens - 1)
-    accepted_count = torch.where(
-        any_rejected, group_indices[safe_pos], num_draft_tokens.to(torch.int64)
-    )
+    accepted_count = torch.where(any_rejected, group_indices[safe_pos], num_draft)
     logits_row = torch.where(
         any_rejected,
-        target_logits_indices.to(torch.int64)[safe_pos],
-        bonus_logits_indices.to(torch.int64),
+        target_logits_indices.to(torch.int32)[safe_pos],
+        bonus_logits_indices.to(torch.int32),
     )
     rows = final_logits_indices[logits_row].to(torch.int32)
     recover_draft = torch.where(
@@ -903,6 +903,8 @@ def _synthetic_verify_rows_impl(
         draft_token_ids[safe_pos],
         torch.full_like(accepted_count, -1),
     )
+    accepted_count = accepted_count.to(torch.int64)
+    recover_draft = recover_draft.to(torch.int64)
     return accepted_count, rows, recover_draft
 
 

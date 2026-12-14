@@ -574,6 +574,7 @@ def measured_packed_staging_layout_fingerprint(
     interleave_size: int,
     layout_getter: Callable[[Any], Any] | None = None,
     package_version: Callable[[str], str] | None = None,
+    staging_tensor: Any | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Measure and hash a 1-storage packed staging buffer over a raw fingerprint.
 
@@ -581,8 +582,31 @@ def measured_packed_staging_layout_fingerprint(
     can size their KV pools and staging depths independently while failing
     closed on any mismatch in per-page byte order, offsets, padding, tiling,
     or underlying raw pool geometry.
+
+    A DMA ``staging_layout`` (stage3_wire_dma) measures ``staging_tensor``,
+    the ``[rows, units, 4, 512]`` int8 rows the manifest registers as a byte
+    view, and records ``staging_order="dma"`` plus the page plan in the
+    payload; the XLA layout records ``staging_order="bytes"``.
     """
-    from vllm_torchtpu.offload.raiden_staging import ROW_FORMAT, STAGING_LANES
+    from vllm_torchtpu.offload.raiden_staging import STAGING_LANES
+
+    if staging_layout.dma:
+        return _measured_dma_packed_staging_fingerprint(
+            schema=schema,
+            tag=tag,
+            raw_manifest=raw_manifest,
+            packed_manifest=packed_manifest,
+            staging_layout=staging_layout,
+            staging_tensor=staging_tensor,
+            raw_fingerprint=raw_fingerprint,
+            raw_payload=raw_payload,
+            page_tokens=page_tokens,
+            tp_size=tp_size,
+            dcp_size=dcp_size,
+            interleave_size=interleave_size,
+            layout_getter=layout_getter,
+            package_version=package_version,
+        )
 
     if not isinstance(packed_manifest, PoolManifest) or len(packed_manifest.pools) != 1:
         raise ValueError("packed_manifest must be a 1-pool PoolManifest")
@@ -647,14 +671,12 @@ def measured_packed_staging_layout_fingerprint(
             "itemsize": int(geom.itemsize),
             "offset_bytes": int(off),
             "page_bytes": int(pbytes),
-            "page_format": "bytes" if wr is None else "word_rows",
         }
-        for pool, geom, off, pbytes, wr in zip(
+        for pool, geom, off, pbytes in zip(
             raw_manifest.pools,
             staging_layout.pools,
             staging_layout.offsets,
             staging_layout.page_bytes,
-            staging_layout.word_rows,
             strict=True,
         )
     ]
@@ -670,11 +692,126 @@ def measured_packed_staging_layout_fingerprint(
         "interleave_size": interleave_size if dcp_size > 1 else 0,
         "payload_bytes": int(staging_layout.payload_bytes),
         "row_bytes": row_bytes,
+        "staging_order": "bytes",
         "staging_page_shape": list(expected_tail),
         "staging_dtype_tag": packed_pool.dtype_tag,
         "staging_minor_to_major": list(minor_to_major),
         "staging_tiles": [list(tile) for tile in tiles],
-        "staging_row_format": ROW_FORMAT,
         "packed_entries": packed_entries,
+    }
+    return canonical_layout_fingerprint(payload), payload
+
+
+def _measured_dma_packed_staging_fingerprint(
+    *,
+    schema: str,
+    tag: str,
+    raw_manifest: PoolManifest,
+    packed_manifest: PoolManifest,
+    staging_layout: Any,
+    staging_tensor: Any,
+    raw_fingerprint: str,
+    raw_payload: dict[str, Any],
+    page_tokens: int,
+    tp_size: int,
+    dcp_size: int,
+    interleave_size: int,
+    layout_getter: Callable[[Any], Any] | None,
+    package_version: Callable[[str], str] | None,
+) -> tuple[str, dict[str, Any]]:
+    """`measured_packed_staging_layout_fingerprint` of DMA-layout rows."""
+    import dataclasses
+
+    if staging_tensor is None:
+        raise ValueError("a DMA packed staging layout needs its staging_tensor")
+    if not isinstance(packed_manifest, PoolManifest) or len(packed_manifest.pools) != 1:
+        raise ValueError("packed_manifest must be a 1-pool PoolManifest")
+    packed_pool = packed_manifest.pools[0]
+    if packed_pool.tag != tag:
+        raise ValueError(
+            f"packed_manifest tag must be {tag!r}, got {packed_pool.tag!r}"
+        )
+    if len(raw_manifest.pools) != len(staging_layout.pools):
+        raise ValueError(
+            "raw_manifest pool count disagrees with staging_layout: "
+            f"{len(raw_manifest.pools)} vs {len(staging_layout.pools)}"
+        )
+    plan = staging_layout.dma_plan
+    if plan is None:
+        raise RuntimeError("DMA packed staging layout has no page plan")
+    getter = layout_getter or _default_layout_getter
+    version = package_version or importlib.metadata.version
+    shape = tuple(int(dim) for dim in staging_tensor.shape)
+    element_bits = 8 * int(staging_tensor.element_size())
+    row_bytes = int(staging_layout.row_bytes)
+    expected_tail = tuple(int(d) for d in staging_layout.staging_shape[1:])
+    if len(shape) != 4 or element_bits != 8 or shape[1:] != expected_tail:
+        raise RuntimeError(
+            f"DMA packed staging storage shape={shape} bits={element_bits} "
+            f"does not match expected (_, {expected_tail}) i8"
+        )
+    layout = getter(staging_tensor)
+    if layout is None:
+        raise RuntimeError(
+            "Admitted DMA packed staging storage has no materialized TPU layout"
+        )
+    raw_minor_to_major, raw_tiles, _ = layout
+    minor_to_major = tuple(int(dim) for dim in raw_minor_to_major)
+    tiles = tuple(tuple(int(dim) for dim in tile) for tile in raw_tiles)
+    if minor_to_major != _row_major_minor_to_major(4):
+        raise RuntimeError(
+            "DMA packed staging failed physical order check: "
+            f"measured={minor_to_major}, expected=(3, 2, 1, 0)"
+        )
+    # A row is whole units of [4, 512]: a first tile dividing both minor
+    # dims leaves no padding inside or between rows.
+    sub, lanes = expected_tail[-2], expected_tail[-1]
+    tiles_ok = (
+        len(tiles) >= 1
+        and len(tiles[0]) == 2
+        and tiles[0][0] > 0
+        and tiles[0][1] > 0
+        and sub % tiles[0][0] == 0
+        and lanes % tiles[0][1] == 0
+    )
+    if not tiles_ok:
+        raise RuntimeError(
+            f"DMA packed staging tiles {tiles} pad the rows of shape {shape}"
+        )
+    packed_entries = [
+        {
+            "tag": class_tag(pool.tag),
+            "page_shape": list(geom.shape[1:]),
+            "dtype": str(geom.dtype),
+            "itemsize": int(geom.itemsize),
+            "page_bytes": int(pbytes),
+        }
+        for pool, geom, pbytes in zip(
+            raw_manifest.pools,
+            staging_layout.pools,
+            staging_layout.page_bytes,
+            strict=True,
+        )
+    ]
+    payload: dict[str, Any] = {
+        "schema": schema,
+        "torch_tpu": version("torch_tpu"),
+        "libtpu": libtpu_key(package_version),
+        "raw_fingerprint": raw_fingerprint,
+        "raw_payload": raw_payload,
+        "page_tokens": page_tokens,
+        "tp_size": tp_size,
+        "dcp_size": dcp_size,
+        "interleave_size": interleave_size if dcp_size > 1 else 0,
+        "payload_bytes": int(staging_layout.payload_bytes),
+        "row_bytes": row_bytes,
+        "staging_order": "dma",
+        "staging_wide_pages": bool(staging_layout.wide_pages),
+        "staging_page_shape": list(expected_tail),
+        "staging_dtype_tag": packed_pool.dtype_tag,
+        "staging_minor_to_major": list(minor_to_major),
+        "staging_tiles": [list(tile) for tile in tiles],
+        "packed_entries": packed_entries,
+        "dma_plan": [dataclasses.asdict(copy) for copy in plan],
     }
     return canonical_layout_fingerprint(payload), payload

@@ -33,15 +33,15 @@ def _weights():
     return w1, w2, s1, s2
 
 
-def _routing(num_tokens, topk, seed, local_share, hot=None):
-    """EP routing of one rank: local expert ids in [0, G) or -1, the
+def _routing(num_tokens, topk, seed, local_share, hot=None, lo=0):
+    """EP routing of one rank: local expert ids in [lo, G) or -1, the
     expert-sorted routed row of each (token, k), group sizes, valid rows."""
     rng = np.random.default_rng(seed)
     ids = np.full((num_tokens, topk), -1, np.int32)
     for t in range(num_tokens):
         for k in range(topk):
             if rng.random() < local_share:
-                ids[t, k] = hot if hot is not None else rng.integers(0, G)
+                ids[t, k] = hot if hot is not None else rng.integers(lo, G)
         loc = [e for e in ids[t] if e >= 0]
         if len(set(loc)) != len(loc):  # an expert at most once per token
             seen = set()
@@ -97,6 +97,9 @@ def _unfolded(hidden, revert, w, gs, valid, order, wts, slots):
         (192, 4, 0.12, 3, 512, None, 150),  # T % 128 != 0: a 64-token last block
         (288, 4, 0.1, 3, 256, 3, None),  # 32-token last block, a hot expert
         (480, 4, 0.06, 2, 256, None, 470),  # 96-token last block
+        (448, 4, 0.08, 3, 512, 1, None),  # 64-token last block, a hot expert
+        (16, 4, 0.3, 3, 128, None, 9),  # 64 routed rows in one 128-row block
+        (48, 4, 0.4, 3, 256, 1, None),  # 192 routed rows rounded up to 256
     ],
 )
 @pytest.mark.parametrize("overlap", ["", "comb+hid+mask"])
@@ -126,6 +129,42 @@ def test_fold_matches_unfolded(
     np.testing.assert_array_equal(out, ref)
     if share == 0:
         assert not out.any()
+
+
+@pytest.mark.parametrize(
+    "num_tokens,rcap,lo",
+    [
+        (128, 512, 3),  # groups 0-2 empty: the chunk issued ahead is group 3's
+        (128, 128, 4),  # the same, over windows of 128 rows
+        (32, 128, G - 1),  # only the last group is hit
+    ],
+)
+@pytest.mark.parametrize("overlap", ["", "comb+hid+mask"])
+def test_fold_first_hit_group_past_zero(num_tokens, rcap, lo, overlap):
+    wts = _weights()
+    revert, gs, valid, w, order = _routing(num_tokens, 4, 11, 0.5, lo=lo)
+    assert gs[:lo].sum() == 0 and gs[lo] > 0
+    hidden = jax.random.uniform(
+        jax.random.key(5), (num_tokens, K), jnp.float32, -1, 1
+    ).astype(jnp.bfloat16)
+    ref = _unfolded(hidden, revert, w, gs, valid, order, wts, 3)
+    w1, w2, s1, s2 = wts
+    out = S.gmm_decode_stream_fold(
+        hidden, jnp.asarray(revert), jnp.asarray(w), jnp.asarray([valid], jnp.int32),
+        w1, w2, jnp.asarray(gs), s1, s2, jnp.zeros((1,), jnp.int32),
+        fuse_act="swigluoai", chunk_rows=CHUNK, slots=3, rcap=rcap, interpret=True,
+        overlap=overlap,
+    )
+    out = np.asarray(out.astype(jnp.float32))
+    if valid <= rcap:
+        np.testing.assert_array_equal(out, ref)
+        return
+    # Windowed: rounded once per window (test_fold_windows_past_rcap).
+    np.testing.assert_allclose(out, ref, rtol=0, atol=2e-2 * np.abs(ref).max())
+    local = np.asarray(w, np.float32) != 0
+    first = np.all(~local | (revert.reshape(num_tokens, 4) < rcap), axis=1)
+    assert first.any()
+    np.testing.assert_array_equal(out[first], ref[first])
 
 
 @pytest.mark.parametrize(
@@ -174,6 +213,9 @@ def test_fold_rcap():
     assert S.fold_rcap(128, 4, K, F, K, CHUNK, 3, max_rcap=256) == 256
     assert S.fold_rcap(96, 4, K, F, K, CHUNK, 3) == 384  # any T in 16-row tiles
     assert S.fold_rcap(24, 4, K, F, K, CHUNK, 3) is None  # T % 16
+    # T * topk off 128-row blocks: only with pad_rows (the route-plan fold)
+    assert S.fold_rcap(48, 4, K, F, K, CHUNK, 3) is None
+    assert S.fold_rcap(48, 4, K, F, K, CHUNK, 3, pad_rows=True) == 256
     # Served shape (MiniMax M3 EP8 decode, T=256): fits with 3 and 4 slots.
     r3 = S.fold_rcap(256, 4, 6144, 3072, 6144, 1536, 3)
     r4 = S.fold_rcap(256, 4, 6144, 3072, 6144, 1536, 4)
@@ -315,12 +357,13 @@ def test_fold_plan_token_gate(monkeypatch):
     s1 = jax.ShapeDtypeStruct((g, k // 128, 1, 2 * f), jnp.float32)
     s2 = jax.ShapeDtypeStruct((g, f // 128, 1, k), jnp.float32)
 
-    def plan(t):
+    def plan(t, route_plan_fold=False):
         return M._stream_fold_plan(
             jax.ShapeDtypeStruct((t, k), jnp.bfloat16), w1, w2, s1, s2,
             jax.ShapeDtypeStruct((t, 4), jnp.bfloat16), topk=4,
             activation="swigluoai", rhs_quant_dtype=None, padded_hidden_size=k,
             onehot_moe_permute_threshold=2048, tc_shared=False,
+            route_plan_fold=route_plan_fold,
         )
 
     assert plan(128) == (1536, 3, 512)
@@ -328,6 +371,18 @@ def test_fold_plan_token_gate(monkeypatch):
     assert plan(256) == (1536, 3, 1024)
     assert plan(384) is None and plan(512) is None
     assert plan(96) is None and plan(64) is None  # below _FOLD_MIN_TOKENS
+    # Small buckets fold through the route plan up to the knob (default 96),
+    # routed rows rounded up to 128-row blocks.
+    assert plan(96, route_plan_fold=True) == (1536, 3, 384)
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_SMALL_MAX_TOKENS", "0")
+    assert plan(32, route_plan_fold=True) is None
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_SMALL_MAX_TOKENS", "48")
+    assert plan(16, route_plan_fold=True) == (1536, 3, 128)
+    assert plan(32, route_plan_fold=True) == (1536, 3, 128)
+    assert plan(48, route_plan_fold=True) == (1536, 3, 256)
+    assert plan(64, route_plan_fold=True) is None and plan(48) is None
+    assert plan(128, route_plan_fold=True) == (1536, 3, 512)
+    monkeypatch.delenv("TPU_MOE_DECODE_STREAM_FOLD_SMALL_MAX_TOKENS")
     # Opt-in larger buckets keep a 512-row cap (further windows above it);
     # the default buckets are unchanged.
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS", "512")
@@ -335,7 +390,7 @@ def test_fold_plan_token_gate(monkeypatch):
     assert plan(256) == (1536, 3, 1024)
     assert plan(384) == (1536, 3, 512) and plan(512) == (1536, 3, 512)
     assert plan(288) == (1536, 3, 512) and plan(352) == (1536, 3, 512)
-    assert plan(448) is None and plan(480) is None  # off 128-token tiles, > 384
+    assert plan(448) == (1536, 3, 512) and plan(480) == (1536, 3, 512)
     assert plan(640) is None
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP", "256")
     assert plan(384) == (1536, 3, 256) and plan(256) == (1536, 3, 1024)

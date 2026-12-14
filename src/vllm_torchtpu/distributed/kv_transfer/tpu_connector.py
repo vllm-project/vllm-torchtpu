@@ -3480,10 +3480,12 @@ class TPURaidenConnectorWorker:
         packed_rows = pd_staging_rows(self.vllm_config)
         if packed_rows > 0:
             from vllm_torchtpu.offload.raiden_staging import (
+                STAGING_LANES,
                 StagingBuffer,
                 StagingRows,
                 kv_cache_config_leaves,
                 layout_from_tensors,
+                stage3_wire_dma,
             )
 
             max_req_blocks = int(self._max_request_blocks())
@@ -3496,7 +3498,15 @@ class TPURaidenConnectorWorker:
                 raw_manifest.storages[pool.storage_index] for pool in raw_manifest.pools
             ]
             num_blocks = int(raw_manifest.pools[0].num_blocks)
-            layout = layout_from_tensors(raw_pools, num_blocks, packed_rows)
+            wire_dma = stage3_wire_dma()
+            layout = layout_from_tensors(
+                raw_pools, num_blocks, packed_rows, dma=wire_dma, wide=wire_dma or None
+            )
+            if wire_dma and not layout.dma:
+                raise RuntimeError(
+                    "stage3_wire_dma: the Stage-3 KV arrays have no DMA "
+                    "placement (see the staging-path log line)"
+                )
             allocated = layout.rows * layout.row_bytes
             if runner.kv_cache_config is None:
                 raise RuntimeError(
@@ -3516,6 +3526,8 @@ class TPURaidenConnectorWorker:
                 num_blocks=num_blocks,
                 rows=packed_rows,
                 device=raw_pools[0].device,
+                dma=wire_dma,
+                wide=wire_dma or None,
             )
             with torch.no_grad():
                 staging.precompile(max_pairs=PACKED_STAGE3_CHUNK_MAX)
@@ -3523,7 +3535,9 @@ class TPURaidenConnectorWorker:
             manifest = rpm.build_packed_pool_manifest(
                 tag=rpm.TAG_MM3_PACKED,
                 layer_name="minimax_m3.packed_staging",
-                staging_tensor=staging.tensor,
+                staging_tensor=staging.tensor.view(
+                    packed_rows, staging.row_bytes // STAGING_LANES, STAGING_LANES
+                ),
                 staging_rows=packed_rows,
                 row_bytes=staging.row_bytes,
             )
@@ -3894,6 +3908,7 @@ class TPURaidenConnectorWorker:
                     raw_manifest=self._stage3_raw_manifest,
                     packed_manifest=manifest,
                     staging_layout=self._stage3_packed.staging.layout,
+                    staging_tensor=self._stage3_packed.staging.tensor,
                     raw_fingerprint=raw_fp,
                     raw_payload=raw_payload,
                     page_tokens=page_tokens,

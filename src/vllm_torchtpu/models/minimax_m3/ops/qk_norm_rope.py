@@ -17,11 +17,12 @@ import functools
 from collections.abc import Callable
 
 import jax
+import jax.numpy as jnp
 import torch
 from torch_tpu._internal import pallas
 
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4, qk_norm_rope
+from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads, msa_fp4, qk_norm_rope
 
 logger = init_logger(__name__)
 
@@ -65,6 +66,18 @@ _KERNELS = {
 }
 
 
+def _e4m3_queries(e4m3_dcp: int, part: str, num_tokens: int) -> bool:
+    """Whether q comes out e4m3: pre-rotated queries of a step whose DCP
+    group of `e4m3_dcp` ranks takes them as e4m3
+    (`msa_dcp_heads.queries_arrive_e4m3`) take that cast here instead of in
+    a pass of its own."""
+    return (
+        part != "kv"
+        and msa_fp4.queries_prerotated(e4m3_dcp > 0, num_tokens)
+        and msa_dcp_heads.queries_arrive_e4m3(num_tokens, e4m3_dcp)
+    )
+
+
 @functools.cache
 def get_qk_norm_rope_op(
     num_heads: int,
@@ -74,10 +87,13 @@ def get_qk_norm_rope_op(
     q_head_major: bool,
     rotate_queries: bool = False,
     part: str = "all",
+    e4m3_dcp: int = 0,
 ) -> Callable[..., torch.Tensor | tuple[torch.Tensor, ...]]:
     """`qk_norm_rope.qk_norm_rope` as a torch op, built once per config from
     module ``__init__`` (as `ops.msa.get_msa_op`). `rotate_queries`: q and
-    index_q come out rotated on steps that `msa_fp4.queries_prerotated`.
+    index_q come out rotated on steps that `msa_fp4.queries_prerotated`;
+    `e4m3_dcp` (the layer's DCP degree, with `rotate_queries`): q comes out
+    e4m3 on steps that `_e4m3_queries`.
     ``part`` "kv" / "q" takes only those columns of qkv and returns only
     their heads (`qk_norm_rope.qk_norm_rope_kv` / `_q`)."""
     kernel = _KERNELS[part]
@@ -95,6 +111,8 @@ def get_qk_norm_rope_op(
         # out head-major: the kernel writes it so, and the token-major view
         # returned is a transpose of it (no relayout copy of q).
         head_major = q_head_major or (rotate and part != "kv")
+        if _e4m3_queries(e4m3_dcp, part, num_tokens):
+            kw["q_dtype"] = jnp.float8_e4m3fn
         res = kernel(
             qkv,
             cos_sin,
@@ -138,6 +156,8 @@ def get_qk_norm_rope_op(
             return _norm_rope(qkv, cos_sin, weight)
 
     suffix = "" if part == "all" else f"_{part}"
+    if e4m3_dcp:
+        suffix += f"_q8d{e4m3_dcp}"
     op = pallas.jax_op(
         f"pallas::minimax_m3_qk_norm_rope{suffix}_q{num_heads}_kv{num_kv_heads}"
         f"_d{head_dim}_e{eps!r}_hm{int(q_head_major)}{'_qr' if rotate_queries else ''}".replace(
@@ -154,6 +174,8 @@ def get_qk_norm_rope_op(
             else (num_tokens, num_heads * head_dim)
         )
         q = qkv.new_empty(q_shape)
+        if _e4m3_queries(e4m3_dcp, part, num_tokens):
+            q = q.to(torch.float8_e4m3fn)
         if part == "q":
             return q
         kv = qkv.new_empty((num_tokens, num_kv_heads * head_dim))

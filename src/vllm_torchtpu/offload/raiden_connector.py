@@ -24,6 +24,12 @@ Enable it via:
         "kv_connector_extra_config": {"cpu_bytes_to_use": ...}
     }'
 
+`cpu_bytes_to_use` is the host pool in bytes, or "auto": the host memory left
+after warm-up minus `host_pool_headroom_gib` (default 20), at most
+`host_pool_max_bytes` (single-host engines; see `host_pool_size`).
+`host_pool_fit_check` ("off" / "warn" / "error") checks a fixed size against
+the same figures; unset keeps the cgroup-v2-only check.
+
 Core mechanisms:
 
 - Save fence: Guarantees background store jobs read HBM only after the forward
@@ -259,8 +265,10 @@ class WriteBackPolicy:
     # window_blocks` free blocks behind the window, so a step that allocates
     # past the window does not reallocate them unstored. Resident chunks there
     # stay held for the window, which keeps the host LRU's refresh order.
-    # 1 turns it off.
     store_ahead_factor: int = 2
+    # Per-block only: hold a host load back to a later step once the loads
+    # this step already took `window_blocks` fresh blocks (`_wb_defer_load`).
+    defer_loads: bool = True
 
     @classmethod
     def from_extra_config(cls, extra_config: Mapping) -> WriteBackPolicy | None:
@@ -439,16 +447,22 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 store_reserve=tpu_envs.TPU_RAIDEN_STAGING_STORE_RESERVE,
                 rescue_split=self._staged_rescue
                 and bool(tpu_envs.TPU_RAIDEN_STAGED_RESCUE_SPLIT),
+                load_stats_interval_s=spec.load_stats_interval_s,
+                load_rows=spec.load_rows,
+                eager_load_refill=spec.eager_load_refill,
             )
             logger.info(
                 "TPURaidenOffloadingConnector: staged offload on (scheduler): "
                 "%d staging rows of ~%d bytes per rank, parts of <= %d blocks; "
                 "transfer stats every 60 s; %d rows reserved for stores, "
+                "%d rows reserved for loads, eager load refill %s, "
                 "staged rescue %s (split %s)",
                 staging_blocks,
                 row_bytes,
                 self._staged.max_part_rows,
                 self._staged.store_reserve,
+                self._staged.load_rows,
+                self._staged.eager_load_refill,
                 self._staged_rescue,
                 self._staged.rescue_split,
             )
@@ -633,8 +647,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             return False
         self._wb_window_stale = True
         self._wb_blocks[req_id] = blocks
+        # Thousands of blocks per finished request: no throwaway set per block.
+        owners = self._wb_owners
         for bid in blocks:
-            self._wb_owners.setdefault(bid, set()).add(req_id)
+            holders = owners.get(bid)
+            if holders is None:
+                owners[bid] = {req_id}
+            else:
+                holders.add(req_id)
         return True
 
     def _wb_near_eviction(self) -> list[str]:
@@ -846,17 +866,25 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             return picked, ahead
         self._wb_window_stale = False
         self.wb_counters["window_scans"] += 1
+        if not self._wb_owners:
+            return picked, ahead
+        # Walks the whole window (and the ahead windows): keep it to locals.
+        holders_of = self._wb_owners.get
         queue = self._block_pool.free_block_queue
+        tail = queue.fake_free_list_tail
         block = queue.fake_free_list_head.next_free_block
         skip = self._wb_ahead_resident
-        for i in range(policy.window_blocks * policy.store_ahead_factor):
-            if block is None or block is queue.fake_free_list_tail:
+        window = policy.window_blocks
+        for i in range(window * policy.store_ahead_factor):
+            if block is None or block is tail:
                 break
             bid = block.block_id
-            out = picked if i < policy.window_blocks else ahead
-            if out is picked or bid not in skip:
-                for req_id in self._wb_owners.get(bid, ()):
-                    out.setdefault(req_id, set()).add(bid)
+            holders = holders_of(bid)
+            if holders:
+                out = picked if i < window else ahead
+                if out is picked or bid not in skip:
+                    for req_id in holders:
+                        out.setdefault(req_id, set()).add(bid)
             block = block.next_free_block
         return picked, ahead
 
@@ -1238,7 +1266,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         first attention group only: an approximation of what the step
         allocates."""
         policy = self._write_back
-        if policy is None or not policy.per_block or self._block_pool is None:
+        if (
+            policy is None
+            or not policy.per_block
+            or not policy.defer_loads
+            or self._block_pool is None
+        ):
             return False
         tokens_per_block = next(
             g.tokens_per_block
@@ -1369,14 +1402,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             tokens_per_chunk = group_config.tokens_per_chunk
             hashes_per_chunk = group_config.hashes_per_chunk
             start_chunk = num_local_tokens // tokens_per_chunk
-            keys = [
+            keys = (
                 make_offload_key(block_hashes[idx], group_config.group_idx)
                 for idx in range(
                     (start_chunk + 1) * hashes_per_chunk - 1,
                     len(block_hashes),
                     hashes_per_chunk,
                 )
-            ]
+            )
             num_chunks = self._raiden_manager.count_resident_prefix(keys)
             group_end = (start_chunk + num_chunks) * tokens_per_chunk
             hit_end = group_end if hit_end is None else min(hit_end, group_end)
@@ -1468,6 +1501,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     self._raiden_manager.submit_store_job(
                         job_id, parked.keys, parked.device_block_ids
                     )
+        if self._staged is not None:
+            # eager_load_refill (else a no-op): rows the acks above gave back
+            # go to queued loads now, not at the next build_connector_meta.
+            self._staged.refill()
         super().update_connector_output(connector_output)
 
 
@@ -1510,6 +1547,9 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
 
         return _prefix_aware_load_enabled()
 
+    _early_unpack: bool = False
+    _staging_ran_for: RaidenOffloadingConnectorMetadata | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -1540,7 +1580,11 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             offloading_config, vllm_config, kv_cache_config
         )
         self._skip_draft_kv = spec.skip_draft_kv
-        self._staging_blocks = getattr(spec, "staging_blocks", 0)
+        self._staging_blocks = spec.staging_blocks
+        # eager_load_refill: unpack landed loads in start_load_kv, before the
+        # step's forward, instead of after it in get_transfer_results.
+        self._early_unpack = bool(spec.eager_load_refill)
+        self._staging_ran_for: RaidenOffloadingConnectorMetadata | None = None
 
         # pyrefly: ignore[bad-override-mutable-attribute]
         self.connector_scheduler: TPURaidenOffloadingScheduler | None = None
@@ -1774,10 +1818,11 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
     def _run_staging(self, meta: RaidenOffloadingConnectorMetadata) -> None:
         """Unpacks the staging rows of landed loads into their blocks.
 
-        Enqueued after this step's forward and before this step echoes the
-        loads finished, so each request's first forward, in a later step,
-        runs behind its unpack. The rows go back to the scheduler only once
-        the unpack's event retires on every rank.
+        Enqueued after this step's forward (with eager_load_refill: before
+        it, from start_load_kv) and before this step echoes the loads
+        finished, so each request's first forward, in a later step, runs
+        behind its unpack. The rows go back to the scheduler only once the
+        unpack's event retires on every rank.
         """
         if not meta.staging_unpacks:
             return
@@ -1810,6 +1855,20 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 rows.extend(part_rows)
             self._staging.pack(blocks, rows)
             _enqueue_pool_writes([self._staging.tensor])
+        if (
+            self._early_unpack
+            and isinstance(meta, RaidenOffloadingConnectorMetadata)
+            and meta.staging_unpacks
+        ):
+            # eager_load_refill: unpack now, after the late-store packs (an
+            # unpack may write blocks those packs read) and before this
+            # step's forward. The forward never touches these blocks: their
+            # request is still waiting for its load, and is echoed finished
+            # only in this step. The unpack's event then usually retires by
+            # this step's get_transfer_results (which runs after the previous
+            # forward is proven done), so the rows return a step earlier.
+            self._run_staging(meta)
+            self._staging_ran_for = meta
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         # Load failures only travel in get_transfer_results().failed_recving.
@@ -1831,7 +1890,9 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         meta = self._get_connector_metadata()
         assert isinstance(meta, RaidenOffloadingConnectorMetadata)
 
-        self._run_staging(meta)
+        if self._staging_ran_for is not meta:
+            self._run_staging(meta)
+        self._staging_ran_for = None
 
         if meta.fence_job_ids:
             # Establish an asynchronous device fence before acknowledging store jobs:

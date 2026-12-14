@@ -41,6 +41,7 @@ per-array one, so the offload namespace is salted when staging is on.
 
 from __future__ import annotations
 
+import collections
 import functools
 import hashlib
 import math
@@ -52,6 +53,16 @@ from typing import TYPE_CHECKING, Any
 
 import jax
 
+from vllm_torchtpu.kernels.staging_dma import (
+    DMA_HALF as _DMA_HALF,
+    DMA_LANES as _DMA_LANES,
+    DMA_QUARTER as _DMA_QUARTER,
+    DMA_UNIT_BYTES as _DMA_UNIT_BYTES,
+    DmaCopy,
+    dma_page_form as _dma_page_form,
+    make_dma_programs,
+    plan_dma_copies,
+)
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -62,6 +73,17 @@ logger = init_logger(__name__)
 
 # kv_connector_extra_config key: staging rows per rank (0 or absent: off).
 STAGING_BLOCKS_KEY = "staging_blocks"
+# kv_connector_extra_config key: seconds between detailed load-rate lines
+# (wall and busy GB/s, part latency / queue wait / unpack percentiles); 0 or
+# absent: off, and the transfer stats stay at the default 60 s line.
+LOAD_STATS_INTERVAL_KEY = "load_stats_interval_s"
+# kv_connector_extra_config key: staging rows only loads may use (stores never
+# take them; loads also use the shared rest). 0 or absent: off, one shared pool.
+LOAD_ROWS_KEY = "load_rows"
+# kv_connector_extra_config key: refill load rows as soon as rows come back
+# and unpack landed loads before the step's forward (`StagedTransferScheduler`
+# `eager_load_refill`). false or absent: off.
+EAGER_LOAD_REFILL_KEY = "eager_load_refill"
 
 # A staging row is `(row_bytes // STAGING_LANES, STAGING_LANES)` int8. Rows
 # are padded to a whole number of (32, 128) int8 tiles, so the row is exactly
@@ -80,10 +102,6 @@ _BUCKET_GROWTH = 4
 STAGING_MAX_CHUNK_PAIRS = 128
 STAGING_MAX_INTERMEDIATE_BYTES = 1 << 30
 _INT32_MAX_BYTES = (1 << 31) - 1
-
-# Version of the staging row's byte format (`WordRows`); pack and unpack
-# sides, and both legs of a P/D transfer, must agree on it.
-ROW_FORMAT = "word_rows_v1"
 
 # Internal ids of the staged parts handed to the manager; above any base job
 # id (vLLM counts those from 0).
@@ -108,6 +126,82 @@ def parse_staging_blocks(extra_config: Mapping[str, Any]) -> int:
             f"{STAGING_BLOCKS_KEY} must be a non-negative integer, got {value!r}"
         )
     return rows
+
+
+def parse_load_stats_interval(extra_config: Mapping[str, Any]) -> float:
+    """`kv_connector_extra_config["load_stats_interval_s"]`: seconds, 0 when off."""
+    value = extra_config.get(LOAD_STATS_INTERVAL_KEY)
+    if value is None or value == "":
+        return 0.0
+    if isinstance(value, bool):
+        raise ValueError(f"{LOAD_STATS_INTERVAL_KEY} must be a number, got {value!r}")
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"{LOAD_STATS_INTERVAL_KEY} must be a number, got {value!r}"
+        ) from None
+    if not seconds >= 0 or seconds == float("inf"):
+        raise ValueError(
+            f"{LOAD_STATS_INTERVAL_KEY} must be a finite number >= 0, got {value!r}"
+        )
+    return seconds
+
+
+def parse_load_rows(extra_config: Mapping[str, Any]) -> int:
+    """`kv_connector_extra_config["load_rows"]`: rows reserved for loads, 0
+    when off. Checked against the row count by `validate_load_rows`."""
+    value = extra_config.get(LOAD_ROWS_KEY)
+    if value is None or value == "":
+        return 0
+    if isinstance(value, bool):
+        raise ValueError(f"{LOAD_ROWS_KEY} must be an integer, got {value!r}")
+    try:
+        rows = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{LOAD_ROWS_KEY} must be an integer, got {value!r}") from None
+    if rows < 0 or str(rows) != str(value).strip():
+        raise ValueError(
+            f"{LOAD_ROWS_KEY} must be a non-negative integer, got {value!r}"
+        )
+    return rows
+
+
+def validate_load_rows(load_rows: int, staging_blocks: int) -> None:
+    """The reservation needs staging, and must leave stores at least one row
+    (parts are then capped so a load part fits the reservation and a store
+    part fits the rest)."""
+    if not load_rows:
+        return
+    if not staging_blocks:
+        raise ValueError(f"{LOAD_ROWS_KEY}={load_rows} needs {STAGING_BLOCKS_KEY} > 0")
+    if load_rows >= staging_blocks:
+        raise ValueError(
+            f"{LOAD_ROWS_KEY}={load_rows} must be below {STAGING_BLOCKS_KEY}="
+            f"{staging_blocks}: stores need at least one row"
+        )
+
+
+def parse_eager_load_refill(extra_config: Mapping[str, Any]) -> bool:
+    """`kv_connector_extra_config["eager_load_refill"]`: true/false (also
+    1/0 and the strings "true"/"false"/"1"/"0"); false when absent."""
+    value = extra_config.get(EAGER_LOAD_REFILL_KEY)
+    if value is None or value == "":
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.strip().lower() in ("true", "false", "1", "0"):
+        return value.strip().lower() in ("true", "1")
+    raise ValueError(f"{EAGER_LOAD_REFILL_KEY} must be true or false, got {value!r}")
+
+
+def _pct(values: list[float], q: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(q * len(ordered)))]
 
 
 def padded_row_bytes(payload_bytes: int) -> int:
@@ -300,40 +394,6 @@ class PoolGeometry:
     def page_bytes(self, num_blocks: int) -> int:
         return self.split(num_blocks) * math.prod(self.shape[1:]) * self.itemsize
 
-    def word_rows(self, num_blocks: int) -> WordRows | None:
-        """The page as rows of 32-bit words, or None when its entries do not
-        pack into whole words along the second-minor dim or its minor dim is
-        not whole 128-lane rows (such a page is staged as its raw bytes)."""
-        page_shape = (self.split(num_blocks),) + tuple(self.shape[1:])
-        if self.itemsize not in (1, 2, 4) or page_shape[-1] % STAGING_LANES:
-            return None
-        per_word = 4 // self.itemsize
-        if page_shape[-2] % per_word:
-            return None
-        words_shape = page_shape[:-2] + (page_shape[-2] // per_word, page_shape[-1])
-        return WordRows(page_shape, words_shape)
-
-
-@dataclass(frozen=True)
-class WordRows:
-    """A page staged as rows of `STAGING_LANES` 32-bit words.
-
-    `words_shape` is the page with its 1- or 2-byte entries packed
-    little-endian into words along the second-minor dim, which is how the
-    TPU tiles them; its words, in row-major order, fill `num_rows` rows of
-    128. Word row `r` sits at the page's bytes `512 r + 128 j + l` (byte `j`
-    of lane `l`), i.e. it is row `r` of the staging row's `int8 [., 128]`
-    view bitcast to `uint32`. So a page moves to and from its staging row as
-    one DMA of its native buffer, never a byte shuffle.
-    """
-
-    page_shape: tuple[int, ...]
-    words_shape: tuple[int, ...]
-
-    @property
-    def num_rows(self) -> int:
-        return math.prod(self.words_shape) // STAGING_LANES
-
 
 @dataclass(frozen=True)
 class StagingLayout:
@@ -342,6 +402,14 @@ class StagingLayout:
     num_blocks: int
     rows: int
     pools: tuple[PoolGeometry, ...]
+    # TPU_RAIDEN_STAGING_DMA: rows of `[units, 4, 512]` int8 filled by page
+    # DMAs (`dma_plan`); False: `(row_bytes // 128, 128)` by XLA programs.
+    dma: bool = False
+    # With `dma`: 1-byte `[A, 4, w]` pages wider than 512 lanes (w a multiple
+    # of 512) get a DMA form too, one `[A, 4, 512]` window per 512 lanes
+    # (`TPU_RAIDEN_STAGING_WIDE_PAGE_DMA`). Off: such a page has no DMA form
+    # and the layout falls back to XLA.
+    wide_pages: bool = False
 
     def __post_init__(self) -> None:
         if self.rows <= 0:
@@ -377,26 +445,29 @@ class StagingLayout:
         return padded_row_bytes(self.payload_bytes)
 
     @property
-    def staging_shape(self) -> tuple[int, int, int]:
+    def staging_shape(self) -> tuple[int, ...]:
+        if self.dma:
+            return (self.rows, self.row_bytes // _DMA_UNIT_BYTES, 4, _DMA_LANES)
         return (self.rows, self.row_bytes // STAGING_LANES, STAGING_LANES)
 
-    @functools.cached_property
-    def word_rows(self) -> tuple[WordRows | None, ...]:
-        """Per array, its word rows, or None for a raw-bytes page."""
-        return tuple(pool.word_rows(self.num_blocks) for pool in self.pools)
-
     def signature(self) -> str:
-        """Short stable digest of the geometry and row format (op names,
-        logs, the offload namespace)."""
-        material = repr(
-            (
-                self.num_blocks,
-                self.rows,
-                [(p.shape, p.dtype) for p in self.pools],
-                ROW_FORMAT,
-            )
-        )
+        """Short stable digest of the geometry (op names, logs)."""
+        fields = (self.num_blocks, self.rows, [(p.shape, p.dtype) for p in self.pools])
+        if self.dma:
+            fields += ("dma",)
+            if self.wide_pages:
+                fields += ("wide",)
+        material = repr(fields)
         return hashlib.sha256(material.encode()).hexdigest()[:12]
+
+    @functools.cached_property
+    def dma_plan(self) -> tuple[DmaCopy, ...] | None:
+        """Where each array's page goes in a row of `[units, 4, 512]` int8
+        (`plan_dma_copies`); None when some array has no placement or the
+        placed pages overflow the row."""
+        return plan_dma_copies(
+            self.pools, self.num_blocks, self.row_bytes, wide=self.wide_pages
+        )
 
 
 # -- device programs (pure JAX, CPU-testable) ----------------------------------
@@ -434,50 +505,17 @@ def _from_bytes(b, n: int, pool: PoolGeometry, split: int):
     return jax.lax.bitcast_convert_type(b.reshape(shape), dtype)
 
 
-def _to_word_bytes(x, n: int, wr: WordRows):
-    """`(n * split, *page)` -> `(n, page_bytes)` int8 in `WordRows` order."""
-    import jax
-    import jax.numpy as jnp
-
-    x = x.reshape((n,) + wr.page_shape)
-    per_word = wr.page_shape[-2] // wr.words_shape[-2]
-    if per_word > 1:
-        x = x.reshape(x.shape[:-2] + (wr.words_shape[-2], per_word, x.shape[-1]))
-        x = jnp.moveaxis(x, -2, -1)
-    words = jax.lax.bitcast_convert_type(x, jnp.uint32).reshape(n, -1, STAGING_LANES)
-    b = jax.lax.bitcast_convert_type(words, jnp.int8)  # (n, rows, 128, 4)
-    return jnp.swapaxes(b, -1, -2).reshape(n, -1)
-
-
-def _from_word_bytes(b, n: int, pool: PoolGeometry, wr: WordRows):
-    """Inverse of `_to_word_bytes`: -> `(n * split, *page)` in the dtype."""
-    import jax
-    import jax.numpy as jnp
-
-    b = jnp.swapaxes(b.reshape(n, wr.num_rows, 4, STAGING_LANES), -1, -2)
-    words = jax.lax.bitcast_convert_type(b, jnp.uint32).reshape((n,) + wr.words_shape)
-    x = jax.lax.bitcast_convert_type(words, jnp.dtype(pool.dtype))
-    if pool.itemsize < 4:  # (n, *words_shape, entries per word)
-        x = jnp.moveaxis(x, -1, -2)
-    return x.reshape((n * wr.page_shape[0],) + tuple(pool.shape[1:]))
-
-
 def make_pack_fn(layout: StagingLayout) -> Callable:
     """`(staging, pools, blocks, rows) -> staging'`: row `rows[i]` of the
-    staging buffer gets every page of block `blocks[i]`, in layout order:
-    a page with `WordRows` as its word rows, any other as its raw bytes."""
+    staging buffer gets every page of block `blocks[i]`, in layout order."""
     import jax.numpy as jnp
 
     def pack(staging, pools, blocks, rows):
         n = blocks.shape[0]
         parts = []
-        for pool, geom, wr in zip(pools, layout.pools, layout.word_rows):
+        for pool, geom in zip(pools, layout.pools):
             split = geom.split(layout.num_blocks)
-            pages = pool[_expand(blocks, split)]
-            if wr is None:
-                parts.append(_to_bytes(pages, n))
-            else:
-                parts.append(_to_word_bytes(pages, n, wr))
+            parts.append(_to_bytes(pool[_expand(blocks, split)], n))
         pad = layout.row_bytes - layout.payload_bytes
         if pad:
             parts.append(jnp.zeros((n, pad), jnp.int8))
@@ -495,15 +533,13 @@ def make_unpack_fn(layout: StagingLayout) -> Callable:
         n = rows.shape[0]
         data = staging[rows].reshape(n, layout.row_bytes)
         out = []
-        for pool, geom, off, page, wr in zip(
-            pools, layout.pools, layout.offsets, layout.page_bytes, layout.word_rows
+        for pool, geom, off, page in zip(
+            pools, layout.pools, layout.offsets, layout.page_bytes
         ):
             split = geom.split(layout.num_blocks)
-            if wr is None:
-                vals = _from_bytes(data[:, off : off + page], n, geom, split)
-            else:
-                vals = _from_word_bytes(data[:, off : off + page], n, geom, wr)
-            out.append(pool.at[_expand(blocks, split)].set(vals))
+            vals = _from_bytes(data[:, off : off + page], n, geom, split)
+            idx = _expand(blocks, split)
+            out.append(pool.at[idx].set(vals))
         return out
 
     return unpack
@@ -518,21 +554,88 @@ def _torch_dtype_name(dtype: torch.dtype) -> str:
     return str(dtype).removeprefix("torch.")
 
 
+def _geometry_kind_list(geoms, num_blocks: int, wide: bool = False) -> list[str]:
+    """Per array: its page shape/dtype and DMA form (or 'no DMA form')."""
+    out = []
+    for g in geoms:
+        form = _dma_page_form(g, num_blocks, wide)
+        tag = f"{form[0]}/w{form[2]}" if form else "no DMA form"
+        out.append(f"{tuple(g.shape[1:])} {g.dtype} {tag}")
+    return out
+
+
+def _geometry_kinds(geoms, num_blocks: int, wide: bool = False) -> str:
+    """'count x kind' per distinct array geometry, for the init log line."""
+    c = collections.Counter(_geometry_kind_list(geoms, num_blocks, wide))
+    return ", ".join(f"{n} x {k}" for k, n in c.items())
+
+
+def stage3_wire_dma() -> bool:
+    """Whether `TPU_RAIDEN_STAGE3_WIRE_DMA` is enabled."""
+    from vllm_torchtpu import envs
+
+    return envs.TPU_RAIDEN_STAGE3_WIRE_DMA
+
+
 def layout_from_tensors(
-    pools: Sequence[torch.Tensor], num_blocks: int, rows: int
+    pools: Sequence[torch.Tensor],
+    num_blocks: int,
+    rows: int,
+    dma: bool | None = None,
+    wide: bool | None = None,
 ) -> StagingLayout:
-    return StagingLayout(
-        num_blocks=num_blocks,
-        rows=rows,
-        pools=tuple(
-            PoolGeometry(
-                shape=tuple(int(d) for d in pool.shape),
-                dtype=_torch_dtype_name(pool.dtype),
-                itemsize=pool.element_size(),
-            )
-            for pool in pools
-        ),
+    """The staging layout of `pools`; `dma` (default TPU_RAIDEN_STAGING_DMA)
+    falls back to the XLA layout when the arrays have no DMA placement.
+    `wide` (default TPU_RAIDEN_STAGING_WIDE_PAGE_DMA) lets 1-byte pages
+    wider than 512 lanes take the DMA path."""
+    geoms = tuple(
+        PoolGeometry(
+            shape=tuple(int(d) for d in pool.shape),
+            dtype=_torch_dtype_name(pool.dtype),
+            itemsize=pool.element_size(),
+        )
+        for pool in pools
     )
+    if dma is None:
+        from vllm_torchtpu import envs
+
+        dma = envs.TPU_RAIDEN_STAGING_DMA
+    if wide is None:
+        from vllm_torchtpu import envs
+
+        wide = envs.TPU_RAIDEN_STAGING_WIDE_PAGE_DMA
+    kinds = _geometry_kinds(geoms, num_blocks, wide)
+    if not dma:
+        logger.info(
+            "Raiden staging path: XLA (TPU_RAIDEN_STAGING_DMA off); %d KV arrays: %s",
+            len(geoms), kinds,
+        )
+    else:
+        layout = StagingLayout(
+            num_blocks=num_blocks, rows=rows, pools=geoms, dma=True, wide_pages=wide
+        )
+        plan = layout.dma_plan
+        if plan is not None:
+            units = max(c.unit + c.units for c in plan)
+            logger.info(
+                "Raiden staging path: DMA (TPU_RAIDEN_STAGING_DMA=1), %d page DMAs "
+                "per block, %d of %d row units; %d KV arrays: %s",
+                len(plan), units, layout.row_bytes // _DMA_UNIT_BYTES, len(geoms), kinds,
+            )
+            return layout
+        bad = sorted(
+            {k for k in _geometry_kind_list(geoms, num_blocks, wide) if "no DMA form" in k}
+        )
+        reason = (
+            f"no DMA form for {bad}" if bad
+            else f"pages overflow the {layout.row_bytes}-byte row"
+        )
+        logger.warning(
+            "Raiden staging path: XLA FALLBACK although TPU_RAIDEN_STAGING_DMA=1 "
+            "(%s); %d KV arrays: %s",
+            reason, len(geoms), kinds,
+        )
+    return StagingLayout(num_blocks=num_blocks, rows=rows, pools=geoms)
 
 
 @functools.cache
@@ -541,11 +644,8 @@ def _device_programs(layout: StagingLayout):
     import torch
     from torch_tpu._internal import pallas
 
-    from vllm_torchtpu.kernels import kv_staging
-
-    if kv_staging.supports(layout):
-        pack_fn = functools.partial(kv_staging.pack, layout=layout)
-        unpack_fn = functools.partial(kv_staging.unpack, layout=layout)
+    if layout.dma:
+        pack_fn, unpack_fn = make_dma_programs(layout)
     else:
         pack_fn = make_pack_fn(layout)
         unpack_fn = make_unpack_fn(layout)
@@ -602,16 +702,34 @@ class StagingBuffer:
         rows: int,
         device: torch.device,
         programs: Callable[[StagingLayout], tuple[Callable, Callable]] | None = None,
+        dma: bool | None = None,
+        tensor: torch.Tensor | None = None,
+        wide: bool | None = None,
     ):
         import torch
 
-        self.layout = layout_from_tensors(pools, num_blocks, rows)
+        # `dma`: None follows TPU_RAIDEN_STAGING_DMA, `wide`: None follows
+        # TPU_RAIDEN_STAGING_WIDE_PAGE_DMA (`layout_from_tensors`).
+        self.layout = layout_from_tensors(pools, num_blocks, rows, dma=dma, wide=wide)
         self.max_chunk_pairs = max_staging_chunk_pairs(self.layout.row_bytes)
         self.pools = list(pools)
         self.device = device
-        self.tensor = torch.zeros(
-            self.layout.staging_shape, dtype=torch.int8, device=device
-        )
+        if tensor is not None:
+            # Rows allocated ahead (before the KV caches, so they never have
+            # to fit a fragmented heap): they must be exactly this layout.
+            if (
+                tuple(int(d) for d in tensor.shape) != tuple(self.layout.staging_shape)
+                or tensor.dtype != torch.int8
+            ):
+                raise ValueError(
+                    f"preallocated staging tensor {tuple(tensor.shape)} "
+                    f"{tensor.dtype} != int8 {self.layout.staging_shape}"
+                )
+            self.tensor = tensor
+        else:
+            self.tensor = torch.zeros(
+                self.layout.staging_shape, dtype=torch.int8, device=device
+            )
         self._programs = programs or _device_programs
 
     @property
@@ -642,7 +760,8 @@ class StagingBuffer:
         with torch.no_grad():
             for start in range(0, len(blocks), chunk):
                 blocks_p, rows_p = pad_pairs(
-                    blocks[start : start + chunk], rows[start : start + chunk]
+                    blocks[start : start + chunk],
+                    rows[start : start + chunk],
                 )
                 run_pack(
                     self.tensor,
@@ -737,6 +856,9 @@ class _Part:
     rows: list[int] | None = None
     # Loads: time.monotonic() at launch (for the load rate in the stats).
     launched_at: float = 0.0
+    # Loads, detailed stats only: when queued, and when seen landed.
+    queued_at: float = 0.0
+    landed_at: float = 0.0
     # store: queued -> fencing -> launched; cancelled while fencing.
     # load: queued -> launched -> unpacking.
     state: str = "queued"
@@ -796,8 +918,26 @@ class StagedTransferScheduler:
         clock: Callable[[], float] = time.monotonic,
         store_reserve: int = 0,
         rescue_split: bool = False,
+        load_stats_interval_s: float = 0.0,
+        load_rows: int = 0,
+        eager_load_refill: bool = False,
     ):
+        validate_load_rows(load_rows, num_rows)
         self._manager = manager
+        # load_stats_interval_s > 0: a detailed load line at that interval
+        # (it also becomes the interval of the transfer-stats line).
+        self._load_detail = load_stats_interval_s > 0
+        if self._load_detail:
+            log_interval_s = load_stats_interval_s
+        self._lat_s: list[float] = []
+        self._qwait_s: list[float] = []
+        self._unpack_s: list[float] = []
+        self._step_s: list[float] = []
+        self._loads_launched = 0
+        self._busy_s = 0.0
+        self._last_step = clock()
+        self._min_free = num_rows
+        self._min_load_free = load_rows
         # Bytes of one row on one rank (stats only; 0 leaves bytes out).
         self.row_bytes = row_bytes
         self._log_interval_s = log_interval_s
@@ -810,6 +950,21 @@ class StagedTransferScheduler:
         # Half the rows at most, so a load can always start while stores hold
         # the rest.
         self.max_part_rows = max(1, num_rows // 2)
+        # load_rows > 0: that many rows only loads may take; stores hold at
+        # most `num_rows - load_rows`. Parts are capped so a load part fits
+        # the reservation alone and a store part fits the stores' share.
+        self.load_rows = load_rows
+        if load_rows:
+            self.max_part_rows = max(
+                1, min(self.max_part_rows, load_rows, num_rows - load_rows)
+            )
+        # Rows held by store parts and by load parts (scheduler takes only).
+        self._store_held = 0
+        self._load_held = 0
+        # eager_load_refill: `refill` polls and launches queued loads between
+        # steps; what it produces for the workers waits here for `step`.
+        self.eager_load_refill = eager_load_refill
+        self._carry = StagedStepOutput()
         # Rows loads leave free for stores (TPU_RAIDEN_STAGING_STORE_RESERVE):
         # a write-back store whose blocks are about to be reallocated needs
         # rows at once. Never so many that a full load part cannot start.
@@ -878,7 +1033,7 @@ class StagedTransferScheduler:
         nothing queued, when the rows do not fit: the caller cancels it."""
         parts = self._split(job_id, True, keys, device_block_ids)
         need = sum(len(p.keys) for p in parts)
-        if need > self.rows.num_free:
+        if need > self._store_room():
             for part in parts:
                 del self._parts[part.part_id]
             self.stats["store_urgent_no_rows"] += 1
@@ -886,7 +1041,7 @@ class StagedTransferScheduler:
         job = _BaseJob(job_id=job_id, is_store=True)
         self._jobs[job_id] = job
         for part in parts:
-            rows = self.rows.take(len(part.keys))
+            rows = self._take(len(part.keys), is_store=True)
             assert rows is not None
             part.rows = rows
             part.state = "fencing"
@@ -924,7 +1079,9 @@ class StagedTransferScheduler:
                 part.part_id, keys, device_block_ids, req_id, pinned=False
             )
             return
+        now = self._clock() if self._load_detail else 0.0
         for part in self._split(job_id, False, keys, device_block_ids):
+            part.queued_at = now
             job.outstanding.add(part.part_id)
             self._load_queue.append(part.part_id)
 
@@ -994,7 +1151,7 @@ class StagedTransferScheduler:
         if self.rescue_split:
             self._rescue_split(part, reallocated, out)
             return True
-        rows = self.rows.take(len(part.keys))
+        rows = self._take(len(part.keys), is_store=True)
         if rows is None:
             return False
         self._store_queue.remove(part.part_id)
@@ -1020,10 +1177,10 @@ class StagedTransferScheduler:
         the rest are cancelled (not the whole part)."""
         job = self._jobs[part.base_job_id]
         hit = [i for i, b in enumerate(part.device_block_ids) if b in reallocated]
-        n = min(len(hit), self.rows.num_free)
+        n = min(len(hit), self._store_room())
         take, lost = hit[:n], hit[n:]
         if take:
-            rows = self.rows.take(n)
+            rows = self._take(n, is_store=True)
             assert rows is not None
             urgent = _Part(
                 part_id=self._next_part_id,
@@ -1064,12 +1221,62 @@ class StagedTransferScheduler:
 
     def step(self, out: StagedStepOutput) -> None:
         """Launch what fits, then collect what finished."""
+        self._ship_carry(out)
+        if self._load_detail:
+            now = self._clock()
+            dt = now - self._last_step
+            self._last_step = now
+            self._step_s.append(dt)
+            if self._loads_launched > 0:
+                self._busy_s += dt
+            self._min_free = min(self._min_free, self.rows.num_free)
+            self._min_load_free = min(self._min_load_free, self._load_reserved_free())
         self._pump(out)
         for finished in self._manager.poll_finished_jobs():
             self._on_part_finished(finished, out)
         # Rows freed by failures above may let more start this step.
         self._pump(out)
         self.maybe_log()
+
+    def refill(self) -> None:
+        """`eager_load_refill`: between two steps' metadata (the connector
+        calls this right after the workers' acks gave rows back), collect
+        finished transfers and launch the queued loads that now fit.
+
+        Only loads launch here: a load goes straight to the manager, while a
+        store's pack must ship in a step's metadata, and `flush` takes a
+        fencing part's pack as already shipped. Unpacks and finished jobs
+        found here wait in `_carry` for the next `step`, the next point the
+        workers can be told anything. Off: a no-op."""
+        if not self.eager_load_refill:
+            return
+        self.stats["eager_refills"] += 1
+        for finished in self._manager.poll_finished_jobs():
+            self._on_part_finished(finished, self._carry)
+        launched = self.stats["load_parts"]
+        if self._pump_loads():
+            self.stats["eager_row_blocked"] += 1
+        self.stats["eager_load_parts"] += self.stats["load_parts"] - launched
+
+    def _ship_carry(self, out: StagedStepOutput) -> None:
+        c = self._carry
+        if not (
+            c.unpacks
+            or c.finished_store_job_ids
+            or c.finished_load_jobs
+            or c.failed_load_req_ids
+        ):
+            return
+        assert not (c.packs or c.urgent_packs), "refill never packs"
+        out.unpacks.update(c.unpacks)
+        out.finished_store_job_ids.extend(c.finished_store_job_ids)
+        out.finished_load_jobs.update(c.finished_load_jobs)
+        out.failed_load_req_ids |= c.failed_load_req_ids
+        self._carry = StagedStepOutput()
+
+    def _load_reserved_free(self) -> int:
+        """Free rows of the load reservation (stores never hold them)."""
+        return max(0, self.load_rows - self._load_held)
 
     def maybe_log(self) -> bool:
         """One INFO line per `log_interval_s` with transfers in it.
@@ -1083,6 +1290,10 @@ class StagedTransferScheduler:
         elapsed = now - self._last_log
         self._last_log = now
         if not (c["load_parts"] or c["store_parts"] or c["store_cancelled_parts"]):
+            for k in ("eager_refills", "eager_load_parts", "eager_row_blocked"):
+                c.pop(k, None)
+            if self._load_detail:
+                self._reset_load_detail()
             return False
         mib = self.row_bytes / (1 << 20)
         rate = (
@@ -1108,6 +1319,8 @@ class StagedTransferScheduler:
             self.rows.num_free,
             self.rows.num_rows,
         )
+        if self._load_detail:
+            self._log_load_detail(elapsed)
         if any(
             k.startswith(
                 (
@@ -1139,34 +1352,101 @@ class StagedTransferScheduler:
         c.clear()
         return True
 
+    def _reset_load_detail(self) -> None:
+        self._lat_s.clear()
+        self._qwait_s.clear()
+        self._unpack_s.clear()
+        self._step_s.clear()
+        self._busy_s = 0.0
+        self._min_free = self.rows.num_free
+        self._min_load_free = self._load_reserved_free()
+
+    def _log_load_detail(self, elapsed: float) -> None:
+        """Wall rate = landed bytes / interval; busy rate = landed bytes /
+        time with >= 1 load part between launch and landed (step-granular)."""
+        c = self.stats
+        landed = c["load_landed_blocks"] * self.row_bytes
+        ms = 1e3
+        logger.info(
+            "Raiden load stats (%.0f s): landed %.1f MiB/rank, wall %.3f GB/s/rank, "
+            "busy %.3f GB/s/rank (loads in flight %.0f%% of the time); part "
+            "launch-to-landed p50/p90/max %.0f/%.0f/%.0f ms (%d parts), queue "
+            "wait p50/p90 %.0f/%.0f ms, unpack p50/p90 %.0f/%.0f ms; steps %d, "
+            "period p50/p90 %.0f/%.0f ms; row-blocked pumps %d, min rows free %d/%d; "
+            "rows held now by loads %d, by stores %d; load-reserved rows %d, "
+            "min free %d; eager refills %d (launched %d parts, %d row-blocked)",
+            elapsed,
+            landed / (1 << 20),
+            landed / elapsed / 1e9 if elapsed > 0 else 0.0,
+            landed / self._busy_s / 1e9 if self._busy_s > 0 else 0.0,
+            100.0 * self._busy_s / elapsed if elapsed > 0 else 0.0,
+            _pct(self._lat_s, 0.5) * ms,
+            _pct(self._lat_s, 0.9) * ms,
+            max(self._lat_s, default=0.0) * ms,
+            len(self._lat_s),
+            _pct(self._qwait_s, 0.5) * ms,
+            _pct(self._qwait_s, 0.9) * ms,
+            _pct(self._unpack_s, 0.5) * ms,
+            _pct(self._unpack_s, 0.9) * ms,
+            len(self._step_s),
+            _pct(self._step_s, 0.5) * ms,
+            _pct(self._step_s, 0.9) * ms,
+            c["load_row_blocked"],
+            self._min_free,
+            self.rows.num_rows,
+            self._load_held,
+            self._store_held,
+            self.load_rows,
+            self._min_load_free,
+            c["eager_refills"],
+            c["eager_load_parts"],
+            c["eager_row_blocked"],
+        )
+        self._reset_load_detail()
+
     def _pump(self, out: StagedStepOutput) -> None:
-        while self._load_queue:
-            part = self._parts[self._load_queue[0]]
-            rows = (
-                self.rows.take(len(part.keys))
-                if len(part.keys) + self.store_reserve <= self.rows.num_free
-                else None
-            )
-            if rows is None:
-                # Loads first: stores wait until the head load fits.
-                return
-            self._load_queue.popleft()
-            part.rows = rows
-            part.state = "launched"
-            part.launched_at = self._clock()
-            self.stats["load_parts"] += 1
-            self.stats["load_blocks"] += len(part.keys)
-            job = self._jobs[part.base_job_id]
-            self._manager.submit_load_job(part.part_id, part.keys, rows, job.req_id)
+        if self._pump_loads():
+            # Loads first: stores wait until the head load fits.
+            self.stats["load_row_blocked"] += 1
+            return
         while self._store_queue:
             part = self._parts[self._store_queue[0]]
-            rows = self.rows.take(len(part.keys))
+            rows = self._take(len(part.keys), is_store=True)
             if rows is None:
                 return
             self._store_queue.popleft()
             part.rows = rows
             part.state = "fencing"
             out.packs[part.part_id] = (list(part.device_block_ids), list(rows))
+
+    def _load_fits(self, n: int) -> bool:
+        """A load part of `n` rows may start: inside the load reservation,
+        or in the shared rows leaving `store_reserve` free for stores."""
+        if self.load_rows and self._load_held + n <= self.load_rows:
+            return True
+        return n + self.store_reserve <= self.rows.num_free
+
+    def _pump_loads(self) -> bool:
+        """Launch queued loads in order while they fit; True if the head
+        load is left waiting for rows."""
+        while self._load_queue:
+            part = self._parts[self._load_queue[0]]
+            n = len(part.keys)
+            rows = self._take(n, is_store=False) if self._load_fits(n) else None
+            if rows is None:
+                return True
+            self._load_queue.popleft()
+            part.rows = rows
+            part.state = "launched"
+            part.launched_at = self._clock()
+            if self._load_detail:
+                self._loads_launched += 1
+                self._qwait_s.append(part.launched_at - part.queued_at)
+            self.stats["load_parts"] += 1
+            self.stats["load_blocks"] += len(part.keys)
+            job = self._jobs[part.base_job_id]
+            self._manager.submit_load_job(part.part_id, part.keys, rows, job.req_id)
+        return False
 
     def _on_part_finished(self, finished: Any, out: StagedStepOutput) -> None:
         part = self._parts.get(finished.job_id)
@@ -1179,12 +1459,18 @@ class StagedTransferScheduler:
         elif finished.success and not job.failed:
             self.stats["load_landed_blocks"] += len(part.keys)
             self.stats["load_seconds"] += self._clock() - part.launched_at
+            if self._load_detail:
+                part.landed_at = self._clock()
+                self._loads_launched -= 1
+                self._lat_s.append(part.landed_at - part.launched_at)
             part.state = "unpacking"
             assert part.rows is not None
             out.unpacks[part.part_id] = (list(part.rows), list(part.device_block_ids))
         else:
             # Nothing reads a failed part's rows; every transfer into them
             # resolved before the manager reported it.
+            if self._load_detail and not part.is_store and part.launched_at:
+                self._loads_launched -= 1
             self._release(part)
             if not finished.success:
                 self.stats["load_failed_parts"] += 1
@@ -1215,9 +1501,32 @@ class StagedTransferScheduler:
             if job.failed:
                 out.failed_load_req_ids.add(job.req_id)
 
+    def _store_room(self) -> int:
+        """Rows a store may take now: the free rows, capped so stores never
+        hold more than `num_rows - load_rows` (urgent and rescue packs too)."""
+        free = self.rows.num_free
+        if not self.load_rows:
+            return free
+        return max(0, min(free, self.rows.num_rows - self.load_rows - self._store_held))
+
+    def _take(self, n: int, *, is_store: bool) -> list[int] | None:
+        if is_store and n > self._store_room():
+            return None
+        rows = self.rows.take(n)
+        if rows is not None:
+            if is_store:
+                self._store_held += n
+            else:
+                self._load_held += n
+        return rows
+
     def _release(self, part: _Part) -> None:
         if part.rows is not None:
             self.rows.give(part.rows)
+            if part.is_store:
+                self._store_held -= len(part.rows)
+            else:
+                self._load_held -= len(part.rows)
             part.rows = None
         self._parts.pop(part.part_id, None)
 
@@ -1253,7 +1562,16 @@ class StagedTransferScheduler:
             part.acks += count
             assert part.acks <= self._num_workers
             if part.acks == self._num_workers:
+                if self._load_detail and part.landed_at:
+                    self._unpack_s.append(self._clock() - part.landed_at)
                 self._release(part)
 
     def has_pending_work(self) -> bool:
-        return bool(self._parts or self._jobs)
+        c = self._carry
+        return bool(
+            self._parts
+            or self._jobs
+            or c.unpacks
+            or c.finished_store_job_ids
+            or c.finished_load_jobs
+        )

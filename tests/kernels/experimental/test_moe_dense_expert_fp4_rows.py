@@ -87,6 +87,10 @@ def _reference(x, w1, w2, s1, s2, tw, ids, activation="swigluoai"):
     return np.asarray(acc.astype(jnp.bfloat16).astype(f32))
 
 
+def _all_rows_chunk(m, h, i):
+    return k._ring(m, h, i, _INFO.vmem_capacity_bytes)[0]
+
+
 @pytest.mark.parametrize(
     "m,h,i,e,topk",
     [
@@ -107,20 +111,44 @@ def test_sparse_rows_match_all_rows_kernel_bitwise(monkeypatch, m, h, i, e, topk
     dense = _run(x, w1, w2, s1, s2, tw, ids)
     sparse = _run(x, w1, w2, s1, s2, tw, ids, sparse_rows=True)
     assert np.isfinite(sparse).all()
-    if k._rows_chunk(m, h, i, _INFO.vmem_capacity_bytes) == k._chunk(i):
+    if k._rows_chunk(m, h, i, _INFO.vmem_capacity_bytes) == _all_rows_chunk(m, h, i):
         np.testing.assert_array_equal(sparse, dense)
     else:
         # Wider units group the f32 down-projection partials differently:
         # at most one bf16 rounding step apart. With the all-rows kernel's
         # unit width the rows mode is bit-identical.
         np.testing.assert_allclose(sparse, dense, rtol=2**-7, atol=2**-7)
-        monkeypatch.setattr(k, "_rows_chunk", lambda m, h, i, cap: k._chunk(i))
+        monkeypatch.setattr(
+            k, "_rows_chunk", lambda m, h, i, cap: _all_rows_chunk(m, h, i)
+        )
         k.dense_expert_moe_fp4.clear_cache()
         same = _run(x, w1, w2, s1, s2, tw, ids, sparse_rows=True)
         np.testing.assert_array_equal(same, dense)
     ref = _reference(x, w1, w2, s1, s2, tw, ids)
     rel = np.linalg.norm(sparse - ref) / np.linalg.norm(ref)
     assert rel < 1e-2, rel
+
+
+@pytest.mark.parametrize(
+    "i,chunk,e,topk",
+    [
+        (256, 256, 1, 1),  # one unit
+        (512, 256, 1, 1),  # two units
+        (512, 128, 4, 2),  # many units over several experts
+    ],
+)
+def test_two_slot_ring_matches_three_slots_bitwise(monkeypatch, i, chunk, e, topk):
+    m, h = 16, 256
+    w1, w2, s1, s2 = _experts(e, h, i)
+    ids, tw = _routing(m, e, topk, off_rank=False)
+    x = _tokens(m, h)
+    outs = []
+    for buffers in (3, 2):
+        monkeypatch.setattr(k, "_ring", lambda m, h, i, cap, b=buffers: (chunk, b))
+        k.dense_expert_moe_fp4.clear_cache()
+        outs.append(_run(x, w1, w2, s1, s2, tw, ids))
+    assert np.isfinite(outs[0]).all()
+    np.testing.assert_array_equal(outs[1], outs[0])
 
 
 def test_sparse_rows_silu_and_empty_experts():
@@ -171,9 +199,7 @@ def test_admission():
     s1b = jax.ShapeDtypeStruct((129, h // 128, 1, 2 * i), jnp.float32)
     s2b = jax.ShapeDtypeStruct((129, i // 128, 1, h), jnp.float32)
     assert not k.can_use_dense_expert_fp4(x, big[0], w2b, s1b, s2b, **ok)
-    assert k.can_use_dense_expert_fp4(
-        x, big[0], w2b, s1b, s2b, activation="swigluoai"
-    )
+    assert k.can_use_dense_expert_fp4(x, big[0], w2b, s1b, s2b, activation="swigluoai")
     # Token buffers past VMEM (MiniMax-M3-sized hidden): no unit fits.
     xh = jax.ShapeDtypeStruct((4096, 3072), jnp.bfloat16)
     w1h = jax.ShapeDtypeStruct((8, 3072, 2 * 1536), FP4)

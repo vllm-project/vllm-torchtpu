@@ -63,13 +63,23 @@ _TOKEN_COPY_ROWS = 64
 _SPARSE_MAX_EXPERTS = 128
 # VMEM for the kernel's small operands.
 _VMEM_HEADROOM = 1 << 20
+# VMEM the all-rows kernel leaves to XLA, which holds buffers across the call
+# (the prefetched weights of the ops after it, e.g. the shared expert's).
+_XLA_VMEM = 16 << 20
 
 
-def _chunk(i: int) -> int:
-    for c in (1024, 512, 384, 256, 128):
-        if i % c == 0:
-            return c
-    return 0
+def _ring(m: int, h: int, i: int, vmem_capacity: int) -> tuple[int, int]:
+    """The all-rows kernel's (unit of intermediate columns, weight-ring
+    buffers) whose VMEM fits beside `_XLA_VMEM`: the most slots first (with
+    2 the next unit's DMA is not hidden behind the current unit's compute),
+    then the widest unit (it sets the down projection's f32 grouping), or
+    (0, 0)."""
+    budget = vmem_capacity - _XLA_VMEM
+    for buffers in (_NUM_BUFFERS, 2):
+        for c in (1024, 512, 384, 256, 128):
+            if i % c == 0 and _vmem_bytes(m, h, c, buffers) <= budget:
+                return c, buffers
+    return 0, 0
 
 
 def can_use_dense_expert_fp4(
@@ -93,10 +103,7 @@ def can_use_dense_expert_fp4(
         or h % _QUANT_BLOCK
     ):
         return False
-    if _rows_mode(sparse_rows):
-        if e > _SPARSE_MAX_EXPERTS:
-            return False
-    elif _chunk(i) == 0:
+    if _rows_mode(sparse_rows) and e > _SPARSE_MAX_EXPERTS:
         return False
     if s1.shape[:3] != (e, h // _QUANT_BLOCK, 1) or s2.shape[:3] != (
         e,
@@ -118,7 +125,7 @@ def can_use_dense_expert_fp4(
         return False
     if _rows_mode(sparse_rows):
         return bool(_rows_chunk(m, h, i, info.vmem_capacity_bytes))
-    return _vmem_bytes(m, h, i) <= info.vmem_capacity_bytes * 4 // 5
+    return bool(_ring(m, h, i, info.vmem_capacity_bytes)[0])
 
 
 def _rows_mode(sparse_rows: bool) -> bool:
@@ -126,14 +133,15 @@ def _rows_mode(sparse_rows: bool) -> bool:
     return sparse_rows
 
 
-def _vmem_bytes(m: int, h: int, i: int) -> int:
-    """Scratch of one call: the weight ring, its scales (the size-1 axis padded
-    to an 8-row f32 tile) and the token-sized buffers."""
-    c = _chunk(i)
-    weights = 3 * h * c // 2
+def _vmem_bytes(m: int, h: int, c: int, buffers: int) -> int:
+    """Scratch of one call with units of c intermediate columns: the weight
+    ring of `buffers` slots (VMEM holds fp4 one byte per element), its scales
+    (the size-1 axis padded to an 8-row f32 tile) and the token-sized
+    buffers."""
+    weights = 3 * h * c
     scales = (2 * (h // _QUANT_BLOCK) * c + (c // _QUANT_BLOCK) * h) * 8 * 4
     mp = m + (-m % 16)
-    return _NUM_BUFFERS * (weights + scales) + mp * h * (2 + 4 + 4 + 2)
+    return buffers * (weights + scales) + mp * h * (2 + 4 + 4 + 2)
 
 
 def _block_scales(ref, b: int, high: bool | None = None) -> jax.Array:
@@ -171,6 +179,7 @@ def _kernel(
     h,
     i,
     chunk,
+    buffers,
     experts,
     activation,
 ):
@@ -195,7 +204,7 @@ def _kernel(
         e = active_ids_ref[unit // num_chunks]
         col = pl.multiple_of((unit % num_chunks) * chunk, chunk)
         blk = (unit % num_chunks) * (chunk // _QUANT_BLOCK)
-        slot = unit % _NUM_BUFFERS
+        slot = unit % buffers
         sem = sem_ref.at[slot]
         return [
             pltpu.make_async_copy(
@@ -229,7 +238,7 @@ def _kernel(
         ]
 
     def compute(unit):
-        slot = unit % _NUM_BUFFERS
+        slot = unit % buffers
         c = unit % num_chunks
         x = x_ref[...]
         gate = jnp.zeros((x.shape[0], chunk), jnp.float32)
@@ -280,7 +289,7 @@ def _kernel(
 
     @pl.when(units > 0)
     def run():
-        for initial in range(_NUM_BUFFERS - 1):
+        for initial in range(buffers - 1):
 
             @pl.when(units > initial)
             def prime(*, initial=initial):
@@ -291,9 +300,9 @@ def _kernel(
             for copy in transfers(unit):
                 copy.wait()
 
-            @pl.when(unit + _NUM_BUFFERS - 1 < units)
+            @pl.when(unit + buffers - 1 < units)
             def prefetch():
-                for copy in transfers(unit + _NUM_BUFFERS - 1):
+                for copy in transfers(unit + buffers - 1):
                     copy.start()
 
             compute(unit)
@@ -764,7 +773,8 @@ def dense_expert_moe_fp4(
         )
     m, h = hidden.shape
     experts, i, _ = w2.shape
-    chunk = _chunk(i)
+    vmem_capacity = pltpu.get_tpu_info().vmem_capacity_bytes
+    chunk, buffers = _ring(m, h, i, vmem_capacity)
     sublane = 16
     pad = -m % sublane
     x = jnp.where(jnp.isfinite(hidden), hidden, 0)
@@ -782,9 +792,9 @@ def dense_expert_moe_fp4(
     up_scale_shape = (
         (1, 1, 1, 128)
         if scale_pairs.is_packed(s1)
-        else (_NUM_BUFFERS, h // _QUANT_BLOCK, 1, chunk)
+        else (buffers, h // _QUANT_BLOCK, 1, chunk)
     )
-    down_scale_shape = (_NUM_BUFFERS, chunk // _QUANT_BLOCK, 1, s2.shape[-1])
+    down_scale_shape = (buffers, chunk // _QUANT_BLOCK, 1, s2.shape[-1])
     x = jnp.pad(x, ((0, pad), (0, 0)))
     mp = m + pad
     out = pl.pallas_call(
@@ -793,6 +803,7 @@ def dense_expert_moe_fp4(
             h=h,
             i=i,
             chunk=chunk,
+            buffers=buffers,
             experts=experts,
             activation=activation,
         ),
@@ -806,20 +817,22 @@ def dense_expert_moe_fp4(
             ],
             out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
             scratch_shapes=[
-                pltpu.VMEM((_NUM_BUFFERS, h, chunk), w1.dtype),
-                pltpu.VMEM((_NUM_BUFFERS, h, chunk), w1.dtype),
-                pltpu.VMEM((_NUM_BUFFERS, chunk, h), w2.dtype),
-                pltpu.VMEM((_NUM_BUFFERS, h // _QUANT_BLOCK, 1, chunk), s1.dtype),
+                pltpu.VMEM((buffers, h, chunk), w1.dtype),
+                pltpu.VMEM((buffers, h, chunk), w1.dtype),
+                pltpu.VMEM((buffers, chunk, h), w2.dtype),
+                pltpu.VMEM((buffers, h // _QUANT_BLOCK, 1, chunk), s1.dtype),
                 pltpu.VMEM(up_scale_shape, s1.dtype),
                 pltpu.VMEM(down_scale_shape, s2.dtype),
                 pltpu.VMEM((mp, h), jnp.float32),
                 pltpu.VMEM((mp, h), jnp.float32),
                 pltpu.SMEM((experts,), jnp.int32),
-                pltpu.SemaphoreType.DMA((_NUM_BUFFERS, 6)),
+                pltpu.SemaphoreType.DMA((buffers, 6)),
             ],
         ),
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes
+            vmem_limit_bytes=min(
+                vmem_capacity, _vmem_bytes(m, h, chunk, buffers) + 2 * _VMEM_HEADROOM
+            )
         ),
         name=f"dense_expert_moe_fp4-e_{experts}-m_{mp}-h_{h}-i_{i}-c_{chunk}",
     )(

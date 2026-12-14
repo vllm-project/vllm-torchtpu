@@ -38,6 +38,8 @@ from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
 
 logger = init_logger(__name__)
 
+_LANES = 128
+
 # Page counts a kernel step may run at besides the full group (`_kernel`).
 # 24 serves 32-page groups (32, 48: 64-page ones): a step costs per score
 # column, filled or not, and a 17-24-page remainder is common there
@@ -155,10 +157,16 @@ elif PREFILL_STEP_WIDTHS != _STEP_WIDTHS:
 # One step per group paid a per-step cost worth ~2-3% of the call (pool48
 # selections, 1-2 groups a tile; bench j-caec1354).
 TILES_PER_STEP = 4
-# `pair` decode calls (`_chunked_call`): up to 24 tiles a grid step (one KV
-# head of a 192-token bucket), fewer grid steps (bench: -1.3..-2.7% at 32..512
-# tokens).
-DECODE_TILES_PER_STEP = 24
+# `pair` decode calls (`_chunked_call`): up to 64 tiles a grid step (one KV
+# head of a 512-token bucket), fewer grid steps (bench: -1.3..-2.7% at 32..512
+# tokens for 24 a step against 4). Past 24 tiles a head (from 200 tokens),
+# steps of 36 / 56-tile heads no longer split into 18 / 14 tiles (sets of 4
+# and a tail of 2): kernel bench, DCP 8 one-call region, 48 a step against 24:
+# 288 tokens -5.0%, 384 -1.9%, 448 -7.2%. 64 against 48 changes only heads of
+# more than 48 tiles (448..512 tokens): one step a head, so a 448-token head
+# runs 7 sets of 8 instead of two 28-tile steps of 3 sets and a tail of 4
+# (-7.5%), and 480 / 512-token heads take eight tiles a body (-9.7 / -9.8%).
+DECODE_TILES_PER_STEP = 64
 _TABLE_ROW = 128  # words per table row copy (the 1D table's tile)
 # Groups whose pages are in flight ahead of the running one: 4-bit groups
 # (a page and a scale page each) gain from 2 (bench j-caec1354: c64 shared
@@ -713,13 +721,17 @@ def _kernel(
     row_split: int = 1,
     tiles_per_head: int = 0,
     precision: frozenset = frozenset(),
-    pair: bool | int = False,  # True or 2: two tiles a body; 4: four (`_pair_loop`)
+    pair: bool | int = False,  # True or N: up to N tiles a body (`_pair_loop`)
     table_rows=None,
     carry_full_width: bool = False,
     sorted_sets: bool = False,
     tile_done=None,
     page_ids=None,
     first_copies: str = "",
+    packed_ids: bool = False,
+    lean: bool = False,
+    q_ready=None,
+    lse_heads: bool = False,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -760,6 +772,9 @@ def _kernel(
     scalar `ok` holds, a group's pages are ``ids_ref`` at its union slots
     (`_work_list_kernel`'s `page_ids`) and `table_rows` is not used.
 
+    `lean` as `_pair_loop`'s. `packed_ids` (with `pair`): each union slot
+    holds its key and page (`_pack_id`); `page_table_ref` is not read.
+
     Grid step ``b`` runs the groups ``block_start_ref[b] ..
     block_start_ref[b + 1] - 1`` of its `tiles_per_step` tiles in a loop
     (the last entry is the call's group count); the query, selection and
@@ -777,6 +792,8 @@ def _kernel(
     copies: one window of `pages_per_step` 128-word rows from its first
     page's row when its last page's falls in it (the union is sorted by key;
     ``window_ref`` notes which, and where it starts), else one row a page."""
+    assert q_ready is None or pair, "q_ready: `_pair_loop` waits for the query block"
+    assert not lse_heads or not transposed, "lse_heads: rows on sublanes (`attend`)"
     fp4 = fp4_rows is not None
     # `bf16_cache`: the last scratch is the cache's pages unpacked to bf16,
     # [cache_size, S, 2D]; filled after the cache, read when it is in use.
@@ -945,12 +962,24 @@ def _kernel(
         selected_ref=selected_ref,
         local_page_ref=local_page_ref,
         local_limit_ref=local_limit_ref,
+        init=True,
+        step_first=None,
+        head=None,
     ):
+        """`init=False`: the caller's groups are each their tile's only one
+        (no carried state to clear). `step_first` (the grid step's first
+        tile) and `head` (the group's cache-row KV head), when the caller
+        knows them, replace the divisions that find them from the meta word."""
         store_out = None
+
+        def w_head():
+            return group_head(w) if head is None else head
+
         if tiles_per_step > 1:
             tile = msa_attention._meta_tile(work_meta_ref[w], groups_per_tile)
             bq = q_ref.shape[1] // tiles_per_step
-            start = tile % tiles_per_step * bq
+            at = tile % tiles_per_step if step_first is None else tile - step_first
+            start = at * bq
             rows = pl.ds(pl.multiple_of(start, bq), bq)
             q_ref = q_ref.at[:, rows, :]
             packed = _merged_store_rows(bq, o_ref.shape[0], o_ref.dtype)
@@ -967,7 +996,10 @@ def _kernel(
             selected_ref = selected_ref.at[rows, :]
             local_page_ref = local_page_ref.at[rows, :]
             local_limit_ref = local_limit_ref.at[rows, :]
-            lse_ref = lse_ref.at[:, pl.ds(tile % tiles_per_step, 1)]
+            if not lse_heads:
+                lse_ref = lse_ref.at[:, pl.ds(at, 1)]
+        else:
+            at = 0
         meta = work_meta_ref[w]
         count = work_count_ref[w]
         num_heads, block_q, head_dim = q_ref.shape
@@ -1140,6 +1172,8 @@ def _kernel(
             def group_page(g):
                 """Key, page ref and scale page ref of the group's slot `g`."""
                 page = work_page_ref[msa_attention._slot(meta, pages_per_step, g)]
+                if packed_ids:
+                    page = _packed_key(page)
                 scale_ref = scale_buf_ref.at[half, g] if fp4 else None
                 return page, buf_ref.at[half, g], scale_ref
 
@@ -1187,12 +1221,14 @@ def _kernel(
                 scale_ref = scale_buf_ref.at[buffer] if fp4 else None
                 return page, buf_ref.at[buffer], scale_ref
 
-        @pl.when(first & jnp.logical_not(last))
         def _init():
             if not max_free:
                 m_ref[...] = jnp.full_like(m_ref, msa_attention._MASK_VALUE)
             l_ref[...] = jnp.zeros_like(l_ref)
             acc_ref[...] = jnp.zeros_like(acc_ref)
+
+        if init:
+            pl.when(first & jnp.logical_not(last))(_init)
 
         def put(out):  # [H * Bq, D] or [H, Bq, D]
             out = out.reshape(num_heads, block_q, head_dim)
@@ -1208,8 +1244,12 @@ def _kernel(
             """Rows of query-head part `part` of `parts` (all heads by default)."""
             if parts == 1:
                 put(out)
-                lse_ref[...] = lse.T.reshape(lse_ref.shape)  # lane-dense row
+                if lse_heads:
+                    _store_lse_heads(lse_ref, lse, at)
+                else:
+                    lse_ref[...] = lse.T.reshape(lse_ref.shape)  # lane-dense row
                 return
+            assert not lse_heads, "lse_heads: one query-head part"
             n = num_heads // parts
             out = out.reshape(n, block_q, head_dim)
             if store_out is None:
@@ -1510,11 +1550,11 @@ def _kernel(
                     # scales that `_fp4_page` reads as 0 when non-finite, so
                     # their p = 0 contributes nothing.
                     if fp4_rows == "head":
-                        k_row = 2 * group_head(w)
+                        k_row = 2 * w_head()
                         v_row = k_row + 1
                     elif isinstance(fp4_rows, tuple) and isinstance(fp4_rows[0], str):
                         # ("head", row0): a shared scale page's rows from row0.
-                        k_row = fp4_rows[1] + 2 * group_head(w)
+                        k_row = fp4_rows[1] + 2 * w_head()
                         v_row = k_row + 1
                     else:
                         k_row, v_row = fp4_rows
@@ -1769,10 +1809,10 @@ def _kernel(
             `count` up to the loop's last chunk have page -1 (limit 0): their
             p is 0 and their (finite int4) values meet a zero p."""
             if fp4_rows == "head":
-                k_row = 2 * group_head(w)
+                k_row = 2 * w_head()
                 v_row = k_row + 1
             elif isinstance(fp4_rows, tuple) and isinstance(fp4_rows[0], str):
-                k_row = fp4_rows[1] + 2 * group_head(w)
+                k_row = fp4_rows[1] + 2 * w_head()
                 v_row = k_row + 1
             else:
                 k_row, v_row = fp4_rows
@@ -2015,6 +2055,10 @@ def _kernel(
         scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
         group_head, o_ref, n_par=2 if pair is True else int(pair),
         sorted_sets=sorted_sets,
+        packed_ids=packed_ids,
+        steps_per_head=tiles_per_head // tiles_per_step if tiles_per_head else 0,
+        lean=lean,
+        q_ready=q_ready,
         rows=(
             None
             if table_rows is None
@@ -2027,11 +2071,12 @@ def _pair_loop(
     group, b, block_start_ref, num_groups, tiles_per_step, work_page_ref,
     work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
-    group_head, o_ref, n_par=2, rows=None, sorted_sets=False,
+    group_head, o_ref, n_par=2, rows=None, sorted_sets=False, packed_ids=False,
+    steps_per_head=0, lean=False, q_ready=None,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them `n_par` at a time (the
-    last 2 together when `n_par` leaves 2 over), their softmax in one
+    last 2-6 together when `n_par` leaves them over), their softmax in one
     straight-line body at the widest tile's step width, so their dependency
     chains (MXU push / pop, reductions, exp) interleave
     instead of running back to back (one 8-token tile's body is latency
@@ -2048,7 +2093,23 @@ def _pair_loop(
     at the call's start, group ``g + n_par``'s when group ``g``'s page copies
     start (after they read their own rows), so every group's rows are in
     flight for a group's start before they are waited on. The page copies are the
-    same: the same pages into the same slots."""
+    same: the same pages into the same slots.
+
+    With `packed_ids` the union slots carry their pages (`_pack_id`): no table
+    lookup and no rows.
+
+    `lean` (`_LEAN_MIN_TOKENS`): a paired step's groups all belong to grid
+    step `b` (and the groups it starts to `b` or `b + 1`): their KV head and
+    rows come from `b` (`steps_per_head` grid steps a KV head in one-call
+    calls), not from divisions of their tiles; without `rows`, a set starts
+    the next set's page copies in one straight-line body at that set's width
+    (`start_set`), and waits for its own in each width body.
+
+    `q_ready()` (`_attention_call` `q_manual`) waits for the grid step's
+    query block, after the call's first page copies start."""
+    assert not (packed_ids and rows is not None)
+    if not lean:
+        steps_per_head = 0
     ring = sem_ref.shape[0]
     assert ring == 2 * n_par, (ring, n_par)  # n_par running groups + n_par in flight
     row_width = buf_ref.shape[-1]
@@ -2071,14 +2132,42 @@ def _pair_loop(
             )
         return out
 
-    if rows is not None:
+    table_rows = rows is not None
+    if table_rows:
         copy_rows, wait_rows, row_page, window_ref, row_slots = rows
         assert row_slots >= 2 * n_par, row_slots  # slot g + n_par is free once g starts
 
-    def start(group_id):
+    def start_page(slot, base, kv_head, g, queue=0):
+        """Slot `g` of the group whose union starts at `base`: its page's
+        copies into ring slot `slot` (the page from the union word with
+        `packed_ids`, else the table in SMEM)."""
+        word = work_page_ref[base + g]
+        if packed_ids:
+            page = _packed_page(word)
+        else:
+            page = page_table_lib.load(page_table_ref, word)
+        for copy in copies(slot, slot, page, kv_head, g=g):
+            copy.start(priority=queue)
+
+    def start_head_page(head_rows, slot, page, g, queue):
+        """`start_page` of a known `page` from its KV head's rows."""
+        pltpu.make_async_copy(
+            head_rows.at[pl.ds(page, 1)],
+            buf_ref.at[slot, pl.ds(g, 1), 0],
+            sem_ref.at[slot, 0],
+        ).start(priority=queue)
+        if fp4:
+            pltpu.make_async_copy(
+                scale_hbm_ref.at[pl.ds(page, 1)],
+                scale_buf_ref.at[slot, pl.ds(g, 1), 0],
+                scale_sem_ref.at[slot, 0],
+            ).start(priority=queue)
+
+    def start(group_id, kv_head=None):
         slot = group_id % ring
         base = msa_attention._slot(work_meta_ref[group_id], pages_per_step, 0)
-        kv_head = group_head(group_id)
+        if kv_head is None:
+            kv_head = group_head(group_id)
         if rows is not None:
             row_slot = group_id % row_slots
             fits = window_ref[2 * row_slot] != 0
@@ -2086,11 +2175,10 @@ def _pair_loop(
             wait_rows(group_id, row_slot, fits)
 
         def one(g, queue=0):
-            key = work_page_ref[base + g]
             if rows is None:
-                page = page_table_lib.load(page_table_ref, key)
-            else:
-                page = row_page(row_slot, g, key, fits, row_start)
+                start_page(slot, base, kv_head, g, queue)
+                return
+            page = row_page(row_slot, g, work_page_ref[base + g], fits, row_start)
             for copy in copies(slot, slot, page, kv_head, g=g):
                 copy.start(priority=queue)
 
@@ -2114,14 +2202,24 @@ def _pair_loop(
                 functools.partial(copy_rows, group_id + n_par)
             )
 
-    def start_if(group_id):
-        pl.when(group_id < num_groups)(functools.partial(start, group_id))
+    def start_if(group_id, kv_head=None):
+        pl.when(group_id < num_groups)(functools.partial(start, group_id, kv_head))
 
-    def wait(group_id):
+    def step_head(group_id=None):
+        """The KV head of grid step `b`'s groups, or of `group_id` (of step
+        `b` or `b + 1`); None outside one-call calls (`group_head` is then a
+        load)."""
+        if not steps_per_head:
+            return None
+        step = b if group_id is None else b + (group_id >= hi).astype(jnp.int32)
+        return step // steps_per_head
+
+    def wait(group_id, most=pages_per_step):
+        """Waits for the group's page copies; `most` bounds its page count."""
         slot = group_id % ring
         count = work_count_ref[group_id]
         n = 1
-        while n <= pages_per_step:
+        while n <= most:
             for copy in copies(slot, slot, 0, 0, n):
                 pl.when((count & n) != 0)(copy.wait)
             n *= 2
@@ -2136,6 +2234,9 @@ def _pair_loop(
         for d in range(n_par):
             start_if(d)
 
+    if q_ready is not None:
+        q_ready()
+
     def one_by_one(w, carry):
         start_if(w + n_par)
         wait(w)
@@ -2146,21 +2247,81 @@ def _pair_loop(
 
     widths = [n for n in step_widths if n < pages_per_step] + [pages_per_step]
 
+    def start_set(first_group, n):
+        """Groups ``first_group .. first_group + n - 1``'s page copies in one
+        straight-line body at the width of the set's largest group, each copy
+        under its own ``g < count`` predicate: no loop per group, so the
+        copies' scalar address chains overlap (`start`'s loops serialize
+        them; bench: -1% of a 192-token call)."""
+        gids = [first_group + j for j in range(n)]
+        safe = [jnp.minimum(g, num_groups - 1) for g in gids]
+        counts = [
+            jnp.where(g < num_groups, work_count_ref[sg], 0)
+            for g, sg in zip(gids, safe)
+        ]
+        most = functools.reduce(jnp.maximum, counts)
+
+        def body(width):
+            for gid, sg, count in zip(gids, safe, counts):
+                slot = gid % ring
+                base = msa_attention._slot(work_meta_ref[sg], pages_per_step, 0)
+                kv_head = step_head(gid)
+                if kv_head is None:
+                    kv_head = group_head(sg)
+                if packed_ids and _DECODE_LEAN_STARTS:
+                    head_rows = kv_hbm_ref.at[
+                        :, :, :, pl.ds(kv_head * row_width, row_width)
+                    ]
+                    for g in range(width):
+                        # Read past the group's pages too (its union row holds
+                        # them): only the copies are predicated.
+                        page = _packed_page(work_page_ref[base + g])
+                        pl.when(g < count)(
+                            functools.partial(
+                                start_head_page, head_rows, slot, page, g, g % 2
+                            )
+                        )
+                    continue
+
+                for g in range(width):
+                    pl.when(g < count)(
+                        functools.partial(start_page, slot, base, kv_head, g, g % 2)
+                    )
+
+        for k, width in enumerate(widths):
+            fits = most > (widths[k - 1] if k else 0)
+            if width < pages_per_step:
+                fits = fits & (most <= width)
+            pl.when(fits)(functools.partial(body, width))
+
     def run_set(w, n, i):
         """Groups ``w .. w + n - 1`` (``n <= n_par`` tiles, set `i` of `n_par`
-        tiles from the step's first: its output rows) in one body."""
-        for j in range(n):
-            start_if(w + n_par + j)
-        for j in range(n):
-            wait(w + j)
+        tiles from the step's first: its output rows) in one body. The rows
+        start at ``n_par * i * block_q``, a multiple of ``gcd(n, n_par) *
+        block_q`` for a closing set of ``n < n_par`` tiles too."""
+        if lean and not table_rows:
+            start_set(w + n_par, n)
+        else:
+            for j in range(n):
+                start_if(w + n_par + j, step_head(w + n_par + j))
+        if not lean:
+            for j in range(n):
+                wait(w + j)
         outs = tuple([] for _ in range(n))
+        lean_kw = (
+            dict(init=False, step_first=b * tiles_per_step, head=step_head())
+            if lean
+            else {}
+        )
         gs = [
-            group(w + j, mode="setup", sink=None if sorted_sets else outs[j])
+            group(w + j, mode="setup", sink=None if sorted_sets else outs[j], **lean_kw)
             for j in range(n)
         ]
         count = functools.reduce(jnp.maximum, [g.count for g in gs])
         block_q = o_ref.shape[1] // tiles_per_step
-        rows = pl.ds(pl.multiple_of(n_par * i * block_q, n * block_q), n * block_q)
+        rows = pl.ds(
+            pl.multiple_of(n_par * i * block_q, math.gcd(n, n_par) * block_q), n * block_q
+        )
 
         def store():
             if sorted_sets:  # each tile stored its own rows
@@ -2175,6 +2336,11 @@ def _pair_loop(
                 fits = fits & (count <= width)
 
             def all_of(width=width):
+                # `lean`: waits in each width body: no group of the set holds
+                # more pages, so fewer count bits (more code, fewer waits).
+                if lean:
+                    for j in range(n):
+                        wait(w + j, width)
                 for g in gs:
                     g.attend(width, True)
                 store()
@@ -2200,12 +2366,35 @@ def _pair_loop(
     @pl.when(paired)
     def _pairs():
         jax.lax.fori_loop(0, sets, n_at_a_time, 0)
-        if rest:  # the step's last 2 tiles (`_attention_call` keeps n_par 4)
+        if rest:  # the step's last 2-6 tiles (`_attention_call` keeps `rest` even)
             run_set(lo + n_par * sets, rest, sets)
 
     @pl.when(jnp.logical_not(paired))
     def _singles():
         jax.lax.fori_loop(lo, hi, one_by_one, 0)
+
+
+def _store_lse_heads(lse_ref, lse, tile):
+    """Tile `tile`'s lse ``[Hg * Bq, 1]`` (row ``h * Bq + t``) into its tokens'
+    columns of the head-major block ``lse_ref [Hg, W]`` (``W`` the tiles' tokens,
+    whole 128-lane blocks past 128)."""
+    num_heads, width = lse_ref.shape
+    block_q = lse.shape[0] // num_heads
+    per_vreg = _LANES // block_q  # tiles a 128-lane column block holds
+    rows = lse.reshape(num_heads, block_q)
+    rows = jnp.concatenate(
+        [rows, jnp.zeros((num_heads, _LANES - block_q), rows.dtype)], axis=1
+    )
+    first = (tile % per_vreg) * block_q
+    rows = pltpu.roll(rows, first, 1)
+    lane = jax.lax.broadcasted_iota(jnp.int32, (num_heads, _LANES), 1)
+    mine = (lane >= first) & (lane < first + block_q)
+    if width < _LANES:  # one partial column block
+        cols = pl.ds(0, width)
+        mine, rows = mine[:, :width], rows[:, :width]
+    else:
+        cols = pl.ds(pl.multiple_of(tile // per_vreg * _LANES, _LANES), _LANES)
+    lse_ref[:, cols] = jnp.where(mine, rows, lse_ref[:, cols])
 
 
 def _merged_store_rows(block_q: int, num_heads: int, dtype) -> int:
@@ -2272,6 +2461,7 @@ def _attention_call(
     pair_rows=False,
     q_in_hbm=False,
     pair_sorted=False,
+    pair_ids=False,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
     head-major ``q [G * Hg, T, D]``, ``selected [G, T, K]``, ``local_page``
@@ -2289,11 +2479,15 @@ def _attention_call(
     // tiles_per_head``'s, and `head` and `tile_offset` are unused.
 
     Writes those heads' and tokens' rows of ``(out [G * Hg, T, D], lse
-    [G, T / Bq, 1, Hg * Bq])`` (a tile's lse a lane-dense row, ``h * Bq +
-    t``): into `out` in place when given (an earlier call's
-    result), else into new arrays whose other rows are unset. A 4-bit
-    `kv_cache` takes its `scale_cache` and `scale_rows` (`_kernel`'s
-    `fp4_rows`)."""
+    [G, T / Bq, (1,) Hg * Bq])`` (a tile's lse a lane-dense row, ``h * Bq +
+    t``; no unit axis in paired one-call calls, `lse_unit`, which write it
+    head-major, ``[G * Hg, T]`` padded to 128-lane blocks, `lse_heads`): into `out` in
+    place when given (an earlier call's result), else into new arrays whose
+    other rows are unset. A 4-bit `kv_cache` takes its `scale_cache` and
+    `scale_rows` (`_kernel`'s `fp4_rows`).
+
+    `pair_ids` (`pair` calls): the work list's union slots carry their pages
+    (`_packed_work_kernel` `table_rows`); the table is not read."""
     num_q_heads, num_tokens, head_dim = q.shape
     num_heads = q_per_head
     _, rows_per_page, packing, _ = kv_cache.shape
@@ -2316,11 +2510,28 @@ def _attention_call(
     )
 
     def kernel(packed_ref, *refs, **kwargs):
+        if q_manual:
+            *refs, q_buf, q_sem = refs
         if table_rows:
             *refs, rows_ref, sems, window_ref = refs
+            kwargs["table_rows"] = (rows_ref, sems, window_ref)
+        if table_any:
             head_ref, offset_ref, *ins, table_ref = refs[:7]
             refs = (table_ref, head_ref, offset_ref, *ins, *refs[7:])
-            kwargs["table_rows"] = (rows_ref, sems, window_ref)
+        if q_manual:  # refs: (table, head, offset, q, ...)
+            b, q_hbm = pl.program_id(0), refs[3]
+
+            def q_copy(step):
+                first = pl.multiple_of(step % steps_per_head * q_rows, q_rows)
+                heads = pl.ds(step // steps_per_head * num_heads, num_heads)
+                src = q_hbm.at[heads, pl.ds(first, q_rows)]
+                slot = step % 2
+                return pltpu.make_async_copy(src, q_buf.at[slot], q_sem.at[slot])
+
+            pl.when(b == 0)(lambda: q_copy(0).start())
+            pl.when(b + 1 < pl.num_programs(0))(lambda: q_copy(b + 1).start())
+            refs = (*refs[:3], q_buf.at[b % 2], *refs[4:])
+            kwargs["q_ready"] = lambda: q_copy(b).wait()
         return _kernel(
             packed_ref.at[pl.ds(offsets[0], union_len)],
             packed_ref.at[pl.ds(offsets[1], max_groups)],
@@ -2346,8 +2557,10 @@ def _attention_call(
             return (w // steps_per_head, *tile_block(w, *prefetch))
         return (prefetch[-2][1], *tile_block(w, *prefetch))
 
-    def lse_block(w, *prefetch):
-        return (*head_major_block(w, *prefetch), 0)
+    def lse_block(w, *prefetch):  # `lse_unit` / `lse_heads` are set with `pair` below
+        if lse_heads:
+            return (head_major_block(w, *prefetch)[0], 0)
+        return head_major_block(w, *prefetch) + (0,) * lse_unit
 
     aliased = out is not None
     in_place = (pl.BlockSpec(memory_space=pl.ANY),) * 2 if aliased else ()
@@ -2359,13 +2572,14 @@ def _attention_call(
     k16 = k16_levers() if fp4 else frozenset()
     ring = 1 + (_k16_int(k16, "r", _FP4_PREFETCH) if fp4 else 1)
     # `pair` (decode, streamed): tiles per body (sets of them a grid step,
-    # the last 2 tiles of an even step one more set; halved for odd steps or
-    # fewer tiles); that many running groups + as many in flight.
+    # the last 2-6 tiles of an even step one more set): the most, up to
+    # `pair`, an even step holds (2 for odd steps); that many running groups
+    # + as many in flight.
     pair = (2 if pair is True else int(pair)) if (
         not cache_size and not transposed and row_split == 1
     ) else 0
-    while pair > 2 and (tiles_per_step % 2 or tiles_per_step < pair):
-        pair //= 2
+    if pair > 2:
+        pair = 2 if tiles_per_step % 2 else max(2, min(pair, tiles_per_step) // 2 * 2)
     if pair:
         ring = 2 * pair
     # Streamed pages (no page cache; `pair` only with `pair_rows`): the table
@@ -2375,8 +2589,15 @@ def _attention_call(
     rows_short = page_table.shape[0] % _TABLE_ROW
     packed_short = rows_short and page_table_lib.is_packed(page_table)
     table_rows = (
-        not cache_size and (not pair or bool(pair_rows)) and not packed_short
+        not pair_ids
+        and not cache_size
+        and (not pair or bool(pair_rows))
+        and not packed_short
     )
+    assert not pair_ids or pair, "pair_ids: a pair call's work list"
+    # The table stays in HBM (not scalar-prefetched) for row streaming, or
+    # unread with `pair_ids`.
+    table_any = table_rows or pair_ids
     row_slots = ring
     if table_rows and rows_short:
         page_table = jnp.pad(page_table, (0, _TABLE_ROW - rows_short))
@@ -2405,17 +2626,46 @@ def _attention_call(
     )
     if row_split < 1 or num_heads % row_split or (num_heads // row_split * block_q) % 128:
         row_split = 1
+    # `pair` one-call calls with q in HBM copy each grid step's query block
+    # themselves, the first after the call's first page copies start and the
+    # next one a step ahead, instead of the pipeline's copy ahead of the body.
+    q_rows = tiles_per_step * block_q
+    # A paired one-call decode call (a KV head's tiles one grid step) writes
+    # its lse as [G, tiles, Hg * Bq]: the block spans the tile axis, so it
+    # needs no unit sublane axis, whose squeeze XLA ran as a reduce after the
+    # call (decode twin: 0.6-0.7 us a layer at 16 / 32 / 64 tokens).
+    lse_unit = not (pair and steps_per_head == 1 and not aliased)
+    # Such a call writes its lse head-major, [G * Hg, T], the layout the DCP
+    # head merge reads: no relayout of the [G, tiles, Hg * Bq] rows after it
+    # (served decode capture: four XLA copies, 0.57 us a layer at T=128).
+    # (Its [Hg, W] block tiles the sublanes: Hg a multiple of 8.)
+    lse_heads = (
+        _DECODE_LSE_HEADS
+        and not lse_unit
+        and num_heads * block_q == _LANES
+        and num_heads % 8 == 0
+    )
+    # Its columns: past one 128-lane block, whole ones (a tile's store is one).
+    lse_cols = (
+        num_tokens if num_tokens <= _LANES else pl.cdiv(num_tokens, _LANES) * _LANES
+    )
+    q_manual = bool(
+        _DECODE_Q_MANUAL and pair and q_in_hbm and steps_per_head
+        and (steps_per_head == 1 or q_rows % 32 == 0)
+    )
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=3 if table_rows else 4,
+        num_scalar_prefetch=3 if table_any else 4,
         grid=(num_steps,),
         in_specs=[
-            pl.BlockSpec(
+            pl.BlockSpec(memory_space=pl.ANY)
+            if q_manual
+            else pl.BlockSpec(
                 (num_heads, tiles_per_step * block_q, head_dim), head_major_block
             ),
             pl.BlockSpec((None, tiles_per_step * block_q, topk), head_major_block),
             pl.BlockSpec((tiles_per_step * block_q, 1), tile_block),
             pl.BlockSpec((tiles_per_step * block_q, 1), tile_block),
-            *((pl.BlockSpec(memory_space=pl.ANY),) if table_rows else ()),
+            *((pl.BlockSpec(memory_space=pl.ANY),) if table_any else ()),
             pl.BlockSpec(memory_space=pl.ANY),
             *(pl.BlockSpec(memory_space=pl.ANY) for _ in scale_inputs),
             *in_place,
@@ -2424,7 +2674,12 @@ def _attention_call(
             pl.BlockSpec(
                 (num_heads, tiles_per_step * block_q, head_dim), head_major_block
             ),
-            pl.BlockSpec((1, tiles_per_step, 1, num_heads * block_q), lse_block),
+            pl.BlockSpec(
+                (num_heads, lse_cols)
+                if lse_heads
+                else (1, tiles_per_step) + (1,) * lse_unit + (num_heads * block_q,),
+                lse_block,
+            ),
         ],
         scratch_shapes=[
             # m, l, acc: rows on sublanes for `attend`, lanes for `attend_t`.
@@ -2458,6 +2713,14 @@ def _attention_call(
                 if table_rows
                 else ()
             ),
+            *(
+                (
+                    pltpu.VMEM((2, num_heads, q_rows, head_dim), q.dtype),
+                    pltpu.SemaphoreType.DMA((2,)),
+                )
+                if q_manual
+                else ()
+            ),
         ],
     )
     num_inputs = 4 + 5 + len(scale_inputs)
@@ -2479,18 +2742,22 @@ def _attention_call(
             pair=pair,
             carry_full_width=carry_full_width,
             sorted_sets=bool(pair) and pair_sorted,
+            packed_ids=pair_ids,
+            lean=bool(pair) and num_tokens >= _LEAN_MIN_TOKENS,
+            lse_heads=lse_heads,
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),
         grid_spec=grid_spec,
         out_shape=[
-            jax.ShapeDtypeStruct((num_q_heads, num_tokens, head_dim), q.dtype),
             jax.ShapeDtypeStruct(
-                (
-                    num_q_heads // num_heads,
-                    num_tokens // block_q,
-                    1,
-                    num_heads * block_q,
-                ),
+                (num_q_heads, num_tokens, head_dim), _out_dtype(q.dtype)
+            ),
+            jax.ShapeDtypeStruct(
+                (num_q_heads, lse_cols)
+                if lse_heads
+                else (num_q_heads // num_heads, num_tokens // block_q)
+                + (1,) * lse_unit
+                + (num_heads * block_q,),
                 jnp.float32,
             ),
         ],
@@ -2525,7 +2792,7 @@ def _attention_call(
         name="minimax_m3_msa_sparse_attention_lse",
     )(
         packed,
-        *(() if table_rows else (page_table,)),
+        *(() if table_any else (page_table,)),
         head,
         tile_offset,
         # `q_in_hbm`: the grid's q blocks stream from HBM under the compute,
@@ -2534,7 +2801,7 @@ def _attention_call(
         selected,
         local_page,
         local_limit,
-        *((page_table,) if table_rows else ()),
+        *((page_table,) if table_any else ()),
         kv_cache,
         *scale_inputs,
         *(out if aliased else ()),
@@ -2683,6 +2950,147 @@ def _sorted_unions_t(x):
     return jnp.transpose(x)[:rows, :n]
 
 
+def _bitonic_sort_cols_v2(x):
+    """`_bitonic_sort_cols` with the low bits of the sort index on the vreg
+    rows of ``x [n, m]``: row ``8 v + s`` ends with the ``v + (n / 8) s``-th
+    smallest. Compare-exchanges at index distances below ``n / 8`` pair whole
+    vregs (a min / max per vreg, the direction a constant per pair or per
+    sublane), so only the 6 stages over the top 3 bits (of 28 at n = 128)
+    rotate sublanes, against 18 for `_bitonic_sort_cols`."""
+    n, m = x.shape
+    rows = n // 8  # vregs per column
+    sub = jax.lax.broadcasted_iota(jnp.int32, (1, 8, m), 1)
+    k = 2
+    while k <= n:
+        j = k // 2
+        while j >= 1:
+            if j < rows:
+                y = x.reshape(rows // (2 * j), 2, 8 * j, m)
+                lo, hi = y[:, 0], y[:, 1]
+                low, high = jnp.minimum(lo, hi), jnp.maximum(lo, hi)
+                if k >= n:
+                    pass
+                elif k < rows:  # the direction is a vreg bit: constant per pair
+                    asc = [(b * 2 * j) & k == 0 for b in range(rows // (2 * j))]
+                    low, high = (
+                        jnp.stack([u if a else v for u, v, a in zip(low, high, asc)]),
+                        jnp.stack([v if a else u for u, v, a in zip(low, high, asc)]),
+                    )
+                else:  # a sublane bit
+                    asc = jnp.tile(((sub * rows) & k) == 0, (1, j, 1))
+                    low, high = jnp.where(asc, low, high), jnp.where(asc, high, low)
+                x = jnp.stack([low, high], axis=1).reshape(n, m)
+            else:
+                d = j // rows  # sublanes apart
+                y = x.reshape(rows, 8, m)
+                lower = (sub & d) == 0
+                partner = jnp.where(
+                    lower, pltpu.roll(y, 8 - d, axis=1), pltpu.roll(y, d, axis=1)
+                )
+                keep_min = lower == (((sub * rows) & k) == 0)
+                y = jnp.where(
+                    keep_min, jnp.minimum(y, partner), jnp.maximum(y, partner)
+                )
+                x = y.reshape(n, m)
+            j //= 2
+        k *= 2
+    return x
+
+
+def _shift_compact(x, shift, distance, no_page):
+    """One step of a compaction: keys whose ``shift`` holds bit `distance`
+    move down by it; `distance(y)` brings y's key `distance` places up down
+    to each place."""
+    x_in, s_in = distance(x), distance(shift)
+    arrive = (s_in & distance.step) != 0
+    leave = (shift & distance.step) != 0
+    return (
+        jnp.where(arrive, x_in, jnp.where(leave, no_page, x)),
+        jnp.where(arrive, s_in, jnp.where(leave, 0, shift)),
+    )
+
+
+def _unique_cols(x, no_page):
+    """Each column of ``x [n, m]``, ascending in `_bitonic_sort_cols_v2`'s
+    order (row ``8 v + s`` holds index ``v + (n / 8) s``): its distinct keys
+    first, `no_page` after. Each kept key moves down by the keys dropped
+    before it in log2(n) power-of-two steps (a step never lands two keys on
+    one place and keeps their order). Moves of index distances below
+    ``n / 8`` take whole vregs (rotating the sublanes of those that wrap),
+    longer ones rotate sublanes: no lane rolls (on rows, the compaction's
+    lane rolls set the critical path, 2795 vs 1762 cycles at 224 tiles)."""
+    i32 = jnp.int32
+    n, m = x.shape
+    rows = n // 8
+    y = x.reshape(rows, 8, m)
+    vreg = jax.lax.broadcasted_iota(i32, y.shape, 0)
+    index = vreg + rows * jax.lax.broadcasted_iota(i32, y.shape, 1)
+    prev = jnp.concatenate([pltpu.roll(y[rows - 1 :], 1, axis=1), y[: rows - 1]], 0)
+    keep = (y != no_page) & ((index == 0) | (y != prev))
+    # Kept keys before each: a running sum over the vregs, then over the
+    # sublanes of the last.
+    kept = jnp.where(keep, 1, 0)
+    d = 1
+    while d < rows:
+        kept = jnp.concatenate([kept[:d], kept[d:] + kept[:-d]], 0)
+        d *= 2
+    sub = jax.lax.broadcasted_iota(i32, (1, 8, m), 1)
+    total = kept[rows - 1 :]  # [1, 8, m]
+    d = 1
+    while d < 8:
+        total = total + jnp.where(sub >= d, pltpu.roll(total, d, axis=1), 0)
+        d *= 2
+    above = pltpu.roll(total, 1, axis=1)
+    above = jnp.where(sub == 0, 0, above)
+    kept_before = kept - jnp.where(keep, 1, 0) + above
+    y = jnp.where(keep, y, no_page)
+    shift = jnp.where(keep, index - kept_before, 0)
+
+    def down(z, d):
+        if d < rows:
+            return jnp.concatenate([z[d:], pltpu.roll(z[:d], 7, axis=1)], 0)
+        return pltpu.roll(z, 8 - d // rows, axis=1)
+
+    step = 1
+    while step < n:
+        f = functools.partial(down, d=step)
+        f.step = step
+        y, shift = _shift_compact(y, shift, f, no_page)
+        step *= 2
+    return y.reshape(n, m)
+
+
+def _sorted_unions_v2(x):
+    """`_sorted_unions_t` by one `_bitonic_sort_cols_v2` and `_unique_cols`
+    in place of the second sort, back on rows with the sort's lane order
+    undone by a lane gather."""
+    rows, n = x.shape
+    no_page = msa_attention._NO_PAGE
+    i32 = jnp.int32
+    width = max(128, 1 << (n - 1).bit_length())
+    if width > n:
+        x = jnp.concatenate([x, jnp.full((rows, width - n), no_page, x.dtype)], 1)
+    lanes = _round_up(rows, 128)
+    if lanes > rows:
+        x = jnp.concatenate([x, jnp.full((lanes - rows, width), no_page, x.dtype)], 0)
+    x = _unique_cols(_bitonic_sort_cols_v2(jnp.transpose(x)), no_page)
+    x = jnp.transpose(x)[:rows]  # [rows, width]
+    lane = jax.lax.broadcasted_iota(i32, x.shape, 1)
+    vregs = width // 8
+    x = jnp.take_along_axis(
+        x, (lane % vregs) * 8 + lane // vregs, axis=1, mode="promise_in_bounds"
+    )
+    return x[:, :n]
+
+
+# `_work_list_kernel` v2: unions by one sort and a compaction
+# (`_sorted_unions_v2`), group words a 128-group block at a time
+# (`_group_words_by_owner`), page ids from head 0's windows and one gather
+# pattern per 8 rows (`_packed_work_ids`). The same words, bit for bit;
+# False keeps the v1 code.
+_WORK_LIST_V2 = True
+
+
 # Unfused decode calls of at most this many tiles build their work list by
 # `_packed_work_kernel`, more by XLA (bench j-2ab6fa8c / j-10aec1e9, when the
 # kernel's unions were [n, n] compares up to 6 tiles and lane bitonic sorts
@@ -2692,7 +3100,7 @@ _WORK_KERNEL_DECODE_MAX_TILES = 6
 
 def _work_list_kernel(
     rows_ref, o_ref, *, block_q, pages_per_step, tiles_per_step, offsets, page_ids=None,
-    sort_steps=False,
+    sort_steps=False, packed_ids=None,
 ):
     """`_packed_work` of one call in VMEM: ``rows_ref [tiles, Bq * K]`` each
     tile's page keys (``-1`` none) -> ``o_ref [1, L]`` at `offsets`.
@@ -2703,6 +3111,10 @@ def _work_list_kernel(
     1]``. The ids go to ``o_ref`` from `ids_at` in the unions' layout, and
     ``o_ref[ok_at]`` is 1 when every key of a tile falls in its window
     (else the ids are not usable).
+
+    `packed_ids(x)` maps the tiles' keys ``x [tiles_p, Bq * K]`` to `_pack_id`
+    words of key and page (-1 none) before the unions are built: the unions
+    are then of those words, in the same (key) order.
 
     The unions are `msa_attention._sorted_unions` by `_sorted_unions_t`
     over every tile at once: the same ascending distinct pages. The group
@@ -2722,7 +3134,14 @@ def _work_list_kernel(
     x = rows_ref[...]
     if tiles_p > num_tiles:
         x = jnp.concatenate([x, jnp.full((tiles_p - num_tiles, n), -1, i32)], axis=0)
-    union = _sorted_unions_t(jnp.where(x < 0, no_page, x))
+    if packed_ids is not None:
+        x = packed_ids(x)
+    # v2 undoes its sort's lane order with one lane gather: within one vreg
+    # of lanes (the decode tiles' 8 x 16 keys) only.
+    v2_unions = _WORK_LIST_V2 and n <= 128
+    union = (_sorted_unions_v2 if v2_unions else _sorted_unions_t)(
+        jnp.where(x < 0, no_page, x)
+    )
     pages_col = jnp.sum((union != no_page).astype(i32), axis=1, keepdims=True)
     union = jnp.where(union == no_page, -1, union)
     for t in range(num_tiles):
@@ -2753,6 +3172,17 @@ def _work_list_kernel(
 
     max_groups = num_tiles * groups_per_tile
     width = _round_up(max_groups, 128)
+    if _WORK_LIST_V2 and _owner_word_bits(num_tiles, n, max_groups) <= 31:
+        _group_words_by_owner(
+            o_ref, offsets, pages_col, starts_col, groups_col, total, tile_sub, real,
+            num_tiles=num_tiles, n=n, groups_per_tile=groups_per_tile,
+            pages_per_step=pages_per_step, tiles_per_step=tiles_per_step,
+            sort_steps=sort_steps,
+        )  # fmt: skip
+        _write_step_starts(
+            o_ref, offsets, groups_col, tile_sub, num_tiles, tiles_per_step
+        )
+        return
     w = jax.lax.broadcasted_iota(i32, (tiles_p, width), 1)
     in_start = (starts_col <= w) & real
     tile = jnp.sum(
@@ -2781,11 +3211,111 @@ def _work_list_kernel(
         )  # fmt: skip
     o_ref[:, offsets[1] : offsets[1] + width] = meta
     o_ref[:, offsets[2] : offsets[2] + width] = count
-    # Step b's first group: the groups of the tiles before b * tiles_per_step.
+    _write_step_starts(o_ref, offsets, groups_col, tile_sub, num_tiles, tiles_per_step)
+
+
+def _write_step_starts(o_ref, offsets, groups_col, tile_sub, num_tiles, tiles_per_step):
+    """Step b's first group: the groups of the tiles before b * tiles_per_step."""
     steps = _round_up(num_tiles // tiles_per_step + 1, 128)  # `_work_offsets`
-    bound = jax.lax.broadcasted_iota(i32, (tiles_p, steps), 1) * tiles_per_step
+    bound = jax.lax.broadcasted_iota(jnp.int32, (groups_col.shape[0], steps), 1)
     o_ref[:, offsets[3] : offsets[3] + steps] = jnp.sum(
-        jnp.where(tile_sub < bound, groups_col, 0), axis=0, keepdims=True
+        jnp.where(tile_sub < bound * tiles_per_step, groups_col, 0), axis=0,
+        keepdims=True,
+    )
+
+
+def _owner_word_bits(num_tiles, n, max_groups):
+    """Bits of `_group_words_by_owner`'s tile words: tile, pages, start."""
+    return sum(max(v, 1).bit_length() for v in (num_tiles - 1, n, max_groups - 1))
+
+
+def _group_words_by_owner(
+    o_ref, offsets, pages_col, starts_col, groups_col, total, tile_sub, real, *,
+    num_tiles, n, groups_per_tile, pages_per_step, tiles_per_step, sort_steps,
+):  # fmt: skip
+    """`_work_list_kernel`'s meta and count words (and `_sorted_step_groups`'),
+    a 128-group block at a time: every group's words follow from its tile's
+    tile, page count and first group, packed into one word ordered by the
+    first group, so a group's tile word is the largest among the tiles that
+    start at or before it. A block's tiles start past ``G * t`` and at or
+    before it, so only tiles ``[128 b / G, 128 b + 128)`` are compared: the
+    [tiles, groups] arrays of `_work_list_kernel` held ~400 vregs at 224
+    tiles. The same words, bit for bit."""
+    i32 = jnp.int32
+    tiles_p = pages_col.shape[0]
+    tile_col, word_pages = tile_sub, pages_col
+    if sort_steps:
+        tile_col, word_pages = _sorted_step_tiles(
+            pages_col, starts_col, groups_col, tile_sub, real,
+            num_tiles=num_tiles, tiles_per_step=tiles_per_step,
+        )  # fmt: skip
+    tile_bits = max(num_tiles - 1, 1).bit_length()
+    page_bits = max(n, 1).bit_length()
+    word = (
+        tile_col | (word_pages << tile_bits) | (starts_col << (tile_bits + page_bits))
+    )
+    # Padding tiles (no groups) start at `total`: never a group's tile.
+    first = jnp.where(real, starts_col, jnp.iinfo(i32).max)
+    width = _round_up(num_tiles * groups_per_tile, 128)
+    lane = jax.lax.broadcasted_iota(i32, (1, 128), 1)
+    for b in range(width // 128):
+        lo = (128 * b // groups_per_tile) // 8 * 8
+        hi = min(tiles_p, 128 * b + 128)
+        w = lane + 128 * b
+        own = jnp.max(
+            jnp.where(first[lo:hi] <= w, word[lo:hi], 0), axis=0, keepdims=True
+        )
+        live = w < total
+        # Past `total`, `_work_list_kernel`'s words take the last tile, no pages.
+        tile = jnp.where(live, own & ((1 << tile_bits) - 1), num_tiles - 1)
+        pages = jnp.where(live, (own >> tile_bits) & ((1 << page_bits) - 1), 0)
+        start = own >> (tile_bits + page_bits)
+        end = jnp.where(
+            live, start + jnp.maximum(-(-pages // pages_per_step), 1), total
+        )
+        group = jnp.clip(w - start, 0, groups_per_tile - 1)
+        count = jnp.clip(pages - group * pages_per_step, 0, pages_per_step)
+        meta = (
+            ((tile * groups_per_tile + group) << msa_attention._ROW_SHIFT)
+            | jnp.where(w == start, msa_attention._FIRST_BIT, 0)
+            | jnp.where(w + 1 == end, msa_attention._LAST_BIT, 0)
+        )
+        at = offsets[1] + 128 * b
+        o_ref[:, at : at + 128] = meta
+        at = offsets[2] + 128 * b
+        o_ref[:, at : at + 128] = count
+
+
+def _sorted_step_tiles(
+    pages_col, starts_col, groups_col, tile_sub, real, *, num_tiles, tiles_per_step,
+):
+    """`_sorted_step_groups` as each tile's (tile, pages) columns: the tile
+    whose one group lands on this tile's group, where the step sorts."""
+    i32 = jnp.int32
+    tiles_p = pages_col.shape[0]
+    lane = jax.lax.broadcasted_iota(i32, (tiles_p, tiles_p), 1)
+    sub = jax.lax.broadcasted_iota(i32, (tiles_p, tiles_p), 0)
+    tile_row = lane[0:1]
+    pages_row = jnp.sum(jnp.where(sub == lane, pages_col, 0), axis=0, keepdims=True)
+    same = sub // tiles_per_step == lane // tiles_per_step
+    single = (groups_col == 1) | jnp.logical_not(real)  # [tiles_p, 1]
+    # A step sorts when every tile of it holds one group.
+    whole = jnp.sum(jnp.where(same & ~single, 1, 0), axis=0, keepdims=True) == 0
+    before = (pages_col > pages_row) | ((pages_col == pages_row) & (sub < lane))
+    rank = jnp.sum(jnp.where(same & before, 1, 0), axis=0, keepdims=True)
+    starts_row = jnp.sum(jnp.where(sub == lane, starts_col, 0), axis=0, keepdims=True)
+    moved = whole & (tile_row < num_tiles)  # [1, tiles_p]
+    dest = starts_row - tile_row % tiles_per_step + rank
+    tile_bits = max(tiles_p - 1, 1).bit_length()
+    word = 1 | (tile_row << 1) | (pages_row << (1 + tile_bits))
+    # Tile u's group lands on tile t's: dest[u] == starts[t].
+    hit = jnp.sum(
+        jnp.where(moved & (dest == starts_col), word, 0), axis=1, keepdims=True
+    )
+    taken = hit > 0
+    return (
+        jnp.where(taken, (hit >> 1) & ((1 << tile_bits) - 1), tile_sub),
+        jnp.where(taken, hit >> (1 + tile_bits), pages_col),
     )
 
 
@@ -2870,12 +3400,79 @@ def _window_page_ids(
 _WORK_KERNEL_MAX_TILES = 256
 
 
+# Default on; "0" keeps the page table in the decode call (read when traced).
+DECODE_PACKED_IDS_ENV = "TPU_MINIMAX_M3_MSA_DECODE_PACKED_IDS"
+
+
+def decode_packed_ids() -> bool:
+    from vllm_torchtpu import envs
+
+    return envs.TPU_MINIMAX_M3_MSA_DECODE_PACKED_IDS
+
+
+# A decode work list with `table_rows` (`_packed_work_kernel`) holds each
+# union slot as its page key above `_ID_BITS` bits of its physical page
+# (`_pack_id`): ascending words are ascending keys, so the unions keep their
+# order, and the attention call copies its pages with no page table in SMEM,
+# whose scalar prefetch was the call's largest fixed cost (~4.4 us for the
+# served 256 KiB table, kernel bench).
+_ID_BITS = 15
+_ID_MASK = (1 << _ID_BITS) - 1
+# Table words a request's row may hold, and the most bytes of the table, and
+# of the tiles' rows (`_packed_work_kernel` copies the table into VMEM, and a
+# row per tile), each.
+_IDS_MAX_ROW_WORDS = 4096
+_IDS_MAX_TABLE_BYTES = 4 * 1024 * 1024
+
+
+def _pack_id(key, page):
+    return (key << _ID_BITS) | page
+
+
+def _packed_key(word):
+    """The page key of a `_pack_id` union word (-1 for an empty slot)."""
+    return jnp.where(word >= 0, word >> _ID_BITS, -1)
+
+
+def _packed_page(word):
+    """The physical page of a non-empty `_pack_id` union word."""
+    return word & _ID_MASK
+
+
+def packed_ids_fit(
+    page_table, num_pages: int, row_words: int, block_q: int, topk: int, num_tiles: int
+) -> bool:
+    """Whether a decode work list of `num_tiles` tiles can carry `page_table`'s
+    page ids (an int32 table of whole `row_words`-word request rows) for a
+    cache of `num_pages` pages beside their keys in one non-negative int32
+    word (`_pack_id`), with a tile's ``block_q * topk`` keys one vreg row wide
+    and the table and the tiles' rows within the kernel's VMEM budget."""
+    return (
+        not page_table_lib.is_packed(page_table)
+        and page_table.shape[0] <= 1 << (31 - _ID_BITS)
+        and num_pages <= 1 << _ID_BITS
+        and row_words % 128 == 0
+        and row_words <= _IDS_MAX_ROW_WORDS
+        and page_table.shape[0] % row_words == 0
+        and page_table.shape[0] * 4 <= _IDS_MAX_TABLE_BYTES
+        and _round_up(num_tiles, 8) * row_words * 4 <= _IDS_MAX_TABLE_BYTES
+        and block_q * topk == 128
+    )
+
+
 def _packed_work_kernel(
     selected, block_q, pages_per_step, tiles_per_step=None, interpret=False,
-    sort_steps=False,
+    sort_steps=False, table_rows=None,
 ):
     """`_packed_work` as one Pallas kernel (`_work_list_kernel`): ``selected
-    [C, T, K]`` -> ``(packed [C, L], tiles_per_step, offsets)``."""
+    [C, T, K]`` -> ``(packed [C, L], tiles_per_step, offsets)``.
+
+    `table_rows` ``(page_table, token_base, row_words)`` (one call,
+    `packed_ids_fit`): ``token_base [T']`` is the first key of each token's
+    request row of `page_table` (``row_words`` keys), where tile ``t`` holds
+    tokens ``(t % (T' / Bq)) * Bq ..`` (one call over several heads' tiles of
+    the same tokens); the union slots are `_pack_id` words
+    (`_packed_work_ids`)."""
     num_calls, num_tokens, topk = selected.shape
     num_tiles = num_tokens // block_q
     if tiles_per_step is None:
@@ -2884,6 +3481,13 @@ def _packed_work_kernel(
         num_tiles, block_q, topk, pages_per_step, tiles_per_step
     )
     rows = selected.reshape(num_calls, num_tiles, block_q * topk)
+    if table_rows is not None:
+        packed = _packed_work_ids(
+            rows, table_rows, block_q=block_q, pages_per_step=pages_per_step,
+            tiles_per_step=tiles_per_step, offsets=offsets, length=length,
+            sort_steps=sort_steps, interpret=interpret,
+        )
+        return packed, tiles_per_step, offsets
     packed = pl.pallas_call(
         functools.partial(
             _work_list_kernel,
@@ -2904,6 +3508,170 @@ def _packed_work_kernel(
         name="minimax_m3_msa_decode_work_list",
     )(rows)
     return packed.reshape(num_calls, length), tiles_per_step, offsets
+
+
+def _packed_work_ids(
+    rows, table_rows, *, block_q, pages_per_step, tiles_per_step, offsets, length,
+    sort_steps, interpret,
+):
+    """`_packed_work_kernel` with `table_rows`. Each tile's keys (row ``t`` of
+    ``rows [1, tiles, Bq * K]``, token-major: lanes ``[k * K, (k + 1) * K)``
+    are its token ``k``'s) are looked up in their token's row of the table
+    (the table copied into VMEM, a row per tile into its window): token 0's
+    rows for every tile, and every token's only when some tile holds two
+    requests (never in a served decode step, whose requests verify 8 tokens
+    a tile)."""
+    page_table, token_base, row_words = table_rows
+    num_calls, num_tiles, n = rows.shape
+    assert num_calls == 1 and n == 128, rows.shape
+    tokens = token_base.shape[0]
+    tiles_per_head = tokens // block_q
+    topk = n // block_q
+    tiles_p = _round_up(num_tiles, 8)
+    # Any key of a row of `page_table` (padding tokens point at the last row).
+    token_base = jnp.clip(token_base.astype(jnp.int32), 0, page_table.shape[0] - row_words)
+    # One request's row per table row (a function of the step's block table:
+    # XLA computes it once per step for every layer).
+    table = page_table.reshape(-1, row_words)
+    i32 = jnp.int32
+    # Whole sublane tiles a head: every head's tiles read head 0's windows.
+    shared = _WORK_LIST_V2 and tiles_per_head % 8 == 0
+
+    def kernel(
+        base_s, rows_ref, table_hbm, o_ref, table_ref, windows_ref, base_ref, words_ref,
+        sem,
+    ):
+        # The whole table in one copy (one descriptor; ~0.3 us at 256 KiB),
+        # under the scalar loop below; rows then move within VMEM.
+        table_copy = pltpu.make_async_copy(table_hbm, table_ref, sem.at[0])
+        table_copy.start()
+
+        def fill(k):
+            """Token k's row of every tile into `windows_ref`, its first key
+            into `base_ref`: tile ``h * tiles_per_head + j`` is head ``h``'s
+            tile of tokens ``j * Bq ..``, so the first head's rows are copied
+            for the others."""
+
+            def one(j, carry):
+                b = base_s[j * block_q + k]
+                windows_ref[pl.ds(j, 1), :] = table_ref[pl.ds(b // row_words, 1), :]
+                base_ref[pl.ds(j, 1), :] = jnp.full((1, 128), b, i32)
+                return carry
+
+            jax.lax.fori_loop(0, tiles_per_head, one, 0, unroll=min(tiles_per_head, 8))
+            if shared:
+                return
+            first = pl.ds(0, tiles_per_head)
+            for h in range(1, num_tiles // tiles_per_head):
+                rows = pl.ds(h * tiles_per_head, tiles_per_head)
+                windows_ref[rows, :] = windows_ref[first, :]
+                base_ref[rows, :] = base_ref[first, :]
+
+        def lookup_rows(x, rows, lanes):
+            at = x - base_ref[rows, :]
+            hit = (x >= 0) & (at >= 0) & (at < row_words)
+            if lanes is not None:
+                hit = hit & lanes
+            at = jnp.where(hit, at, 0)
+            lane, chunk = at & 127, at >> 7
+            pages = []
+            for r in range(0, x.shape[0], 8):
+                page = jnp.zeros_like(x[r : r + 8])
+                for c in range(row_words // 128):
+                    found = jnp.take_along_axis(
+                        windows_ref[pl.ds(rows.start + r, 8), c * 128 : (c + 1) * 128],
+                        lane[r : r + 8], axis=1, mode="promise_in_bounds",
+                    )
+                    page = jnp.where(chunk[r : r + 8] == c, found, page)
+                pages.append(page)
+            page = jnp.concatenate(pages, 0)
+            return jnp.where(hit, _pack_id(x, page), -1)
+
+        def lookup(x, lanes=None):
+            """`_pack_id` words of the keys of x in their tile's window (and
+            `lanes`), else -1."""
+            if not shared:
+                return lookup_rows(x, pl.ds(0, tiles_p), lanes)
+
+            def head(a, h):
+                return a[h * tiles_per_head : (h + 1) * tiles_per_head]
+
+            return jnp.concatenate(
+                [
+                    lookup_rows(
+                        head(x, h), pl.ds(0, tiles_per_head),
+                        None if lanes is None else head(lanes, h),
+                    )
+                    for h in range(num_tiles // tiles_per_head)
+                ],
+                axis=0,
+            )
+
+        base_ref[...] = jnp.zeros(base_ref.shape, i32)  # padding tiles' rows
+
+        def spans(j, need):
+            # Tokens are in request order: a tile whose first and last
+            # tokens share a row holds one request.
+            return need | (base_s[j * block_q] != base_s[(j + 1) * block_q - 1])
+
+        need = jax.lax.fori_loop(
+            0, tiles_per_head, spans, jnp.bool_(False), unroll=min(tiles_per_head, 8)
+        )
+        table_copy.wait()
+
+        def pack(x):
+            fill(0)
+            words_ref[...] = lookup(x)
+            lane = jax.lax.broadcasted_iota(i32, x.shape, 1)
+
+            @pl.when(need)
+            def _tokens():
+                def token_k(k, carry):
+                    fill(k)
+                    mine = (lane >= k * topk) & (lane < (k + 1) * topk)
+                    words = lookup(x, mine)
+                    words_ref[...] = jnp.where(words >= 0, words, words_ref[...])
+                    return carry
+
+                jax.lax.fori_loop(1, block_q, token_k, 0)
+
+            return words_ref[...]
+
+        _work_list_kernel(
+            rows_ref,
+            o_ref,
+            block_q=block_q,
+            pages_per_step=pages_per_step,
+            tiles_per_step=tiles_per_step,
+            offsets=offsets,
+            sort_steps=sort_steps,
+            packed_ids=pack,
+        )
+
+    packed = pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(1,),
+            in_specs=[
+                pl.BlockSpec((None, num_tiles, n), lambda c, *_: (0, 0, 0)),
+                pl.BlockSpec(memory_space=pl.ANY),
+            ],
+            out_specs=pl.BlockSpec((None, 1, length), lambda c, *_: (0, 0, 0)),
+            scratch_shapes=[
+                pltpu.VMEM(table.shape, jnp.int32),
+                pltpu.VMEM((tiles_p, row_words), jnp.int32),
+                pltpu.VMEM((tiles_p, 128), jnp.int32),
+                pltpu.VMEM((tiles_p, n), jnp.int32),
+                pltpu.SemaphoreType.DMA((1,)),
+            ],
+        ),
+        out_shape=jax.ShapeDtypeStruct((1, 1, length), jnp.int32),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
+        interpret=interpret,
+        name="minimax_m3_msa_decode_work_list",
+    )(token_base, rows, table)
+    return packed.reshape(1, length)
 
 
 K19_ENV = "TPU_MINIMAX_M3_MSA_PREFILL_K19"
@@ -3316,7 +4084,7 @@ def decode_opt() -> dict:
     ``widths=<w/w/...>`` the step widths below the full group (default
     `msa_dcp.DECODE_STEP_WIDTHS`, also with ``pps``); ``pps=<n>`` pages per
     group; ``pair``: every decode call (`_chunked_call`, any batch) runs its
-    one-group tiles `_DECODE_TILES_PER_BODY` at a time (`_pair_loop`);
+    one-group tiles up to `_DECODE_TILES_PER_BODY` at a time (`_pair_loop`);
     ``rows`` (with ``pair``): paired calls of fewer than
     `_PAIR_TABLE_MIN_TOKENS` tokens keep the page table out of SMEM and copy
     each group's table rows into an SMEM ring, as streamed unpaired calls do
@@ -3599,19 +4367,79 @@ _DECODE_MAX_TOKENS = 512
 # Decode calls of at least this many rows read q from HBM (`_attention_call`
 # `q_in_hbm`).
 _Q_IN_HBM_MIN_TOKENS = 128
-# `pair` decode calls run their one-group tiles this many at a time
-# (`_pair_loop`): four 8-token tiles' dependency chains interleave in one
-# body (bench: -2..-8% against two at a time, at 32..512 tokens).
-_DECODE_TILES_PER_BODY = 4
+# `pair` decode calls run their one-group tiles up to this many at a time
+# (`_pair_loop`): the tiles' dependency chains interleave in one body, whose
+# serial chain a set pays once (kernel bench at DCP 8, against four a body:
+# six at 48 tokens -5.5%, eight at 64..448 -2.8..-8.9%; four against two
+# -2..-8%; 480 / 512 tokens -9.7 / -9.8% once their heads run one grid step,
+# `DECODE_TILES_PER_STEP`).
+_DECODE_TILES_PER_BODY = 8
 # `pair` + `rows` decode calls of at least this many tokens scalar-prefetch
 # the whole table instead of streaming its rows: the prefetch's fixed cost
 # (~4 us for a 256 KiB table) is below the rows' per-group cost from 128
 # tokens on (bench: -2.4..-9.2% at 128..512 tokens, +3..+16% at 16..64).
 _PAIR_TABLE_MIN_TOKENS = 128
+# `pair` decode calls of at least this many tokens run `_pair_loop`'s `lean`
+# sets and the 6-page paired width (kernel bench at DCP 8: -6.4% a 192-token
+# call, -6.0% at 384; on the 8-tile schedule -2.2% at 64, -4.4% at 96; at 32 /
+# 48 tokens the extra code was slower in the full-model microbenchmark).
+_LEAN_MIN_TOKENS = 64
 # `pair` decode calls whose work list comes from `_packed_work_kernel` order
 # each grid step's one-group tiles by page count (`_sorted_step_groups`), so a
 # set of tiles runs at the width of similar tiles.
 _DECODE_SORT_SETS = True
+# `pair` decode calls with q in HBM (`_Q_IN_HBM_MIN_TOKENS`) copy their query
+# blocks themselves (`_attention_call` `q_manual`).
+_DECODE_Q_MANUAL = True
+# Paired one-call decode calls write their lse head-major (`_attention_call`
+# `lse_heads`).
+_DECODE_LSE_HEADS = True
+# `pair` + `pair_ids` calls' `start_set` (`lean`) reads every union word of a
+# set's width unpredicated and slices each group's KV head rows once, so a
+# page slot's copies pay ~12 scalar ops, not ~16 (2 scalar slots a bundle;
+# kernel bench at DCP 8: -1.0..-2.3% a call at 64..448 tokens).
+_DECODE_LEAN_STARTS = True
+# 4-bit max-free decode calls run p @ v one dot a page, added in a chain the
+# MXU accumulates in its result buffer (`k16_levers` "pv1"), instead of
+# popping and adding each page's partial product: kernel bench, the paired
+# one-call call at DCP 8 (4 KV heads), -5% at 48 tokens, -9..-11% at 96..192,
+# -7..-9% at 288..448, flat at 16.
+DECODE_PRECISION = frozenset({"k16:pv1"})
+DECODE_QK8_ENV = "TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS"
+
+
+def decode_qk8_min_tokens() -> int:
+    """TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS (read when the program is
+    traced): 4-bit decode calls of at least this many tokens take fp8 queries
+    and keys into the QK dot ("qk8", as 4-bit prefill calls may: int4 keys are
+    exact in fp8, queries round by at most `_QK8_ROUNDING`, which the
+    max-free score bound carries, `decode_fp8_queries`); 0 = off. Kernel
+    bench at DCP 8: -5..-10% at 128..512 tokens, but +4.4% at 64 (the fp8
+    cast of q and K costs about what the shorter QK chain saves when a set's
+    bodies are short)."""
+    from vllm_torchtpu import envs
+
+    return envs.TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS
+
+
+def decode_fp8_queries() -> bool:
+    """Whether some 4-bit decode calls take fp8 queries (`decode_qk8_min_tokens`)."""
+    return 0 < decode_qk8_min_tokens() <= _DECODE_MAX_TOKENS
+
+
+def decode_qk8(num_tokens: int) -> bool:
+    """Whether a 4-bit decode call of `num_tokens` tokens takes its queries
+    into the QK dot in fp8 (`decode_qk8_min_tokens`). Such a call also takes
+    its queries already cast to ``float8_e4m3fn`` (the same cast it applies
+    itself) and still writes bf16 outputs."""
+    qk8_min = decode_qk8_min_tokens()
+    return 0 < qk8_min <= num_tokens <= _DECODE_MAX_TOKENS
+
+
+def _out_dtype(q_dtype):
+    """The output dtype of a call on `q_dtype` queries: fp8 queries
+    (`decode_qk8`) attend into bf16 outputs."""
+    return jnp.bfloat16 if q_dtype == jnp.float8_e4m3fn else q_dtype
 
 
 def _chunked_call(
@@ -3637,6 +4465,7 @@ def _chunked_call(
     page_cache_tile_pages=0,
     q_head_major=False,
     prefill_precision=None,
+    token_rows=None,
     _no_k27=False,
 ):
     """`_attention_call` per KV head and chunk of at most
@@ -3654,7 +4483,12 @@ def _chunked_call(
     The calls after the first run as one `fori_loop`, so the kernel is
     emitted twice per call site (the first call creates the output) rather
     than once per head and chunk. With `q_head_major`, q comes ``[G * Hg, T,
-    D]``, as the kernel reads it."""
+    D]``, as the kernel reads it.
+
+    `token_rows` ``(token_base [T], row_words)``: each token's first key of its
+    request's `row_words`-key row of `page_table`; one-call `pair` decode calls
+    whose table `packed_ids_fit` then take their pages from the work list
+    (`_one_call_heads` `table_rows`)."""
     if not _no_k27:
         routed = _k27_route(
             q, kv_cache, selected, local_page, local_limit, page_table, first_head,
@@ -3672,6 +4506,7 @@ def _chunked_call(
     num_q_heads, num_tokens, _ = q.shape
     num_heads = selected.shape[1]
     if num_tokens == 0:
+        q = q.astype(_out_dtype(q.dtype))
         if head_major:
             return q, jnp.zeros((num_q_heads, 0), jnp.float32)
         return q.transpose(1, 0, 2), jnp.zeros((0, num_q_heads), jnp.float32)
@@ -3714,8 +4549,15 @@ def _chunked_call(
 
     num_tiles = step // block_q
     # Tiles of a grid step fill whole packed output windows (`_merged_store_rows`).
-    align = _merged_store_rows(block_q, num_q_heads // num_heads, q.dtype)
+    align = _merged_store_rows(block_q, num_q_heads // num_heads, _out_dtype(q.dtype))
     decode = num_chunks == 1 and num_tokens <= _DECODE_MAX_TOKENS and not cache_size
+    if q.dtype == jnp.float8_e4m3fn and not (
+        decode and scale_cache is not None and decode_qk8(num_tokens)
+    ):
+        raise ValueError(
+            f"fp8 queries need a 4-bit qk8 decode call (`decode_qk8`), got "
+            f"{num_tokens} tokens, decode={decode}, 4-bit={scale_cache is not None}"
+        )
     most = DECODE_TILES_PER_STEP if decode and decode_pair() else TILES_PER_STEP
     tiles_per_step = _tiles_per_step(num_tiles, block_q, align, most)
     if decode:
@@ -3724,23 +4566,48 @@ def _chunked_call(
         # (measured faster at 128..512 rows; at 16 / 32 rows the copy is cheap
         # and the VMEM q faster).
         q_in_hbm = num_tokens >= _Q_IN_HBM_MIN_TOKENS
-        call = functools.partial(call, carry_full_width=True, q_in_hbm=q_in_hbm)
+        qk8 = frozenset({"qk8"} if decode_qk8(num_tokens) else ())
+        if qk8:
+            _proof(
+                DECODE_QK8_ENV,
+                f"MSA decode QK dots in fp8 from {decode_qk8_min_tokens()} tokens",
+            )
+        call = functools.partial(
+            call,
+            carry_full_width=True,
+            q_in_hbm=q_in_hbm,
+            precision=(
+                call.keywords.get("precision", frozenset()) | DECODE_PRECISION | qk8
+            ),
+        )
     if decode and decode_pair():
         rows = decode_pair_rows() and num_tokens < _PAIR_TABLE_MIN_TOKENS
         _proof(
             DECODE_OPT_ENV,
-            f"MSA decode tiles run {_DECODE_TILES_PER_BODY} at a time"
+            f"MSA decode tiles run up to {_DECODE_TILES_PER_BODY} at a time"
             + (", table rows streamed" if rows else ""),
         )
         call = functools.partial(call, pair=_DECODE_TILES_PER_BODY, pair_rows=rows)
     if decode and num_heads > 1 and _env_flag(ONE_CALL_ENV):
         _proof(ONE_CALL_ENV, f"{num_heads} KV heads in one MSA decode call")
+        table_rows = None
+        if (
+            token_rows is not None
+            and decode_pair()
+            and packed_ids_fit(
+                page_table, kv_cache.shape[0], token_rows[1], block_q,
+                selected.shape[2], num_heads * num_tokens // block_q,
+            )
+        ):
+            token_base, row_words = token_rows
+            table_rows = (token_base[:num_tokens], row_words)
         return _one_call_heads(
             call, q, kv_cache, selected, local_page, local_limit, page_table,
             first_head, num_tokens=num_tokens, block_q=block_q,
             pages_per_step=pages_per_step, head_major=head_major,
             interpret=interpret, align=align, most=most,
             sort_steps=decode_pair() and _DECODE_SORT_SETS,
+            table_rows=table_rows,
         )
     keys = selected.reshape(num_heads * num_chunks, step, selected.shape[2])
     offsets = None
@@ -3939,7 +4806,11 @@ def _k27_route(q, kv_cache, selected, local_page, local_limit, page_table,
 def _finish(out, num_tokens, block_q, head_major):
     out, lse = out
     num_q_heads = out.shape[0]
-    # lse [head blocks, tiles, 1, Hg * Bq] -> [T, G * Hg] (or head-major)
+    if lse.ndim == 2:  # already head-major (`_attention_call` `lse_heads`)
+        if head_major:
+            return out[:, :num_tokens], lse[:, :num_tokens]
+        return out.transpose(1, 0, 2)[:num_tokens], lse.T[:num_tokens]
+    # lse [head blocks, tiles, (1,) Hg * Bq] -> [T, G * Hg] (or head-major)
     num_blocks, num_tiles = lse.shape[:2]
     if head_major:
         lse = lse.reshape(num_blocks, num_tiles, -1, block_q).transpose(0, 2, 1, 3)
@@ -3968,6 +4839,7 @@ def _one_call_heads(
     align=1,
     most=TILES_PER_STEP,
     sort_steps=False,
+    table_rows=None,
 ):
     """`_chunked_call` of a decode batch (one chunk) as one kernel call over
     every KV head's tiles (head-major ``q [G * Hg, T, D]``, ``selected [G, T,
@@ -3975,7 +4847,12 @@ def _one_call_heads(
     cost (pipeline fill and drain, the first group's exposed page copies,
     the loop step). Tile ``h * tiles + j`` is head ``h``'s tile ``j``: no
     tile spans two heads, so its union, groups and softmax order are the
-    per-head call's and the outputs are the same bits."""
+    per-head call's and the outputs are the same bits.
+
+    `table_rows` ``(token_base [T], row_words)`` (`pair` calls whose table
+    `packed_ids_fit`): the first key of each token's request row; the work
+    list then carries the pages (`_packed_work_kernel`) and the call reads
+    no table."""
     num_heads, step, topk = selected.shape
     tiles = step // block_q
     tiles_per_step = _tiles_per_step(tiles, block_q, align, most)
@@ -3983,13 +4860,19 @@ def _one_call_heads(
     offsets = None
     if num_heads * tiles <= _WORK_KERNEL_MAX_TILES and _env_flag(WORK_LIST_KERNEL_ENV):
         _proof(WORK_LIST_KERNEL_ENV, "MSA decode work list by one Pallas kernel")
+        ids = None
+        if table_rows is not None:
+            token_base, row_words = table_rows
+            ids = (page_table, token_base, row_words)
         packed, tps, offsets = _packed_work_kernel(
             keys, block_q, pages_per_step, tiles_per_step=tiles_per_step,
-            interpret=interpret, sort_steps=sort_steps,
+            interpret=interpret, sort_steps=sort_steps, table_rows=ids,
         )
         assert tps == tiles_per_step
         if sort_steps:
             call = functools.partial(call, pair_sorted=True)
+        if ids is not None:
+            call = functools.partial(call, pair_ids=True)
     else:
         packed, _ = _packed_work(
             keys, block_q, pages_per_step, tiles_per_step=tiles_per_step
@@ -4147,6 +5030,7 @@ def msa_sparse_attention_lse(
         "page_cache_tile_pages",
         "q_head_major",
         "prefill_precision",
+        "row_words",
     ),
 )
 def msa_sparse_attention_lse_heads(
@@ -4170,6 +5054,8 @@ def msa_sparse_attention_lse_heads(
     page_cache_tile_pages: int = 0,
     q_head_major: bool = False,
     prefill_precision: str | None = None,
+    token_base: jax.Array | None = None,
+    row_words: int = 0,
 ) -> tuple[jax.Array, jax.Array]:
     """`msa_sparse_attention_lse` for every KV head of the cache rows at once.
 
@@ -4181,7 +5067,8 @@ def msa_sparse_attention_lse_heads(
 
     With a 4-bit cache, `scale_cache` ``[pages, R, S]`` holds head ``h``'s K / V
     scales in rows ``2h`` / ``2h + 1``. `head_major` and `q_head_major` as
-    `msa_sparse_attention_lse`.
+    `msa_sparse_attention_lse`; `token_base` and `row_words` as
+    `_chunked_call`'s `token_rows`.
     """
     num_tokens, num_heads = selected.shape[:2]
     num_q_heads, head_dim = q.shape[0 if q_head_major else 1], q.shape[2]
@@ -4199,6 +5086,9 @@ def msa_sparse_attention_lse_heads(
     q, selected, local_page, local_limit = _pad_tokens(
         q, selected, local_page, local_limit, block_q, q_head_major
     )
+    token_rows = None
+    if token_base is not None:
+        token_rows = (jnp.pad(token_base, (0, selected.shape[0] - num_tokens)), row_words)
     out, lse = _chunked_call(
         q,
         kv_cache,
@@ -4223,6 +5113,7 @@ def msa_sparse_attention_lse_heads(
         page_cache_tile_pages=page_cache_tile_pages,
         q_head_major=q_head_major,
         prefill_precision=prefill_precision,
+        token_rows=token_rows,
     )
     if head_major:
         return out[:, :num_tokens], lse[:, :num_tokens]

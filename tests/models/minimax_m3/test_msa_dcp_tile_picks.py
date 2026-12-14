@@ -30,12 +30,21 @@ _DECODE_ROWS = 8
     [
         ([8, 8, 8, 8, 8], [5000, 9000, 700, 3000, 140000], 0),  # 2 chunks
         ([8, 8, 3, 8], [5000, 9000, 700, 3000], 5),  # unaligned rows, padding
+        ([8, 8, 8, 8], [5000, 9000, 700, 3000], 8),  # aligned rows, padding
         ([8, 1, 8, 8, 8], [70000, 300, 20000, 3000, 9000], 3),
         ([40, 8, 8, 8], [5000, 9000, 700, 3000], 0),  # a large request
     ],
 )
-def test_tile_picks_match_gathered(monkeypatch, q_lens, ctx, pad):
+@pytest.mark.parametrize("decode_opt", ["", "oneclass"])
+@pytest.mark.parametrize("static_max_rows", [None, 128])
+def test_tile_picks_match_gathered(
+    monkeypatch, q_lens, ctx, pad, decode_opt, static_max_rows
+):
     monkeypatch.setenv("TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", "6")
+    if static_max_rows is not None:
+        # Blocks past the straight-line ones picked in the kernel's loop.
+        monkeypatch.setattr(msa_dcp, "_SLOT_STATIC_MAX_ROWS", static_max_rows)
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", decode_opt)
     tiled = []
     tile_candidates = msa_dcp._tile_candidates
     monkeypatch.setattr(
@@ -87,6 +96,7 @@ def test_tile_picks_match_gathered(monkeypatch, q_lens, ctx, pad):
     outs = []
     for min_tokens in (1 << 30, 1):
         monkeypatch.setattr(msa_dcp, "_TILE_PICKS_MIN_TOKENS", min_tokens)
+        monkeypatch.setattr(msa_dcp, "_TILE_PICKS_ONE_CLASS_MIN_TOKENS", min_tokens)
         for rank in (0, 5):
             out = msa_dcp.msa_write_and_candidates_dcp(
                 k, k, iq, ik, kv, idx, *meta, topk=topk, init_blocks=0,
@@ -96,15 +106,25 @@ def test_tile_picks_match_gathered(monkeypatch, q_lens, ctx, pad):
             outs.append(np.asarray(out[-1]))
     assert len(tiled) == 2
     assert outs[0].shape == (t, g * 2 * topk)
+    # "oneclass" scores a long request in decode tiles, which the two paths
+    # pad differently (scores may move by an ulp): its tokens are left out.
+    keep = np.ones(t, bool)
+    if decode_opt:
+        for j in np.flatnonzero(q_lens > _DECODE_ROWS):
+            keep[cu[j] : cu[j + 1]] = False
     for gathered, tile in zip(outs[:2], outs[2:]):
-        np.testing.assert_array_equal(tile.view(np.uint32), gathered.view(np.uint32))
+        np.testing.assert_array_equal(
+            tile[keep].view(np.uint32), gathered[keep].view(np.uint32)
+        )
 
 
+@pytest.mark.parametrize("pair", [2, 1])
 @pytest.mark.parametrize("live_rows", [1000, 640])
-def test_live_tail_matches_full(live_rows):
+def test_live_tail_matches_full(live_rows, pair):
     """`decode_candidates_packed(live_rows=, static_rows=)`: blocks past the
-    static ones, picked in the traced loop (whole pairs and a lone block),
-    equal the all-blocks call on every live row."""
+    static ones, picked in the traced loop (whole pairs and a lone block, or
+    one block at a time as `_tile_candidates` runs them), equal the
+    all-blocks call on every live row."""
     rng = np.random.default_rng(live_rows)
     rows, cols, dcp, rank = 1024, 256, 8, 3
     scores = jnp.asarray(
@@ -118,9 +138,37 @@ def test_live_tail_matches_full(live_rows):
     full = np.asarray(msa_dcp.decode_candidates_packed(scores, pos, **kw))
     live = np.asarray(
         msa_dcp.decode_candidates_packed(
-            scores, pos, live_rows=jnp.int32(live_rows), static_rows=128, **kw
+            scores,
+            pos,
+            live_rows=jnp.int32(live_rows),
+            static_rows=128,
+            pair=pair,
+            **kw,
         )
     )
     np.testing.assert_array_equal(
         live[:live_rows].view(np.uint32), full[:live_rows].view(np.uint32)
     )
+
+
+@pytest.mark.parametrize("ordered", [True, False])
+def test_token_rows_match_gather(ordered):
+    rng = np.random.default_rng(int(ordered))
+    picks = jnp.asarray(rng.standard_normal((96, 32)), jnp.float32)
+    pad_row = 70
+    at = np.arange(64, dtype=np.int32)
+    at[56:] = pad_row  # padding tokens
+    if not ordered:
+        at[8:40] += 3  # a request's rows starting mid-tile
+    at = jnp.asarray(at)
+    got = msa_dcp._token_rows(picks, at, jnp.int32(pad_row))
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(picks[at]))
+
+
+@pytest.mark.parametrize("tokens", [16, 48, 256])
+def test_token_major_q_rows_match_xla(tokens):
+    rng = np.random.default_rng(tokens)
+    iq = jnp.asarray(rng.standard_normal((tokens, 4, 128)), jnp.bfloat16)
+    got = msa_dcp.token_major_q_rows(iq, 64, interpret=True)
+    ref = jnp.pad(iq.reshape(tokens * 4, 128).astype(jnp.float32), ((0, 64), (0, 0)))
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))

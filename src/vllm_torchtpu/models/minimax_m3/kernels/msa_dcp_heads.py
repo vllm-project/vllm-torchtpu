@@ -39,6 +39,8 @@ import re
 
 import jax
 import jax.numpy as jnp
+import numpy as np
+from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
@@ -50,6 +52,8 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_attention_lse,
     msa_dcp,
     msa_dcp_fused4,
+    msa_dcp_gather,
+    msa_dcp_merge_rh,
     msa_exchange_sc,
     msa_fp4,
     msa_prefill_pairs,
@@ -229,13 +233,25 @@ def merge_partials(
     a2a: bool = False,
     interpret: bool = False,
     fold: bool = False,
+    rank: jax.Array | None = None,
+    rh_table: np.ndarray | None = None,
 ) -> jax.Array:
     """`ops.msa.merge_head_partials` inside the SPMD program: head-major
     partials ``out [H, T, D]``, ``lse [H, T]`` -> this rank's heads,
     unrotated, ``[T, H / dcp, D]``. `a2a`: merge by `_merge_partials_a2a`
     whatever the row count. `fold` (TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS):
     no merge collective: every head's weighted partial of this rank,
-    unrotated, ``[T, H, D]`` (summed over the ranks after o_proj)."""
+    unrotated, ``[T, H, D]`` (summed over the ranks after o_proj).
+    `rh_table` (`merge_rh_table`, with this ``rank``): steps that
+    `merge_rh_wire` takes merge by `msa_dcp_merge_rh`."""
+    wire = None if (fold or a2a or rh_table is None) else merge_rh_wire(out)
+    if wire is not None:
+        from vllm_torchtpu import envs
+
+        return msa_dcp_merge_rh.merge(
+            out, lse, rank, rh_table, axis, wire=wire, interpret=interpret,
+            estimate=envs.TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_COST_ESTIMATE,
+        )
     if not fold and (a2a or out.shape[1] <= _merge_a2a_max_tokens()):
         return _merge_partials_a2a(out, lse, axis, interpret=interpret)
     if not fold and lse_free_merge_applies(out):
@@ -456,6 +472,39 @@ def _merge_partials_lse_free(
     return msa_fp4.unrotate_output(o.astype(out.dtype)).transpose(1, 0, 2)
 
 
+def merge_rh_table(devices, dcp: int) -> np.ndarray | None:
+    """`msa_dcp_merge_rh.layout_table` of the DCP mesh's devices (mesh order)
+    when TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS is set and the group is
+    the 8 cores of a 2x2x1, else None (read when the op is built)."""
+    from vllm_torchtpu import envs
+
+    if envs.TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS <= 0:
+        return None
+    if dcp != msa_dcp_merge_rh.DCP or not msa_dcp_merge_rh.layout_ok(devices):
+        return None
+    return msa_dcp_merge_rh.layout_table(devices)
+
+
+def merge_rh_wire(out: jax.Array) -> str | None:
+    """The `msa_dcp_merge_rh` wire of head-major partials `out` [H, T, D]
+    (TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS / _I8_MIN_TOKENS), or None
+    when that merge does not take the step."""
+    from vllm_torchtpu import envs
+
+    num_heads, num_tokens, head_dim = out.shape
+    if not 0 < num_tokens <= envs.TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS:
+        return None
+    i8_min = envs.TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS
+    dcp = msa_dcp_merge_rh.DCP
+    if 0 < i8_min <= num_tokens and msa_dcp_merge_rh.supported(
+        num_heads, num_tokens, head_dim, dcp, "i8"
+    ):
+        return "i8"
+    if msa_dcp_merge_rh.supported(num_heads, num_tokens, head_dim, dcp, "bf16"):
+        return "bf16"
+    return None
+
+
 _merge_a2a_logged = False
 
 
@@ -538,30 +587,58 @@ def _dcp_attend(
     merge_a2a=False,
     fold=False,
     q_rotated=False,
+    rh_table=None,
+    pallas_gather=False,
+    pallas_q_gather=False,
+    cand_exchange=False,
 ):
     """The DCP attention of rows ``q [R, Hl, D]`` (this rank's rotated query
     heads) with this rank's packed ``candidates [R, G * 2 * topk]``.
     `q_gathered`: ``q`` is already the group's heads ``[R, dcp * Hl, D]``,
-    unrotated unless `q_rotated`."""
+    unrotated unless `q_rotated`. `pallas_gather` / `pallas_q_gather`: the
+    candidates / query heads take `msa_dcp_gather` instead of XLA's
+    all-gather (the same values). Steps that `q_gather_fp8` gather the query
+    heads cast to e4m3, the cast the attention's fp8 QK dot applies anyway.
+    `cand_exchange`: steps that `cand_exchange_applies` merge their candidates
+    by `exchange_selection` (the same selection)."""
+    if not q_gathered and q_gather_fp8(q.shape[0]):
+        q = q.astype(jnp.float8_e4m3fn)
     if q_gathered:
         q_all = msa_fp4.rotate_queries_unless(q, q_rotated)
+    elif pallas_q_gather:
+        # [dcp, R, Hl, D] -> [R, dcp * Hl, D]
+        parts = msa_dcp_gather.all_gather(
+            q, rank, axis=axis, dcp=dcp, interpret=interpret
+        )
+        q_all = parts.transpose(1, 0, 2, 3).reshape(q.shape[0], -1, q.shape[2])
     else:
         q_all = jax.lax.all_gather(q, axis, axis=1, tiled=True)
-    cand_all = jax.lax.all_gather(candidates, axis, axis=0)
-    out, lse = msa_dcp.msa_attend_dcp(
-        q_all,
-        kv_cache,
-        cand_all,
-        seq_lens,
-        block_tables,
-        cu,
+    attend = dict(
         sm_scale=sm_scale,
-        topk=topk,
         rank=rank,
         dcp=dcp,
         scale_cache=scale_cache,
         interpret=interpret,
     )
+    if cand_exchange and cand_exchange_applies(
+        candidates, block_tables, seq_lens, topk=topk, dcp=dcp
+    ):
+        selected = exchange_selection(
+            candidates, rank, axis=axis, dcp=dcp, topk=topk, interpret=interpret
+        )
+        out, lse = msa_dcp.msa_attend_selected_dcp(
+            q_all, kv_cache, selected, seq_lens, block_tables, cu, **attend
+        )
+    else:
+        if pallas_gather:
+            cand_all = msa_dcp_gather.all_gather(
+                candidates, rank, axis=axis, dcp=dcp, interpret=interpret
+            )
+        else:
+            cand_all = jax.lax.all_gather(candidates, axis, axis=0)
+        out, lse = msa_dcp.msa_attend_dcp(
+            q_all, kv_cache, cand_all, seq_lens, block_tables, cu, topk=topk, **attend
+        )
     return merge_partials(
         out,
         lse,
@@ -570,7 +647,229 @@ def _dcp_attend(
         a2a=merge_a2a,
         interpret=interpret,
         fold=fold,
+        rank=rank,
+        rh_table=rh_table,
     )
+
+
+CAND_EXCHANGE_ENV = "TPU_MINIMAX_M3_DCP_CAND_EXCHANGE"
+
+
+def cand_exchange_applies(
+    candidates: jax.Array,
+    block_tables: jax.Array,
+    seq_lens: jax.Array,
+    *,
+    topk: int,
+    dcp: int,
+) -> bool:
+    """Whether a DCP-attention step merges its candidates by
+    `exchange_selection` (TPU_MINIMAX_M3_DCP_CAND_EXCHANGE token intervals,
+    read at trace time): its tokens split over each KV head's ranks and its
+    block ids fit candidate words."""
+    from vllm_torchtpu import envs
+
+    num_tokens, width = candidates.shape
+    heads = width // (2 * topk)
+    replicas = dcp // heads if heads and dcp % heads == 0 else 0
+    # A request's logical blocks: its pages on this rank, times the ranks.
+    max_blocks = block_tables.size // seq_lens.shape[0] * dcp
+    spans = _token_intervals(CAND_EXCHANGE_ENV, envs.TPU_MINIMAX_M3_DCP_CAND_EXCHANGE)
+    return (
+        replicas > 0
+        and num_tokens % replicas == 0
+        and topk % 2 == 0
+        and max_blocks <= msa_dcp.CANDIDATE_WORD_MAX_BLOCKS
+        and any(lo <= num_tokens <= hi for lo, hi in spans)
+    )
+
+
+@functools.cache
+def _exchange_merge_call(
+    dcp: int, width: int, lanes: int, topk: int, axis: str, interpret: bool
+):
+    """One call of `exchange_selection`'s collectives and merge: ``words
+    [dcp, width, lanes]`` int32 (block ``d`` for rank ``d``) ->
+    ``[dcp, topk, lanes]`` int32 (rank ``s``'s merged selection at ``s``).
+    The words land in VMEM scratch, where the merge reads them."""
+
+    def device(d):
+        # The CPU interpreter's discharge of a remote DMA takes a bare index
+        # on a 1-D mesh; TPU takes the named axis.
+        return d if interpret else {axis: d}
+
+    def kernel(rank_ref, words_ref, out_ref, landed, mine, sems, local):
+        me = rank_ref[0]
+        barrier = pltpu.get_barrier_semaphore()
+        for d in range(dcp):
+            pl.semaphore_signal(
+                barrier,
+                inc=1,
+                device_id=device(jnp.int32(d)),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+        # Every rank has entered the call: its scratch and output are live
+        # until it has received every rank's copies of both stages.
+        pl.semaphore_wait(barrier, dcp)
+
+        def stage(src_of, dst_ref, send, recv, local):
+            copies = []
+            for step in range(1, dcp):
+                dst = lax.rem(me + step, dcp)
+                copy = pltpu.make_async_remote_copy(
+                    src_of(dst),
+                    dst_ref.at[me],
+                    send.at[step],
+                    recv.at[me],
+                    device_id=device(dst),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+                copy.start()
+                copies.append(copy)
+            own_copy = pltpu.make_async_copy(src_of(me), dst_ref.at[me], local)
+            own_copy.start()
+            own_copy.wait()
+            for step in range(1, dcp):
+                src = lax.rem(me + dcp - step, dcp)
+                pltpu.make_async_copy(
+                    dst_ref.at[src], dst_ref.at[src], recv.at[src]
+                ).wait_recv()
+            return copies
+
+        # Stage 1: every rank's words for this rank's (head, share).
+        sent = stage(
+            lambda d: words_ref.at[d], landed, sems.at[0], sems.at[1], local.at[0]
+        )
+        mine[...] = msa_dcp.merge_words_t(landed, topk)
+        # Stage 2: the merged selection to every rank.
+        sent += stage(lambda d: mine, out_ref, sems.at[2], sems.at[3], local.at[1])
+        for copy in sent:
+            copy.wait_send()
+
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+            out_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+            scratch_shapes=[
+                pltpu.VMEM((dcp, width, lanes), jnp.int32),
+                pltpu.VMEM((topk, lanes), jnp.int32),
+                pltpu.SemaphoreType.DMA((4, dcp)),
+                pltpu.SemaphoreType.DMA((2,)),
+            ],
+        ),
+        out_shape=[jax.ShapeDtypeStruct((dcp, topk, lanes), jnp.int32)],
+        # Every copy started is waited for: no exit check of the semaphores.
+        compiler_params=pltpu.CompilerParams(
+            collective_id=msa_dcp_gather.COLLECTIVE_ID, disable_semaphore_checks=True
+        ),
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="minimax_m3_msa_dcp_exchange_selection",
+    )
+
+
+def exchange_selection(
+    candidates: jax.Array,
+    rank: jax.Array,
+    *,
+    axis: str,
+    dcp: int,
+    topk: int,
+    interpret: bool = False,
+) -> jax.Array:
+    """`msa_dcp.merge_head_candidates` of every rank's packed ``candidates
+    [T, G * 2 * topk]`` (``[T, G, topk]``, the same bits) without gathering
+    every rank's lists to every rank: in one call, rank ``d = h * replicas +
+    j`` gets share ``j`` of the tokens of KV head ``h`` from every rank, as
+    candidate words (3/4 of the lists' bytes), merges them, and sends its
+    merged selection (1/8 the lists' bytes) to every rank. An all-gather of
+    the lists moves every head's to every rank: ``dcp - 1`` blocks of ``T *
+    G * 2 * topk`` f32 into each rank, where this moves ``dcp - 1`` blocks of
+    ``T / replicas * 1.5 * topk`` words and then of ``T / replicas * topk``
+    ids. Inside a ``shard_map`` over `axis`; the `cand_exchange_applies`
+    steps."""
+    num_tokens, width = candidates.shape
+    heads = width // (2 * topk)
+    replicas = dcp // heads
+    part = num_tokens // replicas
+    send = msa_dcp.send_candidate_words(
+        candidates, topk, replicas, interpret, pad_lanes=True
+    )
+    if send is None:  # no token block of the kernel tiles a share
+        lists = candidates.reshape(num_tokens, heads, 2 * topk)
+        words = msa_dcp.candidate_words(lists, topk)  # [T, G, W]
+        send = (
+            words.reshape(replicas, part, heads, -1)
+            .transpose(2, 0, 3, 1)
+            .reshape(dcp, -1, part)
+        )
+    # Tokens on whole lane tiles; the padded lanes merge to picks sliced off.
+    lanes = -(-part // 128) * 128
+    send = jnp.pad(send, ((0, 0), (0, 0), (0, lanes - send.shape[-1])))
+    call = _exchange_merge_call(dcp, send.shape[1], lanes, topk, axis, interpret)
+    rank = jnp.asarray(rank, jnp.int32).reshape(1)
+    picks = call(rank, send)[0][:, :, :part]  # rank h * replicas + j: head h, share j
+    return (
+        picks.reshape(heads, replicas, topk, part)
+        .transpose(1, 3, 0, 2)
+        .reshape(num_tokens, heads, topk)
+    )
+
+
+Q_GATHER_FP8_ENV = "TPU_MINIMAX_M3_DCP_Q_GATHER_FP8"
+
+
+def _token_intervals(name: str, spec: str) -> list[tuple[int, int]]:
+    """Comma-separated ``<lo>-<hi>`` token intervals of env `name`."""
+    spans = []
+    for item in filter(None, (x.strip() for x in spec.split(","))):
+        lo, _, hi = (x.strip() for x in item.partition("-"))
+        if not lo.isdigit() or not hi.isdigit() or int(lo) > int(hi):
+            raise ValueError(f"{name}={spec!r}: want <lo>-<hi>[,<lo>-<hi>...] tokens")
+        spans.append((int(lo), int(hi)))
+    return spans
+
+
+def q_gather_fp8(num_tokens: int) -> bool:
+    """Whether a DCP-attention step of `num_tokens` rows gathers its query
+    heads as e4m3 (TPU_MINIMAX_M3_DCP_Q_GATHER_FP8, read at trace time): only
+    where its attention runs the QK dot on e4m3 queries anyway
+    (`msa_attention_lse.decode_qk8`), so the outputs are the same bits and
+    the gather moves half the bytes."""
+    from vllm_torchtpu import envs
+
+    spans = _token_intervals(Q_GATHER_FP8_ENV, envs.TPU_MINIMAX_M3_DCP_Q_GATHER_FP8)
+    return msa_attention_lse.decode_qk8(num_tokens) and any(
+        lo <= num_tokens <= hi for lo, hi in spans
+    )
+
+
+def queries_arrive_e4m3(num_tokens: int, dcp: int) -> bool:
+    """Whether a DCP group of `dcp` ranks can take a step's pre-rotated query
+    heads already cast to e4m3: the step gathers them as e4m3
+    (`q_gather_fp8`), and the fused DCP-4 call, which writes its output in
+    the queries' dtype, does not take it."""
+    return q_gather_fp8(num_tokens) and not msa_dcp_fused4.eligible(
+        num_tokens, _fused4_max_tokens(), dcp=dcp
+    )
+
+
+Q_AFTER_KV_ENV = "TPU_MINIMAX_M3_DCP_Q_AFTER_KV"
+
+
+def q_after_kv_enabled() -> bool:
+    """TPU_MINIMAX_M3_DCP_Q_AFTER_KV (fixed per process)."""
+    from vllm_torchtpu import envs
+
+    return envs.TPU_MINIMAX_M3_DCP_Q_AFTER_KV
+
+
+def q_after_kv(num_tokens: int) -> bool:
+    """Whether a Full layer's DCP-attention step of `num_tokens` rows issues its
+    e4m3 query all-gather (`q_gather_fp8`) only after its K/V all-gather has
+    landed (TPU_MINIMAX_M3_DCP_Q_AFTER_KV)."""
+    return q_after_kv_enabled() and q_gather_fp8(num_tokens)
 
 
 def _per_token(seq_id: jax.Array, table: jax.Array) -> jax.Array:
@@ -1360,7 +1659,9 @@ def _own_selection(candidates, *, dcp, replicas, topk, axis, interpret, max_bloc
         send = lists.transpose(1, 0, 2).reshape(heads, split, part, 2 * topk)
         send = jnp.repeat(send, replicas // split, axis=1).reshape(dcp, part, 2 * topk)
         own = jax.lax.all_to_all(send, axis, 0, 0, tiled=True)  # [dcp, T / split, 2K]
-        selected = msa_dcp.merge_head_candidates(own, topk, interpret)[:, 0]
+        selected = msa_dcp.merge_head_candidates(
+            own, topk, interpret, in_pick_order=True
+        )[:, 0]
     if split > 1:
         groups = [list(range(h * replicas, (h + 1) * replicas)) for h in range(heads)]
         selected = jax.lax.all_gather(
@@ -2482,6 +2783,7 @@ def _attend_and_merge(
     indexer=None,
     queries_prerotated: bool = False,
     q_sent: bool = False,
+    rh_table: np.ndarray | None = None,
 ) -> jax.Array:
     """This rank's (``rank``, ``int32[1]``) attention output ``[T, Hl, D]``
     (unrotated) for its rotated query heads ``q [T, Hl, D]`` and its packed
@@ -2502,7 +2804,10 @@ def _attend_and_merge(
 
     `q_sent`: on a head-parallel row split step, ``q`` holds the rotated
     queries as the row split's exchange delivers them
-    (`rotate_queries_exchange`)."""
+    (`rotate_queries_exchange`).
+
+    `rh_table` (`merge_rh_table`): DCP-attention steps merge by
+    `msa_dcp_merge_rh` where `merge_rh_wire` takes them."""
     num_tokens = q.shape[0]
     q_rotated = msa_fp4.queries_prerotated(queries_prerotated, num_tokens)
     # The rank is an input: torch_tpu's SPMD partitioner refuses the
@@ -2568,6 +2873,10 @@ def _attend_and_merge(
             q_gathered=q_gathered,
             fold=fold,
             q_rotated=q_rotated,
+            rh_table=rh_table,
+            pallas_gather=msa_dcp_gather.routes("cand", num_tokens),
+            pallas_q_gather=msa_dcp_gather.routes("q", num_tokens),
+            cand_exchange=True,
             **common,
         )
     # The decode requests' rows, compacted: their own cu_q_lens.

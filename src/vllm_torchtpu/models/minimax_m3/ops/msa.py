@@ -18,6 +18,7 @@ from collections.abc import Callable
 from typing import Any
 
 import jax
+import numpy as np
 import torch
 from torch_tpu._internal import pallas
 from vllm.distributed import get_tp_group
@@ -29,9 +30,12 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import dcp_pack
 from vllm_torchtpu.models.minimax_m3.kernels import (
     msa,
+    msa_attention_lse,
     msa_dcp,
     msa_dcp_fused,
+    msa_dcp_gather,
     msa_dcp_heads,
+    msa_dcp_owner_write,
     msa_fp4,
     msa_indexer,
     msa_write,
@@ -561,6 +565,7 @@ def gather_group_kv(
     dcp: int,
     kv_head_replicas: int,
     dcp_rank: torch.Tensor,
+    gather_op: Callable[..., torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The ``k``/``v``/``index_q [T, dcp // kv_head_replicas, D]`` of the DCP
     group's KV heads. Rank ``i = h * kv_head_replicas + j`` holds KV head
@@ -568,7 +573,9 @@ def gather_group_kv(
     tokens: a replica-split all-gather moves ``1 / kv_head_replicas`` of the
     bytes of gathering every rank's rows and keeping one replica's (c64
     decode twin j-c4bfc418: 17.3 us per layer for ``bf16[4096, 3, 128]``)."""
-    return _gather_group_rows((k, v, index_q), group, dcp, kv_head_replicas, dcp_rank)
+    return _gather_group_rows(
+        (k, v, index_q), group, dcp, kv_head_replicas, dcp_rank, gather_op
+    )
 
 
 def _gather_group_rows(
@@ -577,26 +584,320 @@ def _gather_group_rows(
     dcp: int,
     kv_head_replicas: int,
     dcp_rank: torch.Tensor,
+    gather_op: Callable[..., torch.Tensor] | None = None,
+    route: str = "rows",
+    q: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """`gather_group_kv` of any ``n`` rows ``[T, 1, D]`` (a Shared layer of
-    MSA index reuse gathers only its ``k``/``v``)."""
+    MSA index reuse gathers only its ``k``/``v``, `route` "shared").
+    `gather_op` (`_get_dcp_rows_gather_op`) gathers the rows of the steps
+    `msa_dcp_gather.routes` gives to `route`. With ``q`` (this rank's query
+    heads ``[T, Hl, D]``, `gather_op` from ``_get_dcp_rows_gather_op(dcp,
+    True)`` on a Pallas step whose tokens split over the replicas) the same
+    call also gathers the group's heads ``[T, dcp * Hl, D]`` (a head-major
+    view), returned last."""
     num_tokens, _, head_dim = tensors[0].shape
     n = len(tensors)
-    rows = torch.cat(tensors, dim=1)  # [T, n, D]
+    pallas = gather_op is not None and msa_dcp_gather.routes(route, num_tokens)
+    assert q is None or (pallas and num_tokens % kv_head_replicas == 0)
+    # Lane-dense [T, n * D] rows for the Pallas gather: [T, n, D] pads n to a
+    # sublane tile, which its DMAs would move too.
+    rows = torch.cat(tensors, dim=-1 if pallas else 1)
     reps = kv_head_replicas
     if num_tokens % reps:
+        rows = rows.view(num_tokens, n, head_dim)
         per_rank = group.all_gather(rows.contiguous(), dim=1)
         per_head = per_rank.view(num_tokens, dcp, n, head_dim)[:, ::reps]
         return tuple(per_head[:, :, i].contiguous() for i in range(n))
     part = num_tokens // reps
-    mine = torch.index_select(rows.view(reps, part, n, head_dim), 0, dcp_rank % reps)
-    parts = group.all_gather(mine.contiguous(), dim=0)  # [dcp, part, n, D]
+    q_all = ()
+    if pallas:
+        rows = rows.view(reps, part, n * head_dim)
+        mine = torch.index_select(rows, 0, dcp_rank % reps)
+        if q is None:
+            parts = gather_op(dcp_rank, mine[0].contiguous())  # [dcp, part, n * D]
+        else:
+            # The heads cross head-major, the layout the rope kernel writes
+            # and the attention reads: [dcp, Hl, T, D] is the group's
+            # [dcp * Hl, T, D] with no relayout copy on either side.
+            parts, q_parts = gather_op(
+                dcp_rank, mine[0].contiguous(), q.transpose(0, 1).contiguous()
+            )
+            # A head-major view: the heads op reads it so (no .contiguous()).
+            q_all = (q_parts.reshape(-1, num_tokens, q.shape[2]).transpose(0, 1),)
+    else:
+        rows = rows.view(reps, part, n, head_dim)
+        mine = torch.index_select(rows, 0, dcp_rank % reps)
+        parts = group.all_gather(mine.contiguous(), dim=0)  # [dcp, part, n, D]
     per_head = (
         parts.view(dcp // reps, reps, part, n, head_dim)
         .permute(1, 2, 0, 3, 4)
         .reshape(num_tokens, dcp // reps, n, head_dim)
     )
-    return tuple(per_head[:, :, i].contiguous() for i in range(n))
+    return tuple(per_head[:, :, i].contiguous() for i in range(n)) + q_all
+
+
+def _dcp_chip_peers(mesh, dcp: int) -> np.ndarray | None:
+    """`msa_dcp_gather.chip_peers` of the DCP mesh when the group is the 8
+    cores of a 2x2x1, else None (TPU_MINIMAX_M3_DCP_GATHER_PARTNERS_MIN_BYTES
+    then has no effect)."""
+    devices = pallas_all_reduce.device_layout(mesh)
+    if dcp != 8 or not msa_dcp_gather.chip_layout_ok(devices):
+        return None
+    return msa_dcp_gather.chip_peers(devices)
+
+
+@functools.cache
+def _get_dcp_rows_gather_op(
+    dcp: int, with_q: bool = False
+) -> Callable[..., torch.Tensor]:
+    """The DCP all-gather of this rank's rows ``x`` (``dcp_rank [1]``) as
+    ``[dcp, *x.shape]`` in rank order, by `msa_dcp_gather.all_gather`.
+    `with_q`: the op also takes this rank's query heads ``q`` and returns
+    their gather too, from the same call (`msa_dcp_gather.all_gather_many`)."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh
+
+    mesh = get_or_create_dcp_mesh()
+    sharded = PartitionSpec(DCP_AXIS_NAME)
+    peers = _dcp_chip_peers(mesh, dcp)
+    min_bytes = envs.TPU_MINIMAX_M3_DCP_GATHER_PARTNERS_MIN_BYTES
+
+    def via(*xs):
+        # A per-rank output of at least min_bytes goes through chip partners.
+        out_bytes = dcp * sum(x.size * x.dtype.itemsize for x in xs)
+        return peers if 0 < min_bytes <= out_bytes else None
+
+    if with_q:
+
+        def gather(rank, x, q):
+            return msa_dcp_gather.all_gather_many(
+                (x, q), rank, axis=DCP_AXIS_NAME, dcp=dcp, peers=via(x, q)
+            )
+
+        specs, out_specs = (sharded,) * 3, (sharded, sharded)
+    else:
+
+        def gather(rank, x):
+            return msa_dcp_gather.all_gather(
+                x, rank, axis=DCP_AXIS_NAME, dcp=dcp, peers=via(x)
+            )
+
+        specs, out_specs = (sharded,) * 2, (sharded,)
+    body = jax.shard_map(
+        gather,
+        mesh=mesh,
+        in_specs=specs,
+        out_specs=out_specs if with_q else sharded,
+        check_vma=False,
+    )
+
+    def put(*args):
+        return (jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+
+    # torch_tpu types the op's schema from these annotations.
+    def _gather_jax(dcp_rank: jax.Array, x: jax.Array) -> jax.Array:
+        return body(*put(dcp_rank, x))
+
+    def _gather_q_jax(
+        dcp_rank: jax.Array, x: jax.Array, q: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        return body(*put(dcp_rank, x, q))
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        f"pallas::minimax_m3_msa_dcp_rows_gather_dcp{dcp}" + ("_q" if with_q else ""),
+        _gather_q_jax if with_q else _gather_jax,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=out_specs,
+    )
+    if with_q:
+        op.register_fake(
+            lambda dcp_rank, x, q: (
+                x.new_empty((dcp, *x.shape)),
+                q.new_empty((dcp, *q.shape)),
+            )
+        )
+    else:
+        op.register_fake(lambda dcp_rank, x: x.new_empty((dcp, *x.shape)))
+    return op
+
+
+def owner_write_takes(
+    num_tokens: int,
+    k: torch.Tensor,
+    index_k: torch.Tensor,
+    kv_cache: torch.Tensor,
+    scale_cache: torch.Tensor,
+    *,
+    kv_heads: int,
+    kv_head_replicas: int,
+    scale_row0: int,
+    queries_prerotated: bool,
+) -> bool:
+    """Whether a DCP-attention decode step writes its K/V by
+    `_get_dcp_owner_write_op` (`msa_dcp_owner_write.routes`) instead of
+    all-gathering them for the write; the shape checks of
+    `msa_dcp_owner_write.fits`, on the torch operands. Pre-rotated queries
+    only: neither replaced op then rotates them."""
+    head_dim = k.shape[-1]
+    return (
+        kv_heads > 1
+        and msa_dcp_owner_write.routes(num_tokens)
+        and msa_fp4.queries_prerotated(queries_prerotated, num_tokens)
+        and num_tokens % (kv_head_replicas * msa_dcp_owner_write.CHUNK) == 0
+        and num_tokens % msa_dcp_owner_write.TOKEN_ALIGN == 0
+        and k.dtype == torch.bfloat16
+        and kv_cache.dtype == torch.uint8
+        and head_dim == index_k.shape[-1] == 128
+        and scale_row0 + 2 * kv_heads <= min(scale_cache.shape[1], 128)
+    )
+
+
+def _owner_rows(
+    tensors: tuple[torch.Tensor, ...], kv_head_replicas: int, dcp_rank: torch.Tensor
+) -> torch.Tensor:
+    """This rank's part of its KV head's lane-dense rows ``[T / replicas, n *
+    D]`` of ``n`` tensors ``[T, 1, D]``: the block `_gather_group_rows` sends."""
+    num_tokens, _, head_dim = tensors[0].shape
+    rows = torch.cat(tensors, dim=-1)
+    part = num_tokens // kv_head_replicas
+    rows = rows.view(kv_head_replicas, part, len(tensors) * head_dim)
+    return torch.index_select(rows, 0, dcp_rank % kv_head_replicas)[0].contiguous()
+
+
+@functools.cache
+def _get_dcp_owner_write_op(
+    dcp: int, kv_head_replicas: int, scale_row0: int, full: bool, with_q: bool
+) -> Callable[..., Any]:
+    """`msa_dcp_owner_write.owner_write` as an SPMD op over the DCP mesh:
+    ``(dcp_rank, rows, index_k[, q], kv_cache, index_cache, scale_cache,
+    seq_lens, block_tables, query_start_loc)`` -> the caches (donated), then
+    the gathered index queries ``[dcp, T / replicas, D]`` when `full` (rows
+    ``[k | v | index_q]``, else ``[k | v]``), then the gathered query heads
+    ``[dcp, *q.shape]`` when `with_q`."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh
+
+    mesh = get_or_create_dcp_mesh()
+    sharded, replicated = PartitionSpec(DCP_AXIS_NAME), PartitionSpec()
+    peers = _dcp_chip_peers(mesh, dcp)
+    min_bytes = envs.TPU_MINIMAX_M3_DCP_GATHER_PARTNERS_MIN_BYTES
+    nq = int(with_q)
+    specs = (sharded,) * (6 + nq) + (replicated,) * 3
+    num_out = 3 + int(full) + nq
+
+    def body(rank, rows, index_k, *rest):
+        q, (kv_cache, index_cache, scale_cache, seq_lens, tables, qsl) = (
+            rest[:nq],
+            rest[nq:],
+        )
+        head_dim = index_k.shape[-1]
+        extras = ((rows[:, 2 * head_dim :],) if full else ()) + tuple(q)
+        out_bytes = dcp * sum(x.size * x.dtype.itemsize for x in extras)
+        return msa_dcp_owner_write.owner_write(
+            rows[:, : 2 * head_dim],
+            index_k,
+            extras,
+            kv_cache,
+            index_cache,
+            msa_fp4.with_row0(scale_cache, scale_row0),
+            seq_lens,
+            tables,
+            qsl,
+            rank,
+            axis=DCP_AXIS_NAME,
+            dcp=dcp,
+            reps=kv_head_replicas,
+            peers=peers if extras and 0 < min_bytes <= out_bytes else None,
+        )
+
+    sm = jax.shard_map(
+        body,
+        mesh=mesh,
+        in_specs=specs,
+        out_specs=(sharded,) * num_out,
+        check_vma=False,
+    )
+
+    def put(*args):
+        return (jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+
+    # torch_tpu types the op's schema from these annotations.
+    if with_q:
+
+        def _jax(
+            dcp_rank: jax.Array,
+            rows: jax.Array,
+            index_k: jax.Array,
+            q: jax.Array,
+            kv_cache: jax.Array,
+            index_cache: jax.Array,
+            scale_cache: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+        ) -> tuple[jax.Array, ...]:
+            return sm(
+                *put(
+                    dcp_rank, rows, index_k, q, kv_cache, index_cache, scale_cache,
+                    seq_lens, block_tables, query_start_loc,
+                )
+            )  # fmt: skip
+
+    else:
+
+        def _jax(
+            dcp_rank: jax.Array,
+            rows: jax.Array,
+            index_k: jax.Array,
+            kv_cache: jax.Array,
+            index_cache: jax.Array,
+            scale_cache: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+        ) -> tuple[jax.Array, ...]:
+            return sm(
+                *put(
+                    dcp_rank, rows, index_k, kv_cache, index_cache, scale_cache,
+                    seq_lens, block_tables, query_start_loc,
+                )
+            )  # fmt: skip
+
+    _jax.__annotations__["return"] = tuple[(jax.Array,) * num_out]
+    name = "pallas::minimax_m3_msa_dcp_owner_write_dcp{}_r{}{}{}{}".format(
+        dcp,
+        kv_head_replicas,
+        "_full" if full else "",
+        "_q" if with_q else "",
+        f"_sr{scale_row0}" if scale_row0 else "",
+    )
+    first_cache = 3 + nq
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        name,
+        _jax,
+        mesh=mesh,
+        donate_argnums=(first_cache, first_cache + 1, first_cache + 2),
+        input_partition_specs=specs,
+        output_partition_specs=(sharded,) * num_out,
+    )
+
+    def _fake(dcp_rank, rows, index_k, *args):
+        q, caches = args[:nq], args[nq : nq + 3]
+        out = [torch.empty_like(c) for c in caches]
+        if full:
+            head_dim = index_k.shape[-1]
+            out.append(rows.new_empty((dcp, rows.shape[0], head_dim)))
+        out += [x.new_empty((dcp, *x.shape)) for x in q]
+        return tuple(out)
+
+    op.register_fake(_fake)
+    return op
 
 
 def kv4_gather_step(k: torch.Tensor, kv_head_replicas: int) -> bool:
@@ -641,7 +942,9 @@ def gather_group_kv_head_major(
     dcp: int,
     kv_head_replicas: int,
     dcp_rank: torch.Tensor,
+    *,
     kv4_pack_op: Callable[..., torch.Tensor] | None = None,
+    gather_op: Callable[..., torch.Tensor] | None = None,
 ) -> torch.Tensor | None:
     """`gather_group_kv` as one head-major tensor ``[dcp // kv_head_replicas,
     T, 3 * D]`` (``[k | v | index_q]`` per row), or None when the tokens do
@@ -676,7 +979,10 @@ def gather_group_kv_head_major(
         return group.all_gather(mine.unsqueeze(0), dim=0)
     part = num_tokens // reps
     mine = torch.index_select(rows.view(reps, part, 3 * head_dim), 0, dcp_rank % reps)
-    parts = group.all_gather(mine.contiguous(), dim=0)  # [dcp, part, 3D]
+    if gather_op is not None and msa_dcp_gather.routes("rows", num_tokens):
+        parts = gather_op(dcp_rank, mine[0].contiguous())  # [dcp, part, 3D]
+    else:
+        parts = group.all_gather(mine.contiguous(), dim=0)  # [dcp, part, 3D]
     return parts.view(dcp // reps, num_tokens, 3 * head_dim)
 
 
@@ -1450,6 +1756,57 @@ def _get_msa_dcp_fp4_op(
         )
 
     score_op.register_fake(_score_fake)
+
+    def _score_owned_jax(
+        index_q_parts: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        dcp_rank: jax.Array,
+        q: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        # `_score_jax` over caches the owner write already holds the step's
+        # writes in (`_get_dcp_owner_write_op`), whose gathered index queries
+        # ``[dcp, T / replicas, D]`` `group_rows` lays out as [T, G, D].
+        index_q = msa_dcp_owner_write.group_rows(index_q_parts, kv_heads)
+        rotated = msa_fp4.queries_prerotated(queries_prerotated, q.shape[0])
+        packed = msa_dcp.candidates_dcp(
+            index_q,
+            index_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            block_size=msa.page_size(index_cache),
+            topk=topk,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+            rank=dcp_rank,
+            dcp=dcp,
+            scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
+            decode_rows=decode_rows,
+            index_q_rotated=rotated,
+        )
+        return packed, msa_fp4.rotate_queries_unless(q, rotated)
+
+    score_owned_op = None
+    if kv_heads > 1:
+        score_owned_op = pallas.jax_op(
+            f"pallas::minimax_m3_msa_dcp_fp4_score_owned_{suffix}", _score_owned_jax
+        )
+        score_owned_op.register_fake(
+            lambda parts, *args: (
+                torch.empty(
+                    (parts.shape[0] * parts.shape[1] // kv_heads, kv_heads * 2 * topk),
+                    dtype=torch.float32,
+                    device=parts.device,
+                ),
+                torch.empty_like(args[-1]),
+            )
+        )
     score_hm_op = None
     if kv_heads > 1 and envs.TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR:
         score_hm_op = pallas.jax_op(
@@ -1513,6 +1870,23 @@ def _get_msa_dcp_fp4_op(
         if kv_heads > 1
         else None
     )
+    pallas_rows = msa_dcp_gather.token_ranges(envs.TPU_MINIMAX_M3_DCP_PALLAS_GATHER)
+    # TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE: (Full layer, query heads riding) ->
+    # the owner write op (`owner_write_takes` picks the steps).
+    owner_ops = {}
+    if kv_heads > 1 and envs.TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE:
+        owner_ops = {
+            (full, with_q): _get_dcp_owner_write_op(
+                dcp, kv_head_replicas, scale_row0, full, with_q
+            )
+            for full in (False, True)
+            for with_q in (False, True)
+        }
+    rows_gather_op = (
+        _get_dcp_rows_gather_op(dcp)
+        if kv_heads > 1 and ("rows" in pallas_rows or "shared" in pallas_rows)
+        else None
+    )
     early_q_op = early_dec_op = None
     if kv_heads > 1 and early:
         early_q_op = _get_msa_dcp_heads_op(
@@ -1534,6 +1908,25 @@ def _get_msa_dcp_fp4_op(
             decode_rows,
             suffix,
             q_dec=True,
+            scale_row0=scale_row0,
+            **qr,
+        )
+    # TPU_MINIMAX_M3_DCP_PALLAS_GATHER "kvq" (and "skvq", Shared layers only):
+    # on DCP-attention steps whose K/V rows take the Pallas gather, the query
+    # heads ride the same call (one entry barrier, not two) and the attention
+    # op takes them gathered.
+    rows_q_gather_op = None
+    gathered_q_op = early_q_op
+    if kv_heads > 1 and ("kvq" in pallas_rows or "skvq" in pallas_rows):
+        rows_q_gather_op = _get_dcp_rows_gather_op(dcp, True)
+        gathered_q_op = early_q_op or _get_msa_dcp_heads_op(
+            sm_scale,
+            topk,
+            dcp,
+            kv_head_replicas,
+            decode_rows,
+            suffix,
+            q_gathered=True,
             scale_row0=scale_row0,
             **qr,
         )
@@ -1700,6 +2093,19 @@ def _get_msa_dcp_fp4_op(
             min(fused_max, msa_dcp_fused.MAX_TOKENS),
         )
 
+    q_fence = None
+    if kv_heads > 1 and msa_dcp_heads.q_after_kv_enabled():
+        from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
+            optimization_barrier_pair_op,
+        )
+
+        q_fence = optimization_barrier_pair_op()
+        logger.info_once(
+            "%s=1: a Full layer's e4m3 MSA DCP query all-gather starts after its "
+            "K/V all-gather.",
+            msa_dcp_heads.Q_AFTER_KV_ENV,
+        )
+
     def _fused_reuse(unfused, fused, num_tokens):
         """The fused reuse op for a step of `num_tokens` rows when eligible."""
         if fused is not None and msa_dcp_fused.eligible(
@@ -1809,10 +2215,88 @@ def _get_msa_dcp_fp4_op(
                 )
         elif attend_rot_op is not None:
             q_all = gather_query_heads(q, group)
-        if shared:
+        num_tokens = q.shape[0]
+        # "skvq": a Shared layer's heads ride its K/V call where its whole
+        # prologue would otherwise wait for the SparseCore query gather; a
+        # Full layer's gather has its indexer to hide under.
+        shared_rides = shared and msa_dcp_gather.routes("skvq", num_tokens)
+        q_rides_rows = (
+            rows_q_gather_op is not None
+            and q_all is None
+            and q_dec is None
+            and (msa_dcp_gather.routes("kvq", num_tokens) or shared_rides)
+            and num_tokens % kv_head_replicas == 0
+            and msa_dcp_heads.uses_dcp_attention(
+                num_tokens, metadata.seq_lens.shape[0], decode_rows
+            )
+        )
+        # The heads cross a "kvq" gather as e4m3 where the attention's QK dot
+        # takes e4m3 queries anyway (the same bits, half the bytes): already
+        # rotated there, so the gathered-heads op does not rotate e4m3 values.
+        q_wire = (
+            q.to(torch.float8_e4m3fn)
+            if q_rides_rows
+            and (
+                msa_dcp_heads.q_gather_fp8(num_tokens)
+                or (shared_rides and msa_attention_lse.decode_qk8(num_tokens))
+            )
+            and msa_fp4.queries_prerotated(queries_prerotated, num_tokens)
+            else q
+        )
+        owner_write = bool(owner_ops) and owner_write_takes(
+            num_tokens,
+            k,
+            index_k,
+            kv_cache,
+            scale_cache,
+            kv_heads=kv_heads,
+            kv_head_replicas=kv_head_replicas,
+            scale_row0=scale_row0,
+            queries_prerotated=queries_prerotated,
+        )
+        if shared and owner_write:
+            # Shared layer, several KV heads: each token's K/V rows to the
+            # rank storing them, written there (the riding query heads
+            # gathered in the same call), and the Full layer's candidates.
+            with_q = q_rides_rows and msa_dcp_gather.routes("shared", num_tokens)
+            rows = _owner_rows((k, v), kv_head_replicas, dcp_rank)
+            q_in = (q_wire.transpose(0, 1).contiguous(),) if with_q else ()
+            new_kv_cache, new_index_cache, new_scale_cache, *gathered = (
+                owner_ops[False, with_q](
+                    dcp_rank,
+                    rows,
+                    index_k,
+                    *q_in,
+                    kv_cache,
+                    index_cache,
+                    scale_cache,
+                    metadata.seq_lens,
+                    metadata.block_tables,
+                    metadata.query_start_loc,
+                )
+            )
+            if gathered:
+                q_all = gathered[0].reshape(-1, num_tokens, q.shape[2])
+                q_all = q_all.transpose(0, 1)
+            # The layout the replaced write op handed on (its q, pre-rotated).
+            q = q.contiguous()
+            candidates = index_reuse["candidates"]
+        elif shared:
             # Shared layer, several KV heads: the group's K/V only (no index
             # queries), the writes, and the Full layer's local candidates.
-            k, v = _gather_group_rows((k, v), group, dcp, kv_head_replicas, dcp_rank)
+            with_q = q_rides_rows and msa_dcp_gather.routes("shared", num_tokens)
+            k, v, *gathered = _gather_group_rows(
+                (k, v),
+                group,
+                dcp,
+                kv_head_replicas,
+                dcp_rank,
+                rows_q_gather_op if with_q else rows_gather_op,
+                route="shared",
+                q=q_wire if with_q else None,
+            )
+            if gathered:
+                q_all = gathered[0]
             new_kv_cache, new_index_cache, new_scale_cache, q = write_op(
                 k,
                 v,
@@ -1865,7 +2349,7 @@ def _get_msa_dcp_fp4_op(
                 ].contiguous()
             if kv_heads > 1:
                 k, v = _gather_group_rows(
-                    (k, v), group, dcp, kv_head_replicas, dcp_rank
+                    (k, v), group, dcp, kv_head_replicas, dcp_rank, rows_gather_op
                 )
             new_kv_cache, new_index_cache, new_scale_cache, parts, q = split_score_op(
                 k,
@@ -1927,7 +2411,9 @@ def _get_msa_dcp_fp4_op(
                     dcp,
                     kv_head_replicas,
                     dcp_rank,
-                    kv4_pack_op if kv4_gather_step(k, kv_head_replicas) else None,
+                    kv4_pack_op=(
+                        kv4_pack_op if kv4_gather_step(k, kv_head_replicas) else None
+                    ),
                 )
             kv_first = query_fence is not None and kv_first_step(k.shape[0])
             q_sent = (
@@ -2012,29 +2498,97 @@ def _get_msa_dcp_fp4_op(
             kvq = None
             if score_hm_op is not None:
                 kvq = gather_group_kv_head_major(
-                    k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
+                    k,
+                    v,
+                    index_q,
+                    group,
+                    dcp,
+                    kv_head_replicas,
+                    dcp_rank,
+                    gather_op=rows_gather_op,
                 )
             if kvq is not None:
                 score, score_in = score_hm_op, (kvq,)
+            elif owner_write:
+                # Each token's K/V rows to the rank storing them, written
+                # there; the index queries (and riding query heads) gathered
+                # in the same call; the scoring op then only scores.
+                with_q = q_rides_rows and msa_dcp_gather.routes("rows", num_tokens)
+                rows = _owner_rows((k, v, index_q), kv_head_replicas, dcp_rank)
+                q_in = (q_wire.transpose(0, 1).contiguous(),) if with_q else ()
+                owner_op = owner_ops[True, with_q]
+                new_kv_cache, new_index_cache, new_scale_cache, *gathered = (
+                    owner_op(
+                        dcp_rank,
+                        rows,
+                        index_k,
+                        *q_in,
+                        kv_cache,
+                        index_cache,
+                        scale_cache,
+                        metadata.seq_lens,
+                        metadata.block_tables,
+                        metadata.query_start_loc,
+                    )
+                )
+                index_parts, *gathered = gathered
+                if gathered:
+                    q_all = gathered[0].reshape(-1, num_tokens, q.shape[2])
+                    q_all = q_all.transpose(0, 1)
+                score, score_in = score_owned_op, (index_parts,)
             else:
                 if kv_heads > 1:
-                    k, v, index_q = gather_group_kv(
-                        k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
+                    with_q = q_rides_rows and msa_dcp_gather.routes(
+                        "rows", num_tokens
                     )
+                    k, v, index_q, *gathered = _gather_group_rows(
+                        (k, v, index_q),
+                        group,
+                        dcp,
+                        kv_head_replicas,
+                        dcp_rank,
+                        rows_q_gather_op if with_q else rows_gather_op,
+                        q=q_wire if with_q else None,
+                    )
+                    if gathered:
+                        q_all = gathered[0]
                 score, score_in = score_op, (k, v, index_q)
-            new_kv_cache, new_index_cache, new_scale_cache, candidates, q = score(
-                *score_in,
-                index_k,
-                kv_cache,
-                index_cache,
-                scale_cache,
-                metadata.seq_lens,
-                metadata.block_tables,
-                metadata.query_start_loc,
-                metadata.request_distribution,
-                dcp_rank,
-                q.contiguous(),
-            )
+            if (
+                q_fence is not None
+                and q_all is None
+                and msa_dcp_heads.q_after_kv(q.shape[0])
+            ):
+                # The query gather (in the heads op) has slack until the scoring
+                # op ends: issue it once the K/V gather has landed, so the two
+                # do not share the links.
+                q, gathered = q_fence(q.contiguous(), score_in[0])
+                score_in = (gathered, *score_in[1:])
+            if score is score_owned_op:
+                candidates, q = score(
+                    *score_in,
+                    new_index_cache,
+                    new_scale_cache,
+                    metadata.seq_lens,
+                    metadata.block_tables,
+                    metadata.query_start_loc,
+                    metadata.request_distribution,
+                    dcp_rank,
+                    q.contiguous(),
+                )
+            else:
+                new_kv_cache, new_index_cache, new_scale_cache, candidates, q = score(
+                    *score_in,
+                    index_k,
+                    kv_cache,
+                    index_cache,
+                    scale_cache,
+                    metadata.seq_lens,
+                    metadata.block_tables,
+                    metadata.query_start_loc,
+                    metadata.request_distribution,
+                    dcp_rank,
+                    q.contiguous(),
+                )
         if index_reuse is not None and not shared and kv_heads > 1:
             index_reuse["candidates"] = candidates
         kv_cache.copy_(new_kv_cache)
@@ -2068,8 +2622,8 @@ def _get_msa_dcp_fp4_op(
                 metadata.request_distribution,
                 q_dec,
             )
-        if q_all is not None and early_q_op is not None:
-            return early_q_op(
+        if q_all is not None and gathered_q_op is not None:
+            return gathered_q_op(
                 dcp_rank,
                 q_all,
                 kv_cache,
@@ -2554,6 +3108,17 @@ def _get_msa_dcp_attend_merge_op(
     return op
 
 
+@functools.cache
+def _merge_rh_table(mesh, dcp: int):
+    """`msa_dcp_heads.merge_rh_table` of the DCP mesh (one DCP group: the
+    whole mesh), else None."""
+    if mesh.size != dcp:
+        return None
+    from vllm_torchtpu.distributed import pallas_all_reduce
+
+    return msa_dcp_heads.merge_rh_table(pallas_all_reduce.device_layout(mesh), dcp)
+
+
 def _get_msa_dcp_heads_op(
     sm_scale: float,
     topk: int,
@@ -2598,6 +3163,7 @@ def _get_msa_dcp_heads_op(
             rs_out_precision=envs.TPU_DCP_RS_OUT_PRECISION,
             q_gathered=q_gathered,
             queries_prerotated=queries_prerotated,
+            rh_table=_merge_rh_table(mesh, dcp),
         ),
         mesh=mesh,
         in_specs=specs,
@@ -2679,7 +3245,9 @@ def _get_msa_dcp_heads_op(
             q.shape[0], seq_lens.shape[0], decode_rows
         ):
             heads //= dcp
-        return q.new_empty((q.shape[0], heads, q.shape[2]))
+        # e4m3 queries (decode qk8) attend into bf16 outputs.
+        dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
+        return q.new_empty((q.shape[0], heads, q.shape[2]), dtype=dtype)
 
     op.register_fake(_fake)
     return op
@@ -2822,6 +3390,7 @@ def _get_msa_dcp_heads_indexed_op(
             queries_prerotated=queries_prerotated,
             scheduling_group_id=scheduling_group,
             row_amax=True,
+            rh_table=_merge_rh_table(mesh, dcp),
             **({"q_sent": True} if q_sent else {}),
         ),
         mesh=mesh,

@@ -96,8 +96,9 @@ def eligible(num_tokens: int, max_tokens: int, *, dcp: int) -> bool:
 
 
 def _merge_kernel(num_tokens: int):
-    """The candidate merge kernel `msa_dcp.merge_head_candidates` picks for a
-    one-block step of `num_tokens` rows (the same selection either way)."""
+    """The max / min candidate merge kernel for a one-block step of
+    `num_tokens` rows (`msa_dcp.merge_head_candidates`' picks, whichever
+    kernel it runs)."""
     if num_tokens % msa_dcp._TRANSPOSED_ROWS == 0:
         return msa_dcp._merge_kernel_t
     return msa_dcp._merge_kernel
@@ -257,7 +258,12 @@ def _body(*refs, axis, dcp, sm_scale, topk, num_kv, gathered, interpret, scale_r
     # one grid step (`msa_attention_lse.msa_sparse_attention_lse_heads`: KV
     # head h attends query heads [h * Hg, (h + 1) * Hg) with scale-page rows
     # row0 + 2h, row0 + 2h + 1).
-    precision = msa_attention_lse.max_free_levers() | msa_attention_lse.k1_levers()
+    # The unfused decode call's body (`msa_attention_lse._chunked_call`).
+    precision = (
+        msa_attention_lse.max_free_levers()
+        | msa_attention_lse.k1_levers()
+        | msa_attention_lse.DECODE_PRECISION
+    )
     for h in range(g_):
         work = work_s_h[h].at[0]
         msa_attention_lse._kernel(

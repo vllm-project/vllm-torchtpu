@@ -97,22 +97,6 @@ def _block_bytes(pool: np.ndarray, block: int) -> bytes:
     return pool[block * split : (block + 1) * split].tobytes()
 
 
-def _word_rows(pool: np.ndarray, block: int) -> bytes:
-    """A page in the staging word-row format, from its definition: entries
-    packed little-endian along the second-minor dim into 32-bit words, the
-    words in row-major order as rows of 128, each row as 4 byte planes."""
-    split = pool.shape[0] // NUM_BLOCKS
-    page = np.ascontiguousarray(pool[block * split : (block + 1) * split])
-    per_word = 4 // page.itemsize
-    raw = page.view(np.uint8).reshape(page.shape + (page.itemsize,))
-    raw = raw.reshape(
-        page.shape[:-2] + (page.shape[-2] // per_word, per_word) + raw.shape[-2:]
-    )
-    raw = np.moveaxis(raw, -3, -2)  # (..., words, lanes, per_word, itemsize)
-    words = np.ascontiguousarray(raw).reshape(-1, 128, 4)  # word rows, LE bytes
-    return np.ascontiguousarray(words.transpose(0, 2, 1)).tobytes()
-
-
 class _LegacyPath:
     """Today's path: one host slot per array per block, raw page copies."""
 
@@ -240,15 +224,8 @@ class TestStagingExactness(unittest.TestCase):
         layout = staged.layout
         self.assertEqual(len(row), layout.row_bytes)
         self.assertEqual(layout.row_bytes % (32 * 128), 0)
-        formats = [wr is not None for wr in layout.word_rows]
-        # Every 1-, 2- and 4-byte page packs into words except the drafter's
-        # (one fp8 row per word row), which stays raw bytes.
-        self.assertEqual(formats, [True] * 5 + [False])
-        for pool, off, page, wr in zip(
-            pools, layout.offsets, layout.page_bytes, layout.word_rows
-        ):
-            want = _block_bytes(pool, 5) if wr is None else _word_rows(pool, 5)
-            self.assertEqual(row[off : off + page], want)
+        for pool, off, page in zip(pools, layout.offsets, layout.page_bytes):
+            self.assertEqual(row[off : off + page], _block_bytes(pool, 5))
         self.assertEqual(
             row[layout.payload_bytes :], bytes(layout.row_bytes - layout.payload_bytes)
         )
@@ -304,41 +281,142 @@ class TestStagingExactness(unittest.TestCase):
 
 
 class TestStagingKernelsTrace(unittest.TestCase):
-    """The Pallas pack/unpack trace on any host (they run on TPU only;
-    tests/kernels/test_kv_staging.py checks their bytes there)."""
+    """The DMA staging pack/unpack programs trace on any host."""
 
-    def test_pack_and_unpack_trace(self):
-        from vllm_torchtpu.kernels import kv_staging
-
+    def test_dma_pack_and_unpack_trace_wide_pages(self):
         geoms = [
             ((NUM_BLOCKS, 16, 4, 1024), jnp.uint8),
             ((NUM_BLOCKS, 17, 4, 128), jnp.uint8),
             ((NUM_BLOCKS, 8, 128), jnp.float32),
             ((NUM_BLOCKS, 128, 2, 4, 128), jnp.float8_e4m3fn),
         ]
+        pool_geoms = tuple(
+            rs.PoolGeometry(
+                shape=s, dtype=jnp.dtype(d).name, itemsize=jnp.dtype(d).itemsize
+            )
+            for s, d in geoms
+        )
+        # Wide 1024-lane 1-byte page requires wide_pages=True for DMA form.
+        self.assertIsNone(
+            rs.StagingLayout(
+                num_blocks=NUM_BLOCKS, rows=8, pools=pool_geoms, dma=True, wide_pages=False
+            ).dma_plan
+        )
         layout = rs.StagingLayout(
-            num_blocks=NUM_BLOCKS,
-            rows=8,
-            pools=tuple(
+            num_blocks=NUM_BLOCKS, rows=8, pools=pool_geoms, dma=True, wide_pages=True
+        )
+        self.assertIsNotNone(layout.dma_plan)
+        pack_fn, unpack_fn = rs.make_dma_programs(layout, interpret=True)
+        pools = [jax.ShapeDtypeStruct(s, d) for s, d in geoms]
+        staging = jax.ShapeDtypeStruct(layout.staging_shape, jnp.int8)
+        ids = jax.ShapeDtypeStruct((8,), jnp.int32)
+        jax.make_jaxpr(pack_fn)(staging, pools, ids, ids)
+        jax.make_jaxpr(unpack_fn)(pools, staging, ids, ids)
+
+    def test_dma_pack_and_unpack_roundtrip_bit_exact(self):
+        """Interpret-mode DMA pack -> unpack reproduces packed pages bit-for-bit
+        and leaves untouched blocks zero across wide, half, quarter, and f32 pages."""
+        nb = 6
+        cases = {
+            "mm3_like_wide": [
+                ((nb, 16, 4, 1024), jnp.uint8),
+                ((nb, 17, 4, 128), jnp.uint8),
+                ((nb, 8, 128), jnp.float32),
+                ((nb, 128, 2, 4, 128), jnp.float8_e4m3fn),
+            ],
+            "half_and_quarter_groups": [
+                ((nb, 3, 4, 256), jnp.int8),
+                ((nb, 3, 4, 256), jnp.int8),
+                ((nb, 3, 4, 256), jnp.int8),
+                ((nb, 5, 4, 128), jnp.uint8),
+                ((nb, 5, 4, 128), jnp.uint8),
+                ((nb, 2, 128), jnp.float32),
+                ((nb, 4, 4, 512), jnp.uint8),
+            ],
+        }
+        rng = np.random.default_rng(0)
+        packed_blocks = (4, 1, 5, 0)
+        blocks = jnp.asarray(packed_blocks, jnp.int32)
+        rows = jnp.asarray([2, 0, 4, 1], jnp.int32)
+        for name, geoms in cases.items():
+            pool_geoms = tuple(
                 rs.PoolGeometry(
                     shape=s, dtype=jnp.dtype(d).name, itemsize=jnp.dtype(d).itemsize
                 )
                 for s, d in geoms
+            )
+            layout = rs.StagingLayout(
+                num_blocks=nb, rows=5, pools=pool_geoms, dma=True, wide_pages=True
+            )
+            self.assertIsNotNone(layout.dma_plan, name)
+            pools = []
+            for s, d in geoms:
+                if jnp.dtype(d).itemsize == 4:
+                    raw = rng.integers(0, 2**32, size=s, dtype=np.uint32).view(
+                        np.float32
+                    )
+                    pools.append(jnp.asarray(raw))
+                else:
+                    raw = rng.integers(0, 256, size=s, dtype=np.uint8)
+                    arr = jnp.asarray(raw)
+                    pools.append(
+                        jax.lax.bitcast_convert_type(arr, d) if d != jnp.uint8 else arr
+                    )
+            pack_fn, unpack_fn = rs.make_dma_programs(layout, interpret=True)
+            staging = pack_fn(
+                jnp.zeros(layout.staging_shape, jnp.int8), pools, blocks, rows
+            )
+            out = unpack_fn([jnp.zeros_like(p) for p in pools], staging, rows, blocks)
+            for k, (src, dst) in enumerate(zip(pools, out)):
+                sb = np.asarray(jax.lax.bitcast_convert_type(src, jnp.uint8))
+                db = np.asarray(jax.lax.bitcast_convert_type(dst, jnp.uint8))
+                for b in range(nb):
+                    want = sb[b] if b in packed_blocks else np.zeros_like(sb[b])
+                    self.assertTrue(
+                        np.array_equal(db[b], want), f"{name} pool {k} block {b}"
+                    )
+
+    def test_offload_namespace_salts_xla_dma_and_wide_dma(self):
+        import os
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from vllm_torchtpu.offload.raiden_store import derive_offload_namespace
+
+        vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                model="m", revision=None, quantization="fp8", dtype="bfloat16"
             ),
+            cache_config=SimpleNamespace(prefix_caching_hash_algo="sha256"),
         )
-        pools = [jax.ShapeDtypeStruct(s, d) for s, d in geoms]
-        staging = jax.ShapeDtypeStruct(layout.staging_shape, jnp.int8)
-        ids = jax.ShapeDtypeStruct((8,), jnp.int32)
-        jax.make_jaxpr(
-            lambda s, p, b, r: kv_staging.pack(
-                s, p, b, r, layout=layout, interpret=True
-            )
-        )(staging, pools, ids, ids)
-        jax.make_jaxpr(
-            lambda p, s, r, b: kv_staging.unpack(
-                p, s, r, b, layout=layout, interpret=True
-            )
-        )(pools, staging, ids, ids)
+        base_kw = dict(
+            vllm_config=vllm_config,
+            kernel_block_size=128,
+            per_block_shape=(16, 4, 1024),
+            kv_dtype="uint8",
+            device_block_size=128,
+            world_size=8,
+            num_kv_cache_groups=1,
+            num_kv_cache_tensors=1,
+            cp_geometry=(1, 8, 128),
+            staged_rows=True,
+        )
+        with patch.dict(
+            os.environ,
+            {"TPU_RAIDEN_STAGING_DMA": "0", "TPU_RAIDEN_STAGING_WIDE_PAGE_DMA": "0"},
+        ):
+            ns_xla = derive_offload_namespace(**base_kw)
+        with patch.dict(
+            os.environ,
+            {"TPU_RAIDEN_STAGING_DMA": "1", "TPU_RAIDEN_STAGING_WIDE_PAGE_DMA": "0"},
+        ):
+            ns_dma = derive_offload_namespace(**base_kw)
+        with patch.dict(
+            os.environ,
+            {"TPU_RAIDEN_STAGING_DMA": "1", "TPU_RAIDEN_STAGING_WIDE_PAGE_DMA": "1"},
+        ):
+            ns_wide = derive_offload_namespace(**base_kw)
+        self.assertEqual(len({ns_xla, ns_dma, ns_wide}), 3)
 
 
 class TestStagingHelpers(unittest.TestCase):

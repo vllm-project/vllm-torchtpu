@@ -170,6 +170,7 @@ from vllm_torchtpu.lora.lora_manager import TPUWorkerLoRAManager
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
+from vllm_torchtpu.platforms import prefill_only_buckets
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
 from vllm_torchtpu.runner import greedy_top_tokens
@@ -393,6 +394,25 @@ def _pad_lanes_128(x: torch.Tensor) -> torch.Tensor:
     """``x [rows, w]`` zero-padded to a multiple of 128 columns."""
     pad = -x.shape[-1] % 128
     return torch.nn.functional.pad(x, (0, pad)) if pad else x
+
+
+def _tp_all_to_all(x: torch.Tensor) -> torch.Tensor:
+    """``all_to_all_single`` of ``x [tp, ...]`` over the TP group: the armed
+    Pallas all-to-all (`pallas_all_reduce.tp_all_to_all`) when it takes x,
+    else torch's functional collective."""
+    from torch.distributed import _functional_collectives as funcol
+    from vllm.distributed import get_tp_group
+
+    from vllm_torchtpu.distributed import pallas_all_reduce
+
+    out = pallas_all_reduce.tp_all_to_all(x)
+    if out is not None:
+        return out
+    group = get_tp_group().device_group
+    out = funcol.all_to_all_single(x.contiguous(), None, None, group)
+    if isinstance(out, funcol.AsyncCollectiveTensor):
+        out = funcol.wait_tensor(out)
+    return out
 
 
 def _verify_rows_uniform(
@@ -2712,31 +2732,37 @@ class TPUModelRunner(GPUModelRunner):
         else:
             return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
 
-    def _identity_substitution_source(
+    def _prefix_substitution_source(
         self,
         input_ids: torch.Tensor,
         token_in_tpu_cur_input_indices: np.ndarray,
         token_in_tpu_pre_next_tokens_indices: np.ndarray,
-    ) -> torch.Tensor | None:
-        """The parked source when `_apply_async_token_substitution` would take
-        its first fast path (every input row substituted, in order, from the
-        source's first rows), else None."""
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """(parked source, prefix length as a 0-d device tensor) when the
+        substitution writes input rows ``[0, m)`` in order from the source's
+        first ``m`` rows (``m`` up to every row), else None."""
         n = len(input_ids)
+        m = len(token_in_tpu_cur_input_indices)
         if (
             not getattr(self, "_fast_token_substitution", False)
             or self._pre_async_results is None
             or self._pre_async_results.next_tokens_tpu is None
-            or len(token_in_tpu_cur_input_indices) != n
+            or m > n
         ):
             return None
-        arange = np.arange(n, dtype=np.int32)
+        arange = np.arange(m, dtype=np.int32)
         if not (
             np.array_equal(token_in_tpu_cur_input_indices, arange)
             and np.array_equal(token_in_tpu_pre_next_tokens_indices, arange)
         ):
             return None
         src = self._pre_async_results.next_tokens_tpu
-        return src if src.numel() >= n else None
+        if src.numel() < n:
+            return None
+        prefix_len = self._upload_unless_unchanged(
+            "subst_prefix_len", torch.tensor(m, dtype=torch.int32)
+        )
+        return src, prefix_len
 
     def _drafts_from_async_source(
         self,
@@ -4516,7 +4542,7 @@ class TPUModelRunner(GPUModelRunner):
                 and spec_decode_metadata is not None
                 and len(cur_input_indices) > 0
             ):
-                fused_src = self._identity_substitution_source(
+                fused_src = self._prefix_substitution_source(
                     self.input_ids, cur_input_indices, pre_next_tokens_indices
                 )
             if fused_src is not None:
@@ -4526,10 +4552,12 @@ class TPUModelRunner(GPUModelRunner):
 
                 assert spec_decode_metadata is not None
                 self._log_spec_glue_once("TPU_SPEC_SUBST_EXTRACT_FUSION")
+                src, prefix_len = fused_src
                 input_ids, spec_decode_metadata.draft_token_ids = (
                     substitute_and_extract_drafts(
-                        fused_src,
+                        src,
                         self.input_ids,
+                        prefix_len,
                         spec_decode_metadata.final_logits_indices,
                         spec_decode_metadata.target_logits_indices,
                     )
@@ -6661,6 +6689,11 @@ class TPUModelRunner(GPUModelRunner):
                 self._lm_head_dump = lm_head_e4m3.HeadDump.maybe_create(
                     self.model.lm_head, envs.TPU_LM_HEAD_E4M3_DUMP
                 )
+        # After the drafter (shares the head) and the e4m3 head (replaces it).
+        if envs.TPU_LM_HEAD_STREAM and self._pp_is_last:
+            from vllm_torchtpu.layers.adapter import lm_head_stream
+
+            lm_head_stream.arm(self.model)
 
         # After the drafter, so its MTP layer is armed too.
         if envs.FUSED_MOE_DECODE_KERNEL:
@@ -6733,6 +6766,11 @@ class TPUModelRunner(GPUModelRunner):
                 from vllm_torchtpu.models.minimax_m3 import sp_ag_qkv
 
                 sp_ag_qkv.arm(self.model)
+        if envs.TPU_LM_HEAD_STREAM_A2A and envs.TPU_LM_HEAD_STREAM and self._pp_is_last:
+            # After the Pallas all-reduce: the fused head runs over its mesh.
+            from vllm_torchtpu.layers.adapter import lm_head_stream
+
+            lm_head_stream.arm_all_to_all(self.model, self.device)
         if envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS > 0:
             # After the Pallas all-reduce: Kernel A runs over its mesh and rank.
             from vllm_torchtpu.models.minimax_m3 import mega_moe
@@ -6742,6 +6780,19 @@ class TPUModelRunner(GPUModelRunner):
             from vllm_torchtpu.models.minimax_m3 import residual_ar
 
             residual_ar.arm(self.model, envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR)
+        if (
+            envs.TPU_MINIMAX_M3_AR_NORM_MAX_ROWS > 0
+            and envs.TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES > 0
+        ):
+            # After the Pallas all-reduce and residual_ar: it runs the armed
+            # op's int8-mode RH kernel and refuses a layer residual_ar armed.
+            from vllm_torchtpu.models.minimax_m3 import ar_norm
+
+            ar_norm.arm(
+                self.model,
+                envs.TPU_MINIMAX_M3_AR_NORM_MIN_ROWS,
+                envs.TPU_MINIMAX_M3_AR_NORM_MAX_ROWS,
+            )
         if envs.TPU_DRAFT_DCP_PAIR_MERGE and self._is_async_drafter:
             # After the Pallas all-reduce: the exchange runs over its mesh.
             from vllm_torchtpu.layers.adapter.cp_draft_attention import (
@@ -6749,6 +6800,32 @@ class TPUModelRunner(GPUModelRunner):
             )
 
             arm_pair_merge(self._async_drafter.draft_model)
+        if (
+            envs.TPU_DSPARK_DRAFT_AR_MLP
+            and envs.TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES > 0
+            and self._is_async_drafter
+        ):
+            # After the Pallas all-reduce: the kernel runs its RH stages over
+            # its mesh.
+            from vllm_torchtpu.models.minimax_m3 import dspark_ar_mlp
+
+            dspark_ar_mlp.arm(self._async_drafter.draft_model)
+        if (
+            envs.TPU_DSPARK_CONTEXT_RH_GATHER
+            and envs.TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES > 0
+            and self._is_async_drafter
+        ):
+            # After the Pallas all-reduce: the gather runs over its mesh.
+            from vllm_torchtpu.models.minimax_m3 import dspark_context_gather
+
+            dspark_context_gather.arm(self._async_drafter.draft_model)
+        if envs.TPU_VOCAB_EMBED_REPLICATED:
+            from vllm_torchtpu.layers.adapter import replicated_embedding
+
+            draft = [self._async_drafter.draft_model] if self._is_async_drafter else []
+            replicated_embedding.arm(
+                [self.model, *draft], self.cache_config.kv_cache_memory_bytes or 0
+            )
 
     def load_lora_model(
         self,
@@ -7607,6 +7684,12 @@ class TPUModelRunner(GPUModelRunner):
         under TPU_SPEC_VERIFY_COARSE_PAD: every verify row count up to a full
         batch, where the two paddings differ."""
         if not getattr(self, "_spec_verify_coarse_pad", False):
+            return []
+        if self._is_dspark_pd_producer and prefill_only_buckets.enabled(
+            self.vllm_config
+        ):
+            # A DSpark PD producer never verifies (capture_model skips the
+            # verify warmup too), so these programs are never run.
             return []
         assert self.speculative_config is not None
         k = self.speculative_config.num_speculative_tokens
@@ -8565,7 +8648,12 @@ class TPUModelRunner(GPUModelRunner):
                     substitute_and_extract_drafts,
                 )
 
-                src = torch.zeros(src_len, dtype=torch.int32).to(self.device)
+                # Sources of int64 drafts (the DSpark Markov kernel's) and int32.
+                srcs = [
+                    torch.zeros(src_len, dtype=dtype).to(self.device)
+                    for dtype in (torch.int64, torch.int32)
+                ]
+                prefix_len = torch.zeros((), dtype=torch.int32).to(self.device)
                 verify_pads = verify_logits_paddings(self)
                 for num_tokens in self.num_tokens_paddings:
                     if num_tokens > src_len:
@@ -8588,8 +8676,11 @@ class TPUModelRunner(GPUModelRunner):
                         )
                     for length in sorted(lengths):
                         idx = torch.zeros(length, dtype=torch.int32).to(self.device)
-                        out = substitute_and_extract_drafts(src, ids, idx, idx)
-                        synchronize_tensors(out)
+                        for src in srcs:
+                            out = substitute_and_extract_drafts(
+                                src, ids, prefix_len, idx, idx
+                            )
+                            synchronize_tensors(out)
             num_rejected = torch.zeros(rejected_len, dtype=torch.int32).to(self.device)
             for num_tokens in self.num_tokens_paddings:
                 positions = torch.zeros(num_tokens, dtype=self.positions_cpu.dtype).to(
@@ -10448,27 +10539,38 @@ class TPUModelRunner(GPUModelRunner):
         row_shards: int,
     ) -> torch.Tensor:
         """`compute_selected_logit_rows`' body, for the programs that hold it."""
-        from torch.distributed import _functional_collectives as funcol
         from vllm.distributed import get_tp_group
 
         selected = row_sharded_hidden.select_rows(
             hidden_states, indices_do_sample, row_shards
         )
-        shard = self.model.compute_logits_shard(selected)  # [rows, vocab / tp]
-        tp_group = get_tp_group()
-        tp = tp_group.world_size
-        num_rows, shard_vocab = shard.shape
+        tp = get_tp_group().world_size
+        num_rows = selected.shape[0]
         # Row block d goes to rank d; block r of the result is rank r's shard.
-        recv = funcol.all_to_all_single(
-            shard.reshape(tp, num_rows // tp, shard_vocab).contiguous(),
-            None,
-            None,
-            tp_group.device_group,
-        )
-        if isinstance(recv, funcol.AsyncCollectiveTensor):
-            recv = funcol.wait_tensor(recv)
+        recv = self._fused_logit_rows_all_to_all(selected, pad_lanes=False)
+        if recv is None:
+            shard = self.model.compute_logits_shard(selected)  # [rows, vocab / tp]
+            recv = _tp_all_to_all(shard.reshape(tp, num_rows // tp, shard.shape[1]))
+        shard_vocab = recv.shape[2]
         logits = recv.permute(1, 0, 2).reshape(num_rows // tp, tp * shard_vocab)
         return logits[:, : self.model.logits_processor.org_vocab_size]
+
+    def _fused_logit_rows_all_to_all(
+        self, selected: torch.Tensor, pad_lanes: bool
+    ) -> torch.Tensor | None:
+        """The LM head shard of ``selected`` and the all-to-all of its row
+        blocks as one kernel (TPU_LM_HEAD_STREAM_A2A,
+        `lm_head_stream.logit_rows_all_to_all`), or None when it does not
+        apply."""
+        head = self.model._modules.get("lm_head")
+        # Checked first: an armed head means the module is already imported
+        # (its import registers ops, which a traced program must not do).
+        method = None if head is None else head.__dict__.get("quant_method")
+        if method is None or method.__dict__.get("a2a") is None:
+            return None
+        from vllm_torchtpu.layers.adapter import lm_head_stream
+
+        return lm_head_stream.logit_rows_all_to_all(head, selected, pad_lanes)
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def compute_selected_logits_shards(
@@ -10500,25 +10602,18 @@ class TPUModelRunner(GPUModelRunner):
         """``compute_selected_logit_rows`` without the relayout
         (TPU_SAMPLER_SHARD_LAYOUT): this rank's row block as the all-to-all
         delivers it, ``[tp, rows / tp, lanes]`` (shards padded to 128 lanes)."""
-        from torch.distributed import _functional_collectives as funcol
         from vllm.distributed import get_tp_group
 
         selected = row_sharded_hidden.select_rows(
             hidden_states, indices_do_sample, row_shards
         )
+        recv = self._fused_logit_rows_all_to_all(selected, pad_lanes=True)
+        if recv is not None:
+            return recv
         shard = _pad_lanes_128(self.model.compute_logits_shard(selected))
-        tp_group = get_tp_group()
-        tp = tp_group.world_size
+        tp = get_tp_group().world_size
         num_rows, lanes = shard.shape
-        recv = funcol.all_to_all_single(
-            shard.reshape(tp, num_rows // tp, lanes).contiguous(),
-            None,
-            None,
-            tp_group.device_group,
-        )
-        if isinstance(recv, funcol.AsyncCollectiveTensor):
-            recv = funcol.wait_tensor(recv)
-        return recv.view(tp, num_rows // tp, lanes)
+        return _tp_all_to_all(shard.reshape(tp, num_rows // tp, lanes))
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def synthetic_verify_head(

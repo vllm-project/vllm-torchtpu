@@ -637,6 +637,8 @@ def test_loads_past_the_window_in_one_step_are_deferred():
     )
 
     s, pool = _scheduler(window_blocks=4)
+    assert s._write_back.defer_loads is True
+    assert WriteBackPolicy(window_blocks=4).store_ahead_factor == 2
     s._offload_stats = False
     s._loss_trace = False
     hits = iter([(5 * 128, True), (128, True), (3 * 128, True), (0, False)])

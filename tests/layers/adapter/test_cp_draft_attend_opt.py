@@ -70,7 +70,7 @@ def _nan_uncached_values(bits, ctx, tables, dcp, head_ranks, rank):
 @pytest.mark.parametrize("dcp", [2, 4])
 @pytest.mark.parametrize("raw", [False, True])
 @pytest.mark.parametrize("opt", ["pagemask", "pf3", "pagemask+pf3", "pagemask+pf4"])
-@pytest.mark.parametrize("reqs", [1, 2, 8])
+@pytest.mark.parametrize("reqs", [1, 2, 3, 5, 8])
 def test_opt_bitwise(dcp, raw, opt, reqs):
     window = 1024
     # Cached lengths: none, inside one page, inside the window, past it,
@@ -93,6 +93,40 @@ def test_opt_bitwise(dcp, raw, opt, reqs):
             assert not np.isnan(a).any()
             # Bitwise, signed zeros included.
             np.testing.assert_array_equal(a.view(np.uint32), b.view(np.uint32))
+
+
+@pytest.mark.parametrize("group", [2, 3])
+@pytest.mark.parametrize("opt", ["", "pagemask+pf3", "pf4"])
+@pytest.mark.parametrize("raw", [False, True])
+@pytest.mark.parametrize("ragged", [False, True])
+@pytest.mark.parametrize("reqs", [1, 2, 3, 5, 8])
+def test_group_bitwise(monkeypatch, group, opt, raw, ragged, reqs):
+    """Several requests per grid step give the outputs of one per step, with
+    padding rows, partial last steps and (``ragged``) short query blocks."""
+    dcp, window = 4, 1024
+    ctx = [1500, 0, 5, 127, 128 * dcp, 700, 128 * dcp * 3 + 1, 4100][:reqs]
+    q, bits, seq_lens, tables, cu_q, head_ranks = _case(dcp, window, ctx)
+    if ragged:
+        q_lens = np.asarray([7, 3, 1, 7, 5, 7, 2, 6][:reqs], np.int32)
+        cu_q = jnp.asarray(np.concatenate([[0], np.cumsum(q_lens)]), jnp.int32)
+        seq_lens = jnp.asarray(np.asarray(ctx, np.int32) + q_lens)
+    rank = 1
+    cache = _nan_uncached_values(bits, ctx, tables, dcp, head_ranks, rank)
+    kw = dict(head_ranks=head_ranks, max_query_len=Q_BLOCK, sliding_window=window,
+              sm_scale=0.0883883, dcp=dcp, rank=jnp.int32(rank), interpret=True,
+              uniform_blocks=not ragged, raw=raw, k_scale=0.75, v_scale=1.25,
+              opt=frozenset(o for o in opt.split("+") if o))
+    monkeypatch.setattr(cda, "_ATTEND_GROUP", 1)
+    ref = cda.attend_cached(q, cache, seq_lens, tables, cu_q, **kw)
+    monkeypatch.setattr(cda, "_ATTEND_GROUP", group)
+    got = cda.attend_cached(q, cache, seq_lens, tables, cu_q, **kw)
+    live = int(cu_q[-1])
+    for a, b in zip(ref, got):
+        a, b = np.asarray(a.astype(jnp.float32)), np.asarray(b.astype(jnp.float32))
+        if a.shape[0] == q.shape[0]:
+            a, b = a[:live], b[:live]
+        assert not np.isnan(a).any()
+        np.testing.assert_array_equal(a.view(np.uint32), b.view(np.uint32))
 
 
 def test_page_valid_rows_matches_positions():

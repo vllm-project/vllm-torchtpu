@@ -118,8 +118,8 @@ def _same(ref, got):
         (2, 4, 8, 512, 24, 16),  # mixed 1- and 2-group tiles: carried groups
         # run at the full width (`carry_full_width`, decode) in both calls
         (2, 4, 16, 512, 12, 16),  # 128 tokens: the whole table in SMEM, no rows
-        (2, 4, 18, 300, 6, 32),  # 144 tokens: 18 tiles a step, 4 sets of 4 + 2
-        (2, 4, 6, 512, 12, 16),  # 48 tokens (rows): 6 tiles, a set of 4 + 2
+        (2, 4, 18, 300, 6, 32),  # 144 tokens: 18 tiles a step, 2 sets of 8 + 2
+        (2, 4, 6, 512, 12, 16),  # 48 tokens (rows): 6 tiles, one set of 6
     ],
 )
 def test_pair_rows_same_bits(served, heads, hg, reqs, pages_per_seq, pool, pps):
@@ -128,6 +128,38 @@ def test_pair_rows_same_bits(served, heads, hg, reqs, pages_per_seq, pool, pps):
     )
     ref = _run(args, pps, served, "")
     got = _run(args, pps, served, "pair+rows")
+    _same(ref, got)
+
+
+def test_decode_q_manual_same_bits(served):
+    """128+-token paired calls copy their query blocks themselves
+    (`_DECODE_Q_MANUAL`): the same bits as the pipeline's block copies."""
+    args = _inputs(np.random.default_rng(7), 2, 4, 16, 512, 12)
+    served.setattr(msa_attention_lse, "_DECODE_Q_MANUAL", False)
+    ref = _run(args, 16, served, "pair+rows")
+    served.setattr(msa_attention_lse, "_DECODE_Q_MANUAL", True)
+    _same(ref, _run(args, 16, served, "pair+rows"))
+
+
+@pytest.mark.parametrize("reqs", [2, 16, 24])
+def test_decode_lse_heads_same_bits(served, reqs):
+    """Paired one-call calls of 16-head KV groups write their lse head-major in
+    the kernel (`_DECODE_LSE_HEADS`, one partial lane block at 16 tokens, whole
+    ones at 128 and 192): the bits of the [G, tiles, Hg * Bq] rows relaid out."""
+    args = _inputs(np.random.default_rng(reqs + 11), 2, 16, reqs, 640, 10)
+    served.setattr(msa_attention_lse, "_DECODE_LSE_HEADS", False)
+    ref = _run(args, 16, served, "pair+rows")
+    stores = []
+    orig = msa_attention_lse._store_lse_heads
+
+    def spy(*a):
+        stores.append(1)
+        return orig(*a)
+
+    served.setattr(msa_attention_lse, "_store_lse_heads", spy)
+    served.setattr(msa_attention_lse, "_DECODE_LSE_HEADS", True)
+    got = _run(args, 16, served, "pair+rows")
+    assert stores, "the head-major lse store must be traced"
     _same(ref, got)
 
 
@@ -187,7 +219,11 @@ def test_pair_rows_keeps_table_out_of_smem(served):
         (8, 12, 16),  # 64 tokens: rows streamed
         (16, 12, 16),  # 128 tokens: whole table
         (24, 14, 16),  # 192 tokens: one 24-tile grid step a head
-        (22, 10, 16),  # 176 tokens: 22-tile steps, 5 sets of 4 + 2
+        (22, 10, 16),  # 176 tokens: 22-tile steps, 2 sets of 8 + 6
+        (36, 12, 16),  # 288 tokens: one 36-tile grid step a head
+        (48, 10, 16),  # 384 tokens: one 48-tile grid step a head
+        (56, 8, 16),  # 448 tokens: one 56-tile grid step a head, 7 sets of 8
+        (60, 8, 16),  # 480 tokens: one 60-tile grid step a head, 7 sets of 8 + 4
     ],
 )
 def test_pair_sorted_widths_same_bits(served, reqs, pool, pps):
@@ -200,16 +236,66 @@ def test_pair_sorted_widths_same_bits(served, reqs, pool, pps):
     args = _inputs(np.random.default_rng(reqs * 7 + pool), 2, 4, reqs, 512, pool)
     ref = _run(args, pps, served, "", msa_dcp.DECODE_STEP_WIDTHS)
     calls = []
-    orig = msa_attention_lse._sorted_step_groups
+    # v1 or v2 work lists (`_WORK_LIST_V2`): either sorts the sets.
+    for name in ("_sorted_step_tiles", "_sorted_step_groups"):
+        orig = getattr(msa_attention_lse, name)
 
-    def spy(*a, **k):
-        calls.append(1)
-        return orig(*a, **k)
+        def spy(*a, _orig=orig, **k):
+            calls.append(1)
+            return _orig(*a, **k)
 
-    served.setattr(msa_attention_lse, "_sorted_step_groups", spy)
+        served.setattr(msa_attention_lse, name, spy)
     got = _run(args, pps, served, "pair+rows", msa_dcp.DECODE_PAIR_STEP_WIDTHS)
     assert calls, "the paired work list must sort its sets"
     _same(ref, got)
+
+
+@pytest.mark.parametrize("reqs,pool", [(2, 12), (8, 12), (12, 10), (16, 12)])
+def test_pair_ids_lean_starts_same_bits(served, reqs, pool):
+    """Paired calls whose work list carries the pages (`token_base`) copy them
+    with `_DECODE_LEAN_STARTS` (union words read past a group's pages, only
+    the copies predicated): the bits of the call without it and of the
+    unpaired call (16 / 64 / 96 / 128 tokens; 96 closes its steps with a set
+    of 4; the paired one-call lse comes without its unit axis)."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    rows = 512
+    args = _inputs(np.random.default_rng(reqs * 11 + pool), 2, 4, reqs, rows, pool)
+    base = jnp.asarray((np.arange(reqs * 8) // 8) * rows, jnp.int32)
+    ids, lse_ranks = [], []
+    orig = msa_attention_lse._attention_call
+
+    def spy(*a, **k):
+        ids.append(k.get("pair_ids", False))
+        res = orig(*a, **k)
+        lse_ranks.append(res[1].ndim)
+        return res
+
+    served.setattr(msa_attention_lse, "_attention_call", spy)
+
+    def run(opt, widths, lean):
+        served.setattr(msa_attention_lse, "_DECODE_LEAN_STARTS", lean)
+        if opt:
+            served.setenv(msa_attention_lse.DECODE_OPT_ENV, opt)
+        else:
+            served.delenv(msa_attention_lse.DECODE_OPT_ENV, raising=False)
+        jax.clear_caches()
+        q, kv, sel, local, limit, table, sc = args
+        return msa_attention_lse.msa_sparse_attention_lse_heads(
+            q, kv, sel, local, limit, table, sm_scale=D**-0.5, block_q=8,
+            scale_cache=sc, interpret=True, head_major=True, pages_per_step=16,
+            step_widths=widths, token_base=base, row_words=rows,
+        )  # fmt: skip
+
+    ref = run("", msa_dcp.DECODE_STEP_WIDTHS, False)
+    off = run("pair+rows", msa_dcp.DECODE_PAIR_STEP_WIDTHS_LARGE, False)
+    ids.clear()
+    lse_ranks.clear()
+    on = run("pair+rows", msa_dcp.DECODE_PAIR_STEP_WIDTHS_LARGE, True)
+    assert ids and all(ids), "the paired call must take the work list's pages"
+    assert lse_ranks == [3], "the paired one-call lse has no unit axis"
+    _same(ref, on)
+    _same(off, on)
 
 
 def test_pair_tail_unsorted_same_bits(served):
@@ -220,3 +306,73 @@ def test_pair_tail_unsorted_same_bits(served):
     ref = _run(args, 32, served, "")
     got = _run(args, 32, served, "pair+rows")
     _same(ref, got)
+
+
+# 4-bit max-free decode calls run p @ v as a chain of per-page dots
+# (`msa_attention_lse.DECODE_PRECISION`): every decode call takes the lever,
+# paired and unpaired calls keep each other's bits, and the output stays
+# within bf16 rounding of the call without it.
+def _spy_precision(monkeypatch):
+    seen = []
+    orig = msa_attention_lse._attention_call
+
+    def spy(*a, **k):
+        seen.append(k.get("precision", frozenset()))
+        return orig(*a, **k)
+
+    monkeypatch.setattr(msa_attention_lse, "_attention_call", spy)
+    return seen
+
+
+@pytest.mark.parametrize("opt", ["", "pair+rows"])
+def test_decode_calls_take_the_chain(served, opt):
+    seen = _spy_precision(served)
+    _run(_inputs(np.random.default_rng(1), 2, 4, 8, 512, 12), 16, served, opt)
+    assert seen and all(msa_attention_lse.DECODE_PRECISION <= p for p in seen), seen
+
+
+@pytest.mark.parametrize(
+    "reqs,pool,pps", [(8, 12, 16), (16, 12, 16), (24, 14, 24), (4, 40, 32)]
+)
+def test_chain_paired_same_bits_close_to_unchained(served, reqs, pool, pps):
+    args = _inputs(np.random.default_rng(reqs * 3 + pool), 2, 16, reqs, 640, pool)
+    paired = _run(args, pps, served, "pair+rows")
+    _same(_run(args, pps, served, ""), paired)
+    served.setattr(msa_attention_lse, "DECODE_PRECISION", frozenset())
+    unchained = _run(args, pps, served, "pair+rows")
+    out, ref = (np.asarray(x[0], np.float32) for x in (paired, unchained))
+    assert np.max(np.abs(out - ref)) <= 1e-2 * np.max(np.abs(ref))
+    np.testing.assert_allclose(
+        np.asarray(paired[1]), np.asarray(unchained[1]), rtol=1e-5, atol=1e-5
+    )
+    jax.clear_caches()
+
+
+# TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS: decode calls from that many tokens
+# take fp8 queries and keys into the QK dot ("qk8"), smaller calls and the
+# default (0) do not; the output stays close to the bf16-query call's.
+@pytest.mark.parametrize(
+    "min_tokens,reqs,qk8", [(0, 16, False), (128, 8, False), (128, 16, True)]
+)
+def test_decode_qk8_from_min_tokens(served, min_tokens, reqs, qk8):
+    served.setenv(msa_attention_lse.DECODE_QK8_ENV, str(min_tokens))
+    seen = _spy_precision(served)
+    args = _inputs(np.random.default_rng(reqs), 2, 4, reqs, 512, 12)
+    _run(args, 16, served, "pair+rows")
+    assert seen and all(("qk8" in p) == qk8 for p in seen), seen
+    assert msa_attention_lse.decode_fp8_queries() == (min_tokens > 0)
+
+
+def test_decode_qk8_close_to_bf16_queries(served):
+    args = _inputs(np.random.default_rng(24), 2, 16, 24, 640, 14)
+    served.setenv(msa_attention_lse.DECODE_QK8_ENV, "128")
+    fp8 = _run(args, 16, served, "pair+rows")
+    served.delenv(msa_attention_lse.DECODE_QK8_ENV)
+    bf16 = _run(args, 16, served, "pair+rows")
+    out, ref = (np.asarray(x[0], np.float32) for x in (fp8, bf16))
+    assert not np.array_equal(out, ref), "qk8 must reach the decode call"
+    assert np.max(np.abs(out - ref)) <= 2e-2 * np.max(np.abs(ref))
+    lse, lse_ref = (np.asarray(x[1], np.float32) for x in (fp8, bf16))
+    live = np.isfinite(lse_ref)
+    assert np.max(np.abs(lse - lse_ref)[live]) <= 1e-2
+    jax.clear_caches()

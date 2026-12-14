@@ -950,6 +950,7 @@ class TpuPlatform(Platform):
                     "List the token sizes to compile instead."
                 )
             compilation_config.compile_sizes = sorted(compilation_config.compile_sizes)
+        _apply_prefill_only_buckets(vllm_config)
 
         if envs.TPU_MOE_SEQUENCE_PARALLEL:
             _configure_sequence_parallel_moe(vllm_config)
@@ -1499,6 +1500,39 @@ def _get_token_paddings(
         )
     logger.info("Using token paddings: %s", paddings)
     return paddings
+
+
+def _apply_prefill_only_buckets(vllm_config: VllmConfig) -> None:
+    """additional_config prefill_only_buckets: on a kv_producer, drop the
+    small token buckets a prefill-only server does not need (see
+    platforms.prefill_only_buckets). Off: compile_sizes unchanged."""
+    from vllm_torchtpu.platforms import prefill_only_buckets
+
+    additional = vllm_config.additional_config
+    if not isinstance(additional, dict) or prefill_only_buckets.KEY not in additional:
+        return
+    parsed = prefill_only_buckets.config(vllm_config)
+    if parsed is None:
+        if prefill_only_buckets.parse(additional[prefill_only_buckets.KEY]):
+            logger.warning(
+                "additional_config %s is set but kv_role is not "
+                "kv_producer; token buckets unchanged",
+                prefill_only_buckets.KEY,
+            )
+        return
+    compilation_config = vllm_config.compilation_config
+    sizes = [int(s) for s in compilation_config.compile_sizes or ()]
+    kept, dropped = prefill_only_buckets.select(sizes, *parsed)
+    compilation_config.compile_sizes = cast(list[int | str], kept)
+    logger.info(
+        "%s (kv_producer): token buckets %s -> %s; dropped %s (smaller "
+        "steps pad up to %s)",
+        prefill_only_buckets.KEY,
+        sizes,
+        kept,
+        dropped,
+        kept[0] if kept else None,
+    )
 
 
 def _is_sequence_parallel_bucket(size: int, tp: int) -> bool:

@@ -21,6 +21,7 @@ import pytest
 
 jax = pytest.importorskip("jax")
 
+import jax.numpy as jnp  # noqa: E402
 from jax.experimental import pallas as pl  # noqa: E402
 from jax.experimental.pallas import tpu as pltpu  # noqa: E402
 from jax.sharding import Mesh  # noqa: E402
@@ -58,11 +59,13 @@ def _run(xs, stride, gather):
     return np.asarray(jax.jit(f)(xs, ranks))
 
 
-@pytest.mark.parametrize("stride", [2, 4])
+@pytest.mark.parametrize("dtype", [np.float32, jnp.bfloat16])
+@pytest.mark.parametrize("stride", [1, 2, 4])
 @pytest.mark.parametrize("shape", [(16, 1), (5, 3), (96, 64)])
-def test_group_gather(interpret, stride, shape):
+def test_group_gather(interpret, stride, shape, dtype):
     g = N // stride
     xs = np.arange(N * np.prod(shape), dtype=np.float32).reshape(N, *shape)
+    xs = np.asarray(jnp.asarray(xs, dtype))
     out = _run(xs.reshape(N * shape[0], *shape[1:]), stride, True)
     out = out.reshape(N, g * shape[0], *shape[1:])
     for r in range(N):
@@ -70,11 +73,15 @@ def test_group_gather(interpret, stride, shape):
         np.testing.assert_array_equal(out[r], np.concatenate([xs[m] for m in members]))
 
 
-@pytest.mark.parametrize("stride", [2, 4])
-@pytest.mark.parametrize("shape", [(16, 1), (3, 5, 2), (96, 32)])
-def test_group_all_to_all(interpret, stride, shape):
+@pytest.mark.parametrize("dtype", [np.int32, jnp.bfloat16])
+@pytest.mark.parametrize("stride", [1, 2, 4])
+@pytest.mark.parametrize("shape", [(16, 1), (3, 5, 2), (96, 32), (2, 1000)])
+def test_group_all_to_all(interpret, stride, shape, dtype):
+    """stride 1: one group of every rank, the TP-wide all-to-all
+    (`tp_all_to_all`, e.g. the verify head's [tp, rows / tp, vocab shard])."""
     g = N // stride
     xs = np.arange(N * g * np.prod(shape), dtype=np.int32).reshape(N, g, *shape)
+    xs = np.asarray(jnp.asarray(xs % 256, dtype))
     out = _run(xs.reshape(N * g, *shape), stride, False).reshape(N, g, *shape)
     for r in range(N):
         a, b = divmod(r, stride)

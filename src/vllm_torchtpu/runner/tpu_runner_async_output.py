@@ -522,14 +522,19 @@ def gather_drafts_from_async_source(
 def _substitute_and_extract_drafts(
     next_tokens: torch.Tensor,
     input_ids: torch.Tensor,
+    prefix_len: torch.Tensor,
     logits_indices: torch.Tensor,
     target_logits_indices: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The identity case of the async token substitution (``input_ids`` are
-    the first rows of the parked source) followed by
-    `extract_draft_token_ids` on the result. ``input_ids`` gives only the
-    length and dtype."""
-    ids = next_tokens.flatten()[: input_ids.shape[0]].to(input_ids.dtype)
+    """The prefix-identity case of the async token substitution (the first
+    ``prefix_len`` rows of ``input_ids`` are the first rows of the parked
+    source, the rest keep their values) followed by `extract_draft_token_ids`
+    on the result. ``prefix_len`` is a 0-d device tensor, so one program
+    serves every prefix length of a token bucket."""
+    n = input_ids.shape[0]
+    rows = torch.arange(n, dtype=prefix_len.dtype, device=input_ids.device)
+    src = next_tokens.flatten()[:n].to(input_ids.dtype)
+    ids = torch.where(rows < prefix_len, src, input_ids)
     return ids, extract_draft_token_ids(ids, logits_indices, target_logits_indices)
 
 

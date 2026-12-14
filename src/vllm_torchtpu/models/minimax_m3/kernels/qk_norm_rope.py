@@ -29,6 +29,9 @@ q comes out ``[nq, T, D]``, the layout the DCP attention reads.
 With ``rotate``, q and index_q also come out rotated for a 4-bit cache
 (`msa_fp4.rotate_queries`, ``x @ H / D``) by one more MXU pass per head,
 the same bits as XLA's rotation of the kernel's output.
+
+``q_dtype`` (``float8_e4m3fn``) writes q cast from the activation dtype, the
+same bits as an XLA convert of the kernel's output, without its own pass.
 """
 
 import functools
@@ -108,10 +111,11 @@ def _kernel(
     if nq:
         q_ref = next(out_it)
         for h in range(nq):
+            q = query(h, h).astype(q_ref.dtype)
             if q_head_major:
-                q_ref[h] = query(h, h)
+                q_ref[h] = q
             else:
-                q_ref[:, h * d : (h + 1) * d] = query(h, h)
+                q_ref[:, h * d : (h + 1) * d] = q
     if nkv:
         k_ref, v_ref, iq_ref, ik_ref = out_it
         for h in range(nkv):
@@ -148,6 +152,7 @@ def _norm_rope_call(
     rotate,
     block_tokens,
     interpret,
+    q_dtype=None,
 ) -> list[jax.Array]:
     """The kernel over the heads ``qkv`` holds (`_kernel`), its outputs in
     head order: q if ``num_heads``, then k, v, index_q, index_k if
@@ -170,12 +175,13 @@ def _norm_rope_call(
     rows = lambda i: (i, 0)  # noqa: E731
     out_specs, out_shape = [], []
     if nq:
+        q_dtype = qkv.dtype if q_dtype is None else q_dtype
         if q_head_major:
             out_specs.append(pl.BlockSpec((nq, block_t, d), lambda i: (0, i, 0)))
-            out_shape.append(jax.ShapeDtypeStruct((nq, num_tokens, d), qkv.dtype))
+            out_shape.append(jax.ShapeDtypeStruct((nq, num_tokens, d), q_dtype))
         else:
             out_specs.append(pl.BlockSpec((block_t, nq * d), rows))
-            out_shape.append(jax.ShapeDtypeStruct((num_tokens, nq * d), qkv.dtype))
+            out_shape.append(jax.ShapeDtypeStruct((num_tokens, nq * d), q_dtype))
     if nkv:
         kv_spec = pl.BlockSpec((block_t, nkv * d), rows)
         kv_shape = jax.ShapeDtypeStruct((num_tokens, nkv * d), qkv.dtype)
@@ -215,7 +221,7 @@ def _norm_rope_call(
     )
 
 
-@functools.partial(jax.jit, static_argnames=_STATIC)
+@functools.partial(jax.jit, static_argnames=(*_STATIC, "q_dtype"))
 def qk_norm_rope(
     qkv: jax.Array,
     cos_sin: jax.Array,
@@ -229,6 +235,7 @@ def qk_norm_rope(
     rotate: bool = False,
     block_tokens: int = DEFAULT_BLOCK_TOKENS,
     interpret: bool = False,
+    q_dtype=None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """``(q, k, v, index_q, index_k)`` of ``qkv [T, (nq + 3 * nkv + 1) * D]``.
 
@@ -237,7 +244,8 @@ def qk_norm_rope(
     nkv + 1, D]`` f32 the ``1 + w`` rows of the q, k, index_q and index_k
     heads. q is ``[nq, T, D]`` with `q_head_major`, else ``[T, nq * D]``;
     k, v and index_q ``[T, nkv * D]``, index_k ``[T, D]``. `rotate`: q and
-    index_q rotated as `msa_fp4.rotate_queries` would.
+    index_q rotated as `msa_fp4.rotate_queries` would. `q_dtype`: q's dtype
+    (default qkv's).
     """
     if not num_heads or not num_kv_heads:
         raise ValueError(
@@ -256,6 +264,7 @@ def qk_norm_rope(
             rotate=rotate,
             block_tokens=block_tokens,
             interpret=interpret,
+            q_dtype=q_dtype,
         )
     )
 
@@ -295,7 +304,7 @@ def qk_norm_rope_kv(
     )
 
 
-@functools.partial(jax.jit, static_argnames=_STATIC)
+@functools.partial(jax.jit, static_argnames=(*_STATIC, "q_dtype"))
 def qk_norm_rope_q(
     q: jax.Array,
     cos_sin: jax.Array,
@@ -309,9 +318,10 @@ def qk_norm_rope_q(
     rotate: bool = False,
     block_tokens: int = DEFAULT_BLOCK_TOKENS,
     interpret: bool = False,
+    q_dtype=None,
 ) -> jax.Array:
     """`qk_norm_rope`'s q alone, of the query columns ``q [T, nq * D]`` of
-    qkv; ``weight`` is `qk_norm_rope`'s full table."""
+    qkv, in `q_dtype`; ``weight`` is `qk_norm_rope`'s full table."""
     (out,) = _norm_rope_call(
         q,
         cos_sin,
@@ -324,5 +334,6 @@ def qk_norm_rope_q(
         rotate=rotate,
         block_tokens=block_tokens,
         interpret=interpret,
+        q_dtype=q_dtype,
     )
     return out

@@ -1,7 +1,20 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """TPU_MINIMAX_M3_INDEXER_DECODE_OPT items noclamp / full / counts / tail<N> /
-defer / lanes / ds / spread / pages<N> / even: the decode (token-major,
-transposed) block_scores tiles give the same bits as the default kernel on a
-folded 4-bit index cache (Pallas interpret mode)."""
+defer / lanes / ds / spread / pages<N> / even / oneclass / vout / half: the decode
+(token-major, transposed) block_scores tiles give the same bits as the default
+kernel on a folded 4-bit index cache (Pallas interpret mode)."""
 
 import functools
 
@@ -15,7 +28,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import msa, msa_fp4, msa_indexer
 S, D = 128, 128
 
 
-def _case(seed, ctx, max_num_seqs, pages_per_seq):
+def _case(seed, ctx, max_num_seqs, pages_per_seq, q_lens=None):
     rng = np.random.default_rng(seed)
     num = len(ctx)
     pool = max_num_seqs * pages_per_seq + 8
@@ -23,7 +36,8 @@ def _case(seed, ctx, max_num_seqs, pages_per_seq):
     seq_lens = np.zeros(max_num_seqs, np.int32)
     seq_lens[:num] = ctx
     cu = np.zeros(max_num_seqs + 1, np.int32)
-    cu[1 : num + 1] = np.cumsum([8] * num)
+    q_lens = [8] * num if q_lens is None else q_lens
+    cu[1 : num + 1] = np.cumsum(q_lens)
     cu[num + 1 :] = cu[num]
     key = jax.random.PRNGKey(seed)
     nib = jax.random.randint(key, (pool, S, D), 0, 16, jnp.int32).astype(jnp.uint8)
@@ -31,7 +45,9 @@ def _case(seed, ctx, max_num_seqs, pages_per_seq):
         jax.random.fold_in(key, 1), (pool, D), jnp.float32, 0.01, 0.03
     )
     cache = msa_fp4.pack_rows(nib, scl)
-    q = jax.random.normal(jax.random.fold_in(key, 2), (8 * num, 1, D), jnp.float32)
+    q = jax.random.normal(
+        jax.random.fold_in(key, 2), (int(cu[num]), 1, D), jnp.float32
+    )
     args = (
         q.astype(jnp.bfloat16),
         cache,
@@ -105,6 +121,11 @@ def test_decode_opt_same_bits(monkeypatch, spec):
         "noclamp,defer,lanes,ds,spread,pages512,counts",
         "noclamp,lanes,ds,spread,pages256",
         "noclamp,defer,lanes,ds,spread,pages256,even",
+        "noclamp,defer,lanes,ds,spread,pages256,even,oneclass",
+        "noclamp,defer,lanes,ds,spread,pages256,even,vout",
+        "noclamp,defer,lanes,ds,spread,pages256,even,half",
+        "noclamp,lanes,ds,spread,pages256,even,oneclass,half",
+        "noclamp,defer,lanes,ds,spread,pages256,even,oneclass,vout,half",
     ],
 )
 def test_decode_opt_wide_groups_same_bits(monkeypatch, spec):
@@ -117,6 +138,40 @@ def test_decode_opt_wide_groups_same_bits(monkeypatch, spec):
         np.testing.assert_array_equal(g, b)
     assert _run(monkeypatch, spec, args, lower=True) != _run(
         monkeypatch, "noclamp,defer,lanes", args, lower=True
+    )
+
+
+def test_decode_opt_oneclass_long_request_same_bits(monkeypatch):
+    # A 40-row request on a decode-sized step: the large class by default,
+    # several decode tiles with "oneclass" (unrounded queries in both).
+    q_lens = [8, 40, 8, 8, 8]
+    args, cu = _case(5, CTX, 6, 512, q_lens)
+    assert not msa_indexer.is_prefill_step(int(cu[-1]), 6)
+    spec = "noclamp,defer,lanes,ds,spread,pages256,even"
+    base = _valid(_run(monkeypatch, spec, args), cu, CTX)
+    got = _valid(_run(monkeypatch, spec + ",oneclass", args), cu, CTX)
+    for b, g in zip(base, got):
+        assert np.isfinite(b).all()
+        np.testing.assert_array_equal(g, b)
+
+
+# Requests whose next group's live pages fit in half a 256-page group, or not,
+# after bodies of every chunk count: the half bodies' issue choice and the
+# step-0 half issue (1 to 9 live chunks of 32 pages a group, groups ahead
+# that are empty, half full and full).
+HALF_CTX = [128 * 40, 128 * 256 + 3, 128 * 100, 128 * 300, 128 * 129, 128 * 1]
+
+
+def test_decode_opt_half_same_bits(monkeypatch):
+    spec = "noclamp,defer,lanes,ds,spread,pages256,even,oneclass,vout"
+    args, cu = _case(6, HALF_CTX, 6, 512)
+    base = _valid(_run(monkeypatch, spec, args), cu, HALF_CTX)
+    got = _valid(_run(monkeypatch, spec + ",half", args), cu, HALF_CTX)
+    for b, g in zip(base, got):
+        assert np.isfinite(b).all()
+        np.testing.assert_array_equal(g, b)
+    assert _run(monkeypatch, spec + ",half", args, lower=True) != _run(
+        monkeypatch, spec, args, lower=True
     )
 
 
@@ -136,6 +191,9 @@ def test_decode_opt_parse(monkeypatch):
     monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "ds+spread+pages256+even")
     o = msa_indexer.decode_opt()
     assert (o.dyn_slot, o.spread, o.pages, o.even_counts) == (True, True, 256, True)
+    assert not o.half
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "pages256+half")
+    assert msa_indexer.decode_opt().half
     for bad in ("tail5", "pages192"):
         monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", bad)
         with pytest.raises(ValueError):

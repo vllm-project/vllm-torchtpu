@@ -161,6 +161,11 @@ def _allocate_kernel_instance_id() -> int:
     return kernel_instance_id
 
 
+def _op_variant(with_dual: bool, with_plan: bool) -> tuple:
+    """The cache-key suffix of the op's extra operands."""
+    return (True,) if with_dual else ("plan",) if with_plan else ()
+
+
 def _build_fused_moe_custom_op(
     *,
     topk: int,
@@ -170,7 +175,9 @@ def _build_fused_moe_custom_op(
     rhs_quant_dtype=None,
     native_experts: int | None = None,
     with_dual: bool = False,
+    with_plan: bool = False,
 ):
+    assert not (with_dual and with_plan)
     kernel_instance_id = _allocate_kernel_instance_id()
     op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
 
@@ -188,7 +195,13 @@ def _build_fused_moe_custom_op(
     wrapped_fn = functools.partial(
         # TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: the op also takes the TP-sliced
         # experts (dense_fp4_dual), four tensors after the routed operands.
-        _fused_moe_dual_func if with_dual else _fused_moe_plain_func,
+        # moe_route_select: the op also takes the routing kernel's fold plan,
+        # four tensors after the routed operands.
+        _fused_moe_dual_func
+        if with_dual
+        else _fused_moe_plan_func
+        if with_plan
+        else _fused_moe_plain_func,
         topk=topk,
         activation=activation,
         use_ep=use_ep,
@@ -215,7 +228,7 @@ def _build_fused_moe_custom_op(
         rhs_quant_dtype,
         skip_padded_tokens,
         native_experts,
-    ) + ((True,) if with_dual else ())
+    ) + _op_variant(with_dual, with_plan)
     _fused_moe_kernel_cache[cache_key] = fused_moe_kernel_impl
     return fused_moe_kernel_impl
 
@@ -229,6 +242,7 @@ def _get_fused_moe_custom_op(
     skip_padded_tokens: bool | None = None,
     native_experts: int | None = None,
     with_dual: bool = False,
+    with_plan: bool = False,
 ):
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
@@ -239,7 +253,7 @@ def _get_fused_moe_custom_op(
         rhs_quant_dtype,
         skip_padded_tokens,
         native_experts,
-    ) + ((True,) if with_dual else ())
+    ) + _op_variant(with_dual, with_plan)
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is not None:
         return kernel
@@ -251,6 +265,7 @@ def _get_fused_moe_custom_op(
         skip_padded_tokens=skip_padded_tokens,
         native_experts=native_experts,
         with_dual=with_dual,
+        with_plan=with_plan,
     )
 
 
@@ -263,6 +278,7 @@ def prebuild_fused_moe_kernel(
     skip_padded_tokens: bool | None = None,
     native_experts: int | None = None,
     with_dual: bool = False,
+    with_plan: bool = False,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing."""
     _get_fused_moe_custom_op(
@@ -273,6 +289,7 @@ def prebuild_fused_moe_kernel(
         skip_padded_tokens=skip_padded_tokens,
         native_experts=native_experts,
         with_dual=with_dual,
+        with_plan=with_plan,
     )
 
 
@@ -293,12 +310,14 @@ def fused_moe_gmm(
     skip_padded_tokens: bool | None = None,
     native_experts: int | None = None,
     tp_experts: tuple[torch.Tensor, ...] | None = None,
+    fold_plan: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor:
     """Fused MoE forward pass with precomputed routing.
 
     ``tp_experts`` holds the dual layout's TP-sliced experts in
     TpSlicedExperts' order (TPU_MOE_DUAL_LAYOUT_MAX_TOKENS, fused_moe_func);
-    None (default) keeps the plain op.
+    None (default) keeps the plain op. ``fold_plan``: the routing kernel's
+    fold plan of these ids (moe_route_select, fused_moe_func's ``fold_plan``).
 
     ``experts_start`` is the first global expert id owned by this shard under
     linear EP placement (or ``None`` for non-EP) -- see
@@ -319,6 +338,7 @@ def fused_moe_gmm(
         skip_padded_tokens=skip_padded_tokens,
         native_experts=native_experts,
         with_dual=tp_experts is not None,
+        with_plan=fold_plan is not None,
     )
     if experts_start is None:
         # The compiled program for use_ep=False never reads this operand
@@ -337,6 +357,7 @@ def fused_moe_gmm(
         topk_ids,
         experts_start,
         *(tp_experts or ()),
+        *(fold_plan or ()),
     )
 
 
@@ -496,6 +517,55 @@ def _fused_moe_dual_func(
         skip_padded_tokens=skip_padded_tokens,
         native_experts=native_experts,
         tp_experts=TpSlicedExperts(dual_w1, dual_w2, dual_s1, dual_s2),
+    )
+
+
+def _fused_moe_plan_func(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2_bias: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array | None,
+    plan_group_sizes: jax.Array,
+    plan_revert_t: jax.Array,
+    plan_weights: jax.Array,
+    plan_valid_count: jax.Array,
+    topk: int = 1,
+    activation: str = "silu",
+    use_ep: bool = False,
+    use_sparse_core: bool = True,
+    onehot_moe_permute_threshold: int = 0,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    skip_padded_tokens: bool = False,
+    native_experts: int | None = None,
+) -> jax.Array:
+    """`_fused_moe_plain_func` plus the routing kernel's fold plan of
+    ``topk_ids`` (moe_route_select, fused_moe_func's ``fold_plan``)."""
+    return fused_moe_func(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        w1_bias,
+        w2_bias,
+        topk_weights,
+        topk_ids,
+        experts_start,
+        topk=topk,
+        activation=activation,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
+        fold_plan=(plan_group_sizes, plan_revert_t, plan_weights, plan_valid_count),
     )
 
 

@@ -2056,7 +2056,8 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
 
     Prevents TorchTPU from baking rank-specific integer literals into the MLIR
     graph as scalar constants, ensuring identical CompilationCacheKeys across
-    all TP ranks.
+    all TP ranks. The bounds are int32, the dtype of the runner's token ids:
+    an int64 scalar operand costs a ~1.2 us X64 split op per forward on TPU.
     """
     import torch
     import vllm.model_executor.layers.vocab_parallel_embedding as vpe
@@ -2074,38 +2075,47 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
             self.register_buffer(
                 "org_vocab_start_index",
                 torch.tensor(
-                    self.shard_indices.org_vocab_start_index, dtype=torch.int64
+                    self.shard_indices.org_vocab_start_index, dtype=torch.int32
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 "org_vocab_end_index",
-                torch.tensor(self.shard_indices.org_vocab_end_index, dtype=torch.int64),
+                torch.tensor(self.shard_indices.org_vocab_end_index, dtype=torch.int32),
                 persistent=False,
             )
             self.register_buffer(
                 "num_org_vocab_padding",
                 torch.tensor(
-                    self.shard_indices.num_org_vocab_padding, dtype=torch.int64
+                    self.shard_indices.num_org_vocab_padding, dtype=torch.int32
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 "added_vocab_start_index",
                 torch.tensor(
-                    self.shard_indices.added_vocab_start_index, dtype=torch.int64
+                    self.shard_indices.added_vocab_start_index, dtype=torch.int32
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 "added_vocab_end_index",
                 torch.tensor(
-                    self.shard_indices.added_vocab_end_index, dtype=torch.int64
+                    self.shard_indices.added_vocab_end_index, dtype=torch.int32
                 ),
                 persistent=False,
             )
 
     def patched_forward(self, input_):
+        # TPU_VOCAB_EMBED_REPLICATED (layers/adapter/replicated_embedding.py).
+        full = self._buffers.get("tpu_replicated_weight")
+        if full is not None:
+            # Ids outside the table (padding sentinels) give a zero row, as
+            # the masked vocab-parallel lookup below does.
+            vocab = full.shape[0]
+            outside = (input_ < 0) | (input_ >= vocab)
+            rows = torch.nn.functional.embedding(input_.clamp(0, vocab - 1), full)
+            return rows.masked_fill_(outside.unsqueeze(-1), 0)
         input_mask = None
         if self.tp_size > 1:
             masked_input, input_mask = vpe.get_masked_input_and_mask(
@@ -2136,7 +2146,7 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
             )
         else:
             masked_input = input_
-        output_parallel = self.quant_method.embedding(self, masked_input.long())
+        output_parallel = self.quant_method.embedding(self, masked_input)
         if self.tp_size > 1:
             assert input_mask is not None
             output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)

@@ -252,9 +252,12 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT",
     "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S",
     "TPU_RAIDEN_STAGE3_STATUS_PROBE_S",
+    "TPU_RAIDEN_STAGE3_WIRE_DMA",
     "TPU_RAIDEN_STAGED_RESCUE",
     "TPU_RAIDEN_STAGED_RESCUE_SPLIT",
+    "TPU_RAIDEN_STAGING_DMA",
     "TPU_RAIDEN_STAGING_STORE_RESERVE",
+    "TPU_RAIDEN_STAGING_WIDE_PAGE_DMA",
     "TPU_RAIDEN_TEST_REGISTRATION_DELAY_S",
     "TPU_RAIDEN_TRANSFER_NUM_SLOTS",
     "TPU_RAIDEN_WB_DROP_COVERED",
@@ -345,6 +348,11 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/cp_attention.py",
     "vllm_torchtpu/layers/adapter/custom_ops",
     "vllm_torchtpu/layers/adapter/fused_moe.py",
+    # Adapter modules that build or select Pallas ops: the DSpark draft
+    # attention kernel, the streaming LM head and the fused Markov op.
+    "vllm_torchtpu/layers/adapter/cp_draft_attention.py",
+    "vllm_torchtpu/layers/adapter/lm_head_stream.py",
+    "vllm_torchtpu/spec_decode/markov_kernel_op.py",
     # The fused EP MoE op and the helper that registers it. Both sit behind a
     # torch custom-op boundary Dynamo cannot see through, and the kernel they
     # export is chosen from their source, so an edit here has to invalidate
@@ -352,6 +360,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/fused_moe_ep.py",
     # Same for the TP decode MoE op, whose body this module builds.
     "vllm_torchtpu/layers/adapter/moe_tp_decode.py",
+    # And the fused decode MoE routing op (statics bound in this module).
+    "vllm_torchtpu/layers/adapter/moe_route_select.py",
     # Still listed: on this base `pp_shift.py` is a second caller, so the
     # module stays even though the fused EP op no longer needs it.
     "vllm_torchtpu/distributed/sharded_jax_op.py",
@@ -381,6 +391,16 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/minimax_m3/ops",
     "vllm_torchtpu/models/minimax_m3/sp_ag_qkv.py",
     "vllm_torchtpu/models/minimax_m3/sp_o_proj.py",
+    # The RH all-reduce + norm ops' JAX bodies (kernel or fallback by static
+    # rows) and the widening ops' bodies they share.
+    "vllm_torchtpu/models/minimax_m3/ar_norm.py",
+    "vllm_torchtpu/models/minimax_m3/quant.py",
+    # The DSpark draft all-reduce + norm + MLP and + qkv ops' routing and XLA
+    # bodies, and the DSpark context fc's RH gather op and its row gate.
+    "vllm_torchtpu/models/minimax_m3/dspark_ar_mlp.py",
+    "vllm_torchtpu/models/minimax_m3/dspark_context_gather.py",
+    # Staged KV offload pack/unpack custom ops (`TPU_RAIDEN_STAGING_DMA`).
+    "vllm_torchtpu/offload/raiden_staging.py",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion

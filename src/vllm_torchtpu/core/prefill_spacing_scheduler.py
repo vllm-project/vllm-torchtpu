@@ -66,6 +66,14 @@ warmest-first admission, each step this scheduler:
   long prompt waits as long as shorter ones keep arriving. It changes which
   prefill a step runs, never whether a step runs prefill (spacing and TPOT
   holds are unchanged).
+  With ``paw_rescue_wait_s`` = W > 0 (additional config, default 0 = off) a
+  cold prompt (uncached tokens above the aging floor) that has waited W
+  seconds is rescued: the oldest one is moved to the queue head and ranks
+  first until its prefill ends. One rescue runs at a time, and a new one
+  starts only while rescued prefill tokens stay within
+  ``paw_rescue_permille`` (default 100 = 10%) of all prefill tokens, so the
+  hot-first order keeps the rest of the prefill budget and no prompt waits
+  forever behind hot turns. Requests are only reordered, never rejected.
 * with ``VLLM_TPU_PREFILL_DECODE_CADENCE`` = N, runs prefill and decode in
   separate steps the way a fixed prefill-decode interval does: after a step
   that runs prefill, N decode-only steps per full step of prefill tokens
@@ -96,7 +104,11 @@ from itertools import chain, islice
 from typing import TYPE_CHECKING, Any
 
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.sched.request_queue import RequestQueue, SchedulingPolicy
+from vllm.v1.core.sched.request_queue import (
+    FCFSRequestQueue,
+    RequestQueue,
+    SchedulingPolicy,
+)
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -111,7 +123,11 @@ from vllm_torchtpu.core.prefix_aware_scheduler import (
     _int_from_config,
 )
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.runner.utils import PAW_SRPT_AGING_FLOOR_KEY
+from vllm_torchtpu.runner.utils import (
+    PAW_RESCUE_PERMILLE_KEY,
+    PAW_RESCUE_WAIT_S_KEY,
+    PAW_SRPT_AGING_FLOOR_KEY,
+)
 
 logger = init_logger(__name__)
 
@@ -270,6 +286,8 @@ _FIT_BINS = (512, 1024, 2048, 4096)
 # tokens exceed this floor (additional_config PAW_SRPT_AGING_FLOOR_KEY;
 # 0 = unbounded aging).
 DEFAULT_PAW_SRPT_AGING_FLOOR = 0
+DEFAULT_PAW_RESCUE_WAIT_S = 0
+DEFAULT_PAW_RESCUE_PERMILLE = 100
 
 
 if TYPE_CHECKING:
@@ -296,6 +314,13 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         self.srpt = envs.VLLM_TPU_PREFILL_SRPT
         self.srpt_aging = envs.VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S
         self._srpt_aging_floor = _srpt_aging_floor_from_config(self.vllm_config)
+        # Cold-prompt rescue (paw_rescue_wait_s): the rescued request, and
+        # prefill tokens scheduled for it vs for every request.
+        self._rescue_wait_s, self._rescue_frac = _rescue_from_config(self.vllm_config)
+        self._rescue_id: str | None = None
+        self._rescue_tok = 0
+        self._prefill_tok = 0
+        self._rescues = 0
         self.cadence = envs.VLLM_TPU_PREFILL_DECODE_CADENCE
         self.cadence_max_wait_s = envs.VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S
         self.coalesce_tokens = envs.VLLM_TPU_PREFILL_COALESCE_TOKENS
@@ -408,6 +433,8 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
 
     def _srpt_key(self, request: Request) -> float:
         """Aged shortest-remaining key of a running prefill chunk."""
+        if request.request_id == self._rescue_id:
+            return -math.inf
         return self._aged_key(float(self._remaining(request)), request)
 
     def _rank_and_warmth(
@@ -415,8 +442,46 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
     ) -> tuple[tuple[int, float, float], int]:
         rank, warmth = super()._rank_and_warmth(request)
         if self.srpt and rank[0] == _TIER_NORMAL:
-            rank = (rank[0], self._aged_key(rank[1], request), rank[2])
+            if request.request_id == self._rescue_id:
+                rank = (rank[0], -math.inf, rank[2])
+            else:
+                rank = (rank[0], self._aged_key(rank[1], request), rank[2])
         return rank, warmth
+
+    def _update_rescue(self, queues: tuple[RequestQueue, ...]) -> None:
+        """End the finished rescue; start the next one when the budget allows."""
+        if self._rescue_id is not None:
+            r = self.requests.get(self._rescue_id)
+            if r is None or r.num_computed_tokens >= r.num_prompt_tokens:
+                self._rescue_id = None
+        if (
+            self._rescue_id is not None
+            or self._rescue_tok > self._rescue_frac * self._prefill_tok
+        ):
+            return
+        oldest: Request | None = None
+        oldest_q: RequestQueue | None = None
+        cutoff = self._srpt_now - self._rescue_wait_s
+        floor = self._srpt_aging_floor
+        for q in queues:
+            for r in q:
+                if r.arrival_time > cutoff or (
+                    oldest is not None and r.arrival_time >= oldest.arrival_time
+                ):
+                    continue
+                if self._is_waiting_blocked(r):
+                    continue
+                local, external = self._prefix_warmth_parts(r)
+                cold = r.num_tokens - local - self._paw_external_weight * external
+                if cold > floor:
+                    oldest, oldest_q = r, q
+        if oldest is None or oldest_q is None:
+            return
+        self._rescue_id = oldest.request_id
+        self._rescues += 1
+        if isinstance(oldest_q, FCFSRequestQueue):
+            oldest_q.remove(oldest)
+            oldest_q.prepend_request(oldest)
 
     def _sort_queue_window(
         self,
@@ -466,6 +531,8 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         if self.policy != SchedulingPolicy.FCFS or not queues:
             return
         self._paw_step += 1
+        if self.srpt and self._rescue_wait_s > 0:
+            self._update_rescue(queues)
         live: set[str] = set()
         load_slots = (
             [max(self._paw_max_inflight_loads - self._paw_inflight_loads, 0)]
@@ -755,12 +822,15 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             computed = r.num_computed_tokens - n
             if computed < r.num_prompt_tokens:
                 prefill_tokens += n
+                if req_id == self._rescue_id:
+                    self._rescue_tok += n
                 if r.num_prompt_tokens - computed >= self.long_prompt_tokens:
                     kind = _LONG
                 elif kind != _LONG:
                     kind = _PREFILL
             elif kind is None:
                 kind = _DECODE
+        self._prefill_tok += prefill_tokens
         if kind is None:
             return
         if self.priced and kind == _PREFILL and prefill_tokens <= _FIT_BINS[-1]:
@@ -801,6 +871,13 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
                 {k: round(v, 4) for k, v in self._step_s.items()},
                 {k: round(v, 4) for k, v in self._bin_s.items()},
             )
+            if self._rescue_wait_s > 0:
+                logger.info(
+                    "PrefillSpacingScheduler: rescues=%d rescue_tok=%d prefill_tok=%d",
+                    self._rescues,
+                    self._rescue_tok,
+                    self._prefill_tok,
+                )
             if self.cadence or self.coalesce_tokens:
                 logger.info(
                     "PrefillSpacingScheduler: cadence=%d coalesce=%d bound=%d",
@@ -930,3 +1007,20 @@ def _srpt_aging_floor_from_config(
     return _int_from_config(
         vllm_config, PAW_SRPT_AGING_FLOOR_KEY, default=default, min_value=0
     )
+
+
+def _rescue_from_config(vllm_config: Any) -> tuple[float, float]:
+    """`(paw_rescue_wait_s, paw_rescue_permille / 1000)` from `--additional-config`."""
+    wait_s = _int_from_config(
+        vllm_config,
+        PAW_RESCUE_WAIT_S_KEY,
+        default=DEFAULT_PAW_RESCUE_WAIT_S,
+        min_value=0,
+    )
+    permille = _int_from_config(
+        vllm_config,
+        PAW_RESCUE_PERMILLE_KEY,
+        default=DEFAULT_PAW_RESCUE_PERMILLE,
+        min_value=0,
+    )
+    return float(wait_s), min(permille, 1000) / 1000.0

@@ -90,13 +90,15 @@ def interpret(monkeypatch):
             m.pl, "pallas_call",
             functools.partial(pl.pallas_call, interpret=pltpu.InterpretParams()),
         )
-    rh._call.cache_clear()
-    rh._call_q.cache_clear()
-    flat._call.cache_clear()
+    _clear_caches()
     yield
-    rh._call.cache_clear()
-    rh._call_q.cache_clear()
-    flat._call.cache_clear()
+    _clear_caches()
+
+
+def _clear_caches():
+    for f in (rh._call, rh._call_q, rh._call_mlp, rh._call_linear, rh._call_ag,
+              flat._call):
+        f.cache_clear()
 
 
 def _shard(fn, n_in=1):
@@ -115,6 +117,22 @@ def _run_rh(parts, order, mode, nparts=1, balanced=True, q_group_min_rows=None):
     f = _shard(lambda x, r: rh.all_reduce(x, r, tab, mode, nparts,
                                           q_group_min_rows=q_group_min_rows), 2)
     out = f(jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16), _ranks())
+    return np.asarray(out.astype(jnp.float32)).reshape(N, rows, -1)
+
+
+def _run_rh_epilogue(parts, order, epi, nparts):
+    """r of mode i8's epilogue `epi` over a residual of ones."""
+    tab = rh.layout_table(_devices(order))
+    rows = parts.shape[1]
+    res = jnp.ones((rows, H), jnp.bfloat16)
+    w = jnp.ones((H,), jnp.float32)
+
+    def fn(x, r):
+        if epi == "norm":
+            return rh.all_reduce_add_norm(x, res, w, r, tab, 1e-6, "i8", nparts)[1]
+        return rh.all_reduce_add_stats(x, res, r, tab, 1e-6, "i8", nparts)[0]
+
+    out = _shard(fn, 2)(jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16), _ranks())
     return np.asarray(out.astype(jnp.float32)).reshape(N, rows, -1)
 
 
@@ -354,8 +372,305 @@ def test_rh_add_norm(interpret, rows):
     assert np.all(np.abs(normed - rn) <= ulp)
 
 
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("rows,nparts", [(64, 1), (128, 2)])
+def test_rh_all_gather(interpret, order, rows, nparts):
+    """Every rank gets chunk tab[OWN, r] of rank r's input, bitwise."""
+    w = 768
+    tab = rh.layout_table(_devices(order))
+    parts = _random_parts(rows, w, seed=3)
+    f = _shard(lambda x, r: rh.all_gather(x, r, tab, nparts), 2)
+    out = f(jnp.asarray(parts.reshape(N * rows, w), jnp.bfloat16), _ranks())
+    out = np.asarray(out.astype(jnp.float32)).reshape(N, rows, N * w)
+    want = np.zeros((rows, N * w), np.float32)
+    for r in range(N):
+        k = int(tab[rh.OWN, r])
+        want[:, k * w:(k + 1) * w] = parts[r]
+    for r in range(N):
+        np.testing.assert_array_equal(out[r], want)
+
+
+def _streamed_epilogue_case(rows, seed):
+    rng = np.random.default_rng(seed)
+    parts = _random_parts(rows, H, seed=seed)
+    res = jnp.asarray(4 * rng.standard_normal((rows, H)), jnp.bfloat16)
+    w = jnp.asarray(1 + 0.1 * rng.standard_normal((H,)), jnp.float32)
+    return rng, jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16), res, w
+
+
+def _close(got, want, rel):
+    got, want = np.asarray(got, np.float32), np.asarray(want, np.float32)
+    assert np.isfinite(got).all()
+    assert np.max(np.abs(got - want)) <= rel * np.max(np.abs(want))
+
+
+@pytest.mark.parametrize("rows,mode", [(16, "f32"), (64, "bf16")])
+def test_rh_add_norm_mlp(interpret, rows, mode):
+    """r is bitwise the add epilogue's; y matches the SwiGLU-OAI MLP of normed
+    (XLA) within the tile summation order and the bf16 roundings."""
+    eps, i2 = 1e-6, 3072
+    act = (7.0, 1.702, 1.0)
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    rng, x, res, w = _streamed_epilogue_case(rows, seed=13)
+    w_gu = jnp.asarray(rng.standard_normal((H, i2)) / np.sqrt(H), jnp.bfloat16)
+    w_dn = jnp.asarray(rng.standard_normal((i2 // 2, H)) / np.sqrt(i2), jnp.bfloat16)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+
+    def fn(x_, r, res_, w_, gu_w, dn_w):
+        y, rr = rh.all_reduce_add_norm_mlp(x_, res_, w_, gu_w, dn_w, r, tab, eps, act,
+                                           mode, 2)
+        normed, rr_ref = rh.all_reduce_add_norm(x_, res_, w_, r, tab, eps, mode, 2)
+        gu = jnp.dot(normed, gu_w, preferred_element_type=jnp.float32)
+        gu = gu.astype(jnp.bfloat16).astype(jnp.float32)
+        g = jnp.minimum(gu[:, : i2 // 2], act[0])
+        u = jnp.clip(gu[:, i2 // 2:], -act[0], act[0])
+        a = (g * jax.nn.sigmoid(act[1] * g) * (u + act[2])).astype(jnp.bfloat16)
+        ref = jnp.dot(a, dn_w, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+        return y, rr, ref, rr_ref
+
+    f = jax.jit(jax.shard_map(fn, mesh=mesh,
+                              in_specs=(P("x"), P("x"), P(), P(), P(), P()),
+                              out_specs=(P("x"),) * 4, check_vma=False))
+    y, rr, ref, rr_ref = (np.asarray(a.astype(jnp.float32))
+                          for a in f(x, _ranks(), res, w, w_gu, w_dn))
+    np.testing.assert_array_equal(rr, rr_ref)
+    _close(y, ref, 2.0**-5)
+
+
+def _add_norm_linear_case(rows, mode, n, shuffle_chunks=False):
+    """(out, r, out_ref, r_ref) of `all_reduce_add_norm_linear` against the add
+    epilogue and an XLA full-K f32 dot of its normed rows. `shuffle_chunks`
+    feeds the kernel a weight whose first two LIN_KT-row chunks are swapped."""
+    eps = 1e-6
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    rng, x, res, w = _streamed_epilogue_case(rows, seed=17)
+    w_lin = jnp.asarray(rng.standard_normal((H, n)) / np.sqrt(H), jnp.bfloat16)
+    w_kernel = w_lin
+    if shuffle_chunks:
+        k = rh.LIN_KT
+        w_kernel = jnp.concatenate([w_lin[k:2 * k], w_lin[:k], w_lin[2 * k:]])
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+
+    def fn(x_, r, res_, w_, wk, wl):
+        out, rr = rh.all_reduce_add_norm_linear(x_, res_, w_, wk, r, tab, eps, mode, 2)
+        normed, rr_ref = rh.all_reduce_add_norm(x_, res_, w_, r, tab, eps, mode, 2)
+        ref = jnp.dot(normed, wl, preferred_element_type=jnp.float32)
+        return out, rr, ref.astype(jnp.bfloat16), rr_ref
+
+    f = jax.jit(jax.shard_map(fn, mesh=mesh,
+                              in_specs=(P("x"), P("x"), P(), P(), P(), P()),
+                              out_specs=(P("x"),) * 4, check_vma=False))
+    return tuple(np.asarray(a.astype(jnp.float32))
+                 for a in f(x, _ranks(), res, w, w_kernel, w_lin))
+
+
+@pytest.mark.parametrize("rows,mode,n", [(8, "bf16", 1280), (16, "f32", 1280),
+                                         (64, "bf16", 256)])
+def test_rh_add_norm_linear(interpret, rows, mode, n):
+    """r is bitwise the add epilogue's; out matches an XLA full-K f32 dot of the
+    epilogue's normed rows within one bf16 rounding."""
+    out, rr, ref, rr_ref = _add_norm_linear_case(rows, mode, n)
+    np.testing.assert_array_equal(rr, rr_ref)
+    ulp = np.maximum(np.abs(ref), 2.0**-100) * 2.0**-7
+    assert np.all(np.abs(out - ref) <= ulp)
+
+
+def test_rh_add_norm_linear_misplaced_chunk_is_caught(interpret):
+    """A weight whose row chunks land in the wrong place fails the check above."""
+    out, _, ref, _ = _add_norm_linear_case(16, "f32", 256, shuffle_chunks=True)
+    ulp = np.maximum(np.abs(ref), 2.0**-100) * 2.0**-7
+    assert np.any(np.abs(out - ref) > ulp)
+
+
+def test_rh_add_norm_linear_gate():
+    """Shapes the kernel takes: multiples of 8 rows within its VMEM, a hidden of
+    whole LIN_KT chunks, 128-lane outputs."""
+    assert rh.linear_fits(8, H, 1280) and rh.linear_fits(320, H, 1280)
+    assert not rh.linear_fits(320, H, 1280, "f32")
+    assert not rh.linear_fits(512, H, 1280)
+    assert not rh.linear_fits(128, H, 1300)
+    assert not rh.linear_fits(128, H + 128, 1280)
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    x = jnp.zeros((128, H), jnp.bfloat16)
+    with pytest.raises(ValueError):
+        rh.all_reduce_add_norm_linear(x, x, jnp.ones((H,), jnp.float32),
+                                      jnp.zeros((H, 1280), jnp.bfloat16),
+                                      jnp.zeros((1,), jnp.int32), tab, 1e-6, "i8")
+
+
+@pytest.mark.parametrize("mode", rh.Q_MODES)
+@pytest.mark.parametrize("rows,nparts", [(64, 2), (160, 2), (128, 1)])
+def test_rh_int8_add_epilogues(interpret, mode, rows, nparts):
+    """The int8 modes' epilogues: r is bitwise res + the all-reduce on every
+    core; the inverse RMS within f32 summation order of the XLA formula;
+    normed within 1 bf16 ulp of it on the same r."""
+    eps = 1e-6
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    parts = _random_parts(rows, H, seed=rows + 3)
+    rng = np.random.default_rng(rows)
+    res = jnp.asarray(4 * rng.standard_normal((rows, H)), jnp.bfloat16)
+    w = jnp.asarray(1 + 0.1 * rng.standard_normal((H,)), jnp.float32)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    qmin = rh.QSCALE_GROUP_ROWS * 4
+
+    def fn(x, r, res_, w_):
+        normed, rr = rh.all_reduce_add_norm(x, res_, w_, r, tab, eps, mode, nparts, qmin)
+        rs, inv = rh.all_reduce_add_stats(x, res_, r, tab, eps, mode, nparts, qmin)
+        y = rh.all_reduce(x, r, tab, mode, nparts, q_group_min_rows=qmin)
+        rn, rr_ref = _add_norm_ref(y, res_, w_, eps)
+        rf = rr_ref.astype(jnp.float32)
+        inv_ref = lax.rsqrt(jnp.mean(rf * rf, -1) + eps)
+        return normed, rr, rs, inv, rn, rr_ref, inv_ref
+
+    f = jax.jit(jax.shard_map(fn, mesh=mesh, in_specs=(P("x"), P("x"), P(), P()),
+                              out_specs=(P("x"),) * 7, check_vma=False))
+    x = jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16)
+    normed, rr, rs, inv, rn, rr_ref, inv_ref = (
+        np.asarray(a.astype(jnp.float32)) for a in f(x, _ranks(), res, w))
+    np.testing.assert_array_equal(rr, rr_ref)
+    np.testing.assert_array_equal(rs, rr_ref)
+    np.testing.assert_allclose(inv, inv_ref, rtol=1e-5)
+    ulp = np.maximum(np.abs(rn), 2.0**-100) * 2.0**-7
+    assert np.all(np.abs(normed - rn) <= ulp)
+    # Every core holds the same r (the all-reduce's bits are core-independent).
+    per_core = rr.reshape(N, rows, H)
+    for i in range(1, N):
+        np.testing.assert_array_equal(per_core[i], per_core[0])
+
+
+def _proj_operands(rows, k_in, seed):
+    rng = np.random.default_rng(seed)
+    a = jnp.asarray(rng.standard_normal((N * rows, k_in)), jnp.bfloat16)
+    wo = jnp.asarray(rng.standard_normal((N * k_in, H)) * 4, jnp.float8_e4m3fn)
+    so = jnp.asarray(2.0 ** rng.integers(-8, -4, (N * H,)), jnp.bfloat16)
+    return a, wo, so
+
+
+def _widen_ref(a, wo, so):
+    """models/minimax_m3/kernels/e4m3_dot.py `widen_matmul`'s math, block by block."""
+    cols = rh.PROJ_COLS
+    out = [(jnp.dot(a, wo[:, c:c + cols].astype(jnp.bfloat16),
+                    preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+            * so[c:c + cols].reshape(1, cols)) for c in range(0, wo.shape[1], cols)]
+    return jnp.concatenate(out, axis=1)
+
+
+@pytest.mark.parametrize("mode", rh.Q_MODES)
+@pytest.mark.parametrize("rows,nparts,k_in",
+                         [(128, 2, 1024), (192, 1, 256), (160, 2, 1024)])
+def test_rh_int8_proj_add_norm_is_unfused_bits(interpret, mode, rows, nparts, k_in):
+    """The projection prologue gives the bits of the projection followed by
+    the unfused int8 all-reduce + add + norm, on every core (o_proj per rank:
+    a different weight and scale on each core)."""
+    eps = 1e-6
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    a, wo, so = _proj_operands(rows, k_in, rows + k_in)
+    rng = np.random.default_rng(rows + 1)
+    res = jnp.asarray(4 * rng.standard_normal((rows, H)), jnp.bfloat16)
+    w = jnp.asarray(1 + 0.1 * rng.standard_normal((H,)), jnp.float32)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    qmin = rh.QSCALE_GROUP_ROWS * 4
+    assert rh.proj_supported(rows, H, k_in, mode, qmin)
+
+    def fn(a_, wo_, so_, r, res_, w_):
+        got = rh.all_reduce_proj_add_norm(a_, wo_, so_, res_, w_, r, tab, eps, mode,
+                                          nparts, qmin)
+        want = rh.all_reduce_add_norm(_widen_ref(a_, wo_, so_), res_, w_, r, tab, eps,
+                                      mode, nparts, qmin)
+        return (*got, *want)
+
+    f = jax.jit(jax.shard_map(fn, mesh=mesh,
+                              in_specs=(P("x"), P("x"), P("x"), P("x"), P(), P()),
+                              out_specs=(P("x"),) * 4, check_vma=False))
+    n_got, r_got, n_want, r_want = (np.asarray(v.astype(jnp.float32))
+                                    for v in f(a, wo, so, _ranks(), res, w))
+    np.testing.assert_array_equal(r_got, r_want)
+    np.testing.assert_array_equal(n_got, n_want)
+    assert np.isfinite(n_got).all() and np.abs(r_got - np.asarray(
+        jnp.tile(res, (N, 1)).astype(jnp.float32))).max() > 0
+    for i in range(1, N):
+        np.testing.assert_array_equal(r_got.reshape(N, rows, H)[i],
+                                      r_got.reshape(N, rows, H)[0])
+
+
+def test_rh_int8_proj_scale_mutation_is_caught(interpret):
+    """The bitwise check sees a prologue fed the wrong column scales (every
+    block taking the first block's)."""
+    rows, k_in = 64, 256
+    tab = rh.layout_table(_devices(ORDERS[0]))
+    a, wo, so = _proj_operands(rows, k_in, 5)
+    res = jnp.zeros((rows, H), jnp.bfloat16)
+    w = jnp.ones((H,), jnp.float32)
+    f = _shard(lambda a_, wo_, so_, r: rh.all_reduce_proj_add_norm(
+        a_, wo_, so_, res, w, r, tab, 1e-6, "i8", 2)[1], 4)
+    good = np.asarray(f(a, wo, so, _ranks()).astype(jnp.float32))
+    first = so.reshape(N, H)[:, :rh.PROJ_COLS]
+    bad_so = jnp.tile(first, (1, H // rh.PROJ_COLS)).reshape(-1)
+    bad = np.asarray(f(a, wo, bad_so, _ranks()).astype(jnp.float32))
+    assert not np.array_equal(good, bad)
+
+
+@pytest.mark.parametrize("mode", rh.Q_MODES)
+@pytest.mark.parametrize("rows,nparts,n_out",
+                         [(128, 2, 1536), (160, 2, 256), (192, 1, 512)])
+def test_rh_int8_add_norm_proj(interpret, mode, rows, nparts, n_out):
+    """The stats epilogue's projection: r bitwise as all_reduce_add_stats; q
+    within f32 summation order of its own formula (bf16(r * g) projected,
+    times the inverse RMS), and as close to the exact (f32) projection of
+    the normalized rows as the separate normalize-then-project
+    (`widen_norm_matmul`'s math) is. (The cores' inverse RMS differ in their
+    last bits, as all_reduce_add_stats' do: each sums its own half first.)"""
+    eps = 1e-6
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    parts = _random_parts(rows, H, seed=rows + 11)
+    rng = np.random.default_rng(rows + 2)
+    res = jnp.asarray(4 * rng.standard_normal((rows, H)), jnp.bfloat16)
+    g = jnp.asarray(1 + 0.1 * rng.standard_normal((H,)), jnp.float32)
+    wq = jnp.asarray(rng.standard_normal((H, n_out)) * 4, jnp.float8_e4m3fn)
+    sq = jnp.asarray(2.0 ** rng.integers(-9, -6, (n_out,)), jnp.bfloat16)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    qmin = rh.QSCALE_GROUP_ROWS * 4
+    assert rh.stats_proj_supported(rows, H, n_out, mode, qmin)
+
+    def fn(x, r, res_, g_, wq_, sq_):
+        q, rr = rh.all_reduce_add_norm_proj(x, res_, g_, wq_, sq_, r, tab, eps, mode,
+                                            nparts, qmin)
+        rs, inv = rh.all_reduce_add_stats(x, res_, r, tab, eps, mode, nparts, qmin)
+        w16 = wq_.astype(jnp.bfloat16)
+        xg = (rs.astype(jnp.float32) * g_).astype(jnp.bfloat16)
+        own = (jnp.dot(xg, w16, preferred_element_type=jnp.float32)
+               * inv[:, None]).astype(jnp.bfloat16) * sq_
+        xn = (rs.astype(jnp.float32) * inv[:, None] * g_).astype(jnp.bfloat16)
+        sep = jnp.dot(xn, w16, preferred_element_type=jnp.float32).astype(
+            jnp.bfloat16) * sq_
+        xf = rs.astype(jnp.float32) * inv[:, None] * g_
+        exact = jnp.dot(xf, wq_.astype(jnp.float32), precision="highest") * sq_.astype(
+            jnp.float32)
+        return q, rr, rs, own, sep, exact
+
+    specs = (P("x"), P("x"), P(), P(), P(), P())
+    f = jax.jit(jax.shard_map(fn, mesh=mesh, in_specs=specs, out_specs=(P("x"),) * 6,
+                              check_vma=False))
+    x = jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16)
+    q, rr, rs, own, sep, exact = (np.asarray(a.astype(jnp.float32))
+                                  for a in f(x, _ranks(), res, g, wq, sq))
+    np.testing.assert_array_equal(rr, rs)
+    np.testing.assert_allclose(q, own, rtol=2.0**-6, atol=np.abs(own).max() * 2.0**-12)
+    err_q = np.linalg.norm(q - exact) / np.linalg.norm(exact)
+    err_sep = np.linalg.norm(sep - exact) / np.linalg.norm(exact)
+    assert err_q <= 1.25 * err_sep, (err_q, err_sep)
+
+
+def test_rh_int8_add_stats_refuses_other_rows():
+    tab = rh.layout_table(_devices(ORDERS[0]))
+    x = jnp.zeros((96, H), jnp.bfloat16)
+    with pytest.raises(ValueError):
+        rh.all_reduce_add_stats(x, x, jnp.zeros((1,), jnp.int32), tab, 1e-6, "i8", 2)
+
+
 @pytest.mark.parametrize("kind,rows", [("flat", 96), ("f32", 16), ("bf16", 16), ("i8", 64),
-                                       ("i8rs", 64)])
+                                       ("i8rs", 64), ("i8_norm", 64), ("i8_stats", 64),
+                                       ("i8_proj", 64), ("i8_stats_proj", 64)])
 def test_no_races(monkeypatch, kind, rows):
     """Interpret-mode race detection over the 8 cores' DMAs and buffers."""
     if len(jax.devices()) < N:
@@ -373,7 +688,30 @@ def test_no_races(monkeypatch, kind, rows):
     flat._call.cache_clear()
     try:
         parts = _random_parts(rows, H, seed=2)
-        out = _run_flat(parts, 0) if kind == "flat" else _run_rh(parts, ORDERS[1], kind, 2)
+        if kind == "flat":
+            out = _run_flat(parts, 0)
+        elif kind == "i8_stats_proj":
+            tab = rh.layout_table(_devices(ORDERS[1]))
+            res = jnp.ones((rows, H), jnp.bfloat16)
+            g = jnp.ones((H,), jnp.float32)
+            wq = jnp.ones((H, 256), jnp.float8_e4m3fn)
+            sq = jnp.ones((256,), jnp.bfloat16)
+            fn = _shard(lambda x, r: rh.all_reduce_add_norm_proj(
+                x, res, g, wq, sq, r, tab, 1e-6, "i8", 2)[0], 2)
+            out = np.asarray(fn(jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16),
+                                _ranks()).astype(jnp.float32))
+        elif kind == "i8_proj":
+            tab = rh.layout_table(_devices(ORDERS[1]))
+            a, wo, so = _proj_operands(rows, 256, 3)
+            res = jnp.ones((rows, H), jnp.bfloat16)
+            w = jnp.ones((H,), jnp.float32)
+            fn = _shard(lambda a_, wo_, so_, r: rh.all_reduce_proj_add_norm(
+                a_, wo_, so_, res, w, r, tab, 1e-6, "i8", 2)[1], 4)
+            out = np.asarray(fn(a, wo, so, _ranks()).astype(jnp.float32))
+        elif kind.startswith("i8_"):
+            out = _run_rh_epilogue(parts, ORDERS[1], kind[3:], 2)
+        else:
+            out = _run_rh(parts, ORDERS[1], kind, 2)
         assert np.isfinite(out).all()
         assert not ip.races.races_found
     finally:

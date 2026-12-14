@@ -37,6 +37,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -59,7 +60,7 @@ from vllm.transformers_utils.configs.minimax_m3 import MiniMaxM3TextConfig
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed import pallas_all_reduce
-from vllm_torchtpu.layers.adapter import cp_draft_attention
+from vllm_torchtpu.layers.adapter import cp_draft_attention, lm_head_stream
 from vllm_torchtpu.layers.core.quant_methods import get_tpu_quant_method
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import norm_hoist
@@ -135,8 +136,11 @@ class MiniMaxM3DSparkAttention(DFlashQwen3Attention):
     """Full GQA attention with Gemma q/k norms and partial NeoX RoPE.
 
     The inherited forward (qkv -> per-head norms -> RoPE -> attention ->
-    o_proj) applies unchanged once the norms are Gemma ones.
+    o_proj) applies once the norms are Gemma ones; `forward` repeats its steps
+    after the projection for a qkv computed elsewhere.
     """
+
+    v_scale = None
 
     def __init__(
         self,
@@ -171,8 +175,31 @@ class MiniMaxM3DSparkAttention(DFlashQwen3Attention):
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor | None,
+        qkv: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """The inherited forward; with ``qkv`` (this rank's qkv_proj columns,
+        TPU_DSPARK_DRAFT_AR_QKV) the steps of `DFlashQwen3Attention.forward`
+        after its projection, which this must follow."""
+        if qkv is None:
+            return super().forward(positions, hidden_states)
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        q = _per_head_norm(q, self.q_norm, self.head_dim)
+        k = _per_head_norm(k, self.k_norm, self.head_dim)
+        q, k = self.rotary_emb(positions, q, k)
+        if self.v_scale is not None:
+            v = v * self.v_scale
+        output, _ = self.o_proj(self.attn(q, k, v))
+        return output
+
 
 class MiniMaxM3DSparkDecoderLayer(DFlashQwen3DecoderLayer):
+    _ar_mlp_op = None
+    _ar_qkv_op = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -206,6 +233,35 @@ class MiniMaxM3DSparkDecoderLayer(DFlashQwen3DecoderLayer):
         self.input_layernorm = GemmaRMSNorm(hidden_size, eps=eps)
         self.post_attention_layernorm = GemmaRMSNorm(hidden_size, eps=eps)
 
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        op = self._ar_mlp_op
+        if op is None:
+            return super().forward(positions, hidden_states, residual)
+        # TPU_DSPARK_DRAFT_AR_MLP (`dspark_ar_mlp.arm`): o_proj leaves its TP
+        # partial; one op reduces it and runs the residual add, the
+        # post-attention norm and the MLP, whose partial is reduced here.
+        if residual is not None:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        else:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        partial = self.self_attn(positions=positions, hidden_states=hidden_states)
+        # The MLP's flipped bf16 [in, out] weights (checked at arm).
+        y, residual = op(
+            partial,
+            residual,
+            self._ar_mlp_norm_w,
+            self.mlp.gate_up_proj.weight,
+            self.mlp.down_proj.weight,
+            self._mesh_rank,
+        )
+        return tensor_model_parallel_all_reduce(y), residual
+
 
 def _flipped_weight(linear: nn.Module, dtype: torch.dtype) -> torch.Tensor | None:
     """The ``[n_in, n_out]`` weight of a bias-free linear whose apply is a
@@ -223,14 +279,26 @@ def _flipped_weight(linear: nn.Module, dtype: torch.dtype) -> torch.Tensor | Non
     return linear.weight
 
 
-def _column_parallel(linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
+def _column_parallel(
+    linear: nn.Module, x: torch.Tensor, gather=None, rank=None
+) -> torch.Tensor:
     """``linear(x)`` for a TP-replicated linear: each rank computes 1/tp of the
-    output columns, reading 1/tp of the weight, then the ranks all-gather."""
+    output columns, reading 1/tp of the weight, then the ranks all-gather.
+    ``gather``: a `dspark_context_gather.ContextGather` (``rank``: its mesh
+    index tensor); where it applies, each rank computes the chunk it owns and
+    the RH all-gather assembles them."""
     weight = _flipped_weight(linear, x.dtype)
     tp = get_tensor_model_parallel_world_size()
     if weight is None or tp == 1 or weight.shape[1] % tp:
         return linear(x)
     cols = weight.shape[1] // tp
+    if (
+        gather is not None
+        and x.dtype == torch.bfloat16
+        and gather.applies(x.shape[0], cols)
+    ):
+        start = gather.chunk * cols
+        return gather.op(torch.matmul(x, weight[:, start : start + cols]), rank)
     start = get_tensor_model_parallel_rank() * cols
     part = torch.matmul(x, weight[:, start : start + cols])
     # Compiled per shape (dynamic=False): `tp_all_gather` picks the Pallas
@@ -253,6 +321,7 @@ def _context_kv(attn: nn.Module, context: torch.Tensor):
 
 class MiniMaxM3DSparkModel(Qwen3DSparkModel):
     decoder_layer_cls = MiniMaxM3DSparkDecoderLayer
+    _mesh_rank = None
 
     def __init__(
         self,
@@ -275,6 +344,8 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
         # `prepare_draft_kv_write` when each is a plain matrix: one matmul for
         # all layers' context K/V.
         self.register_buffer("context_kv_weight", None, persistent=False)
+        # TPU_DSPARK_CONTEXT_RH_GATHER (`dspark_context_gather.arm`).
+        self.context_gather = None
 
     def forward(self, *args, **kwargs):
         """The DSpark backbone forward with every all-reduce in it (the
@@ -283,9 +354,46 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
         the target may take, so the draft keeps the precision it ships in."""
         prev = pallas_all_reduce.enter_draft_scope()
         try:
-            return super().forward(*args, **kwargs)
+            if self.layers[-1]._ar_qkv_op is None:
+                return super().forward(*args, **kwargs)
+            return self._forward_ar_fused(*args, **kwargs)
         finally:
             pallas_all_reduce.exit_draft_scope(prev)
+
+    def _forward_ar_fused(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        input_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """The backbone with TPU_DSPARK_DRAFT_AR_MLP and _AR_QKV armed
+        (`dspark_ar_mlp`): each layer's MLP partial is reduced by the next
+        layer's qkv op (all-reduce, residual add, input norm, qkv_proj), the
+        last one here before the final norm."""
+        hidden = (
+            self.embed_input_ids(input_ids) if input_embeds is None else input_embeds
+        )
+        residual, partial = hidden, None
+        for layer in self.layers:
+            attn, rank = layer.self_attn, layer._mesh_rank
+            if partial is None:
+                out = attn(positions, layer.input_layernorm(hidden))
+            else:
+                # The flipped bf16 [hidden, n] qkv_proj weight (checked at arm).
+                qkv, residual = layer._ar_qkv_op(
+                    partial, residual, layer._ar_qkv_norm_w, attn.qkv_proj.weight, rank
+                )
+                out = attn(positions, None, qkv=qkv)
+            partial, residual = layer._ar_mlp_op(
+                out,
+                residual,
+                layer._ar_mlp_norm_w,
+                layer.mlp.gate_up_proj.weight,
+                layer.mlp.down_proj.weight,
+                rank,
+            )
+        hidden, _ = self.norm(tensor_model_parallel_all_reduce(partial), residual)
+        return hidden
 
     def prepare_draft_kv_write(self) -> None:
         """With TPU_MINIMAX_M3_DSPARK_ONE_KV_WRITE, build the all-layer sharded
@@ -388,7 +496,14 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
         if target_hidden_states.shape[0] == positions.shape[0]:
             # fc's weight is replicated on every TP rank (360 MiB): split its
             # columns over the ranks rather than read it whole on each.
-            context = self.hidden_norm(_column_parallel(self.fc, target_hidden_states))
+            context = self.hidden_norm(
+                _column_parallel(
+                    self.fc,
+                    target_hidden_states,
+                    self.context_gather,
+                    self._mesh_rank,
+                )
+            )
         else:
             # This rank's rows of the aux states (the target's sequence-
             # parallel steps, `aux_hidden_state_rows`): project and norm them
@@ -591,6 +706,26 @@ class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         and each row's anchor id, equal to k steps of markov_argmax_shard."""
         assert self._fused_markov is not None
         return self._fused_markov.draft(logits_3d, prev)
+
+    def markov_draft_fused_hidden(
+        self, hidden_rows: torch.Tensor, prev: torch.Tensor
+    ) -> torch.Tensor | None:
+        """`markov_draft_fused` of ``compute_draft_logits_shard(hidden_rows)``
+        (request-major ``[rows * k, hidden]``) with the LM head fused into the
+        Markov op, or None when the head is not on the streaming kernel for
+        this many rows (TPU_LM_HEAD_STREAM)."""
+        head, fused = self.lm_head, self._fused_markov
+        method = head.quant_method
+        if (
+            fused is None
+            or fused.head_op is None
+            or not isinstance(method, lm_head_stream.StreamLMHeadMethod)
+            or head.bias is not None
+            or method.block(hidden_rows.shape[0], hidden_rows, head.weight) is None
+            or fused.head_block(hidden_rows) is None
+        ):
+            return None
+        return self._fused_markov.draft_from_hidden(hidden_rows, head.weight, prev)
 
     def compute_draft_logits_shard(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This rank's vocab shard of ``compute_draft_logits`` (pad columns

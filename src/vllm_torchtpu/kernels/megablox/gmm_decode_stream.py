@@ -163,7 +163,7 @@ class _Fold(NamedTuple):
     wt_ref: object  # VMEM [topk, Tp] out dtype: routing weights, 0 if not local
     buf_ref: object  # VMEM [K1 / chunk, rcap + MCAP, chunk]: one window's lhs rows, then out rows
     comb_ref: object  # VMEM [Tp, rcap] out dtype: combine matrix
-    ost_ref: object  # VMEM [2, T, ACT] out dtype: output column stage
+    ost_ref: object  # VMEM [1 or 2, T, ACT] out dtype: output column stage (see _fold_combine)
     rcap: int
     # "+"-joined items of TPU_MOE_DECODE_STREAM_FOLD_OVERLAP (see _fold_prep)
     overlap: str = ""
@@ -277,9 +277,10 @@ def _stream(
 
     def chunk_copies(t, w1_side: bool):
         """The weight and scale copies of chunk t from rhs1 or rhs2."""
-        slot = t % slots
-        c = t % ce
-        e = ent_ref[0, t // ce]
+        return slot_copies(t % slots, t % ce, w1_side, ent_ref[0, t // ce])
+
+    def slot_copies(slot, c, w1_side: bool, e):
+        """The copies of group e's chunk c (of its ce) into ring slot `slot`."""
         if w1_side:
             w_hbm, s_hbm, r = w1_hbm, s1_hbm, jnp.where(c < c1, c, 0)
         else:
@@ -336,6 +337,13 @@ def _stream(
         xs = jnp.where(is_w2, h_slot, j % 2)
         ai = is_w2.astype(jnp.int32)
         bf16 = bf16_from is not None and mb >= bf16_from
+        # Fold, fp8 feed: the tile starts at the entry's first row, so an
+        # entry takes the bucket of its own rows, not of its 16-row slab span.
+        # Rows are read and written through an aligned window one slab longer,
+        # rotated by the entry's offset in its first slab.
+        shifted = fold is not None and not bf16
+        off = m_off - a
+        win = mb + _SUB
 
         @pl.when(cc == 0)
         def _():
@@ -344,9 +352,13 @@ def _stream(
         if fold is None:
             x = x_ref[xs, cc, 0:mb, :]
         else:  # gate_up reads the entry's rows in place in the routed buffer
-            x = jnp.where(
-                is_w2, x_ref[h_slot, cc, 0:mb, :], fold.buf_ref[cc, pl.ds(a, mb), :]
-            )
+            if shifted:
+                rows_in = fold.buf_ref[cc, pl.ds(a, win), :].astype(jnp.float32)
+                rows_in = pltpu.roll(rows_in, (win - off) % win, 0)[:mb]
+                rows_in = rows_in.astype(fold.buf_ref.dtype)
+            else:
+                rows_in = fold.buf_ref[cc, pl.ds(a, mb), :]
+            x = jnp.where(is_w2, x_ref[h_slot, cc, 0:mb, :], rows_in)
         w_slot = w_ref.at[slot]
         s_slot = s_ref.at[slot]
         w_all = w_slot[...] if w_load == "full" else None
@@ -398,12 +410,17 @@ def _stream(
         def _():
             # The entry's out rows replace its lhs rows in the routed buffer;
             # the slab's other rows (other entries') are kept.
-            i = lax.broadcasted_iota(jnp.int32, (mb, act_cols), 0)
-            mine = jnp.logical_and(i >= m_off - a, i < m_off - a + rows)
+            span = win if shifted else mb
+            i = lax.broadcasted_iota(jnp.int32, (span, act_cols), 0)
+            mine = jnp.logical_and(i >= off, i < off + rows)
             for c0 in range(0, n, act_cols):
                 xi, lo = divmod(c0, chunk)
-                idx = (xi, pl.ds(a, mb), pl.ds(lo, act_cols))
-                y = a_ref[1, 0:mb, c0 : c0 + act_cols].astype(fold.buf_ref.dtype)
+                idx = (xi, pl.ds(a, span), pl.ds(lo, act_cols))
+                y = a_ref[1, 0:mb, c0 : c0 + act_cols]
+                if shifted:
+                    y = jnp.concatenate([y, jnp.zeros((_SUB, act_cols), y.dtype)])
+                    y = pltpu.roll(y, off, 0)
+                y = y.astype(fold.buf_ref.dtype)
                 fold.buf_ref[idx] = jnp.where(mine, y, fold.buf_ref[idx])
 
         @pl.when(c == ce - 1 if fold is None else False)
@@ -461,15 +478,40 @@ def _stream(
         _, m_off, rows, a = ent(j)
         need = m_off - a + rows
         bidx = sum((need > b).astype(jnp.int32) for b in buckets[:-1])
+        if fold is not None:
+            # fp8-fed tiles start at the entry's first row (see compute); the
+            # bf16-fed bucket keeps the slab-start tiling (its feed and split).
+            rbidx = sum((rows > b).astype(jnp.int32) for b in buckets[:-1])
+            fp8_max = max(
+                (b for b in buckets if bf16_from is None or b < bf16_from), default=0
+            )
+            fp8 = need <= fp8_max
+            bidx = jnp.where(fp8, rbidx, bidx)
         if len(buckets) == 1:
             branches[0](t)
         else:
             lax.switch(bidx, branches, t)
         return carry
 
-    def run_stream(num_ent, prologue=None):
+    def run_stream(num_ent, prologue=None, lead=None):
+        """``lead``: (live, group, copies) of a chunk 0 already in flight
+        (fold), used when that group is this stream's first entry."""
         num_chunks = num_ent * ce
-        for i in range(slots - 1):
+        if lead is not None:
+            live, group, copies = lead
+            hit = jnp.logical_and(live, ent_ref[0, 0] == group)
+
+            # A miss needs a group offset whose groups fill window 0's first rows.
+            @pl.when(jnp.logical_and(live, jnp.logical_not(hit)))
+            def _():
+                for cp in copies():
+                    cp.wait()
+
+            @pl.when(jnp.logical_not(hit))
+            def _():
+                start_chunk(0)
+
+        for i in range(0 if lead is None else 1, slots - 1):
 
             @pl.when(i < num_chunks)
             def _():
@@ -497,6 +539,32 @@ def _stream(
 
     windowed = fold.rcap < fold.rev_ref.shape[0] * fold.ost_ref.shape[1]
 
+    # The first hit group's first gate_up chunk goes out before the scalar
+    # entry scan: it is window 0's chunk 0, whose DMA the stream would
+    # otherwise start only after the scan and wait for in full.
+    def first_hit(g, best):
+        return jnp.where(
+            jnp.logical_and(best == num_groups, gs_ref[group_offset + g] > 0), g, best
+        )
+
+    # Straight-line scalar code for the decode-sized expert counts.
+    lead_group = lax.fori_loop(
+        0, num_groups, first_hit, jnp.int32(num_groups), unroll=num_groups <= 32
+    )
+    lead_on = lead_group < num_groups
+
+    def lead_copies():
+        return slot_copies(0, 0, True, jnp.minimum(lead_group, num_groups - 1))
+
+    @pl.when(lead_on)
+    def _():
+        for cp in lead_copies():
+            cp.start()
+
+    def drain_lead():
+        for cp in lead_copies():
+            cp.wait()
+
     def fold_window(w):
         """Routed rows [w * rcap, (w + 1) * rcap): gather, stream, combine
         (added to the earlier windows' output from window 1 on). ``w`` is 0
@@ -505,8 +573,9 @@ def _stream(
         w_lo = pl.multiple_of(w * fold.rcap, _SLOT_BLOCK) if windowed else 0
         later = w > 0 if windowed else False
         num_ent = scan_entries(w_lo, w_lo + fold.rcap) if windowed else scan_entries()
-        ahead = jnp.logical_not(later) if windowed else True
-        ahead = ahead if "hid" in fold.overlap else False
+        first = jnp.logical_not(later) if windowed else True
+        ahead = first if "hid" in fold.overlap else False
+        lead_live = jnp.logical_and(first, lead_on)
 
         @pl.when(num_ent > 0)
         def _():
@@ -523,10 +592,11 @@ def _stream(
                 _fold_prep(fold, gathered=True, w_lo=w_lo)
                 _fold_gather(fold, x_ref.at[h_slot], xsem.at[0], chunk, w_lo, ahead)
 
-            run_stream(num_ent, prologue)
+            run_stream(num_ent, prologue, (lead_live, lead_group, lead_copies))
 
         @pl.when(num_ent == 0)
         def _():
+            _when(lead_live, drain_lead)
             _fold_prep(fold, gathered=False, w_lo=w_lo)
 
         cols = math.gcd(chunk, _ACT_COLS)
@@ -576,6 +646,11 @@ def _fold_caps(rcap: int) -> list[int]:
         cap *= 2
     caps.append(rcap)
     return caps
+
+
+def _fold_in_place(num_tokens: int, buf_rows: int) -> bool:
+    """Whether the combine writes its output rows into the routed buffer."""
+    return num_tokens <= buf_rows
 
 
 def _fold_valid(fold: _Fold, w_lo) -> jax.Array:
@@ -697,13 +772,26 @@ def _fold_gather(
 def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int, w_lo=0) -> None:
     """out[t] = sum_k w[t, k] * routed[rev[t, k]] over the valid prefix, as
     bounded_onehot_combine computes it (same one-hot matrix, same contraction
-    length, f32 accumulation), from the routed rows in VMEM."""
+    length, f32 accumulation), from the routed rows in VMEM.
+
+    When the buffer holds T rows, each column block's output rows replace the
+    routed rows it read (the first T rows of its columns, which no other
+    block reads), and each k-slice leaves in one copy once its blocks are
+    done: a few copies all in flight. Otherwise each block goes out through
+    the double-buffered output stage."""
     buf, comb, ost = fold.buf_ref, fold.comb_ref, fold.ost_ref
     num_tokens, n = out_hbm.shape
     valid = _fold_valid(fold, w_lo)
     caps = _fold_caps(fold.rcap)
+    in_place = _fold_in_place(num_tokens, buf.shape[1])
 
     def out_copy(ci):
+        if in_place:
+            return pltpu.make_async_copy(
+                buf.at[ci, pl.ds(0, num_tokens)],
+                out_hbm.at[:, pl.ds(ci * chunk, chunk)],
+                osem.at[0],
+            )
         return pltpu.make_async_copy(
             ost.at[ci % 2], out_hbm.at[:, pl.ds(ci * cols, cols)], osem.at[ci % 2]
         )
@@ -712,18 +800,29 @@ def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int, w_lo=0) -> 
         if "comb" not in fold.overlap:
             _fold_comb_build(fold, cap, w_lo)
         row = lax.broadcasted_iota(jnp.int32, (cap, cols), 0)
-        steps = n // cols
-        for ci in range(steps):
-            xi, lo = divmod(ci * cols, chunk)
+
+        def block(xi, lo):
             rows = buf[xi, 0:cap, lo : lo + cols]
             if "mask" not in fold.overlap:
                 # Rows past the valid prefix were never written.
                 rows = jnp.where(row < valid, rows, jnp.zeros_like(rows))
+            return jnp.dot(
+                comb[0:num_tokens, :cap], rows, preferred_element_type=jnp.float32
+            ).astype(buf.dtype)
+
+        if in_place:
+            for xi in range(buf.shape[0]):
+                for lo in range(0, chunk, cols):
+                    buf[xi, 0:num_tokens, lo : lo + cols] = block(xi, lo)
+                out_copy(xi).start()
+            for xi in range(buf.shape[0]):
+                out_copy(xi).wait()
+            return
+        steps = n // cols
+        for ci in range(steps):
             if ci >= 2:
                 out_copy(ci - 2).wait()
-            ost[ci % 2] = jnp.dot(
-                comb[0:num_tokens, :cap], rows, preferred_element_type=jnp.float32
-            ).astype(ost.dtype)
+            ost[ci % 2] = block(*divmod(ci * cols, chunk))
             out_copy(ci).start()
         for ci in range(max(0, steps - 2), steps):
             out_copy(ci).wait()
@@ -877,29 +976,35 @@ def fold_vmem_bytes(
     num_tokens, k1, f, n, chunk, slots, mcap, rcap, qb=_QB, scale_cols=None
 ) -> int:
     """VMEM of the folded kernel: h only in x, the routed-row buffer and the
-    combine matrix instead of the output rows, a 2 x [T, ACT] output stage."""
+    combine matrix instead of the output rows, a [T, ACT] output stage (two
+    when the combine cannot write in place)."""
     x = mcap * k1 * 2
     acc = 2 * mcap * n * 4
     buf = (rcap + mcap) * k1 * 2
     comb = _gmm.align_to(num_tokens, 128) * _gmm.align_to(rcap, 128) * 2
-    ost = 2 * num_tokens * math.gcd(chunk, _ACT_COLS) * 2
+    ost_slots = 1 if _fold_in_place(num_tokens, rcap + mcap) else 2
+    ost = ost_slots * num_tokens * math.gcd(chunk, _ACT_COLS) * 2
     w = slots * chunk * n
     s = slots * _gmm.align_to(chunk // qb, 8) * (scale_cols or n) * 4
     return x + acc + buf + comb + ost + w + s
 
 
-def fold_rcap(num_tokens, topk, k1, f, n, chunk, slots, max_rcap=0) -> int | None:
+def fold_rcap(
+    num_tokens, topk, k1, f, n, chunk, slots, max_rcap=0, pad_rows=False
+) -> int | None:
     """Routed rows the folded kernel keeps in VMEM: all T * topk if they fit,
     else the largest power-of-two multiple of 128 that does (one of the
     bounded combine's slot caps, so its contraction length is kept); a step
     with more valid rows takes the unfolded path. None if 128 rows do not fit
     or the shapes do not suit the fold (T in whole 16-row tiles, T * topk in
-    whole 128-row blocks)."""
+    whole 128-row blocks, or with ``pad_rows`` rounded up to them: rows past
+    T * topk are never valid)."""
     size_m = num_tokens * topk
     buckets, _ = plan(size_m, num_tokens)
     mcap = buckets[-1]
-    if num_tokens % _SUB or size_m % _SLOT_BLOCK or n != k1:
+    if num_tokens % _SUB or n != k1 or (size_m % _SLOT_BLOCK and not pad_rows):
         return None
+    size_m = _gmm.align_to(size_m, _SLOT_BLOCK)
     try:
         capacity = pltpu.get_tpu_info().vmem_capacity_bytes
     except ValueError:  # not a TPU (CPU tests)
@@ -965,7 +1070,9 @@ def gmm_decode_stream_fold(
     f = rhs2.shape[1]
     buckets, bf16_from = plan(size_m, num_tokens)
     mcap = buckets[-1]
-    assert num_tokens % _SUB == 0 and rcap % _SLOT_BLOCK == 0 and rcap <= size_m
+    assert num_tokens % _SUB == 0 and rcap % _SLOT_BLOCK == 0
+    assert slots >= 2  # the early first chunk is taken up in the ring prologue
+    assert rcap <= _gmm.align_to(size_m, _SLOT_BLOCK)
     # The combine matrix is built [Tp, rcap] from rev / weights on Tp lanes
     # (whole lane tiles for its transpose); tokens past T match no row.
     tp = _gmm.align_to(num_tokens, 128)
@@ -980,6 +1087,7 @@ def gmm_decode_stream_fold(
     )
     capacity = 64 << 20 if interpret else pltpu.get_tpu_info().vmem_capacity_bytes
     vmem_limit = min(int(capacity * 0.9), _gmm.align_to(need + _VMEM_MARGIN, 1 << 20))
+    ost_slots = 1 if _fold_in_place(num_tokens, rcap + mcap) else 2
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     kernel = functools.partial(
@@ -1022,7 +1130,7 @@ def gmm_decode_stream_fold(
                 pltpu.VMEM((2, mcap, n), jnp.float32),
                 pltpu.VMEM((k1 // chunk_rows, rcap + mcap, chunk_rows), dtype),
                 pltpu.VMEM((tp, rcap), dtype),
-                pltpu.VMEM((2, num_tokens, cols), dtype),
+                pltpu.VMEM((ost_slots, num_tokens, cols), dtype),
                 pltpu.VMEM((slots, chunk_rows, n), rhs1.dtype),
                 pltpu.VMEM((slots, chunk_rows // qb, s_cols), rhs1_scale.dtype),
                 pltpu.SMEM((3, max_ent), jnp.int32),

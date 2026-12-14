@@ -156,6 +156,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         step's shared selection dict (`MiniMaxM3SparseAttention.forward`);
         ``attn_rs`` (large steps, TPU_MINIMAX_M3_SP_MODE=attn) reduce-scatters
         the attention output instead of all-reducing it."""
+        num_tokens = hidden_states.shape[0]
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -168,12 +169,21 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 self.input_layernorm.weight,
                 self.input_layernorm.variance_epsilon,
             )
+        elif (
+            not attn_rs
+            and not mega_moe.applies(self, num_tokens)
+            and quant.widen_norm_applies(self.self_attn.qkv_proj, num_tokens)
+        ):
+            # TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: qkv_proj's kernel normalizes.
+            hidden_states, residual = quant.add_norm_deferred(
+                hidden_states, residual, self.input_layernorm
+            )
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
         if attn_rs:
             with self._layer_owned_reductions():
                 return self._attn_rs(positions, hidden_states, residual)
-        if mega_moe.applies(self, hidden_states.shape[0]):
+        if mega_moe.applies(self, num_tokens):
             # TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: o_proj all-reduce through the
             # MoE output in one kernel.
             return mega_moe.forward(self, positions, hidden_states, residual, index_reuse)
@@ -184,6 +194,85 @@ class MiniMaxM3DecoderLayer(nn.Module):
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
         return ffn(hidden_states), residual
+
+    def forward_ar_norm(
+        self,
+        positions: torch.Tensor,
+        partial: torch.Tensor,
+        residual: torch.Tensor | None,
+        index_reuse: dict | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The layer once `ar_norm.arm` armed it: ``partial`` is the previous
+        layer's FFN output before its TP all-reduce (the embedding, with
+        ``residual`` None, for the first layer), reduced with this layer's
+        residual add + input norm in one op. Returns this layer's FFN
+        partial, the residual, and the reduced residual-stream entry."""
+        op_stats, op_norm = self._ar_norm_ops
+        attn_kwargs = {}
+        if residual is None:
+            entry = residual = partial
+            hidden_states = self.input_layernorm(partial)
+        else:
+            # Both branches read their inputs in one order (shape_variants
+            # hands buckets between their traces).
+            weight = norm_hoist.gemma_weight(self.input_layernorm)
+            rank = self._mesh_rank
+            qkv_proj = self.self_attn.qkv_proj
+            if not quant.widen_norm_applies(qkv_proj, partial.shape[0]):
+                hidden_states, entry = op_norm(partial, residual, weight, rank)
+            elif self._ar_norm_qkv_op is not None:
+                # TPU_MINIMAX_M3_AR_NORM_QKV: qkv_proj's widening kernel runs
+                # in the all-reduce op, inside its call on the rows it takes.
+                qkv, entry = self._ar_norm_qkv_op(
+                    partial,
+                    residual,
+                    weight,
+                    sp_o_proj.local_weight(qkv_proj),
+                    qkv_proj.weight_scale,
+                    rank,
+                )
+                hidden_states, attn_kwargs = None, {"qkv": qkv}
+            else:
+                # TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: qkv_proj's kernel normalizes.
+                entry, inv_rms = op_stats(partial, residual, rank)
+                hidden_states = quant.NormedRows(entry, inv_rms, weight)
+            residual = entry
+        o_proj = self.self_attn.o_proj
+        # Only the row comparisons o_proj's own `apply` makes (arming checked
+        # the rest, without reading the weight here, before the heads): the
+        # op picks its kernel from the static rows; a guard of its own would
+        # cut a dynamically shaped trace's range (a prefill warmup's).
+        normed = None
+        if self._ar_norm_proj_op is not None and quant.widen_norm_applies(
+            o_proj, partial.shape[0]
+        ):
+            heads = self.self_attn(
+                positions, hidden_states, index_reuse, project=False, **attn_kwargs
+            )
+            if heads.dtype == torch.bfloat16:
+                # TPU_MINIMAX_M3_AR_NORM_O_PROJ: o_proj's widening op runs in
+                # the all-reduce op, inside its call on the rows it takes.
+                normed, residual = self._ar_norm_proj_op(
+                    heads,
+                    sp_o_proj.local_weight(o_proj),
+                    o_proj.weight_scale,
+                    residual,
+                    norm_hoist.gemma_weight(self.post_attention_layernorm),
+                    self._mesh_rank,
+                )
+            else:
+                attn, _ = o_proj(heads)
+        else:
+            attn = self.self_attn(positions, hidden_states, index_reuse, **attn_kwargs)
+        if normed is None:
+            normed, residual = op_norm(
+                attn,
+                residual,
+                norm_hoist.gemma_weight(self.post_attention_layernorm),
+                self._mesh_rank,
+            )
+        ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
+        return ffn(normed), residual, entry
 
     def forward_residual_ar(
         self,
@@ -643,6 +732,9 @@ def _gather_rows_e4m3(
 )
 class MiniMaxM3Model(nn.Module):
     sp_mode: str = "off"
+    residual_ar_armed: bool = False
+    ar_norm_armed: bool = False
+    index_reuse: bool = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -712,6 +804,8 @@ class MiniMaxM3Model(nn.Module):
         )
         # Set by residual_ar.arm: layers fuse their TP all-reduces.
         self.residual_ar_armed = False
+        # Set by ar_norm.arm: layers add + normalize in their TP all-reduces.
+        self.ar_norm_armed = False
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -802,6 +896,22 @@ class MiniMaxM3Model(nn.Module):
             if len(self.layers) in self.aux_hidden_state_layers:
                 aux_hidden_states.append(hidden_states + residual)
             hidden_states, _ = self.norm(hidden_states, residual)
+        elif self.ar_norm_armed and not sp_step:
+            # TPU_MINIMAX_M3_AR_NORM_MIN_ROWS / _MAX_ROWS (ar_norm.arm).
+            index_reuse = {} if self.index_reuse else None
+            partial, residual = inputs_embeds, None
+            for idx, layer in enumerate(self.layers):
+                partial, residual, entry = layer.forward_ar_norm(
+                    positions, partial, residual, index_reuse
+                )
+                if idx > 0 and idx in self.aux_hidden_state_layers:
+                    aux_hidden_states.append(entry)
+            _, op_norm = self._ar_norm_ops
+            hidden_states, residual = op_norm(
+                partial, residual, norm_hoist.gemma_weight(self.norm), self._mesh_rank
+            )
+            if len(self.layers) in self.aux_hidden_state_layers:
+                aux_hidden_states.append(residual)
         else:
             hidden_states, residual = inputs_embeds, None
             if sp_step:
@@ -913,6 +1023,9 @@ class MiniMaxM3Model(nn.Module):
 class MiniMaxM3SparseForCausalLM(nn.Module):
     """Text-only MiniMax M3; also serves the vision-language architecture."""
 
+    # Few-row logits calls (spec-decode verify, the DSpark draft that shares
+    # this head) stream the vocab shard (layers/adapter/lm_head_stream.py).
+    stream_lm_head = True
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj", "index_q_proj", "index_k_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -996,9 +1109,18 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         """Model-level post-load hook (vLLM calls it after the per-layer
-        quant finalize): TPU_MINIMAX_M3_NORM_WEIGHT_HOIST."""
+        quant finalize): TPU_MINIMAX_M3_NORM_WEIGHT_HOIST,
+        TPU_MINIMAX_M3_ROUTER_WEIGHT_BF16."""
         if envs.TPU_MINIMAX_M3_NORM_WEIGHT_HOIST:
             norm_hoist.hoist(self.model)
+        # Kernel A (`mega_moe`) reads the f32 router weight.
+        if (
+            envs.TPU_MINIMAX_M3_ROUTER_WEIGHT_BF16
+            and not envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS
+        ):
+            for module in self.model.modules():
+                if isinstance(module, MiniMaxM3MoE):
+                    module.store_router_weight_bf16()
 
     def compute_logits_shard(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This rank's vocab shard of ``compute_logits`` (pad columns

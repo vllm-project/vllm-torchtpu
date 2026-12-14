@@ -823,3 +823,122 @@ class TestMiniMaxM3AndPackedLayoutFingerprint:
         # Called for every raw pool plus the packed staging tensor.
         assert len(calls) == len(raw.pools) + 1
         assert calls[-1] == layout.staging_shape
+
+    def test_dma_packed_staging_fingerprint_and_rejections(self):
+        import torch
+
+        from vllm_torchtpu.offload.raiden_staging import (
+            STAGING_LANES,
+            layout_from_tensors,
+        )
+
+        raw_p = rpm.build_minimax_m3_pool_manifest(
+            named_kv_caches=minimax_m3_named_kv_caches(
+                num_blocks=8, num_layers=2, num_draft_layers=1
+            ),
+            raw_tensors=(),
+            block_size_tokens=128,
+        )
+        raw_d = rpm.build_minimax_m3_pool_manifest(
+            named_kv_caches=minimax_m3_named_kv_caches(
+                num_blocks=16, num_layers=2, num_draft_layers=1
+            ),
+            raw_tensors=(),
+            block_size_tokens=128,
+        )
+        layout_p = layout_from_tensors(
+            [raw_p.storages[p.storage_index] for p in raw_p.pools],
+            num_blocks=8,
+            rows=16,
+            dma=True,
+            wide=True,
+        )
+        layout_d = layout_from_tensors(
+            [raw_d.storages[p.storage_index] for p in raw_d.pools],
+            num_blocks=16,
+            rows=12,
+            dma=True,
+            wide=True,
+        )
+        assert layout_p.dma and layout_d.dma
+        assert len(layout_p.staging_shape) == 4
+
+        staging_p = torch.zeros(layout_p.staging_shape, dtype=torch.int8)
+        staging_d = torch.zeros(layout_d.staging_shape, dtype=torch.int8)
+        packed_p = rpm.build_packed_pool_manifest(
+            tag=rpm.TAG_MM3_PACKED,
+            layer_name="minimax_m3.packed_staging",
+            staging_tensor=staging_p.view(
+                16, layout_p.row_bytes // STAGING_LANES, STAGING_LANES
+            ),
+            staging_rows=16,
+            row_bytes=layout_p.row_bytes,
+        )
+        packed_d = rpm.build_packed_pool_manifest(
+            tag=rpm.TAG_MM3_PACKED,
+            layer_name="minimax_m3.packed_staging",
+            staging_tensor=staging_d.view(
+                12, layout_d.row_bytes // STAGING_LANES, STAGING_LANES
+            ),
+            staging_rows=12,
+            row_bytes=layout_d.row_bytes,
+        )
+
+        def _dma_getter(t):
+            if t.ndim == 4 and t.dtype == torch.int8:
+                return ((3, 2, 1, 0), ((4, 512),), 8)
+            return _fake_minimax_layout_getter(t)
+
+        def _measure(raw_m, packed_m, layout, staging_t, getter=_dma_getter):
+            raw_fp, raw_payload = rlf.measured_minimax_m3_layout_fingerprint(
+                raw_m,
+                page_tokens=128,
+                tp_size=8,
+                dcp_size=4,
+                interleave_size=128,
+                layout_getter=getter,
+                package_version=_fake_minimax_versions,
+            )
+            return rlf.measured_packed_staging_layout_fingerprint(
+                schema=rlf.MINIMAX_M3_PACKED_LAYOUT_FINGERPRINT_SCHEMA,
+                tag=rpm.TAG_MM3_PACKED,
+                raw_manifest=raw_m,
+                packed_manifest=packed_m,
+                staging_layout=layout,
+                staging_tensor=staging_t,
+                raw_fingerprint=raw_fp,
+                raw_payload=raw_payload,
+                page_tokens=128,
+                tp_size=8,
+                dcp_size=4,
+                interleave_size=128,
+                layout_getter=getter,
+                package_version=_fake_minimax_versions,
+            )
+
+        fp_p, payload_p = _measure(raw_p, packed_p, layout_p, staging_p)
+        fp_d, _ = _measure(raw_d, packed_d, layout_d, staging_d)
+        assert fp_p == fp_d
+        assert payload_p["staging_order"] == "dma"
+        assert payload_p["dma_plan"]
+
+        # Must fail closed if staging_tensor is omitted for DMA layout.
+        with pytest.raises(ValueError, match="staging_tensor"):
+            _measure(raw_p, packed_p, layout_p, None)
+
+        # Must differ from XLA-ordered packed staging fingerprint.
+        layout_xla = layout_from_tensors(
+            [raw_p.storages[p.storage_index] for p in raw_p.pools],
+            num_blocks=8,
+            rows=16,
+            dma=False,
+        )
+        packed_xla = rpm.build_packed_pool_manifest(
+            tag=rpm.TAG_MM3_PACKED,
+            layer_name="minimax_m3.packed_staging",
+            staging_tensor=torch.zeros(layout_xla.staging_shape, dtype=torch.int8),
+            staging_rows=16,
+            row_bytes=layout_xla.row_bytes,
+        )
+        fp_xla, _ = _measure(raw_p, packed_xla, layout_xla, None)
+        assert fp_p != fp_xla

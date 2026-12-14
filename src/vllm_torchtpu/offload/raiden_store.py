@@ -79,13 +79,14 @@ from __future__ import annotations
 import collections
 import enum
 import hashlib
+import itertools
 import math
 import os
 import socket
 import threading
 import time
 from collections import defaultdict, deque
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -119,19 +120,27 @@ from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm_torchtpu import envs
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.offload import host_pool_size
 from vllm_torchtpu.offload.block_major_layout import (
     BlockMajorContract,
     resolve_block_major_contract,
 )
 from vllm_torchtpu.offload.raiden_staging import (
     STAGING_BLOCKS_KEY,
+    parse_eager_load_refill,
+    parse_load_rows,
+    parse_load_stats_interval,
     parse_staging_blocks,
+    validate_load_rows,
 )
 
 if TYPE_CHECKING:
     import torch
 
 logger = init_logger(__name__)
+
+# Keys in `count_resident_prefix`'s first probe; each later probe doubles it.
+_RESIDENT_PROBE_FIRST_BATCH = 4
 
 # Upper bound (seconds) on a scheduler-side drain of in-flight store/load
 # jobs whose source/destination blocks are about to be reused.
@@ -1015,26 +1024,37 @@ class RaidenOffloadingManager(OffloadingManager):
             self._remote_slices.update(remote_slices)
         return LookupResult.HIT
 
-    def count_resident_prefix(self, keys: Sequence[OffloadKey]) -> int:
+    def count_resident_prefix(self, keys: Iterable[OffloadKey]) -> int:
         """Number of leading `keys` whose bytes are (or are being saved) on host.
 
-        For admission ranking only (`ExternalPrefixProbe`): one unpinned probe,
+        For admission ranking only (`ExternalPrefixProbe`): unpinned probes,
         so it leaves no pins, no LRU reorder and no per-request state. A save
         in flight counts as resident, as `lookup` would answer HIT_PENDING.
         Peer and storage-tier entries are not counted.
+
+        `keys` is consumed in doubling batches up to the first miss, so a
+        lazy iterable of a long cold prompt costs a few keys, not all of them.
         """
-        if not keys:
-            return 0
-        sub_hashes = self._expand_keys(list(keys))
+        it = iter(keys)
+        host = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
+        hbm = self._block_status.HBM
         resident = 0
-        for sub_hash, block in self._probe(sub_hashes):
-            status = block.status
-            if status in (self._block_status.HOST, self._block_status.HOST_AND_HBM) or (
-                status == self._block_status.HBM and sub_hash in self._hash_to_admission
-            ):
-                resident += 1
-            else:
+        batch = _RESIDENT_PROBE_FIRST_BATCH
+        while chunk := list(itertools.islice(it, batch)):
+            sub_hashes = self._expand_keys(chunk)
+            found = 0
+            for sub_hash, block in self._probe(sub_hashes):
+                status = block.status
+                if status in host or (
+                    status == hbm and sub_hash in self._hash_to_admission
+                ):
+                    found += 1
+                else:
+                    break
+            resident += found
+            if found < len(sub_hashes):
                 break
+            batch *= 2
         return resident // self._device_block_size_factor
 
     def _resident_matches(self, key: OffloadKey) -> list | None:
@@ -2250,7 +2270,12 @@ def derive_offload_namespace(
     if staged_rows:
         # Staged multi-shape offload (`raiden_staging`): a host block is one
         # row of every page back to back, not one slot per array.
-        material_fields += ("tpu-raiden-offload-ns5-staged-rows",)
+        material_fields += ("tpu-raiden-offload-ns7-staged-bytes",)
+        if envs.TPU_RAIDEN_STAGING_DMA:
+            # DMA-packed rows hold the pages' physical bytes in another order.
+            material_fields += ("tpu-raiden-offload-ns6-staged-dma",)
+            if envs.TPU_RAIDEN_STAGING_WIDE_PAGE_DMA:
+                material_fields += ("tpu-raiden-offload-ns6-wide-dma",)
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 
@@ -2505,7 +2530,10 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         *,
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
-        host_blocks_to_allocate: int,
+        # Kernel blocks this rank pins, or (cpu_bytes_to_use "auto") a
+        # callable returning them once the scheduler has published the size
+        # (None before).
+        host_blocks_to_allocate: int | Callable[[], int | None],
         controller_address: str,
         rank: int,
         block_major_contract: BlockMajorContract | None = None,
@@ -2629,14 +2657,19 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
     def _init_registration(
         self,
         device_tensors: list[torch.Tensor],
-        host_blocks_to_allocate: int,
+        host_blocks_to_allocate: int | Callable[[], int | None],
         controller_address: str,
         rank: int,
     ) -> None:
         # Hold strong references to ensure PyTorch tensors remain allocated
         # while Raiden C++ retains raw pointers to their underlying storage.
         self._device_tensors = [[t] for t in device_tensors]
-        self._host_blocks_to_allocate = host_blocks_to_allocate
+        self._host_blocks_resolver = None
+        if callable(host_blocks_to_allocate):
+            self._host_blocks_resolver = host_blocks_to_allocate
+            self._host_blocks_to_allocate = 0
+        else:
+            self._host_blocks_to_allocate = host_blocks_to_allocate
         self._controller_address = controller_address
         self._rank = rank
         self._mgr = None
@@ -2664,6 +2697,54 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         except OSError:
             return False
 
+    # cpu_bytes_to_use "auto": how long a worker waits, once the controller
+    # answers, for the scheduler's size before giving up (the scheduler
+    # publishes it before the controller binds, so this only trips when the
+    # two disagree on the file, e.g. different hosts).
+    _POOL_SIZE_WAIT_S = 60.0
+    # Class defaults cover instances built without __init__ (tests).
+    _host_blocks_resolver: Callable[[], int | None] | None = None
+    _pool_wait_started: float | None = None
+
+    def _resolve_host_blocks(self) -> bool | None:
+        """True when the host block count is known; False to wait; None to
+        give up (logged)."""
+        if self._host_blocks_resolver is None:
+            return True
+        try:
+            blocks = self._host_blocks_resolver()
+        except Exception:
+            logger.exception(
+                "TPURaidenOffloadingConnector: rank %d: cannot read the host "
+                'pool size for cpu_bytes_to_use "auto"; not registering',
+                self._rank,
+            )
+            return None
+        if blocks is None:
+            now = time.monotonic()
+            if self._pool_wait_started is None:
+                self._pool_wait_started = now
+            elif now - self._pool_wait_started > self._POOL_SIZE_WAIT_S:
+                logger.error(
+                    "TPURaidenOffloadingConnector: rank %d: the offload "
+                    "controller answers but no host pool size was published "
+                    'for cpu_bytes_to_use "auto" within %.0f s; not '
+                    "registering (the scheduler's barrier fails startup)",
+                    self._rank,
+                    self._POOL_SIZE_WAIT_S,
+                )
+                return None
+            return False
+        self._host_blocks_to_allocate = blocks
+        self._host_blocks_resolver = None
+        logger.info(
+            "TPURaidenOffloadingConnector: rank %d: host pool auto: %d kernel "
+            "blocks from the scheduler",
+            self._rank,
+            blocks,
+        )
+        return True
+
     def _register_loop(self) -> None:
         """Background registration: wait for the controller server to come up
         (it is created scheduler-side after this worker), then register.
@@ -2676,8 +2757,15 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         """
         delay = 0.5
         next_note = time.monotonic() + 30.0
+        self._pool_wait_started = None
         while not self._stop_registration.is_set():
             if self._controller_reachable():
+                resolved = self._resolve_host_blocks()
+                if resolved is None:
+                    return
+                if not resolved:
+                    self._stop_registration.wait(0.5)
+                    continue
                 try:
                     from tpu_sync.api.torch import kv_cache_manager as _kcm
 
@@ -3177,6 +3265,11 @@ def build_worker_storage_backend_config(
     return cfg
 
 
+def _engine_nnodes(parallel_config: Any) -> int:
+    """Nodes one engine's workers span."""
+    return max(int(parallel_config.nnodes_within_dp), 1)
+
+
 class TPURaidenStoreOffloadingSpec(OffloadingSpec):
     """Configuration specification wiring the Raiden offloading manager and
     per-rank workers.
@@ -3225,12 +3318,11 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             f"{'contain' if has_mamba_group else 'lack'} a MambaSpec group"
         )
 
-        cpu_bytes_to_use = self.extra_config.get("cpu_bytes_to_use")
-        if not cpu_bytes_to_use:
-            raise ValueError(
-                "cpu_bytes_to_use must be specified in "
-                "kv_connector_extra_config (--kv-offloading-size)"
-            )
+        # cpu_bytes_to_use: bytes, or "auto" (sized from the host memory
+        # left after warm-up, in get_manager; see host_pool_size).
+        self.pool_size_config = host_pool_size.parse_pool_size_config(
+            self.extra_config
+        )
 
         (kernel_block_size, per_block_shape, kv_dtype, device_block_size) = (
             resolve_kernel_geometry(vllm_config, kv_cache_config)
@@ -3323,26 +3415,38 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             self.world_size * self.device_block_size_factor
         )
         self.bytes_per_block_all_ranks = bytes_per_block_all_ranks
-        self.offload_logical_blocks_capacity = int(
-            int(cpu_bytes_to_use) // bytes_per_block_all_ranks
-        )
-        assert self.offload_logical_blocks_capacity > 0, (
-            "TPURaidenOffloadingConnector: cpu_bytes_to_use too small for even one "
-            f"offloaded block ({bytes_per_block_all_ranks} bytes)"
-        )
-        self.kernel_physical_blocks_capacity = (
-            self.offload_logical_blocks_capacity * self.device_block_size_factor
-        )
-        # The workers pin the whole host pool when they register, which is
-        # after warmup -- when compile caches and worker heaps are at their
-        # peak. A pool that does not fit gets the container OOM-killed with no
-        # trace, so check it here (the scheduler builds its spec right before
-        # waiting for those registrations) and fail with the numbers instead.
-        # Per engine: under DP another engine's pool may already be pinned and
-        # counted in use, so counting it again could refuse a pool that fits.
-        check_host_pool_fits_cgroup(
-            self.offload_logical_blocks_capacity * bytes_per_block_all_ranks
-        )
+        # None until get_manager sizes an "auto" pool (scheduler); a worker
+        # of an "auto" pool reads the scheduler's size when it registers.
+        self.offload_logical_blocks_capacity: int | None = None
+        self.kernel_physical_blocks_capacity: int | None = None
+        pool_config = self.pool_size_config
+        if pool_config.auto:
+            nnodes = _engine_nnodes(vllm_config.parallel_config)
+            if nnodes > 1:
+                raise ValueError(
+                    'TPURaidenOffloadingConnector: cpu_bytes_to_use "auto" '
+                    "needs a single-host engine (the scheduler hands the size "
+                    f"to its workers on the host); this engine spans {nnodes} "
+                    "nodes. Give the size in bytes."
+                )
+        else:
+            assert pool_config.fixed_bytes is not None
+            self._set_capacity(pool_config.fixed_bytes // bytes_per_block_all_ranks)
+            if pool_config.fit_check is None:
+                # The workers pin the whole host pool when they register,
+                # which is after warmup -- when compile caches and worker
+                # heaps are at their peak. A pool that does not fit gets the
+                # container OOM-killed with no trace, so check it here (the
+                # scheduler builds its spec right before waiting for those
+                # registrations) and fail with the numbers instead. Per
+                # engine: under DP another engine's pool may already be
+                # pinned and counted in use, so counting it again could
+                # refuse a pool that fits. host_pool_fit_check replaces this
+                # cgroup-v2-only check with one that has fallbacks, run in
+                # get_manager.
+                check_host_pool_fits_cgroup(
+                    self.offload_logical_blocks_capacity * bytes_per_block_all_ranks
+                )
 
         # Cross-instance KV sharing: configured via extra_config. Setting
         # global_registry_address enables remote lookups and RDMA fetches;
@@ -3361,6 +3465,13 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # Block-major HBM staging for multi-shape KV (`raiden_staging`): each
         # block moves as one DMA of a staging row instead of one per array.
         self.staging_blocks = parse_staging_blocks(self.extra_config)
+        self.load_stats_interval_s = parse_load_stats_interval(self.extra_config)
+        # Staged only: rows reserved for loads, and eager load refill.
+        self.load_rows = parse_load_rows(self.extra_config)
+        validate_load_rows(self.load_rows, self.staging_blocks)
+        self.eager_load_refill = parse_eager_load_refill(self.extra_config)
+        if self.eager_load_refill and not self.staging_blocks:
+            raise ValueError(f"eager_load_refill needs {STAGING_BLOCKS_KEY} > 0")
         if self.staging_blocks:
             if not is_multi_shapes_geometry(per_block_shape):
                 raise ValueError(
@@ -3450,8 +3561,130 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         self._manager: RaidenOffloadingManager | None = None
         self._worker: RaidenStoreOffloadingWorker | None = None
 
+    def _set_capacity(self, offload_logical_blocks: int) -> None:
+        self.offload_logical_blocks_capacity = int(offload_logical_blocks)
+        assert self.offload_logical_blocks_capacity > 0, (
+            "TPURaidenOffloadingConnector: cpu_bytes_to_use too small for even one "
+            f"offloaded block ({self.bytes_per_block_all_ranks} bytes)"
+        )
+        self.kernel_physical_blocks_capacity = (
+            self.offload_logical_blocks_capacity * self.device_block_size_factor
+        )
+
+    def _pool_file(self) -> str:
+        return host_pool_size.pool_file_path(
+            self.raiden_job_name, int(self.raiden_controller_port)
+        )
+
+    def _engines_on_host(self) -> int:
+        return max(int(self.vllm_config.parallel_config.data_parallel_size_local), 1)
+
+    def _size_host_pool(self) -> None:
+        """Scheduler side, after warm-up and right before the controller
+        binds its port: size an "auto" pool and publish it to the workers,
+        or run host_pool_fit_check on a fixed one."""
+        pool_config = self.pool_size_config
+        if not pool_config.auto and pool_config.fit_check not in ("warn", "error"):
+            # Default (and "off"): the size and checks of __init__ only.
+            return
+        memory = host_pool_size.read_host_memory(
+            cgroup_dir=_CGROUP_DIR, limit_override=pool_config.limit_bytes
+        )
+        gib = float(host_pool_size.GIB)
+        if not pool_config.auto:
+            assert pool_config.fit_check is not None
+            assert self.offload_logical_blocks_capacity is not None
+            pool_bytes = (
+                self.offload_logical_blocks_capacity * self.bytes_per_block_all_ranks
+            )
+            logger.info(
+                "TPURaidenOffloadingConnector: host pool fit check (%s): "
+                "%.1f GiB to pin; %s; headroom %.1f GiB",
+                pool_config.fit_check,
+                pool_bytes / gib,
+                memory.describe() if memory else "host memory unreadable",
+                pool_config.headroom_bytes / gib,
+            )
+            reason = host_pool_size.check_pool_fits(
+                pool_bytes,
+                memory,
+                headroom_bytes=pool_config.headroom_bytes,
+                mode=pool_config.fit_check,
+            )
+            if reason:
+                logger.warning(reason)
+            return
+        if memory is None:
+            raise ValueError(
+                'TPURaidenOffloadingConnector: cpu_bytes_to_use "auto" found '
+                "no readable host memory figures (no cgroup limit and no "
+                "/proc/meminfo); give the size in bytes"
+            )
+        engines = self._engines_on_host()
+        size = host_pool_size.auto_pool_bytes(
+            memory,
+            headroom_bytes=pool_config.headroom_bytes,
+            max_bytes=pool_config.max_bytes,
+            engines_on_host=engines,
+        )
+        blocks = size.pool_bytes // self.bytes_per_block_all_ranks
+        if blocks <= 0:
+            raise ValueError(
+                'TPURaidenOffloadingConnector: cpu_bytes_to_use "auto" leaves '
+                f"no room for one block ({self.bytes_per_block_all_ranks} B): "
+                f"{memory.describe()}, headroom "
+                f"{pool_config.headroom_bytes / gib:.1f} GiB"
+            )
+        self._set_capacity(blocks)
+        pool_bytes = blocks * self.bytes_per_block_all_ranks
+        logger.info(
+            "TPURaidenOffloadingConnector: host pool auto: %.1f GiB = %d blocks "
+            "x %d B (%.2f GiB per worker x %d workers); from (%s - headroom "
+            "%.1f GiB) / %d engine(s) on host%s",
+            pool_bytes / gib,
+            blocks,
+            self.bytes_per_block_all_ranks,
+            pool_bytes / self.world_size / gib,
+            self.world_size,
+            memory.describe(),
+            pool_config.headroom_bytes / gib,
+            engines,
+            (
+                f", capped at {host_pool_size.MAX_BYTES_KEY}="
+                f"{pool_config.max_bytes / gib:.1f} GiB"
+                if size.capped and pool_config.max_bytes
+                else ""
+            ),
+        )
+        # Written before KVCacheStore binds the controller port: a worker
+        # reads it once the port answers, so it always finds this size.
+        host_pool_size.write_pool_file(
+            self._pool_file(),
+            {
+                "offload_blocks": self.offload_logical_blocks_capacity,
+                "kernel_blocks": self.kernel_physical_blocks_capacity,
+                "bytes_per_block_all_ranks": self.bytes_per_block_all_ranks,
+                "world_size": self.world_size,
+            },
+        )
+
+    def _read_host_blocks(self) -> int | None:
+        """Worker side of an "auto" pool: the scheduler's kernel-block
+        capacity, or None until it is published."""
+        payload = host_pool_size.read_pool_file(
+            self._pool_file(),
+            not_before=host_pool_size.PROCESS_T0,
+            world_size=self.world_size,
+        )
+        if payload is None:
+            return None
+        return int(payload["kernel_blocks"])
+
     def get_manager(self) -> OffloadingManager:
         if self._manager is None:
+            self._size_host_pool()
+            assert self.kernel_physical_blocks_capacity is not None
+            assert self.offload_logical_blocks_capacity is not None
             secondary_backend_configs: list[object] = []
             storage = self.storage_config
             if storage is not None:
@@ -3564,7 +3797,11 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 kv_caches,
                 vllm_config=self.vllm_config,
                 kv_cache_config=self.kv_cache_config,
-                host_blocks_to_allocate=self.kernel_physical_blocks_capacity,
+                host_blocks_to_allocate=(
+                    self.kernel_physical_blocks_capacity
+                    if self.kernel_physical_blocks_capacity is not None
+                    else self._read_host_blocks
+                ),
                 controller_address=controller_address,
                 rank=rank,
                 block_major_contract=self.block_major_contract,

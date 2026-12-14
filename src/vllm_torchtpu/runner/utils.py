@@ -60,6 +60,8 @@ PAW_WINDOW_KEY = "paw_window"
 PAW_EXTERNAL_WEIGHT_KEY = "paw_external_weight"
 PAW_MAX_INFLIGHT_LOADS_KEY = "paw_max_inflight_loads"
 PAW_SRPT_AGING_FLOOR_KEY = "paw_srpt_aging_floor"
+PAW_RESCUE_WAIT_S_KEY = "paw_rescue_wait_s"
+PAW_RESCUE_PERMILLE_KEY = "paw_rescue_permille"
 
 # Knobs that steer profiling or request routing and never change the compiled
 # graph, so `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the
@@ -74,6 +76,8 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         PAW_EXTERNAL_WEIGHT_KEY,
         PAW_MAX_INFLIGHT_LOADS_KEY,
         PAW_SRPT_AGING_FLOOR_KEY,
+        PAW_RESCUE_WAIT_S_KEY,
+        PAW_RESCUE_PERMILLE_KEY,
     }
 )
 
