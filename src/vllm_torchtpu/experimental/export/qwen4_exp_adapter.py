@@ -18,11 +18,13 @@ prefill layers (`model_sp` / `model_rp` / `model`), and MTP draft megakernel
 directly—no duplicated model or kernel code—while bridging vLLM's unified pool
 and host-prepared metadata onto the TPU Serving Artifact Contract v1:
 
-- Two target state pools: paged `qsa_pool` (`num_blocks`) and recurrent
-  `state_pool` (`num_state_slots`), plus one paged `mtp_pool` (`num_blocks`)
+- Three target state pools: paged `qsa_pool` (`num_blocks`), recurrent
+  `state_pool` (`num_state_slots`), and a dedicated recurrent `ngram_pool`
+  (`int32 [num_state_slots, 2]`), plus one paged `mtp_pool` (`num_blocks`)
   when MTP speculative decoding is enabled.
-- In-graph `ngram_context` persisted inside `state_pool`'s PLE spare row,
-  including per-verify-token checkpoints for speculative rollback.
+- In-graph `ngram_context` persisted in the dedicated `ngram_pool`,
+  including per-verify-token checkpoints for speculative rollback, without
+  touching or relayouting the multi-GiB `state_pool`.
 - Small uniform verify buckets (`B <= 64`, `B % 4 == 0`) composed via
   `case_compose.compose_by_selector` between the layer-by-layer fallback and
   the `Qwen38WholeStep` megakernel fast path.
@@ -664,7 +666,7 @@ class Qwen4ExpExportableLLM:
         return expanded
 
     def abstract_states(self) -> list[api.ShapeDtypeStruct]:
-        """Paged ``qsa_pool`` and recurrent ``state_pool`` per TP rank."""
+        """Paged ``qsa_pool``, recurrent ``state_pool``, and ``ngram_pool``."""
         cfg = self._export_config
         sharding = [None, "model", None, None, None, None]
         return [
@@ -677,6 +679,11 @@ class Qwen4ExpExportableLLM:
                 self._layout.state_shape(cfg.num_state_slots),
                 "f8E4M3FN",
                 sharding=sharding,
+            ),
+            api.ShapeDtypeStruct(
+                self._layout.ngram_shape(cfg.num_state_slots),
+                "i32",
+                sharding=[None, None],
             ),
         ]
 
@@ -925,11 +932,10 @@ class Qwen4ExpExportableLLM:
     ) -> tuple[Any, ...]:
         from vllm.forward_context import set_forward_context
 
-        qsa_pool, state_pool = kv_caches[0], kv_caches[1]
+        qsa_pool, state_pool, ngram_pool = kv_caches[0], kv_caches[1], kv_caches[2]
         _, context_lens = _step_seq_and_context_lens(kv_lens, query_start_loc)
         ngram_context = qwen4_exp_pool.read_ngram_context(
-            state_pool,
-            self._layout,
+            ngram_pool,
             mamba_state_indices,
             context_lens,
             mamba_ckpt_indices,
@@ -965,20 +971,20 @@ class Qwen4ExpExportableLLM:
                 main_block_table=block_tables,
                 compressed_block_table=block_tables,
             )
-        state_pool = qwen4_exp_pool.write_ngram_context(
-            state_view.reshape(state_pool.shape),
-            self._layout,
+        ngram_pool = qwen4_exp_pool.write_ngram_context(
+            ngram_pool,
             input_ids,
             query_start_loc,
             ngram_context,
             mamba_state_indices,
             mamba_ckpt_indices,
         )
+        state_pool = state_view.reshape(state_pool.shape)
         qsa_pool = qsa_view.reshape(qsa_pool.shape)
         if self._has_mtp and isinstance(out, tuple):
             mixed, raw_hidden = out[0], out[1]
-            return ([qsa_pool, state_pool], mixed, raw_hidden)
-        return ([qsa_pool, state_pool], out)
+            return ([qsa_pool, state_pool, ngram_pool], mixed, raw_hidden)
+        return ([qsa_pool, state_pool, ngram_pool], out)
 
     def _forward_megakernel(
         self,
@@ -1005,11 +1011,10 @@ class Qwen4ExpExportableLLM:
         )
 
         assert self._whole is not None and self._segments is not None
-        qsa_pool, state_pool = kv_caches[0], kv_caches[1]
+        qsa_pool, state_pool, ngram_pool = kv_caches[0], kv_caches[1], kv_caches[2]
         _, context_lens = _step_seq_and_context_lens(kv_lens, query_start_loc)
         ngram_context = qwen4_exp_pool.read_ngram_context(
-            state_pool,
-            self._layout,
+            ngram_pool,
             mamba_state_indices,
             context_lens,
             mamba_ckpt_indices,
@@ -1065,20 +1070,20 @@ class Qwen4ExpExportableLLM:
                 main_block_table=block_tables,
                 compressed_block_table=block_tables,
             )
-        state_pool = qwen4_exp_pool.write_ngram_context(
-            state_view.reshape(state_pool.shape),
-            self._layout,
+        ngram_pool = qwen4_exp_pool.write_ngram_context(
+            ngram_pool,
             input_ids,
             query_start_loc,
             ngram_context,
             mamba_state_indices,
             mamba_ckpt_indices,
         )
+        state_pool = state_view.reshape(state_pool.shape)
         qsa_pool = qsa_view.reshape(qsa_pool.shape)
         if self._has_mtp and isinstance(out, tuple):
             mixed, raw_hidden = out[0], out[1]
-            return ([qsa_pool, state_pool], mixed, raw_hidden)
-        return ([qsa_pool, state_pool], out)
+            return ([qsa_pool, state_pool, ngram_pool], mixed, raw_hidden)
+        return ([qsa_pool, state_pool, ngram_pool], out)
 
     def forward(self, *args: Any, **kwargs: Any) -> tuple[Any, ...]:
         return self._forward_layers(*args, **kwargs)
