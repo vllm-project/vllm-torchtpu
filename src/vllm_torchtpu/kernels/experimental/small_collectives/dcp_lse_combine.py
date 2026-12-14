@@ -303,10 +303,19 @@ def online_lse_combine_uv_supported(
     ) != (tokens,):
         return False
     local = num_heads // num_cores
+    # `pv_ref` holds `local` on its sublane axis: bf16 tiles are 16 rows.
+    local_padded = -(-local // 16) * 16
     extra = (
+        # the latent partial's extra width over the V-space one
         tokens * num_heads * (latent_dim - vdim) * 2
-        + tokens * num_heads * vdim * 2
+        # the projected partial (`pv_ref`) and two W_UV head blocks
+        + num_cores * tokens * local_padded * vdim * 2
         + 2 * local * latent_dim * vdim * w_itemsize
+        # one head block's projection temporaries (`project_next`): the swapped
+        # latent block, the f32 dot results, the stacked and swapped bf16 copies
+        + tokens * local * latent_dim * 2
+        + local * tokens * vdim * 4
+        + 2 * tokens * local * vdim * 2
     )
     budget = int(vmem_limit_bytes * VMEM_BUFFER_FRACTION)
     return (

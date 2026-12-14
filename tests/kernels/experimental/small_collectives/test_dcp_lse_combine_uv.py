@@ -173,6 +173,68 @@ def test_tpu7x_lowering(tokens, monkeypatch):
     ).compile()
 
 
+@pytest.mark.multichip
+@pytest.mark.parametrize("tokens, live", CASES)
+def test_multichip_tpu_fused_projection(tokens, live):
+    """Compiled and run on the 8 TPU cores of one host, as the adapter calls it
+    (pairs fast path, ``out_vmem`` on): the W_UV projection inside the combine
+    against the float64 combine of the float64-projected partial."""
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    devs = jax.devices()
+    if len(devs) < WORLD or devs[0].platform != "tpu":
+        pytest.skip(f"needs {WORLD} TPU cores")
+    mesh = Mesh(np.asarray(devs[:WORLD]), ("dcp",))
+    heads = WORLD * LOCAL
+    spec = P("dcp")
+    part, lse, w = _inputs(tokens, live, seed=200 + tokens)
+    put = lambda x: jax.device_put(jnp.asarray(x), NamedSharding(mesh, spec))  # noqa: E731
+
+    def body(p, ls, w_uv, r, lv):
+        return comb.dcp_online_lse_combine(
+            p,
+            ls,
+            num_cores=WORLD,
+            axis="dcp",
+            mode="pairs",
+            fast_pairs=True,
+            rank=r,
+            live_tokens=lv,
+            w_uv=w_uv,
+        )
+
+    fn = jax.jit(
+        jax.shard_map(
+            body,
+            mesh=mesh,
+            in_specs=(spec, spec, spec, spec, P()),
+            out_specs=spec,
+            check_vma=False,
+        )
+    )
+    got = np.asarray(
+        fn(
+            put(part.reshape(WORLD * tokens, heads, LATENT)),
+            put(lse.reshape(WORLD * tokens, heads)),
+            put(np.concatenate([w] * WORLD, axis=0)),
+            put(np.arange(WORLD, dtype=np.int32)),
+            jnp.asarray([live], dtype=jnp.int32),
+        )
+    ).astype(np.float32)
+    got = got.reshape(WORLD, tokens, LOCAL, VDIM)
+    p64 = np.asarray(part.astype(np.float32), dtype=np.float64)
+    w64 = np.asarray(w.astype(np.float32), dtype=np.float64)
+    projected = np.einsum("rthl,hlv->rthv", p64, w64).astype(np.float32)
+    want = comb.reference_float64(projected, lse, live_tokens=live)
+    g, r = got[:, :live], want[:, :live]
+    assert not np.isnan(g).any()
+    rel_l2 = np.linalg.norm(g - r) / max(np.linalg.norm(r), 1e-30)
+    cos = float(np.sum(g * r) / max(np.linalg.norm(g) * np.linalg.norm(r), 1e-30))
+    assert rel_l2 < 8e-3 and cos > 0.99995, (rel_l2, cos)
+    assert (got[:, live:] == 0).all()
+
+
 def _worker_main():
     from jax._src.pallas.mosaic.interpret import interpret_pallas_call
     from jax.sharding import Mesh, NamedSharding
