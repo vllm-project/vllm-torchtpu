@@ -264,7 +264,8 @@ def _tpu_async_scheduling_incompatibility(vllm_config: VllmConfig) -> str | None
 
     The single list of what TPU's async scheduling does not support:
     speculative methods other than the EAGLE-style ones (ngram needs the
-    sampled tokens on the host, which async scheduling defers), and pipeline
+    sampled tokens on the host, which async scheduling defers), GaaD
+    (plans draft rows from committed host grammar state), and pipeline
     parallelism. ``VllmConfig.__post_init__``
     (``_patch_vllm_tpu_runner_validation``) turns unrequested async scheduling
     (``async_scheduling is None``) off for them; under explicit
@@ -275,6 +276,12 @@ def _tpu_async_scheduling_incompatibility(vllm_config: VllmConfig) -> str | None
     spec = vllm_config.speculative_config
     if spec is not None and not spec.use_eagle():
         return f"{spec.method}-based speculative decoding"
+    # Imported here: the structured_decoding package imports vllm.config,
+    # which needs the platform this module defines.
+    from vllm_torchtpu.structured_decoding import gaad
+
+    if gaad.is_enabled(vllm_config):
+        return "GaaD"
     if vllm_config.parallel_config.pipeline_parallel_size > 1:
         return "pipeline parallelism"
     return None
@@ -1479,6 +1486,11 @@ class TpuPlatform(Platform):
         is_attention_free = (
             model_config.is_attention_free if model_config is not None else False
         )
+        # Imported here: the structured_decoding package imports vllm.config,
+        # which needs the platform this module defines.
+        from vllm_torchtpu.structured_decoding import gaad
+
+        gaad.check_config(vllm_config)
         if (
             scheduler_config.async_scheduling
             and (incompat := _tpu_async_scheduling_incompatibility(vllm_config))
