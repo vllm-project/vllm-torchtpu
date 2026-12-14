@@ -122,6 +122,12 @@ _FUSED_EXPERT = envs.TPU_MOE_FUSED_EXPERT_KERNEL
 if _FUSED_EXPERT not in (0, 1, 2):
     raise ValueError(f"TPU_MOE_FUSED_EXPERT_KERNEL={_FUSED_EXPERT}: 0, 1 or 2")
 _FUSED_EXPERT_MAX_TOKENS = 512
+# Fixed at import: with the fused kernel on the matmul-combine path, the
+# kernel also gathers the rows by token and returns the combined tokens
+# (TPU_MOE_FUSED_EXPERT_FOLD).
+_FUSED_EXPERT_FOLD = envs.TPU_MOE_FUSED_EXPERT_FOLD
+if _FUSED_EXPERT_FOLD not in (0, 1, 2):
+    raise ValueError(f"TPU_MOE_FUSED_EXPERT_FOLD={_FUSED_EXPERT_FOLD}: 0, 1 or 2")
 
 
 def resolve_onehot_permute_threshold() -> int:
@@ -313,6 +319,40 @@ def fused_expert_applies(
         and fused_expert.supports(x, w1, w1_scale, w2, w2_scale, activation)
         and fused_expert.fits(x.shape[0], x.shape[1], w2.shape[1])
     )
+
+
+def fused_expert_fold_applies(
+    hidden_states,
+    w1,
+    w1_scale,
+    w1_bias,
+    w2,
+    w2_scale,
+    w2_bias,
+    topk_weights,
+    *,
+    activation,
+    num_tokens,
+    rhs_quant_dtype,
+) -> bool:
+    """Whether fused_expert_moe_folded replaces gather, GMMs and combine."""
+    return (
+        _FUSED_EXPERT > 0
+        and _FUSED_EXPERT_FOLD > 0
+        and num_tokens <= _FUSED_EXPERT_MAX_TOKENS
+        and w1_bias is None
+        and w2_bias is None
+        and rhs_quant_dtype is None
+        and fused_expert.supports(hidden_states, w1, w1_scale, w2, w2_scale, activation)
+        and fused_expert.folded_applies(
+            hidden_states, w1, w2, topk_weights, pairs=_fold_pairs()
+        )
+    )
+
+
+def _fold_pairs() -> bool:
+    """Whether the folded kernel runs two experts a loop step."""
+    return _FUSED_EXPERT_FOLD == 2 and _FUSED_EXPERT == 2
 
 
 def _counting_sort_positions(
@@ -781,6 +821,7 @@ def _tp_sorted_routing(
     num_experts: int,
     topk: int,
     skip_padded_tokens: bool,
+    carry_weights: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Orders the routed rows by expert with one sort.
 
@@ -788,6 +829,8 @@ def _tp_sorted_routing(
     expert. A row no expert computes (a skipped padded token) sorts after
     every expert's rows with weight 0. The sort key packs the expert above
     the row's flat position, so the rows of one expert stay in token order.
+    `carry_weights` sorts the weights along with the keys instead of
+    gathering them by the sorted order afterwards.
     """
     ids = topk_ids.reshape(-1)
     weights = topk_weights.reshape(-1)
@@ -797,16 +840,31 @@ def _tp_sorted_routing(
         valid = valid & (weights != 0)
     keys = jnp.where(valid, ids, num_experts)
     flat_bits = max(1, (num_rows - 1).bit_length())
+    carried = None
     if (num_experts + 1).bit_length() + flat_bits < 31:
         pos = jnp.arange(num_rows, dtype=jnp.int32)
-        packed = jax.lax.sort(jnp.left_shift(keys, flat_bits) | pos, is_stable=False)
+        if carry_weights:
+            # Packed keys are distinct, so the unstable sort orders the
+            # weights exactly as the gather by `order` would.
+            packed, carried = jax.lax.sort(
+                (jnp.left_shift(keys, flat_bits) | pos, weights),
+                num_keys=1,
+                is_stable=False,
+            )
+        else:
+            packed = jax.lax.sort(
+                jnp.left_shift(keys, flat_bits) | pos, is_stable=False
+            )
         order = jnp.bitwise_and(packed, (1 << flat_bits) - 1)
         sorted_valid = jnp.right_shift(packed, flat_bits) < num_experts
     else:
         order = jnp.argsort(keys, stable=True)
         sorted_valid = keys[order] < num_experts
     token_sorted = order // topk
-    weights_sorted = jnp.where(sorted_valid, weights[order], 0)
+    if carried is None:
+        weights_sorted = jnp.where(sorted_valid, weights[order], 0)
+    else:
+        weights_sorted = jnp.where(sorted_valid, carried, 0)
     counted = jnp.where(valid, ids, 0)
     group_sizes = (
         jax.nn.one_hot(counted, num_experts, dtype=jnp.int32)
@@ -845,6 +903,44 @@ def tp_moe_matmul_combine(
     num_tokens, hidden_size = hidden_states.shape
     num_experts = w1.shape[0]
     padded_hidden_size = w1.shape[1] * get_packing_factor(w1.dtype, rhs_quant_dtype)
+    if fused_expert_fold_applies(
+        hidden_states,
+        w1,
+        w1_scale,
+        w1_bias,
+        w2,
+        w2_scale,
+        w2_bias,
+        topk_weights,
+        activation=activation,
+        num_tokens=num_tokens,
+        rhs_quant_dtype=rhs_quant_dtype,
+    ):
+        logger.info_once(
+            "Routed experts, their row gather and the combine run as one fused kernel."
+        )
+        # The kernel zeroes non-finite hidden states itself.
+        topk_weights = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0)
+        token_sorted, weights_sorted, group_sizes = _tp_sorted_routing(
+            topk_ids,
+            topk_weights,
+            num_experts=num_experts,
+            topk=topk,
+            skip_padded_tokens=skip_padded_tokens,
+            carry_weights=True,
+        )
+        return fused_expert.fused_expert_moe_folded(
+            hidden_states,
+            token_sorted,
+            weights_sorted,
+            w1,
+            w1_scale,
+            w2,
+            w2_scale,
+            group_sizes,
+            pipeline=_FUSED_EXPERT == 2,
+            pairs=_fold_pairs(),
+        )
     # The combine contracts over every routed row and 0 * NaN == NaN, so a
     # non-finite value would reach every token. Zeroing them keeps the damage
     # with its own token, as the gather combine does.
