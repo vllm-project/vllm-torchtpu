@@ -17,7 +17,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from kernels.gdn.v3.gdn_pool_state_utils import (
-    WORDS_PER_GRANULE,
     on_cpu,
     read_states,
     recurrent_granules,
@@ -104,10 +103,10 @@ def test_write_read_roundtrip_leaves_other_states(pool_dtype, recurrent_dtype):
 
 
 @pytest.mark.parametrize("pool_dtype", [jnp.float8_e4m3fn, jnp.bfloat16])
-def test_wide_value_heads_round_trip_panel_major(pool_dtype):
-    """An fp32 state with d_v > 128 round-trips and lands head-major,
-    panel-major: element (h, k, v) is word (h * P + v // 128) * d_k * 128
-    + k * 128 + v % 128 of the state's word stream, P = d_v // 128."""
+def test_wide_value_heads_round_trip_row_major(pool_dtype):
+    """An fp32 state with d_v > 128 round-trips and lands row-major: element
+    (h, k, v) is word (h * d_k + k) * d_v + v of the state's word stream, the
+    byte order GDN v3's compact VMEM window DMAs to and from the pool."""
     split, block_tokens, lanes = 2, 64, 128
     packing = 4 // jnp.dtype(pool_dtype).itemsize
     num_v_heads, d_k, d_v, conv_shape = 2, 8, 256, (3, 128)
@@ -131,10 +130,8 @@ def test_wide_value_heads_round_trip_panel_major(pool_dtype):
     np.testing.assert_array_equal(np.asarray(got_conv), np.asarray(conv))
 
     words = np.asarray(on_cpu(lambda p: state_words(p, split), new_pool))
-    panels = d_v // WORDS_PER_GRANULE
     for row, state in enumerate((2, 1)):
         stream = words[state].view(np.float32)
         for h, k, v in ((0, 0, 0), (0, 3, 200), (1, 7, 129), (1, 5, 255)):
-            word = (h * panels + v // WORDS_PER_GRANULE) * d_k * WORDS_PER_GRANULE
-            word += k * WORDS_PER_GRANULE + v % WORDS_PER_GRANULE
+            word = (h * d_k + k) * d_v + v
             assert stream[word] == float(ssm[row, h, k, v])

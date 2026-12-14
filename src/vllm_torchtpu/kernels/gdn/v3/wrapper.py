@@ -200,9 +200,17 @@ def inner_kernel(
     # Store output and recurrent to vmem.
     out_slot_ref[...] = out.astype(out_slot_ref.dtype)
     # Round to the state dtype, then pack into the uint32 window.
-    recurrent_out_slot_ref[...] = pltpu.bitcast(
+    new_recurrent_words = pltpu.bitcast(
         new_recurrent_state.astype(cfg.dtypes.recurrent_state), jnp.uint32
     )
+    if cfg.compact_recurrent_state:
+        # One row per (seq, window, head, k); free since d_k % num_sublanes == 0.
+        vmem_ldst.store_compact_rows(
+            recurrent_out_slot_ref,
+            new_recurrent_words.reshape(-1, cfg.v_head_dim),
+        )
+    else:
+        recurrent_out_slot_ref[...] = new_recurrent_words
 
     if carry_recurrent_scratch_ref is not None:
         carry_recurrent_scratch_ref[...] = new_recurrent_state[:, -1]
@@ -562,8 +570,9 @@ def fused_conv1d_gdn(
     num_sublanes = tpu_info.num_sublanes
     mxu_column_size = int(tpu_info.mxu_column_size)
     # The unified pool addresses its state regions in lane-row granules. Wider
-    # fp32 value heads (multiples of `num_lanes`) are stored in head-major,
-    # panel-major `(num_v_heads, d_v // num_lanes, d_k, num_lanes)` order.
+    # fp32 value heads (multiples of `num_lanes`) stay row-major in the pool and
+    # use a compact VMEM window (`GDNConfig.compact_recurrent_state`), whose
+    # rows are only reshaped for free when d_k is a sublane multiple.
     if is_shared and (d_v < num_lanes or d_v % num_lanes != 0):
         raise NotImplementedError(
             "The unified KV pool requires d_v to be a positive multiple of "

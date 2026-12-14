@@ -1240,11 +1240,10 @@ class TestPooledCallerV3:
         )
 
 
-# Wide value heads (d_v > 128) on the unified pool: the recurrent state is
-# stored head-major and panel-major, (num_v_heads, d_v // 128, d_k, 128), and
-# every load and store, including the internal prefill checkpoint export,
-# moves it one 128-lane panel at a time.
-# Two heads, so the per-head stride (`h * num_panels`) is exercised too.
+# Wide value heads (d_v > 128) on the unified pool: the recurrent state stays
+# row-major in the pool and compact in VMEM, and every load and store,
+# including the internal prefill checkpoint export, is one DMA per state.
+# Two heads, so a wrong row order across heads shows up too.
 _WIDE_N, _WIDE_D_K, _WIDE_D_V = 2, 128, 256
 _WIDE_DIM = _WIDE_N * (2 * _WIDE_D_K + _WIDE_D_V)
 # One 512-byte granule per bf16 pool token; the manager block (2 x 272
@@ -1312,9 +1311,9 @@ def test_wide_value_head_prefill_checkpoint_matches_two_call_split():
         pool_split, idx, split=_WIDE_SPLIT, **_WIDE_STATE_SHAPES
     )
     np.testing.assert_array_equal(np.asarray(conv_ckpt), np.asarray(conv_split))
-    # A wrong panel order or offset scrambles whole 128-lane panels, far
-    # outside this tolerance; the tolerance only allows for the prefix-only
-    # call compiling a different tile.
+    # A wrong compact <-> row-major conversion scrambles whole 128-lane
+    # chunks, far outside this tolerance; the tolerance only allows for the
+    # prefix-only call compiling a different tile.
     np.testing.assert_allclose(
         np.asarray(ssm_ckpt), np.asarray(ssm_split), rtol=1e-4, atol=1e-5
     )

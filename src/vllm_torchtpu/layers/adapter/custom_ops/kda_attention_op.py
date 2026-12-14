@@ -31,7 +31,7 @@ from vllm_torchtpu.gdn_pool_layout import (
     GRANULE_FP32_WORDS,
     derive_pooled_gdn_state_layout,
     pooled_gdn_conv_state_bytes,
-    pooled_gdn_ssm_is_panel_major,
+    pooled_gdn_ssm_is_wide,
     pooled_gdn_ssm_state_bytes,
     pooled_gdn_state_itemsize,
 )
@@ -453,8 +453,8 @@ def _run_in_place_pooled_kda(
     """Runs fused KDA in place against the unified pool (value heads > 128).
 
     The kernel addresses manager blocks (`is_shared=True`) through a free
-    reshape of the pool; it stores the recurrent state head-major and
-    panel-major (see `memory_ref._GranuleStateRef.panel_major`).
+    reshape of the pool; the recurrent state stays row-major in the pool and
+    compact in VMEM (see `GDNConfig.compact_recurrent_state`).
     """
     expected_packing = 4 // jnp.dtype(pool.dtype).itemsize
     if pool.shape[-2] != expected_packing:
@@ -539,7 +539,7 @@ def _pooled_kda_core(
     head_k = dt_bias.shape[0] // num_heads
     # The value head may be wider than the key head.
     head_v = norm_weight.shape[0]
-    if num_spec_tokens and pooled_gdn_ssm_is_panel_major(head_v):
+    if num_spec_tokens and pooled_gdn_ssm_is_wide(head_v):
         # Value heads wider than 128 run in place on the pool; its verify-window
         # checkpoint stores have no wide-head test, and no such model serves
         # speculative decoding yet (OLMo 3.5 rejects it).
@@ -572,7 +572,7 @@ def _pooled_kda_core(
     if shard_heads <= 0 or num_heads % shard_heads:
         raise ValueError("KDA conv layout requires whole source head shards")
     conv_shards = num_heads // shard_heads
-    if conv_shards > 1 and (head_k != head_v or pooled_gdn_ssm_is_panel_major(head_v)):
+    if conv_shards > 1 and (head_k != head_v or pooled_gdn_ssm_is_wide(head_v)):
         raise NotImplementedError(
             "The KDA conv rank-block layout requires equal key and value head "
             f"widths of at most {GRANULE_FP32_WORDS}; got {head_k} and {head_v}."
@@ -616,11 +616,11 @@ def _pooled_kda_core(
         )
 
     # Wide value heads (e.g. OLMo 3.5, d_v=512) run in place against the
-    # unified pool via GDN v3's head-major panel-major layout, avoiding
+    # unified pool (GDN v3 holds the state in compact VMEM layout), avoiding
     # per-step gather/scatter. Keep head_v <= 128 on the adapter path so
     # existing Kimi/Bailing conv offsets and Raiden transfer layouts stay
     # unchanged.
-    if pooled_gdn_ssm_is_panel_major(head_v):
+    if pooled_gdn_ssm_is_wide(head_v):
         if ssm_bytes % GRANULE_BYTES or conv_bytes % GRANULE_BYTES:
             raise ValueError(
                 "In-place pooled KDA requires granule-aligned state sizes; got "
@@ -786,8 +786,8 @@ def build_kimi_pooled_kda_op(
     supports (the unfused core is not available here). With value heads up
     to 128 wide, the state regions are gathered out of the pool, run through
     the kernel and scattered back. Wider value heads run in place on the pool
-    (`_run_in_place_pooled_kda`), with the recurrent state stored head-major
-    and panel-major.
+    (`_run_in_place_pooled_kda`); the pool stores their recurrent state
+    row-major either way.
 
     The manager block size (``cache_config.block_size``) lets the op size
     the state regions against the manager block and derive the

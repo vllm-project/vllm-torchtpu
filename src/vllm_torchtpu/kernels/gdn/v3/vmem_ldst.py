@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 from jax.experimental.pallas import tpu as pltpu
@@ -91,6 +93,35 @@ def load_compact_to_large(vmem_ref: jax.Ref) -> jax.Array:
     return jnp.concat(vreg_list, axis=-1).reshape(new_shape)
 
 
+def load_compact_rows(vmem_ref: Any) -> jax.Array:  # a (Transformed)Ref
+    """Strided-load a compact `[..., chunks, 1, lanes]` uint32 ref as rows.
+
+    Chunk `c` of row `r` is lane row `r * chunks + c`, so one strided load
+    per chunk gathers it for every row (as in tokamax's `layout_util`).
+
+    Returns:
+        uint32 [rows, chunks * lanes], with rows = prod(vmem_ref.shape[:-3]).
+    """
+    num_chunks, packing, num_lanes = vmem_ref.shape[-3:]
+    assert vmem_ref.dtype == jnp.uint32 and packing == 1
+    words = vmem_ref.reshape(-1, num_lanes)
+    chunks = [words[c::num_chunks] for c in range(num_chunks)]
+    return jnp.concat(chunks, axis=-1)
+
+
+def store_compact_rows(vmem_ref: Any, rows: jax.Array) -> None:
+    """Strided-store uint32 `[rows, chunks * lanes]` into a compact ref.
+
+    Inverse of `load_compact_rows`.
+    """
+    num_chunks, packing, num_lanes = vmem_ref.shape[-3:]
+    assert vmem_ref.dtype == jnp.uint32 and rows.dtype == jnp.uint32
+    assert packing == 1 and rows.shape[-1] == num_chunks * num_lanes
+    words = vmem_ref.reshape(-1, num_lanes)
+    for c in range(num_chunks):
+        words[c::num_chunks] = rows[:, c * num_lanes : (c + 1) * num_lanes]
+
+
 def load_and_select_states(
     metadata_ref: memory_ref.MetadataRef,
     p_id: jax.Array,
@@ -114,7 +145,8 @@ def load_and_select_states(
             [seq_tile_size, 1, prev_kernel_size, 1, dim_size].
         recurrent_in_slot_ref: Recurrent state read from HBM as uint32 words,
             of shape [seq_tile_size, 1, num_v_heads, kq_head_dim // packing,
-            v_head_dim].
+            v_head_dim], or [..., kq_head_dim, v_head_dim // num_lanes, 1,
+            num_lanes] when `cfg.compact_recurrent_state`.
         carry_conv_scratch_ref: Optional inter-tile convolution carry of shape
             [seq_tile_size, prev_kernel_size, 1, dim_size].
         carry_recurrent_scratch_ref: Optional inter-tile recurrent state carry of
@@ -149,8 +181,16 @@ def load_and_select_states(
 
         # Unpack the uint32 words to the state dtype, then upcast because
         # compute runs in fp32.
+        if cfg.compact_recurrent_state:
+            hbm_recurrent_words = load_compact_rows(recurrent_in_slot_ref.at[idx, 0])
+            # Free reshape: the wrapper requires d_k % num_sublanes == 0.
+            hbm_recurrent_words = hbm_recurrent_words.reshape(
+                cfg.num_v_heads, cfg.kq_head_dim, cfg.v_head_dim
+            )
+        else:
+            hbm_recurrent_words = recurrent_in_slot_ref[idx, 0]
         hbm_recurrent_state = pltpu.bitcast(
-            recurrent_in_slot_ref[idx, 0], cfg.dtypes.recurrent_state
+            hbm_recurrent_words, cfg.dtypes.recurrent_state
         ).astype(jnp.float32)
         prev_recurrent_state = jnp.where(has_initial_state, hbm_recurrent_state, 0)
 

@@ -17,8 +17,8 @@ Phase 1.1 of KIMI_LINEAR_POOLED_APC_PLAN.md: with value heads up to 128
 wide, the pooled op gathers each request's conv/SSM regions out of its pool
 block into dense batch-local buffers, runs the fused conv1d + GDN v3 kernel,
 and scatters the updated states back. Wider value heads (OLMo 3.5) run the
-same kernel in place on the pool, with the recurrent state stored head-major
-and panel-major. The dense reference is the same fused core with identity
+same kernel in place on the pool; the pool stores their recurrent state
+row-major either way. The dense reference is the same fused core with identity
 indices over null-slot-prepended buffers: identical values into the same
 kernel, so the paths agree up to any reassociation XLA applies around the
 state buffers (the conv state update is pure data movement and stays

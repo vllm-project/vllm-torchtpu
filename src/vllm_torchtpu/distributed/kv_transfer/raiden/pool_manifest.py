@@ -54,10 +54,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.gdn_pool_layout import (
-    GRANULE_FP32_WORDS,
     derive_pooled_gdn_state_layout,
     pooled_gdn_conv_state_bytes,
-    pooled_gdn_ssm_is_panel_major,
     pooled_gdn_ssm_state_bytes,
     pooled_gdn_state_dtypes,
     pooled_gdn_state_itemsize,
@@ -561,12 +559,6 @@ def _pooled_gdn_state_views(
     conv_bytes = pooled_gdn_conv_state_bytes(
         kernel_size=gdn_geometry.conv_kernel_size, conv_dim=gdn_geometry.conv_dim
     )
-    if pooled_gdn_ssm_is_panel_major(gdn_geometry.value_head_dim):
-        raise ManifestError(
-            f"pooled GDN transfer for {layer_name} assumes row-major SSM with "
-            f"value_head_dim <= {GRANULE_FP32_WORDS}; got "
-            f"{gdn_geometry.value_head_dim}"
-        )
     ssm_shape = (
         gdn_geometry.local_value_heads,
         gdn_geometry.value_head_dim,

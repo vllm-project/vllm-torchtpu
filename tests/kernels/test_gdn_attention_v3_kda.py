@@ -1734,7 +1734,7 @@ class KdaTilingAndValidationTest(parameterized.TestCase):
         return kwargs
 
     def test_rejects_unaligned_wide_value_heads_on_the_unified_pool(self):
-        """Unified-pool panel-major transfers require d_v divisible by 128."""
+        """The unified pool requires d_v to be a multiple of 128."""
         mesh = AbstractMesh(
             (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
         )
@@ -1755,7 +1755,7 @@ class KdaTilingAndValidationTest(parameterized.TestCase):
     def test_rejects_wide_value_heads_with_unaligned_key_heads_on_the_unified_pool(
         self,
     ):
-        """Panel-major transfers copy d_k rows per panel, a sublane multiple."""
+        """Wide compact states are reshaped by rows, so d_k is a sublane multiple."""
         mesh = AbstractMesh(
             (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
         )
