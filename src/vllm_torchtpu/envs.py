@@ -420,6 +420,7 @@ if TYPE_CHECKING:
     TPU_PREFILL_FUSED_QB_ABSORB: bool = False
     TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q: bool = False
     TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS: int = 0
+    TPU_DECODE_QB_PAIRS_PAD_ROWS: bool = False
     TPU_INDEXER_OVERLAP_QB_PAIRS: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS: int = 2048
@@ -3291,6 +3292,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS": env_nonnegative_int(
         "TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS", 0
     ),
+    # With TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS armed (and MIN_TOKENS > 0): a
+    # standalone decode bucket whose row count is not a multiple of 8 (the
+    # 4-row K3 / 5-row K4 batch-1 verify) zero-pads q_c to the next multiple of
+    # 8 and runs the 2-way intra-chip fused q_b + absorb kernel, instead of the
+    # replicated fp8_skinny q_b + XLA absorb (4 rows) or XLA's quantized q_b +
+    # absorb (5 rows, the kernel's tokens % 8 rule). The flag also lowers the
+    # effective MIN_TOKENS to 4 so the 4-row bucket reaches that branch.
+    # Padding rows are zeros and are sliced off. Default off: off, every path
+    # is unchanged.
+    "TPU_DECODE_QB_PAIRS_PAD_ROWS": env_bool("TPU_DECODE_QB_PAIRS_PAD_ROWS"),
     # With TPU_INDEXER_OVERLAP_QB_ABSORB: on the layers that run their own
     # sparse-indexer top-k, the q_b projection pinned under the local
     # SparseCore top-k runs 2-way across each chip's two TensorCores (each
