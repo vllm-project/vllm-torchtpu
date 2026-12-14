@@ -221,6 +221,22 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 if self.loop_requests
                 else []
             )
+            + (
+                [
+                    # `xreq_loads`: the request loop's loads, one bank per request, all
+                    # issued before the loop.
+                    ScratchReq("qx_ring", pltpu.VMEM((nreq, 8, ix.IDX_DIM), BF16)),
+                    ScratchReq("qx_rope", pltpu.VMEM((nreq, 1, 128), F32)),
+                    ScratchReq(
+                        "qx_old",
+                        pltpu.VMEM((nreq, MICRO, 1, 4, 256), f8),
+                        packed=True,
+                    ),
+                    ScratchReq("qx_sem", pltpu.SemaphoreType.DMA((3 * nreq,))),
+                ]
+                if self.xreq_loads
+                else []
+            )
             + (self._shard_scratch(ex) if self.shard_index else [])
             + (self._union_scratch(ex) if self.union_attn else [])
             + (self._dcp_scratch(g, ex) if self.dcp > 1 else [])
@@ -457,26 +473,34 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         l: Any,  # noqa: E741
         q: int,
         raw_q: jax.Array,
+        bank: Any = None,
     ) -> jax.Array:
         """Compressed key of request `q`'s group completed this step; writes its
-        outputs."""
+        outputs. `bank`: its loads were issued ahead (`_xreq_loads`) into that bank."""
         scr, g, T = ctx.scr, ctx.g, ctx.ex.T
         c0 = ctx.extra[CTXQ][q]
-        loads = [
-            pltpu.make_async_copy(src, dst, scr["qc_sem"].at[i])
-            for src, dst, i in (
-                (ctx.extra[RING].at[self.row_base(ctx, l) + q], scr["qc_ring"], 0),
-                (ctx.extra[ROPE_CK].at[q], scr["qc_rope"], 1),
-            )
-        ]
-        for cp in loads:
-            cp.start()
-            if not self.async_dma:
+        if bank is not None:
+            for cp in self._xreq_loads(ctx, l, q, bank)[:2]:
                 cp.wait()
-        if self.async_dma:  # VLLM_TPU_MK_QSEL_ASYNC: both in flight, waited once
+            ring = scr["qx_ring"][bank].astype(F32)
+            rope = scr["qx_rope"][bank]
+        else:
+            loads = [
+                pltpu.make_async_copy(src, dst, scr["qc_sem"].at[i])
+                for src, dst, i in (
+                    (ctx.extra[RING].at[self.row_base(ctx, l) + q], scr["qc_ring"], 0),
+                    (ctx.extra[ROPE_CK].at[q], scr["qc_rope"], 1),
+                )
+            ]
             for cp in loads:
-                cp.wait()
-        ring = scr["qc_ring"][...].astype(F32)
+                cp.start()
+                if not self.async_dma:
+                    cp.wait()
+            if self.async_dma:  # VLLM_TPU_MK_QSEL_ASYNC: both in flight, waited once
+                for cp in loads:
+                    cp.wait()
+            ring = scr["qc_ring"][...].astype(F32)
+            rope = None
         p3 = c0 + jax.lax.rem(3 - jax.lax.rem(c0, 4) + 4, 4)  # first position = 3 mod 4
         j0 = p3 - 3
         acc: Any = None
@@ -489,7 +513,8 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             m = jnp.where(pos >= c0, cur, old)
             acc = m if acc is None else acc + m
         pooled = rnd(acc * 0.25)
-        rope = scr["qc_rope"][...]
+        if rope is None:
+            rope = scr["qc_rope"][...]
         cos, sin = rope[:, : self.rot // 2], rope[:, self.rot // 2 : self.rot]
         ck = ix.index_rope(
             rmsnorm(pooled, ctx.sm(ctx._slot, "qsa_ikn"), g.eps, zero_centered=True),
@@ -528,33 +553,84 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 cp.wait()
         return ck, p3 // 4
 
+    def _recent_micro(self, ctx: Any, l: Any, q: Any) -> Any:  # noqa: E741
+        """Micro-page of request `q`'s group `g_a` (its recent tile's old members)."""
+        ga = ctx.extra[CTXQ][q] // 4
+        per_page = ctx.extra[POOL].shape[1] // MICRO
+        shift = per_page.bit_length() - 1
+        cshift = shift + self.dcp.bit_length() - 1  # DCP: a column covers `dcp * B`
+        qb = self.tab_base(ctx, l) + q
+        return self.tables(ctx)[1][qb, ga >> cshift] * per_page + (ga & (per_page - 1))
+
+    def _xreq_loads(self, ctx: Any, l: Any, q: Any, bank: Any) -> list:  # noqa: E741
+        """`xreq_loads` (VLLM_TPU_MK_QSA_XREQ_PREFETCH bit 1): request `q`'s loads of
+        the request loop (raw ring row, RoPE row for `_new_group`; `g_a`'s pool rows for
+        `_recent_tile`) into `bank`."""
+        scr = ctx.scr
+        per_page = ctx.extra[POOL].shape[1] // MICRO
+        shift = per_page.bit_length() - 1
+        micro = self._recent_micro(ctx, l, q)
+        return [
+            pltpu.make_async_copy(src, dst.at[bank], scr["qx_sem"].at[3 * bank + i])
+            for i, (src, dst) in enumerate(
+                (
+                    (ctx.extra[RING].at[self.row_base(ctx, l) + q], scr["qx_ring"]),
+                    (ctx.extra[ROPE_CK].at[q], scr["qx_rope"]),
+                    (
+                        ctx.extra[POOL].at[
+                            micro >> shift,
+                            pl.ds((micro & (per_page - 1)) * MICRO, MICRO),
+                        ],
+                        scr["qx_old"],
+                    ),
+                )
+            )
+        ]
+
+    def _issue_xreq_loads(self, ctx: Any, l: Any, n_loop: Any) -> None:  # noqa: E741
+        """Start every live request's `xreq_loads`, request `q` into bank `q`."""
+        for q in range(ctx.ex.MB // ctx.ex.T):
+
+            @pl.when(q < n_loop)
+            def _(q=q):
+                for cp in self._xreq_loads(ctx, l, q, q):
+                    cp.start()
+
     @_scoped("qsa_recent")
-    def _recent_tile(self, ctx: Any, l: Any, q: int) -> None:  # noqa: E741
+    def _recent_tile(self, ctx: Any, l: Any, q: int, bank: Any = None) -> None:  # noqa: E741
         """K / V of the 8 positions from `4 (ctx // 4)` in pool units (FP8 values,
         unscaled, as
         `attend_row`'s `recent` expects): old members from the pool, the step's tokens
-        FP8-quantised from `qf_kv` (stock write-then-read)."""
+        FP8-quantised from `qf_kv` (stock write-then-read). `bank`: the pool rows were
+        loaded ahead (`_xreq_loads`) into that bank."""
         ex, scr, T = ctx.ex, ctx.scr, ctx.ex.T
         c0 = ctx.extra[CTXQ][q]
         ga = c0 // 4
         per_page = ctx.extra[POOL].shape[1] // MICRO
         shift = per_page.bit_length() - 1
-        cshift = (
-            shift + self.dcp.bit_length() - 1
-        )  # DCP: a column covers `dcp * B` tokens
-        qb = self.tab_base(ctx, l) + q
-        micro = self.tables(ctx)[1][qb, ga >> cshift] * per_page + (ga & (per_page - 1))
-        cp = pltpu.make_async_copy(
-            ctx.extra[POOL].at[
-                micro >> shift, pl.ds((micro & (per_page - 1)) * MICRO, MICRO)
-            ],
-            scr["qc_old"],
-            scr["qc_sem"].at[0],
-        )
-        cp.start()
-        cp.wait()
+        old = scr["qc_old"]
+        if bank is None:
+            cshift = (
+                shift + self.dcp.bit_length() - 1
+            )  # DCP: a column covers `dcp * B` tokens
+            qb = self.tab_base(ctx, l) + q
+            micro = self.tables(ctx)[1][qb, ga >> cshift] * per_page + (
+                ga & (per_page - 1)
+            )
+            cp = pltpu.make_async_copy(
+                ctx.extra[POOL].at[
+                    micro >> shift, pl.ds((micro & (per_page - 1)) * MICRO, MICRO)
+                ],
+                scr["qc_old"],
+                scr["qc_sem"].at[0],
+            )
+            cp.start()
+            cp.wait()
+        else:  # issued ahead (`_xreq_loads`)
+            self._xreq_loads(ctx, l, q, bank)[2].wait()
+            old = scr["qx_old"].at[bank]
         sk, sv = ctx.extra[SCALES][0], ctx.extra[SCALES][1]
-        k8, v8 = _unpack_kv(scr["qc_old"], self.offset(ctx, l), ex.interpret)
+        k8, v8 = _unpack_kv(old, self.offset(ctx, l), ex.interpret)
         pad = jnp.zeros((4, 256), F32)
         k_old = jnp.concatenate([k8.astype(F32), pad], axis=0)
         v_old = jnp.concatenate([v8.astype(F32), pad], axis=0)
@@ -829,8 +905,11 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             # `skip_idle`: the loop stops after the last live request.
             n_loop = self._n_live(ctx) if self.skip_idle else nreq
 
+            xl = self.xreq_loads
+
             def req(q: Any, carry: Any) -> Any:
-                ck, gc = self._new_group(ctx, l, q, scr["qc_irq"][q])
+                bank = q if xl else None
+                ck, gc = self._new_group(ctx, l, q, scr["qc_irq"][q], bank)
 
                 def own() -> None:
                     score_merge(
@@ -848,9 +927,11 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                     pl.when(q // npr == self._run(ctx))(own)
                 else:
                     own()
-                self._recent_tile(ctx, l, q)
+                self._recent_tile(ctx, l, q, bank)
                 return carry
 
+            if xl:  # every live request's loads, one bank each, before the loop
+                self._issue_xreq_loads(ctx, l, n_loop)
             jax.lax.fori_loop(0, n_loop, req, 0)
             if self.shard_index:
                 self._exchange_selection(ctx)

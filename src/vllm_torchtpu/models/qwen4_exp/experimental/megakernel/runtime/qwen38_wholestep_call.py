@@ -386,8 +386,13 @@ def main_call_options() -> dict[str, Any]:
     dongruizi/qwen3.8-flash-next-r10-setup: VLLM_TPU_MK_WHOLE_SKIP_IDLE (request loops
     stop after the last live request; needs `wholeloop=1` and `wholeunion=1`),
     VLLM_TPU_MK_QSEL_ASYNC (selection DMAs issued together, waited once),
-    VLLM_TPU_MK_QSA_XMERGE (one selection + union exchange per QSA layer). Empty when
-    all are off, so the spec is unchanged."""
+    VLLM_TPU_MK_QSA_XMERGE (one selection + union exchange per QSA layer),
+    VLLM_TPU_MK_QSA_XREQ_PREFETCH bit 1 (the request loop's loads issued before it;
+    needs `wholeloop=1`). Empty when all are off, so the spec is unchanged.
+
+    Unlike the source branch, bit 0 (the union tile stream across requests) is not
+    ported: setting it is refused, and bit 1 does not add it from
+    VLLM_TPU_MK_QSA_XREQ_STREAM_ROWS rows on as the source's main call did."""
     out: dict[str, Any] = {}
     if envs.VLLM_TPU_MK_WHOLE_SKIP_IDLE and LOOP_REQUESTS and UNION_ATTN:
         out["skip_idle"] = True
@@ -395,6 +400,14 @@ def main_call_options() -> dict[str, Any]:
         out["async_dma"] = True
     if envs.VLLM_TPU_MK_QSA_XMERGE and SHARD_INDEX and UNION_ATTN:
         out["xmerge"] = True
+    x = int(envs.VLLM_TPU_MK_QSA_XREQ_PREFETCH)
+    if x & 1:
+        raise ValueError(
+            f"VLLM_TPU_MK_QSA_XREQ_PREFETCH={x}: bit 0 (the union tile stream across "
+            "requests) is not ported to this branch; use 2 (request-loop loads only)"
+        )
+    if x & 2 and LOOP_REQUESTS:
+        out["xreq_prefetch"] = 2
     return out
 
 

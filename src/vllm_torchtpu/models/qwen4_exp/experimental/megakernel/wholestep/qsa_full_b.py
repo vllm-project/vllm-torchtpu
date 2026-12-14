@@ -100,6 +100,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
         small_batch: bool = False,
         async_dma: bool = False,
         xmerge: bool = False,
+        xreq_prefetch: int = 0,
         **kw: Any,
     ) -> None:
         """`carrier`: "" = prototype contiguous keys `[requests, max_groups, 128]`;
@@ -214,6 +215,14 @@ class QSAFullIndexedBlock(QSAFullBlock):
         # destinations (row ids into SMEM, the new group's loads / stores) issued
         # together and waited once instead of in start-wait pairs. Same bytes.
         self.async_dma = bool(async_dma)
+        # `xreq_prefetch` (VLLM_TPU_MK_QSA_XREQ_PREFETCH, stage C), bit 1 (needs
+        # `loop_requests`): the request loop's own loads (raw ring row, RoPE row, recent
+        # tile's pool rows) are issued before the loop, one bank per request. Exact.
+        # Bit 0 (the union tile stream across requests) is not ported.
+        assert not int(xreq_prefetch) & 1, (
+            "xreq_prefetch bit 0 (cross-request union tile stream) is not ported"
+        )
+        self.xreq_loads = bool(int(xreq_prefetch) & 2) and bool(loop_requests)
         self.small_batch = bool(small_batch)
         self.dcp = max(int(dcp), 1)
         assert self.dcp in (1, 2), dcp

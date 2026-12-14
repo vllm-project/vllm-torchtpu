@@ -329,6 +329,7 @@ def _run_c(
     skip_idle: bool = False,
     async_dma: bool = False,
     xmerge: bool = False,
+    xreq: int = 0,
     key_mp: int = 0,
     fast_thr: bool = False,
     R: int = 2,
@@ -403,6 +404,7 @@ def _run_c(
         manager_pages=key_mp,
         fast_thr=fast_thr,
         **(dict(xmerge=True) if xmerge else {}),
+        **(dict(xreq_prefetch=xreq) if xreq else {}),
     )
     spec = wholestep_spec(
         g_,
@@ -1573,3 +1575,42 @@ def test_qsa_xmerge_lost_union_is_caught(monkeypatch):
     run = _main_run(16, xmerge=True)
     with pytest.raises(AssertionError):
         _assert_live_identical(base, run, 4)
+
+
+# Ragged requests for the cross-request prefetch (ctx 3: no pool-path group).
+CTX_XREQ = [3001, 100, 3, 2000, 50, 3001, 1, 777]
+
+
+@pytest.mark.parametrize("B,dcp", [(8, 1), (8, 2), (32, 1), (32, 2)])
+def test_xreq_loads_bit_identical(monkeypatch, B, dcp):
+    """VLLM_TPU_MK_QSA_XREQ_PREFETCH=2: the request loop's loads (raw ring row, RoPE
+    row, recent tile's pool rows) issued before the loop, one bank per request; every
+    output byte-identical, with and without main-KV DCP, alone and with async selection
+    DMAs and the merged exchange."""
+    kw = dict(
+        long=True, rank_ids=True, union=True, shard=True, loop=True, B=B, ctx=CTX_XREQ
+    )
+    if dcp > 1:
+        monkeypatch.setenv("VLLM_TPU_QSA_MAIN_KV_DCP", str(dcp))
+        kw.update(dcp=dcp, shared_kv=True)
+    base = _run_c(**kw)
+    assert np.isfinite(base[0]).all()
+    nreq = max(16, B) // 4
+    _assert_live_identical(base, _run_c(**kw, xreq=2), nreq)
+    run = _run_c(**kw, xreq=2, async_dma=True, xmerge=True)
+    _assert_live_identical(base, run, nreq)
+
+
+def test_xreq_loads_skip_idle_bit_identical():
+    """The request-loop loads under `skip_idle`: only live requests' loads are issued
+    (and waited)."""
+    kw = dict(long=True, rank_ids=True, union=True, shard=True, loop=True, B=32)
+    kw["ctx"] = [3001, 100, 3, 2000, 0, 0, 0, 0]
+    base = _run_c(**kw)
+    _assert_live_identical(base, _run_c(**kw, xreq=2, skip_idle=True), 4)
+
+
+def test_xreq_stream_bit_is_refused():
+    """Bit 0 (the union tile stream across requests) is not ported."""
+    with pytest.raises(AssertionError):
+        _run_c(long=True, union=True, shard=True, loop=True, xreq=1)

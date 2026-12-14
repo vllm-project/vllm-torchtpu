@@ -517,6 +517,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # compressed-key DCP): the selection exchange and the union exchange of each QSA
     # layer go out as one all-gather (`xmerge`). Exact: same int32 payloads.
     "VLLM_TPU_MK_QSA_XMERGE": env_bool("VLLM_TPU_MK_QSA_XMERGE"),
+    # Whole-step QSA cross-request prefetch (main call; exact, only the DMA schedule
+    # changes). Bit mask; 2: the request loop's per-request loads (raw ring row, RoPE
+    # row, recent tile's pool rows) are issued before it (`wholeloop=1`). Bit 0 (the
+    # union tile stream across requests) is not ported and is refused.
+    "VLLM_TPU_MK_QSA_XREQ_PREFETCH": env_nonnegative_int(
+        "VLLM_TPU_MK_QSA_XREQ_PREFETCH", 0
+    ),
     "CDK_OUTPUT_DIR": env_str("CDK_OUTPUT_DIR", "/tmp/cdk_output"),
 }
 
@@ -596,6 +603,7 @@ _COMPILE_KEY_OMIT_WHEN_FALSE = frozenset(
         "VLLM_TPU_MK_WHOLE_SKIP_IDLE",
         "VLLM_TPU_MK_QSEL_ASYNC",
         "VLLM_TPU_MK_QSA_XMERGE",
+        "VLLM_TPU_MK_QSA_XREQ_PREFETCH",
         "VLLM_TPU_MTP_DRAFT_FAST_QSA",
     }
 )

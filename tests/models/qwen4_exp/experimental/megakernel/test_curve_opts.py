@@ -163,7 +163,6 @@ REMOVED_ABLATION_ENVS = (
     "VLLM_TPU_MK_QSA_UNION_SPLIT",
     "VLLM_TPU_MK_QSA_EARLY_LOADS",
     "VLLM_TPU_MK_QSA_PAIR_SCORE",
-    "VLLM_TPU_MK_QSA_XREQ_PREFETCH",
 )
 
 # Re-ported default-off from dongruizi/qwen3.8-flash-next-r10-setup (the reference
@@ -174,6 +173,7 @@ PORTED_R10_ENVS = (
     "VLLM_TPU_MK_WHOLE_SKIP_IDLE",
     "VLLM_TPU_MK_QSEL_ASYNC",
     "VLLM_TPU_MK_QSA_XMERGE",
+    "VLLM_TPU_MK_QSA_XREQ_PREFETCH",
 )
 
 
