@@ -19,7 +19,7 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
-# TODO(DRZDONG): drop this guard once #2608 is on main. Until then the shared code this
+# TODO: drop this guard once #2608 is on main. Until then the shared code this
 # module needs is missing there and the module is skipped.
 try:
     from vllm_torchtpu.worker import cpu_pinning  # noqa: F401

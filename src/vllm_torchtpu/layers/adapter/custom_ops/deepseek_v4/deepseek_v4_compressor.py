@@ -47,7 +47,7 @@ logger = init_logger(__name__)
 _compressor_op_cache = {}
 
 # The mesh has no batch axis today, so every batch-axis spec resolves to None.
-# TODO(patemotter): name it here once the DP-attention PR adds the axis.
+# TODO: name it here once the DP-attention PR adds the axis.
 BATCH_AXIS = None
 
 
