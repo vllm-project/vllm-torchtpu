@@ -679,7 +679,14 @@ def _raiden_dst_dcp_size(vllm_config: VllmConfig) -> int:
         )
     )
     if degree <= 0 or _raiden_dst_shards() % degree:
-        raise ValueError("destination DCP size must divide destination TP size")
+        # A DCP destination holds each DCP shard on dst_shards // degree TP
+        # workers (one per DCP lane).
+        raise ValueError(
+            "destination DCP size must divide destination TP size: "
+            "destination_decode_context_parallel_size must be positive and "
+            "TPU_RAIDEN_DST_SHARDS a multiple of it, got "
+            f"{degree} and {_raiden_dst_shards()}"
+        )
     return degree
 
 
@@ -3570,7 +3577,7 @@ class TPURaidenConnectorWorker:
         dp_size = int(parallel_config.data_parallel_size or 1)
         supported = (
             "Raiden GLM admission supports prefill tp{N}/dp1 -> decode tp1/dp{M}, "
-            "and prefill pp{N}/tp1 -> decode tp{M}/dcp{M}/dp1"
+            "and prefill pp{N}/tp1 -> decode tp{M}/dcp{D}/dp1 (D divides M)"
         )
         if pcp_size != 1:
             raise ValueError(
@@ -3612,16 +3619,11 @@ class TPURaidenConnectorWorker:
             # rank k on the same token shard; _check_identity_dcp_rank pins it.
             self._check_identity_dcp_rank(dcp_size)
             return f"tp{tp_size}dcp{dcp_size}_decode"
-        if tp_size > 1 and dcp_size == tp_size and dp_size == 1:
-            # Every TP worker holds one DCP shard of the token positions, so
-            # it must be the DCP rank its producer spans are routed to.
-            from vllm_torchtpu.distributed.dcp import get_dcp_rank
-
-            if get_dcp_rank() != self.tp_rank:
-                raise ValueError(
-                    "Raiden GLM DCP decode requires dcp_rank == tp_rank: "
-                    f"dcp_rank={get_dcp_rank()}, tp_rank={self.tp_rank}"
-                )
+        if tp_size > 1 and dcp_size > 1 and tp_size % dcp_size == 0 and dp_size == 1:
+            # Every TP worker holds one DCP shard of the token positions: shard
+            # tp_rank % dcp_size, the shard its producer spans are routed to
+            # (lower_glm_dcp_row_spans ships one copy per DCP lane when TP > DCP).
+            self._check_dcp_rank_is_tp_rank_mod(dcp_size, "Raiden GLM DCP decode")
             return f"tp{tp_size}dcp{dcp_size}_decode"
         if tp_size != 1:
             raise ValueError(
@@ -3676,33 +3678,31 @@ class TPURaidenConnectorWorker:
 
     def _check_identity_dcp_rank(self, dcp_size: int) -> None:
         """Rank k ships to (or loads from) the peer's rank k, so rank k must
-        hold the same token shard on both legs. vLLM forms DCP groups from
-        consecutive TP ranks, so tp_rank % dcp_size is the shard; checking it
-        on each leg pins the rank -> shard map both legs share."""
+        hold the same token shard on both legs; checking tp_rank % dcp_size on
+        each leg pins the rank -> shard map both legs share."""
+        self._check_dcp_rank_is_tp_rank_mod(dcp_size, "Raiden GLM DCP identity")
+
+    def _check_dcp_rank_is_tp_rank_mod(self, dcp_size: int, what: str) -> None:
+        """vLLM forms DCP groups from consecutive TP ranks, so a worker's DCP
+        shard is tp_rank % dcp_size; refuse a layout where it is not."""
         from vllm_torchtpu.distributed.dcp import get_dcp_rank
 
         if get_dcp_rank() != self.tp_rank % dcp_size:
             raise ValueError(
-                "Raiden GLM DCP identity requires dcp_rank == tp_rank % "
-                f"dcp_size: dcp_rank={get_dcp_rank()}, tp_rank={self.tp_rank}, "
+                f"{what} requires dcp_rank == tp_rank % dcp_size: "
+                f"dcp_rank={get_dcp_rank()}, tp_rank={self.tp_rank}, "
                 f"dcp_size={dcp_size}"
             )
 
     def _validate_glm_dcp_destination(self, supported: str) -> None:
-        dst_dcp_size = _raiden_dst_dcp_size(self.vllm_config)
+        # Refuses a TPU_RAIDEN_DST_SHARDS that is not a whole number of DCP lanes.
+        _raiden_dst_dcp_size(self.vllm_config)
         if not _engine_is_pipeline(self.vllm_config) or self.tp_size != 1:
             raise ValueError(
                 f"{supported}; a DCP destination needs a pipeline-parallel TP1 "
                 f"producer, got pipeline_parallel_size="
                 f"{_pipeline_parallel_size(self.vllm_config)}, "
                 f"tensor_parallel_size={self.tp_size}"
-            )
-        if _raiden_dst_shards() != dst_dcp_size:
-            raise ValueError(
-                "A GLM DCP destination shards the cache over all of its TP "
-                "workers: TPU_RAIDEN_DST_SHARDS must equal "
-                "destination_decode_context_parallel_size, got "
-                f"{_raiden_dst_shards()} and {dst_dcp_size}"
             )
         interleave = _raiden_dst_interleave_tokens(self.vllm_config)
         page_tokens = int(self.vllm_config.cache_config.block_size)
@@ -4089,6 +4089,86 @@ class TPURaidenConnectorWorker:
             raise ValueError("TPU_RAIDEN_TRANSFER_PARALLELISM must be positive")
         return parallelism
 
+    def _validate_source_parallelism_registration(
+        self, transfer_parallelism: int
+    ) -> int:
+        """TPU_RAIDEN_SOURCE_PARALLELISM: the source unit count of a GLM DCP
+        decode fed by a pipeline prefill whose stage count is not this
+        decode's TP (PP8 -> TP16/DCP16 or TP16/DCP8). Each stage holds every
+        token of its layers and lowers with lower_glm_dcp_row_spans, which
+        routes chunk c to destination unit lane * dst_dcp_size + c %
+        dst_dcp_size (one copy per DCP lane; lane 0 only when DCP == TP)
+        whatever the stage count, so only the decode's expected source count
+        changes. Returns the knob, 0 when unset; refuses every use outside
+        that one pairing."""
+        srcp = int(tpu_envs.TPU_RAIDEN_SOURCE_PARALLELISM or 0)
+        if srcp <= 0:
+            return 0
+        if self.is_producer:
+            raise ValueError(
+                "TPU_RAIDEN_SOURCE_PARALLELISM is consumer-only; "
+                "a producer publishes TPU_RAIDEN_TRANSFER_PARALLELISM as its "
+                f"source count: TPU_RAIDEN_SOURCE_PARALLELISM={srcp}, "
+                f"TPU_RAIDEN_TRANSFER_PARALLELISM={transfer_parallelism}"
+            )
+        if (
+            not _use_raiden_glm_admission()
+            or _raiden_glm_dcp_identity()
+            or self._stage3_kimi
+            or _use_raiden_dsv4_admission()
+        ):
+            raise ValueError(
+                "TPU_RAIDEN_SOURCE_PARALLELISM needs "
+                "TPU_RAIDEN_GLM_ADMISSION=1 without TPU_RAIDEN_GLM_DCP_IDENTITY "
+                "(a pipeline prefill feeding a GLM DCP decode); other "
+                "admissions tie token or head ownership to the source count: "
+                f"TPU_RAIDEN_SOURCE_PARALLELISM={srcp}"
+            )
+        tp_size = int(self.tp_size)
+        dcp_size = int(
+            self.vllm_config.parallel_config.decode_context_parallel_size or 1
+        )
+        if _engine_is_pipeline(self.vllm_config) or dcp_size <= 1 or tp_size % dcp_size:
+            raise ValueError(
+                "TPU_RAIDEN_SOURCE_PARALLELISM needs a "
+                "non-pipeline GLM DCP decode with decode_context_parallel_size "
+                f"> 1 dividing tensor_parallel_size: tp={tp_size}, dcp={dcp_size}, "
+                f"pipeline={_engine_is_pipeline(self.vllm_config)}, "
+                f"TPU_RAIDEN_SOURCE_PARALLELISM={srcp}"
+            )
+        text = str(tpu_envs.TPU_RAIDEN_PRODUCER_STAGE_LAYERS or "").strip()
+        if not _use_per_stage_pool_tags() or not text:
+            raise ValueError(
+                "TPU_RAIDEN_SOURCE_PARALLELISM counts pipeline "
+                "stages, which the decode learns only from "
+                "TPU_RAIDEN_POOL_TAGS_PER_STAGE=1 and "
+                "TPU_RAIDEN_PRODUCER_STAGE_LAYERS: "
+                f"per_stage={_use_per_stage_pool_tags()}, "
+                f"TPU_RAIDEN_PRODUCER_STAGE_LAYERS={text!r}, "
+                f"TPU_RAIDEN_SOURCE_PARALLELISM={srcp}"
+            )
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import (
+            parse_stage_layer_counts,
+        )
+
+        stages = len(parse_stage_layer_counts(text))
+        if stages != srcp:
+            raise ValueError(
+                "TPU_RAIDEN_SOURCE_PARALLELISM must equal the "
+                "producer stage count in TPU_RAIDEN_PRODUCER_STAGE_LAYERS: "
+                f"TPU_RAIDEN_SOURCE_PARALLELISM={srcp}, stages={stages} "
+                f"({text!r})"
+            )
+        logger.info(
+            "TPU_RAIDEN_SOURCE_PARALLELISM engaged: source=%d local=%d "
+            "dst_dcp=%d dst_shards=%d",
+            srcp,
+            int(transfer_parallelism),
+            dcp_size,
+            tp_size,
+        )
+        return srcp
+
     def _local_raiden_transfer_rank(self) -> int:
         if _engine_is_pipeline(self.vllm_config):
             from vllm.distributed.parallel_state import get_pp_group
@@ -4296,6 +4376,7 @@ class TPURaidenConnectorWorker:
                 "Raiden transfer rank is outside the admitted parallelism: "
                 f"rank={transfer_rank}, parallelism={transfer_parallelism}"
             )
+        self._validate_source_parallelism_registration(transfer_parallelism)
 
         unit = self._new_raiden_id(self._raiden_work_unit_fields(transfer_rank))
         if _reshard_store_mode():
@@ -5157,6 +5238,7 @@ class TPURaidenConnectorWorker:
                         block_ids=list(scheduler_ids),
                         dst_dcp_size=dst_dcp_size,
                         interleave_tokens=dst_interleave_tokens,
+                        dst_shards=_raiden_dst_shards(),
                     )
                     for tag in transfer_tags
                 ]
@@ -5486,6 +5568,18 @@ class TPURaidenConnectorWorker:
         source ranks to be contiguous from zero."""
         parallelism = int(req_meta.src_parallelism)
         expected = int(tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM)
+        # TPU_RAIDEN_SOURCE_PARALLELISM: a pipeline producer's stage count.
+        srcp = int(tpu_envs.TPU_RAIDEN_SOURCE_PARALLELISM or 0)
+        if srcp > 0 and not self.is_producer:
+            if parallelism != srcp:
+                raise ValueError(
+                    "Stage-3 source parallelism does not match "
+                    "TPU_RAIDEN_SOURCE_PARALLELISM: "
+                    f"source={parallelism}, "
+                    f"TPU_RAIDEN_SOURCE_PARALLELISM={srcp}, "
+                    f"TPU_RAIDEN_TRANSFER_PARALLELISM={expected}"
+                )
+            expected = srcp
         if parallelism != expected:
             raise ValueError(
                 "Stage-3 source parallelism does not match destination "

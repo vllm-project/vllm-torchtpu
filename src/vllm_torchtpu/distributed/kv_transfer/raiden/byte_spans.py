@@ -63,43 +63,66 @@ _GLM_DCP_IDENTITY_SLICE_CACHE: dict[
 ] = {}
 _GLM_DCP_IDENTITY_PREFIX_CACHE_MAX = 64
 _GLM_DCP_IDENTITY_SLICE_CACHE_MAX = 128
-# GLM DCP row spans (`lower_glm_dcp_row_spans`): for a fixed geometry the span of
-# chunk c does not depend on the request, so chunks 0..L of any request are the
-# first L+1 entries of one growing tuple per geometry; only the padding spans
-# past the last chunk (fewer than dst_dcp_size) are built per request.
-_GLM_DCP_ROW_PREFIX_CACHE: dict[tuple[int, int, int], tuple[PoolByteSpan, ...]] = {}
+# GLM DCP row spans (`lower_glm_dcp_row_spans`): for a fixed geometry the spans of
+# chunk c do not depend on the request, so chunks 0..L of any request are the
+# first (L+1) * lanes entries of one growing tuple per geometry; only the padding
+# spans past the last chunk (fewer than dst_dcp_size chunks) are built per request.
+_GLM_DCP_ROW_PREFIX_CACHE: dict[
+    tuple[int, int, int, int], tuple[PoolByteSpan, ...]
+] = {}
 _GLM_DCP_ROW_PREFIX_CACHE_MAX = 64
 
 
-def _glm_dcp_row_span(
+def _glm_dcp_row_spans(
     chunk: int,
     src_chunk_index: int,
     chunks_per_page: int,
     chunk_bytes: int,
     dst_dcp_size: int,
-) -> PoolByteSpan:
+    lanes: int,
+) -> tuple[PoolByteSpan, ...]:
+    """The spans of destination chunk ``chunk``: one per DCP lane, to unit
+    ``lane * dst_dcp_size + chunk % dst_dcp_size`` at the same offset. With one
+    lane the unit is ``chunk % dst_dcp_size`` (None when DCP is 1)."""
     src_page, src_chunk = divmod(src_chunk_index, chunks_per_page)
-    return PoolByteSpan(
-        src_block_ordinal=src_page,
-        src_offset_bytes=src_chunk * chunk_bytes,
-        dst_block_index=0,
-        dst_offset_bytes=chunk // dst_dcp_size * chunk_bytes,
-        size_bytes=chunk_bytes,
-        dst_unit_ordinal=chunk % dst_dcp_size if dst_dcp_size > 1 else None,
+    shard = chunk % dst_dcp_size
+    return tuple(
+        PoolByteSpan(
+            src_block_ordinal=src_page,
+            src_offset_bytes=src_chunk * chunk_bytes,
+            dst_block_index=0,
+            dst_offset_bytes=chunk // dst_dcp_size * chunk_bytes,
+            size_bytes=chunk_bytes,
+            dst_unit_ordinal=(
+                lane * dst_dcp_size + shard
+                if lanes > 1
+                else (shard if dst_dcp_size > 1 else None)
+            ),
+        )
+        for lane in range(lanes)
     )
 
 
 def _cached_glm_dcp_row_prefix(
-    num_chunks: int, chunks_per_page: int, chunk_bytes: int, dst_dcp_size: int
+    num_chunks: int,
+    chunks_per_page: int,
+    chunk_bytes: int,
+    dst_dcp_size: int,
+    lanes: int = 1,
 ) -> tuple[PoolByteSpan, ...]:
-    """The spans of chunks 0..num_chunks-1 (no padding), from a per-geometry cache."""
-    key = (chunks_per_page, chunk_bytes, dst_dcp_size)
+    """The spans of chunks 0..num_chunks-1 (no padding), ``lanes`` per chunk,
+    from a per-geometry cache."""
+    key = (chunks_per_page, chunk_bytes, dst_dcp_size, lanes)
+    want = num_chunks * lanes
     prefix = _GLM_DCP_ROW_PREFIX_CACHE.get(key)
-    if prefix is None or len(prefix) < num_chunks:
-        start = len(prefix) if prefix is not None else 0
+    if prefix is None or len(prefix) < want:
+        start = len(prefix) // lanes if prefix is not None else 0
         extra = tuple(
-            _glm_dcp_row_span(c, c, chunks_per_page, chunk_bytes, dst_dcp_size)
+            span
             for c in range(start, num_chunks)
+            for span in _glm_dcp_row_spans(
+                c, c, chunks_per_page, chunk_bytes, dst_dcp_size, lanes
+            )
         )
         prefix = (prefix + extra) if prefix is not None else extra
         if (
@@ -108,7 +131,7 @@ def _cached_glm_dcp_row_prefix(
         ):
             _GLM_DCP_ROW_PREFIX_CACHE.pop(next(iter(_GLM_DCP_ROW_PREFIX_CACHE)))
         _GLM_DCP_ROW_PREFIX_CACHE[key] = prefix
-    return prefix if len(prefix) == num_chunks else prefix[:num_chunks]
+    return prefix if len(prefix) == want else prefix[:want]
 
 
 def _as_block_ids_tuple(block_ids: Sequence[int]) -> tuple[int, ...]:
@@ -656,14 +679,33 @@ def lower_glm_dcp_row_spans(
     block_ids: Sequence[int],
     dst_dcp_size: int,
     interleave_tokens: int,
+    dst_shards: int | None = None,
 ) -> PoolSpanRegistration:
-    """Lower a GLM cache holding every token to a DCP-sharded destination."""
+    """Lower a GLM cache holding every token to a DCP-sharded destination.
+
+    ``dst_shards`` is the destination's TP worker count. vLLM forms DCP
+    groups from consecutive TP ranks, so a TP > DCP destination holds DCP
+    shard s on the ``dst_shards // dst_dcp_size`` workers
+    ``lane * dst_dcp_size + s`` (one per DCP lane), and every chunk ships
+    once per lane, to the same offset on each. ``None``, or a value equal to
+    ``dst_dcp_size``, keeps one worker per shard: the spans, their order and
+    ``declared_bytes`` are then exactly those of a DCP == TP destination.
+    """
     if not tag:
         raise ValueError("pool tag must not be empty")
     if num_tokens <= 0:
         raise ValueError("num_tokens must be positive")
     if dst_dcp_size <= 0:
         raise ValueError("dst_dcp_size must be positive")
+    if dst_shards is None:
+        lanes = 1
+    else:
+        if dst_shards <= 0 or dst_shards % dst_dcp_size:
+            raise ValueError(
+                "dst_shards must be a positive multiple of dst_dcp_size: "
+                f"dst_shards={dst_shards}, dst_dcp_size={dst_dcp_size}"
+            )
+        lanes = dst_shards // dst_dcp_size
     chunk_bytes = glm_dcp_chunk_bytes(
         page_tokens=page_tokens,
         live_bytes_per_block=live_bytes_per_block,
@@ -682,11 +724,15 @@ def lower_glm_dcp_row_spans(
     chunks_per_rank = last_chunk // dst_dcp_size + 1
     # Chunks 0..last_chunk come from the per-geometry cache; the chunks that pad
     # the count to a multiple of dst_dcp_size repeat the last chunk's source.
+    # With TP > DCP every chunk ships once per DCP lane (see _glm_dcp_row_spans).
     spans = _cached_glm_dcp_row_prefix(
-        last_chunk + 1, chunks_per_page, chunk_bytes, dst_dcp_size
+        last_chunk + 1, chunks_per_page, chunk_bytes, dst_dcp_size, lanes
     ) + tuple(
-        _glm_dcp_row_span(chunk, last_chunk, chunks_per_page, chunk_bytes, dst_dcp_size)
+        span
         for chunk in range(last_chunk + 1, chunks_per_rank * dst_dcp_size)
+        for span in _glm_dcp_row_spans(
+            chunk, last_chunk, chunks_per_page, chunk_bytes, dst_dcp_size, lanes
+        )
     )
     return PoolSpanRegistration(
         tag=tag,
