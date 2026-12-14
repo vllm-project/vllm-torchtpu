@@ -182,6 +182,22 @@ def get_tpu_multihost_topology(
     return topo
 
 
+def _check_sparse_mla_gather_env() -> None:
+    """Reject, at startup, live-group gather settings the native SparseCore
+    gather would refuse only when the first such bucket is traced."""
+    buffers = envs.TPU_SPARSE_MLA_GATHER_BUFFERS
+    if buffers < 2:
+        raise ValueError(
+            f"TPU_SPARSE_MLA_GATHER_BUFFERS must be at least 2, got {buffers}"
+        )
+    if envs.TPU_SPARSE_MLA_GATHER_SKIP_DEAD and buffers <= 2:
+        raise ValueError(
+            "TPU_SPARSE_MLA_GATHER_SKIP_DEAD=1 skips dead streams in the live-group "
+            "gather ring, which needs TPU_SPARSE_MLA_GATHER_BUFFERS > 2 "
+            f"(got {buffers})."
+        )
+
+
 # ---------------------------------------------------------------------------
 # Modules/attrs whose @torch.compile(dynamic=True) wrappers must be removed.
 # Each entry is (module_path, function_name).
@@ -681,6 +697,7 @@ class TpuPlatform(Platform):
                 "nothing. Unset it; the fused expert-parallel MoE kernel is "
                 "USE_MOE_FUSED_EP_KERNEL=1."
             )
+        _check_sparse_mla_gather_env()
         patch_registry.apply(
             "platform_activation", model_config=vllm_config.model_config
         )
