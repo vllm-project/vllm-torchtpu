@@ -34,6 +34,12 @@ export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="/path/to/persistent_cache"
     - **Filling**: Only a compile fills the store (including the recompile of a stale entry on load). A `torch_compile_cache` that was already warm when the store was turned on adds no entries until its buckets compile again.
     - **Limit**: An edit to a traced file that changes a value baked into a custom op, without changing the graph, is not caught: the store replays the old program. Follow-ups: [#3924](https://github.com/vllm-project/vllm-torchtpu/issues/3924).
 
+6. **KV budget pin** (off by default; a model directory turns it on with the `SharedFeatures` field `kv_budget_pin_tolerance`, under `VLLM_CACHE_ROOT/kv_budget_pin`, or under `compilation_config.cache_dir` when that is set):
+    - **Purpose**: The backbone compile hash includes the KV block count, which follows an HBM measurement after `profile_run` that moves slightly from one start to the next. Each worker rank records the KV byte budget it used in `kv_budget_pin/<hash>/rank_<rank>_<dp_index>.json`, where `<hash>` covers vLLM's config factors and the TPU compile hash without the KV size (so a different model, dtype or `tensor_parallel_size` gets its own records). A later start reuses the recorded budget when it fits and is within the tolerance of what that rank measured, so the block count and the compile hash do not move and the saved compile cache is read.
+    - **Not used**: when the profile run is skipped (`--num-gpu-blocks-override` or the uniform hybrid sizing fixes the block count) or `--kv-cache-memory-bytes` is set.
+    - **Persistence**: Save and restore `kv_budget_pin` together with `torch_compile_cache`; without the records the next start measures again and compiles a new cache.
+    - **Reset**: Delete `VLLM_CACHE_ROOT/kv_budget_pin` to make every rank measure again. An unreadable record is ignored and replaced.
+
 ### `VLLM_TPU_RELOAD_COMPILED_EXECUTABLE` (Cold-Start Host DRAM Reduction)
 
 - **Default**: `0` (Disabled; opt-in temporary workaround until `torch_tpu` / `libtpu` frees compile-only PJRT host metadata natively).
