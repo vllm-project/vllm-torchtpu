@@ -38,6 +38,7 @@ def run_manual_triple_buffer(
     o_bref: Any,
     kv_bref: Any,
     lse_bref: Any | None = None,
+    zero_kv_slot: Callable[[int], None] | None = None,
 ) -> None:
     """Executes an explicit triple-buffered pipeline over `total_steps`.
 
@@ -57,12 +58,20 @@ def run_manual_triple_buffer(
       o_bref: Writeback-only ref for the attention output.
       kv_bref: Input/output ref for the KV cache.
       lse_bref: Optional writeback-only ref for the log-sum-exp values.
+      zero_kv_slot: Optional callable that zero-fills one KV input slot. When
+        set, the caller has zeroed slot 0 and this loop zeroes slots 1 and 2
+        before their first fetch, each while the fetches already issued are in
+        flight, and only when a step uses the slot.
     """
     with jax.named_scope("ep_initialize"):
         q_bref.copy_in(0, 0, total_steps)
         kv_bref.copy_in(0, 0, total_steps)
+        if zero_kv_slot is not None:
+            pl.when(total_steps > 1)(lambda: zero_kv_slot(1))
         q_bref.copy_in(1, 1, total_steps)
         kv_bref.copy_in(1, 1, total_steps)
+        if zero_kv_slot is not None:
+            pl.when(total_steps > 2)(lambda: zero_kv_slot(2))
 
     @pl.loop(0, total_steps)
     def steady_state(step):
