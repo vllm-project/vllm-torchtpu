@@ -1,0 +1,123 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The directory's ragged_gather_reduce_v2 copy (`kernels/`): config and kernel."""
+
+from types import SimpleNamespace
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2 import (
+    config as shared_config,
+)
+from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
+from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.kernels import (
+    ragged_gather_reduce_v2 as rgr_v2,
+)
+
+
+def _config(cls, hidden_size):
+    # Partitioning reads only the lane counts: 2 SparseCores x 16 subcores,
+    # 16 SIMD lanes, 128-lane TensorCore tiles.
+    tpu_info = SimpleNamespace(
+        num_lanes=128,
+        sparse_core=SimpleNamespace(num_cores=2, num_subcores=16, num_lanes=16),
+    )
+    return cls(
+        input_size=6 * 8192,
+        hidden_size=hidden_size,
+        source_rows=6 * 8192,
+        reduce_group_size=6,
+        in_dtype=jnp.bfloat16,
+        core_axis_name="core",
+        subcore_axis_name="subcore",
+        tpu_info=tpu_info,
+    )
+
+
+@pytest.mark.parametrize("hidden_size", [768, 2048, 4096, 7168])
+def test_config_matches_the_shared_config_where_that_is_legal(hidden_size):
+    shared = _config(shared_config.Config, hidden_size)
+    cfg = _config(rgr_v2.Config, hidden_size)
+
+    assert cfg.num_column_partitions == shared.num_column_partitions
+    assert cfg.num_row_partitions == shared.num_row_partitions
+    assert cfg.aligned_hidden_size == shared.aligned_hidden_size == hidden_size
+
+
+def test_config_partitions_an_odd_lane_tile_hidden_size():
+    """2688 = 21 x 128: the shared config keeps 32 row partitions for 16 SIMD
+    lanes; the copy splits the columns in two and pads them to 2 x 1408."""
+    with pytest.raises(AssertionError):
+        _ = _config(shared_config.Config, 2688).num_row_partitions
+    cfg = _config(rgr_v2.Config, 2688)
+
+    assert cfg.num_column_partitions == 2
+    assert cfg.num_row_partitions == 16
+    assert cfg.aligned_hidden_size == 2816
+
+
+def _reference_ragged_gather_reduce(
+    x: jax.Array,
+    indices: jax.Array,
+    topk_weights: jax.Array,
+    valid_rows_mask: jax.Array,
+    reduce_group_size: int,
+) -> jax.Array:
+    """Reference implementation of ragged gather reduce."""
+    out = x[indices] * topk_weights[:, None].astype(jnp.float32)
+    out = jnp.where(valid_rows_mask[:, None], out, 0)
+    out = out.reshape(-1, reduce_group_size, out.shape[-1])
+    out = jnp.sum(out, axis=1).astype(jnp.bfloat16)
+    return out
+
+
+@pytest.mark.tpu_test
+def test_sc_ragged_gather_reduce_v2_odd_lane_tile_hidden():
+    """v2 is correct at a hidden size of an odd number of lane tiles
+    (2688 = 21 x 128, Nemotron-3-Nano), which no power-of-two column split
+    divides: the columns are padded to the partitioned width."""
+    out_size, hidden, rgs = 49152, 2688, 6
+    start, end = 6144, 12288
+    key = jax.random.key(0)
+    x = jax.random.normal(key, (out_size, hidden), jnp.float32)
+    x = x.astype(jnp.bfloat16)
+    indices = jax.random.permutation(key, out_size)
+    topk_weights = jax.random.normal(key, (out_size,), jnp.bfloat16)
+    valid_rows_mask = jnp.logical_and(start <= indices, indices < end)
+    cfg = rgr_v2.Config(
+        input_size=indices.size,
+        hidden_size=hidden,
+        source_rows=out_size,
+        reduce_group_size=rgs,
+        in_dtype=x.dtype,
+        core_axis_name="core",
+        subcore_axis_name="subcore",
+        tpu_info=pltpu.get_tpu_info(),
+    )
+    if get_sparse_core_info(cfg.tpu_info) is None:
+        pytest.skip("no SparseCore on this TPU")
+    assert not cfg.should_fallback
+    assert cfg.num_row_partitions <= cfg.sc_info.num_lanes
+    assert cfg.aligned_hidden_size > hidden
+    desired = _reference_ragged_gather_reduce(
+        x, indices, topk_weights, valid_rows_mask, rgs
+    )
+    actual = rgr_v2.ragged_gather_reduce_v2(
+        x, indices, topk_weights, valid_rows_mask, rgs
+    )
+    np.testing.assert_allclose(actual, desired, atol=1e-2, rtol=1e-2)

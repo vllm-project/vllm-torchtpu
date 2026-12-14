@@ -1,0 +1,183 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""SparseCore ragged_gather_reduce_v2 for hidden sizes of an odd lane-tile count.
+
+Nemotron-3-Nano's hidden size 2688 = 21 x 128 has no power-of-two column split
+that divides it, so the shared v2 config ends with more row partitions than
+SIMD lanes. `Config.num_column_partitions` and `ragged_gather_reduce_v2` are
+copied from `kernels/sparse_core/ragged_gather_reduce_v2/` (config.py and
+wrapper.py) at 498a0df735; changes: the legal-partitioning loop drops its
+lane-alignment condition, and the wrapper pads x's columns to
+`aligned_hidden_size`. The kernel itself is the shared one.
+"""
+
+import functools
+
+import jax
+import jax.numpy as jnp
+from jax.experimental.pallas import tpu as pltpu
+from jax.experimental.pallas import tpu_sc as plsc
+
+from vllm_torchtpu.kernels.sparse_core import core_map_helper
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2 import (
+    config,
+    memory_ref,
+    wrapper,
+)
+
+
+class Config(config.Config):
+    @property
+    def num_column_partitions(self) -> int:
+        """Calculates the number of row partitions."""
+        # DMA constraint requires column partition to be multiple of lane size.
+        # Prefer to use a large number of column partitions, as long as each
+        # partition's size is not too small for DMA pipeline efficiency and each
+        # partition's size can divide the hidden size.
+        # Each column partition will do DMA pipelining on col_size.
+        num_lanes = self.tpu_info.num_lanes
+        num_simd_lanes = self.sc_info.num_lanes
+        preferred_num_stages = 4
+        num_column_partitions = 1
+        while (
+            self.num_tot_cores % (num_column_partitions * 2) == 0
+            and self.hidden_size % (num_lanes * num_column_partitions * 2) == 0
+            and self.hidden_size // (num_column_partitions * 2 * num_lanes)
+            >= preferred_num_stages
+        ):
+            next_candidate = num_column_partitions * 2
+            next_row_partitions = self.num_tot_cores // next_candidate
+
+            # Calculate exactly how many pipeline invocations (outer loop).
+            row_chunk_size = self.get_row_chunk_size(next_row_partitions)
+            num_iterations = self.input_size // (row_chunk_size * next_row_partitions)
+
+            # Too many row partitions for the SIMD lanes: split the columns
+            # further before weighing the iteration count.
+            if self.num_tot_cores // num_column_partitions > num_simd_lanes:
+                num_column_partitions = next_candidate
+                continue
+
+            # Too many iterations cause high cumulative pipeline overhead. Set
+            # the limit based on empirical data.
+            if num_iterations > config._CostModelConstants.MAX_ITERATIONS:
+                break
+
+            num_column_partitions = next_candidate
+        # A hidden size too narrow for the preferred pipeline depth per column
+        # partition (e.g. a 768-wide latent MoE), or one whose count of lane
+        # tiles is odd (e.g. 2688 = 21 x 128), stops the loop above while
+        # every SparseCore subcore is still its own row partition, more than
+        # there are SIMD lanes. Give up pipeline depth for a legal
+        # partitioning: keep halving each column partition's width (doubling
+        # the partition count). A hidden size the partitions do not divide is
+        # padded to `aligned_hidden_size`.
+        while (
+            self.num_tot_cores // num_column_partitions > num_simd_lanes
+            and self.num_tot_cores % (num_column_partitions * 2) == 0
+        ):
+            num_column_partitions *= 2
+        return num_column_partitions
+
+
+@jax.jit(static_argnames=("reduce_group_size",))
+def ragged_gather_reduce_v2(
+    x: jax.Array,
+    indices: jax.Array,
+    topk_weights: jax.Array,
+    valid_rows_mask: jax.Array,
+    reduce_group_size: int,
+) -> jax.Array:
+    """Gathers ``x`` by ``indices``, weights and masks, then reduces by group.
+
+    Args:
+      x: 2-D input features, ``(num_rows, hidden_size)``.
+      indices: 1-D gather indices, ``(input_size,)``.
+      topk_weights: 1-D per-row weights, ``(input_size,)``.
+      valid_rows_mask: 1-D bool mask of valid gathered rows, ``(input_size,)``.
+      reduce_group_size: number of consecutive rows summed into one output row.
+
+    Returns:
+      Reduced output, ``(input_size // reduce_group_size, hidden_size)``.
+    """
+    # Step 1: Create config object.
+    cfg = Config(
+        input_size=indices.size,
+        hidden_size=x.shape[-1],
+        source_rows=x.shape[0],
+        reduce_group_size=reduce_group_size,
+        in_dtype=x.dtype,
+        core_axis_name="core",
+        subcore_axis_name="subcore",
+        tpu_info=pltpu.get_tpu_info(),
+    )
+
+    # Step 2: Fallback to compiler version if needed.
+    if cfg.should_fallback:
+        return wrapper._fallback_implementation(
+            x, indices, topk_weights, valid_rows_mask, reduce_group_size
+        )
+
+    # Step 3: Pre-process inputs (weights, padding, sort by validity).
+    # Simplify topk gather by using fp32 and ensure data is always word aligned.
+    topk_weights_f32 = topk_weights.astype(jnp.float32)
+
+    # Pad the input so each row partition holds a whole number of reduce
+    # groups; no group is then split across two physical cores.
+    valid_rows_mask = jnp.pad(
+        valid_rows_mask,
+        (0, cfg.padded_input_size - cfg.input_size),
+        constant_values=False,
+    )
+
+    scalar, mask = wrapper._preprocess_scalar_data(indices, valid_rows_mask, cfg)
+
+    # Every column partition gathers whole `col_size` columns, and the kernel
+    # runs without bounds checks: pad x's columns to the partitioned width.
+    if cfg.aligned_hidden_size != cfg.hidden_size:
+        x = jnp.pad(x, ((0, 0), (0, cfg.aligned_hidden_size - cfg.hidden_size)))
+
+    # Step 4: Launch the SparseCore kernel.
+    vector_mesh = plsc.VectorSubcoreMesh(
+        num_cores=cfg.sc_info.num_cores,
+        num_subcores=cfg.sc_info.num_subcores,
+        core_axis_name=cfg.core_axis_name,
+        subcore_axis_name=cfg.subcore_axis_name,
+    )
+
+    # The output gets one extra row: the kernel's garbage scatter destination.
+    out = core_map_helper.kernel(
+        functools.partial(wrapper.main_kernel, cfg=cfg),
+        out_type=jax.ShapeDtypeStruct(
+            (
+                cfg.padded_input_size // reduce_group_size + 1,
+                cfg.aligned_hidden_size,
+            ),
+            jnp.float32,
+        ),
+        compiler_params=pltpu.CompilerParams(
+            use_tc_tiling_on_sc=True,
+            disable_bounds_checks=True,
+            needs_layout_passes=False,
+        ),
+        scratch_types=(memory_ref.ScratchRef.create_scratch_types(cfg),),
+        mesh=vector_mesh,
+        name="sc_ragged_gather_reduce_v2",
+    )(scalar, x, topk_weights_f32)
+
+    # Step 5: Post-process the output (drop padding, zero empty groups, cast).
+    out = out[: cfg.output_size, : cfg.hidden_size]
+    # TODO: Use zero initialization instead of masking.
+    out = jnp.where(mask[: cfg.output_size, None], out, jnp.zeros_like(out))
+    return out.astype(x.dtype)

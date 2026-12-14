@@ -15,8 +15,8 @@
 
 vLLM's NemotronH runs unchanged on the TPU layers: its Mamba-2 mixers build as
 `VllmMambaMixer2`, its non-gated relu2 experts run the unquantized GMM path
-(`fused_moe_gmm.NON_GATED_ACTIVATIONS`) and its attention layers the ragged
-paged attention backend.
+(`adapter/moe.py`, installed by `patch.py`) and its attention layers the
+ragged paged attention backend.
 """
 
 import torch
