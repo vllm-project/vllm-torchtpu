@@ -2333,6 +2333,8 @@ def online_uv_combine_applies(
         )
         and wire_dtype == torch.bfloat16
         and partial_dtype == torch.bfloat16
+        # The dtypes `project_uv_heads` and the in-combine projection take.
+        and w_uv.dtype in (torch.float8_e4m3fn, torch.bfloat16)
         and w_uv_scale is None
         and online_lse_combine_applies(
             num_tokens,
@@ -2511,7 +2513,9 @@ def _ensure_online_lse_combine_op(
             project = (
                 fused_project_uv_vmem
                 if envs.TPU_FUSED_PROJECT_UV_VMEM
-                and can_use_fused_project_uv_vmem(tokens, heads, latent, w.shape[2])
+                and can_use_fused_project_uv_vmem(
+                    tokens, heads, latent, w.shape[2], w_itemsize=w.dtype.itemsize
+                )
                 else fused_project_uv
             )
             o = project(o, w, None, out_dtype=jnp.bfloat16)
@@ -2557,12 +2561,6 @@ def _ensure_online_lse_combine_op(
             fast_pairs=fast_pairs,
         )
 
-    def fake(output: torch.Tensor, lse: torch.Tensor, *rest) -> torch.Tensor:
-        tokens, heads, vdim = output.shape
-        if uv:
-            vdim = rest[0].shape[2]
-        return output.new_empty((tokens, heads // world, vdim))
-
     op_tag = (
         f"pallas::dcp_online_lse_combine_{mode}_{world}"
         + ("_fp" if fast_pairs else "")
@@ -2570,47 +2568,93 @@ def _ensure_online_lse_combine_op(
         + ("_ov" if out_vmem else "")
         + ("_uv" if uv else "")
     )
-    operands = (
-        [("o", spec), ("lse", spec)]
-        + ([("w_uv", spec)] if uv else [])
-        + ([("live", P())] if use_live else [])
-        + [("rank", spec)]
-    )
-    names = [n for n, _ in operands]
-    in_specs = tuple(p for _, p in operands)
+    if uv and use_live:
+        in_specs = (spec, spec, spec, P(), spec)
 
-    def body(*args: jax.Array) -> jax.Array:
-        a = dict(zip(names, args))
-        return _run_combine(
-            a["o"],
-            a["lse"],
-            a["rank"],
-            live=a.get("live"),
-            w=a.get("w_uv"),
-        )
+        def fn(
+            o: jax.Array,
+            lse_in: jax.Array,
+            w_uv: jax.Array,
+            live: jax.Array,
+            rank: jax.Array,
+        ) -> jax.Array:
+            return jax.shard_map(
+                lambda a, b, w, lv, rk: _run_combine(a, b, rk, live=lv, w=w),
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=spec,
+                check_vma=False,
+            )(o, lse_in, w_uv, live, rank)
 
-    def fn(*args: jax.Array) -> jax.Array:
-        return jax.shard_map(
-            body, mesh=mesh, in_specs=in_specs, out_specs=spec, check_vma=False
-        )(*args)
+        def fake(
+            output: torch.Tensor,
+            lse: torch.Tensor,
+            w_uv: torch.Tensor,
+            live: torch.Tensor,
+            rank: torch.Tensor,
+        ) -> torch.Tensor:
+            tokens, heads, _ = output.shape
+            return output.new_empty((tokens, heads // world, w_uv.shape[2]))
 
-    # The op registry types the torch schema from the signature, and a
-    # ``*args`` one carries no operand count.
-    def _signature(annotation) -> inspect.Signature:
-        return inspect.Signature(
-            [
-                inspect.Parameter(
-                    n, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=annotation
-                )
-                for n in names
-            ],
-            return_annotation=annotation,
-        )
+    elif uv:
+        in_specs = (spec, spec, spec, spec)
 
-    # pyrefly: ignore[missing-attribute]
-    fn.__signature__ = _signature(jax.Array)
-    # pyrefly: ignore[missing-attribute]
-    fake.__signature__ = _signature(torch.Tensor)
+        def fn(
+            o: jax.Array, lse_in: jax.Array, w_uv: jax.Array, rank: jax.Array
+        ) -> jax.Array:
+            return jax.shard_map(
+                lambda a, b, w, rk: _run_combine(a, b, rk, w=w),
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=spec,
+                check_vma=False,
+            )(o, lse_in, w_uv, rank)
+
+        def fake(
+            output: torch.Tensor,
+            lse: torch.Tensor,
+            w_uv: torch.Tensor,
+            rank: torch.Tensor,
+        ) -> torch.Tensor:
+            tokens, heads, _ = output.shape
+            return output.new_empty((tokens, heads // world, w_uv.shape[2]))
+
+    elif use_live:
+        in_specs = (spec, spec, P(), spec)
+
+        def fn(
+            o: jax.Array,
+            lse_in: jax.Array,
+            live: jax.Array,
+            rank: jax.Array,
+        ) -> jax.Array:
+            return jax.shard_map(
+                lambda a, b, lv, rk: _run_combine(a, b, rk, live=lv),
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=spec,
+                check_vma=False,
+            )(o, lse_in, live, rank)
+
+        def fake(output: torch.Tensor, lse: torch.Tensor, *_) -> torch.Tensor:
+            tokens, heads, vdim = output.shape
+            return output.new_empty((tokens, heads // world, vdim))
+
+    else:
+        in_specs = (spec, spec, spec)
+
+        def fn(o: jax.Array, lse_in: jax.Array, rank: jax.Array) -> jax.Array:
+            return jax.shard_map(
+                lambda a, b, rk: _run_combine(a, b, rk),
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=spec,
+                check_vma=False,
+            )(o, lse_in, rank)
+
+        def fake(output: torch.Tensor, lse: torch.Tensor, *_) -> torch.Tensor:
+            tokens, heads, vdim = output.shape
+            return output.new_empty((tokens, heads // world, vdim))
 
     op = sharded_jax_op(
         op_tag,
