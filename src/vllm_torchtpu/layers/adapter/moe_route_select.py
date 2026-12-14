@@ -82,10 +82,12 @@ def _get_op(
     """The kernel as a torch op, its statics bound (one op per layer shape and
     stage set): the [T, K] weights and slots, or with ``groups`` their fold
     plan. Inputs: rows and gate (``router``) or logits, then bias, padding,
-    moves and experts_start. Every variant takes experts_start, also without
-    the fold plan (``groups`` 0) that reads it: each decode bucket's trace
-    then first reads the layer's buffers in the same order, which the
-    warmup's hand-over between bucket traces needs (fused_moe_gmm_shared)."""
+    moves, the routed expert weights and scales (``w13, w2, w13_scale,
+    w2_scale``, ignored in the body), and ``experts_start``. Every variant
+    takes the weights, scales, and ``experts_start`` -- also without the fold
+    plan (``groups`` 0) -- so traces that run `moe_route_select` first read
+    the layer's operands in the exact order of the non-kernel routing chain
+    and `fused_moe_gmm`, which `shape_variants` hand-over requires."""
     key = (topk, scale, ep, local, slots, router, groups)
     op = _ops.get(key)
     if op is not None:
@@ -103,8 +105,13 @@ def _get_op(
             bias: jax.Array,
             padding: jax.Array,
             moves: jax.Array,
+            w13: jax.Array,
+            w2: jax.Array,
+            w13_scale: jax.Array,
+            w2_scale: jax.Array,
             start: jax.Array,
         ) -> tuple[jax.Array, ...]:
+            del w13, w2, w13_scale, w2_scale
             return _kernel.route_select(
                 rows, bias, padding, moves, gate=gate, **fold(start), **kw
             )
@@ -116,8 +123,13 @@ def _get_op(
             bias: jax.Array,
             padding: jax.Array,
             moves: jax.Array,
+            w13: jax.Array,
+            w2: jax.Array,
+            w13_scale: jax.Array,
+            w2_scale: jax.Array,
             start: jax.Array,
         ) -> tuple[jax.Array, ...]:
+            del w13, w2, w13_scale, w2_scale
             return _kernel.route_select(
                 logits, bias, padding, moves, **fold(start), **kw
             )
@@ -281,24 +293,34 @@ def route(
     from vllm_torchtpu.layers.core.fused_moe_gmm import route_plan_fold_tokens
 
     num_tokens = router_logits.shape[0]
-    padding = token_padding.local_padding_mask(num_tokens)
-    if padding is None:
-        padding = torch.zeros(
-            num_tokens, dtype=torch.int32, device=router_logits.device
-        )
     statics = _op_statics(layer)
     groups = _fold_groups(layer) if want_plan else 0
     if groups and not route_plan_fold_tokens(num_tokens, statics[0], groups):
         groups = 0
     router = _router_applies(layer, x, router_logits)
-    # Gate first, as the router matmul reads it before the routing reads the
-    # bias and moves (graph input order, fused_moe_gmm_shared).
+    # Read operands in the first-use order of the non-kernel routing chain +
+    # fused_moe_gmm (gate -> e_score_correction_bias -> local_padding_mask ->
+    # _rx_moves -> w13/w2/w13_scale/w2_scale -> _experts_start) so
+    # shape_variants can hand executables across <= MAX_TOKENS and > MAX_TOKENS
+    # traces.
     head = (x, layer.__dict__["_route_gate"]) if router else (router_logits.float(),)
+    bias = layer.e_score_correction_bias.float()
+    padding = token_padding.local_padding_mask(num_tokens)
+    if padding is None:
+        padding = torch.zeros(
+            num_tokens, dtype=torch.int32, device=router_logits.device
+        )
+    else:
+        padding = padding.to(torch.int32)
     args = (
         *head,
-        layer.e_score_correction_bias.float(),
-        padding.to(torch.int32),
+        bias,
+        padding,
         layer._rx_moves,
+        layer.w13_weight,
+        layer.w2_weight,
+        layer.w13_weight_scale,
+        layer.w2_weight_scale,
         layer._experts_start,
     )
     plan = tuple(_ops[statics + (router, groups)](*args)) if groups else None
