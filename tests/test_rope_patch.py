@@ -1422,6 +1422,10 @@ def test_dsv4_config_hook_preserves_in_graph_flag(
         dict(models_config_mod.MODELS_CONFIG_MAP),
     )
     tpu_models.register_models()
+    assert (
+        models_config_mod.MODELS_CONFIG_MAP["DeepseekV4ForCausalLM"]
+        is models_config_mod.DeepseekV4ForCausalLMConfig
+    )
     attention_config = AttentionConfig()
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(

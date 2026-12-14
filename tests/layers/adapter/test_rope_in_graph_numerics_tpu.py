@@ -471,7 +471,7 @@ def _make_dsv4_rope(*, max_position: int) -> Any:
 def test_deepseek_v4_index_select_matches_cpu_table_on_tpu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`cos_sin_cache.index_select` on TPU matches DSv4's fp32 CPU table (16k rows)."""
+    """`cos_sin_cache.index_select` on TPU matches DSv4's fp32 CPU table (32k rows)."""
     import torch_tpu  # noqa: F401
 
     from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op  # noqa: F401
@@ -486,18 +486,18 @@ def test_deepseek_v4_index_select_matches_cpu_table_on_tpu(
             torch.set_num_threads(1)
             config.additional_config[rope_in_graph_flag.KEY] = False
             with torch.device("cpu"):
-                ref = _make_dsv4_rope(max_position=4096)
+                ref = _make_dsv4_rope(max_position=8192)
         finally:
             torch.set_num_threads(previous_threads)
         config.additional_config[rope_in_graph_flag.KEY] = True
         with dev:
-            uut = _make_dsv4_rope(max_position=4096)
+            uut = _make_dsv4_rope(max_position=8192)
 
     assert sum(b.numel() for b in uut.buffers()) == 0
     assert isinstance(uut.cos_sin_cache, rope_in_graph.InGraphCosSinCache)
     ref_table = ref.cos_sin_cache
     assert isinstance(ref_table, torch.Tensor) and ref_table.dtype == torch.float32
-    assert ref_table.shape[0] == 4096 * 4
+    assert ref_table.shape[0] == _CHUNK_SIZE
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def eval_chunk(pos: torch.Tensor) -> torch.Tensor:
