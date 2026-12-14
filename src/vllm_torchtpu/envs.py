@@ -32,6 +32,9 @@ if TYPE_CHECKING:
     TPU_RPA_DCP_CACHE_BKV: int = 0
     TPU_RPA_DCP_NEW_BKV: int = 0
     TPU_GDN_SKIP_EMPTY_CALL: bool = False
+    TPU_GDN_WINDOW_KERNEL: int = 0
+    TPU_GDN_DECODE_TILE: int = 0
+    TPU_GDN_MASK_OUT: bool = False
     TPU_MLA_SPARSE_SPLIT_Q: bool = False
     JAX_PLATFORMS: str = ""
     TPU_ACCELERATOR_TYPE: str | None = None
@@ -502,6 +505,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # GDN v3 fused conv1d kernel: skip the pipeline of a call with no tiles,
     # such as the per-sequence (prefill) call of a decode-only batch.
     "TPU_GDN_SKIP_EMPTY_CALL": env_bool("TPU_GDN_SKIP_EMPTY_CALL"),
+    # GDN v3 batched (decode / verify window) tile body for windows of more
+    # than one token: 1 walks (sequence, head) pairs, stores each state
+    # checkpoint as it is produced, skips slots with no rows and projects
+    # [k; q] in one matmul per token; 2 is the same body with the separate
+    # k and q matmuls of the default body. 0 keeps the default body.
+    "TPU_GDN_WINDOW_KERNEL": env_int("TPU_GDN_WINDOW_KERNEL", 0),
+    # GDN v3 static decode tile (sequences per batched grid step); 0 keeps
+    # the caller's tile. Ignored under TPU_ENABLE_GDN_DYNAMIC_TILING.
+    "TPU_GDN_DECODE_TILE": env_int("TPU_GDN_DECODE_TILE", 0),
+    # GDN v3: zero the output rows past the batch's tokens with a select on
+    # the kernels' result instead of zero-filling the output buffer before
+    # the first kernel call.
+    "TPU_GDN_MASK_OUT": env_bool("TPU_GDN_MASK_OUT"),
     # Sparse MLA split q (`sparse_ragged_paged_attention(q_pe=...)`): hand
     # q_nope and q_pe to the kernel as separate operands. The kernel joins
     # them in VMEM and its output aliases q_nope (512 wide), instead of the

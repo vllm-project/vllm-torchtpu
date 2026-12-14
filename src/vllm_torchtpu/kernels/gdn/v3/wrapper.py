@@ -29,6 +29,7 @@ from vllm_torchtpu.kernels.gdn.v3 import (
     metadata,
     tiling,
     vmem_ldst,
+    window_kernel,
 )
 from vllm_torchtpu.logger import init_logger
 
@@ -226,12 +227,15 @@ def outer_kernel(
     *,
     cfg: config.GDNConfig,
     skip_empty: bool = False,
+    window_body: int = 0,
 ):
     """Setup memory allocations and emit pipeline for running inner_kernel.
 
     With skip_empty, a call with no tiles (the per-sequence call of a
     decode-only batch, or the batched call of a prefill-only one) runs no
     pipeline. Its outputs alias its inputs, which it would not write anyway.
+    A nonzero window_body runs `window_kernel.inner_kernel` as the tile body
+    (1 with the fused [k; q] projection, 2 without).
     """
     if cfg.is_shared:
         # One pool row holds both regions; they are told apart by their
@@ -266,7 +270,12 @@ def outer_kernel(
         cfg=cfg,
     )
     num_tiles = metadata_ref.num_tiles[...]
-    body = functools.partial(inner_kernel, cfg=cfg)
+    if window_body:
+        body = functools.partial(
+            window_kernel.inner_kernel, cfg=cfg, fused_kq=window_body == 1
+        )
+    else:
+        body = functools.partial(inner_kernel, cfg=cfg)
     scratches = (
         metadata_ref,
         weights_ref,
@@ -609,6 +618,9 @@ def fused_conv1d_gdn(
             1, min(decode_tile_size, spec_tile_budget // bytes_per_seq)
         )
 
+    if envs.TPU_GDN_DECODE_TILE > 0 and not envs.TPU_ENABLE_GDN_DYNAMIC_TILING:
+        decode_tile_size = min(decode_tile_size, envs.TPU_GDN_DECODE_TILE)
+
     if num_spec_tokens > 0 and is_kda:
         # KDA verify keeps one sequence per tile until multi-sequence KDA
         # verify tiles are sized by a KDA-aware VMEM estimate.
@@ -734,7 +746,7 @@ def fused_conv1d_gdn(
 
         in_out_spec = None
         out_shape = cfg.get_out_shape()
-        if in_act is None and zero_initialize_out:
+        if in_act is None and zero_initialize_out and not mask_out:
             in_act = jnp.zeros_like(out_shape)
         if in_act is not None:
             out_shape = in_act
@@ -743,13 +755,24 @@ def fused_conv1d_gdn(
 
         vmem_limit_bytes = config.GDNConfig.get_vmem_limit_bytes(window_size)
 
-        kernel_body = functools.partial(outer_kernel, cfg=cfg)
         kernel_name = cfg.get_kernel_name()
         kernel_metadata = cfg.get_metadata()
+        body_kwargs: dict[str, bool | int] = {}
         if envs.TPU_GDN_SKIP_EMPTY_CALL:
-            kernel_body = functools.partial(outer_kernel, cfg=cfg, skip_empty=True)
+            body_kwargs["skip_empty"] = True
             kernel_name += "_se"
             kernel_metadata["skip_empty"] = 1
+        window_body = envs.TPU_GDN_WINDOW_KERNEL
+        if (
+            window_body
+            and mode == config.GDNMode.BATCHED
+            and cfg.window_size > 1
+            and not is_kda
+        ):
+            body_kwargs["window_body"] = window_body
+            kernel_name += f"_hw{window_body}"
+            kernel_metadata["window_body"] = window_body
+        kernel_body = functools.partial(outer_kernel, cfg=cfg, **body_kwargs)
 
         return pl.pallas_call(
             kernel_body,
@@ -787,12 +810,21 @@ def fused_conv1d_gdn(
     if batched_only and prefill_only:
         raise ValueError("batched_only and prefill_only are mutually exclusive")
 
+    # With TPU_GDN_MASK_OUT the first call's output buffer is not zero-filled
+    # first; the rows no call writes (padding past the last sequence's tokens)
+    # are zeroed by a select on the result, which fuses into its consumer
+    # instead of running as a broadcast before every first call.
+    mask_out = envs.TPU_GDN_MASK_OUT and zero_initialize_out and not prefill_only
     out_act, out_states = None, states
     if not prefill_only:
         out_act, out_states = call_kernel(states, None, config.GDNMode.BATCHED)
     if not batched_only:
         out_act, out_states = call_kernel(out_states, out_act, config.GDNMode.PER_SEQ)
 
+    if mask_out and out_act is not None:
+        written_end = query_start_loc[distribution[0 if batched_only else -1]]
+        rows = jax.lax.broadcasted_iota(jnp.int32, (padded_batch_size, 1, 1), 0)
+        out_act = jnp.where(rows < written_end, out_act, jnp.zeros((), out_act.dtype))
     out_act = out_act.reshape(padded_batch_size, -1)[:batch_size]
     # TODO(kyuyeunk): Ensure no reshape is needed and convert to assertion.
     if conv_state_shape is not None:
