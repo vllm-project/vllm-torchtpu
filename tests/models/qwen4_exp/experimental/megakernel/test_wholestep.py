@@ -327,6 +327,7 @@ def _run_c(
     ck_fn=None,
     B: int | None = None,
     skip_idle: bool = False,
+    async_dma: bool = False,
     key_mp: int = 0,
     fast_thr: bool = False,
     R: int = 2,
@@ -411,6 +412,7 @@ def _run_c(
             max_groups=MG,
             pages_per_seq=pps,
             debug=True,
+            **(dict(async_dma=True) if async_dma else {}),
             **(long_kw if long else {}),
         ),
     )
@@ -1500,3 +1502,22 @@ def test_main_skip_idle_bit_identical(B):
     4 slots): live outputs byte-identical to the full request loops."""
     base = _main_run(B)
     _assert_live_identical(base, _main_run(B, skip_idle=True), B // 4)
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        dict(long=True, union=True, shard=True, loop=True),
+        dict(long=True, union=True, shard=True),
+        dict(long=True),
+    ],
+)
+def test_async_selection_dmas_bit_identical(kw):
+    """VLLM_TPU_MK_QSEL_ASYNC: the selection's SMEM id copies and the new group's
+    loads / stores issued together (waited once) leave every output byte-identical."""
+    base = _run_c(rank_ids=True, **kw)
+    run = _run_c(rank_ids=True, async_dma=True, **kw)
+    for i in (0, 3, 4, 7):
+        np.testing.assert_array_equal(np.asarray(base[i]), np.asarray(run[i]))
+    for k in ("_kr_new", "_ir_new"):
+        np.testing.assert_array_equal(base[8][k], run[8][k])

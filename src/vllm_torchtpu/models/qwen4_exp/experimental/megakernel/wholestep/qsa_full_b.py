@@ -98,6 +98,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
         fast_thr: bool = False,
         skip_idle: bool = False,
         small_batch: bool = False,
+        async_dma: bool = False,
         **kw: Any,
     ) -> None:
         """`carrier`: "" = prototype contiguous keys `[requests, max_groups, 128]`;
@@ -208,6 +209,10 @@ class QSAFullIndexedBlock(QSAFullBlock):
         # the cache writer and the caller read only live requests.
         self.skip_idle = bool(skip_idle)
         assert not self.skip_idle or loop_requests, "skip_idle bounds the request loops"
+        # `async_dma` (VLLM_TPU_MK_QSEL_ASYNC, stage C): selection-path DMAs to distinct
+        # destinations (row ids into SMEM, the new group's loads / stores) issued
+        # together and waited once instead of in start-wait pairs. Same bytes.
+        self.async_dma = bool(async_dma)
         self.small_batch = bool(small_batch)
         self.dcp = max(int(dcp), 1)
         assert self.dcp in (1, 2), dcp

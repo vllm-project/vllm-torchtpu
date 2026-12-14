@@ -509,6 +509,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (`skip_idle`), so the idle request slots of a bucket's tile do no work. Live
     # rows are byte-identical.
     "VLLM_TPU_MK_WHOLE_SKIP_IDLE": env_bool("VLLM_TPU_MK_WHOLE_SKIP_IDLE"),
+    # Whole-step QSA selection (main call): the per-row id copies into SMEM and the new
+    # group's loads / stores are issued together and waited once instead of in
+    # start-wait pairs (distinct destinations; same bytes).
+    "VLLM_TPU_MK_QSEL_ASYNC": env_bool("VLLM_TPU_MK_QSEL_ASYNC"),
     "CDK_OUTPUT_DIR": env_str("CDK_OUTPUT_DIR", "/tmp/cdk_output"),
 }
 
@@ -586,6 +590,7 @@ _COMPILE_KEY_OMIT_WHEN_FALSE = frozenset(
         "VLLM_TPU_MK_WHOLESTEP_ROW53_FAST",
         "VLLM_TPU_MK_WHOLESTEP_ROW54_FAST",
         "VLLM_TPU_MK_WHOLE_SKIP_IDLE",
+        "VLLM_TPU_MK_QSEL_ASYNC",
         "VLLM_TPU_MTP_DRAFT_FAST_QSA",
     }
 )
