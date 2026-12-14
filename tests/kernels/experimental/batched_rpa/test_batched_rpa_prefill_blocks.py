@@ -104,10 +104,22 @@ def test_the_table_needs_the_tuned_tiles():
     assert pre == configs.BlockSizes(bq_sz=256, bq_c_sz=64, bkv_sz=256, batch_size=1)
 
 
-def test_table_tiles_clamp_bq_to_tokens():
-    with patch.object(wrapper, "_TUNED_PREFILL_TILES", {_KEY: (512, 128, 1024, 1)}):
-        _, pre = _blocks(total_q_tokens=100)
-    assert pre.bq_sz == 256 and 256 % pre.bq_c_sz == 0 and pre.bkv_sz == 1024
+@pytest.mark.parametrize(
+    ("tiles", "tokens", "bq", "bq_c"),
+    [
+        ((512, 128, 1024, 1), 100, 256, 128),
+        # A bq_c larger than the clamped bq is cut to it.
+        ((512, 512, 1024, 1), 100, 256, 256),
+        # A bq_c below the clamped bq that does not divide it becomes their
+        # greatest common divisor.
+        ((1024, 384, 1024, 1), 300, 512, 128),
+    ],
+)
+def test_table_tiles_clamp_bq_to_tokens(tiles, tokens, bq, bq_c):
+    # A VMEM limit large enough that every case's clamped tiles fit.
+    with patch.object(wrapper, "_TUNED_PREFILL_TILES", {_KEY: tiles}):
+        _, pre = _blocks(total_q_tokens=tokens, vmem_limit_bytes=256 * 1024 * 1024)
+    assert (pre.bq_sz, pre.bq_c_sz, pre.bkv_sz, pre.batch_size) == (bq, bq_c, 1024, 1)
 
 
 def test_a_page_size_that_does_not_divide_bkv_takes_the_heuristic(warnings):
