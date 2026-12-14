@@ -76,6 +76,11 @@ _NUM_BUFFERS = 6
 # own block. Each block's partial product is scaled before it is summed.
 _Q_BLOCK = 512
 Q_BLOCK = _Q_BLOCK
+# Up to this many padded rows the all-reduce is one hop: every rank sends its
+# whole partial to every peer and sums the n it receives, in the order the
+# two-hop form sums each column chunk (same result). Above it the two hops'
+# smaller messages win on bytes.
+_ONE_SHOT_MAX_ROWS = 32
 
 
 # The expert loop, plus the layer's shared expert (its TP slice, gated by
@@ -127,6 +132,7 @@ def _kernel(
     rows=None,
     ib=None,
     prologue=None,
+    one_shot=False,
 ):
     """One rank's MoE block. Shapes use m tokens (padded to 16), h hidden, i
     and i_s the routed and shared intermediate sizes of this rank's slice, E
@@ -171,8 +177,10 @@ def _kernel(
       shared_sem DMA [4]: shared expert transfers.
       When n_ranks > 1, trailing `collective_scratch` holds:
         acc_bf16 [m, h] bf16: this rank's partial sum, as the all-reduce source.
-        recv [n, m, c] bf16: all-to-all receive slots, one per sending rank.
-        red [m, c] bf16: this rank's reduced column chunk.
+        recv [n, m, c] bf16: all-to-all receive slots, one per sending rank;
+          [n, m, h] with `one_shot`.
+        red [m, c] bf16: this rank's reduced column chunk (unused with
+          `one_shot`).
         With `rows` set, acc_bf16 and recv are [n, r_pad, h] (index d holds
         peer d's tokens, the send slice for peer d) and red is unused.
         a2a_send DMA [n], a2a_recv DMA: all-to-all.
@@ -451,6 +459,9 @@ def _kernel(
     # d keeps columns [d * chunk, (d + 1) * chunk) of every token), then an
     # all-gather of the reduced chunks.
     acc_bf16[...] = acc_ref[...].astype(acc_bf16.dtype)
+    if one_shot:
+        all_to_all_sum(lambda d: acc_bf16, out_ref)
+        return
     all_to_all_sum(lambda d: acc_bf16.at[:, pl.ds(d * chunk, chunk)], red)
     col = pl.multiple_of(me * chunk, chunk)
     gather = [
@@ -692,7 +703,12 @@ def _unit_bytes(h, width, wt):
     return 3 * h * width * wt + (2 * width + h) * 4
 
 
-def _token_side_bytes(m, h, i_s, experts, n_ranks, wt):
+def _one_shot(m, n_ranks, rows):
+    """Whether the call's all-reduce is the one-hop form (_ONE_SHOT_MAX_ROWS)."""
+    return n_ranks > 1 and rows is None and m <= _ONE_SHOT_MAX_ROWS
+
+
+def _token_side_bytes(m, h, i_s, experts, n_ranks, wt, scatter_rows=False):
     """Everything the call declares but the routed weight ring: the shared
     expert and the token-proportional buffers."""
     f32, bf16 = 4, 2
@@ -707,15 +723,18 @@ def _token_side_bytes(m, h, i_s, experts, n_ranks, wt):
         + h * f32  # accumulator
     )
     if n_ranks > 1:
+        one_shot = _one_shot(m, n_ranks, 0 if scatter_rows else None)
         per_token += (
             h * bf16  # accumulator in bf16, the all-reduce source
-            + n_ranks * (h // n_ranks) * bf16  # all-to-all receive slots
-            + (h // n_ranks) * bf16  # reduced chunk
+            + n_ranks * (h if one_shot else h // n_ranks) * bf16  # receive slots
+            + (0 if one_shot else h // n_ranks) * bf16  # reduced chunk
         )
     return shared + m * per_token
 
 
-def plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block=None):
+def plan_weight_ring(
+    m, h, i, i_s, experts, n_ranks, weight_dtype, i_block=None, scatter_rows=False
+):
     """(ib, nb) for `m` padded tokens: the block width (None for whole
     experts) and the ring depth, chosen at trace time.
 
@@ -744,7 +763,7 @@ def plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block=None)
             capacity
             - _VMEM_RESERVE
             - live
-            - _token_side_bytes(m, h, i_s, experts, n_ranks, wt)
+            - _token_side_bytes(m, h, i_s, experts, n_ranks, wt, scatter_rows)
         )
         return free // _unit_bytes(h, w, wt)
 
@@ -983,7 +1002,9 @@ def _fused_moe_decode(
         )
     i_s = shared_w2.shape[0]
     weight_dtype = w1.dtype
-    ib, nb = plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block)
+    ib, nb = plan_weight_ring(
+        m, h, i, i_s, experts, n_ranks, weight_dtype, i_block, rows is not None
+    )
     w = i if ib is None else ib  # ring slot width
     if rows is None:
         out_rows, wire = m, hidden.dtype
@@ -995,7 +1016,9 @@ def _fused_moe_decode(
     collective_scratch: list = []
     if n_ranks > 1:
         chunk = h // n_ranks
-        if rows is None:
+        if _one_shot(m, n_ranks, rows):
+            acc_bf16_shape, recv_shape, red_shape = (m, h), (n_ranks, m, h), (8, 128)
+        elif rows is None:
             acc_bf16_shape, recv_shape, red_shape = (
                 (m, h),
                 (n_ranks, m, chunk),
@@ -1023,6 +1046,7 @@ def _fused_moe_decode(
         weight_dtype=weight_dtype,
         rows=rows,
         ib=ib,
+        one_shot=_one_shot(m, n_ranks, rows),
     )
     fold_scratch: list = []
     if fold:
@@ -1087,6 +1111,7 @@ def _fused_moe_decode(
             vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes,
         ),
         name=f"fused_moe_decode{'_rs' if rows else ''}{'_fold' if fold else ''}"
+        f"{'_1hop' if _one_shot(m, n_ranks, rows) else ''}"
         f"{'_route' if route else ''}"
         f"-e_{experts}-m_{m}-h_{h}"
         f"-i_{i}-is_{i_s}-n_{n_ranks}-buffers_{nb}{f'-ib_{ib}' if ib else ''}",
