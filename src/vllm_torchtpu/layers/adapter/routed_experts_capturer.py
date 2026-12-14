@@ -171,7 +171,7 @@ class TPURoutedExpertsCapturer(RoutedExpertsCapturer):
         # when the engine starts instead: the rows of every DP rank in the
         # order of the DP group, each padded to the same bucket, or only this
         # rank's rows.
-        # TODO(haotianx): Move this to vLLM's `RoutedExpertsRowRestorer` hook on
+        # TODO: Move this to vLLM's `RoutedExpertsRowRestorer` hook on
         # the MoE runner once the vLLM pin includes
         # https://github.com/vllm-project/vllm/pull/64689.
         if self._num_gathered_dp_ranks == 1:
