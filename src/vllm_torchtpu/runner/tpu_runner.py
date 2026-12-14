@@ -7154,6 +7154,22 @@ class TPUModelRunner(GPUModelRunner):
         yield
         logger.info("Compilation finished in %.2f [secs].", time.perf_counter() - start)
         self._update_num_xla_graphs(name)
+        if envs.TPU_WARMUP_HOST_RECLAIM_EVERY > 0:
+            self._reclaim_warmup_host_memory()
+
+    @staticmethod
+    def _reclaim_warmup_host_memory() -> None:
+        # Imported here: tpu_worker imports this module.
+        from vllm_torchtpu.worker.tpu_worker import reclaim_compile_host_memory
+
+        reclaim_compile_host_memory()
+
+    @classmethod
+    def _maybe_reclaim_in_sweep(cls, shape_index: int) -> None:
+        """Reclaim every TPU_WARMUP_HOST_RECLAIM_EVERY shapes of a sweep."""
+        every = envs.TPU_WARMUP_HOST_RECLAIM_EVERY
+        if every > 0 and shape_index > 0 and shape_index % every == 0:
+            cls._reclaim_warmup_host_memory()
 
     def _dummy_logits(self, num_reqs: int) -> torch.Tensor:
         return torch.zeros(
@@ -7672,7 +7688,8 @@ class TPUModelRunner(GPUModelRunner):
             # changes; dtypes mirror get_spec_decode_metadata so the graph is
             # byte-identical.
             token_inputs: tuple[torch.Tensor, ...] = ()
-            for num_tokens, num_reqs in pairs:
+            for shape_index, (num_tokens, num_reqs) in enumerate(pairs):
+                self._maybe_reclaim_in_sweep(shape_index)
                 if not token_inputs or token_inputs[0].shape[0] != num_tokens:
                     token_inputs = (
                         torch.zeros(
@@ -7852,7 +7869,10 @@ class TPUModelRunner(GPUModelRunner):
         kwargs = self._spec_verify_on_shard_kwargs()
         with self._precompile_timed("vocab-parallel target verify"):
             token_inputs: tuple[torch.Tensor, ...] = ()
-            for num_tokens, num_reqs in _spec_verify_warmup_pairs(self):
+            for shape_index, (num_tokens, num_reqs) in enumerate(
+                _spec_verify_warmup_pairs(self)
+            ):
+                self._maybe_reclaim_in_sweep(shape_index)
                 if not token_inputs or token_inputs[0].shape[0] != num_tokens:
                     # dtypes mirror get_spec_decode_metadata.
                     hidden = torch.zeros(

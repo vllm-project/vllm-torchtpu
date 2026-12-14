@@ -116,6 +116,19 @@ def _drop_traced_module_refs() -> None:
     logger.info("Dropped %d traced-module references from compiled forwards.", dropped)
 
 
+def reclaim_compile_host_memory() -> None:
+    """Free what earlier compiles left on the host heap, mid-warmup.
+
+    The same steps compile_or_warm_up_model runs once warmup ends, minus
+    freeze_gc_heap: later passes still compile, and a collection must still
+    be able to free their garbage.
+    """
+    CacheArtifactManager.clear()
+    _drop_traced_module_refs()
+    gc.collect()
+    _release_free_host_heap()
+
+
 def _hbm_stage_label(profile_rank: int | None) -> str:
     """This worker's pipeline stage and slice-wide TPU rank for the HBM line.
 

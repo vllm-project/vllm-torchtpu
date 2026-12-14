@@ -223,6 +223,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Host-tier counter log interval: aggregate INFO lines from the offloading
     # scheduler, never read by the compiled graph or a kernel.
     "TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S",
+    # Host-heap reclaim cadence during warmup: gc and allocator release
+    # between compiles, never part of a compiled graph.
+    "TPU_WARMUP_HOST_RECLAIM_EVERY",
     "TPU_RAIDEN_RESHARD_PORT_BASE",
     "TPU_RAIDEN_STORE_DISPATCH_PORT_BASE",
     # Raiden GLM pool-tag grouping and its stage partition: they only name

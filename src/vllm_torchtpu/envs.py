@@ -229,6 +229,7 @@ if TYPE_CHECKING:
     TPU_INDEXER_K_WRITE_COMPACT: bool = True
     TPU_MOE_HASH_TABLE_ROW_MAJOR: bool = False
     TPU_PARALLEL_PRECOMPILE: bool = False
+    TPU_WARMUP_HOST_RECLAIM_EVERY: int = 0
     TPU_PRECOMPILE_BIGGEST_FIRST: bool = True
     TPU_PRECOMPILE_PEER_REPLAY: bool = True
     TPU_PRECOMPILE_TRACE_FIRST: bool = False
@@ -2188,6 +2189,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S": env_float(
         "TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S", 0.0
     ),
+    # Reclaim host memory during warmup instead of only after it: at the end
+    # of every precompile pass, and every N shapes inside the spec-verify
+    # sweeps, drop the traced modules compiled forwards keep, collect, and
+    # return free allocator pages. A cold compile otherwise holds every
+    # pass's garbage until warmup ends (~85 GiB on a GLM-5.2 TP8 decode
+    # host). 0 (default) keeps the single reclaim after warmup.
+    "TPU_WARMUP_HOST_RECLAIM_EVERY": env_int("TPU_WARMUP_HOST_RECLAIM_EVERY", 0),
     # Enable pre-compile rotation to speed up the startup time.
     "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
     # Under TPU_PARALLEL_PRECOMPILE, take a subgraph's ranges biggest first,
