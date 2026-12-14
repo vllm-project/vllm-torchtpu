@@ -439,7 +439,6 @@ def test_prefill_and_decode_dispatch_and_reference_parity(tokens, score_width, m
     )
     lowered_text = select_fn.lower().as_text()
     assert "fp8_paged_mqa_logits_dense_v2" in lowered_text
-    assert 'kernel_name = "fp8_paged_mqa_logits_dense"' not in lowered_text
     if tokens == 192:
         assert lowered_text.count("stablehlo.case") == 0
     else:

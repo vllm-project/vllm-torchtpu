@@ -231,7 +231,7 @@ def _dma_rows(
 
 
 def _dense_page_table(
-    table, layout, first_bank_rows, length, key_tile, lanes, row_shift=None
+    table, layout, first_bank_rows, length, key_tile, lanes, row_shift
 ):
     """Encode bank-local page addresses and pack lane-aligned tables for SMEM."""
     tile_pages = key_tile // layout.page_size
@@ -245,10 +245,7 @@ def _dense_page_table(
     bank = (rows >= first_bank_rows).astype(jnp.int32)
     rows = rows - bank * first_bank_rows
     valid_bit = valid.astype(jnp.int32) << 1
-    if row_shift is None:
-        record = (rows << 2) | valid_bit | bank
-    else:
-        record = (bank << 31) | (rows << row_shift) | valid_bit
+    record = (bank << 31) | (rows << row_shift) | valid_bit
     prefix = jnp.min(jnp.where(valid, pages, jnp.arange(pages)), axis=1)
     record = record.reshape(len(ids), -1, tile_pages)
     pad = pl.cdiv(tile_pages, lanes) * lanes - tile_pages
@@ -323,11 +320,6 @@ class DenseKernel:
         self.mxu_size, self.sublanes = info.mxu_column_size, info.num_sublanes
         self.fragments = self.key_tile // self.mxu_size
         self.parts, self.lanes = layout.page_size // PAGE_RECORDS, info.num_lanes
-        owners = jnp.repeat(jnp.arange(self.q_tile), self.heads)[:, None]
-        self.head_rows = _head_order(owners, self.q_tile, self.sublanes)
-
-    def head_selector(self, rows):
-        return (jnp.arange(self.q_tile)[:, None] == rows).astype(jnp.bfloat16)
 
     def next_query(self, query):
         return _next_query_tile(query, *self.query_bounds)

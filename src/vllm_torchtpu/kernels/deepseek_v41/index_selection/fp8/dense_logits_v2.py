@@ -119,6 +119,22 @@ _COARSE_TAIL_CAP = 16
 _INVALID_SCAN_CHUNK = 8
 
 
+def _detect_resident(offsets, lengths, begin, end, q_tile):
+    """Return True when any request has active queries beyond its first group."""
+
+    def _has_multi_group(r, found):
+        lo = jnp.clip(offsets[r], begin, end)
+        hi = jnp.clip(offsets[r + 1], begin, end)
+        start = jnp.where(
+            (hi - lo > q_tile) & jnp.logical_not(found),
+            lo + q_tile,
+            hi,
+        )
+        return lax.fori_loop(start, hi, lambda i, ok: ok | (lengths[i] > 0), found)
+
+    return lax.fori_loop(0, offsets.shape[0] - 1, _has_multi_group, jnp.bool_(False))
+
+
 class _DenseKernel(common.DenseKernel):
     """Refs and static tiling of one TPU v7 packed FP8 scoring call."""
 
@@ -220,15 +236,8 @@ class _DenseKernel(common.DenseKernel):
                 self.sanitize_buf.shape[1:], self.sanitize_buf.dtype
             )
         if self.tiles == 1:
-            offsets = self.query_bounds[0]
-
-            def _has_multi_group(r, found):
-                lo = jnp.clip(offsets[r], self.begin, self.end)
-                hi = jnp.clip(offsets[r + 1], self.begin, self.end)
-                return found | (hi - lo > self.q_tile)
-
-            self.resident = lax.fori_loop(
-                0, offsets.shape[0] - 1, _has_multi_group, jnp.bool_(False)
+            self.resident = _detect_resident(
+                self.query_bounds[0], self.lengths, self.begin, self.end, self.q_tile
             )
         self.copy_queries(query, 0)
         state = (*groups, tuple(map(self.limit, groups)), zero, zero, zero)

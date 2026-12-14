@@ -56,6 +56,11 @@ def even_untiled_rows(tokens: int, limit: int, chunk: int) -> int | None:
     return None
 
 
+def _is_prefill_batch(tokens: int, num_reqs: int) -> bool:
+    """Return True when total tokens exceed decode-width request capacity."""
+    return tokens > num_reqs * PACKED_FP8_MQA_CONFIG.query_tile
+
+
 def _select_query_tile(
     tokens: int,
     num_reqs: int,
@@ -71,7 +76,7 @@ def _select_query_tile(
     if (
         info.generation == 7
         and direct_tile > default_tile
-        and tokens > num_reqs * default_tile
+        and _is_prefill_batch(tokens, num_reqs)
         and rows_target % direct_tile == 0
     ):
         return direct_tile
@@ -302,10 +307,11 @@ def select_topk_indices(
 
         tile_order = None
         num_tiles = padded // tile_rows
+        is_prefill = _is_prefill_batch(tokens, page_table.shape[0])
         if (
             use_pipeline
             and prefill_chunk_rows is None
-            and tokens <= page_table.shape[0] * query_tile
+            and not is_prefill
             and 1 < num_tiles <= 3
         ):
             # Start the wave with the longest row first, so its SparseCore
@@ -334,12 +340,7 @@ def select_topk_indices(
             select_tile,
             output,
             bounded=use_pipeline
-            and (
-                prefill_chunk_rows is not None
-                or blocks is not None
-                or serial_padding != 0
-                or tokens > page_table.shape[0] * PACKED_FP8_MQA_CONFIG.query_tile
-            ),
+            and (rows < tokens or blocks is not None or is_prefill),
             serial=not use_pipeline,
             tile_order=tile_order,
         )
