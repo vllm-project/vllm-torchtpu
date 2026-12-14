@@ -218,6 +218,223 @@ def scatter_padding_slots(
     return page, offset
 
 
+_PHYS_SUB_TOKENS = 8  # tokens per vreg of top-k slots (int32 sublanes)
+_PHYS_PAD_FLAG = 1 << 16  # `bounds` bit: the sub-block holds a -1 slot
+
+
+def _physical_rows_kernel(
+    bounds_ref,  # SMEM i32[call_tokens // 8]: chunk count | _PHYS_PAD_FLAG
+    seq_ref,  # SMEM i32[call_tokens]: token -> sequence
+    # VMEM i32[max_num_seqs * num_chunks, 1, 128]: the page table, one
+    # 128-word chunk per row (a leading index loads it whole)
+    table_ref,
+    topk_ref,  # VMEM i32[block_tokens, topk]: logical top-k positions
+    out_ref,  # VMEM i32[block_tokens * topk // 128, 128]: physical rows
+    win_ref,  # VMEM i32[8, 128]: one table chunk per sub-block token
+    *,
+    first_token: int,
+    block_tokens: int,
+    topk: int,
+    page_size: int,
+    pages_per_seq: int,
+    total_num_pages: int,
+    pack: int,
+    num_chunks: int,
+):
+    """`prepare_gather_indices`' physical rows for one token block.
+
+    Per 8-token sub-block: the page lookup walks the 128-word table chunks
+    up to the one holding the sub-block's highest logical page (`bounds`),
+    filling each token's row of `win_ref` straight from its sequence's
+    page-table row. `pack == 2` holds pages `256 c + l` and `256 c + 128 + l`
+    in the low and high 16 bits of chunk c's word l, so a chunk spans 256
+    pages. -1 slots take `scatter_padding_slots`' rows, hashed only in
+    sub-blocks that hold one. Token t's slots [128 j, 128 j + 128) go to row
+    `t * topk // 128 + j`: the native gather's flat index list.
+    """
+    b = pl.program_id(0)
+    groups = topk // 128
+    subs = block_tokens // _PHYS_SUB_TOKENS
+    for sb in range(subs):
+        bound = bounds_ref[b * subs + sb]
+        t = b * block_tokens + sb * _PHYS_SUB_TOKENS  # within the call
+        t0 = first_token + t
+        seqs = [seq_ref[t + i] for i in range(_PHYS_SUB_TOKENS)]
+        idx = topk_ref[pl.ds(sb * _PHYS_SUB_TOKENS, _PHYS_SUB_TOKENS), :]
+        seq_page, offset = _floor_divmod_const(idx, page_size)
+        logical = jnp.clip(seq_page, 0, pages_per_seq - 1)
+        # The table word holding `logical`: chunk * 128 + lane.
+        word = lax.shift_left(lax.shift_right_logical(logical, 6 + pack), 7) | (
+            logical & 127
+        )
+
+        def body(c, acc, word=word, seqs=seqs):
+            for i in range(_PHYS_SUB_TOKENS):
+                win_ref[pl.ds(i, 1), :] = table_ref[seqs[i] * num_chunks + c]
+            local = word - c * 128
+            gathered = jnp.take_along_axis(
+                win_ref[...], jnp.clip(local, 0, 127), axis=1
+            )
+            return jnp.where((local >= 0) & (local < 128), gathered, acc)
+
+        page = lax.fori_loop(0, bound & (_PHYS_PAD_FLAG - 1), body, jnp.zeros_like(idx))
+        if pack == 2:
+            half = lax.shift_right_logical(logical, 7) & 1
+            page = lax.shift_right_logical(page, half * 16) & 0xFFFF
+        phys = page * page_size + offset
+        rows = sb * _PHYS_SUB_TOKENS * groups
+
+        def store(values, rows=rows):
+            for j in range(groups):
+                out_ref[pl.ds(rows + j, _PHYS_SUB_TOKENS, stride=groups), :] = values[
+                    :, j * 128 : (j + 1) * 128
+                ]
+
+        @pl.when(bound < _PHYS_PAD_FLAG)
+        def _valid(phys=phys, store=store):
+            store(phys)
+
+        @pl.when(bound >= _PHYS_PAD_FLAG)
+        def _padded(idx=idx, phys=phys, store=store, t0=t0):
+            row = t0 + lax.broadcasted_iota(jnp.int32, idx.shape, 0)
+            col = lax.broadcasted_iota(jnp.int32, idx.shape, 1)
+            pad_page, pad_offset = scatter_padding_slots(
+                row * topk + col, total_num_pages, page_size
+            )
+            store(jnp.where(idx == -1, pad_page * page_size + pad_offset, phys))
+
+
+def linear_physical_rows_supported(
+    cache_layout: str,
+    topk: int,
+    has_page_table: bool,
+    is_dcp_mode: bool,
+    topk_cap: int | None,
+) -> bool:
+    """Whether `sparse_ragged_paged_attention`'s uncapped path translates the
+    top-k with `prepare_physical_rows` (the native SparseCore gather takes its
+    rows as a flat index list) instead of the [tokens, topk] form."""
+    return (
+        cache_layout == SPARSECORE_CACHE_LAYOUT
+        and has_page_table
+        and not is_dcp_mode
+        and topk_cap is None
+        and topk % 128 == 0
+    )
+
+
+def prepare_physical_rows(
+    topk_indices: jax.Array,  # i32[num_tokens, topk]
+    live_slots: jax.Array,  # i32[num_tokens]: non -1 slots per token
+    page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
+    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
+    *,
+    chunk_tokens: int,
+    page_size: int,
+    total_num_pages: int,
+) -> tuple[jax.Array, ...]:
+    """`prepare_gather_indices`' physical rows, one kernel call per chunk.
+
+    Returns, for each `chunk_tokens` chunk of the tokens, its rows as
+    i32[chunk * topk // 128, 128]: token t's slots [128 j, 128 j + 128) in row
+    `(t - chunk_start) * topk // 128 + j`, which reshapes to the native
+    gather's flat index list as a bitcast. Separate calls let each chunk's
+    gather start as soon as its own rows exist. Page-table entries must be
+    page ids in [0, total_num_pages).
+    """
+    num_tokens, topk = topk_indices.shape
+    if topk % 128:
+        raise ValueError(f"topk ({topk}) must be a multiple of 128")
+    max_num_seqs = cu_q_lens.shape[0] - 1
+    pages_per_seq = page_indices.shape[0] // max_num_seqs
+    # Two 16-bit page ids per table word halve the chunks a lookup walks.
+    pack = 2 if total_num_pages <= 1 << 16 else 1
+    chunk_pages = 128 * pack
+    num_chunks = cdiv(pages_per_seq, chunk_pages)
+    table = page_indices.reshape(max_num_seqs, pages_per_seq)
+    table = jnp.pad(table, ((0, 0), (0, num_chunks * chunk_pages - pages_per_seq)))
+    table = table.reshape(max_num_seqs, num_chunks, pack, 128)
+    if pack == 2:
+        table = (table[:, :, :1] & 0xFFFF) | lax.shift_left(table[:, :, 1:], 16)
+    table = table.reshape(max_num_seqs * num_chunks, 1, 128)
+
+    padded_tokens = align_to(num_tokens, _PHYS_SUB_TOKENS)
+    pad = padded_tokens - num_tokens
+    # Pad tokens are slot 0 of sequence 0 with every slot live; sliced off.
+    topk_indices = jnp.pad(topk_indices, ((0, pad), (0, 0)))
+    live_slots = jnp.pad(live_slots, (0, pad), constant_values=topk)
+    # Token -> sequence, as `jnp.repeat` of the sequence ids by their token
+    # counts (later tokens on the last sequence) for non-decreasing cu_q_lens.
+    token = jnp.arange(padded_tokens, dtype=jnp.int32)
+    seq_ids = jnp.sum(token[:, None] >= cu_q_lens[None, 1:-1], axis=1).astype(jnp.int32)
+    seq_ids = jnp.where(token < num_tokens, seq_ids, 0)
+
+    # Per sub-block: the chunks its highest logical page reaches (floor and
+    # clip are monotone, so that is the row maximum's page), and whether a
+    # token holds a -1 slot (fewer than topk live slots).
+    sub_max = jnp.max(
+        jnp.max(topk_indices, axis=1).reshape(-1, _PHYS_SUB_TOKENS), axis=1
+    )
+    max_page = jnp.clip(
+        _floor_divmod_const(sub_max, page_size)[0], 0, pages_per_seq - 1
+    )
+    chunks = max_page // chunk_pages + 1
+    padded_sub = jnp.min(live_slots.reshape(-1, _PHYS_SUB_TOKENS), axis=1) < topk
+    bounds = (chunks + jnp.where(padded_sub, _PHYS_PAD_FLAG, 0)).astype(jnp.int32)
+
+    groups = topk // 128
+    rows = []
+    for start in range(0, num_tokens, chunk_tokens):
+        tokens = min(chunk_tokens, num_tokens - start)
+        span = align_to(tokens, _PHYS_SUB_TOKENS)
+        block_tokens = next(b for b in (32, 16, 8) if span % b == 0 and start % b == 0)
+        out = pl.pallas_call(
+            functools.partial(
+                _physical_rows_kernel,
+                first_token=start,
+                block_tokens=block_tokens,
+                topk=topk,
+                page_size=page_size,
+                pages_per_seq=pages_per_seq,
+                total_num_pages=total_num_pages,
+                pack=pack,
+                num_chunks=num_chunks,
+            ),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=2,
+                in_specs=[
+                    pl.BlockSpec(
+                        table.shape,
+                        lambda t, *_: (0, 0, 0),
+                        pipeline_mode=pl.Buffered(buffer_count=1),
+                    ),
+                    pl.BlockSpec(
+                        (block_tokens, topk),
+                        lambda t, *_, first=start // block_tokens: (first + t, 0),
+                    ),
+                ],
+                out_specs=pl.BlockSpec(
+                    (block_tokens * groups, 128), lambda t, *_: (t, 0)
+                ),
+                scratch_shapes=[pltpu.VMEM((_PHYS_SUB_TOKENS, 128), jnp.int32)],
+                grid=(span // block_tokens,),
+            ),
+            out_shape=jax.ShapeDtypeStruct((span * groups, 128), jnp.int32),
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("arbitrary",),
+                disable_bounds_checks=True,
+            ),
+            name="physical_rows",
+        )(
+            bounds[start // _PHYS_SUB_TOKENS : (start + span) // _PHYS_SUB_TOKENS],
+            seq_ids[start : start + span],
+            table,
+            topk_indices,
+        )
+        rows.append(out if span == tokens else out[: tokens * groups])
+    return tuple(rows)
+
+
 def _capped_window_indices_kernel(
     live_windows_ref,  # i32[1] (scalar prefetch; sizes the grid)
     windows_ref,  # i32[block_tokens, padded_pps] page-table row per token
@@ -801,11 +1018,15 @@ def mixed_fused_prep_supported(
     num_tokens: int, topk: int, chunk_size: int, kernel_batch_size: int, topk_cap: int
 ) -> bool:
     """Whether `prepare_capped_window_live_fused` serves a mixed bucket: the
-    live-group layout holds, and kv_lens fits whole 128-lane rows per chunk."""
+    live-group layout holds, and kv_lens fills whole 128-lane rows per chunk,
+    or the bucket is one chunk of whole sublane tiles (decode buckets 48..96),
+    whose kv_lens row is padded to 128 lanes."""
     return (
         live_group_supported(chunk_size, kernel_batch_size, topk_cap)
         and num_tokens % chunk_size == 0
-        and chunk_size % 128 == 0
+        and (
+            chunk_size % 128 == 0 or (num_tokens == chunk_size and chunk_size % 8 == 0)
+        )
         and topk % topk_cap == 0
         and topk % 128 == 0
     )
@@ -907,14 +1128,20 @@ def _capped_window_live_fused_kernel(
             jnp.float32
         )
     kv_col = jnp.sum(acc, axis=1, keepdims=True)  # f32[chunk, 1], exact
-    for h in range(chunk_size // 128):
-        blk = jnp.broadcast_to(kv_col[h * 128 : (h + 1) * 128, :], (128, 128))
+    kv_rows = pl.cdiv(chunk_size, 128)
+    kv_pad = kv_col
+    if chunk_size % 128:
+        kv_pad = jnp.concatenate(
+            [kv_col, jnp.zeros((kv_rows * 128 - chunk_size, 1), jnp.float32)]
+        )
+    for h in range(kv_rows):
+        blk = jnp.broadcast_to(kv_pad[h * 128 : (h + 1) * 128, :], (128, 128))
         kv_row = jnp.transpose(blk)[0:1, :].astype(jnp.int32)
         if fault == "kv":  # test-only positive control
             kv_row = kv_row + (
                 lax.broadcasted_iota(jnp.int32, kv_row.shape, 1) == 5
             ).astype(jnp.int32)
-        kv_ref[pl.ds(c * (chunk_size // 128) + h, 1), :] = kv_row
+        kv_ref[pl.ds(c * kv_rows + h, 1), :] = kv_row
     kv_i = kv_col.astype(jnp.int32)
 
     # 2. Group table and the chunk's gather bound (`live_group_table`).
@@ -1112,6 +1339,7 @@ def prepare_capped_window_live_fused(
     windows = page_table[seq_ids_segment]  # i32[num_tokens, padded_pps]
     region_rows = chunk_size * topk_cap // 128
     row_stride = topk // 128
+    kv_out_rows = num_chunks * pl.cdiv(chunk_size, 128)
     kernel = functools.partial(
         _capped_window_live_fused_kernel,
         bz=bz,
@@ -1140,7 +1368,7 @@ def prepare_capped_window_live_fused(
             ],
             out_specs=[
                 *([hbm] * num_chunks),
-                pl.BlockSpec((num_tokens // 128, 128), lambda c, te: (0, 0)),
+                pl.BlockSpec((kv_out_rows, 128), lambda c, te: (0, 0)),
                 smem,
                 smem,
             ],
@@ -1157,7 +1385,7 @@ def prepare_capped_window_live_fused(
         ),
         out_shape=[
             *([jax.ShapeDtypeStruct((chunk_rows, 128), jnp.int32)] * num_chunks),
-            jax.ShapeDtypeStruct((num_tokens // 128, 128), jnp.int32),
+            jax.ShapeDtypeStruct((kv_out_rows, 128), jnp.int32),
             jax.ShapeDtypeStruct((2 * num_tokens // bz,), jnp.int32),
             jax.ShapeDtypeStruct((num_chunks,), jnp.int32),
         ],
@@ -1174,7 +1402,7 @@ def prepare_capped_window_live_fused(
     )
     rows = tuple(outs[:num_chunks])
     kv_lens, tab, num_live = outs[num_chunks:]
-    return rows, kv_lens.reshape(num_tokens), tab, num_live
+    return rows, kv_lens.reshape(-1)[:num_tokens], tab, num_live
 
 
 # Decode buckets the fused window prep serves (one chunk, whole top-k block in
@@ -1700,6 +1928,11 @@ DECODE_BODY_DEFAULT = ("tr", "zu", "pv512", "noinf", "quad", "fxskip", "lrows", 
 # "q128" is not among them: at 32 q heads it slowed the capped-overflow
 # fix-up path by ~5 % for a null gain on the body (t4-mla-mixed probe 05).
 MIXED_KERNEL_V2_LEVERS = ("fxskip", "pair")
+# The bitwise body levers the uncapped non-DCP body takes (`plain_body_levers`):
+# no capped fix-up ("fxskip"), no in-kernel q rope ("q128"), and no "pair",
+# which measured no gain on top of these at the 4096-token prefill bucket.
+PLAIN_BODY_LEVERS = ("tr", "zu", "pv512", "noinf")
+PLAIN_BODY_DEFAULT = PLAIN_BODY_LEVERS
 # Buckets up to this many tokens keep the plain live body: at 64 tokens the
 # levers measured within noise to +2.5 % (partly filled bucket).
 MIXED_BODY_MAX_SKIP_TOKENS = 64
@@ -1866,6 +2099,7 @@ def _attention_kernel(
     out_in: bool = False,
     send_exchange: tuple | None = None,
     recv_in: bool = False,
+    vmem_io: bool = False,
 ):
     # Fused exchange (`send_exchange` = (axis, lane_axis or None), with the
     # send layout on a one-step grid; TPU_MLA_FUSED_SMALL_A2A, see
@@ -2044,7 +2278,8 @@ def _attention_kernel(
     # result is the same. Steps wider than every width run the full body.
     assert not live_widths or group_tab_ref is not None
     assert not row_widths or group_tab_ref is None
-    # Body levers (`body_levers`, live-group mode only; `MIXED_BODY_LEVERS`):
+    # Body levers (`body_levers`, live-group mode, the row-widths body and the
+    # uncapped non-DCP body; `MIXED_BODY_LEVERS`):
     #   "tr"     unpack the NOPE words with four stride-4 row loads and a 4x4
     #            byte transpose on 32-bit words, then a native bitcast to fp8,
     #            instead of the u8 reshape relayout (same bytes, same layout).
@@ -2070,7 +2305,12 @@ def _attention_kernel(
     #            sublanes, PV with a transposed-LHS contraction; the lse
     #            arrives lane-dense (not bit-exact: reduction order).
     # Every stage-A lever except "xqk" is bitwise-identical.
-    assert not body_levers or group_tab_ref is not None or row_widths
+    assert (
+        not body_levers
+        or group_tab_ref is not None
+        or row_widths
+        or (sparsecore_layout and capped_windows is None and not is_dcp_mode)
+    )
     assert set(body_levers) <= set(MIXED_BODY_LEVERS) | {
         "nofill",
         "quad",
@@ -2150,7 +2390,8 @@ def _attention_kernel(
         else cache_kv_nope_hbm_ref.shape[1] // kv_cache_utils.WORD_BYTES
     )
     # Gathered keys per rope row: four padded quads, or eight in the packed
-    # gather output (TPU_SPARSE_MLA_GATHER_PACKED_ROPE; live groups only).
+    # gather output (TPU_SPARSE_MLA_GATHER_PACKED_ROPE; live groups, or the
+    # uncapped non-DCP path, whose whole-tile fetch is layout-agnostic).
     rope_keys_per_row = (
         bkv_sz // cache_kv_rope_hbm_ref.shape[1]
         if sparsecore_layout
@@ -2158,8 +2399,12 @@ def _attention_kernel(
     )
     packed_rope_rows = rope_keys_per_row == 2 * native_sc_gather.ROPE_PACKING
     assert rope_keys_per_row == native_sc_gather.ROPE_PACKING or (
-        packed_rope_rows and group_tab_ref is not None
-    ), (rope_keys_per_row, group_tab_ref)
+        packed_rope_rows
+        and (
+            group_tab_ref is not None
+            or (capped_windows is None and not is_dcp_mode and not row_widths)
+        )
+    ), (rope_keys_per_row, group_tab_ref, capped_windows, is_dcp_mode)
 
     q_dtype = q_hbm_ref.dtype
     q_packing = get_dtype_packing(q_dtype)
@@ -2215,6 +2460,30 @@ def _attention_kernel(
 
     batch_start_seq_idx = start_seq_idx + pl.program_id(0) * batch_size
     batch_end_seq_idx = batch_start_seq_idx + batch_size - 1
+    # `vmem_io`: q, q_pe and the output are VMEM operands, read and written
+    # in place -- staging them through the bq / bo tiles would copy them
+    # VMEM to VMEM with vector loads and stores, synchronously, every step.
+    assert not vmem_io or (
+        q_hbm_ref.ndim == 3
+        and not send
+        and not preserve_suffix
+        and not (q128 and bq_pe_stage_ref is None and not pe_narrow)
+    )
+
+    def bq_rows(bq_sem_idx):
+        """The step's q rows: [bsz, num_q_heads, head_dim]."""
+        if vmem_io:
+            return q_hbm_ref.at[pl.ds(batch_start_seq_idx, batch_size)]
+        return bq_x2_ref.at[bq_sem_idx]
+
+    def bq_pe_rows(bq_sem_idx):
+        """The step's q_pe rows, as `bq_pe_x2_ref` holds one slot."""
+        if vmem_io:
+            row = batch_start_seq_idx
+            if bq_pe_stage_ref is not None:
+                row = pl.multiple_of(row, 8 * get_dtype_packing(q_pe_hbm_ref.dtype))
+            return q_pe_hbm_ref.at[pl.ds(row, batch_size)]
+        return bq_pe_x2_ref.at[bq_sem_idx]
 
     def get_batch_max_kv_len(seq_idx_start):
         max_kv = jnp.int32(0)
@@ -2545,40 +2814,42 @@ def _attention_kernel(
                 if bq_stage_ref is not None
                 else seq_idx_start
             )
-            _async_copy(
-                q_hbm_ref.at[pl.ds(q_row, batch_size)],
-                bq_vmem_ref,
-                sem,
-                wait,
-            )
-            if split_q and bq_pe_stage_ref is None and (q128 or pe_narrow):
-                # "q128": only lanes 128:256 of the raw head, the lanes
-                # `load_bq` reads, into the 128-lane q_pe buffer.
+            # `vmem_io`: q and q_pe are read in place (`bq_rows`, `bq_pe_rows`).
+            if not vmem_io:
                 _async_copy(
-                    q_pe_hbm_ref.at[
-                        pl.ds(seq_idx_start, batch_size),
-                        :,
-                        pl.ds(q_pe_hbm_ref.shape[-1] - 128, 128),
-                    ],
-                    bq_pe_x2_ref.at[bq_sem_idx, :],
+                    q_hbm_ref.at[pl.ds(q_row, batch_size)],
+                    bq_vmem_ref,
                     sem,
                     wait,
                 )
-            elif split_q:
-                # Same semaphore; the waits below mirror both starts.
-                pe_row = (
-                    pl.multiple_of(
-                        seq_idx_start, 8 * get_dtype_packing(bq_pe_stage_ref.dtype)
+                if split_q and bq_pe_stage_ref is None and (q128 or pe_narrow):
+                    # "q128": only lanes 128:256 of the raw head, the lanes
+                    # `load_bq` reads, into the 128-lane q_pe buffer.
+                    _async_copy(
+                        q_pe_hbm_ref.at[
+                            pl.ds(seq_idx_start, batch_size),
+                            :,
+                            pl.ds(q_pe_hbm_ref.shape[-1] - 128, 128),
+                        ],
+                        bq_pe_x2_ref.at[bq_sem_idx, :],
+                        sem,
+                        wait,
                     )
-                    if bq_pe_stage_ref is not None
-                    else seq_idx_start
-                )
-                _async_copy(
-                    q_pe_hbm_ref.at[pl.ds(pe_row, batch_size)],
-                    bq_pe_x2_ref.at[bq_sem_idx, :],
-                    sem,
-                    wait,
-                )
+                elif split_q:
+                    # Same semaphore; the waits below mirror both starts.
+                    pe_row = (
+                        pl.multiple_of(
+                            seq_idx_start, 8 * get_dtype_packing(bq_pe_stage_ref.dtype)
+                        )
+                        if bq_pe_stage_ref is not None
+                        else seq_idx_start
+                    )
+                    _async_copy(
+                        q_pe_hbm_ref.at[pl.ds(pe_row, batch_size)],
+                        bq_pe_x2_ref.at[bq_sem_idx, :],
+                        sem,
+                        wait,
+                    )
             if q_rope:
                 _async_copy(
                     tab_hbm_ref.at[pl.ds(seq_idx_start, batch_size)],
@@ -2587,8 +2858,9 @@ def _attention_kernel(
                     wait,
                 )
         else:
-            _async_copy(src=bq_vmem_ref, dst=bq_vmem_ref, sem=sem, wait=True)
-            if split_q:
+            if not vmem_io:
+                _async_copy(src=bq_vmem_ref, dst=bq_vmem_ref, sem=sem, wait=True)
+            if split_q and not vmem_io:
                 bq_pe_vmem_ref = bq_pe_x2_ref.at[bq_sem_idx, :]
                 _async_copy(src=bq_pe_vmem_ref, dst=bq_pe_vmem_ref, sem=sem, wait=True)
             if q_rope:
@@ -2598,8 +2870,10 @@ def _attention_kernel(
                 )
 
     def _send_bo_batch(seq_idx_start, bo_sem_idx, *, wait=False):
-        if xchg and not xchg_steps:
-            return  # The slabs leave by the exchange's remote pushes.
+        if (xchg and not xchg_steps) or vmem_io:
+            # The slabs leave by the exchange's remote pushes; `vmem_io` stores
+            # the output in place.
+            return
         sem = sems.at[2, bo_sem_idx]
         vmem_ref = bo_x2_ref.at[bo_sem_idx, :]
 
@@ -2722,7 +2996,7 @@ def _attention_kernel(
         q = (
             bq_stage_ref.at[batch_idx][...]
             if bq_stage_ref is not None
-            else bq_x2_ref.at[bq_sem_idx, batch_idx][...]
+            else bq_rows(bq_sem_idx).at[batch_idx][...]
         )
         if q_rope:
             # The caller's rope + concat + zero pad, rebuilt in VMEM: lanes
@@ -2730,20 +3004,24 @@ def _attention_kernel(
             if bq_pe_stage_ref is not None:
                 raw = bq_pe_stage_ref.at[batch_idx][...]
             elif q128 or pe_narrow:
-                raw = bq_pe_x2_ref.at[bq_sem_idx, batch_idx][...]
+                raw = bq_pe_rows(bq_sem_idx).at[batch_idx][...]
             else:
-                raw = bq_pe_x2_ref.at[bq_sem_idx, batch_idx][:, 128:Q_ROPE_HEAD_DIM]
+                raw = bq_pe_rows(bq_sem_idx).at[batch_idx][:, 128:Q_ROPE_HEAD_DIM]
             tab = bq_tab_x2_ref.at[bq_sem_idx, batch_idx][...]
             q = jnp.concatenate([q, rope_q_block(raw, tab, fault)], -1)
         elif split_q:
             # The caller's concat + zero pad, rebuilt in VMEM.
-            q = jnp.concatenate([q, bq_pe_x2_ref.at[bq_sem_idx, batch_idx][...]], -1)
+            q = jnp.concatenate([q, bq_pe_rows(bq_sem_idx).at[batch_idx][...]], -1)
             if q.shape[-1] < head_dim:
                 q = jnp.pad(q, ((0, 0), (0, head_dim - q.shape[-1])))
         return q
 
     def store_out(bo_sem_idx, batch_idx, out):
         """Stores one token's [num_q_heads, >= o_dim] output into the bo tile."""
+        if vmem_io:
+            row = batch_start_seq_idx - out_row_offset + batch_idx
+            o_hbm_ref.at[row][...] = out[:, :o_dim]
+            return
         if not send:
             bo_x2_ref.at[bo_sem_idx, batch_idx][...] = out[:, :o_dim]
             return
@@ -3541,14 +3819,11 @@ def _attention_kernel(
             assert bq_pe_x2_ref is not None  # unpacked with bq_pe_stage_ref
             pe_stride = bq_pe_x2_ref.shape[-1] // num_q_heads
             pe_off = pe_stride - 128
+            pe_rows = bq_pe_rows(bi_sem_idx)
             for h0 in range(0, num_q_heads, pe_head_step):
                 raw_htd = jnp.stack(
                     [
-                        bq_pe_x2_ref[
-                            bi_sem_idx,
-                            :,
-                            h * pe_stride + pe_off : (h + 1) * pe_stride,
-                        ]
+                        pe_rows[:, h * pe_stride + pe_off : (h + 1) * pe_stride]
                         for h in range(h0, h0 + pe_head_step)
                     ]
                 )
@@ -4060,6 +4335,8 @@ def prepare_outputs(
         "sparsecore_gather_wait_mode",
         "sparsecore_gather_pipelined",
         "sparsecore_gather_early_dma",
+        "sparsecore_gather_ring_buffers",
+        "sparsecore_gather_buffers",
         "small_chunk_tokens",
         "small_chunk_batch_size",
         "small_chunk_live_gather",
@@ -4082,6 +4359,7 @@ def prepare_outputs(
         "mixed_fused_prep",
         "decode_row_widths",
         "decode_body_levers",
+        "plain_body_levers",
         "send_world",
         "send_exchange",
         "out_pieces",
@@ -4119,6 +4397,8 @@ def sparse_ragged_paged_attention(
     sparsecore_gather_wait_mode: str = "overlap_rope",
     sparsecore_gather_pipelined: bool = True,
     sparsecore_gather_early_dma: bool = False,
+    sparsecore_gather_ring_buffers: int = 0,
+    sparsecore_gather_buffers: int = 2,
     small_chunk_tokens: int = 16,
     small_chunk_batch_size: int | None = 1,
     small_chunk_live_gather: bool = True,
@@ -4146,6 +4426,7 @@ def sparse_ragged_paged_attention(
     send_world: int = 0,
     out_pieces: int = 0,
     decode_body_levers: tuple[str, ...] = (),
+    plain_body_levers: tuple[str, ...] = (),
     out_pieces_fault: str | None = None,
     out_pieces_gather_first: bool = False,
     send_exchange: tuple | None = None,
@@ -4158,6 +4439,10 @@ def sparse_ragged_paged_attention(
     gather_window_cache: bool = False,
 ) -> jax.Array | tuple[jax.Array, ...]:
     """MLA Ragged paged attention that supports mixed prefill and decode.
+
+    `plain_body_levers` (TPU_SPARSE_MLA_PLAIN_BODY_LEVERS; uncapped non-DCP
+    SparseCore split-q calls larger than `small_chunk_tokens`): the bitwise
+    body levers (`PLAIN_BODY_LEVERS`, see `_attention_kernel`) on the plain body.
 
     `decode_row_widths` (TPU_MLA_DECODE_ROW_WIDTHS; capped path, chunks that
     do not take the live-group prep): ascending multiples of 128 below
@@ -4195,6 +4480,14 @@ def sparse_ragged_paged_attention(
       sparsecore_gather_early_dma: Native SparseCore gather: start the
         live-vector, first index block and KV write destination DMAs before
         the `kv_write` phase (`dsa_gather_native_sc(early_dma=...)`).
+      sparsecore_gather_ring_buffers: Non-DCP native SparseCore gather of
+        chunks that do not take the small-chunk live gather: atoms in flight
+        per subcore (`dsa_gather_native_sc(ring_buffers=...)`) where the
+        resolved atoms per batch allow it; 0 = the pipelined gather. Same rows.
+      sparsecore_gather_buffers: Live-group chunks' native SparseCore gather:
+        atoms whose row gathers each subcore keeps in flight
+        (`dsa_gather_native_sc(in_buffers=...)`; 2 = double buffering), a
+        divisor of `sparsecore_atoms_per_batch`. Other gathers keep 2.
       small_chunk_tokens: Chunks of at most this many tokens (the decode
         bucket) take the small-chunk path below; 0 disables it. Full
         `gather_and_attention_chunk_size` prefill chunks are unaffected.
@@ -4337,7 +4630,8 @@ def sparse_ragged_paged_attention(
         padded rows the attention body reads, so the scores are unchanged.
         `kv_write` then writes 16-word rope tokens.
       packed_gather: TPU_SPARSE_MLA_GATHER_PACKED_ROPE. On live-group chunks
-        (`mixed_live_gather`) the gather writes each key's 64 rope bytes
+        (`mixed_live_gather`), and on every chunk of an uncapped non-DCP
+        SparseCore call, the gather writes each key's 64 rope bytes
         without the 64-byte zero tail, eight keys per row, and the attention
         kernel restores the tail in VMEM (`native_sc_gather.expand_packed_rope`).
         Half the gathered rope bytes cross HBM; every score is unchanged.
@@ -4560,6 +4854,18 @@ def sparse_ragged_paged_attention(
         )
     if "zu" in mixed_body_small_levers and "pv512" not in mixed_body_small_levers:
         raise ValueError("mixed_body_small_levers: 'zu' needs 'pv512'")
+    # Split q only: "pv512" narrows the PV to the NOPE columns only there.
+    plain_body = (
+        sparsecore_layout and topk_cap is None and not is_dcp_mode and q_pe is not None
+    )
+    if not set(plain_body_levers) <= set(PLAIN_BODY_LEVERS):
+        raise ValueError(
+            f"plain_body_levers {plain_body_levers} not in {PLAIN_BODY_LEVERS}"
+        )
+    if "zu" in plain_body_levers and "pv512" not in plain_body_levers:
+        # As for the decode levers: only a NOPE-only PV keeps unzeroed ROPE
+        # rows out of the output.
+        raise ValueError("plain_body_levers: 'zu' needs 'pv512'")
     if not set(decode_body_levers) <= set(DECODE_BODY_LEVERS):
         raise ValueError(
             f"decode_body_levers {decode_body_levers} not in {DECODE_BODY_LEVERS}"
@@ -4590,6 +4896,7 @@ def sparse_ragged_paged_attention(
         and q.shape[0] % uniform_chunk == 0
     )
     window_indices_all: Any = None  # one array, or one per chunk
+    linear_rows = False  # `physical_indices` in `prepare_physical_rows`' form
     chunk_window_rows = 0  # rows of `window_indices_all` per chunk
     window_cache = False
     group_tab = None
@@ -4771,6 +5078,9 @@ def sparse_ragged_paged_attention(
             total_num_pages=cache_kv_nope.shape[0],
         )
     else:
+        linear_rows = linear_physical_rows_supported(
+            cache_layout, topk, page_indices is not None, is_dcp_mode, topk_cap
+        )
         kv_lens, physical_indices = prepare_gather_indices(
             topk_indices,
             page_indices,
@@ -4779,6 +5089,7 @@ def sparse_ragged_paged_attention(
             total_num_pages=cache_kv_nope.shape[0],
             is_dcp_mode=is_dcp_mode,
             num_valid_tokens=cu_q_lens[distribution[2]],
+            linear_chunk_tokens=(gather_and_attention_chunk_size if linear_rows else 0),
         )
 
     # Rows the grid never reaches (padding past `batch_end`) keep this
@@ -4870,7 +5181,7 @@ def sparse_ragged_paged_attention(
             cache_kv_nope,
             cache_kv_rope,
             kv_lens,
-            physical_indices,
+            physical_indices[i] if linear_rows else physical_indices,
             chunk_lse,
             start_pos=start_pos,
             end_pos=end_pos,
@@ -4884,6 +5195,8 @@ def sparse_ragged_paged_attention(
             sparsecore_gather_wait_mode=sparsecore_gather_wait_mode,
             sparsecore_gather_pipelined=sparsecore_gather_pipelined,
             sparsecore_gather_early_dma=sparsecore_gather_early_dma,
+            sparsecore_gather_ring_buffers=sparsecore_gather_ring_buffers,
+            sparsecore_gather_buffers=sparsecore_gather_buffers,
             is_dcp_mode=is_dcp_mode,
             small_chunk_tokens=small_chunk_tokens,
             small_chunk_batch_size=small_chunk_batch_size,
@@ -4893,6 +5206,7 @@ def sparse_ragged_paged_attention(
             topk_cap=topk_cap,
             capped_live_rows=capped_live_rows,
             topk_override=topk,
+            linear_indices=linear_rows,
             window_indices=(
                 window_indices_all
                 if fused_prep or window_indices_all is None
@@ -4920,6 +5234,8 @@ def sparse_ragged_paged_attention(
             row_levers=(
                 decode_body_levers
                 if group_tab is None and fused_prep and decode_row_widths
+                else plain_body_levers
+                if plain_body and q.shape[0] > small_chunk_tokens
                 else ()
             ),
             q_rope_table=q_rope_table,
@@ -4932,7 +5248,11 @@ def sparse_ragged_paged_attention(
             send_peer=send_peer,
             send_recv_in=send_recv_in,
             packed_rope=packed_rope,
-            packed_gather=packed_gather and group_tab is not None,
+            packed_gather=packed_gather
+            and (
+                group_tab is not None
+                or (sparsecore_layout and topk_cap is None and not is_dcp_mode)
+            ),
             out_vmem=out_vmem,
             q_vmem=bool(out_vmem and q_vmem),
             gather_window_cache=window_cache,
@@ -5030,24 +5350,27 @@ def prepare_gather_indices(
     total_num_pages: int,
     is_dcp_mode: bool = False,
     num_valid_tokens: jax.Array | None = None,  # i32
-) -> tuple[jax.Array, jax.Array]:
+    linear_chunk_tokens: int = 0,
+) -> tuple[jax.Array, Any]:
     """Per-token valid top-k counts and flat cache row indices to gather.
 
     Depends only on the indexer output and the page table, not on the query.
+    `linear_chunk_tokens` (with `page_indices`): the rows come as
+    `prepare_physical_rows`' tuple, one i32[chunk * topk // 128, 128] array
+    per chunk of that many tokens, instead of one i32[num_tokens, topk].
     """
+    if linear_chunk_tokens and page_indices is None:
+        raise ValueError("linear physical rows need a page table")
     max_num_seqs = cu_q_lens.shape[0] - 1
     num_tokens, topk = topk_indices.shape
     # TODO: skip gather for padding tokens in topk_indices.
-    kv_lens = jnp.sum(topk_indices != -1, axis=-1)
+    live_slots = jnp.sum(topk_indices != -1, axis=-1)
+    kv_lens = live_slots
     if is_dcp_mode and num_valid_tokens is not None:
         # Padding tokens own no rows, so the kernel can skip them outright.
         kv_lens = jnp.where(
             jnp.arange(num_tokens, dtype=jnp.int32) < num_valid_tokens, kv_lens, 0
         )
-    is_padding = topk_indices == -1
-    flat_element_index = jnp.arange(num_tokens * topk, dtype=jnp.int32).reshape(
-        num_tokens, topk
-    )
     if page_indices is not None:
         num_page_indices = page_indices.shape[0]
         if num_page_indices % max_num_seqs != 0:
@@ -5055,6 +5378,22 @@ def prepare_gather_indices(
                 f"page_indices size ({num_page_indices}) must be divisible by "
                 f"the sequence count ({max_num_seqs})"
             )
+    if linear_chunk_tokens:
+        physical_rows = prepare_physical_rows(
+            topk_indices,
+            live_slots,
+            page_indices,
+            cu_q_lens,
+            chunk_tokens=linear_chunk_tokens,
+            page_size=page_size,
+            total_num_pages=total_num_pages,
+        )
+        return kv_lens, physical_rows
+    is_padding = topk_indices == -1
+    flat_element_index = jnp.arange(num_tokens * topk, dtype=jnp.int32).reshape(
+        num_tokens, topk
+    )
+    if page_indices is not None:
         tokens_per_seq = cu_q_lens[1:] - cu_q_lens[:-1]
         seq_ids_segment = jnp.repeat(
             jnp.arange(max_num_seqs), tokens_per_seq, total_repeat_length=num_tokens
@@ -5108,6 +5447,8 @@ def sparse_attention_chunk(
     sparsecore_gather_wait_mode: str = "overlap_rope",
     sparsecore_gather_pipelined: bool = True,
     sparsecore_gather_early_dma: bool = False,
+    sparsecore_gather_ring_buffers: int = 0,
+    sparsecore_gather_buffers: int = 2,
     small_chunk_tokens: int = 0,
     small_chunk_batch_size: int | None = None,
     small_chunk_live_gather: bool = False,
@@ -5116,6 +5457,7 @@ def sparse_attention_chunk(
     topk_cap: int | None = None,
     capped_live_rows: bool = False,
     topk_override: int | None = None,
+    linear_indices: bool = False,
     is_dcp_mode: bool = False,
     window_indices: jax.Array | None = None,
     gather_live_in_indices: bool = False,
@@ -5154,6 +5496,10 @@ def sparse_attention_chunk(
     also be overwritten; rows further on keep their input values. Private
     split routing sets `preserve_suffix` to restrict stores to owned rows.
 
+    `linear_indices` (uncapped non-DCP SparseCore layout): `physical_indices`
+    is this chunk's i32[chunk * topk // 128, 128] from `prepare_physical_rows`
+    and `topk_override` gives topk; the rows go to the gather as a flat list
+    without a relayout.
     `topk_cap` (SparseCore layout only; a multiple of 64 dividing topk) gathers
     the chunk's top-k window-major in `topk_cap`-slot windows, bounded to the
     windows its live rows reach, and attends window 0 per token with an
@@ -5192,9 +5538,9 @@ def sparse_attention_chunk(
     `packed_rope` (SparseCore layout only): the rope cache holds 16 words per
     token (and `kv_write` writes 16-word rope tokens); the gather returns the
     same padded rows either way.
-    `packed_gather` (with `group_tab`): the gathered rope buffer holds eight
-    keys per row without the zero tail (`dsa_gather_native_sc(packed_out=)`),
-    and so does `pre_gathered`'s.
+    `packed_gather` (with `group_tab`, or uncapped non-DCP SparseCore): the
+    gathered rope buffer holds eight keys per row without the zero tail
+    (`dsa_gather_native_sc(packed_out=)`), and so does `pre_gathered`'s.
     `gather_window_cache` (with `group_tab`): `window_indices` is the window
     prep's list (`prepare_capped_window_live_fused(window_cache=True)`),
     gathered by `dsa_gather_native_sc(window_cache=True)`.
@@ -5222,8 +5568,19 @@ def sparse_attention_chunk(
         raise ValueError("topk_cap requires the sparsecore cache layout")
     if packed_rope and not sparsecore_layout:
         raise ValueError("packed_rope requires the sparsecore cache layout")
-    if packed_gather and (group_tab is None or topk_cap is None):
-        raise ValueError("packed_gather needs the live-group capped path")
+    if packed_gather and not (
+        (group_tab is not None and topk_cap is not None)
+        or (
+            sparsecore_layout
+            and topk_cap is None
+            and not is_dcp_mode
+            and not row_widths
+        )
+    ):
+        raise ValueError(
+            "packed_gather needs the live-group capped path or the uncapped "
+            "non-DCP SparseCore path"
+        )
     if gather_window_cache and (group_tab is None or kv_write is not None):
         raise ValueError(
             "gather_window_cache needs the live-group path without kv_write"
@@ -5495,6 +5852,32 @@ def sparse_attention_chunk(
                 q_pe_flat = True
             else:
                 q_pe_arg = q_pe_arg.reshape(q_arg.shape[0], num_q_heads, pe_stride)
+        # out_vmem + q_vmem: q, q_pe and the output are VMEM operands that the
+        # kernel reads and writes in place (see `_attention_kernel`).
+        vmem_io = bool(
+            out_vmem
+            and q_vmem
+            and q_arg.ndim == 3
+            and not send_world
+            and send_exchange is None
+            and not preserve_suffix
+            and out_piece is None
+            # "q128" narrows a raw 256-lane q_pe through the staging tile.
+            and not (
+                "q128" in stage_levers
+                and split_q
+                and q_pe_arg.ndim == 3
+                and q_pe_arg.shape[-1] != 128
+            )
+        )
+        if vmem_io:
+            in_specs[0] = pl.BlockSpec(memory_space=pltpu.VMEM)  # q
+            if split_q:
+                in_specs[3] = pl.BlockSpec(memory_space=pltpu.VMEM)  # q_pe
+            if return_lse:
+                out_specs[0] = pl.BlockSpec(memory_space=pltpu.VMEM)  # o
+            else:
+                out_specs = pl.BlockSpec(memory_space=pltpu.VMEM)
         if split_q:
             # q_pe double buffer; the last scratch ref (but for bq_stage_ref / "pair").
             # "q128": only the 128 lanes `load_bq` reads.
@@ -5603,9 +5986,19 @@ def sparse_attention_chunk(
             out_in=out_carried is not None,
             send_exchange=send_exchange,
             recv_in=send_recv_in is not None,
+            vmem_io=vmem_io,
         )
         if live_views is None and row_levers and row_widths and capped_windows:
             # Decode body levers on the row-widths body.
+            kernel_body = functools.partial(kernel_body, body_levers=tuple(row_levers))
+        elif (
+            live_views is None
+            and row_levers
+            and capped_windows is None
+            and sparsecore_layout
+            and not is_dcp_mode
+        ):
+            # Plain body levers on the uncapped non-DCP body.
             kernel_body = functools.partial(kernel_body, body_levers=tuple(row_levers))
         if live_views is not None:
             group_body = functools.partial(
@@ -5642,8 +6035,9 @@ def sparse_attention_chunk(
         piece_aliases = {lse_operand: 1}
         if out_carried is not None:
             piece_aliases[lse_operand + 1] = 0
-        # out_vmem: the refs stay typed as above (the kernel only DMAs them);
-        # the output arrays themselves are placed in VMEM.
+        # out_vmem: the refs stay typed as above (the kernel only DMAs them;
+        # under `vmem_io` q / q_pe / o are VMEM specs, read and written in
+        # place); the output arrays themselves are placed in VMEM.
         out_vmem_outputs = []
         if out_vmem:
             assert lse_shape is not None
@@ -5801,7 +6195,16 @@ def sparse_attention_chunk(
             ]
         return kernel(*scalar_prefetches, *operands)
 
-    indices = None if physical_indices is None else physical_indices[start_pos:end_pos]
+    if linear_indices:
+        if not sparsecore_layout or is_dcp_mode or topk_cap is not None:
+            raise ValueError(
+                "linear_indices serves the uncapped non-DCP SparseCore gather"
+            )
+        indices = physical_indices
+    else:
+        indices = (
+            None if physical_indices is None else physical_indices[start_pos:end_pos]
+        )
 
     tc_num_row_subchunks = 32
     dcp_gather_atoms = sparsecore_atoms_per_batch
@@ -5946,6 +6349,7 @@ def sparse_attention_chunk(
                 wait_mode=sparsecore_gather_wait_mode,
                 serve_pipelined=sparsecore_gather_pipelined,
                 early_dma=sparsecore_gather_early_dma,
+                in_buffers=sparsecore_gather_buffers if group_tab is not None else 2,
                 live_multiple=kernel_batch_size
                 * (GATHER_ATOM_ROWS if group_tab is not None else topk_cap),
                 kv_write=kv_write,
@@ -5995,6 +6399,20 @@ def sparse_attention_chunk(
                     num_live_indices=num_valid_indices,
                     live_multiple=kernel_batch_size * topk,
                 )
+            if (
+                sparsecore_gather_ring_buffers
+                and sparsecore_gather_pipelined
+                and not is_dcp_mode
+                and not sparsecore_gather_early_dma
+                and not (small_chunk and small_chunk_live_gather)
+                and native_sc_gather.ring_gather_supported(
+                    native_sc_gather.live_vec_geometry(chunk_size * topk, gather_atoms)[
+                        2
+                    ],
+                    sparsecore_gather_ring_buffers,
+                )
+            ):
+                live_kwargs["ring_buffers"] = sparsecore_gather_ring_buffers
             gathered_nope_buffer, gathered_rope_buffer = (
                 native_sc_gather.dsa_gather_native_sc(
                     cache_kv_nope,
@@ -6006,13 +6424,15 @@ def sparse_attention_chunk(
                     serve_pipelined=sparsecore_gather_pipelined,
                     early_dma=sparsecore_gather_early_dma,
                     **({"is_dcp_mode": True} if is_dcp_mode else {}),
+                    **({"linear_indices": True} if linear_indices else {}),
                     packed_rope=packed_rope,
+                    **({"packed_out": True} if packed_gather else {}),
                     **live_kwargs,
                 )
             )
             gathered_nope_buffer = gathered_nope_buffer.reshape(chunk_size, topk, 128)
             gathered_rope_buffer = gathered_rope_buffer.reshape(
-                chunk_size, topk // native_sc_gather.ROPE_PACKING, 128
+                chunk_size, topk // gathered_rope_keys_per_row, 128
             )
         else:
             assert indices is not None

@@ -43,6 +43,7 @@ from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
     PREQUANT_ATTR,
     PrequantSlot,
+    pad_fp8_weight_to_lanes,
 )
 from vllm_torchtpu.logger import init_logger
 
@@ -276,6 +277,63 @@ def _quant_moe_fake(x, residual):
     )
 
 
+_quant_moe_shared_ops: dict[float, object] = {}
+
+
+def _get_quant_moe_shared_op(eps: float):
+    """``_get_quant_moe_op``'s op that also emits the shared expert's fp8
+    activation, ``quantize_tensor(y)`` (built at arming). Returns ``(y, x_q,
+    x_scale, y_q, y_scale, new_residual)``."""
+    key = float(eps)
+    op = _quant_moe_shared_ops.get(key)
+    if op is not None:
+        return op
+    with _ops_lock:
+        op = _quant_moe_shared_ops.get(key)
+        if op is not None:
+            return op
+        tag = f"{float(eps):.3e}".replace(".", "p").replace("-", "m").replace("+", "")
+
+        def fn(
+            x: jax.Array, residual: jax.Array, weight: jax.Array
+        ) -> tuple[jax.Array, ...]:
+            return kernel.fused_add_rms_norm_quant_moe_shared(
+                x, residual, weight, eps=float(eps), slice_rows=kernel.SLICE_ROWS
+            )
+
+        def fake(x, residual, weight):
+            x_q, x_scale, new_res = _quant_moe_fake(x, residual)
+            return (
+                torch.empty_like(x),
+                x_q,
+                x_scale,
+                torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device),
+                torch.empty((x.shape[0], 1), dtype=torch.float32, device=x.device),
+                new_res,
+            )
+
+        op = pallas.jax_op(f"pallas::fused_add_rmsnorm_quant_moe_shared_{tag}", fn)
+        op.register_fake(fake)
+        _quant_moe_shared_ops[key] = op
+        return op
+
+
+def _shared_expert_linear(runner):
+    """The ``gate_up_proj`` of the shared expert the runner runs, when it is
+    the per-channel FP8 XLA linear a norm can feed pre-quantized rows; else
+    None (no shared expert, or an op took it over)."""
+    shared = getattr(runner, "shared_experts", None)
+    linear = getattr(getattr(shared, "_layer", None), "gate_up_proj", None)
+    if (
+        linear is None
+        or not _per_channel_fp8_linear(linear)
+        or getattr(linear, FP8_PALLAS_WEIGHT, None) is not None
+        or getattr(linear, PREQUANT_ATTR, None) is not None
+    ):
+        return None
+    return linear
+
+
 _quant_moe_router_ops: dict[float, object] = {}
 
 
@@ -382,7 +440,10 @@ def arm_prequant_moe(model: torch.nn.Module) -> int:
     Call after moe_tp_decode.arm, on the target model only (the drafter's
     norms stay upstream). Pairs only where every bucket the norm's Pallas
     branch takes (`rows > bucket_gate_edge(_min_rows)`) is above the op's
-    prefill cut-over, so a filled slot always meets the prefill kernel.
+    prefill cut-over, so a filled slot always meets the prefill kernel. A
+    FUSED_MOE_PREFILL_NVFP4_ONE_CORE op is paired on its one-core buckets
+    only (`rows > cut-over`), and there the norm also emits the fp8 rows of
+    the shared expert the runner runs beside it.
 
     TPU_FUSED_ADD_RMSNORM_SLICES=2: where the runner's gate is the plain bf16
     matmul, the norm also takes an alias of the gate weight as its own buffer
@@ -393,13 +454,14 @@ def arm_prequant_moe(model: torch.nn.Module) -> int:
     branch."""
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
-    from vllm_torchtpu.layers.adapter import moe_tp_decode_nvfp4
+    from vllm_torchtpu.layers.adapter import moe_prefill_one_core, moe_tp_decode_nvfp4
+    from vllm_torchtpu.layers.adapter.linear_common import get_prequantized_matmul_op
     from vllm_torchtpu.layers.adapter.moe_tp_decode import (
         PREQUANT_MOE_ATTR,
         arm_prequant_op,
     )
 
-    n = routed = 0
+    n = routed = shared = 0
     for layer in model.modules():
         ln_post = getattr(layer, "post_attention_layernorm", None)
         mlp = getattr(layer, "mlp", None)
@@ -414,7 +476,14 @@ def arm_prequant_moe(model: torch.nn.Module) -> int:
         cut_over = arm_prequant_op(experts)
         if cut_over is None:
             cut_over = moe_tp_decode_nvfp4.arm_prequant_op(experts)
-        if cut_over is None or (
+        one_core = None
+        if cut_over is None:
+            # The one-core op takes the rows on any bucket, so the norm's own
+            # `rows > cut_over` test may split its Pallas buckets.
+            one_core = moe_prefill_one_core.arm_prequant_op(experts)
+        if one_core is not None:
+            cut_over = one_core
+        elif cut_over is None or (
             not envs.TPU_PREFILL_SEQ_PARALLEL
             and envs.bucket_gate_edge(ln_post._min_rows) < cut_over
         ):
@@ -424,6 +493,21 @@ def arm_prequant_moe(model: torch.nn.Module) -> int:
         slot = PrequantSlot()
         ln_post._prequant_moe_slot = slot
         setattr(experts, PREQUANT_MOE_ATTR, slot)
+        n += 1
+        if one_core is not None:
+            # The runner runs the shared expert on y too: the norm also emits
+            # its fp8 rows. The gate stays on y: the kernel's own logits are
+            # not bitwise the XLA gate's (its f32 sum order differs).
+            shared_linear = _shared_expert_linear(runners[0])
+            if shared_linear is not None:
+                get_prequantized_matmul_op()
+                ln_post._op_quant_moe = _get_quant_moe_shared_op(
+                    ln_post.variance_epsilon
+                )
+                ln_post._prequant_shared_slot = PrequantSlot()
+                setattr(shared_linear, PREQUANT_ATTR, ln_post._prequant_shared_slot)
+                shared += 1
+            continue
         if envs.TPU_FUSED_ADD_RMSNORM_SLICES >= 2:
             gate = _router_gate(runners[0], ln_post.hidden_size)
             if gate is not None:
@@ -436,12 +520,18 @@ def arm_prequant_moe(model: torch.nn.Module) -> int:
                 ln_post._router_slot = PrequantSlot()
                 _read_router_logits(gate, ln_post._router_slot)
                 routed += 1
-        n += 1
     if envs.TPU_FUSED_ADD_RMSNORM_SLICES >= 2:
         logger.info(
             "TPU_FUSED_ADD_RMSNORM_SLICES=2: %d of %d MoE norms compute their "
             "router logits",
             routed,
+            n,
+        )
+    if shared:
+        logger.info(
+            "TPU_FUSED_ADD_RMSNORM_QUANT_MOE: %d of %d MoE norms also feed their "
+            "shared expert's fp8 rows",
+            shared,
             n,
         )
     return n
@@ -479,6 +569,7 @@ def _get_norm_qkva_op(
     emit_y: bool = True,
     emit_qc: bool = True,
     q_scale_lanes: bool = False,
+    out_cols: int | None = None,
 ):
     """The TPU_FUSED_NORM_QKVA torch op (built at arming): returns
     ``(y, new_residual, [q_c,] kv_c_normed, k_pe)`` and with ``emit_q8``
@@ -495,6 +586,7 @@ def _get_norm_qkva_op(
         emit_y,
         emit_qc,
         q_scale_lanes,
+        out_cols,
     )
     op = _norm_qkva_ops.get(key)
     if op is not None:
@@ -535,6 +627,7 @@ def _get_norm_qkva_op(
                 emit_y=emit_y,
                 emit_qc=emit_qc,
                 q_scale_lanes=q_scale_lanes,
+                out_cols=out_cols,
             )
             y_slot = outs[0] if emit_y else outs[1]
             tail = outs[3:] if not emit_qc else outs[2:]
@@ -565,7 +658,7 @@ def _get_norm_qkva_op(
 
         def fake(x, residual, ln_w, w_q, w_s, qa_w, kva_w):
             rows = x.shape[0]
-            rope = w_q.shape[1] - q_rank - kv_rank
+            rope = (w_q.shape[1] if out_cols is None else out_cols) - q_rank - kv_rank
             outs = [
                 torch.empty_like(x),
                 torch.empty_like(residual),
@@ -586,8 +679,9 @@ def _get_norm_qkva_op(
         y_tag = "" if emit_y else "_noy"
         qc_tag = "" if emit_qc else "_noqc"
         qs_tag = f"_qs{qs_cols}" if qs_cols > 1 else ""
+        pad_tag = "" if out_cols is None else f"_n{out_cols}"
         op = pallas.jax_op(
-            f"pallas::fused_norm_qkva_r{q_rank}_{kv_rank}_q{int(emit_q8)}{y_tag}{qc_tag}{qs_tag}_{tag}",
+            f"pallas::fused_norm_qkva_r{q_rank}_{kv_rank}_q{int(emit_q8)}{y_tag}{qc_tag}{qs_tag}{pad_tag}_{tag}",
             fn,
         )
         op.register_fake(fake)
@@ -618,7 +712,7 @@ def _plain_fp8_weight(linear, prequant_ok: bool) -> bool:
     )
 
 
-def arm_norm_qkva(model: torch.nn.Module) -> int:
+def arm_norm_qkva(model: torch.nn.Module, max_tokens: int) -> int:
     """TPU_FUSED_NORM_QKVA: pair each decoder layer's ``input_layernorm`` with
     its MLA wrapper, so at decode buckets (at most ``fused_norm_qkva.MAX_ROWS``
     rows) the norm runs ``kernels/fused_norm_qkva`` -- the add + RMSNorm,
@@ -636,6 +730,14 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
     norm also emits q_c's fp8 quant above 16 rows (where ``fp8_skinny`` stops
     and q_b runs ``xla_quantized_matmul``), handed to ``q_b_proj`` through its
     PREQUANT slot: the q_b amax and convert passes go away, bit for bit.
+
+    When every step fits the kernel (``max_tokens``, the largest token bucket,
+    at most ``MAX_ROWS``), a projection weight whose width is not a lane
+    multiple is re-stored lane-padded (``pad_fp8_weight_to_lanes``), so XLA
+    keeps it K-major and the kernel streams row slabs into plain dots: at 64
+    rows 9.7 -> 8.1 us a call, bit for bit (tpu7x). The unfused side of the
+    rows branch is then never taken; a server with larger steps keeps the
+    original weight, on which the prefill-sized XLA dot is fast.
 
     Call on the target model only (the drafter is traced once for every
     bucket and cannot branch on rows), after the post-load hooks (the rope
@@ -712,6 +814,14 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
             max_rows, hidden, weight.shape[1], q_rank, kv_rank, rope
         ):
             continue
+        out_cols = None
+        if (
+            max_tokens <= max_rows
+            and fp8_skinny.padded_n(weight.shape[1]) != weight.shape[1]
+        ):
+            out_cols = weight.shape[1]
+            pad_fp8_weight_to_lanes(qkv)
+            weight = cast(torch.Tensor, qkv.weight)
         # The layers whose wrapper runs q_b_proj itself (the forward's
         # non-overlap branch).
         direct_qb = not w.qb_overlap or bool(
@@ -757,6 +867,7 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
                 kv_rank,
                 False,
                 emit_y=emit_y,
+                out_cols=out_cols,
             )
         }
         if qb_slot is not None:
@@ -768,6 +879,7 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
                 kv_rank,
                 True,
                 emit_y=emit_y,
+                out_cols=out_cols,
             )
             if skip_qc_ok:
                 ops_map[(True, True)] = _get_norm_qkva_op(
@@ -780,6 +892,7 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
                     emit_y=emit_y,
                     emit_qc=False,
                     q_scale_lanes=True,
+                    out_cols=out_cols,
                 )
         ln_in._nq_ops = ops_map
         ln_in._nq_max_rows = max_rows
@@ -830,6 +943,7 @@ class TpuRMSNorm(RMSNorm):
         self._prequant_moe_cut_over = 0
         self._op_quant_moe = None
         self._router_slot = None
+        self._prequant_shared_slot = None
         # TPU_FUSED_NORM_QKVA: set by arm_norm_qkva.
         self._nq_slot = None
         self._nq_ops: dict[Any, Any] = {}
@@ -955,7 +1069,12 @@ class TpuRMSNorm(RMSNorm):
             # on its stage-A prefill kernel; y still feeds the router, unless
             # the norm computed the router logits for the gate.
             assert self._op_quant_moe is not None
-            if self._router_slot is not None:
+            if self._prequant_shared_slot is not None:
+                y, x_q, x_scale, y_q, y_scale, new_res = self._op_quant_moe(
+                    x, residual, self.weight.data
+                )
+                self._prequant_shared_slot.value = (y_q, y_scale)
+            elif self._router_slot is not None:
                 y, x_q, x_scale, new_res, logits = self._op_quant_moe(
                     x, residual, self.weight.data, self._router_weight
                 )

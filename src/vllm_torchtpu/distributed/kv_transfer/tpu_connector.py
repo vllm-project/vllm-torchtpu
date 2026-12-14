@@ -70,6 +70,7 @@ if TYPE_CHECKING:
 
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu.core.ascending_block_alloc import ascending_runs
 from vllm_torchtpu.distributed.kv_transfer import kv_scatter
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     LoadMeta,
@@ -2187,16 +2188,19 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             skip_tokens=skip_tokens,
         )
         params["_remote_kv_processed"] = True
+        # destination_runs: runs of consecutive ascending page ids, which
+        # bounds how many DMAs per pool the receive's H2D is split into.
         logger.info(
             "TPURaidenConnectorScheduler Stage-3 load req_id=%s "
             "source_req_id=%s uuid=%d num_tokens=%d skip_tokens=%d "
-            "destination_pages=%d source_controller=%s",
+            "destination_pages=%d destination_runs=%d source_controller=%s",
             request.request_id,
             source_req_id,
             uuid,
             num_tokens,
             skip_tokens,
             len(local_block_ids),
+            ascending_runs(local_block_ids),
             src_controller_address,
         )
 
@@ -7705,8 +7709,11 @@ class TPURaidenConnectorWorker:
         (`_glm_producer_staging_pages`). A storage holding a pool of unknown
         kind, or a GLM pool under any other GLM transfer, reports 0, which
         keeps it on the full host mirror (see RESHARD_BOUNDED_STAGING_DESIGN.md).
+        So does a storage holding a pool whose class tag
+        TPU_RAIDEN_FULL_MIRROR_TAGS names.
         """
         from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import class_tag
 
         group_of_layer: dict[str, int] = {}
         for index, group in enumerate(kv_cache_groups or ()):
@@ -7727,9 +7734,13 @@ class TPURaidenConnectorWorker:
         # storage -> {block table: blocks one transfer touches from it}
         tables_by_storage: dict[int, dict[Any, int]] = {}
         full_mirror: set[int] = set()
+        mirror_tags = dist_utils.get_raiden_full_mirror_tags()
         for pool in manifest.pools:
             tag = str(pool.tag)
             storage = int(pool.storage_index)
+            if class_tag(tag) in mirror_tags:
+                full_mirror.add(storage)
+                continue
             if tag.startswith(rpm.TAG_FA):
                 blocks = fa_pages
             elif tag.startswith(rpm.TAG_GDN_CONV) or tag.startswith(rpm.TAG_GDN_SSM):
@@ -7745,6 +7756,23 @@ class TPURaidenConnectorWorker:
             table = group_of_layer.get(layer_name, layer_name)
             tables = tables_by_storage.setdefault(storage, {})
             tables[table] = max(tables.get(table, 0), blocks)
+        if mirror_tags:
+            classes = {class_tag(str(pool.tag)) for pool in manifest.pools}
+            unknown = sorted(mirror_tags - classes)
+            if unknown:
+                logger.warning(
+                    "TPU_RAIDEN_FULL_MIRROR_TAGS names no pool class of this "
+                    "manifest: %s (classes: %s)",
+                    unknown,
+                    sorted(classes),
+                )
+            logger.info(
+                "TPU_RAIDEN_FULL_MIRROR_TAGS=%s keeps %d of %d storages on the "
+                "full host mirror",
+                sorted(mirror_tags),
+                len(full_mirror),
+                len({int(pool.storage_index) for pool in manifest.pools}),
+            )
         hints: list[int] = []
         for pool in manifest.pools:
             storage = int(pool.storage_index)
