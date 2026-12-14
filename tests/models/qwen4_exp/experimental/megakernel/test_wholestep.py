@@ -328,6 +328,7 @@ def _run_c(
     B: int | None = None,
     skip_idle: bool = False,
     async_dma: bool = False,
+    xmerge: bool = False,
     key_mp: int = 0,
     fast_thr: bool = False,
     R: int = 2,
@@ -401,6 +402,7 @@ def _run_c(
         skip_idle=skip_idle,
         manager_pages=key_mp,
         fast_thr=fast_thr,
+        **(dict(xmerge=True) if xmerge else {}),
     )
     spec = wholestep_spec(
         g_,
@@ -1521,3 +1523,53 @@ def test_async_selection_dmas_bit_identical(kw):
         np.testing.assert_array_equal(np.asarray(base[i]), np.asarray(run[i]))
     for k in ("_kr_new", "_ir_new"):
         np.testing.assert_array_equal(base[8][k], run[8][k])
+
+
+@pytest.mark.parametrize("B,dcp", [(4, 1), (8, 1), (16, 1), (8, 2)])
+def test_qsa_xmerge_bit_identical(monkeypatch, B, dcp):
+    """VLLM_TPU_MK_QSA_XMERGE: the selection rows and the unions in one exchange per QSA
+    layer; every output byte-identical (b4 / b8 / b16-like tiles, with idle request
+    slots at b4 / b8, with and without main-KV DCP), alone and with async selection
+    DMAs and `skip_idle`."""
+    kw: dict = {}
+    if dcp > 1:
+        monkeypatch.setenv("VLLM_TPU_QSA_MAIN_KV_DCP", str(dcp))
+        kw = dict(dcp=dcp, shared_kv=True)
+    base = _main_run(B, **kw)
+    assert np.isfinite(base[0]).all()
+    _assert_live_identical(base, _main_run(B, xmerge=True, **kw), 4)
+    both = _main_run(B, xmerge=True, async_dma=True, skip_idle=True, **kw)
+    _assert_live_identical(base, both, B // 4)
+
+
+def test_qsa_xmerge_unrolled_bit_identical():
+    """The merged exchange from the unrolled sharded path (no request loop)."""
+    kw = dict(long=True, rank_ids=True, union=True, shard=True)
+    _assert_live_identical(_run_c(**kw), _run_c(**kw, xmerge=True), 2)
+
+
+def test_qsa_xmerge_lost_union_is_caught(monkeypatch):
+    """Mutation: the peer's union payload of the merged row arrives zeroed (mis-packed
+    exchange); the comparison must fail."""
+    from jax.experimental import pallas as pl
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+        qsa_full_c as qc,
+    )
+
+    base = _main_run(16)
+    orig = qc.QSAFullStepBlock._gather_runs
+
+    def lossy(self, ctx, send, recv, ssem, rsem, own_rank=False):  # noqa: ANN001
+        orig(self, ctx, send, recv, ssem, rsem, own_rank)
+        if getattr(self, "xmerge", False):
+            u0, wm = self._xmerge_width(ctx.ex)
+            peer = 1 - self._run(ctx)
+            recv[peer, :, :, pl.ds(u0, wm - u0)] = jnp.zeros(
+                (recv.shape[1], 1, wm - u0), jnp.int32
+            )
+
+    monkeypatch.setattr(qc.QSAFullStepBlock, "_gather_runs", lossy)
+    run = _main_run(16, xmerge=True)
+    with pytest.raises(AssertionError):
+        _assert_live_identical(base, run, 4)

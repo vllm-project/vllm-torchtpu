@@ -99,6 +99,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
         skip_idle: bool = False,
         small_batch: bool = False,
         async_dma: bool = False,
+        xmerge: bool = False,
         **kw: Any,
     ) -> None:
         """`carrier`: "" = prototype contiguous keys `[requests, max_groups, 128]`;
@@ -220,6 +221,17 @@ class QSAFullIndexedBlock(QSAFullBlock):
             "main-KV DCP is implemented on the union path"
         )
         self.compressed_dcp = compressed_dcp
+        # `xmerge` (VLLM_TPU_MK_QSA_XMERGE; `shard_index` + `union_attn`, not
+        # `compressed_dcp`, stage C): the selection rows and the union of each request
+        # go out in one all-gather per QSA layer (`_exchange_merged`) instead of two.
+        # Both payloads are ready at the same point and copied as int32, so every rank
+        # receives the same bytes. Off where it does not apply.
+        self.xmerge = (
+            bool(xmerge)
+            and bool(shard_index)
+            and bool(union_attn)
+            and not compressed_dcp
+        )
         assert not compressed_dcp or (
             self.dcp == 2 and carrier and per_request_scores and bounded_chunks
         ), "compressed-key DCP: pair split, carrier keys, per-request bounded scores"

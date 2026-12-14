@@ -513,6 +513,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # group's loads / stores are issued together and waited once instead of in
     # start-wait pairs (distinct destinations; same bytes).
     "VLLM_TPU_MK_QSEL_ASYNC": env_bool("VLLM_TPU_MK_QSEL_ASYNC"),
+    # Whole-step megakernel QSA (main call; sharded selection + union attention, not
+    # compressed-key DCP): the selection exchange and the union exchange of each QSA
+    # layer go out as one all-gather (`xmerge`). Exact: same int32 payloads.
+    "VLLM_TPU_MK_QSA_XMERGE": env_bool("VLLM_TPU_MK_QSA_XMERGE"),
     "CDK_OUTPUT_DIR": env_str("CDK_OUTPUT_DIR", "/tmp/cdk_output"),
 }
 
@@ -591,6 +595,7 @@ _COMPILE_KEY_OMIT_WHEN_FALSE = frozenset(
         "VLLM_TPU_MK_WHOLESTEP_ROW54_FAST",
         "VLLM_TPU_MK_WHOLE_SKIP_IDLE",
         "VLLM_TPU_MK_QSEL_ASYNC",
+        "VLLM_TPU_MK_QSA_XMERGE",
         "VLLM_TPU_MTP_DRAFT_FAST_QSA",
     }
 )

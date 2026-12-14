@@ -385,13 +385,16 @@ def main_call_options() -> dict[str, Any]:
     """The main whole-step call's QSA knobs ported from
     dongruizi/qwen3.8-flash-next-r10-setup: VLLM_TPU_MK_WHOLE_SKIP_IDLE (request loops
     stop after the last live request; needs `wholeloop=1` and `wholeunion=1`),
-    VLLM_TPU_MK_QSEL_ASYNC (selection DMAs issued together, waited once). Empty when
+    VLLM_TPU_MK_QSEL_ASYNC (selection DMAs issued together, waited once),
+    VLLM_TPU_MK_QSA_XMERGE (one selection + union exchange per QSA layer). Empty when
     all are off, so the spec is unchanged."""
     out: dict[str, Any] = {}
     if envs.VLLM_TPU_MK_WHOLE_SKIP_IDLE and LOOP_REQUESTS and UNION_ATTN:
         out["skip_idle"] = True
     if envs.VLLM_TPU_MK_QSEL_ASYNC:
         out["async_dma"] = True
+    if envs.VLLM_TPU_MK_QSA_XMERGE and SHARD_INDEX and UNION_ATTN:
+        out["xmerge"] = True
     return out
 
 

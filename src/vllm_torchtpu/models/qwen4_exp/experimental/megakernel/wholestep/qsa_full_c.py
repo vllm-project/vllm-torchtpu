@@ -278,7 +278,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 ScratchReq("qu_tab", pltpu.VMEM((1, self.pps), I32)),
                 ScratchReq("qu_pv", pltpu.VMEM((1, KU), I32)),
             ]
-        if self.shard_index:
+        if self.shard_index and not self.xmerge:  # `xmerge`: one merged exchange
             npr, n = self._shard_rows(ex)[0], max(ex.R - 1, 1)
             out += [
                 ScratchReq("qgu_send", pltpu.VMEM((npr, 1, 2 * D * KU + 128), I32)),
@@ -423,9 +423,25 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         each(lambda d: d.wait_recv())
         each(lambda d: d.wait_send())
 
+    def _xmerge_width(self, ex: ExecSpec) -> tuple[int, int]:
+        """`xmerge`: (union payload offset, row width) of a request's merged exchange
+        row: its `T` selection rows at lanes `[t * W, (t + 1) * W)` (`_shard_rows`
+        width), then its union ids, codes (`D * KU` lanes each) and counts (128)."""
+        WU = max(self.dcp, 1) * self._union_width(ex)
+        u0 = ex.T * self._shard_rows(ex)[2]
+        return u0, u0 + 2 * WU + 128
+
     def _shard_scratch(self, ex: ExecSpec) -> list[ScratchReq]:
         _, rows, W = self._shard_rows(ex)
         n = max(ex.R - 1, 1)
+        if self.xmerge:
+            npr, Wm = self._shard_rows(ex)[0], self._xmerge_width(ex)[1]
+            return [
+                ScratchReq("qm_send", pltpu.VMEM((npr, 1, Wm), I32)),
+                ScratchReq("qm_recv", pltpu.VMEM((self._runs(ex), npr, 1, Wm), I32)),
+                ScratchReq("qm_ssem", pltpu.SemaphoreType.DMA((n,))),
+                ScratchReq("qm_rsem", pltpu.SemaphoreType.DMA((n,))),
+            ]
         return [
             ScratchReq("qg_send", pltpu.VMEM((rows, 1, W), I32)),
             ScratchReq("qg_recv", pltpu.VMEM((self._runs(ex), rows, 1, W), I32)),
@@ -950,6 +966,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         rows (lanes `[0, K)` ids, `K` length, `K + 1` flag) to every peer's slot `me`;
         int32
         throughout, so the gathered selection is the owner's exactly."""
+        if self.xmerge:
+            self._exchange_merged(ctx)
+            return
         ex, scr, K, T, MB = ctx.ex, ctx.scr, self.budget, ctx.ex.T, ctx.ex.MB
         npr, rows, W = self._shard_rows(ex)
         lane = jax.lax.broadcasted_iota(I32, (1, W), 1)
@@ -1001,6 +1020,75 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             self._wait_ids_copies(ctx, MB)
         if self.union_attn:
             self._exchange_unions(ctx)
+
+    def _exchange_merged(self, ctx: Any) -> None:
+        """`xmerge` (VLLM_TPU_MK_QSA_XMERGE): `_exchange_selection` and
+        `_exchange_unions` as one all-gather. Request `i` of this rank's run sends one
+        row (`_xmerge_width`): its `T` selection rows (the same lanes as `qg_send`) and
+        its union (the same lanes as `qgu_send`, offset `u0`); unpacked into the same
+        scratch as the two exchanges. int32 copies only, so every rank receives the
+        owner's bytes."""
+        ex, scr, K, T, MB = ctx.ex, ctx.scr, self.budget, ctx.ex.T, ctx.ex.MB
+        nreq = MB // T
+        npr, rows, WS = self._shard_rows(ex)
+        u0, _ = self._xmerge_width(ex)
+        D = max(self.dcp, 1)
+        W = D * self._union_width(ex)
+        lane = jax.lax.broadcasted_iota(I32, (1, WS), 1)
+        ulane = jax.lax.broadcasted_iota(I32, (1, 2 * W + 128), 1)
+        run = self._run(ctx)
+        send, recv = scr["qm_send"], scr["qm_recv"]
+        scr["qi_z"][...] = jnp.zeros((1, 128), I32)  # set by select_rows only on owners
+        need_ids, skip_qi_ids = self._need_ids(), self._skip_qi_ids()
+        K0 = K if need_ids else 0  # lane of `qi_kvl` (`qc_sga` is the next)
+
+        def pack(i: Any, carry: Any) -> Any:
+            for t in range(T):
+                # past the last request: never read
+                r = jnp.minimum(run * rows + i * T + t, MB - 1)
+                at = t * WS
+                if need_ids:
+                    send[i, :, pl.ds(at, K)] = scr["qi_id"][r]
+                head = jnp.where(lane == K0, scr["qi_kvl"][r], 0)
+                send[i, :, pl.ds(at, WS)] = jnp.where(
+                    lane < K0,
+                    send[i, :, pl.ds(at, WS)],
+                    jnp.where(lane == K0 + 1, scr["qc_sga"][r], head),
+                )
+            q = jnp.minimum(run * npr + i, nreq - 1)  # past the last request: unread
+            send[i, :, pl.ds(u0, W)] = scr["qu_id"][q]
+            send[i, :, pl.ds(u0 + W, W)] = scr["qu_cd"][q]
+            nl = jnp.zeros((1, 128), I32)
+            for d in range(D):
+                nl = jnp.where(ulane[:, :128] == d, scr["qu_n"][q, d], nl)
+            send[i, :, pl.ds(u0 + 2 * W, 128)] = nl
+            return carry
+
+        jax.lax.fori_loop(0, npr, pack, 0)
+        self._gather_runs(ctx, send, recv, scr["qm_ssem"], scr["qm_rsem"])
+
+        def unpack(q: Any, carry: Any) -> Any:
+            o = q // npr
+            j = q - o * npr
+            for t in range(T):
+                r = q * T + t
+                row = recv[o, j, :, pl.ds(t * WS, WS)]
+                scr["qi_kvl"][r] = jnp.sum(jnp.where(lane == K0, row, 0))
+                scr["qc_sga"][r] = jnp.sum(jnp.where(lane == K0 + 1, row, 0))
+                if need_ids:
+                    scr["qi_id"][r] = row[:, :K]
+                    if not skip_qi_ids:
+                        self._start_ids_copies(ctx, r)
+            urow = recv[o, j, :, pl.ds(u0, 2 * W + 128)]
+            scr["qu_id"][q] = urow[:, :W]
+            scr["qu_cd"][q] = urow[:, W : 2 * W]
+            for d in range(D):
+                scr["qu_n"][q, d] = jnp.sum(jnp.where(ulane == 2 * W + d, urow, 0))
+            return carry
+
+        jax.lax.fori_loop(0, nreq, unpack, 0)
+        if self.async_dma and need_ids and not skip_qi_ids:
+            self._wait_ids_copies(ctx, MB)
 
     @_scoped("qsa_ux")
     def _exchange_unions(self, ctx: Any) -> None:
