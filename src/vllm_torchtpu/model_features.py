@@ -58,6 +58,14 @@ class SharedFeatures:
     # decode step time with the field on no higher than with it off.
     spec_seed_rows_compiled: bool = False
 
+    # Reuse a recorded KV budget within this fraction of the measured one; 0 is off.
+    # Off by default: it serves a budget an earlier start measured.
+    # TODO(DRZDONG): default once two served models hit the pin across restarts.
+    # Graph-neutral: the KV block count it leads to is in the compile key.
+    kv_budget_pin_tolerance: float = dataclasses.field(
+        default=0.0, metadata=GRAPH_NEUTRAL
+    )
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
