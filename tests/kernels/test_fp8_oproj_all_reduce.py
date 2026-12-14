@@ -257,9 +257,10 @@ def test_fast_pairs_tp16_plain_is_accurate_and_race_free(on_16_devices):
 def test_oneshot_pairs_tp8_is_accurate_and_race_free(on_16_devices, m):
     """The one-shot chip-pair form on TP8 (`oneshot_pairs_max_m`) matches its oracle
     on every rank with zero races, and the UV form equals the plain kernel on the
-    bf16 per-head bmm: a chip sum sent to the wrong slot or rank, a chunk of the
+    bf16 per-head bmm, with W_UV and W_o streamed or as VMEM operands
+    (`vmem_weights`): a chip sum sent to the wrong slot or rank, a chunk of the
     other half missed, or a read before its DMA lands changes bits or races."""
-    for key in (f"tp8_os_{m}", f"tp8_os_uv_{m}"):
+    for key in (f"tp8_os_{m}", f"tp8_os_uv_{m}", f"tp8_os_uv_vw_{m}"):
         got = on_16_devices[key]
         assert got["equal"] and not got["races"], (key, got)
 
@@ -461,6 +462,25 @@ def _worker():
         )
         return fused, kernel8_oneshot(r, v, w, s)
 
+    def uv_vmem_and_plain_oneshot8(r, x_lat, w_uv_r, w, s, v):
+        fused = k.fp8_uv_matmul_all_reduce(
+            x_lat,
+            w_uv_r,
+            w,
+            s,
+            r,
+            num_cores=n8,
+            axis=AXIS,
+            out_dtype=jnp.bfloat16,
+            waves=True,
+            pair_rows=32,
+            fast_pairs=True,
+            oneshot_pairs_max_m=16,
+            max_m=k.LIMIT_M,
+            vmem_weights=True,
+        )
+        return fused, kernel8_oneshot(r, v, w, s)
+
     for m in (1, 4, 16):
         x_os = rng.standard_normal((n8, m, k8)).astype(jnp.bfloat16)
         want_os = _all_reduce_oneshot_pairs(
@@ -482,6 +502,12 @@ def _worker():
         )
         result[f"tp8_os_uv_{m}"] = dict(
             equal=same(fused_os, plain_os), races=races_uv_os
+        )
+        (fused_vw, plain_vw), races_vw = run_on(
+            mesh8, n8, uv_vmem_and_plain_oneshot8, x_lat_os, w_uv8, w_q8, w_s8, v_os
+        )
+        result[f"tp8_os_uv_vw_{m}"] = dict(
+            equal=same(fused_vw, plain_vw), races=races_vw
         )
 
     def kernel16_fast_pairs(waves_flag):

@@ -457,6 +457,7 @@ if TYPE_CHECKING:
     TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS: bool = False
     TPU_FUSED_NORM_QKVA_SKIP_DEAD_Y: bool = False
     TPU_FUSED_OPROJ_AR_ONESHOT_PAIRS_MAX_M: int = 0
+    TPU_FUSED_UV_OPROJ_VMEM_WEIGHTS: bool = True
     TPU_DCP_INDEXER_BITMASK_A2A: bool = False
     XCLIMB_SCHED_KV_PREFETCH_WAITING: int | None = None
     XCLIMB_RAIDEN_STAGE3_GLM_REGISTER_AHEAD: bool = False
@@ -3113,6 +3114,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # layers/adapter/small_all_reduce_op.py).
     "TPU_FUSED_OPROJ_AR_ONESHOT_PAIRS_MAX_M": env_nonnegative_int(
         "TPU_FUSED_OPROJ_AR_ONESHOT_PAIRS_MAX_M", 0
+    ),
+    # With TPU_FUSED_UV_OPROJ: blocks that take the one-shot chip-pair form read
+    # W_UV and the o_proj weight as VMEM operands instead of streaming them from
+    # HBM in the kernel, so XLA's copy of them can run under the attention call
+    # before it (layers/adapter/small_all_reduce_op.py). Same arithmetic.
+    "TPU_FUSED_UV_OPROJ_VMEM_WEIGHTS": env_bool(
+        "TPU_FUSED_UV_OPROJ_VMEM_WEIGHTS", default=True
     ),
     # DCP indexer top-k with A2A merge (not hist merge): exchange a bitmask of
     # the selected tokens when it fits (streamindex_topk.py).

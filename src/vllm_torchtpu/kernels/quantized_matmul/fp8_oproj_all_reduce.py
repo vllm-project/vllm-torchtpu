@@ -104,8 +104,14 @@ def _kernel(
     use_pairs=False,
     fast_pairs=False,
     use_oneshot_pairs=False,
+    w_vmem=False,
 ):
-    if uv_heads:
+    if w_vmem:
+        # W_UV and W_o arrive in VMEM (XLA's copy, ahead of the call): no ring.
+        (x_ref, wuv_vmem, ws_hbm, w_hbm, o_ref, xq_ref, xs_ref, ws_vmem, ws_sem,
+         *ex_refs, xv_ref) = refs  # fmt: skip
+        wbuf = wsem = wuv_copy = None
+    elif uv_heads:
         (x_ref, wuv_hbm, ws_hbm, w_hbm, o_ref, xq_ref, xs_ref, wbuf, wsem, ws_vmem,
          ws_sem, *ex_refs, wuv_vmem, wuv_sem, xv_ref) = refs  # fmt: skip
         wuv_copy = pltpu.make_async_copy(wuv_hbm, wuv_vmem, wuv_sem)
@@ -134,13 +140,19 @@ def _kernel(
             half = (1 - parity) if j < chips else parity
             return half * chips + jnp.int32(step)
 
+        def w_cols(j):
+            return pl.ds(pl.multiple_of(tile_col(j) * own, LANES), own)
+
         def copy(j):
-            c_j = tile_col(j)
             return pltpu.make_async_copy(
-                w_hbm.at[s, :, pl.ds(pl.multiple_of(c_j * own, LANES), own)],
-                wbuf.at[j % nbuf],
-                wsem.at[j % nbuf],
+                w_hbm.at[s, :, w_cols(j)], wbuf.at[j % nbuf], wsem.at[j % nbuf]
             )
+
+        def w_tile(j):
+            if w_vmem:
+                return w_hbm[s, :, w_cols(j)]
+            copy(j).wait()
+            return wbuf[j % nbuf]
     else:
 
         def copy(j):
@@ -148,8 +160,9 @@ def _kernel(
                 w_hbm.at[s, :, pl.ds(j * t, t)], wbuf.at[j % nbuf], wsem.at[j % nbuf]
             )
 
-    for j in range(min(nbuf, n_tiles)):
-        copy(j).start()
+    if not w_vmem:
+        for j in range(min(nbuf, n_tiles)):
+            copy(j).start()
     for j in range(n):
         pl.semaphore_signal(bsem, 1, device_id=peer_id(j), device_id_type=MESH)
 
@@ -157,7 +170,8 @@ def _kernel(
         # The value up-projection of each head, as the bmm it replaces: the
         # latent in its own dtype times W_UV, f32 accumulation, rounded to the
         # activation dtype.
-        wuv_copy.wait()
+        if wuv_copy is not None:
+            wuv_copy.wait()
         c = x_ref.shape[1] // uv_heads
         v = wuv_vmem.shape[2]
         for h in range(uv_heads):
@@ -197,9 +211,8 @@ def _kernel(
 
         # Pass 1: compute the half owned by mate and push each tile on-chip.
         for step in range(chips):
-            copy(step).wait()
             y = jax.lax.dot_general(
-                xq_ref[...], wbuf[step % nbuf], dn, preferred_element_type=jnp.float32
+                xq_ref[...], w_tile(step), dn, preferred_element_type=jnp.float32
             )
             if step == 0:
                 ws_copy.wait()
@@ -209,7 +222,7 @@ def _kernel(
                 ws_vmem[:, pl.ds(step * own, own)],
             )
             pass1_buf[step] = (y * xs_ref[...] * ws_c).astype(o_ref.dtype)
-            if step + nbuf < n_tiles:
+            if not w_vmem and step + nbuf < n_tiles:
                 copy(step + nbuf).start()
             if step == 0:
                 pl.semaphore_wait(bsem, n)
@@ -226,9 +239,8 @@ def _kernel(
         # chip sum to both cores of every other chip and to my mate (one hop).
         for step in range(chips):
             j = chips + step
-            copy(j).wait()
             y = jax.lax.dot_general(
-                xq_ref[...], wbuf[j % nbuf], dn, preferred_element_type=jnp.float32
+                xq_ref[...], w_tile(j), dn, preferred_element_type=jnp.float32
             )
             ws_c = jnp.where(
                 parity == 0,
@@ -236,7 +248,7 @@ def _kernel(
                 ws_vmem[:, pl.ds((chips + step) * own, own)],
             )
             own_val = (y * xs_ref[...] * ws_c).astype(o_ref.dtype)
-            if j + nbuf < n_tiles:
+            if not w_vmem and j + nbuf < n_tiles:
                 copy(j + nbuf).start()
             m_s = mates.at[step]
             pltpu.make_async_copy(m_s, m_s, recv0.at[step]).wait()
@@ -541,21 +553,29 @@ def _build(
     use_pairs=False,
     fast_pairs=False,
     use_oneshot_pairs=False,
+    w_vmem=False,
 ):
     """`uv` = (heads, latent width, latent dtype, W_UV dtype): the kernel takes the
     latent [m, heads * latent width] and W_UV [heads, latent width, k / heads]
-    and projects it first (x_dtype is then the activation dtype)."""
+    and projects it first (x_dtype is then the activation dtype). `w_vmem` (uv,
+    one-shot pairs only): W_UV and the weight stack are VMEM operands, read in
+    place, so XLA's copy of them can run under the ops before the call."""
+    if w_vmem and not (uv and use_oneshot_pairs):
+        raise ValueError("VMEM weights need the uv one-shot chip-pair form")
     t, nbuf = TUNED[(k, n_out)]
     own = n_out // num_cores
     if use_oneshot_pairs:
         t = own
     n_tiles = n_out // t
     nbuf = max(1, min(nbuf, n_tiles))
+    ring = [] if w_vmem else [
+        pltpu.VMEM((nbuf, k, t), w_dtype),  # weight ring
+        pltpu.SemaphoreType.DMA((nbuf,)),
+    ]  # fmt: skip
     scratch = [
         pltpu.VMEM((m, k), jnp.bfloat16),  # x_q (fp8 values held as bf16)
         pltpu.VMEM((m, 1), jnp.float32),  # x scale
-        pltpu.VMEM((nbuf, k, t), w_dtype),  # weight ring
-        pltpu.SemaphoreType.DMA((nbuf,)),
+        *ring,
         pltpu.VMEM((1, n_out), jnp.float32),  # weight scale
         pltpu.SemaphoreType.DMA,
     ]
@@ -603,12 +623,13 @@ def _build(
     heads = 0
     if uv is not None:
         heads, latent, _, wuv_dtype = uv
-        scratch += [
-            pltpu.VMEM((heads, latent, k // heads), wuv_dtype),  # W_UV
-            pltpu.SemaphoreType.DMA,
-            pltpu.VMEM((m, k), x_dtype),  # the projected values
-        ]
-        in_specs = [vmem, hbm, hbm, hbm]
+        if not w_vmem:
+            scratch += [
+                pltpu.VMEM((heads, latent, k // heads), wuv_dtype),  # W_UV
+                pltpu.SemaphoreType.DMA,
+            ]
+        scratch.append(pltpu.VMEM((m, k), x_dtype))  # the projected values
+        in_specs = [vmem, vmem, hbm, vmem] if w_vmem else [vmem, hbm, hbm, hbm]
     kern = functools.partial(
         _kernel,
         n=num_cores,
@@ -622,6 +643,7 @@ def _build(
         use_pairs=use_pairs,
         fast_pairs=fast_pairs,
         use_oneshot_pairs=use_oneshot_pairs,
+        w_vmem=w_vmem,
     )
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=2,
@@ -643,7 +665,7 @@ def _build(
         compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID),
         name=(
             f"fp8_{uv_tag}oproj_all_reduce{pairs_tag}{'_w' if waves else ''}"
-            f"_m{m}_k{k}_n{n_out}"
+            f"{'_vw' if w_vmem else ''}_m{m}_k{k}_n{n_out}"
         ),
     )
 
@@ -773,27 +795,32 @@ def supports_uv(
     )
 
 
-@functools.partial(jax.jit, static_argnums=(0,))
-def _call_uv_constrained(call, idx, rank, x_lat, w_uv, w_s2, w_stack):
+@functools.partial(jax.jit, static_argnums=(0, 1))
+def _call_uv_constrained(call, w_vmem, idx, rank, x_lat, w_uv, w_s2, w_stack):
+    if not w_vmem:  # VMEM weights: the call's VMEM in_specs place them
+        w_uv = pltpu.with_memory_space_constraint(w_uv, pltpu.HBM)
+        w_stack = pltpu.with_memory_space_constraint(w_stack, pltpu.HBM)
     return call(
         idx,
         rank,
         x_lat,
-        pltpu.with_memory_space_constraint(w_uv, pltpu.HBM),
+        w_uv,
         pltpu.with_memory_space_constraint(w_s2, pltpu.HBM),
-        pltpu.with_memory_space_constraint(w_stack, pltpu.HBM),
+        w_stack,
     )
 
 
 def fp8_uv_matmul_all_reduce(
     x_lat, w_uv, w_q, w_s, rank, *, num_cores, axis, out_dtype, waves=False,
     pair_rows=0, fast_pairs=False, oneshot_pairs_max_m=0, max_m=MAX_M,
-    limit_m=LIMIT_M,
+    limit_m=LIMIT_M, vmem_weights=False,
 ):  # fmt: skip
     """The sum over the num_cores ranks of mesh axis `axis` of fp8_skinny(v, w_q, w_s)
     with v = the per-head bmm of x_lat [m, heads * latent] and w_uv [heads, latent,
     k / heads] rounded to out_dtype, inside a shard_map over that axis: the value
-    up-projection, the output projection and its all-reduce in one kernel."""
+    up-projection, the output projection and its all-reduce in one kernel.
+    `vmem_weights`: on a block that takes the one-shot chip-pair form, w_uv and w_q
+    are VMEM operands (the same arithmetic on the same values)."""
     m, width = x_lat.shape
     heads, latent, v = w_uv.shape
     k, n_out = w_q.shape
@@ -807,6 +834,7 @@ def fp8_uv_matmul_all_reduce(
         m, num_cores, pair_rows, fast_pairs, oneshot_pairs_max_m
     )
     uv = (heads, latent, jnp.dtype(x_lat.dtype).name, w_uv.dtype)
+    w_vmem = vmem_weights and use_oneshot_pairs
     call = _build(
         m,
         k,
@@ -821,10 +849,12 @@ def fp8_uv_matmul_all_reduce(
         use_pairs,
         use_pairs,
         use_oneshot_pairs,
+        w_vmem,
     )
     w_s2 = w_s.reshape(1, n_out).astype(jnp.float32)
     return _call_uv_constrained(
         call,
+        w_vmem,
         jnp.zeros((1,), jnp.int32),
         rank.reshape(1).astype(jnp.int32),
         x_lat,

@@ -484,6 +484,7 @@ def _build_uv_matmul_all_reduce(
     pair_rows: int = 0,
     fast_pairs: bool = False,
     oneshot_pairs_max_m: int = 0,
+    vmem_weights: bool = False,
 ):
     """The fused op with W_UV first: fn(x_lat [rows, heads * latent], w_uv [heads,
     latent, v], w [heads * v, n] fp8, w_s [n] f32, rank int32 [1]) per core -> the
@@ -508,6 +509,7 @@ def _build_uv_matmul_all_reduce(
             oneshot_pairs_max_m=oneshot_pairs_max_m,
             max_m=max_m,
             limit_m=limit_m,
+            vmem_weights=vmem_weights,
         )
 
     def fn(
@@ -778,6 +780,7 @@ def prebuild(hidden_size: int = 0) -> None:
                 pair_rows=fused_pair_rows,
                 fast_pairs=oproj_fast_pairs,
                 oneshot_pairs_max_m=oproj_oneshot_pairs_max_m,
+                vmem_weights=envs.TPU_FUSED_UV_OPROJ_VMEM_WEIGHTS,
             )
     logger.info(
         "Small collectives armed | cores=%d | max_rows=%d | "
