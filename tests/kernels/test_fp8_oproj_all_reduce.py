@@ -120,6 +120,19 @@ def _all_reduce(partials):
     return acc.astype(jnp.bfloat16)
 
 
+def _all_reduce_oneshot_pairs(partials):
+    """Exact numpy oracle for the one-shot chip-pair form: each chip's two partials
+    summed in float32 and rounded to bf16, then the chip sums summed in float32 in
+    ascending chip order and rounded once."""
+    chips = len(partials) // 2
+    acc = np.zeros(partials[0].shape, np.float32)
+    for c in range(chips):
+        pair = partials[2 * c].astype(np.float32)
+        pair = pair + partials[2 * c + 1].astype(np.float32)
+        acc = acc + pair.astype(jnp.bfloat16).astype(np.float32)
+    return acc.astype(jnp.bfloat16)
+
+
 def _exact_activations(rng, n_ranks, m, k_dim):
     """x [n_ranks, m, k_dim] bf16 whose quantization is exact: each row 2^e times
     integers, one of them +-448 (the fp8 max) and the rest in [-16, 16], so x_q is
@@ -236,6 +249,17 @@ def test_fast_pairs_tp16_plain_is_accurate_and_race_free(on_16_devices):
     """`fast_pairs=True` on TP16 plain o_proj (waves=True and waves=False)
     matches its oracle with zero races."""
     for key in ("tp16_fp_bf16_w_64", "tp16_fp_bf16_nowave_64"):
+        got = on_16_devices[key]
+        assert got["equal"] and not got["races"], (key, got)
+
+
+@pytest.mark.parametrize("m", (1, 4, 16))
+def test_oneshot_pairs_tp8_is_accurate_and_race_free(on_16_devices, m):
+    """The one-shot chip-pair form on TP8 (`oneshot_pairs_max_m`) matches its oracle
+    on every rank with zero races, and the UV form equals the plain kernel on the
+    bf16 per-head bmm: a chip sum sent to the wrong slot or rank, a chunk of the
+    other half missed, or a read before its DMA lands changes bits or races."""
+    for key in (f"tp8_os_{m}", f"tp8_os_uv_{m}"):
         got = on_16_devices[key]
         assert got["equal"] and not got["races"], (key, got)
 
@@ -402,6 +426,62 @@ def _worker():
         )
         result[f"tp8_fp_bf16_uv_{m}"] = dict(
             equal=same(fused8, plain8), races=races_uv8
+        )
+
+    def kernel8_oneshot(r, x, w, s):
+        return k.fp8_matmul_all_reduce(
+            x,
+            w,
+            s,
+            r,
+            num_cores=n8,
+            axis=AXIS,
+            waves=True,
+            pair_rows=32,
+            fast_pairs=True,
+            oneshot_pairs_max_m=16,
+            max_m=k.LIMIT_M,
+        )
+
+    def uv_and_plain_oneshot8(r, x_lat, w_uv_r, w, s, v):
+        fused = k.fp8_uv_matmul_all_reduce(
+            x_lat,
+            w_uv_r,
+            w,
+            s,
+            r,
+            num_cores=n8,
+            axis=AXIS,
+            out_dtype=jnp.bfloat16,
+            waves=True,
+            pair_rows=32,
+            fast_pairs=True,
+            oneshot_pairs_max_m=16,
+            max_m=k.LIMIT_M,
+        )
+        return fused, kernel8_oneshot(r, v, w, s)
+
+    for m in (1, 4, 16):
+        x_os = rng.standard_normal((n8, m, k8)).astype(jnp.bfloat16)
+        want_os = _all_reduce_oneshot_pairs(
+            [_partial(x_os[r], w_q8[r], w_s8[r]) for r in range(n8)]
+        )
+        out_os, races_os = run_on(mesh8, n8, kernel8_oneshot, x_os, w_q8, w_s8)
+        result[f"tp8_os_{m}"] = dict(
+            equal=all(same(o, want_os) for o in out_os), races=races_os
+        )
+        x_lat_os = rng.integers(-3, 4, (n8, m, heads8 * LATENT)).astype(jnp.bfloat16)
+        v_os = np.einsum(
+            "nmhc,nhcv->nmhv",
+            np.asarray(x_lat_os, np.float32).reshape(n8, m, heads8, LATENT),
+            np.asarray(w_uv8, np.float32),
+        )
+        v_os = v_os.reshape(n8, m, k8).astype(jnp.bfloat16)
+        (fused_os, plain_os), races_uv_os = run_on(
+            mesh8, n8, uv_and_plain_oneshot8, x_lat_os, w_uv8, w_q8, w_s8, v_os
+        )
+        result[f"tp8_os_uv_{m}"] = dict(
+            equal=same(fused_os, plain_os), races=races_uv_os
         )
 
     def kernel16_fast_pairs(waves_flag):

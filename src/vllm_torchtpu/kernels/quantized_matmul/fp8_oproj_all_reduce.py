@@ -188,15 +188,12 @@ def _kernel(
         return o_ref.at[:, pl.ds(j * own, own)]
 
     if use_oneshot_pairs:
-        (pass1_buf, mates, chip_sums, all_recv, send0, recv0, bc_send,
-         bc_recv, mag_send, mag_recv) = ex_refs  # fmt: skip
+        (pass1_buf, mates, chip_sums, own_recv, mate_recv, send0, recv0, bc_send,
+         own_sem, mate_sem) = ex_refs  # fmt: skip
         chips = n // 2
         parity = jax.lax.rem(me, 2)
         chip = jax.lax.div(me, 2)
         mate = jax.lax.bitwise_xor(me, 1)
-
-        def o_slot(c_id):
-            return o_ref.at[:, pl.ds(pl.multiple_of(c_id * own, LANES), own)]
 
         # Pass 1: compute the half owned by mate and push each tile on-chip.
         for step in range(chips):
@@ -225,8 +222,8 @@ def _kernel(
                 device_id_type=MESH,
             ).start()
 
-        # Pass 2: compute own half, combine with mate's Pass-1 chunk, and
-        # broadcast directly to all same-parity remote chips (one ICI round!).
+        # Pass 2: compute own half, combine with mate's Pass-1 chunk, and send the
+        # chip sum to both cores of every other chip and to my mate (one hop).
         for step in range(chips):
             j = chips + step
             copy(j).wait()
@@ -251,55 +248,57 @@ def _kernel(
 
                 @pl.when(chip == c_k)
                 def _(c_k=c_k, step=step, cs=cs):
-                    all_recv[step, c_k] = cs
+                    own_recv[step, c_k] = cs
 
             for d in range(1, chips):
                 to_chip = jax.lax.rem(chip + d, chips)
                 pltpu.make_async_remote_copy(
                     src_ref=chip_sums.at[step],
-                    dst_ref=all_recv.at[step, chip],
+                    dst_ref=own_recv.at[step, chip],
                     send_sem=bc_send.at[step],
-                    recv_sem=bc_recv.at[step],
+                    recv_sem=own_sem.at[step],
                     device_id=peer_id(2 * to_chip + parity),
                     device_id_type=MESH,
                 ).start()
+            for d in range(chips):
+                to = jax.lax.bitwise_xor(2 * jax.lax.rem(chip + d, chips) + parity, 1)
+                pltpu.make_async_remote_copy(
+                    src_ref=chip_sums.at[step],
+                    dst_ref=mate_recv.at[step, chip],
+                    send_sem=bc_send.at[step],
+                    recv_sem=mate_sem.at[step],
+                    device_id=peer_id(to),
+                    device_id_type=MESH,
+                ).start()
 
-        # Reduce in ascending chip order and swap reduced halves on-chip (0 ICI).
-        for step in range(chips):
-            bc_slots = all_recv.at[step, pl.ds(0, chips - 1)]
-            pltpu.make_async_copy(bc_slots, bc_slots, bc_recv.at[step]).wait()
-            acc = all_recv[step, 0].astype(jnp.float32)
-            for c_idx in range(1, chips):
-                acc = acc + all_recv[step, c_idx].astype(jnp.float32)
-            red_s = acc.astype(o_ref.dtype)
+        # Sum every chunk in ascending chip order: my half from own_recv (my chip's
+        # sums written locally), my mate's half from mate_recv (its chip's sums
+        # from my mate), as the owner of each chunk sums it.
+        for p in range(2):
 
-            @pl.when(parity == 0)
-            def _(step=step, red_s=red_s):
-                o_ref[:, pl.ds(step * own, own)] = red_s
-
-            @pl.when(parity == 1)
-            def _(step=step, red_s=red_s):
-                o_ref[:, pl.ds((chips + step) * own, own)] = red_s
-
-            my_o = o_slot(parity * chips + step)
-            pltpu.make_async_remote_copy(
-                src_ref=my_o,
-                dst_ref=my_o,
-                send_sem=mag_send,
-                recv_sem=mag_recv.at[step],
-                device_id=peer_id(mate),
-                device_id_type=MESH,
-            ).start()
-
-        for step in range(chips):
-            mate_o = o_slot((1 - parity) * chips + step)
-            pltpu.make_async_copy(mate_o, mate_o, mag_recv.at[step]).wait()
+            @pl.when(parity == p)
+            def _(p=p):
+                for half, recv, sem, n_in in (
+                    (p, own_recv, own_sem, chips - 1),
+                    (1 - p, mate_recv, mate_sem, chips),
+                ):
+                    for step in range(chips):
+                        slots = recv.at[step, pl.ds(0, n_in)]
+                        pltpu.make_async_copy(slots, slots, sem.at[step]).wait()
+                        acc = recv[step, 0].astype(jnp.float32)
+                        for c_idx in range(1, chips):
+                            acc = acc + recv[step, c_idx].astype(jnp.float32)
+                        o_ref[:, pl.ds((half * chips + step) * own, own)] = acc.astype(
+                            o_ref.dtype
+                        )
 
         pltpu.make_async_copy(pass1_buf, pass1_buf, send0).wait()
         for step in range(chips):
-            bc_slots = all_recv.at[step, pl.ds(0, chips - 1)]
-            pltpu.make_async_copy(bc_slots, bc_slots, bc_send.at[step]).wait()
-        pltpu.make_async_copy(chip_sums, chip_sums, mag_send).wait()
+            # 2 * chips - 1 sends of one chunk: own_recv's chips - 1 slots and
+            # mate_recv's chips.
+            for buf, n_out in ((own_recv, chips - 1), (mate_recv, chips)):
+                sent = buf.at[step, pl.ds(0, n_out)]
+                pltpu.make_async_copy(sent, sent, bc_send.at[step]).wait()
         return
 
     if use_pairs:
@@ -566,13 +565,13 @@ def _build(
             pltpu.VMEM((chips, m, own), x_dtype),  # Pass-1 chunks for mate
             pltpu.VMEM((chips, m, own), x_dtype),  # mate's chunks
             pltpu.VMEM((chips, m, own), x_dtype),  # chip pair sums
-            pltpu.VMEM((chips, chips, m, own), x_dtype),  # broadcast receive
+            pltpu.VMEM((chips, chips, m, own), x_dtype),  # my half's chip sums
+            pltpu.VMEM((chips, chips, m, own), x_dtype),  # my mate's half's chip sums
             pltpu.SemaphoreType.DMA,  # mate send
             pltpu.SemaphoreType.DMA((chips,)),  # mate receive per step
-            pltpu.SemaphoreType.DMA((chips,)),  # broadcast send per step
-            pltpu.SemaphoreType.DMA((chips,)),  # broadcast receive per step
-            pltpu.SemaphoreType.DMA,  # mate AG send
-            pltpu.SemaphoreType.DMA((chips,)),  # mate AG receive per step
+            pltpu.SemaphoreType.DMA((chips,)),  # chip-sum send per step
+            pltpu.SemaphoreType.DMA((chips,)),  # my half's receive per step
+            pltpu.SemaphoreType.DMA((chips,)),  # my mate's half's receive per step
         ]
     elif use_pairs:
         chips = num_cores // 2
