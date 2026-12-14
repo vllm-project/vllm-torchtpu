@@ -193,6 +193,13 @@ class SharedFeatures:
     # for it shows no regression and matching outputs.
     steady_decode_metadata: bool = False
 
+    # Runner: zero the seq_lens of padded request slots each step, so a
+    # batch-wide maximum does not read an earlier, longer step's lengths.
+    # Off by default: one more host write per step. TODO(DRZDONG): make it
+    # the default and remove this field once a TPU run of a model that does
+    # not ask for it shows no step-time regression.
+    zero_padded_seq_lens: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

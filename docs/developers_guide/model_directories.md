@@ -232,12 +232,14 @@ path it takes without the field.
 ### Runner input and metadata features
 
 These `SharedFeatures` fields change how `TPUModelRunner` builds a step's
-inputs and attention metadata on the host. Each field leaves every device
-tensor the same as with the field off.
+inputs and attention metadata on the host. Only `zero_padded_seq_lens` changes
+device values, and only in the padded slots of the `seq_lens` upload; every
+other field leaves every device tensor the same as with the field off.
 
 | Field | What it does | Limits |
 |---|---|---|
 | `steady_decode_metadata` | Reuses a steady-decode step's batch-shape host arrays and the `query_start_loc` and rejected-token subtract-index uploads while the step's key repeats (`runner/steady_decode_metadata.py`). | Only single-chunk, prefill-free steps with no request admitted, resumed, preempted or finished. Never with PCP, mrope or LoRA. The first step after any change rebuilds everything. |
+| `zero_padded_seq_lens` | Sets the `seq_lens` of padded request slots to 0 each step, so that a batch-wide maximum does not read an earlier, longer step. | Only the slots the `seq_lens` upload covers (`num_reqs` up to the request cap). |
 
 CPU unit tests run the on and off paths of each field
 (`tests/runner/test_metadata_shared_features.py`), turned on through

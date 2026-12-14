@@ -3987,6 +3987,13 @@ class TPUModelRunner(GPUModelRunner):
         else:
             assert self.num_reqs_most_model_len is not None
             target_num_reqs = self.num_reqs_most_model_len
+        if features.zero_padded_seq_lens:
+            # Padded slots otherwise keep the lengths of earlier, longer
+            # steps. Kernels mask them by their zero query length, but a
+            # batch-wide maximum (e.g. a short-context bypass on
+            # max(seq_lens)) reads the stale values. Only the slots the
+            # seq_lens upload below covers.
+            self.seq_lens_np[num_reqs:target_num_reqs] = 0
         padded_num_reqs = _get_padded_num_reqs_with_upper_limit(
             num_reqs, self.max_num_reqs
         )
