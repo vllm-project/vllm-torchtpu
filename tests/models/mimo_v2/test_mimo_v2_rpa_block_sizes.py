@@ -11,12 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""RPA v3 default block sizes: a sliding window caps the KV block (CPU)."""
+"""MiMo-V2's RPA v3 copy: a sliding window caps the default KV block (CPU)."""
 
 import jax.numpy as jnp
 import pytest
 
-from vllm_torchtpu.kernels.ragged_paged_attention.v3 import kernel as rpa
+from vllm_torchtpu.models.mimo_v2.kernels import ragged_paged_attention_v3 as rpa
 
 
 @pytest.mark.parametrize("tpu_version", [6, 7])

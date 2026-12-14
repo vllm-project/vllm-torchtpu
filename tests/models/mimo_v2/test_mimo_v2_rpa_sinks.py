@@ -11,8 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""RPA v3 attention sinks and sliding windows: the kernel against its
-reference on TPU.
+"""MiMo-V2's RPA v3 copy, attention sinks and sliding windows: the kernel
+against its reference on TPU.
 
 A sink is one extra logit per q head with a zero value row (gpt-oss, MiMo-V2).
 The reference concatenates it to every softmax row; the kernel starts each
@@ -26,7 +26,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel import (
+from vllm_torchtpu.models.mimo_v2.kernels.ragged_paged_attention_v3 import (
     get_kv_cache_shape,
     ragged_paged_attention,
     ref_ragged_paged_attention,

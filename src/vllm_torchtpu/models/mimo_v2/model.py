@@ -19,6 +19,9 @@ replaces what does not run on TPU:
 - Attention runs on the Pallas RPA backend, which needs one head size for K
   and V: V (`v_head_dim`) is zero-padded to the QK head dim before attention
   and the output is sliced back. Zero V columns add nothing to the output.
+  The layers run the model's own copy of the RPA v3 kernel (`adapter/attention.py`):
+  sinks at head dim 192, every new token of a sliding-window prefill written
+  to the cache, and KV blocks capped at the window.
 - The fused fp8 `qkv_proj`, pre-sharded into `num_key_value_heads` chunks, is
   dequantized to bf16 for this rank's rows at load and served unquantized
   (`weights.py`); vLLM's fp8 resharding writes 128-row block scales that the
@@ -26,7 +29,8 @@ replaces what does not run on TPU:
 - The omni encoders and speech embeddings are not loaded.
 
 The routed experts (MXFP4 under `quant_method: fp8, store_dtype: mxfp4`) use
-`VllmSplitMxfp4MoEMethod`, chosen by `VllmFp8Config`.
+`VllmSplitMxfp4MoEMethod`, which `VllmFp8Config` chooses once `patch.py` has
+installed `adapter/quantization.py`'s override.
 """
 
 from __future__ import annotations
@@ -64,6 +68,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.v1.attention.backend import AttentionType
 
+from .adapter.attention import use_mimo_v2_rpa_kernel
 from .weights import NON_TEXT_PREFIXES, dequantize_fused_qkv_rows, fused_qkv_rank_rows
 
 
@@ -155,6 +160,7 @@ class MiMoV2Attention(nn.Module):
             prefix=f"{prefix}.attn",
             sinks=self.attention_sink_bias,
         )
+        use_mimo_v2_rpa_kernel(self.attn)
 
     def forward(
         self, positions: torch.Tensor, hidden_states: torch.Tensor
