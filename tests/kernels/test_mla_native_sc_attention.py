@@ -1809,7 +1809,7 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         q_pe = problem["q"][..., NOPE_DIM:]
         real_tokens = int(sum(seq_q))
 
-        def run(topk_in, **kw):
+        def run(topk_in, mixed_fused_prep=True, **kw):
             out, lse = sparse_mla.sparse_ragged_paged_attention(
                 q_nope,
                 problem["sparsecore_nope"],
@@ -1841,7 +1841,7 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
                     "quad",
                 ),
                 mixed_body_small_max_tokens=128,
-                mixed_fused_prep=True,
+                mixed_fused_prep=mixed_fused_prep,
                 sparsecore_gather_early_dma=True,
                 sparsecore_gather_buffers=4,
                 **kw,
@@ -1852,9 +1852,43 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
             return np.asarray(jax.lax.bitcast_convert_type(x, jnp.uint16))
 
         ref, ref_lse = jax.block_until_ready(run(topk_raw))
-        out, lse = jax.block_until_ready(
-            run(topk_raw, sparsecore_gather_skip_dead=True)
-        )
+        # The test must take the skip: the fused prep marks dead streams and
+        # the gather runs with skip_dead.
+        marks, skips = [], []
+        real_prep = sparse_mla.prepare_capped_window_live_fused
+        real_gather = sparse_mla.native_sc_gather.dsa_gather_native_sc
+
+        def spy_prep(*a, **k):
+            marks.append(k.get("mark_dead_streams", False))
+            return real_prep(*a, **k)
+
+        def spy_gather(*a, **k):
+            skips.append(bool(k.get("skip_dead", False)))
+            return real_gather(*a, **k)
+
+        def traced(**kw):
+            marks.clear()
+            skips.clear()
+            jax.clear_caches()
+            with (
+                mock.patch.object(
+                    sparse_mla, "prepare_capped_window_live_fused", spy_prep
+                ),
+                mock.patch.object(
+                    sparse_mla.native_sc_gather, "dsa_gather_native_sc", spy_gather
+                ),
+            ):
+                return jax.block_until_ready(run(topk_raw, **kw))
+
+        out, lse = traced(sparsecore_gather_skip_dead=True)
+        self.assertIn(True, marks)
+        self.assertIn(True, skips)
+        # Without the fused prep no stream is marked dead, so the gather keeps
+        # its plain loop: skip_dead requested, not taken, same output.
+        off, off_lse = traced(sparsecore_gather_skip_dead=True, mixed_fused_prep=False)
+        self.assertNotIn(True, marks)
+        self.assertNotIn(True, skips)
+        np.testing.assert_array_equal(bits(off)[:real_tokens], bits(ref)[:real_tokens])
         np.testing.assert_array_equal(bits(out)[:real_tokens], bits(ref)[:real_tokens])
         np.testing.assert_array_equal(
             np.asarray(lse)[:real_tokens].view(np.uint32),

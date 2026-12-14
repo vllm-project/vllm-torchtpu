@@ -55,12 +55,13 @@ def _caches(packed_rope, seed):
 
 
 def _gather(nope, rope, indices, buffers, **kw):
+    indices = jnp.asarray(indices)
     return jax.block_until_ready(
         native_sc_gather.dsa_gather_native_sc(
             jnp.asarray(nope),
             jnp.asarray(rope),
-            jnp.asarray(indices),
-            out_size=COUNT,
+            indices,
+            out_size=indices.size,
             atoms_per_batch=16,
             in_buffers=buffers,
             **kw,
@@ -163,18 +164,29 @@ def _mark_dead(flat, rng, fraction):
     return streams.reshape(-1), np.repeat(dead, native_sc_gather.NUM_LANES)
 
 
-@pytest.mark.parametrize(
-    "case",
-    ["live", "live_ragged", "two_rounds", "full", "packed_out", "kv_write"],
-)
+_SKIP_DEAD_CASES = [
+    "live",
+    "live_ragged",
+    "two_rounds",
+    "full",
+    "packed_out",
+    "kv_write",
+]
+
+
+@pytest.mark.parametrize("case", _SKIP_DEAD_CASES)
 def test_skip_dead_matches_ring_on_live_streams(case):
     """`skip_dead`: every row of a stream not marked dead (within the live bound)
-    is the ring's row, byte for byte, whatever the owner each atom lands on."""
+    is the ring's row, byte for byte, whatever the owner each atom lands on.
+    "two_rounds" and "live_ragged" gather 32 tokens (64 batches, two rounds of
+    32 owners); "live_ragged" ends its live bound mid-way through round two."""
     _require_tpu()
-    nope, rope, _, rng = _caches(True, seed=11 + len(case))
-    flat = rng.integers(0, PAGES * PAGE_SIZE, COUNT, dtype=np.int32)
+    nope, rope, _, rng = _caches(True, seed=11 + _SKIP_DEAD_CASES.index(case))
+    tokens = 2 * TOKENS if case in ("two_rounds", "live_ragged") else TOKENS
+    count = tokens * TOPK
+    flat = rng.integers(0, PAGES * PAGE_SIZE, count, dtype=np.int32)
     marked, dead = _mark_dead(flat, rng, 0.4)
-    live = {"live_ragged": 37 * 1024, "two_rounds": COUNT, "full": COUNT}.get(
+    live = {"live_ragged": 37 * 1024, "two_rounds": count, "full": count}.get(
         case, LIVE
     )
     kw = dict(
@@ -193,22 +205,21 @@ def test_skip_dead_matches_ring_on_live_streams(case):
             jnp.asarray(rng.integers(0, 2**32, (t, 128), dtype=np.uint32)),
             jnp.asarray(rng.integers(0, 2**32, (t, 16), dtype=np.uint32)),
         )
-    ref = _gather(nope, rope, flat.reshape(TOKENS, TOPK), 4, **kw)
-    got = _gather(nope, rope, marked.reshape(TOKENS, TOPK), 4, skip_dead=True, **kw)
+    ref = _gather(nope, rope, flat.reshape(tokens, TOPK), 4, **kw)
+    got = _gather(nope, rope, marked.reshape(tokens, TOPK), 4, skip_dead=True, **kw)
     rows = np.flatnonzero(~dead[:live])
     np.testing.assert_array_equal(np.asarray(got[0])[rows], np.asarray(ref[0])[rows])
-    # A stream's 16 tokens fill 4 rope quads; under packed_out row p of an
-    # atom holds quads p and p + 8 (streams p // 4 and p // 4 + 2).
-    stream_dead = dead[:live:16].reshape(-1, 4)
+    # A stream's 16 tokens fill 4 rope quads. Under packed_out row p of an atom
+    # holds quads p and p + 8; expanded, each live quad is checked on its own,
+    # including a live quad packed beside a dead one.
+    got_rope, ref_rope = np.asarray(got[1]), np.asarray(ref[1])
     if kw["packed_out"]:
-        p = np.arange(native_sc_gather.PACKED_OUT_ROWS)
-        group_dead = stream_dead[:, p // 4] | stream_dead[:, p // 4 + 2]
-    else:
-        group_dead = np.repeat(stream_dead, 4, axis=1)
-    groups = np.flatnonzero(~group_dead.reshape(-1))
-    np.testing.assert_array_equal(
-        np.asarray(got[1])[groups], np.asarray(ref[1])[groups]
-    )
+        expand = jax.jit(native_sc_gather.expand_packed_rope)  # its roll needs jit
+        got_rope = np.asarray(expand(got[1]))
+        ref_rope = np.asarray(expand(ref[1]))
+    quad_dead = np.repeat(dead[:live:16].reshape(-1, 4), 4, axis=1).reshape(-1)
+    quads = np.flatnonzero(~quad_dead)
+    np.testing.assert_array_equal(got_rope[quads], ref_rope[quads])
     if case == "kv_write":
         np.testing.assert_array_equal(np.asarray(got[2]), np.asarray(ref[2]))
         np.testing.assert_array_equal(np.asarray(got[3]), np.asarray(ref[3]))
@@ -221,8 +232,10 @@ def test_skip_dead_does_not_gather_a_dead_stream():
     nope, rope, _, rng = _caches(True, seed=29)
     flat = rng.integers(0, PAGES * PAGE_SIZE, COUNT, dtype=np.int32)
     marked = flat.copy()
-    victim = 3 * 1024 + 5 * 64  # stream 0 of atom 5 of batch 3: a whole dead atom
+    victim = 3 * 1024 + 5 * 64  # atom 5 of batch 3: a whole dead atom
     marked[victim : victim + 64] = native_sc_gather.DEAD_STREAM
+    lone = 7 * 1024 + 2 * 64 + 16  # stream 1 of atom 2 of batch 7, its atom live
+    marked[lone : lone + 16] = native_sc_gather.DEAD_STREAM
     kw = dict(linear_indices=True, packed_rope=True, early_dma=True)
     ref = _gather(nope, rope, flat.reshape(TOKENS, TOPK), 4, **kw)
     got = _gather(nope, rope, marked.reshape(TOKENS, TOPK), 4, skip_dead=True, **kw)
@@ -230,7 +243,9 @@ def test_skip_dead_does_not_gather_a_dead_stream():
     rows = np.arange(victim, victim + 64)
     np.testing.assert_array_equal(np.asarray(ref[0])[rows], flat_nope[flat[rows]])
     assert not np.array_equal(np.asarray(got[0])[rows], flat_nope[flat[rows]])
-    keep = np.setdiff1d(np.arange(COUNT), rows)
+    lone_rows = np.arange(lone, lone + 16)
+    assert not np.array_equal(np.asarray(got[0])[lone_rows], flat_nope[flat[lone_rows]])
+    keep = np.setdiff1d(np.arange(COUNT), np.concatenate([rows, lone_rows]))
     np.testing.assert_array_equal(np.asarray(got[0])[keep], np.asarray(ref[0])[keep])
     del ref, got
 
