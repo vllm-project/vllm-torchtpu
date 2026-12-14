@@ -153,9 +153,9 @@ def test_prefill_fp8_kv(mode, reqs):
         v_scale=1.0,
         kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
         native_fp8_prefill=native_fp8_prefill,
-        # The tile rules and call structure the Qwen3.5 rule turns on. The
-        # prefill tile table has no entry for 4 q / 1 KV heads, so the
-        # tuned rules' heuristic tiles run.
+        # The tile rules the Qwen3.5 rule turns on, with the opt-in skip of
+        # an empty MIXED call. The prefill tile table has no entry for 4 q /
+        # 1 KV heads, so the tuned rules' heuristic tiles run.
         tile_options=configs.TileOptions(tuned_tiles=True),
         skip_empty_mixed=True,
     )
