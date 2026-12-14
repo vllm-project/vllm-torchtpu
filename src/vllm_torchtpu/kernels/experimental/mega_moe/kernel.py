@@ -714,30 +714,44 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             def _():
                 issue(i, jnp.sum(jnp.where(klane == i, hitlist, 0)))
 
-    # 4. shared expert (under the first expert DMAs).
-    if wdma:
-        wcp[1].wait()
-        wcp[2].wait()
+    # 4. shared expert (under the first expert DMAs). routed hooks with takes_shared (mkb ep_layer
+    # MKB_EP_OVERLAP) get it as a callable and run it later, under their own weight stream (same bits): piece
+    # "all", or "gu" (gate_up + act, a_ parked in part's first Is columns) then "down".
     is2 = w1s_v.shape[1]
     isz = is2 // 2
-    if "shared_off_t" in probe:
-        for c0 in range(0, h, _chunk(h, SHARED_CN)):
-            cn = _chunk(h, SHARED_CN)
-            part[:, c0:c0 + cn] = jnp.zeros((mp, cn), BF16)
-    else:
-        # Contract in SHARED_CK-row blocks of the e4m3 weight, as the expert body does per QB block, so each
-        # block's e4m3 -> MXU conversion stays small and overlaps the next block instead of one [H, 2 Is] pass.
-        ck = _chunk(h, SHARED_CK)
-        gu = jnp.zeros((mp, is2), F32)
-        for c0 in range(0, h, ck):
-            gu = gu + jnp.dot(xn[:, c0:c0 + ck], w1s_v[c0:c0 + ck, :], preferred_element_type=F32)
-        gu = gu.astype(BF16).astype(F32) * s1_ref[...]
-        gu = gu.astype(BF16).astype(F32)
-        r = lambda v: v.astype(BF16).astype(F32)  # noqa: E731  one bf16 rounding per torch op
-        gate = jnp.minimum(gu[:, :isz], 7.0)
-        up = jnp.clip(gu[:, isz:], -7.0, 7.0)
-        sg = r(jax.nn.sigmoid(r(1.702 * gate)))
-        a_ = r(r(gate * sg) * r(up + 1.0)).astype(BF16)
+
+    def shared(piece="all", xs=None):
+        xs = xn_v[...] if xs is None else xs
+        if wdma:
+            if piece != "down":
+                wcp[1].wait()
+            if piece != "gu":
+                wcp[2].wait()
+        if "shared_off_t" in probe:
+            if piece != "gu":
+                for c0 in range(0, h, _chunk(h, SHARED_CN)):
+                    cn = _chunk(h, SHARED_CN)
+                    part[:, c0:c0 + cn] = jnp.zeros((mp, cn), BF16)
+            return
+        if piece == "down":
+            a_ = part[:, 0:isz]
+        else:
+            # Contract in SHARED_CK-row blocks of the e4m3 weight, as the expert body does per QB block, so each
+            # block's e4m3 -> MXU conversion stays small and overlaps the next block instead of one [H, 2 Is] pass.
+            ck = _chunk(h, SHARED_CK)
+            gu = jnp.zeros((mp, is2), F32)
+            for c0 in range(0, h, ck):
+                gu = gu + jnp.dot(xs[:, c0:c0 + ck], w1s_v[c0:c0 + ck, :], preferred_element_type=F32)
+            gu = gu.astype(BF16).astype(F32) * s1_ref[...]
+            gu = gu.astype(BF16).astype(F32)
+            r = lambda v: v.astype(BF16).astype(F32)  # noqa: E731  one bf16 rounding per torch op
+            gate = jnp.minimum(gu[:, :isz], 7.0)
+            up = jnp.clip(gu[:, isz:], -7.0, 7.0)
+            sg = r(jax.nn.sigmoid(r(1.702 * gate)))
+            a_ = r(r(gate * sg) * r(up + 1.0)).astype(BF16)
+            if piece == "gu":
+                part[:, 0:isz] = a_
+                return
         # Down projection in SHARED_CN-lane column blocks (the full contraction per block, so the same bits as
         # one dot), each written to `part` as it lands.
         cn = _chunk(h, SHARED_CN)
@@ -747,6 +761,10 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             if mutate == "shared_off":
                 shc = jnp.zeros_like(shc)
             part[:, c0:c0 + cn] = shc
+
+    defer_shared = routed is not None and getattr(routed, "takes_shared", False)
+    if not defer_shared:
+        shared("all", xn)
     if debug:
         dbg_sh[...] = part[...]
 
@@ -765,7 +783,10 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             ids_col = ids_col + jnp.dot(sel, idxs[j].astype(BF16), preferred_element_type=F32)
             w_col = w_col + jnp.dot(sel, wks[j].astype(BF16), preferred_element_type=F32)
         ids_col = ids_col.astype(jnp.int32)
-        routed(ids_col, w_col, xn_v, part)
+        if defer_shared:
+            routed(ids_col, w_col, xn_v, part, shared=shared)
+        else:
+            routed(ids_col, w_col, xn_v, part)
     else:
         # 5. routed experts on the TP slices (tp_dense_moe_packed body, column-tiled).
         acc[...] = jnp.zeros_like(acc)

@@ -199,7 +199,13 @@ def _stream(
     fuse_act: str,
     w_load: str = "tile",
     fold: "_Fold | None" = None,
+    pre=None,
+    under=(),
 ):
+    """pre / under: parent hooks (mkb ep_routed overlap knobs; default none = the served body). pre() runs once the
+    first slots - 1 weight-chunk DMAs are in flight and before entry 0's lhs copy starts (so it may still write the
+    lhs rows); it is skipped when no chunk streams. under[i]() runs in step i, after that step's weight DMA issue
+    and before its waits (all slots chunks in flight), or after the stream when it has at most i steps."""
     k1 = w1_hbm.shape[1]
     n = w1_hbm.shape[2]
     f = w2_hbm.shape[1]
@@ -444,7 +450,7 @@ def _stream(
 
     @pl.when(num_chunks > 0)
     def _():
-        for cp in x_copies(0) if fold is None else ():
+        for cp in x_copies(0) if fold is None and pre is None else ():
             cp.start()
         if fold is not None and "hid" in fold.overlap:
             # The first hidden-state block goes out ahead of the weights.
@@ -456,6 +462,12 @@ def _stream(
             def _():
                 start_chunk(i)
 
+        if pre is not None:
+            assert fold is None, "pre: plain stream only"
+            pre()
+            for cp in x_copies(0):
+                cp.start()
+
         if fold is not None:
             _fold_prep(fold, gathered=True)
             _fold_gather(fold, x_ref.at[h_slot], xsem.at[0], chunk)
@@ -466,6 +478,9 @@ def _stream(
             @pl.when(nxt < num_chunks)
             def _():
                 start_chunk(nxt)
+
+            for i, fn in enumerate(under):
+                pl.when(t == i)(fn)
 
             j = t // ce
 
@@ -493,6 +508,9 @@ def _stream(
         if fold is None:
             wait_out(0)
             wait_out(1)
+
+    for i, fn in enumerate(under):
+        pl.when(num_chunks <= i)(fn)
 
     for b in range(tail_slabs):
 
