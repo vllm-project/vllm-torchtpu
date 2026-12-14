@@ -770,6 +770,25 @@ def _group_uses_rpa_smem_page_table(
     )
 
 
+def _chunk_mm_inputs(
+    mm_embeds: Any,
+    is_mm_embed: torch.Tensor,
+    mm_cumsum: np.ndarray,
+    tok_start: int,
+    tok_end: int,
+) -> tuple[list, torch.Tensor] | None:
+    """A chunk's multimodal embeddings and mask, for its scheduled tokens
+    [tok_start, tok_end), sliced by a host-side cumsum: no device sync.
+
+    None for a chunk without embeddings (every decode step), which embeds its
+    ids directly: an all-False mask changes no value but costs an upload.
+    """
+    mm_start, mm_end = int(mm_cumsum[tok_start]), int(mm_cumsum[tok_end])
+    if mm_start == mm_end:
+        return None
+    return [mm_embeds[mm_start:mm_end]], is_mm_embed[tok_start:tok_end]
+
+
 # Recompilation-avoidance contract:
 #   1. Input prep happens on CPU; H2D via `cpu_tensor.to(xla_device)`.
 #   2. Forward is split into 4 compiled subgraphs (the backbone, then the
@@ -4764,7 +4783,10 @@ class TPUModelRunner(GPUModelRunner):
                     synchronize_tensors()
                 self._execute_mm_encoder(scheduler_output)
                 if has_encoder_inputs:
-                    synchronize_tensors()
+                    # Enqueue the encoder as programs of its own, then prepare
+                    # the LM inputs while it runs rather than with the device
+                    # idle.
+                    synchronize_tensors(wait=False)
 
         step_token_store = (
             self.model_adapter.begin_step() if self.model_adapter is not None else None
@@ -4923,27 +4945,18 @@ class TPUModelRunner(GPUModelRunner):
                 )
             draft_input_ids_src = input_ids
 
-            # Slice the per-chunk multimodal mask/embeddings (the chunk
-            # covers requests [start_index, end_index) in req order). Offsets
-            # come from the host-side cumsum, so no per-chunk device sync.
+            # The chunk covers requests [start_index, end_index) in req order.
             chunk_mm_inputs = None
-            if is_mm_embed_full is not None:
-                assert mm_tok_cumsum is not None
-                tok_start = int(mm_tok_cumsum[start_index])
-                tok_end = int(mm_tok_cumsum[end_index])
-                is_mm_chunk = is_mm_embed_full[tok_start:tok_end]
-                if mm_cumsum_np is not None:
-                    assert mm_embeds_flat is not None
-                    mm_start = int(mm_cumsum_np[tok_start])
-                    mm_cnt = int(mm_cumsum_np[tok_end]) - mm_start
-                    chunk_embeds = (
-                        [mm_embeds_flat[mm_start : mm_start + mm_cnt]]
-                        if mm_cnt > 0
-                        else []
-                    )
-                else:
-                    chunk_embeds = []
-                chunk_mm_inputs = (chunk_embeds, is_mm_chunk)
+            if mm_cumsum_np is not None:
+                assert is_mm_embed_full is not None and mm_tok_cumsum is not None
+                assert mm_embeds_flat is not None
+                chunk_mm_inputs = _chunk_mm_inputs(
+                    mm_embeds_flat,
+                    is_mm_embed_full,
+                    mm_cumsum_np,
+                    int(mm_tok_cumsum[start_index]),
+                    int(mm_tok_cumsum[end_index]),
+                )
 
             self._record_input_staging_fence()
             if self._pp_is_first:
