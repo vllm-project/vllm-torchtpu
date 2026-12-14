@@ -25,7 +25,10 @@ from jax._src import dtypes
 from jax._src import test_util as jtu
 from jax.experimental.pallas import tpu as pltpu
 
-from tests.kernels.experimental.batched_rpa.rpa_test_utils import rpa_kernels
+from tests.kernels.experimental.batched_rpa.rpa_test_utils import (
+    TWO_LANE_RUNG_SEQ_LENS,
+    rpa_kernels,
+)
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs,
     utils,
@@ -257,8 +260,10 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         expect_kernel_tiles: tuple[str, ...] = (),
         expect_decode_lanes: int | None = None,
         use_causal_mask: bool = True,
+        batch_size: int | None = None,
     ):
-        """tuned_tiles=None passes the block sizes above; True or False lets
+        """tuned_tiles=None passes the block sizes above, with batch_size
+        lanes (2, or 1 on a SEQ_ALONG_LANE cache, when None); True or False lets
         the wrapper pick its tiles with or without the tuned rules, for
         decode_batch_size decode lanes (the wrapper's default when None).
         Each of expect_kernel_tiles ("-b<batch>-q<bq>-k<bkv>") must end the
@@ -437,6 +442,8 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         rpa_batch_size = 2
         if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
             rpa_batch_size = 1
+        if batch_size is not None:
+            rpa_batch_size = batch_size
 
         decode_block_sizes = configs.BlockSizes(
             bq_sz=bq_sz,
@@ -1341,6 +1348,60 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             expect_kernel_tiles=tiles if on_tpu7x else (),
             # The wrapper's default is 8 decode lanes.
             expect_decode_lanes=decode_batch_size or 8,
+        )
+
+    @parameterized.product(kv_dtype=[jnp.bfloat16, jnp.float8_e4m3fn])
+    def test_ragged_paged_attention_mixed_bq_128_bkv_1024(self, kv_dtype):
+        """MIXED tiles of bq 128 and bkv 1024 at 32 q / 2 KV heads of 256 on a
+        SEQ_ALONG_LANE cache. A MIXED KV block brings up to bkv_sz new tokens
+        whatever bq_sz is; the first three sequences bring more than the two
+        128-lane columns from their cache's end hold (in a block whose cache
+        does not end on a column, or behind an unaligned new-token start), so
+        their outputs and cache need the prefill stitch. The last sequence's
+        new tokens fit in those two columns."""
+        self._test_ragged_paged_attention(
+            [(600, 643), (300, 1324), (1000, 1000), (130, 2000)],
+            (32, 2),
+            256,
+            128,
+            jnp.bfloat16,
+            kv_dtype,
+            64,
+            bq_sz=128,
+            bkv_sz=1024,
+            bq_csz=16,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+            expect_kernel_tiles=("-b1-q128-k1024",),
+        )
+
+    @parameterized.product(
+        kv_layout=[
+            configs.KVLayout.HEAD_ALONG_SUBLANE,
+            configs.KVLayout.SEQ_ALONG_LANE,
+        ]
+    )
+    def test_ragged_paged_attention_q_tail_rungs_with_two_lanes(self, kv_layout):
+        """MIXED q blocks of 512 rows (q-tail rungs 128, 256 and 512) over
+        256-token KV blocks, two lanes per step (`TWO_LANE_RUNG_SEQ_LENS`).
+        One step pairs the 512-row block's last KV block with the 50-row
+        block's first, so the short lane runs the upper rungs; the next step
+        holds the short block's other two KV blocks and skips them; the
+        400-row block then starts on the upper rows' carry
+        (test_q_tail_rungs.py checks this schedule on CPU)."""
+        self._test_ragged_paged_attention(
+            list(TWO_LANE_RUNG_SEQ_LENS),
+            (8, 2),
+            128,
+            128,
+            jnp.bfloat16,
+            jnp.bfloat16,
+            32,
+            bq_sz=512,
+            bkv_sz=256,
+            bq_csz=128,
+            kv_layout=kv_layout,
+            batch_size=2,
+            expect_kernel_tiles=("-b2-q512-k256",),
         )
 
     @parameterized.product(

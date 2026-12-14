@@ -20,6 +20,8 @@ block: cached lanes, then the new tokens, then zeros, with V masked on load
 (`mask_invalid_v`) or not, since the writeback stores the lanes past the last
 valid token in its column. The decode stitch writes only the columns that
 hold the stitch boundary: the lanes before it, the new tokens, then zeros.
+Only DECODE blocks take the decode stitch; every MIXED block, whatever its
+bq_sz, takes the prefill stitch.
 """
 
 import jax
@@ -40,7 +42,7 @@ def _tpu7x_info(monkeypatch):
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda *args, **kwargs: info)
 
 
-def _cfgs(bq_sz, bkv_sz, mask_invalid_v=None):
+def _cfgs(bq_sz, bkv_sz, mask_invalid_v=None, mode=configs.RpaCase.MIXED):
     return configs.RpaConfigs(
         block=configs.BlockSizes(
             bq_sz=bq_sz, bq_c_sz=min(bq_sz, 32), bkv_sz=bkv_sz, batch_size=1
@@ -63,7 +65,7 @@ def _cfgs(bq_sz, bkv_sz, mask_invalid_v=None):
             kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
             mask_invalid_v=mask_invalid_v,
         ),
-        mode=configs.RpaCase.MIXED,
+        mode=mode,
         vmem_limit_bytes=64 << 20,
     )
 
@@ -149,3 +151,62 @@ def test_decode_stitch_zeroes_the_written_columns_past_the_valid_tokens(
         np.testing.assert_array_equal(
             np.asarray(vreg).reshape(outer_dim, _LANES), want_rows[:, col]
         )
+
+
+def _kernel_stitch(cfgs, cache, new, offset):
+    """The window after the stitch `stitch_new_kv_lane` picks for `cfgs`,
+    written back as `store_new_kv_lane` writes it, and the expected window,
+    both over the block's valid lanes."""
+    window, cache_end, want = _window(cfgs, cache, new, offset)
+    args = (jnp.asarray(window), jnp.int32(cache), jnp.int32(cache_end), offset, new)
+    got = window.copy()
+    if stitch_utils._takes_decode_stitch(cfgs):
+
+        @jax.jit
+        def decode(w, c, e, o, n):
+            return stitch_utils._stitch_decode_lane(
+                w, c, e, o, n, cfgs.kv_vmem_lanes, cfgs=cfgs
+            )
+
+        cols, outer_dim, lanes_per_col, merged = decode(*args)
+        rows = got.reshape(outer_dim, lanes_per_col, _LANES)
+        for col, vreg in zip(cols, merged):
+            rows[:, int(col)] = np.asarray(vreg).reshape(outer_dim, _LANES)
+    else:
+
+        @jax.jit
+        def prefill(w, c, e, o, n):
+            return stitch_utils._stitch_prefill_lane(
+                w, c, e, o, n, cfgs.kv_vmem_lanes, cfgs=cfgs
+            )
+
+        block = np.asarray(prefill(*args)).reshape(window.shape[0], cfgs.bkv_sz)
+        got[:, : cfgs.bkv_sz] = block
+    return got[:, : cache + new], want[:, : cache + new]
+
+
+# (bq_sz, cache tokens in the block, new tokens, the new tokens' offset in
+# their aligned fetch): more new tokens than the two columns from the cache's
+# end hold, from a cache that does not end on a column.
+_MIXED_CASES = [(128, 43, 500, 100), (128, 300, 512, 17), (64, 129, 400, 5)]
+
+
+@pytest.mark.parametrize(("bq_sz", "cache", "new", "offset"), _MIXED_CASES)
+def test_a_mixed_block_places_every_new_token(bq_sz, cache, new, offset):
+    """A MIXED block brings up to bkv_sz new tokens whatever its bq_sz, so
+    with bq_sz <= 128 and a 1024-token block it takes the prefill stitch:
+    the decode stitch's two columns would leave the later ones unplaced."""
+    cfgs = _cfgs(bq_sz=bq_sz, bkv_sz=1024, mask_invalid_v=False)
+    got, want = _kernel_stitch(cfgs, cache, new, offset)
+    np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize(("bq_sz", "cache", "new"), [(1, 43, 1), (4, 300, 3)])
+def test_a_decode_block_keeps_the_decode_stitch(bq_sz, cache, new):
+    """A DECODE block brings at most bq_sz new tokens: two columns hold them."""
+    cfgs = _cfgs(
+        bq_sz=bq_sz, bkv_sz=1024, mask_invalid_v=False, mode=configs.RpaCase.DECODE
+    )
+    assert stitch_utils._takes_decode_stitch(cfgs)
+    got, want = _kernel_stitch(cfgs, cache, new, offset=5)
+    np.testing.assert_array_equal(got, want)
