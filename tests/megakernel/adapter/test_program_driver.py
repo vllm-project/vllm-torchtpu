@@ -44,6 +44,7 @@ from vllm_torchtpu.megakernel.adapter.plugin import RunnerView
 from vllm_torchtpu.megakernel.core import errors as mk_errors
 from vllm_torchtpu.megakernel.core.runtime.contract import (
     Bucket,
+    EligibilityResult,
     RunnerShape,
     TpuMonoSpec,
 )
@@ -126,6 +127,39 @@ def test_toy_plugin_serves_through_try_forward(
             None,
         )
     assert drv.step_mix_tracker.counts == {"mk_t1_b4": 1, "stock_big": 1}
+
+
+def test_on_warmup_done_drops_the_warmup_steps_from_the_stats(
+    toy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The MTP / spec-decode warmups run synthetic steps through `try_forward`
+    after the megakernel's own warmup; `on_warmup_done` resets the stats so
+    serving starts from zero (a declined driver's too)."""
+    from vllm_torchtpu.megakernel.adapter import agreement as agreement_mod
+    from vllm_torchtpu.megakernel.core.runtime.contract import EligibilityResult
+
+    _no_group(monkeypatch)
+    _fwd_ctx(monkeypatch)
+    runner = _runner({"scale": 3.0})
+    drv = driver_mod.ProgramDriver.maybe_create(runner)
+    assert isinstance(drv, driver_mod.ProgramDriver)
+    runner._megakernel = drv
+    drv.bind_and_warmup(runner)
+    ids = torch.arange(3, dtype=torch.int32)
+    drv.try_forward(runner, StepContext(ids, torch.zeros(3)))  # a warmup step
+    assert drv.step_mix_tracker.counts == {"mk_t1_b4": 1}
+    drv.on_warmup_done(runner)
+    assert drv.step_mix_tracker.counts == {}
+
+    dd = agreement_mod.DeclinedDriver(
+        EligibilityResult(False, "pallas_mesh_unavailable", "m"),
+        display_name="Toy",
+        stats_period_s=3600.0,
+    )
+    dd.try_forward(runner, StepContext(ids, torch.zeros(3)))
+    assert dd.step_mix_tracker.counts == {"stock_pallas_mesh_unavailable": 1}
+    dd.on_warmup_done(runner)
+    assert dd.step_mix_tracker.counts == {}
 
 
 def _fake_vllm_distributed(
@@ -511,6 +545,173 @@ def test_requires_unmet_declines_before_create(
         _runner(mamba_ssm_cache_dtype="bfloat16")
     )
     assert isinstance(drv, driver_mod.ProgramDriver)
+
+
+def _require_block_size_256(toy: Path, extra: str = "") -> None:
+    src = toy.read_text("utf-8").replace(
+        'decline_codes=("toy_declined",)',
+        'decline_codes=("toy_declined",), requires={"block_size": "256"}',
+    )
+    if extra:
+        src = src.replace(
+            "    def load(self, mesh):", extra + "    def load(self, mesh):"
+        )
+    toy.write_text(src, encoding="utf-8")
+
+
+def _created(runner: Any) -> Any:
+    drv = driver_mod.ProgramDriver.maybe_create(runner)
+    assert isinstance(drv, driver_mod.ProgramDriver)
+    runner._megakernel = drv
+    return drv
+
+
+def test_block_size_requirement_is_checked_at_bind(
+    toy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`requires["block_size"]` is checked at bind, against the block size
+    vLLM settled on after `load_model` (`update_block_size_for_backend`), not
+    at load; the decline has the startup check's code and message."""
+    _require_block_size_256(toy)
+    _no_group(monkeypatch)
+    _fwd_ctx(monkeypatch)
+    # Unmet at load, met at bind: serves.
+    runner = _runner(block_size=16)
+    drv = _created(runner)
+    runner.vllm_config.cache_config.block_size = 256
+    drv.bind_and_warmup(runner)
+    assert runner._megakernel is drv and drv._bound and drv.program.warmed
+    # Met at load, changed before bind: declines at bind, before binding.
+    runner = _runner(block_size=256)
+    drv = _created(runner)
+    runner.vllm_config.cache_config.block_size = 16
+    drv.bind_and_warmup(runner)
+    dd = runner._megakernel
+    assert isinstance(dd, driver_mod.DeclinedDriver)
+    assert dd.decline.code == "requires_unmet:block_size"
+    assert "requires block_size=256 (this server: 16)" in dd.decline.message
+    assert "--block-size 256" in dd.decline.message
+    assert "bind" not in drv.program.events and not drv.program.warmed
+
+
+_ATTACH = """    def attach_draft(self, drafter):
+        self.events.append(("attach", drafter, len(self.warmed)))
+
+    def detach_draft(self):
+        self.events.append("detach")
+
+"""
+
+
+def _attached(events: list[Any]) -> list[Any]:
+    return [e[1:] for e in events if isinstance(e, tuple) and e[0] == "attach"]
+
+
+def test_bind_attaches_the_drafter_to_a_serving_program(
+    toy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A program's `attach_draft(drafter)` runs once the bind agreement passes,
+    before warmup, and only with a drafter; a bind decline detaches instead."""
+    _require_block_size_256(toy, _ATTACH)
+    _no_group(monkeypatch)
+    _fwd_ctx(monkeypatch)
+    drafter = object()
+    runner = _runner(drafter=drafter)
+    drv = _created(runner)
+    drv.bind_and_warmup(runner)
+    events = drv.program.events
+    # After the bind, before any warmup step (0 warmed then).
+    assert _attached(events) == [(drafter, 0)]
+    assert events.index("bind") < events.index(("attach", drafter, 0))
+    assert drv.program.warmed
+    # No drafter (no speculative decoding): nothing to attach.
+    runner = _runner()
+    drv = _created(runner)
+    drv.bind_and_warmup(runner)
+    assert "bind" in drv.program.events and _attached(drv.program.events) == []
+    # A bind decline: detached, never attached.
+    runner = _runner(drafter=drafter)
+    drv = _created(runner)
+    runner.vllm_config.cache_config.block_size = 16
+    drv.bind_and_warmup(runner)
+    assert isinstance(runner._megakernel, driver_mod.DeclinedDriver)
+    assert drv.program.events[-1] == "detach"
+    assert _attached(drv.program.events) == []
+    # A peer declines after this rank bound (here: a different bucket set):
+    # detached, never attached.
+    runner = _runner(drafter=drafter)
+    drv = _created(runner)
+    _vote_group(monkeypatch, [0], 7)
+    drv.bind_and_warmup(runner)
+    assert isinstance(runner._megakernel, driver_mod.DeclinedDriver)
+    assert "bind" in drv.program.events
+    assert drv.program.events[-1] == "detach"
+    assert _attached(drv.program.events) == []
+
+
+mk_stock_plugin = toy_plugin.mk_stock_plugin
+
+
+def test_stock_plugin_serves_the_stock_models_output(
+    mk_stock_plugin: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stock plugin (the TPU serving test's) binds, and its steps return
+    what the runner's model returns for the step's inputs."""
+    _no_group(monkeypatch)
+    _fwd_ctx(monkeypatch)
+    calls: list[dict[str, Any]] = []
+    h = torch.ones(3, 2)
+
+    def model(**kw: Any) -> Any:
+        calls.append(kw)
+        return h
+
+    runner = testing.fake_runner(megakernel={"plugin": mk_stock_plugin}, model=model)
+    drv = _created(runner)
+    drv.bind_and_warmup(runner)
+    assert runner._megakernel is drv
+    ids = torch.zeros((3,), dtype=torch.int32)
+    pos = torch.arange(3, dtype=torch.int32)
+    assert drv.try_forward(runner, StepContext(ids, pos)) == (True, h)
+    assert calls == [dict(input_ids=ids, positions=pos, inputs_embeds=None)]
+    assert drv.program.forwards == 1
+
+
+def test_hbm_reserve_bytes_is_what_the_program_reports(
+    toy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The driver's `hbm_reserve_bytes(runner)` is the program's optional
+    `hbm_reserve_bytes(view)` (0 without it, or once declined); a negative
+    report is a plugin error."""
+    _no_group(monkeypatch)
+    runner = _runner()
+    drv = _created(runner)
+    assert drv.hbm_reserve_bytes(runner) == 0
+    views: list[Any] = []
+    drv.program.hbm_reserve_bytes = lambda view: views.append(view) or 3 << 20
+    assert drv.hbm_reserve_bytes(runner) == 3 << 20
+    assert isinstance(views[0], RunnerView) and views[0].tp_rank == drv.tp_rank
+    drv.program.hbm_reserve_bytes = lambda view: -1
+    with pytest.raises(mkr.MegakernelPluginError, match="hbm_reserve_bytes"):
+        drv.hbm_reserve_bytes(runner)
+    dd = driver_mod.DeclinedDriver(EligibilityResult(False, "toy_declined", "no"))
+    assert dd.hbm_reserve_bytes(runner) == 0
+
+
+def test_hbm_reserve_is_zero_when_bind_will_decline(
+    toy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A program whose bind-time `requires["block_size"]` no longer matches
+    the server's (final before `determine_available_memory`) reserves no HBM:
+    `bind_and_warmup` will decline, so the KV budget keeps those bytes."""
+    _require_block_size_256(toy)
+    _no_group(monkeypatch)
+    runner = _runner(block_size=256)
+    drv = _created(runner)
+    drv.program.hbm_reserve_bytes = lambda view: 5 << 20
+    assert drv.hbm_reserve_bytes(runner) == 5 << 20
+    runner.vllm_config.cache_config.block_size = 16
+    assert drv.hbm_reserve_bytes(runner) == 0
 
 
 def test_numerics_is_logged_and_fingerprinted(

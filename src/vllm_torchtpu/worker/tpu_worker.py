@@ -57,6 +57,8 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm_torchtpu import envs, profiler_trace, utils
 from vllm_torchtpu.compilation import compile_options, helper_cache
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
+from vllm_torchtpu.distributed.pp_slices import init_slice, pipeline_slices
+from vllm_torchtpu.distributed.tpu_mp_multihost import rendezvous_store
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
@@ -348,12 +350,16 @@ class TPUWorker(WorkerBase):
         pc = self.parallel_config
         dp_size = utils.get_dp_size(pc)
         pcp_size = pc.prefill_context_parallel_size
+        # A pipeline over several TPU slices runs a torch.distributed world
+        # per slice, and the binding's ranks are the slice's (pp_slices).
+        layout = pipeline_slices(self.vllm_config)
         binding = get_tpu_worker_binding(
             pc,
             self.rank,
             self.local_rank,
             env=os.environ,
             use_spawned_pcp_local_rank=True,
+            layout=layout,
         )
         # Slice-global rank: unique per worker process across DP replicas and
         # TP/PP ranks, which is what trace filenames must be keyed on. Set
@@ -363,6 +369,10 @@ class TPUWorker(WorkerBase):
         self.profile_world_size = binding.world_size
         self._dp_rank = int(binding.dp_rank)
         self._dp_size = int(binding.dp_size)
+        if layout is not None:
+            # The slices' ranks overlap; the engine's do not.
+            self.profile_rank = self.rank
+            self.profile_world_size = pc.world_size
         if dp_size > 1:
             per_engine_world = pc.world_size
             dp_rank = binding.dp_rank
@@ -555,8 +565,11 @@ class TPUWorker(WorkerBase):
                 init_rank = self.rank
                 init_world = pc.world_size
                 dist_world_size = pc.world_size
+                if layout is not None:
+                    init_rank = binding.init_rank
+                    init_world = dist_world_size = binding.init_world_size
                 _configure_tpu_process_env(
-                    self.rank, tpu_local_rank_env, pc.world_size, tpu_local_world
+                    init_rank, tpu_local_rank_env, init_world, tpu_local_world
                 )
                 tpu_device_local_world = tpu_local_world
             if envs.TPU_LOCAL_RANK_OFFSET:
@@ -582,14 +595,6 @@ class TPUWorker(WorkerBase):
         tpu_platform = cast(TpuPlatform, current_platform)
         dist_backend = tpu_platform.get_worker_distributed_backend(dist_world_size)
 
-        with set_current_vllm_config(self.vllm_config):
-            init_distributed_environment(
-                world_size=init_world,
-                rank=init_rank,
-                local_rank=local_rank_for_init,
-                distributed_init_method=dist_init_method,
-                backend=dist_backend,
-            )
         # The PCP group keeps its natural rank order. Reordering it used to be
         # how the ring was chosen, on the understanding that the ring followed
         # the group's own rank order. google-pytorch/torch_tpu#3522 binds
@@ -601,21 +606,46 @@ class TPUWorker(WorkerBase):
         # the rank -> chip binding is already a Hamiltonian cycle: libtpu opens
         # devices in ascending PCI order, and consecutive ranks land on
         # ICI-adjacent chips.
-        with (
-            set_current_vllm_config(self.vllm_config),
-            pcp_topology_order(
-                None,
-                preserve_dcp_order=(
-                    pcp_size > 1
-                    and self.parallel_config.decode_context_parallel_size > 1
+        def init_model_parallel(stages: int) -> None:
+            with (
+                set_current_vllm_config(self.vllm_config),
+                pcp_topology_order(
+                    None,
+                    preserve_dcp_order=(
+                        pcp_size > 1
+                        and self.parallel_config.decode_context_parallel_size > 1
+                    ),
                 ),
-            ),
-        ):
-            ensure_model_parallel_initialized(
-                tensor_model_parallel_size=self.parallel_config.tensor_parallel_size,
-                pipeline_model_parallel_size=self.parallel_config.pipeline_parallel_size,
-                prefill_context_model_parallel_size=pcp_size,
-                decode_context_model_parallel_size=self.parallel_config.decode_context_parallel_size,
+            ):
+                ensure_model_parallel_initialized(
+                    tensor_model_parallel_size=self.parallel_config.tensor_parallel_size,
+                    pipeline_model_parallel_size=stages,
+                    prefill_context_model_parallel_size=pcp_size,
+                    decode_context_model_parallel_size=self.parallel_config.decode_context_parallel_size,
+                )
+
+        if layout is None:
+            with set_current_vllm_config(self.vllm_config):
+                init_distributed_environment(
+                    world_size=init_world,
+                    rank=init_rank,
+                    local_rank=local_rank_for_init,
+                    distributed_init_method=dist_init_method,
+                    backend=dist_backend,
+                )
+            init_model_parallel(pc.pipeline_parallel_size)
+        else:
+            # The torch world of this worker's slice alone (pp_slices).
+            init_slice(
+                self.vllm_config,
+                layout,
+                self.rank,
+                rendezvous_store(pc),
+                local_rank=local_rank_for_init,
+                distributed_init_method=dist_init_method,
+                backend=dist_backend,
+                init_distributed_environment=init_distributed_environment,
+                init_model_parallel=init_model_parallel,
             )
 
         pp_group = get_pp_group()
@@ -723,10 +753,10 @@ class TPUWorker(WorkerBase):
         # Some KV connectors allocate HBM AFTER profile_run completes — e.g.,
         # an offload spec with a host<->device transfer staging buffer, or a
         # P/D disagg connector with NCCL receive buffers. An adapter swap
-        # holds HBM only while it runs, and the buffered pipeline hand-off
-        # allocates its buffers after profile_run too. vLLM's normal
-        # accounting misses those bytes, so subtract them from the KV-cache
-        # budget.
+        # holds HBM only while it runs, and the buffered pipeline hand-off and
+        # the megakernel allocate their buffers after profile_run too. vLLM's
+        # normal accounting misses those bytes, so subtract them from the
+        # KV-cache budget.
         reserves = self.model_runner.post_profile_hbm_reserves()
         local_available = budget.available - sum(reserves)
         # A model adapter that owns its cache can report the bytes that cache
@@ -751,6 +781,7 @@ class TPUWorker(WorkerBase):
         lora_slot_write_hbm_gb = round(reserves.lora_slot_write / utils.GBYTES, 2)
         pp_handoff_hbm_reserve_gb = round(reserves.pp_handoff / utils.GBYTES, 2)
         routed_experts_hbm_reserve_gb = round(reserves.routed_experts / utils.GBYTES, 2)
+        megakernel_hbm_reserve_gb = round(reserves.megakernel / utils.GBYTES, 2)
         total_hbm_avail_gb = round(available / utils.GBYTES, 2)
         logger.info(
             "Memory statistics | "
@@ -761,6 +792,7 @@ class TPUWorker(WorkerBase):
             "lora_slot_write_hbm_gb=%rGiB | "
             "pp_handoff_hbm_reserve_gb=%rGiB | "
             "routed_experts_hbm_reserve_gb=%rGiB | "
+            "megakernel_hbm_reserve_gb=%rGiB | "
             "total_hbm_avail_gb=%rGiB | "
             "profile_run=%s",
             total_hbm_limit_gb,
@@ -770,6 +802,7 @@ class TPUWorker(WorkerBase):
             lora_slot_write_hbm_gb,
             pp_handoff_hbm_reserve_gb,
             routed_experts_hbm_reserve_gb,
+            megakernel_hbm_reserve_gb,
             total_hbm_avail_gb,
             "skipped" if profile_skipped else "ran",
         )
@@ -786,12 +819,15 @@ class TPUWorker(WorkerBase):
                     ", or lowering --max-num-batched-tokens or --max-num-seqs, "
                     "or dropping compile_sizes above --max-num-batched-tokens"
                 )
+            if reserves.megakernel > 0:
+                fix += ", or turning the megakernel off"
             raise ValueError(
                 f"{total_hbm_used_gb=}GiB plus the HBM reserved after the "
                 f"memory profile ({kv_connector_hbm_reserve_gb=}GiB, "
                 f"{lora_slot_write_hbm_gb=}GiB, "
                 f"{pp_handoff_hbm_reserve_gb=}GiB, "
-                f"{routed_experts_hbm_reserve_gb=}GiB) exceeds "
+                f"{routed_experts_hbm_reserve_gb=}GiB, "
+                f"{megakernel_hbm_reserve_gb=}GiB) exceeds "
                 f"{total_hbm_limit_cap_gb=}GiB by "
                 f"{-total_hbm_avail_gb}GiB. Please consider {fix}."
             )
@@ -1041,6 +1077,9 @@ class TPUWorker(WorkerBase):
     def compile_or_warm_up_model(self) -> CompilationTimes:
         start = time.perf_counter()
         self.model_runner.capture_model()
+        # After the stock precompile too: the megakernel's once-per-bind hook.
+        if self.model_runner._megakernel is not None:
+            self.model_runner._megakernel.on_warmup_done(self.model_runner)
         compilation_time = time.perf_counter() - start
         self.compilation_config.compilation_time = compilation_time
         # torch records every compile artifact for save_cache_artifacts(), which
