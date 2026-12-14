@@ -113,6 +113,8 @@ def register_models() -> None:
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
+    from vllm_torchtpu.models.ergo.hf_config import register_ergo_hf_config
+    from vllm_torchtpu.models.ergo.quantization import register_ergo_quant_config
     from vllm_torchtpu.models.olmo35.config import (
         TPUOlmo35Config,
         register_olmo35_config,
@@ -154,6 +156,12 @@ def register_models() -> None:
     MODELS_CONFIG_MAP["DeepseekV4ForCausalLM"] = _TPUDeepseekV4Config
     MODELS_CONFIG_MAP["Olmo35ForCausalLM"] = TPUOlmo35Config
     MODELS_CONFIG_MAP["Olmo3MoeForCausalLM"] = TPUOlmo35Config
+    # vLLM v0.34.0 has no Ergo config, and serves `quant_method: "mxfp8"`
+    # checkpoints only on GPUs. Registered here rather than in models/ergo's
+    # register(), which must not import transformers or the TPU quantization
+    # package; the model and its config hook register from there.
+    register_ergo_hf_config()
+    register_ergo_quant_config()
 
     for architecture, module in (
         ("MuseSparkForCausalLM", "model"),
