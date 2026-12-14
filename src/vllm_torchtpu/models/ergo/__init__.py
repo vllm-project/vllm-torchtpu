@@ -11,4 +11,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Amazon Ergo (`ErgoForCausalLM`) on TPU."""
+"""Amazon Ergo (`ErgoForCausalLM`) on TPU.
+
+Kept import-free: `register()` runs at plugin load in every process, and the
+registry imports `model` lazily by its module path. The checkpoint's config
+class and quant method are registered from `models/vllm.register_models()`
+(`hf_config.register_ergo_hf_config`, `quantization.register_ergo_quant_config`),
+which may import transformers and the TPU quantization package.
+"""
+
+
+def register() -> None:
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+    from vllm_torchtpu.models.ergo.config import TPUErgoConfig
+
+    ModelRegistry.register_model(
+        "ErgoForCausalLM", "vllm_torchtpu.models.ergo.model:ErgoForCausalLM"
+    )
+    MODELS_CONFIG_MAP["ErgoForCausalLM"] = TPUErgoConfig

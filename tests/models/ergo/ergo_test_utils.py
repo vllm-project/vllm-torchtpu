@@ -130,3 +130,86 @@ def assert_bf16_close(got: torch.Tensor, expected: torch.Tensor) -> None:
     expected = expected.double()
     tol = 4 * 2**-8 * expected.abs().amax(-1, keepdim=True)
     assert ((got.double() - expected).abs() <= tol).all()
+
+
+# A two-layer Ergo (one dense, one MoE layer) small enough to run on the host.
+TINY_CONFIG = dict(
+    vocab_size=512, hidden_size=128, num_hidden_layers=2, num_attention_heads=8,
+    num_key_value_heads=2, head_dim=16, first_dense_intermediate_size=256,
+    moe_intermediate_size=64, shared_intermediate_size=96, num_experts=16,
+    num_experts_per_tok=4, max_position_embeddings=4096,
+)  # fmt: skip
+
+
+def checkpoint_tensors(config: ErgoConfig):
+    """Yields (name, shape, dtype) of every tensor of an Ergo MXFP8 checkpoint."""
+    hidden, experts = config.hidden_size, config.num_experts
+    inter, block = config.moe_intermediate_size, ops.MXFP8_BLOCK
+    qkv = (config.num_attention_heads + 2 * config.num_key_value_heads) * (
+        config.head_dim
+    )
+    yield "tok_embeddings.weight", (config.vocab_size, hidden), FP32
+    yield "norm.weight", (hidden,), FP32
+    yield "output.weight", (config.vocab_size, hidden), BF16
+    for layer in range(config.num_hidden_layers):
+        prefix = f"layers.{layer}"
+        for norm in ("attention", "post_attention", "ffn", "post_ffn"):
+            yield f"{prefix}.{norm}_norm.weight", (hidden,), FP32
+        for residual in ("post_attention", "post_ffn"):
+            yield f"{prefix}.{residual}_residual.scale", (hidden,), FP32
+        attn = f"{prefix}.attention"
+        yield f"{attn}.wqkv.weight", (qkv, hidden), BF16
+        yield (
+            f"{attn}.wo.weight",
+            (hidden, config.num_attention_heads * config.head_dim),
+            BF16,
+        )
+        yield f"{attn}.q_norm.weight", (config.head_dim,), FP32
+        yield f"{attn}.k_norm.weight", (config.head_dim,), FP32
+        ffn = f"{prefix}.feed_forward"
+        if not config.is_moe_layer(layer):
+            dense = config.first_dense_intermediate_size
+            yield f"{ffn}.up.weight", (dense, hidden), BF16
+            yield f"{ffn}.down.weight", (hidden, dense), BF16
+            continue
+        shared = config.shared_intermediate_size
+        yield f"{ffn}.gate_kernel", (hidden, experts), BF16
+        yield f"{ffn}.router_bias", (experts,), FP32
+        yield f"{ffn}.up_proj", (experts, inter, hidden), FP8
+        yield f"{ffn}.up_proj_scale", (experts, inter, hidden // block), torch.uint8
+        yield f"{ffn}.down_proj", (experts, hidden, inter), FP8
+        yield f"{ffn}.down_proj_scale", (experts, hidden, inter // block), torch.uint8
+        yield f"{ffn}.expert_output_norm.scale", (experts, hidden), FP32
+        yield f"{ffn}.shared_up_proj", (hidden, shared), BF16
+        yield f"{ffn}.shared_down_proj", (shared, hidden), BF16
+        yield f"{ffn}.shared_expert_output_norm.scale", (hidden,), FP32
+
+
+def random_checkpoint(config: ErgoConfig, seed: int = 0):
+    """Random tensors for every checkpoint name, with E8M0 scales near 2**-6
+    and positive norm weights."""
+    gen = torch.Generator().manual_seed(seed)
+    tensors = {}
+    for name, shape, dtype in checkpoint_tensors(config):
+        if dtype == torch.uint8:
+            tensor = torch.randint(118, 124, shape, generator=gen, dtype=torch.uint8)
+        elif dtype == FP8:
+            tensor = (torch.randn(shape, generator=gen) * 64).clamp(-448, 448).to(FP8)
+        elif name.endswith(("norm.weight", "norm.scale")):
+            tensor = (torch.rand(shape, generator=gen) + 0.5).to(dtype)
+        else:
+            scale = 1.0 if name.endswith("residual.scale") else shape[-1] ** -0.5
+            tensor = (torch.randn(shape, generator=gen) * scale).to(dtype)
+        tensors[name] = tensor
+    return tensors
+
+
+def routing(config, tensors, prefix, x):
+    """Float64 sigmoid top-k with the score bias, renormalized and scaled."""
+    logits = x.double() @ tensors[f"{prefix}.gate_kernel"].double()
+    scores = torch.sigmoid(logits)
+    bias = tensors[f"{prefix}.router_bias"].double()
+    ids = torch.topk(scores + bias, config.num_experts_per_tok, dim=-1).indices
+    weights = scores.gather(-1, ids)
+    weights = weights / weights.sum(-1, keepdim=True)
+    return ids, weights * config.moe_routed_scaling_factor
