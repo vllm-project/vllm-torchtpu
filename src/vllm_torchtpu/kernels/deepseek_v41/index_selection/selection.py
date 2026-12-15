@@ -10,18 +10,15 @@ from dataclasses import dataclass
 import jax
 import jax.numpy as jnp
 from jax.experimental import xla_metadata
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.deepseek_v41.indexer import pipeline_score_topk
 
 from . import block_topk, streaming_topk
 from .fp8.cache import PackedFP8Layout
-from .fp8.dense_logits import fp8_paged_mqa_logits as score_resident_keys
 from .fp8.dense_logits_v2 import fp8_paged_mqa_logits
 from .fp8.tuned import (
     PACKED_FP8_MQA_CONFIG,
-    PACKED_FP8_RESIDENT_KEYS,
-    PACKED_FP8_WIDTH_STEP,
-    dense_key_tile,
     indexer_query_rows,
     paged_mqa_key_tile,
     topk_reconstruction_threshold,
@@ -31,7 +28,7 @@ from .fp8.tuned import (
 # without candidate publication: one maximum per half 16-lane vector.
 _BLOCK_TOPK_BLOCK = 8
 
-# Limit the live FP32 score buffer to 512 MiB.
+# Limit the live score buffer to 512 MiB (128M FP32 elements).
 _INDEX_UNTILED_SCORE_ELEMENTS = 1 << 27
 
 # Minimum token bucket size for emitting a short-context entry branch in
@@ -47,6 +44,43 @@ class TileBlocks:
     count: int
     block_size: int
     publish: Callable[..., jax.Array]
+
+
+def even_untiled_rows(tokens: int, limit: int, chunk: int) -> int | None:
+    """Largest divisor of ``tokens`` <= ``limit`` that is a multiple of ``chunk``."""
+    if chunk <= 0 or chunk >= tokens or tokens % chunk:
+        return None
+    for candidate in range(min(limit, tokens) // chunk * chunk, 0, -chunk):
+        if tokens % candidate == 0:
+            return candidate
+    return None
+
+
+def _is_prefill_batch(tokens: int, num_reqs: int) -> bool:
+    """Return True when total tokens exceed decode-width request capacity."""
+    return tokens > num_reqs * PACKED_FP8_MQA_CONFIG.query_tile
+
+
+def _select_query_tile(
+    tokens: int,
+    num_reqs: int,
+    prefill_chunk_rows: int | None,
+) -> int:
+    """Use sublane-wide direct query tiles on v7 prefill/extend shapes."""
+    default_tile = PACKED_FP8_MQA_CONFIG.query_tile
+    if jax.default_backend() != "tpu":
+        return default_tile
+    info = pltpu.get_tpu_info()
+    direct_tile = info.num_sublanes
+    rows_target = prefill_chunk_rows or tokens
+    if (
+        info.generation == 7
+        and direct_tile > default_tile
+        and _is_prefill_batch(tokens, num_reqs)
+        and rows_target % direct_tile == 0
+    ):
+        return direct_tile
+    return default_tile
 
 
 def select_topk_indices(
@@ -103,18 +137,16 @@ def select_topk_indices(
         published = jnp.where(valid[:, None], published, -1)
         return token_ids, published
 
-    def select_width(width, prefill_chunk_rows=None, live_widths=(), live_width=0):
+    def select_width(width, prefill_chunk_rows=None):
         inputs = (q, weights, lengths)
-        # A prefill chunk keeps one K tile resident across its query groups
-        # when one tile (up to PACKED_FP8_RESIDENT_KEYS) covers the width.
-        key_tile = dense_key_tile(
-            width, layout.page_size, prefill_chunk_rows is not None
+        key_tile = paged_mqa_key_tile(
+            width, layout.page_size, PACKED_FP8_MQA_CONFIG.key_tile
         )
-        query_tile = PACKED_FP8_MQA_CONFIG.query_tile
+        query_tile = _select_query_tile(tokens, page_table.shape[0], prefill_chunk_rows)
         capacity = (width + key_tile - 1) // key_tile * key_tile
         pages = page_table[:, : (width + layout.page_size - 1) // layout.page_size]
 
-        rows = prefill_chunk_rows or min(
+        limit = min(
             max(tokens, query_tile),
             max(query_tile, _INDEX_UNTILED_SCORE_ELEMENTS // capacity),
         )
@@ -124,6 +156,18 @@ def select_topk_indices(
             reconstruct_threshold=topk_reconstruction_threshold(topk),
         )
         chunk_rows = prefill_chunk_rows or indexer_query_rows(tokens, query_tile)
+        rows = (
+            prefill_chunk_rows or even_untiled_rows(tokens, limit, chunk_rows) or limit
+        )
+        if prefill_chunk_rows is None:
+            # Coarsen small sublane-aligned waves so prefill stays near ~4 tiles
+            # instead of unrolling 16+ tiny Pallas calls.
+            while (
+                2 * chunk_rows <= rows
+                and tokens % (2 * chunk_rows) == 0
+                and tokens // (2 * chunk_rows) >= 4
+            ):
+                chunk_rows *= 2
         serial_padding = -tokens % rows
         # The bounded publisher pipeline can use its own row stride even when
         # the serial path would need padding.
@@ -148,10 +192,10 @@ def select_topk_indices(
         selection_block = None
         publish = blocks.count if blocks else 0
         resident = False
-        # Prefill tiles select on SparseCore too: a 256 x 65,536 tile selects
-        # in 113 us there against 180 us for the streaming top-k. Serial
-        # decode tiles do as well.
-        if stream_select and (use_pipeline or prefill_chunk_rows is None):
+        # Route dense layers through block_topk (folding maxima pairs at 1M):
+        # Stage 1 scans 1/8-width block maxima (1 per 8 tokens) with deterministic
+        # non-sampling selection; streaming_topk remains the fallback otherwise.
+        if stream_select:
             resident = block_topk.is_supported(
                 tile_rows,
                 capacity,
@@ -164,8 +208,7 @@ def select_topk_indices(
                 selection_block = maxima_block
             else:
                 # Fold pairs when full-width maxima do not fit SparseCore VMEM.
-                sizes = (maxima_block, 2 * maxima_block) if blocks else (maxima_block,)
-                for size in sizes:
+                for size in (maxima_block, 2 * maxima_block):
                     if block_topk.is_supported(
                         tile_rows,
                         capacity,
@@ -196,22 +239,16 @@ def select_topk_indices(
                 )
             # Pipelined tiles inline inside the outer model jit so scheduling
             # metadata reaches the Pallas call instead of the inner jit boundary.
-            reuse_keys = prefill_chunk_rows is not None and capacity == key_tile
-            if skip_short_in_kernel and not reuse_keys:
-                # Rows with length <= topk are handled directly inside block_topk
+            if skip_short_in_kernel:
+                # Rows with length <= topk are handled directly inside top-k
                 # without reading scores/maxima; zeroing their scorer length skips
                 # KV loads, MXU dots, and HBM writes with zero XLA kConditional.
                 row_lengths = jnp.where(row_lengths <= topk, 0, row_lengths)
-            # A single resident K tile serves successive prefill query chunks.
-            scorer = score_resident_keys if reuse_keys else fp8_paged_mqa_logits
-            if use_pipeline:
-                scorer = inspect.unwrap(scorer)
-            if not reuse_keys:
-                scorer = functools.partial(scorer, visible_only=True)
-            elif live_widths:
-                scorer = functools.partial(
-                    scorer, live_widths=live_widths, live_width=live_width
-                )
+            scorer = (
+                inspect.unwrap(fp8_paged_mqa_logits)
+                if use_pipeline
+                else fp8_paged_mqa_logits
+            )
             scores = scorer(
                 queries,
                 banks,
@@ -224,17 +261,16 @@ def select_topk_indices(
                     else jnp.clip(query_offsets - start, 0, rows)
                 ),
                 max_model_len=capacity if stream_select else width,
-                q_scale=jnp.ones_like(row_weights, dtype=jnp.float32),
                 query_size=query_tile,
                 cache_layout=layout,
                 query_start=start if shared else 0,
                 query_count=rows,
-                reuse_keys=reuse_keys,
                 # The scorer holds every score; reducing them there saves block
                 # top-k a SparseCore pass over the whole visible row.
                 block_maxima=maxima_block
                 if selection_block is not None and not resident
                 else 0,
+                visible_only=True,
             )
             if group is None:
                 return scores
@@ -281,10 +317,11 @@ def select_topk_indices(
 
         tile_order = None
         num_tiles = padded // tile_rows
+        is_prefill = _is_prefill_batch(tokens, page_table.shape[0])
         if (
             use_pipeline
             and prefill_chunk_rows is None
-            and tokens <= page_table.shape[0] * query_tile
+            and not is_prefill
             and 1 < num_tiles <= 3
         ):
             # Start the wave with the longest row first, so its SparseCore
@@ -306,8 +343,12 @@ def select_topk_indices(
         output = jnp.full((padded, min(topk, width)), -1, jnp.int32)
         if blocks is not None:
             output = (output, jnp.full((padded, blocks.count), -1, jnp.int32))
+        # A one-chunk prefill batch (rows == tokens) is bounded too.
         bounded = use_pipeline and (
-            prefill_chunk_rows is not None or blocks is not None or serial_padding != 0
+            prefill_chunk_rows is not None
+            or rows < tokens
+            or blocks is not None
+            or is_prefill
         )
         # Prefill chunks feed the consumer tile by tile; decode batches feed it
         # whole (one gather and attention after selection is faster there).
@@ -383,27 +424,11 @@ def select_topk_indices(
         branches = [lambda: select_width(score_width)]
         branch = jnp.int32(0)
     else:
-        # Score only the batch's live keys while one resident K tile covers
-        # them, in 16,384-key steps; longer batches score the full width.
-        # Scoring all 524,288 columns for a 147K-token context (73,728 keys)
-        # took 8.9 ms per 2,048-row chunk, against 1.8 ms for 57,344 keys in
-        # one tile. The step is a run-time scalar of one resident program: a
-        # program per width multiplied the indexer's compile time (prefill
-        # startup 2,920 s against 771 s with two programs on v7x-8).
-        steps = range(width, PACKED_FP8_RESIDENT_KEYS + 1, PACKED_FP8_WIDTH_STEP)
-        widths = tuple(w for w in steps if w < score_width)
-        if widths:
-            fitting = jnp.searchsorted(jnp.asarray(widths, jnp.int32), lengths.max())
-            live_width = jnp.asarray(widths, jnp.int32)[
-                jnp.minimum(fitting, len(widths) - 1)
-            ]
-            fits = fitting < len(widths)
-            narrow = functools.partial(
-                select_width, widths[-1], chunk, widths, live_width
-            )
-        else:
-            fits = lengths.max() <= width
-            narrow = functools.partial(select_width, width, chunk)
+        # A batch whose keys fit one K tile scores at that width: the scorer
+        # keeps the tile resident across a chunk's query groups and scores
+        # each group's live keys only. Longer batches score the full width.
+        fits = lengths.max() <= width
+        narrow = functools.partial(select_width, width, chunk)
         # A negative padding ID keeps the original full-width prefill tile.
         branches = [narrow, lambda: select_width(score_width, chunk)]
         branch = jnp.where(~has_padding(requests) & fits, 0, 1)

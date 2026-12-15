@@ -103,3 +103,65 @@ def test_sorted_write_matches_native(
     fused = cache.write_fp8_records(banks, records, keys, layout)
     for got, want in zip(fused, native):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+@pytest.mark.parametrize("page_size,num_banks", [(128, 1), (256, 2)])
+def test_write_packed_pages_coalesced_runs(monkeypatch, page_size, num_banks):
+    """Empty, all-invalid, skewed, multi-run, and multi-batch writes match reference."""
+    import numpy as np
+
+    from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8 import cache
+
+    rng = np.random.default_rng(43 + page_size + num_banks)
+    # > PACKED_FP8_WRITE_BATCH (128) distinct pages to exercise grid steps pid > 0.
+    pages = 160
+    slots = pages * page_size
+    stride = (cache.PAGE_ROWS * page_size + 127) // 128 + 1
+    offset = 2
+    total_rows = offset + pages * stride + 4
+    half = offset + (pages // 2) * stride
+    bank_sizes = (total_rows,) if num_banks == 1 else (half, total_rows - half)
+    prior = tuple(
+        jnp.asarray(rng.integers(-(2**31), 2**31, (n, 128), dtype=np.int32))
+        for n in bank_sizes
+    )
+    layout = cache.PackedFP8Layout(pages, stride, offset, page_size)
+
+    multi_run = np.r_[0:3, 17, max(page_size - 8, 20) : page_size]
+    extra_pages = np.arange(4, pages)
+    records = np.concatenate(
+        [
+            np.arange(0, page_size),
+            page_size + np.arange(5, page_size - 7),
+            2 * page_size + multi_run,
+            3 * page_size + np.arange(min(64, page_size)),
+            extra_pages * page_size + (extra_pages % page_size),
+            extra_pages[::2] * page_size + ((extra_pages[::2] + 1) % page_size),
+            np.array([-1, slots, -1]),
+        ]
+    ).astype(np.int32)
+    records = jnp.asarray(records[rng.permutation(records.size)])
+    keys = jnp.asarray(rng.standard_normal((records.size, 128)), jnp.bfloat16)
+
+    cases = [
+        (jnp.empty((0,), jnp.int32), jnp.empty((0, 128), jnp.bfloat16)),
+        (jnp.array([-1, slots, -1], jnp.int32), keys[:3]),
+        (records, keys),
+    ]
+    with monkeypatch.context() as mp:
+        mp.setattr(jax, "default_backend", lambda: "cpu")
+        expected = [
+            cache._write_fp8_records_native(prior, rec, k, layout) for rec, k in cases
+        ]
+    if jax.default_backend() != "tpu":
+        write = cache._write_sorted_packed_pages
+        monkeypatch.setattr(
+            cache,
+            "_write_sorted_packed_pages",
+            lambda *a, **k: write(*a, **{**k, "interpret": True}),
+        )
+        monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+    for (rec, k), want_banks in zip(cases, expected):
+        got_banks = cache._write_fp8_records_native(prior, rec, k, layout)
+        for got, want in zip(got_banks, want_banks):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))

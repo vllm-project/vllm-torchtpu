@@ -50,8 +50,7 @@ def paged_mqa_key_tile(width: int, page_size: int, cap: int) -> int:
     """Balance tiles at the device MXU-column granularity."""
     info = pltpu.get_tpu_info()
     # TPU v7 dense_logits_v2 packs 4-fragment K groups (_GROUP = 4); align tiles
-    # to 4 * mxu_column_size (1024) so non-1024-aligned widths such as 98,832
-    # stay on dense_logits_v2 instead of falling back to the generic v1 scorer.
+    # to 4 * mxu_column_size (1024) for non-1024-aligned widths such as 98,832.
     granularity = (
         4 * info.mxu_column_size if info.generation == 7 else info.mxu_column_size
     )
@@ -63,25 +62,6 @@ def paged_mqa_key_tile(width: int, page_size: int, cap: int) -> int:
     tiles = max(1, (width + cap - 1) // cap)
     tile = (width + tiles * alignment - 1) // (tiles * alignment) * alignment
     return max(min(cap, PACKED_FP8_DENSE_MIN_KEY_TILE), tile)
-
-
-# A prefill chunk scores up to this many keys against one resident K tile,
-# double-buffered. On v7x a 256-row tile of 73,728 live keys scores in 244 us
-# at width 81,920, against 320 us for two 65,536-key tiles reloaded per query
-# group; in the full prefill indexer the reloads cost 7.2 ms per 2,048 rows.
-PACKED_FP8_RESIDENT_KEYS = 98304
-
-# Prefill width branches grow in 16,384-key steps up to the resident limit,
-# then double up to the full score width.
-PACKED_FP8_WIDTH_STEP = 16384
-
-
-def dense_key_tile(width: int, page_size: int, resident: bool) -> int:
-    """K tile for dense scoring; one tile covers the width when it can stay."""
-    cap = PACKED_FP8_MQA_CONFIG.key_tile
-    if resident and width <= PACKED_FP8_RESIDENT_KEYS:
-        cap = PACKED_FP8_RESIDENT_KEYS
-    return paged_mqa_key_tile(width, page_size, cap)
 
 
 def paged_mqa_query_tile(query_size: int, heads: int) -> int:
@@ -97,9 +77,24 @@ def indexer_query_rows(tokens: int, query_tile: int) -> int:
     sc = pltpu.get_tpu_info().sparse_core
     if sc is None:
         return tokens
-    wave = math.lcm(query_tile, sc.num_cores * sc.num_subcores)
+    sc_width = sc.num_cores * sc.num_subcores
+    wave = math.lcm(query_tile, sc_width)
     chunk = math.gcd(tokens, wave)
-    return chunk if chunk % query_tile == 0 else tokens
+    if chunk % query_tile == 0:
+        # Split a single multi-wave batch (e.g. 48 or 96) in half so TC and SC
+        # overlap without splitting query tiles or underfilling a single core.
+        if chunk == tokens and chunk > sc_width and chunk % (2 * query_tile) == 0:
+            return chunk // 2
+        return chunk
+    # SC-wave-aligned batches not divisible by query_tile (e.g. 64, 128, 256)
+    # still overlap TC and SC on whole waves with bounded unroll count.
+    if tokens % sc_width == 0 and tokens >= 2 * sc_width:
+        waves = tokens // sc_width
+        for tiles in (4, 2):
+            if waves % tiles == 0 and (tiles == 2 or tokens // tiles >= 2 * sc_width):
+                return tokens // tiles
+        return sc_width
+    return tokens
 
 
 def topk_reconstruction_threshold(k: int) -> int:

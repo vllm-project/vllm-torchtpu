@@ -18,7 +18,7 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.candidates import (
     prepare_candidate_keys,
 )
-from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.dense_logits import (
+from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.dense_logits_v2 import (
     fp8_paged_mqa_logits,
 )
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
@@ -99,8 +99,8 @@ def _select(rng, counts, padding, short):
 @pytest.mark.parametrize("short", [False, True], ids=["long", "short_batch"])
 def test_ragged_requests_select_top_scores(short):
     """Requests that are not whole six-query groups, then padding rows."""
-    if jax.default_backend() != "tpu":
-        pytest.skip("Packed FP8 selection requires TPU")
+    if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
+        pytest.skip("Packed FP8 selection requires TPU v7")
     rng, padding = np.random.default_rng(11), 6
     counts = rng.integers(1, 10, 64)
     counts = counts[np.cumsum(counts) <= TOKENS - padding]
@@ -321,7 +321,7 @@ def test_pipeline_consumer_gets_each_tile_in_order(num_tiles):
 @pytest.mark.parametrize("width", [49416, 98832, 98816, 98304, 524288, 1048576])
 @pytest.mark.parametrize("page_size", [128, 256])
 def test_paged_mqa_key_tile_aligns_v7_fragment_groups(width, page_size):
-    """TPU v7 key tiles stay 1024-aligned so dense_logits_v2 does not fall back."""
+    """TPU v7 key tiles stay 1024-aligned for dense_logits_v2 4-fragment groups."""
     if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
         pytest.skip("Packed 4-fragment alignment check requires TPU v7")
     tile = paged_mqa_key_tile(width, page_size, PACKED_FP8_MQA_CONFIG.key_tile)
@@ -332,8 +332,8 @@ def test_paged_mqa_key_tile_aligns_v7_fragment_groups(width, page_size):
 @pytest.mark.parametrize("width", [49416, 524288])
 def test_short_context_prefill_bypass_and_candidate_skip(width):
     """Short prefill batches (T >= 512, batch_max <= topk) skip scoring and gather."""
-    if jax.default_backend() != "tpu":
-        pytest.skip("Packed FP8 selection requires TPU")
+    if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
+        pytest.skip("Packed FP8 selection requires TPU v7")
     tokens, page_size, count, block = 512, 256, 2048, 8
     layout = PackedFP8Layout(8, page_size=page_size)
     layout_args = (layout.pages, layout.page_stride, layout.page_offset, page_size)
@@ -407,8 +407,8 @@ def test_short_context_prefill_bypass_and_candidate_skip(width):
 
 def test_publish_prefill_uses_block_topk_without_conditional_barrier():
     """Publishing layers (L20) use block_topk on prefill without kConditional."""
-    if jax.default_backend() != "tpu":
-        pytest.skip("Packed FP8 selection requires TPU")
+    if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
+        pytest.skip("Packed FP8 selection requires TPU v7")
     tokens, width, page_size, count, block = 512, 524288, 256, 2048, 8
     num_pages = 32
     layout = PackedFP8Layout(num_pages, page_size=page_size)
@@ -545,11 +545,13 @@ def test_prefill_and_decode_dispatch_and_reference_parity(tokens, score_width, m
         )[0]
     )
     lowered_text = select_fn.lower().as_text()
+    assert "fp8_paged_mqa_logits_dense_v2" in lowered_text
     if tokens == 192:
-        assert "fp8_paged_mqa_logits_dense_v2" in lowered_text
         assert lowered_text.count("stablehlo.case") == 0
     else:
         assert lowered_text.count("stablehlo.case") == 1
+    assert 'kernel_name = "block_topk"' in lowered_text
+    assert 'kernel_name = "streaming_topk"' not in lowered_text
     selected = np.asarray(select_fn())
 
     ref_width = max_len
@@ -578,3 +580,77 @@ def test_prefill_and_decode_dispatch_and_reference_parity(tokens, score_width, m
         kth = np.sort(scores[row, : lengths_np[row]])[-TOPK]
         tolerance = 2e-2 * np.abs(scores[row, : lengths_np[row]]).max()
         assert scores[row, ids].min() >= kth - tolerance
+
+
+@pytest.mark.parametrize("tokens,actual_len", [(192, (1 << 20) - 1), (512, 800_000)])
+def test_wide_dense_non_publishing_block_topk(tokens, actual_len):
+    """1M non-publishing decode & prefill-chunked paths route through block_topk."""
+    if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
+        pytest.skip("Wide v7 block_topk route check requires TPU v7")
+    score_width, k, page_size = 1 << 20, 2048, 256
+    layout = PackedFP8Layout(2, page_size=page_size)
+    layout_args = (layout.pages, layout.page_stride, layout.page_offset, page_size)
+    # Page 0: zeros (score 0); Page 1: ones (strictly positive score).
+    keys = jnp.concatenate(
+        (
+            jnp.zeros((page_size, 128), jnp.bfloat16),
+            jnp.ones((page_size, 128), jnp.bfloat16),
+        )
+    )
+    pool = _pack(keys, layout)
+    is_decode = tokens == 192
+    num_reqs = tokens // 6 if is_decode else 1
+    requests = (
+        jnp.repeat(jnp.arange(num_reqs, dtype=jnp.int32), 6)
+        if is_decode
+        else jnp.zeros((tokens,), jnp.int32)
+    )
+    offsets = (
+        jnp.arange(num_reqs + 1, dtype=jnp.int32) * 6
+        if is_decode
+        else jnp.array([0, tokens], dtype=jnp.int32)
+    )
+    lengths = (
+        jnp.full((tokens,), actual_len, dtype=jnp.int32)
+        if is_decode
+        else jnp.arange(actual_len - tokens + 1, actual_len + 1, dtype=jnp.int32)
+    )
+    # Plant exactly k / page_size = 8 positive pages past 65,536 (wide branch).
+    last_pg = int(lengths.min()) // page_size - 1
+    hot = np.array(
+        [1, 17, 260, 300, last_pg - 3, last_pg - 2, last_pg - 1, last_pg], np.int32
+    )
+    table = np.zeros((num_reqs, score_width // page_size), dtype=np.int32)
+    table[:, hot] = 1
+    q = jnp.ones((tokens, 32, 128), jnp.float8_e4m3fn)
+    weights = jnp.ones((tokens, 32), jnp.float32)
+
+    fn = jax.jit(
+        lambda: select_indices_and_blocks(
+            q,
+            (pool,),
+            jnp.asarray(table),
+            weights,
+            lengths,
+            jnp.empty((tokens, 0), jnp.int32),
+            requests,
+            lengths.max().reshape(1),
+            offsets,
+            layout_args,
+            k,
+            8,
+            False,
+            False,
+            True,
+            score_width,
+        )[0]
+    )
+    lowered_text = fn.lower().as_text()
+    assert 'kernel_name = "block_topk"' in lowered_text
+    assert 'kernel_name = "streaming_topk"' not in lowered_text
+    selected = np.asarray(fn())
+    expected = (
+        hot[:, None] * page_size + np.arange(page_size, dtype=np.int32)
+    ).reshape(-1)
+    for row in (0, tokens // 2, tokens - 1):
+        np.testing.assert_array_equal(np.sort(selected[row]), expected)
