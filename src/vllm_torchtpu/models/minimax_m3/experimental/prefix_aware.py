@@ -51,6 +51,12 @@ class SiblingHoldScheduler(PrefixAwareScheduler):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        # The EngineCore runs neither the config hook (vLLM marks the model
+        # config updated before it sends it) nor the runner setup: select
+        # the profile's settings here, before the tier's scheduler reads them.
+        from vllm_torchtpu.models.minimax_m3.experimental import hooks
+
+        hooks.configure(self.vllm_config)
         kvm = getattr(self, "kv_cache_manager", None)
         if kvm is not None and reuse_aware_eviction.enabled():
             reuse_aware_eviction.install(kvm)

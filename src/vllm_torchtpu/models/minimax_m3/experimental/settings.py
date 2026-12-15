@@ -21,9 +21,13 @@ the default. A profile changes some of them
 ``--additional-config '{"model_plan": {"profile": "<name>"}}'``); None
 there drops a setting back to its parser default.
 
-`configure(profile)` selects the profile's settings; the config hook and the
-runner setup call it in every process before the tier's model code reads a
-setting. A setting not listed takes its parser default.
+`configure(profile)` selects the profile's settings; the config hook, the
+runner setup and the tier's schedulers call it in their process before the
+tier's code reads a setting. A setting not listed takes its parser default.
+`profile_settings(profile)` returns them without selecting them, and
+`parse_bool` / `parse_int` are the parsers `envs` reads them with, so code
+that must not change the process's settings (`minimax_m3.shared_features`)
+reads a profile's values the same way.
 """
 
 from typing import overload
@@ -207,16 +211,58 @@ PROFILE_SETTINGS: dict[str, dict[str, str | None]] = {
 ACTIVE: dict[str, str] = dict(SERVED)
 
 
-def configure(profile: str) -> None:
-    """Make `profile`'s settings the active ones: `SERVED`, then the
-    profile's changes."""
-    ACTIVE.clear()
-    ACTIVE.update(SERVED)
+_TRUE_STRINGS = ("true", "1", "yes", "on")
+_FALSE_STRINGS = ("false", "0", "no", "off")
+
+
+def profile_settings(profile: str) -> dict[str, str]:
+    """`profile`'s settings: `SERVED`, then the profile's changes."""
+    values = dict(SERVED)
     for name, value in PROFILE_SETTINGS.get(profile, {}).items():
         if value is None:
-            ACTIVE.pop(name, None)
+            values.pop(name, None)
         else:
-            ACTIVE[name] = value
+            values[name] = value
+    return values
+
+
+def configure(profile: str) -> None:
+    """Make `profile`'s settings (`profile_settings`) the active ones."""
+    ACTIVE.clear()
+    ACTIVE.update(profile_settings(profile))
+
+
+def parse_bool(name: str, value: str | None, default: bool = False) -> bool:
+    """Setting `name`'s `value` as a bool: numeric strings ("0", "1"),
+    boolean strings ("true", "false") and the yes/no and on/off spellings, in
+    any case; unset or empty is `default`. Anything else raises: a misspelled
+    flag is a launch-script bug, and silently falling back to the default
+    hides it until someone wonders why the knob did nothing."""
+    if value is None or value.strip() == "":
+        return default
+    value_lower = value.strip().lower()
+    if value_lower in _TRUE_STRINGS:
+        return True
+    if value_lower in _FALSE_STRINGS:
+        return False
+    raise ValueError(
+        f"Invalid boolean value '{value}' for {name}. "
+        f"Valid options: {_TRUE_STRINGS + _FALSE_STRINGS} "
+        f"(any case)."
+    )
+
+
+def parse_int(name: str, value: str | None, default: int) -> int:
+    """Setting `name`'s `value` as an int; unset or empty is `default`. An
+    unparseable value raises rather than falling back, as in `parse_bool`."""
+    if value is None or value.strip() == "":
+        return default
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid value '{value}' for {name}: must be an integer."
+        ) from exc
 
 
 @overload

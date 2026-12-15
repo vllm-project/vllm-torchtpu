@@ -77,8 +77,6 @@ def env_with_choices(
     return _get_validated_env
 
 
-_TRUE_STRINGS = ("true", "1", "yes", "on")
-_FALSE_STRINGS = ("false", "0", "no", "off")
 DEFAULT_INDEXER_KV_CACHE_MODE = "sal"
 
 
@@ -91,20 +89,7 @@ def env_bool(env_name: str, default: bool = False) -> Callable[[], bool]:
     """
 
     def _get_bool_env() -> bool:
-        value = _setting(env_name)
-        if value is None or value.strip() == "":
-            return default
-
-        value_lower = value.strip().lower()
-        if value_lower in _TRUE_STRINGS:
-            return True
-        if value_lower in _FALSE_STRINGS:
-            return False
-        raise ValueError(
-            f"Invalid boolean value '{value}' for {env_name}. "
-            f"Valid options: {_TRUE_STRINGS + _FALSE_STRINGS} "
-            f"(any case)."
-        )
+        return settings.parse_bool(env_name, _setting(env_name), default)
 
     return _get_bool_env
 
@@ -114,15 +99,7 @@ def env_int(env_name: str, default: int) -> Callable[[], int]:
     falling back, for the same reason as ``env_bool``."""
 
     def _get_int_env() -> int:
-        value = _setting(env_name)
-        if value is None or value.strip() == "":
-            return default
-        try:
-            return int(value)
-        except ValueError as exc:
-            raise ValueError(
-                f"Invalid value '{value}' for {env_name}: must be an integer."
-            ) from exc
+        return settings.parse_int(env_name, _setting(env_name), default)
 
     return _get_int_env
 

@@ -46,7 +46,7 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from vllm_torchtpu.compilation import tpu_compiler
-from vllm_torchtpu.models.minimax_m3.experimental import envs, settings
+from vllm_torchtpu.models.minimax_m3.experimental import envs, hooks, settings
 from vllm_torchtpu.models.minimax_m3.experimental import (
     prefill_spacing_scheduler as pss,
 )
@@ -85,6 +85,8 @@ def _build(
     max_num_batched_tokens: int = 64,
     long_prefill_token_threshold: int = 0,
 ):
+    # Keep this test's settings: the scheduler would select the profile's.
+    monkeypatch.setattr(hooks, "configure", lambda _vllm_config: None)
     monkeypatch.setitem(settings.ACTIVE, "VLLM_TPU_PREFILL_SRPT", "1" if srpt else "0")
     monkeypatch.setitem(
         settings.ACTIVE, "VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S", str(aging)

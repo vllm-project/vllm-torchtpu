@@ -21,8 +21,8 @@ import pytest
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
 
+from vllm_torchtpu.models.minimax_m3.experimental import hooks, settings
 from vllm_torchtpu.models.minimax_m3.experimental import reuse_aware_eviction as rae
-from vllm_torchtpu.models.minimax_m3.experimental import settings
 
 BS = 16
 
@@ -59,6 +59,9 @@ class FakeManager:
 
 
 def _env(monkeypatch, decode_first=False, hits=0, frac=0.3):
+    # Keep this test's settings: SiblingHoldScheduler would select the
+    # profile's.
+    monkeypatch.setattr(hooks, "configure", lambda _vllm_config: None)
     monkeypatch.setitem(
         settings.ACTIVE, "VLLM_TPU_EVICT_DECODE_FIRST", "1" if decode_first else "0"
     )
@@ -287,3 +290,29 @@ def test_sibling_hold_scheduler_installs_segmented_queue(monkeypatch):
             SiblingHoldScheduler()
         queue = m.block_pool.free_block_queue
         assert isinstance(queue, rae.SegmentedFreeBlockQueue) == on
+
+
+def test_sibling_hold_scheduler_selects_the_profiles_settings():
+    """The EngineCore runs no config hook and no runner setup, so the
+    scheduler selects the settings of the profile its config names before
+    it reads them."""
+    from unittest.mock import patch
+
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+
+    from vllm_torchtpu.models.minimax_m3.experimental.prefix_aware import (
+        SiblingHoldScheduler,
+    )
+
+    config = SimpleNamespace(additional_config={"model_plan": {"profile": "agentx-c4"}})
+
+    def base_init(self, *a, **kw):
+        self.kv_cache_manager = None
+        self.connector = None
+        self.vllm_config = config
+
+    assert settings.ACTIVE == {}
+    with patch.object(AsyncScheduler, "__init__", base_init):
+        SiblingHoldScheduler()
+    assert settings.profile_settings("agentx-c4") == settings.ACTIVE
+    assert settings.ACTIVE != settings.SERVED
