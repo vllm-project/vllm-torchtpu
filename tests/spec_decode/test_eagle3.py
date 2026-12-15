@@ -2539,3 +2539,28 @@ def test_loop_padding_scope_marks_rows_past_num_reqs():
             assert token_padding._padding_state is runner_state
     finally:
         token_padding.set_padding_state(None)
+
+
+def test_async_seed_region_step0_padding_keeps_only_seed_rows():
+    """The async seed region's step-0 padding mask holds every row but each
+    active request's seed row (the end of its accepted prefix)."""
+    # Two requests of 4 verify rows each (rows 0-3, 4-7), a third request
+    # slot past num_reqs; request 0 rejected 2 drafts, request 1 none.
+    input_ids = torch.arange(8, dtype=torch.int32)
+    next_tokens = torch.tensor(
+        [[11, -1, -1, -1], [21, 22, 23, 24], [0, -1, -1, -1]], dtype=torch.int32
+    )
+    draft_lengths = torch.tensor([3, 3, 0], dtype=torch.int32)
+    query_start_loc = torch.tensor([0, 4, 8, 8], dtype=torch.int32)
+    num_reqs = torch.tensor([2], dtype=torch.int32)
+    _, gather, rejected, padding = Eagle3Proposer._draft_async_prepare_and_seed_impl(
+        input_ids, next_tokens, draft_lengths, query_start_loc, num_reqs, 4, 3, 16
+    )
+    assert gather[:2].tolist() == [0, 7]
+    assert rejected[:2].tolist() == [3, 0]
+    assert padding.shape == (16,)
+    assert (~padding).nonzero().flatten().tolist() == [0, 7]
+    _, _, _, none = Eagle3Proposer._draft_async_prepare_and_seed_impl(
+        input_ids, next_tokens, draft_lengths, query_start_loc, num_reqs, 4, 3, 0
+    )
+    assert none.numel() == 0

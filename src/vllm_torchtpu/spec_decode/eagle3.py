@@ -263,6 +263,11 @@ class Eagle3Proposer:
         # The loop steps' own token padding mask (see _loop_padding_scope);
         # created on first use, after the runner arms its own.
         self._loop_padding_state: token_padding.TokenPaddingState | None = None
+        # Step 0's token padding mask from the async seed region, set by
+        # _prepare_draft_inputs for the step-0 forward that follows it.
+        self._step0_padding: torch.Tensor | None = None
+        # Lazily resolved by _draft_moe_skips_by_weights after arming.
+        self._draft_moe_skips_by_weights_cache: bool | None = None
         self._mtp_pass2_model: torch.nn.Module | None = None
         self._mtp_pass2_model_warm = False
         # The gate it runs under: the flag, raised above the largest loop
@@ -828,6 +833,48 @@ class Eagle3Proposer:
             self._loop_padding_state = state
         state.update(num_reqs, num_tokens)
         return token_padding.use_padding_state(state)
+
+    def _step0_padding_scope(self) -> contextlib.AbstractContextManager:
+        """Mark every row of the coming step-0 forward but the requests' seed
+        rows as padding, when the async seed region built that mask.
+
+        Step 0 runs over every verified token of a request, but only the row
+        at the end of its accepted prefix is read after it; the other rows
+        need only their KV writes, which come before the MoE. Consumes the
+        mask: a later step 0 gets it only from its own seed region.
+        """
+        mask, self._step0_padding = self._step0_padding, None
+        if (
+            mask is None
+            or self.runner._dp_lockstep_enabled()
+            or not self._draft_moe_skips_by_weights()
+        ):
+            return contextlib.nullcontext()
+        return token_padding.use_padding_state(
+            token_padding.TokenPaddingState(local_padding_mask=mask)
+        )
+
+    def _draft_moe_skips_by_weights(self) -> bool:
+        """Whether every MoE layer of the draft skips a padded row by its zeroed
+        routing weights. The armed TP decode ops instead read a valid-row count
+        off the mask and keep the rows before it, so a mask with padding
+        between valid rows (step 0's) must not reach them."""
+        if self._draft_moe_skips_by_weights_cache is None:
+            from vllm_torchtpu.layers.adapter.moe_tp_decode import (
+                moe_tp_decode_supported,
+            )
+            from vllm_torchtpu.layers.adapter.moe_tp_decode_nvfp4 import (
+                moe_tp_decode_nvfp4_supported,
+            )
+
+            assert self.draft_model is not None
+            self._draft_moe_skips_by_weights_cache = not any(
+                moe_tp_decode_supported(qm) or moe_tp_decode_nvfp4_supported(qm)
+                for qm in (
+                    getattr(m, "quant_method", None) for m in self.draft_model.modules()
+                )
+            )
+        return self._draft_moe_skips_by_weights_cache
 
     def _run_mtp_fused_loop(
         self,
@@ -2282,7 +2329,8 @@ class Eagle3Proposer:
         num_reqs_dev: torch.Tensor,
         p: int,
         pad_rejected_to: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        mask_len: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         T = input_ids.shape[0]
         R = next_tokens.shape[0]
         req_idx = torch.arange(R, dtype=torch.int32, device=input_ids.device)
@@ -2327,7 +2375,16 @@ class Eagle3Proposer:
             num_rejected_out = torch.nn.functional.pad(
                 num_rejected_r, (0, pad_rejected_to - R)
             )
-        return seeded_input_ids, gather_indices, num_rejected_out
+        # Step 0's token padding mask (mask_len rows, 0 for none): every row
+        # but the requests' seed rows. Only those rows' outputs are read (the
+        # carries and the step-0 head gather them); KV is written before the
+        # MoE, which is all the mask skips.
+        keep = torch.zeros(mask_len + 1, dtype=torch.bool, device=input_ids.device)
+        if mask_len:
+            keep_idx = torch.where(active, lti_r, mask_len)
+            keep = keep.index_put((keep_idx,), torch.ones_like(active))
+        step0_padding = ~keep[:mask_len]
+        return seeded_input_ids, gather_indices, num_rejected_out, step0_padding
 
     @_static_shape_args
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
@@ -2340,7 +2397,8 @@ class Eagle3Proposer:
         num_reqs_dev: torch.Tensor,
         p: int,
         pad_rejected_to: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        mask_len: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         return self._draft_async_prepare_and_seed_impl(
             input_ids,
             next_tokens,
@@ -2349,6 +2407,7 @@ class Eagle3Proposer:
             num_reqs_dev,
             p,
             pad_rejected_to,
+            mask_len,
         )
 
     def _draft_async_prepare_and_seed(
@@ -2360,7 +2419,14 @@ class Eagle3Proposer:
         num_reqs_dev: torch.Tensor,
         p: int,
         pad_rejected_to: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The seeded first-pass inputs, the gather index, the rejected
+        counts, and step 0's token padding mask (empty when the runner keeps
+        none)."""
+        runner_state = getattr(self.runner, "_token_padding_state", None)
+        mask_len = (
+            0 if runner_state is None else runner_state.local_padding_mask.shape[0]
+        )
         if input_ids.device.type == "tpu" and not getattr(
             self.runner, "enforce_eager", False
         ):
@@ -2372,6 +2438,7 @@ class Eagle3Proposer:
                 num_reqs_dev,
                 p,
                 pad_rejected_to,
+                mask_len,
             )
         return self._draft_async_prepare_and_seed_impl(
             input_ids,
@@ -2381,6 +2448,7 @@ class Eagle3Proposer:
             num_reqs_dev,
             p,
             pad_rejected_to,
+            mask_len,
         )
 
     @_static_shape_args
@@ -2608,16 +2676,17 @@ class Eagle3Proposer:
                             [self._draft_propose_token(last_hidden_carry)]
                         )
                 continue
-            last_hidden, hidden = self._forward_draft(
-                chunk=chunk,
-                input_ids=input_ids,
-                positions=positions,
-                target_hidden_states=target_hidden_states,
-                step_idx=0,
-                seq_lens_delta=0,
-                num_rejected_np=rejected_np_per_chunk[ci],
-                num_tokens_padded=input_ids.shape[0],
-            )
+            with self._step0_padding_scope():
+                last_hidden, hidden = self._forward_draft(
+                    chunk=chunk,
+                    input_ids=input_ids,
+                    positions=positions,
+                    target_hidden_states=target_hidden_states,
+                    step_idx=0,
+                    seq_lens_delta=0,
+                    num_rejected_np=rejected_np_per_chunk[ci],
+                    num_tokens_padded=input_ids.shape[0],
+                )
             # [p, h] / [p] carries + first-pass draft token, computed in compiled
             # regions (the three gathers, then lm-head+argmax) so torch-tpu's
             # eager DEFER_AND_FUSE path can't fuse them into per-context programs.
@@ -3073,6 +3142,7 @@ class Eagle3Proposer:
         runner = self.runner
         num_reqs = chunk.num_reqs
         start = chunk.start_index
+        self._step0_padding = None
 
         query_start_loc_np = chunk.query_start_loc_np[: num_reqs + 1]
         orig_num_tokens_per_req = query_start_loc_np[1:] - query_start_loc_np[:-1]
@@ -3134,7 +3204,7 @@ class Eagle3Proposer:
             p = self._loop_bucket(num_reqs)
             rej_len = pad_rejected_to if pad_rejected_to is not None else num_reqs
             num_reqs_dev = self._get_int32_scalar(num_reqs, runner.device)
-            draft_input_ids, gather_indices, num_rejected_out = (
+            draft_input_ids, gather_indices, num_rejected_out, step0_padding = (
                 self._draft_async_prepare_and_seed(
                     chunk.input_ids,
                     next_tokens_device,
@@ -3152,6 +3222,12 @@ class Eagle3Proposer:
                     num_valid_gathers=num_reqs,
                 )
             )
+            if step0_padding.numel() and (
+                getattr(chunk.sequence_layout_plan, "descriptor", None)
+                == DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
+            ):
+                # Its rows are the chunk's unlocalized token rows.
+                self._step0_padding = step0_padding
             return (
                 draft_input_ids,
                 chunk.position_ids,
@@ -3887,7 +3963,7 @@ class Eagle3Proposer:
                             ids = torch.zeros(T, dtype=torch.int32).to(runner.device)
                             for p in p_set:
                                 for rej_len in rej_targets:
-                                    s_ids, g_idx, r_out = (
+                                    s_ids, g_idx, r_out, pad_mask = (
                                         self._draft_async_prepare_and_seed(
                                             ids,
                                             nt,
@@ -3898,7 +3974,7 @@ class Eagle3Proposer:
                                             rej_len,
                                         )
                                     )
-                                    synchronize_tensors([s_ids, g_idx, r_out])
+                                    synchronize_tensors([s_ids, g_idx, r_out, pad_mask])
 
     def _precompile_draft_gather_rows(self) -> None:
         """Warm the two-pass step 0's pass-2 input gather on every (T, p) it
