@@ -64,7 +64,7 @@ def _scoped_heads(monkeypatch, hs, w, logits_indices, target, bonus, fault=None)
 
     monkeypatch.setattr(tpu_runner, "_tp_all_to_all", all_to_all)
     monkeypatch.setattr(
-        tpu_runner, "_row_gather_op", lambda: lambda x, idx: x.index_select(0, idx)
+        tpu_runner, "_ROW_GATHER_OP", lambda x, idx: x.index_select(0, idx)
     )
     monkeypatch.setattr(
         vllm.distributed, "get_tp_group", lambda: types.SimpleNamespace(world_size=TP)
@@ -131,6 +131,39 @@ def test_head_fault_is_caught(monkeypatch):
     ref = (hs @ w).index_select(0, bonus)[:1]
     outs = _scoped_heads(monkeypatch, hs, w, logits_indices, target, bonus, fault="src")
     assert not torch.equal(outs[0][1], ref)
+
+
+def test_head_traces_fullgraph_with_the_armed_gather(monkeypatch):
+    """The head's row gather is the op `_arm_row_gather` built eagerly: Dynamo
+    traces the body in one graph (it cannot build a jax_op while tracing)."""
+    tpu_runner._arm_row_gather()
+    monkeypatch.setattr(tpu_runner, "_tp_all_to_all", lambda x: x)
+    group = types.SimpleNamespace(world_size=TP)
+    monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: group)
+    graphs = []
+
+    def capture(gm, inputs):
+        graphs.append(gm)
+        return lambda *args: (torch.zeros(4, 128), torch.zeros(1, 128))
+
+    w = torch.randn(64, 128)
+    model = types.SimpleNamespace(
+        compute_logits_shard=lambda h: (h @ w)[:, :16],
+        logits_processor=types.SimpleNamespace(org_vocab_size=128),
+    )
+    target, bonus = _verify_indices(4, 8, 7, 32)
+    head = torch.compile(
+        _body(TPUModelRunner.compute_verify_logit_rows), backend=capture, fullgraph=True
+    )
+    head(
+        types.SimpleNamespace(model=model),
+        torch.randn(32, 64),
+        torch.arange(32, dtype=torch.int32),
+        target,
+        bonus,
+    )
+    ops = [n.target for n in graphs[0].graph.nodes if n.op == "call_function"]
+    assert torch.ops.pallas.row_gather_in_bounds.default in ops
 
 
 def _keyed_batch(seed, vocab=384):
@@ -225,3 +258,22 @@ def test_keyed_verify_bonus_block_fault_is_caught(monkeypatch):
         outs = _scoped_verify(monkeypatch, batch, fault="bonus")
         caught |= any(not torch.equal(o, expected) for o, _ in outs)
     assert caught
+
+
+def test_keyed_verify_on_row_blocks_traces_fullgraph(monkeypatch):
+    """The rows_scoped keyed verify traces in one graph and runs as eager."""
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+    monkeypatch.setattr(
+        pallas_all_reduce, "tp_all_gather", lambda x, dim=0: torch.cat([x] * TP, dim)
+    )
+    batch = _keyed_batch(0)
+    batch["target_logits"] = batch["target_logits"][:4]
+    batch["bonus_logits"] = batch["bonus_logits"][:2]
+    args = dict(
+        batch, row_split_rank=torch.tensor([0], dtype=torch.int32), row_split_tp=TP
+    )
+    eager = rs._random_rejection_sample_keyed_impl(**args, rows_scoped=True)
+    compiled = torch.compile(
+        rs._random_rejection_sample_keyed_impl, backend="eager", fullgraph=True
+    )(**args, rows_scoped=True)
+    assert all(torch.equal(a, b) for a, b in zip(eager, compiled))

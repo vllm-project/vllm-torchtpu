@@ -552,10 +552,18 @@ def _spec_row_gather_op():
     return op
 
 
-@functools.cache
-def _row_gather_op():
-    """``x[idx]`` as one JAX op with in-bounds row indices, as
-    `_spec_row_gather_op` (TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS)."""
+# Built by `_arm_row_gather` (TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS), eagerly: Dynamo
+# cannot build a jax_op inside a traced function, and it traces through a
+# functools.cache wrapper rather than reading its cache.
+_ROW_GATHER_OP = None
+
+
+def _arm_row_gather() -> None:
+    """Build ``x[idx]`` as one JAX op with in-bounds row indices, as
+    `_spec_row_gather_op` (idempotent)."""
+    global _ROW_GATHER_OP
+    if _ROW_GATHER_OP is not None:
+        return
     from torch_tpu._internal import pallas
 
     def _gather(x: jax.Array, idx: jax.Array) -> jax.Array:
@@ -563,7 +571,7 @@ def _row_gather_op():
 
     op = pallas.jax_op("pallas::row_gather_in_bounds", _gather)
     op.register_fake(lambda x, idx: x.new_empty((idx.shape[0], *x.shape[1:])))
-    return op
+    _ROW_GATHER_OP = op
 
 
 def _pp_step[**P, R](
@@ -6737,7 +6745,7 @@ class TPUModelRunner(GPUModelRunner):
                 "[rows, vocab] block with one dynamic slice."
             )
         if envs.TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS:
-            _row_gather_op()  # built eagerly: Dynamo cannot build a jax_op
+            _arm_row_gather()
         if envs.TPU_SPEC_GATHER_IN_BOUNDS:
             _spec_row_gather_op()  # built eagerly: Dynamo cannot build a jax_op
             logger.info(
@@ -10869,9 +10877,10 @@ class TPUModelRunner(GPUModelRunner):
             dim=1,
         )
         rows = per_rank + bonus_per_rank
+        assert _ROW_GATHER_OP is not None, "armed in load_model"
         # Row block d goes to rank d; block r of the result is rank r's shard.
         recv = _tp_all_to_all(
-            _row_gather_op()(shard, picks.reshape(-1)).view(tp, rows, shard.shape[1])
+            _ROW_GATHER_OP(shard, picks.reshape(-1)).view(tp, rows, shard.shape[1])
         )
         logits = recv.permute(1, 0, 2).reshape(rows, tp * shard.shape[1])
         logits = logits[:, : self.model.logits_processor.org_vocab_size]

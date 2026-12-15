@@ -1040,6 +1040,8 @@ def _verify_rows_block(
             raise ValueError("rows_scoped target_logits must hold one row block")
         logits = target_logits
     else:
+        if target_logits.shape[0] != draft_token_ids.shape[0]:
+            raise ValueError("target_logits must hold every verify row")
         logits = _rank_vocab_rows(target_logits, rank, per_rank)
     draft = _rank_rows(draft_token_ids, rank, per_rank)
     temps = _rank_rows(temperatures, rank, per_rank)
