@@ -1388,12 +1388,7 @@ def _build_fused_ep_moe_kernel(
                 def issue_block(i, _):
                     """Fetch eight token rows of block i by their numbers."""
                     for r in range(ROWBLK):
-                        source_row = i * ROWBLK + r
-                        if interleave_inputs:
-                            source_row = jnp.minimum(
-                                source_row, live_blocks * ROWBLK - 1
-                            )
-                        token = gather_smem[gather_offset + source_row]
+                        token = gather_smem[gather_offset + i * ROWBLK + r]
                         pltpu.make_async_copy(
                             lhs_hbm.at[token],
                             lhs_vm.at[slot, i * ROWBLK + r],
@@ -1401,12 +1396,7 @@ def _build_fused_ep_moe_kernel(
                         ).start()
                     return _
 
-                lax.fori_loop(
-                    0,
-                    tile_blocks if interleave_inputs else live_blocks,
-                    issue_block,
-                    jnp.int32(0),
-                )
+                lax.fori_loop(0, live_blocks, issue_block, jnp.int32(0))
 
             @pl.when(gather_slot == 0)
             def _():
@@ -1761,7 +1751,7 @@ def _build_fused_ep_moe_kernel(
 
                 # Consume the current input. The three-slot stream issues i+2
                 # during down; the legacy path below issues i+1 at tile head.
-                lhs_ready_tile(tile_m if interleave_inputs else live_rows, input_slot)
+                lhs_ready_tile(live_rows, input_slot)
                 other_parity = jnp.int32(1) - parity
 
                 if interleave_inputs:
@@ -1823,21 +1813,27 @@ def _build_fused_ep_moe_kernel(
                     wait_gather_window(copy_base, copy_slot)
 
                 def issue_input_chunk(column):
-                    # Static slices, no runtime branch/fori_loop in the DMA path.
-                    # Source groups occupy the first tile_m // 16 columns. Final LLO
-                    # must confirm their issue positions and available runway.
+                    # Static slices, no fori_loop in the DMA path. Source groups
+                    # occupy the first tile_m // 16 columns. Only the tile's live
+                    # rows are fetched: the rows past them feed matmul rows that
+                    # are never committed, and a decode tile has a few live rows.
                     if column < tile_m // 16:
                         for r in range(16):
                             dst_row = column * 16 + r
-                            src_row = jnp.minimum(jnp.int32(dst_row), copy_rows - 1)
-                            token = token_gather_sm[
-                                copy_slot * gather_window_rows + copy_offset + src_row
-                            ]
-                            pltpu.make_async_copy(
-                                lhs_hbm.at[token],
-                                lhs_vm.at[copy_input_slot, dst_row],
-                                lhs_sems.at[copy_input_slot],
-                            ).start()
+
+                            @pl.when(dst_row < copy_rows)
+                            def _(dst_row=dst_row):
+                                token = token_gather_sm[
+                                    copy_slot * gather_window_rows
+                                    + copy_offset
+                                    + dst_row
+                                ]
+                                pltpu.make_async_copy(
+                                    lhs_hbm.at[token],
+                                    lhs_vm.at[copy_input_slot, dst_row],
+                                    lhs_sems.at[copy_input_slot],
+                                ).start()
+
                         if column == 0 and has_act_scale:
                             assert ls_hbm is not None and ls_vm is not None
                             pltpu.make_async_copy(
@@ -1870,7 +1866,8 @@ def _build_fused_ep_moe_kernel(
 
                     Rows past the tile's live rows are never committed, so a
                     height above them is pure waste; `height` is the smallest
-                    rung that still covers them.
+                    rung that still covers them. Those rows hold stale data
+                    (they are not fetched), so everything here stays row-local.
                     """
                     full = height == tile_m
                     if layout_rows is not None:
@@ -2292,7 +2289,10 @@ def _build_fused_ep_moe_kernel(
             @pl.when(n_visit > 0)
             def drain_last_input():
                 for j in range(2):
-                    lhs_ready_tile(tile_m, tile_plan_sm[(total_tiles + j) * 3 + 2])
+                    lhs_ready_tile(
+                        tile_plan_sm[(total_tiles + j) * 3 + 1],
+                        tile_plan_sm[(total_tiles + j) * 3 + 2],
+                    )
                 wait_gather_window(
                     tile_plan_sm[(total_tiles + 2) * 3 + 0],
                     lax.rem(carry_end[0], jnp.int32(2)),
