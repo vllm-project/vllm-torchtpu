@@ -995,7 +995,8 @@ def _kernel_v3(
     split rows ``[2 D, Bq]`` and this ref their scales ``[1, Bq]``. `prologue` runs
     in every step after step 0 issues its first page copies. `lead_only`
     (with `row_scale_ref` and `dyn_slot`, a traced bool): a full group's
-    scores are needed for the first `lead_only_rows` query rows only.
+    (with `tail_loop`, any group's) scores are needed for the first
+    `lead_only_rows` query rows only.
 
     `scale_bcast_ref` (``[2, chunk, S, 128]`` bf16, fp8 queries on folded
     pages): each step's first chunk scales its scores by its pages' slot
@@ -1004,11 +1005,12 @@ def _kernel_v3(
     the body start, they held up the first chunk's maxima, whose popped
     scores spilled meanwhile.
 
-    `tail_loop` (with `dyn_slot`): one straight-line body, for full groups;
-    a group past its request's last full group scores its live chunks in a
-    loop of one-chunk bodies. Each count's body cost the kernel's code more
-    than its time: past the instruction memory, a call re-fetches its code
-    (a 32K-bundle kernel ran 6.2 us slower after other programs' code).
+    `tail_loop` (with `dyn_slot`): one straight-line body, for full
+    groups; a group past its request's last full group, and every
+    `lead_only` group, scores its live chunks in a loop of one-chunk
+    bodies. Each count's body cost the kernel's code more than its time:
+    past the instruction memory, a call re-fetches its code (a 32K-bundle
+    kernel ran 6.2 us slower after other programs' code).
 
     `initial_pages` (SMEM ``[(R - 1) * pages_per_step]``): the page ids of the
     first ``R - 1`` work items, which step 0 copies from it instead of from
@@ -1469,13 +1471,14 @@ def _kernel_v3(
             # (Past the grid: no pages, the broadcast is never read.)
             prep_scales(next1_slot, next1_live, (step + 1) % 2, after=gate_m)
 
-    def tail_body(slot, scored):
-        """`body` for a group of `scored` (traced, below `num_chunks`) live
-        chunks: chunk 0 as `body` scores it, issuing its share of the ahead
-        group's descriptors, then the other shares (the copies' traced page
-        indices in a loop cost 0.4 us per group), then the other chunks one
-        per loop step. The next step's scale broadcasts follow the loop (no
-        `after=` ordering needed)."""
+    def tail_body(slot, scored, lead_rows=0):
+        """`body` for a group of `scored` (traced) live chunks, below
+        `num_chunks` unless `lead_rows` (the first query rows only, as
+        `score_chunk`'s): chunk 0 as `body` scores it, issuing its share of
+        the ahead group's descriptors, then the other shares (the copies'
+        traced page indices in a loop cost 0.4 us per group), then the other
+        chunks one per loop step. The next step's scale broadcasts follow
+        the loop (no `after=` ordering needed)."""
         if scale_bcast_ref is None:
             wait_pages(live, slot)
         else:
@@ -1484,13 +1487,16 @@ def _kernel_v3(
             wait_pages(next1_live, next1_slot)
 
         def score(c, carry):
-            score_chunk(slot, pl.multiple_of(c * chunk, chunk), None)
+            score_chunk(
+                slot, pl.multiple_of(c * chunk, chunk), None, lead_rows=lead_rows
+            )
             return carry
 
         score_chunk(
             slot,
             0,
             range(share),
+            lead_rows=lead_rows,
             bcast=None if scale_bcast_ref is None else scale_bcast_ref.at[step % 2],
         )
         start(
@@ -1518,13 +1524,22 @@ def _kernel_v3(
         slot = step % slots
         next_half = next_live <= pages_per_step // 2
         if tail_loop:
-            pl.when(live_chunks < num_chunks)(
-                functools.partial(tail_body, slot, live_chunks)
-            )
+            in_tail = live_chunks < num_chunks
+            if lead_only is not None:
+                # Every group of a lead tile with no follower: its rows only.
+                pl.when(lead_only)(
+                    functools.partial(
+                        tail_body, slot, live_chunks, lead_rows=lead_only_rows
+                    )
+                )
+                in_tail = in_tail & jnp.logical_not(lead_only)
+            pl.when(in_tail)(functools.partial(tail_body, slot, live_chunks))
         for i, n in enumerate(counts):
             lo = counts[i - 1] if i else (num_chunks - 1 if tail_loop else 0)
             cond = (live_chunks > lo) & (live_chunks <= n)
-            if lead_only is not None and n == num_chunks:
+            if tail_loop and lead_only is not None:
+                cond = cond & jnp.logical_not(lead_only)
+            elif lead_only is not None and n == num_chunks:
                 # Full groups of a lead tile with no follower tile score
                 # only its rows (one extra body, for the most common count).
                 pl.when(cond & lead_only)(
@@ -1611,7 +1626,8 @@ def _kernel_v3_tiles(
     rows past the last one read the buffers' zero second halves. The rows
     are split into fp8 terms once per lead tile, at its first step, for all
     of its page groups' steps. A lead tile without followers (the request's
-    last, of an odd count) scores its full page groups with its rows only."""
+    last, of an odd count) scores its full page groups (with `tail_loop`,
+    all of them) with its rows only."""
     step, num_steps = pl.program_id(0), pl.num_programs(0)
     pages_per_step = buf.shape[1]
     rows = q_buf.shape[1] // 2
