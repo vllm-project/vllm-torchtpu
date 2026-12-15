@@ -11,6 +11,5 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Kernels the Qwen3.5 model rules run: the fused q/k norm + rope + gate and the
-GDN gated norm + FP8 quantization, with their custom-op bridges and the rule
-that says where they run."""
+"""Qwen3.5-only Pallas kernels. Their torch custom-op bridges are in ``ops/``
+and the rules that turn them on in ``hooks.py``."""

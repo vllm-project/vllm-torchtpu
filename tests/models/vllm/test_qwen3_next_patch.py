@@ -33,12 +33,12 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.models import qwen3_5, qwen3_5_mtp, qwen3_next, qwen3_next_mtp
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu import tpu_info
 from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
     WEIGHT_FLIPPED_ATTR,
 )
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
-from vllm_torchtpu.models.qwen3_5 import hooks as qwen3_5_hooks
 from vllm_torchtpu.models.vllm import qwen3_next_patch as patch_mod
 from vllm_torchtpu.models.vllm.qwen3_5_mtp import UPSTREAM_PREDICTOR_FORWARD
 from vllm_torchtpu.models.vllm.qwen3_next_patch import (
@@ -64,8 +64,8 @@ from vllm_torchtpu.models.vllm.qwen3_next_patch import (
 # installs its own copy over upstream's.
 UNPATCHED_QWEN3_5_MTP_FORWARD = qwen3_5_mtp.Qwen3_5MultiTokenPredictor.forward
 
-# The patched copies track vLLM v0.33.0 (pyproject.toml pin).
-PINNED_VLLM_VERSION = "0.33.0"
+# The patched copies track vLLM v0.34.0 (pyproject.toml pin).
+PINNED_VLLM_VERSION = "0.34.0"
 PINNED_DECODER_LAYER_HASH = (
     "359c047f120f585e0c519a3bc438f037f996f4d48c7b64495dadddc59a709b4a"
 )
@@ -127,21 +127,25 @@ def restore_forwards(monkeypatch):
 _SHAPE_397B = {"num_experts": 512, "hidden_size": 4096, "num_hidden_layers": 60}
 _SHAPE_35B = {"num_experts": 256, "hidden_size": 2048, "num_hidden_layers": 40}
 QWEN3_5 = SimpleNamespace(
+    architecture="Qwen3_5MoeForConditionalGeneration",
     architectures=["Qwen3_5MoeForConditionalGeneration"],
     hf_text_config=SimpleNamespace(**_SHAPE_397B),
 )
 QWEN3_5_35B = SimpleNamespace(
+    architecture="Qwen3_5MoeForConditionalGeneration",
     architectures=["Qwen3_5MoeForConditionalGeneration"],
     hf_text_config=SimpleNamespace(**_SHAPE_35B),
 )
-QWEN3_NEXT = SimpleNamespace(architectures=["Qwen3NextForCausalLM"])
+QWEN3_NEXT = SimpleNamespace(
+    architecture="Qwen3NextForCausalLM", architectures=["Qwen3NextForCausalLM"]
+)
 
 
 @pytest.fixture(autouse=True)
 def _tpu7x(monkeypatch):
     """The validation entries' record runs were on TPU7x; a test that needs
     another device overrides it."""
-    monkeypatch.setattr(qwen3_5_hooks, "_chip_family", lambda: "7x")
+    monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: "tpu7x-8")
 
 
 @pytest.fixture
@@ -803,7 +807,9 @@ def test_other_models_keep_the_entry_chunk_forwards(
     restore_forwards.setattr(patch_mod.linear_common, "prebuild_prequant_ops", prebuild)
     restore_forwards.setattr(patch_mod, "_prebuild_norm_ops", prebuild)
 
-    model_config = SimpleNamespace(architectures=[architecture])
+    model_config = SimpleNamespace(
+        architecture=architecture, architectures=[architecture]
+    )
     assert maybe_patch_qwen3_next(model_config) is None
     v6_install.assert_not_called()
     prebuild.assert_not_called()
@@ -821,7 +827,12 @@ def test_other_models_keep_the_entry_chunk_forwards(
 @pytest.mark.parametrize("sequence_parallel", [False, True])
 @pytest.mark.parametrize(
     "case, chip",
-    [("35b", "7x"), ("397b", "v6e"), ("397b", None), ("397b-60-to-40-layers", "7x")],
+    [
+        ("35b", "tpu7x-8"),
+        ("397b", "v6e-8"),
+        ("397b", None),
+        ("397b-60-to-40-layers", "tpu7x-8"),
+    ],
 )
 def test_qwen3_5_off_the_measured_model_gets_mains_behaviour(
     restore_forwards, v6_install, monkeypatch, sequence_parallel, case, chip
@@ -831,7 +842,7 @@ def test_qwen3_5_off_the_measured_model_gets_mains_behaviour(
     checkpoint shape) is not a target: no FP8 fusion, no row gating, no FP8
     gather ops, both drafter forwards unchanged, and main's forwards (the
     model-entry SP forwards only under TPU_MOE_SEQUENCE_PARALLEL=1)."""
-    monkeypatch.setattr(qwen3_5_hooks, "_chip_family", lambda: chip)
+    monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: chip)
     restore_forwards.setattr(envs, "TPU_MOE_SEQUENCE_PARALLEL", sequence_parallel)
     restore_forwards.setattr(patch_mod.sequence_parallel, "_FOLLOWS_STEP_FORM", False)
     prebuild = MagicMock()
@@ -841,6 +852,7 @@ def test_qwen3_5_off_the_measured_model_gets_mains_behaviour(
         "35b": QWEN3_5_35B,
         "397b": QWEN3_5,
         "397b-60-to-40-layers": SimpleNamespace(
+            architecture=QWEN3_5.architecture,
             architectures=QWEN3_5.architectures,
             hf_text_config=SimpleNamespace(**{**_SHAPE_397B, "num_hidden_layers": 40}),
         ),
@@ -871,8 +883,8 @@ def test_main_ci_model_never_reads_the_device(
 ):
     """The checkpoint shape is checked first, so a 35B engine never reads the
     accelerator type."""
-    chip = MagicMock(return_value="7x")
-    monkeypatch.setattr(qwen3_5_hooks, "_chip_family", chip)
+    chip = MagicMock(return_value="tpu7x-8")
+    monkeypatch.setattr(tpu_info, "get_tpu_type", chip)
     restore_forwards.setattr(envs, "TPU_MOE_SEQUENCE_PARALLEL", False)
     assert maybe_patch_qwen3_next(QWEN3_5_35B) is None
     chip.assert_not_called()
