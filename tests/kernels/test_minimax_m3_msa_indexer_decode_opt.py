@@ -13,9 +13,9 @@
 # limitations under the License.
 """TPU_MINIMAX_M3_INDEXER_DECODE_OPT items noclamp / full / counts / tail<N> /
 defer / lanes / ds / spread / pages<N> / even / oneclass / vout / half /
-loop<N> / iloop: the decode (token-major, transposed) block_scores tiles give
-the same bits as the default kernel on a folded 4-bit index cache (Pallas
-interpret mode)."""
+loop<N> / iloop / flat<N>: the decode (token-major, transposed) block_scores
+tiles give the same bits as the default kernel on a folded 4-bit index cache
+(Pallas interpret mode)."""
 
 import functools
 
@@ -222,6 +222,39 @@ def test_decode_opt_loop_rows_bound(monkeypatch):
     assert _run(monkeypatch, spec + ",loop64", args, lower=True) == _run(
         monkeypatch, spec, args, lower=True
     )
+FLAT_BASE = "noclamp,defer,lanes,ds,spread,pages256,even,oneclass,vout,half"
+
+
+@pytest.mark.parametrize("flat", ["flat8", "flat4"])
+@pytest.mark.parametrize(
+    "ctx",
+    [
+        CTX,  # requests of 1 and 2 page groups, live chunks of 1..32 pages
+        HALF_CTX,  # 1-page and exactly-256-page requests
+        [128 * 31 + 3],  # one request: the last step repeats its last chunk
+    ],
+)
+def test_decode_opt_flat_same_bits(monkeypatch, flat, ctx):
+    # The decode tiles as one chunk stream: the same bits page for page.
+    args, cu = _case(7, ctx, 6, 512)
+    base = _valid(_run(monkeypatch, FLAT_BASE, args), cu, ctx)
+    got = _valid(_run(monkeypatch, FLAT_BASE + "," + flat, args), cu, ctx)
+    for b, g in zip(base, got):
+        assert np.isfinite(b).all()
+        np.testing.assert_array_equal(g, b)
+    assert _run(monkeypatch, FLAT_BASE + "," + flat, args, lower=True) != _run(
+        monkeypatch, FLAT_BASE, args, lower=True
+    )
+
+
+def test_decode_opt_flat_min_rows(monkeypatch):
+    # Classes of fewer query rows than flatmin<N> keep the per-request kernel.
+    args, _ = _case(7, HALF_CTX, 6, 512)
+    plain = _run(monkeypatch, FLAT_BASE, args, lower=True)
+    rows = int(args[0].shape[0])
+    for min_rows, same in ((rows + 1, True), (rows, False)):
+        spec = f"{FLAT_BASE},flat8,flatmin{min_rows}"
+        assert (_run(monkeypatch, spec, args, lower=True) == plain) == same
 
 
 def test_decode_opt_pages_keep_score_width(monkeypatch):
@@ -248,7 +281,10 @@ def test_decode_opt_parse(monkeypatch):
     assert msa_indexer.decode_opt().loop_rows == 64
     monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "iloop")
     assert msa_indexer.decode_opt().issue_loop
-    for bad in ("tail5", "pages192", "loop0", "loop"):
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "flat8+flatmin256")
+    o = msa_indexer.decode_opt()
+    assert (o.flat, o.flat_min_rows) == (8, 256)
+    for bad in ("tail5", "pages192", "loop0", "loop", "flat6"):
         monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", bad)
         with pytest.raises(ValueError):
             msa_indexer.decode_opt()
