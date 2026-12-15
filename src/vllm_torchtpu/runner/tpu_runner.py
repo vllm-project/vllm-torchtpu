@@ -270,7 +270,6 @@ from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
-    _static_shape_args,
     fit_rows,
     handoff_seed_tokens,
 )
@@ -727,7 +726,7 @@ def _substitute_placeholder_token(
     )
 
 
-@_static_shape_args
+@static_shape_args_owned
 @helper_compile("substitute_and_extract_draft_token_ids")
 def _substitute_and_extract_draft_token_ids(
     input_ids: torch.Tensor,

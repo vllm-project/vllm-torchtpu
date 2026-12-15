@@ -25,7 +25,7 @@ from vllm.v1.outputs import (
 )
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
-from vllm_torchtpu.spec_decode.utils import _static_shape_args
+from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
@@ -498,7 +498,7 @@ def compute_num_rejected(
     return (num_draft - num_valid + 1).clamp(min=0).to(torch.int32)
 
 
-@_static_shape_args
+@static_shape_args_owned
 @tpu_compile
 def _compiled_pad_non_spec_next_tokens(
     selected: torch.Tensor,
