@@ -99,6 +99,11 @@ def _batch(seed: int, real_reqs: int = 3, pad_reqs: int = 1, pad_top_p: float = 
     return batch, all_logits, target_idx, bonus_idx
 
 
+def _sharp_q(target_logits: torch.Tensor) -> torch.Tensor:
+    """A q concentrated on each row's top target tokens (T = 1/4)."""
+    return torch.softmax(target_logits.float() * 4, dim=-1)
+
+
 def _gather_index_select(all_logits, target_idx):
     return torch.index_select(all_logits, 0, target_idx)
 
@@ -184,9 +189,8 @@ def test_q_reaches_the_recovery(full_verify, seed):
     max(0, p - q)); dropping q changes some recovered token."""
     batch, all_logits, target_idx, _ = _batch(seed, real_reqs=4, pad_reqs=0)
     target = _gather_index_select(all_logits, target_idx)
-    # Make q concentrate where p does, so p - q differs a lot from p.
-    p = torch.softmax(target.float(), dim=-1)
-    batch["draft_probs"] = p
+    # q sharper than p on p's top tokens, so max(0, p - q) drops them.
+    batch["draft_probs"] = _sharp_q(target)
     with_q = _unsplit(batch, target)
     batch["draft_probs"] = None
     without_q = _unsplit(batch, target)
@@ -197,6 +201,7 @@ def test_split_fault_is_caught(full_verify):
     """Positive control: a rank given the wrong q block differs."""
     batch, all_logits, target_idx, _ = _batch(5, real_reqs=4, pad_reqs=0)
     target = _gather_index_select(all_logits, target_idx)
+    batch["draft_probs"] = _sharp_q(target)
     want = _unsplit(batch, target)
     batch_bad = dict(batch)
     batch_bad["draft_probs"] = torch.roll(batch["draft_probs"], K, dims=0)
