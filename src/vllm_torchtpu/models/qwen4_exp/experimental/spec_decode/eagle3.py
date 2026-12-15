@@ -34,10 +34,10 @@ from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vll
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
-from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_torchtpu.compilation import decorators
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.kv_cache_compat import is_full_attention_entry
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
@@ -1669,12 +1669,13 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         self, draft_attn_layer_names: set[str]
     ) -> None:
         """Validate draft KV-cache capabilities known only after model load."""
-        kv_cache_specs = self.runner.get_kv_cache_spec()
+        layer_configs = self.runner.get_kv_cache_layer_configs()
         for layer_name in sorted(draft_attn_layer_names):
-            spec = kv_cache_specs.get(layer_name)
-            if not isinstance(spec, FullAttentionSpec):
+            config = layer_configs.get(layer_name)
+            if config is None or not is_full_attention_entry(config):
+                spec = None if config is None else config.spec
                 raise NotImplementedError(
-                    "A prefill-only MTP draft requires FullAttentionSpec for layer "
+                    "A prefill-only MTP draft requires full attention for layer "
                     f"{layer_name}, got {type(spec).__name__}"
                 )
 
@@ -1770,9 +1771,9 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 f"tensor_parallel_size ({target_tp})."
             )
 
-        kv_cache_specs = self.runner.get_kv_cache_spec()
+        layer_configs = self.runner.get_kv_cache_layer_configs()
         unregistered = [
-            name for name in (*mla_names, *indexer_names) if name not in kv_cache_specs
+            name for name in (*mla_names, *indexer_names) if name not in layer_configs
         ]
         if unregistered:
             missing_types = sorted(

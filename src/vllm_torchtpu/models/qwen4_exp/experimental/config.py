@@ -22,7 +22,7 @@ import math
 import torch
 from vllm.logger import init_logger
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
-from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
 from vllm_torchtpu.models.qwen4_exp.config import verify_and_update_text_config
@@ -111,46 +111,66 @@ def gdn_cache_spec(cfg):
         # FP32; SSM storage follows the resolved upstream cache configuration.
         dtypes=(torch.float32, ssm_dtype),
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-        # Rollback keeps one whole-state checkpoint block per verify position.
+    )
+
+
+def mamba_layer_config(cfg, spec) -> KVCacheLayerConfig:
+    """Scheduler config for a GDN or PLE state (``MambaManager``).
+
+    Prefix caching selects block-aligned states. Rollback keeps one
+    whole-state checkpoint block per verify position.
+    """
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+
+    return MambaManager.layer_config(
+        spec,
+        enable_prefix_caching=cfg.cache_config.enable_prefix_caching,
         num_speculative_blocks=num_speculative_tokens(cfg),
     )
 
 
-def native_cache_specs(cfg) -> dict[str, KVCacheSpec]:
+def native_cache_specs(cfg) -> dict[str, KVCacheLayerConfig]:
     """Describe model-owned caches before allocating any model weights."""
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
     from vllm.v1.kv_cache_interface import MambaSpec
 
-    from .attention import get_qsa_cache_specs
+    from .attention import get_qsa_cache_specs, qsa_layer_config
     from .ple_geometry import ple_state_shape
 
     t = cfg.model_config.hf_text_config
     main, auxiliary = get_qsa_cache_specs(
         t, cfg.parallel_config.tensor_parallel_size, cfg.cache_config.cache_dtype
     )
-    specs: dict[str, KVCacheSpec] = {}
+    specs: dict[str, KVCacheLayerConfig] = {}
 
     def add_qsa(prefix):
-        specs[prefix + ".self_attn"] = main
+        specs[prefix + ".self_attn"] = qsa_layer_config("main", main)
         specs.update(
-            {prefix + ".self_attn." + role: spec for role, spec in auxiliary.items()}
+            {
+                prefix + ".self_attn." + role: qsa_layer_config(role, spec)
+                for role, spec in auxiliary.items()
+            }
         )
 
     for index, layer_type in enumerate(t.layer_types):
         prefix = f"model.layers.{index}"
         if layer_type == "linear_attention":
-            specs[prefix + ".linear_attn"] = gdn_cache_spec(cfg)
+            specs[prefix + ".linear_attn"] = mamba_layer_config(
+                cfg, gdn_cache_spec(cfg)
+            )
         else:
             add_qsa(prefix)
         if index + 1 in t.ple_layer_ids:
-            specs[prefix + ".ple"] = MambaSpec(
-                block_size=cfg.model_config.max_model_len,
-                shapes=(ple_state_shape(t),),
-                dtypes=(torch.bfloat16,),
-                tp_replicated=True,
-                mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
-                # PLE conv history checkpoints per verify position, like GDN.
-                num_speculative_blocks=num_speculative_tokens(cfg),
+            # PLE conv history checkpoints per verify position, like GDN.
+            specs[prefix + ".ple"] = mamba_layer_config(
+                cfg,
+                MambaSpec(
+                    block_size=cfg.model_config.max_model_len,
+                    shapes=(ple_state_shape(t),),
+                    dtypes=(torch.bfloat16,),
+                    tp_replicated=True,
+                    mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
+                ),
             )
     # The MTP draft's full-attention QSA layers own ordinary request pages in
     # the same native pool (main KV, compressed keys and raw ring).
@@ -209,7 +229,7 @@ def native_cache_capacity(cfg, specs=None):
         cfg, native_cache_specs(cfg) if specs is None else specs
     )
     blocks_per_request = sum(
-        group.kv_cache_spec.max_num_blocks_per_req(cfg, cfg.model_config.max_model_len)
+        group.max_num_blocks_per_req(cfg, cfg.model_config.max_model_len)
         for group in groups
     )
     # One null block is reserved by the scheduler's pool.

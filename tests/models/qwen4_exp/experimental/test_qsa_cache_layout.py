@@ -54,7 +54,7 @@ def test_planner_covers_native_owner_and_binding(dtype, tp, monkeypatch):
         for _, shape, dt, fill in layouts
     ]
     model.bind_cache_owners(owners)
-    spec = model.get_kv_cache_spec(None)
+    spec = model.get_kv_cache_config(None).spec
     expected_dtype = torch.float8_e4m3fn if dtype == "fp8_e4m3" else torch.bfloat16
     # RPA must consume the persistent owner directly, without a full-cache
     # uint8/FP8 conversion before and after each attention call.

@@ -30,7 +30,7 @@ from typing import Any
 import torch
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    KVCacheSpec,
+    KVCacheLayerConfig,
     MambaSpec,
     MLAAttentionSpec,
 )
@@ -171,11 +171,11 @@ def pooled_cache_specs(cfg):
     text = cfg.model_config.hf_text_config
     main: Any = specs[
         f"model.layers.{first_qsa_layer_index(text.layer_types)}.self_attn"
-    ]
+    ].spec
     token_bytes = main.page_size_bytes // main.block_size
     gdn = specs[
         f"model.layers.{text.layer_types.index('linear_attention')}.linear_attn"
-    ]
+    ].spec
     assert isinstance(gdn, MambaSpec)
     state = derive_pooled_gdn_state_layout(
         ssm_bytes=math.prod(gdn.shapes[1]) * gdn.dtypes[1].itemsize,
@@ -183,7 +183,11 @@ def pooled_cache_specs(cfg):
         token_bytes=token_bytes,
     )
     ple_bytes = max(
-        (spec.page_size_bytes for name, spec in specs.items() if name.endswith(".ple")),
+        (
+            config.spec.page_size_bytes
+            for name, config in specs.items()
+            if name.endswith(".ple")
+        ),
         default=0,
     )
     required_rows = max(state.required_tokens, math.ceil(ple_bytes / token_bytes))
@@ -311,17 +315,17 @@ def pooled_cache_specs(cfg):
         owner for _, owner, _ in owners
     }
     packed_away |= {name for name, owner, _ in main_owners if name != owner}
-    pooled: dict[str, KVCacheSpec] = {}
+    pooled: dict[str, KVCacheLayerConfig] = {}
     # Upstream uses one persistent Mamba state block per request without APC.
     # Its logical span is max_model_len, while the physical state still fits
-    # in a single uniform pool page. APC uses position-indexed align blocks.
-    mamba_mode = "align" if cfg.cache_config.enable_prefix_caching else "none"
-    mamba_block_size = (
-        block_size if mamba_mode == "align" else cfg.model_config.max_model_len
-    )
-    for name, spec in specs.items():
+    # in a single uniform pool page. APC uses position-indexed align blocks
+    # (``mamba_layer_config`` sets the manager's prefix caching).
+    align = cfg.cache_config.enable_prefix_caching
+    mamba_block_size = block_size if align else cfg.model_config.max_model_len
+    for name, config in specs.items():
         if name in packed_away:
             continue
+        spec = config.spec
         if isinstance(spec, MambaSpec):
             dtypes = (
                 (POOLED_GDN_CONV_STATE_DTYPE, spec.dtypes[1])
@@ -329,14 +333,16 @@ def pooled_cache_specs(cfg):
                 else spec.dtypes
             )
             pooled[name] = replace(
-                spec,
-                block_size=mamba_block_size,
-                page_size_padded=page_bytes,
-                dtypes=dtypes,
-                mamba_cache_mode=mamba_mode,
+                config,
+                spec=replace(
+                    spec,
+                    block_size=mamba_block_size,
+                    page_size_padded=page_bytes,
+                    dtypes=dtypes,
+                ),
             )
             if (
-                mamba_mode == "align"
+                align
                 and plan.value("VLLM_TPU_MAMBA_TAIL_FOLD")
                 and fold_blocked_by_context_parallel(cfg, dcp) is None
             ):
@@ -352,20 +358,21 @@ def pooled_cache_specs(cfg):
             if name in dcp_owners:
                 # 2B tokens per entry, B stored rows per rank: one state per
                 # `dcp` tokens keeps the unpadded page at B rows (= page_bytes).
-                pooled[name] = replace(
+                spec = replace(
                     spec,
                     block_size=dcp * block_size,
                     tokens_per_state=dcp,
                     page_size_padded=page_bytes,
                 )
-                continue
-            pooled[name] = replace(
-                spec,
-                block_size=spec.block_size
-                if name.endswith(".raw_ring")
-                else block_size,
-                page_size_padded=page_bytes,
-            )
+            else:
+                spec = replace(
+                    spec,
+                    block_size=spec.block_size
+                    if name.endswith(".raw_ring")
+                    else block_size,
+                    page_size_padded=page_bytes,
+                )
+            pooled[name] = replace(config, spec=spec)
     return layout, pooled
 
 

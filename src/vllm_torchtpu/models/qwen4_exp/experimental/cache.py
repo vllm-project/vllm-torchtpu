@@ -23,15 +23,15 @@ import math
 
 import torch
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import compute_hbm_budget, synchronize_tensors
 
-from .attention import Qwen4ExpQSABackend
-from .config import native_cache_capacity, native_cache_specs
+from .attention import Qwen4ExpQSABackend, qsa_layer_config
+from .config import mamba_layer_config, native_cache_capacity, native_cache_specs
 
 logger = init_logger(__name__)
 TEMP_HEADROOM = 8 * 1024**3
@@ -48,27 +48,36 @@ class Qwen4ExpCache:
         for i, layer in enumerate(model.model.layers):
             base = f"model.layers.{i}"
             if layer.layer_type == "linear_attention":
-                self.specs[base + ".linear_attn"] = MambaSpec(
-                    # APC is disabled: native MambaManager allocates by token
-                    # span, so one state block must cover the whole request.
-                    block_size=runner.max_model_len,
-                    shapes=tuple(layer.linear_attn.get_state_shape()),
-                    dtypes=layer.linear_attn.get_state_dtype(),
-                    mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+                self.specs[base + ".linear_attn"] = mamba_layer_config(
+                    runner.vllm_config,
+                    MambaSpec(
+                        # APC is disabled: native MambaManager allocates by
+                        # token span, so one state block must cover the whole
+                        # request.
+                        block_size=runner.max_model_len,
+                        shapes=tuple(layer.linear_attn.get_state_shape()),
+                        dtypes=layer.linear_attn.get_state_dtype(),
+                        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+                    ),
                 )
             else:
-                self.specs[base + ".self_attn"] = layer.self_attn.get_kv_cache_spec(
+                self.specs[base + ".self_attn"] = layer.self_attn.get_kv_cache_config(
                     runner.vllm_config
                 )
                 for role, spec in layer.self_attn.get_auxiliary_cache_specs().items():
-                    self.specs[base + ".self_attn." + role] = spec
+                    self.specs[base + ".self_attn." + role] = qsa_layer_config(
+                        role, spec
+                    )
             if layer.ple is not None:
-                self.specs[base + ".ple"] = MambaSpec(
-                    block_size=runner.max_model_len,
-                    shapes=(layer.ple.state_shape,),
-                    dtypes=(torch.bfloat16,),
-                    tp_replicated=True,
-                    mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
+                self.specs[base + ".ple"] = mamba_layer_config(
+                    runner.vllm_config,
+                    MambaSpec(
+                        block_size=runner.max_model_len,
+                        shapes=(layer.ple.state_shape,),
+                        dtypes=(torch.bfloat16,),
+                        tp_replicated=True,
+                        mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
+                    ),
                 )
         assert self.specs == native_cache_specs(runner.vllm_config), (
             "Qwen4Exp model cache specs disagree with its configured geometry"
@@ -188,10 +197,11 @@ class Qwen4ExpCache:
                     )
             else:
                 for role in ("self_attn", "self_attn.compressed_k"):
-                    total += self.pages * self.specs[base + "." + role].page_size_bytes
+                    spec = self.specs[base + "." + role].spec
+                    total += self.pages * spec.page_size_bytes
                 total += (
                     self.slots
-                    * self.specs[base + ".self_attn.raw_ring"].page_size_bytes
+                    * self.specs[base + ".self_attn.raw_ring"].spec.page_size_bytes
                 )
             if layer.ple is not None:
                 for shape, dtype in zip((layer.ple.state_shape,), (torch.bfloat16,)):
@@ -210,13 +220,13 @@ class Qwen4ExpCache:
             raise ValueError("Qwen4Exp native planner changed the admitted capacity")
         seen = set()
         for gid, group in enumerate(config.kv_cache_groups):
-            per = (
-                group.kv_cache_spec.kv_cache_specs
-                if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-                else {name: group.kv_cache_spec for name in group.layer_names}
-            )
-            for name, spec in per.items():
-                if name not in self.specs or spec != self.specs[name]:
+            for name, spec in group.kv_cache_specs.items():
+                expected = self.specs.get(name)
+                if (
+                    expected is None
+                    or spec != expected.spec
+                    or group.manager_config != expected.manager_config
+                ):
                     raise ValueError(f"Unexpected native cache owner/spec: {name}")
                 self.group_ids[name] = gid
                 seen.add(name)
@@ -228,7 +238,7 @@ class Qwen4ExpCache:
                     descriptor.offset
                     + i * descriptor.layer_stride
                     + (self.pages - 1) * descriptor.block_stride
-                    + self.specs[name].page_size_bytes
+                    + self.specs[name].spec.page_size_bytes
                 )
                 if end > descriptor.size:
                     raise ValueError(
@@ -246,17 +256,13 @@ class Qwen4ExpCache:
             for gid in range(len(config.kv_cache_groups))
         }
         runner.may_reinitialize_input_batch(
-            config, [g.kv_cache_spec.block_size for g in config.kv_cache_groups]
+            config, [g.block_size for g in config.kv_cache_groups]
         )
         runner.attn_groups = []
         for gid, group in enumerate(config.kv_cache_groups):
-            # Native hybrid groups wrap per-layer specs. The metadata builder
-            # needs the concrete type to preserve compact GDN state-slot IDs.
-            specs = (
-                list(group.kv_cache_spec.kv_cache_specs.values())
-                if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-                else [group.kv_cache_spec]
-            )
+            # The metadata builder needs a concrete per-layer spec to preserve
+            # compact GDN state-slot IDs.
+            specs = list(group.kv_cache_specs.values())
             metadata_spec = specs[0]
             assert all(
                 isinstance(s, MambaSpec) == isinstance(metadata_spec, MambaSpec)
