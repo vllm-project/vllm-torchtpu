@@ -77,6 +77,10 @@ from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
     wide_pair_tables_apply,
 )
 from vllm_torchtpu.kernels.experimental.push_fused_moe.routing import prepare_routing
+from vllm_torchtpu.kernels.experimental.push_fused_moe.rowquant import (
+    rowquant_applies,
+    rowquant_fp8_rows,
+)
 from vllm_torchtpu.kernels.experimental.push_fused_moe.sc_dispatch import (
     sc_dispatch_chunk_2core,
 )
@@ -449,6 +453,7 @@ def fused_ep_moe_push(
     fused_pair_tables=False,
     exchange_done_in_shared=False,
     own_rows_direct=False,
+    rowquant_kernel=False,
 ):
     """Run one MoE layer through the push-dispatch fused EP kernel.
 
@@ -571,6 +576,11 @@ def fused_ep_moe_push(
     below the slots a shard holds) and the expert kernel builds no pair
     tables; elsewhere it changes nothing. Where it applies, `copy_split_self`
     is not. Outputs are the same either way.
+
+    `rowquant_kernel` quantizes the routed rows of a step rowquant.py serves
+    (the prefill buckets) in one kernel that reads the activations once
+    (rowquant.rowquant_fp8_rows), instead of XLA's row max, scaled convert
+    and row relayout. Same rows and scales.
     """
     del preprocess_topology
     form = weight_form(weight_format)
@@ -939,7 +949,10 @@ def fused_ep_moe_push(
             # Keep this boundary only for quantized replicated inputs.
             x_l = lax.optimization_barrier(x_l)
         rows_bf16 = x_l.astype(jnp.bfloat16)
-        if form.quantized_activations:
+        quantized = form.quantized_activations
+        if quantized and rowquant_kernel and rowquant_applies(rows_bf16):
+            return (gate_l, hash_l, *rowquant_fp8_rows(rows_bf16))
+        if quantized:
             q_l, row_scale_l = rowquant_fp8(rows_bf16)
         else:
             q_l, row_scale_l = rows_bf16, None
@@ -1915,6 +1928,7 @@ def fused_ep_moe_push(
         fused_pairs,
         bool(exchange_done_in_shared),
         bool(own_rows_direct),
+        bool(rowquant_kernel),
     )
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (

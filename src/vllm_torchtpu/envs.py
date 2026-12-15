@@ -158,6 +158,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_FUSED_PAIR_TABLES: bool = True
     MOE_FUSED_EP_PUSH_EXCHANGE_DONE_IN_SHARED: bool = True
     MOE_FUSED_EP_PUSH_OWN_ROWS_DIRECT: bool = True
+    MOE_FUSED_EP_PUSH_ROWQUANT_KERNEL: bool = True
     MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS: int = 64
     MOE_FUSED_EP_PUSH_COPY_SPLIT_SELF: bool = True
     TPU_EXPERT_PLACEMENT: str = ""
@@ -1260,6 +1261,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the arrival buffer, instead of two HBM-to-HBM copies. Same outputs.
     "MOE_FUSED_EP_PUSH_OWN_ROWS_DIRECT": env_bool(
         "MOE_FUSED_EP_PUSH_OWN_ROWS_DIRECT", default=True
+    ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push, prefill-sized steps: the routed rows'
+    # FP8 quantization (row max, scaled convert, row relayout) as one kernel
+    # reading the activations once, instead of three XLA passes. Same rows.
+    "MOE_FUSED_EP_PUSH_ROWQUANT_KERNEL": env_bool(
+        "MOE_FUSED_EP_PUSH_ROWQUANT_KERNEL", default=True
     ),
     # MOE_FUSED_EP_KERNEL_IMPL=push with the in-op FP8 shared expert, on a host
     # whose chips have two cores in the EP mesh: in steps of 16, 32 or 64
