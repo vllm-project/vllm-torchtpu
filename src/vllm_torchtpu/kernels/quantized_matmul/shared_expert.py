@@ -211,10 +211,11 @@ def _mlp(
             ob.at[j % 2], out.at[:, pl.ds(j * down_width, down_width)], osem.at[j % 2]
         )
 
-    # The row copies go out in one batch per weight window, beside that
+    # The row copies go out in one batch per gate/up window, beside that
     # window's matmuls: their descriptor issue takes the scalar slots the
-    # MXU-bound windows leave free.
-    batch = -(-n_copies // n_stream)
+    # MXU-bound windows leave free. A down window is half as long and does
+    # not hide a batch's issue.
+    batch = -(-n_copies // n_up)
     issued = [0]
 
     def copy_batch():
@@ -276,7 +277,6 @@ def _mlp(
         hmax[...] = m if i == 0 else jnp.maximum(hmax[...], m)
 
     def down_dot(j):
-        copy_batch()
         wait(n_up + j)
         zd[j % 2] = dot(hq[...], w2b[j % depth])
         start(n_up + j + depth)
