@@ -205,8 +205,20 @@ class PackedStage3StagingController:
     def has_pending_loads(self) -> bool:
         return bool(self.pending_loads)
 
-    def sync_staging(self) -> None:
-        synchronize_tensors([self.staging.tensor], wait=True)
+    def sync_staging(self, wait: bool = True) -> None:
+        """Enqueue the staging writes; ``wait=False`` leaves the host free
+        when the caller fences them some other way (prefill_async)."""
+        synchronize_tensors([self.staging.tensor], wait=wait)
+
+    def drop_pending_send(self, req_id: str) -> bool:
+        """Removes a queued (not yet packed or registered) send."""
+        if req_id not in self.pending_send_ids:
+            return False
+        self.pending_send_ids.discard(req_id)
+        self.pending_sends = deque(
+            (rid, meta) for rid, meta in self.pending_sends if rid != req_id
+        )
+        return True
 
     def release_send_rows(self, req_id: str) -> None:
         rows = self.send_rows.pop(req_id, None)
@@ -309,6 +321,7 @@ class PackedStage3StagingController:
         register_one: Callable[
             [str, Any, tuple[int, ...], list[int], list[PoolSpanRegistration]], bool
         ],
+        wait: bool = True,
     ) -> None:
         """Pack as many queued sends as fit in HBM staging and register them.
 
@@ -319,6 +332,10 @@ class PackedStage3StagingController:
         ``register_one`` must either return ``False`` or not leave an active
         registration referencing ``src_rows``; any subsequent unattempted batch
         rows are always returned to ``self.rows``.
+
+        ``wait=False`` registers without waiting for the packs to execute; only
+        for sends whose consumer cannot pull before a fence the caller places
+        behind them (prefill_async: the step's sampled-token copy).
         """
         if not self.pending_sends:
             return
@@ -347,7 +364,10 @@ class PackedStage3StagingController:
             pack_blocks_chunked(
                 self.staging, all_blocks, all_rows, chunk_max=self.chunk_max
             )
-            self.sync_staging()
+            if wait:
+                self.sync_staging()
+            else:
+                self.sync_staging(wait=False)
         except Exception:
             for _, _, _, src_rows in batch:
                 self.rows.give(src_rows)

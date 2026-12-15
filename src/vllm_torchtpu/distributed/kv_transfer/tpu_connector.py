@@ -83,6 +83,7 @@ if TYPE_CHECKING:
 
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu.core import prefill_async
 from vllm_torchtpu.distributed.kv_transfer import kv_scatter
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     LoadMeta,
@@ -1293,6 +1294,12 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
         if isinstance(worker, TPURaidenConnectorWorker):
             worker.overlap_stage3_load_drain(finished_req_ids)
 
+    def drain_ahead_sends_after_forward(self, *, fenced: bool) -> None:
+        """See TPURaidenConnectorWorker.drain_ahead_sends_after_forward."""
+        worker = self.connector_worker
+        if isinstance(worker, TPURaidenConnectorWorker):
+            worker.drain_ahead_sends_after_forward(fenced=fenced)
+
     def get_transfer_results(
         self, finished_req_ids: set[str]
     ) -> KVConnectorTransferResults:
@@ -1854,13 +1861,21 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         step first waits for the next batch's forward (and, with a drafter,
         for every KV write) before it registers, so the consumer's load
         parks on the deferred-submit path for a whole prefill step. GLM,
-        DSv4 and Kimi-K3 producers keep finish-time registration."""
+        DSv4 and Kimi-K3 producers keep finish-time registration. A MiniMax
+        (TP Stage-3 source) producer registers ahead under
+        additional_config prefill_async (register_ahead)."""
         return (
             self.is_producer
             and _use_raiden_stage3_transport()
             and not _use_raiden_glm_admission()
             and not _use_raiden_dsv4_admission()
-            and not _uses_tp_stage3_source(self.vllm_config)
+            and (
+                not _uses_tp_stage3_source(self.vllm_config)
+                or (
+                    _use_raiden_minimax_admission()
+                    and prefill_async.register_ahead(self.vllm_config)
+                )
+            )
             and (
                 _engine_is_pipeline(self.vllm_config)
                 or dist_utils.get_stage3_register_ahead_enabled()
@@ -3046,6 +3061,11 @@ class TPURaidenConnectorWorker:
         # Model-agnostic 1-storage packed Stage-3 staging controller (active
         # when an admitted multi-pool model enables packed staging rows).
         self._stage3_packed: PackedStage3StagingController | None = None
+        # prefill_async: sends published ahead of the finish in the current
+        # step, packed only once the step's forward and drafter are enqueued
+        # (drain_ahead_sends_after_forward), not at registration time, which
+        # precedes the KV writes they must read.
+        self._stage3_ahead_deferred: dict[str, Any] = {}
         # Set when overlap_stage3_load_drain() has drained the packed load
         # queue in the current step, so get_finished() skips its own drain.
         self._stage3_load_drained_this_step = False
@@ -5280,7 +5300,23 @@ class TPURaidenConnectorWorker:
             self.vllm_config.parallel_config.decode_context_parallel_size
         )
         dcp_source = _use_raiden_glm_admission() and src_dcp_size > 1
+        if metadata.reqs_to_release:
+            self._release_stage3_row_span_sends(metadata.reqs_to_release, facade)
         if self._stage3_packed is not None:
+            if self._defers_ahead_packed_sends():
+                ahead = {
+                    req_id: req_meta
+                    for req_id, req_meta in metadata.reqs_to_send.items()
+                    if getattr(req_meta, "registered_ahead", False) is True
+                }
+                if ahead:
+                    self._stage3_ahead_deferred.update(ahead)
+                    metadata = dataclasses.replace(metadata)
+                    metadata.reqs_to_send = {
+                        req_id: req_meta
+                        for req_id, req_meta in metadata.reqs_to_send.items()
+                        if req_id not in ahead
+                    }
             self._enqueue_and_drain_stage3_packed_sends(
                 metadata=metadata,
                 page_tokens=page_tokens,
@@ -5506,6 +5542,84 @@ class TPURaidenConnectorWorker:
             }
             logger.info("%s", json.dumps(event, sort_keys=True))
 
+    def _defers_ahead_packed_sends(self) -> bool:
+        """prefill_async producer: pack ahead-published sends after the
+        step's forward (drain_ahead_sends_after_forward)."""
+        return bool(
+            self.is_producer
+            and self._stage3_packed is not None
+            and prefill_async.register_ahead(self.vllm_config)
+        )
+
+    def _release_stage3_row_span_sends(
+        self, reqs_to_release: dict[str, int], facade: Any
+    ) -> None:
+        """Retires this rank's row-span (or packed) registration of a uuid the
+        scheduler published ahead of the finish and did not hand to a
+        consumer, or drops it while still queued; no finished_sending is
+        reported for it (mirrors _register_stage3_request_blocks)."""
+        packed = self._stage3_packed
+        for req_id, uuid in reqs_to_release.items():
+            deferred = self._stage3_ahead_deferred.get(req_id)
+            if deferred is not None and int(deferred.uuid) == int(uuid):
+                del self._stage3_ahead_deferred[req_id]
+                continue
+            if packed is not None and req_id in packed.pending_send_ids:
+                queued = next(
+                    (m for rid, m in packed.pending_sends if rid == req_id), None
+                )
+                if queued is not None and int(queued.uuid) == int(uuid):
+                    packed.drop_pending_send(req_id)
+                    continue
+            registration = self._stage3_registered_sends.get(req_id)
+            if registration is None or registration.uuid != int(uuid):
+                continue
+            del self._stage3_registered_sends[req_id]
+            self._stage3_status_probe_next.pop(req_id, None)
+            facade.release_request_blocks(req_id=req_id, uuid=int(uuid))
+            if packed is not None:
+                packed.release_send_rows(req_id)
+            logger.info(
+                "%s",
+                json.dumps(
+                    {
+                        "event": "raiden_stage3_registration_released",
+                        "req_id": req_id,
+                        "uuid": int(uuid),
+                        "transfer_rank": self._local_raiden_transfer_rank(),
+                    },
+                    sort_keys=True,
+                ),
+            )
+
+    def drain_ahead_sends_after_forward(self, *, fenced: bool) -> None:
+        """Packs and registers the sends published ahead of this step's
+        finish, after the step's forward and drafter writes are enqueued
+        (prefill_async). With ``fenced`` the runner moves the sampled-token
+        copy's ready event behind these packs and the consumer pulls only
+        after the first token is out, so the host does not wait for them.
+        Sends queued from earlier steps lack that fence: when any is still
+        pending, this drain waits for the packs on the host as before."""
+        deferred = self._stage3_ahead_deferred
+        packed = self._stage3_packed
+        if not deferred or packed is None:
+            return
+        self._stage3_ahead_deferred = {}
+        metadata = TPUConnectorMetadata()
+        metadata.reqs_to_send = dict(deferred)
+        src_dcp_size = max(
+            1, int(self.vllm_config.parallel_config.decode_context_parallel_size or 1)
+        )
+        packed.enqueue_sends(
+            reqs_to_send=metadata.reqs_to_send,
+            page_tokens=int(self.vllm_config.cache_config.block_size),
+            src_dcp_size=src_dcp_size,
+            terminal_sends=self._stage3_terminal_sends,
+            registered_sends=self._stage3_registered_sends,
+        )
+        only_this_step = all(rid in deferred for rid, _ in packed.pending_sends)
+        self._drain_stage3_packed_pending_sends(wait=not (fenced and only_this_step))
+
     def _enqueue_and_drain_stage3_packed_sends(
         self,
         *,
@@ -5525,7 +5639,7 @@ class TPURaidenConnectorWorker:
         )
         self._drain_stage3_packed_pending_sends()
 
-    def _drain_stage3_packed_pending_sends(self) -> None:
+    def _drain_stage3_packed_pending_sends(self, wait: bool = True) -> None:
         packed = self._stage3_packed
         if packed is None or not packed.has_pending_sends:
             return
@@ -5622,6 +5736,7 @@ class TPURaidenConnectorWorker:
             transfer_parallelism=parallelism,
             row_bytes=row_bytes,
             register_one=_register_one,
+            wait=wait,
         )
 
     def _stage3_packed_reclaim_delay_s(self) -> float:

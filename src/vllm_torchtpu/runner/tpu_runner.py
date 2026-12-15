@@ -97,6 +97,7 @@ from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorOutput
 from vllm_torchtpu import envs, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.core import prefill_async
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.kv_save_nan_check import (
     KVSaveNanCheck,
@@ -909,6 +910,53 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     @property
+    def _dspark_handoff_nonblocking(self) -> bool:
+        """prefill_async on a DSpark PD producer under async scheduling: the
+        prefill handoff does not wait for the drafter's KV writes; they are
+        fenced under the sampled-token copy instead."""
+        return bool(
+            self._is_dspark_pd_producer
+            and self.scheduler_config.async_scheduling
+            and prefill_async.enabled(self.vllm_config)
+        )
+
+    def _materialize_dspark_handoff(self, copy_state: AsyncTPUCopyState | None) -> bool:
+        """Materializes a DSpark PD producer's drafter context-KV writes
+        before Raiden can read them; returns whether they are fenced under
+        the sampled-token copy (no host wait)."""
+        # Context projections are deferred TPU graphs. A hardware-only
+        # barrier does not materialize their writes before Raiden reads.
+        if self._dspark_handoff_nonblocking and copy_state is not None:
+            # prefill_async: enqueue them (and the packed staging of the
+            # sends registered ahead in this step, which must read them)
+            # without waiting. The ready event of the sampled-token copy
+            # moves behind all of it, and a consumer pulls only once the
+            # first token is out.
+            synchronize_tensors(None, wait=False)
+            self._drain_ahead_sends_after_forward(fenced=True)
+            copy_state.fence_pending_device_work()
+            return True
+        synchronize_tensors()
+        if self._dspark_handoff_nonblocking:
+            # No token copy to fence under: pack with a host wait.
+            self._drain_ahead_sends_after_forward(fenced=False)
+        return False
+
+    def _drain_ahead_sends_after_forward(self, *, fenced: bool) -> None:
+        """Lets each KV connector enqueue device work for the sends published
+        ahead of this step's finish (packed staging) after the step's KV
+        writes (prefill_async). ``fenced``: the caller fences everything
+        enqueued so far under the sampled-token copy, so the connector need
+        not wait for that work on the host."""
+        if not has_kv_transfer_group():
+            return
+        connector = get_kv_transfer_group()
+        for child in (connector, *getattr(connector, "_connectors", ())):
+            drain = getattr(child, "drain_ahead_sends_after_forward", None)
+            if drain is not None:
+                drain(fenced=fenced)
+
+    @property
     def _fence_spec_kv_under_token_copy(self) -> bool:
         """A KV producer whose Stage-3 registration is published ahead of
         the finish must have every KV write of a step, the drafter's
@@ -1325,6 +1373,10 @@ class TPUModelRunner(GPUModelRunner):
             supports_dspark_pd_producer_without_unified_pool,
         )
 
+        prefill_async.check_async_scheduling(self.vllm_config)
+        # prefill_async on a DSpark PD producer under async scheduling: the
+        # handoff enqueues the drafter's KV writes without a host wait and
+        # fences them under the sampled-token copy (sample_tokens).
         self._is_dspark_pd_producer = bool(
             transfer_config is not None
             and transfer_config.is_kv_producer
@@ -1340,10 +1392,7 @@ class TPUModelRunner(GPUModelRunner):
                     "DSpark PD requires the unified block pool or an admitted "
                     "Stage-3 connector with --disable-hybrid-kv-cache-manager."
                 )
-            if self.scheduler_config.async_scheduling:
-                raise ValueError(
-                    "DSpark PD producer currently requires sync scheduling."
-                )
+            prefill_async.check_dspark_producer_scheduling(self.vllm_config)
             if self.parallel_config.pipeline_parallel_size != 1:
                 raise ValueError("DSpark PD producer currently requires PP=1.")
         # Maximum query length to be considered a decode.
@@ -6484,14 +6533,17 @@ class TPUModelRunner(GPUModelRunner):
                         device_seed=device_seed,
                     )
 
+        handoff_fenced = False
         if self._is_dspark_pd_producer:
             assert isinstance(self.drafter, DFlashProposer)
             self.drafter.prepare_prefill_handoff()
-            # Context projections are deferred TPU graphs. A hardware-only
-            # barrier does not materialize their writes before Raiden reads.
-            synchronize_tensors()
+            handoff_fenced = self._materialize_dspark_handoff(copy_state)
 
-        if copy_state is not None and self._fence_spec_kv_under_token_copy:
+        if (
+            copy_state is not None
+            and self._fence_spec_kv_under_token_copy
+            and not handoff_fenced
+        ):
             # A Raiden producer registers a request's KV blocks ahead of its
             # finish, so a consumer may pull as soon as the first token is
             # out, while the drafter's KV writes above are still deferred.

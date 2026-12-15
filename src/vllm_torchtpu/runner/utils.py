@@ -62,6 +62,8 @@ PAW_MAX_INFLIGHT_LOADS_KEY = "paw_max_inflight_loads"
 PAW_SRPT_AGING_FLOOR_KEY = "paw_srpt_aging_floor"
 PAW_RESCUE_WAIT_S_KEY = "paw_rescue_wait_s"
 PAW_RESCUE_PERMILLE_KEY = "paw_rescue_permille"
+# additional_config["prefill_async"] (vllm_torchtpu.core.prefill_async.KEY).
+PREFILL_ASYNC_KEY = "prefill_async"
 
 # Knobs that steer profiling or request routing and never change the compiled
 # graph, so `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the
@@ -80,6 +82,8 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         PAW_RESCUE_PERMILLE_KEY,
         # Host trace spans (tracing/host_trace.py): logging only.
         "host_trace",
+        # Scheduling / host-wait placement only; no compiled program changes.
+        PREFILL_ASYNC_KEY,
     }
 )
 
