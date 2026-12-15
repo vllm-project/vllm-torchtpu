@@ -7745,7 +7745,11 @@ class TPUModelRunner(GPUModelRunner):
                     (num_tokens, self.vocab_size),
                     dtype=torch.float32,
                 ).to(self.device)
-                for light_kwargs in [{}, *self._sampler_light_variants()]:
+                # Serving passes _sampler_kwargs(), which is one of the light
+                # variants whenever any exists (the flags behind them are fixed
+                # at init), so the plain {} graph is warmed only when it is
+                # what serving calls.
+                for light_kwargs in self._sampler_light_variants() or [{}]:
                     out = self.rejection_sampler(
                         draft_token_ids=draft_token_ids,
                         num_draft_tokens=draft_lengths,
@@ -7797,7 +7801,13 @@ class TPUModelRunner(GPUModelRunner):
                         warm_accept_u,
                         warm_recover_u,
                     )
-                if self._sampler_fused_chain:
+                # Serving takes the fused chain only outside synthetic
+                # acceptance (the sample path's gate), and synthetic_mode is
+                # fixed at init: in synthetic mode these graphs are never run.
+                if (
+                    self._sampler_fused_chain
+                    and not self.rejection_sampler.synthetic_mode
+                ):
                     self._precompile_spec_sample_verify_fused(
                         dummy_logits,
                         bonus_logits_indices,
@@ -8014,7 +8024,9 @@ class TPUModelRunner(GPUModelRunner):
                 target_logits_indices,
                 verify_rows=rows,
             )
-            variants = [{}, *self._sampler_light_variants()]
+            variants: list[dict[str, Any]] = list(
+                self._sampler_light_variants() or [{}]
+            )
             if blocks:
                 variants.append({"topk_candidates": blocks})
             for kwargs in variants:
