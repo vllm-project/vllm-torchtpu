@@ -90,6 +90,167 @@ class TpuCompilationHandle:
     fingerprint: str | None = None
 
 
+@dataclasses.dataclass
+class CompileOnlyMlirArtifact:
+    """StableHLO MLIR produced on a CPU-only host (VLLM_TPU_COMPILE_ONLY=1)."""
+
+    mlir_text: str
+    target_chip: str = ""
+
+
+def _symbolic_dim(dim: Any) -> Any:
+    """Return an int or pure SymPy expression without discharging ShapeEnv guards."""
+    if isinstance(dim, torch.SymInt):
+        return dim.node.expr
+    return int(dim)
+
+
+def _node_tensor_spec(node: Any) -> tuple[tuple[Any, ...], torch.dtype] | None:
+    if not isinstance(node, fx.Node):
+        return None
+    meta: dict[str, Any] = getattr(node, "meta", {}) or {}
+    val: Any = meta.get("val")
+    if not isinstance(val, torch.Tensor):
+        val = meta.get("example_value")
+    if isinstance(val, torch.Tensor):
+        return (tuple(_symbolic_dim(d) for d in val.shape), val.dtype)
+    tmeta = meta.get("tensor_meta")
+    if tmeta is not None and hasattr(tmeta, "shape") and hasattr(tmeta, "dtype"):
+        return (tuple(_symbolic_dim(d) for d in tmeta.shape), tmeta.dtype)
+    return ((1,), torch.bfloat16)
+
+
+def _make_compile_only_stub(
+    graph: fx.GraphModule, size: int | None = None
+) -> Callable[..., Any]:
+    """Return a stub callable returning abstract/empty outputs matching `graph`.
+
+    Never calls ``int()`` on a ``torch.SymInt`` from ``graph`` metadata: doing
+    so evaluates an equality guard against Dynamo's live ``ShapeEnv``, pinning
+    the token dimension to the first traced bucket size and poisoning both
+    ``shape_variants`` and serialized ``torch_aot_compile`` artifacts.
+    """
+    output_node = next(
+        (n for n in reversed(graph.graph.nodes) if n.op == "output"), None
+    )
+    raw_out = output_node.args[0] if output_node is not None else ()
+    out_nodes = raw_out if isinstance(raw_out, (tuple, list)) else (raw_out,)
+    specs = [_node_tensor_spec(node) for node in out_nodes]
+
+    # Map each free SymPy symbol in placeholder metadata to the runtime input
+    # slot that provides its concrete value, without touching ShapeEnv guards.
+    sym_sources: dict[Any, tuple[Any, ...]] = {}
+    size_hints: dict[Any, int] = {}
+    for ph_idx, node in enumerate(graph.graph.nodes):
+        if node.op != "placeholder":
+            break
+        meta = getattr(node, "meta", {}) or {}
+        val = meta.get("example_value", meta.get("val"))
+        if isinstance(val, torch.SymInt):
+            expr = val.node.expr
+            if getattr(expr, "is_Symbol", False):
+                sym_sources.setdefault(expr, ("arg", ph_idx))
+            env = getattr(val.node, "shape_env", None)
+            if env is not None:
+                val_map = getattr(env, "backed_var_to_val", None)
+                if val_map is None:
+                    val_map = getattr(env, "var_to_val", {})
+                for sym, hint in val_map.items():
+                    with contextlib.suppress(Exception):
+                        size_hints.setdefault(sym, int(hint))
+        elif isinstance(val, torch.Tensor):
+            for dim_idx, dim in enumerate(val.shape):
+                if isinstance(dim, torch.SymInt):
+                    expr = dim.node.expr
+                    if getattr(expr, "is_Symbol", False):
+                        sym_sources.setdefault(expr, ("shape", ph_idx, dim_idx))
+                    env = getattr(dim.node, "shape_env", None)
+                    if env is not None:
+                        val_map = getattr(env, "backed_var_to_val", None)
+                        if val_map is None:
+                            val_map = getattr(env, "var_to_val", {})
+                        for sym, hint in val_map.items():
+                            with contextlib.suppress(Exception):
+                                size_hints.setdefault(sym, int(hint))
+
+    def _resolve_shape(
+        shape_spec: tuple[Any, ...], args: tuple[Any, ...]
+    ) -> tuple[Any, ...]:
+        subs: dict[Any, Any] = {}
+        sym_runtime_vals: dict[Any, Any] = {}
+        for sym, src in sym_sources.items():
+            if src[0] == "arg" and src[1] < len(args):
+                v = args[src[1]]
+                if isinstance(v, int) and not isinstance(v, bool):
+                    subs[sym] = v
+                elif isinstance(v, torch.SymInt):
+                    sym_runtime_vals[sym] = v
+            elif (
+                src[0] == "shape"
+                and src[1] < len(args)
+                and isinstance(args[src[1]], torch.Tensor)
+                and src[2] < args[src[1]].ndim
+            ):
+                dim_v = args[src[1]].shape[src[2]]
+                if isinstance(dim_v, int):
+                    subs[sym] = dim_v
+                elif isinstance(dim_v, torch.SymInt):
+                    sym_runtime_vals[sym] = dim_v
+
+        resolved: list[Any] = []
+        for dim in shape_spec:
+            if isinstance(dim, int):
+                resolved.append(dim)
+                continue
+            if dim in sym_runtime_vals:
+                resolved.append(sym_runtime_vals[dim])
+                continue
+            expr_subs = dict(subs)
+            for sym in getattr(dim, "free_symbols", ()):
+                if sym not in expr_subs:
+                    if size is not None:
+                        expr_subs[sym] = size
+                    elif sym in size_hints:
+                        expr_subs[sym] = size_hints[sym]
+                    else:
+                        expr_subs[sym] = 1
+            val = dim.xreplace(expr_subs) if hasattr(dim, "xreplace") else dim
+            try:
+                resolved.append(int(val))
+            except Exception:
+                resolved.append(size if size is not None else 1)
+        return tuple(resolved)
+
+    def _stub(*args, **kwargs):
+        from torch._guards import detect_fake_mode
+
+        fake_mode = detect_fake_mode(args)
+        dev = next(
+            (a.device for a in args if isinstance(a, torch.Tensor)),
+            torch.device("meta"),
+        )
+        if fake_mode is not None:
+            with fake_mode:
+                return tuple(
+                    torch.empty(
+                        _resolve_shape(spec[0], args), dtype=spec[1], device=dev
+                    )
+                    if spec is not None
+                    else None
+                    for spec in specs
+                )
+        if dev.type not in ("cpu", "meta"):
+            dev = torch.device("meta")
+        return tuple(
+            torch.empty(_resolve_shape(spec[0], args), dtype=spec[1], device=dev)
+            if spec is not None
+            else None
+            for spec in specs
+        )
+
+    return _stub
+
+
 _tpu_backend = TpuBackend()
 
 # How often a rank looks for the artifact of the rank of its host that compiles
@@ -275,6 +436,26 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    # CPU-only precompile knobs: do not change the target TPU computation graph
+    # or compiled program, so CPU precompile and TPU serving must share keys.
+    "VLLM_TPU_COMPILE_ONLY",
+    "VLLM_TPU_TARGET_CHIP",
+    "VLLM_TPU_COMPILE_ONLY_MEMORY_BYTES",
+    "VLLM_TPU_COMPILE_ONLY_SKIP_MLIR",
+    "VLLM_TPU_COMPILE_ONLY_AOT",
+    "VLLM_TPU_COMPILE_ONLY_XLA_CONCURRENCY",
+    "VLLM_TPU_COMPILE_ONLY_PEER_REPLAY",
+    "VLLM_TPU_COMPILE_ONLY_SAVE_AOT",
+    # Target slice geometry hints used during CPU-only precompile (already
+    # encoded in TPU_ACCELERATOR_TYPE, world_size, and ep_device_placement).
+    "TPU_TOPOLOGY",
+    "TPU_CHIPS_PER_HOST_BOUNDS",
+    # Already hashed (and normalized for XLA_FLAGS) via _NATIVE_TPU_COMPILE_ENV_VARS.
+    "TORCH_TPU_INTERNAL_XLA_OPTIONS",
+    "XLA_FLAGS",
+    # Host JAX backend selection ("cpu" during CPU precompile vs "tpu,cpu" on
+    # TPU hosts) does not change the target TPU computation graph.
+    "JAX_PLATFORMS",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
@@ -542,6 +723,20 @@ def _model_env_factors(vllm_config: VllmConfig) -> dict[str, Any]:
     }
 
 
+def _normalized_native_compile_env() -> dict[str, str | None]:
+    """Return `_NATIVE_TPU_COMPILE_ENV_VARS` normalized for CPU/TPU cache parity."""
+    native: dict[str, str | None] = {
+        name: os.getenv(name) for name in _NATIVE_TPU_COMPILE_ENV_VARS
+    }
+    xla_flags = native.get("XLA_FLAGS")
+    if xla_flags and "--xla_force_host_platform_device_count" in xla_flags:
+        cleaned = re.sub(
+            r"--xla_force_host_platform_device_count(?:=\S+|\s+\S+)", "", xla_flags
+        ).strip()
+        native["XLA_FLAGS"] = cleaned or None
+    return native
+
+
 def compute_tpu_compilation_hash(
     vllm_config: VllmConfig, *, include_kv: bool = True
 ) -> str:
@@ -563,7 +758,7 @@ def compute_tpu_compilation_hash(
         # routing_moe.py exports tokamax's routing MoE kernel into the program.
         "tokamax": importlib_metadata.version("tokamax"),
         "env": {**_tpu_compile_env_factors(), **_model_env_factors(vllm_config)},
-        "native_env": {name: os.getenv(name) for name in _NATIVE_TPU_COMPILE_ENV_VARS},
+        "native_env": _normalized_native_compile_env(),
         # vLLM env vars that pick a different TPU program without changing
         # vLLM's config hash. The pooled GDN op compares the raw
         # VLLM_KV_CACHE_LAYOUT with "HND" (`_is_seq_along_lane_pool`), while
@@ -856,6 +1051,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         self,
         graph: fx.GraphModule,
         example_inputs: list[Any],
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], Any | None]:
         """Compile `graph` with TpuBackend, and grab its serializable entry.
 
@@ -895,6 +1091,9 @@ class TpuCompilerAdaptor(CompilerInterface):
         from vllm_torchtpu.kernels import scheduling_groups
 
         scheduling_groups.reset_scheduling_group_ids()
+        if envs.VLLM_TPU_COMPILE_ONLY:
+            with torch._guards.tracing(tracing_ctx):
+                return self._run_compile_only_backend(graph, example_inputs, size=size)
         with torch._guards.tracing(tracing_ctx):
             compiled_fn = _tpu_backend(graph, example_inputs)
 
@@ -913,6 +1112,50 @@ class TpuCompilerAdaptor(CompilerInterface):
                     e,
                 )
         return compiled_fn, entry
+
+    def _run_compile_only_backend(
+        self,
+        graph: fx.GraphModule,
+        example_inputs: list[Any],
+        size: int | None = None,
+    ) -> tuple[Callable[..., Any], Any]:
+        """Compile `graph` on CPU without physical TPUs.
+
+        When ``VLLM_TPU_COMPILE_ONLY_SKIP_MLIR=1``, writes a lightweight
+        ``CompileOnlyMlirArtifact`` placeholder (Option 4a: FX cache only).
+        Otherwise, runs the full zero-``torch_tpu``-change CPU AOT compiler
+        (``compile_cpu_aot_bundle``) producing a native ``BundledAOTAutogradResult``
+        with real TPU-compiled PJRT executable bytes replayable directly on TPU.
+        """
+        if envs.VLLM_TPU_COMPILE_ONLY_SKIP_MLIR:
+            mlir_text = graph.print_readable(print_output=False)
+            entry: Any = CompileOnlyMlirArtifact(
+                mlir_text=mlir_text,
+                target_chip=envs.TPU_ACCELERATOR_TYPE or "",
+            )
+            return _make_compile_only_stub(graph, size=size), entry
+
+        if envs.VLLM_TPU_COMPILE_ONLY_AOT:
+            from vllm_torchtpu.compilation.cpu_aot_compiler import (
+                compile_cpu_aot_bundle,
+            )
+
+            bundled_entry = compile_cpu_aot_bundle(
+                graph,
+                example_inputs,
+            )
+            return _make_compile_only_stub(graph, size=size), bundled_entry
+
+        from vllm_torchtpu.compilation.cpu_aot_compiler import (
+            export_fx_to_mlir_text,
+        )
+
+        mlir_text = export_fx_to_mlir_text(graph, example_inputs)
+        entry = CompileOnlyMlirArtifact(
+            mlir_text=mlir_text,
+            target_chip=envs.TPU_ACCELERATOR_TYPE or "",
+        )
+        return _make_compile_only_stub(graph, size=size), entry
 
     def _reload_compiled(
         self,
@@ -976,6 +1219,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         example_inputs: list[Any],
         was_wrapped: bool,
         fingerprint: str | None,
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], bool]:
         """Compile `graph`, save its entry to `save_path`, and rebuild its runnable.
 
@@ -985,6 +1229,18 @@ class TpuCompilerAdaptor(CompilerInterface):
         `orig_graph` is the caller's untouched graph, copied again only if a
         fallback recompile is needed.
         """
+        if envs.VLLM_TPU_COMPILE_ONLY:
+            compiled_fn, entry = self._run_backend(graph, example_inputs, size=size)
+            saved = save_path is not None and self._save_handle(
+                key,  # type: ignore[arg-type]
+                save_path,  # type: ignore[arg-type]
+                entry,
+                graph,
+                was_wrapped,
+                fingerprint,
+            )
+            return compiled_fn, saved
+
         with executable_reload.track_compilation() as compile_tracker:
             compiled_fn, entry = self._run_backend(graph, example_inputs)
 
@@ -1157,8 +1413,15 @@ class TpuCompilerAdaptor(CompilerInterface):
         built from exactly this graph.
         """
         try:
-            with open(path, "rb") as f:
-                payload = pickle.load(f)
+            if envs.VLLM_TPU_COMPILE_ONLY:
+                from vllm_torchtpu.compilation.cpu_aot_compiler import (
+                    load_handle_without_pjrt,
+                )
+
+                payload = load_handle_without_pjrt(path)
+            else:
+                with open(path, "rb") as f:
+                    payload = pickle.load(f)
         except Exception as e:
             logger.warning("[TpuCompilerAdaptor] Unreadable artifact %s: %s", path, e)
             return None
@@ -1168,6 +1431,11 @@ class TpuCompilerAdaptor(CompilerInterface):
             reason = f"unexpected payload type {type(payload).__name__}"
         elif payload.entry is None:
             reason = "no bundled entry"
+        elif (
+            isinstance(payload.entry, CompileOnlyMlirArtifact)
+            and not envs.VLLM_TPU_COMPILE_ONLY
+        ):
+            reason = "compile-only MLIR artifact requires TPU compilation"
         elif payload.signature != shape_variants.graph_signature(graph):
             # Not what makes the bundled entry safe -- that comes from wrapper
             # and executable being one object, with no lookup left to drift.
@@ -1194,6 +1462,10 @@ class TpuCompilerAdaptor(CompilerInterface):
                 "[TpuCompilerAdaptor] Ignoring artifact %s: %s", path, reason
             )
             return None
+
+        if envs.VLLM_TPU_COMPILE_ONLY:
+            stub = _make_compile_only_stub(graph)
+            return self._unwrap_compiled_fn(stub) if was_wrapped else stub
 
         try:
             return _deserialize_entry(payload.entry)
@@ -1463,6 +1735,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             save_path,
             key,
             label=f"range {compile_range}",
+            size=size,
         )
 
         # Offer this bucket to later traces of the same model, so a graph that
@@ -1481,6 +1754,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         *,
         label: str,
         try_local: bool = False,
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], tuple[str, str, bool] | None]:
         """Compile `graph` or replay a local/peer artifact when `save_path` is set."""
         # aot_autograd (inside TpuBackend) requires tuple outputs. Deep-copied
@@ -1525,7 +1799,10 @@ class TpuCompilerAdaptor(CompilerInterface):
         )
         store_path = (
             self._store_path(key, example_inputs, was_wrapped, fingerprint)
-            if compiled_fn is None and save_path is not None and key is not None
+            if compiled_fn is None
+            and save_path is not None
+            and key is not None
+            and not rank_dependent
             else None
         )
         if compiled_fn is None and save_path is not None:
@@ -1582,6 +1859,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 example_inputs=example_inputs,
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
+                size=size,
             )
             handle = (
                 (key, save_path, was_wrapped)
@@ -1631,6 +1909,15 @@ class TpuCompilerAdaptor(CompilerInterface):
         """
         assert isinstance(handle, tuple) and len(handle) == 3
         key, path, _saved_was_wrapped = handle
+        if self.cache_dir is not None and not os.path.exists(path):
+            relocated = os.path.join(self.cache_dir, key)
+            if os.path.exists(relocated):
+                path = relocated
+        save_path = (
+            os.path.join(self.cache_dir, key)
+            if self.cache_dir is not None and not self._disable_cache
+            else path
+        )
         size = _single_size(compile_range)
         # Screened on the load path too, and for a second reason beyond
         # "unsupported bucket": vLLM's key is (subgraph, bucket) with no graph
@@ -1671,24 +1958,62 @@ class TpuCompilerAdaptor(CompilerInterface):
                     else None
                 )
             )
-            # Self-heal: overwrite the artifact vLLM will hand us again next
-            # run. Without this a single stale entry recompiles forever.
             can_save = self.cache_dir is not None and not self._disable_cache
-            compiled_fn, saved = self._compile_and_persist(
-                key=key,
-                save_path=path if can_save else None,
-                graph=graph,
-                orig_graph=orig_graph,
-                example_inputs=example_inputs,
-                was_wrapped=was_wrapped,
-                fingerprint=fingerprint,
+            store_path = (
+                self._store_path(key, example_inputs, was_wrapped, fingerprint)
+                if can_save and not rank_dependent
+                else None
             )
-            # The save replaced `path` with a new file, so a store entry that
-            # was a link to the stale one would still hand out the stale
-            # artifact on the next miss: point it at the new file.
-            store_path = self._store_path(key, example_inputs, was_wrapped, fingerprint)
-            if saved and store_path is not None:
-                self._link_artifact(path, store_path)
+            peer: tuple[Callable[..., Any], str] | None = None
+            if can_save:
+                if store_path is not None and os.path.exists(store_path):
+                    stored = self._replay(store_path, graph, was_wrapped, fingerprint)
+                    if stored is not None:
+                        peer = (stored, store_path)
+                if (
+                    peer is None
+                    and not rank_dependent
+                    and fingerprint is not None
+                    and envs.TPU_PRECOMPILE_PEER_REPLAY
+                ):
+                    peer = self._replay_from_peer(key, graph, was_wrapped, fingerprint)
+            if peer is not None:
+                compiled_fn, peer_path = peer
+                logger.info(
+                    "[TpuCompilerAdaptor] Replayed %s from %s during load",
+                    key,
+                    peer_path,
+                )
+                self._link_artifact(peer_path, save_path)
+                if store_path is not None and peer_path != store_path:
+                    self._link_artifact(peer_path, store_path)
+            else:
+                # Self-heal: overwrite the artifact vLLM will hand us again next
+                # run. Without this a single stale entry recompiles forever.
+                compiled_fn, saved = self._compile_and_persist(
+                    key=key,
+                    save_path=save_path if can_save else None,
+                    graph=graph,
+                    orig_graph=orig_graph,
+                    example_inputs=example_inputs,
+                    was_wrapped=was_wrapped,
+                    fingerprint=fingerprint,
+                    size=size,
+                )
+                # The save replaced `save_path` with a new file, so a store
+                # entry that was a link to the stale one would still hand out
+                # the stale artifact on the next miss: point it at the new file.
+                if saved and store_path is not None:
+                    self._link_artifact(save_path, store_path)
+                if (
+                    can_save
+                    and envs.TPU_PRECOMPILE_PEER_REPLAY
+                    and fingerprint is not None
+                ):
+                    if saved:
+                        self._clear_failed(key)
+                    else:
+                        self._mark_failed(key, fingerprint)
 
         if was_wrapped:
             compiled_fn = self._unwrap_compiled_fn(compiled_fn)

@@ -123,6 +123,12 @@ def _input_meta(value: Any) -> Any:
 
 
 def _plain_backend(graph: fx.GraphModule, example_inputs: list[Any]):
+    from vllm_torchtpu import envs
+
+    if envs.VLLM_TPU_COMPILE_ONLY:
+        from vllm_torchtpu.compilation.tpu_compiler import _make_compile_only_stub
+
+        return _make_compile_only_stub(graph)
     return torch._dynamo.lookup_backend("tpu")(graph, example_inputs)
 
 
