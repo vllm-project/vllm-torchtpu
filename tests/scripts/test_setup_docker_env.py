@@ -477,8 +477,8 @@ class TestSetupDockerEnv(unittest.TestCase):
             ("missing_image", "dev", "tpu-sync", "", "Could not resolve"),
             ("bad_digest", "dev", "tpu-sync", "latest", "not a sha256 digest"),
             ("with_ci_image", "dev", "tpu-sync", "sha256:" + "0" * 64, "not both"),
-            # A misconfigured -prod or -omni build stops too, rather than
-            # ignoring the override and building in full.
+            # A misconfigured -prod build stops too, rather than ignoring the
+            # override and building in full.
             ("prod_no_leg", "prod", "", "sha256:" + "0" * 64, "not a torch-tpu"),
             (
                 "prod_with_ci_image",
@@ -487,7 +487,6 @@ class TestSetupDockerEnv(unittest.TestCase):
                 "sha256:" + "0" * 64,
                 "not both",
             ),
-            ("omni_no_leg", "omni", "", "sha256:" + "0" * 64, "not a torch-tpu"),
         ):
             with self.subTest(case=label):
                 extra_env = {"BASE_IMAGE_OVERRIDE": "example.com/img:lkg"}
@@ -532,7 +531,7 @@ class TestSetupDockerEnv(unittest.TestCase):
         # The image has this commit's pinned vLLM; a build asking for another
         # (VLLM_COMMIT_HASH_OVERRIDE) would credit the pinned one's results to
         # it. Every target stops, so a NIGHTLY=1 -prod build doesn't run in full.
-        for target in ("dev", "prod", "omni"):
+        for target in ("dev", "prod"):
             with self.subTest(target=target):
                 proc, calls = self._run(
                     target=target,
@@ -547,10 +546,10 @@ class TestSetupDockerEnv(unittest.TestCase):
                 self.assertEqual(_docker_calls(calls, "build"), [])
                 self.assertEqual(_docker_calls(calls, "push"), [])
 
-    def test_base_image_override_keeps_prod_and_omni_per_commit(self) -> None:
-        # A canary's -prod (NIGHTLY=1) and -omni builds ignore the override and
-        # layer over this commit's own image.
-        for target in ("prod", "omni"):
+    def test_base_image_override_keeps_prod_per_commit(self) -> None:
+        # A canary's -prod build (NIGHTLY=1) ignores the override and layers
+        # over this commit's own image.
+        for target in ("prod",):
             with self.subTest(target=target):
                 base = f"{_IMAGE_REPO}:deadbeef-{_PINNED_VLLM}-{target}"
                 delta = f"{base}-torch-tpu_0.2.0.dev20261122_abc"
