@@ -1517,16 +1517,20 @@ class TpuPlatform(Platform):
             transfer_config is not None
             and transfer_config.kv_connector == "DecodeBenchConnector"
         )
-        if is_hybrid and cache_config.enable_prefix_caching and not is_decode_bench:
-            if not unified_kv_layout_enabled(vllm_config):
-                # Seed copies live on the pooled path only, so the per-layer
-                # layout restores no Mamba state on a prefix-cache hit and
-                # would silently generate from an unrelated slot.
-                raise NotImplementedError(
-                    "Prefix caching on hybrid Mamba models requires the "
-                    "unified KV pool; remove "
-                    "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0."
-                )
+        # Seed copies live on the pooled path only, so the per-layer layout
+        # restores no Mamba state on a prefix-cache hit and would silently
+        # generate from an unrelated slot.
+        if (
+            is_hybrid
+            and cache_config.enable_prefix_caching
+            and not is_decode_bench
+            and not unified_kv_layout_enabled(vllm_config)
+        ):
+            raise NotImplementedError(
+                "Prefix caching on hybrid Mamba models requires the "
+                "unified KV pool; remove "
+                "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0."
+            )
         if (
             is_attention_free
             and cache_config.enable_prefix_caching
