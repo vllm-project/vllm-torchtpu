@@ -31,6 +31,14 @@ x-kube-plugin: &kube_plugin
   kubernetes:
     podTemplate: tpu-launcher
 
+# Launcher pods only invoke .buildkite/kubernetes/run.sh; workload code runs
+# inside WORKLOAD_IMAGE, so full git history is unnecessary here. Merged into
+# step-level env (rather than top-level env) so shallow flags never leak into
+# later pipeline uploads on non-kube queues.
+x-kube-git-env: &kube_git_env
+  BUILDKITE_GIT_CLONE_FLAGS: "-v --depth=1 --no-tags"
+  BUILDKITE_GIT_FETCH_FLAGS: "-v --prune --depth=1 --no-tags"
+
 x-tpu-step-defaults: &tpu_step
   depends_on: "build_docker"
   # Covers queueing too: the agent pod starts at once and waits inside the
@@ -77,6 +85,7 @@ steps:
         if: 'build.env("NIGHTLY") != "1"'
         parallelism: 3
         env:
+          <<: *kube_git_env
           SHAPE: *shape_single
         plugins:
           - *kube_plugin
@@ -91,6 +100,7 @@ steps:
         if: 'build.env("NIGHTLY") != "1"'
         parallelism: 3
         env:
+          <<: *kube_git_env
           SHAPE: *shape_multi
         plugins:
           - *kube_plugin
@@ -108,6 +118,7 @@ steps:
         if: 'build.env("NIGHTLY") != "1"'
         parallelism: 3
         env:
+          <<: *kube_git_env
           SHAPE: *shape_single
           # bktec splits over a plain `pytest --collect-only`, which does not
           # see the `-m` filter in test-cmd, so without this the nightly-only
@@ -127,6 +138,7 @@ steps:
         <<: *tpu_step
         if: 'build.env("NIGHTLY") != "1"'
         env:
+          <<: *kube_git_env
           SHAPE: *shape_multi
         plugins:
           - *kube_plugin
@@ -141,6 +153,7 @@ steps:
         if: 'build.env("NIGHTLY") == "1"'
         parallelism: 3
         env:
+          <<: *kube_git_env
           SHAPE: *shape_single
           PYTEST_ADDOPTS: "-m 'not multichip'"
         plugins:
@@ -159,6 +172,7 @@ steps:
         <<: *tpu_step
         if: 'build.env("NIGHTLY") == "1"'
         env:
+          <<: *kube_git_env
           SHAPE: *shape_multi
           # The DSv4 DSpark tests compile DeepSeek-V4 on eight ranks, and the
           # saved artifacts reach ~70 GB within minutes. On the pod's ephemeral
@@ -182,6 +196,7 @@ steps:
         if: 'build.env("NIGHTLY") == "1"'
         parallelism: 3
         env:
+          <<: *kube_git_env
           SHAPE: *shape_single
         plugins:
           - *kube_plugin
@@ -195,6 +210,7 @@ steps:
         <<: *tpu_step
         if: 'build.env("NIGHTLY") == "1"'
         env:
+          <<: *kube_git_env
           SHAPE: *shape_multi
         plugins:
           - *kube_plugin

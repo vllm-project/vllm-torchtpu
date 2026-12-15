@@ -43,6 +43,14 @@ x-kube-plugin: &kube_plugin
   kubernetes:
     podTemplate: tpu-launcher
 
+# Launcher pods only invoke .buildkite/kubernetes/run*.sh; workload code runs
+# inside WORKLOAD_IMAGE, so full git history is unnecessary here. Merged into
+# step-level env (rather than top-level env) so shallow flags never leak into
+# later pipeline uploads on non-kube queues.
+x-kube-git-env: &kube_git_env
+  BUILDKITE_GIT_CLONE_FLAGS: "-v --depth=1 --no-tags"
+  BUILDKITE_GIT_FETCH_FLAGS: "-v --prune --depth=1 --no-tags"
+
 x-integration-step-defaults: &integration_step
   depends_on:
     - "build_docker"
@@ -52,6 +60,8 @@ x-integration-step-defaults: &integration_step
   timeout_in_minutes: 1440
   agents:
     queue: "kube"
+  env:
+    <<: *kube_git_env
 
 # The generation's shapes, from bootstrap.py; the defaults are v7x's, for an
 # upload of this file on its own. The multi-chip shape is one host's eight
@@ -73,6 +83,7 @@ steps:
         key: "integration_qwen35_pcp4_dp4_disagg_correctness"
         if: *v7x_only
         env:
+          <<: *kube_git_env
           SHAPE: *shape_multi
           TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL: "1"
           RUN_ROOT: "perf_eval_results/qwen35_pcp4_dp4_disagg_ci"
@@ -88,6 +99,7 @@ steps:
         key: "integration_qwen35_pcp4_2tp2dp_disagg_correctness"
         if: *v7x_only
         env:
+          <<: *kube_git_env
           SHAPE: *shape_multi
           TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL: "1"
           RUN_ROOT: "perf_eval_results/qwen35_pcp4_2tp2dp_disagg_ci"
@@ -104,6 +116,7 @@ steps:
         key: "integration_qwen35_pcp4tp1_tp4dcp2_disagg_correctness"
         if: *v7x_only
         env:
+          <<: *kube_git_env
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
           TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL: "1"
@@ -117,6 +130,7 @@ steps:
       - label: "Integration: qwen35-apc-correctness"
         key: "integration_qwen35_apc_correctness"
         env:
+          <<: *kube_git_env
           SHAPE: *shape_multi
           RUN_ROOT: "perf_eval_results/qwen35_apc_ci"
         <<: *integration_step
@@ -129,6 +143,7 @@ steps:
         key: "integration_qwen35_gpc_global_dram_pool"
         if: *v7x_only
         env:
+          <<: *kube_git_env
           SHAPE: *shape_multi
           RUN_ROOT: "perf_eval_results/qwen35_gpc_dram_pool_ci"
         <<: *integration_step
@@ -143,6 +158,7 @@ steps:
         key: "integration_nightly_qwen35_block_major_disagg_offload"
         if: *nightly_v7x_only
         env:
+          <<: *kube_git_env
           SHAPE: *shape_multi
           TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL: "1"
           RUN_ROOT: "perf_eval_results/qwen35_block_major_ci"
@@ -159,6 +175,7 @@ steps:
         key: "integration_nightly_qwen35_pp4_disagg_offload"
         if: *nightly_v7x_only
         env:
+          <<: *kube_git_env
           SHAPE: *shape_multi
           TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL: "1"
           RUN_ROOT: "perf_eval_results/qwen35_pp4_disagg_offload_ci"
@@ -171,6 +188,7 @@ steps:
       - label: "Integration: compilation-cache-e2e"
         key: "integration_compilation_cache_e2e"
         env:
+          <<: *kube_git_env
           SHAPE: *shape_single
         <<: *integration_step
         # TODO(torch_tpu): Remove once torch_tpu > 0.2.0 lands in pyproject.toml
@@ -193,6 +211,7 @@ steps:
         key: "integration_nightly_dsv4_offload_correctness"
         if: *nightly_v7x_only
         env:
+          <<: *kube_git_env
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
           RUN_ROOT: "perf_eval_results/dsv4_offload_ci"
@@ -226,6 +245,7 @@ steps:
         key: "integration_nightly_glm52_fp4_offload_correctness"
         if: *nightly_v7x_only
         env:
+          <<: *kube_git_env
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
           RUN_ROOT: "perf_eval_results/glm52_fp4_offload_ci"
@@ -246,6 +266,7 @@ steps:
         key: "integration_k3_pruned75_apc_offload_correctness"
         if: *v7x_only
         env:
+          <<: *kube_git_env
           SHAPE: *shape_multi
           TPU_ACCELERATOR_TYPE: "${TPU_ACCELERATOR_TYPE:-tpu7x}"
           RUN_ROOT: "perf_eval_results/k3_pruned75_apc_offload_ci"
@@ -322,6 +343,7 @@ steps:
         depends_on:
           - "build_docker_prod"
         env:
+          <<: *kube_git_env
           SHAPE: *shape_single
           DOCKER_IMAGE_SUFFIX: "-prod"
           # prod omits buildkite-agent; clear the pipeline-level ARTIFACTS_DIR
