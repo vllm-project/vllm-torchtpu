@@ -44,7 +44,7 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
     ragged_gather_reduce,
 )
 
-from . import mxfp8
+from . import expert_norm, mxfp8
 
 MXFP8_BLOCK = 32
 _E4M3_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
@@ -79,6 +79,31 @@ def relu2(x: jax.Array) -> jax.Array:
     """`relu(x) ** 2` in FP32, rounded to `x.dtype`."""
     x32 = jnp.maximum(x.astype(jnp.float32), 0.0)
     return (x32 * x32).astype(x.dtype)
+
+
+def expert_norm_rows(
+    first_row: jax.Array | int,
+    y_rows: jax.Array,
+    *,
+    group_ends: jax.Array,
+    norm_scale: jax.Array,
+    eps: float,
+) -> jax.Array:
+    """Per-expert output RMSNorm of sorted rows `first_row + i` of `y_rows`.
+
+    Sorted rows are grouped by local expert (`group_ends` [E], cumulative);
+    rows past the groups were never written by the GMM, may hold anything,
+    and come out as zeros.
+    """
+    num_experts = norm_scale.shape[0]
+    rows = first_row + jnp.arange(y_rows.shape[0], dtype=jnp.int32)
+    expert = jnp.minimum(
+        jnp.sum(rows[:, None] >= group_ends[None, :], axis=1), num_experts - 1
+    )
+    valid = (rows < group_ends[-1])[:, None]
+    y32 = jnp.where(valid, y_rows.astype(jnp.float32), 0.0)
+    rstd = jax.lax.rsqrt(jnp.mean(y32 * y32, axis=-1, keepdims=True) + eps)
+    return (y32 * rstd * norm_scale[expert]).astype(y_rows.dtype)
 
 
 def _map_computed_rows(
@@ -203,18 +228,15 @@ def routed_experts(
         a, w2, rhs_scale=w2_scale, tile_info=_gmm_tiles(a.shape[0], *w2.shape[1:])
     )
 
-    def expert_norm(start: jax.Array | int, y_rows: jax.Array) -> jax.Array:
-        # Sorted rows are grouped by local expert; rows past the groups were
-        # never written by the GMM and may hold anything.
-        rows = start + jnp.arange(y_rows.shape[0], dtype=jnp.int32)
-        expert = jnp.minimum(
-            jnp.sum(rows[:, None] >= ends[None, :], axis=1), num_experts - 1
+    if use_ep and expert_norm.fits(y, norm_scale):
+        normed = expert_norm.expert_norm_rows(y, norm_scale, ends, eps=eps)
+    else:
+        normed = map_computed_rows(
+            functools.partial(
+                expert_norm_rows, group_ends=ends, norm_scale=norm_scale, eps=eps
+            ),
+            y,
         )
-        y32 = jnp.where((rows < num_computed)[:, None], y_rows.astype(jnp.float32), 0.0)
-        rstd = jax.lax.rsqrt(jnp.mean(y32 * y32, axis=-1, keepdims=True) + eps)
-        return (y32 * rstd * norm_scale[expert]).astype(y_rows.dtype)
-
-    normed = map_computed_rows(expert_norm, y)
 
     if use_ep and use_sparse_core and revert.size > onehot_moe_permute_threshold:
         # Reads only this rank's routes, as `moe_gmm`'s EP combine does.
