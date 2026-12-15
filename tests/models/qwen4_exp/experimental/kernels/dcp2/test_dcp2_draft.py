@@ -168,9 +168,7 @@ DRAFT_ROWS = [
 # attention calls test_dcp2_op.py already checks it on, so here it would only
 # repeat the draft wrappers' plumbing.
 @pytest.mark.parametrize("partial_kernels", ["production"], indirect=True)
-@pytest.mark.parametrize(
-    "case,variant,main_slot", ci_cases(DRAFT_ROWS, DRAFT_ROWS[0])
-)
+@pytest.mark.parametrize("case,variant,main_slot", ci_cases(DRAFT_ROWS, DRAFT_ROWS[0]))
 def test_dcp_draft_matches_replicated_draft(
     interpret,
     rpa_stand_in,
