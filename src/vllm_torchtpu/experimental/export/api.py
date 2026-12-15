@@ -310,3 +310,34 @@ class ExportableTextOnlyLLM(ExportableModel, Protocol):
         dynamic per-row stochastic or penalized sampling.
         """
         ...
+
+    def compile_env(self) -> Mapping[str, str]:
+        """Optional XLA env option overrides merged into metadata compile_options."""
+        return {}
+
+    def libtpu_init_args(self) -> Sequence[str]:
+        """Optional libtpu/XLA flag tokens merged into metadata env_option_overrides."""
+        return ()
+
+    def device_assignment(self) -> Sequence[int] | None:
+        """Optional logical-to-physical device assignment for compile_options."""
+        return None
+
+    def forward_case_variants(
+        self, bucket_size: int
+    ) -> tuple[Any, Sequence[Any]] | None:
+        """Optional `(selector_fn, branch_models)` for per-step forward dispatch."""
+        del bucket_size
+        return None
+
+    def draft_case_variants(self, bucket_size: int) -> tuple[Any, Sequence[Any]] | None:
+        """Optional `(selector_fn, branch_models)` for per-step draft dispatch."""
+        del bucket_size
+        return None
+
+    def drafter_intermediates(
+        self, bucket_size: int
+    ) -> Mapping[str, ShapeDtypeStruct] | None:
+        """Optional override for draft intermediate tensor specs at `bucket_size`."""
+        del bucket_size
+        return None

@@ -960,12 +960,14 @@ def fit_num_blocks_to_hbm_budget(
         )
     if kv_cache_memory_bytes:
         available = kv_cache_memory_bytes
+        effective_reserve = 0
         limit_msg = f"--kv-cache-memory-bytes {kv_cache_memory_bytes}"
     else:
         if devices is None:
             devices = [torch.device("tpu")]
         budget = utils.compute_hbm_budget(devices, gpu_memory_utilization)
         available = budget.available
+        effective_reserve = rvllm_runtime_reserve_bytes
         limit_msg = (
             f"{budget.total_used} bytes in use of {budget.cap} allowed by "
             f"--gpu-memory-utilization {gpu_memory_utilization} "
@@ -975,9 +977,7 @@ def fit_num_blocks_to_hbm_budget(
     total_bytes = state_bytes_fn(num_blocks)
     block_bytes = state_bytes_fn(num_blocks + 1) - total_bytes
     fixed_bytes = total_bytes - num_blocks * block_bytes
-    fitted = (
-        max(available - rvllm_runtime_reserve_bytes - fixed_bytes, 0) // block_bytes
-    )
+    fitted = max(available - effective_reserve - fixed_bytes, 0) // block_bytes
     if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
         from vllm.distributed import get_world_group
 
@@ -990,13 +990,13 @@ def fit_num_blocks_to_hbm_budget(
         raise ValueError(
             f"no KV cache block ({block_bytes} bytes) fits in the KV budget after "
             f"{fixed_bytes} bytes of recurrent state and "
-            f"{rvllm_runtime_reserve_bytes} bytes of runtime reserve: {limit_msg}; "
+            f"{effective_reserve} bytes of runtime reserve: {limit_msg}; "
             "raise the budget or pass --num-blocks"
         )
     updated = dataclasses.replace(
         export_config,
         num_blocks=fitted,
-        hbm_reserve_bytes_per_device=rvllm_runtime_reserve_bytes,
+        hbm_reserve_bytes_per_device=effective_reserve,
     )
     return fitted, updated
 
@@ -1075,6 +1075,10 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
             self._export_config = dataclasses.replace(
                 self._export_config, uses_mrope=True
             )
+        self._init_unified_hybrid_pool(unified_hybrid_pool)
+
+    def _init_unified_hybrid_pool(self, unified_hybrid_pool: bool) -> None:
+        """Validates and enables unified hybrid page pool mode when requested."""
         if (
             unified_hybrid_pool
             or self._export_config.recurrent_pages_per_slot is not None
@@ -1132,12 +1136,13 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
     ) -> int:
         """Sets `num_blocks` to the KV blocks that fit this rank's KV budget.
 
-        Same budget as `TPUWorker.determine_available_memory`: `kv_cache_memory_bytes`
-        when given, otherwise the HBM limit of `devices` (default: this rank's TPU)
-        times `gpu_memory_utilization`, minus the HBM already in use (the loaded
-        model). Subtracts `rvllm_runtime_reserve_bytes` (default 4 GiB per device)
-        and any fixed recurrent state before dividing by per-block state bytes,
-        and records `hbm_reserve_bytes_per_device` on `self._export_config`.
+        When `kv_cache_memory_bytes` is given, uses that exact byte budget (without
+        subtracting `rvllm_runtime_reserve_bytes`). Otherwise follows
+        `TPUWorker.determine_available_memory` (the HBM limit of `devices` times
+        `gpu_memory_utilization`, minus the HBM already in use) and subtracts
+        `rvllm_runtime_reserve_bytes` (default 4 GiB per device) plus any fixed
+        recurrent state before dividing by per-block state bytes, recording the
+        effective reserve in `hbm_reserve_bytes_per_device` on `self._export_config`.
         """
         fitted, self._export_config = fit_num_blocks_to_hbm_budget(
             self._export_config,

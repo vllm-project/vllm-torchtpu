@@ -219,12 +219,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     export_group.add_argument(
+        "--runtime-reserve-gib",
         "--rvllm-runtime-reserve-gib",
+        dest="runtime_reserve_gib",
         type=float,
         default=4.0,
         help=(
             "Per-device HBM (GiB) reserved for runtime helper executables and "
-            "temporary buffers when auto-sizing num_blocks to HBM. Default 4.0."
+            "temporary buffers when auto-sizing num_blocks to HBM (ignored when "
+            "--kv-cache-memory-bytes is set). Default 4.0."
         ),
     )
     export_group.add_argument(
@@ -260,7 +263,7 @@ _EXPORT_DESTS = frozenset(
         "max_verify_tokens",
         "debug_taps",
         "export_mode",
-        "rvllm_runtime_reserve_gib",
+        "runtime_reserve_gib",
         "unified_hybrid_pool",
         "export_worker",
         "jax_coordinator",
@@ -553,7 +556,7 @@ def run_export_from_args(
             export_cfg, speculative_config=speculative_config
         )
 
-    reserve_gib = float(getattr(args, "rvllm_runtime_reserve_gib", 4.0))
+    reserve_gib = float(getattr(args, "runtime_reserve_gib", 4.0))
     if reserve_gib < 0:
         raise ValueError(f"--rvllm-runtime-reserve-gib must be >= 0, got {reserve_gib}")
     rvllm_runtime_reserve_bytes = round(reserve_gib * (1024**3))

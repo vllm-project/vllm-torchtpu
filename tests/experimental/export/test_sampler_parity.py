@@ -14,6 +14,7 @@
 """The exporter's sampler is a copy of the TPU runner's; the two must agree."""
 
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -69,9 +70,15 @@ def test_exporter_candidate_blocks_match_the_tpu_runner():
     kwargs = {"all_greedy": False, "topk_candidates": blocks}
 
     expected = _runner_sample(logits, temperatures, u, top_k, top_p, **kwargs)
-    actual = random_sample.sample_from_logits(
-        logits, temperatures, u, top_k, top_p, **kwargs
-    )
+    with mock.patch.object(
+        random_sample,
+        "apply_top_k_top_p_candidates",
+        wraps=random_sample.apply_top_k_top_p_candidates,
+    ) as spy:
+        actual = random_sample.sample_from_logits(
+            logits, temperatures, u, top_k, top_p, **kwargs
+        )
+        spy.assert_called_once()
     torch.testing.assert_close(actual, expected)
 
 

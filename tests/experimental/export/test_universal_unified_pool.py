@@ -478,11 +478,23 @@ def test_cli_parses_unified_pool_and_reserve_flags() -> None:
         ]
     )
     assert args.unified_hybrid_pool is True
-    assert args.rvllm_runtime_reserve_gib == pytest.approx(6.5)
+    assert args.runtime_reserve_gib == pytest.approx(6.5)
 
     defaults = cli.parse_args(["--model", "dummy/model", "--output-dir", "/tmp/out"])
     assert defaults.unified_hybrid_pool is False
-    assert defaults.rvllm_runtime_reserve_gib == pytest.approx(4.0)
+    assert defaults.runtime_reserve_gib == pytest.approx(4.0)
+
+    primary = cli.parse_args(
+        [
+            "--model",
+            "dummy/model",
+            "--output-dir",
+            "/tmp/out",
+            "--runtime-reserve-gib",
+            "2.5",
+        ]
+    )
+    assert primary.runtime_reserve_gib == pytest.approx(2.5)
 
 
 # ---------------------------------------------------------------------------
@@ -812,3 +824,84 @@ def test_exporter_metadata_contract_for_unified_hybrid_pool(
     assert "mamba_state_blocks" in user_ins
     assert user_ins["mamba_state_blocks"]["shape"] == [max_num_seqs, 2]
     assert "mamba_state_indices" not in user_ins
+
+
+def test_fit_num_blocks_explicit_kv_memory_skips_default_reserve() -> None:
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="fake-hybrid",
+        target_tpu="tpu7x",
+        vocab_size=32,
+        hidden_size=8,
+        num_layers=2,
+        num_blocks=16,
+        max_num_seqs=4,
+        max_model_len=32,
+        block_size=4,
+        token_buckets=(4,),
+        req_buckets=(4,),
+    )
+    block_bytes = 64 * 1024 * 1024  # 64 MiB per block
+    # 2 GiB explicit budget < 4 GiB default reserve; must NOT subtract reserve.
+    fitted, updated = universal_adapter.fit_num_blocks_to_hbm_budget(
+        cfg,
+        state_bytes_fn=lambda n: n * block_bytes,
+        gpu_memory_utilization=0.9,
+        kv_cache_memory_bytes=2 * 1024**3,
+    )
+    assert fitted == 32
+    assert updated.num_blocks == 32
+    assert updated.hbm_reserve_bytes_per_device == 0
+
+
+@pytest.mark.parametrize(
+    "has_recurrent,flag,explicit_pages,expect_error",
+    [
+        (True, True, None, None),
+        (True, True, 99, "layout.pages_per_slot"),
+        (False, False, 2, "no recurrent layers"),
+    ],
+)
+def test_init_unified_hybrid_pool_branch(
+    has_recurrent: bool,
+    flag: bool,
+    explicit_pages: int | None,
+    expect_error: str | None,
+) -> None:
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="fake",
+        target_tpu="tpu7x",
+        vocab_size=32,
+        hidden_size=8,
+        num_layers=2,
+        num_blocks=8,
+        max_num_seqs=2,
+        max_model_len=16,
+        block_size=4,
+        token_buckets=(4,),
+        req_buckets=(2,),
+        recurrent_pages_per_slot=explicit_pages,
+    )
+    adapter = object.__new__(universal_adapter.UniversalVllmExportableLLM)
+    adapter._export_config = cfg
+    adapter._unified_hybrid_pool = False
+    adapter._unified_pool_layout = None
+    fake_layout = unified_pool.UnifiedHybridPoolLayout.from_specs(
+        kv_specs=[api.ShapeDtypeStruct((8, 4, 8), "bf16")],
+        recurrent_layer_specs=[[api.ShapeDtypeStruct((3, 3, 4), "f32")]],
+    )
+    with (
+        mock.patch.object(adapter, "_has_recurrent_layers", return_value=has_recurrent),
+        mock.patch.object(
+            adapter, "_build_unified_pool_layout", return_value=fake_layout
+        ),
+    ):
+        if expect_error is not None:
+            with pytest.raises(ValueError, match=expect_error):
+                adapter._init_unified_hybrid_pool(flag)
+        else:
+            adapter._init_unified_hybrid_pool(flag)
+            assert adapter._unified_hybrid_pool is True
+            assert adapter._unified_pool_layout is fake_layout
+            assert adapter._export_config.recurrent_pages_per_slot == (
+                fake_layout.pages_per_slot
+            )

@@ -20,7 +20,7 @@ from unittest import mock
 import pytest
 import torch
 
-from vllm_torchtpu.experimental.export import sampling
+from vllm_torchtpu.experimental.export import random_sample, sampling
 
 BLOCKS = 64
 VOCAB = 128 * 96
@@ -54,8 +54,15 @@ def test_candidate_path_samples_as_the_full_vocabulary(seed) -> None:
     assert int(sampling.use_topk_candidates(temperature, top_k, top_p, BLOCKS)) == 1
     for dtype in (torch.float32, torch.bfloat16):
         args = (logits.to(dtype), temperature, top_k, top_p, min_p, uniform)
-        full = sampling.stochastic_tokens(*args)
-        cand = sampling.stochastic_tokens(*args, topk_candidates=BLOCKS)
+        with mock.patch.object(
+            random_sample,
+            "apply_top_k_top_p_candidates",
+            wraps=random_sample.apply_top_k_top_p_candidates,
+        ) as spy:
+            full = sampling.stochastic_tokens(*args)
+            spy.assert_not_called()
+            cand = sampling.stochastic_tokens(*args, topk_candidates=BLOCKS)
+            spy.assert_called_once()
         torch.testing.assert_close(cand, full)
 
 

@@ -3527,7 +3527,7 @@ def test_draft_hooks_intermediates_override_and_mamba_state_indices() -> None:
     assert "ignored" not in names
 
 
-def test_parse_xla_flag_tokens_and_compile_options_hooks() -> None:
+def test_parse_xla_flag_tokens_and_compile_options_hooks(tmp_path) -> None:
     parsed = exporter._parse_xla_flag_tokens(
         [
             "--xla_tpu_foo=true",
@@ -3541,3 +3541,79 @@ def test_parse_xla_flag_tokens_and_compile_options_hooks() -> None:
         "xla_tpu_bar": 42,
         "xla_tpu_flag": True,
     }
+
+    model = _TinyTorchExportableLLM()
+    model.compile_env = lambda: {"xla_tpu_env_flag": True}  # type: ignore[method-assign]
+    model.libtpu_init_args = lambda: ["--xla_tpu_bar=7"]  # type: ignore[method-assign]
+    model.device_assignment = lambda: [0, 1, 2, 3]  # type: ignore[method-assign]
+
+    out_dir = tmp_path / "compile_hooks"
+    with mock.patch.object(
+        tpu_lowering,
+        "lower_torch_callable_to_mlir",
+        side_effect=_mock_lower_torch_callable_to_mlir,
+    ):
+        exporter.export(model, str(out_dir))
+
+    meta = json.loads((out_dir / "metadata.json").read_text())
+    co = meta["compile_options"]
+    assert co["env_option_overrides"]["xla_tpu_env_flag"] is True
+    assert co["env_option_overrides"]["xla_tpu_bar"] == 7
+    assert co["device_assignment"] == [0, 1, 2, 3]
+
+
+def test_export_draft_case_variants_composes_branches(tmp_path) -> None:
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny",
+        target_tpu="v6e",
+        vocab_size=32,
+        hidden_size=16,
+        num_layers=1,
+        num_kv_heads=2,
+        head_dim=8,
+        dtype="bfloat16",
+        max_num_seqs=4,
+        max_model_len=64,
+        token_buckets=(4,),
+        speculative_config={"method": "mtp", "num_speculative_tokens": 1},
+    )
+    branch_a = object()
+    branch_b = object()
+    model = SimpleNamespace(
+        export_config=cfg,
+        mtp_draft=lambda *a, **kw: None,
+        draft_case_variants=lambda b: (lambda *a: a[0], [branch_a, branch_b]),
+    )
+    drafter = exporter._DRAFTERS["mtp"]
+    lowered_targets: list[Any] = []
+
+    def fake_lower(target, **kwargs):
+        del kwargs
+        lowered_targets.append(target)
+        return f"mlir_{len(lowered_targets)}"
+
+    with (
+        mock.patch.object(
+            tpu_lowering, "lower_torch_draft_to_mlir", side_effect=fake_lower
+        ),
+        mock.patch.object(
+            exporter,
+            "_compose_case_variants",
+            side_effect=lambda mlirs, sel, inputs, name: f"composed({mlirs})",
+        ) as compose,
+    ):
+        variants = exporter._export_draft(
+            model,  # type: ignore[arg-type]
+            drafter,
+            lowered={},
+            draft_weight_names=[],
+            state_specs=[],
+            reshapes={},
+            output_dir=str(tmp_path),
+        )
+    assert lowered_targets == [branch_a, branch_b]
+    compose.assert_called_once()
+    assert "4" in variants
+    assert (
+        tmp_path / "draft_bucket4.mlir"
+    ).read_text() == "composed(['mlir_1', 'mlir_2'])"
