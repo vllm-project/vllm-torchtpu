@@ -18,9 +18,18 @@ directly once its inputs repeat (`SharedFeatures.direct_dispatch`).
 Every call of a compiled region runs Dynamo's Python entry before it reaches
 the graph the backend returned: the eval-frame wrapper, a config patch and
 revert, the guard check, the transformed bytecode that loads each graph input
-by its source, and the disable wrappers around the graph. For the small glue
-regions of a decode step that entry costs more host time than the executable
-call it leads to, and a steady decode step makes several of them.
+by its source, and the disable wrappers around the graph. A steady decode step
+calls several small glue regions.
+
+`compilation/fast_dispatch.py` (`additional_config["tpu_compile"]
+["fast_compiled_call"]`) already skips Dynamo's frame evaluation for every
+`decorators.tpu_compile` region and keeps every guard: it evaluates each cache
+entry's guards and calls the transformed bytecode. This module goes further for
+the few regions built with its `tpu_compile`: it checks a dispatch key instead
+of the guards and calls the backend's graph without the transformed bytecode.
+No measurement in this PR shows that the extra step pays for the guards it
+drops; until a same-rig timing of a decode step's glue regions under
+`fast_compiled_call` and under this field does, the field stays off.
 
 `tpu_compile(fn)` compiles `fn` as `torch.compile(fn, backend="tpu",
 fullgraph=True, dynamic=False)` does, through a backend that wraps the graph
@@ -52,6 +61,19 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
+from torch._dynamo.source import (
+    AttrSource,
+    DictGetItemSource,
+    FSDPNNModuleSource,
+    GetItemSource,
+    GlobalSource,
+    LocalSource,
+    NNModuleSource,
+    ParamBufferSource,
+    UnspecializedBuiltinNNModuleSource,
+    UnspecializedNNModuleSource,
+    UnspecializedParamBufferSource,
+)
 
 from vllm_torchtpu import model_features
 from vllm_torchtpu.compilation import decorators
@@ -64,23 +86,22 @@ logger = init_logger(__name__)
 _MAX_ENTRIES = 512
 
 _VALUES = (int, float, bool, str, type(None), torch.dtype, torch.device, torch.Size)
-# Dynamo source kinds the placeholders are read through, by class name and
-# fields (torch 2.13 on the served image, 2.15 in the unit tests); any other
-# kind keeps that input set on Dynamo. Sources that resolve to their base:
+# Dynamo source classes (pinned torch 2.13.0) the placeholders are read
+# through, matched by exact type; any other source keeps that input set on
+# Dynamo. Sources that resolve to their base:
 _PASSTHROUGH_SOURCES = frozenset(
     {
-        "NNModuleSource",
-        "UnspecializedNNModuleSource",
-        "UnspecializedBuiltinNNModuleSource",
-        "FSDPNNModuleSource",
-        "NotNNModuleSource",
+        NNModuleSource,
+        UnspecializedNNModuleSource,
+        UnspecializedBuiltinNNModuleSource,
+        FSDPNNModuleSource,
     }
 )
 # Sources that read `getattr(base, member)` / `base[index]`.
 _ATTR_SOURCES = frozenset(
-    {"AttrSource", "ParamBufferSource", "UnspecializedParamBufferSource"}
+    {AttrSource, ParamBufferSource, UnspecializedParamBufferSource}
 )
-_ITEM_SOURCES = frozenset({"GetItemSource", "DictGetItemSource"})
+_ITEM_SOURCES = frozenset({GetItemSource, DictGetItemSource})
 
 
 def _tensor_part(x: torch.Tensor, ids: dict) -> tuple:
@@ -135,29 +156,30 @@ def _dispatch_key(args: tuple, kwargs: dict) -> tuple | None:
 def _resolver(source: Any, locate: Callable[[str], Any], fn_globals: dict):
     """A function of (args, kwargs) that reads `source`, a Dynamo source of a
     graph placeholder; None for a source kind it does not read."""
-    if hasattr(source, "local_name"):
+    kind = type(source)
+    if kind is LocalSource:
         return locate(source.local_name)
-    if type(source).__name__ == "GlobalSource":
+    if kind is GlobalSource:
         name = source.global_name
         return lambda a, k: fn_globals[name]
-    base = getattr(source, "base", None)
-    read = None if base is None else _resolver(base, locate, fn_globals)
+    if not (
+        kind in _PASSTHROUGH_SOURCES or kind in _ATTR_SOURCES or kind in _ITEM_SOURCES
+    ):
+        return None
+    read = _resolver(source.base, locate, fn_globals)
     if read is None:
         return None
-    kind = type(source).__name__
     if kind in _PASSTHROUGH_SOURCES:
         return read
-    member = getattr(source, "member", None)
-    if kind in _ATTR_SOURCES and isinstance(member, str):
+    if kind in _ATTR_SOURCES:
+        member = source.member
         return lambda a, k: getattr(read(a, k), member)
-    index = getattr(source, "index", None)
-    if (
-        kind in _ITEM_SOURCES
-        and type(index) in (int, str)  # not e.g. a ConstDictKeySource
-        and not getattr(source, "index_is_slice", False)
-    ):
-        return lambda a, k: read(a, k)[index]
-    return None
+    index = source.index
+    if type(index) not in (int, str):  # not e.g. a ConstDictKeySource
+        return None
+    if kind is GetItemSource and source.index_is_slice:
+        return None
+    return lambda a, k: read(a, k)[index]
 
 
 def _locator(fn: Callable, args: tuple, kwargs: dict) -> Callable[[str], Any]:
@@ -296,7 +318,10 @@ class DirectDispatch:
         entry = self._entries.get(key) if key is not None else None
         if entry is not None:
             return entry(args, kwargs)
-        if key is None or key in self._entries or len(self._entries) >= _MAX_ENTRIES:
+        if key is None or key in self._entries:
+            return self._compiled(*args, **kwargs)
+        if len(self._entries) >= _MAX_ENTRIES:
+            self._note(f"kept on Dynamo: {_MAX_ENTRIES} input sets remembered")
             return self._compiled(*args, **kwargs)
         self._recording = rec = []
         try:
@@ -305,11 +330,14 @@ class DirectDispatch:
             self._recording = None
         entry, why = self._learn(rec, ret, args, kwargs)
         self._entries[key] = entry
-        note = "direct calls on" if entry is not None else f"kept on Dynamo: {why}"
+        self._note("direct calls on" if entry is not None else f"kept on Dynamo: {why}")
+        return ret
+
+    def _note(self, note: str) -> None:
+        """Logs `note` once per region."""
         if note not in self._notes:
             self._notes.add(note)
             logger.info("direct_dispatch %s: %s", self._fn.__qualname__, note)
-        return ret
 
     def _learn(
         self, rec: list, ret: Any, args: tuple, kwargs: dict
@@ -357,9 +385,8 @@ _REGIONS: "weakref.WeakSet[DirectDispatch]" = weakref.WeakSet()
 
 def reset() -> None:
     """Drops every region's direct calls; call it with `torch._dynamo.reset()`,
-    which drops the graphs they call. With the feature on,
-    `TPUModelRunner.profile_run` calls it right after its
-    `torch._dynamo.reset()`."""
+    which drops the graphs they call. `TPUModelRunner.profile_run` calls it
+    right after its `torch._dynamo.reset()` (a no-op when no region exists)."""
     for region in list(_REGIONS):
         region._entries.clear()
 

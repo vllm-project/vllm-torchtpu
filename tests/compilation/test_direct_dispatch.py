@@ -14,6 +14,8 @@
 """SharedFeatures.direct_dispatch: a region called again with inputs it has seen
 calls its compiled graph directly and returns what Dynamo's path returns."""
 
+import contextlib
+
 import pytest
 import torch
 from model_features_test_utils import turn_on
@@ -235,3 +237,113 @@ def test_tpu_compile_first_call_inside_a_compiled_region(monkeypatch, enabled):
     got = inner(a, b, 2, 16)
     assert torch.equal(got[0], ref_src)
     assert isinstance(inner._compiled, DirectDispatch) == enabled
+
+
+def _counting(region: DirectDispatch) -> list:
+    """Counts the calls that go through Dynamo."""
+    calls: list = []
+    compiled = region._compiled
+    region._compiled = lambda *a, **k: calls.append(1) or compiled(*a, **k)
+    return calls
+
+
+def test_unkeyable_arguments_stay_on_dynamo():
+    """An argument the key cannot hold (a set) sends every call to Dynamo and
+    records nothing."""
+
+    def add(x, names):
+        return x + len(names)
+
+    region = DirectDispatch(add)
+    calls = _counting(region)
+    x = torch.arange(4)
+    for _ in range(2):
+        assert torch.equal(region(x, {"a"}), x + 1)
+    assert len(calls) == 2
+    assert not region._entries
+
+
+def _as_dict(x):
+    return {"y": x + 1}
+
+
+def test_unrebuildable_result_is_learned_once_and_kept_on_dynamo():
+    """A dict result is not rebuilt from the graph: the key is recorded with
+    no direct call, and the repeat goes to Dynamo without learning again."""
+    region = DirectDispatch(_as_dict)
+    x = torch.arange(4)
+    assert torch.equal(region(x)["y"], x + 1)
+    assert list(region._entries.values()) == [None]
+    calls = _counting(region)
+    learned = []
+    region._learn = lambda *a: learned.append(1)
+    assert torch.equal(region(x + 1)["y"], x + 2)
+    assert len(calls) == 1
+    assert learned == []
+    assert any("not rebuilt" in note for note in region._notes)
+
+
+def test_backend_with_a_context_stays_on_dynamo(monkeypatch):
+    """Dynamo enters a backend's `backend_ctx_ctor` around every call, which
+    a direct call would skip: such a region keeps every call on Dynamo."""
+    region = DirectDispatch(_spec_tail_like)
+    monkeypatch.setattr(
+        region._backend, "tpu", _ContextBackend(region._backend.tpu), raising=True
+    )
+    a = torch.arange(8).view(4, 2)
+    region(a, a + 1, 2, 16)
+    assert list(region._entries.values()) == [None]
+    assert any("backend_ctx_ctor" in note for note in region._notes)
+
+
+class _ContextBackend:
+    def __init__(self, backend):
+        self.backend = backend
+        self.backend_ctx_ctor = contextlib.nullcontext
+
+    def __call__(self, gm, example_inputs):
+        return self.backend(gm, example_inputs)
+
+
+def test_full_region_logs_once_and_stays_on_dynamo(monkeypatch):
+    monkeypatch.setattr(direct_dispatch, "_MAX_ENTRIES", 1)
+    region = DirectDispatch(_spec_tail_like)
+    a = torch.arange(8).view(4, 2)
+    region(a, a + 1, 2, 16)
+    calls = _counting(region)
+    region(a, a + 1, 3, 16)
+    region(a, a + 1, 1, 16)
+    assert len(calls) == 2
+    assert len(region._entries) == 1
+    assert [n for n in region._notes if "remembered" in n] == [
+        "kept on Dynamo: 1 input sets remembered"
+    ]
+
+
+def test_call_while_compiling_goes_to_dynamo(monkeypatch):
+    """Traced from inside another compiled region, a region that already
+    learned direct calls hands the call to Dynamo to inline."""
+    region = DirectDispatch(_spec_tail_like)
+    a = torch.arange(8).view(4, 2)
+    region(a, a + 1, 2, 16)
+    assert any(e is not None for e in region._entries.values())
+    calls = []
+    region._compiled = lambda *args, **kwargs: calls.append(args) or "dynamo"
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert region(a, a + 1, 2, 16) == "dynamo"
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "mode", [torch.no_grad, torch.inference_mode], ids=["no_grad", "inference"]
+)
+def test_grad_and_inference_modes_have_their_own_keys(mode):
+    region = DirectDispatch(_spec_tail_like)
+    a = torch.arange(8).view(4, 2)
+    with torch.enable_grad():
+        region(a, a + 1, 2, 16)
+    calls = _counting(region)
+    with mode():
+        region(a, a + 1, 2, 16)
+    assert len(calls) == 1
+    assert len(region._entries) == 2

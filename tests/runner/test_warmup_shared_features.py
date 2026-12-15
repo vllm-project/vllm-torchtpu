@@ -201,3 +201,48 @@ def test_runner_region_direct_call_on_tpu(monkeypatch, name):
     # In-place writes (the read offsets) match too.
     for a, r in zip(_flat(list(args)), _flat(list(ref_args))):
         assert torch.equal(a, r), name
+
+
+def test_profile_run_drops_direct_calls_after_the_dynamo_reset(monkeypatch):
+    """`profile_run` clears every direct-dispatch region's direct calls right
+    after its `torch._dynamo.reset()`: they hold the kv=0 profile graphs the
+    reset drops."""
+    from vllm.compilation import wrapper
+
+    from vllm_torchtpu.layers.adapter import linear_common
+
+    _features(monkeypatch, direct_dispatch=True)
+    region = direct_dispatch.DirectDispatch(lambda x: x + 1)
+    region._entries[("learned",)] = None
+    calls = []
+    monkeypatch.setattr(
+        tpu_runner, "set_current_vllm_config", lambda cfg: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(wrapper, "reset_compile_wrapper", lambda m: None)
+    monkeypatch.setattr(linear_common, "_get_quantized_matmul_op", lambda: None)
+    monkeypatch.setattr(linear_common, "_get_quantized_matmul_fp4_op", lambda: None)
+    monkeypatch.setattr(
+        torch._dynamo, "reset", lambda: calls.append(("dynamo", len(region._entries)))
+    )
+    monkeypatch.setattr(
+        tpu_runner,
+        "synchronize_device",
+        lambda: calls.append(("sync", len(region._entries))),
+    )
+    runner = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                cache_dir="c", local_cache_dir="l", compile_sizes=[8]
+            )
+        ),
+        _initialize_attention_kernels=lambda: None,
+        _backbone_token_paddings=lambda: [16],
+        _profile_isolated_cache=contextlib.nullcontext,
+        _dummy_run=lambda *a: calls.append("dummy"),
+        num_reqs_max_model_len=1,
+        max_num_blocks_per_req=1,
+        model=None,
+        enforce_eager=True,
+    )
+    TPUModelRunner.profile_run(runner, 16)
+    assert calls == ["dummy", ("dynamo", 1), ("sync", 0)]

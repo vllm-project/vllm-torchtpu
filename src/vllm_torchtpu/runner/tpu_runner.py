@@ -10545,9 +10545,9 @@ class TPUModelRunner(GPUModelRunner):
             cc.cache_dir, cc.local_cache_dir = saved_cache
             cc.compile_sizes = saved_sizes
             torch._dynamo.reset()
-            if model_features.current().direct_dispatch:
-                # The direct calls of the graphs the reset dropped.
-                direct_dispatch.reset()
+            # The direct calls of the graphs the reset dropped (none unless
+            # SharedFeatures.direct_dispatch built a region).
+            direct_dispatch.reset()
             synchronize_device()
 
             # Sampling subgraphs (Phase A) — uses the restored cache_dir.
