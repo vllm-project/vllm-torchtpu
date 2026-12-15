@@ -434,6 +434,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
 
     def forward_sp_pingpong(
         self,
+        positions: torch.Tensor,
         microbatches: "list[_PingPongBatch]",
         states: list[tuple[torch.Tensor | None, torch.Tensor | None]],
     ) -> list[tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]]:
@@ -450,7 +451,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         with self._layer_owned_reductions():
             attn = [
                 self._attn_sp(
-                    mb.positions,
+                    positions,
                     mb.hidden_states,
                     shard,
                     update,
@@ -748,6 +749,14 @@ class _PingPongMetadata:
         self.index, self.half = index, half
         self._seen: list[tuple[AttentionMetadata, AttentionMetadata]] = []
 
+    def positions_of(self, positions: torch.Tensor) -> torch.Tensor:
+        """This microbatch's rows of the step's positions. The attention
+        slices them where its rope first reads them, so the trace takes
+        positions as an input where the unsplit trace does (after the
+        layer's norm and qkv weights; vllm_torchtpu shape_variants needs
+        every trace of a bucket group to take its inputs in one order)."""
+        return positions[self.index * self.half : (self.index + 1) * self.half]
+
     def __call__(self, metadata: AttentionMetadata) -> AttentionMetadata:
         for src, out in self._seen:
             if src is metadata:
@@ -820,11 +829,10 @@ def _microbatch_metadata(
 
 
 class _PingPongBatch(NamedTuple):
-    """One ping-pong microbatch: its step rows' positions and (first layer)
-    embeddings, its metadata map and its row selection of step-row tensors
+    """One ping-pong microbatch: its (first layer) embeddings, its metadata
+    and positions map and its row selection of step-row tensors
     (the token-padding mask)."""
 
-    positions: torch.Tensor
     hidden_states: torch.Tensor
     metadata: _PingPongMetadata
     rows: Callable[[torch.Tensor], torch.Tensor]
@@ -1244,7 +1252,6 @@ class MiniMaxM3Model(nn.Module):
         half = inputs_embeds.shape[0] // _PINGPONG_MICROBATCHES
         microbatches = [
             _PingPongBatch(
-                positions[i * half : (i + 1) * half],
                 inputs_embeds[i * half : (i + 1) * half],
                 _PingPongMetadata(i, half),
                 functools.partial(_rows_range, i * half, half),
@@ -1253,7 +1260,7 @@ class MiniMaxM3Model(nn.Module):
         ]
         states: list = [(None, None)] * _PINGPONG_MICROBATCHES
         for idx, layer in enumerate(self.layers):
-            out = layer.forward_sp_pingpong(microbatches, states)
+            out = layer.forward_sp_pingpong(positions, microbatches, states)
             states = [(shard, update) for _, shard, update in out]
             if idx > 0 and idx in self.aux_hidden_state_layers:
                 aux_hidden_states.append(

@@ -15,6 +15,7 @@
 
 import functools
 from collections.abc import Callable
+from typing import Protocol
 
 import torch
 from torch import nn
@@ -239,6 +240,7 @@ def norm_rope_heads(
     rotary_emb: nn.Module,
     op: Callable[..., tuple[torch.Tensor, ...]],
     weight_table: torch.Tensor | None = None,
+    rows: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Split ``[q | k | v | index_q | index_k]`` and norm + rotate all but v
     in one kernel, `op` (`ops.qk_norm_rope.get_qk_norm_rope_op` for these
@@ -258,6 +260,7 @@ def norm_rope_heads(
         norms,
         rotary_emb,
         weight_table,
+        rows,
     )
     return op(qkv, cos_sin, weight)
 
@@ -271,9 +274,11 @@ def norm_rope_inputs(
     norms: tuple[GemmaRMSNorm, GemmaRMSNorm, GemmaRMSNorm, GemmaRMSNorm],
     rotary_emb: nn.Module,
     weight_table: torch.Tensor | None = None,
+    rows: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """`norm_rope_heads`' per-token ``cos | sin`` rows and per-head ``1 + w``
-    table, for a norm + rope op over qkv (or any of its columns)."""
+    table, for a norm + rope op over qkv (or any of its columns). ``rows``
+    (an SP ping-pong microbatch's) picks qkv's rows of ``positions``."""
     if not rotary_emb.is_neox_style or rotary_emb.head_size != head_dim:
         raise NotImplementedError("MiniMax M3 rotates NeoX-style within each head.")
     q_norm, k_norm, index_q_norm, index_k_norm = norms
@@ -293,8 +298,19 @@ def norm_rope_inputs(
         )
     assert all(n.variance_epsilon == q_norm.variance_epsilon for n in norms)
     cos_sin = rotary_emb._match_cos_sin_cache_dtype(qkv)
+    if rows is not None:
+        positions = rows(positions)
     cos_sin = cos_sin.index_select(0, positions.flatten())
     return cos_sin, weight
+
+
+class _Microbatch(Protocol):
+    """An SP ping-pong microbatch's maps (model.py `_PingPongMetadata`):
+    the step's metadata of a layer, and the step's positions, to its rows'."""
+
+    def __call__(self, metadata: AttentionMetadata) -> AttentionMetadata: ...
+
+    def positions_of(self, positions: torch.Tensor) -> torch.Tensor: ...
 
 
 def _step_rows(pieces: list[torch.Tensor]) -> torch.Tensor:
@@ -622,7 +638,10 @@ class MiniMaxM3SparseAttention(nn.Module):
         )
 
     def _kv_first_heads(
-        self, positions: torch.Tensor, hidden_states: tuple | list
+        self,
+        positions: torch.Tensor,
+        hidden_states: tuple | list,
+        rows: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """`norm_rope_heads` of qkv_proj's output, computed as two products:
         the KV columns ``[k | v | index_q | index_k]`` and their norm + rope
@@ -639,6 +658,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             positions,
             lambda: project(slice(self.q_size, None)),
             lambda: project(slice(None, self.q_size)),
+            rows,
         )
 
     def _kv_first_norm_rope(
@@ -646,6 +666,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         positions: torch.Tensor,
         kv_columns: Callable[[], torch.Tensor],
         q_columns: Callable[[], torch.Tensor],
+        rows: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """`_kv_first_heads`' norm + rope of qkv_proj's KV columns, then of its
         query columns, each made by its callable when needed."""
@@ -659,6 +680,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             (self.q_norm, self.k_norm, self.index_q_norm, self.index_k_norm),
             self.rotary_emb,
             getattr(self, norm_hoist.QK_TABLE, None),
+            rows,
         )
         k, v, index_q, index_k = self.norm_rope_kv_op(kv, cos_sin, weight)
         q = self.norm_rope_q_op(q_columns(), cos_sin, weight)
@@ -672,7 +694,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         project: bool = True,
         qkv: torch.Tensor | None = None,
         row_amax: bool = False,
-        microbatch: "Callable[[AttentionMetadata], AttentionMetadata] | None" = None,
+        microbatch: "_Microbatch | None" = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         """``index_reuse`` (MSA index reuse on) is a dict the step's layers
         share: on a decode step a Full layer leaves its selection in it for
@@ -689,9 +711,11 @@ class MiniMaxM3SparseAttention(nn.Module):
         hidden_states None) is qkv_proj's output, already computed
         (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR). ``microbatch`` (an SP ping-pong
         step, model.py `_PingPongMetadata`) maps the step's metadata of this
-        layer to the metadata of this call's microbatch of rows; it is
-        applied right before the MSA op, where the step's metadata is first
-        read, so the trace takes its inputs in the unsplit trace's order."""
+        layer to the metadata of this call's microbatch of rows, and the
+        step's ``positions`` to its rows (``positions_of``); each is applied
+        where the unsplit step first reads it (the MSA op, the rope), so the
+        trace takes its inputs in the unsplit trace's order."""
+        rows = None if microbatch is None else microbatch.positions_of
         ag_split = False
         if isinstance(hidden_states, sp_ag_qkv.ShardRows):
             # The rows' all-gather runs inside qkv_proj (`sp_ag_qkv`), with the
@@ -705,10 +729,12 @@ class MiniMaxM3SparseAttention(nn.Module):
                 (qkv,) = sp_ag_qkv.ag_qkv(self, hidden_states, split=False)
         if ag_split:
             q, k, v, index_q, index_k = self._kv_first_norm_rope(
-                positions, lambda: kv_cols, lambda: q_cols
+                positions, lambda: kv_cols, lambda: q_cols, rows
             )
         elif qkv is None and self._kv_first(hidden_states):
-            q, k, v, index_q, index_k = self._kv_first_heads(positions, hidden_states)
+            q, k, v, index_q, index_k = self._kv_first_heads(
+                positions, hidden_states, rows
+            )
         else:
             if qkv is None and isinstance(hidden_states, list):
                 # An SP step's gathered row pieces (TPU_MINIMAX_M3_SP_ATTN_PIECES):
@@ -726,6 +752,7 @@ class MiniMaxM3SparseAttention(nn.Module):
                 self.rotary_emb,
                 self.norm_rope_op,
                 getattr(self, norm_hoist.QK_TABLE, None),
+                rows,
             )
         num_tokens = k.shape[0]
         if not self.q_head_major:

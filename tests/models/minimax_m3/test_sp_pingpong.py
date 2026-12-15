@@ -158,6 +158,8 @@ class _CacheAttn:
         if microbatch is not None:
             md = microbatch(md)
         self.calls.append((x.shape[0], microbatch is not None))
+        if microbatch is not None:
+            positions = microbatch.positions_of(positions)
         out = self._attend(positions, keys, md)
         h = out.to(torch.bfloat16)
         if not project:
@@ -613,6 +615,10 @@ class _TraceAttn(_CacheAttn):
         if isinstance(x, tuple):
             x = (x[0].float() * x[1]).to(torch.bfloat16)
         h = torch.tanh((x @ self.a).float())
+        # The rope reads positions after the qkv product (first use).
+        if microbatch is not None:
+            positions = microbatch.positions_of(positions)
+        h = h + positions[:, None].float() * 0.0
         md = _CTX.attn_metadata[self.prefix]
         cache = self.cache
         if microbatch is not None:
