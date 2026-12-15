@@ -55,8 +55,7 @@ echo "--- :docker: Copying ${PROD} to ${TAGS[*]}"
 docker buildx imagetools create --prefer-index=false "${TAG_ARGS[@]}" "${PROD}"
 
 echo "--- :mag: Checking the digest on Docker Hub"
-got="$(docker buildx imagetools inspect "${DEST}:${TAG}" --format '{{json .Manifest}}' \
-    | python3 -c 'import json, sys; print(json.load(sys.stdin)["digest"])')"
+got="$(registry_digest "${DEST}:${TAG}")"
 [[ "${got}" == "$(digest_of "${PROD}")" ]] \
     || die "${DEST}:${TAG} is ${got}, not the staged $(digest_of "${PROD}")."
 buildkite-agent meta-data set release-dockerhub-tags "${TAGS[*]}"
