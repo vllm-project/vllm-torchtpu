@@ -338,11 +338,11 @@ def _ragged_paged_attention_kernel_loop(
     ## Add one extra to handle bank conflicts for strided load if needed.
     # [num_bkv_bufs, bkv_sz, num_kv_heads_x2 // kv_packing (+ 1), kv_packing, head_dim]
     bkv_x2_ref,
-    # [num_bq_bufs, actual_num_kv_heads, bq_sz, num_q_heads_per_kv_head // q_packing,
-    #     q_packing, head_dim]
+    # [num_bq_bufs, actual_num_kv_heads, bq_sz (max_num_seqs in batched decode),
+    #     num_q_heads_per_kv_head // q_packing, q_packing, head_dim]
     bq_x2_ref,
-    # [num_bq_bufs, actual_num_kv_heads, bq_sz, num_q_heads_per_kv_head // q_packing,
-    #     q_packing, head_dim]
+    # [num_bq_bufs, actual_num_kv_heads, bq_sz (max_num_seqs in batched decode),
+    #     num_q_heads_per_kv_head // q_packing, q_packing, head_dim]
     bo_x2_ref,
     sems,  # [4, max(num_bkv_bufs, num_bq_bufs)]
     l_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128],
@@ -854,7 +854,7 @@ def _ragged_paged_attention_kernel_loop(
         q_ref = (
             bq_x2_ref.bitcast(jnp.uint32)
             .at[bq_sem_idx, kv_head_idx]
-            .reshape(bq_sz * num_q_heads_per_kv_head_per_packing, head_dim)
+            .reshape(bq_x2_ref.shape[2] * num_q_heads_per_kv_head_per_packing, head_dim)
         )
         start *= num_q_heads_per_kv_head_per_packing
         sz *= num_q_heads_per_kv_head_per_packing
@@ -917,8 +917,10 @@ def _ragged_paged_attention_kernel_loop(
         processed_kv_len,
         effective_kv_len,
         mask_v=True,
+        bq_row=0,
     ):
-        """Flash attention of the current bq over keys [bkv_start, +bkv_csz)."""
+        """Flash attention of the current bq (from row bq_row of its buffer) over keys
+        [bkv_start, +bkv_csz)."""
         prev_lm_slice = None
         prev_p = None
         prev_v = None
@@ -932,7 +934,9 @@ def _ragged_paged_attention_kernel_loop(
                     bkv_start,
                     bkv_csz,
                 )
-                bq_c = load_bq(bq_sem_idx, kv_head_idx, bq_start, actual_bq_csz)
+                bq_c = load_bq(
+                    bq_sem_idx, kv_head_idx, bq_row + bq_start, actual_bq_csz
+                )
 
                 lm_slice_start = bq_start * num_q_heads_per_kv_head
                 lm_slice_size = actual_bq_csz * num_q_heads_per_kv_head
@@ -987,6 +991,24 @@ def _ragged_paged_attention_kernel_loop(
             if (l.dtype == jnp.float32 and out_dtype != jnp.float32)
             else lax.div(acc, l)
         ).astype(out_dtype)
+
+        if decode_batched_qo:
+            # Every row's output stays in the one bo buffer; the epilogue sends all.
+            rows = bo_x2_ref.shape[2]
+            out_ref = (
+                bo_x2_ref.at[0]
+                .bitcast(jnp.int32)
+                .reshape(
+                    actual_num_kv_heads * rows * num_q_heads_per_kv_head_per_packing,
+                    head_dim,
+                )
+            )
+            out = pltpu.bitcast(out, jnp.int32)
+            row = seq_idx - start_seq_idx
+            for h in range(actual_num_kv_heads):
+                start = (h * rows + row) * num_q_heads_per_kv_head_per_packing
+                out_ref[pl.ds(start, num_q_heads_per_kv_head_per_packing)] = out[h]
+            return
 
         # Wait for the bo buffer's previous send before storing the new bo.
         bo_sem_idx = sem_ids_ref[2]
@@ -1146,7 +1168,8 @@ def _ragged_paged_attention_kernel_loop(
 
     # Decode (one query token per sequence) walks the blocks of all sequences as
     # one stream and prefetches `kv_lookahead` blocks ahead in a ring of
-    # num_bkv_bufs buffers, and the queries `q_lookahead` sequences ahead. Where
+    # num_bkv_bufs buffers, and the queries `q_lookahead` sequences ahead (or all
+    # at once, see decode_batched_qo). Where
     # VMEM allows (see _DECODE_NUM_BKV_BUFS) the ring is 2 blocks deep, since a
     # decode block's compute is short next to its fetch, and its two spare KV
     # buffers keep each block's KV cache write-back in flight until the buffer is
@@ -1155,6 +1178,19 @@ def _ragged_paged_attention_kernel_loop(
     # window + one page covers it in one block.
     kv_lookahead = max(1, num_bkv_bufs - 2)
     q_lookahead = num_bq_bufs - 1
+    # One bq/bo buffer holding every decode row: queries come in and outputs go
+    # out as one DMA each per call.
+    decode_batched_qo = case == RpaCase.DECODE and num_bq_bufs == 1
+
+    def decode_qo_copy(*, out, wait):
+        # Decode rows hold one query token each, so rows and tokens line up.
+        rows = end_seq_idx - start_seq_idx
+        hbm = (o_hbm_ref if out else q_hbm_ref).at[
+            :, pl.ds(cu_q_lens_ref[start_seq_idx], rows)
+        ]
+        vmem = (bo_x2_ref if out else bq_x2_ref).at[0, :, pl.ds(0, rows)]
+        src, dst = (vmem, hbm) if out else (hbm, vmem)
+        _async_copy(src, dst, sems.at[2 if out else 1, 0], wait)
 
     def decode_first_page(s):
         if sliding_window is None:
@@ -1222,6 +1258,8 @@ def _ragged_paged_attention_kernel_loop(
         for i in range(num_bkv_bufs):
             bkv_update_ids_ref[bkv_live_ids + i] = bkv_sz
 
+        if decode_batched_qo:
+            decode_qo_copy(out=False, wait=False)
         for i in range(q_lookahead):
 
             @pl.when(start_seq_idx + i < end_seq_idx)
@@ -1237,22 +1275,28 @@ def _ragged_paged_attention_kernel_loop(
 
             s, b = decode_next_block(s, b)
 
+        if decode_batched_qo:
+            decode_qo_copy(out=False, wait=True)
+
     def process_decode():
         first_p = decode_first_page(seq_idx)
         l_ref[...] = jnp.full_like(l_ref, 0.0)
         m_ref[...] = jnp.full_like(m_ref, -jnp.inf)
         acc_ref[...] = jnp.full_like(acc_ref, 0.0)
 
-        bq_sem_idx = sem_ids_ref[0]
-        sem_ids_ref[0] = (bq_sem_idx + 1) % num_bq_bufs
+        if decode_batched_qo:
+            bq_sem_idx, bq_row = 0, seq_idx - start_seq_idx
+        else:
+            bq_sem_idx, bq_row = sem_ids_ref[0], 0
+            sem_ids_ref[0] = (bq_sem_idx + 1) % num_bq_bufs
 
-        @pl.when(seq_idx + q_lookahead < end_seq_idx)
-        def prefetch_bq():
-            start_fetch_bq(
-                seq_idx + q_lookahead, 0, (bq_sem_idx + q_lookahead) % num_bq_bufs
-            )
+            @pl.when(seq_idx + q_lookahead < end_seq_idx)
+            def prefetch_bq():
+                start_fetch_bq(
+                    seq_idx + q_lookahead, 0, (bq_sem_idx + q_lookahead) % num_bq_bufs
+                )
 
-        wait_fetch_bq(seq_idx, 0, bq_sem_idx)
+            wait_fetch_bq(seq_idx, 0, bq_sem_idx)
 
         def compute_with_bkv(bkv_idx):
             bkv_sem_idx = sem_ids_ref[1]
@@ -1302,6 +1346,7 @@ def _ragged_paged_attention_kernel_loop(
                     processed_kv_len=processed_kv_len,
                     effective_kv_len=kv_len,
                     mask_v=False,
+                    bq_row=bq_row,
                 )
 
             if bkv_csz == bkv_sz:
@@ -1342,8 +1387,12 @@ def _ragged_paged_attention_kernel_loop(
 
     @pl.when(seq_idx == end_seq_idx - 1)
     def epilogue():
-        for i in range(num_bq_bufs):
-            wait_send_bo(bo_sem_idx=i)
+        if decode_batched_qo:
+            decode_qo_copy(out=True, wait=False)
+            decode_qo_copy(out=True, wait=True)
+        else:
+            for i in range(num_bq_bufs):
+                wait_send_bo(bo_sem_idx=i)
         for i in range(num_bkv_bufs):
             wait_update_kv_cache(bkv_sem_idx=i)
 
@@ -1779,6 +1828,9 @@ _V7_DECODE_MAX_BKV = 8192
 # block's time by ~6% and an 8192-token block's by 4-7%. Measured on v7 only.
 _DECODE_NUM_BKV_BUFS = 4
 _DECODE_NUM_BQ_BUFS = 3
+# With the ring, decode queries and outputs up to this size per call move as one
+# DMA each instead of one per row.
+_DECODE_MAX_BATCHED_QO_BYTES = 1024 * 1024
 
 
 def get_default_block_sizes(
@@ -2053,6 +2105,7 @@ def ragged_paged_attention(
             bkv_stride += 1
 
         num_bkv_bufs = num_bq_bufs = 2
+        bq_rows = bq_sz
         bkv_buf_bytes = (
             bkv_sz
             * bkv_stride
@@ -2066,6 +2119,15 @@ def ragged_paged_attention(
         ):
             num_bkv_bufs = _DECODE_NUM_BKV_BUFS
             num_bq_bufs = _DECODE_NUM_BQ_BUFS
+            q_bytes = (
+                max_num_seqs
+                * actual_num_kv_heads
+                * math.prod(q.shape[2:])
+                * jnp.dtype(q.dtype).itemsize
+            )
+            if bq_sz == 1 and q_bytes <= _DECODE_MAX_BATCHED_QO_BYTES:
+                # Every decode row's queries and outputs in one buffer each.
+                num_bq_bufs, bq_rows = 1, max_num_seqs
 
         bkv_double_buf = pltpu.VMEM(
             (num_bkv_bufs, bkv_sz, bkv_stride, *kv_cache.shape[3:]),
@@ -2073,7 +2135,7 @@ def ragged_paged_attention(
         )
 
         bq_double_buf = pltpu.VMEM(
-            (num_bq_bufs, actual_num_kv_heads, bq_sz, *q.shape[2:]),
+            (num_bq_bufs, actual_num_kv_heads, bq_rows, *q.shape[2:]),
             q.dtype,
         )
 

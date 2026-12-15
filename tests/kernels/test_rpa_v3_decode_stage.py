@@ -46,8 +46,15 @@ def _require_tpu() -> None:
         (64, 64),  # 4 x 6 MiB buffers at page 64, over VMEM / 4: double buffering
     ],
 )
-def test_decode_stage_matches_reference(sliding_window, page_size, d_block_pages):
+@pytest.mark.parametrize("batched_qo", [True, False])
+def test_decode_stage_matches_reference(
+    sliding_window, page_size, d_block_pages, batched_qo, monkeypatch
+):
     _require_tpu()
+    if not batched_qo:  # the per-row query ring
+        monkeypatch.setattr(K, "_DECODE_MAX_BATCHED_QO_BYTES", 0)
+    # The limit is read at trace time and is not part of jit's cache key.
+    jax.clear_caches()
     rng = np.random.default_rng(0)
     dtype = jnp.bfloat16
     num_q_heads, num_kv_heads, head_dim = 8, 2, 128
