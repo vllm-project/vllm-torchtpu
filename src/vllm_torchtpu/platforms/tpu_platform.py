@@ -49,6 +49,7 @@ from vllm_torchtpu.distributed.kv_transfer.connector_names import (
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
     validate_raiden_pd_config,
 )
+from vllm_torchtpu.gdn_pool_layout import QWEN_GDN_ARCHITECTURES
 from vllm_torchtpu.gqa_head_padding import pads_query_heads
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import (
@@ -834,6 +835,7 @@ class TpuPlatform(Platform):
         "TPU_DCP_INDEXER_A2A_MERGE",
         "TPU_DCP_INDEXER_A2A_MIN_TOKENS",
         "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS",
+        "TPU_USE_TOKAMAX_GDN",
         "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
         "TPU_RAIDEN_GLM_ADMISSION",
         "TPU_KV_RESHARD_TRANSPORT",
@@ -1217,6 +1219,7 @@ class TpuPlatform(Platform):
                 "TPU_USE_ROUTING_MOE is exclusive with USE_MOE_FUSED_EP_KERNEL "
                 "and MOE_FUSED_EP_KERNEL_IMPL. Set only one of them."
             )
+        _validate_tokamax_gdn_config(vllm_config)
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
         # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.
@@ -2158,6 +2161,33 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
             f"method {vllm_config.speculative_config.method!r} (only 'ngram', "
             "which uses no draft model or auxiliary hidden states, is "
             "compatible)."
+        )
+
+
+def _validate_tokamax_gdn_config(vllm_config: VllmConfig) -> None:
+    """Reject unsupported config combinations when TPU_USE_TOKAMAX_GDN is set."""
+    if not envs.TPU_USE_TOKAMAX_GDN:
+        return
+    if envs.is_gdn_prefill_checkpoint_explicit() and envs.TPU_GDN_PREFILL_CHECKPOINT:
+        raise ValueError(
+            "TPU_USE_TOKAMAX_GDN=1 cannot be combined with explicit "
+            "TPU_GDN_PREFILL_CHECKPOINT=1 because tokamax's fused_conv1d_gdn "
+            "kernel does not support internal prefill checkpoints yet. Unset "
+            "TPU_GDN_PREFILL_CHECKPOINT or set it to 0."
+        )
+    model_config = vllm_config.model_config
+    pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+    if (
+        pcp_size > 1
+        and model_config is not None
+        and model_config.architecture in QWEN_GDN_ARCHITECTURES
+        and unified_kv_layout_enabled(vllm_config)
+    ):
+        raise NotImplementedError(
+            "TPU_USE_TOKAMAX_GDN=1 does not support prefill context parallelism "
+            "(pcp_size > 1) with the unified KV block pool, which requires the "
+            "fused QKVZ-projection PCP GDN kernel. Set "
+            "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0 or unset TPU_USE_TOKAMAX_GDN."
         )
 
 

@@ -560,7 +560,8 @@ def compute_tpu_compilation_hash(
         "jax": importlib_metadata.version("jax"),
         "jaxlib": importlib_metadata.version("jaxlib"),
         "libtpu": get_libtpu_cache_key(),
-        # routing_moe.py exports tokamax's routing MoE kernel into the program.
+        # routing_moe.py and gdn_attention.py export tokamax kernels into the
+        # program.
         "tokamax": importlib_metadata.version("tokamax"),
         "env": {**_tpu_compile_env_factors(), **_model_env_factors(vllm_config)},
         "native_env": {name: os.getenv(name) for name in _NATIVE_TPU_COMPILE_ENV_VARS},
@@ -577,9 +578,9 @@ def compute_tpu_compilation_hash(
         "ep_device_placement": ep_device_placement_key(),
         # The GDN op traces with prefill checkpoint operands or with constant
         # None inputs depending on this gate. Its inputs (prefix_match_unit,
-        # mamba_cache_mode, the PCP and DCP sizes, TPU_GDN_PREFILL_CHECKPOINT)
-        # are hashed only through the outcome, so changing one of them without
-        # flipping the gate keeps the cache.
+        # mamba_cache_mode, the PCP and DCP sizes, TPU_GDN_PREFILL_CHECKPOINT,
+        # TPU_USE_TOKAMAX_GDN) are hashed only through the outcome, so changing
+        # one of them without flipping the gate keeps the cache.
         "gdn_prefill_checkpoint": prefill_checkpoint_enabled(vllm_config),
         "scheduler": {
             "max_model_len": vllm_config.model_config.max_model_len,
