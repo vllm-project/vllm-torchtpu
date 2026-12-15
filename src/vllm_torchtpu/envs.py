@@ -37,6 +37,9 @@ if TYPE_CHECKING:
     TPU_NAME: str | None = None
     TPU_LIBRARY_PATH: str | None = None
     TPU_WORKER_ID: str | None = None
+    TPU_VISIBLE_DEVICE_PATHS: str = ""
+    LWS_WORKER_INDEX: int | None = None
+    LWS_LEADER_ADDRESS: str = ""
     TPU_MULTIHOST_BACKEND: str = ""
     VLLM_XLA_CHECK_RECOMPILATION: bool = False
     PYTHON_TRACER_LEVEL: int = 1
@@ -110,6 +113,7 @@ if TYPE_CHECKING:
     TPU_MOE_EP_HIER_RS: str = "off"
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
     USE_MOE_FUSED_EP_KERNEL: bool = False
+    TPU_USE_ROUTING_MOE: bool = False
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
@@ -152,6 +156,7 @@ if TYPE_CHECKING:
     USE_PIPELINED_DMA_STAGING: bool = False
     VLLM_TPU_BLOCK_MAJOR_KV: bool = False
     TPU_EVICT_WEIGHTS_PAGE_CACHE: bool = False
+    RUNAI_STREAMER_MEMORY_LIMIT: int | None = None
     TPU_SPARSE_MLA_NOPE_LAYOUT: str = "sparsecore"
     TPU_SPARSE_MLA_ROPE_LAYOUT: str = "sparsecore"
     TPU_KV_TRANSFER_PORT: str = "9100"
@@ -314,6 +319,19 @@ def env_nonnegative_int(env_name: str, default: int) -> Callable[[], int]:
     process runs with a pool size nobody asked for.
     """
     return _nonnegative(env_int(env_name, default), env_name)
+
+
+def env_optional_nonnegative_int(env_name: str) -> Callable[[], int | None]:
+    """Optional integer knob (>= 0 when set; unset or empty reads as ``None``)."""
+    parse_int = env_nonnegative_int(env_name, 0)
+
+    def _get_optional_nonnegative_int_env() -> int | None:
+        value = os.getenv(env_name)
+        if value is None or value.strip() == "":
+            return None
+        return parse_int()
+
+    return _get_optional_nonnegative_int_env
 
 
 def _nonnegative(parse: Callable[[], Any], env_name: str) -> Callable[[], Any]:
@@ -543,6 +561,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_LIBRARY_PATH": lambda: os.getenv("TPU_LIBRARY_PATH", None),
     # Worker ID for multi-host TPU setups
     "TPU_WORKER_ID": lambda: os.getenv("TPU_WORKER_ID", None),
+    # Comma-separated /dev/vfio/* paths injected by bare-metal K8s device plugins
+    "TPU_VISIBLE_DEVICE_PATHS": env_str("TPU_VISIBLE_DEVICE_PATHS", ""),
+    # 0-indexed pod ordinal injected by Kubernetes LeaderWorkerSet (LWS)
+    "LWS_WORKER_INDEX": env_optional_nonnegative_int("LWS_WORKER_INDEX"),
+    # Leader pod DNS address injected by Kubernetes LeaderWorkerSet (LWS)
+    "LWS_LEADER_ADDRESS": env_str("LWS_LEADER_ADDRESS", ""),
     # Backend for multi-host communication on TPU. "" auto-detects: "mp" is
     # used whenever --nnodes > 1 and this isn't set to "ray"; set explicitly
     # to "mp" to force it (e.g. to silence the auto-detection log line).
@@ -625,15 +649,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL": env_optional_bool(
         "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL"
     ),
-    # Debug escape hatch; 0 opts out. On the compact-mamba layout
-    # (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0) with prefix caching off, the
-    # scheduler stops charging GDN and KDA layers one block per group per
-    # request from the attention pool: the runner keeps their state in its own
-    # slot arrays and never reads those blocks. Applies only where that holds
-    # (GDN and KDA layers, no speculative decoding, no KV connector);
-    # everything else keeps vLLM's stock accounting either way. Read by the
-    # model runner; TpuPlatform.additional_env_vars carries it to Ray workers.
-    # See core/runner_slot_mamba.py.
+    # Debug escape hatch; 0 restores stock vLLM block accounting. On the
+    # compact-mamba layout (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0) with prefix
+    # caching, speculative decoding, and KV connectors off, the scheduler skips
+    # allocating blocks for runner-owned recurrent/mamba layers (see
+    # _RUNNER_SLOT_MAMBA_TYPES in core/runner_slot_mamba.py); the runner stores
+    # their state in its own max_num_reqs + 1 slot arrays. TpuPlatform carries
+    # this flag to Ray workers via additional_env_vars.
     "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS": env_bool(
         "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS", default=True
     ),
@@ -745,13 +767,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DENSE_EXPERT_THRESHOLD": env_nonnegative_int(
         "TPU_MOE_DENSE_EXPERT_THRESHOLD", 0
     ),
-    # Serve eligible MoE layers (TP experts, or EP with TP attention) with the
-    # fused MoE decode kernel: routed experts, shared expert and all-reduce in
-    # one Pallas call (layers/adapter/fused_moe_decode.py). Armed once after
-    # load. Steps above FUSED_MOE_DECODE_KERNEL_MAX_TOKENS tokens run the GMM
-    # MoE path; arming refuses a cap whose buffers do not fit in VMEM, and
-    # stands down on layers a fused EP MoE kernel serves or that take vLLM's
-    # collectives (TPU_MOE_COLLECTION_CHUNK_SIZE > 0 or TPU_MOE_FP8_ALL_GATHER).
+    # Serve eligible MoE layers (VllmMoERunner with TP experts, or EP with TP
+    # attention, dp=1, pcp=1) with the fused MoE decode kernel: routed experts,
+    # shared expert and all-reduce in one Pallas call
+    # (layers/adapter/fused_moe_decode.py). Armed once after load. During
+    # backbone warmup, steps above FUSED_MOE_DECODE_KERNEL_MAX_TOKENS tokens
+    # dispatch at trace time to stock MoERunner / fused_moe_gmm; modules
+    # compiled outside warmup (such as MTP drafters and profile_run) use the
+    # op's in-op GMM fallback above the cap. Arming refuses a cap whose buffers
+    # do not fit in VMEM, and stands down on layers a fused EP MoE kernel serves
+    # or that take vLLM's collectives (TPU_MOE_COLLECTION_CHUNK_SIZE > 0 or
+    # TPU_MOE_FP8_ALL_GATHER).
     "FUSED_MOE_DECODE_KERNEL": env_bool("FUSED_MOE_DECODE_KERNEL"),
     "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS": env_int(
         "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS", 256
@@ -877,6 +903,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         environment_variables["MOE_FUSED_EP_KERNEL_IMPL"]() is not None
         or env_bool("USE_MOE_FUSED_EP_KERNEL")()
     ),
+    # Run expert-parallel MoE layers with tokamax's routing_moe kernel
+    # (layers/adapter/routing_moe.py). Exclusive with USE_MOE_FUSED_EP_KERNEL.
+    "TPU_USE_ROUTING_MOE": env_bool("TPU_USE_ROUTING_MOE"),
     # Explicit implementation selection also enables fused EP. When unset,
     # preserve the legacy enable flag and v2 behavior. Adaptive owns its
     # admission, automatically supports FP4 and never falls back to GMM.
@@ -1038,12 +1067,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_STREAMIDX_SMALL_BUCKET_TOKENS", 64
     ),
     # Indexer K-cache writer and layout mode for GLM-5.2 / DSv4 StreamIndex:
-    #   "sal" (default): Pallas coalesced_kv_append(_dcp) in SEQ_ALONG_LANE layout
-    #     (falls back to "has" when block_size < 128 or when Raiden GLM admission
-    #     is active with the default mode; an explicit "sal" with Raiden GLM
-    #     admission raises ValueError).
-    #   "has": Pallas coalesced_kv_append(_dcp) in HEAD_ALONG_SUBLANE layout.
-    #   "xla": XLA .at[].set scatter in HEAD_ALONG_SUBLANE layout.
+    #   "sal" (default): Pallas coalesced_kv_append(_dcp) in SEQ_ALONG_LANE
+    #     layout (132 B/token at head_dim=128). Falls back to "has"
+    #     (HEAD_ALONG_SUBLANE, 256 B/token) when block_size is not a positive
+    #     multiple of 128, when prefill_context_parallel_size > 1, or when
+    #     Raiden GLM admission is active with the default mode; an explicit "sal"
+    #     with prefill_context_parallel_size > 1 or Raiden GLM admission raises
+    #     ValueError.
+    #   "has": Pallas coalesced_kv_append(_dcp) in HEAD_ALONG_SUBLANE layout
+    #     (256 B/token at head_dim=128).
+    #   "xla": XLA .at[].set scatter in HEAD_ALONG_SUBLANE layout (256 B/token
+    #     at head_dim=128).
     "VLLM_TPU_INDEXER_KV_CACHE_MODE": lambda: (
         env_with_choices(
             "VLLM_TPU_INDEXER_KV_CACHE_MODE",
@@ -1096,11 +1130,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per-block transfers from F independent DMAs into a single hardware DMA.
     # Refer to `vllm_torchtpu.offload.block_major_layout` for contract details.
     "VLLM_TPU_BLOCK_MAJOR_KV": env_bool("VLLM_TPU_BLOCK_MAJOR_KV"),
-    # Evict host page cache for checkpoint weight files via posix_fadvise
-    # after loading into TPU HBM.
+    # With DefaultModelLoader (dense and MoE models), evict the host page cache
+    # of the checkpoint weight files (posix_fadvise DONTNEED) once the runner
+    # has loaded every model (target and draft). The ranks of this engine's
+    # world group agree on the flag, on or off: if a rank has it off, no rank
+    # evicts. The agreement waits for every rank (one engine: separate engines
+    # on a host, such as data-parallel replicas run as separate engines, are
+    # not coordinated), bounded by the CPU group's timeout
+    # (--cpu-distributed-timeout-seconds; 30 min when unset); if a rank never
+    # arrives, every rank fails the load. Every prefetch thread is stopped
+    # first: the EP range prefetch (either way) and upstream's whole-file
+    # prefetch, which this flag replaces with a stoppable copy.
     "TPU_EVICT_WEIGHTS_PAGE_CACHE": env_bool(
         "TPU_EVICT_WEIGHTS_PAGE_CACHE", default=False
     ),
+    # Byte cap for Run:AI model streamer CPU buffers per rank (None when unset).
+    "RUNAI_STREAMER_MEMORY_LIMIT": env_optional_int("RUNAI_STREAMER_MEMORY_LIMIT"),
     # KV transfer / Raiden knobs. Each getter in distributed/utils.py
     # documents what its knob does; this is the parsing and the default.
     # Base port for the Raiden connector KV transfer control endpoints.

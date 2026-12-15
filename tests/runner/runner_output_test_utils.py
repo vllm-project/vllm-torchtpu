@@ -66,6 +66,8 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         ),
         input_batch=SimpleNamespace(
             max_num_logprobs=None,
+            num_logprobs={},
+            logprob_token_ids={},
             num_reqs=len(req_ids),
             req_ids=list(req_ids),
             req_id_to_index={r: i for i, r in enumerate(req_ids)},
@@ -83,6 +85,12 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
             for r in req_ids
         },
         num_prompt_logprobs={},
+        device=torch.device("cpu"),
+        model_config=SimpleNamespace(max_logprobs=5),
+        _unfenced_h2d_sources=[],
+        _fenced_h2d_sources=[],
+        _free_h2d_sources={},
+        _registered_h2d_sources=set(),
         _pre_async_results=None,
         _pp_handoff=None,
         _dp_step_other_decode=False,
@@ -113,6 +121,8 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
     for name in (
         "_sample_chunk_logits",
         "_sample_plain_chunk",
+        "gather_logprobs_for_token_ids",
+        "gather_logprobs_with_token_ids",
         "maybe_wait_for_kv_save",
         "get_finished_kv_transfers",
         "_build_kv_connector_output",
@@ -283,6 +293,8 @@ def step_runner(chunks, bucket, forward_model, **overrides):
             req_ids=req_ids,
             req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
             max_num_logprobs=None,
+            num_logprobs={},
+            logprob_token_ids={},
             all_greedy=True,
             num_tokens_no_spec=[n for chunk in chunks for _, n in chunk],
             num_computed_tokens_cpu=np.zeros(num_reqs, dtype=np.int32),
@@ -296,6 +308,12 @@ def step_runner(chunks, bucket, forward_model, **overrides):
             for req_id, n in chunk
         },
         num_prompt_logprobs={},
+        device=torch.device("cpu"),
+        model_config=SimpleNamespace(max_logprobs=5),
+        _unfenced_h2d_sources=[],
+        _fenced_h2d_sources=[],
+        _free_h2d_sources={},
+        _registered_h2d_sources=set(),
         query_start_loc_np=np.zeros(num_reqs + 1, dtype=np.int32),
         _last_sequence_layout_plan=None,
         position_ids=torch.zeros(bucket, dtype=torch.int32),
@@ -329,6 +347,18 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _update_num_xla_graphs=lambda *_args: None,
         _prepare_inputs=prepare_inputs,
         forward_model=forward_model,
+        # The adapter path forwards through _forward_model_with_kwargs; route it
+        # to the same stand-in so tests see the adapter's kwargs.
+        _forward_model_with_kwargs=lambda ids, pos, embeds, inter, kw: (
+            forward_model(
+                input_ids=ids,
+                positions=pos,
+                inputs_embeds=embeds,
+                intermediate_tensors=inter,
+                model_kwargs=kw,
+            )
+        ),
+        model_adapter=None,
     )
     attributes.update(overrides)
     runner = SimpleNamespace(**attributes)
@@ -339,6 +369,8 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         "_readmit_trimmed_drafts",
         "_sample_chunk_logits",
         "_sample_plain_chunk",
+        "gather_logprobs_for_token_ids",
+        "gather_logprobs_with_token_ids",
         "maybe_wait_for_kv_save",
         "get_finished_kv_transfers",
         "_build_kv_connector_output",

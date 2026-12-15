@@ -9,6 +9,8 @@ and every step runs in a pod through `.buildkite/kubernetes/run.sh`.
 | Pipeline | Trigger / Schedule | Suite / Env | Purpose |
 | --- | --- | --- | --- |
 | `vllm-torchtpu-ci` | PRs, merge queue, post-merge `main`, every-4h `CI_SUITE=perf`, daily 02:00 PT `NIGHTLY=1` | PR two-stage suites, `default`, `perf`, `full` | Core unit, integration, perf/eval, and model-matrix tests |
+| `vllm-torchtpu-functional` | Triggered by `vllm-torchtpu-nightly` (pending: pipeline not created yet) | `functional` (auto-selected by slug) | CPU checks, test wheels, unit, integration, verify, and light perf |
+| `vllm-torchtpu-performance` | Triggered by `vllm-torchtpu-nightly` (pending: pipeline not created yet) | `performance` (auto-selected by slug) | Light and heavy perf/eval |
 | `vllm-torchtpu-canary-vllm` | Daily 16:00 PT | `vllm-canary` (auto-selected by slug) | Tests upstream vLLM `HEAD` and promotes LKG |
 | `vllm-torchtpu-canary-torchtpu` | Daily 02:00 UTC | `default` + `torch-tpu` leg (auto-selected by slug); schedule adds `NIGHTLY=1` | Daily `torch-tpu` wheel canary |
 | `vllm-torchtpu-canary-tpu-sync` | Daily + API trigger from `tpu-sync` golden workflow | `default` + `tpu-sync` leg (auto-selected by slug) | Daily and on-demand `tpu-sync-torch` wheel canary |
@@ -36,15 +38,38 @@ publishes canonical `torch-tpu` or `tpu-sync` to Buildkite meta-data
 4. `TORCHTPU_NIGHTLY=1`: legacy boolean canary flag; defaults the leg to
    `torch-tpu` when none of the inputs above selects a leg.
 
+**Wheel canaries over the LKG image:** with `BASE_IMAGE_OVERRIDE=<image>`,
+`setup_docker_env.sh` layers the leg's wheel over that image instead of this
+commit's own `dev` image, so a failure points at the bumped wheel alone. It is
+meant for the qualified LKG image,
+`us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu/vllm-torchtpu-dev:lkg`,
+once `vllm-torchtpu-nightly` publishes it (pending). The build has to be of the
+commit the image was built from (its `org.opencontainers.image.revision`
+label), so the pipeline files and the image's code agree; otherwise it fails
+before building anything. A tag is pinned to its digest first, and the build is
+annotated with the pinned image. It refuses a build with no wheel leg, one that
+also sets `CI_IMAGE`, or one that asks for a vLLM other than the image's pinned
+one (`VLLM_COMMIT_HASH_OVERRIDE`). The `-prod` image (a `NIGHTLY=1` canary
+builds it) stays per-commit.
+
 **Migration / legacy names:** legacy canary slugs `vllm-torchtpu-integration`
 (aliased to `vllm-torchtpu-canary-vllm`, plus `CI_SUITE=integration` ->
 `vllm-canary`) and `vllm-torchtpu-torchtpu-nightly` (replaced by
 `vllm-torchtpu-canary-torchtpu` and `vllm-torchtpu-canary-tpu-sync`) remain
-supported during cut-over. `vllm-torchtpu-ci` is unchanged in this phase, and
-`.buildkite/release/ci_gate.py` continues to gate releases on
-`buildkite/vllm-torchtpu-ci` nightly statuses. `vllm-torchtpu-nightly-image`
-(`pipeline_nightly_image.yml`) runs alongside `vllm-torchtpu-release` until the
-nightly-image cut-over in `.buildkite/release/README.md` completes.
+supported during cut-over. `vllm-torchtpu-ci` is unchanged in this phase.
+`.buildkite/release/ci_gate.py` gates releases on either a passing
+`vllm-torchtpu-functional` build with a v7x nightly unit-test step plus a
+passing `vllm-torchtpu-performance` build with a v7x heavy perf step (what the
+`vllm-torchtpu-nightly` aggregator triggers), or a `NIGHTLY=1`
+`vllm-torchtpu-ci` build with both; see `.buildkite/release/README.md`. The
+gate reads each step's own GitHub status, so `vllm-torchtpu-functional` and
+`vllm-torchtpu-performance` need **Create a status for each job** turned on in
+their Buildkite GitHub settings, as `vllm-torchtpu-ci` has; without it a green
+pair fails the gate. `vllm-torchtpu-functional`, `vllm-torchtpu-performance`
+and `vllm-torchtpu-nightly` are not created in Buildkite yet.
+`vllm-torchtpu-nightly-image` (`pipeline_nightly_image.yml`) runs alongside
+`vllm-torchtpu-release` until the nightly-image cut-over in
+`.buildkite/release/README.md` completes.
 
 ## Lanes, labels, and scheduling
 
@@ -57,9 +82,20 @@ include them. Both use the CI image built by `pipeline_build.yml`. On PR builds,
 `pipeline_build_wheels.yml`) followed by a `wait` and an `upload-stages` step that
 uploads the TPU lanes (`tests`, `integration`, `verify`, plus `perf` with
 `run-perf-eval` or `run-full-ci`) only after every stage-0 step (the image
-builds, the CPU checks and the test wheels) passes. Retrying a
-failed stage-0 step in Buildkite releases the `wait` once the retry passes and
-runs the uploader step. The `oncall-fix` label raises job and Kueue workload
+builds, the CPU checks and the test wheels) passes.
+
+A PR build (a push, `/ci run` or `/ci precheck`) stops early: as soon as one
+step fails, Buildkite cancels its other steps, running or still waiting
+(`cancel_on_build_failing`), and each unit-test shard stops at its first
+failing test (`pytest -x`). So it shows the first failure, not all of them. A
+PR build that runs the nightly suite (`run-full-ci`) or names `tpu-all` or
+`tpu-v6e`, and every other kind of build, runs every test. Retrying a failed
+stage-0 step in Buildkite releases the `wait` once the retry passes and runs
+the uploader step. On a PR build that is not enough: the failure also
+cancelled the other steps, and the `wait` does not run past a cancelled step.
+Rebuild it instead (push again, or **Rebuild** in Buildkite).
+
+The `oncall-fix` label raises job and Kueue workload
 priority without changing the suite. A `NIGHTLY=1` build on `main` runs at the
 pre-merge job priority and in the fleet's `nightly` Kueue class, so its steps
 queue level with pull requests, in order of age. The torch-tpu and tpu-sync
@@ -69,11 +105,18 @@ priority.
 `pipeline_build_wheels.yml` builds the `vllm-torchtpu-core` and `vllm-torchtpu`
 wheels (and the `vllm-torchtpu` sdist) from the build's commit with the
 release's scripts, on the `cpu_64_core` agents that build the CI image, and
-checks that they resolve together from PyPI (`release/check_wheels.sh`). vLLM
-is built at the ref the CI image is built from: the `pyproject.toml` pin,
+checks that the two wheels resolve together (`release/check_wheels.sh`). Its
+last step (`release/smoke_test_wheels.sh`) then installs them into a new venv
+in a v7x TPU pod, serves Qwen3-0.6B from it and checks that every request
+completes; the pod runs the CI image, so the step waits for the image build.
+Both steps take the wheels from the build's artifacts. The smoke test is the
+one TPU step of stage 0, kept in this lane so the wheel steps stay one chain.
+It runs only on a build that runs TPU lanes, so `pr+cpu-only` builds still use
+no TPU.
+vLLM is built at the ref the CI image is built from: the `pyproject.toml` pin,
 unless the build uses another vLLM (upstream HEAD in the
 `vllm-torchtpu-canary-vllm` pipeline, or `VLLM_COMMIT_HASH_OVERRIDE`). The lane
-runs beside the image build in every suite but `perf`. No step of another lane
+runs beside the image build in every suite but `perf` and `performance`. No step of another lane
 depends on it. On a build with two stages the TPU lanes still go up only after
 every stage-0 step passes, this lane included; on a one-stage build a failed
 wheel step fails the build and holds back no TPU step. In the
@@ -82,15 +125,15 @@ it needs this lane to pass too. The files are artifacts of the build and are
 uploaded nowhere else: their version, `0.0.0+g<commit>`, is a local version,
 which PyPI rejects.
 
-By default, the `tests` lane's TPU steps run only on TPU v7x. A build picks
-other chips with one of these extras in `CI_EXTRAS` (set it in the Buildkite UI
-or API, alone or with another extra, e.g.
-`CI_EXTRAS=perf-eval,tpu-all`):
+By default, the TPU steps of the `tests`, `integration` and `perf` lanes run
+only on TPU v7x. A build picks other chips with one of these extras in
+`CI_EXTRAS` (set it in the Buildkite UI or API, alone or with another extra,
+e.g. `CI_EXTRAS=perf-eval,tpu-all`):
 
-| `CI_EXTRAS` | The `tests` lane's TPU steps run on |
+| `CI_EXTRAS` | The TPU steps of those lanes run on |
 |---|---|
 | neither extra | v7x |
-| `tpu-all` | v6e and v7x, each step twice, side by side |
+| `tpu-all` | v6e and v7x, each step twice, side by side (except the steps v6e cannot run, below) |
 | `tpu-v6e` | v6e alone, not alongside v7x |
 
 A build names one of the two at most. `tpu-v6e` is refused on a build that
@@ -101,20 +144,21 @@ build that sets `KUBE_SHAPE_SINGLE` or `KUBE_SHAPE_MULTI` is rejected: the
 generation brings its shapes.
 
 The v6e steps do not pass yet, and they are not `soft_fail`, so a build that
-runs them is expected to fail: for one, the `tests_omni` tests are not
-qualified for v6e's 32 GB of HBM. No build has to set either extra. Use them on
-a manual build to see where v6e stands.
+runs them is expected to fail. No build has to set either extra. Use them on a
+manual build to see where v6e stands.
 
-These extras choose the chips for the `tests` lane only. A build with
+These extras choose the chips for the `tests`, `integration` and `perf` lanes
+only. A build with
 `NIGHTLY=1` also runs the nightly model and feature tests for both chips (the
 "TPU v6e nightly Tests" and "TPU v7x nightly Tests" groups) and the nightly
 report, whatever `CI_EXTRAS` is set to.
 
-In the Buildkite UI, the name of each of the `tests` lane's TPU steps starts
-with the chip it runs on (`v6e ...` or `v7x ...`).
+In the Buildkite UI, the name of each TPU step of those lanes starts with the
+chip it runs on (`v6e ...` or `v7x ...`).
 
-A TPU step in `pipeline_tests.yml` is written once, with no generation in its
-`label` or `key`. For each generation, `bootstrap.py` reads the file through
+A TPU step in `pipeline_tests.yml`, `pipeline_integration.yml` or
+`pipeline_perf.yml` is written once, with no generation in its `label` or
+`key`. For each generation, `bootstrap.py` reads the file through
 `buildkite-agent pipeline upload --dry-run`, puts the generation's name (`v6e`,
 `v7x`) before every label and group name, and the name and an underscore
 (`v6e_`, `v7x_`) before every key the file defines (and before a `depends_on`
@@ -123,6 +167,23 @@ file never goes up unstamped. A step outside the file that waits on one of its
 steps names the prefixed key, as the nightly report in `pipeline_verify.yml`
 does. A new generation is an entry in `tpu_generations.py` (`TpuGeneration`)
 and no change to a step.
+
+The one thing a new step may need: if it can only run on v7x, give it its
+file's v7x-only `if` (`*v7x_only` or `*nightly_v7x_only` in
+`pipeline_integration.yml`; `*v7x_only` or `*heavy_v7x_only` in
+`pipeline_perf.yml`), so v6e's upload leaves it out.
+
+The sharded steps of `pipeline_tests.yml` report to one Test Engine suite,
+`tpu-ci`, for every generation. Its `tests` plugin sets `location-prefix` to
+the generation's name, so the suite records each generation's test durations
+under its own paths (`v6e/tests/...`, `v7x/tests/...`) and bktec balances a
+generation's shards on its own durations. A new generation gets its prefix from
+`TPU_GENERATION`.
+
+The `integration` and `perf` lanes go up the same way as `tests`, once per
+generation in `TPU_GENERATION_FILES`: their eight-core steps take a v6e 2x4
+slice where v7x's take a 2x2x1, and each upload fills in the generation's
+`TPU_ACCELERATOR_TYPE`.
 
 `pipeline_perf.yml` holds the perf/eval
 steps. Post-merge builds do not run them, and PR builds run them only when the
@@ -133,17 +194,30 @@ runs the full nightly suite across every lane: `cpu`, `tests`, `integration`,
 builds (`releases/vX.Y.Z` branches and release tags) select the `full` suite with
 `NIGHTLY=1` and run all of them across every lane. Between nightlies, schedules on
 `vllm-torchtpu-ci` that set `CI_SUITE=perf` run the perf lane alone; without
-`NIGHTLY` that is only the steps not gated on it. The schedules keep clear of
+`NIGHTLY` that is only the light steps. The schedules keep clear of
 the hours the nightly's perf steps take. The `vllm-torchtpu-canary-vllm`
 pipeline also runs the lane, because its LKG promotion waits on two of its
 steps.
 
+The perf lane's light steps (the general suites and `qwen3-0.6b-tp1`) always
+run with it. Its heavy steps (multi-hour models, multi-host, P/D) run only when
+`bootstrap.py` sets `HEAVY_PERF=1`, which it substitutes into the YAML before
+upload. It is not a build setting: the suite decides it, else it follows
+`NIGHTLY`, so the `full` suite and the `run-full-ci` label run them, and
+`CI_SUITE=perf` runs them only with `NIGHTLY=1`. Two suites decide it
+themselves: `CI_SUITE=functional` (every lane, `NIGHTLY=1`, light perf only)
+for `vllm-torchtpu-functional`, and `CI_SUITE=performance` (image build and the
+perf lane, light and heavy) for `vllm-torchtpu-performance`. Either way, by
+pipeline or by `CI_SUITE`, those two test the branch as it stands (a
+`[skip ci]` or docs-only last commit doesn't skip them) and run at the nightly
+class on `main`.
+
 A PR labeled `skip-tpu-ci` (it still needs `ready`) uploads only the `cpu` lane,
-the image build and the test wheels (skipping the `-omni` image and every TPU
-lane), so what runs is the image build, the type check, the CPU unit tests and
-the wheel build and check. The post-merge build of such a PR does the same:
-`bootstrap.py` reads the merged PR's labels from GitHub (ignoring
-`run-perf-eval` and `run-full-ci` post-merge). On a PR,
+the image build and the test wheels (skipping every TPU lane), so what runs is
+the image build, the type check, the CPU unit tests and the wheel build and
+check. The post-merge build of such a PR does the same: `bootstrap.py` reads
+the merged PR's labels from GitHub (ignoring `run-perf-eval` and `run-full-ci`
+post-merge). On a PR,
 the suite labels `skip-tpu-ci`, `run-perf-eval`, and `run-full-ci` are mutually
 exclusive (`bootstrap.py` fails the build if more than one is set; `ready` and
 `oncall-fix` are orthogonal).
@@ -172,11 +246,27 @@ has how to cut a release. Its nightly step runs
 `scripts/publish_nightly_images.sh` on `main`, pushing the `ci`, `dev` and
 `prod` images to GAR as `nightly-YYYYMMDD` and `latest`, and the `dev` image to
 Docker Hub ([`vllm/vllm-torchtpu`](https://hub.docker.com/r/vllm/vllm-torchtpu/tags))
-as `nightly-YYYYMMDD-<commit>-<vllm>` and `nightly`. A release publishes the
+as `nightly-YYYYMMDD-<commit>-<vllm>` and `nightly`. A `soft_fail`
+follow-up step (`scripts/publish_nightly_experimental_gar.sh`) layers the
+experimental `rvllm` binary onto the nightly `dev` image and pushes
+`vllm-torchtpu-dev-experimental` to GAR only (`nightly-YYYYMMDD` and `latest`).
+A release publishes the
 `prod` image as `vX.Y.Z`, and `latest` if the approver chooses (see
 `docs/getting_started/docker.md`). `pipeline_nightly_image.yml` is the same
 nightly step for the `vllm-torchtpu-nightly-image` pipeline, which runs until
 the new pipeline's schedule takes over.
+
+Each nightly and release image carries the commit it was built from in the
+`org.opencontainers.image.revision` label, which maps a tag that names no
+commit, such as a GAR `nightly-YYYYMMDD`, to one. An image built before the
+label was added has none: that covers tags pushed earlier, and releases from
+branches cut earlier, since a release branch runs the tooling it was cut with.
+Read the label without pulling the image (an image without it prints nothing):
+
+```bash
+docker buildx imagetools inspect <image>:<tag> \
+  --format '{{ index .Image.Config.Labels "org.opencontainers.image.revision" }}'
+```
 
 Unit tests run on CPU by default. For a test file that requires a single-host
 TPU, add `pytestmark = pytest.mark.tpu_test` after its imports (or
@@ -196,3 +286,51 @@ Run the default CPU unit tests locally with the project's test dependencies inst
 ```bash
 JAX_PLATFORMS=cpu pytest tests/ -m "not tpu_test and not multichip and not nightly"
 ```
+
+## Diff-aware test selection
+
+On a plain PR build, `bootstrap.py` works out which of the PR TPU steps the
+change needs and can skip the rest. `scripts/select_pr_tests.py` makes the
+choice from the PR's changed files, using the rules in `ci_paths.yaml`:
+
+- `selectable_steps`: the PR TPU steps it may skip. Every other step always
+  runs.
+- An integration script listed under `integration_scripts` needs only the
+  steps that run it.
+- A docs file (`select_pr_tests.DOCS_RE`, the same pattern that makes
+  `bootstrap.py` skip CI for a docs-only change) or a path under `cpu_only`
+  needs no TPU step.
+- A test file under `tests/` needs the two PR unit-test steps that collect it
+  (`unit_tests_general_pr` and `unit_tests_multichip_pr`;
+  `test_speculative_decoding.py` maps to its own two steps). A test module
+  that other tests import from needs the full build.
+- Any other file, an empty diff, or a selector error runs every step.
+
+Skipped steps still show in the build, with a "Diff-aware selection" skip
+reason. Each selecting build writes its decision to the `diff-aware` build
+meta-data as JSON: `mode` (`on` or `shadow`, the one this build used),
+`split` (whether the 50/50 split picked it), `files` (how many changed),
+`rules` (which rules matched), `full_build_file` (the first file that needed
+every step, if any), `would_skip` (the steps the change does not need) and
+`skipped` (the steps this build skips: `would_skip` in `on` mode, none
+otherwise). Every stage's upload reads `skipped` from there. When anything
+would be skipped, the build also gets an info annotation. To see what a branch
+would skip, run `python3 .buildkite/scripts/select_pr_tests.py --base origin/main`.
+
+The `CI_DIFF_AWARE_MODE` pipeline variable picks the mode:
+
+| `CI_DIFF_AWARE_MODE` | What a PR build does |
+|---|---|
+| `split` (the default: also when unset or empty) | The 50/50 trial: an even PR number runs as `on`, an odd one (or a build with no PR number) as `shadow` |
+| `shadow` | Records what it would skip, skips nothing |
+| `on` | Skips the steps the change does not need |
+| `off` (also any value that is not a mode, with a warning) | Does not run the selector |
+
+PR builds and `/ci run` builds of the plain PR suite select. Merge-queue,
+post-merge, nightly, release and `run-full-ci` builds, any build with
+`NIGHTLY=1`, and a build that tests another vLLM commit
+(`VLLM_COMMIT_HASH_OVERRIDE`) or a canary wheel always run every step.
+Post-merge and Nightly therefore catch a change whose needed step was
+skipped. The variable is temporary: once the split has run with no misses (no
+skipped step whose change then broke Nightly or post-merge), `on` becomes the
+default and the variable is removed.

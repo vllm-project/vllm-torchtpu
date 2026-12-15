@@ -72,6 +72,32 @@ def pytest_addoption(parser):
 
 
 @pytest.fixture(autouse=True)
+def _reset_compile_cache_key_registry():
+    """`compute_tpu_compilation_hash` marks the compile cache key registry as
+    in use for the life of the process, so without this a test that registers
+    a model directory passes or fails depending on what ran before it.
+
+    Looked up in sys.modules rather than imported, so tests that never touch
+    the compiler do not pay for (or depend on) its torch_tpu and vLLM imports;
+    a module first imported during the test is restored to its import state.
+    """
+    name = "vllm_torchtpu.compilation.tpu_compiler"
+    before = sys.modules.get(name)
+    paths = dict(before._MODEL_CACHE_KEY_PATHS) if before else {}
+    factors = dict(before._MODEL_ENV_FACTORS) if before else {}
+    computed = before._COMPILE_HASH_COMPUTED if before else False
+    yield
+    tpu_compiler = sys.modules.get(name)
+    if tpu_compiler is None:
+        return
+    tpu_compiler._MODEL_CACHE_KEY_PATHS.clear()
+    tpu_compiler._MODEL_CACHE_KEY_PATHS.update(paths)
+    tpu_compiler._MODEL_ENV_FACTORS.clear()
+    tpu_compiler._MODEL_ENV_FACTORS.update(factors)
+    tpu_compiler._COMPILE_HASH_COMPUTED = computed
+
+
+@pytest.fixture(autouse=True)
 def _reset_warning_once():
     """`warning_once` dedups by message for the life of the process, so without
     this a test passes or fails depending on what ran before it."""
@@ -114,6 +140,26 @@ def _reset_ep_device_placement():
         if ep_mesh is not None:
             ep_mesh._GATHERED_DEVICE_IDS.clear()
             ep_mesh._PLACEMENT_KEY_READ = False
+
+    reset()
+    yield
+    reset()
+
+
+@pytest.fixture(autouse=True)
+def _reset_model_features():
+    """`model_features.configure` keeps the first config with a model for the
+    rest of the process, and `TpuPlatform.check_and_update_config` and
+    `TPUWorker.__init__` call it. Start and end every test with no features
+    collected, so one test's config does not set another's features.
+
+    Resets directly instead of through `monkeypatch`, for the reason given in
+    `_reset_ep_device_placement`."""
+
+    def reset():
+        features = sys.modules.get("vllm_torchtpu.model_features")
+        if features is not None:
+            features.reset()
 
     reset()
     yield
@@ -352,6 +398,26 @@ def make_fp8_experts(monkeypatch):
 
 
 @pytest.fixture
+def aliasing_clone(monkeypatch):
+    """Returns a function that makes `Tensor.clone` alias as torch_tpu may.
+
+    torch_tpu may satisfy a clone of a view that covers its whole base by
+    aliasing the base's buffer; CPU torch always copies. After the call, and
+    for the rest of the test, such a clone returns a view of the same buffer;
+    other clones still copy. Take expected values before the call.
+    """
+    real_clone = torch.Tensor.clone
+
+    def clone(self, *args, **kwargs):
+        base = self._base if self._base is not None else self
+        if self.is_contiguous() and self.numel() == base.numel():
+            return self.view(self.shape)
+        return real_clone(self, *args, **kwargs)
+
+    return lambda: monkeypatch.setattr(torch.Tensor, "clone", clone)
+
+
+@pytest.fixture
 def device(request):
     """Get the device to run tests on (CPU or TPU).
 
@@ -424,6 +490,7 @@ def fp8_moe_runner_kit(monkeypatch):
             self.num_expert_group = 1
             self.topk_group = 1
             self.custom_routing_function = None
+            self.capture_fn = None
             self.routed_scaling_factor = 1.0
             self.expert_placement_strategy = "linear"
             f8 = torch.float8_e4m3fn

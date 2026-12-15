@@ -40,6 +40,17 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 
+def moe_collective_group(is_sequence_parallel: bool):
+    """The group MoE dispatch and combine run over, or None on a single rank.
+
+    A sequence-parallel layer shards each DP rank's tokens across TP, so its
+    all-gather and reduce-scatter run over the EP group (DP * TP). Every other
+    layer holds a DP rank's whole step and uses the DP group.
+    """
+    group = get_ep_group() if is_sequence_parallel else get_dp_group()
+    return group if group is not None and group.world_size > 1 else None
+
+
 class ModelAllReduce(Protocol):
     """A model's own all-reduce for the tensors of one process group.
 
@@ -151,10 +162,6 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
         _model_all_reduce = None
         super().destroy()
 
-    def _moe_group(self, is_sequence_parallel: bool):
-        group = get_ep_group() if is_sequence_parallel else get_dp_group()
-        return group if group.world_size > 1 else None
-
     def dispatch_router_logits(
         self,
         hidden_states: torch.Tensor,
@@ -166,7 +173,7 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
             raise NotImplementedError(
                 "extra_tensors is not supported by TpuDeviceCommunicator"
             )
-        group = self._moe_group(is_sequence_parallel)
+        group = moe_collective_group(is_sequence_parallel)
         if group is None:
             return hidden_states, router_logits
         hidden_states = group.all_gather(hidden_states, dim=0)
@@ -185,7 +192,7 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
             raise NotImplementedError(
                 "extra_tensors is not supported by TpuDeviceCommunicator"
             )
-        group = self._moe_group(is_sequence_parallel)
+        group = moe_collective_group(is_sequence_parallel)
         if group is None:
             return hidden_states, topk_weights, topk_ids
         hidden_states = group.all_gather(hidden_states, dim=0)
@@ -196,7 +203,7 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
     def combine(
         self, hidden_states: torch.Tensor, is_sequence_parallel: bool = False
     ) -> torch.Tensor:
-        group = self._moe_group(is_sequence_parallel)
+        group = moe_collective_group(is_sequence_parallel)
         if group is None:
             return hidden_states
         return moe_combine_reduce_scatter(group, hidden_states)

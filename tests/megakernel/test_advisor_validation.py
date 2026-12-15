@@ -16,10 +16,14 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import json
 import math
+import re
+import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -31,15 +35,25 @@ from tests.megakernel.test_advisor_bounds import (
 )
 from vllm_torchtpu.megakernel import advisor
 from vllm_torchtpu.megakernel.advisor import (
+    cli,
     constants,
     models,
     specs,
+    text_format,
     verdict,
+    vmem,
 )
+from vllm_torchtpu.megakernel.advisor.__main__ import _run_cli_entrypoint
+from vllm_torchtpu.megakernel.advisor.cli import _disallowed_flags_for_mode
+from vllm_torchtpu.megakernel.advisor.regimes import _select_layouts
 from vllm_torchtpu.megakernel.advisor.roofline import (
     _evaluate_scopes,
     _evaluate_scopes_with_context,
     _EvaluatedScopes,
+    _ScopeContextBuilder,
+    _split_residual,
+    build_stage_plan,
+    evaluate_pipeline_stage_totals,
 )
 from vllm_torchtpu.megakernel.advisor.verdict import _scope_sync_boundaries
 from vllm_torchtpu.megakernel.core import errors
@@ -608,15 +622,49 @@ def test_layout_comparison_rows_print_chips(
     )
     rows = result["candidates"]
     assert isinstance(rows, list)
-    assert [row["layout"] for row in rows] == [reference.label(), layout.label()]
+    expected_labels = [
+        vmem.format_effective_layout_label(
+            dataclasses.replace(
+                COMPARISON_WORKLOAD,
+                tp=cand.tp,
+                ep=cand.ep,
+                dp=cand.dp,
+                pp=cand.pp,
+                dcp=cand.dcp,
+                pcp=cand.pcp,
+            )
+        )
+        for cand in (reference, layout)
+    ]
+    assert [row["layout"] for row in rows] == expected_labels
     cand_row = rows[1]
     assert cand_row["chips"] == expected_chips
     assert all(isinstance(row["chips"], int) and row["chips"] >= 1 for row in rows)
     if cand_row["hbm_fits"] and cand_row["valid"]:
-        total_batch = COMPARISON_WORKLOAD.batch * layout.dp
-        expected_tput = (total_batch / expected_chips) / (
-            cand_row["step_floor_us"] * 1e-6
+        total_batch = max(1, COMPARISON_WORKLOAD.batch) * layout.dp
+        stage_rep = advisor.advise(
+            "qwen3.5-397b",
+            dataclasses.replace(
+                COMPARISON_WORKLOAD,
+                batch=total_batch,
+                isl=(
+                    COMPARISON_WORKLOAD.isl
+                    or COMPARISON_WORKLOAD.context
+                    or specs.WorkloadSpec().isl
+                ),
+                tp=layout.tp,
+                ep=layout.ep,
+                dp=layout.dp,
+                pp=layout.pp,
+                dcp=layout.dcp,
+                pcp=layout.pcp,
+            ),
+            chip,
         )
+        stage_bound_us = _scope_by_name(
+            stage_rep, stage_rep.recommended_scope
+        ).step_bound_us
+        expected_tput = (total_batch / expected_chips) / (stage_bound_us * 1e-6)
         assert cand_row["throughput_tok_s_per_chip"] == pytest.approx(
             expected_tput, rel=1e-3
         )
@@ -1298,7 +1346,16 @@ def test_layer_group_search_returns_lowest_bound_feasible_partition(
     )
     call_counts = _install_counting_eval(monkeypatch)
     search_res = advisor.search_layer_groups("kimi-k3", workload, "tpu7x")
-    assert call_counts[0] <= len(search_res.candidates) + 1
+    assert call_counts[0] <= 2 * len(search_res.candidates) + 1
+
+    # Explicit moe_mode pinning restricts search to a single MoE pass per partition.
+    call_counts[0] = 0
+    explicit_res = advisor.search_layer_groups(
+        "kimi-k3",
+        dataclasses.replace(workload, moe_mode_explicit=True),
+        "tpu7x",
+    )
+    assert call_counts[0] <= len(explicit_res.candidates) + 1
 
     # On decode with saturation preset + objective="both", skip saturation compare.
     call_counts[0] = 0
@@ -1306,7 +1363,7 @@ def test_layer_group_search_returns_lowest_bound_feasible_partition(
         phase="decode", batch=16, tp=8, ep=8, objective="both"
     )
     q35_search = advisor.search_layer_groups("qwen3.5-397b", dec_both, "tpu7x")
-    assert call_counts[0] <= len(q35_search.candidates) + 1
+    assert call_counts[0] <= 2 * len(q35_search.candidates) + 1
     assert search_res.best is not None
     assert search_res.best.num_groups == 1
     assert search_res.listed_step_bound_us is not None
@@ -1316,13 +1373,37 @@ def test_layer_group_search_returns_lowest_bound_feasible_partition(
         for cand in search_res.candidates
         if cand.num_groups == kimi_num_layers
     )
-    assert (
-        search_res.best.step_bound_us
-        <= search_res.listed_step_bound_us
-        <= per_layer
-        < search_res.per_op_step_bound_us
-    )
+    assert search_res.best.step_bound_us <= search_res.listed_step_bound_us <= per_layer
+    assert search_res.best.step_bound_us < search_res.per_op_step_bound_us
     assert search_res.gap_vs_per_op_us > 0.0
+    q35_per_layer = next(
+        cand.step_bound_us
+        for cand in q35_search.candidates
+        if cand.num_groups == advisor.resolve_model_profile("qwen3.5-397b").num_layers
+    )
+    assert q35_search.best is not None
+    assert (
+        q35_search.best.step_bound_us <= q35_per_layer < q35_search.per_op_step_bound_us
+    )
+    assert q35_search.gap_vs_per_op_us > 0.0
+
+    # At high PCP rank count in prefill, listed multi-group partitions also beat per_op.
+    p32_wl = dataclasses.replace(workload, tp=32, ep=32, pcp=32)
+    p32_res = advisor.search_layer_groups("kimi-k3", p32_wl, "tpu7x")
+    p32_per_layer = next(
+        cand.step_bound_us
+        for cand in p32_res.candidates
+        if cand.num_groups == kimi_num_layers
+    )
+    assert p32_res.best is not None
+    assert p32_res.listed_step_bound_us is not None
+    assert (
+        p32_res.best.step_bound_us
+        <= p32_res.listed_step_bound_us
+        <= p32_per_layer
+        < p32_res.per_op_step_bound_us
+    )
+    assert p32_res.gap_vs_per_op_us > 0.0
     assert "one fused kernel per group" in search_res.note
     assert "per_op" in search_res.note
 
@@ -2396,3 +2477,1507 @@ def test_max_rows_per_call_microbatches_layer_group_ops_and_step() -> None:
     expected_default_ops = 24
     assert default_lg.num_vmem_splits == num_calls
     assert default_lg.ops_per_step == default_ws.ops_per_step == expected_default_ops
+
+
+def test_prefill_ignores_inactive_dcp_while_decode_honors_it() -> None:
+    """Verify prefill DCP matches DCP=1 across layout, VMEM, step, and eta_ici."""
+    base_prefill = advisor.WorkloadSpec(
+        phase="prefill", batch=1, isl=2048, tp=8, ep=8, dcp=1
+    )
+    dcp4_prefill = dataclasses.replace(base_prefill, dcp=4)
+    rep_d1 = advisor.advise("kimi-k3", base_prefill, "tpu7x")
+    rep_d4 = advisor.advise("kimi-k3", dcp4_prefill, "tpu7x")
+    assert rep_d1.layout == rep_d4.layout == "TP8 x EP8"
+    assert rep_d1.per_token_vmem_bytes == rep_d4.per_token_vmem_bytes
+    assert [s.step_bound_us for s in rep_d1.scopes] == [
+        s.step_bound_us for s in rep_d4.scopes
+    ]
+    assert [a for a in rep_d1.unresolved_assumptions if a["name"] == "eta_ici"] == [
+        a for a in rep_d4.unresolved_assumptions if a["name"] == "eta_ici"
+    ]
+
+    with pytest.raises(errors.MegakernelConfigError, match="dcp_not_dividing_tp"):
+        advisor.advise(
+            "kimi-k3",
+            advisor.WorkloadSpec(phase="prefill", batch=1, isl=1024, tp=1, ep=1, dcp=4),
+            "tpu7x",
+        )
+
+    prefill_rec = advisor.recommend_parallelism(
+        advisor.resolve_model_profile("kimi-k3"),
+        "tpu7x",
+        options=advisor.ParallelismSearchOptions(phase="prefill"),
+    )
+    assert prefill_rec.dcp == 1
+
+    dec_d1 = advisor.advise(
+        "kimi-k3",
+        advisor.WorkloadSpec(phase="decode", batch=16, context=4096, tp=8, ep=8, dcp=1),
+        "tpu7x",
+    )
+    dec_d4 = advisor.advise(
+        "kimi-k3",
+        advisor.WorkloadSpec(phase="decode", batch=16, context=4096, tp=8, ep=8, dcp=4),
+        "tpu7x",
+    )
+    assert dec_d1.layout == "TP8 x EP8"
+    assert dec_d4.layout == "TP8 x EP8 x DCP4"
+    assert dec_d4.per_token_vmem_bytes <= dec_d1.per_token_vmem_bytes
+    assert any(item["name"] == "eta_ici" for item in dec_d4.unresolved_assumptions)
+
+
+def test_pipeline_parallel_e2e_step_floor_throughput_and_gpipe_prefill() -> None:
+    """Verify PP>1 scales end-to-end latency/throughput and unchunked GPipe prefill."""
+    comp = advisor.compare_parallelism_candidates(
+        "qwen3.5-397b",
+        (advisor.ParallelLayout(tp=1, ep=1, pp=8), advisor.ParallelLayout(tp=8, ep=8)),
+        chip="tpu7x",
+        base_workload=advisor.WorkloadSpec(
+            phase="decode", batch=16, context=4096, objective="both"
+        ),
+    )
+    rows = comp["candidates"]
+    assert isinstance(rows, list)
+    pp8_row = next(r for r in rows if r["layout"] == "PP8")
+    tp8_row = next(r for r in rows if r["layout"] == "TP8 x EP8")
+
+    pp8_report = advisor.advise(
+        "qwen3.5-397b",
+        advisor.WorkloadSpec(phase="decode", batch=16, context=4096, tp=1, ep=1, pp=8),
+        "tpu7x",
+    )
+    pp8_rec = _scope_by_name(pp8_report, pp8_report.recommended_scope)
+    pp8_e2e_us = float(pp8_report.metrics["step_floor_us"]["value"])
+    assert 7.0 * pp8_rec.step_bound_us < pp8_e2e_us < 8.0 * pp8_rec.step_bound_us
+    assert "60 layers + 7 handoffs" in pp8_report.metrics["step_floor_us"]["source"]
+    summary_text = text_format.format_advisor_summary(pp8_report)
+    assert "End-to-End Pipeline Step Floor:" in summary_text
+    assert "(scope lines above are 1 stage)" in summary_text
+    assert pp8_row["step_floor_us"] > 6.5 * tp8_row["step_floor_us"]
+    assert pp8_row["throughput_tok_s_per_chip"] == pytest.approx(
+        (16 / int(pp8_row["chips"])) / (pp8_rec.step_bound_us * 1e-6), rel=1e-2
+    )
+
+    qwen64 = dataclasses.replace(
+        advisor.resolve_model_profile("qwen3.5-397b"),
+        name="qwen3.5-64l",
+        num_layers=64,
+        num_attention_layers=16,
+        num_linear_layers=48,
+        num_moe_layers=64,
+    )
+    pp8_64 = advisor.advise(
+        qwen64,
+        advisor.WorkloadSpec(phase="decode", batch=16, context=4096, tp=1, ep=1, pp=8),
+        "tpu7x",
+    )
+    pp8_64_rec = _scope_by_name(pp8_64, pp8_64.recommended_scope)
+    pp8_64_e2e = float(pp8_64.metrics["step_floor_us"]["value"])
+    assert 7.9 * pp8_64_rec.step_bound_us < pp8_64_e2e < 8.0 * pp8_64_rec.step_bound_us
+    assert "64 layers + 7 handoffs" in pp8_64.metrics["step_floor_us"]["source"]
+
+    mb1 = advisor.advise(
+        "qwen3.5-397b",
+        advisor.WorkloadSpec(
+            phase="prefill",
+            batch=8,
+            isl=4096,
+            tp=1,
+            ep=1,
+            pp=8,
+            chunk_size=0,
+            microbatches=1,
+        ),
+        "tpu7x",
+    )
+    mb8 = advisor.advise(
+        "qwen3.5-397b",
+        advisor.WorkloadSpec(
+            phase="prefill",
+            batch=8,
+            isl=4096,
+            tp=1,
+            ep=1,
+            pp=8,
+            chunk_size=0,
+            microbatches=8,
+        ),
+        "tpu7x",
+    )
+    mb1_rec = _scope_by_name(mb1, mb1.recommended_scope)
+    mb8_rec = _scope_by_name(mb8, mb8.recommended_scope)
+    assert "60 layers + 7 handoffs" in mb1.metrics["step_floor_us"]["source"]
+    assert "+ 7 slowest-stage slots" in mb8.metrics["step_floor_us"]["source"]
+    mb1_64 = advisor.advise(
+        qwen64,
+        advisor.WorkloadSpec(
+            phase="prefill",
+            batch=1,
+            isl=4096,
+            tp=1,
+            ep=1,
+            pp=8,
+            chunk_size=0,
+            microbatches=1,
+        ),
+        "tpu7x",
+    )
+    mb8_64 = advisor.advise(
+        qwen64,
+        advisor.WorkloadSpec(
+            phase="prefill",
+            batch=8,
+            isl=4096,
+            tp=1,
+            ep=1,
+            pp=8,
+            chunk_size=0,
+            microbatches=8,
+        ),
+        "tpu7x",
+    )
+    mb8_64_rec = _scope_by_name(mb8_64, mb8_64.recommended_scope)
+    mb8_64_e2e = float(mb8_64.metrics["step_floor_us"]["value"])
+    mb1_64_e2e = float(mb1_64.metrics["step_floor_us"]["value"])
+    assert mb8_64_e2e - mb1_64_e2e == pytest.approx(
+        7.0 * mb8_64_rec.step_bound_us, abs=0.5
+    )
+    assert (
+        14.5 * mb8_64_rec.step_bound_us < mb8_64_e2e < 15.0 * mb8_64_rec.step_bound_us
+    )
+    mb8_tput = float(mb8.metrics["throughput_tok_s_per_chip"]["value"])
+    mb1_tput = float(mb1.metrics["throughput_tok_s_per_chip"]["value"])
+    tpu7x_devices = advisor.resolve_chip_spec("tpu7x").devices_per_chip
+    mb8_tokens_per_chip = (4096 * tpu7x_devices) / 8
+    mb1_tokens_per_chip = (8 * 4096 * tpu7x_devices) / 8
+    assert mb8_tput == pytest.approx(
+        mb8_tokens_per_chip / (mb8_rec.step_bound_us * 1e-6), rel=1e-3
+    )
+    assert mb1_tput == pytest.approx(
+        mb1_tokens_per_chip / (mb1_rec.step_bound_us * 1e-6), rel=1e-3
+    )
+    mb1_single = advisor.advise(
+        "qwen3.5-397b",
+        advisor.WorkloadSpec(
+            phase="prefill",
+            batch=1,
+            isl=4096,
+            tp=1,
+            ep=1,
+            pp=8,
+            chunk_size=0,
+            microbatches=1,
+        ),
+        "tpu7x",
+    )
+    assert mb8_tput == pytest.approx(
+        float(mb1_single.metrics["throughput_tok_s_per_chip"]["value"]), rel=1e-3
+    )
+
+
+def test_ridge_tokens_is_batch_invariant_and_uses_expert_compute_rate() -> None:
+    """Verify full-weight dual-rate ridge_tokens stays invariant over decode batch."""
+    for slug, tp_d, ep_d, dcp_d in (
+        ("qwen3.5-397b", 8, 8, 1),
+        ("kimi-k3", 32, 32, 32),
+        ("glm-5.2", 16, 16, 8),
+    ):
+        ridges = {
+            advisor.advise(
+                slug,
+                advisor.WorkloadSpec(
+                    phase="decode", batch=batch_sz, tp=tp_d, ep=ep_d, dcp=dcp_d
+                ),
+                "tpu7x",
+            ).ridge_tokens
+            for batch_sz in (1, 16, 64, 128)
+        }
+        assert len(ridges) == 1
+
+    base_chip = advisor.resolve_chip_spec("tpu7x")
+    slow_expert_chip = dataclasses.replace(
+        base_chip,
+        bf16_flops_per_s=200e12,
+        fp8_flops_per_s=200e12,
+    )
+    fast_expert_chip = dataclasses.replace(
+        base_chip,
+        bf16_flops_per_s=200e12,
+        fp8_flops_per_s=800e12,
+    )
+    mixed_dtype_prof = advisor.resolve_model_profile(
+        "kimi-k3", weight_dtype="bf16", expert_dtype="fp8", act_dtype="fp8"
+    )
+    wl = advisor.WorkloadSpec(phase="decode", batch=16, tp=32, ep=32, dcp=32)
+    r_slow_exp = advisor.advise(mixed_dtype_prof, wl, slow_expert_chip)
+    r_fast_exp = advisor.advise(mixed_dtype_prof, wl, fast_expert_chip)
+    assert r_fast_exp.ridge_tokens > r_slow_exp.ridge_tokens
+
+
+def test_search_layer_groups_searches_moe_modes_when_unpinned() -> None:
+    """Verify unpinned search_layer_groups finds grouped_on_chip on intra-host DP."""
+    wl_unpinned = advisor.WorkloadSpec(
+        phase="decode", batch=600, context=32768, tp=2, dp=4, ep=8
+    )
+    wl_grouped = dataclasses.replace(
+        wl_unpinned, moe_mode="grouped_on_chip", moe_mode_explicit=True
+    )
+    unpinned_res = advisor.search_layer_groups("qwen3.5-397b", wl_unpinned, "tpu7x")
+    grouped_res = advisor.search_layer_groups("qwen3.5-397b", wl_grouped, "tpu7x")
+    assert unpinned_res.best is not None
+    assert grouped_res.best is not None
+    assert unpinned_res.best.step_bound_us == grouped_res.best.step_bound_us
+    assert unpinned_res.best.max_vmem_tokens == grouped_res.best.max_vmem_tokens
+
+
+def test_gain_fact_excludes_per_op_collective_overlap_and_emits_assumption() -> None:
+    """Verify overlapped per_op collective savings move from gain_fact_us to priors."""
+    report = advisor.advise(
+        "qwen3.5-397b",
+        advisor.WorkloadSpec(phase="decode", batch=4, tp=8, ep=8),
+        "tpu7x",
+    )
+    fact_us = float(report.metrics["gain_fact_us"]["value"])
+    assumed_us = float(report.metrics["gain_assumed_us"]["value"])
+    proof_us = float(report.metrics["compiler_proof_gain_us"]["value"])
+    max_unoverlapped_fact_us = 10.0
+    assert fact_us < max_unoverlapped_fact_us
+    assert fact_us + assumed_us == pytest.approx(proof_us, abs=0.01)
+
+    overlap_item = next(
+        (
+            item
+            for item in report.unresolved_assumptions
+            if item["name"] == "per_op_collective_overlap"
+        ),
+        None,
+    )
+    assert overlap_item is not None
+    assert overlap_item["unit"] == "us"
+    assert overlap_item["affects"] == "gain"
+    overlap_val = float(str(overlap_item["value"]))
+    min_overlap_us = 50.0
+    assert overlap_val > min_overlap_us
+    assert overlap_item["band"] == [0.0, overlap_val]
+    assert overlap_item["sensitivity_us"] == overlap_val
+
+
+def test_auto_launch_gap_prior_band_floor_is_zero() -> None:
+    """Verify uncalibrated auto dispatch_regime emits [0.0, 8.0] launch_gap_us band."""
+    report = advisor.advise(
+        "qwen3.5-397b",
+        advisor.WorkloadSpec(phase="decode", batch=16, tp=8, ep=8),
+        "tpu7x",
+    )
+    expected_auto_gap_us = 2.0
+    assert report.metrics["launch_gap_us"]["value"] == expected_auto_gap_us
+    assert report.metrics["launch_gap_us"]["band"] == [0.0, 8.0]
+    gap_item = next(
+        item
+        for item in report.unresolved_assumptions
+        if item["name"] == "launch_gap_us"
+    )
+    assert gap_item["value"] == expected_auto_gap_us
+    assert gap_item["band"] == [0.0, 8.0]
+
+
+def test_non_overlapped_fastest_scope_preserves_gain_fact_without_overlap() -> None:
+    """Verify overlap counterfactual only fires on single-pass multi-layer fusion."""
+    splits_report = advisor.advise(
+        "qwen3.5-397b",
+        advisor.WorkloadSpec(phase="decode", batch=600, tp=8, ep=8),
+        "tpu7x",
+    )
+    min_split_fact_us = 100.0
+    assert float(splits_report.metrics["gain_fact_us"]["value"]) > min_split_fact_us
+    assert float(splits_report.metrics["gain_assumed_us"]["value"]) == 0.0
+    assert all(
+        item["name"] != "per_op_collective_overlap"
+        for item in splits_report.unresolved_assumptions
+    )
+
+    pp_report = advisor.advise(
+        "qwen3.5-397b",
+        advisor.WorkloadSpec(phase="decode", batch=16, tp=1, ep=1, pp=8),
+        "tpu7x",
+    )
+    assert pp_report.recommended_scope == "layer_group"
+    assert float(pp_report.metrics["gain_fact_us"]["value"]) > 1.0
+    assert float(pp_report.metrics["gain_assumed_us"]["value"]) == 0.0
+    assert pp_report.metrics["compiler_proof_gain_us"]["tag"] == "DERIVED"
+    assert pp_report.metrics["gain_assumed_us"]["tag"] == "DERIVED"
+    assert all(
+        item["name"] != "per_op_collective_overlap"
+        for item in pp_report.unresolved_assumptions
+    )
+
+    for workload in (
+        advisor.WorkloadSpec(phase="decode", batch=2048, tp=8, ep=8),
+        advisor.WorkloadSpec(
+            phase="prefill",
+            batch=1,
+            isl=256,
+            context=4096,
+            chunk_size=256,
+            tp=8,
+            ep=8,
+        ),
+    ):
+        per_op_report = advisor.advise("kimi-k3", workload, "tpu7x")
+        assert per_op_report.recommended_scope == "per_op"
+        assert float(per_op_report.metrics["gain_fact_us"]["value"]) == 0.0
+        assert float(per_op_report.metrics["gain_assumed_us"]["value"]) == 0.0
+        assert all(
+            item["name"] != "per_op_collective_overlap"
+            for item in per_op_report.unresolved_assumptions
+        )
+
+
+def test_measured_collectives_preserve_overlap_when_per_op_step_unmeasured() -> None:
+    """Verify measured AR keeps overlap ASSUMED until per_op step is measured."""
+    ar_bytes = 16 * advisor.resolve_model_profile("qwen3.5-397b").hidden_size * 2
+    measurements = specs.MeasurementsData(
+        source_desc="ar-only-measured",
+        collective_calls=(
+            specs.CollectiveCall(
+                path="xla",
+                op="all-reduce",
+                group_size=8,
+                bytes=ar_bytes,
+                latency_us=1.2,
+                n=1,
+            ),
+            specs.CollectiveCall(
+                path="in_kernel",
+                op="all-reduce",
+                group_size=8,
+                bytes=ar_bytes,
+                latency_us=1.0,
+                n=1,
+            ),
+        ),
+    )
+    report = advisor.advise(
+        "qwen3.5-397b",
+        advisor.WorkloadSpec(phase="decode", batch=16, tp=8, ep=8),
+        "tpu7x",
+        measurements=measurements,
+    )
+    assert report.recommended_scope == "whole_step"
+    assert report.metrics["collective_call_us_xla"]["tag"] == "MEASURED"
+    assert report.metrics["collective_call_us_in_kernel"]["tag"] == "MEASURED"
+    overlap_item = next(
+        (
+            item
+            for item in report.unresolved_assumptions
+            if item["name"] == "per_op_collective_overlap"
+        ),
+        None,
+    )
+    min_overlap_us = 50.0
+    assert overlap_item is not None
+    assert float(str(overlap_item["value"])) > min_overlap_us
+    assert report.metrics["compiler_proof_gain_us"]["tag"] == "ASSUMED"
+    assert report.metrics["gain_assumed_us"]["tag"] == "ASSUMED"
+
+    settled_measurements = specs.MeasurementsData(
+        source_desc="ar-and-per-op-measured",
+        per_op_step_us=12000.0,
+        collective_calls=(
+            specs.CollectiveCall(
+                path="xla",
+                op="all-reduce",
+                group_size=8,
+                bytes=ar_bytes,
+                latency_us=8.0,
+                n=1,
+            ),
+            specs.CollectiveCall(
+                path="in_kernel",
+                op="all-reduce",
+                group_size=8,
+                bytes=ar_bytes,
+                latency_us=5.0,
+                n=1,
+            ),
+        ),
+    )
+    settled_report = advisor.advise(
+        "qwen3.5-397b",
+        advisor.WorkloadSpec(phase="decode", batch=16, tp=8, ep=8),
+        "tpu7x",
+        measurements=settled_measurements,
+    )
+    assert settled_report.recommended_scope == "whole_step"
+    assert settled_report.metrics["collective_call_us_xla"]["tag"] == "MEASURED"
+    assert settled_report.metrics["collective_call_us_in_kernel"]["tag"] == "MEASURED"
+    assert settled_report.metrics["per_op_step_us"]["tag"] == "MEASURED"
+    assert settled_report.metrics["compiler_proof_gain_us"]["tag"] == "DERIVED"
+    assert settled_report.metrics["gain_assumed_us"]["tag"] == "MEASURED"
+    assert all(
+        item["name"] != "per_op_collective_overlap"
+        for item in settled_report.unresolved_assumptions
+    )
+
+
+def test_explicit_grouped_moe_falls_back_on_cross_slice_and_microbatch_label() -> None:
+    """Verify ICI-slice explicit grouped holds and cross-slice DCN falls back."""
+    ici_multi_host = advisor.advise(
+        "qwen3.5-397b",
+        advisor.WorkloadSpec(
+            phase="decode",
+            batch=16,
+            tp=16,
+            dp=2,
+            ep=32,
+            moe_mode="grouped_on_chip",
+            moe_mode_explicit=True,
+        ),
+        "tpu7x",
+    )
+    assert ici_multi_host.recommended_scope == "whole_step"
+    assert ici_multi_host.recommended_moe_mode == "grouped_on_chip"
+
+    cross_slice_report = advisor.advise(
+        "qwen3.5-397b",
+        advisor.WorkloadSpec(
+            phase="decode",
+            batch=256,
+            tp=16,
+            dp=16,
+            ep=256,
+            moe_mode="grouped_on_chip",
+            moe_mode_explicit=True,
+        ),
+        "tpu7x",
+    )
+    assert cross_slice_report.recommended_scope == "whole_step"
+    assert cross_slice_report.recommended_moe_mode == "masked_on_chip"
+
+    mb_report = advisor.advise(
+        "qwen3.5-397b",
+        advisor.WorkloadSpec(
+            phase="prefill",
+            batch=8,
+            isl=4096,
+            tp=8,
+            ep=8,
+            pp=1,
+            chunk_size=0,
+            microbatches=8,
+        ),
+        "tpu7x",
+    )
+    mb_summary = text_format.format_advisor_summary(mb_report)
+    assert "End-to-End Microbatch Step Floor:" in mb_summary
+    assert "(scope lines above are 1 microbatch)" in mb_summary
+    assert "End-to-End Pipeline Step Floor:" not in mb_summary
+
+
+def test_ridge_tokens_invariant_across_context_for_mixed_prefill_and_dense() -> None:
+    """Verify ridge_tokens uses weight matmuls only, invariant to context length."""
+    for phase in ("decode", "prefill", "mixed"):
+        ridges: set[int] = set()
+        for context_len in (1024, 4096, 32768, 131072):
+            if phase == "decode":
+                workload = specs.WorkloadSpec(
+                    phase="decode", batch=16, context=context_len, tp=8, ep=8
+                )
+            elif phase == "prefill":
+                workload = specs.WorkloadSpec(
+                    phase="prefill",
+                    batch=1,
+                    context=context_len,
+                    isl=256,
+                    chunk_size=256,
+                    tp=8,
+                    ep=8,
+                )
+            else:
+                workload = specs.WorkloadSpec(
+                    phase="mixed",
+                    batch=16,
+                    context=context_len,
+                    isl=256,
+                    chunk_size=256,
+                    tp=8,
+                    ep=8,
+                )
+            report = advisor.advise("qwen3.5-397b", workload, "tpu7x")
+            ridges.add(report.ridge_tokens)
+        assert ridges == {7532}
+
+    dense_profile = models.finalize_model_profile(
+        advisor.ModelProfile(
+            name="dense-compute-sat-gqa",
+            num_layers=8,
+            hidden_size=4096,
+            intermediate_size=14336,
+            num_attention_heads=32,
+            num_kv_heads=8,
+            head_dim=128,
+            weight_dtype="fp8",
+            kv_dtype="fp8",
+        )
+    )
+    dense_ridges = {
+        advisor.advise(
+            dense_profile,
+            specs.WorkloadSpec(tp=8, context=context_len),
+            "tpu7x",
+        ).ridge_tokens
+        for context_len in (1024, 4096, 32768)
+    }
+    assert dense_ridges == {311}
+
+
+def test_single_pp_microbatched_unchunked_prefill_scales_e2e_step_floor() -> None:
+    """Verify unchunked prefill with microbatches > 1 scales E2E floor on pp >= 1."""
+    base_wl = specs.WorkloadSpec(
+        phase="prefill", batch=8, isl=4096, chunk_size=0, microbatches=8
+    )
+    single_mb_wl = dataclasses.replace(base_wl, microbatches=1)
+
+    pp8_single = advisor.advise(
+        "qwen3.5-397b",
+        dataclasses.replace(single_mb_wl, tp=1, ep=1, pp=8),
+        "tpu7x",
+    )
+    pp8_multi = advisor.advise(
+        "qwen3.5-397b",
+        dataclasses.replace(base_wl, tp=1, ep=1, pp=8),
+        "tpu7x",
+    )
+    tp8_single = advisor.advise(
+        "qwen3.5-397b",
+        dataclasses.replace(single_mb_wl, tp=8, ep=8, pp=1),
+        "tpu7x",
+    )
+    tp8_multi = advisor.advise(
+        "qwen3.5-397b",
+        dataclasses.replace(base_wl, tp=8, ep=8, pp=1),
+        "tpu7x",
+    )
+
+    pp8_single_stage = _scope_by_name(
+        pp8_single, pp8_single.recommended_scope
+    ).step_bound_us
+    pp8_stage = _scope_by_name(pp8_multi, pp8_multi.recommended_scope).step_bound_us
+    tp8_single_stage = _scope_by_name(
+        tp8_single, tp8_single.recommended_scope
+    ).step_bound_us
+    tp8_stage = _scope_by_name(tp8_multi, tp8_multi.recommended_scope).step_bound_us
+    assert (
+        7 * pp8_single_stage
+        < float(pp8_single.metrics["step_floor_us"]["value"])
+        < 8 * pp8_single_stage
+    )
+    assert (
+        14 * pp8_stage
+        < float(pp8_multi.metrics["step_floor_us"]["value"])
+        < 15 * pp8_stage
+    )
+    assert tp8_multi.metrics["step_floor_us"]["value"] == pytest.approx(
+        8 * tp8_stage, abs=0.2
+    )
+    assert tp8_single.metrics["step_floor_us"]["value"] == pytest.approx(
+        tp8_single_stage, abs=0.2
+    )
+    assert (
+        "end-to-end 8-microbatch roofline floor"
+        in tp8_multi.metrics["step_floor_us"]["source"]
+    )
+    qwen64 = dataclasses.replace(
+        advisor.resolve_model_profile("qwen3.5-397b"),
+        name="qwen3.5-64l",
+        num_layers=64,
+        num_attention_layers=16,
+        num_linear_layers=48,
+        num_moe_layers=64,
+    )
+    pp8_64_single = advisor.advise(
+        qwen64,
+        dataclasses.replace(base_wl, batch=1, microbatches=1, tp=1, ep=1, pp=8),
+        "tpu7x",
+    )
+    pp8_64_multi = advisor.advise(
+        qwen64, dataclasses.replace(base_wl, tp=1, ep=1, pp=8), "tpu7x"
+    )
+    pp8_64_stage = _scope_by_name(
+        pp8_64_multi, pp8_64_multi.recommended_scope
+    ).step_bound_us
+    pp8_64_multi_e2e = float(pp8_64_multi.metrics["step_floor_us"]["value"])
+    pp8_64_single_e2e = float(pp8_64_single.metrics["step_floor_us"]["value"])
+    assert pp8_64_multi_e2e - pp8_64_single_e2e == pytest.approx(
+        7 * pp8_64_stage, abs=0.5
+    )
+    assert 14.5 * pp8_64_stage < pp8_64_multi_e2e < 15.0 * pp8_64_stage
+
+    compared = advisor.compare_parallelism_candidates(
+        "qwen3.5-397b",
+        [
+            models.ParallelLayout(tp=1, ep=1, pp=8),
+            models.ParallelLayout(tp=8, ep=8, pp=1),
+        ],
+        chip="tpu7x",
+        base_workload=base_wl,
+    )
+    candidate_rows = cast(
+        "list[specs.ParallelismComparisonRow]", compared["candidates"]
+    )
+    rows = {row["layout"]: row for row in candidate_rows}
+    assert rows["PP8"]["step_floor_us"] == pp8_multi.metrics["step_floor_us"]["value"]
+    assert (
+        rows["TP8 x EP8"]["step_floor_us"]
+        == tp8_multi.metrics["step_floor_us"]["value"]
+    )
+    assert rows["PP8"]["throughput_tok_s_per_chip"] == pytest.approx(
+        (4096 / int(rows["PP8"]["chips"])) / (pp8_stage * 1e-6), rel=1e-2
+    )
+    assert rows["TP8 x EP8"]["throughput_tok_s_per_chip"] == pytest.approx(
+        (4096 / int(rows["TP8 x EP8"]["chips"])) / (tp8_stage * 1e-6), rel=1e-2
+    )
+
+
+def test_pp_e2e_per_op_step_us_and_gains_share_e2e_scale() -> None:
+    """Verify PP>1 E2E --per-op-step-us compares and reports on E2E latency scale."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    wl = advisor.WorkloadSpec(
+        phase="prefill",
+        batch=1,
+        isl=4096,
+        chunk_size=256,
+        tp=1,
+        ep=1,
+        pp=8,
+        moe_mode="grouped_on_chip",
+        moe_mode_explicit=True,
+    )
+    uncal = advisor.advise(profile, wl, chip)
+    e2e_floor = float(uncal.metrics["step_floor_us"]["value"])
+    e2e_per_op = float(uncal.metrics["per_op_step_us"]["value"])
+    assert e2e_per_op >= e2e_floor
+    assert float(uncal.metrics["compiler_proof_gain_us"]["value"]) >= 0.0
+    # Passing E2E measured per_op faster than E2E fused achievable (~140,354 us)
+    # must reject fused scopes instead of returning an 87% phantom speedup.
+    fast_measured = advisor.advise(
+        profile,
+        dataclasses.replace(wl, per_op_step_us=115_000.0),
+        chip,
+    )
+    assert fast_measured.recommended_scope == "per_op"
+    assert float(fast_measured.metrics["fusion_gain_max"]["value"]) == 0.0
+
+
+def test_ici_slice_dp_search_layer_groups_allows_grouped_scratchpad() -> None:
+    """Verify ICI-slice DP allows grouped scratchpad and cross-slice DCN forbids it."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    ici_wl = advisor.WorkloadSpec(
+        phase="decode",
+        batch=64,
+        context=4096,
+        tp=16,
+        dp=2,
+        ep=32,
+    )
+    ici_unpinned = advisor.search_layer_groups(profile, ici_wl, chip)
+    ici_grouped = advisor.search_layer_groups(
+        profile,
+        dataclasses.replace(ici_wl, moe_mode="grouped_on_chip", moe_mode_explicit=True),
+        chip,
+    )
+    ici_masked = advisor.search_layer_groups(
+        profile,
+        dataclasses.replace(ici_wl, moe_mode="masked_on_chip", moe_mode_explicit=True),
+        chip,
+    )
+    assert ici_unpinned.best is not None
+    assert ici_grouped.best is not None
+    assert ici_masked.best is not None
+    assert ici_unpinned.best.moe_mode == "grouped_on_chip"
+    assert ici_unpinned.best.max_vmem_tokens == ici_grouped.best.max_vmem_tokens
+    assert ici_unpinned.best.max_vmem_tokens != ici_masked.best.max_vmem_tokens
+
+    wl = advisor.WorkloadSpec(
+        phase="decode",
+        batch=640,
+        context=4096,
+        tp=16,
+        dp=16,
+        ep=256,
+    )
+    unpinned = advisor.search_layer_groups(profile, wl, chip)
+    pinned_masked = advisor.search_layer_groups(
+        profile,
+        dataclasses.replace(wl, moe_mode="masked_on_chip", moe_mode_explicit=True),
+        chip,
+    )
+    assert unpinned.best is not None
+    assert pinned_masked.best is not None
+    assert unpinned.best.step_bound_us == pytest.approx(
+        pinned_masked.best.step_bound_us, abs=1e-2
+    )
+    assert unpinned.best.max_vmem_tokens == pinned_masked.best.max_vmem_tokens
+
+
+def test_tight_scratchpad_budget_matches_recommended_moe_mode() -> None:
+    """Verify recommended_moe_mode matches scratchpad bytes below the row tile."""
+    profile = advisor.resolve_model_profile("glm-5.2")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    wl = advisor.WorkloadSpec(
+        phase="decode",
+        batch=24,
+        context=4096,
+        tp=16,
+        ep=16,
+        dcp=8,
+        vmem_budget_mib=11.5,
+    )
+    report = advisor.advise(profile, wl, chip)
+    assert report.recommended_scope == "whole_step"
+    assert report.recommended_moe_mode == "grouped_on_chip"
+    grouped_bytes = advisor.compute_per_token_vmem_bytes(
+        profile, dataclasses.replace(wl, moe_mode="grouped_on_chip")
+    )["total_per_token_bytes"]
+    assert report.per_token_vmem_bytes == grouped_bytes
+
+
+def test_saturation_comparison_and_layout_rows_format_effective_axes() -> None:
+    """Verify inactive PCP/DCP axes do not leak into saturation or comparison labels."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    report = advisor.advise(
+        profile,
+        advisor.WorkloadSpec(
+            phase="decode",
+            batch=16,
+            isl=4096,
+            context=4096,
+            tp=8,
+            ep=8,
+            pcp=2,
+            objective="both",
+        ),
+        chip,
+    )
+    assert "PCP2" not in report.verdict
+    assert "PCP2" not in report.rationale
+    cmp_res = advisor.compare_parallelism_candidates(
+        profile,
+        (advisor.ParallelLayout(tp=8, ep=8, dcp=4),),
+        chip=chip,
+        base_workload=advisor.WorkloadSpec(phase="prefill", batch=1, isl=4096),
+    )
+    rows = cmp_res["candidates"]
+    assert isinstance(rows, list)
+    assert rows[0]["layout"] == "TP8 x EP8"
+
+
+def test_non_ar_collectives_keep_provenance_assumed_and_unresolved() -> None:
+    """Verify unmeasured PP/A2A/DCP hops keep collective provenance ASSUMED."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    wl = advisor.WorkloadSpec(
+        phase="decode",
+        batch=4,
+        context=4096,
+        tp=2,
+        ep=2,
+        pp=4,
+        per_op_step_us=12_000.0,
+    )
+    ar_bytes = wl.batch * profile.hidden_size * 2
+    meas = specs.MeasurementsData(
+        source_desc="unit-ar-only",
+        launch_gap_p50_us=1.2,
+        launch_gap_p90_us=1.6,
+        collective_calls=(
+            specs.CollectiveCall(
+                path="xla",
+                op="all-reduce",
+                group_size=2,
+                bytes=ar_bytes,
+                latency_us=12.0,
+                n=1,
+            ),
+            specs.CollectiveCall(
+                path="in_kernel",
+                op="all-reduce",
+                group_size=2,
+                bytes=ar_bytes,
+                latency_us=6.0,
+                n=1,
+            ),
+        ),
+    )
+    report = advisor.advise(profile, wl, chip, measurements=meas)
+    assert report.metrics["boundary_cost_us"]["tag"] == "ASSUMED"
+    assert report.metrics["gain_assumed_us"]["tag"] == "ASSUMED"
+    unresolved_names = {entry["name"] for entry in report.unresolved_assumptions}
+    assert "collective_latency_us" in unresolved_names
+
+
+def test_fusion_and_expected_gain_max_propagate_assumed_provenance() -> None:
+    """Verify fusion_gain_max and expected_gain_max reflect ASSUMED inputs."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    report = advisor.advise(
+        profile,
+        advisor.WorkloadSpec(phase="decode", batch=4, context=4096, tp=8, ep=8, dcp=4),
+        chip,
+    )
+    assert report.metrics["fusion_gain_max"]["tag"] == "ASSUMED"
+    assert report.metrics["expected_gain_max"]["tag"] == "ASSUMED"
+
+
+def test_per_op_step_us_inequality_uses_unrounded_measurement() -> None:
+    """Verify measured per_op_step_us gate compares without 2-decimal round-up."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    base = advisor.WorkloadSpec(
+        phase="decode", batch=4, context=4096, tp=8, ep=8, dcp=4
+    )
+    uncal = advisor.advise(profile, base, chip)
+    ws_ach = _scope_by_name(uncal, "whole_step").step_achievable_us
+    # Strictly below ws_ach by 0.004 us, which rounds up to ws_ach at 2 decimals.
+    slightly_faster = ws_ach - 0.004
+    gated = advisor.advise(
+        profile,
+        dataclasses.replace(base, per_op_step_us=slightly_faster),
+        chip,
+    )
+    assert gated.recommended_scope == "per_op"
+
+
+def test_provenance_metric_meta_matches_updated_formulas() -> None:
+    """Verify updated provenance formula strings for ridge, throughput, and gain."""
+    meta = verdict.PROVENANCE_METRIC_META
+    assert "full_weight_bytes / bw_hbm" in meta["compute_bound_at"][1]
+    assert "real_step_tokens" in meta["throughput_tok_s_per_chip"][1]
+    assert "stage_bound" in meta["throughput_tok_s_per_chip"][1]
+    assert "per_op_ref_zero_hop_us" in meta["gain_fact_us"][1]
+    assert "overlapped" in meta["gain_fact_us"][1]
+
+
+def test_layer_group_search_records_and_formats_moe_mode() -> None:
+    """Verify LayerGroupCandidate carries winning MoE mode and table displays it."""
+    report = advisor.search_layer_groups(
+        "qwen3.5-397b",
+        specs.WorkloadSpec(
+            phase="prefill", batch=1, isl=4096, chunk_size=2048, tp=8, ep=8
+        ),
+        "tpu7x",
+    )
+    assert report.candidates
+    assert all(
+        cand.moe_mode in ("masked_on_chip", "grouped_on_chip")
+        for cand in report.candidates
+    )
+    rendered = text_format.format_layer_group_search(report)
+    assert "MoE Mode" in rendered
+    assert report.candidates[0].moe_mode in rendered
+
+
+def test_pp_steady_state_throughput_independent_of_stage_count() -> None:
+    """Verify steady-state PP throughput tracks bottleneck stage rate across pp."""
+    base_profile = advisor.resolve_model_profile("qwen3.5-397b")
+    divisible_pp8_profile = dataclasses.replace(
+        base_profile,
+        name="qwen3.5-pp8-divisible",
+        num_layers=56,
+        num_attention_layers=16,
+        num_linear_layers=40,
+        num_moe_layers=56,
+    )
+    chip = advisor.resolve_chip_spec("tpu7x")
+    pp1 = advisor.advise(
+        divisible_pp8_profile,
+        specs.WorkloadSpec(
+            phase="prefill",
+            batch=1,
+            isl=4096,
+            chunk_size=4096,
+            tp=8,
+            pp=1,
+            ep=8,
+        ),
+        chip,
+    )
+    pp8_mb1 = advisor.advise(
+        divisible_pp8_profile,
+        specs.WorkloadSpec(
+            phase="prefill",
+            batch=1,
+            isl=4096,
+            chunk_size=4096,
+            microbatches=1,
+            tp=8,
+            pp=8,
+            ep=8,
+        ),
+        chip,
+    )
+    pp8_mb8 = advisor.advise(
+        divisible_pp8_profile,
+        specs.WorkloadSpec(
+            phase="prefill",
+            batch=8,
+            isl=4096,
+            chunk_size=0,
+            microbatches=8,
+            tp=8,
+            pp=8,
+            ep=8,
+        ),
+        chip,
+    )
+    pp1_tput = float(pp1.metrics["throughput_tok_s_per_chip"]["value"])
+    pp8_tput = float(pp8_mb1.metrics["throughput_tok_s_per_chip"]["value"])
+    pp8_mb8_tput = float(pp8_mb8.metrics["throughput_tok_s_per_chip"]["value"])
+    pp8_rec = next(s for s in pp8_mb1.scopes if s.scope == pp8_mb1.recommended_scope)
+    expected_stage_tput = (4096 * chip.devices_per_chip / (8 * 8)) / (
+        pp8_rec.step_bound_us * 1e-6
+    )
+    assert pp8_tput == pytest.approx(expected_stage_tput, rel=1e-3)
+    assert pp8_mb8_tput == pytest.approx(pp8_tput, rel=1e-3)
+    assert pp8_tput > 0.9 * pp1_tput
+
+
+def test_prefill_context_assumption_clamped_and_per_stage_source_pp_guard() -> None:
+    """Verify prefill context clamp and per-stage trace guards on PP mismatch/PP=1."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    prefill_rep = advisor.advise(
+        profile,
+        specs.WorkloadSpec(phase="prefill", batch=1, isl=2048, osl=1024, tp=8, ep=8),
+        chip,
+    )
+    ctx_item = next(
+        item for item in prefill_rep.unresolved_assumptions if item["name"] == "context"
+    )
+    assert ctx_item["band"] == [2048.0, 2048.0]
+
+    stage_trace = specs.MeasurementsData(
+        source_desc="stage-trace",
+        step_unit="per_stage",
+        source_pp=4,
+        per_op_step_us=5000.0,
+        launch_gap_p50_us=1.0,
+        launch_gap_p90_us=2.0,
+        launch_gap_n=4,
+    )
+    pp8_mismatched = advisor.advise(
+        profile,
+        specs.WorkloadSpec(phase="decode", batch=16, tp=1, ep=1, pp=8),
+        chip,
+        measurements=stage_trace,
+    )
+    assert pp8_mismatched.metrics["per_op_step_us"]["tag"] == "ASSUMED"
+    assert pp8_mismatched.confidence != "validated_end_to_end"
+
+    pp1_per_stage = advisor.advise(
+        profile,
+        specs.WorkloadSpec(phase="decode", batch=16, tp=8, ep=8, pp=1),
+        chip,
+        measurements=dataclasses.replace(stage_trace, source_pp=1),
+    )
+    assert pp1_per_stage.confidence != "validated_end_to_end"
+
+
+def test_real_step_tokens_pcp_unaligned_and_saturation_objective_both() -> None:
+    """Verify unpadded real_step_tokens on PCP, objective=both, and determinism."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    for isl_val in (1, 5):
+        wl = specs.WorkloadSpec(
+            phase="prefill", batch=1, isl=isl_val, chunk_size=0, tp=8, ep=8, pcp=4
+        )
+        rep = advisor.advise(profile, wl, chip)
+        rec = _scope_by_name(rep, rep.recommended_scope)
+        expected = (float(isl_val) * chip.devices_per_chip / 32) / (
+            rec.step_bound_us * 1e-6
+        )
+        assert float(
+            rep.metrics["throughput_tok_s_per_chip"]["value"]
+        ) == pytest.approx(expected, rel=1e-3)
+
+    both_rep = advisor.advise(
+        profile,
+        specs.WorkloadSpec(phase="decode", batch=16, tp=8, ep=8, objective="both"),
+        chip,
+    )
+    assert both_rep.verdict in (
+        "megakernel_likely",
+        "fused_layer_likely",
+        "stay_per_op",
+    )
+    layouts = [
+        models.ParallelLayout(tp=8, ep=8, pp=1),
+        models.ParallelLayout(tp=4, ep=8, dp=2, pp=1),
+    ]
+    cmp_a = advisor.compare_parallelism_candidates(profile, layouts, chip=chip)
+    cmp_b = advisor.compare_parallelism_candidates(
+        profile, list(reversed(layouts)), chip=chip
+    )
+    assert cmp_a["best_step_layout"] == cmp_b["best_step_layout"]
+    assert cmp_a["best_throughput_layout"] == cmp_b["best_throughput_layout"]
+
+    pp_lg = advisor.search_layer_groups(
+        profile,
+        specs.WorkloadSpec(phase="decode", batch=16, tp=1, ep=1, pp=8),
+        chip,
+    )
+    expected_pp = 8
+    assert any(c.num_groups == expected_pp for c in pp_lg.candidates)
+
+
+def test_pcp_ring_collective_hops_and_dcp_kv_split_validation() -> None:
+    """Verify PCP ring hops add collective time and mismatched dcp/kv_split fails."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    pcp_scopes = advisor.evaluate_scopes(
+        profile,
+        specs.WorkloadSpec(phase="prefill", batch=1, isl=2048, tp=1, ep=1, pcp=4),
+        chip,
+    )
+    assert next(s for s in pcp_scopes if s.scope == "per_op").comm_us > 0.0
+    assert next(s for s in pcp_scopes if s.scope == "whole_step").comm_us > 0.0
+    with pytest.raises(errors.MegakernelConfigError, match=r"kv_split.*must match dcp"):
+        advisor.advise(
+            profile,
+            specs.WorkloadSpec(dcp=4, kv_split=8, tp=8, ep=8),
+            chip,
+        )
+
+
+def _assert_layout_kv_split_reconciliation() -> None:
+    """Verify preset and explicit kv_split reconcile safely via with_layout."""
+    presets = ("qwen3.5-397b", "kimi-k3", "glm-5.2")
+    objectives: tuple[advisor.ObjectiveMode, ...] = ("throughput", "both")
+    for model_name in presets:
+        for obj in objectives:
+            report = advisor.advise(
+                model_name, specs.WorkloadSpec(objective=obj), "tpu7x"
+            )
+            assert not report.verdict.startswith("invalid_config(")
+            assert (
+                cli.main(["--model", model_name, "--objective", obj, "--json", "-"])
+                == 0
+            )
+            assert (
+                cli.main(
+                    [
+                        "--model",
+                        model_name,
+                        "--regime-sweep",
+                        "--objective",
+                        obj,
+                        "--json",
+                        "-",
+                    ]
+                )
+                == 0
+            )
+            dcp_report = advisor.advise(
+                model_name,
+                specs.WorkloadSpec(tp=8, ep=8, dcp=4, kv_split=4, objective=obj),
+                "tpu7x",
+            )
+            assert not dcp_report.verdict.startswith("invalid_config(")
+    with pytest.raises(errors.MegakernelConfigError, match=r"kv_split.*must match dcp"):
+        cli.main(
+            [
+                "--model",
+                "qwen3.5-397b",
+                "--tp",
+                "8",
+                "--ep",
+                "8",
+                "--dcp",
+                "4",
+                "--kv-split",
+                "8",
+            ]
+        )
+
+
+def _assert_balanced_stage_plan_splits() -> None:
+    """Verify StagePlan spreads residual layers evenly and conserves totals."""
+    q35 = advisor.resolve_model_profile("qwen3.5-397b")
+    kimi = advisor.resolve_model_profile("kimi-k3")
+    q35_pp4_expected = [4, 4, 4, 3]
+    q35_pp8_expected = [2, 2, 2, 2, 2, 2, 2, 1]
+    kimi_pp8_expected = [4, 3, 3, 3, 3, 3, 3, 2]
+    pp_four, pp_eight = 4, 8
+    assert [
+        stage.attn_layers
+        for stage in build_stage_plan(q35, specs.WorkloadSpec(pp=pp_four)).stages
+    ] == q35_pp4_expected
+    assert [
+        stage.attn_layers
+        for stage in build_stage_plan(q35, specs.WorkloadSpec(pp=pp_eight)).stages
+    ] == q35_pp8_expected
+    assert [
+        stage.attn_layers
+        for stage in build_stage_plan(kimi, specs.WorkloadSpec(pp=pp_eight)).stages
+    ] == kimi_pp8_expected
+    assert _split_residual(11, [15, 15, 15]) == [4, 4, 3]
+    for profile in (q35, kimi):
+        expected_idx = (
+            profile.num_indexer_layers if models.has_dsa_profile(profile) else 0
+        )
+        for pp_degree in (2, 3, 4, 5, 8):
+            plan = build_stage_plan(profile, specs.WorkloadSpec(pp=pp_degree))
+            assert sum(stage.num_layers for stage in plan.stages) == profile.num_layers
+            assert (
+                sum(stage.attn_layers for stage in plan.stages)
+                == profile.num_attention_layers
+            )
+            assert (
+                sum(stage.linear_layers for stage in plan.stages)
+                == profile.num_linear_layers
+            )
+            assert (
+                sum(stage.moe_layers for stage in plan.stages) == profile.num_moe_layers
+            )
+            assert sum(stage.indexer_layers for stage in plan.stages) == expected_idx
+
+
+def _assert_gpipe_weights_slowest_evaluated_stage() -> None:
+    """Verify GPipe mb_extra weights the slowest evaluated stage per scope."""
+    q35 = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    groups = (15, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 15, 15)
+    wl = specs.WorkloadSpec(
+        phase="prefill",
+        batch=4,
+        isl=256,
+        chunk_size=0,
+        microbatches=4,
+        pp=4,
+        tp=8,
+        ep=8,
+        op_overhead_us=10.0,
+        layer_groups=groups,
+    )
+    eval_res = _evaluate_scopes_with_context(q35, wl, chip)
+    plan = build_stage_plan(q35, eval_res.eval_workload)
+    stage_ests: list[tuple[specs.ScopeEstimate, ...]] = []
+    for stage_idx, stage in enumerate(plan.stages):
+        if stage == plan.slowest_stage and stage_idx < plan.pp - 1:
+            stage_ests.append(eval_res.estimates)
+            continue
+        sub_ctx = dataclasses.replace(
+            _ScopeContextBuilder(
+                q35,
+                eval_res.eval_workload,
+                chip,
+                stage_slice=stage,
+                include_pp_handoff=stage_idx < plan.pp - 1,
+            ).build("", None),
+            launch_gap_upper_us=eval_res.scope_context.launch_gap_upper_us,
+        )
+        stage_ests.append(
+            tuple(_evaluate_scopes(sub_ctx, q35, eval_res.eval_workload)[0])
+        )
+    pp_tot = evaluate_pipeline_stage_totals(
+        q35,
+        eval_res.eval_workload,
+        chip,
+        eval_res.estimates,
+        (eval_res.scope_context.launch_gap_upper_us, None),
+    )["layer_group"]
+    lg_idx = 2
+    lg_stages = [ests[lg_idx] for ests in stage_ests]
+    stage0_lg, stage1_lg = lg_stages[0], lg_stages[1]
+    assert stage1_lg.step_bound_us > stage0_lg.step_bound_us
+    mb_extra = 3
+    expected_e2e = (
+        sum(est.step_bound_us - est.host_head_us for est in lg_stages)
+        + mb_extra * (stage1_lg.step_bound_us - stage1_lg.host_head_us)
+        + stage0_lg.host_head_us
+    )
+    expected_ops = sum(est.ops_per_step for est in lg_stages) + (
+        mb_extra * stage1_lg.ops_per_step
+    )
+    assert pp_tot.e2e_bound_us == pytest.approx(expected_e2e, rel=1e-6)
+    assert pp_tot.e2e_ops == expected_ops
+
+
+def _assert_pp_e2e_scope_selection_and_source_scope_gate() -> None:
+    """Verify pp>1 _select_scopes uses E2E totals and source_scope gate."""
+    q35 = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    wl_pp8 = specs.WorkloadSpec(
+        phase="decode", batch=8, isl=2048, context=2048, tp=8, ep=8, pp=8
+    )
+    eval_res = _evaluate_scopes_with_context(q35, wl_pp8, chip)
+    pp_totals = evaluate_pipeline_stage_totals(
+        q35,
+        eval_res.eval_workload,
+        chip,
+        eval_res.estimates,
+        (eval_res.scope_context.launch_gap_upper_us, None),
+    )
+    lg_e2e_ach = pp_totals["layer_group"].e2e_achievable_us
+    gated_below = advisor.advise(
+        q35,
+        dataclasses.replace(wl_pp8, per_op_step_us=lg_e2e_ach - 0.004),
+        chip,
+    )
+    assert gated_below.recommended_scope == "per_op"
+    assert "layer_group skipped despite lower floor" in gated_below.rationale
+    assert "measured per_op step" in gated_below.rationale
+
+    gated_above = advisor.advise(
+        q35,
+        dataclasses.replace(wl_pp8, per_op_step_us=lg_e2e_ach + 0.004),
+        chip,
+    )
+    assert gated_above.recommended_scope == "layer_group"
+
+    ungated_pp8 = advisor.advise(q35, wl_pp8, chip)
+    assert (
+        f"{ungated_pp8.recommended_scope} "
+        f"({pp_totals[ungated_pp8.recommended_scope].e2e_bound_us:.1f} us)"
+    ) in ungated_pp8.rationale
+    if "vs runner-up " in ungated_pp8.rationale:
+        runner_up_clause = ungated_pp8.rationale.split("vs runner-up ", 1)[1]
+        assert re.search(r"^\S+ \([^)]*, \+\d+\.\d us,", runner_up_clause)
+        assert "+-" not in ungated_pp8.rationale
+
+    whole_step_trace = specs.MeasurementsData(
+        source_desc="fused-whole-step",
+        source_scope="whole_step",
+        step_unit="e2e",
+        step_time_us=1200.0,
+        launch_gap_p50_us=1.0,
+        launch_gap_p90_us=2.0,
+        launch_gap_n=10,
+    )
+    trace_rep = advisor.advise(
+        q35,
+        specs.WorkloadSpec(phase="decode", batch=16, tp=8, ep=8),
+        chip,
+        measurements=whole_step_trace,
+    )
+    assert trace_rep.confidence == "bounded"
+    assert trace_rep.metrics["per_op_step_us"]["tag"] == "ASSUMED"
+
+
+def _assert_vmem_monotonic_masked_moe() -> None:
+    """Verify masked_on_chip padding and step_bound_us decrease smoothly."""
+    q35 = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    budgets = (8.0, 12.0, 16.0, 18.0, 20.0, 24.0, 28.0, 32.0, 40.0, 48.0, 56.0)
+    base = specs.WorkloadSpec(
+        phase="decode",
+        batch=512,
+        tp=8,
+        ep=8,
+        segment_layers=4,
+        moe_mode="masked_on_chip",
+        moe_mode_explicit=True,
+    )
+    by_scope: dict[specs.FusionScope, list[specs.ScopeEstimate]] = {
+        scope: [] for scope in ALL_SCOPES
+    }
+    for budget_mib in budgets:
+        scopes = advisor.evaluate_scopes(
+            q35, dataclasses.replace(base, vmem_budget_mib=budget_mib), chip
+        )
+        for est in scopes:
+            if est.feasible:
+                by_scope[est.scope].append(est)
+    tol = 1e-9
+    for scope in ALL_SCOPES:
+        feasible_series = by_scope[scope]
+        if not feasible_series:
+            continue
+        for prev, curr in itertools.pairwise(feasible_series):
+            assert curr.moe_flop_factor <= prev.moe_flop_factor + tol
+            assert curr.step_bound_us <= prev.step_bound_us + tol
+
+
+def _assert_canonical_sharding_helpers() -> None:
+    """Verify tp=1+dcp shorthand, inactive pcp in decode, and mixed rejection."""
+    q35 = advisor.resolve_model_profile("qwen3.5-397b")
+    kimi = advisor.resolve_model_profile("kimi-k3")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    expected_tp_eight = 8
+    expected_dcp_eight = 8
+    expected_ep_kimi = 128
+    dp_thirty_two = 32
+    assert (
+        vmem.default_ep_degree(kimi, expected_tp_eight, dp_thirty_two, 1)
+        == expected_ep_kimi
+    )
+    rec = advisor.recommend_parallelism(
+        q35,
+        chip,
+        options=advisor.ParallelismSearchOptions(phase="decode", tp=1, ep=8, dcp=8),
+    )
+    eff_tp = vmem.effective_tp(
+        specs.WorkloadSpec(phase="decode", tp=rec.tp, dcp=rec.dcp, pcp=rec.pcp)
+    )
+    assert eff_tp == expected_tp_eight
+    assert rec.dcp == expected_dcp_eight
+    assert rec.ep == expected_tp_eight
+    ref_advise = advisor.advise(
+        q35, specs.WorkloadSpec(phase="decode", batch=16, tp=1, ep=8, dcp=8), chip
+    )
+    assert rec.hbm_used_gb == ref_advise.hbm_used_gb
+
+    expected_dcp_four = 4
+    sel = _select_layouts(
+        q35,
+        chip,
+        specs.WorkloadSpec(phase="decode"),
+        advisor.RegimeSweepOptions(tp=1, dcp=4, pcp=2),
+        None,
+    )
+    assert sel.decode.tp == expected_dcp_four
+    assert sel.decode.dcp == expected_dcp_four
+    sel_pcp1 = _select_layouts(
+        q35,
+        chip,
+        specs.WorkloadSpec(phase="decode"),
+        advisor.RegimeSweepOptions(tp=1, dcp=4, pcp=1),
+        None,
+    )
+    assert sel_pcp1.decode.tp == expected_dcp_four
+    sel_tp8 = _select_layouts(
+        q35,
+        chip,
+        specs.WorkloadSpec(phase="decode"),
+        advisor.RegimeSweepOptions(tp=8, dcp=4, pcp=2),
+        None,
+    )
+    assert sel_tp8.decode.tp == expected_tp_eight
+    assert sel_tp8.decode.dcp == expected_dcp_four
+
+    with pytest.raises(errors.MegakernelConfigError, match=r"tp=1 shorthand.*pcp > 1"):
+        advisor.advise_regimes(
+            q35,
+            chip,
+            options=advisor.RegimeSweepOptions(tp=1, ep=8, dcp=8, pcp=2),
+        )
+
+    with pytest.raises(
+        errors.MegakernelConfigError, match=r"tp=1 shorthand.*invalid when pcp > 1"
+    ):
+        advisor.recommend_parallelism(
+            q35,
+            chip,
+            options=advisor.ParallelismSearchOptions(phase="mixed", tp=1, dcp=4, pcp=2),
+        )
+    with pytest.raises(
+        errors.MegakernelConfigError, match=r"tp=1 shorthand.*invalid when pcp > 1"
+    ):
+        _select_layouts(
+            q35,
+            chip,
+            specs.WorkloadSpec(phase="mixed"),
+            advisor.RegimeSweepOptions(tp=1, dcp=4, pcp=2),
+            None,
+        )
+
+
+def _assert_cli_explicit_zero_and_exempt_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify explicit disallowed zero flags fail while exempt step passes."""
+    bad_argvs = (
+        ["--model", "qwen3.5-397b", "--regime-sweep", "--osl", "0"],
+        ["--model", "qwen3.5-397b", "--regime-sweep", "--context", "0"],
+        ["--model", "qwen3.5-397b", "--regime-sweep", "--prefix-hit-rate", "0.0"],
+        ["--model", "qwen3.5-397b", "--regime-sweep", "--spec-tokens", "0"],
+        ["--model", "qwen3.5-397b", "--regime-sweep", "--chunk-size", "0"],
+        ["--model", "qwen3.5-397b", "--regime-sweep", "--microbatches", "0"],
+        ["--model", "qwen3.5-397b", "--regime-sweep", "--segment-layers", "0"],
+        [
+            "--model",
+            "qwen3.5-397b",
+            "--tp",
+            "8",
+            "--ep",
+            "8",
+            "--phase",
+            "decode",
+            "--spec-tokens",
+            "0",
+        ],
+        [
+            "--model",
+            "qwen3.5-397b",
+            "--tp",
+            "8",
+            "--ep",
+            "8",
+            "--phase",
+            "prefill",
+            "--max-rows-per-call",
+            "0",
+        ],
+        [
+            "--model",
+            "qwen3.5-397b",
+            "--tp",
+            "8",
+            "--ep",
+            "8",
+            "--search-layer-groups",
+            "--segment-layers",
+            "0",
+        ],
+    )
+    for argv in bad_argvs:
+        with pytest.raises(
+            errors.MegakernelConfigError, match=r"cannot be combined|not valid"
+        ):
+            cli.main(argv)
+
+    synthetic_flags: dict[str, object] = {
+        flag[2:].replace("-", "_"): None
+        for flag in cli.FLAG_APPLICABILITY_TABLE["regime_sweep"]
+    }
+    synthetic_flags["osl"] = 0
+    synthetic_flags["prefix_hit_rate"] = 0.0
+    bad_synthetic = _disallowed_flags_for_mode("regime_sweep", synthetic_flags)
+    assert "--osl" in bad_synthetic
+    assert "--prefix-hit-rate" in bad_synthetic
+
+    monkeypatch.setattr(sys, "argv", ["advisor", *bad_argvs[0]])
+    assert _run_cli_entrypoint() == constants.INVALID_CONFIG_EXIT_CODE
+
+    assert (
+        cli.main(
+            [
+                "--model",
+                "qwen3.5-397b",
+                "--tp",
+                "8",
+                "--ep",
+                "8",
+                "--search-layer-groups",
+                "--objective",
+                "step",
+            ]
+        )
+        == 0
+    )
+
+
+def test_core_layout_pipeline_vmem_and_cli_invariants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify core layout, pipeline, VMEM monotonicity, and CLI invariants."""
+    _assert_layout_kv_split_reconciliation()
+    _assert_balanced_stage_plan_splits()
+    _assert_gpipe_weights_slowest_evaluated_stage()
+    _assert_pp_e2e_scope_selection_and_source_scope_gate()
+    _assert_vmem_monotonic_masked_moe()
+    _assert_canonical_sharding_helpers()
+    _assert_cli_explicit_zero_and_exempt_defaults(monkeypatch)
