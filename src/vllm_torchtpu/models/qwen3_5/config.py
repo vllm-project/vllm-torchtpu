@@ -34,13 +34,15 @@ if TYPE_CHECKING:
 
 def apply_defaults(vllm_config: VllmConfig) -> None:
     """Direct dispatch of the runner's compiled helper programs
-    (``compile_options.CompileOptions.fast_compiled_call``): at 4 concurrent
-    decodes the step's host loop, not the device, sets the decode period."""
+    (``compile_options.CompileOptions.fast_compiled_call``) and the lean
+    model forward (``lean_aot_forward``): at 4 concurrent decodes the step's
+    host loop, not the device, sets the decode period."""
     additional = cast("dict[str, Any]", vllm_config.additional_config)
     section = additional.setdefault(compile_options.SECTION, {})
     # Any other type is the user's, and compile_options.get rejects it.
     if isinstance(section, dict):
         section.setdefault("fast_compiled_call", True)
+        section.setdefault("lean_aot_forward", True)
 
 
 class TPUQwen3_5MoeForConditionalGenerationConfig(VerifyAndUpdateConfig):
