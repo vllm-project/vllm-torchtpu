@@ -603,6 +603,10 @@ class _TraceAttn(_CacheAttn):
     """A traceable stand-in: reads its cache, then the (microbatch's)
     metadata tensors in the MSA ops' order, into its rows."""
 
+    def __init__(self, seed, rank, tp):
+        super().__init__(seed, rank, tp)
+        self.lane = torch.zeros(1, dtype=torch.int32)
+
     def __call__(
         self,
         positions,
@@ -623,8 +627,10 @@ class _TraceAttn(_CacheAttn):
         cache = self.cache
         if microbatch is not None:
             md = microbatch(md)
+        # The MSA op reads a buffer (the DCP lane) before the metadata.
         s = (
-            md.seq_lens.sum()
+            self.lane * 0
+            + md.seq_lens.sum()
             + md.block_tables.sum()
             + md.query_start_loc.sum()
             + md.request_distribution.sum()

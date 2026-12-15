@@ -14,6 +14,7 @@
 """MiniMax M3 (text) on TPU."""
 
 import contextlib
+import dataclasses
 import functools
 from collections.abc import Callable, Iterable, Iterator
 from typing import NamedTuple
@@ -747,7 +748,7 @@ class _PingPongMetadata:
 
     def __init__(self, index: int, half: int) -> None:
         self.index, self.half = index, half
-        self._seen: list[tuple[AttentionMetadata, AttentionMetadata]] = []
+        self._seen: list[tuple[AttentionMetadata, _MicrobatchMetadata]] = []
 
     def positions_of(self, positions: torch.Tensor) -> torch.Tensor:
         """This microbatch's rows of the step's positions. The attention
@@ -757,13 +758,46 @@ class _PingPongMetadata:
         every trace of a bucket group to take its inputs in one order)."""
         return positions[self.index * self.half : (self.index + 1) * self.half]
 
-    def __call__(self, metadata: AttentionMetadata) -> AttentionMetadata:
+    def __call__(self, metadata: AttentionMetadata) -> "_MicrobatchMetadata":
         for src, out in self._seen:
             if src is metadata:
                 return out
-        out = _microbatch_metadata(metadata, self.index, self.half)
+        out = _MicrobatchMetadata(metadata, self.index, self.half)
         self._seen.append((metadata, out))
         return out
+
+
+_SPLIT_FIELDS = ("seq_lens", "block_tables", "query_start_loc", "request_distribution")
+
+
+class _MicrobatchMetadata:
+    """A microbatch's `AttentionMetadata` (`_PingPongMetadata`), split from
+    the step's when the MSA op first reads one of the split fields, not when
+    the attention hands it over: the op reads other inputs first (the DCP
+    lane), and the trace must take its inputs in the unsplit trace's order.
+    The other fields are the step's."""
+
+    def __init__(self, metadata: AttentionMetadata, index: int, half: int) -> None:
+        self._metadata, self._index, self._half = metadata, index, half
+        self._split: AttentionMetadata | None = None
+
+    def _split_field(self, name: str):
+        if self._split is None:
+            self._split = _microbatch_metadata(self._metadata, self._index, self._half)
+        return getattr(self._split, name)
+
+
+for _f in dataclasses.fields(AttentionMetadata):
+    setattr(
+        _MicrobatchMetadata,
+        _f.name,
+        property(
+            (lambda self, n=_f.name: self._split_field(n))
+            if _f.name in _SPLIT_FIELDS
+            else (lambda self, n=_f.name: getattr(self._metadata, n))
+        ),
+    )
+del _f
 
 
 def _microbatch_metadata(
