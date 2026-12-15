@@ -100,6 +100,7 @@ def _unfolded(hidden, revert, w, gs, valid, order, wts, slots):
         (448, 4, 0.08, 3, 512, 1, None),  # 64-token last block, a hot expert
         (16, 4, 0.3, 3, 128, None, 9),  # 64 routed rows in one 128-row block
         (48, 4, 0.4, 3, 256, 1, None),  # 192 routed rows rounded up to 256
+        (96, 4, 0.2, 3, 384, None, 40),  # fold dense permute's floor: one short block
     ],
 )
 @pytest.mark.parametrize("overlap", ["", "comb+hid+mask"])
@@ -222,12 +223,16 @@ def test_fold_rcap():
     assert r3 is not None and r4 is not None and r4 <= r3
 
 
-@pytest.mark.parametrize("num_tokens", [128, 192])
-def test_fused_moe_func_fold_wiring(monkeypatch, num_tokens):
+@pytest.mark.parametrize(
+    "num_tokens,dense", [(128, False), (192, False), (96, True), (192, True)]
+)
+def test_fused_moe_func_fold_wiring(monkeypatch, num_tokens, dense):
     """fused_moe_func with TPU_MOE_DECODE_STREAM_FOLD_COMBINE on an EP one-hot
     step routes through the folded kernel (CPU: interpret, TPU-only gates
     patched) and returns each token's weighted local expert outputs. T=192
-    (off whole 128-token tiles) folds through moe_route_plan.fold_plan."""
+    (off whole 128-token tiles) folds through moe_route_plan.fold_plan, or
+    with TPU_MINIMAX_M3_MOE_FOLD_DENSE_PERMUTE (T=96, T=192) through the
+    deferred dense permute where the bounded kernels refuse the shape."""
     import functools
 
     from vllm_torchtpu.kernels.megablox import moe_route_plan as mrp
@@ -235,10 +240,16 @@ def test_fused_moe_func_fold_wiring(monkeypatch, num_tokens):
 
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMBINE", "1")
     monkeypatch.setenv("TPU_GMM_V2_DECODE_STREAM", f"{CHUNK}:3@2048")
-    monkeypatch.setattr(M, "_use_bounded_onehot", lambda *a: True)
     monkeypatch.setattr(S, "eligible", lambda *a: None)
     interpret = jax.default_backend() != "tpu"
-    if num_tokens % 128:
+    if dense:
+        # Without the route plan the bounded kernels refuse the shape: the
+        # dense permute is deferred into the fold.
+        monkeypatch.setattr(M, "_use_bounded_onehot", lambda *a: False)
+        monkeypatch.setenv("TPU_MINIMAX_M3_MOE_FOLD_DENSE_PERMUTE", "1")
+    else:
+        monkeypatch.setattr(M, "_use_bounded_onehot", lambda *a: True)
+    if num_tokens % 128 and not dense:
         monkeypatch.setattr(M, "_ROUTE_PLAN_KERNEL", True)
         plan = functools.partial(mrp.fold_plan, interpret=interpret)
         monkeypatch.setattr(mrp, "fold_plan", plan)
@@ -383,6 +394,15 @@ def test_fold_plan_token_gate(monkeypatch):
     assert plan(64, route_plan_fold=True) is None and plan(48) is None
     assert plan(128, route_plan_fold=True) == (1536, 3, 512)
     monkeypatch.delenv("TPU_MOE_DECODE_STREAM_FOLD_SMALL_MAX_TOKENS")
+    # TPU_MINIMAX_M3_MOE_FOLD_DENSE_PERMUTE: from 96 tokens, and without the
+    # bounded kernels.
+    monkeypatch.setenv("TPU_MINIMAX_M3_MOE_FOLD_DENSE_PERMUTE", "1")
+    assert plan(96) == (1536, 3, 384) and plan(64) is None
+    monkeypatch.setattr(M, "_use_bounded_onehot", lambda *a: False)
+    assert plan(192) == (1536, 3, 768) and plan(96) == (1536, 3, 384)
+    monkeypatch.delenv("TPU_MINIMAX_M3_MOE_FOLD_DENSE_PERMUTE")
+    assert plan(192) is None and plan(96) is None
+    monkeypatch.setattr(M, "_use_bounded_onehot", lambda *a: True)
     # Opt-in larger buckets keep a 512-row cap (further windows above it);
     # the default buckets are unchanged.
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS", "512")

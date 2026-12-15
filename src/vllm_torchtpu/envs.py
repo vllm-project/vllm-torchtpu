@@ -156,6 +156,7 @@ if TYPE_CHECKING:
     TPU_MOE_COUNTING_SORT: bool = True
     TPU_MOE_VALID_COUNT_FROM_SORT: bool = False
     TPU_MOE_ROUTE_PLAN_KERNEL: bool = False
+    TPU_MINIMAX_M3_MOE_FOLD_DENSE_PERMUTE: bool = False
     TPU_MOE_ONEHOT_COMBINE_FLAT: bool = False
     TPU_MOE_ONEHOT_COMBINE_FLAT_MAX_ROUTES: int = 0
     TPU_MOE_BOUNDED_ONEHOT: bool = True
@@ -1975,6 +1976,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (384 by default: it gains at T=384/512 and nothing at T=256).
     "TPU_MOE_DECODE_STREAM_FOLD_OVERLAP_MIN_TOKENS": env_int(
         "TPU_MOE_DECODE_STREAM_FOLD_OVERLAP_MIN_TOKENS", 384
+    ),
+    # TPU_MOE_DECODE_STREAM_FOLD_COMBINE without the bounded one-hot kernels:
+    # where they refuse the shape (T % 128 != 0 at or below 256 tokens), the
+    # fold defers the dense one-hot permute built from the counting sort's
+    # revert indices, and buckets fold from 96 tokens up. Same values up to
+    # the combine's f32 summation order.
+    "TPU_MINIMAX_M3_MOE_FOLD_DENSE_PERMUTE": env_bool(
+        "TPU_MINIMAX_M3_MOE_FOLD_DENSE_PERMUTE", default=False
     ),
     # MSA indexer decode (transposed block_q class, folded 4-bit pages)
     # options, comma-separated: "issue" = a full page group starts its page

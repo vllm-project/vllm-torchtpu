@@ -512,6 +512,30 @@ def _zero_non_finite(x: jax.Array) -> jax.Array:
     return jnp.where(jnp.isfinite(x), x, 0)
 
 
+def _revert_onehot_permute(
+    hidden_states: jax.Array, argsort_revert_indices: jax.Array, topk: int
+) -> jax.Array:
+    """Routed rows [T * topk, H] as one dense one-hot matmul built from the
+    counting sort's revert indices (the shapes the bounded kernel refuses)."""
+    num_tokens = hidden_states.shape[0]
+    onehot = (
+        jax.nn.one_hot(
+            argsort_revert_indices.reshape(num_tokens, topk),
+            argsort_revert_indices.size,
+            dtype=hidden_states.dtype,
+        )
+        .sum(axis=1)
+        .T
+    )
+    return onehot @ _zero_non_finite(hidden_states)
+
+
+def _fold_dense_permute() -> bool:
+    """TPU_MINIMAX_M3_MOE_FOLD_DENSE_PERMUTE: the decode fold also takes the
+    steps the bounded one-hot kernels refuse, deferring the dense permute."""
+    return envs.TPU_MINIMAX_M3_MOE_FOLD_DENSE_PERMUTE
+
+
 def _use_bounded_onehot(num_tokens: int, num_slots: int, rows: jax.Array) -> bool:
     return (
         _BOUNDED_ONEHOT
@@ -549,6 +573,7 @@ def prepare_routed_gmm_inputs(
     skip_padded_tokens: bool = False,
     with_valid_count: bool = False,
     defer_bounded_permute: bool = False,
+    defer_dense_permute: bool = False,
     rows_dtype: jnp.dtype | None = None,
     row_scale: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
@@ -686,16 +711,9 @@ def prepare_routed_gmm_inputs(
                     else group_sizes_local.sum(dtype=jnp.int32)[None],
                 )
             elif bucket_counts is not None:
-                onehot = (
-                    jax.nn.one_hot(
-                        argsort_revert_indices.reshape(num_tokens_local, topk),
-                        argsort_revert_indices.size,
-                        dtype=hidden_states_local.dtype,
-                    )
-                    .sum(axis=1)
-                    .T
+                x = None if defer_dense_permute else _revert_onehot_permute(
+                    hidden_states_local, argsort_revert_indices, topk
                 )
-                x = onehot @ _zero_non_finite(hidden_states_local)
             else:
                 onehot = jax.nn.one_hot(
                     token_indices_sorted,
@@ -1655,6 +1673,7 @@ def fused_moe_func(
         skip_padded_tokens=skip_padded_tokens,
         with_valid_count=_VALID_COUNT_FROM_SORT,
         defer_bounded_permute=fold is not None,
+        defer_dense_permute=fold is not None and _fold_dense_permute(),
         rows_dtype=rows_dtype,
         row_scale=hidden_scale,
     )
@@ -1861,6 +1880,11 @@ _FOLD_MAX_TOKENS = 256
 # path); every bucket from it up to _fold_max_tokens() folds, off whole
 # 128-token tiles too.
 _FOLD_MIN_TOKENS = 128
+# TPU_MINIMAX_M3_MOE_FOLD_DENSE_PERMUTE: smallest bucket. Below it the dense
+# permute and combine the fold removes cost less than the in-kernel gather and
+# combine it adds (tpu7x, MiniMax M3 EP8, fold vs unfolded per call: +1.1 us at
+# T=32, +0.8 at T=48, +6.0 at T=64, -2.1 at T=96, -11.5 at T=192).
+_FOLD_DENSE_MIN_TOKENS = 96
 
 
 def _fold_max_tokens() -> int:
@@ -1898,10 +1922,12 @@ def _stream_fold_plan(
     stream = _decode_stream_spec()
     num_tokens, hidden_size = hidden_states.shape
     rows = num_tokens * topk
+    dense = _fold_dense_permute()
+    min_tokens = _FOLD_DENSE_MIN_TOKENS if dense else _FOLD_MIN_TOKENS
     if (
         stream is None
         or not (
-            _FOLD_MIN_TOKENS <= num_tokens <= _fold_max_tokens()
+            min_tokens <= num_tokens <= _fold_max_tokens()
             or (route_plan_fold and num_tokens <= _fold_small_max_tokens())
         )
         or tc_shared
@@ -1914,7 +1940,11 @@ def _stream_fold_plan(
         or get_packing_factor(w1.dtype, rhs_quant_dtype) != 1
         or get_packing_factor(w2.dtype, rhs_quant_dtype) != 1
         or rows > onehot_moe_permute_threshold
-        or not (route_plan_fold or _use_bounded_onehot(num_tokens, rows, hidden_states))
+        or not (
+            dense
+            or route_plan_fold
+            or _use_bounded_onehot(num_tokens, rows, hidden_states)
+        )
     ):
         return None
     chunk, slots, max_m = stream
