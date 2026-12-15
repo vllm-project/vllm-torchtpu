@@ -13,7 +13,7 @@
 # limitations under the License.
 """Kernel A: the whole post-attention MoE block of a MiniMax-M3 decode layer in one Pallas call per rank.
 
-Per rank (call under shard_map over the 1-D TP mesh of n ranks), for T <= 48 rows:
+Per rank (call under shard_map over the 1-D TP mesh of n ranks), for T <= 64 rows:
 
   1. all-reduce of the o_proj partial (reduce-scatter of n column chunks + all-gather, f32 sum in rank order,
      one bf16 rounding: the bits of kernels/collectives/tp_all_reduce; or, on the rows `hier` covers, the
@@ -82,10 +82,10 @@ COLLECTIVE_ID = 0
 ROW_ALIGN = 8
 # Rows of one bf16 vreg (8 sublanes x 2 packed): a bf16 matmul LHS is padded to this many rows.
 ROW_PACK = ROW_ALIGN * (4 // jnp.dtype(BF16).itemsize)
-# 48 rows covers the c16 decode buckets (4, 8, 24, 40, 48). VMEM (vmem_bytes, MiniMax-M3.1-Flash TP8 shapes, 3
+# 64 rows covers the c16 decode buckets (4 .. 64, 8 rows per decoder). VMEM (vmem_bytes, MiniMax-M3.1-Flash TP8 shapes, 3
 # expert slots): 24.8 MiB at T=32, 25.9 at 40, 26.9 at 48 (bd2: 25.6 / 26.8 / 28.1), of which 9.75 MiB are the
 # router / shared-expert weight operands; the scoped limit is the rest + 12 MiB (at least 32 MiB).
-MAX_ROWS = 48
+MAX_ROWS = 64
 _MESH = pl.DeviceIdType.MESH
 # tp_all_reduce_hier's layout table rows and peer order (the two-level all-reduce runs in-kernel).
 _SIB, _POS, _CORE, _AT = hier_ar.SIB, hier_ar.POS, hier_ar.CORE, hier_ar.AT

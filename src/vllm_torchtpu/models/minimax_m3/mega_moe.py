@@ -14,7 +14,7 @@
 """TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: Kernel A on MiniMax-M3 decode steps.
 
 A MoE decoder layer whose routed experts carry the TP-dense copy
-(TPU_MOE_TP_DENSE_FP4_MAX_TOKENS) runs, on steps of up to ``n`` (<= 48)
+(TPU_MOE_TP_DENSE_FP4_MAX_TOKENS) runs, on steps of up to ``n`` (<= 64)
 tokens, everything after its attention as one Pallas call per rank
 (kernels/experimental/mega_moe): the o_proj all-reduce, the residual add +
 post-attention RMSNorm, the router, the shared expert's TP slice, the routed
@@ -81,7 +81,7 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-MAX_TOKENS: int = min(int(envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS), 48)  # kernel.MAX_ROWS
+MAX_TOKENS: int = min(int(envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS), 64)  # kernel.MAX_ROWS
 OP_ATTR = "_mega_moe_op"
 # qkvn: the armed layer whose Kernel A also runs the next layer's input norm + qkv projection, and that next layer.
 NEXT_ATTR = "_mega_moe_next"

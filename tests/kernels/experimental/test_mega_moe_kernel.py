@@ -160,7 +160,7 @@ def _report(got, want):
     return rec
 
 
-@pytest.mark.parametrize("t", [8, 5, 32, 40, 48])
+@pytest.mark.parametrize("t", [8, 5, 32, 40, 48, 56, 64])
 def test_matches_unfused(t):
     got, want = _run(t, _weights())
     rec = _report(got, want)
@@ -180,7 +180,7 @@ def test_matches_unfused(t):
         assert rec["routed"]["ndiff"] == 0
 
 
-@pytest.mark.parametrize("t", [16, 40, 48])
+@pytest.mark.parametrize("t", [16, 40, 48, 64])
 def test_bd2_matches_unfused_bd2(t):
     got, want = _run(t, _weights(seed=2), bd2=True, mk_kw=dict(auto_bd2=False))
     rec = _report(got, want)
