@@ -130,9 +130,9 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SHARED_IN_COMBINE: bool = False
     TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER: bool = True
-    TPU_MINIMAX_M3_COMBINE_RS: bool = True
+    TPU_MINIMAX_M3_COMBINE_RS: bool = False
     TPU_MINIMAX_M3_SP_GATHER_WORDS: bool = True
-    TPU_MINIMAX_M3_SP_FP4_GATHER: bool = True
+    TPU_MINIMAX_M3_SP_FP4_GATHER: bool = False
     TPU_MINIMAX_M3_COMBINE_RS_PARTS: int = 4
     TPU_MINIMAX_M3_SP_FFN_PIECES: int = 1
     TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS: int = 4096
@@ -255,7 +255,7 @@ if TYPE_CHECKING:
     TPU_SHAPE_VARIANTS_STRICT_KEY: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
-    TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY: bool = True
+    TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY: bool = False
     TPU_DRAFT_BUCKET_STEP: int = 32
     TPU_SPEC_SYNTHETIC_ROW_SPLIT: bool = True
     TPU_SPEC_SYNTHETIC_ROW_SPLIT_MIN_ROWS: int = 4
@@ -263,6 +263,10 @@ if TYPE_CHECKING:
     TPU_SPEC_GATHER_IN_BOUNDS: bool = False
     TPU_SPEC_SYNTHETIC_INGRAPH_RNG: bool = False
     TPU_SPEC_SYNTHETIC_HEAD_FUSION: bool = False
+    TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER: bool = True
+    TPU_SPEC_VERIFY_ROW_SPLIT: bool = False
+    TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS: int = 0
+    TPU_SPEC_VERIFY_ROW_SPLIT_SLICE: bool = False
     TPU_SPEC_SUBST_EXTRACT_FUSION: bool = False
     TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: bool = False
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
@@ -278,6 +282,7 @@ if TYPE_CHECKING:
     TPU_DRAFT_KV_WRITE_PAGE_IN_BOUNDS: bool = False
     TPU_SAMPLER_TOP_P_SKIP_PAD: bool = False
     TPU_SAMPLER_KEYED_RNG: bool = False
+    TPU_SAMPLER_KEYED_ROW_SPLIT: bool = False
     TPU_SAMPLER_SHARD_LAYOUT: bool = False
     TPU_DSPARK_DRAFT_GLUE_FOLD: bool = False
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
@@ -415,6 +420,7 @@ if TYPE_CHECKING:
     VLLM_TPU_STEP_MIX_FILE: str = ""
     VLLM_TPU_SIBLING_HOLD: bool = False
     VLLM_TPU_SIBLING_HOLD_MAX_S: float = 4.0
+    VLLM_TPU_KV_LOAD_STARTS_PER_STEP: int = 0
     TPU_MINIMAX_M3_DCP_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_QCAND_GATHER_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS: int = 0
@@ -445,7 +451,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE: str = "64-512"
     TPU_MINIMAX_M3_DCP_Q_AFTER_KV: bool = True
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
-    TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS: int = 64
+    TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_COST_ESTIMATE: bool = True
     TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HEADS_FOLD_BF16: bool = False
@@ -1269,7 +1275,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # combine and the reduce-scatter run as one kernel
     # (kernels/collectives/combine_reduce_scatter.py), the combine under the
     # ring's transfers, with the same bits as the two kernels.
-    "TPU_MINIMAX_M3_COMBINE_RS": env_bool("TPU_MINIMAX_M3_COMBINE_RS", default=True),
+    "TPU_MINIMAX_M3_COMBINE_RS": env_bool("TPU_MINIMAX_M3_COMBINE_RS", default=False),
     # SP steps routed before their gather (TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER)
     # all-gather their e4m3 rows as int32 words, one row's columns c + j * H / 4
     # in the bytes of its word c (sp_norm.col_words), which the
@@ -1282,11 +1288,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Those word gathers (TPU_MINIMAX_M3_SP_GATHER_WORDS) send the rows as
     # e2m1 with a power-of-two scale per 12 values (models/minimax_m3/
     # kernels/fp4_rows.py; 54% of the e4m3 bytes) and unpack them on arrival
-    # to the same e4m3 words, exactly: a change to the routed and shared
-    # experts' input precision (gsm8k held, see the enabling commit). The
+    # to the same e4m3 words: lowers the routed and shared experts' input
+    # precision (opt-in only; default off for InferenceX compliance). The
     # router keeps its e4m3 rows.
     "TPU_MINIMAX_M3_SP_FP4_GATHER": env_bool(
-        "TPU_MINIMAX_M3_SP_FP4_GATHER", default=True
+        "TPU_MINIMAX_M3_SP_FP4_GATHER", default=False
     ),
     # Row parts the fused combine reduce-scatter splits each rank chunk into
     # (as TPU_MINIMAX_M3_SP_QRS_PARTS for qar_reduce_scatter alone); a chunk
@@ -1343,8 +1349,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # did (the row scales are gathered first), which eats the bench's 8-21 us
     # at 1024-2048 tokens (served c128 t1024 +1.3%, t2048 0%), hence 3072.
     # Needs TPU_MINIMAX_M3_SP_E4M3_QKV,
-    # TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER and qar_reduce_scatter armed
-    # (TPU_MINIMAX_M3_SP_QRS: its ring and table). The dense layers' FFN input
+    # TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER and an 8-core rank-ordered Pallas TP
+    # mesh (independent of TPU_MINIMAX_M3_SP_QRS). The dense layers' FFN input
     # gather and gate_up_proj run as the same call on these steps (with
     # TPU_MINIMAX_M3_SP_FP8_GATHER; 8-TC bench, per layer: T=8192 366 -> 230
     # us, 4096 189 -> 123 us). 0 = off.
@@ -2185,9 +2191,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SPEC_STATIC_VERIFY": env_bool("TPU_SPEC_STATIC_VERIFY", default=True),
     # Under synthetic rejection sampling, decide acceptance before the LM head
     # and compute logits and sample on one row per request (its first
-    # rejected slot or its bonus slot) instead of every verify row.
+    # rejected slot or its bonus slot) instead of every verify row. Default off
+    # so synthetic runs compute full verify logits and sampler work.
     "TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY": env_bool(
-        "TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY", default=True
+        "TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY", default=False
     ),
     # Extra DFlash/DSpark draft-forward buckets above 64 tokens, this many
     # apart (`DFlashProposer._fine_draft_buckets`; 0: the target's token
@@ -2235,6 +2242,33 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # in the same order; the step's logits stay inside the program.
     "TPU_SPEC_SYNTHETIC_HEAD_FUSION": env_bool(
         "TPU_SPEC_SYNTHETIC_HEAD_FUSION", default=False
+    ),
+    # Synthetic acceptance on the full rejection sampler: still compute the
+    # target argmax, the target probabilities (temperature/top-k/top-p) and the
+    # accept-test gather on every verify row, as real serving must, and
+    # recover from the full rows; only the accept decision comes from the
+    # synthetic schedule. 0 restores the one-row recovery shortcut.
+    "TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER": env_bool(
+        "TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", default=True
+    ),
+    # Non-greedy spec verify: each TP rank runs the rows' vocabulary-wide
+    # work (argmax, top-k/top-p, softmax, accept gather, recovery) on its
+    # 1/tp block of the verify rows and the ranks all-gather the per-row
+    # results (ids and probability bits). Same tokens bit for bit; 1/tp of
+    # the sampler's [rows, vocab] work and f32 buffers per rank.
+    "TPU_SPEC_VERIFY_ROW_SPLIT": env_bool("TPU_SPEC_VERIFY_ROW_SPLIT", default=False),
+    # TPU_SPEC_VERIFY_ROW_SPLIT only for verify buckets of at least this many
+    # rows (0: every bucket). Below ~4 rows per rank the split program is
+    # slower than the unsplit one (T=8: +0.08 ms, T=32: -0.13 ms per step).
+    "TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS": env_nonnegative_int(
+        "TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS", 0
+    ),
+    # Under TPU_SPEC_VERIFY_ROW_SPLIT, take this rank's block of the
+    # [rows, vocab] target logits and recovery uniforms with one dynamic
+    # slice instead of a reshape to [tp, rows / tp, vocab], which relayouts
+    # the whole tensor when rows / tp is not a multiple of 8. Same values.
+    "TPU_SPEC_VERIFY_ROW_SPLIT_SLICE": env_bool(
+        "TPU_SPEC_VERIFY_ROW_SPLIT_SLICE", default=False
     ),
     # Async spec, steady decode: when the next step's input_ids are the first
     # rows of the parked substitution source (fast token substitution's
@@ -2335,6 +2369,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of the synthetic TP row split ([padded_reqs, vocab] + row slice).
     # Distribution-exact, different random stream: needs an accuracy check.
     "TPU_SAMPLER_KEYED_RNG": env_bool("TPU_SAMPLER_KEYED_RNG", default=False),
+    # With TPU_SAMPLER_KEYED_RNG and TPU_SPEC_VERIFY_ROW_SPLIT: the keyed
+    # verify program takes the row split too (each rank's block of the verify
+    # rows, then the per-row all-gather) instead of running every row on every
+    # rank. Keys are per global row: tokens unchanged.
+    "TPU_SAMPLER_KEYED_ROW_SPLIT": env_bool(
+        "TPU_SAMPLER_KEYED_ROW_SPLIT", default=False
+    ),
     # TPU_SAMPLER_TOP_P_KERNEL reads the gathered vocab shards as they arrive
     # ([tp, rows, padded shard], rows on sublanes) instead of a [rows, vocab]
     # relayout. Same steps; the per-row sums run in another order.
@@ -3005,6 +3046,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_SIBLING_HOLD_MAX_S": env_nonnegative_float(
         "VLLM_TPU_SIBLING_HOLD_MAX_S", 4.0
     ),
+    # Engine-core remote KV load pacing on kv_consumer schedulers: caps how many
+    # waiting requests may start an async remote KV load per schedule pass so
+    # arrival bursts do not stall a decode step. 0 (default) = uncapped.
+    "VLLM_TPU_KV_LOAD_STARTS_PER_STEP": env_nonnegative_int(
+        "VLLM_TPU_KV_LOAD_STARTS_PER_STEP", 0
+    ),
     # MiniMax M3 DCP steps of at most this many tokens merge the attention
     # partials with one packed all-to-all instead of an LSE all-gather plus an
     # output reduce-scatter (`models.minimax_m3.dcp_pack`). 0 keeps the
@@ -3302,7 +3349,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scale per (head, row), ~0.55x the bytes of bf16 (~0.65% rel L2 per merge
     # against ~0.17%); fewer rows send bf16. 0 = always bf16.
     "TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS": env_nonnegative_int(
-        "TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS", 64
+        "TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_I8_MIN_TOKENS", 0
     ),
     # Those merge calls state their duration to XLA
     # (`msa_dcp_merge_rh.cost_estimate`), so it can schedule weight prefetches

@@ -214,8 +214,8 @@ def arm(model: nn.Module) -> int:
     widths of the model's attention layers and the gate_up width of its dense
     layers' FFN, over the Pallas TP all-reduce's mesh, after
     `pallas_all_reduce.arm`; returns how many attention layers take it.
-    The kernel's ring is qar_reduce_scatter's (8 TensorCores of a tpu7x
-    2x2x1), so it arms only over that op's rank-ordered mesh and table."""
+    The kernel uses the 8-TensorCore 2x2x1 ring layout table over the armed
+    rank-ordered mesh, independent of whether TPU_MINIMAX_M3_SP_QRS is on."""
     from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3SparseAttention
     from vllm_torchtpu.models.minimax_m3.model import MiniMaxM3DecoderLayer
 
@@ -232,14 +232,14 @@ def arm(model: nn.Module) -> int:
     ]
     tp = get_tp_group()
     armed = pallas_all_reduce.armed_for(tp.ranks)
-    if not layers or armed is None or armed.qrs_tab is None or not armed.rank_ordered:
+    tab = pallas_all_reduce.ring_layout_table(armed) if armed is not None else None
+    if not layers or armed is None or tab is None:
         logger.info(
             "TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS not armed: needs e4m3 qkv layers and "
-            "qar_reduce_scatter armed on a rank-ordered mesh (TPU_MINIMAX_M3_SP_QRS)"
+            "an 8-core rank-ordered Pallas TP mesh"
         )
         return 0
     mesh = armed.mesh
-    tab = armed.qrs_tab
     hidden = sp_o_proj.local_weight(layers[0].qkv_proj).shape[0]
     wanted = [_widths(attn, split) for attn in layers for split in (True, False)]
     # The dense layers' FFN (`_ffn_sp`'s `self.mlp`).

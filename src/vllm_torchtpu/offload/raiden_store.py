@@ -628,6 +628,9 @@ class RaidenOffloadingManager(OffloadingManager):
     _lru_refresh_on_store: bool = False
     # TPU_RAIDEN_OFFLOAD_STATS counters (always counted; logged when on).
     _stats: collections.Counter | None = None
+    # Peer/storage-tier (L3) remote-read counters and last log timestamp.
+    _l3_stats: collections.Counter | None = None
+    _l3_last_log: float | None = None
     # TPU_RAIDEN_LOSS_TRACE: key -> (last event, monotonic time); None when off.
     _key_events: dict | None = None
     _key_refreshed: dict | None = None
@@ -1022,7 +1025,36 @@ class RaidenOffloadingManager(OffloadingManager):
             return LookupResult.MISS
         if not all_local:
             self._remote_slices.update(remote_slices)
+            peer = sum(
+                1
+                for b in remote_slices.values()
+                if b.status == self._block_status.REMOTE
+            )
+            self._l3_count("lookup_remote_keys", 1)
+            self._l3_count("lookup_peer_sub", peer)
+            self._l3_count("lookup_storage_sub", len(remote_slices) - peer)
         return LookupResult.HIT
+
+    def _l3_count(self, name: str, n: int) -> None:
+        """Accumulate peer/storage-tier (L3) read counters for periodic logging."""
+        if not n:
+            return
+        if self._l3_stats is None:
+            self._l3_stats = collections.Counter()
+        self._l3_stats[name] += n
+
+    def _maybe_log_l3(self, interval_s: float = 30.0) -> None:
+        """Emit one cumulative line per interval once any L3 counter moved."""
+        if not self._l3_stats:
+            return
+        now = time.monotonic()
+        if self._l3_last_log is not None and now - self._l3_last_log < interval_s:
+            return
+        self._l3_last_log = now
+        logger.info(
+            "KV remote (peer/L3) reads: %s",
+            " ".join(f"{k}={v}" for k, v in sorted(self._l3_stats.items())),
+        )
 
     def count_resident_prefix(self, keys: Iterable[OffloadKey]) -> int:
         """Number of leading `keys` whose bytes are (or are being saved) on host.
@@ -1782,6 +1814,7 @@ class RaidenOffloadingManager(OffloadingManager):
             if not self._store.read_remote(
                 batch.hashes, batch.slices, batch.device_ids
             ):
+                self._l3_count("read_remote_launch_failed", 1)
                 launched = set(in_flight)
                 _fail_launch(
                     "read_remote()",
@@ -1790,6 +1823,8 @@ class RaidenOffloadingManager(OffloadingManager):
                 )
                 return
             in_flight.extend(batch.hashes)
+            self._l3_count("read_remote_calls", 1)
+            self._l3_count("read_remote_sub", len(batch.hashes))
         admission = Admission(
             job_id=job_id,
             op=AdmissionOp.LOAD,
@@ -1980,6 +2015,9 @@ class RaidenOffloadingManager(OffloadingManager):
         if has_remote:
             done, failed, _pending = self._store.poll_remote_read_status()
             results.append((done, failed))
+            self._l3_count("read_remote_done_sub", len(done))
+            self._l3_count("read_remote_failed_sub", len(failed))
+        self._maybe_log_l3()
         # Keyed by job_id: a mixed batch whose last hashes resolve in the
         # same poll (some done, some failed) must finalize exactly once.
         newly_terminal: dict[int, Admission] = {}
