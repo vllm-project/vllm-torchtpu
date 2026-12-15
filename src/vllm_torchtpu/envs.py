@@ -196,6 +196,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS: int = 2
     TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN: str = ""
+    TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS: int = 0
     TPU_MOE_TC_COMBINE: bool = False
     TPU_MOE_PAIR_COMBINE: bool = False
     TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: int = 0
@@ -1955,6 +1956,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and bits); "none" runs every bucket in the default transport with
     # TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS. "" (default) = `PLANS`.
     "TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN": env_str("TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN", ""),
+    # Mode bf16 of that kernel up to this many rows (a multiple of 8), above
+    # its bf16 cap and TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, VMEM within
+    # 48 MiB (512 rows of 6144: 22.5 MiB). Still a bf16 tree; only the
+    # summation order differs from psum. 0 (default) = off (the default cap).
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS": env_int(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS", 0
+    ),
     # Expert-parallel MoE combine of large batches on the TensorCore
     # (kernels/megablox/tc_combine.py) instead of the SparseCore
     # gather-reduce, where its shape admits it.
