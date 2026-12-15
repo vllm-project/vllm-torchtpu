@@ -537,13 +537,9 @@ def _resolve_delta_layers(
     variables: Sequence[BoundVariable],
     shard_indices: Sequence[int],
 ) -> dict[int, dict[str, Any]]:
-    """Map delta_layers entries to bound variable indices for WeightSynchronizer.
+    """Map exact bound parameter names in ``delta_layers`` to layer indices.
 
-    Keys must be exact bound parameter names (as exposed by
-    ``weight_mesh_shapes()`` and ``metadata_dict()``). Returns
-    ``{layer_idx: {"patch_capacity", "sender_shards", "global_shape",
-    "shard_offsets"}}`` and raises ``RuntimeError`` if any key is missing or
-    has a ``trainer_shards`` rank mismatch.
+    Raises ``RuntimeError`` on unbound names or ``trainer_shards`` rank mismatch.
     """
     exact_index = {v.name: idx for idx, v in enumerate(variables)}
 
@@ -626,10 +622,8 @@ class RaidenWorkerSync:
     ) -> None:
         """Initialize a per-worker Raiden sync handle.
 
-        Args:
-            delta_layers: Optional mapping of exact bound parameter name to
-                ``{"capacity": int, "trainer_shards": list[int]}`` to enable
-                delta weight sync. ``None`` or ``{}`` keeps delta sync off.
+        Pass ``delta_layers`` (exact parameter names) to opt into delta sync;
+        ``None`` or ``{}`` keeps delta sync off.
         """
         self.job_name = job_name
         self._delta_layers: dict[str, dict[str, Any]] = _normalize_delta_layers(
@@ -682,7 +676,13 @@ class RaidenWorkerSync:
 
     @property
     def delta_layers(self) -> dict[str, dict[str, Any]]:
-        return {k: dict(v) for k, v in self._delta_layers.items()}
+        return {
+            k: {
+                "capacity": v["capacity"],
+                "trainer_shards": list(v["trainer_shards"]),
+            }
+            for k, v in self._delta_layers.items()
+        }
 
     def _shard_index(self, var: BoundVariable) -> int:
         """Return this worker's global shard index for var (0 if replicated)."""
@@ -866,6 +866,25 @@ class RaidenWorkerSync:
                 global_shard_indices=[0],
                 **delta_kwargs,
             )
+            if delta_kwargs:
+                delta_map = delta_kwargs["delta_layers"]
+                patch_bytes = sum(
+                    math.prod(delta_map[int(info["weight_layer_idx"])]["sender_shards"])
+                    * int(info["segment_words"])
+                    * 4
+                    for info in self._sync.delta_patch_layers()
+                )
+                logger.info(
+                    "[raiden_sync] %s[dp=%d/%d,tp=%d/%d]: allocated %d host "
+                    "delta patch buffer(s) (%.2f MiB).",
+                    self.job_name,
+                    self.dp_rank,
+                    self.dp_size,
+                    self.tp_rank,
+                    self.tp_size,
+                    len(delta_map),
+                    patch_bytes / 2**20,
+                )
         elif ptrs != self._bound_ptrs:
             logger.info(
                 "[raiden_sync] %s[dp=%d/%d,tp=%d/%d]: re-binding %d tensors "
@@ -1020,25 +1039,16 @@ class RaidenWorkerSync:
         return "\n".join(lines)
 
     def variable_dicts(self) -> list[dict[str, Any]]:
-        from vllm_torchtpu.utils import ep_rank as compute_ep_rank
-
-        ep_rank = compute_ep_rank(
-            dp_rank=self.dp_rank, tp_rank=self.tp_rank, tp_size=self.tp_size
-        )
         ep_axis = _EP_COMBINED_AXIS if self.dp_size > 1 else _TP_AXIS
         out: list[dict[str, Any]] = []
         for idx, v in enumerate(self.variables):
             ndim = len(v.global_shape)
             mesh_shape = _variable_mesh_shape(v)
             sharding_spec = [""] * ndim
-            global_shard_indices = [0]
             if v.shard_dim is not None:
-                if v.shard_domain == DOMAIN_EP:
-                    sharding_spec[v.shard_dim] = ep_axis
-                    global_shard_indices = [ep_rank]
-                else:
-                    sharding_spec[v.shard_dim] = _TP_AXIS
-                    global_shard_indices = [self.tp_rank]
+                sharding_spec[v.shard_dim] = (
+                    ep_axis if v.shard_domain == DOMAIN_EP else _TP_AXIS
+                )
             out.append(
                 {
                     "name": v.name,
@@ -1049,7 +1059,7 @@ class RaidenWorkerSync:
                     "item_size": v.tensor.element_size(),
                     "layer_idx": idx,
                     "sharding_spec": sharding_spec,
-                    "global_shard_indices": global_shard_indices,
+                    "global_shard_indices": [self._shard_index(v)],
                 }
             )
         return out
@@ -1203,6 +1213,7 @@ class RaidenWeightTransferEngine(
         self._h2d_completed_in_session: bool = False
         self._weight_update_failed: bool = False
         self._last_checksums: dict[str, float | int] = {}
+        self._last_delta_layers: dict[str, dict[str, Any]] | None = None
 
     def set_sharding_coords(self, coords: ShardingCoords) -> None:
         """Record worker-resolved sharding coordinates prior to binding."""
@@ -1282,6 +1293,15 @@ class RaidenWeightTransferEngine(
         elif sync is not None and sync.delta_enabled:
             # Keep the existing delta config when delta_layers is omitted.
             delta_layers = sync.delta_layers
+        elif self._last_delta_layers is not None:
+            # Preserve the last bound delta config across a failed rebind retry.
+            delta_layers = {
+                k: {
+                    "capacity": v["capacity"],
+                    "trainer_shards": list(v["trainer_shards"]),
+                }
+                for k, v in self._last_delta_layers.items()
+            }
 
         if sync is not None and not sync.matches_binding(
             job_name=init_info.job_name,
@@ -1327,6 +1347,7 @@ class RaidenWeightTransferEngine(
             raise
 
         self._sync = sync
+        self._last_delta_layers = sync.delta_layers if sync.delta_enabled else None
         self._verify_weights = eff_verify
         self._weight_update_failed = False
         if eff_verify:
@@ -1439,5 +1460,6 @@ class RaidenWeightTransferEngine(
         self._h2d_completed_in_session = False
         self._weight_update_failed = False
         self._last_checksums = {}
+        self._last_delta_layers = None
         if sync is not None:
             sync.shutdown()

@@ -635,6 +635,10 @@ def test_delta_layers_normalization_accepts_tuples_and_none() -> None:
         "rollout", delta_layers={_QKV: {"capacity": 64, "trainer_shards": (4, 2)}}
     )
     assert sync.delta_enabled
+    copied = sync.delta_layers
+    assert copied == {_QKV: {"capacity": 64, "trainer_shards": [4, 2]}}
+    # Mutating the returned dict/list must not mutate internal binding state.
+    copied[_QKV]["trainer_shards"].append(99)
     assert sync.delta_layers == {_QKV: {"capacity": 64, "trainer_shards": [4, 2]}}
     for off in (None, {}):
         off_sync = raiden_worker_sync.RaidenWorkerSync("rollout", delta_layers=off)
@@ -666,7 +670,7 @@ def test_delta_on_resolves_exact_keys_and_publishes_patches() -> None:
         _QKV: _DELTA_SPEC,
         _O_PROJ: {
             "capacity": 16,
-            "trainer_shards": (1, 1),
+            "trainer_shards": (2, 1),
         },
     }
     with _patched_ws() as (ws_cls, ws_inst):
@@ -690,7 +694,7 @@ def test_delta_on_resolves_exact_keys_and_publishes_patches() -> None:
             },
             names.index(_O_PROJ): {
                 "patch_capacity": 16,
-                "sender_shards": [1, 1],
+                "sender_shards": [2, 1],
                 "global_shape": o_shape,
                 "shard_offsets": [[o_shape[0] // 2, 0]],
             },
@@ -718,7 +722,7 @@ def test_delta_on_resolves_exact_keys_and_publishes_patches() -> None:
         assert patch["global_shard_indices"] == qkv["global_shard_indices"] == [1]
 
         o_patch = by_name[_O_PROJ + raiden_worker_sync.DELTA_PATCH_SUFFIX]
-        assert o_patch["shape"] == [1, 1, 8 + 16]
+        assert o_patch["shape"] == [2, 1, 8 + 16]
         assert o_patch["sharding_spec"] == ["tp", "", ""]
         assert "(2 delta-encoded)" in sync.describe()
 
@@ -1046,10 +1050,23 @@ def test_engine_delta_layers_init_rebind_and_metrics() -> None:
             engine.parse_init_info({"job_name": "rollout", "parallelism": 2})
         )
         assert ws_cls.call_count == 3
+        # If re-init tears down the old sync and the new bind fails, retrying
+        # with delta_layers=None still preserves the last bound delta config.
+        ws_cls.side_effect = [RuntimeError("transient bind error"), ws_inst]
+        with pytest.raises(RuntimeError, match="transient bind error"):
+            engine.init_transfer_engine(
+                engine.parse_init_info({"job_name": "rollout", "parallelism": 1})
+            )
+        assert engine._sync is None
+        engine.init_transfer_engine(
+            engine.parse_init_info({"job_name": "rollout", "parallelism": 1})
+        )
+        ws_cls.side_effect = None
+        assert ws_cls.call_args.kwargs["delta_layers"] == expected_native
         engine.init_transfer_engine(
             engine.parse_init_info({"job_name": "rollout", "delta_layers": {}})
         )
-        assert ws_cls.call_count == 4
+        assert ws_cls.call_count == 6
         assert "delta_layers" not in ws_cls.call_args.kwargs
 
         # With verification on, checksums contain only checksums (no metrics).
@@ -1108,6 +1125,59 @@ def test_raiden_worker_sync_real_tpu_bind_ptr_check_and_shutdown() -> None:
             sync.check_bound_ptrs_unchanged()
 
         # Rebinding updates pointers and passes again.
+        sync.bind(model)
+        sync.check_bound_ptrs_unchanged()
+    finally:
+        sync.shutdown()
+    assert not sync.bound
+
+
+@pytest.mark.tpu_test
+@pytest.mark.skipif(
+    not _HAS_TORCH_TPU_AND_TPU_SYNC,
+    reason="torch_tpu and tpu_sync are required for real WeightSynchronizer test",
+)
+def test_raiden_worker_sync_real_tpu_delta_bind_and_rebind() -> None:
+    """Bind real TPU parameters with delta_layers and verify patch metadata + rebind."""
+    import inspect
+
+    import torch_tpu  # noqa: F401
+    from tpu_sync.api.torch.weight_synchronizer import WeightSynchronizer
+
+    if "delta_layers" not in inspect.signature(WeightSynchronizer.__init__).parameters:
+        pytest.skip("installed tpu_sync wheel does not support PyTorch delta_layers")
+
+    from vllm_torchtpu.utils import synchronize_tensors
+
+    model = nn.Module()
+    model.norm = RMSNorm(16)
+    model.to(torch.device("tpu"))
+    synchronize_tensors([p.data for p in model.parameters()], wait=True)
+
+    sync = raiden_worker_sync.RaidenWorkerSync(
+        "tpu_delta_bind_test",
+        worker_index=0,
+        coords=ShardingCoords(),
+        parallelism=1,
+        auto_h2d=False,
+        delta_layers={"norm.weight": {"capacity": 8, "trainer_shards": [2]}},
+    )
+    try:
+        sync.bind(model)
+        assert sync.bound
+        meta = sync.metadata_dict()
+        by_name = {v["name"]: v for v in meta["variables"]}
+        assert "norm.weight" in by_name
+        patch_name = "norm.weight" + raiden_worker_sync.DELTA_PATCH_SUFFIX
+        assert patch_name in by_name
+        assert by_name[patch_name]["item_size"] == 4
+        assert by_name[patch_name]["layer_idx"] == 1
+        assert by_name[patch_name]["shape"][:1] == [2]
+
+        # Pointer-only rebind with delta enabled preserves the binding.
+        new_t = torch.ones(16, dtype=torch.bfloat16, device=torch.device("tpu"))
+        synchronize_tensors([new_t], wait=True)
+        model.norm.weight.data = new_t
         sync.bind(model)
         sync.check_bound_ptrs_unchanged()
     finally:
