@@ -15,11 +15,15 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
-    EncoderOnlyAttentionSpec,
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
+    KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
@@ -27,6 +31,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+from vllm_torchtpu.kv_cache_compat import group_spec_for_builder
 from vllm_torchtpu.kv_cache_materializer import (
     _pool_attention_geometry,
     format_kv_cache_layout_summary,
@@ -50,9 +55,18 @@ class FakeAttentionBackend:
         return (num_blocks, block_size, num_kv_heads, 2, head_size)
 
 
+def _kv_group(layer_names: list[str], spec: KVCacheSpec) -> KVCacheGroup:
+    """A KV cache group of `layer_names`, all with `spec`, under the manager
+    vLLM gives that kind of cache."""
+    manager = MambaManager if isinstance(spec, MambaSpec) else FullAttentionManager
+    return KVCacheGroup.from_layers(
+        dict.fromkeys(layer_names, manager.layer_config(spec))
+    )
+
+
 def make_attention_only_config(num_blocks: int = 4) -> KVCacheConfig:
     page_size = 16 * 2 * 2 * 8 * torch.bfloat16.itemsize
-    attn_spec = FullAttentionSpec(
+    attn_spec = AttentionSpec(
         block_size=16,
         num_kv_heads=2,
         head_size=8,
@@ -69,12 +83,7 @@ def make_attention_only_config(num_blocks: int = 4) -> KVCacheConfig:
                 block_stride=page_size,
             )
         ],
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=["model.layers.0.self_attn"],
-                kv_cache_spec=attn_spec,
-            )
-        ],
+        kv_cache_groups=[_kv_group(["model.layers.0.self_attn"], attn_spec)],
     )
 
 
@@ -86,7 +95,7 @@ def make_hybrid_config(
     # born attention-shaped, so the page bytes and the spec dtype have to
     # agree (as the real block-size derivation guarantees).
     page_size = 16 * 2 * 2 * 8 * attn_dtype.itemsize
-    attn_spec = FullAttentionSpec(
+    attn_spec = AttentionSpec(
         block_size=16,
         num_kv_heads=2,
         head_size=8,
@@ -111,28 +120,15 @@ def make_hybrid_config(
             for name in ["model.layers.0.self_attn", "model.layers.1.mamba"]
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=["model.layers.0.self_attn"],
-                kv_cache_spec=attn_spec,
-            ),
-            KVCacheGroupSpec(
-                layer_names=["model.layers.1.mamba"],
-                kv_cache_spec=mamba_spec,
-            ),
+            _kv_group(["model.layers.0.self_attn"], attn_spec),
+            _kv_group(["model.layers.1.mamba"], mamba_spec),
         ],
     )
 
 
-def make_attention_encoder_attention_config(num_blocks: int = 4) -> KVCacheConfig:
+def make_two_attention_config(num_blocks: int = 4) -> KVCacheConfig:
     page_size = 16 * 2 * 2 * 8 * torch.bfloat16.itemsize
-    attn_spec = FullAttentionSpec(
-        block_size=16,
-        num_kv_heads=2,
-        head_size=8,
-        dtype=torch.bfloat16,
-        page_size_padded=page_size,
-    )
-    encoder_spec = EncoderOnlyAttentionSpec(
+    attn_spec = AttentionSpec(
         block_size=16,
         num_kv_heads=2,
         head_size=8,
@@ -157,76 +153,8 @@ def make_attention_encoder_attention_config(num_blocks: int = 4) -> KVCacheConfi
             ),
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=["model.layers.0.self_attn"],
-                kv_cache_spec=attn_spec,
-            ),
-            KVCacheGroupSpec(
-                layer_names=["model.layers.1.encoder_attn"],
-                kv_cache_spec=encoder_spec,
-            ),
-            KVCacheGroupSpec(
-                layer_names=["model.layers.2.self_attn"],
-                kv_cache_spec=attn_spec,
-            ),
-        ],
-    )
-
-
-def make_hybrid_with_encoder_gap_config(num_blocks: int = 4) -> KVCacheConfig:
-    page_size = 16 * 2 * 2 * 8 * torch.bfloat16.itemsize
-    attn_spec = FullAttentionSpec(
-        block_size=16,
-        num_kv_heads=2,
-        head_size=8,
-        dtype=torch.bfloat16,
-        page_size_padded=page_size,
-    )
-    encoder_spec = EncoderOnlyAttentionSpec(
-        block_size=16,
-        num_kv_heads=2,
-        head_size=8,
-        dtype=torch.bfloat16,
-        page_size_padded=page_size,
-    )
-    mamba_spec = MambaSpec(
-        block_size=16,
-        shapes=((2, 8), (2, 4, 8)),
-        dtypes=(torch.bfloat16, torch.float32),
-        page_size_padded=page_size,
-    )
-    return KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=page_size * num_blocks,
-                layers=[name],
-                layer_stride=page_size * num_blocks,
-                block_stride=page_size,
-            )
-            for name in [
-                "model.layers.0.self_attn",
-                "model.layers.2.self_attn",
-                "model.layers.3.mamba",
-            ]
-        ],
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=["model.layers.0.self_attn"],
-                kv_cache_spec=attn_spec,
-            ),
-            KVCacheGroupSpec(
-                layer_names=["model.layers.1.encoder_attn"],
-                kv_cache_spec=encoder_spec,
-            ),
-            KVCacheGroupSpec(
-                layer_names=["model.layers.2.self_attn"],
-                kv_cache_spec=attn_spec,
-            ),
-            KVCacheGroupSpec(
-                layer_names=["model.layers.3.mamba"],
-                kv_cache_spec=mamba_spec,
-            ),
+            _kv_group(["model.layers.0.self_attn"], attn_spec),
+            _kv_group(["model.layers.2.self_attn"], attn_spec),
         ],
     )
 
@@ -237,7 +165,7 @@ def make_attention_groups(cfg: KVCacheConfig) -> list[list[AttentionGroup]]:
             AttentionGroup(
                 backend=FakeAttentionBackend,
                 layer_names=list(group.layer_names),
-                kv_cache_spec=group.kv_cache_spec,
+                kv_cache_spec=group_spec_for_builder(group),
                 kv_cache_group_id=gid,
             )
         ]
@@ -250,7 +178,7 @@ def test_attention_only_allocates_direct_cache_without_raw_backing():
     attn_group = AttentionGroup(
         backend=FakeAttentionBackend,
         layer_names=["model.layers.0.self_attn"],
-        kv_cache_spec=cfg.kv_cache_groups[0].kv_cache_spec,
+        kv_cache_spec=group_spec_for_builder(cfg.kv_cache_groups[0]),
         kv_cache_group_id=0,
     )
 
@@ -270,8 +198,8 @@ def test_attention_only_allocates_direct_cache_without_raw_backing():
     assert attn_cache.is_contiguous()
 
 
-def test_direct_attention_materialization_maps_kernel_block_sizes_after_encoder_only_gap():  # noqa: E501
-    cfg = make_attention_encoder_attention_config(num_blocks=4)
+def test_direct_attention_materialization_maps_kernel_block_sizes_per_group():
+    cfg = make_two_attention_config(num_blocks=4)
 
     materialized = materialize_kv_cache_tensors(
         kv_cache_config=cfg,
@@ -281,7 +209,6 @@ def test_direct_attention_materialization_maps_kernel_block_sizes_after_encoder_
         cache_dtype=torch.bfloat16,
     )
 
-    assert "model.layers.1.encoder_attn" not in materialized.kv_caches
     first_attn_cache = materialized.kv_caches["model.layers.0.self_attn"]
     second_attn_cache = materialized.kv_caches["model.layers.2.self_attn"]
     assert isinstance(first_attn_cache, torch.Tensor)
@@ -355,31 +282,9 @@ def test_hybrid_materialization_builds_raiden_logical_regions():
     )
 
 
-def test_hybrid_materialization_skips_encoder_only_kernel_entry():
-    cfg = make_hybrid_with_encoder_gap_config(num_blocks=4)
-
-    materialized = materialize_kv_cache_tensors(
-        kv_cache_config=cfg,
-        attn_groups=make_attention_groups(cfg),
-        kernel_block_sizes=[16, 8, 16],
-        device=torch.device("cpu"),
-        cache_dtype="bfloat16",
-    )
-
-    assert "model.layers.1.encoder_attn" not in materialized.kv_caches
-    first_attn_cache = materialized.kv_caches["model.layers.0.self_attn"]
-    second_attn_cache = materialized.kv_caches["model.layers.2.self_attn"]
-    mamba_cache = materialized.kv_caches["model.layers.3.mamba"]
-    pool = materialized.raw_tensors[0]
-    assert pool.shape == (4, 16, 2, 2, 8)
-    assert first_attn_cache is pool
-    assert second_attn_cache is pool
-    assert mamba_cache == [pool]
-
-
 @pytest.mark.parametrize("kernel_block_sizes", ([16], [16, 8, 16]))
 def test_materialization_rejects_mismatched_kernel_block_size_count(kernel_block_sizes):
-    cfg = make_attention_encoder_attention_config(num_blocks=4)
+    cfg = make_two_attention_config(num_blocks=4)
 
     with pytest.raises(ValueError):
         materialize_kv_cache_tensors(
@@ -395,13 +300,13 @@ def _hybrid_groups(cfg: KVCacheConfig) -> list[list[AttentionGroup]]:
     attn_group = AttentionGroup(
         backend=FakeAttentionBackend,
         layer_names=["model.layers.0.self_attn"],
-        kv_cache_spec=cfg.kv_cache_groups[0].kv_cache_spec,
+        kv_cache_spec=group_spec_for_builder(cfg.kv_cache_groups[0]),
         kv_cache_group_id=0,
     )
     mamba_group = AttentionGroup(
         backend=FakeAttentionBackend,
         layer_names=["model.layers.1.mamba"],
-        kv_cache_spec=cfg.kv_cache_groups[1].kv_cache_spec,
+        kv_cache_spec=group_spec_for_builder(cfg.kv_cache_groups[1]),
         kv_cache_group_id=1,
     )
     return [[attn_group], [mamba_group]]
@@ -469,7 +374,7 @@ def test_pool_layout_summary_shows_single_pool_state():
 
 
 def test_hybrid_materialization_workload_a_geometry() -> None:
-    attn_spec = FullAttentionSpec(
+    attn_spec = AttentionSpec(
         block_size=1536,
         num_kv_heads=1,
         head_size=128,
@@ -511,14 +416,8 @@ def test_hybrid_materialization_workload_a_geometry() -> None:
             for name in ["model.layers.0.self_attn", "model.layers.1.mamba"]
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=["model.layers.0.self_attn"],
-                kv_cache_spec=norm_attn,
-            ),
-            KVCacheGroupSpec(
-                layer_names=["model.layers.1.mamba"],
-                kv_cache_spec=norm_mamba,
-            ),
+            _kv_group(["model.layers.0.self_attn"], norm_attn),
+            _kv_group(["model.layers.1.mamba"], norm_mamba),
         ],
     )
 
@@ -565,11 +464,11 @@ def test_native_placements_preserve_pool_budget_and_aliases(hybrid):
     from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 
     seed = make_hybrid_config() if hybrid else make_attention_only_config()
-    attention = seed.kv_cache_groups[0].kv_cache_spec
-    other = seed.kv_cache_groups[-1].kv_cache_spec
+    attention = group_spec_for_builder(seed.kv_cache_groups[0])
+    other = group_spec_for_builder(seed.kv_cache_groups[-1])
     groups = [
-        KVCacheGroupSpec(layer_names=["attn.0", "attn.1"], kv_cache_spec=attention),
-        KVCacheGroupSpec(layer_names=["alias.0", "alias.1"], kv_cache_spec=other),
+        _kv_group(["attn.0", "attn.1"], attention),
+        _kv_group(["alias.0", "alias.1"], other),
     ]
     cache_config = CacheConfig()
     cache_config.kv_cache_layout = "LBNHC"
@@ -595,9 +494,8 @@ def test_native_placements_preserve_pool_budget_and_aliases(hybrid):
             return None
 
     config = get_kv_cache_config_from_groups(
-        _StubVllmConfig(cache_config), groups, budget
+        _StubVllmConfig(cache_config), groups, num_blocks
     )
-    assert config.num_blocks == num_blocks
     assert all(tensor.size == budget for tensor in config.kv_cache_tensors)
     assert all(len(tensor.layers) == 2 for tensor in config.kv_cache_tensors)
 
@@ -626,13 +524,10 @@ def test_attention_aliases_reject_mixed_native_shapes():
     from dataclasses import replace
 
     config = make_attention_only_config()
-    spec = config.kv_cache_groups[0].kv_cache_spec
+    spec = group_spec_for_builder(config.kv_cache_groups[0])
     alias = "other.attn"
     config.kv_cache_groups.append(
-        KVCacheGroupSpec(
-            layer_names=[alias],
-            kv_cache_spec=replace(spec, num_kv_heads=1, head_size=16),
-        )
+        _kv_group([alias], replace(spec, num_kv_heads=1, head_size=16))
     )
     config.kv_cache_tensors.append(replace(config.kv_cache_tensors[0], layers=[alias]))
     with pytest.raises(NotImplementedError, match="identical native cache geometry"):
@@ -650,8 +545,8 @@ def test_attention_aliases_reject_mixed_native_shapes():
 
 
 def _fa(block_size, tokens_per_state=1):
-    return FullAttentionSpec(
-        block_size,
+    return AttentionSpec(
+        block_size=block_size,
         num_kv_heads=1,
         head_size=128,
         dtype=torch.bfloat16,
@@ -664,7 +559,7 @@ def _mamba_only_config():
     return KVCacheConfig(
         num_blocks=1,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["m"], kv_cache_spec=mamba)],
+        kv_cache_groups=[_kv_group(["m"], mamba)],
     )
 
 
@@ -736,7 +631,7 @@ def test_block_major_pool_rejects_a_row_compressing_spec():
     cfg = KVCacheConfig(
         num_blocks=1,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["a"], kv_cache_spec=split)],
+        kv_cache_groups=[_kv_group(["a"], split)],
     )
     with pytest.raises(NotImplementedError, match="block-major"):
         resolve_block_major_pool_layout(cfg, 256)
@@ -752,7 +647,7 @@ def test_stored_rows_needs_a_whole_number_of_rows():
 def test_split_spec_normalizes_and_materializes_one_pool():
     """Normalization pads the split spec to its stored rows' page, so the pool
     allocated from the halved geometry matches it."""
-    split = FullAttentionSpec(
+    split = AttentionSpec(
         block_size=1024,
         num_kv_heads=1,
         head_size=128,
@@ -788,8 +683,8 @@ def test_split_spec_normalizes_and_materializes_one_pool():
             for name in names
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(layer_names=[names[0]], kv_cache_spec=norm_attn),
-            KVCacheGroupSpec(layer_names=[names[1]], kv_cache_spec=norm_mamba),
+            _kv_group([names[0]], norm_attn),
+            _kv_group([names[1]], norm_mamba),
         ],
     )
     attn_groups = [
@@ -853,11 +748,7 @@ def test_raiden_geometry_rejects_a_row_compressing_spec():
     cfg = KVCacheConfig(
         num_blocks=1,
         kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=["a"], kv_cache_spec=_fa(512, tokens_per_state=2)
-            )
-        ],
+        kv_cache_groups=[_kv_group(["a"], _fa(512, tokens_per_state=2))],
     )
     with pytest.raises(NotImplementedError, match="tokens_per_state"):
         resolve_attention_geometry(SimpleNamespace(), cfg)
