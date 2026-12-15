@@ -21,21 +21,32 @@ from vllm_torchtpu.models.qwen4_exp.experimental import hooks
 
 
 def test_register_runtime_registers_runner_extensions():
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    # The real register_compile_cache_key (it checks that each path exists)
+    # on empty registries, restored afterwards.
     with (
-        mock.patch(
-            "vllm_torchtpu.compilation.tpu_compiler.register_compile_cache_key"
-        ) as cache_key,
+        mock.patch.dict(tpu_compiler._MODEL_CACHE_KEY_PATHS, clear=True),
+        mock.patch.dict(tpu_compiler._MODEL_ENV_FACTORS, clear=True),
+        mock.patch.object(tpu_compiler, "_COMPILE_HASH_COMPUTED", False),
         mock.patch(
             "vllm_torchtpu.models.qwen4_exp.experimental.runner.metadata."
             "_install_block_table_version"
         ) as block_table_version,
     ):
         hooks.register_runtime()
-    owners = {c.args[0]: c.kwargs for c in cache_key.call_args_list}
-    assert set(owners) == {"qwen4_exp"}
+        paths = dict(tpu_compiler._MODEL_CACHE_KEY_PATHS)
+        env_factors = dict(tpu_compiler._MODEL_ENV_FACTORS)
+    assert set(paths) == set(env_factors) == {"qwen4_exp"}
+    folder = "vllm_torchtpu/models/qwen4_exp/experimental/"
+    assert paths["qwen4_exp"] == (
+        folder + "pool_layout.py",
+        folder + "moe_decode.py",
+        folder + "sample/candidate_sampling.py",
+    )
     block_table_version.assert_called_once_with()
     # The registry calls env_factors(vllm_config).
-    factors = owners["qwen4_exp"]["env_factors"](None)
+    factors = env_factors["qwen4_exp"](None)
     assert {"model_plan", "model_plan_features"} <= set(factors)
     # The megakernel options are plan features, hashed with the rest.
     assert "VLLM_TPU_MK_DRAFT" in factors["model_plan_features"]
