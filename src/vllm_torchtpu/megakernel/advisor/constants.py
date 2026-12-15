@@ -40,6 +40,10 @@ DEFAULT_COLLECTIVE_LATENCY_US_BRACKET: tuple[float, float] = (1.0, 5.0)
 CALIBRATION_DIR = Path(__file__).resolve().parent / "data" / "calibration"
 PRESETS_DIR = Path(__file__).resolve().parent / "data" / "presets"
 MEASUREMENTS_SCHEMA = "advisor.measurements.v1"
+MAX_TRACE_BYTES = 64 * 1024 * 1024
+BYTES_PER_GB = 1e9
+TFLOPS_DIVISOR = 1e12
+PERCENT_SCALE = 100.0
 
 FP8_DTYPES: frozenset[str] = frozenset({"fp8", "fp8_e4m3", "fp8_e4m3fn", "fp8_e5m2"})
 # ASSUME: FP32 matmul peak = 0.5x BF16 peak; replace with a measured FP32 matmul rate.
@@ -260,8 +264,7 @@ RMSNORM_RESIDUAL_VEC_OPS_PER_ELEM = 8.0
 SWIGLU_ACT_VEC_OPS_PER_ELEM = 4.0
 SUB_BYTE_UNPACK_VEC_OPS_PER_ELEM = 2.0
 SUB_BYTE_EXPERT_DTYPES: frozenset[str] = frozenset({"nvfp4", "mxfp4", "fp4", "int4"})
-CORES_PER_HOST = 8
-DEFAULT_LAUNCH_GAP_FLOOR_US = 1.0
+DEFAULT_MAX_ICI_SLICE_CORES = 128
 DEFAULT_LAUNCH_GAP_VAL_US = 2.0
 DEFAULT_LAUNCH_GAP_UPPER_US = 8.0
 COMPILED_XLA_GAP_P50_US = 1.0
@@ -272,6 +275,32 @@ BOUNDARY_SYNC_HOP_FACTOR = 2.0
 SUBLAYER_BOUNDARIES_PER_LAYER = 2
 DCP_COLLECTIVES_PER_ATTN_LAYER = 2
 QUANTILE_DECIMALS = 4
+CONSERVED_GAP_DECIMALS = 10
+PS_PER_US = 1_000_000.0
+NS_PER_US = 1_000.0
+# Gaps above 500 us reflect idle pauses rather than kernel launch overhead.
+MAX_INTRA_STEP_GAP_US = 500.0
+MIN_STEPS_FOR_WARMUP_DROP = 3
+MIN_WARMUP_DROP_STEPS = 2
+MIN_STEP_OPS_FOR_EXPLICIT_NORM = 2
+WARMUP_OUTLIER_RATIO = 2.0
+MIN_EVENTS_FOR_WARMUP_DROP = 4
+CONSERVED_GAP_UNIT = "us_per_sublayer_boundary"
+STEP_COVERAGE_BASIS = "trace"
+XPLANE_DEVICE_PLANE_PREFIX = "/device:"
+XPLANE_SPARSE_FILTER = "sparse"
+COLLECTIVE_IGNORE_SUFFIXES: tuple[str, ...] = ("-done", ".done")
+XLA_MODULE_MARKERS: tuple[str, ...] = ("xla module", "xla_module")
+COLLECTIVE_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("all-reduce", "all-reduce"),
+    ("allreduce", "all-reduce"),
+    ("all-gather", "all-gather"),
+    ("allgather", "all-gather"),
+    ("reduce-scatter", "reduce-scatter"),
+    ("reducescatter", "reduce-scatter"),
+    ("all-to-all", "all-to-all"),
+    ("alltoall", "all-to-all"),
+)
 COLLECTIVE_PATH_IN_KERNEL = "in_kernel"
 COLLECTIVE_OP_ALL_REDUCE = "all-reduce"
 # 128-byte HBM burst/cacheline alignment for scattered sparse-KV row gathers.
@@ -311,7 +340,7 @@ LAYER_GROUP_PRICING_NOTE: str = (
     "group sizes."
 )
 DEFAULT_CHIP = "tpu7x"
-DEFAULT_PHASE = "decode"
+DEFAULT_PHASE: Literal["decode"] = "decode"
 DEFAULT_PREFILL_ISL = 4096
 DEFAULT_SPEC_TOKENS = 3
 RECOMMEND_DEFAULT_BATCH = 16
@@ -336,6 +365,43 @@ MOE_MODE_SHORT_HINTS: Mapping[str, str] = {
     "call, so the kernel boundary falls at each MoE",
     "dense_mlp": "Dense feed-forward; no routed experts",
 }
+SVG_MIN_FONT_PX = 13
+# Width of one glyph as a fraction of font size, a conservative upper bound for
+# the system sans-serif stack on digits, Latin letters, and punctuation.
+SVG_GLYPH_EM = 0.62
+SVG_TICKS: tuple[int, ...] = (1, 8, 64, 512, 4096, 32768)
+# Okabe-Ito colorblind-safe palette; each scope also has its own marker shape.
+SCOPE_MARKS: Mapping[str, tuple[str, str]] = {
+    "whole_step": ("#009E73", "circle"),
+    "layer_group": ("#56B4E9", "diamond"),
+    "single_layer": ("#E69F00", "triangle"),
+    "per_op": ("#CC79A7", "square"),
+}
+PROVENANCE_TAGS: tuple[str, ...] = ("DERIVED", "ASSUMED", "MEASURED")
+MEGAKERNEL_LABELS: Mapping[str, str] = {
+    "whole_step": "WHOLE-STEP MEGAKERNEL",
+    "layer_group": "LAYER-GROUP MEGAKERNEL",
+}
+DECISION_TABLE_COLS = 12
+BYTES_PER_MIB: float = float(1 << 20)
+PHASE_SORT_ORDER: Mapping[str, int] = {
+    "decode": 0,
+    "verify": 1,
+    "mixed": 2,
+    "prefill": 3,
+}
+STEP_FLOOR_UNIT_LABELS: Mapping[str, str] = {
+    "pipeline": "1-stage",
+    "microbatch": "1-microbatch",
+}
+STEP_FLOOR_E2E_LABELS: Mapping[str, str] = {
+    "pipeline": "E2E pipeline",
+    "microbatch": "E2E microbatch",
+}
+INFEASIBLE_DIMMED_COLOR = "#64748B"
+INVALID_STATUS_COLOR = "#EF4444"
+INVALID_STATUS_TEXT_COLOR = "#FCA5A5"
+OVERFLOW_STATUS_COLOR = "#F59E0B"
 SCOPE_HINTS: Mapping[str, str] = {
     "whole_step": "one call for the whole step; [T, H] stays in VMEM. Rows past "
     "max_rows_per_call run as separate calls that stream weights again; "

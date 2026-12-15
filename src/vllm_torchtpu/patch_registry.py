@@ -13,8 +13,8 @@
 # limitations under the License.
 """Applies ordered, process-local patches at TPU lifecycle boundaries.
 
-Targets are imported lazily so the import stage can run after environment
-setup without loading TorchTPU or resolving vLLM's platform prematurely.
+Targets are imported lazily so early lifecycle stages can run without loading
+TorchTPU or resolving vLLM's platform prematurely.
 Callbacks normally return None, including for permanent no-ops. Only callbacks
 that need another attempt at a later lifecycle boundary return False. Completed
 callbacks are remembered across stages. Spawned processes start with an empty
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
 
 Stage = Literal[
-    "import",
+    "plugin_load",
     "pre_register",
     "platform_activation",
     "engine_core",
@@ -65,8 +65,6 @@ _ENGINE: tuple[Stage, ...] = (*_ACTIVE, "engine_core")
 
 # Tuple order is application order, including when several stages share a patch.
 PATCHES = (
-    # Environment setup and custom-op registration.
-    Patch("vllm_torchtpu.env_override:_patch_jax_pallas_fori_lowering", ("import",)),
     # TODO(https://github.com/vllm-project/vllm-torchtpu/pull/1182): Remove
     # this patch once the pinned TorchTPU supports tuple-axis PartitionSpecs
     # in both get_global_shape and get_local_shape.
@@ -85,11 +83,17 @@ PATCHES = (
     ),
     Patch("vllm_torchtpu:_patch_vllm_aot_compile_cache_key", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_compile_all_ranges", _ACTIVE),
+    # After compile_all_ranges: wraps the compile_all_ranges it installs under
+    # TPU_PARALLEL_PRECOMPILE.
+    Patch("vllm_torchtpu.compilation.bucket_filter:patch_bucket_filter", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_compile_prefix_isolation", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_config_hash_ignore_diagnostics", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_disable_compile_ranges", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_piecewise_backend", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_reset_compile_wrapper", _ACTIVE),
+    # TODO(vllm-project/vllm#70870): Remove this patch once the pinned vLLM
+    # disables the guard check after a fresh aot_compile.
+    Patch("vllm_torchtpu.compilation.aot_guard_skip:patch_aot_guard_skip", _ACTIVE),
     # MoE routing and collectives.
     Patch("vllm_torchtpu:_patch_sequence_parallel_moe_admission", _ACTIVE),
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),
@@ -115,6 +119,9 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_abort_on_preemption", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_raiden_pd_completion", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
+    # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
+    # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.
+    Patch("vllm_torchtpu.structured_decoding.gaad:patch_scheduler", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
@@ -129,6 +136,10 @@ PATCHES = (
     ),
     Patch(
         "vllm_torchtpu.model_loader_patches:patch_runai_sharded_expert_streaming",
+        _ACTIVE,
+    ),
+    Patch(
+        "vllm_torchtpu.model_loader_patches:patch_runai_file_streamer_memory_limit",
         _ACTIVE,
     ),
     Patch(
@@ -160,6 +171,18 @@ PATCHES = (
     Patch(
         "vllm_torchtpu.platforms.tpu_platform:_patch_api_server_kernel_reload_endpoint",
         _ACTIVE,
+    ),
+    # vLLM config validation, before any VllmConfig is built (the API server
+    # validates the parallel config before platform activation).
+    # TODO(https://github.com/vllm-project/vllm/issues/71730): Remove once the
+    # pinned vLLM lets a platform allow GQA DCP wider than a KV head's replicas.
+    Patch("vllm_torchtpu.distributed.dcp:_patch_vllm_gqa_dcp_limit", ("plugin_load",)),
+    # Register Mamba3Config with transformers AutoConfig and
+    # `--config-format mamba3` before any ModelConfig is parsed; kept out of
+    # models/mamba.register() so that hook stays framework-free.
+    Patch(
+        "vllm_torchtpu.models.mamba.config:register_mamba3_config",
+        ("plugin_load",),
     ),
     # Model-specific patches.
     # Append patches for new models here with
@@ -194,6 +217,11 @@ PATCHES = (
         ("platform_activation", "model_load"),
         model_config=True,
         vllm_config=True,
+    ),
+    Patch(
+        "vllm_torchtpu.models.bailing_moe_v3.patch:maybe_patch_bailing_moe_v3",
+        ("platform_activation", "model_load"),
+        model_config=True,
     ),
 )
 

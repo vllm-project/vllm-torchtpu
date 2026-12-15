@@ -1269,6 +1269,7 @@ def test_unchunked_pp_prefill_preserves_window() -> None:
         ep=1,
         chunk_size=0,
         microbatches=0,
+        moe_mode="grouped_on_chip",
     )
     wl_full_chunk = dataclasses.replace(wl_single, chunk_size=isl_tokens)
     wl_mb = dataclasses.replace(wl_single, batch=8, microbatches=8)
@@ -1838,7 +1839,7 @@ def test_moe_padding_floor_and_mode_symmetry() -> None:
         ),
         "whole_step",
     )
-    assert m64.moe_flop_factor == g64.moe_flop_factor
+    assert m64.moe_flop_factor > g64.moe_flop_factor
 
 
 def test_intra_host_dp_and_block_scaled_moe_consistency() -> None:
@@ -1879,6 +1880,41 @@ def test_intra_host_dp_and_block_scaled_moe_consistency() -> None:
         ),
         "whole_step",
     )
+    small_ici_chip = dataclasses.replace(
+        compute_chip, topologies={1: "1x1", 8: "2x2x1"}
+    )
+    dcn_msk = _scope_by_name(
+        advisor.evaluate_scopes(
+            prof,
+            advisor.WorkloadSpec(
+                phase="decode",
+                batch=600,
+                context=32768,
+                tp=2,
+                dp=8,
+                ep=16,
+                moe_mode="masked_on_chip",
+            ),
+            small_ici_chip,
+        ),
+        "whole_step",
+    )
+    ici_multi_host = _scope_by_name(
+        advisor.evaluate_scopes(
+            prof,
+            advisor.WorkloadSpec(
+                phase="decode",
+                batch=600,
+                context=32768,
+                tp=2,
+                dp=8,
+                ep=16,
+                moe_mode="grouped_on_chip",
+            ),
+            compute_chip,
+        ),
+        "whole_step",
+    )
     dcn_scopes = advisor.evaluate_scopes(
         prof,
         advisor.WorkloadSpec(
@@ -1890,13 +1926,15 @@ def test_intra_host_dp_and_block_scaled_moe_consistency() -> None:
             ep=16,
             moe_mode="grouped_on_chip",
         ),
-        compute_chip,
+        small_ici_chip,
     )
     ws_dcn = _scope_by_name(dcn_scopes, "whole_step")
     sl_dcn = _scope_by_name(dcn_scopes, "single_layer")
     assert ws_grp.moe_flop_factor == pytest.approx(2.731, abs=1e-3)
+    assert ici_multi_host.moe_flop_factor == pytest.approx(2.731, abs=1e-3)
     assert ws_msk.moe_flop_factor == pytest.approx(51.882, abs=1e-3)
     assert ws_dcn.moe_flop_factor == pytest.approx(51.882, abs=1e-3)
+    assert dcn_msk.moe_flop_factor == pytest.approx(51.882, abs=1e-3)
     assert sl_dcn.moe_flop_factor == pytest.approx(2.731, abs=1e-3)
     assert sl_dcn.compute_us < ws_dcn.compute_us
 
@@ -3783,3 +3821,144 @@ def test_spec_bridge_no_import_error_fallback_and_no_dead_expert_mode_helper() -
     }
     assert "_scope_context_for_expert_mode" not in defined_fns
     assert not hasattr(roofline, "_scope_context_for_expert_mode")
+
+
+def test_ici_slice_dp_groups_while_cross_slice_dcn_stays_ungrouped() -> None:
+    """Verify ICI-slice DPxEP groups while cross-slice DCN EP stays ungrouped."""
+    qwen_profile = advisor.resolve_model_profile("qwen3.5-397b")
+    dp8_wl = advisor.WorkloadSpec(
+        phase="decode",
+        batch=64,
+        tp=1,
+        dp=8,
+        ep=8,
+        moe_mode="grouped_on_chip",
+        moe_mode_explicit=True,
+    )
+    dp8_scopes = advisor.evaluate_scopes(qwen_profile, dp8_wl, "tpu7x")
+    dp8_ws = _scope_by_name(dp8_scopes, "whole_step")
+    dp8_sl = _scope_by_name(dp8_scopes, "single_layer")
+    assert dp8_ws.moe_flop_factor == pytest.approx(dp8_sl.moe_flop_factor, abs=1e-3)
+
+    kimi_profile = advisor.resolve_model_profile("kimi-k3")
+    sat_layout = advisor.DEPLOYMENT_PRESETS["kimi-k3"].saturation
+    assert sat_layout is not None
+    ici_wl = advisor.WorkloadSpec(
+        phase="decode",
+        batch=64,
+        tp=sat_layout.tp,
+        dp=sat_layout.dp,
+        ep=sat_layout.ep,
+        dcp=sat_layout.dcp,
+        moe_mode="grouped_on_chip",
+        moe_mode_explicit=True,
+    )
+    ici_scopes = advisor.evaluate_scopes(kimi_profile, ici_wl, "tpu7x")
+    ici_ws = _scope_by_name(ici_scopes, "whole_step")
+    ici_lg = _scope_by_name(ici_scopes, "layer_group")
+    ici_sl = _scope_by_name(ici_scopes, "single_layer")
+    assert ici_ws.moe_flop_factor == pytest.approx(ici_sl.moe_flop_factor, abs=1e-3)
+    assert ici_lg.moe_flop_factor == pytest.approx(ici_sl.moe_flop_factor, abs=1e-3)
+
+    dcn_wl = advisor.WorkloadSpec(
+        phase="decode",
+        batch=640,
+        tp=16,
+        dp=16,
+        ep=256,
+        moe_mode="grouped_on_chip",
+        moe_mode_explicit=True,
+    )
+    dcn_scopes = advisor.evaluate_scopes(qwen_profile, dcn_wl, "tpu7x")
+    dcn_ws = _scope_by_name(dcn_scopes, "whole_step")
+    dcn_lg = _scope_by_name(dcn_scopes, "layer_group")
+    dcn_sl = _scope_by_name(dcn_scopes, "single_layer")
+    assert dcn_ws.moe_flop_factor > dcn_sl.moe_flop_factor
+    assert dcn_lg.moe_flop_factor > dcn_sl.moe_flop_factor
+
+
+def test_explicit_masked_on_chip_never_uses_grouped_moe_padding() -> None:
+    """Verify explicit masked_on_chip retains masked MoE padding at large batch."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    base = advisor.WorkloadSpec(
+        phase="decode",
+        batch=256,
+        isl=512,
+        context=512,
+        tp=8,
+        ep=8,
+        moe_mode="masked_on_chip",
+        moe_mode_explicit=True,
+    )
+    masked_ws = _scope_by_name(
+        advisor.evaluate_scopes(profile, base, chip), "whole_step"
+    )
+    grouped_ws = _scope_by_name(
+        advisor.evaluate_scopes(
+            profile,
+            dataclasses.replace(base, moe_mode="grouped_on_chip"),
+            chip,
+        ),
+        "whole_step",
+    )
+    assert masked_ws.moe_flop_factor > grouped_ws.moe_flop_factor * 4.0
+    report = advisor.advise(profile, base, chip)
+    assert report.recommended_scope == "per_op"
+
+
+def test_uneven_vmem_splits_keep_masked_moe_flops_monotonic() -> None:
+    """Verify uneven multi-split active_tokens preserves monotonic masked MoE work."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    base = advisor.WorkloadSpec(
+        phase="mixed",
+        batch=16,
+        isl=512,
+        context=512,
+        tp=8,
+        pp=1,
+        dp=1,
+        ep=8,
+        pcp=1,
+        dcp=4,
+        moe_mode="masked_on_chip",
+        moe_mode_explicit=True,
+    )
+    even_ws = _scope_by_name(advisor.evaluate_scopes(profile, base, chip), "whole_step")
+    odd_ws = _scope_by_name(
+        advisor.evaluate_scopes(profile, dataclasses.replace(base, batch=17), chip),
+        "whole_step",
+    )
+    expected_splits = 2
+    assert even_ws.num_vmem_splits == expected_splits
+    assert odd_ws.num_vmem_splits == expected_splits
+    assert odd_ws.compute_us >= even_ws.compute_us
+    assert odd_ws.step_bound_us >= even_ws.step_bound_us
+
+
+def test_explicit_grouped_in_hbm_marks_fused_scopes_infeasible() -> None:
+    """Verify grouped_in_hbm marks multi-layer fused scopes infeasible."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip = advisor.resolve_chip_spec("tpu7x")
+    workload = advisor.WorkloadSpec(
+        phase="decode",
+        batch=16,
+        isl=1024,
+        context=1024,
+        tp=8,
+        pp=1,
+        dp=1,
+        ep=8,
+        pcp=1,
+        dcp=1,
+        moe_mode="grouped_in_hbm",
+        moe_mode_explicit=True,
+    )
+    scopes = advisor.evaluate_scopes(profile, workload, chip)
+    whole_step = _scope_by_name(scopes, "whole_step")
+    layer_group = _scope_by_name(scopes, "layer_group")
+    assert whole_step.feasible is False
+    assert whole_step.reason == "moe_call_boundary"
+    assert layer_group.feasible is False
+    assert layer_group.reason == "moe_call_boundary"

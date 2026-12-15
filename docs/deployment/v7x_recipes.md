@@ -1,6 +1,6 @@
 # TPU v7x (Ironwood) Serving Recipes
 
-**TPU v7x (Ironwood)** is Google Cloud's 7th-generation TPU architecture. Each physical TPU v7x chip exposes **2 logical TensorCore devices** to PyTorch and JAX (`192 GB` HBM per chip / `96 GB` per logical device), so a single 4-chip TPU v7x host (`tpu7x-8`) provides **8 logical TPU devices** and `768 GB` of total HBM.
+**TPU v7x (Ironwood)** is Google Cloud's 7th-generation TPU architecture. Each physical TPU v7x chip exposes **2 logical TensorCore devices** to PyTorch and JAX (`192 GB` HBM per chip / `96 GB` per logical device), so a single 4-chip TPU v7x host (`tpu7x-standard-4t`) provides **8 logical TPU devices** and `768 GB` of total HBM.
 
 The recipes below are extracted directly from the repository's active PR and nightly CI performance benchmark configurations in [`scripts/vllm/benchmarking/configs/`](https://github.com/vllm-project/vllm-torchtpu/tree/main/scripts/vllm/benchmarking/configs) (scheduled via [`.buildkite/pipeline_perf.yml`](https://github.com/vllm-project/vllm-torchtpu/blob/main/.buildkite/pipeline_perf.yml)).
 
@@ -15,7 +15,9 @@ The recipes below are extracted directly from the repository's active PR and nig
 | `Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8` | `v7x-8` (1 host, 8 devices) | `TP=8, DP=1` + EP | `fp8` weights, `fp8` KV | [`qwen3-coder-30b-fp8-tp8-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/qwen3-coder-30b-fp8-tp8-ep.sh) |
 | `Qwen/Qwen3.5-35B-A3B-FP8` | `v7x-8` (1 host, 8 devices) | `TP=8, DP=1` + EP | `fp8` weights, `fp8` KV | [`qwen3.5-35b-fp8-tp8-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/qwen3.5-35b-fp8-tp8-ep.sh) |
 | `RedHatAI/gemma-4-31B-it-FP8-Dynamic` | `v7x-8` (1 host, 8 devices) | `TP=2, DP=4` | `compressed-tensors` FP8 | [`gemma-4-31b-fp8-dp4-tp2-multimodal.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/gemma-4-31b-fp8-dp4-tp2-multimodal.sh) |
+| `meta-models/Muse-Spark-1.2-816B-A42B-NVFP4-open` | `v7x-8` (1 host, 8 devices) | `TP=8, DP=1` | NVFP4 MoE experts, BF16 dense layers | None (validated end to end, see below) |
 | `deepseek-ai/DeepSeek-V4-Flash` | `v7x-8` (1 host, 8 devices) | `TP=1, DP=8` + EP | `deepseek_v4_fp8` (W4A8 MoE), `fp8_e4m3` KV | [`deepseek-v4-flash-dp8-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/deepseek-v4-flash-dp8-ep.sh) |
+| `reflection/Beam-1.0-501B-A23B-FP8` | `v7x-8` (1 host, 8 devices) | `TP=8, DP=1` + EP | `fp8` weights, `fp8` KV (`VLLM_KV_CACHE_LAYOUT=HND`) | [`beam-1.0-501b-fp8-tp8-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/beam-1.0-501b-fp8-tp8-ep.sh) |
 | `zai-org/GLM-5.2-FP8` | `v7x-16` (2 hosts, 16 devices) | `TP=1, DP=16` + EP | `fp8` weights, `fp8` KV | [`glm-5.2-fp8-dp16-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/glm-5.2-fp8-dp16-ep.sh) |
 | `deepseek-ai/DeepSeek-V4-Pro-0813` | `v7x-16` (2 hosts, 16 devices) | `TP=1, DP=16` + EP | `deepseek_v4_fp8` (W4A8 MoE), `fp8_e4m3` KV | [`deepseek-v4-pro-dp16-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/deepseek-v4-pro-dp16-ep.sh) |
 | `moonshotai/Kimi-K3` | `v7x-32` (4 hosts, 32 devices) | `TP=32, DP=1` + EP | `compressed-tensors` FP8, `fp8` KV | [`kimi-k3-tp32-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/kimi-k3-tp32-ep.sh) |
@@ -96,6 +98,31 @@ vllm serve Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8 \
   --port 8000
 ```
 
+### `meta-models/Muse-Spark-1.2-816B-A42B-NVFP4-open` (`TP=8`)
+
+Image and audio inputs, validated end to end with OCRBench, MMAU test-mini and GSM8K; not a CI benchmark config. Install with the `multimodal` extra for audio and the `benchmarking` extra for `--load-format runai_streamer`:
+
+```bash
+VLLM_TARGET_DEVICE=empty uv pip install -e '.[multimodal,benchmarking]' --group vllm
+```
+
+```bash
+vllm serve meta-models/Muse-Spark-1.2-816B-A42B-NVFP4-open \
+  --revision e519b25bfb72ecc2ef3dc23defe86c0a0ca75879 \
+  --tokenizer-mode hf --reasoning-parser musespark --dtype bfloat16 \
+  --load-format runai_streamer \
+  --model-loader-extra-config '{"concurrency":32,"memory_limit":17179869184}' \
+  --tensor-parallel-size 8 --distributed-executor-backend mp \
+  --max-model-len 32768 --max-num-batched-tokens 512 --max-num-seqs 8 \
+  --gpu-memory-utilization 0.90 --seed 0 \
+  --enable-prefix-caching --attention-backend CUSTOM --async-scheduling \
+  --limit-mm-per-prompt '{"image":1,"video":0,"audio":1}' \
+  --mm-encoder-tp-mode weights \
+  --compilation-config '{"compile_sizes":[1,2,4,8,512],"cudagraph_mm_encoder":true,"compile_mm_encoder":false,"encoder_cudagraph_token_budgets":[64,256,1024,2048,4096],"encoder_cudagraph_max_vision_items_per_batch":8}'
+```
+
+The vision and audio towers take about 8% of the KV cache at this layout. For text-only serving, replace `--limit-mm-per-prompt`, `--mm-encoder-tp-mode` and the encoder entries of `--compilation-config` with `--language-model-only`: the towers are then not built or loaded.
+
 ### `deepseek-ai/DeepSeek-V4-Flash` (`TP=1, DP=8 + EP`)
 
 Validated nightly on a single TPU v7x host (`v7x-8`) with W4A8 load-time MoE requantization ([`scripts/vllm/benchmarking/configs/deepseek-v4-flash-dp8-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/deepseek-v4-flash-dp8-ep.sh)):
@@ -139,6 +166,32 @@ vllm bench serve \
   --ignore-eos \
   --skip-chat-template
 ```
+
+### `reflection/Beam-1.0-501B-A23B-FP8` (`TP=8 + EP`)
+
+Validated nightly in [`scripts/vllm/benchmarking/configs/beam-1.0-501b-fp8-tp8-ep.sh`](https://github.com/vllm-project/vllm-torchtpu/blob/main/scripts/vllm/benchmarking/configs/beam-1.0-501b-fp8-tp8-ep.sh):
+
+```bash
+VLLM_KV_CACHE_LAYOUT=HND \
+vllm serve reflection/Beam-1.0-501B-A23B-FP8 \
+  --tensor-parallel-size 8 \
+  --data-parallel-size 1 \
+  --enable-expert-parallel \
+  --enable-ep-weight-filter \
+  --dtype bfloat16 \
+  --kv-cache-dtype fp8 \
+  --attention-backend CUSTOM \
+  --block-size 256 \
+  --max-model-len 8192 \
+  --max-num-batched-tokens 2048 \
+  --max-num-seqs 64 \
+  --gpu-memory-utilization 0.95 \
+  --async-scheduling \
+  --no-enable-prefix-caching \
+  --port 8000
+```
+
+> **Set `VLLM_KV_CACHE_LAYOUT=HND` for the full KV cache.** At `TP=8` each device holds one of Beam's 8 KV heads, and the default layout pads FP8 KV pages to the BF16 size, which halves the KV pool. The HND layout stores them unpadded. Once [#3854](https://github.com/vllm-project/vllm-torchtpu/issues/3854) picks this layout automatically, the variable is no longer needed.
 
 ---
 
@@ -191,7 +244,7 @@ vllm serve deepseek-ai/DeepSeek-V4-Pro-0813 \
 > export VLLM_RAY_EXTRA_ENV_VARS_TO_COPY="MOE_REQUANTIZE_WEIGHT_DTYPE,MOE_REQUANTIZE_BLOCK_SIZE,TPU_ROPE_CACHE_ROW_MAJOR,TPU_MOE_HASH_TABLE_ROW_MAJOR,USE_MOE_FUSED_EP_KERNEL,MOE_FUSED_EP_ENABLE_W4A8,MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE,TPU_MOE_SKIP_PADDED_TOKENS,RAGGED_GATHER_REDUCE_VERSION,LIBTPU_INIT_ARGS"
 > ```
 >
-> When streaming the 805 GiB checkpoint from GCS via `--load-format runai_streamer`, also pass `--model-loader-extra-config '{"memory_limit":4294967296,"concurrency":8}'` to cap per-rank host streamer buffers. See [Multi-Host Serving](../user_guide/multihost.md) for full `mp` and `ray` cluster setup details.
+> When streaming the 805 GiB checkpoint from GCS via `--load-format runai_streamer`, multi-rank TPU hosts automatically default `memory_limit` to `40 GiB // local_ranks` per rank (floored at the largest checkpoint tensor). Pass `--model-loader-extra-config '{"memory_limit":4294967296,"concurrency":8}'` if you want to override that default with a 4 GiB cap or tune the reader concurrency. See [Multi-Host Serving](../user_guide/multihost.md) for full `mp` and `ray` cluster setup details.
 
 **Benchmark Client (`8k` input / `1k` output):**
 

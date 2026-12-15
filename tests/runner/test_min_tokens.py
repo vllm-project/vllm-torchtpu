@@ -627,6 +627,8 @@ def test_top_tokens_step_needs_the_full_logits_below_min_tokens():
     batch = SimpleNamespace(
         all_greedy=True,
         max_num_logprobs=None,
+        num_logprobs={},
+        logprob_token_ids={},
         req_ids=["r0"],
         req_id_to_index={"r0": 0},
     )
