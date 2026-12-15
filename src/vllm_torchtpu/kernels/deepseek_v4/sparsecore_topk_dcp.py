@@ -90,6 +90,14 @@ def _align16(x):
     return jnp.bitwise_and(x + (LANES - 1), jnp.int32(-LANES))
 
 
+def score_keys(bits):
+    """int32 keys of f32 score bits that order as the scores do (-inf to
+    KEY_NEG_INF): what `sparsecore_topk_dcp(keys_in=True)` reads."""
+    return jnp.bitwise_xor(
+        bits, jnp.bitwise_and(jnp.right_shift(bits, 31), jnp.int32(MONO_MASK))
+    )
+
+
 def _signal(sem, **device):
     pl.semaphore_signal(sem, 1, device_id=device, device_id_type=pl.DeviceIdType.MESH)
 
@@ -125,6 +133,7 @@ def _vector_body(
     dcp_size: int,
     axis_name: str,
     spread_pick: bool,
+    keys_in: bool,
     help_smem: Any = None,
     **_,
 ):
@@ -135,6 +144,8 @@ def _vector_body(
     rank = lax.axis_index(axis_name)
     lane_iota = jnp.arange(LANES, dtype=jnp.int32)
     neg_inf_key = jnp.int32(KEY_NEG_INF)
+    # What -inf reads as in `scores_hbm`.
+    neg_inf_word = neg_inf_key if keys_in else jnp.int32(BITS_NEG_INF)
     # One rank's histograms of this subcore's rows in peer_vmem.
     rank_words = MAX_ROWS * NUM_BUCKETS
     # Row (sub, j) belongs to rank `sub % dcp_size`. A block of hist_shared
@@ -153,10 +164,6 @@ def _vector_body(
 
     def put(j, f, v):
         state_smem[j * NF + f] = v
-
-    def monotone_key(bits):
-        m = jnp.bitwise_and(jnp.right_shift(bits, 31), jnp.int32(MONO_MASK))
-        return jnp.bitwise_xor(bits, m)
 
     def key_window(prefix, shift):
         """Scalar bounds of the key range ``key >> shift == prefix``."""
@@ -247,7 +254,7 @@ def _vector_body(
             part[pl.ds(tail, LANES)] = jnp.where(
                 tail + lane_iota < length,
                 part[pl.ds(tail, LANES)],
-                jnp.int32(BITS_NEG_INF),
+                neg_inf_word,
             )
 
     # The stream of a pass whose rows do not fit, after the rows' states in
@@ -277,7 +284,8 @@ def _vector_body(
         into keys in its own loop, later levels and the emit reuse them. A pass
         whose rows do not fit streams every row again at every level, in
         SEG_WORDS segments double-buffered through the halves of rows_vmem;
-        each is masked here, and turned into keys when `keys`. While a row's
+        each is masked here, and turned into keys when `keys` unless the
+        scores are keys already (`keys_in`). While a row's
         last segment is worked on, the first of row `j + 1` is fetched if
         `live(j + 1)`, or of row `then` after the last row (None: nothing
         follows; the next level may find it done, see `drain`).
@@ -324,10 +332,10 @@ def _vector_body(
             ]
             seg_len = jnp.minimum(length - seg * SEG_WORDS, SEG_WORDS)
             mask_tail(part, seg_len)
-            if keys:
+            if keys and not keys_in:
 
                 def to_keys(i):
-                    part[pl.ds(i * LANES, LANES)] = monotone_key(
+                    part[pl.ds(i * LANES, LANES)] = score_keys(
                         part[pl.ds(i * LANES, LANES)]
                     )
 
@@ -362,8 +370,10 @@ def _vector_body(
 
             def segment(part, length, col0, c):
                 def body(i):
-                    key = monotone_key(part[pl.ds(i * LANES, LANES)])
-                    part[pl.ds(i * LANES, LANES)] = key
+                    key = part[pl.ds(i * LANES, LANES)]
+                    if not keys_in:
+                        key = score_keys(key)
+                        part[pl.ds(i * LANES, LANES)] = key
                     bucket = jnp.right_shift(key, L0_SHIFT) + NUM_BUCKETS // 2
                     hist_add(hist, bucket, key > neg_inf_key)
 
@@ -916,6 +926,7 @@ def sparsecore_topk_dcp(
     scheduling_group_id: int | None = None,
     after: jax.Array | None = None,
     spread_pick: bool | None = None,
+    keys_in: bool = False,
 ) -> jax.Array:  # i32[b, k]
     """This rank's share of the exact top-k of rows split over `axis_name`.
 
@@ -932,6 +943,10 @@ def sparsecore_topk_dcp(
     on different ranks, which deadlocks: chain such calls by passing the
     previous call's output as `after` (any array; only its first `LANES`
     words are read as a dependency, never used).
+
+    `keys_in`: `scores` holds `score_keys` of the f32 bits, which the kernel
+    compares as read instead of converting each streamed row part again at
+    every pass; `-inf` is then `KEY_NEG_INF`.
     """
     b, n = scores.shape
     if n % LANES:
@@ -1004,7 +1019,13 @@ def sparsecore_topk_dcp(
             pltpu.MemorySpace.SMEM, vmesh
         )((MAX_ROWS * NF,), jnp.int32)
     params = dict(
-        b=b, n=n, k=k, dcp_size=dcp_size, axis_name=axis_name, spread_pick=spread_pick
+        b=b,
+        n=n,
+        k=k,
+        dcp_size=dcp_size,
+        axis_name=axis_name,
+        spread_pick=spread_pick,
+        keys_in=keys_in,
     )
     out = pl.kernel(
         [

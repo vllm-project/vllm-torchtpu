@@ -86,6 +86,7 @@ if TYPE_CHECKING:
     TPU_DCP_MERGE_WEIGHTED_HM_MIN_TOKENS: int = 2048
     TPU_MLA_DECODE_BODY_LEVERS: str = "1"
     TPU_SPARSE_MLA_PLAIN_BODY_LEVERS: str = "1"
+    TPU_DCP_MLA_UNCAPPED_BODY: str = "1"
     TPU_DCP_MLA_MIXED_KERNEL_V2: bool = True
     JAX_PLATFORMS: str = ""
     TPU_ACCELERATOR_TYPE: str | None = None
@@ -260,6 +261,7 @@ if TYPE_CHECKING:
     TPU_SC_TOPK_RUNTIME_P: bool = False
     TPU_SC_TOPK_SAMPLED_BOUND: bool = True
     TPU_SC_TOPK_SPREAD_PICK: bool = False
+    TPU_SC_TOPK_KEYS_FROM_SCORES: bool = True
     TPU_DCP_INDEXER_SMALL_AG: bool = True
     TPU_DCP_INDEXER_A2A_SMALL_COLL: bool = False
     TPU_INDEXER_TOPK_SHARED_READ: bool = True
@@ -1242,6 +1244,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SPARSE_MLA_PLAIN_BODY_LEVERS": lambda: os.getenv(
         "TPU_SPARSE_MLA_PLAIN_BODY_LEVERS", "1"
     ),
+    # Body levers of the uncapped DCP sparse MLA body (prefill / mixed chunks
+    # without TPU_DCP_MLA_TOPK_CAP): "1" = DCP_UNCAPPED_BODY_DEFAULT, else a
+    # comma list of DCP_UNCAPPED_BODY_LEVERS; empty / "0" = the plain body.
+    "TPU_DCP_MLA_UNCAPPED_BODY": lambda: os.getenv("TPU_DCP_MLA_UNCAPPED_BODY", "1"),
     # With TPU_DCP_MLA_MIXED_LIVE: attention-body rewrites of the live grid
     # steps -- "1" = the bitwise-identical default set (byte-transpose NOPE
     # unpack, per-row zeroing on the packed words, NOPE-only PV, no forced
@@ -2421,6 +2427,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # spreading the picks, once a serving run shows it no slower at every
     # prefill size.
     "TPU_SC_TOPK_SPREAD_PICK": env_bool("TPU_SC_TOPK_SPREAD_PICK", default=False),
+    # streamindex_topk with the DCP SparseCore top-k: the scoring kernel writes
+    # order-preserving int32 keys of the f32 scores (sparsecore_topk_dcp.
+    # score_keys), so the top-k reads them as keys instead of converting every
+    # streamed row at each pass. Same columns.
+    "TPU_SC_TOPK_KEYS_FROM_SCORES": env_bool(
+        "TPU_SC_TOPK_KEYS_FROM_SCORES", default=True
+    ),
     # With TPU_SC_TOPK_DCP_MERGE_FLAT's flat path, buckets T <= 8
     # (streamindex_topk.SMALL_AG_MAX_TOKENS): the DCP
     # indexer's candidate all-gather (dcp x T * k int32 words) as one Pallas
