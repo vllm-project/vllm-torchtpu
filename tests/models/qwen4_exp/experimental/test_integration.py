@@ -51,13 +51,16 @@ def cpu_tensors():
     "arch", ["Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"]
 )
 def test_qwen4_exp_is_registered(arch, monkeypatch):
+    # register_models() and the tier's register() write many architectures:
+    # restore the whole maps afterwards.
     monkeypatch.setattr(ModelRegistry, "models", dict(ModelRegistry.models))
-    monkeypatch.setitem(MODELS_CONFIG_MAP, arch, MODELS_CONFIG_MAP.get(arch))
-    monkeypatch.setitem(
-        ModelRegistry.models, "Qwen4ExpMTP", ModelRegistry.models.get("Qwen4ExpMTP")
-    )
     monkeypatch.setattr(model_adapters, "_FACTORIES", {})
     monkeypatch.setattr(model_adapters, "_SETUPS", {})
+    with mock.patch.dict(MODELS_CONFIG_MAP):
+        _check_registered(arch)
+
+
+def _check_registered(arch):
     # The tier, its own model directory, serves the Qwen4Exp architectures
     # after the default registrations, for a config with a model plan.
     register_models()
