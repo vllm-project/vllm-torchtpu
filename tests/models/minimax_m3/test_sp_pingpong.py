@@ -33,6 +33,7 @@ import types
 
 import pytest
 import torch
+from torch.fx.experimental.symbolic_shapes import free_symbols
 from torch import nn
 
 pytest.importorskip("torch_tpu")
@@ -736,7 +737,19 @@ def _signature(monkeypatch, tokens, **kw):
     graphs = []
 
     def backend(gm, example_inputs):
-        graphs.append((shape_variants.graph_signature(gm), len(gm.graph.nodes)))
+        # The symbols the inputs' sizes are made of: the compile makes each
+        # concrete per bucket, so a size symbol of its own (e.g. the
+        # positions' length, not unified with the token count) stays
+        # symbolic there ("SymIntArrayRef expected to contain only concrete
+        # integers").
+        symbols = set()
+        for node in gm.graph.nodes:
+            value = node.meta.get("example_value", node.meta.get("val"))
+            if node.op == "placeholder" and isinstance(value, torch.Tensor):
+                symbols |= free_symbols(value)
+        graphs.append(
+            (shape_variants.graph_signature(gm), len(gm.graph.nodes), len(symbols))
+        )
         return gm.forward
 
     torch._dynamo.reset()
@@ -762,7 +775,8 @@ def test_pingpong_trace_keeps_the_signature(monkeypatch):
     traced stand-in folds the metadata into its rows, so the outputs differ
     by design; the bit-exact tests above run eagerly.)"""
     kw = dict(_BF16, TPU_MINIMAX_M3_SP_MIN_TOKENS=256)
-    (off_sig, off_nodes), _ = _signature(monkeypatch, 512, **kw)
-    (on_sig, on_nodes), _ = _signature(monkeypatch, 512, **_on(**kw))
+    (off_sig, off_nodes, off_symbols), _ = _signature(monkeypatch, 512, **kw)
+    (on_sig, on_nodes, on_symbols), _ = _signature(monkeypatch, 512, **_on(**kw))
     assert on_sig == off_sig
+    assert on_symbols == off_symbols == 1
     assert on_nodes > off_nodes
