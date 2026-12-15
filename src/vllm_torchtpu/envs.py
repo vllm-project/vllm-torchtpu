@@ -106,6 +106,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MOST_MODEL_LEN: int | None = None
     TPU_GDN_CONV_QK_PAIR_LAYOUT: bool = False
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
+    TPU_GDN_FUSED_NORM_FP8: bool = False
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
@@ -524,6 +525,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # checkpoint-FP8 and per-channel paths are verified and the export mapper
     # reads the layer's layout marker, make it the default and delete the flag.
     "TPU_GDN_QKVZ_KERNEL_LAYOUT": env_bool("TPU_GDN_QKVZ_KERNEL_LAYOUT", default=False),
+    # Run the GDN output's gated RMSNorm and out_proj's per-row FP8
+    # quantization as one kernel feeding out_proj's pre-quantized matmul
+    # (kernels/gated_rmsnorm_fp8.py). Not bit-identical to the unfused path
+    # (per-head sums reduce in another order); requires a per-channel FP8
+    # out_proj.
+    "TPU_GDN_FUSED_NORM_FP8": env_bool("TPU_GDN_FUSED_NORM_FP8", default=False),
     # Size GDN v3 decode tiles and prefill chunks from per-rank heads, active
     # sequences and the VMEM estimate (kernels/gdn/v3/tiling.py) instead of
     # the fixed defaults.
