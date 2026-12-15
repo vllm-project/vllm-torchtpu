@@ -1369,21 +1369,23 @@ class KVCacheManager:
         allocating millions of idle Mamba state tensors even though prefix
         caching is off and each active request needs only one recurrent slot.
         """
+        mamba_entries: dict[str, KVCacheLayerEntry] = {}
         mamba_specs: dict[str, MambaSpec] = {}
         for layer_name, module in layers.items():
             if isinstance(module, MambaBase):
-                spec = module.get_kv_cache_spec(self.runner.vllm_config)
+                entry = get_layer_kv_cache_entry(module, self.runner.vllm_config)
+                if entry is None:
+                    continue
+                spec = unwrap_layer_spec(entry)
                 if isinstance(spec, MambaSpec):
+                    mamba_entries[layer_name] = entry
                     mamba_specs[layer_name] = spec
         if not mamba_specs:
             return
-        # Pass a copy: `get_kv_cache_groups` mutates the input dict in-place
-        # when `disable_hybrid_kv_cache_manager=True`.
+        # `get_kv_cache_groups` copies the entries: vLLM's planner mutates its
+        # input dict in-place when `disable_hybrid_kv_cache_manager=True`.
         num_mamba_groups = len(
-            get_kv_cache_groups(
-                self.runner.vllm_config,
-                cast("dict[str, KVCacheSpec]", dict(mamba_specs)),
-            )
+            get_kv_cache_groups(self.runner.vllm_config, mamba_entries)
         )
         unpadded_page_sizes = [
             int(spec.real_page_size_bytes) for spec in mamba_specs.values()

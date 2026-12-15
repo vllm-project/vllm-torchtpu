@@ -595,7 +595,8 @@ def get_mamba_num_speculative_blocks(entry_or_group: KVCachePolicySubject) -> in
             return int(params.num_speculative_blocks)
         return 0
     leaves = iter_leaf_specs(entry_or_group)
-    if not leaves or not isinstance(leaves[0], MambaSpec):
+    # On the new API a bare MambaSpec carries no allocation policy.
+    if HAS_KV_CACHE_LAYER_CONFIG or not leaves or not isinstance(leaves[0], MambaSpec):
         return 0
     return int(cast(Any, leaves[0]).num_speculative_blocks)
 
@@ -610,7 +611,7 @@ def get_mamba_num_prefill_checkpoint_blocks(
             return int(params.num_prefill_checkpoint_blocks)
         return 0
     leaves = iter_leaf_specs(entry_or_group)
-    if not leaves or not isinstance(leaves[0], MambaSpec):
+    if HAS_KV_CACHE_LAYER_CONFIG or not leaves or not isinstance(leaves[0], MambaSpec):
         return 0
     return int(cast(Any, leaves[0]).num_prefill_checkpoint_blocks)
 
@@ -625,7 +626,7 @@ def get_mamba_prefill_checkpoint_alignment(
             return params.prefill_checkpoint_alignment
         return None
     leaves = iter_leaf_specs(entry_or_group)
-    if not leaves or not isinstance(leaves[0], MambaSpec):
+    if HAS_KV_CACHE_LAYER_CONFIG or not leaves or not isinstance(leaves[0], MambaSpec):
         return None
     return cast(Any, leaves[0]).prefill_checkpoint_alignment
 
