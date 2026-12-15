@@ -1139,13 +1139,7 @@ def test_raiden_worker_sync_real_tpu_bind_ptr_check_and_shutdown() -> None:
 )
 def test_raiden_worker_sync_real_tpu_delta_bind_and_rebind() -> None:
     """Bind real TPU parameters with delta_layers and verify patch metadata + rebind."""
-    import inspect
-
     import torch_tpu  # noqa: F401
-    from tpu_sync.api.torch.weight_synchronizer import WeightSynchronizer
-
-    if "delta_layers" not in inspect.signature(WeightSynchronizer.__init__).parameters:
-        pytest.skip("installed tpu_sync wheel does not support PyTorch delta_layers")
 
     from vllm_torchtpu.utils import synchronize_tensors
 
