@@ -98,6 +98,9 @@ def reorder_batch_to_split_decodes_and_prefills(
     is_long_extend = has_context & ~is_below_threshold
     is_short_extend = has_context & is_below_threshold & ~done_prefilling
     is_decode = has_context & is_below_threshold & done_prefilling
+    if is_decode.all():
+        # Every request is in the first region, which is already in place.
+        return False
 
     # Desired order: decode → short_extend → long_extend → prefill
     req_regions = np.zeros(num_reqs, dtype=np.int32)  # 0 = decode by default
