@@ -177,6 +177,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS: int = 2
     TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS: int = 0
+    TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE: str = "bf16"
     TPU_MOE_TC_COMBINE: bool = False
     TPU_MOE_PAIR_COMBINE: bool = False
     TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: int = 0
@@ -1816,6 +1817,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # buckets it takes below. 0 (default) = off (the 384-row cap).
     "TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS", 0
+    ),
+    # With TPU_TP_PALLAS_ALL_REDUCE_RH_MODE=bf16 (only then): the target
+    # model's RH all-reduces carry a float8_e4m3fn payload on the
+    # chip-to-chip legs instead of bf16. "e4m3": reduce-scatter and
+    # all-gather legs, one f32 scale absmax / 448 per scale group (~0.53x the
+    # ICI bytes of bf16 at 512 rows); "e4m3rs": the reduce-scatter legs only.
+    # Partial sums stay f32 (nothing is summed in fp8), output bf16, all 8
+    # cores get the same bits; the on-chip stage stays bf16. Rows the payload
+    # does not tile (not a multiple of 64, or of 32 from 128 rows) run mode
+    # bf16, whose row range (TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS) the wire
+    # takes too. A float wire, not an integer one; lossy (arming self-test
+    # bound 0.05 rel L2). The draft model's all-reduce stays bf16; the fused
+    # AR + norm kernels keep the unfused math. "bf16" (default): off.
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE": env_with_choices(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE", "bf16", ["bf16", "e4m3", "e4m3rs"]
     ),
     # Expert-parallel MoE combine of large batches on the TensorCore
     # (kernels/megablox/tc_combine.py) instead of the SparseCore

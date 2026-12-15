@@ -53,6 +53,11 @@ Modes (numerics):
         rel L2 per call), not bitwise with the other modes.
   i8rs  int8 on stages 2-3 only; the total is rounded to bf16 and
         all-gathered in bf16 (between bf16 and i8 in bytes and error).
+  e4m3 / e4m3rs  as i8 / i8rs with a float8_e4m3fn payload and one f32
+        scale absmax / 448 per scale group: the same ICI bytes as the int8
+        modes, a floating payload (3 mantissa bits, relative rounding at any
+        magnitude). Partial sums stay f32; nothing is summed in fp8. Not an
+        integer all-reduce. All-reduce only (no epilogue kernels).
 
 Each chunk can be split in `parts` column parts so a part moves to the next
 stage while later parts are still in flight; chunks are sent in the order the
@@ -81,8 +86,15 @@ _MESH = pl.DeviceIdType.MESH
 _N = 8
 _CHIPS = 4
 _LANES = 128
-MODES = ("f32", "bf16", "i8", "i8rs")
+MODES = ("f32", "bf16", "i8", "i8rs", "e4m3", "e4m3rs")
+# The int8 payload modes (the epilogue kernels take these only).
 Q_MODES = ("i8", "i8rs")
+# The float8_e4m3fn payload modes (`all_reduce` only).
+F8_MODES = ("e4m3", "e4m3rs")
+# Every mode with a scaled one-byte payload on the chip-to-chip legs.
+PAYLOAD_MODES = Q_MODES + F8_MODES
+FP8 = jnp.float8_e4m3fn
+E4M3_MAX = 448.0
 # Residual-add epilogues of the int8 modes (`_call_q`).
 EPILOGUES = ("stats", "norm")
 # Column block of the projection prologue (`all_reduce_proj_add_norm`): the
@@ -299,6 +311,8 @@ def _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep, s2_in,
 @functools.cache
 def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
           estimate: bool = False):
+    if mode not in ("f32", "bf16"):
+        raise ValueError(f"tp_all_reduce_rh: _call mode {mode!r} not in f32, bf16")
     w = h // _N
     parts = parts_for(w, parts)
     acc_t = F32 if mode == "f32" else BF16
@@ -767,14 +781,21 @@ def q_supported(rows: int, group_min_rows: int | None = None) -> bool:
             and rows % QSCALE_GROUP_ROWS == 0)
 
 
-def quantize(v: jax.Array) -> tuple[jax.Array, jax.Array]:
+def quantize(v: jax.Array, wire: str = "i8") -> tuple[jax.Array, jax.Array]:
     """f32 [m, n] -> int8 [m, n], f32 scales [qscale_rows(m), n]: one absmax
     scale per (m / qscale_rows(m) rows, lane), q = floor(v * 127 / absmax + 1/2).
-    The int8 modes' payload rounding (also the host reference)."""
+    The int8 modes' payload rounding (also the host reference). wire "e4m3"
+    (the fp8 modes): float8_e4m3fn q = e4m3(v * 448 / absmax) (round to
+    nearest even), scale absmax / 448."""
     m, n = v.shape
     s = qscale_rows(m)
     v3 = v.reshape(s, m // s, n)
     amax = jnp.max(jnp.abs(v3), axis=1)
+    if wire == "e4m3":
+        scale = amax * F32(1.0 / E4M3_MAX)
+        inv = jnp.where(amax > 0, F32(E4M3_MAX) / jnp.where(amax > 0, amax, 1.0), 0.0)
+        q = jnp.clip(v3 * inv[:, None, :], -E4M3_MAX, E4M3_MAX)
+        return q.reshape(m, n).astype(FP8), scale
     scale = amax * F32(1.0 / 127.0)
     inv = jnp.where(amax > 0, F32(127.0) / jnp.where(amax > 0, amax, 1.0), 0.0)
     q = jnp.clip(jnp.floor(v3 * inv[:, None, :] + 0.5), -127.0, 127.0)
@@ -782,10 +803,11 @@ def quantize(v: jax.Array) -> tuple[jax.Array, jax.Array]:
 
 
 def dequantize(q: jax.Array, s: jax.Array) -> jax.Array:
-    """int8 [m, n], f32 [qscale_rows(m), n] -> f32 [m, n]."""
+    """int8 or float8_e4m3fn [m, n], f32 [qscale_rows(m), n] -> f32 [m, n]."""
     m, n = q.shape
     g = s.shape[0]
-    qf = q.astype(jnp.int32).astype(F32).reshape(g, m // g, n)
+    qf = q.astype(F32) if q.dtype == FP8 else q.astype(jnp.int32).astype(F32)
+    qf = qf.reshape(g, m // g, n)
     return (qf * s[:, None, :]).reshape(m, n)
 
 
@@ -828,7 +850,8 @@ def _q_estimate(m: int, h: int, k_in: int, q_cols: int = 0) -> pl.CostEstimate:
 
 @functools.cache
 def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
-            eps: float = 0.0, estimate: bool = False, k_in: int = 0, q_cols: int = 0):
+            eps: float = 0.0, estimate: bool = False, k_in: int = 0, q_cols: int = 0,
+            wire: str = "i8"):
     """Modes i8 (q_ag) and i8rs: the same tree and DMA pattern as `_call`,
     with the two chip-to-chip reduce-scatter stages (and with q_ag the
     chip-to-chip all-gather) carrying int8 + f32 scales per (m / qscale_rows(m)
@@ -857,7 +880,14 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
     accumulator (this core's half while the sibling's is in flight), and the
     rows' inverse RMS scales the sum at the end. The normalize-then-round of
     a separate norm is replaced by round-then-scale (one bf16 rounding of the
-    same row, before instead of after the inverse RMS): not bitwise with it."""
+    same row, before instead of after the inverse RMS): not bitwise with it.
+
+    ``wire`` "e4m3" (modes e4m3 / e4m3rs): the same with a float8_e4m3fn
+    payload (`quantize(..., "e4m3")`) in place of int8; all-reduce only."""
+    if wire not in ("i8", "e4m3"):
+        raise ValueError(f"tp_all_reduce_rh: wire {wire!r} not in i8, e4m3")
+    if wire != "i8" and (epi or k_in or q_cols):
+        raise ValueError("tp_all_reduce_rh: the e4m3 wire has no epilogue kernels")
     if k_in and epi != "norm":
         raise ValueError("tp_all_reduce_rh: the projection prologue needs epi='norm'")
     if q_cols and epi != "stats":
@@ -935,7 +965,7 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                 xp_ref[:, c] = yb.astype(BF16) * so_ref[:, c]
 
         def put_q(v, qref, sref, p):
-            q, s = quantize(v)
+            q, s = quantize(v, wire)
             part(qref, p)[...] = q
             part(sref, p)[...] = s
 
@@ -1141,7 +1171,7 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             c.wait_send()
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    I8 = jnp.int8
+    I8 = FP8 if wire == "e4m3" else jnp.int8  # the payload dtype
     scratch = [
         pltpu.VMEM((4, m, w), BF16),  # s1_in
         pltpu.VMEM((2, m, w), I8), pltpu.VMEM((2, S, w), F32),  # s2_src
@@ -1205,7 +1235,7 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
         cost_estimate=(
             _q_estimate(m, h, k_in, q_cols) if estimate else None
         ),
-        name=(f"tp_all_reduce_rh_{'i8' if q_ag else 'i8rs'}"
+        name=(f"tp_all_reduce_rh_{wire}{'' if q_ag else 'rs'}"
               f"{'_proj' if k_in or q_cols else ''}"
               f"{'_' + epi if epi else ''}-m_{m}-h_{h}-p_{parts}"),
     )
@@ -1217,18 +1247,20 @@ def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32"
     """Sum of bf16 x [rows, hidden] over the 8 cores; call under shard_map
     over the 1-D mesh whose order `tab` (layout_table) describes. rank (int32,
     one element) is this device's mesh index. Needs supported(rows, hidden).
-    Modes i8 / i8rs need q_supported(rows, q_group_min_rows) too; other rows
-    run mode bf16. estimate: give the call `tp_all_reduce.cost_estimate`
-    (scheduling metadata only; the quantized modes too)."""
+    The payload modes (i8 / i8rs / e4m3 / e4m3rs) need
+    q_supported(rows, q_group_min_rows) too; other rows run mode bf16.
+    estimate: give the call `tp_all_reduce.cost_estimate` (scheduling
+    metadata only; the payload modes too)."""
     if mode not in MODES:
         raise ValueError(f"tp_all_reduce_rh mode {mode!r} not in {MODES}")
     rows, hidden = x.shape
     if not supported(rows, hidden):
         raise ValueError(f"tp_all_reduce_rh: unsupported shape {x.shape}")
     args = (rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x)
-    if mode in Q_MODES:
+    if mode in PAYLOAD_MODES:
         if q_supported(rows, q_group_min_rows):
-            return _call_q(rows, hidden, parts, mode == "i8", estimate=estimate)(*args)
+            return _call_q(rows, hidden, parts, mode in ("i8", "e4m3"), estimate=estimate,
+                           wire="e4m3" if mode in F8_MODES else "i8")(*args)
         mode = "bf16"
     return _call(rows, hidden, mode, parts, False, 0.0, estimate)(*args)
 
@@ -1241,8 +1273,9 @@ def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Ar
     (f32 math, rounded to bf16), in one Pallas call. Modes i8 / i8rs run
     `_call_q`'s "norm" epilogue where q_supported (else mode bf16), whose
     call states its duration with ``estimate``."""
-    if mode not in MODES:
-        raise ValueError(f"tp_all_reduce_rh add_norm mode {mode!r} not in {MODES}")
+    if mode not in MODES or mode in F8_MODES:
+        raise ValueError(f"tp_all_reduce_rh add_norm mode {mode!r} not in {MODES}"
+                         " less the e4m3 modes")
     rows, hidden = x.shape
     if not supported(rows, hidden):
         raise ValueError(f"tp_all_reduce_rh: unsupported shape {x.shape}")

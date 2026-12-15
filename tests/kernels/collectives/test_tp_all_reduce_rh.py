@@ -966,3 +966,162 @@ def test_rh_estimate_default_off(monkeypatch):
     monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE", raising=False)
     assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE is False
     assert not par._rh_estimate(rh.layout_table(_devices(range(N))))
+
+
+@functools.partial(jax.jit, static_argnums=2)
+def _w_add(keep, sent, wire):
+    """`_q_add` with the payload `wire`."""
+    return keep + rh.dequantize(*rh.quantize(sent, wire))
+
+
+def _w_round(a, wire):
+    q, sc = rh.quantize(jnp.asarray(a, jnp.float32), wire)
+    return np.asarray(rh.dequantize(q, sc))
+
+
+def _f8_tree_ref(parts, order, mode):
+    """Modes e4m3 / e4m3rs on the host: `_q_tree_ref` with the fp8 payload."""
+    tab = rh.layout_table(_devices(order))
+    w = parts.shape[2] // N
+    out = np.zeros(parts.shape[1:], np.float32)
+    for i in range(N):
+        k = int(tab[rh.OWN, i])
+        sl = slice(k * w, (k + 1) * w)
+
+        def s1(j):
+            return parts[j][:, sl] + parts[int(tab[rh.SIB, j])][:, sl]
+
+        def s2(j):
+            return np.asarray(_w_add(s1(j), s1(int(tab[rh.P2, j])), "e4m3"))
+
+        total = np.asarray(_w_add(s2(i), s2(int(tab[rh.P3, i])), "e4m3"))
+        out[:, sl] = _bf16(_w_round(total, "e4m3") if mode == "e4m3" else total)
+    return out
+
+
+def test_e4m3_quantize_is_fp8():
+    """The e4m3 payload is float8_e4m3fn with scale absmax / 448 (not int8)."""
+    v = jnp.asarray(np.random.default_rng(0).standard_normal((64, 128)), jnp.float32)
+    q, s = rh.quantize(v, "e4m3")
+    assert q.dtype == jnp.float8_e4m3fn and s.dtype == jnp.float32
+    assert float(jnp.max(jnp.abs(q.astype(jnp.float32)))) == 448.0
+    rel = float(jnp.linalg.norm(rh.dequantize(q, s) - v) / jnp.linalg.norm(v))
+    assert 0.005 < rel < 0.04, rel
+    qi, _ = rh.quantize(v)
+    assert qi.dtype == jnp.int8
+
+
+@pytest.mark.parametrize("mode", rh.F8_MODES)
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("rows,nparts", [(64, 1), (128, 2)])
+def test_rh_e4m3_bits_follow_the_tree(interpret, mode, order, rows, nparts):
+    """Every core returns the host model's bits (so all 8 agree)."""
+    parts = np.array(_random_parts(rows, H, seed=rows + 9))
+    parts[:, : rows // 2, :128] *= 32.0
+    got = _run_rh(parts, order, mode, nparts)
+    want = _f8_tree_ref(parts, order, mode)
+    for i in range(N):
+        np.testing.assert_array_equal(got[i], want)
+
+
+@pytest.mark.parametrize("rows", [288, 512])
+def test_rh_e4m3_group_and_large_rows_bits(interpret, rows):
+    """32-row scale groups (288) and the top verify bucket (512)."""
+    parts = np.array(_random_parts(rows, H, seed=rows + 11))
+    parts[:, :32, :128] *= 32.0
+    got = _run_rh(parts, ORDERS[1], "e4m3", 2, q_group_min_rows=128)
+    want = _f8_tree_ref(parts, ORDERS[1], "e4m3")
+    for i in range(N):
+        np.testing.assert_array_equal(got[i], want)
+
+
+@pytest.mark.parametrize("rows", [64, 256])
+def test_rh_e4m3_precision(interpret, rows):
+    """Within the arming bound (0.05); e4m3rs below e4m3; bf16 below both."""
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    parts = _random_parts(rows, H, seed=rows + 23)
+    exact = parts.astype(np.float64).sum(0)
+    rels = {}
+    for mode in ("e4m3", "e4m3rs", "bf16"):
+        got = _run_rh(parts, ORDERS[1], mode, 2)
+        assert np.isfinite(got).all()
+        rels[mode] = np.linalg.norm(got[0] - exact) / np.linalg.norm(exact)
+    assert rels["e4m3"] < par.rh_selftest_bound("e4m3") and rels["e4m3rs"] < rels["e4m3"], rels
+    assert rels["bf16"] < rels["e4m3rs"], rels
+
+
+def test_rh_e4m3_zero_and_other_rows(interpret):
+    zeros = np.zeros((N, 64, H), np.float32)
+    assert not _run_rh(zeros, ORDERS[0], "e4m3", 2).any()
+    parts = _random_parts(96, H, seed=5)
+    np.testing.assert_array_equal(_run_rh(parts, ORDERS[1], "e4m3", 2),
+                                  _run_rh(parts, ORDERS[1], "bf16", 2))
+
+
+def test_rh_e4m3_has_no_epilogue_kernels():
+    with pytest.raises(ValueError):
+        rh._call_q(64, H, 1, True, "norm", 1e-6, wire="e4m3")
+    with pytest.raises(ValueError):
+        rh._call_q(64, H, 1, True, wire="i4")
+    x = jnp.zeros((64, H), jnp.bfloat16)
+    with pytest.raises(ValueError):
+        rh.all_reduce_add_norm(x, x, jnp.ones((H,)), jnp.zeros((1,), jnp.int32),
+                               rh.layout_table(_devices(range(N))), 1e-6, "e4m3")
+    assert "e4m3" not in rh.Q_MODES and set(rh.F8_MODES) <= set(rh.PAYLOAD_MODES)
+
+
+def test_rh_wire_knob(monkeypatch):
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE: off by default; only replaces mode
+    bf16 (RH_MODE stays the compliance value); no int8 choice; the draft and
+    the epilogue routing stay bf16 / unfused; the wire takes bf16's row
+    range on rows it does not tile and the bf16 rows knob above 384."""
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE", raising=False)
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MODE", "bf16")
+    assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE == "bf16"
+    assert par.target_rh_mode() == "bf16"
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE", "e4m3")
+    assert par.target_rh_mode() == "e4m3"
+    assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE == "bf16"
+    assert par.draft_rh_mode(par.target_rh_mode()) == "bf16"
+    for mode in ("f32", "i8"):  # only mode bf16 is replaced
+        monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MODE", mode)
+        assert par.target_rh_mode() == mode
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MODE", "bf16")
+    for bad in ("i8", "int8", "i8rs"):
+        monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE", bad)
+        with pytest.raises(ValueError):
+            par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE  # noqa: B018
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE", "e4m3")
+    tab = rh.layout_table(_devices(range(N)))
+    assert par.target_ar_quantized((None, 0, 0, 0, 0, None, tab), "e4m3")
+    assert not par.target_ar_quantized((None, 0, 0, 0, 0, None, tab), "bf16")
+    assert par.rh_selftest_bound("e4m3") == 0.05 and par.rh_selftest_bound("bf16") == 0.01
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", "384")
+    monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS", raising=False)
+    assert par._rh_max_rows("e4m3") == 384
+    assert not par.rh_extended(448, H, N, 64, par._rh_max_rows("e4m3"), "e4m3")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS", "512")
+    assert par._rh_max_rows("e4m3") == 512
+    for rows in (384, 448, 480, 512):  # 480: 32-row scale groups
+        assert par.rh_extended(rows, H, N, 64, 512, "e4m3"), rows
+    assert par.rh_extended(392, H, N, 64, 512, "e4m3")  # bf16 rows, bf16 range
+    assert not par.rh_extended(576, H, N, 64, 512, "e4m3")
+
+
+@pytest.mark.parametrize("rows,want", [(96, "rh"), (448, "rh"), (512, "rh"), (576, "psum")])
+def test_rh_wire_routing(monkeypatch, rows, want):
+    """The target op body sends the e4m3 mode to the RH kernel over 1-512 rows."""
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", "384")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS", "512")
+    calls = []
+    monkeypatch.setattr(par.rh_ar, "all_reduce",
+                        lambda x, r, t, m="f32", p=1, e=False, g=None:
+                        calls.append(("rh", m)) or x)
+    monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append(("psum", None)) or x)
+    body = par._body(N, 589824, "x", direct_rows=16,
+                     rh_tab=rh.layout_table(_devices(range(N))), rh_min_rows=64,
+                     rh_mode="e4m3", rh_max_rows=par._rh_max_rows("e4m3"))
+    body(np.zeros((rows, H), np.float32), None)
+    assert calls == [(want, "e4m3" if want == "rh" else None)]
