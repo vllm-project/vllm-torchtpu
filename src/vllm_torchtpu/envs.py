@@ -205,6 +205,8 @@ if TYPE_CHECKING:
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
+    OPENCV_FFMPEG_THREADS: str = ""
+    VLLM_TPU_ONE_PASS_VIDEO_DECODE: bool = False
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
@@ -1334,6 +1336,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MM_ENCODER_FRAME_CHUNK_PATCH_SIZE": env_nonnegative_int(
         "MM_ENCODER_FRAME_CHUNK_PATCH_SIZE", 0
     ),
+    # OpenCV's FFmpeg decoder and converter thread count. When unset, video
+    # captures open with host_parallel.threads(16); a set value wins.
+    "OPENCV_FFMPEG_THREADS": env_str("OPENCV_FFMPEG_THREADS", ""),
+    # Read an OpenCV-decoded video once when its sampled frames end at the
+    # header's last frame, before upstream's seek-to-end frame count check.
+    # Skips that seek on honest constant-rate clips, but can double the decode
+    # time of long variable-rate or over-counting clips, which are read again.
+    "VLLM_TPU_ONE_PASS_VIDEO_DECODE": env_bool("VLLM_TPU_ONE_PASS_VIDEO_DECODE"),
     # Pooling models: run LAST/CLS/MEAN embed pooling through the AOT-compiled
     # static pooler over the (token, request) bucket grid. 0 falls back to the
     # eager vLLM pooler (finished-mask gating still applies).

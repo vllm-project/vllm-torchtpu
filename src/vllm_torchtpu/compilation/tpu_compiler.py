@@ -218,6 +218,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # weight load. Any downstream shift in post-load HBM fragmentation and
     # KV block count is already hashed through cache_config.num_gpu_blocks below.
     "RUNAI_STREAMER_MEMORY_LIMIT",
+    # API-server video decode: OpenCV threads and the one-pass read.
+    "OPENCV_FFMPEG_THREADS",
+    "VLLM_TPU_ONE_PASS_VIDEO_DECODE",
     # Pipeline chunk sizing: scheduling and the extra token buckets, which
     # are keyed by shape inside the same cache.
     "TPU_PP_LONE_PROMPT_CHUNKS",
