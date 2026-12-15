@@ -37,6 +37,7 @@ from tools.rl.parity.core.schema import (
     to_bf16_bits,
 )
 from tools.rl.parity.sampler import score as sampler_backend
+from tools.rl.parity.ui import build as report
 
 TOP_K = 4
 NUM_LAYERS = 3
@@ -254,6 +255,55 @@ def _unpack(payload: bytes):
     (hlen,) = struct.unpack("<I", raw[:4])
     header = json.loads(raw[4 : 4 + hlen])
     return header, raw[4 + hlen :]
+
+
+def test_report_packs_every_run_and_mode(tmp_path):
+    dataset = _dataset(tmp_path)
+    runs = [
+        _run_dir(tmp_path, dataset, "a", 0.0),
+        _run_dir(tmp_path, dataset, "b", 0.05),
+    ]
+    header, body = _unpack(report.build_payload(dataset, runs, tokenizer=None))
+    assert [r["name"] for r in header["runs"]] == ["a", "b"]
+    arrays = header["arrays"]
+    for r in range(2):
+        for mode in ("prefill", "decode"):
+            entry = arrays[f"r{r}.{mode}.lp_s"]
+            assert entry["length"] == dataset.offsets[-1]
+            assert entry["offset"] % 8 == 0
+    lp = np.frombuffer(
+        body,
+        dtype="<f4",
+        count=arrays["r1.prefill.lp_s"]["length"],
+        offset=arrays["r1.prefill.lp_s"]["offset"],
+    )
+    assert math.isnan(lp[0])
+    worst = header["runs"][1]["modes"]["prefill"]["worst"]
+    assert worst[0]["lp_s"] - worst[0]["lp_t"] == pytest.approx(0.05, rel=1e-3)
+    worst_output = header["runs"][1]["modes"]["prefill"]["worst_output"]
+    assert worst_output and all(dataset.loss_mask[w["flat"]] for w in worst_output)
+
+
+def test_report_main_writes_html(tmp_path):
+    dataset = _dataset(tmp_path)
+    run = _run_dir(tmp_path, dataset, "a", 0.01)
+    out = tmp_path / "report.html"
+    assert (
+        report.main(
+            [
+                "--dataset",
+                str(dataset_path(tmp_path)),
+                "--run",
+                str(run),
+                "--out",
+                str(out),
+                "--no-tokenizer",
+            ]
+        )
+        == 0
+    )
+    html = out.read_text()
+    assert "__PAYLOAD__" not in html and "DecompressionStream" in html
 
 
 def test_entropy_buckets_split_output_tokens(tmp_path):

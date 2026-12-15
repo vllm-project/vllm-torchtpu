@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<!--
+Copyright 2026 Google LLC
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RL logprob parity report</title>
+<style>
+__STYLES__
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="titlebar">
+    <h1>RL logprob parity · sampler vs trainer</h1>
+    <span class="sub" id="sub">Loading…</span>
+  </div>
+  <div class="toolbar">
+    <div class="ctl" id="ctlDist" hidden><span>Distribution<i class="i" data-tip="Rollouts sample with top-k: the sampler only ever draws from each position's k most likely tokens, renormalized. 'Top-k' compares those truncated, renormalized distributions (what the RL importance ratio sees); 'Full softmax' compares the untruncated distributions.">?</i></span><div class="seg" id="segDist"></div></div>
+    <div class="ctl"><span>Tokens<i class="i" data-tip="OUTPUT: tokens the policy generated (trained on, loss_mask = 1). PROMPT / env: prompt, tool and environment tokens (not trained on, but they condition the policy). Sequence metrics and error breakdowns always use OUTPUT tokens.">?</i></span><div class="seg" id="segTokens"></div></div>
+    <div class="ctl" id="ctlBase" hidden><span>Sampler scoring</span><div class="seg" id="segBase"></div></div>
+    <div class="ctl" id="ctlBaseline" hidden><span>Baseline<i class="i" data-tip="Optional reference run for relative multipliers (green ≤ 1.25×, amber ≤ 2×, red > 2×). Pick None to view absolute metrics only.">?</i></span><select id="baselineSel"></select></div>
+    <div class="spacer"></div>
+    <button class="ghost" id="themeBtn" title="Toggle light / dark">◐ Theme</button>
+  </div>
+  <div class="runbar" id="runBar" hidden></div>
+  <nav class="tabs" id="nav"></nav>
+</header>
+<main>
+  <div id="loading">Loading report data…</div>
+  <div class="note" id="distNote"></div>
+  <section class="tab" id="overview"></section>
+  <section class="tab" id="tokens"></section>
+  <section class="tab" id="sequences"></section>
+  <section class="tab" id="routing"></section>
+  <section class="tab" id="hidden"></section>
+  <section class="tab" id="explorer">
+    <div class="card">
+      <div class="card-head"><div>
+        <h2>Token explorer</h2>
+        <p class="desc">Every token of one trajectory, colored by how much the sampler and trainer disagree on it. Hover a token for its
+          logprobs; click the strip plot to jump. Pick a second run to compare side by side.</p>
+      </div></div>
+      <div class="xctl">
+        <label>Run A <select id="runA"></select></label>
+        <label>Run B <select id="runB"></select></label>
+        <label>Trajectory <select id="traj" style="max-width:460px"></select></label>
+        <label>Color by <select id="colorBy"></select></label>
+        <label id="clipWrap">Clip ± <input id="clip" type="number" value="0.5" step="0.05" min="0.01" style="width:64px"> nats</label>
+        <label><input id="dimPrompt" type="checkbox" checked> Dim prompt / env tokens</label>
+      </div>
+      <div class="legend" id="xLegend"></div>
+      <canvas id="posPlot" class="chart"></canvas>
+      <div class="pager"><button class="ghost" id="prev">◀ Prev</button><span id="pageInfo" class="num"></span><button class="ghost" id="next">Next ▶</button></div>
+      <div id="lanes" class="lanes"></div>
+    </div>
+  </section>
+  <section class="tab" id="worst"></section>
+  <section class="tab" id="metrics"></section>
+  <section class="tab" id="glossary"></section>
+</main>
+<div id="tip"></div>
+<script id="payload" type="application/octet-stream" data-src="__PAYLOAD_SRC__">__PAYLOAD__</script>
+<script>
+__SCRIPT__
+</script>
+</body>
+</html>
