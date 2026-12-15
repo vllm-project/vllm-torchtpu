@@ -286,7 +286,7 @@ if [ "$_model_rc" -eq 3 ]; then
     log "FATAL: --model '$MODEL_ARG' is not served by $(ix_server_url)"
     exit 1
 elif [ "$_model_rc" -ne 0 ]; then
-    log "FATAL: cannot parse /v1/models from $(ix_server_url)"
+    log "FATAL: cannot read /v1/models from $(ix_server_url)"
     exit 1
 fi
 IFS=$'\t' read -r MODEL _served_ctx <<< "$_model_info"

@@ -890,8 +890,13 @@ JSON
     )
 
 
-def test_agentx_eval_client_preserves_openai_api_key_for_auth_gateway(
-    tmp_path, make_gateway
+@pytest.mark.parametrize(
+    "caller_key",
+    ["gw-secret-key", "  gw-secret-key\n"],
+    ids=["plain", "padded_with_whitespace"],
+)
+def test_agentx_eval_client_keeps_run_eval_key_empty_while_gateway_auth_works(
+    tmp_path, make_gateway, caller_key
 ):
     secret = "gw-secret-key"
     endpoint = _make_eval_gateway(
@@ -900,7 +905,7 @@ def test_agentx_eval_client_preserves_openai_api_key_for_auth_gateway(
         model_id="moonshotai/Kimi-K3",
         required_api_key=secret,
     )
-    ix, scratch_args, env = _client_env(tmp_path, OPENAI_API_KEY=secret)
+    ix, scratch_args, env = _client_env(tmp_path, OPENAI_API_KEY=caller_key)
     # InferenceX's runtime_settings.sh resets OPENAI_API_KEY=EMPTY. Keep that
     # placeholder in run_eval so set -x never logs the gateway secret while
     # sweep_lib.sh probes, endpoint_url.py, and loopback_forwarder.py still
@@ -1211,7 +1216,7 @@ def test_agentx_eval_client_fails_on_malformed_models_json(tmp_path, make_gatewa
         timeout=15,
     )
     assert proc.returncode == 1
-    assert "FATAL: cannot parse /v1/models" in proc.stdout
+    assert "FATAL: cannot read /v1/models" in proc.stdout
 
 
 def test_forwarder_returns_502_when_upstream_is_unreachable(make_forwarder):
