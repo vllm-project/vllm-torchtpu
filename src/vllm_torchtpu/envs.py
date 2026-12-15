@@ -125,6 +125,7 @@ if TYPE_CHECKING:
     TPU_MOE_EPLB_WINDOW_STEPS: int = 16
     TPU_MOE_EPLB_MIN_GAIN: float = 0.005
     TPU_MOE_EPLB_MOVER_STEP_BUDGET_MB: int = 256
+    TPU_MOE_EPLB_MOVER_HOST_IMAGE: bool = True
     MOE_FUSED_EP_PUSH_SC_PREPUSH: int = 2
     MOE_FUSED_EP_PUSH_TC_EXCHANGE: bool = False
     MOE_FUSED_EP_PUSH_TAIL_BARRIER: bool = False
@@ -1053,6 +1054,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_EPLB_MOVER_STEP_BUDGET_MB": env_nonnegative_int(
         "TPU_MOE_EPLB_MOVER_STEP_BUDGET_MB", 256
     ),
+    # Keep a pinned host copy of every placed expert tensor, made once when the
+    # mover starts, so moves read their source slabs from host memory instead
+    # of the device. It costs the placed experts' bytes in host memory per
+    # rank (39 GB per rank on a DeepSeek-V4.1 EP8 prefill server). 0 copies only
+    # the moved slots from the device, paced by the step budget above.
+    "TPU_MOE_EPLB_MOVER_HOST_IMAGE": env_bool("TPU_MOE_EPLB_MOVER_HOST_IMAGE", True),
     # MoE router top-k implementation: "rowmax" (default) is the sort-free
     # k-pass selection, "sort" is torch.topk, kept as an escape hatch.
     "TPU_MOE_ROUTER_TOPK": env_with_choices(
