@@ -86,11 +86,12 @@ uploads the TPU lanes (`tests`, `integration`, `verify`, plus `perf` with
 `run-perf-eval` or `run-full-ci`) only after every stage-0 step (the image
 builds, the CPU checks and the test wheels) passes.
 
-A PR build (a push, `/ci run` or `/ci precheck`) stops early: as soon as one
-step fails, Buildkite cancels its other steps, running or still waiting
-(`cancel_on_build_failing`), and each unit-test shard stops at its first
-failing test (`pytest -x`). So it shows the first failure, not all of them. A
-PR build that runs the nightly suite (`run-full-ci`) or names `tpu-all` or
+A PR build (a push, `/ci run` or `/ci precheck`) and a merge-queue build stop
+early: as soon as one step fails, Buildkite cancels its other steps, running or
+still waiting (`cancel_on_build_failing`), and each unit-test shard stops at its
+first failing test (`pytest -x`). So they show the first failure, not all of
+them. A build that runs the nightly suite (`run-full-ci`, `/ci merge
+nightly-suite`, every `releases/*` queue build) or names `tpu-all` or
 `tpu-v6e`, and every other kind of build, runs every test. Retrying a failed
 stage-0 step in Buildkite releases the `wait` once the retry passes and runs
 the uploader step. On a PR build that is not enough: the failure also
@@ -226,7 +227,12 @@ exclusive (`bootstrap.py` fails the build if more than one is set; `ready` and
 
 GitHub merge-queue builds (`BUILDKITE_MERGE_QUEUE_BASE_BRANCH`) and `/ci run`
 builds (`CI_RUN_TPU=1`, with optional `CI_EXTRAS=perf-eval,nightly-suite`) use
-the same two-stage PR suites; merge-queue builds run at `post-merge` priority
+the same PR suites. A merge-queue build that stops early (above) runs all of
+its suite's lanes in one stage, as a post-merge build does, so the TPU lanes
+start with the CPU checks instead of after them: the queue's check timeout
+(360 minutes at most) covers the whole build, and the PR's own build already
+ran the CPU checks. A nightly-suite queue build keeps the two stages.
+Merge-queue builds run at `post-merge` priority
 (11, uncapped), read optional `perf-eval`, `nightly-suite`, or `precheck-only`
 extras from the PR's `/ci merge` bot marker bound to the PR head SHA (and
 fail if they can't read it), and always run the `pr+nightly-suite` gate on

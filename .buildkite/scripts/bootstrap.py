@@ -1839,10 +1839,29 @@ def run_bootstrap(
     # is no build-level input: CI_SUITE=functional/performance are the ways to
     # ask for one without the other.
     heavy_perf = nightly if suite.heavy_perf is None else suite.heavy_perf
+    # PR builds (a push, `/ci run` or `/ci precheck`) and merge-queue builds fail
+    # fast. Post-merge, canary and nightly-suite builds need every failure, as
+    # does a TPU generation extra (v6e steps may fail).
+    fail_fast = (
+        (ctx.is_pr or ctx.is_ci_command or ctx.is_merge_queue)
+        and not nightly
+        and not ctx.extras & set(tpu_generations.TPU_GENERATION_EXTRAS)
+    )
+    # A fail-fast queue build runs every lane in one stage, as post-merge builds
+    # do, rather than holding TPU until the CPU checks pass: the queue's check
+    # timeout (360 min at most) covers the whole build, the PR's own build
+    # already ran the CPU checks, and failing fast still ends the build at the
+    # first CPU failure. A nightly-suite queue build keeps the CPU gate.
+    queue_one_stage = ctx.is_merge_queue and fail_fast and len(suite.stages) > 1
     nightly_tag = " [NIGHTLY=1]" if nightly else ""
     if heavy_perf != nightly:
         nightly_tag += " [heavy perf]" if heavy_perf else " [no heavy perf]"
     suite_note = f"CI suite: {suite.name}{nightly_tag}: {suite.about}"
+    if queue_one_stage:
+        suite_note += (
+            " (merge queue: CPU and TPU start together; the build stops at the"
+            " first failure)"
+        )
     print(f"--- :pipeline: Suite {suite.name}{nightly_tag} (priority {job_priority})")
     print(suite_note)
     _agent(
@@ -1897,14 +1916,6 @@ def run_bootstrap(
     # from CI_EXTRAS, so it gets the extras resolved above: a merge-queue
     # build's come from its /ci merge marker, never from CI_EXTRAS.
     child_env["CI_EXTRAS"] = ",".join(sorted(ctx.extras & _VALID_CI_EXTRAS))
-    # Only a PR build (a push, `/ci run` or `/ci precheck`) fails fast.
-    # Merge-queue, post-merge, canary and nightly-suite builds need every
-    # failure, as does a TPU generation extra (v6e steps may fail).
-    fail_fast = (
-        (ctx.is_pr or ctx.is_ci_command)
-        and not nightly
-        and not ctx.extras & set(tpu_generations.TPU_GENERATION_EXTRAS)
-    )
     # Key the concurrency group on the commit author's email: every webhook
     # build carries it, whereas BUILDKITE_BUILD_CREATOR_EMAIL is missing when
     # the GitHub account is not linked to a Buildkite user.
@@ -1919,6 +1930,8 @@ def run_bootstrap(
 
     # 6. Upload stage 0 (multi-stage suites chain later stages via upload-stages).
     stages = suite.stages
+    if queue_one_stage:
+        stages = (tuple(lane for stage in stages for lane in stage),)
     if ctx.runs_precommit:
         stages = (("precommit", *stages[0]), *stages[1:])
     # A Nightly of main records which code its tests and integration steps run.

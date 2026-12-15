@@ -2469,7 +2469,7 @@ class TestBootstrapUnits(unittest.TestCase):
 
         # Merge queue on main: priority 11 (post-merge), ignores PR labels and
         # CI_PR_PUSH_CPU_ONLY, diffs against BUILDKITE_MERGE_QUEUE_BASE_COMMIT, and
-        # runs 2-stage pr suite uncapped.
+        # runs the pr suite's lanes in one stage, failing fast, uncapped.
         mq_main = self._run_bootstrap(
             {
                 "BUILDKITE_BRANCH": "gh-readonly-queue/main/pr-42-deadbeef",
@@ -2494,14 +2494,28 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn(("JOB_PRIORITY", "11"), mq_main.meta)
         self.assertIn(("WORKLOAD_PRIORITY", "post-merge"), mq_main.meta)
         self.assertTrue(mq_main.annotations[0][2].startswith("CI suite: pr: "))
-        mq_main_stage1 = self._run_next_stage(mq_main)
-        self.assertEqual(
-            [u[0] for u in mq_main_stage1.uploads],
-            ["verify", *_INTEGRATION, *_TESTS],
+        self.assertIn(
+            "(merge queue: CPU and TPU start together; the build stops at the first "
+            "failure)",
+            mq_main.annotations[0][2],
         )
-        for _, content, _ in mq_main_stage1.uploads:
+        # One stage: the TPU lanes go up with the CPU checks, with no stage-1
+        # uploader, and every step is cancelled once the build fails.
+        self.assertEqual(
+            [u[0] for u in mq_main.uploads],
+            [
+                "verify",
+                *_INTEGRATION,
+                *_TESTS,
+                "build_wheels",
+                "cpu",
+                "build",
+                "precommit",
+            ],
+        )
+        for _, content, _ in mq_main.uploads:
             self.assertNotIn("tpu-pr/", content)
-        self._assert_no_fail_fast([*mq_main.uploads, *mq_main_stage1.uploads])
+        self._assert_fails_fast(mq_main.uploads)
 
         # Merge queue on releases/vX.Y.Z always runs pr+nightly-suite [NIGHTLY=1]
         # and does not query GitHub comments for /ci merge extras.
@@ -2574,7 +2588,15 @@ class TestBootstrapUnits(unittest.TestCase):
                 )
                 self.assertEqual(
                     [u[0] for u in mq_fail_open.uploads],
-                    ["upload_stages", "build_wheels", "cpu", "build", "precommit"],
+                    [
+                        "verify",
+                        *_INTEGRATION,
+                        *_TESTS,
+                        "build_wheels",
+                        "cpu",
+                        "build",
+                        "precommit",
+                    ],
                 )
 
         # An unreadable /ci merge marker (API failure or >5000 comments) is retried,
@@ -2612,6 +2634,12 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertTrue(
             mq_retry.annotations[0][2].startswith("CI suite: pr+perf-eval: ")
         )
+        # A perf-eval queue build also runs in one stage, perf lane included,
+        # and fails fast.
+        mq_retry_lanes = [u[0] for u in mq_retry.uploads]
+        self.assertNotIn("upload_stages", mq_retry_lanes)
+        self.assertTrue(set(_PERF) <= set(mq_retry_lanes))
+        self._assert_fails_fast(mq_retry.uploads)
 
         # Docs-only merge-queue build posts docs-only info annotation and skips upload.
         mq_docs = self._run_bootstrap(
@@ -3026,7 +3054,10 @@ class TestBootstrapUnits(unittest.TestCase):
                 files=[script],
             )
             self.assertNotIn("diff-aware", dict(mq.meta), base)
-            self.assertEqual(skipped_keys(self._run_next_stage(mq)), {}, base)
+            # A main queue build runs in one stage; a release queue build runs
+            # the nightly suite, which keeps the CPU gate.
+            tpu_stage = mq if base == "main" else self._run_next_stage(mq)
+            self.assertEqual(skipped_keys(tpu_stage), {}, base)
         # Nor does a PR build with NIGHTLY=1 set on it, or one that tests
         # another vLLM commit or a canary wheel.
         for extra in (
@@ -3212,7 +3243,9 @@ class TestBootstrapUnits(unittest.TestCase):
                                 item.pop("concurrency_method", None)
                                 item.pop("cancel_on_build_failing", None)
                 normalized.append((lane, doc))
-            return normalized
+            # By lane name: a queue build uploads every lane in one stage, a PR
+            # build in two, so the upload order differs but the lanes must not.
+            return sorted(normalized, key=lambda item: item[0])
 
         author = {"BUILDKITE_BUILD_AUTHOR_EMAIL": "Alice@Example.com"}
         mq_base = {
@@ -3332,7 +3365,8 @@ class TestBootstrapUnits(unittest.TestCase):
                         labels=gh_labels,
                         mq_marker=(mq_extras, "alice" if mq_extras else "", None),
                     )
-                    s1 = self._run_next_stage(s0) if len(suite.stages) > 1 else None
+                    chained = s0.uploads and s0.uploads[0][0] == "upload_stages"
+                    s1 = self._run_next_stage(s0) if chained else None
                     lanes = _normalize_lane_uploads(s0, s1)
                     if baseline_lanes is None:
                         baseline_lanes = lanes
@@ -3812,7 +3846,7 @@ class TestBootstrapUnits(unittest.TestCase):
                     self.assertEqual(refused.uploads, [])
         # Nor would a failing one block the merge queue: a queue build takes
         # its extras from the /ci merge marker, so CI_EXTRAS does not reach its
-        # per-generation lanes, which go up for v7x alone.
+        # per-generation lanes, which go up for v7x alone (in its one stage).
         for extra in gens.TPU_GENERATION_EXTRAS:
             with self.subTest(extra=extra, build="merge-queue"):
                 rec = self._run_bootstrap(
@@ -3825,7 +3859,6 @@ class TestBootstrapUnits(unittest.TestCase):
                 self.assertNotIn(
                     "ci-tpu-generations", [c for _, c, _ in rec.annotations]
                 )
-                rec = self._run_next_stage(rec)
                 uploads = [u[0] for u in rec.uploads]
                 self.assertIn("tests:v7x", uploads)
                 self.assertEqual([u for u in uploads if u.endswith(":v6e")], [])
