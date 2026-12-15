@@ -25,9 +25,9 @@ import struct
 import numpy as np
 import pytest
 
-from tools.rl_parity.analysis import compare
-from tools.rl_parity.core import config
-from tools.rl_parity.core.schema import (
+from tools.rl.parity.analysis import compare
+from tools.rl.parity.core import config
+from tools.rl.parity.core.schema import (
     HiddenFile,
     ScoreFile,
     Trajectory,
@@ -40,8 +40,8 @@ from tools.rl_parity.core.schema import (
     select_hidden_positions,
     to_bf16_bits,
 )
-from tools.rl_parity.sampler import score as sampler_backend
-from tools.rl_parity.ui import build as report
+from tools.rl.parity.sampler import score as sampler_backend
+from tools.rl.parity.ui import build as report
 
 TOP_K = 4
 NUM_LAYERS = 3
@@ -360,7 +360,7 @@ def test_compare_adds_topk_modes(tmp_path):
 
 
 def test_maxtext_rows_and_steps():
-    from tools.rl_parity.trainers.maxtext import score as tm
+    from tools.rl.parity.trainers.maxtext import score as tm
 
     assert tm.row_length([10, 4097], {}) == 2 * tm.PAD_MULTIPLE
     assert tm.row_length([10, 4097], {"row_length": 65536}) == 65536
@@ -374,7 +374,7 @@ def test_maxtext_rows_and_steps():
 
 
 def test_maxtext_pyconfig_argv_rejects_derived_keys():
-    from tools.rl_parity.trainers.maxtext import score as tm
+    from tools.rl.parity.trainers.maxtext import score as tm
 
     recipe = {"weights": {"path": "/ckpt"}, "overrides": ["scan_layers=false"]}
     argv = tm.pyconfig_argv(recipe, "base.yml", 8192, 4, 8, "/out")
@@ -388,7 +388,7 @@ def test_maxtext_pyconfig_argv_rejects_derived_keys():
 
 
 def test_maxtext_merge_shifts_rows_by_one(tmp_path):
-    from tools.rl_parity.trainers.maxtext import score as tm
+    from tools.rl.parity.trainers.maxtext import score as tm
 
     dataset = _dataset(tmp_path, lengths=(5, 7), prompt_len=2)
     results = {}
@@ -603,7 +603,7 @@ def test_cache_summary():
 
 
 def test_metric_definitions_documented():
-    from tools.rl_parity.analysis.metrics import METRIC_DEFINITIONS
+    from tools.rl.parity.analysis.metrics import METRIC_DEFINITIONS
 
     ids = [m.id for m in METRIC_DEFINITIONS]
     assert "sequence.is_oob_ratio" in ids
@@ -613,7 +613,7 @@ def test_metric_definitions_documented():
 
 
 def test_registry_resolves_canonical_suite_and_verifies_sha(tmp_path):
-    from tools.rl_parity.datasets.registry import (
+    from tools.rl.parity.datasets.registry import (
         file_sha256,
         resolve_dataset,
         resolve_suite,
@@ -641,8 +641,8 @@ def test_registry_resolves_canonical_suite_and_verifies_sha(tmp_path):
 
 
 def test_run_store_roundtrip_and_cli_list(tmp_path, capsys):
-    from tools.rl_parity import cli
-    from tools.rl_parity.core.store import RunStore
+    from tools.rl.parity import cli
+    from tools.rl.parity.core.store import RunStore
 
     ds = _dataset(tmp_path)
     ds_path = tmp_path / "ds.jsonl"

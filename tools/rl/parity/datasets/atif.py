@@ -20,7 +20,7 @@ turn. Agent steps carry the sampled `assistant_tokens` and their
 Concatenating them in step order reproduces the exact token stream the
 sampler saw, so no detokenize/retokenize round trip is involved.
 
-    python -m tools.rl_parity.atif_dataset --store /data/store \
+    python -m tools.rl.parity.atif_dataset --store /data/store \
         --num 32 --max-tokens 61440 --max-policy-version 0 \
         --tokenizer Qwen/Qwen3.5-35B-A3B --out dataset.jsonl
 
@@ -34,7 +34,7 @@ import json
 import pathlib
 import sys
 
-from tools.rl_parity.core.schema import Trajectory, save_dataset
+from tools.rl.parity.core.schema import Trajectory, save_dataset
 
 EXT = "_tunix_extensions"
 

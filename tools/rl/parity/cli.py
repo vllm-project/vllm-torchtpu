@@ -13,12 +13,12 @@
 # limitations under the License.
 """Unified CLI for the RL logprob parity harness.
 
-python -m tools.rl_parity list [--store ...] [--dataset ...]
-python -m tools.rl_parity dataset --prompts aime_hmmt_3turn_v1 --recipe ... --out ...
-python -m tools.rl_parity atif --store ... --out ...
-python -m tools.rl_parity run --sampler ... --trainer ... --dataset ... --out ...
-python -m tools.rl_parity compare --dataset ... --run-dir ...
-python -m tools.rl_parity report --dataset ... --run ... --out report.html
+python -m tools.rl.parity list [--store ...] [--dataset ...]
+python -m tools.rl.parity dataset --prompts aime_hmmt_3turn_v1 --recipe ... --out ...
+python -m tools.rl.parity atif --store ... --out ...
+python -m tools.rl.parity run --sampler ... --trainer ... --dataset ... --out ...
+python -m tools.rl.parity compare --dataset ... --run-dir ...
+python -m tools.rl.parity report --dataset ... --run ... --out report.html
 """
 
 import argparse
@@ -26,14 +26,14 @@ import os
 import pathlib
 import sys
 
-from tools.rl_parity import run as run_mod
-from tools.rl_parity.analysis import compare as compare_mod
-from tools.rl_parity.core.store import ENV_VAR as STORE_ENV
-from tools.rl_parity.core.store import RunStore
-from tools.rl_parity.datasets import atif as atif_mod
-from tools.rl_parity.datasets import builder as builder_mod
-from tools.rl_parity.datasets.registry import load_registry
-from tools.rl_parity.ui import build as report_mod
+from tools.rl.parity import run as run_mod
+from tools.rl.parity.analysis import compare as compare_mod
+from tools.rl.parity.core.store import ENV_VAR as STORE_ENV
+from tools.rl.parity.core.store import RunStore
+from tools.rl.parity.datasets import atif as atif_mod
+from tools.rl.parity.datasets import builder as builder_mod
+from tools.rl.parity.datasets.registry import load_registry
+from tools.rl.parity.ui import build as report_mod
 
 
 def _cmd_list(argv: list[str]) -> int:

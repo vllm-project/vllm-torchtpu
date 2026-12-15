@@ -35,10 +35,10 @@ import sys
 
 import yaml
 
-from tools.rl_parity.core.config import apply_overrides
-from tools.rl_parity.core.schema import Trajectory, save_dataset
-from tools.rl_parity.datasets.registry import resolve_suite
-from tools.rl_parity.sampler.score import build_llm
+from tools.rl.parity.core.config import apply_overrides
+from tools.rl.parity.core.schema import Trajectory, save_dataset
+from tools.rl.parity.datasets.registry import resolve_suite
+from tools.rl.parity.sampler.score import build_llm
 
 CHATML_FOLLOWUP = "\n<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n"
 # Qwen3 / Qwen3.5 thinking models open every assistant turn with "<think>\n".

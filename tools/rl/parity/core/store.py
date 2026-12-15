@@ -40,7 +40,7 @@ import shutil
 import subprocess
 from typing import Any
 
-from tools.rl_parity.core.schema import (
+from tools.rl.parity.core.schema import (
     hidden_file_name,
     load_dataset,
     score_file_name,

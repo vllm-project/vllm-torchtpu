@@ -61,7 +61,7 @@ from typing import Any
 
 import numpy as np
 
-from tools.rl_parity.core.schema import (
+from tools.rl.parity.core.schema import (
     Dataset,
     HiddenFile,
     ScoreFile,
@@ -94,7 +94,7 @@ def build_llm(
     if routed_experts:
         engine_args["enable_return_routed_experts"] = True
     if hidden is not None:
-        from tools.rl_parity.sampler import hidden_capture
+        from tools.rl.parity.sampler import hidden_capture
 
         # Read by the workers, which inherit this environment.
         os.environ[hidden_capture.SUBLAYERS_ENV] = str(

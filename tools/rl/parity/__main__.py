@@ -11,11 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Entry point for `python -m tools.rl_parity <subcommand>`."""
+"""Entry point for `python -m tools.rl.parity <subcommand>`."""
 
 import sys
 
-from tools.rl_parity.cli import main
+from tools.rl.parity.cli import main
 
 if __name__ == "__main__":
     sys.exit(main())

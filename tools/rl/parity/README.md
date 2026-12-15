@@ -18,8 +18,8 @@ environment), so vLLM and the trainer never share the TPU or a dependency set.
 ## Package layout
 
 ```text
-tools/rl_parity/
-├── cli.py / __main__.py        # Unified CLI: `python -m tools.rl_parity <cmd>`
+tools/rl/parity/
+├── cli.py / __main__.py        # Unified CLI: `python -m tools.rl.parity <cmd>`
 ├── run.py                      # End-to-end stage runner
 ├── core/
 │   ├── schema.py               # Dataset, ScoreFile, HiddenFile dataclasses & IO
@@ -56,16 +56,16 @@ the exact same prompts:
 
 ```bash
 # List available prompt suites, registered datasets, and stored runs
-python -m tools.rl_parity list [--store gs://<bucket>/rl_parity]
+python -m tools.rl.parity list [--store gs://<bucket>/rl_parity]
 
 # Generate an on-policy 3-turn self-correction dataset from the canonical suite
-python -m tools.rl_parity dataset \
+python -m tools.rl.parity dataset \
   --prompts aime_hmmt_3turn_v1 \
-  --recipe tools/rl_parity/recipes/sampler/qwen3_5_35b_bf16.yaml \
+  --recipe tools/rl/parity/recipes/sampler/qwen3_5_35b_bf16.yaml \
   --out dataset.jsonl
 
 # Or convert recorded multi-turn ATIF rollouts directly (no retokenization)
-python -m tools.rl_parity atif \
+python -m tools.rl.parity atif \
   --store /path/to/atif_store --num 32 --max-tokens 61440 \
   --max-policy-version 0 --tokenizer Qwen/Qwen3.5-35B-A3B --out dataset.jsonl
 ```
@@ -78,15 +78,15 @@ without committing internal bucket paths to git.
 
 ```bash
 # Score trainer once (reference), then compare any number of sampler recipes against it
-python -m tools.rl_parity run \
+python -m tools.rl.parity run \
   --stages trainer \
-  --trainer tools/rl_parity/recipes/trainer/qwen3_5_35b_torchtitan_bf16.yaml \
+  --trainer tools/rl/parity/recipes/trainer/qwen3_5_35b_torchtitan_bf16.yaml \
   --dataset dataset.jsonl --out runs/trainer_ref \
   --trainer-python /opt/torchtitan-venv/bin/python
 
-python -m tools.rl_parity run \
+python -m tools.rl.parity run \
   --stages sampler,compare,report \
-  --sampler tools/rl_parity/recipes/sampler/qwen3_5_35b_fp8_routed.yaml \
+  --sampler tools/rl/parity/recipes/sampler/qwen3_5_35b_fp8_routed.yaml \
   --reference runs/trainer_ref \
   --dataset dataset.jsonl --out runs/fp8_routed \
   --top-k 20 --control runs/bf16 --gate "prefill.output.abs_p999<=2x"
@@ -116,11 +116,11 @@ share datasets, trainer references, and sampler runs keyed by `dataset_sha256`:
 Build a multi-run comparison report from local run dirs or directly from a store:
 
 ```bash
-python -m tools.rl_parity report --dataset dataset.jsonl \
+python -m tools.rl.parity report --dataset dataset.jsonl \
   --run runs/bf16 --run runs/fp8_routed --run runs/fp8_full --out report.html
 
 # Or pull every run for a dataset from a shared store:
-python -m tools.rl_parity report --dataset dataset.jsonl \
+python -m tools.rl.parity report --dataset dataset.jsonl \
   --store "$RL_PARITY_STORE" --all-runs --out report.html
 ```
 
@@ -156,5 +156,5 @@ FP8 sampler recipes quantize on load from the bf16 checkpoint via
 ## Unit tests
 
 ```bash
-pytest --noconftest tests/tools/rl_parity -p no:cacheprovider
+pytest --noconftest tests/tools/rl/parity -p no:cacheprovider
 ```

@@ -17,7 +17,7 @@ scores its packed rows.
 Runs in its own JAX environment (MaxText is not a vllm-torchtpu dependency),
 one process per host:
 
-    python -m tools.rl_parity.trainers.maxtext.score \\
+    python -m tools.rl.parity.trainers.maxtext.score \\
         --recipe run/recipes/trainer.json --dataset ds.jsonl --out-dir run
 
 Recipe keys:
@@ -56,7 +56,7 @@ from typing import Any
 
 import numpy as np
 
-from tools.rl_parity.core.schema import (
+from tools.rl.parity.core.schema import (
     Dataset,
     ScoreFile,
     load_dataset,

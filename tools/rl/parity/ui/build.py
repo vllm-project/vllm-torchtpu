@@ -19,7 +19,7 @@ the browser's DecompressionStream. Up to INLINE_LIMIT the blob is
 base64-embedded, so the page opens from disk with no server; larger blobs
 are written next to the page as `<out>.bin` and fetched over HTTP.
 
-    python -m tools.rl_parity.report --dataset ds.jsonl \
+    python -m tools.rl.parity.report --dataset ds.jsonl \
         --run runs/fp8_shared --run runs/bf16_shared --out report.html
 """
 
@@ -34,14 +34,14 @@ import sys
 
 import numpy as np
 
-from tools.rl_parity.analysis.compare import (
+from tools.rl.parity.analysis.compare import (
     ROUTER_ABSENT,
     distribution_variants,
     load_scores,
 )
-from tools.rl_parity.core.schema import Dataset, ScoreFile, load_dataset
-from tools.rl_parity.core.store import RunStore
-from tools.rl_parity.datasets.registry import resolve_dataset
+from tools.rl.parity.core.schema import Dataset, ScoreFile, load_dataset
+from tools.rl.parity.core.store import RunStore
+from tools.rl.parity.datasets.registry import resolve_dataset
 
 ASSETS = pathlib.Path(__file__).with_name("assets")
 NUM_WORST = 200

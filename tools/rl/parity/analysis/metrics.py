@@ -88,7 +88,7 @@ import dataclasses
 
 import numpy as np
 
-from tools.rl_parity.core.schema import Dataset, HiddenFile, ScoreFile
+from tools.rl.parity.core.schema import Dataset, HiddenFile, ScoreFile
 
 NUM_POSITION_BUCKETS = 8
 # Sampler-confidence buckets on logp_sampler: < -1, < -0.1, < -0.01, >= -0.01.

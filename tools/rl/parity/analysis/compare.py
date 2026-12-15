@@ -13,7 +13,7 @@
 # limitations under the License.
 """Run comparison, regression gates, and CLI entry point.
 
-Metric definitions and computations live in `tools.rl_parity.analysis.metrics`.
+Metric definitions and computations live in `tools.rl.parity.analysis.metrics`.
 """
 
 import argparse
@@ -26,7 +26,7 @@ import sys
 
 import numpy as np
 
-from tools.rl_parity.analysis.metrics import (
+from tools.rl.parity.analysis.metrics import (
     ROUTER_ABSENT,
     Band,
     diagnostic_buckets,
@@ -37,7 +37,7 @@ from tools.rl_parity.analysis.metrics import (
     token_metrics,
     topk_renormalize,
 )
-from tools.rl_parity.core.schema import (
+from tools.rl.parity.core.schema import (
     Dataset,
     HiddenFile,
     ScoreFile,

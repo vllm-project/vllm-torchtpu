@@ -14,9 +14,9 @@
 """One command: score a dataset with a sampler and a trainer recipe, compare,
 and write the report.
 
-    python -m tools.rl_parity.run \
-        --sampler tools/rl_parity/recipes/sampler/qwen3_5_35b_fp8_moe.yaml \
-        --trainer tools/rl_parity/recipes/trainer/qwen3_5_35b_torchtitan_bf16.yaml \
+    python -m tools.rl.parity.run \
+        --sampler tools/rl/parity/recipes/sampler/qwen3_5_35b_fp8_moe.yaml \
+        --trainer tools/rl/parity/recipes/trainer/qwen3_5_35b_torchtitan_bf16.yaml \
         --dataset ds.jsonl --out runs/fp8_moe [--control runs/bf16] \
         [--gate prefill.output.abs_p999<=2x] [--set sampler.env.FOO=1]
 
@@ -36,29 +36,29 @@ import signal
 import subprocess
 import sys
 
-from tools.rl_parity.analysis import compare
-from tools.rl_parity.core.config import (
+from tools.rl.parity.analysis import compare
+from tools.rl.parity.core.config import (
     SIDES,
     apply_overrides,
     load_recipe,
     write_manifest,
 )
-from tools.rl_parity.core.schema import (
+from tools.rl.parity.core.schema import (
     hidden_file_name,
     load_dataset,
     score_file_name,
 )
-from tools.rl_parity.datasets.registry import resolve_dataset
-from tools.rl_parity.ui import build as report
+from tools.rl.parity.datasets.registry import resolve_dataset
+from tools.rl.parity.ui import build as report
 
 STAGES = ("sampler", "trainer", "compare", "report")
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 
 def _command(side: str, recipe: dict, python: str) -> list[str]:
     backend = recipe["backend"]
     if backend == "vllm_torchtpu":
-        return [python, "-m", "tools.rl_parity.sampler.score"]
+        return [python, "-m", "tools.rl.parity.sampler.score"]
     if backend == "torchtitan":
         nproc = str(recipe.get("nproc_per_node", 8))
         return [
@@ -67,10 +67,10 @@ def _command(side: str, recipe: dict, python: str) -> list[str]:
             "torch.distributed.run",
             f"--nproc_per_node={nproc}",
             "-m",
-            "tools.rl_parity.trainers.torchtitan.score",
+            "tools.rl.parity.trainers.torchtitan.score",
         ]
     if backend == "maxtext":
-        return [python, "-m", "tools.rl_parity.trainers.maxtext.score"]
+        return [python, "-m", "tools.rl.parity.trainers.maxtext.score"]
     raise NotImplementedError(f"{side} backend {backend!r} is not implemented yet.")
 
 
