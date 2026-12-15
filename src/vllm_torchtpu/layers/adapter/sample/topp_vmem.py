@@ -130,15 +130,21 @@ def _lane_reduce(acc):
     return c
 
 
-def _masses(x_ref, thrs, *, ntiles, win, unroll):
+def _masses(x_ref, thrs, *, ntiles, win, unroll, cmax=None, chunk=8):
     """bf16-rounded masses (f32, lane-replicated ``[rb, 128]``) of the rows'
     values ``>= thr`` for each ``thr`` in ``thrs``, in XLA's order. One pass
     over the tiles: the windows' (and thresholds') independent accumulation
-    chains advance together, each still summing its tiles in ascending order."""
+    chains advance together, each still summing its tiles in ascending order.
+
+    ``cmax`` (SMEM, optional): per chunk of ``chunk`` tiles (same offset in
+    every window) the max over the chunk's values. A chunk whose max is below
+    every threshold adds only +0.0 to each accumulator, so it is skipped:
+    the sums are unchanged bit for bit."""
     rb = x_ref.shape[0]
     starts = list(range(0, ntiles, win))
     lens = [min(win, ntiles - st) for st in starts]
     nt = len(thrs)
+    nw = len(starts)
 
     def load(c):
         start = pl.multiple_of(c * VOCAB_TILE, VOCAB_TILE)
@@ -147,36 +153,75 @@ def _masses(x_ref, thrs, *, ntiles, win, unroll):
     def sel(x, t):
         return jnp.where(x >= t, x, 0.0)
 
-    def step(ws):
-        def body(i, accs):
-            accs = list(accs)
-            for w in ws:
-                x = load(starts[w] + i)
-                for t in range(nt):
-                    accs[w * nt + t] = accs[w * nt + t] + sel(x, thrs[t])
-            return tuple(accs)
+    def add_tile(accs, ws, i):
+        accs = list(accs)
+        for w in ws:
+            x = load(starts[w] + i)
+            for t in range(nt):
+                accs[w * nt + t] = accs[w * nt + t] + sel(x, thrs[t])
+        return tuple(accs)
 
-        return body
+    def step(ws):
+        return lambda i, accs: add_tile(accs, ws, i)
 
     accs = []
-    for w in range(len(starts)):
+    for w in range(nw):
         x = load(starts[w])
         accs += [sel(x, t) for t in thrs]
     accs = tuple(accs)
     short = min(lens)
-    accs = lax.fori_loop(1, short, step(range(len(starts))), accs, unroll=unroll)
-    longer = [w for w in range(len(starts)) if lens[w] > short]
+    first = 1
+    if cmax is not None:
+        nchunks = (short - 1) // chunk
+        tmin = thrs[0]
+        for t in thrs[1:]:
+            tmin = jnp.minimum(tmin, t)
+        tmin = jnp.min(tmin)
+
+        def chunk_body(j, accs):
+            def run(accs):
+                for k in range(chunk):
+                    accs = add_tile(accs, range(nw), 1 + j * chunk + k)
+                return accs
+
+            # skip only when provably below (NaN max or threshold: run)
+            return lax.cond(cmax[j] < tmin, lambda a: a, run, accs)
+
+        accs = lax.fori_loop(0, nchunks, chunk_body, accs)
+        first = 1 + nchunks * chunk
+    accs = lax.fori_loop(first, short, step(range(nw)), accs, unroll=unroll)
+    longer = [w for w in range(nw) if lens[w] > short]
     if longer:
         accs = lax.fori_loop(short, max(lens), step(longer), accs, unroll=unroll)
     out = []
     for t in range(nt):
         total = accs[t]
-        for w in range(1, len(starts)):
+        for w in range(1, nw):
             total = total + accs[w * nt + t]
         m = _lane_reduce(total)[:, :1]
         m = m.astype(jnp.bfloat16).astype(jnp.float32)
         out.append(jnp.broadcast_to(m, (rb, VOCAB_TILE)))
     return out
+
+
+def _chunk_max(x_ref, cmax, *, ntiles, win, chunk):
+    """``cmax[j]``: max of the values in tiles ``1 + j*chunk ..`` (+chunk) of
+    every window (the chunks `_masses` may skip)."""
+    starts = list(range(0, ntiles, win))
+    short = min(min(win, ntiles - st) for st in starts)
+
+    def body(j, _):
+        m = None
+        for st in starts:
+            for k in range(chunk):
+                c = st + 1 + j * chunk + k
+                start = pl.multiple_of(c * VOCAB_TILE, VOCAB_TILE)
+                v = x_ref[:, pl.ds(start, VOCAB_TILE)].astype(jnp.float32)
+                m = v if m is None else jnp.maximum(m, v)
+        cmax[j] = jnp.max(m)
+        return 0
+
+    lax.fori_loop(0, (short - 1) // chunk, body, 0)
 
 
 def _steps(low_bits=LOW_BITS):
@@ -240,11 +285,12 @@ def spec_search(rows_shape, masses_lt_p, depth: int):
     return lax.bitcast_convert_type(_key_to_bits(cur), jnp.float32)
 
 
-def _kernel(p_ref, x_ref, o_ref, *scratch, depth, f32, **kw):
+def _kernel(p_ref, x_ref, o_ref, *scratch, depth, f32, skip, chunk, **kw):
     rb = x_ref.shape[0]
     src = x_ref
+    scratch = list(scratch)
     if f32:
-        (xf,) = scratch
+        xf = scratch.pop(0)
         ntiles = kw["ntiles"]
 
         def cp(c, _):
@@ -254,21 +300,30 @@ def _kernel(p_ref, x_ref, o_ref, *scratch, depth, f32, **kw):
 
         lax.fori_loop(0, ntiles, cp, 0, unroll=8)
         src = xf
+    cmax = None
+    if skip:
+        cmax = scratch.pop(0)
+        _chunk_max(src, cmax, ntiles=kw["ntiles"], win=kw["win"], chunk=chunk)
     p = p_ref[...]
     o_ref[...] = spec_search(
-        (rb, VOCAB_TILE), lambda thrs: [m < p for m in _masses(src, thrs, **kw)], depth
+        (rb, VOCAB_TILE),
+        lambda thrs: [m < p for m in _masses(src, thrs, cmax=cmax, chunk=chunk, **kw)],
+        depth,
     )
 
 
-def _mass_kernel(t_ref, x_ref, o_ref, *scratch, depth, f32, **kw):
+def _mass_kernel(t_ref, x_ref, o_ref, *scratch, depth, f32, skip, chunk, **kw):
     o_ref[...] = _masses(x_ref, [t_ref[...]], **kw)[0]
 
 
-def _call(kernel, vec, probs, block_rows, interpret, f32=False, **kw):
+def _call(kernel, vec, probs, block_rows, interpret, f32=False, skip=False, chunk=8, **kw):
     rows, vocab = probs.shape
+    scratch = [pltpu.VMEM((block_rows, vocab), jnp.float32)] if f32 else []
+    if skip:
+        scratch.append(pltpu.SMEM((vocab // VOCAB_TILE // chunk + 1,), jnp.float32))
     v2 = jnp.broadcast_to(vec.astype(jnp.float32)[:, None], (rows, VOCAB_TILE))
     return pl.pallas_call(
-        functools.partial(kernel, f32=f32, **kw),
+        functools.partial(kernel, f32=f32, skip=skip, chunk=chunk, **kw),
         grid=(rows // block_rows,),
         in_specs=[
             pl.BlockSpec((block_rows, VOCAB_TILE), lambda i: (i, 0)),
@@ -276,7 +331,7 @@ def _call(kernel, vec, probs, block_rows, interpret, f32=False, **kw):
         ],
         out_specs=pl.BlockSpec((block_rows, VOCAB_TILE), lambda i: (i, 0)),
         out_shape=jax.ShapeDtypeStruct((rows, VOCAB_TILE), jnp.float32),
-        scratch_shapes=[pltpu.VMEM((block_rows, vocab), jnp.float32)] if f32 else [],
+        scratch_shapes=scratch,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",), vmem_limit_bytes=56 << 20
         ),
@@ -293,7 +348,12 @@ def _params(probs, block_rows, win):
 
 
 # Served defaults per row count (exos timing, vmemk/NOTES.md).
-_DEFAULTS = {8: dict(block_rows=8, depth=2, unroll=4, f32=False)}
+_DEFAULTS = {
+    8: dict(block_rows=8, depth=2, unroll=8, f32=False, skip=True, chunk=8),
+    16: dict(block_rows=16, depth=1, unroll=8, f32=False, skip=True, chunk=8),
+    24: dict(block_rows=8, depth=2, unroll=8, f32=False, skip=True, chunk=8),
+    32: dict(block_rows=16, depth=1, unroll=8, f32=False, skip=True, chunk=8),
+}
 
 
 def vmem_mass(probs, thr, *, block_rows=8, unroll=8, win=None, interpret=False):
@@ -305,16 +365,18 @@ def vmem_mass(probs, thr, *, block_rows=8, unroll=8, win=None, interpret=False):
 def vmem_threshold(
     probs: jax.Array, p: jax.Array, *, block_rows: int | None = None,
     unroll: int | None = None, depth: int | None = None, f32: bool | None = None,
+    skip: bool | None = None, chunk: int | None = None,
     win: int | None = None, interpret: bool = False,
 ) -> jax.Array:
     """`served_threshold` in one Pallas call: f32 ``[rows]``."""
     d = dict(_DEFAULTS.get(probs.shape[0], _DEFAULTS[8]))
-    for k, v in dict(block_rows=block_rows, unroll=unroll, depth=depth, f32=f32).items():
+    for k, v in dict(block_rows=block_rows, unroll=unroll, depth=depth, f32=f32,
+                     skip=skip, chunk=chunk).items():
         if v is not None:
             d[k] = v
     kw = _params(probs, d["block_rows"], win)
     return _call(_kernel, p, probs, d["block_rows"], interpret, f32=d["f32"],
-                 unroll=d["unroll"], depth=d["depth"], **kw)
+                 skip=d["skip"], chunk=d["chunk"], unroll=d["unroll"], depth=d["depth"], **kw)
 
 
 def model_mass_np(w: np.ndarray, win: int) -> np.ndarray:
