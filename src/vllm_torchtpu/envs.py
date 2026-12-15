@@ -178,7 +178,8 @@ if TYPE_CHECKING:
     TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: int = 0
     TPU_MOE_TC_COMBINE_PIECES: int = 1
     TPU_MOE_COMBINE_COL_BLOCKS: int = 4
-    TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS: int = 1024
+    TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS: int = 2048
+    TPU_MOE_COMBINE_COL_BLOCKS_DOWN: bool = True
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
     TPU_MOE_TC_COMBINE_MIN_TOKENS: int = 0
     TPU_MOE_V3_PAYLOAD_SORT: bool = False
@@ -1736,7 +1737,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # next block's combine. Same bits. 1 = one call.
     "TPU_MOE_COMBINE_COL_BLOCKS": env_nonnegative_int("TPU_MOE_COMBINE_COL_BLOCKS", 4),
     "TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS": env_nonnegative_int(
-        "TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS", 1024
+        "TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS", 2048
+    ),
+    # With those column blocks, the routed experts' down projection (native
+    # fp4 gmm_v2 on e4m3 rows) runs per column block too, so a block's
+    # reduce-scatter also runs under the next block's down projection.
+    "TPU_MOE_COMBINE_COL_BLOCKS_DOWN": env_bool(
+        "TPU_MOE_COMBINE_COL_BLOCKS_DOWN", default=True
     ),
     # SparseCore MoE gather-reduce (combine) kernel version used by
     # fused_moe_gmm. "v2" is the default; "v1" selects the legacy kernel and

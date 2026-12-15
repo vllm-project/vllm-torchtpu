@@ -521,6 +521,9 @@ class GmmConfigs:
     fuse_act: str | None
     # lhs holds e4m3 codes with f32 per-row scales (gmm_v2's lhs_scale).
     lhs_row_scale: bool = False
+    # First rhs column of a call that computes the dims.size_n columns from
+    # there (gmm_v2's n_block); rhs refs are windowed to them.
+    n_offset: int = 0
 
     @property
     def work_dtype(self) -> jnp.dtype:
@@ -1681,6 +1684,9 @@ def run_gmm_pipeline(
     if cfgs.rhs_cfgs.should_unpack:
         rhs_weight = rhs_ref.weight.bitcast(cfgs.rhs_cfgs.quant_dtype)
         rhs_ref = dataclasses.replace(rhs_ref, weight=rhs_weight)
+    if cfgs.n_offset:
+        window = slice(cfgs.n_offset, cfgs.n_offset + cfgs.dims.size_n)
+        rhs_ref = jax.tree.map(lambda x: x.at[..., window], rhs_ref)
 
     (lhs_spec, rhs_spec), out_spec = generate_block_specs(metadata_ref, cfgs)
 
@@ -2425,6 +2431,8 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
     cfgs_dict = dataclasses.asdict(cfgs)
     if not cfgs.lhs_row_scale:
         del cfgs_dict["lhs_row_scale"]  # calls without lhs scales keep their key
+    if not cfgs.n_offset:
+        del cfgs_dict["n_offset"]  # whole-rhs calls keep their key
     ret = {}
     for path, val in jax.tree_util.tree_leaves_with_path(cfgs_dict):
         key = jax.tree_util.keystr(path, simple=True, separator=".")
@@ -2475,6 +2483,7 @@ def metadata_scratch_shape(cfgs: GmmConfigs) -> MetadataRef:
         "zero_initialize",
         "fuse_act",
         "rhs_quant_dtype",
+        "n_block",
     ]
 )
 def gmm_v2(
@@ -2495,6 +2504,7 @@ def gmm_v2(
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     lhs_scale: jax.Array | None = None,  # f32[size_m, 1]
+    n_block: tuple[int, int] = (0, 1),
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -2525,6 +2535,10 @@ def gmm_v2(
             (TPU_GMM_FP8_W8A8) contract as is in place of their per-row lhs
             quantization. Every bucket of the call must run fp8 x fp8. The
             output defaults to bf16.
+        n_block: (j, n): only output columns [j N / n, (j + 1) N / n) (no
+            fused activation), read from that column window of rhs, its
+            scale and bias in place; each element as the whole call computes
+            it. bf16-pair scales are unpacked to f32 first.
 
     Returns:
         Output of shape [size_m, size_n].
@@ -2557,11 +2571,25 @@ def gmm_v2(
     if vmem_limit_bytes is None:
         vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
 
+    block, num_blocks = n_block
+    if num_blocks > 1:
+        assert fuse_act is None, "column blocks of a fused activation"
+        if rhs_scale is not None:
+            rhs_scale = _f32_scale(rhs_scale, rhs)
+        width = rhs.shape[-1] // num_blocks
+        assert width * num_blocks == rhs.shape[-1] and 0 <= block < num_blocks
+    rhs_full, rhs_bias_full = rhs, rhs_bias
+
+    def n_window(x):
+        if x is None or num_blocks == 1:
+            return x
+        return jax.ShapeDtypeStruct((*x.shape[:-1], width), x.dtype)
+
     make_cfgs = functools.partial(
         make_gmm_configs,
         lhs,
-        rhs,
-        rhs_bias=rhs_bias,
+        n_window(rhs),
+        rhs_bias=n_window(rhs_bias),
         group_sizes=group_sizes,
         group_offset=group_offset,
         tile_info=tile_info,
@@ -2574,10 +2602,13 @@ def gmm_v2(
         rhs_quant_dtype=rhs_quant_dtype,
         lhs_row_scale=lhs_row_scale,
     )
-    cfgs = make_cfgs(rhs_scale=rhs_scale)
+    cfgs = make_cfgs(rhs_scale=n_window(rhs_scale))
     if cfgs.rhs_cfgs.packed_scale and not _tiles_widen_packed_scale(cfgs):
         rhs_scale = _f32_scale(rhs_scale, rhs)
         cfgs = make_cfgs(rhs_scale=rhs_scale)
+    if num_blocks > 1:
+        cfgs = dataclasses.replace(cfgs, n_offset=block * width)
+    rhs, rhs_bias = rhs_full, rhs_bias_full
     dims = cfgs.dims
     if lhs_row_scale and _w8a8_buckets(cfgs) != cfgs.tiles.bucket_sizes:
         raise ValueError(

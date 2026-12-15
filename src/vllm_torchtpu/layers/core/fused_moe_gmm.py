@@ -845,6 +845,53 @@ def _routed_mlp(
     return gmm2_res
 
 
+def _routed_mlp_col_blocks(
+    x: jax.Array,
+    w1: jax.Array,
+    w1_scale: jax.Array | None,
+    w2: jax.Array,
+    w2_scale: jax.Array | None,
+    group_sizes: jax.Array,
+    *,
+    activation: str,
+    blocks: int,
+    lhs_scale: jax.Array,
+) -> list[jax.Array]:
+    """`_routed_mlp` on e4m3 rows (`gmm_v2_mlp`'s two calls) with the down
+    projection in ``blocks`` hidden-column blocks, one gmm_v2 call each
+    (``n_block``): each block is ready for its consumer while the next is
+    computed. Same bits as the one down call."""
+    group_offset = jnp.array([0], dtype=jnp.int32)
+    if w2_scale is not None and scale_pairs.is_packed(w2_scale):
+        # Once for every block (gmm_v2 would unpack per call).
+        w2_scale = scale_pairs.unpack_experts(w2_scale)
+    h = gmm_v2(
+        x,
+        w1,
+        group_sizes,
+        rhs_scale=w1_scale,
+        group_offset=group_offset,
+        zero_initialize=False,
+        fuse_act=activation,
+        maybe_quantize_lhs=False,
+        lhs_scale=lhs_scale,
+    )[:, : w2.shape[1]]
+    return [
+        gmm_v2(
+            h,
+            w2,
+            group_sizes,
+            rhs_scale=w2_scale,
+            group_offset=group_offset,
+            zero_initialize=False,
+            preferred_element_type=jnp.bfloat16,
+            maybe_quantize_lhs=False,
+            n_block=(j, blocks),
+        )
+        for j in range(blocks)
+    ]
+
+
 def moe_gmm(
     x: jax.Array,
     w1: jax.Array,
@@ -903,6 +950,53 @@ def moe_gmm(
     topk_weights = topk_weights_flat.reshape((num_tokens, topk))
     valid_mask = valid_mask_flat.reshape((num_tokens, topk))
     out_dtype = jnp.bfloat16 if x_scale is not None else x.dtype
+
+    down_blocks = _down_col_blocks(
+        num_tokens,
+        w1,
+        w2,
+        w1_bias,
+        w2_bias,
+        topk,
+        combine_experts or group_sizes.shape[0],
+        use_ep=use_ep and use_sparse_core,
+        onehot=argsort_revert_indices.size <= onehot_moe_permute_threshold,
+        shared=shared is not None and reduce_scatter is None,
+        rhs_quant_dtype=rhs_quant_dtype,
+        x_scale=x_scale,
+    )
+    if down_blocks > 1:
+        act, ws, wscale, routed_scale = shared
+        downs = _routed_mlp_col_blocks(
+            x,
+            w1,
+            w1_scale,
+            w2,
+            w2_scale,
+            group_sizes,
+            activation=activation,
+            blocks=down_blocks,
+            lhs_scale=x_scale,
+        )
+        combine_sizes = group_sizes[:combine_experts]
+        blocks = [
+            tc_combine_mod.tc_combine_shared(
+                down,
+                argsort_revert_indices,
+                topk_weights_flat,
+                valid_mask_flat,
+                combine_sizes,
+                act,
+                ws,
+                wscale,
+                topk=topk,
+                routed_scale=routed_scale,
+                fallback=False,
+                col_block=(j, down_blocks),
+            ).astype(out_dtype)
+            for j, down in enumerate(downs)
+        ]
+        return jnp.concatenate(blocks, axis=1)
 
     gmm2_res = _routed_mlp(
         x,
@@ -1202,6 +1296,41 @@ def moe_gmm(
     return token_topk_hidden.sum(axis=1).astype(out_dtype)
 
 
+def _down_col_blocks(
+    num_tokens: int,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_bias: jax.Array | None,
+    w2_bias: jax.Array | None,
+    topk: int,
+    combine_experts: int,
+    *,
+    use_ep: bool,
+    onehot: bool,
+    shared: bool,
+    rhs_quant_dtype: jnp.dtype | None,
+    x_scale: jax.Array | None,
+) -> int:
+    """Column blocks in which moe_gmm runs the down projection as well as
+    the shared-in-combine TensorCore combine (TPU_MOE_COMBINE_COL_BLOCKS_DOWN):
+    the EP SparseCore path's combine in column blocks (`combine_col_blocks`,
+    not in row pieces) after `gmm_v2_mlp`'s two calls (native fp4, e4m3
+    rows). 1 = the down projection runs as one call."""
+    hidden = w2.shape[-1]
+    tc_args = (hidden, topk, combine_experts, jnp.bfloat16)
+    if not (
+        envs.TPU_MOE_COMBINE_COL_BLOCKS_DOWN
+        and use_ep
+        and not onehot
+        and shared
+        and x_scale is not None
+        and _fp4_mlp(w1, w2, w1_bias, w2_bias, rhs_quant_dtype)
+        and _combine_pieces(num_tokens, tc_args) == 1
+    ):
+        return 1
+    return combine_col_blocks(num_tokens, hidden)
+
+
 def combine_col_blocks(num_tokens: int, hidden: int) -> int:
     """Hidden-column blocks of the shared-in-combine TensorCore combine
     (TPU_MOE_COMBINE_COL_BLOCKS on steps of at least
@@ -1210,8 +1339,12 @@ def combine_col_blocks(num_tokens: int, hidden: int) -> int:
     stays in rows. The caller's reduce-scatter takes the same count from the
     output's hidden size (`MiniMaxM3MoE.output_col_blocks`)."""
     blocks = envs.TPU_MOE_COMBINE_COL_BLOCKS
+    row_pieces = (
+        envs.TPU_MOE_TC_COMBINE_PIECES > 1 and num_tokens >= _COMBINE_PIECES_MIN_TOKENS
+    )
     if (
         blocks <= 1
+        or row_pieces
         or num_tokens < envs.TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS
         or hidden % (blocks * tc_combine_mod.SHARED_N_CHUNK)
     ):
