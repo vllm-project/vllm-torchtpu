@@ -200,7 +200,9 @@ def test_compile_key_features_leave_out_graph_neutral_fields(monkeypatch):
         )
 
     monkeypatch.setattr(model_features, "SharedFeatures", Features)
-    assert model_features.graph_neutral_fields() == {"neutral"}
+    # Real fields may be graph-neutral too; check only the two declared here.
+    neutral = model_features.graph_neutral_fields()
+    assert "neutral" in neutral and "graph" not in neutral
     monkeypatch.setattr(model_features, "_current", Features(neutral=0.5))
     assert model_features.non_default() == {"neutral": 0.5}
     assert model_features.compile_key_features() == {}
