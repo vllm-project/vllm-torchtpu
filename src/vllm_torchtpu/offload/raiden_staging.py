@@ -125,17 +125,29 @@ def staged_layer_page_bytes(
     """Per offloaded layer, its page bytes: what one staging row holds.
 
     `kv_cache_specs` maps layer names to leaf specs. With `skip_draft_kv`,
-    the drafter's layers (`raiden_store.is_draft_kv_leaf`, the rule
-    `raiden_store.draft_kv_layer_names` applies to a KV cache config) are
-    left out.
+    the drafter's window layers (`_is_draft_window_leaf`) are left out.
     """
-    from vllm_torchtpu.offload.raiden_store import is_draft_kv_leaf
-
     return {
         name: int(spec.page_size_bytes)
         for name, spec in kv_cache_specs.items()
-        if not (skip_draft_kv and is_draft_kv_leaf(spec))
+        if not (skip_draft_kv and _is_draft_window_leaf(spec))
     }
+
+
+def _is_draft_window_leaf(spec: Any) -> bool:
+    """A drafter window leaf in the KV cache config (`is_draft_kv_leaf`) or
+    in the runner's spec map, where it is still a non-MLA `SlidingWindowSpec`."""
+    from vllm.v1.kv_cache_interface import SlidingWindowMLASpec, SlidingWindowSpec
+
+    from vllm_torchtpu.offload.raiden_store import is_draft_kv_leaf
+
+    if is_draft_kv_leaf(spec):
+        return True
+    return (
+        isinstance(spec, SlidingWindowSpec)
+        and not isinstance(spec, SlidingWindowMLASpec)
+        and spec.is_draft
+    )
 
 
 def kv_cache_config_leaves(kv_cache_config: Any) -> dict[str, Any]:
