@@ -2210,13 +2210,22 @@ def ragged_paged_attention(
             case=RpaCase.PREFILL,
         )
 
-    # Mixed
-    q, kv_cache = run_rpa_kernel(
-        q,
-        kv_cache,
-        **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
-        static_q_len=None,
-        case=RpaCase.MIXED,
+    # Mixed: sequences [distribution[1], distribution[2]). On an all-decode step
+    # that range is empty and the launch does nothing; skip it at run time, so
+    # one compiled program still serves decode and mixed steps.
+    def run_mixed(operands):
+        return run_rpa_kernel(
+            *operands,
+            **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
+            static_q_len=None,
+            case=RpaCase.MIXED,
+        )
+
+    q, kv_cache = lax.cond(
+        distribution[2] > distribution[1],
+        run_mixed,
+        lambda operands: operands,
+        (q, kv_cache),
     )
 
     return (
