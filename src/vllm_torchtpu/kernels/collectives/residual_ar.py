@@ -1019,6 +1019,15 @@ def reference_add_norm(x_reduced, residual, norm_w, eps: float):
     )
 
 
+def reference_norm(r, norm_w, eps: float):
+    """`reference_add_norm`'s normalized rows from its new residual r (bf16):
+    the same expression on the same r, for an all-reduce whose epilogue made
+    r (kernels/collectives/tp_all_reduce_rh.py `all_reduce_add_stats`)."""
+    rf = r.astype(F32)
+    var = jnp.mean(rf * rf, axis=1, keepdims=True)
+    return (rf * lax.rsqrt(var + eps) * _gemma(norm_w.reshape(1, -1))).astype(BF16)
+
+
 def quantize_rows(v):
     """`ar_add_norm`'s e4m3 rows and scales, in XLA."""
     return _quantize(v)
