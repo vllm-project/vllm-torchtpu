@@ -387,8 +387,10 @@ def prefill_opt() -> PrefillOpt:
 
 # TPU_MINIMAX_M3_INDEXER_K20 items (unpaired and fp8 prefill tiles of kernel v3, all
 # bitwise): "ds" = one kernel body for all ring slots (traced slot index)
-# instead of one per slot; "fb" = bodies specialised on a full ahead group,
-# which start its page copies without a per-page predicate. "fb" alone
+# instead of one per slot, and on the multi-tile fp8 prefill tiles the last
+# page group of a request in a chunk loop (`_kernel_v3`'s `tail_loop`);
+# "fb" = bodies specialised on a full ahead group, which start its page
+# copies without a per-page predicate. "fb" alone
 # doubles the per-slot bodies and fell off an instruction-overlay cliff
 # (~5x slower); with "ds" the body count stays below it.
 _K20_ITEMS = ("ds", "fb")
@@ -967,6 +969,7 @@ def _kernel_v3(
     half_issue=False,
     initial_pages=None,
     after_initial=None,
+    tail_loop=False,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -1001,11 +1004,23 @@ def _kernel_v3(
     the body start, they held up the first chunk's maxima, whose popped
     scores spilled meanwhile.
 
+    `tail_loop` (with `dyn_slot`): one straight-line body, for full groups;
+    a group past its request's last full group scores its live chunks in a
+    loop of one-chunk bodies. Each count's body cost the kernel's code more
+    than its time: past the instruction memory, a call re-fetches its code
+    (a 32K-bundle kernel ran 6.2 us slower after other programs' code).
+
     `initial_pages` (SMEM ``[(R - 1) * pages_per_step]``): the page ids of the
     first ``R - 1`` work items, which step 0 copies from it instead of from
     `block_tables_ref`; `after_initial()` runs once those copies are issued.
     """
     slots, pages_per_step, rows, head_dim = buf.shape
+    # `tail_body` scores as `body` does on the fp8 prefill tiles only.
+    assert not tail_loop or (
+        dyn_slot
+        and row_scale_ref is not None
+        and not (defer or lane_maxima or tail or full_bodies or half_issue)
+    ), "tail_loop needs dyn_slot and the fp8 prefill tiles' options"
     ahead = slots - 1
     block_q = q_ref.shape[0 if row_scale_ref is None else 1]
     folded = msa_fp4.scales_in_page(rows, cache_ref.dtype)
@@ -1231,7 +1246,7 @@ def _kernel_v3(
         bcast=None,
     ):
         """Score pages ``[first, first + size)`` (default a chunk), issuing
-        the ahead group's descriptors `share` among the first page pairs of
+        the ahead group's descriptors `share` (None: none) among the first page pairs of
         the chunk (`start`); `pair_off` is the first page pair's index in
         the chunk when a chunk runs as several smaller dots. `lead_rows`
         (split query rows in `q_ref`): score only the first rows."""
@@ -1239,7 +1254,7 @@ def _kernel_v3(
 
         def issue(j):
             j += pair_off
-            if j < chunk // 2:
+            if j < chunk // 2 and share is not None:
                 start(
                     next_base,
                     next_live,
@@ -1454,10 +1469,43 @@ def _kernel_v3(
             # (Past the grid: no pages, the broadcast is never read.)
             prep_scales(next1_slot, next1_live, (step + 1) % 2, after=gate_m)
 
+    def tail_body(slot, scored):
+        """`body` for a group of `scored` (traced, below `num_chunks`) live
+        chunks: chunk 0 as `body` scores it, issuing its share of the ahead
+        group's descriptors, then the other shares (the copies' traced page
+        indices in a loop cost 0.4 us per group), then the other chunks one
+        per loop step. The next step's scale broadcasts follow the loop (no
+        `after=` ordering needed)."""
+        if scale_bcast_ref is None:
+            wait_pages(live, slot)
+        else:
+            next1_slot = (step + 1) % slots
+            next1_live = ahead_group(step + 1)[1]
+            wait_pages(next1_live, next1_slot)
+
+        def score(c, carry):
+            score_chunk(slot, pl.multiple_of(c * chunk, chunk), None)
+            return carry
+
+        score_chunk(
+            slot,
+            0,
+            range(share),
+            bcast=None if scale_bcast_ref is None else scale_bcast_ref.at[step % 2],
+        )
+        start(
+            next_base, next_live, range(share, pages_per_step), (slot + ahead) % slots
+        )
+        jax.lax.fori_loop(1, scored, score, 0)
+        if scale_bcast_ref is not None:
+            prep_scales(next1_slot, next1_live, (step + 1) % 2)
+
     # One straight-line body per slot and count of scored chunks, so that a
     # chunk's matmuls overlap the previous chunk's maxima.
     counts = sorted({num_chunks} | {2**k for k in range(1, 8) if 2**k < num_chunks})
-    if every_count:
+    if tail_loop:
+        counts = [num_chunks]
+    elif every_count:
         counts = list(range(1, num_chunks + 1))
     elif even_counts:
         counts = sorted({num_chunks} | set(range(2, num_chunks, 2)))
@@ -1469,8 +1517,12 @@ def _kernel_v3(
         # instruction overlays the grid steps can keep resident.
         slot = step % slots
         next_half = next_live <= pages_per_step // 2
+        if tail_loop:
+            pl.when(live_chunks < num_chunks)(
+                functools.partial(tail_body, slot, live_chunks)
+            )
         for i, n in enumerate(counts):
-            lo = counts[i - 1] if i else 0
+            lo = counts[i - 1] if i else (num_chunks - 1 if tail_loop else 0)
             cond = (live_chunks > lo) & (live_chunks <= n)
             if lead_only is not None and n == num_chunks:
                 # Full groups of a lead tile with no follower tile score
@@ -2117,6 +2169,7 @@ def _class_scores(
         # K20 levers on the unpaired and the fp8 prefill tiles (default
         # DecodeOpt there).
         k20 = k20_opt() if popt.unpair or v3_fp8_q else ()
+        dyn_slot = "ds" in k20 or dopt.dyn_slot
         if "fb" in k20 and tiles_per_step == 1:
             # (Multi-tile bodies are several times longer: twice as many
             # of them would leave the instruction overlays resident.)
@@ -2170,7 +2223,10 @@ def _class_scores(
             and not (dopt.tail or dopt.quad or dopt.token_scores),
             unpaired=popt.unpair,
             max_chunk=popt.chunk,
-            dyn_slot="ds" in k20 or dopt.dyn_slot,
+            dyn_slot=dyn_slot,
+            # The multi-tile fp8 prefill bodies are the kernel's code: one
+            # count's body, the rest of a request's last group in a loop.
+            tail_loop=dyn_slot and tiles_per_step > 1,
             # The multi-tile fp8 prefill bodies' first chunks are short of
             # scalar slots for both their matmuls and all of the ahead group's
             # descriptors (AOT, 4-chunk body: 9555 -> 9377 bundles spread over
