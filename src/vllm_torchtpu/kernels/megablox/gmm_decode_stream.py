@@ -1080,6 +1080,13 @@ def gmm_decode_stream_fold(
     dtype = hidden.dtype
     cols = math.gcd(chunk_rows, _ACT_COLS)
     rhs1_scale, rhs2_scale = _stream_scale(rhs1_scale), _stream_scale(rhs2_scale)
+    if not interpret:
+        # Otherwise XLA may stage every slot's scales into VMEM before each
+        # call (5-11 MB per layer); the kernel copies only the hit slots'.
+        rhs1_scale, rhs2_scale = (
+            pltpu.with_memory_space_constraint(s, pltpu.HBM)
+            for s in (rhs1_scale, rhs2_scale)
+        )
     qb = k1 // rhs1_scale.shape[1]
     s_cols = rhs1_scale.shape[-1]
     need = fold_vmem_bytes(
