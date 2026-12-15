@@ -112,6 +112,7 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     RequestOffloadingContext,
     ScheduleEndContext,
+    StoreTrigger,
     TransferResult,
     get_offload_group_idx,
 )
@@ -1029,7 +1030,15 @@ class RaidenOffloadingManager(OffloadingManager):
             )
         return key_sources
 
-    def prepare_store(self, keys, req_context: ReqContext) -> PrepareStoreOutput | None:
+    def prepare_store(
+        self,
+        keys,
+        req_context: ReqContext,
+        *,
+        trigger: StoreTrigger | None = None,
+    ) -> PrepareStoreOutput | None:
+        # Every trigger stores the same way.
+        del trigger
         # The Raiden directory is the sole authority on what is stored: probe
         # it per key, so a key whose entries were displaced from the LRU is
         # re-offered here on its next appearance. A key is skipped only when
