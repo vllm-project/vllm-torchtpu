@@ -671,8 +671,9 @@ def build_kind(ctx: BuildContext) -> str:
 # as docs is select_pr_tests.DOCS_RE, which diff-aware selection also reads.
 _SKIP_CI_RE = re.compile(r"\[(skip\sci|ci\sskip)\]")
 _MERGED_PR_RE = re.compile(r"\(#([0-9]+)\)$")
-# Keep in sync with .buildkite/pipeline_verify.yml and
-# .buildkite/scripts/nightly_report.sh.
+# Keep in sync with .buildkite/pipeline_verify.yml,
+# .buildkite/scripts/nightly_report.sh, and
+# .buildkite/scripts/setup_docker_env.sh.
 _RELEASE_TAG_RE = re.compile(r"^v?[0-9]+(\.[a-zA-Z0-9]+)*([a-zA-Z]+[0-9]*)?$")
 # Keep in sync with RELEASE_BRANCH_REGEX in .buildkite/release/lib.sh.
 _RELEASE_BRANCH_RE = re.compile(

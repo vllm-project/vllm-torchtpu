@@ -33,12 +33,21 @@ DATE="$(date -u +%Y%m%d)"
 echo "--- Cleaning up old Docker images and cache"
 bash "${SCRIPT_DIR}/../scripts/cleanup_docker.sh"
 
+# Build ci first with --no-cache so base/deps-builder/router-build/ci are fresh,
+# then let dev and prod reuse those just-built parent layers.
 ROWS=""
 for target in ci dev prod; do
     image="${RELEASE_GAR}/vllm-torchtpu-${target}"
-    echo "--- :docker: Building ${image}:${VERSION}"
-    ./docker/build_image.sh --target "${target}" -t "${image}:${VERSION}" \
+    build_args=(
+        --target "${target}"
+        -t "${image}:${VERSION}"
         --label "$(image_revision_label "${REVISION}")"
+    )
+    if [[ "${target}" == "ci" ]]; then
+        build_args+=(--no-cache)
+    fi
+    echo "--- :docker: Building ${image}:${VERSION}"
+    ./docker/build_image.sh "${build_args[@]}"
     docker tag "${image}:${VERSION}" "${image}:${DATE}-${VERSION}"
 
     echo "--- :docker: Pushing ${image}:${VERSION} and :${DATE}-${VERSION}"

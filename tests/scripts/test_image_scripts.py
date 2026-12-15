@@ -41,6 +41,7 @@ _COPIED = (
     "pyproject.toml",
 )
 _NIGHTLY_SCRIPT = ".buildkite/scripts/publish_nightly_images.sh"
+_CLEANUP_SCRIPT = ".buildkite/scripts/cleanup_docker.sh"
 _RELEASE_SCRIPT = ".buildkite/release/build_images.sh"
 _PREFLIGHT_SCRIPT = ".buildkite/release/preflight.sh"
 _CI_GATE = ".buildkite/release/ci_gate.py"
@@ -50,10 +51,21 @@ _REVISION_LABEL = "org.opencontainers.image.revision"
 _OTHER_COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 # `docker inspect` answers with a repo digest, which the release script reads
-# back after its push.
+# back after its push. DOCKER_PRUNE_FAIL_FLAGS (space-separated) lets tests
+# simulate older/newer Docker/Buildx CLIs rejecting specific prune flags.
 _DOCKER_STUB = """#!/bin/bash
 printf '%q ' "$@" >> "$DOCKER_LOG"
 echo >> "$DOCKER_LOG"
+if [ "$1" = "builder" ] && [ "$2" = "prune" ] \
+    && [ -n "${DOCKER_PRUNE_FAIL_FLAGS:-}" ]; then
+    for flag in $DOCKER_PRUNE_FAIL_FLAGS; do
+        for arg in "$@"; do
+            if [ "$arg" = "$flag" ]; then
+                exit 1
+            fi
+        done
+    done
+fi
 if [ "$1" = "inspect" ]; then
     image="${@: -1}"
     echo "${image%:*}@sha256:$(printf '0%.0s' {1..64})"
@@ -231,6 +243,10 @@ def release(tmp_path):
 
 def _builds(calls: list[list[str]]) -> list[list[str]]:
     return [call for call in calls if call[0] == "build"]
+
+
+def _builder_prunes(calls: list[list[str]]) -> list[list[str]]:
+    return [call for call in calls if call[:2] == ["builder", "prune"]]
 
 
 def _labels(build: list[str]) -> list[str]:
@@ -495,3 +511,85 @@ def test_build_image_rejects_a_label_that_is_not_key_value(nightly, args, shown)
     assert completed.returncode == 1
     assert f"--label expects KEY=VALUE, got: {shown}" in completed.stderr
     assert calls == []
+
+
+def test_build_image_passes_no_cache_only_when_requested(nightly):
+    cached_proc, cached_calls = nightly.run(_BUILD_IMAGE_SCRIPT, "-t", "img:tag")
+    assert cached_proc.returncode == 0, cached_proc.stderr
+    (cached_build,) = _builds(cached_calls)
+    assert "--no-cache" not in cached_build
+
+    nocache_proc, nocache_calls = nightly.run(
+        _BUILD_IMAGE_SCRIPT, "--no-cache", "-t", "img:tag"
+    )
+    assert nocache_proc.returncode == 0, nocache_proc.stderr
+    (nocache_build,) = _builds(nocache_calls)
+    assert "--no-cache" in nocache_build
+
+
+def test_build_image_help_documents_no_cache(nightly):
+    completed, calls = nightly.run(_BUILD_IMAGE_SCRIPT, "--help")
+
+    assert completed.returncode == 0, completed.stderr
+    assert "--no-cache" in completed.stdout
+    assert calls == []
+
+
+def test_nightly_images_pass_no_cache_only_for_first_target(nightly):
+    completed, calls = nightly.run(_NIGHTLY_SCRIPT, BUILDKITE_COMMIT=nightly.head)
+
+    assert completed.returncode == 0, completed.stderr
+    assert [
+        (_option(build, "--target"), "--no-cache" in build) for build in _builds(calls)
+    ] == [("ci", True), ("dev", False), ("prod", False)]
+
+
+def test_release_images_pass_no_cache_only_for_first_target(release):
+    completed, calls = release.run(_RELEASE_SCRIPT, BUILDKITE_COMMIT="HEAD")
+
+    assert completed.returncode == 0, completed.stderr
+    assert [
+        (_option(build, "--target"), "--no-cache" in build) for build in _builds(calls)
+    ] == [("ci", True), ("dev", False), ("prod", False)]
+
+
+def test_cleanup_docker_uses_bounded_buildkit_prune(nightly):
+    completed, calls = nightly.run(_CLEANUP_SCRIPT)
+
+    assert completed.returncode == 0, completed.stderr
+    prunes = _builder_prunes(calls)
+    assert prunes == [
+        ["builder", "prune", "-f", "--filter", "until=48h"],
+        ["builder", "prune", "-f", "--reserved-space=80GB", "--max-used-space=80GB"],
+    ]
+
+
+def test_cleanup_docker_falls_back_to_keep_storage_when_reserved_space_unsupported(
+    nightly,
+):
+    completed, calls = nightly.run(
+        _CLEANUP_SCRIPT, DOCKER_PRUNE_FAIL_FLAGS="--reserved-space=80GB"
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    prunes = _builder_prunes(calls)
+    assert prunes == [
+        ["builder", "prune", "-f", "--filter", "until=48h"],
+        ["builder", "prune", "-f", "--reserved-space=80GB", "--max-used-space=80GB"],
+        ["builder", "prune", "-f", "--keep-storage=80GB"],
+    ]
+
+
+def test_cleanup_docker_never_falls_back_to_unconditional_wipe(nightly):
+    completed, calls = nightly.run(
+        _CLEANUP_SCRIPT,
+        DOCKER_PRUNE_FAIL_FLAGS="--reserved-space=80GB --keep-storage=80GB",
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    prunes = _builder_prunes(calls)
+    assert prunes == [
+        ["builder", "prune", "-f", "--filter", "until=48h"],
+        ["builder", "prune", "-f", "--reserved-space=80GB", "--max-used-space=80GB"],
+        ["builder", "prune", "-f", "--keep-storage=80GB"],
+    ]
