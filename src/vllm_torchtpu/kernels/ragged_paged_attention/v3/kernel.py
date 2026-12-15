@@ -20,6 +20,7 @@ during inference.
 """
 
 import functools
+import math
 from enum import Enum
 from typing import Any, cast
 
@@ -1140,9 +1141,13 @@ def _ragged_paged_attention_kernel_loop(
 
     # Decode (one query token per sequence) walks the blocks of all sequences as
     # one stream and prefetches `kv_lookahead` blocks ahead in a ring of
-    # num_bkv_bufs buffers, and the queries `q_lookahead` sequences ahead. A
-    # sliding-window row starts at the page holding its first key in the window,
-    # so a block of window + one page covers it in one block.
+    # num_bkv_bufs buffers, and the queries `q_lookahead` sequences ahead. With
+    # small blocks (see _DECODE_NUM_BKV_BUFS) a decode row's compute is shorter
+    # than a fetch's round trip, so the ring is 2 blocks deep, and its two spare
+    # KV buffers keep each block's KV cache write-back in flight until the buffer
+    # is refilled; otherwise it is plain double buffering. A sliding-window row
+    # starts at the page holding its first key in the window, so a block of
+    # window + one page covers it in one block.
     kv_lookahead = max(1, num_bkv_bufs - 2)
     q_lookahead = num_bq_bufs - 1
 
@@ -1703,6 +1708,16 @@ def static_validate_inputs(
 # window plus a page holds it.
 _V7_DECODE_MAX_BKV = 8192
 
+# TPU v7 decode stage buffers for small KV blocks (see process_decode): KV
+# prefetch runs _DECODE_NUM_BKV_BUFS - 2 blocks ahead, queries
+# _DECODE_NUM_BQ_BUFS - 1 rows ahead. A decode kernel bench (4 q heads, 1 fp8 KV
+# head, 32 rows) cut a 5-page sliding-window block's time by ~6% with this ring
+# and added ~3% to an 8192-token block's, whose fetch one block ahead is already
+# hidden. Measured on v7 only.
+_DECODE_DEEP_PREFETCH_MAX_BKV_BYTES = 1024 * 1024
+_DECODE_NUM_BKV_BUFS = 4
+_DECODE_NUM_BQ_BUFS = 3
+
 
 def get_default_block_sizes(
     q_dtype,
@@ -1976,6 +1991,19 @@ def ragged_paged_attention(
             bkv_stride += 1
 
         num_bkv_bufs = num_bq_bufs = 2
+        bkv_buf_bytes = (
+            bkv_sz
+            * bkv_stride
+            * math.prod(kv_cache.shape[3:])
+            * jnp.dtype(kv_cache.dtype).itemsize
+        )
+        if (
+            case == RpaCase.DECODE
+            and tpu_version >= 7
+            and bkv_buf_bytes <= _DECODE_DEEP_PREFETCH_MAX_BKV_BYTES
+        ):
+            num_bkv_bufs = _DECODE_NUM_BKV_BUFS
+            num_bq_bufs = _DECODE_NUM_BQ_BUFS
 
         bkv_double_buf = pltpu.VMEM(
             (num_bkv_bufs, bkv_sz, bkv_stride, *kv_cache.shape[3:]),
