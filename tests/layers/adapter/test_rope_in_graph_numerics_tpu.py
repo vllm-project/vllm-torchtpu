@@ -474,8 +474,6 @@ def test_deepseek_v4_index_select_matches_cpu_table_on_tpu(
     """`cos_sin_cache.index_select` on TPU matches DSv4's fp32 CPU table (32k rows)."""
     import torch_tpu  # noqa: F401
 
-    from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op  # noqa: F401
-
     monkeypatch.setattr(rope_lib, "_ROPE_DICT", {})
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))
     dev = torch.device("tpu")

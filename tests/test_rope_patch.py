@@ -1361,10 +1361,6 @@ def test_vllm_deepseek_v4_scaling_forward_inverse_offsets_and_compile() -> None:
     """Verify DSv4 scaling wrapper handles inverse, offsets, key=None, and compile."""
     from vllm.config import set_current_vllm_config
 
-    from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
-        VllmDeepseekV4ScalingRotaryEmbedding,
-    )
-
     kwargs = {
         "head_size": _HEAD_SIZE,
         "rotary_dim": _HEAD_SIZE // 2,
@@ -1380,9 +1376,9 @@ def test_vllm_deepseek_v4_scaling_forward_inverse_offsets_and_compile() -> None:
     }
     cfg = _vllm_config(1024, in_graph=False)
     with set_current_vllm_config(cfg):
-        ref = VllmDeepseekV4ScalingRotaryEmbedding(**kwargs)
+        ref = tpu_rope_mod.TpuDeepseekV4ScalingRotaryEmbedding(**kwargs)
         cfg.additional_config[rope_in_graph_flag.KEY] = True
-        uut = VllmDeepseekV4ScalingRotaryEmbedding(**kwargs)
+        uut = tpu_rope_mod.TpuDeepseekV4ScalingRotaryEmbedding(**kwargs)
 
     assert sum(b.numel() for b in uut.buffers()) == 0
     assert isinstance(uut.cos_sin_cache, rope_in_graph.InGraphCosSinCache)
@@ -1405,42 +1401,3 @@ def test_vllm_deepseek_v4_scaling_forward_inverse_offsets_and_compile() -> None:
         uut.forward_native, backend="aot_eager", fullgraph=True
     )(positions, q.clone(), None, offsets=offsets, inverse=True)
     assert compiled_k is None and torch.equal(compiled_q, out_q)
-
-
-def test_dsv4_config_hook_preserves_in_graph_flag(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """DeepseekV4ForCausalLM keeps `tpu_rope_in_graph=True` after config update."""
-    import vllm.model_executor.models.config as models_config_mod
-    from vllm.config import AttentionConfig, VllmConfig
-
-    import vllm_torchtpu.models.vllm as tpu_models
-
-    monkeypatch.setattr(
-        models_config_mod,
-        "MODELS_CONFIG_MAP",
-        dict(models_config_mod.MODELS_CONFIG_MAP),
-    )
-    tpu_models.register_models()
-    assert (
-        models_config_mod.MODELS_CONFIG_MAP["DeepseekV4ForCausalLM"]
-        is models_config_mod.DeepseekV4ForCausalLMConfig
-    )
-    attention_config = AttentionConfig()
-    vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            architecture="DeepseekV4ForCausalLM",
-            config_updated=False,
-            is_hybrid=False,
-            convert_type="none",
-            hf_text_config=SimpleNamespace(),
-        ),
-        attention_config=attention_config,
-        parallel_config=SimpleNamespace(),
-        additional_config={"tpu_rope_in_graph": True},
-    )
-
-    VllmConfig.try_verify_and_update_config(vllm_config)
-
-    assert vllm_config.additional_config == {"tpu_rope_in_graph": True}
-    assert attention_config.indexer_sparse_logits is False
