@@ -79,6 +79,7 @@ def _normalized_module_code(
     `_graph_fingerprint` returns `None`.
     """
     saved: list[tuple[fx.Node, tuple[Any, ...], dict[str, Any]]] = []
+    saved_types: list[tuple[fx.Node, Any]] = []
     if canonical_by_raw is None:
         canonical_by_raw = {}
 
@@ -91,6 +92,18 @@ def _normalized_module_code(
 
     try:
         for node in module.graph.nodes:
+            # Normalize Tensor subclass placeholder annotations (FakeTensor in
+            # CPU compile-only tracing vs Tensor/Parameter on live TPU) so the
+            # same graph hashes identically across CPU precompile and TPU load.
+            if (
+                node.op == "placeholder"
+                and isinstance(node.type, type)
+                and node.type is not torch.Tensor
+                and issubclass(node.type, torch.Tensor)
+            ):
+                saved_types.append((node, node.type))
+                node.type = torch.Tensor
+                continue
             if node.op != "call_function":
                 continue
             schema = _node_schema(node.target)
@@ -127,10 +140,12 @@ def _normalized_module_code(
                 if new_kwargs is not None:
                     node.kwargs = new_kwargs
 
-        if not saved:
+        if not saved and not saved_types:
             return module.code
         return module.graph.python_code(root_module="self").src
     finally:
+        for node, orig_type in saved_types:
+            node.type = orig_type
         for node, orig_args, orig_kwargs in saved:
             node.args = orig_args
             node.kwargs = orig_kwargs
