@@ -4444,9 +4444,11 @@ _DECODE_QK_AHEAD = 1
 _PAIR_TABLE_MIN_TOKENS = 128
 # `pair` decode calls of at least this many tokens run `_pair_loop`'s `lean`
 # sets and the 6-page paired width (kernel bench at DCP 8: -6.4% a 192-token
-# call, -6.0% at 384; on the 8-tile schedule -2.2% at 64, -4.4% at 96; at 32 /
-# 48 tokens the extra code was slower in the full-model microbenchmark).
-_LEAN_MIN_TOKENS = 64
+# call, -6.0% at 384; on the 8-tile schedule -2.2% at 64, -4.4% at 96). With
+# 48 tokens' sets filled to 8 tiles (`decode_heads_per_step`): -8.2% at 48
+# (4 KV heads, attention op). 32-token calls keep 4-tile sets, where the
+# extra code was slower in the full-model microbenchmark.
+_LEAN_MIN_TOKENS = 48
 # `pair` decode calls whose work list comes from `_packed_work_kernel` order
 # each grid step's one-group tiles by page count (`_sorted_step_groups`), so a
 # set of tiles runs at the width of similar tiles.
