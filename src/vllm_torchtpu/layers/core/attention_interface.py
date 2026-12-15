@@ -93,6 +93,23 @@ def sparse_mla_chunk_kwargs() -> dict[str, int]:
     return {"gather_and_attention_chunk_size": chunk}
 
 
+def _matches_glm52_mla_bucket(
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    topk_indices: jax.Array,
+    *,
+    tokens: int,
+) -> bool:
+    """Match the per-device shape shared by the tuned prefill and verify paths."""
+    return (
+        topk_indices.shape == (tokens, 2048)
+        and ql_nope.shape == (tokens, 64, 512)
+        and q_pe.shape == (tokens, 64, 64)
+        and ql_nope.dtype == q_pe.dtype == jnp.bfloat16
+        and sparse_mla_kernel.supports_split_q(ql_nope, q_pe)
+    )
+
+
 def _resolve_sparse_mla_split_q(ql_nope: jax.Array, q_pe: jax.Array) -> bool:
     """Whether to pass `q_pe` separately to `sparse_ragged_paged_attention`."""
     if not envs.TPU_MLA_SPARSE_SPLIT_Q:
@@ -1040,6 +1057,7 @@ def sparse_mla_attention(
     *,
     allow_masked_dense: bool = False,
     sparsecore_gather_ring: bool = True,
+    tune_glm52: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Sharded wrapper for the GLM-5.2 sparse (DSA) MLA Pallas kernel.
 
@@ -1076,7 +1094,7 @@ def sparse_mla_attention(
         - The sparse attention output (`[num_tokens, num_heads, lkv_dim]`).
 
     Contract notes:
-      * By default (`TPU_MLA_SPARSE_SPLIT_Q=0`), the kernel takes a single
+      * With `TPU_MLA_SPARSE_SPLIT_Q=0`, the kernel takes a single
         concatenated `q` of shape (T, N, nope+rope) in token-major order;
         when `TPU_MLA_SPARSE_SPLIT_Q=1`, `ql_nope` and `q_pe` are passed
         separately if `supports_split_q(ql_nope, q_pe)` holds (packed
@@ -1084,6 +1102,7 @@ def sparse_mla_attention(
         to the concatenated path with a `warning_once`. (Note: layers routed
         through `mla_dispatch.attention_from_parts` under `allow_masked_dense`
         do not call this wrapper and still concatenate `[ql_nope, q_pe]`.)
+      * If unset, tune_glm52 enables split Q on the supported prefill bucket.
       * `q` must be bf16 (pre-quantization): the kernel dequantizes the
         gathered KV to bf16 and has no q-scale plumbing.
       * Fused KV-cache insert: writes current step's `kv_c_normed` and `k_pe`
@@ -1136,6 +1155,17 @@ def sparse_mla_attention(
         **_sparse_mla_gather_kwargs(sparsecore_gather_ring),
     }
     split_q = _resolve_sparse_mla_split_q(ql_nope, q_pe)
+    # The non-DCP path handles the full 1024-token prefill chunk. Keep
+    # explicit chunk overrides, small requests and non-ring layouts intact.
+    if (
+        tune_glm52
+        and sparsecore_gather_ring
+        and cache_layout == sparse_mla_kernel.SPARSECORE_CACHE_LAYOUT
+        and envs.TPU_SPARSE_MLA_CHUNK_TOKENS is None
+        and _matches_glm52_mla_bucket(ql_nope, q_pe, topk_indices, tokens=1024)
+    ):
+        chunk_kwargs["gather_and_attention_chunk_size"] = 128
+        split_q = True
 
     def _sparse_mla_ragged_paged_attention(
         ql_nope,
@@ -1252,6 +1282,7 @@ def sparse_mla_attention_dcp(
     interleave_size: int,
     dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
     sparsecore_gather_ring: bool = True,
+    tune_glm52: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Sparse MLA attention over a DCP position-sharded latent cache.
 
@@ -1383,7 +1414,19 @@ def sparse_mla_attention_dcp(
         # Split q: the kernel joins q_nope and q_pe in VMEM (no padded
         # [T, H, 640] concat). The merge below needs the lse, so it also comes
         # out lane-dense as f32[T, H] rather than f32[T, H, 1].
-        if split_q:
+        # Only specialize the validated DCP verify shape. Keep explicit chunks,
+        # capped attention and non-ring gather on their configured paths.
+        tune_decode = (
+            tune_glm52
+            and sparsecore_gather_ring
+            and cache_layout == sparse_mla_kernel.SPARSECORE_CACHE_LAYOUT
+            and not envs.TPU_DCP_MLA_TOPK_CAP
+            and envs.TPU_SPARSE_MLA_CHUNK_TOKENS is None
+            and dcp_size == 2
+            and interleave_size == 4
+            and _matches_glm52_mla_bucket(ql_nope, q_pe, topk_idx, tokens=48)
+        )
+        if split_q or tune_decode:
             q, split_kwargs = ql_nope, {"q_pe": q_pe, "lse_lane_dense": True}
         else:
             q, split_kwargs = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
@@ -1401,6 +1444,8 @@ def sparse_mla_attention_dcp(
             if topk_cap
             else sparse_mla_chunk_kwargs()
         )
+        if tune_decode:
+            chunk_kwargs = {"attention_kernel_batch_size": 8}
         # Virtual page ordinal -> physical block in this rank's own shard, the
         # same resolution the scatter above and `streamindex_topk_dcp` use.
         local_block_tables = jnp.mod(block_tables_, jnp.int32(nope_spec.num_pages))
@@ -1420,6 +1465,7 @@ def sparse_mla_attention_dcp(
             # Ranks own ~topk/dcp of each row: a static top-k width with an
             # exact in-kernel overflow pass for the rows that need more.
             topk_cap=topk_cap,
+            use_live_rows=tune_decode,
             **chunk_kwargs,
             **gather_kwargs,
             **split_kwargs,

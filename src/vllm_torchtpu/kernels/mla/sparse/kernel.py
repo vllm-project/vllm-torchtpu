@@ -432,6 +432,7 @@ def _attention_kernel(
     return_lse: bool = False,
     sparsecore_layout: bool = False,
     capped_windows: int | None = None,
+    fast_rows: int | None = None,
     split_q: bool = False,
     lse_lane_dense: bool = False,
 ):
@@ -506,6 +507,8 @@ def _attention_kernel(
         else cache_kv_nope_hbm_ref.shape[1] // kv_cache_utils.WORD_BYTES
     )
 
+    prefix_rows = bkv_sz if fast_rows is None else fast_rows
+
     q_dtype = q_hbm_ref.dtype
     q_packing = get_dtype_packing(q_dtype)
     # Validate against the KV dtype.
@@ -531,7 +534,7 @@ def _attention_kernel(
         assert len(kv.shape) == 2
         assert q.shape[0] % num_q_heads == 0
         assert q.shape[1] == head_dim
-        assert kv.shape == (bkv_sz, head_dim)
+        assert kv.shape[0] <= bkv_sz and kv.shape[1] == head_dim
 
         # Single-block softmax: each query attends exactly one gathered kv
         # block, so no FlashAttention running-max/rescale state (GLM-5.2 DSA
@@ -561,7 +564,11 @@ def _attention_kernel(
         kv,
         l_sum,
     ):
-        pv = jnp.einsum("nm,md->nd", p, kv, preferred_element_type=jnp.float32)
+        # The split path returns only latent values. Keep the padded width
+        # for the interleave dependency, outside the value dot.
+        latent = split_q and prefix_rows < bkv_sz
+        values = kv[:, :o_dim] if latent else kv
+        pv = jnp.einsum("nm,md->nd", p, values, preferred_element_type=jnp.float32)
 
         # We use `k_scale` for the PV step as well since MLA uses a shared
         # compressed latent for k/v and k_scale ~= v_scale.
@@ -575,6 +582,8 @@ def _attention_kernel(
             if q_dtype == jnp.float32
             else (pv * pl.reciprocal(l_sum, approx=True)).astype(q_dtype)
         )
+        if latent:
+            out = jnp.pad(out, ((0, 0), (0, head_dim - o_dim)))
         return out
 
     def _async_copy(src, dst, sem, wait):
@@ -583,6 +592,13 @@ def _attention_kernel(
             cp.wait()
         else:
             cp.start()
+
+    def fits_prefix(seq_idx_start):
+        # SMEM lengths stay fixed through prefetch, wait and computation.
+        longest = kv_lens_ref[seq_idx_start]
+        for i in range(1, batch_size):
+            longest = jnp.maximum(longest, kv_lens_ref[seq_idx_start + i])
+        return longest <= prefix_rows
 
     def _fetch_bkv_batch(seq_idx_start, bkv_sem_idx, *, wait=False):
         sem_nope = sems.at[0, bkv_sem_idx]
@@ -594,6 +610,28 @@ def _attention_kernel(
         # The index into cache_kv_hbm_ref should be relative to the current
         # chunk.
         page_idx_start = seq_idx_start - start_seq_idx
+        if prefix_rows < bkv_sz:
+            # Keep the original pitches. A program only reads the rectangle
+            # it fetched, even when its slot held a longer previous batch.
+            def transfer(rows):
+                for hbm, vmem, sem, n in (
+                    (cache_kv_nope_hbm_ref, bkv_nope_vmem_ref, sem_nope, rows),
+                    (
+                        cache_kv_rope_hbm_ref,
+                        bkv_rope_vmem_ref,
+                        sem_rope,
+                        rows // native_sc_gather.ROPE_PACKING,
+                    ),
+                ):
+                    block = pl.ds(0, n)
+                    src = hbm.at[pl.ds(page_idx_start, batch_size), block]
+                    dst = vmem.at[:, block]
+                    _async_copy(src, dst, sem, wait)
+
+            short = fits_prefix(seq_idx_start)
+            pl.when(short)(functools.partial(transfer, prefix_rows))
+            pl.when(jnp.logical_not(short))(functools.partial(transfer, bkv_sz))
+            return
         if not wait:
             _async_copy(
                 cache_kv_nope_hbm_ref.at[pl.ds(page_idx_start, batch_size)],
@@ -731,21 +769,27 @@ def _attention_kernel(
             pick = lax.broadcasted_iota(jnp.int32, tile_ref.shape, 0) == batch_idx
             tile_ref[...] = jnp.where(pick, row, tile_ref[...])
 
-    def load_bkv(bkv_sem_idx, batch_idx):
+    def load_bkv(bkv_sem_idx, batch_idx, rows=bkv_sz):
         return unpack_bkv(
             bkv_nope_x2_ref.at[bkv_sem_idx, batch_idx],
             bkv_rope_x2_ref.at[bkv_sem_idx, batch_idx],
             lambda: kv_lens_ref[batch_start_seq_idx + batch_idx],
+            rows,
         )
 
-    def unpack_bkv(bkv_nope_ref, bkv_rope_ref, get_kv_len):
+    def unpack_bkv(bkv_nope_ref, bkv_rope_ref, get_kv_len, rows=bkv_sz):
+        if rows < bkv_sz:
+            bkv_nope_ref = bkv_nope_ref.at[pl.ds(0, rows)]
+            bkv_rope_ref = bkv_rope_ref.at[
+                pl.ds(0, rows // native_sc_gather.ROPE_PACKING)
+            ]
         bkv_nope = bkv_nope_ref[...]
         if sparsecore_layout:
             # Native SC returns one uint32[128] row per token. Bitcasting
             # expands the packed byte lanes before folding them into the
             # logical 512-byte NOPE vector.
             bkv_nope = pltpu.bitcast(bkv_nope, jnp.uint8)
-        bkv_nope = bkv_nope.reshape(bkv_sz, nope_dim)
+        bkv_nope = bkv_nope.reshape(rows, nope_dim)
         bkv_nope = pltpu.bitcast(bkv_nope, jnp.float8_e4m3fn)
 
         bkv_rope = bkv_rope_ref[...]
@@ -754,7 +798,7 @@ def _attention_kernel(
             # uint32[128] rows. Expanding their byte lanes recovers one
             # contiguous 128-byte row per selected token.
             bkv_rope = pltpu.bitcast(bkv_rope, jnp.uint8)
-            bkv_rope = bkv_rope.reshape(bkv_sz, 128)
+            bkv_rope = bkv_rope.reshape(rows, 128)
         bkv_rope = pltpu.bitcast(bkv_rope, jnp.float8_e4m3fn)
         bkv = jnp.concatenate([bkv_nope, bkv_rope], axis=-1)
 
@@ -901,12 +945,6 @@ def _attention_kernel(
         bo_sem_idx = sem_ids_ref[1]
         sem_ids_ref[1] = lax.select(bo_sem_idx == 0, 1, 0)
 
-        prev_p = None
-        prev_bkv = None
-        prev_l_sum = None
-        prev_m = None
-        prev_out = None
-
         def write_blse(batch_idx, m, l_sum):
             # log-sum-exp in the *unshifted* frame, so a peer holding a
             # disjoint slice of the same token's top-k can merge with
@@ -931,39 +969,56 @@ def _attention_kernel(
             if return_lse:
                 _send_blse_batch(batch_start_seq_idx, bo_sem_idx, wait=True)
 
-        for batch_idx in range(batch_size):
-            kv_len = kv_lens_ref[batch_start_seq_idx + batch_idx]
-            bkv = load_bkv(bi_sem_idx, batch_idx)
-            bq = load_bq(bi_sem_idx, batch_idx)
+        def attend_batch(rows):
+            prev_p = None
+            prev_bkv = None
+            prev_l_sum = None
+            prev_m = None
+            prev_out = None
 
-            if prev_out is not None:
-                # Artificial dependency to force MXU/VPU interleaving by limiting
-                # LLO's QK runahead
-                # We use jnp.where to prevent XLA from optimizing the dependency away.
-                # prev_out won't be inf in practice.
-                bq = jnp.where(prev_out == jnp.inf, prev_out, bq)
+            for batch_idx in range(batch_size):
+                kv_len = kv_lens_ref[batch_start_seq_idx + batch_idx]
+                bkv = load_bkv(bi_sem_idx, batch_idx, rows)
+                bq = load_bq(bi_sem_idx, batch_idx)
 
-            p, l_sum, m = attention_step1_qk_softmax(bq, bkv, kv_len)
+                if prev_out is not None:
+                    # Artificial dependency to force MXU/VPU interleaving by limiting
+                    # LLO's QK runahead
+                    # Use jnp.where to preserve this dependency.
+                    # prev_out won't be inf in practice.
+                    bq = jnp.where(prev_out == jnp.inf, prev_out, bq)
 
-            if prev_p is not None:
-                assert prev_bkv is not None
-                assert prev_l_sum is not None
-                out = attention_step2_pv(prev_p, prev_bkv, prev_l_sum)
+                p, l_sum, m = attention_step1_qk_softmax(bq, bkv, kv_len)
 
-                # Store output from acc to bo.
-                bo_x2_ref.at[bo_sem_idx, batch_idx - 1][...] = out[:, :o_dim]
-                write_blse(batch_idx - 1, prev_m, prev_l_sum)
-                prev_out = out
+                if prev_p is not None:
+                    assert prev_bkv is not None
+                    assert prev_l_sum is not None
+                    out = attention_step2_pv(prev_p, prev_bkv, prev_l_sum)
 
-            prev_p = p
-            prev_bkv = bkv
-            prev_l_sum = l_sum
-            prev_m = m
+                    # Store output from acc to bo.
+                    bo_x2_ref.at[bo_sem_idx, batch_idx - 1][...] = out[:, :o_dim]
+                    write_blse(batch_idx - 1, prev_m, prev_l_sum)
+                    prev_out = out
 
-        # end of pipelining loop
-        out = attention_step2_pv(prev_p, prev_bkv, prev_l_sum)
-        bo_x2_ref.at[bo_sem_idx, batch_size - 1][...] = out[:, :o_dim]
-        write_blse(batch_size - 1, prev_m, prev_l_sum)
+                prev_p = p
+                prev_bkv = bkv
+                prev_l_sum = l_sum
+                prev_m = m
+
+            # end of pipelining loop
+            out = attention_step2_pv(prev_p, prev_bkv, prev_l_sum)
+            bo_x2_ref.at[bo_sem_idx, batch_size - 1][...] = out[:, :o_dim]
+            write_blse(batch_size - 1, prev_m, prev_l_sum)
+
+        if prefix_rows < bkv_sz:
+            # Select once per program, outside the unrolled QK/PV pipeline.
+            lax.cond(
+                fits_prefix(batch_start_seq_idx),
+                lambda: attend_batch(prefix_rows),
+                lambda: attend_batch(bkv_sz),
+            )
+        else:
+            attend_batch(bkv_sz)
         if capped_windows is not None:
             fixup_capped_overflow(bi_sem_idx, bo_sem_idx)
         start_send_bo_batch(batch_start_seq_idx, bo_sem_idx)
@@ -1070,6 +1125,7 @@ def prepare_outputs(
         "sparsecore_gather_wait_mode",
         "sparsecore_gather_pipelined",
         "sparsecore_gather_ring_slots",
+        "use_live_rows",
         "small_chunk_tokens",
         "small_chunk_batch_size",
         "small_chunk_live_gather",
@@ -1104,6 +1160,7 @@ def sparse_ragged_paged_attention(
     sparsecore_gather_wait_mode: str = "overlap_rope",
     sparsecore_gather_pipelined: bool = True,
     sparsecore_gather_ring_slots: int = DEFAULT_SPARSECORE_GATHER_RING_SLOTS,
+    use_live_rows: bool = False,
     small_chunk_tokens: int = 16,
     small_chunk_batch_size: int | None = 1,
     small_chunk_live_gather: bool = True,
@@ -1144,6 +1201,7 @@ def sparse_ragged_paged_attention(
       sparsecore_gather_pipelined: Whether to pipeline native SparseCore gather
         serving on the `emit_pipeline` path (ignored when the DMA ring path is
         active).
+      use_live_rows: Limit DCP ring reads and attention to live prefixes.
       sparsecore_gather_ring_slots: Serve the native SparseCore gather with a
         DMA ring of this many atoms (`dsa_gather_native_sc(ring_slots=...)`)
         instead of its nested `emit_pipeline`; 0 keeps the pipeline.
@@ -1387,6 +1445,7 @@ def sparse_ragged_paged_attention(
             sparsecore_gather_wait_mode=sparsecore_gather_wait_mode,
             sparsecore_gather_pipelined=sparsecore_gather_pipelined,
             sparsecore_gather_ring_slots=sparsecore_gather_ring_slots,
+            use_live_rows=use_live_rows,
             small_chunk_tokens=small_chunk_tokens,
             small_chunk_batch_size=small_chunk_batch_size,
             small_chunk_live_gather=small_chunk_live_gather,
@@ -1495,6 +1554,7 @@ def sparse_attention_chunk(
     sparsecore_gather_wait_mode: str = "overlap_rope",
     sparsecore_gather_pipelined: bool = True,
     sparsecore_gather_ring_slots: int = DEFAULT_SPARSECORE_GATHER_RING_SLOTS,
+    use_live_rows: bool = False,
     small_chunk_tokens: int = 0,
     small_chunk_batch_size: int | None = None,
     small_chunk_live_gather: bool = False,
@@ -1550,6 +1610,7 @@ def sparse_attention_chunk(
         head_dim = align_to(head_dim + q_pe.shape[-1], 128)
     chunk_size = end_pos - start_pos
     capped_windows = None if topk_cap is None else topk // topk_cap
+    fast_rows = None
 
     def run_mla_kernel(
         q: jax.Array,  # [max_num_tokens, num_q_heads, head_dim]
@@ -1653,6 +1714,7 @@ def sparse_attention_chunk(
             return_lse=return_lse,
             sparsecore_layout=sparsecore_layout,
             capped_windows=capped_windows,
+            fast_rows=fast_rows,
             split_q=split_q,
             lse_lane_dense=lse_lane_dense,
         )
@@ -1663,6 +1725,8 @@ def sparse_attention_chunk(
         )
         if capped_windows is not None:
             scope_name += f"-capw_{capped_windows}"
+        elif fast_rows is not None:
+            scope_name += f"-dual{fast_rows}-dma"
         num_prefetch = len(scalar_prefetches)
         kernel = jax.named_scope(scope_name)(
             pl.pallas_call(
@@ -1799,6 +1863,22 @@ def sparse_attention_chunk(
                 num_live_indices=num_valid_indices,
                 live_multiple=kernel_batch_size * topk,
             )
+        # Split each half-row batch in two so the ring can rotate ownership
+        # of the live prefix across query rows within each DCP rank.
+        live_counts = None
+        if (
+            use_live_rows
+            and return_lse
+            and topk == 2 * gather_atoms * GATHER_ATOM_ROWS
+            and gather_atoms & (gather_atoms - 1) == 0
+            and 0 < sparsecore_gather_ring_slots < gather_atoms // 2
+            and native_sc_gather.supports_quarter_batches(chunk_size)
+        ):
+            gather_atoms //= 2
+            live_counts = kv_lens[start_pos:end_pos].astype(jnp.int32)
+            # DCP usually owns at most half the top-k. Allow one extra
+            # TensorCore tile for skew before using the full-width path.
+            fast_rows = align_to(topk // 2 + 1, 128)
         gathered_nope_buffer, gathered_rope_buffer = (
             native_sc_gather.dsa_gather_native_sc(
                 cache_kv_nope,
@@ -1809,6 +1889,7 @@ def sparse_attention_chunk(
                 wait_mode=sparsecore_gather_wait_mode,
                 serve_pipelined=sparsecore_gather_pipelined,
                 ring_slots=sparsecore_gather_ring_slots,
+                live_row_counts=live_counts,
                 **live_kwargs,
             )
         )

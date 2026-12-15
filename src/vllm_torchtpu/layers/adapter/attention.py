@@ -155,6 +155,15 @@ _SPARSE_MLA_DCP_OUTPUT_PARTITION_SPECS = (
 SPARSE_MLA_SC_GATHER_RING_KEY = "tpu_sparse_mla_sc_gather_ring"
 
 
+def _use_glm52_sparse_mla(config: VllmConfig | None) -> bool:
+    hf_config = getattr(getattr(config, "model_config", None), "hf_config", None)
+    return (
+        getattr(hf_config, "model_type", None) == "glm_moe_dsa"
+        and envs.TPU_GLM_DENSE_INDEXER_V2
+        and envs.TPU_MLA_SPARSE_SPLIT_Q is not False
+    )
+
+
 def sparse_mla_sc_gather_ring(vllm_config: VllmConfig | None) -> bool:
     """Returns the `tpu_sparse_mla_sc_gather_ring` setting; a non-bool raises."""
     if vllm_config is None:
@@ -2411,9 +2420,9 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         from vllm_torchtpu.layers.core.attention_interface import sparse_mla_attention
 
         vllm_context = get_vllm_model_wrapper_context()
-        gather_ring = sparse_mla_sc_gather_ring(
-            cast("VllmConfig | None", vllm_context.vllm_config)
-        )
+        config = cast("VllmConfig | None", vllm_context.vllm_config)
+        gather_ring = sparse_mla_sc_gather_ring(config)
+        tune_glm52 = _use_glm52_sparse_mla(config)
 
         # Per-tensor fp8 dequant scale for the packed nope cache -- the
         # same checkpoint k_scale the dense path uses.
@@ -2456,6 +2465,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 k_scale=k_scale,
                 allow_masked_dense=allow_masked_dense,
                 sparsecore_gather_ring=gather_ring,
+                tune_glm52=tune_glm52,
             )
 
         op_name = f"pallas::sparse_mla_attention_{layer.layer_name.replace('.', '_')}"
@@ -2536,9 +2546,9 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         mesh = self._dcp_mesh
         # Set in __init__ when dcp_size > 1, the only case that builds this op.
         assert mesh is not None
-        gather_ring = sparse_mla_sc_gather_ring(
-            cast("VllmConfig | None", get_vllm_model_wrapper_context().vllm_config)
-        )
+        config = cast("VllmConfig | None", get_vllm_model_wrapper_context().vllm_config)
+        gather_ring = sparse_mla_sc_gather_ring(config)
+        tune_glm52 = _use_glm52_sparse_mla(config)
 
         k_scale = None
         if layer.kv_cache_quantized_dtype is not None:
@@ -2578,6 +2588,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 dcp_size=dcp_size,
                 interleave_size=interleave_size,
                 sparsecore_gather_ring=gather_ring,
+                tune_glm52=tune_glm52,
             )
 
         op_name = (
