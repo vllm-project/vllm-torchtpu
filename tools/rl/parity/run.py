@@ -49,8 +49,9 @@ from tools.rl.parity.core.schema import (
     score_file_name,
 )
 from tools.rl.parity.datasets.registry import resolve_dataset
+from tools.rl.parity.ui import build as report
 
-STAGES = ("sampler", "trainer", "compare")
+STAGES = ("sampler", "trainer", "compare", "report")
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 
@@ -218,6 +219,18 @@ def main(argv: list[str] | None = None) -> int:
         for gate in args.gate:
             compare_args += ["--gate", gate]
         status = compare.main(compare_args)
+    if "report" in stages:
+        runs = [args.out] + ([args.control] if args.control else [])
+        report_args = [
+            "--dataset",
+            str(args.dataset),
+            "--out",
+            str(args.out / "report.html"),
+        ]
+        for run in runs:
+            report_args += ["--run", str(run)]
+        report_args += ["--tokenizer", args.tokenizer] if args.tokenizer else []
+        report.main(report_args)
     return status
 
 

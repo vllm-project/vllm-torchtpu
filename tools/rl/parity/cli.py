@@ -33,6 +33,7 @@ from tools.rl.parity.core.store import RunStore
 from tools.rl.parity.datasets import atif as atif_mod
 from tools.rl.parity.datasets import builder as builder_mod
 from tools.rl.parity.datasets.registry import load_registry
+from tools.rl.parity.ui import build as report_mod
 
 
 def _cmd_list(argv: list[str]) -> int:
@@ -75,6 +76,7 @@ COMMANDS = {
     "dataset": builder_mod.main,
     "atif": atif_mod.main,
     "compare": compare_mod.main,
+    "report": report_mod.main,
     "list": _cmd_list,
 }
 
