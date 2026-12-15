@@ -78,6 +78,17 @@ def _verify_and_update_config(vllm_config) -> None:
 
         TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
         return
+    if vllm_config.speculative_config is not None:
+        # The tier's MTP draft (`mtp.Qwen4ExpMTP`) normalizes the target's
+        # hc_count * H wide hidden state, which only this directory's draft
+        # proposer hands it; the shared Eagle3Proposer hands it the H wide
+        # one. The draft proposer hook (#3380) and the registration on it
+        # (#3218) bring that proposer back.
+        raise NotImplementedError(
+            "Qwen4Exp with a model plan does not support speculative decoding "
+            "yet: its MTP draft needs this model directory's draft proposer. "
+            "Drop the speculative config or the model plan."
+        )
     _register_models(tier=True)
     from vllm_torchtpu.models.qwen4_exp.experimental.config import (
         TPUQwen4ExpConfig,
@@ -132,8 +143,8 @@ def register() -> None:
         MODELS_CONFIG_MAP[arch] = TPUQwen4ExpConfigHook
     # Upstream's speculative config maps qwen4_exp to this MTP architecture.
     # Registered up front, since vLLM inspects the draft class before any
-    # config hook runs; core qwen4_exp rejects speculative decoding, so only a
-    # config with a model plan uses it.
+    # config hook runs; core qwen4_exp rejects speculative decoding, and so
+    # does the tier's config hook until the draft proposer hook (#3380, #3218).
     ModelRegistry.register_model("Qwen4ExpMTP", _MTP_MODEL)
     # The stock runner takes the tier's adapter for these architectures when
     # the config names a model plan.
