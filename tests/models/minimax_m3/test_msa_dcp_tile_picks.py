@@ -31,6 +31,7 @@ _DECODE_ROWS = 8
         ([8, 8, 8, 8, 8], [5000, 9000, 700, 3000, 140000], 0),  # 2 chunks
         ([8, 8, 3, 8], [5000, 9000, 700, 3000], 5),  # unaligned rows, padding
         ([8, 8, 8, 8], [5000, 9000, 700, 3000], 8),  # aligned rows, padding
+        ([8, 8, 8, 3], [5000, 9000, 700, 3000], 5),  # partial last request
         ([8, 1, 8, 8, 8], [70000, 300, 20000, 3000, 9000], 3),
         ([40, 8, 8, 8], [5000, 9000, 700, 3000], 0),  # a large request
     ],
@@ -153,16 +154,47 @@ def test_live_tail_matches_full(live_rows, pair):
 
 @pytest.mark.parametrize("ordered", [True, False])
 def test_token_rows_match_gather(ordered):
+    """`_token_rows` on token-row picks ``[R / G, G * W]`` (the padding
+    tokens' rows picking as the pad row, as `_tile_candidates` sets them)
+    equals the row gather of the ``[R, W]`` picks."""
     rng = np.random.default_rng(int(ordered))
-    picks = jnp.asarray(rng.standard_normal((96, 32)), jnp.float32)
-    pad_row = 70
+    rows = rng.standard_normal((96, 32)).astype(np.float32)
+    pad_row = 56 if ordered else 70
+    rows[pad_row:64] = rows[pad_row]
     at = np.arange(64, dtype=np.int32)
     at[56:] = pad_row  # padding tokens
     if not ordered:
         at[8:40] += 3  # a request's rows starting mid-tile
     at = jnp.asarray(at)
-    got = msa_dcp._token_rows(picks, at, jnp.int32(pad_row))
-    np.testing.assert_array_equal(np.asarray(got), np.asarray(picks[at]))
+    picks = jnp.asarray(rows.reshape(24, 128))
+    got = msa_dcp._token_rows(picks, at, jnp.int32(pad_row), 4)
+    want = jnp.asarray(rows)[at].reshape(16, 128)
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+@pytest.mark.parametrize("group_rows", [256, 1024])
+def test_token_rows_kernel_matches_reshape(group_rows):
+    """`decode_candidates_packed(token_rows=4)` is the row-major reshape of
+    the ``[R, 2 * topk]`` picks, on every live row (one block at a time and
+    blocks picked in pairs)."""
+    rng = np.random.default_rng(group_rows)
+    rows, cols, dcp, rank, live_rows = 1024, 256, 8, 0, group_rows - 128
+    scores = jnp.asarray(
+        (np.round(rng.standard_normal((rows, 1, cols)) * 4) / 4).astype(np.float32)
+    )
+    pos = jnp.asarray(rng.integers(0, cols * dcp * 128, rows), jnp.int32)
+    kw = dict(
+        block_size=128, topk=16, init_blocks=1, local_blocks=1, rank=rank, dcp=dcp,
+        depth=6, live_rows=jnp.int32(live_rows), step_rows=group_rows,
+        interpret=True,
+    )  # fmt: skip
+    flat = np.asarray(msa_dcp.decode_candidates_packed(scores, pos, **kw))
+    tok = np.asarray(msa_dcp.decode_candidates_packed(scores, pos, token_rows=4, **kw))
+    assert tok.shape == (rows // 4, 128)
+    np.testing.assert_array_equal(
+        tok.reshape(rows, 32)[:live_rows].view(np.uint32),
+        flat[:live_rows].view(np.uint32),
+    )
 
 
 @pytest.mark.parametrize("tokens", [16, 48, 256])
