@@ -47,17 +47,24 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 
+_ragged_gather_reduce_v2_bf16 = functools.partial(
+    ragged_gather_reduce_v2, direct_bf16=True
+)
+
+
 def _select_ragged_gather_reduce(version: str):
     return {
         "v1": ragged_gather_reduce_v1,
         "v2": ragged_gather_reduce_v2,
+        "v2_bf16": _ragged_gather_reduce_v2_bf16,
         "v3": ragged_gather_reduce_v3,
     }[version]
 
 
 # The server sets its environment before importing model code, so the selected
 # EP combine remains fixed for the process lifetime. The default is v2; set
-# RAGGED_GATHER_REDUCE_VERSION=v3 to select the destination-major kernel for EP.
+# RAGGED_GATHER_REDUCE_VERSION=v2_bf16 for direct packed BF16 output from v2,
+# or set RAGGED_GATHER_REDUCE_VERSION=v3 for the destination-major EP kernel.
 # The non-EP combine in moe_gmm selects that kernel directly.
 ragged_gather_reduce = _select_ragged_gather_reduce(envs.RAGGED_GATHER_REDUCE_VERSION)
 
