@@ -377,16 +377,68 @@ def test_precompile_subst_extract_fused_warms_two_index_tensors(monkeypatch):
         _is_async_drafter=True,
         _fast_token_substitution=True,
         max_num_reqs=4,
-        num_tokens_paddings=[4, 8, 16],
+        _async_spec_source_rows=lambda: 4,
+        # A 1-token bucket (allowed by the platform) never fuses: a verify
+        # step has at least two logits rows.
+        num_tokens_paddings=[1, 4, 8, 16],
         _precompile_timed=lambda name: contextlib.nullcontext(),
     )
     spec_step_glue.precompile_subst_fresh_ids(runner)
-    # Paddings up to the span 4 * (1 + K) = 12, each for int32 and int64
-    # sources.
+    # Paddings from 2 up to the span 4 * (1 + K) = 12, each for int32 and
+    # int64 sources.
     assert [c[0] for c in calls] == [4, 4, 8, 8]
     for _, logits_indices, target_logits_indices in calls:
         assert logits_indices is not target_logits_indices
         assert logits_indices.dtype == target_logits_indices.dtype == torch.int32
+
+
+@pytest.mark.parametrize(
+    "fused, async_sched, has_md, num_substituted, expect",
+    [
+        (True, True, True, 4, True),
+        (False, True, True, 4, False),
+        (True, False, True, 4, False),
+        (True, True, False, 4, False),
+        (True, True, True, 0, False),
+    ],
+)
+def test_fused_extract_indices_gate(
+    monkeypatch, fused, async_sched, has_md, num_substituted, expect
+):
+    """execute_model's subst_extract_fused gate: only an async verify chunk
+    with substituted ids passes its logits indices; every call clears the
+    previous chunk's fused drafts."""
+    _features(monkeypatch, subst_fresh_ids=True, subst_extract_fused=fused)
+    md = SimpleNamespace(
+        final_logits_indices=torch.tensor([1, 3]),
+        target_logits_indices=torch.tensor([0, 2]),
+    )
+    runner = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=async_sched),
+        _subst_extract_out=torch.tensor([7]),
+    )
+    got = spec_step_glue.fused_extract_indices(
+        runner, md if has_md else None, num_substituted
+    )
+    assert runner._subst_extract_out is None
+    if expect:
+        assert got is not None
+        assert got[0] is md.final_logits_indices
+        assert got[1] is md.target_logits_indices
+    else:
+        assert got is None
+
+
+@pytest.mark.parametrize("gathered", [False, True])
+def test_take_fused_drafts(gathered):
+    """The fused drafts become the verified drafts once; with none gathered
+    execute_model runs the shared gather."""
+    drafts = torch.tensor([5, 6])
+    runner = SimpleNamespace(_subst_extract_out=drafts if gathered else None)
+    md = SimpleNamespace(draft_token_ids=None)
+    assert spec_step_glue.take_fused_drafts(runner, md) is gathered
+    assert md.draft_token_ids is (drafts if gathered else None)
+    assert runner._subst_extract_out is None
 
 
 @pytest.mark.parametrize("drafter, prefill_only", [(False, False), (True, True)])

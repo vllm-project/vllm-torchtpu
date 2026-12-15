@@ -225,6 +225,41 @@ def substitute_fresh_ids(
     return subst_prefix_compiled(next_src, n, input_ids.dtype)
 
 
+def fused_extract_indices(
+    runner: TPUModelRunner, spec_decode_metadata, num_substituted: int
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """The `extract_indices` execute_model passes to the substitution
+    (`SharedFeatures.subst_extract_fused`): the step's
+    `(final_logits_indices, target_logits_indices)` for an async verify chunk
+    with substituted ids, else None. Clears the previous chunk's
+    `runner._subst_extract_out`."""
+    runner._subst_extract_out = None
+    if not (
+        model_features.current().subst_extract_fused
+        and runner.scheduler_config.async_scheduling
+        and spec_decode_metadata is not None
+        and num_substituted > 0
+    ):
+        return None
+    return (
+        spec_decode_metadata.final_logits_indices,
+        spec_decode_metadata.target_logits_indices,
+    )
+
+
+def take_fused_drafts(runner: TPUModelRunner, spec_decode_metadata) -> bool:
+    """Set `spec_decode_metadata.draft_token_ids` to the drafts the
+    substitution program gathered (`SharedFeatures.subst_extract_fused`).
+    False when it gathered none: execute_model then runs the shared
+    `compiled_extract_draft_token_ids`."""
+    drafts = runner._subst_extract_out
+    if drafts is None:
+        return False
+    spec_decode_metadata.draft_token_ids = drafts
+    runner._subst_extract_out = None
+    return True
+
+
 def precompile_subst_fresh_ids(runner: TPUModelRunner) -> None:
     """Warm `subst_fresh_ids` (and `subst_extract_fused`) for the bounded
     stride-(1+K) source the async drafter parks (`_park_async_spec_source`), in
@@ -254,21 +289,27 @@ def precompile_subst_fresh_ids(runner: TPUModelRunner) -> None:
         for num_tokens in runner.num_tokens_paddings:
             if num_tokens > span:
                 break
-            # Steady verify: both index vectors are the padded logits length,
-            # = num_tokens here. Two separate tensors, as a served step passes
-            # (`final_logits_indices`, `target_logits_indices`): one tensor
-            # passed twice makes Dynamo guard on the two arguments being the
-            # same object, which no served step matches.
-            logits_idx = torch.zeros(num_tokens, dtype=torch.int32).to(runner.device)
-            target_idx = torch.zeros(num_tokens, dtype=torch.int32).to(runner.device)
+            # A verify step has at least two logits rows (the gather reads
+            # `target_logits_indices + 1`), so a 1-token bucket never fuses.
+            index_pair = None
+            if extract and num_tokens >= 2:
+                # Steady verify: both index vectors are the padded logits
+                # length, = num_tokens here. Two separate tensors, as a served
+                # step passes (`final_logits_indices`, `target_logits_indices`):
+                # one tensor passed twice makes Dynamo guard on the two
+                # arguments being the same object, which no served step matches.
+                index_pair = (
+                    torch.zeros(num_tokens, dtype=torch.int32).to(runner.device),
+                    torch.zeros(num_tokens, dtype=torch.int32).to(runner.device),
+                )
             for src_dtype in (torch.int32, torch.int64):
                 src = torch.zeros(span, dtype=src_dtype).to(runner.device)
                 synchronize_tensors(subst_prefix_compiled(src, num_tokens, torch.int32))
-                if extract:
+                if index_pair is not None:
                     synchronize_tensors(
                         list(
                             subst_prefix_extract_compiled(
-                                src, num_tokens, torch.int32, logits_idx, target_idx
+                                src, num_tokens, torch.int32, *index_pair
                             )
                         )
                     )

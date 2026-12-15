@@ -4969,21 +4969,9 @@ class TPUModelRunner(GPUModelRunner):
             # offset; clear it before this chunk's forward gathers it.
             self._reset_read_offsets_for_new_requests(start_index, num_reqs)
 
-            features = model_features.current()
-            fuse_extract = bool(
-                features.subst_extract_fused
-                and self.scheduler_config.async_scheduling
-                and spec_decode_metadata is not None
-                and len(cur_input_indices) > 0
+            extract_indices = spec_step_glue.fused_extract_indices(
+                self, spec_decode_metadata, len(cur_input_indices)
             )
-            self._subst_extract_out = None
-            extract_indices = None
-            if fuse_extract:
-                assert spec_decode_metadata is not None
-                extract_indices = (
-                    spec_decode_metadata.final_logits_indices,
-                    spec_decode_metadata.target_logits_indices,
-                )
             input_ids = self._apply_async_token_substitution(
                 self.input_ids,
                 cur_input_indices,
@@ -4998,12 +4986,9 @@ class TPUModelRunner(GPUModelRunner):
                 and spec_decode_metadata is not None
                 and len(cur_input_indices) > 0
             ):
-                if self._subst_extract_out is not None:
-                    # subst_extract_fused: gathered by the substitution
-                    # program itself.
-                    spec_decode_metadata.draft_token_ids = self._subst_extract_out
-                    self._subst_extract_out = None
-                else:
+                # subst_extract_fused: the substitution program itself
+                # gathered the drafts.
+                if not spec_step_glue.take_fused_drafts(self, spec_decode_metadata):
                     spec_decode_metadata.draft_token_ids = (
                         compiled_extract_draft_token_ids(
                             input_ids,
