@@ -176,11 +176,6 @@
       "concise_description": "Expected 1 positional argument, got 4"
     },
     {
-      "path": "src/vllm_torchtpu/kernels/deepseek_v4/rope.py",
-      "name": "bad-override",
-      "concise_description": "Class member `CosSinRef.create` overrides parent class `BufferedRef` in an inconsistent manner"
-    },
-    {
       "path": "src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py",
       "name": "bad-argument-count",
       "concise_description": "Expected 1 positional argument, got 2"
@@ -941,11 +936,6 @@
       "concise_description": "Class `AttentionBackend` has no class attribute `get_kv_cache_shape`"
     },
     {
-      "path": "src/vllm_torchtpu/omni/platform.py",
-      "name": "bad-override",
-      "concise_description": "Class member `OmniTpuPlatform.dist_backend` overrides parent class `TpuPlatform` in an inconsistent manner"
-    },
-    {
       "path": "src/vllm_torchtpu/platforms/tpu_platform.py",
       "name": "missing-attribute",
       "concise_description": "Object of class `ModuleType` has no attribute `build_app`"
@@ -1244,11 +1234,6 @@
       "path": "src/vllm_torchtpu/tpu_info.py",
       "name": "bad-return",
       "concise_description": "Returned type `None` is not assignable to declared return type `str`"
-    },
-    {
-      "path": "src/vllm_torchtpu/worker/tpu_worker.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `TPUModelRunner` has no attribute `_sync_weights`"
     }
   ]
 }
