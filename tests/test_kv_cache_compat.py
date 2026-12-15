@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import torch
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -29,7 +30,6 @@ from vllm_torchtpu.core.runner_slot_mamba import (
     RunnerSlotMambaManager,
     check_runner_slot_groups,
     maybe_runner_slot_mamba_spec,
-    register_runner_slot_mamba_spec,
 )
 from vllm_torchtpu.kv_cache_spec_normalizer import normalize_kv_cache_specs_for_tpu
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
@@ -167,22 +167,17 @@ def test_group_page_sizes_and_raiden_helpers():
     assert raiden_store.has_multi_shapes_kv_caches() is True
 
 
-def test_runner_slot_mamba_dual_api():
-    register_runner_slot_mamba_spec()
-    mamba_spec = MambaSpec(
-        shapes=((4, 16), (4, 16, 16)),
-        dtypes=(torch.float32, torch.float32),
-        block_size=16,
-        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+def test_runner_slot_mamba_layer_config():
+    entry = MambaManager.layer_config(
+        MambaSpec(
+            shapes=((4, 16), (4, 16, 16)),
+            dtypes=(torch.float32, torch.float32),
+            block_size=16,
+            mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        )
     )
-    if kcc.HAS_KV_CACHE_LAYER_CONFIG:
-        from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-
-        entry = MambaManager.layer_config(mamba_spec)
-    else:
-        entry = mamba_spec
     dummy_vcfg = SimpleNamespace(
-        cache_config=SimpleNamespace(mamba_cache_mode="none"),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
         speculative_config=None,
         kv_transfer_config=None,
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),

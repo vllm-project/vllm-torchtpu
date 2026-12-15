@@ -39,16 +39,16 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.engine import (
     EngineCoreRequest,
     FinishReason,
 )
 from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -181,23 +181,20 @@ def _build_producer_scheduler(
         parallel_config=ParallelConfig(),
         device_config=DeviceConfig(device="cpu"),
     )
+    layer = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=BLOCK_SIZE,
+            num_kv_heads=1,
+            head_size=32,
+            dtype=torch.float16,
+        )
+    )
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer0"],
-                FullAttentionSpec(
-                    block_size=BLOCK_SIZE,
-                    num_kv_heads=1,
-                    head_size=32,
-                    dtype=torch.float16,
-                ),
-            )
-        ],
+        kv_cache_groups=[KVCacheGroup.from_layers({"layer0": layer})],
     )
     vllm_config.cache_config.num_gpu_blocks = num_blocks
-    register_all_kvcache_specs(vllm_config)
     scheduler = scheduler_cls(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
@@ -525,7 +522,7 @@ def test_prefill_and_send_completion_in_same_step(shared_model_config, scheduler
 def test_output_processor_preserves_transfer_params_and_finish_reason(
     output_kind, shared_model_config, scheduler_cls
 ):
-    processor = OutputProcessor(tokenizer=None, log_stats=False)
+    processor = OutputProcessor(tokenizer=None, collect_stats=False)
     processor.add_request(
         EngineCoreRequest(
             request_id="p-request",
