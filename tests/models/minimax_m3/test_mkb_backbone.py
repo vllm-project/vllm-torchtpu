@@ -409,3 +409,24 @@ def test_segment_last_ka_only():
         mb._segment_last(sites, "ep")
     groups = mb._groups([s for s in sites if s.idx <= 25], set(), 4)
     assert groups[-1] == ((sites[22],), False)  # layer 25 alone, qkvn=False: (hidden, residual) to the served 26
+
+
+def test_plan_call_sites_use_plan_fields():
+    """Every Plan(...) call in mkb_backbone passes only declared fields (a merge once left `last` outside Plan, so the
+    full-mode arm raised TypeError on TPU while every body trace still passed)."""
+    import ast
+    import inspect
+
+    fields = {f.name for f in dataclasses.fields(mb.Plan)}
+    calls = [n for n in ast.walk(ast.parse(inspect.getsource(mb)))
+             if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "Plan"]
+    assert len(calls) >= 3
+    for n in calls:
+        assert {k.arg for k in n.keywords} <= fields, (n.lineno, {k.arg for k in n.keywords} - fields)
+
+
+def test_plan_last_field():
+    """SEGMENTS=ka: arm passes last= (full mode); the default -1 runs the whole plan."""
+    kw = dict(first=0, sites=[], mesh=None, axis="x", n=8, mode="full", stack=())
+    assert mb.Plan(**kw).last == -1
+    assert mb.Plan(**kw, last=25).last == 25

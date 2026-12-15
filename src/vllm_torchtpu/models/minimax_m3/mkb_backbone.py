@@ -319,6 +319,7 @@ class Plan:
     ep1_by_attn: dict = dataclasses.field(default_factory=dict)
     ar_tab: tuple = ()  # MK_MOE_AR full|ag: the served tp_all_reduce_hier layout table ([7, n] i32 rows), () = flat
     rh_tab: tuple = ()  # MK_MOE_AR rh*: the served tp_all_reduce_rh layout table ([13, n] i32 rows)
+    last: int = -1  # TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=ka: MKB stops after this layer (qkvn=False), the rest served
 
 
 def pad_tokens() -> int:
@@ -326,7 +327,6 @@ def pad_tokens() -> int:
     may sit between buckets (e.g. 72 with SKIP_TOKENS=48, so the T64 trace's range [64, 72] never collapses to one
     value); read at call time (tests patch MAX_TOKENS)."""
     return -(-MAX_TOKENS // 16) * 16
-    last: int = -1  # TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=ka: MKB stops after this layer (qkvn=False), the rest served
 
 
 def plan_of(model: Any) -> Plan | None:
