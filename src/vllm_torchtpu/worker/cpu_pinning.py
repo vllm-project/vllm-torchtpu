@@ -20,7 +20,7 @@ with `vllm_config.additional_config.setdefault(KEY, True)` in its
 
 Why a per-model default although the reason is the host: the only A/B so
 far is one model on tpu7x 2x2x1 (32 clients: +0.2% output throughput, -2.3%
-TPOT). TODO(DRZDONG): default the key to true for every architecture once
+TPOT). TODO: default the key to true for every architecture once
 A/Bs on the other served models show no regression.
 
 A tpu7x 2x2x1 host has two NUMA nodes; two chips (four TensorCore PCI
