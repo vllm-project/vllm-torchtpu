@@ -44,7 +44,7 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
     ragged_gather_reduce,
 )
 
-from . import expert_norm, mxfp8
+from . import expert_norm, mxfp8, norm_combine
 
 MXFP8_BLOCK = 32
 _E4M3_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
@@ -227,6 +227,17 @@ def routed_experts(
     y = gmm(
         a, w2, rhs_scale=w2_scale, tile_info=_gmm_tiles(a.shape[0], *w2.shape[1:])
     )
+    if norm_combine.fits(num_tokens, *y.shape):
+        # A decode batch: norm and combine only the computed rows, in VMEM.
+        return norm_combine.expert_norm_combine(
+            y,
+            num_computed,
+            group_sizes,
+            norm_scale,
+            revert.reshape(num_tokens, topk),
+            topk_weights,
+            eps=eps,
+        )
 
     if use_ep and expert_norm.fits(y, norm_scale):
         normed = expert_norm.expert_norm_rows(y, norm_scale, ends, eps=eps)
