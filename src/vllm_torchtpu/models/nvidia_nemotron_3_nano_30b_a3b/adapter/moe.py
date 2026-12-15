@@ -1,0 +1,273 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""NemotronH's non-gated relu2 experts on the unquantized TPU GMM MoE path.
+
+vLLM builds NemotronH's routed experts with `relu2_no_mul`, whose w13 is the up
+projection alone. `patch.py` installs the patches below when that architecture
+loads; each one leaves gated MoE, the only kind main runs, on its own path.
+"""
+
+import functools
+from typing import TYPE_CHECKING, cast
+
+import jax
+import jax.numpy as jnp
+import torch
+from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+from vllm_torchtpu.layers.adapter import moe_routing
+from vllm_torchtpu.layers.adapter.fused_moe import prebuild_fused_moe_kernel
+from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.utils import synchronize_tensors
+
+if TYPE_CHECKING:
+    from vllm_torchtpu.layers.adapter.quantization.configs import TpuRoutedExperts
+
+logger = init_logger(__name__)
+
+# Non-gated expert activations (vLLM's `*_no_mul`): the first GEMM's whole
+# output feeds the activation, so it cannot use gmm_v2's fused gate/up epilogue.
+NON_GATED_ACTIVATIONS = {
+    "relu2_no_mul": lambda x: jnp.square(jax.nn.relu(x)),
+}
+
+# Wrappers installed below; finding one in place makes a repeat call a no-op.
+_WRAPPERS: set[object] = set()
+
+
+def patch_fused_moe_non_gated_activation() -> None:
+    """Admit the non-gated MoE activations the TPU GMM path runs.
+
+    vLLM's FusedMoEConfig refuses `is_act_and_mul=False` off CUDA, ROCm and
+    XPU; the TPU unquantized method runs the activations in
+    `NON_GATED_ACTIVATIONS`. The quantized TPU MoE methods lay w13 out as gate
+    and up halves, so a quantized model stays refused. Apart
+    from that check, `__post_init__` reads the gated flag only to arm ROCm
+    AITER, which never applies on TPU, so it runs against the gated twin of
+    the activation and the activation is put back afterwards.
+    """
+    from vllm.model_executor.layers.fused_moe.activation import (
+        _WITHOUT_MUL,
+        MoEActivation,
+    )
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+
+    if getattr(FusedMoEConfig, "_tpu_non_gated_patch", False):
+        return
+    gated_twin: dict[MoEActivation, MoEActivation] = {
+        no_mul: gated for gated, no_mul in _WITHOUT_MUL.items()
+    }
+    original = FusedMoEConfig.__post_init__
+
+    def __post_init__(self) -> None:
+        activation = self.activation
+        if activation.is_gated:
+            original(self)
+            return
+        from vllm.config import get_current_vllm_config_or_none
+
+        if activation.value not in NON_GATED_ACTIVATIONS:
+            raise NotImplementedError(
+                f"MoE activation {activation.value!r} is not supported on TPU; "
+                f"non-gated activations: {sorted(NON_GATED_ACTIVATIONS)}"
+            )
+        vllm_config = get_current_vllm_config_or_none()
+        quantization = (
+            None
+            if vllm_config is None or vllm_config.model_config is None
+            else vllm_config.model_config.quantization
+        )
+        if quantization is not None:
+            raise NotImplementedError(
+                f"Non-gated MoE activation {activation.value!r} runs only on the "
+                f"unquantized TPU MoE path, not with quantization {quantization!r}"
+            )
+        self.activation = gated_twin[activation]
+        try:
+            original(self)
+        finally:
+            self.activation = activation
+
+    FusedMoEConfig.__post_init__ = __post_init__
+    FusedMoEConfig._tpu_non_gated_patch = True
+
+
+def patch_gmm_non_gated_activation() -> None:
+    """Run a non-gated activation between moe_gmm's two grouped GEMMs.
+
+    For `fuse_act` in `NON_GATED_ACTIVATIONS` the first GEMM runs unfused and
+    the activation runs on its whole output; every other call is unchanged.
+    """
+    from vllm_torchtpu.layers.core import fused_moe_gmm
+
+    original = fused_moe_gmm.gmm_wrapper
+    if original in _WRAPPERS:
+        return
+
+    @functools.wraps(original)
+    def gmm_wrapper(lhs, *args, fuse_act: str | None = None, **kwargs):
+        non_gated_act = NON_GATED_ACTIVATIONS.get(fuse_act) if fuse_act else None
+        if non_gated_act is None:
+            return original(lhs, *args, fuse_act=fuse_act, **kwargs)
+        out = original(lhs, *args, fuse_act=None, **kwargs)
+        # The first GEMM's output rounds to x.dtype, as vLLM's GPU path does;
+        # the activation itself runs in FP32.
+        return non_gated_act(out.astype(jnp.float32)).astype(lhs.dtype)
+
+    _WRAPPERS.add(gmm_wrapper)
+    fused_moe_gmm.gmm_wrapper = gmm_wrapper
+
+
+def patch_ragged_gather_reduce_v2() -> None:
+    """Run the EP combine on this directory's ragged_gather_reduce_v2 copy.
+
+    Only when the process selected v2 (the default); v1 and v3 stay as chosen.
+    """
+    from vllm_torchtpu.layers.core import fused_moe_gmm
+    from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.kernels import (
+        ragged_gather_reduce_v2 as rgr_v2,
+    )
+
+    if fused_moe_gmm.ragged_gather_reduce is fused_moe_gmm.ragged_gather_reduce_v2:
+        fused_moe_gmm.ragged_gather_reduce = rgr_v2.ragged_gather_reduce_v2
+
+
+def patch_unquantized_non_gated_w13() -> None:
+    """Pad a non-gated w13 as one half in the unquantized MoE method."""
+    from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+        VllmUnquantizedFusedMoEMethod,
+    )
+
+    original = VllmUnquantizedFusedMoEMethod.process_weights_after_loading
+    if original in _WRAPPERS:
+        return
+
+    @functools.wraps(original)
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self.moe.is_act_and_mul:
+            original(self, layer)
+            return
+        _process_weights_after_loading(self, layer)
+
+    _WRAPPERS.add(process_weights_after_loading)
+    VllmUnquantizedFusedMoEMethod.process_weights_after_loading = (
+        process_weights_after_loading
+    )
+
+
+# Copied from VllmUnquantizedFusedMoEMethod.process_weights_after_loading
+# (layers/adapter/quantization/unquantized.py at 498a0df735); changes: a
+# non-gated w13 is padded as one half.
+def _process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+    assert isinstance(layer, RoutedExperts)
+    layer = cast("TpuRoutedExperts", layer)
+    if (
+        getattr(layer, WEIGHT_FLIPPED_ATTR, False)
+        and getattr(layer.w13_weight, WEIGHT_FLIPPED_ATTR, False)
+        and getattr(layer.w2_weight, WEIGHT_FLIPPED_ATTR, False)
+    ):
+        return  # already flipped; reload paths replace Parameter objects
+
+    # Pre-compute activation string: layer.activation is a MoEActivation
+    # enum in v0.17.1 but the Pallas kernel expects a plain string.
+    # Resolve here, outside torch.compile.
+    activation_str = self._set_tpu_activation(layer)
+
+    w13_weight = layer.w13_weight.data
+    w2_weight = layer.w2_weight.data
+
+    w13_interleave = activation_str == "swigluoai"
+    if w13_interleave:
+        w1_weight = w13_weight[:, ::2, :]
+        w3_weight = w13_weight[:, 1::2, :]
+        w13_weight = torch.cat([w1_weight, w3_weight], dim=1)
+
+    w13_weight = w13_weight.transpose(1, 2).contiguous()
+    w2_weight = w2_weight.transpose(1, 2).contiguous()
+
+    # Pad each w13 half (gate, up) to a multiple of 128 so the fused GMM
+    # kernel's sub-view of the up half lands on a tile boundary. A
+    # non-gated w13 is the up projection alone: pad it as one half.
+    num_halves = 2 if self.moe.is_act_and_mul else 1
+    half = w13_weight.shape[-1] // num_halves
+    aligned_half = (half + 127) // 128 * 128
+    if aligned_half != half:
+        pad = w13_weight.new_zeros((*w13_weight.shape[:-1], aligned_half - half))
+        halves = w13_weight.split(half, dim=-1)
+        w13_weight = torch.cat(
+            [part for h in halves for part in (h, pad)], dim=-1
+        ).contiguous()
+        pad2 = w2_weight.new_zeros(
+            (w2_weight.shape[0], aligned_half - half, w2_weight.shape[2])
+        )
+        w2_weight = torch.cat([w2_weight, pad2], dim=1).contiguous()
+
+    layer.w13_weight = torch.nn.Parameter(w13_weight, requires_grad=False)
+    layer.w2_weight = torch.nn.Parameter(w2_weight, requires_grad=False)
+    setattr(layer.w13_weight, WEIGHT_FLIPPED_ATTR, True)
+    setattr(layer.w2_weight, WEIGHT_FLIPPED_ATTR, True)
+    setattr(layer, WEIGHT_FLIPPED_ATTR, True)
+
+    if self.moe.has_bias:
+        assert layer.w13_bias is not None and layer.w2_bias is not None
+        w13_bias = layer.w13_bias.data
+        w2_bias = layer.w2_bias.data
+
+        if w13_interleave:
+            w1_bias = w13_bias[:, ::2]
+            w3_bias = w13_bias[:, 1::2]
+            w13_bias = torch.cat([w1_bias, w3_bias], dim=1)
+
+        if aligned_half != half:
+            bpad = w13_bias.new_zeros((*w13_bias.shape[:-1], aligned_half - half))
+            w13_bias = torch.cat(
+                [part for h in w13_bias.split(half, dim=-1) for part in (h, bpad)],
+                dim=-1,
+            ).contiguous()
+
+        layer.w13_bias = torch.nn.Parameter(
+            w13_bias.unsqueeze(1).to(torch.float32),
+            requires_grad=False,
+        )
+        layer.w2_bias = torch.nn.Parameter(
+            w2_bias.unsqueeze(1).to(torch.float32),
+            requires_grad=False,
+        )
+
+    if layer.w13_weight.device.type == "tpu":
+        to_sync = [layer.w13_weight, layer.w2_weight]
+        if self.moe.has_bias:
+            assert layer.w13_bias is not None and layer.w2_bias is not None
+            to_sync.append(layer.w13_bias)
+            to_sync.append(layer.w2_bias)
+        synchronize_tensors(to_sync)
+
+    logger.info_once(
+        "Unquantized weights transposed for GMM kernel: "
+        f"w13={list(layer.w13_weight.shape)}, "
+        f"w2={list(layer.w2_weight.shape)}"
+    )
+    if layer.moe_config.moe_parallel_config.use_ep:
+        moe_routing.validate_linear_ep_placement(layer)
+    moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
+    prebuild_fused_moe_kernel(
+        topk_weights_float32=self._tpu_topk_weights_float32,
+        topk=layer.moe_config.experts_per_token,
+        activation=activation_str,
+        use_ep=layer.moe_config.moe_parallel_config.use_ep,
+        skip_padded_tokens=self._skip_padded_tokens,
+        # Skipping filters by the valid-row count, passed as row_info.
+        has_row_info=self._skip_padded_tokens,
+    )

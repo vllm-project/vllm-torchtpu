@@ -1,0 +1,35 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""NemotronHForCausalLM on TPU.
+
+vLLM's NemotronH runs unchanged on the TPU layers: its Mamba-2 mixers build as
+`VllmMambaMixer2`, its non-gated relu2 experts run the unquantized GMM path
+(`adapter/moe.py`, installed by `patch.py`) and its attention layers the
+ragged paged attention backend.
+"""
+
+import torch
+from vllm.config import VllmConfig
+from vllm.model_executor.models import nemotron_h
+
+
+class NemotronHForCausalLM(nemotron_h.NemotronHForCausalLM):
+    @classmethod
+    def get_mamba_state_dtype_from_config(
+        cls, vllm_config: VllmConfig
+    ) -> tuple[torch.dtype, ...]:
+        # `VllmMambaMixer2.get_state_dtype` keeps the conv state in float32;
+        # the model-level sizing must declare the dtype the layers allocate.
+        _, *rest = super().get_mamba_state_dtype_from_config(vllm_config)
+        return (torch.float32, *rest)
