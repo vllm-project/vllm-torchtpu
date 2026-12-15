@@ -14,7 +14,6 @@
 """MiniMax M3 (text) on TPU."""
 
 import contextlib
-import dataclasses
 import functools
 from collections.abc import Callable, Iterable, Iterator
 from typing import NamedTuple
@@ -748,7 +747,7 @@ class _PingPongMetadata:
 
     def __init__(self, index: int, half: int) -> None:
         self.index, self.half = index, half
-        self._seen: list[tuple[AttentionMetadata, _MicrobatchMetadata]] = []
+        self._seen: list[tuple[AttentionMetadata, AttentionMetadata]] = []
 
     def positions_of(self, positions: torch.Tensor) -> torch.Tensor:
         """This microbatch's rows of the step's positions. The attention
@@ -758,54 +757,39 @@ class _PingPongMetadata:
         every trace of a bucket group to take its inputs in one order)."""
         return positions[self.index * self.half : (self.index + 1) * self.half]
 
-    def __call__(self, metadata: AttentionMetadata) -> "_MicrobatchMetadata":
+    def __call__(
+        self, metadata: AttentionMetadata, *first: torch.Tensor | None
+    ) -> AttentionMetadata:
+        """The microbatch's metadata. ``first``: the inputs the MSA op reads
+        ahead of the metadata (the DCP rank, the caches; None skipped). They
+        are consumed by real ops before the split reads the metadata, so the
+        trace takes them, then the metadata, in the unsplit trace's order
+        (`_microbatch_metadata`)."""
         for src, out in self._seen:
             if src is metadata:
                 return out
-        out = _MicrobatchMetadata(metadata, self.index, self.half)
+        out = _microbatch_metadata(metadata, self.index, self.half, first)
         self._seen.append((metadata, out))
         return out
 
 
-_SPLIT_FIELDS = ("seq_lens", "block_tables", "query_start_loc", "request_distribution")
-
-
-class _MicrobatchMetadata:
-    """A microbatch's `AttentionMetadata` (`_PingPongMetadata`), split from
-    the step's when the MSA op first reads one of the split fields, not when
-    the attention hands it over: the op reads other inputs first (the DCP
-    lane), and the trace must take its inputs in the unsplit trace's order.
-    The other fields are the step's."""
-
-    def __init__(self, metadata: AttentionMetadata, index: int, half: int) -> None:
-        self._metadata, self._index, self._half = metadata, index, half
-        self._split: AttentionMetadata | None = None
-
-    def _split_field(self, name: str):
-        if self._split is None:
-            self._split = _microbatch_metadata(self._metadata, self._index, self._half)
-        return getattr(self._split, name)
-
-
-for _f in dataclasses.fields(AttentionMetadata):
-    setattr(
-        _MicrobatchMetadata,
-        _f.name,
-        property(
-            (lambda self, n=_f.name: self._split_field(n))
-            if _f.name in _SPLIT_FIELDS
-            else (lambda self, n=_f.name: getattr(self._metadata, n))
-        ),
-    )
-del _f
-
-
 def _microbatch_metadata(
-    metadata: AttentionMetadata, index: int, half: int
+    metadata: AttentionMetadata,
+    index: int,
+    half: int,
+    first: tuple[torch.Tensor | None, ...] = (),
 ) -> AttentionMetadata:
-    """`_PingPongMetadata`'s split. Reads the step tensors in the MSA ops'
-    argument order (seq_lens, block_tables, query_start_loc,
-    request_distribution), so the trace lifts them in the unsplit order."""
+    """`_PingPongMetadata`'s split. A graph input is lifted where an op
+    first consumes it (a shape read does not), so this consumes ``first``,
+    then the step tensors, each by a real op, in the MSA ops' argument
+    order (the DCP rank, the caches, seq_lens, block_tables,
+    query_start_loc, request_distribution): the trace lifts them in the
+    unsplit order. The reads add zero to ``request_distribution``."""
+    # ``first`` before any read of a step tensor (even a None check).
+    zero = 0
+    for t in first:
+        if isinstance(t, torch.Tensor):
+            zero = zero + t.reshape(-1)[:1].to(torch.int32).sum() * 0
     seq_lens = metadata.seq_lens
     block_tables = metadata.block_tables
     qsl = metadata.query_start_loc
@@ -815,6 +799,8 @@ def _microbatch_metadata(
             "TPU_MINIMAX_M3_SP_PINGPONG: the step's attention metadata lacks "
             "seq_lens / block_tables / query_start_loc / request_distribution"
         )
+    for t in (seq_lens, block_tables, qsl, dist):
+        zero = zero + t.reshape(-1)[:1].to(torch.int32).sum() * 0
     seqs = seq_lens.shape[0]
     starts, ends = qsl[:seqs], qsl[1 : seqs + 1]
     req = torch.arange(seqs, dtype=qsl.dtype, device=qsl.device)
@@ -846,6 +832,7 @@ def _microbatch_metadata(
                 dist[2] - done,
             ]
         )
+    dist_out = dist_out + zero.to(dist_out.dtype)
     return AttentionMetadata(
         input_positions=metadata.input_positions,
         block_tables=table_out,
@@ -950,34 +937,6 @@ def _pingpong_metadata_ok() -> bool:
         "the step's attention metadata is not per-layer AttentionMetadata"
     )
     return False
-
-
-def _lift_step_metadata() -> None:
-    """Make the step's attention metadata tensors graph inputs now, ahead
-    of everything else, on every step (no op: a shape read lifts a tensor).
-
-    The subgraph's input list follows first use, and vllm_torchtpu
-    shape_variants needs every trace of a bucket group (the small
-    unsplit buckets, the SP steps, the ping-pong steps) to take its inputs
-    in one order. The MSA ops read the metadata in the middle of their
-    argument lists (after the DCP rank, the caches, ...), while a ping-pong
-    step splits the metadata in the graph (`_microbatch_metadata`) before
-    the op's other inputs are read; lifted here, the metadata sits at the
-    same place in every trace."""
-    if not is_forward_context_available():
-        return
-    metadata = get_forward_context().attn_metadata
-    if not isinstance(metadata, dict):
-        return
-    seen: list[AttentionMetadata] = []
-    for m in metadata.values():
-        if not isinstance(m, AttentionMetadata) or any(m is s for s in seen):
-            continue
-        seen.append(m)
-        for name in _SPLIT_FIELDS:
-            t = getattr(m, name)
-            if isinstance(t, torch.Tensor):
-                _ = t.shape
 
 
 def _pingpong_join(parts: list[torch.Tensor], sharded: bool) -> torch.Tensor:
@@ -1203,7 +1162,6 @@ class MiniMaxM3Model(nn.Module):
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        _lift_step_metadata()
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)

@@ -308,7 +308,9 @@ class _Microbatch(Protocol):
     """An SP ping-pong microbatch's maps (model.py `_PingPongMetadata`):
     the step's metadata of a layer, and the step's positions, to its rows'."""
 
-    def __call__(self, metadata: AttentionMetadata) -> AttentionMetadata: ...
+    def __call__(
+        self, metadata: AttentionMetadata, *first: torch.Tensor | None
+    ) -> AttentionMetadata: ...
 
     def positions_of(self, positions: torch.Tensor) -> torch.Tensor: ...
 
@@ -796,7 +798,15 @@ class MiniMaxM3SparseAttention(nn.Module):
                 extra["full"] = self.index_reuse_full
             index_cache = self.index_cache.kv_cache
             if microbatch is not None:
-                layer_metadata = microbatch(layer_metadata)
+                # The op takes the DCP rank and the caches ahead of the
+                # metadata: the split consumes them first, in that order.
+                layer_metadata = microbatch(
+                    layer_metadata,
+                    extra.get("dcp_rank"),
+                    kv_cache,
+                    index_cache,
+                    extra.get("scale_cache"),
+                )
             attn_output = self.msa_op(
                 q,
                 k.view(num_tokens, self.num_kv_heads, self.head_dim),

@@ -641,9 +641,10 @@ def test_pingpong_g1_emulated(tp, monkeypatch):
 
 
 # ------------------------------------------------------ Dynamo trace
-def _ranked(dcp_rank, seq_lens, block_tables, query_start_loc, request_distribution):
+def _ranked(dcp_rank, cache, seq_lens, block_tables, query_start_loc, request_distribution):
     return (
         dcp_rank * 0
+        + cache[0, 0, 0] * 0
         + seq_lens.sum()
         + block_tables.sum()
         + query_start_loc.sum()
@@ -651,9 +652,12 @@ def _ranked(dcp_rank, seq_lens, block_tables, query_start_loc, request_distribut
     )
 
 
-def _dcp_op(metadata, *, dcp_rank):
+def _dcp_op(metadata, cache, *, dcp_rank):
+    """As the DCP MSA op: the DCP rank (a keyword argument) and the cache
+    are first read by a call whose later arguments are the metadata."""
     return _ranked(
         dcp_rank,
+        cache,
         metadata.seq_lens,
         metadata.block_tables,
         metadata.query_start_loc,
@@ -687,12 +691,10 @@ class _TraceAttn(_CacheAttn):
         h = h + positions[:, None].float() * 0.0
         md = _CTX.attn_metadata[self.prefix]
         cache = self.cache
+        extra = {"dcp_rank": self.lane}
         if microbatch is not None:
-            md = microbatch(md)
-        # As the DCP MSA op: the DCP rank comes in through its keyword
-        # arguments and is first read by a call whose later arguments are
-        # the metadata tensors.
-        s = _dcp_op(md, **{"dcp_rank": self.lane})
+            md = microbatch(md, extra["dcp_rank"], cache)
+        s = _dcp_op(md, cache, **extra)
         h = (h + s.float() * 1e-6 + cache[0, 0, 0] * 1e-6).to(torch.bfloat16)
         if not project:
             return (h, None) if row_amax else h
