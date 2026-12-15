@@ -473,7 +473,7 @@ def test_cli_parses_unified_pool_and_reserve_flags() -> None:
             "--output-dir",
             "/tmp/out",
             "--unified-hybrid-pool",
-            "--rvllm-runtime-reserve-gib",
+            "--runtime-reserve-gib",
             "6.5",
         ]
     )
@@ -483,18 +483,6 @@ def test_cli_parses_unified_pool_and_reserve_flags() -> None:
     defaults = cli.parse_args(["--model", "dummy/model", "--output-dir", "/tmp/out"])
     assert defaults.unified_hybrid_pool is False
     assert defaults.runtime_reserve_gib == pytest.approx(4.0)
-
-    primary = cli.parse_args(
-        [
-            "--model",
-            "dummy/model",
-            "--output-dir",
-            "/tmp/out",
-            "--runtime-reserve-gib",
-            "2.5",
-        ]
-    )
-    assert primary.runtime_reserve_gib == pytest.approx(2.5)
 
 
 # ---------------------------------------------------------------------------

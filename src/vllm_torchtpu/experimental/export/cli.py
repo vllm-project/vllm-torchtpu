@@ -220,8 +220,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     export_group.add_argument(
         "--runtime-reserve-gib",
-        "--rvllm-runtime-reserve-gib",
-        dest="runtime_reserve_gib",
         type=float,
         default=4.0,
         help=(
