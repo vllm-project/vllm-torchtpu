@@ -884,7 +884,8 @@ def test_build_moe_tpu_matches_reference(mode: str) -> None:
 
 # Two EP ranks, each a torchrun worker on one device of the multichip pod.
 _EP_WORLD_SIZE = 2
-# Under the multichip lane's pytest --timeout=600.
+# With torchrun_worker_env_in_child's 100 s, under the multichip lane's pytest
+# --timeout=600.
 _EP_LAUNCH_TIMEOUT_SECONDS = 480
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -987,7 +988,7 @@ def test_build_moe_ep_sp_matches_reference_on_two_ranks(tmp_path: Path) -> None:
     from tests.distributed.tpu_test_utils import (  # noqa: PLC0415
         launch_torchrun_workers,
         read_worker_results,
-        torchrun_worker_env,
+        torchrun_worker_env_in_child,
     )
 
     result_dir = tmp_path / "ep_sp_moe"
@@ -996,7 +997,8 @@ def test_build_moe_ep_sp_matches_reference_on_two_ranks(tmp_path: Path) -> None:
         Path(__file__).resolve(),
         result_dir,
         world_size=_EP_WORLD_SIZE,
-        env=torchrun_worker_env(_EP_WORLD_SIZE),
+        # In a child: the lane's other tests launch eight ranks.
+        env=torchrun_worker_env_in_child(_EP_WORLD_SIZE, tmp_path),
         cwd=_REPO_ROOT,
         timeout=_EP_LAUNCH_TIMEOUT_SECONDS,
     )
