@@ -1839,20 +1839,22 @@ def run_bootstrap(
     # is no build-level input: CI_SUITE=functional/performance are the ways to
     # ask for one without the other.
     heavy_perf = nightly if suite.heavy_perf is None else suite.heavy_perf
-    # PR builds (a push, `/ci run` or `/ci precheck`) and merge-queue builds fail
-    # fast. Post-merge, canary and nightly-suite builds need every failure, as
-    # does a TPU generation extra (v6e steps may fail).
-    fail_fast = (
-        (ctx.is_pr or ctx.is_ci_command or ctx.is_merge_queue)
+    # A merge-queue build is the merge gate, so it fails fast whatever its suite:
+    # its first failure already decides the merge. A PR build (a push, `/ci run`
+    # or `/ci precheck`) fails fast too, unless it runs the nightly suite or names
+    # a TPU generation extra (v6e steps may fail): those, like post-merge, canary
+    # and nightly builds, report every failure.
+    fail_fast = ctx.is_merge_queue or (
+        (ctx.is_pr or ctx.is_ci_command)
         and not nightly
         and not ctx.extras & set(tpu_generations.TPU_GENERATION_EXTRAS)
     )
-    # A fail-fast queue build runs every lane in one stage, as post-merge builds
-    # do, rather than holding TPU until the CPU checks pass: the queue's check
-    # timeout (360 min at most) covers the whole build, the PR's own build
+    # A merge-queue build also runs every lane in one stage, as a post-merge
+    # build does, rather than holding TPU until the CPU checks pass: the queue's
+    # check timeout (360 min at most) covers the whole build, the PR's own build
     # already ran the CPU checks, and failing fast still ends the build at the
-    # first CPU failure. A nightly-suite queue build keeps the CPU gate.
-    queue_one_stage = ctx.is_merge_queue and fail_fast and len(suite.stages) > 1
+    # first CPU failure.
+    queue_one_stage = ctx.is_merge_queue and len(suite.stages) > 1
     nightly_tag = " [NIGHTLY=1]" if nightly else ""
     if heavy_perf != nightly:
         nightly_tag += " [heavy perf]" if heavy_perf else " [no heavy perf]"

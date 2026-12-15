@@ -8,7 +8,7 @@ and every step runs in a pod through `.buildkite/kubernetes/run.sh`.
 
 | Pipeline | Trigger / Schedule | Suite / Env | Purpose |
 | --- | --- | --- | --- |
-| `vllm-torchtpu-ci` | PRs, merge queue, post-merge `main`, every-4h `CI_SUITE=perf`, daily 02:00 PT `NIGHTLY=1` | PR suites (two stages; one stage for a fail-fast merge-queue build), `default`, `perf`, `full` | Core unit, integration, perf/eval, and model-matrix tests |
+| `vllm-torchtpu-ci` | PRs, merge queue, post-merge `main`, every-4h `CI_SUITE=perf`, daily 02:00 PT `NIGHTLY=1` | PR suites (two stages; one stage in the merge queue), `default`, `perf`, `full` | Core unit, integration, perf/eval, and model-matrix tests |
 | `vllm-torchtpu-nightly` | Daily 02:00 PT (pending: once `vllm-torchtpu-nightly-image` is renamed) | `pipeline_nightly.yml` | Builds candidate `ci`/`dev`/`prod` images, triggers `vllm-torchtpu-functional` and `vllm-torchtpu-performance` with the candidate `dev` and `prod` digests, promotes the tested digests (`latest`, `nightly-YYYYMMDD`, `lkg`) when both pass |
 | `vllm-torchtpu-functional` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `functional` (auto-selected by slug; trigger sets `CI_SUITE=functional`, `NIGHTLY=1`, `CI_IMAGE`, `CI_IMAGE_PROD`, and `KUBE_OWNS_NIGHTLY=1` for the scheduled run only) | CPU checks, test wheels, unit, integration, verify, and light perf |
 | `vllm-torchtpu-performance` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `performance` (auto-selected by slug; trigger sets `CI_SUITE=performance`, `NIGHTLY=1`, `CI_IMAGE`, `CI_IMAGE_PROD`) | Light and heavy perf/eval |
@@ -86,13 +86,13 @@ uploads the TPU lanes (`tests`, `integration`, `verify`, plus `perf` with
 `run-perf-eval` or `run-full-ci`) only after every stage-0 step (the image
 builds, the CPU checks and the test wheels) passes.
 
-A PR build (a push, `/ci run` or `/ci precheck`) and a merge-queue build stop
-early: as soon as one step fails, Buildkite cancels its other steps, running or
-still waiting (`cancel_on_build_failing`), and each unit-test shard stops at its
-first failing test (`pytest -x`). So they show the first failure, not all of
-them. A build that runs the nightly suite (`run-full-ci`, `/ci merge
-nightly-suite`, every `releases/*` queue build) or names `tpu-all` or
-`tpu-v6e`, and every other kind of build, runs every test. Retrying a failed
+A merge-queue build, whatever its suite, and a PR build (a push, `/ci run` or
+`/ci precheck`) stop early: as soon as one step fails, Buildkite cancels its
+other steps, running or still waiting (`cancel_on_build_failing`), and each
+unit-test shard stops at its first failing test (`pytest -x`). So they show the
+first failure, not all of them. A PR build that runs the nightly suite
+(`run-full-ci`, `/ci run nightly-suite`) or names `tpu-all` or `tpu-v6e`, and
+every other kind of build, runs every test. Retrying a failed
 stage-0 step in Buildkite releases the `wait` once the retry passes and runs
 the uploader step. On a PR build that is not enough: the failure also
 cancelled the other steps, and the `wait` does not run past a cancelled step.
@@ -227,11 +227,11 @@ exclusive (`bootstrap.py` fails the build if more than one is set; `ready` and
 
 GitHub merge-queue builds (`BUILDKITE_MERGE_QUEUE_BASE_BRANCH`) and `/ci run`
 builds (`CI_RUN_TPU=1`, with optional `CI_EXTRAS=perf-eval,nightly-suite`) use
-the same PR suites. A merge-queue build that stops early (above) runs all of
-its suite's lanes in one stage, as a post-merge build does, so the TPU lanes
-start with the CPU checks instead of after them: the queue's check timeout
-(360 minutes at most) covers the whole build, and the PR's own build already
-ran the CPU checks. A nightly-suite queue build keeps the two stages.
+the same PR suites. A merge-queue build runs all of its suite's lanes in one
+stage, as a post-merge build does, so the TPU lanes start with the CPU checks
+instead of after them: the queue's check timeout (360 minutes at most) covers
+the whole build, the PR's own build already ran the CPU checks, and stopping
+early (above) still ends the build at the first CPU failure.
 Merge-queue builds run at `post-merge` priority
 (11, uncapped), read optional `perf-eval`, `nightly-suite`, or `precheck-only`
 extras from the PR's `/ci merge` bot marker bound to the PR head SHA (and

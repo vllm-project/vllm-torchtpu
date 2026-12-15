@@ -2526,16 +2526,18 @@ class TestBootstrapUnits(unittest.TestCase):
             mq_marker=(("precheck-only",), "alice", None),
         )
         self.assertEqual(mq_rel.mq_extras_calls, [])
-        self.assertTrue(
-            mq_rel.annotations[0][2].startswith(
-                "CI suite: pr+nightly-suite [NIGHTLY=1]: "
-            )
+        # Like every queue build, it runs in one stage and fails fast: the merge
+        # gate needs its first failure, not a full report.
+        self.assertEqual(
+            mq_rel.annotations[0][2],
+            "CI suite: pr+nightly-suite [NIGHTLY=1]: merge queue: the CPU checks, "
+            "test wheels and TPU lanes start together; the build stops at the first "
+            "failure",
         )
-        mq_rel_stage1 = self._run_next_stage(mq_rel)
-        self.assertIn(_PERF[0], [u[0] for u in mq_rel_stage1.uploads])
-        # A nightly-suite queue build keeps the CPU gate and runs every test.
-        self.assertNotIn("merge queue", mq_rel.annotations[0][2])
-        self._assert_no_fail_fast([*mq_rel.uploads, *mq_rel_stage1.uploads])
+        mq_rel_lanes = [u[0] for u in mq_rel.uploads]
+        self.assertNotIn("upload_stages", mq_rel_lanes)
+        self.assertIn(_PERF[0], mq_rel_lanes)
+        self._assert_fails_fast(mq_rel.uploads)
 
         # Merge queue without BUILDKITE_MERGE_QUEUE_BASE_COMMIT falls back to
         # fetching the base branch ref, and with precheck-only marker runs pr+cpu-only.
@@ -3058,10 +3060,8 @@ class TestBootstrapUnits(unittest.TestCase):
                 files=[script],
             )
             self.assertNotIn("diff-aware", dict(mq.meta), base)
-            # A main queue build runs in one stage; a release queue build runs
-            # the nightly suite, which keeps the CPU gate.
-            tpu_stage = mq if base == "main" else self._run_next_stage(mq)
-            self.assertEqual(skipped_keys(tpu_stage), {}, base)
+            # A queue build uploads every lane in its one stage.
+            self.assertEqual(skipped_keys(mq), {}, base)
         # Nor does a PR build with NIGHTLY=1 set on it, or one that tests
         # another vLLM commit or a canary wheel.
         for extra in (
@@ -3218,8 +3218,8 @@ class TestBootstrapUnits(unittest.TestCase):
     def test_scope_equivalence_across_channels(self) -> None:
         """All channels for a given scope choose the same Suite and upload the same
         steps; only priority, concurrency_group, fail-fast (PR and merge-queue
-        builds), the stage layout (a fail-fast queue build uploads every lane in
-        one stage), and annotation context differ."""
+        builds), the stage layout (a queue build uploads every lane in one
+        stage), and annotation context differ."""
         bp = self.bp
 
         def _normalize_lane_uploads(
@@ -3379,7 +3379,8 @@ class TestBootstrapUnits(unittest.TestCase):
                         self.assertEqual(lanes, baseline_lanes)
 
         # Release-branch merge queue uploads the exact same 6 lanes and steps
-        # (with NIGHTLY=1) as the `full` suite on a direct release branch.
+        # (with NIGHTLY=1) as the `full` suite on a direct release branch, in
+        # one stage like it (and failing fast, which the normalizer drops).
         mq_rel_s0 = self._run_bootstrap(
             {
                 "BUILDKITE_BRANCH": (
@@ -3388,10 +3389,9 @@ class TestBootstrapUnits(unittest.TestCase):
                 "BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "releases/v0.32.0",
             }
         )
-        mq_rel_s1 = self._run_next_stage(mq_rel_s0)
         direct_rel = self._run_bootstrap({"BUILDKITE_BRANCH": "releases/v0.32.0"})
         self.assertEqual(
-            dict(_normalize_lane_uploads(mq_rel_s0, mq_rel_s1)),
+            dict(_normalize_lane_uploads(mq_rel_s0, None)),
             dict(_normalize_lane_uploads(direct_rel, None)),
         )
 
