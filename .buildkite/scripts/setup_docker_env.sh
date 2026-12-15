@@ -24,11 +24,11 @@ case "${TARGET}" in
   dev)
     IMAGE_SUFFIX=""
     ;;
-  omni | prod)
+  prod)
     IMAGE_SUFFIX="-${TARGET}"
     ;;
   *)
-    echo "[FATAL] Unsupported target '${TARGET}'; expected dev, omni, or prod." >&2
+    echo "[FATAL] Unsupported target '${TARGET}'; expected dev or prod." >&2
     exit 1
     ;;
 esac
@@ -234,7 +234,7 @@ for image_tag in "${IMAGES_TO_PUSH[@]}"; do
 done
 
 # Publish image tag metadata for downstream test steps without overwriting
-# non-omni keys when building TARGET=omni.
+# non-prod keys when building TARGET=prod.
 buildkite-agent meta-data set "CI_IMAGE_TAG${IMAGE_SUFFIX}" "${OVERRIDE_IMAGE_TAG}"
 buildkite-agent meta-data set "${VERSION_META_KEY}" "${OVERRIDE_VERSION}"
 
