@@ -2370,9 +2370,11 @@ def _pair_loop(
                         wait(w + j, width)
                 # Each tile's QK dot is issued `_DECODE_QK_AHEAD` tiles ahead
                 # of its softmax and p @ v, so the MXUs have the next tiles'
-                # scores to compute while the VPU runs a tile's softmax.
+                # scores to compute while the VPU runs a tile's softmax (lean
+                # sets only: the 32-token calls' plain 4-tile sets measured
+                # +1.6..3.7% a step with it in the decode microbenchmark).
                 steps = [g.attend_steps(width, True) for g in gs]
-                ahead = min(_DECODE_QK_AHEAD, n)
+                ahead = min(_DECODE_QK_AHEAD, n) if lean else 0
                 for j in range(n + ahead):
                     if j < n:
                         next(steps[j], None)
@@ -4433,9 +4435,10 @@ _Q_IN_HBM_MIN_TOKENS = 128
 # -2..-8%; 480 / 512 tokens -9.7 / -9.8% once their heads run one grid step,
 # `DECODE_TILES_PER_STEP`).
 _DECODE_TILES_PER_BODY = 8
-# Tiles of a paired decode set whose QK dots run ahead of the softmax and
-# p @ v of the set's earlier tiles (`_pair_loop`; the 4-bit max-free "pv1"
-# groups of decode calls, `attend_steps`); 0 = one tile at a time.
+# Tiles of a lean paired decode set (`_LEAN_MIN_TOKENS`) whose QK dots run
+# ahead of the softmax and p @ v of the set's earlier tiles (`_pair_loop`; the
+# 4-bit max-free "pv1" groups of decode calls, `attend_steps`); 0 = one tile
+# at a time.
 _DECODE_QK_AHEAD = 1
 # `pair` + `rows` decode calls of at least this many tokens scalar-prefetch
 # the whole table instead of streaming its rows: the prefetch's fixed cost
