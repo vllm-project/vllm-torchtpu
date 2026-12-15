@@ -54,8 +54,17 @@ def test_global_decode_blocks_are_capped():
 
 def test_sliding_decode_blocks_follow_the_window():
     bs = _decode_blocks(pages_per_seq=1024, sliding_window=512)
-    expected = K._V7_DECODE_SLIDING_BKV_PER_WINDOW * 512
-    assert bs["bkv_sz"] == bs["bkv_csz"] == expected
+    assert bs["bkv_sz"] == bs["bkv_csz"] == 512 + 128
+
+
+@pytest.mark.parametrize("page_size", [16, 64, 128])
+@pytest.mark.parametrize("sliding_window", [1, 100, 128, 512, 1000])
+def test_sliding_decode_window_fits_one_block(page_size, sliding_window):
+    # The decode stage starts a row at the page of its first key in the window.
+    bkv_sz = _decode_blocks(1024, sliding_window, page_size=page_size)["bkv_sz"]
+    for kv_len in range(1, 4 * sliding_window + 2 * page_size):
+        first_page = max(kv_len - sliding_window, 0) // page_size
+        assert kv_len - first_page * page_size <= bkv_sz
 
 
 @pytest.mark.parametrize("pages_per_seq", [1, 3, 40, 48, 1024])
