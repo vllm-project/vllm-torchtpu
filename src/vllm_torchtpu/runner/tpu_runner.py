@@ -6835,6 +6835,7 @@ class TPUModelRunner(GPUModelRunner):
             draft = self._async_drafter.draft_model if self._is_async_drafter else None
             arm(self.model, draft)
         self._install_model_all_reduce()
+        self._arm_low_latency_all_reduce()
         self._arm_hier_reduce_scatter()
         # Loading builds programs of its own, and which ones differs from run
         # to run. Report them here, so that the next report holds only what a
@@ -6848,6 +6849,15 @@ class TPUModelRunner(GPUModelRunner):
         from vllm_torchtpu.distributed.tpu_communicator import install_model_all_reduce
 
         install_model_all_reduce(self.model, self.vllm_config, self.device)
+
+    def _arm_low_latency_all_reduce(self) -> None:
+        """Arms TPU_LOW_LATENCY_ALL_REDUCE once, outside Dynamo: it runs
+        collectives and the kernel's self-test."""
+        from vllm_torchtpu.distributed.low_latency_all_reduce import (
+            prebuild_low_latency_all_reduce,
+        )
+
+        prebuild_low_latency_all_reduce(self.device)
 
     def _arm_hier_reduce_scatter(self) -> None:
         """Arms TPU_MOE_EP_HIER_RS once, outside Dynamo: it runs collectives."""
