@@ -603,6 +603,21 @@ def _slot_copy(src, vm, sems, slot):
     return pltpu.make_async_copy(src, vm.at[slot], sems.at[slot])
 
 
+class _CopyGroup:
+    """Several async copies started and waited as one."""
+
+    def __init__(self, copies):
+        self.copies = copies
+
+    def start(self, **kwargs):
+        for copy in self.copies:
+            copy.start(**kwargs)
+
+    def wait(self):
+        for copy in self.copies:
+            copy.wait()
+
+
 def _rows_wait(sem, ref, rows):
     """Block until `rows` rows' worth of DMAs on `sem` have landed."""
     pltpu.make_async_copy(ref.at[pl.ds(0, rows)], ref.at[pl.ds(0, rows)], sem).wait()
@@ -652,6 +667,7 @@ def _build_fused_ep_moe_kernel(
     has_w2_bias=False,
     pad_scale_rows=False,
     logical_intermediate_size=None,
+    trimmed_weights=False,
     packed_tables=False,
     occupied_slots=None,
     density_rows_alloc=None,
@@ -669,6 +685,9 @@ def _build_fused_ep_moe_kernel(
     sized for all `g_local` slots. None means every slot can.
     density_rows_alloc: the slab rows the same bucket gets without the extra
     slots, for those estimates only (see density_choices).
+    trimmed_weights: w1 and w2 in HBM hold only the logical intermediate's
+    columns and rows (host.kernel_intermediate); the weight slots keep the
+    padded `inter` layout and receive the same live columns and rows.
 
     `pad_scale_rows` takes the four-bit scale tables as [G, rows, N] with
     rows = host.fp4_scale_rows(K, rhs_qb, padded=True): K / rhs_qb blocks
@@ -715,6 +734,8 @@ def _build_fused_ep_moe_kernel(
             "logical intermediate optimization requires FP4/G512, no W1 bias, "
             "a positive 256-aligned logical size, and less than one trailing G512 block"
         )
+    if trimmed_weights and not trim_gate_up_padding:
+        raise ValueError("trimmed weights need a logical intermediate below inter")
     # This is the last N column read, not the end of the physical allocation.
     w1_last_valid_column = inter + effective_inter
 
@@ -1155,6 +1176,19 @@ def _build_fused_ep_moe_kernel(
 
         def w1_copy(expert, slot):
             """The gate/up weight slab of `expert`, into weight slot `slot`."""
+            if trimmed_weights:
+                # The trimmed slab's up half starts at effective_inter; the
+                # slot's at inter. Its padded columns are never read.
+                return _CopyGroup(
+                    tuple(
+                        pltpu.make_async_copy(
+                            w1_hbm.at[expert, :, pl.ds(src, effective_inter)],
+                            w1_vm.at[slot, :, pl.ds(dst, effective_inter)],
+                            w1_sems.at[slot],
+                        )
+                        for src, dst in ((0, 0), (effective_inter, inter))
+                    )
+                )
             return _slot_copy(w1_hbm.at[expert], w1_vm, w1_sems, slot)
 
         def w2_copy(expert, slot):

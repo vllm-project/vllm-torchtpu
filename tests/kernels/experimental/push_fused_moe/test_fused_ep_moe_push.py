@@ -1422,3 +1422,67 @@ def test_served_dims_shared_row_copies_are_bit_exact(wide):
     for want, got in zip(*outs):
         assert np.isfinite(got.astype(np.float32)).all()
         np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+
+
+def _trim(weights):
+    """The served weights trimmed to the logical intermediate: each gate/up
+    half of w1 and the rows of w2 cut to 2304 (v2 host.kernel_intermediate);
+    the scales keep the padded width."""
+    w1, w2, s1, s2 = weights
+    inter, logical = SERVED_INTER, SERVED_LOGICAL_INTER
+    shard = w1.sharding
+
+    def cut(w1, w2):
+        gate_up = (w1[..., :logical], w1[..., inter : inter + logical])
+        return jnp.concatenate(gate_up, axis=-1), w2[:, :logical]
+
+    w1t, w2t = jax.jit(cut, out_shardings=(shard, shard))(w1, w2)
+    assert w1t.shape[-1] == 2 * logical and w2t.shape[1] == logical
+    return w1t, w2t, s1, s2
+
+
+@pytest.mark.parametrize(
+    "layer,g_local,rows",
+    [("push", 48, 16), ("push", 25, 288), ("v2", 25, 288)],
+    ids=["push_decode", "push_g25", "v2_g25"],
+)
+def test_served_dims_trimmed_weights_are_bit_exact(layer, g_local, rows):
+    """Weights stored without the intermediate padding give the padded
+    weights' output bit for bit: the kernels copy the same live columns and
+    rows into the same padded weight slots. Hot experts and padded rows
+    routed nowhere; the rotated trimmed weights are the control."""
+    mesh = _mesh()
+    e_total = EP * g_local
+    padded = _served_fp4_weights(mesh, 131, e_total=e_total)
+    trimmed = _trim(padded)
+    x, gating = _inputs(
+        mesh, 132, hidden=SERVED_HIDDEN, e_logical=e_total, tokens=EP * rows
+    )
+    gating = gating.at[1::5].set(-jnp.inf)
+    bias = np.zeros(e_total, np.float32)
+    bias[np.random.default_rng(133).choice(e_total, 3, replace=False)] = 3.0
+    common = dict(
+        topk=6,
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP4,
+        rhs_qb=512,
+        sharded_plan=True,
+        scoring_fn="sqrtsoftplus",
+        score_bias=jax.device_put(bias, NamedSharding(mesh, P())),
+        routed_scaling_factor=1.5,
+        act_fn="silu_and_mul_with_clamp",
+        logical_intermediate_size=SERVED_LOGICAL_INTER,
+    )
+    if layer == "push":
+        fn = fused_ep_moe_push
+        common.update(sc_prepush=2, tc_exchange=True, hbm_staging=rows > 64)
+    else:
+        fn = fused_ep_moe_v2
+    want = np.asarray(fn(x, *padded, gating, **common))
+    got = np.asarray(fn(x, *trimmed, gating, **common))
+    assert np.isfinite(got.astype(np.float32)).all()
+    np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+    wrong = fn(x, *_roll(trimmed), gating, **common)
+    assert _rel(wrong, want) > CONTROL_BOUND

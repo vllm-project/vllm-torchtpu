@@ -182,6 +182,25 @@ def align_up(v, m):
     return -(-v // m) * m
 
 
+def kernel_intermediate(stored_inter, logical_intermediate_size, rhs_qb):
+    """(the kernel's intermediate width, whether the weights are trimmed).
+
+    Four-bit weights whose intermediate is not a whole `rhs_qb` block come
+    either padded to one (`stored_inter` > logical) or trimmed: w1 holds only
+    the logical gate and up columns and w2 only the logical rows, so
+    `stored_inter` == logical. The kernel blocks the FFN at the padded width
+    either way and copies the same live columns and rows; the trimmed form
+    only saves the padding's HBM.
+    """
+    if (
+        logical_intermediate_size is None
+        or stored_inter != logical_intermediate_size
+        or stored_inter % rhs_qb == 0
+    ):
+        return stored_inter, False
+    return align_up(stored_inter, rhs_qb), True
+
+
 def token_gather_window_rows(tile_m):
     """Int32 rows in one aligned HBM-to-SMEM token-gather window."""
     return TOKEN_GATHER_TILES_PER_WINDOW * tile_m + TOKEN_GATHER_DMA_ALIGNMENT

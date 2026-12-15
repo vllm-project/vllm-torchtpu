@@ -57,6 +57,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     WEIGHT_DMA_PRIORITY,
     _all_pairs_barrier,
     _and_nonempty,
+    _CopyGroup,
     _rows_wait,
     _slot_copy,
     _tile_row_scales,
@@ -90,21 +91,6 @@ HEIGHT_RUNGS = 2
 # heavier tiles of a full 64-row bucket where they were.
 DECODE_PUSH_TOKENS = 64
 DECODE_HEIGHT_RUNGS = (16, 64, 128)
-
-
-class _CopyGroup:
-    """Several async copies started and waited as one."""
-
-    def __init__(self, copies):
-        self.copies = copies
-
-    def start(self, **kwargs):
-        for copy in self.copies:
-            copy.start(**kwargs)
-
-    def wait(self):
-        for copy in self.copies:
-            copy.wait()
 
 
 def tile_height_rungs(tile_m, override=0):
@@ -160,6 +146,7 @@ def _build_push_moe_kernel(
     has_w2_bias=False,
     pad_scale_rows=False,
     logical_intermediate_size=None,
+    trimmed_weights=False,
     push_tokens,
     sc_prepush,
     height_rungs_override=0,
@@ -202,6 +189,10 @@ def _build_push_moe_kernel(
     viewed per expert. Each slot then stages an expert's whole padded table
     and the FFN reads only its first K / rhs_qb rows, so the result is the
     unpadded build's bit for bit.
+
+    `trimmed_weights`: w1 and w2 in HBM hold only the logical intermediate's
+    columns and rows (host.kernel_intermediate); the weight slots keep the
+    padded `inter` layout and receive the same live columns and rows.
 
     `tail_barrier=False` drops the all-pairs barrier after the transport
     drain. Every write a peer makes into this shard during the call is
@@ -303,6 +294,8 @@ def _build_push_moe_kernel(
             "logical intermediate optimization requires FP4/G512, no W1 bias, "
             "a positive 256-aligned logical size, and less than one trailing G512 block"
         )
+    if trimmed_weights and not trim_gate_up_padding:
+        raise ValueError("trimmed weights need a logical intermediate below inter")
     # This is the last N column read, not the end of the physical allocation.
     w1_last_valid_column = inter + effective_inter
     # The trimmed gate/up slab is two copies, the gate columns then the up
@@ -761,17 +754,19 @@ def _build_push_moe_kernel(
             if split_gate_up:
                 # The gate/up contractions never read either half's padded
                 # columns [effective_inter, inter): copy the two live column
-                # ranges only, each on its own semaphore.
-                halves = ((0, w1_sems), (inter, w1_up_sems))
+                # ranges only, each on its own semaphore. Trimmed weights
+                # hold the up half right after the gate half's live columns.
+                up_src = effective_inter if trimmed_weights else inter
+                halves = ((0, 0, w1_sems), (up_src, inter, w1_up_sems))
                 if half is not None:
                     halves = halves[half : half + 1]
                 copies = tuple(
                     pltpu.make_async_copy(
-                        w1_hbm.at[expert, :, pl.ds(start, effective_inter)],
-                        w1_vm.at[slot, :, pl.ds(start, effective_inter)],
+                        w1_hbm.at[expert, :, pl.ds(src, effective_inter)],
+                        w1_vm.at[slot, :, pl.ds(dst, effective_inter)],
                         sems.at[slot],
                     )
-                    for start, sems in halves
+                    for src, dst, sems in halves
                 )
                 return copies[0] if half is not None else _CopyGroup(copies)
             return _slot_copy(w1_hbm.at[expert], w1_vm, w1_sems, slot)

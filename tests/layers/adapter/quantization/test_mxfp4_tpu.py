@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import pytest
 import torch
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEFactory
 
@@ -245,3 +246,44 @@ def test_device_dequant_matches_cpu_reference_bit_for_bit(device):
         ).cpu()
         assert actual.dtype == expected.dtype
         assert torch.equal(actual, expected)
+
+
+def test_trim_fp4_intermediate_keeps_the_live_values(device):
+    """Trimming requantized fused-EP weights keeps each live gate/up column
+    and down row bit for bit, at the trimmed shapes."""
+    if device.type != "tpu":
+        pytest.skip("native fp4 weights need the TPU bridge")
+    import jax
+    import jax.numpy as jnp
+    from torch_tpu._internal import pallas
+
+    from vllm_torchtpu.layers.adapter.fused_moe import (
+        quantize_native_fp4_kmajor,
+        trim_fp4_intermediate,
+    )
+
+    experts, hidden, inter, logical = 2, 512, 512, 256
+    gen = torch.Generator().manual_seed(0)
+    w13 = torch.randn(experts, hidden, 2 * inter, generator=gen)
+    w13[..., logical:inter] = 0
+    w13[..., inter + logical :] = 0
+    w2 = torch.randn(experts, inter, hidden, generator=gen)
+    w2[:, logical:] = 0
+    q13, _ = quantize_native_fp4_kmajor(w13.bfloat16().to(device), 512, pack=False)
+    q2, _ = quantize_native_fp4_kmajor(w2.bfloat16().to(device), 512, pack=False)
+
+    t13, t2 = trim_fp4_intermediate(q13, q2, logical)
+
+    assert t13.dtype == t2.dtype == torch.float4_e2m1fn_x2
+    assert tuple(t13.shape) == (experts, hidden, logical)
+    assert tuple(t2.shape) == (experts, logical, hidden // 2)
+
+    def to_f32(a: jax.Array) -> jax.Array:
+        return a.astype(jnp.float32)
+
+    widen = pallas.jax_op("test::fp4_widen_f32", to_f32)
+    f13, f2 = widen(q13).cpu(), widen(q2).cpu()
+    live13 = torch.cat([f13[..., :logical], f13[..., inter : inter + logical]], -1)
+    assert torch.count_nonzero(live13) > 0
+    assert torch.equal(widen(t13).cpu(), live13)
+    assert torch.equal(widen(t2).cpu(), f2[:, :logical])

@@ -102,6 +102,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     align_up,
     build_routing_tables,
     fp4_scale_rows,
+    kernel_intermediate,
     local_slab_rows,
     pair_block_hist,
     ragged_stride_bound,
@@ -647,7 +648,14 @@ def fused_ep_moe_push(
             f"expert_load must be i32 [{e_total}], one count per physical slot; "
             f"got {jnp.dtype(expert_load.dtype).name}{tuple(expert_load.shape)}"
         )
-    inter = w1.shape[2] // 2
+    inter, trimmed_weights = kernel_intermediate(
+        w1.shape[2] // 2, logical_intermediate_size, rhs_qb
+    )
+    if w2.shape[1] != w1.shape[2] // 2:
+        raise ValueError(
+            f"w1 {tuple(w1.shape)} and w2 {tuple(w2.shape)} disagree on the "
+            "stored intermediate width"
+        )
     pad_scale_rows = (
         form.has_scales
         and form.scale_layout == "per_contraction_block"
@@ -871,6 +879,7 @@ def fused_ep_moe_push(
             has_w2_bias=has_w2_bias,
             pad_scale_rows=pad_scale_rows,
             logical_intermediate_size=logical_intermediate_size,
+            trimmed_weights=trimmed_weights,
             push_tokens=t_local,
             sc_prepush=0 if fused else n_pre,
             height_rungs_override=height_rungs_override,
@@ -1894,6 +1903,7 @@ def fused_ep_moe_push(
         has_expert_load,
         float(routed_scaling_factor),
         logical_intermediate_size,
+        trimmed_weights,
         n_pre,
         tc_exchange,
         height_rungs_override,

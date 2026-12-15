@@ -41,6 +41,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     build_routing_tables_sharded,
     expert_visit_list,
     fp4_scale_rows,
+    kernel_intermediate,
     local_slab_rows,
     pair_block_hist,
     pow2_shift,
@@ -535,7 +536,14 @@ def fused_ep_moe_v2(
         raise ValueError("both weight scales are supplied together or neither is")
     T, hidden = x.shape
     e_total = w1.shape[0]
-    inter = w1.shape[2] // 2
+    inter, trimmed_weights = kernel_intermediate(
+        w1.shape[2] // 2, logical_intermediate_size, rhs_qb
+    )
+    if w2.shape[1] != w1.shape[2] // 2:
+        raise ValueError(
+            f"w1 {tuple(w1.shape)} and w2 {tuple(w2.shape)} disagree on the "
+            "stored intermediate width"
+        )
     # Where the weight scales' layout is fixed: [E, N] per output channel,
     # [E, blocks, N] per contraction block, which is what the kernel's own
     # operands are. The scales are constants of the weights, so whatever
@@ -735,6 +743,7 @@ def fused_ep_moe_v2(
         has_w2_bias=has_w2_bias,
         pad_scale_rows=pad_scale_rows,
         logical_intermediate_size=logical_intermediate_size,
+        trimmed_weights=trimmed_weights,
         **({"packed_tables": True} if use_plan_kernel else {}),
         # A layout's spare (staging) slots never hold rows: estimate density
         # over the logical experts per shard, with the unplaced slab.
@@ -1431,6 +1440,7 @@ def fused_ep_moe_v2(
         stage,
         gather_positions,
         logical_intermediate_size,
+        trimmed_weights,
     )
     body, out_specs = {
         "fused": (local_fn, (P(ax), P()) if has_expert_load else P(ax)),

@@ -643,6 +643,23 @@ def test_nvfp4_refuses_invalid_contract(fault, block):
     assert _prebuild(layer, weight_format="fp4", rhs_qb=block) is None
 
 
+@pytest.mark.parametrize("logical", [None, 768, 1024])
+def test_nvfp4_trimmed_weights_arm_with_padded_scales(logical):
+    """Weights trimmed to a 768 logical intermediate (padded width 1024):
+    admitted only when the caller certifies that logical size, and the
+    scales keep the padded width the kernel blocks at."""
+    hidden, padded, trimmed = 512, 1024, 768
+    layer = _fp4_layer(hidden=hidden, inter=padded)
+    layer.w13_weight = torch.empty((1, hidden, trimmed), dtype=torch.float4_e2m1fn_x2)
+    layer.w2_weight = torch.empty(
+        (1, trimmed, hidden // 2), dtype=torch.float4_e2m1fn_x2
+    )
+    armed = _prebuild(
+        layer, weight_format="fp4", rhs_qb=512, logical_intermediate_size=logical
+    )
+    assert armed == ("op" if logical == trimmed else None)
+
+
 def test_nvfp4_forward_preserves_single_block_scale_axis():
     layer = _fp4_layer()
     seen = []
@@ -1509,6 +1526,35 @@ def test_mxfp4_prebuild_only_fuses_shared_expert_for_push(
     with patch.object(bridge, "prebuild_fused_moe_ep", return_value="op") as build:
         assert method._prebuild_w4a8(layer, "silu", w13, w2, 512) == "op"
     assert build.call_args.kwargs["shared_limit"] == (shared_limit if enabled else None)
+
+
+@pytest.mark.parametrize("orig,trimmed", [(2304, True), (2560, False)])
+def test_mxfp4_prebuild_admits_weights_trimmed_to_the_logical_size(
+    monkeypatch, orig, trimmed
+):
+    """A 2304-channel intermediate padded to 2560: the op is admitted on
+    weights trimmed to 2304 with scales at 2560, and told the logical size.
+    An unpadded intermediate keeps its weights as they are."""
+    from vllm_torchtpu.layers.adapter.quantization.mxfp4 import (
+        VllmDeepseekV4Mxfp4MoEMethod,
+    )
+
+    monkeypatch.setitem(vars(envs), "MOE_FUSED_EP_KERNEL_IMPL", "push")
+    method = object.__new__(VllmDeepseekV4Mxfp4MoEMethod)
+    method.fused_ep = True
+    layer = _layer(renormalize=True, swiglu_limit=10.0)
+    w13 = torch.empty((4, 512, 2 * 2560), device="meta")
+    w2 = torch.empty((4, 2560, 512), device="meta")
+    with patch.object(bridge, "prebuild_fused_moe_ep", return_value="op") as build:
+        assert method._prebuild_w4a8(layer, "silu", w13, w2, orig) == "op"
+    kwargs = build.call_args.kwargs
+    w1_meta, w2_meta, s1_meta, s2_meta = kwargs["weights"]
+    stored = 2304 if trimmed else 2560
+    assert tuple(w1_meta.shape) == (4, 512, stored)
+    assert tuple(w2_meta.shape) == (4, stored, 256)
+    assert tuple(s1_meta.shape) == (4, 1, 1, 2 * 2560)
+    assert tuple(s2_meta.shape) == (4, 5, 1, 512)
+    assert kwargs["logical_intermediate_size"] == (2304 if trimmed else None)
 
 
 def test_shared_expert_needs_the_push_kernel(monkeypatch):

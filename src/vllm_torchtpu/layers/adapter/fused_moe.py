@@ -18,6 +18,8 @@ import functools
 from collections.abc import Callable
 from typing import Any
 
+import jax
+import jax.numpy as jnp
 import torch
 from torch_tpu._internal import pallas
 
@@ -35,6 +37,7 @@ _fused_moe_kernel_cache: dict[tuple[int, str, bool, Any, bool], Callable] = {}
 _load_kmajor_fp4_op = None
 _requant_kmajor_fp4_ops: dict[int, Callable] = {}
 _quantize_native_fp4_kmajor_ops: dict[tuple[int, bool], Callable] = {}
+_trim_fp4_intermediate_ops: dict[int, Callable] = {}
 
 
 def _resolve_activation_name(activation: Any) -> str:
@@ -141,6 +144,37 @@ def quantize_native_fp4_kmajor(
         )
         _quantize_native_fp4_kmajor_ops[key] = op
     return op(w)
+
+
+def _trim_intermediate(
+    w13: jax.Array, w2: jax.Array, *, logical: int
+) -> tuple[jax.Array, jax.Array]:
+    """Each gate/up half of w13 and the rows of w2 cut to `logical`."""
+    inter = w2.shape[1]
+    gate_up = (w13[..., :logical], w13[..., inter : inter + logical])
+    return jnp.concatenate(gate_up, axis=-1), w2[:, :logical]
+
+
+def trim_fp4_intermediate(
+    w13: torch.Tensor, w2: torch.Tensor, logical: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Drop the intermediate padding past `logical` from native-fp4 expert
+    weights on device: the trimmed form of v2 host.kernel_intermediate.
+
+    In the JAX view of the ``torch.float4_e2m1fn_x2`` tensors (fp4, minor
+    axis twice torch's), w13 [E, K, 2 * inter] becomes [E, K, 2 * logical]
+    -- each of the gate and up halves keeps its first `logical` columns --
+    and w2 [E, inter, N] becomes [E, logical, N]. Kept values are bit for bit
+    the inputs'.
+    """
+    op = _trim_fp4_intermediate_ops.get(logical)
+    if op is None:
+        op = pallas.jax_op(
+            f"pallas::fp4_trim_intermediate_{logical}",
+            functools.partial(_trim_intermediate, logical=logical),
+        )
+        _trim_fp4_intermediate_ops[logical] = op
+    return op(w13, w2)
 
 
 def _allocate_kernel_instance_id() -> int:

@@ -64,6 +64,7 @@ from vllm_torchtpu.distributed.ep_mesh import (
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     PACK4,
     U32_SUBLANE_TILE,
+    kernel_intermediate,
     token_gather_smem_bytes,
 )
 from vllm_torchtpu.layers.adapter import expert_load as expert_load_tap
@@ -917,6 +918,8 @@ def prebuild_fused_moe_ep(
     them; the built op closes over configuration, never these tensors.
     `logical_intermediate_size` certifies trailing zero-padded gate/up and
     down weights; only the loader that creates that padding may supply it.
+    FP4 weights may instead come trimmed to it (v2
+    host.kernel_intermediate), with the scales still at the padded width.
     `row_score_bias` says the caller will pass `score_bias` as [tokens,
     experts], one row per token, instead of the staged [experts] vector.
     `shared_limit` builds the op with the layer's shared expert inside (see
@@ -1074,10 +1077,13 @@ def prebuild_fused_moe_ep(
         weight_format=weight_format,
         rhs_qb=rhs_qb,
         supplies_hash_ids=supplies_hash_ids,
+        logical_intermediate_size=logical_intermediate_size,
     )
     if reason is not None:
         logger.warning_once("Fused EP MoE not engaged: %s", reason)
         return None
+    if weight_format == "fp4":
+        inter, _ = kernel_intermediate(inter, logical_intermediate_size, rhs_qb)
 
     sharded_plan = policy == FusedEPPolicy.REQUIRED or envs.MOE_FUSED_EP_V2_SHARDED_PLAN
     token_replica_groups = ep_token_replica_groups(
@@ -1154,8 +1160,12 @@ def fused_moe_ep_unsupported_reason(
     weight_format="fp8",
     rhs_qb=None,
     supplies_hash_ids=False,
+    logical_intermediate_size: int | None = None,
 ) -> str | None:
-    """Validate prepared (or meta) weights and routing before installation."""
+    """Validate prepared (or meta) weights and routing before installation.
+
+    FP4 weights trimmed to `logical_intermediate_size` (see
+    `prebuild_fused_moe_ep`) keep scales at the kernel's padded width."""
     w1, w2, w1_scale, w2_scale = weights
     if w1.ndim != 3 or w2.ndim != 3 or w2.shape[0] != w1.shape[0]:
         return f"weight rank/expert mismatch {tuple(w1.shape)} {tuple(w2.shape)}"
@@ -1164,6 +1174,8 @@ def fused_moe_ep_unsupported_reason(
     packing = 2 if weight_format == "fp4" else 1
     if w2.shape[1] != inter or w2.shape[2] * packing != hidden:
         return f"w2 {tuple(w2.shape)} is not [E, {inter}, {hidden}]"
+    if weight_format == "fp4" and isinstance(rhs_qb, int) and rhs_qb > 0:
+        inter, _ = kernel_intermediate(inter, logical_intermediate_size, rhs_qb)
     from vllm_torchtpu.kernels.fused_moe.v2.kernel import ACT_FNS
 
     if activation not in ACT_FNS:

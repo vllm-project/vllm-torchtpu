@@ -72,6 +72,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     fused_moe_gmm,
     prebuild_fused_moe_kernel,
     quantize_native_fp4_kmajor,
+    trim_fp4_intermediate,
 )
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
@@ -372,6 +373,24 @@ REQUANTIZED_BLOCK_SIZE = (
 )
 
 
+def _logical_intermediate(orig_intermediate_size: int, inter: int) -> int | None:
+    """The fused EP op's logical intermediate for weights padded to `inter`,
+    or None where the kernel's trailing-block contract does not cover it.
+
+    `_dequantize_and_pad` zero-fills each gate/up half and down K past the
+    logical size; the op then stores the weights trimmed to it
+    (`trim_fp4_intermediate`), and the kernel reads them at the padded width.
+    """
+    if (
+        REQUANTIZED_BLOCK_SIZE == 512
+        and 0 < orig_intermediate_size < inter
+        and orig_intermediate_size % 256 == 0
+        and inter - orig_intermediate_size < REQUANTIZED_BLOCK_SIZE
+    ):
+        return orig_intermediate_size
+    return None
+
+
 def _row_padded_flat_block_scale(scale: torch.Tensor) -> torch.Tensor:
     """[E, K/block, 1, N] -> the kernel's row-padded flat [E * rows, N].
 
@@ -423,7 +442,8 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
         Runs on the padded but still-dequantized tensors: the requantized
         layout is a function of their shapes and the block size, so admission
         needs nothing lossy to have happened yet, and the meta tensors below
-        describe exactly what `_requantize_native_fp4` goes on to produce.
+        describe exactly what `_requantize_native_fp4` goes on to produce,
+        after `trim_fp4_intermediate` where the op takes trimmed weights.
         Shapes are read off those tensors rather than recomputed so the two
         cannot drift apart. Returns the op, or None to leave this layer on GMM.
         """
@@ -457,17 +477,21 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
             return None
         experts, hidden, w13_channels = w13_weight_padded.shape
         inter = w2_weight_padded.shape[1]
+        logical = _logical_intermediate(orig_intermediate_size, inter)
+        # The weights are installed trimmed to the logical intermediate; the
+        # scales keep the padded width the kernel blocks at.
+        stored = inter if logical is None else logical
         # Torch stores two FP4 values per element of a `float4_e2m1fn_x2`
         # tensor, so every shape here has its LAST axis halved against the
         # logical one; the scales are unpacked f32 and keep theirs.
         weights = (
             torch.empty(
-                (experts, hidden, w13_channels // 2),
+                (experts, hidden, stored),
                 dtype=torch.float4_e2m1fn_x2,
                 device="meta",
             ),
             torch.empty(
-                (experts, inter, hidden // 2),
+                (experts, stored, hidden // 2),
                 dtype=torch.float4_e2m1fn_x2,
                 device="meta",
             ),
@@ -489,16 +513,7 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
             rhs_qb=block,
             weights=weights,
             supplies_hash_ids=True,
-            # _dequantize_and_pad zero-fills each gate/up half and down K.
-            # Only opt into the kernel's supported trailing-block contract.
-            logical_intermediate_size=(
-                orig_intermediate_size
-                if block == 512
-                and 0 < orig_intermediate_size < inter
-                and orig_intermediate_size % 256 == 0
-                and inter - orig_intermediate_size < block
-                else None
-            ),
+            logical_intermediate_size=logical,
             policy=FusedEPPolicy.REQUIRED if self.fused_ep else FusedEPPolicy.LEGACY,
             # DeepseekV41MoE mirrors bias_vl onto vision layers; the forward
             # below then hands the kernel one bias row per token.
@@ -764,14 +779,28 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
             device,
             pack=op is None,
         )
+        logical = None
+        if op is not None:
+            # The op reads neither the padded columns and rows of the weights
+            # nor these 4-D scales, only the row-padded copies made below.
+            logical = _logical_intermediate(
+                orig_intermediate, w2_weight_padded.shape[1]
+            )
+            if logical is not None:
+                w13_weight_processed, w2_weight_processed = trim_fp4_intermediate(
+                    w13_weight_processed, w2_weight_processed, logical
+                )
         self._release_source_weights(layer)
 
         layer.w13_weight = torch.nn.Parameter(w13_weight_processed, requires_grad=False)
         layer.w2_weight = torch.nn.Parameter(w2_weight_processed, requires_grad=False)
-        layer.w13_weight_scale = torch.nn.Parameter(
-            w13_weight_scale, requires_grad=False
-        )
-        layer.w2_weight_scale = torch.nn.Parameter(w2_weight_scale, requires_grad=False)
+        if op is None:
+            layer.w13_weight_scale = torch.nn.Parameter(
+                w13_weight_scale, requires_grad=False
+            )
+            layer.w2_weight_scale = torch.nn.Parameter(
+                w2_weight_scale, requires_grad=False
+            )
         if w13_bias_padded is not None and w2_bias_padded is not None:
             layer.w13_bias = torch.nn.Parameter(
                 w13_bias_padded.to(device), requires_grad=False
@@ -820,13 +849,14 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
                 (
                     layer.w13_weight,
                     layer.w2_weight,
-                    layer.w13_weight_scale,
-                    layer.w2_weight_scale,
+                    w13_weight_scale,
+                    w2_weight_scale,
                 ),
                 activation_str,
                 weight_format="fp4",
                 rhs_qb=REQUANTIZED_BLOCK_SIZE,
                 supplies_hash_ids=True,
+                logical_intermediate_size=logical,
             )
             # Admission already accepted this exact layout on meta tensors, so
             # a mismatch here is a preparation bug rather than a fallback case.
@@ -837,8 +867,9 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
             register_score_bias_buffer(layer)
             # Row-padded scales avoid per-step relayouts; the helper also
             # materializes their storage under the pinned runtime.
-            w13_scale = _row_padded_flat_block_scale(layer.w13_weight_scale)
-            w2_scale = _row_padded_flat_block_scale(layer.w2_weight_scale)
+            w13_scale = _row_padded_flat_block_scale(w13_weight_scale)
+            w2_scale = _row_padded_flat_block_scale(w2_weight_scale)
+            del w13_weight_scale, w2_weight_scale
             layer.register_buffer(
                 "_tpu_fused_w13_scale",
                 w13_scale,
