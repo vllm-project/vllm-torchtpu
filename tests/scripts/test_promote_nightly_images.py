@@ -323,6 +323,20 @@ class TestPromoteNightlyDockerHub(_ScriptTest):
         self.assertIn("vllm/vllm-torchtpu only", proc.stderr)
         self.assertEqual(_creates(calls), [])
 
+    def test_refuses_another_source_registry(self) -> None:
+        # Pointing RELEASE_GAR at another registry doesn't make its image ours.
+        other = "evil.example.com/vllm-torchtpu"
+        proc, calls = self.push(
+            self.commits[2],
+            None,
+            RELEASE_GAR=other,
+            NIGHTLY_DOCKERHUB_IMAGE=f"{other}/vllm-torchtpu-dev@{_DIGEST['dev']}",
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("is not a", proc.stderr)
+        self.assertIn(_GAR, proc.stderr)
+        self.assertEqual(_creates(calls), [])
+
     def test_refuses_malformed_date_or_vllm_ref(self) -> None:
         for env, why in (
             ({"NIGHTLY_DATE": "2026-12-03"}, "is not YYYYMMDD"),

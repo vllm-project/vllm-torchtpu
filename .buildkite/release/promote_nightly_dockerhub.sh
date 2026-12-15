@@ -36,8 +36,11 @@ source "${SCRIPT_DIR}/lib.sh"
 [[ "${BUILDKITE_BRANCH:-}" == main ]] \
     || die "Docker Hub nightly is published from main only, not '${BUILDKITE_BRANCH:-}'."
 SRC="${NIGHTLY_DOCKERHUB_IMAGE:?NIGHTLY_DOCKERHUB_IMAGE must be set}"
-[[ "${SRC}" == "${RELEASE_GAR}/vllm-torchtpu-dev@sha256:"* ]] \
-    || die "NIGHTLY_DOCKERHUB_IMAGE '${SRC}' is not a ${RELEASE_GAR}/vllm-torchtpu-dev digest reference."
+# Pinned here, not read from RELEASE_GAR: the triggering CI build sets this
+# build's env, so it could otherwise name its own registry as "ours".
+NIGHTLY_SOURCE_GAR="us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu"
+[[ "${SRC}" == "${NIGHTLY_SOURCE_GAR}/vllm-torchtpu-dev@sha256:"* ]] \
+    || die "NIGHTLY_DOCKERHUB_IMAGE '${SRC}' is not a ${NIGHTLY_SOURCE_GAR}/vllm-torchtpu-dev digest reference."
 DATE="${NIGHTLY_DATE:?NIGHTLY_DATE must be set}"
 VLLM_REF="${NIGHTLY_VLLM_REF:?NIGHTLY_VLLM_REF must be set}"
 COMMIT="${NIGHTLY_COMMIT:?NIGHTLY_COMMIT must be set}"
