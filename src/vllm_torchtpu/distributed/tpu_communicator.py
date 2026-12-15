@@ -19,15 +19,9 @@ slice. vLLM's existing ``reduce_results`` TP all-reduce remains responsible for
 the final TP-side reduction. Callers must pass equal token counts on each DP
 rank.
 
-Sequence-parallel MoE layers gather and scatter over the EP group instead. A
-step below the sequence-parallel row threshold (``sequence_parallel.min_rows``)
-keeps its rows replicated over TP. With one DP engine that is every row on
-every rank, so its dispatch is a no-op and its combine is an EP all-reduce.
-Under data parallelism each engine holds only its own rows (replicated over its
-TP ranks), so such a step gathers over DP like a non-sequence-parallel layer,
-and its combine is the DP reduce-scatter followed by a TP all-reduce (the
-sequence-parallel layer replicates its shared expert and skips the layer's own
-TP reduction).
+Sequence-parallel MoE layers gather and scatter over the EP group instead; a
+step below ``sequence_parallel.min_rows`` keeps its rows replicated over TP and
+takes the replicated branches below.
 """
 
 from collections.abc import Sequence
@@ -250,10 +244,10 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
                 # Every rank holds every row: sum the expert partials in place.
                 return group.all_reduce(hidden_states)
             # This DP engine's rows, summed over the DP ranks of this TP rank,
-            # then over TP: the EP-wide sum of the expert partials.
-            out = small_all_reduce_op.dp_combine_or(
-                hidden_states, lambda x: dp_group.reduce_scatter(x, dim=0)
-            )
+            # then over TP: the EP-wide sum of the expert partials. (The
+            # small reduce-scatter takes only a DP group that is the whole
+            # mesh, which needs TP = 1; sequence parallelism needs TP > 1.)
+            out = dp_group.reduce_scatter(hidden_states, dim=0)
             return get_tp_group().all_reduce(out)
         if is_sequence_parallel:
             return moe_combine_reduce_scatter(group, hidden_states)

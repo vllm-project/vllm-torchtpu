@@ -72,6 +72,34 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
 
 ## 3. Hierarchical Expert Parallelism & MoE Kernel Tuning
 
+### Small ICI collectives (`tpu_collectives.small_all_reduce`)
+
+```bash
+--additional-config '{"tpu_collectives": {"small_all_reduce": true}}'
+```
+
+Off by default. When on, the engine builds two Pallas kernels over ICI on the expert-parallel mesh and uses them for small bf16 blocks in place of XLA's collectives:
+
+- a TP all-reduce (the row-parallel projections' outputs, the MoE layers' `reduce_results`) of at most 128 rows, when the TP group is the expert-parallel group, that is without data or prefill-context parallelism;
+- the reduce-scatter of the DP MoE combine, of at most 40 rows per engine, when the DP group is the expert-parallel group (`TP=1` and no prefill-context parallelism).
+
+Both need a MoE model on more than one rank (the platform refuses the option on a dense model or a single rank at startup), 2-D bf16 blocks whose width is a whole number of 128-lane tiles (on each core, for the all-reduce), and steps compiled inside the token-bucket warmup; a graph compiled outside it (the MTP drafter's) keeps XLA's collectives. On any other layout, for example `DP>1` with `TP>1`, the option changes nothing. The row caps are the largest timed sizes at which the kernels beat XLA on one TPU v7x host: 128 rows for the all-reduce (on its 8 cores, at hidden 4096) and 40 rows per engine for the reduce-scatter.
+
+The all-reduce picks a form from the block's size:
+
+| Form | Blocks | Exchange |
+| :--- | :--- | :--- |
+| one-shot | up to 32 KiB per core | every core sends its block to every other core and adds the arrivals |
+| hier-halves | 8 cores, 8 rows, above 32 KiB | half-width reduce-scatter between a chip's two cores, all-reduce of the halves across the 4 chips, all-gather back within the chip |
+| two-shot | above 32 KiB: fewer than 24 rows (not 8) on 8 cores, or any size on other core counts | core `j` sums column slice `j` from every core and sends the sum back to all |
+| hier-2stage | 8 cores, 24 rows or more, above 32 KiB | reduce-scatter within the chip, then across the 4 chips, then the two all-gathers |
+
+The reduce-scatter is hierarchical on 8 cores (within the chip, then across the 4 chips) and flat on other core counts.
+
+Rounding: the flat forms add in float32 and round to bf16 once; the hierarchical forms also round each chip's partial sum to bf16 before the inter-chip stage. Every core computes each all-reduce sum from the same terms in the same tree, so all TP ranks get the same bits, but a result can differ from XLA's collective in its last bits.
+
+### MoE environment variables
+
 On multi-chip and multi-host slices, `vllm-torchtpu` provides specialized MoE execution paths controlled via environment variables:
 
 | Environment Variable | Default | Description |
@@ -102,6 +130,8 @@ vllm serve meta-llama/Llama-3.1-70B-Instruct \
 Two chunking policies, both on by default, keep pipeline bubbles small; each has its own switch. `TPU_PP_LONE_PROMPT_CHUNKS` spreads prefill work that cannot fill every stage (for example, a lone prompt) over the stages in smaller steps. `TPU_PP_EQUAL_COST_CHUNKS` sizes prefill chunks so every step takes about the same time, from step costs each stage times at startup. Shortened steps pad to extra token buckets compiled at startup.
 
 The stages hand activations on point to point: each forward's output goes to the next stage as soon as it is done, which keeps the stages busy when prompts of different lengths are in flight. The engine keeps half as many steps again in flight as the pipeline has stages (twelve for eight stages), so stage 0 has a forward queued while the engine core schedules the next step. The hand-off needs libtpu 0.0.50 or later with torch_tpu 0.2.0 or later; the start-up self-test fails fast otherwise. `TPU_PP_HANDOFF_DEPTH` (default `2`) caps the forwards a stage queues for sending: each device holds up to that many outgoing buffers and up to 7 landing buffers for receives posted ahead of their forwards, each `--max-num-batched-tokens` x hidden size in the model dtype, and that memory is reserved before the KV cache is sized.
+
+A pipeline may also span several TPU slices, which share no ICI. `--additional-config '{"pp_slices": ...}'` splits its stages into runs of consecutive stages, one per slice: a number of equal slices, or the stages of each slice in pipeline order, such as `[4, 2]`. The hand-off from the last stage of one slice to the first of the next goes over TCP; it needs the same libtpu and torch_tpu as the hand-off inside a slice, and stages of several devices need what they need on one slice. Each slice starts as a deployment of its own hosts; see [Multi-Host Serving](multihost.md#pipeline-over-several-slices).
 
 A pipeline stage may also span a prefill context-parallel group (`--prefill-context-parallel-size`), splitting each chunk's attention across the stage's cores (MoE models then require `--enable-expert-parallel`). On dual-core TPU v7x hosts, a two-core stage must not bind the two cores of a single physical chip: set `VLLM_TPU_DEVICE_ORDER` to the device each local rank binds (for example, `0,2,1,3,4,6,5,7` for four two-core stages on one host).
 
@@ -149,6 +179,7 @@ Sizing:
 
 - `TPU_PCP_KV_WORKSPACE_TOKENS` (default `1048576`): if the prefills in a step need more context tokens than this, the runner runs the step as several forwards. Must be at least `--max-model-len`. A prefill forward allocates a temporary workspace of this many tokens, reused across layers: about 0.6 GB for the MLA latents and 0.27 GB for the indexer K at the default. KV cache sizing does not reserve it yet, so leave room for it in `--gpu-memory-utilization`.
 - `TPU_PCP_KV_CHUNK_TOKENS` (default `65536`): context tokens moved by each all-gather.
+- Indexer K-cache layout: when `--prefill-context-parallel-size > 1`, the default `VLLM_TPU_INDEXER_KV_CACHE_MODE=sal` (`SEQ_ALONG_LANE`, 132 bytes/token at `head_dim=128`) falls back to `HEAD_ALONG_SUBLANE` (256 bytes/token), roughly doubling indexer K-cache memory per token; explicitly setting `VLLM_TPU_INDEXER_KV_CACHE_MODE=sal` raises `ValueError`.
 
 ## 6. Worker CPU Pinning After Warmup
 

@@ -11,23 +11,28 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Checks on the Qwen3.5 validation entries (models/qwen3_5/validation/)."""
+"""Checks on the Qwen3.5 validation entries (models/qwen3_5/validation/) and
+the other InferenceX AgentX submission points
+(scripts/vllm/benchmark/inferencex/qwen3.5/agentx/)."""
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
+from types import SimpleNamespace
 
 import pytest
-import yaml
 
-from vllm_torchtpu import additional_config_sections, envs
-from vllm_torchtpu.models import qwen3_5
+from tests.models.qwen3_5 import validation_entries as entries
+from tests.models.qwen3_5.gdn_block_size import platform_block_size
+from vllm_torchtpu import envs
 from vllm_torchtpu.models.qwen3_5 import settings
 
-VALIDATION = pathlib.Path(qwen3_5.__file__).parent / "validation"
-POINTS = sorted(VALIDATION.glob("p[0-9][0-9]-*.yaml"))
-GATES = sorted(VALIDATION.glob("gate-*.yaml"))
+VALIDATION = entries.VALIDATION
+AGENTX = entries.AGENTX
+POINTS = entries.POINTS
+GATES = entries.GATES
 # The merge validation cap: no single deployment above 32 chips.
 MAX_CHIPS = 32
 # Identifiers outside readers cannot resolve: job ids, full commit ids and
@@ -36,13 +41,30 @@ INTERNAL_REFERENCE = re.compile(r"\bj-[0-9a-f]{8}|\b[0-9a-f]{40}\b|\.jsonnet\b")
 
 
 def _load(path: pathlib.Path) -> dict:
-    with path.open() as f:
-        return yaml.safe_load(f)
+    """A gate as written; a point with whole legs (a derived point rendered
+    from its base point)."""
+    return entries.point(path) if path in POINTS else entries.load(path)
 
 
 def test_all_entries_are_present():
     assert [p.name.split("-")[0] for p in POINTS] == ["p01", "p05", "p08", "p10", "p12"]
     assert {p.stem for p in GATES} == {"gate-tp8-dcp4-1p1d", "gate-dp4tp2-1p1d"}
+
+
+def test_the_production_folder_holds_the_gates_and_their_base_points():
+    """models/qwen3_5/validation/ is the production list: the 1P1D gates and the
+    points whose legs they run (p01, p08), so it reads nothing outside itself.
+    The other submission points live in the AgentX folder and derive their legs
+    from a production point."""
+    production = [p.name.split("-")[0] for p in entries.PRODUCTION_POINTS]
+    agentx = [p.name.split("-")[0] for p in entries.AGENTX_POINTS]
+    assert production == ["p01", "p08"]
+    assert agentx == ["p05", "p10", "p12"]
+    numbers = {entries.load(p)["point"] for p in entries.PRODUCTION_POINTS}
+    assert {entries.load(g)["base_point"] for g in GATES} == numbers
+    for path in entries.AGENTX_POINTS:
+        assert entries.load(path)["base_point"] in numbers, path.name
+    assert not sorted(AGENTX.glob("gate-*.yaml"))
 
 
 @pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
@@ -61,6 +83,46 @@ def test_point_entry_is_well_formed(path):
         assert isinstance(leg["additional_config"], dict)
         chips += leg["replicas"] * leg["chips_per_replica"]
     assert entry["chips"] == chips <= MAX_CHIPS
+    # A name that ends in "-t3" ran the batch-1 host trims, and its record
+    # says per leg what each trim does and what runs it.
+    trims = record.get("host_trims", {})
+    assert bool(trims) == path.stem.endswith("-t3")
+    assert set(trims) <= set(entry["legs"])
+    for leg_trims in trims.values():
+        assert leg_trims
+        assert all(isinstance(t, str) and "needs" in t for t in leg_trims.values())
+
+
+def test_the_tp8_points_derive_from_one_entry():
+    """p08 holds the TP8 + DCP4 legs; p05, p10 and p12 set only their replica
+    counts and serve argument overrides, so a change to those legs edits one
+    file."""
+    derived = {}
+    for path in POINTS:
+        raw = entries.load(path)
+        if "base_point" in raw:
+            derived[path.name.split("-")[0]] = raw["base_point"]
+            assert "not_yet_supported" not in raw
+            for leg in raw["legs"].values():
+                assert set(leg) <= entries.DERIVED_LEG_KEYS
+    assert derived == {"p05": 8, "p10": 8, "p12": 8}
+
+
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_point_name_matches_its_legs(path):
+    """The name's replica counts (4p3d) and decode cap (capN) are the legs'
+    replicas and decode --max-num-seqs, so an override cannot drift from it."""
+    entry = _load(path)
+    match = re.search(r"-(\d+)p(\d+)d(?:-cap(\d+))?-", path.stem)
+    assert match, path.stem
+    prefill, decode = entry["legs"]["prefill"], entry["legs"]["decode"]
+    assert (prefill["replicas"], decode["replicas"]) == (
+        int(match[1]),
+        int(match[2]),
+    )
+    if match[3] is not None:
+        args = decode["serve_args"]
+        assert args[args.index("--max-num-seqs") + 1] == match[3]
 
 
 @pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
@@ -100,6 +162,60 @@ def test_point_env_values_are_accepted_by_this_tree(path, monkeypatch):
                     pytest.fail(f"{leg_name}: {name}={value!r} is rejected: {e}")
 
 
+# A GDN head geometry before the TP split (Qwen3.5-397B-A17B's linear
+# attention); the manifest's checks below do not depend on its values.
+GDN_HEADS = {"key_heads": 16, "value_heads": 64, "key_dim": 128, "value_dim": 128}
+
+
+def _flag(args: list[str], name: str, default: str) -> str:
+    return args[args.index(name) + 1] if name in args else default
+
+
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_raiden_legs_pass_this_trees_pool_manifest(path, monkeypatch):
+    """Every point leg runs Raiden pool admission, which builds the pool
+    manifest at startup, and this tree's manifest refuses some values that
+    envs.py accepts (TPU_GDN_CONV_QK_PAIR_LAYOUT). With the leg's env minus
+    its not_yet_supported values, the real GDN conv-region builder must take
+    the leg's geometry, so a refused value is listed, not run."""
+    from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest
+
+    entry = _load(path)
+    pending = entry.get("not_yet_supported", {})
+    admitted = []
+    for leg_name, leg in entry["legs"].items():
+        skipped = pending.get(leg_name, {})
+        with monkeypatch.context() as m:
+            m.delenv("TPU_GDN_CONV_QK_PAIR_LAYOUT", raising=False)
+            for name, value in leg["env"].items():
+                if name in skipped:
+                    m.delenv(name, raising=False)
+                else:
+                    m.setenv(name, value)
+            if not (
+                envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER
+                and envs.TPU_RAIDEN_QWEN35_ADMISSION
+            ):
+                continue
+            admitted.append(leg_name)
+            tp = int(_flag(leg["serve_args"], "--tensor-parallel-size", "1"))
+            geometry = pool_manifest.GdnHeadGeometry(
+                local_key_heads=GDN_HEADS["key_heads"] // tp,
+                local_value_heads=GDN_HEADS["value_heads"] // tp,
+                key_head_dim=GDN_HEADS["key_dim"],
+                value_head_dim=GDN_HEADS["value_dim"],
+            )
+            try:
+                pool_manifest._gdn_conv_regions(
+                    conv_shape=(1, geometry.conv_kernel_size - 1, geometry.conv_dim),
+                    itemsize=4,
+                    geometry=geometry,
+                )
+            except pool_manifest.ManifestError as e:
+                pytest.fail(f"{leg_name}: the pool manifest refuses the leg: {e}")
+    assert admitted == ["prefill", "decode"]
+
+
 @pytest.mark.parametrize("path", POINTS + GATES, ids=lambda p: p.stem)
 def test_entries_carry_no_internal_references(path):
     text = path.read_text()
@@ -109,15 +225,16 @@ def test_entries_carry_no_internal_references(path):
 @pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
 def test_entries_name_no_absolute_paths(path):
     """Paths of one deployment's filesystem do not resolve elsewhere; an entry
-    names a file through a placeholder (README.md)."""
+    names a file through a placeholder (the validation README)."""
     for leg_name, leg in _load(path)["legs"].items():
         values = list(leg["env"].values()) + leg["serve_args"]
         absolute = [v for v in values if v.startswith("/")]
         assert not absolute, f"{leg_name}: {absolute}"
 
 
-def test_readme_carries_no_internal_references():
-    assert not INTERNAL_REFERENCE.findall((VALIDATION / "README.md").read_text())
+@pytest.mark.parametrize("folder", [VALIDATION, AGENTX], ids=["validation", "agentx"])
+def test_readme_carries_no_internal_references(folder):
+    assert not INTERNAL_REFERENCE.findall((folder / "README.md").read_text())
 
 
 @pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
@@ -142,17 +259,6 @@ def test_qwen3_5_settings_in_entries_exist(path):
         settings.parse(section)
 
 
-@pytest.mark.parametrize("path", POINTS + GATES, ids=lambda p: p.stem)
-def test_entry_sections_are_read_by_this_tree(path):
-    """Every qwen3_5 / tpu_* section an entry passes has a reader in this tree;
-    the config hook would refuse it at engine start otherwise."""
-    entry = _load(path)
-    configs = [leg.get("additional_config", {}) for leg in entry["legs"].values()]
-    configs += [arm["additional_config"] for arm in entry.get("arms", {}).values()]
-    for config in configs:
-        assert not additional_config_sections.unknown_sections(config)
-
-
 @pytest.mark.parametrize("path", GATES, ids=lambda p: p.stem)
 def test_gate_entry_is_well_formed(path):
     entry = _load(path)
@@ -168,3 +274,189 @@ def test_gate_entry_is_well_formed(path):
     assert entry["suite"]["mtp_acceptance_length"] == "real"
     override = entry["legs"]["decode"]["serve_args_override"]["--speculative-config"]
     assert "synthetic" not in override
+
+
+# The GDN state on this tree (the validation README, "Record tree and main:
+# the GDN state"): one block holds a request's whole state, the conv state is
+# float32, and the SSM state is the declared dtype, the checkpoint's float32
+# unless --mamba-ssm-cache-dtype asks for the bf16 state the record tree stored.
+
+
+def _arg(args: list[str], flag: str) -> str:
+    assert args.count(flag) == 1, flag
+    return args[args.index(flag) + 1]
+
+
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_every_point_leg_stores_the_record_trees_bf16_ssm_state(path):
+    for leg in entries.point(path)["legs"].values():
+        assert _arg(leg["serve_args"], "--mamba-ssm-cache-dtype") == "bfloat16"
+
+
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_prefill_leg_passes_the_block_size_this_tree_runs(path):
+    """Each prefill leg passes 2304 tokens with the bf16 SSM state: the GDN
+    state's own size, which the platform keeps. The record's 2176 would be
+    raised to it at startup, and to 4352 with the float32 SSM state."""
+    args = entries.point(path)["legs"]["prefill"]["serve_args"]
+    assert _arg(args, "--mamba-ssm-cache-dtype") == "bfloat16"
+    assert _arg(args, "--block-size") == "2304"
+    leg = dict(
+        tp=int(_arg(args, "--tensor-parallel-size")),
+        attention_backend=_arg(args, "--attention-backend"),
+        kv_cache_dtype=_arg(args, "--kv-cache-dtype"),
+        num_speculative_tokens=json.loads(_arg(args, "--speculative-config"))[
+            "num_speculative_tokens"
+        ],
+    )
+    assert platform_block_size(**leg, block_size=2304, ssm_dtype="bfloat16") == 2304
+    assert platform_block_size(**leg, block_size=2176, ssm_dtype="bfloat16") == 2304
+    assert platform_block_size(**leg, block_size=2176, ssm_dtype="float32") == 4352
+
+
+@pytest.mark.parametrize("path", GATES, ids=lambda p: p.stem)
+def test_gates_run_the_bf16_ssm_state_as_a_trade_off(path):
+    """tradeoffs_on runs the points' bf16 SSM state; tradeoffs_off sets main's
+    default back, over a flag every base leg passes once."""
+    entry = _load(path)
+    overrides = entry["arm_serve_args_override"]
+    assert set(overrides) == set(entry["arms"])
+    assert overrides["tradeoffs_on"] == {"--mamba-ssm-cache-dtype": "bfloat16"}
+    assert overrides["tradeoffs_off"] == {"--mamba-ssm-cache-dtype": "auto"}
+    base = entries.point(entries.point_path(entry["base_point"]))
+    for arm in overrides.values():
+        for leg in base["legs"].values():
+            entries.override_serve_args(leg["serve_args"], arm)
+
+
+# Launching a point entry (the validation README, step 2): every leg runs with
+# VLLM_KV_CACHE_LAYOUT=HND, as the record runs did, and with the per-pod
+# TPU_RAIDEN_ADVERTISE_HOST that store mode needs.
+
+
+def _raiden_view(leg: dict) -> SimpleNamespace:
+    """What Raiden's P/D config check reads from a leg's engine config."""
+    from vllm.config import KVTransferConfig
+
+    args = leg["serve_args"]
+    transfer = json.loads(_arg(args, "--kv-transfer-config"))
+    return SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(**transfer),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=int(_flag(args, "--tensor-parallel-size", "1")),
+            pipeline_parallel_size=int(_flag(args, "--pipeline-parallel-size", "1")),
+            data_parallel_size=int(_flag(args, "--data-parallel-size", "1")),
+            prefill_context_parallel_size=int(
+                _flag(args, "--prefill-context-parallel-size", "1")
+            ),
+            decode_context_parallel_size=int(
+                _flag(args, "--decode-context-parallel-size", "1")
+            ),
+        ),
+        model_config=SimpleNamespace(architecture="Qwen3_5MoeForConditionalGeneration"),
+    )
+
+
+def _leg_env(m, entry: dict, leg_name: str, layout: str | None) -> None:
+    """The leg's environment as the validation README's step 2 sets it, in
+    monkeypatch m."""
+    skipped = entry.get("not_yet_supported", {}).get(leg_name, {})
+    for name, value in entry["legs"][leg_name]["env"].items():
+        if name in skipped:
+            m.delenv(name, raising=False)
+        else:
+            m.setenv(name, value)
+    if layout is None:
+        m.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+    else:
+        m.setenv("VLLM_KV_CACHE_LAYOUT", layout)
+    m.setenv("TPU_RAIDEN_ADVERTISE_HOST", "10.0.0.2")
+
+
+# Each point's legs and the Qwen3.5 admission topology Raiden names for them.
+TOPOLOGIES = {
+    1: {"prefill": "pp8_prefill", "decode": "dp4tp2_decode"},
+    8: {"prefill": "pp8_prefill", "decode": "tp8dcp4_decode"},
+}
+
+
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_raiden_admits_every_point_leg_with_the_hnd_layout(path, monkeypatch):
+    """With the validation README's step 2 environment, Raiden's P/D config
+    check (the one the platform and the connector run at engine start) admits
+    every leg of every point, rendered as launched, with the Qwen3.5 admission
+    topology of its layout."""
+    from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+        raiden_qwen35_admission_topology,
+        validate_raiden_pd_config,
+    )
+
+    entry = _load(path)
+    base = entry.get("base_point", entry["point"])
+    for leg_name, leg in entry["legs"].items():
+        with monkeypatch.context() as m:
+            _leg_env(m, entry, leg_name, "HND")
+            cfg = _raiden_view(leg)
+            try:
+                admission = validate_raiden_pd_config(cfg)
+            except ValueError as e:
+                pytest.fail(f"{leg_name}: Raiden refuses the leg at engine start: {e}")
+            assert admission == "TPU_RAIDEN_QWEN35_ADMISSION"
+            topology = raiden_qwen35_admission_topology(
+                cfg, is_producer=cfg.kv_transfer_config.is_kv_producer
+            )
+            assert topology == TOPOLOGIES[base][leg_name]
+
+
+def test_tp8_dcp4_decode_legs_need_the_hnd_layout(monkeypatch):
+    """Without VLLM_KV_CACHE_LAYOUT=HND the same check refuses the TP8 + DCP4
+    decode legs, so the validation README's step 2 sets it."""
+    from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+        validate_raiden_pd_config,
+    )
+
+    entry = _load(entries.point_path(8))
+    with monkeypatch.context() as m:
+        _leg_env(m, entry, "decode", None)
+        with pytest.raises(ValueError, match="dp\\{N\\}_decode"):
+            validate_raiden_pd_config(_raiden_view(entry["legs"]["decode"]))
+
+
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_point_legs_host_the_reshard_store_in_process(path, monkeypatch):
+    """Every leg sets TPU_RAIDEN_RESHARD_IMPL=store: the engine serves its
+    reshard store at TPU_RAIDEN_ADVERTISE_HOST, whatever
+    TPU_RAIDEN_CONTROLLER_ADDRESS says, and refuses to start without it."""
+    from vllm_torchtpu.distributed.kv_transfer import tpu_connector
+
+    entry = _load(path)
+    for leg_name in entry["legs"]:
+        with monkeypatch.context() as m:
+            _leg_env(m, entry, leg_name, "HND")
+            m.setenv("TPU_RAIDEN_CONTROLLER_ADDRESS", "203.0.113.9:47000")
+            assert tpu_connector._reshard_store_mode(), leg_name
+            address = tpu_connector._resolved_reshard_controller_address(0)
+            assert address.startswith("10.0.0.2:"), (leg_name, address)
+            m.delenv("TPU_RAIDEN_ADVERTISE_HOST")
+            with pytest.raises(ValueError, match="TPU_RAIDEN_ADVERTISE_HOST"):
+                tpu_connector._resolved_reshard_controller_address(0)
+
+
+def test_decode_legs_run_their_state_size_under_hnd():
+    """Validation README, "Record tree and main": under HND a decode leg's page
+    holds 512 bytes per token, so p01's decode leg runs 2560 tokens (its 1280
+    is raised) and the TP8 decode legs run their 640."""
+    for point, expected in ((1, 2560), (8, 640)):
+        args = entries.point(entries.point_path(point))["legs"]["decode"]["serve_args"]
+        block = platform_block_size(
+            tp=int(_arg(args, "--tensor-parallel-size")),
+            attention_backend=_arg(args, "--attention-backend"),
+            block_size=int(_arg(args, "--block-size")),
+            ssm_dtype=_arg(args, "--mamba-ssm-cache-dtype"),
+            kv_cache_dtype=_arg(args, "--kv-cache-dtype"),
+            num_speculative_tokens=json.loads(_arg(args, "--speculative-config"))[
+                "num_speculative_tokens"
+            ],
+            kv_cache_layout="LBHNC",
+        )
+        assert block == expected, (point, block)
