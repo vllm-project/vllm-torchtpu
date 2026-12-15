@@ -25,6 +25,7 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
+from vllm_torchtpu import tpu_info
 from vllm_torchtpu.models.qwen3_5 import hooks
 
 QWEN35 = "Qwen3_5MoeForConditionalGeneration"
@@ -49,6 +50,7 @@ def _engine(
     """An engine config as the rule reads it; by default the 397B as one
     engine without KV transfer or parallelism."""
     model_config = SimpleNamespace(
+        architecture=arch,
         architectures=[arch],
         hf_text_config=SimpleNamespace(**(SHAPE_397B if shape is None else shape)),
     )
@@ -70,7 +72,7 @@ def _engine(
 
 @pytest.fixture(autouse=True)
 def _tpu7x(monkeypatch):
-    monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
+    monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: "tpu7x-8")
 
 
 LEGS = {
@@ -105,14 +107,40 @@ def test_the_rule_holds_on_the_validation_entries_legs_only(leg):
 
 @pytest.mark.parametrize(
     "shape, chip",
-    [(SHAPE_35B, "7x"), ({**SHAPE_397B, "num_experts": 256}, "7x"), (None, "v6e")],
+    [
+        (SHAPE_35B, "tpu7x-8"),
+        ({**SHAPE_397B, "num_experts": 256}, "tpu7x-8"),
+        (None, "v6e-8"),
+    ],
     ids=["35b", "other-shape", "v6e"],
 )
 def test_the_rule_needs_the_397b_on_tpu7x(monkeypatch, shape, chip):
-    monkeypatch.setattr(hooks, "_chip_family", lambda: chip)
+    monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: chip)
     assert not hooks.is_fused_kernel_leg(
         _engine(shape=shape, kv_role="kv_producer", pp=8)
     )
+
+
+@pytest.mark.parametrize(
+    "accelerator_type, on",
+    [
+        ("tpu7x-8", True),
+        ("v7x", True),
+        ("v6e-8", False),
+        ("v5litepod-4", False),
+        ("tpu-unknown-8", False),
+        ("", False),
+        (None, False),
+    ],
+)
+def test_the_rule_reads_the_chip_from_the_accelerator_type(
+    monkeypatch, accelerator_type, on
+):
+    """The device is the chip tpu_info names for the accelerator type. An
+    unset or unrecognized type is not TPU7x (no TPU7x fallback), so the
+    397B at an entry's layout keeps the kernels off there."""
+    monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: accelerator_type)
+    assert hooks.is_fused_kernel_leg(_engine(kv_role="kv_producer", pp=8)) is on
 
 
 def test_the_rule_needs_a_qwen3_5_architecture():
@@ -124,8 +152,8 @@ def test_the_rule_needs_a_qwen3_5_architecture():
 def test_main_ci_model_never_queries_the_device(monkeypatch):
     """The checkpoint shape is checked before the device, so a 35B engine,
     even at an entry's layout, never reads the accelerator type."""
-    chip = Mock(return_value="7x")
-    monkeypatch.setattr(hooks, "_chip_family", chip)
+    chip = Mock(return_value="tpu7x-8")
+    monkeypatch.setattr(tpu_info, "get_tpu_type", chip)
     assert not hooks.is_fused_kernel_leg(
         _engine(shape=SHAPE_35B, kv_role="kv_producer", pp=8)
     )
@@ -170,7 +198,7 @@ def _arg(args, flag, default):
 
 
 def test_validation_points_are_present():
-    assert [p.name.split("-")[0] for p in POINTS] == ["p01", "p05", "p08", "p10", "p12"]
+    assert [p.name.split("-")[0] for p in POINTS] == ["p01", "p08"]
 
 
 @pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)

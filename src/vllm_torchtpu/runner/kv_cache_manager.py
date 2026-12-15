@@ -75,6 +75,7 @@ from vllm_torchtpu.core.runner_slot_mamba import (
 )
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.kv_cache_materializer import (
+    LayerKVCache,
     build_kernel_block_size_by_group_id,
     can_share_attention_cache,
     format_kv_cache_layout_summary,
@@ -100,9 +101,12 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
+from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
     class _TpuKVCacheBackend(Protocol):
@@ -130,6 +134,56 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+
+def dcp_replicated_page_tokens(
+    attn_module: object, block_size: int, vllm_config: VllmConfig
+) -> int:
+    """Tokens per physical page of an attention layer.
+
+    Under DCP every attention spec in a group is DCP-sharded, so the manager
+    block is ``block_size * dcp`` tokens. A layer that keeps its KV whole on
+    every rank (`PallasAttentionBackendImpl.kv_replicated_over_dcp`, e.g. a
+    drafter next to a DCP-sharded target) stores that whole logical block in
+    one page: its spec keeps ``block_size`` (so it groups with the sharded
+    layers) and budgets ``dcp`` times the page bytes, and it is allocated
+    with ``block_size * dcp``-token pages that the logical block table
+    addresses directly.
+
+    Why the spec keeps the default ``dcp_sharded=True`` instead of
+    ``dcp_sharded=False`` (which vLLM's Model Runner V2 sets on a draft that
+    runs at DCP 1): a spec whose ``dcp_sharded`` differs from the target's is
+    not uniform with it (``UniformTypeKVCacheSpecs.is_uniform_type``), so vLLM
+    would give the draft its own KV cache group and block table. The TPU
+    drafter reads its KV through the target's block table (one group, which
+    also keeps the drafter usable with ``--disable-hybrid-kv-cache-manager``).
+    The spec therefore counts ``block_size`` tokens per page like the target's
+    sharded specs, and only the page bytes (``page_size_padded``) and the
+    allocated tensor hold the ``block_size * dcp`` tokens of the whole block.
+    """
+    dcp = vllm_config.parallel_config.decode_context_parallel_size
+    if dcp > 1 and isinstance(attn_module, Attention):
+        impl = cast("Attention", attn_module).impl
+        if isinstance(impl, PallasAttentionBackendImpl) and impl.kv_replicated_over_dcp:
+            return block_size * dcp
+    return block_size
+
+
+def _reject_dcp_draft_layout(
+    layer_name: str, *, hma_enabled: bool, has_mamba: bool, unified_kv_layout: bool
+) -> None:
+    """A drafter layer kept whole on every rank under DCP gets an exact spec
+    in the target's single KV cache group and its own page size. The hybrid
+    KV cache manager (several groups), Mamba layers and the unified KV layout
+    (which allocates ``block_size``-token pages for every layer) do not keep
+    that layout: reject them at startup."""
+    if hma_enabled or has_mamba or unified_kv_layout:
+        raise NotImplementedError(
+            f"Draft layer {layer_name} under decode context parallelism needs "
+            "--disable-hybrid-kv-cache-manager, no Mamba layers and no unified "
+            f"KV layout (hybrid manager on: {hma_enabled}, Mamba layers: "
+            f"{has_mamba}, unified KV layout: {unified_kv_layout})."
+        )
 
 
 def is_cache_for_ds_v4(attn_module: AttentionLayerBase) -> bool:
@@ -251,8 +305,8 @@ def _warn_if_kv_cache_is_padded(
 
 @dataclasses.dataclass(frozen=True)
 class _CompactMambaSizing:
-    """Inputs of the compact-mamba attention block count, kept from
-    get_kv_cache_spec until the KV budget is known (see
+    """Inputs of the compact-mamba block count, kept from get_kv_cache_spec
+    until the KV budget is known (see
     `KVCacheManager.size_compact_mamba_kv_cache`)."""
 
     attn_page_size_bytes: int
@@ -261,6 +315,15 @@ class _CompactMambaSizing:
     num_mamba_groups: int
     group_size: int
     mamba_num_blocks: int
+    # Exact per-slot bytes summed across all Mamba layers on this worker.
+    # Used for attention-free models so multi-page-size Mamba layers do not
+    # overcount HBM by `max(page_size) * num_mamba_groups`.
+    mamba_slot_bytes: int | None = None
+
+    @property
+    def is_attention_free(self) -> bool:
+        """True for Mamba-only models with no attention KV groups."""
+        return self.num_attn_groups == 0
 
     @property
     def mamba_per_tensor_bytes(self) -> int:
@@ -271,9 +334,18 @@ class _CompactMambaSizing:
             * self.unpadded_mamba_page_size_bytes
         )
 
+    @property
+    def mamba_total_bytes(self) -> int:
+        """Total compact Mamba slot bytes across all Mamba layers."""
+        if self.mamba_slot_bytes is not None:
+            return self.mamba_num_blocks * self.mamba_slot_bytes
+        return self.group_size * self.mamba_per_tensor_bytes
+
     def attn_blocks_that_fit(self, avail: int) -> int:
         """Attention blocks per layer that fit in `avail` next to the mamba
-        slots; zero or negative when none do."""
+        slots; zero or negative when none do (or for attention-free models)."""
+        if self.num_attn_groups == 0 or self.attn_page_size_bytes <= 0:
+            return 0
         return (avail // self.group_size - self.mamba_per_tensor_bytes) // (
             self.num_attn_groups * self.attn_page_size_bytes
         )
@@ -291,6 +363,9 @@ class KVCacheManager:
 
     def __init__(self, runner: TPUModelRunner) -> None:
         self.runner = runner
+        # The runner's optional model adapter (set in load_model); when set it
+        # owns the KV cache spec and allocation.
+        self.model_adapter: ModelAdapter | None = None
         self.ds_v4 = DsV4KVCacheAllocator(runner)
         # Set when get_kv_cache_spec selects the compact-mamba layout.
         self._compact_mamba_sizing: _CompactMambaSizing | None = None
@@ -303,6 +378,8 @@ class KVCacheManager:
             KVCacheSpec: A dictionary mapping layer names to their KV cache
             format. Layers that do not need KV cache are not included.
         """
+        if self.model_adapter is not None:
+            return self.model_adapter.get_kv_cache_spec()
         layers = get_layers_from_vllm_config(
             self.runner.vllm_config,
             (AttentionLayerBase, MambaBase),  # type: ignore[type-abstract]
@@ -363,10 +440,16 @@ class KVCacheManager:
             self._update_attention_page_size_padded(layers, block_size)
             if has_mamba:
                 self._update_mamba_page_size_padded(layers, block_size)
+        elif (
+            has_mamba
+            and self.runner.model_config.is_attention_free
+            and not self.runner._unified_kv_layout
+        ):
+            self._select_attention_free_compact_mamba_layout(layers)
 
-        # Compact-mamba sizing (above) gave the GDN/KDA layers their own slot
-        # arrays, indexed by the runner's per-request slot ids: their scheduler
-        # blocks are never read.
+        # Compact-mamba sizing (above) gave GDN, KDA, and Mamba-2/Mamba-3 layers
+        # their own slot arrays, indexed by the runner's per-request slot ids:
+        # their scheduler blocks are never read.
         runner_owns_mamba_slots = (
             not self.runner._unified_kv_layout
             and not self.runner._uniform_mamba_layout
@@ -384,6 +467,9 @@ class KVCacheManager:
         # shape (`TpuOwnedKVCache.kv_cache_shape`); their specs are exact as
         # given and are budgeted from these shapes.
         owned_block_shapes: dict[str, tuple[int, ...]] = {}
+        # Attention layers kept whole on every DCP rank, with exact specs
+        # (`dcp_replicated_page_tokens`).
+        dcp_replicated_layers: set[str] = set()
         for layer_name, attn_module in layers.items():
             # Linear Attention path
             if isinstance(attn_module, MambaBase):
@@ -468,6 +554,44 @@ class KVCacheManager:
                         attn_module.head_size,
                         self.runner.kv_cache_dtype,
                     )
+                    page_tokens = dcp_replicated_page_tokens(
+                        attn_module, block_size, self.runner.vllm_config
+                    )
+                    if page_tokens != block_size:
+                        _reject_dcp_draft_layout(
+                            layer_name,
+                            hma_enabled=hma_enabled,
+                            has_mamba=has_mamba,
+                            unified_kv_layout=self.runner._unified_kv_layout,
+                        )
+                        if self.runner._hybrid_uniform_page_size_bytes is not None:
+                            raise NotImplementedError(
+                                f"Layer {layer_name} keeps its KV whole under DCP; "
+                                "that needs no hybrid uniform page layout (the "
+                                "attention layers' page sizes differ)."
+                            )
+                        # Exact page bytes of a block_size * dcp-token page; a
+                        # full-attention spec (the sliding window, if any, is
+                        # applied by the kernel), as vLLM's sliding-window
+                        # manager rejects DCP. Normalization would size the
+                        # page for block_size tokens, so it skips the layer.
+                        kv_cache_spec[layer_name] = FullAttentionSpec(
+                            block_size=block_size,
+                            num_kv_heads=attn_module.num_kv_heads,
+                            head_size=attn_module.head_size,
+                            dtype=self.runner.kv_cache_dtype,
+                            page_size_padded=cast(
+                                "type[_TpuKVCacheBackend]", backend_cls
+                            ).get_kv_cache_page_size_bytes(
+                                page_tokens,
+                                attn_module.num_kv_heads,
+                                attn_module.head_size,
+                                self.runner.kv_cache_dtype,
+                            ),
+                            sliding_window=attn_module.sliding_window,
+                        )
+                        dcp_replicated_layers.add(layer_name)
+                        continue
                     page_size_padded: int | None
                     if subpage_packing:
                         # vLLM unifies the pages by rescaling `block_size`.
@@ -641,7 +765,10 @@ class KVCacheManager:
             kv_cache_spec,
             self.runner.kv_cache_dtype,
             enable_unified_kv_layout=self.runner._unified_kv_layout,
-            exempt_layers=ds_v4_layers | sparse_mla_layers | set(owned_block_shapes),
+            exempt_layers=ds_v4_layers
+            | sparse_mla_layers
+            | set(owned_block_shapes)
+            | dcp_replicated_layers,
             attention_backend=cast("type[PallasAttentionBackend] | None", backend_cls),
             pin_page_size=not subpage_packing,
         )
@@ -1081,9 +1208,7 @@ class KVCacheManager:
         # spec (shapes × dtype-size), ignoring any existing padding.
         first_mamba_spec = mamba_modules[0].get_kv_cache_spec(self.runner.vllm_config)
         assert isinstance(first_mamba_spec, MambaSpec)
-        unpadded_mamba_page_size = dataclasses.replace(
-            first_mamba_spec, page_size_padded=None
-        ).page_size_bytes
+        unpadded_mamba_page_size = first_mamba_spec.real_page_size_bytes
 
         # Derive vLLM's kv-cache group layout. vLLM splits each type into
         # equal-sized groups of `group_size` layers. Their native placements
@@ -1171,6 +1296,44 @@ class KVCacheManager:
                 attn_page_size_bytes, int(uniform_page_size_bytes), group_size
             )
 
+    def _select_attention_free_compact_mamba_layout(
+        self,
+        layers: dict[str, AttentionLayerBase],
+    ) -> None:
+        """Cap attention-free Mamba layers at `max_num_reqs * stride + 1` slots.
+
+        Without this, vLLM sizes `num_blocks` across all available HBM,
+        allocating millions of idle Mamba state tensors even though prefix
+        caching is off and each active request needs only one recurrent slot.
+        """
+        mamba_specs: dict[str, MambaSpec] = {}
+        for layer_name, module in layers.items():
+            if isinstance(module, MambaBase):
+                spec = module.get_kv_cache_spec(self.runner.vllm_config)
+                if isinstance(spec, MambaSpec):
+                    mamba_specs[layer_name] = spec
+        if not mamba_specs:
+            return
+        # Pass a copy: `get_kv_cache_groups` mutates the input dict in-place
+        # when `disable_hybrid_kv_cache_manager=True`.
+        num_mamba_groups = len(
+            get_kv_cache_groups(
+                self.runner.vllm_config,
+                cast("dict[str, KVCacheSpec]", dict(mamba_specs)),
+            )
+        )
+        unpadded_page_sizes = [
+            int(spec.real_page_size_bytes) for spec in mamba_specs.values()
+        ]
+        self._maybe_select_compact_mamba_layout(
+            attn_page_size_bytes=0,
+            unpadded_mamba_page_size_bytes=max(unpadded_page_sizes),
+            num_attn_groups=0,
+            num_mamba_groups=num_mamba_groups,
+            group_size=len(mamba_specs),
+            mamba_slot_bytes=sum(unpadded_page_sizes),
+        )
+
     def _available_kv_cache_hbm(self) -> int:
         """KV-cache HBM budget for the block-count override paths.
 
@@ -1200,6 +1363,8 @@ class KVCacheManager:
         num_attn_groups: int,
         num_mamba_groups: int,
         group_size: int,
+        *,
+        mamba_slot_bytes: int | None = None,
     ) -> None:
         """Cap mamba layers at `max_num_reqs + 1` recurrent slots so the freed
         HBM grows the attention pool.
@@ -1213,10 +1378,10 @@ class KVCacheManager:
         forever. The compact layout caps mamba at `max_num_reqs + 1` (the `+1`
         is the null/sentinel slot), which is strictly better for any model
         where `num_blocks > max_num_reqs` — i.e. all production hybrid configs
-        we run. Cost: the GDN op must index mamba state by per-request slot id
-        (`AttentionMetadata.mamba_state_indices`) rather than by
-        `block_tables[:, 0]`, since the mamba leading dim is now smaller than
-        the attention pool.
+        we run. Cost: the recurrent op (GDN, KDA, Mamba-2, Mamba-3) must index mamba
+        state by per-request slot id (`AttentionMetadata.mamba_state_indices`)
+        rather than by `block_tables[:, 0]`, since the mamba leading dim is now
+        smaller than the attention pool.
 
         When the attention pool is sized
         --------------------------------
@@ -1224,14 +1389,18 @@ class KVCacheManager:
         includes the profile run's activations, and a count pinned here would
         make the worker skip the profile run. So this only selects the layout
         (failing early if the mamba slots cannot fit: the post-profile budget
-        is no larger); `size_compact_mamba_kv_cache` sets the attention block
-        count after the profile run.
+        is no larger); `size_compact_mamba_kv_cache` sets the block count after
+        the profile run.
 
         A `num_gpu_blocks_override` already set (`--num-gpu-blocks-override`)
-        pins the attention pool to that count instead of the budget's: the
-        mamba slots stay compact, and HBM the pin leaves unused stays free, so
-        a deployment can allocate only the KV its traffic needs. The uniform
-        layout would instead pad every attention block to the mamba page.
+        pins the attention pool to that count on hybrid models: the mamba slots
+        stay compact (sized by `--max-num-seqs`), and HBM the pin leaves unused
+        stays free, so a deployment can allocate only the KV its traffic needs.
+        On attention-free models `--max-num-seqs` sets the compact slot count,
+        so `--num-gpu-blocks-override` does not change the allocated Mamba
+        slots and still fails early if those slots do not fit in HBM. The
+        uniform layout would instead pad every attention block to the mamba
+        page.
 
         Sizing math
         -----------
@@ -1260,9 +1429,9 @@ class KVCacheManager:
 
         On success: sets `_mamba_num_blocks` and, unless the count is pinned,
         keeps the inputs for `size_compact_mamba_kv_cache`. Raises when the KV
-        budget cannot hold the mamba slots (unless the count is pinned); the
-        remaining precondition-fail paths leave both unset so the caller
-        falls back to uniform sizing.
+        budget cannot hold the mamba slots (for attention-free models, even
+        when the count is pinned); the remaining precondition-fail paths leave
+        both unset so the caller falls back to uniform sizing.
         """
         if self.runner._uniform_mamba_layout:
             logger.info("Compact mamba sizing skipped.")
@@ -1297,33 +1466,40 @@ class KVCacheManager:
             mamba_num_blocks=(
                 self.runner.max_num_reqs * self.runner._mamba_slot_stride + 1
             ),
+            mamba_slot_bytes=mamba_slot_bytes,
         )
         if pinned_blocks is not None:
             # The worker skips its profile run for a pinned count, and there
             # is nothing to size after it.
-            budget_blocks = max(sizing.attn_blocks_that_fit(avail), 0)
-            if pinned_blocks > budget_blocks:
-                logger.warning(
-                    "[kv-sizing] num_gpu_blocks_override=%d attention blocks "
-                    "exceed the %d the measured KV budget holds next to %d "
-                    "compact mamba slots; the allocation may not fit in HBM.",
-                    pinned_blocks,
-                    budget_blocks,
-                    sizing.mamba_num_blocks,
-                )
+            if sizing.is_attention_free:
+                self._validate_attention_free_compact_mamba_fit(sizing, avail)
+            else:
+                budget_blocks = max(sizing.attn_blocks_that_fit(avail), 0)
+                if pinned_blocks > budget_blocks:
+                    logger.warning(
+                        "[kv-sizing] num_gpu_blocks_override=%d attention blocks "
+                        "exceed the %d the measured KV budget holds next to %d "
+                        "compact mamba slots; the allocation may not fit in HBM.",
+                        pinned_blocks,
+                        budget_blocks,
+                        sizing.mamba_num_blocks,
+                    )
             self.runner._mamba_num_blocks = sizing.mamba_num_blocks
             self._log_compact_mamba_split(
                 int(pinned_blocks), sizing, avail, pinned=True
             )
             return
         # Raises now, before the profile run, if the mamba slots cannot fit.
-        self._compact_mamba_attn_num_blocks(sizing, avail)
+        if sizing.is_attention_free:
+            self._validate_attention_free_compact_mamba_fit(sizing, avail)
+        else:
+            self._compact_mamba_attn_num_blocks(sizing, avail)
         self.runner._mamba_num_blocks = sizing.mamba_num_blocks
         self._compact_mamba_sizing = sizing
 
     def size_compact_mamba_kv_cache(self, avail: int) -> None:
         """Set `cache_config.num_gpu_blocks_override` to the compact-mamba
-        attention block count that fits in `avail`.
+        block count that fits in `avail`.
 
         `TPUWorker.determine_available_memory` calls this with the KV budget
         it hands vLLM: measured after its profile run, or
@@ -1334,9 +1510,37 @@ class KVCacheManager:
         sizing = self._compact_mamba_sizing
         if sizing is None:
             return
-        attn_num_blocks = self._compact_mamba_attn_num_blocks(sizing, avail)
-        self.runner.cache_config.num_gpu_blocks_override = attn_num_blocks
-        self._log_compact_mamba_split(attn_num_blocks, sizing, avail)
+        if sizing.is_attention_free:
+            self._validate_attention_free_compact_mamba_fit(sizing, avail)
+            # Each request needs `stride` blocks per Mamba KV cache group when
+            # vLLM's stock MambaManager allocates them, plus 1 null/sentinel block.
+            num_blocks = sizing.num_mamba_groups * (sizing.mamba_num_blocks - 1) + 1
+        else:
+            num_blocks = self._compact_mamba_attn_num_blocks(sizing, avail)
+        self.runner.cache_config.num_gpu_blocks_override = num_blocks
+        self._log_compact_mamba_split(num_blocks, sizing, avail)
+
+    @staticmethod
+    def _validate_attention_free_compact_mamba_fit(
+        sizing: _CompactMambaSizing, avail: int
+    ) -> None:
+        """Verify compact Mamba slots for an attention-free model fit in `avail`."""
+        mamba_total = sizing.mamba_total_bytes
+        per_slot_bytes = (
+            sizing.mamba_slot_bytes
+            if sizing.mamba_slot_bytes is not None
+            else sizing.group_size
+            * sizing.num_mamba_groups
+            * sizing.unpadded_mamba_page_size_bytes
+        )
+        if avail < mamba_total:
+            raise ValueError(
+                f"Compact-mamba KV sizing does not fit: mamba slots need "
+                f"{mamba_total} B across {sizing.group_size} layers "
+                f"(mamba_num_blocks={sizing.mamba_num_blocks} x "
+                f"per_slot_total={per_slot_bytes} B), "
+                f"but the KV budget is {avail} B. {_COMPACT_MAMBA_FIT_HINT}"
+            )
 
     @staticmethod
     def _log_compact_mamba_split(
@@ -1353,7 +1557,19 @@ class KVCacheManager:
             * attn_num_blocks
             * sizing.attn_page_size_bytes
         )
-        mamba_bytes = sizing.group_size * sizing.mamba_per_tensor_bytes
+        mamba_bytes = sizing.mamba_total_bytes
+        if sizing.is_attention_free:
+            logger.info(
+                "Compact-mamba KV cache (attention-free): "
+                "num_gpu_blocks_override=%d, _mamba_num_blocks=%d. "
+                "HBM: mamba=%.2f GiB / avail=%.2f GiB.%s",
+                attn_num_blocks,
+                sizing.mamba_num_blocks,
+                mamba_bytes / (2**30),
+                avail / (2**30),
+                " Blocks pinned by num_gpu_blocks_override." if pinned else "",
+            )
+            return
         logger.info(
             "Compact-mamba KV cache: num_gpu_blocks_override=%d (attn), "
             "_mamba_num_blocks=%d. HBM split: attn=%.2f GiB; "
@@ -1623,13 +1839,7 @@ class KVCacheManager:
         if materialized.bm_pool_layout is not None:
             self._bind_block_major_pool_layers(materialized.bm_pool_layout)
 
-        if has_kv_transfer_group():
-            kv_connector = get_kv_transfer_group()
-            kv_connector.register_kv_caches(kv_caches)
-            if hasattr(kv_connector, "set_host_xfer_buffer_ops"):
-                kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
-            if hasattr(kv_connector, "register_runner"):
-                kv_connector.register_runner(self.runner)
+        self._register_kv_connector(kv_caches)
 
         # For hybrid models with spec decoding on the unified pool, keep a
         # per-block device buffer of mamba read offsets (num_accepted - 1
@@ -1720,6 +1930,58 @@ class KVCacheManager:
                     "the block-major unified pool"
                 )
 
+    def _check_adapter_runner_state(self) -> None:
+        """Fail at init if a model adapter skipped runner state the step reads.
+
+        The adapter may store its own (e.g. deep-copied) config, so this only
+        checks that one is set, not that it is the scheduler's object.
+        """
+        runner = self.runner
+        missing = [
+            name
+            for name, ok in (
+                ("kv_cache_config", runner.kv_cache_config is not None),
+                ("attn_groups", bool(runner.attn_groups)),
+                ("kv_caches", bool(runner.kv_caches)),
+            )
+            if not ok
+        ]
+        if missing:
+            raise RuntimeError(
+                f"model adapter initialize_kv_cache did not set runner.{missing}"
+            )
+
+    def _register_kv_connector(self, kv_caches: dict[str, LayerKVCache] | None) -> None:
+        """Register the live caches with the KV connector, if there is one.
+
+        TPUConnector reads runner.kv_caches lazily and doesn't need
+        set_host_xfer_buffer_ops; only connectors that expose it get it.
+        """
+        if not has_kv_transfer_group():
+            return
+        if kv_caches is None:
+            raise NotImplementedError(
+                "The model cache must expose its live named buffers for KV transfer"
+            )
+        kv_connector = get_kv_transfer_group()
+        kv_connector.register_kv_caches(kv_caches)
+        # TPURaidenConnector takes the named caches from register_kv_caches
+        # and admits its Raiden pools in register_runner; it has no
+        # set_host_xfer_buffer_ops, so only call that on connectors that
+        # expose it.
+        if hasattr(kv_connector, "set_host_xfer_buffer_ops"):
+            kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
+        if hasattr(kv_connector, "register_runner"):
+            kv_connector.register_runner(self.runner)
+
+    def _set_empty_slot_mappings(self, kv_cache_config: KVCacheConfig) -> None:
+        """Dummy slot mapping, not used anywhere in the TPU code flow. But
+        needed for upstream `_build_attention_metadata` call."""
+        self.runner.empty_slot_mappings = {
+            gid: torch.empty(0, device=self.runner.device)
+            for gid in range(len(kv_cache_config.kv_cache_groups))
+        }
+
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         """
         Initialize KV cache based on `kv_cache_config`.
@@ -1727,6 +1989,16 @@ class KVCacheManager:
             kv_cache_config: Configuration for the KV cache, including the KV
             cache size of each layer
         """
+        if self.model_adapter is not None:
+            # The manager keeps the bookkeeping that needs only the config and
+            # the runner paddings; the adapter owns the cache itself.
+            self._set_empty_slot_mappings(kv_cache_config)
+            caches = self.model_adapter.initialize_kv_cache(kv_cache_config)
+            self._check_adapter_runner_state()
+            self._register_kv_connector(caches)
+            if not self.runner.enforce_eager:
+                self.runner._precompile_substitute_placeholder_token()
+            return
         assert kv_cache_config.num_blocks is not None, (
             "KVCacheConfig.num_blocks must be resolved by the scheduler"
         )
@@ -1736,12 +2008,7 @@ class KVCacheManager:
         self.runner.kv_cache_config = kv_cache_config
         self._maybe_add_kv_sharing_layers_to_kv_cache_groups(kv_cache_config)
 
-        # Dummy slot mapping, not used anywhere in the TPU code flow. But needed
-        #  for upstream `_build_attention_metadata` call.
-        self.runner.empty_slot_mappings = {
-            gid: torch.empty(0, device=self.runner.device)
-            for gid in range(len(self.runner.kv_cache_config.kv_cache_groups))
-        }
+        self._set_empty_slot_mappings(kv_cache_config)
         if self.runner._unified_kv_layout:
             # The unified pool stores GDN/KDA state in the scheduler's blocks.
             check_runner_slot_groups(kv_cache_config, runner_owns_slots=False)
@@ -1872,7 +2139,7 @@ class KVCacheManager:
 
         # DSv4's packed layout and cache overlays are handled entirely in
         # `_initialize_ds_v4_kv_cache`, so the loop below stays DSv4-free.
-        # TODO(patemotter): replace per-model flags (`_unified_kv_layout`,
+        # TODO: replace per-model flags (`_unified_kv_layout`,
         # `_is_ds_v4`) with per-layout allocation dispatch around a shared tail.
         _is_ds_v4 = any(
             is_cache_for_ds_v4(module)
@@ -2048,6 +2315,9 @@ class KVCacheManager:
                     region_specs.setdefault(region, []).append(
                         (name, _per_layer_spec(name))
                     )
+            forward_context = (
+                self.runner.vllm_config.compilation_config.static_forward_context
+            )
             for region, layer_specs in region_specs.items():
                 attention_specs = [
                     (name, spec)
@@ -2055,8 +2325,18 @@ class KVCacheManager:
                     if isinstance(spec, AttentionSpec)
                     and not isinstance(spec, MLAAttentionSpec)
                 ]
+                replicated = any(
+                    dcp_replicated_page_tokens(
+                        forward_context.get(name),
+                        spec.block_size,
+                        self.runner.vllm_config,
+                    )
+                    != spec.block_size
+                    for name, spec in attention_specs
+                )
                 if (
-                    len(attention_specs) <= 1
+                    replicated
+                    or len(attention_specs) <= 1
                     or len(attention_specs) != len(layer_specs)
                     or attention_specs[0][1].page_size_bytes != region[1]
                 ):
@@ -2210,7 +2490,13 @@ class KVCacheManager:
                         )
                         kv_cache_shape = backend_cls.get_kv_cache_shape(
                             num_blocks * subpage_split,
-                            kbs,
+                            dcp_replicated_page_tokens(
+                                self.runner.vllm_config.compilation_config.static_forward_context.get(  # noqa: E501
+                                    layer_name
+                                ),
+                                kbs,
+                                self.runner.vllm_config,
+                            ),
                             kv_cache_spec.num_kv_heads,
                             kv_cache_spec.head_size,
                             kv_cache_spec.dtype,
@@ -2232,7 +2518,7 @@ class KVCacheManager:
 
         # Mark KV cache buffers as donation candidates outside torch.compile
         # regions to avoid Dynamo tracing through pybind calls.
-        # TODO(geyuhao): Comment out for now as TorchTPU does not support this right now
+        # TODO: re-enable once TorchTPU supports set_buffer_donor_.
         # for kv_cache in kv_caches.values():
         #     pallas.set_buffer_donor_(kv_cache, True)
 
@@ -2289,20 +2575,9 @@ class KVCacheManager:
                 continue
                 # xs.mark_sharding(cache, self.mesh, (None, "x", None, None))
 
-        if has_kv_transfer_group():
-            kv_connector = get_kv_transfer_group()
-            # Register KV caches with connector. TPURaidenOffloadingConnector
-            # deduplicates strided views by underlying storage, registering only the
-            # single canonical bundle.
-            kv_connector.register_kv_caches(kv_caches)
-            # TPURaidenConnector takes the named caches from
-            # register_kv_caches and admits its Raiden pools in
-            # register_runner; it has no set_host_xfer_buffer_ops, so only
-            # call that on connectors that expose it.
-            if hasattr(kv_connector, "set_host_xfer_buffer_ops"):
-                kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
-            if hasattr(kv_connector, "register_runner"):
-                kv_connector.register_runner(self.runner)
+        # TPURaidenOffloadingConnector deduplicates strided views by underlying
+        # storage, registering only the single canonical bundle.
+        self._register_kv_connector(cast("dict[str, LayerKVCache]", kv_caches))
 
         # Initialize the compact-mamba slot allocator now that the true mamba
         # block count is known. When compact sizing was skipped, mamba shares

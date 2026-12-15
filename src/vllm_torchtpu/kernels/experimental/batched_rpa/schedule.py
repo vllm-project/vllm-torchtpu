@@ -359,18 +359,25 @@ def _write_schedule_to_hbm(
     dma_sem: jax.Ref,
     *,
     cfgs: configs.RpaConfigs,
+    scalars_only: bool = False,
 ):
-    """Writes `num_steps` of metadata from `schedule_smem` to
-    `schedule_hbm` at `hbm_offset`."""
-    hbm_offset_aligned = pl.multiple_of(
-        cast(jax.Array, hbm_offset), 128
-    )  # pytype: disable=bad-argument-type
+    """Writes `num_steps` of metadata from `schedule_smem` to `schedule_hbm`
+    at `hbm_offset`, or only the scalar leaves when `scalars_only` is True."""
+    hbm_offset_aligned = (
+        0
+        if scalars_only
+        else pl.multiple_of(
+            cast(jax.Array, hbm_offset), 128
+        )  # pytype: disable=bad-argument-type
+    )
     flat_hbm = jax.tree_util.tree_leaves(schedule_hbm)
     flat_smem = jax.tree_util.tree_leaves(schedule_smem)
     dma_list = []
     for h, s in zip(flat_hbm, flat_smem):
         element_size = s.shape[0] // cfgs.max_steps_ub
         if h.shape[0] > 1:
+            if scalars_only:
+                continue
             write_size = num_steps * element_size
             write_size = utils.align_to(write_size, 128)
             output_offset = hbm_offset_aligned * element_size
@@ -963,15 +970,33 @@ def rpa_metadata_schedule_kernel(
     hbm_offset = loop_carry.hbm_offset
     steps = pl.cdiv(count, cfgs.batch_size) + hbm_offset
     schedule_ref.actual_steps[0] = steps
-    # Step 3: Mask out unvisited steps.
-    flush_to_hbm(
-        count,
-        schedule_ref,
-        schedule_hbm_ref,
-        hbm_offset,
-        dma_sem,
-        cfgs=cfgs,
-    )
+
+    def _flush_steps():
+        flush_to_hbm(
+            count,
+            schedule_ref,
+            schedule_hbm_ref,
+            hbm_offset,
+            dma_sem,
+            cfgs=cfgs,
+        )
+
+    def _flush_scalars_only():
+        _write_schedule_to_hbm(
+            schedule_ref,
+            schedule_hbm_ref,
+            0,
+            0,
+            dma_sem,
+            cfgs=cfgs,
+            scalars_only=True,
+        )
+
+    # Step 3: Mask out unvisited steps and flush to HBM. When no new entries
+    # remain in SMEM (`count == 0`, e.g. empty RPAm on pure-decode steps or an
+    # exact chunk boundary), only DMA the scalar leaves (e.g. `actual_steps`)
+    # so we avoid flushing an unused `max_steps_ub` schedule chunk.
+    jax.lax.cond(count > 0, _flush_steps, _flush_scalars_only)
 
 
 def generate_rpa_metadata(
