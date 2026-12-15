@@ -18,7 +18,7 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.candidates import (
     prepare_candidate_keys,
 )
-from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.dense_logits import (
+from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.dense_logits_v2 import (
     fp8_paged_mqa_logits,
 )
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
@@ -98,8 +98,8 @@ def _select(rng, counts, padding, short):
 @pytest.mark.parametrize("short", [False, True], ids=["long", "short_batch"])
 def test_ragged_requests_select_top_scores(short):
     """Requests that are not whole six-query groups, then padding rows."""
-    if jax.default_backend() != "tpu":
-        pytest.skip("Packed FP8 selection requires TPU")
+    if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
+        pytest.skip("Packed FP8 selection requires TPU v7")
     rng, padding = np.random.default_rng(11), 6
     counts = rng.integers(1, 10, 64)
     counts = counts[np.cumsum(counts) <= TOKENS - padding]
@@ -214,7 +214,7 @@ def test_decode_pipeline_with_serial_padding(requests, width, publish):
 @pytest.mark.parametrize("width", [49416, 98832, 98816, 98304, 524288, 1048576])
 @pytest.mark.parametrize("page_size", [128, 256])
 def test_paged_mqa_key_tile_aligns_v7_fragment_groups(width, page_size):
-    """TPU v7 key tiles stay 1024-aligned so dense_logits_v2 does not fall back."""
+    """TPU v7 key tiles stay 1024-aligned for dense_logits_v2 4-fragment groups."""
     if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
         pytest.skip("Packed 4-fragment alignment check requires TPU v7")
     tile = paged_mqa_key_tile(width, page_size, PACKED_FP8_MQA_CONFIG.key_tile)
@@ -225,8 +225,8 @@ def test_paged_mqa_key_tile_aligns_v7_fragment_groups(width, page_size):
 @pytest.mark.parametrize("width", [49416, 524288])
 def test_short_context_prefill_bypass_and_candidate_skip(width):
     """Short prefill batches (T >= 512, batch_max <= topk) skip scoring and gather."""
-    if jax.default_backend() != "tpu":
-        pytest.skip("Packed FP8 selection requires TPU")
+    if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
+        pytest.skip("Packed FP8 selection requires TPU v7")
     tokens, page_size, count, block = 512, 256, 2048, 8
     layout = PackedFP8Layout(8, page_size=page_size)
     layout_args = (layout.pages, layout.page_stride, layout.page_offset, page_size)
@@ -300,8 +300,8 @@ def test_short_context_prefill_bypass_and_candidate_skip(width):
 
 def test_publish_prefill_uses_block_topk_without_conditional_barrier():
     """Publishing layers (L20) use block_topk on prefill without kConditional."""
-    if jax.default_backend() != "tpu":
-        pytest.skip("Packed FP8 selection requires TPU")
+    if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
+        pytest.skip("Packed FP8 selection requires TPU v7")
     tokens, width, page_size, count, block = 512, 524288, 256, 2048, 8
     num_pages = 32
     layout = PackedFP8Layout(num_pages, page_size=page_size)
@@ -438,8 +438,8 @@ def test_prefill_and_decode_dispatch_and_reference_parity(tokens, score_width, m
         )[0]
     )
     lowered_text = select_fn.lower().as_text()
+    assert "fp8_paged_mqa_logits_dense_v2" in lowered_text
     if tokens == 192:
-        assert "fp8_paged_mqa_logits_dense_v2" in lowered_text
         assert lowered_text.count("stablehlo.case") == 0
     else:
         assert lowered_text.count("stablehlo.case") == 1
