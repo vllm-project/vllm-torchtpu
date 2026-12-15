@@ -34,7 +34,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../" && pwd)"
 # shellcheck source=/dev/null
 source "${SCRIPT_DIR}/../release/lib.sh"
 
-REGISTRY="${NIGHTLY_REGISTRY:-us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu}"
+REGISTRY="${NIGHTLY_REGISTRY:-${VLLM_TORCHTPU_GAR}}"
 if [[ "${REGISTRY}" != *.pkg.dev/* ]]; then
   die "NIGHTLY_REGISTRY must be a GAR (*.pkg.dev/*) registry, got '${REGISTRY}'."
 fi

@@ -31,7 +31,7 @@ from command_stubs import (
     read_calls,
     write_stub,
 )
-from command_stubs import (  # noqa: E402
+from command_stubs import (
     git as _git,
 )
 from command_stubs import (

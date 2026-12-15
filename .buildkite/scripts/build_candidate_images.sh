@@ -33,7 +33,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../" && pwd)"
 # shellcheck source=/dev/null
 source "${SCRIPT_DIR}/../release/lib.sh"
 
-REGISTRY="${NIGHTLY_REGISTRY:-us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu}"
+REGISTRY="${NIGHTLY_REGISTRY:-${VLLM_TORCHTPU_GAR}}"
 if [[ "${REGISTRY}" != *.pkg.dev/* ]]; then
   die "NIGHTLY_REGISTRY must be a GAR (*.pkg.dev/*) registry, got '${REGISTRY}'."
 fi
@@ -67,8 +67,9 @@ for target in ci dev prod; do
     --label "io.vllm.torchtpu.vllm-ref=${VLLM_REF}"
 
   if [[ "${target}" == "prod" ]]; then
-    # A fast check that the image users run can import the package; the
-    # functional and performance builds test the dev image on TPUs.
+    # A fast check that the image users run can import the package, before
+    # it is pushed; the functional build then serves this prod digest on TPUs
+    # (CI_IMAGE_PROD) and both builds test the dev digest.
     echo "--- :mag: Smoke-checking ${image}"
     timeout 600 docker run --rm --entrypoint python3 "${image}" -c '
 import importlib.metadata as md

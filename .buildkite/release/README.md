@@ -149,8 +149,11 @@ one.
 
 1. Add the `main` nightly schedule to vllm-torchtpu-release.
 2. Once its nightlies match the old pipeline's, disable the old pipeline's
-   `main` schedule. Its `glm-agentx` schedule can stay: that branch has its
-   own copy of the nightly script, which pushes to GAR only.
+   `main` schedule. Before the rename, move its `glm-agentx` schedule to a
+   pipeline that uploads `pipeline_nightly_image.yml` (that branch has its own
+   copy of the nightly script, which pushes to GAR only), or drop it: the
+   renamed pipeline uploads only on `main`, so the schedule would start empty
+   builds that pass.
 3. Delete the Docker Hub token from the CI cluster. `vllm-torchtpu-nightly`
    doesn't need it there: it promotes to GAR and triggers this pipeline's
    `nightly_dockerhub` step (`promote_nightly_dockerhub.sh`) on the release
@@ -158,6 +161,7 @@ one.
 
 When `vllm-torchtpu-nightly` goes live it becomes the only writer of `latest`,
 `nightly-YYYYMMDD` and Docker Hub `nightly`, so disable the `main` nightly
-schedule here (and the old pipeline's, and the 02:00 PT `NIGHTLY=1` schedule
-of `vllm-torchtpu-ci`) at the same time. A build that vllm-torchtpu-nightly
+schedule here (and the 02:00 PT `NIGHTLY=1` schedule of `vllm-torchtpu-ci`)
+at the same time; the renamed pipeline's `main` schedule becomes the new
+nightly's. A build that vllm-torchtpu-nightly
 triggers (`NIGHTLY_DOCKERHUB_IMAGE` set) runs only `nightly_dockerhub`.

@@ -310,10 +310,11 @@ it upload `pipeline_nightly_publish.yml`, which:
   image agree (the torch-tpu one with `NIGHTLY=1`, as its schedule runs it);
 - refreshes the failure summary.
 
-Once `vllm-torchtpu-nightly` is live it should be the only nightly: turn off,
-at the same time, the `main` nightly schedules of `vllm-torchtpu-release` and
-`vllm-torchtpu-nightly-image` (both push untested images over the qualified
-ones) and the 02:00 PT `NIGHTLY=1` schedule of `vllm-torchtpu-ci` (it also runs
+Once `vllm-torchtpu-nightly` is live it should be the only nightly. The
+rename makes `vllm-torchtpu-nightly-image`'s `main` schedule the new nightly's
+(set it to 02:00 PT). At the same time, turn off the `main` nightly schedule of
+`vllm-torchtpu-release` (it pushes untested images over the qualified ones)
+and the 02:00 PT `NIGHTLY=1` schedule of `vllm-torchtpu-ci` (it also runs
 the nightly suites and, with `KUBE_OWNS_NIGHTLY=1`, pushes the support
 matrices). Turn off the daily schedules of `vllm-torchtpu-canary-torchtpu` and
 `vllm-torchtpu-canary-tpu-sync` too, since the nightly now triggers both after

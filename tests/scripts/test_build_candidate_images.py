@@ -34,12 +34,18 @@ from command_stubs import (
     read_calls,
     write_stub,
 )
-from command_stubs import (  # noqa: E402
+from command_stubs import (
     git as _git,
 )
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _SCRIPT = ".buildkite/scripts/build_candidate_images.sh"
+_VLLM_PIN = subprocess.run(
+    [sys.executable, str(_REPO_ROOT / ".buildkite/scripts/bootstrap.py"), "vllm-pin"],
+    capture_output=True,
+    text=True,
+    check=True,
+).stdout.strip()
 # What the script reads besides .buildkite/scripts/. The test runs it in a
 # throwaway repository made of these, since the CI image has no .git.
 _COPIED = (
@@ -147,7 +153,7 @@ class TestBuildCandidateImages(unittest.TestCase):
                     self.assertEqual(metas[f"nightly-candidate-{target}"], _ref(target))
                 self.assertEqual(metas["nightly-commit"], commit)
                 self.assertIn("nightly-date", metas)
-                self.assertIn("nightly-vllm-ref", metas)
+                self.assertEqual(metas["nightly-vllm-ref"], _VLLM_PIN)
                 [upload] = agent_calls(calls, "pipeline", "upload")
                 self.assertTrue(
                     upload["args"][2].endswith("pipeline_nightly_qualify.yml")
