@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_ENGRAM_PALLAS_GATE: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_ROWS_KERNEL: bool = True
     TPU_DEEPSEEK_V41_DMA_ROPE_GATHER: bool = True
+    TPU_DEEPSEEK_V41_EMBED_ROW_DMA: bool = True
     TPU_DEEPSEEK_V41_IMPL: str = "v2"
     TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD: bool = False
     TPU_DEEPSEEK_V41_ENGRAM_HBM: str = "auto"
@@ -563,6 +564,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # gather. Same rows.
     "TPU_DEEPSEEK_V41_DMA_ROPE_GATHER": env_bool(
         "TPU_DEEPSEEK_V41_DMA_ROPE_GATHER", default=True
+    ),
+    # Gather the Engram prep program's token embedding rows by DMA, a BF16 row
+    # pair per token (kernels/row_pair_gather.py), instead of an XLA gather,
+    # for token counts that are a multiple of its 128-token tile. Same rows.
+    "TPU_DEEPSEEK_V41_EMBED_ROW_DMA": env_bool(
+        "TPU_DEEPSEEK_V41_EMBED_ROW_DMA", default=True
     ),
     # Deprecated aliases, resolved by the DSV41 serving-policy verifier.
     # v1 was removed; the verifier rejects it with a clear message.

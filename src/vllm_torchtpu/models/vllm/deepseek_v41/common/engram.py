@@ -24,6 +24,7 @@ from vllm.models.deepseek_v41.common.mm_preprocess import (
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.direct_call import DirectCompiled
+from vllm_torchtpu.kernels import row_pair_gather
 from vllm_torchtpu.kernels.deepseek_v41 import engram_rows
 from vllm_torchtpu.kernels.engram_hash import engram_hash, engram_prep, hash_tables
 from vllm_torchtpu.layers.adapter import token_padding
@@ -729,6 +730,38 @@ def _fused_prep_op():
     return _FUSED_PREP_OP
 
 
+_ROW_PAIR_GATHER_OP = None
+
+
+def _row_pair_gather_op():
+    """Torch op for ``row_pair_gather.gather_rows`` (embedding rows by DMA), or
+    None when TPU_DEEPSEEK_V41_EMBED_ROW_DMA is off."""
+    global _ROW_PAIR_GATHER_OP
+    if _ROW_PAIR_GATHER_OP is None and envs.TPU_DEEPSEEK_V41_EMBED_ROW_DMA:
+        from jax.sharding import PartitionSpec as P
+        from torch_tpu._internal import pallas
+
+        from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+            get_pallas_op_mesh,
+        )
+
+        # jax_op requires every argument named and annotated.
+        def rows(table: jax.Array, ids: jax.Array) -> jax.Array:
+            return row_pair_gather.gather_rows(table, ids)
+
+        op = pallas.jax_op(
+            "pallas::dsv41_embedding_row_pairs",
+            rows,
+            mesh=get_pallas_op_mesh(),
+            input_partition_specs=cast(tuple[tuple[str, ...], ...], (P(), P())),
+        )
+        op.register_fake(
+            lambda table, ids: table.new_empty((ids.shape[0], table.shape[1]))
+        )
+        _ROW_PAIR_GATHER_OP = op
+    return _ROW_PAIR_GATHER_OP
+
+
 _FUSED_PREP_PROGRAMS: dict[bool, DirectCompiled] = {}
 
 
@@ -743,6 +776,7 @@ def _fused_prep_program(embed: bool) -> DirectCompiled:
     program = _FUSED_PREP_PROGRAMS.get(embed)
     if program is None:
         op = _fused_prep_op()
+        rows_op = _row_pair_gather_op() if embed else None
 
         def prep(token_map, limbs, primes, offsets, cache, *args):
             new_cache, hashes, keep = op(
@@ -754,7 +788,14 @@ def _fused_prep_program(embed: bool) -> DirectCompiled:
         def prep_and_embed(embedding, token_map, limbs, primes, offsets, cache, *args):
             hashes, keep = prep(token_map, limbs, primes, offsets, cache, *args)
             input_ids = args[0]
-            rows = torch.nn.functional.embedding(input_ids.long(), embedding)
+            if (
+                rows_op is not None
+                and embedding.dtype == torch.bfloat16
+                and row_pair_gather.supports(*embedding.shape, input_ids.shape[0])
+            ):
+                rows = rows_op(embedding, input_ids)
+            else:
+                rows = torch.nn.functional.embedding(input_ids.long(), embedding)
             return hashes, keep, rows
 
         program = DirectCompiled(prep_and_embed if embed else prep, backend="tpu")
