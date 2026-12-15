@@ -150,7 +150,8 @@ def read_rank_records(result_dir: Any, world_size: int) -> list[RankRecord]:
 def init_failed_ranks(records: list[RankRecord]) -> list[int]:
     """Ranks that never brought up their TPU, if the attempt failed during
     TPU bring-up; empty when a rank reached `check`, whose failures are the
-    test's own result."""
+    test's own result. That includes a rank still stuck in bring-up while
+    another rank is in `check`: the group did come up, so it is not retried."""
     if any(r.reached_check for r in records):
         return []
     return [r.rank for r in records if not r.tpu_ready]
