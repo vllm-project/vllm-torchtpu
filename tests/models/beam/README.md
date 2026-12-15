@@ -1,7 +1,8 @@
 # Reflection Beam tests (`tests/models/beam`)
 
 Unit and op-numerics tests for `src/vllm_torchtpu/models/beam/`. The engine
-test is `tests/entrypoints/llm/test_generate_beam.py`.
+tests are `tests/entrypoints/llm/test_generate_beam.py` and
+`tests/entrypoints/llm/test_generate_beam_dflash2.py`.
 
 - **Owners**: `@foxxyanya`, `@HazyRaven`
 - **Tracking issue**:
