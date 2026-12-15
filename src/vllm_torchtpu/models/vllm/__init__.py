@@ -154,12 +154,3 @@ def register_models() -> None:
     MODELS_CONFIG_MAP["DeepseekV4ForCausalLM"] = _TPUDeepseekV4Config
     MODELS_CONFIG_MAP["Olmo35ForCausalLM"] = TPUOlmo35Config
     MODELS_CONFIG_MAP["Olmo3MoeForCausalLM"] = TPUOlmo35Config
-
-    for architecture, module in (
-        ("MuseSparkForCausalLM", "model"),
-        ("MuseSparkForConditionalGeneration", "multimodal"),
-    ):
-        ModelRegistry.register_model(
-            architecture,
-            f"vllm_torchtpu.models.vllm.muse_spark.{module}:{architecture}",
-        )
