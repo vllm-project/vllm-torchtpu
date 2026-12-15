@@ -2068,8 +2068,10 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn("tpu-pr/oncall@example.com", oncall_stage1.uploads[-1][1])
         for _, content, _ in (*oncall_full.uploads[1:], *oncall_stage1.uploads):
             self.assertNotIn('build.env("NIGHTLY")', content)
-        # A nightly-suite PR build needs every failure.
-        self._assert_no_fail_fast([*oncall_full.uploads, *oncall_stage1.uploads])
+        # A nightly-suite PR build is tied to a PR, so it fails fast like any
+        # other: its first failure already answers whether the change is OK.
+        self.assertIn("upload-stages --fail-fast ", oncall_full.uploads[0][1])
+        self._assert_fails_fast([*oncall_full.uploads[1:], *oncall_stage1.uploads])
 
     def test_wheel_smoke_test_runs_only_on_a_build_that_runs_tpu(self) -> None:
         # The step is in stage 0, which every suite with the wheel lane uploads,
@@ -2432,7 +2434,8 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertNotEqual(api_nightly.uploads, [])
 
     def test_orchestration_merge_queue_and_ci_commands(self) -> None:
-        # /ci run with CI_EXTRAS=perf-eval runs pr+perf-eval 2-stage with author group.
+        # /ci run with CI_EXTRAS=perf-eval runs pr+perf-eval in one stage, with the
+        # author's TPU concurrency group, and fails fast.
         ci_run = self._run_bootstrap(
             {
                 "CI_RUN_TPU": "1",
@@ -2442,16 +2445,40 @@ class TestBootstrapUnits(unittest.TestCase):
             }
         )
         self.assertIn(("JOB_PRIORITY", "6"), ci_run.meta)
-        self.assertTrue(ci_run.annotations[0][2].startswith("CI suite: pr+perf-eval: "))
-        ci_run_stage1 = self._run_next_stage(ci_run)
         self.assertEqual(
-            [u[0] for u in ci_run_stage1.uploads],
-            ["verify", *_PERF, *_INTEGRATION, *_TESTS],
+            ci_run.annotations[0][2],
+            "CI suite: pr+perf-eval: /ci run: the CPU checks, test wheels and TPU "
+            "lanes start together; the build stops at the first failure",
         )
-        self.assertIn("tpu-pr/alice@example.com", ci_run_stage1.uploads[-1][1])
-        # A /ci run build is a PR build, so it fails fast in both stages.
-        self.assertIn("upload-stages --fail-fast ", ci_run.uploads[0][1])
-        self._assert_fails_fast([*ci_run.uploads[1:], *ci_run_stage1.uploads])
+        self.assertEqual(
+            [u[0] for u in ci_run.uploads],
+            ["verify", *_PERF, *_INTEGRATION, *_TESTS, "build_wheels", "cpu", "build"],
+        )
+        ci_run_by_lane = {lane: content for lane, content, _ in ci_run.uploads}
+        self.assertIn("tpu-pr/alice@example.com", ci_run_by_lane[_TESTS[0]])
+        self._assert_fails_fast(ci_run.uploads)
+
+        # /ci run nightly-suite also runs in one stage and fails fast: a build
+        # tied to a PR stops at its first failure whatever its suite.
+        ci_full = self._run_bootstrap(
+            {
+                "CI_RUN_TPU": "1",
+                "CI_EXTRAS": "nightly-suite",
+                "BUILDKITE_BUILD_AUTHOR_EMAIL": "Alice@Example.com",
+            }
+        )
+        ci_full_note = ci_full.annotations[0][2]
+        self.assertTrue(
+            ci_full_note.startswith("CI suite: pr+nightly-suite [NIGHTLY=1]")
+        )
+        self.assertIn(
+            ": /ci run: the CPU checks, test wheels and TPU lanes", ci_full_note
+        )
+        self.assertTrue(ci_full_note.endswith("the build stops at the first failure"))
+        ci_full_lanes = [u[0] for u in ci_full.uploads]
+        self.assertNotIn("upload_stages", ci_full_lanes)
+        self.assertIn(_PERF[0], ci_full_lanes)
+        self._assert_fails_fast(ci_full.uploads)
 
         # CI_PRECHECK=1 runs pr+cpu-only even on [skip ci] / docs-only.
         pre = self._run_bootstrap(
@@ -2700,13 +2727,21 @@ class TestBootstrapUnits(unittest.TestCase):
         docs = self._run_bootstrap({**pr, **cutover}, files=["README.md"])
         self.assertEqual(lanes(docs), ["precommit"])
 
-        # /ci run puts it in stage 0, so the TPU stage waits for it too.
+        # /ci run uploads it in its one stage, with every other lane; failing
+        # fast, a lint failure cancels the TPU steps.
         ci_run = self._run_bootstrap({**pr, **cutover, "CI_RUN_TPU": "1"})
         self.assertEqual(
             lanes(ci_run),
-            ["upload_stages", "build_wheels", "cpu", "build", "precommit"],
+            [
+                "verify",
+                *_INTEGRATION,
+                *_TESTS,
+                "build_wheels",
+                "cpu",
+                "build",
+                "precommit",
+            ],
         )
-        self.assertNotIn("precommit", lanes(self._run_next_stage(ci_run)))
 
         # The lane needs no image: it runs on a cpu agent with no depends_on.
         doc = yaml.safe_load(docs.uploads[0][1])
@@ -2992,9 +3027,10 @@ class TestBootstrapUnits(unittest.TestCase):
                 record = json.loads(dict(rec.meta)["diff-aware"])
                 self.assertEqual((record["mode"], record["split"]), (half, True))
                 self.assertIn(f"is in the {half} half", rec.stdout)
-                tests_skips = skipped_keys(self._run_next_stage(rec)).get(
-                    "tests", set()
-                )
+                # A PR push chains its TPU stage; a /ci run build has one stage.
+                chained = rec.uploads[0][0] == "upload_stages"
+                tpu_stage = self._run_next_stage(rec) if chained else rec
+                tests_skips = skipped_keys(tpu_stage).get("tests", set())
                 if half == "on":
                     self.assertIn("unit_tests_general_pr", record["skipped"])
                     self.assertIn("unit_tests_general_pr", tests_skips)
@@ -3086,12 +3122,12 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         record = json.loads(dict(ci_run.meta)["diff-aware"])
         self.assertIn("unit_tests_general_pr", record["skipped"])
-        ci_stage1 = self._run_next_stage(ci_run)
-        self.assertIn("unit_tests_general_pr", skipped_keys(ci_stage1)["tests"])
+        # One stage: the skip is marked on the TPU lanes uploaded with the rest.
+        self.assertIn("unit_tests_general_pr", skipped_keys(ci_run)["tests"])
         ci_docs = self._run_bootstrap(
             {"CI_RUN_TPU": "1", "CI_DIFF_AWARE_MODE": "on"}, files=["README.md"]
         )
-        self.assertIn("upload_stages", [u[0] for u in ci_docs.uploads])
+        self.assertIn(_TESTS[0], [u[0] for u in ci_docs.uploads])
         # A mistyped mode on a /ci run build is warned about and fetches
         # nothing to diff.
         ci_typo = self._run_bootstrap(
@@ -3217,9 +3253,9 @@ class TestBootstrapUnits(unittest.TestCase):
 
     def test_scope_equivalence_across_channels(self) -> None:
         """All channels for a given scope choose the same Suite and upload the same
-        steps; only priority, concurrency_group, fail-fast (PR and merge-queue
-        builds), the stage layout (a queue build uploads every lane in one
-        stage), and annotation context differ."""
+        steps; only priority, concurrency_group, fail-fast (every build tied to
+        a PR), the stage layout (a queue or /ci run build uploads every lane in
+        one stage), and annotation context differ."""
         bp = self.bp
 
         def _normalize_lane_uploads(
