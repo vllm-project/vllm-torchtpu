@@ -1082,6 +1082,47 @@ class TestStagingHbmReserve(unittest.TestCase):
             rs.staging_hbm_reserve_bytes(cfg, _SPECS), 8 * ks.padded_row_bytes(payload)
         )
 
+    def test_runner_reserve_equals_the_worker_rows_with_skip_draft_kv(self):
+        # The runner's map holds the drafter window layer as a
+        # SlidingWindowSpec; the KV cache config holds what vLLM turns it into
+        # with the hybrid manager off, a FullAttentionSpec with the window.
+        from vllm.v1.core.kv_cache_planning import unify_hybrid_kv_cache_specs
+
+        config_leaves = dict(_SPECS)
+        unify_hybrid_kv_cache_specs(config_leaves)
+        self.assertNotEqual(type(config_leaves["draft.attn"]), type(_draft()))
+        cfg = _offload_config({"staging_blocks": 8, "skip_draft_kv": True})
+        payload = sum(s.page_size_bytes for n, s in _SPECS.items() if n != "draft.attn")
+        self.assertEqual(
+            rs.runner_staging_hbm_reserve_bytes(cfg, _SPECS),
+            rs.staging_hbm_reserve_bytes(cfg, config_leaves),
+        )
+        self.assertEqual(
+            rs.staging_hbm_reserve_bytes(cfg, config_leaves),
+            8 * ks.padded_row_bytes(payload),
+        )
+
+    def test_skip_draft_kv_keeps_an_mla_window_drafter(self):
+        # is_draft_kv_leaf keeps MLA drafter layers on host, so the rows hold
+        # them and the reserve must too.
+        from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+
+        specs = dict(_SPECS)
+        specs["draft.attn"] = SlidingWindowMLASpec(
+            block_size=64,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.uint8,
+            sliding_window=128,
+            is_draft=True,
+        )
+        cfg = _offload_config({"staging_blocks": 8, "skip_draft_kv": True})
+        payload = sum(s.page_size_bytes for s in specs.values())
+        self.assertEqual(
+            rs.runner_staging_hbm_reserve_bytes(cfg, specs),
+            8 * ks.padded_row_bytes(payload),
+        )
+
     def test_child_of_multi_connector(self):
         cfg = _offload_config(
             {
