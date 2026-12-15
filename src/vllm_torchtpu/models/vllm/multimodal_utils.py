@@ -36,8 +36,11 @@ def merge_multimodal_embeddings(
       mask, as the runner does; a device mask costs a device read.
     - Returns `inputs_embeds` when there is nothing to merge and a new tensor
       otherwise; vLLM's version writes into `inputs_embeds`.
+    - The embeddings may end in padding rows beyond the placeholder count (a
+      caller that pads them to a fixed row bucket keeps this graph's shapes
+      static); the gather index never reaches them.
     - Raises `ValueError` if the mask is missing, if the shapes do not match, or
-      if the number of embeddings differs from the number of placeholders.
+      if there are fewer embeddings than placeholders.
     - Call it eagerly: the host reads cannot be traced into a compiled graph.
     """
     if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
@@ -57,11 +60,11 @@ def merge_multimodal_embeddings(
         )
     expected = int(mask_cpu.sum().item())
     actual = mm_embeds.shape[0]
-    if actual != expected:
+    if actual < expected:
         raise ValueError(
             f"Attempted to assign {actual} multimodal tokens to {expected} placeholders"
         )
-    if actual == 0:
+    if expected == 0:
         return inputs_embeds
 
     media_indices_cpu = mask_cpu.to(torch.int64).cumsum(0).sub_(1)

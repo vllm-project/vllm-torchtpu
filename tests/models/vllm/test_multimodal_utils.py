@@ -51,6 +51,14 @@ def test_merge_without_embeddings_returns_inputs():
     assert merge_multimodal_embeddings(text, no_media, torch.zeros_like(mask)) is text
 
 
+def test_merge_ignores_trailing_padding_rows():
+    text, media, mask = _inputs()
+    padded = [torch.cat([*media, torch.full((5, 4), float("nan"))])]
+    merged = merge_multimodal_embeddings(text, padded, mask)
+    torch.testing.assert_close(merged, _reference(text, media, mask))
+    assert merge_multimodal_embeddings(text, padded, torch.zeros_like(mask)) is text
+
+
 def test_merge_rejects_count_mismatch_and_missing_mask():
     text, media, mask = _inputs()
     with pytest.raises(ValueError, match="2 multimodal tokens to 3"):
