@@ -310,6 +310,31 @@ def get_dst_rows(
     return _dst_rows(page, slot, page_size)
 
 
+def get_dcp_dst_rows(
+    num_tokens: int,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    dcp_rank: jax.Array,
+    *,
+    nope_spec: SparseMLAKVCacheSpec,
+    dcp_size: int,
+    interleave_size: int,
+) -> jax.Array:
+    """`get_dst_rows` for a DCP shard: `SKIP_ROW` for rows another rank owns."""
+    page, slot = _get_dcp_page_and_slot(
+        num_tokens,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        dcp_rank,
+        nope_spec=nope_spec,
+        dcp_size=dcp_size,
+        interleave_size=interleave_size,
+    )
+    return _dst_rows(page, slot, nope_spec.page_size)
+
+
 def _dst_rows(page: jax.Array, slot: jax.Array, page_size: int) -> jax.Array:
     """(page, slot) -> flattened row, `SKIP_ROW` wherever `page` is `OOB_PAGE`."""
     return jnp.where(page < OOB_PAGE, page * page_size + slot, SKIP_ROW)
@@ -343,7 +368,7 @@ def _scatter_rows(
     raise ValueError(f"unsupported layout {spec.layout}")
 
 
-def _check_inputs(
+def check_inputs(
     kv_cache_nope: jax.Array,
     kv_cache_rope: jax.Array,
     kv_c_normed: jax.Array,
@@ -407,7 +432,7 @@ def update_sparse_mla_kv_cache(
     Returns:
       The updated (nope, rope) kv caches, same shapes/dtypes as the inputs.
     """
-    _check_inputs(kv_cache_nope, kv_cache_rope, kv_c_normed, nope_spec, rope_spec)
+    check_inputs(kv_cache_nope, kv_cache_rope, kv_c_normed, nope_spec, rope_spec)
     page, slot = get_page_and_slot(
         kv_c_normed.shape[0],
         seq_lens,
@@ -478,7 +503,7 @@ def update_sparse_mla_kv_cache_jax(
     checked against, and what `update_sparse_mla_kv_cache` falls back to for the
     layouts that writer cannot express. Same arguments and returns as it.
     """
-    _check_inputs(kv_cache_nope, kv_cache_rope, kv_c_normed, nope_spec, rope_spec)
+    check_inputs(kv_cache_nope, kv_cache_rope, kv_c_normed, nope_spec, rope_spec)
     page, slot = get_page_and_slot(
         kv_c_normed.shape[0],
         seq_lens,
@@ -550,7 +575,7 @@ def update_sparse_mla_kv_cache_dcp(
     Returns:
       The updated (nope, rope) shards, same shapes/dtypes as the inputs.
     """
-    _check_inputs(kv_cache_nope, kv_cache_rope, kv_c_normed, nope_spec, rope_spec)
+    check_inputs(kv_cache_nope, kv_cache_rope, kv_c_normed, nope_spec, rope_spec)
     page, slot = _get_dcp_page_and_slot(
         kv_c_normed.shape[0],
         seq_lens,
@@ -594,7 +619,7 @@ def update_sparse_mla_kv_cache_dcp_jax(
     golden the SparseCore DCP writer is checked against. Same arguments and
     returns as it.
     """
-    _check_inputs(kv_cache_nope, kv_cache_rope, kv_c_normed, nope_spec, rope_spec)
+    check_inputs(kv_cache_nope, kv_cache_rope, kv_c_normed, nope_spec, rope_spec)
     page, slot = _get_dcp_page_and_slot(
         kv_c_normed.shape[0],
         seq_lens,
@@ -623,7 +648,7 @@ def _get_dcp_page_and_slot(
     interleave_size: int,
 ) -> tuple[jax.Array, jax.Array]:
     """This rank's (page, slot) per token; `OOB_PAGE` for rows it does not own."""
-    # `_check_inputs` asserts it equal to the rope page size, so one
+    # `check_inputs` asserts it equal to the rope page size, so one
     # (page, slot) addresses both caches.
     page_size = nope_spec.page_size
     if interleave_size % WORD_BYTES:
