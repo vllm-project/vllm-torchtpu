@@ -136,6 +136,15 @@ class TestPiecewiseBackendDispatch:
         with pytest.raises(AssertionError):
             PiecewiseBackend.__call__(backend, torch.zeros(999, 4))
 
+    def test_lookup_runs_once_per_shape(self):
+        backend = self._backend(sym_shape_indices=[1])
+        lookup = backend._find_range_for_shape
+        seen = []
+        backend._find_range_for_shape = lambda n: seen.append(n) or lookup(n)
+        for n in (16, 16, 128, 16, 128):
+            assert PiecewiseBackend.__call__(backend, torch.zeros(n, 4), n) == n
+        assert seen == [16, 128]
+
 
 class TestCompilePrefixIsolation:
     """Each instance must get its own on-disk compile-cache identity."""
