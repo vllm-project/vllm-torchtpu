@@ -241,8 +241,12 @@ def write_packed_pages(
             rank_sort.take_ranked(hit, x) for x in (keys, columns, values)
         )
     else:
-        bases, order = jax.lax.sort_key_val(keys, jnp.arange(count, dtype=jnp.int32))
-        columns, values = columns[order], values[order]
+        # Columns ride the sort: a separate s32[count] gather costs more than
+        # the extra sort operand (1024 tokens: 18.3 -> 10.6 us on tpu7x).
+        bases, columns, order = jax.lax.sort(
+            (keys, columns, jnp.arange(count, dtype=jnp.int32)), num_keys=1
+        )
+        values = values[order]
     # The final sentinel terminates the last page's merge without an end scan.
     bases = jnp.pad(bases, (0, -count % batch + 1), constant_values=total_rows)
     columns = jnp.pad(columns, (0, -count % batch))
