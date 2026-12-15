@@ -44,6 +44,8 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
     ragged_gather_reduce,
 )
 
+from . import mxfp8
+
 MXFP8_BLOCK = 32
 _E4M3_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
 # Rows per step of the loops over the computed (this rank's) sorted rows.
@@ -161,8 +163,12 @@ def routed_experts(
         local_ids = topk_ids - experts_start
         owned = (local_ids >= 0) & (local_ids < num_experts)
         topk_ids = jnp.where(owned, local_ids, -1)
+    if mxfp8.fits(hidden_states):  # the prefill buckets; decode keeps the XLA op
+        x_quant = mxfp8.mxfp8_quant_dequant(hidden_states)
+    else:
+        x_quant = mxfp8_quant_dequant(hidden_states)
     x, group_sizes, revert, _, valid, _ = prepare_routed_gmm_inputs(
-        mxfp8_quant_dequant(hidden_states),
+        x_quant,
         topk_ids,
         topk_weights,
         local_num_experts=num_experts,

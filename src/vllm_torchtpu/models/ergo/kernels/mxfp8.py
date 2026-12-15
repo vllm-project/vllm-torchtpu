@@ -1,0 +1,86 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""MXFP8 quantize-dequantize of BF16 rows as one Pallas pass.
+
+Computes what `routed_experts.mxfp8_quant_dequant` computes, bit for bit, in
+one read and one write of the rows. Each [rows, 128] chunk is transposed so
+that every 32-value block lies along sublanes: its amax is a sublane
+reduction and the scale is worked out once per block instead of once per
+value.
+"""
+
+import jax
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+
+MXFP8_BLOCK = 32
+_LANES = 128
+BLOCK_ROWS = 1024
+BLOCK_COLS = 1024
+
+
+def _pow2(e: jax.Array) -> jax.Array:
+    """`2.0 ** e` in FP32 for int32 `e` in [-127, 127] (2**-127 is subnormal)."""
+    bits = jnp.where(e >= -126, (e + 127) << 23, 0x00400000)
+    return jax.lax.bitcast_convert_type(bits, jnp.float32)
+
+
+def _chunk(x: jax.Array, out_dtype: jnp.dtype) -> jax.Array:
+    rows = x.shape[0]
+    blocks = x.astype(jnp.float32).T.reshape(_LANES // MXFP8_BLOCK, MXFP8_BLOCK, rows)
+    amax = jnp.max(jnp.abs(blocks), axis=1, keepdims=True)
+    amax = jnp.maximum(amax, jnp.finfo(jnp.float32).tiny)
+    # ceil(log2(amax / 448)) from amax = m * 2**E and 448 = 1.75 * 2**8; exact
+    # for any BF16 amax (m / 1.75 is never within an FP32 ulp of 1 or 2).
+    bits = jax.lax.bitcast_convert_type(amax, jnp.int32)
+    exponent = ((bits >> 23) & 0xFF) - 127 - 8
+    exponent += ((bits & 0x7FFFFF) > 0x600000).astype(jnp.int32)
+    exponent = jnp.clip(exponent, -127, 127)
+    values = (blocks * _pow2(-exponent)).astype(jnp.float8_e4m3fn)
+    out = values.astype(jnp.float32) * _pow2(exponent)
+    return out.reshape(_LANES, rows).T.astype(out_dtype)
+
+
+def _kernel(x_ref, o_ref):
+    def body(c, carry):
+        cols = pl.ds(pl.multiple_of(c * _LANES, _LANES), _LANES)
+        o_ref[:, cols] = _chunk(x_ref[:, cols], o_ref.dtype)
+        return carry
+
+    jax.lax.fori_loop(0, x_ref.shape[1] // _LANES, body, 0)
+
+
+def fits(x: jax.Array) -> bool:
+    """Whether `mxfp8_quant_dequant` takes `x`."""
+    return (
+        x.ndim == 2
+        and x.dtype == jnp.bfloat16
+        and x.shape[0] % BLOCK_ROWS == 0
+        and x.shape[1] % BLOCK_COLS == 0
+    )
+
+
+@jax.jit
+def mxfp8_quant_dequant(x: jax.Array) -> jax.Array:
+    """`routed_experts.mxfp8_quant_dequant` of a BF16 [R, C] array that `fits`."""
+    assert fits(x), (x.dtype, x.shape)
+    spec = pl.BlockSpec((BLOCK_ROWS, BLOCK_COLS), lambda i, j: (i, j))
+    return pl.pallas_call(
+        _kernel,
+        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        grid=(x.shape[0] // BLOCK_ROWS, x.shape[1] // BLOCK_COLS),
+        in_specs=[spec],
+        out_specs=spec,
+        name="ergo_mxfp8_qdq",
+    )(x)
