@@ -334,16 +334,18 @@ def test_call_while_compiling_goes_to_dynamo(monkeypatch):
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize(
-    "mode", [torch.no_grad, torch.inference_mode], ids=["no_grad", "inference"]
-)
-def test_grad_and_inference_modes_have_their_own_keys(mode):
+def test_grad_and_inference_modes_have_their_own_keys():
+    """Grad, no_grad and inference_mode calls each get their own entry on one
+    region: no_grad and inference_mode both have grad off, so only the
+    inference-mode part of the key tells them apart."""
     region = DirectDispatch(_spec_tail_like)
     a = torch.arange(8).view(4, 2)
     with torch.enable_grad():
         region(a, a + 1, 2, 16)
     calls = _counting(region)
-    with mode():
+    with torch.no_grad():
         region(a, a + 1, 2, 16)
-    assert len(calls) == 1
-    assert len(region._entries) == 2
+    with torch.inference_mode():
+        region(a, a + 1, 2, 16)
+    assert len(calls) == 2
+    assert len(region._entries) == 3
