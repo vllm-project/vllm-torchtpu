@@ -327,3 +327,18 @@ def test_replay_plan_tensors_upload_once_per_plan():
     bounds2, starts2, padding2 = v2_model._replay_bounds(grown, positions, reuse)
     assert bounds2.tolist() == [0, 6, 12] and starts2.tolist() == [65536, 0]
     assert padding2.tolist() == [False] * 12 + [True] * 4
+
+
+def test_plan_ignores_empty_padded_request_slots():
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import ced
+
+    live = _plan_metadata((0, 6, 7), (100006, 501), (90000, 600))
+    padded = _plan_metadata(
+        (0, 6, 7) + (7,) * 61, (100006, 501) + (0,) * 61, (90000, 600) + (0,) * 61
+    )
+    short = ced.plan_decoder_replay(live, 128, 16, (16, 32))
+    plan = ced.plan_decoder_replay(padded, 128, 16, (16, 32))
+    assert plan.indices == short.indices == (0, 1, 2, 3, 4, 5, 6)
+    assert plan.query_start_loc == short.query_start_loc + (7,) * 61
+    assert plan.replay_starts == short.replay_starts + (0,) * 61
+    assert plan.padded_num_tokens == short.padded_num_tokens == 16

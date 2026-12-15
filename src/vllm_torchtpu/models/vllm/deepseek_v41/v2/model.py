@@ -1474,9 +1474,10 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             bounds,
             replay_starts,
             decoder_padding,
-            # A gathering plan's positions exist once the encoder ran.
+            # A gathering plan's positions exist once the encoder ran; a fused
+            # program runs the decoder under the encoder's metadata.
             None
-            if gather is not None
+            if gather is not None or plan.fused
             else _decoder_metadata(metadata, positions, bounds),
         )
 

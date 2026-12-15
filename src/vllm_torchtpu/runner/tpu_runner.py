@@ -3669,13 +3669,13 @@ class TPUModelRunner(GPUModelRunner):
             query_start_loc=query_start_loc,
             request_distribution=request_distribution,
             query_start_loc_cpu=(
-                tuple(int(v) for v in self.query_start_loc_np[: target_num_reqs + 1])
+                tuple(self.query_start_loc_np[: target_num_reqs + 1].tolist())
                 if layout_plan.kind is SequenceLayoutKind.ALL
                 else None
             ),
             seq_lens_cpu=(
                 (
-                    tuple(int(v) for v in self.seq_lens_np[:num_reqs])
+                    tuple(self.seq_lens_np[:num_reqs].tolist())
                     + (0,) * (target_num_reqs - num_reqs)
                 )
                 if layout_plan.kind is SequenceLayoutKind.ALL

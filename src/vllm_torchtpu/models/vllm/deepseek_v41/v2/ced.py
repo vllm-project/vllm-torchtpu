@@ -145,9 +145,18 @@ def plan_decoder_replay(metadata, window, num_tokens, compile_sizes):
         raise ValueError("Invalid decoder replay scheduling metadata")
     if bounds[0] != 0 or bounds[-1] > num_tokens:
         raise ValueError("Query boundaries exceed the input token bucket")
+    # The runner pads the request slots past its live requests with empty
+    # entries (no rows, zero lengths), which replay nothing from position 0.
+    live = len(lengths)
+    while (
+        live
+        and not (lengths[live - 1] or prompts[live - 1] or hits[live - 1])
+        and bounds[live] == bounds[live - 1]
+    ):
+        live -= 1
     indices, replay_starts, output_bounds = [], [], [0]
     for start, end, length, prompt, hit in zip(
-        bounds, bounds[1:], lengths, prompts, hits
+        bounds[:live], bounds[1 : live + 1], lengths, prompts, hits
     ):
         count = end - start
         if count < 0 or length < count or prompt < 0:
@@ -157,6 +166,9 @@ def plan_decoder_replay(metadata, window, num_tokens, compile_sizes):
         indices.extend(range(start + skip, end))
         replay_starts.append(replay_start)
         output_bounds.append(len(indices))
+    empty = len(lengths) - live
+    replay_starts.extend((0,) * empty)
+    output_bounds.extend((len(indices),) * empty)
     padded = decoder_bucket(len(indices), num_tokens, compile_sizes)
     return DecoderReplayPlan(
         tuple(indices), tuple(output_bounds), tuple(replay_starts), padded

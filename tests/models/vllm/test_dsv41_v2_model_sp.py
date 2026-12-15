@@ -1264,6 +1264,7 @@ def _decoder_plan_inputs(indices):
         padded_num_tokens=4,
         query_start_loc=(0, len(indices)),
         replay_starts=(0,),
+        fused=False,
     )
     group = _GroupMetadata(torch.zeros(4), torch.tensor([0, 4]))
     metadata = {"layers.0": group, "layers.1": group}
@@ -1282,6 +1283,18 @@ def test_plan_decoder_builds_in_place_metadata_from_scheduling_alone():
     assert got.metadata["layers.0"] is got.metadata["layers.1"]
     assert got.metadata["layers.0"].input_positions is positions
     assert got.metadata["layers.0"].query_start_loc is got.bounds
+    assert got.decoder_padding.tolist() == [False] * 4
+
+
+def test_plan_decoder_skips_split_metadata_for_a_fused_step():
+    plan, first, metadata = _decoder_plan_inputs((0, 1, 2, 3))
+    plan.fused = True
+    model = _model_stub(_replay_upload={})
+    got = v2_model.DeepseekV41Model._plan_decoder(
+        model, plan, first, metadata, torch.arange(4)
+    )
+    assert got.in_place and got.metadata is None
+    assert got.replay_starts.tolist() == [0]
     assert got.decoder_padding.tolist() == [False] * 4
 
 
