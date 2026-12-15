@@ -272,7 +272,13 @@ def test_late_store_job_skips_the_fence():
 
 
 def _staged_late_step(
-    num_rows, taken=0, rescue=False, store_blocks=(6,), rescue_split=False
+    num_rows,
+    taken=0,
+    rescue=False,
+    store_blocks=(6,),
+    rescue_split=False,
+    allocated=frozenset({6}),
+    exclusive=False,
 ):
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
         OffloadingConnectorMetadata,
@@ -285,7 +291,10 @@ def _staged_late_step(
     from vllm_torchtpu.offload.raiden_staging import StagedTransferScheduler
     from vllm_torchtpu.offload.raiden_store import RaidenLoadStoreSpec
 
-    s, pool = _late_scheduler(window_blocks=1)
+    if exclusive:
+        s, pool = _victim_scheduler(window_blocks=1, exclusive=True)
+    else:
+        s, pool = _late_scheduler(window_blocks=1)
     keys, _ = _held(s, "r", [5, 6, 7])
     _step(s)
     s._fresh_block_ids.update({6})
@@ -313,7 +322,7 @@ def _staged_late_step(
     )
     with patch(
         "vllm_torchtpu.offload.raiden_connector._allocated_block_ids",
-        return_value={6},
+        return_value=set(allocated),
     ), patch(
         "vllm_torchtpu.offload.raiden_connector.dataclasses.replace",
         side_effect=lambda o, **kw: SimpleNamespace(**{**vars(o), **kw}),
@@ -783,3 +792,242 @@ def test_bind_gpu_block_pool_before_reuse_aware_eviction_preserves_order(monkeyp
     x.set_block_hash(make_block_hash_with_group_id(BlockHash(b"x" * 8), 0), 16)
     pool.free_blocks([x])
     assert [b.block_id for b in q.get_all_free_blocks()] == [1, 3, 10, 8]
+
+
+def test_victim_and_exclusive_parsing():
+    base = {"mode": "write_back", "granularity": "block", "window_blocks": 2048}
+    off = WriteBackPolicy.from_extra_config({"store_policy": base})
+    assert not (off.victim or off.exclusive or off.late_store_all_fresh)
+    assert not off.late_store and not off.hold_all_chunks
+    p = WriteBackPolicy.from_extra_config({"store_policy": base, "victim_store": True})
+    assert p.victim and p.late_store and p.hold_all_chunks
+    assert not p.late_store_all_fresh and not p.exclusive
+    p = WriteBackPolicy.from_extra_config({"store_policy": {**base, "victim": True}})
+    assert p.victim and p.late_store and p.hold_all_chunks
+    p = WriteBackPolicy.from_extra_config({"store_policy": {**base, "exclusive": True}})
+    assert p.exclusive and p.victim and p.late_store and p.hold_all_chunks
+    assert p.late_store_all_fresh
+    p = WriteBackPolicy.from_extra_config(
+        {"store_policy": base, "exclusive_host_tier": True}
+    )
+    assert p.exclusive and p.victim and p.late_store_all_fresh and p.late_store
+    p = WriteBackPolicy.from_extra_config(
+        {"store_policy": {**base, "late_store": True, "late_store_all_fresh": True}}
+    )
+    assert p.late_store_all_fresh and not p.victim
+    with pytest.raises(ValueError):  # all_fresh without late_store
+        WriteBackPolicy.from_extra_config(
+            {"store_policy": {**base, "late_store_all_fresh": True}}
+        )
+    for bad in (
+        {"store_policy": {"mode": "write_back"}, "victim_store": True},
+        {"store_policy": {"mode": "write_back", "exclusive": True}},
+        {"victim_store": True},
+        {"exclusive_host_tier": True},
+        {"store_policy": {"mode": "write_back"}, "exclusive_host_tier": True},
+    ):
+        with pytest.raises(ValueError):
+            WriteBackPolicy.from_extra_config(bad)
+
+
+def _victim_scheduler(window_blocks=4, exclusive=False):
+    s, pool = _scheduler(window_blocks=window_blocks)
+    s._write_back = WriteBackPolicy(
+        window_blocks=window_blocks,
+        granularity="block",
+        late_store=True,
+        hold_all_chunks=True,
+        victim=True,
+        late_store_all_fresh=exclusive,
+        exclusive=exclusive,
+    )
+    s.attach_block_pool(pool)
+    assert s._fresh_block_ids is not None
+    return s, pool
+
+
+@pytest.mark.parametrize("exclusive", [False, True])
+def test_victim_window_stores_nothing_but_reallocation_stores_now(exclusive):
+    s, pool = _victim_scheduler(window_blocks=4, exclusive=exclusive)
+    keys, _ = _held(s, "r", [1, 2, 3])  # all inside the window
+    _step(s)
+    assert s._wb_allowed == {} and s._wb_urgent == set()
+    assert s._wb_blocks["r"] == {1, 2, 3}
+    s._fresh_block_ids.update({2})
+    _step(s, allocated={2})
+    assert s._wb_allowed == {"r": {keys[1]}}
+    assert s._wb_urgent == {"r"}
+    assert s._wb_blocks["r"] == {1, 3}
+
+
+def test_exclusive_stores_a_held_block_reallocated_for_a_host_load():
+    """A host load's destination blocks are fresh but not in the scheduler
+    output (the loading request waits in WAITING_FOR_REMOTE_KVS). Exclusive
+    stores the held chunk there in that step; plain victim never stores it:
+    the block is forgotten unstored once the loading request is scheduled."""
+    s, pool = _victim_scheduler(exclusive=True)
+    keys, _ = _held(s, "r", [5, 6, 7])
+    _step(s)
+    s._fresh_block_ids.update({6})  # load destination, unlisted
+    _step(s, allocated=set())
+    assert s._wb_allowed == {"r": {keys[1]}}
+    assert s._wb_urgent == {"r"}
+    assert s._wb_blocks["r"] == {5, 7} and 6 not in s._wb_owners
+    # The loading request is scheduled later: block 6 is listed, not fresh,
+    # and has no holder left to drop.
+    s._fresh_block_ids.clear()
+    _step(s, allocated={6})
+    assert s._wb_allowed == {} and s._wb_blocks["r"] == {5, 7}
+
+    # Plain victim (the measured arm): the chunk is never stored.
+    s, pool = _victim_scheduler(exclusive=False)
+    keys, _ = _held(s, "r", [5, 6, 7])
+    _step(s)
+    s._fresh_block_ids.update({6})
+    _step(s, allocated=set())
+    assert s._wb_allowed == {} and s._wb_urgent == set()
+    assert 6 in s._wb_blocks["r"]  # still "held", contents being overwritten
+    s._fresh_block_ids.clear()
+    _step(s, allocated={6})
+    assert s._wb_allowed == {}
+    assert s._wb_blocks["r"] == {5, 7}  # forgotten, never stored
+
+
+def test_exclusive_unlisted_block_of_a_new_holder_is_forgotten_unstored():
+    s, pool = _victim_scheduler(exclusive=True)
+    keys = [f"n-k{i}" for i in range(2)]
+    gs = SimpleNamespace(next_stored_chunk_idx=0, offload_keys=keys, block_ids=[8, 9])
+    s._req_status["n"] = SimpleNamespace(
+        req=SimpleNamespace(num_prompt_tokens=10_000),
+        req_context=object(),
+        group_states=[gs],
+        transfer_jobs=set(),
+    )
+    s._fresh_block_ids.update({8})
+    _step(s, allocated=set(), finished={"n"})
+    assert s._wb_urgent == set()
+    assert s._wb_blocks["n"] == {9} and 8 not in s._wb_owners
+
+
+def test_late_store_all_fresh_off_is_unchanged_for_listed_blocks():
+    s, pool = _late_scheduler(window_blocks=1)
+    keys, _ = _held(s, "r", [5, 6, 7])
+    _step(s)
+    s._fresh_block_ids.update({6, 7})  # 6 listed, 7 a load destination
+    _step(s, allocated={6})
+    assert s._wb_allowed == {"r": {keys[1]}}
+    assert s._wb_blocks["r"] == {5, 7}
+
+
+def _exclusive_meta_step(
+    s, mgr, store_job_id, store_blocks, store_keys, load=True, allocated=frozenset()
+):
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        OffloadingConnectorMetadata,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        OffloadingConnectorScheduler,
+    )
+    from vllm.v1.kv_offload.base import GPULoadStoreSpec
+
+    from vllm_torchtpu.offload.raiden_store import RaidenLoadStoreSpec
+
+    store = SimpleNamespace(
+        req_id="r",
+        src_spec=GPULoadStoreSpec(
+            list(store_blocks), group_sizes=[len(store_blocks)], block_indices=[1]
+        ),
+        dst_spec=RaidenLoadStoreSpec(list(store_keys)),
+    )
+    load_jobs = {}
+    if load:
+        load_jobs[9] = SimpleNamespace(
+            req_id="loader",
+            src_spec=RaidenLoadStoreSpec(["host-k0"]),
+            dst_spec=GPULoadStoreSpec(
+                list(store_blocks), group_sizes=[len(store_blocks)], block_indices=[0]
+            ),
+        )
+    meta = OffloadingConnectorMetadata(
+        load_jobs=load_jobs, store_jobs={store_job_id: store}, jobs_to_flush=set()
+    )
+    out = SimpleNamespace(
+        finished_req_ids=set(), num_scheduled_tokens={}, scheduled_new_reqs=[]
+    )
+    with patch(
+        "vllm_torchtpu.offload.raiden_connector._allocated_block_ids",
+        return_value=set(allocated),
+    ), patch(
+        "vllm_torchtpu.offload.raiden_connector.dataclasses.replace",
+        side_effect=lambda o, **kw: SimpleNamespace(**{**vars(o), **kw}),
+    ), patch.object(
+        OffloadingConnectorScheduler, "build_connector_meta", lambda self, o: meta
+    ):
+        return s.build_connector_meta(out)
+
+
+def test_exclusive_unstaged_drains_the_late_store_before_the_load():
+    """Nothing is lost before the flush: the late store of a load's
+    destination block is submitted and drained before the load that
+    overwrites the block is submitted, and is echoed as finished."""
+    s, pool = _victim_scheduler(exclusive=True)
+    keys, _ = _held(s, "r", [5, 6])
+    _step(s)
+    s._fresh_block_ids.update({6})
+    order = []
+    mgr = MagicMock()
+    mgr.submit_store_job.side_effect = lambda *a: order.append(("store", a[0]))
+    mgr.submit_load_job.side_effect = lambda *a, **kw: order.append(("load", a[0]))
+    mgr.poll_finished_jobs.return_value = []
+    mgr.is_job_launched.return_value = True
+    s._raiden_manager = mgr
+    s.manager = mgr
+    from vllm_torchtpu.offload.raiden_store import AdmissionOp
+
+    mgr.drain_jobs.side_effect = lambda ids: (
+        order.append(("drain", set(ids)))
+        or [SimpleNamespace(job_id=j, op=AdmissionOp.STORE) for j in ids]
+    )
+    res = _exclusive_meta_step(s, mgr, 7, [6], [keys[1]])
+    assert order == [("store", 7), ("drain", {7}), ("load", 9)]
+    assert res.finished_store_job_ids == [7]
+    assert 7 not in s._fence_pending
+
+
+def test_late_store_without_all_fresh_keeps_the_flush_drain():
+    """late_store without late_store_all_fresh: no early drain (unchanged)."""
+    from vllm_torchtpu.offload.raiden_store import AdmissionOp
+
+    s, pool = _late_scheduler(window_blocks=1)
+    keys, _ = _held(s, "r", [5, 6])
+    _step(s)
+    s._fresh_block_ids.update({6})
+    order = []
+    mgr = MagicMock()
+    mgr.submit_store_job.side_effect = lambda *a: order.append(("store", a[0]))
+    mgr.submit_load_job.side_effect = lambda *a, **kw: order.append(("load", a[0]))
+    mgr.drain_jobs.side_effect = lambda ids: (
+        order.append(("drain", set(ids)))
+        or [SimpleNamespace(job_id=j, op=AdmissionOp.STORE) for j in ids]
+    )
+    mgr.poll_finished_jobs.return_value = []
+    mgr.is_job_launched.return_value = True
+    s._raiden_manager = mgr
+    s.manager = mgr
+    _exclusive_meta_step(s, mgr, 7, [6], [keys[1]], allocated={6})
+    assert order == [("store", 7), ("load", 9)]
+
+
+def test_exclusive_under_staging_packs_a_load_destination_before_forward():
+    """Staged (the recipe): the held chunk in a host load's destination block
+    takes rows now and packs in start_load_kv, before the forward and before
+    any unpack of that load (a later step); plain victim stores nothing."""
+    s, mgr, keys, res = _staged_late_step(
+        num_rows=8, allocated=frozenset(), exclusive=True
+    )
+    ((part_id, (blocks, rows)),) = res.staging_urgent_packs.items()
+    assert blocks == [6] and len(rows) == 1
+    assert part_id in res.fence_job_ids
+    mgr.on_store_job_cancelled.assert_not_called()
+    s._staged.on_fenced({part_id: 1})
+    mgr.submit_store_job.assert_called_once_with(part_id, [keys[1]], rows)

@@ -269,12 +269,39 @@ class WriteBackPolicy:
     # Per-block only: hold a host load back to a later step once the loads
     # this step already took `window_blocks` fresh blocks (`_wb_defer_load`).
     defer_loads: bool = True
+    # Per-block only: victim store. The window never stores ahead; a held
+    # chunk is stored only in the step HBM reallocates one of its blocks
+    # (`late_store`), so the host holds what HBM no longer holds instead of
+    # a copy of the blocks nearest the free-queue head. Implies
+    # `late_store` and `hold_all_chunks`. Also set by the connector-level
+    # key `victim_store: true` (one side of a PD pair only). Default off.
+    victim: bool = False
+    # Per-block late_store only: store every held block the pool hands out
+    # fresh this step, not only those the scheduler output lists. A request
+    # that loads from the host waits for its load outside the scheduler output
+    # (WAITING_FOR_REMOTE_KVS), so the blocks HBM reallocates for the load's
+    # destination are otherwise never stored: their chunks are lost whenever
+    # the window did not store them first, which with `victim` is always.
+    # Default off.
+    late_store_all_fresh: bool = False
+    # Per-block only: exclusive host tier. `victim` plus
+    # `late_store_all_fresh`: the host gets a chunk exactly when HBM evicts it
+    # (none is lost to a host load's reallocation) and never earlier, so it
+    # holds no copy of a chunk HBM still holds, except chains it served
+    # itself (a load leaves its copy resident; the native store has no
+    # demote). Implies `late_store` and `hold_all_chunks`. Also set by the
+    # connector-level key `exclusive_host_tier: true` (one side of a PD pair
+    # only, as `victim_store`). Default off.
+    exclusive: bool = False
 
     @classmethod
     def from_extra_config(cls, extra_config: Mapping) -> WriteBackPolicy | None:
         """``None`` for the default write-through policy."""
         policy = extra_config.get("store_policy")
         if policy is None or policy == "write_through":
+            for key in ("victim_store", "exclusive_host_tier"):
+                if extra_config.get(key):
+                    raise ValueError(f"{key} needs a write_back store_policy")
             return None
         if policy == "write_back":
             policy = {"mode": "write_back"}
@@ -288,6 +315,21 @@ class WriteBackPolicy:
         if unknown:
             raise ValueError(f"unknown store_policy options: {sorted(unknown)}")
         written = cls(**options)
+        if extra_config.get("exclusive_host_tier"):
+            written = dataclasses.replace(written, exclusive=True)
+        if written.exclusive or written.victim or extra_config.get("victim_store"):
+            if written.granularity != "block":
+                raise ValueError(
+                    f"store_policy victim / exclusive needs granularity 'block': "
+                    f"{policy!r}"
+                )
+            written = dataclasses.replace(
+                written,
+                victim=True,
+                late_store=True,
+                hold_all_chunks=True,
+                late_store_all_fresh=written.late_store_all_fresh or written.exclusive,
+            )
         if (
             written.window_blocks <= 0
             or written.max_requests_per_step <= 0
@@ -305,6 +347,10 @@ class WriteBackPolicy:
         if written.late_store and written.granularity != "block":
             raise ValueError(
                 f"store_policy late_store needs granularity 'block': {policy!r}"
+            )
+        if written.late_store_all_fresh and not written.late_store:
+            raise ValueError(
+                f"store_policy late_store_all_fresh needs late_store: {policy!r}"
             )
         return written
 
@@ -381,6 +427,17 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self._fence_pending: dict[int, _ParkedStore] = {}
         extra_config = getattr(spec, "extra_config", None) or {}
         self._write_back = WriteBackPolicy.from_extra_config(extra_config)
+        if self._write_back is not None and (
+            self._write_back.victim or self._write_back.late_store_all_fresh
+        ):
+            logger.info(
+                "KV write-back: victim store %s, late store of every fresh held "
+                "block %s, exclusive %s (%s)",
+                "on" if self._write_back.victim else "off",
+                "on" if self._write_back.late_store_all_fresh else "off",
+                "on" if self._write_back.exclusive else "off",
+                self._write_back,
+            )
         # How deep into the oldest free blocks an allocation of n blocks may
         # look for consecutive ids (`contiguous_alloc`); <= 1 turns it off.
         self._contiguous_alloc_scan_factor = int(
@@ -719,6 +776,15 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 c["deferred_loads"],
                 c["stored_ahead_blocks"],
             )
+            if self._write_back.late_store_all_fresh:
+                logger.info(
+                    "KV write-back late stores: %d holders, %d jobs; %d held "
+                    "blocks reallocated outside the scheduler output (host-load "
+                    "destinations) stored before reuse",
+                    c["late_store_requests"],
+                    c["late_store_jobs"],
+                    c["late_store_unlisted_blocks"],
+                )
         if self._offload_stats:
             mgr_stats = getattr(self._raiden_manager, "_stats", None) or {}
             logger.info(
@@ -865,6 +931,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if not self._wb_window_stale:
             return picked, ahead
         self._wb_window_stale = False
+        if policy.victim:
+            # Victim store: nothing is stored before HBM reallocates it.
+            return picked, ahead
         self.wb_counters["window_scans"] += 1
         if not self._wb_owners:
             return picked, ahead
@@ -945,19 +1014,30 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         urgent: set[str] = set()
         fresh = self._fresh_block_ids
         policy = self._write_back
+        gone = reused
         if policy is not None and policy.late_store and fresh:
             # Reallocated this step before the window reached them: store now.
             # Holders registered this step are skipped (their last forward may
             # not have been fenced yet).
             new_holders = finished - passed
-            for bid in reused & fresh:
+            realloc = reused & fresh
+            if policy.late_store_all_fresh:
+                # Also the held blocks the scheduler output does not list: a
+                # host load's destination blocks (its request waits outside
+                # the output) lose their old contents just the same.
+                unlisted = (fresh & self._wb_owners.keys()) - reused
+                if unlisted:
+                    c["late_store_unlisted_blocks"] += len(unlisted)
+                    realloc |= unlisted
+                    gone = reused | unlisted
+            for bid in realloc:
                 for req_id in self._wb_owners.get(bid, ()):
                     if req_id in new_holders:
                         continue
                     picked.setdefault(req_id, set()).add(bid)
                     urgent.add(req_id)
             c["late_store_requests"] += len(urgent)
-        release = self._wb_forget_blocks(reused - set().union(*picked.values()))
+        release = self._wb_forget_blocks(gone - set().union(*picked.values()))
         allowed: dict[str, set] = {}
         for req_id, bids in picked.items():
             req_status = self._req_status.get(req_id)
@@ -1068,6 +1148,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 
         # Park new store jobs: wait for all ranks to complete device fence.
         new_fence_ids: set[int] = set()
+        late_ids: set[int] = set()
         for job_id, job in meta.store_jobs.items():
             src_spec, dst_spec = job.src_spec, job.dst_spec
             assert isinstance(src_spec, GPULoadStoreSpec)
@@ -1083,11 +1164,27 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 # below drains the save before the forward overwrites them.
                 manager.submit_store_job(job_id, dst_spec.keys, device_block_ids)
                 self.wb_counters["late_store_jobs"] += 1
+                late_ids.add(job_id)
                 continue
             self._fence_pending[job_id] = _ParkedStore(
                 keys=dst_spec.keys, device_block_ids=device_block_ids
             )
             new_fence_ids.add(job_id)
+
+        # late_store_all_fresh: a late store may read a host load's
+        # destination blocks, and the load below writes them as soon as it is
+        # submitted: drain the late stores first.
+        drained_early: list = []
+        policy = self._write_back
+        if (
+            late_ids
+            and meta.load_jobs
+            and policy is not None
+            and policy.late_store_all_fresh
+        ):
+            drained_early = manager.drain_jobs(late_ids)
+        else:
+            late_ids = set()
 
         # Submit load jobs immediately: destination HBM blocks are freshly
         # allocated and safe to write into.
@@ -1130,12 +1227,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     "store job %d (source blocks reused)",
                     job_id,
                 )
-            elif manager.is_job_launched(job_id):
+            elif job_id not in late_ids and manager.is_job_launched(job_id):
                 launched_flush_ids.add(job_id)
-        drained: list = []
+        drained: list = list(drained_early)
         if launched_flush_ids:
             drain_start = time.perf_counter()
-            drained = manager.drain_jobs(launched_flush_ids)
+            drained += manager.drain_jobs(launched_flush_ids)
             if self._offload_stats:
                 self.wb_counters["drain_calls"] += 1
                 self.wb_counters["drain_jobs"] += len(launched_flush_ids)
