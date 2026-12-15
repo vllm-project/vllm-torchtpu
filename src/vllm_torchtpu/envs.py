@@ -146,6 +146,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS: int = 1024
     TPU_MINIMAX_M3_FFN_AG_PIECES: int = 1
     TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS: int = 8192
+    TPU_MINIMAX_M3_SP_PINGPONG: int = 1
+    TPU_MINIMAX_M3_SP_PINGPONG_MIN_TOKENS: int = 8192
     TPU_MOE_DENSE_FP4_MAX_TOKENS: int = 16
     TPU_MOE_DENSE_FP4_SPARSE_MAX_TOKENS: int = 0
     FUSED_MOE_DECODE_KERNEL: bool = False
@@ -1464,6 +1466,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS", 8192
+    ),
+    # Two-microbatch ping-pong of full-SP steps of at least
+    # TPU_MINIMAX_M3_SP_PINGPONG_MIN_TOKENS tokens: 2 splits the step at row
+    # T / 2 in token order (A = first half, B = second half) and runs every
+    # layer as A attention, B attention, A FFN, B FFN, each microbatch with
+    # its own SP all-gathers, o_proj all-to-all and reduce-scatter over all
+    # TP ranks (rank r owns rows [r T/2TP, (r + 1) T/2TP) of each half). One
+    # program holds both, so XLA can run A's collectives under B's compute.
+    # B's attention reads the KV that A's call wrote; each call gets its own
+    # MSA metadata, derived in the graph. Bit-exact with the unsplit step on
+    # the bf16 path where the kernels are row-local. Refused at init together
+    # with the SP row-piece knobs (TPU_MINIMAX_M3_FFN_AG_PIECES,
+    # TPU_MINIMAX_M3_SP_FFN_PIECES, TPU_MINIMAX_M3_SP_ATTN_PIECES).
+    # 0 or 1 = off; only 2 is implemented.
+    "TPU_MINIMAX_M3_SP_PINGPONG": env_nonnegative_int(
+        "TPU_MINIMAX_M3_SP_PINGPONG", 1
+    ),
+    "TPU_MINIMAX_M3_SP_PINGPONG_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_SP_PINGPONG_MIN_TOKENS", 8192
     ),
     # "full" SP: instead of reduce-scattering o_proj's per-rank partial sums
     # (bf16 [T, hidden]), all-to-all the attention output (bf16 [T, heads/TP x

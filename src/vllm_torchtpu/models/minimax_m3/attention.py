@@ -672,6 +672,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         project: bool = True,
         qkv: torch.Tensor | None = None,
         row_amax: bool = False,
+        microbatch: "Callable[[AttentionMetadata], AttentionMetadata] | None" = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
         """``index_reuse`` (MSA index reuse on) is a dict the step's layers
         share: on a decode step a Full layer leaves its selection in it for
@@ -686,7 +687,11 @@ class MiniMaxM3SparseAttention(nn.Module):
         ``row_amax`` also their rows' max |x| (f32, `sp_quant_rows.amax_shape`)
         where the attention op computed it, else None. ``qkv`` (with
         hidden_states None) is qkv_proj's output, already computed
-        (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR)."""
+        (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR). ``microbatch`` (an SP ping-pong
+        step, model.py `_PingPongMetadata`) maps the step's metadata of this
+        layer to the metadata of this call's microbatch of rows; it is
+        applied right before the MSA op, where the step's metadata is first
+        read, so the trace takes its inputs in the unsplit trace's order."""
         ag_split = False
         if isinstance(hidden_states, sp_ag_qkv.ShardRows):
             # The rows' all-gather runs inside qkv_proj (`sp_ag_qkv`), with the
@@ -762,6 +767,9 @@ class MiniMaxM3SparseAttention(nn.Module):
             ):
                 extra["index_reuse"] = index_reuse
                 extra["full"] = self.index_reuse_full
+            index_cache = self.index_cache.kv_cache
+            if microbatch is not None:
+                layer_metadata = microbatch(layer_metadata)
             attn_output = self.msa_op(
                 q,
                 k.view(num_tokens, self.num_kv_heads, self.head_dim),
@@ -769,7 +777,7 @@ class MiniMaxM3SparseAttention(nn.Module):
                 index_q,
                 index_k,
                 kv_cache,
-                self.index_cache.kv_cache,
+                index_cache,
                 layer_metadata,
                 **extra,
             )

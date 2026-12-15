@@ -29,6 +29,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
     tensor_model_parallel_reduce_scatter,
 )
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -47,6 +48,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.layers.adapter import moe_permutation, token_padding
+from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import (
     mega_moe,
@@ -424,28 +426,87 @@ class MiniMaxM3DecoderLayer(nn.Module):
         shard: torch.Tensor | None,
         update: torch.Tensor | None,
     ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        layer_input, shard, update = self._attn_sp(
+            positions, hidden_states, shard, update
+        )
+        shard, update = self._ffn_sp(shard, update)
+        return layer_input, shard, update
+
+    def forward_sp_pingpong(
+        self,
+        microbatches: "list[_PingPongBatch]",
+        states: list[tuple[torch.Tensor | None, torch.Tensor | None]],
+    ) -> list[tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]]:
+        """`forward_sp` over the microbatches of an SP ping-pong step
+        (TPU_MINIMAX_M3_SP_PINGPONG): ``states`` holds each microbatch's
+        (shard, update), its rows of the residual stream in the
+        microbatch-major layout (`MiniMaxM3Model._forward_sp_pingpong`).
+        Stages run A attention, B attention, A FFN, B FFN: nothing of B
+        reads A's collectives except B's attention, which reads the KV
+        that A's attention wrote, so the scheduler can run A's
+        all-to-all / gathers / reduce-scatter under B's compute and B's
+        under the next stage. Returns `forward_sp`'s triple per
+        microbatch."""
+        with self._layer_owned_reductions():
+            attn = [
+                self._attn_sp(
+                    mb.positions,
+                    mb.hidden_states,
+                    shard,
+                    update,
+                    microbatch=mb.metadata,
+                )
+                for mb, (shard, update) in zip(microbatches, states)
+            ]
+            out = []
+            for mb, (layer_input, shard, update) in zip(microbatches, attn):
+                # The MoE masks padded rows by row: give it this half's.
+                with token_padding.padding_of_rows(mb.rows):
+                    shard, update = self._ffn_sp(shard, update, pingpong=True)
+                out.append((layer_input, shard, update))
+            return out
+
+    def _attn_sp(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        shard: torch.Tensor | None,
+        update: torch.Tensor | None,
+        microbatch: "_PingPongMetadata | None" = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
+        """The attention half of `_forward_sp`: (residual shard entering the
+        layer or None, shard, attention update or None). ``microbatch`` (a
+        ping-pong step's microbatch, `forward_sp_pingpong`): the rows are
+        that microbatch's, its attention reads its own MSA metadata, and the
+        row-piece and fused AG+qkv paths stay off (`_check_pingpong`)."""
         layer_input = None
         o_proj = self.self_attn.o_proj
+        attn_kwargs = {} if microbatch is None else {"microbatch": microbatch}
         if shard is None:
             normed = self.input_layernorm(hidden_states)
             if sp_o_proj.applies(o_proj):
                 attn, amax = self.self_attn(
-                    positions, normed, project=False, row_amax=True
+                    positions, normed, project=False, row_amax=True, **attn_kwargs
                 )
                 rows = sp_o_proj.local_rows(hidden_states)
                 shard = sp_o_proj.sp_o_proj(o_proj, attn, row_amax=amax) + rows
             else:
-                attn = self.self_attn(positions, normed)
+                attn = self.self_attn(positions, normed, **attn_kwargs)
                 shard = _reduce_scatter_rows(attn + hidden_states / self.tp_size)
         else:
-            attn_pieces = envs.TPU_MINIMAX_M3_SP_ATTN_PIECES or _ag_pieces_on()
+            attn_pieces = microbatch is None and (
+                envs.TPU_MINIMAX_M3_SP_ATTN_PIECES or _ag_pieces_on()
+            )
             if attn_pieces:
                 gather = self._norm_gather_pieces
             else:
-                # The gather may run inside qkv_proj (`sp_ag_qkv`).
+                # The gather may run inside qkv_proj (`sp_ag_qkv`); not on a
+                # ping-pong microbatch, whose gather must stay an async
+                # collective.
                 gather = functools.partial(
                     self._norm_gather,
-                    shard_rows=sp_ag_qkv.applies(
+                    shard_rows=microbatch is None
+                    and sp_ag_qkv.applies(
                         self.self_attn, shard.shape[0] * self.tp_size
                     ),
                 )
@@ -459,7 +520,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
             layer_input = shard
             if sp_o_proj.applies(o_proj):
                 attn, amax = self.self_attn(
-                    positions, normed, project=False, row_amax=True
+                    positions, normed, project=False, row_amax=True, **attn_kwargs
                 )
                 pieces = (
                     _ffn_pieces(shard.shape[0], self.tp_size)
@@ -468,25 +529,28 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 )
                 update = sp_o_proj.sp_o_proj(o_proj, attn, pieces, row_amax=amax)
             else:
-                attn = self.self_attn(positions, normed)
+                attn = self.self_attn(positions, normed, **attn_kwargs)
                 update = _reduce_scatter_rows(attn)
-        shard, update = self._ffn_sp(shard, update)
         return layer_input, shard, update
 
     def _ffn_sp(
-        self, shard: torch.Tensor, update: torch.Tensor | None
+        self, shard: torch.Tensor, update: torch.Tensor | None, pingpong: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """(shard + update, reduce-scattered FFN(all-gathered norm of it)).
         With row pieces (`_ffn_pieces`, TPU_MINIMAX_M3_SP_FFN_PIECES) each
         piece of the shard is normed and all-gathered on its own and the FFN
         gets the gathered pieces as a list (its row-local entry work can
         start on a piece while the next lands); it runs once over the rows in
-        piece-major order and its output is reduce-scattered per piece."""
+        piece-major order and its output is reduce-scattered per piece.
+        ``pingpong``: a ping-pong microbatch's FFN (`forward_sp_pingpong`):
+        one piece and no fused AG + gate_up, so the gather stays an async
+        collective."""
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
         tp = self.tp_size
         n = (
             _ffn_pieces(shard.shape[0], tp)
-            if envs.TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES or _ag_pieces_on()
+            if not pingpong
+            and (envs.TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES or _ag_pieces_on())
             else 1
         )
         if n > 1:
@@ -501,7 +565,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
             # The gather may run inside the dense gate_up_proj (`sp_ag_qkv`).
             gather = functools.partial(
                 self._norm_gather,
-                shard_rows=sp_ag_qkv.mlp_applies(ffn, shard.shape[0] * tp),
+                shard_rows=not pingpong
+                and sp_ag_qkv.mlp_applies(ffn, shard.shape[0] * tp),
             )
         shard, gathered = gather(
             self.post_attention_layernorm,
@@ -644,6 +709,217 @@ def _rows_slice(
     return rows(x)[start : start + length]
 
 
+def _rows_range(start: int, length: int, x: torch.Tensor) -> torch.Tensor:
+    return x[start : start + length]
+
+
+# ---------------------------------------------------------------- ping-pong
+# TPU_MINIMAX_M3_SP_PINGPONG: a full-SP step of T >= MIN_TOKENS rows runs as
+# two microbatches, A = step rows [0, T/2) and B = [T/2, T) in token order.
+# Each keeps its own residual shard in the microbatch-major layout: rank r
+# holds A rows [r m, (r + 1) m) and B rows [T/2 + r m, ...), m = T / (2 TP),
+# so every per-microbatch gather, all-to-all and reduce-scatter spans all
+# TP ranks and returns rows in that microbatch's token order. Causality is
+# one-way: A's attention reads the prefix and A's own KV, B's reads those and
+# its own. The step's exits (final norm, aux states) gather each half or,
+# for a consumer of row shards, re-shard them to the standard layout
+# (`_pingpong_join`).
+_PINGPONG_MICROBATCHES = 2
+
+
+class _PingPongMetadata:
+    """Maps a layer's step `AttentionMetadata` to the metadata of one
+    ping-pong microbatch (``index`` 0 = A, 1 = B, ``half`` = T/2 rows),
+    computed in the graph from the step's tensors on first use and shared by
+    every layer that reads the same step metadata object.
+
+    A keeps the requests with a row below T/2 (``request_distribution[2]``
+    cut to them); the request across T/2 ends at T/2: its ``seq_lens`` drops
+    the rows of B. B drops the requests that end at or below T/2 (rows of
+    the per-request arrays shifted down by their count, ``block_tables``
+    included) and starts its rows at T/2: the request across T/2 keeps its
+    ``seq_lens`` and its query rows from T/2. Every live request of either
+    half thus has at least one query row (B has none at all when the step's
+    real rows end at or below T/2). Decode / verify segments are cut alike
+    (a P step has none). ``input_positions`` (not read by the MSA ops) is
+    passed through unchanged."""
+
+    def __init__(self, index: int, half: int) -> None:
+        self.index, self.half = index, half
+        self._seen: list[tuple[AttentionMetadata, AttentionMetadata]] = []
+
+    def __call__(self, metadata: AttentionMetadata) -> AttentionMetadata:
+        for src, out in self._seen:
+            if src is metadata:
+                return out
+        out = _microbatch_metadata(metadata, self.index, self.half)
+        self._seen.append((metadata, out))
+        return out
+
+
+def _microbatch_metadata(
+    metadata: AttentionMetadata, index: int, half: int
+) -> AttentionMetadata:
+    """`_PingPongMetadata`'s split. Reads the step tensors in the MSA ops'
+    argument order (seq_lens, block_tables, query_start_loc,
+    request_distribution), so the trace lifts them in the unsplit order."""
+    seq_lens = metadata.seq_lens
+    block_tables = metadata.block_tables
+    qsl = metadata.query_start_loc
+    dist = metadata.request_distribution
+    if seq_lens is None or block_tables is None or qsl is None or dist is None:
+        raise RuntimeError(
+            "TPU_MINIMAX_M3_SP_PINGPONG: the step's attention metadata lacks "
+            "seq_lens / block_tables / query_start_loc / request_distribution"
+        )
+    seqs = seq_lens.shape[0]
+    starts, ends = qsl[:seqs], qsl[1 : seqs + 1]
+    req = torch.arange(seqs, dtype=qsl.dtype, device=qsl.device)
+    live = req < dist[2]
+    if index == 0:
+        n = ((starts < half) & live).sum().to(dist.dtype)
+        seq_out = (seq_lens - (ends - ends.clamp(max=half))).clamp(min=0)
+        table_out = block_tables
+        qsl_out = qsl.clamp(max=half)
+        dist_out = torch.stack(
+            [torch.minimum(dist[0], n), torch.minimum(dist[1], n), n]
+        )
+    else:
+        # Requests that end in A: B's per-request rows start after them.
+        done = ((ends <= half) & live).sum().to(dist.dtype)
+        idx = (req + done).clamp(max=seqs - 1)
+        idx1 = (
+            torch.arange(seqs + 1, dtype=qsl.dtype, device=qsl.device) + done
+        ).clamp(max=seqs)
+        seq_out = torch.index_select(seq_lens, 0, idx)
+        table_out = torch.index_select(
+            block_tables.view(seqs, -1), 0, idx
+        ).view(block_tables.shape)
+        qsl_out = (torch.index_select(qsl, 0, idx1) - half).clamp(min=0)
+        dist_out = torch.stack(
+            [
+                (dist[0] - done).clamp(min=0),
+                (dist[1] - done).clamp(min=0),
+                dist[2] - done,
+            ]
+        )
+    return AttentionMetadata(
+        input_positions=metadata.input_positions,
+        block_tables=table_out,
+        seq_lens=seq_out,
+        query_start_loc=qsl_out,
+        request_distribution=dist_out,
+        mamba_state_indices=metadata.mamba_state_indices,
+        mamba_slot_read_offsets=metadata.mamba_slot_read_offsets,
+        mamba_ckpt_indices=metadata.mamba_ckpt_indices,
+        mamba_request_distribution=metadata.mamba_request_distribution,
+        sequence_layout_kind=metadata.sequence_layout_kind,
+        sequence_layout_protocol=metadata.sequence_layout_protocol,
+        sequence_layout_version=metadata.sequence_layout_version,
+    )
+
+
+class _PingPongBatch(NamedTuple):
+    """One ping-pong microbatch: its step rows' positions and (first layer)
+    embeddings, its metadata map and its row selection of step-row tensors
+    (the token-padding mask)."""
+
+    positions: torch.Tensor
+    hidden_states: torch.Tensor
+    metadata: _PingPongMetadata
+    rows: Callable[[torch.Tensor], torch.Tensor]
+
+
+def _check_pingpong() -> None:
+    """Refuse TPU_MINIMAX_M3_SP_PINGPONG values this build does not run and
+    its combination with the SP row-piece knobs (whose per-piece paths it
+    replaces): raises at model init rather than silently picking one."""
+    n = envs.TPU_MINIMAX_M3_SP_PINGPONG
+    if n <= 1:
+        return
+    if n != _PINGPONG_MICROBATCHES:
+        raise ValueError(
+            f"TPU_MINIMAX_M3_SP_PINGPONG={n}: only 1 (off) and "
+            f"{_PINGPONG_MICROBATCHES} microbatches are implemented"
+        )
+    pieces = {
+        "TPU_MINIMAX_M3_FFN_AG_PIECES": envs.TPU_MINIMAX_M3_FFN_AG_PIECES > 1,
+        "TPU_MINIMAX_M3_SP_FFN_PIECES": envs.TPU_MINIMAX_M3_SP_FFN_PIECES > 1,
+        "TPU_MINIMAX_M3_SP_ATTN_PIECES": bool(envs.TPU_MINIMAX_M3_SP_ATTN_PIECES),
+    }
+    on = [name for name, set_ in pieces.items() if set_]
+    if on:
+        raise ValueError(
+            "TPU_MINIMAX_M3_SP_PINGPONG=2 replaces the SP row pieces; unset "
+            f"{', '.join(on)}"
+        )
+
+
+def _pingpong_step(num_tokens: int, tp_size: int) -> bool:
+    """Whether a full-SP step of ``num_tokens`` runs as two ping-pong
+    microbatches (TPU_MINIMAX_M3_SP_PINGPONG, from
+    TPU_MINIMAX_M3_SP_PINGPONG_MIN_TOKENS). A step whose halves would not
+    keep whole 32-row e4m3 tiles per rank, or would leave the fused SP norm's
+    tiling the unsplit shard takes, runs unsplit (logged once). Compared
+    while tracing."""
+    if (
+        envs.TPU_MINIMAX_M3_SP_PINGPONG < _PINGPONG_MICROBATCHES
+        or num_tokens < envs.TPU_MINIMAX_M3_SP_PINGPONG_MIN_TOKENS
+    ):
+        return False
+    # (No divmod: Dynamo does not trace it on a symbolic token count.)
+    rows = num_tokens // (_PINGPONG_MICROBATCHES * tp_size)
+    rem = num_tokens % (_PINGPONG_MICROBATCHES * tp_size)
+    shard_rows = num_tokens // tp_size
+    fits = rows <= sp_norm.BLOCK_ROWS or rows % sp_norm.BLOCK_ROWS == 0
+    full_fits = shard_rows <= sp_norm.BLOCK_ROWS or shard_rows % sp_norm.BLOCK_ROWS == 0
+    if rem or rows % _PIECE_ROW_TILE or (full_fits and not fits):
+        _pingpong_fallback(
+            f"a {num_tokens}-token SP step at TP {tp_size} does not split into "
+            "whole 32-row tiles per rank"
+        )
+        return False
+    return True
+
+
+def _pingpong_fallback(reason: str) -> None:
+    """Log a ping-pong fallback once, outside a Dynamo trace (a logging call
+    there breaks the graph; the init log states the fallback rules)."""
+    if not torch.compiler.is_compiling():
+        logger.warning_once(
+            "TPU_MINIMAX_M3_SP_PINGPONG: %s; the step runs unsplit", reason
+        )
+
+
+def _pingpong_metadata_ok() -> bool:
+    """Whether the step's attention metadata can be split per microbatch:
+    a dict of `AttentionMetadata` (or none bound: memory profiling, whose
+    attention reads no metadata). Checks types only, reading no tensor, so
+    the trace's inputs keep their order. Else the step runs unsplit (logged
+    once)."""
+    if not is_forward_context_available():
+        return True
+    metadata = get_forward_context().attn_metadata
+    if not isinstance(metadata, dict):
+        return True
+    if all(isinstance(m, AttentionMetadata) for m in metadata.values()):
+        return True
+    _pingpong_fallback(
+        "the step's attention metadata is not per-layer AttentionMetadata"
+    )
+    return False
+
+
+def _pingpong_join(parts: list[torch.Tensor], sharded: bool) -> torch.Tensor:
+    """The step rows of per-microbatch shards (microbatch-major layout):
+    each half all-gathered in token order; with ``sharded``, this rank's
+    rows of them in the standard SP layout ([r T/TP, (r + 1) T/TP)), for a
+    consumer of row shards (the same bits; one all-gather of the step rows
+    more than the unsplit path, a row all-to-all would send fewer)."""
+    rows = torch.cat([tensor_model_parallel_all_gather(p, 0) for p in parts])
+    return sp_o_proj.local_rows(rows) if sharded else rows
+
+
 def _reduce_scatter_rows(x: torch.Tensor) -> torch.Tensor:
     """Reduce-scatter token rows over TP (rank r gets rows [r T/TP, (r + 1)
     T/TP) of the sum). TPU_MINIMAX_M3_SP_QRS (qar_reduce_scatter, ring
@@ -754,6 +1030,18 @@ class MiniMaxM3Model(nn.Module):
         self.tp_size = get_tensor_model_parallel_world_size()
         self.sp_mode = _sp_mode() if self.tp_size > 1 else "off"
         if self.sp_mode != "off":
+            _check_pingpong()
+            if envs.TPU_MINIMAX_M3_SP_PINGPONG > 1:
+                logger.info(
+                    "MiniMax-M3 SP ping-pong: %d microbatches on %s SP steps "
+                    "of >= %d tokens%s; a step whose halves are not whole "
+                    "32-row tiles per rank, or whose attention metadata is "
+                    "not per-layer AttentionMetadata, runs unsplit",
+                    envs.TPU_MINIMAX_M3_SP_PINGPONG,
+                    self.sp_mode,
+                    envs.TPU_MINIMAX_M3_SP_PINGPONG_MIN_TOKENS,
+                    "" if self.sp_mode == "full" else " (inert: needs SP_MODE=full)",
+                )
             logger.info(
                 "MiniMax-M3 sequence parallelism %s on steps of >= %d tokens "
                 "(multiple of TP %d): fp8 gather %s, fp8 attn gather %s, fused "
@@ -861,7 +1149,15 @@ class MiniMaxM3Model(nn.Module):
             aux_hidden_states.append(
                 sp_o_proj.local_rows(inputs_embeds) if sharded_aux else inputs_embeds
             )
-        if sp_full:
+        if (
+            sp_full
+            and _pingpong_step(inputs_embeds.shape[0], self.tp_size)
+            and _pingpong_metadata_ok()
+        ):
+            hidden_states = self._forward_sp_pingpong(
+                positions, inputs_embeds, aux_hidden_states, sharded_aux
+            )
+        elif sp_full:
 
             def aux_of(shard: torch.Tensor) -> torch.Tensor:
                 if sharded_aux:
@@ -930,6 +1226,45 @@ class MiniMaxM3Model(nn.Module):
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
+
+    def _forward_sp_pingpong(
+        self,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor],
+        sharded_aux: bool,
+    ) -> torch.Tensor:
+        """The full-SP layer loop of a ping-pong step
+        (TPU_MINIMAX_M3_SP_PINGPONG, `_pingpong_step`): each layer runs
+        `MiniMaxM3DecoderLayer.forward_sp_pingpong` on the two microbatches'
+        residual shards; the final add, norm and aux states are row-local
+        per microbatch and leave in the unsplit path's layout
+        (`_pingpong_join`). Appends the aux states; returns the final hidden
+        states."""
+        half = inputs_embeds.shape[0] // _PINGPONG_MICROBATCHES
+        microbatches = [
+            _PingPongBatch(
+                positions[i * half : (i + 1) * half],
+                inputs_embeds[i * half : (i + 1) * half],
+                _PingPongMetadata(i, half),
+                functools.partial(_rows_range, i * half, half),
+            )
+            for i in range(_PINGPONG_MICROBATCHES)
+        ]
+        states: list = [(None, None)] * _PINGPONG_MICROBATCHES
+        for idx, layer in enumerate(self.layers):
+            out = layer.forward_sp_pingpong(microbatches, states)
+            states = [(shard, update) for _, shard, update in out]
+            if idx > 0 and idx in self.aux_hidden_state_layers:
+                aux_hidden_states.append(
+                    _pingpong_join([entry for entry, _, _ in out], sharded_aux)
+                )
+        finals = [shard + update for shard, update in states]
+        if len(self.layers) in self.aux_hidden_state_layers:
+            aux_hidden_states.append(_pingpong_join(finals, sharded_aux))
+        return _pingpong_join(
+            [self.norm(final) for final in finals], self.final_rows_sharded
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # (param, checkpoint shard, shard id). Leading dots keep `.q_proj`
