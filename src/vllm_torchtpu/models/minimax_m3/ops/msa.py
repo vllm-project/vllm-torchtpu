@@ -2165,7 +2165,8 @@ def _get_msa_dcp_fp4_op(
             # every trace takes the same inputs in the same order. A (1,)
             # int op; the value of dcp_rank is unchanged.
             dcp_rank = dcp_rank + dcp_lane * 0
-        if _projected_group_rows(k, dcp, kv_head_replicas):
+        projected = _projected_group_rows(k, dcp, kv_head_replicas)
+        if projected:
             # TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ: nothing to gather, but the
             # rows and then dcp_rank are read first, where the gathers read
             # them: the decode and head-parallel traces then take the compiled
@@ -2244,8 +2245,10 @@ def _get_msa_dcp_fp4_op(
         # prologue would otherwise wait for the SparseCore query gather; a
         # Full layer's gather has its indexer to hide under.
         shared_rides = shared and msa_dcp_gather.routes("skvq", num_tokens)
+        # Projected group rows cross no gather for the heads to ride.
         q_rides_rows = (
             rows_q_gather_op is not None
+            and not projected
             and q_all is None
             and q_dec is None
             and (msa_dcp_gather.routes("kvq", num_tokens) or shared_rides)
@@ -2267,7 +2270,8 @@ def _get_msa_dcp_fp4_op(
             and msa_fp4.queries_prerotated(queries_prerotated, num_tokens)
             else q
         )
-        owner_write = bool(owner_ops) and owner_write_takes(
+        # Projected group rows are written where they are, as gathered ones.
+        owner_write = bool(owner_ops) and not projected and owner_write_takes(
             num_tokens,
             k,
             index_k,

@@ -259,3 +259,75 @@ def test_projected_rows_keep_placeholders_across_buckets(monkeypatch):
     assert_same_placeholders(
         {"group_kv": fn}, make_args, (16, 96, 192, 384, 1024, 4096, 8192)
     )
+
+
+# The TP8 / DCP8 decode leg (four KV heads per group, pre-rotated queries,
+# fp8 decode QK): its steps route the K/V to their owners
+# (TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE) or let the query heads ride the K/V
+# gather; projected rows take neither and gather no K/V.
+_DCP8_DECODE_ENVS = {
+    "TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS": "16",
+    "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": (
+        "noclamp+defer+lanes+ds+spread+pages256+even+oneclass+vout+half"
+    ),
+}
+
+
+@pytest.mark.parametrize("num_tokens", [32, 128, 512])
+def test_dcp8_decode_projected_rows_route_no_kv_collective(monkeypatch, num_tokens):
+    from tests.models.minimax_m3 import test_msa_index_reuse_fake_tracing as ft
+    from vllm_torchtpu.distributed import dcp as dcp_mod
+    from vllm_torchtpu.models.minimax_m3.ops import msa as msa_ops
+
+    shape = dict(ft.SERVED["c64"], seqs=num_tokens // 8)
+    assert (shape["dcp"], shape["reps"], shape["g"]) == (8, 2, 4)
+    for k, v in _DCP8_DECODE_ENVS.items():
+        monkeypatch.setenv(k, v)
+
+    class Group(ft._Group):
+        def all_gather(self, x, dim):
+            d = ft.HEAD_DIM
+            assert x.shape[-1] % (2 * d) and tuple(x.shape[-2:]) != (3, d), x.shape
+            return super().all_gather(x, dim)
+
+    def refused(name):
+        def factory(*args, **kwargs):
+            def op(*a, **kw):
+                raise AssertionError(f"{name} called with projected group rows")
+
+            return op
+
+        return factory
+
+    monkeypatch.setattr(dcp_mod, "get_dcp_group", lambda: Group(shape["dcp"]))
+    monkeypatch.setattr(
+        msa_ops, "_get_dcp_owner_write_op", refused("the owner exchange")
+    )
+    monkeypatch.setattr(msa_ops, "_get_dcp_rows_gather_op", refused("the rows gather"))
+    op = msa_ops.get_msa_dcp_op(
+        ft.SCALE * 2.875, ft.TOPK, 0, 1, 8, shape["reps"], fp4=True, decode_rows=8,
+        queries_prerotated=True,
+    )  # fmt: skip
+    meta = ft._Metadata(
+        *[t.to("meta") for t in ft._meta(shape)], ft._empty((3,), ft.I32).to("meta")
+    )
+    g, d = shape["g"], ft.HEAD_DIM
+    args = [
+        ft._empty((num_tokens, shape["heads"], d), ft.BF16),
+        *(ft._empty((num_tokens, g, d), ft.BF16) for _ in range(3)),
+        ft._empty((num_tokens, d), ft.BF16),
+    ]
+    args = [a.to("meta") for a in args]
+    caches = [ft._kv(shape).to("meta"), ft._index(shape).to("meta")]
+    extra = dict(
+        dcp_rank=ft._empty((1,), ft.I32).to("meta"),
+        scale_cache=ft._scale(shape).to("meta"),
+        hadamard=ft._empty((d, d), ft.BF16).to("meta"),
+    )
+    torch._dynamo.reset()
+
+    def fn(q, k, v, iq, ik):
+        return op(q, k, v, iq, ik, *caches, meta, **extra) + 1
+
+    out = torch.compile(fn, backend="eager", fullgraph=True)(*args)
+    assert out.shape[0] == num_tokens
