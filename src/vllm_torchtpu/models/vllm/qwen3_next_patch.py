@@ -31,6 +31,10 @@ What `maybe_patch_qwen3_next` installs depends on the model (a Qwen3.5 rule):
   trace-stable forwards that chunk the rows at model entry, unchanged. The
   drafter forwards stay as they are, nothing below is installed, and every
   sequence-parallel step stays sliced.
+- Under TPU_ATTN_MOE_OVERLAP=1 a Qwen3.5 target is treated like any other
+  model: the overlap's decoder-layer forward (`qwen3_5_patch`) calls the
+  router gate and the experts itself, so it needs the separate router gate
+  and shared-expert weights that the fused setup below deletes.
 
 FP8 fusions, installed for a Qwen3.5 target:
 - Fused attention output sigmoid-gate + per-token FP8 quantization
@@ -1681,8 +1685,9 @@ def entry_chunk_model_forward(
 
 def maybe_patch_qwen3_next(model_config: "ModelConfig | None" = None) -> bool | None:
     """Install the model patch for the engine's model (see the module
-    docstring): everything on a Qwen3.5 target; for any other model only the
-    model-entry forwards, and only when TPU_MOE_SEQUENCE_PARALLEL=1.
+    docstring): everything on a Qwen3.5 target unless TPU_ATTN_MOE_OVERLAP=1;
+    for any other model, or under the overlap, only the model-entry forwards,
+    and only when TPU_MOE_SEQUENCE_PARALLEL=1.
 
     Off sequence-parallel the patched forwards match upstream except for the
     MTP step-0 post-attention gather. Returns False until a model config is
@@ -1691,6 +1696,13 @@ def maybe_patch_qwen3_next(model_config: "ModelConfig | None" = None) -> bool | 
     if model_config is None:
         return False
     is_qwen3_5 = _is_qwen3_5_target(model_config)
+    if is_qwen3_5 and envs.TPU_ATTN_MOE_OVERLAP:
+        logger.info_once(
+            "Qwen3.5 model patch not used: TPU_ATTN_MOE_OVERLAP=1 runs the "
+            "router gate and the experts in its own decoder-layer forward; this "
+            "engine keeps main's forwards."
+        )
+        is_qwen3_5 = False
     if not is_qwen3_5:
         if envs.TPU_MOE_SEQUENCE_PARALLEL:
             qwen3_next.Qwen3NextDecoderLayer.forward = entry_chunk_decoder_layer_forward

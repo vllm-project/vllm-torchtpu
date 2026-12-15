@@ -33,12 +33,13 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.models import qwen3_5, qwen3_5_mtp, qwen3_next, qwen3_next_mtp
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu import tpu_info
+from vllm_torchtpu import patch_registry, tpu_info
 from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
     WEIGHT_FLIPPED_ATTR,
 )
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+from vllm_torchtpu.models.vllm import qwen3_5_patch
 from vllm_torchtpu.models.vllm import qwen3_next_patch as patch_mod
 from vllm_torchtpu.models.vllm.qwen3_5_mtp import UPSTREAM_PREDICTOR_FORWARD
 from vllm_torchtpu.models.vllm.qwen3_next_patch import (
@@ -2021,3 +2022,187 @@ def test_setup_after_loading_marks_where_the_fused_input_norm_quant_applies(
         torch.testing.assert_close(
             norm._tpu_weight_plus_one, 1.0 + norm.weight.data.float()
         )
+
+
+class _Gate(nn.Module):
+    """A router or shared-expert gate that reads its own weight when called,
+    as vLLM's GateLinear and ReplicatedLinear do."""
+
+    def __init__(self, weight: torch.Tensor):
+        super().__init__()
+        self.register_parameter("weight", nn.Parameter(weight, requires_grad=False))
+        self.bias = None
+        self.inputs: list[torch.Tensor] = []
+
+    def forward(self, x):
+        self.inputs.append(x)
+        return F.linear(x, self.weight), None
+
+
+class _Fp8Projection(nn.Module):
+    """An FP8 projection with one scale per output column in the (k, n)
+    layout, as the fused router/shared-expert setup fuses it."""
+
+    def __init__(self, k: int, n: int):
+        super().__init__()
+        weight = (torch.randn(k, n) * 0.02).to(torch.float8_e4m3fn)
+        self.register_parameter("weight", nn.Parameter(weight, requires_grad=False))
+        self.register_parameter(
+            "weight_scale", nn.Parameter(torch.full((n,), 0.01), requires_grad=False)
+        )
+        self.bias = None
+        self.quant_method = _fp8_method()
+        setattr(self, WEIGHT_FLIPPED_ATTR, True)
+
+    def forward(self, x):
+        return x.float() @ (self.weight.float() * self.weight_scale)
+
+
+class _SharedExpert(nn.Module):
+    def __init__(self, hidden: int, inter: int, expert_gate: _Gate):
+        super().__init__()
+        self.gate_up_proj = _Fp8Projection(hidden, 2 * inter)
+        self.down_proj = _Fp8Projection(inter, hidden)
+        self.act_fn = lambda t: F.silu(t[:, :inter]) * t[:, inter:]
+        self.expert_gate = expert_gate
+        self.calls = 0
+
+    def forward(self, x):
+        self.calls += 1
+        out = self.down_proj(self.act_fn(self.gate_up_proj(x)))
+        return out * torch.sigmoid(self.expert_gate(x)[0].float())
+
+
+class _Experts:
+    """The routed experts, which run the shared expert they hold in the same
+    call, as vLLM's shared fused MoE does."""
+
+    def __init__(self, gate: _Gate, shared_expert: _SharedExpert):
+        self.gate = gate
+        self.shared_expert_gate = None
+        self._shared_experts = shared_expert
+        self.moe_config = SimpleNamespace(
+            skip_final_all_reduce=False, is_sequence_parallel=False
+        )
+        self.calls: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def __call__(self, hidden_states, router_logits):
+        self.calls.append((hidden_states, router_logits))
+        out = hidden_states.float() * router_logits.float().sum(-1, keepdim=True)
+        if self._shared_experts is not None:
+            out = out + self._shared_experts(hidden_states)
+        return out
+
+
+class _OverlapAttn(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.o_proj = SimpleNamespace(reduce_results=True)
+
+    def forward(self, hidden_states, positions):
+        return hidden_states + 1.0
+
+
+def _qwen3_5_layer_with_fp8_shared_expert(hidden=64, n_experts=8, inter=32):
+    """A Qwen3.5 decoder layer whose MoE block the fused router/shared-expert
+    setup takes: a gate, an FP8 per-channel shared expert and its gate."""
+    moe = qwen3_next.Qwen3NextSparseMoeBlock.__new__(qwen3_next.Qwen3NextSparseMoeBlock)
+    nn.Module.__init__(moe)
+    moe.tp_size = 2
+    moe.replicate_shared_expert = False
+    moe.is_sequence_parallel = False
+    moe.gate = _Gate(torch.randn(n_experts, hidden, dtype=torch.bfloat16) * 0.02)
+    moe.shared_expert_gate = _Gate(torch.randn(1, hidden, dtype=torch.bfloat16) * 0.02)
+    moe.shared_expert = _SharedExpert(hidden, inter, moe.shared_expert_gate)
+    moe.experts = _Experts(moe.gate, moe.shared_expert)
+    layer = qwen3_5.Qwen3_5DecoderLayer.__new__(qwen3_5.Qwen3_5DecoderLayer)
+    nn.Module.__init__(layer)
+    layer.layer_type = "full_attention"
+    layer.layer_scale = False
+    layer.use_attn_reduce_scatter_for_moe = False
+    layer.input_layernorm = _CallableNorm(1.05)
+    layer.post_attention_layernorm = _CallableNorm(1.1)
+    layer.self_attn = _OverlapAttn()
+    layer.mlp = moe
+    return layer
+
+
+@pytest.mark.parametrize("overlap", [True, False])
+def test_attn_moe_overlap_keeps_the_gate_and_experts_it_calls(
+    request, restore_forwards, unpatched_v6, overlap
+):
+    """TPU_ATTN_MOE_OVERLAP=1 (with TPU_MOE_SEQUENCE_PARALLEL=0) on a Qwen3.5
+    target: the registry applies this patch, then the overlap patch, whose
+    decoder-layer forward calls the router gate and the experts itself. This
+    patch then installs nothing, so loading keeps the gate's weight and the
+    experts' shared expert, and the overlap forward reaches both. Without the
+    overlap the target gets the fused router/shared-expert setup, as before."""
+    mp = restore_forwards
+    mp.setattr(envs, "TPU_ATTN_MOE_OVERLAP", overlap)
+    mp.setattr(envs, "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER", False)
+    mp.setattr(envs, "TPU_MOE_SEQUENCE_PARALLEL", False)
+    mp.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", False)
+    mp.setattr(envs, "TPU_USE_ROUTING_MOE", False)
+    mp.setattr(patch_mod.sequence_parallel, "fp8_gather", lambda: False)
+    mp.setattr(patch_mod.sequence_parallel, "_FOLLOWS_STEP_FORM", False)
+    mp.setattr(qwen3_5_patch, "tensor_model_parallel_all_reduce", lambda t: t)
+    # The overlap patch gives Qwen3.5's decoder layer its own forward, which
+    # it otherwise inherits; drop it again at teardown.
+    layer_cls = qwen3_5.Qwen3_5DecoderLayer
+    if "forward" in vars(layer_cls):
+        mp.delattr(layer_cls, "forward")
+
+    def drop_own_forward():
+        if "forward" in vars(layer_cls):
+            delattr(layer_cls, "forward")
+
+    request.addfinalizer(drop_own_forward)
+
+    names = ("maybe_patch_qwen3_next", "maybe_patch_qwen3_5_attn_moe_overlap")
+    patches = tuple(
+        p for p in patch_registry.PATCHES if p.target.rsplit(":", 1)[-1] in names
+    )
+    assert tuple(p.target.rsplit(":", 1)[-1] for p in patches) == names
+    mp.setattr(patch_registry, "PATCHES", patches)
+    mp.setattr(patch_registry, "_applied", set())
+    model_config = SimpleNamespace(
+        architecture=QWEN3_5.architecture,
+        architectures=QWEN3_5.architectures,
+        hf_text_config=SimpleNamespace(**_SHAPE_397B, model_type="qwen3_5_moe_text"),
+    )
+    patch_registry.apply("platform_activation")
+    patch_registry.apply("model_load", model_config=model_config)
+    assert patch_registry._applied == {p.target for p in patches}
+
+    layer = _qwen3_5_layer_with_fp8_shared_expert()
+    if overlap:
+        # What the overlap patch's layer init does.
+        qwen3_5_patch._configure_layer(layer)
+        layer.uses_sharded_residual = False
+        layer.fp8_overlap_min_tokens = None
+    moe = layer.mlp
+    unpatched_v6.process_weights_after_loading(nn.ModuleList([layer]), None, "cpu")
+
+    if not overlap:
+        assert layer_cls.forward is patched_decoder_layer_forward
+        assert moe._fused_gate_se_weight is not None
+        assert not hasattr(moe.gate, "weight")
+        assert moe.experts._shared_experts is None
+        return
+
+    x = torch.randn(4, 64, dtype=torch.bfloat16)
+    out, residual = layer(x, None, torch.arange(4))
+    expected_residual = x * 1.05 + 1.0 + x
+    h = expected_residual * 1.1
+    torch.testing.assert_close(residual, expected_residual)
+    [gate_in] = moe.gate.inputs
+    torch.testing.assert_close(gate_in, h)
+    [(experts_in, logits)] = moe.experts.calls
+    torch.testing.assert_close(experts_in, h)
+    torch.testing.assert_close(logits, F.linear(h, moe.gate.weight))
+    assert moe.shared_expert.calls == 1
+    assert out.shape == x.shape
+    assert layer_cls.forward is qwen3_5_patch._overlap_forward
+    assert qwen3_next.Qwen3NextDecoderLayer.forward is UPSTREAM_DECODER_LAYER_FORWARD
+    assert getattr(moe, "_fused_gate_se_weight", None) is None
+    assert moe.experts._shared_experts is moe.shared_expert
