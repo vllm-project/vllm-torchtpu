@@ -15,7 +15,8 @@
 
 A fused kernel calls `prologue` at entry and `epilogue` in place of its final
 store, and adds `scratch_shapes` / `vmem_bytes` to its pallas_call;
-`standalone` wraps the pair for the start-up self-test.
+`standalone` wraps the pair for the start-up self-test, and is the two-shot
+path of `kernels/collectives/low_latency_all_reduce.py`.
 
 A rank is a device's index in the mesh. Protocol: reduce-scatter of n column
 chunks [m, h / n] (rank r owns chunk r), an f32 sum of the n bf16 slots in

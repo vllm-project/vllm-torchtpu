@@ -6857,7 +6857,9 @@ class TPUModelRunner(GPUModelRunner):
             prebuild_low_latency_all_reduce,
         )
 
-        prebuild_low_latency_all_reduce(self.device)
+        prebuild_low_latency_all_reduce(
+            self.device, self.model_config.get_hidden_size()
+        )
 
     def _arm_hier_reduce_scatter(self) -> None:
         """Arms TPU_MOE_EP_HIER_RS once, outside Dynamo: it runs collectives."""

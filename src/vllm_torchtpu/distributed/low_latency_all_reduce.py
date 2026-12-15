@@ -14,7 +14,9 @@
 """Arms the TP group's decode-sized all-reduces on the one-shot Pallas kernel.
 
 `TPUModelRunner.load_model` arms it once per process (TPU_LOW_LATENCY_ALL_REDUCE);
-every rank must make the same decision. The op runs on the EP mesh, whose
+every rank must make the same decision. It arms on tpu7x with at most 4 TP
+ranks, the layout the kernels' row thresholds were measured on. The op runs
+on the EP mesh, whose
 DeviceAssignment every Pallas kernel of a compiled module has to share, so it
 needs the EP group to be the TP group and the whole world. One torch op serves
 every token bucket: inside the exported JAX function the row count is static,
@@ -34,18 +36,20 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 OP_NAME = "pallas::low_latency_all_reduce"
+# The TP sizes the kernels' row thresholds were measured at.
+_MAX_RANKS = 4
 # A wrong rank or mesh hangs the kernel's barrier: dump every stack and exit.
 SELFTEST_TIMEOUT_S = 300
-# The self-test's partials: one row count per kernel, two lane blocks per rank
-# of the two-shot kernel's column chunks.
+# The self-test's row counts: one per kernel.
 _SELFTEST_ROWS = (16, 64)
-_SELFTEST_HIDDEN = 1024
 
 
 class _Armed(NamedTuple):
     op: Any
     ranks: tuple[int, ...]
-    rank: torch.Tensor  # this rank's mesh index, int32 [1, 1]
+    # This rank's mesh index, int32 [1, 1]: data, so every rank traces the
+    # same program.
+    rank: torch.Tensor
 
 
 _ARMED: _Armed | None = None
@@ -71,11 +75,14 @@ def _unsupported_world_reason() -> str | None:
         )
     if int(tp.world_size) != int(dist.get_world_size()):
         return "the TP group does not span the whole torch.distributed world"
+    if int(tp.world_size) > _MAX_RANKS:
+        # One-shot sends n - 1 partials per rank: its crossover moves with n.
+        return f"the TP group has {tp.world_size} ranks, more than {_MAX_RANKS}"
     from jax.experimental.pallas import tpu as pltpu
 
-    if pltpu.get_tpu_info().num_cores != 1:
-        # The kernel addresses one TensorCore per device.
-        return "a device has more than one TensorCore"
+    chip = pltpu.get_tpu_info().chip_version
+    if chip != pltpu.ChipVersion.TPU_7X:
+        return f"the row thresholds are measured on tpu7x, not {chip}"
     return None
 
 
@@ -116,7 +123,7 @@ def _build_op(mesh: Any, axis: str) -> Any:
     return op
 
 
-def _selftest(op: Any, rank: torch.Tensor, n: int, index: int) -> bool:
+def _selftest(op: Any, rank: torch.Tensor, n: int, index: int, hidden: int) -> bool:
     """All-reduces of integer partials whose sums are exact in bf16 and differ
     by rank, row and column block; whether this rank got every exact sum."""
     ok = True
@@ -124,7 +131,7 @@ def _selftest(op: Any, rank: torch.Tensor, n: int, index: int) -> bool:
     try:
         for m in _SELFTEST_ROWS:
             rows = np.arange(m)[:, None]
-            cols = np.arange(_SELFTEST_HIDDEN)[None, :] // 128
+            cols = np.arange(hidden)[None, :] // 128
             parts = np.stack(
                 [((d + 1) * 3 + rows * 5 + cols * 7) % 11 - 5 for d in range(n)]
             ).astype(np.float32)
@@ -136,9 +143,10 @@ def _selftest(op: Any, rank: torch.Tensor, n: int, index: int) -> bool:
     return ok
 
 
-def prebuild_low_latency_all_reduce(device: torch.device) -> bool:
+def prebuild_low_latency_all_reduce(device: torch.device, hidden: int) -> bool:
     """Returns whether the op is armed. Call once on every rank, outside
-    Dynamo, after the model loads: it runs collectives and the kernel."""
+    Dynamo, after the model loads: it runs collectives and the kernel, whose
+    self-test runs at the model's hidden size."""
     global _ARMED, _DONE
     if _DONE:
         return _ARMED is not None
@@ -167,7 +175,7 @@ def prebuild_low_latency_all_reduce(device: torch.device) -> bool:
     assert mesh is not None and index is not None  # the EP group exists
     op = _build_op(mesh, EP_AXIS_NAME)
     rank = torch.tensor([[index]], dtype=torch.int32, device=device)
-    ok = _selftest(op, rank, int(mesh.size), index)
+    ok = _selftest(op, rank, int(mesh.size), index, hidden)
     seen = _gather_reasons(None if ok else f"mesh index {index} got a wrong sum")
     if any(seen):
         raise RuntimeError(f"low_latency_all_reduce: the self-test failed: {seen}")

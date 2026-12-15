@@ -44,6 +44,9 @@ COLLECTIVE_ID = 0
 # 10.5. One-shot sends (n - 1) partials per rank, so it loses as m grows.
 ONE_SHOT_MAX_ROWS = 16
 MAX_ROWS = 64
+# The one-shot receive scratch (n partials) stays far inside the default scoped
+# VMEM limit at this size.
+_ONE_SHOT_MAX_SCRATCH_BYTES = 4 << 20
 _LANES = 128
 _MESH = pl.DeviceIdType.MESH
 
@@ -58,6 +61,7 @@ def supported(n: int, m: int, h: int, dtype) -> bool:
         and 0 < m <= ONE_SHOT_MAX_ROWS
         and m % tile_rows == 0
         and h % _LANES == 0
+        and n * m * h * jnp.dtype(dtype).itemsize <= _ONE_SHOT_MAX_SCRATCH_BYTES
     )
 
 
