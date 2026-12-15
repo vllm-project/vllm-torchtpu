@@ -22,7 +22,7 @@ import torch
 from model_features_test_utils import turn_on
 from vllm import SamplingParams
 
-from vllm_torchtpu.runner import sampling_copies
+from vllm_torchtpu.runner import sampling_copies, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import LogitsProcessors
 from vllm_torchtpu.runner.vllm_v1.worker import gpu_input_batch
@@ -147,29 +147,27 @@ def test_topk_candidates_memo_matches_shared_rule(monkeypatch, top_k, expected):
     assert results == [expected] * 4
 
 
-def test_copy_slice_whole_falls_back_on_cpu_and_mismatch():
+def test_copy_slice_whole_falls_back_on_cpu():
     src = torch.arange(6, dtype=torch.float32)
     dst = torch.zeros(6, dtype=torch.float32)
     out = sampling_copies.copy_slice_whole(src, dst, 3)
     assert out.tolist() == [0.0, 1.0, 2.0]
     # The shared slice copy leaves the tail alone.
     assert dst.tolist() == [0.0, 1.0, 2.0, 0.0, 0.0, 0.0]
-    short = torch.zeros(4, dtype=torch.float32)
-    assert sampling_copies.copy_slice_whole(src, short, 2).tolist() == [0.0, 1.0]
 
 
 class _DeviceBuffer:
-    """Stand-in for a 1-D TPU buffer that records what `copy_` receives."""
+    """Stand-in for a TPU buffer that records what a whole `copy_` receives."""
 
-    def __init__(self, n):
+    def __init__(self, *shape, dtype=torch.float32):
         self.device = SimpleNamespace(type="tpu")
-        self.shape = torch.Size([n])
-        self.dtype = torch.float32
-        self.data = torch.zeros(n)
+        self.shape = torch.Size(shape)
+        self.dtype = dtype
+        self.data = torch.zeros(shape, dtype=dtype)
         self.copied = []
 
     def dim(self):
-        return 1
+        return len(self.shape)
 
     def copy_(self, src, non_blocking=False):
         self.copied.append(src.clone())
@@ -178,6 +176,25 @@ class _DeviceBuffer:
 
     def __getitem__(self, idx):
         return self.data[idx]
+
+
+@pytest.mark.parametrize(
+    "src, dst",
+    [
+        # A 2-D target (allowed_token_ids_mask), a shorter 1-D target and a
+        # dtype mismatch: each takes the shared slice copy.
+        (torch.ones(4, 3), _DeviceBuffer(4, 3)),
+        (torch.arange(6, dtype=torch.float32), _DeviceBuffer(4)),
+        (torch.arange(4, dtype=torch.int32), _DeviceBuffer(4)),
+    ],
+    ids=["2d", "shorter", "dtype"],
+)
+def test_copy_slice_whole_falls_back_on_device_mismatch(src, dst):
+    out = sampling_copies.copy_slice_whole(src, dst, 2)
+    assert dst.copied == []  # no whole-buffer copy_
+    assert torch.equal(out, src[:2].to(dst.dtype))
+    assert torch.equal(dst.data[:2], src[:2].to(dst.dtype))
+    assert not dst.data[2:].any()  # only the [:length] slice was written
 
 
 def test_copy_slice_whole_copies_whole_device_buffer():
@@ -189,24 +206,22 @@ def test_copy_slice_whole_copies_whole_device_buffer():
     assert out.tolist() == [0.0, 1.0, 2.0]
 
 
+_SAMPLING_BUFFERS = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "frequency_penalties",
+    "presence_penalties",
+    "repetition_penalties",
+)
+
+
 def _input_batch_buffers(dev_value=0.0, cpu_value=1.0, n=4):
-    names = (
-        "temperature",
-        "top_p",
-        "top_k",
-        "frequency_penalties",
-        "presence_penalties",
-        "repetition_penalties",
-    )
     buffers = {}
-    for name in names:
+    for name in _SAMPLING_BUFFERS:
         buffers[name] = torch.full((n,), dev_value)
         buffers[f"{name}_cpu_tensor"] = torch.full((n,), cpu_value)
     return buffers
-
-
-class _Stop(Exception):
-    pass
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -216,17 +231,40 @@ def test_make_sampling_metadata_routes_copies(monkeypatch, enabled):
 
     def _record(kind):
         def copy(src, dst, length):
-            used.append((kind, dst is ib.temperature, length))
-            raise _Stop  # the first refresh is enough
+            name = next(n for n, t in vars(ib).items() if t is dst)
+            used.append((kind, name, length))
+            return dst[:length]
 
         return copy
 
     monkeypatch.setattr(gpu_input_batch, "copy_slice_whole", _record("whole"))
     monkeypatch.setattr(gpu_input_batch, "copy_slice", _record("slice"))
-    ib = SimpleNamespace(num_reqs=2, all_greedy=False, **_input_batch_buffers())
-    with pytest.raises(_Stop):
-        gpu_input_batch.InputBatch._make_sampling_metadata(ib)
-    assert used == [("whole" if enabled else "slice", True, 2)]
+    ib = SimpleNamespace(
+        num_reqs=2,
+        all_greedy=False,
+        all_random=True,
+        no_top_p=False,
+        no_top_k=False,
+        no_penalties=False,
+        no_allowed_token_ids=False,
+        allowed_token_ids_mask=torch.zeros(4, 3, dtype=torch.bool),
+        allowed_token_ids_mask_cpu_tensor=torch.zeros(4, 3, dtype=torch.bool),
+        logits_processing_needs_token_ids=torch.zeros(4, dtype=torch.bool),
+        _make_prompt_token_ids_cpu_tensor=lambda: None,
+        bad_words_token_ids={},
+        logitsprocs_need_output_token_ids=False,
+        req_output_token_ids=[[], []],
+        logprob_token_ids={},
+        generators={},
+        max_num_logprobs=None,
+        spec_token_ids=[[], []],
+        logitsprocs=LogitsProcessors(),
+        **_input_batch_buffers(),
+    )
+    gpu_input_batch.InputBatch._make_sampling_metadata(ib)
+    kind = "whole" if enabled else "slice"
+    names = [*_SAMPLING_BUFFERS, "allowed_token_ids_mask"]
+    assert used == [(kind, name, 2) for name in names]
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -243,26 +281,41 @@ def test_precompile_sampling_copies(monkeypatch, enabled):
         def __exit__(self, *exc):
             return False
 
+    def whole(src, dst, length):
+        calls.append(("whole", id(src), id(dst), length))
+        return dst
+
     runner._precompile_timed = lambda name: _Timed()
+    monkeypatch.setattr(sampling_copies, "copy_slice_whole", whole)
+    monkeypatch.setattr(
+        tpu_runner, "synchronize_tensors", lambda t: calls.append(("sync", id(t)))
+    )
     _bind(runner, "_precompile_sampling_copies")
     runner._precompile_sampling_copies()
-    assert calls == (["timed"] if enabled else [])
-    expected = 1.0 if enabled else 0.0
-    for dev, _ in sampling_copies.warm_pairs(input_batch):
-        assert dev.tolist() == [expected] * 4
+    if not enabled:
+        assert calls == []
+        return
+    expected = ["timed"]
+    for name in _SAMPLING_BUFFERS:
+        dev = getattr(input_batch, name)
+        cpu = getattr(input_batch, f"{name}_cpu_tensor")
+        expected += [("whole", id(cpu), id(dev), 4), ("sync", id(dev))]
+    assert calls == expected
 
 
 def _num_compilations() -> int:
     return torch.tpu._get_cache_stats().num_compilations
 
 
-def _sampled_request(req_id: str, temperature: float, top_k: int, top_p: float):
+def _sampled_request(
+    req_id: str, temperature: float, top_k: int, top_p: float, **penalties
+):
     return CachedRequestState(
         req_id=req_id,
         prompt_token_ids=[1, 2, 3],
         mm_features=[],
         sampling_params=SamplingParams(
-            temperature=temperature, top_k=top_k, top_p=top_p
+            temperature=temperature, top_k=top_k, top_p=top_p, **penalties
         ),
         generator=None,
         block_ids=([0],),
@@ -296,9 +349,10 @@ def test_warmed_sampling_copies_serve_refresh_without_compiling(
 ):
     """With `sampling_copies_whole` and the serving eager mode
     (DEFER_AND_FUSE), `_precompile_sampling_copies` warms the whole-buffer
-    copies; served `refresh_metadata` calls then issue the temperature, top_p
-    and top_k copies in sequence, for 1 to 3 live requests, and compile no new
-    program."""
+    copies; served `refresh_metadata` calls then issue the subset of copies
+    the live requests need (a greedy-only batch skips temperature, top_p and
+    top_k; penalties add three more), for 1 to 4 live requests, and compile no
+    new program."""
     _features(monkeypatch, sampling_copies_whole=True)
     ib = gpu_input_batch.InputBatch(
         max_num_reqs=8,
@@ -318,18 +372,39 @@ def test_warmed_sampling_copies_serve_refresh_without_compiling(
     runner._precompile_sampling_copies()
     before = _num_compilations()
 
-    params = [(0.5, 4, 0.9), (0.7, 8, 0.8), (0.9, 2, 0.95)]
-    for i, (temperature, top_k, top_p) in enumerate(params):
-        ib.add_request(_sampled_request(f"r{i}", temperature, top_k, top_p))
+    penalties = dict(
+        frequency_penalty=0.2, presence_penalty=0.3, repetition_penalty=1.1
+    )
+    # A greedy row first (all_greedy batch), then sampled rows, one of them
+    # with penalties.
+    params = [
+        (0.0, 0, 1.0, {}),
+        (0.5, 4, 0.9, {}),
+        (0.7, 8, 0.8, penalties),
+        (0.9, 2, 0.95, {}),
+    ]
+    buffers = [
+        ib.temperature,
+        ib.top_p,
+        ib.top_k,
+        ib.frequency_penalties,
+        ib.presence_penalties,
+        ib.repetition_penalties,
+    ]
+    for i, (temperature, top_k, top_p, extra) in enumerate(params):
+        ib.add_request(_sampled_request(f"r{i}", temperature, top_k, top_p, **extra))
         ib.refresh_metadata()
         # The copies run when their buffers are materialized, as one
         # sequence, the way a served step reaches them.
-        synchronize_tensors([ib.temperature, ib.top_p, ib.top_k])
+        synchronize_tensors(buffers)
     assert _num_compilations() == before, (
         "a served refresh compiled a program after the warm-up"
     )
 
-    n = len(params)
-    assert ib.temperature.cpu()[:n].tolist() == pytest.approx([p[0] for p in params])
-    assert ib.top_k.cpu()[:n].tolist() == [p[1] for p in params]
-    assert ib.top_p.cpu()[:n].tolist() == pytest.approx([p[2] for p in params])
+    sampled = params[1:]
+    assert ib.temperature.cpu()[1:4].tolist() == pytest.approx([p[0] for p in sampled])
+    assert ib.top_k.cpu()[1:4].tolist() == [p[1] for p in sampled]
+    assert ib.top_p.cpu()[1:4].tolist() == pytest.approx([p[2] for p in sampled])
+    assert ib.frequency_penalties.cpu()[2].item() == pytest.approx(0.2)
+    assert ib.presence_penalties.cpu()[2].item() == pytest.approx(0.3)
+    assert ib.repetition_penalties.cpu()[2].item() == pytest.approx(1.1)
