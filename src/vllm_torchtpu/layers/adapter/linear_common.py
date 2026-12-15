@@ -20,11 +20,12 @@ import torch
 from jax.experimental.shard_map import shard_map
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
-from torch_tpu._internal import pallas
+from torch.tpu import pallas
 
 from vllm_torchtpu.kernels.megablox.gmm_v2 import gmm_v2
 from vllm_torchtpu.kernels.quantized_matmul.util import (
     quantize_tensor,
+    xla_prequantized_matmul,
     xla_quantized_matmul,
 )
 from vllm_torchtpu.logger import init_logger
@@ -56,7 +57,7 @@ KEEP_VLLM_LAYOUT_ATTR = "_tpu_keep_vllm_weight_layout"
 WEIGHT_FLIPPED_ATTR = "_tpu_weight_flipped"
 
 
-def _get_x_q_dtype(w_q_dtype: jnp.dtype) -> jnp.dtype:
+def _get_x_q_dtype(w_q_dtype: jnp.dtype) -> jax.typing.DTypeLike:
     """Return the activation quant dtype paired with a given weight dtype.
 
     Integer weights pair with int8 activations; floating-point (FP8) weights
@@ -196,14 +197,7 @@ def _prequant_matmul_jax(
     `x_q` [m, k] fp8 with its per-row scales `x_s` [m, 1]; `w_q` the (k, n)
     weight with its per-channel scale `w_s` [n]. bf16 out.
     """
-    out = jax.lax.dot_general(
-        x_q,
-        w_q,
-        dimension_numbers=(((1,), (0,)), ((), ())),
-        preferred_element_type=jnp.float32,
-    )
-    out = out * x_s * jnp.expand_dims(w_s, 0)
-    return out.astype(jnp.bfloat16)
+    return xla_prequantized_matmul(x_q, x_s, w_q, w_s, out_dtype=jnp.bfloat16)
 
 
 _prequant_matmul_op: Callable | None = None

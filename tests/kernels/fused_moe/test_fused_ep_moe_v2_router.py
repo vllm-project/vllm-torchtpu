@@ -43,6 +43,8 @@ jnp = jax.numpy
 
 from vllm_torchtpu.kernels.fused_moe.v2 import router_ops  # noqa: E402
 
+pytestmark = pytest.mark.nightly
+
 # Wide enough that a top-k spans several 128-lane blocks at the shapes the
 # router actually sees, small enough to check exhaustively against numpy.
 EXPERTS = 256

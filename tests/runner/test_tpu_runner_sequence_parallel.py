@@ -52,7 +52,7 @@ def test_forward_model_records_the_form_of_each_step(sp_on, monkeypatch, rows, s
         seen.append(sequence_parallel.is_active())
         return torch.zeros(rows, 4)
 
-    runner = SimpleNamespace(model=model)
+    runner = SimpleNamespace(model=model, _megakernel=None)
     positions = torch.arange(rows)
     out, aux = TPUModelRunner.forward_model(runner, positions, positions)
     assert seen == [sliced]
@@ -62,7 +62,9 @@ def test_forward_model_records_the_form_of_each_step(sp_on, monkeypatch, rows, s
 def test_forward_model_leaves_sequence_parallel_off_when_disabled(monkeypatch):
     monkeypatch.setattr(sequence_parallel, "enabled", lambda: False)
     monkeypatch.setattr(sequence_parallel, "_ACTIVE", True)
-    runner = SimpleNamespace(model=lambda **kwargs: torch.zeros(4096, 4))
+    runner = SimpleNamespace(
+        model=lambda **kwargs: torch.zeros(4096, 4), _megakernel=None
+    )
     positions = torch.arange(4096)
     TPUModelRunner.forward_model(runner, positions, positions)
     assert sequence_parallel.is_active() is False
@@ -70,7 +72,9 @@ def test_forward_model_leaves_sequence_parallel_off_when_disabled(monkeypatch):
 
 def _padding_runner(tp, max_tokens=1024):
     return SimpleNamespace(
-        _token_padding_state=TokenPaddingState.create(max_tokens, device="cpu"),
+        _token_padding_state=TokenPaddingState.create(
+            max_tokens, device="cpu", track_valid_tokens=True
+        ),
         _last_sequence_layout_plan=None,
         parallel_config=SimpleNamespace(tensor_parallel_size=tp),
     )
@@ -80,25 +84,51 @@ def _mask(runner, rows):
     return runner._token_padding_state.get_local_padding_mask(rows).tolist()
 
 
-@pytest.mark.parametrize("tp_rank,rank_valid", [(0, 128), (1, 128), (2, 44), (3, 0)])
-def test_a_sliced_step_masks_this_ranks_slice(monkeypatch, tp_rank, rank_valid):
-    """512 rows over TP4: each rank owns 128 of them; the first 300 are real."""
-    monkeypatch.setattr(tpu_runner, "get_tensor_model_parallel_rank", lambda: tp_rank)
+def _rank_view_after_update(tp_rank, **kwargs):
+    """TP rank `tp_rank` of TP4 after a 512-row step with 300 real rows: the
+    runner's whole mask and count, and the 128 rows its sequence-parallel MoE
+    layer reads (`_local_padding_mask`)."""
+    from vllm_torchtpu.layers.adapter.token_padding import _local_padding_mask
+
     runner = _padding_runner(tp=4)
-    TPUModelRunner._token_padding_update(
-        runner, 512, num_valid_tokens=300, rows_sliced=True
+    state = TokenPaddingState.create(
+        1024,
+        device="cpu",
+        track_valid_tokens=True,
+        sequence_parallel_rank=tp_rank,
+        sequence_parallel_size=4,
     )
-    assert _mask(runner, 128) == [i >= rank_valid for i in range(128)]
-    assert runner._token_padding_state.get_local_valid_tokens().item() == rank_valid
+    runner._token_padding_state = state
+    TPUModelRunner._token_padding_update(runner, 512, num_valid_tokens=300, **kwargs)
+    local = _local_padding_mask(state, 128, is_sequence_parallel=True)
+    return _mask(runner, 512), state.get_local_valid_tokens().item(), local.tolist()
 
 
-@pytest.mark.parametrize("rows,valid,tp_rank", [(512, 300, 2), (16, 5, 3)])
-def test_the_full_mask_is_written_unless_the_rows_are_sliced(
-    monkeypatch, rows, valid, tp_rank
+@pytest.mark.parametrize("rows_sliced", [False, True], ids=["replicated", "sliced"])
+@pytest.mark.parametrize("tp_rank,rank_valid", [(0, 128), (1, 128), (2, 44), (3, 0)])
+def test_each_tp_rank_reads_its_rows_of_the_whole_step_mask(
+    tp_rank, rank_valid, rows_sliced
 ):
+    """The runner writes the whole step's mask and count whether or not the
+    caller says the rows are sliced, and each TP rank's layer reads its own
+    128 rows from them: ranks 0 and 1 see no padding, rank 2 its last 84 rows
+    (384 - 300) and rank 3 all 128."""
+    whole, count, local = _rank_view_after_update(tp_rank, rows_sliced=rows_sliced)
+    assert whole == [i >= 300 for i in range(512)]
+    assert count == 300
+    assert local == [i >= rank_valid for i in range(128)]
+
+
+def _no_tp_rank():
+    raise AssertionError("the padding write asked for the TP rank")
+
+
+@pytest.mark.parametrize("rows,valid", [(512, 300), (16, 5)])
+def test_every_rank_gets_the_full_mask(monkeypatch, rows, valid):
     """By default a step gets the full mask on every rank: a path that reads
-    every row must not see other ranks' real rows as padding."""
-    monkeypatch.setattr(tpu_runner, "get_tensor_model_parallel_rank", lambda: tp_rank)
+    every row must not see other ranks' real rows as padding. The write does
+    not depend on the rank that makes it, so it never asks for it."""
+    monkeypatch.setattr(tpu_runner, "get_tensor_model_parallel_rank", _no_tp_rank)
     runner = _padding_runner(tp=4)
     TPUModelRunner._token_padding_update(runner, rows, num_valid_tokens=valid)
     assert _mask(runner, rows) == [i >= valid for i in range(rows)]

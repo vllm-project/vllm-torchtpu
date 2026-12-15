@@ -429,6 +429,10 @@ class _InProcessEngine:
                 num_drafts += metric.value
         return num_drafts
 
+    def collective_rpc(self, method, args: tuple = ()) -> list:
+        """``method(worker, *args)`` in every worker, one result per worker."""
+        return self._llm.llm_engine.collective_rpc(method, args=args)
+
     def shutdown(self) -> None:
         self._llm.llm_engine.engine_core.shutdown()
 
@@ -820,6 +824,13 @@ def test_qwen35_mtp_logprobs_greedy(
     _assert_no_spec_divergence) are not compared, but most must match.
     """
     sampling = SamplingParams(temperature=0, max_tokens=64, ignore_eos=True, logprobs=1)
+    requested_ids = [10, 20, 30]
+    custom_sampling = SamplingParams(
+        temperature=0,
+        max_tokens=64,
+        ignore_eos=True,
+        logprob_token_ids=requested_ids,
+    )
     prompts = get_mtp_test_prompts()
     kwargs = {
         "max_model_len": 256,
@@ -832,12 +843,14 @@ def test_qwen35_mtp_logprobs_greedy(
     with monkeypatch.context():
         with _engine(QWEN35_MTP_MODEL, None, kwargs) as ref_engine:
             ref_outputs = ref_engine.generate_outputs(prompts, sampling)
+            ref_custom_outputs = ref_engine.generate_outputs(prompts, custom_sampling)
         with _engine(
             QWEN35_MTP_MODEL,
             _qwen35_mtp_speculative_config(num_speculative_tokens=2),
             kwargs,
         ) as spec_engine:
             spec_outputs = spec_engine.generate_outputs(prompts, sampling)
+            spec_custom_outputs = spec_engine.generate_outputs(prompts, custom_sampling)
 
     compared = 0
     for ref_output, spec_output in zip(ref_outputs, spec_outputs):
@@ -854,6 +867,98 @@ def test_qwen35_mtp_logprobs_greedy(
             assert ref_top == spec_top, (pos, ref_top, spec_top)
     assert compared > len(prompts) // 2, (
         f"only {compared}/{len(prompts)} outputs matched the reference text"
+    )
+
+    compared_custom = 0
+    for ref_output, spec_output in zip(ref_custom_outputs, spec_custom_outputs):
+        ref_comp = ref_output.outputs[0]
+        spec_comp = spec_output.outputs[0]
+        assert ref_comp.logprobs is not None and spec_comp.logprobs is not None
+        assert len(ref_comp.logprobs) == len(ref_comp.token_ids)
+        assert len(spec_comp.logprobs) == len(spec_comp.token_ids)
+        if list(ref_comp.token_ids) != list(spec_comp.token_ids):
+            continue
+        compared_custom += 1
+        for pos, (token_id, ref_entry, spec_entry) in enumerate(
+            zip(ref_comp.token_ids, ref_comp.logprobs, spec_comp.logprobs)
+        ):
+            expected_keys = set(requested_ids) | {token_id}
+            assert set(ref_entry.keys()) == expected_keys, (pos, ref_entry)
+            assert set(spec_entry.keys()) == expected_keys, (pos, spec_entry)
+            for tid in expected_keys:
+                # Sampled tokens sit near the top logit (1 bf16 ULP = 0.125);
+                # arbitrary deep-tail IDs (e.g. logprob ~ -15) combine bf16
+                # rounding on both the tail logit and logsumexp across verify
+                # vs. plain decode matmuls.
+                tol = 0.125 if tid == token_id else 0.5
+                assert abs(ref_entry[tid].logprob - spec_entry[tid].logprob) <= tol, (
+                    pos,
+                    tid,
+                    ref_entry[tid].logprob,
+                    spec_entry[tid].logprob,
+                )
+    assert compared_custom > len(prompts) // 2, (
+        f"only {compared_custom}/{len(prompts)} custom logprob_token_ids outputs "
+        "matched the reference text"
+    )
+
+
+def _direct_calls(self) -> int:
+    """This worker's direct calls through ``tpu_compile``'s wrappers so far."""
+    from vllm_torchtpu.compilation import fast_dispatch
+
+    return fast_dispatch._STATS[0]
+
+
+@pytest.mark.timeout(1800)
+def test_qwen35_mtp_fast_compiled_call_keeps_greedy_tokens(
+    monkeypatch: pytest.MonkeyPatch, sampling_config: SamplingParams
+):
+    """``tpu_compile.fast_compiled_call`` runs the compiled functions' code
+    directly, without Dynamo's call path around the ``tpu`` backend, so a
+    ``torch_tpu`` change can break it without breaking the default path. It
+    must give Qwen3.5 MTP's greedy tokens exactly as the option off does: one
+    request at a time, the two engines run the same programs on the same
+    batches."""
+    prompts = get_mtp_test_prompts()
+    kwargs = {
+        "max_model_len": 256,
+        "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
+        "max_num_seqs": 1,
+        "tensor_parallel_size": _get_tensor_parallel_size(),
+        "async_scheduling": True,
+        **QWEN35_KWARGS,
+    }
+    armed = {
+        **kwargs,
+        "additional_config": {"tpu_compile": {"fast_compiled_call": True}},
+    }
+    speculative_config = _qwen35_mtp_speculative_config(num_speculative_tokens=2)
+    results = {}
+    with monkeypatch.context() as mp:
+        # collective_rpc ships a Python function to the TPU workers.
+        mp.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+        for arm, engine_kwargs in (("off", kwargs), ("on", armed)):
+            with _engine(QWEN35_MTP_MODEL, speculative_config, engine_kwargs) as engine:
+                # The warm-up already dispatches directly; count generation only.
+                before = engine.collective_rpc(_direct_calls)
+                outputs = engine.generate_outputs(prompts, sampling_config)
+                after = engine.collective_rpc(_direct_calls)
+                results[arm] = (
+                    [list(output.outputs[0].token_ids) for output in outputs],
+                    [b - a for a, b in zip(before, after, strict=True)],
+                )
+    off_tokens, off_direct = results["off"]
+    on_tokens, on_direct = results["on"]
+    assert on_tokens == off_tokens
+    assert all(n == 0 for n in off_direct), (
+        f"the default engine dispatched directly during generation (the tokens "
+        f"matched): {off_direct}"
+    )
+    # The option took effect while serving: every worker dispatched directly.
+    assert on_direct and all(n > 0 for n in on_direct), (
+        f"the armed engine did not dispatch directly during generation (the tokens "
+        f"matched): {on_direct}"
     )
 
 
@@ -1959,9 +2064,10 @@ def _pick_free_port() -> int:
 class _ServedEngine:
     """Engine behind an out-of-process `vllm serve`."""
 
-    def __init__(self, base: str, model_name: str):
+    def __init__(self, base: str, model_name: str, log_path: str):
         self._base = base
         self._model = model_name
+        self.log_path = log_path
 
     def generate(
         self, prompts: list[str], sampling_config: SamplingParams
@@ -1998,6 +2104,36 @@ class _ServedEngine:
 
         with ThreadPoolExecutor(max_workers=DP_CONCURRENCY) as pool:
             return list(pool.map(one, prompts))
+
+    def prompt_top1_logprobs(self, prompt: str) -> list[tuple[int, float]]:
+        """(top-1 token id, its logprob) at each prompt position after the first."""
+        payload = json.dumps(
+            {
+                "model": self._model,
+                "prompt": prompt,
+                "max_tokens": 1,
+                "temperature": 0,
+                "prompt_logprobs": 1,
+            }
+        ).encode()
+        request = urllib.request.Request(
+            f"{self._base}/v1/completions",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=DP_REQUEST_TIMEOUT_S) as response:
+            body = json.loads(response.read().decode())
+        rows = []
+        # The first position has no context and comes back as None.
+        for entry in body["choices"][0]["prompt_logprobs"][1:]:
+            token_id, top1 = next(
+                (token_id, value)
+                for token_id, value in entry.items()
+                if value["rank"] == 1
+            )
+            rows.append((int(token_id), float(top1["logprob"])))
+        return rows
 
     def spec_counters(self) -> tuple[float, float, dict[str, float]]:
         """Sum the counters, keeping the per-engine draft breakdown.
@@ -2075,8 +2211,10 @@ def _stop_server(server: subprocess.Popen) -> None:
 
 def _start_server(
     model_name: str, speculative_config: dict | None, kwargs: dict
-) -> tuple[subprocess.Popen, str]:
-    """Launch `vllm serve` and wait for /health; return the server and its URL.
+) -> tuple[subprocess.Popen, str, str]:
+    """Launch `vllm serve` and wait for /health.
+
+    Returns the server, its URL and the path of its log.
 
     A server that fails to come up is stopped before the error is raised.
     """
@@ -2152,7 +2290,7 @@ def _start_server(
         _stop_server(server)
         raise
     print(f"vllm serve ready at {base}; log: {log.name}")
-    return server, base
+    return server, base, log.name
 
 
 @contextlib.contextmanager
@@ -2161,7 +2299,9 @@ def _serve(model_name: str, speculative_config: dict | None, kwargs: dict):
     attempt = 1
     while True:
         try:
-            server, base = _start_server(model_name, speculative_config, kwargs)
+            server, base, log_path = _start_server(
+                model_name, speculative_config, kwargs
+            )
             break
         except _ServeStartupError as e:
             if not e.retryable or attempt == DP_SERVER_START_ATTEMPTS:
@@ -2169,7 +2309,7 @@ def _serve(model_name: str, speculative_config: dict | None, kwargs: dict):
             print(f"vllm serve attempt {attempt} hit the TPU init race:\n{e}")
             attempt += 1
     try:
-        yield _ServedEngine(base, model_name)
+        yield _ServedEngine(base, model_name, log_path)
     finally:
         _stop_server(server)
 
@@ -2273,6 +2413,90 @@ def test_qwen35_dflash_dp_performance_greedy(
         async_scheduling=False,
         extra_kwargs=_qwen35_dflash_dp_kwargs(),
     )
+
+
+# Sequence-parallel MoE with the collection chunked, against the same engine
+# unchunked. tp=8 with expert parallelism is the geometry the chunk pipeline
+# runs over the EP group.
+SP_MOE_TP_SIZE = 8
+SP_MOE_CHUNK_SIZE = 256
+SP_MOE_PIPELINE_LOG = "MoE multi-chunk pipeline branch active: group=EP"
+
+
+def _sp_moe_prompt(num_items: int) -> str:
+    items = " ".join(f"Item {i} has value {i * 7 % 101}." for i in range(num_items))
+    return items + " The largest value above is"
+
+
+def _sp_moe_prompt_logprobs(
+    monkeypatch: pytest.MonkeyPatch, chunk_size: int, prompts: list[str]
+) -> tuple[list[list[tuple[int, float]]], str]:
+    """Top-1 prompt logprobs of each prompt, and the server log."""
+    kwargs = {
+        **QWEN35_KWARGS,
+        "max_model_len": 2048,
+        "max_num_batched_tokens": 1024,
+        # One sequence per step, so a difference is the chunking and not the
+        # batch a request happened to share.
+        "max_num_seqs": 1,
+        "tensor_parallel_size": SP_MOE_TP_SIZE,
+        "enable_expert_parallel": True,
+        "kv_cache_dtype": "fp8",
+    }
+    with monkeypatch.context() as mp:
+        # `vllm serve` reads these when it starts, so each chunk size gets its
+        # own server.
+        mp.setenv("TPU_MOE_SEQUENCE_PARALLEL", "1")
+        mp.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "1")
+        mp.setenv("TPU_MOE_COLLECTION_CHUNK_SIZE", str(chunk_size))
+        with _serve(QWEN35_MTP_DP_MODEL, _qwen35_mtp_speculative_config(), kwargs) as (
+            served
+        ):
+            rows = [served.prompt_top1_logprobs(prompt) for prompt in prompts]
+            return rows, _read_log(served.log_path)
+
+
+@pytest.mark.multichip
+@pytest.mark.timeout(3600)
+def test_qwen35_mtp_sequence_parallel_moe_chunked_prompt_logprobs(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Chunking the sequence-parallel MoE collection must not change the model.
+
+    Prompt logprobs are teacher-forced, so every position lines up between the
+    two servers. The short prompt pads to a 128-token step, which gathers 128
+    rows and stays in one chunk at either setting: its logprobs must be
+    identical. The long prompt pads to 1024 and runs in four chunks. Chunked
+    and unchunked MoE round differently there, by as much as sequence-parallel
+    and replicated MoE do: measured on 8 v7x chips, the top-1 logprob moved by
+    0.36 at most, by more than 0.125 at 4 of 585 positions, and the top-1
+    token changed at 1.
+    """
+    _require_chips_for_dp(1, SP_MOE_TP_SIZE)
+    prompts = [_sp_moe_prompt(12), _sp_moe_prompt(60)]
+
+    (ref_short, ref_long), ref_log = _sp_moe_prompt_logprobs(monkeypatch, 0, prompts)
+    (short, long), log = _sp_moe_prompt_logprobs(
+        monkeypatch, SP_MOE_CHUNK_SIZE, prompts
+    )
+
+    assert SP_MOE_PIPELINE_LOG not in ref_log
+    assert SP_MOE_PIPELINE_LOG in log
+
+    assert 0 < len(short) <= SP_MOE_CHUNK_SIZE
+    assert short == ref_short
+
+    # More than 512 tokens, so the step pads to the 1024 bucket.
+    assert len(long) == len(ref_long) > 512
+    same_top1 = [
+        abs(lp - ref_lp)
+        for (token, lp), (ref_token, ref_lp) in zip(long, ref_long)
+        if token == ref_token
+    ]
+    assert len(same_top1) >= 0.98 * len(ref_long), (len(same_top1), len(ref_long))
+    assert max(same_top1) <= 0.75, max(same_top1)
+    within_one_step = sum(diff <= 0.125 for diff in same_top1)
+    assert within_one_step >= 0.97 * len(same_top1), (within_one_step, len(same_top1))
 
 
 # DeepSeek-V4-Flash ships its DSpark draft (three decoder layers, combiner,
