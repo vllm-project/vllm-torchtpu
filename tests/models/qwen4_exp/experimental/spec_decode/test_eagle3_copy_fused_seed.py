@@ -15,13 +15,19 @@
 
 `_async_seed_inputs_impl` / `_async_seed_inputs_compiled` (seed, input
 shift/scatter and loop-bucket gather pad in one program) against the separate
-seed, scatter and pad programs.
+seed, scatter and pad programs, and the proposer's async draft inputs (fused
+and unfused) against the shared `Eagle3Proposer`'s.
 """
 
+from types import SimpleNamespace
+
+import numpy as np
 import pytest
 import torch
 
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
+    make_chunk,
     make_proposer,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
@@ -158,3 +164,123 @@ def test_seed_override_matches_eager_overrides(rows):
     want = _async_draft_seed_eager(nt, num_draft, qsl, num_reqs, overrides)
     for a, b in zip(got, want):
         assert torch.equal(a, b)
+
+
+def _seed_runner(device, num_reqs: int) -> SimpleNamespace:
+    return SimpleNamespace(
+        input_batch=SimpleNamespace(req_ids=[f"r{i}" for i in range(num_reqs)]),
+        device=device,
+        # The last request in partial prefill seeds from its next prompt token.
+        requests={
+            f"r{num_reqs - 1}": SimpleNamespace(
+                num_computed_tokens=0, get_token_id=lambda _i: 777
+            )
+        },
+        num_tokens_paddings=[16, 32, 64, 128],
+        _dp_lockstep_enabled=lambda: False,
+        _pcp_enabled=False,
+        _mtp_enabled=True,
+        _mtp_prefill_only=False,
+    )
+
+
+def _seed_chunk(device, width: int):
+    """Three requests with K=3 verify spans (qsl [0, 4, 8, 12]) in a request
+    padding of `width`; the padded qsl and draft-count rows repeat the last."""
+    qsl = [0, 4, 8, 12] + [12] * (width - 3)
+    return make_chunk(
+        input_ids=torch.arange(100, 132, dtype=torch.int32, device=device),
+        position_ids=torch.arange(32, dtype=torch.int32, device=device),
+        query_start_loc_np=np.array(qsl[:4], dtype=np.int32),
+        start_index=0,
+        num_reqs=3,
+        device=device,
+        draft_lengths=torch.full((width,), 3, dtype=torch.int32, device=device),
+        attn_ctx=SimpleNamespace(
+            query_start_loc=torch.tensor(qsl, dtype=torch.int32, device=device)
+        ),
+    )
+
+
+def _prepare(proposer, chunk, next_tokens, discard):
+    return proposer._prepare_draft_inputs(
+        chunk,
+        sampled_token_ids=None,
+        discard_sampled_tokens_req_indices=discard,
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={"r2": 4}),
+        next_tokens_device=next_tokens,
+    )
+
+
+@pytest.mark.parametrize("width", [3, 4, 8])
+@pytest.mark.parametrize("discard", [[], [2]], ids=["sampled", "partial-prefill"])
+@pytest.mark.parametrize("fused", [True, False], ids=["fused", "unfused"])
+def test_async_seed_matches_the_shared_proposer(monkeypatch, width, discard, fused):
+    """The async draft inputs of this directory's proposer (the fused seed
+    program, or the separate seed + scatter + pad with
+    VLLM_TPU_DRAFT_SEED_FUSED off) equal the shared Eagle3Proposer's for the
+    same chunk: draft input ids, gather index and rejected counts.
+
+    The fused program runs uncompiled here (`_async_seed_inputs_impl`; the
+    tpu backend cannot trace CPU tensors, and the compiled program is checked
+    against it on TPU above), so its device gate is opened for CPU."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import (
+        eagle3 as folder,
+    )
+    from vllm_torchtpu.spec_decode import eagle3 as shared
+
+    set_features(
+        monkeypatch,
+        VLLM_TPU_DRAFT_SEED_FUSED=fused,
+        VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL=fused,
+        VLLM_TPU_DRAFT_SEED_EXTRAS=False,
+    )
+    fused_calls = []
+
+    def fused_program(*args, **kwargs):
+        fused_calls.append(args)
+        return folder._async_seed_inputs_impl(*args, **kwargs)
+
+    monkeypatch.setattr(folder, "_async_seed_inputs_compiled", fused_program)
+    monkeypatch.setattr(
+        folder,
+        "_use_fused_async_draft_seed",
+        lambda nt, overrides: bool(
+            folder.VLLM_TPU_FUSED_ASYNC_DRAFT_SEED
+            and folder.plan.value("VLLM_TPU_DRAFT_SEED_FUSED")
+            and not overrides
+        ),
+    )
+    # The shared proposer's seed scatter is a tpu_compile program; run its
+    # body (the folder's `_draft_seed_input_ids_impl` is the same function).
+    monkeypatch.setattr(
+        shared.Eagle3Proposer,
+        "_draft_seed_input_ids",
+        lambda self, ids, lti, nti: folder.Eagle3Proposer._draft_seed_input_ids_impl(
+            self, ids, lti, nti
+        ),
+    )
+    device = torch.device("cpu")
+    # Request 0 accepts 2 of 3 drafts, request 1 none, request 2 all three;
+    # padding rows carry no valid token.
+    next_tokens = torch.full((width, 4), -1, dtype=torch.int32)
+    next_tokens[0, :3] = torch.tensor([91, 92, 201])
+    next_tokens[1, :1] = 202
+    next_tokens[2, :4] = torch.tensor([93, 94, 95, 203])
+
+    got = []
+    for cls in (folder.Eagle3Proposer, shared.Eagle3Proposer):
+        proposer = cls(_seed_runner(device, 3), make_proposer().vllm_config)
+        got.append(_prepare(proposer, _seed_chunk(device, width), next_tokens, discard))
+
+    assert len(fused_calls) == int(fused)
+    (ids, pos, gather, rejected), (ref_ids, ref_pos, ref_gather, ref_rejected) = got
+    assert torch.equal(ids, ref_ids)
+    assert torch.equal(pos, ref_pos)
+    assert torch.equal(gather, ref_gather)
+    assert torch.equal(rejected, ref_rejected)
+    # The seeds land where the accepted prefixes end: the bonus tokens, or the
+    # partial-prefill request's next prompt token.
+    assert ids[[2, 4, 11]].tolist() == [201, 202, 777 if discard else 203]
+    assert rejected[:3].tolist() == [1, 3, 0]
