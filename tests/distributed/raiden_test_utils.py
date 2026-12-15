@@ -166,40 +166,38 @@ def dsv4_kv_cache_groups():
     them.
     """
     import torch
-    from vllm.v1.kv_cache_interface import (
-        KVCacheGroupSpec,
-        MLAAttentionSpec,
-        SlidingWindowMLASpec,
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        SlidingWindowManager,
     )
+    from vllm.v1.kv_cache_interface import KVCacheGroup, MLAAttentionSpec
 
     def mla(head_size):
-        return MLAAttentionSpec(
-            block_size=DSV4_CSA_BLOCK_TOKENS,
-            num_kv_heads=1,
-            head_size=head_size,
-            dtype=torch.uint8,
-            tokens_per_state=DSV4_CSA_COMPRESS_RATIO,
-            model_version="deepseek_v4",
+        return FullAttentionManager.layer_config(
+            MLAAttentionSpec(
+                block_size=DSV4_CSA_BLOCK_TOKENS,
+                num_kv_heads=1,
+                head_size=head_size,
+                dtype=torch.uint8,
+                tokens_per_state=DSV4_CSA_COMPRESS_RATIO,
+                model_version="deepseek_v4",
+            )
         )
 
+    swa = SlidingWindowManager.layer_config(
+        MLAAttentionSpec(
+            block_size=DSV4_SWA_BLOCK_TOKENS,
+            num_kv_heads=1,
+            head_size=1024,
+            dtype=torch.uint8,
+            model_version="deepseek_v4",
+        ),
+        sliding_window=512,
+    )
     return [
-        KVCacheGroupSpec(
-            layer_names=["model.layers.0.self_attn"], kv_cache_spec=mla(1024)
-        ),
-        KVCacheGroupSpec(
-            layer_names=["model.layers.0.self_attn.indexer"], kv_cache_spec=mla(256)
-        ),
-        KVCacheGroupSpec(
-            layer_names=["model.layers.1.self_attn"],
-            kv_cache_spec=SlidingWindowMLASpec(
-                block_size=DSV4_SWA_BLOCK_TOKENS,
-                num_kv_heads=1,
-                head_size=1024,
-                dtype=torch.uint8,
-                sliding_window=512,
-                model_version="deepseek_v4",
-            ),
-        ),
+        KVCacheGroup.from_layers({"model.layers.0.self_attn": mla(1024)}),
+        KVCacheGroup.from_layers({"model.layers.0.self_attn.indexer": mla(256)}),
+        KVCacheGroup.from_layers({"model.layers.1.self_attn": swa}),
     ]
 
 

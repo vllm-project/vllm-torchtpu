@@ -226,10 +226,10 @@ def test_attention_constructs_tpu_swa_cache(monkeypatch, request, compress_ratio
     assert (
         config.compilation_config.static_forward_context[f"{prefix}.swa_cache"] is cache
     )
-    spec = cache.get_kv_cache_spec(config)
-    assert spec.block_size == 128
-    assert spec.sliding_window == 128
-    assert spec.dtype == torch.uint8
+    layer_config = cache.get_kv_cache_config(config)
+    assert layer_config.spec.block_size == 128
+    assert layer_config.manager_config.params.sliding_window == 128
+    assert layer_config.spec.dtype == torch.uint8
 
 
 def test_attention_converts_rope_caches_when_in_graph_enabled(monkeypatch, request):

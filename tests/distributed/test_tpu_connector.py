@@ -35,10 +35,15 @@ import torch
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
+    KVCacheLayerConfig,
     MambaSpec,
 )
 from vllm.v1.request import RequestStatus
@@ -96,20 +101,26 @@ def _with_overrides(params: dict[str, Any], overrides: dict[str, Any]):
     return {key: value for key, value in params.items() if value is not _MISSING}
 
 
+def _kv_cache_group(
+    layer_names: list[str], layer_config: KVCacheLayerConfig
+) -> KVCacheGroup:
+    return KVCacheGroup.from_layers({name: layer_config for name in layer_names})
+
+
+def _fa_layer_config(**kwargs: Any) -> KVCacheLayerConfig:
+    return FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16, **kwargs
+        )
+    )
+
+
 def _make_test_kv_cache_config() -> KVCacheConfig:
     return KVCacheConfig(
         num_blocks=0,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=["model.layers.0.self_attn"],
-                kv_cache_spec=FullAttentionSpec(
-                    block_size=16,
-                    num_kv_heads=1,
-                    head_size=8,
-                    dtype=torch.bfloat16,
-                ),
-            )
+            _kv_cache_group(["model.layers.0.self_attn"], _fa_layer_config())
         ],
     )
 
@@ -119,22 +130,12 @@ def _make_stage3_hybrid_kv_cache_config(
     fa_group_index: int = 2,
     num_speculative_blocks: int = 0,
 ) -> KVCacheConfig:
-    fa_group = KVCacheGroupSpec(
-        layer_names=["model.layers.2.self_attn"],
-        kv_cache_spec=FullAttentionSpec(
-            block_size=16,
-            num_kv_heads=1,
-            head_size=8,
-            dtype=torch.bfloat16,
-        ),
-    )
+    fa_group = _kv_cache_group(["model.layers.2.self_attn"], _fa_layer_config())
     mamba_groups = [
-        KVCacheGroupSpec(
-            layer_names=[f"model.layers.{index}.linear_attn"],
-            kv_cache_spec=MambaSpec(
-                block_size=16,
-                shapes=((1,),),
-                dtypes=(torch.bfloat16,),
+        _kv_cache_group(
+            [f"model.layers.{index}.linear_attn"],
+            MambaManager.layer_config(
+                MambaSpec(block_size=16, shapes=((1,),), dtypes=(torch.bfloat16,)),
                 num_speculative_blocks=num_speculative_blocks,
             ),
         )
@@ -157,7 +158,7 @@ def _mamba_only_groups():
     return [
         group
         for group in hybrid.kv_cache_groups
-        if isinstance(group.kv_cache_spec, MambaSpec)
+        if group.manager_config.manager_cls is MambaManager
     ]
 
 
@@ -2132,30 +2133,32 @@ def _synthetic_qwen35_unified_pool_materialization(*, tp_size: int, pcp_size: in
             gdn_name = gdn_names[group_ordinal * len(fa_names) + pool_index]
             named[gdn_name] = [pool]
 
-    fa_spec = FullAttentionSpec(
-        block_size=manager_block_tokens,
-        num_kv_heads=fa_kv_heads,
-        head_size=4,
-        dtype=torch.uint8,
-        page_size_padded=manager_page_bytes,
-    )
-    mamba_specs = [
-        MambaSpec(
+    fa_config = FullAttentionManager.layer_config(
+        AttentionSpec(
             block_size=manager_block_tokens,
-            shapes=((3, conv_dim), (value_heads, 2, 2)),
-            dtypes=(torch.bfloat16, torch.float32),
+            num_kv_heads=fa_kv_heads,
+            head_size=4,
+            dtype=torch.uint8,
             page_size_padded=manager_page_bytes,
+        )
+    )
+    mamba_configs = [
+        MambaManager.layer_config(
+            MambaSpec(
+                block_size=manager_block_tokens,
+                shapes=((3, conv_dim), (value_heads, 2, 2)),
+                dtypes=(torch.bfloat16, torch.float32),
+                page_size_padded=manager_page_bytes,
+            )
         )
         for _ in range(3)
     ]
     groups = (
-        KVCacheGroupSpec(layer_names=fa_names, kv_cache_spec=fa_spec),
+        _kv_cache_group(fa_names, fa_config),
         *(
-            KVCacheGroupSpec(
-                layer_names=gdn_names[
-                    index * len(fa_names) : (index + 1) * len(fa_names)
-                ],
-                kv_cache_spec=mamba_specs[index],
+            _kv_cache_group(
+                gdn_names[index * len(fa_names) : (index + 1) * len(fa_names)],
+                mamba_configs[index],
             )
             for index in range(3)
         ),

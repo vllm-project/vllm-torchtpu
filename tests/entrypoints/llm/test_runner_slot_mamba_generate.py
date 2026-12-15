@@ -16,7 +16,7 @@
 Kimi-Linear, cut to four layers (three KDA, one MLA), serves on the
 compact-mamba layout (``TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0``, prefix caching
 off) twice: with the default ``TPU_SKIP_MAMBA_SCHEDULER_BLOCKS=1`` its KDA
-groups must be RunnerSlotMambaSpec, and with ``0`` the stock MambaSpec. The
+groups must use RunnerSlotMambaManager, and with ``0`` the stock MambaManager. The
 runner indexes KDA state by its own slot ids either way, so both runs must
 produce the same greedy tokens.
 
@@ -40,13 +40,13 @@ MAX_TOKENS = 8
 
 
 def _mamba_group_specs(worker) -> list[tuple[str, str]]:
-    """(spec class, mamba type) of every layer in a mamba KV cache group."""
-    from vllm.v1.kv_cache_interface import MambaSpec, iter_layer_specs
+    """(manager class, mamba type) of every layer in a mamba KV cache group."""
+    from vllm.v1.kv_cache_interface import MambaSpec
 
     return [
-        (type(spec).__name__, spec.mamba_type.name)
+        (group.manager_config.manager_cls.__name__, spec.mamba_type.name)
         for group in worker.model_runner.kv_cache_config.kv_cache_groups
-        for spec in iter_layer_specs(group.kv_cache_spec)
+        for spec in group.kv_cache_specs.values()
         if isinstance(spec, MambaSpec)
     ]
 
@@ -103,8 +103,8 @@ def test_kda_groups_skip_scheduler_blocks_same_tokens(monkeypatch):
     (stock_specs,) = stock_specs
     # Three KDA layers, all reporting LINEAR.
     assert len(slot_specs) == 3
-    assert slot_specs == [("RunnerSlotMambaSpec", "LINEAR")] * 3
-    assert stock_specs == [("MambaSpec", "LINEAR")] * 3
+    assert slot_specs == [("RunnerSlotMambaManager", "LINEAR")] * 3
+    assert stock_specs == [("MambaManager", "LINEAR")] * 3
 
     assert len(slot_tokens) == NUM_PROMPTS
     assert all(len(t) == MAX_TOKENS for t in slot_tokens)
