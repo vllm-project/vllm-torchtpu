@@ -22,6 +22,7 @@ import types
 from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
 import pytest
 import torch
 import torch.fx as fx
@@ -226,3 +227,24 @@ def test_export_fx_to_mlir_text():
         text = cpu_aot_compiler.export_fx_to_mlir_text(gm, [torch.zeros(2, 2)])
     assert called == {"build_mlir_module": True, "num_inputs": 1}
     assert text == "module @main {}"
+
+
+def test_compute_replica_groups_from_mesh():
+    g1 = cpu_aot_compiler._compute_replica_groups_from_mesh([("d", 8)], ["d"])
+    assert g1.dtype == np.int64
+    assert g1.tolist() == [[0, 1, 2, 3, 4, 5, 6, 7]]
+
+    g2 = cpu_aot_compiler._compute_replica_groups_from_mesh(
+        [("dp", 2), ("tp", 4)], ["tp"]
+    )
+    assert g2.tolist() == [[0, 1, 2, 3], [4, 5, 6, 7]]
+
+    g3 = cpu_aot_compiler._compute_replica_groups_from_mesh(
+        [("dp", 2), ("tp", 4)], ["dp"]
+    )
+    assert g3.tolist() == [[0, 4], [1, 5], [2, 6], [3, 7]]
+
+
+def test_parse_sdy_mesh_axes():
+    s = 'sdy.mesh @mesh = <["dp"=2, "tp"=4]> {stablehlo.mesh = ...}'
+    assert cpu_aot_compiler._parse_sdy_mesh_axes(s) == [("dp", 2), ("tp", 4)]

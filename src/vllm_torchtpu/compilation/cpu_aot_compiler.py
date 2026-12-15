@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 import fcntl
 import gc
 import hashlib
@@ -59,6 +60,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 import numpy as np
+import torch
 import torch.fx as fx
 
 from vllm_torchtpu import envs
@@ -94,6 +96,10 @@ _ACCELERATOR_SPECS: tuple[tuple[str, tuple[str, int, int, str]], ...] = (
     ("v4", ("TPU v4", 2, 2, "v4")),
 )
 
+# Cache of deserialized + unwrapped custom kernel MLIR keyed by (name, fingerprint).
+_KERNEL_RAW_CACHE: dict[tuple[str, str], bytes | str] = {}
+_KERNEL_LOCAL_MLIR_CACHE: dict[tuple[str, str], str] = {}
+_KERNEL_CACHE_LOCK = threading.Lock()
 _TOPOLOGY_CACHE: dict[tuple[str, tuple[int, ...]], Any] = {}
 _TOPOLOGY_LOCK = threading.Lock()
 _TPU_INFO_SHIM_SPEC: tuple[str, int] | None = None
@@ -609,6 +615,525 @@ def export_fx_to_mlir_text(
     if exported_mlir is not None and exported_mlir.module is not None:
         return exported_mlir.serialize_text()
     return ""
+
+
+# ---------------------------------------------------------------------------
+# MLIR deserialization, Shardy global->local unwrapping, and module stitching
+# ---------------------------------------------------------------------------
+
+
+def _parse_jax_mlir_module(serialized_or_text: bytes | str, ctx: Any) -> Any:
+    """Parse ``lowered.mlir_module_serialized`` (portable bytecode) or MLIR text."""
+    from jaxlib.mlir import ir
+
+    if isinstance(serialized_or_text, str):
+        return ir.Module.parse(serialized_or_text, context=ctx)
+    if serialized_or_text.startswith(b"ML\xefR"):
+        from jaxlib import _jax as xc
+
+        return xc.mlir.deserialize_portable_artifact(serialized_or_text)
+    return ir.Module.parse(serialized_or_text.decode("utf-8"), context=ctx)
+
+
+def _parse_sdy_mesh_axes(mesh_op_str: str) -> list[tuple[str, int]]:
+    match = re.search(r"<\[([^\]]*)\]>", mesh_op_str)
+    if not match:
+        return []
+    return [
+        (m.group(1), int(m.group(2)))
+        for m in re.finditer(r'"([^"]+)"\s*=\s*(\d+)', match.group(1))
+    ]
+
+
+def _compute_replica_groups_from_mesh(
+    mesh_axes: Sequence[tuple[str, int]],
+    collective_axis_names: Sequence[str],
+) -> np.ndarray:
+    """Expand ``replica_group_mesh_axes`` into a 2-D int64 device-id matrix."""
+    shape = [sz for _, sz in mesh_axes]
+    total = int(np.prod(shape)) if shape else 1
+    grid = np.arange(total, dtype=np.int64).reshape(shape)
+    ax_set = set(collective_axis_names)
+    ax_idx = [i for i, (an, _) in enumerate(mesh_axes) if an in ax_set]
+    other_idx = [i for i in range(len(shape)) if i not in ax_idx]
+    perm = other_idx + ax_idx
+    trans = np.transpose(grid, perm)
+    group_size = int(np.prod([shape[i] for i in ax_idx])) if ax_idx else 1
+    return np.ascontiguousarray(trans.reshape(-1, group_size), dtype=np.int64)
+
+
+def _strip_sharding_and_entry_attrs(func_op: Any, *, strip_donation: bool) -> None:
+    """Remove sharding and optionally donation attrs from a ``func.func``."""
+    from jaxlib.mlir import ir
+
+    blocked_prefixes = ("sdy.", "mhlo.")
+    blocked_exact = {"jax.result_info"}
+    if strip_donation:
+        blocked_exact.update({"tf.aliasing_output", "jax.buffer_donor"})
+
+    def _clean_dict_array(attr_name: str) -> None:
+        if attr_name not in func_op.attributes:
+            return
+        cleaned = []
+        for d in func_op.attributes[attr_name]:
+            kept = {
+                a.name: a.attr
+                for a in d
+                if not a.name.startswith(blocked_prefixes)
+                and a.name not in blocked_exact
+            }
+            cleaned.append(ir.DictAttr.get(kept))
+        func_op.attributes[attr_name] = ir.ArrayAttr.get(cleaned)
+
+    _clean_dict_array("arg_attrs")
+    _clean_dict_array("res_attrs")
+
+
+def _rewrite_ops_for_local_stablehlo(
+    op: Any,
+    meshes: Mapping[str, list[tuple[str, int]]],
+) -> None:
+    """Rewrite ``replica_group_mesh_axes`` to dense int64 and strip ``sdy.*``."""
+    from jaxlib.mlir import ir
+
+    if "replica_groups" in op.attributes:
+        rg_str = str(op.attributes["replica_groups"])
+        if "replica_group_mesh_axes" in rg_str:
+            mm = re.search(r"mesh\s*=\s*@([^\s,>]+)", rg_str)
+            if mm is None:
+                raise ValueError(f"Could not parse mesh name from {rg_str}")
+            m_name = mm.group(1)
+            ax_names = re.findall(r'name\s*=\s*"([^"]+)"', rg_str)
+            groups = _compute_replica_groups_from_mesh(meshes[m_name], ax_names)
+            op.attributes["replica_groups"] = ir.DenseElementsAttr.get(groups)
+
+    for attr_name in ("sdy.sharding", "sdy.sharding_rule", "mhlo.sharding"):
+        if attr_name in op.attributes:
+            del op.attributes[attr_name]
+
+    for reg in op.regions:
+        for blk in reg.blocks:
+            for child in blk.operations:
+                _rewrite_ops_for_local_stablehlo(child, meshes)
+
+
+def unwrap_sdy_to_local_in_place(mod: Any) -> None:
+    """Convert a global-view JAX MLIR module into local-view StableHLO in place.
+
+    Mirrors ``torch_tpu/csrc/ops/custom_kernels.cc:PartitionGlobalToLocal`` for
+    ``shard_map`` / ``sdy.manual_computation`` kernels without needing PJRT:
+    - Propagates local tensor shapes across pre-/post-``sdy.manual_computation``
+      elementwise ops (e.g. ``gating.astype(jnp.float32)``).
+    - Inlines ``sdy.manual_computation`` body ops directly into ``@main``.
+    - Rewrites ``#stablehlo.replica_group_mesh_axes`` to explicit dense
+      ``replica_groups`` matrices.
+    - Strips ``sdy.mesh`` ops and all ``sdy.*``/``mhlo.*`` sharding attributes.
+    """
+    from jaxlib.mlir import ir
+
+    meshes: dict[str, list[tuple[str, int]]] = {}
+    mesh_ops: list[Any] = []
+    for op in list(mod.body.operations):
+        if op.operation.name == "sdy.mesh":
+            mesh_ops.append(op)
+            sym = ir.StringAttr(op.attributes["sym_name"]).value
+            meshes[sym] = _parse_sdy_mesh_axes(str(op))
+
+    main_op = None
+    for op in mod.body.operations:
+        if (
+            op.operation.name == "func.func"
+            and ir.StringAttr(op.attributes["sym_name"]).value == "main"
+        ):
+            main_op = op
+            break
+
+    if main_op is not None:
+        block = main_op.regions[0].blocks[0]
+        mc_ops = [
+            op
+            for op in block.operations
+            if op.operation.name == "sdy.manual_computation"
+        ]
+        if mc_ops:
+            val_local_type: dict[Any, Any] = {}
+            for mc in mc_ops:
+                mc_block = mc.regions[0].blocks[0]
+                for oper, barg in zip(mc.operands, mc_block.arguments):
+                    val_local_type[oper] = barg.type
+                mc_ret = list(mc_block.operations)[-1]
+                for mc_res, ret_val in zip(mc.results, mc_ret.operands):
+                    val_local_type[mc_res] = ret_val.type
+
+            non_mc_ops = [
+                op
+                for op in block.operations
+                if op.operation.name not in ("sdy.manual_computation", "func.return")
+            ]
+
+            # Backward pass: propagate local shapes to pre-mc ops & args.
+            for op in reversed(non_mc_ops):
+                if len(op.results) == 1 and op.results[0] in val_local_type:
+                    res_lt = ir.RankedTensorType(val_local_type[op.results[0]])
+                    for oper in op.operands:
+                        if oper not in val_local_type and isinstance(
+                            oper.type, ir.RankedTensorType
+                        ):
+                            orig_t = ir.RankedTensorType(oper.type)
+                            if len(orig_t.shape) == len(res_lt.shape):
+                                val_local_type[oper] = ir.RankedTensorType.get(
+                                    res_lt.shape, orig_t.element_type
+                                )
+
+            # Forward pass: propagate local shapes through post-manual_computation ops.
+            for op in non_mc_ops:
+                if len(op.results) == 1 and op.results[0] not in val_local_type:
+                    in_lts = [
+                        val_local_type[oper]
+                        for oper in op.operands
+                        if oper in val_local_type
+                    ]
+                    if in_lts and isinstance(op.results[0].type, ir.RankedTensorType):
+                        in_lt = ir.RankedTensorType(in_lts[0])
+                        orig_r = ir.RankedTensorType(op.results[0].type)
+                        if len(orig_r.shape) == len(in_lt.shape):
+                            val_local_type[op.results[0]] = ir.RankedTensorType.get(
+                                in_lt.shape, orig_r.element_type
+                            )
+
+            # Update @main arg types and non-mc op result types.
+            new_in_types = []
+            for arg in block.arguments:
+                lt = val_local_type.get(arg, arg.type)
+                arg.set_type(lt)
+                new_in_types.append(lt)
+            for op in non_mc_ops:
+                if op.operation.name == "sdy.sharding_constraint":
+                    op.results[0].replace_all_uses_with(op.operands[0])
+                    op.erase()
+                    continue
+                for r in op.results:
+                    if r in val_local_type:
+                        r.set_type(val_local_type[r])
+
+            # Inline each sdy.manual_computation body.
+            for mc in mc_ops:
+                mc_block = mc.regions[0].blocks[0]
+                mc_ret = list(mc_block.operations)[-1]
+                if mc_ret.operation.name != "sdy.return":
+                    raise RuntimeError(
+                        f"Expected sdy.return terminator, got {mc_ret.operation.name}"
+                    )
+                for oper, barg in zip(mc.operands, mc_block.arguments):
+                    barg.replace_all_uses_with(oper)
+                for inner_op in list(mc_block.operations)[:-1]:
+                    inner_op.move_before(mc)
+                for mc_res, ret_val in zip(mc.results, mc_ret.operands):
+                    mc_res.replace_all_uses_with(ret_val)
+                mc.erase()
+
+            ret_op = list(block.operations)[-1]
+            new_out_types = [v.type for v in ret_op.operands]
+            main_op.attributes["function_type"] = ir.TypeAttr.get(
+                ir.FunctionType.get(new_in_types, new_out_types)
+            )
+
+        _strip_sharding_and_entry_attrs(main_op, strip_donation=False)
+
+    for op in mod.body.operations:
+        _rewrite_ops_for_local_stablehlo(op, meshes)
+
+    for mop in mesh_ops:
+        mop.erase()
+
+    for attr_name in (
+        "mhlo.spmd_parameters_shardings",
+        "mhlo.spmd_output_sharding",
+    ):
+        if attr_name in mod.operation.attributes:
+            del mod.operation.attributes[attr_name]
+
+    mod.operation.verify()
+
+
+def _get_local_kernel_mlir(name: str, kernel_key: str) -> str:
+    """Return cached local-view StableHLO text for a registered ``@jax_op``."""
+    cache_key = (name, kernel_key)
+    with _KERNEL_CACHE_LOCK:
+        cached = _KERNEL_LOCAL_MLIR_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        raw = _KERNEL_RAW_CACHE.get(cache_key)
+    if raw is None:
+        raise KeyError(
+            f"Custom kernel ({name!r}, {kernel_key!r}) was not captured in "
+            "CPU AOT kernel registry"
+        )
+    import jax
+    from jaxlib.mlir import ir
+
+    with jax.interpreters.mlir.make_ir_context() as ctx, ir.Location.unknown():
+        mod = _parse_jax_mlir_module(raw, ctx)
+        unwrap_sdy_to_local_in_place(mod)
+        local_text = mod.operation.get_asm(enable_debug_info=False)
+    with _KERNEL_CACHE_LOCK:
+        _KERNEL_LOCAL_MLIR_CACHE[cache_key] = local_text
+    return local_text
+
+
+def _sanitize_sym(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", name)
+    if not cleaned or cleaned[0].isdigit():
+        cleaned = f"fn_{cleaned}"
+    return cleaned
+
+
+def _alloc_unique_sym(base: str, used: set[str]) -> str:
+    cand = _sanitize_sym(base)
+    if cand not in used:
+        used.add(cand)
+        return cand
+    i = 0
+    while f"{cand}_{i}" in used:
+        i += 1
+    final = f"{cand}_{i}"
+    used.add(final)
+    return final
+
+
+def _import_sub_module_funcs(
+    sub_mod: Any,
+    target_mod: Any,
+    *,
+    entry_sym_hint: str,
+    used_symbols: set[str],
+) -> tuple[str, list[Any], list[Any]]:
+    """Move functions from ``sub_mod`` into ``target_mod`` with unique names.
+
+    Returns ``(entry_sym_name, entry_input_types, entry_result_types)``.
+    """
+    from jaxlib.mlir import ir
+
+    funcs = [op for op in sub_mod.body.operations if op.operation.name == "func.func"]
+    if not funcs:
+        raise ValueError(f"Sub-module for {entry_sym_hint!r} contains no func.func ops")
+
+    entry_fn = None
+    if len(funcs) == 1:
+        entry_fn = funcs[0]
+    else:
+        for fn in funcs:
+            if ir.StringAttr(fn.attributes["sym_name"]).value == "main":
+                entry_fn = fn
+                break
+    if entry_fn is None:
+        raise ValueError(
+            f"Multi-function sub-module for {entry_sym_hint!r} has no @main"
+        )
+
+    entry_sym = _alloc_unique_sym(entry_sym_hint, used_symbols)
+    rename_pairs: list[tuple[Any, str, str]] = []
+    for fn in funcs:
+        old_name = ir.StringAttr(fn.attributes["sym_name"]).value
+        if fn == entry_fn:
+            new_name = entry_sym
+        else:
+            new_name = _alloc_unique_sym(f"{entry_sym}__{old_name}", used_symbols)
+        rename_pairs.append((fn, old_name, new_name))
+
+    # First rename to temporary collision-free names inside sub_mod if any
+    # target name happens to match another function's old name in sub_mod.
+    old_names = {old for _, old, _ in rename_pairs}
+    for idx, (fn, old_name, new_name) in enumerate(rename_pairs):
+        if old_name == new_name:
+            continue
+        if new_name in old_names:
+            tmp_name = f"__tmp_rename_{idx}_{new_name}"
+            ir.SymbolTable.replace_all_symbol_uses(
+                old_name, tmp_name, sub_mod.operation
+            )
+            fn.attributes["sym_name"] = ir.StringAttr.get(tmp_name)
+            rename_pairs[idx] = (fn, tmp_name, new_name)
+
+    for fn, old_name, new_name in rename_pairs:
+        if old_name != new_name:
+            ir.SymbolTable.replace_all_symbol_uses(
+                old_name, new_name, sub_mod.operation
+            )
+            fn.attributes["sym_name"] = ir.StringAttr.get(new_name)
+
+    entry_ftype = ir.FunctionType(
+        ir.TypeAttr(entry_fn.attributes["function_type"]).value
+    )
+    entry_inputs = list(entry_ftype.inputs)
+    entry_results = list(entry_ftype.results)
+
+    # Move all functions into target_mod as private helpers, stripping entry-only attrs.
+    for fn, _, _ in rename_pairs:
+        _strip_sharding_and_entry_attrs(fn, strip_donation=True)
+        fn.attributes["sym_visibility"] = ir.StringAttr.get("private")
+        fn.operation.detach_from_parent()
+        target_mod.body.append(fn.operation)
+
+    return entry_sym, entry_inputs, entry_results
+
+
+@dataclasses.dataclass
+class _StitchedCallStep:
+    """One function call inside the stitched ``@main``."""
+
+    kind: str  # "seg" or "jax_op"
+    mlir_text: str
+    dedup_key: tuple[str, str] | None  # None for segments, (name, fp) for jax_ops
+    sym_hint: str
+    input_ids: list[int]
+    output_ids: list[int]
+
+
+def _torch_dtype_to_mlir_elem_type(dtype: torch.dtype) -> Any:
+    from jaxlib.mlir import ir
+
+    mapping = {
+        torch.float32: lambda: ir.F32Type.get(),
+        torch.float64: lambda: ir.F64Type.get(),
+        torch.float16: lambda: ir.F16Type.get(),
+        torch.bfloat16: lambda: ir.BF16Type.get(),
+        torch.float8_e4m3fn: lambda: ir.Float8E4M3FNType.get(),
+        torch.float8_e4m3fnuz: lambda: ir.Float8E4M3FNUZType.get(),
+        torch.float8_e5m2: lambda: ir.Float8E5M2Type.get(),
+        torch.float8_e5m2fnuz: lambda: ir.Float8E5M2FNUZType.get(),
+        torch.float8_e8m0fnu: lambda: ir.Type.parse("f8E8M0FNU"),
+        torch.float4_e2m1fn_x2: lambda: ir.Type.parse("f4E2M1FN"),
+        torch.bool: lambda: ir.IntegerType.get_signless(1),
+        torch.int8: lambda: ir.IntegerType.get_signless(8),
+        torch.int16: lambda: ir.IntegerType.get_signless(16),
+        torch.int32: lambda: ir.IntegerType.get_signless(32),
+        torch.int64: lambda: ir.IntegerType.get_signless(64),
+        torch.uint8: lambda: ir.IntegerType.get_unsigned(8),
+        torch.uint16: lambda: ir.IntegerType.get_unsigned(16),
+        torch.uint32: lambda: ir.IntegerType.get_unsigned(32),
+        torch.uint64: lambda: ir.IntegerType.get_unsigned(64),
+    }
+    factory = mapping.get(dtype)
+    if factory is None:
+        raise NotImplementedError(f"Unsupported torch dtype for MLIR: {dtype}")
+    return factory()
+
+
+def _torch_tensor_to_mlir_type(tensor: torch.Tensor) -> Any:
+    from jaxlib.mlir import ir
+
+    shape = list(tensor.shape)
+    if tensor.dtype == torch.float4_e2m1fn_x2 and shape:
+        shape[-1] *= 2
+    return ir.RankedTensorType.get(shape, _torch_dtype_to_mlir_elem_type(tensor.dtype))
+
+
+def stitch_mlir_modules(
+    *,
+    main_arg_tensors: Sequence[torch.Tensor],
+    steps: Sequence[_StitchedCallStep],
+    main_output_ids: Sequence[int],
+    donated_main_args: Sequence[int] = (),
+    module_name: str | None = None,
+) -> str:
+    """Stitch segments and deduplicated ``@jax_op`` modules into one MLIR module."""
+    import jax
+    from jaxlib.mlir import ir
+    from jaxlib.mlir.dialects import func as func_dialect
+
+    with jax.interpreters.mlir.make_ir_context() as ctx, ir.Location.unknown():
+        target_mod = ir.Module.create()
+        if module_name:
+            target_mod.operation.attributes["sym_name"] = ir.StringAttr.get(
+                _sanitize_sym(module_name)
+            )
+
+        used_symbols: set[str] = {"main"}
+        imported_by_key: dict[tuple[str, str], tuple[str, list[Any], list[Any]]] = {}
+        resolved_steps: list[
+            tuple[str, list[Any], list[Any], list[int], list[int]]
+        ] = []
+
+        for step in steps:
+            if step.dedup_key is not None and step.dedup_key in imported_by_key:
+                sym, in_tys, out_tys = imported_by_key[step.dedup_key]
+            else:
+                sub_mod = ir.Module.parse(step.mlir_text, context=ctx)
+                sym, in_tys, out_tys = _import_sub_module_funcs(
+                    sub_mod,
+                    target_mod,
+                    entry_sym_hint=step.sym_hint,
+                    used_symbols=used_symbols,
+                )
+                if step.dedup_key is not None:
+                    imported_by_key[step.dedup_key] = (sym, in_tys, out_tys)
+            resolved_steps.append(
+                (sym, in_tys, out_tys, step.input_ids, step.output_ids)
+            )
+
+        main_in_types = [_torch_tensor_to_mlir_type(t) for t in main_arg_tensors]
+
+        # Build @main with placeholder return type first, then finalize after body.
+        with ir.InsertionPoint(target_mod.body):
+            # Determine output types by simulating SSA value types across steps.
+            ssa_types: dict[int, Any] = {
+                idx: ty for idx, ty in enumerate(main_in_types)
+            }
+            for _sym, _in_tys, out_tys, _in_ids, out_ids in resolved_steps:
+                if len(out_tys) != len(out_ids):
+                    raise RuntimeError(
+                        f"MLIR stitch output arity mismatch for {_sym}: "
+                        f"callee returns {len(out_tys)}, expected {len(out_ids)}"
+                    )
+                for oid, oty in zip(out_ids, out_tys):
+                    ssa_types[oid] = oty
+            main_out_types = [ssa_types[oid] for oid in main_output_ids]
+
+            main_ftype = ir.FunctionType.get(main_in_types, main_out_types)
+            main_func = func_dialect.FuncOp("main", main_ftype)
+            main_func.attributes["sym_visibility"] = ir.StringAttr.get("public")
+
+            donated_set = {
+                int(i) for i in donated_main_args if 0 <= int(i) < len(main_in_types)
+            }
+            if donated_set:
+                arg_attrs = [
+                    ir.DictAttr.get(
+                        {"jax.buffer_donor": ir.BoolAttr.get(True)}
+                        if i in donated_set
+                        else {}
+                    )
+                    for i in range(len(main_in_types))
+                ]
+                main_func.attributes["arg_attrs"] = ir.ArrayAttr.get(arg_attrs)
+
+            entry_block = main_func.add_entry_block()
+            ssa_vals: dict[int, Any] = {
+                idx: arg for idx, arg in enumerate(entry_block.arguments)
+            }
+
+            with ir.InsertionPoint(entry_block):
+                for sym, in_tys, out_tys, in_ids, out_ids in resolved_steps:
+                    if len(in_tys) != len(in_ids):
+                        raise RuntimeError(
+                            f"MLIR stitch input arity mismatch for {sym}: "
+                            f"callee expects {len(in_tys)}, got {len(in_ids)}"
+                        )
+                    call_operands = [ssa_vals[iid] for iid in in_ids]
+                    call_op = func_dialect.CallOp(
+                        out_tys,
+                        ir.FlatSymbolRefAttr.get(sym),
+                        call_operands,
+                    )
+                    for oid, res_val in zip(out_ids, call_op.results):
+                        ssa_vals[oid] = res_val
+
+                ret_operands = [ssa_vals[oid] for oid in main_output_ids]
+                func_dialect.ReturnOp(ret_operands)
+
+        target_mod.operation.verify()
+        return target_mod.operation.get_asm(enable_debug_info=False)
 
 
 # ---------------------------------------------------------------------------
