@@ -146,12 +146,20 @@ def _case(tokens: int = 9):
     return experts, x, ids.int(), weights, expected
 
 
-@pytest.mark.parametrize("ep_size", [1, 4], ids=["tp1", "ep4"])
-def test_routed_experts_kernel_matches_reference(monkeypatch, ep_size):
+@pytest.mark.parametrize(
+    ("ep_size", "tokens", "row_block"),
+    [(1, 9, 512), (4, 9, 512), (4, 64, 32)],
+    ids=["tp1", "ep4", "ep4-row-blocks"],
+)
+def test_routed_experts_kernel_matches_reference(
+    monkeypatch, ep_size, tokens, row_block
+):
     """The JAX routed-experts kernel against the per-route reference; under
-    EP the ranks' sums add up to it."""
+    EP the ranks' sums add up to it. With 64 tokens and 32-row blocks the
+    requant and norm run block by block over each rank's computed rows."""
     monkeypatch.setattr(jax_experts, "gmm_v2", _reference_gmm)
-    experts, x, ids, weights, expected = _case()
+    monkeypatch.setattr(jax_experts, "_ROW_BLOCK", row_block)
+    experts, x, ids, weights, expected = _case(tokens)
     count = EXPERTS // ep_size
     total = torch.zeros(expected.shape, dtype=torch.float64)
     for rank in range(ep_size):

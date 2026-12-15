@@ -28,6 +28,7 @@ sums, as upstream all-reduces its per-rank BF16 finalize output.
 """
 
 import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -37,6 +38,8 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import prepare_routed_gmm_inputs
 
 MXFP8_BLOCK = 32
 _E4M3_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
+# Rows per step of the loops over the computed (this rank's) sorted rows.
+_ROW_BLOCK = 512
 
 
 def mxfp8_quant_dequant(x: jax.Array) -> jax.Array:
@@ -62,6 +65,34 @@ def relu2(x: jax.Array) -> jax.Array:
     """`relu(x) ** 2` in FP32, rounded to `x.dtype`."""
     x32 = jnp.maximum(x.astype(jnp.float32), 0.0)
     return (x32 * x32).astype(x.dtype)
+
+
+def _map_computed_rows(
+    fn: Callable[[jax.Array | int, jax.Array], jax.Array],
+    x: jax.Array,
+    num_computed: jax.Array,
+    *,
+    use_ep: bool,
+) -> jax.Array:
+    """`fn(first_row, rows)` over at least the leading `num_computed` rows of
+    `x`; `fn` maps each row on its own and keeps the dtype.
+
+    Under EP a rank computes about `1 / ep_size` of the `T * topk` sorted rows,
+    so a large `x` is updated in place block by block, up to the block that
+    holds the last computed row; the rows after it keep their (unused)
+    contents.
+    """
+    num_rows = x.shape[0]
+    if not use_ep or num_rows < 2 * _ROW_BLOCK or num_rows % _ROW_BLOCK:
+        return fn(0, x)
+
+    def body(i: jax.Array, buf: jax.Array) -> jax.Array:
+        start = i * _ROW_BLOCK
+        rows = jax.lax.dynamic_slice_in_dim(buf, start, _ROW_BLOCK)
+        return jax.lax.dynamic_update_slice_in_dim(buf, fn(start, rows), start, 0)
+
+    num_blocks = (num_computed + _ROW_BLOCK - 1) // _ROW_BLOCK
+    return jax.lax.fori_loop(0, num_blocks, body, x)
 
 
 def routed_experts(
@@ -123,17 +154,26 @@ def routed_experts(
         zero_initialize=False,
     )
     h = gmm(x, w13, rhs_scale=w13_scale)
-    y = gmm(mxfp8_quant_dequant(relu2(h)), w2, rhs_scale=w2_scale)
-
-    # Sorted rows are grouped by local expert; rows past the groups were never
-    # written by the GMM and may hold anything.
-    rows = jnp.arange(y.shape[0], dtype=jnp.int32)
     ends = jnp.cumsum(group_sizes)
-    computed = rows < ends[-1]
-    expert = jnp.minimum(jnp.searchsorted(ends, rows, side="right"), num_experts - 1)
-    y32 = jnp.where(computed[:, None], y.astype(jnp.float32), 0.0)
-    rstd = jax.lax.rsqrt(jnp.mean(y32 * y32, axis=-1, keepdims=True) + eps)
-    normed = (y32 * rstd * norm_scale[expert]).astype(hidden_states.dtype)
+    num_computed = ends[-1]
+    map_computed_rows = functools.partial(
+        _map_computed_rows, num_computed=num_computed, use_ep=use_ep
+    )
+    a = map_computed_rows(lambda _, rows: mxfp8_quant_dequant(relu2(rows)), h)
+    y = gmm(a, w2, rhs_scale=w2_scale)
+
+    def expert_norm(start: jax.Array | int, y_rows: jax.Array) -> jax.Array:
+        # Sorted rows are grouped by local expert; rows past the groups were
+        # never written by the GMM and may hold anything.
+        rows = start + jnp.arange(y_rows.shape[0], dtype=jnp.int32)
+        expert = jnp.minimum(
+            jnp.sum(rows[:, None] >= ends[None, :], axis=1), num_experts - 1
+        )
+        y32 = jnp.where((rows < num_computed)[:, None], y_rows.astype(jnp.float32), 0.0)
+        rstd = jax.lax.rsqrt(jnp.mean(y32 * y32, axis=-1, keepdims=True) + eps)
+        return (y32 * rstd * norm_scale[expert]).astype(y_rows.dtype)
+
+    normed = map_computed_rows(expert_norm, y)
 
     routes = jnp.where(valid[:, None], normed[revert], 0)
     routes = routes.reshape(num_tokens, topk, hidden).astype(jnp.float32)
