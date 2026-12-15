@@ -21,6 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING, TypedDict, Unpack
 
 import pytest
 
@@ -29,14 +30,20 @@ from vllm_torchtpu.roofline import (
     ModelGeometry,
     ModelIdentity,
     Parallel,
+    PoolMeshPlan,
+    SliceTopology,
     StepShape,
+    TrafficScenario,
     apply_hf_overrides,
+    cli,
     dtypes_from_hf_config,
     from_hf_config,
     pass_costs,
     resolve_model_identity,
 )
-from vllm_torchtpu.roofline.modules import ModuleCost
+
+if TYPE_CHECKING:
+    from vllm_torchtpu.roofline.modules import ModuleCost, PassCostOptions
 
 FIXTURES_DIR: Path = Path(__file__).resolve().parent / "fixtures"
 LOCKED_FIXTURE_FILES: tuple[str, ...] = (
@@ -110,11 +117,85 @@ def modules_by_name(
     parallel: Parallel,
     shape: StepShape,
     dtypes: Dtypes,
+    **pass_cost_kwargs: Unpack[PassCostOptions],
 ) -> dict[str, ModuleCost]:
     """Return pass_costs indexed by module name."""
     return {
-        module.name: module for module in pass_costs(geometry, parallel, shape, dtypes)
+        module.name: module
+        for module in pass_costs(geometry, parallel, shape, dtypes, **pass_cost_kwargs)
     }
+
+
+class _ScenarioKwargs(TypedDict, total=False):
+    """Optional TrafficScenario fields accepted by :func:`make_scenario`."""
+
+    isl: int
+    osl: int
+    prefix_hit_rate: float
+    accept_len: float
+    think_time_s: float
+    concurrencies: tuple[int, ...]
+    kv_working_set_turns: float
+    prefill_chunk: int
+    ttft_slo_ms: float | None
+    tpot_slo_ms: float | None
+    spec_tokens: int | None
+    kv_offload_gb: float
+
+
+def make_scenario(
+    name: str = "test",
+    **overrides: Unpack[_ScenarioKwargs],
+) -> TrafficScenario:
+    """Build a TrafficScenario with compact defaults for roofline tests."""
+    return TrafficScenario(
+        name=name,
+        isl=overrides.get("isl", 2048),
+        osl=overrides.get("osl", 256),
+        prefix_hit_rate=overrides.get("prefix_hit_rate", 0.0),
+        accept_len=overrides.get("accept_len", 1.0),
+        think_time_s=overrides.get("think_time_s", 0.0),
+        concurrencies=overrides.get("concurrencies", (8,)),
+        kv_working_set_turns=overrides.get("kv_working_set_turns", 1.0),
+        prefill_chunk=overrides.get("prefill_chunk", 2048),
+        ttft_slo_ms=overrides.get("ttft_slo_ms"),
+        tpot_slo_ms=overrides.get("tpot_slo_ms"),
+        spec_tokens=overrides.get("spec_tokens"),
+        kv_offload_gb=overrides.get("kv_offload_gb", 0.0),
+    )
+
+
+def run_cli_json(
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    *,
+    expected_rc: int = 0,
+) -> object:
+    """Invoke roofline CLI with JSON output and return parsed stdout JSON."""
+    full_argv = [*argv, "--json"] if "--json" not in argv else list(argv)
+    rc = cli.main(full_argv)
+    assert rc == expected_rc
+    return json.loads(capsys.readouterr().out)
+
+
+def pool_to_parallel(
+    pool: PoolMeshPlan,
+    topology: SliceTopology | None = None,
+) -> Parallel:
+    """Convert a solver PoolMeshPlan back into its corresponding Parallel spec."""
+    return Parallel(
+        tp=pool.tp,
+        dp=pool.dp,
+        ep=pool.ep,
+        pp=pool.pp,
+        pcp=pool.pcp,
+        kv_split=pool.kv_split,
+        moe="ep" if pool.ep > 1 else "tp_slice",
+        moe_dispatch=pool.moe_dispatch,
+        residual=pool.residual,
+        ranks_per_chip=topology.cores_per_chip if topology is not None else None,
+        mesh_axes=pool.mesh_axes,
+    )
 
 
 def make_dense_from_locked(
@@ -147,6 +228,7 @@ def locked_config_path(tmp_path: Path) -> Callable[[str], Path]:
     """Return a helper writing a locked fixture config JSON into tmp_path."""
 
     def _write(fixture_name: str = "qwen3_5_397b_fp8.json") -> Path:
+        """Write a locked fixture config JSON into tmp_path and return its path."""
         target = tmp_path / fixture_name
         target.write_text(
             (FIXTURES_DIR / fixture_name).read_text(encoding="utf-8"),
