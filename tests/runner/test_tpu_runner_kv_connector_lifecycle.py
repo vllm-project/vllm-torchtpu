@@ -93,6 +93,8 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         ),
         input_batch=SimpleNamespace(
             max_num_logprobs=None,
+            num_logprobs={},
+            logprob_token_ids={},
             num_reqs=1,
             req_ids=["r0"],
             req_id_to_index={"r0": 0},

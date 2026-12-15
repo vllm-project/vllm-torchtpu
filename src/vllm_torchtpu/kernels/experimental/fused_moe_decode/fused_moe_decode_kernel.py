@@ -40,7 +40,10 @@ row per 512 columns, as gmm_v2 quantizes them with the kernel off; the
 activated intermediate likewise per row per 512 columns of the expert (per row
 per block in blocked mode). Both matmuls are FP8 x FP8; each 512-column block's
 partial is scaled and summed in FP32, into an FP32 VMEM accumulator.
-Router top-k stays with the caller.
+A bf16 shared expert (no scales) is the exception: its matmuls take the bf16
+hidden states and weights as they are, accumulating in FP32 and rounding to
+bf16 where the stock linears do, while the routed experts stay FP8. Router
+top-k stays with the caller.
 
 Derived from moe_dense_expert.py, which admits 128-aligned intermediate widths
 at least the hardware MXU column width, including TP slices, when native FP8
@@ -75,6 +78,7 @@ _NUM_BUFFERS = 6
 # block gmm_v2 uses on the GMM path, so one outlier channel coarsens only its
 # own block. Each block's partial product is scaled before it is summed.
 _Q_BLOCK = 512
+Q_BLOCK = _Q_BLOCK
 
 
 # The expert loop, plus the layer's shared expert (its TP slice, gated by
@@ -112,17 +116,10 @@ def _kernel(
     xq_ref,
     xs_ref,
     acc_ref,
-    acc_bf16,
-    recv,
-    red,
     ids_ref,
     sem_ref,
     shared_sem,
-    a2a_send,
-    a2a_recv,
-    ag_send,
-    ag_recv,
-    *,
+    *collective_scratch,
     m,
     h,
     i,
@@ -151,6 +148,8 @@ def _kernel(
       w2_hbm [E, i, h] and w2_scale_hbm [E, 1, 1, h]: down projection.
       shared_w1_hbm [h, 2 i_s], shared_w1_scale_hbm [1, 2 i_s],
       shared_w2_hbm [i_s, h], shared_w2_scale_hbm [1, h]: the shared expert.
+        A bf16 shared expert has no scales: both scale refs and their VMEM
+        copies are None (see _bf16_shared_kernel).
     Output:
       out_ref [m, h] bf16: shared + routed output summed over the n ranks.
         With `rows` set (DP attention), [r_pad, h]: only this rank's `rows`
@@ -166,14 +165,18 @@ def _kernel(
       xs_ref [h / _Q_BLOCK, m, 128] f32: their scales, one [m, 128] plane per
         column block, repeated over lanes.
       acc_ref [m, h] f32: this rank's partial sum.
-      acc_bf16 [m, h] bf16: the same, as the all-reduce source.
-      recv [n, m, c] bf16: all-to-all receive slots, one per sending rank.
-      red [m, c] bf16: this rank's reduced column chunk.
-      With `rows` set, acc_bf16 and recv are [n, r_pad, h] (index d holds
-      peer d's tokens, the send slice for peer d) and red is unused.
       ids_ref [E] int32 (SMEM): active expert ids, compacted.
       sem_ref DMA [nb, 4]: ring slot transfers (w1, w2, w1 scale, w2 scale);
         [nb, 6] in blocked mode (gate and up blocks of w1 and w1 scale apart).
+      shared_sem DMA [4]: shared expert transfers.
+      When n_ranks > 1, trailing `collective_scratch` holds:
+        acc_bf16 [m, h] bf16: this rank's partial sum, as the all-reduce source.
+        recv [n, m, c] bf16: all-to-all receive slots, one per sending rank.
+        red [m, c] bf16: this rank's reduced column chunk.
+        With `rows` set, acc_bf16 and recv are [n, r_pad, h] (index d holds
+        peer d's tokens, the send slice for peer d) and red is unused.
+        a2a_send DMA [n], a2a_recv DMA: all-to-all.
+        ag_send DMA [n], ag_recv DMA: all-gather.
 
     ib (static): None streams whole experts, one ring slot per expert; an int
     streams each expert as i // ib units of ib intermediate columns (gate
@@ -181,33 +184,35 @@ def _kernel(
     adds its down-projection partial into the same f32 accumulator, which is
     exact because SiLU(gate) * up is elementwise in the intermediate and the
     down projection sums over it.
-      shared_sem DMA [4]: shared expert transfers.
-      a2a_send DMA [n], a2a_recv DMA: all-to-all.
-      ag_send DMA [n], ag_recv DMA: all-gather.
     """
     nblk = 1 if ib is None else i // ib
     me = rank_ref[0]
     qmax = float(jnp.finfo(weight_dtype).max)
     chunk = h // n_ranks
-    barrier = pltpu.get_barrier_semaphore()
-    for d in range(n_ranks):
-        pl.semaphore_signal(
-            barrier,
-            inc=1,
-            device_id=(jnp.int32(d),),
-            device_id_type=pl.DeviceIdType.MESH,
-        )
+    barrier = pltpu.get_barrier_semaphore() if n_ranks > 1 else None
+    if barrier is not None:
+        for d in range(n_ranks):
+            pl.semaphore_signal(
+                barrier,
+                inc=1,
+                device_id=(jnp.int32(d),),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
 
+    shared_quantized = shared_w1_scale_hbm is not None
     shared_copies = [
         pltpu.make_async_copy(shared_w1_hbm, shared_w1_vmem, shared_sem.at[0]),
         pltpu.make_async_copy(shared_w2_hbm, shared_w2_vmem, shared_sem.at[1]),
-        pltpu.make_async_copy(
-            shared_w1_scale_hbm, shared_w1_scale_vmem, shared_sem.at[2]
-        ),
-        pltpu.make_async_copy(
-            shared_w2_scale_hbm, shared_w2_scale_vmem, shared_sem.at[3]
-        ),
     ]
+    if shared_quantized:
+        shared_copies += [
+            pltpu.make_async_copy(
+                shared_w1_scale_hbm, shared_w1_scale_vmem, shared_sem.at[2]
+            ),
+            pltpu.make_async_copy(
+                shared_w2_scale_hbm, shared_w2_scale_vmem, shared_sem.at[3]
+            ),
+        ]
     for copy in shared_copies:
         copy.start()
 
@@ -329,6 +334,29 @@ def _kernel(
                 acc2 = part if acc2 is None else acc2 + part
             acc_ref[:, n : n + _N_CHUNK] += acc2 * w2_scale[:, n : n + _N_CHUNK]
 
+    def accumulate_bf16_shared(coeff):
+        """The bf16 shared expert: bf16 x bf16 matmuls with FP32 accumulation,
+        rounded to bf16 where vLLM's linears and SiluAndMul round (gate_up,
+        SiLU(gate) * up, the down output), then gated by coeff [m, 1]. These
+        are the rounding points of the stock path above the token cap
+        (VllmUnquantizedLinearMethod, _gmm_layer) and of the qwen4_exp
+        kernel's accumulate_unquantized_shared. No quantization."""
+        dtype = shared_w2_vmem.dtype
+        width = shared_w2_vmem.shape[0]
+        gate_up = jnp.matmul(
+            x_ref[...], shared_w1_vmem[...], preferred_element_type=jnp.float32
+        )
+        gate_up = gate_up.astype(dtype).astype(jnp.float32)
+        mid = (jax.nn.silu(gate_up[:, :width]) * gate_up[:, width:]).astype(dtype)
+        for n in range(0, h, _N_CHUNK):
+            down = jnp.matmul(
+                mid,
+                shared_w2_vmem[:, n : n + _N_CHUNK],
+                preferred_element_type=jnp.float32,
+            )
+            down = down.astype(dtype).astype(jnp.float32)
+            acc_ref[:, n : n + _N_CHUNK] += down * coeff
+
     # Prime the weight ring: start the weight transfers of the first
     # min(units, nb) ring units (active experts, or their blocks) into slots
     # 0 .. nb - 1 now, so they stream from HBM while the shared expert below
@@ -347,13 +375,16 @@ def _kernel(
     for copy in shared_copies:
         copy.wait()
     shared_coeff = jnp.max(shared_gate_ref[...], axis=1, keepdims=True)
-    accumulate(
-        first_matmul(shared_w1_vmem),
-        shared_coeff,
-        shared_w1_scale_vmem[...],
-        shared_w2_vmem,
-        shared_w2_scale_vmem[...],
-    )
+    if shared_quantized:
+        accumulate(
+            first_matmul(shared_w1_vmem),
+            shared_coeff,
+            shared_w1_scale_vmem[...],
+            shared_w2_vmem,
+            shared_w2_scale_vmem[...],
+        )
+    else:
+        accumulate_bf16_shared(shared_coeff)
 
     @pl.when(count > 0)
     def run_routed():
@@ -392,6 +423,15 @@ def _kernel(
             first_matmul(w1_ring.at[0]),
         )
 
+    if n_ranks <= 1:
+        if rows is not None:
+            out_ref[...] = acc_ref[: out_ref.shape[0], :].astype(out_ref.dtype)
+        else:
+            out_ref[...] = acc_ref[...].astype(out_ref.dtype)
+        return
+
+    acc_bf16, recv, red, a2a_send, a2a_recv, ag_send, ag_recv = collective_scratch
+
     def all_to_all_sum(send_slice, dst):
         """Reduce-scatter semantics by a direct all-to-all and a local sum,
         which both output modes end with. send_slice(d) is this rank's partial
@@ -401,6 +441,7 @@ def _kernel(
         concurrent copies, where a ring needs n - 1 dependent steps for the
         same bytes, which suits the latency-bound sizes of decode."""
         # Every peer has entered this call, so its receive buffer is live.
+        assert barrier is not None
         pl.semaphore_wait(barrier, n_ranks)
         copies = [
             pltpu.make_async_remote_copy(
@@ -459,6 +500,58 @@ def _kernel(
         copy.wait_send()
 
 
+def _bf16_shared_kernel(
+    active_ref,
+    rank_ref,
+    x_ref,
+    coeff_ref,
+    shared_gate_ref,
+    w1_hbm,
+    w2_hbm,
+    w1_scale_hbm,
+    w2_scale_hbm,
+    shared_w1_hbm,
+    shared_w2_hbm,
+    out_ref,
+    w1_ring,
+    w2_ring,
+    w1_scale_ring,
+    w2_scale_ring,
+    shared_w1_vmem,
+    shared_w2_vmem,
+    *rest,
+    **params,
+):
+    """_kernel with a bf16 shared expert: the call has no shared-expert scale
+    operands or scratch, so None takes their places."""
+    return _kernel(
+        active_ref,
+        rank_ref,
+        x_ref,
+        coeff_ref,
+        shared_gate_ref,
+        w1_hbm,
+        w2_hbm,
+        w1_scale_hbm,
+        w2_scale_hbm,
+        shared_w1_hbm,
+        None,
+        shared_w2_hbm,
+        None,
+        out_ref,
+        w1_ring,
+        w2_ring,
+        w1_scale_ring,
+        w2_scale_ring,
+        shared_w1_vmem,
+        None,
+        shared_w2_vmem,
+        None,
+        *rest,
+        **params,
+    )
+
+
 def _weight_ring_depth(h, i, weight_dtype):
     """Deepest weight ring (at most _NUM_BUFFERS slots, at least 3) whose slots
     fit in half of VMEM; one slot holds an expert's w1 and w2."""
@@ -480,12 +573,21 @@ def _unit_bytes(h, width, wt):
     return 3 * h * width * wt + (2 * width + h) * 4
 
 
-def _token_side_bytes(m, h, i_s, experts, n_ranks, wt):
+def _shared_bytes(h, i_s, wt, shared_wt):
+    """The shared expert's VMEM copy: like one ring slot when it is in the
+    routed weights' dtype (with scales); otherwise (bf16) its weights alone, at
+    shared_wt bytes per element."""
+    if shared_wt == wt:
+        return _unit_bytes(h, i_s, wt)
+    return 3 * h * i_s * shared_wt
+
+
+def _token_side_bytes(m, h, i_s, experts, n_ranks, wt, shared_wt=None):
     """Everything the call declares but the routed weight ring: the shared
     expert and the token-proportional buffers."""
     f32, bf16 = 4, 2
-    shared = _unit_bytes(h, i_s, wt)
-    rows = m * (
+    shared = _shared_bytes(h, i_s, wt, wt if shared_wt is None else shared_wt)
+    per_token = (
         h * bf16  # hidden
         + (experts + (-experts) % 128) * f32  # coeff
         + 128 * f32  # shared gate
@@ -493,14 +595,19 @@ def _token_side_bytes(m, h, i_s, experts, n_ranks, wt):
         + h * wt  # quantized hidden
         + (h // _Q_BLOCK) * 128 * f32  # per-block row scales, over lanes
         + h * f32  # accumulator
-        + h * bf16  # accumulator in bf16, the all-reduce source
-        + n_ranks * (h // n_ranks) * bf16  # all-to-all receive slots
-        + (h // n_ranks) * bf16  # reduced chunk
     )
-    return shared + rows
+    if n_ranks > 1:
+        per_token += (
+            h * bf16  # accumulator in bf16, the all-reduce source
+            + n_ranks * (h // n_ranks) * bf16  # all-to-all receive slots
+            + (h // n_ranks) * bf16  # reduced chunk
+        )
+    return shared + m * per_token
 
 
-def plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block=None):
+def plan_weight_ring(
+    m, h, i, i_s, experts, n_ranks, weight_dtype, i_block=None, shared_dtype=None
+):
     """(ib, nb) for `m` padded tokens: the block width (None for whole
     experts) and the ring depth, chosen at trace time.
 
@@ -511,8 +618,12 @@ def plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block=None)
     intermediate columns, ib the first of _I_BLOCKS narrower than and dividing
     i, the ring as deep as fits beside the token-side buffers (3 to
     _NUM_BUFFERS units). No such width: whole experts.
+
+    shared_dtype: the shared expert's weight dtype; None (or weight_dtype)
+    for a quantized shared expert with scales, bfloat16 for a bf16 one.
     """
     wt = jnp.dtype(weight_dtype).itemsize
+    shared_wt = wt if shared_dtype is None else jnp.dtype(shared_dtype).itemsize
     capacity = pltpu.get_tpu_info().vmem_capacity_bytes
     if i_block is None:
         widths = [w for w in _I_BLOCKS if w < i and i % w == 0]
@@ -529,7 +640,7 @@ def plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block=None)
             capacity
             - _VMEM_RESERVE
             - live
-            - _token_side_bytes(m, h, i_s, experts, n_ranks, wt)
+            - _token_side_bytes(m, h, i_s, experts, n_ranks, wt, shared_wt)
         )
         return free // _unit_bytes(h, w, wt)
 
@@ -537,15 +648,20 @@ def plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block=None)
     return ib, max(3, min(_NUM_BUFFERS, fit(ib)))
 
 
-def vmem_bytes(tokens, h, i, i_s, experts, n_ranks, weight_dtype):
+def vmem_bytes(tokens, h, i, i_s, experts, n_ranks, weight_dtype, shared_dtype=None):
     """VMEM the call declares for `tokens` rows: its VMEM operands, output and
     scratch (compiler temporaries excluded). The weight ring takes about half
-    of VMEM, so the token-proportional buffers bound the rows one call takes."""
+    of VMEM, so the token-proportional buffers bound the rows one call takes.
+    shared_dtype as in plan_weight_ring: a bf16 shared expert takes twice the
+    bytes of an FP8 one."""
     m = tokens + (-tokens) % 16
     wt = jnp.dtype(weight_dtype).itemsize
-    ib, nb = plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype)
+    shared_wt = wt if shared_dtype is None else jnp.dtype(shared_dtype).itemsize
+    ib, nb = plan_weight_ring(
+        m, h, i, i_s, experts, n_ranks, weight_dtype, shared_dtype=shared_dtype
+    )
     return nb * _unit_bytes(h, i if ib is None else ib, wt) + _token_side_bytes(
-        m, h, i_s, experts, n_ranks, wt
+        m, h, i_s, experts, n_ranks, wt, shared_wt
     )
 
 
@@ -586,15 +702,20 @@ def fused_moe_decode(
       w1_scale: [E, 1, 1, 2 i] FP32 per-output-channel scales of w1.
       w2_scale: [E, 1, 1, H] FP32 per-output-channel scales of w2.
       shared_w1: [H, 2 i_s] the shared expert's gate and up slice (i_s <= i).
-      shared_w1_scale: [1, 2 i_s] FP32 scales of shared_w1.
+      shared_w1_scale: [1, 2 i_s] FP32 scales of shared_w1, or None for a
+        bf16 shared expert (shared_w1 and shared_w2 in hidden's dtype, used
+        unquantized, while the routed experts stay FP8).
       shared_w2: [i_s, H] the shared expert's down slice.
-      shared_w2_scale: [1, H] FP32 scales of shared_w2.
+      shared_w2_scale: [1, H] FP32 scales of shared_w2; None with
+        shared_w1_scale.
       shared_gate_weight: [H, 1] the replicated shared_expert_gate; the shared
         expert's output is scaled by sigmoid(hidden @ shared_gate_weight)
         (Qwen3.5). None for an ungated shared expert (GLM-5.2, DeepSeek-V3).
       topk_weights: [tokens, k] route weights from the caller's router.
       topk_ids: [tokens, k] int32 expert ids of those routes.
-      n_ranks: ranks in the mesh, the all-reduce width.
+      n_ranks: ranks in the mesh, the all-reduce width. At n_ranks <= 1, skips
+        the entry barrier, collective scratch/semaphores, remote DMAs, and
+        collective_id, writing the FP32 accumulator directly to the output.
       expert_start: with expert parallelism, the global id of this rank's
         first expert; the rank holds experts [expert_start, expert_start + E)
         and topk_ids are global. Routes to other ranks' experts contribute
@@ -618,11 +739,22 @@ def fused_moe_decode(
     The weights' dtype (FP8 in production) is also the dtype the kernel
     quantizes the hidden states and the activated intermediate to (one scale
     per row per 512 columns), so both matmuls run in it with FP32
-    accumulation. The hidden size must be a multiple of 512.
+    accumulation. The hidden size must be a multiple of 512. A bf16 shared
+    expert runs its two matmuls in bf16 with FP32 accumulation instead.
     """
     tokens, h = hidden.shape
     if h % _Q_BLOCK:
         raise ValueError(f"hidden size {h} must be a multiple of {_Q_BLOCK}")
+    shared_quantized = shared_w1_scale is not None
+    if shared_quantized != (shared_w2_scale is not None):
+        raise ValueError("shared_w1_scale and shared_w2_scale: both or neither")
+    if not shared_quantized and not (
+        shared_w1.dtype == shared_w2.dtype == hidden.dtype == jnp.bfloat16
+    ):
+        raise ValueError(
+            "a shared expert without scales must be bf16 like the hidden "
+            f"states; got {shared_w1.dtype}, {shared_w2.dtype}, {hidden.dtype}"
+        )
     if scatter_rows and tokens % n_ranks:
         raise ValueError(f"scatter_rows needs tokens % n_ranks == 0; got {tokens}")
     rows = tokens // n_ranks if scatter_rows else None
@@ -658,22 +790,58 @@ def fused_moe_decode(
         shared_gate = jnp.broadcast_to(shared_gate, (m, 128))
     i_s = shared_w2.shape[0]
     weight_dtype = w1.dtype
-    ib, nb = plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block)
+    shared_dtype = weight_dtype if shared_quantized else shared_w1.dtype
+    ib, nb = plan_weight_ring(
+        m, h, i, i_s, experts, n_ranks, weight_dtype, i_block, shared_dtype
+    )
     w = i if ib is None else ib  # ring slot width
-    chunk = h // n_ranks
     if rows is None:
         out_rows, wire = m, hidden.dtype
-        acc_bf16_shape, recv_shape, red_shape = (m, h), (n_ranks, m, chunk), (m, chunk)
     else:
         # BF16 packs 16 rows per tile; smaller send slices go over the wire in
         # FP32.
         wire = hidden.dtype if rows % 16 == 0 else jnp.float32
         out_rows = rows if rows % 16 == 0 else -(-rows // 8) * 8
-        acc_bf16_shape = recv_shape = (n_ranks, out_rows, h)
-        red_shape = (8, 128)  # unused
+    collective_scratch: list = []
+    if n_ranks > 1:
+        chunk = h // n_ranks
+        if rows is None:
+            acc_bf16_shape, recv_shape, red_shape = (
+                (m, h),
+                (n_ranks, m, chunk),
+                (m, chunk),
+            )
+        else:
+            acc_bf16_shape = recv_shape = (n_ranks, out_rows, h)
+            red_shape = (8, 128)  # unused
+        collective_scratch = [
+            pltpu.VMEM(acc_bf16_shape, wire),
+            pltpu.VMEM(recv_shape, wire),
+            pltpu.VMEM(red_shape, wire),
+            pltpu.SemaphoreType.DMA((n_ranks,)),
+            pltpu.SemaphoreType.DMA(()),
+            pltpu.SemaphoreType.DMA((n_ranks,)),
+            pltpu.SemaphoreType.DMA(()),
+        ]
+    if shared_quantized:
+        body = _kernel
+        shared_operands = (shared_w1, shared_w1_scale, shared_w2, shared_w2_scale)
+        shared_scratch = [
+            pltpu.VMEM((h, 2 * i_s), weight_dtype),
+            pltpu.VMEM((1, 2 * i_s), jnp.float32),
+            pltpu.VMEM((i_s, h), weight_dtype),
+            pltpu.VMEM((1, h), jnp.float32),
+        ]
+    else:
+        body = _bf16_shared_kernel
+        shared_operands = (shared_w1, shared_w2)
+        shared_scratch = [
+            pltpu.VMEM((h, 2 * i_s), shared_dtype),
+            pltpu.VMEM((i_s, h), shared_dtype),
+        ]
     out = pl.pallas_call(
         functools.partial(
-            _kernel,
+            body,
             m=m,
             h=h,
             i=i,
@@ -688,38 +856,30 @@ def fused_moe_decode(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)] * 3
-            + [pl.BlockSpec(memory_space=pltpu.HBM)] * 8,
+            + [pl.BlockSpec(memory_space=pltpu.HBM)] * (4 + len(shared_operands)),
             out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
             scratch_shapes=[
                 pltpu.VMEM((nb, h, 2 * w), weight_dtype),
                 pltpu.VMEM((nb, w, h), weight_dtype),
                 pltpu.VMEM((nb, 1, 2 * w), jnp.float32),
                 pltpu.VMEM((nb, 1, h), jnp.float32),
-                pltpu.VMEM((h, 2 * i_s), weight_dtype),
-                pltpu.VMEM((1, 2 * i_s), jnp.float32),
-                pltpu.VMEM((i_s, h), weight_dtype),
-                pltpu.VMEM((1, h), jnp.float32),
+                *shared_scratch,
                 pltpu.VMEM((m, h), weight_dtype),
                 pltpu.VMEM((h // _Q_BLOCK, m, 128), jnp.float32),
                 pltpu.VMEM((m, h), jnp.float32),
-                pltpu.VMEM(acc_bf16_shape, wire),
-                pltpu.VMEM(recv_shape, wire),
-                pltpu.VMEM(red_shape, wire),
                 pltpu.SMEM((experts,), jnp.int32),
                 pltpu.SemaphoreType.DMA((nb, 4 if ib is None else 6)),
                 pltpu.SemaphoreType.DMA((4,)),
-                pltpu.SemaphoreType.DMA((n_ranks,)),
-                pltpu.SemaphoreType.DMA(()),
-                pltpu.SemaphoreType.DMA((n_ranks,)),
-                pltpu.SemaphoreType.DMA(()),
+                *collective_scratch,
             ],
         ),
         compiler_params=pltpu.CompilerParams(
-            collective_id=0,
+            collective_id=0 if n_ranks > 1 else None,
             vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes,
         ),
         name=f"fused_moe_decode{'_rs' if rows else ''}-e_{experts}-m_{m}-h_{h}"
-        f"-i_{i}-is_{i_s}-n_{n_ranks}-buffers_{nb}{f'-ib_{ib}' if ib else ''}",
+        f"-i_{i}-is_{i_s}-n_{n_ranks}-buffers_{nb}{f'-ib_{ib}' if ib else ''}"
+        f"{'' if shared_quantized else '-sbf16'}",
     )(
         active,
         rank.reshape(1).astype(jnp.int32),
@@ -730,10 +890,7 @@ def fused_moe_decode(
         w2,
         w1_scale,
         w2_scale,
-        shared_w1,
-        shared_w1_scale,
-        shared_w2,
-        shared_w2_scale,
+        *shared_operands,
     )
     if rows is not None:
         return out[:rows].astype(hidden.dtype)

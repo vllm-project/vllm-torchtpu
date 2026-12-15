@@ -40,6 +40,16 @@ steps:
     commands:
       - bash .buildkite/scripts/publish_nightly_images.sh
 
+  - label: ":docker: Publish Nightly Experimental Dev Image (GAR only)"
+    key: publish_nightly_experimental_gar
+    depends_on: nightly_images
+    if: build.branch == "main"
+    soft_fail: true
+    agents:
+      queue: release-vllm-torchtpu
+    commands:
+      - bash .buildkite/scripts/publish_nightly_experimental_gar.sh
+
   # --- A release ------------------------------------------------------------
 
   - label: ":clipboard: Preflight: version, CI, PyPI"

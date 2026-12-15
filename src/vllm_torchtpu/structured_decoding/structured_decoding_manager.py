@@ -21,6 +21,7 @@ import torch
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import PIN_MEMORY
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.adapter.sample.token_bitmask import unpack_token_bitmask
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
 
@@ -345,7 +346,7 @@ class StructuredDecodingManager:
             )
             return target_logits, bonus_logits
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @tpu_compile
     def structured_decode(
         self,
         require_struct_decoding: torch.Tensor,

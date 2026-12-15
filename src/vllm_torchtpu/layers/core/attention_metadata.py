@@ -32,12 +32,14 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
     DEFAULT_SEQUENCE_LAYOUT_PROTOCOL,
     SequenceLayoutDescriptor,
     SequenceLayoutKind,
+    is_pcp_streaming_attention_metadata,
 )
 
 
@@ -55,6 +57,44 @@ def attention_block_table_width(
         pages * getattr(block_table, "blocks_per_kv_block", 1),
         block_table.max_num_blocks_per_req,
     )
+
+
+@dataclass(frozen=True)
+class HostScheduleSnapshot:
+    """Immutable host-side scheduling tuples for host-side planning.
+
+    Carried on `AttentionMetadata.host_schedule` and excluded from JAX pytree
+    leaves via `drop_fields`. Intended strictly for host code running outside
+    Dynamo/XLA-compiled forwards (reading per-step tuples inside compiled code
+    would specialize on batch values and trigger recompilation) and before any
+    JAX pytree flatten/unflatten boundary.
+    """
+
+    # Cumulative query token offsets in the flattened batch; length
+    # `target_num_reqs + 1`, with padding slots repeating the last end offset.
+    query_start_loc: tuple[int, ...]
+    # Total sequence lengths after this step (`num_computed + scheduled`);
+    # length `target_num_reqs`, zero-padded for inactive slots. Under
+    # `async_scheduling` with speculative decoding, holds the optimistic host
+    # `seq_lens_np` prior to device-side rejected-token subtraction.
+    seq_lens: tuple[int, ...]
+    # Original prompt lengths (excluding generated tokens); length
+    # `target_num_reqs`, zero-padded for inactive slots.
+    prompt_lens: tuple[int, ...]
+    # 0-based token positions where SWA bounded replay starts (0 when inactive);
+    # length `target_num_reqs`, zero-padded for inactive slots.
+    replay_starts: tuple[int, ...]
+
+    @classmethod
+    def zeros(cls, num_reqs: int) -> HostScheduleSnapshot:
+        """Return an all-zero snapshot representing 0 active requests."""
+        zeros = (0,) * num_reqs
+        return cls(
+            query_start_loc=(0,) * (num_reqs + 1),
+            seq_lens=zeros,
+            prompt_lens=zeros,
+            replay_starts=zeros,
+        )
 
 
 @functools.partial(
@@ -77,8 +117,9 @@ def attention_block_table_width(
         "sequence_layout_kind",
         "sequence_layout_protocol",
         "sequence_layout_version",
+        "use_pcp_streaming",
     ],
-    drop_fields=["query_start_loc_cpu", "seq_lens_cpu"],
+    drop_fields=["query_start_loc_cpu", "seq_lens_cpu", "host_schedule"],
 )
 @dataclass
 class AttentionMetadata:
@@ -135,9 +176,23 @@ class AttentionMetadata:
     sequence_layout_kind: str = SequenceLayoutKind.ALL.value
     sequence_layout_protocol: str = DEFAULT_SEQUENCE_LAYOUT_PROTOCOL
     sequence_layout_version: int = 1
+    use_pcp_streaming: bool = False
 
     query_start_loc_cpu: Any = field(init=False)
     seq_lens_cpu: Any = field(init=False)
+    # Host-side scheduling snapshot on SequenceLayoutKind.ALL steps and idle
+    # dp_lockstep ALL-layout dummy runs (all-zero) for HostScheduleModel;
+    # init=False so dataclasses.replace() (e.g. Eagle3 draft loops) resets it
+    # to None instead of copying a stale target snapshot, and drop_fields
+    # excludes it across JAX pytree flatten/unflatten.
+    host_schedule: HostScheduleSnapshot | None = field(default=None, init=False)
+
+    def __post_init__(self) -> None:
+        # Transitional bridge: derive use_pcp_streaming from legacy
+        # sequence_layout_* fields until all callers set it directly and the
+        # legacy fields are removed.
+        if not self.use_pcp_streaming:
+            self.use_pcp_streaming = is_pcp_streaming_attention_metadata(self)
 
 
 @dataclass
@@ -149,7 +204,8 @@ class AttentionMetadataBuilderContext:
     the parent runner (seq_lens / query_start_loc) live in TPU's own _cpu
     staging tensors, not parent's CpuGpuBuffers) or that have no
     `CommonAttentionMetadata` equivalent (num_reqs, use_max_model_len,
-    start_index, request_distribution, position_ids_override) live here.
+    start_index, request_distribution, position_ids_override, host_schedule)
+    live here.
     """
 
     num_reqs: int
@@ -159,6 +215,7 @@ class AttentionMetadataBuilderContext:
     query_start_loc: torch.Tensor
     request_distribution: torch.Tensor
     position_ids_override: torch.Tensor | None = None
+    host_schedule: HostScheduleSnapshot | None = None
     # Compact-mamba per-request recurrent-slot ids (device int32, length =
     # target_num_reqs). Only the mamba group's builder reads it; None when the
     # model has no mamba layers. See AttentionMetadata.mamba_state_indices.
@@ -183,6 +240,10 @@ class AttentionMetadataBuilderContext:
     sequence_layout_descriptor: SequenceLayoutDescriptor = (
         DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
     )
+    # Explicit streaming-PCP flag forwarded to AttentionMetadata; while False,
+    # AttentionMetadata.__post_init__ still falls back to
+    # sequence_layout_descriptor.
+    use_pcp_streaming: bool = False
     # Per-chunk cache of the shared mamba row-offset plan, keyed by
     # (target_block_size, target_num_blocks) -> (state_index, ckpt_index,
     # ckpt_in_row). Valid only because every context is constructed fresh
@@ -295,7 +356,7 @@ def _staged_walk_products(
     return tuple(outs) + tuple(states) + tuple(ckpts) + tuple(prefill_ckpts)
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@tpu_compile
 def _staged_walk_products_compiled(
     staged_dev: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -334,9 +395,12 @@ def _staged_walk_products_compiled(
 # compact Mamba slot indices in `_build_mamba_state_indices`). With MTP /
 # speculative decoding (`num_speculative_tokens` up to ~5), one decode step runs
 # 1 target walk + up to (K + 1) draft walks (+ 1 optional DP dummy walk) ~= 8
-# walks (16 buffers). Because draft walks run after the step's input-staging
-# fence is recorded, two consecutive decode steps can hold buffers in flight or
-# in the free list at once (~32 buffers); 64 gives a 2x generous upper bound.
+# walks (16 buffers). When `SamplingParams.logprob_token_ids` is active,
+# `token_id_logprobs.stage_chunk_inputs` registers 2-3 more buffers per chunk
+# (`target_ids`, `valid_mask`, and optional `use_custom`), up to ~19 buffers
+# per step. Because draft walks run after the step's input-staging fence is
+# recorded, two consecutive decode steps can hold buffers in flight or in the
+# free list at once (~38 buffers); 64 still provides comfortable headroom.
 #
 # TODO: Extract this non-blocking H2D host-buffer staging, fence-lifetime
 # tracking, and recycling pool into a dedicated standalone class/module in a
@@ -377,6 +441,13 @@ def stage_h2d_upload(runner: Any, host: torch.Tensor) -> torch.Tensor:
         release_cb = _noop_release
     runner._unfenced_h2d_sources.append((host, release_cb))
     return host.to(runner.device, non_blocking=True)
+
+
+def retain_h2d_source(runner: Any, host: torch.Tensor) -> None:
+    """Keep `host` alive until the runner's next input-staging fence has been
+    synchronized, for a host tensor that code outside the runner may upload
+    with `non_blocking=True` (see `stage_h2d_upload`)."""
+    runner._unfenced_h2d_sources.append((host, _noop_release))
 
 
 def zeros_h2d_source(
@@ -566,7 +637,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             flat = zeros_h2d_source(runner, target_num_reqs * target_num_blocks)
             block_tables = flat.view(target_num_reqs, target_num_blocks)
             # Head-tail PCP layers read block tables inside pcp_metadata.
-            # TODO(weiyulin): Evaluate if we want to derive split/replicated block
+            # TODO: Evaluate if we want to derive split/replicated block
             # tables for pcpmanager from md.blocktable
             if runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata:
                 source_block_tables = block_table_obj.get_cpu_tensor()
@@ -674,7 +745,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             )
         )
 
-        return AttentionMetadata(
+        metadata = AttentionMetadata(
             input_positions=input_positions,
             block_tables=block_tables_dev,
             seq_lens=ctx.seq_lens,
@@ -690,7 +761,10 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             sequence_layout_kind=ctx.sequence_layout_descriptor.kind.value,
             sequence_layout_protocol=(ctx.sequence_layout_descriptor.protocol),
             sequence_layout_version=ctx.sequence_layout_descriptor.version,
+            use_pcp_streaming=ctx.use_pcp_streaming,
         )
+        metadata.host_schedule = ctx.host_schedule
+        return metadata
 
 
 @dataclass(frozen=True)

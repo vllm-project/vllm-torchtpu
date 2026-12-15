@@ -16,15 +16,19 @@ branch, or committed to the branch directly for one-off debugging.
 
 ## Cut a release
 
-1. Get a full CI run of the release commit: a **vllm-torchtpu-ci** build of
-   `releases/vX.Y.Z` with `NIGHTLY=1`. It has to pass; the release checks.
+1. Get a full CI run of the release commit. It has to pass; the release
+   checks. Either counts: a build on each of the
+   **vllm-torchtpu-functional** and **vllm-torchtpu-performance** pipelines;
+   or a **vllm-torchtpu-ci** build of `releases/vX.Y.Z` with `NIGHTLY=1` and
+   no `CI_SUITE`. A **vllm-torchtpu-nightly** run triggers the pair, but it
+   runs on `main` only, so it counts only for a commit of `main`.
 2. Start a **New Build** of **vllm-torchtpu-release** on `releases/vX.Y.Z`, at
    that commit. For a pre-release set `RELEASE_VERSION=vX.Y.Zrc1`.
 3. The build then, without anyone's help:
    - **preflight**: settles the version (branch or `RELEASE_VERSION`), checks
-     the commit's vllm-torchtpu-ci statuses on GitHub (passed, with nightly
-     tests-lane steps on TPU v7x), and checks PyPI doesn't have the version
-     yet;
+     the checked-out commit's statuses on GitHub (`ci_gate.py`: one of the
+     runs above passed, with the required nightly steps on TPU v7x), and
+     checks PyPI doesn't have the version yet;
    - **builds once**: the ci, dev and prod images, staged in GAR as
      `vllm-torchtpu-<target>:<version>` and `:<date>-<version>`, and both
      wheels;
@@ -45,14 +49,18 @@ Build env knobs, for when something is broken and you know why:
 | Env | Effect |
 |---|---|
 | `RELEASE_VERSION=vX.Y.Zrc1` | publish a pre-release under that version |
-| `RELEASE_SKIP_CI_GATE=1` | don't check vllm-torchtpu-ci (annotated as a warning) |
+| `RELEASE_SKIP_CI_GATE=1` | don't check CI (annotated as a warning) |
 | `RELEASE_APPROVER_TEAMS=a,b` | only these Buildkite teams can approve |
 
 ## Nightly images
 
 A schedule on `main` runs the `nightly_images` step:
 `.buildkite/scripts/publish_nightly_images.sh` pushes the ci, dev and prod
-images to GAR and the dev image to Docker Hub as `nightly`.
+images to GAR and the dev image to Docker Hub as `nightly`. A `soft_fail`
+follow-up step (`publish_nightly_experimental_gar`) then runs
+`.buildkite/scripts/publish_nightly_experimental_gar.sh` to push
+`vllm-torchtpu-dev-experimental` (the nightly dev image with `rvllm`) to GAR
+only (`nightly-YYYYMMDD` and `latest`).
 
 ## Pipeline settings (Buildkite, made by hand)
 
@@ -82,6 +90,10 @@ images to GAR and the dev image to Docker Hub as `nightly`.
 - PyPI: a Google Trusted Publisher for
   `ci-release@cloud-ullm-inference-ci-cd.iam.gserviceaccount.com` on both
   `vllm-torchtpu-core` and `vllm-torchtpu`.
+- GCS: read access for
+  `ci-release@cloud-ullm-inference-ci-cd.iam.gserviceaccount.com` on
+  `gs://tpu-commons-ci` so `publish_nightly_experimental_gar` can fetch the
+  experimental `rvllm` binary.
 
 ## Cut-over from vllm-torchtpu-nightly-image
 

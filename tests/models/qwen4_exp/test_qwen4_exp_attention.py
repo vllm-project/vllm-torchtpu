@@ -17,12 +17,28 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import torch
+import vllm.model_executor.layers.linear as vllm_linear
+import vllm.model_executor.layers.rotary_embedding as vllm_rope
+import vllm.model_executor.parameter as vllm_parameter
+from torch._subclasses.fake_tensor import FakeTensorMode
+from transformers import Qwen4ExpTextConfig
+from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
+from vllm.distributed import parallel_state
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_torchtpu.models.qwen4_exp.attention.layout import (
+from vllm_torchtpu.models.qwen4_exp.layers.attention import Qwen4ExpAttention
+from vllm_torchtpu.models.qwen4_exp.layers.attention import attention as attn_mod
+from vllm_torchtpu.models.qwen4_exp.layers.attention.layout import (
     Axis,
     QKVLayout,
     TensorLayout,
@@ -35,13 +51,20 @@ from vllm_torchtpu.models.qwen4_exp.attention.layout import (
     verify_qkv,
     verify_tensor,
 )
-from vllm_torchtpu.models.qwen4_exp.attention.plan import (
+from vllm_torchtpu.models.qwen4_exp.layers.attention.plan import (
     AttentionDesc,
     AttentionPlan,
     CoreAttn,
     OutProj,
     QKVProj,
 )
+from vllm_torchtpu.models.qwen4_exp.layers.attention.qsa import (
+    Qwen4ExpQSA,
+    dense_max_model_len,
+)
+
+if TYPE_CHECKING:
+    from vllm.config import ModelConfig
 
 _PKG_DIR = Path(__file__).resolve().parents[3] / "src/vllm_torchtpu/models/qwen4_exp"
 
@@ -52,6 +75,7 @@ def _desc(
     kv_layout: KVCacheLayout = KVCacheLayout.LBNHC,
     dtype: torch.dtype = torch.bfloat16,
     kv_cache_dtype: torch.dtype = torch.float8_e4m3fn,
+    batched_rpa: bool = False,
 ) -> AttentionDesc:
     return AttentionDesc(
         num_heads=16,
@@ -61,6 +85,7 @@ def _desc(
         kv_cache_dtype=kv_cache_dtype,
         kv_layout=kv_layout,
         sparse=sparse,
+        batched_rpa=batched_rpa,
     )
 
 
@@ -92,23 +117,23 @@ def test_layout_equality_catches_merge_order_and_packing_mismatches() -> None:
 
 
 def test_layout_expected_shapes_and_verify() -> None:
-    assert expected_shape(unfused_o(), T=64, H_kv=2, G=8, D=128) == (64, 16, 128)
-    assert expected_shape(packed_q(), T=64, H_kv=2, G=8, D=128) == (2, 64, 4, 2, 128)
-    assert expected_shape(kv_nhd(), T=64, H_kv=2, G=8, D=128) == (64, 1, 4, 128)
-    assert expected_shape(kv_nhd(), T=64, H_kv=2, G=8, D=256) == (64, 2, 4, 128)
-    assert expected_shape(kv_nhd(fold_lanes=False), T=64, H_kv=2, G=8, D=256) == (
+    assert expected_shape(unfused_o(), t=64, h_kv=2, g=8, d=128) == (64, 16, 128)
+    assert expected_shape(packed_q(), t=64, h_kv=2, g=8, d=128) == (2, 64, 4, 2, 128)
+    assert expected_shape(kv_nhd(), t=64, h_kv=2, g=8, d=128) == (64, 1, 4, 128)
+    assert expected_shape(kv_nhd(), t=64, h_kv=2, g=8, d=256) == (64, 2, 4, 128)
+    assert expected_shape(kv_nhd(fold_lanes=False), t=64, h_kv=2, g=8, d=256) == (
         64,
         1,
         4,
         256,
     )
-    assert expected_shape(kv_hnd(), T=64, H_kv=2, G=8, D=128, page_size=128) == (
+    assert expected_shape(kv_hnd(), t=64, h_kv=2, g=8, d=128, page_size=128) == (
         4,
         32,
         4,
         128,
     )
-    assert expected_shape(kv_hnd(), T=64, H_kv=2, G=8, D=256, page_size=16) == (
+    assert expected_shape(kv_hnd(), t=64, h_kv=2, g=8, d=256, page_size=16) == (
         4,
         64,
         4,
@@ -119,21 +144,19 @@ def test_layout_expected_shapes_and_verify() -> None:
         verify_tensor(
             packed_q(),
             torch.empty((64, 16, 128), dtype=torch.bfloat16),
-            T=64,
-            H_kv=2,
-            G=8,
-            D=128,
+            t=64,
+            h_kv=2,
+            g=8,
+            d=128,
         )
 
 
 def test_layout_verify_works_under_fake_tensor_mode() -> None:
-    from torch._subclasses.fake_tensor import FakeTensorMode
-
     with FakeTensorMode():
         q = torch.empty((2, 64, 4, 2, 128), dtype=torch.bfloat16)
         nhd = torch.empty((64, 1, 4, 128), dtype=torch.float8_e4m3fn)
         verify_qkv(
-            QKVLayout(q=packed_q(), kv=kv_nhd()), q, nhd, T=64, H_kv=2, G=8, D=128
+            QKVLayout(q=packed_q(), kv=kv_nhd()), q, nhd, t=64, h_kv=2, g=8, d=128
         )
 
         hnd = torch.empty((4, 32, 4, 128), dtype=torch.float8_e4m3fn)
@@ -141,10 +164,10 @@ def test_layout_verify_works_under_fake_tensor_mode() -> None:
             QKVLayout(q=packed_q(), kv=kv_hnd()),
             q,
             hnd,
-            T=64,
-            H_kv=2,
-            G=8,
-            D=128,
+            t=64,
+            h_kv=2,
+            g=8,
+            d=128,
             page_size=128,
         )
 
@@ -155,6 +178,26 @@ def test_layout_verify_works_under_fake_tensor_mode() -> None:
 def test_attention_plan_resolve_defaults() -> None:
     dense = AttentionPlan.resolve(_desc(sparse=False))
     assert dense == AttentionPlan(
+        qkv_proj=QKVProj.UNFUSED,
+        core_attn=CoreAttn.RPA_V3,
+        out_proj=OutProj.UNFUSED,
+        qkv_layout=unfused_qkv(torch.bfloat16),
+        o_layout=unfused_o(torch.bfloat16),
+    )
+
+    dense_batched = AttentionPlan.resolve(_desc(sparse=False, batched_rpa=True))
+    assert dense_batched == AttentionPlan(
+        qkv_proj=QKVProj.UNFUSED,
+        core_attn=CoreAttn.BATCHED_RPA,
+        out_proj=OutProj.UNFUSED,
+        qkv_layout=unfused_qkv(torch.bfloat16),
+        o_layout=unfused_o(torch.bfloat16),
+    )
+
+    dense_hnd = AttentionPlan.resolve(
+        _desc(sparse=False, kv_layout=KVCacheLayout.LBHNC, batched_rpa=True)
+    )
+    assert dense_hnd == AttentionPlan(
         qkv_proj=QKVProj.UNFUSED,
         core_attn=CoreAttn.RPA_V3,
         out_proj=OutProj.UNFUSED,
@@ -178,7 +221,14 @@ def test_attention_plan_rejects_unsupported_stage_overrides() -> None:
     with pytest.raises(ValueError, match="No compatible"):
         AttentionPlan.resolve(_desc(sparse=False), out_proj=OutProj.FUSED)
     with pytest.raises(ValueError, match="No compatible"):
-        AttentionPlan.resolve(_desc(sparse=False), core_attn=CoreAttn.BATCHED_RPA)
+        AttentionPlan.resolve(
+            _desc(sparse=False, kv_layout=KVCacheLayout.LBHNC, batched_rpa=True),
+            core_attn=CoreAttn.BATCHED_RPA,
+        )
+    with pytest.raises(ValueError, match="No compatible"):
+        AttentionPlan.resolve(
+            _desc(sparse=True, batched_rpa=True), core_attn=CoreAttn.BATCHED_RPA
+        )
     with pytest.raises(ValueError, match="No compatible"):
         AttentionPlan.resolve(_desc(sparse=False), core_attn=CoreAttn.QSA)
     with pytest.raises(ValueError, match="No compatible"):
@@ -200,10 +250,12 @@ def _imported_modules(path: Path) -> set[str]:
 
 
 def test_qwen4_exp_import_hierarchy_is_strictly_top_down_and_independent() -> None:
-    # 1. Pure leaf modules (attention/layout.py, ops/*) never import vllm or layers.
+    # 1. Pure leaf modules (layers/attention/layout.py, ops/*, kernels/*) never
+    # import vllm or upper-tier modules.
     for leaf in [
-        _PKG_DIR / "attention" / "layout.py",
+        _PKG_DIR / "layers" / "attention" / "layout.py",
         *(_PKG_DIR / "ops").glob("*.py"),
+        *(_PKG_DIR / "kernels").glob("*.py"),
     ]:
         imports = _imported_modules(leaf)
         assert not any(m == "vllm" or m.startswith("vllm.") for m in imports), (
@@ -211,7 +263,12 @@ def test_qwen4_exp_import_hierarchy_is_strictly_top_down_and_independent() -> No
         )
         assert not any(
             m.startswith("vllm_torchtpu.models.qwen4_exp.")
-            and not m.startswith("vllm_torchtpu.models.qwen4_exp.ops.")
+            and not m.startswith(
+                (
+                    "vllm_torchtpu.models.qwen4_exp.ops.",
+                    "vllm_torchtpu.models.qwen4_exp.kernels.",
+                )
+            )
             for m in imports
         ), f"{leaf.name} must not import model/layer modules: {sorted(imports)}"
 
@@ -225,29 +282,49 @@ def test_qwen4_exp_import_hierarchy_is_strictly_top_down_and_independent() -> No
         }
 
     # 2. Strict top-down and sibling independence within qwen4_exp.
-    assert local("ple.py") <= {"ops.ple_state"}
-    assert local("attention/layout.py") == set()
-    assert local("attention/qsa.py") <= {"attention.layout", "ops.qsa"}
-    assert local("attention/plan.py") <= {"attention.layout", "attention.qsa"}
-    assert local("attention/attention.py") <= {
-        "attention.plan",
-        "attention.qsa",
+    assert local("layers/ple.py") <= {"ops.ple", "adapter.ple_state"}
+    assert local("layers/attention/layout.py") == set()
+    assert local("layers/attention/metadata.py") == set()
+    assert local("layers/attention/qsa.py") <= {
+        "layers.attention.layout",
+        "layers.attention.metadata",
+        "adapter.qsa",
+    }
+    assert local("layers/attention/plan.py") <= {
+        "layers.attention.layout",
+        "layers.attention.qsa",
+    }
+    assert local("layers/attention/attention.py") <= {
+        "layers.attention.metadata",
+        "layers.attention.plan",
+        "layers.attention.qsa",
+        "adapter.dense_attn",
         "ops.dense_attn",
     }
-    assert local("attention/__init__.py") <= {"attention.attention"}
-    assert local("model.py") <= {"attention", "ple"}
+    assert local("distributed/sequence_parallel.py") == set()
+    assert local("distributed/mesh.py") == set()
+    assert local("adapter/router.py") <= {"adapter.cache_key"}
+    assert local("layers/moe.py") <= {
+        "adapter.moe",
+        "adapter.router",
+        "distributed.mesh",
+        "distributed.sequence_parallel",
+        "ops.token_padding",
+    }
+    assert local("layers/attention/__init__.py") <= {"layers.attention.attention"}
+    assert local("model.py") <= {
+        "layers.attention",
+        "layers.moe",
+        "layers.ple",
+        "distributed.sequence_parallel",
+    }
 
 
 # ── Real Qwen4ExpAttention / AttentionDesc / Qwen4ExpQSA CPU tests ─────────
 
 
 def test_attention_desc_from_configs_resolves_kv_dtypes() -> None:
-    from types import SimpleNamespace
-    from typing import cast
-
-    from vllm.config import CacheConfig, ModelConfig
-
-    model_cfg = cast(ModelConfig, SimpleNamespace(dtype=torch.bfloat16))
+    model_cfg = cast("ModelConfig", SimpleNamespace(dtype=torch.bfloat16))
     for cache_dtype_str, expected_kv in [
         ("auto", torch.bfloat16),
         ("fp8", torch.float8_e4m3fn),
@@ -255,7 +332,7 @@ def test_attention_desc_from_configs_resolves_kv_dtypes() -> None:
         ("fp8_e5m2", torch.float8_e5m2),
     ]:
         cache_cfg = cast(
-            CacheConfig,
+            "CacheConfig",
             SimpleNamespace(
                 cache_dtype=cache_dtype_str,
                 get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
@@ -272,6 +349,7 @@ def test_attention_desc_from_configs_resolves_kv_dtypes() -> None:
         assert desc.dtype == torch.bfloat16
         assert desc.kv_cache_dtype == expected_kv
         assert desc.kv_layout is KVCacheLayout.LBHNC
+        assert desc.batched_rpa is False
 
 
 @pytest.mark.parametrize(
@@ -291,16 +369,9 @@ def test_tp_head_counts_and_head_dim_fallback(
     expected_q: int,
     expected_kv: int,
 ) -> None:
-    from types import SimpleNamespace
-    from typing import cast
-
-    from transformers import Qwen4ExpTextConfig
-
-    from vllm_torchtpu.models.qwen4_exp.attention import attention as attn_mod
-
     monkeypatch.setattr(attn_mod, "get_tensor_model_parallel_world_size", lambda: tp)
     cfg = cast(
-        Qwen4ExpTextConfig,
+        "Qwen4ExpTextConfig",
         SimpleNamespace(
             num_attention_heads=num_q,
             num_key_value_heads=num_kv,
@@ -313,46 +384,39 @@ def test_tp_head_counts_and_head_dim_fallback(
     assert (cfg.head_dim or (cfg.hidden_size // cfg.num_attention_heads)) == 256
 
 
-@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize(
+    ("sparse", "attn_batched_rpa", "expected_core"),
+    [
+        (False, False, CoreAttn.RPA_V3),
+        (False, True, CoreAttn.BATCHED_RPA),
+        (True, False, CoreAttn.QSA),
+    ],
+)
 def test_qwen4_exp_attention_init_and_forward_cpu(
-    monkeypatch: pytest.MonkeyPatch, sparse: bool
+    monkeypatch: pytest.MonkeyPatch,
+    sparse: bool,
+    attn_batched_rpa: bool,
+    expected_core: CoreAttn,
 ) -> None:
-    """Instantiates real Qwen4ExpAttention and runs forward for RPA_V3 and QSA."""
-    from types import SimpleNamespace
-    from typing import cast
-
-    import vllm.distributed.parallel_state as parallel_state
-    import vllm.model_executor.layers.linear as vllm_linear
-    import vllm.model_executor.layers.rotary_embedding as vllm_rope
-    import vllm.model_executor.parameter as vllm_parameter
-    from transformers import Qwen4ExpTextConfig
-    from vllm.config import (
-        CacheConfig,
-        DeviceConfig,
-        ModelConfig,
-        VllmConfig,
-        set_current_vllm_config,
+    """Instantiates real Qwen4ExpAttention and runs RPA_V3, BATCHED_RPA, and QSA."""
+    monkeypatch.setattr(
+        attn_mod, "load_batched_rpa_op", lambda: (lambda *_a, **_kw: None)
     )
-
-    from vllm_torchtpu.models.qwen4_exp.attention import Qwen4ExpAttention
-    from vllm_torchtpu.models.qwen4_exp.attention import attention as attn_mod
-    from vllm_torchtpu.models.qwen4_exp.attention.qsa import dense_max_model_len
-
     for mod in (parallel_state, vllm_linear, vllm_parameter, attn_mod):
         if hasattr(mod, "get_tensor_model_parallel_rank"):
             monkeypatch.setattr(mod, "get_tensor_model_parallel_rank", lambda: 0)
         if hasattr(mod, "get_tensor_model_parallel_world_size"):
             monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 1)
 
-    T, K, H_q, H_kv, D = 8, 256, 4, 2, 128
+    num_tokens, hidden_size, num_heads, num_kv_heads, head_dim = 8, 256, 4, 2, 128
     cfg = Qwen4ExpTextConfig(
         vocab_size=512,
-        hidden_size=K,
+        hidden_size=hidden_size,
         num_hidden_layers=1,
         layer_types=["indexed_attention"],
-        num_attention_heads=H_q,
-        num_key_value_heads=H_kv,
-        head_dim=D,
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        head_dim=head_dim,
         indexer_n_heads=4,
         indexer_kv_heads=1,
         indexer_head_dim=128,
@@ -367,7 +431,7 @@ def test_qwen4_exp_attention_init_and_forward_cpu(
         cache_cfg, "get_resolved_kv_cache_layout", lambda: KVCacheLayout.LBNHC
     )
     model_cfg = cast(
-        ModelConfig,
+        "ModelConfig",
         SimpleNamespace(
             dtype=torch.bfloat16,
             max_model_len=64 if sparse else 16,
@@ -386,8 +450,9 @@ def test_qwen4_exp_attention_init_and_forward_cpu(
                 cache_config=cache_cfg,
                 quant_config=None,
                 prefix="model.layers.0.self_attn",
+                attn_batched_rpa=attn_batched_rpa,
             )
-            assert layer.plan.core_attn is (CoreAttn.QSA if sparse else CoreAttn.RPA_V3)
+            assert layer.plan.core_attn is expected_core
             assert (layer.indexer is not None) is sparse
 
             # Stub self.attn to exercise _qkv_proj -> _core_attn -> _out_proj on CPU.
@@ -406,20 +471,36 @@ def test_qwen4_exp_attention_init_and_forward_cpu(
 
             monkeypatch.setattr(layer, "attn", _FakeAttn())
             out = layer(
-                torch.arange(T, dtype=torch.int64),
-                torch.zeros((T, K), dtype=torch.bfloat16),
+                torch.arange(num_tokens, dtype=torch.int64),
+                torch.zeros((num_tokens, hidden_size), dtype=torch.bfloat16),
             )
-            assert tuple(out.shape) == (T, K)
+            assert tuple(out.shape) == (num_tokens, hidden_size)
             assert out.dtype == torch.bfloat16
-            assert seen_shapes == [((T, H_q * D), (T, H_kv * D), (T, H_kv * D))]
+            if expected_core is CoreAttn.BATCHED_RPA:
+                # Warmup (empty kv_cache) returns zeros without invoking self.attn.
+                assert seen_shapes == []
+            else:
+                assert seen_shapes == [
+                    (
+                        (num_tokens, num_heads * head_dim),
+                        (num_tokens, num_kv_heads * head_dim),
+                        (num_tokens, num_kv_heads * head_dim),
+                    )
+                ]
             if sparse:
                 assert layer.indexer is not None
                 with pytest.raises(NotImplementedError, match="packed KV layout"):
                     layer.indexer(
-                        q=torch.zeros((T, H_q, D), dtype=torch.bfloat16),
-                        kv=torch.zeros((T, 1, 4, D), dtype=torch.float8_e4m3fn),
-                        positions=torch.arange(T, dtype=torch.int64),
-                        hidden_states=torch.zeros((T, K), dtype=torch.bfloat16),
+                        q=torch.zeros(
+                            (num_tokens, num_heads, head_dim), dtype=torch.bfloat16
+                        ),
+                        kv=torch.zeros(
+                            (num_tokens, 1, 4, head_dim), dtype=torch.float8_e4m3fn
+                        ),
+                        positions=torch.arange(num_tokens, dtype=torch.int64),
+                        hidden_states=torch.zeros(
+                            (num_tokens, hidden_size), dtype=torch.bfloat16
+                        ),
                         main_pool=torch.empty((0,), dtype=torch.bfloat16),
                         metadata=None,
                         kv_scales=None,
@@ -432,15 +513,8 @@ def test_qwen4_exp_attention_init_and_forward_cpu(
 
 
 def test_qwen4_exp_qsa_validates_indexer_config() -> None:
-    from types import SimpleNamespace
-    from typing import cast
-
-    from transformers import Qwen4ExpTextConfig
-
-    from vllm_torchtpu.models.qwen4_exp.attention.qsa import Qwen4ExpQSA
-
     bad_kv = cast(
-        Qwen4ExpTextConfig,
+        "Qwen4ExpTextConfig",
         SimpleNamespace(
             indexer_kv_heads=2,
             indexer_head_dim=64,
@@ -465,7 +539,7 @@ def test_qwen4_exp_qsa_validates_indexer_config() -> None:
         )
 
     bad_dim = cast(
-        Qwen4ExpTextConfig,
+        "Qwen4ExpTextConfig",
         SimpleNamespace(
             indexer_kv_heads=1,
             indexer_head_dim=256,

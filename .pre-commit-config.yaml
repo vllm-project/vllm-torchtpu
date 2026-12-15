@@ -153,6 +153,18 @@ repos:
     additional_dependencies: [pyrefly==1.3.0]
     pass_filenames: false
     always_run: true
+  - id: qwen4-exp-lint
+    name: Qwen4Exp lint, import contracts, and strict types
+    # Scoped to core qwen4_exp (src + tests); AST rules live under
+    # tests/models/qwen4_exp/ and import-linter contracts under
+    # src/vllm_torchtpu/models/qwen4_exp/.importlinter so future rule changes
+    # need no edits to this file.
+    entry: python tests/models/qwen4_exp/lint.py --check-imports --check-types
+    language: python
+    additional_dependencies: [import-linter==2.17, pyrefly==1.3.0]
+    files: ^(src/vllm_torchtpu|tests)/models/qwen4_exp/
+    exclude: ^(src/vllm_torchtpu|tests)/models/qwen4_exp/(experimental|alibaba)/
+    pass_filenames: false
   - id: suggestion
     name: Suggestion
     entry: bash -c 'echo "To bypass pre-commit hooks, add --no-verify to git commit."'

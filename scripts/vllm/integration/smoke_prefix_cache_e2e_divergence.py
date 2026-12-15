@@ -16,6 +16,7 @@ import argparse
 import json
 import math
 import os
+import statistics
 import sys
 import time
 import urllib.error
@@ -227,7 +228,7 @@ def output_diff(cold: dict, warm: dict, logprob_atol: float) -> dict:
     }
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Output-level E2E repro for prefix-cache warm-hit drift. The test "
@@ -279,6 +280,16 @@ def parse_args() -> argparse.Namespace:
         default=env_float("PREFIX_E2E_DIVERGENCE_LOGPROB_ATOL", 1e-3),
     )
     parser.add_argument(
+        "--logprob-median-atol",
+        type=float,
+        help=(
+            "Optional cap on the high median of per-attempt "
+            "max_logprob_absdiff across cache-hit attempts. When set, "
+            "--logprob-atol acts as the per-attempt ceiling while this flag "
+            "enforces the tighter aggregate bound."
+        ),
+    )
+    parser.add_argument(
         "--salt-prefix",
         default=os.environ.get(
             "PREFIX_E2E_DIVERGENCE_SALT_PREFIX", "prefix-e2e-divergence"
@@ -295,17 +306,24 @@ def parse_args() -> argparse.Namespace:
         "X-data-parallel-rank header; through a P/D proxy, of both engines. "
         "Replicas differ slightly in greedy output, and this compares tokens.",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     if args.attempts < 1:
         raise SystemExit("--attempts must be positive")
     if args.line_count < 1:
         raise SystemExit("--line-count must be positive")
     if args.max_tokens < 1:
         raise SystemExit("--max-tokens must be positive")
+    if not math.isfinite(args.logprob_atol) or args.logprob_atol < 0:
+        raise SystemExit("--logprob-atol must be finite and non-negative")
+    if args.logprob_median_atol is not None:
+        if not math.isfinite(args.logprob_median_atol) or args.logprob_median_atol < 0:
+            raise SystemExit("--logprob-median-atol must be finite and non-negative")
+        if not args.no_logprobs and args.logprob_median_atol > args.logprob_atol:
+            raise SystemExit("--logprob-median-atol must not exceed --logprob-atol")
 
     if args.chat_template_kwargs is not None:
         CHAT_TEMPLATE_KWARGS.clear()
@@ -315,12 +333,17 @@ def main() -> int:
     url = f"http://{args.host}:{args.port}/v1/chat/completions"
     run_id = args.run_id if args.run_id is not None else str(int(time.time() * 1000))
     hit_attempts = 0
+    hit_logprob_diffs: list[float] = []
 
     print("=== PREFIX CACHE E2E DIVERGENCE REPRO ===", flush=True)
     print(f"ATTEMPTS {args.attempts}", flush=True)
     print(f"LINE_COUNT {args.line_count}", flush=True)
     print(f"MAX_TOKENS {args.max_tokens}", flush=True)
     print(f"LOGPROBS_REQUESTED {int(not args.no_logprobs)}", flush=True)
+    if not args.no_logprobs:
+        print(f"LOGPROB_ATOL {args.logprob_atol}", flush=True)
+        if args.logprob_median_atol is not None:
+            print(f"LOGPROB_MEDIAN_ATOL {args.logprob_median_atol}", flush=True)
 
     for attempt in range(args.attempts):
         salt = f"{args.salt_prefix}-{run_id}-{attempt:02d}"
@@ -381,9 +404,36 @@ def main() -> int:
             print("PREFIX_E2E_DIVERGENCE_BUG_CONFIRMED 1")
             return 1
 
+        if not args.no_logprobs:
+            hit_logprob_diffs.append(diff["max_logprob_absdiff"])
+
     if hit_attempts == 0:
         print("PREFIX_E2E_DIVERGENCE_NO_LOCAL_HIT_ATTEMPTS")
         return 1
+
+    if not args.no_logprobs:
+        median_logprob_absdiff = statistics.median_high(hit_logprob_diffs)
+        max_logprob_absdiff = max(hit_logprob_diffs)
+        median_equal = (
+            args.logprob_median_atol is None
+            or median_logprob_absdiff <= args.logprob_median_atol
+        )
+        summary = {
+            "hit_attempts": hit_attempts,
+            "logprob_atol": args.logprob_atol,
+            "logprob_median_atol": args.logprob_median_atol,
+            "logprob_median_equal": median_equal,
+            "max_logprob_absdiff": max_logprob_absdiff,
+            "median_logprob_absdiff": median_logprob_absdiff,
+        }
+        print(
+            "PREFIX_E2E_DIVERGENCE_SUMMARY "
+            + json.dumps(summary, ensure_ascii=False, sort_keys=True),
+            flush=True,
+        )
+        if not median_equal:
+            print("PREFIX_E2E_DIVERGENCE_BUG_CONFIRMED 1")
+            return 1
 
     print("PREFIX_E2E_DIVERGENCE_BUG_CONFIRMED 0")
     print("PREFIX_E2E_DIVERGENCE_OK 1")
