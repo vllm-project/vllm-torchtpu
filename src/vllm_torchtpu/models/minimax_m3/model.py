@@ -755,12 +755,16 @@ class _PingPongMetadata:
         positions as an input where the unsplit trace does (after the
         layer's norm and qkv weights; vllm_torchtpu shape_variants needs
         every trace of a bucket group to take its inputs in one order)."""
-        # The full-length narrow (a view) gives the positions' length its
-        # use, as the unsplit trace's rope does: the trace then keeps the
-        # length's graph input once the length is stated equal to the
-        # token count (`MiniMaxM3Model._forward_sp_pingpong`).
+        # A narrow of ``half`` rows, not a slice: the rows' count is then
+        # the token count's, never the positions' own length (a slice's is
+        # min(len(positions), end) - start), so no size downstream is made
+        # of the positions' length, which the per-bucket compile does not
+        # make concrete (an all-gather's output size of it failed the
+        # compile on TPU). The full-length view before it consumes that
+        # length, so the trace keeps it as an input where the unsplit
+        # trace's rope does (it is never stated equal to the token count).
         full = positions.narrow(0, 0, positions.shape[0])
-        return full[self.index * self.half : (self.index + 1) * self.half]
+        return full.narrow(0, self.index * self.half, self.half)
 
     def __call__(
         self, metadata: AttentionMetadata, *first: torch.Tensor | None
@@ -1287,15 +1291,6 @@ class MiniMaxM3Model(nn.Module):
         states: list = [(None, None)] * _PINGPONG_MICROBATCHES
         for idx, layer in enumerate(self.layers):
             out = layer.forward_sp_pingpong(positions, microbatches, states)
-            if idx == 0:
-                # The unsplit trace learns at the rope that positions has the
-                # step's rows (its rows meet the qkv rows): its length symbol
-                # becomes the token count. A microbatch's slice does not tell
-                # the trace that, and a size symbol of its own is never made
-                # concrete by the per-bucket compile. State it here, after
-                # the first layer (`_PingPongMetadata.positions_of` keeps the
-                # length's graph input the unsplit trace has).
-                torch._check(positions.shape[0] == inputs_embeds.shape[0])
             states = [(shard, update) for _, shard, update in out]
             if idx > 0 and idx in self.aux_hidden_state_layers:
                 aux_hidden_states.append(

@@ -737,15 +737,26 @@ def _signature(monkeypatch, tokens, **kw):
     graphs = []
 
     def backend(gm, example_inputs):
-        # The symbols the inputs' sizes are made of: the compile makes each
-        # concrete per bucket, so a size symbol of its own (e.g. the
-        # positions' length, not unified with the token count) stays
-        # symbolic there ("SymIntArrayRef expected to contain only concrete
-        # integers").
+        # The symbols the graph's computed sizes are made of: one, the
+        # token count. A size made of another input's own length (e.g. a
+        # slice of positions, min(len(positions), end) - start) stays
+        # symbolic in the per-bucket compile on TPU ("SymIntArrayRef
+        # expected to contain only concrete integers").
         symbols = set()
         for node in gm.graph.nodes:
             value = node.meta.get("example_value", node.meta.get("val"))
-            if node.op == "placeholder" and isinstance(value, torch.Tensor):
+            # (A view of an input, e.g. positions' full-length narrow, has
+            # that input's sizes; what is computed from it counts.)
+            view_of_input = (
+                "narrow" in str(node.target)
+                and node.args
+                and getattr(node.args[0], "op", None) == "placeholder"
+            )
+            if (
+                node.op != "placeholder"
+                and not view_of_input
+                and isinstance(value, torch.Tensor)
+            ):
                 symbols |= free_symbols(value)
         graphs.append(
             (shape_variants.graph_signature(gm), len(gm.graph.nodes), len(symbols))
