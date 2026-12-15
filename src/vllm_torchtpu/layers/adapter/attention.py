@@ -1098,15 +1098,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self, use_pcp_streaming: bool, entry_params: Mapping[str, Any]
     ) -> int | None:
         """The chunk_prefill_size the layer-major kernel gets: only RPA v3
-        entries declare it (`entry_params` is the entry's signature)."""
-        # TODO: the hd64 kernel has a PREFILL stage too, but
-        # `sharded_ragged_paged_attention` does not pass chunk_prefill_size to
-        # it yet, so head_dim 64 layers get none.
-        if (
-            use_pcp_streaming
-            or self.head_size == 64
-            or "chunk_prefill_size" not in entry_params
-        ):
+        entries declare it (`entry_params` is the entry's signature). They
+        pass it to the hd64 kernel for head_dim 64, which has the stage too."""
+        if use_pcp_streaming or "chunk_prefill_size" not in entry_params:
             return None
         return self.chunk_prefill_size
 
