@@ -19,6 +19,7 @@ test runner.
 """
 
 import collections
+import dataclasses
 from types import SimpleNamespace
 
 import jax
@@ -1035,22 +1036,52 @@ def test_calculate_tiling_scales_bucket_base_with_group_density(monkeypatch):
         )
         return calculate_tiling(dims, lhs_cfgs, rhs_cfgs, limit, fuse_act=fuse_act)
 
-    # TPU v7x sparse decode batches (< 24 rows/group, bf16 LHS) use {16, 32, 48, 64}.
+    # TPU v7x sparse decode batches (< 24 rows/group, bf16 LHS) start the ladder at
+    # 16 rows. Block-32 MXFP4 dequantizes in VMEM: a two-deep weight pipeline, and
+    # as many 16-row buckets as fit 2^25 unrolled weights (3584 x 1536 x 2 -> 3).
     t_m64 = _tiles_for(64)
-    assert (t_m64.bucket_base, t_m64.tile_m) == (16, 64)
+    assert (t_m64.bucket_base, t_m64.tile_m, t_m64.rhs_buffer_count) == (16, 48, 2)
     t_m1024 = _tiles_for(1024)
-    assert (t_m1024.bucket_base, t_m1024.tile_m) == (16, 64)
+    assert (t_m1024.bucket_base, t_m1024.tile_m) == (16, 48)
     t_g96_m2048 = _tiles_for(2048, size_group=96)
-    assert (t_g96_m2048.bucket_base, t_g96_m2048.tile_m) == (16, 64)
+    assert (t_g96_m2048.bucket_base, t_g96_m2048.tile_m) == (16, 48)
     # EP-sharded group_sizes (size_lhs_group=128 > size_group=16) uses size_lhs_group.
     t_ep = _tiles_for(1024, size_group=16, size_lhs_group=128)
-    assert (t_ep.bucket_base, t_ep.tile_m) == (16, 64)
+    assert (t_ep.bucket_base, t_ep.tile_m) == (16, 48)
+    # Block-16 NVFP4 decode at Mistral Large 3's EP8xTP2 shapes: gate_up's whole
+    # 7168 x 2048 x 2 tile keeps one bucket, down's 2048 x 7168 tile two.
+    rhs_nvfp4 = dataclasses.replace(rhs_mxfp4, quant_block_size=16)
+    t_gate_up = _tiles_for(
+        128, size_group=16, size_k=7168, size_n=4096, rhs_cfgs=rhs_nvfp4
+    )
+    assert (t_gate_up.tile_m, t_gate_up.tile_n, t_gate_up.rhs_buffer_count) == (
+        16,
+        2048,
+        2,
+    )
+    t_down = _tiles_for(
+        128,
+        size_group=16,
+        size_k=2048,
+        size_n=7168,
+        rhs_cfgs=rhs_nvfp4,
+        fuse_act=None,
+    )
+    assert (t_down.tile_m, t_down.tile_n, t_down.rhs_buffer_count) == (32, 7168, 2)
+    # Block scales applied after the matmul keep {16, 32, 48, 64}, three-deep.
+    t_fp8_sparse = _tiles_for(64, rhs_cfgs=rhs_fp8)
+    assert (
+        t_fp8_sparse.bucket_base,
+        t_fp8_sparse.tile_m,
+        t_fp8_sparse.rhs_buffer_count,
+    ) == (16, 64, 3)
 
     # Dense / prefill batches (>= 24 rows/group) keep the full 64-row bucket_base.
     t_g56_m2048 = _tiles_for(2048, size_group=56)
     assert (t_g56_m2048.bucket_base, t_g56_m2048.tile_m) == (64, 256)
     t_prefill = _tiles_for(4096, size_group=56)
     assert (t_prefill.bucket_base, t_prefill.tile_m) == (64, 256)
+    assert t_prefill.rhs_buffer_count == 3
 
     # W8A8 calls (lhs_cfgs.should_quantize=True) keep their 128-row bucket_base.
     t_w8a8 = _tiles_for(512, size_group=64, lhs_cfgs=lhs_fp8, rhs_cfgs=rhs_fp8)

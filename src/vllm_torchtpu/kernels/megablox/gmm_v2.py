@@ -282,6 +282,8 @@ class TileSizes:
     tile_k: int
     tile_n: int
     bucket_base: int
+    # Pipeline depth of the rhs weight tiles.
+    rhs_buffer_count: int = 3
 
 
 @dataclasses.dataclass(frozen=True)
@@ -422,7 +424,7 @@ def generate_block_specs(
     rhs_weight_spec = pl.BlockSpec(
         (None, cfgs.tiles.tile_k, cfgs.tiles.tile_n),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=3),
+        pipeline_mode=pl.Buffered(buffer_count=cfgs.tiles.rhs_buffer_count),
     )
     rhs_scale_block_spec = rhs_bias_block_spec = rhs_global_scale_spec = None
     if cfgs.rhs_cfgs.has_bias:
@@ -720,7 +722,8 @@ def inner_kernel(
     branches = []
     for bucket_idx in range(cfgs.tiles.tile_m // cfgs.tiles.bucket_base):
         branches.append(functools.partial(run_matmul_step, bucket_idx=bucket_idx))
-    bucket_idx = m_end_local // cfgs.tiles.bucket_base
+    # The smallest bucket holding the tile's rows (a gm tile has at least one).
+    bucket_idx = (m_end_local - 1) // cfgs.tiles.bucket_base
     lax.switch(bucket_idx, branches)
 
 
@@ -1002,6 +1005,12 @@ def kernel_main(
 # extra M tiles.
 _SPARSE_BF16_LHS_MAX_ROWS_PER_GROUP = 24
 
+# Weight elements a dequantizing sparse-decode kernel may unroll across its M
+# buckets. In the Mistral Large 3 NVFP4 decode step on v7x, a gate_up kernel of
+# two 7168x4096 bucket bodies (~29k bundles) cost 4-9 us more per call than in a
+# standalone bench, which showed it 3.6 us faster than one bucket.
+_SPARSE_DECODE_MAX_UNROLLED_WEIGHTS = 1 << 25
+
 
 def calculate_tiling(
     dims: Dimensions,
@@ -1026,15 +1035,25 @@ def calculate_tiling(
     bf16_bf16_tile_m = 128
     rhs_mod = min(pl.cdiv(16, rhs_bits), 2)
     tile_m = bf16_bf16_tile_m // rhs_mod
-    if lhs_cfgs.should_quantize:
-        tile_m *= 2
-    elif (
-        tpu_info.generation == 7
+    sparse_decode = (
+        not lhs_cfgs.should_quantize
+        and tpu_info.generation == 7
         and rhs_cfgs.quant_dtype is not None
         and rhs_bits < 16
         and dims.size_group > 1
         and dims.size_m < _SPARSE_BF16_LHS_MAX_ROWS_PER_GROUP * dims.size_lhs_group
-    ):
+    )
+    # A sparse decode tile that dequantizes a 4-bit RHS block in VMEM computes
+    # for longer than the block's DMA takes, so a third buffer adds no overlap;
+    # it only makes the first two blocks' DMAs share HBM bandwidth, delaying
+    # tile 0.
+    dequant_sparse_decode = (
+        sparse_decode and rhs_bits <= 4 and rhs_cfgs.should_dequantize_before_matmul
+    )
+    rhs_buffer_count = 2 if dequant_sparse_decode else 3
+    if lhs_cfgs.should_quantize:
+        tile_m *= 2
+    elif sparse_decode:
         # For TPU v7x sparse multi-group decode batches with quantized RHS and
         # bf16 LHS (e.g. subchannel weight-only quantization below
         # `_SPARSE_BF16_LHS_MAX_ROWS_PER_GROUP` rows/group across
@@ -1081,7 +1100,7 @@ def calculate_tiling(
             )
             lhs_vmem += tm * tk * (lhs_quant_bits // 8)
 
-        # 2. RHS tile (triple-buffered, includes scale and bias if present)
+        # 2. RHS tile (rhs_buffer_count deep; includes scale and bias if present)
         # If fuse_act is enabled, we have both gate and up weights,
         # so RHS memory is doubled.
         rhs_weight_vmem = tk * tn * rhs_bits // 8
@@ -1095,7 +1114,9 @@ def calculate_tiling(
         num_per_channel = int(rhs_cfgs.has_bias) + int(rhs_cfgs.has_global_scale)
         rhs_per_channel_vmem = num_per_channel * tn * 4
         rhs_vmem = fuse_act_factor * (
-            3 * rhs_weight_vmem + 2 * rhs_scale_vmem + 2 * rhs_per_channel_vmem
+            rhs_buffer_count * rhs_weight_vmem
+            + 2 * rhs_scale_vmem
+            + 2 * rhs_per_channel_vmem
         )
 
         # 3. Accumulator
@@ -1165,6 +1186,15 @@ def calculate_tiling(
     # Partial-M buckets are only correct with a single K step (see
     # run_matmul_step), so a split K keeps one bucket.
     max_num_buckets = 4 if pl.cdiv(dims.size_k, tile_k) == 1 else 1
+    if dequant_sparse_decode:
+        # Each bucket unrolls the whole dequant + matmul of a weight tile, and a
+        # kernel past ~2^25 unrolled weights ran slower in the full decode step
+        # than its standalone time (see _SPARSE_DECODE_MAX_UNROLLED_WEIGHTS).
+        tile_weights = tile_k * tile_n * fuse_act_factor
+        max_num_buckets = min(
+            max_num_buckets,
+            max(1, _SPARSE_DECODE_MAX_UNROLLED_WEIGHTS // tile_weights),
+        )
     bucket_base = tile_m
     for _ in range(1, max_num_buckets):
         new_tile_m = tile_m + bucket_base
@@ -1175,7 +1205,11 @@ def calculate_tiling(
         tile_m = new_tile_m
 
     return TileSizes(
-        tile_m=tile_m, tile_k=tile_k, tile_n=tile_n, bucket_base=bucket_base
+        tile_m=tile_m,
+        tile_k=tile_k,
+        tile_n=tile_n,
+        bucket_base=bucket_base,
+        rhs_buffer_count=rhs_buffer_count,
     )
 
 
@@ -1436,8 +1470,8 @@ def gmm_v2(
     """GMM kernel implemented with emit_pipeline.
 
     Dynamically calculate offset lhs/out tiles to reduce redundant computations.
-    Additionally, it adjusts dma size based on number of valid rows and utilize
-    triple buffering on weights to better utilize memory.
+    Additionally, it adjusts dma size based on number of valid rows and buffers
+    the weights three deep (two for sparse 4-bit decode, see calculate_tiling).
 
     Args:
         lhs: lhs with shape [size_m, size_k].
