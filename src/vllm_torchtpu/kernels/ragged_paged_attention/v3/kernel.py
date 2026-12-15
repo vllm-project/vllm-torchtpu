@@ -465,6 +465,7 @@ def _ragged_paged_attention_kernel_loop(
         processed_q_len,
         processed_kv_len,
         effective_kv_len,
+        mask_v=True,
     ):
         assert len(q.shape) == 2
         assert q.shape[0] % num_q_heads_per_kv_head == 0
@@ -519,7 +520,8 @@ def _ragged_paged_attention_kernel_loop(
 
         if not skip_kv_mask:
             mask = mask_and(mask, k_span < effective_kv_len_int)
-            v = jnp.where(v_span < effective_kv_len_int, v, 0.0)
+            if mask_v:
+                v = jnp.where(v_span < effective_kv_len_int, v, 0.0)
 
         if sliding_window is not None:
             mask = mask_and(mask, q_span < k_span + sliding_window)
@@ -913,6 +915,7 @@ def _ragged_paged_attention_kernel_loop(
         processed_q_len,
         processed_kv_len,
         effective_kv_len,
+        mask_v=True,
     ):
         """Flash attention of the current bq over keys [bkv_start, +bkv_csz)."""
         prev_lm_slice = None
@@ -951,6 +954,7 @@ def _ragged_paged_attention_kernel_loop(
                     processed_q_len=processed_q_len + bq_start,
                     processed_kv_len=processed_kv_len + bkv_start,
                     effective_kv_len=effective_kv_len,
+                    mask_v=mask_v,
                 )
                 if prev_lm_slice is not None:
                     flash_attention_step2_pv(
@@ -1173,6 +1177,22 @@ def _ragged_paged_attention_kernel_loop(
         _fetch_bkv(s, b, bkv_sem_idx, kv_p_start=decode_first_page(s) + b * bkv_p)
 
     def decode_prologue():
+        # Keys past kv_len in a block are masked to probability exactly 0, so V
+        # needs no mask there as long as the buffer holds finite values. Zero the
+        # buffers once: after that, anything past kv_len in a block is KV fetched
+        # (from within some row's kv_len) or a new token copied earlier in this
+        # call, finite whenever the KV cache is.
+        rows = bkv_sz * bkv_stride
+        zero_rows = math.gcd(rows, 512)
+        for i in range(num_bkv_bufs):
+            buf = bkv_x2_ref.bitcast(jnp.uint32).at[i].reshape(rows, head_dim)
+
+            @pl.loop(0, rows // zero_rows)
+            def _(r):
+                buf[pl.ds(r * zero_rows, zero_rows)] = jnp.zeros(
+                    (zero_rows, head_dim), jnp.uint32
+                )
+
         for i in range(q_lookahead):
 
             @pl.when(start_seq_idx + i < end_seq_idx)
@@ -1252,6 +1272,7 @@ def _ragged_paged_attention_kernel_loop(
                     processed_q_len=kv_q_gap,
                     processed_kv_len=processed_kv_len,
                     effective_kv_len=kv_len,
+                    mask_v=False,
                 )
 
         store_and_send_bo(0)
@@ -2170,6 +2191,7 @@ def ragged_paged_attention(
             static_q_len=chunk_prefill_size,
             case=RpaCase.PREFILL,
         )
+
     # Mixed
     q, kv_cache = run_rpa_kernel(
         q,
