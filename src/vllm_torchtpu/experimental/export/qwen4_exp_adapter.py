@@ -74,10 +74,10 @@ QWEN4_EXP_LIBTPU_INIT_ARGS: tuple[str, ...] = (
     "--xla_tpu_enable_sparse_core_collective_offload_all_gather=false",
 )
 
-# Default megakernel knobs matching the AgentX c8 baseline (can be overridden via env).
+# Default megakernel and prefill/decode optimization knobs (can be overridden via env).
 _DEFAULT_MK_ENV: dict[str, str] = {
     "VLLM_TPU_MEGAKERNEL": (
-        "whole=1,wholeshard=1,wholeunion=1,wholeloop=1,wholerows=32,"
+        "whole=1,wholeshard=1,wholeunion=1,wholeloop=1,wholerows=64,"
         "wholecap=262144,wholekeylanes=128,wholekeyslots=auto,wholephys=1,"
         "mtp=1,mtpgreedy=1"
     ),
@@ -101,22 +101,66 @@ _DEFAULT_MK_ENV: dict[str, str] = {
     "VLLM_TPU_MK_DRAFT_FUSED_LOOP": "1",
     "VLLM_TPU_DRAFT_LM_HEAD_FP8": "1",
     "VLLM_TPU_QSA_DECODE_KV_BLOCK": "3328",
+    # Fused MoE decode kernel (covers 65..256 tokens above wholestep) and adaptive EP.
+    "FUSED_MOE_DECODE_KERNEL": "1",
+    "FUSED_MOE_DECODE_KERNEL_FOLD": "xla",
+    "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS": "256",
+    "FUSED_MOE_DECODE_EXACT_WIDTH": "1",
+    "FUSED_MOE_DECODE_KERNEL_PADDING_MASK": "1",
     "USE_MOE_FUSED_EP_KERNEL": "1",
+    "USE_MOE_SPARSE_CORE": "1",
     "MOE_FUSED_EP_KERNEL_IMPL": "adaptive",
     "MOE_FUSED_EP_KERNEL_MIN_TOKENS": "1024",
+    "MOE_ADAPTIVE_SKIP_UNROUTED": "1",
+    "MOE_ADAPTIVE_2D_CHANNEL_SCALES": "1",
+    "MOE_ADAPTIVE_AG_LEAD_AXIS": "1",
+    "MOE_ADAPTIVE_COMBINE_LANDED": "1",
+    "TPU_MOE_ROUTER_TOPK": "rowmax",
+    "TPU_MOE_SINGLE_SORT": "1",
+    "TPU_MOE_SKIP_PADDED_TOKENS": "1",
     # Keep adaptive_fused_moe on the rank-ordered EP mesh so _RANK_BUFFER
     # (0..ep-1) and expert routing match get_pallas_mesh() / device_assignment.
     "MOE_FUSED_EP_SORTED_GATHER": "1",
     "RAGGED_GATHER_REDUCE_VERSION": "v3",
     "ONEHOT_MOE_PERMUTE_THRESHOLD": "2048",
     "TPU_SAMPLER_TOPK_CANDIDATES": "64",
+    # Prefill sequence parallelism and microbatch overlap.
+    "QWEN4_EXP_PREFILL_SP": "1",
+    "QWEN4_EXP_PREFILL_SP_MOE": "1",
+    "QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL": "1",
+    "QWEN4_EXP_PREFILL_SP_GATHER_FP8": "1",
+    "VLLM_TPU_SP_MICROBATCH_OVERLAP": "1",
+    # KV packing, QSA prefill, GDN, PLE, and HC prefill optimizations.
     "QWEN4_EXP_PACK_COMPRESSED_K": "1",
     "QWEN4_EXP_PACK_MAIN_KV": "1",
     "VLLM_TPU_QSA_PREFILL_BITSET_RANGED": "1",
     "VLLM_TPU_QSA_PREFILL_PAGE_COPIES": "1",
     "VLLM_TPU_QSA_PREFILL_LEAN": "1",
     "VLLM_TPU_QSA_PREFILL_PREFIX_PAGES": "1",
+    "VLLM_TPU_QSA_PREFILL_ALIGN_DMA": "1",
+    "VLLM_TPU_QSA_PREFILL_INDEXER_BKV": "2048",
+    "VLLM_TPU_QSA_PREFILL_BOUND_STAB": "1",
+    "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY": "1",
+    "VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY": "1",
+    "VLLM_TPU_QSA_INDEXER_TOKEN_SHARD": "1",
+    "VLLM_TPU_QSA_INDEXER_UPDATE_SHIFT": "1",
+    "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT": "1",
+    "VLLM_TPU_QSA_VISIBLE_BYPASS": "1",
+    "VLLM_TPU_QSA_RING_SELECT": "1",
+    "VLLM_TPU_QSA_RING_DMA_BATCH": "32",
     "VLLM_TPU_QSA_PREFILL_VPU": "2",
+    "VLLM_TPU_MAMBA_TAIL_FOLD": "1",
+    "TPU_ENABLE_GDN_DYNAMIC_TILING": "1",
+    "TPU_GDN_CHUNK_PAIR": "1",
+    "TPU_GDN_KERNEL_ZERO_OUT": "1",
+    "TPU_GDN_RAW_BA": "1",
+    "TPU_GDN_RAW_QKV": "1",
+    "VLLM_TPU_GDN_HOIST_METADATA": "1",
+    "VLLM_TPU_PLE_FUSED_GATE": "1",
+    "VLLM_TPU_PLE_CONV_HISTORY_FAST": "1",
+    "TPU_QWEN4_HC_PREFILL_NORM": "bf16ep64",
+    "VLLM_TPU_HC_PREFILL_COMBINE_MIX": "1",
+    "VLLM_TPU_HC_PREFILL_WIDE_TILE": "256",
 }
 
 _WHOLESTEP_MAX_ROWS = 64
