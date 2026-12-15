@@ -75,6 +75,14 @@ class RMSNormGated(RMSNorm):
     pass
 
 
+class TpuGemmaRMSNorm(GemmaRMSNorm):
+    pass
+
+
+class TpuRMSNormGated(RMSNormGated):
+    pass
+
+
 class ReplicatedLinear(nn.Module):
     def __init__(
         self,
@@ -446,7 +454,7 @@ class Qwen3_5MoeForCausalLM(nn.Module):
             return m
 
         l0 = nn.Module()
-        l0.input_layernorm = GemmaRMSNorm(hidden_size)
+        l0.input_layernorm = TpuGemmaRMSNorm(hidden_size)
         la = nn.Module()
         la.tp_size = tp_size
         la.conv1d = GdnColumnParallelLinear(
@@ -480,16 +488,16 @@ class Qwen3_5MoeForCausalLM(nn.Module):
             torch.ones(num_v_heads // tp_size, dtype=torch.bfloat16),
             requires_grad=False,
         )
-        la.norm = RMSNormGated(d_v)
+        la.norm = TpuRMSNormGated(d_v)
         la.out_proj = TpuRowParallelLinear(
             num_v_heads * d_v, hidden_size, tp_size=tp_size, flipped=True
         )
         l0.linear_attn = la
-        l0.post_attention_layernorm = GemmaRMSNorm(hidden_size)
+        l0.post_attention_layernorm = TpuGemmaRMSNorm(hidden_size)
         l0.mlp = _moe()
 
         l1 = nn.Module()
-        l1.input_layernorm = GemmaRMSNorm(hidden_size)
+        l1.input_layernorm = TpuGemmaRMSNorm(hidden_size)
         attn = nn.Module()
         attn.qkv_proj = QKVParallelLinear(
             hidden_size,
@@ -502,14 +510,14 @@ class Qwen3_5MoeForCausalLM(nn.Module):
         attn.o_proj = TpuRowParallelLinear(
             num_heads * head_dim, hidden_size, tp_size=tp_size, flipped=True
         )
-        attn.q_norm = GemmaRMSNorm(head_dim)
-        attn.k_norm = GemmaRMSNorm(head_dim)
+        attn.q_norm = TpuGemmaRMSNorm(head_dim)
+        attn.k_norm = TpuGemmaRMSNorm(head_dim)
         l1.self_attn = attn
-        l1.post_attention_layernorm = GemmaRMSNorm(hidden_size)
+        l1.post_attention_layernorm = TpuGemmaRMSNorm(hidden_size)
         l1.mlp = _moe()
 
         self.model.layers = nn.ModuleList([l0, l1])
-        self.model.norm = GemmaRMSNorm(hidden_size)
+        self.model.norm = TpuGemmaRMSNorm(hidden_size)
         self.lm_head = ParallelLMHead(vocab_size, hidden_size, tp_size=tp_size)
 
 
