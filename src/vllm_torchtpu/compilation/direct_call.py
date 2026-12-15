@@ -49,31 +49,45 @@ def _install_hook() -> None:
         _hook_installed = True
 
 
-def _value_key(value: Any, tensor_ids: list[int]) -> Any:
-    """Hashable specialization key of one argument, or raise TypeError."""
+# Argument types keyed by value; exact types, so a subclass takes the
+# isinstance path below and keeps its own type in the key.
+_PLAIN_TYPES = frozenset((type(None), bool, int, float, str, torch.dtype))
+
+
+def _value_key(value: Any, tensor_ids: dict[int, int]) -> Any:
+    """Hashable specialization key of one argument, or raise TypeError.
+
+    ``tensor_ids`` numbers the distinct tensors seen so far in the call; a
+    tensor seen before keys by its number (which arguments are the same
+    tensor), a new one by -1.
+    """
+    cls = type(value)
+    if cls in _PLAIN_TYPES:
+        return (cls, value)
     if isinstance(value, torch.Tensor):
-        alias = tensor_ids.index(id(value)) if id(value) in tensor_ids else -1
-        tensor_ids.append(id(value))
+        alias = tensor_ids.get(id(value), -1)
+        if alias < 0:
+            tensor_ids[id(value)] = len(tensor_ids)
         return (
             "T",
-            tuple(value.shape),
+            value.shape,
             value.stride(),
             value.dtype,
             value.device,
             value.requires_grad,
             alias,
         )
-    if value is None or isinstance(value, (bool, int, float, str, torch.dtype)):
-        return (type(value), value)
+    if isinstance(value, (bool, int, float, str, torch.dtype)):
+        return (cls, value)
     if isinstance(value, (tuple, list)):
-        return (type(value), tuple(_value_key(v, tensor_ids) for v in value))
-    raise TypeError(type(value))
+        return (cls, tuple([_value_key(v, tensor_ids) for v in value]))
+    raise TypeError(cls)
 
 
 def _call_key(args: tuple[Any, ...]) -> tuple | None:
-    tensor_ids: list[int] = []
+    tensor_ids: dict[int, int] = {}
     try:
-        values = tuple(_value_key(a, tensor_ids) for a in args)
+        values = tuple([_value_key(a, tensor_ids) for a in args])
     except TypeError:
         return None
     return (torch.is_grad_enabled(), values)
