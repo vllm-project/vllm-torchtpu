@@ -9,6 +9,8 @@
 #   AGENTX_CHIPS          physical chips the server runs on, for tok/s/chip and tok/$ (default 8: v7x-16; a v7x-8 is 4)
 #   AGENTX_OUT            results dir (default: run.py's --out, read from the parent's argv)
 #   AGENTX                agentx binary (default: installs agentx-harness 1.0.14 into /root/agentx-venv)
+#   AGENTX_METRICS_URL    server whose /metrics the level scrapes (default DSV41_SERVER_URL; a P/D
+#                         proxy has none, so point it at the prefill engine)
 #   AGENTX_ROUTER_DP      when set (the server's data-parallel size), the client goes through
 #                         vllm-router 0.1.14 --policy consistent_hash, as the GB200 job does: it
 #                         hashes the client's X-Correlation-ID to a DP rank and forwards it as
@@ -33,6 +35,7 @@
 set -uo pipefail
 
 url=${DSV41_SERVER_URL:-http://127.0.0.1:8000}
+metrics_url=${AGENTX_METRICS_URL:-$url}
 levels=${DSV41_AGENTX_CONC:-256 768 1536}
 seconds=${DSV41_AGENTX_SECONDS:-900}
 model_uri=${MODEL_URI:-gs://cloud-devkit/ckpt/hf/deepseek-ai/DeepSeek-V4.1-Flash}
@@ -112,8 +115,8 @@ done_levels=0
 for conc in $levels; do
   dir=$out/c$conc
   mkdir -p "$dir/metrics"
-  curl -s --max-time 10 "$url/metrics" > "$dir/metrics/start.prom"
-  ( while true; do curl -s --max-time 10 "$url/metrics" > "$dir/metrics/$(date +%s).prom"; sleep 30; done ) &
+  curl -s --max-time 10 "$metrics_url/metrics" > "$dir/metrics/start.prom"
+  ( while true; do curl -s --max-time 10 "$metrics_url/metrics" > "$dir/metrics/$(date +%s).prom"; sleep 30; done ) &
   scraper=$!
   observer=; [[ -n ${AGENTX_OBSERVE_AT:-} ]] && { observe "$dir" & observer=$!; }
   tracer=; [[ -n ${AGENTX_TRACE_AT:-} ]] && { trace "$dir" & tracer=$!; }
@@ -133,7 +136,7 @@ for conc in $levels; do
   kill "$scraper" 2>/dev/null
   [[ -n $observer ]] && kill "$observer" 2>/dev/null
   [[ -n $tracer ]] && kill "$tracer" 2>/dev/null
-  curl -s --max-time 10 "$url/metrics" > "$dir/metrics/end.prom"
+  curl -s --max-time 10 "$metrics_url/metrics" > "$dir/metrics/end.prom"
   log "c$conc rc=$rc"
   [[ $rc == 0 ]] && done_levels=$((done_levels + 1))
 done

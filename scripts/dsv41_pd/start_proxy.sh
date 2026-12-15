@@ -17,4 +17,4 @@ export PROXY_TOKENIZER="${PROXY_TOKENIZER-/tmp/dsv41-tokenizer}"
 exec "${PROXY_PYTHON:-/zzlfs/temu/.venv-epic/bin/python}" "$(dirname "${BASH_SOURCE[0]}")/toy_proxy_server.py" \
   --host 0.0.0.0 --port "${PORT:-8000}" \
   --prefiller-host "$PREFILL_HOST" --prefiller-port 8100 \
-  --decoder-host "$DECODE_HOST" --decoder-port 8200
+  --decoder-host "$DECODE_HOST" --decoder-port "${DECODE_PORT:-8200}"

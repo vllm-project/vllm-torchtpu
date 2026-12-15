@@ -14,6 +14,7 @@ ap.add_argument("--offset", type=int, default=3000000)
 ap.add_argument("--proxy", default="http://10.128.0.175:8000")
 ap.add_argument("--direct", default="http://10.128.0.177:8200")
 ap.add_argument("--corpus-glob", default="/zzlfs/temu/vllm-torchtpu/**/*.py")
+ap.add_argument("--decode-rank", type=int, help="pin the PD hop to this D rank (proxy X-decode-rank)")
 args = ap.parse_args()
 corpus = "".join(open(p, errors="replace").read() for p in
                  sorted(glob.glob(args.corpus_glob, recursive=True)))
@@ -21,10 +22,12 @@ QUESTION = "\n\n# Question: what does the code above do? Answer in two sentences
 
 
 def first_token(url, prompt, rank):
+    headers = {"Content-Type": "application/json", "X-data-parallel-rank": str(rank)}
+    if url == args.proxy and args.decode_rank is not None:
+        headers["X-decode-rank"] = str(args.decode_rank)
     body = json.dumps({"model": "deepseek-v41", "prompt": prompt, "max_tokens": 4, "temperature": 0,
                        "logprobs": 5}).encode()
-    req = urllib.request.Request(url + "/v1/completions", body,
-                                 {"Content-Type": "application/json", "X-data-parallel-rank": str(rank)})
+    req = urllib.request.Request(url + "/v1/completions", body, headers)
     c = json.loads(urllib.request.urlopen(req, timeout=600).read())["choices"][0]
     return c["text"], c["logprobs"]["top_logprobs"][0]
 

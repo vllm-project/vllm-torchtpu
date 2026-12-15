@@ -1046,6 +1046,94 @@ _DECODE_ROUTER = (
     else None
 )
 
+class _ContextDecodeRouter:
+    """Reserves a DECODE DP rank before the prefill hop
+    (PROXY_DECODE_ROUTING=context).
+
+    D's ranks step in lockstep and a rank's step grows with the summed
+    context of its requests, so a request goes to the rank with the least
+    summed context. It holds one of that rank's PROXY_DECODE_SLOTS slots and
+    its context tokens against PROXY_DECODE_RANK_TOKENS from before the
+    prefill hop until its decode stream ends. A request that no rank can take
+    waits here; sent to P, its finished KV would stay pinned in P's HBM until
+    D pulled it (up to TPU_P2P_WAIT_PULL_TIMEOUT).
+    """
+
+    def __init__(self, dp: int, slots: int, rank_tokens: int):
+        if dp < 1 or slots < 1:
+            raise ValueError("context routing needs PROXY_DECODE_DP and PROXY_DECODE_SLOTS >= 1")
+        self.dp = dp
+        self.slots = slots
+        self.rank_tokens = rank_tokens
+        self.active = [0] * dp
+        self.context = [0] * dp
+        self.waiting = 0
+        self._cond = asyncio.Condition()
+
+    def _fits(self, rank: int, tokens: int) -> bool:
+        # An empty rank takes any request, so one over the token cap still runs.
+        return self.active[rank] < self.slots and (
+            self.active[rank] == 0 or self.context[rank] + tokens <= self.rank_tokens
+        )
+
+    async def reserve(self, tokens: int, rank: int | None = None) -> int:
+        """Waits for a rank (`rank` pins one) and charges the request to it."""
+        ranks = range(self.dp) if rank is None else [rank]
+        async with self._cond:
+            self.waiting += 1
+            try:
+                while not (fits := [r for r in ranks if self._fits(r, tokens)]):
+                    await self._cond.wait()
+            finally:
+                self.waiting -= 1
+            best = min(fits, key=lambda r: (self.context[r], self.active[r], r))
+            self.active[best] += 1
+            self.context[best] += tokens
+            return best
+
+    async def release(self, rank: int, tokens: int) -> None:
+        async with self._cond:
+            self.active[rank] -= 1
+            self.context[rank] -= tokens
+            self._cond.notify_all()
+
+
+def _context_tokens(req_data: dict) -> int:
+    """Prompt length in tokens: exact for token ids, estimated from text."""
+    prompt = req_data.get("prompt")
+    if isinstance(prompt, list) and prompt and isinstance(prompt[0], int):
+        return len(prompt)
+    text = _PrefixRouter._text(req_data)
+    return int(len(text) / _PrefixRouter.CHARS_PER_TOKEN) if text else 0
+
+
+_CONTEXT_ROUTER = (
+    _ContextDecodeRouter(
+        _DECODE_DP * _DECODE_INSTANCES,
+        _env_int("PROXY_DECODE_SLOTS", 47),
+        _env_int("PROXY_DECODE_RANK_TOKENS", 8874043),
+    )
+    if os.environ.get("PROXY_DECODE_ROUTING") == "context"
+    else None
+)
+# PROXY_DECODE_MAX_TOKENS (0 = off) caps the decode hop's output, so a probe can
+# saturate P without D limiting it. PROXY_DECODE_CACHE_SALT=1 salts the decode
+# hop's prefix cache per request, so D misses and pulls the whole prompt's KV.
+_DECODE_MAX_TOKENS = _env_int("PROXY_DECODE_MAX_TOKENS", 0)
+_DECODE_CACHE_SALT = os.environ.get("PROXY_DECODE_CACHE_SALT", "0") == "1"
+
+
+def _decode_hop_overrides(req_data: dict, request_id: str) -> None:
+    if _DECODE_MAX_TOKENS > 0:
+        keys = [k for k in ("max_tokens", "max_completion_tokens") if req_data.get(k)]
+        for key in keys or ["max_tokens"]:
+            req_data[key] = min(req_data.get(key) or _DECODE_MAX_TOKENS, _DECODE_MAX_TOKENS)
+        if req_data.get("min_tokens"):
+            req_data["min_tokens"] = min(req_data["min_tokens"], _DECODE_MAX_TOKENS)
+    if _DECODE_CACHE_SALT:
+        req_data["cache_salt"] = request_id
+
+
 _SESSION_ROUTER = (
     _SessionRouter(
         _SESSION_AFFINITY_DP,
@@ -1059,6 +1147,8 @@ _SESSION_ROUTER = (
 
 async def _handle_completions(api: str, request: Request):
     align = _align_join() if _ALIGN_S > 0 else None
+    # (rank, tokens) reserved on D; the decode stream releases it once it owns it.
+    d_reserved: tuple[int, int] | None = None
     try:
         t_request_recv_perf = time.perf_counter()
         req_data = await request.json()
@@ -1078,6 +1168,19 @@ async def _handle_completions(api: str, request: Request):
                     stream_from_decode(get_next_client(request.app, "decode"), api, req_data, request_id, _fw),
                     media_type="text/event-stream" if req_data.get("stream") else "application/json",
                 )
+        if _CONTEXT_ROUTER is not None:
+            # X-decode-rank pins the D rank (checks that must reach given ranks).
+            pin = request.headers.get("X-decode-rank")
+            tokens = _context_tokens(req_data)
+            t_reserve = time.perf_counter()
+            rank = await _CONTEXT_ROUTER.reserve(tokens, None if pin is None else int(pin))
+            d_reserved = (rank, tokens)
+            print(
+                f"PERF PROXY decode_reserve req_id={request_id} rank={rank} "
+                f"tokens={tokens} wait_ms={(time.perf_counter() - t_reserve) * 1000:.2f} "
+                f"active={_CONTEXT_ROUTER.active[rank]} context={_CONTEXT_ROUTER.context[rank]}",
+                flush=True,
+            )
         # vLLM sends a request carrying X-data-parallel-rank to that DP rank of
         # the engine. Passed to both hops, so that a client can hold a request
         # to one prefill replica and one decode replica.
@@ -1220,6 +1323,7 @@ async def _handle_completions(api: str, request: Request):
             if _REUSE_PROMPT_IDS and "messages" in req_data and prompt_ids:
                 kv_transfer_params = {**kv_transfer_params, "prompt_token_ids": prompt_ids}
             req_data["kv_transfer_params"] = kv_transfer_params
+        _decode_hop_overrides(req_data, request_id)
 
         # Get the next decode client in round-robin fashion
         decode_client_info = get_next_client(request.app, "decode")
@@ -1242,6 +1346,9 @@ async def _handle_completions(api: str, request: Request):
                 # Prefill rank header (0.._SESSION_AFFINITY_DP-1) would pin wide D to its first
                 # ranks; drop it so D's DP load balancer picks.
                 d_forwarded = {k: v for k, v in forwarded.items() if k != "X-data-parallel-rank"}
+            if reserved is not None:
+                _d_client = request.app.state.decode_clients[reserved[0] // _DECODE_DP]
+                d_forwarded = {**forwarded, "X-data-parallel-rank": str(reserved[0] % _DECODE_DP)}
             if d_hashes is not None:
                 d_rank, d_match, d_moved = _DECODE_ROUTER.assign(d_hashes)
                 if _DECODE_INSTANCES > 1:
@@ -1277,17 +1384,22 @@ async def _handle_completions(api: str, request: Request):
             finally:
                 if d_rank is not None:
                     _DECODE_ROUTER.release(d_rank)
+                if reserved is not None:
+                    await _CONTEXT_ROUTER.release(*reserved)
 
         # Streaming responses are SSE: clients such as aiperf pick the parser
         # from the Content-Type and reject `data:` lines served as JSON.
         media_type = (
             "text/event-stream" if req_data.get("stream") else "application/json"
         )
+        reserved, d_reserved = d_reserved, None
         return StreamingResponse(generate_stream(), media_type=media_type)
 
     except Exception as e:
         if align is not None:
             align.leave()
+        if d_reserved is not None:
+            await _CONTEXT_ROUTER.release(*d_reserved)
         import sys
         import traceback
 
@@ -1311,11 +1423,18 @@ async def handle_chat_completions(request: Request):
 @app.get("/healthcheck")
 async def healthcheck():
     """Simple endpoint to check if the server is running."""
-    return {
+    health = {
         "status": "ok",
         "prefill_instances": len(app.state.prefill_clients),
         "decode_instances": len(app.state.decode_clients),
     }
+    if _CONTEXT_ROUTER is not None:
+        health.update(
+            decode_active=_CONTEXT_ROUTER.active,
+            decode_context=_CONTEXT_ROUTER.context,
+            decode_waiting=_CONTEXT_ROUTER.waiting,
+        )
+    return health
 
 
 if __name__ == "__main__":

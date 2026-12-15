@@ -79,7 +79,7 @@ export TPU_KV_RESHARD_TRANSPORT=raiden
 export TPU_RAIDEN_RESHARD_IMPL=store
 export TPU_RAIDEN_ADVERTISE_HOST="${POD_IP}"
 export TPU_RAIDEN_TRANSFER_PARALLELISM=1
-export TPU_PREMAPPED_BUFFER_SIZE=17179869184
+export TPU_PREMAPPED_BUFFER_SIZE="${TPU_PREMAPPED_BUFFER_SIZE:-17179869184}"
 export TPU_P2P_WAIT_PULL_TIMEOUT=600
 export TPU_KV_SHM_POOL_GB="${TPU_KV_SHM_POOL_GB:-128}"
 export TPU_KV_TRANSFER_PORT=9100
@@ -112,7 +112,9 @@ MML_ARGS=(); [[ -n "${MAX_MODEL_LEN:-}" ]] && MML_ARGS=(--max-model-len "${MAX_M
 if [[ "${NO_KV_TRANSFER:-0}" == "1" ]]; then
   KV_ARGS_PD=()
 else
-  KV_ARGS_PD=(--kv-transfer-config "{\"kv_connector\":\"TPURaidenConnector\",\"kv_connector_module_path\":\"vllm_torchtpu.distributed.kv_transfer.tpu_connector\",\"kv_role\":\"${KV_ROLE}\",\"kv_port\":14579}")
+  # KV_TRANSFER_CONFIG replaces the plain Raiden connector (e.g. P's MultiConnector with the host tier).
+  raiden="{\"kv_connector\":\"TPURaidenConnector\",\"kv_connector_module_path\":\"vllm_torchtpu.distributed.kv_transfer.tpu_connector\",\"kv_role\":\"${KV_ROLE}\",\"kv_port\":14579}"
+  KV_ARGS_PD=(--kv-transfer-config "${KV_TRANSFER_CONFIG:-$raiden}")
 fi
 exec vllm serve "${MODEL_URI}" \
   --tokenizer "${TOKENIZER_DIR}" \
