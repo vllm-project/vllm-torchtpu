@@ -47,6 +47,7 @@ HIDDEN = 1024
         (4, 32, 2048, jnp.bfloat16, False),  # above ONE_SHOT_MAX_ROWS
         (4, 8, 2048, jnp.bfloat16, False),  # not a whole bf16 row tile
         (4, 16, 2000, jnp.bfloat16, False),  # not lane-aligned
+        (4, 16, 32768 + 128, jnp.bfloat16, False),  # receive scratch over 4 MiB
         (4, 16, 2048, jnp.float32, False),
         (1, 16, 2048, jnp.bfloat16, False),
     ],

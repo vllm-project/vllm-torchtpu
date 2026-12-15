@@ -11,17 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Arms the TP group's decode-sized all-reduces on the one-shot Pallas kernel.
+"""Arms the TP group's decode-sized all-reduces on low-latency Pallas kernels.
 
-`TPUModelRunner.load_model` arms it once per process (TPU_LOW_LATENCY_ALL_REDUCE);
-every rank must make the same decision. It arms on tpu7x with at most 4 TP
-ranks, the layout the kernels' row thresholds were measured on. The op runs
-on the EP mesh, whose
-DeviceAssignment every Pallas kernel of a compiled module has to share, so it
-needs the EP group to be the TP group and the whole world. One torch op serves
-every token bucket: inside the exported JAX function the row count is static,
-and `kernels/collectives/low_latency_all_reduce.all_reduce` picks the kernel
-for it, or `lax.psum`, the XLA all-reduce the group would have run.
+`TPUModelRunner.load_model` arms it once per process
+(TPU_LOW_LATENCY_ALL_REDUCE); every rank must make the same decision. It arms
+on tpu7x with at most 4 TP ranks, the layout the kernels' row thresholds were
+measured on. The op runs on the EP mesh, whose DeviceAssignment every Pallas
+kernel of a compiled module has to share, so it needs the EP group to be the
+TP group and the whole world. One torch op serves every token bucket: inside
+the exported JAX function the row count is static, and
+`kernels/collectives/low_latency_all_reduce.all_reduce` picks the kernel for
+it, or `lax.psum`, the XLA all-reduce the group would have run.
 """
 
 import faulthandler
@@ -181,7 +181,7 @@ def prebuild_low_latency_all_reduce(device: torch.device, hidden: int) -> bool:
         raise RuntimeError(f"low_latency_all_reduce: the self-test failed: {seen}")
     tp = parallel_state.get_tp_group()
     _ARMED = _Armed(op=op, ranks=tuple(int(r) for r in tp.ranks), rank=rank)
-    logger.info_once(
+    logger.info(
         "TP all-reduces of up to %d bf16 rows run on the low-latency kernels: "
         "%d devices %s, mesh index %d.",
         MAX_ROWS,
