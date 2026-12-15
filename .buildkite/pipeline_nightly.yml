@@ -13,7 +13,8 @@
 # limitations under the License.
 
 # vllm-torchtpu-nightly: the nightly aggregator and image qualification loop.
-# The pipeline's settings upload this file on main.
+# The pipeline's settings upload this file on main, after refusing a commit
+# main doesn't have (see README.md).
 #
 #   1. Build candidate ci, dev and prod images of the commit (no omni), smoke-
 #      check prod and push them under an immutable candidate tag

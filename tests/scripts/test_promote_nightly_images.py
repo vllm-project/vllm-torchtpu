@@ -265,6 +265,8 @@ class TestPromoteNightlyImages(_ScriptTest):
 
 class TestPromoteNightlyDockerHub(_ScriptTest):
     def push(self, commit, hub_commit, **env):
+        # The release build is triggered at the commit it publishes.
+        _git(self.repo, "checkout", "-q", "--detach", commit)
         return self.run_script(
             _DOCKERHUB,
             commit,
@@ -335,6 +337,26 @@ class TestPromoteNightlyDockerHub(_ScriptTest):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("is not a", proc.stderr)
         self.assertIn(_GAR, proc.stderr)
+        self.assertEqual(_creates(calls), [])
+
+    def test_refuses_a_commit_other_than_the_checkout(self) -> None:
+        # NIGHTLY_COMMIT (and the image label) come from the triggering build;
+        # only the checked-out commit was verified to be on main.
+        _git(self.repo, "checkout", "-q", "--detach", self.commits[1])
+        proc, calls = self.run_script(
+            _DOCKERHUB,
+            self.commits[2],
+            None,
+            NIGHTLY_DOCKERHUB_IMAGE=_DEV_REF,
+            NIGHTLY_COMMIT=self.commits[2],
+            TEST_SRC_COMMIT=self.commits[2],
+            BUILDKITE_BRANCH="main",
+            NIGHTLY_DATE="20261203",
+            NIGHTLY_VLLM_REF="f" * 40,
+            DOCKERHUB_TOKEN_VLLM_TORCHTPU="secret",
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("is not this build's commit", proc.stderr)
         self.assertEqual(_creates(calls), [])
 
     def test_refuses_malformed_date_or_vllm_ref(self) -> None:

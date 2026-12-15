@@ -259,7 +259,27 @@ nightly step for the `vllm-torchtpu-nightly-image` pipeline, which runs until
 it is renamed to `vllm-torchtpu-nightly` (below).
 
 `vllm-torchtpu-nightly` (`pipeline_nightly.yml`) publishes only images that
-passed. `scripts/build_candidate_images.sh` builds the `ci`, `dev` and `prod`
+passed. Its settings step refuses a commit that `main` doesn't have, since the
+images it builds reach Docker Hub (the release pipeline's step does the same,
+see `release/README.md`):
+
+```yaml
+steps:
+  - label: ":pipeline: Upload the nightly pipeline"
+    branches: "main"
+    command: |
+      if [ "$$(git rev-parse --is-shallow-repository)" = true ]; then
+        git fetch --quiet --unshallow origin
+      fi
+      git fetch --quiet origin "+refs/heads/main:refs/remotes/origin/main"
+      git merge-base --is-ancestor HEAD origin/main || {
+        echo "Refusing $${BUILDKITE_COMMIT}: it is not on main."
+        exit 1
+      }
+      buildkite-agent pipeline upload .buildkite/pipeline_nightly.yml
+```
+
+ `scripts/build_candidate_images.sh` builds the `ci`, `dev` and `prod`
 images of the commit once (no `-omni`, `main` only), checks that `prod` imports
 `vllm_torchtpu`, pushes them to GAR as `candidate-<date>-<commit>-<build>`
 (with the commit and vLLM ref as OCI labels), and uploads

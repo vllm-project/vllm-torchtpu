@@ -116,7 +116,10 @@ only (`nightly-YYYYMMDD` and `latest`).
   in another cluster, can trigger this pipeline for `nightly_dockerhub`.
   Pipelines in different clusters can't trigger each other without one, and
   the rule replaces the user permission checks, so limit it to `main` on both
-  sides (the settings step above then refuses a commit `main` doesn't have):
+  sides. The settings step above then refuses a commit `main` doesn't have,
+  `promote_nightly_dockerhub.sh` refuses a `NIGHTLY_COMMIT` other than that
+  commit, and `vllm-torchtpu-nightly`'s own settings step refuses an off-`main`
+  commit, so its images come from `main` code (see `.buildkite/README.md`):
 
   ```json
   {
