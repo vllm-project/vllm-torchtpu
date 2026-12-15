@@ -1,0 +1,102 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Qwen3.5-35B-A3B on MaxText as the Tunix RL trainer of the MLPerf DeepSWE
+# recipe (35B, TPU v7x) builds it: bf16 weights, fp32 router and logits,
+# flash attention through Tokamax splash with the recipe's block sizes, the
+# GatedDeltaNet kernel, Tokamax GMM v2, prefused MoE weights, packed rows of
+# 65536 tokens and logprobs in 512-token chunks of the fp32 head.
+#
+# Differences from the production trainer, all layout-only: one tpu7x-8 host
+# (FSDP 4 x context 2 instead of FSDP 64 x context 2), and an unscanned
+# checkpoint (scan_layers=false) instead of a scanned one.
+backend: maxtext
+weights:
+  path: /path/to/qwen3.5-35b-a3b/unscanned/0/items  # MaxText checkpoint
+config: base.yml
+row_length: 65536  # max_seq_token_per_tpu
+rows_per_step: 4  # a multiple of ici_fsdp_parallelism
+overrides:
+  # tunix.utils.maxtext_utils.build_maxtext_config
+  - model_name=qwen3.5-35b-a3b
+  - tokenizer_path=Qwen/Qwen3.5-35B-A3B
+  - scan_layers=false
+  - checkpoint_storage_use_ocdbt=true
+  - checkpoint_storage_use_zarr3=true
+  - enable_checkpointing=true
+  - async_checkpointing=false
+  - convert_checkpoint_if_possible=false
+  - skip_jax_distributed_system=true
+  - attention=flash
+  - use_tokamax_gmm=true
+  - use_gmm_v2=true
+  - ici_fsdp_parallelism=4
+  - ici_tensor_parallelism=1
+  - ici_expert_parallelism=1
+  - ici_context_parallelism=2
+  - context_parallel_load_balance=false
+  - dtype=bfloat16
+  - weight_dtype=bfloat16
+  - float32_gate_logits=true
+  - float32_logits=true
+  - prefuse_moe_weights=true
+  - use_weight_converter=true
+  - init_weights_seed=42
+  - enable_tensorboard=false
+  - record_internal_nn_metrics=false
+  - log_config=false
+  # MAXTEXT_EXTRA_FLAGS of the 35B v7x recipe
+  - use_gdn_kernel=true
+  - gdn_cp_mode=head
+  - gdn_chunk_size=64
+  - megablox=true
+  - sparse_matmul=true
+  - use_gmm_v2_heuristic_tiling=true
+  - merge_gating_gmm=false
+  - use_custom_sort_vjp=false
+  - use_tokamax_splash=true
+  - use_splash_scheduler=true
+  - sa_block_q=1024
+  - sa_block_kv=4096
+  - sa_block_kv_compute=512
+  - sa_block_q_dkv=2048
+  - sa_block_kv_dkv=2048
+  - sa_block_kv_dkv_compute=512
+  - sa_fuse_reciprocal=false
+  - sa_use_base2_exp=true
+  - dq_reduction_steps=3
+  - context_parallel_strategy=ring
+  - allow_split_physical_axes=false
+  - num_vocab_tiling=16
+  - use_iota_embed=false
+  - packing=true
+scoring:
+  top_k: 20
+  logits_chunk: 512  # compute_logps_chunk_size
+  routed_experts: true
+env:
+  LIBTPU_INIT_ARGS: >-
+    --xla_tpu_use_tc_device_shape_on_sc=true
+    --xla_sc_disable_megacore_partitioning=true
+    --xla_tpu_enable_offloading_gather_to_sparsecore=true
+    --xla_tpu_enable_sparse_core_collective_offload_all_gather=true
+    --xla_tpu_enable_sparse_core_collective_offload_2d_all_gather=true
+    --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=true
+    --xla_tpu_enable_sparse_core_reduce_scatter_v2=true
+    --xla_tpu_use_single_sparse_core_for_all_gather_offload=false
+    --xla_tpu_enable_concurrent_sparse_core_offloading=true
+    --xla_tpu_aggressive_opt_barrier_removal=true
+    --xla_tpu_scoped_vmem_limit_kib=65472
+    --xla_tpu_enable_sublane_major_scaling_bitcast_fusion=false
+    --xla_tpu_dvfs_p_state=7

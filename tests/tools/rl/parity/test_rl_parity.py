@@ -355,6 +355,59 @@ def test_compare_adds_topk_modes(tmp_path):
     assert out["num_outside_topk_sampler"] == out["num_outside_topk_trainer"]
 
 
+def test_maxtext_rows_and_steps():
+    from tools.rl.parity.trainers.maxtext import score as tm
+
+    assert tm.row_length([10, 4097], {}) == 2 * tm.PAD_MULTIPLE
+    assert tm.row_length([10, 4097], {"row_length": 65536}) == 65536
+    with pytest.raises(ValueError, match="shorter than the longest"):
+        tm.row_length([10, 4097], {"row_length": 4096})
+    row = tm.pack_row([5, 6, 7], 6)
+    assert row.tokens.tolist() == [5, 6, 7, 0, 0, 0]
+    assert row.positions.tolist() == [0, 1, 2, 0, 0, 0]
+    assert row.segment_ids.tolist() == [1, 1, 1, 0, 0, 0]
+    assert tm.steps([3, 9, 5], 2) == [[1, 2], [0, None]]
+
+
+def test_maxtext_pyconfig_argv_rejects_derived_keys():
+    from tools.rl.parity.trainers.maxtext import score as tm
+
+    recipe = {"weights": {"path": "/ckpt"}, "overrides": ["scan_layers=false"]}
+    argv = tm.pyconfig_argv(recipe, "base.yml", 8192, 4, 8, "/out")
+    assert argv[1:3] == ["base.yml", "scan_layers=false"]
+    assert "per_device_batch_size=0.5" in argv
+    assert "max_target_length=8192" in argv
+    assert "load_parameters_path=/ckpt" in argv
+    recipe["overrides"].append("max_target_length=4096")
+    with pytest.raises(ValueError, match="derived"):
+        tm.pyconfig_argv(recipe, "base.yml", 8192, 4, 8, "/out")
+
+
+def test_maxtext_merge_shifts_rows_by_one(tmp_path):
+    from tools.rl.parity.trainers.maxtext import score as tm
+
+    dataset = _dataset(tmp_path, lengths=(5, 7), prompt_len=2)
+    results = {}
+    for i, t in enumerate(dataset.trajectories):
+        n = len(t.token_ids)
+        results[i] = {
+            "lp": -np.arange(1, n, dtype=np.float32),
+            "ids": np.full((n - 1, TOP_K), i, np.int32),
+            "tlp": np.zeros((n - 1, TOP_K), np.float32),
+            "ent": np.ones(n - 1, np.float32),
+            "routed": np.full((n, NUM_LAYERS, EXPERTS_PER_TOKEN), i, np.int32),
+        }
+    scores = tm.merge_results(dataset, results, TOP_K, NUM_LAYERS)
+    assert np.isnan(scores.token_logprob[[0, 5]]).all()
+    np.testing.assert_array_equal(scores.token_logprob[1:5], [-1, -2, -3, -4])
+    np.testing.assert_array_equal(scores.token_logprob[6:], -np.arange(1, 7))
+    assert (scores.topk_ids[6:] == 1).all()
+    assert scores.routed_experts.shape == (12, NUM_LAYERS, EXPERTS_PER_TOKEN)
+    assert (scores.routed_experts[5:] == 1).all()
+    scores.save(tmp_path / "s.npz")
+    assert ScoreFile.load(tmp_path / "s.npz").backend == "maxtext"
+
+
 def _hidden(dataset, positions, vectors, points):
     return HiddenFile(
         backend="fake",
