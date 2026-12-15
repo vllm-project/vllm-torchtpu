@@ -131,6 +131,13 @@ class MetadataRef:
     ):
         # NOTE: First dim does not matter when it comes to calculating stride.
         shape = (1, cfgs.seq_tile_size)
+        if s_idx_to_ckpt_indices is not None:
+            # SMEM pads a 2-D operand to (8, 128) tiles, which turns a
+            # [max_seqs, 1] table into a 64 KiB copy on every call; the flat
+            # view is max_seqs words.
+            s_idx_to_ckpt_indices = SmemWrapper(
+                s_idx_to_ckpt_indices.reshape(-1), s_idx_to_ckpt_indices.shape
+            )
         return cls(
             num_tiles=num_tiles,
             p_id_to_s_idx=SmemWrapper(p_id_to_s_idx, shape),
