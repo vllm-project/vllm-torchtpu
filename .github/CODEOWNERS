@@ -261,3 +261,7 @@
 # RL Weight Conversion & Sync
 /src/vllm_torchtpu/weight_sync/ @wenxindongwork @pv97
 /tests/weight_sync/ @wenxindongwork @pv97
+
+# RL Logprob Parity Harness
+/tools/rl/parity/ @wenxindongwork @pv97 @sierraisland
+/tests/tools/rl/parity/ @wenxindongwork @pv97 @sierraisland
