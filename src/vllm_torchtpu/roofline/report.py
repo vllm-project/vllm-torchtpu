@@ -45,10 +45,12 @@ from .constants import (
 from .geometry import _as_mapping
 from .modules import LayoutAxes, format_layout_label
 from .schema import (
+    PoolVerdictQuery,
     format_host_count,
     format_parallelism,
     format_submodule_parallelism,
     pool_label,
+    pool_record_verdict,
     pool_slice_summary,
     tpot_slo_applies,
 )
@@ -85,6 +87,7 @@ _LABEL_PAD_X = 10.0
 _LABEL_MARGIN = 4.0
 _MAX_CALLOUT_ANCHORS = 4
 _MIN_ENVELOPE_POINTS = 2
+_DEFAULT_POOL_OSL = 2
 # Sort value of a layout without a TPOT bound, so it never takes a callout.
 _NO_BOUND_SORT_MS = 1e9
 _NO_LAYOUTS_TEXT = "No physically legal candidates"
@@ -180,12 +183,9 @@ def _point_ttft_bound_ms(point: Mapping[str, object]) -> float:
 
 
 def _point_floor_output_tput(point: Mapping[str, object]) -> float | None:
-    """Extract physical output throughput ceiling (tok/s/chip) with est fallback."""
+    """Extract physical output throughput ceiling (tok/s/chip) when present."""
     val = _as_opt_float(point.get("floor_output_throughput_per_chip"))
-    if val is not None and val > 0.0:
-        return val
-    est_val = _as_opt_float(point.get("output_throughput_per_chip"))
-    return est_val if est_val is not None and est_val > 0.0 else None
+    return val if val is not None and val > 0.0 else None
 
 
 def _point_floor_output_slice(point: Mapping[str, object]) -> float | None:
@@ -1211,7 +1211,9 @@ def _render_chip_specs_item(payload: Mapping[str, object]) -> str:
     chip_name = str(chip_spec.get("name") or payload.get("chip") or fallback.name)
     hbm_gb, usable_gb, reserve_gb, cap_source = _effective_usable_hbm_gb(payload)
     if cap_source == "utilization":
-        util_pct = (usable_gb / hbm_gb * 100.0) if hbm_gb > 0.0 else 100.0
+        util_pct = (
+            (usable_gb / hbm_gb * PERCENT_SCALE) if hbm_gb > 0.0 else PERCENT_SCALE
+        )
         reserve_note = f" at <code>{util_pct:.1f}%</code> HBM utilization"
     elif cap_source == "reserve_gb" and reserve_gb > 0.0:
         reserve_note = f" minus <code>{reserve_gb:.2f} GB</code> HBM reserve"
@@ -1885,6 +1887,7 @@ def _pool_record_verdict(
     *,
     tpot_slo_ms: float | None,
     ttft_slo_ms: float | None,
+    osl: int = _DEFAULT_POOL_OSL,
 ) -> str:
     """Return canonical 3-valued SLO verdict string for a standalone pool record."""
     raw_verdict = rec.get("slo_verdict")
@@ -1894,23 +1897,21 @@ def _pool_record_verdict(
         SLO_VERDICT_RULED_OUT,
     ):
         return raw_verdict
-    if bool(rec.get("slo_met", True)):
-        return SLO_VERDICT_ESTIMATE_MEETS
     conc = _as_int(rec.get("concurrency"))
     role = str(rec.get("role") or _as_mapping(rec.get("pool")).get("role") or "")
     bt_val = _as_opt_float(rec.get("tpot_floor_ms"))
     btt_val = _as_opt_float(rec.get("ttft_floor_ms"))
-    tpot_ruled = (
-        tpot_slo_ms is not None
-        and bt_val is not None
-        and bt_val > tpot_slo_ms
-        and (role != "decode" or conc <= 1)
-    )
-    ttft_ruled = (
-        ttft_slo_ms is not None and btt_val is not None and btt_val > ttft_slo_ms
-    )
-    return (
-        SLO_VERDICT_RULED_OUT if (tpot_ruled or ttft_ruled) else SLO_VERDICT_UNDECIDED
+    return pool_record_verdict(
+        PoolVerdictQuery(
+            role=role,
+            concurrency=conc,
+            slo_met=bool(rec.get("slo_met", True)),
+            ttft_floor_ms=btt_val,
+            tpot_floor_ms=bt_val,
+            ttft_slo_ms=ttft_slo_ms,
+            tpot_slo_ms=tpot_slo_ms,
+            osl=osl,
+        )
     )
 
 
@@ -1943,13 +1944,17 @@ def _surviving_pools_by_role(
     surv_pref = [
         rec
         for rec in raw_pref
-        if _pool_record_verdict(rec, tpot_slo_ms=tpot_slo_ms, ttft_slo_ms=ttft_slo_ms)
+        if _pool_record_verdict(
+            rec, tpot_slo_ms=tpot_slo_ms, ttft_slo_ms=ttft_slo_ms, osl=osl
+        )
         != SLO_VERDICT_RULED_OUT
     ]
     surv_dec = [
         rec
         for rec in raw_dec
-        if _pool_record_verdict(rec, tpot_slo_ms=tpot_slo_ms, ttft_slo_ms=ttft_slo_ms)
+        if _pool_record_verdict(
+            rec, tpot_slo_ms=tpot_slo_ms, ttft_slo_ms=ttft_slo_ms, osl=osl
+        )
         != SLO_VERDICT_RULED_OUT
     ]
     return raw_pref, raw_dec, surv_pref, surv_dec, has_slo
@@ -2095,14 +2100,13 @@ def _summarize_pools_envelope(
     return min_tpot_str, "-", min_hbm_str, surv_meta
 
 
-def _envelope_status_badge_html(
+def _resolve_envelope_status_badge(
     *,
-    rec_infeasible: bool,
     pools_only: bool,
-    rec_verdict: str,
+    ctx: _EnvelopeCardContext,
 ) -> str:
-    """Return HTML pill badge for Card 2 physical envelope status."""
-    if rec_infeasible:
+    """Return Layer-1 physical envelope status badge HTML span."""
+    if ctx.rec_infeasible:
         return (
             '<span class="badge" style="background:#fee2e2;color:#991b1b;">'
             "INFEASIBLE</span>"
@@ -2112,6 +2116,11 @@ def _envelope_status_badge_html(
             '<span class="badge" style="background:#e0f2fe;color:#075985;">'
             "POOLS ONLY (PASS --pairs)</span>"
         )
+    rec_verdict = (
+        _point_verdict(ctx.recommended)
+        if ctx.recommended is not None
+        else SLO_VERDICT_RULED_OUT
+    )
     if rec_verdict == SLO_VERDICT_UNDECIDED:
         return (
             '<span class="badge" style="background:#fef3c7;color:#92400e;">'
@@ -2123,60 +2132,54 @@ def _envelope_status_badge_html(
     )
 
 
-def _summarize_surviving_points(
+def _format_ceiling_sub_html(max_ceil_pt: Mapping[str, object]) -> str:
+    """Format slice-output and QPS sub-caption for the max output ceiling stat."""
+    ceil_slice = _point_floor_output_slice(max_ceil_pt)
+    ceil_qps = _point_floor_qps(max_ceil_pt)
+    sub_parts: list[str] = []
+    if ceil_slice is not None:
+        sub_parts.append(f"{_fixed(ceil_slice, _RATE_DIGITS, grouped=True)} /slice")
+    if ceil_qps is not None:
+        sub_parts.append(f"{_fixed(ceil_qps, _QPS_DIGITS, grouped=True)} req/s")
+    if not sub_parts:
+        return ""
+    return (
+        '<div class="stat-sub" style="font-size:11.5px;color:#64748b;'
+        f'margin-top:2px;">{" &middot; ".join(sub_parts)}</div>'
+    )
+
+
+def _envelope_survival_meta(
     surviving: Sequence[Mapping[str, object]],
-    *,
     ctx: _EnvelopeCardContext,
-) -> tuple[str, str, str, str, str]:
-    """Summarize TPOT bound, ceiling, HBM, and count note for surviving points."""
-    tpot_bounds = [
-        bt
-        for pt in surviving
-        if (bt := _point_tpot_bound_ms(pt, accept_len=ctx.accept_len)) > 0.0
-    ]
-    min_tpot_str = _fixed(min(tpot_bounds), _TPOT_MS_DIGITS) if tpot_bounds else "-"
-    ceil_pts = [
-        (ft, pt) for pt in surviving if (ft := _point_floor_output_tput(pt)) is not None
-    ]
-    max_ceil_sub_html = ""
-    if ceil_pts:
-        max_ceil_val, max_ceil_pt = max(ceil_pts, key=lambda item: item[0])
-        max_ceil_str = f"{max_ceil_val:,.1f}"
-        ceil_slice = _point_floor_output_slice(max_ceil_pt)
-        ceil_qps = _point_floor_qps(max_ceil_pt)
-        sub_parts: list[str] = []
-        if ceil_slice is not None:
-            sub_parts.append(f"{_fixed(ceil_slice, _RATE_DIGITS, grouped=True)} /slice")
-        if ceil_qps is not None:
-            sub_parts.append(f"{_fixed(ceil_qps, _QPS_DIGITS, grouped=True)} req/s")
-        if sub_parts:
-            max_ceil_sub_html = (
-                '<div class="stat-sub" style="font-size:11.5px;color:#64748b;'
-                f'margin-top:2px;">{" &middot; ".join(sub_parts)}</div>'
-            )
-    else:
-        max_ceil_str = "-"
-    min_hbm = min(_point_max_hbm_gb(pt) for pt in surviving)
-    min_hbm_str = f"{min_hbm:.1f} / {ctx.default_limit_gb:.1f}"
+) -> str:
+    """Return survival-count subtitle text across surviving concurrencies."""
     conc_set = sorted({_as_int(pt.get("concurrency")) for pt in surviving})
     conc_text = (
         "1 concurrency" if len(conc_set) == 1 else f"{len(conc_set)} concurrencies"
     )
     if ctx.not_ruled_out_total is None:
-        surv_meta = (
+        return (
             f"{len(surviving):,} layout-concurrency points carried in the "
             f"payload are not ruled out, across {conc_text}"
         )
-    else:
-        total = max(ctx.not_ruled_out_total, len(surviving))
-        surv_meta = (
-            f"{total:,} layout-concurrency points not ruled out across {conc_text}"
+    total = max(ctx.not_ruled_out_total, len(surviving))
+    surv_meta = f"{total:,} layout-concurrency points not ruled out across {conc_text}"
+    if len(surviving) < total:
+        surv_meta += (
+            "; the stats below cover the layouts carried in this report's payload"
         )
-        if len(surviving) < total:
-            surv_meta += (
-                "; the stats below cover the layouts carried in this report's payload"
-            )
-    return min_tpot_str, max_ceil_str, max_ceil_sub_html, min_hbm_str, surv_meta
+    return surv_meta
+
+
+def _resolve_reference_status(payload: Mapping[str, object]) -> str:
+    """Return formatted reference layout status text for the Layer-1 summary."""
+    ref_report = _as_mapping(payload.get("reference"))
+    if not ref_report:
+        return "Not specified"
+    if bool(ref_report.get("found")):
+        return _reference_rank_text(ref_report)
+    return f"Not enumerated ({ref_report.get('rejected_by', 'pruned')})"
 
 
 def _render_physical_envelope_card(
@@ -2190,16 +2193,7 @@ def _render_physical_envelope_card(
     pools_only = _is_pools_only_mode(
         payload, ctx.recommended, _as_mapping(payload.get("search"))
     )
-    rec_verdict = (
-        _point_verdict(ctx.recommended)
-        if ctx.recommended is not None
-        else SLO_VERDICT_RULED_OUT
-    )
-    status_badge = _envelope_status_badge_html(
-        rec_infeasible=ctx.rec_infeasible,
-        pools_only=pools_only,
-        rec_verdict=rec_verdict,
-    )
+    status_badge = _resolve_envelope_status_badge(pools_only=pools_only, ctx=ctx)
     max_ceil_sub_html = ""
     env = _as_mapping(payload.get("layer1_envelope"))
     if (
@@ -2254,13 +2248,26 @@ def _render_physical_envelope_card(
             f"{env_surv:,} layout-concurrency points not ruled out across {conc_text}"
         )
     elif surviving:
-        (
-            min_tpot_str,
-            max_ceil_str,
-            max_ceil_sub_html,
-            min_hbm_str,
-            surv_meta,
-        ) = _summarize_surviving_points(surviving, ctx=ctx)
+        tpot_bounds = [
+            bt
+            for pt in surviving
+            if (bt := _point_tpot_bound_ms(pt, accept_len=ctx.accept_len)) > 0.0
+        ]
+        min_tpot_str = _fixed(min(tpot_bounds), _TPOT_MS_DIGITS) if tpot_bounds else "-"
+        ceil_pts = [
+            (ft, pt)
+            for pt in surviving
+            if (ft := _point_floor_output_tput(pt)) is not None
+        ]
+        if ceil_pts:
+            max_ceil_val, max_ceil_pt = max(ceil_pts, key=lambda item: item[0])
+            max_ceil_str = f"{max_ceil_val:,.1f}"
+            max_ceil_sub_html = _format_ceiling_sub_html(max_ceil_pt)
+        else:
+            max_ceil_str = "-"
+        min_hbm = min(_point_max_hbm_gb(pt) for pt in surviving)
+        min_hbm_str = f"{min_hbm:.1f} / {ctx.default_limit_gb:.1f}"
+        surv_meta = _envelope_survival_meta(surviving, ctx)
     elif pools_only:
         min_tpot_str, max_ceil_str, min_hbm_str, surv_meta = _summarize_pools_envelope(
             payload, default_limit_gb=ctx.default_limit_gb
@@ -2270,15 +2277,7 @@ def _render_physical_envelope_card(
         max_ceil_str = "-"
         min_hbm_str = "N/A"
         surv_meta = "N/A"
-
-    ref_report = _as_mapping(payload.get("reference"))
-    if ref_report:
-        if bool(ref_report.get("found")):
-            ref_status = _reference_rank_text(ref_report)
-        else:
-            ref_status = f"Not enumerated ({ref_report.get('rejected_by', 'pruned')})"
-    else:
-        ref_status = "Not specified"
+    ref_status = _resolve_reference_status(payload)
 
     return "\n".join(
         [
@@ -2533,10 +2532,13 @@ def _compact_pool_records(
     *,
     has_moe: bool,
     chip: ChipSpec | None,
-    ttft_slo_ms: float | None = None,
-    tpot_slo_ms: float | None = None,
+    scenario: Mapping[str, object] | None = None,
 ) -> list[dict[str, object]]:
     """Compact standalone prefill/decode pool records for tabbed explorer display."""
+    scen = scenario or {}
+    ttft_slo_ms = _as_opt_float(scen.get("ttft_slo_ms"))
+    tpot_slo_ms = _as_opt_float(scen.get("tpot_slo_ms"))
+    osl = _as_int(scen.get("osl"), _DEFAULT_POOL_OSL)
     out: list[dict[str, object]] = []
     for raw in records:
         rec = _as_mapping(raw)
@@ -2549,7 +2551,7 @@ def _compact_pool_records(
         bt_val = _as_opt_float(rec.get("tpot_floor_ms"))
         btt_val = _as_opt_float(rec.get("ttft_floor_ms"))
         verdict = _pool_record_verdict(
-            rec, tpot_slo_ms=tpot_slo_ms, ttft_slo_ms=ttft_slo_ms
+            rec, tpot_slo_ms=tpot_slo_ms, ttft_slo_ms=ttft_slo_ms, osl=osl
         )
         out.append(
             {
@@ -4468,13 +4470,32 @@ def _pick_default_concurrency(
     return [], None, []
 
 
-def _resolve_selected_point_context(
+def _resolve_default_tab(
+    compact_rows: Sequence[Mapping[str, object]],
+    decode_pool_recs: Sequence[Mapping[str, object]],
+    prefill_pool_recs: Sequence[Mapping[str, object]],
+) -> str:
+    """Return initial explorer tab id matching available rows or pools."""
+    if compact_rows:
+        return "candidates"
+    if decode_pool_recs:
+        return "decode"
+    if prefill_pool_recs:
+        return "prefill"
+    return "candidates"
+
+
+def _resolve_selected_layout_info(
     default_points: Sequence[Mapping[str, object]],
     default_rows: Sequence[Mapping[str, object]],
     *,
     accept_len: float,
-) -> tuple[Mapping[str, object] | None, list[Mapping[str, object]], str]:
-    """Select first-paint decode floor pools and label from default concurrency."""
+) -> tuple[
+    Mapping[str, object] | None,
+    list[Mapping[str, object]],
+    str,
+]:
+    """Select first-paint decode floor, pools, and caption label."""
     selected_point: Mapping[str, object] | None = (
         min(
             default_points,
@@ -4501,21 +4522,6 @@ def _resolve_selected_point_context(
         else ""
     )
     return decode_floor, selected_pools, selected_label
-
-
-def _resolve_default_tab(
-    compact_rows: Sequence[Mapping[str, object]],
-    decode_pool_recs: Sequence[Mapping[str, object]],
-    prefill_pool_recs: Sequence[Mapping[str, object]],
-) -> str:
-    """Return initial active explorer tab given available candidates and pools."""
-    if compact_rows:
-        return "candidates"
-    if decode_pool_recs:
-        return "decode"
-    if prefill_pool_recs:
-        return "prefill"
-    return "candidates"
 
 
 def _prepare_report_state(payload: Mapping[str, object]) -> _ReportRenderState:
@@ -4546,22 +4552,17 @@ def _prepare_report_state(payload: Mapping[str, object]) -> _ReportRenderState:
     all_points, ref_key = _collect_all_points(payload)
     raw_families = _as_mapping(payload.get("bound_families_by_concurrency"))
     has_families = bool(raw_families)
-    ttft_slo_opt = _as_opt_float(scenario.get("ttft_slo_ms"))
-    raw_tpot_slo_opt = _as_opt_float(scenario.get("tpot_slo_ms"))
-    tpot_slo_opt = raw_tpot_slo_opt if tpot_slo_applies(osl, raw_tpot_slo_opt) else None
     prefill_pool_recs = _compact_pool_records(
         _as_sequence(payload.get("prefill_pools")),
         has_moe=has_moe,
         chip=report_chip,
-        ttft_slo_ms=ttft_slo_opt,
-        tpot_slo_ms=tpot_slo_opt,
+        scenario=scenario,
     )
     decode_pool_recs = _compact_pool_records(
         _as_sequence(payload.get("decode_pools")),
         has_moe=has_moe,
         chip=report_chip,
-        ttft_slo_ms=ttft_slo_opt,
-        tpot_slo_ms=tpot_slo_opt,
+        scenario=scenario,
     )
     pools_only = _is_pools_only_mode(payload, recommended, search_map)
     is_disagg = any(bool(_as_mapping(pt.get("prefill_pool"))) for pt in all_points) or (
@@ -4622,7 +4623,7 @@ def _prepare_report_state(payload: Mapping[str, object]) -> _ReportRenderState:
     legend_text = _tradeoff_legend_text(
         has_slo=has_slo, has_reference=ref_key is not None
     )
-    decode_floor, selected_pools, selected_label = _resolve_selected_point_context(
+    decode_floor, selected_pools, selected_label = _resolve_selected_layout_info(
         default_points, default_rows, accept_len=accept_len
     )
     ref_report = _as_mapping(payload.get("reference"))

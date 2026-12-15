@@ -26,12 +26,15 @@ if TYPE_CHECKING:
 # dense per-channel or per-tensor FP8 Gemma 4). Off by default.
 DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
 
-# Opt-in remote token-owner scatter in tokamax routing MoE (requires pure EP
-# and --enable-hc-sp). Off by default.
+# Opt-in remote token-owner scatter in tokamax routing MoE
+# (`TPU_USE_ROUTING_MOE=1` with per-device tokens). Off by default.
 # TODO: Which choice is faster depends on the TPU generation. Once each
 # generation has numbers, pick the default per generation and keep this key as
 # an override.
 MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
+
+# Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.
+ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
 
 
 def additional_config_bool(vllm_config: "VllmConfig | None", key: str) -> bool:

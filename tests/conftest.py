@@ -146,6 +146,26 @@ def _reset_ep_device_placement():
     reset()
 
 
+@pytest.fixture(autouse=True)
+def _reset_model_features():
+    """`model_features.configure` keeps the first config with a model for the
+    rest of the process, and `TpuPlatform.check_and_update_config` and
+    `TPUWorker.__init__` call it. Start and end every test with no features
+    collected, so one test's config does not set another's features.
+
+    Resets directly instead of through `monkeypatch`, for the reason given in
+    `_reset_ep_device_placement`."""
+
+    def reset():
+        features = sys.modules.get("vllm_torchtpu.model_features")
+        if features is not None:
+            features.reset()
+
+    reset()
+    yield
+    reset()
+
+
 @pytest.fixture
 def raiden_pd_env(monkeypatch):
     """Isolate Raiden P/D env vars and enable GLM admission by default.
