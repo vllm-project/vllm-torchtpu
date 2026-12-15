@@ -21,6 +21,9 @@ import torch
 
 from vllm_torchtpu.layers.adapter.sample import rejection_sampler as shared_rs
 from vllm_torchtpu.models.qwen4_exp.experimental.runner import verify
+from vllm_torchtpu.models.qwen4_exp.experimental.sample import (
+    rejection_sampler as folder_rs,
+)
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 _shared_random = getattr(
@@ -112,8 +115,17 @@ def _separate(args, topk_candidates=0):
 )
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_one_draw_fused_verify_matches_separate_programs(
-    seed, topk_candidates, candidates_only
+    monkeypatch, seed, topk_candidates, candidates_only
 ):
+    # The candidates-only target distribution runs only with candidate
+    # blocks; the separate programs always use the full vocabulary.
+    candidate_dists = []
+    candidate_dist = folder_rs._candidate_target_dist
+    monkeypatch.setattr(
+        folder_rs,
+        "_candidate_target_dist",
+        lambda *a, **k: candidate_dists.append(1) or candidate_dist(*a, **k),
+    )
     top_k = [1, 2, 4, 3] if topk_candidates else None
     args = _inputs(seed, top_k=top_k)
     (logits, bonus_idx, target_idx, temps, top_k, top_p, u, drafts, lens, seg,
@@ -123,6 +135,7 @@ def test_one_draw_fused_verify_matches_separate_programs(
         grp, None, k, False, topk_candidates, candidates_only,
     )  # fmt: skip
     assert torch.equal(fused, _separate(args, topk_candidates))
+    assert bool(candidate_dists) == (candidates_only and topk_candidates > 0)
 
 
 def test_fused_verify_returns_row_offsets_with_num_reqs():
