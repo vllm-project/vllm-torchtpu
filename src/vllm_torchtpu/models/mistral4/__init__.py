@@ -1,0 +1,41 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Mistral Small 4 checkpoints on TPU (see README.md).
+
+vLLM registers the architectures itself; `register()` only adds `patch.py`'s
+callback to the TPU patch registry, so the directory joins `MODEL_DIRECTORIES`
+for that alone.
+"""
+
+# patch.py's callback, declared here so the directory owns its registration.
+_PATCH_TARGET = "vllm_torchtpu.models.mistral4.patch:maybe_patch_mistral4"
+
+
+def register() -> None:
+    """Add `patch.py`'s callback to the TPU patch registry, once per process.
+
+    It runs at plugin load, before the `platform_activation` and `model_load`
+    stages that apply it; `patch_registry` imports only the standard library.
+    """
+    from vllm_torchtpu import patch_registry
+
+    if any(p.target == _PATCH_TARGET for p in patch_registry.PATCHES):
+        return
+    patch = patch_registry.Patch(
+        _PATCH_TARGET, ("platform_activation", "model_load"), model_config=True
+    )
+    # `apply()` reads the module's PATCHES on every call. The shared literal is
+    # inferred as a fixed-length tuple, hence the ignore.
+    patches = (*patch_registry.PATCHES, patch)
+    patch_registry.PATCHES = patches  # pyrefly: ignore[bad-assignment]
