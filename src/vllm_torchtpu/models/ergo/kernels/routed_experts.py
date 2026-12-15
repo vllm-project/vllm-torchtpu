@@ -34,7 +34,10 @@ import jax
 import jax.numpy as jnp
 
 from vllm_torchtpu.kernels.megablox.gmm_v2 import gmm_v2
-from vllm_torchtpu.layers.core.fused_moe_gmm import prepare_routed_gmm_inputs
+from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    prepare_routed_gmm_inputs,
+    ragged_gather_reduce,
+)
 
 MXFP8_BLOCK = 32
 _E4M3_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
@@ -175,6 +178,15 @@ def routed_experts(
 
     normed = map_computed_rows(expert_norm, y)
 
+    if use_ep and use_sparse_core and revert.size > onehot_moe_permute_threshold:
+        # Reads only this rank's routes, as `moe_gmm`'s EP combine does.
+        return ragged_gather_reduce(
+            normed,
+            revert,
+            topk_weights.reshape(-1),
+            valid,
+            reduce_group_size=topk,
+        ).astype(hidden_states.dtype)
     routes = jnp.where(valid[:, None], normed[revert], 0)
     routes = routes.reshape(num_tokens, topk, hidden).astype(jnp.float32)
     weighted = routes * topk_weights.astype(jnp.float32)[..., None]
