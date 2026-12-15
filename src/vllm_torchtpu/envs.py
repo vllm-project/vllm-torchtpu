@@ -539,11 +539,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt in to tokamax's fused Conv1D + GDN kernel for VllmGatedDeltaNetAttention
     # layers instead of the in-repo kernels/gdn/v3 implementation. Temporary
     # migration switch to be removed once tokamax reaches feature parity and
-    # becomes the default. Disables internal prefill checkpoints unless
-    # TPU_GDN_PREFILL_CHECKPOINT=1 is explicitly set (which fails startup) and
-    # rejects pooled prefill context parallelism (pcp_size > 1 with the unified
-    # KV block pool). TpuPlatform carries this flag to Ray workers via
-    # additional_env_vars.
+    # becomes the default. For Qwen GDN architectures, disables internal prefill
+    # checkpoints unless TPU_GDN_PREFILL_CHECKPOINT=1 is explicitly set (which
+    # fails startup) and rejects pooled prefill context parallelism (pcp_size > 1
+    # with the unified KV block pool); KDA models are unaffected. Set it to the
+    # same value on every rank and PP stage. TpuPlatform carries this flag to Ray
+    # workers via additional_env_vars.
     "TPU_USE_TOKAMAX_GDN": env_bool("TPU_USE_TOKAMAX_GDN", default=False),
     # Register the DeepSeek-V4 / V4.1 tokenizers that honor continue_final_message.
     # Off by default so tokenizer behavior matches stock vLLM; set it to 1 for

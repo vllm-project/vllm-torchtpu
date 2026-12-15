@@ -2168,6 +2168,9 @@ def _validate_tokamax_gdn_config(vllm_config: VllmConfig) -> None:
     """Reject unsupported config combinations when TPU_USE_TOKAMAX_GDN is set."""
     if not envs.TPU_USE_TOKAMAX_GDN:
         return
+    model_config = vllm_config.model_config
+    if model_config is None or model_config.architecture not in QWEN_GDN_ARCHITECTURES:
+        return
     if envs.is_gdn_prefill_checkpoint_explicit() and envs.TPU_GDN_PREFILL_CHECKPOINT:
         raise ValueError(
             "TPU_USE_TOKAMAX_GDN=1 cannot be combined with explicit "
@@ -2175,14 +2178,8 @@ def _validate_tokamax_gdn_config(vllm_config: VllmConfig) -> None:
             "kernel does not support internal prefill checkpoints yet. Unset "
             "TPU_GDN_PREFILL_CHECKPOINT or set it to 0."
         )
-    model_config = vllm_config.model_config
     pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
-    if (
-        pcp_size > 1
-        and model_config is not None
-        and model_config.architecture in QWEN_GDN_ARCHITECTURES
-        and unified_kv_layout_enabled(vllm_config)
-    ):
+    if pcp_size > 1 and unified_kv_layout_enabled(vllm_config):
         raise NotImplementedError(
             "TPU_USE_TOKAMAX_GDN=1 does not support prefill context parallelism "
             "(pcp_size > 1) with the unified KV block pool, which requires the "

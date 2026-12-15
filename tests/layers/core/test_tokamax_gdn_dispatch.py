@@ -288,20 +288,43 @@ def _tpu_activations(
     keys = iter(jax.random.split(jax.random.key(seed), 7))
     n_v, ksz = _TPU_GEOM["n_v"], _TPU_GEOM["kernel_size"]
 
-    def bf16(shape: tuple[int, ...], scale: float) -> jax.Array:
-        return jax.random.normal(next(keys), shape, jnp.bfloat16) * jnp.asarray(
-            scale, jnp.bfloat16
-        )
+    def bf16(shape: tuple[int, ...]) -> jax.Array:
+        return jax.random.normal(next(keys), shape, jnp.bfloat16)
 
     return dict(
-        j_mixed_qkv=bf16((num_tokens, _TPU_CONV_DIM), 0.05),
-        j_b=bf16((num_tokens, n_v), 0.05),
-        j_a=bf16((num_tokens, n_v), 0.05),
-        j_conv_weight=bf16((_TPU_CONV_DIM, 1, ksz), 0.02),
-        j_conv_bias=bf16((_TPU_CONV_DIM,), 0.01) if with_conv_bias else None,
-        j_A_log=jax.random.normal(next(keys), (n_v,), jnp.float32) * 0.02,
-        j_dt_bias=jax.random.normal(next(keys), (n_v,), jnp.float32) * 0.02 - 2.0,
+        j_mixed_qkv=bf16((num_tokens, _TPU_CONV_DIM)),
+        j_b=bf16((num_tokens, n_v)),
+        j_a=bf16((num_tokens, n_v)),
+        j_conv_weight=bf16((_TPU_CONV_DIM, 1, ksz)),
+        j_conv_bias=bf16((_TPU_CONV_DIM,)) if with_conv_bias else None,
+        j_A_log=jax.random.normal(next(keys), (n_v,), jnp.float32) * 0.2,
+        j_dt_bias=jax.random.normal(next(keys), (n_v,), jnp.float32) * 0.2 - 1.0,
     )
+
+
+def _check_tpu_parity(
+    out_got: jax.Array,
+    out_want: jax.Array,
+    states_got: tuple[jax.Array, jax.Array],
+    states_want: tuple[jax.Array, jax.Array],
+    *,
+    decode_end: int,
+) -> None:
+    assert out_got.dtype == out_want.dtype == jnp.bfloat16
+    assert out_got.shape == out_want.shape
+    for label, got, want in (
+        ("decode_out", out_got[:decode_end], out_want[:decode_end]),
+        ("prefill_out", out_got[decode_end:], out_want[decode_end:]),
+        ("state_0", states_got[0], states_want[0]),
+        ("state_1", states_got[1], states_want[1]),
+    ):
+        g = np.asarray(got, np.float32)
+        w = np.asarray(want, np.float32)
+        w_norm = float(np.linalg.norm(w))
+        assert w_norm > 1e-1, f"{label} reference norm too small: {w_norm}"
+        rel_l2 = float(np.linalg.norm(g - w)) / w_norm
+        assert rel_l2 < 2e-2, f"{label} relative L2 error {rel_l2:.4g} >= 2e-2"
+        np.testing.assert_allclose(g, w, rtol=3e-2, atol=3e-2, err_msg=label)
 
 
 def _assert_tpu_parity(
@@ -309,36 +332,67 @@ def _assert_tpu_parity(
     out_want: jax.Array,
     states_got: tuple[jax.Array, jax.Array],
     states_want: tuple[jax.Array, jax.Array],
+    *,
+    decode_end: int,
 ) -> None:
-    assert out_got.dtype == out_want.dtype == jnp.bfloat16
-    assert out_got.shape == out_want.shape
-    assert float(jnp.max(jnp.abs(out_got))) > 1e-3
-    for got, want in (
-        (out_got, out_want),
-        (states_got[0], states_want[0]),
-        (states_got[1], states_want[1]),
-    ):
-        np.testing.assert_allclose(
-            np.asarray(got, np.float32),
-            np.asarray(want, np.float32),
-            rtol=2e-2,
-            atol=2e-2,
+    _check_tpu_parity(out_got, out_want, states_got, states_want, decode_end=decode_end)
+    # Must-fail control: zeroing one decode row must trip the parity check.
+    with pytest.raises(AssertionError):
+        _check_tpu_parity(
+            out_got.at[0].set(0),
+            out_want,
+            states_got,
+            states_want,
+            decode_end=decode_end,
         )
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("with_conv_bias", [True, False], ids=["with_bias", "no_bias"])
-def test_tpu_separate_cache_matches_local_v3(single_tpu_mesh, with_conv_bias):
-    """TPU parity for separate-cache mixed decode + prefill."""
+@pytest.mark.parametrize(
+    ("with_conv_bias", "with_spec"),
+    [(True, False), (False, False), (True, True)],
+    ids=["with_bias", "no_bias", "spec_decode"],
+)
+def test_tpu_separate_cache_matches_local_v3(
+    single_tpu_mesh, with_conv_bias, with_spec
+):
+    """TPU parity for separate-cache mixed decode + prefill and spec-decode."""
+    if with_spec:
+        # 2 verify windows (2 tok each) + 1 fresh prefill (28 tok) = 32 tokens.
+        # Consecutive slot pairs: [1, 2], [3, 4], [5, 6]; seq 0 resumes from
+        # offset 1 (slot 2), seq 1 from offset 0 (slot 3).
+        num_blocks = 7
+        active_slots = jnp.array([1, 2, 3, 4, 5], jnp.int32)
+        untouched = (0, 6)
+        decode_end = 4
+        batch = dict(
+            state_indices=jnp.array([1, 3, 5], jnp.int32),
+            query_start_loc=jnp.array([0, 2, 4, 32], jnp.int32),
+            distribution=jnp.array([2, 2, 3], jnp.int32),
+            seq_lens=jnp.array([10, 12, 28], jnp.int32),
+            slot_read_offsets=jnp.array([0, 1, 0, 0, 0, 0, 0], jnp.int32),
+            num_spec_tokens=1,
+        )
+    else:
+        num_blocks = 5
+        active_slots = jnp.array([1, 2, 3, 4], jnp.int32)
+        untouched = (0,)
+        decode_end = 2
+        batch = dict(
+            state_indices=jnp.array([1, 2, 3, 4], jnp.int32),
+            query_start_loc=jnp.array([0, 1, 2, 20, 32], jnp.int32),
+            distribution=jnp.array([2, 2, 4], jnp.int32),
+            seq_lens=jnp.array([10, 12, 18, 20], jnp.int32),
+        )
+
     keys = jax.random.split(jax.random.key(101), 2)
-    conv = jax.random.normal(keys[0], (5, *_TPU_STATE_SHAPES["conv_shape"])) * 0.05
-    rec = jax.random.normal(keys[1], (5, *_TPU_STATE_SHAPES["recurrent_shape"])) * 0.05
+    conv = jax.random.normal(keys[0], (num_blocks, *_TPU_STATE_SHAPES["conv_shape"]))
+    rec = jax.random.normal(
+        keys[1], (num_blocks, *_TPU_STATE_SHAPES["recurrent_shape"])
+    )
     common = dict(
         **_tpu_activations(102, 32, with_conv_bias=with_conv_bias),
-        state_indices=jnp.array([1, 2, 3, 4], jnp.int32),
-        query_start_loc=jnp.array([0, 1, 2, 20, 32], jnp.int32),
-        distribution=jnp.array([2, 2, 4], jnp.int32),
-        seq_lens=jnp.array([10, 12, 18, 20], jnp.int32),
+        **batch,
         **_TPU_GEOM,
         mesh=single_tpu_mesh,
     )
@@ -352,9 +406,16 @@ def test_tpu_separate_cache_matches_local_v3(single_tpu_mesh, with_conv_bias):
         **common,
     )
 
-    _assert_tpu_parity(out_tk, out_loc, (c_tk[1:], r_tk[1:]), (c_loc[1:], r_loc[1:]))
-    np.testing.assert_array_equal(np.asarray(c_tk[0]), np.asarray(conv[0]))
-    np.testing.assert_array_equal(np.asarray(r_tk[0]), np.asarray(rec[0]))
+    _assert_tpu_parity(
+        out_tk,
+        out_loc,
+        (c_tk[active_slots], r_tk[active_slots]),
+        (c_loc[active_slots], r_loc[active_slots]),
+        decode_end=decode_end,
+    )
+    for blk in untouched:
+        np.testing.assert_array_equal(np.asarray(c_tk[blk]), np.asarray(conv[blk]))
+        np.testing.assert_array_equal(np.asarray(r_tk[blk]), np.asarray(rec[blk]))
 
 
 @pytest.mark.tpu_test
@@ -375,6 +436,7 @@ def test_tpu_pooled_matches_local_v3(
         state_indices = jnp.array([1, 2, 7], jnp.int32)
         active_blocks = jnp.array([1, 2, 5, 6, 7], jnp.int32)
         untouched = (0, 3, 4)
+        decode_end = 4
         batch = dict(
             query_start_loc=jnp.array([0, 2, 4, 32], jnp.int32),
             distribution=jnp.array([2, 2, 3], jnp.int32),
@@ -387,6 +449,7 @@ def test_tpu_pooled_matches_local_v3(
         num_mgr = 5
         state_indices = active_blocks = jnp.array([1, 2, 3, 4], jnp.int32)
         untouched = (0,)
+        decode_end = 2
         batch = dict(
             query_start_loc=jnp.array([0, 1, 2, 20, 32], jnp.int32),
             distribution=jnp.array([2, 2, 4], jnp.int32),
@@ -395,13 +458,10 @@ def test_tpu_pooled_matches_local_v3(
 
     keys = jax.random.split(jax.random.key(201), 2)
     n_act = int(active_blocks.size)
-    init_ssm = (
-        jax.random.normal(keys[0], (n_act, *_TPU_STATE_SHAPES["recurrent_shape"]))
-        * 0.05
+    init_ssm = jax.random.normal(
+        keys[0], (n_act, *_TPU_STATE_SHAPES["recurrent_shape"])
     ).astype(recurrent_state_dtype)
-    init_conv = (
-        jax.random.normal(keys[1], (n_act, *_TPU_STATE_SHAPES["conv_shape"])) * 0.05
-    )
+    init_conv = jax.random.normal(keys[1], (n_act, *_TPU_STATE_SHAPES["conv_shape"]))
     pool_shape = (
         num_mgr * _TPU_POOL_SPLIT,
         _TPU_POOL_KBS,
@@ -445,10 +505,12 @@ def test_tpu_pooled_matches_local_v3(
             **_TPU_STATE_SHAPES,
         )
 
-    _assert_tpu_parity(out_tk, out_loc, read(pool_tk), read(pool_loc))
+    _assert_tpu_parity(
+        out_tk, out_loc, read(pool_tk), read(pool_loc), decode_end=decode_end
+    )
     for blk in untouched:
         s = blk * _TPU_POOL_SPLIT
         assert jnp.array_equal(
             pool_tk[s : s + _TPU_POOL_SPLIT].view(jnp.int16),
-            pool_loc[s : s + _TPU_POOL_SPLIT].view(jnp.int16),
+            pool[s : s + _TPU_POOL_SPLIT].view(jnp.int16),
         )

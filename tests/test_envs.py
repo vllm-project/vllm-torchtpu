@@ -141,21 +141,38 @@ def test_startup_rejects_tokamax_gdn_with_explicit_prefill_checkpoint(
     _clear_tokamax_gdn_env(monkeypatch)
     monkeypatch.setenv("TPU_USE_TOKAMAX_GDN", "1")
     monkeypatch.setenv("TPU_GDN_PREFILL_CHECKPOINT", "1")
+    vllm_config.model_config.architecture = "Qwen3_5MoeForCausalLM"
 
     with pytest.raises(ValueError, match="TPU_USE_TOKAMAX_GDN=1"):
         TpuPlatform.check_and_update_config(vllm_config)
 
 
-@pytest.mark.parametrize("ckpt_value", [None, "", "0"])
+@pytest.mark.parametrize(
+    ("architecture", "ckpt_value"),
+    [
+        ("Qwen3_5MoeForCausalLM", None),
+        ("Qwen3_5MoeForCausalLM", ""),
+        ("Qwen3_5MoeForCausalLM", "0"),
+        # KDA models keep prefill checkpoints even when both flags are set.
+        ("KimiLinearForCausalLM", "1"),
+    ],
+)
 @patch("vllm_torchtpu.patch_registry.apply")
 @patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
-def test_startup_accepts_tokamax_gdn_without_explicit_prefill_checkpoint(
-    mock_prepare_env, mock_apply_patches, monkeypatch, vllm_config, ckpt_value
+def test_startup_accepts_compatible_tokamax_gdn_checkpoint_configs(
+    mock_prepare_env,
+    mock_apply_patches,
+    monkeypatch,
+    vllm_config,
+    architecture,
+    ckpt_value,
 ):
     _clear_tokamax_gdn_env(monkeypatch)
     monkeypatch.setenv("TPU_USE_TOKAMAX_GDN", "1")
     if ckpt_value is not None:
         monkeypatch.setenv("TPU_GDN_PREFILL_CHECKPOINT", ckpt_value)
+    vllm_config.model_config.architecture = architecture
+    vllm_config.model_config.architectures = [architecture]
 
     TpuPlatform.check_and_update_config(vllm_config)
 
