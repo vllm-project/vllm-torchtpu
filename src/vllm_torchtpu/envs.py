@@ -109,6 +109,7 @@ if TYPE_CHECKING:
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
+    TPU_MOE_HIERARCHICAL_EP_TP_SIZE: int = 0
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_EP_HIER_RS: str = "off"
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
@@ -880,6 +881,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # weight-bandwidth bound and the per-device expert load is badly
     # imbalanced. See K3_HIERARCHICAL_EP_PLAN.md.
     "TPU_MOE_HIERARCHICAL_EP": env_bool("TPU_MOE_HIERARCHICAL_EP"),
+    # MoE tensor parallelism inside each expert group under
+    # TPU_MOE_HIERARCHICAL_EP: 0 (default) splits each expert over the cores
+    # of one chip; N > 1 over N consecutive TP ranks (EP over world / N
+    # groups). Every MoE layer still ends in the TP group's all-reduce, so the
+    # grouping moves no data; a larger N evens the per-device expert load.
+    "TPU_MOE_HIERARCHICAL_EP_TP_SIZE": env_nonnegative_int(
+        "TPU_MOE_HIERARCHICAL_EP_TP_SIZE", 0
+    ),
     # MoE router top-k implementation: "rowmax" (default) is the sort-free
     # k-pass selection, "sort" is torch.topk, kept as an escape hatch.
     "TPU_MOE_ROUTER_TOPK": env_with_choices(

@@ -119,6 +119,7 @@ from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.layers.adapter import (
     dp_vocab_parallel,
     expert_placement,
+    moe_hierarchical,
     moe_skip_policy,
     token_padding,
 )
@@ -6748,6 +6749,9 @@ class TPUModelRunner(GPUModelRunner):
             ),
             set_current_vllm_config(self.vllm_config),
             moe_skip_policy.bf16_policy_scope(self._bf16_moe_skip_policy),
+            # Every FusedMoE the model builds takes the TPU_MOE_HIERARCHICAL_EP
+            # split (a no-op without it).
+            moe_hierarchical.hierarchical_moe_parallel_config(),
         ):
             load_model = cast(Callable[..., torch.nn.Module], model_loader.load_model)
             model = load_model(

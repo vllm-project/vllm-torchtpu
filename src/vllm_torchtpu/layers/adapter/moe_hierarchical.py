@@ -11,7 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Hierarchical MoE parallelism: EP between chips, TP within a chip."""
+"""Hierarchical MoE parallelism: EP between expert groups, TP within one.
+
+A group is the cores of one chip, or ``TPU_MOE_HIERARCHICAL_EP_TP_SIZE``
+consecutive TP ranks.
+"""
 
 from __future__ import annotations
 
@@ -29,7 +33,9 @@ def hierarchical_split_or_none() -> tuple[int, int, int, int] | None:
     """``(ep_size, ep_rank, tp_size, tp_rank)``, or ``None`` to stay flat.
 
     ``None`` is the safe answer everywhere: the caller keeps vLLM's own
-    parallel config and the model runs exactly as it does today.
+    parallel config and the model runs exactly as it does today. A
+    ``TPU_MOE_HIERARCHICAL_EP_TP_SIZE`` that does not divide the TP world is
+    refused (``ValueError``).
     """
     if not envs.TPU_MOE_HIERARCHICAL_EP:
         return None
@@ -44,6 +50,20 @@ def hierarchical_split_or_none() -> tuple[int, int, int, int] | None:
     if world_size <= 1:
         return None
 
+    group_tp_size = envs.TPU_MOE_HIERARCHICAL_EP_TP_SIZE
+    if group_tp_size:
+        if not 1 < group_tp_size < world_size or world_size % group_tp_size:
+            raise ValueError(
+                f"TPU_MOE_HIERARCHICAL_EP_TP_SIZE={group_tp_size} must be a "
+                f"proper divisor > 1 of the TP world size {world_size}"
+            )
+        return (
+            world_size // group_tp_size,
+            rank // group_tp_size,
+            group_tp_size,
+            rank % group_tp_size,
+        )
+
     split = hierarchical_moe_split(world_size, rank)
     if split is None:
         logger.warning_once(
@@ -56,10 +76,12 @@ def hierarchical_split_or_none() -> tuple[int, int, int, int] | None:
 
 
 _filter_patched = False
+# The split of the hierarchical_moe_parallel_config() being entered, if any.
+_active_split: tuple[int, int, int, int] | None = None
 
 
 def align_ep_weight_filter() -> None:
-    """Teach ``--enable-ep-weight-filter`` the chip-block expert ownership."""
+    """Teach ``--enable-ep-weight-filter`` the expert group's block ownership."""
     global _filter_patched
     if _filter_patched:
         return
@@ -77,13 +99,13 @@ def align_ep_weight_filter() -> None:
         num_experts: int, ep_size: int, ep_rank: int, placement: str = "linear"
     ) -> set[int] | None:
         # Ignore the caller's rank-derived ownership; the experts this rank
-        # needs are its chip's block, shared with the other chiplet.
+        # needs are its group's block, shared with the group's other ranks.
         return original(num_experts, chip_ep_size, chip_ep_rank, placement=placement)
 
     default_loader.compute_local_expert_ids = chip_aware
     _filter_patched = True
     logger.info(
-        "EP weight filter realigned to chip-block ownership: ep_size=%d, "
+        "EP weight filter realigned to expert-group ownership: ep_size=%d, "
         "ep_rank=%d (was rank-derived).",
         chip_ep_size,
         chip_ep_rank,
@@ -92,7 +114,16 @@ def align_ep_weight_filter() -> None:
 
 @contextlib.contextmanager
 def hierarchical_moe_parallel_config():
-    """Make ``FusedMoE`` built inside this context manager use the chip-aware split."""
+    """Make ``FusedMoE`` built inside this context manager use the hierarchical split.
+
+    The runner enters it around the target model's construction only; a draft
+    model built later keeps flat EP. Reentrant: a nested entry (LatentMoE's,
+    inside the runner's) yields the active split without patching again.
+    """
+    global _active_split
+    if _active_split is not None:
+        yield _active_split
+        return
     split = hierarchical_split_or_none()
     if split is None:
         yield None
@@ -115,6 +146,15 @@ def hierarchical_moe_parallel_config():
                 "is off; leaving the MoE parallel config alone."
             )
             return config
+        if config.ep_size != ep_size * tp_size:
+            # The flat EP group spans DP / PCP replicas too; the split covers
+            # one TP group, so every replica would hold every expert while
+            # dispatch and combine still sum over the replicas.
+            raise ValueError(
+                f"TPU_MOE_HIERARCHICAL_EP splits the {ep_size * tp_size}-rank TP "
+                f"group, but the flat EP group has {config.ep_size} ranks "
+                f"(dp_size={config.dp_size}, pcp_size={config.pcp_size})"
+            )
         return dataclasses.replace(
             config, ep_size=ep_size, ep_rank=ep_rank, tp_size=tp_size, tp_rank=tp_rank
         )
@@ -124,15 +164,17 @@ def hierarchical_moe_parallel_config():
     align_ep_weight_filter()
 
     logger.info_once(
-        "Hierarchical MoE parallelism: EP between chips (ep_size=%d, "
-        "ep_rank=%d), TP within a chip (tp_size=%d, tp_rank=%d)",
+        "Hierarchical MoE parallelism: EP between expert groups (ep_size=%d, "
+        "ep_rank=%d), TP within a group (tp_size=%d, tp_rank=%d)",
         ep_size,
         ep_rank,
         tp_size,
         tp_rank,
     )
     FusedMoEParallelConfig.make = staticmethod(patched_make)
+    _active_split = split
     try:
         yield split
     finally:
+        _active_split = None
         FusedMoEParallelConfig.make = original_make

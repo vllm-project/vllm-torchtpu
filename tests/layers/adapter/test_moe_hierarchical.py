@@ -325,3 +325,132 @@ def test_ep_weight_filter_is_realigned_to_chip_block(monkeypatch) -> None:
     )
     moe_hierarchical.align_ep_weight_filter()
     assert default_loader.compute_local_expert_ids(224, 8, 0) == chip
+
+
+def test_explicit_group_tp_size_tiles_ranks_into_expert_groups(monkeypatch) -> None:
+    """TPU_MOE_HIERARCHICAL_EP_TP_SIZE=4 on 16 ranks is EP4 x TP4.
+
+    Every (expert group, width slice) pair must be owned by exactly one rank:
+    a duplicate double-counts an expert slice in the all-reduce, a gap drops it.
+    """
+    import vllm.distributed
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter import moe_hierarchical
+
+    monkeypatch.setattr(envs, "TPU_MOE_HIERARCHICAL_EP", True)
+    monkeypatch.setattr(envs, "TPU_MOE_HIERARCHICAL_EP_TP_SIZE", 4)
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 16
+    )
+    owned = set()
+    for rank in range(16):
+        monkeypatch.setattr(
+            vllm.distributed, "get_tensor_model_parallel_rank", lambda r=rank: r
+        )
+        split = moe_hierarchical.hierarchical_split_or_none()
+        assert split == (4, rank // 4, 4, rank % 4)
+        owned.add((split[1], split[3]))
+    assert owned == {(ep, tp) for ep in range(4) for tp in range(4)}
+
+
+@pytest.mark.parametrize("group_tp_size", [3, 16])
+def test_explicit_group_tp_size_must_properly_divide_the_world(
+    monkeypatch, group_tp_size
+) -> None:
+    import vllm.distributed
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter import moe_hierarchical
+
+    monkeypatch.setattr(envs, "TPU_MOE_HIERARCHICAL_EP", True)
+    monkeypatch.setattr(envs, "TPU_MOE_HIERARCHICAL_EP_TP_SIZE", group_tp_size)
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 16
+    )
+    monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_rank", lambda: 0)
+    with pytest.raises(ValueError, match="TPU_MOE_HIERARCHICAL_EP_TP_SIZE"):
+        moe_hierarchical.hierarchical_split_or_none()
+
+
+def test_split_refuses_an_ep_group_wider_than_the_tp_group(monkeypatch) -> None:
+    """Under DP or PCP the flat EP group spans replicas: refuse, never re-split.
+
+    A TP-group split there leaves every replica holding every expert while the
+    combine still sums over replicas, counting each expert output twice.
+    """
+    import vllm.distributed
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter import moe_hierarchical
+
+    @dataclasses.dataclass
+    class _FlatConfig:
+        use_ep: bool = True
+        dp_size: int = 1
+        pcp_size: int = 2
+        ep_size: int = 16
+        ep_rank: int = 0
+        tp_size: int = 1
+        tp_rank: int = 0
+
+    monkeypatch.setattr(envs, "TPU_MOE_HIERARCHICAL_EP", True)
+    monkeypatch.setattr(envs, "TPU_MOE_HIERARCHICAL_EP_TP_SIZE", 4)
+    monkeypatch.setattr(moe_hierarchical, "align_ep_weight_filter", lambda: None)
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 8
+    )
+    monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(
+        FusedMoEParallelConfig, "make", staticmethod(lambda *a, **k: _FlatConfig())
+    )
+    with (
+        moe_hierarchical.hierarchical_moe_parallel_config(),
+        pytest.raises(ValueError, match="flat EP group has 16 ranks"),
+    ):
+        FusedMoEParallelConfig.make()
+
+
+def test_nested_entry_reuses_the_active_split(monkeypatch) -> None:
+    """LatentMoE enters the split inside the runner's: it must not re-split.
+
+    A second patch would split the already-split config again (or refuse it),
+    so the nested entry yields the outer split and leaves the patch alone.
+    """
+    import vllm.distributed
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter import moe_hierarchical
+
+    @dataclasses.dataclass
+    class _FlatConfig:
+        use_ep: bool = True
+        dp_size: int = 1
+        pcp_size: int = 1
+        ep_size: int = 16
+        ep_rank: int = 5
+        tp_size: int = 1
+        tp_rank: int = 0
+
+    monkeypatch.setattr(envs, "TPU_MOE_HIERARCHICAL_EP", True)
+    monkeypatch.setattr(envs, "TPU_MOE_HIERARCHICAL_EP_TP_SIZE", 4)
+    monkeypatch.setattr(moe_hierarchical, "align_ep_weight_filter", lambda: None)
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 16
+    )
+    monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_rank", lambda: 5)
+    flat = staticmethod(lambda *a, **k: _FlatConfig())
+    monkeypatch.setattr(FusedMoEParallelConfig, "make", flat)
+    with moe_hierarchical.hierarchical_moe_parallel_config() as outer:
+        patched = FusedMoEParallelConfig.make
+        with moe_hierarchical.hierarchical_moe_parallel_config() as inner:
+            assert inner == outer == (4, 1, 4, 1)
+            assert FusedMoEParallelConfig.make is patched
+            config = FusedMoEParallelConfig.make()
+            assert (config.ep_size, config.ep_rank) == (4, 1)
+            assert (config.tp_size, config.tp_rank) == (4, 1)
+        assert FusedMoEParallelConfig.make is patched
+    # The outer exit restores the flat config.
+    assert FusedMoEParallelConfig.make().ep_size == 16
