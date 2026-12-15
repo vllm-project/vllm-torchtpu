@@ -122,42 +122,13 @@ class DFlash2BeamAttention(nn.Module):
         tp_size = get_tensor_model_parallel_world_size()
         total_num_heads = config.num_attention_heads
         total_num_kv_heads = config.num_key_value_heads
-        # Shards whole KV heads; upstream's KV-head replication for TP above
-        # the KV head count is not ported. Q heads are a multiple of KV heads,
-        # so dividing KV heads implies Q heads divide too.
-        if total_num_kv_heads % tp_size != 0 or total_num_heads % tp_size != 0:
-            valid_tp_sizes = [
-                n
-                for n in range(1, total_num_kv_heads + 1)
-                if total_num_kv_heads % n == 0 and total_num_heads % n == 0
-            ]
-            raise NotImplementedError(
-                "DFlash2 Beam drafter on TPU requires tensor_parallel_size to divide "
-                f"num_key_value_heads ({total_num_kv_heads}) and num_attention_heads "
-                f"({total_num_heads}): use tensor_parallel_size in {valid_tp_sizes}, "
-                f"got {tp_size}."
-            )
-        if config.layer_types[layer_idx] != "sliding_attention" or config.is_causal:
-            raise ValueError(
-                f"DFlash2 drafter layer {layer_idx} must be non-causal "
-                f"sliding_attention, got layer_type={config.layer_types[layer_idx]!r}, "
-                f"is_causal={config.is_causal}."
-            )
-        # Qwen3Config drops sliding_window unless use_sliding_window is set,
-        # which would silently turn every draft layer into full attention.
-        if config.sliding_window is None:
-            raise ValueError(
-                "The Beam DFlash2 drafter's layers are sliding-window, but its "
-                "config resolves sliding_window to None; set "
-                '"use_sliding_window": true in the drafter\'s config.json.'
-            )
-        rope_type = (config.rope_parameters or {}).get("rope_type", "default")
-        if rope_type != "default":
-            raise NotImplementedError(
-                "DFlash2 Beam drafter on TPU supports only default RoPE, got "
-                f"rope_type={rope_type!r}; sizing the cache to max_model_len is "
-                "exact only for unscaled RoPE."
-            )
+        # TPUBeamConfig._check_drafter rejects these before the model is built.
+        assert total_num_kv_heads % tp_size == 0
+        assert total_num_heads % tp_size == 0
+        assert config.layer_types[layer_idx] == "sliding_attention"
+        assert getattr(config, "is_causal", True) is False
+        assert config.sliding_window is not None
+        assert (config.rope_parameters or {}).get("rope_type", "default") == "default"
         self.causal = False
         self.num_heads = total_num_heads // tp_size
         self.num_kv_heads = total_num_kv_heads // tp_size
