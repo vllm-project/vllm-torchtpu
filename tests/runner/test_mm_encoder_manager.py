@@ -617,6 +617,7 @@ def test_capture_model_passes_encoder_step_budget_to_precompile(
     runner.lora_config = None
     runner.vllm_config = runner.device = None
     runner.model = _AudioWarmupModel() if audio_warmup else SimpleNamespace()
+    runner.model_adapter = None
     runner.mm_budget = (
         SimpleNamespace(get_encoder_budget=lambda: mm_budget_tokens)
         if mm_budget_tokens is not None
@@ -625,6 +626,7 @@ def test_capture_model_passes_encoder_step_budget_to_precompile(
     runner.scheduler_config = SimpleNamespace(max_num_encoder_input_tokens=16)
     runner._mtp_prefill_only = False
     runner._is_async_drafter = False
+    runner._megakernel = None
     tpu_runner.TPUModelRunner.capture_model(runner)
     if replay:
         encoder_mgr.precompile_vision_encoder.assert_called_once_with(
