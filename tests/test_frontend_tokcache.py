@@ -150,6 +150,39 @@ def test_a_verify_mismatch_returns_the_full_encode_and_turns_the_cache_off():
     assert cache.calls == 2
 
 
+def test_a_verify_mismatch_frees_the_cached_prompts_at_once():
+    """The cache that turns itself off drops its entries and index in the same
+    call, and caches nothing after it."""
+
+    def encode(s):
+        return _encode(s, context_after_bang=True)
+
+    cache = tokcache_mod.PrefixTokenCache(encode, BID, min_tokens=1)
+    cache.encode(_chat(2))
+    assert cache._entries and cache._index and cache._total_tokens
+    assert cache.encode(_chat(3)) == encode(_chat(3))
+    assert cache.disabled
+    assert not cache._entries and not cache._index and cache._total_tokens == 0
+    cache.encode(_chat(4))
+    assert not cache._entries and not cache._index
+
+
+def test_a_prompt_in_flight_when_the_cache_turns_off_is_not_cached():
+    """A prompt that was being encoded when another thread's check turned
+    the cache off is returned but not cached."""
+    first, second = _chat(2), _chat(3)
+
+    def encode(s):
+        if s not in (first, second):  # the suffix of second's hit
+            cache._disable()  # another thread's verify mismatch, meanwhile
+        return _encode(s)
+
+    cache = tokcache_mod.PrefixTokenCache(encode, BID, min_tokens=1)
+    assert cache.encode(first) == _encode(first)
+    assert cache.encode(second) == _encode(second)
+    assert cache.disabled and not cache._entries and not cache._index
+
+
 def test_a_suffix_with_an_extra_boundary_token_takes_the_full_encode(monkeypatch):
     logger = Mock()
     monkeypatch.setattr(tokcache_mod, "logger", logger)
@@ -373,6 +406,14 @@ def test_a_cache_that_turns_off_is_dropped(patched_renderer, monkeypatch, cause)
         return cache
 
     monkeypatch.setattr(tokcache_mod, "_build_cache_for", tracked)
+    disables = []
+    disable = tokcache_mod.PrefixTokenCache._disable
+
+    def counted(self):
+        disables.append(cause)
+        disable(self)
+
+    monkeypatch.setattr(tokcache_mod.PrefixTokenCache, "_disable", counted)
     params = TokenizeParams(max_total_tokens=None)
     renderer._tokenize_prompt({"prompt": _turns(1)}, params)
     (ref,) = refs
@@ -391,12 +432,15 @@ def test_a_cache_that_turns_off_is_dropped(patched_renderer, monkeypatch, cause)
     prompt = {"prompt": _turns(2)}
     expected = unpatched(renderer, dict(prompt), params)
     assert renderer._tokenize_prompt(dict(prompt), params) == expected
-    if cause == "verify_mismatch":
-        assert ref().disabled
-    # The wrapper drops a cache the step before turned off.
-    renderer._tokenize_prompt({"prompt": _turns(3)}, params)
+    # The verify mismatch, not something else, turned it off.
+    assert disables == ([cause] if cause == "verify_mismatch" else [])
+    # Dropped by the call that turned it off, without waiting for another
+    # prompt.
     gc.collect()
     assert ref() is None
+    prompt = {"prompt": _turns(3)}
+    expected = unpatched(renderer, dict(prompt), params)
+    assert renderer._tokenize_prompt(dict(prompt), params) == expected
 
 
 def test_the_cache_serves_vllms_cached_tokenizer(patched_renderer, cache_encodes):

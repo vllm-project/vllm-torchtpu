@@ -268,7 +268,7 @@ class PrefixTokenCache:
                 full = self._encode(text)
                 self.verified += 1
                 if full != ids:
-                    self.disabled = True
+                    self._disable()
                     logger.error(
                         "%s verify mismatch (len %d vs %d); disabling "
                         "the tokenize prefix cache permanently",
@@ -329,6 +329,8 @@ class PrefixTokenCache:
         prefix_hash=None,
     ):
         with self._lock:
+            if self.disabled:
+                return
             eid = self._next_eid
             self._next_eid += 1
             e = _Entry(
@@ -354,6 +356,14 @@ class PrefixTokenCache:
                     v = idx.get(k)
                     if v is not None and v[0] == old_eid:
                         del idx[k]
+
+    def _disable(self) -> None:
+        """Turn the cache off for good and free its entries at once."""
+        with self._lock:
+            self.disabled = True
+            self._entries.clear()
+            self._index.clear()
+            self._total_tokens = 0
 
     def stats(self) -> dict:
         ns_per_tok = (
@@ -529,11 +539,12 @@ def maybe_install_tokenize_prefix_cache(max_tokens: int = MAX_TOKENS) -> bool:
                 kw = params.get_encode_kwargs()
                 if set(kw) <= {"truncation", "max_length", "add_special_tokens"}:
                     cache = caches.get(self)
-                    if cache is not None and cache.disabled:
-                        # A verify mismatch turned it off for good: free its entries.
-                        caches.turn_off()
-                    elif cache is not None:
+                    if cache is not None:
                         ids = cache.encode(prompt["prompt"])
+                        if cache.disabled:
+                            # A verify mismatch turned it off for good and
+                            # freed its entries: drop it at once.
+                            caches.turn_off()
                         max_len = kw.get("max_length")
                         if not (
                             kw.get("truncation")
