@@ -415,6 +415,94 @@ def test_the_cache_serves_vllms_cached_tokenizer(patched_renderer, cache_encodes
     assert cache.hits == 1 and not cache.disabled
 
 
+def _other_toy_hf_tokenizer():
+    """A second fast tokenizer whose ids differ from _toy_hf_tokenizer's: its
+    special tokens come in another order and it learns other merges."""
+    t = Tokenizer(models.BPE())
+    t.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    t.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=350,
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+        special_tokens=["<|im_end|>", "<|endoftext|>", tokcache_mod.BOUNDARY],
+        show_progress=False,
+    )
+    t.train_from_iterator(["hello there user world hi"] * 20, trainer)
+    return PreTrainedTokenizerFast(tokenizer_object=t)
+
+
+def test_each_renderer_gets_a_cache_of_its_own_tokenizer(
+    patched_renderer, cache_encodes
+):
+    """Two renderers with different tokenizers in one process (a second
+    engine, say): each gets vLLM's tokens from its own tokenizer, through a
+    cache of its own."""
+    renderer, unpatched = patched_renderer
+    other = object.__new__(HfRenderer)
+    other.tokenizer = _other_toy_hf_tokenizer()
+    params = TokenizeParams(max_total_tokens=None)
+    first = {"prompt": _turns(1)}
+    assert unpatched(renderer, dict(first), params) != unpatched(
+        other, dict(first), params
+    )
+    for n in (1, 2, 3):
+        for r in (renderer, other):
+            prompt = {"prompt": _turns(n)}
+            expected = unpatched(r, dict(prompt), params)
+            assert r._tokenize_prompt(dict(prompt), params) == expected
+    caches = set(cache_encodes)
+    assert len(caches) == 2 and all(c.hits >= 2 for c in caches)
+
+
+def test_a_renderers_cache_is_freed_with_the_renderer(patched_renderer, monkeypatch):
+    """The wrapper keeps no cache alive after its renderer is gone."""
+    refs = []
+    build = tokcache_mod._build_cache_for
+
+    def tracked(*args, **kwargs):
+        cache = build(*args, **kwargs)
+        refs.append(weakref.ref(cache))
+        return cache
+
+    monkeypatch.setattr(tokcache_mod, "_build_cache_for", tracked)
+    renderer = object.__new__(HfRenderer)
+    renderer.tokenizer = _toy_hf_tokenizer()
+    renderer._tokenize_prompt(
+        {"prompt": _turns(1)}, TokenizeParams(max_total_tokens=None)
+    )
+    (ref,) = refs
+    assert ref() is not None and ref()._entries
+    del renderer
+    gc.collect()
+    assert ref() is None
+
+
+class _Renderer:
+    def get_tokenizer(self):
+        return object()
+
+
+def test_a_failed_build_turns_the_caches_off_before_the_lock_is_released(
+    monkeypatch,
+):
+    """When building a renderer's cache fails, the caches are off before the
+    lock is released: the next caller, such as a thread that was waiting for
+    the lock, gets no cache and builds nothing."""
+    builds = []
+
+    def failing(*args, **kwargs):
+        builds.append(args)
+        raise RuntimeError("tokenizer copy failed")
+
+    monkeypatch.setattr(tokcache_mod, "_build_cache_for", failing)
+    caches = tokcache_mod._RendererCaches(max_tokens=1000)
+    renderer = _Renderer()
+    with pytest.raises(RuntimeError, match="tokenizer copy failed"):
+        caches.get(renderer)
+    assert caches.get(renderer) is None and caches.get(_Renderer()) is None
+    assert len(builds) == 1 and caches.is_off()
+
+
 def test_installed_wrapper_builds_its_cache_with_the_token_limit(
     monkeypatch, cache_encodes
 ):

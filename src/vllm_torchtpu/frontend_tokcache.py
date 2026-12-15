@@ -26,7 +26,9 @@ import hashlib
 import os
 import threading
 import time
+import weakref
 from collections import OrderedDict
+from typing import Any
 
 from vllm_torchtpu.logger import init_logger
 
@@ -440,10 +442,63 @@ def _build_cache_for(
     return PrefixTokenCache(encode, boundary_id, max_tokens=max_tokens)
 
 
+class _RendererCaches:
+    """The installed wrapper's caches, one per renderer, and its off switch.
+
+    Each renderer gets a cache of its own tokenizer, built on its first
+    eligible prompt (``None`` when that tokenizer cannot have one) and freed
+    with the renderer. Every read and write takes one lock, and a cache is
+    built under it, so a renderer's cache is built at most once.
+    """
+
+    def __init__(self, max_tokens: int):
+        self._max_tokens = max_tokens
+        self._lock = threading.Lock()
+        self._caches: weakref.WeakKeyDictionary[Any, PrefixTokenCache | None] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._off = False
+
+    def is_off(self) -> bool:
+        with self._lock:
+            return self._off
+
+    def turn_off(self) -> None:
+        """For good: every later prompt takes vLLM's tokenization, and every
+        cache is dropped, which frees its entries."""
+        with self._lock:
+            self._off = True
+            self._caches.clear()
+
+    def get(self, renderer) -> PrefixTokenCache | None:
+        with self._lock:
+            if self._off:
+                return None
+            if renderer in self._caches:
+                return self._caches[renderer]
+            try:
+                cache = _build_cache_for(renderer.get_tokenizer(), self._max_tokens)
+            except Exception:
+                # Off before the lock is released, so a thread waiting for it
+                # does not build again; the wrapper's handler logs the error.
+                self._off = True
+                self._caches.clear()
+                raise
+            self._caches[renderer] = cache
+        if cache is not None:
+            logger.info(
+                "%s active: incremental prompt tokenization at %s boundaries (pid %d)",
+                _LOG_PREFIX,
+                BOUNDARY,
+                os.getpid(),
+            )
+        return cache
+
+
 def maybe_install_tokenize_prefix_cache(max_tokens: int = MAX_TOKENS) -> bool:
     """Monkeypatch BaseRenderer._tokenize_prompt (API server). Idempotent.
 
-    ``max_tokens`` bounds the token ids the cache keeps.
+    ``max_tokens`` bounds the token ids each renderer's cache keeps.
     """
     global _INSTALLED
     if _INSTALLED:
@@ -458,31 +513,11 @@ def maybe_install_tokenize_prefix_cache(max_tokens: int = MAX_TOKENS) -> bool:
         return False
 
     orig = rbase.BaseRenderer._tokenize_prompt
-    cache_lock = threading.Lock()
-    # "off": set by the first unexpected error or a verify mismatch; from then
-    # on every prompt takes vLLM's own tokenization and the cache is dropped.
-    state: dict = {"cache": None, "tried": False, "off": False}
-
-    def _get_cache(renderer):
-        if not state["tried"]:
-            with cache_lock:
-                if not state["tried"]:
-                    state["cache"] = _build_cache_for(
-                        renderer.get_tokenizer(), max_tokens
-                    )
-                    state["tried"] = True
-                    if state["cache"] is not None:
-                        logger.info(
-                            "%s active: incremental prompt "
-                            "tokenization at %s boundaries (pid %d)",
-                            _LOG_PREFIX,
-                            BOUNDARY,
-                            os.getpid(),
-                        )
-        return state["cache"]
+    # Turned off by the first unexpected error or a verify mismatch.
+    caches = _RendererCaches(max_tokens)
 
     def _tokenize_prompt(self, prompt, params):
-        if state["off"]:
+        if caches.is_off():
             return orig(self, prompt, params)
         try:
             if (
@@ -493,11 +528,10 @@ def maybe_install_tokenize_prefix_cache(max_tokens: int = MAX_TOKENS) -> bool:
             ):
                 kw = params.get_encode_kwargs()
                 if set(kw) <= {"truncation", "max_length", "add_special_tokens"}:
-                    cache = _get_cache(self)
+                    cache = caches.get(self)
                     if cache is not None and cache.disabled:
                         # A verify mismatch turned it off for good: free its entries.
-                        state["off"] = True
-                        state["cache"] = None
+                        caches.turn_off()
                     elif cache is not None:
                         ids = cache.encode(prompt["prompt"])
                         max_len = kw.get("max_length")
@@ -510,9 +544,8 @@ def maybe_install_tokenize_prefix_cache(max_tokens: int = MAX_TOKENS) -> bool:
         except Exception as e:  # never break serving
             # The first unexpected error turns the cache off for good: a vLLM
             # change that breaks this wrapper would otherwise fail, and log, on
-            # every request. Dropping the cache frees its entries.
-            state["off"] = True
-            state["cache"] = None
+            # every request. Dropping the caches frees their entries.
+            caches.turn_off()
             logger.warning(
                 "%s %s in the cached tokenization (%s); the cache is off and "
                 "every prompt now uses vLLM's tokenization",
