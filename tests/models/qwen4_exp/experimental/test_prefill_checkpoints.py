@@ -18,9 +18,8 @@ The served reference placed each prefill's internal Mamba checkpoint itself
 This model reads vLLM's offsets (`PrefillCheckpointUnits.fill_offsets`), the
 shared metadata's checkpoint block (`_gather_prefill_ckpt_ids`) and
 `mamba_tail_fold.prefill_checkpoint_of`. Both must put every checkpoint at
-the same query offset and in the same block, at the served geometry: no
-EAGLE block drop (VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP=1), hash block, cache-hit
-alignment and checkpoint alignment all equal to the fold unit
+the same query offset and in the same block, at the served geometry: hash
+block, cache-hit alignment and checkpoint alignment all equal to the fold unit
 (VLLM_TPU_MAMBA_TAIL_FOLD_UNIT=256 at c1-c16, the Mamba block at c32, where
 main-KV DCP shards only the QSA main KV and leaves the Mamba tables alone).
 """
@@ -133,7 +132,6 @@ def test_native_offsets_place_the_reference_checkpoints(block_size, unit, seed):
         cache_hit_alignment_tokens=unit,
         mamba_block_size=block_size,
         alignment=unit,
-        drop_eagle_block=False,
         num_hash_lookahead_tokens=0,
     )
     offsets = np.full(num_reqs + 3, 7, dtype=np.int32)  # stale padded tail
