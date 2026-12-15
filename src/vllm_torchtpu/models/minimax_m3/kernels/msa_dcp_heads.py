@@ -567,6 +567,73 @@ def _merge_partials_a2a(
     return merged.reshape(num_tokens, local, head_dim)
 
 
+# dcp_fused_comms (B4): the token intervals whose DCP-attention steps run at
+# most two DCP collective calls a layer.
+FUSED_COMMS_ENV = "TPU_MINIMAX_M3_DCP_FUSED_COMMS"
+_fused_comms_logged = False
+
+
+def fused_comms_spans(spec: str) -> list[tuple[int, int]]:
+    """The ``[(lo, hi), ...]`` token intervals of a
+    TPU_MINIMAX_M3_DCP_FUSED_COMMS spec (``"1-512"``, comma-separated; ``""``
+    = none)."""
+    return _token_intervals(FUSED_COMMS_ENV, spec)
+
+
+def _fused_comms_spec() -> str:
+    from vllm_torchtpu import envs
+
+    global _fused_comms_logged
+    spec = envs.TPU_MINIMAX_M3_DCP_FUSED_COMMS
+    if spec.strip() and not _fused_comms_logged:
+        _fused_comms_logged = True
+        init_logger(__name__).warning(
+            "%s=%s: MSA DCP decode steps in those token intervals gather their "
+            "query heads with the K/V rows and exchange the head merge's bf16 "
+            "partials inside the attention call (all-to-all merge bits).",
+            FUSED_COMMS_ENV,
+            spec,
+        )
+    return spec
+
+
+def fused_comms_enabled() -> bool:
+    """TPU_MINIMAX_M3_DCP_FUSED_COMMS names any interval (read when the ops
+    are built)."""
+    return bool(fused_comms_spans(_fused_comms_spec()))
+
+
+def fused_comms(num_tokens: int) -> bool:
+    """Whether a DCP-attention step of `num_tokens` rows is in a
+    TPU_MINIMAX_M3_DCP_FUSED_COMMS interval (read when a program is traced):
+    its query heads ride the K/V rows' Pallas gather (`ops.msa`), and its
+    head merge's exchange runs inside the attention call
+    (`fused_merge_applies`)."""
+    spans = fused_comms_spans(_fused_comms_spec())
+    return any(max(1, lo) <= num_tokens <= hi for lo, hi in spans)
+
+
+def fused_merge_applies(
+    num_tokens: int, num_kv_heads: int, dcp: int, num_q_heads: int, scale_cache
+) -> bool:
+    """Whether a DCP-attention step merges its head partials inside the
+    attention call (dcp_fused_comms): a 4-bit decode step that runs as one
+    call over every KV head (`msa_attention_lse.one_call_decode`), its KV
+    heads' replicas tiling the group and its query heads."""
+    replicas = dcp // num_kv_heads if num_kv_heads and dcp % num_kv_heads == 0 else 0
+    return (
+        fused_comms(num_tokens)
+        and scale_cache is not None
+        and replicas > 0
+        and num_q_heads % dcp == 0
+        and (num_q_heads // num_kv_heads) % replicas == 0
+        and num_tokens <= msa_dcp.DCP_SMALL_BATCH_TOKENS
+        and msa_attention_lse.one_call_decode(
+            num_tokens, num_kv_heads, msa_attention.SMALL_BATCH_BLOCK_Q
+        )
+    )
+
+
 def _dcp_attend(
     q,
     kv_cache,
@@ -591,6 +658,7 @@ def _dcp_attend(
     pallas_gather=False,
     pallas_q_gather=False,
     cand_exchange=False,
+    fused_merge=False,
 ):
     """The DCP attention of rows ``q [R, Hl, D]`` (this rank's rotated query
     heads) with this rank's packed ``candidates [R, G * 2 * topk]``.
@@ -600,7 +668,10 @@ def _dcp_attend(
     all-gather (the same values). Steps that `q_gather_fp8` gather the query
     heads cast to e4m3, the cast the attention's fp8 QK dot applies anyway.
     `cand_exchange`: steps that `cand_exchange_applies` merge their candidates
-    by `exchange_selection` (the same selection)."""
+    by `exchange_selection` (the same selection). `fused_merge`: steps that
+    `fused_merge_applies` exchange the head partials inside the attention
+    call and merge them as `_merge_partials_a2a` (the same bits), with no
+    merge collective, ahead of the other merges (`merge_rh_wire` included)."""
     if not q_gathered and q_gather_fp8(q.shape[0]):
         q = q.astype(jnp.float8_e4m3fn)
     if q_gathered:
@@ -613,12 +684,24 @@ def _dcp_attend(
         q_all = parts.transpose(1, 0, 2, 3).reshape(q.shape[0], -1, q.shape[2])
     else:
         q_all = jax.lax.all_gather(q, axis, axis=1, tiled=True)
+    num_kv_heads = candidates.shape[1] // (2 * topk)
+    merge_to = None
+    if (
+        fused_merge
+        and not fold
+        and not merge_a2a
+        and fused_merge_applies(
+            q_all.shape[0], num_kv_heads, dcp, q_all.shape[1], scale_cache
+        )
+    ):
+        merge_to = (axis, dcp // num_kv_heads)
     attend = dict(
         sm_scale=sm_scale,
         rank=rank,
         dcp=dcp,
         scale_cache=scale_cache,
         interpret=interpret,
+        merge_to=merge_to,
     )
     if cand_exchange and cand_exchange_applies(
         candidates, block_tables, seq_lens, topk=topk, dcp=dcp
@@ -639,6 +722,13 @@ def _dcp_attend(
         out, lse = msa_dcp.msa_attend_dcp(
             q_all, kv_cache, cand_all, seq_lens, block_tables, cu, topk=topk, **attend
         )
+    if merge_to is not None:
+        # `_merge_partials_a2a` after its all-to-alls: (out, lse) are the
+        # received ``parts [dcp, Hl, T, D]`` and ``lse [dcp, T, Hl]``.
+        num_tokens, local, head_dim = out.shape[2], out.shape[1], out.shape[3]
+        hadamard = jnp.asarray(msa_fp4.hadamard(head_dim), jnp.bfloat16)
+        merged = msa_dcp.merge_partials(out, lse, hadamard, interpret=interpret)
+        return merged.reshape(num_tokens, local, head_dim)
     return merge_partials(
         out,
         lse,
@@ -2877,6 +2967,7 @@ def _attend_and_merge(
             pallas_gather=msa_dcp_gather.routes("cand", num_tokens),
             pallas_q_gather=msa_dcp_gather.routes("q", num_tokens),
             cand_exchange=True,
+            fused_merge=True,
             **common,
         )
     # The decode requests' rows, compacted: their own cu_q_lens.

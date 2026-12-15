@@ -4179,6 +4179,7 @@ def msa_attend_dcp(
     q_head_major: bool = False,
     interpret: bool = False,
     return_selected: bool = False,
+    merge_to: tuple | None = None,
 ) -> tuple[jax.Array, ...]:
     """Second half of the DCP forward: attend over the selected blocks this
     rank holds.
@@ -4198,7 +4199,8 @@ def msa_attend_dcp(
     leading axis (`ops.msa.merge_head_partials`), or the merge's all-to-all
     sends each rank its block (`attend_and_merge`). With `return_selected`
     the merged selection ``[T, G, topk]`` int32 follows (MSA index reuse,
-    `index_reuse`).
+    `index_reuse`). With `merge_to` (dcp_fused_comms, `_attend_selected`)
+    the all-to-all merge's inputs instead of the partial.
     """
     num_tokens = q.shape[1 if q_head_major else 0]
     rank = rank_array(rank)[0]
@@ -4224,6 +4226,7 @@ def msa_attend_dcp(
         scale_cache=scale_cache,
         q_head_major=q_head_major,
         interpret=interpret,
+        merge_to=merge_to,
     )
     if return_selected:
         return (*out, selected)
@@ -4244,6 +4247,7 @@ def msa_attend_selected_dcp(
     scale_cache: jax.Array | None = None,
     q_head_major: bool = False,
     interpret: bool = False,
+    merge_to: tuple | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """`msa_attend_dcp` after the candidate merge: attend over the merged
     ``selected [T, G, topk]`` int32 (the same on every rank of the group; MSA
@@ -4270,6 +4274,7 @@ def msa_attend_selected_dcp(
         scale_cache=scale_cache,
         q_head_major=q_head_major,
         interpret=interpret,
+        merge_to=merge_to,
     )
 
 
@@ -4289,8 +4294,15 @@ def _attend_selected(
     scale_cache: jax.Array | None,
     q_head_major: bool,
     interpret: bool,
+    merge_to: tuple | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-    """The attention of `msa_attend_dcp` over a merged selection."""
+    """The attention of `msa_attend_dcp` over a merged selection.
+
+    `merge_to` ``(axis, replicas)`` (dcp_fused_comms; a 4-bit decode step
+    over several KV heads that `msa_attention_lse.one_call_decode`): the
+    attention call also sends each rank its query heads' partials and
+    returns the all-to-all merge's ``(parts [dcp, Hl, T, D], lse [dcp, T,
+    Hl])`` (`msa_attention_lse.merge_inputs`), not the partial."""
     seq_id, pos, valid = tokens
     num_heads = selected.shape[1]
     own_block = pos // block_size
@@ -4372,6 +4384,27 @@ def _attend_selected(
             else None
         ),
     )
+    if merge_to is not None:
+        if (
+            scale_cache is None
+            or not small
+            or num_tokens >= _MIN_CANDIDATE_TOKENS
+            or num_heads == 1
+        ):
+            raise ValueError(
+                f"head merge in the attention call: a 4-bit decode step over "
+                f"several KV heads, got {num_tokens} tokens, {num_heads} KV heads"
+            )
+        axis, replicas = merge_to
+        # The same call `_attend_tiles` makes (packed ids included), merging.
+        rows = {}
+        if msa_attention_lse.decode_packed_ids():
+            rows = dict(token_base=seq_id * pages_per_seq, row_words=pages_per_seq)
+        return msa_attention_lse.msa_sparse_attention_lse_heads(
+            q, kv_cache, keys, *args, head_major=True, **common,
+            scale_cache=scale_cache, **rows,
+            merge_to=(axis, dcp, replicas, interpret), merge_rank=rank,
+        )  # fmt: skip
     threshold = msa_prefill_pairs.threshold()
     if scale_cache is None or num_tokens < _MIN_CANDIDATE_TOKENS or not threshold:
         return tiles(q, kv_cache, keys, scale_cache, args)

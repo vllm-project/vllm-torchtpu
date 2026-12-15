@@ -2431,6 +2431,152 @@ def _store_unaligned_rows(o_ref, start, rows, packed, out):
     )
 
 
+# dcp_fused_comms: the barrier semaphore of the head merge in the decode
+# attention call (shared with the other one-shot MSA DCP collectives,
+# `msa_dcp_gather.COLLECTIVE_ID`: every use waits for data its peers send
+# after their barrier).
+MERGE_COLLECTIVE_ID = 0
+# Rows of the head merge's DMA semaphores.
+_MERGE_PART, _MERGE_LSE = 0, 1
+
+
+def _merge_epilogue(
+    rank_ref,
+    o_ref,
+    lse_ref,
+    recv_o,
+    recv_lse,
+    part_all,
+    lse_all,
+    send_sem,
+    recv_sem,
+    local_sem,
+    *,
+    steps_per_head,
+    axis,
+    replicas,
+    interpret,
+):
+    """The DCP head merge's exchange at the end of each grid step of a decode
+    attention call over every KV head (`_one_call_heads`, dcp_fused_comms):
+    the step's output and LSE blocks (``o_ref [Hg, rows, D]``, ``lse_ref [1,
+    tiles, 1, Hg * Bq]``, KV head ``b // steps_per_head``) go into the call's
+    VMEM copies of every block (``part_all [G, steps, Hg, rows, D]``,
+    ``lse_all [G, steps, tiles, 1, Hg * Bq]``); the last step sends rank ``p
+    = h * replicas + j`` its query heads ``[j * Hl, (j + 1) * Hl)`` of KV
+    head ``h`` (the heads the all-to-all merge gives it) and that KV head's
+    LSE rows into its ``recv_o [dcp, steps, Hl, rows, D]`` / ``recv_lse
+    [dcp, steps, tiles, 1, Hg * Bq]`` slot ``[rank]``, and waits for every
+    rank's. Every rank sends to every peer offset once (a permutation per
+    offset, as the CPU interpreter's remote copies need). Behind one barrier
+    (signalled at step 0, waited before the sends), so a peer's outputs and
+    semaphores are live. Bytes move unchanged: the merge after the call
+    reads the all-to-all's values."""
+    dcp = recv_o.shape[0]
+    hl = recv_o.shape[2]
+    b = pl.program_id(0)
+    last = pl.num_programs(0) - 1
+    head, step = b // steps_per_head, b % steps_per_head
+    me = rank_ref[0]
+
+    def device(d):
+        # The CPU interpreter's discharge of a remote DMA takes a bare index
+        # on a 1-D mesh; TPU takes the named axis.
+        return d if interpret else {axis: d}
+
+    def wait(ref, sem):
+        # A local descriptor of the copy's size (one form for TPU and the
+        # CPU interpreter, whose discharge of a remote wait does not trace).
+        pltpu.make_async_copy(ref, ref, sem).wait()
+
+    if not interpret:  # the CPU interpreter runs the ranks in lockstep
+
+        @pl.when(b == 0)
+        def _signal():
+            barrier = pltpu.get_barrier_semaphore()
+            for k in range(1, dcp):
+                pl.semaphore_signal(
+                    barrier,
+                    inc=1,
+                    device_id=device(jax.lax.rem(me + k, dcp)),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+
+    copies = (
+        pltpu.make_async_copy(o_ref, part_all.at[head, step], local_sem.at[0]),
+        pltpu.make_async_copy(lse_ref.at[0], lse_all.at[head, step], local_sem.at[1]),
+    )
+    for c in copies:
+        c.start()
+    for c in copies:
+        c.wait()
+
+    def mine(p):
+        """Rank `p`'s blocks: its query heads of its KV head, and the LSEs."""
+        kv = p // replicas
+        heads = pl.ds(pl.multiple_of((p % replicas) * hl, hl), hl)
+        return part_all.at[kv, :, heads], lse_all.at[kv]
+
+    @pl.when(b == last)
+    def _exchange():
+        if not interpret:
+            pl.semaphore_wait(pltpu.get_barrier_semaphore(), dcp - 1)
+        for k in range(1, dcp):
+            peer = jax.lax.rem(me + k, dcp)
+            for kind, src, dst in zip(
+                (_MERGE_PART, _MERGE_LSE), mine(peer), (recv_o.at[me], recv_lse.at[me])
+            ):
+                pltpu.make_async_remote_copy(
+                    src,
+                    dst,
+                    send_sem.at[kind, k],
+                    recv_sem.at[kind, k],
+                    device_id=device(peer),
+                    device_id_type=pl.DeviceIdType.MESH,
+                ).start()
+        own = [
+            pltpu.make_async_copy(src, dst, local_sem.at[i])
+            for i, (src, dst) in enumerate(zip(mine(me), (recv_o.at[me], recv_lse.at[me])))
+        ]
+        for c in own:
+            c.start()
+        for c in own:
+            c.wait()
+        for k in range(1, dcp):
+            wait(recv_o.at[0], recv_sem.at[_MERGE_PART, k])
+            wait(recv_lse.at[0], recv_sem.at[_MERGE_LSE, k])
+        for k in range(1, dcp):
+            wait(recv_o.at[0], send_sem.at[_MERGE_PART, k])
+            wait(recv_lse.at[0], send_sem.at[_MERGE_LSE, k])
+
+
+def merge_inputs(recv_o, recv_lse, num_tokens, block_q, rank, replicas):
+    """The all-to-all merge's inputs (`msa_dcp_heads._merge_partials_a2a`)
+    from a merging call's received blocks (`_merge_epilogue`): ``parts
+    [dcp, Hl, T, D]`` (rank ``r``'s partial of this rank's heads) and ``lse
+    [dcp, T, Hl]`` f32; ``rank`` this rank's index (int32 scalar)."""
+    dcp, steps, hl, rows, head_dim = recv_o.shape
+    parts = recv_o.transpose(0, 2, 1, 3, 4).reshape(dcp, hl, steps * rows, head_dim)
+    tiles = steps * recv_lse.shape[2]
+    lse = recv_lse.reshape(dcp, tiles, -1, block_q)  # lane h * Bq + t
+    lse = jax.lax.dynamic_slice_in_dim(lse, (rank % replicas) * hl, hl, axis=2)
+    lse = lse.transpose(0, 1, 3, 2).reshape(dcp, tiles * block_q, hl)
+    return parts[:, :, :num_tokens], lse[:, :num_tokens]
+
+
+def one_call_decode(num_tokens: int, num_kv_heads: int, block_q: int) -> bool:
+    """Whether `_chunked_call` runs a decode step of `num_tokens` rows over
+    `num_kv_heads` KV heads as one call (`_one_call_heads`; no page cache,
+    read when traced)."""
+    padded = -(-num_tokens // block_q) * block_q
+    return (
+        0 < num_tokens <= _DECODE_MAX_TOKENS
+        and padded <= msa_attention.MAX_TOKENS_PER_CALL
+        and num_kv_heads > 1
+        and _env_flag(ONE_CALL_ENV)
+    )
+
+
 def _attention_call(
     q,
     kv_cache,
@@ -2462,6 +2608,8 @@ def _attention_call(
     q_in_hbm=False,
     pair_sorted=False,
     pair_ids=False,
+    merge_to=None,
+    merge_rank=None,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
     head-major ``q [G * Hg, T, D]``, ``selected [G, T, K]``, ``local_page``
@@ -2487,7 +2635,14 @@ def _attention_call(
     `scale_rows` (`_kernel`'s `fp4_rows`).
 
     `pair_ids` (`pair` calls): the work list's union slots carry their pages
-    (`_packed_work_kernel` `table_rows`); the table is not read."""
+    (`_packed_work_kernel` `table_rows`); the table is not read.
+
+    `merge_to` ``(axis, dcp, replicas, interpret)`` (`_one_call_heads` only,
+    dcp_fused_comms): the call also sends every DCP rank its query heads'
+    partials and LSEs (`_merge_epilogue`, ``merge_rank`` this rank's index
+    ``int32[1]``) and returns the ones it received after the two outputs. Its
+    lse keeps the ``[G, T / Bq, 1, Hg * Bq]`` layout (no `lse_unit` /
+    `lse_heads` relayout) the merge's inputs read (`merge_inputs`)."""
     num_q_heads, num_tokens, head_dim = q.shape
     num_heads = q_per_head
     _, rows_per_page, packing, _ = kv_cache.shape
@@ -2509,7 +2664,18 @@ def _attention_call(
         offsets[4] if len(offsets) > 4 else union_len + 2 * max_groups + num_steps + 1
     )
 
+    merge = merge_to is not None
+
     def kernel(packed_ref, *refs, **kwargs):
+        if merge:
+            # The head merge's refs out of `_kernel`'s view: its scratch after
+            # every other, the rank after the inputs, the received partials
+            # after `out` and `lse`. (The table, head and offset refs and the
+            # five tensor inputs come first in both table layouts: 8 refs.)
+            *refs, part_all, lse_all, m_send, m_recv, m_local = refs
+            at = 8 + len(scale_inputs) + len(in_place)
+            rank_ref, o_ref, lse_ref, recv_o, recv_lse = refs[at : at + 5]
+            refs = (*refs[:at], o_ref, lse_ref, *refs[at + 5 :])
         if q_manual:
             *refs, q_buf, q_sem = refs
         if table_rows:
@@ -2532,7 +2698,7 @@ def _attention_call(
             pl.when(b + 1 < pl.num_programs(0))(lambda: q_copy(b + 1).start())
             refs = (*refs[:3], q_buf.at[b % 2], *refs[4:])
             kwargs["q_ready"] = lambda: q_copy(b).wait()
-        return _kernel(
+        _kernel(
             packed_ref.at[pl.ds(offsets[0], union_len)],
             packed_ref.at[pl.ds(offsets[1], max_groups)],
             packed_ref.at[pl.ds(offsets[2], max_groups)],
@@ -2544,6 +2710,23 @@ def _attention_call(
             pages_per_step=pages_per_step,
             **kwargs,
         )
+        if merge:
+            _merge_epilogue(
+                rank_ref,
+                o_ref,
+                lse_ref,
+                recv_o,
+                recv_lse,
+                part_all,
+                lse_all,
+                m_send,
+                m_recv,
+                m_local,
+                steps_per_head=steps_per_head,
+                axis=merge_to[0],
+                replicas=merge_to[2],
+                interpret=merge_to[3],
+            )
 
     steps_per_head = tiles_per_head // tiles_per_step if tiles_per_head else 0
 
@@ -2634,13 +2817,14 @@ def _attention_call(
     # its lse as [G, tiles, Hg * Bq]: the block spans the tile axis, so it
     # needs no unit sublane axis, whose squeeze XLA ran as a reduce after the
     # call (decode twin: 0.6-0.7 us a layer at 16 / 32 / 64 tokens).
-    lse_unit = not (pair and steps_per_head == 1 and not aliased)
+    lse_unit = merge or not (pair and steps_per_head == 1 and not aliased)
     # Such a call writes its lse head-major, [G * Hg, T], the layout the DCP
     # head merge reads: no relayout of the [G, tiles, Hg * Bq] rows after it
     # (served decode capture: four XLA copies, 0.57 us a layer at T=128).
     # (Its [Hg, W] block tiles the sublanes: Hg a multiple of 8.)
     lse_heads = (
         _DECODE_LSE_HEADS
+        and not merge
         and not lse_unit
         and num_heads * block_q == _LANES
         and num_heads % 8 == 0
@@ -2653,6 +2837,37 @@ def _attention_call(
         _DECODE_Q_MANUAL and pair and q_in_hbm and steps_per_head
         and (steps_per_head == 1 or q_rows % 32 == 0)
     )
+    merge_scratch, merge_shapes, merge_vmem = (), [], 0
+    if merge:
+        dcp, replicas = merge_to[1], merge_to[2]
+        num_kv = num_q_heads // num_heads
+        if aliased or not steps_per_head or num_kv * replicas != dcp or num_heads % replicas:
+            raise ValueError(
+                f"head merge in the attention call needs one call over every KV "
+                f"head: {num_kv} KV heads x {replicas} replicas, dcp {dcp}, "
+                f"{num_heads} query heads a KV head, aliased={aliased}, "
+                f"tiles_per_head={tiles_per_head}"
+            )
+        rows = tiles_per_step * block_q
+        out_dtype = _out_dtype(q.dtype)
+        part_shape = (num_kv, steps_per_head, num_heads, rows, head_dim)
+        lse_shape = (num_kv, steps_per_head, tiles_per_step, 1, num_heads * block_q)
+        merge_scratch = (
+            pltpu.VMEM(part_shape, out_dtype),  # every KV head's partials
+            pltpu.VMEM(lse_shape, jnp.float32),  # and LSEs
+            pltpu.SemaphoreType.DMA((2, dcp)),  # sends, by peer offset
+            pltpu.SemaphoreType.DMA((2, dcp)),  # receives, by peer offset
+            pltpu.SemaphoreType.DMA((2,)),  # local copies
+        )
+        merge_shapes = [
+            jax.ShapeDtypeStruct(
+                (dcp, steps_per_head, num_heads // replicas, rows, head_dim), out_dtype
+            ),
+            jax.ShapeDtypeStruct((dcp,) + lse_shape[1:], jnp.float32),
+        ]
+        merge_vmem = math.prod(part_shape) * jnp.dtype(out_dtype).itemsize + (
+            math.prod(lse_shape[:3]) * 8 * _round_up(num_heads * block_q, 128) * 4
+        )
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=3 if table_any else 4,
         grid=(num_steps,),
@@ -2669,6 +2884,7 @@ def _attention_call(
             pl.BlockSpec(memory_space=pl.ANY),
             *(pl.BlockSpec(memory_space=pl.ANY) for _ in scale_inputs),
             *in_place,
+            *((pl.BlockSpec(memory_space=pltpu.SMEM),) if merge else ()),
         ],
         out_specs=[
             pl.BlockSpec(
@@ -2680,6 +2896,7 @@ def _attention_call(
                 else (1, tiles_per_step) + (1,) * lse_unit + (num_heads * block_q,),
                 lse_block,
             ),
+            *((pl.BlockSpec(memory_space=pl.ANY),) * 2 if merge else ()),
         ],
         scratch_shapes=[
             # m, l, acc: rows on sublanes for `attend`, lanes for `attend_t`.
@@ -2721,6 +2938,7 @@ def _attention_call(
                 if q_manual
                 else ()
             ),
+            *merge_scratch,
         ],
     )
     num_inputs = 4 + 5 + len(scale_inputs)
@@ -2760,12 +2978,15 @@ def _attention_call(
                 + (num_heads * block_q,),
                 jnp.float32,
             ),
+            *merge_shapes,
         ],
         input_output_aliases=({num_inputs: 0, num_inputs + 1: 1} if aliased else {}),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
+            # The head merge's barrier (`_merge_epilogue`).
+            **({"collective_id": MERGE_COLLECTIVE_ID} if merge else {}),
             # The bf16 page cache (64 KB a slot) sits beside the 4-bit one.
-            vmem_limit_bytes=(
+            vmem_limit_bytes=min(64 * 1024 * 1024, merge_vmem + (
                 min(
                     63 * 1024 * 1024,
                     msa_attention._VMEM_LIMIT_BYTES + cache_size * rows_per_page * 8 * row_width * 2,
@@ -2782,7 +3003,7 @@ def _attention_call(
                         )) + 16 * 1024 * 1024,
                     ),
                 )
-            ),
+            )),
             # Every copy's page comes from the page table, so the checks only
             # add scalar work to each step (as the ragged paged attention).
             disable_bounds_checks=True,
@@ -2805,6 +3026,7 @@ def _attention_call(
         kv_cache,
         *scale_inputs,
         *(out if aliased else ()),
+        *((jnp.asarray(merge_rank, jnp.int32).reshape(1),) if merge else ()),
     )
 
 
@@ -4467,6 +4689,8 @@ def _chunked_call(
     prefill_precision=None,
     token_rows=None,
     _no_k27=False,
+    merge_to=None,
+    merge_rank=None,
 ):
     """`_attention_call` per KV head and chunk of at most
     `MAX_TOKENS_PER_CALL` tokens (the work list lives in SMEM).
@@ -4488,8 +4712,12 @@ def _chunked_call(
     `token_rows` ``(token_base [T], row_words)``: each token's first key of its
     request's `row_words`-key row of `page_table`; one-call `pair` decode calls
     whose table `packed_ids_fit` then take their pages from the work list
-    (`_one_call_heads` `table_rows`)."""
-    if not _no_k27:
+    (`_one_call_heads` `table_rows`).
+
+    `merge_to` / `merge_rank` (dcp_fused_comms): a decode step that
+    `one_call_decode`; returns the all-to-all merge's inputs
+    (`_one_call_heads`)."""
+    if not _no_k27 and not merge_to:
         routed = _k27_route(
             q, kv_cache, selected, local_page, local_limit, page_table, first_head,
             sm_scale=sm_scale, block_q=block_q, pages_per_step=pages_per_step,
@@ -4608,6 +4836,12 @@ def _chunked_call(
             interpret=interpret, align=align, most=most,
             sort_steps=decode_pair() and _DECODE_SORT_SETS,
             table_rows=table_rows,
+            merge_to=merge_to, merge_rank=merge_rank,
+        )
+    if merge_to:
+        raise ValueError(
+            f"head merge in the attention call: {num_tokens} tokens of "
+            f"{num_heads} KV heads do not take one decode call (`one_call_decode`)"
         )
     keys = selected.reshape(num_heads * num_chunks, step, selected.shape[2])
     offsets = None
@@ -4840,6 +5074,8 @@ def _one_call_heads(
     most=TILES_PER_STEP,
     sort_steps=False,
     table_rows=None,
+    merge_to=None,
+    merge_rank=None,
 ):
     """`_chunked_call` of a decode batch (one chunk) as one kernel call over
     every KV head's tiles (head-major ``q [G * Hg, T, D]``, ``selected [G, T,
@@ -4852,7 +5088,11 @@ def _one_call_heads(
     `table_rows` ``(token_base [T], row_words)`` (`pair` calls whose table
     `packed_ids_fit`): the first key of each token's request row; the work
     list then carries the pages (`_packed_work_kernel`) and the call reads
-    no table."""
+    no table.
+
+    `merge_to` (dcp_fused_comms): the call also exchanges the head merge's
+    partials (`_merge_epilogue`); returns the all-to-all merge's inputs
+    (`merge_inputs`) instead of the partials."""
     num_heads, step, topk = selected.shape
     tiles = step // block_q
     tiles_per_step = _tiles_per_step(tiles, block_q, align, most)
@@ -4893,7 +5133,13 @@ def _one_call_heads(
         (packed[0], num_heads * tiles, tiles_per_step)
         + ((offsets,) if offsets is not None else ()),
         tiles_per_head=tiles,
+        **({"merge_to": merge_to, "merge_rank": merge_rank} if merge_to else {}),
     )
+    if merge_to:
+        return merge_inputs(
+            out[2], out[3], num_tokens, block_q, jnp.asarray(merge_rank).reshape(-1)[0],
+            merge_to[2],
+        )
     return _finish(out, num_tokens, block_q, head_major)
 
 
@@ -5031,6 +5277,7 @@ def msa_sparse_attention_lse(
         "q_head_major",
         "prefill_precision",
         "row_words",
+        "merge_to",
     ),
 )
 def msa_sparse_attention_lse_heads(
@@ -5056,6 +5303,8 @@ def msa_sparse_attention_lse_heads(
     prefill_precision: str | None = None,
     token_base: jax.Array | None = None,
     row_words: int = 0,
+    merge_to: tuple | None = None,
+    merge_rank: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """`msa_sparse_attention_lse` for every KV head of the cache rows at once.
 
@@ -5069,6 +5318,12 @@ def msa_sparse_attention_lse_heads(
     scales in rows ``2h`` / ``2h + 1``. `head_major` and `q_head_major` as
     `msa_sparse_attention_lse`; `token_base` and `row_words` as
     `_chunked_call`'s `token_rows`.
+
+    `merge_to` ``(axis, dcp, replicas, interpret)`` and ``merge_rank``
+    (dcp_fused_comms, inside a ``shard_map`` over the DCP group; a decode
+    step that `one_call_decode`): the call also sends each rank its heads'
+    partials; returns the all-to-all merge's ``(parts [dcp, Hl, T, D], lse
+    [dcp, T, Hl])`` (`merge_inputs`).
     """
     num_tokens, num_heads = selected.shape[:2]
     num_q_heads, head_dim = q.shape[0 if q_head_major else 1], q.shape[2]
@@ -5114,7 +5369,10 @@ def msa_sparse_attention_lse_heads(
         q_head_major=q_head_major,
         prefill_precision=prefill_precision,
         token_rows=token_rows,
+        **({"merge_to": merge_to, "merge_rank": merge_rank} if merge_to else {}),
     )
+    if merge_to:  # (parts, lse) of the real tokens
+        return out[:, :, :num_tokens], lse[:, :num_tokens]
     if head_major:
         return out[:, :num_tokens], lse[:, :num_tokens]
     return out[:num_tokens], lse[:num_tokens]

@@ -1915,9 +1915,15 @@ def _get_msa_dcp_fp4_op(
     # on DCP-attention steps whose K/V rows take the Pallas gather, the query
     # heads ride the same call (one entry barrier, not two) and the attention
     # op takes them gathered.
+    # TPU_MINIMAX_M3_DCP_FUSED_COMMS: the query heads of its steps ride the
+    # K/V rows' call as on "kvq" / "skvq" steps.
     rows_q_gather_op = None
     gathered_q_op = early_q_op
-    if kv_heads > 1 and ("kvq" in pallas_rows or "skvq" in pallas_rows):
+    if kv_heads > 1 and (
+        "kvq" in pallas_rows
+        or "skvq" in pallas_rows
+        or msa_dcp_heads.fused_comms_enabled()
+    ):
         rows_q_gather_op = _get_dcp_rows_gather_op(dcp, True)
         gathered_q_op = early_q_op or _get_msa_dcp_heads_op(
             sm_scale,
@@ -2224,7 +2230,16 @@ def _get_msa_dcp_fp4_op(
             rows_q_gather_op is not None
             and q_all is None
             and q_dec is None
-            and (msa_dcp_gather.routes("kvq", num_tokens) or shared_rides)
+            and (
+                msa_dcp_gather.routes("kvq", num_tokens)
+                or shared_rides
+                # Pre-rotated steps only: their heads cross as the bits the
+                # heads op would gather (e4m3 where `q_gather_fp8`).
+                or (
+                    msa_dcp_heads.fused_comms(num_tokens)
+                    and msa_fp4.queries_prerotated(queries_prerotated, num_tokens)
+                )
+            )
             and num_tokens % kv_head_replicas == 0
             and msa_dcp_heads.uses_dcp_attention(
                 num_tokens, metadata.seq_lens.shape[0], decode_rows
