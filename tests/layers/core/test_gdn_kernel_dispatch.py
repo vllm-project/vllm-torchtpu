@@ -223,9 +223,75 @@ def _run_pooled_sharded(kernel_module):
     )
 
 
+def _run_dense_core_tpu(kernel_module):
+    """The function the GDN layer's dense op wraps (`_build_gdn_op`), which
+    must hand its kernel module on to `run_jax_gdn_attention`."""
+    o = _operands()
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("model",))
+    new_conv_state, _, out = gdn_attention_op.gdn_attention_core_tpu(
+        jnp.zeros((NUM_TOKENS, DIM), jnp.float32),
+        o["b"],
+        o["a"],
+        jnp.zeros((4, KERNEL_SIZE - 1, DIM), jnp.float32),
+        jnp.zeros((4, N_V, D_K, D_V), jnp.float32),
+        o["conv_weight"],
+        None,
+        o["A_log"],
+        o["dt_bias"],
+        o["state_indices"],
+        o["query_start_loc"],
+        o["distribution"],
+        o["seq_lens"],
+        mesh=mesh,
+        n_kq=N_KQ,
+        n_v=N_V,
+        d_k=D_K,
+        d_v=D_V,
+        kernel_size=KERNEL_SIZE,
+        kernel_module=kernel_module,
+    )
+    return new_conv_state, out
+
+
+def _run_pooled_core_tpu(kernel_module):
+    """The function the GDN layer's pooled op calls (`_build_pooled_gdn_op`),
+    which must hand its kernel module on to `run_jax_gdn_attention_pooled`."""
+    o = _operands()
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("model",))
+    return gdn_attention_op.gdn_attention_pooled_core_tpu(
+        jnp.zeros((NUM_TOKENS, DIM), jnp.float32),
+        o["b"],
+        o["a"],
+        jnp.zeros((4, 16, 2, 128), jnp.float32),
+        o["conv_weight"],
+        None,
+        o["A_log"],
+        o["dt_bias"],
+        o["state_indices"],
+        o["query_start_loc"],
+        o["distribution"],
+        o["seq_lens"],
+        mesh=mesh,
+        n_kq=N_KQ,
+        n_v=N_V,
+        d_k=D_K,
+        d_v=D_V,
+        kernel_size=KERNEL_SIZE,
+        pool_block_tokens=16,
+        recurrent_state_dtype=jnp.dtype(jnp.float32),
+        kernel_module=kernel_module,
+    )
+
+
 @pytest.mark.parametrize(
     "run",
-    [_run_pooled_local, _run_dense, _run_pooled_sharded],
+    [
+        _run_pooled_local,
+        _run_dense,
+        _run_pooled_sharded,
+        _run_dense_core_tpu,
+        _run_pooled_core_tpu,
+    ],
     ids=lambda f: f.__name__,
 )
 @pytest.mark.parametrize(
