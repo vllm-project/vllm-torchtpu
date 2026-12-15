@@ -19,8 +19,8 @@ manager and worker against it with no `raiden_storage_path`, saves a KV block
 from TPU HBM into the plugin, restarts a fresh manager and worker with an empty
 host DRAM pool, and reads the block back into TPU HBM bit-exact.
 
-Runs on a single local TPU chip; skips when no TPU, no plugin-capable
-`tpu-sync-torch` wheel, or no C compiler is available.
+Runs on a single local TPU chip; skips when no TPU, no `tpu-sync-torch` wheel,
+or no C compiler is available.
 """
 
 from __future__ import annotations
@@ -440,13 +440,6 @@ def _compile_test_plugin(build_dir: str) -> str:
     return so_path
 
 
-def _sync_tpu() -> None:
-    import torch
-
-    with contextlib.suppress(AttributeError, RuntimeError):
-        torch.accelerator.synchronize()
-
-
 def _build_canonical_kv_caches(tpu_tensor, num_blocks: int):
     import torch
     from vllm.v1.kv_offload.base import (
@@ -537,21 +530,11 @@ def _run_plugin_save_and_reload_on_tpu() -> None:
     import portpicker
     import torch
     import torch_tpu  # noqa: F401
-    from tpu_sync.api.torch import kv_cache_manager as kcm
     from vllm.v1.kv_offload.base import LookupResult, ReqContext, make_offload_key
     from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
     from vllm_torchtpu.offload import raiden_store as rs
-
-    impl = kcm._torch_impl()
-    backend_cfg_cls = getattr(impl, "BackendConfig", None)
-    if backend_cfg_cls is None or not hasattr(
-        backend_cfg_cls, "dynamically_loaded_backend_path"
-    ):
-        pytest.skip(
-            "installed tpu-sync-torch predates dynamically_loaded_backend_path "
-            "storage plugin support"
-        )
+    from vllm_torchtpu.utils import synchronize_device, synchronize_tensors
 
     num_blocks = 4
     per_block_shape = (128, 2, 2, 128)
@@ -569,6 +552,12 @@ def _run_plugin_save_and_reload_on_tpu() -> None:
         ),
         patch.object(rs, "worker_storage_rank_coords", return_value=coords),
     ):
+        # Storage settings exported in the shell must not change the test;
+        # patch.dict puts them back on exit.
+        for name in list(os.environ):
+            if name == "RAIDEN_SHM_KEY" or name.startswith("RAIDEN_STORAGE_"):
+                del os.environ[name]
+
         plugin_so = _compile_test_plugin(tmp_dir)
         plugin_dir = os.path.join(tmp_dir, "objects")
         os.makedirs(plugin_dir)
@@ -580,7 +569,8 @@ def _run_plugin_save_and_reload_on_tpu() -> None:
         )
         host_src[0] = expected_block
         tpu_src = host_src.to(device)
-        _sync_tpu()
+        # Materialize the copy in HBM before Raiden reads the buffers.
+        synchronize_tensors(tpu_src)
 
         # Phase 1: save block 0 from TPU HBM through the dynamic storage plugin.
         writer_spec = _build_offload_spec(
@@ -591,11 +581,14 @@ def _run_plugin_save_and_reload_on_tpu() -> None:
             per_block_shape=per_block_shape,
             block_bytes=block_bytes,
         )
-        writer_worker = writer_spec.get_worker(
-            _build_canonical_kv_caches(tpu_src, num_blocks)
-        )
-        writer_manager = writer_spec.get_manager()
-        try:
+        # Shutdown callbacks run in reverse order: the manager, then the worker.
+        with contextlib.ExitStack() as writer_shutdown:
+            writer_worker = writer_spec.get_worker(
+                _build_canonical_kv_caches(tpu_src, num_blocks)
+            )
+            writer_shutdown.callback(writer_worker.shutdown)
+            writer_manager = writer_spec.get_manager()
+            writer_shutdown.callback(writer_manager.shutdown)
             # KVCacheStore unblocks on RegisterWorker before the worker's
             # register_kv_backends() finishes loading the storage plugin.
             assert isinstance(writer_worker, rs.RaidenStoreOffloadingWorker)
@@ -609,9 +602,6 @@ def _run_plugin_save_and_reload_on_tpu() -> None:
             finished = writer_manager.drain_jobs({1})
             assert len(finished) == 1 and finished[0].success, finished
             writer_manager.on_request_finished(ctx)
-        finally:
-            writer_manager.shutdown()
-            writer_worker.shutdown()
 
         written_files = [
             name for name in os.listdir(plugin_dir) if name.endswith(".bin")
@@ -622,7 +612,9 @@ def _run_plugin_save_and_reload_on_tpu() -> None:
         tpu_dst = torch.zeros(
             (num_blocks,) + per_block_shape, dtype=torch.float32, device=device
         )
-        _sync_tpu()
+        # torch_tpu defers a device zero-fill until first use. Flush it so the
+        # buffer is in HBM before Raiden loads into it.
+        synchronize_tensors(tpu_dst)
         reader_spec = _build_offload_spec(
             plugin_so=plugin_so,
             plugin_dir=plugin_dir,
@@ -631,11 +623,14 @@ def _run_plugin_save_and_reload_on_tpu() -> None:
             per_block_shape=per_block_shape,
             block_bytes=block_bytes,
         )
-        reader_worker = reader_spec.get_worker(
-            _build_canonical_kv_caches(tpu_dst, num_blocks)
-        )
-        reader_manager = reader_spec.get_manager()
-        try:
+        # Shutdown callbacks run in reverse order: the manager, then the worker.
+        with contextlib.ExitStack() as reader_shutdown:
+            reader_worker = reader_spec.get_worker(
+                _build_canonical_kv_caches(tpu_dst, num_blocks)
+            )
+            reader_shutdown.callback(reader_worker.shutdown)
+            reader_manager = reader_spec.get_manager()
+            reader_shutdown.callback(reader_manager.shutdown)
             # KVCacheStore unblocks on RegisterWorker before the worker's
             # register_kv_backends() finishes loading the storage plugin.
             assert isinstance(reader_worker, rs.RaidenStoreOffloadingWorker)
@@ -656,11 +651,8 @@ def _run_plugin_save_and_reload_on_tpu() -> None:
             finished = reader_manager.drain_jobs({2})
             assert len(finished) == 1 and finished[0].success, finished
             reader_manager.on_request_finished(ctx)
-        finally:
-            reader_manager.shutdown()
-            reader_worker.shutdown()
 
-        _sync_tpu()
+        synchronize_device()
         actual_block = tpu_dst[2].detach().cpu()
         assert torch.equal(actual_block, expected_block)
 

@@ -2760,9 +2760,7 @@ def _new_storage_backend_config(impl: Any, storage: RaidenStorageConfig) -> Any:
     cfg.type = storage.storage_type
     for key, value in storage.properties:
         cfg.set_property(key, value)
-        if key == _STORAGE_PLUGIN_PATH_PROPERTY and hasattr(
-            cfg, _STORAGE_PLUGIN_PATH_PROPERTY
-        ):
+        if key == _STORAGE_PLUGIN_PATH_PROPERTY:
             cfg.dynamically_loaded_backend_path = value
     if storage.root_dir is not None:
         cfg.set_property("root_dir", storage.root_dir)

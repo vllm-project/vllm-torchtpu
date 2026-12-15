@@ -4414,7 +4414,7 @@ class TestStorageConfig(unittest.TestCase):
 
     def test_non_posix_requires_existing_absolute_plugin_path(self):
         with self.assertRaisesRegex(ValueError, "dynamically_loaded_backend_path"):
-            self._resolve({"raiden_storage_type": "posx"})
+            self._resolve({"raiden_storage_type": "custom_plugin"})
         with self.assertRaisesRegex(ValueError, "must be absolute"):
             self._resolve(
                 {
