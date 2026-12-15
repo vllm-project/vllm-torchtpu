@@ -14,16 +14,20 @@
 # pyrefly: ignore-errors
 """Experimental-tier Qwen3.8-Flash-Next model-owned kernels and ops.
 
-Model-owned kernels, ops and layers. It serves the Qwen4Exp architectures and
-is its own model directory: once `models.MODEL_DIRECTORIES` lists
-`qwen4_exp.experimental` after `qwen4_exp`, its `register()` runs later and
-wins for the same architectures.
+Model-owned kernels, ops and layers. It is its own model directory (listed in
+`models.MODEL_DIRECTORIES` after `qwen4_exp`), and it is opt-in: it serves the
+Qwen4Exp architectures only for a config that names a model plan
+(``--additional-config '{"model_plan": {"profile": "<name>"}}'``, see `plan`).
+Without one, core `models/qwen4_exp` serves them as before and nothing here
+is imported.
 
-Kept import-free (the model directory contract): `register()` names the model
-and the MTP draft by their "module:Class" paths, registers the tier's model
-adapter through functions that import `hooks` on first use, and its config
-hook imports `config` only when vLLM calls it. The runner registers the rest
-(`hooks.register_runtime`) at the start of the stock runner's `__init__`.
+Kept import-free (the model directory contract): `register()` names the MTP
+draft by its "module:Class" path and registers a config hook and the model
+adapter through functions that import the tier on first use. The config hook,
+for a config with a model plan, registers the tier's model by path and runs
+the tier's config hook; otherwise it runs the core config hook. The runner
+setup does the same registration in each worker before the model loads, then
+registers the rest (`hooks.register_runtime`).
 """
 
 ARCHITECTURES = ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
@@ -31,26 +35,76 @@ ARCHITECTURES = ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
 _PACKAGE = "vllm_torchtpu.models.qwen4_exp.experimental"
 _MODEL = f"{_PACKAGE}.model:Qwen4ExpForCausalLM"
 _MTP_MODEL = f"{_PACKAGE}.mtp:Qwen4ExpMTP"
+# `plan.PLAN_KEY`, named here so that register() imports nothing.
+_PLAN_KEY = "model_plan"
+
+
+def serves(vllm_config) -> bool:
+    """Whether the tier serves `vllm_config`: a Qwen4Exp architecture with a
+    model plan in ``additional_config``."""
+    if vllm_config.model_config.architecture not in ARCHITECTURES:
+        return False
+    additional = vllm_config.additional_config
+    return isinstance(additional, dict) and _PLAN_KEY in additional
+
+
+def _register_models() -> None:
+    """Serve the Qwen4Exp architectures with the tier's model in this process
+    (it replaces the core registration).
+
+    vLLM inspected the core class when it built the model config; the two
+    classes differ there only in ``requires_raw_input_tokens``, which nothing
+    reads (`test_tier_model_has_the_core_model_interfaces`).
+    """
+    from vllm.model_executor.models import ModelRegistry
+
+    # The released checkpoint declares the vision-language arch; serve it with
+    # the text-only model.
+    for arch in ARCHITECTURES:
+        ModelRegistry.register_model(arch, _MODEL)
+
+
+def _verify_and_update_config(vllm_config) -> None:
+    """The config hook: the tier's for a config it serves, else core's."""
+    if not serves(vllm_config):
+        from vllm_torchtpu.models.qwen4_exp.config import TPUQwen4ExpConfig
+
+        TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+        return
+    _register_models()
+    from vllm_torchtpu.models.qwen4_exp.experimental.config import (
+        TPUQwen4ExpConfig,
+    )
+
+    TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
 
 
 def _make_adapter(runner):
-    """The tier's model adapter (inputs, cache, runner hooks)."""
+    """The tier's model adapter (inputs, cache, runner hooks), or None (the
+    stock runner path, as core serves it) without a model plan."""
+    if not serves(runner.vllm_config):
+        return None
     from vllm_torchtpu.models.qwen4_exp.experimental.hooks import make_adapter
 
     return make_adapter(runner)
 
 
 def _setup_runner(vllm_config) -> None:
-    """Bind the worker's plan and register the runtime extensions, before
-    the runner builds."""
+    """For a config with a model plan: register the tier's model in this
+    worker, bind the plan and register the runtime extensions, before the
+    runner builds."""
+    if not serves(vllm_config):
+        return
+    _register_models()
     from vllm_torchtpu.models.qwen4_exp.experimental.hooks import setup_runner
 
     setup_runner(vllm_config)
 
 
 def register() -> None:
-    """Register the Qwen4Exp architectures, their config hook, the MTP draft
-    architecture and the model adapter."""
+    """Register the Qwen4Exp config hook, the MTP draft architecture and the
+    model adapter; the tier's model is registered only for a config with a
+    model plan."""
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import (
         MODELS_CONFIG_MAP,
@@ -60,32 +114,29 @@ def register() -> None:
     from vllm_torchtpu.runner.model_adapters import register_model_adapter
 
     class TPUQwen4ExpConfigHook(VerifyAndUpdateConfig):
-        """Runs the tier's config hook, imported on first use."""
+        """The tier's config hook with a model plan, core's without."""
 
         @staticmethod
         def verify_and_update_config(vllm_config) -> None:
-            from vllm_torchtpu.models.qwen4_exp.experimental.config import (
-                TPUQwen4ExpConfig,
-            )
+            _verify_and_update_config(vllm_config)
 
-            TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
-
-    # The released checkpoint declares the vision-language arch; serve it with
-    # the text-only model.
     for arch in ARCHITECTURES:
-        ModelRegistry.register_model(arch, _MODEL)
         MODELS_CONFIG_MAP[arch] = TPUQwen4ExpConfigHook
     # Upstream's speculative config maps qwen4_exp to this MTP architecture.
+    # Registered up front, since vLLM inspects the draft class before any
+    # config hook runs; core qwen4_exp rejects speculative decoding, so only a
+    # config with a model plan uses it.
     ModelRegistry.register_model("Qwen4ExpMTP", _MTP_MODEL)
-    # The stock runner takes the tier's adapter for these architectures.
+    # The stock runner takes the tier's adapter for these architectures when
+    # the config names a model plan.
     register_model_adapter(ARCHITECTURES, _make_adapter, setup=_setup_runner)
 
 
 def shared_features(vllm_config) -> dict:
     """The default-off shared features (`vllm_torchtpu.model_features`) the
-    served profile turns on, for the Qwen4Exp architectures only; the profile
+    served profile turns on, for a config the tier serves only; the profile
     is read lazily from the tier's model plan."""
-    if vllm_config.model_config.architecture not in ARCHITECTURES:
+    if not serves(vllm_config):
         return {}
     from vllm_torchtpu.models.qwen4_exp.experimental.plan import (
         shared_features as plan_shared_features,

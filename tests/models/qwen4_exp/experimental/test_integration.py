@@ -59,17 +59,25 @@ def test_qwen4_exp_is_registered(arch, monkeypatch):
     monkeypatch.setattr(model_adapters, "_FACTORIES", {})
     monkeypatch.setattr(model_adapters, "_SETUPS", {})
     # The tier, its own model directory, serves the Qwen4Exp architectures
-    # after the default registrations.
+    # after the default registrations, for a config with a model plan.
     register_models()
     import vllm_torchtpu.models.qwen4_exp.experimental as pkg
 
     pkg.register()
     assert (
-        ModelRegistry.models[arch].load_model_cls() is qwen4_model.Qwen4ExpForCausalLM
+        ModelRegistry.models[arch].load_model_cls()
+        is not qwen4_model.Qwen4ExpForCausalLM
+    )
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architecture=arch),
+        additional_config={"model_plan": {"profile": "agentx-c32"}},
     )
     with mock.patch.object(TPUQwen4ExpConfig, "verify_and_update_config") as verify:
-        MODELS_CONFIG_MAP[arch].verify_and_update_config("cfg")
-    verify.assert_called_once_with("cfg")
+        MODELS_CONFIG_MAP[arch].verify_and_update_config(cfg)
+    verify.assert_called_once_with(cfg)
+    assert (
+        ModelRegistry.models[arch].load_model_cls() is qwen4_model.Qwen4ExpForCausalLM
+    )
     assert arch in POOLED_GDN_ARCHITECTURES
 
 
