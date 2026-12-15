@@ -25,8 +25,8 @@ import torch
 
 import vllm_torchtpu.runner.tpu_runner as runner_mod
 import vllm_torchtpu.runner.tpu_runner_async_output as async_output
+from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
-from vllm_torchtpu.spec_decode.utils import _static_shape_args
 from vllm_torchtpu.worker.tpu_worker import TPUWorker
 
 NUM_TOKENS_PADDINGS = [16, 32, 64]
@@ -84,7 +84,7 @@ def _count_compiles(monkeypatch, module, name) -> list:
     compiled = torch.compile(
         fn, backend=counting_backend, fullgraph=True, dynamic=False
     )
-    monkeypatch.setattr(module, name, _static_shape_args(compiled))
+    monkeypatch.setattr(module, name, static_shape_args_owned(compiled))
     return compiles
 
 

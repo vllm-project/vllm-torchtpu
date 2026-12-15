@@ -99,6 +99,7 @@ from vllm_torchtpu.bounded_cache import BoundedCache
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
+from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -266,7 +267,6 @@ from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
-    _static_shape_args,
     fit_rows,
     handoff_seed_tokens,
 )
@@ -654,7 +654,7 @@ def _substitute_placeholder_token(
     )
 
 
-@_static_shape_args
+@static_shape_args_owned
 @helper_compile("substitute_and_extract_draft_token_ids")
 def _substitute_and_extract_draft_token_ids(
     input_ids: torch.Tensor,
