@@ -8,7 +8,7 @@ and every step runs in a pod through `.buildkite/kubernetes/run.sh`.
 
 | Pipeline | Trigger / Schedule | Suite / Env | Purpose |
 | --- | --- | --- | --- |
-| `vllm-torchtpu-ci` | PRs, merge queue, post-merge `main`, every-4h `CI_SUITE=perf`, daily 02:00 PT `NIGHTLY=1` | PR two-stage suites, `default`, `perf`, `full` | Core unit, integration, perf/eval, and model-matrix tests |
+| `vllm-torchtpu-ci` | PRs, merge queue, post-merge `main`, every-4h `CI_SUITE=perf`, daily 02:00 PT `NIGHTLY=1` | PR suites (two stages; one stage for a fail-fast merge-queue build), `default`, `perf`, `full` | Core unit, integration, perf/eval, and model-matrix tests |
 | `vllm-torchtpu-nightly` | Daily 02:00 PT (pending: once `vllm-torchtpu-nightly-image` is renamed) | `pipeline_nightly.yml` | Builds candidate `ci`/`dev`/`prod` images, triggers `vllm-torchtpu-functional` and `vllm-torchtpu-performance` with the candidate `dev` and `prod` digests, promotes the tested digests (`latest`, `nightly-YYYYMMDD`, `lkg`) when both pass |
 | `vllm-torchtpu-functional` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `functional` (auto-selected by slug; trigger sets `CI_SUITE=functional`, `NIGHTLY=1`, `CI_IMAGE`, `CI_IMAGE_PROD`, and `KUBE_OWNS_NIGHTLY=1` for the scheduled run only) | CPU checks, test wheels, unit, integration, verify, and light perf |
 | `vllm-torchtpu-performance` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `performance` (auto-selected by slug; trigger sets `CI_SUITE=performance`, `NIGHTLY=1`, `CI_IMAGE`, `CI_IMAGE_PROD`) | Light and heavy perf/eval |

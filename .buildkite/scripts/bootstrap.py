@@ -1856,12 +1856,13 @@ def run_bootstrap(
     nightly_tag = " [NIGHTLY=1]" if nightly else ""
     if heavy_perf != nightly:
         nightly_tag += " [heavy perf]" if heavy_perf else " [no heavy perf]"
-    suite_note = f"CI suite: {suite.name}{nightly_tag}: {suite.about}"
-    if queue_one_stage:
-        suite_note += (
-            " (merge queue: CPU and TPU start together; the build stops at the"
-            " first failure)"
-        )
+    about = (
+        "merge queue: the CPU checks, test wheels and TPU lanes start together; "
+        "the build stops at the first failure"
+        if queue_one_stage
+        else suite.about
+    )
+    suite_note = f"CI suite: {suite.name}{nightly_tag}: {about}"
     print(f"--- :pipeline: Suite {suite.name}{nightly_tag} (priority {job_priority})")
     print(suite_note)
     _agent(

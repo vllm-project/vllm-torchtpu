@@ -2493,11 +2493,10 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertIn(("JOB_PRIORITY", "11"), mq_main.meta)
         self.assertIn(("WORKLOAD_PRIORITY", "post-merge"), mq_main.meta)
-        self.assertTrue(mq_main.annotations[0][2].startswith("CI suite: pr: "))
-        self.assertIn(
-            "(merge queue: CPU and TPU start together; the build stops at the first "
-            "failure)",
+        self.assertEqual(
             mq_main.annotations[0][2],
+            "CI suite: pr: merge queue: the CPU checks, test wheels and TPU lanes "
+            "start together; the build stops at the first failure",
         )
         # One stage: the TPU lanes go up with the CPU checks, with no stage-1
         # uploader, and every step is cancelled once the build fails.
@@ -2534,6 +2533,9 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         mq_rel_stage1 = self._run_next_stage(mq_rel)
         self.assertIn(_PERF[0], [u[0] for u in mq_rel_stage1.uploads])
+        # A nightly-suite queue build keeps the CPU gate and runs every test.
+        self.assertNotIn("merge queue", mq_rel.annotations[0][2])
+        self._assert_no_fail_fast([*mq_rel.uploads, *mq_rel_stage1.uploads])
 
         # Merge queue without BUILDKITE_MERGE_QUEUE_BASE_COMMIT falls back to
         # fetching the base branch ref, and with precheck-only marker runs pr+cpu-only.
@@ -2560,6 +2562,8 @@ class TestBootstrapUnits(unittest.TestCase):
             ],
         )
         self.assertTrue(mq_pre.annotations[0][2].startswith("CI suite: pr+cpu-only: "))
+        # pr+cpu-only has one stage already, so it keeps its own description.
+        self.assertNotIn("merge queue", mq_pre.annotations[0][2])
         self.assertEqual(
             [u[0] for u in mq_pre.uploads],
             ["build_wheels", "cpu", "build", "precommit"],
@@ -3213,8 +3217,9 @@ class TestBootstrapUnits(unittest.TestCase):
 
     def test_scope_equivalence_across_channels(self) -> None:
         """All channels for a given scope choose the same Suite and upload the same
-        steps; only priority, concurrency_group, PR fail-fast, and annotation
-        context differ."""
+        steps; only priority, concurrency_group, fail-fast (PR and merge-queue
+        builds), the stage layout (a fail-fast queue build uploads every lane in
+        one stage), and annotation context differ."""
         bp = self.bp
 
         def _normalize_lane_uploads(
