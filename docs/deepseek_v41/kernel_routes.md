@@ -14,8 +14,9 @@ MQA tiles and pipeline depths. `index_selection/tuned_block_sizes.py` keeps
 the streaming top-k table.
 
 - Dense layers score the whole compressed context with the paged FP8 MQA
-  logits v2 kernel (`fp8/dense_logits_v2.py`), then select with streaming or
-  block-maximum top-k.
+  logits v2 kernel (`fp8/dense_logits_v2.py`), then select with SparseCore
+  block-maximum top-k (`block_topk.py`, with `streaming_topk.py` as fallback
+  for unsupported shapes).
 - Candidate consumers gather the published candidate blocks once per stage
   and score only those keys. Candidate membership is never discarded.
 

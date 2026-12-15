@@ -135,7 +135,10 @@ def select_topk_indices(
         selection_block = None
         publish = blocks.count if blocks else 0
         resident = False
-        if stream_select and prefill_chunk_rows is None:
+        # Route dense layers through block_topk (folding maxima pairs at 1M):
+        # Stage 1 scans 1/8-width block maxima (1 per 8 tokens) with deterministic
+        # non-sampling selection; streaming_topk remains the fallback otherwise.
+        if stream_select:
             resident = block_topk.is_supported(
                 tile_rows,
                 capacity,
@@ -148,8 +151,7 @@ def select_topk_indices(
                 selection_block = maxima_block
             else:
                 # Fold pairs when full-width maxima do not fit SparseCore VMEM.
-                sizes = (maxima_block, 2 * maxima_block) if blocks else (maxima_block,)
-                for size in sizes:
+                for size in (maxima_block, 2 * maxima_block):
                     if block_topk.is_supported(
                         tile_rows,
                         capacity,
