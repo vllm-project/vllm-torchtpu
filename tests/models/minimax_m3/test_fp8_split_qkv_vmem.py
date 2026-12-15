@@ -227,3 +227,26 @@ def test_split_dot_compiles_for_tpu7x(rows):
     )
     with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
         f.lower(x, w, s).compile()
+
+
+@pytest.mark.parametrize("rows", [64, 96])
+def test_split_dot_streamed_compiles_for_tpu7x(rows):
+    """Mosaic lowers the streamed split dot deviceless for tpu7x at the
+    group-KV qkv weight shape (TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ, TP8 / DCP8:
+    6144 x 2688), where the VMEM split dot does not fit."""
+    from jax.sharding import NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    topo = _tpu7x_topology()
+    mesh = jax.sharding.Mesh(np.array(topo.devices[:1]), ("x",))
+    sh = NamedSharding(mesh, P())
+    k, n = 6144, 2688
+    assert e4m3_dot.vmem_limit_bytes(rows, k, n) > e4m3_dot.MAX_VMEM_LIMIT
+    assert e4m3_dot.split_dot_streamed_applies(rows, k, n)
+    x = jax.ShapeDtypeStruct((rows, k), jnp.bfloat16, sharding=sh)
+    w = jax.ShapeDtypeStruct((k, n), jnp.float8_e4m3fn, sharding=sh)
+    s = jax.ShapeDtypeStruct((n,), jnp.bfloat16, sharding=sh)
+    dot = e4m3_dot.split_dot_streamed
+    f = jax.jit(lambda x, w, s: fp8_split.split_e4m3_dot_matmul(x, w, s, dot))
+    with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+        f.lower(x, w, s).compile()
