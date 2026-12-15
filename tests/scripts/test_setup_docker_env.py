@@ -168,7 +168,15 @@ class TestSetupDockerEnv(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("CI_IMAGE_PROD", proc.stderr)
         self.assertEqual(_meta_sets(calls), [])
-        # The dev target ignores it and uses CI_IMAGE (the triggers set both).
+        # The dev target ignores it: alone, dev still resolves its own image.
+        proc, calls = self._run(
+            target="dev", manifest_rc=0, extra_env={"CI_IMAGE_PROD": given}
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(
+            _meta_sets(calls), [("CI_IMAGE_TAG", f"{_IMAGE_REPO}:deadbeef-vllmsha123")]
+        )
+        # With both set, as the triggers do, dev uses CI_IMAGE.
         dev = f"{_IMAGE_REPO}@sha256:{'d' * 64}"
         proc, calls = self._run(
             target="dev",
