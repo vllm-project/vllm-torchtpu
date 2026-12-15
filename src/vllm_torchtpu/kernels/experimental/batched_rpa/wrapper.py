@@ -17,6 +17,8 @@ Validates tensor shapes, selects tuned block sizes, builds DMA schedule tables,
 and invokes the Pallas Batched RPA kernel.
 """
 
+import math
+from collections.abc import Callable
 from typing import cast
 
 import jax
@@ -34,6 +36,11 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
+
+# Share of the VMEM limit the heuristic's tiles may fill (decode with the tuned
+# tiles has its own caps), and the tuned prefill table's tiles too: headroom
+# against VMEM OOM at the cost of some tile size.
+_VMEM_FRACTION = 0.8
 
 
 def prepare_inputs(
@@ -251,7 +258,9 @@ def calculate_block_sizes(
       cached-token pass's time and 1.03x the new-token pass's);
     - without LSE, the fp8 compute threshold on a chip with fp8 compute, with
       the fp8/bf16 throughput ratio rounded rather than floored;
-    - prefill bq is clamped to the token count aligned to the MXU width.
+    - prefill bq is clamped to the token count aligned to the MXU width;
+    - prefill/mixed tiles come from `_TUNED_PREFILL_TILES` for the layer
+      shapes it lists.
     They need an fp8 SEQ_ALONG_LANE KV cache, the only cache a TPU test runs
     them on: the decode VMEM model is not checked for any other (with two KV
     heads in the HEAD_ALONG_SUBLANE layout the tuned decode tiles do not fit
@@ -497,7 +506,9 @@ def calculate_block_sizes(
             and fixed_bq_sz is not None
             and serve_cfgs.attention_scope == configs.AttentionScope.FULL
         )
-        capped_vmem_limit_bytes = vmem_limit_bytes * (0.85 if tuned_decode else 0.8)
+        capped_vmem_limit_bytes = vmem_limit_bytes * (
+            0.85 if tuned_decode else _VMEM_FRACTION
+        )
 
         # To maximize MXU, we want bkv_sz to be at least MXU size, and always a
         # multiple of page_size so k_idx * bkv_sz aligns with k_idx * bkv_p.
@@ -563,11 +574,9 @@ def calculate_block_sizes(
         if tuned_tiles and fixed_bq_sz is None:
             # Clamp prefill/mixed bq_sz to the aligned total_q_tokens bucket so
             # small token buckets do not allocate 1024-token Q/O VMEM buffers.
-            max_useful_bq_sz = max(
-                mxu_column_size,
-                utils.align_to(serve_cfgs.total_q_tokens, mxu_column_size),
+            bq_sz = min(
+                bq_sz, max_useful_bq_sz(serve_cfgs.total_q_tokens, mxu_column_size)
             )
-            bq_sz = min(bq_sz, max_useful_bq_sz)
 
         # Step 3: Given current tile size, calculate compute tile size.
         return configs.BlockSizes(
@@ -594,8 +603,103 @@ def calculate_block_sizes(
         decode_batch_size, decode_query_size, max_bkv_sz=decode_max_bkv_sz
     )
     prefill_block_sizes = find_best_block_sizes(prefill_batch_size)
+    if tuned_tiles:
+        # The table's tiles get the VMEM check and cap the heuristic's prefill
+        # tiles get in find_best_block_sizes.
+        prefill_block_sizes = tuned_prefill_block_sizes(
+            prefill_block_sizes,
+            model_cfgs,
+            serve_cfgs,
+            tpu_info,
+            fits=lambda b: calculate_vmem_usage(b.batch_size, b.bq_sz, b.bkv_sz)
+            < vmem_limit_bytes * _VMEM_FRACTION,
+        )
 
     return decode_block_sizes, prefill_block_sizes
+
+
+def max_useful_bq_sz(total_q_tokens: int, mxu_column_size: int) -> int:
+    """The largest prefill/mixed bq a call can fill: its token count aligned
+    to the MXU width, and at least one MXU width."""
+    return max(mxu_column_size, utils.align_to(total_q_tokens, mxu_column_size))
+
+
+# Prefill/mixed tiles (bq, bq_c, bkv, batch) measured for one layer shape per
+# device: (chip, q heads, KV heads, head_dim, KV dtype). TpuInfo types its
+# chip_version as jax's ChipVersion base class, hence object.
+_TUNED_PREFILL_TILES: dict[
+    tuple[object, int, int, int, jnp.dtype], tuple[int, int, int, int]
+] = {
+    (pltpu.ChipVersion.TPU_7X, 32, 2, 256, jnp.dtype(jnp.float8_e4m3fn)): (
+        256,
+        16,
+        1024,
+        1,
+    ),
+}
+# Layer shapes measured with the heuristic's prefill/mixed tiles, so that a
+# table miss logs only shapes nobody has measured.
+_HEURISTIC_PREFILL_SHAPES = frozenset(
+    {
+        (pltpu.ChipVersion.TPU_7X, 16, 1, 256, jnp.dtype(jnp.float8_e4m3fn)),
+        (pltpu.ChipVersion.TPU_7X, 4, 1, 256, jnp.dtype(jnp.float8_e4m3fn)),
+    }
+)
+
+
+def tuned_prefill_block_sizes(
+    default: configs.BlockSizes,
+    model_cfgs: configs.ModelConfigs,
+    serve_cfgs: configs.ServingConfigs,
+    tpu_info: pltpu.TpuInfo,
+    *,
+    fits: Callable[[configs.BlockSizes], bool],
+) -> configs.BlockSizes:
+    """`_TUNED_PREFILL_TILES`'s tiles for this layer, with bq clamped as the
+    heuristic clamps it, or `default`; every fallback logs once, except a miss
+    on a `_HEURISTIC_PREFILL_SHAPES` shape."""
+    key = (
+        tpu_info.chip_version,
+        model_cfgs.num_q_heads,
+        model_cfgs.num_kv_heads,
+        model_cfgs.head_dim,
+        jnp.dtype(serve_cfgs.dtype_kv),
+    )
+    tiles = _TUNED_PREFILL_TILES.get(key)
+    if tiles is None:
+        if key not in _HEURISTIC_PREFILL_SHAPES:
+            # Once per shape: the heuristic's tiles vary with the token count.
+            logger.warning_once(
+                "Batched RPA: no tuned prefill tiles for (chip, q heads, KV "
+                "heads, head_dim, KV dtype) = %s; using the heuristic's tiles.",
+                key,
+            )
+        return default
+    bq, bq_c, bkv, batch = tiles
+    if bkv % serve_cfgs.page_size:
+        logger.warning_once(
+            "Batched RPA: the tuned prefill tiles %s for %s need a page size "
+            "that divides bkv %d, not %d; using the heuristic's %s.",
+            tiles,
+            key,
+            bkv,
+            serve_cfgs.page_size,
+            default,
+        )
+        return default
+    bq = min(bq, max_useful_bq_sz(serve_cfgs.total_q_tokens, tpu_info.mxu_column_size))
+    bq_c = math.gcd(bq, min(bq_c, bq))
+    clamped = configs.BlockSizes(bq_sz=bq, bq_c_sz=bq_c, bkv_sz=bkv, batch_size=batch)
+    if not fits(clamped):
+        logger.warning_once(
+            "Batched RPA: the tuned prefill tiles %s for %s do not fit the "
+            "VMEM limit; using the heuristic's %s.",
+            clamped,
+            key,
+            default,
+        )
+        return default
+    return clamped
 
 
 @jax.jit(
@@ -629,6 +733,8 @@ def calculate_block_sizes(
         "mask_invalid_v",
         "return_raw_output",
         "native_fp8",
+        "native_fp8_prefill",
+        "decode_exp2",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -678,6 +784,8 @@ def ragged_paged_attention(
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
     native_fp8: configs.NativeFp8 = configs.NATIVE_FP8_OFF,
+    native_fp8_prefill: configs.NativeFp8 = configs.NATIVE_FP8_OFF,
+    decode_exp2: bool = False,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -773,15 +881,23 @@ def ragged_paged_attention(
             without prepare_outputs, slicing or reshaping.
         native_fp8: Which DECODE matmuls run natively in the fp8 KV dtype, and
             how each operand is scaled (`configs.NativeFp8`). Needs an fp8
-            SEQ_ALONG_LANE KV cache with static scales, and a chip with the
-            fp8 matmul of the KV dtype (v6e has e5m2 x e5m2 only). Defaults
-            to every operand off. On TPU7x, at 4 q / 1 KV head of 256 with an
-            e4m3 cache and 4-token verify windows, against an f32 reference
+            SEQ_ALONG_LANE KV cache with static scales (float8_e4m3fn for a
+            STATIC operand), and a chip with the fp8 matmul of the KV dtype
+            (v6e has e5m2 x e5m2 only). Defaults to every operand off. On
+            TPU7x, at 4 q / 1 KV head of 256 with an e4m3 cache and 4-token
+            verify windows, against an f32 reference
             (relative L2 error) and in the time of one decode call at
             64 requests of 33,000 to 39,111 tokens:
             every operand off (the dequantizing kernel) 0.018, 0.598 ms;
             ROW PV 0.019, 0.599 ms; ROW QK 0.072, 0.598 ms;
-            ROW QK and PV 0.073, 0.604 ms.
+            ROW QK and PV 0.073, 0.604 ms; STATIC PV 0.021, 0.597 ms;
+            STATIC QK 0.080, 0.597 ms; STATIC QK and PV 0.080, 0.599 ms.
+        native_fp8_prefill: The same for the PREFILL and MIXED kernels (ROW
+            or STATIC operands), with a float8_e4m3fn KV cache for every
+            operand. Defaults to every operand off.
+        decode_exp2: Run the DECODE softmax in base 2; see
+            `configs.ServingConfigs.decode_exp2`. Not applied with
+            return_lse or soft_cap. Defaults to False.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -858,8 +974,21 @@ def ragged_paged_attention(
     k_scale_tensor = dynamic_k_scale
     v_scale_tensor = dynamic_v_scale
 
+    if decode_exp2 and return_lse:
+        logger.warning_once(
+            "Batched RPA: decode_exp2 is not applied to calls that return the "
+            "LSE (such as the DCP passes), whose callers merge LSEs in natural "
+            "log; those calls keep the base-e decode softmax."
+        )
+    if decode_exp2 and soft_cap is not None:
+        logger.warning_once(
+            "Batched RPA: decode_exp2 is not applied with soft_cap, which caps "
+            "the base-e scores; those calls keep the base-e decode softmax."
+        )
     serve_cfgs = configs.ServingConfigs(
         native_fp8=native_fp8,
+        native_fp8_prefill=native_fp8_prefill,
+        decode_exp2=decode_exp2,
         num_seqs=max_num_seqs,
         num_page_indices=num_page_indices,
         total_q_tokens=queries.shape[0],
@@ -882,24 +1011,23 @@ def ragged_paged_attention(
         mask_invalid_v=mask_invalid_v,
     )
     tpu_info = pltpu.get_tpu_info()
-    if serve_cfgs.native_fp8.any() and not tpu_info.fp8_ops_per_second:
-        raise ValueError(
-            f"native_fp8={serve_cfgs.native_fp8} runs matmuls in fp8 on the MXU, "
-            f"which this chip ({tpu_info.chip_version}) does not have; leave "
-            "native_fp8 off."
-        )
     # A native operand enters its matmul in the KV dtype against KV in that
     # dtype, so the chip needs that fp8 matmul, not only fp8 compute: v6e
     # reports fp8 throughput but supports e5m2 x e5m2 and not e4m3 x e4m3.
     kv_dtype = jnp.dtype(serve_cfgs.dtype_kv)
-    if serve_cfgs.native_fp8.any() and not tpu_info.is_matmul_supported(
-        kv_dtype, kv_dtype
-    ):
-        raise ValueError(
-            f"native_fp8={serve_cfgs.native_fp8} runs {kv_dtype} x {kv_dtype} "
-            f"matmuls in fp8 on the MXU, which this chip "
-            f"({tpu_info.chip_version}) does not support; leave native_fp8 off."
-        )
+    for name in ("native_fp8", "native_fp8_prefill"):
+        modes = getattr(serve_cfgs, name)
+        if modes.any() and not tpu_info.fp8_ops_per_second:
+            raise ValueError(
+                f"{name}={modes} runs matmuls in fp8 on the MXU, which this chip "
+                f"({tpu_info.chip_version}) does not have; leave {name} off."
+            )
+        if modes.any() and not tpu_info.is_matmul_supported(kv_dtype, kv_dtype):
+            raise ValueError(
+                f"{name}={modes} runs {kv_dtype} x {kv_dtype} matmuls in fp8 on "
+                f"the MXU, which this chip ({tpu_info.chip_version}) does not "
+                f"support; leave {name} off."
+            )
 
     if prepared_inputs is None:
         q_hbm, new_kv_hbm = prepare_inputs(

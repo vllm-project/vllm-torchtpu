@@ -299,7 +299,8 @@ _QWEN3_5 = [
         pytest.param(
             _qwen3_5("tp1-prefill", tokens=t),
             (2, 2, 1792, 8),
-            (256, 128, 256, 1),
+            # The tuned prefill table's entry.
+            (256, 16, 1024, 1),
             id=f"tp1-prefill-{t}tok",
         )
         for t in (256, 2048, 8192)
@@ -502,12 +503,14 @@ def test_the_tuned_tiles_refuse_any_cache_but_fp8_seq_along_lane(kv, layout):
 def test_the_tpu_tuned_tiles_test_runs_different_tiles():
     """test_ragged_paged_attention_tuned_tiles runs its call with and without
     tuned_tiles on TPU7x, the chip of the TPU CI lane. Both tile sets must
-    differ there, or its tuned case runs the default kernels again."""
+    differ there, or its tuned case runs the default kernels again. The tuned
+    ones are the fp8 rules' 4,4,1280,8 and the prefill table's 256,16,1024,1."""
     layer = _correctness_test_shape("fp8")
     args = layer.pop("args")
     default_decode, default_prefill = _tiles(*args, **{**layer, "tuned_tiles": False})
     tuned_decode, tuned_prefill = _tiles(*args, **layer)
     assert (default_decode, default_prefill) == ((4, 2, 1280, 8), (256, 64, 256, 1))
+    assert (tuned_decode, tuned_prefill) == ((4, 4, 1280, 8), (256, 16, 1024, 1))
     assert tuned_decode != default_decode
     assert tuned_prefill != default_prefill
 
