@@ -515,12 +515,15 @@ def test_candidates_only_when_every_request_keeps_few_tokens(change, expected):
     )
 
 
+@pytest.mark.parametrize("pad", [0, 2])
 @pytest.mark.parametrize("synthetic", [False, True])
-def test_runner_operands_and_output_match_separate_ops(synthetic):
+def test_runner_operands_and_output_match_separate_ops(synthetic, pad):
     """The runner's candidate verify program builds the op's operands and the
     rejection output (_candidate_verify_operands / _candidate_verify_tokens)
     exactly as the separate draws, gathers and candidate_rejection_output do,
-    from the same flat uniform draw."""
+    from the same flat uniform draw. `pad` padded target slots (segment ==
+    num_reqs, as a padded verify batch carries them) read the last request's
+    row, as the TPU gather clamps the index."""
     from vllm_torchtpu.models.qwen4_exp.experimental.runner import candidate as tr
     from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling import (
         NUM_OPERANDS,
@@ -528,13 +531,30 @@ def test_runner_operands_and_output_match_separate_ops(synthetic):
 
     g = torch.Generator().manual_seed(0)
     num_reqs, k, shard, width = 4, 3, 96, 64 * 2
-    rows = num_reqs * (k + 1)
+    rows = num_reqs * (k + 1) + pad
     logits = torch.randn(rows, shard, generator=g).to(torch.bfloat16)
     bonus_idx = torch.arange(num_reqs) * (k + 1) + k
-    target_idx = (torch.arange(num_reqs)[:, None] * (k + 1) + torch.arange(k)).flatten()
-    draft = torch.randint(0, 2 * shard, (num_reqs * k,), generator=g, dtype=torch.int32)
-    segment = torch.arange(num_reqs).repeat_interleave(k)
-    group = torch.arange(k, dtype=torch.int32).repeat(num_reqs)
+    target_idx = torch.cat(
+        [
+            (torch.arange(num_reqs)[:, None] * (k + 1) + torch.arange(k)).flatten(),
+            torch.arange(num_reqs * (k + 1), rows),
+        ]
+    )
+    slots = num_reqs * k + pad
+    draft = torch.randint(0, 2 * shard, (slots,), generator=g, dtype=torch.int32)
+    segment = torch.cat(
+        [
+            torch.arange(num_reqs).repeat_interleave(k),
+            torch.full((pad,), num_reqs),
+        ]
+    )
+    seg = segment.clamp(max=num_reqs - 1)
+    group = torch.cat(
+        [
+            torch.arange(k, dtype=torch.int32).repeat(num_reqs),
+            torch.zeros(pad, dtype=torch.int32),
+        ]
+    )
     temps = torch.rand(num_reqs, 1, generator=g).to(torch.bfloat16)
     top_k = torch.randint(1, 48, (num_reqs, 1), generator=g, dtype=torch.int32)
     top_p = torch.rand(num_reqs, 1, generator=g)
@@ -570,9 +590,9 @@ def test_runner_operands_and_output_match_separate_ops(synthetic):
         temps,
         top_k,
         top_p,
-        temps[segment],
-        top_k[segment],
-        top_p[segment],
+        temps[seg],
+        top_k[seg],
+        top_p[seg],
         u[:nb].reshape(num_reqs, width).to(torch.bfloat16),
         accept_u,
         u[na:nr].reshape(-1, width),
