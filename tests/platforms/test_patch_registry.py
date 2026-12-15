@@ -240,6 +240,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_merge_multimodal_embeddings",
         "install_compact_prompt_tokens",
         "install_compact_sched_output",
+        "apply_engine_core_pacing",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]

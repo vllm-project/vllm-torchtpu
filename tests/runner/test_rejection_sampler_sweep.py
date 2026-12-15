@@ -36,6 +36,7 @@ class _Sampler:
     tensors the sweep built for it."""
 
     synthetic_mode = False
+    verify_row_split = None
 
     def __init__(self):
         self.calls: list[tuple[int, int]] = []
@@ -134,6 +135,9 @@ def test_row_split_shapes_run_last_in_the_same_order(monkeypatch, rank):
     monkeypatch.setenv("LOCAL_RANK", str(rank))
     monkeypatch.setenv(FLAG, "1")
     monkeypatch.setenv("TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY", "1")
+    # The one-row synthetic verify is off by default since the full-verify
+    # sampler; this ordering test covers its legacy sweep.
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY", "1")
     monkeypatch.delenv("TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS", raising=False)
     runner, _ = _runner()
     runner.rejection_sampler.synthetic_mode = True

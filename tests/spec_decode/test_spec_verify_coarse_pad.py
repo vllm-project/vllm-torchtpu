@@ -423,6 +423,7 @@ def test_uniform_draw_matches_off_path_stream():
 
 class _Sampler:
     synthetic_mode = False
+    verify_row_split = None
 
     def __init__(self):
         self.calls: list[tuple[int, int]] = []
