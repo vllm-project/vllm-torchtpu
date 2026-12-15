@@ -398,7 +398,7 @@ def test_core_modules_have_no_lint_suppressions():
     """Core modules have no `# noqa` / `# fmt: skip`."""
     pkg_root = Path(megakernel.__file__).resolve().parent
 
-    # `cache*.py` and `verify*.py` match nothing yet until those follow-up
+    # `cache*.py` and `verify*.py` match no file until those follow-up
     # slices land, keeping them guarded as soon as they arrive.
     checked_globs = (
         "__init__.py",

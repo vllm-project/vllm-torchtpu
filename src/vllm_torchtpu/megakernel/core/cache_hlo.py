@@ -27,7 +27,8 @@ _HLO_DTYPES = {"bfloat16": "bf16", "float16": "f16", "float32": "f32"}
 
 
 def _hlo_dtype(dtype: DTypeLike) -> str:
-    """HLO primitive type name of `dtype` (e.g. `float8_e4m3fn` -> `f8e4m3fn`)."""
+    """HLO primitive type name for supported page dtypes (`fp8`/`bf16`/`f16`/`f32`);
+    unmapped dtypes fall back to `jnp.dtype(dtype).name`."""
     name = jnp.dtype(dtype).name
     if name.startswith("float8_"):
         return "f8" + name.removeprefix("float8_")
@@ -121,9 +122,14 @@ def check_pooled_step_hlo(
         or ("pallas_call" in hlo_text and "_body" in hlo_text)
     )
     if not has_mk:
+        cc_cnt, cc_name = (
+            (n_cpu_cc, "xla_ffi_python_cpu_callback")
+            if is_cpu_interp
+            else (n_tpu_cc, "tpu_custom_call")
+        )
         msg = (
             f"missing megakernel call in HLO "
-            f"(found {n_tpu_cc} tpu_custom_call, need >={min_cc})"
+            f"(found {cc_cnt} {cc_name}, need >={min_cc})"
         )
         return False, msg
     pool_suffix = "," + ",".join(map(str, lay.kv_page_shape)) + "]"

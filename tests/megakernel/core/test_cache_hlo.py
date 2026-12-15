@@ -25,8 +25,8 @@ from vllm_torchtpu.megakernel.core.cache_hlo import (
 )
 from vllm_torchtpu.megakernel.core.pool import POOL_KERNEL_NAMES, PoolLayout
 
-# Synthetic XLA HLO fragments modeled after compiled pooled-step HLOs (no
-# `cache.py` or `kernel.py` imports required).
+# Minimal XLA HLO fragments standing in for compiled pooled-step modules
+# (split vs fused pool I/O on TPU custom calls and CPU interpret callbacks).
 _SPLIT_TPU_OK = (
     "HloModule jit_pooled_step, input_output_alias={ {1}: (3, {}, may-alias) }\n"
     "ENTRY %main {\n"
@@ -89,7 +89,7 @@ _FUSED_CPU_OK = (
     ],
 )
 def test_hlo_dtype_mapping(dtype, expected: str):
-    """`_hlo_dtype` maps fp8, bf16/f16/f32, and fallback dtypes to HLO names."""
+    """`_hlo_dtype` maps page float dtypes to HLO names and falls back to `.name`."""
     assert _hlo_dtype(dtype) == expected
 
 
@@ -141,7 +141,7 @@ def test_check_pooled_step_hlo_passing_modules():
 
 
 def test_check_pooled_step_hlo_rejects_non_hlo_mlir_text():
-    """Rule 1: StableHLO MLIR text without `HloModule` is rejected."""
+    """HloModule header check rejects StableHLO MLIR text."""
     mlir = (
         "module @jit_pooled_step attributes {mhlo.num_partitions = 1 : i32} {\n"
         "  func.func public @main(%arg0: tensor<64x2x64x4x128xf8E4M3FN>)"
@@ -157,7 +157,7 @@ def test_check_pooled_step_hlo_rejects_non_hlo_mlir_text():
 
 
 def test_check_pooled_step_hlo_fused_rejects_separate_gather_or_scatter():
-    """Rule 2: `fused_pool_io=True` rejects HLO containing gather or scatter."""
+    """Fused pool-I/O check rejects HLO containing separate gather or scatter."""
     for extra in POOL_KERNEL_NAMES:
         hlo = _FUSED_TPU_OK + f'%bad = custom-call(), backend_config="{extra}"\n'
         ok, msg = check_pooled_step_hlo(hlo, fused_pool_io=True)
@@ -166,7 +166,7 @@ def test_check_pooled_step_hlo_fused_rejects_separate_gather_or_scatter():
 
 
 def test_check_pooled_step_hlo_split_requires_scatter():
-    """Rule 3: Split mode with `require_scatter=True` rejects missing scatter."""
+    """Split scatter check (`require_scatter=True`) rejects missing scatter."""
     # Single TPU custom call without scatter name fails.
     no_scatter_tpu = (
         "HloModule m\n"
@@ -199,9 +199,15 @@ def test_check_pooled_step_hlo_split_requires_scatter():
     two_tpu = "HloModule m\ntpu_custom_call\ntpu_custom_call\n"
     assert check_pooled_step_hlo(two_tpu) == (True, "ok")
 
+    # Two CPU interpret callbacks with no scatter name or TPU custom calls satisfy
+    # `has_scatter` via the `n_cpu_cc >= 2` fallback alone.
+    two_cpu = "HloModule m\nxla_ffi_python_cpu_callback\nxla_ffi_python_cpu_callback\n"
+    assert check_pooled_step_hlo(two_cpu) == (True, "ok")
+
 
 def test_check_pooled_step_hlo_requires_megakernel_call():
-    """Rule 4: HLO must contain the megakernel call (`min_cc` custom calls)."""
+    """Megakernel call check enforces `min_cc` calls, `decode_megakernel`, or
+    `pallas_call` + `_body`."""
     # Split (`min_cc=2`): scatter present with only 1 tpu_custom_call fails.
     single_cc = "HloModule m\ntpu_custom_call scatter_pool_states\n"
     ok_split, msg_split = check_pooled_step_hlo(single_cc)
@@ -209,6 +215,15 @@ def test_check_pooled_step_hlo_requires_megakernel_call():
     assert (
         "missing megakernel call in HLO (found 1 tpu_custom_call, need >=2)"
         in msg_split
+    )
+
+    # CPU-interpret split (`min_cc=2`): 1 CPU callback reports CPU callback count.
+    single_cpu_cc = "HloModule m\nxla_ffi_python_cpu_callback scatter_pool_states\n"
+    ok_cpu_s, msg_cpu_s = check_pooled_step_hlo(single_cpu_cc)
+    assert not ok_cpu_s
+    assert (
+        "missing megakernel call in HLO (found 1 xla_ffi_python_cpu_callback, need >=2)"
+        in msg_cpu_s
     )
 
     # Fused (`min_cc=1`): 0 custom calls and no decode_megakernel / pallas_call+_body.
@@ -225,7 +240,14 @@ def test_check_pooled_step_hlo_requires_megakernel_call():
     assert not ok_ns
     assert "need >=1" in msg_ns
 
-    # `pallas_call` without `_body` does not satisfy `has_mk`; with `_body` it does.
+    # Each `has_mk` fallback passes alone: `decode_megakernel`, `n_cpu_cc >= min_cc`,
+    # and `pallas_call` + `_body` (`pallas_call` without `_body` fails).
+    decode_only = "HloModule m\ndecode_megakernel\n"
+    assert check_pooled_step_hlo(decode_only, fused_pool_io=True) == (True, "ok")
+
+    cpu_fused_only = "HloModule m\nxla_ffi_python_cpu_callback\n"
+    assert check_pooled_step_hlo(cpu_fused_only, fused_pool_io=True) == (True, "ok")
+
     pallas_no_body = (
         'HloModule m\n%x = custom-call(), metadata={op_name="pallas_call"}\n'
     )
@@ -239,8 +261,7 @@ def test_check_pooled_step_hlo_requires_megakernel_call():
 
 
 def test_check_pooled_step_hlo_catches_full_pool_hbm_copies_and_respects_layout():
-    """Rule 5: Non-donated full-pool HBM `copy(` / `copy-start(` fail; small
-    staging slices `< min_pool_pages` pass; layout and shape overrides apply."""
+    """Full-pool HBM copy check catches `copy(` / `copy-start(` and respects layout."""
     head = "HloModule m\ntpu_custom_call tpu_custom_call scatter_pool_states\n"
 
     # Full-pool synchronous `copy(` (e.g. non-donated pool missing in-place alias).
@@ -296,7 +317,7 @@ def test_check_pooled_step_hlo_catches_full_pool_hbm_copies_and_respects_layout(
 
 
 def test_check_pooled_step_hlo_catches_vmem_s1_pool_copy():
-    """Rule 6: Full-pool copy into VMEM (`S(1)`) reports VMEM copy failure."""
+    """VMEM `S(1)` copy check catches full-pool copies into VMEM."""
     head = "HloModule m\ntpu_custom_call tpu_custom_call scatter_pool_states\n"
     vmem_copy = "%v = f8e4m3fn[64,2,64,4,128]{4,3,2,1,0:T(8,128)(4,1)S(1)} copy(%pool)"
     ok_v, msg_v = check_pooled_step_hlo(head + vmem_copy + "\n")

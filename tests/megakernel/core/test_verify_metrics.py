@@ -131,6 +131,14 @@ def test_err_metrics_exact_within_and_beyond_tolerance():
     assert ulp_z == 128
     assert cos_z == pytest.approx(0.0)
 
+    # Identical tiny-norm vectors (gn * rn << 1e-12) still report cos == 1.0.
+    tiny = np.array([1e-10, -2e-10, 3e-10], dtype=np.float32)
+    ab_t, rel_t, ulp_t, cos_t = err_metrics(tiny, tiny)
+    assert ab_t == 0.0
+    assert rel_t == 0.0
+    assert ulp_t == 0
+    assert cos_t == pytest.approx(1.0, abs=1e-6)
+
     # Large error beyond tolerance (opposite direction).
     ab_b, rel_b, ulp_b, cos_b = err_metrics(-ref_u, ref_u)
     assert ab_b == pytest.approx(4.0)
@@ -149,7 +157,7 @@ def test_err_metrics_nan_inf_finite_and_shape_mismatch():
     """`err_metrics`, `_allclose`, and `_check_finite` handle NaN, inf, and shapes."""
     ref = np.array([1.0, 2.0, 3.0], dtype=np.float32)
 
-    # NaN propagates into max_abs/max_rel/cos; ulp stays 0 since max_abs > 0 is False.
+    # NaN propagates into max_abs/max_rel/cos; finite-element ULP stays 0.
     got_nan = np.array([1.0, np.nan, 3.0], dtype=np.float32)
     ab_n, rel_n, ulp_n, cos_n = err_metrics(got_nan, ref)
     assert math.isnan(ab_n)
@@ -159,17 +167,39 @@ def test_err_metrics_nan_inf_finite_and_shape_mismatch():
     assert not _allclose(got_nan, ref, atol=1.0, rtol=1.0)
     assert not _check_finite(got_nan)
 
-    # Inf vs finite raises ValueError during ULP integer conversion (`inf / inf`).
+    # Inf vs finite returns non-finite metrics cleanly without raising, computing
+    # ULP over finite elements (0 when finite elements match, 1 when 1 ULP off).
     got_inf = np.array([1.0, np.inf, 3.0], dtype=np.float32)
-    with pytest.raises(ValueError, match="NaN"):
-        err_metrics(got_inf, ref)
+    ab_inf, rel_inf, ulp_inf, cos_inf = err_metrics(got_inf, ref)
+    assert math.isinf(ab_inf)
+    assert math.isinf(rel_inf)
+    assert ulp_inf == 0
+    assert math.isnan(cos_inf)
     assert not _allclose(got_inf, ref, atol=1.0, rtol=1.0)
     assert not _check_finite(got_inf)
 
-    # Matching infs yield NaN diff (`inf - inf`) and fail `_check_finite`.
+    got_inf_1ulp = np.array([1.0 + 1.0 / 128.0, np.inf, 3.0], dtype=np.float32)
+    ab_i1, rel_i1, ulp_i1, cos_i1 = err_metrics(got_inf_1ulp, ref)
+    assert math.isinf(ab_i1) and math.isinf(rel_i1) and ulp_i1 == 1
+    assert math.isnan(cos_i1)
+
+    # All-non-finite pair returns ulp == 0 cleanly.
+    ab_all, rel_all, ulp_all, cos_all = err_metrics(
+        np.array([np.inf], dtype=np.float32), np.array([1.0], dtype=np.float32)
+    )
+    assert math.isinf(ab_all) and math.isinf(rel_all) and ulp_all == 0
+    assert math.isnan(cos_all)
+
+    # Matching infs yield NaN diff (`inf - inf`), NaN cos, and fail `_check_finite`.
     ab_i, rel_i, ulp_i, cos_i = err_metrics(got_inf, got_inf)
     assert math.isnan(ab_i) and math.isnan(rel_i) and ulp_i == 0 and math.isnan(cos_i)
     assert not _check_finite(got_inf)
+
+    # Non-finite against zero norm still returns NaN cosine (not 0.0).
+    _, _, _, cos_zn = err_metrics(
+        np.zeros((2,), dtype=np.float32), np.array([np.nan, 0.0], dtype=np.float32)
+    )
+    assert math.isnan(cos_zn)
 
     # Non-floating dtypes are always treated as finite.
     assert _check_finite(np.array([0, 7, -3], dtype=np.int32))
@@ -300,6 +330,65 @@ def test_compare_state_dict_missing_extra_shape_and_modes():
         },
     )
     assert f_override == []
+
+    # `compare="cos"` fails on NaN or inf/inf (non-finite cos must never pass).
+    for label, g_nf, r_nf in (
+        (
+            "cos_nan",
+            np.array([1.0, np.nan], dtype=np.float32),
+            np.array([1.0, 2.0], dtype=np.float32),
+        ),
+        (
+            "cos_inf_inf",
+            np.array([1.0, np.inf], dtype=np.float32),
+            np.array([1.0, np.inf], dtype=np.float32),
+        ),
+    ):
+        m_nf: dict[str, Any] = {}
+        f_nf: list[str] = []
+        _compare_state_dict(
+            {"c": g_nf},
+            {"c": r_nf},
+            tol=DEFAULT_TOLERANCES,
+            is_approx=False,
+            tag=label,
+            m_out=m_nf,
+            failed=f_nf,
+            state_decls={"c": StateDecl("c", (2,), jnp.float32, compare="cos")},
+        )
+        assert f_nf == [f"{label} c non-finite"]
+        assert math.isnan(m_nf["c_min_cos"])
+
+    # Overflow (`inf`) in an earlier key records `non-finite` without aborting,
+    # so subsequent keys are still compared; matching `inf`/`inf` also fails.
+    m_ovf: dict[str, Any] = {}
+    f_ovf: list[str] = []
+    _compare_state_dict(
+        {
+            "first_inf": np.array([1.0, np.inf], dtype=np.float32),
+            "both_inf": np.array([1.0, np.inf], dtype=np.float32),
+            "later_ok": np.array([1.0, 2.0], dtype=np.float32),
+            "later_bad": np.array([1.0, 3.0], dtype=np.float32),
+        },
+        {
+            "first_inf": np.array([1.0, 2.0], dtype=np.float32),
+            "both_inf": np.array([1.0, np.inf], dtype=np.float32),
+            "later_ok": np.array([1.0, 2.0], dtype=np.float32),
+            "later_bad": np.array([1.0, 2.0], dtype=np.float32),
+        },
+        tol=DEFAULT_TOLERANCES,
+        is_approx=False,
+        tag="ovf",
+        m_out=m_ovf,
+        failed=f_ovf,
+    )
+    assert "ovf first_inf non-finite" in f_ovf
+    assert "ovf both_inf non-finite" in f_ovf
+    assert any("ovf later_bad abs=" in msg for msg in f_ovf)
+    assert len(f_ovf) == 3
+    assert math.isinf(m_ovf["first_inf_max_abs"])
+    assert m_ovf["later_ok_max_abs"] == 0.0
+    assert m_ovf["later_bad_max_abs"] == pytest.approx(1.0)
 
 
 def test_compare_state_dict_families_paged_kv_approx_and_decl_overrides():
@@ -483,10 +572,16 @@ def test_verification_report_aggregation_str_stat_result_and_safe_run():
     assert stat_chk.max_ulp_diff == 2
     assert stat_chk.details == {"T": 1}
 
-    # Empty report passes.
+    # Empty and non-empty all-passing reports pass with `allow_skipped=False`.
     empty_rep = VerificationReport("empty_model", geometry=None, checks=())
     assert empty_rep.passed
     empty_rep.assert_passed(allow_skipped=False)
+
+    rep_all_pass = VerificationReport(
+        "synth_m", geometry=SimpleNamespace(L=2), checks=(default_chk, stat_chk)
+    )
+    assert rep_all_pass.passed
+    rep_all_pass.assert_passed(allow_skipped=False)
 
     # Passed + skipped report passes iff allow_skipped=True.
     skip_chk = CheckResult("hf_parity", "skipped", reason="no transformers")
