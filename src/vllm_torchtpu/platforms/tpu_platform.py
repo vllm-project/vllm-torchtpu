@@ -1521,12 +1521,6 @@ class TpuPlatform(Platform):
             and transfer_config.kv_connector == "DecodeBenchConnector"
         )
         if is_hybrid and cache_config.enable_prefix_caching and not is_decode_bench:
-            if cache_config.mamba_cache_mode != "align":
-                raise NotImplementedError(
-                    "Prefix caching on hybrid Mamba models requires "
-                    "mamba_cache_mode='align' (got "
-                    f"{cache_config.mamba_cache_mode!r})."
-                )
             if not unified_kv_layout_enabled(vllm_config):
                 # Seed copies live on the pooled path only, so the per-layer
                 # layout restores no Mamba state on a prefix-cache hit and

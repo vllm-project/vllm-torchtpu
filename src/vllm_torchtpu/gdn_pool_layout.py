@@ -217,7 +217,7 @@ def prefill_checkpoint_enabled(vllm_config: VllmConfig) -> bool:
     cache = vllm_config.cache_config
     parallel = vllm_config.parallel_config
     if (
-        cache.mamba_cache_mode != "align"
+        not cache.enable_prefix_caching
         or parallel.decode_context_parallel_size != 1
         or not unified_kv_layout_enabled_for_architecture(
             vllm_config.model_config.architecture

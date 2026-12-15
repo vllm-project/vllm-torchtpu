@@ -593,7 +593,7 @@ def compute_tpu_compilation_hash(
         "ep_device_placement": ep_device_placement_key(),
         # The GDN op traces with prefill checkpoint operands or with constant
         # None inputs depending on this gate. Its inputs (prefix_match_unit,
-        # mamba_cache_mode, the PCP and DCP sizes, TPU_GDN_PREFILL_CHECKPOINT)
+        # enable_prefix_caching, the PCP and DCP sizes, TPU_GDN_PREFILL_CHECKPOINT)
         # are hashed only through the outcome, so changing one of them without
         # flipping the gate keeps the cache.
         "gdn_prefill_checkpoint": prefill_checkpoint_enabled(vllm_config),

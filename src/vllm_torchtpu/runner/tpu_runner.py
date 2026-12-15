@@ -2429,13 +2429,12 @@ class TPUModelRunner(GPUModelRunner):
         """Map each mamba kv-cache group to the raw pool buffers hosting its
         layers, for the per-step state-block seed copies.
 
-        Seed copies only exist in mamba align mode, where the state block
-        follows the request's last token through the block table. In any
-        other mode each request keeps one fixed state block for its whole
-        lifetime, so the plan stays empty and the per-step collector is a
-        no-op.
+        Seed copies only exist with prefix caching, where the state block
+        follows the request's last token through the block table. Without it
+        each request keeps one fixed state block for its whole lifetime, so
+        the plan stays empty and the per-step collector is a no-op.
         """
-        if self.cache_config.mamba_cache_mode != "align":
+        if not self.cache_config.enable_prefix_caching:
             self._mamba_copy_plan = []
             self._mamba_state_block_size = None
             return
@@ -7981,7 +7980,7 @@ class TPUModelRunner(GPUModelRunner):
         block_aligned = (
             self.kv_cache_config is not None
             and self.kv_cache_config.has_mamba_layers
-            and self.cache_config.mamba_cache_mode == "align"
+            and self.cache_config.enable_prefix_caching
         )
         granularity = chunk_granularity(
             self.cache_config.block_size, self.max_num_tokens, block_aligned

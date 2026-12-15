@@ -208,13 +208,11 @@ def _ineligible_reason(
             "it applies to GDN, KDA, and Mamba-2/Mamba-3 layers only, "
             f"not {spec.mamba_type.name}"
         )
-    # The spec's own mamba_cache_mode is copied from this config. The mode
-    # tracks prefix caching: vLLM sets "align" for hybrid models whenever
-    # caching is on and "none" when it is off (MambaModelConfig), and
-    # TpuPlatform rejects caching on hybrid models off the unified pool.
-    mode = vllm_config.cache_config.mamba_cache_mode
-    if mode != "none":
-        return f"mamba cache mode is {mode!r}, not 'none' (prefix caching)"
+    # Prefix caching keeps Mamba state in scheduler blocks: vLLM caches it
+    # whenever enable_prefix_caching is on, and TpuPlatform rejects caching on
+    # hybrid models off the unified pool.
+    if vllm_config.cache_config.enable_prefix_caching:
+        return "prefix caching is on"
     if vllm_config.speculative_config is not None:
         return "speculative decoding is on"
     if vllm_config.kv_transfer_config is not None:
