@@ -454,6 +454,19 @@ def test_ngram_context_reads_device_verified_tokens():
         assert merged[0].tolist() == expected
         assert merged[1].tolist() == [2, 3]  # no previous record: host value
 
+    # The previous chunk was longer than its record (a prefill chunk records
+    # only spec_window tokens, ``fused_step_inputs`` clamps the length): the
+    # record holds positions 10..13 only, so positions past 13 keep the host
+    # value instead of reading the last recorded token.
+    for context, host, expected in [
+        (15, [7, 7], [53, 7]),  # position 13 recorded, 14 not
+        (20, [7, 7], [7, 7]),  # positions 18, 19: past the record
+    ]:
+        merged = merge_recent_ngram_context(
+            torch.tensor([host]), recent, torch.tensor([1]), torch.tensor([context])
+        )
+        assert merged[0].tolist() == expected
+
 
 @pytest.mark.usefixtures("cpu_vllm_config")
 def test_draft_loads_every_checkpoint_mtp_tensor(monkeypatch):
