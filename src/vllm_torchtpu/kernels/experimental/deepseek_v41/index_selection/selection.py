@@ -227,8 +227,9 @@ def select_topk_indices(
         publish_block = (
             maxima_block if (publish and not resident) else (selection_block or 1)
         )
-        skip_short_in_kernel = selection_block is not None and (
-            not publish or (topk + publish_block - 1) // publish_block <= publish
+        skip_short_in_kernel = (
+            selection_block is not None
+            and block_topk.can_skip_short_rows(topk, publish_block, publish)
         )
 
         def score(start, rows, group=None):

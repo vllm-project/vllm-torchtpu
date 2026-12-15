@@ -865,7 +865,7 @@ def fp8_paged_mqa_logits(
     )
     start = jnp.int32(query_start)
     smem = (query_start_loc, context_lens, start, valid_pages)
-    depth = issue_depth or 8
+    depth = issue_depth or config.issue_depth
     tiling = replace(config, key_tile=key_tile, query_tile=tile, issue_depth=depth)
     static = (
         tiling,
