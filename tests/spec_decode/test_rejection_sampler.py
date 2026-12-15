@@ -1256,12 +1256,15 @@ def test_synthetic_full_verify_sampler_matches_one_row(monkeypatch, seed):
 
 
 def test_synthetic_full_verify_sampler_computes_all_rows(monkeypatch):
-    """Off by default; on, the full sampler runs _target_probs on all
-    verify rows (the shortcut ran vocab-wide work on one row per request)."""
+    """On by default (this tree); on, the full sampler runs _target_probs on
+    all verify rows (the shortcut ran vocab-wide work on one row per
+    request)."""
     from vllm_torchtpu import envs
     from vllm_torchtpu.layers.adapter.sample import rejection_sampler as rs
 
     monkeypatch.delenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", raising=False)
+    assert envs.TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER is True
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "0")
     assert envs.TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER is False
     monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
     assert envs.TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER is True
