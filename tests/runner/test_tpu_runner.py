@@ -3861,6 +3861,11 @@ def test_upload_unless_unchanged_can_copy_synchronously():
         runner, "k", host, non_blocking=False
     )
     assert again is dev and host.to.call_count == 1
+    # The same values under another extra key upload again.
+    TPUModelRunner._upload_unless_unchanged(
+        runner, "k", host, non_blocking=False, extra_key=b"\x00"
+    )
+    assert host.to.call_count == 2
 
 
 def test_relayout_tables_reaches_the_draft_model(monkeypatch):
