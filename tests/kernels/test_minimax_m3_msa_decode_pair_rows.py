@@ -309,13 +309,14 @@ def test_pair_tail_unsorted_same_bits(served):
 
 
 def test_decode_heads_per_step_policy():
-    """A sorted one-call decode call takes the fewest KV heads a grid step
-    whose tiles fill whole sets of `_DECODE_TILES_PER_BODY`."""
+    """Heads of up to 4 tiles keep one KV head a grid step; of 5-8 the most
+    heads whose tiles fit `DECODE_TILES_PER_STEP`; larger heads the fewest
+    whose tiles fill whole sets."""
     hps = msa_attention_lse.decode_heads_per_step
-    assert [hps(t, 4) for t in (2, 4, 6, 8, 12, 16, 20, 28, 64)] == [
-        4, 2, 4, 1, 2, 1, 2, 2, 1
+    assert [hps(t, 4) for t in (2, 4, 6, 8, 12, 16, 20, 24, 28, 32, 36, 64)] == [
+        1, 1, 4, 4, 2, 1, 2, 1, 2, 1, 1, 1
     ]
-    assert hps(6, 2) == 1  # 12 tiles: no whole set within 2 heads
+    assert hps(6, 2) == 2
 
 
 def _run_one_call(served, args, reqs, rows, ids, **patch):
@@ -340,7 +341,7 @@ def _run_one_call(served, args, reqs, rows, ids, **patch):
 
 
 @pytest.mark.parametrize("ids", [False, True])
-@pytest.mark.parametrize("reqs", [2, 4, 6, 12])
+@pytest.mark.parametrize("reqs", [6, 8, 12])
 def test_heads_per_step_same_bits(served, reqs, ids):
     """Paired one-call calls whose KV head's tiles leave a set short take
     several heads' tiles a grid step (`decode_heads_per_step`; 4 KV heads at
@@ -370,7 +371,7 @@ def test_heads_per_step_needs_sorted_work_list(served):
     """Without the work-list kernel (unsorted sets) a paired one-call call
     keeps one KV head a grid step."""
     served.delenv(msa_attention_lse.WORK_LIST_KERNEL_ENV)
-    args = _inputs(np.random.default_rng(4), 4, 16, 4, 512, 10)
+    args = _inputs(np.random.default_rng(4), 4, 16, 6, 512, 10)
     steps = []
     orig = msa_attention_lse._attention_call
 
@@ -380,8 +381,8 @@ def test_heads_per_step_needs_sorted_work_list(served):
 
     served.setattr(msa_attention_lse, "_attention_call", spy)
     ref = _run(args, 16, served, "")
-    got = _run_one_call(served, args, 4, 512, False)
-    assert steps[-1] == 4, steps
+    got = _run_one_call(served, args, 6, 512, False)
+    assert steps[-1] == 6, steps
     _same(ref, got)
 
 
