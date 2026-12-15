@@ -47,6 +47,7 @@ def test_substitution_disabled_by_default():
     """When _fast_token_substitution is False, calls _substitute_placeholder_token."""
     runner = SimpleNamespace(
         _fast_token_substitution=False,
+        _subst_index_upload=None,
         device=torch.device("cpu"),
         _pre_async_results=SimpleNamespace(
             next_tokens_tpu=torch.tensor([101, 102, 103, 104], dtype=torch.int64)
@@ -71,6 +72,7 @@ def test_substitution_enabled_fast_path():
     """When _fast_token_substitution is True, direct slicing bypasses kernel."""
     runner = SimpleNamespace(
         _fast_token_substitution=True,
+        _subst_index_upload=None,
         device=torch.device("cpu"),
         _pre_async_results=SimpleNamespace(
             next_tokens_tpu=torch.tensor([201, 202, 203, 204], dtype=torch.int64)
@@ -109,3 +111,33 @@ def test_substitute_placeholder_token_rejects_mismatched_lengths():
             torch.zeros(4, dtype=torch.int32),
             torch.zeros(2, dtype=torch.int32),
         )
+
+
+def test_unchanged_substitution_indices_upload_once():
+    """Steady decode repeats the index arrays; only a change uploads again."""
+    runner = SimpleNamespace(
+        _fast_token_substitution=False,
+        _subst_index_upload=None,
+        device=torch.device("cpu"),
+        _pre_async_results=SimpleNamespace(
+            next_tokens_tpu=torch.tensor([[11], [12], [13]], dtype=torch.int64)
+        ),
+    )
+    cur = np.array([0, 1], dtype=np.int32)
+    pre = np.array([0, 1], dtype=np.int32)
+
+    def substitute(cur_pre):
+        input_ids = torch.full((4,), -1, dtype=torch.int32)
+        return TPUModelRunner._apply_async_token_substitution(
+            runner, input_ids, *cur_pre
+        ), runner._subst_index_upload[1]
+
+    with torch.compiler.set_stance("force_eager"):
+        out, first = substitute((cur, pre))
+        assert out.tolist() == [11, 12, -1, -1]
+        out, again = substitute((cur.copy(), pre.copy()))
+        assert out.tolist() == [11, 12, -1, -1]
+        assert all(a is b for a, b in zip(first, again))
+        out, changed = substitute((cur, np.array([2, 0], dtype=np.int32)))
+        assert out.tolist() == [13, 11, -1, -1]
+        assert not any(a is b for a, b in zip(first, changed))
