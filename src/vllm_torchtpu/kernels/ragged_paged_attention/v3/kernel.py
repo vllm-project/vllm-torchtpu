@@ -1190,7 +1190,9 @@ def _ragged_paged_attention_kernel_loop(
         # needs no mask there as long as the buffer holds finite values. Zero the
         # buffers once: after that, anything past kv_len in a block is KV fetched
         # (from within some row's kv_len) or a new token copied earlier in this
-        # call, finite whenever the KV cache is.
+        # call, finite whenever the KV cache is. A non-finite value in one row's
+        # KV (which already makes that row's output non-finite) can therefore
+        # reach the other rows of the call: 0 * NaN is NaN.
         rows = bkv_sz * bkv_stride
         zero_rows = math.gcd(rows, 512)
         for i in range(num_bkv_bufs):
