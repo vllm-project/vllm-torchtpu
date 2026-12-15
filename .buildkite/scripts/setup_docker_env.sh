@@ -97,7 +97,7 @@ fi
 # which (the commits matching) is this checkout's pin. A build asking for
 # another vLLM (VLLM_COMMIT_HASH_OVERRIDE) would test the pinned one, and the
 # wheel build and the verified-commit report would credit it to the other.
-# Checked on every target, so a -prod or -omni build stops here too.
+# Checked on every target, so a -prod build stops here too.
 if [[ -n "${BASE_IMAGE_OVERRIDE:-}" ]]; then
   PINNED_VLLM="$(python3 "${SCRIPT_DIR}/bootstrap.py" vllm-pin)" || {
     echo "[FATAL] Could not read the pinned vLLM from pyproject.toml." >&2
@@ -186,8 +186,7 @@ esac
 # org.opencontainers.image.revision label (release/lib.sh image_revision_label)
 # must equal BUILDKITE_COMMIT, or the build fails before anything is built. A
 # tag is pinned to its digest first, so every step of the build tests the same
-# base. The -prod and -omni images (a NIGHTLY=1 canary builds -prod) stay
-# per-commit.
+# base. The -prod image (a NIGHTLY=1 canary builds it) stays per-commit.
 if [[ -n "${BASE_IMAGE_OVERRIDE:-}" && -z "${IMAGE_SUFFIX}" ]]; then
   # Resolve the digest even for a digest reference, so a missing image fails
   # here rather than in the delta build.
