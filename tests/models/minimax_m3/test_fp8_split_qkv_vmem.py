@@ -166,6 +166,38 @@ def test_planned_split_dispatch(monkeypatch, plan, rows, k, n, want):
     assert took == [want] and out.shape == (rows, n)
 
 
+@pytest.mark.parametrize(
+    "rows,n,stream,want",
+    [
+        (64, 2688, True, "split_dot_streamed"),  # a group-KV qkv_proj
+        (64, 2688, False, "xla"),  # unmarked: as before
+        (48, 2688, True, "split_dot"),  # the whole weight fits
+        (32, 2688, True, "xla"),  # outside the plan
+    ],
+)
+def test_planned_split_dispatch_streams_marked_wide_weights(
+    monkeypatch, rows, n, stream, want
+):
+    """A marked linear (`quant.STREAM_WIDE_ATTR`) whose weight does not fit
+    takes the streamed split dot in its planned buckets."""
+    from vllm_torchtpu.models.minimax_m3 import quant
+
+    took = []
+    monkeypatch.setattr(
+        quant, "split_e4m3_dot_matmul",
+        lambda x, w, s, dot: took.append(dot.__name__) or jnp.zeros((rows, n), x.dtype),
+    )
+    monkeypatch.setattr(
+        quant, "split_e4m3_matmul",
+        lambda x, w, s, bf16: took.append("xla") or jnp.zeros((rows, n), x.dtype),
+    )
+    x = jnp.zeros((rows, 6144), jnp.bfloat16)
+    w = jnp.zeros((6144, n), jnp.float8_e4m3fn)
+    s = jnp.ones((n,), jnp.bfloat16)
+    out = quant._planned_split_matmul(x, w, s, "48-96", False, stream)
+    assert took == [want] and out.shape == (rows, n)
+
+
 def _tpu7x_topology():
     from jax.experimental import topologies
 

@@ -54,7 +54,11 @@ from vllm_torchtpu.models.minimax_m3.ops.msa import (
 )
 from vllm_torchtpu.models.minimax_m3 import norm_hoist
 from vllm_torchtpu.models.minimax_m3.ops.qk_norm_rope import get_qk_norm_rope_op
-from vllm_torchtpu.models.minimax_m3.quant import MiniMaxM3Mxfp8LinearMethod, NormedRows
+from vllm_torchtpu.models.minimax_m3.quant import (
+    STREAM_WIDE_ATTR,
+    MiniMaxM3Mxfp8LinearMethod,
+    NormedRows,
+)
 
 logger = init_logger(__name__)
 
@@ -354,6 +358,10 @@ class MinimaxM3GroupKVQKVParallelLinear(MinimaxM3QKVParallelLinearWithIndexer):
             quant_config=quant_config,
             prefix=prefix,
         )
+        # Its weight passes the VMEM split dot's limit at buckets the one-head
+        # weight fits (2688 columns at TP8 / DCP8: 64 and 96 rows): the dot
+        # streams it in column blocks rather than falling back to XLA.
+        self.__dict__[STREAM_WIDE_ATTR] = True
 
 
 class MiniMaxM3SparseAttention(nn.Module):

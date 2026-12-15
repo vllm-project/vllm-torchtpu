@@ -91,6 +91,62 @@ def split_dot(x: jax.Array, s: jax.Array, w: jax.Array) -> jax.Array:
     )(x, s.reshape(rows), w)
 
 
+# `split_dot_streamed`: column blocks of at most this many columns, each
+# copied in while the previous one contracts.
+_STREAM_MAX_COLS = 1024
+
+
+def stream_cols(n: int) -> int | None:
+    """The widest multiple of 128 lanes, at most `_STREAM_MAX_COLS`, that
+    divides ``n`` into at least two column blocks; None when none does."""
+    widths = [
+        w for w in range(128, min(n // 2, _STREAM_MAX_COLS) + 1, 128) if n % w == 0
+    ]
+    return widths[-1] if widths else None
+
+
+def _stream_scoped_bytes(rows: int, k: int, cols: int, out_bytes: int) -> int:
+    """VMEM of a streamed call: its buffers, each double-buffered: the bf16
+    rows, a weight block and an output block of `out_bytes` per element."""
+    return (
+        2 * rows * k * 2 + 2 * k * cols + 2 * rows * cols * out_bytes + _SCOPED_MARGIN
+    )
+
+
+def split_dot_streamed_applies(rows: int, k: int, n: int) -> bool:
+    """Whether `split_dot_streamed` takes ``rows`` rows of ``k`` and an e4m3
+    ``[k, n]`` weight: column blocks tile it and its buffers fit
+    `MAX_VMEM_LIMIT`."""
+    cols = stream_cols(n)
+    return bool(cols) and _stream_scoped_bytes(rows, k, cols, 2 * 4) <= MAX_VMEM_LIMIT
+
+
+@jax.jit
+def split_dot_streamed(x: jax.Array, s: jax.Array, w: jax.Array) -> jax.Array:
+    """`split_dot` with the weight left in HBM and streamed through VMEM in
+    `stream_cols` column blocks (a grid over them, double-buffered), for a
+    weight too wide to stage whole: the same f32 product, block by block."""
+    rows, k = x.shape
+    n = w.shape[1]
+    cols = stream_cols(n)
+    return pl.pallas_call(
+        _kernel,
+        grid=(n // cols,),
+        in_specs=[
+            pl.BlockSpec((rows, k), lambda j: (0, 0)),
+            pl.BlockSpec((rows,), lambda j: (0,)),
+            pl.BlockSpec((k, cols), lambda j: (0, j)),
+        ],
+        out_specs=pl.BlockSpec((2 * rows, cols), lambda j: (0, j)),
+        out_shape=jax.ShapeDtypeStruct((2 * rows, n), jnp.float32),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=_stream_scoped_bytes(rows, k, cols, 2 * 4),
+        ),
+        name="minimax_m3_split_e4m3_dot_streamed",
+    )(x, s.reshape(rows), w)
+
+
 # `widen_matmul` widens and contracts the weight this many columns at a time;
 # a width past the last whole block ends with one block of a multiple of the
 # lanes (TP8 qkv_proj with TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ: 1920 columns).
