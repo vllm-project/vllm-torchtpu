@@ -175,12 +175,14 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE: str = "ag"
     TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS: int = 0
+    TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_MODE: str = "f32"
     TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS: int = 2
     TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE: str = "bf16"
+    TPU_MINIMAX_M3_TP_AR_SMALL_PATH: str = ""
     TPU_MOE_TC_COMBINE: bool = False
     TPU_MOE_PAIR_COMBINE: bool = False
     TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: int = 0
@@ -1786,6 +1788,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS", 0
     ),
+    # The flat Pallas all-reduce kernel carries a cost estimate (the
+    # two-level kernel's fitted duration) on calls of at least this many
+    # rows, so XLA's memory-space assignment can start a weight prefetch
+    # across it (at 24 decode rows the next layer's QKV weight copy otherwise
+    # runs exposed). A scheduling hint only: same kernel, same bits. 0 = off
+    # (default).
+    "TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS": env_int(
+        "TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS", 0
+    ),
     # Which legs of that kernel are two-level. "ag" (default): only the
     # all-gather (each reduced chunk crosses ICI once per chip, the sibling
     # core gets a forwarded copy); the reduce-scatter is the flat kernel's,
@@ -1856,6 +1867,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # AR + norm kernels keep the unfused math. "bf16" (default): off.
     "TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE": env_with_choices(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE", "bf16", ["bf16", "e4m3", "e4m3rs"]
+    ),
+    # Latency-bound Pallas TP all-reduces of at most 64 rows
+    # (pallas_all_reduce.SMALL_AR_MAX_ROWS) run the two-level kernel
+    # (kernels/collectives/tp_all_reduce_hier.py, mode full: d2d + one-shot
+    # 4-chip legs, 4 DMA stages against the recursive-halving kernel's 6),
+    # ahead of the RH / flat / psum dispatch and the byte cap, on the target
+    # and the draft op; buckets qar or qdq take keep them. "hier": on, bf16
+    # pair sums (a bf16 tree reduction, the bits of
+    # TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE=full). "" or "off" (default): off.
+    "TPU_MINIMAX_M3_TP_AR_SMALL_PATH": env_with_choices(
+        "TPU_MINIMAX_M3_TP_AR_SMALL_PATH", "", ["", "off", "hier"]
     ),
     # Expert-parallel MoE combine of large batches on the TensorCore
     # (kernels/megablox/tc_combine.py) instead of the SparseCore

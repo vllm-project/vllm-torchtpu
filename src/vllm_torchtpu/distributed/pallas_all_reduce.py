@@ -130,14 +130,22 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
           hier_tab: np.ndarray | None = None, hier_mode: str = "ag",
           hier_min_rows: int = 0, rh_tab: np.ndarray | None = None,
           rh_min_rows: int = 0, rh_mode: str = "f32", rh_parts: int = 2,
-          rh_max_rows: int = 0, estimate: bool = False, rh_estimate: bool = False):
+          rh_max_rows: int = 0, estimate: bool = False, rh_estimate: bool = False,
+          small_tab: np.ndarray | None = None, small_mode: str | None = None):
     """``estimate``: the flat and RH kernel calls state their duration to XLA
     (`kernel.cost_estimate`; the two-level kernel always does).
     ``rh_estimate``: the RH kernel calls only, in every RH mode
-    (TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE)."""
+    (TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE).
+    ``small_tab`` / ``small_mode``: the small path (`small_ar_mode`)."""
 
     def body(x, rank):
         rows, hidden = x.shape
+        if (small_tab is not None and small_mode is not None
+                and rows <= SMALL_AR_MAX_ROWS and hier_ar.supported(rows, hidden)
+                and not (0 < qdq_min_rows <= rows) and not (0 < qar_min_rows <= rows)):
+            # TPU_MINIMAX_M3_TP_AR_SMALL_PATH: the latency-bound buckets on
+            # the two-level kernel.
+            return hier_ar.all_reduce(x, rank, small_tab, 8, small_mode)
         rh_min = rh_min_rows if rh_tab is not None else 0
         # Static per bucket: decided at trace time inside the op. Buckets the
         # int8 RH modes take above the byte cap (rh_max_rows) go before qar.
@@ -170,7 +178,11 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
                     and hier_applies_ar(rows, hidden, n, hier_rows, direct_rows)):
                 out = hier_ar.all_reduce(x, rank, hier_tab, direct_rows, hier_mode)
             else:
-                out = kernel.all_reduce(x, rank, n, direct_rows, estimate)
+                # TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS: the estimate on
+                # flat calls of at least that many rows too.
+                cost_min_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS, 0)
+                out = kernel.all_reduce(x, rank, n, direct_rows,
+                                        estimate or 0 < cost_min_rows <= rows)
         else:
             out = lax.psum(x, axis)
         return _qdq(out) if qdq else out
@@ -209,6 +221,38 @@ def _rh_bf16_cap() -> int:
     """The most rows mode bf16 takes above the byte cap: RH_EXT_BF16_MAX_ROWS,
     or TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS above it."""
     return max(RH_EXT_BF16_MAX_ROWS, _rh_bf16_rows())
+
+
+# TPU_MINIMAX_M3_TP_AR_SMALL_PATH: the two-level kernel (tp_all_reduce_hier)
+# on the latency-bound buckets of at most SMALL_AR_MAX_ROWS rows.
+SMALL_AR_PATHS = ("off", "hier")
+SMALL_AR_MAX_ROWS = 64
+# Set by `arm` once the base op passed its self-tests; ops built after it
+# (the serving op, the draft op) take the small path.
+_SMALL_AR_ARMED = False
+
+
+def small_ar_path() -> str:
+    """TPU_MINIMAX_M3_TP_AR_SMALL_PATH ("" reads as "off")."""
+    return envs.TPU_MINIMAX_M3_TP_AR_SMALL_PATH or "off"
+
+
+def small_ar_mode(rh_mode: str) -> str | None:
+    """tp_all_reduce_hier mode of the small path for an op whose RH mode is
+    rh_mode, or None (off). "hier": mode full (bf16 pair sums) on every op."""
+    del rh_mode  # every op takes mode full
+    return None if small_ar_path() == "off" else "full"
+
+
+def _small_table(mesh) -> np.ndarray | None:
+    """tp_all_reduce_hier's layout table for the small path once armed, else None."""
+    if not _SMALL_AR_ARMED or small_ar_path() == "off" or int(mesh.size) != 8:
+        return None
+    try:
+        return hier_ar.layout_table(_qar_devices(mesh))
+    except ValueError as e:
+        logger.warning("small all-reduce path: not armed: %s", e)
+        return None
 
 
 def _rh_max_rows(rh_mode: str) -> int:
@@ -389,7 +433,8 @@ def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
                  rh_mode or target_rh_mode(),
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
                  _rh_max_rows(rh_mode or target_rh_mode()),
-                 estimate, _rh_estimate(rh_tab))
+                 estimate, _rh_estimate(rh_tab),
+                 _small_table(mesh), small_ar_mode(rh_mode or target_rh_mode()))
 
 
 def _rh_estimate(rh_tab: np.ndarray | None) -> bool:
@@ -433,6 +478,7 @@ def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
         + (f"_rh_{rh_mode}" if rh_tab is not None else "")
         + ("_est" if estimate else "")
         + ("_rhest" if _rh_estimate(rh_tab) and not estimate else "")
+        + (f"_small_{small_ar_mode(rh_mode)}" if _small_table(mesh) is not None else "")
         + tag,
         fn,
         mesh=mesh,
@@ -847,7 +893,8 @@ def collective_flags(libtpu_args: str) -> dict[str, str]:
 def arm(hidden: int, device: torch.device) -> bool:
     """Route the TP group's small bf16 all-reduces through the kernel; returns
     whether it armed. Collective over the TP group."""
-    global _ARMED
+    global _ARMED, _SMALL_AR_ARMED
+    _SMALL_AR_ARMED = False
     max_bytes = min(envs.TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES, kernel.MAX_VIEW_BYTES)
     tp = parallel_state.get_tp_group()
     if max_bytes <= 0 or tp.world_size == 1:
@@ -865,6 +912,13 @@ def arm(hidden: int, device: torch.device) -> bool:
     rank_ordered = all(s["mesh_index"] == i for i, s in enumerate(seen))
     n = int(mesh.size)
     direct_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS, 0)
+    cost_min_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS, 0)
+    if cost_min_rows > 0:
+        logger.info(
+            "tp_all_reduce: TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS=%d: cost model ON"
+            " for flat Pallas all-reduces of >= %d rows within byte cap",
+            cost_min_rows, cost_min_rows,
+        )
     hier_tab = _hier_table(mesh, n, hidden)
     rh_tab = _rh_table(mesh, n)
     op_args = (mesh, max_bytes, direct_rows, 0, 0, hier_tab, rh_tab)
@@ -963,6 +1017,24 @@ def arm(hidden: int, device: torch.device) -> bool:
                             or max(r["rel"] for r in seen) >= ext_bound):
                         raise RuntimeError(
                             f"tp_all_reduce_rh: 32-row-group self-test failed: {seen}")
+    if small_ar_path() != "off":
+        _SMALL_AR_ARMED = True
+        if _small_table(mesh) is None:
+            _SMALL_AR_ARMED = False
+        else:
+            op = _make_op(*op_args)
+            for test_rows in (8, SMALL_AR_MAX_ROWS):
+                seen = _gather(_qar_selftest(op, rank, n, hidden, device, test_rows))
+                if (len({r["digest"] for r in seen}) != 1
+                        or max(r["rel"] for r in seen) >= 0.01):
+                    raise RuntimeError(
+                        f"small all-reduce path: self-test failed: {seen}")
+            logger.warning(
+                "tp_all_reduce: small path (tp_all_reduce_hier mode %s) on"
+                " all-reduces of <= %d rows (TPU_MINIMAX_M3_TP_AR_SMALL_PATH=%s);"
+                " self-test passed: rel %s",
+                small_ar_mode(target_rh_mode()), SMALL_AR_MAX_ROWS, small_ar_path(),
+                [round(r["rel"], 5) for r in seen])
     qar_min_rows = envs.TPU_TP_QAR_MIN_TOKENS
     if qar_min_rows > 0:
         op_args = (mesh, max_bytes, direct_rows, _qdq_min_rows(), qar_min_rows,

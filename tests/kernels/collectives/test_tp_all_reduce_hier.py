@@ -215,6 +215,91 @@ def test_size_routing(monkeypatch, rows, hier_rows, direct_rows, want, min_rows)
     assert calls == [want]
 
 
+def _route_calls(monkeypatch, par):
+    calls = []
+    monkeypatch.setattr(par.kernel, "all_reduce",
+                        lambda x, r, n, d=0, e=False: calls.append("pallas") or x)
+    monkeypatch.setattr(par.hier_ar, "all_reduce",
+                        lambda x, r, t, d=0, m="ag": calls.append(f"hier:{m}:{d}") or x)
+    monkeypatch.setattr(par.rh_ar, "all_reduce",
+                        lambda x, *a, **k: calls.append("rh") or x)
+    monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append("psum") or x)
+    return calls
+
+
+# The decode leg's env: byte cap 48 rows of 6144, HIER_ROWS=64, HIER_MIN_ROWS=8,
+# HIER_MODE=full, DIRECT_ROWS=16, RH from 64 rows.
+_D_ENV = dict(direct_rows=16, hier_rows=64, hier_mode="full", hier_min_rows=8,
+              rh_min_rows=64, rh_mode="bf16")
+
+
+@pytest.mark.parametrize("rows,want_off,want_on", [
+    (8, "hier:full:16", "hier:full:8"),
+    (24, "hier:full:16", "hier:full:8"),
+    (48, "hier:full:16", "hier:full:8"),
+    (56, "psum", "hier:full:8"),
+    (64, "rh", "hier:full:8"),
+    (72, "rh", "rh"),
+    (128, "rh", "rh"),
+])
+def test_small_path_routing(monkeypatch, rows, want_off, want_on):
+    """TPU_MINIMAX_M3_TP_AR_SMALL_PATH: buckets of <= SMALL_AR_MAX_ROWS rows
+    take the two-level kernel (mode full, direct layout) ahead of the RH /
+    flat / psum dispatch and the byte cap; larger ones are unchanged."""
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    tab = hier.layout_table(_devices(range(N)))
+    for small_tab, small_mode, want in ((None, None, want_off), (tab, "full", want_on)):
+        calls = _route_calls(monkeypatch, par)
+        body = par._body(N, 589824, "x", hier_tab=tab, rh_tab=tab, small_tab=small_tab,
+                         small_mode=small_mode, **_D_ENV)
+        body(np.zeros((rows, 6144), np.float32), None)
+        assert calls == [want], (small_mode, rows)
+
+
+def test_small_path_skips_qar_buckets(monkeypatch):
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    tab = hier.layout_table(_devices(range(N)))
+    calls = _route_calls(monkeypatch, par)
+    monkeypatch.setattr(par.qar, "all_reduce_v2",
+                        lambda x, r, t: calls.append("qar") or x)
+    body = par._body(N, 589824, "x", qar_min_rows=32, qar_tab=object(),
+                     small_tab=tab, small_mode="full")
+    for rows in (24, 32):
+        body(np.zeros((rows, 6144), np.float32), None)
+    assert calls == ["hier:full:8", "qar"]
+
+
+def test_small_path_env(monkeypatch):
+    """Default off ("" or "off"); "hier" is mode full on every op (the target
+    with an e4m3 RH wire and the bf16 draft); other values are refused."""
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    monkeypatch.delenv("TPU_MINIMAX_M3_TP_AR_SMALL_PATH", raising=False)
+    assert par.small_ar_path() == "off" and par.small_ar_mode("e4m3") is None
+    monkeypatch.setenv("TPU_MINIMAX_M3_TP_AR_SMALL_PATH", "")
+    assert par.small_ar_path() == "off" and par.small_ar_mode("bf16") is None
+    monkeypatch.setenv("TPU_MINIMAX_M3_TP_AR_SMALL_PATH", "hier")
+    assert par.small_ar_mode("e4m3") == "full"
+    assert par.small_ar_mode(par.draft_rh_mode("e4m3")) == "full"
+    # Armed only by `arm` (after the base op's self-tests).
+    monkeypatch.setattr(par, "_SMALL_AR_ARMED", False)
+    assert par._small_table(None) is None
+    monkeypatch.setenv("TPU_MINIMAX_M3_TP_AR_SMALL_PATH", "hier_e4m3")
+    with pytest.raises(ValueError):
+        par.small_ar_path()
+
+
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("rows", [8, 24, 48])
+def test_small_path_direct_layout_bits(interpret, order, rows):
+    """The small path's direct layout (direct_rows=8) gives mode full's bits
+    on the [16, w] view (the layout HIER_MIN_ROWS=8 with DIRECT_ROWS=16 runs
+    at 8, 24 and 40 rows): each element is summed in the same order."""
+    parts = _random_parts(rows, 6144, seed=rows + 7)
+    want = _run(parts, order, 0, "full")
+    got = _run(parts, order, 8, "full")
+    np.testing.assert_array_equal(got, want)
+
+
 def test_flag_default_off(monkeypatch):
     par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
     monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS", raising=False)
