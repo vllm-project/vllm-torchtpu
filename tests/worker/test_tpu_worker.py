@@ -17,7 +17,7 @@ import gc
 import multiprocessing
 import os
 import weakref
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -34,6 +34,7 @@ from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 
 import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, utils
+from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -135,6 +136,41 @@ def test_reconcile_tpu_visible_device_paths_clears_when_override_set(
     assert "TPU_VISIBLE_DEVICE_PATHS" not in os.environ
 
 
+@contextmanager
+def _init_device_patches():
+    """Lets TPUWorker.init_device run on the CPU; yields the mocked
+    init_distributed_environment."""
+    with (
+        patch(
+            "vllm.platforms.current_platform",
+            MagicMock(get_worker_distributed_backend=MagicMock(return_value="gloo")),
+        ),
+        patch(
+            "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._get_tpu_topology",
+            return_value="1,1,1",
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.set_current_vllm_config",
+            side_effect=lambda _: nullcontext(),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.init_distributed_environment"
+        ) as init_distributed_environment,
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.pcp_topology_order",
+            side_effect=lambda *_, **__: nullcontext(),
+        ),
+        patch("vllm_torchtpu.worker.tpu_worker.ensure_model_parallel_initialized"),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.get_pp_group",
+            return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True),
+        ),
+        patch("vllm_torchtpu.worker.tpu_worker.TPUModelRunner"),
+        patch("vllm_torchtpu.worker.tpu_worker.vllm_utils.report_usage_stats"),
+    ):
+        yield init_distributed_environment
+
+
 @pytest.mark.parametrize(
     "case,device_paths,expect_cleared",
     [
@@ -219,38 +255,74 @@ def test_init_device_reconciles_tpu_visible_device_paths_per_branch(
     # Newer vLLM-TorchTPU builds the runner via `model_runner_cls`; stub both.
     worker.model_runner_cls = MagicMock()
 
-    with (
-        patch(
-            "vllm.platforms.current_platform",
-            MagicMock(get_worker_distributed_backend=MagicMock(return_value="gloo")),
-        ),
-        patch(
-            "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._get_tpu_topology",
-            return_value="1,1,1",
-        ),
-        patch(
-            "vllm_torchtpu.worker.tpu_worker.set_current_vllm_config",
-            side_effect=lambda _: nullcontext(),
-        ),
-        patch("vllm_torchtpu.worker.tpu_worker.init_distributed_environment"),
-        patch(
-            "vllm_torchtpu.worker.tpu_worker.pcp_topology_order",
-            side_effect=lambda *_, **__: nullcontext(),
-        ),
-        patch("vllm_torchtpu.worker.tpu_worker.ensure_model_parallel_initialized"),
-        patch(
-            "vllm_torchtpu.worker.tpu_worker.get_pp_group",
-            return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True),
-        ),
-        patch("vllm_torchtpu.worker.tpu_worker.TPUModelRunner"),
-        patch("vllm_torchtpu.worker.tpu_worker.vllm_utils.report_usage_stats"),
-    ):
+    with _init_device_patches():
         worker.init_device()
 
     if expect_cleared:
         assert "TPU_VISIBLE_DEVICE_PATHS" not in os.environ
     else:
         assert os.environ["TPU_VISIBLE_DEVICE_PATHS"] == device_paths
+
+
+def test_init_device_brings_a_worker_of_a_later_slice_up_in_its_slices_world(
+    monkeypatch,
+):
+    """PP4 x TP2 over two slices of one host each, stages [2, 2]: engine
+    rank 6, local rank 2 of host 1, binds as rank 2 of slice 1's world of
+    four, joins it through init_slice, and keeps its engine rank for traces."""
+    for key in _INIT_DEVICE_ENV_KEYS + ("VLLM_TPU_DEVICE_ORDER",):
+        monkeypatch.setenv(key, os.environ.get(key, ""))
+        monkeypatch.delenv(key)
+    # As the worker spawn sets it for a host of four workers.
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    pc = ParallelConfig(
+        pipeline_parallel_size=4,
+        tensor_parallel_size=2,
+        nnodes=2,
+        node_rank=1,
+        master_addr="10.0.0.1",
+        distributed_executor_backend="mp",
+        numa_bind=False,
+    )
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.vllm_config = MagicMock(
+        parallel_config=pc, additional_config={"pp_slices": [2, 2]}
+    )
+    worker.parallel_config = pc
+    worker.rank = 6
+    worker.local_rank = 2
+    worker.distributed_init_method = "tcp://10.0.0.1:29500"
+    worker.devices = [torch.device("cpu")]
+    worker.is_driver_worker = False
+    worker.model_runner_cls = MagicMock()
+
+    with (
+        _init_device_patches() as init_distributed_environment,
+        # Shadows the helper's patch so the test can read the call.
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.ensure_model_parallel_initialized"
+        ) as ensure_initialized,
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.init_slice",
+            # As init_slice does: slice 1 of stages [2, 2] holds two stages.
+            side_effect=lambda *_, init_model_parallel, **__: init_model_parallel(2),
+        ) as init_slice,
+        patch("vllm_torchtpu.worker.tpu_worker.rendezvous_store", return_value="store"),
+    ):
+        worker.init_device()
+
+    assert (os.environ["RANK"], os.environ["WORLD_SIZE"]) == ("2", "4")
+    assert (worker.profile_rank, worker.profile_world_size) == (6, 8)
+    layout = PipelineSlices(ranks=(4, 4), stages=4, nnodes=2)
+    assert init_slice.call_args.args[1:] == (layout, 6, "store")
+    assert init_slice.call_args.kwargs["local_rank"] == 2
+    assert (
+        init_slice.call_args.kwargs["init_distributed_environment"]
+        is init_distributed_environment
+    )
+    init_distributed_environment.assert_not_called()
+    # vLLM's groups span the slice's stages, not the whole pipeline's.
+    assert ensure_initialized.call_args.kwargs["pipeline_model_parallel_size"] == 2
 
 
 def test_configure_tpu_process_env_sets_world_size_only_for_multiple_ranks(monkeypatch):
@@ -609,7 +681,7 @@ def test_drop_traced_module_refs_skips_heap_scan_without_aot_compiles(monkeypatc
 def test_compile_or_warm_up_drops_traced_modules_before_freezing_the_heap():
     """The dropped graphs must still be collectable when the heap is frozen."""
     worker = SimpleNamespace(
-        model_runner=SimpleNamespace(capture_model=lambda: None),
+        model_runner=SimpleNamespace(capture_model=lambda: None, _megakernel=None),
         compilation_config=SimpleNamespace(compilation_time=0.0),
         # CPU pinning is off (the default), so no pinning runs.
         vllm_config=SimpleNamespace(additional_config={}),
@@ -792,6 +864,23 @@ def test_determine_available_memory_reserves_the_pp_hand_off_buffers(monkeypatch
     assert worker.determine_available_memory() == 6 * utils.GBYTES
 
 
+def test_determine_available_memory_reserves_the_megakernel(monkeypatch):
+    """The megakernel's compiled steps and bind buffers are allocated at
+    capture_model, after profile_run, so the KV cache leaves room for them."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
+    )
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
+        megakernel=utils.GBYTES,
+    )
+
+    assert worker.determine_available_memory() == 6 * utils.GBYTES
+
+
 @pytest.mark.parametrize(
     "sized, expected",
     [
@@ -886,6 +975,37 @@ def test_out_of_memory_error_shows_the_routed_experts_reserve(monkeypatch):
     assert "routed_experts_hbm_reserve_gb=2.0GiB" in message
     assert "by 1.0GiB" in message
     assert "--max-num-batched-tokens or --max-num-seqs" in message
+
+
+def test_out_of_memory_error_shows_the_megakernel_reserve(monkeypatch):
+    """Only the megakernel reserve pushes the budget below zero, so the error
+    must show it and suggest turning the megakernel off."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=0, peer=0
+    )
+    budget = utils.HbmBudget(
+        total_limit=32 * utils.GBYTES,
+        total_used=18 * utils.GBYTES,
+        cap=19 * utils.GBYTES,
+        available=utils.GBYTES,
+    )
+    monkeypatch.setattr(utils, "compute_hbm_budget", lambda *_: budget)
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
+        megakernel=2 * utils.GBYTES,
+    )
+
+    with pytest.raises(ValueError) as error:
+        worker.determine_available_memory()
+
+    message = str(error.value)
+    assert "megakernel_hbm_reserve_gb=2.0GiB" in message
+    assert "by 1.0GiB" in message
+    assert "turning the megakernel off" in message
+    assert "--max-loras" not in message
 
 
 def test_shutdown_stops_the_routed_experts_connector():
@@ -1059,7 +1179,7 @@ def test_warmup_pins_cpus_only_when_the_config_turns_it_on(monkeypatch):
 
     def worker(pin, numa_bind=False):
         return SimpleNamespace(
-            model_runner=SimpleNamespace(capture_model=lambda: None),
+            model_runner=SimpleNamespace(capture_model=lambda: None, _megakernel=None),
             compilation_config=SimpleNamespace(compilation_time=0.0),
             speculative_config=None,
             vllm_config=SimpleNamespace(additional_config={cpu_pinning.KEY: pin}),
@@ -1128,7 +1248,7 @@ def test_load_model_patches_loads_releases_then_sets_runtime_threads(
 def test_warmup_freezes_heap_and_reports_compilation_time():
     capture_model = MagicMock()
     worker = SimpleNamespace(
-        model_runner=SimpleNamespace(capture_model=capture_model),
+        model_runner=SimpleNamespace(capture_model=capture_model, _megakernel=None),
         compilation_config=SimpleNamespace(compilation_time=0.0),
         # CPU pinning is off (the default).
         vllm_config=SimpleNamespace(additional_config={}),
@@ -1147,6 +1267,34 @@ def test_warmup_freezes_heap_and_reports_compilation_time():
     gc_debug.assert_called_once_with()
     assert result.language_model == worker.compilation_config.compilation_time
     assert result.encoder == 0.0
+
+
+@pytest.mark.parametrize("with_megakernel", [False, True])
+def test_warmup_calls_the_megakernel_on_warmup_done_after_capture_model(
+    with_megakernel,
+):
+    """The megakernel's post-warmup hook runs once, after capture_model (the
+    stock precompile and the draft warmups)."""
+    events = []
+    runner = SimpleNamespace(capture_model=lambda: events.append("capture"))
+    runner._megakernel = (
+        SimpleNamespace(on_warmup_done=lambda r: events.append(("done", r)))
+        if with_megakernel
+        else None
+    )
+    worker = SimpleNamespace(
+        model_runner=runner,
+        compilation_config=SimpleNamespace(compilation_time=0.0),
+        # CPU pinning is off (the default).
+        vllm_config=SimpleNamespace(additional_config={}),
+    )
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+        patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+    assert events == (["capture", ("done", runner)] if with_megakernel else ["capture"])
 
 
 def test_precompile_timed_and_execute_dummy_batch_share_dynamo_trace():

@@ -24,7 +24,7 @@ import importlib
 # defines `shared_features()` (`vllm_torchtpu.model_features`) before that,
 # with a `register()` that does nothing yet (`qwen3_5`). Later entries win
 # when two register the same architecture.
-MODEL_DIRECTORIES: tuple[str, ...] = ("beam", "bailing_moe_v3", "qwen3_5")
+MODEL_DIRECTORIES: tuple[str, ...] = ("beam", "bailing_moe_v3", "mamba", "qwen3_5")
 
 
 def register_model_directories() -> None:

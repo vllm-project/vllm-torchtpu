@@ -2877,6 +2877,7 @@ class TestUnifiedReadOffsetMigration:
             "_pad_dev_to_bucket",
             "_expand_pool_split",
             "_spec_seed_sources",
+            "_spec_seed_copies",
             "_mamba_column_stride",
         ):
             setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
@@ -3461,6 +3462,23 @@ class TestInputStagingFence:
             (4, torch.int32): [b1],
             (16, torch.int32): [b3],
         }
+
+    def test_dummy_run_forward_runs_with_the_megakernel_suppressed(self, monkeypatch):
+        """A dummy run (warmup, idle DP) runs the stock forward: the megakernel
+        is suppressed inside `forward_model` and released after `_dummy_run`."""
+        from vllm_torchtpu.megakernel import adapter as megakernel_adapter
+
+        seen = []
+
+        def forward_model(**kw):
+            seen.append(megakernel_adapter.is_suppressed(runner))
+            return torch.zeros((4, 8), dtype=torch.float32), None
+
+        runner = _dummy_run_stand_in(monkeypatch, forward_model)
+        assert not megakernel_adapter.is_suppressed(runner)
+        TPUModelRunner._dummy_run(runner, num_tokens=16, num_reqs=4, num_blocks=4)
+        assert seen == [True]
+        assert not megakernel_adapter.is_suppressed(runner)
 
     def test_dummy_run_fences_its_uploads_before_the_forward(self, monkeypatch):
         """Warmup and idle-DP dummy runs stage block tables too: each run must
