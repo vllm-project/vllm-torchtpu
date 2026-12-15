@@ -121,6 +121,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_QRS: bool = False
     TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS: int = 2048
     TPU_MINIMAX_M3_SP_QRS_PARTS: int = 2
+    TPU_MINIMAX_M3_SP_QRS_PAYLOAD: str | None = None
     TPU_MINIMAX_M3_FP8_CAST_MIN_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_CAST_SKIP: str = "shared_experts.gate_up_proj"
     TPU_MINIMAX_M3_FP8_CAST_IN_TORCH: bool = False
@@ -425,6 +426,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_QCAND_GATHER_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE: bool = False
+    TPU_MINIMAX_M3_DCP_FUSED_COMMS: str = ""
     TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS: int = 0
@@ -487,6 +489,73 @@ if TYPE_CHECKING:
     TPU_SAMPLER_TOP_P_KERNEL: bool = False
     TPU_MOE_ONEHOT_BOUNDED_SUBLANE_TOKENS: bool = False
     TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q: int = 0
+
+
+# qar_reduce_scatter payloads TPU_MINIMAX_M3_SP_QRS_PAYLOAD may name, and the
+# ones this build's kernel implements. Empty until the e4m3 payload lands in
+# kernels/collectives/qar_reduce_scatter.py: until then TPU_MINIMAX_M3_SP_QRS
+# cannot be turned on at all.
+SP_QRS_PAYLOAD_CHOICES: tuple[str, ...] = ("e4m3",)
+SP_QRS_PAYLOADS_IMPLEMENTED: tuple[str, ...] = ()
+
+
+def _sp_qrs_payload() -> str | None:
+    value = (os.getenv("TPU_MINIMAX_M3_SP_QRS_PAYLOAD") or "").strip().lower()
+    if not value:
+        return None
+    if value not in SP_QRS_PAYLOAD_CHOICES:
+        raise ValueError(
+            f"Invalid value {value!r} for TPU_MINIMAX_M3_SP_QRS_PAYLOAD. "
+            f"Valid options: {list(SP_QRS_PAYLOAD_CHOICES)}."
+        )
+    return value
+
+
+def _sp_qrs_checked() -> bool:
+    on = env_bool("TPU_MINIMAX_M3_SP_QRS", default=False)()
+    if not on:
+        return False
+    payload = _sp_qrs_payload()
+    if payload is None:
+        raise ValueError(
+            "TPU_MINIMAX_M3_SP_QRS=1 needs TPU_MINIMAX_M3_SP_QRS_PAYLOAD "
+            f"(one of {list(SP_QRS_PAYLOAD_CHOICES)}); refusing the int8 ring"
+        )
+    if payload not in SP_QRS_PAYLOADS_IMPLEMENTED:
+        raise ValueError(
+            f"TPU_MINIMAX_M3_SP_QRS_PAYLOAD={payload!r} is not implemented by "
+            "this build's qar_reduce_scatter (implemented: "
+            f"{list(SP_QRS_PAYLOADS_IMPLEMENTED)}); refusing to arm SP_QRS"
+        )
+    return True
+
+
+def dcp_fused_comms_spans(spec: str) -> list[tuple[int, int]]:
+    """The ``[(lo, hi), ...]`` inclusive token intervals of a
+    TPU_MINIMAX_M3_DCP_FUSED_COMMS spec; ``[]`` for "" / "none". Raises on a
+    malformed spec."""
+    spec = spec.strip()
+    if spec.lower() in ("", "none"):
+        return []
+    spans = []
+    for part in spec.split(","):
+        lo, sep, hi = part.strip().partition("-")
+        try:
+            span = (int(lo), int(hi))
+        except ValueError:
+            span = None
+        if not sep or span is None or not 1 <= span[0] <= span[1]:
+            raise ValueError(
+                f"TPU_MINIMAX_M3_DCP_FUSED_COMMS={spec!r}: want "
+                "<lo>-<hi>[,<lo>-<hi>...] tokens with 1 <= lo <= hi"
+            )
+        spans.append(span)
+    return spans
+
+
+def dcp_fused_comms_spec(spec: str) -> str:
+    """Validated, normalized TPU_MINIMAX_M3_DCP_FUSED_COMMS ("" when off)."""
+    return ",".join(f"{lo}-{hi}" for lo, hi in dcp_fused_comms_spans(spec))
 
 
 def env_with_choices(
@@ -1433,7 +1502,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # reduce-scatter). Off: the reduce-scatters are unchanged. exos
     # microbench (hidden 6144): 0.34 vs 0.90 ms at 8192 rows, 0.15 vs 0.28 at
     # 2048, slower than XLA at 1024: hence the 2048 default minimum.
-    "TPU_MINIMAX_M3_SP_QRS": env_bool("TPU_MINIMAX_M3_SP_QRS", default=False),
+    #
+    # Fail-closed: the 1213 kernel's payload is int8, and an integer
+    # reduce-scatter is not allowed in compliant runs. Turning
+    # TPU_MINIMAX_M3_SP_QRS on therefore also needs
+    # TPU_MINIMAX_M3_SP_QRS_PAYLOAD set to a payload that this build's
+    # qar_reduce_scatter implements (SP_QRS_PAYLOADS_IMPLEMENTED). Reading the
+    # flag otherwise raises, so the process stops at startup instead of
+    # silently running the int8 ring.
+    "TPU_MINIMAX_M3_SP_QRS": lambda: _sp_qrs_checked(),
     "TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS", 2048
     ),
@@ -1444,6 +1521,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_SP_QRS_PARTS": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_QRS_PARTS", 2
     ),
+    # Wire payload of qar_reduce_scatter (TPU_MINIMAX_M3_SP_QRS). No default:
+    # unset or empty reads as None, and TPU_MINIMAX_M3_SP_QRS=1 with it unset raises.
+    # Only "e4m3" is accepted (float8_e4m3fn ring steps with one absmax/448
+    # scale per 32 rows x lane; partial sums stay in float). "int8" is
+    # deliberately not a choice.
+    "TPU_MINIMAX_M3_SP_QRS_PAYLOAD": lambda: _sp_qrs_payload(),
     # MiniMax-M3 e4m3 linears: token buckets of at least this many rows cast
     # the bf16 activations to e4m3 unscaled (clamped to +-448; no abs-max
     # pass) and run the matmul fp8 x fp8 on the MXU with f32 accumulation.
@@ -3083,6 +3166,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # call repeats the unfused arithmetic). Default off.
     "TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE": env_bool(
         "TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE"
+    ),
+    # DCP decode comms in two collective calls a layer (B4): DCP-attention
+    # steps whose token count falls in one of these intervals send the bf16
+    # query heads with the K/V rows' one-shot gather and run the head merge's
+    # exchange inside the decode attention call. Spec "<lo>-<hi>[,<lo>-<hi>]"
+    # in tokens, inclusive (e.g. "1-512"); "" or "none" (default) is off.
+    # Only bf16/f32 values cross the wire; nothing is reduced on it.
+    "TPU_MINIMAX_M3_DCP_FUSED_COMMS": lambda: dcp_fused_comms_spec(
+        os.getenv("TPU_MINIMAX_M3_DCP_FUSED_COMMS", "")
     ),
     # MiniMax M3 MSA cache writes of at most this many tokens find their token
     # runs inside the write kernel (a scalar pass over the tokens' pages and
