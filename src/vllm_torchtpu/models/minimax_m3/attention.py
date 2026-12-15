@@ -314,6 +314,10 @@ class _Microbatch(Protocol):
 
     def positions_of(self, positions: torch.Tensor) -> torch.Tensor: ...
 
+    def write_after(self, t: torch.Tensor) -> torch.Tensor: ...
+
+    def attended(self, out: torch.Tensor) -> None: ...
+
 
 def _step_rows(pieces: list[torch.Tensor]) -> torch.Tensor:
     """Rows of the all-gathered pieces (piece i: every rank's i-th row block
@@ -807,6 +811,9 @@ class MiniMaxM3SparseAttention(nn.Module):
                     index_cache,
                     extra.get("scale_cache"),
                 )
+                # The write waits for the previous MSA call's reads of the
+                # caches (model.py `_CacheWrites`).
+                index_k = microbatch.write_after(index_k)
             attn_output = self.msa_op(
                 q,
                 k.view(num_tokens, self.num_kv_heads, self.head_dim),
@@ -820,6 +827,8 @@ class MiniMaxM3SparseAttention(nn.Module):
             )
             if isinstance(attn_output, tuple):
                 attn_output, amax = attn_output
+            if microbatch is not None:
+                microbatch.attended(attn_output)
             if attn_output.numel() == num_tokens * self.q_size * self.dcp_size != (
                 num_tokens * self.q_size
             ):

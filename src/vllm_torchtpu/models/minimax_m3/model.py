@@ -728,6 +728,34 @@ def _rows_range(start: int, length: int, x: torch.Tensor) -> torch.Tensor:
 _PINGPONG_MICROBATCHES = 2
 
 
+def _ordered_after(t: torch.Tensor, after: torch.Tensor) -> torch.Tensor:
+    """``t``, available to its consumers only once ``after`` is computed
+    (an XLA optimization barrier over both; the values are unchanged)."""
+    from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
+        optimization_barrier_pair_op,
+    )
+
+    out, _ = optimization_barrier_pair_op()(t.contiguous(), after.contiguous())
+    return out
+
+
+class _CacheWrites:
+    """The MSA calls of a ping-pong step in program order (layer 0's A, B,
+    layer 1's A, B, ...), shared by its microbatches. Each call writes its
+    rows' K/V into the caches in place (donated buffers), then reads them.
+    A layer's two calls write the same caches, and a scale page shared by
+    several layers (TPU_MINIMAX_M3_KV4_SHARED_SCALES) is also written by
+    the next layer's A call. A write with no data dependence on the reads
+    of the previous call (A's attention and B's write are independent)
+    makes XLA keep both versions: a copy of the whole cache per call. So
+    each call's write waits for the previous call's attention output:
+    every in-place update then follows every read of the version it
+    replaces, as in the unsplit step."""
+
+    def __init__(self) -> None:
+        self.last: torch.Tensor | None = None
+
+
 class _PingPongMetadata:
     """Maps a layer's step `AttentionMetadata` to the metadata of one
     ping-pong microbatch (``index`` 0 = A, 1 = B, ``half`` = T/2 rows),
@@ -745,9 +773,24 @@ class _PingPongMetadata:
     (a P step has none). ``input_positions`` (not read by the MSA ops) is
     passed through unchanged."""
 
-    def __init__(self, index: int, half: int) -> None:
+    def __init__(
+        self, index: int, half: int, writes: _CacheWrites | None = None
+    ) -> None:
         self.index, self.half = index, half
+        self._writes = _CacheWrites() if writes is None else writes
         self._seen: list[tuple[AttentionMetadata, AttentionMetadata]] = []
+
+    def write_after(self, t: torch.Tensor) -> torch.Tensor:
+        """``t``, an input of this call's cache write (the MSA op's
+        ``index_k``: every write path takes it, nothing reads it before),
+        ordered after the previous MSA call's attention output
+        (`_CacheWrites`). The K/V gathers ahead of the write do not wait."""
+        last = self._writes.last
+        return t if last is None else _ordered_after(t, last)
+
+    def attended(self, out: torch.Tensor) -> None:
+        """Record this MSA call's attention output (`write_after`)."""
+        self._writes.last = out
 
     def positions_of(self, positions: torch.Tensor) -> torch.Tensor:
         """This microbatch's rows of the step's positions. The attention
@@ -850,6 +893,10 @@ def _microbatch_metadata(
                 dist[2] - done,
             ]
         )
+    # The cache reads also feed seq_lens, which the cache write takes, so
+    # they are ordered ahead of the in-place write (a read the write does
+    # not wait for keeps the old cache alive: a copy of all of it).
+    seq_out = seq_out + zero.to(seq_out.dtype)
     dist_out = dist_out + zero.to(dist_out.dtype)
     return AttentionMetadata(
         input_positions=metadata.input_positions,
@@ -1296,10 +1343,11 @@ class MiniMaxM3Model(nn.Module):
         states."""
         num_tokens, tp = inputs_embeds.shape[0], self.tp_size
         half = num_tokens // _PINGPONG_MICROBATCHES
+        writes = _CacheWrites()
         microbatches = [
             _PingPongBatch(
                 inputs_embeds[i * half : (i + 1) * half],
-                _PingPongMetadata(i, half),
+                _PingPongMetadata(i, half, writes),
                 functools.partial(_rows_range, i * half, half),
             )
             for i in range(_PINGPONG_MICROBATCHES)

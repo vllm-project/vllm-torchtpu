@@ -47,6 +47,42 @@ from vllm_torchtpu.models.minimax_m3 import model as mm  # noqa: E402
 from vllm_torchtpu.models.minimax_m3 import sp_o_proj  # noqa: E402
 from vllm_torchtpu.models.minimax_m3.moe import MiniMaxM3MoE  # noqa: E402
 
+
+
+# The ordering ops of the trace (CPU stand-ins with a node each in a graph).
+@torch.library.custom_op("s4pp_test::after", mutates_args=())
+def _after_op(t: torch.Tensor, after: torch.Tensor) -> torch.Tensor:
+    """`mm._ordered_after` on CPU: ``t`` (a copy), after ``after``."""
+    return t.clone()
+
+
+@_after_op.register_fake
+def _(t, after):
+    return torch.empty_like(t)
+
+
+@torch.library.custom_op("s4pp_test::write", mutates_args=())
+def _write_op(cache: torch.Tensor, k: torch.Tensor, seq_lens: torch.Tensor) -> torch.Tensor:
+    """The MSA op's cache write (functional stand-in: a token the reads take)."""
+    return k.new_zeros(())
+
+
+@_write_op.register_fake
+def _(cache, k, seq_lens):
+    return k.new_empty(())
+
+
+@torch.library.custom_op("s4pp_test::attend", mutates_args=())
+def _attend_op(written: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+    """The MSA op's attention over the written cache (``h`` passed on)."""
+    return h.clone()
+
+
+@_attend_op.register_fake
+def _(written, h):
+    return torch.empty_like(h)
+
+
 TP, H, K = base.TP, base.H, base.K
 T = 512  # TP 4: 128-row shards (one sp_norm block), 64-row microbatch shards
 PAGE = 16
@@ -160,8 +196,13 @@ class _CacheAttn:
             md = microbatch(md)
         self.calls.append((x.shape[0], microbatch is not None))
         if microbatch is not None:
+            # As the attention: the write waits for the previous MSA call.
+            keys = microbatch.write_after(keys)
+        if microbatch is not None:
             positions = microbatch.positions_of(positions)
         out = self._attend(positions, keys, md)
+        if microbatch is not None:
+            microbatch.attended(out)
         h = out.to(torch.bfloat16)
         if not project:
             return (h, None) if row_amax else h
@@ -277,6 +318,7 @@ def tp_fixture(monkeypatch):
     monkeypatch.setattr(mm, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(mm, "get_forward_context", lambda: _CTX)
     monkeypatch.setattr(token_padding, "padding_of_rows", _thread_padding_of_rows)
+    monkeypatch.setattr(mm, "_ordered_after", torch.ops.s4pp_test.after)
     monkeypatch.setattr(
         mm,
         "_sp_step",
@@ -702,11 +744,24 @@ class _TraceAttn(_CacheAttn):
         extra = {"dcp_rank": self.lane}
         if microbatch is not None:
             md = microbatch(md, extra["dcp_rank"], cache)
+        # As the MSA op: the cache write takes the keys and seq_lens (not
+        # request_distribution), then the attention reads the written cache.
+        k = h[:, :1].to(torch.bfloat16)
         s = _dcp_op(md, cache, **extra)
         h = (h + s.float() * 1e-6 + cache[0, 0, 0] * 1e-6).to(torch.bfloat16)
+        if microbatch is not None:
+            k = microbatch.write_after(k)
+        h = torch.ops.s4pp_test.attend(
+            torch.ops.s4pp_test.write(cache, k, md.seq_lens), h
+        )
+        if microbatch is not None:
+            microbatch.attended(h)
         if not project:
             return (h, None) if row_amax else h
         return self.o_proj(h)[0]
+
+
+_TRACED: list = []  # the last `_signature` trace's graph module
 
 
 def _signature(monkeypatch, tokens, **kw):
@@ -732,6 +787,7 @@ def _signature(monkeypatch, tokens, **kw):
         mm, "_sp_step", lambda n, size: n >= envs.TPU_MINIMAX_M3_SP_MIN_TOKENS
     )
     monkeypatch.setitem(globals(), "_CacheAttn", _TraceAttn)
+    monkeypatch.setattr(mm, "_ordered_after", torch.ops.s4pp_test.after)
     md, _ = _metadata([(0, 100), (16, tokens - 100)])
     _CTX.attn_metadata = {f"layer{i}": md for i in range(4)}
     _PAD.mask = None
@@ -742,6 +798,8 @@ def _signature(monkeypatch, tokens, **kw):
         if layer.is_moe_layer:
             layer.block_sparse_moe.experts.moe_config = pieces._MoeConfig()
     graphs = []
+    traced = _TRACED
+    traced.clear()
 
     def backend(gm, example_inputs):
         # The symbols the graph's computed sizes are made of: one, the
@@ -768,6 +826,7 @@ def _signature(monkeypatch, tokens, **kw):
         graphs.append(
             (shape_variants.graph_signature(gm), len(gm.graph.nodes), len(symbols))
         )
+        traced.append(gm)
         return gm.forward
 
     torch._dynamo.reset()
@@ -798,3 +857,58 @@ def test_pingpong_trace_keeps_the_signature(monkeypatch):
     assert on_sig == off_sig
     assert on_symbols == off_symbols == 1
     assert on_nodes > off_nodes
+
+
+def _ancestors(node):
+    seen, todo = set(), [node]
+    while todo:
+        for a in todo.pop().all_input_nodes:
+            if a not in seen:
+                seen.add(a)
+                todo.append(a)
+    return seen
+
+
+def _cache_writes(monkeypatch, **kw):
+    """(write nodes, attend nodes, cache-read nodes) of the model trace."""
+    _signature(monkeypatch, 512, **kw)
+    (gm,) = _TRACED
+    nodes = list(gm.graph.nodes)
+    writes = [n for n in nodes if "s4pp_test.write" in str(n.target)]
+    attends = [n for n in nodes if "s4pp_test.attend" in str(n.target)]
+    caches = {n.args[0] for n in writes}
+    # The metadata split's reads (first elements, by select views); the
+    # stand-in op's own reads model the reads of the cache it wrote.
+    reads = [
+        n
+        for n in nodes
+        if "select" in str(n.target) and any(a in caches for a in n.all_input_nodes)
+    ]
+    return writes, attends, reads
+
+
+def test_pingpong_cache_writes_are_ordered(monkeypatch):
+    """XLA updates a cache in place (a donated buffer) only if the update
+    follows every read of the version it replaces; else it copies the whole
+    cache (+21 ms per layer at 8K, 8 GB caches, on TPU). Unsplit: one write
+    per layer, each after the previous layer's attention by data flow.
+    Ping-pong: two writes per layer (A's, B's), and each MSA call's write
+    depends on the previous call's attention output (A's -> B's of a layer,
+    B's -> the next layer's A, for scale pages shared across layers); every
+    other read of a cache (the metadata split's) feeds a write."""
+    kw = dict(_BF16, TPU_MINIMAX_M3_SP_MIN_TOKENS=256)
+    writes, attends, _ = _cache_writes(monkeypatch, **kw)
+    layers = len(writes)
+    assert layers == len(attends) == 4
+    writes, attends, reads = _cache_writes(monkeypatch, **_on(**kw))
+    assert len(writes) == len(attends) == 2 * layers
+    for i in range(1, len(writes)):
+        assert attends[i - 1] in _ancestors(writes[i]), i
+    assert reads, "the metadata split reads the caches"
+    for r in reads:
+        # The write of that cache next in program order (the version the
+        # read sees is the one that write replaces) waits for it.
+        (cache,) = r.all_input_nodes
+        order = {n: i for i, n in enumerate(r.graph.nodes)}
+        later = [w for w in writes if w.args[0] is cache and order[w] > order[r]]
+        assert later and r in _ancestors(later[0]), r
