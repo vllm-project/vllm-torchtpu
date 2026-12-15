@@ -99,6 +99,7 @@ from vllm_torchtpu.layers.adapter.cp_mla_attention import (
     merge_lse_partials_scatter_heads,
 )
 from vllm_torchtpu.layers.adapter.pcp_kv_gather import is_pcp_kv_gather_metadata
+from vllm_torchtpu.layers.core import decode_only_buckets
 from vllm_torchtpu.layers.core.attention_interface import (
     attention,
     attention_bundled,
@@ -596,6 +597,11 @@ def _pallas_rpa_kernel_batched(
 ) -> tuple[jax.Array, jax.Array]:
     """Batched-RPA Pallas kernel entry — used by
     `PallasBatchedRPAAttentionBackendImpl`."""
+    rpa_kwargs: dict[str, Any] = {}
+    if decode_query_size > 1:
+        rpa_kwargs["decode_query_size"] = decode_query_size
+    if decode_only_buckets.is_decode_only(query.shape[0]):
+        rpa_kwargs["decode_only"] = True
     return _pallas_rpa_kernel_impl(
         kv_cache,
         query,
@@ -613,10 +619,8 @@ def _pallas_rpa_kernel_batched(
         sliding_window=sliding_window,
         skip_kv_update=skip_kv_update,
         rpa_func=(
-            functools.partial(
-                ragged_paged_attention_batched, decode_query_size=decode_query_size
-            )
-            if decode_query_size > 1
+            functools.partial(ragged_paged_attention_batched, **rpa_kwargs)
+            if rpa_kwargs
             else ragged_paged_attention_batched
         ),
         sm_scale=sm_scale,

@@ -21,6 +21,7 @@ import numpy as np
 import torch
 
 from vllm_torchtpu.distributed.pcp import all_reduce_sum as _pcp_all_reduce_sum
+from vllm_torchtpu.layers.core import decode_only_buckets
 
 
 class SequenceLayoutKind(str, Enum):
@@ -296,11 +297,21 @@ def _first_ge(paddings: list[int] | tuple[int, ...], value: int) -> int:
     return int(paddings[index])
 
 
-def _all_padded_num_tokens(runner: Any, total_num_scheduled_tokens: int) -> int:
-    """The token bucket of a chunk every device holds whole, raised to the
-    data-parallel step's bucket."""
+def _max_query_len(num_scheduled_tokens_per_req: Any) -> int:
+    return int(np.max(num_scheduled_tokens_per_req, initial=0))
+
+
+def _all_padded_num_tokens(
+    runner: Any, total_num_scheduled_tokens: int, max_query_len: int
+) -> int:
+    """The token bucket of a chunk every device holds whole, kept out of the
+    decode-only buckets when a request has more than one query token, and
+    raised to the data-parallel step's bucket."""
     padded_num_tokens = _first_ge(
         runner.num_tokens_paddings, int(total_num_scheduled_tokens)
+    )
+    padded_num_tokens = decode_only_buckets.raise_past_decode_only(
+        runner.num_tokens_paddings, padded_num_tokens, max_query_len
     )
     dp_target_bucket = runner._dp_target_bucket
     if dp_target_bucket is not None and dp_target_bucket > padded_num_tokens:
@@ -343,14 +354,14 @@ class AllSequenceLayoutPlanner:
         del (
             scheduler_output,
             start_index,
-            num_reqs,
-            num_scheduled_tokens_per_req,
             use_max_model_len,
             target_num_reqs,
             padded_num_reqs,
         )
         padded_num_tokens = _all_padded_num_tokens(
-            runner, int(total_num_scheduled_tokens)
+            runner,
+            int(total_num_scheduled_tokens),
+            _max_query_len(num_scheduled_tokens_per_req[:num_reqs]),
         )
 
         return SequenceLayoutPlan(
@@ -373,7 +384,11 @@ class AllSequenceLayoutPlanner:
         """The ``local_padded_num_tokens`` of the plan ``prepare_real``
         builds for this chunk, computed without staging anything."""
         del scheduler_output, start_index
-        return _all_padded_num_tokens(runner, int(num_scheduled_tokens_per_req.sum()))
+        return _all_padded_num_tokens(
+            runner,
+            int(num_scheduled_tokens_per_req.sum()),
+            _max_query_len(num_scheduled_tokens_per_req),
+        )
 
     def prepare_dummy(
         self,
