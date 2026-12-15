@@ -32,6 +32,16 @@ MIXED_TILE_SIZES = GDNConfig.MIXED_TILE_SIZES
 # T^2 * n_v <= K * num_seqs, where K is the step overhead in per-head state
 # transfers.
 _DECODE_STEP_COST_IN_HEAD_TRANSFERS = 16
+# Static decode tiling (`static_decode_tile_size`, `decode_num_buffers`).
+# Measured on tpu7x, Qwen3.5-35B TP4 decode (n_v=8, fp32 state), kernel time
+# per layer at 64 / 16 rows: T=4 x 2 buffers 31.2 / 9.6 us, T=4 x 4 buffers
+# 24.2 / 7.8 us, T=8 x 4 buffers 23.4 us and x 5 buffers 22.8 us at 64 rows;
+# T=16 x 2 buffers 26.9 / 11.2 us (idle slots still run the body). Both caps
+# are bounds, not tuned points: at 64 rows T=8 x 5 buffers (22.8 us) is no
+# slower than the pipeline with an empty tile body (23.3-23.6 us), i.e. the
+# state DMAs bind.
+_MAX_STATIC_DECODE_TILE = 8
+_MAX_DECODE_NUM_BUFFERS = 5
 # Default TPU sublane count (8 on TPU v6e/v7x) for callers that omit num_sublanes.
 _DEFAULT_NUM_SUBLANES = 8
 # KDA chunked prefill keeps 3 live [chunk_sz, d_k] decay-scaled buffers in
@@ -176,6 +186,28 @@ def decode_tile_target(num_seqs: int, n_v: int) -> int:
     """Returns the largest candidate T with T^2 * n_v <= K * num_seqs, else 1."""
     budget = _DECODE_STEP_COST_IN_HEAD_TRANSFERS * num_seqs
     return next((t for t in DECODE_TILE_SIZES if t * t * n_v <= budget), 1)
+
+
+def static_decode_tile_size(num_rows: int, n_v: int) -> int:
+    """GDN decode tile when dynamic tiling is off: decode_tile_target, capped."""
+    return min(_MAX_STATIC_DECODE_TILE, decode_tile_target(num_rows, n_v))
+
+
+def decode_num_buffers(spec: VmemTileSpec, vmem_limit_bytes: int) -> int:
+    """Pipeline buffers for a decode tile: as many as fit the VMEM limit, 2 to 5.
+
+    The state stream is DMA-bound, and each tile in flight past the double
+    buffer keeps HBM busy across grid steps. The double-buffered footprint is
+    get_vmem_estimate_bytes; each further buffer adds one set of the tile's
+    windows, which is what a declared estimate gains per tile slot.
+    """
+    double_buffered = get_vmem_estimate_bytes(**dataclasses.asdict(spec))
+    weights_only = dataclasses.replace(spec, tile_b=0)
+    per_buffer = (
+        get_declared_vmem_bytes(spec) - get_declared_vmem_bytes(weights_only)
+    ) // 2
+    extra = max(0, vmem_limit_bytes - double_buffered) // per_buffer
+    return max(2, min(_MAX_DECODE_NUM_BUFFERS, 2 + extra))
 
 
 def align_to(x: int, alignment: int) -> int:

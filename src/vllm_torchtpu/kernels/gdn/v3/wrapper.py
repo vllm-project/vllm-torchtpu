@@ -34,6 +34,10 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
+# KDA decode tiles when TPU_ENABLE_GDN_DYNAMIC_TILING is off and the caller
+# names none (GDN sizes its own: `tiling.static_decode_tile_size`).
+_KDA_STATIC_DECODE_TILE_SIZE = 4
+
 
 def inner_kernel(
     # Inputs.
@@ -370,8 +374,7 @@ def fused_conv1d_gdn(
     compute_precision: jnp.dtype = jnp.float32.dtype,
     kernel_act_dtype: jnp.dtype = jnp.float32.dtype,
     kernel_conv_weight_dtype: jnp.dtype = jnp.float32.dtype,
-    # TODO(kyuyeunk): Calculate tile size based on input dimensions.
-    decode_tile_size: int = 4,
+    decode_tile_size: int | None = None,
     mixed_tile_size: int = 64,
 ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
     """Perform conv1d and gdn in a single fused kernel.
@@ -448,7 +451,9 @@ def fused_conv1d_gdn(
         kernel_act_dtype: Dtype qkv, b and a are cast to before the kernel.
         kernel_conv_weight_dtype: Dtype conv_weight and conv_bias are cast to
             before the kernel.
-        decode_tile_size: Tile size along sequence dimension for decode sequences.
+        decode_tile_size: Tile size along sequence dimension for decode sequences;
+            None sizes it and its pipeline depth from the batch
+            (`tiling.static_decode_tile_size`, `tiling.decode_num_buffers`).
             Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set.
         mixed_tile_size: Tile size along token/chunk dimension for prefill/mixed
             sequences. Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set.
@@ -577,10 +582,11 @@ def fused_conv1d_gdn(
         )
     packing = 4 // act_in_dtype.itemsize
     padded_batch_size = pl.cdiv(batch_size, packing) * packing
-    decode_tile_size = min(decode_tile_size, batch_size)
     aligned_num_v_heads = pl.cdiv(n_v, num_lanes) * num_lanes
     window_size = num_spec_tokens + 1
     decode_vmem_limit_bytes = config.GDNConfig.get_vmem_limit_bytes(window_size)
+    default_num_buffers = config.GDNConfig.__dataclass_fields__["num_buffers"].default
+    decode_num_buffers = default_num_buffers
 
     if envs.TPU_ENABLE_GDN_DYNAMIC_TILING:
         decode_tile_size, mixed_tile_size = tiling.get_tile_sizes(
@@ -623,7 +629,7 @@ def fused_conv1d_gdn(
         # the tile so the double-buffered windows fit in roughly half the
         # scoped-VMEM budget.
         window = num_spec_tokens + 1
-        num_buffers = config.GDNConfig.__dataclass_fields__["num_buffers"].default
+        num_buffers = default_num_buffers
         state_positions = 1 + window
         recurrent_bytes_per_seq = (
             state_positions * n_v * d_k * d_v * jnp.dtype(recurrent_dtype).itemsize
@@ -637,13 +643,43 @@ def fused_conv1d_gdn(
             + window * (dim * 4 + 2 * aligned_num_v_heads * 4 + n_v * d_v * 2)
         )
         spec_tile_budget = (decode_vmem_limit_bytes // 2) // num_buffers
+        sized_from_batch = decode_tile_size is None
+        if sized_from_batch:
+            decode_tile_size = (
+                _KDA_STATIC_DECODE_TILE_SIZE
+                if is_kda
+                else tiling.static_decode_tile_size(
+                    min(padded_batch_size, num_seqs), n_v
+                )
+            )
         decode_tile_size = max(
-            1, min(decode_tile_size, spec_tile_budget // bytes_per_seq)
+            1, min(decode_tile_size, batch_size, spec_tile_budget // bytes_per_seq)
         )
         if num_spec_tokens > 0 and is_kda:
             # Static fallback keeps one sequence per KDA verify tile when
             # TPU_ENABLE_GDN_DYNAMIC_TILING is off.
             decode_tile_size = 1
+        if sized_from_batch and not is_kda:
+            decode_num_buffers = tiling.decode_num_buffers(
+                tiling.VmemTileSpec(
+                    tile_b=decode_tile_size,
+                    chunk_sz=window,
+                    n_kq=n_kq,
+                    n_v=n_v,
+                    d_k=d_k,
+                    d_v=d_v,
+                    kernel_size=kernel_size,
+                    act_out_bytes=jnp.dtype(act_out_dtype).itemsize,
+                    rec_state_bytes=jnp.dtype(recurrent_dtype).itemsize,
+                    num_lanes=num_lanes,
+                    conv_state_dim_size=dim if is_shared else states[0].shape[-1],
+                    is_decode=True,
+                    window_size=window,
+                    num_sublanes=num_sublanes,
+                ),
+                # Capped at the capacity the buffer counts were timed on.
+                config.GDNConfig.get_tiling_vmem_limit_bytes(window),
+            )
 
     batch_padding_size = padded_batch_size - batch_size
     num_v_padding_size = aligned_num_v_heads - n_v
@@ -693,6 +729,7 @@ def fused_conv1d_gdn(
         in_act: jax.Array | None,
         mode: config.GDNMode,
     ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
+        num_buffers = default_num_buffers
         if mode == config.GDNMode.PER_SEQ:
             tile_size = mixed_tile_size
             # Prefill / mixed sequences keep a single state checkpoint.
@@ -700,6 +737,7 @@ def fused_conv1d_gdn(
         else:
             tile_size = decode_tile_size
             window_size = num_spec_tokens + 1
+            num_buffers = decode_num_buffers
 
         cfg = config.GDNConfig(
             mode=mode,
@@ -723,6 +761,7 @@ def fused_conv1d_gdn(
                 conv_state=conv_dtype,
             ),
             is_shared=is_shared,
+            num_buffers=num_buffers,
             num_lanes=num_lanes,
             mxu_column_size=mxu_column_size,
         )

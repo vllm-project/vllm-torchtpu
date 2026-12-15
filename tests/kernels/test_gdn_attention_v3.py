@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
+import dataclasses
 import sys
 from unittest import mock
 
@@ -734,15 +736,32 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
 class GDNStatePipelineRaceTest(parameterized.TestCase):
     """CPU interpret-mode checks of the state DMA pipeline."""
 
-    def test_state_pipeline_has_no_dma_race(self):
+    @parameterized.named_parameters(
+        # 3 pipeline steps of 2 behind a double buffer: step 2 reuses step 0's slot.
+        dict(testcase_name="double_buffer", num_decode=6, decode_buffers=None),
+        # Batch-sized tiling at 3 buffers: 4 steps, step 3 reuses step 0's slot.
+        dict(testcase_name="deep_buffers", num_decode=8, decode_buffers=3),
+    )
+    def test_state_pipeline_has_no_dma_race(self, num_decode, decode_buffers):
         """Pallas interpret-mode vector-clock detector finds zero DMA races."""
         n_kq, n_v, d_k, d_v, kernel_size = 1, 2, 128, 128, 4
         dim = 2 * n_kq * d_k + n_v * d_v
-        # 6 decode sequences, then 3 one-token prefill sequences (one PER_SEQ tile
-        # each), so both kernels reuse a slot two steps later.
-        num_decode = 6
-        num_seqs = 9
-        decode_tile = 2  # 3 pipeline steps: step 2 reuses step 0's slot.
+        # The decode sequences, then 3 one-token prefill sequences (one PER_SEQ
+        # tile each), so both kernels reuse a slot.
+        num_seqs = num_decode + 3
+        decode_tile = 2
+        deep = contextlib.ExitStack()
+        if decode_buffers is not None:
+            # Sized from the batch (decode_tile_size=None), pinned to tile 2.
+            deep.enter_context(
+                mock.patch.object(tiling, "static_decode_tile_size", return_value=2)
+            )
+            deep.enter_context(
+                mock.patch.object(
+                    tiling, "decode_num_buffers", return_value=decode_buffers
+                )
+            )
+            decode_tile = None
 
         rngs = iter(jax.random.split(jax.random.key(0), 9))
         qkv = jax.random.normal(next(rngs), (num_seqs, dim), dtype=jnp.bfloat16)
@@ -824,6 +843,7 @@ class GDNStatePipelineRaceTest(parameterized.TestCase):
         mosaic_interpret._clear_shared_memory = _record_and_clear
         try:
             with (
+                deep,
                 use_abstract_mesh(mesh),
                 mock.patch.object(envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", False),
                 mock.patch.object(interpret_utils, "to_range", _resolve_to_range),
@@ -1647,7 +1667,7 @@ class GDNAttentionTest(parameterized.TestCase):
         ),
         dict(
             testcase_name="spec_windows_padded",
-            # More windows than one tile (decode_tile_size=4).
+            # More windows than one decode tile (2 at 5 sequences).
             spec_lengths=[5, 1, 3, 2, 4],
             read_offsets=[0, 1, 2, 3, 4],
             prefill_lengths=[],
@@ -2671,3 +2691,105 @@ class GDNAttentionTest(parameterized.TestCase):
                     np.testing.assert_allclose(
                         rec_out[slot], rec_ref[slot], rtol=3e-2, atol=3e-2
                     )
+
+
+class GDNStaticDecodeTilingTest(parameterized.TestCase):
+    """Decode tiling picked from the batch when dynamic tiling is off."""
+
+    _VMEM_LIMIT = int(0.8 * 64 * 1024 * 1024)
+
+    def _spec(self, tile, n_v=8, window=1):
+        # One Qwen3.5-35B TP4 shard: n_kq 4, d 128, conv dim 2048, fp32 state.
+        return tiling.VmemTileSpec(
+            tile_b=tile,
+            chunk_sz=window,
+            n_kq=4,
+            n_v=n_v,
+            d_k=128,
+            d_v=128,
+            kernel_size=4,
+            act_out_bytes=2,
+            rec_state_bytes=4,
+            num_lanes=128,
+            conv_state_dim_size=2 * 4 * 128 + n_v * 128,
+            is_decode=True,
+            window_size=window,
+        )
+
+    @parameterized.parameters((4, 2), (16, 4), (64, 8), (128, 8))
+    def test_tile(self, num_rows, tile):
+        self.assertEqual(tiling.static_decode_tile_size(num_rows, 8), tile)
+
+    @parameterized.parameters((4, 1, 5), (8, 1, 5), (8, 4, 2), (4, 4, 4))
+    def test_buffers_fit_vmem(self, tile, window, buffers):
+        spec = self._spec(tile, window=window)
+        got = tiling.decode_num_buffers(spec, self._VMEM_LIMIT)
+        self.assertEqual(got, buffers)
+        if got > 2:
+            per_buffer = (
+                tiling.get_declared_vmem_bytes(spec)
+                - tiling.get_declared_vmem_bytes(dataclasses.replace(spec, tile_b=0))
+            ) // 2
+            footprint = tiling.get_vmem_estimate_bytes(**dataclasses.asdict(spec))
+            self.assertLessEqual(footprint + (got - 2) * per_buffer, self._VMEM_LIMIT)
+
+    @pytest.mark.tpu_test
+    @mock.patch.object(envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", False)
+    def test_batch_tiling_is_bitwise_the_fixed_tile(self):
+        """T=8 x 5 buffers at 64 rows reorders only DMAs: results are bitwise T=4's."""
+        n_kq, n_v, d_k, d_v, kernel_size = 4, 8, 128, 128, 4
+        dim = 2 * n_kq * d_k + n_v * d_v
+        num_seqs, max_seqs, num_blocks = 61, 128, 160
+        keys = jax.random.split(jax.random.key(0), 8)
+        qkv = jax.random.normal(keys[0], (64, dim), jnp.bfloat16)
+        b = jax.random.normal(keys[1], (64, n_v), jnp.bfloat16)
+        a = jax.random.normal(keys[2], (64, n_v), jnp.bfloat16)
+        conv = jax.random.normal(
+            keys[3], (num_blocks, kernel_size - 1, dim), jnp.float32
+        )
+        rec = 0.1 * jax.random.normal(keys[4], (num_blocks, n_v, d_k, d_v), jnp.float32)
+        conv_weight = jax.random.normal(keys[5], (dim, 1, kernel_size), jnp.bfloat16)
+        a_log = jnp.log(jax.random.uniform(keys[6], (n_v,), jnp.float32, 1.0, 16.0))
+        dt_bias = jax.random.normal(keys[7], (n_v,), jnp.float32)
+        seqs = jnp.arange(max_seqs)
+        q_loc = jnp.minimum(jnp.arange(max_seqs + 1), num_seqs).astype(jnp.int32)
+        blocks = jax.random.permutation(jax.random.key(1), jnp.arange(1, num_blocks))
+        state_indices = jnp.where(seqs < num_seqs, blocks[:max_seqs], 0).astype(
+            jnp.int32
+        )
+        seq_lens = jnp.where(seqs < num_seqs, 1537, 0).astype(jnp.int32)
+        distribution = jnp.array([num_seqs] * 3, dtype=jnp.int32)
+
+        def run(decode_tile_size):
+            return wrapper.fused_conv1d_gdn(
+                qkv,
+                b,
+                a,
+                (conv.copy(), rec.copy()),
+                conv_weight,
+                None,
+                a_log,
+                dt_bias,
+                q_loc,
+                state_indices,
+                distribution,
+                seq_lens,
+                ckpt_indices=state_indices.reshape(-1, 1),
+                n_kq=n_kq,
+                n_v=n_v,
+                d_k=d_k,
+                d_v=d_v,
+                kernel_size=kernel_size,
+                batched_only=True,
+                decode_tile_size=decode_tile_size,
+            )
+
+        (conv_new, rec_new), out_new = run(None)
+        (conv_old, rec_old), out_old = run(4)
+        np.testing.assert_array_equal(np.asarray(out_new), np.asarray(out_old))
+        np.testing.assert_array_equal(np.asarray(conv_new), np.asarray(conv_old))
+        np.testing.assert_array_equal(np.asarray(rec_new), np.asarray(rec_old))
+        touched = np.asarray(state_indices[:num_seqs])
+        self.assertFalse(
+            np.array_equal(np.asarray(rec_new)[touched], np.asarray(rec)[touched])
+        )

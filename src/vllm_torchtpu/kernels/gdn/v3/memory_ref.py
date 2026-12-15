@@ -347,9 +347,10 @@ class StateInBufferedRef(_GranuleStateRef):
     [seq_tile_size, 1, *state_shape], read from the checkpoint of the last
     accepted token (`read_offset`) into position 0 of row `idx`.
 
-    Loads have their own double-buffered window, separate from the stores'
-    (`StateOutBufferedRef`), so the load for tile p + 2, issued during step
-    p + 1, cannot overwrite the slot that tile p's store is still reading.
+    Loads have their own N-buffered window (N = cfg.num_buffers), separate
+    from the stores' (`StateOutBufferedRef`), so the load for tile p + N,
+    issued during step p + N - 1, cannot overwrite the slot that tile p's
+    store is still reading.
     """
 
     def copy_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
