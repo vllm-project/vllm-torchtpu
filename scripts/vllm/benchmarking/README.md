@@ -504,7 +504,9 @@ The workflow stays inert until `vars.UBENCH_EVAL_LIVE` is set to `'true'` on
 `vllm-project/vllm-torchtpu`.
 
 An external outbound-only uBench polling service watches completed successful
-`workflow_dispatch` runs of `ubench-eval.yml`. It parses the workflow's
+`workflow_dispatch` runs of `ubench-eval.yml` whose `head_branch` is `main`
+(runs dispatched from other branches are rejected fail-closed so branch copies
+cannot drop input checks or alter `run-name`). It parses the workflow's
 `run-name` wire format:
 
 ```text
