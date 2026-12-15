@@ -585,7 +585,11 @@ def _fused_comms_spec() -> str:
 
     global _fused_comms_logged
     spec = envs.TPU_MINIMAX_M3_DCP_FUSED_COMMS
-    if spec.strip() and not _fused_comms_logged:
+    # Dynamo cannot trace logging; the first call may come from inside a
+    # traced forward, so log only outside tracing.
+    import torch
+
+    if spec.strip() and not _fused_comms_logged and not torch.compiler.is_compiling():
         _fused_comms_logged = True
         init_logger(__name__).warning(
             "%s=%s: MSA DCP decode steps in those token intervals gather their "
