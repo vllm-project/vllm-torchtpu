@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """TPU_MINIMAX_M3_INDEXER_DECODE_OPT items noclamp / full / counts / tail<N> /
-defer / lanes / ds / spread / pages<N> / even / oneclass / vout / half: the decode
+defer / lanes / ds / spread / pages<N> / even / oneclass / vout / half / unpair /
+pp<N> / pmin<N> / nb / cs<counts>: the decode
 (token-major, transposed) block_scores tiles give the same bits as the default
 kernel on a folded 4-bit index cache (Pallas interpret mode)."""
 
@@ -45,9 +46,7 @@ def _case(seed, ctx, max_num_seqs, pages_per_seq, q_lens=None):
         jax.random.fold_in(key, 1), (pool, D), jnp.float32, 0.01, 0.03
     )
     cache = msa_fp4.pack_rows(nib, scl)
-    q = jax.random.normal(
-        jax.random.fold_in(key, 2), (int(cu[num]), 1, D), jnp.float32
-    )
+    q = jax.random.normal(jax.random.fold_in(key, 2), (int(cu[num]), 1, D), jnp.float32)
     args = (
         q.astype(jnp.bfloat16),
         cache,
@@ -96,6 +95,11 @@ CTX = [128 * 300 + 5, 128 * 150, 128 * 33 + 1, 128 * 130, 128 * 470 + 77]
         "noclamp,lanes,defer",
         "noclamp,lanes,full",
         "lanes,defer,counts",
+        "noclamp,lanes,unpair",
+        "noclamp,lanes,unpair,ds,pp3,counts",
+        "noclamp,defer,lanes,ds,spread,nb",
+        "noclamp,defer,lanes,ds,spread,pages256,unpair,pp3,pmin384,oneclass,vout,nb,cs34568",
+        "noclamp,lanes,ds,spread,unpair,pp3,nb",
     ],
 )
 def test_decode_opt_same_bits(monkeypatch, spec):
@@ -126,6 +130,14 @@ def test_decode_opt_same_bits(monkeypatch, spec):
         "noclamp,defer,lanes,ds,spread,pages256,even,half",
         "noclamp,lanes,ds,spread,pages256,even,oneclass,half",
         "noclamp,defer,lanes,ds,spread,pages256,even,oneclass,vout,half",
+        "noclamp,defer,lanes,ds,pp3",
+        "noclamp,defer,lanes,ds,pages256,even,pp3",
+        "noclamp,defer,lanes,ds,spread,pages256,even,oneclass,vout,nb",
+        "noclamp,defer,lanes,ds,spread,pages256,even,nball",
+        "noclamp,lanes,ds,spread,pages512,counts,nb",
+        "noclamp,defer,lanes,ds,spread,pages256,oneclass,vout,nb,cs34568",
+        # Composes with `even` and `half` (nb's bodies replace half's).
+        "noclamp,defer,lanes,ds,spread,pages256,even,half,oneclass,vout,nb,cs34568",
     ],
 )
 def test_decode_opt_wide_groups_same_bits(monkeypatch, spec):
@@ -139,6 +151,25 @@ def test_decode_opt_wide_groups_same_bits(monkeypatch, spec):
     assert _run(monkeypatch, spec, args, lower=True) != _run(
         monkeypatch, "noclamp,defer,lanes", args, lower=True
     )
+
+
+# Requests of at most half a 256-page group (DCP 8 decode contexts, 2-4 live
+# chunks: nb's bodies for an ahead group of at most half), and one of 200
+# pages (the bodies for a larger ahead group, a 5-6 chunk body).
+SMALL_CTX = [128 * 90 + 3, 128 * 100, 128 * 33 + 1, 128 * 120, 128 * 128, 128 * 64]
+
+
+@pytest.mark.parametrize(
+    "ctx", [SMALL_CTX, SMALL_CTX[:5], SMALL_CTX[:3] + [128 * 200] + SMALL_CTX[3:]]
+)
+def test_decode_opt_small_groups_same_bits(monkeypatch, ctx):
+    args, cu = _case(6, ctx, 8, 512)
+    spec = "noclamp,defer,lanes,ds,spread,pages256,oneclass,vout,nb,cs34568"
+    base = _valid(_run(monkeypatch, "", args), cu, ctx)
+    got = _valid(_run(monkeypatch, spec, args), cu, ctx)
+    for b, g in zip(base, got):
+        assert np.isfinite(b).all()
+        np.testing.assert_array_equal(g, b)
 
 
 def test_decode_opt_oneclass_long_request_same_bits(monkeypatch):
@@ -182,6 +213,19 @@ def test_decode_opt_pages_keep_score_width(monkeypatch):
     assert _run(monkeypatch, "noclamp,defer,lanes,pages256", args, lower=True) == plain
 
 
+def test_decode_opt_pages_min_rows(monkeypatch):
+    """``pmin<N>``: calls of fewer than N query rows (here 40) keep the
+    default groups; from N rows ``pages`` applies."""
+    args, cu = _case(4, CTX, 6, 512)
+    plain = _run(monkeypatch, "noclamp,defer,lanes", args, lower=True)
+    wide = _run(monkeypatch, "noclamp,defer,lanes,pages256", args, lower=True)
+    assert wide != plain
+    pmin41 = _run(monkeypatch, "noclamp,defer,lanes,pages256,pmin41", args, lower=True)
+    assert pmin41 == plain
+    pmin40 = _run(monkeypatch, "noclamp,defer,lanes,pages256,pmin40", args, lower=True)
+    assert pmin40 == wide
+
+
 def test_decode_opt_parse(monkeypatch):
     monkeypatch.setenv(
         "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "noclamp,full,counts,tail16"
@@ -194,7 +238,18 @@ def test_decode_opt_parse(monkeypatch):
     assert not o.half
     monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "pages256+half")
     assert msa_indexer.decode_opt().half
-    for bad in ("tail5", "pages192"):
+    monkeypatch.setenv(
+        "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "pages256+pmin384+pp3+unpair"
+    )
+    o = msa_indexer.decode_opt()
+    assert (o.pages, o.pages_min_rows, o.per_pair, o.unpair) == (256, 384, 3, True)
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "ds+nb")
+    assert msa_indexer.decode_opt().next_bodies == 1
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "ds+nball")
+    assert msa_indexer.decode_opt().next_bodies == 2
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "ds+cs8543")
+    assert msa_indexer.decode_opt().count_set == (3, 4, 5, 8)
+    for bad in ("tail5", "pages192", "pp0", "pmin"):
         monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", bad)
         with pytest.raises(ValueError):
             msa_indexer.decode_opt()
