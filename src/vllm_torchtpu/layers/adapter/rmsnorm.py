@@ -939,7 +939,11 @@ def arm_next_qkva(model: torch.nn.Module) -> int:
                 float(cast(float, w.q_a_layernorm.variance_epsilon)),
                 float(cast(float, w.kv_a_layernorm.variance_epsilon)),
             ),
-            "ranks": (int(w.q_lora_rank), int(w.kv_lora_rank), int(w.qk_rope_head_dim)),
+            "ranks": (
+                int(cast(int, w.q_lora_rank)),
+                int(w.kv_lora_rank),
+                int(w.qk_rope_head_dim),
+            ),
             "tile_k": int(fused_norm_qkva.TILE_K),
             "emit_y": bool(getattr(ln_in1, "_nq_emit_y", True)),
             "slabs": int(nvfp4.S5A_SLABS),

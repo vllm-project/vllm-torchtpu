@@ -213,6 +213,7 @@ def _kernel(
     for j in range(n_tiles):
         if j < rw:
             # w_resident: slab j from the resident input; same [n_out, t] tile.
+            assert w_res is not None  # rw > 0 only with the resident input
             wsrc, slot = w_res, j
         else:
             w_copy(j).wait()

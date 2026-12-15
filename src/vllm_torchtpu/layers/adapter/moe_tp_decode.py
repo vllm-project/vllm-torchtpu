@@ -1413,6 +1413,7 @@ def _build_jax_op_next_qkva(
         )
 
     # jax_op takes a fixed-length tuple return (as rmsnorm._get_norm_qkva_op).
+    # pyrefly: ignore[not-a-type]
     fn.__annotations__["return"] = tuple[(jax.Array,) * n_out]
 
     def fake(x, *args, **kwargs):

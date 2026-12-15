@@ -2579,6 +2579,7 @@ def moe_tp_decode_nvfp4(
     )
     operands = (*metas, x, scores, bias.reshape(1, e_pad), *weights)
     if pf_s:
+        assert qkva_next is not None  # pf_s > 0 only with qkva_next (checked above)
         # TPU_GLMMK_S5A_PREFETCH_QKVA: _pfq_entry splits the refs (metas, 11
         # base inputs, the N-major qkv_a weight, out_ref, w_res, base scratch,
         # one DMA semaphore last).
