@@ -2015,13 +2015,17 @@ class TestBootstrapUnits(unittest.TestCase):
     def test_wheel_smoke_test_runs_only_where_a_release_is_checked(self) -> None:
         # The step is in stage 0, which every suite with the wheel lane uploads,
         # and holds a TPU chip. It checks the wheels ahead of a release: its `if`
-        # keeps it off PR, /ci run and main's merge-queue builds, and off the
-        # builds that run no TPU. The vLLM pin's promotion waits for it too.
+        # keeps it off PR, /ci run and main's merge-queue builds that do not run
+        # the nightly suite, and off the builds that run no TPU. The vLLM pin's
+        # promotion waits for it too.
         def smoke_step(rec: _RunRecorder) -> dict[str, Any]:
             (content,) = [c for tag, c, _ in rec.uploads if tag == "build_wheels"]
             (group,) = yaml.safe_load(content)["steps"]
             (step,) = [s for s in group["steps"] if s["key"] == "smoke_test_wheels"]
             return step
+
+        def pr_labels(label: str) -> dict[str, str]:
+            return {"BUILDKITE_PULL_REQUEST_LABELS": f"ready,{label}"}
 
         pr = {"BUILDKITE_PULL_REQUEST": "42"}
         queue = {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main", **pr}
@@ -2033,16 +2037,14 @@ class TestBootstrapUnits(unittest.TestCase):
         }
         canary = {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-vllm"}
         nightly = {"NIGHTLY": "1"}
+        default = {"CI_SUITE": "default"}
+        release = {"BUILDKITE_BRANCH": "releases/v0.32.0"}
         author = {"BUILDKITE_BUILD_AUTHOR_EMAIL": "a@example.com"}
         for name, env, labels, runs in (
             ("main after a merge", post_merge, (), True),
-            (
-                "main's nightly",
-                {**main, "BUILDKITE_SOURCE": "schedule", **nightly},
-                (),
-                True,
-            ),
-            ("release branch", {"BUILDKITE_BRANCH": "releases/v0.32.0"}, (), True),
+            ("main, started by hand", {**main, "BUILDKITE_SOURCE": "ui"}, (), True),
+            ("release branch", release, (), True),
+            ("release branch with CI_SUITE=default", {**release, **default}, (), True),
             ("release tag", {"BUILDKITE_TAG": "v0.32.0"}, (), True),
             ("vLLM canary", canary, (), True),
             # A suite that promotes the vLLM pin runs it whatever the build is.
@@ -2053,19 +2055,33 @@ class TestBootstrapUnits(unittest.TestCase):
                 True,
             ),
             # It runs what a build of the release branch runs
-            # (test_scope_equivalence_across_channels).
+            # (test_scope_equivalence_across_channels): the nightly suite.
             (
                 "merge queue of a release branch",
                 {**queue, "BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "releases/v0.32.0"},
                 (),
                 True,
             ),
-            # Not a build a release is checked by, NIGHTLY=1 or not.
+            # release/ci_gate.py accepts a nightly-suite build of any branch,
+            # and of a PR.
+            ("another branch with NIGHTLY=1", nightly, (), True),
+            (
+                "another branch with NIGHTLY=1 and CI_SUITE=default",
+                {**nightly, **default},
+                (),
+                True,
+            ),
+            (
+                "pr with run-full-ci",
+                {**pr, **author, **pr_labels("run-full-ci")},
+                (),
+                True,
+            ),
+            # Not a build a release is checked by.
             ("another branch", {"BUILDKITE_BRANCH": "feature"}, (), False),
-            ("another branch with NIGHTLY=1", nightly, (), False),
             (
                 "canary pipeline, no promotion",
-                {**canary, "CI_SUITE": "default"},
+                {**canary, **default},
                 (),
                 False,
             ),
@@ -2074,13 +2090,19 @@ class TestBootstrapUnits(unittest.TestCase):
             ("pr from main", {**pr, **main}, (), False),
             ("/ci run on main", {"CI_RUN_TPU": "1", **main}, (), False),
             ("merge queue", queue, (), False),
-            # pr+cpu-only: no TPU lanes.
+            # pr+cpu-only: no TPU lanes, NIGHTLY=1 or not.
             ("skip-tpu-ci main after a merge", post_merge, ("skip-tpu-ci",), False),
+            (
+                "skip-tpu-ci pr with NIGHTLY=1",
+                {**pr, **nightly, **pr_labels("skip-tpu-ci")},
+                (),
+                False,
+            ),
             # CI_SUITE picks the suite whatever the build is: its TPU lanes go
             # up, and on main the smoke test with them.
             (
                 "skip-tpu-ci main after a merge with CI_SUITE=default",
-                {**post_merge, "CI_SUITE": "default"},
+                {**post_merge, **default},
                 ("skip-tpu-ci",),
                 True,
             ),
@@ -2095,6 +2117,14 @@ class TestBootstrapUnits(unittest.TestCase):
                     step.get("concurrency_group"),
                     "tpu-pr/a@example.com" if by_author else None,
                 )
+
+        # The perf suite has no wheel lane, so no smoke test: on main and with
+        # NIGHTLY=1 too.
+        rec = self._run_bootstrap({**main, **nightly, "CI_SUITE": "perf"})
+        self.assertNotIn("build_wheels", [tag for tag, _, _ in rec.uploads])
+        self.assertEqual(
+            {env["RUN_WHEEL_SMOKE_TEST"] for _, _, env in rec.uploads}, {"0"}
+        )
 
     def test_orchestration_single_stage_and_skip_flows(self) -> None:
         # PR skip-tpu-ci & post-merge main webhook upload ONLY the CPU stage:
