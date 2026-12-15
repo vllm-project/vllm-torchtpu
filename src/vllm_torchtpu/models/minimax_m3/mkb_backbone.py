@@ -126,6 +126,12 @@ def _kv_rows(attn: Any, layer_id: int, l0: int) -> tuple:
     if not envs.TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK:
         return ()
     kv, idx, sc = attn.kv_cache.kv_cache, attn.index_cache.kv_cache, attn.scale_cache.kv_cache
+    if kv.numel() == 0 and idx.numel() == 0:
+        # arm runs in load_model, before the KV cache manager binds the stacks (the caches are still the empty
+        # placeholders): the rows come from the layer ids and the scale share from the env; the stacks' rows are
+        # checked by the cache manager's allocation (allocate_layer_kv_stacks)
+        share = int(attn._scale_page_share(layer_id))
+        return (("kv", layer_id - l0), ("idx", layer_id - l0), ("sc", (1, layer_id - l0, share)))
     if kv.dim() != 5 or idx.dim() != 5 or sc.dim() != 4:
         raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: the KV caches are not layer-major stacks "
                            f"(kv {list(kv.shape)}, index {list(idx.shape)}, scale {list(sc.shape)})")
@@ -1000,6 +1006,8 @@ def _prologue_fn(dcp: int, topk: int, decode_rows: int):
         positions = jnp.pad(positions, (0, t - positions.shape[0]))
         if is_padding.shape[0] < t:
             is_padding = jnp.pad(is_padding, (0, t - is_padding.shape[0]), constant_values=True)
+        if kv0.ndim == 5:  # KV_STACK: one layer's value for the statics (shapes only; the slices are dead)
+            kv0, idx0 = kv0[0], idx0[0]
         meta = prologue.StepMeta(seq_lens=seq_lens, block_tables=block_tables, query_start_loc=query_start_loc,
                                  request_distribution=request_distribution, positions=positions.astype(I32),
                                  dcp_rank=dcp_rank, cos_sin_cache=cos_sin_cache, is_padding=is_padding)

@@ -2433,8 +2433,23 @@ def _get_msa_dcp_split_ops(
             msa_fp4.rotate_queries(q),
         )
 
-    def _score_stk_jax(k, v, index_q, index_k, kv_cache, index_cache, scale_cache, seq_lens, block_tables,
-                       query_start_loc, request_distribution, dcp_rank, dcp_lane, kv_stack_layer, q):
+    def _score_stk_jax(
+        k: jax.Array,
+        v: jax.Array,
+        index_q: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        dcp_rank: jax.Array,
+        dcp_lane: jax.Array,
+        kv_stack_layer: jax.Array,
+        q: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
         # the layer-stacked caches (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK): the layer operand before q
         return _score_jax(k, v, index_q, index_k, kv_cache, index_cache, scale_cache, seq_lens, block_tables,
                           query_start_loc, request_distribution, dcp_rank, dcp_lane, q, layer=kv_stack_layer)
