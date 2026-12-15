@@ -26,7 +26,9 @@ import hashlib
 import os
 import threading
 import time
+import weakref
 from collections import OrderedDict
+from typing import Any
 
 from vllm_torchtpu.logger import init_logger
 
@@ -60,6 +62,7 @@ class _Entry:
         "ntok",
         "prefix_str",
         "prefix_hash",
+        "refs",
     )
 
     def __init__(
@@ -78,10 +81,16 @@ class _Entry:
         self.ntok = len(ids)
         self.prefix_str = prefix_str
         self.prefix_hash = prefix_hash
+        self.refs = 0  # index keys that point at this entry
 
 
 class PrefixTokenCache:
-    """Thread-safe LRU of tokenized prompts addressable by boundary prefixes."""
+    """Thread-safe LRU of tokenized prompts addressable by boundary prefixes.
+
+    A prompt's entry takes over every prefix key it shares with older
+    entries, and an entry left with no key is dropped at once: the next turn
+    of a conversation replaces the entry of the turn before it.
+    """
 
     def __init__(
         self,
@@ -147,28 +156,34 @@ class PrefixTokenCache:
 
     # --------------------------------------------------------------- encode
     def encode(self, text: str) -> list[int]:
-        if self.disabled:
+        with self._lock:
+            if self.disabled:
+                entries = None
+            else:
+                self.calls += 1
+                # The prefix scan below reads this snapshot without the lock,
+                # so other threads can look up and insert while it runs.
+                entries = tuple(self._entries.values())
+        if entries is None:
             return self._encode(text)
         t0 = time.perf_counter()
-        self.calls += 1
 
         # Incremental multi-turn fast path: if `text` starts with a cached
         # entry's prefix up to its last `<|im_start|>` boundary, reuse its
         # UTF-8 boundary offsets and blake2b prefix keys and only encode/hash
         # the new suffix turns.
         matched_entry: _Entry | None = None
-        with self._lock:
-            for e in reversed(self._entries.values()):
-                cpos0 = len(e.prefix_str)
-                if (
-                    cpos0 > 0
-                    and e.prefix_hash is not None
-                    and len(text) > cpos0
-                    and text.startswith(BOUNDARY, cpos0)
-                    and text.startswith(e.prefix_str)
-                ):
-                    matched_entry = e
-                    break
+        for e in reversed(entries):
+            cpos0 = len(e.prefix_str)
+            if (
+                cpos0 > 0
+                and e.prefix_hash is not None
+                and len(text) > cpos0
+                and text.startswith(BOUNDARY, cpos0)
+                and text.startswith(e.prefix_str)
+            ):
+                matched_entry = e
+                break
 
         b: bytes | None = None
         # Read below only when matched_entry is set, which also sets them.
@@ -257,16 +272,21 @@ class PrefixTokenCache:
             # boundary token offsets: reuse the entry's slice for the shared prefix
             bounds = e.bounds[:bi]
             bounds.extend((bpos[bi + j], tok_idx + bt[j]) for j in range(nb_suffix))
-            self.hits += 1
-            self.tokens_reused += tok_idx
-            self.tokens_encoded += len(suf_ids)
-            if self.verified < self._verify_first or (
-                self._verify_every and self.hits % self._verify_every == 0
-            ):
+            with self._lock:
+                self.hits += 1
+                self.tokens_reused += tok_idx
+                self.tokens_encoded += len(suf_ids)
+                # The slot is taken under the lock, so each of the first
+                # verify_first hits is checked once, whatever the threads do.
+                verify = self.verified < self._verify_first or bool(
+                    self._verify_every and self.hits % self._verify_every == 0
+                )
+                if verify:
+                    self.verified += 1
+            if verify:
                 full = self._encode(text)
-                self.verified += 1
                 if full != ids:
-                    self.disabled = True
+                    self._disable()
                     logger.error(
                         "%s verify mismatch (len %d vs %d); disabling "
                         "the tokenize prefix cache permanently",
@@ -275,7 +295,8 @@ class PrefixTokenCache:
                         len(ids),
                     )
                     return full
-            self.time_hit_s += time.perf_counter() - t0
+            with self._lock:
+                self.time_hit_s += time.perf_counter() - t0
         else:
             if b is None:
                 b = text.encode("utf-8", "surrogatepass")
@@ -297,10 +318,11 @@ class PrefixTokenCache:
                     pass
             except ValueError:
                 bounds = None
-            self.misses += 1
-            self.miss_tokens += len(ids)
-            self.tokens_encoded += len(ids)
-            self.time_miss_s += time.perf_counter() - t0
+            with self._lock:
+                self.misses += 1
+                self.miss_tokens += len(ids)
+                self.tokens_encoded += len(ids)
+                self.time_miss_s += time.perf_counter() - t0
             if bounds is None:
                 return ids
 
@@ -326,7 +348,13 @@ class PrefixTokenCache:
         prefix_str: str = "",
         prefix_hash=None,
     ):
+        if len(ids) > self._max_tokens or self._max_entries <= 0:
+            # It cannot fit: inserting it first would evict every cached
+            # prompt and then the prompt itself.
+            return
         with self._lock:
+            if self.disabled:
+                return
             eid = self._next_eid
             self._next_eid += 1
             e = _Entry(
@@ -341,7 +369,17 @@ class PrefixTokenCache:
             self._total_tokens += e.ntok
             idx = self._index
             for j, k in enumerate(keys):
+                prev = idx.get(k)
                 idx[k] = (eid, bounds[j][1])
+                e.refs += 1
+                if prev is not None:
+                    owner = self._entries[prev[0]]
+                    owner.refs -= 1
+                    if owner.refs == 0:
+                        # Its token ids can no longer be served: every hit
+                        # is found through the index.
+                        del self._entries[prev[0]]
+                        self._total_tokens -= owner.ntok
             while self._entries and (
                 len(self._entries) > self._max_entries
                 or self._total_tokens > self._max_tokens
@@ -353,7 +391,19 @@ class PrefixTokenCache:
                     if v is not None and v[0] == old_eid:
                         del idx[k]
 
+    def _disable(self) -> None:
+        """Turn the cache off for good and free its entries at once."""
+        with self._lock:
+            self.disabled = True
+            self._entries.clear()
+            self._index.clear()
+            self._total_tokens = 0
+
     def stats(self) -> dict:
+        with self._lock:
+            return self._stats_locked()
+
+    def _stats_locked(self) -> dict:
         ns_per_tok = (
             (self.time_miss_s / self.miss_tokens * 1e9) if self.miss_tokens else 0.0
         )
@@ -376,9 +426,12 @@ class PrefixTokenCache:
 
     def _maybe_log(self):
         now = time.monotonic()
-        if now - self._last_log >= self._log_period:
+        with self._lock:
+            if now - self._last_log < self._log_period:
+                return
             self._last_log = now
-            logger.debug("%s stats %s", _LOG_PREFIX, self.stats())
+            stats = self._stats_locked()
+        logger.debug("%s stats %s", _LOG_PREFIX, stats)
 
 
 _INSTALLED = False
@@ -426,24 +479,81 @@ def _build_cache_for(
         # encode_batch() runs inside py.allow_threads like vLLM's stock path.
         return get_tok().encode_batch([s], add_special_tokens=False)[0].ids
 
-    # Safety checks: boundary token is atomic and post-processor adds nothing.
+    # Safety checks: the boundary token is atomic, and neither the copy's
+    # post-processor nor the tokenizer itself adds a token, with
+    # add_special_tokens on or off (the cached path serves both).
     probe = "x<|im_start|>user\nhi<|im_end|>\n"
     t = get_tok()
+    probe_ids = encode(probe)
     if (
         t.encode("a", add_special_tokens=True).ids
         != t.encode("a", add_special_tokens=False).ids
-        or encode(probe) != tokenizer(probe, add_special_tokens=False)["input_ids"]
-        or encode(probe).count(boundary_id) != 1
+        or probe_ids != tokenizer(probe, add_special_tokens=False)["input_ids"]
+        or probe_ids != tokenizer(probe, add_special_tokens=True)["input_ids"]
+        or probe_ids.count(boundary_id) != 1
     ):
         logger.warning("%s tokenizer safety probe failed; not enabled", _LOG_PREFIX)
         return None
     return PrefixTokenCache(encode, boundary_id, max_tokens=max_tokens)
 
 
+class _RendererCaches:
+    """The installed wrapper's caches, one per renderer, and its off switch.
+
+    Each renderer gets a cache of its own tokenizer, built on its first
+    eligible prompt (``None`` when that tokenizer cannot have one) and freed
+    with the renderer. Every read and write takes one lock, and a cache is
+    built under it, so a renderer's cache is built at most once.
+    """
+
+    def __init__(self, max_tokens: int):
+        self._max_tokens = max_tokens
+        self._lock = threading.Lock()
+        self._caches: weakref.WeakKeyDictionary[Any, PrefixTokenCache | None] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._off = False
+
+    def is_off(self) -> bool:
+        with self._lock:
+            return self._off
+
+    def turn_off(self) -> None:
+        """For good: every later prompt takes vLLM's tokenization, and every
+        cache is dropped, which frees its entries."""
+        with self._lock:
+            self._off = True
+            self._caches.clear()
+
+    def get(self, renderer) -> PrefixTokenCache | None:
+        with self._lock:
+            if self._off:
+                return None
+            if renderer in self._caches:
+                return self._caches[renderer]
+            try:
+                cache = _build_cache_for(renderer.get_tokenizer(), self._max_tokens)
+            except Exception:
+                # Off before the lock is released, so a thread waiting for it
+                # does not build again; the wrapper's handler logs the error.
+                self._off = True
+                self._caches.clear()
+                raise
+            self._caches[renderer] = cache
+        if cache is not None:
+            logger.info(
+                "%s active: incremental prompt tokenization at %s boundaries (pid %d)",
+                _LOG_PREFIX,
+                BOUNDARY,
+                os.getpid(),
+            )
+        return cache
+
+
 def maybe_install_tokenize_prefix_cache(max_tokens: int = MAX_TOKENS) -> bool:
     """Monkeypatch BaseRenderer._tokenize_prompt (API server). Idempotent.
 
-    ``max_tokens`` bounds the token ids the cache keeps.
+    ``max_tokens`` bounds the token ids each renderer's cache keeps.
     """
     global _INSTALLED
     if _INSTALLED:
@@ -458,31 +568,11 @@ def maybe_install_tokenize_prefix_cache(max_tokens: int = MAX_TOKENS) -> bool:
         return False
 
     orig = rbase.BaseRenderer._tokenize_prompt
-    cache_lock = threading.Lock()
-    # "off": set by the first unexpected error or a verify mismatch; from then
-    # on every prompt takes vLLM's own tokenization and the cache is dropped.
-    state: dict = {"cache": None, "tried": False, "off": False}
-
-    def _get_cache(renderer):
-        if not state["tried"]:
-            with cache_lock:
-                if not state["tried"]:
-                    state["cache"] = _build_cache_for(
-                        renderer.get_tokenizer(), max_tokens
-                    )
-                    state["tried"] = True
-                    if state["cache"] is not None:
-                        logger.info(
-                            "%s active: incremental prompt "
-                            "tokenization at %s boundaries (pid %d)",
-                            _LOG_PREFIX,
-                            BOUNDARY,
-                            os.getpid(),
-                        )
-        return state["cache"]
+    # Turned off by the first unexpected error or a verify mismatch.
+    caches = _RendererCaches(max_tokens)
 
     def _tokenize_prompt(self, prompt, params):
-        if state["off"]:
+        if caches.is_off():
             return orig(self, prompt, params)
         try:
             if (
@@ -492,15 +582,18 @@ def maybe_install_tokenize_prefix_cache(max_tokens: int = MAX_TOKENS) -> bool:
                 and isinstance(prompt.get("prompt"), str)
             ):
                 kw = params.get_encode_kwargs()
-                if set(kw) <= {"truncation", "max_length", "add_special_tokens"}:
-                    cache = _get_cache(self)
-                    if cache is not None and cache.disabled:
-                        # A verify mismatch turned it off for good: free its entries.
-                        state["off"] = True
-                        state["cache"] = None
-                    elif cache is not None:
+                plain = set(kw) <= {"truncation", "max_length", "add_special_tokens"}
+                max_len = kw.get("max_length")
+                # Truncation without a max_length truncates to the tokenizer's
+                # model_max_length, which only vLLM's path applies.
+                if plain and not (kw.get("truncation") and max_len is None):
+                    cache = caches.get(self)
+                    if cache is not None:
                         ids = cache.encode(prompt["prompt"])
-                        max_len = kw.get("max_length")
+                        if cache.disabled:
+                            # A verify mismatch turned it off for good and
+                            # freed its entries: drop it at once.
+                            caches.turn_off()
                         if not (
                             kw.get("truncation")
                             and max_len is not None
@@ -510,9 +603,8 @@ def maybe_install_tokenize_prefix_cache(max_tokens: int = MAX_TOKENS) -> bool:
         except Exception as e:  # never break serving
             # The first unexpected error turns the cache off for good: a vLLM
             # change that breaks this wrapper would otherwise fail, and log, on
-            # every request. Dropping the cache frees its entries.
-            state["off"] = True
-            state["cache"] = None
+            # every request. Dropping the caches frees their entries.
+            caches.turn_off()
             logger.warning(
                 "%s %s in the cached tokenization (%s); the cache is off and "
                 "every prompt now uses vLLM's tokenization",

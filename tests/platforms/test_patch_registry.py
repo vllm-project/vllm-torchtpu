@@ -140,21 +140,6 @@ def test_nonmatching_model_does_not_consume_patch(registry):
     callbacks.model.assert_called_with(model_config=config)
 
 
-def test_vllm_config_reaches_only_the_patches_that_ask_for_it(registry):
-    reg, callbacks = registry
-    callbacks.wants = Mock(side_effect=lambda vllm_config: vllm_config.enabled)
-    callbacks.plain = Mock(return_value=None)
-    patch = _patch(reg, callbacks, "wants", ("platform_activation",), vllm_config=True)
-    _patch(reg, callbacks, "plain", ("platform_activation",))
-    reg.apply("platform_activation", vllm_config=SimpleNamespace(enabled=False))
-    assert patch.target not in reg._applied
-    config = SimpleNamespace(enabled=True)
-    reg.apply("platform_activation", vllm_config=config)
-    callbacks.wants.assert_called_with(vllm_config=config)
-    assert patch.target in reg._applied
-    callbacks.plain.assert_called_once_with()
-
-
 def test_refreshes_late_bindings_without_reinstalling(registry):
     reg, callbacks = registry
     callbacks.install = Mock()
@@ -255,6 +240,12 @@ def test_vllm_config_is_forwarded_when_requested(registry):
         model_config=True,
         vllm_config=False,
     )
+    # A callback that returns False stays eligible: the next engine config in
+    # the same stage reaches it again.
+    callbacks.opt_in = Mock(side_effect=[False, None])
+    opt_in = _patch(
+        reg, callbacks, "opt_in", ("platform_activation",), vllm_config=True
+    )
     model_cfg = object()
     vllm_cfg = object()
     reg.apply("platform_activation", model_config=model_cfg, vllm_config=vllm_cfg)
@@ -262,6 +253,14 @@ def test_vllm_config_is_forwarded_when_requested(registry):
         model_config=model_cfg, vllm_config=vllm_cfg
     )
     callbacks.without_cfg.assert_called_once_with(model_config=model_cfg)
+    callbacks.opt_in.assert_called_once_with(vllm_config=vllm_cfg)
+    assert opt_in.target not in reg._applied
+    later_cfg = object()
+    reg.apply("platform_activation", vllm_config=later_cfg)
+    callbacks.opt_in.assert_called_with(vllm_config=later_cfg)
+    assert opt_in.target in reg._applied
+    callbacks.with_cfg.assert_called_once()
+    callbacks.without_cfg.assert_called_once()
 
 
 def test_manifest_preserves_lifecycle_dependencies():

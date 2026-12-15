@@ -24,7 +24,7 @@ Off by default and installed by ``additional_config["tpu_frontend"]``
 
 from __future__ import annotations
 
-import multiprocessing
+import functools
 import os
 import time
 
@@ -126,27 +126,20 @@ def _tail_request(tokenizer, request, tail_n: int):
 
 
 def maybe_install_detok_prompt_tail() -> bool:
+    """Wrap FastIncrementalDetokenizer.__init__ to prime its DecodeStream with
+    the safe prompt tail. Idempotent.
+
+    Installed in every process that builds the engine config; only a process
+    that serves requests builds the detokenizer, so elsewhere the wrapper is
+    never reached. It relies on the pinned vLLM priming the DecodeStream with
+    ``request.prompt_token_ids``, which the tests check on vLLM's real class.
+    """
     global _DETOK_INSTALLED
     if _DETOK_INSTALLED:
         return False
     tail_n = DETOK_PROMPT_TAIL_TOKENS
-    pname = multiprocessing.current_process().name
-    # An API server is the main process, or a child vLLM's DP supervisor names
-    # APIServer_DPRank_<n> (ApiServer_<n> in older vLLM).
-    if not (pname == "MainProcess" or pname.lower().startswith("apiserver")):
-        logger.warning(
-            "%s not installed in process %r, which is not an API server",
-            _LOG_PREFIX,
-            pname,
-        )
-        return False
     try:
-        import inspect
-
         from vllm.v1.engine import detokenizer as detok_mod
-
-        cls = detok_mod.FastIncrementalDetokenizer
-        src = inspect.getsource(cls.__init__)
     except Exception as e:
         logger.warning(
             "%s cannot import FastIncrementalDetokenizer (%r); not enabled",
@@ -154,19 +147,13 @@ def maybe_install_detok_prompt_tail() -> bool:
             e,
         )
         return False
-    # Only patch the upstream shape we have proven equivalent: a DecodeStream
-    # primed with ``ids=request.prompt_token_ids``.
-    if "DecodeStream(" not in src or "ids=request.prompt_token_ids" not in src:
-        logger.warning(
-            "%s FastIncrementalDetokenizer.__init__ changed upstream; not enabled",
-            _LOG_PREFIX,
-        )
-        return False
 
+    cls = detok_mod.FastIncrementalDetokenizer
     orig_init = cls.__init__
     log_s = _DETOK_PROMPT_TAIL_LOG_S
     _DetokStats.last_log = time.monotonic()
 
+    @functools.wraps(orig_init)
     def __init__(self, tokenizer, request):
         primed = request
         try:
@@ -203,16 +190,12 @@ def maybe_install_detok_prompt_tail() -> bool:
             )
         orig_init(self, tokenizer, primed)
 
-    # pyrefly: ignore[missing-attribute]
-    __init__.__wrapped__ = orig_init
     cls.__init__ = __init__
     _DETOK_INSTALLED = True
     logger.info(
-        "%s installed FastIncrementalDetokenizer prompt-tail priming "
-        "(tail=%d, pid %d, %s)",
+        "%s installed FastIncrementalDetokenizer prompt-tail priming (tail=%d, pid %d)",
         _LOG_PREFIX,
         tail_n,
         os.getpid(),
-        pname,
     )
     return True

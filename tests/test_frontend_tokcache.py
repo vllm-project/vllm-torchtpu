@@ -13,8 +13,10 @@
 # limitations under the License.
 import gc
 import sys
+import threading
 import unittest
 import weakref
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -150,6 +152,39 @@ def test_a_verify_mismatch_returns_the_full_encode_and_turns_the_cache_off():
     assert cache.calls == 2
 
 
+def test_a_verify_mismatch_frees_the_cached_prompts_at_once():
+    """The cache that turns itself off drops its entries and index in the same
+    call, and caches nothing after it."""
+
+    def encode(s):
+        return _encode(s, context_after_bang=True)
+
+    cache = tokcache_mod.PrefixTokenCache(encode, BID, min_tokens=1)
+    cache.encode(_chat(2))
+    assert cache._entries and cache._index and cache._total_tokens
+    assert cache.encode(_chat(3)) == encode(_chat(3))
+    assert cache.disabled
+    assert not cache._entries and not cache._index and cache._total_tokens == 0
+    cache.encode(_chat(4))
+    assert not cache._entries and not cache._index
+
+
+def test_a_prompt_in_flight_when_the_cache_turns_off_is_not_cached():
+    """A prompt that was being encoded when another thread's check turned
+    the cache off is returned but not cached."""
+    first, second = _chat(2), _chat(3)
+
+    def encode(s):
+        if s not in (first, second):  # the suffix of second's hit
+            cache._disable()  # another thread's verify mismatch, meanwhile
+        return _encode(s)
+
+    cache = tokcache_mod.PrefixTokenCache(encode, BID, min_tokens=1)
+    assert cache.encode(first) == _encode(first)
+    assert cache.encode(second) == _encode(second)
+    assert cache.disabled and not cache._entries and not cache._index
+
+
 def test_a_suffix_with_an_extra_boundary_token_takes_the_full_encode(monkeypatch):
     logger = Mock()
     monkeypatch.setattr(tokcache_mod, "logger", logger)
@@ -196,19 +231,175 @@ def test_the_cache_evicts_the_least_recently_used_prompts_to_its_limits():
     assert by_tokens._total_tokens <= sizes[0] + sizes[1]
 
 
+def _branch(turns: int, name: str) -> str:
+    """The first ``turns`` turns of _chat, then a turn of its own."""
+    shared = "".join(f"{B}user\nturn {i} text!" for i in range(turns))
+    return shared + f"{B}user\n{name} text!{B}user\n"
+
+
 def test_eviction_keeps_a_shared_prefix_key_the_newer_entry_owns():
     """Two conversations that share their first turns share those prefix
-    keys; the index points them at the newer entry, and evicting the older
-    one leaves them in place."""
+    keys, and the index points them at the newer entry. The older one still
+    owns the key of its own later turn, so it stays until it is evicted, and
+    evicting it leaves the shared keys in place."""
     cache = tokcache_mod.PrefixTokenCache(_encode, BID, min_tokens=1, max_entries=1)
-    cache.encode(_chat(2, final="older"))
-    cache.encode(_chat(2, final="newer"))
+    older = _chat(3)
+    newer = _branch(2, "newer")
+    cache.encode(older)
+    cache.encode(newer)
     ((newer_eid, entry),) = cache._entries.items()
+    assert entry.ntok == len(_encode(newer))
     assert entry.keys and set(entry.keys) <= set(cache._index)
     assert all(cache._index[k][0] == newer_eid for k in entry.keys)
+    # The key only the evicted entry owned left the index with it.
+    assert len(cache._index) == len(entry.keys)
 
 
-def _toy_hf_tokenizer():
+def test_a_prompt_over_the_token_limit_leaves_the_cache_as_it_is():
+    """A prompt with more tokens than the limit is not cached, and the cached
+    prompts stay."""
+    cache = tokcache_mod.PrefixTokenCache(_encode, BID, min_tokens=1, max_tokens=100)
+    small, big = _conversation("small"), _conversation("big", turns=10)
+    assert len(_encode(small)) <= 100 < len(_encode(big))
+    assert cache.encode(small) == _encode(small)
+    assert cache.encode(big) == _encode(big)
+    ((_, entry),) = cache._entries.items()
+    assert entry.ids == _encode(small) and cache._total_tokens == entry.ntok
+    assert set(cache._index) == set(entry.keys)
+
+
+def test_a_conversations_earlier_turns_leave_the_cache():
+    """Each turn's prompt takes over every prefix key of the turn before it,
+    so the earlier turn's entry is dropped at once: after 20 turns the cache
+    holds one entry and only its tokens."""
+    cache = tokcache_mod.PrefixTokenCache(_encode, BID, min_tokens=1)
+    for turns in range(1, 21):
+        prompt = _chat(turns)
+        assert cache.encode(prompt) == _encode(prompt)
+    assert cache.misses == 1 and cache.hits == 19
+    ((eid, entry),) = cache._entries.items()
+    assert cache._total_tokens == entry.ntok == len(_encode(_chat(20)))
+    assert len(cache._index) == len(entry.keys) == 20
+    assert all(cache._index[k][0] == eid for k in entry.keys)
+
+
+def test_a_branch_keeps_the_entry_that_still_owns_a_prefix():
+    """An entry is dropped only when no prefix key points at it any more: a
+    branch takes over the shared turns' keys, the branched-from entry keeps
+    the keys of its own later turns and stays until its next turn takes
+    those."""
+    cache = tokcache_mod.PrefixTokenCache(_encode, BID, min_tokens=1)
+    main, branch, longer = _chat(6), _branch(4, "branch"), _chat(7)
+    for prompt in (main, branch):
+        assert cache.encode(prompt) == _encode(prompt)
+    assert sorted(e.ntok for e in cache._entries.values()) == sorted(
+        len(_encode(p)) for p in (main, branch)
+    )
+    assert cache.encode(longer) == _encode(longer)
+    by_size = {e.ntok: (eid, e) for eid, e in cache._entries.items()}
+    assert sorted(by_size) == sorted(len(_encode(p)) for p in (branch, longer))
+    branch_eid, branch_entry = by_size[len(_encode(branch))]
+    longer_eid, longer_entry = by_size[len(_encode(longer))]
+    # The branch keeps only the key of its own turn; the rest are the newest's.
+    (own,) = (k for k in branch_entry.keys if cache._index[k][0] == branch_eid)
+    assert own not in longer_entry.keys and branch_entry.refs == 1
+    assert all(cache._index[k][0] == longer_eid for k in longer_entry.keys)
+    assert cache._total_tokens == branch_entry.ntok + longer_entry.ntok
+
+
+def test_the_prefix_scan_runs_without_the_cache_lock():
+    """The scan for a cached prefix that the prompt continues compares
+    strings up to the whole prompt's length with each cached entry; it reads
+    a snapshot without the cache's lock, so other threads' lookups and
+    inserts do not wait for it."""
+    cache = tokcache_mod.PrefixTokenCache(_encode, BID, min_tokens=1)
+    cache.encode(_conversation("a"))
+    (entry,) = cache._entries.values()
+    held = []
+
+    class _Probe(str):
+        def __len__(self):
+            held.append(cache._lock.locked())
+            return str.__len__(self)
+
+    entry.prefix_str = _Probe(entry.prefix_str)
+    prompt = _conversation("b")
+    assert cache.encode(prompt) == _encode(prompt)
+    assert held and not any(held)
+
+
+@pytest.mark.parametrize("read", ["stats", "_maybe_log"])
+def test_stats_and_the_periodic_log_read_under_the_cache_lock(read):
+    cache = tokcache_mod.PrefixTokenCache(_encode, BID, min_tokens=1, log_period_s=0.0)
+    cache.encode(_conversation("a"))
+    held = []
+
+    class _Probe(OrderedDict):
+        def __len__(self):
+            held.append(cache._lock.locked())
+            return super().__len__()
+
+    cache._entries = _Probe(cache._entries)
+    getattr(cache, read)()
+    assert held == [True]
+
+
+def test_a_hit_during_another_hits_verification_is_not_verified_again():
+    """Each of the first verify_first hits is checked against a full encode
+    once: a hit that arrives while another hit's check runs, as from another
+    thread, finds the check slot taken."""
+    first, a, b = _chat(2), _chat(3), _chat(2, final="other")
+    checks = []
+
+    def encode(s):
+        if s in (a, b):  # only a hit's check encodes a or b in full
+            checks.append(s)
+            if s == a:
+                assert cache.encode(b) == _encode(b)
+        return _encode(s)
+
+    cache = tokcache_mod.PrefixTokenCache(encode, BID, min_tokens=1, verify_first=1)
+    assert cache.encode(first) == _encode(first)
+    assert cache.encode(a) == _encode(a)
+    assert checks == [a] and cache.verified == 1 and cache.hits == 2
+
+
+def test_concurrent_conversations_get_exact_tokens_and_consistent_counts():
+    """Eight threads each run a 12-turn conversation through one cache: every
+    prompt gets the full encode's tokens, the counters add up, and the cache
+    ends with one entry per conversation."""
+    cache = tokcache_mod.PrefixTokenCache(
+        _encode, BID, min_tokens=1, verify_first=10**6
+    )
+    errors = []
+    start = threading.Barrier(8)
+
+    def run(name):
+        try:
+            start.wait(timeout=60)
+            for turns in range(1, 13):
+                prompt = _conversation(name, turns)
+                if cache.encode(prompt) != _encode(prompt):
+                    errors.append((name, turns))
+        except Exception as e:
+            errors.append(repr(e))
+
+    threads = [threading.Thread(target=run, args=(str(i),)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=120)
+    assert not any(t.is_alive() for t in threads) and errors == []
+    st = cache.stats()
+    assert st["calls"] == 8 * 12 and (st["hits"], st["misses"]) == (8 * 11, 8)
+    assert st["verified"] == st["hits"] and not st["disabled"]
+    assert st["entries"] == 8
+    assert st["cached_tokens"] == sum(
+        len(_encode(_conversation(str(i), 12))) for i in range(8)
+    )
+
+
+def _toy_hf_tokenizer(cls=PreTrainedTokenizerFast):
     t = Tokenizer(models.BPE())
     t.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     t.decoder = decoders.ByteLevel()
@@ -219,7 +410,7 @@ def _toy_hf_tokenizer():
         show_progress=False,
     )
     t.train_from_iterator(["user hi assistant hello world"] * 20, trainer)
-    return PreTrainedTokenizerFast(tokenizer_object=t)
+    return cls(tokenizer_object=t)
 
 
 def test_installed_cache_uses_the_deployed_sizes():
@@ -373,6 +564,14 @@ def test_a_cache_that_turns_off_is_dropped(patched_renderer, monkeypatch, cause)
         return cache
 
     monkeypatch.setattr(tokcache_mod, "_build_cache_for", tracked)
+    disables = []
+    disable = tokcache_mod.PrefixTokenCache._disable
+
+    def counted(self):
+        disables.append(cause)
+        disable(self)
+
+    monkeypatch.setattr(tokcache_mod.PrefixTokenCache, "_disable", counted)
     params = TokenizeParams(max_total_tokens=None)
     renderer._tokenize_prompt({"prompt": _turns(1)}, params)
     (ref,) = refs
@@ -391,12 +590,15 @@ def test_a_cache_that_turns_off_is_dropped(patched_renderer, monkeypatch, cause)
     prompt = {"prompt": _turns(2)}
     expected = unpatched(renderer, dict(prompt), params)
     assert renderer._tokenize_prompt(dict(prompt), params) == expected
-    if cause == "verify_mismatch":
-        assert ref().disabled
-    # The wrapper drops a cache the step before turned off.
-    renderer._tokenize_prompt({"prompt": _turns(3)}, params)
+    # The verify mismatch, not something else, turned it off.
+    assert disables == ([cause] if cause == "verify_mismatch" else [])
+    # Dropped by the call that turned it off, without waiting for another
+    # prompt.
     gc.collect()
     assert ref() is None
+    prompt = {"prompt": _turns(3)}
+    expected = unpatched(renderer, dict(prompt), params)
+    assert renderer._tokenize_prompt(dict(prompt), params) == expected
 
 
 def test_the_cache_serves_vllms_cached_tokenizer(patched_renderer, cache_encodes):
@@ -413,6 +615,94 @@ def test_the_cache_serves_vllms_cached_tokenizer(patched_renderer, cache_encodes
         assert renderer._tokenize_prompt(dict(prompt), params) == expected
     (cache,) = set(cache_encodes)
     assert cache.hits == 1 and not cache.disabled
+
+
+def _other_toy_hf_tokenizer():
+    """A second fast tokenizer whose ids differ from _toy_hf_tokenizer's: its
+    special tokens come in another order and it learns other merges."""
+    t = Tokenizer(models.BPE())
+    t.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    t.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=350,
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+        special_tokens=["<|im_end|>", "<|endoftext|>", tokcache_mod.BOUNDARY],
+        show_progress=False,
+    )
+    t.train_from_iterator(["hello there user world hi"] * 20, trainer)
+    return PreTrainedTokenizerFast(tokenizer_object=t)
+
+
+def test_each_renderer_gets_a_cache_of_its_own_tokenizer(
+    patched_renderer, cache_encodes
+):
+    """Two renderers with different tokenizers in one process (a second
+    engine, say): each gets vLLM's tokens from its own tokenizer, through a
+    cache of its own."""
+    renderer, unpatched = patched_renderer
+    other = object.__new__(HfRenderer)
+    other.tokenizer = _other_toy_hf_tokenizer()
+    params = TokenizeParams(max_total_tokens=None)
+    first = {"prompt": _turns(1)}
+    assert unpatched(renderer, dict(first), params) != unpatched(
+        other, dict(first), params
+    )
+    for n in (1, 2, 3):
+        for r in (renderer, other):
+            prompt = {"prompt": _turns(n)}
+            expected = unpatched(r, dict(prompt), params)
+            assert r._tokenize_prompt(dict(prompt), params) == expected
+    caches = set(cache_encodes)
+    assert len(caches) == 2 and all(c.hits >= 2 for c in caches)
+
+
+def test_a_renderers_cache_is_freed_with_the_renderer(patched_renderer, monkeypatch):
+    """The wrapper keeps no cache alive after its renderer is gone."""
+    refs = []
+    build = tokcache_mod._build_cache_for
+
+    def tracked(*args, **kwargs):
+        cache = build(*args, **kwargs)
+        refs.append(weakref.ref(cache))
+        return cache
+
+    monkeypatch.setattr(tokcache_mod, "_build_cache_for", tracked)
+    renderer = object.__new__(HfRenderer)
+    renderer.tokenizer = _toy_hf_tokenizer()
+    renderer._tokenize_prompt(
+        {"prompt": _turns(1)}, TokenizeParams(max_total_tokens=None)
+    )
+    (ref,) = refs
+    assert ref() is not None and ref()._entries
+    del renderer
+    gc.collect()
+    assert ref() is None
+
+
+class _Renderer:
+    def get_tokenizer(self):
+        return object()
+
+
+def test_a_failed_build_turns_the_caches_off_before_the_lock_is_released(
+    monkeypatch,
+):
+    """When building a renderer's cache fails, the caches are off before the
+    lock is released: the next caller, such as a thread that was waiting for
+    the lock, gets no cache and builds nothing."""
+    builds = []
+
+    def failing(*args, **kwargs):
+        builds.append(args)
+        raise RuntimeError("tokenizer copy failed")
+
+    monkeypatch.setattr(tokcache_mod, "_build_cache_for", failing)
+    caches = tokcache_mod._RendererCaches(max_tokens=1000)
+    renderer = _Renderer()
+    with pytest.raises(RuntimeError, match="tokenizer copy failed"):
+        caches.get(renderer)
+    assert caches.get(renderer) is None and caches.get(_Renderer()) is None
+    assert len(builds) == 1 and caches.is_off()
 
 
 def test_installed_wrapper_builds_its_cache_with_the_token_limit(
@@ -458,6 +748,48 @@ def test_patched_renderer_leaves_truncation_to_vllm(patched_renderer):
     expected = unpatched(renderer, dict(prompt), params)
     assert len(expected["prompt_token_ids"]) == 10
     assert renderer._tokenize_prompt(dict(prompt), params) == expected
+
+
+def test_truncation_without_a_max_length_is_left_to_vllm(patched_renderer):
+    """Truncation with no max_length truncates to the tokenizer's
+    model_max_length, which the cached path does not apply."""
+    renderer, unpatched = patched_renderer
+    renderer.tokenizer.model_max_length = 10
+    params = SimpleNamespace(
+        return_token_offsets=False,
+        get_encode_kwargs=lambda: {"truncation": True, "add_special_tokens": False},
+    )
+    prompt = {"prompt": _turns(1)}
+    expected = unpatched(renderer, dict(prompt), params)
+    assert len(expected["prompt_token_ids"]) == 10
+    assert renderer._tokenize_prompt(dict(prompt), params) == expected
+
+
+class _AddsATokenInPython(PreTrainedTokenizerFast):
+    """Adds a token itself when add_special_tokens is on, which a copy of its
+    Rust tokenizer does not do."""
+
+    def __call__(self, text, *args, add_special_tokens=True, **kwargs):
+        enc = super().__call__(
+            text, *args, add_special_tokens=add_special_tokens, **kwargs
+        )
+        if add_special_tokens:
+            end = self.convert_tokens_to_ids("<|im_end|>")
+            enc["input_ids"] = [end, *enc["input_ids"]]
+        return enc
+
+
+def test_a_tokenizer_that_adds_tokens_itself_gets_no_cache(patched_renderer):
+    """The safety probe also compares the tokenizer's own output with
+    add_special_tokens on, since the cached path serves such prompts too."""
+    renderer, unpatched = patched_renderer
+    renderer.tokenizer = _toy_hf_tokenizer(_AddsATokenInPython)
+    assert tokcache_mod._build_cache_for(renderer.tokenizer) is None
+    params = TokenizeParams(max_total_tokens=None, add_special_tokens=True)
+    for n in (1, 2):
+        prompt = {"prompt": _turns(n)}
+        expected = unpatched(renderer, dict(prompt), params)
+        assert renderer._tokenize_prompt(dict(prompt), params) == expected
 
 
 if __name__ == "__main__":

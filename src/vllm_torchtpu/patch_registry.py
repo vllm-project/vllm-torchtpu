@@ -191,6 +191,8 @@ PATCHES = (
         ("platform_activation",),
         vllm_config=True,
     ),
+    # TODO(vllm-project/vllm#67153): Remove this patch once the pinned vLLM
+    # (0.35.0 or later) seeds FastIncrementalDetokenizer with a prompt tail.
     Patch(
         "vllm_torchtpu.frontend_options:install_detok_prompt_tail",
         ("platform_activation",),

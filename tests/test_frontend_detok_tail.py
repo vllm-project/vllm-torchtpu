@@ -14,7 +14,9 @@
 """tpu_frontend.detok_prompt_tail: a DecodeStream primed with a safe prompt
 tail must emit byte-identical text to one primed with the whole prompt."""
 
+import inspect
 import json
+import multiprocessing
 import random
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -251,7 +253,7 @@ def test_install_patches_vllm_detokenizer(detok_cls):
 
 def _in_process(monkeypatch, name):
     monkeypatch.setattr(
-        ff.multiprocessing, "current_process", lambda: SimpleNamespace(name=name)
+        multiprocessing, "current_process", lambda: SimpleNamespace(name=name)
     )
 
 
@@ -264,15 +266,39 @@ def test_install_in_every_api_server_process(monkeypatch, detok_cls, name):
     assert detok_cls.__init__.__wrapped__ is orig
 
 
-def test_install_elsewhere_warns_and_leaves_vllm_alone(monkeypatch, detok_cls):
-    _in_process(monkeypatch, "EngineCore_DP0")
+@pytest.mark.parametrize("name", ["EngineCore_DP0", "VllmWorker-0"])
+def test_install_does_not_depend_on_the_process_name(monkeypatch, detok_cls, name):
+    """Any process that builds the engine config installs the patch, quietly;
+    only a process that serves requests builds the detokenizer."""
+    _in_process(monkeypatch, name)
     logger = Mock()
     monkeypatch.setattr(ff, "logger", logger)
     orig = detok_cls.__init__
-    assert ff.maybe_install_detok_prompt_tail() is False
-    assert detok_cls.__init__ is orig
-    (call,) = logger.warning.call_args_list
-    assert "EngineCore_DP0" in call.args
+    assert ff.maybe_install_detok_prompt_tail()
+    assert detok_cls.__init__.__wrapped__ is orig
+    logger.warning.assert_not_called()
+
+
+def test_install_does_not_read_vllms_source(monkeypatch, detok_cls):
+    """The pinned vLLM and the real-class tests below vouch for the wrapped
+    __init__; its source text is not read (it may be unavailable)."""
+
+    def no_source(obj):
+        raise OSError("could not get source code")
+
+    monkeypatch.setattr(inspect, "getsource", no_source)
+    orig = detok_cls.__init__
+    assert ff.maybe_install_detok_prompt_tail()
+    assert detok_cls.__init__.__wrapped__ is orig
+
+
+def test_the_installed_init_keeps_the_wrapped_inits_identity(detok_cls):
+    orig = detok_cls.__init__
+    assert ff.maybe_install_detok_prompt_tail()
+    patched = detok_cls.__init__
+    assert patched.__wrapped__ is orig
+    for name in ("__module__", "__name__", "__qualname__", "__doc__"):
+        assert getattr(patched, name) == getattr(orig, name)
 
 
 def _request(prompt_token_ids):
