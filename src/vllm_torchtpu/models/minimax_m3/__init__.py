@@ -21,7 +21,7 @@ registrations that need model code (quant config) run from that hook and as
 the runner's setup (`experimental.hooks.register_runtime`); DCP across KV
 heads is also registered here, framework-free, so the EngineCore sees it.
 `shared_features` turns on the default-off shared runner features the
-reference's env flags select.
+profile's settings select, reading only the vLLM config.
 """
 
 ARCHITECTURES = (
@@ -106,35 +106,50 @@ def _make_hooks(runner):
     return MiniMaxM3Hooks(runner)
 
 
+# SharedFeatures field -> the reference flag (a tier setting,
+# `experimental.settings`) that turns it on.
+_SHARED_FEATURE_FLAGS = {
+    "sampling_copies_whole": "TPU_SAMPLING_METADATA_FIXED_SHAPE_COPIES",
+    "skip_device_sampling_metadata": "TPU_SKIP_DEVICE_SAMPLING_METADATA",
+    "sampling_params_reuse": "TPU_HOST_SAMPLING_PARAMS_REUSE",
+    "stage_timing_host_only": "TPU_HOST_STAGE_TIMING_HOST_ONLY",
+    "block_table_upload_reuse": "TPU_REUSE_UNCHANGED_BLOCK_TABLES",
+    "spec_tail_compiled": "TPU_SPEC_GLUE_FUSION",
+    "subst_fresh_ids": "TPU_SPEC_SUBST_EXTRACT_FUSION",
+    "subst_extract_fused": "TPU_SPEC_SUBST_EXTRACT_FUSION",
+    "compact_new_req_tokens": "TPU_COMPACT_NEW_REQ_TOKENS",
+    "release_jax_caches": "TPU_RELEASE_JAX_CACHES",
+    "detok_prime_suffix": "VLLM_TPU_DETOK_PRIME_SUFFIX",
+    "segment_tokenize": "VLLM_TPU_SEGMENT_TOKENIZE",
+    "token_padding_reuse": "TPU_HOST_TOKEN_PADDING_REUSE",
+}
+# The reference's default for TPU_COMPACT_NEW_REQ_TOKENS_MIN (as in
+# `experimental.envs`).
+_COMPACT_NEW_REQ_TOKENS_MIN_DEFAULT = 4096
+
+
 def shared_features(vllm_config) -> dict:
     """The default-off shared features (`vllm_torchtpu.model_features`) the
-    reference's env flags turn on, for the MiniMax M3 architectures only."""
-    model_config = getattr(vllm_config, "model_config", None)
-    if model_config is None or model_config.architecture not in ARCHITECTURES:
-        return {}
-    from vllm_torchtpu.models.minimax_m3.experimental import envs, plan, settings
+    reference's flags turn on, for the MiniMax M3 architectures only.
 
-    # Called while the worker starts, before the runner setup selects the
-    # profile's settings: select them here, or a profile's changes (agentx-c4)
-    # would be missed.
-    settings.configure(plan.profile_name(vllm_config))
-    subst = bool(envs.TPU_SPEC_SUBST_EXTRACT_FUSION)
-    return {
-        "sampling_copies_whole": bool(envs.TPU_SAMPLING_METADATA_FIXED_SHAPE_COPIES),
-        "skip_device_sampling_metadata": bool(envs.TPU_SKIP_DEVICE_SAMPLING_METADATA),
-        "sampling_params_reuse": bool(envs.TPU_HOST_SAMPLING_PARAMS_REUSE),
-        "stage_timing_host_only": bool(envs.TPU_HOST_STAGE_TIMING_HOST_ONLY),
-        "block_table_upload_reuse": bool(envs.TPU_REUSE_UNCHANGED_BLOCK_TABLES),
-        "spec_tail_compiled": bool(envs.TPU_SPEC_GLUE_FUSION),
-        "subst_fresh_ids": subst,
-        "subst_extract_fused": subst,
-        "compact_new_req_tokens": bool(envs.TPU_COMPACT_NEW_REQ_TOKENS),
-        "compact_new_req_tokens_min": int(envs.TPU_COMPACT_NEW_REQ_TOKENS_MIN),
-        "release_jax_caches": bool(envs.TPU_RELEASE_JAX_CACHES),
-        "detok_prime_suffix": bool(envs.VLLM_TPU_DETOK_PRIME_SUFFIX),
-        "segment_tokenize": bool(envs.VLLM_TPU_SEGMENT_TOKENIZE),
-        "token_padding_reuse": bool(envs.TPU_HOST_TOKEN_PADDING_REUSE),
-        # The served reference sampled top-p only (no top-k bisection) when no
-        # request sets top-k; it had no flag for it.
-        "sampler_top_p_only": True,
+    Reads only `vllm_config`: the profile it names (``model_plan``) and that
+    profile's settings (`experimental.settings.profile_settings`), parsed as
+    the tier parses them; it does not select the process's settings."""
+    if vllm_config.model_config.architecture not in ARCHITECTURES:
+        return {}
+    from vllm_torchtpu.models.minimax_m3.experimental import plan, settings
+
+    values = settings.profile_settings(plan.profile_name(vllm_config))
+    features: dict = {
+        field: settings.parse_bool(flag, values.get(flag))
+        for field, flag in _SHARED_FEATURE_FLAGS.items()
     }
+    features["compact_new_req_tokens_min"] = settings.parse_int(
+        "TPU_COMPACT_NEW_REQ_TOKENS_MIN",
+        values.get("TPU_COMPACT_NEW_REQ_TOKENS_MIN"),
+        _COMPACT_NEW_REQ_TOKENS_MIN_DEFAULT,
+    )
+    # The served reference sampled top-p only (no top-k bisection) when no
+    # request sets top-k; it had no flag for it.
+    features["sampler_top_p_only"] = True
+    return features

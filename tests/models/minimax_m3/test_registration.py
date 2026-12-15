@@ -107,49 +107,59 @@ def test_int4_kv_cache_dtype_is_registered() -> None:
     assert TPU_STR_DTYPE_TO_TORCH_DTYPE["int4_per_token_head"] is torch.float8_e4m3fn
 
 
-def test_shared_features_follow_the_reference_flags(monkeypatch) -> None:
-    from vllm_torchtpu import model_features
-    from vllm_torchtpu.models import minimax_m3
-    from vllm_torchtpu.models.minimax_m3.experimental import envs
+def _plan_config(profile=None, architecture="MiniMaxM3SparseForCausalLM"):
+    additional = {"model_plan": {"profile": profile}} if profile else {}
+    return SimpleNamespace(
+        model_config=SimpleNamespace(architecture=architecture),
+        additional_config=additional,
+    )
 
-    cfg = SimpleNamespace(
-        model_config=SimpleNamespace(architecture="MiniMaxM3SparseForCausalLM")
-    )
-    other = SimpleNamespace(model_config=SimpleNamespace(architecture="Other"))
-    assert minimax_m3.shared_features(other) == {}
-    flags = {
-        "TPU_SAMPLING_METADATA_FIXED_SHAPE_COPIES": "sampling_copies_whole",
-        "TPU_SKIP_DEVICE_SAMPLING_METADATA": "skip_device_sampling_metadata",
-        "TPU_HOST_SAMPLING_PARAMS_REUSE": "sampling_params_reuse",
-        "TPU_HOST_STAGE_TIMING_HOST_ONLY": "stage_timing_host_only",
-        "TPU_REUSE_UNCHANGED_BLOCK_TABLES": "block_table_upload_reuse",
-        "TPU_SPEC_GLUE_FUSION": "spec_tail_compiled",
-    }
-    flags.update(
-        {
-            "TPU_COMPACT_NEW_REQ_TOKENS": "compact_new_req_tokens",
-            "TPU_RELEASE_JAX_CACHES": "release_jax_caches",
-            "VLLM_TPU_DETOK_PRIME_SUFFIX": "detok_prime_suffix",
-            "VLLM_TPU_SEGMENT_TOKENIZE": "segment_tokenize",
-            "TPU_HOST_TOKEN_PADDING_REUSE": "token_padding_reuse",
-        }
-    )
-    for flag in (*flags, "TPU_SPEC_SUBST_EXTRACT_FUSION"):
-        monkeypatch.setattr(envs, flag, False, raising=False)
-    off = minimax_m3.shared_features(cfg)
+
+def test_shared_features_follow_the_reference_flags(monkeypatch) -> None:
+    """Each field follows its reference flag in the profile's settings; the
+    process's active settings are neither read nor changed."""
+    from vllm_torchtpu import model_features
+
+    assert minimax_m3.shared_features(_plan_config(architecture="Other")) == {}
+    flags = minimax_m3._SHARED_FEATURE_FLAGS
+    for flag in set(flags.values()):
+        monkeypatch.setitem(settings.SERVED, flag, "0")
+    # Active settings that say otherwise are not read.
+    for flag in set(flags.values()):
+        monkeypatch.setitem(settings.ACTIVE, flag, "1")
+    active = dict(settings.ACTIVE)
+    off = minimax_m3.shared_features(_plan_config())
     assert off.pop("sampler_top_p_only") is True  # always on, as served
     # compact_new_req_tokens_min is a size, read only with the feature on.
-    assert off.pop("compact_new_req_tokens_min") == envs.TPU_COMPACT_NEW_REQ_TOKENS_MIN
+    assert off.pop("compact_new_req_tokens_min") == 4096
     assert not any(off.values())
-    for flag, field in flags.items():
-        monkeypatch.setattr(envs, flag, True, raising=False)
-        assert minimax_m3.shared_features(cfg)[field] is True
-    monkeypatch.setattr(envs, "TPU_SPEC_SUBST_EXTRACT_FUSION", True, raising=False)
-    features = minimax_m3.shared_features(cfg)
+    for field, flag in flags.items():
+        monkeypatch.setitem(settings.SERVED, flag, "1")
+        assert minimax_m3.shared_features(_plan_config())[field] is True
+    monkeypatch.setitem(settings.SERVED, "TPU_COMPACT_NEW_REQ_TOKENS_MIN", "512")
+    features = minimax_m3.shared_features(_plan_config())
+    assert features["compact_new_req_tokens_min"] == 512
     assert features["subst_fresh_ids"] and features["subst_extract_fused"]
-    assert features["sampler_top_p_only"] is True
+    assert active == settings.ACTIVE
     # Every name is a SharedFeatures field.
     model_features.SharedFeatures(**features)
+
+
+def test_shared_features_match_the_tier_reads_for_every_profile() -> None:
+    """For every profile, shared_features() returns what the tier's own
+    reads (`envs`) give once that profile's settings are selected."""
+    from vllm_torchtpu.models.minimax_m3.experimental import envs, profiles
+
+    for name in profiles.PROFILES:
+        features = minimax_m3.shared_features(_plan_config(name))
+        settings.configure(name)
+        expected = {
+            field: getattr(envs, flag)
+            for field, flag in minimax_m3._SHARED_FEATURE_FLAGS.items()
+        }
+        expected["compact_new_req_tokens_min"] = envs.TPU_COMPACT_NEW_REQ_TOKENS_MIN
+        expected["sampler_top_p_only"] = True
+        assert features == expected, name
 
 
 def test_mxfp8_checkpoint_passes_quant_validation() -> None:
@@ -181,23 +191,11 @@ def test_mxfp8_checkpoint_passes_quant_validation() -> None:
 
 def test_shared_features_follow_the_profile() -> None:
     """shared_features() runs before the runner setup selects the profile's
-    settings, so it selects them itself: agentx-c4 turns on what the served
-    c4 config ran with."""
-    from vllm_torchtpu.models import minimax_m3
-    from vllm_torchtpu.models.minimax_m3.experimental import settings
-
-    def cfg(profile=None):
-        additional = {"model_plan": {"profile": profile}} if profile else {}
-        return SimpleNamespace(
-            model_config=SimpleNamespace(architecture="MiniMaxM3SparseForCausalLM"),
-            additional_config=additional,
-        )
-
-    try:
-        c4 = minimax_m3.shared_features(cfg("agentx-c4"))
-        assert c4["sampling_params_reuse"] and c4["subst_extract_fused"]
-        assert c4["release_jax_caches"] is False
-        r5 = minimax_m3.shared_features(cfg())
-        assert r5["release_jax_caches"] and not r5["sampling_params_reuse"]
-    finally:
-        settings.ACTIVE.clear()
+    settings, so it reads the profile its config names: agentx-c4 turns on
+    what the served c4 config ran with, without selecting its settings."""
+    c4 = minimax_m3.shared_features(_plan_config("agentx-c4"))
+    assert c4["sampling_params_reuse"] and c4["subst_extract_fused"]
+    assert c4["release_jax_caches"] is False
+    r5 = minimax_m3.shared_features(_plan_config())
+    assert r5["release_jax_caches"] and not r5["sampling_params_reuse"]
+    assert settings.ACTIVE == {}
