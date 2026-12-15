@@ -1848,25 +1848,23 @@ def run_bootstrap(
     fail_fast = (ctx.is_pr or ctx.is_ci_command or ctx.is_merge_queue) and not (
         ctx.extras & set(tpu_generations.TPU_GENERATION_EXTRAS)
     )
-    # A merge-queue or `/ci run` build runs every lane in one stage, as a
-    # post-merge build does, rather than holding TPU until the CPU checks pass:
-    # someone asked for these TPU results, a push already ran the CPU checks,
-    # the queue's check timeout (360 min at most) covers the whole build, and
-    # failing fast still ends the build at the first CPU failure. Only a PR push
-    # that runs TPU keeps the CPU gate: pushes are frequent and often broken.
-    one_stage_channel = (
-        "merge queue" if ctx.is_merge_queue else "/ci run" if ctx.ci_run_tpu else ""
+    # A merge-queue or `/ci run` build starts its TPU lanes with the CPU checks
+    # (all of the suite's lanes in one stage, as a post-merge build does) rather
+    # than waiting for the CPU checks to pass: someone asked for these TPU
+    # results, a push already ran the CPU checks, the queue's check timeout (360
+    # min at most) covers the whole build, and failing fast still ends the build
+    # at the first CPU failure. Only a PR push that runs TPU waits for the CPU
+    # checks: pushes are frequent and often broken.
+    start_tpu_with_cpu = len(suite.stages) > 1 and (
+        ctx.is_merge_queue or ctx.ci_run_tpu
     )
-    one_stage = bool(one_stage_channel) and len(suite.stages) > 1
     nightly_tag = " [NIGHTLY=1]" if nightly else ""
     if heavy_perf != nightly:
         nightly_tag += " [heavy perf]" if heavy_perf else " [no heavy perf]"
     about = suite.about
-    if one_stage:
-        about = (
-            f"{one_stage_channel}: the CPU checks, test wheels and TPU lanes start "
-            "together"
-        )
+    if start_tpu_with_cpu:
+        build = "merge queue" if ctx.is_merge_queue else "/ci run"
+        about = f"{build}: the CPU checks, test wheels and TPU lanes start together"
         if fail_fast:
             about += "; the build stops at the first failure"
     suite_note = f"CI suite: {suite.name}{nightly_tag}: {about}"
@@ -1938,7 +1936,7 @@ def run_bootstrap(
 
     # 6. Upload stage 0 (multi-stage suites chain later stages via upload-stages).
     stages = suite.stages
-    if one_stage:
+    if start_tpu_with_cpu:
         stages = (tuple(lane for stage in stages for lane in stage),)
     if ctx.runs_precommit:
         stages = (("precommit", *stages[0]), *stages[1:])
