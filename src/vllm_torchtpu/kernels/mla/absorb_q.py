@@ -1221,6 +1221,72 @@ def fused_qb_absorb_chip_pairs(
     return _call_qb_pairs_bf16(call, rank_i32, q_in, w_qb, s_qb_2d, w_uk_t)
 
 
+# TPU_DECODE_QB_PAIRS_PAD_ROWS (default off). The bf16 path of
+# `fused_qb_absorb_chip_pairs` takes token counts that are multiples of 8 only, so
+# a 4- or 5-row decode bucket (the batch-1 K3 / K4 verify) never reaches it. These
+# helpers pad such a bucket with zero rows to the next multiple of 8, run the
+# kernel, and keep the first `tokens` rows. A row of the output depends only on
+# the same row of `q_in` (the projection and the absorb are per token), so the
+# kept rows are what the kernel computes for those rows.
+QB_PAIRS_ROW_ALIGN = 8
+QB_PAIRS_PAD_MIN_TOKENS = 4
+
+
+def qb_pairs_pad_rows(tokens: int) -> int:
+    """The row count the padded chip-pairs call runs the kernel at: `tokens`
+    rounded up to a multiple of `QB_PAIRS_ROW_ALIGN`."""
+    return -(-tokens // QB_PAIRS_ROW_ALIGN) * QB_PAIRS_ROW_ALIGN
+
+
+def pad_rows_for_qb_pairs(q_in: jax.Array) -> jax.Array:
+    """`q_in` [T, K] with zero rows appended up to `qb_pairs_pad_rows(T)`."""
+    tokens = q_in.shape[0]
+    padded = qb_pairs_pad_rows(tokens)
+    if padded == tokens:
+        return q_in
+    return jnp.pad(q_in, ((0, padded - tokens), (0, 0)))
+
+
+def qb_pairs_decode_min_tokens(min_tokens: int) -> int:
+    """The effective TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS with
+    TPU_DECODE_QB_PAIRS_PAD_ROWS on:
+    lowered to `QB_PAIRS_PAD_MIN_TOKENS` (edge 2) so the 4-row bucket enters the
+    decode pairs branch; 0 (feature off) stays 0."""
+    if min_tokens <= 0:
+        return min_tokens
+    return min(min_tokens, QB_PAIRS_PAD_MIN_TOKENS)
+
+
+def fused_qb_absorb_chip_pairs_padded(
+    q_in: jax.Array,
+    w_qb: jax.Array,
+    s_qb: jax.Array,
+    w_uk_t: jax.Array,
+    rank: jax.Array,
+    *,
+    num_cores: int,
+    axis: str,
+    lane_axis: str | None = None,
+    lane: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """bf16 `fused_qb_absorb_chip_pairs` for any token count up to the kernel's
+    cap: pads `q_in` to a multiple of 8 rows and returns the first T rows of
+    (absorbed q_nope, q_pe)."""
+    tokens = q_in.shape[0]
+    ql_nope, q_pe = fused_qb_absorb_chip_pairs(
+        pad_rows_for_qb_pairs(q_in),
+        w_qb,
+        s_qb,
+        w_uk_t,
+        rank,
+        num_cores=num_cores,
+        axis=axis,
+        lane_axis=lane_axis,
+        lane=lane,
+    )
+    return ql_nope[:tokens], q_pe[:tokens]
+
+
 # TPU_INDEXER_OVERLAP_QB_PAIRS (default off). On the layers
 # that run their own sparse-indexer top-k, TPU_INDEXER_OVERLAP_QB_ABSORB pins the
 # MLA q_b projection under the local SparseCore top-k as `overlap_fn`, and that
