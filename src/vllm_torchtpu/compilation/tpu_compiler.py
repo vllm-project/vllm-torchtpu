@@ -349,7 +349,6 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
     # The megakernel's torch bridge registers its step with torch_tpu's `jax_op`.
     "vllm_torchtpu/megakernel/adapter/jax_bridge.py",
-    "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
 )
 
 # Model directories may hold copy-on-write specializations of the reference
