@@ -48,9 +48,13 @@ def serves(vllm_config) -> bool:
     return isinstance(additional, dict) and _PLAN_KEY in additional
 
 
-def _register_models() -> None:
-    """Serve the Qwen4Exp architectures with the tier's model in this process
-    (it replaces the core registration).
+def _register_models(tier: bool) -> None:
+    """Serve the Qwen4Exp architectures in this process with the tier's model
+    (``tier``, replacing the core registration) or with core's again.
+
+    The registry is process-wide, so a config without a model plan puts core
+    back: a later engine in the same process (offline `LLM`, tests) must not
+    load the tier's model left by an earlier config with a plan.
 
     vLLM inspected the core class when it built the model config; the two
     classes differ there only in ``requires_raw_input_tokens``, which nothing
@@ -58,20 +62,23 @@ def _register_models() -> None:
     """
     from vllm.model_executor.models import ModelRegistry
 
+    from vllm_torchtpu.models.vllm import _QWEN4_EXP_MODEL
+
     # The released checkpoint declares the vision-language arch; serve it with
     # the text-only model.
     for arch in ARCHITECTURES:
-        ModelRegistry.register_model(arch, _MODEL)
+        ModelRegistry.register_model(arch, _MODEL if tier else _QWEN4_EXP_MODEL)
 
 
 def _verify_and_update_config(vllm_config) -> None:
     """The config hook: the tier's for a config it serves, else core's."""
     if not serves(vllm_config):
+        _register_models(tier=False)
         from vllm_torchtpu.models.qwen4_exp.config import TPUQwen4ExpConfig
 
         TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
         return
-    _register_models()
+    _register_models(tier=True)
     from vllm_torchtpu.models.qwen4_exp.experimental.config import (
         TPUQwen4ExpConfig,
     )
@@ -92,10 +99,11 @@ def _make_adapter(runner):
 def _setup_runner(vllm_config) -> None:
     """For a config with a model plan: register the tier's model in this
     worker, bind the plan and register the runtime extensions, before the
-    runner builds."""
+    runner builds. Without one, core's model (`_register_models`)."""
     if not serves(vllm_config):
+        _register_models(tier=False)
         return
-    _register_models()
+    _register_models(tier=True)
     from vllm_torchtpu.models.qwen4_exp.experimental.hooks import setup_runner
 
     setup_runner(vllm_config)
