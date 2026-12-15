@@ -61,23 +61,28 @@ def _key_to_bits(key):
 def search(rows_shape, mass_lt_p, low_bits: int = LOW_BITS):
     """`_float32_bsearch(..., low_bits)` with predicate ``mass_lt_p(thr_f32)``
     (bool, True where the mass of ``probs >= thr`` is below ``p``).
-    Returns the float32 threshold."""
+    Returns the float32 threshold. Predicates are carried as int32 0/1 (no
+    select between boolean vectors, which Mosaic rejects)."""
+    one, zero_i = jnp.int32(1), jnp.int32(0)
 
-    def pred(key):
+    def pred(key):  # int32 1 where the predicate is True
         bits = _key_to_bits(key)
-        finite = (bits & jnp.int32(EXP_BITS)) != jnp.int32(EXP_BITS)
+        finite = jnp.where((bits & jnp.int32(EXP_BITS)) != jnp.int32(EXP_BITS), one, zero_i)
         thr = lax.bitcast_convert_type(bits, jnp.float32)
-        return jnp.where(finite, mass_lt_p(thr), bits >= 0)
+        lt = jnp.where(mass_lt_p(thr), one, zero_i)
+        nonneg = jnp.where(bits >= 0, one, zero_i)
+        return finite * lt + (one - finite) * nonneg
 
     zero = jnp.zeros(rows_shape, jnp.int32)
-    cur = zero | jnp.where(pred(zero), jnp.int32(INT32_MIN), jnp.int32(0))
+    cur = zero | (pred(zero) * jnp.int32(INT32_MIN))
     for i in range(31 - low_bits):
         bit = jnp.int32(1 << (30 - i))
-        cur = cur | jnp.where(pred(cur | bit), jnp.int32(0), bit)
+        cur = cur | ((one - pred(cur | bit)) * bit)
     if low_bits:
         mask = jnp.int32((1 << low_bits) - 1)
-        true_low = jnp.where(cur < 0, mask - 1, jnp.int32(0))
-        cur = cur | jnp.where(pred(cur | mask), true_low, mask)
+        true_low = jnp.where(cur < 0, mask - 1, zero_i)
+        t = pred(cur | mask)
+        cur = cur | (t * true_low + (one - t) * mask)
     return lax.bitcast_convert_type(_key_to_bits(cur), jnp.float32)
 
 
