@@ -31,9 +31,13 @@ from tools.rl.parity.core.schema import (
     HiddenFile,
     ScoreFile,
     Trajectory,
+    from_bf16_bits,
+    hidden_file_name,
+    hidden_point_names,
     load_dataset,
     save_dataset,
     score_file_name,
+    select_hidden_positions,
     to_bf16_bits,
 )
 from tools.rl.parity.sampler import score as sampler_backend
@@ -408,6 +412,28 @@ def test_maxtext_merge_shifts_rows_by_one(tmp_path):
     assert ScoreFile.load(tmp_path / "s.npz").backend == "maxtext"
 
 
+def test_bf16_bits_roundtrip_is_exact_for_bf16_values():
+    rng = np.random.default_rng(0)
+    x = rng.normal(0, 100, 1000).astype(np.float32)
+    bf16 = from_bf16_bits(to_bf16_bits(x))
+    assert np.array_equal(from_bf16_bits(to_bf16_bits(bf16)), bf16)
+    assert np.abs(bf16 - x).max() <= np.abs(x).max() * 2.0**-8
+
+
+def test_select_hidden_positions(tmp_path):
+    dataset = _dataset(tmp_path)
+    picked = select_hidden_positions(
+        dataset, {"trajectories": ["t1", 2], "positions": "output", "max_tokens": 10}
+    )
+    assert sorted(picked) == [1, 2]
+    assert picked[1].size == 10 and picked[1][0] == 16 and picked[1][-1] == 63
+    assert np.all(np.diff(picked[2]) > 0)
+    everything = select_hidden_positions(dataset, {"positions": "all"})
+    assert np.array_equal(everything[0], np.arange(40))
+    with pytest.raises(ValueError, match="no trajectory"):
+        select_hidden_positions(dataset, {"trajectories": ["nope"]})
+
+
 def _hidden(dataset, positions, vectors, points):
     return HiddenFile(
         backend="fake",
@@ -417,6 +443,49 @@ def _hidden(dataset, positions, vectors, points):
         vectors=to_bf16_bits(vectors),
         dtype="bfloat16",
     )
+
+
+def test_hidden_metrics_locate_the_first_diverging_point(tmp_path):
+    dataset = _dataset(tmp_path)
+    points = hidden_point_names(3, sublayers=True)
+    picked = select_hidden_positions(dataset, {"trajectories": [0, 2]})
+    positions = np.concatenate([v + dataset.offsets[i] for i, v in picked.items()])
+    rng = np.random.default_rng(0)
+    ref = rng.normal(0, 1, (positions.size, len(points), 64)).astype(np.float32)
+    noisy = ref.copy()
+    # The sampler departs from the trainer at layer1.attn and stays off.
+    start = points.index("layer1.attn")
+    noisy[:, start:] += 0.2 * rng.normal(0, 1, noisy[:, start:].shape)
+    trainer = _hidden(dataset, positions, ref, points)
+    trainer.save(tmp_path / hidden_file_name("trainer"))
+    trainer = HiddenFile.load(tmp_path / hidden_file_name("trainer"))
+    # Sampler captured whole layers only: compared on the common points.
+    keep = [i for i, p in enumerate(points) if not p.endswith(".attn")]
+    keep_noisy = noisy[:, keep]
+    sampler = _hidden(dataset, positions, keep_noisy, [points[i] for i in keep])
+    m = compare.hidden_metrics(dataset, sampler, trainer)
+    rows = {r["point"]: r for r in m["points"]}
+    assert list(rows) == [points[i] for i in keep]
+    assert rows["embed"]["rel_l2_median"] < 0.01
+    assert rows["layer0"]["rel_l2_median"] < 0.01
+    assert rows["layer1"]["rel_l2_median"] > 0.1
+    assert m["first_exceeding"]["0.1"] == "layer1"
+    assert m["largest_growth"][0]["point"] == "layer1"
+    assert m["num_positions"] == positions.size
+    assert len(m["by_trajectory"][0]) == 2
+
+
+def test_compare_main_adds_hidden_metrics(tmp_path):
+    dataset = _dataset(tmp_path)
+    run_dir = _run_dir(tmp_path, dataset, "a", 0.0)
+    points = hidden_point_names(2, sublayers=False)
+    positions = np.arange(16, 30, dtype=np.int64)
+    ref = np.ones((positions.size, len(points), 8), dtype=np.float32)
+    for side in ("sampler", "trainer"):
+        _hidden(dataset, positions, ref, points).save(run_dir / hidden_file_name(side))
+    compare.main(["--dataset", str(dataset_path(tmp_path)), "--run-dir", str(run_dir)])
+    metrics = json.loads((run_dir / "metrics.json").read_text())
+    assert metrics["hidden_states"]["points"][0]["rel_l2_median"] == 0.0
 
 
 class _Lp:
