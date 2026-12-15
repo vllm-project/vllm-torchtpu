@@ -382,6 +382,25 @@ class NativeScGatherTest(absltest.TestCase):
 
 
 class NativeScGatherCpuTest(absltest.TestCase):
+    def test_ring_rejects_live_vector_in_indices(self):
+        """The DMA ring reads its live bound only from `num_live_indices`, so
+        it raises an error with the fused prep's flat indices and live vector,
+        instead of gathering with a bound it does not read."""
+        nope = jnp.zeros((256, 128), jnp.uint32)
+        rope = jnp.zeros((32, 128), jnp.uint32)
+        out_size = 2048
+        flat = jnp.zeros((1, out_size + 128), jnp.int32)
+        with self.assertRaisesRegex(ValueError, "ring_slots > 0 does not support"):
+            native_sc_gather.dsa_gather_native_sc(
+                nope,
+                rope,
+                flat,
+                out_size=out_size,
+                ring_slots=4,
+                linear_indices=True,
+                live_vec_offset=out_size,
+            )
+
     def test_exported_mlir_has_no_allocate_buffer(self):
         """Ensure native-SC gather lowers without AllocateBuffer custom calls
         for both 64B (16-word) and 128B (32-word) SparseCore RoPE shapes across
