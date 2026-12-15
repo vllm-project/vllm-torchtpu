@@ -256,7 +256,6 @@ def test_manifest_preserves_lifecycle_dependencies():
         "maybe_patch_qwen3_vl",
         "maybe_patch_qwen3_vl_video_prompt",
         "maybe_patch_qwen3_next",
-        "maybe_patch_qwen2",
         "maybe_patch_qwen3_5_attn_moe_overlap",
         "maybe_patch_gemma4_dense_sequence_parallel",
         "maybe_patch_gemma4_mm_dp_encoder",
