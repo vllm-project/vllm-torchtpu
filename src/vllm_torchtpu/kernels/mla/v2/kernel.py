@@ -356,8 +356,8 @@ def _mla_ragged_paged_attention_kernel(
     # [batch_size, 6] (bkv_sem_0_seq_idx, bkv_sem_1_seq_idx, bkv_sem_0_offset,
     #     bkv_sem_1_offset, bkv_sem_0_sz, bkv_sem_1_sz) * batch_size
     bkv_update_ids_ref,
-    # [2 * batch_size * pages_per_seq]: the page table rows of this grid step's and
-    # the next one's sequences, one half each, alternating.
+    # [2 * batch_size * pages_per_seq + bkv_p]: the page table rows of this grid
+    # step's and the next one's sequences, one half each, alternating, then padding.
     page_table_ref,
     page_table_sems,  # [2]
     *,
@@ -1042,7 +1042,6 @@ def _mla_ragged_paged_attention_kernel(
             )
             bkv_sz_frm_new_per_kv_packing = unsigned_cdiv(bkv_sz_frm_new, kv_packing)
             page_indices_offset = page_table_offset(seq_idx) + kv_p_start
-            last_page_index = page_table_offset(seq_idx) + pages_per_seq - 1
 
             new_kv_len_start = q_end - kv_left_frm_new
             new_kv_len_start_per_kv_packing = unsigned_floor_div(
@@ -1084,45 +1083,76 @@ def _mla_ragged_paged_attention_kernel(
             debug_print(f"[RPA debug] bkvpe_vmem_ref.shape: {bkvpe_vmem_ref.shape}")
 
             if not wait:
-                # Fetch effective kv from kv cache. To pipeline multiple DMA calls, we
-                # utilize static for loop instead of dynamic for loop.
-                # Loop through all pages in a block
-                for i in range(bkv_p):
-                    # Ensure only effective kvs are copied and we don't go negative.
-                    sz_per_kv_packing = jnp.clip(
-                        kv_left_frm_cache_per_kv_packing - i * page_size_per_kv_packing,
-                        0,
-                        page_size_per_kv_packing,
-                    )
-                    # If the page index is out of bound, we set page_idx to the last
-                    # page. And there will be no copy since sz will be 0.
-                    page_idx = jnp.minimum(page_indices_offset + i, last_page_index)
+                # Fetch effective kv from kv cache, one DMA per page, unrolled so the
+                # DMAs pipeline. Whole pages are copied with a static size and each
+                # slot's static buffer address, under a predicate; the partial page by
+                # itself. The page table is read unpredicated: page_table_ref has
+                # bkv_p entries of padding, and an entry past the row only feeds a
+                # copy that does not run.
+                num_full_pages = (
+                    kv_left_frm_cache_per_kv_packing // page_size_per_kv_packing
+                )
+                partial_sz = kv_left_frm_cache_per_kv_packing % page_size_per_kv_packing
+                pages = [page_table_ref[page_indices_offset + i] for i in range(bkv_p)]
+                for slot in range(2):
+                    # Defaults bind the loop's values; pl.when runs the body at once.
+                    @pl.when(bkv_sem_idx == slot)
+                    def _copy_full_pages(
+                        slot=slot,
+                        b=b,
+                        pages=pages,
+                        num_full_pages=num_full_pages,
+                        src_ref=reshaped_cache_hbm_ref,
+                    ):
+                        for i in range(bkv_p):
+
+                            @pl.when(i < num_full_pages)
+                            def _copy_full_page(i=i):
+                                _async_copy(
+                                    src_ref.at[
+                                        pl.ds(
+                                            pages[i] * page_size_per_kv_packing,
+                                            page_size_per_kv_packing,
+                                        ),
+                                    ],
+                                    bkv_x2_ref.at[
+                                        slot,
+                                        b,
+                                        pl.ds(
+                                            i * page_size_per_kv_packing,
+                                            page_size_per_kv_packing,
+                                        ),
+                                    ],
+                                    sems.at[0, b, slot],
+                                    wait,
+                                )
+
+                @pl.when(jnp.logical_and(num_full_pages < bkv_p, partial_sz > 0))
+                def _copy_partial_page(
+                    b=b,
+                    num_full_pages=num_full_pages,
+                    partial_sz=partial_sz,
+                    page_indices_offset=page_indices_offset,
+                    src_ref=reshaped_cache_hbm_ref,
+                    sem=sem,
+                ):
                     _async_copy(
-                        reshaped_cache_hbm_ref.at[
+                        src_ref.at[
                             pl.ds(
-                                page_table_ref[page_idx] * page_size_per_kv_packing,
-                                sz_per_kv_packing,
+                                page_table_ref[page_indices_offset + num_full_pages]
+                                * page_size_per_kv_packing,
+                                partial_sz,
                             ),
                         ],
-                        # [bkv_sz_per_kv_packing + 2, kv_packing, kv_dim].
                         bkv_x2_ref.at[
                             bkv_sem_idx,
                             b,
-                            pl.ds(i * page_size_per_kv_packing, sz_per_kv_packing),
+                            pl.ds(
+                                num_full_pages * page_size_per_kv_packing, partial_sz
+                            ),
                         ],
                         sem,
                         wait,
-                    )
-                    debug_print(
-                        "[RPA debug] loop_body bkv_p={}, i={},"
-                        " page_size_per_kv_packing={}, sz_per_kv_packing={},"
-                        " page_idx={}, page_table_ref[page_idx]={}",
-                        bkv_p,
-                        i,
-                        page_size_per_kv_packing,
-                        sz_per_kv_packing,
-                        page_idx,
-                        page_table_ref[page_idx],
                     )
 
                 # Fetch new KVs by appending to the existing vmem buffers.
@@ -2700,7 +2730,8 @@ def mla_ragged_paged_attention(
             pltpu.SMEM((4,), jnp.int32),
             pltpu.SMEM((batch_size, 6), jnp.int32),
             pltpu.SMEM(
-                (2 * batch_size * (num_page_indices // max_num_seqs),), jnp.int32
+                (2 * batch_size * (num_page_indices // max_num_seqs) + bkv_p,),
+                jnp.int32,
             ),
             pltpu.SemaphoreType.DMA((2,)),
         ]
