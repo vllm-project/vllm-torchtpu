@@ -554,7 +554,8 @@ def _kernel(
                 start_reads(atom, atom, masks[atom])
 
             def group(g, carry):
-                masks = list(carry) if skip_dead else [None] * nbuf
+                # Live masks (jax values) under skip_dead, else None per slot.
+                masks: list[Any] = list(carry) if skip_dead else [None] * nbuf
                 for slot in range(nbuf):
                     atom = g * nbuf + slot
                     ahead = atom + nbuf - 1
