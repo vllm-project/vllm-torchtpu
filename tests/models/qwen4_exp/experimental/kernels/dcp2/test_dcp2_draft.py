@@ -167,9 +167,9 @@ assert {row[0] for row in DRAFT_ROWS} == set(DRAFT_CASES), (
 )
 
 
-# Production kernels only: the reference route stands in for the same two
-# attention calls test_dcp2_op.py already checks it on, so here it would only
-# repeat the draft wrappers' plumbing.
+# Production kernels only: the draft wrappers make the same attention calls
+# that test_dcp2_op.py runs on the production route, so a reference-route run
+# here would only repeat the draft wrappers' plumbing.
 @pytest.mark.parametrize("partial_kernels", ["production"], indirect=True)
 @pytest.mark.parametrize("case,variant,main_slot", ci_cases(DRAFT_ROWS, DRAFT_ROWS[0]))
 def test_dcp_draft_matches_replicated_draft(
