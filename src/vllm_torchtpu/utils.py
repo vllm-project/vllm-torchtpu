@@ -236,12 +236,15 @@ class HbmReserves(NamedTuple):
       lora_slot_write: what an adapter swap holds while it runs.
       pp_handoff:      what the buffered pipeline hand-off's buffers take.
       routed_experts:  what the routed-experts capture tables take.
+      megakernel:      what the megakernel's compiled steps and bind buffers
+                       take (allocated at capture_model).
     """
 
     kv_connector: int
     lora_slot_write: int
     pp_handoff: int
     routed_experts: int
+    megakernel: int = 0
 
 
 def compute_hbm_budget(devices: Any, gpu_memory_utilization: float) -> HbmBudget:
