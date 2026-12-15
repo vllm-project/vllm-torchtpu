@@ -467,6 +467,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_SKIP_TOKENS: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_C32_EP: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_FORM: str = ""
+    TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_ONECALL: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE_RESTACK: bool = True
     TPU_MINIMAX_M3_MK_BACKBONE_NL: int = 4
@@ -3404,6 +3405,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (models/minimax_m3/mkb_c32_ep.py). A static shape guard per bucket.
     "TPU_MINIMAX_M3_MK_BACKBONE_C32_EP": lambda: os.getenv(
         "TPU_MINIMAX_M3_MK_BACKBONE_C32_EP", ""
+    ),
+    # C32_EP buckets ("48,64") whose EP layers run attention + o_proj + the EP MoE block as ONE call
+    # (mkb.c32_ep_layer.c32_split_ep_layer) instead of the c32split op followed by the EP op: one per-call entry
+    # gap per layer instead of two (served ~10-17 us each). Needs ATTN_KIND=c32split, ROUTE_LARGE, a form without ":q".
+    "TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_ONECALL": lambda: os.getenv(
+        "TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_ONECALL", ""
     ),
     # The C32_EP op's per-bucket form: "<T>=<ar>[:s<slots>][:ovl=<knobs>];..."
     # e.g. "48=hier_full:ovl=a+b;64=rh_i8@4:s3:ovl=a+b2+d" (mkb_c32_ep.py).

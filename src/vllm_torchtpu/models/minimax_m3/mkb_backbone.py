@@ -288,6 +288,10 @@ class Plan:
     ep_q_buckets: tuple = ()
     ep_q_windows: tuple = ()
     ep_q_by_attn: dict = dataclasses.field(default_factory=dict)
+    # C32_EP_ONECALL (mkb_c32_ep.arm_onecall): the one-call buckets, their windows, per EP layer its one-call op key
+    ep1_buckets: tuple = ()
+    ep1_windows: tuple = ()
+    ep1_by_attn: dict = dataclasses.field(default_factory=dict)
     ar_tab: tuple = ()  # MK_MOE_AR full|ag: the served tp_all_reduce_hier layout table ([7, n] i32 rows), () = flat
     rh_tab: tuple = ()  # MK_MOE_AR rh*: the served tp_all_reduce_rh layout table ([13, n] i32 rows)
 
@@ -1689,9 +1693,12 @@ def c32_layer_body(c: C32Cfg):
     return body
 
 
-def c32_layer_core(c: C32Cfg):
+def c32_layer_core(c: C32Cfg, tail_fn=None):
     """c32_layer_body with the caches: C32_LAYER_ARGS -> (xa, kv, idx, sc). The caches are written through (the
-    inputs, returned as they are) unless c.interpret (the CPU interpreter aliases them: the written copies)."""
+    inputs, returned as they are) unless c.interpret (the CPU interpreter aliases them: the written copies).
+    tail_fn (C32_EP_ONECALL): the body takes extra operands after C32_LAYER_ARGS and returns
+    tail_fn(plan, meta3, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s2, s_table, me, geom, extra) instead (the MKB
+    branch only: the runner routes large-class steps off the bucket, ROUTE_LARGE)."""
     from vllm_torchtpu.kernels.experimental.mkb import c32_layer
     from vllm_torchtpu.kernels.experimental.mkb.layer_adapter import _s_table
 
@@ -1702,6 +1709,7 @@ def c32_layer_core(c: C32Cfg):
         p = {nm: next(it) for nm in C32_PLAN_OUT}
         qkv, sl, bt, cu, dist = (next(it) for _ in range(5))
         per = {nm: next(it) for nm in C32_PER}
+        extra = tuple(it)
         t = qkv.shape[0]
         kv, idx, sc = per["kv"], per["idx"], per["sc"]
         # the prologue op pads its outputs to T = MAX_TOKENS shapes: back to this step's (and the plan's statics)
@@ -1724,6 +1732,9 @@ def c32_layer_core(c: C32Cfg):
         # a partition-id outside the kernels does not partition in the served GSPMD graph (XLA "partitionId
         # instruction is not supported for SPMD partitioning", c32 arms at the first MKB bucket)
         me = plan.vrank.reshape(1).astype(I32)
+        if tail_fn is not None:
+            return tail_fn(plan, (sl, bt, cu), qkv, cos_sin, per["qk_tab"], kv, idx, sc, o_w,
+                           per["o_s"].reshape(1, -1).astype(F32), _s_table(c.interpret), me, geom, extra)
         # small_ok: the MKB layer; else (a request in the indexer's large class) the served composition
         return c32_layer.c32_split_or_fallback(
             plan, (sl, bt, cu, dist), qkv, cos_sin, per["qk_tab"], kv, idx, sc, o_w, per["o_s"],
@@ -1900,7 +1911,8 @@ def _c32_begin_step(plan: Plan, positions: torch.Tensor, like: torch.Tensor) -> 
 
     c32ep = mkb_c32_ep.on_step(plan, positions.shape[0])
     c32ep_q = c32ep and mkb_c32_ep.on_step_q(plan, positions.shape[0])
-    return {"plan": plan, "p": dict(zip(C32_PLAN_OUT, po)), "c32ep": c32ep, "c32ep_q": c32ep_q}
+    c32ep1 = c32ep and mkb_c32_ep.on_step_1(plan, positions.shape[0])
+    return {"plan": plan, "p": dict(zip(C32_PLAN_OUT, po)), "c32ep": c32ep, "c32ep_q": c32ep_q, "c32ep1": c32ep1}
 
 
 def _c32_attn_forward(attn: Any, step: dict, qkv: torch.Tensor) -> torch.Tensor:

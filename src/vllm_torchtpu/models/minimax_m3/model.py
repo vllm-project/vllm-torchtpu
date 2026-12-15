@@ -182,6 +182,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
             )
         if mkb_step is not None:
             # TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn: the attention chain as one MKB call.
+            if mkb_c32_ep.onecall_applies(self, mkb_step):
+                # TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_ONECALL bucket: attention + o_proj + EP MoE block in one call.
+                return mkb_c32_ep.forward_onecall(self, mkb_step, self.self_attn._qkv(hidden_states), residual)
             if mkb_step.get("c32ep") and mkb_c32_ep.applies(self, mkb_step):
                 # TPU_MINIMAX_M3_MK_BACKBONE_C32_EP bucket: the o_proj partial into the MKB EP op (AR1 .. AR2),
                 # which returns the served layer's (MoE output, residual).

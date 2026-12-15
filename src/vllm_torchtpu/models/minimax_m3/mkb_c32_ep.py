@@ -461,12 +461,157 @@ def arm(plan: Any, layers: list, armed: Any, n: int) -> int:
     plan.ep_buckets = buckets
     plan.ep_windows = windows(buckets, _paddings())
     nq = arm_qkvn(plan, layers, eps, forms, tabs)
+    n1 = arm_onecall(plan, layers, eps, forms, tabs)
     logger.warning("[mkb] %s: the MoE block of layers %d..%d (%d EP layers) as the c32 EP op at T %s (forms %s, "
                    "guard windows %s); other buckets keep the served MoE; qkvn on %d layers at T %s", name, eps[0],
                    eps[-1], len(eps), list(buckets),
                    {t: (f.ar, f.slots, "+".join(f.ovl) or "-") for t, f in forms.items()}, plan.ep_windows, nq,
                    list(plan.ep_q_buckets))
+    if n1:
+        logger.warning("[mkb] %s_ONECALL: attention + o_proj + EP MoE block as one call on %d EP layers at T %s",
+                       name, n1, list(plan.ep1_buckets))
     return len(eps)
+
+
+# ----------------------------------------------------------------------------------- one call (C32_EP_ONECALL)
+# On the listed C32_EP buckets every EP layer runs mkb.c32_ep_layer.c32_split_ep_layer: the c32split attention +
+# in-kernel o_proj and the EP MoE block (Kernel A body with the EP routed hook) in ONE parent call, in place of the
+# c32split op followed by the EP op. Same stages and bits as the two-call pair (mb j-8649948b seq:one BITWISE T32/48/64);
+# the gain is one served per-call entry gap per layer (EP op head 10-17 us at T48-96, epsc v2 j-c5010593).
+
+
+def parse_onecall(spec: str | None = None) -> tuple[int, ...]:
+    """TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_ONECALL: "48,64" -> (48, 64); empty -> () (off)."""
+    spec = getattr(envs, "TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_ONECALL", "") if spec is None else spec
+    return parse_buckets(spec or "")
+
+
+def onecall_body(c32c: Any, cfg: EpCfg, tabs: Mapping[str, Any] | None = None):
+    """C32_LAYER_ARGS + OP_ARGS[1:] -> (moe_out [T, H] bf16 after AR2, new residual [T, H] bf16)."""
+    from vllm_torchtpu.kernels import stacked as stacked_ops
+    from vllm_torchtpu.kernels.experimental.mkb import c32_ep_layer
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
+
+    forms = dict(cfg.forms)
+    tabs = dict(tabs or {})
+
+    def tail_fn(plan, meta3, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s2, s_table, me, geom, extra):
+        res, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, s13, w2, s2, moves, is_padding = extra
+        t = int(qkv.shape[0])
+        if t not in forms or forms[t].qkvn:
+            raise ValueError(f"mkb c32 EP one-call op traced at T={t}: needs a C32_EP_FORM entry without ':q'")
+        f = forms[t]
+        tab = None
+        if f.ar != "flat":
+            tab = tabs.get("hier" if f.ar.startswith("hier_") else "rh")
+            if tab is None:
+                raise ValueError(f"mkb c32 EP one-call op T={t}: AR form {f.ar} has no layout table (not armed)")
+        valid = jnp.sum(jnp.logical_not(is_padding.reshape(-1)[:t]).astype(jnp.int32))
+        w13, w2 = stacked_ops.as_fp4(w13), stacked_ops.as_fp4(w2)
+        mo, ro, *_ = c32_ep_layer.c32_split_ep_layer(
+            plan, meta3, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s2, s_table, me, res, norm_w, bias, sh_s1, sh_s2,
+            gate_w, sh_w1, sh_w2, w13, s13, w2, s2, moves.reshape(-1), row0=c32c.row0, geom=geom,
+            num_experts=cfg.num_experts, local=cfg.local, groups=cfg.groups, refine=cfg.refine,
+            skip_padded=cfg.skip_padded, valid=valid, chunk=cfg.chunk, slots=f.slots, interpret=cfg.interpret,
+            alias_caches=cfg.interpret, ar=f.ar, ar_tab=tab, overlap=",".join(f.ovl), rank_axis=cfg.axis,
+            topk=cfg.topk, routed_scale=cfg.routed_scale, eps=cfg.eps,
+            # T64: the scoped gathered-rows buffer goes 6.5 KB over the 63 MiB cap (AOT); the o_proj weight's
+            # buffer (dead after o_proj) holds it instead, as at T96
+            reuse_ow=t >= 64)
+        return mo, ro
+
+    return mb.c32_layer_core(c32c, tail_fn=tail_fn)
+
+
+def build_onecall_op(mesh, c32c: Any, cfg: EpCfg, tabs: Mapping[str, Any], name: str):
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
+
+    names = mb.C32_LAYER_ARGS + OP_ARGS[1:]
+    ir = names.index("res")
+
+    def fake(*a):
+        return torch.empty_like(a[ir]), torch.empty_like(a[ir])
+
+    return mb._jax_op(name, mesh, onecall_body(c32c, cfg, tabs), names, tuple(P(cfg.axis) for _ in names),
+                      (P(cfg.axis), P(cfg.axis)), fake, over={})
+
+
+def onecall_refusals(plan: Any, forms: Mapping[int, EpForm], buckets: tuple) -> list[str]:
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
+
+    out = []
+    if plan.attn_kind != "c32split":
+        out.append(f"ATTN_KIND {plan.attn_kind} (one call needs c32split)")
+    if not mb.route_large():
+        out.append("TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE off (one call has no in-op large-class fallback)")
+    split_max = int(getattr(envs, "TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS", 0) or 0)
+    for t in buckets:
+        if t not in forms:
+            out.append(f"T{t} not a C32_EP bucket")
+        elif forms[t].qkvn:
+            out.append(f"T{t} form has ':q' (one call has no qkvn)")
+        if t > split_max:
+            out.append(f"T{t} > TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS={split_max} (o_proj not in-kernel)")
+    return out
+
+
+def arm_onecall(plan: Any, layers: list, eps: list, forms: Mapping[int, EpForm], tabs: Mapping[str, Any]) -> int:
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
+
+    buckets = parse_onecall()
+    if not buckets:
+        return 0
+    if why := onecall_refusals(plan, forms, buckets):
+        raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_C32_EP_ONECALL={list(buckets)}: {why}")
+    for i in eps:
+        ly = layers[i]
+        lid = ly.self_attn.layer_id
+        c32c = mb._c32_cfg(plan, plan.by_layer[lid])
+        c = cfg_for(ly, plan.axis, plan.n, forms)
+        key = ("c32ep1", c32c, c)
+        if key not in plan.ops:
+            plan.ops[key] = build_onecall_op(plan.mesh, c32c, c, tabs, f"pallas::minimax_m3_mkb_c32ep1_{len(plan.ops)}")
+        plan.ep1_by_attn[lid] = key
+    plan.ep1_buckets = buckets
+    plan.ep1_windows = windows(buckets, _paddings())
+    return len(eps)
+
+
+def on_step_1(plan: Any, num_tokens) -> bool:
+    """begin_step's static test for the C32_EP_ONECALL buckets."""
+    if not getattr(plan, "ep1_buckets", ()):
+        return False
+    return any(lo < num_tokens < hi for lo, hi in (plan.ep1_windows or windows(plan.ep1_buckets)))
+
+
+def onecall_applies(layer: Any, step: dict | None) -> bool:
+    return (applies(layer, step) and bool(step.get("c32ep1"))
+            and getattr(layer.self_attn, "layer_id", None) in step["plan"].ep1_by_attn)
+
+
+def forward_onecall(layer: Any, step: dict, qkv: torch.Tensor, residual: torch.Tensor):
+    """The whole layer after qkv_proj in one call: (moe_out, new residual), the served layer's return."""
+    from vllm.forward_context import get_forward_context
+
+    from vllm_torchtpu.layers.adapter import moe_redundant
+    from vllm_torchtpu.models.minimax_m3 import mega_moe, norm_hoist
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
+
+    plan, p = step["plan"], step["p"]
+    attn = layer.self_attn
+    md = get_forward_context().attn_metadata[attn.kv_cache.prefix]
+    moe = layer.block_sparse_moe
+    routed = moe.experts.routed_experts
+    gu, dn = moe.shared_experts.gate_up_proj, moe.shared_experts.down_proj
+    op = plan.ops[plan.ep1_by_attn[attn.layer_id]]
+    return op(*[p[nm] for nm in mb.C32_PLAN_OUT], qkv, md.seq_lens, md.block_tables, md.query_start_loc,
+              md.request_distribution, norm_hoist._stacked(attn, norm_hoist.QK_TABLE), attn.kv_cache.kv_cache,
+              attn.index_cache.kv_cache, attn.scale_cache.kv_cache, attn.o_proj.weight,
+              mb._f32(attn.o_proj, "weight_scale"),
+              residual, norm_hoist.hoisted_weight(layer.post_attention_layernorm), mega_moe.router_weight(moe),
+              moe.e_score_correction_bias, gu.weight, shared_scale(gu), dn.weight, shared_scale(dn),
+              routed.w13_weight, routed.w13_weight_scale, routed.w2_weight, routed.w2_weight_scale,
+              moe_redundant.served_table(routed), mega_moe._padding(qkv.shape[0], qkv.device))
 
 
 def qkvn_refusal(layer: Any, nxt: Any, nxt_is_ep: bool) -> str | None:

@@ -139,7 +139,7 @@ def c32_split_ep_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, 
                        sh_s1, sh_s2, gate_w, sh_w1, sh_w2, w13, s13, w2, s2, moves, *, row0, geom, num_experts,
                        local, groups, refine=1, skip_padded=True, valid=None, chunk=1536, slots=3,
                        prestage="entry", reuse_ow=None, interpret=False, alias_caches=None, ar=None, ar_tab=None,
-                       overlap=None):
+                       overlap=None, rank_axis="x", topk=4, routed_scale=2.0, eps=1e-6):
     """c32_split_layer's attention + o_proj, then the EP MoE block, in one call. Returns
     (moe_out [T, H] bf16 after AR2, new residual [T, H] bf16, kv, idx, sc). w13 / s13 / w2 / s2 this layer's EP
     expert weights ([G, ...]; s13 / s2 f32 or bf16 pairs), moves [2 * num_moves] i32.
@@ -156,7 +156,7 @@ def c32_split_ep_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, 
             raise ValueError(f"c32_split_ep_layer: unknown ar form {ar!r}")
     ep = ep_layer.ep_stage(n=geom.n, t=t, h=h, f=w2.shape[1], e=gate_w.shape[0], is2=sh_w1.shape[1],
                            num_experts=num_experts, local=local, groups=groups, num_moves=moves.shape[-1] // 2,
-                           rank_axis="x", chunk=chunk, slots=slots, gate_dtype=gate_w.dtype, sw_dtype=sh_w1.dtype,
+                           rank_axis=rank_axis, topk=topk, routed_scale=routed_scale, eps=eps, chunk=chunk, slots=slots, gate_dtype=gate_w.dtype, sw_dtype=sh_w1.dtype,
                            scale_pairs=s13.dtype == I32, refine=refine, skip_padded=skip_padded,
                            hier=form, interpret=interpret)
     if reuse_ow is None:  # T96: the scoped gathered-rows buffer would not fit (AOT 2.2 MiB over)
