@@ -130,9 +130,11 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 
 `--additional-config '{"tpu_dense_sequence_parallel": true}'` (default `false`) enables sequence parallelism for dense tensor-parallel decoder layers (the dense counterpart of `TPU_MOE_SEQUENCE_PARALLEL`), wired for dense Gemma 4 with per-channel or per-tensor FP8 linears. On padded buckets with `>= 128` tokens per TP rank (`>= 1024` at `TP=8`), row-parallel outputs are reduce-scattered along tokens, norms and dynamic FP8 row quantization run on each rank's token shard, and 1-byte FP8 rows plus `float32` row scales are all-gathered into the next linear. A non-bool value fails at startup; startup also rejects `TP=1`, pipeline parallelism, context parallelism (`PCP` / `DCP`), LoRA, and any speculative decoding method other than `ngram`. Non-Gemma 4 models log a warning and ignore the setting. Off by default until KV-shared, MoE, PLE, and unquantized Gemma 4 variants are supported.
 
-### Qwen4Exp MoE remote scatter
+### MoE remote scatter
 
 `--additional-config '{"tpu_moe_remote_scatter": true}'` (default `false`) builds Qwen4Exp's routed MoE with tokamax's `RoutingMoEPlan(remote_scatter=True)`, which sends each routed expert output row straight to the rank that owns its token. Whether that is faster depends on the TPU generation, so it is opt-in. It requires pure expert parallelism with sequence parallelism: `--tensor-parallel-size > 1`, `--enable-expert-parallel`, and `--enable-hc-sp`; other Qwen4Exp parallel layouts fail at model load. A non-bool value fails at startup. Other models log a warning and ignore the setting.
+
+Under `TPU_USE_ROUTING_MOE=1`, the routing MoE layers of any model read the setting too, without the warning. There it requires per-device tokens (`TPU_MOE_SEQUENCE_PARALLEL=1` or `DP > 1`); replicated-token layouts fail at model load.
 
 ### MoE reference parity
 

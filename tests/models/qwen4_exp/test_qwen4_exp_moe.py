@@ -882,9 +882,9 @@ def test_build_moe_tpu_matches_reference(mode: str) -> None:
     torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
 
 
-# Two EP ranks: one TPU7x chip has two TensorCores, each a torchrun worker.
+# Two EP ranks, each a torchrun worker on one device of the multichip pod.
 _EP_WORLD_SIZE = 2
-# Under the TPU lane's pytest --timeout=600.
+# Under the multichip lane's pytest --timeout=600.
 _EP_LAUNCH_TIMEOUT_SECONDS = 480
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -971,7 +971,9 @@ def _ep_sp_moe_check(rank: int) -> dict[str, dict[str, object]]:
     return results
 
 
-@pytest.mark.tpu_test
+# multichip, not tpu_test: on the single-chip pod, the next process that
+# initializes the TPU after a two-rank job can stall for minutes (#4405).
+@pytest.mark.multichip
 @pytest.mark.spawns_tpu_workers
 def test_build_moe_ep_sp_matches_reference_on_two_ranks(tmp_path: Path) -> None:
     """EP=2 with sequence parallelism matches the reference on two real ranks.
