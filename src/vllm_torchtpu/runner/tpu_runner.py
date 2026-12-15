@@ -157,6 +157,7 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     should_apply_top_k_top_p,
     topk_candidate_blocks,
 )
+from vllm_torchtpu.layers.core import decode_only_buckets
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilder,
@@ -169,6 +170,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     zeros_h2d_source,
 )
 from vllm_torchtpu.layers.core.sequence_layout import (
+    AllSequenceLayoutPlanner,
     SequenceLayoutKind,
     SequenceLayoutPlanner,
     create_sequence_layout_planner,
@@ -1128,6 +1130,7 @@ class TPUModelRunner(GPUModelRunner):
             else self.max_num_reqs
         )
         self._init_token_buckets_and_host_buffers(vllm_config)
+        self._configure_decode_only_buckets()
         self.num_attn_layers = self.model_config.get_num_layers_by_block_type(
             self.parallel_config, "attention"
         )
@@ -1326,6 +1329,42 @@ class TPUModelRunner(GPUModelRunner):
 
         self._init_phased_profiling()
         self._stage_timing = RunnerStageTiming(profiler_rank)
+
+    def _configure_decode_only_buckets(self) -> None:
+        """Reserve the buckets of up to max_num_reqs tokens for pure decode
+        (TPU_DECODE_ONLY_BUCKETS); see layers.core.decode_only_buckets."""
+        if not envs.TPU_DECODE_ONLY_BUCKETS:
+            decode_only_buckets.configure(None)
+            return
+        unsupported = {
+            "speculative decoding": self.speculative_config is not None,
+            "a PCP sequence layout": self.pcp_manager is not None
+            or not isinstance(self.sequence_layout_planner, AllSequenceLayoutPlanner),
+            "data-parallel lockstep": utils.dp_engines_in_lockstep(
+                self.parallel_config
+            ),
+            "pipeline parallelism": self.parallel_config.pipeline_parallel_size > 1,
+            "decode context parallelism": (
+                self.parallel_config.decode_context_parallel_size > 1
+            ),
+        }
+        if blocking := [name for name, hit in unsupported.items() if hit]:
+            raise ValueError(
+                f"TPU_DECODE_ONLY_BUCKETS=1 does not support {', '.join(blocking)}"
+            )
+        bound = self.max_num_reqs
+        if self.num_tokens_paddings[-1] <= bound:
+            raise ValueError(
+                "TPU_DECODE_ONLY_BUCKETS=1 needs a token bucket above "
+                f"max_num_seqs ({bound}) for steps with prefill tokens; "
+                f"buckets: {self.num_tokens_paddings}"
+            )
+        decode_only_buckets.configure(bound)
+        logger.info(
+            "Decode-only token buckets: %s (steps with prefill tokens pad past %d)",
+            [b for b in self.num_tokens_paddings if b <= bound],
+            bound,
+        )
 
     def _init_token_buckets_and_host_buffers(self, vllm_config: VllmConfig) -> None:
         """Resolves per-rank and global token buckets and pre-sizes CPU staging
@@ -4013,6 +4052,10 @@ class TPUModelRunner(GPUModelRunner):
             # The PCP manager has no spec decode, so no static-q verify
             # windows either.
             chunk_static_verify_end = chunk_num_decode
+        # A decode-only program has no MIXED / PER_SEQ stage for other rows.
+        assert chunk_num_decode == rd_num_reqs or not (
+            decode_only_buckets.is_decode_only(local_padded_total_num_scheduled_tokens)
+        ), "a decode-only token bucket was scheduled a multi-token request"
         if self.mamba_slot_read_offsets is None:
             self._request_distribution_cpu[0] = chunk_num_decode
             self._request_distribution_cpu[1] = chunk_static_verify_end
@@ -4699,9 +4742,13 @@ class TPUModelRunner(GPUModelRunner):
                     scheduler_output=scheduler_output,
                 )
             else:
-                padded_total_tokens = _get_padded_token_len(
+                padded_total_tokens = decode_only_buckets.raise_past_decode_only(
                     self.num_tokens_paddings,
-                    scheduler_output.total_num_scheduled_tokens,
+                    _get_padded_token_len(
+                        self.num_tokens_paddings,
+                        scheduler_output.total_num_scheduled_tokens,
+                    ),
+                    max(scheduler_output.num_scheduled_tokens.values(), default=0),
                 )
             batch_composition_stats = runner_utils.get_batch_composition_stats(
                 batch_id=self.batch_counter,

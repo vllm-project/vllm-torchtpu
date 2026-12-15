@@ -1657,6 +1657,56 @@ class GDNAttentionTest(parameterized.TestCase):
             new_states_chunked[1], new_states_ref[1], rtol=2e-2, atol=2e-2
         )
 
+    def test_batched_only_matches_the_full_path_on_pure_decode(self):
+        """A decode-only program (batched_only) computes what the full path
+        computes when every sequence is a 1-token decode."""
+        n_kq, n_v, d_k, d_v, kernel_size = 2, 8, 128, 128, 4
+        num_seqs, max_reqs = 12, 16
+        dim = 2 * n_kq * d_k + n_v * d_v
+        rngs = iter(jax.random.split(jax.random.key(1), 8))
+        q_loc = jnp.asarray(
+            list(range(num_seqs + 1)) + [num_seqs] * (max_reqs - num_seqs),
+            dtype=jnp.int32,
+        )
+        kwargs = dict(
+            qkv=jax.random.normal(next(rngs), (num_seqs, dim)),
+            b=jax.random.normal(next(rngs), (num_seqs, n_v)),
+            a=jax.random.normal(next(rngs), (num_seqs, n_v)),
+            states=(
+                jax.random.normal(next(rngs), (max_reqs + 1, kernel_size - 1, dim)),
+                jax.random.normal(next(rngs), (max_reqs + 1, n_v, d_k, d_v)),
+            ),
+            conv_weight=jax.random.normal(next(rngs), (dim, 1, kernel_size)),
+            conv_bias=None,
+            a_log=jax.random.normal(next(rngs), (n_v,)),
+            dt_bias=jax.random.normal(next(rngs), (n_v,)),
+            query_start_loc=q_loc,
+            state_indices=jnp.arange(1, max_reqs + 1, dtype=jnp.int32),
+            distribution=jnp.asarray([num_seqs] * 3, dtype=jnp.int32),
+            seq_lens=jnp.asarray([9] * num_seqs + [0] * (max_reqs - num_seqs)),
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+        )
+        run = jax.jit(
+            wrapper.fused_conv1d_gdn,
+            static_argnames=[
+                "n_kq",
+                "n_v",
+                "d_k",
+                "d_v",
+                "kernel_size",
+                "batched_only",
+            ],
+        )
+        full_states, full_out = run(**kwargs)
+        only_states, only_out = run(**kwargs, batched_only=True)
+        np.testing.assert_array_equal(only_out, full_out)
+        for only, full in zip(only_states, full_states, strict=True):
+            np.testing.assert_array_equal(only, full)
+
     @parameterized.named_parameters(
         dict(
             testcase_name="spec_windows",
