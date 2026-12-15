@@ -26,6 +26,7 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_LIBRARY_PATH` | `None` | `libtpu.so` loaded by the TPU runtime. `import libtpu` sets it to the pip package's own library. A custom path (any other file) takes precedence over an installed `libtpu` package: a fingerprint of that file replaces the package version in the compile and Raiden layout cache keys, and the minimum libtpu version check is skipped. |
 | `VLLM_TPU_EXPERIMENTAL_USE_RUST` | `False` | Opt-in. Serves models with the native Rust runtime (`rvllm`) directly behind `vllm serve` (covers both HTTP frontend and engine backend). Off by default until feature parity. Cannot be combined with `VLLM_USE_RUST_FRONTEND`. |
 | `VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY` | `""` | The `rvllm` binary to run when `VLLM_TPU_EXPERIMENTAL_USE_RUST` is enabled. Takes the same values as the launcher's `--rvllm-binary`: a binary's path, or a location (`gs://`, `https://` or a directory) holding `rvllm` and its `metadata.json`. When unset, `rvllm` is looked up on `PATH`. |
+| `VLLM_TPU_MEGAKERNEL` | `""` | Turns on a megakernel plugin, which runs the model forward as its own compiled program and falls back to the stock forward for the steps it does not take: a false or true word, `ep` / `tp`, a plugin's shorthand name, a JSON object or `key=value,...` (keys `plugin`, `options`, `enabled`, `ab`, `stats_period_s`). `additional_config["megakernel"]` takes the same values and wins per key. Off when unset. See [Megakernel plugins](../developers_guide/megakernel.md). |
 | `TPU_DSV4_HONOR_CONTINUE_FINAL_MESSAGE` | `False` | Registers TPU tokenizer wrappers for `deepseek_v4` and `deepseek_v41` tokenizer modes so `continue_final_message=True` marks a trailing assistant turn with `wo_eos` to omit the trailing EOS token. Off by default to match stock vLLM; set to `1` for workloads/evals with prefilled assistant turns. |
 | `RUNAI_STREAMER_MEMORY_LIMIT` | `None` | Host buffer limit in bytes for each rank's Run:AI streamer (`--load-format runai_streamer` or `runai_streamer_sharded`). `--model-loader-extra-config '{"memory_limit": ...}'` takes precedence on `runai_streamer`. When neither is set and one `vllm serve` process loads more than one TPU rank on a host, those `local_ranks` ranks share 40 GiB: each defaults to `40 GiB / local_ranks`, floored at the largest checkpoint tensor. |
 | `TPU_VISIBLE_DEVICE_PATHS` | `""` | Orchestrator input injected by bare-metal Kubernetes TPU device plugins (comma-separated `/dev/vfio/*` paths). Cleared inside worker processes when multiple ranks share a host, more than one path is listed, or `VLLM_TPU_DEVICE_ORDER`, `TPU_LOCAL_RANK_OFFSET`, or `DEBUG_TPU_LOCAL_RANK_OFFSET` is set so per-rank `TPU_VISIBLE_CHIPS` binding takes effect. |
@@ -78,9 +79,17 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 
 ---
 
+### Pipeline over several slices (`additional_config`)
+
+`--additional-config '{"pp_slices": 2}'` (default `1`) spans a pipeline over that many TPU slices of equal size, and a list such as `[4, 2]` gives the stages of each slice in pipeline order (multi-host `mp` backend, `--nnodes`). It is part of the compile cache key, written as the stages of each slice, so `2` and `[4, 4]` share one. See [Multi-Host Serving](../user_guide/multihost.md#pipeline-over-several-slices).
+
 ### Worker CPU pinning
 
 `--additional-config '{"tpu_cpu_pinning": true}'` (default `false`) pins each worker's threads to the CPUs of its chip's NUMA node after warmup. A model directory can turn it on by default for its architectures (see [Model directories](../developers_guide/model_directories.md#optional-behaviour)); `false` then turns it off. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. See [Parallelism](../user_guide/parallelism.md#6-worker-cpu-pinning-after-warmup).
+
+### Deferred KV connector initialization
+
+`--additional-config '{"tpu_defer_kv_connector_init": false}'` (default `true`) controls whether KV connector cache and runner registration (`register_kv_caches`, `set_host_xfer_buffer_ops`, `register_runner`) is deferred from `initialize_from_config()` until after warmup compilation, traced-module cleanup, host heap release, and a world CPU-group barrier so connector host staging memory does not overlap with the compilation host DRAM peak. Setting `false` restores eager registration in `initialize_from_config()`; `VLLM_ELASTIC_EP_SCALE_UP_LAUNCH` forces eager registration. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key.
 
 ## 3. Mixture-of-Experts (MoE) & Quantization
 
@@ -105,14 +114,14 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 | `TPU_ATTN_MOE_OVERLAP` | `False` | Overlaps Qwen3.5 MoE post-attention norm and router gate with TP collectives on token buckets >= 8 MiB per rank. |
 | `TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER` | `False` | Requires `TPU_ATTN_MOE_OVERLAP=True` (`PP=1`). TP-overlap path only (separate from DP/PCP `TPU_MOE_FP8_ALL_GATHER`): keeps the overlapped residual sharded across layers via post-MoE `reduce-scatter` and quantizes pre-attention and pre-MoE TP all-gathers to per-row `fp8` with `float32` scales. Off by default pending accuracy validation on non-FP8 `bfloat16` checkpoints and long-context evaluations. Applies only to token buckets at or above the overlap threshold (8 MiB per TP rank; e.g., 8192 tokens at hidden size 4096, `bfloat16`, `TP8`), so a request's output can differ with the batch it shares. |
 | `TPU_MOE_ROUTER_TOPK` | `"rowmax"` | MoE router top-k kernel implementation (`"rowmax"` or standard top-k). |
-| `TPU_MOE_FP8_ALL_GATHER` | `False` | Performs MoE activation all-gather in `fp8` before expert computation. |
+| `TPU_MOE_FP8_ALL_GATHER` | `False` | Performs MoE activation all-gather in `fp8` before expert computation. MoE layers whose GMM weight `w1` is native fp4 (`torch.float4_e2m1fn_x2`) run W4A16 and keep a `bfloat16` gather, with a log line, when they reach `pipelined_fused_moe_gmm`: FP4 layers on `VllmFp8MoEMethodTPU` always do with this flag, while NVFP4 (`VllmNvfp4MoEMethod`, including `modelopt_mixed`) and compressed-tensors MXFP4 (`VllmCompressedTensorsW4ANMxfp4MoEMethod`) reach it only with `TPU_MOE_COLLECTION_CHUNK_SIZE` > 0. Methods that pass non-`float4_e2m1fn_x2` tensors to GMM (`VllmCompressedTensorsW4A16MoEMethod`, `VllmMxfp4MoEMethod`, and `VllmDeepseekV4Mxfp4MoEMethod`) still quantize the gather to `fp8`. |
 | `ENABLE_QUANTIZED_MATMUL_KERNEL` | `False` | Dispatches quantized linear layers to the custom Pallas quantized matmul kernel. |
 | `QUANTIZE_ON_LOAD_PREFIXES` | `[]` | Comma-separated dot-bounded module prefix names for checkpoint-unquantized layers to quantize on load (e.g., `"self_attn,shared_experts,layers.0.mlp"`). Covers `LinearBase` and `VocabParallelEmbedding` / `ParallelLMHead` (`unquantized`, `compressed-tensors`, and `modelopt_mixed` only) using fixed per-channel `float8_e4m3fn` (ignoring `REQUANTIZE_*`), and `RoutedExperts` without expert bias using `MOE_REQUANTIZE_WEIGHT_DTYPE` / `MOE_REQUANTIZE_BLOCK_SIZE` (default per-channel `float8_e4m3fn`). Raises `ValueError` if a `LinearBase` layer is also targeted by `additional_config["tpu_online_fp8"]`. See [Quantization](../user_guide/quantization.md#4-selective-load-time-fp8-quantization). |
 | `REQUANTIZE_WEIGHT_DTYPE` | `"float8_e4m3fn"` | Target weight dtype for load-time linear weight requantization. |
 | `REQUANTIZE_BLOCK_SIZE` | `None` | Target subchannel block size for load-time linear weight requantization. |
 | `TPU_FP8_LINEAR_W8A16_MAX_ROWS` | `0` | Opt-in. FP8 dense-linear steps whose padded token bucket has at most this many rows keep bf16 activations (W8A16) instead of quantizing them to FP8. Per-channel path with FP8 weights only; measured on v7x. |
 | `TPU_GDN_QKVZ_KERNEL_LAYOUT` | `False` | Opt-in. Stores the GDN `in_proj_qkvz` weight in the matmul's (k, n) layout instead of vLLM's [n_out, n_in], removing a per-step weight copy on the per-block FP8 path. Ignored with prefill context parallelism; the experimental AOT export rejects it at TP > 1. |
-| `MOE_REQUANTIZE_WEIGHT_DTYPE` | `"float8_e4m3fn"` | Target weight dtype for load-time MoE expert weight requantization (e.g., `"fp4"`). |
+| `MOE_REQUANTIZE_WEIGHT_DTYPE` | `"float8_e4m3fn"` | Target weight dtype for load-time MoE expert weight requantization: `float8_e4m3fn`, `float8_e5m2`, `int8`, or `fp4` (aliases `float4`, `float4_e2m1fn`, `mxfp4`, `nvfp4`; the compressed-tensors W4A16 MoE method takes the same names). On FP8 checkpoints and `QUANTIZE_ON_LOAD_PREFIXES`-selected BF16 experts, `fp4` stores native E2M1 weights with fp32 per-channel (or `MOE_REQUANTIZE_BLOCK_SIZE` K-block) scales and runs the GMM kernel as W4A16 (bf16 activations). These FP4 layers are not served by the fused EP kernel (`USE_MOE_FUSED_EP_KERNEL` or `MOE_FUSED_EP_KERNEL_IMPL`, which then fails at load), the routing MoE kernel (`TPU_USE_ROUTING_MOE`, which then fails at load), the TP decode kernel (`USE_MOE_TP_DECODE_KERNEL`), or the fused MoE decode kernel (`FUSED_MOE_DECODE_KERNEL`); with `TPU_MOE_FP8_ALL_GATHER=1` their DP all-gather stays bf16. |
 | `MOE_REQUANTIZE_BLOCK_SIZE` | `None` | Target block size for load-time MoE expert weight requantization. |
 | `TPU_MOE_REQUANT_CHUNK_BYTES` | `1073741824` (1 GiB) | Float32 bytes one load-time MoE requantization chunk materializes on the device. Must be > 0. Lower it if requantization runs out of device memory after loading. |
 | `VLLM_TPU_MXFP4_DEVICE_DEQUANT` | `True` | Performs MXFP4 weight dequantization on TPU device during load rather than on CPU. |
@@ -141,8 +150,8 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `VLLM_TPU_BLOCK_MAJOR_KV` | `False` | Selects the block-major KV cache memory layout for Ragged Paged Attention. |
-| `TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL` | `None` | Enables the unified KV cache block pool across hybrid attention layers (e.g., GDN + Full Attention or MLA). Unset: on for the pooled GDN / KDA architectures, off otherwise. Off on a hybrid model selects the per-layer layout: attention KV blocks plus `max_num_reqs + 1` compact mamba slots (or the uniform layout, which pads every block to the mamba page, when a KV connector other than DecodeBench is configured). On the compact layout `--num-gpu-blocks-override` sets the attention block count and the mamba slots stay compact. |
-| `TPU_SKIP_MAMBA_SCHEDULER_BLOCKS` | `True` | On the compact-mamba layout (`TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0`) with prefix caching off, GDN and KDA layers take no blocks from the attention pool: the runner keeps their state in its own per-request slots. Applies only to GDN and KDA layers without speculative decoding or a KV connector; elsewhere it has no effect. Set `0` to restore vLLM's stock accounting (one block per GDN or KDA group per request) for debugging. |
+| `TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL` | `None` | Enables the unified KV cache block pool across hybrid attention layers (e.g., GDN + Full Attention or MLA). Unset: on for the pooled GDN / KDA architectures, off otherwise. Off on a hybrid model selects the per-layer layout: attention KV blocks plus `max_num_reqs + 1` compact mamba slots (or the uniform layout, which pads every block to the mamba page, when a KV connector other than DecodeBench is configured). On hybrid compact layouts `--num-gpu-blocks-override` sets the attention block count and the mamba slots stay compact. Attention-free Mamba-2 / Mamba-3 models do not support the unified pool and always use the compact per-layer layout, where `--max-num-seqs` sets the number of state slots (and `--num-gpu-blocks-override` does not change the allocated Mamba slot count). |
+| `TPU_SKIP_MAMBA_SCHEDULER_BLOCKS` | `True` | On the compact-mamba layout (`TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0`) with prefix caching off, GDN, KDA, and Mamba-2/Mamba-3 layers take no scheduler blocks: the runner keeps their recurrent state in its own per-request slots (sized by `--max-num-seqs`). On hybrid models this avoids charging the attention pool; on attention-free models the runner still owns the compact state slots. Applies only to GDN, KDA, and Mamba-2/Mamba-3 layers without speculative decoding or a KV connector; elsewhere it has no effect. Set `0` to restore vLLM's stock accounting (one block per GDN, KDA, or Mamba group per request) for debugging. |
 | `TPU_LATENT_PROJ_INTRA_CHIP_TP` | `False` | Shards MLA latent projections across the 2 TensorCores of a single TPU v7x chip when `TP=1`. |
 | `TPU_MLA_MASKED_DENSE_ENABLED` | `False` | Enables the masked-dense MLA attention path for short KV lengths. |
 | `TPU_SPARSE_MLA_NOPE_LAYOUT` | `"sparsecore"` | Memory layout for Sparse MLA non-positional (`nope`) KV cache (`"sparsecore"` or `"tc"`). |
@@ -156,7 +165,7 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 
 ### In-graph RoPE
 
-`--additional-config '{"tpu_rope_in_graph": true}'` (default `false`) computes rotary `cos`/`sin` in-graph from positions instead of indexing a precomputed `[max_position, rotary_dim]` HBM table. DeepSeek-V4 Pallas rotary kernels keep the precomputed table until migrated. A non-bool value fails at startup.
+`--additional-config '{"tpu_rope_in_graph": true}'` (default `false`) computes rotary `cos`/`sin` in-graph from positions instead of indexing a precomputed `[max_position, rotary_dim]` HBM table. DeepSeek-V4 Pallas rotary kernels keep the precomputed table until migrated, so a DeepSeek-V4 server sets `tpu_rope_in_graph` back to `false` at startup and logs a warning. A non-bool value fails at startup.
 
 The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated before the KV cache stores it. Instances that exchange KV pages (disaggregated prefill/decode, KV transfer) must therefore all use the same value; the Raiden layout fingerprint records it so mixed peers fail closed at plan time. The Raiden offload namespace is salted when it is on, so instances that share a global registry or a storage tier never load pages stored in the other mode.
 
@@ -223,3 +232,24 @@ structured outputs, `min_tokens`, `repetition_penalty`, or
 configs (`TP == 1`, speculative decoding, LoRA LM heads,
 `TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, or custom `compute_logits`)
 log one warning at load and fall back to full logits.
+
+---
+
+## 8. RL Weight Synchronization
+
+See [RL Weight Sync](../user_guide/rl_weight_sync.md) for the full workflow, call order, supported layouts, and prefix-cache invalidation requirements.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `TPU_RAIDEN_DATA_NICS` | `""` | Comma-separated NIC names (e.g. `"eth0"`) forwarded to Ray workers via `TpuPlatform.additional_env_vars`. Read directly inside native `tpu_sync` during NUMA-local NIC discovery because `tpu_sync.WeightSynchronizer` has no Python constructor parameter for a NIC allowlist yet (tracked in [#4341](https://github.com/vllm-project/vllm-torchtpu/issues/4341)). |
+
+### `--additional-config` & `WeightTransferEngine` options
+
+Enable the Raiden backend via `weight_transfer_config=WeightTransferConfig(backend="raiden")`. Runtime defaults for `RaidenWeightTransferEngine` can be set via `--additional-config` (validated at startup in `TpuPlatform.check_and_update_config()` and excluded from the TPU compile cache key) and overridden per call in `init_weight_transfer_engine(init_info)` / `update_weights(update_info)`:
+
+| `--additional-config` key | Type / Default | Description |
+| :--- | :--- | :--- |
+| `tpu_raiden_rl_auto_h2d` | `bool` (`True`) | When `True`, `tpu_sync` runs H2D automatically on transfer arrival; set `False` for explicit two-phase H2H + H2D (`sync.h2d()` during `update_weights`). |
+| `tpu_raiden_rl_parallelism` | `int >= 1` (`4`) | Default parallel stream count per `RaidenWorkerSync` when `init_info` omits `parallelism`. |
+| `tpu_raiden_rl_bind_ip` | `str` (`""`) | Explicit bind/advertise IP override when `init_info` omits `bind_ip` (falls back to `get_ip()`). |
+| `tpu_raiden_rl_verify_weights` | `bool` (`False`) | Logs bound variable layouts on `init_weight_transfer_engine` and computes per-worker L1 checksums on `update_weights`. |

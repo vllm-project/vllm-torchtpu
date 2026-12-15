@@ -35,7 +35,7 @@ import sys
 
 import pytest
 
-# TODO(DRZDONG): drop this guard once #2608 is on main. Until then the shared code the
+# TODO: drop this guard once #2608 is on main. Until then the shared code the
 # child's test_wholestep import needs is missing there and the module is skipped.
 try:
     from vllm_torchtpu.worker import cpu_pinning  # noqa: F401

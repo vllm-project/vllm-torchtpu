@@ -24,6 +24,7 @@ from vllm_torchtpu.distributed import slicebuilder_hosts as sb
 from vllm_torchtpu.executors import ray_distributed_executor_v2 as rde2
 from vllm_torchtpu.executors.ray_distributed_executor_v2 import (
     RayDistributedExecutorV2,
+    _order_bundles_by_slice,
     _validate_driver_ray_tpu_device_count,
     get_tpu_bundles_for_indices,
 )
@@ -1189,6 +1190,138 @@ class TestTpuRayDistributedExecutorV2:
 
             executor.ray_worker_handles = []
 
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_driver_env_vars",
+        return_value={},
+    )
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_open_port",
+        return_value=9000,
+    )
+    @patch("vllm_torchtpu.executors.ray_distributed_executor_v2.MessageQueue")
+    def test_init_executor_worker_ranks_follow_slice_order(
+        self,
+        mock_mq,
+        mock_port,
+        mock_driver_env,
+        mock_wait_until_pg_ready,
+        mock_get_ip,
+        mock_platform,
+        mock_ray,
+        monkeypatch,
+    ):
+        # The driver runs on slice host 1 (worker id 1), so
+        # get_bundles_sorted_by_node returns its bundles first. Worker ranks
+        # must still follow the slice: ranks 0-1 on host 0, ranks 2-3 on host 1.
+        monkeypatch.delenv("VLLM_RAY_BUNDLE_INDICES", raising=False)
+        mock_platform.ray_device_key = "TPU"
+        mock_ray.is_initialized.return_value = True
+        mock_ray.nodes.return_value = [
+            {
+                "NodeID": "node_a",
+                "NodeManagerAddress": "10.0.0.1",
+                "Resources": {"TPU": 2.0},
+                "labels": {"ray.io/tpu-worker-id": "1"},
+            },
+            {
+                "NodeID": "node_z",
+                "NodeManagerAddress": "10.0.0.9",
+                "Resources": {"TPU": 2.0},
+                "labels": {"ray.io/tpu-worker-id": "0"},
+            },
+        ]
+        mock_ray.get_runtime_context().get_node_id.return_value = "node_a"
+        bundle_to_node = [
+            (0, "node_a", "10.0.0.1"),
+            (1, "node_a", "10.0.0.1"),
+            (2, "node_z", "10.0.0.9"),
+            (3, "node_z", "10.0.0.9"),
+        ]
+
+        self.parallel_config.world_size = 4
+        self.parallel_config.tensor_parallel_size = 4
+        self.parallel_config.placement_group = MagicMock()
+        executor = RayDistributedExecutorV2(self.vllm_config)
+        executor.vllm_config = self.vllm_config
+        executor.parallel_config = self.parallel_config
+
+        actors = [MagicMock() for _ in range(4)]
+        mock_remote_class = MagicMock()
+        mock_remote_class.options.return_value.remote.side_effect = actors
+        mock_ray.remote.return_value = mock_remote_class
+        worker_nodes = ["node_z", "node_z", "node_a", "node_a"]
+        mock_ray.get.side_effect = [
+            [(node, [chip]) for node, chip in zip(worker_nodes, [0, 1, 0, 1])],
+            "tcp://10.0.0.9:9000",
+            [None] * 4,
+            [{"status": "READY", "handle": f"handle_{i}"} for i in range(4)],
+        ]
+
+        with (
+            patch.object(
+                rde2, "get_bundles_sorted_by_node", return_value=bundle_to_node
+            ),
+            patch.object(rde2, "get_tpu_multihost_topology", return_value="2x2x1"),
+        ):
+            try:
+                executor._init_executor()
+            finally:
+                executor.ray_worker_handles = []
+
+        assert [
+            call.kwargs["scheduling_strategy"].placement_group_bundle_index
+            for call in mock_remote_class.options.call_args_list
+        ] == [2, 3, 0, 1]
+        assert [
+            actor.initialize_worker.remote.call_args[0][1]["NODE_RANK"]
+            for actor in actors
+        ] == ["0", "0", "1", "1"]
+
+
+# Slice order of four hosts on a chain. It differs from the hosts' text order
+# and from their node-ID order (hb=n0, ha=n1, hd=n2, hc=n3), so sorting on
+# either would fail these cases.
+_SLICE_HOSTS = ["hc", "ha", "hd", "hb"]
+
+
+@pytest.mark.parametrize(
+    ("bundles", "expected_bundle_order"),
+    [
+        # The driver's host (slice host 0) first, then node-ID order: slice
+        # hosts 0, 3, 1, 2, an order whose TP ring crosses the middle link
+        # twice as often. hb's bundles are out of index order, so the stable
+        # sort must keep them as given.
+        (
+            [
+                (0, "n3", "hc"),
+                (1, "n3", "hc"),
+                (7, "n0", "hb"),
+                (6, "n0", "hb"),
+                (2, "n1", "ha"),
+                (3, "n1", "ha"),
+                (4, "n2", "hd"),
+                (5, "n2", "hd"),
+            ],
+            [0, 1, 2, 3, 4, 5, 7, 6],
+        ),
+        # The driver is on slice host 2 and Ray lists its bundle first. Rank 0
+        # still goes to slice host 0, not to a rotation starting at the driver.
+        (
+            [(0, "n2", "hd"), (1, "n0", "hb"), (2, "n1", "ha"), (3, "n3", "hc")],
+            [3, 2, 0, 1],
+        ),
+    ],
+    ids=["congested_chain", "driver_mid_slice"],
+)
+def test_order_bundles_by_slice(bundles, expected_bundle_order):
+    ordered = _order_bundles_by_slice(bundles, _SLICE_HOSTS)
+    assert [bundle_idx for bundle_idx, _, _ in ordered] == expected_bundle_order
+
+
+def test_order_bundles_by_slice_rejects_host_outside_slice():
+    with pytest.raises(RuntimeError, match=r"bundles are on \['h9'\]"):
+        _order_bundles_by_slice([(0, "n0", "h0"), (1, "n9", "h9")], ["h0", "h1"])
+
 
 def test_ray_distributed_executor_bundle_expansion():
     """Verify V1 executor bundle index expansion for host-level and
@@ -1798,6 +1931,83 @@ def test_multislice_isolates_heterogeneous_and_homogeneous_slices(
         assert env["NNODES"] == str(len(expected_hosts))
         assert env["TPU_NUM_HOSTS"] == str(len(expected_hosts))
         assert env["NODE_RANK"] == expected_ranks[rank]
+
+
+@pytest.mark.parametrize(
+    ("bundle_indices", "worker_nodes", "bundle_order", "node_ranks", "local_readers"),
+    [
+        pytest.param(
+            None,
+            ["n3", "n3", "n1", "n1", "n2", "n2", "n0", "n0"],
+            [6, 7, 4, 5, 0, 1, 2, 3],
+            ["0", "0", "1", "1", "2", "2", "3", "3"],
+            [4, 5],
+            id="slice_host_order",
+        ),
+        pytest.param(
+            "2,3,0,1,6,7,4,5",
+            ["n0", "n0", "n2", "n2", "n3", "n3", "n1", "n1"],
+            [2, 3, 0, 1, 6, 7, 4, 5],
+            ["3", "3", "2", "2", "0", "0", "1", "1"],
+            [2, 3],
+            id="explicit_bundle_indices",
+        ),
+    ],
+)
+def test_multislice_worker_ranks_follow_slice_hosts_or_explicit_indices(
+    monkeypatch, bundle_indices, worker_nodes, bundle_order, node_ranks, local_readers
+):
+    # Slice "a" has four hosts whose worker-ID order (n3, n1, n2, n0) matches
+    # neither node-ID order nor IP order. The driver is on host 2, so
+    # get_bundles_sorted_by_node lists hosts 2, 3, 1, 0. Slice "b" reuses the
+    # same worker IDs, so a layout resolved without a target slice mixes both.
+    _clear_tpu_env(monkeypatch)
+    if bundle_indices is not None:
+        monkeypatch.setenv("VLLM_RAY_BUNDLE_INDICES", bundle_indices)
+    nodes = [
+        _node("n3", "10.0.0.30", 2, "slice-a", "0"),
+        _node("n1", "10.0.0.40", 2, "slice-a", "1"),
+        _node("n2", "10.0.0.10", 2, "slice-a", "2"),
+        _node("n0", "10.0.0.20", 2, "slice-a", "3"),
+        *(_node(f"b{i}", f"10.0.1.{i}", 2, "slice-b", str(i)) for i in range(4)),
+    ]
+    bundles = [
+        (0, "n2", "10.0.0.10"),
+        (1, "n2", "10.0.0.10"),
+        (2, "n0", "10.0.0.20"),
+        (3, "n0", "10.0.0.20"),
+        (4, "n1", "10.0.0.40"),
+        (5, "n1", "10.0.0.40"),
+        (6, "n3", "10.0.0.30"),
+        (7, "n3", "10.0.0.30"),
+    ]
+    strategy = MagicMock()
+    monkeypatch.setattr(rde2, "PlacementGroupSchedulingStrategy", strategy)
+    actors = _run_init_executor_mocked(
+        monkeypatch,
+        executor=_make_executor(world_size=8, tp_size=8, placement_group=MagicMock()),
+        nodes=nodes,
+        bundles=bundles,
+        worker_tpu_ids=[(node_id, [i % 2]) for i, node_id in enumerate(worker_nodes)],
+        current_node_id="n2",
+        current_ip="10.0.0.10",
+    )
+
+    assert [
+        call.kwargs["placement_group_bundle_index"] for call in strategy.call_args_list
+    ] == bundle_order
+    assert rde2.MessageQueue.call_args.kwargs["local_reader_ranks"] == local_readers
+    # Only rank 0 reserves the TCPStore, on whichever host its bundle is on.
+    tcpstore_calls = [a.create_dist_init_method.remote.call_count for a in actors]
+    assert tcpstore_calls == [1, 0, 0, 0, 0, 0, 0, 0]
+    slice_a_hosts = ["10.0.0.30", "10.0.0.40", "10.0.0.10", "10.0.0.20"]
+    expected_sb = ",".join(f"{h}:{8070 + c}" for h in slice_a_hosts for c in range(2))
+    for actor, node_rank in zip(actors, node_ranks, strict=True):
+        env = actor.initialize_worker.remote.call_args[0][1]
+        assert env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == expected_sb
+        assert env["MASTER_ADDR"] == "10.0.0.30"
+        assert env["NNODES"] == "4"
+        assert env["NODE_RANK"] == node_rank
 
 
 @pytest.mark.parametrize(
@@ -2491,6 +2701,38 @@ def test_multislice_pg_cleanup_error_preserves_validation_error(monkeypatch):
     assert executor.parallel_config.placement_group is None
     mock_warn.assert_called_once()
     assert mock_warn.call_args.kwargs.get("exc_info") is True
+
+
+def test_multislice_pg_cleanup_when_bundle_host_left_slice_layout(monkeypatch):
+    # w1 went down after its bundles were placed. Validation still passes on
+    # the surviving single-host layout, so ordering is what rejects the stale
+    # bundles, and the placement group this executor created must be removed.
+    _clear_tpu_env(monkeypatch)
+    nodes = [
+        _node("w0", "10.0.0.1", 4, "slice-0", "0"),
+        _node("w1", "10.0.0.2", 4, "slice-0", "1", alive=False),
+    ]
+    executor = _make_executor(world_size=4, tp_size=4, placement_group=None)
+    with pytest.raises(RuntimeError, match=r"bundles are on \['10\.0\.0\.2'\]"):
+        _run_init_executor_mocked(
+            monkeypatch,
+            executor=executor,
+            nodes=nodes,
+            bundles=[
+                (0, "w0", "10.0.0.1"),
+                (1, "w0", "10.0.0.1"),
+                (2, "w1", "10.0.0.2"),
+                (3, "w1", "10.0.0.2"),
+            ],
+            worker_tpu_ids=[],
+            current_node_id="w0",
+        )
+    rde2.ray.util.remove_placement_group.assert_called_once_with(
+        rde2.ray.util.placement_group.return_value
+    )
+    assert executor.parallel_config.placement_group is None
+    rde2.MessageQueue.assert_not_called()
+    rde2.ray.remote.assert_not_called()
 
 
 @pytest.mark.parametrize(

@@ -210,8 +210,8 @@ def get_kv_cache_shape(
     )
 
 
-def _is_sfs(tpu_info) -> bool:
-    """Returns True on Sunfish (TPU v8i).
+def _is_tpu_8i(tpu_info) -> bool:
+    """Returns True on TPU v8i.
 
     Accepts an enum or a string, since the unit tests mock chip_version with a
     plain string and a strict `==` against the enum would never match.
@@ -446,7 +446,7 @@ def calculate_block_sizes(
         is_8bit = jnp.dtype(serve_cfgs.dtype_q).itemsize == 1
 
         match tpu_info.generation:
-            case 8 if _is_sfs(tpu_info):
+            case 8 if _is_tpu_8i(tpu_info):
                 threshold = 800
             case 7:
                 threshold = 1500

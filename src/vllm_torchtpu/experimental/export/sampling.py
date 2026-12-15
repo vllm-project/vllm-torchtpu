@@ -15,13 +15,21 @@
 
 from __future__ import annotations
 
+import functools
 import os
+from collections.abc import Callable
 from typing import Any
 
 import torch
 
-from vllm_torchtpu.experimental.export import api, random_sample, tpu_lowering
+from vllm_torchtpu.experimental.export import (
+    api,
+    case_compose,
+    random_sample,
+    tpu_lowering,
+)
 from vllm_torchtpu.layers.adapter.sample.repetition_penalty import scale_seen_logits
+from vllm_torchtpu.layers.adapter.sample.top_k_top_p import topk_candidate_blocks
 
 
 def greedy_tokens(logits: torch.Tensor) -> torch.Tensor:
@@ -62,6 +70,7 @@ def _sample(
     top_p: torch.Tensor,
     uniform: torch.Tensor,
     apply_topk_topp: bool,
+    topk_candidates: int = 0,
 ) -> torch.Tensor:
     logits = logits.to(torch.float32)
     tokens = random_sample.sample_from_logits(
@@ -70,6 +79,7 @@ def _sample(
         uniform_per_logit(uniform, int(logits.shape[-1])),
         top_k.to(torch.int32).unsqueeze(-1),
         top_p.to(torch.float32).unsqueeze(-1),
+        topk_candidates=topk_candidates,
         apply_topk_topp=apply_topk_topp,
     )
     return tokens.to(torch.int64)
@@ -97,6 +107,8 @@ def stochastic_tokens(
     top_p: torch.Tensor,
     min_p: torch.Tensor,
     uniform: torch.Tensor,
+    *,
+    topk_candidates: int = 0,
 ) -> torch.Tensor:
     """Samples one token id i64[R, 1] per row of logits[R, V] with top-k / top-p.
 
@@ -106,10 +118,57 @@ def stochastic_tokens(
     Gumbel-max trick, whose noise comes from `uniform` (`uniform_per_logit`). A
     row with `temperature <= 1e-5` takes the argmax. `min_p` is not applied, as
     in vLLM on TPU (the runtime rejects requests that set it); the input keeps
-    the samplers' signature.
+    the samplers' signature. `topk_candidates` > 0 masks through that many
+    candidate blocks (`apply_top_k_top_p_candidates`); only batches for which
+    `use_topk_candidates` holds may take it.
     """
     del min_p
-    return _sample(logits, temperature, top_k, top_p, uniform, True)
+    return _sample(logits, temperature, top_k, top_p, uniform, True, topk_candidates)
+
+
+def use_topk_candidates(
+    temperature: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    num_blocks: int,
+) -> torch.Tensor:
+    """i32 1 if `num_blocks` candidate blocks sample every row as the full
+    vocabulary does, else 0.
+
+    The runner's `select_topk_candidates` decides on the host from the step's
+    requests; an artifact decides in the graph, over every row of the bucket. A
+    row qualifies when it keeps 1 <= top_k <= num_blocks // 2, when it is greedy
+    (its mask is not read), or when it sets neither top-k nor top-p (both paths
+    leave it unmasked), which covers the runtime's padding rows. Grammar masks
+    do not disqualify a row: their -inf logits never reach the top-k unless
+    fewer than top_k tokens are allowed, and then both paths keep every allowed
+    token.
+    """
+    ok = (
+        (temperature <= random_sample.SAMPLING_EPS)
+        | ((top_k >= 1) & (top_k <= num_blocks // 2))
+        | ((top_k <= 0) & (top_p >= 1.0))
+    )
+    return ok.all().to(torch.int32)
+
+
+def _candidate_branch(
+    num_blocks: int,
+    logits: torch.Tensor,
+    temperature: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    *rest: torch.Tensor,
+) -> torch.Tensor:
+    """The `compose_by_selector` index of a stochastic or penalized sampler's
+    inputs: 0 for the full-vocabulary variant, 1 for the candidate one."""
+    del logits, rest
+    return use_topk_candidates(
+        temperature.to(torch.float32),
+        top_k.to(torch.int32),
+        top_p.to(torch.float32),
+        num_blocks,
+    )
 
 
 def penalized_tokens(
@@ -124,6 +183,8 @@ def penalized_tokens(
     frequency_penalty: torch.Tensor,
     history: torch.Tensor,
     output_start: torch.Tensor,
+    *,
+    topk_candidates: int = 0,
 ) -> torch.Tensor:
     """Samples one token id i64[R, 1] per row after applying penalties."""
     logits = logits.to(torch.float32)
@@ -148,7 +209,15 @@ def penalized_tokens(
         * (counts > 0).to(torch.float32)
         - frequency_penalty.to(torch.float32).unsqueeze(-1) * counts
     )
-    return stochastic_tokens(logits, temperature, top_k, top_p, min_p, uniform)
+    return stochastic_tokens(
+        logits,
+        temperature,
+        top_k,
+        top_p,
+        min_p,
+        uniform,
+        topk_candidates=topk_candidates,
+    )
 
 
 def dispatch_sample_tokens(
@@ -222,9 +291,40 @@ def export_samplers(
     history_len: int,
     *,
     subdir: str = "",
+    topk_candidates: int = 0,
 ) -> dict[str, dict[str, Any]]:
-    """Writes the samplers over `[R, V]` logits and returns their metadata variants."""
+    """Writes the samplers over `[R, V]` logits and returns their metadata variants.
+
+    `topk_candidates` is the runner's `TPU_SAMPLER_TOPK_CANDIDATES`. When the
+    vocabulary splits into that many candidate blocks, the stochastic and
+    penalized samplers carry both paths and pick per step
+    (`use_topk_candidates`), keeping their signatures.
+    """
     req_size = logits_shape[0]
+    num_blocks = topk_candidate_blocks(topk_candidates, int(logits_shape[-1]))
+
+    def lower_filtered(
+        fn: Callable[..., torch.Tensor],
+        specs: list[api.ShapeDtypeStruct],
+        module_name: str,
+    ) -> str:
+        full = tpu_lowering.lower_torch_callable_to_mlir(
+            fn, specs, module_name=module_name
+        )
+        if not num_blocks:
+            return full
+        candidates = tpu_lowering.lower_torch_callable_to_mlir(
+            functools.partial(fn, topk_candidates=num_blocks),
+            specs,
+            module_name=module_name,
+        )
+        selector = tpu_lowering.lower_torch_callable_to_mlir(
+            functools.partial(_candidate_branch, num_blocks),
+            specs,
+            module_name=module_name,
+        )
+        return case_compose.compose_by_selector([full, candidates], selector)
+
     logits_spec = api.ShapeDtypeStruct(logits_shape, logits_dtype_name)
     param_inputs = [
         ("temperature", "f32"),
@@ -256,15 +356,15 @@ def export_samplers(
         [logits_spec, param_specs[0], param_specs[4]],
         module_name=f"sample_tokens_temperature_req{req_size}",
     )
-    stochastic_mlir = tpu_lowering.lower_torch_callable_to_mlir(
+    stochastic_mlir = lower_filtered(
         stochastic_tokens,
         [logits_spec, *param_specs],
-        module_name=f"sample_tokens_stochastic_req{req_size}",
+        f"sample_tokens_stochastic_req{req_size}",
     )
-    penalized_mlir = tpu_lowering.lower_torch_callable_to_mlir(
+    penalized_mlir = lower_filtered(
         penalized_tokens,
         [logits_spec, *param_specs, *penalty_specs],
-        module_name=f"sample_tokens_penalized_req{req_size}",
+        f"sample_tokens_penalized_req{req_size}",
     )
 
     def _tensor_entry(

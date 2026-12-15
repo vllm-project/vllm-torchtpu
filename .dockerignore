@@ -47,8 +47,8 @@ docs/
 # scripts, and parse_gke_results.py, which the benchmark calls to load its
 # results into BigQuery. The release tooling and the lane files are kept for
 # their unit tests in tests/scripts, which load them from the image:
-# test_bootstrap.py runs bootstrap.py, which reads .buildkite/pipeline_*.yml,
-# and test_select_pr_tests.py reads .buildkite/ci_paths.yaml.
+# test_bootstrap.py runs bootstrap.py, which reads .buildkite/pipeline_*.yml
+# and .buildkite/ci_paths.yaml, and test_select_pr_tests.py reads both too.
 !.buildkite/kubernetes/
 !.buildkite/scripts/
 !.buildkite/release/

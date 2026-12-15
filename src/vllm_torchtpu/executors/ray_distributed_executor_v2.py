@@ -198,13 +198,12 @@ def _require_single_slice_name(
 
 def _resolve_target_slice_name(
     ray_nodes: list[dict[str, Any]],
-    bundle_assignments: list[dict[str, Any]],
+    bundle_to_node_id: list[tuple[int, str, str]],
 ) -> str | None:
     """Resolve the single TPU slice name across placed PG bundles."""
     nodes_by_id = {n["NodeID"]: n for n in ray_nodes if n.get("NodeID")}
     slice_names: set[str | None] = set()
-    for assignment in bundle_assignments:
-        node_id = assignment["node_id"]
+    for _, node_id, _ in bundle_to_node_id:
         if node_id not in nodes_by_id:
             raise RuntimeError(
                 f"Placement group bundle node {node_id!r} was not found in ray.nodes()."
@@ -218,6 +217,32 @@ def _resolve_target_slice_name(
         ),
         mixed_slices_hint="all engine bundles must belong to the same slice.",
     )
+
+
+def _order_bundles_by_slice(
+    bundle_to_node_id: list[tuple[int, str, str]],
+    host_order: list[str],
+) -> list[tuple[int, str, str]]:
+    """Sort (bundle_idx, node_id, node_ip) into the slice's host order.
+
+    vLLM's get_bundles_sorted_by_node puts the driver's node first and the
+    other nodes in Ray node ID order, which changes on every `ray start`.
+    TORCH_TPU_SLICEBUILDER_ADDRESSES and slice_rank follow host_order, so
+    sorting on it makes worker rank follow slice rank: the TP collectives then
+    run in the slice's own device order rather than a random host permutation
+    of it, which on a 4-host slice can double their time. The sort is stable,
+    so bundles on one host keep their relative order.
+    """
+    host_index = {ip: i for i, ip in enumerate(host_order)}
+    unknown = sorted({ip for _, _, ip in bundle_to_node_id} - host_index.keys())
+    if unknown:
+        raise RuntimeError(
+            f"Placement group bundles are on {unknown}, which are not among "
+            f"the TPU slice hosts {host_order} resolved from ray.nodes(), so "
+            "worker ranks cannot be mapped to slice ranks. Every node in the "
+            "placement group must be alive and advertise the TPU resource."
+        )
+    return sorted(bundle_to_node_id, key=lambda b: host_index[b[2]])
 
 
 def _validate_driver_ray_tpu_device_count(device_str: str) -> None:
@@ -544,13 +569,13 @@ class RayDistributedExecutorV2(RayExecutorV2):
 
     def _validate_slice_placement(
         self,
-        bundle_assignments: list[dict[str, Any]],
+        bundle_to_node_id: list[tuple[int, str, str]],
         dp_size: int,
         slice_world_size: int,
     ) -> tuple[list[dict[str, Any]], str | None, _SliceHostLayout]:
         """Validate placed bundles against one TPU slice before spawning actors."""
         ray_nodes = ray.nodes()
-        target_slice_name = _resolve_target_slice_name(ray_nodes, bundle_assignments)
+        target_slice_name = _resolve_target_slice_name(ray_nodes, bundle_to_node_id)
         # Verify an externally supplied DP PG shares the DP master's TPU slice.
         if (
             dp_size > 1
@@ -615,7 +640,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
              TORCH_TPU_SLICEBUILDER_ADDRESSES, etc.) as part of the worker's
              env_vars.
 
-        TODO(ranlihao): Eventually, we should add a hook in the upstream vLLM
+        TODO: Eventually, we should add a hook in the upstream vLLM
         RayExecutorV2 to customize/extend the placement group creation and
         the worker env_vars. This will allow us to completely delete this
         duplicated _init_executor and reuse the upstream implementation.
@@ -654,7 +679,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
         # Step 2: Build bundle assignments for worker rank placement while
         # respecting VLLM_RAY_BUNDLE_INDICES. If it specifies a complete 1:1
         # rank-to-bundle mapping (len == world_size), respect it; otherwise
-        # fall back to all placement group bundles sorted by node. The
+        # fall back to all placement group bundles in slice host order. The
         # placement group holds only this engine's bundles, so these ranks are
         # per-engine; the slice-global view is resolved immediately below
         # (before Step 4/5) and exported to workers in Step 7.
@@ -666,14 +691,22 @@ class RayDistributedExecutorV2(RayExecutorV2):
                     bundle_to_node_id = get_tpu_bundles_for_indices(
                         placement_group, indices
                     )
+            explicit_order = bundle_to_node_id is not None
             if bundle_to_node_id is None:
                 bundle_to_node_id = get_bundles_sorted_by_node(placement_group)
 
+            # The target slice is read from the placed bundles, so its host
+            # order exists only after validation. Ranks are assigned by
+            # position, so reorder before _get_bundle_assignments.
+            ray_nodes, target_slice_name, slice_layout = self._validate_slice_placement(
+                bundle_to_node_id, dp_size, slice_world_size
+            )
+            if not explicit_order:
+                bundle_to_node_id = _order_bundles_by_slice(
+                    bundle_to_node_id, slice_layout.host_order
+                )
             bundle_assignments = self._get_bundle_assignments(
                 placement_group, bundle_to_node_id
-            )
-            ray_nodes, target_slice_name, slice_layout = self._validate_slice_placement(
-                bundle_assignments, dp_size, slice_world_size
             )
         except BaseException:
             if created_pg:
