@@ -1341,6 +1341,13 @@ def counter_uniform(shape: tuple[int, ...], counter: torch.Tensor) -> torch.Tens
     return u.view(shape)
 
 
+def counter_uniform_index(idx: torch.Tensor, counter: torch.Tensor) -> torch.Tensor:
+    """`counter_uniform`'s uniform at each int32 linear index of ``idx``."""
+    k1 = _fmix32(counter * _GOLDEN)
+    k2 = _fmix32(counter ^ _KEY2_SALT)
+    h = _fmix32(_fmix32(idx ^ k1) + k2)
+    return ((h >> 8) & 0xFFFFFF).to(torch.float32) * (1.0 / 16777216.0)
+
 def initial_rng_counter(seed: int) -> int:
     """The counter's start value for a seed, as an int32."""
     x = (int(seed) * 0x9E3779B9 + 0x7F4A7C15) & 0xFFFFFFFF
