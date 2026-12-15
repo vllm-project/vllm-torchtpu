@@ -99,6 +99,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.layer import (
     _combine_arrivals,
     _relabel_expert_ids_to_mesh_order,
     _row_routes,
+    _to_slots,
     _unpack_routing_exchange,
     _unpermute_load_to_ep_rank_order,
 )
@@ -171,40 +172,6 @@ def _combine_arrivals_fs(
         out_dtype=out_dtype,
     )
     return combine(arrivals, arrival_scales, scl, topk_weights, rows)
-
-
-def _to_slots(topk_idx, expert_slot, row_base, *, onehot=False):
-    """Selected global ids [rows, K] -> slots under an [experts, R] table.
-
-    Row r's selection of e takes replica (row_base + r) mod (replicas of e),
-    so a replicated expert's rows split evenly over its copies within every
-    step. Positions are kept, so the k combine terms keep their order.
-
-    `onehot` reads the selected expert's table row through one one-hot
-    matmul instead of two gathers: XLA offloads a small gather to the
-    SparseCore and the TensorCore waits for it, while this is one small dot.
-    Same values: each output is one table entry (< 2**24) times 1.0 at
-    HIGHEST precision.
-    """
-    experts, replicas = expert_slot.shape
-    n_rep = jnp.sum(expert_slot >= 0, axis=1, dtype=jnp.int32)
-    e = jnp.clip(topk_idx, 0, experts - 1)
-    token = row_base + lax.broadcasted_iota(jnp.int32, topk_idx.shape, 0)
-    if not onehot:
-        replica = lax.rem(token, jnp.take(n_rep, e, axis=0))
-        flat = e * replicas + replica
-        return jnp.take(expert_slot.reshape(-1), flat, axis=0)
-    hit = (e.reshape(-1, 1) == jnp.arange(experts, dtype=jnp.int32)).astype(jnp.float32)
-    rows = jnp.concatenate([n_rep[:, None], expert_slot], axis=1).astype(jnp.float32)
-    picked = jnp.dot(hit, rows, precision=lax.Precision.HIGHEST).astype(jnp.int32)
-    replica = lax.rem(token.reshape(-1), picked[:, 0])
-    slot = jnp.sum(
-        jnp.where(
-            replica[:, None] == jnp.arange(replicas, dtype=jnp.int32), picked[:, 1:], 0
-        ),
-        axis=1,
-    )
-    return slot.reshape(topk_idx.shape).astype(jnp.int32)
 
 
 def _repeat_bits(bits, repeats):
