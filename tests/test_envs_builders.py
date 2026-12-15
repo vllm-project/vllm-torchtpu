@@ -228,6 +228,7 @@ def test_str_keeps_an_explicit_empty_value_distinct_from_unset(monkeypatch):
         ("TPU_P2P_WAIT_PULL_TIMEOUT", 120),
         ("TPU_RAIDEN_STAGE3_STATUS_PROBE_S", 1.0),
         ("TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT", True),
+        ("TPU_RAIDEN_STAGE3_OVERLAP_LOAD_DRAIN", False),
         ("TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S", 30.0),
         ("TPU_RAIDEN_TEST_REGISTRATION_DELAY_S", 0.0),
         ("TPU_KV_STAGE_WAIT_TIMEOUT_SECS", 30.0),
