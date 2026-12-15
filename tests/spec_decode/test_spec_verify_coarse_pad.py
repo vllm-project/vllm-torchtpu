@@ -247,6 +247,7 @@ def _verify_runner(step, synthetic, vocab):
         "_log_spec_glue_once",
         "spec_gather_bonus_and_target_logits",
         "spec_bonus_and_target_logits",
+        "_verify_draft_probs",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     return runner
