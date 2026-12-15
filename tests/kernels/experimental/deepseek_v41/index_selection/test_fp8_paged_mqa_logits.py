@@ -258,7 +258,7 @@ def test_paged_mqa_logits_matches_vllm_reference(batch_size, next_n, page_size):
 
 @pytest.mark.parametrize(
     "weight_sign,page_size,max_model_len,block",
-    [(-1, 128, 262144, 8), (1, 256, 262144, 4)],
+    [(-1, 128, 262144, 8), (1, 256, 262144, 4), (1, 256, 262144, 16)],
 )
 def test_block_maxima_match_scores(weight_sign, page_size, max_model_len, block):
     _require_tpu_v7()

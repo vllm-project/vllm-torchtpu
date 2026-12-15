@@ -172,7 +172,9 @@ def _kernel(
         # Every output column is overwritten, so the buffer needs no -inf fill.
         query_rows = rows(query)
         start = windows[query_rows[1] * 4]
-        aligned_start = start // PAGE_RECORDS * PAGE_RECORDS
+        aligned_start = jnp.clip(
+            start // PAGE_RECORDS * PAGE_RECORDS, 0, config.key_tile
+        )
         window = scores[
             slot,
             1:2,
@@ -398,7 +400,7 @@ def fp8_gathered_mqa_logits(
     scratch = (
         pltpu.VMEM((slots * q_tile, heads, dim), q.dtype),
         pltpu.VMEM((config.key_buffers, padded_rows, dim), jnp.int32),
-        pltpu.VMEM((slots, q_tile, tile + PAGE_RECORDS), jnp.float32),
+        pltpu.VMEM((slots, q_tile, tile + width + PAGE_RECORDS), jnp.float32),
         pltpu.SMEM((slots,), jnp.int32),
         pltpu.SemaphoreType.DMA((config.key_buffers,)),
         pltpu.SemaphoreType.DMA((slots, q_tile)),

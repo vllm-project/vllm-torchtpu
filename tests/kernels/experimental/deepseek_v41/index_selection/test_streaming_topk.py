@@ -28,7 +28,8 @@ pytestmark = pytest.mark.tpu_test
 
 
 @pytest.mark.parametrize("block,threshold", [(8192, 8192), (16384, 32768)])
-@pytest.mark.parametrize("width", [65536, 65408])
+@pytest.mark.parametrize("width", [16384, 49408])
+@pytest.mark.parametrize("unordered,exclude_neg_inf", [(False, False), (True, True)])
 @pytest.mark.parametrize(
     "distribution",
     [
@@ -41,7 +42,9 @@ pytestmark = pytest.mark.tpu_test
         "masked",
     ],
 )
-def test_streaming_topk_contract(block, threshold, width, distribution):
+def test_streaming_topk_contract(
+    block, threshold, width, unordered, exclude_neg_inf, distribution
+):
     if jax.default_backend() != "tpu":
         pytest.skip("SparseCore selection requires TPU")
     rng = np.random.default_rng(17)
@@ -72,14 +75,27 @@ def test_streaming_topk_contract(block, threshold, width, distribution):
             k=512,
             block_size=block,
             reconstruct_threshold=threshold,
+            exclude_neg_inf=exclude_neg_inf,
+            unordered=unordered,
         )
     )
     for row, length in enumerate(lengths):
-        ids = actual[row]
-        ids = ids[(ids >= 0) & (scores[row, np.maximum(ids, 0)] > -np.inf)]
+        raw_ids = actual[row]
+        valid_ids = raw_ids[raw_ids >= 0]
+        if exclude_neg_inf:
+            assert np.all(scores[row, valid_ids] > -np.inf)
+        ids = valid_ids[scores[row, valid_ids] > -np.inf]
         eligible = np.flatnonzero((np.arange(width) < length) & (scores[row] > -np.inf))
         bits = scores[row, eligible].view(np.uint32)
         keys = bits ^ np.where(bits >> 31, np.uint32(0xFFFFFFFF), np.uint32(0x80000000))
         order = np.lexsort((eligible, ~keys))[:512]
-        np.testing.assert_array_equal(np.sort(ids), np.sort(eligible[order]))
         assert np.unique(ids).size == ids.size
+        if unordered:
+            assert np.all(ids < min(length, width))
+            got_bits = scores[row, ids].view(np.uint32)
+            got_keys = got_bits ^ np.where(
+                got_bits >> 31, np.uint32(0xFFFFFFFF), np.uint32(0x80000000)
+            )
+            np.testing.assert_array_equal(np.sort(got_keys), np.sort(keys[order]))
+        else:
+            np.testing.assert_array_equal(ids, np.sort(eligible[order]))
