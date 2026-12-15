@@ -1232,15 +1232,19 @@ def test_tpu_platform_accelerator_methods(monkeypatch):
         ("1", "0", "at least 2"),
     ],
 )
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
 def test_sparse_mla_gather_env_is_checked_at_startup(
-    buffers, skip_dead, error, monkeypatch
+    mock_prepare_env, mock_apply_patches, buffers, skip_dead, error, monkeypatch
 ):
     """The live-group gather settings the native SparseCore gather refuses
-    are rejected at startup, naming the env vars."""
+    are rejected at startup (`check_and_update_config`, run when the
+    `VllmConfig` is built), naming the env vars."""
     monkeypatch.setenv("TPU_SPARSE_MLA_GATHER_BUFFERS", buffers)
     monkeypatch.setenv("TPU_SPARSE_MLA_GATHER_SKIP_DEAD", skip_dead)
-    if error is None:
-        tpu_platform._check_sparse_mla_gather_env()
-    else:
-        with pytest.raises(ValueError, match=error):
-            tpu_platform._check_sparse_mla_gather_env()
+    with _device_left_unset():
+        if error is None:
+            VllmConfig()
+        else:
+            with pytest.raises(ValueError, match=error):
+                VllmConfig()

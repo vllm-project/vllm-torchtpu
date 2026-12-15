@@ -1809,7 +1809,7 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         q_pe = problem["q"][..., NOPE_DIM:]
         real_tokens = int(sum(seq_q))
 
-        def run(topk_in, mixed_fused_prep=True, **kw):
+        def run(topk_in, mixed_fused_prep=True, buffers=4, **kw):
             out, lse = sparse_mla.sparse_ragged_paged_attention(
                 q_nope,
                 problem["sparsecore_nope"],
@@ -1843,7 +1843,7 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
                 mixed_body_small_max_tokens=128,
                 mixed_fused_prep=mixed_fused_prep,
                 sparsecore_gather_early_dma=True,
-                sparsecore_gather_buffers=4,
+                sparsecore_gather_buffers=buffers,
                 **kw,
             )
             return out[..., :NOPE_DIM], lse
@@ -1889,6 +1889,18 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         self.assertNotIn(True, marks)
         self.assertNotIn(True, skips)
         np.testing.assert_array_equal(bits(off)[:real_tokens], bits(ref)[:real_tokens])
+        # A ring depth that does not divide the gather's atoms per batch: the
+        # gather keeps its double-buffered loop, so the fused prep must not
+        # mark streams either (the plain loop would read a mark as a row).
+        odd, odd_lse = traced(sparsecore_gather_skip_dead=True, buffers=3)
+        self.assertIn(False, marks)
+        self.assertNotIn(True, marks)
+        self.assertNotIn(True, skips)
+        np.testing.assert_array_equal(bits(odd)[:real_tokens], bits(ref)[:real_tokens])
+        np.testing.assert_array_equal(
+            np.asarray(odd_lse)[:real_tokens].view(np.uint32),
+            np.asarray(ref_lse)[:real_tokens].view(np.uint32),
+        )
         np.testing.assert_array_equal(bits(out)[:real_tokens], bits(ref)[:real_tokens])
         np.testing.assert_array_equal(
             np.asarray(lse)[:real_tokens].view(np.uint32),

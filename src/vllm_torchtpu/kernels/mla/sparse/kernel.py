@@ -28,6 +28,9 @@ from vllm_torchtpu.kernels.experimental.small_collectives import (
 )
 from vllm_torchtpu.kernels.mla import kv_cache_utils
 from vllm_torchtpu.kernels.mla.sparse import dsa_gather, native_sc_gather
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 TENSORCORE_CACHE_LAYOUT = "tensorcore"
@@ -900,6 +903,26 @@ def _ring_atoms(out_size: int, atoms_per_batch: int) -> int:
     """Atoms per batch of a native-SC gather of `out_size` rows, after its
     clamp (`native_sc_gather.live_vec_geometry`)."""
     return native_sc_gather.live_vec_geometry(out_size, atoms_per_batch)[2]
+
+
+def _live_group_gather_ring(out_size: int, atoms_per_batch: int, buffers: int) -> bool:
+    """Whether a live-group chunk's native-SC gather runs the `buffers`-deep
+    ring (and so may skip dead streams): its atoms per batch, after the
+    gather's clamp, must split into whole ring groups. Otherwise it keeps the
+    double-buffered loop, logged once when a deeper ring was asked for."""
+    atoms = _ring_atoms(out_size, atoms_per_batch)
+    if atoms % buffers == 0:
+        return True
+    if buffers > 2:
+        logger.warning_once(
+            "TPU_SPARSE_MLA_GATHER_BUFFERS=%d does not divide this live-group "
+            "gather's %d atoms per batch (%d rows): it keeps the double-buffered "
+            "loop and does not skip dead streams.",
+            buffers,
+            atoms,
+            out_size,
+        )
+    return False
 
 
 def gather_window_cache_supported(page_size: int, gather_atoms: int) -> bool:
@@ -4481,13 +4504,16 @@ def sparse_ragged_paged_attention(
         resolved atoms per batch allow it; 0 = the pipelined gather. Same rows.
       sparsecore_gather_buffers: Live-group chunks' native SparseCore gather:
         atoms whose row gathers each subcore keeps in flight
-        (`dsa_gather_native_sc(in_buffers=...)`; 2 = double buffering), a
-        divisor of `sparsecore_atoms_per_batch`. Other gathers keep 2.
+        (`dsa_gather_native_sc(in_buffers=...)`; 2 = double buffering). A
+        chunk whose atoms per batch (after the gather's clamp) it does not
+        divide keeps 2, as do the other gathers.
       sparsecore_gather_skip_dead: Live-group chunks' native SparseCore gather
         (not the window cache's): the window prep marks each 16-slot stream
         past its token's kv_len and the gather skips it, dealing atoms out
-        one at a time (`dsa_gather_native_sc(skip_dead=...)`). Needs
-        `sparsecore_gather_buffers` > 2. Attention outputs are unchanged.
+        one at a time (`dsa_gather_native_sc(skip_dead=...)`). Only on chunks
+        that run the ring (`sparsecore_gather_buffers` > 2 dividing their
+        atoms per batch); the prep marks no stream elsewhere. Attention
+        outputs are unchanged.
       small_chunk_tokens: Chunks of at most this many tokens (the decode
         bucket) take the small-chunk path below; 0 disables it. Full
         `gather_and_attention_chunk_size` prefill chunks are unaffected.
@@ -4991,19 +5017,33 @@ def sparse_ragged_paged_attention(
         ):
             # The one-chunk buckets under 128 tokens keep the plain gather:
             # the window-cache layout is not tested at those sizes.
+            prep_small_chunk = _chunk_kernel_batch_size(
+                uniform_chunk,
+                attention_kernel_batch_size,
+                small_chunk_tokens,
+                small_chunk_batch_size,
+            )[0]
             window_cache = (
                 gather_window_cache
                 and uniform_chunk % 128 == 0
                 and kv_write is None
                 and gather_window_cache_supported(page_size, sparsecore_atoms_per_batch)
-                and not _chunk_kernel_batch_size(
-                    uniform_chunk,
-                    attention_kernel_batch_size,
-                    small_chunk_tokens,
-                    small_chunk_batch_size,
-                )[0]
+                and not prep_small_chunk
             )
-            skip_dead = sparsecore_gather_skip_dead and not window_cache
+            # Mark dead streams only where the gather will skip them: a chunk
+            # whose gather keeps the double-buffered loop would read a mark as
+            # a cache row.
+            skip_dead = (
+                sparsecore_gather_skip_dead
+                and not window_cache
+                and _live_group_gather_ring(
+                    uniform_chunk * topk,
+                    small_chunk_gather_atoms
+                    if prep_small_chunk and small_chunk_live_gather
+                    else sparsecore_atoms_per_batch,
+                    sparsecore_gather_buffers,
+                )
+            )
             window_indices_all, kv_lens, group_tab, group_num_live = (
                 prepare_capped_window_live_fused(
                     topk_indices,
@@ -6326,9 +6366,8 @@ def sparse_attention_chunk(
             # The live-group ring (`in_buffers`) and its dead-stream skip only
             # where the gather's atoms per batch (after its clamp) split into
             # whole ring groups; other chunks keep the double-buffered loop.
-            gather_ring = group_tab is not None and (
-                _ring_atoms(chunk_size * topk, gather_atoms) % sparsecore_gather_buffers
-                == 0
+            gather_ring = group_tab is not None and _live_group_gather_ring(
+                chunk_size * topk, gather_atoms, sparsecore_gather_buffers
             )
             gathered = native_sc_gather.dsa_gather_native_sc(
                 cache_kv_nope,
