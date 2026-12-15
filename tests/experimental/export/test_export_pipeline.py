@@ -31,6 +31,8 @@ import torch
 import torch.nn as nn
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import GateLinear
+from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNormGated
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 
 from vllm_torchtpu.experimental.export import (
     api,
@@ -44,6 +46,7 @@ from vllm_torchtpu.experimental.export import (
     weight_mapper,
 )
 from vllm_torchtpu.layers.adapter.gate_linear import BF16X3_WEIGHT_BUFFER, TpuGateLinear
+from vllm_torchtpu.layers.adapter.layernorm import F32_WEIGHT_BUFFER
 
 
 @pytest.fixture(autouse=True)
@@ -1410,6 +1413,23 @@ def test_a_gate_weight_split_is_laid_out_as_a_replicated_weight(
     assert layouts[name] == exporter._TensorLayout(
         shape=[3, 32, 256], sharding=[None, None, None], lowered_shape=(3, 32, 256)
     )
+
+
+def test_a_norm_multiplier_is_laid_out_as_a_weight() -> None:
+    """The TPU norms' load-time fp32 multipliers are weights, not constants."""
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig("cpu"))):
+        model = nn.Module()
+        model.norm = GemmaRMSNorm(64)
+        model.gated_norm = RMSNormGated(64)
+    finalize_model_weights(model)
+    model.register_buffer("rank", torch.zeros(1, dtype=torch.int32))
+    adapter = object.__new__(universal_adapter.UniversalVllmExportableLLM)
+    adapter._model = model
+
+    assert {f"norm.{F32_WEIGHT_BUFFER}", f"gated_norm.{F32_WEIGHT_BUFFER}"} <= set(
+        dict(model.named_buffers())
+    )
+    assert adapter.constant_names() == {"rank"}
 
 
 def _adapter_without_model(cfg: api.TextOnlyLLMExportConfig) -> Any:
