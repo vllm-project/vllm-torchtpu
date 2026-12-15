@@ -69,6 +69,26 @@ BARRIER_OVERRIDE = [None]
 PRESTAGE = [None]
 
 
+class KaScopes:
+    """MKB_KA_SCOPES=1 (profiling only): consecutive named scopes over Kernel A's body (mk_s2x_*; Mosaic trace regions
+    under --xla_enable_custom_call_region_trace, read by mkb.tools.mb --prof). Same code otherwise."""
+
+    def __init__(self):
+        import os
+        self.on, self.cur = os.environ.get("MKB_KA_SCOPES", "") == "1", None
+
+    def enter(self, name):
+        self.close()
+        if self.on:
+            self.cur = jax.named_scope(name)
+            self.cur.__enter__()
+
+    def close(self):
+        if self.cur is not None:
+            self.cur.__exit__(None, None, None)
+            self.cur = None
+
+
 def _barrier_semaphore():
     return BARRIER_OVERRIDE[0] if BARRIER_OVERRIDE[0] is not None else pltpu.get_barrier_semaphore()
 
@@ -587,6 +607,8 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
     # rank_axis: this rank's mesh index from the device id (lax.axis_index), no scalar-prefetch operand.
     me = rank_ref[0] if rank_axis is None else lax.axis_index(rank_axis)
     mp, h = xa_ref.shape
+    _sc = KaScopes()
+    _sc.enter("mk_s21_bar")
     cw = h // n
     f2 = 2 * fs
 
@@ -812,10 +834,12 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
                 wcp[0].wait()
             gate_cast()
 
+    _sc.enter("mk_s22_ar1")
     sends = all_reduce(xa_ref, recv1, red1, y1, ar1_sems, sib1, "ar1_local" in probe, shot1,
                        under1 if (gate_pre and router_prec != "f32") or (wdma and wdma_at == "ar1") else None)
 
     # 2. residual add (rounded) + Gemma RMSNorm in f32.
+    _sc.enter("mk_s23_norm")
     if "norm_off" in probe:
         xn = y1[...]
         resout_ref[...] = xn
@@ -829,7 +853,9 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
 
     lane0 = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
     if wdma and not (gate_pre and router_prec != "f32"):  # gate_pre waited for it under the first all-reduce
+        _sc.enter("mk_s24_gwait")
         wcp[0].wait()
+    _sc.enter("mk_s25_router")
     if "router_off" in probe:  # timing only: hit list = experts 0..nfix-1, constant weights
         row0 = lax.broadcasted_iota(jnp.int32, (mp, e), 0)
         g = jnp.where((lane0 < nfix) & (lax.rem(lane0, mp) == row0), 0.25, 0.0).astype(F32)
@@ -967,6 +993,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
 
     defer_shared = routed is not None and getattr(routed, "takes_shared", False)
     if not defer_shared:
+        _sc.enter("mk_s25s_shared")
         shared("all", xn)
     if debug:
         dbg_sh[...] = part[...]
@@ -986,6 +1013,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             ids_col = ids_col + jnp.dot(sel, idxs[j].astype(BF16), preferred_element_type=F32)
             w_col = w_col + jnp.dot(sel, wks[j].astype(BF16), preferred_element_type=F32)
         ids_col = ids_col.astype(jnp.int32)
+        _sc.enter("mk_s26_routed")
         if defer_shared:
             routed(ids_col, w_col, xn_v, part, shared=shared)
         else:
@@ -1043,10 +1071,13 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             dbg_rt[...] = routed
 
     # 6. all-reduce of shared + routed into the output.
+    _sc.enter("mk_s27_ar2")
     if qkvn is None:
         sends += all_reduce(part, recv2, red2, out_ref, ar2_sems, sib2, "ar2_local" in probe, shot2)
+        _sc.enter("mk_s29_drain")
         for c in sends:
             c.wait_send()
+        _sc.close()
         return
     # qkvn: the next layer's input (residual add + Gemma RMSNorm) and its qkv projection, chunk by chunk as the
     # second all-reduce's all-gather lands (out_ref is a VMEM scratch here). Per row, RMSNorm's rsqrt is a scalar
@@ -1073,12 +1104,15 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             st["acc"][j] = st["acc"][j] + jnp.dot(xs, wq_v[cols, pl.ds(j * cn, cn)], preferred_element_type=F32)
 
     sends += all_reduce(part, recv2, red2, out_ref, ar2_sems, sib2, False, None, None, on_chunk)
+    _sc.enter("mk_s28_qkvout")
     rs = lax.rsqrt(st["ss"] * (1.0 / h) + qkvn_eps)
     for j in range(nq // cn):
         q = (st["acc"][j] * rs).astype(BF16).astype(F32) * sq_ref[:, j * cn:(j + 1) * cn]
         qkv_out[:, j * cn:(j + 1) * cn] = q.astype(BF16)
+    _sc.enter("mk_s29_drain")
     for c in sends:
         c.wait_send()
+    _sc.close()
 
 
 def _scalars(kern, has_rank, has_tab, *refs, **kw):

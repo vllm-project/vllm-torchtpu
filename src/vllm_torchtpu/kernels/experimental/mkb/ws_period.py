@@ -278,7 +278,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                 else:
                     ops.append(None)
             with barrier(mk, bar.at[3]):
-                stage.run(kern, ops, [qkv_v, res_c[1 - j % 2]], parts.scratch, lead=(None, tab_s))
+                stage.run(kern, ops, [qkv_v, res_c[1 - j % 2]], parts.scratch, lead=(None, tab_s),
+                          scope="mk_s20_ka_copyin")
             sc.close()
 
         def period_body(p, carry):
