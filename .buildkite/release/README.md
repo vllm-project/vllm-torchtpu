@@ -163,5 +163,5 @@ When `vllm-torchtpu-nightly` goes live it becomes the only writer of `latest`,
 `nightly-YYYYMMDD` and Docker Hub `nightly`, so disable the `main` nightly
 schedule here (and the 02:00 PT `NIGHTLY=1` schedule of `vllm-torchtpu-ci`)
 at the same time; the renamed pipeline's `main` schedule becomes the new
-nightly's. A build that vllm-torchtpu-nightly
-triggers (`NIGHTLY_DOCKERHUB_IMAGE` set) runs only `nightly_dockerhub`.
+nightly's. A build that vllm-torchtpu-nightly triggers
+(`NIGHTLY_DOCKERHUB_IMAGE` set) runs only `nightly_dockerhub`.

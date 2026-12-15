@@ -279,17 +279,16 @@ steps:
       buildkite-agent pipeline upload .buildkite/pipeline_nightly.yml
 ```
 
- `scripts/build_candidate_images.sh` builds the `ci`, `dev` and `prod`
-images of the commit once (no `-omni`, `main` only), checks that `prod` imports
+`scripts/build_candidate_images.sh` builds the `ci`, `dev` and `prod` images of
+the commit once (no `-omni`, `main` only), checks that `prod` imports
 `vllm_torchtpu`, pushes them to GAR as `candidate-<date>-<commit>-<build>`
 (with the commit and vLLM ref as OCI labels), and uploads
 `pipeline_nightly_qualify.yml` with the `dev` and `prod` digests. That triggers
 `vllm-torchtpu-functional` and `vllm-torchtpu-performance` at the same commit
 with `CI_IMAGE=<dev digest>` and `CI_IMAGE_PROD=<prod digest>`, so neither
 rebuilds them, and the prod serve smoke test runs on the prod digest that gets
-promoted. Only the scheduled build
-sets `KUBE_OWNS_NIGHTLY=1` on the functional build, so a build started by hand
-never commits the support matrices. `scripts/annotate_nightly_failures.py`
+promoted. Only the scheduled build sets `KUBE_OWNS_NIGHTLY=1` on the functional
+build, so a build started by hand never commits the support matrices. `scripts/annotate_nightly_failures.py`
 annotates the nightly build with a link to every failed job of either child
 (it needs a read_builds API token in the `NIGHTLY_READ_BUILDS_TOKEN` secret).
 
