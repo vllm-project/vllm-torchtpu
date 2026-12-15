@@ -16,8 +16,8 @@
 Decode rows walk page-aligned blocks (a sliding-window row starts at the page of
 its first key in the window) through a ring of KV buffers. The rows' kv_lens put
 windows on both sides of page and block boundaries, and the block sizes cover one
-block per row, several blocks and compute chunks per row, and blocks large
-enough to keep double buffering.
+block per row, several blocks and compute chunks per row, and blocks too large
+for the prefetch ring (double buffering).
 """
 
 import jax
@@ -43,7 +43,7 @@ def _require_tpu() -> None:
     [
         None,  # the default decode blocks
         (2, 1),  # several blocks and compute chunks per row
-        (64, 64),  # a block over 1 MiB at page 64: double buffering
+        (64, 64),  # 4 x 6 MiB buffers at page 64, over VMEM / 4: double buffering
     ],
 )
 def test_decode_stage_matches_reference(sliding_window, page_size, d_block_pages):
