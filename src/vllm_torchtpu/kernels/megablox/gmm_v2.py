@@ -2650,7 +2650,12 @@ def gmm_v2(
         )
 
     cfgs = windowed(make_cfgs(rhs_scale=scale_window(rhs_scale)))
-    if cfgs.rhs_cfgs.packed_scale and not _tiles_widen_packed_scale(cfgs):
+    # A column window not in place (scale_half < 0) never widens whole pair
+    # words: they would pair its columns with the wrong ones.
+    whole_words = num_blocks == 1 or cfgs.scale_half >= 0
+    if cfgs.rhs_cfgs.packed_scale and not (
+        whole_words and _tiles_widen_packed_scale(cfgs)
+    ):
         rhs_scale = _f32_scale(rhs_scale, rhs)
         cfgs = windowed(make_cfgs(rhs_scale=scale_window(rhs_scale)))
     rhs, rhs_bias = rhs_full, rhs_bias_full
