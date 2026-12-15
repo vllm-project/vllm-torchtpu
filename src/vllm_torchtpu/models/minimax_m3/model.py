@@ -745,10 +745,8 @@ class _PingPongMetadata:
     (a P step has none). ``input_positions`` (not read by the MSA ops) is
     passed through unchanged."""
 
-    def __init__(self, index: int, half: int, total: int | None = None) -> None:
+    def __init__(self, index: int, half: int) -> None:
         self.index, self.half = index, half
-        # The step's row count (a symbolic size in a trace), for positions_of.
-        self.total = 2 * half if total is None else total
         self._seen: list[tuple[AttentionMetadata, AttentionMetadata]] = []
 
     def positions_of(self, positions: torch.Tensor) -> torch.Tensor:
@@ -756,17 +754,8 @@ class _PingPongMetadata:
         slices them where its rope first reads them, so the trace takes
         positions as an input where the unsplit trace does (after the
         layer's norm and qkv weights; vllm_torchtpu shape_variants needs
-        every trace of a bucket group to take its inputs in one order).
-
-        It first states that positions has the step's rows: the unsplit
-        trace learns it at the rope (its rows meet the qkv rows), and a
-        slice alone does not, which would leave the positions' length its
-        own symbol, one the compile never makes concrete."""
-        # The slice (an op) first: it lifts positions and its length symbol
-        # where the unsplit trace's rope does; then the length is stated.
-        rows = positions[self.index * self.half : (self.index + 1) * self.half]
-        torch._check(positions.shape[0] == self.total)
-        return rows
+        every trace of a bucket group to take its inputs in one order)."""
+        return positions[self.index * self.half : (self.index + 1) * self.half]
 
     def __call__(
         self, metadata: AttentionMetadata, *first: torch.Tensor | None
@@ -1285,7 +1274,7 @@ class MiniMaxM3Model(nn.Module):
         microbatches = [
             _PingPongBatch(
                 inputs_embeds[i * half : (i + 1) * half],
-                _PingPongMetadata(i, half, inputs_embeds.shape[0]),
+                _PingPongMetadata(i, half),
                 functools.partial(_rows_range, i * half, half),
             )
             for i in range(_PINGPONG_MICROBATCHES)
@@ -1293,6 +1282,15 @@ class MiniMaxM3Model(nn.Module):
         states: list = [(None, None)] * _PINGPONG_MICROBATCHES
         for idx, layer in enumerate(self.layers):
             out = layer.forward_sp_pingpong(positions, microbatches, states)
+            if idx == 0:
+                # The unsplit trace learns at the rope that positions has the
+                # step's rows (its rows meet the qkv rows): its length symbol
+                # becomes the token count. A microbatch's slice does not tell
+                # the trace that, and a size symbol of its own is never made
+                # concrete by the per-bucket compile. State it here, after
+                # the first layer: stated before the slices' users, it would
+                # drop the length's graph input that the unsplit trace has.
+                torch._check(positions.shape[0] == inputs_embeds.shape[0])
             states = [(shard, update) for _, shard, update in out]
             if idx > 0 and idx in self.aux_hidden_state_layers:
                 aux_hidden_states.append(
