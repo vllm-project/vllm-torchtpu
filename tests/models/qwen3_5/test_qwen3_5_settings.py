@@ -36,6 +36,7 @@ class _Schema:
     a_mode: Literal["off", "pvs"] = "off"
     a_str: str = ""
     an_optional: int | None = None
+    an_optional_mode: Literal["off", "pvs"] | None = None
 
 
 @pytest.fixture
@@ -88,12 +89,20 @@ def test_valid_values_are_accepted(schema):
             "a_mode": "pvs",
             "a_str": "x",
             "an_optional": None,
+            "an_optional_mode": "pvs",
         }
     )
     assert parsed == _Schema(
-        a_bool=True, a_float=2, a_int=3, a_mode="pvs", a_str="x", an_optional=None
+        a_bool=True,
+        a_float=2,
+        a_int=3,
+        a_mode="pvs",
+        a_str="x",
+        an_optional=None,
+        an_optional_mode="pvs",
     )
     assert settings.parse({"an_optional": 7}).an_optional == 7
+    assert settings.parse({"an_optional_mode": None}).an_optional_mode is None
     assert settings.parse({"a_float": 0.5}).a_float == 0.5
 
 
@@ -113,11 +122,21 @@ def test_valid_values_are_accepted(schema):
         ("a_mode", True),
         ("an_optional", "7"),
         ("an_optional", False),
+        ("an_optional_mode", "qk"),
+        ("an_optional_mode", True),
+        ("an_optional_mode", 0),
     ],
 )
 def test_wrongly_typed_value_is_rejected(schema, key, value):
     with pytest.raises(ValueError, match=f"\\['{key}'\\]"):
         settings.parse({key: value})
+
+
+def test_an_optional_literal_names_its_values_when_refused(schema):
+    with pytest.raises(
+        ValueError, match=r"must be one of \['off', 'pvs'\] \| NoneType, got str 'qk'"
+    ):
+        settings.parse({"an_optional_mode": "qk"})
 
 
 @pytest.mark.parametrize(
