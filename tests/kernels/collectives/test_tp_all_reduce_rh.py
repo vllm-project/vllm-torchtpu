@@ -853,6 +853,15 @@ def test_rh_int8_group_rows_gate(rows, want):
     assert rh.qscale_rows(rows) == (rh.QSCALE_ROWS if rows % 64 == 0 else rows // 32)
 
 
+def test_rh_barrier_weights_identify_the_partner():
+    """Each staged wait of `_rh_stages` passes only once its own partner signalled: no
+    subset of the lighter partners' signals reaches a heavier partner's weight. (The
+    waits' placement is guarded by test_no_races.)"""
+    heavy_first = (rh._SIB_SIGNAL, rh._P2_SIGNAL, rh._P3_SIGNAL)
+    for i, w in enumerate(heavy_first):
+        assert sum(heavy_first[i + 1:]) < w
+
+
 def test_rh_kernel_cap():
     par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
     assert par.rh_applies(336, H, N, 64)  # 4128768 B

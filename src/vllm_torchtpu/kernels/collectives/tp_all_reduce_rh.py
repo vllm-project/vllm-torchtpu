@@ -157,6 +157,9 @@ def vmem_bytes(m: int, h: int, mode: str, fused: bool) -> int:
 
 # Send points of `_rh_stages` (its ``after_sends`` hook runs after each).
 RH_SEND_POINTS = 6
+# `_rh_stages`' entry-barrier signal weights: each exceeds the sum of the
+# lighter ones.
+_SIB_SIGNAL, _P2_SIGNAL, _P3_SIGNAL = 4, 2, 1
 
 
 def _add_norm(res_ref, y_ref, w_ref, r_out, n_out, *, m: int, rb: int, eps: float):
@@ -200,11 +203,15 @@ def _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep, s2_in,
     own = tab_ref[OWN, me]
     p3own = tab_ref[P3OWN, me]
 
-    # Every core writes only to its 3 partners (a symmetric relation).
+    # Every core writes only to its 3 partners (a symmetric relation), each
+    # first at its own stage: the sibling's entry signal weighs 4, p2's 2 and
+    # p3's 1, so waiting for 4, then 2, then 1 waits for exactly that partner
+    # (the others' signals cannot add up to the weight), and stage 1 runs
+    # over d2d while p2's and p3's signals are still crossing ICI.
     barrier = pltpu.get_barrier_semaphore()
-    for d in (sib, p2, p3):
-        pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
-    pl.semaphore_wait(barrier, 3)
+    for d, inc in ((sib, _SIB_SIGNAL), (p2, _P2_SIGNAL), (p3, _P3_SIGNAL)):
+        pl.semaphore_signal(barrier, inc=inc, device_id=(d,), device_id_type=_MESH)
+    pl.semaphore_wait(barrier, _SIB_SIGNAL)
 
     def col(ref, k, p):  # chunk k, column part p of an [m, h] ref
         return ref.at[:, pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)]
@@ -229,6 +236,7 @@ def _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep, s2_in,
             sends.append(remote(col(x_ref, k, p), part(s1_in.at[lax.rem(k, 4)], p),
                                 s1_send.at[i, p], s1_recv.at[lax.rem(k, 4), p], sib))
     sent(0)
+    pl.semaphore_wait(barrier, _P2_SIGNAL)
     # Stage-1 sums in this core's order: the first 2 go to p2, the other 2
     # stay (the one p3 owns, then the owned one).
     for i in range(4):
@@ -246,6 +254,7 @@ def _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep, s2_in,
             else:
                 part(s2_keep.at[lax.rem(k, 2)], p)[...] = v
     sent(1)
+    pl.semaphore_wait(barrier, _P3_SIGNAL)
     # 2. Second level: add p2's partials of the 2 kept chunks; p3's goes on.
     for idx, k in enumerate((p3own, own)):
         s = lax.rem(k, 2)
