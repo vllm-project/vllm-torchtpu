@@ -49,6 +49,7 @@ Core mechanisms:
 from __future__ import annotations
 
 import dataclasses
+import math
 import os
 import time
 from collections import Counter, OrderedDict
@@ -1645,10 +1646,19 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             else set()
         )
 
+        from vllm_torchtpu.layers.adapter.custom_ops.mamba_state_copy_op import (
+            is_layer_major,
+        )
+
         pool_storages: dict[int, tuple[torch.UntypedStorage, torch.device]] = {}
         # The first tensor seen on each storage, in its native shape and dtype
         # (what the staging programs take).
-        pool_natives: dict[int, torch.Tensor] = {}
+        pool_natives: dict[int | tuple[int, int], torch.Tensor] = {}
+        # Layer-major KV stacks [L, NB, ...] (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK):
+        # one storage holds L block-major rows, [L][NB][page]; viewing it as
+        # [num_blocks, L * page] would mix rows. Each row registers as its own
+        # block-major array instead (the same arrays and order as per-layer caches).
+        stack_rows: dict[int, torch.Tensor] = {}
         skipped_storages: set[int] = set()
         for layer_name, layer_kv_cache in kv_caches.items():
             state_tensors = (
@@ -1661,9 +1671,16 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 if layer_name in skipped_layers:
                     skipped_storages.add(storage.data_ptr())
                     continue
+                if is_layer_major(tensor, num_blocks):
+                    stack_rows.setdefault(storage.data_ptr(), tensor)
+                    continue
                 pool_storages.setdefault(storage.data_ptr(), (storage, tensor.device))
                 pool_natives.setdefault(storage.data_ptr(), tensor)
-        shared = skipped_storages & pool_storages.keys()
+        assert not stack_rows.keys() & pool_storages.keys(), (
+            "TPURaidenOffloadingConnector: a KV stack's storage is also bound "
+            "as a block-major cache"
+        )
+        shared = skipped_storages & (pool_storages.keys() | stack_rows.keys())
         assert not shared, (
             "TPURaidenOffloadingConnector: skip_draft_kv needs the drafter's K/V "
             "in arrays of their own; it shares storage with offloaded layers"
@@ -1691,6 +1708,29 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                     tensor=int8_view, page_size_bytes=page_size_bytes
                 )
             )
+        for stack in stack_rows.values():
+            row_bytes = math.prod(stack.shape[1:]) * stack.element_size()
+            assert row_bytes % num_blocks == 0, (
+                "KV stack row must hold whole scheduler blocks: "
+                f"row_bytes={row_bytes}, num_blocks={num_blocks}"
+            )
+            assert stack.is_contiguous(), "KV stack must be contiguous"
+            base = stack.storage_offset() * stack.element_size()
+            assert base + stack.shape[0] * row_bytes <= stack.untyped_storage().nbytes()
+            page_size_bytes = row_bytes // num_blocks
+            for r in range(stack.shape[0]):
+                int8_view = torch.empty(0, dtype=torch.int8, device=stack.device).set_(
+                    stack.untyped_storage(),
+                    base + r * row_bytes,
+                    (num_blocks, page_size_bytes),
+                    (page_size_bytes, 1),
+                )
+                pool_tensors.append(
+                    CanonicalKVCacheTensor(
+                        tensor=int8_view, page_size_bytes=page_size_bytes
+                    )
+                )
+                pool_natives[(stack.untyped_storage().data_ptr(), r)] = stack[r]
 
         # Retain pool tensor references to dispatch their writes during save fences.
         self._pool_sync_tensors = [pool_tensor.tensor for pool_tensor in pool_tensors]

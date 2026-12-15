@@ -35,16 +35,6 @@ import jax
 import jax.numpy as jnp
 
 
-def as_fp4(x):
-    """A fp4 weight stack kept as uint8 bytes at the torch level (mkb_layout: a retyped stack as a graph input
-    copies the whole stack) -> the float4 array the kernels take: torch_tpu's float4_e2m1fn_x2 [..., N] is JAX
-    float4 [..., 2N]; the bitcast is free in XLA. Other dtypes pass through."""
-    if x is None or x.dtype != jnp.uint8:
-        return x
-    f = jax.lax.bitcast_convert_type(x, jnp.float4_e2m1fn)
-    return f.reshape(*x.shape[:-1], x.shape[-1] * 2)
-
-
 def at_layer(ref, layer):
     """``ref.at[layer]`` for a stacked ref; recurses into dataclass pytrees of
     refs (e.g. gmm_v2.WeightsRef); None stays None."""

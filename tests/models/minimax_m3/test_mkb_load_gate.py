@@ -155,8 +155,15 @@ def test_env_gate_refuses_missing_prerequisite(drop, needle):
     assert any(needle in b for b in bad), bad
 
 
+def test_env_gate_accepts_restack_1():
+    from vllm_torchtpu.kernels.experimental.mkb.tools import env_gate
+
+    # the native fp4 restack (typed stacks + eager donated put) lifts the RESTACK=0 requirement
+    ok = tuple(x for x in _OK if "RESTACK" not in x) + ("TPU_MINIMAX_M3_MK_BACKBONE_RESTACK=1",)
+    assert env_gate.check(_C4_DESC, ok) == []
+
+
 @pytest.mark.parametrize("extra,needle", [
-    (("TPU_MINIMAX_M3_MK_BACKBONE_RESTACK=1",), "RESTACK=0"),
     (("TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS=48",), "<= TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS"),
     (("TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS=o_w",), "XLA_STACKS"),
     (("TPU_HOST_PARAMS_AS_GRAPH_ATTRS=1",), "GRAPH_ATTRS"),
@@ -210,3 +217,11 @@ def test_c32ns_layer_op_constructs():
     c = mb.C32Cfg(axis="x", n=8, dcp=2, hq=8, d=128, topk=16, decode_rows=8, eps=1e-6, row0=2)
     op = mb.build_ns_layer_op(_mesh(), c, "pallas::gate_mkb_c32ns")
     assert op is not None
+def test_env_gate_kv_stack_refuses_offloading():
+    from vllm_torchtpu.kernels.experimental.mkb.tools import env_gate
+
+    ok = tuple(x for x in _OK if "RESTACK" not in x) + ("TPU_MINIMAX_M3_MK_BACKBONE_RESTACK=1",
+                                                       "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK=1")
+    assert env_gate.check(_C4_DESC, ok) == []
+    bad = env_gate.check(_C4_DESC, ok + ("KV_OFFLOADING=raiden",))
+    assert any("refuses KV offloading" in b for b in bad), bad

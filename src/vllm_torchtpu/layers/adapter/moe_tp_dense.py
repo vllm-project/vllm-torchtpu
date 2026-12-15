@@ -373,10 +373,6 @@ def _op_impl(hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids,
         resolve_onehot_permute_threshold,
     )
 
-    if layer is not None:  # TPU_MINIMAX_M3_MK_BACKBONE: fp4 stacks arrive as uint8 bytes
-        from vllm_torchtpu.kernels import stacked as stk
-
-        tw = stk.as_fp4(tw)
     if 0 < hidden_states.shape[0] <= MAX_TOKENS and activation in ("silu", "swigluoai"):
         logger.info_once("[moe-tp-dense] TP-dense fp4 decode MoE selected (T<=%d, %s)", MAX_TOKENS, activation)
         return tp_dense_routed(hidden_states, topk_weights, logical_ids, tw, ts, fs=fs, act=activation, layer=layer)

@@ -17,6 +17,8 @@ buckets, and the generated jax_op signature carries one annotated operand per na
 
 Run with XLA_FLAGS=--xla_force_host_platform_device_count=8."""
 
+import dataclasses
+
 import pytest
 
 jax = pytest.importorskip("jax")
@@ -90,11 +92,12 @@ PER_SHAPES = dict(tw=((128, 9216, 768), FP4), ts=((128, 72, 768), F32), ep_gate=
                   sc=((NB, 8, 128), F32), o_w=((1024, H), E4M3), o_s=((H,), BF16), norm_w=((H,), F32),
                   bias=((128,), F32), s1=((768,), BF16), s2=((H,), BF16), w1=((H, 768), E4M3), w2=((384, H), E4M3),
                   nw2=((H,), F32), wq=((H, 1536), E4M3), sq=((1536,), BF16), gate_w=((128, H), BF16))
-STK_SHAPES = dict(tw=((23, 128, 9216, 384), U8), ts=((23, 128, 72, 768), F32),  # fp4 stacks as uint8 bytes
-                  ep_gate=((34, 128, H), F32), ep_bias=((34, 128), F32), ep_w13=((57, 18, H, H // 2), U8),
-                  ep_s13=((57, 18, 48, 1, H), F32), ep_w2=((57, 18, 3072, H // 2), U8), ep_s2=((57, 18, 24, 1, H), F32),
+STK_SHAPES = dict(tw=((23, 128, 9216, 768), FP4), ts=((23, 128, 72, 768), F32),
+                  ep_gate=((34, 128, H), F32), ep_bias=((34, 128), F32), ep_w13=((57, 18, H, H), FP4),
+                  ep_s13=((57, 18, 48, 1, H), F32), ep_w2=((57, 18, 3072, H), FP4), ep_s2=((57, 18, 24, 1, H), F32),
                   ep_rx_moves=((34, 32), I32), o_w=((60, 1024, H), E4M3), o_s=((60, H), F32),
-                  qk_tab=((60, 11, 128), F32), norm_w=((121, H), F32), nw2=((121, H), F32))
+                  qk_tab=((60, 11, 128), F32), norm_w=((121, H), F32), nw2=((121, H), F32),
+                  kv=((60, NB, 16, 4, 256), U8), idx=((60, NB, 17, 4, 128), U8), sc=((15, NB, 8, 128), F32))
 
 
 @pytest.mark.parametrize("t", [4, 8, 12, 16, 32])
@@ -326,3 +329,83 @@ def test_replicated_oproj_per_layer_traces():
             i += 1
     a, r = jax.eval_shape(_local(mb.layer_body(c), _mesh(), len(args), 2), *args)
     assert a.shape == (t * N, 1536)
+
+
+KV_OFFS = (("kv", 7), ("idx", 7), ("sc", (1, 7, 4)))
+
+
+@pytest.mark.parametrize("kind", ["ka", "ep", "attn"])
+def test_body_traces_with_kv_stacks(kind):
+    """TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: kv / idx / sc as the layer-major stacks (no per-layer cache operands)."""
+    mesh = _mesh()
+    t = 16
+    meta = _meta(t)
+    ins = [_sds(*meta[nm]) for nm in mb.META_IN]
+    p = dict(zip(mb.PLAN_OUT, jax.eval_shape(_local(mb._prologue_fn(2, 16, 8), mesh, len(ins), len(mb.PLAN_OUT)),
+                                             *ins)))
+    c = _cfg(kind, stack=("kv", "idx", "sc"), offsets=KV_OFFS)
+    assert not {"kv", "idx", "sc"} & set(c.per_names) and {"kv", "idx", "sc"} <= set(c.stk_names)
+    fixed = dict(l0=_sds((1,), I32), qkv=_sds((t, 1536), BF16), res=_sds((t, H), BF16),
+                 sl=ins[0], bt=ins[1], cu=ins[2], dr=ins[5], hadamard=_sds((128, 128), BF16))
+    fixed.update(p)
+    args = ([fixed[nm] for nm in mb.LAYER_FIXED] + [_sds(*PER_SHAPES[nm]) for nm in c.per_names]
+            + [_sds(*STK_SHAPES[nm]) for nm in c.stk_names])
+    q2, r2 = jax.eval_shape(_local(mb.layer_body(c), mesh, len(args), 2), *args)
+    assert q2.shape == ((t * N, H) if kind == "attn" else (t * N, 1536)) and r2.shape == (t * N, H)
+
+
+@pytest.mark.parametrize("kind", ["ka", "ep"])
+def test_group_body_traces_with_kv_stacks(kind):
+    """nl = 4 group on the restacked layout with the KV stacks: 3 x nl fewer per-layer operands."""
+    t = 16
+    c0 = dataclasses.replace(_cfg(kind), row0s=(0, 2, 4, 6), qkvn=True)
+    c = dataclasses.replace(_cfg(kind, stack=("kv", "idx", "sc"), offsets=KV_OFFS), row0s=(0, 2, 4, 6), qkvn=True)
+    assert len(mb.layer_arg_names(c)) == len(mb.layer_arg_names(c0)) - 4 * 3 + 3
+    args = _body_args(c, t)
+    nf = len(mb.LAYER_FIXED)
+    npl = mb._nl(c) * len(c.per_names)
+    fixed, pers, stks = list(args[:nf]), args[nf:nf + npl], args[nf + npl:]
+    fixed[mb.LAYER_FIXED.index("l0")] = jax.ShapeDtypeStruct((1,), I32, sharding=jax.sharding.NamedSharding(
+        _mesh(), P()))
+    fn = jax.jit(jax.shard_map(mb.group_body(c), mesh=_mesh(), in_specs=mb.group_specs(c),
+                               out_specs=(P("x"), P("x")), check_vma=False))
+    a, r = jax.eval_shape(fn, *fixed, list(pers), list(stks))
+    assert a.shape == (t * N, 1536) and r.shape == (t * N, H)
+
+
+def test_kv_rows_offsets(monkeypatch):
+    import torch
+
+    from vllm_torchtpu import envs
+
+    class _C:
+        def __init__(self, x):
+            self.kv_cache = x
+
+    class _A:
+        scale_row0 = 4
+        kv_cache = _C(torch.empty((60, 2, 16, 4, 256), dtype=torch.uint8))
+        index_cache = _C(torch.empty((60, 2, 17, 4, 128), dtype=torch.uint8))
+        scale_cache = _C(torch.empty((15, 2, 8, 128), dtype=torch.float32))
+
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK", False, raising=False)
+    assert mb._kv_rows(_A, 10, 3) == ()
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK", True, raising=False)
+    assert mb._kv_rows(_A, 10, 3) == (("kv", 7), ("idx", 7), ("sc", (1, 7, 4)))
+
+    class _B(_A):
+        kv_cache = _C(torch.empty((2, 16, 4, 256), dtype=torch.uint8))
+    with pytest.raises(RuntimeError, match="not layer-major stacks"):
+        mb._kv_rows(_B, 10, 3)
+def test_segment_last_ka_only():
+    """TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS: "ka" stops MKB after the last Kernel A layer (EP served)."""
+    from types import SimpleNamespace as S
+
+    sites = [S(idx=i, kind="ka") for i in range(3, 26)] + [S(idx=i, kind="ep") for i in range(26, 60)]
+    assert mb._segment_last(sites, "all") == -1
+    assert mb._segment_last(sites, "ka") == 25
+    assert mb._segment_last(sites[:23], "ka") == -1  # nothing after the KA segment: the full plan
+    with pytest.raises(RuntimeError, match="one of"):
+        mb._segment_last(sites, "ep")
+    groups = mb._groups([s for s in sites if s.idx <= 25], set(), 4)
+    assert groups[-1] == ((sites[22],), False)  # layer 25 alone, qkvn=False: (hidden, residual) to the served 26

@@ -287,6 +287,7 @@ if TYPE_CHECKING:
     TPU_SAMPLER_KEYED_ROW_SPLIT: bool = False
     TPU_SAMPLER_SHARD_LAYOUT: bool = False
     TPU_DSPARK_DRAFT_GLUE_FOLD: bool = False
+    TPU_DSPARK_CTX_WAIT_MIN_TOKENS: int = 0
     TPU_SPEC_FUSED_POST_BACKBONE: bool = False
     TPU_DRAFT_PAIR_COLLECTIVE_ID: int = 0
     TPU_DSPARK_DRAFT_MLP_COL_CHUNKS: int = 0
@@ -472,6 +473,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE_RESTACK: bool = True
     TPU_MINIMAX_M3_MK_BACKBONE_NL: int = 4
+    TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: bool = False
+    TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS: str = "all"
     TPU_MINIMAX_M3_NORM_STACK: bool = False
     TPU_HOST_PREP_REUSE: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
@@ -2428,6 +2431,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DSPARK_DRAFT_GLUE_FOLD": env_bool(
         "TPU_DSPARK_DRAFT_GLUE_FOLD", default=False
     ),
+    # DSpark/DFlash propose after a target chunk of at least this many tokens
+    # (a prefill chunk): wait for the target forward to finish before the
+    # draft's context-KV / draft programs are dispatched. A long prefill holds
+    # the device's free HBM until it ends, so draft output buffers allocated
+    # while it runs make the runtime evict loaded programs (LRU under HBM
+    # backpressure) and reload the prefill / decode executables next step
+    # (~15-36 ms each at c16, GMU 0.91). The host already blocks on those
+    # allocations; the wait only moves the block ahead of them. 0 = off.
+    "TPU_DSPARK_CTX_WAIT_MIN_TOKENS": lambda: int(
+        os.getenv("TPU_DSPARK_CTX_WAIT_MIN_TOKENS", "0")
+    ),
     # Async DSpark/DFlash decode step with one verify chunk: the verify head,
     # the bonus/target row gather, the keyed verify, the draft context-KV
     # write, the folded draft step and the substitution glue run as ONE
@@ -3437,6 +3451,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # takes its layers' own tensors per layer (layers_call unstack=).
     "TPU_MINIMAX_M3_MK_BACKBONE_RESTACK": env_bool(
         "TPU_MINIMAX_M3_MK_BACKBONE_RESTACK", default=True
+    ),
+    # Step D: the MiniMax-M3 KV caches are layer-major stacks (kv / index [L, ...] row = decoder layer, scale
+    # [L / share, ...]); the MSA ops and the MKB calls index them by layer (no per-layer cache operands).
+    "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK": env_bool(
+        "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK", default=False
+    ),
+    # With TPU_MINIMAX_M3_MK_BACKBONE (mode full): "all" = every layer from the
+    # first Kernel A layer; "ka" = the Kernel A segment only, the EP layers stay
+    # served (bitwise to served; the served EP path is faster than the MKB EP body).
+    "TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS": lambda: os.getenv(
+        "TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS", "all"
     ),
     # With TPU_MINIMAX_M3_MK_BACKBONE (mode full): layers per MKB call, groups
     # aligned to layer id % NL (one compiled variant per segment).

@@ -119,6 +119,25 @@ _EP_STACK = dict(ep_gate="ep_gate", ep_bias="ep_bias", ep_w13="ep_w13", ep_s13="
 _NORM_STACK_MUL = dict(qk_tab=1, norm_w=2, nw2=2)
 
 
+def _kv_rows(attn: Any, layer_id: int, l0: int) -> tuple:
+    """Step D (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK): the layer's KV caches are rows of the layer-major stacks
+    (kv / index [L, ...] row = decoder layer, scale [L / share, ...] row = layer // share); stack offsets mapping the
+    call's l0 to them. () with the flag off (per-layer cache operands)."""
+    if not envs.TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK:
+        return ()
+    kv, idx, sc = attn.kv_cache.kv_cache, attn.index_cache.kv_cache, attn.scale_cache.kv_cache
+    if kv.dim() != 5 or idx.dim() != 5 or sc.dim() != 4:
+        raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: the KV caches are not layer-major stacks "
+                           f"(kv {list(kv.shape)}, index {list(idx.shape)}, scale {list(sc.shape)})")
+    if idx.shape[0] != kv.shape[0] or kv.shape[0] % sc.shape[0]:
+        raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: stack rows kv {kv.shape[0]} index {idx.shape[0]} "
+                           f"scale {sc.shape[0]}")
+    share = kv.shape[0] // sc.shape[0]
+    if layer_id >= kv.shape[0]:
+        raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: layer {layer_id} past the {kv.shape[0]}-row stack")
+    return (("kv", layer_id - l0), ("idx", layer_id - l0), ("sc", (1, layer_id - l0, share)))
+
+
 def _norm_rows(site_layer: Any, nxt: Any, l0: int, mode: str):
     """(((mkb name, (mul, add)), ...), {mkb name: norm_hoist stack key}) of one site's rows into the norm stacks,
     or ((), {}) when TPU_MINIMAX_M3_NORM_STACK is off / a buffer is not stacked."""
@@ -301,6 +320,7 @@ def pad_tokens() -> int:
     may sit between buckets (e.g. 72 with SKIP_TOKENS=48, so the T64 trace's range [64, 72] never collapses to one
     value); read at call time (tests patch MAX_TOKENS)."""
     return -(-MAX_TOKENS // 16) * 16
+    last: int = -1  # TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=ka: MKB stops after this layer (qkvn=False), the rest served
 
 
 def plan_of(model: Any) -> Plan | None:
@@ -450,8 +470,8 @@ def _on(env: Mapping[str, str], name: str) -> bool:
     return str(env.get(name, "")).strip().lower() in ("1", "true", "yes", "on")
 
 
-# 62's native fp4 restack (mkb-fp4stack) flips this: until then RESTACK=1 OOMs in profile_run on the served trees.
-RESTACK_OK = False
+# 62's native fp4 restack (mkb-fp4stack, typed stacks + eager donated put) makes RESTACK=1 fit profile_run.
+RESTACK_OK = True
 
 
 def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
@@ -478,6 +498,15 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
         return out
     if not _on(env, "TPU_MINIMAX_M3_NORM_WEIGHT_HOIST"):
         out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_MINIMAX_M3_NORM_WEIGHT_HOIST=1 (the q/k table)")
+    if _on(env, "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK"):
+        offload = env.get("KV_OFFLOADING", "none").strip().lower() not in ("", "none") or (
+            args is not None and re.search(r"kv[-_]transfer[-_]config|OffloadingConnector", args))
+        if offload:
+            out.append("TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK refuses KV offloading (KV_OFFLOADING != none / a KV "
+                       "transfer connector) until a Raiden save / restore TPU bitwise smoke of the per-row stack "
+                       "registration exists")
+    if env.get("TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS", "all").strip().lower() not in SEGMENTS:
+        out.append(f"TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS must be one of {SEGMENTS}")
     if num("TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES") <= 0:
         out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES > 0 (the Pallas TP "
                    "all-reduce armed on a rank-ordered mesh)")
@@ -537,7 +566,7 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
 
 
 # ------------------------------------------------------------------------------------------------------- arming
-def arm(model: Any) -> int:
+def arm(model: Any, vllm_config: Any = None) -> int:
     """After mkb_layout.arm and mega_moe.arm (Kernel A statics, qkvn links, the bf16 router copies). Builds the
     plan and every op (Dynamo cannot build a jax_op inside a traced forward). Returns the MKB layer count."""
     from vllm.distributed import get_tp_group
@@ -552,6 +581,15 @@ def arm(model: Any) -> int:
     t0 = time.perf_counter()
     if bad := env_refusals(os.environ):
         raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: " + "; ".join(bad))
+    if envs.TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK:
+        if vllm_config is None:  # arm runs in load_model, outside set_current_vllm_config
+            from vllm.config import get_current_vllm_config_or_none
+
+            vllm_config = get_current_vllm_config_or_none()
+        ktc = getattr(vllm_config, "kv_transfer_config", None)
+        if ktc is not None and getattr(ktc, "kv_connector", None):
+            raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: refuses the KV connector {ktc.kv_connector} "
+                               "until a Raiden save / restore TPU bitwise smoke of the per-row stack registration")
     inner = next((m for m in model.modules() if isinstance(m, MiniMaxM3Model)), None)
     if inner is None:
         raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: no MiniMaxM3Model")
@@ -610,10 +648,15 @@ def arm(model: Any) -> int:
         noffs, nkeys = _norm_rows(ly, nxt, l0, "full")
         if noffs and any(norm_keys.setdefault(k, v) != v for k, v in nkeys.items()):
             raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE: a norm group spans two norm_hoist stacks")
-        sites.append(LayerSite(i, ly, kind, int(attn.scale_row0), l0, nxt, tuple(offs) + noffs))
+        sites.append(LayerSite(i, ly, kind, int(attn.scale_row0), l0, nxt, tuple(offs) + noffs + _kv_rows(attn, i, l0)))
+    last = _segment_last(sites, envs.TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS)
+    if last >= 0:
+        sites = [s for s in sites if s.idx <= last]
+        logger.warning("[mkb] TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=%s: MKB layers %d..%d, the rest served",
+                       envs.TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS, sites[0].idx, sites[-1].idx)
     plan = Plan(first=first, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=tp.world_size,
                 mode=mode(), stack=stack, aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()),
-                norm_keys=norm_keys,
+                norm_keys=norm_keys, last=last,
                 ar_tab=_ar_tab(armed) if any(not mega_moe_kernel_rh(m) for m in moe_ar_map().values()) else (),
                 rh_tab=_ar_tab(armed, 6) if any(mega_moe_kernel_rh(m) for m in moe_ar_map().values()) else ())
     if envs.TPU_MINIMAX_M3_MK_PRECAST_SMALL:
@@ -722,7 +765,7 @@ def _arm_attn(inner: Any, layers: list, armed: Any, n: int, t0: float) -> int:
         noffs, nkeys = _norm_rows(ly, ly, i, "attn")
         if noffs and any(norm_keys.setdefault(k, v) != v for k, v in nkeys.items()):
             raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn: q/k tables span two norm_hoist stacks")
-        sites.append(LayerSite(i, ly, "attn", int(attn.scale_row0), i, ly, offs + noffs))
+        sites.append(LayerSite(i, ly, "attn", int(attn.scale_row0), i, ly, offs + noffs + _kv_rows(attn, i, i)))
     if not sites or reasons:
         # one path per step: a partly armed backbone would mix the served and MKB attention in one trace
         raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_MODE=attn: layers not armable: {reasons}")
@@ -739,6 +782,23 @@ def _arm_attn(inner: Any, layers: list, armed: Any, n: int, t0: float) -> int:
                    "ops, stacks %s), decode T <= %d (T %% 8 == 0); armed in %.1f s", sites[0].idx, sites[-1].idx,
                    len(plan.ops), list(stack) or "-", MAX_TOKENS, time.perf_counter() - t0)
     return len(sites)
+
+
+SEGMENTS = ("all", "ka")
+
+
+def _segment_last(sites: list, segments: str) -> int:
+    """TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS: "all" (-1, every site) or "ka" (the last Kernel A site: the EP segment
+    stays served, so MKB is bitwise to served; the served EP path is also faster than the MKB EP body)."""
+    segments = (segments or "all").strip().lower()
+    if segments not in SEGMENTS:
+        raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS={segments!r}: one of {SEGMENTS}")
+    if segments == "all":
+        return -1
+    ka = [s.idx for s in sites if s.kind == "ka"]
+    if not ka:
+        raise RuntimeError("TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS=ka: no Kernel A layers")
+    return -1 if ka[-1] == sites[-1].idx else ka[-1]
 
 
 def _groups(sites: list, aux: set, nl_max: int, nl_ep: int = 0) -> list:
@@ -1007,7 +1067,7 @@ def _layer_names(plan: Plan, s: LayerSite):
 
     moe = ly.ATTN if plan.mode == "attn" else (None if s.kind == "ka" else "ep")
     stack = tuple(n for n, _ in s.offsets) if plan.mode == "full" else tuple(
-        n for n, _ in s.offsets if n in ("o_w", "o_s", "qk_tab"))
+        n for n, _ in s.offsets if n in ("o_w", "o_s", "qk_tab", "kv", "idx", "sc"))
     unstack = () if moe == ly.ATTN or _restacked() else (ly.STACKED if moe is None else ly.EP_STACKED)
     per, stk = ly.operand_groups(moe, stack, unstack)
     return moe, stack, per, stk
@@ -1134,12 +1194,12 @@ def _log_avals(c: SiteCfg, args) -> None:
 def layer_body(c: SiteCfg):
     """The per-rank JAX body of one layer op: layer_arg_names(c) operands -> (next qkv, residual) (Tier A:
     (o_proj partial, residual))."""
-    from vllm_torchtpu.kernels import stacked as stacked_ops
     from vllm_torchtpu.kernels.experimental.mkb import (
         attn_stage,
         ep_layer,
         indexer_loop,
     )
+    from vllm_torchtpu.kernels import stacked as stacked_ops
     from vllm_torchtpu.kernels.experimental.mkb import layer as ly
     from vllm_torchtpu.kernels.experimental.mkb.layer_adapter import _s_table
     from vllm_torchtpu.models.minimax_m3.kernels import (
@@ -1168,7 +1228,9 @@ def layer_body(c: SiteCfg):
             qkv = jnp.pad(qkv, ((0, t - t_real), (0, 0)))
             res = jnp.pad(res, ((0, t - t_real), (0, 0)))
         # the prologue op pads its outputs to T = MAX_TOKENS sizes: back to this step's
-        kv0, idx0 = pers[0]["kv"], pers[0]["idx"]
+        def cache(pl_, nm):  # a layer's cache (KV_STACK: its abstract per-layer value, the stack row is in-kernel)
+            return pl_[nm] if nm in pl_ else stacked_ops.layer_view(stk[nm])
+        kv0, idx0 = cache(pers[0], "kv"), cache(pers[0], "idx")
         real = dict(zip(PLAN_OUT, jax.eval_shape(_prologue_fn(c.dcp, c.topk, c.decode_rows), *(
             jax.ShapeDtypeStruct(sh, dt) for sh, dt in (
                 (sl.shape, sl.dtype), (bt.shape, bt.dtype), (cu.shape, cu.dtype), ((3,), I32), ((t,), I32),
@@ -1191,26 +1253,21 @@ def layer_body(c: SiteCfg):
             _cast_small(per, h, c)
             if "ep_bias" in per:  # unstacked: the layer's bias as the (1, E) f32 row the kernel DMAs
                 per["ep_bias"] = per["ep_bias"].reshape(1, -1).astype(F32)
-            for nm in ("tw", "ep_w13", "ep_w2"):
-                if nm in per:
-                    per[nm] = stacked_ops.as_fp4(per[nm])
         per = pers[0]
-        for nm in ("tw", "ep_w13", "ep_w2"):  # fp4 stacks arrive as uint8 bytes (mkb_layout)
-            if nm in stk:
-                stk[nm] = stacked_ops.as_fp4(stk[nm])
         pps = bt.shape[0] // sl.shape[0]
         max_runs = smem["run_page"].shape[0]
         k0 = jnp.zeros((ly.write_rows(t), 1, c.d), BF16)
         wps, fps = [], []
         for pl_, r0 in zip(pers, row0s):
-            wps.append(msa_write.write_fp4_runs(pl_["kv"], pl_["idx"], pl_["sc"], r0, k0, k0, k0[:, 0], pages,
+            kv_l, idx_l, sc_l = (cache(pl_, nm) for nm in ("kv", "idx", "sc"))
+            wps.append(msa_write.write_fp4_runs(kv_l, idx_l, sc_l, r0, k0, k0, k0[:, 0], pages,
                                                 slots, max_runs=max_runs, parts=True))
             fps.append(msa_dcp_fused.fused_attend_and_merge(
-                dr, jnp.zeros((c.hq, t, c.d), BF16), pl_["kv"], jnp.zeros((t, 1, pps), F32), sl, bt, cu,
-                msa_fp4.with_row0(pl_["sc"], r0), hadamard, axis=attn_stage.dcp_partner(c.axis), dcp=c.dcp,
+                dr, jnp.zeros((c.hq, t, c.d), BF16), kv_l, jnp.zeros((t, 1, pps), F32), sl, bt, cu,
+                msa_fp4.with_row0(sc_l, r0), hadamard, axis=attn_stage.dcp_partner(c.axis), dcp=c.dcp,
                 sm_scale=c.sm_scale, topk=c.topk, from_scores=dict(c.from_scores), parts=True,
                 interpret=c.interpret))
-        idx = per["idx"]
+        idx = cache(per, "idx")
         isc = indexer_loop.scratch_shapes(idx.shape, idx.dtype, table.shape, table.dtype)[0]
         w1 = per["w1"] if "w1" in per else stk.get("w1")
 
@@ -1414,6 +1471,8 @@ def _site_operands(plan: Plan, s: LayerSite, moe_offset: int) -> tuple[dict, dic
             stk[nm] = mkb_layout.stack("ka_" + nm)
         elif nm in _EP_STACK:
             stk[nm] = mkb_layout.stack(_EP_STACK[nm])
+        elif nm in ("kv", "idx", "sc"):  # KV_STACK: the layer-major stack itself (every layer's cache is the same)
+            stk[nm] = src[nm]()
         elif nm in _NORM_STACK_MUL:
             stk[nm] = norm_hoist._STACKS[plan.norm_keys[nm]]
         else:
@@ -1466,6 +1525,9 @@ def forward(inner: Any, positions: torch.Tensor, hidden_states: torch.Tensor, re
         front = not qkvn
         if sites[-1].idx + 1 in plan.aux:
             aux_hidden_states.append(res if qkvn else hidden + res)
+    if plan.last >= 0:  # SEGMENTS=ka: hand (hidden, residual) back to the served layers after plan.last
+        assert front, "TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS: the last MKB call must be qkvn=False"
+        return hidden, res
     if front:
         return inner.norm(hidden, res)[0]
     # The last call's qkv is a stand-in; the stream is the residual (the served final norm adds nothing).

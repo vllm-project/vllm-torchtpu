@@ -134,3 +134,28 @@ def test_register_kv_caches_ds_v4_alias_groups():
     # Aliases collapse: four layer entries, three distinct arrays.
     assert len(canonical.tensors) == 3
     assert [t.page_size_bytes for t in canonical.tensors] == [256, 64, 128]
+
+
+def test_register_kv_caches_layer_major_stack_rows():
+    # TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: every layer binds the same
+    # [L, NB * split, ...] stack; each row registers as its own block-major
+    # array (not one storage viewed as [num_blocks, L * page], which would mix
+    # the rows), next to an ordinary per-layer cache.
+    stack = torch.zeros(3, NUM_BLOCKS * 2, 8, dtype=torch.uint8)  # 3 rows x 64 bytes
+    plain = torch.zeros(NUM_BLOCKS, 16, dtype=torch.float32)  # 4 x 64 bytes
+    kv_caches = {f"model.layers.{i}.attn": stack for i in range(3)}
+    kv_caches["model.layers.0.drafter_like"] = plain
+    fake, captured = _fake_connector(num_groups=1)
+    TPURaidenOffloadingConnector.register_kv_caches(fake, kv_caches)
+
+    tensors = captured[0].tensors
+    assert len(tensors) == 1 + 3
+    assert tensors[0].tensor.untyped_storage().data_ptr() == plain.untyped_storage().data_ptr()
+    for r, entry in enumerate(tensors[1:]):
+        assert entry.tensor.dtype == torch.int8
+        assert entry.tensor.shape == (NUM_BLOCKS, 16) and entry.page_size_bytes == 16
+        # block b of row r is stack[r, 2 b : 2 b + 2] (the row's split = 2)
+        stack[r, 2 * 3 + 1, 5] = 10 + r
+        assert entry.tensor[3, 8 + 5].item() == 10 + r
+        assert entry.tensor.untyped_storage().data_ptr() == stack.untyped_storage().data_ptr()
+    assert [x.tensor_idx for x in captured[0].group_data_refs[0]] == [0, 1, 2, 3]

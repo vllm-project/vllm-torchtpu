@@ -91,22 +91,6 @@ def stats() -> dict[str, Any]:
 
 # ------------------------------------------------------------------ restack
 _PUT_OP = None
-_INT_VIEW = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
-# fp4 x2 only: its JAX consumers bitcast (kernels/stacked.as_fp4); fp8 stacks stay typed (no packing mismatch)
-_RETYPE = tuple(getattr(torch, n) for n in ("float4_e2m1fn_x2",) if hasattr(torch, n))
-
-
-def _retype(base: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """``base`` (an integer buffer) as ``dtype`` without a copy and without a view chain (``_base`` None): a new
-    tensor over the same storage, so graph inputs see one plain tensor."""
-    try:
-        t = torch.empty((0,), dtype=dtype, device=base.device)
-        t.set_(base.untyped_storage(), 0, base.shape, base.stride())
-        return t
-    except (RuntimeError, TypeError) as e:
-        logger.warning("[mkb-layout] retype via set_ refused (%s): a dtype view", e)
-        return base.view(dtype)
-_PUT_COMPILED = None
 
 
 def _put_jax(stack_: jax.Array, piece: jax.Array, idx: jax.Array) -> jax.Array:
@@ -128,26 +112,20 @@ def put_op():
 
 
 def _tpu_put(stack_: torch.Tensor, piece: torch.Tensor, r: int) -> torch.Tensor:
-    """``stack_[r] = piece`` in place on TPU: a donated dynamic_update_slice,
-    written back with ``copy_`` inside one compiled program (aliased in place
-    by XLA, as in mamba_state_copy_op). The row is a runtime operand, so one
-    program per (stack, piece) geometry."""
-    global _PUT_COMPILED
-    if _PUT_COMPILED is None:
-        op = put_op()
+    """``stack_[r] = piece`` on TPU: one eager call of the donated
+    dynamic_update_slice put (XLA aliases the donated stack to the output: in
+    place, peak = stack + piece); the caller rebinds the stack to the result.
 
-        @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-        def _compiled(s: torch.Tensor, p: torch.Tensor, i: torch.Tensor) -> None:
-            s.copy_(op(s, p, i))
-
-        _PUT_COMPILED = _compiled
+    Never written back with ``copy_``: torch_tpu hands a float4 output back as
+    float4_e2m1fn_x2 whose copy_ reads 2x the bytes (IndexError at arm), a
+    typed stack written through an integer view compiles to a full-stack copy
+    (as_strided_inverse), and an integer buffer retyped to float4 enters a
+    graph with the integer tiling (a full relayout per consumer). A natively
+    typed stack filled this way is none of these (exos j-83daa47f: bitwise,
+    peak = stack + one layer, consumed by a compiled Pallas graph without a
+    copy)."""
     idx = torch.tensor([r], dtype=torch.int32, device=stack_.device)
-    # A bitwise copy through a same-width integer view: torch_tpu maps packed sub-byte dtypes (float4_e2m1fn_x2,
-    # one byte = 2 values) to JAX's unpacked float4 (2x the elements), so the put's output would not fit the
-    # stack's storage (IndexError in copy_ at arm on TPU).
-    # the stack is a plain (integer) buffer here: written in place, never through a view (see restack)
-    _PUT_COMPILED(stack_, piece.view(stack_.dtype) if piece.dtype != stack_.dtype else piece, idx)
-    return stack_
+    return put_op()(stack_, piece, idx)
 
 
 def _cpu_put(stack_: torch.Tensor, piece: torch.Tensor, r: int) -> torch.Tensor:
@@ -206,11 +184,9 @@ def restack(
     if put is None:
         put = _tpu_put if dev.type == "tpu" else _cpu_put
     t0 = time.monotonic()
-    # Packed / fp8 dtypes are stacked into a same-width integer buffer, retyped once at the end (_retype):
-    # torch_tpu maps float4_e2m1fn_x2 to 2x JAX elements, and a typed stack written through an integer view
-    # makes the compiled write-back copy the whole stack (as_strided_inverse, 18 GiB temp on the EP w13 stack).
-    base_dt = _INT_VIEW[first.element_size()] if (put is _tpu_put and dt in _RETYPE) else dt
-    out = torch.empty((len(holders),) + shape, dtype=base_dt, device=dev)
+    # The stack is allocated in the originals' own dtype (float4_e2m1fn_x2 / fp8 included): never an integer
+    # buffer retyped later (see _tpu_put).
+    out = torch.empty((len(holders),) + shape, dtype=dt, device=dev)
     del first
     for r, (m, a) in enumerate(holders):
         out = put(out, getattr(m, a), r)
@@ -228,9 +204,6 @@ def restack(
             # next one: the transient never holds two pending originals.
             _release_device_memory(dev, out)
     _release_device_memory(dev)
-    # fp4 / fp8 stacks stay as their integer bytes: a retyped (set_ / view) stack used as a compiled graph input
-    # copies the whole stack (exos j-9bce2597; the 134 GB profile_run OOM); the JAX consumers bitcast
-    # (kernels/stacked.as_fp4)
     secs = time.monotonic() - t0
     _STACKS[group] = out
     nbytes = out.numel() * out.element_size()

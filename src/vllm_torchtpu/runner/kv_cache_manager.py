@@ -236,6 +236,82 @@ def check_kv_caches_cover_block_ids(
                 )
 
 
+# (kind, row, layers per row, per-layer shape, dtype, native region) of one
+# layer's cache in a layer-major stack (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK).
+_KVStackEntry = tuple[str, int, int, tuple[int, ...], torch.dtype, tuple[int, int]]
+
+
+def allocate_layer_kv_stacks(
+    entries: dict[str, _KVStackEntry], device: torch.device | str
+) -> dict[str, torch.Tensor]:
+    """TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: one layer-major stack per kind in
+    place of the per-layer caches: kv / index ``[L, *page]`` (row = decoder
+    layer), scale ``[ceil(L / share), *page]`` (row = layer // share; only the
+    page owners carry an entry). Returns {layer name: the stack itself}, so
+    every layer of a kind binds the same tensor; the MSA ops take the row as
+    an operand.
+
+    Each stack is a fresh ``torch.zeros`` on the device: never a view of, or a
+    ``copy_`` from, a tensor that stays live (the stacks are donated by the
+    MSA ops; a PJRT buffer shared with a live tensor fails the next donated op
+    with "Buffer has been deleted or donated"). Same bytes as the per-layer
+    caches, which requires each layer to own its native region today (no
+    cross-group array sharing between layers of one kind)."""
+    by_kind: dict[str, dict[int, tuple[str, _KVStackEntry]]] = {}
+    for name, entry in entries.items():
+        kind, row = entry[0], entry[1]
+        rows = by_kind.setdefault(kind, {})
+        if row in rows:
+            raise ValueError(
+                f"TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: {name} and {rows[row][0]} "
+                f"both claim {kind} stack row {row}"
+            )
+        rows[row] = (name, entry)
+    if set(by_kind) != {"kv", "index", "scale"}:
+        raise ValueError(
+            "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: expected kv, index and scale "
+            f"caches, got {sorted(by_kind)}"
+        )
+    num_layers = len(by_kind["kv"])
+    stacks: dict[str, torch.Tensor] = {}
+    out: dict[str, torch.Tensor] = {}
+    for kind, rows in by_kind.items():
+        if sorted(rows) != list(range(len(rows))):
+            raise ValueError(
+                f"TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: {kind} stack rows "
+                f"{sorted(rows)} are not 0..{len(rows) - 1}"
+            )
+        geometry = {(e[3], e[4]) for _, e in rows.values()}
+        shares = {e[2] for _, e in rows.values()}
+        if len(geometry) != 1 or len(shares) != 1:
+            raise ValueError(
+                f"TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: {kind} caches differ in "
+                f"page geometry {sorted(map(str, geometry))} / share {shares}"
+            )
+        share = shares.pop()
+        if len(rows) != -(-num_layers // share):
+            raise ValueError(
+                f"TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: {len(rows)} {kind} rows "
+                f"for {num_layers} layers at {share} layers per row"
+            )
+        regions = [e[5] for _, e in rows.values()]
+        if len(set(regions)) != len(regions):
+            raise NotImplementedError(
+                f"TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: {kind} caches of several "
+                "layers share a native region (HMA groups); a stack would take "
+                "more HBM than the shared arrays"
+            )
+        shape, dtype = geometry.pop()
+        stacks[kind] = torch.zeros((len(rows), *shape), dtype=dtype, device=device)
+        for name, _ in rows.values():
+            out[name] = stacks[kind]
+    logger.info(
+        "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: layer-major KV stacks %s",
+        {k: (list(v.shape), str(v.dtype)) for k, v in stacks.items()},
+    )
+    return out
+
+
 def _warn_if_kv_cache_is_padded(
     backend: type[_TpuKVCacheBackend],
     block_size: int,
@@ -1753,6 +1829,10 @@ class KVCacheManager:
         # Caches allocated on the device below (shared attention regions, then
         # per-layer attention and mamba caches), flushed after the loop.
         device_caches: list[torch.Tensor] = []
+        # TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: the MiniMax-M3 MSA caches tagged
+        # with their stack row (`MiniMaxM3Cache.kv_stack`), allocated as
+        # layer-major stacks after the loop (the drafter's are untagged).
+        kv_stack_entries: dict[str, _KVStackEntry] = {}
 
         def allocate_attention_region(
             region: tuple[int, int],
@@ -1928,6 +2008,26 @@ class KVCacheManager:
                         )
                     )
                     dtype = kv_cache_spec.dtype
+                    kv_stack = (
+                        getattr(attn_module, "kv_stack", None)
+                        if envs.TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK
+                        and owned_shape is not None
+                        else None
+                    )
+                    if kv_stack is not None:
+                        kind, row, share = kv_stack
+                        kv_stack_entries[layer_name] = (
+                            kind,
+                            row,
+                            share,
+                            tuple(kv_cache_shape),
+                            dtype,
+                            region,
+                        )
+                        # Placeholder: keeps the dict order of the per-layer
+                        # path; the stack replaces it after the loop.
+                        kv_caches[layer_name] = cast(torch.Tensor, None)
+                        continue
                     kv_caches[layer_name] = allocate_attention_region(
                         region, [(tuple(kv_cache_shape), dtype)]
                     )[0]
@@ -1968,6 +2068,11 @@ class KVCacheManager:
                         )[0]
                 else:
                     raise NotImplementedError
+
+        if kv_stack_entries:
+            stacked = allocate_layer_kv_stacks(kv_stack_entries, self.runner.device)
+            kv_caches.update(stacked)
+            device_caches.extend({id(t): t for t in stacked.values()}.values())
 
         # torch_tpu defers a device zero-fill until first use. Flush these caches
         # so the precompile below sees them in HBM, as the unified path flushes

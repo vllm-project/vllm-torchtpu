@@ -436,3 +436,66 @@ def test_dense_copy_fans_out_per_split_dedupes_and_pads(monkeypatch):
     torch.testing.assert_close(latent[4], before_latent[4])
     torch.testing.assert_close(indexer[10:12], before_indexer[4:6])
     torch.testing.assert_close(indexer[12], before_indexer[12])
+
+
+def test_dense_copy_routes_layer_major_kv_stacks(monkeypatch):
+    """TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: a layer-major [L, NB * split, ...]
+    stack bound under every layer is copied once, by the layer-major copy, with
+    the block ids on dim 1; per-layer caches keep the block-major copy."""
+    num_blocks = 8
+    stack = torch.arange(3 * num_blocks * 2 * 5, dtype=torch.uint8).reshape(
+        3, num_blocks * 2, 5
+    )
+    latent = torch.arange(num_blocks * 3, dtype=torch.float32).reshape(num_blocks, 3)
+    before = stack.clone()
+    runner = _dense_runner(
+        monkeypatch, [stack, latent, stack, stack], num_blocks=num_blocks
+    )
+    calls = []
+
+    def cpu_block_major(pools, src, dst):
+        calls.append(("bm", [id(p) for p in pools], src.tolist()))
+        for pool in pools:
+            pool[dst.long()] = pool[src.long()]
+
+    def cpu_layer_major(stacks, src, dst):
+        calls.append(("lm", [id(p) for p in stacks], src.tolist()))
+        for s in stacks:
+            s[:, dst.long()] = s[:, src.long()]
+
+    monkeypatch.setattr(runner_mod, "copy_pool_blocks", cpu_block_major)
+    monkeypatch.setattr(runner_mod, "copy_layer_major_blocks", cpu_layer_major)
+
+    TPUModelRunner._apply_dense_kv_cache_block_copies(
+        runner, [KVCacheBlockCopy(src_block_id=2, dst_block_id=5)]
+    )
+
+    assert sorted(calls) == sorted([
+        ("lm", [id(stack)], [4, 5, 0, 0, 0, 0, 0, 0]),
+        ("bm", [id(latent)], [2, 0, 0, 0, 0, 0, 0, 0]),
+    ])
+    torch.testing.assert_close(stack[:, 10:12], before[:, 4:6])
+    torch.testing.assert_close(stack[:, 12], before[:, 12])
+
+
+def test_layer_major_copy_fn_offsets_every_row(monkeypatch):
+    """The layer-major op's JAX body: the [L * NB, ...] reshape plus l * NB
+    pair offsets == stack[:, dst] = stack[:, src] on every row."""
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu.kernels import pool_adapters
+    from vllm_torchtpu.layers.adapter.custom_ops import mamba_state_copy_op as m
+
+    monkeypatch.setattr(
+        pool_adapters, "copy_blocks", lambda p, s, d: p.at[d].set(p[s])
+    )
+    stack = jnp.arange(3 * 6 * 4, dtype=jnp.int32).reshape(3, 6, 4)
+    src = jnp.array([1, 0], jnp.int32)
+    dst = jnp.array([4, 0], jnp.int32)
+    new, _ = m._copy_layer_major_fn(stack, src, dst)
+    want = np.array(stack)
+    want[:, 4] = want[:, 1]
+    np.testing.assert_array_equal(np.array(new), want)
+    assert m.is_layer_major(torch.empty(3, 12, 4), 6)
+    assert not m.is_layer_major(torch.empty(12, 3, 4), 6)
