@@ -755,7 +755,12 @@ class _PingPongMetadata:
         positions as an input where the unsplit trace does (after the
         layer's norm and qkv weights; vllm_torchtpu shape_variants needs
         every trace of a bucket group to take its inputs in one order)."""
-        return positions[self.index * self.half : (self.index + 1) * self.half]
+        # The full-length narrow (a view) gives the positions' length its
+        # use, as the unsplit trace's rope does: the trace then keeps the
+        # length's graph input once the length is stated equal to the
+        # token count (`MiniMaxM3Model._forward_sp_pingpong`).
+        full = positions.narrow(0, 0, positions.shape[0])
+        return full[self.index * self.half : (self.index + 1) * self.half]
 
     def __call__(
         self, metadata: AttentionMetadata, *first: torch.Tensor | None
@@ -1288,8 +1293,8 @@ class MiniMaxM3Model(nn.Module):
                 # becomes the token count. A microbatch's slice does not tell
                 # the trace that, and a size symbol of its own is never made
                 # concrete by the per-bucket compile. State it here, after
-                # the first layer: stated before the slices' users, it would
-                # drop the length's graph input that the unsplit trace has.
+                # the first layer (`_PingPongMetadata.positions_of` keeps the
+                # length's graph input the unsplit trace has).
                 torch._check(positions.shape[0] == inputs_embeds.shape[0])
             states = [(shard, update) for _, shard, update in out]
             if idx > 0 and idx in self.aux_hidden_state_layers:
