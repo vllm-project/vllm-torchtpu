@@ -14,6 +14,7 @@
 import json
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -165,14 +166,32 @@ def test_launch_does_not_retry_check_failures(monkeypatch, tmp_path):
 def test_launch_does_not_relaunch_past_the_timeout(monkeypatch, tmp_path):
     """Both attempts share the caller's timeout: with too little of it left
     for another bring-up, the launcher does not relaunch."""
-    calls, timeouts = _fake_attempts(
-        monkeypatch, tmp_path, [([0], False), ([0, 1], True)]
-    )
+    calls, _ = _fake_attempts(monkeypatch, tmp_path, [([0], False), ([0, 1], True)])
     completed = _launch(tmp_path, timeout=100, retry_wait=50)
     assert len(calls) == 1
     assert "no time left to relaunch" in completed.stdout
     assert completed.returncode == 1
-    assert all(t <= 100 for t in timeouts)
+
+
+def test_launch_gives_the_relaunch_only_the_time_left(monkeypatch, tmp_path):
+    """The relaunch gets what is left of the caller's timeout, not all of it,
+    so both attempts together stay inside it."""
+    now = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    calls, timeouts = _fake_attempts(
+        monkeypatch, tmp_path, [([0], False), ([0, 1], True)]
+    )
+    fake_run_once = tpu_test_utils._run_torchrun_once
+
+    def run_once_taking_100s(*args, **kwargs):
+        now[0] += 100
+        return fake_run_once(*args, **kwargs)
+
+    monkeypatch.setattr(tpu_test_utils, "_run_torchrun_once", run_once_taking_100s)
+    completed = _launch(tmp_path, timeout=600)
+    assert completed.returncode == 0
+    assert len(calls) == 2
+    assert timeouts == [600, 500]
 
 
 def test_read_worker_results_fails_on_an_unclean_exit(tmp_path):
