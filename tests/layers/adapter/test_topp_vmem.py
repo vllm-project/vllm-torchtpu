@@ -1,0 +1,168 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TPU_SAMPLER_TOPP_VMEM_KERNEL (CPU): the JAX port of the COARSE search
+equals `top_k_top_p._float32_bsearch(low_bits=16)`, and the Pallas kernel
+(interpret mode) returns the threshold of the search whose masses are summed
+in the modelled XLA TPU order. CPU XLA's own reduce order differs from TPU,
+so the kernel is checked against the numpy order model here and against
+XLA on TPU in the exos probe."""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+import torch
+
+from vllm_torchtpu.layers.adapter.sample import top_k_top_p as sampling
+from vllm_torchtpu.layers.adapter.sample import topp_vmem as tv
+
+V = 200064
+
+
+def _exact_probs(rng, rows, vocab):
+    """bf16 multiples of 2**-24 whose sums are exact in float32 in any order."""
+    k = rng.integers(0, 256, size=(rows, vocab))
+    k[rng.random((rows, vocab)) < 0.3] = 0
+    return (k.astype(np.float32) * np.float32(2.0**-24)).astype(jnp.bfloat16)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_search_port_matches_torch(seed):
+    rng = np.random.default_rng(seed)
+    rows, vocab = 8, 4096
+    probs = _exact_probs(rng, rows, vocab)
+    total = probs.astype(np.float32).sum(-1)
+    p = (total * rng.choice([0.0, 0.3, 0.9, 0.999, 1.0, 1.5], size=rows)).astype(np.float32)
+    p[0] = np.float32(np.asarray(probs[0].astype(np.float32)).max())  # tie at a value
+    tp = torch.from_numpy(probs.astype(np.float32)).to(torch.bfloat16)
+    tpp = torch.from_numpy(p)
+
+    def predicate(thr):
+        keep = tp.to(torch.float32) >= thr.unsqueeze(-1)
+        mass = torch.where(keep, tp.to(torch.float32), 0.0).sum(-1).to(torch.bfloat16)
+        return mass < tpp
+
+    want = sampling._float32_bsearch((rows,), predicate, tp.device, 16)
+    x32 = jnp.asarray(probs).astype(jnp.float32)
+    jp = jnp.asarray(p)
+
+    def mass_lt_p(thr):  # exact f32 sum (CPU XLA's bf16 reduce rounds per add)
+        m = jnp.sum(jnp.where(x32 >= thr[:, None], x32, 0.0), axis=-1)
+        return m.astype(jnp.bfloat16).astype(jnp.float32) < jp
+
+    got = tv.search((rows,), mass_lt_p)
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.int32), want.numpy().view(np.int32)
+    )
+
+
+def _model_threshold(probs, p, win):
+    x32 = np.asarray(probs.astype(np.float32))
+
+    def mass_lt_p(thr):
+        thr = np.asarray(thr)
+        w = np.where(x32 >= thr[:, None], x32, np.float32(0))
+        m = tv.model_mass_np(w, win).astype(jnp.bfloat16).astype(np.float32)
+        return jnp.asarray(m < p)
+
+    # eager search (numpy masses per step)
+    return tv.search((probs.shape[0],), mass_lt_p)
+
+
+def _cases(rng, rows):
+    """random / adversarial bf16 probability rows and p."""
+    out = []
+    logits = rng.normal(0, rng.choice([1.0, 4.0, 8.0]), size=(rows, V)).astype(np.float32)
+    pr = np.exp(logits - logits.max(-1, keepdims=True))
+    pr = (pr / pr.sum(-1, keepdims=True)).astype(jnp.bfloat16)
+    out.append(pr)
+    eq = np.full((rows, V), 1.0 / V, np.float32).astype(jnp.bfloat16)  # all equal
+    out.append(eq)
+    oh = np.zeros((rows, V), np.float32)
+    oh[np.arange(rows), rng.integers(0, V, rows)] = 1.0
+    out.append(oh.astype(jnp.bfloat16))
+    nu = (np.float32(1.0 / V) * (1 + 0.01 * rng.integers(0, 3, size=(rows, V)))).astype(jnp.bfloat16)
+    out.append(nu)
+    return out
+
+
+def _ps(rng, probs):
+    """p values at exact partial masses and their neighbours."""
+    rows = probs.shape[0]
+    x = np.asarray(probs.astype(np.float32))
+    srt = -np.sort(-x, axis=1)
+    cs = np.cumsum(srt, axis=1, dtype=np.float32)
+    k = rng.integers(0, 2000, rows)
+    base = cs[np.arange(rows), k]
+    which = rng.integers(0, 4, rows)
+    p = np.where(which == 0, base, np.where(which == 1, np.nextafter(base, 2), rng.random(rows)))
+    p = np.where(which == 3, np.float32(0.9), p).astype(np.float32)
+    return p
+
+
+@pytest.mark.parametrize("rows", [8, 16])
+@pytest.mark.parametrize("seed", [0, 1])
+def test_kernel_matches_model_search(rows, seed):
+    rng = np.random.default_rng(seed)
+    win = tv.window_tiles(rows, V)
+    for probs in _cases(rng, rows):
+        p = _ps(rng, probs)
+        want = _model_threshold(probs, p, win)
+        got = tv.vmem_threshold(jnp.asarray(probs), jnp.asarray(p), interpret=True)
+        np.testing.assert_array_equal(
+            np.asarray(got).view(np.int32), np.asarray(want).view(np.int32)
+        )
+
+
+def test_model_mutant_differs():
+    """Negative control: a wrong window size changes masses on
+    cancellation rows (sensitive), so the model is not order-blind."""
+    rng = np.random.default_rng(3)
+    n = 16
+    w = np.zeros((n, V), np.float32)
+    for i in range(n):
+        k = 20000
+        pos = rng.permutation(V)[: 2 * k]
+        v = (((127 + rng.integers(-10, 21, k)) << 7 | rng.integers(0, 128, k)).astype(np.uint32) << 16).view(np.float32)
+        w[i, pos[:k]], w[i, pos[k:]] = v, -v
+    good = tv.model_mass_np(w, 782).astype(jnp.bfloat16)
+    bad = tv.model_mass_np(w, 781).astype(jnp.bfloat16)
+    assert (good != bad).sum() >= n // 2
+
+
+def _cancel_rows(rng, n, k=20000):
+    w = np.zeros((n, V), np.float32)
+    for i in range(n):
+        pos = rng.permutation(V)[: 2 * k]
+        v = (((127 + rng.integers(-10, 21, k)) << 7 | rng.integers(0, 128, k)).astype(np.uint32) << 16).view(np.float32)
+        w[i, pos[:k]], w[i, pos[k:]] = v, -v
+    return w.astype(jnp.bfloat16)
+
+
+@pytest.mark.parametrize("rows", [8, 16, 24])
+def test_mass_kernel_matches_model(rows):
+    rng = np.random.default_rng(rows)
+    x = _cancel_rows(rng, rows)
+    win = tv.window_tiles(rows, V)
+    x32 = x.astype(np.float32)
+    for thr in (np.full(rows, -3e38, np.float32), np.full(rows, 4.0, np.float32), np.full(rows, -64.0, np.float32)):
+        want = tv.model_mass_np(np.where(x32 >= thr[:, None], x32, 0), win).astype(jnp.bfloat16).astype(np.float32)
+        got = np.asarray(tv.vmem_mass(jnp.asarray(x), jnp.asarray(thr), interpret=True))
+        np.testing.assert_array_equal(got.view(np.int32), want.view(np.int32))
+        if thr[0] < -1e38:  # cancelling rows: order-sensitive
+            # negative control: the kernel with a wrong window must differ
+            bad = np.asarray(
+                tv.vmem_mass(jnp.asarray(x), jnp.asarray(thr), win=win - 1, interpret=True)
+            )
+            assert (bad.view(np.int32) != want.view(np.int32)).sum() >= rows // 4
