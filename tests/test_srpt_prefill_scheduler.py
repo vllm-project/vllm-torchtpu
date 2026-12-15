@@ -39,6 +39,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.compilation import tpu_compiler
 from vllm_torchtpu.core.experimental.srpt_prefill_scheduler import SrptPrefillScheduler
 from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
@@ -702,12 +703,17 @@ def test_prefix_aware_skip_full_keeps_the_schedule(shared_model_config, monkeypa
     """Real scheduler, every seat taken: with ``paw_skip_full`` (read in
     ``__init__``) the warmth scoring makes no prefix-cache lookup; without it
     every waiting request is scored and the warm one moves to the front.
-    Neither admits a request, so both schedule the same."""
+    Neither admits a request, so both schedule the same. Once a seat frees,
+    both admit ``warm`` and not ``cold``."""
 
     shared = list(range(48))
-    outputs, lookups, waiting = {}, {}, {}
+    outputs, lookups, waiting, freed = {}, {}, {}, {}
     for on in (False, True):
-        turn_on(monkeypatch, paw_skip_full=on)
+        if on:
+            turn_on(monkeypatch, paw_skip_full=True)
+        else:
+            # Off unless a model directory turns it on.
+            model_features.reset()
         scheduler, hasher = _build_real_scheduler(
             shared_model_config,
             scheduler_cls=PrefixAwareScheduler,
@@ -745,8 +751,12 @@ def test_prefix_aware_skip_full_keeps_the_schedule(shared_model_config, monkeypa
         waiting[on] = [r.request_id for r in scheduler.waiting]
         # Off, `warm` hits the cached prefix and `cold` does not.
         assert sorted(hits) == ([] if on else [0, 48])
+        # `a` finishes, which frees a seat for the next step.
+        scheduler.finish_requests("a", RequestStatus.FINISHED_ABORTED)
+        freed[on] = set(scheduler.schedule().num_scheduled_tokens)
     assert outputs[True] == outputs[False]
     assert not {"cold", "warm"} & set(outputs[True])
     assert lookups == {False: 2, True: 0}
     # Off, the warmth scoring moved `warm` ahead; on, nothing was scored.
     assert waiting == {False: ["warm", "cold"], True: ["cold", "warm"]}
+    assert freed == {False: {"b", "warm"}, True: {"b", "warm"}}

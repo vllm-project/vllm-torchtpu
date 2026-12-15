@@ -58,17 +58,11 @@ class SharedFeatures:
     # decode step time with the field on no higher than with it off.
     spec_seed_rows_compiled: bool = False
 
-    # Engine core: PrefixAwareScheduler skips the warmth scoring (one prefix-
-    # cache lookup per waiting request, every step) when no seat is free and
-    # the whole queue fits the window. The next request admitted is unchanged;
-    # the order of the rest of the queue can differ (skipped promotions).
-    # Off by default: it changes when PrefixAwareScheduler scores warmth (and
-    # so the queue order behind the next pick), and only Qwen3.8 has measured
-    # it. TODO(DRZDONG): default once a second PrefixAwareScheduler user shows
-    # no p90 E2EL regression; then the field is removed.
-    # Graph-neutral: only the engine core's scheduler reads it, and the
-    # scheduler picks among the same compiled shapes, so no traced program
-    # changes.
+    # PrefixAwareScheduler skips warmth scoring when no seat is free and the queue
+    # fits the window; the next request promoted is the same, the order behind it
+    # can differ. Off by default: this field has no on/off run of its own.
+    # TODO(vllm-project/vllm#72881, the same skip upstream): default after a
+    # same-rig A/B, then remove. Graph-neutral: only the scheduler reads it.
     paw_skip_full: bool = dataclasses.field(default=False, metadata=GRAPH_NEUTRAL)
 
     def __post_init__(self) -> None:

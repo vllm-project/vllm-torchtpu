@@ -40,6 +40,8 @@ from vllm.v1.core.sched.request_queue import (
 )
 from vllm.v1.request import Request
 
+from vllm_torchtpu import model_features
+
 logger = init_logger("vllm." + __name__)
 
 _LOG_EVERY = 1000
@@ -49,17 +51,8 @@ _TIER_PREEMPTED = 1
 _TIER_NORMAL = 2
 
 
-def _paw_skip_full() -> bool:
-    """Whether a model directory turned on ``SharedFeatures.paw_skip_full``."""
-    from vllm_torchtpu import model_features
-
-    return model_features.current().paw_skip_full
-
-
 class PrefixAwareScheduler(AsyncScheduler):
     """Admit ready requests prioritizing fewest uncached prompt tokens."""
-
-    _paw_skip_full = False
 
     #: Lookahead window of ready requests to evaluate for cached prefix length.
     WINDOW = 64
@@ -70,7 +63,7 @@ class PrefixAwareScheduler(AsyncScheduler):
         self._paw_cold_tokens = 0
         self._paw_prompt_tokens = 0
         self._paw_scoring_broken = False
-        self._paw_skip_full = _paw_skip_full()
+        self._paw_skip_full = model_features.current().paw_skip_full
 
         logger.info("PrefixAwareScheduler ACTIVE (window=%d)", self.WINDOW)
 

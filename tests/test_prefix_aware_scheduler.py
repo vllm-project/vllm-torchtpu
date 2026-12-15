@@ -16,7 +16,6 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from model_features_test_utils import turn_on
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 
@@ -72,6 +71,7 @@ def _make_scheduler(
     s._paw_cold_tokens = 0
     s._paw_prompt_tokens = 0
     s._paw_scoring_broken = False
+    s._paw_skip_full = False
 
     coordinator = MagicMock()
 
@@ -243,7 +243,8 @@ def test_coordinator_failure_falls_back_to_fcfs():
 
 def test_skip_full_skips_scoring_only_when_no_seat_is_free():
     reqs = [_make_request("cold", 1000, 0.0), _make_request("warm", 1000, 1.0)]
-    s = _make_scheduler(reqs, {"warm": 900})
+    # window == len(queue): the skip still applies at the boundary.
+    s = _make_scheduler(reqs, {"warm": 900}, window=2)
     s._paw_skip_full = True
     s.max_num_active_reqs = 2
     s.num_waiting_for_streaming_input = 0
@@ -305,13 +306,3 @@ def test_skip_full_scores_when_the_queue_is_longer_than_the_window():
     s._promote_warmest(s.waiting)
     assert [r.request_id for r in s.waiting][0] == "warm"
     s.kv_cache_manager.coordinator.find_longest_cache_hit.assert_called()
-
-
-def test_skip_full_is_off_unless_a_model_turns_it_on(monkeypatch):
-    from vllm_torchtpu import model_features
-    from vllm_torchtpu.core import prefix_aware_scheduler
-
-    monkeypatch.setattr(model_features, "_current", model_features.SharedFeatures())
-    assert prefix_aware_scheduler._paw_skip_full() is False
-    turn_on(monkeypatch, paw_skip_full=True)
-    assert prefix_aware_scheduler._paw_skip_full() is True
