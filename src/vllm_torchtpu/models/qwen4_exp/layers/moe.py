@@ -139,9 +139,7 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
                 f"ranks in a job of {mesh.size} ranks"
             )
         remote_scatter = additional_config_bool(vllm_config, MOE_REMOTE_SCATTER_KEY)
-        if remote_scatter and (
-            ep_axis is None or tp_axis is not None or not sequence_parallel
-        ):
+        if remote_scatter and (ep_axis is None or not sequence_parallel):
             raise NotImplementedError(
                 f"qwen4_exp.moe: additional_config[{MOE_REMOTE_SCATTER_KEY!r}] "
                 "requires pure EP with sequence parallelism (--tensor-parallel-size "

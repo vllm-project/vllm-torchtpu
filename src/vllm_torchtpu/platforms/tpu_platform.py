@@ -2166,8 +2166,9 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
         )
 
 
-# Text model types whose MoE block reads `tpu_moe_remote_scatter`.
-_MOE_REMOTE_SCATTER_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
+# Text model types of Qwen4Exp, whose layers read `tpu_moe_remote_scatter` and
+# `tpu_attn_batched_rpa`.
+_QWEN4_EXP_TEXT_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
 
 
 def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
@@ -2182,16 +2183,12 @@ def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
     if vllm_config.model_config is None or envs.TPU_USE_ROUTING_MOE:
         return
     model_type = vllm_config.model_config.hf_text_config.model_type
-    if model_type not in _MOE_REMOTE_SCATTER_MODEL_TYPES:
+    if model_type not in _QWEN4_EXP_TEXT_MODEL_TYPES:
         logger.warning_once(
             "tpu_moe_remote_scatter has no effect on model_type=%s "
             "(only Qwen4Exp and TPU_USE_ROUTING_MOE use it).",
             model_type,
         )
-
-
-# Text model types whose Qwen4Exp attention layer reads `tpu_attn_batched_rpa`.
-_QWEN4_EXP_TEXT_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
 
 
 def _validate_attn_batched_rpa(vllm_config: VllmConfig) -> None:
