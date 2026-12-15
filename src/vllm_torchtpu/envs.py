@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_ENGRAM_PREP_EMBEDS: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_PREP_KERNEL: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_PALLAS_GATE: bool = True
+    TPU_DEEPSEEK_V41_ENGRAM_ROWS_KERNEL: bool = True
     TPU_DEEPSEEK_V41_IMPL: str = "v2"
     TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD: bool = False
     TPU_DEEPSEEK_V41_ENGRAM_HBM: str = "auto"
@@ -549,6 +550,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # passes; outputs can differ by one BF16 rounding step.
     "TPU_DEEPSEEK_V41_ENGRAM_PALLAS_GATE": env_bool(
         "TPU_DEEPSEEK_V41_ENGRAM_PALLAS_GATE", default=True
+    ),
+    # Unpack and dequantize host-staged Engram rows in one Pallas kernel
+    # (kernels/deepseek_v41/engram_rows.py) instead of XLA reshapes. Bitwise
+    # equal rows.
+    "TPU_DEEPSEEK_V41_ENGRAM_ROWS_KERNEL": env_bool(
+        "TPU_DEEPSEEK_V41_ENGRAM_ROWS_KERNEL", default=True
     ),
     # Deprecated aliases, resolved by the DSV41 serving-policy verifier.
     # v1 was removed; the verifier rejects it with a clear message.

@@ -24,6 +24,7 @@ from vllm.models.deepseek_v41.common.mm_preprocess import (
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.direct_call import DirectCompiled
+from vllm_torchtpu.kernels.deepseek_v41 import engram_rows
 from vllm_torchtpu.kernels.engram_hash import engram_hash, engram_prep, hash_tables
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.custom_ops.packed_suffix_op import packed_suffix
@@ -596,6 +597,44 @@ def initialize_engram_gate() -> None:
         )
         op.register_fake(lambda hidden, *_: torch.empty_like(hidden))
         _GATE_OPS[masked] = op
+    # Registered here, outside any trace, with the gate ops.
+    _staged_rows_op()
+
+
+_STAGED_ROWS_OP = None
+
+
+def _staged_rows_op():
+    """Torch op for ``engram_rows.staged_rows``: the staged words, 3 statics."""
+    global _STAGED_ROWS_OP
+    if _STAGED_ROWS_OP is None:
+        from jax.sharding import PartitionSpec as P
+        from torch_tpu._internal import pallas
+
+        from vllm_torchtpu.kernels.deepseek_v41.engram_rows import staged_rows
+        from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+            get_pallas_op_mesh,
+        )
+
+        # jax_op requires every argument named and annotated.
+        def rows(words: jax.Array, cols: int, dim: int, block: int) -> jax.Array:
+            return staged_rows(words, cols=cols, dim=dim, block=block)
+
+        op = pallas.jax_op(
+            "pallas::dsv41_engram_staged_rows",
+            rows,
+            mesh=get_pallas_op_mesh(),
+            input_partition_specs=cast(
+                tuple[tuple[str, ...], ...], (P(),) + (None,) * 3
+            ),
+        )
+        op.register_fake(
+            lambda words, cols, dim, block: words.new_empty(
+                (words.shape[0], cols * dim), dtype=torch.bfloat16
+            )
+        )
+        _STAGED_ROWS_OP = op
+    return _STAGED_ROWS_OP
 
 
 _FUSED_PREP_OP = None
@@ -1510,6 +1549,14 @@ class Engram(upstream.Engram):
         blocks = self._host_scale.shape[-1]
         raw_words_per_tok = (cols * head_dim) // 4
         scale_words_per_tok = -(-(cols * blocks) // 4)
+        block_size = self.embed_tokens.block_size
+        if (
+            envs.TPU_DEEPSEEK_V41_ENGRAM_ROWS_KERNEL
+            and self._active_raw.device.type == "tpu"
+            and engram_rows.supports(cols, head_dim, block_size, num_tokens)
+        ):
+            rows = _staged_rows_op()(self._active_raw, cols, head_dim, block_size)
+            return rows.view(num_tokens, cols, head_dim)[:local_num_tokens]
         raw_bytes = num_tokens * cols * head_dim
         scale_bytes = num_tokens * cols * blocks
         words = self._active_raw.flatten()
