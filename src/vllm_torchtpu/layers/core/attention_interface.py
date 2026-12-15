@@ -894,10 +894,6 @@ def mla_attention(
             envs.MIXED_NUM_QUERIES_PER_BLOCK or mixed_tuned.num_queries_per_block,
         )
 
-        # tpu-inference MLA kernel expects ql_nope directly in head-major
-        # (N, T, L) layout: [num_heads, num_tokens, lkv_dim]
-        q = q.transpose((1, 0, 2))
-
         results = mla_ragged_paged_attention(
             q,
             q_rope,
@@ -921,12 +917,11 @@ def mla_attention(
             v_scale=v_scale,
             use_causal_mask=use_causal_mask,
             return_lse=return_lse,
+            # q and out stay token-major (T, N, A), the layout the kernel works
+            # in, so neither is physically transposed.
+            head_major=False,
         )
         out, new_cache = results[0], results[1]
-
-        # tpu-inference kernel returns out in head-major (N, T, D) layout:
-        # [num_heads, num_tokens, head_dim]. Transpose back to (T, N, D).
-        out = out.transpose((1, 0, 2))
         if return_lse:
             return out, new_cache, results[2]
 

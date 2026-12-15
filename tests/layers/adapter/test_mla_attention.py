@@ -76,7 +76,7 @@ def test_mla_attention_interface_mixed_q_split(monkeypatch):
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("model",))
 
     expected_kernel_out = jnp.full(
-        (num_heads, num_tokens, lkv_dim), 0.5, dtype=jnp.bfloat16
+        (num_tokens, num_heads, lkv_dim), 0.5, dtype=jnp.bfloat16
     )
     expected_new_cache = cache
 
@@ -103,7 +103,8 @@ def test_mla_attention_interface_mixed_q_split(monkeypatch):
     )
     mock_mla_kernel.assert_called_once()
     args, kwargs = mock_mla_kernel.call_args
-    assert args[0].shape == (num_heads, num_tokens, lkv_dim)
+    assert args[0].shape == (num_tokens, num_heads, lkv_dim)
+    assert kwargs["head_major"] is False
     assert out.shape == (num_tokens, num_heads, lkv_dim)
     assert kwargs["num_kv_pages_per_block"][1:] == (1, 1)
     assert kwargs["num_queries_per_block"][1:] == (16, 16)

@@ -567,3 +567,77 @@ def test_return_lse_on_other_kernel_paths(kwargs, distribution) -> None:
     np.testing.assert_array_equal(np.asarray(out_lse), np.asarray(out))
     np.testing.assert_array_equal(np.asarray(updated_lse), np.asarray(updated))
     np.testing.assert_allclose(np.asarray(lse), reference, atol=1e-4, rtol=0)
+
+
+def test_token_major_layout_matches_head_major() -> None:
+    """head_major=False takes and returns (T, N, L) and computes the same values."""
+    num_q_heads = 8
+    num_seqs = 3
+    max_num_tokens = 16
+    previous_tokens = 300
+    lkv_dim = 512
+    r_dim = 64
+    padded_r_dim = 128
+    page_size = 128
+    packing = 4
+    dtype = jnp.float8_e4m3fn
+    pages_per_seq = (previous_tokens + 1 + page_size - 1) // page_size
+
+    key = jax.random.key(0)
+    k_q, k_pe, k_kv, k_kpe, k_cache = jax.random.split(key, 5)
+    ql_nope_tm = jax.random.normal(
+        k_q, (max_num_tokens, num_q_heads, lkv_dim), jnp.bfloat16
+    )
+    q_pe = jax.random.normal(k_pe, (max_num_tokens, num_q_heads, r_dim), jnp.bfloat16)
+    new_kv_c = jax.random.normal(k_kv, (max_num_tokens, lkv_dim)).astype(dtype)
+    new_k_pe = jax.random.normal(k_kpe, (max_num_tokens, r_dim)).astype(dtype)
+    cache = jax.random.normal(
+        k_cache,
+        (
+            num_seqs * pages_per_seq,
+            page_size // packing,
+            packing,
+            lkv_dim + padded_r_dim,
+        ),
+    ).astype(dtype)
+    args = (
+        jnp.full((num_seqs,), previous_tokens + 1, jnp.int32),
+        jnp.arange(num_seqs * pages_per_seq, dtype=jnp.int32),
+        jnp.arange(num_seqs + 1, dtype=jnp.int32),
+        jnp.asarray([num_seqs, num_seqs, num_seqs], jnp.int32),
+    )
+    kwargs = dict(
+        num_kv_pages_per_block=(2, 1, 1),
+        num_queries_per_block=(1, 16, 16),
+        decode_batch_size=2,
+    )
+
+    head_major_output, head_major_cache = mla_ragged_paged_attention(
+        ql_nope_tm.transpose((1, 0, 2)),
+        q_pe,
+        new_kv_c,
+        new_k_pe,
+        cache.copy(),
+        *args,
+        **kwargs,
+    )
+    token_major_output, token_major_cache = mla_ragged_paged_attention(
+        ql_nope_tm,
+        q_pe,
+        new_kv_c,
+        new_k_pe,
+        cache.copy(),
+        *args,
+        head_major=False,
+        **kwargs,
+    )
+
+    assert token_major_output.shape == (max_num_tokens, num_q_heads, lkv_dim)
+    np.testing.assert_array_equal(
+        np.asarray(token_major_output),
+        np.asarray(head_major_output.transpose((1, 0, 2))),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(token_major_cache.astype(jnp.float32)),
+        np.asarray(head_major_cache.astype(jnp.float32)),
+    )

@@ -2310,12 +2310,15 @@ def prepare_outputs(
         "p_same_dtype_as_v",
         "use_causal_mask",
         "return_lse",
+        "head_major",
         "debug_mode",
     ),
     donate_argnames=("cache_kv",),
 )
 def mla_ragged_paged_attention(
-    ql_nope: jax.Array,  # [max_num_tokens, actual_num_q_heads, actual_lkv_dim]
+    # [actual_num_q_heads, max_num_tokens, actual_lkv_dim]
+    # if head_major else [max_num_tokens, actual_num_q_heads, actual_lkv_dim]
+    ql_nope: jax.Array,
     q_pe: jax.Array,  # [max_num_tokens, actual_num_q_heads, actual_r_dim]
     new_kv_c: jax.Array,  # [max_num_tokens, actual_lkv_dim]
     new_k_pe: jax.Array,  # [max_num_tokens, actual_r_dim]
@@ -2349,17 +2352,18 @@ def mla_ragged_paged_attention(
     p_same_dtype_as_v: bool = True,
     use_causal_mask: bool = True,
     return_lse: bool = False,
+    head_major: bool = True,
     # Debug params.
     debug_mode: bool = False,
 ) -> (
     tuple[
-        jax.Array,  # [actual_num_q_heads, max_num_tokens, actual_lkv_dim]
+        jax.Array,  # attention output, laid out as ql_nope
         # [total_num_pages, page_size_per_kv_packing, kv_packing,
         #     align_to(lkv_dim, 128) + align_to(r_dim, 128)]
         jax.Array,
     ]
     | tuple[
-        jax.Array,  # [actual_num_q_heads, max_num_tokens, actual_lkv_dim]
+        jax.Array,  # attention output, laid out as ql_nope
         jax.Array,  # the updated kv cache, as above
         jax.Array,  # f32[max_num_tokens, actual_num_q_heads] log-sum-exp
     ]
@@ -2405,6 +2409,11 @@ def mla_ragged_paged_attention(
         (token, head) as f32 `[max_num_tokens, actual_num_q_heads]`, for
         merging partial attention outputs across ranks. Rows of tokens outside
         every sequence are 0.
+      head_major: if true, ql_nope and the attention output are head-major
+        `[num_q_heads, max_num_tokens, lkv_dim]` and are physically transposed
+        to and from the token-major layout the kernel works in. If false, both
+        are token-major `[max_num_tokens, num_q_heads, lkv_dim]` and no
+        transpose is done.
       debug_mode: if true, RPA does not issue any DMAs or run flash attention but
         print debug info. Need to compile with `--xla_tpu_enable_log_recorder`.
 
@@ -2432,8 +2441,15 @@ def mla_ragged_paged_attention(
     if vmem_limit_bytes is None:
         vmem_limit_bytes = pltpu.get_tpu_info().vmem_capacity_bytes
 
+    if head_major:
+        actual_num_q_heads, actual_max_num_tokens, actual_lkv_dim = ql_nope.shape
+    else:
+        actual_max_num_tokens, actual_num_q_heads, actual_lkv_dim = ql_nope.shape
+
     static_validate_inputs(
-        ql_nope,
+        jax.ShapeDtypeStruct(
+            (actual_num_q_heads, actual_max_num_tokens, actual_lkv_dim), ql_nope.dtype
+        ),
         q_pe,
         new_kv_c,
         new_k_pe,
@@ -2459,12 +2475,14 @@ def mla_ragged_paged_attention(
         debug_mode=debug_mode,
     )
 
-    actual_num_q_heads, actual_max_num_tokens, actual_lkv_dim = ql_nope.shape
-
-    ql_nope = prepare_q_nope_inputs(
-        ql_nope,
-        vmem_limit_bytes=vmem_limit_bytes,
-    )  # [max_num_tokens, num_q_heads, lkv_dim]
+    if head_major:
+        ql_nope = prepare_q_nope_inputs(
+            ql_nope,
+            vmem_limit_bytes=vmem_limit_bytes,
+        )  # [max_num_tokens, num_q_heads, lkv_dim]
+    else:
+        # T needs no padding: the q and output DMAs are clamped to the query lengths.
+        ql_nope = prepare_q_inputs(ql_nope)  # [max_num_tokens, num_q_heads, lkv_dim]
     q_pe = prepare_q_inputs(q_pe)  # [max_num_tokens, num_q_heads, r_dim]
     if not transpose_kv_cache:
         _, _, kv_packing, _ = cache_kv.shape
@@ -2801,13 +2819,18 @@ def mla_ragged_paged_attention(
         p_same_dtype_as_v=p_same_dtype_as_v,
         case=MlaCase.MIXED,
     )
-    output = prepare_outputs(
-        ql_nope,
-        actual_num_q_heads,
-        actual_max_num_tokens,
-        actual_lkv_dim,
-        vmem_limit_bytes=vmem_limit_bytes,
-    )  # [actual_num_q_heads, max_num_tokens, actual_lkv_dim]
+    if head_major:
+        output = prepare_outputs(
+            ql_nope,
+            actual_num_q_heads,
+            actual_max_num_tokens,
+            actual_lkv_dim,
+            vmem_limit_bytes=vmem_limit_bytes,
+        )  # [actual_num_q_heads, max_num_tokens, actual_lkv_dim]
+    else:
+        output = ql_nope[
+            :actual_max_num_tokens, :actual_num_q_heads, :actual_lkv_dim
+        ]  # [max_num_tokens, actual_num_q_heads, actual_lkv_dim]
 
     if not return_lse:
         return output, updated_kv
