@@ -165,6 +165,36 @@ def test_runner_hooks_only_with_a_model_plan(arch):
     make.assert_called_once_with(runner)
 
 
+@pytest.mark.usefixtures("_registries")
+@pytest.mark.parametrize("arch", _ARCHS)
+def test_a_config_without_a_plan_after_one_with_loads_core(arch):
+    """The registry is process-wide: an engine without a model plan that
+    follows one with a plan in the same process loads core's model, through
+    the config hook and the worker's setup alike."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.model import (
+        Qwen4ExpForCausalLM as TierModel,
+    )
+    from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpForCausalLM
+
+    served, plain = _config(arch, _WITH_PLAN), _config(arch, {})
+    for step in ("config", "setup"):
+        with (
+            mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config"),
+            mock.patch(f"{_EXP}.hooks.setup_runner"),
+        ):
+            MODELS_CONFIG_MAP[arch].verify_and_update_config(served)
+        assert ModelRegistry.models[arch].load_model_cls() is TierModel
+        if step == "config":
+            with mock.patch(
+                "vllm_torchtpu.models.qwen4_exp.config.TPUQwen4ExpConfig."
+                "verify_and_update_config"
+            ):
+                MODELS_CONFIG_MAP[arch].verify_and_update_config(plain)
+        else:
+            model_adapters.run_model_setup(plain)
+        assert ModelRegistry.models[arch].load_model_cls() is Qwen4ExpForCausalLM
+
+
 def test_tier_model_has_the_core_model_interfaces():
     # The config hook swaps the model class after vLLM inspected the core one
     # for the model config; only a field nothing reads may differ.
