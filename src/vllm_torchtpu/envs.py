@@ -809,10 +809,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fused TP MoE path.
     "USE_MOE_TP_DECODE_KERNEL": env_bool("USE_MOE_TP_DECODE_KERNEL"),
     # SparseCore MoE gather-reduce (combine) kernel version used by
-    # fused_moe_gmm. "v2" is the default; "v1" selects the legacy kernel and
-    # "v3" selects the destination-major prototype.
+    # fused_moe_gmm. "v2" is the default; "v1" selects the legacy kernel,
+    # "v2_bf16" emits packed BF16 output pairs directly from v2 (skipping the
+    # intermediate FP32 HBM buffer and TensorCore mask/cast pass, falling back
+    # to FP32 with a once-logged warning on unsupported dtypes or empty
+    # outputs), and "v3" selects the destination-major prototype.
     "RAGGED_GATHER_REDUCE_VERSION": env_with_choices(
-        "RAGGED_GATHER_REDUCE_VERSION", "v2", ["v1", "v2", "v3"]
+        "RAGGED_GATHER_REDUCE_VERSION", "v2", ["v1", "v2", "v2_bf16", "v3"]
     ),
     # Capture one trace per inference phase instead of one continuous trace.
     # The trace directory and iteration limits come from `profiler_config`;
