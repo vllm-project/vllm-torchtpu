@@ -17,15 +17,18 @@ With ``enable_trace_replay`` a request may carry a predetermined output
 sequence. vLLM's frontend caps ``max_tokens`` at its length and turns off EOS
 and stop strings; the runner then forces each sampled token to the trace token
 by masking every other entry of the request's logits row (a
-``chunk_processors.PlainChunkProcessor``). Logprobs still come from the
-unmasked logits, which ``_sample_plain_chunk`` takes before its processors, so
-each step returns the raw logprob of the forced token. vLLM's Model Runner V2
-does the same in ``vllm/v1/worker/gpu/sample/trace_replay.py``.
+``chunk_processors.PlainChunkProcessor``). The trace token is forced whatever
+an earlier mask left in its logit, as vLLM's Model Runner V2 overwrites the
+sampled token (``vllm/v1/worker/gpu/sample/trace_replay.py``). Logprobs still
+come from the unmasked logits, which ``_sample_plain_chunk`` takes before its
+processors, so each step returns the raw logprob of the forced token.
 
 The replay position is host state: a request samples output token
 ``num_computed_tokens + num_scheduled_tokens - num_prompt_tokens`` in a step.
 Each chunk's forced IDs are built on the host and uploaded, so no step reads
-the device. Speculative verify chunks are not supported.
+the device. Speculative verify chunks are not supported:
+``_validate_tpu_runner_features`` rejects ``enable_trace_replay`` with a
+speculative config.
 """
 
 from __future__ import annotations
@@ -39,7 +42,6 @@ import numpy as np
 import torch
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
-from vllm_torchtpu.layers.adapter.sample import thinking_budget as tb_kernels
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
@@ -76,6 +78,25 @@ def chunk_forced_ids(
 
 
 @tpu_compile
+def force_trace_rows(logits: torch.Tensor, forced_ids: torch.Tensor) -> torch.Tensor:
+    """Mask each row with ``forced_ids >= 0`` to one-hot ``0.0`` at that ID.
+
+    Only the first ``logits.shape[0]`` entries of ``forced_ids`` are used. A
+    forced row is rewritten even if its forced logit is already ``-inf``
+    (masked by the grammar, ``min_tokens`` or an earlier processor): the trace
+    always wins, as it does in ``override_top_tokens``.
+    """
+    forced_ids = forced_ids[: logits.shape[0]]
+    is_forced = (forced_ids >= 0).unsqueeze(-1)
+    safe_ids = forced_ids.clamp(min=0, max=logits.shape[-1] - 1).to(torch.int64)
+    safe_ids = safe_ids.unsqueeze(-1)
+    kept = logits.gather(-1, safe_ids)
+    masked = torch.where(is_forced, float("-inf"), logits)
+    forced_val = torch.where(is_forced, torch.zeros_like(kept), kept)
+    return masked.scatter(-1, safe_ids, forced_val)
+
+
+@tpu_compile
 def override_top_tokens(
     token_ids: torch.Tensor, forced_ids: torch.Tensor
 ) -> torch.Tensor:
@@ -102,17 +123,14 @@ class TraceReplayTracker:
     def __bool__(self) -> bool:
         return bool(self._traces)
 
-    @property
-    def requests(self) -> Mapping[str, np.ndarray]:
-        return self._traces
-
     def active_in(self, req_ids: Iterable[str]) -> bool:
         return bool(self._traces) and any(r in self._traces for r in req_ids)
 
     def update_states(self, scheduler_output: SchedulerOutput) -> None:
         """Drops finished requests and registers new ones. A trace outlives
         preemption: the replay position is recomputed from the request's
-        token counts when it resumes."""
+        token counts when it resumes. A request re-sent without a trace drops
+        the one its ID had."""
         for req_id in scheduler_output.finished_req_ids:
             self._traces.pop(req_id, None)
         for new_req in scheduler_output.scheduled_new_reqs:
@@ -120,6 +138,8 @@ class TraceReplayTracker:
             trace = None if params is None else params.trace_decode_token_ids
             if trace:
                 self._traces[new_req.req_id] = np.asarray(trace, dtype=np.int32)
+            else:
+                self._traces.pop(new_req.req_id, None)
 
     def plain_chunk(
         self,
@@ -165,7 +185,7 @@ class TraceReplayTracker:
     ) -> None:
         forced = torch.zeros(self._max_num_reqs, dtype=torch.int32).to(self._device)
         for num_reqs in num_reqs_paddings:
-            masked, _ = tb_kernels.force_logits_rows(dummy_logits_fn(num_reqs), forced)
+            masked = force_trace_rows(dummy_logits_fn(num_reqs), forced)
             to_sync = [masked]
             if precompile_top_tokens:
                 tokens = torch.zeros((num_reqs, 1), dtype=torch.int64).to(self._device)
@@ -180,8 +200,7 @@ class TraceReplayPlainChunk:
     forced_ids: torch.Tensor
 
     def apply(self, logits: torch.Tensor) -> torch.Tensor:
-        masked, _ = tb_kernels.force_logits_rows(logits, self.forced_ids)
-        return masked
+        return force_trace_rows(logits, self.forced_ids)
 
     def override_top_tokens(self, token_ids: torch.Tensor) -> torch.Tensor:
         return override_top_tokens(token_ids, self.forced_ids)

@@ -1233,11 +1233,7 @@ class TPUModelRunner(GPUModelRunner):
             ),
         )
         if self.model_config.enable_trace_replay:
-            if self.vllm_config.speculative_config is not None:
-                raise ValueError(
-                    "enable_trace_replay is not supported with speculative "
-                    "decoding on TPU; drop the speculative config."
-                )
+            # _validate_tpu_runner_features rejects a speculative config here.
             self._trace_replay = trace_replay.TraceReplayTracker(
                 max_num_reqs=self.max_num_reqs,
                 device=self.device,
@@ -8220,7 +8216,9 @@ class TPUModelRunner(GPUModelRunner):
             return
         with self._precompile_timed("trace_replay"):
             self._trace_replay.precompile(
-                num_reqs_paddings=self.num_reqs_paddings,
+                num_reqs_paddings=_rotate_precompile_sweep(
+                    self.num_reqs_paddings, "trace_replay"
+                ),
                 dummy_logits_fn=self._dummy_logits,
                 precompile_top_tokens=self._greedy_head_owner is not None,
             )
