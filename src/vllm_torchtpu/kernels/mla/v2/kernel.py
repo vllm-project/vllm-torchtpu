@@ -35,6 +35,13 @@ logger = init_logger(__name__)
 _XPOSE_N_TILE_SIZE = envs.MLA_XPOSE_N_TILE_SIZE
 
 
+# At most this many compiled copies of a decode KV block's compute, one per extent
+# (see `two_step_flash`). More extents skip more of a last block's padding but grow
+# the program: at 3072-token blocks (Mistral-Large-3 at TP16), 12 extents measured
+# within about 1 us of 6 either way, at twice the code.
+_MAX_DECODE_BLOCK_EXTENTS = 6
+
+
 def unsigned_mod(a, b):
     exponent = int(math.log2(b))
     if b == int(math.pow(2, exponent)):
@@ -618,10 +625,14 @@ def _mla_ragged_paged_attention_kernel(
         assert ql_nope.shape[0] == q_pe.shape[0]
         assert ql_nope.shape[1] == lkv_dim
         assert q_pe.shape[1] == r_dim
+        # The block's first used_sz tokens: a decode block may be computed on less
+        # than bkv_sz (see two_step_flash).
         if not transpose_kv_cache:
-            assert kv_c.shape == (bkv_sz, lkv_dim)
-            assert k_pe.shape == (bkv_sz, r_dim)
+            used_sz = kv_c.shape[0]
+            assert kv_c.shape == (used_sz, lkv_dim)
+            assert k_pe.shape == (used_sz, r_dim)
         else:
+            used_sz = bkv_sz
             assert kv_c.shape == (lkv_dim, bkv_sz)
             assert k_pe.shape == (r_dim, bkv_sz)
 
@@ -629,7 +640,7 @@ def _mla_ragged_paged_attention_kernel(
             return jnp.where(bkv_idx == 0, jnp.full_like(ref, init_val), ref[...])
 
         # Follow FlashAttention-2 forward pass.
-        if bkv_sz % 256 == 0:
+        if used_sz % 256 == 0:
             # Split QK into multiple chunks and compute them separately (256 is MXU
             # size of TPU), then concatenate the results. To make next VALU operations
             # overlap with the einsum, we have to compute the first element of output
@@ -637,7 +648,7 @@ def _mla_ragged_paged_attention_kernel(
             # It makes next VALU operations for first output are running parallel
             # with the next chunk of QK einsums MXU computations.
             s_list = []
-            for partial_idx in range(bkv_sz // 256):
+            for partial_idx in range(used_sz // 256):
                 partial_start = partial_idx * 256
                 if not transpose_kv_cache:
                     kv_c_partial = kv_c[partial_start : partial_start + 256, :]
@@ -1836,21 +1847,24 @@ def _mla_ragged_paged_attention_kernel(
         )[:, :num_q_heads].reshape(actual_bq_sz * num_q_heads, r_dim)
         return q_nope_vec, q_rope_vec
 
-    def load_bkv(batch_item_idx, bkv_sem_idx):
+    def load_bkv(batch_item_idx, bkv_sem_idx, used_sz=bkv_sz):
+        """The first used_sz tokens of the batch item's KV block."""
+        used_sz_per_kv_packing = used_sz // kv_packing
         bkv_ref = (
             bkv_x2_ref.bitcast(jnp.uint32)
-            .at[bkv_sem_idx, batch_item_idx, :bkv_sz_per_kv_packing]
-            .reshape(bkv_sz_per_kv_packing * num_sublanes_for_kv_packing, kv_dim)
+            .at[bkv_sem_idx, batch_item_idx, :used_sz_per_kv_packing]
+            .reshape(used_sz_per_kv_packing * num_sublanes_for_kv_packing, kv_dim)
         )
         bkvc_vec = pltpu.bitcast(bkv_ref[:, :nope_dim], kv_dtype).reshape(
-            bkv_sz, nope_dim
+            used_sz, nope_dim
         )
         bkpe_vec = pltpu.bitcast(bkv_ref[:, nope_dim:], kv_dtype).reshape(
-            bkv_sz, kv_dim - nope_dim
+            used_sz, kv_dim - nope_dim
         )
         return bkvc_vec, bkpe_vec
 
-    def load_transposed_bkv(batch_item_idx, bkv_sem_idx):
+    def load_transposed_bkv(batch_item_idx, bkv_sem_idx, used_sz=bkv_sz):
+        assert used_sz == bkv_sz
         bkvc_vec = bkvc_x2_ref.at[bkv_sem_idx, batch_item_idx, :, :bkv_sz][...]
         bkpe_vec = bkpe_x2_ref.at[bkv_sem_idx, batch_item_idx, :, :bkv_sz][...]
         return bkvc_vec, bkpe_vec
@@ -1995,7 +2009,7 @@ def _mla_ragged_paged_attention_kernel(
                 else:
                     load_bkv_fn = load_transposed_bkv
 
-                if two_step_flash_attention:
+                def two_step_flash(used_sz=bkv_sz):
                     debug_print("[RPA debug] two step flash attention")
                     prev_p = None
                     prev_v = None
@@ -2006,10 +2020,7 @@ def _mla_ragged_paged_attention_kernel(
                     q_block_len = q_len // q_split
                     bq_sz_for_each_split = bq_sz // q_split
                     for b in range(batch_size):
-                        bkvc, bkpe = load_bkv_fn(
-                            b,
-                            bkv_sem_idx,
-                        )
+                        bkvc, bkpe = load_bkv_fn(b, bkv_sem_idx, used_sz)
                         bq_nope_vec, bq_pe_vec = load_bq(
                             b, bq_sem_idx, actual_bq_sz=actual_bq_sz
                         )
@@ -2084,6 +2095,38 @@ def _mla_ragged_paged_attention_kernel(
                         bkv_idx,
                         prev_acc,
                     )
+
+                if (
+                    two_step_flash_attention
+                    and bq_sz == 1
+                    and not transpose_kv_cache
+                    and use_causal_mask
+                ):
+                    # Decode: the block is computed on only as many of its tokens as
+                    # the grid step's longest sequence reaches, rounded up to a
+                    # multiple of 256 (the QK chunk), not on all bkv_sz: a sequence's
+                    # last block is mostly padding past kv_len. The tokens skipped are
+                    # past every kv_len, which the causal mask zeroes anyway.
+                    step = 256 * unsigned_cdiv(bkv_sz, _MAX_DECODE_BLOCK_EXTENTS * 256)
+                    used_szs = [*range(step, bkv_sz, step), bkv_sz]
+                    kv_left_max = kv_len_max - bkv_idx * bkv_sz
+                    for k, used_sz in enumerate(used_szs):
+                        compute = functools.partial(two_step_flash, used_sz)
+                        if len(used_szs) == 1:
+                            compute()
+                        elif k == 0:
+                            pl.when(kv_left_max <= used_sz)(compute)
+                        elif k == len(used_szs) - 1:
+                            pl.when(kv_left_max > used_szs[k - 1])(compute)
+                        else:
+                            pl.when(
+                                jnp.logical_and(
+                                    kv_left_max > used_szs[k - 1],
+                                    kv_left_max <= used_sz,
+                                )
+                            )(compute)
+                elif two_step_flash_attention:
+                    two_step_flash()
                 else:  # One step flash attention
                     # Load bkv into vreg. There is no need to mask out invalid k/v
                     # entries, because the score of invalid Q.K^T pairs are masked

@@ -523,6 +523,34 @@ def test_return_lse_with_three_heads_and_padded_tokens() -> None:
     np.testing.assert_array_equal(np.asarray(lse)[sum(q_lens) :], 0.0)
 
 
+def test_decode_blocks_computed_to_the_longest_sequence() -> None:
+    """A decode block is computed only up to the grid step's longest sequence,
+    in 256-token steps (768-token blocks here: steps of 256, 512 and 768).
+
+    Pairs of sequences share a grid step; their kv lengths put a block in each
+    step, end one on a step boundary and cut one off mid-page, and one pair
+    spans two blocks. Every live token must count: the log-sum-exp is checked
+    against the reference.
+    """
+    previous_tokens = [99, 299, 512, 19, 255, 255, 899, 40]
+    q_lens = [1] * len(previous_tokens)
+    distribution = jnp.asarray([len(q_lens)] * 3, jnp.int32)
+    args, cache, reference = _build_ragged_case(q_lens, previous_tokens, 8, seed=3)
+    _, _, lse = mla_ragged_paged_attention(
+        *args[:4],
+        cache,
+        *args[4:],
+        distribution,
+        num_kv_pages_per_block=(48, 1, 1),
+        num_queries_per_block=(1, 16, 16),
+        decode_batch_size=2,
+        s_dtype=jnp.float32,
+        return_lse=True,
+    )
+    lse.block_until_ready()
+    np.testing.assert_allclose(np.asarray(lse), reference, atol=1e-4, rtol=0)
+
+
 @pytest.mark.parametrize(
     ("kwargs", "distribution"),
     [
