@@ -659,11 +659,6 @@ def _mla_ragged_paged_attention_kernel(
                             pltpu.bitcast(kv_c_partial, jnp.uint32),
                             kv_c_partial.dtype,
                         )
-                    else:
-                        # Bitcast trick to prevent transpose merge into
-                        # vmatpush.xpose. It enforce transpose using XLUs
-                        # (vxpose.xlu).
-                        kv_c_partial = pltpu.bitcast(kv_c_partial, kv_c_partial.dtype)
 
                 s_c_partial = jnp.einsum(
                     "nd,dm->nm",
@@ -2152,7 +2147,7 @@ def _mla_ragged_paged_attention_kernel(
     ### ------- Kernel start ------- ###
 
     @pl.when(batch_start_seq_idx == start_seq_idx)
-    def init_state():
+    def prologue():
         for i in range(3):
             sem_ids_ref[i] = 0
         for i in range(4):
@@ -2161,8 +2156,6 @@ def _mla_ragged_paged_attention_kernel(
             for i in range(6):
                 bkv_update_ids_ref[b, i] = -1
 
-    @pl.when(batch_start_seq_idx == start_seq_idx)
-    def prologue():
         start_fetch_bq(start_seq_idx, 0, 0)
         page_table_copy(start_seq_idx).start()
         page_table_copy(start_seq_idx).wait()
