@@ -20,9 +20,11 @@ startup without importing vLLM's rotary layers.
 from typing import TYPE_CHECKING
 
 from vllm_torchtpu.additional_config_flags import additional_config_bool
+from vllm_torchtpu.additional_config_sections import TPU_ROPE_IN_GRAPH_KEY as KEY
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
 
 # Compute rotary cos/sin in-graph from positions instead of indexing a
 # precomputed [max_position, rotary_dim] HBM table. Off by default.
@@ -30,9 +32,6 @@ if TYPE_CHECKING:
 # validated; remove this key together with TPU_ROPE_CACHE_TRUNCATE and
 # TPU_ROPE_CACHE_ROW_MAJOR once the DeepSeek-V4 Pallas kernels no longer read
 # the table.
-KEY = "tpu_rope_in_graph"
-
-
 def in_graph_enabled(vllm_config: "VllmConfig | None") -> bool:
     """Returns the setting; a non-bool value raises."""
     return additional_config_bool(vllm_config, KEY)

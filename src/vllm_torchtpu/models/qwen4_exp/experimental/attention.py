@@ -44,6 +44,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
 )
 
+from vllm_torchtpu.additional_config_sections import QWEN4_EXP_KEY
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
@@ -860,7 +861,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
 
         from .kernels import block_sparse_gqa_prefill as bsp
 
-        options = get_current_vllm_config().additional_config.get("qwen4_exp", {})
+        options = get_current_vllm_config().additional_config.get(QWEN4_EXP_KEY, {})
         if not bsp.bound_stab_enabled(
             plan.value("VLLM_TPU_QSA_PREFILL_BOUND_STAB"),
             options.get("qsa_prefill_bound_stab", False),

@@ -27,10 +27,10 @@ import dataclasses
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
+from vllm_torchtpu.additional_config_sections import TPU_COMPILE_KEY as SECTION
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-
-SECTION = "tpu_compile"
 
 
 @dataclass(frozen=True)

@@ -34,6 +34,8 @@ import sys
 from collections.abc import Iterator
 from typing import Any
 
+from vllm_torchtpu.additional_config_sections import QWEN4_EXP_KEY
+
 from .profiles import DEFAULT_PROFILE, PROFILES
 from .variants import DEFAULTS, VARIANTS
 
@@ -45,7 +47,7 @@ def config_overrides(vllm_config: Any) -> dict[str, Any]:
     """Plan features the served config sets through ``--additional-config``:
     ``qwen4_exp.engram_config.cpu_offload`` -> PLE_CPU_OFFLOAD (default off)."""
     additional = vllm_config.additional_config
-    qwen = additional.get("qwen4_exp", {}) if isinstance(additional, dict) else {}
+    qwen = additional.get(QWEN4_EXP_KEY, {}) if isinstance(additional, dict) else {}
     engram = qwen.get("engram_config", {}) if isinstance(qwen, dict) else {}
     return {"PLE_CPU_OFFLOAD": bool(engram.get("cpu_offload", False))}
 

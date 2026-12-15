@@ -19,31 +19,10 @@ startup.
 
 from typing import TYPE_CHECKING, Any, cast
 
+from vllm_torchtpu.additional_config_sections import DEFER_KV_CONNECTOR_INIT_KEY
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-
-# Sequence parallelism for dense tensor-parallel decoder layers (wired for
-# dense per-channel or per-tensor FP8 Gemma 4). Off by default.
-DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
-
-# Opt-in remote token-owner scatter in tokamax routing MoE
-# (`TPU_USE_ROUTING_MOE=1` with per-device tokens). Off by default.
-# TODO: Which choice is faster depends on the TPU generation. Once each
-# generation has numbers, pick the default per generation and keep this key as
-# an override.
-MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
-
-# Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.
-ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
-
-# Defer KV connector cache registration (register_kv_caches,
-# set_host_xfer_buffer_ops, register_runner) until after capture_model() and
-# post-compile heap release so connector host staging buffers do not overlap
-# with the XLA compilation host DRAM peak. On by default; setting False
-# restores eager registration in initialize_from_config(), and
-# VLLM_ELASTIC_EP_SCALE_UP_LAUNCH forces eager registration. Host-side startup
-# sequencing only, so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
-DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 
 
 def additional_config_bool(
