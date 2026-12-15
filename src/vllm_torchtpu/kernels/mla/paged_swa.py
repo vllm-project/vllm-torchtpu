@@ -131,8 +131,10 @@ def _pack_native(records, values, capacity, page_size, slots=None):
         bits = rank_sort.take_ranked(hit, words16).astype(jnp.uint32)
     else:
         real = None
-        order = jnp.argsort(local, stable=True)
-        ids = local[order]
+        # The sorted ids come out of the sort: no s32 gather of `local`.
+        ids, order = jax.lax.sort_key_val(
+            local, jnp.arange(local.size, dtype=jnp.int32)
+        )
         bits = jax.lax.bitcast_convert_type(values[order], jnp.uint16)
         bits = bits.astype(jnp.uint32)
     next_ids = jnp.concatenate((ids[1:], jnp.array([capacity], jnp.int32)))
