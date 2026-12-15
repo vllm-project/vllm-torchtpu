@@ -23,6 +23,7 @@ from einops import rearrange
 from jax.sharding import PartitionSpec
 from torch.tpu import pallas
 from vllm.config import VllmConfig
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
@@ -49,6 +50,9 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
 )
+from vllm_torchtpu.layers.adapter.custom_ops.gated_rmsnorm_fp8_op import (
+    build_gated_rmsnorm_fp8_op,
+)
 from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
     extract_mamba_step_metadata,
     get_shared_mamba_jax_op,
@@ -57,6 +61,7 @@ from vllm_torchtpu.layers.adapter.gdn_linear import (
     GdnColumnParallelLinear,
     GdnInterleavedColumnParallelLinear,
 )
+from vllm_torchtpu.layers.adapter.layernorm import TpuRMSNormGated
 from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
 from vllm_torchtpu.layers.core.gdn_attention import (
     run_jax_gdn_attention,
@@ -391,6 +396,35 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             if pcp_enabled
             else None
         )
+        self.fused_out_norm_fp8_op = (
+            self._build_fused_out_norm_fp8_op() if envs.TPU_GDN_FUSED_NORM_FP8 else None
+        )
+
+    def _build_fused_out_norm_fp8_op(self) -> Any:
+        """The gated-norm + FP8 quantization op that feeds out_proj's
+        pre-quantized matmul (TPU_GDN_FUSED_NORM_FP8); raises for a layer it
+        cannot serve."""
+        norm, out_proj = self.norm, self.out_proj
+        reason = None
+        if not isinstance(norm, TpuRMSNormGated):
+            reason = f"the output norm is {type(norm).__name__}"
+        elif not norm.norm_before_gate or norm.group_size is not None:
+            reason = "the output norm is not a per-head norm before the gate"
+        elif norm.activation not in ("swish", "silu"):
+            reason = f"the output norm gates with {norm.activation}"
+        elif not hasattr(out_proj.quant_method, "apply_prequantized"):
+            reason = f"out_proj uses {type(out_proj.quant_method).__name__}"
+        elif not out_proj.input_is_parallel or out_proj.bias is not None:
+            reason = "out_proj splits its input or has a bias"
+        elif out_proj.params_dtype != torch.bfloat16:
+            # The pre-quantized matmul returns bfloat16.
+            reason = f"out_proj returns {out_proj.params_dtype}, not bfloat16"
+        if reason is not None:
+            raise NotImplementedError(
+                f"TPU_GDN_FUSED_NORM_FP8 cannot serve {self.prefix}: {reason}."
+            )
+        out_proj.quant_method.validate_prequantized_config(out_proj)
+        return build_gated_rmsnorm_fp8_op(float(norm.eps))
 
     def _keep_qkvz_layout(self, pcp_enabled: bool) -> None:
         """Keep `in_proj_qkvz` in vLLM's [n_out, n_in] layout unless
@@ -1053,6 +1087,21 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         core_attn_out = core_attn_out.view(
             num_tokens, local_num_v_heads, self.head_v_dim
         )
+        if self.fused_out_norm_fp8_op is not None:
+            # The gate in the projection's row layout: a column slice of
+            # in_proj's output, not a head-major copy of it.
+            x_q, x_scale = self.fused_out_norm_fp8_op(
+                core_attn_out,
+                z.reshape(num_tokens, local_num_v_heads * self.head_v_dim),
+                self.norm._get_f32_weight(),
+            )
+            output = self.out_proj.quant_method.apply_prequantized(
+                self.out_proj, x_q, x_scale
+            )
+            # As TpuRowParallelLinear.forward does with no bias.
+            if self.out_proj.reduce_results and self.out_proj.tp_size > 1:
+                output = tensor_model_parallel_all_reduce(output)
+            return output
         core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
         output, _ = self.out_proj(core_attn_out)
