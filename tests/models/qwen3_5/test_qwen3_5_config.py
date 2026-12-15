@@ -54,7 +54,7 @@ def registered(monkeypatch):
 @pytest.mark.parametrize(
     "architecture", ["Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeForCausalLM"]
 )
-def test_hook_runs_upstream_hook_and_turns_on_fast_compiled_call(architecture):
+def test_hook_runs_upstream_hook_and_turns_on_the_host_options(architecture):
     vllm_config = _vllm_config(architecture, {})
 
     VllmConfig.try_verify_and_update_config(vllm_config)
@@ -65,19 +65,28 @@ def test_hook_runs_upstream_hook_and_turns_on_fast_compiled_call(architecture):
     assert ("mrope_section" in rope_parameters) is (
         architecture == "Qwen3_5MoeForConditionalGeneration"
     )
-    assert compile_options.get(vllm_config).fast_compiled_call is True
+    options = compile_options.get(vllm_config)
+    assert options.fast_compiled_call is True
+    assert options.lean_aot_forward is True
 
 
 @pytest.mark.usefixtures("registered")
 def test_hook_keeps_the_users_tpu_compile_values():
     vllm_config = _vllm_config(
         "Qwen3_5MoeForConditionalGeneration",
-        {compile_options.SECTION: {"fast_compiled_call": False}},
+        {
+            compile_options.SECTION: {
+                "fast_compiled_call": False,
+                "lean_aot_forward": False,
+            }
+        },
     )
 
     VllmConfig.try_verify_and_update_config(vllm_config)
 
-    assert compile_options.get(vllm_config).fast_compiled_call is False
+    options = compile_options.get(vllm_config)
+    assert options.fast_compiled_call is False
+    assert options.lean_aot_forward is False
 
 
 @pytest.mark.usefixtures("registered")

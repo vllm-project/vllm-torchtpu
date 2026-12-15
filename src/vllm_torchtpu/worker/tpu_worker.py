@@ -52,7 +52,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from vllm_torchtpu import envs, profiler_trace, utils
-from vllm_torchtpu.compilation import compile_options, helper_cache
+from vllm_torchtpu.compilation import compile_options, helper_cache, lean_forward
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
@@ -975,6 +975,9 @@ class TPUWorker(WorkerBase):
     def compile_or_warm_up_model(self) -> CompilationTimes:
         start = time.perf_counter()
         self.model_runner.capture_model()
+        if compile_options.get(self.vllm_config).lean_aot_forward:
+            replaced = lean_forward.install(self.model_runner.model)
+            logger.info("Lean AOT forward: replaced %d module forward(s)", replaced)
         compilation_time = time.perf_counter() - start
         self.compilation_config.compilation_time = compilation_time
         # torch records every compile artifact for save_cache_artifacts(), which
