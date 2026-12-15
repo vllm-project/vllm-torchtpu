@@ -47,6 +47,7 @@ def cp_lse_ag_out_rs(
     group: Any | None,
     return_lse: Literal[False] = False,
     rs_dtype: torch.dtype | None = None,
+    lses: torch.Tensor | None = None,
 ) -> torch.Tensor: ...
 
 
@@ -57,6 +58,7 @@ def cp_lse_ag_out_rs(
     group: Any | None,
     return_lse: Literal[True],
     rs_dtype: torch.dtype | None = None,
+    lses: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -66,6 +68,7 @@ def cp_lse_ag_out_rs(
     group: Any | None,
     return_lse: bool = False,
     rs_dtype: torch.dtype | None = None,
+    lses: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Mirror vllm.v1.attention.ops.dcp.cp_lse_ag_out_rs.
 
@@ -75,6 +78,9 @@ def cp_lse_ag_out_rs(
       return_lse: also return the merged LSE.
       rs_dtype: dtype the weighted terms cross the reduce-scatter in; None
         keeps f32.
+      lses: the f32 lse already gathered over the group, [world, T, H * group]
+        (`TPU_DCP_LSE_SMALL_AG`: the same bits as the all-gather below, which
+        it then skips).
 
     Returns:
       merged_output [T, H, D] in output.dtype, plus merged_lse [T, H] in f32
@@ -89,8 +95,17 @@ def cp_lse_ag_out_rs(
 
     # TODO(weiyulin): Evaluate if we need LSE and reduce to be fp32.
     lse = lse.to(torch.float32)
-    lses = group.all_gather(lse.unsqueeze(0).contiguous(), dim=0)
-    merged_lse = torch.logsumexp(lses, dim=0)
+    if lses is None:
+        gathered = group.all_gather(lse.unsqueeze(0).contiguous(), dim=0)
+    elif tuple(lses.shape) != (int(group.world_size), *lse.shape):
+        # A flat [world * T, H] would broadcast through the logsumexp below.
+        raise ValueError(
+            f"lses must be [world, *lse.shape] = "
+            f"{[int(group.world_size), *lse.shape]}, got {list(lses.shape)}"
+        )
+    else:
+        gathered = lses
+    merged_lse = torch.logsumexp(gathered, dim=0)
 
     if output.device.type == "tpu":
         # Head-major, so the reduce-scatter's leading axis is the heads and
