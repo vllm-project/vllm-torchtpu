@@ -186,6 +186,8 @@ PATCHES = (
     ),
     # API-server patches, each installed only when its
     # additional_config["tpu_frontend"] option is on (frontend_options).
+    # TODO(vllm-project/vllm#74719): Remove this patch once the pinned vLLM
+    # reuses earlier turns' token ids when it tokenizes a chat prompt.
     Patch(
         "vllm_torchtpu.frontend_options:install_tokenize_prefix_cache",
         ("platform_activation",),
