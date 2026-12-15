@@ -213,6 +213,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    TPU_SMALL_ALL_REDUCE_MAX_ROWS: int = 0
 
 
 def env_with_choices(
@@ -1375,6 +1376,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When unset, rvllm is looked up on PATH.
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
+    ),
+    # Max rows (compared against the padded compile_sizes bucket) routed to the
+    # 16-core TPU v7x Pallas small all-reduce; 0 disables it.
+    "TPU_SMALL_ALL_REDUCE_MAX_ROWS": env_nonnegative_int(
+        "TPU_SMALL_ALL_REDUCE_MAX_ROWS", 0
     ),
 }
 

@@ -31,6 +31,7 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 )
 from vllm.distributed.parallel_state import get_dp_group, get_ep_group
 
+from vllm_torchtpu.distributed import small_all_reduce_op
 from vllm_torchtpu.distributed.hier_reduce_scatter import (
     _agreed_reason,
     moe_combine_reduce_scatter,
@@ -113,6 +114,8 @@ def install_model_all_reduce(
     ranks then agree, so every rank installs or none does."""
     global _model_all_reduce
     _model_all_reduce = None
+    if small_all_reduce_op.is_enabled():
+        small_all_reduce_op.prebuild()
     # nn.Module.__getattr__ makes the overlap check fire; the protocol
     # only tests for get_model_all_reduce on the model class.
     # pyrefly: ignore[unsafe-overlap]
@@ -154,12 +157,15 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
         out = None
         if installed is not None and tuple(self.ranks) == installed.ranks:
             out = installed.impl.all_reduce(self.ranks, input_)
-        return super().all_reduce(input_) if out is None else out
+        if out is not None:
+            return out
+        return small_all_reduce_op.all_reduce_or(input_, self.ranks, super().all_reduce)
 
     def destroy(self) -> None:
         # The installed implementation holds the old engine's setup() state.
         global _model_all_reduce
         _model_all_reduce = None
+        small_all_reduce_op.reset()
         super().destroy()
 
     def dispatch_router_logits(
