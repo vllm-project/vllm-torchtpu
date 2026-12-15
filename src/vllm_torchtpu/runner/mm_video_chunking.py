@@ -43,7 +43,7 @@ import torch
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.utils import synchronize_tensors
+from vllm_torchtpu.utils import override_attribute, synchronize_tensors
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -57,9 +57,6 @@ logger = init_logger(__name__)
 # item, so chunking would not be lossless).
 _VIDEO_PIXEL_KEYS = ("pixel_values_videos",)
 _VIDEO_GRID_KEYS = ("video_grid_thw", "grid_thw")
-
-# Sentinel for "the model had no instance-level embed_multimodal attribute".
-_UNSET = object()
 
 
 def get_video_chunk_patch_size(
@@ -128,16 +125,8 @@ def chunked_video_encoding(
     def chunked_embed_multimodal(**mm_kwargs: Any) -> "MultiModalEmbeddings":
         return embed_multimodal_chunked(embed_fn, mm_kwargs, max_patches)
 
-    previous = model.__dict__.get("embed_multimodal", _UNSET)
-    model.embed_multimodal = chunked_embed_multimodal
-    try:
+    with override_attribute(model, "embed_multimodal", chunked_embed_multimodal):
         yield
-    finally:
-        if previous is _UNSET:
-            # Drop the instance attribute so the bound method is visible again.
-            model.__dict__.pop("embed_multimodal", None)
-        else:
-            model.embed_multimodal = previous
 
 
 def embed_multimodal_chunked(

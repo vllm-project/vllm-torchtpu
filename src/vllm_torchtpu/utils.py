@@ -11,10 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
 import importlib
 import os
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import wraps
 from typing import Any, NamedTuple, cast
 
@@ -244,6 +245,8 @@ class HbmReserves(NamedTuple):
                        of draft distributions q, kept from precompile on,
                        and while a step runs, one chunk's q, noise and draft
                        logits and the q a verify chunk gathers.
+      encoder_rows:    what encoder outputs held by row handles take
+                       beyond vLLM's per-item outputs (their padding).
     """
 
     kv_connector: int
@@ -253,6 +256,7 @@ class HbmReserves(NamedTuple):
     megakernel: int = 0
     draft_step: int = 0
     draft_probs: int = 0
+    encoder_rows: int = 0
 
 
 def compute_hbm_budget(devices: Any, gpu_memory_utilization: float) -> HbmBudget:
@@ -375,6 +379,24 @@ def tpu_bind_kv_cache(
 
     for layer_name, kv_cache in kv_caches.items():
         forward_context[layer_name].kv_cache = kv_cache
+
+
+_UNSET = object()
+
+
+@contextlib.contextmanager
+def override_attribute(obj: Any, name: str, value: Any) -> Iterator[None]:
+    """Shadow `obj.<name>` with `value` on the instance while the block runs,
+    then restore the instance's own value or, without one, its class's."""
+    previous = obj.__dict__.get(name, _UNSET)
+    setattr(obj, name, value)
+    try:
+        yield
+    finally:
+        if previous is _UNSET:
+            del obj.__dict__[name]
+        else:
+            setattr(obj, name, previous)
 
 
 def synchronize_device() -> None:
