@@ -281,6 +281,8 @@ def topp_mask(
 
     if _topp_kernel_applies(probs):
         threshold = _topp_kernel_threshold(probs, p)
+    elif _topp_vmem_applies(probs):
+        threshold = _topp_vmem_op(probs, p.to(torch.float32))
     else:
         threshold = _float32_bsearch(
             logits.shape[:-1], predicate, logits.device, _bf16_low_bits(probs)
@@ -346,6 +348,51 @@ def _topp_kernel_applies(probs: torch.Tensor) -> bool:
         and probs.device.type == "tpu"
         and probs.dim() == 2
         and probs.shape[-1] % CANDIDATE_BLOCK == 0
+    )
+
+
+_topp_vmem_op = None
+
+
+def arm_topp_vmem_kernel() -> bool:
+    """Register the TPU_SAMPLER_TOPP_VMEM_KERNEL op eagerly, before any
+    sampler graph traces. Returns whether it is armed."""
+    global _topp_vmem_op
+    from vllm_torchtpu import envs
+
+    if not (envs.TPU_SAMPLER_TOPP_VMEM_KERNEL and envs.TPU_SAMPLER_TOPP_BF16_COARSE):
+        return False
+    if _topp_vmem_op is not None:
+        return True
+    from torch_tpu._internal import pallas
+
+    from vllm_torchtpu.layers.adapter.sample.topp_vmem import vmem_threshold
+    from vllm_torchtpu.logger import init_logger
+
+    op = pallas.jax_op("pallas::topp_vmem_threshold", vmem_threshold)
+    op.register_fake(
+        lambda probs, p: probs.new_empty(probs.shape[:1], dtype=torch.float32)
+    )
+    _topp_vmem_op = op
+    init_logger(__name__).info(
+        "TPU_SAMPLER_TOPP_VMEM_KERNEL: bf16 top-p threshold search in one "
+        "Pallas call (XLA reduce order, same threshold)."
+    )
+    return True
+
+
+def _topp_vmem_applies(probs: torch.Tensor) -> bool:
+    """The armed TPU_SAMPLER_TOPP_VMEM_KERNEL op, on a TPU bf16
+    ``[rows, vocab]`` COARSE search whose XLA reduce order is known."""
+    if _topp_vmem_op is None:
+        return False
+    from vllm_torchtpu.layers.adapter.sample.topp_vmem import window_tiles
+
+    return (
+        probs.device.type == "tpu"
+        and probs.dim() == 2
+        and _bf16_low_bits(probs) == 16
+        and window_tiles(probs.shape[0], probs.shape[1]) is not None
     )
 
 
