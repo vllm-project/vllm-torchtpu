@@ -193,8 +193,28 @@ def rh_applies(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: in
 # Scoped VMEM the RH kernel may ask for above the byte cap (a tpu7x
 # TensorCore has 64 MiB).
 RH_EXT_VMEM_BYTES = 48 << 20
-# Mode bf16 takes TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS up to this many rows.
+# Mode bf16 takes TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS up to this many rows
+# (TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS raises it, `_rh_bf16_cap`).
 RH_EXT_BF16_MAX_ROWS = 384
+
+
+def _rh_bf16_rows() -> int:
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS in whole 8-row tiles (0: off)."""
+    return max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS, 0) // 8 * 8
+
+
+def _rh_bf16_cap() -> int:
+    """The most rows mode bf16 takes above the byte cap: RH_EXT_BF16_MAX_ROWS,
+    or TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS above it."""
+    return max(RH_EXT_BF16_MAX_ROWS, _rh_bf16_rows())
+
+
+def _rh_max_rows(rh_mode: str) -> int:
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS; in mode bf16 raised to
+    TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS (the int8 modes keep the env
+    value)."""
+    env_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0)
+    return max(env_rows, _rh_bf16_rows()) if rh_mode == "bf16" else env_rows
 # The int8 modes also take the decode buckets that are multiples of 32 but not
 # 64 rows from this many rows (288, 352, 480: 32-row scale groups), which ran
 # mode bf16 or qar_all_reduce; smaller ones (96) keep mode bf16.
@@ -205,14 +225,14 @@ def rh_extended(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: i
                 rh_mode: str) -> bool:
     """Whether [rows, hidden] is within TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS:
     modes i8 / i8rs (rows a multiple of 64, or of 32 from RH_Q_GROUP_MIN_ROWS)
-    and bf16 (at most RH_EXT_BF16_MAX_ROWS rows), VMEM within RH_EXT_VMEM_BYTES;
+    and bf16 (at most `_rh_bf16_cap` rows), VMEM within RH_EXT_VMEM_BYTES;
     it may be above the byte cap. Such buckets take the RH kernel before qar
     (TPU_TP_QAR_MIN_TOKENS)."""
     if rh_mode in rh_ar.Q_MODES:
         ok = rh_ar.q_supported(rows, RH_Q_GROUP_MIN_ROWS)
         vmem = rh_ar.q_vmem_bytes(rows, hidden, rh_mode == "i8")
     elif rh_mode == "bf16":
-        rh_max_rows = min(rh_max_rows, RH_EXT_BF16_MAX_ROWS)
+        rh_max_rows = min(rh_max_rows, _rh_bf16_cap())
         ok = True
         vmem = rh_ar.vmem_bytes(rows, hidden, rh_mode, False)
     else:
@@ -340,7 +360,8 @@ def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0),
                  rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE,
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
-                 max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0), estimate)
+                 _rh_max_rows(rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE),
+                 estimate)
 
 
 def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
@@ -873,19 +894,19 @@ def arm(hidden: int, device: torch.device) -> bool:
                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, kernel.MAX_VIEW_BYTES, rh_rows,
                 [round(r["rel"], 5) for r in seen],
             )
-            ext = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS
+            ext = _rh_max_rows(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE)
             if envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE == "bf16":
-                ext = min(ext, RH_EXT_BF16_MAX_ROWS) // 8 * 8
+                ext = min(ext, _rh_bf16_cap()) // 8 * 8
             else:
                 ext = ext // 64 * 64
             if ext > 0 and not rh_extended(ext, hidden, n, rh_rows, ext,
                                            envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE):
                 logger.warning(
                     "tp_all_reduce_rh: TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS=%d unused (needs"
-                    " mode i8/i8rs on multiples of 64 (of 32 from %d) or bf16 up to 384"
+                    " mode i8/i8rs on multiples of 64 (of 32 from %d) or bf16 up to %d"
                     " rows, VMEM <= %d B)",
                     envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, RH_Q_GROUP_MIN_ROWS,
-                    RH_EXT_VMEM_BYTES)
+                    _rh_bf16_cap(), RH_EXT_VMEM_BYTES)
             elif ext > 0:
                 seen = _gather(_qar_selftest(op, rank, n, hidden, device, ext))
                 ext_bound = 0.03 if quantized else 0.01
@@ -1347,7 +1368,7 @@ def rh_args(armed: _Armed, rows: int, hidden: int) -> dict | None:
         return None
     n = int(mesh.size)
     rh_min = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0)
-    rh_max = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0)
+    rh_max = _rh_max_rows(mode)
     if 0 < qar_min_rows <= rows and not rh_extended(rows, hidden, n, rh_min, rh_max, mode):
         return None
     if not rh_applies(rows, hidden, n, rh_min, rh_max, mode):

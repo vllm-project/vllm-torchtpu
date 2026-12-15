@@ -175,6 +175,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_RH_MODE: str = "f32"
     TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS: int = 2
     TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS: int = 0
+    TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS: int = 0
     TPU_MOE_TC_COMBINE: bool = False
     TPU_MOE_PAIR_COMBINE: bool = False
     TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: int = 0
@@ -1796,6 +1797,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 (default) = the byte cap only.
     "TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", 0
+    ),
+    # Mode bf16 of that kernel up to this many rows (a multiple of 8), above
+    # its 384-row bf16 cap and TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, VMEM
+    # within 48 MiB (512 rows of 6144: 22.5 MiB): e.g. 512 takes the 448-512
+    # row decode verify buckets (B56-B64 at K=7) off the psum fallback. Still
+    # a bf16 tree; only the summation order differs from psum, as on the
+    # buckets it takes below. 0 (default) = off (the 384-row cap).
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS": env_int(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS", 0
     ),
     # Expert-parallel MoE combine of large batches on the TensorCore
     # (kernels/megablox/tc_combine.py) instead of the SparseCore

@@ -805,7 +805,7 @@ def test_rh_extended_vmem_fallback():
     assert not par.rh_extended(320, H, N, 64, 512, "f32")
 
 
-@pytest.mark.parametrize("rows", [320, 384])
+@pytest.mark.parametrize("rows", [320, 384, 448, 512])
 def test_rh_bf16_large_rows_bits(interpret, rows):
     """bf16 in the extended range: the bf16 tree's bits."""
     parts = _random_parts(rows, H, seed=rows + 1)
@@ -866,3 +866,47 @@ def test_flag_default_off(monkeypatch):
     assert par._rh_table(None, 8) is None
     monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", raising=False)
     assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS == 0
+
+
+def test_rh_bf16_rows_knob(monkeypatch):
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS: bf16 RH takes the buckets up to
+    the knob (448-512-row verify all-reduces) instead of psum / qar, within
+    the VMEM bound; off by default; the int8 modes keep the env max rows."""
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS", raising=False)
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", "384")
+    assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS == 0
+    assert par._rh_max_rows("bf16") == 384 and par._rh_bf16_cap() == 384
+    assert not par.rh_extended(512, H, N, 64, par._rh_max_rows("bf16"), "bf16")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS", "515")  # 8-row tiles
+    assert par._rh_max_rows("bf16") == 512 and par._rh_bf16_cap() == 512
+    for rows in (448, 480, 512):
+        assert par.rh_extended(rows, H, N, 64, par._rh_max_rows("bf16"), "bf16")
+        assert par.rh_applies(rows, H, N, 64, par._rh_max_rows("bf16"), "bf16")
+    assert not par.rh_extended(520, H, N, 64, par._rh_max_rows("bf16"), "bf16")
+    assert par._rh_max_rows("i8") == 384
+    assert not par.rh_extended(512, H, N, 64, par._rh_max_rows("i8"), "i8")
+    assert par._rh_max_rows("f32") == 384
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS", "2048")  # VMEM bound
+    assert not par.rh_extended(2048, H, N, 64, par._rh_max_rows("bf16"), "bf16")
+
+
+@pytest.mark.parametrize("knob,rows,want", [(0, 448, "qar"), (0, 512, "qar"),
+                                            (512, 448, "rh"), (512, 512, "rh"),
+                                            (512, 576, "qar")])
+def test_rh_bf16_rows_knob_routing(monkeypatch, knob, rows, want):
+    """The op body routes the 448-512-row bf16 buckets to RH with the knob."""
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS", str(knob))
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", "384")
+    calls = []
+    monkeypatch.setattr(par.rh_ar, "all_reduce",
+                        lambda x, r, t, m="f32", p=1, e=False, g=None:
+                        calls.append("rh") or x)
+    monkeypatch.setattr(par.qar, "all_reduce_v2", lambda x, r, t: calls.append("qar") or x)
+    monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append("psum") or x)
+    body = par._body(N, 589824, "x", direct_rows=16, qar_min_rows=320, qar_tab=object(),
+                     rh_tab=rh.layout_table(_devices(range(N))), rh_min_rows=64,
+                     rh_mode="bf16", rh_max_rows=par._rh_max_rows("bf16"))
+    body(np.zeros((rows, H), np.float32), None)
+    assert calls == [want]
