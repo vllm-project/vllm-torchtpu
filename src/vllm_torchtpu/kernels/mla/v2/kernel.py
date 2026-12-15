@@ -412,6 +412,13 @@ def _mla_ragged_paged_attention_kernel(
         page_size_per_lane = page_size // 128
     assert nope_dim + pe_dim == align_to(kv_dim, 128)
     kv_r_dim = kv_dim - nope_dim
+    if not transpose_kv_cache:
+        # One VMEM buffer holds whole cache rows, so each page is fetched by one DMA;
+        # the nope / rope parts are lane-aligned views of it.
+        assert bkpe_x2_ref is None
+        bkv_x2_ref = bkvc_x2_ref
+        bkvc_x2_ref = bkv_x2_ref.at[:, :, :, :, pl.ds(0, nope_dim)]
+        bkpe_x2_ref = bkv_x2_ref.at[:, :, :, :, pl.ds(nope_dim, pe_dim)]
 
     max_num_seqs = kv_lens_ref.shape[0]
     num_page_indices = page_indices_ref.shape[0]
@@ -1065,28 +1072,12 @@ def _mla_ragged_paged_attention_kernel(
                                 page_indices_ref[page_idx] * page_size_per_kv_packing,
                                 sz_per_kv_packing,
                             ),
-                            ...,
-                            :nope_dim,
                         ],
-                        # [bkv_sz_per_kv_packing + 2, kv_packing, lkv_dim].
-                        bkvc_vmem_ref.at[
-                            pl.ds(i * page_size_per_kv_packing, sz_per_kv_packing)
-                        ],
-                        sem,
-                        wait,
-                    )
-                    _async_copy(
-                        reshaped_cache_hbm_ref.at[
-                            pl.ds(
-                                page_indices_ref[page_idx] * page_size_per_kv_packing,
-                                sz_per_kv_packing,
-                            ),
-                            ...,
-                            nope_dim:,
-                        ],
-                        # [bkv_sz_per_kv_packing + 2, kv_packing, r_dim].
-                        bkvpe_vmem_ref.at[
-                            pl.ds(i * page_size_per_kv_packing, sz_per_kv_packing)
+                        # [bkv_sz_per_kv_packing + 2, kv_packing, kv_dim].
+                        bkv_x2_ref.at[
+                            bkv_sem_idx,
+                            b,
+                            pl.ds(i * page_size_per_kv_packing, sz_per_kv_packing),
                         ],
                         sem,
                         wait,
@@ -1785,18 +1776,17 @@ def _mla_ragged_paged_attention_kernel(
         return q_nope_vec, q_rope_vec
 
     def load_bkv(batch_item_idx, bkv_sem_idx):
-        bkvc_ref = (
-            bkvc_x2_ref.bitcast(jnp.uint32)
+        bkv_ref = (
+            bkv_x2_ref.bitcast(jnp.uint32)
             .at[bkv_sem_idx, batch_item_idx, :bkv_sz_per_kv_packing]
-            .reshape(bkv_sz_per_kv_packing * num_sublanes_for_kv_packing, lkv_dim)
+            .reshape(bkv_sz_per_kv_packing * num_sublanes_for_kv_packing, kv_dim)
         )
-        bkvc_vec = pltpu.bitcast(bkvc_ref[...], kv_dtype).reshape(bkv_sz, lkv_dim)
-        bkpe_ref = (
-            bkpe_x2_ref.bitcast(jnp.uint32)
-            .at[bkv_sem_idx, batch_item_idx, :bkv_sz_per_kv_packing]
-            .reshape(bkv_sz_per_kv_packing * num_sublanes_for_kv_packing, r_dim)
+        bkvc_vec = pltpu.bitcast(bkv_ref[:, :nope_dim], kv_dtype).reshape(
+            bkv_sz, nope_dim
         )
-        bkpe_vec = pltpu.bitcast(bkpe_ref[...], kv_dtype).reshape(bkv_sz, r_dim)
+        bkpe_vec = pltpu.bitcast(bkv_ref[:, nope_dim:], kv_dtype).reshape(
+            bkv_sz, kv_dim - nope_dim
+        )
         return bkvc_vec, bkpe_vec
 
     def load_transposed_bkv(batch_item_idx, bkv_sem_idx):
@@ -2138,17 +2128,13 @@ def _mla_ragged_paged_attention_kernel(
         if not transpose_kv_cache:
             # Initialize bkvc_x2_ref and bkpe_x2_ref to zeros to avoid NaN issues from
             # accessing uninitialized memory. Bitcast into int32 to avoid tiling issues.
-            bkvc_x2_int32_ref = bkvc_x2_ref.bitcast(jnp.int32).reshape((2, -1, lkv_dim))
-            bkvc_zeros = jnp.zeros(bkvc_x2_int32_ref.shape[1:], jnp.int32)
-            bkpe_x2_int32_ref = bkpe_x2_ref.bitcast(jnp.int32).reshape((2, -1, r_dim))
-            bkpe_zeros = jnp.zeros(bkpe_x2_int32_ref.shape[1:], jnp.int32)
+            bkv_x2_int32_ref = bkv_x2_ref.bitcast(jnp.int32).reshape((2, -1, kv_dim))
+            bkv_zeros = jnp.zeros(bkv_x2_int32_ref.shape[1:], jnp.int32)
 
             # To pipeline VST and DMA, we divide the initialization into two steps.
-            bkvc_x2_int32_ref[0] = bkvc_zeros
-            bkpe_x2_int32_ref[0] = bkpe_zeros
+            bkv_x2_int32_ref[0] = bkv_zeros
             start_fetch_bkv(start_seq_idx, 0, 0)
-            bkvc_x2_int32_ref[1] = bkvc_zeros
-            bkpe_x2_int32_ref[1] = bkpe_zeros
+            bkv_x2_int32_ref[1] = bkv_zeros
         else:
             bkvc_zeros = jnp.zeros(bkvc_x2_ref.shape[1:], bkvc_x2_ref.dtype)
             bkpe_zeros = jnp.zeros(bkpe_x2_ref.shape[1:], bkpe_x2_ref.dtype)
@@ -2606,14 +2592,10 @@ def mla_ragged_paged_attention(
             bkv_sz_per_kv_packing = bkv_p * page_size_per_kv_packing
             bkv_buf_sz_per_kv_packing = bkv_sz_per_kv_packing + 2
             bkvc_double_buf = pltpu.VMEM(
-                (2, batch_size, bkv_buf_sz_per_kv_packing, kv_packing, lkv_dim),
+                (2, batch_size, bkv_buf_sz_per_kv_packing, kv_packing, lkv_dim + r_dim),
                 cache_kv.dtype,
             )
-
-            bkpe_double_buf = pltpu.VMEM(
-                (2, batch_size, bkv_buf_sz_per_kv_packing, kv_packing, r_dim),
-                cache_kv.dtype,
-            )
+            bkpe_double_buf = None
         else:
             bkv_sz = bkv_p * page_size
             padded_lkv_dim = unsigned_align_to(lkv_dim, 128)
