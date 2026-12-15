@@ -948,14 +948,20 @@ def _pingpong_metadata_ok() -> bool:
     return False
 
 
-def _pingpong_join(parts: list[torch.Tensor], sharded: bool) -> torch.Tensor:
+def _pingpong_join(
+    parts: list[torch.Tensor], sharded: bool, num_tokens: int, tp: int
+) -> torch.Tensor:
     """The step rows of per-microbatch shards (microbatch-major layout):
     each half all-gathered in token order; with ``sharded``, this rank's
     rows of them in the standard SP layout ([r T/TP, (r + 1) T/TP)), for a
     consumer of row shards (the same bits; one all-gather of the step rows
     more than the unsplit path, a row all-to-all would send fewer)."""
     rows = torch.cat([tensor_model_parallel_all_gather(p, 0) for p in parts])
-    return sp_o_proj.local_rows(rows) if sharded else rows
+    out = sp_o_proj.local_rows(rows) if sharded else rows
+    # The rows' count as the unsplit path's (the step's token count, or one
+    # TP block of it), not the sum of the halves' gathers: a consumer
+    # compiled with static shapes (the runner's logits selection) reads it.
+    return out.view(num_tokens // tp if sharded else num_tokens, *out.shape[1:])
 
 
 def _reduce_scatter_rows(x: torch.Tensor) -> torch.Tensor:
@@ -1279,7 +1285,8 @@ class MiniMaxM3Model(nn.Module):
         per microbatch and leave in the unsplit path's layout
         (`_pingpong_join`). Appends the aux states; returns the final hidden
         states."""
-        half = inputs_embeds.shape[0] // _PINGPONG_MICROBATCHES
+        num_tokens, tp = inputs_embeds.shape[0], self.tp_size
+        half = num_tokens // _PINGPONG_MICROBATCHES
         microbatches = [
             _PingPongBatch(
                 inputs_embeds[i * half : (i + 1) * half],
@@ -1294,13 +1301,20 @@ class MiniMaxM3Model(nn.Module):
             states = [(shard, update) for _, shard, update in out]
             if idx > 0 and idx in self.aux_hidden_state_layers:
                 aux_hidden_states.append(
-                    _pingpong_join([entry for entry, _, _ in out], sharded_aux)
+                    _pingpong_join(
+                        [entry for entry, _, _ in out], sharded_aux, num_tokens, tp
+                    )
                 )
         finals = [shard + update for shard, update in states]
         if len(self.layers) in self.aux_hidden_state_layers:
-            aux_hidden_states.append(_pingpong_join(finals, sharded_aux))
+            aux_hidden_states.append(
+                _pingpong_join(finals, sharded_aux, num_tokens, tp)
+            )
         return _pingpong_join(
-            [self.norm(final) for final in finals], self.final_rows_sharded
+            [self.norm(final) for final in finals],
+            self.final_rows_sharded,
+            num_tokens,
+            tp,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
