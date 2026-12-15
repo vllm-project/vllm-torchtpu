@@ -41,6 +41,16 @@ from typing import Any
 # platforms/tpu_platform.py, models/qwen4_exp/config.py and
 # models/qwen4_exp/model.py.
 ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
+# Defer KV connector cache registration (register_kv_caches,
+# set_host_xfer_buffer_ops, register_runner) until after capture_model() and
+# post-compile heap release so connector host staging buffers do not overlap
+# with the XLA compilation host DRAM peak. On by default; setting False
+# restores eager registration in initialize_from_config(), and
+# VLLM_ELASTIC_EP_SCALE_UP_LAUNCH forces eager registration. Host-side startup
+# sequencing only, so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+# Read with additional_config_flags.defer_kv_connector_init_enabled by
+# platforms/tpu_platform.py and worker/tpu_worker.py.
+DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 # Sequence parallelism for dense tensor-parallel decoder layers (wired for dense
 # per-channel or per-tensor FP8 Gemma 4), off by default: read with
 # additional_config_flags.additional_config_bool by platforms/tpu_platform.py and
@@ -94,6 +104,7 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
     {
         # keep-sorted start
         ATTN_BATCHED_RPA_KEY,
+        DEFER_KV_CONNECTOR_INIT_KEY,
         DENSE_SEQUENCE_PARALLEL_KEY,
         MOE_REMOTE_SCATTER_KEY,
         QWEN4_EXP_KEY,

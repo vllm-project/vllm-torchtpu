@@ -141,3 +141,30 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
     "num_speculative_tokens": 5
   }'
 ```
+
+---
+
+## 5. Grammar-as-a-Drafter (GaaD)
+
+Grammar-as-a-Drafter (GaaD) combines speculative decoding with structured outputs (JSON schemas, regex, or EBNF grammars via `xgrammar`). When a request's grammar uniquely forces the next token sequence, the scheduler plans those grammar-forced tokens directly into the request's speculative draft row alongside model-drafted tokens.
+
+Enable GaaD by passing a `"gaad"` entry in `--additional-config` together with `--speculative-config`. For example:
+
+```bash
+vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
+  --tensor-parallel-size 4 \
+  --enable-expert-parallel \
+  --speculative-config '{
+    "method": "mtp",
+    "num_speculative_tokens": 7
+  }' \
+  --additional-config '{
+    "gaad": {
+      "draft_tokens": 3
+    }
+  }'
+```
+
+- **`"gaad"`**: Enables GaaD. Must be a JSON object (empty `{}` is valid) and requires `--speculative-config`.
+- **`"draft_tokens"`** (optional integer in `[1, num_speculative_tokens]`, defaults to `num_speculative_tokens`): Maximum number of slots in each draft row filled by the model drafter. Any remaining slots up to `num_speculative_tokens` can still be filled by grammar-forced tokens, letting a wider row amortize longer forced spans without extra draft-model work.
+- **Async scheduling**: Because GaaD plans each draft row on the host from the committed grammar state after the previous step, `vllm-torchtpu` automatically disables unrequested async scheduling when GaaD is enabled. Passing `--async-scheduling` explicitly with GaaD raises an error (`NotImplementedError`); pass `--no-async-scheduling` or omit `--async-scheduling`.

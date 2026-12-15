@@ -19,16 +19,34 @@ startup.
 
 from typing import TYPE_CHECKING, Any, cast
 
+from vllm_torchtpu.additional_config_sections import DEFER_KV_CONNECTOR_INIT_KEY
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
-def additional_config_bool(vllm_config: "VllmConfig | None", key: str) -> bool:
-    """Returns `additional_config[key]` (default `False`); a non-bool raises."""
-    if vllm_config is None or vllm_config.additional_config is None:
-        return False
-    additional_config = cast("dict[str, Any]", vllm_config.additional_config)
-    value = additional_config.get(key, False)
+def additional_config_bool(
+    vllm_config: "VllmConfig | None",
+    key: str,
+    *,
+    default: bool = False,
+) -> bool:
+    """Returns `additional_config[key]` (or `default`); a non-bool raises."""
+    if vllm_config is None:
+        return default
+    extra = vllm_config.additional_config
+    # Treat None or non-dict test stubs (e.g. MagicMock) as unset.
+    if not isinstance(extra, dict):
+        return default
+    additional_config = cast("dict[str, Any]", extra)
+    value = additional_config.get(key, default)
     if not isinstance(value, bool):
         raise ValueError(f"additional_config[{key!r}] must be a bool, got {value!r}")
     return value
+
+
+def defer_kv_connector_init_enabled(vllm_config: "VllmConfig | None") -> bool:
+    """Returns whether deferred KV connector registration is enabled."""
+    return additional_config_bool(
+        vllm_config, DEFER_KV_CONNECTOR_INIT_KEY, default=True
+    )

@@ -36,15 +36,38 @@ publishes canonical `torch-tpu` or `tpu-sync` to Buildkite meta-data
 4. `TORCHTPU_NIGHTLY=1`: legacy boolean canary flag; defaults the leg to
    `torch-tpu` when none of the inputs above selects a leg.
 
+**Wheel canaries over the LKG image:** with `BASE_IMAGE_OVERRIDE=<image>`,
+`setup_docker_env.sh` layers the leg's wheel over that image instead of this
+commit's own `dev` image, so a failure points at the bumped wheel alone. It is
+meant for the qualified LKG image,
+`us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu/vllm-torchtpu-dev:lkg`,
+once `vllm-torchtpu-nightly` publishes it (pending). The build has to be of the
+commit the image was built from (its `org.opencontainers.image.revision`
+label), so the pipeline files and the image's code agree; otherwise it fails
+before building anything. A tag is pinned to its digest first, and the build is
+annotated with the pinned image. It refuses a build with no wheel leg, one that
+also sets `CI_IMAGE`, or one that asks for a vLLM other than the image's pinned
+one (`VLLM_COMMIT_HASH_OVERRIDE`). The `-prod` and `-omni` images (a
+`NIGHTLY=1` canary builds `-prod`) stay per-commit.
+
 **Migration / legacy names:** legacy canary slugs `vllm-torchtpu-integration`
 (aliased to `vllm-torchtpu-canary-vllm`, plus `CI_SUITE=integration` ->
 `vllm-canary`) and `vllm-torchtpu-torchtpu-nightly` (replaced by
 `vllm-torchtpu-canary-torchtpu` and `vllm-torchtpu-canary-tpu-sync`) remain
-supported during cut-over. `vllm-torchtpu-ci` is unchanged in this phase, and
-`.buildkite/release/ci_gate.py` continues to gate releases on
-`buildkite/vllm-torchtpu-ci` nightly statuses. `vllm-torchtpu-nightly-image`
-(`pipeline_nightly_image.yml`) runs alongside `vllm-torchtpu-release` until the
-nightly-image cut-over in `.buildkite/release/README.md` completes.
+supported during cut-over. `vllm-torchtpu-ci` is unchanged in this phase.
+`.buildkite/release/ci_gate.py` gates releases on either a passing
+`vllm-torchtpu-functional` build with a v7x nightly unit-test step plus a
+passing `vllm-torchtpu-performance` build with a v7x heavy perf step (what the
+`vllm-torchtpu-nightly` aggregator triggers), or a `NIGHTLY=1`
+`vllm-torchtpu-ci` build with both; see `.buildkite/release/README.md`. The
+gate reads each step's own GitHub status, so `vllm-torchtpu-functional` and
+`vllm-torchtpu-performance` need **Create a status for each job** turned on in
+their Buildkite GitHub settings, as `vllm-torchtpu-ci` has; without it a green
+pair fails the gate. `vllm-torchtpu-functional`, `vllm-torchtpu-performance`
+and `vllm-torchtpu-nightly` are not created in Buildkite yet.
+`vllm-torchtpu-nightly-image` (`pipeline_nightly_image.yml`) runs alongside
+`vllm-torchtpu-release` until the nightly-image cut-over in
+`.buildkite/release/README.md` completes.
 
 ## Lanes, labels, and scheduling
 
@@ -119,9 +142,8 @@ build that sets `KUBE_SHAPE_SINGLE` or `KUBE_SHAPE_MULTI` is rejected: the
 generation brings its shapes.
 
 The v6e steps do not pass yet, and they are not `soft_fail`, so a build that
-runs them is expected to fail. The `tests_omni` tests are not qualified for
-v6e's 32 GB of HBM, so the omni steps run on v7x only. No build has to set
-either extra. Use them on a manual build to see where v6e stands.
+runs them is expected to fail. No build has to set either extra. Use them on a
+manual build to see where v6e stands.
 
 These extras choose the chips for the `tests`, `integration` and `perf` lanes
 only. A build with
@@ -145,9 +167,9 @@ does. A new generation is an entry in `tpu_generations.py` (`TpuGeneration`)
 and no change to a step.
 
 The one thing a new step may need: if it can only run on v7x, give it its
-file's v7x-only `if` (`*v7x_only` or `*nightly_v7x_only`; in
-`pipeline_tests.yml`, `*pr_v7x_only` or `*nightly_v7x_only`), so v6e's upload
-leaves it out.
+file's v7x-only `if` (`*v7x_only` or `*nightly_v7x_only` in
+`pipeline_integration.yml` and `pipeline_perf.yml`), so v6e's upload leaves it
+out.
 
 The sharded steps of `pipeline_tests.yml` report to one Test Engine suite,
 `tpu-ci`, for every generation. Its `tests` plugin sets `location-prefix` to
@@ -176,11 +198,11 @@ pipeline also runs the lane, because its LKG promotion waits on two of its
 steps.
 
 A PR labeled `skip-tpu-ci` (it still needs `ready`) uploads only the `cpu` lane,
-the image build and the test wheels (skipping the `-omni` image and every TPU
-lane), so what runs is the image build, the type check, the CPU unit tests and
-the wheel build and check. The post-merge build of such a PR does the same:
-`bootstrap.py` reads the merged PR's labels from GitHub (ignoring
-`run-perf-eval` and `run-full-ci` post-merge). On a PR,
+the image build and the test wheels (skipping every TPU lane), so what runs is
+the image build, the type check, the CPU unit tests and the wheel build and
+check. The post-merge build of such a PR does the same: `bootstrap.py` reads
+the merged PR's labels from GitHub (ignoring `run-perf-eval` and `run-full-ci`
+post-merge). On a PR,
 the suite labels `skip-tpu-ci`, `run-perf-eval`, and `run-full-ci` are mutually
 exclusive (`bootstrap.py` fails the build if more than one is set; `ready` and
 `oncall-fix` are orthogonal).
@@ -249,3 +271,51 @@ Run the default CPU unit tests locally with the project's test dependencies inst
 ```bash
 JAX_PLATFORMS=cpu pytest tests/ -m "not tpu_test and not multichip and not nightly"
 ```
+
+## Diff-aware test selection
+
+On a plain PR build, `bootstrap.py` works out which of the PR TPU steps the
+change needs and can skip the rest. `scripts/select_pr_tests.py` makes the
+choice from the PR's changed files, using the rules in `ci_paths.yaml`:
+
+- `selectable_steps`: the PR TPU steps it may skip. Every other step always
+  runs.
+- An integration script listed under `integration_scripts` needs only the
+  steps that run it.
+- A docs file (`select_pr_tests.DOCS_RE`, the same pattern that makes
+  `bootstrap.py` skip CI for a docs-only change) or a path under `cpu_only`
+  needs no TPU step.
+- A test file under `tests/` needs the two PR unit-test steps that collect it
+  (`unit_tests_general_pr` and `unit_tests_multichip_pr`;
+  `test_speculative_decoding.py` maps to its own two steps). A test module
+  that other tests import from needs the full build.
+- Any other file, an empty diff, or a selector error runs every step.
+
+Skipped steps still show in the build, with a "Diff-aware selection" skip
+reason. Each selecting build writes its decision to the `diff-aware` build
+meta-data as JSON: `mode` (`on` or `shadow`, the one this build used),
+`split` (whether the 50/50 split picked it), `files` (how many changed),
+`rules` (which rules matched), `full_build_file` (the first file that needed
+every step, if any), `would_skip` (the steps the change does not need) and
+`skipped` (the steps this build skips: `would_skip` in `on` mode, none
+otherwise). Every stage's upload reads `skipped` from there. When anything
+would be skipped, the build also gets an info annotation. To see what a branch
+would skip, run `python3 .buildkite/scripts/select_pr_tests.py --base origin/main`.
+
+The `CI_DIFF_AWARE_MODE` pipeline variable picks the mode:
+
+| `CI_DIFF_AWARE_MODE` | What a PR build does |
+|---|---|
+| `split` (the default: also when unset or empty) | The 50/50 trial: an even PR number runs as `on`, an odd one (or a build with no PR number) as `shadow` |
+| `shadow` | Records what it would skip, skips nothing |
+| `on` | Skips the steps the change does not need |
+| `off` (also any value that is not a mode, with a warning) | Does not run the selector |
+
+PR builds and `/ci run` builds of the plain PR suite select. Merge-queue,
+post-merge, nightly, release and `run-full-ci` builds, any build with
+`NIGHTLY=1`, and a build that tests another vLLM commit
+(`VLLM_COMMIT_HASH_OVERRIDE`) or a canary wheel always run every step.
+Post-merge and Nightly therefore catch a change whose needed step was
+skipped. The variable is temporary: once the split has run with no misses (no
+skipped step whose change then broke Nightly or post-merge), `on` becomes the
+default and the variable is removed.

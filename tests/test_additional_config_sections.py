@@ -107,13 +107,18 @@ def test_every_known_section_has_a_reader(section, package_modules):
     assert readers, f"no module of the package reads {section!r}"
 
 
-# tpu_* strings in the code of additional_config readers that name no section.
+# Owned strings (tpu_* or a model directory's name) in the code of
+# additional_config readers that name no section.
 NOT_SECTIONS = frozenset(
     {
+        "mamba",  # __init__.py: a vLLM layer block type
         "tpu_dist",  # platforms/tpu_platform.py: the torch.distributed backend
         "tpu_helper_",  # compilation/helper_cache.py: a compiled helper's name prefix
         "tpu_helper_cache",  # compilation/helper_cache.py: a cache directory name
         "tpu_int8",  # platforms/tpu_platform.py: a quantization method
+        "tpu_mp_dp",  # distributed/tpu_mp_multihost.py: a rendezvous key prefix
+        "tpu_mp_nnodes",  # distributed/tpu_mp_multihost.py: a rendezvous key prefix
+        "tpu_pp_slices",  # distributed/pp_slices.py: a rendezvous store namespace
         "tpu_raiden_",  # distributed/utils.py: a metric name prefix
     }
 )

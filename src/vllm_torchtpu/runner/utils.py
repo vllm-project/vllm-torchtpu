@@ -28,6 +28,7 @@ from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
 from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 
 from vllm_torchtpu import envs, profiler_trace
+from vllm_torchtpu.additional_config_flags import DEFER_KV_CONNECTOR_INIT_KEY
 from vllm_torchtpu.additional_config_sections import (
     RAIDEN_RL_AUTO_H2D_KEY,
     RAIDEN_RL_BIND_IP_KEY,
@@ -87,6 +88,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         # Where compiled buckets are looked up (the TPU artifact store, see
         # TpuCompilerAdaptor._store_path), not what is compiled.
         TPU_ARTIFACT_STORE_KEY,
+        DEFER_KV_CONNECTOR_INIT_KEY,
         TPU_CPU_PINNING_KEY,
         RAIDEN_RL_AUTO_H2D_KEY,
         RAIDEN_RL_PARALLELISM_KEY,
