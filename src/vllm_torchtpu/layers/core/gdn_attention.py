@@ -33,6 +33,7 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     derive_gdn_head_geometry,
 )
 from vllm_torchtpu.kernels.gdn.v3 import wrapper as gdn_v3_wrapper
+from vllm_torchtpu.layers.core import decode_only_buckets
 from vllm_torchtpu.utils import get_mesh_shape_product
 
 _GDN_TP_AXIS_NAME = "tp"
@@ -154,6 +155,7 @@ def run_jax_gdn_attention(
         d_v=d_v,
         kernel_size=kernel_size,
         num_spec_tokens=num_spec_tokens,
+        batched_only=decode_only_buckets.is_decode_only(j_mixed_qkv.shape[0]),
     )
 
     mapped_fn = jax.shard_map(
@@ -848,6 +850,7 @@ def run_jax_gdn_attention_pooled_local(
     pool_block_tokens: int,
     recurrent_state_dtype: jax.typing.DTypeLike = jnp.float32,
     num_spec_tokens: int = 0,
+    batched_only: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
 
@@ -886,6 +889,7 @@ def run_jax_gdn_attention_pooled_local(
         num_spec_tokens=num_spec_tokens,
         prefill_ckpt_offsets=prefill_ckpt_offsets,
         prefill_ckpt_indices=prefill_ckpt_indices,
+        batched_only=batched_only,
     )
     return pool.reshape(pool_shape), output
 
@@ -1026,6 +1030,7 @@ def run_jax_gdn_attention_pooled(
         pool_block_tokens=pool_block_tokens,
         num_spec_tokens=num_spec_tokens,
         recurrent_state_dtype=recurrent_state_dtype,
+        batched_only=decode_only_buckets.is_decode_only(j_mixed_qkv.shape[0]),
     )
     mapped_fn = jax.shard_map(
         p_run_jax_gdn_attention_pooled_local,
