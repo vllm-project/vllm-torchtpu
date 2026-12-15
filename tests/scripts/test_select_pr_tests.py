@@ -158,11 +158,6 @@ class SelectPrTestsTest(unittest.TestCase):
                 ),
                 "tests/foo/test_base4.py": "TOL = 1e-3\n",
                 "tests/foo/test_user4.py": "import tests.foo.test_base4 as base\n",
-                # Imported only from tests_omni/.
-                "tests/foo/test_base5.py": "TOL = 1e-3\n",
-                "tests_omni/test_omni_user.py": (
-                    "from tests.foo.test_base5 import TOL\n"
-                ),
                 # A file that does not parse is read word by word instead.
                 "tests/foo/test_base6.py": "TOL = 1e-3\n",
                 "tests/foo/test_broken.py": "def (:\n    test_base6\n",
@@ -271,7 +266,6 @@ class SelectPrTestsTest(unittest.TestCase):
             "tests/foo/test_base2.py",
             "tests/foo/test_base3.py",
             "tests/foo/test_base4.py",
-            "tests/foo/test_base5.py",
             "tests/foo/test_base6.py",
             "tests/foo/test_base7.py",
             # Deleted, but another test still runs it by filename.
@@ -355,13 +349,50 @@ class SelectPrTestsTest(unittest.TestCase):
         self.assertEqual(on.skipped, shadow.would_skip)
         self.assertEqual(self._select(files, "off").skipped, ())
 
-        self.assertEqual(sp.parse_mode(None), "shadow")
-        self.assertEqual(sp.parse_mode(""), "shadow")
+        self.assertEqual(sp.parse_mode(None), "split")
+        self.assertEqual(sp.parse_mode(""), "split")
         self.assertEqual(sp.parse_mode(" On "), "on")
         self.assertEqual(sp.parse_mode("off"), "off")
+        self.assertEqual(sp.parse_mode("shadow"), "shadow")
+        self.assertEqual(sp.parse_mode(" Split "), "split")
         # A value that is not a mode, such as a mistyped kill switch, is off.
         for raw in ("phase1", "false", "of"):
             self.assertEqual(sp.parse_mode(raw), "off", raw)
+
+        # The 50/50 split: even PR numbers skip, odd ones (and builds with no
+        # PR number) only record.
+        for pr, half in (
+            ("42", "on"),
+            ("43", "shadow"),
+            (" 100 ", "on"),
+            (None, "shadow"),
+            ("", "shadow"),
+            ("false", "shadow"),
+            ("\u00b2", "shadow"),  # superscript 2: isdigit() but not int()
+        ):
+            self.assertEqual(sp.split_half(pr), half, pr)
+        # select() takes a resolved mode; split must go through split_half.
+        with self.assertRaises(ValueError):
+            self._select(files, "split")
+        self.assertFalse(on.split)
+        self.assertFalse(on.record()["split"])
+        split_on = sp.select(
+            files, self.config, mode="on", repo_root=self.repo.root, split=True
+        )
+        self.assertTrue(split_on.record()["split"])
+        self.assertEqual(split_on.skipped, on.skipped)
+        self.assertIn("50/50 split, on half", split_on.summary())
+        split_shadow = sp.select(
+            files, self.config, mode="shadow", repo_root=self.repo.root, split=True
+        )
+        self.assertEqual(split_shadow.skipped, ())
+        self.assertIn("50/50 split, shadow half", split_shadow.summary())
+        split_full = sp.select(
+            ["src/x.py"], self.config, mode="on", repo_root=self.repo.root, split=True
+        )
+        self.assertIn(
+            "(50/50 split, on half): every PR TPU step runs", split_full.summary()
+        )
 
     def test_record_summary_and_reasons(self) -> None:
         self.assertLessEqual(len(sp.SKIP_REASON), 70)
@@ -582,9 +613,9 @@ class SelectPrTestsTest(unittest.TestCase):
         self,
     ) -> None:
         # classify sends a changed file under tests/ only to the unit-test
-        # steps, so no other selectable step (integration, or a tests-lane
-        # step such as Omni) may run one: not in its commands or test plugin
-        # settings, the manifests they submit, or the scripts they call.
+        # steps, so no other selectable step (integration) may run one: not in
+        # its commands or test plugin settings, the manifests they submit, or
+        # the scripts they call.
         # Scripts are followed by full path (scripts/vllm/integration/...,
         # examples/...) and by name, as helpers in the same directory are
         # called (${script_dir}/<name>, $HERE/<name>). A test file is caught
