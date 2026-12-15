@@ -361,7 +361,55 @@ class TPUWorker(WorkerBase):
         self.cache_config.num_gpu_blocks = num_gpu_blocks
         self.cache_config.num_cpu_blocks = num_cpu_blocks
 
+    def _init_compile_only_device(self) -> None:
+        """Initialize a host-only worker for VLLM_TPU_COMPILE_ONLY=1.
+
+        Skips physical PJRT chip binding, slicebuilder rendezvous, and tpu_dist,
+        using a CPU gloo group and logical CPU device instead.
+        """
+        pc = self.parallel_config
+        self.profile_rank = self.rank
+        self.profile_world_size = pc.world_size
+        if not self.devices:
+            self.devices = [torch.device("cpu")]
+
+        # torch.distributed.barrier() calls torch._C._get_accelerator(), which
+        # fails on CPU-only hosts where torch_tpu has not registered
+        # PrivateUse1HooksInterface. Use a CPU tensor all_reduce on gloo instead.
+        def _cpu_gloo_barrier(group=None, async_op=False, device_ids=None):
+            t = torch.zeros(1, dtype=torch.int32)
+            return torch.distributed.all_reduce(t, group=group, async_op=async_op)
+
+        torch.distributed.barrier = _cpu_gloo_barrier  # type: ignore[assignment]
+
+        with set_current_vllm_config(self.vllm_config):
+            init_distributed_environment(
+                world_size=pc.world_size,
+                rank=self.rank,
+                local_rank=self.local_rank,
+                distributed_init_method=self.distributed_init_method,
+                backend="gloo",
+            )
+            ensure_model_parallel_initialized(
+                tensor_model_parallel_size=pc.tensor_parallel_size,
+                pipeline_model_parallel_size=pc.pipeline_parallel_size,
+                prefill_context_model_parallel_size=pc.prefill_context_parallel_size,
+                decode_context_model_parallel_size=pc.decode_context_parallel_size,
+            )
+
+        # pyrefly: ignore[bad-override-mutable-attribute]
+        self.model_runner: TPUModelRunner = self._build_model_runner()
+        logger.info(
+            "Init compile-only worker | rank=%s | world_size=%s | accelerator_type=%s",
+            self.rank,
+            pc.world_size,
+            envs.TPU_ACCELERATOR_TYPE,
+        )
+
     def init_device(self):
+        if envs.VLLM_TPU_COMPILE_ONLY:
+            self._init_compile_only_device()
+            return
         # vLLM's MultiprocExecutor passes per-engine rank/local_rank as
         # constructor args. Native vLLM DP keeps those values local to the DP
         # engine and lets init_distributed_environment() derive the global
@@ -746,6 +794,12 @@ class TPUWorker(WorkerBase):
             )
             return kv_cache_memory_bytes
 
+        if envs.VLLM_TPU_COMPILE_ONLY:
+            # _validate_compile_only_config guarantees num_gpu_blocks_override is
+            # set when kv_cache_memory_bytes is None; return a nominal positive
+            # budget without querying TPU HBM.
+            return 1 << 30
+
         profile_skipped = self._kv_cache_size_pinned()
         if profile_skipped:
             # The KV cache size is already fixed: vLLM replaces the block count
@@ -1064,6 +1118,8 @@ class TPUWorker(WorkerBase):
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         from vllm_torchtpu import patch_registry
 
+        if envs.VLLM_TPU_COMPILE_ONLY:
+            self.load_config.load_format = "dummy"
         patch_registry.apply(
             "model_load",
             model_config=self.model_config,
@@ -1111,6 +1167,9 @@ class TPUWorker(WorkerBase):
         # torch records every compile artifact for save_cache_artifacts(), which
         # vLLM never calls; drop the record so its memory can be freed.
         CacheArtifactManager.clear()
+        if envs.VLLM_TPU_COMPILE_ONLY:
+            self.model_runner.warmup_done = True
+            return CompilationTimes(language_model=compilation_time, encoder=0.0)
         # Before freeze_gc_heap(), whose collection then frees the graphs.
         _drop_traced_module_refs()
         if (
@@ -1204,7 +1263,8 @@ class TPUWorker(WorkerBase):
         # skip profile_run and cache all helper compiles in capture_model.
         helper_cache.configure_if_enabled(self.vllm_config)
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
-        ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
+        if not envs.VLLM_TPU_COMPILE_ONLY:
+            ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         self.model_runner.initialize_kv_cache(kv_cache_config)
         # Elastic EP scale-up skips compile_or_warm_up_model(), so register
         # eagerly whenever deferred init is disabled or warmup will not run.

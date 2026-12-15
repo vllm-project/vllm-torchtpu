@@ -321,7 +321,9 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
         # cuda event to synchronize use of reused CPU tensors between steps
         # when async scheduling is enabled.
         self.prepare_inputs_event: torch.Event | None = None
-        if self.use_async_scheduling:
+        from vllm_torchtpu import envs as tpu_envs
+
+        if self.use_async_scheduling and not tpu_envs.VLLM_TPU_COMPILE_ONLY:
             self.async_output_copy_stream = torch.cuda.Stream()
             # Blocking (sleep) event to avoid busy-polling the CUDA driver lock;
             # under TP contention that spin can balloon and make the rank a straggler.
@@ -470,7 +472,7 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
         self.valid_sampled_token_count_cpu: torch.Tensor | None = None
         self.draft_token_ids_cpu: torch.Tensor | None = None
         self.num_accepted_tokens_event: torch.Event | None = None
-        if self.num_spec_tokens:
+        if self.num_spec_tokens and not tpu_envs.VLLM_TPU_COMPILE_ONLY:
             self.draft_token_ids_event = torch.Event()
             self.num_accepted_tokens_event = torch.Event()
             self.draft_token_ids_copy_stream = torch.cuda.Stream()
@@ -480,15 +482,17 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
                 device="cpu",
                 pin_memory=PIN_MEMORY,
             )
-            if self.use_async_scheduling:
-                self.valid_sampled_token_count_event = torch.Event()
-                self.valid_sampled_token_count_copy_stream = torch.cuda.Stream()
-                self.valid_sampled_token_count_cpu = torch.empty(
-                    self.max_num_reqs,
-                    dtype=torch.int32,
-                    device="cpu",
-                    pin_memory=PIN_MEMORY,
-                )
+            from vllm_torchtpu import envs as tpu_envs
+
+        if self.use_async_scheduling and not tpu_envs.VLLM_TPU_COMPILE_ONLY:
+            self.valid_sampled_token_count_event = torch.Event()
+            self.valid_sampled_token_count_copy_stream = torch.cuda.Stream()
+            self.valid_sampled_token_count_cpu = torch.empty(
+                self.max_num_reqs,
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=PIN_MEMORY,
+            )
 
         # Model weight offloader
         # Make sure this is called before any get_offloader call

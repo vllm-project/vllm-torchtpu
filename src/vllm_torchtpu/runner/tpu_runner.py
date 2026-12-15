@@ -1782,6 +1782,17 @@ class TPUModelRunner(GPUModelRunner):
             )
 
     def _create_mesh_for_parallelism(self) -> Mesh:
+        if envs.VLLM_TPU_COMPILE_ONLY:
+            try:
+                from vllm_torchtpu.compilation.cpu_aot_compiler import (
+                    make_compile_only_pallas_device,
+                )
+
+                dev = make_compile_only_pallas_device(device_id=0, process_index=0)
+                return Mesh(np.asarray([dev]).reshape((1,)), axis_names=("model",))
+            except ImportError:
+                pass
+
         local_devices = list(jax.local_devices())
         if not local_devices:
             raise ValueError("No TPU devices are visible to create JAX mesh.")
@@ -4675,6 +4686,16 @@ class TPUModelRunner(GPUModelRunner):
     def _dp_num_tokens_across_dp(self, num_tokens: int) -> torch.Tensor | None:
         if not self._dp_lockstep_enabled():
             return None
+        if envs.VLLM_TPU_COMPILE_ONLY:
+            from torch._subclasses.fake_tensor import unset_fake_temporarily
+
+            with unset_fake_temporarily():
+                return torch.full(
+                    (utils.get_dp_size(self.parallel_config),),
+                    num_tokens,
+                    dtype=torch.int32,
+                    device="cpu",
+                )
         return torch.full(
             (utils.get_dp_size(self.parallel_config),),
             num_tokens,
@@ -6797,7 +6818,7 @@ class TPUModelRunner(GPUModelRunner):
         self.device_config.device = torch.device("tpu")
         self.device = self.device_config.device
         self.vllm_config.device_config = self.device_config
-        if not self.is_pooling_model:
+        if not self.is_pooling_model and not envs.VLLM_TPU_COMPILE_ONLY:
             # Allocate and seed the device RNG before any non_blocking=True H2D
             # transfer runs: THPGenerator_pynew / manual_seed block in
             # TpuMallocAndMemcpyHtoD while holding the GIL, which deadlocks if
@@ -7091,6 +7112,9 @@ class TPUModelRunner(GPUModelRunner):
         return self._megakernel.hbm_reserve_bytes(self)
 
     def _initialize_pallas_kernels(self):
+        if envs.VLLM_TPU_COMPILE_ONLY:
+            logger.info("Skipping Pallas kernel pre-init under VLLM_TPU_COMPILE_ONLY=1")
+            return
         self._initialize_attention_kernels()
         self._initialize_quantization_kernels()
 
@@ -8054,7 +8078,9 @@ class TPUModelRunner(GPUModelRunner):
 
     def _precompile_structured_decoding(self) -> None:
         with self._precompile_timed("structured_decoding"):
-            arange = self.structured_decoding_manager.structured_decode_arange
+            arange = self.structured_decoding_manager.structured_decode_arange.to(
+                self.device
+            )
             for num_reqs in _rotate_precompile_sweep(
                 self.num_reqs_paddings, "structured_decoding"
             ):
@@ -8104,6 +8130,10 @@ class TPUModelRunner(GPUModelRunner):
             else 0
         )
         verify_logits_paddings = self._verify_logits_paddings()
+        if envs.VLLM_TPU_COMPILE_ONLY:
+            for attr in ("device", "_device"):
+                if hasattr(self._thinking_budget, attr):
+                    setattr(self._thinking_budget, attr, self.device)
         with self._precompile_timed("thinking_budget"):
             self._thinking_budget.precompile(
                 num_reqs_paddings=_rotate_precompile_sweep(
