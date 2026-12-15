@@ -343,7 +343,12 @@ def _patch_expert_map_host_lookup() -> None:
         self._tpu_expert_map_version = (
             None if self._expert_map is None else self._expert_map._version
         )
-        self._tpu_expert_map_host = None if expert_map is None else expert_map.tolist()
+        if expert_map is None:
+            self._tpu_expert_map_host = None
+        elif hasattr(expert_map, "fake_mode"):
+            self._tpu_expert_map_host = list(range(expert_map.shape[0]))
+        else:
+            self._tpu_expert_map_host = expert_map.tolist()
 
     def _host_expert_map(self) -> list[int]:
         expert_map = self._expert_map

@@ -69,7 +69,34 @@ def _get_current_global_rank() -> int:
     return 0
 
 
+# Default Ironwood (TPU7x) 2x2x1 host PCI enumeration order mapping local
+# worker ranks 0..7 to global TPU device ids (see ep_mesh.py:ep_rank_order).
+_TPU7X_HOST_DEVICE_ORDER = (0, 1, 4, 5, 6, 7, 2, 3)
+
+
+def _compile_only_rank_to_device_id(rank: int) -> int:
+    """Synthesize a worker rank's TPU global device id in CPU compile-only mode."""
+    from vllm_torchtpu import envs
+
+    order_str = getattr(envs, "VLLM_TPU_DEVICE_ORDER", "") or ""
+    if order_str:
+        order = [int(x) for x in order_str.split(",") if x.strip()]
+        if order:
+            per_host = len(order)
+            return (rank // per_host) * per_host + order[rank % per_host]
+
+    tpu_type = (getattr(envs, "TPU_ACCELERATOR_TYPE", None) or "").strip().lower()
+    if tpu_type.startswith(("tpu7x", "v7x")):
+        per_host = len(_TPU7X_HOST_DEVICE_ORDER)
+        return (rank // per_host) * per_host + _TPU7X_HOST_DEVICE_ORDER[rank % per_host]
+    return int(rank)
+
+
 def _get_tpu_global_device_id() -> int:
+    from vllm_torchtpu import envs
+
+    if envs.VLLM_TPU_COMPILE_ONLY:
+        return _compile_only_rank_to_device_id(_get_current_global_rank())
     try:
         from torch_tpu._internal.distributed import tpu_distributed
 
@@ -92,6 +119,10 @@ def _get_tpu_global_device_id() -> int:
 def _collect_rank_to_device_id(
     group: Any, global_rank: int, device_id: int
 ) -> dict[int, int]:
+    from vllm_torchtpu import envs
+
+    if envs.VLLM_TPU_COMPILE_ONLY:
+        return {int(r): _compile_only_rank_to_device_id(int(r)) for r in group.ranks}
     gathered: list[tuple[int, int] | None] = [None] * int(group.world_size)
     torch.distributed.all_gather_object(
         gathered, (global_rank, device_id), group=group.cpu_group

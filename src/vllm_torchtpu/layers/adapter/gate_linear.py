@@ -24,9 +24,18 @@ from typing import cast
 
 import torch
 from torch.nn import Parameter
-from vllm.model_executor.layers.fused_moe.router.bf16x3_router_gemm_rocm import (
-    split_bf16x3,
-)
+
+try:
+    from vllm.model_executor.layers.fused_moe.router.bf16x3_router_gemm_rocm import (
+        split_bf16x3,
+    )
+except (ImportError, AssertionError):
+    try:
+        from vllm.model_executor.layers.fused_moe.router.rocm_fp32_router_gemm import (
+            split_bf16x3,
+        )
+    except (ImportError, AssertionError):
+        split_bf16x3 = None  # type: ignore[assignment]
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
@@ -76,7 +85,9 @@ class _TpuGateLinearMethod(UnquantizedLinearMethod):
             # A weight that bf16 holds exactly (a bf16 checkpoint in an fp32
             # gate) is already exact in upstream's one pass; its split would
             # add only zero terms.
-            if not torch.equal(host_weight, host_weight.bfloat16().float()):
+            if split_bf16x3 is not None and not torch.equal(
+                host_weight, host_weight.bfloat16().float()
+            ):
                 try:
                     split = split_bf16x3(host_weight)
                 except ValueError as exc:

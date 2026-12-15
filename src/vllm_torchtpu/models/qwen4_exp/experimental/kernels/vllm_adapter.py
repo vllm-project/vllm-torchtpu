@@ -51,6 +51,16 @@ def configure(**options) -> None:
 
 def current_hc_hardware() -> HcHardware | None:
     """Read layout only after worker TPU initialization; never claim a device."""
+    from vllm_torchtpu import envs as tpu_envs
+
+    if tpu_envs.VLLM_TPU_COMPILE_ONLY:
+        from vllm_torchtpu.compilation.cpu_aot_compiler import (
+            install_compile_only_tpu_info_shim,
+        )
+
+        install_compile_only_tpu_info_shim()
+        return HcHardware.from_tpu_info(pltpu.get_tpu_info())
+
     # torch_tpu registers this public module dynamically.
     if (
         not getattr(torch, "tpu", None)

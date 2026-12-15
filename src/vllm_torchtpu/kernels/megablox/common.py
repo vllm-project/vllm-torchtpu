@@ -20,11 +20,17 @@ import jax.numpy as jnp
 
 
 def is_tpu() -> bool:
-    return "TPU" in jax.devices()[0].device_kind
+    return "TPU" in tpu_kind()
 
 
 def tpu_kind() -> str:
     """Query identification string for the currently attached TPU."""
+    from vllm_torchtpu import envs
+
+    if envs.VLLM_TPU_COMPILE_ONLY:
+        from vllm_torchtpu.compilation.cpu_aot_compiler import target_tpu_device_spec
+
+        return target_tpu_device_spec()[0]
     return jax.devices()[0].device_kind
 
 

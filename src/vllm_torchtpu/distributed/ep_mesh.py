@@ -105,13 +105,26 @@ def ep_token_replica_groups(
     if cached is not None:
         return cached
 
-    gathered: list[Any] = [None] * len(ranks)
-    torch.distributed.all_gather_object(
-        gathered, (rank, replicas), group=group.cpu_group
-    )
-    if any(item is None for item in gathered):
-        raise RuntimeError("EP token replica gather returned an empty entry")
-    reported = {int(r): tuple(int(p) for p in members) for r, members in gathered}
+    from vllm_torchtpu import envs
+
+    if envs.VLLM_TPU_COMPILE_ONLY:
+        if is_sequence_parallel:
+            reported = {r: (r,) for r in ranks}
+        else:
+            tp_size = max(1, int(parallel_state.get_tp_group().world_size))
+            reported = {}
+            for i in range(0, len(ranks), tp_size):
+                chunk = ranks[i : i + tp_size]
+                for r in chunk:
+                    reported[r] = chunk
+    else:
+        gathered: list[Any] = [None] * len(ranks)
+        torch.distributed.all_gather_object(
+            gathered, (rank, replicas), group=group.cpu_group
+        )
+        if any(item is None for item in gathered):
+            raise RuntimeError("EP token replica gather returned an empty entry")
+        reported = {int(r): tuple(int(p) for p in members) for r, members in gathered}
     if set(reported) != set(ranks):
         raise RuntimeError("EP token replica gather does not cover the EP ranks")
     for r, members in reported.items():
@@ -339,6 +352,34 @@ def build_ep_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
 
     import numpy as np
     from jax.sharding import Mesh
+
+    from vllm_torchtpu import envs
+
+    if envs.VLLM_TPU_COMPILE_ONLY:
+        try:
+            from vllm_torchtpu.compilation.cpu_aot_compiler import (
+                make_compile_only_pallas_device,
+            )
+
+            pallas_devs = [
+                make_compile_only_pallas_device(device_id=int(d), process_index=idx)
+                for idx, d in enumerate(device_ids)
+            ]
+            mesh = Mesh(np.asarray(pallas_devs), axis_names=(axis_name,))
+            _MESH_CACHE[cache_key] = mesh
+            return mesh
+        except ImportError:
+            import jax
+
+            cpu_devs = jax.devices()
+            if len(cpu_devs) >= len(device_ids):
+                mesh = Mesh(
+                    np.asarray([cpu_devs[d % len(cpu_devs)] for d in device_ids]),
+                    axis_names=(axis_name,),
+                )
+                _MESH_CACHE[cache_key] = mesh
+                return mesh
+
     from torch.tpu.pallas import get_pallas_mesh
 
     if stages > 1:

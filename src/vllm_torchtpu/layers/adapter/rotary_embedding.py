@@ -115,6 +115,7 @@ def _maybe_compact_neox_rope_cache(self: RotaryEmbedding) -> None:
     if (
         cache is None
         or cache.is_meta
+        or hasattr(cache, "fake_mode")
         or cache.ndim != 2
         or cache.shape[0] == 0
         or cache.shape[1] != self.rotary_dim

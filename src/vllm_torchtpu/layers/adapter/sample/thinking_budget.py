@@ -544,7 +544,7 @@ def force_logits_rows(
     already ``-inf`` (masked out by grammar or ``min_tokens``), the row is left
     unchanged and ``did_force[row]`` is False.
     """
-    forced_ids = forced_ids[: logits.shape[0]]
+    forced_ids = forced_ids[: logits.shape[0]].to(logits.device)
     safe_ids = forced_ids.clamp(min=0, max=logits.shape[-1] - 1).to(torch.int64)
     orig_forced = logits.gather(-1, safe_ids.unsqueeze(-1))
     can_force = (forced_ids >= 0).unsqueeze(-1) & ~torch.isneginf(orig_forced)
@@ -562,7 +562,7 @@ def force_token_ids(
 
     Only the first ``token_ids.shape[0]`` entries of ``forced_ids`` are used.
     """
-    forced_ids = forced_ids[: token_ids.shape[0]]
+    forced_ids = forced_ids[: token_ids.shape[0]].to(token_ids.device)
     did_force = forced_ids >= 0
     forced_out = torch.where(did_force, forced_ids.to(token_ids.dtype), token_ids)
     return forced_out, did_force

@@ -39,11 +39,20 @@ TUNED_BLOCK_SIZES = {
 
 def get_tpu_version() -> int:
     """Returns the numeric version of the TPU, or -1 if not on TPU."""
-    kind = jax.devices()[0].device_kind
+    from vllm_torchtpu import envs
+
+    if envs.VLLM_TPU_COMPILE_ONLY:
+        from vllm_torchtpu.compilation.cpu_aot_compiler import target_tpu_device_spec
+
+        kind = target_tpu_device_spec()[0]
+    else:
+        kind = jax.devices()[0].device_kind
     if "TPU" not in kind:
         return -1
     if kind.endswith(" lite"):
         kind = kind[: -len(" lite")]
+    if kind == "TPU7x":
+        return 7
     assert kind[:-1] == "TPU v", kind
     return int(kind[-1])
 
