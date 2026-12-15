@@ -649,9 +649,21 @@ def _mla_ragged_paged_attention_kernel(
                 if not transpose_kv_cache:
                     kv_c_partial = kv_c_partial.transpose((1, 0))
 
-                    # Bitcast trick to prevent transpose merge into vmatpush.xpose.
-                    # It enforce transpose using XLUs (vxpose.xlu).
-                    kv_c_partial = pltpu.bitcast(kv_c_partial, kv_c_partial.dtype)
+                    if bq_sz == 1:
+                        # Decode: with one query row per head the MXU time is the
+                        # K weight pushes, and a transposed push costs about twice
+                        # a plain one. A round trip through u32 keeps the transpose
+                        # out of the push, so the otherwise idle XLU does it (a
+                        # same-dtype bitcast is folded away and does not).
+                        kv_c_partial = pltpu.bitcast(
+                            pltpu.bitcast(kv_c_partial, jnp.uint32),
+                            kv_c_partial.dtype,
+                        )
+                    else:
+                        # Bitcast trick to prevent transpose merge into
+                        # vmatpush.xpose. It enforce transpose using XLUs
+                        # (vxpose.xlu).
+                        kv_c_partial = pltpu.bitcast(kv_c_partial, kv_c_partial.dtype)
 
                 s_c_partial = jnp.einsum(
                     "nd,dm->nm",
