@@ -31,6 +31,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.kv_cache_compat import (
+    get_manager_cls,
     get_runner_kv_cache_entries,
     is_full_attention_entry,
 )
@@ -1046,9 +1047,11 @@ class Eagle3Proposer:
         for layer_name in sorted(draft_attn_layer_names):
             spec = kv_cache_specs.get(layer_name)
             if spec is None or not is_full_attention_entry(spec):
+                manager_cls = None if spec is None else get_manager_cls(spec)
+                kind = manager_cls.__name__ if manager_cls else type(spec).__name__
                 raise NotImplementedError(
-                    "A prefill-only MTP draft requires FullAttentionSpec for layer "
-                    f"{layer_name}, got {type(spec).__name__}"
+                    "A prefill-only MTP draft requires full attention for layer "
+                    f"{layer_name}, got {kind}"
                 )
 
     @staticmethod
