@@ -1230,6 +1230,11 @@ class TPUModelRunner(GPUModelRunner):
             min_req_size=MIN_NUM_SEQS, max_req_size=self.max_num_reqs
         )
 
+        # steady_decode_metadata: the previous chunk's reusable batch-shape
+        # products (runner/steady_decode_metadata.py). Declared before the
+        # first `_refresh_smem_request_caps`, which invalidates it.
+        self._steady_decode_cache = steady_md.SteadyDecodeMetadataCache()
+
         # Pallas SMEM-aware num_reqs caps.
         # Capacity state exists before the first refresh; subsequent refreshes
         # run after the input batch is rebuilt during KV cache initialization.
@@ -1383,10 +1388,6 @@ class TPUModelRunner(GPUModelRunner):
         # subst_extract_fused: the verified drafts the substitution program
         # gathered this chunk (execute_model, spec_step_glue.substitute_fresh_ids).
         self._subst_extract_out: torch.Tensor | None = None
-
-        # steady_decode_metadata: the previous chunk's reusable batch-shape
-        # products (runner/steady_decode_metadata.py).
-        self._steady_decode_cache = steady_md.SteadyDecodeMetadataCache()
 
         self._init_phased_profiling()
         self._stage_timing = RunnerStageTiming(profiler_rank)
@@ -10584,9 +10585,8 @@ class TPUModelRunner(GPUModelRunner):
                 self.num_reqs_most_model_len,
             )
         # steady_decode_metadata: the request caps key the cache.
-        cache = self.__dict__.get("_steady_decode_cache")
-        if cache is not None:
-            cache.invalidate()
+        if model_features.current().steady_decode_metadata:
+            self._steady_decode_cache.invalidate()
 
     def _steady_walk_margin(self) -> int:
         """Exclusive bound on how far below the host's optimistic seq_lens
