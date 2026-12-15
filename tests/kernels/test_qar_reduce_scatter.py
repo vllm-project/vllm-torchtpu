@@ -418,8 +418,9 @@ def test_op_body_passes_payload(monkeypatch):
           "TPU_MINIMAX_M3_COMBINE_RS": "0"}, "e4m3"),
         ({"TPU_MINIMAX_M3_SP_QRS": "1", "TPU_MINIMAX_M3_SP_QRS_PAYLOAD": " e4m3 ",
           "TPU_MINIMAX_M3_COMBINE_RS": "0"}, "e4m3"),
+        # The int8 ring is refused by envs (SP_QRS_PAYLOAD_CHOICES has no int8).
         ({"TPU_MINIMAX_M3_SP_QRS": "1", "TPU_MINIMAX_M3_SP_QRS_PAYLOAD": "int8",
-          "TPU_MINIMAX_M3_COMBINE_RS": "1"}, "int8"),
+          "TPU_MINIMAX_M3_COMBINE_RS": "1"}, ValueError),
         ({"TPU_MINIMAX_M3_SP_QRS": "1", "TPU_MINIMAX_M3_COMBINE_RS": "0"}, ValueError),
         ({"TPU_MINIMAX_M3_SP_QRS": "1", "TPU_MINIMAX_M3_SP_QRS_PAYLOAD": "",
           "TPU_MINIMAX_M3_COMBINE_RS": "0"}, ValueError),
