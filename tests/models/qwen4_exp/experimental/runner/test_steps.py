@@ -111,6 +111,40 @@ def test_try_forward_returns_the_megakernel_step(out):
     assert s.try_forward(s.runner, inputs) is None
 
 
+@pytest.mark.parametrize("takes_model_kwargs", [True, False])
+def test_try_forward_passes_model_kwargs_to_a_driver_that_takes_them(
+    takes_model_kwargs,
+):
+    # Qwen38SegmentDriver sets takes_model_kwargs and reads model_kwargs; a
+    # driver without the flag gets only the positional arguments.
+    s = _steps()
+    seen = []
+
+    def try_forward(runner, *args, **kwargs):
+        seen.append((args, kwargs))
+        return True, "h"
+
+    s._megakernel = SimpleNamespace(try_forward=try_forward)
+    if takes_model_kwargs:
+        s._megakernel.takes_model_kwargs = True
+    model_kwargs = {"mm_features": object()}
+    inputs = ForwardInputs(
+        input_ids="ids",
+        positions="pos",
+        inputs_embeds="embeds",
+        intermediate_tensors="it",
+        model_kwargs=model_kwargs,
+    )
+    assert s.try_forward(s.runner, inputs) == ("h", None)
+    [(args, kwargs)] = seen
+    assert args == ("ids", "pos", "embeds", "it")
+    if takes_model_kwargs:
+        assert kwargs == {"model_kwargs": model_kwargs}
+        assert kwargs["model_kwargs"] is model_kwargs
+    else:
+        assert kwargs == {}
+
+
 def test_megakernel_failures_are_fatal_unless_fallback(monkeypatch):
     s = _steps()
     assert s.warmup_failure_is_fatal(s.runner, MegakernelSetupError("x"))
