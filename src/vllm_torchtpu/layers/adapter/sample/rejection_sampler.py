@@ -264,33 +264,42 @@ class RejectionSampler:
         ranks: the rows divide evenly, no draft distribution (its rows would
         need the same split), and the full verify work runs (not the
         synthetic one-row recovery). Else no extra arguments."""
+        return self.row_split_for(
+            target_logits.shape[0], target_logits.shape[-1], draft_probs is not None
+        )
+
+    def row_split_for(
+        self, num_rows: int, vocab: int, has_draft_probs: bool
+    ) -> tuple[torch.Tensor, int] | tuple[()]:
+        """`_row_split_args` for a verify of ``num_rows`` rows of ``vocab``
+        logits, before its logits exist."""
         from vllm_torchtpu import envs
 
         split = self.verify_row_split
         if (
             split is None
-            or draft_probs is not None
-            or target_logits.shape[0] % split[1] != 0
+            or has_draft_probs
+            or num_rows % split[1] != 0
             or (self.synthetic_mode and not envs.TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER)
             # TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS: small buckets stay unsplit
             # (one row per rank is slower than the whole program). The row
             # count is the bucket's static shape, so every rank and the
             # precompile decide alike.
-            or target_logits.shape[0] < envs.TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS
+            or num_rows < envs.TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS
         ):
             return ()
         if not torch.compiler.is_compiling():
             # Compliance proof: every verify row (requests x (K + 1), the full
             # vocabulary each) is computed; only the rows are divided. Eager
             # only: int() of a traced size would specialize it.
-            rows, tp = int(target_logits.shape[0]), int(split[1])
+            rows, tp = int(num_rows), int(split[1])
             if (rows, tp) not in _ROW_SPLIT_LOGGED:
                 _ROW_SPLIT_LOGGED.add((rows, tp))
                 logger.warning(
                     "TPU_SPEC_VERIFY_ROW_SPLIT=1: %d verify rows x vocab %d "
                     "split over %d TP ranks (%d rows each, total computed rows %d)",
                     rows,
-                    int(target_logits.shape[-1]),
+                    int(vocab),
                     tp,
                     rows // tp,
                     rows,
@@ -994,9 +1003,18 @@ def _verify_rows_block(
 ) -> torch.Tensor:
     """int32 ``[rows / tp, 3]``: block ``rank``'s per-row (argmax, recovered
     token, draft probability bits), the rank-local half of
-    `_split_verify_rows`."""
-    per_rank = target_logits.shape[0] // tp
-    logits = _rank_vocab_rows(target_logits, rank, per_rank)
+    `_split_verify_rows`. ``target_logits`` holds every verify row, or only
+    block ``rank`` of them (TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS)."""
+    per_rank = draft_token_ids.shape[0] // tp
+    # The row count is the only signal (at tp 1 both reads are the same).
+    if target_logits.shape[0] == per_rank:
+        logits = target_logits
+    else:
+        torch._assert(
+            target_logits.shape[0] == draft_token_ids.shape[0],
+            "target_logits must hold every verify row or this rank's block",
+        )
+        logits = _rank_vocab_rows(target_logits, rank, per_rank)
     draft = _rank_rows(draft_token_ids, rank, per_rank)
     temps = _rank_rows(temperatures, rank, per_rank)
     row_top_k = _rank_rows(top_k, rank, per_rank)

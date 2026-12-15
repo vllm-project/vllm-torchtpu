@@ -267,6 +267,7 @@ if TYPE_CHECKING:
     TPU_SPEC_VERIFY_ROW_SPLIT: bool = False
     TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS: int = 0
     TPU_SPEC_VERIFY_ROW_SPLIT_SLICE: bool = False
+    TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS: bool = False
     TPU_SPEC_SUBST_EXTRACT_FUSION: bool = False
     TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: bool = False
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
@@ -2269,6 +2270,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the whole tensor when rows / tp is not a multiple of 8. Same values.
     "TPU_SPEC_VERIFY_ROW_SPLIT_SLICE": env_bool(
         "TPU_SPEC_VERIFY_ROW_SPLIT_SLICE", default=False
+    ),
+    # Under TPU_SAMPLER_KEYED_ROW_SPLIT, the non-greedy verify's LM head sends
+    # each rank only the logits rows its sampler reads (its block of the
+    # verify rows and the bonus rows) in one all-to-all of the vocab shards,
+    # instead of all-gathering every row and gathering the target and bonus
+    # rows from the result. Same values. Takes the unfused LM head shard, not
+    # TPU_LM_HEAD_STREAM_A2A's fused head.
+    "TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS": env_bool(
+        "TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS", default=False
     ),
     # Async spec, steady decode: when the next step's input_ids are the first
     # rows of the parked substitution source (fast token substitution's
