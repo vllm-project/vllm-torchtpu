@@ -1785,7 +1785,7 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertEqual(rec.uploads, [])
 
         # PR default: priority 6, stage 0 uploads upload_stages + build_wheels +
-        # cpu + build;
+        # cpu + build + precommit;
         # stage 1 uploads verify + integration + tests with concurrency group.
         pr = self._run_bootstrap(
             {
@@ -1816,6 +1816,7 @@ class TestBootstrapUnits(unittest.TestCase):
                 ("upload-stages:upload_stage_0:build_wheels", "1"),
                 ("upload-stages:upload_stage_0:cpu", "1"),
                 ("upload-stages:upload_stage_0:build", "1"),
+                ("upload-stages:upload_stage_0:precommit", "1"),
             ],
         )
         self.assertEqual(
@@ -1824,7 +1825,7 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertEqual(
             [u[0] for u in pr.uploads],
-            ["upload_stages", "build_wheels", "cpu", "build"],
+            ["upload_stages", "build_wheels", "cpu", "build", "precommit"],
         )
         self.assertIn(
             ":pipeline: Upload tests, integration, verify",
@@ -1839,13 +1840,15 @@ class TestBootstrapUnits(unittest.TestCase):
             "--- Determining job priority",
             "Build type: pre-merge - Priority: 6",
             "--- :pipeline: Suite pr (priority 6)",
-            "Stage 1 now: build, cpu",
+            "Stage 1 now: precommit, build, cpu",
             "Stage 2 after stage 1 passes: tests, integration, verify",
             "Uploading in reverse order (Buildkite inserts each upload right "
             "after the running step).",
             "--- :pipeline: Stage 2 is uploaded by step upload_stage_1 after a wait",
             "--- :pipeline: Uploading .buildkite/pipeline_cpu.yml with priority 6",
             "--- :pipeline: Uploading .buildkite/pipeline_build.yml with priority 6",
+            "--- :pipeline: Uploading .buildkite/pipeline_precommit.yml with "
+            "priority 6",
         ):
             self.assertIn(expected_line, pr.stdout)
         self.assertNotIn("Uploading .buildkite/pipeline_cpu.yml\n", pr.stdout)
@@ -2050,8 +2053,8 @@ class TestBootstrapUnits(unittest.TestCase):
 
     def test_orchestration_single_stage_and_skip_flows(self) -> None:
         # PR skip-tpu-ci & post-merge main webhook upload ONLY the CPU stage:
-        # ["build_wheels", "cpu", "build"].
-        for fx, prio, wprio in (
+        # ["build_wheels", "cpu", "build"], plus the precommit lane on the PR.
+        for fx, prio, wprio, lanes in (
             (
                 self._run_bootstrap(
                     {
@@ -2061,6 +2064,7 @@ class TestBootstrapUnits(unittest.TestCase):
                 ),
                 "6",
                 "pre-merge",
+                ["build_wheels", "cpu", "build", "precommit"],
             ),
             (
                 self._run_bootstrap(
@@ -2073,14 +2077,13 @@ class TestBootstrapUnits(unittest.TestCase):
                 ),
                 "11",
                 "post-merge",
+                ["build_wheels", "cpu", "build"],
             ),
         ):
             self.assertIn(("JOB_PRIORITY", prio), fx.meta)
             self.assertIn(("WORKLOAD_PRIORITY", wprio), fx.meta)
             self.assertTrue(fx.annotations[0][2].startswith("CI suite: pr+cpu-only: "))
-            self.assertEqual(
-                [u[0] for u in fx.uploads], ["build_wheels", "cpu", "build"]
-            )
+            self.assertEqual([u[0] for u in fx.uploads], lanes)
 
         # main post-merge (even when merged PR had run-full-ci / run-perf-eval)
         # runs default suite in one stage without NIGHTLY.
@@ -2313,15 +2316,19 @@ class TestBootstrapUnits(unittest.TestCase):
                 )
                 self._assert_no_fail_fast(vllm_canary.uploads)
 
-        # [skip ci] and docs-only PRs exit 0 before uploading any pipeline steps.
+        # [skip ci] exits 0 before uploading any pipeline steps; a docs-only PR
+        # uploads only the precommit lane.
         self.assertEqual(
             self._run_bootstrap({"BUILDKITE_MESSAGE": "doc [skip ci]"}).uploads, []
         )
         self.assertEqual(
-            self._run_bootstrap(
-                {"BUILDKITE_PULL_REQUEST": "42"}, files=["README.md"]
-            ).uploads,
-            [],
+            [
+                u[0]
+                for u in self._run_bootstrap(
+                    {"BUILDKITE_PULL_REQUEST": "42"}, files=["README.md"]
+                ).uploads
+            ],
+            ["precommit"],
         )
 
         # API-triggered nightly/canary builds do not skip on a docs-only HEAD commit.
@@ -2382,7 +2389,9 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertIn(("JOB_PRIORITY", "6"), pre.meta)
         self.assertTrue(pre.annotations[0][2].startswith("CI suite: pr+cpu-only: "))
-        self.assertEqual([u[0] for u in pre.uploads], ["build_wheels", "cpu", "build"])
+        self.assertEqual(
+            [u[0] for u in pre.uploads], ["build_wheels", "cpu", "build", "precommit"]
+        )
         self._assert_fails_fast(pre.uploads)
 
         # Merge queue on main: priority 11 (post-merge), ignores PR labels and
@@ -2559,18 +2568,22 @@ class TestBootstrapUnits(unittest.TestCase):
         cutover = {"CI_PR_PUSH_CPU_ONLY": "1"}
         pr = {"BUILDKITE_PULL_REQUEST": "42"}
 
-        # Before cutover nothing outside the queue runs it: PR pushes, /ci run,
-        # docs-only PRs and post-merge builds upload what they did before.
-        self.assertNotIn("precommit", lanes(self._run_bootstrap(pr)))
-        self.assertNotIn(
-            "precommit", lanes(self._run_bootstrap({**pr, "CI_RUN_TPU": "1"}))
+        # Before cutover a PR push runs it in stage 0 next to the CPU checks, so
+        # the TPU stage waits for it; a docs-only PR runs only it. Post-merge
+        # builds never run it, before or after cutover.
+        self.assertEqual(
+            lanes(self._run_bootstrap(pr)),
+            ["upload_stages", "build_wheels", "cpu", "build", "precommit"],
         )
-        self.assertEqual(self._run_bootstrap(pr, files=["README.md"]).uploads, [])
+        self.assertEqual(
+            lanes(self._run_bootstrap(pr, files=["README.md"])), ["precommit"]
+        )
         post_merge = {
             "BUILDKITE_BRANCH": "main",
             "BUILDKITE_SOURCE": "webhook",
             "BUILDKITE_MESSAGE": "fix (#7)",
         }
+        self.assertNotIn("precommit", lanes(self._run_bootstrap(post_merge)))
         self.assertNotIn(
             "precommit", lanes(self._run_bootstrap({**post_merge, **cutover}))
         )
@@ -2584,13 +2597,16 @@ class TestBootstrapUnits(unittest.TestCase):
         docs = self._run_bootstrap({**pr, **cutover}, files=["README.md"])
         self.assertEqual(lanes(docs), ["precommit"])
 
-        # /ci run puts it in stage 0, so the TPU stage waits for it too.
-        ci_run = self._run_bootstrap({**pr, **cutover, "CI_RUN_TPU": "1"})
-        self.assertEqual(
-            lanes(ci_run),
-            ["upload_stages", "build_wheels", "cpu", "build", "precommit"],
-        )
-        self.assertNotIn("precommit", lanes(self._run_next_stage(ci_run)))
+        # /ci run puts it in stage 0 before and after cutover, so the TPU stage
+        # waits for it too.
+        for env in ({}, cutover):
+            with self.subTest(env=env):
+                ci_run = self._run_bootstrap({**pr, **env, "CI_RUN_TPU": "1"})
+                self.assertEqual(
+                    lanes(ci_run),
+                    ["upload_stages", "build_wheels", "cpu", "build", "precommit"],
+                )
+                self.assertNotIn("precommit", lanes(self._run_next_stage(ci_run)))
 
         # The lane needs no image: it runs on a cpu agent with no depends_on.
         doc = yaml.safe_load(docs.uploads[0][1])
@@ -2906,8 +2922,9 @@ class TestBootstrapUnits(unittest.TestCase):
         def _normalize_lane_uploads(
             rec: _RunRecorder, stage1: _RunRecorder | None
         ) -> list[tuple[str, Any]]:
-            # The precommit lane follows the channel (queue, post-cutover PR), not
-            # the scope; test_orchestration_precommit_lane covers it.
+            # The precommit lane follows the channel (queue, PR, /ci; not
+            # post-merge), not the scope; test_orchestration_precommit_lane
+            # covers it.
             all_uploads = [
                 *(u for u in rec.uploads if u[0] not in ("upload_stages", "precommit")),
                 *(stage1.uploads if stage1 is not None else ()),

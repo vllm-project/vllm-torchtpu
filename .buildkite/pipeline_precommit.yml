@@ -14,9 +14,9 @@
 
 # The repo's static checks (.pre-commit-config.yaml) on the checkout itself: no
 # CI image, so it runs alongside the image build. bootstrap.py adds this lane to
-# merge-queue builds and, once CI_PR_PUSH_CPU_ONLY=1, to PR and /ci builds, so
-# the required Buildkite status covers what the pre-commit workflow checks and
-# no required check depends on a GitHub Actions run.
+# merge-queue, PR and /ci builds, so the required Buildkite status covers what
+# the pre-commit workflow checks and no required check depends on a GitHub
+# Actions run.
 
 steps:
   - label: ":white_check_mark: pre-commit"

@@ -355,13 +355,13 @@ class BuildContext:
         return not (self.is_pr and self.ci_pr_push_cpu_only)
 
     # Whether this build runs pre-commit itself (pipeline_precommit.yml), so the
-    # required Buildkite status covers it: always in the queue, and on PR and /ci
-    # builds after cutover. Docs-only changes still get it.
+    # required Buildkite status covers it: in the queue, on PR pushes and on /ci
+    # builds. PR pushes need it from queue stage 1 on, when the Actions pre-commit
+    # check stops being required while CI_PR_PUSH_CPU_ONLY is still 0. Docs-only
+    # changes still get it.
     @property
     def runs_precommit(self) -> bool:
-        return self.is_merge_queue or (
-            self.ci_pr_push_cpu_only and (self.is_pr or self.is_ci_command)
-        )
+        return self.is_merge_queue or self.is_pr or self.is_ci_command
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> BuildContext:
