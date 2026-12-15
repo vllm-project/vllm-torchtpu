@@ -870,13 +870,16 @@ class Qwen4ExpAdapter(RunnerSteps, ModelAdapter):
             out, _ = runner._forward_model_with_kwargs(
                 ids, positions, None, None, kwargs
             )
-            if dp_lockstep and runner.parallel_config.tensor_parallel_size > 1:
-                # Match the generic runner's idle-DP protocol. The LM head
-                # has a TP collective even when this DP has no live tokens;
-                # omitting it leaves busy DP engines waiting on their logits.
-                indices = torch.zeros(
-                    kwargs["state_slots"].shape[0], dtype=torch.int32, device=out.device
+            if dp_lockstep:
+                # The idle-DP logits call of `TPUModelRunner._dummy_run`: busy
+                # engines wait on its collectives, and its rows and CPU-built
+                # indices stay in the precompiled grid.
+                rows = (
+                    runner._dp_vocab_logits_rows()
+                    if runner._dp_vocab_logits
+                    else runner._prompt_logprob_rows_per_call(num_tokens)
                 )
+                indices = torch.zeros(rows, dtype=torch.int32).to(out.device)
                 runner.compute_selected_logits(out, indices)
             else:
                 synchronize_tensors(out)

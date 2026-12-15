@@ -168,11 +168,16 @@ def test_old_model_has_no_adapter():
     )
 
 
+@pytest.mark.parametrize("dp_vocab", [False, True])
 @pytest.mark.parametrize("tp", [1, 2])
-def test_profile_binds_state_and_uses_serving_dtypes_and_full_work(monkeypatch, tp):
+def test_profile_binds_state_and_uses_serving_dtypes_and_full_work(
+    monkeypatch, tp, dp_vocab
+):
     from contextlib import nullcontext
+    from types import MethodType
 
     from vllm_torchtpu.models.qwen4_exp.experimental import inputs
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
     # This fixture supplies native owners; the pooled scratch sizing is
     # covered by test_pooled_dummy_run_sizes_the_scratch_pool_for_the_prefix.
@@ -208,7 +213,14 @@ def test_profile_binds_state_and_uses_serving_dtypes_and_full_work(monkeypatch, 
         _dp_num_tokens_across_dp=lambda n: torch.full((8,), n, dtype=torch.int32),
         _forward_model_with_kwargs=forward,
         compute_selected_logits=logits,
+        max_num_reqs=64,
+        _dp_vocab_logits=dp_vocab,
+        _dp_step_max_reqs=20,
     )
+    # The generic runner's row rules, so the idle step's logits rows are the
+    # ones `TPUModelRunner._dummy_run` uses.
+    for name in ("_prompt_logprob_rows_per_call", "_dp_vocab_logits_rows"):
+        setattr(runner, name, MethodType(getattr(TPUModelRunner, name), runner))
     runner.model_config = NS(hf_text_config=q4exp_text_config())
     runner.cache_config = NS(block_size=128)
     adapter = Qwen4ExpAdapter(runner)
@@ -243,16 +255,17 @@ def test_profile_binds_state_and_uses_serving_dtypes_and_full_work(monkeypatch, 
     before.fill_(123)
     adapter.cache.allocate = lambda: pytest.fail("idle must not allocate/rebind cache")
     adapter.dummy_run(128, 8, dp_lockstep=True)
-    # Idle TP groups must also issue the LM-head collective before returning
-    # to DP coordination, or busy ranks cannot materialize their sample.
-    if tp > 1:
-        logits.assert_called_once()
-        hidden, indices = logits.call_args.args
-        assert hidden.shape == (128, 2560)
-        assert indices.shape == (8,) and indices.dtype == torch.int32
-        assert not indices.any()
-    else:
-        logits.assert_not_called()  # TP1 has no LM-head collective to pair.
+    # An idle DP engine issues the logits call of `TPUModelRunner._dummy_run`
+    # at any TP size: busy engines wait on its LM-head (TP) or vocab (DP)
+    # collectives. Its rows are the DP-wide bucket under vocab-parallel
+    # logits, else the precompiled prompt rows of the token bucket, not the
+    # dummy's request count (8).
+    logits.assert_called_once()
+    hidden, indices = logits.call_args.args
+    assert hidden.shape == (128, 2560)
+    rows = 32 if dp_vocab else 64  # buckets of 20 DP-wide rows / 64 tokens
+    assert indices.shape == (rows,) and indices.dtype == torch.int32
+    assert not indices.any()
     assert adapter.token_store is before
     assert (adapter.token_store == 123).all()
     kwargs = captured["model_kwargs"]
