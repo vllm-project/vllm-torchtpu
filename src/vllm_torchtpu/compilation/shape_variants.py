@@ -304,27 +304,47 @@ def input_keys(graph: fx.GraphModule) -> list[tuple] | None:
 
 
 def input_permutation(
-    theirs: Sequence[tuple] | None, mine: Sequence[tuple] | None
+    theirs_sig: Sequence[tuple],
+    theirs: Sequence[tuple] | None,
+    mine_sig: Sequence[tuple],
+    mine: Sequence[tuple] | None,
 ) -> list[int] | None:
-    """``perm`` with ``mine[perm[i]] == theirs[i]`` for every i: how to
-    reorder this trace's inputs into an earlier trace's, when both name the
-    same inputs, each once. None otherwise."""
-    if theirs is None or mine is None or len(theirs) != len(mine):
+    """``perm``: this trace's input ``perm[i]`` is the earlier trace's input
+    i. Where the strict entries agree (:func:`placeholder_entries`), the
+    input stays where it is, as the strict check takes it today (the same
+    weight may be reached by another attribute path, so another name, in
+    each trace). The inputs where they differ must be the same inputs by
+    name (:func:`input_keys`), each once, in another order. None otherwise."""
+    n = len(theirs_sig)
+    if (
+        theirs is None
+        or mine is None
+        or not (len(mine_sig) == len(theirs) == len(mine) == n)
+    ):
         return None
-    where = {key: i for i, key in enumerate(mine)}
-    if len(where) != len(mine) or len(set(theirs)) != len(theirs):
+    moved = [i for i in range(n) if theirs_sig[i] != mine_sig[i]]
+    where = {mine[j]: j for j in moved}
+    if len(where) != len(moved) or len({theirs[i] for i in moved}) != len(moved):
         return None
-    if any(key not in where for key in theirs):
-        return None
-    return [where[key] for key in theirs]
+    perm = list(range(n))
+    for i in moved:
+        if theirs[i] not in where:
+            return None
+        perm[i] = where[theirs[i]]
+    return perm
 
 
-def _moved(theirs: Sequence[tuple], mine: Sequence[tuple]) -> str:
-    """The inputs at which two keyed traces differ, by position."""
+def _moved(
+    theirs: Sequence[tuple],
+    mine: Sequence[tuple],
+    theirs_sig: Sequence[tuple],
+    mine_sig: Sequence[tuple],
+) -> str:
+    """By name, the inputs at which two traces' strict entries differ."""
     lines = [
         f"  [{i}] earlier {a} | this {b}"
-        for i, (a, b) in enumerate(zip(theirs, mine))
-        if a != b
+        for i, (a, b, x, y) in enumerate(zip(theirs, mine, theirs_sig, mine_sig))
+        if x != y
     ]
     return "\n".join(lines[:64]) or "  (none)"
 
@@ -447,19 +467,24 @@ class BucketExecutables:
         mine = input_keys(graph)
         if mine is None:
             return None, "this trace's inputs are not all named"
+        mine_sig = strict_signature(graph)
         why = "no earlier variant names the same inputs"
-        for (_, runnable, trace), theirs in zip(variants, all_keys):
-            perm = input_permutation(theirs, mine)
+        for (theirs_sig, runnable, trace), theirs in zip(variants, all_keys):
+            perm = input_permutation(theirs_sig, theirs, mine_sig, mine)
             if perm is None:
                 if theirs is not None:
-                    why = f"trace {trace} differs:\n{_moved(theirs, mine)}"
+                    why = (
+                        f"trace {trace} differs:\n"
+                        f"{_moved(theirs, mine, theirs_sig, mine_sig)}"
+                    )
                 continue
 
             def permuted(*args: Any, _run=runnable, _perm=perm) -> Any:
                 return _run(*[args[i] for i in _perm])
 
             assert theirs is not None
-            return permuted, f"trace {trace}, moved:\n{_moved(theirs, mine)}"
+            moved = _moved(theirs, mine, theirs_sig, mine_sig)
+            return permuted, f"trace {trace}, moved:\n{moved}"
         return None, why
 
     def variant_tag(

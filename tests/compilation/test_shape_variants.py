@@ -909,10 +909,16 @@ def test_strict_key_hands_over_a_bucket_with_inputs_reordered(tmp_path):
 
 
 def test_input_permutation_needs_the_same_named_inputs():
-    a, b, c = ("a", "Tensor"), ("b", "Tensor"), ("c", "Tensor")
+    def sig(*shapes):
+        return [(i, "~", "Tensor", "f32", shape, i) for i, shape in enumerate(shapes)]
+
+    a, b, c = ("a", 1), ("b", 2), ("c", 3)
     perm = shape_variants.input_permutation
-    assert perm([a, b, c], [b, c, a]) == [2, 0, 1]
-    assert perm([a, b], [a, c]) is None
-    assert perm([a, a], [a, a]) is None
-    assert perm([a, b], [a, b, c]) is None
-    assert perm(None, [a]) is None
+    # b and c moved; a in place.
+    assert perm(sig(1, 2, 3), [a, b, c], sig(1, 3, 2), [a, c, b]) == [0, 2, 1]
+    # Same entry in place under another name (another attribute path): kept.
+    assert perm(sig(1, 2), [a, b], sig(1, 2), [("a2", 1), b]) == [0, 1]
+    # A moved input that is not the same input by name.
+    assert perm(sig(1, 2), [a, b], sig(2, 1), [("x", 2), a]) is None
+    assert perm(sig(1, 2), [a, b], sig(1, 2, 3), [a, b, c]) is None
+    assert perm(sig(1), None, sig(1), [a]) is None
