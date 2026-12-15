@@ -240,10 +240,22 @@ class TestTpuCompilerCache:
     def test_tpu_hash_covers_the_quantize_scale_form(self, monkeypatch):
         """The reciprocal-scale flag changes the traced quantize graph without
         changing the config, so an executable traced with one value must not
-        be found under the other's key."""
+        be found under the other's key. Like a shared feature, the flag is a
+        factor only when on: with it off the key is the one computed without
+        the flag."""
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
         from vllm_torchtpu.kernels.quantized_matmul import util
 
+        hashed = []
+        real_dumps = tpu_compiler_module.json.dumps
+
+        def recording_dumps(obj, **kwargs):
+            hashed.append(obj)
+            return real_dumps(obj, **kwargs)
+
+        monkeypatch.setattr(
+            tpu_compiler_module, "json", SimpleNamespace(dumps=recording_dumps)
+        )
         with patch(
             "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
             return_value=[],
@@ -253,6 +265,9 @@ class TestTpuCompilerCache:
             monkeypatch.setattr(util, "RECIPROCAL_SCALE", True)
             reciprocal = compute_tpu_compilation_hash(self._config())
 
+        division_factors, reciprocal_factors = hashed
+        assert "quantize_reciprocal_scale" not in division_factors
+        assert reciprocal_factors["quantize_reciprocal_scale"] is True
         assert division != reciprocal
 
     def test_tpu_hash_covers_plugin_compile_env(self):
