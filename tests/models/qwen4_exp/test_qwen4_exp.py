@@ -49,6 +49,7 @@ from vllm.models.qwen4_exp.common.ngram_embedding import (
     Qwen4ExpPLEEmbeddingMethod,
     Qwen4ExpPLEFp8EmbeddingMethod,
 )
+from vllm.v1.core import kv_cache_planning
 from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
     get_kv_cache_config_from_groups,
@@ -65,7 +66,6 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_torchtpu import _patch_vllm_hybrid_pcp_block_sizes
 from vllm_torchtpu.gdn_pool_layout import QWEN_GDN_ARCHITECTURES
 from vllm_torchtpu.kv_cache_materializer import layer_to_pool_index
 from vllm_torchtpu.layers import register_layers
@@ -2368,7 +2368,9 @@ def test_kv_cache_grouping_matches_default_at_k0_and_short_context() -> None:
     assert [len(group.layer_names) for group in tie_groups] == [3, 2]
 
 
-def test_kv_cache_grouping_delegates_uniform_and_disabled_modes() -> None:
+def test_kv_cache_grouping_delegates_uniform_and_disabled_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Empty, hidden-state, uniform, disabled, and unequal-page specs delegate."""
     base_specs = _hybrid_kv_specs(
         num_mamba=37,
@@ -2430,8 +2432,22 @@ def test_kv_cache_grouping_delegates_uniform_and_disabled_modes() -> None:
     ) == get_kv_cache_groups(k3_config, dict(uniform_type_specs))
 
     # With the hybrid manager off, vLLM cannot promote Mamba and attention specs
-    # to one type; the TPU patch leaves them as they are instead of raising.
-    _patch_vllm_hybrid_pcp_block_sizes()
+    # to one type; match the TPU runtime behavior without leaking global patches.
+    original_promote = kv_cache_planning._promote_local_kv_cache_specs
+
+    def _promote_without_raising(
+        kv_cache_spec: dict[str, KVCacheSpec],
+    ) -> dict[str, KVCacheSpec]:
+        try:
+            return original_promote(kv_cache_spec)
+        except ValueError:
+            return kv_cache_spec
+
+    monkeypatch.setattr(
+        kv_cache_planning,
+        "_promote_local_kv_cache_specs",
+        _promote_without_raising,
+    )
     disabled_config = _kv_grouping_vllm_config(
         max_model_len=262144, num_spec=3, disable_hybrid=True
     )
@@ -2492,3 +2508,21 @@ def test_kv_cache_grouping_keeps_qsa_main_and_index_caches_together() -> None:
     }
     with pytest.raises(ValueError, match="different KV cache groups"):
         Qwen4ExpForCausalLM.get_kv_cache_groups(config, dict(split_spec))
+
+    # Unrelated attention layers with different same-page specs may occupy
+    # separate FullAttentionSpec groups without triggering the QSA pair guard.
+    unrelated_spec: dict[str, KVCacheSpec] = {
+        **mamba_specs,
+        **{f"model.layers.{i}.self_attn.attn": main_spec for i in range(13)},
+        **{f"model.layers.{i + 13}.self_attn": index_spec for i in range(13)},
+    }
+    unrelated_groups = Qwen4ExpForCausalLM.get_kv_cache_groups(
+        config, dict(unrelated_spec)
+    )
+    assert [len(group.layer_names) for group in unrelated_groups] == [
+        13,
+        12,
+        12,
+        13,
+        13,
+    ]
