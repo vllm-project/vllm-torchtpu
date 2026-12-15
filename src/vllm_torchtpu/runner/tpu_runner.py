@@ -488,6 +488,20 @@ def _substitute_placeholder_token(
     return input_ids
 
 
+@dataclass(frozen=True)
+class _PredictedSubstitution:
+    """The next step's placeholder substitution, run inside this step's
+    top-tokens program on this step's substitution inputs and tokens."""
+
+    # `_apply_async_token_substitution`'s key of the index arrays it used.
+    key: tuple
+    # The upload the next step substitutes into when its inputs repeat.
+    input_ids: torch.Tensor
+    # This step's tokens: the next step's substitution source.
+    tokens: torch.Tensor
+    next_input_ids: torch.Tensor
+
+
 logger = init_logger(__name__)
 
 
@@ -1249,6 +1263,15 @@ class TPUModelRunner(GPUModelRunner):
         self._subst_index_upload: (
             tuple[tuple, tuple[torch.Tensor, ...], tuple[np.ndarray, ...]] | None
         ) = None
+        # This chunk's substitution: (key, input_ids, device index tensors).
+        self._chunk_substitution: (
+            tuple[tuple, torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
+        # Set by `_compute_top_tokens_and_predict`, read by the next step.
+        self._predicted_substitution: _PredictedSubstitution | None = None
+        # (tokens, sample rows) shapes precompiled for
+        # `compute_selected_top_tokens_and_substitute`.
+        self._top_tokens_substitute_shapes: set[tuple[int, int]] = set()
         # Walk layout -> its last staged block-table upload and walk products,
         # least recently used first; see `stage_block_table_uploads`.
         self._staged_walks: OrderedDict[tuple, _StagedWalk] = OrderedDict()
@@ -2938,6 +2961,8 @@ class TPUModelRunner(GPUModelRunner):
         token_in_tpu_pre_next_tokens_indices: np.ndarray,
     ) -> torch.Tensor:
         """Apply async token substitution if needed."""
+        predicted, self._predicted_substitution = self._predicted_substitution, None
+        self._chunk_substitution = None
         if len(token_in_tpu_cur_input_indices) == 0:
             return input_ids
 
@@ -3010,11 +3035,27 @@ class TPUModelRunner(GPUModelRunner):
                 ),
             )
 
+        next_tokens = self._pre_async_results.next_tokens_tpu
+        self._chunk_substitution = (
+            subst_key,
+            input_ids,
+            cur_input_indices,
+            pre_next_tokens_indices,
+        )
+        if (
+            predicted is not None
+            and predicted.key == subst_key
+            and predicted.input_ids is input_ids
+            and predicted.tokens is next_tokens
+        ):
+            # The previous step's top-tokens program already ran this
+            # substitution, on the same inputs.
+            return predicted.next_input_ids
         return _substitute_placeholder_token(
             input_ids,
             cur_input_indices,
             pre_next_tokens_indices,
-            self._pre_async_results.next_tokens_tpu,
+            next_tokens,
         )
 
     def _unmap_disjoint_async_results(self) -> None:
@@ -5108,8 +5149,8 @@ class TPUModelRunner(GPUModelRunner):
                         hidden_states, layout_plan
                     )
                     if top_tokens:
-                        logits = self.compute_selected_top_tokens(
-                            hidden_states, logits_indices
+                        logits = self._compute_top_tokens_and_predict(
+                            hidden_states, logits_indices, target_num_chunks
                         )
                     elif chunk_dist_mode is not None:
                         logits = self.select_sample_hidden_states(
@@ -7826,6 +7867,37 @@ class TPUModelRunner(GPUModelRunner):
                 synchronize_tensors(out)
                 logger.info("  -- num_seqs: %d", num_reqs)
 
+    def _precompile_top_tokens_and_substitute(self) -> None:
+        """The shapes `_compute_top_tokens_and_predict` may run: one-token
+        decode steps of an async, non-speculative engine."""
+        if (
+            not self.scheduler_config.async_scheduling
+            or self.speculative_config
+            # Gathered hidden rows never match the local input_ids there.
+            or self.pcp_manager is not None
+        ):
+            return
+        hsize = self.model_config.get_hidden_size()
+        with self._precompile_timed("compute_selected_top_tokens_and_substitute"):
+            for num_tokens in self.num_tokens_paddings:
+                if num_tokens > self.max_num_reqs:
+                    break
+                dummy_hidden = torch.zeros(
+                    (num_tokens, hsize), dtype=self._hidden_states_dtype
+                ).to(self.device)
+                input_ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
+                cur = torch.arange(num_tokens, dtype=torch.int32).to(self.device)
+                pre = torch.full((num_tokens,), -1, dtype=torch.int32).to(self.device)
+                for num_reqs in self.num_reqs_paddings:
+                    indices = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
+                    out = self.compute_selected_top_tokens_and_substitute(
+                        dummy_hidden, indices, input_ids, cur, pre
+                    )
+                    synchronize_tensors(out)
+                    self._top_tokens_substitute_shapes.add((num_tokens, num_reqs))
+                    if num_reqs >= num_tokens:
+                        break
+
     def _precompile_compute_top_tokens(self) -> None:
         if self._greedy_head_owner is None:
             return
@@ -7842,6 +7914,7 @@ class TPUModelRunner(GPUModelRunner):
                     synchronize_tensors(out)
                     if num_reqs >= min(num_tokens, self.max_num_reqs):
                         break
+        self._precompile_top_tokens_and_substitute()
         if not self.get_pcp_planner().uses_selected_logits_hidden_states:
             return
         with self._precompile_timed("compute_top_tokens_from_hidden_states"):
@@ -10561,6 +10634,64 @@ class TPUModelRunner(GPUModelRunner):
             raise RuntimeError("greedy top-token path requires a greedy head owner")
         selected = torch.index_select(hidden_states, 0, indices_do_sample)
         return greedy_top_tokens.top_tokens(self._greedy_head_owner, selected)
+
+    @helper_compile("compute_selected_top_tokens_and_substitute")
+    def compute_selected_top_tokens_and_substitute(
+        self,
+        hidden_states: torch.Tensor,
+        indices_do_sample: torch.Tensor,
+        input_ids: torch.Tensor,
+        token_in_tpu_cur_input_indices: torch.Tensor,
+        token_in_tpu_pre_next_tokens_indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """compute_selected_top_tokens, and the placeholder substitution of
+        these tokens into a copy of ``input_ids`` (`_substitute_placeholder_token`)."""
+        if self._greedy_head_owner is None:
+            raise RuntimeError("greedy top-token path requires a greedy head owner")
+        selected = torch.index_select(hidden_states, 0, indices_do_sample)
+        tokens = greedy_top_tokens.top_tokens(self._greedy_head_owner, selected)
+        next_input_ids = _substitute_placeholder_token(
+            input_ids.clone(),
+            token_in_tpu_cur_input_indices,
+            token_in_tpu_pre_next_tokens_indices,
+            tokens,
+        )
+        return tokens, next_input_ids
+
+    def _compute_top_tokens_and_predict(
+        self,
+        hidden_states: torch.Tensor,
+        indices_do_sample: torch.Tensor,
+        num_chunks: int,
+    ) -> torch.Tensor:
+        """compute_selected_top_tokens. When this chunk substituted placeholder
+        tokens and is the step's only one, the same program also runs the next
+        step's substitution as it would be if the next step repeats this one's
+        inputs; `_apply_async_token_substitution` takes that result when they
+        do and saves a program launch of its own."""
+        chunk, self._chunk_substitution = self._chunk_substitution, None
+        if (
+            chunk is None
+            or num_chunks != 1
+            # Under interleaved PCP the hidden rows are gathered across ranks
+            # and input_ids holds this rank's tokens only.
+            or hidden_states.shape[0] != chunk[1].shape[0]
+            or (hidden_states.shape[0], indices_do_sample.shape[0])
+            not in self._top_tokens_substitute_shapes
+        ):
+            return self.compute_selected_top_tokens(hidden_states, indices_do_sample)
+        key, input_ids, cur_input_indices, pre_next_tokens_indices = chunk
+        tokens, next_input_ids = self.compute_selected_top_tokens_and_substitute(
+            hidden_states,
+            indices_do_sample,
+            input_ids,
+            cur_input_indices,
+            pre_next_tokens_indices,
+        )
+        self._predicted_substitution = _PredictedSubstitution(
+            key, input_ids, tokens, next_input_ids
+        )
+        return tokens
 
     @helper_compile("compute_top_tokens_from_hidden_states")
     def compute_top_tokens_from_hidden_states(
