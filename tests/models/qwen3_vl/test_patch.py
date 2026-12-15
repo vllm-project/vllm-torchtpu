@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for the Qwen3-VL processor patches."""
 
+import contextlib
 import inspect
 from types import MethodType, SimpleNamespace
 
@@ -29,6 +30,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.processing.context import InputProcessingContext
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+from vllm_torchtpu import utils
 from vllm_torchtpu.models.qwen3_vl import patch
 
 CALLBACKS = [
@@ -46,14 +48,22 @@ def test_other_models_are_not_patched(callback, model_config):
     assert callback(model_config) is False
 
 
+def _unpatched_qwen3_vl(monkeypatch):
+    """Upstream's Qwen3-VL class without the budget-inputs patch, which the
+    test may apply: monkeypatch restores the class after it."""
+    model_cls = qwen3_vl.Qwen3VLForConditionalGeneration
+    for hook in ("prepare_encoder_budget_inputs", "finish_warmup_merge"):
+        monkeypatch.setattr(model_cls, hook, None, raising=False)
+        monkeypatch.delattr(model_cls, hook)
+    select = inspect.unwrap(model_cls.select_encoder_cudagraph_items)
+    monkeypatch.setattr(model_cls, "select_encoder_cudagraph_items", select)
+    return model_cls
+
+
 def test_budget_inputs_patch_installs_its_hooks_once(monkeypatch):
     """Applied twice, the patch gives Qwen3-VL each encoder hook once."""
-    model_cls = qwen3_vl.Qwen3VLForConditionalGeneration
-    hook = "prepare_encoder_budget_inputs"
-    monkeypatch.setattr(model_cls, hook, None, raising=False)  # Restored after.
-    monkeypatch.delattr(model_cls, hook)
+    model_cls = _unpatched_qwen3_vl(monkeypatch)
     select = model_cls.select_encoder_cudagraph_items
-    monkeypatch.setattr(model_cls, "select_encoder_cudagraph_items", select)
     model_config = SimpleNamespace(hf_config=Qwen3VLConfig())
     for _ in range(2):
         assert patch.maybe_patch_qwen3_vl_budget_inputs(model_config) is None
@@ -61,6 +71,33 @@ def test_budget_inputs_patch_installs_its_hooks_once(monkeypatch):
         model_cls.prepare_encoder_budget_inputs is patch._prepare_encoder_budget_inputs
     )
     assert model_cls.select_encoder_cudagraph_items.__wrapped__ is select
+    assert model_cls.finish_warmup_merge is patch._finish_warmup_merge
+
+
+@pytest.mark.parametrize("sync_fails", [False, True])
+def test_finish_warmup_merge_reads_then_drops_the_deepstack_inputs(
+    monkeypatch, sync_fails
+):
+    """A merge without a forward reads the deepstack inputs it staged in
+    upstream's buffers as the forward would, then zeroes them even when that
+    read fails."""
+    model = object.__new__(qwen3_vl.Qwen3VLForConditionalGeneration)
+    # The buffers upstream's deepstack methods read, staged as a merge does.
+    model.deepstack_num_level = 2
+    model.deepstack_input_embeds = [torch.zeros(32, 4) for _ in range(2)]
+    model._set_deepstack_input_embeds(torch.ones(2, 16, 4))
+    synced = []
+
+    def synchronize_tensors(tensors):
+        synced.append(torch.stack(tensors))
+        if sync_fails:
+            raise RuntimeError("sync failed")
+
+    monkeypatch.setattr(utils, "synchronize_tensors", synchronize_tensors)
+    with pytest.raises(RuntimeError) if sync_fails else contextlib.nullcontext():
+        patch._finish_warmup_merge(model, 16)
+    assert len(synced) == 1 and torch.equal(synced[0], torch.ones(2, 16, 4))
+    assert not any(rows.any() for rows in model.deepstack_input_embeds)
 
 
 def _processor(limits):
@@ -324,12 +361,8 @@ def test_host_item_selection_matches_upstream(
     """The installed selection leaves the selected items' host pixels as
     slices, which hold upstream's concatenation in order, also for a group of
     a split batch; device pixels and empty selections are upstream's."""
-    model_cls = qwen3_vl.Qwen3VLForConditionalGeneration
-    upstream = inspect.unwrap(model_cls.select_encoder_cudagraph_items)
-    hook = "prepare_encoder_budget_inputs"
-    monkeypatch.setattr(model_cls, hook, None, raising=False)  # Restored after.
-    monkeypatch.delattr(model_cls, hook)
-    monkeypatch.setattr(model_cls, "select_encoder_cudagraph_items", upstream)
+    model_cls = _unpatched_qwen3_vl(monkeypatch)
+    upstream = model_cls.select_encoder_cudagraph_items
     patch.maybe_patch_qwen3_vl_budget_inputs(SimpleNamespace(hf_config=Qwen3VLConfig()))
     select = model_cls.select_encoder_cudagraph_items
     model = SimpleNamespace()

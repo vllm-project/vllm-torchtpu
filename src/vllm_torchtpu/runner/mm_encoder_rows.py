@@ -22,8 +22,8 @@ compiles them again.
 Here an item is the batch output it came from plus its row indices there
 (`EncoderRows`); slicing a token range slices the row indices on the host.
 A step's embeddings are gathers by host-built indices (`EncoderEmbeds.gather`),
-whose programs take their shapes from encoder budgets and token buckets only.
-Nothing is copied when an output is cached, and the batch
+whose programs take their shapes from encoder budgets and token buckets only,
+compiled at warm-up. Nothing is copied when an output is cached, and the batch
 output lives exactly as long as an item of it is in vLLM's encoder cache,
 where a shared table would copy every output into it once more.
 """
@@ -31,7 +31,7 @@ where a shared table would copy every output into it once more.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import numpy as np
 import torch
@@ -72,6 +72,18 @@ class EncoderRows:
     def tensor(self, upload: Upload) -> torch.Tensor:
         """These rows as a tensor of their own (for layout-shaped consumers)."""
         return self.source[upload(torch.from_numpy(self.rows))]
+
+
+@runtime_checkable
+class SupportsFinishWarmupMerge(Protocol):
+    """Capability of a model whose embedding merge stages inputs for the
+    forward (Qwen3-VL's deepstack embeddings), so a merge run without a
+    forward (warm-up, `precompile`) ends
+    with this hook."""
+
+    def finish_warmup_merge(self, num_tokens: int) -> None:
+        """Read what the merge staged as the forward would, then drop it."""
+        ...
 
 
 class EncoderEmbeds:
@@ -186,3 +198,69 @@ def hbm_reserve_bytes(runner: TPUModelRunner) -> int:
     row = model.get_encoder_cudagraph_config().out_hidden_size
     itemsize = cast(torch.dtype, runner.dtype).itemsize
     return runner.mm_budget.encoder_cache_size * row * itemsize
+
+
+@torch.no_grad()
+def precompile(runner: TPUModelRunner) -> None:
+    """Compile the copies of `MMEncoderManager.own_rows` and the embedding
+    merge of row handles (`EncoderEmbeds.gather`): with the gather of one
+    encoder output fused in, at every encoder budget and token bucket; and for
+    several outputs, each one's gather at every budget and the merge of their
+    rows at every bucket.
+
+    A separate program for a one-output gather would need a flush of its own,
+    which holds the host until the encoder is done.
+    """
+    # Imports this module.
+    from vllm_torchtpu.runner.mm_encoder_manager import MMEncoderManager
+
+    manager = runner.encoder_cudagraph_manager
+    if not isinstance(manager, MMEncoderManager) or not manager.row_handles:
+        return
+    hidden, dtype = manager.config.out_hidden_size, manager.dtype
+    one = np.zeros(1, dtype=np.int64)
+    finish = (
+        runner.model.finish_warmup_merge
+        # pyrefly: ignore[unsafe-overlap]
+        if isinstance(runner.model, SupportsFinishWarmupMerge)
+        else None
+    )
+
+    def merge(sources: list[torch.Tensor], num_tokens: int) -> None:
+        # A serving chunk's fence discipline: release the previous merge's
+        # host sources, fence this one's.
+        runner._wait_input_staging_fence()
+        is_mm = torch.zeros(num_tokens, dtype=torch.bool)
+        is_mm[: len(sources)] = True
+        ids = torch.zeros(num_tokens, dtype=torch.int32).to(runner.device)
+        parts = [EncoderRows(source, one) for source in sources]
+        _, embeds = runner._get_model_inputs(ids, ([EncoderEmbeds(parts)], is_mm))
+        assert embeds is not None
+        synchronize_tensors([embeds])
+        runner._record_input_staging_fence()
+        if finish is not None:
+            finish(num_tokens)
+
+    def outputs(rows: int, count: int) -> list[torch.Tensor]:
+        # Shaped as the budget graph's output, which row handles index.
+        return [
+            torch.zeros(rows, hidden, dtype=dtype).to(runner.device)
+            for _ in range(count)
+        ]
+
+    output_rows = sorted(set(manager.output_rows.values()))
+    if not output_rows:
+        return
+    for rows in output_rows:  # `own_rows` copies items of larger outputs.
+        for size in (n for n in output_rows if n < rows):
+            manager.own_rows(EncoderRows(outputs(rows, 1)[0], np.arange(size)))
+    # Two outputs fill two placeholders, which a 1-token bucket lacks.
+    shared = [n for n in runner.num_tokens_paddings if n >= 2]
+    for rows in output_rows:
+        source = outputs(rows, 1)
+        for num_tokens in runner.num_tokens_paddings:
+            merge(source, num_tokens)
+        if shared:
+            merge(outputs(rows, 2), shared[0])
+    for num_tokens in shared[1:]:
+        merge(outputs(output_rows[0], 2), num_tokens)

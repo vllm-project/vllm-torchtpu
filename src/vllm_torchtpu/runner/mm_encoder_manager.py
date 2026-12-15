@@ -581,8 +581,8 @@ class MMEncoderManager(EncoderCudaGraphManager):
     def own_rows(self, item: EncoderRows) -> EncoderRows:
         """`item` in an output of the smallest warmed size that holds it: its
         batch output if that is the size, else a copy, flushed alone so that
-        its program depends on the two sizes only. A live item thus keeps that
-        size in HBM, and merges see warmed sizes only.
+        its program depends on the two sizes only, which warm-up compiles. A
+        live item thus keeps that size in HBM, and merges run warmed programs.
         """
         size = min((n for n in self.output_rows.values() if n >= len(item)), default=0)
         if size in (0, item.source.shape[0]):

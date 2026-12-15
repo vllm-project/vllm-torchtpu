@@ -8914,6 +8914,7 @@ class TPUModelRunner(GPUModelRunner):
                         self.encoder_cudagraph_manager.precompile_vision_encoder(
                             max_step_tokens=max_step_tokens
                         )
+                        mm_encoder_rows.precompile(self)
                 if audio_model is not None:
                     with self._precompile_timed("multimodal audio encoder"):
                         audio_model.precompile_audio_encoder(
