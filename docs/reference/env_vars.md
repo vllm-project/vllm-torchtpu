@@ -160,6 +160,10 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 
 The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated before the KV cache stores it. Instances that exchange KV pages (disaggregated prefill/decode, KV transfer) must therefore all use the same value; the Raiden layout fingerprint records it so mixed peers fail closed at plan time. The Raiden offload namespace is salted when it is on, so instances that share a global registry or a storage tier never load pages stored in the other mode.
 
+### Batched RPA tile options
+
+`--additional-config '{"tpu_batched_rpa_tuned_tiles": true}'` (default `false`) gives every batched RPA attention layer (`--attention-backend CUSTOM`) and both decode-context-parallel passes the tile rules tuned with the kernel (`calculate_block_sizes` in `kernels/experimental/batched_rpa/wrapper.py`), including its tuned decode lanes. They need an fp8 `SEQ_ALONG_LANE` (HND) KV cache (`--kv-cache-dtype fp8` with `VLLM_KV_CACHE_LAYOUT=HND`): a layer whose batched RPA or DCP kernels would get any other cache refuses the setting when it is built, before the weights load. Layers that run neither kernel ignore it: under prefill context parallelism, with head size 64, or on another backend without DCP. `"tpu_batched_rpa_skip_empty_mixed": true` (default `false`) skips a batched RPA call's MIXED kernel when its schedule is empty. A model's config hook may turn the tuned tiles on with `setdefault` (see [Model directories](../developers_guide/model_directories.md#optional-behaviour)), for such a cache only. No model turns the skip on: it runs only when this key is set to `true`. A non-bool value fails at startup.
+
 ---
 
 ## 5. Disaggregated Serving (Raiden & KV Transfer)

@@ -453,6 +453,26 @@ def test_without_equal_cost_chunks_the_stages_report_limits_untimed():
     assert scheduler._pp_size == 8
 
 
+def test_the_stages_capacities_are_bound_by_one_schedule():
+    """The stages hold different layers. The stage with the fewest pairs has
+    a query tile of 768, which counts fewer pairs than the other stage's 512
+    for some chunks (3 against 5 for 1,536 tokens behind none), so the
+    scheduler takes one schedule whose count bounds both
+    (pp_chunks.bounding_schedule): the fewest pairs, the gcd of the query
+    tiles and the smallest KV tile."""
+    executor = _Executor(
+        [
+            {"granularity": 4096, "schedule": (14000, 512, 768)},
+            {"granularity": 4096, "schedule": (13000, 768, 768)},
+        ]
+    )
+    scheduler = _scheduler(equal_cost=False)
+    install_chunk_limits_from_workers(scheduler, executor)
+    assert chunk_pairs((13000, 768, 768), 1536, 0) == 3
+    assert chunk_pairs((14000, 512, 768), 1536, 0) == 5
+    assert scheduler._schedule == (13000, 256, 768)
+
+
 def test_install_chunk_limits_skips_other_schedulers(monkeypatch):
     executor = _Executor([])
     install_chunk_limits_from_workers(object(), executor)

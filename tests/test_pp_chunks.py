@@ -15,6 +15,7 @@ import pytest
 
 from vllm_torchtpu.core.pp_chunks import (
     StepCostModel,
+    bounding_schedule,
     chunk_buckets,
     chunk_granularity,
     chunk_pairs,
@@ -82,6 +83,30 @@ def test_profile_points_cover_every_bucket_and_prefixes_for_large_ones():
     assert max(t + p for t, p in points) <= 65536 - 16384
     clipped = profile_points(BUCKETS, 16384, 40960)
     assert (16384, 8192) in clipped and (16384, 16384) not in clipped
+
+
+def test_the_bounding_schedule_counts_at_least_each_schedules_pairs():
+    """Schedules of query tiles 512 and 768 and KV tiles 768 and 512: the
+    bound takes the fewest pairs, the gcd of the query tiles (256) and the
+    smallest KV tile, and counts at least each schedule's pairs for every
+    chunk and prefix of a grid. The smallest tiles of the two (512 x 512)
+    count fewer pairs than the 768 x 512 schedule for 1,024 tokens behind
+    none, so they bound neither. One schedule bounds itself."""
+    schedules = [(9000, 512, 768), (8000, 768, 512)]
+    bound = bounding_schedule(schedules)
+    assert bound == (8000, 256, 512)
+    for chunk in range(64, 4097, 64):
+        for prefix in range(0, 4097, 128):
+            pairs = chunk_pairs(bound, chunk, prefix)
+            for schedule in schedules:
+                assert pairs >= chunk_pairs(schedule, chunk, prefix), (
+                    schedule,
+                    chunk,
+                    prefix,
+                )
+    assert chunk_pairs((8000, 512, 512), 1024, 0) == 3
+    assert chunk_pairs(schedules[1], 1024, 0) == 4
+    assert bounding_schedule([(7, 768, 768)]) == (7, 768, 768)
 
 
 def test_schedule_pairs_sums_chunk_pairs_over_sequences():

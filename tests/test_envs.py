@@ -88,6 +88,8 @@ def test_startup_rejects_topk_weights_float32_env(monkeypatch, vllm_config, valu
         "tpu_rope_in_graph",
         "tpu_dense_sequence_parallel",
         "tpu_moe_remote_scatter",
+        "tpu_batched_rpa_tuned_tiles",
+        "tpu_batched_rpa_skip_empty_mixed",
         "tpu_attn_batched_rpa",
     ],
 )

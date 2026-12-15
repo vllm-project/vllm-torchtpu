@@ -196,6 +196,9 @@ def _make_runner(
     runner._attention_schedule_capacity = types.MethodType(
         TPUModelRunner._attention_schedule_capacity, runner
     )
+    runner._attention_schedule_plans = types.MethodType(
+        TPUModelRunner._attention_schedule_plans, runner
+    )
     runner._check_attention_schedule = types.MethodType(
         TPUModelRunner._check_attention_schedule, runner
     )
