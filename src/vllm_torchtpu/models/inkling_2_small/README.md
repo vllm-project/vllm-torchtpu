@@ -1,0 +1,65 @@
+# inkling_2_small: thinkingmachines/Inkling-2-Small-MXFP8 on vllm-torchtpu
+
+TPU model directory for
+[`thinkingmachines/Inkling-2-Small-MXFP8`](https://huggingface.co/thinkingmachines/Inkling-2-Small-MXFP8)
+(`Inkling2ForConditionalGeneration`, 594B total / 17B active, MXFP8 routed
+experts), served text-only by `model.py:Inkling2ForConditionalGeneration`.
+
+- **Support tier**: `Experimental`
+- **Owners**: TBD
+- **Tracking issue**: TBD
+
+The model is the Inkling-2-Mini decoder of [`../inkling2_mini`](../inkling2_mini)
+as a plain stack: each of the 48 layers is visited once (40 with a 1024-token
+window, 8 global), with no loop messages. The ops, the expert loaders and the
+per-layer caches are Mini's.
+
+## Supported
+
+The `default` variant ([variants.py](variants.py)) with the plans in
+[plans.py](plans.py), each pinned by a snapshot under
+`validation/plan_snapshots/`: TP16 + EP16 on a tpu7x `2x2x2` (16 devices: 3
+of the 48 query heads, one of the 8 KV heads replicated over two ranks, and
+24 of the 384 experts per device), bf16 activations, fp8 KV cache.
+
+    vllm serve thinkingmachines/Inkling-2-Small-MXFP8 \
+        --tensor-parallel-size 16 --enable-expert-parallel --kv-cache-dtype fp8 \
+        --no-enable-prefix-caching --max-model-len 8192 \
+        --max-num-batched-tokens 8192 --max-num-seqs 32
+
+The checkpoint's `config.json` declares an `fp8` stub; its real precisions are
+in `hf_quant_config.json` (`quant_method: inkling2`), which
+`TPUInkling2Config` loads and serves as `inkling2`. Do not pass
+`--quantization`. Every routed expert is MXFP8 and runs W8A16 on the FP8 GMM
+path with the checkpoint's values; every other weight is bf16 (the router
+bias and attention-residual queries fp32).
+
+The fp8 KV cache is the serving standard this plan is measured under. With one
+KV head per rank, K and V pad to the e4m3 packing, so a page holds as many
+bytes as a bf16 one: at TP16 fp8 saves no HBM or bandwidth and only rounds the
+cached K and V (unscaled e4m3). `--kv-cache-dtype auto` serves bf16.
+
+Not supported: images (the vision tower is not loaded), MTP / speculative
+decoding (the bundled drafter is not loaded), prefix caching (the conv states
+live in per-request runner slots), LoRA, pipeline or context parallelism,
+prompt embeddings, EPLB.
+
+## Layout
+
+- `config.py`: `TPUInkling2Config`, the config hook (also imported by
+  `register()`); `hf_config.py`: the HF config classes (`model_type:
+  inkling2` / `inkling2_text`), registered by `models/vllm.register_models()`.
+- `quant.py`: `TPUInkling2QuantConfig`, Mini's checkpoint format claimed for
+  this architecture.
+- `model.py`: the model class.
+
+Experimental work lives in `experimental/`, which nothing outside it imports.
+Select an experimental profile at launch, never with a new environment
+variable:
+
+    vllm serve thinkingmachines/Inkling-2-Small-MXFP8 --additional-config '{"model_plan": {"profile": "<name>"}}'
+
+`experimental/variants.py` lists the variants of each slot and
+`experimental/profiles.py` the profiles. Promote a profile by moving its
+variants into `variants.py`, adding its plan to `plans.py` and committing the
+plan's snapshot; `onboard check-model` must pass before review.
