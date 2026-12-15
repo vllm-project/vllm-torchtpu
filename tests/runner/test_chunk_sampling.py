@@ -771,6 +771,42 @@ def test_the_traced_packed_sampler_matches_the_host(rows, u_in_graph) -> None:
     assert torch.equal(out, host)
 
 
+@pytest.mark.parametrize("traced", [False, True], ids=["eager", "traced"])
+def test_in_graph_uniforms_sample_tied_top_k_candidates_evenly(traced) -> None:
+    """With u=None, the in-graph draws serving compiles on TPU, and top-k 2,
+    two candidates tied at the top are each sampled about half the time, on
+    the function and on its traced program. The two tests above sample with
+    top-k 1, whose token does not depend on the uniforms, so draws that do
+    not vary across a row's candidates (a constant, or one column broadcast
+    over the row) would pass them while every sampled row became greedy."""
+    fn = inspect.unwrap(TPUModelRunner.sample_from_packed_candidates)
+    rows, num_cand = 2048, 64
+    logits = torch.rand((rows, num_cand), generator=torch.Generator().manual_seed(0))
+    logits[:, 3] = logits[:, 9] = 2.0
+    token_ids = torch.arange(100, 100 + num_cand, dtype=torch.float32).repeat(rows, 1)
+    token_ids[:, 3], token_ids[:, 9] = 900.0, 12.0
+    packed = torch.cat([logits, token_ids], dim=-1)
+    temperatures = torch.full((rows, 1), 0.7)
+    top_k = torch.full((rows, 1), 2, dtype=torch.int32)
+    top_p = torch.ones((rows, 1))
+    runner = SimpleNamespace(
+        _apply_temperature=TPUModelRunner._apply_temperature.__get__(object())
+    )
+    sampler = fn
+    if traced:
+        torch._dynamo.reset()
+        sampler = torch.compile(fn, backend="eager", fullgraph=True, dynamic=False)
+    try:
+        with torch.random.fork_rng(), torch.compiler.set_stance("default"):
+            torch.manual_seed(0)
+            out = sampler(runner, packed, temperatures, None, top_k, top_p)
+    finally:
+        torch._dynamo.reset()
+    tokens = out.flatten().tolist()
+    assert set(tokens) == {900, 12}
+    assert 0.4 * rows < tokens.count(900) < 0.6 * rows
+
+
 @pytest.mark.parametrize("seed", range(20))
 def test_packed_candidates_rows_without_a_greedy_tie_sample_as_before(seed) -> None:
     """Sampled rows, and greedy rows whose maximum is unique, give exactly the
