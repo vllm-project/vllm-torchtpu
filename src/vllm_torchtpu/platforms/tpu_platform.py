@@ -1215,10 +1215,12 @@ class TpuPlatform(Platform):
             )
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
-        # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.
+        # Likewise for non-bool in-graph RoPE, dense SP, SP prefill or MoE scatter
+        # values.
         rope_in_graph_flag.in_graph_enabled(vllm_config)
         for key in (
             additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
+            additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY,
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
             additional_config_flags.EMIT_PLACEMENT_KEY,
@@ -1430,6 +1432,7 @@ class TpuPlatform(Platform):
         if envs.TPU_MOE_SEQUENCE_PARALLEL:
             _configure_sequence_parallel_moe(vllm_config)
         _validate_dense_sequence_parallel(vllm_config)
+        _validate_sequence_parallel_prefill(vllm_config)
         _validate_moe_remote_scatter(vllm_config)
         _validate_attn_batched_rpa(vllm_config)
         # After the sequence-parallel filter, which can drop the largest size.
@@ -2120,9 +2123,8 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
 
 def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
     """Rejects server configs incompatible with `tpu_dense_sequence_parallel`."""
-    if not additional_config_flags.additional_config_bool(
-        vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
-    ):
+    key = additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
+    if not additional_config_flags.additional_config_bool(vllm_config, key):
         return
     if vllm_config.model_config is None:
         return
@@ -2134,15 +2136,65 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
             model_type,
         )
         return
+    validate_tensor_sequence_parallel(vllm_config, key)
+
+
+def _validate_sequence_parallel_architecture(
+    vllm_config: VllmConfig, key: str, supported: tuple[str, ...]
+) -> bool:
+    """Whether `key` is on for a model, which must be one of `supported`; the
+    model's config hook (`models/qwen3_vl/config.py`) checks the rest."""
+    if not additional_config_flags.additional_config_bool(vllm_config, key):
+        return False
+    if vllm_config.model_config is None:
+        return False
+    architecture = vllm_config.model_config.architecture
+    if architecture not in supported:
+        raise NotImplementedError(
+            f"{key} supports the architectures {list(supported)}, got {architecture!r}."
+        )
+    return True
+
+
+def _validate_sequence_parallel_prefill(vllm_config: VllmConfig) -> None:
+    """Rejects `tpu_sequence_parallel_prefill` on other architectures and on
+    compile sizes it cannot serve."""
+    key = additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY
+    if not _validate_sequence_parallel_architecture(
+        vllm_config,
+        key,
+        additional_config_flags.SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES,
+    ):
+        return
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+
+    tp = vllm_config.parallel_config.tensor_parallel_size
+    sizes = [int(s) for s in vllm_config.compilation_config.compile_sizes or []]
+    served = [s for s in sizes if dense_sequence_parallel.use_sequence_parallel(s, tp)]
+    # The warmup ladder climbs the sizes and the last trace stays live, handed
+    # the other's buckets: that must be the sequence-parallel trace, which
+    # takes every input of the TP one.
+    if not served or any(s > min(served) for s in sizes if s not in served):
+        raise ValueError(
+            f"{key} needs every compile size from its smallest sequence-parallel "
+            f"one up to be a multiple of tensor_parallel_size={tp} with at least "
+            f"{dense_sequence_parallel.MIN_TOKENS_PER_RANK} tokens per rank; "
+            f"got {sizes}."
+        )
+
+
+def validate_tensor_sequence_parallel(vllm_config: VllmConfig, key: str) -> None:
+    """Rejects the parallel configs that sequence parallelism over the TP
+    group (`key`) does not support."""
     parallel_config = vllm_config.parallel_config
     if parallel_config.tensor_parallel_size <= 1:
         raise ValueError(
-            "tpu_dense_sequence_parallel requires tensor_parallel_size > 1, "
+            f"{key} requires tensor_parallel_size > 1, "
             f"got {parallel_config.tensor_parallel_size}."
         )
     if parallel_config.pipeline_parallel_size > 1:
         raise NotImplementedError(
-            "tpu_dense_sequence_parallel does not support pipeline "
+            f"{key} does not support pipeline "
             f"parallelism (pipeline_parallel_size="
             f"{parallel_config.pipeline_parallel_size})."
         )
@@ -2151,22 +2203,20 @@ def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
         or parallel_config.decode_context_parallel_size > 1
     ):
         raise NotImplementedError(
-            "tpu_dense_sequence_parallel does not support context "
+            f"{key} does not support context "
             f"parallelism (prefill_context_parallel_size="
             f"{parallel_config.prefill_context_parallel_size}, "
             f"decode_context_parallel_size="
             f"{parallel_config.decode_context_parallel_size})."
         )
     if vllm_config.lora_config is not None:
-        raise NotImplementedError(
-            "tpu_dense_sequence_parallel does not support LoRA adapters."
-        )
+        raise NotImplementedError(f"{key} does not support LoRA adapters.")
     if (
         vllm_config.speculative_config is not None
         and vllm_config.speculative_config.method != "ngram"
     ):
         raise NotImplementedError(
-            "tpu_dense_sequence_parallel does not support speculative "
+            f"{key} does not support speculative "
             f"method {vllm_config.speculative_config.method!r} (only 'ngram', "
             "which uses no draft model or auxiliary hidden states, is "
             "compatible)."

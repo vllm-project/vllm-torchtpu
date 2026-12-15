@@ -26,6 +26,16 @@ if TYPE_CHECKING:
 # dense per-channel or per-tensor FP8 Gemma 4). Off by default.
 DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
 
+# Sequence-parallel prefill with replicated dense weights for the Qwen3-VL
+# dense text backbone (models/qwen3_vl/sequence_parallel_prefill.py), on the
+# architectures below. Off by default: it costs (TP - 1) times each rank's
+# dense weight shard of KV cache.
+SEQUENCE_PARALLEL_PREFILL_KEY = "tpu_sequence_parallel_prefill"
+SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES = (
+    "Qwen3VLForConditionalGeneration",
+    "Cosmos3ForConditionalGeneration",
+)
+
 # Opt-in remote token-owner scatter in tokamax routing MoE: Qwen4Exp (pure EP
 # with --enable-hc-sp) and `TPU_USE_ROUTING_MOE=1` with per-device tokens. Off
 # by default.

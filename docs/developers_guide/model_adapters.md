@@ -6,7 +6,8 @@ the runner. The interface is in `src/vllm_torchtpu/runner/model_adapters.py`.
 It is off by default: with no registration, `select_model_adapter` returns
 `None` and every runner, KV cache and worker path is unchanged.
 
-No adapter is in this tree yet. The CPU tests in
+No adapter is in this tree yet; `models/qwen3_vl/hooks.py` registers bare
+hooks for its opt-in features. The CPU tests in
 `tests/runner/test_model_adapters.py` use stubs to run the runner branches.
 
 ## Registration

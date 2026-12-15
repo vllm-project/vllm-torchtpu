@@ -19,10 +19,16 @@ The contract is in `docs/developers_guide/model_directories.md`.
 import importlib
 
 # Model directories whose `register()` runs at plugin load, in this order. A
-# directory is listed here when it takes over its model's registration; until
-# then `models/vllm.register_models()` registers the model. Later entries win
-# when two register the same architecture.
-MODEL_DIRECTORIES: tuple[str, ...] = ("beam", "bailing_moe_v3", "mamba", "muse_spark")
+# directory is listed here when it takes over its model's registration (until
+# then `models/vllm.register_models()` registers the model) or registers runner
+# hooks for it. Later entries win when two register the same architecture.
+MODEL_DIRECTORIES: tuple[str, ...] = (
+    "beam",
+    "bailing_moe_v3",
+    "mamba",
+    "muse_spark",
+    "qwen3_vl",
+)
 
 
 def register_model_directories() -> None:

@@ -64,12 +64,12 @@ out = fused_moe_decode(
 (`dp_size == 1`, `pcp_size == 1`) once after load, including the MTP drafter.
 An armed layer runs this kernel for steps of up to
 `FUSED_MOE_DECODE_KERNEL_MAX_TOKENS` tokens (default 256) and keeps
-`_shared_experts` and `routed_scaling_factor` intact. During backbone warmup,
-the choice is made at trace time so steps above the cap run the unmodified
-stock `MoERunner` / `fused_moe_gmm` path. Modules compiled outside warmup
-(such as the MTP drafter and `profile_run`'s throwaway HBM-profiling compile)
-do not branch on the token count, so steps above the cap there run the op's
-in-op GMM fallback instead.
+`_shared_experts` and `routed_scaling_factor` intact. Inside a `shape_variants`
+warmup (the backbone ladder and `profile_run`'s HBM-profiling compile), the
+choice is made at trace time so steps above the cap run the unmodified stock
+`MoERunner` / `fused_moe_gmm` path. Modules compiled outside warmup (such as
+the MTP drafter) do not branch on the token count, so steps above the cap
+there run the op's in-op GMM fallback instead.
 
 Two shared-expert conventions are served: Qwen3.5's gated shared expert, and
 GLM-5.2's ungated `DeepseekV2MLP` with `routed_scaling_factor` 2.5. Either can
