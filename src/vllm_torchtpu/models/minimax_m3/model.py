@@ -1310,11 +1310,12 @@ class MiniMaxM3Model(nn.Module):
             aux_hidden_states.append(
                 _pingpong_join(finals, sharded_aux, num_tokens, tp)
             )
+        # All the step's rows even with `final_rows_sharded`: the join has
+        # gathered them anyway, and the runner's row-sharded logits
+        # selection (row_sharded_hidden.select_rows) did not lower on the
+        # ping-pong step's output (a data-dependent row block on TPU).
         return _pingpong_join(
-            [self.norm(final) for final in finals],
-            self.final_rows_sharded,
-            num_tokens,
-            tp,
+            [self.norm(final) for final in finals], False, num_tokens, tp
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

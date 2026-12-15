@@ -325,8 +325,15 @@ def _run(
 
 
 def _assert_same(outs, want):
+    # A ping-pong step returns all the step's rows even when the unsplit one
+    # returns this rank's row block (`final_rows_sharded`): the blocks of
+    # every rank, in rank order.
+    full = torch.cat([ref[0] for ref in want])
     for got, ref in zip(outs, want):
-        assert torch.equal(got[0], ref[0])
+        if got[0].shape[0] == ref[0].shape[0]:
+            assert torch.equal(got[0], ref[0])
+        else:
+            assert torch.equal(got[0], full)
         assert len(got[1]) == len(ref[1])
         for a, b in zip(got[1], ref[1]):
             assert torch.equal(a, b)
