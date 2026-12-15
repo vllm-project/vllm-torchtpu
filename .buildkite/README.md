@@ -280,7 +280,7 @@ steps:
 ```
 
 `scripts/build_candidate_images.sh` builds the `ci`, `dev` and `prod` images of
-the commit once (no `-omni`, `main` only), checks that `prod` imports
+the commit once (`main` only), checks that `prod` imports
 `vllm_torchtpu`, pushes them to GAR as `candidate-<date>-<commit>-<build>`
 (with the commit and vLLM ref as OCI labels), and uploads
 `pipeline_nightly_qualify.yml` with the `dev` and `prod` digests. That triggers

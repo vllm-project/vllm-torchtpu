@@ -17,8 +17,7 @@
 # prod images of this commit once, smoke-check prod, and push them to GAR under
 # an immutable candidate tag. latest, nightly and lkg do not move here:
 # promote_nightly_images.sh copies these exact digests once the functional and
-# performance builds of them pass. The -omni image is not built; the omni tests
-# keep building their own per-commit image.
+# performance builds of them pass.
 #
 # Records, as Buildkite meta-data, each image's digest reference
 # (nightly-candidate-<target>), the build date (nightly-date, so a promotion

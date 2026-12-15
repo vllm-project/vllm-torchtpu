@@ -16,8 +16,8 @@
 # The pipeline's settings upload this file on main, after refusing a commit
 # main doesn't have (see README.md).
 #
-#   1. Build candidate ci, dev and prod images of the commit (no omni), smoke-
-#      check prod and push them under an immutable candidate tag
+#   1. Build candidate ci, dev and prod images of the commit, smoke-check
+#      prod and push them under an immutable candidate tag
 #      (scripts/build_candidate_images.sh).
 #   2. Trigger vllm-torchtpu-functional and vllm-torchtpu-performance in
 #      parallel at this commit with CI_IMAGE and CI_IMAGE_PROD set to the
