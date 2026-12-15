@@ -84,17 +84,17 @@
 # Model Implementations & Model Loader
 # Umbrella fallback for new model folders, models/__init__.py, and legacy
 # files directly under models/vllm/ (and matching tests/models/ paths).
-/src/vllm_torchtpu/models/ @qizzzh @Nanfang-Li
-/tests/models/ @qizzzh @Nanfang-Li
+/src/vllm_torchtpu/models/ @qizzzh @Nanfang-Li @QiliangCui
+/tests/models/ @qizzzh @Nanfang-Li @QiliangCui
 /tests/model_loader/ @kyuyeunk @qizzzh @Nanfang-Li @jrplatin
 
-# Existing model directories without dedicated owners (keep prior owners)
-/src/vllm_torchtpu/models/bailing_moe_v3/ @kyuyeunk @qizzzh @Nanfang-Li @jrplatin
-/tests/models/test_bailing_moe_v3.py @kyuyeunk @qizzzh @Nanfang-Li @jrplatin
+# Existing model directories (mamba keeps prior umbrella owners)
+/src/vllm_torchtpu/models/bailing_moe_v3/ @sixiang-google
+/tests/models/test_bailing_moe_v3.py @sixiang-google
 /src/vllm_torchtpu/models/mamba/ @kyuyeunk @qizzzh @Nanfang-Li @jrplatin
 /tests/models/mamba/ @kyuyeunk @qizzzh @Nanfang-Li @jrplatin
-/src/vllm_torchtpu/models/vllm/kimi_k3/ @kyuyeunk @qizzzh @Nanfang-Li @jrplatin
-/tests/models/vllm/test_kimi_k3.py @kyuyeunk @qizzzh @Nanfang-Li @jrplatin
+/src/vllm_torchtpu/models/vllm/kimi_k3/ @yiw-wang
+/tests/models/vllm/test_kimi_k3.py @yiw-wang
 
 # Kernels: Umbrella Fallback
 /src/vllm_torchtpu/kernels/ @kyuyeunk @qizzzh @bigeye @gxd3 @jrplatin @patemotter
