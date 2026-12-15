@@ -5437,9 +5437,13 @@ class TPUModelRunner(GPUModelRunner):
             return False
         assert self.rejection_sampler is not None
         rows = md.final_logits_indices.shape[0]
+        split = self.rejection_sampler.verify_row_split
+        if split is None:
+            return False
         return (
             md.fine_logits_indices is None
             and rows == num_tokens_padded
+            and md.bonus_logits_indices.shape[0] % split[1] == 0
             and not self.input_batch.all_greedy
             and not scheduler_output.has_structured_output_requests
             and self.input_batch.max_num_logprobs is None
@@ -5836,6 +5840,10 @@ class TPUModelRunner(GPUModelRunner):
             assert grammar_output is None and not all_greedy
             assert self.rejection_sampler is not None
             self._log_spec_glue_once("TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS")
+            split = self.rejection_sampler.row_split_for(
+                md.draft_token_ids.shape[0], self.vocab_size, False
+            )
+            assert split, "_verify_row_scoped checked the row split"
             return self._sample_real_verify_keyed(
                 md.row_scoped_bonus_logits,
                 logits,
@@ -5843,9 +5851,7 @@ class TPUModelRunner(GPUModelRunner):
                 None,
                 cur_start_idx,
                 cur_end_idx,
-                self.rejection_sampler.row_split_for(
-                    md.draft_token_ids.shape[0], self.vocab_size, False
-                ),
+                split,
             )
         req_temperatures = req_top_k = req_top_p = None
         topk_candidates = 0
@@ -5998,19 +6004,23 @@ class TPUModelRunner(GPUModelRunner):
         grammar_output: "GrammarOutput | None",
         cur_start_idx: int,
         cur_end_idx: int,
-        row_split: tuple[torch.Tensor, int] | tuple[()] | None = None,
+        row_split: tuple[torch.Tensor, int] | None = None,
     ) -> torch.Tensor:
         """The non-greedy verify's bonus sample + rejection sampling as one
         program on keyed in-graph uniforms (`random_rejection_sample_keyed`):
         replaces the eager bonus, accept and recover draws and the separate
-        bonus-sampler program. ``row_split``: the row split of a
-        ``target_logits`` that holds only this rank's block of the rows
+        bonus-sampler program. ``row_split``: the row split of logits that
+        hold only this rank's block of the verify and bonus rows
         (TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS); else from `_keyed_row_split_args`."""
         assert self.rejection_sampler is not None and self.speculative_config
         assert md.draft_token_ids is not None
         self._log_spec_glue_once("TPU_SAMPLER_KEYED_RNG")
-        req_temperatures, req_top_k, req_top_p = self._build_padded_sampling_params(
-            cur_start_idx, cur_end_idx, bonus_logits
+        req_temperatures, req_top_k, req_top_p = self._padded_sampling_params(
+            cur_start_idx,
+            cur_end_idx,
+            md.draft_lengths.shape[0],
+            bonus_logits.dtype,
+            bonus_logits.device,
         )
         out, self._synthetic_rng_counter = random_rejection_sample_keyed(
             md.draft_token_ids,
@@ -6032,7 +6042,7 @@ class TPUModelRunner(GPUModelRunner):
             *(
                 self._keyed_row_split_args(target_logits)
                 if row_split is None
-                else row_split
+                else (*row_split, True)
             ),
         )
         return out
@@ -8406,9 +8416,9 @@ class TPUModelRunner(GPUModelRunner):
     ) -> None:
         """`random_rejection_sample_keyed` (TPU_SAMPLER_KEYED_RNG's non-greedy
         real verify) at one (padded_logits_length, padded_num_reqs) pair, in
-        every sampler variant it can take. ``row_split`` with a
-        ``target_logits`` of this rank's row block, as
-        `_sample_real_verify_keyed` takes them."""
+        every sampler variant it can take. ``row_split`` with logits of this
+        rank's verify and bonus row blocks, as `_sample_real_verify_keyed`
+        takes them."""
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
         num_reqs = draft_lengths.shape[0]
@@ -8446,7 +8456,7 @@ class TPUModelRunner(GPUModelRunner):
                 *(
                     self._keyed_row_split_args(target_logits)
                     if row_split is None
-                    else row_split
+                    else (*row_split, True)
                 ),
             )
             synchronize_tensors(out)
@@ -8469,7 +8479,7 @@ class TPUModelRunner(GPUModelRunner):
         if not self._verify_row_scoped_armed():
             return
         split = self.rejection_sampler.row_split_for(num_tokens, self.vocab_size, False)
-        if not split:
+        if not split or draft_lengths.shape[0] % split[1]:
             return
         hidden, row_shards = self._dummy_final_hidden(num_tokens)
         target_block, bonus_logits = self.compute_verify_logit_rows(
@@ -10837,10 +10847,11 @@ class TPUModelRunner(GPUModelRunner):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The non-greedy verify's logits rows this rank's row-split sampler
         reads (TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS): block ``rank`` of the
-        ``target_logits_indices`` rows, then every bonus row. Each rank picks
-        those rows of its LM head shard for every rank, and one all-to-all of
-        the picks replaces the all-gather of every row and the row gathers of
-        `spec_gather_bonus_and_target_logits`. Same values."""
+        ``target_logits_indices`` rows, then block ``rank`` of the bonus rows.
+        Each rank picks those rows of its LM head shard for every rank, and
+        one all-to-all of the picks replaces the all-gather of every row and
+        the row gathers of `spec_gather_bonus_and_target_logits`. Same
+        values."""
         from vllm.distributed import get_tp_group
 
         selected = row_sharded_hidden.select_rows(
@@ -10849,15 +10860,15 @@ class TPUModelRunner(GPUModelRunner):
         shard = self.model.compute_logits_shard(selected)  # [rows, vocab / tp]
         tp = get_tp_group().world_size
         per_rank = target_logits_indices.shape[0] // tp
-        num_bonus = bonus_logits_indices.shape[0]
+        bonus_per_rank = bonus_logits_indices.shape[0] // tp
         picks = torch.cat(
             [
                 target_logits_indices.view(tp, per_rank),
-                bonus_logits_indices.view(1, num_bonus).expand(tp, num_bonus),
+                bonus_logits_indices.view(tp, bonus_per_rank),
             ],
             dim=1,
         )
-        rows = per_rank + num_bonus
+        rows = per_rank + bonus_per_rank
         # Row block d goes to rank d; block r of the result is rank r's shard.
         recv = _tp_all_to_all(
             _row_gather_op()(shard, picks.reshape(-1)).view(tp, rows, shard.shape[1])

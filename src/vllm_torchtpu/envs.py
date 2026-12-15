@@ -2273,9 +2273,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Under TPU_SAMPLER_KEYED_ROW_SPLIT, the non-greedy verify's LM head sends
     # each rank only the logits rows its sampler reads (its block of the
-    # verify rows and the bonus rows) in one all-to-all of the vocab shards,
-    # instead of all-gathering every row and gathering the target and bonus
-    # rows from the result. Same values. Takes the unfused LM head shard, not
+    # verify rows and of the bonus rows) in one all-to-all of the vocab
+    # shards, instead of all-gathering every row and gathering the target and
+    # bonus rows from the result; the bonus tokens are all-gathered with the
+    # verify rows' results. Same values. Takes the unfused LM head shard, not
     # TPU_LM_HEAD_STREAM_A2A's fused head.
     "TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS": env_bool(
         "TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS", default=False
