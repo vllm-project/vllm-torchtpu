@@ -8,7 +8,8 @@ TPU model directory for the Qwen3.5 mixture-of-experts checkpoints
 
 - **Support tier**: `Experimental`
 - **Owners**: `@mshrihari3`, `@benliangw`, `@caojx-google`,
-  `@kyuyeunk`
+  `@kyuyeunk`, `@xuefgu`, `@lxhfirenking`, `@Caslyn`, `@Lumosis`,
+  `@patemotter`, `@hmhsu`
 - **Tracking issue**:
   [#3210](https://github.com/vllm-project/vllm-torchtpu/issues/3210)
 
@@ -34,13 +35,15 @@ that needs it:
   implements it (see [Settings](#settings)).
 - `hooks.py`: this model's implementation of the shared-core hooks. Its config
   hook is registered in vLLM's `MODELS_CONFIG_MAP`: it keeps vLLM's own
-  Qwen3.5 checks, validates the settings and the `qwen3_5` and `tpu_*`
-  sections of `additional_config`, and fills TPU serving defaults the user
-  left unset where they were measured (see its docstring).
+  Qwen3.5 checks and validates the settings. It sets no serving default; a
+  default measured for this model is added there by the change that measured
+  it (see its docstring).
 - `validation/`: serving configs, golden outputs, and accuracy and performance
   baselines for this model's production configs. The first entries are the
-  serving configs of five benchmark points (prefill/decode
-  disaggregated) and the 1P1D accuracy gates (see `validation/README.md`).
+  1P1D accuracy gates and the serving configs of the two prefill/decode
+  disaggregated decode layouts whose legs they run (see
+  `validation/README.md`). The other InferenceX AgentX submission points are
+  in `scripts/vllm/benchmark/inferencex/qwen3.5/agentx/`.
 - `experimental/`: hill-climbing kernels and features that are not yet part of
   the production configs.
 

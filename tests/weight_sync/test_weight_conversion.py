@@ -537,3 +537,135 @@ def test_resolve_sharding_coords_requires_ep_group_under_ep(
     pc = SimpleNamespace(enable_expert_parallel=True, data_parallel_size=1)
     with pytest.raises(ValueError, match="ep_group is required"):
         resolve_sharding_coords(parallel_config=pc, tp_rank=0, tp_size=2, ep_group=None)
+
+
+def test_tied_keys_dedup_canonical_order_and_mismatch() -> None:
+    from vllm_torchtpu.weight_sync.weight_installer import (
+        ShardingCoords,
+        extract_sharding_map,
+        slice_tensor_for_shard,
+        stage_converted_weights,
+    )
+
+    model = torch.nn.Module()
+    shared = torch.nn.Parameter(torch.zeros(4, 4, dtype=torch.bfloat16))
+    model.a = shared
+    model.b = shared
+    m = json.dumps(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "expert_axis_grouped": False,
+            "stripes": {},
+            "tied_keys": [["a", "b"]],
+            "dropped_keys": [],
+            "rules": [
+                {
+                    "source_keys": ["a"],
+                    "target_keys": ["a"],
+                    "ops": [],
+                    "sharding": [None, None],
+                }
+            ],
+        }
+    )
+    t1 = torch.ones(4, 4, dtype=torch.bfloat16)
+    staged = stage_converted_weights(
+        model, {"a": t1, "b": t1.clone()}, m, ShardingCoords()
+    )
+    assert len(staged) == 1 and torch.equal(staged[0][1], t1)
+
+    with pytest.raises(ValueError, match="Tied parameter"):
+        stage_converted_weights(model, {"a": t1, "b": t1 * 2}, m, ShardingCoords())
+
+    smap = extract_sharding_map(json.loads(m))
+    assert smap["a"] == [None, None]
+    assert smap["b"] == [None, None]
+    assert torch.equal(
+        slice_tensor_for_shard("a", t1, [None, None], ShardingCoords()), t1
+    )
+
+
+def test_install_converted_weights_from_safetensors_and_per_param_sync(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from safetensors.torch import save_file
+
+    from vllm_torchtpu.weight_sync.weight_installer import (
+        ShardingCoords,
+        install_converted_weights,
+    )
+
+    m = json.dumps(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "expert_axis_grouped": False,
+            "stripes": {},
+            "tied_keys": [],
+            "dropped_keys": [],
+            "rules": [
+                {
+                    "source_keys": ["w1"],
+                    "target_keys": ["w1"],
+                    "ops": [],
+                    "sharding": [None, None],
+                },
+                {
+                    "source_keys": ["w2"],
+                    "target_keys": ["w2"],
+                    "ops": [],
+                    "sharding": [None, None],
+                },
+            ],
+        }
+    )
+    w1 = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4)
+    w2 = torch.arange(16, 32, dtype=torch.bfloat16).reshape(4, 4)
+    path = tmp_path / "weights.safetensors"
+    save_file({"w1": w1, "w2": w2}, str(path))
+
+    # CPU file-path install preserves buffer identity and does not sync TPU.
+    model = torch.nn.Module()
+    model.w1 = torch.nn.Parameter(torch.zeros(4, 4, dtype=torch.bfloat16))
+    model.w2 = torch.nn.Parameter(torch.zeros(4, 4, dtype=torch.bfloat16))
+    ptrs = (model.w1.data.data_ptr(), model.w2.data.data_ptr())
+    install_converted_weights(model, path, m, ShardingCoords())
+    assert (model.w1.data.data_ptr(), model.w2.data.data_ptr()) == ptrs
+    assert torch.equal(model.w1.data, w1) and torch.equal(model.w2.data, w2)
+
+    # TPU destination parameters synchronize once per parameter inside the loop.
+    import vllm_torchtpu
+
+    events: list[str] = []
+    p1_data = MagicMock(spec=torch.Tensor)
+    p1_data.device = SimpleNamespace(type="tpu")
+    p2_data = MagicMock(spec=torch.Tensor)
+    p2_data.device = SimpleNamespace(type="tpu")
+    p1_data.copy_.side_effect = lambda _src: events.append("copy:p1")
+    p2_data.copy_.side_effect = lambda _src: events.append("copy:p2")
+
+    def _record_sync(tensors: list[Any], *, wait: bool = False) -> None:
+        assert wait is True
+        assert len(tensors) == 1
+        tag = "p1" if tensors[0] is p1_data else "p2"
+        events.append(f"sync:{tag}")
+
+    fake_sync = MagicMock(side_effect=_record_sync)
+    fake_utils = SimpleNamespace(synchronize_tensors=fake_sync)
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.utils", fake_utils)
+    monkeypatch.setattr(vllm_torchtpu, "utils", fake_utils, raising=False)
+    fake_staged = [
+        (SimpleNamespace(data=p1_data), w1.t()),
+        (SimpleNamespace(data=p2_data), w2),
+    ]
+    monkeypatch.setattr(
+        "vllm_torchtpu.weight_sync.weight_installer.stage_converted_weights",
+        lambda *_args, **_kwargs: fake_staged,
+    )
+    install_converted_weights(model, str(path), m, ShardingCoords())
+    assert p1_data.copy_.call_args.args[0].is_contiguous()
+    assert events == ["copy:p1", "sync:p1", "copy:p2", "sync:p2"]
