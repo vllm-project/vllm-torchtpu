@@ -38,7 +38,10 @@ from vllm.sampling_params import StructuredOutputsParams
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.lora.torch_punica_tpu import PunicaWrapperTPU
 from vllm_torchtpu.runner import greedy_top_tokens, min_tokens
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner import (
+    TPUModelRunner,
+    _substitute_placeholder_token,
+)
 
 
 class _HeadShard(torch.nn.Module):
@@ -465,6 +468,41 @@ def test_runner_selected_top_tokens_match_selected_logits_argmax():
         logits = TPUModelRunner.compute_selected_logits(runner, hidden_states, indices)
 
     assert torch.equal(tokens, torch.argmax(logits, dim=-1, keepdim=True))
+
+
+def test_runner_top_tokens_and_substitute_match_the_separate_programs():
+    """The fused program returns compute_selected_top_tokens' tokens and the
+    placeholder substitution of them, and leaves its input_ids untouched."""
+    gen = torch.Generator().manual_seed(0)
+    weight = torch.randn(64, 8, generator=gen)
+    hidden_states = torch.randn(16, 8, generator=gen)
+    indices = torch.tensor([0, 1, 2, 2], dtype=torch.int32)
+    input_ids = torch.tensor([5] * 3 + [0] * 13, dtype=torch.int32)
+    cur = torch.tensor([2, 0, 1, *range(3, 16)], dtype=torch.int32)
+    pre = torch.tensor([0, 1, 2] + [-1] * 13, dtype=torch.int32)
+    runner = _runner(weight)
+
+    with torch.compiler.set_stance("force_eager"):
+        tokens, next_input_ids = (
+            TPUModelRunner.compute_selected_top_tokens_and_substitute(
+                runner, hidden_states, indices, input_ids, cur, pre
+            )
+        )
+        want_tokens = TPUModelRunner.compute_selected_top_tokens(
+            runner, hidden_states, indices
+        )
+        want_ids = _substitute_placeholder_token(
+            input_ids.clone(), cur, pre, want_tokens
+        )
+
+    assert torch.equal(tokens, want_tokens)
+    assert torch.equal(next_input_ids, want_ids)
+    assert next_input_ids[:3].tolist() == [
+        want_tokens[1].item(),
+        want_tokens[2].item(),
+        want_tokens[0].item(),
+    ]
+    assert input_ids.tolist() == [5] * 3 + [0] * 13
 
 
 def test_runner_step_choice():

@@ -22,6 +22,7 @@ import torch
 from vllm_torchtpu import envs
 from vllm_torchtpu.runner.tpu_runner import (
     TPUModelRunner,
+    _PredictedSubstitution,
     _substitute_placeholder_token,
 )
 
@@ -48,6 +49,8 @@ def test_substitution_disabled_by_default():
     runner = SimpleNamespace(
         _fast_token_substitution=False,
         _subst_index_upload=None,
+        _predicted_substitution=None,
+        _chunk_substitution=None,
         device=torch.device("cpu"),
         _pre_async_results=SimpleNamespace(
             next_tokens_tpu=torch.tensor([101, 102, 103, 104], dtype=torch.int64)
@@ -73,6 +76,8 @@ def test_substitution_enabled_fast_path():
     runner = SimpleNamespace(
         _fast_token_substitution=True,
         _subst_index_upload=None,
+        _predicted_substitution=None,
+        _chunk_substitution=None,
         device=torch.device("cpu"),
         _pre_async_results=SimpleNamespace(
             next_tokens_tpu=torch.tensor([201, 202, 203, 204], dtype=torch.int64)
@@ -118,6 +123,8 @@ def test_unchanged_substitution_indices_upload_once():
     runner = SimpleNamespace(
         _fast_token_substitution=False,
         _subst_index_upload=None,
+        _predicted_substitution=None,
+        _chunk_substitution=None,
         device=torch.device("cpu"),
         _pre_async_results=SimpleNamespace(
             next_tokens_tpu=torch.tensor([[11], [12], [13]], dtype=torch.int64)
@@ -141,3 +148,76 @@ def test_unchanged_substitution_indices_upload_once():
         out, changed = substitute((cur, np.array([2, 0], dtype=np.int32)))
         assert out.tolist() == [13, 11, -1, -1]
         assert not any(a is b for a, b in zip(first, changed))
+
+
+def _steady_runner(next_tokens):
+    return SimpleNamespace(
+        _fast_token_substitution=False,
+        _subst_index_upload=None,
+        _predicted_substitution=None,
+        _chunk_substitution=None,
+        device=torch.device("cpu"),
+        _pre_async_results=SimpleNamespace(next_tokens_tpu=next_tokens),
+    )
+
+
+def test_predicted_substitution_is_taken_only_for_the_same_inputs():
+    """The previous step's top-tokens program ran this step's substitution
+    when it saw the same index arrays, upload and source tokens; anything
+    else substitutes here."""
+    tokens = torch.tensor([[11], [12], [13]], dtype=torch.int64)
+    runner = _steady_runner(tokens)
+    cur = np.array([0, 1], dtype=np.int32)
+    pre = np.array([0, 1], dtype=np.int32)
+    input_ids = torch.full((4,), -1, dtype=torch.int32)
+
+    with torch.compiler.set_stance("force_eager"):
+        out = TPUModelRunner._apply_async_token_substitution(
+            runner, input_ids, cur, pre
+        )
+        assert out.tolist() == [11, 12, -1, -1]
+        key, chunk_ids, cur_dev, pre_dev = runner._chunk_substitution
+        assert chunk_ids is input_ids
+
+        predicted = torch.tensor([7, 8, -1, -1], dtype=torch.int32)
+
+        def predict(**changes):
+            fields = dict(
+                key=key, input_ids=input_ids, tokens=tokens, next_input_ids=predicted
+            )
+            fields.update(changes)
+            runner._predicted_substitution = _PredictedSubstitution(**fields)
+
+        predict()
+        out = TPUModelRunner._apply_async_token_substitution(
+            runner, input_ids, cur, pre
+        )
+        assert out is predicted
+        # Taken once: a later step without a new prediction substitutes.
+        assert runner._predicted_substitution is None
+
+        for changes in (
+            {"tokens": tokens.clone()},
+            {"input_ids": input_ids.clone()},
+            {"key": (4, b"", b"")},
+        ):
+            predict(**changes)
+            out = TPUModelRunner._apply_async_token_substitution(
+                runner, input_ids, cur, pre
+            )
+            assert out is not predicted
+            assert out.tolist() == [11, 12, -1, -1]
+
+
+def test_no_substitution_drops_the_prediction():
+    runner = _steady_runner(torch.tensor([[11]], dtype=torch.int64))
+    runner._predicted_substitution = object()
+    runner._chunk_substitution = object()
+    empty = np.array([], dtype=np.int32)
+    input_ids = torch.zeros(4, dtype=torch.int32)
+    out = TPUModelRunner._apply_async_token_substitution(
+        runner, input_ids, empty, empty
+    )
+    assert out is input_ids
+    assert runner._predicted_substitution is None
+    assert runner._chunk_substitution is None

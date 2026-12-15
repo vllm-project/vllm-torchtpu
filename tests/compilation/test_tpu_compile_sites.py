@@ -411,6 +411,7 @@ DISPATCHED_DIRECTLY = [
     ("runner.tpu_runner", "_rollback_offsets_migrate_compiled"),
     ("runner.tpu_runner", "TPUModelRunner.compute_selected_logits"),
     ("runner.tpu_runner", "TPUModelRunner.compute_selected_top_tokens"),
+    ("runner.tpu_runner", "TPUModelRunner.compute_selected_top_tokens_and_substitute"),
     ("runner.tpu_runner", "TPUModelRunner.gather_logprobs"),
     ("runner.tpu_runner", "TPUModelRunner.sample_from_logits"),
     ("runner.tpu_runner", "TPUModelRunner.spec_gather_bonus_and_target_logits"),
