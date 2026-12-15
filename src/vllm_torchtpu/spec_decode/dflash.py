@@ -391,6 +391,7 @@ class DFlashProposer:
                 attn_impl.use_causal_mask = layer_causal_list[i]
                 attn_impl.chunk_prefill_size = prefill_stage_size
                 attn_impl.kv_replicated_over_dcp = dcp > 1
+                attn_impl.kv_update_only_requested = True
                 sharded = (
                     self._draft_dcp_attention(attn_obj, attn_impl, dcp)
                     if dcp > 1
@@ -1287,7 +1288,15 @@ class DFlashProposer:
             kv_cache = attn_obj.kv_cache
             attn_impl = attn_obj.impl
 
-            # Use normal forward pass to run RPA v3 and update KV cache
+            # Write the context K/V through the layer's attention kernel. Where
+            # the kernel has no kv_update_only mode, a normal forward writes the
+            # same cache and its output is discarded.
+            forward_kwargs: dict[str, bool] = {}
+            if (
+                isinstance(attn_impl, PallasAttentionBackendImpl)
+                and attn_impl.has_kv_update_only_kernel
+            ):
+                forward_kwargs["kv_update_only"] = True
             attn_impl.forward(
                 layer=attn_obj,
                 query=roped_q_all[i],
@@ -1295,6 +1304,7 @@ class DFlashProposer:
                 value=all_v[i],
                 kv_cache=kv_cache,
                 attn_metadata=draft_md_tuple[i],
+                **forward_kwargs,
             )
 
         return hidden_states
