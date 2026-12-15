@@ -54,6 +54,8 @@ from vllm_torchtpu.kv_cache_compat import (
     KVCacheLayerConfigLike,
     LayerWithKVCacheConfig,
     replace_layer_manager_params,
+    replace_layer_spec,
+    unwrap_layer_spec,
 )
 from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
     extract_mamba_step_metadata,
@@ -502,12 +504,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         )
         self.conv1d.weight.data = self.conv1d.weight.data.unsqueeze(1)
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
-        spec = super().get_kv_cache_spec(vllm_config)
-        if spec is None:
-            return None
+    def _localize_spec_for_pcp(
+        self, spec: KVCacheSpec, vllm_config: VllmConfig
+    ) -> MambaSpec:
         assert isinstance(spec, MambaSpec)
-        spec = _localize_gdn_mamba_spec_for_pcp(
+        return _localize_gdn_mamba_spec_for_pcp(
             spec,
             _get_pcp_size(vllm_config),
             num_kq_heads=self.tp_head_geometry.local_num_kq_heads,
@@ -515,6 +516,12 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             d_k=self.head_k_dim,
             d_v=self.head_v_dim,
         )
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
+        spec = super().get_kv_cache_spec(vllm_config)
+        if spec is None:
+            return None
+        spec = self._localize_spec_for_pcp(spec, vllm_config)
         if not HAS_KV_CACHE_LAYER_CONFIG and prefill_checkpoint_enabled(vllm_config):
             # Gate only on config shared across all processes so every stage and
             # rank declares identical MambaSpecs (required by the scheduler).
@@ -534,6 +541,9 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         config = QwenGatedDeltaNetAttention.get_kv_cache_config(self, vllm_config)
         if config is None:
             return None
+        config = replace_layer_spec(
+            config, self._localize_spec_for_pcp(unwrap_layer_spec(config), vllm_config)
+        )
         if prefill_checkpoint_enabled(vllm_config):
             return replace_layer_manager_params(
                 config,

@@ -619,8 +619,8 @@ class PLEStateCache(nn.Module, MambaBase):
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         return self._state_spec_layer[0].get_state_dtype()
 
-    def get_prefill_checkpoint_alignment(self) -> int | None:
-        return self._state_spec_layer[0].get_prefill_checkpoint_alignment()
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        return self._state_spec_layer[0].get_cache_checkpoint_alignment()
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
         return self._state_spec_layer[0].get_kv_cache_spec(vllm_config)

@@ -1153,13 +1153,13 @@ def test_ple_cache_shares_the_gdn_state_spec(monkeypatch: pytest.MonkeyPatch) ->
     model = qwen4_model.Qwen4ExpModel(vllm_config=vllm_config, prefix="model")
     ple_cache = model.layers[0].ple_cache
     gdn = model.layers[0].linear_attn
-    gdn.get_kv_cache_spec = lambda config: ("gdn spec", config)
-    gdn.get_prefill_checkpoint_alignment = lambda: 1
+    gdn.get_kv_cache_config = lambda config: ("gdn config", config)
+    gdn.get_cache_checkpoint_alignment = lambda: 1
     assert vllm_config.compilation_config.static_forward_context == {
         "model.layers.0.ple": ple_cache
     }
-    assert ple_cache.get_kv_cache_spec(vllm_config) == ("gdn spec", vllm_config)
-    assert ple_cache.get_prefill_checkpoint_alignment() == 1
+    assert ple_cache.get_kv_cache_config(vllm_config) == ("gdn config", vllm_config)
+    assert ple_cache.get_cache_checkpoint_alignment() == 1
     assert "linear_attn" not in dict(ple_cache.named_modules())
 
 
