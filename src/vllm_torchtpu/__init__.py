@@ -1055,6 +1055,8 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
     those logical page sizes to the generic hybrid coordinator instead of
     rejecting the config.
     """
+    import functools
+    import inspect
     import math
     import sys
     from dataclasses import replace
@@ -1253,30 +1255,25 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
     coordinator_factory = kv_cache_coordinator.get_kv_cache_coordinator
     if not getattr(coordinator_factory, "_tpu_hybrid_pcp_coordinator_patch", False):
         original_factory = coordinator_factory
+        # Bind by name: vLLM v0.35 dropped use_eagle, pcp_world_size, and
+        # num_prefill_lookahead from the factory, and v0.34 still takes them.
+        factory_signature = inspect.signature(original_factory)
 
-        def _get_coordinator_with_logical_pcp_blocks(
-            kv_cache_config,
-            max_model_len,
-            max_in_flight_tokens,
-            use_eagle,
-            enable_caching,
-            enable_kv_cache_events,
-            dcp_world_size,
-            pcp_world_size,
-            scheduler_block_size,
-            hash_block_size,
-            metrics_collector=None,
-            num_hash_lookahead_tokens=0,
-            num_prefill_lookahead=0,
-            allow_partial_hash_hits: bool = True,
-            **kwargs,
-        ):
+        @functools.wraps(original_factory)
+        def _get_coordinator_with_logical_pcp_blocks(*args, **kwargs):
+            bound = factory_signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            factory_args = bound.arguments
+            kv_cache_config = factory_args["kv_cache_config"]
+            dcp_world_size = factory_args["dcp_world_size"]
+            scheduler_block_size = factory_args["scheduler_block_size"]
+            pcp_world_size = factory_args.get("pcp_world_size", 1)
             groups = kv_cache_config.kv_cache_groups
             logical_pcp_world_size = pcp_world_size
             if pcp_world_size == 1 and _is_attention_mamba_hybrid(groups):
-                # vLLM 0.26's Scheduler already folds PCP into
-                # scheduler_block_size, but hard-codes pcp_world_size=1 when
-                # constructing KVCacheManager. Recover the folded PCP factor
+                # The Scheduler folds PCP into scheduler_block_size (via
+                # resolve_kv_cache_block_sizes above) but never passes a PCP
+                # size to the KVCacheManager. Recover the folded PCP factor
                 # from the logical scheduler block and the rank-local specs.
                 physical_scheduler_block_size = math.lcm(
                     *(
@@ -1314,32 +1311,17 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
                 # passing pcp_world_size=1 avoids multiplying block sizes
                 # twice and keeps its prefix-cache lookup, hashing, and
                 # allocation invariants internally consistent.
-                kv_cache_config = replace(
+                factory_args["kv_cache_config"] = replace(
                     kv_cache_config,
                     kv_cache_groups=[
                         _group_with_effective_block_size(group, logical_pcp_world_size)
                         for group in kv_cache_config.kv_cache_groups
                     ],
                 )
-                pcp_world_size = 1
+                if "pcp_world_size" in factory_args:
+                    factory_args["pcp_world_size"] = 1
 
-            return original_factory(
-                kv_cache_config,
-                max_model_len,
-                max_in_flight_tokens,
-                use_eagle,
-                enable_caching,
-                enable_kv_cache_events,
-                dcp_world_size,
-                pcp_world_size,
-                scheduler_block_size,
-                hash_block_size,
-                metrics_collector=metrics_collector,
-                num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-                num_prefill_lookahead=num_prefill_lookahead,
-                allow_partial_hash_hits=allow_partial_hash_hits,
-                **kwargs,
-            )
+            return original_factory(*bound.args, **bound.kwargs)
 
         _get_coordinator_with_logical_pcp_blocks._tpu_hybrid_pcp_coordinator_patch = (
             True
@@ -1612,10 +1594,12 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
         kv_cache_config = init_args["kv_cache_config"]
         hash_block_size = init_args["hash_block_size"]
         num_prefill_lookahead = init_args.get("num_prefill_lookahead", 0)
+        # vLLM v0.35 passes no pcp_world_size; _dcp_fine_prefix_match_unit
+        # already keeps hash == block under PCP, so `fine` stays False there.
         fine = (
             init_args["enable_caching"]
             and init_args["dcp_world_size"] > 1
-            and init_args["pcp_world_size"] == 1
+            and init_args.get("pcp_world_size", 1) == 1
             and len(kv_cache_config.kv_cache_groups) == 1
             and hash_block_size < init_args["scheduler_block_size"]
         )
@@ -1629,15 +1613,17 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
         manager = self.single_type_managers[0]
         group0 = kv_cache_config.kv_cache_groups[0]
         if HAS_KV_CACHE_LAYER_CONFIG:
+            # vLLM v0.35 keeps no EAGLE trailing-block drop: lookahead block
+            # hashes (num_hash_lookahead_tokens) cover the drafter's tokens.
             self.group_block_size = group0.block_size
             self.manager_config = group0.manager_config
         else:
             self.kv_cache_spec = group0.kv_cache_spec
+            self.pcp_world_size = init_args["pcp_world_size"]
+            manager.use_eagle = 0 in self.drop_eagle_group_ids
         self.dcp_world_size = manager.dcp_world_size
-        self.pcp_world_size = init_args["pcp_world_size"]
         self.block_size = manager.block_size
         self.hash_block_size = hash_block_size
-        manager.use_eagle = 0 in self.drop_eagle_group_ids
         if not type(manager).supports_fine_grained_hash_lookup:
             raise ValueError(
                 f"{type(manager).__name__} does not support prefix hits finer "
@@ -1650,7 +1636,11 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
             )
         # EAGLE/MTP drops one hash unit (not a whole block) from each hit; it
         # must still cover the multi-module prefill lookahead.
-        if self.drop_eagle_group_ids and hash_block_size < num_prefill_lookahead:
+        if (
+            not HAS_KV_CACHE_LAYER_CONFIG
+            and self.drop_eagle_group_ids
+            and hash_block_size < num_prefill_lookahead
+        ):
             raise ValueError(
                 f"prefix_match_unit={hash_block_size} must be >= "
                 f"num_speculative_tokens={num_prefill_lookahead}."
@@ -1661,8 +1651,14 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
         manager.cache_hit_alignment_tokens = hash_block_size
 
     @functools.wraps(original_find)
-    def find_longest_cache_hit(self, block_hashes, max_cache_hit_length):
+    def find_longest_cache_hit(
+        self, block_hashes, max_cache_hit_length, num_request_tokens=None
+    ):
         if not self.enable_partial_hash_hits:
+            if HAS_KV_CACHE_LAYER_CONFIG:
+                return original_find(
+                    self, block_hashes, max_cache_hit_length, num_request_tokens
+                )
             return original_find(self, block_hashes, max_cache_hit_length)
         # Same as upstream but aligned to the hash unit, which switches
         # FullAttentionManager to its fine-grained probe; a hit ending inside
@@ -1676,10 +1672,9 @@ def _patch_vllm_dcp_fine_prefix_hits() -> None:
                 block_pool=self.block_pool,
                 block_size=self.group_block_size,
                 manager_config=self.manager_config,
-                drop_eagle_block=0 in self.drop_eagle_group_ids,
                 alignment_tokens=self.hash_block_size,
                 dcp_world_size=self.dcp_world_size,
-                pcp_world_size=self.pcp_world_size,
+                num_request_tokens=num_request_tokens,
             )
         else:
             hit_blocks, hit_length = manager.find_longest_cache_hit(
