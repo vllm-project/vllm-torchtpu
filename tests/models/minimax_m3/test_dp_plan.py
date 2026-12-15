@@ -131,6 +131,11 @@ def test_check_envs(monkeypatch):
     monkeypatch.setenv("TPU_MINIMAX_M3_SHARED_IN_COMBINE", "1")
     with pytest.raises(ValueError, match="SHARED_IN_COMBINE"):
         dp_plan.check_envs()
+    # The stack default (1, from 4096 rows) on a 512-token decode never applies.
+    monkeypatch.setenv("TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS", "4096")
+    dp_plan.check_envs(512)
+    with pytest.raises(ValueError, match="SHARED_IN_COMBINE"):
+        dp_plan.check_envs(8192)
 
 
 def test_glue_k25_inert_under_dp(monkeypatch):

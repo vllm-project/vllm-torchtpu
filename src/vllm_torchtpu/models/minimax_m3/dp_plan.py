@@ -99,6 +99,12 @@ FATAL_ENVS: dict[str, str] = {
     ),
 }
 
+# A fatal lever that only applies from a step size on: inert (logged, not
+# refused) when that size exceeds the engine's largest step.
+FATAL_MIN_TOKENS: dict[str, str] = {
+    "TPU_MINIMAX_M3_SHARED_IN_COMBINE": "TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS",
+}
+
 
 def partitions(vllm_config: Any) -> int:
     """``additional_config["kv_rank_partitions"]`` (0 when unset)."""
@@ -142,8 +148,12 @@ def active() -> bool:
     return _ACTIVE
 
 
-def check_envs() -> None:
-    """Refuse `FATAL_ENVS` and log the set `IGNORED_ENVS` (model init)."""
+def check_envs(max_step_tokens: int = 0) -> None:
+    """Refuse `FATAL_ENVS` and log the set `IGNORED_ENVS` (model init).
+    ``max_step_tokens`` (> 0, the engine's max_num_batched_tokens): a fatal
+    lever whose `FATAL_MIN_TOKENS` threshold is above it never applies, so it
+    is only logged (e.g. the stack's shared-in-combine default at 4096 rows
+    on a 512-token decode)."""
     from vllm_torchtpu import envs
 
     def is_set(name: str) -> bool:
@@ -153,13 +163,30 @@ def check_envs() -> None:
             return False
         return bool(value) and str(value).strip() not in ("", "0")
 
-    fatal = [f"{name} ({why})" for name, why in FATAL_ENVS.items() if is_set(name)]
+    def inert(name: str) -> bool:
+        threshold = FATAL_MIN_TOKENS.get(name)
+        return (
+            threshold is not None
+            and max_step_tokens > 0
+            and int(getattr(envs, threshold)) > max_step_tokens
+        )
+
+    fatal = [
+        f"{name} ({why})"
+        for name, why in FATAL_ENVS.items()
+        if is_set(name) and not inert(name)
+    ]
     if fatal:
         raise ValueError(
             "MiniMax M3 decode DP attention (kv_rank_partitions) does not "
             "combine with: " + "; ".join(fatal)
         )
     ignored = [f"{name} ({why})" for name, why in IGNORED_ENVS.items() if is_set(name)]
+    ignored += [
+        f"{name} (its {FATAL_MIN_TOKENS[name]} is above the {max_step_tokens}-token step)"
+        for name in FATAL_ENVS
+        if is_set(name) and inert(name)
+    ]
     if ignored:
         logger.warning(
             "MiniMax M3 decode DP attention ignores these levers (set, or on "

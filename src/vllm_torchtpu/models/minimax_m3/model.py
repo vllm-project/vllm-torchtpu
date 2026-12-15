@@ -1262,7 +1262,7 @@ class MiniMaxM3Model(nn.Module):
             else None
         )
         if self.dp_attention:
-            dp_plan.check_envs()
+            dp_plan.check_envs(vllm_config.scheduler_config.max_num_batched_tokens)
             if self.sp_mode != "off":
                 logger.warning(
                     "MiniMax-M3 decode DP attention: sequence parallelism "
