@@ -150,6 +150,29 @@ def test_dspark_context_kv_uses_kv_only_mode(monkeypatch):
     assert torch.equal(inserted[0], x[:, :HEAD_DIM] + 1)
 
 
+def test_dspark_context_kv_layers_share_one_stage_cache(monkeypatch):
+    """Draft layers write context KV under one stage cache, so their RoPE rows
+    and cache slots are computed once, as in a target stage."""
+    attn, _ = _attn(monkeypatch)
+    scopes = []
+    monkeypatch.setattr(
+        v2_dspark,
+        "_insert_context_kv",
+        lambda a, kv, pos, md: scopes.append(v2_attn._active_stage_attn_cache),
+    )
+    model = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=16),
+        layers=[SimpleNamespace(attn=attn)] * 3,
+    )
+    x = torch.randn(2, 16, dtype=torch.bfloat16)
+    v2_dspark.DSparkDeepseekV41Model.precompute_and_store_context_kv(
+        model, x, torch.tensor([4, 5], dtype=torch.int32), [None] * 3
+    )
+    assert len(scopes) == 3 and scopes[0] is not None
+    assert all(scope is scopes[0] for scope in scopes)
+    assert v2_attn._active_stage_attn_cache is None
+
+
 def test_unfused_context_kv_rotates_once():
     attn = SimpleNamespace(
         _fused_preprocess=False,
