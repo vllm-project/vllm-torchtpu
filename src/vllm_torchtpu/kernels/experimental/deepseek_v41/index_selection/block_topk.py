@@ -157,6 +157,11 @@ def _selection_plan(rows, width, k, block_size, maxima_block, publish_fine, publ
     return None
 
 
+def can_skip_short_rows(k: int, publish_block: int, publish: int) -> bool:
+    """Whether short rows (length <= k) can bypass reads while still publishing."""
+    return not publish or pl.cdiv(k, publish_block) <= publish
+
+
 # Not jitted: an inner jit boundary would drop the scheduling-group metadata.
 def block_topk(
     scores: jax.Array,
@@ -215,7 +220,12 @@ def block_topk(
     block_width, blocks, fetch_limit, fetch_block, resident, buffers = plan
     fold = block_size // maxima_block
     fine = fetch_block != block_size
-    skip_short = skip_short_rows and (not publish or pl.cdiv(k, fetch_block) <= publish)
+    if skip_short_rows and not can_skip_short_rows(k, fetch_block, publish):
+        raise ValueError(
+            f"skip_short_rows requires publish == 0 or cdiv(k, fetch_block) <= publish "
+            f"(got k={k}, fetch_block={fetch_block}, publish={publish})"
+        )
+    skip_short = skip_short_rows
     # A short row can stage its visible scores alongside the supplied maxima.
     # This replaces one scattered DMA per selected block with a single row read.
     cache_live_scores = fine or (given and fold == 1 and not publish)

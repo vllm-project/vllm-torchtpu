@@ -232,9 +232,21 @@ def canonical_candidate_blocks(
     tokens, per_query = candidates.shape
     pairs = offsets.shape[0] - 1
     blocks = pl.cdiv(width, block)
+    if (
+        block <= 0
+        or block > PAGE_RECORDS
+        or PAGE_RECORDS % block
+        or per_query % alignment
+        or page_size % block
+    ):
+        raise NotImplementedError(
+            f"Candidate metadata needs {alignment}-aligned candidate rows, "
+            f"block dividing {PAGE_RECORDS}, and page_size // block a power of two; "
+            f"got per_query={per_query}, block={block}, page_size={page_size}"
+        )
     per_page = page_size // block
     shift = per_page.bit_length() - 1
-    if per_query % alignment or page_size % block or per_page & (per_page - 1):
+    if per_page & (per_page - 1):
         raise NotImplementedError(
             f"Candidate metadata needs {alignment}-aligned candidate rows and "
             f"page_size // block a power of two; got per_query={per_query}, "
@@ -594,6 +606,22 @@ def gather_candidate_keys(
         Packed int32 K of shape [packed_rows, PAGE_RECORDS], with equal-sized
         contiguous regions per group; skipped tiles remain uninitialized.
     """
+    if (
+        block <= 0
+        or block > PAGE_RECORDS
+        or PAGE_RECORDS % block
+        or layout.page_size % block
+    ):
+        raise ValueError(
+            f"Candidate gather requires block dividing both {PAGE_RECORDS} and "
+            f"page_size={layout.page_size}; got block={block}"
+        )
+    per_page = PAGE_RECORDS // block
+    if physical_block_ids.shape[1] % per_page:
+        raise ValueError(
+            f"physical_block_ids width {physical_block_ids.shape[1]} must be a "
+            f"multiple of {per_page} for block={block}"
+        )
     info = plsc.get_sparse_core_info()
     lanes, units = info.num_lanes, info.num_cores * info.num_subcores
     config = PAGED_MQA_FRAGMENT_GATHER_CONFIG.get((block, layout.page_size, len(banks)))
@@ -607,7 +635,6 @@ def gather_candidate_keys(
         config = PAGED_MQA_GATHER_CONFIG.get((block, len(banks)), (group, buffers))
     group, buffers = config
     count = physical_block_ids.size
-    per_page = PAGE_RECORDS // block
     source_per_page = layout.page_size // block
     span = group * PAGE_ROWS
     per_unit = pl.cdiv(count, units * group) * group
