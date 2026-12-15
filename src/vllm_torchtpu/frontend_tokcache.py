@@ -479,14 +479,18 @@ def _build_cache_for(
         # encode_batch() runs inside py.allow_threads like vLLM's stock path.
         return get_tok().encode_batch([s], add_special_tokens=False)[0].ids
 
-    # Safety checks: boundary token is atomic and post-processor adds nothing.
+    # Safety checks: the boundary token is atomic, and neither the copy's
+    # post-processor nor the tokenizer itself adds a token, with
+    # add_special_tokens on or off (the cached path serves both).
     probe = "x<|im_start|>user\nhi<|im_end|>\n"
     t = get_tok()
+    probe_ids = encode(probe)
     if (
         t.encode("a", add_special_tokens=True).ids
         != t.encode("a", add_special_tokens=False).ids
-        or encode(probe) != tokenizer(probe, add_special_tokens=False)["input_ids"]
-        or encode(probe).count(boundary_id) != 1
+        or probe_ids != tokenizer(probe, add_special_tokens=False)["input_ids"]
+        or probe_ids != tokenizer(probe, add_special_tokens=True)["input_ids"]
+        or probe_ids.count(boundary_id) != 1
     ):
         logger.warning("%s tokenizer safety probe failed; not enabled", _LOG_PREFIX)
         return None
@@ -578,7 +582,11 @@ def maybe_install_tokenize_prefix_cache(max_tokens: int = MAX_TOKENS) -> bool:
                 and isinstance(prompt.get("prompt"), str)
             ):
                 kw = params.get_encode_kwargs()
-                if set(kw) <= {"truncation", "max_length", "add_special_tokens"}:
+                plain = set(kw) <= {"truncation", "max_length", "add_special_tokens"}
+                max_len = kw.get("max_length")
+                # Truncation without a max_length truncates to the tokenizer's
+                # model_max_length, which only vLLM's path applies.
+                if plain and not (kw.get("truncation") and max_len is None):
                     cache = caches.get(self)
                     if cache is not None:
                         ids = cache.encode(prompt["prompt"])
@@ -586,7 +594,6 @@ def maybe_install_tokenize_prefix_cache(max_tokens: int = MAX_TOKENS) -> bool:
                             # A verify mismatch turned it off for good and
                             # freed its entries: drop it at once.
                             caches.turn_off()
-                        max_len = kw.get("max_length")
                         if not (
                             kw.get("truncation")
                             and max_len is not None

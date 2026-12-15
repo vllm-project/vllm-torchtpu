@@ -399,7 +399,7 @@ def test_concurrent_conversations_get_exact_tokens_and_consistent_counts():
     )
 
 
-def _toy_hf_tokenizer():
+def _toy_hf_tokenizer(cls=PreTrainedTokenizerFast):
     t = Tokenizer(models.BPE())
     t.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     t.decoder = decoders.ByteLevel()
@@ -410,7 +410,7 @@ def _toy_hf_tokenizer():
         show_progress=False,
     )
     t.train_from_iterator(["user hi assistant hello world"] * 20, trainer)
-    return PreTrainedTokenizerFast(tokenizer_object=t)
+    return cls(tokenizer_object=t)
 
 
 def test_installed_cache_uses_the_deployed_sizes():
@@ -748,6 +748,48 @@ def test_patched_renderer_leaves_truncation_to_vllm(patched_renderer):
     expected = unpatched(renderer, dict(prompt), params)
     assert len(expected["prompt_token_ids"]) == 10
     assert renderer._tokenize_prompt(dict(prompt), params) == expected
+
+
+def test_truncation_without_a_max_length_is_left_to_vllm(patched_renderer):
+    """Truncation with no max_length truncates to the tokenizer's
+    model_max_length, which the cached path does not apply."""
+    renderer, unpatched = patched_renderer
+    renderer.tokenizer.model_max_length = 10
+    params = SimpleNamespace(
+        return_token_offsets=False,
+        get_encode_kwargs=lambda: {"truncation": True, "add_special_tokens": False},
+    )
+    prompt = {"prompt": _turns(1)}
+    expected = unpatched(renderer, dict(prompt), params)
+    assert len(expected["prompt_token_ids"]) == 10
+    assert renderer._tokenize_prompt(dict(prompt), params) == expected
+
+
+class _AddsATokenInPython(PreTrainedTokenizerFast):
+    """Adds a token itself when add_special_tokens is on, which a copy of its
+    Rust tokenizer does not do."""
+
+    def __call__(self, text, *args, add_special_tokens=True, **kwargs):
+        enc = super().__call__(
+            text, *args, add_special_tokens=add_special_tokens, **kwargs
+        )
+        if add_special_tokens:
+            end = self.convert_tokens_to_ids("<|im_end|>")
+            enc["input_ids"] = [end, *enc["input_ids"]]
+        return enc
+
+
+def test_a_tokenizer_that_adds_tokens_itself_gets_no_cache(patched_renderer):
+    """The safety probe also compares the tokenizer's own output with
+    add_special_tokens on, since the cached path serves such prompts too."""
+    renderer, unpatched = patched_renderer
+    renderer.tokenizer = _toy_hf_tokenizer(_AddsATokenInPython)
+    assert tokcache_mod._build_cache_for(renderer.tokenizer) is None
+    params = TokenizeParams(max_total_tokens=None, add_special_tokens=True)
+    for n in (1, 2):
+        prompt = {"prompt": _turns(n)}
+        expected = unpatched(renderer, dict(prompt), params)
+        assert renderer._tokenize_prompt(dict(prompt), params) == expected
 
 
 if __name__ == "__main__":
