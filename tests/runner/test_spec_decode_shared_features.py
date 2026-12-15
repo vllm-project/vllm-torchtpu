@@ -625,9 +625,24 @@ def _copy_state(tokens: torch.Tensor) -> AsyncTPUCopyState:
     )
 
 
+def _spy_token_lists(monkeypatch) -> list:
+    """Counts `valid_token_lists` calls from the runner and the async output."""
+    calls = []
+    real = async_output.valid_token_lists
+
+    def spy(tokens):
+        calls.append(1)
+        return real(tokens)
+
+    monkeypatch.setattr(async_output, "valid_token_lists", spy)
+    monkeypatch.setattr(tpu_runner, "valid_token_lists", spy)
+    return calls
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_host_token_lists_output(monkeypatch, enabled):
     _features(monkeypatch, host_token_lists=enabled)
+    calls = _spy_token_lists(monkeypatch)
     tokens = torch.tensor([[1, 2, -1], [3, -1, -1], [4, 5, 6]])
     out = AsyncTPUModelRunnerOutput(
         model_runner_output=ModelRunnerOutput(req_ids=["a", "b", "c"]),
@@ -635,6 +650,7 @@ def test_host_token_lists_output(monkeypatch, enabled):
         discard_sampled_tokens_req_indices=[1],
     ).get_output()
     assert out.sampled_token_ids == [[1, 2], [], [4, 5, 6]]
+    assert len(calls) == int(enabled)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -642,6 +658,7 @@ def test_host_token_lists_in_modify_prev_results(monkeypatch, enabled):
     """`_modify_prev_results` builds the previous step's per-request token
     lists the same way with host_token_lists on or off."""
     _features(monkeypatch, host_token_lists=enabled)
+    calls = _spy_token_lists(monkeypatch)
     # Step results: request a accepted one draft, b none, c two; b's tokens
     # are discarded (e.g. a chunked prefill), so b keeps its placeholder.
     tokens = torch.tensor([[1, 2, -1], [3, -1, -1], [4, 5, 6]])
@@ -675,6 +692,7 @@ def test_host_token_lists_in_modify_prev_results(monkeypatch, enabled):
     assert runner.input_batch.num_tokens_no_spec.tolist() == [3, 4, 4]
     assert runner.input_batch.token_ids_cpu[0, 1:3].tolist() == [1, 2]
     assert runner.input_batch.token_ids_cpu[2, 1:4].tolist() == [4, 5, 6]
+    assert len(calls) == int(enabled)
 
 
 def _dynamo_graphs() -> int:

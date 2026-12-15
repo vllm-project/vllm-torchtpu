@@ -39,8 +39,8 @@ def valid_token_lists(tokens_cpu: torch.Tensor) -> list[list[int]]:
 
     The same lists as ``[seq.tolist() for seq in
     tokens_cpu[tokens_cpu != INVALID_TOKEN_ID].split(gen_lens)]``, built in
-    plain Python: for the few rows of a decode step this is ~2.5 us where
-    the four torch CPU ops take ~33 us (`SharedFeatures.host_token_lists`).
+    plain Python instead of four torch CPU ops
+    (`SharedFeatures.host_token_lists`).
     """
     return [
         [token for token in row if token != INVALID_TOKEN_ID]

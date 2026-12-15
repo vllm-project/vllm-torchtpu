@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, create_autospec
 import numpy as np
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from runner_output_test_utils import (
     _assert_same_logprobs_lists,
     _blocking_logprobs_lists,
@@ -244,7 +245,11 @@ def test_logprobs_lists_keeps_accepted_rows_in_request_order():
     assert trimmed.logprob_token_ids[:, 0].tolist() == [0, 1, 4, 5, 6, 100, 101]
 
 
-def test_get_output_attaches_spec_logprobs():
+@pytest.mark.parametrize("host_lists", [False, True])
+def test_get_output_attaches_spec_logprobs(monkeypatch, host_lists):
+    """Spec-decode logprobs take each request's generated-token count of rows
+    (gen_lens), with `SharedFeatures.host_token_lists` on or off."""
+    turn_on(monkeypatch, host_token_lists=host_lists)
     copy_state = AsyncTPUCopyState(
         chunks_cpu=[torch.tensor(_VERIFY_NEXT_TOKENS, dtype=torch.int32)],
         chunk_real_lens=[3],
