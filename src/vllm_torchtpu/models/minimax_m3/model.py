@@ -762,8 +762,11 @@ class _PingPongMetadata:
         trace learns it at the rope (its rows meet the qkv rows), and a
         slice alone does not, which would leave the positions' length its
         own symbol, one the compile never makes concrete."""
+        # The slice (an op) first: it lifts positions and its length symbol
+        # where the unsplit trace's rope does; then the length is stated.
+        rows = positions[self.index * self.half : (self.index + 1) * self.half]
         torch._check(positions.shape[0] == self.total)
-        return positions[self.index * self.half : (self.index + 1) * self.half]
+        return rows
 
     def __call__(
         self, metadata: AttentionMetadata, *first: torch.Tensor | None
