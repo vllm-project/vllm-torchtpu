@@ -728,14 +728,28 @@ def _rows_range(start: int, length: int, x: torch.Tensor) -> torch.Tensor:
 _PINGPONG_MICROBATCHES = 2
 
 
+# `_ordered_after`'s barrier op, built at model init (`_build_pingpong_ops`):
+# building a `pallas.jax_op` inside the compiled forward fails under Dynamo.
+_PAIR_BARRIER: list[Callable[..., tuple[torch.Tensor, torch.Tensor]] | None] = [None]
+
+
+def _build_pingpong_ops() -> None:
+    """Build the ping-pong step's ops outside the traced forward."""
+    if _PAIR_BARRIER[0] is None:
+        from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
+            optimization_barrier_pair_op,
+        )
+
+        _PAIR_BARRIER[0] = optimization_barrier_pair_op()
+
+
 def _ordered_after(t: torch.Tensor, after: torch.Tensor) -> torch.Tensor:
     """``t``, available to its consumers only once ``after`` is computed
     (an XLA optimization barrier over both; the values are unchanged)."""
-    from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
-        optimization_barrier_pair_op,
-    )
-
-    out, _ = optimization_barrier_pair_op()(t.contiguous(), after.contiguous())
+    barrier = _PAIR_BARRIER[0]
+    if barrier is None:
+        raise RuntimeError("the ping-pong ops are built at model init")
+    out, _ = barrier(t.contiguous(), after.contiguous())
     return out
 
 
@@ -1132,6 +1146,7 @@ class MiniMaxM3Model(nn.Module):
         if self.sp_mode != "off":
             _check_pingpong()
             if envs.TPU_MINIMAX_M3_SP_PINGPONG > 1:
+                _build_pingpong_ops()
                 logger.info(
                     "MiniMax-M3 SP ping-pong: %d microbatches on %s SP steps "
                     "of >= %d tokens%s; a step whose halves are not whole "
