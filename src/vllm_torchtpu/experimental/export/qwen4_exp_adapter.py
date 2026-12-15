@@ -92,6 +92,10 @@ _DEFAULT_MK_ENV: dict[str, str] = {
     "VLLM_TPU_MK_QSA_XMERGE": "1",
     "VLLM_TPU_MK_QSA_UNION_SPLIT": "4",
     "VLLM_TPU_MK_QSA_THR_FAST": "t",
+    "VLLM_TPU_MK_QSA_XREQ_PREFETCH": "2",
+    "VLLM_TPU_QSA_MAIN_KV_DCP": "2",
+    "VLLM_TPU_QSA_COMPRESSED_DCP": "1",
+    "VLLM_TPU_QSA_MTP_KV_DCP": "1",
     "VLLM_TPU_MK_QSEL_ASYNC": "1",
     "VLLM_TPU_MK_SCATTER_DEEP": "1",
     "VLLM_TPU_MK_AR_HIER_SMALL": "1",
@@ -212,6 +216,66 @@ def apply_default_mk_env() -> None:
     """Populates baseline Qwen3.8-Flash megakernel env defaults if unset."""
     for k, v in _DEFAULT_MK_ENV.items():
         os.environ.setdefault(k, v)
+
+
+def _resolve_dcp_config(
+    *,
+    tp_size: int,
+    unified_hybrid_pool: bool,
+) -> tuple[int, bool, bool, int]:
+    """Resolves ``(main_kv_dcp, compressed_dcp, mtp_kv_dcp, xreq_prefetch)`` from env.
+
+    DCP-2 requires ``unified_hybrid_pool`` and an even ``tp_size >= 2``.
+    When unavailable (legacy 3-pool mode or ``tp_size == 1``), DCP is disabled
+    and ``xreq_prefetch`` stays 0 so b64 does not overflow the 1 MiB SMEM budget.
+    """
+    if not unified_hybrid_pool or tp_size < 2 or tp_size % 2 != 0:
+        return 1, False, False, 0
+
+    raw_dcp = os.environ.get("VLLM_TPU_QSA_MAIN_KV_DCP")
+    if raw_dcp is None or raw_dcp == "":
+        dcp = 2
+    else:
+        dcp_val = int(raw_dcp)
+        if dcp_val not in (0, 1, 2):
+            raise ValueError(
+                f"VLLM_TPU_QSA_MAIN_KV_DCP must be 0, 1, or 2, got {raw_dcp!r}"
+            )
+        dcp = max(dcp_val, 1)
+
+    if dcp == 1:
+        return 1, False, False, 0
+
+    compressed_dcp = bool(int(os.environ.get("VLLM_TPU_QSA_COMPRESSED_DCP", "1")))
+    mtp_kv_dcp = bool(int(os.environ.get("VLLM_TPU_QSA_MTP_KV_DCP", "1")))
+    if not compressed_dcp or not mtp_kv_dcp:
+        raise ValueError(
+            "Unified-pool DCP-2 export shares one block_tables tensor across "
+            "main KV, compressed K, and MTP KV, so VLLM_TPU_QSA_COMPRESSED_DCP=1 "
+            "and VLLM_TPU_QSA_MTP_KV_DCP=1 are required when "
+            "VLLM_TPU_QSA_MAIN_KV_DCP=2"
+        )
+    xreq_prefetch = int(os.environ.get("VLLM_TPU_MK_QSA_XREQ_PREFETCH", "2"))
+    return dcp, compressed_dcp, mtp_kv_dcp, xreq_prefetch
+
+
+def _configure_attn_dcp(attn: Any, dcp: int) -> None:
+    """Sets ``attn.main_kv_dcp`` and registers ``dcp_rank`` when ``dcp > 1``."""
+    attn.main_kv_dcp = dcp
+    if dcp > 1 and getattr(attn, "dcp_rank", None) is None:
+        tp_rank = int(getattr(attn, "tp_rank", 0))
+        device: torch.device | str = "cpu"
+        if isinstance(attn, nn.Module):
+            first_tensor = next(
+                itertools.chain(attn.parameters(), attn.buffers()), None
+            )
+            if first_tensor is not None:
+                device = first_tensor.device
+        rank_buf = torch.full((1,), tp_rank % dcp, dtype=torch.int32, device=device)
+        if isinstance(attn, nn.Module):
+            attn.register_buffer("dcp_rank", rank_buf, persistent=False)
+        else:
+            attn.dcp_rank = rank_buf
 
 
 def _valid_tokens(
@@ -413,13 +477,27 @@ class Qwen4ExpExportableLLM:
             i for i, ly in enumerate(layers) if getattr(ly, "ple", None) is not None
         ]
         self._hc_count = int(getattr(backbone, "hc_count", 4))
+        self._unified_hybrid_pool = bool(
+            unified_hybrid_pool or export_config.recurrent_pages_per_slot is not None
+        )
+        (
+            self._main_kv_dcp,
+            self._compressed_dcp,
+            self._mtp_kv_dcp,
+            self._xreq_prefetch,
+        ) = _resolve_dcp_config(
+            tp_size=export_config.tensor_parallel_size,
+            unified_hybrid_pool=self._unified_hybrid_pool,
+        )
         self._layout = qwen4_exp_pool.Qwen4ExpPoolLayout(
             block_tokens=export_config.block_size,
             n_qsa=len(self._qsa_layer_ids),
             n_gdn=len(self._gdn_layer_ids),
+            main_kv_dcp=self._main_kv_dcp,
         )
-        self._unified_hybrid_pool = bool(
-            unified_hybrid_pool or export_config.recurrent_pages_per_slot is not None
+        self._use_unified_mtp_pool = (
+            self._unified_hybrid_pool
+            and self._layout.nb == qwen4_exp_pool.MANAGER_BLOCKS
         )
         if self._unified_hybrid_pool:
             pages_per_slot = self._layout.pages_per_slot
@@ -433,7 +511,9 @@ class Qwen4ExpExportableLLM:
                     f"layout.pages_per_slot ({pages_per_slot})"
                 )
             self._export_config = dataclasses.replace(
-                export_config, recurrent_pages_per_slot=pages_per_slot
+                export_config,
+                block_size=self._layout.logical_block_tokens,
+                recurrent_pages_per_slot=pages_per_slot,
             )
         self._mtp_draft = getattr(model, universal_adapter.MTP_DRAFT_ATTR, None)
         self._has_mtp = (
@@ -449,23 +529,31 @@ class Qwen4ExpExportableLLM:
         self._mk_draft: Any = None
         self._mesh: Any = None
         self._weight_aliases: dict[str, str] = {}
-        # Exported artifacts use rvllm's standard 128-token main-KV block table
-        # (1 entry = 128 tokens, non-DCP), so disable main-KV DCP consistently on
-        # both the plan and all QSA layers (prefill, whole-step megakernel, MTP).
-        # Also disable xreq_prefetch: the default agentx-c32 plan sets it to 2
-        # assuming DCP-2 suppresses bit 0 above 48 rows; with DCP off, bit 0
-        # allocates a 3-bank qu_row SMEM buffer at b64 (+97.5 KiB) and overflows
-        # the 1 MiB SMEM budget at max_num_seqs=32.
+        # Configure DCP-2 (or DCP-1 fallback) consistently on both the model
+        # plan and every QSA layer (prefill, whole-step megakernel, MTP).
+        # Under DCP-2, each logical block-table entry covers 2 * 512 = 1024
+        # tokens (512 physical rows per rank) across main KV, compressed K, and
+        # MTP KV, and xreq_prefetch=2 is safe because DCP-2 suppresses bit 0
+        # above 48 rows. Under DCP-1, xreq_prefetch stays 0 to avoid b64 SMEM
+        # overflow.
         if layers:
             try:
                 from vllm_torchtpu.models.qwen4_exp.experimental import (
                     plan as qwen4_plan,
                 )
 
-                qwen4_plan._features["VLLM_TPU_QSA_MAIN_KV_DCP"] = 0
-                qwen4_plan._features["VLLM_TPU_QSA_COMPRESSED_DCP"] = False
-                qwen4_plan._features["VLLM_TPU_QSA_MTP_KV_DCP"] = False
-                qwen4_plan._features["VLLM_TPU_MK_QSA_XREQ_PREFETCH"] = 0
+                qwen4_plan._features["VLLM_TPU_QSA_MAIN_KV_DCP"] = (
+                    self._main_kv_dcp if self._main_kv_dcp > 1 else 0
+                )
+                qwen4_plan._features["VLLM_TPU_QSA_COMPRESSED_DCP"] = (
+                    self._compressed_dcp
+                )
+                qwen4_plan._features["VLLM_TPU_QSA_MTP_KV_DCP"] = self._mtp_kv_dcp
+                qwen4_plan._features["VLLM_TPU_MK_QSA_XREQ_PREFETCH"] = (
+                    self._xreq_prefetch
+                )
+                if self._compressed_dcp:
+                    qwen4_plan._features["VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"] = True
                 qwen4_plan._features["MOE_FUSED_EP_SORTED_GATHER"] = True
                 qwen4_plan.configure_kernels(import_all=False)
             except Exception:
@@ -473,13 +561,13 @@ class Qwen4ExpExportableLLM:
             for idx in self._qsa_layer_ids:
                 attn = getattr(layers[idx], "self_attn", None)
                 if attn is not None:
-                    attn.main_kv_dcp = 1
+                    _configure_attn_dcp(attn, self._main_kv_dcp)
             if self._mtp_draft is not None:
                 mtp_backbone = getattr(self._mtp_draft, "model", None)
                 for ly in getattr(mtp_backbone, "layers", ()):
                     attn = getattr(ly, "self_attn", None)
                     if attn is not None:
-                        attn.main_kv_dcp = 1
+                        _configure_attn_dcp(attn, self._main_kv_dcp)
         if enable_megakernel and len(layers) == 48:
             self._maybe_attach_megakernel()
         _register_module_rank_buffers(self._model)
@@ -584,9 +672,13 @@ class Qwen4ExpExportableLLM:
         max_groups = self._export_config.max_model_len // qwen4_exp_pool.COMPRESS_RATIO
         budget = int(getattr(cfg, "index_topk", 2048))
 
+        from vllm_torchtpu.models.qwen4_exp.experimental import plan as qwen4_plan
         from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
             qwen38_wholestep_call,
         )
+
+        # Push plan features into megakernel.options now that it is imported.
+        qwen4_plan.configure_kernels(import_all=False)
 
         raw_mk = os.environ.get("VLLM_TPU_MEGAKERNEL", "")
         mk_parts = set(raw_mk.split(","))
@@ -652,8 +744,13 @@ class Qwen4ExpExportableLLM:
             mtp_attn = self._mtp_draft.model.layers[0].self_attn
             mtp_attn.main_cache_name = mtp_attn.prefix
             mtp_attn.compressed_cache_name = mtp_attn.prefix + ".compressed_k"
+            mtp_pool_rows = (
+                qwen4_exp_pool.KB * qwen4_exp_pool.MANAGER_BLOCKS
+                if self._use_unified_mtp_pool
+                else qwen4_exp_pool.KB
+            )
             dummy_pool = torch.empty(
-                (4, qwen4_exp_pool.KB, *qwen4_exp_pool.ROW_SHAPE),
+                (4, mtp_pool_rows, *qwen4_exp_pool.ROW_SHAPE),
                 dtype=torch.float8_e4m3fn,
                 device=mtp_attn.k_norm.weight.device,
             )
@@ -1467,7 +1564,6 @@ class Qwen4ExpExportableLLM:
         mtp = self._mtp_draft
         assert mtp is not None
         mtp_pool = kv_caches[0]
-        mtp_view = self._layout.kernel_view(mtp_pool)
         pages_per_seq = max(
             1, (cfg.max_model_len + cfg.block_size - 1) // cfg.block_size
         )
@@ -1477,9 +1573,16 @@ class Qwen4ExpExportableLLM:
             if mamba_state_blocks is not None
             else mamba_state_indices
         )
-        ring, main, comp = self._layout.mtp_tables(
-            bt_2d, state_indices=ring_state_indices
-        )
+        if self._use_unified_mtp_pool:
+            mtp_view = self._layout.manager_view(mtp_pool)
+            ring, main, comp = self._layout.unified_mtp_tables(
+                bt_2d, state_indices=ring_state_indices
+            )
+        else:
+            mtp_view = self._layout.kernel_view(mtp_pool)
+            ring, main, comp = self._layout.mtp_tables(
+                bt_2d, state_indices=ring_state_indices
+            )
 
         mtp_attn = mtp.model.layers[0].self_attn
         mtp_attn.bind_pool(
