@@ -1523,6 +1523,14 @@ def _kernel(
             `single` group (the tile's only one) needs no carried state.
             `from_bf16`: 4-bit pages read from the unpacked bf16 cache.
             The tile's query heads run in `row_split` independent parts."""
+            for _ in attend_steps(width, single, from_bf16):
+                pass
+
+        def attend_steps(width, single, from_bf16=False):
+            """`attend` as a generator: max-free 4-bit groups (`k16_levers`
+            "pv1") pause once their first QK dot is issued, so a caller can
+            issue other tiles' dots before this tile's softmax and p @ v
+            (`_pair_loop`); other groups run through."""
             # int4 and fp8 pages unpack in slot order; bf16 in the bitcast's order.
             row_slots = (
                 jax.lax.broadcasted_iota(jnp.int32, (page_size, 1), 0)
@@ -1704,6 +1712,8 @@ def _kernel(
                             q, k_c, (((1,), (1,)), ((), ())),
                             preferred_element_type=jnp.float32,
                         )
+                        if k16_pv1 and part == 0 and g0 == 0:
+                            yield
                         s_c = s_c * k_scale[:, cols]
                         tm = row_mask(g0, g1, part_heads)
                         p_c = jnp.exp2(jnp.where(tm, s_c, -jnp.inf))
@@ -1993,7 +2003,8 @@ def _kernel(
 
         if mode != "full":
             return types.SimpleNamespace(
-                attend=attend, count=count, single=first & last,
+                attend=attend, attend_steps=attend_steps, count=count,
+                single=first & last,
                 run_widths=run_widths, empty=empty,
             )
         run_widths()
@@ -2357,8 +2368,17 @@ def _pair_loop(
                 if lean:
                     for j in range(n):
                         wait(w + j, width)
-                for g in gs:
-                    g.attend(width, True)
+                # Each tile's QK dot is issued `_DECODE_QK_AHEAD` tiles ahead
+                # of its softmax and p @ v, so the MXUs have the next tiles'
+                # scores to compute while the VPU runs a tile's softmax.
+                steps = [g.attend_steps(width, True) for g in gs]
+                ahead = min(_DECODE_QK_AHEAD, n)
+                for j in range(n + ahead):
+                    if j < n:
+                        next(steps[j], None)
+                    if j >= ahead:
+                        for _ in steps[j - ahead]:
+                            pass
                 store()
 
             pl.when(fits)(all_of)
@@ -4413,6 +4433,10 @@ _Q_IN_HBM_MIN_TOKENS = 128
 # -2..-8%; 480 / 512 tokens -9.7 / -9.8% once their heads run one grid step,
 # `DECODE_TILES_PER_STEP`).
 _DECODE_TILES_PER_BODY = 8
+# Tiles of a paired decode set whose QK dots run ahead of the softmax and
+# p @ v of the set's earlier tiles (`_pair_loop`; the 4-bit max-free "pv1"
+# groups of decode calls, `attend_steps`); 0 = one tile at a time.
+_DECODE_QK_AHEAD = 1
 # `pair` + `rows` decode calls of at least this many tokens scalar-prefetch
 # the whole table instead of streaming its rows: the prefetch's fixed cost
 # (~4 us for a 256 KiB table) is below the rows' per-group cost from 128

@@ -385,6 +385,19 @@ def test_heads_per_step_needs_sorted_work_list(served):
     _same(ref, got)
 
 
+@pytest.mark.parametrize("reqs", [4, 12, 16, 22])
+def test_qk_ahead_same_bits(served, reqs):
+    """Paired sets issue each tile's QK dot `_DECODE_QK_AHEAD` tiles ahead of
+    its softmax and p @ v: the bits of one tile at a time."""
+    rows = 512
+    args = _inputs(np.random.default_rng(reqs * 17), 4, 16, reqs, rows, 12)
+    ref = _run_one_call(served, args, reqs, rows, True, _DECODE_QK_AHEAD=0)
+    for ahead in (1, 3):
+        _same(ref, _run_one_call(
+            served, args, reqs, rows, True, _DECODE_QK_AHEAD=ahead
+        ))  # fmt: skip
+
+
 # 4-bit max-free decode calls run p @ v as a chain of per-page dots
 # (`msa_attention_lse.DECODE_PRECISION`): every decode call takes the lever,
 # paired and unpaired calls keep each other's bits, and the output stays
