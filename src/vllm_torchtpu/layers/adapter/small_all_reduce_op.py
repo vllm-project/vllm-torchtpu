@@ -151,6 +151,11 @@ _DP_COMBINE = False
 _MM_AR_OP = None
 # The same kernel with the value up-projection first (TPU_FUSED_UV_OPROJ).
 _UV_MM_AR_OP = None
+# TPU_GLMMK_S4_ATTN_PREFETCH_UV: the W_UV + o_proj op with W_UV and the o_proj
+# rows VMEM-resident (w_resident=True), and the largest row count it takes (its
+# oneshot-pairs bound; 0 = never).
+_UV_MM_AR_RW_OP = None
+_UV_RW_MAX_M = 0
 # Tiny f32 one-shot VMEM collectives for vocab-parallel sampling
 # (TPU_SAMPLER_VP_SMALL_COLL).
 MAX_F32_SMALL_ELEMS = 4096
@@ -484,6 +489,7 @@ def _build_uv_matmul_all_reduce(
     pair_rows: int = 0,
     fast_pairs: bool = False,
     oneshot_pairs_max_m: int = 0,
+    resident: bool = False,
 ):
     """The fused op with W_UV first: fn(x_lat [rows, heads * latent], w_uv [heads,
     latent, v], w [heads * v, n] fp8, w_s [n] f32, rank int32 [1]) per core -> the
@@ -491,6 +497,59 @@ def _build_uv_matmul_all_reduce(
     n = mesh.shape[EP_AXIS_NAME]
     spec = PartitionSpec(EP_AXIS_NAME)
     limit_m = max(fp8_oproj_all_reduce.LIMIT_M, max_m)
+
+    if resident:
+        # TPU_GLMMK_S4_ATTN_PREFETCH_UV: w_uv / w are the attention call's
+        # VMEM-resident prefetch outputs (per core [heads, latent, v] and this
+        # layer's [k, n] o_proj rows); same arithmetic.
+        if oneshot_pairs_max_m <= 0:
+            raise ValueError("resident uv op needs oneshot pairs")
+
+        def body_rw(x_lat, w_uv, w, w_s, rank):
+            return fp8_oproj_all_reduce.fp8_uv_matmul_all_reduce(
+                x_lat,
+                w_uv,
+                w,
+                w_s,
+                rank,
+                num_cores=n,
+                axis=EP_AXIS_NAME,
+                out_dtype=jax.numpy.bfloat16,
+                waves=waves,
+                pair_rows=pair_rows,
+                fast_pairs=fast_pairs,
+                oneshot_pairs_max_m=oneshot_pairs_max_m,
+                max_m=max_m,
+                limit_m=limit_m,
+                w_resident=True,
+            )
+
+        def fn_rw(
+            x_lat: jax.Array,
+            w_uv: jax.Array,
+            w: jax.Array,
+            w_s: jax.Array,
+            rank: jax.Array,
+        ) -> jax.Array:
+            return jax.shard_map(
+                body_rw,
+                mesh=mesh,
+                in_specs=(spec,) * 5,
+                out_specs=spec,
+                check_vma=False,
+            )(x_lat, w_uv, w, w_s, rank)
+
+        def fake_rw(x_lat, w_uv, w, w_s, rank):
+            return x_lat.new_empty((x_lat.shape[0], w.shape[1]), dtype=torch.bfloat16)
+
+        return sharded_jax_op(
+            "pallas::fp8_uv_matmul_all_reduce_rw",
+            fn_rw,
+            mesh=mesh,
+            input_partition_specs=(spec,) * 5,
+            output_partition_specs=spec,
+            fake=fake_rw,
+        )
 
     def body(x_lat, w_uv, w, w_s, rank):
         return fp8_oproj_all_reduce.fp8_uv_matmul_all_reduce(
@@ -708,6 +767,7 @@ def prebuild(hidden_size: int = 0) -> None:
     hidden_size is the model's, the width of the chip-pair self-test."""
     global _AR_OP, _AR_SIZED_OP, _RS_OP, _RANK, _CORES, _MESH_RANKS, _DP_COMBINE
     global _AR_VALID_OP, _VALID_TILE_ROWS, _MM_AR_OP, _UV_MM_AR_OP, _PAIR_ROWS
+    global _UV_MM_AR_RW_OP, _UV_RW_MAX_M
     global _AR_F32_OP, _AG_F32_OP, _AG_PAIR_F32_OP, _AG_BF16_COLS_OP, _TP_ALL_REDUCE
     if not envs.TPU_SMALL_ALL_REDUCE or _AR_OP is not None:
         return
@@ -779,6 +839,25 @@ def prebuild(hidden_size: int = 0) -> None:
                 fast_pairs=oproj_fast_pairs,
                 oneshot_pairs_max_m=oproj_oneshot_pairs_max_m,
             )
+            # TPU_GLMMK_S4_ATTN_PREFETCH_UV: the resident sibling of
+            # _UV_MM_AR_OP, where the kernel's w_resident form applies (oneshot
+            # pairs on an even mesh of >= 4 ranks).
+            if (
+                envs.TPU_GLMMK_S4_ATTN_PREFETCH_UV
+                and oproj_oneshot_pairs_max_m > 0
+                and _CORES >= 4
+                and _CORES % 2 == 0
+            ):
+                _UV_MM_AR_RW_OP = _build_uv_matmul_all_reduce(
+                    mesh,
+                    envs.TPU_FUSED_OPROJ_AR_WAVES,
+                    fused_max_rows(),
+                    pair_rows=fused_pair_rows,
+                    fast_pairs=oproj_fast_pairs,
+                    oneshot_pairs_max_m=oproj_oneshot_pairs_max_m,
+                    resident=True,
+                )
+                _UV_RW_MAX_M = oproj_oneshot_pairs_max_m
     logger.info(
         "Small collectives armed | cores=%d | max_rows=%d | "
         "combine_max_rows=%d | one_shot_max_bytes=%d | tp_all_reduce=%s | "
@@ -1081,3 +1160,46 @@ def uv_row_parallel(x_lat: torch.Tensor, attn_layer, layer) -> torch.Tensor:
     assert _UV_MM_AR_OP is not None and weights is not None and w_uv is not None
     w, w_s = weights
     return _UV_MM_AR_OP(retain(x_lat), w_uv, w, w_s, _RANK)
+
+
+def uv_resident_fits(rows, attn_layer) -> bool:
+    """TPU_GLMMK_S4_ATTN_PREFETCH_UV: whether a block that ``uv_oproj_fits``
+    passed may take the resident form instead, i.e. the attention call
+    prefetches W_UV and the o_proj rows into VMEM and
+    ``uv_row_parallel_resident`` reads them there. Needs the resident op and
+    rows inside its oneshot-pairs bound (in an MtpFusedLoop trace, the bound
+    every compile size is guaranteed under). Static at trace time; False
+    whenever the flag is off (the op is then never built)."""
+    if _UV_MM_AR_RW_OP is None or _UV_RW_MAX_M <= 0:
+        return False
+    if _uv_weight(attn_layer) is None:
+        return False
+    check_rows = min(fused_max_rows(), fused_limit_m()) if _IN_MTP_FUSED_LOOP else rows
+    return 0 < check_rows <= _UV_RW_MAX_M
+
+
+def uv_prefetch_operands(attn_layer, layer):
+    """The attention call's prefetch request `(o_proj w [k, n] fp8, W_UV [heads,
+    latent, v])` for a block ``uv_resident_fits`` passed. Both stay global
+    tensors sharded on dim 0; the attention op's JAX body builds the one-layer
+    stack (`w[None]`) and its int32 index 0, so no torch tensor is made here."""
+    weights = _fused_layer_weights(layer)
+    w_uv = _uv_weight(attn_layer)
+    assert weights is not None and w_uv is not None
+    w, _ = weights
+    return w, w_uv
+
+
+def uv_row_parallel_resident(
+    x_lat: torch.Tensor, attn_layer, layer, w_uv_res: torch.Tensor, w_res: torch.Tensor
+) -> torch.Tensor:
+    """``uv_row_parallel`` with W_UV and the o_proj rows read from the attention
+    call's VMEM-resident prefetch outputs `w_uv_res` [heads, latent, v] and
+    `w_res` [k, n] (same bytes, same tile order and arithmetic); the o_proj
+    scale is read from the layer."""
+    del attn_layer
+    weights = _fused_layer_weights(layer)
+    assert weights is not None
+    _, w_s = weights
+    assert _UV_MM_AR_RW_OP is not None
+    return _UV_MM_AR_RW_OP(retain(x_lat), w_uv_res, w_res, w_s, _RANK)

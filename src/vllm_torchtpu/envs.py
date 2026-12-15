@@ -397,6 +397,7 @@ if TYPE_CHECKING:
     TPU_FUSED_OPROJ_AR_WAVES: bool = True
     TPU_FUSED_OPROJ_AR_MAX_ROWS: int = 16
     TPU_FUSED_UV_OPROJ: bool = False
+    TPU_GLMMK_S4_ATTN_PREFETCH_UV: bool = False
     TPU_FP8_SKINNY_SCALE_DMA: bool = False
     TPU_FP8_SKINNY_HBM_PIN_SITES: str = "self_attn.o_proj,q_b_proj"
     TPU_LM_HEAD_HBM: str = "drafter"
@@ -2980,6 +2981,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # attention op returns the merged latent and the kernel projects each head
     # while the o_proj weight streams. The separate per-head bmm leaves the step.
     "TPU_FUSED_UV_OPROJ": env_bool("TPU_FUSED_UV_OPROJ", False),
+    # With TPU_FUSED_UV_OPROJ and TPU_MLA_FUSED_SMALL_A2A_MERGE: on the decode
+    # buckets whose sparse attention call merges the DCP partials in the
+    # kernel, that call also DMAs this layer's o_proj rows and W_UV into two
+    # VMEM outputs while its exchange runs, and the fused W_UV + o_proj +
+    # all-reduce kernel reads them from VMEM instead of HBM. Same arithmetic;
+    # off, every path is unchanged.
+    "TPU_GLMMK_S4_ATTN_PREFETCH_UV": env_bool("TPU_GLMMK_S4_ATTN_PREFETCH_UV", False),
     # Per-channel FP8 dense linears whose decode weight XLA reads from HBM: route
     # M <= 16 through the weight-streaming Pallas kernel
     # (kernels/quantized_matmul/fp8_skinny.py), XLA otherwise. Outputs differ from

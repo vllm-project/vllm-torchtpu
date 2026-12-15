@@ -44,6 +44,9 @@ MESH = pl.DeviceIdType.MESH
 # The barrier group of the small all-reduce this kernel replaces
 # (small_collectives.all_reduce.COLLECTIVE_ID).
 COLLECTIVE_ID = 5
+# Scoped VMEM of the `w_resident` call (TPU_GLMMK_S4_ATTN_PREFETCH_UV): the ring,
+# the resident W_UV and o_proj rows and the all-reduce slots fit at m <= 16.
+S4_RW_VMEM_LIMIT_BYTES = 16 * 1024 * 1024
 LANES = 128
 MAX_M = 16
 # The largest block any caller may allow by default (VMEM: the 6 MB weight ring
@@ -104,6 +107,7 @@ def _kernel(
     use_pairs=False,
     fast_pairs=False,
     use_oneshot_pairs=False,
+    w_resident=False,
 ):
     if uv_heads:
         (x_ref, wuv_hbm, ws_hbm, w_hbm, o_ref, xq_ref, xs_ref, wbuf, wsem, ws_vmem,
@@ -136,8 +140,12 @@ def _kernel(
 
         def copy(j):
             c_j = tile_col(j)
+            cols = pl.ds(pl.multiple_of(c_j * own, LANES), own)
             return pltpu.make_async_copy(
-                w_hbm.at[s, :, pl.ds(pl.multiple_of(c_j * own, LANES), own)],
+                # w_resident: the same tile, slot and order, read from this
+                # layer's VMEM-resident [k, n] rows (streamed in under the
+                # attention call) instead of the HBM stack.
+                w_hbm.at[:, cols] if w_resident else w_hbm.at[s, :, cols],
                 wbuf.at[j % nbuf],
                 wsem.at[j % nbuf],
             )
@@ -542,6 +550,7 @@ def _build(
     use_pairs=False,
     fast_pairs=False,
     use_oneshot_pairs=False,
+    w_resident=False,
 ):
     """`uv` = (heads, latent width, latent dtype, W_UV dtype): the kernel takes the
     latent [m, heads * latent width] and W_UV [heads, latent width, k / heads]
@@ -610,6 +619,12 @@ def _build(
             pltpu.VMEM((m, k), x_dtype),  # the projected values
         ]
         in_specs = [vmem, hbm, hbm, hbm]
+    if w_resident:
+        # W_UV and this layer's o_proj rows [k, n] arrive VMEM-resident (the
+        # attention call's prefetch outputs); the o_proj scale stays in HBM.
+        if not (heads and use_oneshot_pairs):
+            raise ValueError("w_resident needs the W_UV form with oneshot pairs")
+        in_specs = [vmem, vmem, hbm, vmem]
     kern = functools.partial(
         _kernel,
         n=num_cores,
@@ -623,6 +638,7 @@ def _build(
         use_pairs=use_pairs,
         fast_pairs=fast_pairs,
         use_oneshot_pairs=use_oneshot_pairs,
+        **({"w_resident": True} if w_resident else {}),
     )
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=2,
@@ -641,10 +657,18 @@ def _build(
         kern,
         out_shape=jax.ShapeDtypeStruct((m, n_out), x_dtype),
         grid_spec=grid_spec,
-        compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID),
+        compiler_params=(
+            # w_resident: an explicit scoped limit, so the resident operands
+            # fit beside the call (the default limit reserves all of VMEM).
+            pltpu.CompilerParams(
+                collective_id=COLLECTIVE_ID, vmem_limit_bytes=S4_RW_VMEM_LIMIT_BYTES
+            )
+            if w_resident
+            else pltpu.CompilerParams(collective_id=COLLECTIVE_ID)
+        ),
         name=(
             f"fp8_{uv_tag}oproj_all_reduce{pairs_tag}{'_w' if waves else ''}"
-            f"_m{m}_k{k}_n{n_out}"
+            f"{'_rw' if w_resident else ''}_m{m}_k{k}_n{n_out}"
         ),
     )
 
@@ -786,15 +810,33 @@ def _call_uv_constrained(call, idx, rank, x_lat, w_uv, w_s2, w_stack):
     )
 
 
+@functools.partial(jax.jit, static_argnums=(0,))
+def _call_uv_resident(call, idx, rank, x_lat, w_uv_res, w_s2, w_res):
+    # W_UV and the [k, n] o_proj rows are the attention call's VMEM outputs and
+    # stay where they are; only the o_proj scale is pinned to HBM.
+    return call(
+        idx,
+        rank,
+        x_lat,
+        w_uv_res,
+        pltpu.with_memory_space_constraint(w_s2, pltpu.HBM),
+        w_res,
+    )
+
+
 def fp8_uv_matmul_all_reduce(
     x_lat, w_uv, w_q, w_s, rank, *, num_cores, axis, out_dtype, waves=False,
     pair_rows=0, fast_pairs=False, oneshot_pairs_max_m=0, max_m=MAX_M,
-    limit_m=LIMIT_M,
+    limit_m=LIMIT_M, w_resident=False,
 ):  # fmt: skip
     """The sum over the num_cores ranks of mesh axis `axis` of fp8_skinny(v, w_q, w_s)
     with v = the per-head bmm of x_lat [m, heads * latent] and w_uv [heads, latent,
     k / heads] rounded to out_dtype, inside a shard_map over that axis: the value
-    up-projection, the output projection and its all-reduce in one kernel."""
+    up-projection, the output projection and its all-reduce in one kernel.
+
+    `w_resident` (TPU_GLMMK_S4_ATTN_PREFETCH_UV): `w_uv` and `w_q` are the
+    VMEM-resident copies the sparse attention call prefetched; the arithmetic
+    is unchanged (same ring tiles, slots and order). Oneshot pairs only."""
     m, width = x_lat.shape
     heads, latent, v = w_uv.shape
     k, n_out = w_q.shape
@@ -822,8 +864,19 @@ def fp8_uv_matmul_all_reduce(
         use_pairs,
         use_pairs,
         use_oneshot_pairs,
+        **({"w_resident": True} if w_resident else {}),
     )
     w_s2 = w_s.reshape(1, n_out).astype(jnp.float32)
+    if w_resident:
+        return _call_uv_resident(
+            call,
+            jnp.zeros((1,), jnp.int32),
+            rank.reshape(1).astype(jnp.int32),
+            x_lat,
+            w_uv,
+            w_s2,
+            w_q,
+        )
     return _call_uv_constrained(
         call,
         jnp.zeros((1,), jnp.int32),

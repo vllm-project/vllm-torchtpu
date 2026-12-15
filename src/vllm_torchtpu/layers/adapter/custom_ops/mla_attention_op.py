@@ -3790,6 +3790,12 @@ class VllmTPUMLAAttention(MLAAttention):
             ql_nope_absorbed=kwargs.get("ql_nope_absorbed"),
             token_split=kwargs.get("token_split", False),
             skip_uv=kwargs.get("skip_uv", False),
+            # TPU_GLMMK_S4_ATTN_PREFETCH_UV: relayed only when set.
+            **(
+                {}
+                if kwargs.get("prefetch_uv") is None
+                else {"prefetch_uv": kwargs["prefetch_uv"]}
+            ),
         )
 
 
@@ -4889,6 +4895,17 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             and q.device.type == "tpu"
             and _uv_quant_oproj_fits(q.shape[0], self.mla_attn, self.o_proj)
         )
+        # TPU_GLMMK_S4_ATTN_PREFETCH_UV: ask the attention call to also
+        # prefetch W_UV and the o_proj rows into VMEM when the resident op can
+        # read them. The backend honours it only on its in-kernel-merge buckets
+        # and otherwise returns one tensor, which the W_UV + o_proj op below
+        # takes as before.
+        uv_pf = bool(
+            uv_in_oproj
+            and envs.TPU_GLMMK_S4_ATTN_PREFETCH_UV
+            and not getattr(self, "token_split", False)
+            and small_all_reduce_op.uv_resident_fits(q.shape[0], self.mla_attn)
+        )
         attn_out = self.mla_attn(
             (q_nope, q_pe),
             kv_c_normed,
@@ -4899,7 +4916,23 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             ql_nope_absorbed=ql_nope_absorbed,
             token_split=lane_token_split,
             skip_uv=uv_in_oproj or uv_quant_oproj,
+            **(
+                {
+                    "prefetch_uv": small_all_reduce_op.uv_prefetch_operands(
+                        self.mla_attn, self.o_proj
+                    )
+                }
+                if uv_pf
+                else {}
+            ),
         )
+        if uv_pf and isinstance(attn_out, tuple):
+            # Kernel order (w_res, wuv_res); the resident op takes
+            # (w_uv_res, w_res).
+            lat, w_res, w_uv_res = attn_out
+            return small_all_reduce_op.uv_row_parallel_resident(
+                lat, self.mla_attn, self.o_proj, w_uv_res, w_res
+            )
         if getattr(self, "token_split", False) and isinstance(attn_out, torch.Tensor):
             # Each branch also lifts the other's q projection, through the
             # attribute path the other side reads it by (_retain_buffers).
