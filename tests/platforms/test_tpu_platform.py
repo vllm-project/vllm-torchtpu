@@ -1221,3 +1221,26 @@ def test_tpu_platform_accelerator_methods(monkeypatch):
 
     TpuPlatform.set_stream(fake_stream)
     assert calls[-1] == ("set_stream", fake_stream)
+
+
+@pytest.mark.parametrize(
+    "buffers, skip_dead, error",
+    [
+        ("2", "0", None),
+        ("4", "1", None),
+        ("2", "1", "TPU_SPARSE_MLA_GATHER_BUFFERS > 2"),
+        ("1", "0", "at least 2"),
+    ],
+)
+def test_sparse_mla_gather_env_is_checked_at_startup(
+    buffers, skip_dead, error, monkeypatch
+):
+    """The live-group gather settings the native SparseCore gather refuses
+    are rejected at startup, naming the env vars."""
+    monkeypatch.setenv("TPU_SPARSE_MLA_GATHER_BUFFERS", buffers)
+    monkeypatch.setenv("TPU_SPARSE_MLA_GATHER_SKIP_DEAD", skip_dead)
+    if error is None:
+        tpu_platform._check_sparse_mla_gather_env()
+    else:
+        with pytest.raises(ValueError, match=error):
+            tpu_platform._check_sparse_mla_gather_env()
