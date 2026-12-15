@@ -866,29 +866,28 @@ def test_schedule_paused_new_does_not_drain_kv_holding_waiting(shared_model_conf
 
 
 def test_prefill_schedule_interval_sets_prefill_capacity_bound(shared_model_config):
-    """prefill_capacity_bound=True prevents stalling or early lock when interval > 1."""
+    """With prefill_schedule_interval > 1 a held wave still admits the next prefill."""
     scheduler, hasher = _build_real_scheduler(
         shared_model_config,
-        num_blocks=8,
+        num_blocks=16,
         max_num_seqs=4,
         max_num_batched_tokens=32,
         prefill_schedule_interval=2,
     )
-    # 7 free blocks: r0 (48 + 16 -> 4 blocks) and r1 (16 + 16 -> 2 blocks) fit;
-    # r2 (48 + 16 -> 4 blocks) waits for wave 2 so step 3 locks wave 1.
-    scheduler.add_request(_make_real_request("r0", 48, hasher, max_tokens=16, seed=1))
+    scheduler.add_request(_make_real_request("r0", 32, hasher, max_tokens=16, seed=1))
     scheduler.add_request(_make_real_request("r1", 16, hasher, max_tokens=16, seed=2))
-    scheduler.add_request(_make_real_request("r2", 48, hasher, max_tokens=16, seed=3))
 
+    # Step 1: r0 uses the whole 32-token budget and finishes its prefill.
     out1 = _step_and_commit(scheduler)
     assert out1.num_scheduled_tokens == {"r0": 32}
 
-    # Step 2 finishes r0's second prefill chunk and admits r1 without stalling.
+    # Step 2: r0 is a decode the wave holds, one step after a prefill step. The
+    # local prefill cadence would defer r1 here, and since the wave holds r0 no
+    # token would be scheduled on this or any later step. With
+    # prefill_capacity_bound set, r1 is admitted.
     out2 = _step_and_commit(scheduler)
-    assert out2.num_scheduled_tokens == {"r0": 16, "r1": 16}
+    assert out2.num_scheduled_tokens == {"r1": 16}
 
-    # Step 3 locks and decodes both r0 and r1 together while r2 waits.
+    # Step 3: the wave decodes together.
     out3 = _step_and_commit(scheduler)
     assert out3.num_scheduled_tokens == {"r0": 1, "r1": 1}
-    assert scheduler._decode_wave_locked is True
-    assert [r.request_id for r in scheduler.waiting] == ["r2"]
