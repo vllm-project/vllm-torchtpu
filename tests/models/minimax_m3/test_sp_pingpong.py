@@ -599,6 +599,26 @@ def test_pingpong_g1_emulated(tp, monkeypatch):
 
 
 # ------------------------------------------------------ Dynamo trace
+def _ranked(dcp_rank, seq_lens, block_tables, query_start_loc, request_distribution):
+    return (
+        dcp_rank * 0
+        + seq_lens.sum()
+        + block_tables.sum()
+        + query_start_loc.sum()
+        + request_distribution.sum()
+    )
+
+
+def _dcp_op(metadata, *, dcp_rank):
+    return _ranked(
+        dcp_rank,
+        metadata.seq_lens,
+        metadata.block_tables,
+        metadata.query_start_loc,
+        metadata.request_distribution,
+    )
+
+
 class _TraceAttn(_CacheAttn):
     """A traceable stand-in: reads its cache, then the (microbatch's)
     metadata tensors in the MSA ops' order, into its rows."""
@@ -627,14 +647,10 @@ class _TraceAttn(_CacheAttn):
         cache = self.cache
         if microbatch is not None:
             md = microbatch(md)
-        # The MSA op reads a buffer (the DCP lane) before the metadata.
-        s = (
-            self.lane * 0
-            + md.seq_lens.sum()
-            + md.block_tables.sum()
-            + md.query_start_loc.sum()
-            + md.request_distribution.sum()
-        )
+        # As the DCP MSA op: the DCP rank comes in through its keyword
+        # arguments and is first read by a call whose later arguments are
+        # the metadata tensors.
+        s = _dcp_op(md, **{"dcp_rank": self.lane})
         h = (h + s.float() * 1e-6 + cache[0, 0, 0] * 1e-6).to(torch.bfloat16)
         if not project:
             return (h, None) if row_amax else h

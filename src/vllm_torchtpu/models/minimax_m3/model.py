@@ -952,6 +952,34 @@ def _pingpong_metadata_ok() -> bool:
     return False
 
 
+def _lift_step_metadata() -> None:
+    """Make the step's attention metadata tensors graph inputs now, ahead
+    of everything else, on every step (no op: a shape read lifts a tensor).
+
+    The subgraph's input list follows first use, and vllm_torchtpu
+    shape_variants needs every trace of a bucket group (the small
+    unsplit buckets, the SP steps, the ping-pong steps) to take its inputs
+    in one order. The MSA ops read the metadata in the middle of their
+    argument lists (after the DCP rank, the caches, ...), while a ping-pong
+    step splits the metadata in the graph (`_microbatch_metadata`) before
+    the op's other inputs are read; lifted here, the metadata sits at the
+    same place in every trace."""
+    if not is_forward_context_available():
+        return
+    metadata = get_forward_context().attn_metadata
+    if not isinstance(metadata, dict):
+        return
+    seen: list[AttentionMetadata] = []
+    for m in metadata.values():
+        if not isinstance(m, AttentionMetadata) or any(m is s for s in seen):
+            continue
+        seen.append(m)
+        for name in _SPLIT_FIELDS:
+            t = getattr(m, name)
+            if isinstance(t, torch.Tensor):
+                _ = t.shape
+
+
 def _pingpong_join(parts: list[torch.Tensor], sharded: bool) -> torch.Tensor:
     """The step rows of per-microbatch shards (microbatch-major layout):
     each half all-gathered in token order; with ``sharded``, this rank's
@@ -1175,6 +1203,7 @@ class MiniMaxM3Model(nn.Module):
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        _lift_step_metadata()
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
