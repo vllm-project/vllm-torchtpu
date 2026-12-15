@@ -63,6 +63,7 @@ Besides the model forward, the runner calls many small compiled programs every s
 | Option | Default | Effect when `true` |
 |---|---|---|
 | `fast_compiled_call` | `false` | Once a function has a compiled entry, each call checks the entries' Dynamo guards against its arguments and calls the matching entry's code directly, skipping Dynamo's per-call frame evaluation. A call that no entry accepts goes through Dynamo, which compiles a new entry if needed. The compiled programs and their guards are the same as with the option off. |
+| `lean_aot_forward` | `false` (`true` for the Qwen3.5 MoE models) | After `capture_model`, each worker replaces the model's AOT-compiled forward (vLLM's `AOTCompiledFunction.fn`, the forward's bytecode as Dynamo rewrote it) with a copy that resolves the model's module tree once (`src/vllm_torchtpu/compilation/lean_forward.py`). The original walks every parameter's path through the modules' `_modules` dicts on every step; the copy looks each parameter up in its module's `_parameters` dict, still when it runs. The graph, its inputs and the values are unchanged. A forward the rewrite does not support keeps the original, with a warning. |
 
 ```bash
 vllm serve <model> --additional-config '{"tpu_compile": {"fast_compiled_call": true}}'
@@ -71,6 +72,7 @@ vllm serve <model> --additional-config '{"tpu_compile": {"fast_compiled_call": t
 - **When it applies**: each TPU worker arms the option when it is built, before any compiled function runs. `TpuPlatform.check_and_update_config` refuses a malformed section (an unknown key, or a value that is not a JSON boolean) at startup.
 - **Compile-cache key**: the section is part of `VllmConfig.compile_factors()`, whose hash keys vLLM's AOT compile cache, its piecewise cache directory and the helper cache's `tpu_helper_cache/<hash>` directory under `VLLM_CACHE_ROOT`; only the diagnostics keys in `runner.utils.HASH_IGNORED_ADDITIONAL_CONFIG_KEYS` are left out. A start with the option set the other way does not reuse those artifacts.
 - **Calls that still go through Dynamo**: every call of a function whose signature takes `*args` or `**kwargs`, and any call under a non-default `torch.compiler.set_stance` or inside another compiled function. With `TORCHDYNAMO_DISABLE=1` the decorator returns the plain function, so nothing is compiled or dispatched.
+- **Cache key of `lean_aot_forward`**: like the other options, it is part of the section's hash, so turning it on (the Qwen3.5 MoE default) starts with a cold compile cache once, although it changes no compiled artifact. Each worker logs `Lean AOT forward: replaced <n> module forward(s)` after `capture_model`.
 - **Logs**: with the option on, each worker logs `tpu_compile: fast_compiled_call=True` at startup, `fast_compiled_call: first direct dispatch of <function>` once per function, and `fast_compiled_call: fast=<n> slow=<n>` (direct calls and calls through Dynamo, over the whole process) every 20,000 calls.
 
 ## Compilation Debugging & Telemetry
