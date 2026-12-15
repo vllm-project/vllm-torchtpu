@@ -280,6 +280,7 @@ def _write_masks(
                         key = key_ref[pl.ds(off, _SUB), :]
                         sel = key > gates[g]
                         if with_ties:
+                            assert carry is not None  # set above with ties
                             eq = key == thresh[g]
                             # Inclusive rank of each tie in flat order.
                             rank = carry + jnp.dot(

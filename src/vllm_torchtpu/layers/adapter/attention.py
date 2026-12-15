@@ -168,7 +168,7 @@ def _uv_before_merge_partial(
     uv_first: bool,
     oproj_all_reduce: bool,
     is_backbone: bool,
-    wire_dtype: torch.dtype | None,
+    wire_dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The DCP merge's input on a W_UV-before-merge step (`uv_first`): the
     latent partial and the group's W_UV for the online combine to project under
