@@ -35,11 +35,15 @@ logger = init_logger(__name__)
 _XPOSE_N_TILE_SIZE = envs.MLA_XPOSE_N_TILE_SIZE
 
 
-# At most this many compiled copies of a decode KV block's compute, one per extent
-# (see `two_step_flash`). More extents skip more of a last block's padding but grow
-# the program: at 3072-token blocks (Mistral-Large-3 at TP16), 12 extents measured
-# within about 1 us of 6 either way, at twice the code.
-_MAX_DECODE_BLOCK_EXTENTS = 6
+# Each extent of a decode KV block (see `two_step_flash`) compiles another copy of the
+# block's compute, unrolled over the grid step's sequences: at most this many copies
+# x sequences, and at least one extent (the whole block); a single-sequence step gets
+# one, since it is bound by its DMAs and extents measured no faster there. More
+# extents skip more of a last block's padding but grow the program, and a large
+# program pays to load its code at every launch (a 26k-bundle launch with no work
+# took 8 us, a 15k-bundle one 0.9 us). At Mistral-Large-3's TP16 decode tiles (2
+# sequences x 3072 tokens), 12 extents measured within about 1 us of 6.
+_DECODE_BLOCK_EXTENT_COPIES = 12
 
 
 def unsigned_mod(a, b):
@@ -2107,7 +2111,12 @@ def _mla_ragged_paged_attention_kernel(
                     # multiple of 256 (the QK chunk), not on all bkv_sz: a sequence's
                     # last block is mostly padding past kv_len. The tokens skipped are
                     # past every kv_len, which the causal mask zeroes anyway.
-                    step = 256 * unsigned_cdiv(bkv_sz, _MAX_DECODE_BLOCK_EXTENTS * 256)
+                    num_extents = (
+                        max(1, _DECODE_BLOCK_EXTENT_COPIES // batch_size)
+                        if batch_size > 1
+                        else 1
+                    )
+                    step = 256 * unsigned_cdiv(bkv_sz, num_extents * 256)
                     used_szs = [*range(step, bkv_sz, step), bkv_sz]
                     kv_left_max = kv_len_max - bkv_idx * bkv_sz
                     for k, used_sz in enumerate(used_szs):
