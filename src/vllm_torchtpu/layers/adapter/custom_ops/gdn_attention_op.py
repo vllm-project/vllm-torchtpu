@@ -14,6 +14,7 @@
 
 import dataclasses
 import functools
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast
 
 import jax
@@ -24,6 +25,7 @@ from jax.sharding import PartitionSpec
 from torch.tpu import pallas
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -356,6 +358,19 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
     # `_bm_kernel`, `_bm_region`, `set_block_major_pool` and `_bm_state_ids`
     # come from BlockMajorPoolBindable.
     _checkpoint_alignment: int | None = None
+    # `_fused_gdn_gated_rms_norm` is upstream's fused gated norm hook, set by
+    # QwenGatedDeltaNetAttention.__init__: None unless the model passes one or
+    # a model rule sets it on the layers it serves once their weights are
+    # loaded. When it is set, z stays [tokens, local value dim], the hook is
+    # called with upstream's arguments and out_proj runs on what it returns
+    # (_apply_output_projection). Setting it changes the traced graph, which
+    # neither the compile cache's graph check (placeholders only) nor
+    # compute_tpu_compilation_hash sees, so a rule that sets it must add its
+    # decision to the compile cache key. Declared here, like
+    # _checkpoint_alignment, for a layer built without that __init__.
+    _fused_gdn_gated_rms_norm: (
+        Callable[..., torch.Tensor | QuantizedActivation] | None
+    ) = None
 
     # Narrowed to the layer that _create_conv1d installs.
     # pyrefly: ignore[bad-override-mutable-attribute]
@@ -1048,6 +1063,24 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         self, core_attn_out: torch.Tensor, z: torch.Tensor, num_tokens: int
     ) -> torch.Tensor:
         local_num_v_heads = self.num_v_heads // self.tp_size
+        if self._fused_gdn_gated_rms_norm is not None:
+            # Upstream's call (forward_cuda), with z flattened here: the
+            # input projection keeps it 2D, the pooled PCP op returns heads.
+            out2d = core_attn_out.view(num_tokens, -1)
+            out_proj_input = self._fused_gdn_gated_rms_norm(
+                x=out2d,
+                z=z.reshape(num_tokens, -1),
+                weight=self.norm.weight,
+                out=out2d,
+                out_proj=self.out_proj,
+                eps=self.norm.eps,
+                num_v_heads=local_num_v_heads,
+                head_v_dim=self.head_v_dim,
+                norm_before_gate=self.norm.norm_before_gate,
+                activation=self.norm.activation,
+            )
+            output, _ = self.out_proj(out_proj_input)
+            return output
         core_attn_out = core_attn_out.view(
             num_tokens, local_num_v_heads, self.head_v_dim
         )
@@ -1130,7 +1163,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             mixed_qkv, _ = self.in_proj_qkv(hidden_states)
             ba, _ = self.in_proj_ba(hidden_states)
             z, _ = self.in_proj_z(hidden_states)
-            z = z.reshape(z.size(0), -1, self.head_v_dim)
+            if self._fused_gdn_gated_rms_norm is None:
+                z = z.reshape(z.size(0), -1, self.head_v_dim)
             b, a = ba.chunk(2, dim=-1)
             b = b.contiguous()
             a = a.contiguous()
@@ -1144,7 +1178,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             )
             z_size = self.value_dim // self.tp_size
             mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
-            z = z.reshape(z.size(0), -1, self.head_v_dim)
+            if self._fused_gdn_gated_rms_norm is None:
+                z = z.reshape(z.size(0), -1, self.head_v_dim)
             b, a = ba.chunk(2, dim=-1)
             b = b.contiguous()
             a = a.contiguous()
