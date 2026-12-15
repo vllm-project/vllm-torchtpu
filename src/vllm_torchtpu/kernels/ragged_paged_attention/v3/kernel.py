@@ -1538,6 +1538,19 @@ def static_validate_inputs(
     del v_scale
 
 
+# TPU v7 decode block caps (tokens). A decode row costs about
+# n_blocks * (c0 + bkv_csz * k): a fixed cost c0 per compute block plus a cost k
+# per key computed, padding past kv_len included. A block-size sweep of the
+# decode kernel (4 q heads, 1 fp8 KV head, head_dim 128, page 128, 32 rows,
+# kv_len 1k-16k) put c0 at ~2900 keys' worth of work, so blocks of a few
+# thousand keys win. A sliding window of w keys spans two blocks of b with
+# probability ~w/b; (1 + w/b) * (c0 + b * k) is lowest near b = sqrt(w * c0 / k),
+# 2-3x the window here. Tuned on that one shape: other shapes may want others.
+_V7_DECODE_MAX_BKV_SZ = 8192
+_V7_DECODE_MAX_BKV_CSZ = 4096
+_V7_DECODE_SLIDING_BKV_PER_WINDOW = 3
+
+
 def get_default_block_sizes(
     q_dtype,
     kv_dtype,
@@ -1550,6 +1563,7 @@ def get_default_block_sizes(
     pages_per_seq,
     *,
     case: RpaCase = RpaCase.MIXED,
+    sliding_window: int | None = None,
 ):
     """Get (bq, bkv_sz, bq_csz, bkv_csz) by some heuristic formulas.
 
@@ -1584,9 +1598,24 @@ def get_default_block_sizes(
         case 7:
             if case == RpaCase.DECODE:
                 bq_sz = 1
-                bkv_sz = min(min_bkv_sz_to_peak, max_kv)
                 bq_csz = 1
-                bkv_csz = min(min_bkv_sz_to_peak, max_kv)
+                # A decode row computes cdiv(kv_len, bkv_csz) whole compute blocks,
+                # so a block of min_bkv_sz_to_peak (32768 tokens for one fp8 KV
+                # head) costs the same at any context. Cap the blocks; on
+                # sliding-window layers, size them to the window so the window
+                # start skip (quantised to bkv_sz) leaves one or two blocks.
+                if sliding_window is None:
+                    bkv_sz = min(min_bkv_sz_to_peak, max_kv, _V7_DECODE_MAX_BKV_SZ)
+                    bkv_csz = min(bkv_sz, _V7_DECODE_MAX_BKV_CSZ)
+                    bkv_sz -= bkv_sz % bkv_csz
+                else:
+                    bkv_sz = bkv_csz = min(
+                        min_bkv_sz_to_peak,
+                        max_kv,
+                        _V7_DECODE_MAX_BKV_CSZ,
+                        _V7_DECODE_SLIDING_BKV_PER_WINDOW
+                        * align_to(sliding_window, page_size),
+                    )
             else:
                 bq_sz = min(2048 // num_q_heads_per_kv_head, max_q // 2)
                 bkv_sz = min(2048, max_kv)
@@ -1939,6 +1968,7 @@ def ragged_paged_attention(
                 max_num_seqs,
                 pages_per_seq,
                 case=case,
+                sliding_window=sliding_window,
             )
         return {
             "bq_sz": block_sizes[0],
