@@ -232,6 +232,13 @@ PATCHES = (
         model_config=True,
     ),
     Patch(
+        "vllm_torchtpu.models.qwen3_vl.sequence_parallel_prefill:"
+        "maybe_patch_qwen3_vl_sequence_parallel_prefill",
+        ("platform_activation", "model_load"),
+        model_config=True,
+        vllm_config=True,
+    ),
+    Patch(
         "vllm_torchtpu.models.vllm.qwen3_next_patch:maybe_patch_qwen3_next",
         ("platform_activation", "model_load"),
     ),

@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for sequence-parallel MoE platform compilation configuration."""
 
+import importlib
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -312,6 +313,178 @@ def test_dense_sp_platform_rejects_unsupported_configs(
 ) -> None:
     with pytest.raises(exc_type, match=match):
         validate_dense_sp(_gemma4_vllm_config(**overrides))
+
+
+@pytest.mark.parametrize(
+    ("feature", "overrides", "exc_type", "match"),
+    [
+        ("prefill", {}, None, None),
+        (
+            "prefill",
+            {"architecture": "Qwen3VLMoeForConditionalGeneration"},
+            NotImplementedError,
+            "Qwen3VLMoeForConditionalGeneration",
+        ),
+        # 1016 tokens: 127 rows per rank, below the 128 an SP bucket needs.
+        (
+            "prefill",
+            {"compile_sizes": [16, 512, 1016]},
+            ValueError,
+            "got \\[16, 512, 1016\\]",
+        ),
+        # A TP bucket above an SP one would leave the TP trace live.
+        ("prefill", {"compile_sizes": [16, 1024, 1032, 1036]}, ValueError, "1036"),
+        (
+            "prefill",
+            {"tensor_parallel_size": 1},
+            ValueError,
+            "tensor_parallel_size > 1",
+        ),
+        ("prefill", {"weight_transfer_config": object()}, NotImplementedError, "stale"),
+        ("prefill", {"quantization": "fp8"}, NotImplementedError, "'fp8'"),
+    ],
+)
+def test_sp_qwen3_vl_platform_validation(
+    configure_sp_moe,
+    feature: str,
+    overrides: dict[str, object],
+    exc_type: type[Exception] | None,
+    match: str | None,
+) -> None:
+    del configure_sp_moe
+    from vllm_torchtpu import additional_config_flags
+    from vllm_torchtpu.models.qwen3_vl.config import TPUQwen3VLConfig
+    from vllm_torchtpu.platforms import tpu_platform
+
+    overrides = {
+        "architecture": "Qwen3VLForConditionalGeneration",
+        "compile_sizes": [16, 512, 1024, 2048],
+        "weight_transfer_config": None,
+        "quantization": None,
+        **overrides,
+    }
+    architecture = overrides.pop("architecture")
+    quantization = overrides.pop("quantization")
+    cfg = _gemma4_vllm_config(
+        enabled=False,
+        additional_config={f"tpu_sequence_parallel_{feature}": True},
+        compilation_config=SimpleNamespace(
+            compile_sizes=overrides.pop("compile_sizes")
+        ),
+        **overrides,
+    )
+    cfg.model_config.architecture = architecture
+    cfg.model_config.quantization = quantization
+
+    def validate() -> None:
+        # As vLLM runs them: the config hook of a registered architecture,
+        # then the platform.
+        registered = additional_config_flags.SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES
+        if architecture in registered:
+            TPUQwen3VLConfig.verify_and_update_config(cfg)
+        getattr(tpu_platform, f"_validate_sequence_parallel_{feature}")(cfg)
+
+    if exc_type is None:
+        validate()
+        return
+    with pytest.raises(exc_type, match=match):
+        validate()
+
+
+# Per feature: the upstream class whose forward it swaps, and its forward.
+_SP_PATCHES = {"prefill": ("Qwen3LLMModel", "_backbone_forward")}
+
+
+@pytest.mark.parametrize("feature", _SP_PATCHES)
+@pytest.mark.parametrize(
+    ("on", "architecture", "patched"),
+    [
+        (False, "Qwen3VLForConditionalGeneration", False),
+        (True, "Gemma4ForConditionalGeneration", False),
+        (True, "Qwen3VLForConditionalGeneration", True),
+    ],
+)
+def test_sp_qwen3_vl_patch_swaps_the_forward_once(
+    configure_sp_moe, monkeypatch, feature, on, architecture, patched
+) -> None:
+    del configure_sp_moe
+    from vllm.model_executor.models import qwen3_vl
+
+    module = importlib.import_module(
+        f"vllm_torchtpu.models.qwen3_vl.sequence_parallel_{feature}"
+    )
+    cls_name, forward_name = _SP_PATCHES[feature]
+    cls = getattr(qwen3_vl, cls_name)
+    upstream = cls.forward
+    monkeypatch.setattr(cls, "forward", upstream)
+    monkeypatch.setattr(module, "_UPSTREAM_FORWARD", None)
+    callback = getattr(module, f"maybe_patch_qwen3_vl_sequence_parallel_{feature}")
+    config = SimpleNamespace(additional_config={f"tpu_sequence_parallel_{feature}": on})
+    for _ in range(2):  # Both of its stages run it; the second finds it applied.
+        got = callback(SimpleNamespace(architecture=architecture), config)
+        assert got is (None if patched else False)
+    assert cls.forward is (getattr(module, forward_name) if patched else upstream)
+    assert module._UPSTREAM_FORWARD is (upstream if patched else None)
+
+
+_NOT_QWEN3_VL = "Gemma4ForConditionalGeneration"
+
+
+# The features on, and the installs `on_load` runs (None: no hooks, so the
+# model stays eligible for the megakernel).
+@pytest.mark.parametrize(
+    ("architecture", "features", "installs"),
+    [
+        ("Qwen3VLForConditionalGeneration", (), None),
+        ("Qwen3VLForConditionalGeneration", ("prefill",), ("prefill",)),
+        ("Cosmos3ForConditionalGeneration", ("prefill",), ("prefill",)),
+        (_NOT_QWEN3_VL, ("prefill",), None),
+    ],
+)
+def test_sp_qwen3_vl_hooks_install_the_enabled_features(
+    monkeypatch, architecture, features, installs
+) -> None:
+    from vllm.model_executor.models import config as models_config
+
+    from vllm_torchtpu.models import qwen3_vl
+    from vllm_torchtpu.models.qwen3_vl.config import TPUQwen3VLConfig
+    from vllm_torchtpu.runner import model_adapters
+
+    installed = []
+    for feature in _SP_PATCHES:
+        module = importlib.import_module(
+            f"vllm_torchtpu.models.qwen3_vl.sequence_parallel_{feature}"
+        )
+        monkeypatch.setattr(
+            module, "install", lambda model, f=feature: installed.append((f, model))
+        )
+    # As the plugin loads, on tables without its earlier registrations.
+    config_map = {
+        arch: cls
+        for arch, cls in models_config.MODELS_CONFIG_MAP.items()
+        if cls is not TPUQwen3VLConfig
+    }
+    monkeypatch.setattr(models_config, "MODELS_CONFIG_MAP", config_map)
+    monkeypatch.setattr(model_adapters, "_FACTORIES", {})
+    qwen3_vl.register()
+    # The family's architectures get its config hook.
+    family = architecture != _NOT_QWEN3_VL
+    assert (config_map.get(architecture) is TPUQwen3VLConfig) is family
+    config = SimpleNamespace(
+        additional_config={f"tpu_sequence_parallel_{f}": True for f in features}
+    )
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(architecture=architecture),
+        vllm_config=config,
+        model=object(),
+    )
+    hooks = model_adapters.select_model_adapter(runner)
+    if installs is None:
+        assert hooks is None
+        return
+    assert hooks is not None
+    hooks.on_load(runner)
+    assert installed == [(f, runner.model) for f in installs]
 
 
 @pytest.fixture(scope="module")

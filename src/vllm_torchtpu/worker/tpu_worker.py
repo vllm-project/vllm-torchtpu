@@ -1254,16 +1254,19 @@ class TPUWorker(WorkerBase):
     ) -> None:
         """Local test/debug RPC: load converted safetensors and install in place.
 
-        Guards against active megakernels and delegates manifest validation,
-        rank slicing, in-place copy, and per-parameter TPU synchronization to
+        Guards against active megakernels and sequence-parallel weight
+        replicas, and delegates manifest validation, rank slicing, in-place
+        copy, and per-parameter TPU synchronization to
         :func:`vllm_torchtpu.weight_sync.weight_installer.install_converted_weights`.
         """
+        from vllm_torchtpu.distributed import sequence_parallel
         from vllm_torchtpu.megakernel.adapter import guard_weight_update
         from vllm_torchtpu.weight_sync.weight_installer import (
             install_converted_weights,
         )
 
         guard_weight_update(self.model_runner)
+        sequence_parallel.guard_weight_update(self.get_model())
         manifest_str = (
             manifest_json
             if manifest_json is not None
@@ -1309,10 +1312,12 @@ class TPUWorker(WorkerBase):
 
     def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
         """Initialize the configured ``WeightTransferEngine`` on this worker."""
+        from vllm_torchtpu.distributed import sequence_parallel
         from vllm_torchtpu.megakernel.adapter import guard_weight_update
 
         engine = self._require_weight_transfer_engine()
         guard_weight_update(self.model_runner)
+        sequence_parallel.guard_weight_update(self.get_model())
         engine.set_sharding_coords(_resolve_sharding_coords(self))
         typed_init_info = engine.parse_init_info(init_info or {})
         engine.init_transfer_engine(typed_init_info)

@@ -35,6 +35,7 @@ from vllm.v1.pool.late_interaction_runner import LateInteractionRunner
 import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, utils
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
+from vllm_torchtpu.distributed.sequence_parallel import SequenceParallelLinear
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.routed_experts import RoutedExpertsCapture
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -2306,6 +2307,19 @@ class TestRaidenRLWeightSync:
         mk_worker.model_runner._megakernel = SimpleNamespace(serving=True)
         with pytest.raises(MegakernelUnsupported, match="weight_update"):
             mk_worker.init_weight_transfer_engine({})
+
+        # Sequence-parallel linears hold load-time replicas of the other
+        # ranks' shards, which an in-place update would leave stale.
+        _, sp_worker = self._make_raiden_worker(tp_size=2)
+        sp_linear = SequenceParallelLinear.__new__(SequenceParallelLinear)
+        torch.nn.Module.__init__(sp_linear)
+        with (
+            patch.object(
+                sp_worker, "get_model", return_value=torch.nn.Sequential(sp_linear)
+            ),
+            pytest.raises(NotImplementedError, match="stale"),
+        ):
+            sp_worker.init_weight_transfer_engine({})
 
         _, worker = self._make_raiden_worker(tp_size=2)
         fake_sync = MagicMock()

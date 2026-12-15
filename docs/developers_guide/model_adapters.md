@@ -6,7 +6,8 @@ the runner. The interface is in `src/vllm_torchtpu/runner/model_adapters.py`.
 It is off by default: with no registration, `select_model_adapter` returns
 `None` and every runner, KV cache and worker path is unchanged.
 
-No adapter is in this tree yet. The CPU tests in
+No adapter is in this tree yet; `models/qwen3_vl/hooks.py` registers bare
+hooks for its opt-in features. The CPU tests in
 `tests/runner/test_model_adapters.py` use stubs to run the runner branches.
 
 ## Registration
@@ -63,6 +64,7 @@ path unchanged. A model overrides only the hooks it needs, in its
 | Hook | Call site | Default | Limits |
 | --- | --- | --- | --- |
 | `on_load(runner)` | Last step of `load_model` (target, draft and samplers loaded). | No-op. | Runs on every rank. |
+| `profile_in_warmup(runner)` | `profile_run`, around the compile that sizes the KV cache. | `False`: the compile runs outside a `shape_variants.warmup()`, so a token-count branch takes its small-bucket side. | `True` for a model whose largest bucket serves on a branch that needs more HBM. |
 | `before_capture(runner)` | Start of `capture_model`, once the token buckets are final, before the stock precompile. | No-op. | Also runs with `enforce_eager`. |
 | `after_warmup(runner)` | End of `capture_model`; every later step serves real requests. | No-op. | Also runs with `enforce_eager`. |
 | `try_forward(runner, inputs)` | Start of `forward_model`, with its arguments as `ForwardInputs`. | `None`: the stock model forward. | A result `(hidden_states, aux_hidden_states)` replaces the forward, so it must have the stock shapes and layout. |
